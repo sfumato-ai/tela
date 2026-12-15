@@ -1215,15 +1215,17 @@ void test_coalesced_multi_chunk_gram_and_parallel_flush(cudaStream_t stream) {
   std::error_code ec;
   std::filesystem::remove_all(out_dir, ec);
 
-  constexpr int dim = 1024;
+  constexpr int dim1 = 1024;
+  constexpr int dim2 = 2048;
   constexpr int a_rows = 32;
   constexpr int v_chunk = 64;
   constexpr int v_chunks = 4;
   constexpr int v_rows = v_chunk * v_chunks;
   constexpr int total_rows = a_rows + v_rows;
-  const std::size_t tri_elems = hess::upper_tri_elems(dim);
+  const std::size_t tri1 = hess::upper_tri_elems(dim1);
+  const std::size_t tri2 = hess::upper_tri_elems(dim2);
 
-  auto make_step_data = [&](std::uint32_t seed) {
+  auto make_step_data = [&](std::uint32_t seed, int dim) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> dist(0.0f, 1.0f);
     std::vector<__nv_bfloat16> x(std::size_t(total_rows) * dim);
@@ -1234,8 +1236,8 @@ void test_coalesced_multi_chunk_gram_and_parallel_flush(cudaStream_t stream) {
     return x;
   };
 
-  auto accum_ref_tri = [&](const std::vector<__nv_bfloat16>& x, int r0, int r1, std::vector<double>& tri) {
-    std::vector<double> row(dim);
+  auto accum_ref_tri = [&](const std::vector<__nv_bfloat16>& x, int dim, int r0, int r1, std::vector<double>& tri) {
+    std::vector<double> row(static_cast<std::size_t>(dim));
     for (int r = r0; r < r1; ++r) {
       for (int c = 0; c < dim; ++c) row[c] = double(__bfloat162float(x[std::size_t(r) * dim + c]));
       std::size_t off = 0;
@@ -1250,7 +1252,7 @@ void test_coalesced_multi_chunk_gram_and_parallel_flush(cudaStream_t stream) {
                               const char* tag) {
     double diff_sq = 0.0, ref_sq = 0.0;
     const double inv = 1.0 / double(toks);
-    for (std::size_t i = 0; i < tri_elems; ++i) {
+    for (std::size_t i = 0; i < ref_sum.size(); ++i) {
       const double rv = ref_sum[i] * inv;
       const double d = double(got[i]) - rv;
       diff_sq += d * d;
@@ -1261,19 +1263,30 @@ void test_coalesced_multi_chunk_gram_and_parallel_flush(cudaStream_t stream) {
     return rel;
   };
 
-  const auto x1 = make_step_data(101);
-  const auto x2 = make_step_data(202);
-  const auto x3 = make_step_data(303);
+  const auto f1_s1 = make_step_data(101, dim1);
+  const auto f2_s1 = make_step_data(102, dim2);
+  const auto f1_s2 = make_step_data(201, dim1);
+  const auto f2_s2 = make_step_data(202, dim2);
+  const auto f1_s3 = make_step_data(301, dim1);
+  const auto f2_s3 = make_step_data(302, dim2);
 
-  std::vector<double> ref_v(tri_elems, 0.0), ref_a(tri_elems, 0.0);
-  accum_ref_tri(x1, 0, a_rows, ref_a);
-  accum_ref_tri(x1, a_rows, total_rows, ref_v);
-  accum_ref_tri(x2, 0, a_rows, ref_a);
-  accum_ref_tri(x2, a_rows, total_rows, ref_v);
+  std::vector<double> ref1_v(tri1, 0.0), ref1_a(tri1, 0.0);
+  std::vector<double> ref2_v(tri2, 0.0), ref2_a(tri2, 0.0);
+  accum_ref_tri(f1_s1, dim1, 0, a_rows, ref1_a);
+  accum_ref_tri(f1_s1, dim1, a_rows, total_rows, ref1_v);
+  accum_ref_tri(f2_s1, dim2, 0, a_rows, ref2_a);
+  accum_ref_tri(f2_s1, dim2, a_rows, total_rows, ref2_v);
+  accum_ref_tri(f1_s2, dim1, 0, a_rows, ref1_a);
+  accum_ref_tri(f1_s2, dim1, a_rows, total_rows, ref1_v);
+  accum_ref_tri(f2_s2, dim2, 0, a_rows, ref2_a);
+  accum_ref_tri(f2_s2, dim2, a_rows, total_rows, ref2_v);
 
   Arena dev_buf;
-  dev_buf.resize(std::size_t(total_rows) * dim * sizeof(__nv_bfloat16));
-  auto* d_x = reinterpret_cast<__nv_bfloat16*>(dev_buf.at(0));
+  const std::size_t b1 = round_up(std::size_t(total_rows) * dim1 * sizeof(__nv_bfloat16), std::size_t(256));
+  const std::size_t b2 = round_up(std::size_t(total_rows) * dim2 * sizeof(__nv_bfloat16), std::size_t(256));
+  dev_buf.resize(b1 + b2);
+  auto* d_x1 = reinterpret_cast<__nv_bfloat16*>(dev_buf.at(0));
+  auto* d_x2 = reinterpret_cast<__nv_bfloat16*>(dev_buf.at(b1));
 
   layout::Layout lay;
   lay.rows = total_rows;
@@ -1285,62 +1298,71 @@ void test_coalesced_multi_chunk_gram_and_parallel_flush(cudaStream_t stream) {
   hess::CaptureConfig cfg;
   cfg.out_dir = out_dir;
   cfg.layers = {
-      hess::LayerSpec{.name = "blocks.0.attn.qkv_proj", .block = 0, .dim = dim},
-      hess::LayerSpec{.name = "blocks.0.mlp.fc1", .block = 0, .dim = dim},
+      hess::LayerSpec{.name = "blocks.0.mlp.fc1", .block = 0, .dim = dim1},
+      hess::LayerSpec{.name = "blocks.0.mlp.fc2", .block = 0, .dim = dim2},
+      hess::LayerSpec{.name = "blocks.1.mlp.fc1", .block = 1, .dim = dim1},
   };
   cfg.reservoir_tokens = 64;
   cfg.group_names = hess::av_group_names();
-  cfg.max_dim = dim;
+  cfg.max_dim = dim2;
 
-  auto feed_layer0_4chunks = [&](hess::Capture& cap, const std::vector<__nv_bfloat16>& x) {
-    CUDA_CHECK(cudaMemcpyAsync(d_x, x.data(), x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
-    hess::record_layout(cap, 0, d_x, a_rows + v_chunk, 0, lay, stream);
+  auto feed_interleaved_fc1_fc2 = [&](hess::Capture& cap, const std::vector<__nv_bfloat16>& x1,
+                                      const std::vector<__nv_bfloat16>& x2) {
+    CUDA_CHECK(cudaMemcpyAsync(d_x1, x1.data(), x1.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_x2, x2.data(), x2.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+    hess::record_layout(cap, 0, d_x1, a_rows + v_chunk, 0, lay, stream);
+    hess::record_layout(cap, 1, d_x2, a_rows + v_chunk, 0, lay, stream);
     for (int ck = 1; ck < v_chunks; ++ck) {
       const int row_off = a_rows + ck * v_chunk;
-      hess::record_layout(cap, 0, d_x + std::size_t(row_off) * dim, v_chunk, row_off, lay, stream);
+      hess::record_layout(cap, 0, d_x1 + std::size_t(row_off) * dim1, v_chunk, row_off, lay, stream);
+      hess::record_layout(cap, 1, d_x2 + std::size_t(row_off) * dim2, v_chunk, row_off, lay, stream);
     }
   };
 
   {
     hess::Capture cap(cfg);
-    feed_layer0_4chunks(cap, x1);
-    check::require(cap.flush_count() == 1,
-                   "4 chunks of layer 0 (audio+video) must flush audio once and keep video pending, got " +
-                       std::to_string(cap.flush_count()));
-    hess::record_layout(cap, 1, d_x + std::size_t(a_rows) * dim, 32, a_rows, lay, stream);
+    feed_interleaved_fc1_fc2(cap, f1_s1, f2_s1);
     check::require(cap.flush_count() == 2,
-                   "switching to layer 1 must flush coalesced layer 0 video once, got " +
+                   "4 interleaved fc1/fc2 chunks must only flush audio once per layer (2 total), got " +
+                       std::to_string(cap.flush_count()));
+    hess::record_layout(cap, 2, d_x1 + std::size_t(a_rows) * dim1, 32, a_rows, lay, stream);
+    check::require(cap.flush_count() == 3,
+                   "switching slot0 to blocks.1.fc1 must flush blocks.0.fc1 without evicting blocks.0.fc2, got " +
                        std::to_string(cap.flush_count()));
 
-    feed_layer0_4chunks(cap, x2);
+    feed_interleaved_fc1_fc2(cap, f1_s2, f2_s2);
     cap.finalize(stream);
-    check::require(cap.flush_count() == 5,
-                   "2 steps of 4-chunk layer0 + 1 layer1 must execute 5 flushes total, got " +
+    check::require(cap.flush_count() == 9,
+                   "2 interleaved steps + 1 small layer must execute 9 flushes total (0 fc1/fc2 ping-pong), got " +
                        std::to_string(cap.flush_count()));
   }
 
   const auto v_man1 = hess::read_manifest(out_dir / "video");
   const auto a_man1 = hess::read_manifest(out_dir / "audio");
-  const double rel_v1 = check_tri_parity(hess::load_upper_tri(out_dir / "video", v_man1[0]), ref_v, 2 * v_rows, "clip1_v");
-  const double rel_a1 = check_tri_parity(hess::load_upper_tri(out_dir / "audio", a_man1[0]), ref_a, 2 * a_rows, "clip1_a");
+  const double r1_v = check_tri_parity(hess::load_upper_tri(out_dir / "video", v_man1[0]), ref1_v, 2 * v_rows, "fc1_v");
+  const double r2_v = check_tri_parity(hess::load_upper_tri(out_dir / "video", v_man1[1]), ref2_v, 2 * v_rows, "fc2_v");
+  const double r1_a = check_tri_parity(hess::load_upper_tri(out_dir / "audio", a_man1[0]), ref1_a, 2 * a_rows, "fc1_a");
+  const double r2_a = check_tri_parity(hess::load_upper_tri(out_dir / "audio", a_man1[1]), ref2_a, 2 * a_rows, "fc2_a");
 
-  accum_ref_tri(x3, 0, a_rows, ref_a);
-  accum_ref_tri(x3, a_rows, total_rows, ref_v);
+  accum_ref_tri(f1_s3, dim1, 0, a_rows, ref1_a);
+  accum_ref_tri(f1_s3, dim1, a_rows, total_rows, ref1_v);
+  accum_ref_tri(f2_s3, dim2, 0, a_rows, ref2_a);
+  accum_ref_tri(f2_s3, dim2, a_rows, total_rows, ref2_v);
   {
     hess::Capture cap2(cfg);
-    feed_layer0_4chunks(cap2, x3);
+    feed_interleaved_fc1_fc2(cap2, f1_s3, f2_s3);
     cap2.finalize(stream);
-    check::require(cap2.flush_count() == 2,
-                   "resumed 4-chunk capture must execute exactly 2 flushes, got " +
+    check::require(cap2.flush_count() == 4,
+                   "resumed 4-chunk interleaved fc1/fc2 capture must execute exactly 4 flushes, got " +
                        std::to_string(cap2.flush_count()));
   }
 
   const auto v_man2 = hess::read_manifest(out_dir / "video");
   const auto a_man2 = hess::read_manifest(out_dir / "audio");
-  const double rel_v2 = check_tri_parity(hess::load_upper_tri(out_dir / "video", v_man2[0]), ref_v, 3 * v_rows, "resume_v");
-  const double rel_a2 = check_tri_parity(hess::load_upper_tri(out_dir / "audio", a_man2[0]), ref_a, 3 * a_rows, "resume_a");
-  std::printf("[coalesced-gram] dim=%d 4-chunk flushes=2/step rel_l2: clip1(v=%.2e,a=%.2e) resume(v=%.2e,a=%.2e) ok\n",
-              dim, rel_v1, rel_a1, rel_v2, rel_a2);
+  const double r2_vr = check_tri_parity(hess::load_upper_tri(out_dir / "video", v_man2[1]), ref2_v, 3 * v_rows, "fc2_vr");
+  const double r2_ar = check_tri_parity(hess::load_upper_tri(out_dir / "audio", a_man2[1]), ref2_a, 3 * a_rows, "fc2_ar");
+  std::printf("[coalesced-2slot] fc1(%d)/fc2(%d) interleaved 4-chunk flushes=4/step rel_l2: fc1(%.2e,%.2e) fc2(%.2e,%.2e) resume(%.2e,%.2e) ok\n",
+              dim1, dim2, r1_v, r1_a, r2_v, r2_a, r2_vr, r2_ar);
 }
 
 }

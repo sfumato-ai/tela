@@ -264,6 +264,11 @@ void Capture::init() {
     max_dim_ = std::max(max_dim_, l.dim);
     max_block = std::max(max_block, l.block);
   }
+  small_dim_ = 0;
+  for (const auto& l : cfg_.layers) {
+    if (l.dim < max_dim_) small_dim_ = std::max(small_dim_, l.dim);
+  }
+  slot_count_ = (small_dim_ > 0) ? 2 : 1;
 
   const int ng = group_count();
   states_.resize(cfg_.layers.size());
@@ -286,7 +291,13 @@ void Capture::init() {
   max_res_rows_ = std::max(cfg_.reservoir_tokens, 1);
 
   auto layout_arena = [&](Bump& b) {
-    d_gram_ = b.alloc<float>(std::size_t(max_dim_) * max_dim_);
+    if (slot_count_ == 2) {
+      slots_[0].d_gram = b.alloc<float>(std::size_t(small_dim_) * small_dim_);
+      slots_[1].d_gram = b.alloc<float>(std::size_t(max_dim_) * max_dim_);
+    } else {
+      slots_[0].d_gram = b.alloc<float>(std::size_t(max_dim_) * max_dim_);
+      slots_[1].d_gram = nullptr;
+    }
     d_stage_ = b.alloc<float>(stage_floats_);
     d_sum_sq_ = b.alloc<double>(std::size_t(max_dim_));
     d_blas_ws_ = b.alloc<std::byte>(blas_ws_bytes_);
@@ -428,7 +439,11 @@ void Capture::sample_reservoir(int layer_idx, int group_idx, const __nv_bfloat16
   }
 }
 
-void Capture::flush_gram_to_disk(int layer_idx, int group_idx, cudaStream_t stream) {
+int Capture::slot_for_dim(int dim) const noexcept {
+  return (slot_count_ > 1 && dim > small_dim_) ? 1 : 0;
+}
+
+void Capture::flush_gram_to_disk(int layer_idx, int group_idx, const float* d_gram, cudaStream_t stream) {
   const auto& spec = cfg_.layers[layer_idx];
   auto& st = states_[layer_idx];
   const int dim = spec.dim;
@@ -443,7 +458,7 @@ void Capture::flush_gram_to_disk(int layer_idx, int group_idx, cudaStream_t stre
   int r = 0;
   while (r < dim) {
     const TriChunk ck = next_upper_tri_chunk(r, dim, stage_floats_);
-    pack_upper_tri_chunk_kernel<<<ck.row_end - r, k_threads, 0, stream>>>(d_gram_, d_stage_, dim, r, ck.row_end,
+    pack_upper_tri_chunk_kernel<<<ck.row_end - r, k_threads, 0, stream>>>(d_gram, d_stage_, dim, r, ck.row_end,
                                                                           ck.base_elem);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(h_stage_.data(), d_stage_, ck.elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -483,14 +498,19 @@ void Capture::flush_gram_to_disk(int layer_idx, int group_idx, cudaStream_t stre
   ++flush_count_;
 }
 
+void Capture::flush_slot(int slot_idx, cudaStream_t stream) {
+  GramSlot& slot = slots_[std::size_t(slot_idx)];
+  if (!slot.pending) return;
+  const int layer_idx = slot.active_layer;
+  const int group_idx = slot.active_group;
+  slot.pending = false;
+  slot.active_layer = -1;
+  slot.active_group = -1;
+  flush_gram_to_disk(layer_idx, group_idx, slot.d_gram, stream);
+}
+
 void Capture::flush_pending(cudaStream_t stream) {
-  if (!has_pending_gram_) return;
-  const int layer_idx = active_layer_;
-  const int group_idx = active_group_;
-  has_pending_gram_ = false;
-  active_layer_ = -1;
-  active_group_ = -1;
-  flush_gram_to_disk(layer_idx, group_idx, stream);
+  for (int s = 0; s < slot_count_; ++s) flush_slot(s, stream);
 }
 
 void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, int row_offset,
@@ -500,13 +520,15 @@ void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, 
   const int dim = cfg_.layers[layer_idx].dim;
   const int chunk_end = row_offset + rows;
   const int ng = group_count();
+  const int slot_idx = slot_for_dim(dim);
+  GramSlot& slot = slots_[std::size_t(slot_idx)];
 
   std::vector<int> order;
   order.reserve(static_cast<std::size_t>(ng));
-  if (has_pending_gram_ && active_layer_ == layer_idx && active_group_ >= 0 && active_group_ < ng) {
-    order.push_back(active_group_);
+  if (slot.pending && slot.active_layer == layer_idx && slot.active_group >= 0 && slot.active_group < ng) {
+    order.push_back(slot.active_group);
     for (int g = ng - 1; g >= 0; --g) {
-      if (g != active_group_) order.push_back(g);
+      if (g != slot.active_group) order.push_back(g);
     }
   } else {
     for (int g = ng - 1; g >= 0; --g) order.push_back(g);
@@ -522,8 +544,8 @@ void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, 
     }
     if (group_rows == 0) continue;
 
-    const bool continuing = has_pending_gram_ && active_layer_ == layer_idx && active_group_ == g;
-    if (!continuing) flush_pending(stream);
+    const bool continuing = slot.pending && slot.active_layer == layer_idx && slot.active_group == g;
+    if (!continuing) flush_slot(slot_idx, stream);
 
     bool first_span = true;
     for (const GroupSpan& s : spans) {
@@ -535,15 +557,15 @@ void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, 
       const __nv_bfloat16* sub_x = x_dev + std::size_t(b - row_offset) * dim;
       if (first_span) CUDA_CHECK(cudaMemsetAsync(d_sum_sq_, 0, std::size_t(dim) * sizeof(double), stream));
       const float beta = (first_span && !continuing) ? 0.0f : 1.0f;
-      launch_gram_gemm(sub_x, d_gram_, dim, len, beta, d_blas_ws_, blas_ws_bytes_, stream);
+      launch_gram_gemm(sub_x, slot.d_gram, dim, len, beta, d_blas_ws_, blas_ws_bytes_, stream);
       accum_sum_sq_f64_kernel<<<blocks_for(std::size_t(dim), k_threads), k_threads, 0, stream>>>(sub_x, d_sum_sq_, len,
                                                                                                  dim);
       CUDA_CHECK(cudaGetLastError());
       first_span = false;
     }
-    active_layer_ = layer_idx;
-    active_group_ = g;
-    has_pending_gram_ = true;
+    slot.active_layer = layer_idx;
+    slot.active_group = g;
+    slot.pending = true;
 
     CUDA_CHECK(cudaMemcpyAsync(h_sum_sq_.data(), d_sum_sq_, std::size_t(dim) * sizeof(double), cudaMemcpyDeviceToHost,
                                stream));

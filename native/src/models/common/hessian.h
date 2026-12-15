@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -113,22 +114,33 @@ class Capture {
 
   void init();
   int group_reservoir_cap(int group_idx) const noexcept;
+  int slot_for_dim(int dim) const noexcept;
   std::filesystem::path block_bin_path(int group_idx, int block) const;
   void ensure_block_file(int group_idx, int block);
-  void flush_gram_to_disk(int layer_idx, int group_idx, cudaStream_t stream);
+  void flush_gram_to_disk(int layer_idx, int group_idx, const float* d_gram, cudaStream_t stream);
+  void flush_slot(int slot_idx, cudaStream_t stream);
   void sample_reservoir(int layer_idx, int group_idx, const __nv_bfloat16* x_dev, int rows, int row_offset,
                         std::span<const GroupSpan> spans, cudaStream_t stream);
   void finalize_group(int group_idx);
   void write_root_act_scales();
 
+  struct GramSlot {
+    float* d_gram = nullptr;
+    int active_layer = -1;
+    int active_group = -1;
+    bool pending = false;
+  };
+
   CaptureConfig cfg_;
   int max_dim_ = 0;
+  int small_dim_ = 0;
+  int slot_count_ = 1;
   int max_res_rows_ = 1;
   std::size_t blas_ws_bytes_ = 0;
   std::size_t stage_floats_ = 0;
 
   Arena arena_;
-  float* d_gram_ = nullptr;
+  std::array<GramSlot, 2> slots_{};
   float* d_stage_ = nullptr;
   double* d_sum_sq_ = nullptr;
   std::byte* d_blas_ws_ = nullptr;
@@ -140,9 +152,6 @@ class Capture {
   std::vector<float> h_disk_buf_;
   std::vector<double> h_sum_sq_;
   std::vector<int> prior_clips_;
-  int active_layer_ = -1;
-  int active_group_ = -1;
-  bool has_pending_gram_ = false;
   std::uint64_t flush_count_ = 0;
   bool finalized_ = false;
 };
