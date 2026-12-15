@@ -62,7 +62,7 @@ Implement the fix under `docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md`:
    - `python3 scripts/style_scan.py . --include-tests --strict` (`0` violations)
    - `python3 scripts/perf_lint.py --strict` (`0` violations)
    - `python3 scripts/check_spills.py <build_dir> --strict-hot` (`0` hot spills on `.cu`/`.cuh` edits)
-   - `bash scripts/racecheck.sh <build_dir>` (`0` hazards on GPU kernel edits)
+   - `python3 scripts/check_cuda_sanitizers.py --build <build_dir>` (`0` hazards on GPU kernel edits)
    - `python3 scripts/profile_mem.py --repeat 2 -- <cmd>` (RAM/VRAM/warm-SSD proof on memory/loader/cache edits)
    - `ctest --test-dir <build_dir> --output-on-failure -L cpu` (and `-L l0` on GPU edits)
 4. **MANDATORY Draft PR (`gh pr create --draft`) until ALL 4 real-hardware proofs are attached & directly inspected** (zero paper-only bug fixes): (a) **BEFORE** repro on `origin/main` using the exact failing command/input, (b) **Upstream 1:1 reference verification** (ComfyUI / PyTorch / author code), (c) **AFTER** real-hardware proof (`.mp4` + 1:1 crops via `read_file`, plus decoded `.wav` spectrogram PNG via `ffmpeg showspectrumpic` + `astats` for audio/AV bugs), and (d) **adjacent-mode no-regression proof**.

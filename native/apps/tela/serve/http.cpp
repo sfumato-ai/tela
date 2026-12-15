@@ -160,31 +160,37 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   if (!job.video_encode.pix_fmt.empty()) encode.pix_fmt = job.video_encode.pix_fmt;
   engine::validate_video_encode(encode);
 
-  std::lock_guard<std::mutex> lk(st.render_mu);
-  if (!st.engine) throw std::runtime_error("engine is not loaded");
-  if (eff != st.last_options) {
-    std::vector<std::string> reset_opts{"reset=on"};
-    reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
-    std::vector<const char*> ptrs;
-    for (const std::string& o : reset_opts) ptrs.push_back(o.c_str());
-    if (tela_set(st.engine, ptrs.data(), int(ptrs.size()))) { st.last_options.clear(); throw std::runtime_error(tela_error(st.engine)); }
-    st.last_options = eff;
+  OwnedOutput owned;
+  double fps = double(k_default_video_fps);
+  {
+    std::lock_guard<std::mutex> lk(st.render_mu);
+    if (!st.engine) throw std::runtime_error("engine is not loaded");
+    if (eff != st.last_options) {
+      std::vector<std::string> reset_opts{"reset=on"};
+      reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
+      std::vector<const char*> ptrs;
+      for (const std::string& o : reset_opts) ptrs.push_back(o.c_str());
+      if (tela_set(st.engine, ptrs.data(), int(ptrs.size()))) { st.last_options.clear(); throw std::runtime_error(tela_error(st.engine)); }
+      st.last_options = eff;
+    }
+
+    const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
+                                            job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
+                                            job.prompt_neg, job.cfg);
+    RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
+    if (on_progress) tela_set_progress(st.engine, &relay_progress, &rctx);
+    struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
+
+    tela_outputs out{};
+    if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
+    tela_output_spec ospec{};
+    tela_get_output_spec(st.engine, &ospec);
+    if (ospec.fps > 0.f) fps = double(ospec.fps);
+    owned = copy_output(out);
   }
-
-  const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
-                                        job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
-                                        job.prompt_neg, job.cfg);
-  RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
-  if (on_progress) tela_set_progress(st.engine, &relay_progress, &rctx);
-  struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
-
-  tela_outputs out{};
-  if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
-  tela_output_spec ospec{};
-  tela_get_output_spec(st.engine, &ospec);
   const auto io0 = Clock::now();
-  write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps),
-                     {}, dub_source_video(eff));
+  write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff));
+  const tela_outputs& out = owned.meta;
   const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
                       out.decode_ms, since_ms(io0), out.is_cache_hit != 0, out.frame_count, out.width, out.height,
@@ -243,6 +249,13 @@ void serve_detail::ServerCore::stop() noexcept {
   stopped = true;
   stop_cv.notify_all();
   draining.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> jlk(jobs_mu);
+    worker_stop = true;
+    queue.clear();
+  }
+  jobs_cv.notify_all();
+  events_cv.notify_all();
   if (backend.cancel) { try { backend.cancel(); } catch (...) {} }
   http.stop();
   if (listen_thread.joinable() && listen_thread.get_id() != std::this_thread::get_id()) listen_thread.join();

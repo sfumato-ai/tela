@@ -88,6 +88,7 @@ struct ServerCore {
   std::thread listen_thread;
 
   std::atomic<bool> ready{true}, draining{false};
+  std::atomic<int> active_image_renders{0};
   std::atomic<std::uint64_t> seq{0}, renders{0}, requests_total{0};
 
   std::mutex jobs_mu;

@@ -606,18 +606,6 @@ tela_outputs render_with_hud(const Engine& engine, const tela_inputs& inputs, co
   return engine.render(inputs);
 }
 
-OwnedOutput copy_output(const tela_outputs& out) {
-  OwnedOutput owned;
-  owned.meta = out;
-  if (out.frames && out.frame_count > 0 && out.width > 0 && out.height > 0) {
-    const std::size_t n = std::size_t(out.frame_count) * out.width * out.height * 3;
-    owned.frames.assign(out.frames, out.frames + n);
-  }
-  if (out.audio && out.audio_samples > 0)
-    owned.audio.assign(out.audio, out.audio + std::size_t(out.audio_samples) * 2);
-  return owned;
-}
-
 std::string asset_stem(std::string_view spec) {
   const std::size_t sep = spec.find_last_of("/\\");
   const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;

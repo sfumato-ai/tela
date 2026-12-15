@@ -642,6 +642,8 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   spec.out = out_path.string();
   auto out_art = std::make_shared<ArtifactFile>(out_path);
   if (!s.backend.render) throw std::runtime_error("render backend not configured");
+  s.active_image_renders.fetch_add(1, std::memory_order_acq_rel);
+  const ScopeGuard image_render_guard{[&] { s.active_image_renders.fetch_sub(1, std::memory_order_acq_rel); }};
   const RenderResult rr = s.backend.render(spec, {});
   s.renders.fetch_add(1, std::memory_order_relaxed);
   std::error_code sz_ec;

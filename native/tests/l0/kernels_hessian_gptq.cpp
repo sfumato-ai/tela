@@ -1365,6 +1365,135 @@ void test_coalesced_multi_chunk_gram_and_parallel_flush(cudaStream_t stream) {
               dim1, dim2, r1_v, r1_a, r2_v, r2_a, r2_vr, r2_ar);
 }
 
+void test_bimodal_av_outlier_oracle(cudaStream_t stream) {
+  const std::filesystem::path out_dir = check::scratch("hessian-bimodal-av-oracle");
+  std::error_code ec;
+  std::filesystem::remove_all(out_dir, ec);
+
+  constexpr int n = 256, k = 256;
+  constexpr int rows_v = 1970;  // 98.5%
+  constexpr int rows_a = 30;    // 1.5%
+  constexpr int total_rows = rows_v + rows_a;
+
+  hess::CaptureConfig ccfg;
+  ccfg.out_dir = out_dir;
+  ccfg.layers = {hess::LayerSpec{.name = "blocks.0.attn.qkv_proj", .block = 0, .dim = k}};
+  ccfg.reservoir_tokens = 64;
+  ccfg.save_safetensors = true;
+  ccfg.clips = 1;
+  ccfg.group_names = hess::av_group_names();
+  ccfg.max_dim = model::ffn;
+  hess::Capture cap(ccfg);
+
+  std::mt19937 rng(202604);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<__nv_bfloat16> h_x(std::size_t(total_rows) * k);
+  std::vector<double> ref_v_sq(k, 0.0), ref_a_sq(k, 0.0);
+  for (int r = 0; r < total_rows; ++r) {
+    const bool is_audio = (r >= rows_v);
+    for (int c = 0; c < k; ++c) {
+      const float gain = (is_audio && c < 4) ? 50.0f : 1.0f;
+      const __nv_bfloat16 b = __float2bfloat16_rn(dist(rng) * gain);
+      h_x[std::size_t(r) * k + c] = b;
+      const double v = static_cast<double>(__bfloat162float(b));
+      if (is_audio) ref_a_sq[c] += v * v;
+      else ref_v_sq[c] += v * v;
+    }
+  }
+
+  Arena io;
+  const std::size_t x_b = round_up(h_x.size() * sizeof(__nv_bfloat16), std::size_t(256));
+  const std::size_t w_b = round_up(std::size_t(n) * k * sizeof(float), std::size_t(256));
+  const std::size_t h_b = round_up(std::size_t(k) * k * sizeof(double), std::size_t(256));
+  const std::size_t s_b = round_up(std::size_t(k) * sizeof(__nv_bfloat16), std::size_t(256));
+  io.resize(x_b + w_b + h_b + s_b);
+  auto* d_x = reinterpret_cast<__nv_bfloat16*>(io.at(0));
+  auto* d_w = reinterpret_cast<float*>(io.at(x_b));
+  auto* d_h = reinterpret_cast<double*>(io.at(x_b + w_b));
+  auto* d_xrms = reinterpret_cast<__nv_bfloat16*>(io.at(x_b + w_b + h_b));
+  CUDA_CHECK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+
+  layout::Layout lay;
+  lay.rows = total_rows;
+  lay.segments = {
+      layout::Segment{.begin = 0, .end = rows_v, .kind = layout::Kind::video},
+      layout::Segment{.begin = rows_v, .end = total_rows, .kind = layout::Kind::audio},
+  };
+  hess::record_layout(cap, 0, d_x, total_rows, 0, lay, stream);
+  cap.finalize(stream);
+
+  const auto sv = cap.stats(0, int(hess::Modality::video));
+  const auto sa = cap.stats(0, int(hess::Modality::audio));
+  check::require(sv.tokens == std::uint64_t(rows_v) && sa.tokens == std::uint64_t(rows_a),
+                 "bimodal AV 98.5%/1.5% token counts mismatch");
+  check::require(sv.diag_rms_rel_err < 1e-3 && sa.diag_rms_rel_err < 1e-3,
+                 "bimodal AV 50x channel Hessian diag error too high");
+
+  const auto v_man = hess::read_manifest(out_dir / "video");
+  const auto a_man = hess::read_manifest(out_dir / "audio");
+  std::vector<double> hv_full, ha_full;
+  unpack_upper_to_full_f64_host(hess::load_upper_tri(out_dir / "video", v_man[0]), k, hv_full);
+  unpack_upper_to_full_f64_host(hess::load_upper_tri(out_dir / "audio", a_man[0]), k, ha_full);
+
+  std::vector<double> diag_v(k), diag_a(k), h_mix(std::size_t(k) * k);
+  for (int c = 0; c < k; ++c) {
+    diag_v[c] = std::max(hv_full[std::size_t(c) * k + c], 1e-8);
+    diag_a[c] = std::max(ha_full[std::size_t(c) * k + c], 1e-8);
+  }
+  // Audio outlier channels 0..3 must reflect the ~50x spike vs video.
+  check::require(std::sqrt(diag_a[0] / diag_v[0]) > 25.0, "50x audio channel outlier not captured in H_a");
+  const auto av_sc = hess::build_av_act_scales(diag_v, diag_a, 0.15f, 4.0f);
+  const float rv0 = static_cast<float>(std::sqrt(diag_v[0]));
+  const float rav0 = __bfloat162float(av_sc[0]);
+  const float expected0 = std::sqrt(0.85f * rv0 * rv0 + 0.15f * (4.0f * rv0) * (4.0f * rv0));
+  check::require(std::fabs(rav0 - expected0) / expected0 < 0.02f, "bimodal AV scale must cap 50x spike at ratio_cap=4");
+
+  for (std::size_t i = 0; i < h_mix.size(); ++i) h_mix[i] = 0.85 * hv_full[i] + 0.15 * ha_full[i];
+
+  std::vector<float> w(std::size_t(n) * k);
+  for (float& v : w) v = dist(rng) * 0.08f;
+  // 150x weight spikes aligned with the bimodal channels.
+  w[0 * k + 0] = 12.0f;
+  w[1 * k + 1] = -12.0f;
+  w[2 * k + 2] = 12.0f;
+  w[3 * k + 3] = -12.0f;
+
+  CUDA_CHECK(cudaMemcpyAsync(d_w, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_h, h_mix.data(), h_mix.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_xrms, av_sc.data(), av_sc.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+
+  Engine eng(n, k, 32);
+  Int4Config icfg;
+  icfg.rank = 16;
+  icfg.outer_iters = 2;
+  const auto iout = eng.calibrate_int4_layer(d_w, d_xrms, d_h, n, k, icfg, stream);
+  check::require(std::isfinite(iout.final_rel_err) && iout.final_rel_err < iout.baseline_rtn_rel_err,
+                 "bimodal AV 150x-spike INT4 GPTQ must be finite and beat RTN");
+
+  Nvfp4Config ncfg;
+  ncfg.rank = 16;
+  ncfg.outer_iters = 2;
+  ncfg.use_smooth = true;
+  ncfg.smooth_alpha = 0.5f;
+  const auto nout = eng.calibrate_nvfp4_layer(d_w, d_xrms, d_h, n, k, ncfg, stream);
+  check::require(std::isfinite(nout.final_rel_err) && std::isfinite(nout.global_scale) &&
+                     nout.final_rel_err < nout.baseline_rtn_rel_err,
+                 "bimodal AV 150x-spike NVFP4 GPTQ must be finite and beat RTN");
+
+  const std::array<float, 4> alphas = {0.25f, 0.50f, 0.75f, 0.85f};
+  constexpr int m_vid_cal = 98;
+  const auto ares = eng.search_smooth_alpha(d_w, d_xrms, d_x + std::size_t(rows_v - m_vid_cal) * k, m_vid_cal, rows_a,
+                                            0.25f, n, k, ActQuant::int4_h256, alphas, 0.125f, 16.0f, stream);
+  check::require(std::isfinite(ares.best_alpha) && std::isfinite(ares.best_rel_mse) && ares.best_rel_mse >= 0.0,
+                 "bimodal AV search_smooth_alpha must return finite result");
+
+  std::filesystem::remove_all(out_dir, ec);
+  std::printf("PASS bimodal_av_outlier_oracle: int4=%.4f<%.4f nvfp4=%.4f<%.4f best_alpha=%.2f\n",
+              iout.final_rel_err, iout.baseline_rtn_rel_err, nout.final_rel_err, nout.baseline_rtn_rel_err,
+              ares.best_alpha);
+}
+
 }
 
 int main() {
@@ -1378,6 +1507,7 @@ int main() {
     test_av_scales_centered_smooth_and_post_svd_s2(stream);
     test_fp64_gptq_oracle(stream);
     test_synthetic_engine_and_guards(stream);
+    test_bimodal_av_outlier_oracle(stream);
 
     const std::filesystem::path hess_dir = os::env_var("H3_HESSIANS_DIR");
     const std::filesystem::path ckpt_path = [] {

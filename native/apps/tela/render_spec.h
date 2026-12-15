@@ -99,6 +99,7 @@ struct OwnedOutput {
     return v;
   }
 };
+OwnedOutput copy_output(const tela_outputs& out);
 
 struct ScopedTempFiles {
   std::vector<std::filesystem::path> paths;

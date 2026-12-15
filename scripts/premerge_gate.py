@@ -95,6 +95,7 @@ def step_lint() -> None:
         "scripts/test_style_scan.py",
         "scripts/test_profile_mem.py",
         "scripts/test_check_spills.py",
+        "scripts/test_check_cuda_sanitizers.py",
     ):
         _run([py, self_test])
     _run([py, "-m", "unittest", "discover", "-s", "comfyui", "-p", "test_*.py", "-v"])
@@ -108,14 +109,10 @@ def step_gpu(build_dir: Path, filt: str | None, baseline: str) -> None:
     if filt:
         l0_cmd += ["-R", filt]
     _run(l0_cmd)
-    san_py = ROOT / "scripts" / "check_cuda_sanitizers.py"
-    if san_py.is_file():
-        san_cmd = [py, str(san_py), "--build", str(build_dir)]
-        if filt:
-            san_cmd += ["--filter", filt]
-        _run(san_cmd)
-    elif (ROOT / "scripts" / "racecheck.sh").is_file() and os.name != "nt":
-        _run(["bash", "scripts/racecheck.sh", str(build_dir)])
+    san_cmd = [py, str(ROOT / "scripts" / "check_cuda_sanitizers.py"), "--build", str(build_dir)]
+    if filt:
+        san_cmd += ["--filter", filt]
+    _run(san_cmd)
 
 
 def has_nvidia_gpu() -> bool:
