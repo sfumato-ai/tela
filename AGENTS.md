@@ -53,6 +53,15 @@ Every agent touching a model, kernel, sampler, VAE, quantizer, or visual feature
    - **`What is being tested:`** what the renders compare or prove.
    - **`1:1 crop & video verdict:`** every defect observed after opening the real `.mp4`/`.png` + 1:1 start/mid/end crops (or `0 defects on 1:1 start/mid/end crops`).
 
+## Mandatory Quantization & Calibration Law
+
+Every agent or contributor capturing Hessians, exporting 4-bit weights (`INT4` / `NVFP4`), or publishing quantized model cards **MUST follow these rules without exception**:
+
+1. **Calibrate every checkpoint on its own weights (NEVER transfer Hessians):** Each model, variant, or fine-tune (e.g., Official Base `minimax_h3_ref2va`, `fl2va`, `h3-image`, `Viggle-Remake`, `Singularity`) **MUST** run `--capture-hessians <fresh_dir>` directly against that exact checkpoint (and folded LoRA, if baking one). Reusing Hessians from a fine-tune on a base checkpoint (or vice versa) causes `+2.5–3.0 dB` audio loudness drift and is strictly forbidden.
+2. **Use the public calibration suite (`sfumato-ai/tela-calibration-suite`):** Calibrate audio-video DiT checkpoints across the full **64-clip AV corpus** (`>= 100k` audio tokens) and image DiT checkpoints across the **32-still corpus** from [`sfumato-ai/tela-calibration-suite`](https://huggingface.co/datasets/sfumato-ai/tela-calibration-suite) — never 2–4 ad-hoc prompts.
+3. **Default recipe (`K=0`):** Export pure 4-bit (`K=0`, zero kept INT8 blocks) with **`--av-lambda 0.25`** for `--format int4` (W4A8) and **`--av-lambda 0.35`** for `--format nvfp4`. `--keep-int8-blocks` is an optional power-user flag (verified bug-free via `K=49` convergence, but partial mid-block subsets like `K=8` can introduce `+1.5–2.8 dB` whisper loudness drift via non-monotonic 6-step error cancellation).
+4. **True-parent audio + visual audit & mandatory HF model cards:** Measure every export apples-to-apples against its exact INT8/BF16 parent on locked canonical scenes (`Cara` speech + whisper + `2 · crush` forced/gen) across video (eye-checked 1:1 512px crops, PSNR/SSIM) and audio (`|ΔdBFS| <= 1.0 dB`, `env_r`, `MR-STFT`, spectral centroid `<= ±6%`). Every published HuggingFace quantized model card **MUST** include the exact verbatim `tela render --capture-hessians` and `tela quantize` CLI commands used to produce each file, the BEFORE vs AFTER error table, and a link to `sfumato-ai/tela-calibration-suite`.
+
 ## Pre-Merge Gates & Code Discipline
 
 - **Single-command verification gate (SSOT):** Run **`python3 scripts/premerge_gate.py --build build --mode <lint|cpu|gpu|auto>`** (`lint`: `style_scan --strict`, `perf_lint --strict`, all `scripts/test_*.py`, `comfyui` unittest; `cpu`: `lint` + 0-skip `ctest -L cpu` under `CUDA_VISIBLE_DEVICES=""` incl. `c_abi_smoke`/`abi_exports`/`c_abi_concurrency`/`fuzz_corpus_replay`/`engine_serve` + `5×` `ctest -L mt`; `gpu`: `cpu` + `check_spills.py --strict-hot` + `ctest -L l0` + CUDA sanitizers). Full build & multi-arch steps live in **[CONTRIBUTING.md Step 2](CONTRIBUTING.md#step-2--build--local-gates)**.
