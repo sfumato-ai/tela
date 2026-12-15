@@ -109,7 +109,7 @@ int read_json_int_in_range(const nlohmann::json& v, const char* param, int lo, i
                      param);
   if (v.is_number_unsigned()) {
     const std::uint64_t u = v.get<std::uint64_t>();
-    if ((lo >= 0 && u < static_cast<std::uint64_t>(lo)) || u > static_cast<std::uint64_t>(hi))
+    if ((lo >= 0 && u < static_cast<std::uint64_t>(lo)) || hi < 0 || u > static_cast<std::uint64_t>(hi))
       throw BadRequest("'" + std::string(param) + "' must be in " + std::to_string(lo) + ".." + std::to_string(hi),
                        param);
     return static_cast<int>(u);
@@ -129,12 +129,12 @@ std::optional<std::string_view> find_multipart_field_ci(const httplib::FormField
   return found;
 }
 
-std::string field_content_type(const httplib::FormField& field) {
+std::string_view field_content_type(const httplib::FormField& field) noexcept {
   const auto it = field.headers.find("Content-Type");
-  return it != field.headers.end() ? it->second : std::string{};
+  return it != field.headers.end() ? std::string_view(it->second) : std::string_view{};
 }
 
-bool is_binary_upload_content_type(std::string_view ct) noexcept {
+bool is_binary_upload_content_type(std::string_view ct) {
   const std::string low = ascii_lower(parse::trim(ct.substr(0, ct.find(';'))));
   return low.starts_with("image/") || low.starts_with("video/") || low.starts_with("audio/") ||
          low == "application/octet-stream" || low == "application/x-safetensors" ||
@@ -156,22 +156,23 @@ bool looks_like_binary_media(std::string_view bytes) noexcept {
   return false;
 }
 
-bool is_binary_field(const httplib::FormField& field) noexcept {
+bool is_binary_field(const httplib::FormField& field) {
   return is_binary_upload_content_type(field_content_type(field)) || looks_like_binary_media(field.content);
 }
 
 std::string materialize_or_resolve_field(const MediaResolver& resolver, const httplib::FormField& field,
                                          std::string_view param, std::string_view fallback_ext = ".png") {
-  const std::string ct = field_content_type(field);
-  if (is_binary_upload_content_type(ct) || looks_like_binary_media(field.content))
-    return resolver.materialize_upload(param, field.content, {}, ct, fallback_ext);
+  if (is_binary_field(field))
+    return resolver.materialize_upload(param, field.content, {}, field_content_type(field), fallback_ext);
   return resolver.resolve_media(param, field.content, fallback_ext);
 }
 
+bool is_image_ref_field(std::string_view norm) noexcept {
+  return norm == "image" || norm == "image[]" || norm == "images" || norm == "ref" || norm == "refs";
+}
+
 std::optional<std::string_view> video_ref_fallback_ext(std::string_view norm) noexcept {
-  if (norm == "input_reference" || norm == "ref" || norm == "refs" || norm == "image" || norm == "images" ||
-      norm == "image[]")
-    return ".png";
+  if (norm == "input_reference" || is_image_ref_field(norm)) return ".png";
   if (norm == "video" || norm == "videos") return ".mp4";
   if (norm == "audio" || norm == "audios") return ".wav";
   return std::nullopt;
@@ -655,6 +656,31 @@ void resolve_model_or_default(const serve_detail::ServerCore& s, std::optional<s
   if (s.backend.resolve_spec) mspec = s.backend.resolve_spec({});
 }
 
+void resolve_json_model(const serve_detail::ServerCore& s, nlohmann::json& j, std::string_view fallback_model,
+                        std::string& dst_model, const engine::Family*& family,
+                        std::optional<engine::ModelSpec>& mspec) {
+  std::optional<std::string> req_model;
+  if (j.contains("model") && !j["model"].is_null()) {
+    if (!j["model"].is_string()) throw BadRequest("'model' must be a string", "model");
+    req_model = j["model"].get<std::string>();
+    j.erase("model");
+  }
+  resolve_model_or_default(s, req_model ? std::optional<std::string_view>(*req_model) : std::nullopt, fallback_model,
+                           dst_model, family, mspec);
+}
+
+void preflight_validate_spec(const RenderSpec& spec, const engine::Family* family,
+                             const std::optional<engine::ModelSpec>& mspec) {
+  const engine::ModelSpec* sp = mspec ? &*mspec : nullptr;
+  if (const RefBundle parsed_refs = parse_refs(spec.refs); parsed_refs.has_prompt_refs()) {
+    std::vector<std::string> check_opts = spec.options;
+    check_opts.push_back("prompt-refs=" + prompt_refs_value(parsed_refs));
+    preflight_validate_options(check_opts, family, sp);
+  } else {
+    preflight_validate_options(spec.options, family, sp);
+  }
+}
+
 void parse_image_multipart(serve_detail::ServerCore& s, const httplib::Request& req, const MediaResolver& resolver,
                            ParsedImageRequest& out) {
   resolve_model_or_default(s, find_multipart_field_ci(req.form.fields, "model"), {}, out.spec.model, out.family, out.mspec);
@@ -681,7 +707,7 @@ void parse_image_multipart(serve_detail::ServerCore& s, const httplib::Request& 
       out.spec.output_compression = c;
     } else if (norm == "stream") {
       if (parse::toggle("stream", ascii_lower(field.content))) throw BadRequest("stream=true is not supported", "stream");
-    } else if (norm == "image" || norm == "image[]" || norm == "images" || norm == "ref" || norm == "refs") {
+    } else if (is_image_ref_field(norm)) {
       out.spec.refs.push_back(materialize_or_resolve_field(resolver, field, k, ".png"));
     } else if (norm == "mask" || norm == "inpaint_mask") {
       assign_multipart_mask(out.mask_path, materialize_or_resolve_field(resolver, field, k, ".png"), k);
@@ -698,7 +724,7 @@ void parse_image_multipart(serve_detail::ServerCore& s, const httplib::Request& 
   apply_http_geometry(out.spec, size_val, width_val, height_val, out.family, resolver);
   for (const auto& [k, f] : req.form.files) {
     const std::string norm = ascii_lower(k);
-    if (norm == "image" || norm == "image[]" || norm == "images" || norm == "ref" || norm == "refs") {
+    if (is_image_ref_field(norm)) {
       out.spec.refs.push_back(resolver.materialize_upload(k, f.content, f.filename, f.content_type, ".png"));
     } else if (norm == "mask" || norm == "inpaint_mask") {
       assign_multipart_mask(out.mask_path, resolver.materialize_upload(k, f.content, f.filename, f.content_type, ".png"), k);
@@ -711,14 +737,7 @@ void parse_image_multipart(serve_detail::ServerCore& s, const httplib::Request& 
 void parse_image_json(serve_detail::ServerCore& s, const httplib::Request& req, const MediaResolver& resolver,
                       bool is_edit, ParsedImageRequest& out) {
   nlohmann::json j = parse_json_object(req.body);
-  std::optional<std::string> req_model;
-  if (j.contains("model") && !j["model"].is_null()) {
-    if (!j["model"].is_string()) throw BadRequest("'model' must be a string", "model");
-    req_model = j["model"].get<std::string>();
-    j.erase("model");
-  }
-  resolve_model_or_default(s, req_model ? std::optional<std::string_view>(*req_model) : std::nullopt, {},
-                           out.spec.model, out.family, out.mspec);
+  resolve_json_model(s, j, {}, out.spec.model, out.family, out.mspec);
   auto take_str = [&](const char* k, std::string& dst) {
     if (!j.contains(k) || j[k].is_null()) return;
     if (!j[k].is_string()) throw BadRequest("'" + std::string(k) + "' must be a string", k);
@@ -786,13 +805,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   wire_mask(s, parsed.spec, parsed.mask_path, temps, parsed.family, parsed.mask_suffix, is_edit);
   parsed.spec.frames = 1;
   validate_spec_geometry(parsed.spec);
-  if (const RefBundle parsed_refs = parse_refs(parsed.spec.refs); parsed_refs.has_prompt_refs()) {
-    std::vector<std::string> check_opts = parsed.spec.options;
-    check_opts.push_back("prompt-refs=" + prompt_refs_value(parsed_refs));
-    preflight_validate_options(check_opts, parsed.family, parsed.mspec ? &*parsed.mspec : nullptr);
-  } else {
-    preflight_validate_options(parsed.spec.options, parsed.family, parsed.mspec ? &*parsed.mspec : nullptr);
-  }
+  preflight_validate_spec(parsed.spec, parsed.family, parsed.mspec);
   if (!s.backend.render) throw std::runtime_error("render backend not configured");
 
   const std::string ext = (parsed.output_format == "jpeg") ? ".jpg" : (parsed.output_format == "webp" ? ".webp" : ".png");
@@ -809,10 +822,16 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   s.active_image_renders.fetch_add(1, std::memory_order_acq_rel);
   const ScopeGuard image_render_guard{[&] { s.active_image_renders.fetch_sub(1, std::memory_order_acq_rel); }};
   for (int i = 0; i < parsed.count; ++i) {
+    if (s.draining.load(std::memory_order_acquire))
+      throw BadRequest("server is shutting down", std::nullopt, 503, "service_unavailable");
     RenderSpec item_spec = parsed.spec;
-    item_spec.seed = base_seed != 0
-                         ? (((base_seed - 1ULL + static_cast<std::uint64_t>(i)) % 0xFFFFFFFFULL) + 1ULL)
-                         : random_seed();
+    if (base_seed == 0) {
+      item_spec.seed = random_seed();
+    } else {
+      std::uint64_t derived = base_seed + static_cast<std::uint64_t>(i);
+      if (derived < base_seed) ++derived;
+      item_spec.seed = derived;
+    }
     const std::string img_id = next_id(s, "img");
     const fs::path out_path = s.work_dir / (img_id + ext);
     item_spec.out = out_path.string();
@@ -866,8 +885,8 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
     } else if (const auto ext = video_ref_fallback_ext(norm)) {
       spec.refs.push_back(materialize_or_resolve_field(resolver, field, k, *ext));
     } else if (norm == "mask" || norm == "inpaint_mask") {
-      const std::string low = ascii_lower(field.content);
-      if (norm == "mask" && (low == "off" || low == "none")) {
+      if (norm == "mask" && field.content.size() <= 4 && !is_binary_field(field) &&
+          (ascii_lower(field.content) == "off" || ascii_lower(field.content) == "none")) {
         apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, out.family, &resolver);
       } else {
         assign_multipart_mask(out.mask_path, materialize_or_resolve_field(resolver, field, k, ".png"), k);
@@ -898,14 +917,7 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
 void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, const MediaResolver& resolver,
                       std::string_view fallback_model, RenderSpec& spec, ParsedVideoRequest& out) {
   nlohmann::json j = parse_json_object(req.body);
-  std::optional<std::string> req_model;
-  if (j.contains("model") && !j["model"].is_null()) {
-    if (!j["model"].is_string()) throw BadRequest("'model' must be a string", "model");
-    req_model = j["model"].get<std::string>();
-    j.erase("model");
-  }
-  resolve_model_or_default(s, req_model ? std::optional<std::string_view>(*req_model) : std::nullopt, fallback_model,
-                           spec.model, out.family, out.mspec);
+  resolve_json_model(s, j, fallback_model, spec.model, out.family, out.mspec);
   if (j.contains("input_reference") && !j["input_reference"].is_null()) {
     const auto& ir = j["input_reference"];
     if (ir.is_string()) {
@@ -942,13 +954,6 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       throw BadRequest("video job not found: " + std::string(remix_from), "video_id", 404, "not_found");
     if (remix_src.status != serve_detail::ArtifactLookup::Status::ok || !remix_src.file)
       throw BadRequest("video job must be completed before remixing", "video_id", 400, "invalid_value");
-    const std::uint64_t n = s.seq.fetch_add(1, std::memory_order_relaxed) + 1;
-    const fs::path copied = s.work_dir / ("in_" + std::to_string(n) + "_" + std::to_string(random_seed()) + ".mp4");
-    std::error_code cp_ec;
-    fs::copy_file(remix_src.file->path, copied, fs::copy_options::overwrite_existing, cp_ec);
-    if (cp_ec) throw std::runtime_error("cannot copy source video for remix: " + cp_ec.message());
-    rec->temp_inputs.paths.push_back(copied);
-    rec->spec.refs.push_back(copied.string());
     rec->remixed_from_video_id = std::string(remix_from);
   }
 
@@ -959,10 +964,12 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     parse_video_json(s, req, resolver, remix_src.model, rec->spec, parsed);
 
   if (!remix_from.empty()) {
-    if (!parsed.size_val && !parsed.width_val && !parsed.height_val) {
-      rec->spec.size = remix_src.size;
-      rec->spec.width = remix_src.width;
-      rec->spec.height = remix_src.height;
+    if (!parsed.size_val && !parsed.width_val && !parsed.height_val &&
+        !has_option_key(rec->spec.options, "megapixels")) {
+      if (!remix_src.size.empty())
+        apply_spec_field(rec->spec, "size", remix_src.size, SpecPolicy::http_upload, parsed.family, &resolver);
+      else
+        rec->spec.width = remix_src.width, rec->spec.height = remix_src.height;
     }
     if (rec->spec.frames == 0 && !rec->spec.seconds) {
       rec->spec.frames = remix_src.frames;
@@ -980,12 +987,16 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   if (rec->spec.frames == 0 && rec->spec.seconds)
     rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));
   validate_spec_geometry(rec->spec);
-  if (const RefBundle parsed_refs = parse_refs(rec->spec.refs); parsed_refs.has_prompt_refs()) {
-    std::vector<std::string> check_opts = rec->spec.options;
-    check_opts.push_back("prompt-refs=" + prompt_refs_value(parsed_refs));
-    preflight_validate_options(check_opts, parsed.family, parsed.mspec ? &*parsed.mspec : nullptr);
-  } else {
-    preflight_validate_options(rec->spec.options, parsed.family, parsed.mspec ? &*parsed.mspec : nullptr);
+  preflight_validate_spec(rec->spec, parsed.family, parsed.mspec);
+
+  if (!remix_from.empty()) {
+    const std::uint64_t n = s.seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    const fs::path copied = s.work_dir / ("in_" + std::to_string(n) + "_" + std::to_string(random_seed()) + ".mp4");
+    rec->temp_inputs.paths.push_back(copied);
+    std::error_code cp_ec;
+    fs::copy_file(remix_src.file->path, copied, fs::copy_options::overwrite_existing, cp_ec);
+    if (cp_ec) throw std::runtime_error("cannot copy source video for remix: " + cp_ec.message());
+    rec->spec.refs.insert(rec->spec.refs.begin(), copied.string());
   }
 
   rec->id = next_id(s, "vid");

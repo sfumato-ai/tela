@@ -1814,7 +1814,6 @@ void test_openai_100_parity_images_and_cors() {
   server.start();
   httplib::Client c("127.0.0.1", server.port());
 
-  // P1 #10: Browser JS/TS OpenAI SDK Stainless + Org/Project CORS headers
   const auto opt = c.Options("/v1/images/generations", httplib::Headers{{"Origin", "https://sdk.example.com"}});
   require(opt && opt->status == 204, "OPTIONS preflight returns 204");
   const std::string allow_hdrs = opt->get_header_value("Access-Control-Allow-Headers");
@@ -1825,7 +1824,6 @@ void test_openai_100_parity_images_and_cors() {
             std::string("CORS Access-Control-Allow-Headers missing ") + hdr + " (got: " + allow_hdrs + ")");
   }
 
-  // P0 B1 + P1 #9: safety_identifier, complexity, ImagesResponse model & background
   const auto r_b1 = c.Post("/v1/images/generations",
                            R"({"prompt":"portrait","safety_identifier":"u_hash_1","complexity":"high"})",
                            "application/json");
@@ -1834,7 +1832,6 @@ void test_openai_100_parity_images_and_cors() {
   require(j_b1["model"] == "minimax-h3-img.safetensors" && j_b1["background"] == "opaque",
           "ImagesResponse emits resolved model and background=opaque");
 
-  // P0 B5: 64-bit JSON truncation rejection on n and output_compression
   const int calls_before_bad = call_idx;
   for (const char* bad_n : {R"({"prompt":"x","n":4294967297})", R"({"prompt":"x","n":0})",
                             R"({"prompt":"x","n":11})", R"({"prompt":"x","n":true})",
@@ -1854,7 +1851,6 @@ void test_openai_100_parity_images_and_cors() {
   }
   require(call_idx == calls_before_bad, "invalid n/output_compression must never invoke backend");
 
-  // P0 B5: n=3 deterministic nonzero seeds + url response + atomic unwind on failure
   {
     seen_specs.clear();
     const auto r_n3 = c.Post("/v1/images/generations",
@@ -1868,6 +1864,18 @@ void test_openai_100_parity_images_and_cors() {
     require(cli::base64::decode(j_n3["data"][0]["b64_json"].get<std::string>()) == "IMG_100" &&
                 cli::base64::decode(j_n3["data"][2]["b64_json"].get<std::string>()) == "IMG_102",
             "n=3 returns distinct per-image b64_json payloads");
+
+    seen_specs.clear();
+    const auto r_s64_1 = c.Post("/v1/images/generations",
+                                R"({"prompt":"seed64-1","n":1,"seed":5000000000})", "application/json");
+    require(r_s64_1 && r_s64_1->status == 200 && seen_specs.size() == 1 && seen_specs[0].seed == 5000000000ULL,
+            "64-bit seed 5000000000 preserved intact on n=1");
+    seen_specs.clear();
+    const auto r_s64_2 = c.Post("/v1/images/generations",
+                                R"({"prompt":"seed64-2","n":2,"seed":5000000000})", "application/json");
+    require(r_s64_2 && r_s64_2->status == 200 && seen_specs.size() == 2 &&
+                seen_specs[0].seed == 5000000000ULL && seen_specs[1].seed == 5000000001ULL,
+            "64-bit seed 5000000000 increments to 5000000001 on n=2 without 32-bit truncation");
 
     const auto r_url = c.Post("/v1/images/generations",
                               R"({"prompt":"batch-url","n":2,"seed":50,"response_format":"url"})",
@@ -1898,7 +1906,6 @@ void test_openai_100_parity_images_and_cors() {
             "failed n=3 batch must unwind cleanly with zero leaked temp/staged artifacts");
   }
 
-  // P1 #9: HTTP output_compression end-to-end JPEG size difference
   {
     const auto r_lo = c.Post("/v1/images/generations",
                              R"({"prompt":"comp","output_format":"jpeg","output_compression":10})",
@@ -1912,7 +1919,6 @@ void test_openai_100_parity_images_and_cors() {
     require(bytes_lo.size() < bytes_hi.size(), "HTTP output_compression=10 produces smaller JPEG than 95");
   }
 
-  // P0 B2 + B1 + B5 + B7: filename-less multipart tuple (None, png, "image/png"), case-insensitive Model, n=2, safety_identifier
   {
     seen_specs.clear();
     const std::string b = "----TelaNoFilenameEdit";
@@ -1932,7 +1938,6 @@ void test_openai_100_parity_images_and_cors() {
     require(!seen_specs.empty() && seen_specs[0].refs.size() == 1 && fs::path(seen_specs[0].refs[0]).extension() == ".png",
             "filename-less multipart image materialized as .png");
 
-    // Plain local path in filename-less image field must STILL be rejected with 400!
     const std::string evil_body =
         "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nevil\r\n--" +
         b + "\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\n/etc/passwd\r\n--" + b + "--\r\n";
@@ -2014,7 +2019,6 @@ void test_openai_100_parity_videos_and_remix() {
     return last;
   };
 
-  // P0 B4: strict single-segment route matching (404 vs 405)
   require(c.Get("/v1/models/a/b")->status == 404, "GET /v1/models/a/b returns 404");
   require(c.Get("/v1/videos/vid_1/unknown")->status == 404, "GET /v1/videos/{id}/unknown returns 404");
   require(c.Post("/v1/videos/vid_1/unknown", "{}", "application/json")->status == 404,
@@ -2028,7 +2032,6 @@ void test_openai_100_parity_videos_and_remix() {
   require(r_vid_post && r_vid_post->status == 405 && r_vid_post->get_header_value("Allow") == "GET, DELETE",
           "POST /v1/videos/{id} returns 405 Allow: GET, DELETE");
 
-  // P1 #8: Video.prompt, non-empty default size & seconds while queued, custom mspec->default_fps (16fps)
   {
     const auto r_def = c.Post("/v1/videos", R"({"prompt":"default-fields"})", "application/json");
     require(r_def && r_def->status == 202, "omitted size/seconds returns 202");
@@ -2045,12 +2048,10 @@ void test_openai_100_parity_videos_and_remix() {
     require(wait_status(j_fps["id"].get<std::string>(), "completed")["status"] == "completed", "fps16 completed");
   }
 
-  // P0 B2 + B3 + B7: filename-less multipart tuple, input_reference[image_url], file_id 400, -F video=@, upload_only OptionDef, multipart mask
   {
     const std::string b = "----TelaVidMulti";
     const std::string data_uri = "data:image/png;base64," + cli::base64::encode(fake_png);
 
-    // Filename-less input_reference tuple (None, png, "image/png") + case-insensitive Model + -F video=@ + first_frame + RGBA mask
     const std::string mp_body =
         "--" + b + "\r\nContent-Disposition: form-data; name=\"Model\"\r\n\r\nminimax-h3-ref2va-int4\r\n--" +
         b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nfull-multipart-vid\r\n--" +
@@ -2065,7 +2066,7 @@ void test_openai_100_parity_videos_and_remix() {
         b + "\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\nContent-Type: image/png\r\n\r\n" +
         rgba_png + "\r\n--" + b + "--\r\n";
     const auto r_mp = c.Post("/v1/videos", mp_body, "multipart/form-data; boundary=" + b);
-    require(r_mp && r_mp->status == 202, "multipart videos with B2+B3+B7 returns 202: " + (r_mp ? r_mp->body : "null"));
+    require(r_mp && r_mp->status == 202, "multipart videos returns 202: " + (r_mp ? r_mp->body : "null"));
     const std::string mp_id = nlohmann::json::parse(r_mp->body)["id"].get<std::string>();
     require(wait_status(mp_id, "completed")["status"] == "completed", "multipart video completed");
     {
@@ -2080,7 +2081,6 @@ void test_openai_100_parity_videos_and_remix() {
       require(mv.find("mask_alpha_") != std::string::npos, "multipart video mask wired through wire_mask RGBA conversion");
     }
 
-    // Multipart input_reference[file_id] -> 400 invalid_value
     const std::string mp_fid =
         "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n--" +
         b + "\r\nContent-Disposition: form-data; name=\"input_reference[file_id]\"\r\n\r\nfile-abc\r\n--" + b + "--\r\n";
@@ -2088,7 +2088,6 @@ void test_openai_100_parity_videos_and_remix() {
     require(r_fid && r_fid->status == 400 && nlohmann::json::parse(r_fid->body)["error"]["code"] == "invalid_value",
             "multipart input_reference[file_id] rejected with 400 invalid_value");
 
-    // Multipart unknown/non-upload_only file rejected with 400
     const std::string mp_bad_file =
         "--" + b + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n--" +
         b + "\r\nContent-Disposition: form-data; name=\"steps\"; filename=\"s.txt\"\r\nContent-Type: text/plain\r\n\r\n4\r\n--" +
@@ -2096,7 +2095,6 @@ void test_openai_100_parity_videos_and_remix() {
     const auto r_bf = c.Post("/v1/videos", mp_bad_file, "multipart/form-data; boundary=" + b);
     require(r_bf && r_bf->status == 400, "file upload on non-upload_only option rejected with 400");
 
-    // JSON ImageInputReferenceParam object (image_url OK, file_id 400)
     const auto r_jobj = c.Post(
         "/v1/videos",
         nlohmann::json{{"prompt", "json-ref-obj"}, {"frames", 16}, {"input_reference", {{"image_url", data_uri}}}}.dump(),
@@ -2112,7 +2110,6 @@ void test_openai_100_parity_videos_and_remix() {
             "JSON input_reference {file_id} returns 400 invalid_value");
   }
 
-  // P0 B6 + P1 #8: failed job completed_at=null + content 400 video_failed; in_progress poll header + 409 x-should-retry:false
   {
     {
       std::lock_guard<std::mutex> lk(mu);
@@ -2135,7 +2132,6 @@ void test_openai_100_parity_videos_and_remix() {
     require(fail_remix && fail_remix->status == 400, "POST /remix on failed job returns 400");
   }
 
-  // Active in_progress job: openai-poll-after-ms: 1000, /content 409 + x-should-retry: false, DELETE 409 + x-should-retry: false
   {
     {
       std::lock_guard<std::mutex> lk(mu);
@@ -2172,11 +2168,9 @@ void test_openai_100_parity_videos_and_remix() {
     require(g_done && g_done->get_header_value("openai-poll-after-ms").empty(),
             "completed Video omits openai-poll-after-ms");
 
-    // P0 B4: POST /v1/videos/{id}/remix — missing 404, completed 202 + safe after parent deletion!
     require(c.Post("/v1/videos/vid_missing/remix", R"({"prompt":"x"})", "application/json")->status == 404,
             "POST /remix on missing video returns 404");
 
-    // Enqueue a blocker so remix stays queued while we DELETE the parent!
     {
       std::lock_guard<std::mutex> lk(mu);
       hold = true;
@@ -2198,7 +2192,6 @@ void test_openai_100_parity_videos_and_remix() {
             "remix Video records remixed_from_video_id, prompt, and inherits parent size");
     const std::string id_rmx = j_rmx["id"].get<std::string>();
 
-    // Delete parent BEFORE remix runs — copied artifact must remain intact!
     const auto del_parent = c.Delete("/v1/videos/" + id_hold);
     require(del_parent && del_parent->status == 200, "DELETE parent video while remix is queued succeeds");
     {
@@ -2213,11 +2206,33 @@ void test_openai_100_parity_videos_and_remix() {
       require(captured_remix_ref_bytes == fake_mp4,
               "remix backend received intact copied parent MP4 bytes even after parent DELETE");
     }
+
+    const auto r_mp_parent = c.Post("/v1/videos", R"({"prompt":"mp-parent","size":"1.0mp","frames":16})", "application/json");
+    require(r_mp_parent && r_mp_parent->status == 202, "enqueue 1.0mp parent video");
+    const std::string id_mp_parent = nlohmann::json::parse(r_mp_parent->body)["id"].get<std::string>();
+    require(wait_status(id_mp_parent, "completed")["status"] == "completed", "1.0mp parent completed");
+
+    const std::size_t files_before_bad_rmx = count_dir_files(tmp.dir / "work");
+    const auto r_bad_rmx = c.Post("/v1/videos/" + id_mp_parent + "/remix", R"({"prompt":"x","unknown_key":1})",
+                                  "application/json");
+    require(r_bad_rmx && r_bad_rmx->status == 400, "invalid remix request fails with 400");
+    require(count_dir_files(tmp.dir / "work") == files_before_bad_rmx,
+            "invalid remix request must not copy parent video or leak temp files");
+
+    const auto r_mp_rmx = c.Post("/v1/videos/" + id_mp_parent + "/remix", R"({"prompt":"mp-remix"})", "application/json");
+    require(r_mp_rmx && r_mp_rmx->status == 202, "remix of 1.0mp parent returns 202");
+    const std::string id_mp_rmx = nlohmann::json::parse(r_mp_rmx->body)["id"].get<std::string>();
+    require(wait_status(id_mp_rmx, "completed")["status"] == "completed", "1.0mp remix completed");
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      const cli::RenderSpec& sp = captured_specs.back();
+      require(sp.size == "1.0mp" && cli::find_option_value(sp.options, "megapixels") == "1.0",
+              "remix inherits 1.0mp size with megapixels=1.0 option intact");
+    }
   }
 
   server.stop();
 
-  // P1 #8: delete_video reaps expired jobs and returns 404 instead of 200
   {
     cli::RenderBackend ttl_backend;
     ttl_backend.default_model = "h3-test";
@@ -2246,6 +2261,8 @@ void test_openai_100_parity_videos_and_remix() {
     }
     require(exp_ts > 0, "expiring job completed with expires_at");
     while (cli::unix_now() < exp_ts) std::this_thread::yield();
+    const auto ev_exp = tc.Get("/v1/videos/" + exp_id + "/events");
+    require(ev_exp && ev_exp->status == 404, "GET /events on expired video job reaps and returns 404");
     const auto del_exp = tc.Delete("/v1/videos/" + exp_id);
     require(del_exp && del_exp->status == 404, "DELETE on expired video job reaps and returns 404");
     ttl_server.stop();

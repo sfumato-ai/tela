@@ -211,6 +211,7 @@ void serve_detail::ServerCore::handle_video_events(httplib::Response& res, std::
   std::shared_ptr<VideoRecord> rec;
   {
     std::lock_guard<std::mutex> lk(jobs_mu);
+    reap_expired_locked(*this);
     const auto it = jobs.find(std::string(id));
     if (it == jobs.end()) {
       serve_detail::send_json(res, 404, serve_detail::openai_error(404, "video job not found: " + std::string(id), "id"));
