@@ -2013,7 +2013,7 @@ void test_openai_100_parity_videos_and_remix() {
       const auto g = c.Get("/v1/videos/" + id);
       require(g && g->status == 200, "GET /v1/videos/{id} 200");
       last = nlohmann::json::parse(g->body);
-      if (last["status"] == want) return last;
+      if (last["status"].get<std::string>() == want) return last;
       std::this_thread::yield();
     }
     return last;
