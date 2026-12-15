@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/base64.h"
 #include "core/cuda_raii.h"
 #include "core/log.h"
 #include "core/ring.h"
@@ -66,7 +67,9 @@ void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t*
 void resize_rgb(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h);
 void downsample_rgb_box(const std::uint8_t* src, int src_w, int src_h, std::uint8_t* dst, int dst_w, int dst_h);
 std::vector<std::uint8_t> make_placeholder_rgb(int w, int h);
-std::string base64_encode(const std::uint8_t* data, std::size_t len);
+inline std::string base64_encode(const std::uint8_t* data, std::size_t len) {
+  return (!data || len == 0) ? std::string{} : tela::base64::encode(data, len);
+}
 bool supports_kitty_graphics(std::string_view proto, std::string_view kitty_window_id, std::string_view term_program,
                              std::string_view term, std::string_view no_color,
                              std::string_view tmux = {}, std::string_view sty = {});

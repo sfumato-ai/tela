@@ -466,15 +466,6 @@ void test_paths_env_tty(int argc, char** argv) {
 }
 
 void test_subprocess() {
-  std::FILE* pipe = os::popen_cmd("echo tela_os_popen_ok", "r");
-  require(pipe != nullptr, "popen_cmd succeeded");
-  char buf[128] = {};
-  const std::size_t got = std::fread(buf, 1, sizeof(buf) - 1, pipe);
-  const int rc = os::pclose_cmd(pipe);
-  require(rc == 0, "pclose_cmd returned 0, got " + std::to_string(rc));
-  require(std::string(buf, got).find("tela_os_popen_ok") != std::string::npos, "popen_cmd captured output");
-  require(os::pclose_cmd(nullptr) == -1, "pclose_cmd(nullptr) returns -1");
-
   const std::string token = "sfumato-stdin-check\n";
 #ifdef _WIN32
   const std::vector<std::string> ok_cmd = {"findstr.exe", "/C:sfumato-stdin-check"};

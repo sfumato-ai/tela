@@ -12,6 +12,7 @@
 
 namespace tela::kernels {
 
+#if defined(__CUDACC__)
 __host__ __device__ __forceinline__ bool is_aligned8(const void* p) noexcept {
   return (reinterpret_cast<std::uintptr_t>(p) & 7u) == 0u;
 }
@@ -52,6 +53,7 @@ struct FastDiv {
     r = n - q * d;
   }
 };
+#endif
 
 template <class Fn>
 inline void dispatch_bool(bool flag, Fn&& fn) {

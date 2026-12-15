@@ -52,20 +52,16 @@ std::uint8_t linear_to_srgb_u8(float x) {
   return static_cast<std::uint8_t>(std::clamp(s * 255.0f, 0.0f, 255.0f) + 0.5f);
 }
 
-#ifdef _WIN32
-constexpr int k_stderr_fd = 2;
 std::atomic<int> g_hud_tty_fd{-1};
 std::atomic<bool> g_cli_signals_installed{false};
+static_assert(std::atomic<int>::is_always_lock_free);
 
+#ifdef _WIN32
+constexpr int k_stderr_fd = 2;
 BOOL WINAPI win_ctrl_handler(DWORD ctrl) {
   if (ctrl != CTRL_C_EVENT && ctrl != CTRL_BREAK_EVENT) return FALSE;
   if (const int fd = g_hud_tty_fd.load(std::memory_order_relaxed); fd >= 0) (void)::_write(fd, "\x1b[?25h\n", 7);
   ::_exit(130);
-}
-void install_signal_handlers(int tty_fd) { g_hud_tty_fd.store(tty_fd, std::memory_order_release); }
-void restore_signal_handlers() {
-  const int fd = (g_cli_signals_installed.load(std::memory_order_acquire) && os::is_tty(k_stderr_fd)) ? k_stderr_fd : -1;
-  g_hud_tty_fd.store(fd, std::memory_order_release);
 }
 void query_term_size(int, int& cols, int& rows) {
   CONSOLE_SCREEN_BUFFER_INFO csbi{};
@@ -82,18 +78,9 @@ void query_term_size(int, int& cols, int& rows) {
 #define TELA_OPEN_NULL() ::_open("NUL", _O_WRONLY)
 #else
 constexpr int k_stderr_fd = STDERR_FILENO;
-std::atomic<int> g_hud_tty_fd{-1};
-std::atomic<bool> g_cli_signals_installed{false};
-static_assert(std::atomic<int>::is_always_lock_free);
-
 void hud_signal_handler(int sig) {
   if (const int fd = g_hud_tty_fd.load(std::memory_order_relaxed); fd >= 0) { const ssize_t r = ::write(fd, "\x1b[?25h\n", 7); (void)r; }
   ::_exit(128 + sig);
-}
-void install_signal_handlers(int tty_fd) { g_hud_tty_fd.store(tty_fd, std::memory_order_release); }
-void restore_signal_handlers() {
-  const int fd = (g_cli_signals_installed.load(std::memory_order_acquire) && os::is_tty(k_stderr_fd)) ? k_stderr_fd : -1;
-  g_hud_tty_fd.store(fd, std::memory_order_release);
 }
 void query_term_size(int fd, int& cols, int& rows) {
   struct winsize ws {};
@@ -106,6 +93,12 @@ void query_term_size(int fd, int& cols, int& rows) {
 #define TELA_FDOPEN ::fdopen
 #define TELA_OPEN_NULL() ::open("/dev/null", O_WRONLY)
 #endif
+
+void install_signal_handlers(int tty_fd) { g_hud_tty_fd.store(tty_fd, std::memory_order_release); }
+void restore_signal_handlers() {
+  const int fd = (g_cli_signals_installed.load(std::memory_order_acquire) && os::is_tty(k_stderr_fd)) ? k_stderr_fd : -1;
+  g_hud_tty_fd.store(fd, std::memory_order_release);
+}
 
 double elapsed_sec(Clock::time_point from) { return std::chrono::duration<double>(Clock::now() - from).count(); }
 
@@ -260,23 +253,6 @@ std::vector<std::uint8_t> make_placeholder_rgb(int w, int h) {
   return rgb;
 }
 
-std::string base64_encode(const std::uint8_t* data, std::size_t len) {
-  static constexpr char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  if (!data || len == 0) return {};
-  std::string out;
-  out.reserve(((len + 2) / 3) * 4);
-  for (std::size_t i = 0; i < len; i += 3) {
-    const std::uint32_t t = (std::uint32_t(data[i]) << 16) |
-                            ((i + 1 < len ? std::uint32_t(data[i + 1]) : 0u) << 8) |
-                            (i + 2 < len ? std::uint32_t(data[i + 2]) : 0u);
-    out.push_back(k_b64[(t >> 18) & 0x3Fu]);
-    out.push_back(k_b64[(t >> 12) & 0x3Fu]);
-    out.push_back((i + 1 < len) ? k_b64[(t >> 6) & 0x3Fu] : '=');
-    out.push_back((i + 2 < len) ? k_b64[t & 0x3Fu] : '=');
-  }
-  return out;
-}
-
 bool supports_kitty_graphics(std::string_view proto, std::string_view kitty_window_id,
                              std::string_view term_program, std::string_view term,
                              std::string_view no_color, std::string_view tmux, std::string_view sty) {
@@ -310,7 +286,7 @@ std::pair<int, int> kitty_preview_size(int decoded_w, int decoded_h, float scale
 
 std::string render_kitty_image(const std::uint8_t* rgb, int w, int h, int cols, int rows) {
   if (!rgb || w <= 0 || h <= 0 || cols <= 0 || rows <= 0) return {};
-  const std::string b64 = base64_encode(rgb, std::size_t(w) * std::size_t(h) * 3);
+  const std::string b64 = tela::base64::encode(rgb, std::size_t(w) * std::size_t(h) * 3);
   constexpr std::size_t k_chunk = 4096;
   std::string out;
   out.reserve(b64.size() + (b64.size() / k_chunk + 2) * 48);

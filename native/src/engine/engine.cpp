@@ -306,11 +306,6 @@ fs::path resolve_quantize_input(const Options& opts) {
 
 std::span<const Family> families() { return detail::builtin_families(); }
 
-const Family* probe_family(const Safetensors& ckpt) {
-  const auto probed = probe_all_families(ckpt, nullptr);
-  return probed ? probed->family : nullptr;
-}
-
 std::optional<ProbedModel> probe_model(const fs::path& path) {
   if (path.empty()) return std::nullopt;
   try {

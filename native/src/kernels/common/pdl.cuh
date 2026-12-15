@@ -36,47 +36,6 @@ __device__ __forceinline__ void pdl_wait_fenced(std::uint32_t zero_opaque) {
 #endif
 }
 
-// Volatile memory-clobber loads prevent ptxas from hoisting dependent activation/state reads above pdl_wait.
-__device__ __forceinline__ uint4 pdl_load_dep_u4(const void* ptr) {
-  uint4 v;
-  asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(ptr)
-               : "memory");
-  return v;
-}
-
-__device__ __forceinline__ int pdl_load_dep_i32(const int* ptr) {
-  int v;
-  asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
-  return v;
-}
-
-__device__ __forceinline__ std::int64_t pdl_load_dep_i64(const std::int64_t* ptr) {
-  long long v;
-  asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
-  return static_cast<std::int64_t>(v);
-}
-
-__device__ __forceinline__ float pdl_load_dep_f32(const float* ptr) {
-  float v;
-  asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
-  return v;
-}
-
-__device__ __forceinline__ std::uint32_t atomic_add_acq_rel(std::uint32_t* addr, std::uint32_t val) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-  std::uint32_t old;
-  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
-               : "=r"(old)
-               : "l"(addr), "r"(val)
-               : "memory");
-  return old;
-#else
-  return atomicAdd(addr, val);
-#endif
-}
-
 __device__ __forceinline__ int fetch_next_tile(std::uint32_t* tile_counter, int total_tiles, int* next_tile_s,
                                                int tid) {
   if (tid == 0) *next_tile_s = tile_counter ? int(atomicAdd(tile_counter, 1u) + gridDim.x) : total_tiles;

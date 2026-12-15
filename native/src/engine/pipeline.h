@@ -137,7 +137,6 @@ struct Family {
 };
 
 std::span<const Family> families();
-const Family* probe_family(const Safetensors& ckpt);
 const Family* probe_family_path(const std::filesystem::path& path);
 std::optional<ProbedModel> probe_model(const std::filesystem::path& path);
 std::filesystem::path resolve_upscaler_path(const std::filesystem::path& spec,

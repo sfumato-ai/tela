@@ -255,9 +255,6 @@ std::uint64_t process_id() noexcept;
 bool is_process_alive(std::uint64_t pid) noexcept;
 bool is_executable(const std::filesystem::path& path) noexcept;
 
-std::FILE* popen_cmd(const char* cmd, const char* mode) noexcept;
-int pclose_cmd(std::FILE* pipe) noexcept;
-
 int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes);
 
 }

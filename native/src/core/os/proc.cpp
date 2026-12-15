@@ -600,26 +600,6 @@ bool is_process_alive(std::uint64_t pid) noexcept {
 #endif
 }
 
-std::FILE* popen_cmd(const char* cmd, const char* mode) noexcept {
-  if (!cmd || !mode) return nullptr;
-#ifdef _WIN32
-  return ::_popen(cmd, mode);
-#else
-  return ::popen(cmd, mode);
-#endif
-}
-
-int pclose_cmd(std::FILE* pipe) noexcept {
-  if (!pipe) return -1;
-#ifdef _WIN32
-  return ::_pclose(pipe);
-#else
-  const int status = ::pclose(pipe);
-  if (status < 0) return -1;
-  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-#endif
-}
-
 int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes) {
   if (stdin_bytes > 0 && !stdin_data) throw std::invalid_argument("run_subprocess_stdin: null stdin_data");
   Process proc(args, true, false);
