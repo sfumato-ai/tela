@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 POSIX_LINKER_SYMS = frozenset({"_init", "_fini", "_edata", "_end", "__bss_start", "_GLOBAL_OFFSET_TABLE_"})
+WIN_RUNTIME_SYMS = frozenset({"NvOptimusEnablementCuda"})
 DUMPBIN_ROW_RE = re.compile(r"^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)")
 
 
@@ -61,7 +62,9 @@ def exports_windows(lib: Path) -> set[str]:
                 break
             m = DUMPBIN_ROW_RE.match(line)
             if m:
-                syms.add(m.group(1).split("=", 1)[0])
+                sym = m.group(1).split("=", 1)[0]
+                if sym not in WIN_RUNTIME_SYMS:
+                    syms.add(sym)
     return syms
 
 
