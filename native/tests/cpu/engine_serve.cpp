@@ -1360,6 +1360,386 @@ void test_structured_refs_inpaint_and_refmods() {
   server.stop();
 }
 
+socket_t open_sse_and_read_header(int port, const std::string& path) {
+  httplib::Error conn_err = httplib::Error::Success;
+  const auto fd = httplib::detail::create_client_socket(
+      "127.0.0.1", "", port, AF_INET, false, false, nullptr, 5, 0, 5, 0, 5, 0, "", conn_err);
+  require(fd != INVALID_SOCKET, "raw SSE TCP connect failed");
+  const std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+  std::size_t off = 0;
+  while (off < req.size()) {
+    const auto n = ::send(fd, req.data() + off, static_cast<int>(req.size() - off), 0);
+    require(n > 0, "raw SSE TCP send failed");
+    off += static_cast<std::size_t>(n);
+  }
+  std::string buf;
+  char tmp[1024];
+  while (buf.find("event:") == std::string::npos) {
+    const auto n = ::recv(fd, tmp, static_cast<int>(sizeof(tmp)), 0);
+    require(n > 0, "raw SSE closed before initial event arrived: " + buf);
+    buf.append(tmp, static_cast<std::size_t>(n));
+  }
+  return fd;
+}
+
+void test_torture_abrupt_sse_disconnects() {
+  TempDir tmp("serve_torture_sse_40");
+  std::mutex mu;
+  std::condition_variable cv;
+  bool entered = false;
+  bool release = false;
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+    if (on_progress) on_progress(25);
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      entered = true;
+      cv.notify_all();
+      cv.wait(lk, [&] { return release; });
+    }
+    write_bytes(spec.out, "MP4");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 32);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+  const auto post = c.Post("/v1/videos", R"({"prompt":"hold-for-sse","frames":4})", "application/json");
+  require(post && post->status == 202, "enqueue video for 40 SSE disconnects");
+  const std::string vid = nlohmann::json::parse(post->body).at("id").get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return entered; });
+  }
+
+  // 40 abrupt raw-socket SSE disconnects in 2 waves of 20 against a 32-thread pool (zero sleep).
+  for (int wave = 0; wave < 2; ++wave) {
+    constexpr int k_wave = 20;
+    std::barrier wave_gate(k_wave);
+    std::vector<std::thread> clients;
+    std::atomic<bool> wave_ok{true};
+    clients.reserve(k_wave);
+    for (int i = 0; i < k_wave; ++i) {
+      clients.emplace_back([&] {
+        try {
+          const socket_t fd = open_sse_and_read_header(server.port(), "/v1/videos/" + vid + "/events");
+          wave_gate.arrive_and_wait();
+          httplib::detail::close_socket(fd);
+        } catch (...) {
+          wave_ok.store(false, std::memory_order_relaxed);
+          wave_gate.arrive_and_wait();
+        }
+      });
+    }
+    for (auto& th : clients) th.join();
+    require(wave_ok.load(), "SSE disconnect wave failed");
+  }
+
+  // While the video job is STILL blocked, /health must respond promptly (pool not starved!).
+  httplib::Client probe("127.0.0.1", server.port());
+  probe.set_read_timeout(5, 0);
+  const auto health = probe.Get("/health");
+  require(health && health->status == 200, "/health hung after 40 abrupt SSE disconnects (thread pool starved)");
+
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    release = true;
+  }
+  cv.notify_all();
+  server.stop();
+}
+
+void test_torture_stop_with_active_sse_and_queued_jobs() {
+  TempDir tmp("serve_torture_stop");
+  std::mutex mu;
+  std::condition_variable cv;
+  bool entered = false;
+  bool cancelled = false;
+  std::vector<std::string> started_prompts;
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.cancel = [&] {
+    std::lock_guard<std::mutex> lk(mu);
+    cancelled = true;
+    cv.notify_all();
+  };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      started_prompts.push_back(spec.prompt);
+    }
+    if (on_progress) on_progress(10);
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      entered = true;
+      cv.notify_all();
+      cv.wait(lk, [&] { return cancelled; });
+    }
+    throw std::runtime_error("cancelled");
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+  const auto r0 = c.Post("/v1/videos", R"({"prompt":"active-job","frames":4})", "application/json");
+  require(r0 && r0->status == 202, "enqueue active job");
+  const std::string active_id = nlohmann::json::parse(r0->body).at("id").get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return entered; });
+  }
+  for (const char* p : {"queued-1", "queued-2", "queued-3"}) {
+    const auto rq = c.Post("/v1/videos", nlohmann::json{{"prompt", p}, {"frames", 4}}.dump(), "application/json");
+    require(rq && rq->status == 202, "enqueue queued job");
+  }
+
+  // Keep an active SSE connection open while calling server.stop().
+  const socket_t sse_fd = open_sse_and_read_header(server.port(), "/v1/videos/" + active_id + "/events");
+  std::promise<bool> sse_eof;
+  auto sse_fut = sse_eof.get_future();
+  std::thread sse_reader([&] {
+    char buf[512];
+    for (;;) {
+      const auto n = ::recv(sse_fd, buf, static_cast<int>(sizeof(buf)), 0);
+      if (n <= 0) break;
+    }
+    httplib::detail::close_socket(sse_fd);
+    sse_eof.set_value(true);
+  });
+
+  const auto t0 = std::chrono::steady_clock::now();
+  server.stop();
+  const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+  require(stop_ms < 5000, "server.stop() took too long with active SSE: " + std::to_string(stop_ms) + "ms");
+  require(sse_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready, "active SSE did not close on stop()");
+  sse_reader.join();
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    require(cancelled, "server.stop() must invoke backend.cancel()");
+    require(started_prompts.size() == 1 && started_prompts[0] == "active-job",
+            "queued jobs must never start after server.stop()");
+  }
+}
+
+void test_torture_concurrent_images_and_delete_videos() {
+  TempDir tmp("serve_torture_img_del");
+  std::mutex mu;
+  std::condition_variable cv;
+  bool vid_entered = false;
+  bool vid_release = false;
+  bool img_entered = false;
+  bool img_release = false;
+  std::atomic<int> cancel_calls{0};
+  fs::path cancelled_vid_path;
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.cancel = [&] { cancel_calls.fetch_add(1, std::memory_order_acq_rel); };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    if (spec.frames == 1) {
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        img_entered = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return img_release; });
+      }
+      write_bytes(spec.out, "PNG");
+      return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 1, 64, 64, 0, 0};
+    }
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cancelled_vid_path = spec.out;
+      vid_entered = true;
+      cv.notify_all();
+      cv.wait(lk, [&] { return vid_release; });
+    }
+    // Even if backend finishes writing output after DELETE cancelled it, ServerCore must remove the leaked artifact!
+    write_bytes(spec.out, "MP4_LEAK_GUARD");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+
+  const auto rv = c.Post("/v1/videos", R"({"prompt":"vid-to-delete","frames":4})", "application/json");
+  require(rv && rv->status == 202, "enqueue video for concurrent image + delete");
+  const std::string vid = nlohmann::json::parse(rv->body).at("id").get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return vid_entered; });
+  }
+
+  std::promise<int> img_status;
+  auto img_fut = img_status.get_future();
+  std::thread img_thr([&] {
+    httplib::Client ci("127.0.0.1", server.port());
+    const auto ri = ci.Post("/v1/images/generations", R"({"prompt":"concurrent-img","size":"64x64"})", "application/json");
+    img_status.set_value(ri ? ri->status : 0);
+  });
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return img_entered; });
+  }
+
+  // DELETE /v1/videos/{id} while /v1/images is actively rendering must NOT trigger spurious backend.cancel().
+  const auto del = c.Delete("/v1/videos/" + vid);
+  require(del && del->status == 200, "DELETE /v1/videos/{id} returns 200");
+  require(cancel_calls.load(std::memory_order_acquire) == 0,
+          "DELETE /v1/videos/{id} must not cancel an in-flight /v1/images render");
+
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    img_release = true;
+    vid_release = true;
+  }
+  cv.notify_all();
+  require(img_fut.get() == 200, "concurrent /v1/images/generations must succeed with 200");
+  img_thr.join();
+
+  // Wait for worker to finish the cancelled job by submitting a fence video job and stopping cleanly.
+  server.stop();
+  require(!cancelled_vid_path.empty() && !fs::exists(cancelled_vid_path),
+          "cancelled video job must delete its output file even if render returned normally");
+}
+
+void test_torture_cancel_during_set_and_needs_reconfigure() {
+  TempDir tmp("serve_torture_reconfig_cancel");
+  std::mutex mu;
+  std::condition_variable cv;
+  std::atomic<bool> cancel_flag{false};
+  bool in_set = false;
+  std::vector<std::string> last_opts;
+  int completed = 0;
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.cancel = [&] {
+    cancel_flag.store(true, std::memory_order_release);
+    cv.notify_all();
+  };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    // Mirrors execute_render + CancelScope: reset stale cancel flag at start, run set/reconfigure, fail cleanly if cancelled.
+    struct Guard {
+      std::atomic<bool>& flag;
+      ~Guard() noexcept { flag.store(false, std::memory_order_release); }
+    } g{cancel_flag};
+    cancel_flag.store(false, std::memory_order_release);
+    if (spec.prompt == "cancel-in-set") {
+      std::unique_lock<std::mutex> lk(mu);
+      in_set = true;
+      cv.notify_all();
+      cv.wait(lk, [&] { return cancel_flag.load(std::memory_order_acquire); });
+      last_opts.clear();
+      throw std::runtime_error("tela_set cancelled");
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      require(!cancel_flag.load(std::memory_order_acquire), "stale cancel flag leaked into next reconfigure/render");
+      last_opts = spec.options;
+      ++completed;
+    }
+    write_bytes(spec.out, "MP4_OK");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+
+  const auto r1 = c.Post("/v1/videos", R"({"prompt":"cancel-in-set","frames":4})", "application/json");
+  require(r1 && r1->status == 202, "enqueue job that will cancel during set");
+  const std::string id1 = nlohmann::json::parse(r1->body).at("id").get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return in_set; });
+  }
+  const auto del = c.Delete("/v1/videos/" + id1);
+  require(del && del->status == 200, "DELETE cancels job during set/reconfigure");
+
+  const auto r2 = c.Post("/v1/videos", R"({"prompt":"after-cancel","frames":4,"steps":4})", "application/json");
+  require(r2 && r2->status == 202, "enqueue recovery job after cancel");
+  const std::string id2 = nlohmann::json::parse(r2->body).at("id").get<std::string>();
+  const auto sse2 = c.Get("/v1/videos/" + id2 + "/events");
+  require(sse2 && sse2->status == 200 && sse2->body.find("event: completed") != std::string::npos,
+          "recovery job after cancel-in-set must complete cleanly");
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    require(completed == 1, "expected exactly 1 completed recovery render");
+  }
+  server.stop();
+}
+
+void test_torture_unlocked_mp4_mux_barrier() {
+  TempDir tmp("serve_torture_mux_barrier");
+
+  // 1. Verify cli::copy_output creates an independent OwnedOutput snapshot safe after source mutation.
+  std::vector<std::uint8_t> src_rgb(4u * 4u * 3u * 2u, 0xABu);
+  std::vector<float> src_pcm(64u * 2u, 0.25f);
+  tela_outputs raw{};
+  raw.frames = src_rgb.data();
+  raw.frame_count = 2;
+  raw.width = 4;
+  raw.height = 4;
+  raw.audio = src_pcm.data();
+  raw.audio_samples = 64;
+  raw.audio_rate = 32000;
+  const cli::OwnedOutput owned = cli::copy_output(raw);
+  std::fill(src_rgb.begin(), src_rgb.end(), 0u);
+  std::fill(src_pcm.begin(), src_pcm.end(), -1.0f);
+  const tela_outputs view = owned.view();
+  require(view.frames != nullptr && view.frames[0] == 0xABu && view.frames[src_rgb.size() - 1] == 0xABu,
+          "OwnedOutput frames must survive source mutation");
+  require(view.audio != nullptr && view.audio_samples == 64 && view.audio[0] == 0.25f,
+          "OwnedOutput audio must survive source mutation");
+
+  // 2. Deterministic std::barrier(2) proving POST /free acquires render_mu while MP4 mux is unlocked in progress.
+  std::mutex render_mu;
+  std::barrier mux_gate(2);
+  std::atomic<bool> free_ran_during_mux{false};
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.free_vram = [&]() -> std::pair<std::uint64_t, std::uint64_t> {
+    std::lock_guard<std::mutex> lk(render_mu);
+    free_ran_during_mux.store(true, std::memory_order_release);
+    mux_gate.arrive_and_wait();
+    return {20000, 24000};
+  };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    {
+      std::lock_guard<std::mutex> lk(render_mu);
+      // Engine GPU render + copy_output completes here; render_mu is released before mux!
+    }
+    mux_gate.arrive_and_wait();
+    write_bytes(spec.out, "MP4_UNLOCKED");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 2, 4, 4, 64, 32000};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+  const auto rv = c.Post("/v1/videos", R"({"prompt":"unlocked-mux","frames":2})", "application/json");
+  require(rv && rv->status == 202, "enqueue unlocked-mux video");
+  const std::string vid = nlohmann::json::parse(rv->body).at("id").get<std::string>();
+
+  const auto rf = c.Post("/free", "", "application/json");
+  require(rf && rf->status == 200 && free_ran_during_mux.load(std::memory_order_acquire),
+          "POST /free must acquire render_mu concurrently with unlocked MP4 mux");
+  const auto sse = c.Get("/v1/videos/" + vid + "/events");
+  require(sse && sse->status == 200 && sse->body.find("event: completed") != std::string::npos,
+          "unlocked-mux video completes after barrier");
+  server.stop();
+}
+
 }
 
 int main() {
@@ -1377,5 +1757,10 @@ int main() {
     test_serve_json_log_sink_and_lifecycle();
     test_controlnet_http_preflight();
     test_structured_refs_inpaint_and_refmods();
+    test_torture_abrupt_sse_disconnects();
+    test_torture_stop_with_active_sse_and_queued_jobs();
+    test_torture_concurrent_images_and_delete_videos();
+    test_torture_cancel_during_set_and_needs_reconfigure();
+    test_torture_unlocked_mp4_mux_barrier();
   });
 }

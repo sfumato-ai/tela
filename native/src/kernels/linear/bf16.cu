@@ -68,6 +68,8 @@ std::size_t coded_bytes(Input input, int rows, int cols) {
 
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream) {
   if (input == Input::plain) return {x, nullptr, rows, cols};
+  if (input == Input::gelu_tanh)
+    throw std::runtime_error("bf16 quantize: gelu_tanh input is not supported");
   auto* out = static_cast<__nv_bfloat16*>(memory);
   if (rows > 0 && cols > 0) {
     const bool aligned16 = (cols % 8 == 0) &&

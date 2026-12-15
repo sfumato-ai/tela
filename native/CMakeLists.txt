@@ -734,6 +734,8 @@ if(TELA_TESTS)
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/latent_upscaler_cpu.cpp tela_cli_support)
   tela_add_test(cpu ideogram4_cpu tests/cpu/ideogram4_cpu.cpp tela_ideogram4)
   tela_add_test(cpu stack_headroom tests/cpu/stack_headroom.cpp tela_cli_support)
+  tela_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp tela_cli_support tela_h3_audio_vae)
+  target_compile_definitions(test_fuzz_corpus_replay PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_test(cpu c_abi_concurrency tests/cpu/c_abi_concurrency.cpp tela tela_w4a4)
   if(UNIX AND NOT APPLE)
     set_target_properties(test_c_abi_concurrency PROPERTIES BUILD_RPATH "$ORIGIN")
@@ -855,6 +857,47 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu tela_gpu)
   tela_add_test(l0 h3_latent_upscaler tests/l0/latent_upscaler_gpu.cu tela_h3_latent_upscaler)
   tela_add_test(l0 guidance_kernels tests/l0/guidance_kernels.cpp tela_common)
+  tela_add_test(l0 wan_vae_ops tests/l0/wan_vae_ops.cpp tela_wan_vae)
+  tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
+  tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)
+  tela_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp tela_seedvr2 tela_core)
+
+  add_executable(test_w4a4_c_gpu tests/l0/w4a4_c_gpu.cpp)
+  target_include_directories(test_w4a4_c_gpu PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+  target_include_directories(test_w4a4_c_gpu SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  target_link_libraries(test_w4a4_c_gpu PRIVATE tela_w4a4 CUDA::cudart)
+  tela_apply_warnings(test_w4a4_c_gpu)
+  if(NOT MSVC)
+    target_compile_options(test_w4a4_c_gpu PRIVATE -fno-fast-math -ffp-contract=off)
+  endif()
+  if(UNIX AND NOT APPLE)
+    set_target_properties(test_w4a4_c_gpu PROPERTIES BUILD_RPATH "$ORIGIN")
+  endif()
+  add_test(NAME w4a4_c_gpu COMMAND test_w4a4_c_gpu)
+  set_tests_properties(w4a4_c_gpu PROPERTIES LABELS "l0" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
+  if(WIN32)
+    set_tests_properties(w4a4_c_gpu PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:tela_w4a4>"
+    )
+  endif()
+
+  set_tests_properties(
+    head_group_attn
+    kernels_attn_quad_overflow
+    kernels_attn_reblock_large
+    kernels_attn_window2d
+    kernels_flash
+    kernels_linear_bf16
+    kernels_linear_calibrate_int4
+    kernels_linear_int4
+    kernels_linear_int8
+    kernels_linear_norm
+    kernels_linear_w4a8
+    kernels_norm
+    seedvr2_vae
+    vae_dec_attn
+    PROPERTIES LABELS "l0;sanitizer_fast"
+  )
 
   tela_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp tela_h3_audio_vae)
   tela_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp tela_h3_audio_vae)

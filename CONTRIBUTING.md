@@ -48,7 +48,7 @@ ctest --test-dir build -L bench -V --output-on-failure      # prints Silicon Cei
 python3 scripts/profile_mem.py --repeat 2 -- <cmd>          # Linux: host RAM, warm SSD writes, 0.00 MiB VRAM leak
 ```
 
-- **Fast dev iteration:** Build narrow targets (`cmake --build build --parallel 4 --target tela-cli test_<touched>`; `tela-cli` builds `./build/tela`) and run `compute-sanitizer --tool synccheck` / `--tool racecheck` directly on built `test_kernels_*` binaries (`--tool memcheck` for lifecycle tests). Note: `l0` is a CTest label, not a CMake target — run `cmake --build build --parallel 4` before `bash scripts/racecheck.sh build`.
+- **Fast dev iteration:** Build narrow targets (`cmake --build build --parallel 4 --target tela-cli test_<touched>`; `tela-cli` builds `./build/tela`) and run `compute-sanitizer --tool synccheck` / `--tool racecheck` directly on built `test_kernels_*` binaries (`--tool memcheck` for lifecycle tests). Note: `l0` is a CTest label, not a CMake target — run `cmake --build build --parallel 4` before `python3 scripts/check_cuda_sanitizers.py --build build`.
 - **Windows MSVC checklist:** Keep `#ifdef _WIN32` strictly inside `core/os*`, route file I/O through `os::open_file_write()`/`os::atomic_replace()`, avoid VLAs/POSIX headers, and keep C++20 `/W4`-clean.
 - **Optional (H3 `--ref-tokens codec` only):** Build the patched LGPL-2.1+ FFmpeg 5.1 gazer and rebuild before testing:
   ```bash
@@ -63,7 +63,7 @@ python3 scripts/profile_mem.py --repeat 2 -- <cmd>          # Linux: host RAM, w
 When triggered (see **[BIG_CHIEF_UNSLOP.md](docs/HOUSE/BIG_CHIEF_UNSLOP.md)**), run `BIG_CHIEF_UNSLOP` on your branch and resolve all `BUG` / `CUT` / structural blockers before opening or finalizing the PR.
 
 ### Step 4 — `ROOFLINE_WARLORD` (Mandatory for `.cu`/`.cuh` Kernels)
-When adding or editing CUDA/PTX kernels, run **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** alongside Step 2's CUDA gates (Cold-L2 CUDA Graph `% SOL` via `test_kernels_roofline` or a `bench`-labeled family Cold-L2 roofline harness, and registering new multi-warp L0 tests in `scripts/racecheck.sh`).
+When adding or editing CUDA/PTX kernels, run **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** alongside Step 2's CUDA gates (Cold-L2 CUDA Graph `% SOL` via `test_kernels_roofline` or a `bench`-labeled family Cold-L2 roofline harness, and ensuring new multi-warp L0 tests pass `python3 scripts/check_cuda_sanitizers.py --build build`).
 
 ### Step 5 — Canonical Visual Gate & PR Proof
 Required for any **Visual** PR as classified in **[GENERAL_OF_PRS.md](docs/HOUSE/GENERAL_OF_PRS.md#visual-vs-non-visual-classification-fail-closed)** (full SSOT in **[FUCKING_BIG_DICK_BUILDER.md#canonical-visual-gate](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md#canonical-visual-gate)**):

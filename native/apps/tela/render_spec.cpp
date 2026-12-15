@@ -539,6 +539,18 @@ std::filesystem::path dub_source_video(const std::vector<std::string>& options) 
   return dub.empty() ? fs::path{} : parse::path_from_utf8(dub);
 }
 
+OwnedOutput copy_output(const tela_outputs& out) {
+  OwnedOutput owned;
+  owned.meta = out;
+  if (out.frames && out.frame_count > 0 && out.width > 0 && out.height > 0) {
+    const std::size_t n = std::size_t(out.frame_count) * out.width * out.height * 3;
+    owned.frames.assign(out.frames, out.frames + n);
+  }
+  if (out.audio && out.audio_samples > 0)
+    owned.audio.assign(out.audio, out.audio + std::size_t(out.audio_samples) * 2);
+  return owned;
+}
+
 void write_output_media(const tela_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode,
                         double fps, std::string_view metadata_json, const fs::path& remux_video) {
   if (!outputs.frames && outputs.audio && outputs.audio_samples > 0) {

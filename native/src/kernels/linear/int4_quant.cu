@@ -1103,6 +1103,8 @@ Coded quantize_impl(Input input, const __nv_bfloat16* x, int rows, int cols, con
                     cudaStream_t stream) {
   using CodeT = std::conditional_t<ActS8, std::int8_t, std::uint8_t>;
   constexpr const char* kTag = ActS8 ? "w4a8" : "int4";
+  if (input == Input::gelu_tanh)
+    throw std::runtime_error(std::string(kTag) + " quantize: gelu_tanh input is not supported");
   const int grp = (w.group_size == 256) ? 256 : ((w.group_size == 128) ? 128 : 64);
   if (cols % grp != 0) throw std::runtime_error(std::string(kTag) + " quantize: cols must be divisible by group_size");
   const int stride = align_stride(rows);
@@ -1231,6 +1233,8 @@ Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows
         CUDA_CHECK(cudaGetLastError());
       }
     } else {
+      if (w.lora_down != nullptr && !smooth_out)
+        throw std::runtime_error(std::string(kTag) + " quantize_norm: unfused lora_down requires non-null smooth_out");
 #ifndef TELA_W4A4_BUILDING_SHARED
       if (w.lora_down != nullptr)
         perf::state().note(ActS8 ? "w4a8_unfused_quant_norm" : "int4_unfused_quant_norm",

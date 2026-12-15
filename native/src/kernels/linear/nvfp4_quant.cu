@@ -733,6 +733,8 @@ void fold_smooth_lora_down(const __nv_bfloat16* lora_down_raw, const __nv_bfloat
 
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, const Weight& w, void* memory,
                cudaStream_t stream, Path path) {
+  if (input == Input::gelu_tanh)
+    throw std::runtime_error("nvfp4 quantize: gelu_tanh input is not supported");
   const bool is_a8 = (path == Path::w4a8);
   const int blk_align = is_a8 ? k_mxfp8_block : k_block_elems;
   if (rows < 0 || cols <= 0 || (cols % blk_align) != 0)
@@ -802,7 +804,11 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
   if ((norm.stride % 8) != 0)
     throw std::invalid_argument("nvfp4 quantize_norm: norm.stride must be a multiple of 8");
   const bool has_lora = (w.rank > 0 && w.lora_down != nullptr);
-  const bool fused_r32 = !is_a8 && has_lora && w.rank == k_default_rank && (cols % 256) == 0 && cols <= 5376;
+  bool on_sm120 = false;
+#if defined(TELA_HAVE_SM120_ARCH)
+  on_sm120 = kernels::device_has_fp4();
+#endif
+  const bool fused_r32 = on_sm120 && !is_a8 && has_lora && w.rank == k_default_rank && (cols % 256) == 0 && cols <= 5376;
   if (w.rank > 0 && (!w.lora_down || (rows > 0 && !norm_out && !fused_r32)))
     throw std::invalid_argument("nvfp4 quantize_norm: rank-32 weight requires non-null lora_down and norm_out");
   if (rows > 0) {
