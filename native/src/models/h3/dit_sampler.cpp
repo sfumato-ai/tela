@@ -220,12 +220,12 @@ void step_sampler_staged(const Request& request, const Latents& latents, int ste
                          const float* prev, const float* prev2, float* x, cudaStream_t stream,
                          StepNoiseStage* stage) {
   const StepCoeffs c = step_coeffs(request.sampler, request.sigmas, step, request.shift_video);
-  const float* eps = nullptr;
+  const float* step_eps = nullptr;
   if (c.c_eps != 0.f) {
     stage_step_noise(request, latents, step, stream, stage);
-    eps = latents.step_noise;
+    step_eps = latents.step_noise;
   }
-  steps::linear(x, denoised, prev, prev2, eps, latents.floats, c, stream);
+  steps::linear(x, denoised, prev, prev2, step_eps, latents.floats, c, stream);
 }
 
 enum Phase : int { setup, refiner, inputs, attention_in, attend, attention_out, mlp, head };
@@ -678,6 +678,7 @@ std::vector<H3Mode> build_h3_modes(const Model& model, int rows, const plan::Set
   };
 
   std::vector<H3Mode> modes;
+  modes.reserve(6);
   auto add = [&](int qkv, int g, bool sb, bool sr, RingMode rm) {
     modes.push_back({qkv, g, sb, sr, rm});
   };
