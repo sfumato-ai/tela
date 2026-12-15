@@ -26,6 +26,27 @@ project(tela LANGUAGES C CXX CUDA)
 option(TELA_TESTS "Build the tests" ON)
 option(TELA_ROOFLINE_BENCH "Build GPU roofline benchmark CLI" ON)
 option(TELA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on tela targets" OFF)
+set(TELA_SANITIZER "" CACHE STRING "Optional host sanitizer mode: empty, asan, or tsan")
+set_property(CACHE TELA_SANITIZER PROPERTY STRINGS "" asan tsan)
+
+if(TELA_SANITIZER AND NOT MSVC)
+  # Applied after project() so CUDA compiler ABI detection (CUDAHOSTCXX) never inherits host sanitizer runtimes.
+  if(TELA_SANITIZER STREQUAL "asan")
+    add_compile_options(
+      "$<$<COMPILE_LANGUAGE:C>:-fsanitize=address,undefined;-fno-omit-frame-pointer;-fno-sanitize-recover=all;-fsanitize=float-divide-by-zero>"
+      "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer;-D_GLIBCXX_ASSERTIONS;-fno-sanitize-recover=all;-fsanitize=float-divide-by-zero>"
+    )
+    add_link_options("$<$<LINK_LANGUAGE:C,CXX>:-fsanitize=address,undefined>")
+  elseif(TELA_SANITIZER STREQUAL "tsan")
+    add_compile_options(
+      "$<$<COMPILE_LANGUAGE:C>:-fsanitize=thread;-fno-omit-frame-pointer>"
+      "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=thread;-fno-omit-frame-pointer;-D_GLIBCXX_ASSERTIONS>"
+    )
+    add_link_options("$<$<LINK_LANGUAGE:C,CXX>:-fsanitize=thread>")
+  else()
+    message(FATAL_ERROR "Unsupported TELA_SANITIZER='${TELA_SANITIZER}' (expected '', 'asan', or 'tsan')")
+  endif()
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -96,7 +117,7 @@ function(tela_apply_warnings target)
     return()
   endif()
   if(MSVC)
-    set(_msvc_flags /W4 /utf-8 /Zc:preprocessor /Zc:__cplusplus /bigobj /wd4100 /wd4244 /wd4267 /wd4324 /we4715)
+    set(_msvc_flags /W4 /utf-8 /Zc:preprocessor /Zc:__cplusplus /bigobj /wd4100 /wd4244 /wd4267 /wd4324 /wd4458 /wd4459 /we4715)
     if(TELA_WARNINGS_AS_ERRORS)
       list(APPEND _msvc_flags /WX)
     endif()
@@ -107,10 +128,14 @@ function(tela_apply_warnings target)
       target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj>")
     endif()
   else()
+    set(_has_sanitizer OFF)
+    if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=" OR CMAKE_CXX_FLAGS_RELWITHDEBINFO MATCHES "-fsanitize=")
+      set(_has_sanitizer ON)
+    endif()
     set(_cxx_flags -Wall -Wextra -Wno-missing-field-initializers -Werror=switch -Werror=return-type -Wformat -Wformat-security -Woverloaded-virtual)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       list(APPEND _cxx_flags -Wno-dangling-reference)
-      if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=" OR CMAKE_CXX_FLAGS_RELWITHDEBINFO MATCHES "-fsanitize=")
+      if(_has_sanitizer)
         # GCC sanitizer instrumentation triggers false-positive -Wmaybe-uninitialized inside libstdc++ <regex>.
         list(APPEND _cxx_flags -Wno-maybe-uninitialized)
       endif()
@@ -119,7 +144,7 @@ function(tela_apply_warnings target)
       list(APPEND _cxx_flags -Werror)
     endif()
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_cxx_flags}>")
-    if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=" AND NOT CMAKE_CXX_FLAGS_RELWITHDEBINFO MATCHES "-fsanitize=")
+    if(NOT _has_sanitizer)
       if(target MATCHES "^test_")
         set(_frame_limit 65536)
       else()
@@ -615,7 +640,7 @@ if(TELA_TESTS)
     add_test(NAME ${name} COMMAND test_${name})
     set_tests_properties(${name} PROPERTIES LABELS "${label}" SKIP_RETURN_CODE 77)
     if(label STREQUAL "cpu")
-      if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+      if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
         set_tests_properties(${name} PROPERTIES TIMEOUT 180)
       else()
         set_tests_properties(${name} PROPERTIES TIMEOUT 60)
@@ -681,6 +706,9 @@ if(TELA_TESTS)
   tela_add_test(cpu model_refmod tests/cpu/model_refmod.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp tela_h3_dit)
   tela_add_test(cpu h3_unpruned_adaln tests/cpu/h3_unpruned_adaln.cpp tela_h3_dit)
+  if(TELA_SANITIZER STREQUAL "tsan" OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
+    set_tests_properties(h3_unpruned_adaln PROPERTIES TIMEOUT 600)
+  endif()
   tela_add_test(cpu plan_make tests/cpu/plan_make.cpp tela_plan tela_engine)
   tela_add_test(cpu plato_key tests/cpu/plato_key.cpp tela_common tela_qwen3vl tela_engine)
   tela_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp tela_qwen3vl tela_engine)
@@ -753,7 +781,6 @@ if(TELA_TESTS)
     engine_output_name
     engine_preview
     engine_serve
-    h3_unpruned_adaln
     health_residency
     lora_universal
     model_blob_store

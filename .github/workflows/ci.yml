@@ -228,10 +228,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all -fsanitize=float-divide-by-zero" \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS -fno-sanitize-recover=all -fsanitize=float-divide-by-zero" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DTELA_SANITIZER=asan \
             -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=ON
@@ -252,6 +249,7 @@ jobs:
           H3_REQUIRE_CODEC_GAZER: "1"
         run: |
           set -euo pipefail
+          ldd build/test_core_arena build/test_c_abi_smoke
           python3 scripts/premerge_gate.py --step ctest-cpu --build build
           ctest --test-dir build --output-on-failure -R "^os_cgroup_mem_info$"
 
@@ -304,10 +302,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
-            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=thread" \
+            -DTELA_SANITIZER=tsan \
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=ON
 
