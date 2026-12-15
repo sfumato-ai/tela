@@ -898,7 +898,13 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
 
   const auto specs = build_block_specs(h3_lin.block_gemms(), cfg);
   append_layer_specs(cfg, specs, prefix.specs);
-  const std::string schema_tag = cfg.is_nvfp4() ? cfg.nvfp4_schema_tag(opts.hessians_dir.filename().string()) : std::string{};
+  const auto leaf_name = [](const std::filesystem::path& p) -> std::string {
+    if (p.empty()) return {};
+    const std::filesystem::path n = p.lexically_normal();
+    const std::string f = n.filename().string();
+    return !f.empty() ? f : n.parent_path().filename().string();
+  };
+  const std::string schema_tag = cfg.is_nvfp4() ? cfg.nvfp4_schema_tag(leaf_name(opts.hessians_dir)) : std::string{};
   auto meta = build_metadata(cfg, true, act_scales_path, schema_tag);
   if (const auto it = file.metadata().find("config"); it != file.metadata().end())
     meta.emplace_back("config", it->second);

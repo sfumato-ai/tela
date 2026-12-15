@@ -969,7 +969,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (model_.is_oneshot && model_.heap.used() == 0) is_ready_ = false;
     if (hessian_cap) {
       gpu::sync_download(stream);
-      hessian_cap->finalize();
+      hessian_cap->finalize(stream);
       log("hessian", std::format("finalized Hessians in {}", options_.capture_hessians.string()));
     }
     s.dit_peak_bytes = std::max({s.dit_peak_bytes, mapped_vram_bytes(model_), engine::current_vram_used_bytes(options_.device)});

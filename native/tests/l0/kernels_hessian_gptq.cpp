@@ -1210,6 +1210,139 @@ void test_av_scales_centered_smooth_and_post_svd_s2(cudaStream_t stream) {
   }
 }
 
+void test_coalesced_multi_chunk_gram_and_parallel_flush(cudaStream_t stream) {
+  const std::filesystem::path out_dir = check::scratch("hessian-coalesced-gram-test");
+  std::error_code ec;
+  std::filesystem::remove_all(out_dir, ec);
+
+  constexpr int dim = 1024;
+  constexpr int a_rows = 32;
+  constexpr int v_chunk = 64;
+  constexpr int v_chunks = 4;
+  constexpr int v_rows = v_chunk * v_chunks;
+  constexpr int total_rows = a_rows + v_rows;
+  const std::size_t tri_elems = hess::upper_tri_elems(dim);
+
+  auto make_step_data = [&](std::uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<__nv_bfloat16> x(std::size_t(total_rows) * dim);
+    for (int r = 0; r < total_rows; ++r) {
+      const float s = (r < a_rows) ? 2.5f : 0.9f;
+      for (int c = 0; c < dim; ++c) x[std::size_t(r) * dim + c] = __float2bfloat16_rn(dist(rng) * s);
+    }
+    return x;
+  };
+
+  auto accum_ref_tri = [&](const std::vector<__nv_bfloat16>& x, int r0, int r1, std::vector<double>& tri) {
+    std::vector<double> row(dim);
+    for (int r = r0; r < r1; ++r) {
+      for (int c = 0; c < dim; ++c) row[c] = double(__bfloat162float(x[std::size_t(r) * dim + c]));
+      std::size_t off = 0;
+      for (int i = 0; i < dim; ++i) {
+        const double ri = row[i];
+        for (int j = i; j < dim; ++j) tri[off++] += ri * row[j];
+      }
+    }
+  };
+
+  auto check_tri_parity = [&](const std::vector<float>& got, const std::vector<double>& ref_sum, std::uint64_t toks,
+                              const char* tag) {
+    double diff_sq = 0.0, ref_sq = 0.0;
+    const double inv = 1.0 / double(toks);
+    for (std::size_t i = 0; i < tri_elems; ++i) {
+      const double rv = ref_sum[i] * inv;
+      const double d = double(got[i]) - rv;
+      diff_sq += d * d;
+      ref_sq += rv * rv;
+    }
+    const double rel = std::sqrt(diff_sq / std::max(ref_sq, 1e-12));
+    check::require(rel < 1e-6, std::string(tag) + " coalesced Gram rel_l2=" + std::to_string(rel));
+    return rel;
+  };
+
+  const auto x1 = make_step_data(101);
+  const auto x2 = make_step_data(202);
+  const auto x3 = make_step_data(303);
+
+  std::vector<double> ref_v(tri_elems, 0.0), ref_a(tri_elems, 0.0);
+  accum_ref_tri(x1, 0, a_rows, ref_a);
+  accum_ref_tri(x1, a_rows, total_rows, ref_v);
+  accum_ref_tri(x2, 0, a_rows, ref_a);
+  accum_ref_tri(x2, a_rows, total_rows, ref_v);
+
+  Arena dev_buf;
+  dev_buf.resize(std::size_t(total_rows) * dim * sizeof(__nv_bfloat16));
+  auto* d_x = reinterpret_cast<__nv_bfloat16*>(dev_buf.at(0));
+
+  layout::Layout lay;
+  lay.rows = total_rows;
+  lay.segments = {
+      layout::Segment{.begin = 0, .end = a_rows, .kind = layout::Kind::audio},
+      layout::Segment{.begin = a_rows, .end = total_rows, .kind = layout::Kind::video},
+  };
+
+  hess::CaptureConfig cfg;
+  cfg.out_dir = out_dir;
+  cfg.layers = {
+      hess::LayerSpec{.name = "blocks.0.attn.qkv_proj", .block = 0, .dim = dim},
+      hess::LayerSpec{.name = "blocks.0.mlp.fc1", .block = 0, .dim = dim},
+  };
+  cfg.reservoir_tokens = 64;
+  cfg.group_names = hess::av_group_names();
+  cfg.max_dim = dim;
+
+  auto feed_layer0_4chunks = [&](hess::Capture& cap, const std::vector<__nv_bfloat16>& x) {
+    CUDA_CHECK(cudaMemcpyAsync(d_x, x.data(), x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+    hess::record_layout(cap, 0, d_x, a_rows + v_chunk, 0, lay, stream);
+    for (int ck = 1; ck < v_chunks; ++ck) {
+      const int row_off = a_rows + ck * v_chunk;
+      hess::record_layout(cap, 0, d_x + std::size_t(row_off) * dim, v_chunk, row_off, lay, stream);
+    }
+  };
+
+  {
+    hess::Capture cap(cfg);
+    feed_layer0_4chunks(cap, x1);
+    check::require(cap.flush_count() == 1,
+                   "4 chunks of layer 0 (audio+video) must flush audio once and keep video pending, got " +
+                       std::to_string(cap.flush_count()));
+    hess::record_layout(cap, 1, d_x + std::size_t(a_rows) * dim, 32, a_rows, lay, stream);
+    check::require(cap.flush_count() == 2,
+                   "switching to layer 1 must flush coalesced layer 0 video once, got " +
+                       std::to_string(cap.flush_count()));
+
+    feed_layer0_4chunks(cap, x2);
+    cap.finalize(stream);
+    check::require(cap.flush_count() == 5,
+                   "2 steps of 4-chunk layer0 + 1 layer1 must execute 5 flushes total, got " +
+                       std::to_string(cap.flush_count()));
+  }
+
+  const auto v_man1 = hess::read_manifest(out_dir / "video");
+  const auto a_man1 = hess::read_manifest(out_dir / "audio");
+  const double rel_v1 = check_tri_parity(hess::load_upper_tri(out_dir / "video", v_man1[0]), ref_v, 2 * v_rows, "clip1_v");
+  const double rel_a1 = check_tri_parity(hess::load_upper_tri(out_dir / "audio", a_man1[0]), ref_a, 2 * a_rows, "clip1_a");
+
+  accum_ref_tri(x3, 0, a_rows, ref_a);
+  accum_ref_tri(x3, a_rows, total_rows, ref_v);
+  {
+    hess::Capture cap2(cfg);
+    feed_layer0_4chunks(cap2, x3);
+    cap2.finalize(stream);
+    check::require(cap2.flush_count() == 2,
+                   "resumed 4-chunk capture must execute exactly 2 flushes, got " +
+                       std::to_string(cap2.flush_count()));
+  }
+
+  const auto v_man2 = hess::read_manifest(out_dir / "video");
+  const auto a_man2 = hess::read_manifest(out_dir / "audio");
+  const double rel_v2 = check_tri_parity(hess::load_upper_tri(out_dir / "video", v_man2[0]), ref_v, 3 * v_rows, "resume_v");
+  const double rel_a2 = check_tri_parity(hess::load_upper_tri(out_dir / "audio", a_man2[0]), ref_a, 3 * a_rows, "resume_a");
+  std::printf("[coalesced-gram] dim=%d 4-chunk flushes=2/step rel_l2: clip1(v=%.2e,a=%.2e) resume(v=%.2e,a=%.2e) ok\n",
+              dim, rel_v1, rel_a1, rel_v2, rel_a2);
+}
+
 }
 
 int main() {
@@ -1219,6 +1352,7 @@ int main() {
 
     test_capture_and_av_scales(stream);
     test_stratified_reservoir_and_oob_guard(stream);
+    test_coalesced_multi_chunk_gram_and_parallel_flush(stream);
     test_av_scales_centered_smooth_and_post_svd_s2(stream);
     test_fp64_gptq_oracle(stream);
     test_synthetic_engine_and_guards(stream);

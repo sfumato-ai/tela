@@ -19,6 +19,7 @@
 #include <format>
 #include <fstream>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace tela::model::hessian {
@@ -26,7 +27,30 @@ namespace {
 
 constexpr std::size_t k_blas_ws_bytes = 16ull << 20;
 constexpr std::size_t k_stage_bytes = 16ull << 20;
+constexpr std::size_t k_parallel_min_elems = 262144;
 constexpr int k_threads = 256;
+
+template <class Fn>
+void parallel_for_slices(std::size_t n, Fn&& fn) {
+  if (n == 0) return;
+  const std::size_t hw = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+  const std::size_t nt = (n < k_parallel_min_elems) ? 1 : std::min<std::size_t>(8, hw);
+  if (nt <= 1) {
+    fn(std::size_t(0), n);
+    return;
+  }
+  const std::size_t chunk = (n + nt - 1) / nt;
+  std::vector<std::thread> workers;
+  workers.reserve(nt - 1);
+  for (std::size_t t = 1; t < nt; ++t) {
+    const std::size_t begin = t * chunk;
+    if (begin >= n) break;
+    const std::size_t end = std::min(begin + chunk, n);
+    workers.emplace_back([&, begin, end] { fn(begin, end); });
+  }
+  fn(std::size_t(0), std::min(chunk, n));
+  for (std::thread& w : workers) w.join();
+}
 
 __global__ void accum_sum_sq_f64_kernel(const __nv_bfloat16* __restrict__ x, double* __restrict__ sum_sq, int rows,
                                         int cols) {
@@ -431,14 +455,19 @@ void Capture::flush_gram_to_disk(int layer_idx, int group_idx, cudaStream_t stre
       f.seekg(byte_pos, std::ios::beg);
       if (!f.read(reinterpret_cast<char*>(h_disk_buf_.data()), byte_cnt))
         throw std::runtime_error("hessian::Capture: read failed on " + fpath.string());
-      for (std::size_t i = 0; i < ck.elems; ++i) h_stage_[i] += h_disk_buf_[i];
+      parallel_for_slices(ck.elems, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i)
+          h_stage_[i] = static_cast<float>(double(h_stage_[i]) + double(h_disk_buf_[i]));
+      });
     } else if (acc.prior_tokens > 0) {
       f.seekg(byte_pos, std::ios::beg);
       if (!f.read(reinterpret_cast<char*>(h_disk_buf_.data()), byte_cnt))
         throw std::runtime_error("hessian::Capture: prior read failed on " + fpath.string());
       const double pt = static_cast<double>(acc.prior_tokens);
-      for (std::size_t i = 0; i < ck.elems; ++i)
-        h_stage_[i] = static_cast<float>(double(h_stage_[i]) + double(h_disk_buf_[i]) * pt);
+      parallel_for_slices(ck.elems, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i)
+          h_stage_[i] = static_cast<float>(double(h_stage_[i]) + double(h_disk_buf_[i]) * pt);
+      });
       std::size_t local_off = 0;
       for (int row = r; row < ck.row_end; ++row) {
         acc.sum_sq[row] += std::max(double(h_disk_buf_[local_off]), 0.0) * pt;
@@ -451,6 +480,17 @@ void Capture::flush_gram_to_disk(int layer_idx, int group_idx, cudaStream_t stre
     r = ck.row_end;
   }
   acc.file_initialized = true;
+  ++flush_count_;
+}
+
+void Capture::flush_pending(cudaStream_t stream) {
+  if (!has_pending_gram_) return;
+  const int layer_idx = active_layer_;
+  const int group_idx = active_group_;
+  has_pending_gram_ = false;
+  active_layer_ = -1;
+  active_group_ = -1;
+  flush_gram_to_disk(layer_idx, group_idx, stream);
 }
 
 void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, int row_offset,
@@ -461,9 +501,31 @@ void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, 
   const int chunk_end = row_offset + rows;
   const int ng = group_count();
 
-  for (int g = 0; g < ng; ++g) {
-    bool first = true;
+  std::vector<int> order;
+  order.reserve(static_cast<std::size_t>(ng));
+  if (has_pending_gram_ && active_layer_ == layer_idx && active_group_ >= 0 && active_group_ < ng) {
+    order.push_back(active_group_);
+    for (int g = ng - 1; g >= 0; --g) {
+      if (g != active_group_) order.push_back(g);
+    }
+  } else {
+    for (int g = ng - 1; g >= 0; --g) order.push_back(g);
+  }
+
+  for (const int g : order) {
     int group_rows = 0;
+    for (const GroupSpan& s : spans) {
+      if (s.group != g) continue;
+      const int b = std::max(s.begin, row_offset);
+      const int e = std::min(s.end, chunk_end);
+      if (e > b) group_rows += (e - b);
+    }
+    if (group_rows == 0) continue;
+
+    const bool continuing = has_pending_gram_ && active_layer_ == layer_idx && active_group_ == g;
+    if (!continuing) flush_pending(stream);
+
+    bool first_span = true;
     for (const GroupSpan& s : spans) {
       if (s.group != g) continue;
       const int b = std::max(s.begin, row_offset);
@@ -471,24 +533,25 @@ void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, 
       if (e <= b) continue;
       const int len = e - b;
       const __nv_bfloat16* sub_x = x_dev + std::size_t(b - row_offset) * dim;
-      if (first) CUDA_CHECK(cudaMemsetAsync(d_sum_sq_, 0, std::size_t(dim) * sizeof(double), stream));
-      launch_gram_gemm(sub_x, d_gram_, dim, len, first ? 0.0f : 1.0f, d_blas_ws_, blas_ws_bytes_, stream);
+      if (first_span) CUDA_CHECK(cudaMemsetAsync(d_sum_sq_, 0, std::size_t(dim) * sizeof(double), stream));
+      const float beta = (first_span && !continuing) ? 0.0f : 1.0f;
+      launch_gram_gemm(sub_x, d_gram_, dim, len, beta, d_blas_ws_, blas_ws_bytes_, stream);
       accum_sum_sq_f64_kernel<<<blocks_for(std::size_t(dim), k_threads), k_threads, 0, stream>>>(sub_x, d_sum_sq_, len,
                                                                                                  dim);
       CUDA_CHECK(cudaGetLastError());
-      group_rows += len;
-      first = false;
+      first_span = false;
     }
-    if (group_rows > 0) {
-      CUDA_CHECK(cudaMemcpyAsync(h_sum_sq_.data(), d_sum_sq_, std::size_t(dim) * sizeof(double), cudaMemcpyDeviceToHost,
-                                 stream));
-      gpu::sync_download(stream);
-      auto& acc = states_[layer_idx].groups[g];
-      for (int c = 0; c < dim; ++c) acc.sum_sq[c] += h_sum_sq_[c];
-      acc.tokens += static_cast<std::uint64_t>(group_rows);
-      flush_gram_to_disk(layer_idx, g, stream);
-      sample_reservoir(layer_idx, g, x_dev, rows, row_offset, spans, stream);
-    }
+    active_layer_ = layer_idx;
+    active_group_ = g;
+    has_pending_gram_ = true;
+
+    CUDA_CHECK(cudaMemcpyAsync(h_sum_sq_.data(), d_sum_sq_, std::size_t(dim) * sizeof(double), cudaMemcpyDeviceToHost,
+                               stream));
+    gpu::sync_download(stream);
+    auto& acc = states_[layer_idx].groups[g];
+    for (int c = 0; c < dim; ++c) acc.sum_sq[c] += h_sum_sq_[c];
+    acc.tokens += static_cast<std::uint64_t>(group_rows);
+    sample_reservoir(layer_idx, g, x_dev, rows, row_offset, spans, stream);
   }
 }
 
@@ -542,7 +605,9 @@ void Capture::finalize_group(int group_idx) {
         throw std::runtime_error("hessian::Capture::finalize: read failed");
       const bool needs_scale = acc.file_initialized;
       if (needs_scale) {
-        for (std::size_t j = 0; j < ck.elems; ++j) h_stage_[j] = static_cast<float>(double(h_stage_[j]) * inv_n);
+        parallel_for_slices(ck.elems, [&](std::size_t begin, std::size_t end) {
+          for (std::size_t j = begin; j < end; ++j) h_stage_[j] = static_cast<float>(double(h_stage_[j]) * inv_n);
+        });
       }
 
       std::size_t local_off = 0;
@@ -671,8 +736,9 @@ void Capture::write_root_act_scales() {
   write_safetensors(cfg_.out_dir / cfg_.scales_filename, views);
 }
 
-void Capture::finalize() {
+void Capture::finalize(cudaStream_t stream) {
   if (finalized_) return;
+  flush_pending(stream);
   for (int g = 0; g < group_count(); ++g) finalize_group(g);
   write_root_act_scales();
 

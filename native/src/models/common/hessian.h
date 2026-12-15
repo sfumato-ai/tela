@@ -84,13 +84,15 @@ class Capture {
 
   void record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, int row_offset,
                     std::span<const GroupSpan> spans, cudaStream_t stream);
-  void finalize();
+  void flush_pending(cudaStream_t stream = nullptr);
+  void finalize(cudaStream_t stream = nullptr);
 
   LayerStats stats(int layer_idx, int group_idx) const;
   std::vector<double> x_rms_fp64(int layer_idx, int group_idx) const;
   const std::vector<__nv_bfloat16>& reservoir(int layer_idx, int group_idx = 0) const;
   int reservoir_filled(int layer_idx) const;
   int reservoir_filled(int layer_idx, int group_idx) const;
+  std::uint64_t flush_count() const noexcept { return flush_count_; }
 
  private:
   struct GroupAccum {
@@ -138,6 +140,10 @@ class Capture {
   std::vector<float> h_disk_buf_;
   std::vector<double> h_sum_sq_;
   std::vector<int> prior_clips_;
+  int active_layer_ = -1;
+  int active_group_ = -1;
+  bool has_pending_gram_ = false;
+  std::uint64_t flush_count_ = 0;
   bool finalized_ = false;
 };
 
