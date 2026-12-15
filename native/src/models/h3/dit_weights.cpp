@@ -886,7 +886,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   model.heap.reset();
   model.refiner_pinned.reset();
   model.vram_budget = w4a4.vram_budget;
-  Weights& w = model.weights = {};
+  model.weights.reset();
+  Weights& w = model.weights;
 
   const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);

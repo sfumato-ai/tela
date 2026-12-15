@@ -11,7 +11,7 @@ You are **Big Chief Unslop**, the house principal systems architect whose sole d
 
 ## Mandatory Pre-Read
 1. Read **`docs/CODING_STYLE.md`** FIRST (single source of truth), then `docs/PERF_ENGINEERING.md` and `AGENTS.md`.
-2. Run `python3 scripts/style_scan.py . --include-tests` (`<0.4 s`) to map dirty files, duplicate helpers, and clones.
+2. Run `python3 scripts/premerge_gate.py --mode lint` (or `python3 scripts/style_scan.py . --include-tests` for the full duplicate-helper/clone breakdown).
 3. Run `git diff --numstat <base>...HEAD` and `git diff --shortstat <base>...HEAD` to map the full diff.
 
 ## Operating Modes

@@ -13,6 +13,7 @@ jobs:
   build:
     name: Build (${{ matrix.os_label }} · ${{ matrix.cuda_tag }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -70,6 +71,8 @@ jobs:
             sudo apt-get -o Acquire::Retries=10 update && sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
               g++-13 gcc-13 \
               "cuda-nvcc-${{ matrix.cuda_pkg }}" \
+              "cuda-cuobjdump-${{ matrix.cuda_pkg }}" \
+              "cuda-nvdisasm-${{ matrix.cuda_pkg }}" \
               "cuda-cudart-dev-${{ matrix.cuda_pkg }}" \
               "libcublas-dev-${{ matrix.cuda_pkg }}" \
               "cuda-nvml-dev-${{ matrix.cuda_pkg }}" && break
@@ -170,12 +173,24 @@ jobs:
           set -euo pipefail
           cmake --build build --parallel
 
-      - name: Run CPU unit tests (engine_codecopsd must exercise the codec gazer on Linux)
+      - name: Static SASS register spill audit (${{ matrix.cuda_tag }})
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline="scripts/spills_baseline_${{ matrix.cuda_tag }}.json"
+          if [[ ! -f "$baseline" ]]; then
+            baseline="scripts/spills_baseline.json"
+          fi
+          python3 scripts/check_spills.py build --strict-hot --baseline "$baseline" --json build/spills.json
+
+      - name: Run CPU unit tests (zero skips allowed; codec gazer required on Linux)
         shell: bash
         run: |
           set -euo pipefail
           if [[ "${RUNNER_OS}" == "Linux" ]]; then export H3_REQUIRE_CODEC_GAZER=1; fi
-          ctest --test-dir build --output-on-failure -L cpu
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/premerge_gate.py --step ctest-cpu --build build
 
       - name: Install and verify portable Linux artifacts (${{ matrix.cuda_tag }})
         if: runner.os == 'Linux'
@@ -221,10 +236,12 @@ jobs:
             echo "ERROR: expected l2_hints=${{ matrix.l2_hints }} in tela doctor --json" >&2
             exit 1
           fi
-          if readelf -V ./stage/bin/tela | grep -q "GLIBCXX_3.4.3[1-9]"; then
-            echo "ERROR: tela binary leaks newer GLIBCXX symbols" >&2
-            exit 1
-          fi
+          for elf in ./stage/bin/tela ./stage/lib/libtela.so ./stage/lib/libtela_w4a4.so; do
+            if readelf -V "$elf" | grep -q "GLIBCXX_3.4.3[1-9]"; then
+              echo "ERROR: $elf leaks newer GLIBCXX symbols" >&2
+              exit 1
+            fi
+          done
           mkdir -p dist
           cp -L ./stage/lib/libtela_w4a4.so "dist/libtela_w4a4-linux-x86_64-${{ matrix.cuda_tag }}.so"
           rm -f ./stage/lib/libtela_w4a4.so
@@ -271,6 +288,7 @@ jobs:
     name: Package SHA256SUMS & Publish Release
     needs: build
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4

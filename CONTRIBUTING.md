@@ -28,24 +28,22 @@ Ensure the change earns its long-term maintenance cost (no one-off scripts, dupl
 ### Step 2 — Build & Local Gates
 
 ```bash
-# 1. Fail-fast static style & hot-path lint checks (must exit 0; matches CI lint job)
-python3 scripts/style_scan.py . --include-tests --strict
-python3 scripts/perf_lint.py --strict
-python3 scripts/test_profile_mem.py
-python3 scripts/test_style_scan.py
-python3 scripts/test_check_spills.py
+# 1. Fail-fast static style, hot-path lint, self-tests & ComfyUI tests (< 3 s; matches CI lint job)
+python3 scripts/premerge_gate.py --mode lint
 
 # 2. Full Release build (-j4: nvcc uses 2-4 GB RAM/TU; CUDA 12.8+ for compute_120, auto-enables
-#    sm_120f/sm_120a on tela_kernels_120a; include 75 when editing sm_75-capable kernels — sm_75 is supported for self-builds per README.md; release fatbins stay 86;89;120) + CPU tests
+#    sm_120f/sm_120a on tela_kernels_120a; include 75 when editing sm_75-capable kernels — sm_75 is supported for self-builds per README.md; release fatbins stay 86;89;120)
 cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DTELA_TESTS=ON -DTELA_WARNINGS_AS_ERRORS=ON -DCMAKE_CUDA_ARCHITECTURES="86;89;120"
 cmake --build build --parallel 4
-ctest --test-dir build -L cpu --output-on-failure           # verify 0 ***Skipped; CI fails on exit-77 skips
 
-# 3. GPU / CUDA / memory gates (when touching CUDA, precision, loaders, or pipeline)
-ctest --test-dir build -L l0 --output-on-failure
-python3 scripts/check_spills.py build --strict-hot          # mandatory on .cu/.cuh
-bash scripts/racecheck.sh build                             # requires full build above (all hardcoded test_* binaries in scripts/racecheck.sh)
+# 3. Single-command pre-merge gate:
+#    --mode cpu : lint + 0-skip ctest -L cpu (CUDA_VISIBLE_DEVICES="", incl. c_abi_smoke/abi_exports) + 5x ctest -L mt
+#    --mode gpu : cpu + check_spills --strict-hot + ctest -L l0 + CUDA sanitizers
+python3 scripts/premerge_gate.py --build build --mode cpu
+python3 scripts/premerge_gate.py --build build --mode gpu
+
+# 4. Roofline & memory profiling (when touching CUDA kernels, precision, loaders, or pipeline)
 ctest --test-dir build -L bench -V --output-on-failure      # prints Silicon Ceilings & Cold-L2 % SOL (test_kernels_roofline + family harnesses; labeled `bench`, not `l0`)
 python3 scripts/profile_mem.py --repeat 2 -- <cmd>          # Linux: host RAM, warm SSD writes, 0.00 MiB VRAM leak
 ```

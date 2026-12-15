@@ -5,6 +5,12 @@ if(UNIX AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
   if(TELA_CXX)
     set(CMAKE_CXX_COMPILER ${TELA_CXX})
     set(CMAKE_CUDA_HOST_COMPILER ${TELA_CXX})
+    if(NOT DEFINED CMAKE_C_COMPILER AND NOT DEFINED ENV{CC})
+      string(REGEX REPLACE "(^|/)g\\+\\+(-[0-9]+)?$" "\\1gcc\\2" _tela_c_guess "${TELA_CXX}")
+      if(NOT _tela_c_guess STREQUAL "${TELA_CXX}" AND EXISTS "${_tela_c_guess}")
+        set(CMAKE_C_COMPILER "${_tela_c_guess}")
+      endif()
+    endif()
   endif()
 endif()
 if(UNIX AND NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX} AND EXISTS /usr/local/cuda/bin/nvcc)
@@ -15,7 +21,7 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES 86 89 120)
 endif()
 
-project(tela LANGUAGES CXX CUDA)
+project(tela LANGUAGES C CXX CUDA)
 
 option(TELA_TESTS "Build the tests" ON)
 option(TELA_ROOFLINE_BENCH "Build GPU roofline benchmark CLI" ON)
@@ -90,23 +96,46 @@ function(tela_apply_warnings target)
     return()
   endif()
   if(MSVC)
-    set(_msvc_flags /W4 /utf-8 /Zc:preprocessor /Zc:__cplusplus /bigobj /wd4100 /wd4244 /wd4267 /wd4324)
+    set(_msvc_flags /W4 /utf-8 /Zc:preprocessor /Zc:__cplusplus /bigobj /wd4100 /wd4244 /wd4267 /wd4324 /we4715)
     if(TELA_WARNINGS_AS_ERRORS)
       list(APPEND _msvc_flags /WX)
     endif()
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_msvc_flags}>")
-    target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj,/permissive>")
+    if(target STREQUAL "tela_kernels_120a")
+      target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj,/permissive>")
+    else()
+      target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus,/bigobj>")
+    endif()
   else()
-    set(_cxx_flags -Wall -Wextra -Wno-missing-field-initializers)
+    set(_cxx_flags -Wall -Wextra -Wno-missing-field-initializers -Werror=switch -Werror=return-type -Wformat -Wformat-security -Woverloaded-virtual)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       list(APPEND _cxx_flags -Wno-dangling-reference)
+      if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=" OR CMAKE_CXX_FLAGS_RELWITHDEBINFO MATCHES "-fsanitize=")
+        # GCC sanitizer instrumentation triggers false-positive -Wmaybe-uninitialized inside libstdc++ <regex>.
+        list(APPEND _cxx_flags -Wno-maybe-uninitialized)
+      endif()
     endif()
     if(TELA_WARNINGS_AS_ERRORS)
       list(APPEND _cxx_flags -Werror)
     endif()
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_cxx_flags}>")
+    if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=" AND NOT CMAKE_CXX_FLAGS_RELWITHDEBINFO MATCHES "-fsanitize=")
+      if(target MATCHES "^test_")
+        set(_frame_limit 65536)
+      else()
+        set(_frame_limit 32768)
+      endif()
+      target_compile_options(${target} PRIVATE
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-Wframe-larger-than=${_frame_limit}>"
+      )
+    endif()
+    target_compile_options(${target} PRIVATE
+      "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror=return-type,-Werror=switch>"
+    )
   endif()
   target_compile_options(${target} PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--Werror=cross-execution-space-call>"
+    "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:RelWithDebInfo>>:-lineinfo>"
     "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Release>>:--ptxas-options=--warn-on-local-memory-usage>"
   )
 endfunction()
@@ -455,8 +484,9 @@ add_library(tela_w4a4 SHARED
 target_compile_definitions(tela_w4a4 PRIVATE TELA_W4A4_BUILDING_SHARED)
 target_include_directories(tela_w4a4
   PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
-  PRIVATE src ${CUDAToolkit_INCLUDE_DIRS}
+  PRIVATE src
 )
+target_include_directories(tela_w4a4 SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(tela_w4a4 PRIVATE CUDA::cublasLt)
 if(WIN32)
   target_link_libraries(tela_w4a4 PRIVATE shell32)
@@ -577,11 +607,18 @@ if(TELA_TESTS)
     target_link_libraries(test_${name} PRIVATE tela_test_support ${ARGN})
     tela_apply_warnings(test_${name})
     if(label STREQUAL "l0" AND NOT MSVC)
-      target_compile_options(test_${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math;-ffp-contract=off>")
+      target_compile_options(test_${name} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math;-ffp-contract=off>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-fast-math,-ffp-contract=off>"
+      )
     endif()
     add_test(NAME ${name} COMMAND test_${name})
     set_tests_properties(${name} PROPERTIES LABELS "${label}" SKIP_RETURN_CODE 77)
-    if(label STREQUAL "l0" OR label STREQUAL "l1")
+    if(label STREQUAL "cpu")
+      set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+    elseif(label STREQUAL "l0")
+      set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 120)
+    elseif(label STREQUAL "l1")
       set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu)
     endif()
   endfunction()
@@ -598,7 +635,7 @@ if(TELA_TESTS)
   tela_add_test(cpu core_oom_report tests/cpu/core_oom_report.cpp tela_core)
   tela_add_test(cpu core_os tests/cpu/core_os.cpp tela_core)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
-  set_tests_properties(os_cgroup_mem_info PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(os_cgroup_mem_info PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   tela_add_test(cpu core_perf tests/cpu/core_perf.cpp tela_core)
   tela_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp tela_core)
   tela_add_test(cpu engine_banner tests/cpu/engine_banner.cpp tela_engine_util)
@@ -664,6 +701,66 @@ if(TELA_TESTS)
   tela_add_test(cpu health_residency tests/cpu/health_residency.cpp tela_cli_support)
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/latent_upscaler_cpu.cpp tela_cli_support)
   tela_add_test(cpu ideogram4_cpu tests/cpu/ideogram4_cpu.cpp tela_ideogram4)
+  tela_add_test(cpu stack_headroom tests/cpu/stack_headroom.cpp tela_cli_support)
+  tela_add_test(cpu c_abi_concurrency tests/cpu/c_abi_concurrency.cpp tela tela_w4a4)
+  if(UNIX AND NOT APPLE)
+    set_target_properties(test_c_abi_concurrency PROPERTIES BUILD_RPATH "$ORIGIN")
+  elseif(WIN32)
+    set_tests_properties(c_abi_concurrency PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:tela>;PATH=path_list_prepend:$<TARGET_FILE_DIR:tela_w4a4>"
+    )
+  endif()
+
+  add_executable(test_c_abi_smoke tests/cpu/c_abi_smoke.c)
+  target_link_libraries(test_c_abi_smoke PRIVATE tela tela_w4a4)
+  set_target_properties(test_c_abi_smoke PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+  if(MSVC)
+    target_compile_options(test_c_abi_smoke PRIVATE /TC /W4 /WX)
+  else()
+    target_compile_options(test_c_abi_smoke PRIVATE -Wall -Wextra -Werror -pedantic)
+  endif()
+  if(UNIX AND NOT APPLE)
+    set_target_properties(test_c_abi_smoke PROPERTIES BUILD_RPATH "$ORIGIN")
+  endif()
+  add_test(NAME c_abi_smoke COMMAND test_c_abi_smoke)
+  set_tests_properties(c_abi_smoke PROPERTIES LABELS "cpu" SKIP_RETURN_CODE 77 TIMEOUT 60)
+  if(WIN32)
+    set_tests_properties(c_abi_smoke PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:tela>;PATH=path_list_prepend:$<TARGET_FILE_DIR:tela_w4a4>"
+    )
+  endif()
+
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_custom_target(test_abi_exports DEPENDS tela tela_w4a4)
+  add_test(NAME abi_exports
+    COMMAND ${Python3_EXECUTABLE} "${PROJECT_SOURCE_DIR}/../scripts/check_abi.py"
+            --lib "$<TARGET_FILE:tela>" --manifest "${PROJECT_SOURCE_DIR}/../scripts/abi_exports_tela.txt"
+            --lib "$<TARGET_FILE:tela_w4a4>" --manifest "${PROJECT_SOURCE_DIR}/../scripts/abi_exports_w4a4.txt"
+  )
+  set_tests_properties(abi_exports PROPERTIES LABELS "cpu" TIMEOUT 60)
+
+  set_tests_properties(
+    c_abi_concurrency
+    cli_combinations
+    concurrency
+    core_log
+    core_os
+    engine_interactions
+    engine_output_name
+    engine_preview
+    engine_serve
+    h3_unpruned_adaln
+    health_residency
+    lora_universal
+    model_blob_store
+    model_nvfp4_cache
+    regressions_v0518
+    serve_auth
+    stack_headroom
+    tokenizer_gemma
+    upscaler_cli_and_policy
+    PROPERTIES LABELS "cpu;mt"
+  )
 
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp tela_seedvr2)

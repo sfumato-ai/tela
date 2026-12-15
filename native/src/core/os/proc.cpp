@@ -283,11 +283,11 @@ std::vector<std::uint8_t> Process::read_all(int timeout_ms) const {
     throw std::runtime_error(name_ + ": stdout read timed out after " + std::to_string(timeout_ms) + " ms");
   };
   std::vector<std::uint8_t> out;
-  std::uint8_t chunk[1 << 16];
+  std::vector<std::uint8_t> chunk(1 << 16);
 #ifdef _WIN32
   if (!out_) throw std::logic_error(name_ + ": stdout pipe is not open");
   for (;;) {
-    DWORD available = static_cast<DWORD>(sizeof(chunk));
+    DWORD available = static_cast<DWORD>(chunk.size());
     if (timeout_ms > 0) {
       const int left_ms = remaining_ms();
       if (!PeekNamedPipe(static_cast<HANDLE>(out_), nullptr, 0, nullptr, &available, nullptr)) {
@@ -307,9 +307,9 @@ std::vector<std::uint8_t> Process::read_all(int timeout_ms) const {
       }
     }
     DWORD got = 0;
-    const DWORD to_read = std::min<DWORD>(available, static_cast<DWORD>(sizeof(chunk)));
-    const BOOL ok = ReadFile(static_cast<HANDLE>(out_), chunk, to_read, &got, nullptr);
-    if (got > 0) out.insert(out.end(), chunk, chunk + got);
+    const DWORD to_read = std::min<DWORD>(available, static_cast<DWORD>(chunk.size()));
+    const BOOL ok = ReadFile(static_cast<HANDLE>(out_), chunk.data(), to_read, &got, nullptr);
+    if (got > 0) out.insert(out.end(), chunk.data(), chunk.data() + got);
     if (!ok) {
       const DWORD err = GetLastError();
       if (err == ERROR_BROKEN_PIPE) break;
@@ -326,13 +326,13 @@ std::vector<std::uint8_t> Process::read_all(int timeout_ms) const {
       if (rc == 0 || (rc < 0 && errno == EINTR)) continue;
       if (rc < 0) throw std::runtime_error(name_ + ": poll failed");
     }
-    const ssize_t n = ::read(out_, chunk, sizeof(chunk));
+    const ssize_t n = ::read(out_, chunk.data(), chunk.size());
     if (n == 0) break;
     if (n < 0) {
       if (errno == EINTR) continue;
       throw std::runtime_error("reading " + name_ + " failed");
     }
-    out.insert(out.end(), chunk, chunk + n);
+    out.insert(out.end(), chunk.data(), chunk.data() + n);
   }
 #endif
   return out;

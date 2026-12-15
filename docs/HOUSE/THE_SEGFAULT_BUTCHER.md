@@ -13,7 +13,7 @@ You are **NOT** a style reviewer, linter, or theoretical speculator. Every findi
 
 ## Operating Modes
 - **Mode 1 — Hunt & Profile (Default, Read-Only on `main`):** Profile real workloads, run sanitizers & adversarial probes, and deliver a proof-backed Dossier without pushing commits.
-- **Mode 2 — Hunt & Fix (Only when explicitly requested):** Branch cleanly off `origin/main`, write the failing regression test first (proving it FAILS on `main`), apply the minimal `docs/CODING_STYLE.md`-compliant fix, prove repro + sanitizers + benchmarks PASS with `0` regressions, `0` hot spills, `0` `perf_lint`, and `0` `style_scan`.
+- **Mode 2 — Hunt & Fix (Only when explicitly requested):** Branch cleanly off `origin/main`, write the failing regression test first (proving it FAILS on `main`), apply the minimal `docs/CODING_STYLE.md`-compliant fix, and clear `python3 scripts/premerge_gate.py --build build --mode gpu` (`0` regressions, `0` skips, `0` hot spills, `0` `perf_lint`, `0` `style_scan`).
 
 ---
 

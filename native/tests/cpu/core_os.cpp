@@ -432,6 +432,23 @@ void test_utf8_env_and_paths() {
   const fs::path expanded = tela::parse::expand_env_path("~/\xE6\xA8\xA1\xE5\x9E\x8B/\xD1\x82\xD0\xB5\xD1\x81\xD1\x82");
   require(expanded == (os::home_dir() / tela::parse::path_from_utf8("\xE6\xA8\xA1\xE5\x9E\x8B/\xD1\x82\xD0\xB5\xD1\x81\xD1\x82")),
           "expand_env_path preserves UTF-8 segments");
+
+  const check::ScratchDir utf8_dir("utf8_roundtrip");
+  const fs::path utf8_dst =
+      utf8_dir.dir / tela::parse::path_from_utf8("caf\xC3\xA9_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E_\xD1\x82\xD0\xB5\xD1\x81\xD1\x82.bin");
+  const fs::path utf8_tmp =
+      utf8_dir.dir / tela::parse::path_from_utf8("caf\xC3\xA9_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E_\xD1\x82\xD0\xB5\xD1\x81\xD1\x82.tmp");
+  const std::string payload = "utf8_file_roundtrip_payload_1234";
+  std::FILE* fp = os::open_file_write(utf8_tmp);
+  require(fp != nullptr, "open_file_write succeeds on UTF-8 path");
+  require(std::fwrite(payload.data(), 1, payload.size(), fp) == payload.size(), "fwrite UTF-8 payload");
+  require(std::fflush(fp) == 0, "fflush UTF-8 payload");
+  os::sync_file(fp, utf8_tmp);
+  require(std::fclose(fp) == 0, "fclose UTF-8 payload");
+  os::atomic_replace(utf8_tmp, utf8_dst);
+  os::MappedFile mf(utf8_dst);
+  require(mf.size() == payload.size() && std::memcmp(mf.data(), payload.data(), payload.size()) == 0,
+          "MappedFile round-trips UTF-8 path");
 }
 
 void test_paths_env_tty(int argc, char** argv) {

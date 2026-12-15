@@ -88,7 +88,7 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
 - **Keep `.h` and `.cpp` NVCC-free.** Put host interfaces/code in `.h`/`.cpp` (compiled by `g++`/`clang++`/`cl`; CUDA Toolkit C headers like `<cuda_runtime_api.h>` and `<cuda_bf16.h>` are allowed, but zero `__device__`, `__global__`, `<<<>>>`, or PTX) and device/PTX templates strictly in `.cu`/`.cuh`.
 - **Explicit bounds everywhere.** Every arena, ring, cache, and loop carries an explicit byte or count bound (`Bump::limit`, `slot_bytes`, `k_max_*`). Zero unbounded host or VRAM allocations inside render loops.
 - **Short functions (~60 lines max).** Split by execution phase (`validate -> plan -> launch`), not arbitrary one-line wrappers.
-- **Runtime hardware dispatch, device-only ISA guards.** Select kernels, tiles, grids, and precision at runtime from `gpu::Facts` (`cc`, `sms`, `l2`, `smem`, `vram`, `has_fp8`, `has_fp4`) — never `#ifdef` or `if (sms >= 100)` / `if (cc == 89)` GPU-model branches in host code. `#if __CUDA_ARCH__ >= 890` is allowed **only** inside low-level `.cu`/`.cuh` PTX/intrinsic leaves.
+- **Runtime hardware dispatch, device-only ISA guards.** Select kernels, tiles, grids, and precision at runtime from `gpu::Facts` (`cc`, `sms`, `l2`, `smem`, `vram`, `has_fp8`, `has_fp4`) — never `#ifdef` or `if (sms >= 100)` / `if (cc == 89)` GPU-model branches in host code. `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890` is allowed **only** inside low-level `.cu`/`.cuh` PTX/intrinsic leaves (always guard with `defined(__CUDA_ARCH__)`).
 
 ```cpp
 // BAD: speculative virtual hierarchy + 1-line pass-through forwarder
@@ -187,7 +187,7 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
      asm volatile("" : "+r"(br) : "r"(dep));
      ```
   2. **Irreducible raw barrier guards:** `// perf-lint-ok: <reason>` strictly for VMM unmap teardown or benchmark timing fences.
-- **Pre-merge unslop gates:** Run `python3 scripts/style_scan.py . --include-tests --strict`, `python3 scripts/perf_lint.py --strict`, and `python3 scripts/check_spills.py <build_dir> --strict-hot`. Verify zero dead/zero-caller files (`git grep`), clean Git and HuggingFace file trees, and net `-LOC` where possible.
+- **Pre-merge unslop gates:** Run `python3 scripts/premerge_gate.py --build <build_dir> --mode cpu` (or `--mode gpu` on GPU edits — runs `style_scan.py --include-tests --strict` incl. header/source reachability, `perf_lint.py --strict`, 0-skip CPU + `5×` MT CTest, `abi_exports`, and on GPU: `check_spills.py --strict-hot`, L0, and CUDA sanitizers). Verify clean Git and HuggingFace file trees, and net `-LOC` where possible.
 
 ---
 

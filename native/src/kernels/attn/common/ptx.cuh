@@ -137,7 +137,7 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)
 
 __device__ __forceinline__ void mma_e4m3_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
                                              std::uint32_t b1) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -178,7 +178,7 @@ __device__ __forceinline__ std::uint32_t pack_bf16(float lo, float hi) {
 }
 
 __device__ __forceinline__ std::uint16_t pack_e4m3x2(float a, float b) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   std::uint16_t lo;
   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(b), "f"(a));
   return lo;
@@ -191,7 +191,7 @@ __device__ __forceinline__ std::uint16_t pack_e4m3x2(float a, float b) {
 }
 
 __device__ __forceinline__ std::uint32_t pack_e4m3(float a, float b, float c, float d) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   const std::uint16_t lo = pack_e4m3x2(a, b);
   const std::uint16_t hi = pack_e4m3x2(c, d);
   return std::uint32_t(lo) | (std::uint32_t(hi) << 16);

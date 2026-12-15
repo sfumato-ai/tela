@@ -327,7 +327,7 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
   if (release_va) model.branch_heap.release_va(), model.heap.release_va();
   else model.branch_heap.reset_nothrow(), model.heap.reset_nothrow();
   model.ref_lora.reset(), model.refiner_pinned.reset(), model.controlnet.reset();
-  model.stream_pieces = {}, model.weights = {}, model.buffers = {}, model.resident_blocks = 0;
+  model.stream_pieces = {}, model.weights.reset(), model.buffers = {}, model.resident_blocks = 0;
 }
 
 std::size_t mapped_vram_bytes(const model::Model& model) noexcept {

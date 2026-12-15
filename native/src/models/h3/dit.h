@@ -158,6 +158,31 @@ struct Weights {
   std::array<std::size_t, block_count> branch_block_bytes{};
   std::size_t non_block_bytes = 0;
   std::size_t branch_non_block_bytes = 0;
+
+  void reset() noexcept {
+    blocks.fill({});
+    refiner.fill({});
+    condition = {};
+    condition_branch = {};
+    refiner_norm = nullptr;
+    io = {};
+    base_io = {};
+    curve_table = nullptr;
+    inv_freq = nullptr;
+    head_norm = nullptr;
+    has_audio = true;
+    adaln_unpruned = false;
+    head = {};
+    branch_factors.clear();
+    branch_generation = 0;
+    block_offset.fill(0);
+    block_bytes.fill(0);
+    block_span.fill({});
+    branch_block_offset.fill(0);
+    branch_block_bytes.fill(0);
+    non_block_bytes = 0;
+    branch_non_block_bytes = 0;
+  }
 };
 
 inline constexpr int k_qkv_branches = 3;

@@ -121,6 +121,7 @@ std::string build_kitty_preview_apc(const std::uint8_t* decoded_rgb, int decoded
 
 template <class Payload, void (PreviewHud::*Method)(const Payload&)>
 void launch_host_event(cudaStream_t stream, Payload payload) {
+  TELA_CHECK(stream != nullptr, "PreviewHud: cudaLaunchHostFunc requires a non-null CUDA stream");
   auto* box = new Payload(std::move(payload));
   auto trampoline = [](void* data) {
     std::unique_ptr<Payload> p(static_cast<Payload*>(data));
@@ -1016,9 +1017,13 @@ void PreviewHud::on_event(const tela_progress_event& ev) {
         if (steps <= 0) steps = snap_.steps;
         if (blocks <= 0) blocks = snap_.blocks;
       }
-      last_stream_ = ev.cuda_stream, has_stream_work_ = true;
-      launch_host_event<BlockTick, &PreviewHud::on_block_host>(
-          static_cast<cudaStream_t>(ev.cuda_stream), {this, ev.step, steps, ev.block, blocks});
+      if (ev.cuda_stream) {
+        last_stream_ = ev.cuda_stream, has_stream_work_ = true;
+        launch_host_event<BlockTick, &PreviewHud::on_block_host>(
+            static_cast<cudaStream_t>(ev.cuda_stream), {this, ev.step, steps, ev.block, blocks});
+      } else {
+        on_block_host({this, ev.step, steps, ev.block, blocks});
+      }
       break;
     }
     case TELA_STAGE_STEP_X0: on_step_x0(ev); break;
