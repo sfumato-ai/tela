@@ -547,6 +547,12 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     apply_guidance(options.pack.guidance, key, value);
   } else if (key == "slg") {
     apply_slg(options.pack.guidance, key, value);
+  } else if (key == "av-lambda") {
+    const float lam = number<float>(key, value, value);
+    if (!(std::isfinite(lam) && lam >= 0.f)) fail(key, value, "must be a finite number >= 0");
+    options.av_lambda = lam;
+  } else if (key == "keep-int8-blocks") {
+    options.keep_int8_blocks_mask = parse_keep_int8_blocks(value, block_count);
   } else if (plan::set(options.attention, key, value, block_count)) {
     return true;
   } else {
@@ -671,6 +677,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"dub", K::media_input, H::upload_only},
       {"guidance", K::text, H::allow},
       {"slg", K::text, H::allow},
+      {"av-lambda", K::number, H::deny},
+      {"keep-int8-blocks", K::text, H::deny},
       {"spark", K::flag, H::allow},
       {"spark-warmup", K::number, H::allow},
       {"spark-min-rows", K::integer, H::allow},

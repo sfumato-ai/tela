@@ -8,8 +8,10 @@
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/hessian_gptq.h"
 #include "kernels/linear/linear.h"
+#include "kernels/linear/nvfp4_format.h"
 #include "models/common/quantize.h"
 #include "models/h3/dit.h"
+#include "models/h3/dit_weights_internal.h"
 #include "models/h3/hessian_h3.h"
 #include "test_gpu_utils.h"
 
@@ -610,7 +612,8 @@ void test_16layer_parity_and_nvfp4_and_av(Engine& eng, const std::filesystem::pa
     CUDA_CHECK(cudaMemcpyAsync(d_xcal, x_cal.data(), x_cal.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
     gpu::sync_setup(stream);
     const std::array<float, 5> alphas = {0.3f, 0.4f, 0.5f, 0.6f, 0.7f};
-    const auto ares = eng.search_smooth_alpha(d_w, d_xrms, d_xcal, m_cal, n, k, ActQuant::int8_h256, alphas, stream);
+    const auto ares = eng.search_smooth_alpha(d_w, d_xrms, d_xcal, m_cal, 0, 0.0f, n, k, ActQuant::int8_h256, alphas,
+                                              0.125f, 16.0f, stream);
     std::printf("[ALPHA-SEARCH] %s best_alpha=%.2f best_rel_mse=%.6f (mse@0.5=%.6f)\n",
                 name.c_str(), ares.best_alpha, ares.best_rel_mse, ares.rel_mses[2]);
     check::require(std::isfinite(ares.best_rel_mse) && ares.best_rel_mse <= ares.rel_mses[2] + 1e-12,
@@ -940,6 +943,273 @@ void test_synthetic_engine_and_guards(cudaStream_t stream) {
                  "missing manifest.json must throw");
 }
 
+void test_stratified_reservoir_and_oob_guard(cudaStream_t stream) {
+  const std::filesystem::path out_dir = check::scratch("hessian-stratified-oob-test");
+  std::error_code ec;
+  std::filesystem::remove_all(out_dir, ec);
+
+  constexpr int dim = 256;
+  constexpr int rows_v = 65536;
+  constexpr int rows_a = 512;
+  constexpr int chunks = 4;
+  constexpr int chunk_v = rows_v / chunks;
+  constexpr int chunk_a = rows_a / chunks;
+  constexpr int chunk_rows = chunk_v + chunk_a;
+
+  hess::CaptureConfig cfg;
+  cfg.out_dir = out_dir;
+  cfg.layers = {hess::LayerSpec{.name = "blocks.0.attn.qkv_proj", .block = 0, .dim = dim}};
+  cfg.reservoir_tokens = 256;
+  cfg.save_safetensors = true;
+  cfg.clips = 1;
+  cfg.group_names = hess::av_group_names();
+  cfg.max_dim = dim;
+  cfg.scales_filename = "h3-act-scales.safetensors";
+
+  hess::Capture cap(cfg);
+  std::vector<__nv_bfloat16> h_chunk(std::size_t(chunk_rows) * dim);
+  for (int r = 0; r < chunk_v; ++r) {
+    for (int c = 0; c < dim; ++c) {
+      const float v = (c == 0) ? 2.0f : (0.5f + 0.01f * float((r + c) % 13));
+      h_chunk[std::size_t(r) * dim + c] = __float2bfloat16_rn(v);
+    }
+  }
+  for (int r = 0; r < chunk_a; ++r) {
+    for (int c = 0; c < dim; ++c) {
+      const float v = (c == 0) ? -10.0f : -(1.0f + 0.02f * float((r + c) % 11));
+      h_chunk[std::size_t(chunk_v + r) * dim + c] = __float2bfloat16_rn(v);
+    }
+  }
+
+  Arena dev_buf;
+  dev_buf.resize(h_chunk.size() * sizeof(__nv_bfloat16));
+  auto* d_x = reinterpret_cast<__nv_bfloat16*>(dev_buf.at(0));
+  CUDA_CHECK(cudaMemcpyAsync(d_x, h_chunk.data(), h_chunk.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+
+  layout::Layout lay;
+  lay.rows = chunk_rows;
+  lay.segments = {
+      layout::Segment{.begin = 0, .end = chunk_v, .kind = layout::Kind::video},
+      layout::Segment{.begin = chunk_v, .end = chunk_rows, .kind = layout::Kind::audio},
+  };
+  for (int k = 0; k < chunks; ++k) hess::record_layout(cap, 0, d_x, chunk_rows, 0, lay, stream);
+  cap.finalize();
+
+  check::require(cap.reservoir_filled(0, 0) == 128, "stratified video reservoir must hold 128 rows");
+  check::require(cap.reservoir_filled(0, 1) == 128, "stratified audio reservoir must hold 128 rows");
+  check::require(cap.reservoir_filled(0) == 256, "total stratified reservoir must hold 256 rows");
+  check::require(std::filesystem::exists(out_dir / "h3-act-scales.safetensors"),
+                 "finalize() must write root blended h3-act-scales.safetensors");
+  check::require(std::filesystem::exists(out_dir / "video" / "act_samples.safetensors"),
+                 "finalize() must write video/act_samples.safetensors");
+  check::require(std::filesystem::exists(out_dir / "audio" / "act_samples.safetensors"),
+                 "finalize() must write audio/act_samples.safetensors");
+  check::require(std::filesystem::exists(out_dir / "act_samples.safetensors"),
+                 "finalize() must write root act_samples.safetensors");
+
+  {
+    const Safetensors root_samples(out_dir / "act_samples.safetensors");
+    check::require(root_samples.metadata().at("stratified") == "true", "root act_samples must mark stratified=true");
+    const TensorView& tv = root_samples.at("blocks.0.attn.qkv_proj");
+    check::require(tv.shape.size() == 2 && tv.shape[0] == 256 && tv.shape[1] == dim,
+                   "root act_samples shape must be [256, 256]");
+  }
+
+  const auto src = model::detail::HessianSource::open(out_dir);
+  const auto loaded_samples = src.load_act_samples("blocks.0.attn.qkv_proj", dim);
+  check::require(loaded_samples.m_vid == 128 && loaded_samples.m_aud == 128,
+                 "HessianSource::load_act_samples must return 128v+128a");
+  for (int r = 0; r < loaded_samples.m_vid; ++r) {
+    check::require(__bfloat162float(loaded_samples.rows[std::size_t(r) * dim]) > 1.5f,
+                   "video reservoir contaminated by audio token");
+  }
+  for (int r = 0; r < loaded_samples.m_aud; ++r) {
+    check::require(__bfloat162float(loaded_samples.rows[std::size_t(loaded_samples.m_vid + r) * dim]) < -9.0f,
+                   "audio reservoir contaminated by video token");
+  }
+
+  const auto av_scales = src.load_av_act_scales("blocks.0.attn.qkv_proj", dim, 0.35f, 6.0f);
+  const Safetensors root_scales(out_dir / "h3-act-scales.safetensors");
+  const auto root_vec = read_as<__nv_bfloat16>(root_scales, "blocks.0.attn.qkv_proj");
+  check::require(av_scales.size() == root_vec.size() && av_scales.size() == std::size_t(dim),
+                 "root h3-act-scales size mismatch");
+  for (int c = 0; c < dim; ++c) {
+    const float a = __bfloat162float(av_scales[c]);
+    const float b = __bfloat162float(root_vec[c]);
+    check::require(std::fabs(a - b) / std::max(std::fabs(b), 1e-6f) < 0.02f,
+                   "HessianSource::load_av_act_scales must match root h3-act-scales.safetensors");
+  }
+
+  {
+    const std::filesystem::path single_dir = out_dir / "single_mod";
+    hess::CaptureConfig scfg = cfg;
+    scfg.out_dir = single_dir;
+    scfg.group_names = {"video"};
+    hess::Capture scap(scfg);
+    layout::Layout slay;
+    slay.rows = 1024;
+    slay.segments = {layout::Segment{.begin = 0, .end = 1024, .kind = layout::Kind::video}};
+    hess::record_layout(scap, 0, d_x, 1024, 0, slay, stream);
+    scap.finalize();
+    check::require(scap.reservoir_filled(0, 0) == 256, "single-modality capture must keep all 256 tokens in video");
+    const auto ssrc = model::detail::HessianSource::open(single_dir);
+    const auto ss = ssrc.load_act_samples("blocks.0.attn.qkv_proj", dim);
+    check::require(ss.m_vid == 256 && ss.m_aud == 0, "single-modality load_act_samples must return 256v+0a");
+  }
+  std::printf("[stratified-reservoir] 65536v+512a -> 128v+128a + root scales + single-mod 256v ok\n");
+}
+
+void test_av_scales_centered_smooth_and_post_svd_s2(cudaStream_t stream) {
+  constexpr int n = 256, k = 256;
+  Engine eng(n, k, 32);
+
+  {
+    std::vector<double> dv(k, 1.0), da(k, 1.0);
+    da[0] = 2500.0;
+    da[1] = 16.0;
+    const auto rms_s = hess::build_av_act_scales(dv, da, 0.25f, 6.0f, hess::AvScaleMode::rms_blend);
+    const float exp0_rms = std::sqrt(0.75f * 1.0f + 0.25f * 36.0f);
+    const float exp1_rms = std::sqrt(0.75f * 1.0f + 0.25f * 16.0f);
+    check::require(std::fabs(__bfloat162float(rms_s[0]) - exp0_rms) / exp0_rms < 0.01f,
+                   "rms_blend must protect 50x audio channel up to ratio_cap=6");
+    check::require(std::fabs(__bfloat162float(rms_s[1]) - exp1_rms) / exp1_rms < 0.01f,
+                   "rms_blend 4x audio channel mismatch");
+
+    const auto max_s = hess::build_av_act_scales(dv, da, 0.25f, 6.0f, hess::AvScaleMode::capped_max);
+    check::require(std::fabs(__bfloat162float(max_s[0]) - 6.0f) < 0.05f, "capped_max 50x channel must cap at 6.0");
+    check::require(std::fabs(__bfloat162float(max_s[1]) - 4.0f) < 0.05f, "capped_max 4x channel must stay 4.0");
+    const auto zero_s = hess::build_av_act_scales(dv, da, 0.0f, 6.0f, hess::AvScaleMode::capped_max);
+    check::require(std::fabs(__bfloat162float(zero_s[0]) - 1.0f) < 0.02f, "capped_max lambda=0 must return pure video");
+  }
+
+  Arena buf;
+  const std::size_t w_bytes = round_up(std::size_t(n) * k * sizeof(float), std::size_t(256));
+  const std::size_t h_bytes = round_up(std::size_t(k) * k * sizeof(double), std::size_t(256));
+  const std::size_t x_bytes = round_up(std::size_t(k) * sizeof(__nv_bfloat16), std::size_t(256));
+  const std::size_t xcal_bytes = round_up(std::size_t(128) * k * sizeof(__nv_bfloat16), std::size_t(256));
+  buf.resize(w_bytes + h_bytes + x_bytes + xcal_bytes);
+  auto* d_w = reinterpret_cast<float*>(buf.at(0));
+  auto* d_h = reinterpret_cast<double*>(buf.at(w_bytes));
+  auto* d_x = reinterpret_cast<__nv_bfloat16*>(buf.at(w_bytes + h_bytes));
+  auto* d_xcal = reinterpret_cast<__nv_bfloat16*>(buf.at(w_bytes + h_bytes + x_bytes));
+
+  std::mt19937 rng(2026);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> w(std::size_t(n) * k, 0.0f);
+  std::vector<float> u8(std::size_t(n) * 8), v8(std::size_t(8) * k);
+  for (auto& v : u8) v = dist(rng) * 2.5f;
+  for (auto& v : v8) v = dist(rng) * 2.5f;
+  for (int r = 0; r < n; ++r) {
+    for (int c = 0; c < k; ++c) {
+      float acc = dist(rng) * 0.10f;
+      for (int q = 0; q < 8; ++q) acc += u8[std::size_t(r) * 8 + q] * v8[std::size_t(q) * k + c];
+      w[std::size_t(r) * k + c] = acc;
+    }
+  }
+
+  std::vector<double> col_v(k, 1.0), col_a(k, 1.0);
+  for (int c = 0; c < 8; ++c) col_v[c] = 1000.0;
+  for (int c = 8; c < 16; ++c) col_a[c] = 50.0;
+  std::vector<double> diag_v(k), diag_a(k);
+  for (int c = 0; c < k; ++c) {
+    diag_v[c] = col_v[c] * col_v[c];
+    diag_a[c] = col_a[c] * col_a[c];
+  }
+  const auto av_xrms = hess::build_av_act_scales(diag_v, diag_a, 0.35f / 1.35f, 6.0f);
+
+  std::vector<double> h(std::size_t(k) * k, 0.0);
+  for (int c = 0; c < k; ++c) {
+    const double s = double(__bfloat162float(av_xrms[c]));
+    h[std::size_t(c) * k + c] = s * s;
+  }
+
+  std::vector<__nv_bfloat16> xcal(std::size_t(128) * k);
+  for (int r = 0; r < 64; ++r)
+    for (int c = 0; c < k; ++c) xcal[std::size_t(r) * k + c] = __float2bfloat16_rn(dist(rng) * float(col_v[c]));
+  for (int r = 0; r < 64; ++r)
+    for (int c = 0; c < k; ++c) xcal[std::size_t(64 + r) * k + c] = __float2bfloat16_rn(dist(rng) * float(col_a[c]));
+
+  CUDA_CHECK(cudaMemcpyAsync(d_w, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_h, h.data(), h.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_x, av_xrms.data(), av_xrms.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_xcal, xcal.data(), xcal.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+
+  {
+    const std::array<float, 5> alphas = {0.0f, 0.10f, 0.20f, 0.30f, 0.40f};
+    const auto a_av = eng.search_smooth_alpha(d_w, d_x, d_xcal, 64, 64, 0.35f, n, k, ActQuant::nvfp4, alphas, 0.25f,
+                                              4.0f, stream, false);
+    const auto a_v = eng.search_smooth_alpha(d_w, d_x, d_xcal, 64, 0, 0.0f, n, k, ActQuant::nvfp4, alphas, 0.25f, 4.0f,
+                                             stream, false);
+    check::require(std::isfinite(a_av.best_rel_mse) && a_av.best_rel_mse > 0.0, "AV alpha search produced non-finite mse");
+    check::require(std::isfinite(a_v.best_rel_mse) && a_v.best_rel_mse > 0.0, "V-only alpha search produced non-finite mse");
+    for (double m : a_av.rel_mses)
+      check::require(a_av.best_rel_mse <= m + 1e-12, "AV alpha search did not pick minimum mse");
+    check::require(std::fabs(a_av.rel_mses[0] - a_v.rel_mses[0]) > 1e-6,
+                   "modality-split alpha search must include audio loss when m_aud > 0");
+    std::printf("[alpha-av] best_alpha=%.2f av_mse=%.5f vs v_only_mse=%.5f\n", a_av.best_alpha, a_av.best_rel_mse,
+                a_v.best_rel_mse);
+  }
+
+  {
+    Nvfp4Config ncfg;
+    ncfg.rank = 16;
+    ncfg.outer_iters = 2;
+    ncfg.smooth_alpha = 0.5f;
+    ncfg.smooth_min = 0.25f;
+    ncfg.smooth_max = 4.0f;
+    ncfg.use_smooth = true;
+    const auto nout = eng.calibrate_nvfp4_layer(d_w, d_x, d_h, n, k, ncfg, stream);
+
+    double log_sum = 0.0;
+    for (int c = 0; c < k; ++c) {
+      const float s = __bfloat162float(nout.smooth_scale[c]);
+      check::require(s >= 0.249f && s <= 4.001f, "NVFP4 smooth_scale violated [0.25, 4.0] clamp: " + std::to_string(s));
+      log_sum += std::log(double(s));
+    }
+    const double gmean = std::exp(log_sum / double(k));
+    check::require(gmean >= 0.5 && gmean <= 2.0, "NVFP4 smooth_scale geometric mean not centered: " + std::to_string(gmean));
+
+    Int4Config icfg;
+    icfg.rank = 16;
+    icfg.outer_iters = 1;
+    icfg.smooth_alpha = 0.5f;
+    icfg.smooth_min = 0.125f;
+    icfg.smooth_max = 16.0f;
+    const auto iout = eng.calibrate_int4_layer(d_w, d_x, d_h, n, k, icfg, stream);
+    for (int c = 0; c < k; ++c) {
+      const float s = __bfloat162float(iout.smooth_scale[c]);
+      check::require(s >= 0.124f && s <= 16.001f, "INT4 smooth_scale violated [0.125, 16.0] clamp: " + std::to_string(s));
+    }
+  }
+
+  {
+    std::vector<double> h_id(std::size_t(k) * k, 0.0);
+    for (int c = 0; c < k; ++c) h_id[std::size_t(c) * k + c] = 1.0;
+    std::vector<__nv_bfloat16> x_ones(k, __float2bfloat16_rn(1.0f));
+    CUDA_CHECK(cudaMemcpyAsync(d_h, h_id.data(), h_id.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_x, x_ones.data(), x_ones.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
+
+    Nvfp4Config pcfg;
+    pcfg.rank = 16;
+    pcfg.outer_iters = 2;
+    pcfg.use_smooth = false;
+    pcfg.compute_baseline = true;
+    const auto pout = eng.calibrate_nvfp4_layer(d_w, d_x, d_h, n, k, pcfg, stream);
+
+    float w_amax = 0.0f;
+    for (float v : w) w_amax = std::max(w_amax, std::fabs(v));
+    const float pre_svd_s2 = linear::nvfp4::global_scale_from_amax(w_amax);
+    std::printf("[post-svd-s2] w_amax=%.2f pre_svd_s2=%.5e post_svd_s2=%.5e err=%.5f rtn=%.5f\n", w_amax, pre_svd_s2,
+                pout.global_scale, pout.final_rel_err, pout.baseline_rtn_rel_err);
+    check::require(pout.global_scale < pre_svd_s2 * 0.25f,
+                   "post-SVD global_scale must shrink far below pre-SVD s2 on rank-8 outlier matrix");
+    check::require(pout.final_rel_err < pout.baseline_rtn_rel_err && pout.final_rel_err < 0.05,
+                   "post-SVD 22-cand Schur-Replay NVFP4 must achieve <5% err and beat RTN");
+  }
+}
+
 }
 
 int main() {
@@ -948,6 +1218,8 @@ int main() {
     CUDA_CHECK(cudaStreamCreate(&stream));
 
     test_capture_and_av_scales(stream);
+    test_stratified_reservoir_and_oob_guard(stream);
+    test_av_scales_centered_smooth_and_post_svd_s2(stream);
     test_fp64_gptq_oracle(stream);
     test_synthetic_engine_and_guards(stream);
 

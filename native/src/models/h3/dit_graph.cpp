@@ -43,6 +43,7 @@ std::uint64_t hash_weights(const Model& model) {
   mix_ptr(model.weights.head.audio_b);
 
   for (const Block& blk : model.weights.blocks) {
+    mix(static_cast<std::uint64_t>(blk.format));
     mix_ptr(blk.qkv.codes);
     mix_ptr(blk.qkv.scale);
     mix_ptr(blk.qkv.lora_down);

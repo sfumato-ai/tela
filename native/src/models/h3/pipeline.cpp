@@ -198,7 +198,8 @@ model::W4A4LoadOptions make_w4a4_opts(const model::Options& o, const fs::path& o
   return {.act_scales = o.act_scales, .hessians_dir = o.hessians, .adapter_overlay = overlay,
           .explicit_models_dir = o.has_explicit_models ? o.models : fs::path{}, .spill_dir = o.spill_dir,
           .vram_budget = o.vram_budget_bytes, .force_host_refiner = o.force_host_refiner,
-          .nvfp4_hadamard = o.is_nvfp4_hadamard, .on_calibrate = std::move(on_cal),
+          .nvfp4_hadamard = o.is_nvfp4_hadamard, .av_lambda = o.av_lambda.value_or(-1.f),
+          .keep_int8_blocks_mask = o.keep_int8_blocks_mask, .on_calibrate = std::move(on_cal),
           .dial_condition_bias = o.dial_condition_bias};
 }
 
@@ -919,10 +920,13 @@ class H3Pipeline final : public engine::Pipeline {
     ScopeGuard detach_progress{[&] { model_.progress = nullptr; }};
     std::unique_ptr<model::hessian::Capture> hessian_cap;
     if (!options_.capture_hessians.empty()) {
-      model::hessian::CaptureConfig hcfg{.out_dir = options_.capture_hessians,
-                                         .layers = model::default_dit_layers(model::block_count),
-                                         .group_names = model::hessian::av_group_names(),
-                                         .max_dim = model::ffn, .scales_filename = "h3-act-scales.safetensors"};
+      model::hessian::CaptureConfig hcfg{
+          .out_dir = options_.capture_hessians,
+          .layers = model::default_dit_layers(model::block_count),
+          .group_names = model_.weights.has_audio ? model::hessian::av_group_names()
+                                                  : std::vector<std::string>{"video"},
+          .max_dim = model::ffn,
+          .scales_filename = "h3-act-scales.safetensors"};
       hessian_cap = std::make_unique<model::hessian::Capture>(hcfg);
       model_.hessian_capture = hessian_cap.get();
       log("hessian", std::format("capturing 200 DiT layers -> {} (vram={:.0f} MiB)", options_.capture_hessians.string(),
@@ -1225,6 +1229,7 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
          next.force_host_refiner != cur.force_host_refiner ||
          next.spill_dir != cur.spill_dir || next.act_scales != cur.act_scales ||
          next.hessians != cur.hessians || next.is_nvfp4_hadamard != cur.is_nvfp4_hadamard ||
+         next.av_lambda != cur.av_lambda || next.keep_int8_blocks_mask != cur.keep_int8_blocks_mask ||
          next.dial_bias_key != cur.dial_bias_key || next_precision.weights != cur_precision.weights ||
          !same_loras(loras_with(next_eff, lora::Apply::fold), loras_with(cur_eff, lora::Apply::fold));
 }

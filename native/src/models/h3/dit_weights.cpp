@@ -823,6 +823,7 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
         },
         [&](int, int, std::size_t idx) { return detail::load_linear(l, blk_gemms[idx], target); },
         [&](int i) {
+          w.blocks[i].format = target;
           if (w4a4.on_calibrate) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load_start).count();
             w4a4.on_calibrate(i + 1, block_count, ms, load_label);

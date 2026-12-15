@@ -37,6 +37,7 @@ struct CaptureConfig {
   std::vector<std::string> group_names;
   int max_dim = 0;
   std::string scales_filename = "act-scales.safetensors";
+  float root_scales_lambda = 0.35f;
 };
 
 struct LayerStats {
@@ -63,8 +64,11 @@ void blend_audio_video_hessian(std::span<const float> h_v, std::span<const float
                                std::vector<float>& out, bool packed_upper = false);
 void blend_audio_video_hessian_f64(std::span<const double> h_v, std::span<const double> h_a, int dim, double lambda,
                                    std::vector<double>& out, bool packed_upper = false);
+enum class AvScaleMode : std::uint8_t { rms_blend, capped_max };
+
 std::vector<__nv_bfloat16> build_av_act_scales(std::span<const double> diag_v, std::span<const double> diag_a,
-                                               float lambda, float ratio_cap);
+                                               float lambda, float ratio_cap = 6.0f,
+                                               AvScaleMode mode = AvScaleMode::rms_blend);
 
 class Capture {
  public:
@@ -84,8 +88,9 @@ class Capture {
 
   LayerStats stats(int layer_idx, int group_idx) const;
   std::vector<double> x_rms_fp64(int layer_idx, int group_idx) const;
-  const std::vector<__nv_bfloat16>& reservoir(int layer_idx) const;
+  const std::vector<__nv_bfloat16>& reservoir(int layer_idx, int group_idx = 0) const;
   int reservoir_filled(int layer_idx) const;
+  int reservoir_filled(int layer_idx, int group_idx) const;
 
  private:
   struct GroupAccum {
@@ -94,25 +99,29 @@ class Capture {
     double diag_rms_rel_err = 0.0;
     std::vector<double> sum_sq;
     bool file_initialized = false;
-  };
-
-  struct LayerState {
-    std::uint64_t block_offset_bytes = 0;
-    std::vector<GroupAccum> groups;
     std::uint64_t reservoir_seen = 0;
     int reservoir_count = 0;
     std::vector<__nv_bfloat16> reservoir;
   };
 
+  struct LayerState {
+    std::uint64_t block_offset_bytes = 0;
+    std::vector<GroupAccum> groups;
+  };
+
   void init();
+  int group_reservoir_cap(int group_idx) const noexcept;
   std::filesystem::path block_bin_path(int group_idx, int block) const;
   void ensure_block_file(int group_idx, int block);
   void flush_gram_to_disk(int layer_idx, int group_idx, cudaStream_t stream);
-  void sample_reservoir(int layer_idx, const __nv_bfloat16* x_dev, int rows, cudaStream_t stream);
+  void sample_reservoir(int layer_idx, int group_idx, const __nv_bfloat16* x_dev, int rows, int row_offset,
+                        std::span<const GroupSpan> spans, cudaStream_t stream);
   void finalize_group(int group_idx);
+  void write_root_act_scales();
 
   CaptureConfig cfg_;
   int max_dim_ = 0;
+  int max_res_rows_ = 1;
   std::size_t blas_ws_bytes_ = 0;
   std::size_t stage_floats_ = 0;
 
@@ -120,8 +129,8 @@ class Capture {
   float* d_gram_ = nullptr;
   float* d_stage_ = nullptr;
   double* d_sum_sq_ = nullptr;
-  int* d_row_idx_ = nullptr;
   std::byte* d_blas_ws_ = nullptr;
+  int* d_row_idx_ = nullptr;
 
   std::vector<LayerState> states_;
   std::vector<std::uint64_t> block_total_bytes_;

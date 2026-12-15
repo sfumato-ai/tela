@@ -142,6 +142,10 @@ bool should_fuse_gate(const gpu::Profile& profile) noexcept {
   return linear::is_quantized(profile.precision.weights);
 }
 
+linear::Path path_for(linear::Format format, linear::Path model_path) noexcept {
+  return (format == linear::Format::int4 || format == linear::Format::nvfp4) ? model_path : linear::Path::base;
+}
+
 nn::Linear make_linear(const linear::Weight& w, linear::Format format, linear::Path path,
                        std::span<const lora::Factors> branch) noexcept {
   return {.w = w, .format = format, .path = path, .branch = branch, .chunk_rows = 0};
@@ -369,9 +373,9 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   const gpu::Precision& precision = model.profile.precision;
   const Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
-  const perf::OffReason qkv_off = !linear::is_quantized(precision.weights) ? nn::k_off_bf16
-                                  : attention.qkv_chunk == 0               ? perf::k_off_user
-                                                                           : k_off_rows_le_32k;
+  const perf::OffReason qkv_off = !linear::is_quantized(qkv_lin.format) ? nn::k_off_bf16
+                                  : attention.qkv_chunk == 0            ? perf::k_off_user
+                                                                        : k_off_rows_le_32k;
   perf::state().record_fusion("qkv_chunk", false, qkv_off);
 
   auto qkv_full = ac.alloc<__nv_bfloat16>(at.layout->rows, 3 * k_inner);
@@ -681,8 +685,11 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   nn::Ctx ac = nn::Ctx::measure(dit_tap), oc = nn::Ctx::measure(dit_tap), mc = nn::Ctx::measure(dit_tap);
   for (int i = 0; rows > 0 && i < block_count; ++i) {
     const Block& blk = w.blocks[i];
+    const linear::Format blk_fmt = blk.qkv.codes ? blk.format : format;
+    const linear::Path blk_path = path_for(blk_fmt, lin_path);
     scoped(ac, [&] {
-      const nn::Linear qkv_lin = make_linear(sized_weight(blk.qkv, 3 * k_inner, hidden), format, lin_path, blk.branch[0]);
+      const nn::Linear qkv_lin =
+          make_linear(sized_weight(blk.qkv, 3 * k_inner, hidden), blk_fmt, blk_path, blk.branch[0]);
       if (out.qkv_chunk > 0) {
         ac.alloc_ws(out.attn_ws);
         const int len = std::min(out.qkv_chunk, rows);
@@ -699,13 +706,13 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
       }
     });
     scoped(oc, [&] {
-      nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), format, lin_path, blk.branch[1]);
+      nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), blk_fmt, blk_path, blk.branch[1]);
       out_lin.chunk_rows = out.qkv_chunk;
       if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
       else out_lin.forward(oc, attn_full, h_full);
     });
-    const nn::Mlp mlp = make_mlp(sized_weight(blk.fc1, 2 * ffn, hidden), sized_weight(blk.fc2, hidden, ffn), format,
-                                 lin_path, blk.branch[2], blk.branch[3], out.swiglu_chunk, out.swiglu_quant);
+    const nn::Mlp mlp = make_mlp(sized_weight(blk.fc1, 2 * ffn, hidden), sized_weight(blk.fc2, hidden, ffn), blk_fmt,
+                                 blk_path, blk.branch[2], blk.branch[3], out.swiglu_chunk, out.swiglu_quant);
     auto measure_mlp = [&](const nn::MlpHooks& hooks) {
       scoped(mc, [&] {
         if (fuse_gate) mlp.add_to(mc, ada, gate, hooks);
@@ -1008,7 +1015,9 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   constexpr int stride = 6 * hidden;
   norm::project_adaln(curve, num_timesteps, block.adaln, block.adaln_bias, modalities * stride, b.adaln, stream);
   const float* table = b.adaln;
-  const bool fused_quant = linear::is_quantized(precision.weights);
+  const linear::Format blk_fmt = block.format;
+  const linear::Path blk_path = path_for(blk_fmt, precision.linear);
+  const bool fused_quant = linear::is_quantized(blk_fmt);
 
   const nn::Tensor<__nv_bfloat16> h_t{h, n, hidden}, attn_t{b.attn, n, k_inner}, y_t{b.y, n, hidden};
   const nn::AdaNorm norm1{.weight = block.norm1, .eps = eps, .shift = table, .scale = table + hidden,
@@ -1031,7 +1040,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const nn::Tap block_tap = htap.tap(at.block * 4);
   RefPostCtx ref_post{model.ref_lora.get(), &ref_blk, &norm1, h, b.ref_branch_scratch};
 
-  const nn::Linear qkv_lin = make_linear(block.qkv, precision.weights, precision.linear, block.branch[0]);
+  const nn::Linear qkv_lin = make_linear(block.qkv, blk_fmt, blk_path, block.branch[0]);
   const nn::LinearHooks qkv_hooks{.tap_slot = 0, .post = ref_active ? &post_ref_qkv : nullptr,
                                   .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end,
                                   .post_needs_input = false};
@@ -1056,7 +1065,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       model.branch_rebase_buf.clear();
       bind_slot(1, block.out, block_in.out, g1.ptr, 0);
     }
-    nn::Linear out_lin = make_linear(block.out, precision.weights, precision.linear, block.branch[1]);
+    nn::Linear out_lin = make_linear(block.out, blk_fmt, blk_path, block.branch[1]);
     out_lin.chunk_rows = b.qkv_chunk;
     const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
                                     .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
@@ -1078,7 +1087,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       bind_slot(2, block.fc1, block_in.fc1, g23.first, 0);
       bind_slot(3, block.fc2, block_in.fc2, g23.second, 0);
     }
-    const nn::Mlp mlp = make_mlp(block.fc1, block.fc2, precision.weights, precision.linear, block.branch[2],
+    const nn::Mlp mlp = make_mlp(block.fc1, block.fc2, blk_fmt, blk_path, block.branch[2],
                                  block.branch[3], b.swiglu_chunk, b.swiglu_quant);
     const nn::MlpHooks mlp_hooks{.tap_fc1_slot = 2,
                                  .post_fc1_pre_act = (ref_active && ref_blk.fc1.out_rows > 0) ? &post_ref_fc1 : nullptr,

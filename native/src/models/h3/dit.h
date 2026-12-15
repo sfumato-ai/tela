@@ -119,6 +119,7 @@ struct BlockSpan {
 
 struct Block {
   linear::Weight qkv, out, fc1, fc2;
+  linear::Format format = linear::Format::int8;
   std::array<std::span<const lora::Factors>, 4> branch;
   const __nv_bfloat16 *norm1 = nullptr, *norm2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
   const __nv_bfloat16 *adaln = nullptr, *base_adaln = nullptr;
@@ -322,9 +323,14 @@ struct W4A4LoadOptions {
   std::size_t vram_budget = 0;
   bool force_host_refiner = false;
   bool nvfp4_hadamard = false;
+  float av_lambda = -1.f;
+  std::uint64_t keep_int8_blocks_mask = 0;
   CalibrateProgress on_calibrate;
   std::vector<float> dial_condition_bias;
 };
+
+std::uint64_t parse_keep_int8_blocks(std::string_view value, int max_blocks = block_count);
+std::string format_keep_int8_blocks(std::uint64_t mask, int max_blocks = block_count);
 
 bool has_w4a4_blocks(const Safetensors& file);
 bool is_self_contained_w4a4(const Safetensors& file);

@@ -87,6 +87,8 @@ struct Options : engine::Options {
   bool has_explicit_vae_decode_precision = false;
   bool has_explicit_image_vae = false;
   bool has_explicit_text_precision = false;
+  std::optional<float> av_lambda;
+  std::uint64_t keep_int8_blocks_mask = 0;
   plan::Settings attention;
   engine::PackSettings pack;
   engine::CodecOpsdSettings codec_opsd;
