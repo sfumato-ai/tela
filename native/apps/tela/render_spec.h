@@ -225,6 +225,11 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
 std::vector<std::string> build_effective_options(const ServeOptionPolicy& policy, const std::string& resolved_ckpt,
                                                  const std::string& target_family,
                                                  std::span<const std::string> job_opts);
+std::vector<std::string> build_shot_options(std::span<const std::string> base_opts,
+                                            std::span<const std::string> shot_opts,
+                                            std::string_view ff_key, std::string_view ff_val,
+                                            std::string_view lf_key, std::string_view lf_val,
+                                            std::string_view prompt_refs_val);
 
 std::string checkpoint_format_label(std::string_view name);
 bool is_probeable_model_entry(const std::filesystem::path& p);

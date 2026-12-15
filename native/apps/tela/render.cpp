@@ -860,7 +860,6 @@ void run_shots(const RenderCli& cli) {
       throw std::runtime_error(tag + "cannot use --decode=off in --shots");
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
     check_refs_exist(eff_refs, tag);
-    check_audio_ref_mode(eff_refs.audios.size(), cli.spec.options);
     const ShotFrames sf = resolve_shot_frames(sh, cli_ff, cli_lf, ff_key, lf_key, i, shots.size());
     if (sf.first != "off" && !fs::exists(sf.first))
       throw std::runtime_error(tag + "no such first frame " + sf.first);
@@ -871,6 +870,7 @@ void run_shots(const RenderCli& cli) {
       for (const std::string& o : list)
         if (const std::string k = parse::split_pair(o, true).key; k != "checkpoint" && k != "preset")
           check_opts.push_back(o);
+    check_audio_ref_mode(eff_refs.audios.size(), check_opts);
     if (!ff_key.empty() && (sf.chains_prev || sf.first != "off"))
       check_opts.push_back(ff_key + "=" + (sf.chains_prev ? "chain" : sf.first));
     if (!lf_key.empty() && sf.last != "off") check_opts.push_back(lf_key + "=" + sf.last);
@@ -911,16 +911,12 @@ void run_shots(const RenderCli& cli) {
 
   for (std::size_t i = 0; i < shots.size(); ++i) {
     const ShotEntry& sh = shots[i];
-    std::vector<std::string> delta = sh.spec.options;
     const ShotFrames sf = resolve_shot_frames(sh, cli_ff, cli_lf, ff_key, lf_key, i, shots.size());
-    if (!ff_key.empty()) {
-      const std::string ff = sf.chains_prev ? (prev_last_frame.empty() ? "off" : prev_last_frame.string()) : sf.first;
-      delta.push_back(ff_key + "=" + ff);
-    }
-    if (!lf_key.empty()) delta.push_back(lf_key + "=" + sf.last);
+    const std::string ff =
+        sf.chains_prev ? (prev_last_frame.empty() ? "off" : parse::utf8_from_path(prev_last_frame)) : sf.first;
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
-    delta.push_back("prompt-refs=" + prompt_refs_value(eff_refs));
-    engine.set(delta);
+    engine.set(build_shot_options(cli.spec.options, sh.spec.options, ff_key, ff, lf_key, sf.last,
+                                  prompt_refs_value(eff_refs)));
 
     const int eff_frames =
         (sh.spec.frames > 0 || sh.spec.seconds) ? resolve_frames_for_fps(sh.spec, shot_fps) : cli_default_frames;

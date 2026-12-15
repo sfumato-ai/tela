@@ -615,7 +615,7 @@ void PreviewHud::sync_stream() {
       slot_dma_pending_[i] = false;
     }
   }
-  if (has_stream_work_ && last_stream_) {
+  if (has_stream_work_) {
     gpu::sync_download(static_cast<cudaStream_t>(last_stream_));
     has_stream_work_ = false;
   }
@@ -993,13 +993,18 @@ void PreviewHud::on_event(const tela_progress_event& ev) {
         if (steps <= 0) steps = snap_.steps;
         if (blocks <= 0) blocks = snap_.blocks;
       }
-      if (ev.cuda_stream) {
-        last_stream_ = ev.cuda_stream, has_stream_work_ = true;
-        launch_host_event<BlockTick, &PreviewHud::on_block_host>(
-            static_cast<cudaStream_t>(ev.cuda_stream), {this, ev.step, steps, ev.block, blocks});
-      } else {
-        on_block_host({this, ev.step, steps, ev.block, blocks});
+      const BlockTick tick{this, ev.step, steps, ev.block, blocks};
+      if (!ev.cuda_stream) {
+        on_block_host(tick);
+        break;
       }
+      if (stream_device_ < 0 && cudaGetDevice(&stream_device_) != cudaSuccess) {
+        (void)cudaGetLastError();
+        stream_device_ = -1;
+      }
+      if (has_stream_work_ && last_stream_ != ev.cuda_stream) sync_stream();
+      last_stream_ = ev.cuda_stream, has_stream_work_ = true;
+      launch_host_event<BlockTick, &PreviewHud::on_block_host>(static_cast<cudaStream_t>(ev.cuda_stream), tick);
       break;
     }
     case TELA_STAGE_STEP_X0: on_step_x0(ev); break;

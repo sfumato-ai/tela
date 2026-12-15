@@ -5,6 +5,7 @@
 #include "engine/inpaint.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
+#include "models/h3/controlnet.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/latent_upscaler.h"
 
@@ -106,6 +107,13 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
   if (lu.active() && (parsed.pack.is_remake || parsed.pack.has_audio_window()))
     throw engine::ValidationError("latent-upscaler: cannot be combined with --remake or --audio START-END window",
                                   "latent-upscaler");
+  if (lu.active() && (!parsed.canvas.empty() || !parsed.mask.empty() || parsed.pack.is_facefix))
+    throw engine::ValidationError("latent-upscaler: cannot be combined with --canvas, --mask, or --facefix",
+                                  "latent-upscaler");
+  if (lu.active() && lu.mode != model::LatentUpscaleMode::upscale_only && !parsed.controlnet.empty())
+    throw engine::ValidationError(
+        "latent-upscaler: two-stage split/refine mode cannot be combined with --controlnet (use upscale-only :x2)",
+        "controlnet");
   const bool has_knots = has_explicit_knot_list(parsed);
   if (lu.active() && lu.mode == model::LatentUpscaleMode::split) {
     if (parsed.pack.denoise < 1.f - 1e-6f)
@@ -256,7 +264,8 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   model.arena.release();
   if (model.graph_cache) model.graph_cache->clear();
 
-  const std::size_t mapped = model.heap.mapped() + model.branch_heap.mapped();
+  const std::size_t mapped =
+      model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model);
   const std::size_t avail_no_evict =
       vram::usable_bytes_or_fallback(opts.device, mapped + model.arena.capacity(), opts.vram_budget_bytes, mapped);
   const std::size_t avail_after_park =
@@ -282,8 +291,10 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
                                               exec, stream);
   }
   s.upscale_ms = since_ms(up_t0);
-  s.dit_peak_bytes = std::max({s.dit_peak_bytes, model.heap.mapped() + model.branch_heap.mapped() + model.arena.capacity(),
-                               engine::current_vram_used_bytes(opts.device)});
+  s.dit_peak_bytes = std::max(
+      {s.dit_peak_bytes,
+       model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model) + model.arena.capacity(),
+       engine::current_vram_used_bytes(opts.device)});
   log("latent_upscaler", std::format("src={}x{} dst={}x{} t={} ms={:.1f}", w1 * 16, h1 * 16, w2 * 16, h2 * 16, t,
                                      s.upscale_ms));
 

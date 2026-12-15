@@ -1160,6 +1160,22 @@ std::vector<std::string> build_effective_options(const ServeOptionPolicy& policy
   return eff;
 }
 
+std::vector<std::string> build_shot_options(std::span<const std::string> base_opts,
+                                            std::span<const std::string> shot_opts,
+                                            std::string_view ff_key, std::string_view ff_val,
+                                            std::string_view lf_key, std::string_view lf_val,
+                                            std::string_view prompt_refs_val) {
+  std::vector<std::string> out;
+  out.reserve(1 + base_opts.size() + shot_opts.size() + 3);
+  out.emplace_back("reset=on");
+  out.insert(out.end(), base_opts.begin(), base_opts.end());
+  out.insert(out.end(), shot_opts.begin(), shot_opts.end());
+  if (!ff_key.empty()) out.push_back(std::string(ff_key) + "=" + std::string(ff_val));
+  if (!lf_key.empty()) out.push_back(std::string(lf_key) + "=" + std::string(lf_val));
+  out.push_back("prompt-refs=" + std::string(prompt_refs_val));
+  return out;
+}
+
 std::string checkpoint_format_label(std::string_view name) {
   const std::string low = ascii_lower(name);
   if (low.find("nvfp4") != std::string::npos) return "NVFP4";

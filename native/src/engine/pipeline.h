@@ -162,7 +162,7 @@ struct ProgressMeta {
 
 inline void emit_progress(tela_progress_fn fn, void* ctx, tela_stage stage, int step = 0, int steps = 0, int block = 0,
                           int blocks = 0, int width = 0, int height = 0, int frames = 0,
-                          const ProgressMeta& meta = {}) noexcept {
+                          const ProgressMeta& meta = {}, void* cuda_stream = nullptr) noexcept {
   if (!fn) return;
   tela_progress_event ev{};
   ev.stage = stage;
@@ -183,6 +183,7 @@ inline void emit_progress(tela_progress_fn fn, void* ctx, tela_stage stage, int 
   ev.encode_ms = meta.encode_ms;
   ev.dit_ms = meta.dit_ms;
   ev.decode_ms = meta.decode_ms;
+  ev.cuda_stream = cuda_stream;
   fn(ctx, &ev);
 }
 
