@@ -320,7 +320,7 @@ void run_layer_fp16(nn::Ctx& c, int l, const StaticWeights& sw, const VitFp16Lay
   const std::size_t vec_off = std::size_t(l) * k_dec_dim;
   {
     auto attn_scope = c.scope();
-    auto norm = nn::RmsNorm<__half, float>{sw.norm1 + vec_off, k_dec_eps}(c, x);
+    auto norm = nn::RmsNorm<__half, float>{sw.norm1 ? (sw.norm1 + vec_off) : nullptr, k_dec_eps}(c, x);
     auto attn_out = c.alloc<__half>(rows, k_dec_dim);
     {
       auto qkv_scope = c.scope();
@@ -336,7 +336,7 @@ void run_layer_fp16(nn::Ctx& c, int l, const StaticWeights& sw, const VitFp16Lay
   for (int r0 = 0; r0 < rows; r0 += ff_cap) {
     auto ff_scope = c.scope();
     const int sr = std::min(ff_cap, rows - r0);
-    auto norm = nn::RmsNorm<__half, float>{sw.norm2 + vec_off, k_dec_eps}(c, x.slice(r0, sr));
+    auto norm = nn::RmsNorm<__half, float>{sw.norm2 ? (sw.norm2 + vec_off) : nullptr, k_dec_eps}(c, x.slice(r0, sr));
     auto mid = c.alloc<__half>(sr, k_dec_ff_dim);
     {
       auto w1_scope = c.scope();
@@ -455,7 +455,7 @@ template <bool IsInt4>
 void run_layer(nn::Ctx& c, int l, const StaticWeights& sw, const Layer& lw, const PersistentDecode& pers,
                nn::Tensor<__half> x_buf, void* buf_cur, void* buf_alt, int B, int ff_slice, int rows_per_tile,
                int total_rows, int attn_batch, bool is_bf16_attn) {
-  const float* next_n1 = (l + 1 < k_dec_layers) ? (sw.norm1 + std::size_t(l + 1) * k_dec_dim) : nullptr;
+  const float* next_n1 = (l + 1 < k_dec_layers && sw.norm1) ? (sw.norm1 + std::size_t(l + 1) * k_dec_dim) : nullptr;
   const int ab = (attn_batch > 0) ? std::min(attn_batch, B) : B;
   run_transformer_layer<IsInt4>(
       c, l, sw, lw, x_buf, buf_cur, buf_alt, total_rows, std::min(ff_slice, B) * rows_per_tile, next_n1,

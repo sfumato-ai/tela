@@ -249,7 +249,6 @@ jobs:
           H3_REQUIRE_CODEC_GAZER: "1"
         run: |
           set -euo pipefail
-          ldd build/test_core_arena build/test_c_abi_smoke
           python3 scripts/premerge_gate.py --step ctest-cpu --build build
           ctest --test-dir build --output-on-failure -R "^os_cgroup_mem_info$"
 
