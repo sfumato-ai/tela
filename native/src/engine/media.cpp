@@ -694,7 +694,12 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
     }
     args.insert(args.end(), {"-f", "f32le", "-ar", std::to_string(out.audio_rate), "-ac", "2", "-i", sound.string(), "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"});
   }
-  args.insert(args.end(), {"-c:v", "libx264", "-crf", std::to_string(encode.crf), "-pix_fmt", encode.pix_fmt, "-movflags", "+faststart"});
+  const std::string color_vf =
+      "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=" + encode.pix_fmt +
+      ",setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
+  args.insert(args.end(), {"-vf", color_vf, "-c:v", "libx264", "-crf", std::to_string(encode.crf),
+                           "-pix_fmt", encode.pix_fmt, "-colorspace", "bt709", "-color_primaries", "bt709",
+                           "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart"});
   if (!metadata_comment.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
   args.push_back(mp4.string());
 
