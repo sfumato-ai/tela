@@ -197,10 +197,8 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
   const bool borrow_non_resident =
       (resident < block_count) && os::MappedFile::prefers_file_backed_tail(non_res_bytes);
   const bool spill_non_resident = (non_res_bytes > 0 && os::prefers_nvme_spill(non_res_bytes));
-  if (spill_non_resident) {
-    if (!l.spill_dir.empty()) model.heap.set_spill_dir(l.spill_dir);
-    if (!host_direct_non_resident) (void)model.heap.ensure_spill_session(non_res_bytes);
-  }
+  if (!l.spill_dir.empty()) model.heap.set_spill_dir(l.spill_dir);
+  // Open the spill session on the first real write, not against non_res_bytes.
   on_plan_fn(resident);
   std::byte* stage_buf = nullptr;
   std::vector<HostCopy> host_copies;

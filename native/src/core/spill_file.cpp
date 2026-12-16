@@ -128,21 +128,31 @@ SpillSession::Reservation SpillSession::reserve_span(std::size_t bytes) {
     }
   }
   const std::size_t idx = shards_.size();
-  const std::size_t cap = next_shard_capacity(idx, aligned);
+  std::size_t cap = next_shard_capacity(idx, aligned);
   const fs::path path = dir_ / ("shard_" + std::to_string(shard_seq_++) + ".spill");
   auto shard = std::make_shared<Shard>();
   shard->path = path;
-  shard->capacity = cap;
-  try {
-    shard->writer = os::DirectWriter(path, cap);
-    shard->mapped = std::make_shared<os::MappedFile>(path);
-  } catch (...) {
+  for (;;) {
+    try {
+      shard->writer = os::DirectWriter(path, cap);
+      shard->mapped = std::make_shared<os::MappedFile>(path);
+      if (shard->writer.is_sparse() || cap == aligned) break;
+    } catch (...) {
+      shard->mapped.reset();
+      shard->writer.close();
+      std::error_code ec;
+      fs::remove(path, ec);
+      if (cap == aligned) throw;
+      cap = aligned;
+      continue;
+    }
     shard->mapped.reset();
     shard->writer.close();
     std::error_code ec;
     fs::remove(path, ec);
-    throw;
+    cap = aligned;
   }
+  shard->capacity = cap;
   shard->cursor = aligned;
   shards_.push_back(shard);
   ++active_writes_;
