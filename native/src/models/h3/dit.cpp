@@ -1,5 +1,6 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit.h"
+#include "models/h3/adaln_prune.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/hessian_h3.h"
 #include "models/h3/qkv.h"
@@ -763,7 +764,7 @@ H3Linears linears_for(bool has_audio, int pdd_steps, int pdd_audio_steps) {
   h.block_adalns_begin = h.all.size();
   for (int block = 0; block < block_count; ++block) {
     h.all.push_back({"diffusion_model.blocks." + std::to_string(block) + ".adaln_proj.linear",
-                     6 * modalities * hidden, curve_dim, 0, lora::BranchKind::shadow_fold, true});
+                     6 * modalities * hidden, curve_dim, 0, lora::BranchKind::shadow_fold, true, k_time_out_dim});
   }
   h.block_adalns_count = h.all.size() - h.block_adalns_begin;
 
@@ -780,7 +781,7 @@ H3Linears linears_for(bool has_audio, int pdd_steps, int pdd_audio_steps) {
   if (has_audio)
     h.all.push_back({"diffusion_model.audio_patch_proj", hidden, audio_in, 0, lora::BranchKind::shadow_fold, true});
   h.all.push_back({"diffusion_model.final_layer.adaln_proj.linear", 2 * hidden, curve_dim, 0,
-                   lora::BranchKind::shadow_fold, true});
+                   lora::BranchKind::shadow_fold, true, k_time_out_dim});
   const int v_steps = std::max(1, pdd_steps);
   h.all.push_back({"diffusion_model.final_layer.video_out", v_steps * video_in, hidden, video_in,
                    lora::BranchKind::shadow_fold, true});
