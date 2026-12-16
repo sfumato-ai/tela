@@ -358,17 +358,17 @@ tela_apply_warnings(tela_h3_latent_upscaler)
 
 add_library(tela_qwen3vl STATIC
   src/models/qwen3vl/qwen3vl.cpp
-  src/models/qwen3vl/qwen3vl_weights.cpp
-  src/models/qwen3vl/qwen3vl_tokens.cpp
-  src/models/qwen3vl/kernels/qwen3vl_kernels.cu
+  src/models/qwen3vl/weights.cpp
+  src/models/qwen3vl/tokens.cpp
+  src/models/qwen3vl/kernels/ops.cu
 )
 target_link_libraries(tela_qwen3vl PUBLIC tela_common)
 target_include_directories(tela_qwen3vl SYSTEM PRIVATE third_party)
 tela_apply_warnings(tela_qwen3vl)
 
 add_library(tela_wan_vae STATIC
-  src/models/wan_vae/wan_vae_weights.cpp
-  src/models/wan_vae/wan_vae_encode.cpp
+  src/models/wan_vae/weights.cpp
+  src/models/wan_vae/encode.cpp
   src/models/wan_vae/lightvae_decode.cpp
   src/models/wan_vae/kernels/ops.cu
 )

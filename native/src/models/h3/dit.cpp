@@ -2,7 +2,7 @@
 #include "models/h3/dit.h"
 #include "models/h3/adaln_prune.h"
 #include "models/h3/controlnet.h"
-#include "models/h3/hessian_h3.h"
+#include "models/h3/hessian.h"
 #include "models/h3/qkv.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/dit_sampler_internal.h"

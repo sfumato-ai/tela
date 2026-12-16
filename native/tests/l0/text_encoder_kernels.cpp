@@ -4,7 +4,7 @@
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/qwen3vl/tokens.h"
 #include "test_gpu_utils.h"
 
 #include <cmath>

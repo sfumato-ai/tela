@@ -131,7 +131,7 @@
 
 ## Pass 3 — H3 Feature Modes, SeedVR2/RelayVSR VAEs, `serve/`, `scripts/`, `comfyui/` & Windows Portability
 
-*(Verified **ZERO NEW FINDINGS** in: `comfyui/`, `ideogram4/{pipeline,options,vae,lora_policy,snapback}`, `serve/{auth,routes}` security/CORS/path isolation, `models/h3/{dit_windowed,ref_lora,step_head,dwd_head,pack,layout,options,prompt_format,lora_policy,audio_vae,refmod}`, `models/qwen3vl/{qwen3vl_weights,qwen3vl_tokens,kernels}`, `models/common/{tokenizer,horizon_basis,sampler}`, `models/h3/latent_upscaler`, `apps/tela/{render_spec,quantize,refmod}`, and `scripts/{perf_lint,check_spills,convert_anyflow2,profile_mem,racecheck,install}`.)*
+*(Verified **ZERO NEW FINDINGS** in: `comfyui/`, `ideogram4/{pipeline,options,vae,lora_policy,snapback}`, `serve/{auth,routes}` security/CORS/path isolation, `models/h3/{dit_windowed,ref_lora,step_head,dwd_head,pack,layout,options,prompt_format,lora_policy,audio_vae,refmod}`, `models/qwen3vl/{weights,tokens,kernels}`, `models/common/{tokenizer,horizon_basis,sampler}`, `models/h3/latent_upscaler`, `apps/tela/{render_spec,quantize,refmod}`, and `scripts/{perf_lint,check_spills,convert_anyflow2,profile_mem,racecheck,install}`.)*
 
 ### H. H3 Feature Modes & Multi-Shot CLI (3 Findings)
 
@@ -159,7 +159,7 @@
     - Erases `id` without transitioning `rec->status = failed` or bumping `rec->version`. Active `GET /v1/videos/{id}/events` streams wait indefinitely, pinning an `httplib::ThreadPool` worker thread (cap 32) and retaining `rec->temp_inputs` on disk until disconnect/shutdown.
 48. **`BUG (CI / LINT BREAK)` — `scripts/style_scan.py` filters `build*`/`.git*`/`.agents` on full resolved `p.parts` (`scripts/style_scan.py:419-424`)**
     - Any checkout under `/builds/...` or `C:\build\...` skips 100% of files (`SELF-CHECK FAILED: scanned 0 files`), and tracked files starting with `build` (`scripts/build_codec_gazer*.sh`) are silently excluded from scanning.
-49. **`BUG (WINDOWS UTF-8 CRASH / CORRUPTION)` — `tela.dll` calls `.string()` (CP_ACP) instead of `parse::utf8_from_path()` for FFmpeg subprocesses, `opts.history`, and cache paths (`engine/media.cpp:95-879`, `engine/engine.cpp:63,65,344`, `qwen3vl_weights.cpp:672,684`)**
+49. **`BUG (WINDOWS UTF-8 CRASH / CORRUPTION)` — `tela.dll` calls `.string()` (CP_ACP) instead of `parse::utf8_from_path()` for FFmpeg subprocesses, `opts.history`, and cache paths (`engine/media.cpp:95-879`, `engine/engine.cpp:63,65,344`, `qwen3vl/weights.cpp:672,684`)**
     - Under non-UTF-8-manifest Windows hosts (Python/ComfyUI/Node/C#), `.string()` throws `std::system_error` on CJK/Cyrillic paths and passes CP-1252 bytes to `os::Process` (which decodes as UTF-8), failing `ffmpeg`/`ffprobe` on accented paths.
 50. **`BUG (WINDOWS CONSOLE GARBAGE)` — `init_console_utf8()` never enables `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (`core/os/term.cpp:27-32`, `apps/tela/preview.cpp:135-144`)**
     - On Windows `conhost.exe` (`cmd.exe` / PowerShell 5.1), `os::is_tty(2)` returns `true` while VT processing defaults to OFF, dumping raw `\x1b[...` escape codes during `tela render` and `tela doctor`.

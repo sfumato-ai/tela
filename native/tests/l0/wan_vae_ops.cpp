@@ -2,7 +2,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "models/wan_vae/wan_vae.h"
-#include "models/wan_vae/kernels/wan_vae_kernels.h"
+#include "models/wan_vae/kernels/ops.h"
 #include "test_gpu_utils.h"
 
 #include <cuda_bf16.h>

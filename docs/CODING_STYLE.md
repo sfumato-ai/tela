@@ -142,6 +142,29 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
 | **Codecs / VAEs** | `vae::Encoder`, `vae::Decoder`, `vae::ImageDecoder`, `audio_vae::*`, `SolH3DWDHead` | `load`, `encode`, `decode` | Static `T::load(...)` returns `std::unique_ptr<T>`; overloaded `encode(...)` / `decode(...)` on distinct input types. |
 | **Layers** | `nn::` | `forward` (`operator()`) | Stateless layer compute over `nn::Ctx` (`RmsNorm`, `LayerNorm`, `Linear`, `Mlp`). |
 
+### Model Folder & File Layout
+
+Every folder under `native/src/models/` follows one zero-stutter file layout:
+
+- **Entry header carries the component name:** Shared encoders and VAEs keep the folder name on their public entry pair, such as `models/qwen3vl/qwen3vl.h`, `models/wan_vae/wan_vae.h`, or `models/t5gemma/t5gemma.h`. That keeps `#include "models/<name>/<name>.h"` unambiguous across include lists, build logs, and IDE tabs. Full generative pipelines use uniform `pipeline.h`, `config.h`, and `options.h` entry points instead.
+- **Sibling files drop the folder name:** The folder already carries the namespace. Name sibling files `weights.cpp`, `tokens.{h,cpp}`, `encode.cpp`, and `kernels/ops.{h,cu}` — never `qwen3vl_weights.cpp` or `qwen3vl_kernels.cu`.
+- **Sub-component prefixes stay only for distinct sub-models:** Keep prefixes such as `dit_weights.cpp`, `vae_weights.cpp`, or `audio_vae_weights.cpp` when one family folder holds multiple sub-models. Never smash unrelated files together or cross host `.cpp` and CUDA `.cu` CMake target boundaries just to force fewer files.
+
+| Role | Full Model Family (`models/<family>/`) | Shared Component (`models/<component>/`) |
+| --- | --- | --- |
+| **Public entry** | `config.h`, `options.{h,cpp}`, `pipeline.{h,cpp}` | `<component>.h`, `<component>.cpp` |
+| **Backbone & weights** | `dit.{h,cpp}`, `dit_weights.cpp` | `weights.cpp` |
+| **Optional sub-models & helpers** | `vae.{h,cpp}`, `vae_weights.cpp`, `lora_policy.{h,cpp}` | `tokens.{h,cpp}`, `encode.cpp` |
+| **Family-local CUDA kernels** | `kernels/ops.{h,cu}` | `kernels/ops.{h,cu}` |
+
+**Creating a new model checklist:**
+
+1. **Create the folder with canonical filenames:** Use `models/<family>/` for a generative pipeline or `models/<component>/` for a shared encoder or VAE, dropping folder-name prefixes on sibling files.
+2. **Reuse `models/common/` primitives:** Build on shared `graph`, `sampler`, `tokenizer`, `vram`, `fit`, `tile`, `hessian`, and `quantize` primitives instead of duplicating runtime code.
+3. **Register `engine::Family` cleanly:** Wire the new family only in `engine/registry.cpp`, with zero model-specific branches in `core/`, `engine/`, `lora/`, or `apps/tela/`.
+4. **Wire explicit CMake targets:** List NVCC-free `.cpp` files and CUDA `.cu` files explicitly in `native/CMakeLists.txt` with zero `GLOB_RECURSE`.
+5. **Add tests and run the gate:** Add CPU unit tests and L0 GPU oracle tests under `native/tests/`, then verify with `python3 scripts/premerge_gate.py`.
+
 ---
 
 ## 5. CUDA & Hot-Loop Discipline

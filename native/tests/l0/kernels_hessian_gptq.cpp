@@ -12,7 +12,7 @@
 #include "models/common/quantize.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_weights_internal.h"
-#include "models/h3/hessian_h3.h"
+#include "models/h3/hessian.h"
 #include "test_gpu_utils.h"
 
 #include <nlohmann/json.hpp>

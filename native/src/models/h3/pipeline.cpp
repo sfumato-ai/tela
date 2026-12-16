@@ -20,7 +20,7 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit_spectral.h"
 #include "models/h3/dwd_head.h"
-#include "models/h3/hessian_h3.h"
+#include "models/h3/hessian.h"
 #include "models/h3/latent_upscaler.h"
 #include "models/h3/lora_policy.h"
 #include "models/h3/ref_lora.h"
