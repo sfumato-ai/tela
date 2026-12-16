@@ -2336,7 +2336,7 @@ void test_openai_100_parity_videos_and_remix() {
     cli::RenderBackend ttl_backend;
     ttl_backend.default_model = "h3-test";
     ttl_backend.work_dir = tmp.dir / "work_ttl";
-    ttl_backend.job_ttl_s = 1;
+    ttl_backend.job_ttl_s = 2;
     ttl_backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
       write_bytes(spec.out, fake_mp4);
       return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
