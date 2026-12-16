@@ -27,6 +27,7 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#  include <winioctl.h>
 #  include <io.h>
 #else
 #  include <cerrno>
@@ -711,6 +712,8 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
     throw std::runtime_error("DirectWriter: cannot create " + path.string() + " (win32 error " +
                              std::to_string(GetLastError()) + "); pass --spill-dir <dir>");
   }
+  DWORD sparse_ret = 0;
+  const bool sparse = DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &sparse_ret, nullptr) != 0;
   LARGE_INTEGER li{};
   li.QuadPart = static_cast<LONGLONG>(preallocate_bytes);
   if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) {
@@ -721,6 +724,7 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
   }
   handle_ = h;
   is_direct_.store(direct, std::memory_order_release);
+  is_sparse_ = sparse;
 #else
   int fd = -1;
 #ifdef __linux__
@@ -746,6 +750,7 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
                              "; pass --spill-dir <dir>");
   }
   fd_ = fd;
+  is_sparse_ = true;
 #endif
 }
 
@@ -758,7 +763,8 @@ DirectWriter::DirectWriter(DirectWriter&& other) noexcept
 #else
       fd_(std::exchange(other.fd_, -1)),
 #endif
-      is_direct_(other.is_direct_.exchange(false, std::memory_order_acq_rel)) {}
+      is_direct_(other.is_direct_.exchange(false, std::memory_order_acq_rel)),
+      is_sparse_(std::exchange(other.is_sparse_, false)) {}
 
 DirectWriter& DirectWriter::operator=(DirectWriter&& other) noexcept {
   if (this != &other) {
@@ -770,6 +776,7 @@ DirectWriter& DirectWriter::operator=(DirectWriter&& other) noexcept {
     fd_ = std::exchange(other.fd_, -1);
 #endif
     is_direct_.store(other.is_direct_.exchange(false, std::memory_order_acq_rel), std::memory_order_release);
+    is_sparse_ = std::exchange(other.is_sparse_, false);
   }
   return *this;
 }
@@ -787,6 +794,7 @@ void DirectWriter::close() noexcept {
   }
 #endif
   is_direct_.store(false, std::memory_order_release);
+  is_sparse_ = false;
 }
 
 void DirectWriter::pwrite_aligned(std::size_t aligned_offset, const void* aligned_buf, std::size_t aligned_bytes) {

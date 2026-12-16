@@ -4,6 +4,18 @@
 #include "core/pinned_uploader.h"
 #include "core/spill_file.h"
 
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#elif defined(__linux__)
+#  include <sys/stat.h>
+#endif
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -187,6 +199,46 @@ void test_decommit_and_close_before_unlink() {
   }
   require(wp_a.expired() && wp_b.expired(), "MappedFiles expired before SpillSession unlinked");
   require(!fs::exists(session_dir), "Heap destruction closed MappedFiles before SpillSession unlinked");
+  fs::remove_all(root, ec);
+}
+
+std::uint64_t allocated_disk_bytes(const fs::path& path) {
+#ifdef _WIN32
+  DWORD hi = 0;
+  const DWORD lo = GetCompressedFileSizeW(path.c_str(), &hi);
+  if (lo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) return 0;
+  return (static_cast<std::uint64_t>(hi) << 32) | lo;
+#elif defined(__linux__)
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0) return 0;
+  return static_cast<std::uint64_t>(st.st_blocks) * 512u;
+#else
+  (void)path;
+  return 0;
+#endif
+}
+
+void test_shard_preallocation_is_sparse() {
+  RamBudgetGuard guard;
+  os::set_host_ram_budget_bytes(1);
+
+  const fs::path root = check::disk_scratch("spill_sparse_root");
+  std::error_code ec;
+  fs::remove_all(root, ec);
+
+  {
+    tela::SpillSession session(root);
+    const std::vector<std::byte> payload = make_pattern(8192, 77);
+    const tela::SpillRange r = session.write_host(payload.data(), payload.size());
+    require(r.file != nullptr, "sparse spill write returns MappedFile");
+    const fs::path shard = session.dir() / "shard_0.spill";
+    require(fs::exists(shard), "shard file exists");
+    const std::uint64_t logical = fs::file_size(shard, ec);
+    require(logical >= tela::SpillSession::k_min_shard_bytes, "shard keeps its logical capacity");
+    const std::uint64_t allocated = allocated_disk_bytes(shard);
+    if (allocated > 0)
+      require(allocated < logical / 4, "sparse preallocated shard allocates far less than its logical size");
+  }
   fs::remove_all(root, ec);
 }
 
@@ -534,6 +586,7 @@ int main(int argc, char** argv) {
     test_alignment_and_lifecycle();
     test_o_direct_bypasses_page_cache();
     test_decommit_and_close_before_unlink();
+    test_shard_preallocation_is_sparse();
     test_mid_write_failure_and_boundaries();
     test_spill_fd_budget_bound();
     test_failfast_and_stale_sweep();
