@@ -60,6 +60,7 @@ Universal `tela render` flags:
 | `--snapback <on\|off>` / `--vae <path>` | Ideogram 4.6 dev pixel-exact background preservation on `--ref` edits (default `on` when output size matches `ref[0]`; pass `off` for global restyles or multi-ref fusion) and optional explicit Flux.2 VAE path (auto-discovered in `vae/`) |
 | `--spark <on\|off>` | Block-sparse top-k attention for long videos and high-res stills |
 | `-o <path>` / `--name <tmpl>` / `--seed <N\|-1>` | Output file or folder (auto-created; omit `-o` for `~/tela-output/`); `--seed` defaults to `0` (`-1` or `random` picks a random 32-bit seed) |
+| `--video-codec <libx264\|h264_nvenc\|auto>` / `--video-preset <preset>` | H.264 encoder and speed preset for `.mp4` output; defaults to bit-exact `libx264`. For fast GPU encoding, use `--video-codec h264_nvenc --video-preset p4` at `47.23 dB` PSNR vs `libx264`, or `auto` for NVENC with `libx264` fallback |
 | `--metadata <embed\|sidecar\|none>` / `--from <file>` | Control replayable `RenderSpec` metadata (`embed` default inside PNG/MP4/safetensors, `sidecar` `<out>.json`, or `none` for clean uploads); `--from <file>` recreates a render 1:1 with any explicit CLI flags overriding loaded fields |
 
 ## Model roots & direct URL downloads
@@ -96,4 +97,4 @@ Environment variables (CLI flags always override env):
 
 - `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `TELA_CACHE` (`~/.cache/tela`)
 - `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME` (`%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%`), `TELA_OVERWRITE` (`0`)
-- `TELA_CRF` (`16`, `libx264` `0..51`), `TELA_VRAM_BUDGET` (`auto`), `TELA_RAM_BUDGET` (`auto`), `TELA_SPILL_DIR`, `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto`), `TELA_API_KEY` (optional `tela serve` auth key), `TELA_OFFLINE` (`0`, disable URL downloads), `HF_TOKEN` / `CIVITAI_TOKEN` (optional gated URL auth), `NO_COLOR`
+- `TELA_CRF` (`16`, `0..51`), `TELA_VIDEO_CODEC` (`libx264`, `h264_nvenc`, or `auto`), `TELA_VIDEO_PRESET` (`p1..p7` or `x264` preset), `TELA_VRAM_BUDGET` (`auto`), `TELA_RAM_BUDGET` (`auto`), `TELA_SPILL_DIR`, `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto`), `TELA_API_KEY` (optional `tela serve` auth key), `TELA_OFFLINE` (`0`, disable URL downloads), `HF_TOKEN` / `CIVITAI_TOKEN` (optional gated URL auth), `NO_COLOR`

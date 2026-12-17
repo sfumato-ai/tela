@@ -277,7 +277,7 @@ tela render \
 
 ## CLI Recipes
 
-Omit `-o` to auto-save into `$TELA_OUTPUT_DIR` (`~/tela-output/`) using the ComfyUI-style template `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` (never overwrites existing files — explicit `-o name.png` auto-bumps to `name_00001.png` if it already exists unless `TELA_OVERWRITE=1`). Customize naming with one flag: `--name "<template>"` (or `TELA_OUTPUT_NAME`), supporting `%date:yyyy-MM-dd%`, `%time:HHmmss%`, `%counter%`, `%prompt%`, `%guide%`, `%ref%`, `%seed%`, `%model%`, `%quant%`, `%w%`, `%h%`, `%frames%`, and `/` subfolders. `.mp4` output encodes with `libx264` at `--crf 16` (`yuv420p`) by default; tune quality with `--crf 0..51` (`0` = lossless, or `TELA_CRF`) and `--pix-fmt yuv444p` for full chroma. Pass `--seed -1` for a clean 32-bit random seed, and `--preview on` for the live terminal HUD.
+Omit `-o` to auto-save into `$TELA_OUTPUT_DIR` (`~/tela-output/`) using the ComfyUI-style template `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` (never overwrites existing files — explicit `-o name.png` auto-bumps to `name_00001.png` if it already exists unless `TELA_OVERWRITE=1`). Customize naming with one flag: `--name "<template>"` (or `TELA_OUTPUT_NAME`), supporting `%date:yyyy-MM-dd%`, `%time:HHmmss%`, `%counter%`, `%prompt%`, `%guide%`, `%ref%`, `%seed%`, `%model%`, `%quant%`, `%w%`, `%h%`, `%frames%`, and `/` subfolders. `.mp4` output encodes with bit-exact `libx264` at `--crf 16` (`yuv420p`) by default; tune quality with `--crf 0..51` (`0` = lossless, or `TELA_CRF`) and `--pix-fmt yuv444p` for full chroma, or speed up encoding with `--video-codec h264_nvenc --video-preset p4` at `47.23 dB` PSNR vs `libx264` (or `--video-codec auto`). Pass `--seed -1` for a clean 32-bit random seed, and `--preview on` for the live terminal HUD.
 
 ```bash
 # 1. Ref2VA Character Swap (INT8 default, forced guide audio)
@@ -924,7 +924,7 @@ curl -s -X DELETE "http://127.0.0.1:8765/v1/videos/$JOB_ID"
 curl -s -X POST http://127.0.0.1:8765/free
 ```
 
-`tela serve` accepts `--crf <0..51>` and `--pix-fmt <yuv420p|yuv444p>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16` and `yuv420p`), overridable per request via JSON `"crf"` and `"pix_fmt"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
+`tela serve` accepts `--crf <0..51>`, `--pix-fmt <yuv420p|yuv444p>`, `--video-codec <libx264|h264_nvenc|auto>`, and `--video-preset <preset>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16`, `yuv420p`, `$TELA_VIDEO_CODEC` / `libx264`, and `$TELA_VIDEO_PRESET`), overridable per request via JSON `"crf"`, `"pix_fmt"`, `"video_codec"`, and `"video_preset"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
 
 ### Server Flags
 
@@ -1098,8 +1098,10 @@ python3 tools/calibrate_plato_key.py \
 | `--name <template>` | `$TELA_OUTPUT_NAME` | Filename template when `-o` is omitted or a directory (supports `%date:...%`, `%time:...%`, `%counter%`, `%prompt%`, `%guide%`, `%ref%`, `%seed%`, `%model%`, `%quant%`, `%w%`, `%h%`, `%frames%`, and `/` subfolders) |
 | `--metadata <mode>` | `embed` | Render metadata export for `tela render`: `embed` (default: writes PNG `tEXt` chunk `tela`, MP4/image ffmpeg `comment` tag, or `.safetensors` header `tela` key with replayable `RenderSpec` JSON + `tela_version`), `sidecar` (atomically writes `<out>.json` beside the output), or `none` (clean output with no metadata for social uploads) |
 | `--from <path>` | off | Load a saved `RenderSpec` from an embedded `.png`, `.mp4`/`.mov`/`.mkv`/`.jpg`/`.webp`, `.safetensors`, or `.json` sidecar to recreate 1:1; any explicit CLI flags override the loaded fields (never overwrites the source file unless `-o` is given) |
-| `--crf <0..51>` | `16` (or `$TELA_CRF`) | H.264 `libx264` CRF quality for `.mp4` output; `0` = lossless |
+| `--crf <0..51>` | `16` (or `$TELA_CRF`) | H.264 quality for `.mp4` output (`libx264` CRF or NVENC `-cq`); `0` = lossless |
 | `--pix-fmt <fmt>` | `yuv420p` | H.264 pixel format for `.mp4` output: `yuv420p` or `yuv444p` |
+| `--video-codec <codec>` | `libx264` (or `$TELA_VIDEO_CODEC`) | H.264 encoder for `.mp4` output: `libx264` bit-exact default, `h264_nvenc`, or `auto` with `libx264` fallback |
+| `--video-preset <preset>` | unset (or `$TELA_VIDEO_PRESET`) | H.264 speed preset: `ultrafast..placebo` for `libx264`, `p1..p7` for `h264_nvenc`; recommended GPU setting `--video-codec h264_nvenc --video-preset p4` at `47.23 dB` PSNR vs `libx264` |
 | `--size <WxH\|Xmp>` | `0.92mp`, or `16mp` for `MiniMax-H3-Image` | Output resolution such as `1280x704`, `1728x2368`, `2432x3328`, `0.92mp`, `16mp` |
 | `--width <px>`, `--height <px>` | from `--size` | Explicit width and height in pixels, multiples of 32 |
 | `--frames <N>` | auto: `1` for image ext, guide length for guided video, `73` otherwise | Frame count: `1` for stills, `17k+5` such as `73`, `124`, `209`, `243` for video; any other value is rounded **up** to the next `17k+5` (`round_up_frames()` in `native/src/models/h3/geometry.cpp`, so `--frames 20` renders 22 frames) |
@@ -1168,7 +1170,9 @@ Explicit CLI flags override environment variables.
 | `TELA_OUTPUT_DIR` | `~/tela-output` | Output folder used when `-o` is omitted on `tela render`. |
 | `TELA_OUTPUT_NAME` | `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` | Default ComfyUI-style filename template when `-o` is omitted or a directory. Overridden by `--name`. |
 | `TELA_OVERWRITE` | `0` | Set `1` to overwrite explicit `-o <file>` targets instead of auto-bumping (`file_00001.ext`). |
-| `TELA_CRF` | `16` | Default H.264 `libx264` CRF (`0..51`, `0` = lossless) for `.mp4` encoding. Overridden by `--crf`. |
+| `TELA_CRF` | `16` | Default H.264 quality (`0..51`, `0` = lossless) for `.mp4` encoding. Overridden by `--crf`. |
+| `TELA_VIDEO_CODEC` | `libx264` | Default H.264 encoder for `.mp4` output: `libx264`, `h264_nvenc`, or `auto`. Overridden by `--video-codec`. |
+| `TELA_VIDEO_PRESET` | unset | Default H.264 speed preset (`p1..p7` for `h264_nvenc`, `ultrafast..placebo` for `libx264`). Overridden by `--video-preset`. |
 | `TELA_FFMPEG` | unset | Path to the `ffmpeg` binary used by `render`, `serve`, and `doctor`. Skips `PATH` / binary-dir / POSIX `~/.local/bin` lookup and fails immediately if not executable. |
 | `TELA_FFPROBE` | unset | Path to the `ffprobe` binary used to probe clips and refs. Same lookup and validation rules as `TELA_FFMPEG`. |
 | `TELA_VRAM_BUDGET` | `auto` | VRAM ceiling for DiT, text encoder, and VAEs such as `6gb`, `8gb`, `12gb`, `16gb`, `7230mb`. Overridden by `--vram-budget`. |

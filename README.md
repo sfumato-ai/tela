@@ -789,7 +789,7 @@ JOB_ID=$(curl -s -X POST http://127.0.0.1:8765/v1/videos \
 curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
 ```
 
-For the full `/v1/*` API (`/v1/models`, `/v1/images/edits`, `/free`), see [`docs/cli.md`](docs/cli.md#persistent-server--tela-serve). For zero-dependency ComfyUI nodes talking to `tela serve`, see [`comfyui/README.md`](comfyui/README.md).
+For the full `/v1/*` API (`/v1/models`, `/v1/images/edits`, `/free`), see [`docs/cli.md`](docs/cli.md#persistent-server--tela-serve). For zero-dependency ComfyUI nodes talking to `tela serve`, see [`comfyui/README.md`](comfyui/README.md). Video `.mp4` output defaults to bit-exact `libx264`; add `--video-codec h264_nvenc --video-preset p4` for fast hardware NVENC encoding at `47.23 dB` PSNR vs `libx264`, or `--video-codec auto` to fall back to `libx264` automatically.
 
 #### API Key Authentication (`--api-key`)
 
