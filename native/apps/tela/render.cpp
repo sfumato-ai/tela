@@ -274,7 +274,8 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "offline") {
       fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     } else if (norm == "cfg" || norm == "size" || norm == "seed" || norm == "width" || norm == "height" ||
-               norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" || norm == "model") {
+               norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" ||
+               norm == "video-codec" || norm == "video-preset" || norm == "model") {
       try {
         if (norm == "frames") { if (!cli_has_seconds) cli.spec.seconds.reset(); cli_has_frames = true; }
         else if (norm == "seconds") { if (!cli_has_frames) cli.spec.frames = 0; cli_has_seconds = true; }
@@ -295,7 +296,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       }
     }
   }
-  resolve_video_encode(cli.spec.video_encode, cli.spec.has_crf);
+  resolve_video_encode(cli.spec.video_encode, cli.spec.video_flags);
   if (!cli.spec.model.empty() && (cli_has_model || !has_option_key(cli.spec.options, "checkpoint")))
     cli.spec.options.push_back("checkpoint=" + cli.spec.model);
 

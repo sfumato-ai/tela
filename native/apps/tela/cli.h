@@ -30,12 +30,12 @@ inline std::string usage_text() {
       "                   [--preset <name|path>] [--remake [on|off]] [--pins <\"\"|f0,none,...>] [--keyframe-until <0..1>]\n"
       "                   [--canvas <image|video|latent.safetensors>] [--mask <path>[:invert|:grow=<px>|:feather=<px>]] [--denoise <0..1>] [--diff-diffusion auto|on|off] [--facefix] [--dub <video>]\n"
       "                   [--controlnet <file>[:strength[:start[:end]]]] [--control <image|video>]\n"
-      "                   [--cuda-graph off|on|auto] [--swiglu-quant on|off] [--spark-reblock-reuse on|off] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p]\n"
+      "                   [--cuda-graph off|on|auto] [--swiglu-quant on|off] [--spark-reblock-reuse on|off] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>]\n"
       "                   [--upscaler <name|path|off>[:x<scale>][:vae=<path>][:quant=int8|bf16][:detail=<0..1>][:interval=<n>][:color-fix=lab|wavelet|adain|off][:batch=<4k+1>][:overlap=<n>][:tile=<px>][:tile-overlap=<px>][:noise=<f>][:seed=<n>]]\n"
       "                   [-o out.mp4|out.png|folder/] [--name <template>] [--metadata embed|sidecar|none] [--from <file.png|json|mp4|safetensors>] [--offline]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela refmod --ref <path>[:<size>|:match|:max] ... -o <name|path> [--name <label>] [--mask <path>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n"
-      "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--api-key <key> | --api-key-file <path>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--key value ...]\n"
+      "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--api-key <key> | --api-key-file <path>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--format int4|nvfp4] [--act-scales <file>] [--hessians <dir>] [--hadamard none|16] [--av-lambda <f>] [--keep-int8-blocks <csv>] [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
@@ -58,7 +58,7 @@ inline std::string usage_text() {
       "speed: --spark [on|off] enables sparse attention; --spectral [on|off|fixed:<schedule>] runs coarse-to-fine DCT diffusion, default off, e.g. --spectral on or --spectral fixed:0.65@0,1.0@2\n"
       "hud:   --preview <auto|on|off|linear|vae|path>[:fps=<N>] (default auto: live HUD on TTY; auto-downloads 9.9 MB taeh3_decoder_int8.safetensors or uses taeh3.safetensors / linear fallback)\n"
       "       --preview-scale <0.5..4> (default 1: scale live preview and final Kitty image)\n"
-      "env:   TELA_MODELS (primary/write root, default ~/.tela/models), COMFYUI_MODELS (read-only fallback, default ~/ComfyUI/models, set off to disable), TELA_CACHE (default ~/.cache/tela), TELA_SPILL_DIR (default $TELA_CACHE/spill), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_CRF (default 16), TELA_FFMPEG, TELA_FFPROBE, TELA_VRAM_BUDGET, TELA_RAM_BUDGET, TELA_GPU_LIMIT, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO, TELA_API_KEY, TELA_OFFLINE, HF_TOKEN, CIVITAI_TOKEN";
+      "env:   TELA_MODELS (primary/write root, default ~/.tela/models), COMFYUI_MODELS (read-only fallback, default ~/ComfyUI/models, set off to disable), TELA_CACHE (default ~/.cache/tela), TELA_SPILL_DIR (default $TELA_CACHE/spill), TELA_OUTPUT_DIR (default ~/tela-output), TELA_OUTPUT_NAME, TELA_OVERWRITE, TELA_CRF (default 16), TELA_VIDEO_CODEC (default libx264), TELA_VIDEO_PRESET, TELA_FFMPEG, TELA_FFPROBE, TELA_VRAM_BUDGET, TELA_RAM_BUDGET, TELA_GPU_LIMIT, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO, TELA_API_KEY, TELA_OFFLINE, HF_TOKEN, CIVITAI_TOKEN";
 }
 
 [[noreturn]] inline void usage(const std::string& problem) {
@@ -127,15 +127,19 @@ inline void push_engine_opt(std::vector<std::string>& opts, std::string key, con
 }
 
 inline bool parse_video_encode_flag(std::string_view key, const std::optional<std::string>& eq, FlagCursor& cur,
-                                    engine::VideoEncodeOptions& opt, bool& has_crf) {
-  if (key == "crf") { opt.crf = parse_flag_int<int>(key, cur.need(key, eq)); has_crf = true; return true; }
+                                    engine::VideoEncodeOptions& opt, VideoEncodeFlags& flags) {
+  if (key == "crf") { opt.crf = parse_flag_int<int>(key, cur.need(key, eq)); flags.has_crf = true; return true; }
   if (key == "pix-fmt") { opt.pix_fmt = ascii_lower(cur.need(key, eq)); return true; }
+  if (key == "video-codec") { opt.codec = ascii_lower(cur.need(key, eq)); flags.has_codec = true; return true; }
+  if (key == "video-preset") { opt.preset = ascii_lower(cur.need(key, eq)); flags.has_preset = true; return true; }
   return false;
 }
 
-inline void resolve_video_encode(engine::VideoEncodeOptions& opt, bool has_crf) {
+inline void resolve_video_encode(engine::VideoEncodeOptions& opt, const VideoEncodeFlags& flags) {
   try {
-    if (!has_crf) opt.crf = engine::default_video_crf();
+    if (!flags.has_crf) opt.crf = engine::default_video_crf();
+    if (!flags.has_codec) opt.codec = engine::default_video_codec();
+    if (!flags.has_preset) opt.preset = engine::default_video_preset();
     engine::validate_video_encode(opt);
   } catch (const std::exception& e) { usage(e.what()); }
 }

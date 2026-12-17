@@ -829,13 +829,29 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
   if (key == "crf") {
     int v = 0;
     if (!read_integer(value, v) || v < 0 || v > 51) throw BadRequest("'crf' must be in 0..51", param);
-    spec.video_encode.crf = v, spec.has_crf = true;
+    spec.video_encode.crf = v, spec.video_flags.has_crf = true;
     return;
   }
   if (key == "pix-fmt") {
     spec.video_encode.pix_fmt = ascii_lower(value);
-    try { engine::validate_video_encode(spec.video_encode); }
+    try { engine::validate_video_encode({.crf = spec.video_encode.crf, .pix_fmt = spec.video_encode.pix_fmt}); }
     catch (const std::exception& e) { throw BadRequest(e.what(), param); }
+    return;
+  }
+  if (key == "video-codec") {
+    spec.video_encode.codec = ascii_lower(value);
+    spec.video_flags.has_codec = true;
+    try { engine::validate_video_encode({.crf = spec.video_encode.crf, .pix_fmt = spec.video_encode.pix_fmt, .codec = spec.video_encode.codec}); }
+    catch (const std::exception& e) { throw BadRequest(e.what(), param); }
+    return;
+  }
+  if (key == "video-preset") {
+    spec.video_encode.preset = ascii_lower(value);
+    spec.video_flags.has_preset = true;
+    try {
+      engine::validate_video_encode(
+          {.crf = spec.video_encode.crf, .pix_fmt = spec.video_encode.pix_fmt, .codec = "auto", .preset = spec.video_encode.preset});
+    } catch (const std::exception& e) { throw BadRequest(e.what(), param); }
     return;
   }
   if (key == "out") {
@@ -942,6 +958,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     }
     const bool must_be_string =
         norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
+        norm == "video-codec" || norm == "video-preset" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
@@ -950,6 +967,10 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
   }
   if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family))
     throw BadRequest("missing required string field 'prompt'", "prompt");
+  if (spec.video_flags.has_codec || (spec.video_flags.has_preset && policy == SpecPolicy::local_fs)) {
+    try { engine::validate_video_encode(spec.video_encode); }
+    catch (const std::exception& e) { throw BadRequest(e.what(), "video_preset"); }
+  }
 }
 
 nlohmann::json spec_to_json(const RenderSpec& spec) {
@@ -982,9 +1003,12 @@ nlohmann::json spec_to_json(const RenderSpec& spec) {
     }
     if (!opts.empty()) j["options"] = std::move(opts);
   }
-  if (spec.has_crf || spec.video_encode.crf != engine::k_default_video_crf) j["crf"] = spec.video_encode.crf;
+  if (spec.video_flags.has_crf || spec.video_encode.crf != engine::k_default_video_crf) j["crf"] = spec.video_encode.crf;
   if (!spec.video_encode.pix_fmt.empty() && spec.video_encode.pix_fmt != "yuv420p")
     j["pix_fmt"] = spec.video_encode.pix_fmt;
+  if (!spec.video_encode.codec.empty() && spec.video_encode.codec != engine::k_default_video_codec)
+    j["video_codec"] = spec.video_encode.codec;
+  if (!spec.video_encode.preset.empty()) j["video_preset"] = spec.video_encode.preset;
   return j;
 }
 

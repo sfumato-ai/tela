@@ -49,7 +49,8 @@ constexpr int k_frame_overlap = 5;
 constexpr int k_chunk_dec = k_tokens_chunk_size * k_vae_ratio_t;
 constexpr int k_max_tile_batch = 24, k_ff_tile_slice = 24, k_fp16_ff_tile_slice = 4;
 constexpr int k_w4_group = 128, k_w4_out_group = 64;
-constexpr std::size_t k_pinned_io_bytes = 128 * 1024 * 1024;
+constexpr std::size_t k_pinned_io_bytes = std::size_t(128) << 20;
+constexpr std::size_t k_max_pinned_io_bytes = std::size_t(256) << 20;
 constexpr std::size_t k_upload_slot_bytes = std::size_t(32) << 20;
 
 int attn_micro_batch(int b_max) {
@@ -708,32 +709,36 @@ DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t stati
 
 class D2hStager {
  public:
-  explicit D2hStager(std::byte* pinned_base) : base_(pinned_base) {
-    for (auto& slot : slots_) slot.ev = gpu::Event::create();
+  D2hStager(std::byte* pinned_base, std::size_t total_bytes, bool is_pinned)
+      : base_(is_pinned ? pinned_base : nullptr), half_bytes_(is_pinned ? (total_bytes / 2) : 0) {
+    if (base_)
+      for (auto& slot : slots_) slot.ev = gpu::Event::create();
   }
   D2hStager(const D2hStager&) = delete;
   D2hStager& operator=(const D2hStager&) = delete;
 
   void copy_async(std::uint8_t* dst, const std::uint8_t* dev_src, std::size_t bytes, cudaStream_t stream) {
-    if (bytes > k_half_bytes) {
+    if (!base_ || half_bytes_ == 0) {
       CUDA_CHECK(cudaMemcpyAsync(dst, dev_src, bytes, cudaMemcpyDeviceToHost, stream));
       return;
     }
-    flush(slot_);
-    std::byte* stage = base_ + std::size_t(slot_) * k_half_bytes;
-    CUDA_CHECK(cudaMemcpyAsync(stage, dev_src, bytes, cudaMemcpyDeviceToHost, stream));
-    slots_[slot_].ev.record(stream);
-    slots_[slot_].dst = dst;
-    slots_[slot_].src = stage;
-    slots_[slot_].bytes = bytes;
-    slots_[slot_].active = true;
-    slot_ ^= 1;
+    for (std::size_t off = 0; off < bytes; off += half_bytes_) {
+      const std::size_t chunk = std::min(half_bytes_, bytes - off);
+      flush(slot_);
+      std::byte* stage = base_ + std::size_t(slot_) * half_bytes_;
+      CUDA_CHECK(cudaMemcpyAsync(stage, dev_src + off, chunk, cudaMemcpyDeviceToHost, stream));
+      slots_[slot_].ev.record(stream);
+      slots_[slot_].dst = dst + off;
+      slots_[slot_].src = stage;
+      slots_[slot_].bytes = chunk;
+      slots_[slot_].active = true;
+      slot_ ^= 1;
+    }
   }
 
   void flush_all() { flush(0); flush(1); }
 
  private:
-  static constexpr std::size_t k_half_bytes = k_pinned_io_bytes / 2;
   struct Pending {
     gpu::Event ev{};
     std::uint8_t* dst = nullptr;
@@ -748,6 +753,7 @@ class D2hStager {
     slots_[idx].active = false;
   }
   std::byte* base_ = nullptr;
+  std::size_t half_bytes_ = 0;
   Pending slots_[2];
   int slot_ = 0;
 };
@@ -829,9 +835,17 @@ struct Decoder::Impl {
   explicit Impl(int threads = PinnedUploader::k_default_threads)
       : uploader("vae_dec_uploader", k_upload_slot_bytes, threads) {}
 
-  void ensure_gpu_ready(bool resident) {
+  void ensure_gpu_ready(bool resident, std::size_t min_io_bytes = k_pinned_io_bytes) {
     const std::size_t headroom = os::host_pin_headroom_bytes();
-    if (!pinned_io) pinned_io = try_pin(k_pinned_io_bytes, headroom);
+    const std::size_t want_io =
+        std::clamp(round_up(min_io_bytes, std::size_t(8192)), k_pinned_io_bytes, k_max_pinned_io_bytes);
+    if (!pinned_io || pinned_io->size() < want_io) {
+      pinned_io.reset();
+      pinned_io = try_pin(want_io, headroom);
+      if (want_io > k_pinned_io_bytes && (!pinned_io || !pinned_io->is_pinned()))
+        pinned_io = try_pin(k_pinned_io_bytes, headroom);
+      if (pinned_io && !pinned_io->is_pinned()) pinned_io.reset();
+    }
     if (!resident) (void)layers.pin(headroom, "vae_dec_pin");
   }
 
@@ -1158,7 +1172,8 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
                                              limit_bytes, need_f32);
   const DecodePlan& p = choice.plan;
   const bool resident = choice.resident;
-  impl_->ensure_gpu_ready(resident);
+  const std::size_t chunk_u8_bytes = std::size_t(p.still ? 1 : k_chunk_dec) * p.H * p.W * k_rgb_channels;
+  impl_->ensure_gpu_ready(resident, chunk_u8_bytes * 2);
   Pinned::UnpinGuard unpin_guard(!resident ? impl_->layers.ram() : nullptr);
 
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
@@ -1179,7 +1194,9 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
     ring_pieces = impl_->layers.pieces(p.num_chunks * p.tile_groups);
     ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
   }
-  D2hStager stager(impl_->pinned_io->data());
+  D2hStager stager(impl_->pinned_io ? impl_->pinned_io->data() : nullptr,
+                   impl_->pinned_io ? impl_->pinned_io->size() : 0,
+                   impl_->pinned_io && impl_->pinned_io->is_pinned());
   DecodeChunkState state{.p = p, .pers = pers, .ring = ring.get(),
                          .layer_ready = resident ? layer_ready.data() : nullptr,
                          .stager = stager, .out_u8 = out_u8, .frames_f32 = frames_f32,

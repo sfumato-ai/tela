@@ -43,6 +43,12 @@ struct BadRequest : std::runtime_error {
   std::optional<std::string> code;
 };
 
+struct VideoEncodeFlags {
+  bool has_crf = false;
+  bool has_codec = false;
+  bool has_preset = false;
+};
+
 struct RenderSpec {
   std::string prompt, prompt_neg, model, size, out;
   std::vector<std::string> refs, options;
@@ -51,7 +57,7 @@ struct RenderSpec {
   float cfg = 0.0f;
   std::uint64_t seed = 0;
   engine::VideoEncodeOptions video_encode{};
-  bool has_crf = false;
+  VideoEncodeFlags video_flags{};
   int output_compression = -1;
 };
 

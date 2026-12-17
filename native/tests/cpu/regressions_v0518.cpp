@@ -547,6 +547,30 @@ void test_oneshot_reconfigure_codecs() {
   require(p2.codecs == models::h3::CodecAction::reconfigure_retention,
           "oneshot->reusable must reconfigure codec retention");
   require(!p2.reset_cache, "oneshot->reusable must preserve conditioning cache");
+  require(!p2.defer_dit_load, "warm reusable configure must not defer DiT load");
+
+  models::h3::ConfigureSnapshot fresh_snap{
+      .configured = false,
+      .is_ready = false,
+      .has_audio = true,
+      .head_kind = model::HeadKind::plain,
+      .precision = prec,
+      .options = &cur,
+  };
+  const models::h3::ConfigurePlan p3 = models::h3::plan_configure(fresh_snap, to_oneshot, prec, {}, {});
+  require(p3.reloads_weights() && p3.defer_dit_load,
+          "initial oneshot configure must defer DiT load until after encode");
+  const models::h3::ConfigurePlan p4 = models::h3::plan_configure(fresh_snap, cur, prec, {}, {});
+  require(p4.reloads_weights() && !p4.defer_dit_load,
+          "initial warm configure must eagerly load DiT");
+  models::h3::ConfigureSnapshot pending_snap = snap;
+  pending_snap.is_ready = false;
+  const models::h3::ConfigurePlan p5 = models::h3::plan_configure(pending_snap, cur, prec, {}, {});
+  require(p5.reloads_weights() && !p5.defer_dit_load,
+          "switching deferred oneshot to warm before render must load DiT eagerly");
+  const models::h3::ConfigurePlan p6 = models::h3::plan_configure(pending_snap, to_oneshot, prec, {}, {});
+  require(p6.reloads_weights() && p6.defer_dit_load,
+          "second oneshot tela_set while DiT is deferred must keep deferring instead of attaching to unloaded model");
 }
 
 void test_size_aware_nvme_spill_decision() {

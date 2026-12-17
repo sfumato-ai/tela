@@ -156,9 +156,12 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
   engine::VideoEncodeOptions encode = st.video_encode;
-  if (job.has_crf) encode.crf = job.video_encode.crf;
+  if (job.video_flags.has_crf) encode.crf = job.video_encode.crf;
   if (!job.video_encode.pix_fmt.empty()) encode.pix_fmt = job.video_encode.pix_fmt;
-  engine::validate_video_encode(encode);
+  if (job.video_flags.has_codec) encode.codec = job.video_encode.codec;
+  if (job.video_flags.has_preset) encode.preset = job.video_encode.preset;
+  try { engine::validate_video_encode(encode); }
+  catch (const std::exception& e) { throw BadRequest(e.what(), "video_preset"); }
 
   OwnedOutput owned;
   double fps = double(k_default_video_fps);
@@ -445,7 +448,7 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
   if (const std::string wd = os::env_var("TELA_WORK_DIR"); !wd.empty()) cfg.work_dir = wd;
   if (const std::string ls = os::env_var("TELA_LISTEN"); !ls.empty()) std::tie(cfg.host, cfg.port) = parse_listen_addr(ls);
 
-  bool has_crf = false;
+  VideoEncodeFlags video_flags;
   bool has_api_key = false;
   bool has_api_key_file = false;
   std::string raw_api_key;
@@ -469,10 +472,10 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
     else if (key == "allow-local-paths") cfg.allow_local_paths = eq ? parse::toggle(key, *eq) : true;
     else if (key == "allow-legacy-render") cfg.allow_legacy_render = eq ? parse::toggle(key, *eq) : true;
     else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
-    else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, has_crf)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
+    else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, video_flags)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   cfg.api_key = auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));
-  resolve_video_encode(cfg.video_encode, has_crf);
+  resolve_video_encode(cfg.video_encode, video_flags);
   return cfg;
 }
 

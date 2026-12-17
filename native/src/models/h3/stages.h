@@ -331,6 +331,7 @@ struct CodecPaths {
   std::filesystem::path spill_dir;
   std::filesystem::path prompt_dir;
   bool is_oneshot = false;
+  bool is_image_model = false;
 };
 
 enum class Stage : std::uint8_t { video_dec, image_dec, audio_dec };
@@ -381,6 +382,10 @@ class Codecs {
   void clear_prep();
   void finish_encode();
   void finish_decode();
+  std::optional<Prompt> try_load_cached_prompt(const tela_inputs& inputs, const Geometry& geometry,
+                                               const GazeSet* gazes = nullptr, bool capture_saliency = false,
+                                               std::string_view picture_label = "<Picture %d>: ",
+                                               const KeyframeInputs* keyframes = nullptr, int window_index = -1) const;
   Prompt encode_prompt(const tela_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
                        bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
                        std::string_view picture_label = "<Picture %d>: ",

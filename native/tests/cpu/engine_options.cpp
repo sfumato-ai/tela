@@ -344,8 +344,8 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
   full.seed = 1489;
   full.refs = {"face.png:0.92mp", "guide.mp4"};
   full.options = {"spark=on", "steps=25", "quant=dit=int8"};
-  full.video_encode = {12, "yuv444p"};
-  full.has_crf = true;
+  full.video_encode = {12, "yuv444p", "h264_nvenc", "p4"};
+  full.video_flags = {.has_crf = true, .has_codec = true, .has_preset = true};
 
   const nlohmann::json full_json = cli::spec_to_json(full);
   require(full_json.at("tela_version") == TELA_VERSION,
@@ -358,8 +358,10 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
               full_back.frames == full.frames && !full_back.seconds.has_value() &&
               std::abs(full_back.cfg - full.cfg) < 1e-6f && full_back.seed == full.seed &&
               full_back.refs == full.refs && full_back.options == full.options &&
-              full_back.has_crf && full_back.video_encode.crf == 12 &&
-              full_back.video_encode.pix_fmt == "yuv444p",
+              full_back.video_flags.has_crf && full_back.video_encode.crf == 12 &&
+              full_back.video_encode.pix_fmt == "yuv444p" &&
+              full_back.video_flags.has_codec && full_back.video_encode.codec == "h264_nvenc" &&
+              full_back.video_flags.has_preset && full_back.video_encode.preset == "p4",
           "render_spec_to_json full round-trip mismatch: " + full_json.dump());
 
   cli::RenderSpec mp_spec;
@@ -368,7 +370,8 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
   mp_spec.seconds = 3.5;
   mp_spec.seed = 7;
   const nlohmann::json mp_json = cli::spec_to_json(mp_spec);
-  require(!mp_json.contains("crf") && !mp_json.contains("pix_fmt") && !mp_json.contains("width") &&
+  require(!mp_json.contains("crf") && !mp_json.contains("pix_fmt") && !mp_json.contains("video_codec") &&
+              !mp_json.contains("video_preset") && !mp_json.contains("width") &&
               mp_json.at("size") == "0.92mp" && mp_json.at("seconds") == 3.5,
           "megapixel RenderSpec JSON omits default video_encode and zero dims: " + mp_json.dump());
   cli::RenderSpec mp_back;
@@ -2172,11 +2175,16 @@ int main(int argc, char** argv) {
                     hlp.output.find("--knots") != std::string::npos &&
                     hlp.output.find("--crf") != std::string::npos &&
                     hlp.output.find("--pix-fmt") != std::string::npos &&
+                    hlp.output.find("--video-codec") != std::string::npos &&
+                    hlp.output.find("--video-preset") != std::string::npos &&
                     hlp.output.find("TELA_CRF") != std::string::npos,
                 "--help updated flags: " + hlp.output);
         expect_cli(h3_bin, {"render", "--prompt=hi", "--crf=-1", "-o", "out.mp4"}, {"0..51"});
         expect_cli(h3_bin, {"render", "--prompt=hi", "--crf=52", "-o", "out.mp4"}, {"0..51"});
         expect_cli(h3_bin, {"render", "--prompt=hi", "--pix-fmt=rgb24", "-o", "out.mp4"}, {"pix-fmt", "rgb24"});
+        expect_cli(h3_bin, {"render", "--prompt=hi", "--video-codec=vp9", "-o", "out.mp4"}, {"video-codec", "vp9"});
+        expect_cli(h3_bin, {"render", "--prompt=hi", "--video-codec=libx264", "--video-preset=p4", "-o", "out.mp4"},
+                   {"video-preset", "p4"});
         expect_cli(h3_bin, {"render", "--prompt=a sunset", "--cfg=3.5", "--steps=4", "--seed=-1", "--size=0.5mp",
                             "--output=" + (scratch / "eq.png").string(), "--unknown-opt=1"},
                    {"unknown option 'unknown-opt'"});

@@ -415,19 +415,27 @@ void run_lm_layer(nn::Ctx& c, int index, const Config& cfg, const LayerT& w, con
       }
     }
   }
-  for (int begin = 0; begin < r.rows; begin += m_step) {
+  auto run_mlp_chunk = [&](auto&& get_gate_up, auto&& get_down, int begin, int n) {
     auto step = c.scope();
-    const int n = std::min(m_step, r.rows - begin);
     auto act = c.alloc<__nv_bfloat16>(n, cfg.ffn);
     {
       auto gate_sc = c.scope();
-      norm_proj(prep(w.gate_up), w.ln2, begin, n, 2, act.data, true);
+      norm_proj(get_gate_up(), w.ln2, begin, n, 2, act.data, true);
     }
     if (observe && !c.is_measuring()) obs->observe(obs->ctx, index, 3, act.data, n, cfg.ffn, c.stream);
     {
       auto down_sc = c.scope();
-      proj_add(prep(w.down), act.data, begin, n, cfg.ffn, true);
+      proj_add(get_down(), act.data, begin, n, cfg.ffn, true);
     }
+  };
+  if (r.rows <= m_step) {
+    run_mlp_chunk([&] { return prep(w.gate_up); }, [&] { return prep(w.down); }, 0, r.rows);
+  } else {
+    auto mlp_sc = c.scope();
+    const linear::Weight gate_up_w = prep(w.gate_up);
+    const linear::Weight down_w = prep(w.down);
+    for (int begin = 0; begin < r.rows; begin += m_step)
+      run_mlp_chunk([&] { return gate_up_w; }, [&] { return down_w; }, begin, std::min(m_step, r.rows - begin));
   }
 }
 

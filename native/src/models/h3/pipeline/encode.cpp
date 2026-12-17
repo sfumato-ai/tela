@@ -6,6 +6,7 @@
 #include "engine/media.h"
 #include "models/common/vram.h"
 #include "models/h3/codecopsd.h"
+#include "models/h3/controlnet.h"
 #include "models/h3/dit_spectral.h"
 #include "models/h3/pack.h"
 #include "models/h3/prompt_format.h"
@@ -185,11 +186,30 @@ std::vector<engine::RefModBlock> open_refmod_blocks(std::span<const refmod::Spec
   return blocks;
 }
 
+void release_dit_pins_for_text(const model::Options& opts, model::Model& model, const engine::Codecs& codecs,
+                               cudaStream_t stream) {
+  const std::size_t enc_need =
+      codecs.has_resident_text() ? 0 : text_encoder::estimate_host_bytes(opts.text_encoder, opts.text_precision);
+  if (enc_need > 0 &&
+      os::plan_host_tier(enc_need, enc_need, vram::probe_host_budget(opts.device)) != os::HostTier::host_pinned)
+    release_dit_host_pins(model, stream);
+}
+
 engine::Encoders make_encoders(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                EncodeContext ctx) {
   return {
+      .try_prompt_cache = [&opts, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g)
+          -> std::optional<engine::Prompt> {
+        if (!opts.is_cache) return std::nullopt;
+        engine::Geometry pg = g;
+        if (ctx.prompt_frames > 0)
+          for (engine::GuideGeometry& gg : pg.guides) gg.frames = std::min(gg.frames, ctx.prompt_frames);
+        return codecs.try_load_cached_prompt(in, pg, ctx.gazes, ctx.capture_saliency, ctx.picture_label,
+                                             ctx.keyframes);
+      },
       .prepare = [&opts, &model, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g, bool np, bool nsh,
                                                bool ng, bool ns, bool nkf) {
+        if (np) release_dit_pins_for_text(opts, model, codecs, ctx.stream);
         int pf = 0;
         for (const engine::GuideGeometry& gg : g.guides)
           pf += (ctx.prompt_frames > 0) ? std::min(gg.frames, ctx.prompt_frames) : gg.frames;
@@ -231,6 +251,12 @@ engine::Prompt prompt_for_window(const model::Options& opts, model::Model& model
   engine::Geometry g = s.geometry;
   if (ctx.prompt_frames > 0)
     for (engine::GuideGeometry& gg : g.guides) gg.frames = std::min(gg.frames, ctx.prompt_frames);
+  if (opts.is_cache) {
+    if (std::optional<engine::Prompt> hit =
+            codecs.try_load_cached_prompt(in, g, ctx.gazes, false, ctx.picture_label, ctx.keyframes, window_index))
+      return *hit;
+  }
+  release_dit_pins_for_text(opts, model, codecs, ctx.stream);
   ensure_vram(model, opts.device, opts.vram_budget_bytes, ctx.stream,
               codecs.encode_scratch_bytes(g, true, false, false, false, false), std::size_t(512) << 20);
   return codecs.encode_prompt(in, g, model.arena, ctx.stream, opts.is_cache, ctx.gazes, false, ctx.picture_label,
@@ -569,6 +595,17 @@ void check_inputs(const tela_inputs& in) {
 engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
                                    std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,
                                    float cfg_scale, bool has_dwd) {
+  std::size_t deferred_dit_bytes = 0;
+  if (model.heap.used() == 0) {
+    const std::size_t ring_est =
+        model.profile.precision.weights == linear::Format::bf16
+            ? (std::size_t(1600) << 20)
+            : (model.profile.precision.weights == linear::Format::int8 ? (std::size_t(900) << 20)
+                                                                       : (std::size_t(512) << 20));
+    deferred_dit_bytes = (std::size_t(1800) << 20) + ring_est;
+    if (!opts.controlnet.path.empty())
+      deferred_dit_bytes += model::controlnet::estimate_bytes(opts.controlnet.path, model.profile.precision.weights);
+  }
   return engine::plan_windows(
       g.video_t, g.audio_t, g.total_ref_audio_t(), opts.window_frames, opts.window_overlap,
       [&](int win_t) -> engine::WindowFit {
@@ -578,7 +615,8 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
         const model::FitEstimate fe = model::estimate_fit(
             model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
             est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
-            model::guidance::workspace_bytes(opts.pack.guidance, est.latent_floats, cfg_scale > 1.0f));
+            model::guidance::workspace_bytes(opts.pack.guidance, est.latent_floats, cfg_scale > 1.0f) +
+                deferred_dit_bytes);
         return {fe.fits, fe.peak_bytes};
       });
 }
@@ -721,11 +759,6 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
                         need_image_dec, need_audio);
 
   ScopeGuard finish_codecs{[&] { codecs.finish_encode(); }};
-  const std::size_t enc_need =
-      codecs.has_resident_text() ? 0 : text_encoder::estimate_host_bytes(opts.text_encoder, opts.text_precision);
-  if (enc_need > 0 &&
-      os::plan_host_tier(enc_need, enc_need, vram::probe_host_budget(opts.device)) != os::HostTier::host_pinned)
-    release_dit_host_pins(model, stream);
 
   const std::size_t eff_budget_bytes = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
   const ConditioningResult cond = run_conditioning(opts, model, codecs, cache, stream, s, out);

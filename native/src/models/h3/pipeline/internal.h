@@ -116,7 +116,7 @@ struct ConfigurePlan {
   bool first_configure = false, had_prev_branches = false;
   WeightAction weights = WeightAction::keep;
   CodecAction codecs = CodecAction::keep;
-  bool reopen_plan = false, reload_ref_lora = false, reset_cache = false;
+  bool reopen_plan = false, reload_ref_lora = false, reset_cache = false, defer_dit_load = false;
   std::filesystem::path effective_image_vae;
   bool reloads_weights() const noexcept {
     return weights == WeightAction::reload_same_device || weights == WeightAction::reload_new_device;

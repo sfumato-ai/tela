@@ -78,14 +78,27 @@ int main() {
       const fs::path synth_vid = base / "synth_vid_vae.safetensors";
       const std::vector<std::uint16_t> proj_img(std::size_t(768) * 1024, 0);
       const std::vector<std::uint16_t> qkv_img(std::size_t(3072) * 1024, 0);
+      const std::vector<std::uint16_t> vec_1024(1024, 0);
       const std::vector<std::pair<std::string, TensorView>> img_tensors = {
+          {"post_quant_conv.weight",
+           {Dtype::f16, {24, 24, 1, 1}, reinterpret_cast<const std::byte*>(vec_1024.data()), 24 * 24 * 2}},
+          {"decoder.x_embedder.weight",
+           {Dtype::f16, {1024, 24}, reinterpret_cast<const std::byte*>(proj_img.data()), 1024 * 24 * 2}},
           {"decoder.proj_out.weight",
            {Dtype::f16, {768, 1024}, reinterpret_cast<const std::byte*>(proj_img.data()), proj_img.size() * 2}},
+          {"decoder.transformer_blocks.0.norm1.weight",
+           {Dtype::f16, {1024}, reinterpret_cast<const std::byte*>(vec_1024.data()), vec_1024.size() * 2}},
           {"decoder.transformer_blocks.0.attn.to_qkv.weight",
            {Dtype::f16, {3072, 1024}, reinterpret_cast<const std::byte*>(qkv_img.data()), qkv_img.size() * 2}}};
       write_safetensors(synth_img, img_tensors);
       require(vae::ImageDecoder::is_image_vae_file(synth_img),
               "synthetic 2D image VAE safetensors must match is_image_vae_file");
+      const std::size_t hb1 = vae::ImageDecoder::host_bytes(synth_img);
+      const std::size_t hb2 = vae::ImageDecoder::host_bytes(synth_img);
+      const std::size_t sb1 = vae::ImageDecoder::scratch_bytes(synth_img, 32, 32);
+      const std::size_t sb2 = vae::ImageDecoder::scratch_bytes(synth_img, 32, 32);
+      require(hb1 > 0 && hb1 == hb2 && sb1 > 0 && sb1 == sb2,
+              "cached ImageDecoder host_bytes/scratch_bytes must be positive and stable");
 
       const std::vector<std::pair<std::string, TensorView>> vid_tensors = {
           {"decoder.proj_out.weight",

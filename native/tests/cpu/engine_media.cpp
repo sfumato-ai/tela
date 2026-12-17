@@ -428,11 +428,26 @@ int main() {
 
     {
       const engine::VideoEncodeOptions def{};
-      check::require(def.crf == 16 && def.pix_fmt == "yuv420p", "default encode options are crf=16 yuv420p");
+      check::require(def.crf == 16 && def.pix_fmt == "yuv420p" && def.codec == "libx264" && def.preset.empty(),
+                     "default encode options are crf=16 yuv420p libx264");
 
       {
         check::EnvGuard guard("TELA_CRF");
+        check::EnvGuard cguard("TELA_VIDEO_CODEC");
+        check::EnvGuard pguard("TELA_VIDEO_PRESET");
         check::require(engine::default_video_crf() == 16, "unset TELA_CRF defaults to 16");
+        check::require(engine::default_video_codec() == "libx264", "unset TELA_VIDEO_CODEC defaults to libx264");
+        check::require(engine::default_video_preset().empty(), "unset TELA_VIDEO_PRESET defaults to empty");
+        os::set_env("TELA_VIDEO_CODEC", "H264_NVENC");
+        check::require(engine::default_video_codec() == "h264_nvenc", "TELA_VIDEO_CODEC lowercases h264_nvenc");
+        os::set_env("TELA_VIDEO_CODEC", "auto");
+        check::require(engine::default_video_codec() == "auto", "TELA_VIDEO_CODEC accepts auto");
+        os::set_env("TELA_VIDEO_CODEC", "vp9");
+        check::require(check::error_of([] { (void)engine::default_video_codec(); }).find("TELA_VIDEO_CODEC") !=
+                           std::string::npos,
+                       "bad TELA_VIDEO_CODEC rejected");
+        os::set_env("TELA_VIDEO_PRESET", "VeryFast");
+        check::require(engine::default_video_preset() == "veryfast", "TELA_VIDEO_PRESET lowercases");
         os::set_env("TELA_CRF", "0");
         check::require(engine::default_video_crf() == 0, "TELA_CRF=0");
         os::set_env("TELA_CRF", "12");
@@ -469,6 +484,25 @@ int main() {
         check::require(err.find("pix-fmt") != std::string::npos && err.find(std::string("'") + bad_fmt + "'") != std::string::npos,
                        std::string("bad pix_fmt not rejected with value: ") + bad_fmt + " -> " + err);
       }
+      for (const char* bad_codec : {"vp9", "", "libx265", "libx264;echo"}) {
+        const std::string err = check::error_of([&] {
+          engine::validate_video_encode({16, "yuv420p", bad_codec, ""});
+        });
+        check::require(err.find("video-codec") != std::string::npos,
+                       std::string("bad codec not rejected: ") + bad_codec + " -> " + err);
+      }
+      check::require(check::error_of([] {
+                       engine::validate_video_encode({16, "yuv420p", "libx264", "p4"});
+                     }).find("video-preset") != std::string::npos,
+                     "libx264 must reject nvenc preset p4");
+      check::require(check::error_of([] {
+                       engine::validate_video_encode({16, "yuv420p", "h264_nvenc", "veryfast"});
+                     }).find("video-preset") != std::string::npos,
+                     "h264_nvenc must reject x264 preset veryfast");
+      engine::validate_video_encode({16, "yuv420p", "libx264", "veryfast"});
+      engine::validate_video_encode({16, "yuv420p", "h264_nvenc", "p4"});
+      engine::validate_video_encode({16, "yuv420p", "auto", "veryfast"});
+      engine::validate_video_encode({16, "yuv420p", "auto", "p4"});
 
       check::require(has_tool("ffmpeg") && has_tool("ffprobe"), "ffmpeg and ffprobe must be on PATH");
 
@@ -482,6 +516,70 @@ int main() {
       check::require(psnr(synth.data(), def_back.frames.data(), synth.size()) > 35.0,
                      "default crf=16 PSNR too low");
       check::require(def_back.audio.empty(), "clip written without sound must have no audio track");
+
+      const fs::path fast_mp4 = dir / "x264-veryfast.mp4";
+      engine::write_clip(sout, fast_mp4, {16, "yuv420p", "libx264", "veryfast"});
+      require_bt709_tags(fast_mp4, "yuv420p", "libx264/veryfast");
+      const engine::Clip fast_back = engine::read_clip(fast_mp4);
+      check::require(fast_back.count == sf && psnr(synth.data(), fast_back.frames.data(), synth.size()) > 35.0,
+                     "libx264 veryfast PSNR too low");
+
+      if constexpr (!os::k_is_windows) {
+        const fs::path log_file = dir / "mock_ffmpeg_args.log";
+        const fs::path mock_ff = dir / "mock_ffmpeg.sh";
+        check::write_text(
+            mock_ff,
+            "#!/bin/sh\n"
+            "for a in \"$@\"; do\n"
+            "  if [ \"$a\" = \"-encoders\" ]; then\n"
+            "    printf ' V....D libx264\\n V....D h264_nvenc\\n'\n"
+            "    exit 0\n"
+            "  fi\n"
+            "done\n"
+            "printf '%s\\n' \"$*\" >> \"" +
+                log_file.string() +
+                "\"\n"
+                "cat > /dev/null\n"
+                "if [ -n \"$MOCK_FAIL_NVENC\" ]; then\n"
+                "  for a in \"$@\"; do\n"
+                "    if [ \"$a\" = \"h264_nvenc\" ]; then exit 1; fi\n"
+                "  done\n"
+                "fi\n"
+                "exit 0\n");
+        std::error_code ec;
+        fs::permissions(mock_ff,
+                        fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec,
+                        fs::perm_options::replace, ec);
+        check::EnvGuard ff_guard("TELA_FFMPEG", mock_ff.string());
+        check::EnvGuard fail_guard("MOCK_FAIL_NVENC");
+
+        engine::write_clip(sout, dir / "nvenc_vbr.mp4", {16, "yuv420p", "h264_nvenc", "p4"});
+        engine::write_clip(sout, dir / "nvenc_lossless.mp4", {0, "yuv444p", "h264_nvenc", ""});
+        os::set_env("MOCK_FAIL_NVENC", "1");
+        engine::write_clip(sout, dir / "auto_fallback.mp4", {16, "yuv420p", "auto", "p2"});
+
+        std::ifstream in(log_file);
+        std::vector<std::string> lines;
+        for (std::string ln; std::getline(in, ln);) lines.push_back(std::move(ln));
+        check::require(lines.size() == 4, "expected 4 mock ffmpeg calls (vbr, lossless, auto nvenc fail, auto x264 fallback)");
+        check::require(lines[0].find("-c:v h264_nvenc") != std::string::npos &&
+                           lines[0].find("-preset p4") != std::string::npos &&
+                           lines[0].find("-rc vbr -cq 16 -b:v 0") != std::string::npos &&
+                           lines[0].find("-colorspace bt709") != std::string::npos &&
+                           lines[0].find("-movflags +faststart") != std::string::npos,
+                       "h264_nvenc VBR args mismatch: " + lines[0]);
+        check::require(lines[1].find("-c:v h264_nvenc") != std::string::npos &&
+                           lines[1].find("-preset p4") != std::string::npos &&
+                           lines[1].find("-tune lossless -rc constqp -qp 0") != std::string::npos &&
+                           lines[1].find("-profile:v high444p") != std::string::npos,
+                       "h264_nvenc lossless yuv444p args mismatch: " + lines[1]);
+        check::require(lines[2].find("-c:v h264_nvenc") != std::string::npos &&
+                           lines[2].find("-preset p2") != std::string::npos,
+                       "auto first attempt must try h264_nvenc: " + lines[2]);
+        check::require(lines[3].find("-c:v libx264") != std::string::npos &&
+                           lines[3].find("-preset veryfast") != std::string::npos,
+                       "auto fallback must retry libx264 with mapped preset veryfast: " + lines[3]);
+      }
 
       const fs::path loss_mp4 = dir / "lossless-yuv444p.mp4";
       engine::write_clip(sout, loss_mp4, {0, "yuv444p"});

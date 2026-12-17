@@ -1,7 +1,9 @@
 #include "engine/media.h"
 
+#include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/perf.h"
 #include "engine/inpaint.h"
 #include "models/common/fit.h"
 
@@ -13,14 +15,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
-#include <future>
-#include <queue>
 #include <fstream>
+#include <future>
+#include <mutex>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 
 namespace tela::engine {
@@ -581,6 +585,88 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
   if (!ok || !closed) fail("cannot write " + path.string());
 }
 
+constexpr std::array<std::string_view, 10> k_x264_presets = {
+    "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"};
+constexpr std::array<std::string_view, 7> k_nvenc_presets = {"p1", "p2", "p3", "p4", "p5", "p6", "p7"};
+
+template <std::size_t N>
+bool contains_sv(const std::array<std::string_view, N>& table, std::string_view value) noexcept {
+  return std::find(table.begin(), table.end(), value) != table.end();
+}
+
+std::string map_preset_for_codec(std::string_view preset, std::string_view resolved_codec) {
+  if (resolved_codec == "h264_nvenc") {
+    if (preset.empty()) return "p4";
+    if (contains_sv(k_nvenc_presets, preset)) return std::string(preset);
+    if (preset == "ultrafast" || preset == "superfast") return "p1";
+    if (preset == "veryfast") return "p2";
+    if (preset == "faster" || preset == "fast") return "p3";
+    if (preset == "medium") return "p4";
+    if (preset == "slow") return "p5";
+    if (preset == "slower") return "p6";
+    return "p7";
+  }
+  if (preset.empty()) return {};
+  if (contains_sv(k_x264_presets, preset)) return std::string(preset);
+  if (preset == "p1") return "ultrafast";
+  if (preset == "p2") return "veryfast";
+  if (preset == "p3") return "fast";
+  if (preset == "p4") return "medium";
+  if (preset == "p5") return "slow";
+  if (preset == "p6") return "slower";
+  return "veryslow";
+}
+
+bool ffmpeg_has_encoder(const std::string& ffmpeg_bin, std::string_view encoder) {
+  static std::mutex mu;
+  static std::unordered_map<std::string, bool> cache;
+  const std::string key = ffmpeg_bin + "|" + std::string(encoder);
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (auto it = cache.find(key); it != cache.end()) return it->second;
+  }
+  bool found = false;
+  try {
+    os::Process proc({ffmpeg_bin, "-hide_banner", "-v", "error", "-encoders"}, false, true);
+    const std::vector<std::uint8_t> raw = proc.read_all();
+    const int rc = proc.finish();
+    if (rc == 0) {
+      std::istringstream in(std::string(raw.begin(), raw.end()));
+      std::string line;
+      while (std::getline(in, line)) {
+        std::istringstream ls(line);
+        std::string flags, name;
+        if ((ls >> flags >> name) && name == encoder) { found = true; break; }
+      }
+    }
+  } catch (...) {
+    found = false;
+  }
+  std::lock_guard<std::mutex> lk(mu);
+  cache[key] = found;
+  return found;
+}
+
+void append_video_codec_args(Args& args, const VideoEncodeOptions& encode, std::string_view resolved_codec) {
+  const std::string color_vf =
+      "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=" + encode.pix_fmt +
+      ",setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
+  const std::string preset = map_preset_for_codec(encode.preset, resolved_codec);
+  args.insert(args.end(), {"-vf", color_vf});
+  if (resolved_codec == "h264_nvenc") {
+    args.insert(args.end(), {"-c:v", "h264_nvenc", "-preset", preset});
+    if (encode.crf == 0) args.insert(args.end(), {"-tune", "lossless", "-rc", "constqp", "-qp", "0"});
+    else args.insert(args.end(), {"-rc", "vbr", "-cq", std::to_string(encode.crf), "-b:v", "0"});
+    if (encode.pix_fmt == "yuv444p") args.insert(args.end(), {"-profile:v", "high444p"});
+  } else {
+    args.insert(args.end(), {"-c:v", "libx264"});
+    if (!preset.empty()) args.insert(args.end(), {"-preset", preset});
+    args.insert(args.end(), {"-crf", std::to_string(encode.crf)});
+  }
+  args.insert(args.end(), {"-pix_fmt", encode.pix_fmt, "-colorspace", "bt709", "-color_primaries", "bt709",
+                           "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart"});
+}
+
 }
 
 void check_file(const fs::path& file, const char* what) {
@@ -658,6 +744,16 @@ void validate_video_encode(const VideoEncodeOptions& opt) {
     fail("crf must be in 0..51 (0 = lossless), got " + std::to_string(opt.crf));
   if (opt.pix_fmt != "yuv420p" && opt.pix_fmt != "yuv444p")
     fail("pix-fmt must be yuv420p or yuv444p, got '" + opt.pix_fmt + "'");
+  if (opt.codec != "libx264" && opt.codec != "h264_nvenc" && opt.codec != "auto")
+    fail("video-codec must be libx264, h264_nvenc, or auto, got '" + opt.codec + "'");
+  if (!opt.preset.empty()) {
+    const bool valid =
+        opt.codec == "libx264" ? contains_sv(k_x264_presets, opt.preset)
+        : opt.codec == "h264_nvenc" ? contains_sv(k_nvenc_presets, opt.preset)
+                                    : (contains_sv(k_x264_presets, opt.preset) || contains_sv(k_nvenc_presets, opt.preset));
+    if (!valid)
+      fail("video-preset '" + opt.preset + "' is not valid for video-codec '" + opt.codec + "'");
+  }
 }
 
 int default_video_crf() {
@@ -668,6 +764,18 @@ int default_video_crf() {
   if (ec != std::errc{} || stop != env.data() + env.size() || crf < 0 || crf > 51)
     fail("TELA_CRF must be an integer in 0..51, got '" + env + "'");
   return crf;
+}
+
+std::string default_video_codec() {
+  const std::string env = parse::ascii_lower(os::env_var("TELA_VIDEO_CODEC"));
+  if (env.empty()) return std::string(k_default_video_codec);
+  if (env != "libx264" && env != "h264_nvenc" && env != "auto")
+    fail("TELA_VIDEO_CODEC must be libx264, h264_nvenc, or auto, got '" + env + "'");
+  return env;
+}
+
+std::string default_video_preset() {
+  return parse::ascii_lower(os::env_var("TELA_VIDEO_PRESET"));
 }
 
 void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode, double fps,
@@ -682,7 +790,9 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
   fs::path sound = mp4;
   sound.concat(".f32");
   const bool is_sound = out.audio_samples > 0;
-  Args args = {require_media_tool("ffmpeg", "encoding " + parse::utf8_from_path(mp4)), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-r", fps_str, "-i", "-"};
+  const std::string ffmpeg_bin = require_media_tool("ffmpeg", "encoding " + parse::utf8_from_path(mp4));
+  Args base_args = {ffmpeg_bin, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+                    std::to_string(out.width) + "x" + std::to_string(out.height), "-r", fps_str, "-i", "-"};
   if (is_sound) {
     const std::size_t audio_bytes = std::size_t(out.audio_samples) * 2 * sizeof(float);
     std::FILE* file = os::open_file_write(sound);
@@ -692,19 +802,33 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
       fs::remove(sound);
       fail("cannot write " + sound.string());
     }
-    args.insert(args.end(), {"-f", "f32le", "-ar", std::to_string(out.audio_rate), "-ac", "2", "-i", sound.string(), "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"});
+    base_args.insert(base_args.end(), {"-f", "f32le", "-ar", std::to_string(out.audio_rate), "-ac", "2", "-i",
+                                       sound.string(), "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"});
   }
-  const std::string color_vf =
-      "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=" + encode.pix_fmt +
-      ",setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
-  args.insert(args.end(), {"-vf", color_vf, "-c:v", "libx264", "-crf", std::to_string(encode.crf),
-                           "-pix_fmt", encode.pix_fmt, "-colorspace", "bt709", "-color_primaries", "bt709",
-                           "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart"});
-  if (!metadata_comment.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
-  args.push_back(mp4.string());
+  const std::size_t raw_bytes = std::size_t(out.frame_count) * out.width * out.height * 3;
+  auto run_with = [&](std::string_view resolved_codec) {
+    Args args = base_args;
+    append_video_codec_args(args, encode, resolved_codec);
+    if (!metadata_comment.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
+    args.push_back(mp4.string());
+    return os::run_subprocess_stdin(args, out.frames, raw_bytes);
+  };
 
   try {
-    const int rc = os::run_subprocess_stdin(args, out.frames, std::size_t(out.frame_count) * out.width * out.height * 3);
+    int rc = 0;
+    if (encode.codec == "auto") {
+      if (ffmpeg_has_encoder(ffmpeg_bin, "h264_nvenc")) {
+        rc = run_with("h264_nvenc");
+        if (rc != 0) {
+          perf::state().note("nvenc_fallback", "h264_nvenc_failed");
+          rc = run_with("libx264");
+        }
+      } else {
+        rc = run_with("libx264");
+      }
+    } else {
+      rc = run_with(encode.codec);
+    }
     if (rc != 0) fail("ffmpeg failed (status " + std::to_string(rc) + ")");
   } catch (...) {
     if (is_sound) fs::remove(sound);

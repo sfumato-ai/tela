@@ -14,10 +14,13 @@
 namespace tela::engine {
 
 inline constexpr int k_default_video_crf = 16;
+inline constexpr std::string_view k_default_video_codec = "libx264";
 
 struct VideoEncodeOptions {
   int crf = k_default_video_crf;
   std::string pix_fmt = "yuv420p";
+  std::string codec = std::string(k_default_video_codec);
+  std::string preset;
 };
 
 struct Clip {
@@ -70,6 +73,8 @@ struct ControlFrames {
 void check_file(const std::filesystem::path& file, const char* what);
 void validate_video_encode(const VideoEncodeOptions& opt);
 int default_video_crf();
+std::string default_video_codec();
+std::string default_video_preset();
 
 Clip read_clip(const std::filesystem::path& video, int max_frames = 0, double target_fps = 24.0);
 // ffprobe fields, no decode

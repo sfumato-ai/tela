@@ -396,6 +396,30 @@ void warn_multistage_sampler_compat(const model::Options& opts, const model::Wei
   }
 }
 
+void probe_deferred_head(const Safetensors& ckpt, const fs::path& ckpt_path, const lora::Stack& stack,
+                         bool& has_audio, model::StepHead& head) {
+  head = {};
+  const model::PddConfig pdd = model::probe_checkpoint_pdd(ckpt, has_audio);
+  if (pdd.steps > 1) {
+    head.kind = model::HeadKind::pdd;
+    head.pdd_steps = pdd.steps;
+    head.pdd_audio_steps = pdd.audio_steps;
+    head.pdd_sigmas = pdd.sigmas;
+    return;
+  }
+  const std::optional<model::BasisSource> folded =
+      model::resolve_folded_basis(ckpt, ckpt_path, stack, pdd.steps, has_audio);
+  const std::optional<model::BasisSource> src =
+      folded ? folded : model::find_basis_source(stack, lora::Apply::branch, has_audio);
+  if (src) {
+    const basis::Meta meta = basis::parse_meta(*src->file, src->path);
+    head.kind = model::HeadKind::horizon_basis;
+    head.basis_kind = meta.kind;
+    head.default_final_step_scale = meta.final_step_scale;
+    head.default_steps = meta.default_steps;
+  }
+}
+
 void log_head_config(const ConfigurePlan& plan, const model::Options& opts, const model::Weights& weights) {
   const int steps = opts.pack.knots.size() > 1 ? int(opts.pack.knots.size()) - 1 : 0;
   if (weights.head.kind == model::HeadKind::pdd && plan.reloads_weights()) {
@@ -605,8 +629,14 @@ class H3Pipeline final : public engine::Pipeline {
       }
     }};
 
-    stage_weights(plan, next_overlay, next_eff, stage, stream, fn, ctx, weights_released, rebranch_started);
-    stage_controlnet(stage, cn_bytes, stream, controlnet_released);
+    if (plan.defer_dit_load) {
+      reset_for_weight_reload(plan, stage, stream, weights_released);
+      probe_deferred_head(ckpt_probe, stage.next_options.checkpoint, *stage.lora_stack, model_.weights.has_audio,
+                          model_.weights.head);
+    } else {
+      stage_weights(plan, next_overlay, next_eff, stage, stream, fn, ctx, weights_released, rebranch_started);
+      stage_controlnet(stage, cn_bytes, stream, controlnet_released);
+    }
     const char* head_src = model::apply_head_defaults(stage.next_options, model_.weights.head, model_.weights.has_audio);
     build_default_knots(stage.next_options, head_src);
     log_head_config(plan, stage.next_options, model_.weights);
@@ -617,8 +647,21 @@ class H3Pipeline final : public engine::Pipeline {
     stage_codecs(plan, stage, stream);
 
     commit_configure(plan, stage);
+    if (plan.defer_dit_load) {
+      dit_load_pending_ = true;
+      deferred_overlay_ = next_overlay;
+      deferred_eff_loras_ = next_eff;
+      deferred_cn_bytes_ = cn_bytes;
+      banner_pending_ = plan.first_configure && options_.preview != engine::PreviewMode::on && !fn;
+    } else if (plan.reloads_weights()) {
+      dit_load_pending_ = false;
+      banner_pending_ = false;
+      deferred_overlay_.clear();
+      deferred_eff_loras_.clear();
+      deferred_cn_bytes_ = 0;
+    }
     committed = true;
-    if (plan.first_configure && options_.preview != engine::PreviewMode::on && !fn)
+    if (!plan.defer_dit_load && plan.first_configure && options_.preview != engine::PreviewMode::on && !fn)
       write_banner(since_ms(start) / 1000.0);
   }
 
@@ -667,6 +710,9 @@ class H3Pipeline final : public engine::Pipeline {
         s.dit_peak_bytes = std::max(s.dit_peak_bytes, engine::current_vram_used_bytes(options_.device));
       }
     }
+
+    ensure_dit_loaded(stream, fn, ctx);
+    if (fn) s.relay.base.resident_blocks = model_.resident_blocks;
 
     const bool skip_decode = !options_.is_decode || options_.stop_after_step > 0;
     auto start_decode_prefetch = [&]() -> engine::Codecs::PrefetchGuard {
@@ -770,7 +816,7 @@ class H3Pipeline final : public engine::Pipeline {
                                const std::vector<lora::File>& cur_eff, const std::vector<lora::File>& next_eff) const {
     return models::h3::plan_configure(
         {.configured = configured_,
-         .is_ready = is_ready_,
+         .is_ready = is_ready_ && !dit_load_pending_,
          .has_audio = model_.weights.has_audio,
          .head_kind = model_.weights.head.kind,
          .precision = model_.profile.precision,
@@ -787,6 +833,11 @@ class H3Pipeline final : public engine::Pipeline {
     preview_tae_.reset();
     preview_tae_failed_ = false;
     clear_model_state(model_, true);
+    dit_load_pending_ = false;
+    banner_pending_ = false;
+    deferred_overlay_.clear();
+    deferred_eff_loras_.clear();
+    deferred_cn_bytes_ = 0;
     is_ready_ = false;
   }
 
@@ -828,21 +879,104 @@ class H3Pipeline final : public engine::Pipeline {
     return vram::sat_sub(dit_est, vram_avail);
   }
 
-  engine::CodecPaths codec_paths_for(const model::Options& opts) const {
+  engine::CodecPaths codec_paths_for(const model::Options& opts, bool has_audio) const {
     engine::CodecPaths paths = model::make_codec_paths(opts);
     paths.peer_host_need_bytes = dit_peer_host_need(opts);
+    paths.is_image_model = !has_audio;
     return paths;
   }
 
   engine::Codecs& ensure_codecs(cudaStream_t stream = nullptr) {
     if (!codecs_) {
-      const engine::CodecPaths paths = codec_paths_for(options_);
+      const engine::CodecPaths paths = codec_paths_for(options_, model_.weights.has_audio);
       if (options_.is_preload_codecs && !options_.is_oneshot && stream && engine::Codecs::host_fits_codecs(paths))
         models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream,
                                 engine::k_codec_preload_vram_bytes, std::size_t(512) << 20, "preload_codecs");
       codecs_ = std::make_unique<engine::Codecs>(paths);
     }
     return *codecs_;
+  }
+
+  void reset_for_weight_reload(const ConfigurePlan& plan, const ConfigureStage& stage, cudaStream_t stream,
+                               bool& weights_released) {
+    weights_released = true;
+    if (plan.weights == WeightAction::reload_new_device) {
+      release_resources(stream);
+    } else {
+      stop_text_prefault();
+      if (stream) gpu::sync_setup(stream);
+      if (plan.codecs == CodecAction::reset) codecs_.reset();
+      clear_model_state(model_, false);
+      is_ready_ = false;
+    }
+    model_.profile = stage.next_profile, model_.vram_budget = stage.next_options.vram_budget_bytes;
+    model_.heap.set_spill_dir(stage.next_options.spill_dir);
+    model_.branch_heap.set_spill_dir(stage.next_options.spill_dir);
+  }
+
+  model::W4A4LoadOptions prepare_dit_load_opts(const model::Options& opts, const gpu::Profile& profile,
+                                               const std::string& gpu_name, const fs::path& overlay,
+                                               cudaStream_t stream, tela_progress_fn fn, void* ctx) const {
+    model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(opts, overlay);
+    if (model::has_dit_adapter_tensors(opts.dwd_adapter))
+      log("dwd_adapter",
+          std::format("folding DiT adapter overlay + LoRA from {}", opts.dwd_adapter.filename().string()));
+    else if (!overlay.empty())
+      log("adapter_overlay", std::format("folding DiT adapter overlay + LoRA from {}{}", overlay.filename().string(),
+                                         opts.dwd_adapter.empty() ? " (Video VAE mode)" : ""));
+    if (fn) {
+      w4a4_opts.on_calibrate = make_calibrate_cb(fn, ctx, profile.facts.cc, gpu_name,
+                                                 model::quant_label(profile.precision), opts.vram_budget_bytes, stream,
+                                                 {});
+      w4a4_opts.on_calibrate(0, model::block_count, 0.0, "load:" + opts.checkpoint.filename().string());
+    }
+    return w4a4_opts;
+  }
+
+  std::unique_ptr<model::ControlNet> load_controlnet_weights(const model::Options& opts, linear::Format fmt,
+                                                             std::size_t cn_bytes, cudaStream_t stream) {
+    const std::size_t headroom_bytes =
+        model::controlnet::needs_conversion(opts.controlnet.path, fmt) ? (std::size_t(1024) << 20)
+                                                                       : (std::size_t(512) << 20);
+    models::h3::ensure_vram(model_, opts.device, opts.vram_budget_bytes, stream, cn_bytes, headroom_bytes, nullptr);
+    return model::controlnet::load(opts.controlnet.path, fmt, stream, opts.spill_dir);
+  }
+
+  void load_dit_and_controlnet(const model::Options& opts, const lora::Stack& stack,
+                               std::span<const lora::File> eff_loras, const model::W4A4LoadOptions& w4a4_opts,
+                               std::size_t cn_bytes, bool load_controlnet, cudaStream_t stream) {
+    model::load(model_, opts.checkpoint, stack, stream, w4a4_opts);
+    if (!loras_with(eff_loras, lora::Apply::branch).empty()) model::attach_branches(model_, stack, stream);
+    else model_.branch_heap.reset();
+    if (load_controlnet && !opts.controlnet.path.empty())
+      model_.controlnet = load_controlnet_weights(opts, model_.profile.precision.weights, cn_bytes, stream);
+  }
+
+  void ensure_dit_loaded(cudaStream_t stream, tela_progress_fn fn, void* ctx) {
+    if (!dit_load_pending_) return;
+    if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
+    const auto t0 = Clock::now();
+    bool loaded = false;
+    ScopeGuard on_fail{[&] {
+      if (loaded) return;
+      clear_model_state(model_, false);
+      dit_load_pending_ = false;
+      banner_pending_ = false;
+      is_ready_ = false;
+    }};
+    if (stream) gpu::sync_setup(stream);
+    model_.arena.release();
+    const Safetensors ckpt_probe(options_.checkpoint);
+    const lora::Stack stack = lora::open(deferred_eff_loras_, model::linears_for(ckpt_probe).all, model::lora_policy());
+    const model::W4A4LoadOptions w4a4_opts =
+        prepare_dit_load_opts(options_, model_.profile, gpu_name_, deferred_overlay_, stream, fn, ctx);
+    load_dit_and_controlnet(options_, stack, deferred_eff_loras_, w4a4_opts, deferred_cn_bytes_, true, stream);
+    dit_load_pending_ = false;
+    loaded = true;
+    if (banner_pending_) {
+      banner_pending_ = false;
+      write_banner(since_ms(t0) / 1000.0);
+    }
   }
 
   void stage_weights(const ConfigurePlan& plan, const fs::path& overlay, std::span<const lora::File> next_eff,
@@ -855,35 +989,11 @@ class H3Pipeline final : public engine::Pipeline {
       return;
     }
     const model::Options& next = stage.next_options;
-    const bool dwd_has_dit = model::has_dit_adapter_tensors(next.dwd_adapter);
-    model::W4A4LoadOptions w4a4_opts = make_w4a4_opts(next, overlay);
-    if (dwd_has_dit)
-      log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", next.dwd_adapter.filename().string()));
-    else if (!overlay.empty())
-      log("adapter_overlay", std::format("folding DiT adapter overlay + LoRA from {}{}", overlay.filename().string(),
-                                         next.dwd_adapter.empty() ? " (Video VAE mode)" : ""));
-    if (fn) {
-      w4a4_opts.on_calibrate = make_calibrate_cb(fn, ctx, stage.next_profile.facts.cc, stage.next_gpu_name,
-                                                 model::quant_label(stage.next_profile.precision),
-                                                 next.vram_budget_bytes, stream, {});
-      w4a4_opts.on_calibrate(0, model::block_count, 0.0, "load:" + next.checkpoint.filename().string());
-    }
-    weights_released = true;
-    if (plan.weights == WeightAction::reload_new_device) {
-      release_resources(stream);
-    } else {
-      stop_text_prefault();
-      if (stream) gpu::sync_setup(stream);
-      if (plan.codecs == CodecAction::reset) codecs_.reset();
-      clear_model_state(model_, false);
-      is_ready_ = false;
-    }
-    model_.profile = stage.next_profile, model_.vram_budget = next.vram_budget_bytes;
-    model_.heap.set_spill_dir(next.spill_dir), model_.branch_heap.set_spill_dir(next.spill_dir);
+    const model::W4A4LoadOptions w4a4_opts =
+        prepare_dit_load_opts(next, stage.next_profile, stage.next_gpu_name, overlay, stream, fn, ctx);
+    reset_for_weight_reload(plan, stage, stream, weights_released);
     if (!codecs_) start_text_prefault(next.text_encoder, next.device);
-    model::load(model_, next.checkpoint, *stage.lora_stack, stream, w4a4_opts);
-    if (!loras_with(next_eff, lora::Apply::branch).empty()) model::attach_branches(model_, *stage.lora_stack, stream);
-    else model_.branch_heap.reset();
+    load_dit_and_controlnet(next, *stage.lora_stack, next_eff, w4a4_opts, 0, false, stream);
   }
 
   void stage_controlnet(ConfigureStage& stage, std::size_t cn_bytes, cudaStream_t stream, bool& controlnet_released) {
@@ -899,11 +1009,7 @@ class H3Pipeline final : public engine::Pipeline {
       controlnet_released = true;
       model_.controlnet.reset();
     }
-    const std::size_t headroom_bytes =
-        model::controlnet::needs_conversion(path, format) ? (std::size_t(1024) << 20) : (std::size_t(512) << 20);
-    models::h3::ensure_vram(model_, stage.next_options.device, stage.next_options.vram_budget_bytes, stream,
-                            cn_bytes, headroom_bytes, nullptr);
-    stage.next_controlnet.emplace(model::controlnet::load(path, format, stream, stage.next_options.spill_dir));
+    stage.next_controlnet.emplace(load_controlnet_weights(stage.next_options, format, cn_bytes, stream));
   }
 
   void stage_codecs(const ConfigurePlan& plan, ConfigureStage& stage, cudaStream_t stream) {
@@ -911,7 +1017,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (plan.codecs == CodecAction::reset) codecs_.reset();
     const bool preload = next.is_preload_codecs;
     const bool want_preload = preload && !next.is_oneshot;
-    const engine::CodecPaths paths = codec_paths_for(next);
+    const engine::CodecPaths paths = codec_paths_for(next, model_.weights.has_audio);
     const bool want_new = want_preload && (plan.codecs == CodecAction::reset ||
                                            (plan.codecs == CodecAction::reconfigure_retention && !codecs_) ||
                                            (plan.codecs == CodecAction::keep && (plan.first_configure || (plan.reloads_weights() && !codecs_))));
@@ -1202,8 +1308,13 @@ class H3Pipeline final : public engine::Pipeline {
   std::optional<Safetensors> prefault_text_;
   os::AsyncPrefaulter text_prefaulter_;
   std::string gpu_name_;
+  fs::path deferred_overlay_;
+  std::vector<lora::File> deferred_eff_loras_;
+  std::size_t deferred_cn_bytes_ = 0;
   bool configured_ = false;
   bool is_ready_ = false;
+  bool dit_load_pending_ = false;
+  bool banner_pending_ = false;
   const std::atomic<bool>* cancel_flag_ = nullptr;
 };
 
@@ -1440,6 +1551,7 @@ ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options&
   plan.reload_ref_lora = plan.reloads_weights() || ref_lora_changed;
   plan.reset_cache = !cur.configured || plan.reloads_weights() || plan.codecs == CodecAction::reset ||
                      identity_of(normalized) != identity_of(cur_opts);
+  plan.defer_dit_load = normalized.is_oneshot && plan.reloads_weights();
   return plan;
 }
 

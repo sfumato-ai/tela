@@ -40,6 +40,8 @@ class Encoder {
 
   static int latent_frames(int frames);
   void set_vram_budget(std::size_t bytes);
+  void release_gpu() const noexcept;
+  std::size_t weights_bytes(int frames) const;
   std::size_t scratch_bytes(int frames, int height, int width) const;
 
   std::vector<float> encode(const std::uint8_t* frames, int count, int height, int width,
