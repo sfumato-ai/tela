@@ -247,7 +247,7 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
     --canvas /abs/clip.mp4 --ref /abs/face.png \
     --prompt @/abs/prompt.txt -o /abs/clip_refvsr_2k.mp4
   ```
-- **LiteCa step caching with `--step-cache liteca`:** Built for multi-step un-distilled Base H3 runs with `--steps 25` and zero extra knobs. On Base H3 with `--spark on` and `--lora none`, measured speedups are `1.88×` DiT on `--cfg 2.5` at `29.52 dB` PSNR and `1.56×` DiT on `--cfg 1.0`, while keeping CUDA Graphs active on anchor steps and `0.0 dB` audio drift. Automatically bypassed on schedules with fewer than 10 steps such as 6-step distilled Pika, as well as windowed, multi-stage `res_2s`, `--spectral`, `--slg`, `--controlnet`, and partial-mask runs:
+- **LiteCa step caching with `--step-cache liteca`:** Built for multi-step un-distilled Base H3 runs with `--steps 25` and a deterministic ODE sampler (`--sampler euler`, `dpmpp_2m`, `res_multistep`, or `piflow`) with zero extra knobs. On Base H3 with `--spark on` and `--lora none`, measured speedups are `1.88×` DiT on `--cfg 2.5` at `29.52 dB` PSNR and `1.56×–1.80×` DiT on `--cfg 1.0`, while keeping CUDA Graphs active on anchor steps and `0.0 dB` audio drift. Automatically bypassed on schedules with fewer than 10 steps such as 6-step distilled Pika, stochastic samplers (`lcm`, `er_sde`, `euler_ancestral`, `dpmpp_2m_sde`, `dpmpp_3m_sde`), multi-stage `res_2s`, windowed, `--spectral`, `--slg`, `--controlnet`, and partial-mask runs:
   ```bash
   tela render --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
     --quant dit=int8 --quant text=int8 --lora none --spark on \

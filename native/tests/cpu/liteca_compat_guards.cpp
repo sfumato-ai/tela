@@ -1,3 +1,4 @@
+#include "core/perf.h"
 #include "engine/options.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit_liteca.h"
@@ -67,6 +68,25 @@ void test_effective_step_attention_guards() {
     req.sampler = Sampler::res_2s;
     check::require(effective_step_attention(req, lc, false).step_cache == plan::StepCache::off,
                    "res_2s multi-stage sampler must disable liteca");
+  }
+  {
+    for (const auto& [name, sampler] : sampler_names) {
+      Request req = make_valid_request(25);
+      req.sampler = sampler;
+      const bool expect_on = stage_count(sampler) == 1 && !needs_step_noise(sampler);
+      const plan::Settings eff = effective_step_attention(req, lc, false);
+      check::require(eff.step_cache == (expect_on ? plan::StepCache::liteca : plan::StepCache::off),
+                     std::string("sampler ") + std::string(name) +
+                         (expect_on ? " must keep liteca" : " must disable liteca"));
+    }
+    perf::state().reset();
+    Request lcm_req = make_valid_request(25);
+    lcm_req.sampler = Sampler::lcm;
+    check::require(effective_step_attention(lcm_req, lc, true).step_cache == plan::StepCache::off,
+                   "default/lcm stochastic sampler must disable liteca");
+    const perf::Snapshot snap = perf::state().snapshot();
+    check::require(snap.note_count("liteca_disable") == 1 && snap.note_reason("liteca_disable") == "stochastic_sampler",
+                   "stochastic sampler bypass must emit liteca_disable=stochastic_sampler note");
   }
   {
     Request req = make_valid_request(25);

@@ -1407,6 +1407,7 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
     else if (request.spectral.active()) reason = "spectral_trace";
     else if (request.layout_no_kf.rows > 0) reason = "keyframe_until";
     else if (stage_count(request.sampler) > 1) reason = "multi_stage_sampler";
+    else if (needs_step_noise(request.sampler)) reason = "stochastic_sampler";
     else if (request.guidance.has_slg()) reason = "slg";
     else if (!request.dwd_adapter.empty() || request.stop_after_step > 0) reason = "dwd_or_early_stop";
     else if (!request.control_latent.empty()) reason = "controlnet";
