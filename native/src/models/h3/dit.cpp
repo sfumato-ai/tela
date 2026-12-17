@@ -285,6 +285,8 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   const auto* dense_order = is_dense ? static_cast<const std::int32_t*>(b.plan_state) : nullptr;
   const auto* dense_inv = is_dense ? (dense_order + std::size_t(heads) * total_rows) : nullptr;
 
+  const bool store_reblock = !is_dense && rb_cache && !want_reuse && attention.reblock_reuse &&
+                             at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps;
   for (int g = 0; g < G; ++g) {
     const int h0 = g * g_heads, d0 = h0 * head_dim;
     nn::Ctx g_ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, g == 0 ? ac.tap : nn::Tap{},
@@ -348,6 +350,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
       perf::Range nvtx_attn("attention");
       if (!want_reuse) {
         attn::chunked::spark_even_reblock(sctx, stream);
+        if (store_reblock && g == G - 1) rb_cache->store_async(at.block, at.step, key_perm, stream);
         if (rows.reuse == attn::Reuse::load)
           attn::compact_query_permutation(g_key_perm, st.order + std::size_t(h0) * total_rows, total_rows,
                                           st.sparse_rows, g_heads, n, g_query_perm, stream);
@@ -361,11 +364,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   if (reuse_store) model.plan.cache->commit_store(at.block, stream);
   if (reuse_load)
     model.plan.cache->release_load(at.block, stream, at.block + 1 < plan::reuse_blocks_for_step(attention, at));
-  if (!is_dense && rb_cache) {
-    if (!want_reuse && attention.reblock_reuse && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
-      rb_cache->store_async(at.block, at.step, key_perm, stream);
-    rb_cache->wait_d2h(stream);
-  }
+  if (!is_dense && rb_cache) rb_cache->wait_d2h(stream);
   b.qkv_stats_valid[stat_slot] = true;
 }
 

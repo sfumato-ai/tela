@@ -61,6 +61,14 @@ bool spark_rows_in_range(const plan::Layout& layout) {
          layout.rows <= attn::k_spark_max_rows;
 }
 
+bool spark_eligible(const Settings& settings, const plan::Layout& layout) {
+  return settings.variant == Variant::spark && layout.rows >= settings.min_rows && spark_rows_in_range(layout);
+}
+
+bool use_active_spark_samples(const Settings& settings, const plan::Layout& layout, int blocks) {
+  return ref_cache_active(settings, layout) || reuse_max_blocks(settings, layout, blocks) > 0;
+}
+
 void log_spark_fallback(const plan::Layout& layout) {
   log("plan", "spark_fallback=dense sparse_rows=" + std::to_string(spark::sparse_rows(layout)) +
                   " rows=" + std::to_string(layout.rows) +
@@ -181,9 +189,11 @@ int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t) {
 }
 
 bool is_dense_step(const Settings& settings, const Position& at) {
-  if (settings.variant == Variant::dense || at.step < warmup_steps(settings, at.steps) || at.layout->rows < settings.min_rows)
-    return true;
-  return !spark_rows_in_range(*at.layout);
+  return !spark_eligible(settings, *at.layout) || at.step < warmup_steps(settings, at.steps);
+}
+
+std::vector<std::int32_t> spark_samples(const Settings& settings, const plan::Layout& layout, int blocks) {
+  return spark::samples(layout, use_active_spark_samples(settings, layout, blocks));
 }
 
 std::size_t dense_state_bytes(const plan::Layout& layout, int heads) {
@@ -317,7 +327,7 @@ void sync(const Resources& resources) {
 }
 
 std::size_t state_bytes(const Settings& settings, const plan::Layout& layout, const ModelDims& dims) {
-  const bool use_spark = settings.variant == Variant::spark && spark_rows_in_range(layout);
+  const bool use_spark = spark_eligible(settings, layout);
   std::size_t bytes = dense_state_bytes(layout, dims.heads) + (use_spark ? spark::state_bytes(layout, dims.heads) : 0);
   if (reuse_max_blocks(settings, layout, dims.blocks) > 0) {
     const int reusable = layout.rows - reusable_begin(layout);
@@ -327,7 +337,7 @@ std::size_t state_bytes(const Settings& settings, const plan::Layout& layout, co
 }
 
 std::size_t scratch_bytes(const Settings& settings, const plan::Layout& layout, int heads) {
-  return (settings.variant == Variant::spark && spark_rows_in_range(layout)) ? spark::scratch_bytes(layout, heads) : 0;
+  return spark_eligible(settings, layout) ? spark::scratch_bytes(layout, heads) : 0;
 }
 
 void begin(const Settings& settings, const plan::Layout& layout, const ModelDims& dims, Resources& resources,
@@ -336,15 +346,16 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
   CUDA_CHECK(cudaMemcpyAsync(state, tables.data(), tables.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
   std::size_t used = dense_state_bytes(layout, dims.heads);
   const bool ref_active = ref_cache_active(settings, layout);
+  const bool active_samples_only = use_active_spark_samples(settings, layout, dims.blocks);
   if (settings.variant == Variant::spark) {
-    if (spark_rows_in_range(layout)) {
-      spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, ref_active);
+    if (spark_eligible(settings, layout)) {
+      spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, active_samples_only);
       if (prepare_reblock && settings.reblock_reuse) {
         if (!resources.reblock_cache) resources.reblock_cache = std::make_unique<ReblockCache>();
         resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads);
       }
       used += spark::state_bytes(layout, dims.heads);
-    } else {
+    } else if (layout.rows >= settings.min_rows) {
       log_spark_fallback(layout);
       perf::state().note("spark_fallback", "dense");
     }

@@ -1079,6 +1079,8 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
       if (qkv_bank.enabled) {
         model.buffers.qkv_stats_valid = qkv_bank.valid[wi];
         if (eidx > 0) copy_qkv_stats_branch0_h2d(b, qkv_bank, wi, stream);
+      } else if (windows.size() > 1) {
+        model.buffers.qkv_stats_valid.fill(false);
       }
       if (!restore_reblock.per_win.empty()) model.plan.reblock_cache = std::move(restore_reblock.per_win[wi]);
       if (!ctx.phase2_shared_tables) activate_window(model, windows, ctx, wi, stream, false);

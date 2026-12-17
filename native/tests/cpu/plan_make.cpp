@@ -251,6 +251,44 @@ void test_plan_spark_range() {
     check::require(plan::state_bytes(spark, lay, k_dims) == plan::dense_state_bytes(lay, heads),
                    "dense fallback needs only dense state");
   }
+
+  plan::Settings min_rows_spark = spark;
+  min_rows_spark.min_rows = 12288;
+  const plan::Layout below = make_lay(8192, 256);
+  const plan::Layout at_min = make_lay(12288, 0);
+  check::require(plan::scratch_bytes(min_rows_spark, below, heads) == 0,
+                 "rows < min_rows must allocate zero Spark scratch");
+  check::require(plan::state_bytes(min_rows_spark, below, k_dims) == plan::dense_state_bytes(below, heads),
+                 "rows < min_rows must allocate zero Spark state");
+  check::require(plan::scratch_bytes(min_rows_spark, at_min, heads) > 0 &&
+                     plan::state_bytes(min_rows_spark, at_min, k_dims) > plan::dense_state_bytes(at_min, heads),
+                 "rows >= min_rows must still allocate full Spark state and scratch");
+}
+
+void test_spark_reuse_active_samples() {
+  std::vector<double> comfy_pos;
+  const layout::Layout layout = make_synthetic_layout(comfy_pos);
+  const plan::SparkOrder ord = plan::spark::order(layout.plan);
+  const int tail = plan::reusable_begin(layout.plan);
+  check::require(tail < layout.rows, "synthetic layout must have reusable guide-video tail");
+
+  plan::Settings no_reuse;
+  no_reuse.variant = plan::Variant::spark;
+  const std::vector<std::int32_t> full_samples = plan::spark_samples(no_reuse, layout.plan, k_blocks);
+  bool full_hits_tail = false;
+  for (std::int32_t idx : full_samples)
+    if (layout.plan.engine_row[ord.rows[idx]] >= tail) full_hits_tail = true;
+  check::require(full_hits_tail, "setup: unrestricted samples include sparse guide-video tail rows");
+
+  plan::Settings reuse_only = no_reuse;
+  check::require(plan::set(reuse_only, "reuse", "on", k_blocks) && reuse_only.ref_cache == plan::RefCache::off,
+                 "setup: reuse enabled without ref-cache");
+  const std::vector<std::int32_t> active_samples = plan::spark_samples(reuse_only, layout.plan, k_blocks);
+  check::require(active_samples.size() == full_samples.size(), "active sample count must match tile leaves");
+  for (std::int32_t idx : active_samples) {
+    check::require(layout.plan.engine_row[ord.rows[idx]] < tail,
+                   "Spark --reuse without --ref-cache must never sample zeroed reusable tail rows");
+  }
 }
 
 void test_reblock_bytes_bounds() {
@@ -292,6 +330,7 @@ int main() {
     test_spark_reblock_reuse_toggle();
     test_reblock_smem_caps();
     test_plan_spark_range();
+    test_spark_reuse_active_samples();
     test_reblock_bytes_bounds();
     test_hilbert_bits22_order();
     {

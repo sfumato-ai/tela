@@ -157,6 +157,7 @@ struct SparkTables {
 namespace spark {
 int sparse_rows(const plan::Layout& layout);
 SparkOrder order(const plan::Layout& layout);
+std::vector<std::int32_t> samples(const plan::Layout& layout, bool active_only);
 std::size_t state_bytes(const plan::Layout& layout, int heads);
 std::size_t scratch_bytes(const plan::Layout& layout, int heads);
 void begin(const plan::Layout& layout, int heads, void* state, cudaStream_t stream,
@@ -167,6 +168,7 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
                 ReblockCache* reblock_cache, void* state, void* scratch, cudaStream_t stream);
 }
 
+std::vector<std::int32_t> spark_samples(const Settings& settings, const plan::Layout& layout, int blocks);
 bool wants_reblock_cache(const Settings& settings) noexcept;
 bool is_dense_step(const Settings& settings, const Position& at);
 std::size_t dense_state_bytes(const plan::Layout& layout, int heads);
