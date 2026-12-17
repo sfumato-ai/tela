@@ -959,6 +959,7 @@ class H3Pipeline final : public engine::Pipeline {
     bool loaded = false;
     ScopeGuard on_fail{[&] {
       if (loaded) return;
+      if (stream) gpu::drain_teardown(stream);
       clear_model_state(model_, false);
       dit_load_pending_ = false;
       banner_pending_ = false;

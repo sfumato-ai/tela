@@ -1,6 +1,5 @@
 #include "engine/media.h"
 
-#include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
@@ -818,7 +817,11 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
     int rc = 0;
     if (encode.codec == "auto") {
       if (ffmpeg_has_encoder(ffmpeg_bin, "h264_nvenc")) {
-        rc = run_with("h264_nvenc");
+        try {
+          rc = run_with("h264_nvenc");
+        } catch (const std::exception&) {
+          rc = -1;
+        }
         if (rc != 0) {
           perf::state().note("nvenc_fallback", "h264_nvenc_failed");
           rc = run_with("libx264");

@@ -539,12 +539,12 @@ int main() {
             "printf '%s\\n' \"$*\" >> \"" +
                 log_file.string() +
                 "\"\n"
-                "cat > /dev/null\n"
                 "if [ -n \"$MOCK_FAIL_NVENC\" ]; then\n"
                 "  for a in \"$@\"; do\n"
                 "    if [ \"$a\" = \"h264_nvenc\" ]; then exit 1; fi\n"
                 "  done\n"
                 "fi\n"
+                "cat > /dev/null\n"
                 "exit 0\n");
         std::error_code ec;
         fs::permissions(mock_ff,
@@ -556,7 +556,10 @@ int main() {
         engine::write_clip(sout, dir / "nvenc_vbr.mp4", {16, "yuv420p", "h264_nvenc", "p4"});
         engine::write_clip(sout, dir / "nvenc_lossless.mp4", {0, "yuv444p", "h264_nvenc", ""});
         os::set_env("MOCK_FAIL_NVENC", "1");
-        engine::write_clip(sout, dir / "auto_fallback.mp4", {16, "yuv420p", "auto", "p2"});
+        std::vector<std::uint8_t> large_rgb(std::size_t(2) * 256 * 256 * 3, 0x5a);
+        tela_outputs large_out{};
+        large_out.frames = large_rgb.data(), large_out.frame_count = 2, large_out.width = 256, large_out.height = 256;
+        engine::write_clip(large_out, dir / "auto_fallback.mp4", {16, "yuv420p", "auto", "p2"});
 
         std::ifstream in(log_file);
         std::vector<std::string> lines;
