@@ -260,7 +260,8 @@ void check_attn_paths_and_caches(Rng& rng, const gpu::Facts& facts, cudaStream_t
   const DeviceBuf<__nv_bfloat16> d_qn(test_gpu::rand_bf16(rng, sz(attn::head_dim), 0.25));
   const DeviceBuf<__nv_bfloat16> d_kn(test_gpu::rand_bf16(rng, sz(attn::head_dim), 0.25));
   std::vector<__nv_bfloat16> h_rope(sz(k_rows, 3 * 16 * 4));
-  for (std::size_t i = 0; i < h_rope.size(); ++i) h_rope[i] = __float2bfloat16((i % 2 == 0) ? 1.f : 0.f);
+  for (std::size_t i = 0; i < h_rope.size(); ++i)
+    h_rope[i] = __float2bfloat16(((i % 4) == 0 || (i % 4) == 3) ? 1.f : 0.f);
   const DeviceBuf<__nv_bfloat16> d_rope(h_rope);
 
   std::vector<std::int32_t> h_order(sz(k_heads, k_rows));
@@ -469,7 +470,8 @@ void test_spark_cold_heterogeneous_v(const gpu::Facts& facts, cudaStream_t strea
   const DeviceBuf<__nv_bfloat16> d_qn(test_gpu::rand_bf16(rng, sz(attn::head_dim), 0.25));
   const DeviceBuf<__nv_bfloat16> d_kn(test_gpu::rand_bf16(rng, sz(attn::head_dim), 0.25));
   std::vector<__nv_bfloat16> h_rope(sz(k_rows, 3 * 16 * 4));
-  for (std::size_t i = 0; i < h_rope.size(); ++i) h_rope[i] = __float2bfloat16((i % 2 == 0) ? 1.f : 0.f);
+  for (std::size_t i = 0; i < h_rope.size(); ++i)
+    h_rope[i] = __float2bfloat16(((i % 4) == 0 || (i % 4) == 3) ? 1.f : 0.f);
   const DeviceBuf<__nv_bfloat16> d_rope(h_rope);
 
   std::vector<std::int32_t> h_order(sz(k_heads, k_rows));
@@ -576,6 +578,124 @@ void test_spark_cold_heterogeneous_v(const gpu::Facts& facts, cudaStream_t strea
   }
 }
 
+void test_dense_full_k_mean_and_int8_tile_vpeak(const gpu::Facts& facts, cudaStream_t stream) {
+  Rng rng(45502);
+  constexpr int k_rows = 1280;
+  constexpr int k_chunk = 320;
+  constexpr int k_heads = 4;
+  constexpr int k_inner = k_heads * attn::head_dim;
+
+  auto make_step_qkv = [&](float k_bias_c0, float k_bias_rest, float v_outlier_c0, float v_rest) {
+    std::vector<__nv_bfloat16> qkv = test_gpu::rand_bf16(rng, sz(k_rows, 3 * k_inner), 0.35);
+    for (int r = 0; r < k_rows; ++r) {
+      const bool in_c0 = r < k_chunk;
+      __nv_bfloat16* k_row = qkv.data() + sz(r, 3 * k_inner) + k_inner;
+      __nv_bfloat16* v_row = qkv.data() + sz(r, 3 * k_inner) + 2 * k_inner;
+      const float kb = in_c0 ? k_bias_c0 : k_bias_rest;
+      const float vs = (r == 0) ? v_outlier_c0 : (in_c0 ? 0.5f : v_rest);
+      for (int i = 0; i < k_inner; ++i) {
+        k_row[i] = __float2bfloat16(__bfloat162float(k_row[i]) * 0.25f + kb);
+        v_row[i] = __float2bfloat16(__bfloat162float(v_row[i]) * (vs / 0.35f));
+      }
+    }
+    return qkv;
+  };
+
+  const std::vector<__nv_bfloat16> h_qkv0 = make_step_qkv(0.1f, 4.0f, 50.0f, 0.1f);
+  const std::vector<__nv_bfloat16> h_qkv1 = make_step_qkv(0.1f, -3.5f, 50.0f, 0.1f);
+  const DeviceBuf<__nv_bfloat16> d_qkv0(h_qkv0), d_qkv1(h_qkv1);
+  const std::vector<__nv_bfloat16> h_ones(attn::head_dim, __float2bfloat16(1.f));
+  const DeviceBuf<__nv_bfloat16> d_qn(h_ones), d_kn(h_ones);
+  std::vector<__nv_bfloat16> h_rope(sz(k_rows, 3 * 16 * 4));
+  for (std::size_t i = 0; i < h_rope.size(); ++i)
+    h_rope[i] = __float2bfloat16(((i % 4) == 0 || (i % 4) == 3) ? 1.f : 0.f);
+  const DeviceBuf<__nv_bfloat16> d_rope(h_rope);
+
+  std::vector<std::int32_t> h_order(sz(k_heads, k_rows));
+  for (int h = 0; h < k_heads; ++h)
+    std::iota(h_order.begin() + sz(h, k_rows), h_order.begin() + sz(h + 1, k_rows), 0);
+  const DeviceBuf<std::int32_t> d_order(h_order);
+
+  auto expected_k_mean = [&](const std::vector<__nv_bfloat16>& qkv) {
+    std::vector<double> sum(sz(k_heads, attn::head_dim), 0.0);
+    for (int r = 0; r < k_rows; ++r) {
+      const __nv_bfloat16* kr = qkv.data() + sz(r, 3 * k_inner) + k_inner;
+      for (int h = 0; h < k_heads; ++h) {
+        double ss = 0.0;
+        for (int d = 0; d < attn::head_dim; ++d) {
+          const double v = double(__bfloat162float(kr[h * attn::head_dim + d]));
+          ss += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(ss / double(attn::head_dim) + 1e-5);
+        for (int d = 0; d < attn::head_dim; ++d)
+          sum[sz(h, attn::head_dim) + d] += double(__bfloat162float(kr[h * attn::head_dim + d])) * inv;
+      }
+    }
+    std::vector<float> out(sum.size());
+    for (std::size_t i = 0; i < sum.size(); ++i) out[i] = float(sum[i] / double(k_rows));
+    return out;
+  };
+  const std::vector<float> km0_ref = expected_k_mean(h_qkv0);
+  const std::vector<float> km1_ref = expected_k_mean(h_qkv1);
+
+  const attn::Path path = attn::Path::mma_int8;
+  const attn::Shape shape = attn::pick_shape(path, gpu::device(facts));
+  const std::size_t stats_n = attn::chunked::stats_floats_per_slot(k_heads);
+  DeviceBuf<float> d_stats(stats_n), d_vnext(sz(k_heads, attn::head_dim));
+  DeviceBuf<__nv_bfloat16> d_out(sz(k_rows, k_inner)), d_out_ref(sz(k_rows, k_inner));
+  DeviceBuf<std::byte> d_ws(attn::chunked::dense_workspace_bytes(path, k_rows, k_heads, false));
+  DeviceBuf<std::byte> d_ws_ref(attn::dense_bytes(path, k_rows, k_heads));
+
+  auto run_chunked = [&](const DeviceBuf<__nv_bfloat16>& d_qkv, bool has_lagged) {
+    float* k_mean = d_stats.ptr;
+    float* v_peak = d_stats.ptr + sz(k_heads, attn::head_dim);
+    const auto dctx = attn::chunked::dense_begin(
+        path, k_rows, k_rows, k_heads, has_lagged, d_ws.ptr, d_order.ptr, d_order.ptr, d_qn.ptr, d_kn.ptr,
+        d_rope.ptr, 1e-5f, d_out.ptr, k_mean, v_peak, d_vnext.ptr, stream, false, k_heads, 0);
+    for (int r0 = 0; r0 < k_rows; r0 += k_chunk) {
+      const auto qv = attn::chunked::QkvChunkView::interleaved(d_qkv.ptr + sz(r0, 3 * k_inner), k_heads);
+      attn::chunked::dense_consume_chunk(dctx, qv, r0, std::min(k_chunk, k_rows - r0), stream);
+    }
+    attn::chunked::dense_finish_and_run(dctx, shape, d_out.ptr, stream, k_heads);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  };
+
+  auto max_abs = [](const std::vector<float>& a, const std::vector<float>& b) {
+    double m = 0.0;
+    for (std::size_t i = 0; i < b.size(); ++i) m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
+    return m;
+  };
+
+  run_chunked(d_qkv0, false);
+  const auto st0 = d_stats.download();
+  const double km0_err = max_abs(st0, km0_ref);
+
+  run_chunked(d_qkv1, true);
+  const auto st1 = d_stats.download();
+  const double km1_err = max_abs(st1, km1_ref);
+
+  const attn::Source src1{
+      .q = d_qkv1.ptr, .k = d_qkv1.ptr + k_inner, .v = d_qkv1.ptr + 2 * k_inner,
+      .row_stride = 3 * k_inner, .head_stride = attn::head_dim, .input = attn::Input::qkv,
+      .q_norm = d_qn.ptr, .k_norm = d_kn.ptr, .rope = d_rope.ptr, .eps = 1e-5f, .queries = k_rows,
+  };
+  const attn::DenseOperands ops_ref = attn::carve_dense(path, d_ws_ref.ptr, k_rows, k_heads);
+  attn::prepare_dense(path, src1, d_order.ptr, k_rows, k_heads, ops_ref, stream);
+  attn::run_dense(path, src1, d_order.ptr, k_rows, k_heads, ops_ref, shape, d_out_ref.ptr, stream, k_heads);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  const auto got1 = d_out.download();
+  const auto ref1 = d_out_ref.download();
+  const std::vector<__nv_bfloat16> got_rest(got1.begin() + sz(k_chunk, k_inner), got1.end());
+  const std::vector<__nv_bfloat16> ref_rest(ref1.begin() + sz(k_chunk, k_inner), ref1.end());
+  const double tile_v_err = test_gpu::rel_l2(got_rest, ref_rest);
+  std::printf("  Dense full k_mean & int8 per-tile V: km0_err=%.6f km1_err=%.6f step1_video_rel_l2=%.6f\n",
+              km0_err, km1_err, tile_v_err);
+  require(km0_err < 1e-3, "Dense step 0 must save full-sequence k_mean (not chunk-0 only)");
+  require(km1_err < 1e-3, "Dense step 1 must refresh full-sequence k_mean (not freeze step 0)");
+  require(tile_v_err < 0.02, "Dense mma_int8 step 1+ must preserve per-tile V precision under chunk-0 outlier");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -598,6 +718,7 @@ int main(int argc, char** argv) {
       check_attn_paths_and_caches(rng, facts, stream, 1293, 1152, false);
     }
     test_spark_cold_heterogeneous_v(facts, stream, fast);
+    test_dense_full_k_mean_and_int8_tile_vpeak(facts, stream);
     if (!fast) vram.check_clean("head_group_attn");
   });
 }
