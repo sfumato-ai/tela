@@ -202,6 +202,24 @@ void test_validation_guards_and_http_policy() {
   check_ok({"latent-upscaler=up.safetensors:2+1:split=0.72", "steps=3"},
            "lu 2+1:split=0.72 with matching --steps 3 (empty pack.knots)");
   check_ok({"latent-upscaler=up.safetensors:6+2", "steps=8"}, "lu 6+2 with matching --steps 8");
+  TempDir lock_dir("lu_canvas_lock");
+  std::ofstream(lock_dir.dir / "c.mp4") << "x";
+  std::ofstream(lock_dir.dir / "m.mp4") << "x";
+  const std::string lock_canvas = "canvas=" + (lock_dir.dir / "c.mp4").string();
+  const std::string lock_mask = "mask=" + (lock_dir.dir / "m.mp4").string();
+  check_ok({"latent-upscaler=up.safetensors:2+1", "steps=3", lock_canvas, lock_mask},
+           "lu split accepts media --canvas with --mask");
+  check_ok({"latent-upscaler=up.safetensors:denoise=0.45", "steps=4", lock_canvas, lock_mask},
+           "lu refine accepts media --canvas with --mask");
+  check_err({"latent-upscaler=up.safetensors:x2", lock_canvas, lock_mask}, "lu upscale_only + canvas/mask");
+  check_err({"latent-upscaler=up.safetensors:2+1", "steps=3", lock_canvas}, "lu split + canvas without mask");
+  check_err({"latent-upscaler=up.safetensors:2+1", "steps=3", lock_mask}, "lu split + mask without canvas");
+  check_err({"latent-upscaler=up.safetensors:2+1", "steps=3", "canvas=c.safetensors", lock_mask},
+            "lu split + latent canvas + mask");
+  check_err({"latent-upscaler=up.safetensors:2+1", "steps=3", lock_canvas, lock_mask, "facefix=on"},
+            "lu split + facefix");
+  check_err({"latent-upscaler=up.safetensors:denoise=0.45", "steps=4", lock_canvas, lock_mask, "facefix=on"},
+            "lu refine + facefix");
   {
     const std::vector<std::string_view> v = {"latent-upscaler=up.safetensors:6+2", "steps=8"};
     const engine::Options common = engine::parse(v);
@@ -514,6 +532,162 @@ void test_stage2_geometry_sheet_mp_and_audio_resolve() {
   }
 }
 
+void test_stage2_canvas_lock_binary_and_soft_mask() {
+  {
+    constexpr std::size_t n = 8;
+    std::vector<float> lifted(n), canvas_vals(n);
+    engine::Canvas cv{};
+    cv.mask.assign(n, 0.f);
+    for (std::size_t i = 0; i < n; ++i) {
+      lifted[i] = 10.f + float(i);
+      canvas_vals[i] = -10.f - float(i);
+    }
+    cv.latent = canvas_vals;
+    cv.mask[0] = 1.f;
+    cv.mask[1] = 0.5f;
+    cv.mask[2] = -0.25f;
+    cv.mask[3] = 1.5f;
+    models::h3::apply_stage2_canvas_lock(lifted, cv);
+    require(cv.latent == canvas_vals, "apply_stage2_canvas_lock never contaminates canvas.latent");
+    require(cv.init_latent.size() == n, "init_latent keeps latent shape");
+    require(cv.init_latent[0] == lifted[0] && cv.init_latent[3] == lifted[3], "mask >= 1 keeps exact lifted latent");
+    require(cv.init_latent[2] == canvas_vals[2] && cv.init_latent[5] == canvas_vals[5],
+            "mask <= 0 keeps exact canvas latent");
+    require(std::abs(cv.init_latent[1] - (0.5f * lifted[1] + 0.5f * canvas_vals[1])) < 1e-6f,
+            "soft mask blends 0.5 lifted + 0.5 canvas in init_latent");
+
+    bool caught_validation = false;
+    bool caught_runtime = false;
+    try {
+      engine::Canvas bad_cv{};
+      bad_cv.latent.assign(3, 0.f);
+      bad_cv.mask.assign(3, 0.f);
+      models::h3::apply_stage2_canvas_lock(std::vector<float>(2, 0.f), bad_cv);
+    } catch (const engine::ValidationError&) {
+      caught_validation = true;
+    } catch (const std::runtime_error&) {
+      caught_runtime = true;
+    }
+    require(!caught_validation && caught_runtime,
+            "apply_stage2_canvas_lock throws std::runtime_error (not ValidationError) on internal shape mismatch");
+  }
+
+  constexpr int k_w = 128, k_h = 128, k_frames = 22, k_text = 8;
+  tela_inputs in{};
+  in.width = k_w;
+  in.height = k_h;
+  in.frames = k_frames;
+  in.seed = 123;
+  in.prompt = "stage2 canvas lock binary and soft mask";
+
+  engine::PackSettings pack_cfg{};
+  pack_cfg.knots = {0.75f, 0.4f, 0.f};
+  pack_cfg.sampler = model::Sampler::euler;
+  pack_cfg.audio_mode = engine::AudioMode::none;
+  pack_cfg.denoise = 1.f;
+  const engine::Geometry g = engine::geometry(in, pack_cfg);
+  const int lh = g.height / 16, lw = g.width / 16;
+  const std::size_t vf = std::size_t(model::latent_channels) * g.video_t * lh * lw;
+
+  std::vector<float> canvas_lat(vf), lifted_lat(vf);
+  for (std::size_t i = 0; i < vf; ++i) {
+    canvas_lat[i] = -2.f - float(i % 13) * 0.25f;
+    lifted_lat[i] = 3.f + float(i % 17) * 0.5f;
+  }
+
+  auto make_encoded = [&](const std::vector<float>& mask) {
+    engine::Encoded enc{};
+    enc.prompt.tags.assign(k_text, 1);
+    enc.prompt.states.resize(std::size_t(k_text) * model::text_dim);
+    enc.canvas.t = g.video_t;
+    enc.canvas.h = lh;
+    enc.canvas.w = lw;
+    enc.canvas.latent = canvas_lat;
+    enc.canvas.mask = mask;
+    models::h3::apply_stage2_canvas_lock(lifted_lat, enc.canvas);
+    return enc;
+  };
+
+  {
+    std::vector<float> bin_mask(vf, 1.f);
+    const std::size_t hw = std::size_t(lh) * lw;
+    for (int c = 0; c < model::latent_channels; ++c)
+      for (int t = 0; t < 2; ++t)
+        std::fill_n(bin_mask.data() + (std::size_t(c) * g.video_t + t) * hw, hw, 0.f);
+
+    const engine::Encoded enc = make_encoded(bin_mask);
+    const model::Request req = engine::pack(enc, in, pack_cfg);
+    require(!req.diff_diffusion, "binary mask keeps diff_diffusion off under auto");
+    require(req.clean_video == canvas_lat, "binary mask stage2 clean_video stays pure full-res canvas");
+    require(req.mask_video == bin_mask, "binary mask stage2 preserves mask_video");
+    const float sigma0 = req.sigmas.front();
+    for (std::size_t i = 0; i < vf; ++i) {
+      const float expected_seed = (bin_mask[i] == 0.f) ? canvas_lat[i] : lifted_lat[i];
+      const float expected_x0 = sigma0 * req.noise_video[i] + (1.f - sigma0) * expected_seed;
+      require(std::abs(req.video[i] - expected_x0) < 1e-5f,
+              "binary mask stage2 seeds keep region from pure canvas and edit region from lifted");
+    }
+  }
+
+  {
+    std::vector<float> soft_mask(vf, 1.f);
+    const std::size_t hw = std::size_t(lh) * lw;
+    for (int c = 0; c < model::latent_channels; ++c) {
+      std::fill_n(soft_mask.data() + (std::size_t(c) * g.video_t + 0) * hw, hw, 0.f);
+      std::fill_n(soft_mask.data() + (std::size_t(c) * g.video_t + 1) * hw, hw, 0.5f);
+    }
+
+    const engine::Encoded enc = make_encoded(soft_mask);
+    const model::Request req_auto = engine::pack(enc, in, pack_cfg);
+    require(req_auto.diff_diffusion, "soft mask enables diff_diffusion under auto");
+    require(req_auto.clean_video == canvas_lat,
+            "soft mask stage2 keeps clean_video == pure canvas (zero m(1-m) lifted contamination)");
+
+    engine::PackSettings pack_off = pack_cfg;
+    pack_off.diff_diffusion = engine::DiffDiffusion::off;
+    const model::Request req_off = engine::pack(enc, in, pack_off);
+    require(!req_off.diff_diffusion && req_off.clean_video == canvas_lat,
+            "soft mask stage2 with diff_diffusion=off keeps clean_video == pure canvas");
+
+    const float sigma0 = req_auto.sigmas.front();
+    const std::size_t soft_idx = hw;
+    require(soft_mask[soft_idx] == 0.5f, "probe cell has m == 0.5");
+    const float expected_init = 0.5f * lifted_lat[soft_idx] + 0.5f * canvas_lat[soft_idx];
+    const float expected_x = sigma0 * req_auto.noise_video[soft_idx] + (1.f - sigma0) * expected_init;
+    require(std::abs(req_auto.video[soft_idx] - expected_x) < 1e-5f,
+            "soft mask stage2 seeds initial r.video from 0.5*lifted + 0.5*canvas");
+    require(req_auto.clean_video[soft_idx] == canvas_lat[soft_idx] &&
+                std::abs(req_auto.clean_video[soft_idx] - expected_init) > 1.f,
+            "soft mask stage2 keep anchor is uncontaminated pure canvas, distinct from blended seed");
+
+    const float step0_thresh = model::diff_threshold_for_step(req_auto, 0, false);
+    require(step0_thresh > 0.5f, "diff_diffusion step 0 clamps m=0.5 cell to clean_video");
+    const float fake_denoised = 7.f;
+    const float final_blend = fake_denoised * soft_mask[soft_idx] + req_auto.clean_video[soft_idx] * (1.f - soft_mask[soft_idx]);
+    const float exact_target = 0.5f * fake_denoised + 0.5f * canvas_lat[soft_idx];
+    const float bandaid_contaminated = 0.5f * fake_denoised + 0.25f * lifted_lat[soft_idx] + 0.25f * canvas_lat[soft_idx];
+    require(std::abs(final_blend - exact_target) < 1e-5f && std::abs(final_blend - bandaid_contaminated) > 0.5f,
+            "soft mask output blend uses pure canvas with zero m(1-m) lifted contamination");
+
+    const engine::WindowPlan wplan = engine::plan_windows(g.video_t, 0, 0, 0, 0);
+    const engine::WindowPackContext wp = engine::pack_windows(enc, in, pack_cfg, wplan, true);
+    require(wp.base_request.clean_video == canvas_lat && wp.base_request.video == req_auto.video,
+            "pack_windows preserves separate pure clean_video and blended init_latent");
+  }
+
+  {
+    engine::Encoded bad = make_encoded(std::vector<float>(vf, 0.f));
+    bad.canvas.init_latent.pop_back();
+    require(!error_of([&] { (void)engine::pack(bad, in, pack_cfg); }).empty(),
+            "pack rejects canvas init_latent size mismatch");
+    engine::Encoded orphan{};
+    orphan.prompt = bad.prompt;
+    orphan.canvas.init_latent.assign(vf, 1.f);
+    require(!error_of([&] { (void)engine::pack(orphan, in, pack_cfg); }).empty(),
+            "pack rejects orphan canvas init_latent without canvas latent");
+  }
+}
+
 void test_vram_planner_and_c_api_null_guards() {
   model::LatentUpscalerConfig cfg{};
   cfg.in_channels = 24;
@@ -596,6 +770,7 @@ int main() {
   test_validation_guards_and_http_policy();
   test_probe_slab_schedule_and_audio_math();
   test_stage2_geometry_sheet_mp_and_audio_resolve();
+  test_stage2_canvas_lock_binary_and_soft_mask();
   test_vram_planner_and_c_api_null_guards();
   return 0;
 }

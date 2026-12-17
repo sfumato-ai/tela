@@ -276,12 +276,16 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
   if (!e.canvas.empty()) {
     grid("the canvas", e.canvas.t, e.canvas.h, e.canvas.w, e.canvas.latent.size(), g.video_t,
          g.height / latent_pixels, g.width / latent_pixels);
+    if (!e.canvas.init_latent.empty() && e.canvas.init_latent.size() != e.canvas.latent.size())
+      refuse("the canvas init_latent size does not match the canvas latent");
     if (!e.canvas.mask.empty() && e.canvas.mask.size() != e.canvas.latent.size())
       refuse("the canvas mask size does not match the canvas latent");
     if (!e.canvas.audio_latent.empty() &&
         (g.audio_t <= 0 || e.canvas.audio_t != g.audio_t ||
          e.canvas.audio_latent.size() != std::size_t(audio_in) * audio_streams * g.audio_t))
       refuse("the canvas audio latent shape does not match audio_t " + std::to_string(g.audio_t));
+  } else if (!e.canvas.init_latent.empty()) {
+    refuse("the canvas init_latent requires a canvas latent");
   }
   const auto latent_size = [](int steps) { return std::size_t(audio_in) * audio_streams * steps; };
   std::vector<std::pair<int, int>> mask_spans;
@@ -708,7 +712,9 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   r.diff_diffusion = !settings.is_lock_video && !r.mask_video.empty() &&
                      (settings.diff_diffusion == DiffDiffusion::on ||
                       (settings.diff_diffusion == DiffDiffusion::auto_ && inpaint::has_soft_mask(r.mask_video)));
-  r.video = noise_scaling(r.sigmas.front(), r.noise_video, r.clean_video);
+  const std::vector<float>& video_init =
+      (!e.canvas.empty() && !e.canvas.init_latent.empty()) ? e.canvas.init_latent : r.clean_video;
+  r.video = noise_scaling(r.sigmas.front(), r.noise_video, video_init);
   if (audio_floats > 0) r.audio = noise_scaling(r.sigmas.front(), r.noise_audio, r.clean_audio);
 
   r.sampler = settings.sampler;

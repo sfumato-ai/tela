@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/perf.h"
 #include "engine/inpaint.h"
+#include "models/common/fit.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
 #include "models/h3/controlnet.h"
@@ -107,9 +108,15 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
   if (lu.active() && (parsed.pack.is_remake || parsed.pack.has_audio_window()))
     throw engine::ValidationError("latent-upscaler: cannot be combined with --remake or --audio START-END window",
                                   "latent-upscaler");
-  if (lu.active() && (!parsed.canvas.empty() || !parsed.mask.empty() || parsed.pack.is_facefix))
-    throw engine::ValidationError("latent-upscaler: cannot be combined with --canvas, --mask, or --facefix",
-                                  "latent-upscaler");
+  if (lu.active() && parsed.pack.is_facefix)
+    throw engine::ValidationError("latent-upscaler: cannot be combined with --facefix", "latent-upscaler");
+  const bool stage2_mask_lock = lu.mode != model::LatentUpscaleMode::upscale_only && !parsed.canvas.empty() &&
+                                !parsed.mask.empty() && !is_latent_canvas_path(parsed.canvas);
+  if (lu.active() && (!parsed.canvas.empty() || !parsed.mask.empty()) && !stage2_mask_lock)
+    throw engine::ValidationError(
+        "latent-upscaler: --canvas/--mask needs a two-stage mode (:<S1>+<S2> or :denoise=<d>), a media --canvas and "
+        "a --mask",
+        "latent-upscaler");
   if (lu.active() && lu.mode != model::LatentUpscaleMode::upscale_only && !parsed.controlnet.empty())
     throw engine::ValidationError(
         "latent-upscaler: two-stage split/refine mode cannot be combined with --controlnet (use upscale-only :x2)",
@@ -148,6 +155,19 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
           std::format("resume-step={} must be < total steps ({})", parsed.pack.resume_step, known_steps),
           "resume-step");
   }
+}
+
+void apply_stage2_canvas_lock(std::span<const float> lifted, engine::Canvas& canvas) {
+  TELA_CHECK(lifted.size() == canvas.latent.size() && lifted.size() == canvas.mask.size(),
+             std::format("canvas lock: {} lifted, {} canvas, {} mask values", lifted.size(), canvas.latent.size(),
+                         canvas.mask.size()));
+  std::vector<float> blended(lifted.size());
+  for (std::size_t i = 0; i < lifted.size(); ++i) {
+    const float m = std::clamp(canvas.mask[i], 0.f, 1.f);
+    blended[i] =
+        (m <= 0.f) ? canvas.latent[i] : (m >= 1.f) ? lifted[i] : (lifted[i] * m + canvas.latent[i] * (1.f - m));
+  }
+  canvas.init_latent = std::move(blended);
 }
 
 TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head) {
@@ -250,6 +270,30 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
        .guide_clips = opts.guide_clips});
 }
 
+namespace {
+
+void lock_stage2_canvas(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
+                        std::span<const float> lifted, cudaStream_t stream, RenderState& s,
+                        engine::RenderResult& out) {
+  const int frames = s.geometry.frames;
+  const int w2 = s.geometry.width;
+  const int h2 = s.geometry.height;
+  const engine::inpaint::CanvasMedia cm = engine::inpaint::load_canvas(opts.canvas, frames);
+  TELA_CHECK(cm.count >= frames,
+             std::format("latent-upscaler: canvas has {} frames, {} needed for stage 2", cm.count, frames));
+  s.canvas.orig_rgb = vae::fit_cover(cm.frames.data(), frames, cm.width, cm.height, w2, h2);
+  s.canvas.orig_mask = engine::inpaint::load_mask(opts.mask, frames, h2, w2);
+  s.canvas.frames = frames;
+  s.canvas.width = w2;
+  s.canvas.height = h2;
+  s.canvas.encoded.latent.clear();
+  encode_canvas(opts, model, codecs, s.geometry, s.canvas, stream, out);
+  apply_stage2_canvas_lock(lifted, s.canvas.encoded);
+  log("latent_upscaler", std::format("stage2 canvas lock {}x{} frames={} mask=yes", w2, h2, frames));
+}
+
+}
+
 bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                 model::Result& stage1_res, cudaStream_t stream, RenderState& s,
                                 engine::RenderResult& out) {
@@ -328,6 +372,8 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   s.eff_pack.resume_step = 0;
   s.eff_pack.audio_mode = stage2_audio_mode(opts.latent_upscaler.mode, s.eff_pack.audio_mode, !audio_vae.empty());
 
+  const bool stage2_mask_lock =
+      s.canvas.active && !s.canvas.orig_mask.empty() && !opts.canvas.empty() && !is_latent_canvas_path(opts.canvas);
   std::vector<float> preserved_canvas_audio = std::move(s.canvas.audio);
   s.canvas = {};
   s.canvas.audio = std::move(preserved_canvas_audio);
@@ -335,10 +381,12 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   s.canvas.frames = s.geometry.frames;
   s.canvas.width = s.eff.width;
   s.canvas.height = s.eff.height;
-  s.canvas.encoded.latent = std::move(video_up);
-  s.canvas.encoded.t = t;
-  s.canvas.encoded.h = h2;
-  s.canvas.encoded.w = w2;
+  if (!stage2_mask_lock) {
+    s.canvas.encoded.latent = std::move(video_up);
+    s.canvas.encoded.t = t;
+    s.canvas.encoded.h = h2;
+    s.canvas.encoded.w = w2;
+  }
   if (s.eff_pack.audio_mode == engine::AudioMode::locked_latent && !audio_vae.empty()) {
     s.canvas.encoded.audio_latent = std::move(audio_vae);
     s.canvas.encoded.audio_t = s.request.audio_t;
@@ -357,6 +405,11 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
   {
     ScopeGuard fin_enc{[&] { codecs.finish_encode(); }};
+    if (stage2_mask_lock) {
+      lock_stage2_canvas(opts, model, codecs, video_up, stream, s, out);
+      video_up.clear();
+      video_up.shrink_to_fit();
+    }
     if (!drop_kf && !s.keyframes.empty()) {
       const std::size_t kf_need = codecs.encode_scratch_bytes(s.geometry, false, false, false, false, true);
       ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, kf_need, std::size_t(256) << 20,

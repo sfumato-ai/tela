@@ -102,6 +102,7 @@ struct KeyframeInputs {
 };
 struct Canvas {
   std::vector<float> latent;
+  std::vector<float> init_latent;
   std::vector<float> mask;
   std::vector<float> audio_latent;
   int t = 0, h = 0, w = 0;

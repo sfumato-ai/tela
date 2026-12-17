@@ -153,6 +153,7 @@ void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode au
                              model::Request& stage2_req) noexcept;
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common);
 TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head);
+void apply_stage2_canvas_lock(std::span<const float> lifted, engine::Canvas& canvas);
 void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s);
 void pack_request_from_encoded(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                const engine::Encoded& encoded, bool has_guide, bool is_pcrg,
