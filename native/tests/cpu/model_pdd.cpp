@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/safetensors.h"
+#include "engine/inpaint.h"
 #include "models/h3/options.h"
 #include "models/h3/stages.h"
 #include "kernels/linear/calibrate_int4.h"
@@ -75,7 +76,10 @@ int main() {
       const std::vector<float> grid = {1.0f, 0.9675237f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.0f};
       for (int k = 0; k < 6; ++k) {
         const model::PddSpan sp = model::pdd_span(grid, 6, grid[k], grid[k + 1]);
-        require(sp.start == k && sp.stop == k + 1, "standard 6-step span must map 1:1");
+        const model::PddBlend bl = model::plan_pdd_blend(grid, 6, grid[k], grid[k + 1]);
+        require(sp.start == k && sp.stop == k + 1 && bl.start == k && bl.count == 1 &&
+                    std::fabs(bl.weights[0] - 1.f) < 1e-6f,
+                "exact grid interval maps 1:1 to head k");
       }
       const model::PddSpan s0 = model::pdd_span(grid, 6, grid[0], grid[2]);
       const model::PddSpan s1 = model::pdd_span(grid, 6, grid[2], grid[4]);
@@ -83,6 +87,63 @@ int main() {
       require(s0.start == 0 && s0.stop == 2, "multi-step span [0,2)");
       require(s1.start == 2 && s1.stop == 4, "multi-step span [2,4)");
       require(s2.start == 4 && s2.stop == 6, "multi-step span [4,6)");
+
+      const model::PddBlend b02 = model::plan_pdd_blend(grid, 6, grid[0], grid[2]);
+      require(b02.start == 0 && b02.count == 2 &&
+                  std::fabs(b02.weights[0] - (grid[0] - grid[1]) / (grid[0] - grid[2])) < 1e-5f &&
+                  std::fabs(b02.weights[1] - (grid[1] - grid[2]) / (grid[0] - grid[2])) < 1e-5f,
+              "multi-bin grid span uses exact proportional weights");
+
+      const model::PddSpan sp80 = model::pdd_span(grid, 6, 0.80f, 0.75f);
+      const model::PddBlend bl80 = model::plan_pdd_blend(grid, 6, 0.80f, 0.75f);
+      require(sp80.start == 2 && sp80.stop == 3 && bl80.start == 2 && bl80.count == 1 &&
+                  std::fabs(bl80.weights[0] - 1.f) < 1e-6f,
+              "off-grid sub-interval [0.80, 0.75] selects 100% Head 2, not Head 3");
+
+      const model::PddSpan sp95 = model::pdd_span(grid, 6, 0.95f, grid[2]);
+      const model::PddBlend bl95 = model::plan_pdd_blend(grid, 6, 0.95f, grid[2]);
+      require(sp95.start == 1 && sp95.stop == 2 && bl95.start == 1 && bl95.count == 1 &&
+                  std::fabs(bl95.weights[0] - 1.f) < 1e-6f,
+              "off-grid sub-interval [0.95, 0.8875] selects 100% Head 1");
+
+      const model::PddBlend bl90 = model::plan_pdd_blend(grid, 6, 0.90f, grid[2]);
+      require(bl90.start == 1 && bl90.count == 1 && std::fabs(bl90.weights[0] - 1.f) < 1e-6f,
+              "off-grid [0.90, 0.8875] closer to grid[2] still selects 100% Head 1 by overlap");
+
+      const model::PddBlend cross = model::plan_pdd_blend(grid, 6, 0.80f, 0.60f);
+      require(cross.start == 2 && cross.count == 2 && std::fabs(cross.weights[0] - 0.25f) < 1e-5f &&
+                  std::fabs(cross.weights[1] - 0.75f) < 1e-5f,
+              "cross-bin off-grid [0.80, 0.60] blends Head 2 (25%) and Head 3 (75%) by overlap");
+
+      const model::PddBlend wide = model::plan_pdd_blend(grid, 6, 0.95f, 0.50f);
+      require(wide.start == 1 && wide.count == 4 &&
+                  std::fabs(wide.weights[0] - (0.95f - grid[2]) / 0.45f) < 1e-5f &&
+                  std::fabs(wide.weights[1] - (grid[2] - grid[3]) / 0.45f) < 1e-5f &&
+                  std::fabs(wide.weights[2] - (grid[3] - grid[4]) / 0.45f) < 1e-5f &&
+                  std::fabs(wide.weights[3] - (grid[4] - 0.50f) / 0.45f) < 1e-5f,
+              "4-bin off-grid span [0.95, 0.50] assigns exact overlap weights");
+
+      const model::PddBlend deg = model::plan_pdd_blend(grid, 6, 0.80f, 0.80f);
+      const model::PddBlend hi_oob = model::plan_pdd_blend(grid, 6, 1.2f, 1.1f);
+      const model::PddBlend lo_oob = model::plan_pdd_blend(grid, 6, -0.1f, -0.2f);
+      require(deg.start == 2 && deg.count == 1 && hi_oob.start == 0 && hi_oob.count == 1 &&
+                  lo_oob.start == 5 && lo_oob.count == 1,
+              "degenerate and out-of-range intervals fall back to containing/clamped bin");
+
+      struct DenoiseExpect { float denoise; std::vector<int> heads; };
+      for (const DenoiseExpect& tc : std::initializer_list<DenoiseExpect>{
+               {0.75f, {3, 4, 5}},
+               {0.80f, {2, 3, 4, 5}},
+               {0.95f, {1, 2, 3, 4, 5}},
+           }) {
+        const std::vector<float> sigs = engine::inpaint::denoise_sigmas(grid, tc.denoise);
+        require(sigs.size() == tc.heads.size() + 1, "denoise_sigmas step count matches expected PDD heads");
+        for (std::size_t s = 0; s < tc.heads.size(); ++s) {
+          const model::PddBlend bl = model::plan_pdd_blend(grid, 6, sigs[s], sigs[s + 1]);
+          require(bl.start == tc.heads[s] && bl.count == 1 && std::fabs(bl.weights[0] - 1.f) < 1e-6f,
+                  "every H3-Image inpaint step hits its single exact PDD head at 100% weight");
+        }
+      }
     }
 
     {

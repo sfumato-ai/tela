@@ -162,7 +162,7 @@ TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::St
   }
   if (spec.mode == model::LatentUpscaleMode::refine) {
     p.stage1_knots = opts.pack.knots;
-    p.stage2_knots = engine::inpaint::denoise_sigmas(opts.pack.knots, spec.denoise, opts.pack.shift_video);
+    p.stage2_knots = engine::inpaint::denoise_sigmas(opts.pack.knots, spec.denoise);
     p.split_sigma = p.stage2_knots.front();
     return p;
   }

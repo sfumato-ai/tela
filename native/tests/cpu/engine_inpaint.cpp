@@ -411,16 +411,60 @@ void test_mean_reduction_keeps_a_feathered_edge() {
 }
 
 void test_denoise_sigmas() {
-  const std::vector<float> knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
-  const std::vector<float> full = inpaint::denoise_sigmas(knots, 1.f, model::shift_video);
-  check::require(full == knots, "denoise=1.0 preserves knots verbatim");
+  const auto eq_vec = [](const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+      if (std::fabs(a[i] - b[i]) > 1e-6f) return false;
+    return true;
+  };
 
-  const std::vector<float> half = inpaint::denoise_sigmas(knots, 0.5f, model::shift_video);
-  check::require(half.size() >= 4, "denoise=0.5 produces multi-step schedule");
-  check::require(std::abs(half.front() - 0.5f) < 1e-6f && half.back() == 0.f,
-                 "denoise=0.5 starts at 0.5 and ends at 0.0");
-  for (std::size_t i = 1; i < half.size(); ++i)
-    check::require(half[i] < half[i - 1], "denoise sigmas strictly decrease");
+  const std::vector<float> pika = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
+  check::require(inpaint::denoise_sigmas(pika, 1.f) == pika, "denoise=1.0 preserves knots verbatim");
+  check::require(eq_vec(inpaint::denoise_sigmas(pika, 0.8f), {0.8f, 0.571429f, 0.333333f, 0.0f}),
+                 "Pika denoise=0.8 slices directly on Pika knots without shift_video resynthesis");
+  check::require(eq_vec(inpaint::denoise_sigmas(pika, 0.5f), {0.5f, 0.333333f, 0.0f}),
+                 "Pika denoise=0.5 slices remaining knots (<0.5) instead of synthesizing 4 shift_video=12 steps");
+
+  const std::vector<float> pdd6 = {1.0f, 0.9675237f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.0f};
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 0.75f), {0.75f, 0.5327739f, 0.2320089f, 0.0f}),
+                 "H3-Image PDD denoise=0.75 snaps to exact knot 3");
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 0.80f), {0.80f, 0.75f, 0.5327739f, 0.2320089f, 0.0f}),
+                 "H3-Image PDD denoise=0.80 prepends 0.80 and preserves remaining PDD knots");
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 0.95f), {0.95f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.0f}),
+                 "H3-Image PDD denoise=0.95 prepends 0.95 and preserves remaining PDD knots");
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 0.20f), {0.20f, 0.0f}),
+                 "H3-Image PDD denoise=0.20 produces single step to 0.0");
+
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 0.75005f), {0.75f, 0.5327739f, 0.2320089f, 0.0f}),
+                 "denoise within +1e-4 of knot snaps to knot without micro-step");
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 0.74995f), {0.75f, 0.5327739f, 0.2320089f, 0.0f}),
+                 "denoise within -1e-4 of knot snaps to knot without micro-step");
+  check::require(inpaint::denoise_sigmas(pdd6, 0.99995f) == pdd6,
+                 "denoise within 1e-4 of top knot snaps to full schedule");
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 5e-5f), {5e-5f, 0.0f}),
+                 "tiny denoise near 0.0 never snaps to terminal 0.0");
+
+  const std::vector<float> shifted = model::shifted_schedule(20, 5.0f);
+  const std::vector<float> sliced = inpaint::denoise_sigmas(shifted, 0.6f);
+  check::require(sliced.size() >= 2 && std::fabs(sliced.front() - 0.6f) <= 1e-4f && sliced.back() == 0.f,
+                 "standard shifted schedule slices cleanly at denoise=0.6");
+  for (std::size_t i = 1; i < sliced.size(); ++i)
+    check::require(sliced[i] < sliced[i - 1], "sliced shifted schedule strictly decreases");
+  std::vector<float> tail_expected;
+  for (float s : shifted)
+    if (s < sliced.front() - 1e-4f) tail_expected.push_back(s);
+  check::require(std::vector<float>(sliced.begin() + 1, sliced.end()) == tail_expected,
+                 "sliced shifted schedule preserves every remaining shifted knot verbatim");
+
+  check::require(!check::error_of([] { (void)inpaint::denoise_sigmas(std::vector<float>{1.f}, 0.5f); }).empty(),
+                 "base_knots with <2 sigmas throws");
+  check::require(!check::error_of([&] { (void)inpaint::denoise_sigmas(pdd6, 0.f); }).empty(),
+                 "denoise=0 throws");
+  check::require(!check::error_of([&] { (void)inpaint::denoise_sigmas(pdd6, 1.1f); }).empty(),
+                 "denoise>1 throws");
+  check::require(
+      !check::error_of([&] { (void)inpaint::denoise_sigmas(pdd6, std::numeric_limits<float>::quiet_NaN()); }).empty(),
+      "NaN denoise throws");
 }
 
 void test_facefix_crop_and_compositing() {

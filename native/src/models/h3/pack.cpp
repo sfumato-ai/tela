@@ -702,7 +702,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
     r.sigmas.assign(settings.knots.begin() + settings.resume_step, settings.knots.end());
   } else {
     r.sigmas = (settings.denoise < 1.f - 1e-6f)
-                   ? inpaint::denoise_sigmas(settings.knots, settings.denoise, settings.shift_video)
+                   ? inpaint::denoise_sigmas(settings.knots, settings.denoise)
                    : settings.knots;
   }
   r.diff_diffusion = !settings.is_lock_video && !r.mask_video.empty() &&

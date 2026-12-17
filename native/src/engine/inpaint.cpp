@@ -3,7 +3,6 @@
 #include "core/parse.h"
 #include "engine/media.h"
 #include "models/common/fit.h"
-#include "models/common/sampler.h"
 
 #include <algorithm>
 #include <array>
@@ -305,22 +304,31 @@ std::vector<float> reduce_mask_to_latent(std::span<const float> pixel_mask, int 
   return out;
 }
 
-std::vector<float> denoise_sigmas(std::span<const float> base_knots, float denoise, float shift_video) {
+std::vector<float> denoise_sigmas(std::span<const float> base_knots, float denoise) {
   if (base_knots.size() < 2) throw std::invalid_argument("inpaint: base knots need at least 2 sigmas");
   if (!(denoise > 0.f && denoise <= 1.f)) throw std::invalid_argument("inpaint: denoise must be in (0, 1]");
   if (denoise >= 1.f - 1e-6f) return {base_knots.begin(), base_knots.end()};
 
-  const int base_steps = int(base_knots.size()) - 1;
-  const int steps = std::max(std::min(base_steps, 4), int(std::ceil(double(base_steps) * double(denoise) - 1e-6)));
-  const float shift = shift_video > 0.f ? shift_video : 1.f;
-  const float t_start = model::shift_sigma(denoise, shift, 1.f);
-  std::vector<float> out(std::size_t(steps) + 1, 0.f);
-  out[0] = denoise;
-  for (int i = 1; i < steps; ++i) {
-    const float t = float(double(t_start) * double(steps - i) / double(steps));
-    out[std::size_t(i)] = model::shift_sigma(t, 1.f, shift);
+  constexpr float k_snap_eps = 1e-4f;
+  const std::size_t last = base_knots.size() - 1;
+  std::size_t nearest = 0;
+  float best_dist = std::fabs(base_knots[0] - denoise);
+  for (std::size_t i = 1; i < last; ++i) {
+    const float d = std::fabs(base_knots[i] - denoise);
+    if (d < best_dist) {
+      best_dist = d;
+      nearest = i;
+    }
   }
-  out[std::size_t(steps)] = 0.f;
+  if (best_dist <= k_snap_eps) return {base_knots.begin() + std::ptrdiff_t(nearest), base_knots.end()};
+
+  std::vector<float> out;
+  out.reserve(base_knots.size());
+  out.push_back(denoise);
+  for (float s : base_knots) {
+    if (s < denoise) out.push_back(s);
+  }
+  if (out.size() < 2) out.push_back(0.f);
   return out;
 }
 
