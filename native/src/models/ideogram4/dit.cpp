@@ -128,11 +128,10 @@ void build_mrope_tables(const ArchConfig& arch, int l_text, int l_ref,
 
 Ideogram4Dit::~Ideogram4Dit() noexcept { release_vram(); }
 
-bool Ideogram4Dit::free_vram(cudaStream_t stream) {
-  gpu::DeviceGuard dg(device_);
+void Ideogram4Dit::release_scratch() noexcept {
+  gpu::NothrowDeviceGuard dg(device_);
   clear_graph_cache();
   scratch_.release();
-  ring_arena_.release();
   cond_arena_.release();
   step_arena_.release();
   cond_h_dev_ = nullptr;
@@ -141,12 +140,16 @@ bool Ideogram4Dit::free_vram(cudaStream_t stream) {
   cond_l_text_ = cond_l_ref_ = cond_l_img_ = 0;
   adaln_all_dev_ = final_silu_all_dev_ = adaln_slot_dev_ = final_silu_slot_dev_ = nullptr;
   prepared_steps_ = 0;
+}
+
+bool Ideogram4Dit::free_vram(cudaStream_t stream) {
+  gpu::DeviceGuard dg(device_);
+  release_scratch();
+  ring_arena_.release();
   bool parked = false;
   if (loaded_ && !parked_) {
-    if (!heap_.is_parked()) {
-      heap_.park(stream, HostPin::unpinned);
-      parked = true;
-    }
+    parked = (heap_.mapped() > 0);
+    if (heap_.used() > 0) heap_.park(stream, HostPin::unpinned);
     parked_ = true;
   }
   return parked;
@@ -154,11 +157,8 @@ bool Ideogram4Dit::free_vram(cudaStream_t stream) {
 
 void Ideogram4Dit::release_vram() noexcept {
   gpu::NothrowDeviceGuard dg(device_);
-  clear_graph_cache();
-  scratch_.release();
+  release_scratch();
   ring_arena_.release();
-  cond_arena_.release();
-  step_arena_.release();
   fixed_arena_.release();
   branch_arena_.release();
   branch_tables_.clear();
@@ -166,40 +166,17 @@ void Ideogram4Dit::release_vram() noexcept {
   blocks_.clear();
   ring_pieces_ = {};
   fixed_ = {};
-  cond_h_dev_ = nullptr;
-  rope_cos_dev_ = nullptr;
-  rope_sin_dev_ = nullptr;
-  cond_l_text_ = cond_l_ref_ = cond_l_img_ = 0;
-  adaln_all_dev_ = final_silu_all_dev_ = adaln_slot_dev_ = final_silu_slot_dev_ = nullptr;
-  prepared_steps_ = 0;
   resident_blocks_ = 0;
   ring_slots_ = 0;
+  vram_budget_bytes_ = 0;
   loaded_ = false;
   parked_ = false;
 }
 
 void Ideogram4Dit::ensure_restored(cudaStream_t stream) {
   TELA_CHECK(loaded_, "ideogram4 dit: weights are not loaded");
-  if (!parked_ && !heap_.is_parked()) return;
-  clear_graph_cache();
-  const bool all_res = (resident_blocks_ >= arch_.num_layers);
-  const std::size_t keep_bytes =
-      all_res ? heap_.used() : blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset;
-  heap_.set_resident(keep_bytes, stream, all_res ? HostPin::unpinned : HostPin::tail);
-  if (!all_res && resident_blocks_ == 0) heap_.pin_host_tail(0);
-  for (int i = 0; i < resident_blocks_; ++i) {
-    BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
-    if (!blk.f16_ranges.empty()) {
-      quant::cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
-      blk.f16_ranges.clear();
-    }
-  }
-  if (!all_res) {
-    quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
-    ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
-  }
-  parked_ = false;
-  refresh_weights_hash();
+  if (!parked_) return;
+  rebudget(vram_budget_bytes_, stream, 0, 0);
 }
 
 void Ideogram4Dit::prepare_conditioning(const CondSpec& spec, cudaStream_t stream) {

@@ -51,6 +51,7 @@ Verify from first principles (code, roofline, memory math, real benchmarks):
 ### Gate 2 — Code, Correctness & `docs/CODING_STYLE.md` Audit
 Audit every changed file against **`docs/CODING_STYLE.md`** (§1–8) and `docs/PERF_ENGINEERING.md`:
 - **Structural Code Judo (`§1–2`):** Flag cascading `if/else` or flag matrices, unjustified `> 1,000`-line sprawl, hidden `this` state smuggling, non-atomic partial updates, thin wrappers, and layer-boundary leaks.
+- **Model Family Unified Memory Contract (`§2`):** Any model port or pipeline edit violating the 4-rule Unified Memory & Multi-Request Contract (leaked phase scratch, ad-hoc per-stage eviction or `2 GiB` slack copies, un-rebudgeted DiT restore, or missing tight-budget 2-request serve test) is automatically capped `< 9.0` (`REQUEST CHANGES` / redesign).
 - **Deduplication, Hygiene & Safety (`§1`, `§4–8`):** Flag copy-pasted CUDA/host helpers, zero-caller code, host test oracles in `native/src/`, prose/stale comments, stuttering names, unchecked CUDA calls, spill/race risks, `perf_lint` violations, and cross-arch (`86;89;120`, plus `75` when editing `sm_75`-capable kernels — `sm_75` is supported for self-builds per `README.md`; release fatbins stay `86;89;120`) or Windows MSVC breakage.
 
 ### Gate 3 — Ruthless Score (`0.0–10.0`) & 4-Outcome Escalation Matrix

@@ -80,6 +80,14 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
   - Route every stage's VRAM budget and residency selection through model-agnostic `models/common/vram.{h,cpp}` (`vram::usable_bytes()`, `vram::fit_resident()`, `vram::pick()`).
   - Every shape/topology/precision knob (`device`, `rows`, `qkv_chunk`, `head_groups`, `swiglu_chunk`, precision) MUST be a member of both `WarmShapeKey` and `GraphKey`; live binding addresses (`buffer pointers`, `stream`, `weights_hash`) MUST be members of `GraphKey`, and any residency/shape transition must clear `graph_cache`.
 
+### Porting a New Model Family — Unified Memory & Multi-Request Contract
+
+Every model family pipeline in `models/<family>/` must obey four non-negotiable residency invariants:
+1. **Zero persistent phase scratch across requests:** Share the pipeline `Arena` or release transient activation/conditioning scratch at stage exit via `ScopeGuard` so idle VRAM holds only retained weights.
+2. **One unified phase-transition eviction seam:** Route every stage handoff through one budget-checked helper that evicts all competing stages against the full incoming footprint (`resident_heap + ring_arena + workspace`, including `resident_blocks == 0`) with zero duplicated magic slack constants.
+3. **Mandatory `rebudget()` on DiT restore/unpark:** Never blindly remap stale `resident_blocks_` on restore; re-evaluate `vram::usable_bytes()` + `vram::pick_ring_plan()` against live VRAM and peer residency.
+4. **Mandatory tight-budget multi-request serve test:** Ship an L0 regression test running 2+ consecutive `Pipeline::render()` requests under a tight `--vram-budget` simulating a 12 GB GPU across resident, parked, and `resident_blocks == 0` streamed paths.
+
 ---
 
 ## 3. Structs, Headers & Control Flow

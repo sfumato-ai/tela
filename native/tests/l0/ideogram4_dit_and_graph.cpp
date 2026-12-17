@@ -5,11 +5,14 @@
 #include "core/cuda_raii.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
+#include "engine/options.h"
 #include "engine/pipeline.h"
+#include "gpu/profile.h"
 #include "models/ideogram4/config.h"
 #include "models/ideogram4/dit.h"
 #include "models/ideogram4/options.h"
 #include "models/ideogram4/pipeline.h"
+#include "models/ideogram4/vae.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -20,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <random>
@@ -238,11 +242,17 @@ void test_dit_graph_streaming_and_lora() {
     require(cosine_bf16(eager_s1, stream_s1) > 0.99999, "streaming matches resident");
 
     perf::state().reset();
+    require(dit.scratch_bytes() > 0, "active DiT holds scratch before release_scratch");
+    dit.release_scratch();
+    require(dit.scratch_bytes() == 0 && !dit.is_parked() && dit.resident_blocks() == 1,
+            "release_scratch drops transient scratch without parking weights");
     require(dit.free_vram(st.get()), "free_vram parks DiT heap once");
+    require(dit.is_parked() && dit.restore_vram_bytes() > 0, "parked DiT reports pending restore bytes");
     require(!dit.free_vram(st.get()), "second free_vram is a no-op");
     require(perf::state().snapshot().heap_parks == 0, "standalone free_vram does not mutate heap_parks");
     require(dit.host_shadow_bytes() > 0, "free_vram retains host shadow for warm restore");
     dit.prepare_conditioning(cond, st.get());
+    require(!dit.is_parked() && dit.restore_vram_bytes() == 0, "conditioning restores parked DiT");
     dit.prepare_timesteps(ts, st.get());
     dit.evaluate_step(1, reinterpret_cast<const float*>(d_z.at(0)), reinterpret_cast<__nv_bfloat16*>(d_v.at(0)),
                       plan::CudaGraph::off, st.get());
@@ -457,16 +467,301 @@ void test_dit_graph_streaming_and_lora() {
 
     Ideogram4Dit d_unmapped;
     d_unmapped.load(i8_owner, *i8_arch, linear::Format::int8, {}, std::size_t(1) << 20, dir, st.get());
-    require(d_unmapped.resident_blocks() == 0, "INT8-ConvRot tiny budget loads 0 resident blocks");
+    require(d_unmapped.resident_blocks() == 0 && !d_unmapped.is_parked(),
+            "INT8-ConvRot tiny budget loads 0 resident blocks without falsely reporting parked");
+    require(d_unmapped.ring_slots() >= 1 && d_unmapped.vram_mapped_bytes() > d_unmapped.fixed_weight_bytes(),
+            "0-resident streaming maps ring_arena");
     const auto out_unmapped = eval_one(d_unmapped);
     require(std::memcmp(out_res.data(), out_unmapped.data(), out_res.size() * sizeof(__nv_bfloat16)) == 0,
             "INT8-ConvRot resident(4/4) vs unmapped streaming(0/4) bit-identical");
+
+    require(!d_unmapped.free_vram(st.get()), "0-resident free_vram performs 0 heap parks");
+    require(d_unmapped.is_parked(), "0-resident free_vram marks DiT parked");
+    require(d_unmapped.vram_mapped_bytes() == d_unmapped.fixed_weight_bytes(),
+            "0-resident free_vram releases ring_arena and scratch");
+    require(d_unmapped.restore_vram_bytes() > 0,
+            "parked 0-resident DiT reports nonzero restore_vram_bytes (ring + workspace)");
+    const auto out_unmapped_restored = eval_one(d_unmapped);
+    require(!d_unmapped.is_parked() && d_unmapped.resident_blocks() == 0,
+            "0-resident restore rebudgets cleanly under saved tight budget");
+    require(std::memcmp(out_res.data(), out_unmapped_restored.data(), out_res.size() * sizeof(__nv_bfloat16)) == 0,
+            "0-resident park + restore bit-identical");
+
+    d_res.set_resident(4, st.get());
+    require(d_res.free_vram(st.get()), "4/4 DiT parks cleanly");
+    d_res.set_vram_budget(std::size_t(1) << 20);
+    const auto out_rebudget_on_restore = eval_one(d_res);
+    require(!d_res.is_parked() && d_res.resident_blocks() == 0,
+            "ensure_restored rebudgets instead of blindly remapping stale resident_blocks");
+    require(std::memcmp(out_res.data(), out_rebudget_on_restore.data(), out_res.size() * sizeof(__nv_bfloat16)) == 0,
+            "rebudget-on-restore bit-identical");
   }
+}
+
+void build_synthetic_pipeline_assets(const fs::path& dit_p, const fs::path& te_p, const fs::path& vae_p) {
+  constexpr int k_te_vocab = 151936;
+  constexpr int k_te_hidden = 256;
+  constexpr int k_te_layers = 36;
+  constexpr int k_te_q = 256;
+  constexpr int k_te_kv = 256;
+  constexpr int k_te_ffn = 256;
+  constexpr int k_llm_dim = k_te_hidden * static_cast<int>(k_qwen3vl_tap_layers.size());
+
+  {
+    std::mt19937 rng(101);
+    std::uniform_real_distribution<float> dist(-0.04f, 0.04f);
+    std::deque<std::vector<std::byte>> bufs;
+    std::vector<std::pair<std::string, TensorView>> entries;
+    auto push_bf16 = [&](std::string name, std::vector<std::int64_t> sh, float constant = 999.0f) {
+      std::size_t n = 1;
+      for (std::int64_t d : sh) n *= static_cast<std::size_t>(d);
+      auto& b = bufs.emplace_back(n * sizeof(__nv_bfloat16));
+      auto* p = reinterpret_cast<__nv_bfloat16*>(b.data());
+      if (constant != 999.0f) {
+        const __nv_bfloat16 v = __float2bfloat16_rn(constant);
+        std::fill(p, p + n, v);
+      } else {
+        for (std::size_t i = 0; i < n; ++i) p[i] = __float2bfloat16_rn(dist(rng));
+      }
+      entries.emplace_back(std::move(name), TensorView{Dtype::bf16, std::move(sh), b.data(), b.size()});
+    };
+    push_bf16("model.embed_tokens.weight", {k_te_vocab, k_te_hidden}, 0.02f);
+    for (int l = 0; l < k_te_layers; ++l) {
+      const std::string p = "model.layers." + std::to_string(l) + ".";
+      push_bf16(p + "input_layernorm.weight", {k_te_hidden}, 1.0f);
+      push_bf16(p + "post_attention_layernorm.weight", {k_te_hidden}, 1.0f);
+      push_bf16(p + "self_attn.q_norm.weight", {128}, 1.0f);
+      push_bf16(p + "self_attn.k_norm.weight", {128}, 1.0f);
+      push_bf16(p + "self_attn.q_proj.weight", {k_te_q, k_te_hidden});
+      push_bf16(p + "self_attn.k_proj.weight", {k_te_kv, k_te_hidden});
+      push_bf16(p + "self_attn.v_proj.weight", {k_te_kv, k_te_hidden});
+      push_bf16(p + "self_attn.o_proj.weight", {k_te_hidden, k_te_q});
+      push_bf16(p + "mlp.gate_proj.weight", {k_te_ffn, k_te_hidden});
+      push_bf16(p + "mlp.up_proj.weight", {k_te_ffn, k_te_hidden});
+      push_bf16(p + "mlp.down_proj.weight", {k_te_hidden, k_te_ffn});
+    }
+    write_safetensors(te_p, entries);
+  }
+
+  {
+    constexpr int D = 512, H_DIM = 256, MLP = 512, ADALN = 256, LAYERS = 4;
+    std::mt19937 rng(202);
+    std::uniform_real_distribution<float> fdist(-0.04f, 0.04f);
+    std::uniform_int_distribution<int> idist(-120, 120);
+    std::uniform_real_distribution<float> sdist(0.001f, 0.004f);
+    std::deque<std::vector<std::byte>> store;
+    std::vector<std::pair<std::string, TensorView>> entries;
+    auto add_bf16 = [&](std::string name, std::vector<std::int64_t> shape, float val = 999.0f) {
+      std::size_t n = 1;
+      for (std::int64_t dim : shape) n *= static_cast<std::size_t>(dim);
+      auto& buf = store.emplace_back(n * sizeof(__nv_bfloat16));
+      auto* p = reinterpret_cast<__nv_bfloat16*>(buf.data());
+      for (std::size_t i = 0; i < n; ++i) p[i] = __float2bfloat16_rn(val != 999.0f ? val : fdist(rng));
+      entries.emplace_back(std::move(name), TensorView{Dtype::bf16, std::move(shape), buf.data(), buf.size()});
+    };
+    auto add_lin_bf16 = [&](const std::string& stem, int r, int c) {
+      add_bf16(stem + ".weight", {r, c});
+      add_bf16(stem + ".bias", {r}, 0.0f);
+    };
+    const std::string cq = R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})";
+    auto add_lin_i8 = [&](const std::string& stem, int r, int c) {
+      auto& wb = store.emplace_back(static_cast<std::size_t>(r) * c);
+      auto* wp = reinterpret_cast<std::int8_t*>(wb.data());
+      for (std::size_t i = 0; i < wb.size(); ++i) wp[i] = static_cast<std::int8_t>(idist(rng));
+      entries.emplace_back(stem + ".weight", TensorView{Dtype::i8, {r, c}, wb.data(), wb.size()});
+
+      auto& sb = store.emplace_back(static_cast<std::size_t>(r) * sizeof(float));
+      auto* sp = reinterpret_cast<float*>(sb.data());
+      for (int i = 0; i < r; ++i) sp[i] = sdist(rng);
+      entries.emplace_back(stem + ".weight_scale", TensorView{Dtype::f32, {r}, sb.data(), sb.size()});
+
+      auto& cb = store.emplace_back(cq.size());
+      std::memcpy(cb.data(), cq.data(), cq.size());
+      entries.emplace_back(stem + ".comfy_quant",
+                           TensorView{Dtype::u8, {static_cast<std::int64_t>(cq.size())}, cb.data(), cb.size()});
+    };
+
+    add_bf16("embed_image_indicator.weight", {2, D});
+    add_bf16("reference_latent_indicator.weight", {2, D});
+    add_bf16("llm_cond_norm.weight", {k_llm_dim}, 1.0f);
+    add_lin_bf16("input_proj", D, 128);
+    add_lin_bf16("ref_latent_proj", D, 512);
+    add_lin_bf16("llm_cond_proj", D, k_llm_dim);
+    add_lin_bf16("t_embedding.mlp_in", D, D);
+    add_lin_bf16("t_embedding.mlp_out", D, D);
+    add_lin_bf16("adaln_proj", ADALN, D);
+    add_lin_bf16("final_layer.adaln_modulation", D, ADALN);
+    add_lin_bf16("final_layer.linear", 128, D);
+    for (int i = 0; i < LAYERS; ++i) {
+      const std::string bp = "layers." + std::to_string(i) + ".";
+      add_bf16(bp + "attention_norm1.weight", {D}, 1.0f);
+      add_bf16(bp + "attention_norm2.weight", {D}, 1.0f);
+      add_bf16(bp + "ffn_norm1.weight", {D}, 1.0f);
+      add_bf16(bp + "ffn_norm2.weight", {D}, 1.0f);
+      add_bf16(bp + "attention.norm_q.weight", {H_DIM}, 1.0f);
+      add_bf16(bp + "attention.norm_k.weight", {H_DIM}, 1.0f);
+      add_lin_i8(bp + "adaln_modulation", 4 * D, ADALN);
+      add_bf16(bp + "adaln_modulation.bias", {4 * D}, 0.0f);
+      add_lin_i8(bp + "attention.qkv", 3 * D, D);
+      add_lin_i8(bp + "attention.o", D, D);
+      add_lin_i8(bp + "feed_forward.w1", MLP, D);
+      add_lin_i8(bp + "feed_forward.w2", D, MLP);
+      add_lin_i8(bp + "feed_forward.w3", MLP, D);
+    }
+    write_safetensors(dit_p, entries);
+  }
+
+  {
+    constexpr int ch = 32;
+    constexpr int mult[4] = {1, 2, 2, 2};
+    constexpr int zc = 32;
+    std::mt19937 rng(303);
+    std::uniform_real_distribution<float> dist(-0.02f, 0.02f);
+    std::deque<std::vector<float>> storage;
+    std::vector<std::pair<std::string, TensorView>> entries;
+    auto add = [&](std::string name, std::vector<std::int64_t> shape, float val = 999.0f) {
+      std::size_t n = 1;
+      for (std::int64_t d : shape) n *= static_cast<std::size_t>(d);
+      auto& buf = storage.emplace_back(n);
+      for (float& x : buf) x = (val != 999.0f) ? val : dist(rng);
+      entries.emplace_back(std::move(name),
+                           TensorView{Dtype::f32, std::move(shape), reinterpret_cast<const std::byte*>(buf.data()),
+                                      buf.size() * sizeof(float)});
+    };
+    auto add_norm = [&](const std::string& pfx, int c) {
+      add(pfx + ".weight", {c}, 1.0f);
+      add(pfx + ".bias", {c}, 0.0f);
+    };
+    auto add_conv = [&](const std::string& pfx, int co, int ci, int k) {
+      add(pfx + ".weight", {co, ci, k, k});
+      add(pfx + ".bias", {co}, 0.0f);
+    };
+    auto add_res = [&](const std::string& pfx, int ci, int co) {
+      add_norm(pfx + ".norm1", ci);
+      add_conv(pfx + ".conv1", co, ci, 3);
+      add_norm(pfx + ".norm2", co);
+      add_conv(pfx + ".conv2", co, co, 3);
+      if (ci != co) add_conv(pfx + ".nin_shortcut", co, ci, 1);
+    };
+    auto add_attn = [&](const std::string& pfx, int c) {
+      add_norm(pfx + ".norm", c);
+      add_conv(pfx + ".q", c, c, 1);
+      add_conv(pfx + ".k", c, c, 1);
+      add_conv(pfx + ".v", c, c, 1);
+      add_conv(pfx + ".proj_out", c, c, 1);
+    };
+
+    add("bn.running_mean", {128}, 0.0f);
+    add("bn.running_var", {128}, 1.0f);
+    add_conv("encoder.conv_in", ch, 3, 3);
+    int bi = ch;
+    for (int lv = 0; lv < 4; ++lv) {
+      const int bo = ch * mult[lv];
+      const std::string lp = "encoder.down." + std::to_string(lv);
+      for (int b = 0; b < 2; ++b) {
+        add_res(lp + ".block." + std::to_string(b), bi, bo);
+        bi = bo;
+      }
+      if (lv < 3) add_conv(lp + ".downsample.conv", bi, bi, 3);
+    }
+    add_res("encoder.mid.block_1", bi, bi);
+    add_attn("encoder.mid.attn_1", bi);
+    add_res("encoder.mid.block_2", bi, bi);
+    add_norm("encoder.norm_out", bi);
+    add_conv("encoder.conv_out", 2 * zc, bi, 3);
+    add_conv("encoder.quant_conv", 2 * zc, 2 * zc, 1);
+
+    add_conv("decoder.post_quant_conv", zc, zc, 1);
+    add_conv("decoder.conv_in", bi, zc, 3);
+    add_res("decoder.mid.block_1", bi, bi);
+    add_attn("decoder.mid.attn_1", bi);
+    add_res("decoder.mid.block_2", bi, bi);
+    int dec_bi = bi;
+    for (int lv = 3; lv >= 0; --lv) {
+      const int bo = ch * mult[lv];
+      const std::string lp = "decoder.up." + std::to_string(lv);
+      for (int b = 0; b < 3; ++b) {
+        add_res(lp + ".block." + std::to_string(b), dec_bi, bo);
+        dec_bi = bo;
+      }
+      if (lv > 0) add_conv(lp + ".upsample.conv", dec_bi, dec_bi, 3);
+    }
+    add_norm("decoder.norm_out", dec_bi);
+    add_conv("decoder.conv_out", 3, dec_bi, 3);
+    write_safetensors(vae_p, entries);
+  }
+}
+
+void test_pipeline_serve_multi_request_tight_budget() {
+  const fs::path dir = fs::temp_directory_path() /
+                       ("tela_test_ideogram4_serve_" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::create_directories(dir);
+  ScopeGuard cleanup([&] {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  });
+
+  const fs::path dit_p = dir / "serve_dit.safetensors";
+  const fs::path te_p = dir / "serve_te.safetensors";
+  const fs::path vae_p = dir / "serve_vae.safetensors";
+  build_synthetic_pipeline_assets(dit_p, te_p, vae_p);
+
+  const gpu::Profile profile = gpu::pick(gpu::read(0), {});
+  gpu::Stream st = gpu::Stream::create();
+
+  engine::Options base{};
+  base.device = 0;
+  base.checkpoint = dit_p;
+  base.text_encoder = te_p;
+  base.tokenizer = check::repo("native/assets/qwen2-tokenizer");
+  base.extra.push_back("vae=" + vae_p.string());
+  base.steps = 2;
+  base.is_oneshot = false;
+  base.vram_budget_bytes = std::size_t(1100) << 20;
+
+  tela_inputs in{};
+  in.prompt = "a cat in snow";
+  in.width = 256;
+  in.height = 256;
+  in.seed = 42;
+
+  std::unique_ptr<engine::Pipeline> pipe = family().create();
+  pipe->configure(base, profile, st.get(), nullptr, nullptr);
+
+  const engine::RenderResult r1 = pipe->render(in, st.get(), nullptr, nullptr);
+  require(r1.width == 256 && r1.height == 256 && r1.frames.size() == 256u * 256u * 3u,
+          "serve req 1 produces valid 256x256 RGB");
+  const std::size_t vram_after_r1 = pipe->vram_mapped_bytes();
+  const std::uint64_t parks_after_r1 = pipe->residency_status().heap_parks;
+  require(parks_after_r1 >= 1, "tight-budget req 1 exercises DiT park before VAE decode");
+
+  const engine::RenderResult r2 = pipe->render(in, st.get(), nullptr, nullptr);
+  require(r2.frames == r1.frames, "serve req 2 succeeds after park/restore with identical RGB");
+  require(pipe->vram_mapped_bytes() <= vram_after_r1 + (std::size_t(4) << 20),
+          "serve req 2 does not leak or grow idle VRAM");
+
+  const engine::RenderResult r3 = pipe->render(in, st.get(), nullptr, nullptr);
+  require(r3.frames == r1.frames, "serve req 3 succeeds with identical RGB");
+  require(pipe->vram_mapped_bytes() <= vram_after_r1 + (std::size_t(4) << 20),
+          "serve req 3 maintains bounded idle VRAM");
+
+  base.vram_budget_bytes = std::size_t(580) << 20;
+  pipe->configure(base, profile, st.get(), nullptr, nullptr);
+  const engine::RenderResult s1 = pipe->render(in, st.get(), nullptr, nullptr);
+  require(s1.frames == r1.frames, "ultra-tight 0-resident serve req 1 matches resident RGB");
+  pipe->free_vram(st.get());
+  const engine::RenderResult s2 = pipe->render(in, st.get(), nullptr, nullptr);
+  require(s2.frames == r1.frames, "ultra-tight 0-resident serve req 2 after free_vram matches resident RGB");
+
+  pipe->release_vram(st.get());
+  require(pipe->vram_mapped_bytes() == 0, "pipeline release_vram drops mapped VRAM to 0");
 }
 
 }
 
 int main() {
   test_dit_graph_streaming_and_lora();
+  test_pipeline_serve_multi_request_tight_budget();
   return 0;
 }

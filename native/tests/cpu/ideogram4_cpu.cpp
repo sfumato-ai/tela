@@ -5,11 +5,14 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "models/common/quantize.h"
+#include "models/common/vram.h"
 #include "models/ideogram4/config.h"
+#include "models/ideogram4/dit.h"
 #include "models/ideogram4/lora_policy.h"
 #include "models/ideogram4/options.h"
 #include "models/ideogram4/pipeline.h"
 #include "models/ideogram4/snapback.h"
+#include "models/ideogram4/vae.h"
 #include "models/qwen3vl/qwen3vl.h"
 
 #include <array>
@@ -415,6 +418,66 @@ void test_convrot_and_embed_dequant() {
   require(cos_sim > 0.999, "convrot embed_tokens dequant round-trip cosine > 0.999");
 }
 
+void test_vram_accounting_and_estimates() {
+  constexpr std::size_t MiB = std::size_t(1) << 20;
+  constexpr std::size_t GiB = std::size_t(1) << 30;
+
+  ArchConfig full{};
+  full.num_layers = 34;
+  full.emb_dim = 3840;
+  full.num_heads = 15;
+  full.head_dim = 256;
+  full.intermediate_size = 10240;
+  full.adaln_dim = 768;
+  full.in_channels = 128;
+  full.out_channels = 128;
+  full.ref_in_channels = 512;
+  full.llm_features_dim = 53248;
+  full.has_ref_cond = true;
+
+  const std::size_t est_i8 = Ideogram4Dit::estimate_vram_bytes(full, linear::Format::int8);
+  const std::size_t est_bf16 = Ideogram4Dit::estimate_vram_bytes(full, linear::Format::bf16);
+  const std::size_t est_i8_2k = Ideogram4Dit::estimate_vram_bytes(full, linear::Format::int8, 16896);
+  require(est_i8 >= 6 * GiB && est_i8 <= 11 * GiB, "Ideogram4 INT8 VRAM estimate matches production scale");
+  require(est_bf16 > est_i8 && est_bf16 >= 12 * GiB && est_bf16 <= 20 * GiB,
+          "Ideogram4 BF16 VRAM estimate exceeds INT8 and stays realistic");
+  require(est_i8_2k > est_i8, "Ideogram4 VRAM estimate scales up for >1024px token counts");
+
+  const std::size_t enc_512 = flux2_vae::AutoEncoder::encode_working_bytes(512, 512);
+  const std::size_t enc_1024 = flux2_vae::AutoEncoder::encode_working_bytes(1024, 1024);
+  const std::size_t dec_1024 = flux2_vae::AutoEncoder::decode_working_bytes(1024, 1024);
+  const std::size_t dec_2048 = flux2_vae::AutoEncoder::decode_working_bytes(2048, 2048);
+  const std::size_t dec_4096 = flux2_vae::AutoEncoder::decode_working_bytes(4096, 4096);
+  require(enc_1024 > enc_512, "VAE encode working bytes grows with resolution");
+  require(dec_2048 > dec_1024, "VAE decode working bytes grows up to 2048px");
+  require(dec_4096 == dec_1024, "VAE decode >2048px clamps working bytes to 1024px tile footprint");
+
+  const std::size_t te_vram = 3910 * MiB;
+  const std::size_t vae_vram = 100 * MiB;
+  const std::size_t dit_fixed = 250 * MiB;
+  const std::size_t total_mapped = te_vram + vae_vram + dit_fixed;
+  const std::size_t dit_peer = te_vram + vae_vram;
+  const std::size_t dit_need = 9 * GiB;
+
+  const std::size_t sim12_with_te =
+      vram::usable_from_free(22 * GiB - total_mapped, 22 * GiB - total_mapped, true, total_mapped, 12 * GiB, dit_peer);
+  require(sim12_with_te < dit_need, "12 GB cap must see resident text_enc and force eviction before DiT");
+
+  const std::size_t sim12_after_te =
+      vram::usable_from_free(22 * GiB - (vae_vram + dit_fixed), 22 * GiB - (vae_vram + dit_fixed), true,
+                             vae_vram + dit_fixed, 12 * GiB, vae_vram);
+  require(sim12_after_te >= dit_need, "12 GB cap fits DiT cleanly once text_enc VRAM is evicted");
+
+  const std::size_t roomy32_with_te =
+      vram::usable_from_free(30 * GiB - total_mapped, 30 * GiB - total_mapped, true, total_mapped, 0, dit_peer);
+  require(roomy32_with_te >= dit_need, "32 GB GPU keeps text_enc and VAE hot alongside DiT");
+
+  const std::vector<std::size_t> blocks(34, 220 * MiB);
+  const vram::RingPlan ultra_tight = vram::pick_ring_plan(0, blocks, 220 * MiB, 24.0, 2.5);
+  require(ultra_tight.resident_layers == 0 && ultra_tight.ring_slots == 1,
+          "ultra-tight budget selects 0 resident layers with 1-slot streaming ring");
+}
+
 }
 
 int main() {
@@ -424,5 +487,6 @@ int main() {
   test_lora_preciselock_layout();
   test_snapback_and_bicubic();
   test_convrot_and_embed_dequant();
+  test_vram_accounting_and_estimates();
   return 0;
 }
