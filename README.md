@@ -55,7 +55,7 @@ Most open-source video and image generation still lives inside Python node graph
 
 What ships in the binary:
 
-- **Faster than ComfyUI 0.45 across every modality:** 2.7×–4.0× faster cold boot and 1.38×–1.60× faster dense **INT8** inference on RTX 4090 with default `--quant dit=int8 --quant text=int8`. Built-in speedups include [Spark](https://arxiv.org/abs/2611.24256) sparse attention, [TeaCache](https://arxiv.org/abs/2411.19108), and [Spectral Tracing](https://arxiv.org/abs/2612.12113) coarse-to-fine DCT diffusion via `--spectral on`.
+- **Faster than ComfyUI 0.45 across every modality:** 2.7×–4.0× faster cold boot and 1.38×–1.60× faster dense **INT8** inference on RTX 4090 with default `--quant dit=int8 --quant text=int8`. Built-in speedups include [Spark](https://arxiv.org/abs/2611.24256) sparse attention, [TeaCache](https://arxiv.org/abs/2411.19108), and [Spectral Tracing](https://arxiv.org/abs/2612.12113) coarse-to-fine DCT diffusion via `--spectral on|speed`.
 - **Zero-spill CUDA and PTX kernels:** [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip, `W4A8` Tensor Core GEMMs, and native Blackwell `NVFP4`/`NVFP4A8` GEMMs + [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention.
 - **Native Ideogram 4.6 dev (T2I & multi-ref image editing):** Text-to-image, crisp typography, and zero-mask photo editing with `--snapback` (locks untouched background pixels exact to your input photo). Runs on RTX 4090 in **`2.20 s`** DiT (`2.33 s` warm `tela serve`, `3.84 s` CLI) at 1K, **`4.05 s`** per edit, and **`11.98 s`** at native 2K — streaming down to **`3 GB` VRAM**.
 - **Native 2D/3D upscaling (`--upscaler`):** Built-in **RelayVSR** (`2.81–3.07 s` for 73f `1472×2624`, **`2.87×` faster than ComfyUI**, `0.88 s` 2D) and **SeedVR2** (`3B INT8-ConvRot` + `7B Sharp` with default on-the-fly ConvRot-256 `INT8` or `:quant=bf16`, **`1.75×–2.02×` faster than ComfyUI**). Defaults to **`×2` and `INT8-ConvRot`**; run standalone (`-i clip.mp4`, preserving audio & FPS) or chained down to `3 GB` VRAM.
@@ -335,10 +335,14 @@ Turning on built-in Spark sparse attention adds a large speedup over dense atten
 
 ### Spectral Tracing (`--spectral`)
 
-`--spectral` implements [Spectral Tracing for Fast Diffusion](https://arxiv.org/abs/2612.12113) with [SPEED](https://arxiv.org/abs/2605.18736) DCT spectral noise expansion directly in C++20 and CUDA. Early noisy steps run at `0.65×` latent width and height, then lift cleanly to full resolution in 2D DCT frequency space before fine detail forms. It requires zero extra weights or calibration files, stacks directly on top of `--spark on`, and adds `+7` to `+9 MiB` VRAM.
+`--spectral off | on | speed` implements [Spectral Tracing for Fast Diffusion](https://arxiv.org/abs/2612.12113) with [SPEED](https://arxiv.org/abs/2605.18736) DCT spectral noise expansion directly in C++20 and CUDA. Early noisy steps run at `0.65×` latent width and height, then lift cleanly to full resolution in 2D DCT frequency space before fine detail forms. It requires zero extra weights or calibration files and stacks directly on top of `--spark on`.
+
+- **`--spectral on`:** Shrinks only the generated video on coarse steps while keeping `--ref` images and guide videos at full resolution on every step (`+7` to `+9 MiB` VRAM). Bare `--spectral` is equivalent to `--spectral on`. Accepts optional `:<delta>[:<min_scale>]` or explicit `:<schedule>` stages (`on:0.65@0,1.0@2`).
+- **`--spectral speed`:** On coarse steps, also shrinks dense `--ref` image and guide video latents via amplitude-preserving orthonormal 2D-DCT with aligned RoPE whenever dense references are `>= 10%` of total tokens (zero overhead on T2V and `--first-frame` I2V), then restores full resolution for all sharp detail steps. Accepts the same optional `:<delta>[:<min_scale>]` or explicit `:<schedule>` stages (`speed:0.65@0,1.0@2`). Measured on RTX 3090: **`−7.2%` to `−9.7%`** faster than `--spectral on` (**`−26%` to `−29%`** vs `--spectral off`), **`+0 B`** extra VRAM, and **`0.0 dB`** audio drift.
 
 ```bash
-tela render --prompt "..." --ref sheet.png --spark on --spectral -o out.mp4
+tela render --prompt "..." --ref sheet.png --spark on --spectral on -o out.mp4
+tela render --prompt "..." --ref sheet.png --ref guide.mp4 --spark on --spectral speed -o out_fast.mp4
 ```
 
 Measured on RTX 4090 with default INT8 DiT and INT8 text encoder, 6-step Pika `lcm`, `--spark on`, `73` frames, and warm prompt cache:

@@ -1210,14 +1210,17 @@ void test_spectral_http_policy() {
                                       .supports_spectral_trace = true};
   for (const nlohmann::json& body : {nlohmann::json{{"prompt", "p"}, {"spectral", true}},
                                      nlohmann::json{{"prompt", "p"}, {"spectral", false}},
-                                     nlohmann::json{{"prompt", "p"}, {"spectral", "fixed:0.65@0,1.0@2"}}}) {
+                                     nlohmann::json{{"prompt", "p"}, {"spectral", "on:0.65@0,1.0@2"}},
+                                     nlohmann::json{{"prompt", "p"}, {"spectral", "speed"}},
+                                     nlohmann::json{{"prompt", "p"}, {"spectral", "speed:0.65@0,1.0@2"}}}) {
     cli::RenderSpec sp;
     cli::parse_spec_json(body, sp, cli::SpecPolicy::http_upload, h3_fam);
     cli::preflight_validate_options(sp.options, h3_fam, &tela_video);
   }
-  const std::vector<std::string> valid = {"spectral=fixed:30x54@0,38x68@1"};
+  const std::vector<std::string> valid = {"spectral=on:30x54@0,38x68@1"};
   cli::preflight_validate_options(valid, h3_fam, &tela_video);
-  for (const char* bad : {"spectral=fixed:garbage", "spectral=fixed:0.65@0,"}) {
+  for (const char* bad : {"spectral=fidelity", "spectral=fixed:0.65@0,1.0@2", "spectral=on:garbage",
+                          "spectral=on:0.65@0,", "spectral=speed:garbage", "spectral=speed:0.65@0,"}) {
     bool threw = false;
     try {
       cli::preflight_validate_options(std::vector<std::string>{bad}, h3_fam, &tela_video);

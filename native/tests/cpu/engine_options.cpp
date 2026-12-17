@@ -1125,34 +1125,70 @@ TEST_NOINLINE void test_text_int4_ux() {
 TEST_NOINLINE void test_spectral_trace() {
   namespace spec = tela::spectral;
   const model::Options defaults = parse({});
-  require(defaults.spectral.mode == spec::Mode::off && !defaults.spectral.active(), "spectral defaults off");
+  require(defaults.spectral.mode == spec::Mode::off && !defaults.spectral.active() && !defaults.spectral.shrink_refs,
+          "spectral defaults off");
   require(defaults.spectral.delta == 0.01f && defaults.spectral.min_scale == 0.f && defaults.spectral.schedule_spec.empty(),
           "spectral delta, min-scale and schedule defaults");
-  require(parse({"spectral=off"}).spectral.mode == spec::Mode::off, "spectral=off");
+  require(parse({"spectral=off"}).spectral.mode == spec::Mode::off && !parse({"spectral=off"}).spectral.shrink_refs,
+          "spectral=off");
   const model::Options on = parse({"spectral=on"});
-  require(on.spectral.mode == spec::Mode::online && on.spectral.delta == 0.01f && on.spectral.min_scale == 0.f,
-          "spectral=on maps to online with the default delta and auto min-scale");
-  require(parse({"spectral=ON"}).spectral.mode == spec::Mode::online && parse({"spectral= Off "}).spectral.mode == spec::Mode::off,
+  require(on.spectral.mode == spec::Mode::online && !on.spectral.shrink_refs && on.spectral.delta == 0.01f &&
+              on.spectral.min_scale == 0.f,
+          "spectral=on maps to online with shrink_refs=false, default delta, and auto min-scale");
+  const model::Options speed = parse({"spectral=speed"});
+  require(speed.spectral.mode == spec::Mode::online && speed.spectral.shrink_refs && speed.spectral.delta == 0.01f &&
+              speed.spectral.min_scale == 0.f,
+          "spectral=speed enables online spectral tracing with coarse ref shrinking");
+  require(parse({"spectral=ON"}).spectral.mode == spec::Mode::online && parse({"spectral= Off "}).spectral.mode == spec::Mode::off &&
+              parse({"spectral= Speed "}).spectral.mode == spec::Mode::online && parse({"spectral= Speed "}).spectral.shrink_refs,
           "spectral is case-insensitive and trimmed");
   require(parse({"spectral=on:0.005"}).spectral.delta == 0.005f && parse({"spectral=on:0.005"}).spectral.min_scale == 0.f,
           "spectral=on:<delta>");
   const model::Options both = parse({"spectral=on:0.01:0.5"});
-  require(both.spectral.delta == 0.01f && both.spectral.min_scale == 0.5f && parse({"spectral=on:0.02:1"}).spectral.min_scale == 1.f &&
+  require(both.spectral.delta == 0.01f && both.spectral.min_scale == 0.5f && !both.spectral.shrink_refs &&
+              parse({"spectral=on:0.01:0.65"}).spectral.min_scale == 0.65f &&
+              parse({"spectral=on:0.02:1"}).spectral.min_scale == 1.f &&
               parse({"spectral=on:0.02:0"}).spectral.min_scale == 0.f,
           "spectral=on:<delta>:<min_scale>");
-  const model::Options fixed = parse({"spectral=fixed:0.65@0,1.0@2"});
-  require(fixed.spectral.mode == spec::Mode::fixed && fixed.spectral.schedule_spec == "0.65@0,1.0@2",
-          "spectral=fixed:<schedule> keeps the schedule verbatim");
-  require(parse({"spectral=fixed:30x52@0,46x80@2"}).spectral.schedule_spec == "30x52@0,46x80@2", "spectral=fixed with HxW stages");
+  const model::Options on_sched = parse({"spectral=on:0.65@0,1.0@2"});
+  require(on_sched.spectral.mode == spec::Mode::fixed && !on_sched.spectral.shrink_refs &&
+              on_sched.spectral.schedule_spec == "0.65@0,1.0@2",
+          "spectral=on:<scale_schedule> maps to fixed mode with shrink_refs=false");
+  const model::Options on_hw = parse({"spectral=on:30x52@0,46x80@2"});
+  require(on_hw.spectral.mode == spec::Mode::fixed && !on_hw.spectral.shrink_refs &&
+              on_hw.spectral.schedule_spec == "30x52@0,46x80@2",
+          "spectral=on:<HxW_schedule> maps to fixed mode with shrink_refs=false");
+  const model::Options speed_tuned = parse({"spectral=speed:0.01:0.65"});
+  require(speed_tuned.spectral.mode == spec::Mode::online && speed_tuned.spectral.shrink_refs &&
+              speed_tuned.spectral.delta == 0.01f && speed_tuned.spectral.min_scale == 0.65f &&
+              speed_tuned.spectral.schedule_spec.empty(),
+          "spectral=speed:<delta>:<min_scale>");
+  const model::Options speed_sched = parse({"spectral=speed:0.65@0,1.0@2"});
+  require(speed_sched.spectral.mode == spec::Mode::fixed && speed_sched.spectral.shrink_refs &&
+              speed_sched.spectral.schedule_spec == "0.65@0,1.0@2",
+          "spectral=speed:<scale_schedule> maps to fixed mode with shrink_refs=true");
+  const model::Options speed_hw = parse({"spectral=speed:30x52@0,46x80@2"});
+  require(speed_hw.spectral.mode == spec::Mode::fixed && speed_hw.spectral.shrink_refs &&
+              speed_hw.spectral.schedule_spec == "30x52@0,46x80@2",
+          "spectral=speed:<HxW_schedule> maps to fixed mode with shrink_refs=true");
   require(parse({"spectral=off"}, parse({"spectral=on:0.05:0.5"})).spectral.mode == spec::Mode::off, "spectral=off overrides on");
-  const model::Options replaced = parse({"spectral=on"}, parse({"spectral=fixed:0.65@0,1.0@2"}));
+  require(!parse({"spectral=on"}, parse({"spectral=speed"})).spectral.shrink_refs &&
+              !parse({"spectral=off"}, parse({"spectral=speed"})).spectral.shrink_refs &&
+              !parse({"spectral=on:0.65@0,1.0@2"}, parse({"spectral=speed"})).spectral.shrink_refs &&
+              parse({"spectral=on"}, parse({"spectral=speed:0.65@0,1.0@2"})).spectral.schedule_spec.empty(),
+          "overriding spectral=speed clears shrink_refs and schedule atomically");
+  const model::Options replaced = parse({"spectral=on"}, parse({"spectral=on:0.65@0,1.0@2"}));
   require(replaced.spectral.mode == spec::Mode::online && replaced.spectral.schedule_spec.empty() && replaced.spectral.delta == 0.01f,
           "the last --spectral replaces an inherited fixed schedule atomically");
-  require(parse({"spectral=fixed:0.5@0,1.0@1", "spectral=on"}).spectral.mode == spec::Mode::online, "the last repeat wins");
-  for (const char* bad : {"spectral=maybe", "spectral=", "spectral=on:", "spectral=on: ", "spectral=on::0.5", "spectral=on:0.01:0.5:7", "spectral=off:0.01",
-                          "spectral=fixed", "spectral=fixed:", "spectral=fixed: ", "spectral=fixed:garbage", "spectral=fixed:0.65@0,", "spectral=fixed:,0.65@0", "spectral=fixed:0.65@0,,1.0@2",
-                          "spectral=fixed:0.65@4294967296", "spectral=fixed:4294967296x64@0", "spectral=fixed:0.65@-1", "spectral=fixed:0.65@1,1.0@2",
-                          "spectral=fixed:0.65@0,0.65@0", "spectral=fixed:1.0@0,0.5@2", "spectral=fixed:31x64@0", "spectral=fixed:1.5@0", "spectral=onx", "spectral=0.65@0,1.0@2"})
+  require(parse({"spectral=on:0.5@0,1.0@1", "spectral=on"}).spectral.mode == spec::Mode::online, "the last repeat wins");
+  for (const char* bad : {"spectral=maybe", "spectral=fast", "spectral=fidelity", "spectral=fidelity:0.01", "spectral=",
+                          "spectral=on:", "spectral=on: ", "spectral=on::0.5", "spectral=on:0.01:0.5:7", "spectral=on:garbage",
+                          "spectral=on:0.65@0,", "spectral=on:,0.65@0", "spectral=on:0.65@0,,1.0@2", "spectral=on:0.65@4294967296",
+                          "spectral=on:4294967296x64@0", "spectral=on:0.65@-1", "spectral=on:0.65@1,1.0@2", "spectral=on:0.65@0,0.65@0",
+                          "spectral=on:1.0@0,0.5@2", "spectral=on:31x52@0,46x80@2", "spectral=on:1.5@0", "spectral=off:0.01",
+                          "spectral=speed:", "spectral=speed: ", "spectral=speed:0", "spectral=speed:0.01:1.5", "spectral=speed:0.65@0,",
+                          "spectral=speed:0.65@1,1.0@2", "spectral=speed:31x52@0,46x80@2", "spectral=speed:garbage", "spectral=off:speed",
+                          "spectral=fixed", "spectral=fixed:", "spectral=fixed:0.65@0,1.0@2", "spectral=onx", "spectral=0.65@0,1.0@2"})
     expect_rejected(bad, "spectral");
   for (const char* bad : {"spectral=on:0", "spectral=on:1", "spectral=on:-0.1", "spectral=on:nan", "spectral=on:abc"})
     expect_rejected(bad, "spectral");
@@ -1162,8 +1198,13 @@ TEST_NOINLINE void test_spectral_trace() {
   const auto checked = [](std::vector<std::string_view> pairs) {
     return check::error_of([&] { model::check_spectral(parse(std::move(pairs))); });
   };
-  require(checked({}).empty() && checked({"spectral=on"}).empty() && checked({"spectral=on:0.02:0.5"}).empty(), "off and on pass the spectral check");
-  require(checked({"spectral=fixed:0.65@0,1.0@2"}).empty(), "fixed with a schedule passes");
+  require(checked({}).empty() && checked({"spectral=on"}).empty() && checked({"spectral=on:0.65@0,1.0@2"}).empty() &&
+              checked({"spectral=speed"}).empty() && checked({"spectral=speed:0.65@0,1.0@2"}).empty() &&
+              checked({"spectral=on:0.02:0.5"}).empty(),
+          "off, on, on:<schedule>, speed, and speed:<schedule> pass the spectral check");
+  require(checked({"spectral=speed", "window-frames=17"}).find("window-frames") != std::string::npos,
+          "spectral=speed enforces the same conflicts as spectral=on");
+  require(checked({"spectral=on:0.65@0,1.0@2"}).empty(), "on with a schedule passes");
   require(checked({"spectral=on", "window-frames=17"}).find("window-frames") != std::string::npos, "spectral + windowed is rejected");
   require(checked({"spectral=on", "dub=clip.mp4"}).find("dub") != std::string::npos, "spectral + dub is rejected");
   require(checked({"spectral=on", "extend=clip.mp4"}).find("extend") != std::string::npos, "spectral + extend is rejected");
@@ -1206,7 +1247,8 @@ TEST_NOINLINE void test_spectral_model_spec() {
   const auto validate = [](std::vector<std::string_view> pairs, const engine::ModelSpec& spec) {
     return check::error_of([&] { engine::validate_spectral_trace(engine::parse(pairs), spec); });
   };
-  for (const char* pair : {"spectral=on", "spectral=on:0.005:0.5", "spectral=fixed:0.65@0,1.0@2"}) {
+  for (const char* pair : {"spectral=on", "spectral=on:0.65@0,1.0@2", "spectral=speed", "spectral=speed:0.65@0,1.0@2",
+                           "spectral=on:0.005:0.5"}) {
     require(validate({pair}, unsupported).find("does not support --spectral") != std::string::npos,
             std::string(pair) + " is rejected on a model without spectral tracing");
     require(validate({pair}, video_model).empty(), std::string(pair) + " is accepted on a model with spectral tracing");

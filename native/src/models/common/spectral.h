@@ -18,6 +18,7 @@ struct Stage {
 
 struct Config {
   Mode mode = Mode::off;
+  bool shrink_refs = false;
   float delta = 0.01f;
   float min_scale = 0.f;
   std::string schedule_spec;

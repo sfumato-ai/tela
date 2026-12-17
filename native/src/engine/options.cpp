@@ -74,24 +74,28 @@ void apply_spectral(Options& opts, std::string_view key, std::string_view value)
   const std::string head = ascii_lower(spec.substr(0, colon));
   const std::string_view rest = colon == std::string_view::npos ? std::string_view{} : spec.substr(colon + 1);
   spectral::Config next;
-  if (head == "on") {
-    next.mode = spectral::Mode::online;
-    if (colon != std::string_view::npos && trim(rest).empty()) fail(key, value, "wanted on[:<delta>[:<min_scale>]]");
-    const std::vector<std::string_view> parts = colon == std::string_view::npos ? std::vector<std::string_view>{} : split(rest, ':');
-    if (parts.size() > 2) fail(key, value, "wanted on[:<delta>[:<min_scale>]]");
-    if (!parts.empty()) next.delta = number<float>(key, value, parts[0]);
-    if (parts.size() > 1) next.min_scale = number<float>(key, value, parts[1]);
-    if (!(next.delta > 0.f && next.delta < 1.f)) fail(key, value, "delta must be in (0, 1)");
-    if (!(next.min_scale == 0.f || (next.min_scale > 0.f && next.min_scale <= 1.f)))
-      fail(key, value, "min_scale must be 0 (auto) or in (0, 1]");
-  } else if (head == "fixed") {
-    next.mode = spectral::Mode::fixed;
-    next.schedule_spec = std::string(trim(rest));
-    if (next.schedule_spec.empty())
-      fail(key, value, "wanted fixed:<schedule>, e.g. fixed:0.65@0,1.0@2 or fixed:30x52@0,46x80@2");
-    spectral::validate_schedule_syntax(next.schedule_spec);
+  if (head == "on" || head == "speed") {
+    next.shrink_refs = (head == "speed");
+    const std::string expected = "wanted " + head + "[:<delta>[:<min_scale>]|:<schedule>]";
+    if (colon != std::string_view::npos && trim(rest).empty()) fail(key, value, expected);
+    if (rest.find('@') != std::string_view::npos) {
+      next.mode = spectral::Mode::fixed;
+      next.schedule_spec = std::string(trim(rest));
+      spectral::validate_schedule_syntax(next.schedule_spec);
+    } else {
+      next.mode = spectral::Mode::online;
+      const std::vector<std::string_view> parts =
+          colon == std::string_view::npos ? std::vector<std::string_view>{} : split(rest, ':');
+      if (parts.size() > 2) fail(key, value, expected);
+      if (!parts.empty()) next.delta = number<float>(key, value, parts[0]);
+      if (parts.size() > 1) next.min_scale = number<float>(key, value, parts[1]);
+      if (!(next.delta > 0.f && next.delta < 1.f)) fail(key, value, "delta must be in (0, 1)");
+      if (!(next.min_scale == 0.f || (next.min_scale > 0.f && next.min_scale <= 1.f)))
+        fail(key, value, "min_scale must be 0 (auto) or in (0, 1]");
+    }
   } else if (head != "off" || colon != std::string_view::npos) {
-    fail(key, value, "wanted off, on[:<delta>[:<min_scale>]], or fixed:<schedule>");
+    fail(key, value,
+         "wanted off, on[:<delta>[:<min_scale>]|:<schedule>], or speed[:<delta>[:<min_scale>]|:<schedule>]");
   }
   opts.spectral = std::move(next);
 }
