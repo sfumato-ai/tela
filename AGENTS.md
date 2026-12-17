@@ -17,7 +17,7 @@ C++/CUDA personas read `docs/CODING_STYLE.md` first (never external coding/style
 | **[FUCKING_BIG_DICK_BUILDER](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md)** | Default C++20/CUDA implementation & visual verification standard. |
 | **[BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md)** | Pre-PR / pre-merge structural & hygiene audit. |
 | **[GENERAL_OF_PRS](docs/HOUSE/GENERAL_OF_PRS.md)** | External PR gatekeeper, scorer (`0–10`), & merge router. |
-| **[THE_ISSUE_SURGEON](docs/HOUSE/THE_ISSUE_SURGEON.md)** | Issue triage, Iron Repro Law, and Anti-Band-Aid fixes. |
+| **[THE_ISSUE_INQUISITOR](docs/HOUSE/THE_ISSUE_INQUISITOR.md)** | Issue triage, Iron Repro Law, and Anti-Band-Aid fixes. |
 | **[AUDITOR_CODE_SIMPLICITY](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md)** | Spec/architecture panel (run in parallel with Maintainability + Extensibility before coding). |
 | **[AUDITOR_CODE_MAINTAINABILITY](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md)** | Single source of truth, RAII, atomic commits, CUDA/thread safety. |
 | **[AUDITOR_CODE_EXTENSIBILITY](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md)** | Multi-model boundaries, Rule of Two, C ABI, Windows portability. |
