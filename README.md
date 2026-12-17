@@ -57,7 +57,7 @@ What ships in the binary:
 
 - **Faster than ComfyUI 0.45 across every modality:** 2.7×–4.0× faster cold boot and 1.38×–1.60× faster dense **INT8** inference on RTX 4090 with default `--quant dit=int8 --quant text=int8`. Built-in speedups include [Spark](https://arxiv.org/abs/2611.24256) sparse attention, [TeaCache](https://arxiv.org/abs/2411.19108), and [Spectral Tracing](https://arxiv.org/abs/2612.12113) coarse-to-fine DCT diffusion via `--spectral on`.
 - **Zero-spill CUDA and PTX kernels:** [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip, `W4A8` Tensor Core GEMMs, and native Blackwell `NVFP4`/`NVFP4A8` GEMMs + [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention.
-- **Native Ideogram 4.6 dev (T2I & multi-ref image editing):** Text-to-image, crisp typography, and zero-mask photo editing with `--snapback` (locks untouched background pixels exact to your input photo). Runs on RTX 4090 in **`2.20 s`** DiT (`2.33 s` warm `tela serve`, `3.84 s` CLI) at 1K, **`4.05 s`** per edit, and **`11.98 s`** at native 2K — streaming down to **`3 GB` VRAM**.
+- **Native Ideogram 4.6 dev (T2I, multi-ref editing & masked inpainting):** Text-to-image, crisp typography, zero-mask editing with `--snapback`, and native pixel-masked inpainting / img2img (`--canvas`, `--mask`, `--denoise`, `--diff-diffusion`, `--facefix`, plus OpenAI `/v1/images/edits`). Runs on RTX 4090 in **`1.02 s`** DiT for masked inpainting, **`2.20 s`** at 1K T2I (`2.33 s` warm `tela serve`), **`4.05 s`** per `--ref` edit, and **`11.98 s`** at native 2K — streaming down to **`3 GB` VRAM**.
 - **Native 2D/3D upscaling (`--upscaler` & `--latent-upscaler`):** Built-in **RelayVSR** (`2.81–3.07 s` for 73f `1472×2624`, **`2.87×` faster than ComfyUI**, `0.88 s` 2D), **SeedVR2** (`3B INT8-ConvRot` + `7B Sharp` with default on-the-fly ConvRot-256 `INT8` or `:quant=bf16`, **`1.75×–2.02×` faster than ComfyUI**), and **TaoMate-RefVSR** (2-step H3 latent 2K video upscaler, **`32.6 s` total / `18.3 s` DiT on RTX 4090**, `73.1 s` on RTX 3090, fits in `12 GB` VRAM at `11.13 GiB` peak). Run standalone (`-i` / `--canvas`, preserving audio & FPS) or chained down to `3 GB` VRAM.
 - **Native Plato Keys (`--plato-key`) & dynamic encoder sizing:** Swap the `25.6 GB` `Qwen3-VL-32B` text encoder for any `Qwen3-VL` `8B`, `4B`, or `2B` checkpoint (`3.63 GB`, **−85.8% disk**) using a `41–81 MB` affine key (`tools/calibrate_plato_key.py`), cutting cold prompt encode **3.8–4.5×** (`8.1–9.7 s → 2.0–2.3 s`) while fitting Ref2VA and 16.82 MP stills inside **`2.51–2.83 GiB` VRAM**.
 - **3 GB VRAM and 8 GiB Host RAM scaling:** Roofline VRAM streaming and sharded NVMe `O_DIRECT` spillover run the full 54B stack under `2.82 GiB` VRAM and `3.57 GiB` host RAM with zero swap. Includes flat-VRAM [MultiDiffusion](https://arxiv.org/abs/2302.08113) up to 60 s+, localized inpainting, `--facefix`, lossless `--dub` video-to-audio dubbing, `--extend` video+audio continuation, composable `--guidance`/`--slg`, direct loading of unpruned Comfy-Org H3 checkpoints, reusable `--refmod` latents, `--shots` storyboards, decoder-free [pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) DWD, and native 16.82 MP stills via [Ostris 2D Image VAE](https://huggingface.co/ostris/ostris_h3_image_vae).
@@ -72,7 +72,7 @@ The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mod
 
 ### Ideogram 4.6 dev (T2I & Multi-Ref Image Editing)
 
-`tela` runs [**Ideogram 4.6 dev**](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) natively in C++20/CUDA: 12-step text-to-image, zero-mask editing, multi-ref wardrobe transfers, LoRA `:fold`/`:branch`, and streaming down to `3 GB` VRAM. By default (`--snapback on`), untouched background pixels are locked directly to your input `--ref` photo so repeated edits stay sharp with zero VAE drift; pass `--snapback off` when you want to relight or replace the whole background.
+`tela` runs [**Ideogram 4.6 dev**](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) natively in C++20/CUDA: text-to-image, zero-mask editing (`--snapback`), multi-ref wardrobe transfers, native masked inpainting & img2img (`--canvas`, `--mask`, `--denoise`, `--diff-diffusion`, `--facefix`, `/v1/images/edits`), LoRA `:fold`/`:branch`, and streaming down to `3 GB` VRAM. By default (`--snapback on`), untouched background pixels on `--ref` edits are locked directly to your input photo; pass `--snapback off` to relight or replace the whole background, or pass `--canvas` + `--mask` for strict pixel-masked inpainting (`1.02 s` DiT on RTX 4090).
 
 All examples below were rendered on an **RTX 4090 (`dit=int8 text=int8`)** — click any preview for the full lossless PNG ([HF dataset](https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/ideogram4-launch)):
 
@@ -92,6 +92,7 @@ All examples below were rendered on an **RTX 4090 (`dit=int8 text=int8`)** — c
 
 | Workload | GPU | DiT (`sample_ms`) | VAE (`decode_ms`) | CLI Render (`s=`) | True CLI Wall | Warm `tela serve` |
 |---|---|---:|---:|---:|---:|---:|
+| **`736×1024` Masked Inpaint** (`--canvas` + `--mask`, `denoise=0.90`) | **RTX 4090 (`sm_89`)** | **`1.02 s`** | **`144 ms`** | **`5.27 s`** | **`~5.5 s`** | **`~1.4 s`** |
 | **`1024×1024` T2I** (`TELA` 1K poster) | **RTX 4090 (`sm_89`)** | **`2.20–2.25 s`** | **`108 ms`** (`60 ms` warm) | **`3.52 s`** | **`3.84 s`** | **`2.33 s`** (`enc=0.03 s`) |
 | **`1024×1408` 1-Ref Edit** (`--snapback on`) | **RTX 4090 (`sm_89`)** | **`4.05 s`** | **`314 ms`** *(incl. snapback)* | **`5.68 s`** | **`~6.0 s`** | **`~4.4 s`** |
 | **`1024×1408` 1-Ref Relight** (`--snapback off`) | **RTX 4090 (`sm_89`)** | **`4.06 s`** | **`117 ms`** | **`5.47 s`** | **`~5.8 s`** | **`~4.2 s`** |
@@ -122,6 +123,12 @@ tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --steps 12 --seed
 tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --ref photo.png --snapback on --steps 12 --seed 42 \
   --prompt "Change her denim jacket to a tailored charcoal wool blazer, keeping face, hair, and background unchanged." \
   -o edit_blazer.png
+
+# 3b. Native masked inpainting & img2img (1.02 s DiT on RTX 4090; works with --diff-diffusion & --facefix)
+tela render --checkpoint ideogram_4.6_int8_convrot.safetensors \
+  --canvas photo.png --mask mask.png:feather=20 --denoise 0.90 --seed 1489 \
+  --prompt "Candid film photograph of the woman holding a small fluffy orange tabby kitten matching the exact room lighting." \
+  -o inpaint_kitten.png
 
 # 4. Multi-ref fusion / outfit transfer (pass --snapback on to lock ref[0] scene, or --snapback off for new scene)
 tela render --checkpoint ideogram_4.6_int8_convrot.safetensors \

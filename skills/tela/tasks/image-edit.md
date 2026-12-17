@@ -13,7 +13,7 @@ Task-based guide for editing existing images in `tela` — choosing the right mo
 | **Chained multi-turn edits** (`e01 -> e02 -> e03`) | **Ideogram 4.6 dev** | `--snapback on` prevents cumulative VAE blur/color drift across untouched regions over repeated passes. |
 | **Global scene & lighting relights** (sunny plaza → neon rain night, studio → outdoor) | **Ideogram 4.6 dev** (`--snapback off`) | Keeps subject identity/pose from `--ref` while freely repainting lighting, atmosphere, and background across the full canvas. |
 | **Signage, poster & typography edits** | **Ideogram 4.6 dev** | Crisp quoted display text & native 1K–2K typography (`2.20 s` 1K / `11.98 s` 2K DiT). |
-| **Strict pixel-mask-bounded inpainting** (`--canvas` + `--mask`), **`--facefix`**, or **native 16.82 MP stills** | **MiniMax-H3 `i2i`** ([`tasks/minimax-h3/i2i.md`](minimax-h3/i2i.md)) | Enforces an explicit binary/feathered `--mask` boundary, ships `--facefix` restoration, and renders native 16.82 MP stills via Ostris 2D VAE. |
+| **Strict pixel-mask-bounded inpainting** (`--canvas` + `--mask`, `--denoise`, `--diff-diffusion`, `--facefix`) | **Ideogram 4.6 dev** (`1.02 s` DiT on RTX 4090) or **MiniMax-H3 `i2i`** (`16.82 MP`) | Both share `tela`'s model-agnostic inpaint & DiffDiffusion engine; pick Ideogram 4.6 for fast 1K–2K masked edits & `/v1/images/edits`, or MiniMax-H3 `i2i` ([`tasks/minimax-h3/i2i.md`](minimax-h3/i2i.md)) for native 16.82 MP stills & video inpainting. |
 
 Read [`../models/ideogram-4.6.md`](../models/ideogram-4.6.md) for Ideogram 4.6 weight download, geometry limits, LoRA loading, and benchmarks, or [`minimax-h3/i2i.md`](minimax-h3/i2i.md) for MiniMax-H3 masked inpainting.
 
