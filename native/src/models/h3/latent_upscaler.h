@@ -86,21 +86,14 @@ struct UpscaleExecOpts {
   std::filesystem::path vae_checkpoint;
 };
 
-struct Request;
-
-inline constexpr double k_refvsr_hd_rope_shift = 5.0 * 40.0 / 24.0;
-inline constexpr int k_refvsr_hd_prefix_frames = 5;
-inline constexpr int k_refvsr_hd_prefix_t = 2;
 inline constexpr int k_refvsr_ref_short_edge = 768;
 inline constexpr float k_refvsr_visual_aug = 0.999f;
 
 std::vector<float> refvsr_sigma_schedule(float sigma, int steps, float shift = 12.0f);
-std::vector<std::uint8_t> fit_hd_reference_canvas(const std::uint8_t* rgb, int src_w, int src_h, int dst_w, int dst_h,
-                                                  int crop_x = 0, int crop_y = 0, int crop_w = 0, int crop_h = 0);
-void apply_hd_reference_anchor(Request& req, std::span<const float> hd_latent, int prefix_t = k_refvsr_hd_prefix_t);
 
 class LatentUpscaler {
  public:
+  static bool has_spatial_residual(const Safetensors& st) noexcept;
   static LatentUpscalerConfig probe(const Safetensors& st);
   static LatentUpscalerConfig probe(const std::filesystem::path& path);
 

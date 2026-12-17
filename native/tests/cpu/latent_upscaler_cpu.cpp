@@ -770,16 +770,16 @@ void test_vram_planner_and_c_api_null_guards() {
   require(eng.options.steps == 6 && eng.options.extra.empty(), "tela_set leaves prior engine options intact on failure");
 }
 
-void test_refvsr_probe_options_and_schedule() {
+void test_refvsr_probe_autodetect_and_schedule() {
   TempDir td("refvsr");
-  {
-    const fs::path base_p = td.dir / "lbh_base.safetensors";
-    const fs::path sr_p = td.dir / "taomate_sr.safetensors";
-    const fs::path bad_sr_p = td.dir / "taomate_sr_bad.safetensors";
-    write_synthetic_upscaler(base_p, Dtype::f32, 64, 16, 5, false, false, false);
-    write_synthetic_upscaler(sr_p, Dtype::f32, 64, 16, 5, false, true, false);
-    write_synthetic_upscaler(bad_sr_p, Dtype::f32, 64, 16, 5, false, true, true);
+  const fs::path base_p = td.dir / "lbh_base.safetensors";
+  const fs::path sr_p = td.dir / "taomate_sr.safetensors";
+  const fs::path bad_sr_p = td.dir / "taomate_sr_bad.safetensors";
+  write_synthetic_upscaler(base_p, Dtype::f32, 64, 16, 5, false, false, false);
+  write_synthetic_upscaler(sr_p, Dtype::f32, 64, 16, 5, false, true, false);
+  write_synthetic_upscaler(bad_sr_p, Dtype::f32, 64, 16, 5, false, true, true);
 
+  {
     const model::LatentUpscalerConfig base_cfg = model::LatentUpscaler::probe(base_p);
     const model::LatentUpscalerConfig sr_cfg = model::LatentUpscaler::probe(sr_p);
     require(!base_cfg.has_spatial_residual, "LBH base checkpoint has no spatial_residual");
@@ -791,32 +791,44 @@ void test_refvsr_probe_options_and_schedule() {
   }
 
   {
-    const auto s = model::parse_latent_upscaler_spec("latent-upscaler", "upsampler.safetensors:refvsr:x2");
-    require(s.mode == model::LatentUpscaleMode::refvsr && std::abs(s.sigma - 0.5f) < 1e-6f && s.refvsr_steps == 2 &&
-                std::abs(s.scale - 2.0f) < 1e-6f,
-            "refvsr default sigma=0.5 steps=2 x2");
-    const auto s1 =
-        model::parse_latent_upscaler_spec("latent-upscaler", "upsampler.safetensors:refvsr:sigma=0.4:steps=1:size=1440x2560");
-    require(s1.mode == model::LatentUpscaleMode::refvsr && std::abs(s1.sigma - 0.4f) < 1e-6f && s1.refvsr_steps == 1 &&
-                s1.width == 1440 && s1.height == 2560,
-            "refvsr custom sigma/steps/size");
+    model::LatentUpscalerSpec s = model::parse_latent_upscaler_spec("latent-upscaler", "upsampler.safetensors:x2");
+    require(s.mode == model::LatentUpscaleMode::upscale_only && s.denoise == 0.f && s.refvsr_steps == 2 &&
+                !s.has_explicit_steps && std::abs(s.scale - 2.0f) < 1e-6f,
+            "plain :x2 defaults before checkpoint probe");
+    models::h3::resolve_latent_upscaler_mode(s, true);
+    require(s.mode == model::LatentUpscaleMode::refvsr && std::abs(s.denoise - 0.5f) < 1e-6f && s.refvsr_steps == 2,
+            "spatial_residual checkpoint auto-promotes :x2 to refvsr with denoise=0.5 steps=2");
+
+    model::LatentUpscalerSpec s1 = model::parse_latent_upscaler_spec(
+        "latent-upscaler", "upsampler.safetensors:denoise=0.4:steps=1:size=1440x2560");
+    models::h3::resolve_latent_upscaler_mode(s1, true);
+    require(s1.mode == model::LatentUpscaleMode::refvsr && std::abs(s1.denoise - 0.4f) < 1e-6f &&
+                s1.refvsr_steps == 1 && s1.width == 1440 && s1.height == 2560,
+            "refvsr respects explicit :denoise/:steps/:size");
+
+    model::LatentUpscalerSpec s_split =
+        model::parse_latent_upscaler_spec("latent-upscaler", "upsampler.safetensors:2+1");
+    require(!error_of([&] { models::h3::resolve_latent_upscaler_mode(s_split, true); }).empty(),
+            "spatial_residual upsampler rejects :<S1>+<S2> split mode");
+
+    model::LatentUpscalerSpec s_steps =
+        model::parse_latent_upscaler_spec("latent-upscaler", "lbh.safetensors:x2:steps=1");
+    require(!error_of([&] { models::h3::resolve_latent_upscaler_mode(s_steps, false); }).empty(),
+            "non-TaoMate upsampler rejects :steps=<1|2>");
+
     for (std::string_view bad : {
-             "up.safetensors:refvsr:2+1",
-             "up.safetensors:refvsr:denoise=0.5",
+             "up.safetensors:refvsr:x2",
              "up.safetensors:sigma=0.5",
-             "up.safetensors:steps=2",
-             "up.safetensors:refvsr:steps=3",
-             "up.safetensors:refvsr:sigma=0.0",
-             "up.safetensors:refvsr:sigma=1.5",
+             "up.safetensors:2+1:steps=2",
+             "up.safetensors:steps=3",
+             "up.safetensors:denoise=0.0",
+             "up.safetensors:denoise=1.5",
          }) {
       require(!error_of([&] { (void)model::parse_latent_upscaler_spec("latent-upscaler", bad); }).empty(),
-              std::string("rejected bad refvsr spec: ") + std::string(bad));
+              std::string("rejected bad latent-upscaler spec: ") + std::string(bad));
     }
-
-    const auto* hd_def = engine::find_option("hd-reference", &models::h3::family());
-    require(hd_def != nullptr && hd_def->kind == engine::OptionKind::media_input &&
-                hd_def->http == engine::HttpPolicy::upload_only,
-            "hd-reference option def");
+    require(engine::find_option("hd-reference", &models::h3::family()) == nullptr,
+            "hd-reference option is not exposed");
 
     auto check_err = [](std::initializer_list<std::string_view> pairs, const char* label) {
       const std::vector<std::string_view> v(pairs);
@@ -827,19 +839,17 @@ void test_refvsr_probe_options_and_schedule() {
       require(error_of([&] { models::h3::family().validate(engine::parse(v)); }).empty(), label);
     };
     const fs::path dummy_in = td.dir / "in.mp4";
-    const fs::path dummy_hd = td.dir / "first.png";
-    {
-      std::ofstream(dummy_in, std::ios::binary) << "stub";
-      std::ofstream(dummy_hd, std::ios::binary) << "stub";
-    }
+    std::ofstream(dummy_in, std::ios::binary) << "stub";
     const std::string opt_canvas = "canvas=" + dummy_in.string();
-    const std::string opt_hd = "hd-reference=" + dummy_hd.string();
-    check_err({opt_hd}, "hd-reference requires :refvsr");
-    check_err({"latent-upscaler=up.safetensors:2+1", opt_hd}, "hd-reference rejected with split");
-    check_err({"latent-upscaler=up.safetensors:refvsr", opt_canvas, "mask=m.png"}, "refvsr + mask rejected");
-    check_ok({"latent-upscaler=up.safetensors:refvsr", opt_canvas}, "standalone canvas allowed with :refvsr");
-    check_ok({"latent-upscaler=up.safetensors:refvsr", opt_canvas, opt_hd},
-             "standalone canvas + hd-reference allowed with :refvsr");
+    const std::string opt_sr = "latent-upscaler=" + sr_p.string() + ":x2";
+    const std::string opt_sr_split = "latent-upscaler=" + sr_p.string() + ":2+1";
+    const std::string opt_base = "latent-upscaler=" + base_p.string() + ":x2";
+    const std::string opt_base_steps = "latent-upscaler=" + base_p.string() + ":x2:steps=1";
+    check_ok({opt_sr, opt_canvas}, "auto-detected TaoMate upsampler allows standalone --canvas");
+    check_err({opt_sr, opt_canvas, "mask=m.png"}, "auto-detected TaoMate upsampler rejects --mask");
+    check_err({opt_sr_split, "steps=3"}, "auto-detected TaoMate upsampler rejects :2+1 split");
+    check_err({opt_base, opt_canvas}, "non-TaoMate :x2 rejects standalone --canvas without --mask");
+    check_err({opt_base_steps}, "non-TaoMate upsampler rejects :steps=1");
 
     const std::vector<float> sig2 = model::refvsr_sigma_schedule(0.5f, 2, 12.0f);
     require(sig2.size() == 3 && std::abs(sig2[0] - 0.5f) < 1e-6f && std::abs(sig2[1] - (12.f / 37.f)) < 1e-6f &&
@@ -848,27 +858,24 @@ void test_refvsr_probe_options_and_schedule() {
     const std::vector<float> sig1 = model::refvsr_sigma_schedule(0.5f, 1, 12.0f);
     require(sig1.size() == 2 && std::abs(sig1[0] - 0.5f) < 1e-6f && sig1[1] == 0.f, "refvsr 1-step schedule");
 
-    const std::vector<std::uint8_t> small_rgb(std::size_t(16) * 8 * 3, 200);
-    const std::vector<std::uint8_t> hd_canvas = model::fit_hd_reference_canvas(small_rgb.data(), 16, 8, 32, 32);
-    require(hd_canvas.size() == std::size_t(32) * 32 * 3 && hd_canvas[0] == 200 && hd_canvas.back() == 200,
-            "fit_hd_reference_canvas edge-pads to target size");
-
     require(models::h3::stage2_audio_mode(model::LatentUpscaleMode::refvsr, engine::AudioMode::generate, true) ==
                 engine::AudioMode::locked_latent,
             "refvsr stage2 locks audio");
   }
 
   {
-    const std::string_view def_args[] = {"latent-upscaler=up.safetensors:refvsr", "spark=on"};
-    const model::Options o_def = model::parse(def_args);
+    const std::string_view def_args[] = {"latent-upscaler=up.safetensors:x2", "spark=on"};
+    model::Options o_def = model::parse(def_args);
+    models::h3::resolve_latent_upscaler_mode(o_def.latent_upscaler, true);
     const plan::Settings a2_def = models::h3::stage2_attention(o_def, o_def.attention);
     require(a2_def.warmup == 0.f && plan::warmup_steps(a2_def, 2) == 0,
-            "refvsr sigma<=0.5 defaults stage2 spark-warmup to 0");
+            "refvsr denoise<=0.5 defaults stage2 spark-warmup to 0");
     require(plan::spark::reuse_permutation(a2_def, {.step = 1, .steps = 2}, 0, true),
             "refvsr warmup=0 unlocks Spark reblock_reuse on step 1");
 
-    const std::string_view exp_args[] = {"latent-upscaler=up.safetensors:refvsr", "spark=on", "spark-warmup=0.5"};
-    const model::Options o_exp = model::parse(exp_args);
+    const std::string_view exp_args[] = {"latent-upscaler=up.safetensors:x2", "spark=on", "spark-warmup=0.5"};
+    model::Options o_exp = model::parse(exp_args);
+    models::h3::resolve_latent_upscaler_mode(o_exp.latent_upscaler, true);
     const plan::Settings a2_exp = models::h3::stage2_attention(o_exp, o_exp.attention);
     require(o_exp.attention.warmup_explicit && std::abs(a2_exp.warmup - 0.5f) < 1e-6f,
             "explicit --spark-warmup overrides refvsr default");
@@ -890,216 +897,6 @@ void test_refvsr_probe_options_and_schedule() {
     const auto p22 = model::plan_upscaler_memory(cfg, 22, 64, 40, 128, 80, 12 * k_gib, 20 * k_gib);
     require(p22.tier == model::UpscalerMemPlan::Tier::resident_no_evict && p22.slab == 22,
             "T=22 picks single-pass slab=22 when VRAM allows");
-  }
-}
-
-void test_refvsr_hd_reference_anchor_and_no_kf() {
-  {
-    constexpr int k_w = 128, k_h = 128, k_frames = 22, k_text = 8, k_text_neg = 5;
-    std::vector<std::uint8_t> dummy_ref(std::size_t(768) * 768 * 3, 128);
-    tela_inputs in{};
-    in.width = k_w;
-    in.height = k_h;
-    in.frames = k_frames;
-    in.seed = 42;
-    in.cfg_scale = 2.0f;
-    in.prompt = "refvsr hd anchor test";
-    in.sheet = dummy_ref.data();
-    in.sheet_width = 768;
-    in.sheet_height = 768;
-
-    engine::PackSettings pack{};
-    pack.sampler = model::Sampler::euler;
-    pack.knots = model::refvsr_sigma_schedule(0.5f, 2, 12.0f);
-    pack.visual_aug = model::k_refvsr_visual_aug;
-    pack.audio_aug = 1.0f;
-    pack.audio_mode = engine::AudioMode::locked_latent;
-    pack.sheet_megapixels = 768.0 * 768.0 / (1024.0 * 1024.0);
-
-    const engine::Geometry g = engine::geometry(in, pack);
-    const int vh = g.height / 16, vw = g.width / 16;
-    const std::size_t v_floats = std::size_t(model::latent_channels) * g.video_t * vh * vw;
-    const std::size_t a_floats = std::size_t(model::audio_in) * model::audio_streams * g.audio_t;
-
-    engine::Encoded enc{};
-    enc.prompt.tags.assign(k_text, 1);
-    enc.prompt.states.resize(std::size_t(k_text) * model::text_dim);
-    enc.prompt_neg.tags.assign(k_text_neg, 1);
-    enc.prompt_neg.states.resize(std::size_t(k_text_neg) * model::text_dim);
-    enc.sheet.h = g.sheet_height / 16;
-    enc.sheet.w = g.sheet_width / 16;
-    enc.sheet.latent.assign(std::size_t(model::latent_channels) * enc.sheet.h * enc.sheet.w, 0.25f);
-    enc.canvas.t = g.video_t;
-    enc.canvas.h = vh;
-    enc.canvas.w = vw;
-    enc.canvas.latent.assign(v_floats, 0.1f);
-    enc.canvas.audio_t = g.audio_t;
-    enc.canvas.audio_latent.assign(a_floats, 0.2f);
-
-    model::Request req = engine::pack(enc, in, pack);
-    const layout::Layout before_lay = req.layout;
-    const layout::Layout before_uncond = req.layout_uncond;
-    const std::vector<float> orig_cond_video = req.cond_video;
-
-    auto find_seg = [](const layout::Layout& l, layout::Kind k) -> const layout::Segment& {
-      const auto it = std::find_if(l.segments.begin(), l.segments.end(),
-                                   [&](const layout::Segment& s) { return s.kind == k; });
-      require(it != l.segments.end(), "missing expected layout segment");
-      return *it;
-    };
-    auto pos_of = [](const layout::Layout& l, int row) -> const double* {
-      return l.positions.data() + std::size_t(l.engine_row[std::size_t(row)]) * 3;
-    };
-
-    const auto& v_before = find_seg(before_lay, layout::Kind::video);
-    const auto& a_before = find_seg(before_lay, layout::Kind::audio);
-    const auto& r_before = find_seg(before_lay, layout::Kind::ref_img);
-    const double orig_t0 = pos_of(before_lay, v_before.begin)[0];
-
-    const std::size_t hd_floats = std::size_t(model::latent_channels) * model::k_refvsr_hd_prefix_t * vh * vw;
-    std::vector<float> hd_latent(hd_floats);
-    for (std::size_t i = 0; i < hd_floats; ++i) hd_latent[i] = float(int(i % 29) - 14) * 0.03f;
-
-    model::apply_hd_reference_anchor(req, hd_latent, model::k_refvsr_hd_prefix_t);
-
-    const int frame_rows = (vh / 2) * (vw / 2);
-    const int prefix_rows = model::k_refvsr_hd_prefix_t * frame_rows;
-    require(req.video_t == g.video_t, "target video_t preserved (prefix excluded from update/decode)");
-    require(req.layout.rows == before_lay.rows + prefix_rows, "cond layout gained prefix_t * frame_rows");
-    require(req.layout_uncond.rows == before_uncond.rows + prefix_rows, "uncond layout gained prefix_t * frame_rows");
-
-    const auto& hd_seg = find_seg(req.layout, layout::Kind::cond);
-    const auto& v_after = find_seg(req.layout, layout::Kind::video);
-    const auto& a_after = find_seg(req.layout, layout::Kind::audio);
-    const auto& r_after = find_seg(req.layout, layout::Kind::ref_img);
-    require(hd_seg.t == 2 && hd_seg.h == vh / 2 && hd_seg.w == vw / 2 && (hd_seg.end - hd_seg.begin) == prefix_rows,
-            "hd prefix cond segment shape");
-    for (int cell = 0; cell < frame_rows; ++cell) {
-      const double* p0 = pos_of(req.layout, hd_seg.begin + cell);
-      const double* p1 = pos_of(req.layout, hd_seg.begin + frame_rows + cell);
-      const double* sp = pos_of(before_lay, v_before.begin + cell);
-      require(std::abs(p0[0] - orig_t0) < 1e-12, "hd prefix plane 0 keeps orig_t0");
-      require(std::abs(p1[0] - (orig_t0 + 5.0 / 3.0)) < 1e-12, "hd prefix plane 1 at orig_t0 + 5/3");
-      require(std::abs(p0[1] - sp[1]) < 1e-12 && std::abs(p0[2] - sp[2]) < 1e-12, "hd plane 0 spatial matches video");
-      require(std::abs(p1[1] - sp[1]) < 1e-12 && std::abs(p1[2] - sp[2]) < 1e-12, "hd plane 1 spatial matches video");
-    }
-    for (int i = 0; i < v_before.end - v_before.begin; ++i) {
-      const double* pb = pos_of(before_lay, v_before.begin + i);
-      const double* pa = pos_of(req.layout, v_after.begin + i);
-      require(std::abs((pa[0] - pb[0]) - (5.0 * 40.0 / 24.0)) < 1e-12, "target video RoPE shifted by +5*40/24");
-      require(std::abs(pa[1] - pb[1]) < 1e-12 && std::abs(pa[2] - pb[2]) < 1e-12, "target video spatial preserved");
-    }
-    for (int i = 0; i < a_before.end - a_before.begin; ++i) {
-      const double* pb = pos_of(before_lay, a_before.begin + i);
-      const double* pa = pos_of(req.layout, a_after.begin + i);
-      require(std::abs((pa[0] - pb[0]) - (5.0 * 40.0 / 24.0)) < 1e-12, "target audio RoPE shifted by +5*40/24");
-    }
-    for (int i = 0; i < r_before.end - r_before.begin; ++i) {
-      const double* pb = pos_of(before_lay, r_before.begin + i);
-      const double* pa = pos_of(req.layout, r_after.begin + i);
-      require(std::abs(pa[0] - pb[0]) < 1e-12, "ref_img RoPE unshifted");
-    }
-    const std::size_t hd_row_floats = std::size_t(prefix_rows) * model::video_in;
-    require(req.cond_video.size() == hd_row_floats + orig_cond_video.size(), "cond_video prepended hd_rows");
-    require(std::equal(orig_cond_video.begin(), orig_cond_video.end(), req.cond_video.begin() + hd_row_floats),
-            "original ref_img cond_video preserved after hd_rows");
-    require(req.mask_audio.size() == a_floats &&
-                std::all_of(req.mask_audio.begin(), req.mask_audio.end(), [](float m) { return m == 0.f; }),
-            "refvsr locks audio with mask_audio == 0");
-    require(req.cond_is_clean, "apply_hd_reference_anchor marks cond_is_clean for t=1.0 HD prefix");
-    const model::Modulation mod = model::assign_modulation(req, req.sigmas.front());
-    require(std::abs(mod.timesteps[std::size_t(mod.audio_t)] - 1.0f) < 1e-6f, "refvsr audio modulation t_a == 1.0");
-    bool saw_hd_t1 = false, saw_ref_t999 = false;
-    for (const auto& rg : mod.ranges) {
-      const float t_val = mod.timesteps[std::size_t(rg.mod / model::modalities)];
-      const int hd_e = req.layout.engine_row[std::size_t(hd_seg.begin)];
-      const int ref_e = req.layout.engine_row[std::size_t(r_after.begin)];
-      if (rg.begin <= hd_e && hd_e < rg.end) saw_hd_t1 = std::abs(t_val - 1.0f) < 1e-6f;
-      if (rg.begin <= ref_e && ref_e < rg.end) saw_ref_t999 = std::abs(t_val - 0.999f) < 1e-6f;
-    }
-    require(saw_hd_t1 && saw_ref_t999, "HD prefix runs at clean t=1.0 while ref_img stays at 0.999");
-
-    const bool has_ref_audio = std::any_of(req.layout.segments.begin(), req.layout.segments.end(),
-                                           [](const layout::Segment& s) { return s.kind == layout::Kind::ref_audio; });
-    require(!has_ref_audio, "locked_latent audio introduces zero ref_audio segments");
-  }
-
-  {
-    constexpr int k_w = 128, k_h = 128, k_frames = 22, k_text = 8, k_text_neg = 5;
-    std::vector<std::uint8_t> dummy_ref(std::size_t(128) * 128 * 3, 90);
-    tela_inputs in{};
-    in.width = k_w;
-    in.height = k_h;
-    in.frames = k_frames;
-    in.seed = 42;
-    in.cfg_scale = 2.0f;
-    in.prompt = "refvsr hd + no_kf test";
-    in.sheet = dummy_ref.data();
-    in.sheet_width = 128;
-    in.sheet_height = 128;
-
-    engine::KeyframeInputs kfi{};
-    kfi.first = {dummy_ref.data(), 128, 128, 0.0, 0};
-
-    engine::PackSettings pack{};
-    pack.sampler = model::Sampler::euler;
-    pack.knots = model::refvsr_sigma_schedule(0.5f, 2, 12.0f);
-    pack.visual_aug = model::k_refvsr_visual_aug;
-    pack.audio_aug = 1.0f;
-    pack.audio_mode = engine::AudioMode::locked_latent;
-    pack.keyframe_until = 0.4f;
-
-    const engine::Geometry g = engine::geometry(in, pack, &kfi);
-    const int vh = g.height / 16, vw = g.width / 16;
-    const std::size_t v_floats = std::size_t(model::latent_channels) * g.video_t * vh * vw;
-    const std::size_t a_floats = std::size_t(model::audio_in) * model::audio_streams * g.audio_t;
-
-    engine::Encoded enc{};
-    enc.prompt.tags.assign(k_text, 1);
-    enc.prompt.states.resize(std::size_t(k_text) * model::text_dim);
-    enc.prompt_neg.tags.assign(k_text_neg, 1);
-    enc.prompt_neg.states.resize(std::size_t(k_text_neg) * model::text_dim);
-    enc.sheet.h = g.sheet_height / 16;
-    enc.sheet.w = g.sheet_width / 16;
-    enc.sheet.latent.assign(std::size_t(model::latent_channels) * enc.sheet.h * enc.sheet.w, 0.25f);
-    enc.keyframes.push_back(
-        {.frame_index = 0,
-         .latent = std::vector<float>(std::size_t(model::latent_channels) * vh * vw, 0.4f),
-         .t = 1,
-         .h = vh,
-         .w = vw});
-    enc.canvas.t = g.video_t;
-    enc.canvas.h = vh;
-    enc.canvas.w = vw;
-    enc.canvas.latent.assign(v_floats, 0.1f);
-    enc.canvas.audio_t = g.audio_t;
-    enc.canvas.audio_latent.assign(a_floats, 0.2f);
-
-    model::Request req = engine::pack(enc, in, pack);
-    require(req.layout_no_kf.rows > 0 && req.layout_uncond_no_kf.rows > 0 && req.cond_video_no_kf_rows > 0,
-            "precondition: keyframe_until builds layout_no_kf");
-    const int orig_no_kf_offset = req.cond_video_no_kf_rows;
-    const int orig_no_kf_rows = req.layout_no_kf.rows;
-    const int frame_rows = (vh / 2) * (vw / 2);
-    const int prefix_rows = model::k_refvsr_hd_prefix_t * frame_rows;
-
-    std::vector<float> hd_latent(std::size_t(model::latent_channels) * model::k_refvsr_hd_prefix_t * vh * vw, 0.3f);
-    model::apply_hd_reference_anchor(req, hd_latent, model::k_refvsr_hd_prefix_t);
-
-    auto count_cond = [](const layout::Layout& l) {
-      int total = 0;
-      for (const auto& s : l.segments)
-        if (s.kind == layout::Kind::cond || s.kind == layout::Kind::ref_img) total += (s.end - s.begin);
-      return total;
-    };
-    const int total_cond = count_cond(req.layout);
-    const int no_kf_cond = count_cond(req.layout_no_kf);
-    require(req.layout_no_kf.rows == orig_no_kf_rows + prefix_rows, "layout_no_kf gained HD prefix rows");
-    require(req.layout_uncond_no_kf.rows > 0 && req.cond_video_no_kf_rows == orig_no_kf_offset,
-            "cond_video_no_kf_rows skips only dropped keyframes");
-    require(req.cond_video_no_kf_rows + no_kf_cond == total_cond,
-            "cond_video_no_kf_rows + no_kf_cond == total_cond invariant");
-    require(int(req.cond_video.size() / model::video_in) == total_cond, "cond_video row count matches layout");
   }
 }
 
@@ -1130,7 +927,8 @@ void test_refvsr_framing_and_ref_sizing() {
   }
 
   {
-    const auto spec2x = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:refvsr:x2");
+    model::LatentUpscalerSpec spec2x = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:x2");
+    models::h3::resolve_latent_upscaler_mode(spec2x, true);
     const auto f73 = models::h3::plan_refvsr_framing(73, 576, 1024, 0, spec2x);
     require(f73.active && f73.src_frames == 73 && f73.native_frames == 73 && f73.pad_width == 640 &&
                 f73.pad_height == 1024 && f73.pad_left == 32 && f73.pad_top == 0 && f73.stage2_width == 1280 &&
@@ -1189,12 +987,6 @@ void test_refvsr_framing_and_ref_sizing() {
             "crop_refvsr_decoded crops spatial + trims frames");
     require(dec.audio_rate == 48000 && dec.audio.size() == std::size_t(12000) * 2 && dec.audio[0] == 0.5f,
             "crop_refvsr_decoded restores original PCM trimmed to orig_frames");
-
-    const std::vector<std::uint8_t> hd_src(std::size_t(20) * 16 * 3, 180);
-    const std::vector<std::uint8_t> hd_boxed =
-        model::fit_hd_reference_canvas(hd_src.data(), 20, 16, 256, 256, f_tiny.crop_x, f_tiny.crop_y, 20, 16);
-    require(hd_boxed.size() == std::size_t(256) * 256 * 3 && hd_boxed[0] == 180 && hd_boxed.back() == 180,
-            "fit_hd_reference_canvas fits inside visible crop box and edge-pads");
   }
 }
 
@@ -1207,8 +999,7 @@ int main() {
   test_stage2_geometry_sheet_mp_and_audio_resolve();
   test_stage2_canvas_lock_binary_and_soft_mask();
   test_vram_planner_and_c_api_null_guards();
-  test_refvsr_probe_options_and_schedule();
-  test_refvsr_hd_reference_anchor_and_no_kf();
+  test_refvsr_probe_autodetect_and_schedule();
   test_refvsr_framing_and_ref_sizing();
   return 0;
 }

@@ -175,6 +175,8 @@ void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode au
                              std::vector<float>& stage1_audio_state,
                              std::vector<std::vector<float>>& stage1_step_noise_audio,
                              model::Request& stage2_req) noexcept;
+void resolve_latent_upscaler_mode(model::LatentUpscalerSpec& spec, bool has_spatial_residual,
+                                  bool emit_log = false);
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common);
 TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head);
 void apply_stage2_canvas_lock(std::span<const float> lifted, engine::Canvas& canvas);

@@ -601,6 +601,11 @@ UpscalerMemPlan plan_upscaler_memory(const LatentUpscalerConfig& cfg, int t, int
           .total_vram_bytes = cfg.stream_weight_bytes + act1};
 }
 
+bool LatentUpscaler::has_spatial_residual(const Safetensors& st) noexcept {
+  return st.has("spatial_residual.depthwise.weight") || st.has("spatial_residual.depthwise.bias") ||
+         st.has("spatial_residual.pointwise.weight") || st.has("spatial_residual.pointwise.bias");
+}
+
 LatentUpscalerConfig LatentUpscaler::probe(const Safetensors& st) {
   static constexpr const char* k_req[] = {"conv_in.weight",           "conv_in.bias",
                                           "in_blocks.0.emb_layers.1.weight", "in_blocks.1.dwconv.weight",
@@ -652,9 +657,7 @@ LatentUpscalerConfig LatentUpscaler::probe(const Safetensors& st) {
                         cfg.max_raw_conv_bytes);
   if (cfg.temporal_kernel <= 0) throw std::runtime_error("latent_upscaler: missing TemporalConv block");
 
-  const bool any_sr = st.has("spatial_residual.depthwise.weight") || st.has("spatial_residual.depthwise.bias") ||
-                      st.has("spatial_residual.pointwise.weight") || st.has("spatial_residual.pointwise.bias");
-  if (any_sr) {
+  if (has_spatial_residual(st)) {
     expect_float(st, "spatial_residual.depthwise.weight", {channels, 1, 1, 3, 3});
     expect_float(st, "spatial_residual.depthwise.bias", {channels});
     expect_float(st, "spatial_residual.pointwise.weight", {channels, channels, 1, 1, 1});

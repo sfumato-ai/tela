@@ -3,7 +3,6 @@
 #include "core/log.h"
 #include "core/perf.h"
 #include "engine/inpaint.h"
-#include "engine/media.h"
 #include "models/common/fit.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
@@ -20,99 +19,6 @@
 #include <vector>
 
 namespace tela::model {
-namespace {
-
-constexpr double k_hd_plane1_offset = 5.0 / 3.0;
-
-std::vector<float> patchify_hd_latent(std::span<const float> latent, int t, int h, int w) {
-  const int rows_h = h / patch;
-  const int rows_w = w / patch;
-  const int width = latent_channels * patch * patch;
-  std::vector<float> rows(std::size_t(t) * rows_h * rows_w * width);
-  for (int c = 0; c < latent_channels; ++c) {
-    for (int k = 0; k < t; ++k) {
-      for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-          rows[((std::size_t(k) * rows_h + y / patch) * rows_w + x / patch) * width + c * patch * patch +
-               (y % patch) * patch + x % patch] = latent[((std::size_t(c) * t + k) * h + y) * w + x];
-        }
-      }
-    }
-  }
-  return rows;
-}
-
-layout::Layout prepend_hd_prefix_layout(const layout::Layout& base, int prefix_t, int skip_cond_rows = 0) {
-  if (base.segments.empty() || base.segments.front().kind != layout::Kind::text)
-    throw std::runtime_error("hd_reference: layout must start with a text segment");
-  const auto vid_it = std::find_if(base.segments.begin(), base.segments.end(),
-                                   [](const layout::Segment& seg) { return seg.kind == layout::Kind::video; });
-  if (vid_it == base.segments.end())
-    throw std::runtime_error("hd_reference: layout has no video segment");
-
-  const int ph = vid_it->h;
-  const int pw = vid_it->w;
-  const int frame_rows = ph * pw;
-  const int prefix_rows = prefix_t * frame_rows;
-  const auto pos_of = [&](int row) { return base.positions.data() + std::size_t(base.engine_row[std::size_t(row)]) * 3; };
-  const double orig_t0 = pos_of(vid_it->begin)[0];
-
-  std::vector<layout::Segment> segments;
-  segments.reserve(base.segments.size() + 1);
-  std::vector<double> positions;
-  positions.reserve(std::size_t(base.rows + prefix_rows) * 3);
-
-  const layout::Segment& text_seg = base.segments.front();
-  const int text_n = text_seg.end - text_seg.begin;
-  segments.push_back({0, text_n, layout::Kind::text, 0, 0, 0, false});
-  for (int r = text_seg.begin; r < text_seg.end; ++r) {
-    const double* p = pos_of(r);
-    positions.insert(positions.end(), {p[0], p[1], p[2]});
-  }
-
-  int cursor = text_n;
-  auto emit_hd_prefix = [&] {
-    segments.push_back({cursor, cursor + prefix_rows, layout::Kind::cond, prefix_t, ph, pw, false});
-    for (int k = 0; k < prefix_t; ++k) {
-      const double t_coord = orig_t0 + (k == 0 ? 0.0 : k_hd_plane1_offset * double(k));
-      for (int cell = 0; cell < frame_rows; ++cell) {
-        const double* sp = pos_of(vid_it->begin + cell);
-        positions.insert(positions.end(), {t_coord, sp[1], sp[2]});
-      }
-    }
-    cursor += prefix_rows;
-  };
-
-  int skipped_cond = 0;
-  bool emitted_hd = false;
-  for (std::size_t si = 1; si < base.segments.size(); ++si) {
-    const layout::Segment& seg = base.segments[si];
-    const int n = seg.end - seg.begin;
-    const bool is_leading_kf = !emitted_hd && seg.kind == layout::Kind::cond && skipped_cond < skip_cond_rows;
-    if (!emitted_hd && !is_leading_kf) {
-      TELA_CHECK(skipped_cond == skip_cond_rows, "hd_reference: keyframe cond rows do not align with segment boundary");
-      emit_hd_prefix();
-      emitted_hd = true;
-    }
-    const double t_shift = (is_leading_kf || seg.kind == layout::Kind::video || seg.kind == layout::Kind::audio)
-                               ? k_refvsr_hd_rope_shift
-                               : 0.0;
-    segments.push_back({cursor, cursor + n, seg.kind, seg.t, seg.h, seg.w, seg.is_sparse});
-    for (int r = seg.begin; r < seg.end; ++r) {
-      const double* p = pos_of(r);
-      positions.insert(positions.end(), {p[0] + t_shift, p[1], p[2]});
-    }
-    cursor += n;
-    if (is_leading_kf) skipped_cond += n;
-  }
-  if (!emitted_hd) {
-    TELA_CHECK(skipped_cond == skip_cond_rows, "hd_reference: keyframe cond rows do not align with segment boundary");
-    emit_hd_prefix();
-  }
-  return layout::regroup(segments, positions, base.tags);
-}
-
-}
 
 std::vector<float> refvsr_sigma_schedule(float sigma, int steps, float shift) {
   TELA_CHECK(steps == 1 || steps == 2, "refvsr_sigma_schedule: steps must be 1 or 2");
@@ -128,62 +34,6 @@ std::vector<float> refvsr_sigma_schedule(float sigma, int steps, float shift) {
   }
   sigmas[std::size_t(steps)] = 0.f;
   return sigmas;
-}
-
-std::vector<std::uint8_t> fit_hd_reference_canvas(const std::uint8_t* rgb, int src_w, int src_h, int dst_w, int dst_h,
-                                                  int crop_x, int crop_y, int crop_w, int crop_h) {
-  TELA_CHECK(rgb != nullptr && src_w > 0 && src_h > 0 && dst_w > 0 && dst_h > 0,
-             "fit_hd_reference_canvas: invalid image dimensions");
-  const int vw = crop_w > 0 ? crop_w : dst_w;
-  const int vh = crop_h > 0 ? crop_h : dst_h;
-  TELA_CHECK(crop_x >= 0 && crop_y >= 0 && crop_x + vw <= dst_w && crop_y + vh <= dst_h,
-             "fit_hd_reference_canvas: visible crop box out of bounds");
-  const double scale = std::min(double(vw) / double(src_w), double(vh) / double(src_h));
-  const int rw = std::clamp(int(std::nearbyint(scale * double(src_w))), 1, vw);
-  const int rh = std::clamp(int(std::nearbyint(scale * double(src_h))), 1, vh);
-  const std::vector<std::uint8_t> resized = vae::fit_sheet(rgb, src_w, src_h, rw, rh);
-  const int left = crop_x + (vw - rw) / 2;
-  const int top = crop_y + (vh - rh) / 2;
-  std::vector<std::uint8_t> out(std::size_t(dst_h) * dst_w * 3);
-  for (int y = 0; y < dst_h; ++y) {
-    const int sy = std::clamp(y - top, 0, rh - 1);
-    const std::uint8_t* src_row = resized.data() + std::size_t(sy) * rw * 3;
-    std::uint8_t* dst_row = out.data() + std::size_t(y) * dst_w * 3;
-    for (int x = 0; x < dst_w; ++x) {
-      const int sx = std::clamp(x - left, 0, rw - 1);
-      std::memcpy(dst_row + std::size_t(x) * 3, src_row + std::size_t(sx) * 3, 3);
-    }
-  }
-  return out;
-}
-
-void apply_hd_reference_anchor(Request& req, std::span<const float> hd_latent, int prefix_t) {
-  TELA_CHECK(prefix_t == k_refvsr_hd_prefix_t, "apply_hd_reference_anchor: prefix_t must be 2");
-  TELA_CHECK(req.video_t > 0 && req.video_h >= patch && req.video_w >= patch && (req.video_h % patch) == 0 &&
-                 (req.video_w % patch) == 0,
-             "apply_hd_reference_anchor: invalid request video latent shape");
-  const std::size_t want_floats = std::size_t(latent_channels) * prefix_t * req.video_h * req.video_w;
-  TELA_CHECK(hd_latent.size() == want_floats, "apply_hd_reference_anchor: hd_latent size mismatch");
-
-  const std::vector<float> hd_rows = patchify_hd_latent(hd_latent, prefix_t, req.video_h, req.video_w);
-  const int insert_rows = req.layout_no_kf.rows > 0 ? req.cond_video_no_kf_rows : 0;
-  const std::size_t insert_floats = std::size_t(insert_rows) * std::size_t(video_in);
-  TELA_CHECK(insert_floats <= req.cond_video.size(), "apply_hd_reference_anchor: cond_video_no_kf_rows out of bounds");
-
-  req.layout = prepend_hd_prefix_layout(req.layout, prefix_t, insert_rows);
-  if (req.layout_uncond.rows > 0)
-    req.layout_uncond = prepend_hd_prefix_layout(req.layout_uncond, prefix_t, insert_rows);
-  if (req.layout_no_kf.rows > 0) req.layout_no_kf = prepend_hd_prefix_layout(req.layout_no_kf, prefix_t, 0);
-  if (req.layout_uncond_no_kf.rows > 0)
-    req.layout_uncond_no_kf = prepend_hd_prefix_layout(req.layout_uncond_no_kf, prefix_t, 0);
-
-  std::vector<float> merged;
-  merged.reserve(hd_rows.size() + req.cond_video.size());
-  merged.insert(merged.end(), req.cond_video.begin(), req.cond_video.begin() + std::ptrdiff_t(insert_floats));
-  merged.insert(merged.end(), hd_rows.begin(), hd_rows.end());
-  merged.insert(merged.end(), req.cond_video.begin() + std::ptrdiff_t(insert_floats), req.cond_video.end());
-  req.cond_video = std::move(merged);
-  req.cond_is_clean = true;
 }
 
 }
@@ -361,8 +211,8 @@ void crop_refvsr_decoded(const RefvsrFraming& f, std::span<const float> orig_aud
 
 plan::Settings stage2_attention(const model::Options& opts, const plan::Settings& base) noexcept {
   plan::Settings out = base;
-  if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr && opts.latent_upscaler.sigma <= 0.5f &&
-      !out.warmup_explicit) {
+  const float refvsr_sigma = opts.latent_upscaler.denoise > 0.f ? opts.latent_upscaler.denoise : 0.5f;
+  if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr && refvsr_sigma <= 0.5f && !out.warmup_explicit) {
     out.warmup = 0.f;
   }
   return out;
@@ -393,6 +243,25 @@ void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode au
   }
 }
 
+void resolve_latent_upscaler_mode(model::LatentUpscalerSpec& spec, bool has_spatial_residual, bool emit_log) {
+  if (!spec.active()) return;
+  if (has_spatial_residual) {
+    if (spec.mode == model::LatentUpscaleMode::split)
+      throw engine::ValidationError(
+          "latent-upscaler: TaoMate-RefVSR upsampler cannot be combined with :<S1>+<S2> split mode",
+          "latent-upscaler");
+    spec.mode = model::LatentUpscaleMode::refvsr;
+    if (spec.denoise <= 0.f) spec.denoise = 0.5f;
+    if (emit_log)
+      log("latent_upscaler",
+          std::format("auto-detected TaoMate-RefVSR upsampler (denoise={:g} steps={})", spec.denoise,
+                      spec.refvsr_steps));
+  } else if (spec.has_explicit_steps) {
+    throw engine::ValidationError("latent-upscaler: :steps=<1|2> is only supported on TaoMate-RefVSR upsamplers",
+                                  "latent-upscaler");
+  }
+}
+
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common) {
   const auto& lu = parsed.latent_upscaler;
   if (lu.active() && common.upscaler.has_value())
@@ -419,15 +288,8 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
   if (lu.active() && (!parsed.canvas.empty() || !parsed.mask.empty()) && !stage2_mask_lock && !refvsr_canvas)
     throw engine::ValidationError(
         "latent-upscaler: --canvas/--mask needs a two-stage mode (:<S1>+<S2> or :denoise=<d>), a media --canvas and "
-        "a --mask (or :refvsr with --canvas and no --mask)",
+        "a --mask (or a TaoMate-RefVSR upsampler with --canvas and no --mask)",
         "latent-upscaler");
-  if (!parsed.hd_reference.empty()) {
-    if (!lu.active() || lu.mode != model::LatentUpscaleMode::refvsr)
-      throw engine::ValidationError("hd-reference: requires --latent-upscaler <ckpt>:refvsr", "hd-reference");
-    if (parsed.pack.is_remake || !parsed.mask.empty() || parsed.pack.is_facefix)
-      throw engine::ValidationError("hd-reference: cannot be combined with --remake, --mask, or --facefix",
-                                    "hd-reference");
-  }
   if (lu.active() && lu.mode != model::LatentUpscaleMode::upscale_only && !parsed.controlnet.empty())
     throw engine::ValidationError(
         "latent-upscaler: two-stage split/refine mode cannot be combined with --controlnet (use upscale-only :x2)",
@@ -498,9 +360,10 @@ TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::St
     return p;
   }
   if (spec.mode == model::LatentUpscaleMode::refvsr) {
+    const float sigma = spec.denoise > 0.f ? spec.denoise : 0.5f;
     p.stage1_knots = opts.pack.knots;
-    p.stage2_knots = model::refvsr_sigma_schedule(spec.sigma, spec.refvsr_steps, opts.pack.shift_video);
-    p.split_sigma = spec.sigma;
+    p.stage2_knots = model::refvsr_sigma_schedule(sigma, spec.refvsr_steps, opts.pack.shift_video);
+    p.split_sigma = sigma;
     return p;
   }
 
@@ -555,7 +418,6 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   s.eff_pack.knots = s.two_stage.stage1_knots;
 
   if (opts.latent_upscaler.mode == model::LatentUpscaleMode::upscale_only) return;
-  if (!opts.hd_reference.empty()) engine::check_file(opts.hd_reference, "hd_reference");
 
   tela_inputs eff2 = s.eff;
   eff2.width = w2;
@@ -583,9 +445,6 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   const plan::Settings attn2 = stage2_attention(opts, s.eff_attn);
   const engine::WindowPlan wplan2 = plan_h3_windows(opts, model, g2, s.refmod_blocks, attn2, steps2,
                                                     eff2.cfg_scale, !opts.dwd_adapter.empty());
-  if (!opts.hd_reference.empty() && wplan2.is_windowed())
-    throw engine::ValidationError("hd-reference: --hd-reference is not supported with windowed MultiDiffusion",
-                                  "hd-reference");
   engine::check_render_compat(
       g2, wplan2,
       {.has_dwd_adapter = !opts.dwd_adapter.empty(),
@@ -784,33 +643,6 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   const std::size_t eff_budget = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
   pack_request_from_encoded(opts, model, codecs, enc2, s.stage2_has_guide, s.stage2_is_pcrg,
                             s.stage2_gazes ? &*s.stage2_gazes : nullptr, s.stage2_gaze_ms, eff_budget, stream, s, out);
-  if (!opts.hd_reference.empty()) {
-    if (s.wplan.is_windowed())
-      throw engine::ValidationError("hd-reference: --hd-reference is not supported with windowed MultiDiffusion",
-                                    "hd-reference");
-    const auto hd_t0 = Clock::now();
-    const engine::Picture hd_pic = engine::read_picture(opts.hd_reference);
-    const RefvsrFraming& rf = s.canvas.refvsr_framing;
-    const std::vector<std::uint8_t> hd_frame =
-        rf.active
-            ? model::fit_hd_reference_canvas(hd_pic.rgb.data(), hd_pic.width, hd_pic.height, s.two_stage.target_width,
-                                             s.two_stage.target_height, rf.crop_x, rf.crop_y, rf.out_width,
-                                             rf.out_height)
-            : model::fit_hd_reference_canvas(hd_pic.rgb.data(), hd_pic.width, hd_pic.height, s.two_stage.target_width,
-                                             s.two_stage.target_height);
-    std::vector<std::uint8_t> hd_clip(hd_frame.size() * std::size_t(model::k_refvsr_hd_prefix_frames));
-    for (int f = 0; f < model::k_refvsr_hd_prefix_frames; ++f)
-      std::memcpy(hd_clip.data() + std::size_t(f) * hd_frame.size(), hd_frame.data(), hd_frame.size());
-    ScopeGuard fin_hd{[&] { codecs.finish_encode(); }};
-    const std::size_t hd_need = codecs.canvas_encode_scratch_bytes(
-        model::k_refvsr_hd_prefix_frames, s.two_stage.target_height, s.two_stage.target_width);
-    ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, hd_need, std::size_t(512) << 20, "hd_reference");
-    const std::vector<float> hd_latent = codecs.encode_canvas(
-        hd_clip.data(), model::k_refvsr_hd_prefix_frames, s.two_stage.target_height, s.two_stage.target_width,
-        model.arena, stream);
-    model::apply_hd_reference_anchor(s.request, hd_latent, model::k_refvsr_hd_prefix_t);
-    out.encode_ms += since_ms(hd_t0);
-  }
   apply_split_audio_carry(opts.latent_upscaler.mode, s.eff_pack.audio_mode, s1_stop, stage1_res.audio_state,
                           stage1_step_noise_audio, s.wplan.is_windowed() ? s.wpacked.base_request : s.request);
   if (!s.wplan.is_windowed()) {

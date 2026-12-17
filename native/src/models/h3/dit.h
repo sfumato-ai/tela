@@ -76,7 +76,6 @@ struct Request {
   int cond_video_no_kf_rows = 0;
   int cond_audio_no_kf_rows = 0;
   bool diff_diffusion = false;
-  bool cond_is_clean = false;
   int min_timesteps = 0, min_ranges = 0;
   bool force_row_mod = false, force_video_head_t = false, force_audio_head_t = false;
   int stop_after_step = 0;

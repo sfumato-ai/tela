@@ -82,26 +82,26 @@ tela render ... --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.saf
 tela render ... --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:size=1920x1088
 ```
 
-Modifiers are shared with `docs/cli.md` section 10e: `:<S1>+<S2>`, `:split=<sigma>`, `:refvsr`,
-`:sigma=<f>`, `:steps=<1|2>`, `:size=<WxH>`, `:x<scale>`, `:denoise=<d>`, `off|none`. `--steps`
+Modifiers are shared with `docs/cli.md` section 10e: `:<S1>+<S2>`, `:split=<sigma>`,
+`:denoise=<d>`, `:steps=<1|2>`, `:size=<WxH>`, `:x<scale>`, `off|none`. `--steps`
 must equal `S1+S2` (or match the `--knots` count), and `:size` needs both edges on multiples of 32.
 
-### TaoMate-RefVSR 2K upscaling (`:refvsr`)
+### TaoMate-RefVSR 2K upscaling
 
-Use `:refvsr` with the TaoMate-RefVSR LoRA and spatial-residual latent upsampler for native 2K video
-super-resolution on MiniMax-H3. It defaults to `sigma=0.5`, `2` Euler steps, and automatic
-`--spark-warmup 0` whenever `--spark on` is passed without an explicit warmup. Pass `--canvas` to
-upscale an existing clip directly with locked audio, or omit `--canvas` to generate stage 1 first.
-Optional `--hd-reference <image>` prepends a 2-plane HD RoPE anchor on single-pass runs.
+Pass the TaoMate-RefVSR LoRA and spatial-residual latent upsampler via `--latent-upscaler upsampler.safetensors:x2`.
+`tela` auto-detects the spatial-residual checkpoint and activates RefVSR refinement with default
+`:denoise=0.5`, `2` Euler steps (`:steps=1|2`), locked audio, and automatic `--spark-warmup 0`
+whenever `--spark on` is passed without an explicit warmup. Pass `--canvas` to upscale an existing
+clip directly, or omit `--canvas` to generate stage 1 first.
 
 ```bash
-# Standalone 2x RefVSR 2K video upscale with Spark and optional HD anchor
+# Standalone 2x RefVSR 2K video upscale with Spark
 tela render \
   --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 \
   --lora adapter.safetensors:1.0 \
-  --latent-upscaler upsampler.safetensors:refvsr:x2 --spark on \
-  --canvas clip.mp4 --ref face.png --hd-reference first_hd.png \
+  --latent-upscaler upsampler.safetensors:x2 --spark on \
+  --canvas clip.mp4 --ref face.png \
   --prompt @prompt.txt -o clip_refvsr_2k.mp4
 ```
 

@@ -238,13 +238,13 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
   tela render --sampler euler --steps 28 --size 1536x2048 --frames 1 --spectral on \
     --prompt @/abs/still_prompt.txt -o /abs/still_spectral.png
   ```
-- **TaoMate-RefVSR 2K upscaling (`--latent-upscaler ...:refvsr` & `--hd-reference`):** Native latent-space 2K super-resolution using the RefVSR LoRA and spatial-residual upsampler. Defaults to `sigma=0.5`, `2` Euler steps, and automatic `--spark-warmup 0` when `--spark on` is set without an explicit warmup. Pass `--canvas <clip.mp4>` to upscale an existing clip directly with locked audio, or omit `--canvas` to chain after stage-1 generation. Optional `--hd-reference <image>` adds a 2-plane HD RoPE anchor on single-pass runs. Measured on RTX 3090: `1.83×` faster than SeedVR2 7B at `46.11 dB` parity; fits in `--vram-budget 12gb` at `11.13 GiB` peak VRAM with zero DiT slowdown:
+- **TaoMate-RefVSR 2K upscaling (`--latent-upscaler upsampler.safetensors:x2`):** Native latent-space 2K super-resolution using the RefVSR LoRA and spatial-residual upsampler, auto-detected from the upsampler checkpoint. Defaults to `:denoise=0.5`, `2` Euler steps (`:steps=1|2`), locked canvas audio, and automatic `--spark-warmup 0` when `--spark on` is set without an explicit warmup. Pass `--canvas <clip.mp4>` to upscale an existing clip directly, or omit `--canvas` to chain after stage-1 generation. Measured on RTX 3090: `1.83×` faster than SeedVR2 7B at `46.11 dB` parity; fits in `--vram-budget 12gb` at `11.13 GiB` peak VRAM with zero DiT slowdown:
   ```bash
   tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
     --quant dit=int8 --quant text=int8 \
     --lora adapter.safetensors:1.0 \
-    --latent-upscaler upsampler.safetensors:refvsr:x2 --spark on \
-    --canvas /abs/clip.mp4 --ref /abs/face.png --hd-reference /abs/first_hd.png \
+    --latent-upscaler upsampler.safetensors:x2 --spark on \
+    --canvas /abs/clip.mp4 --ref /abs/face.png \
     --prompt @/abs/prompt.txt -o /abs/clip_refvsr_2k.mp4
   ```
 

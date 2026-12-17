@@ -148,7 +148,7 @@ See [`skills/tela/tasks/image-edit.md`](skills/tela/tasks/image-edit.md) for the
 
 - **RelayVSR (`--upscaler relayvsr` / `relayvsr-x4`):** 1-step keyframe `INT8-ConvRot` Wan2.2-5B DiT + per-frame Flash VAE using shared zero-spill WMMA 2D sliding-window attention (`kernels/attn/window2d.cu`). Runs at **`×2` or `×4`** from the matching checkpoint. Upscales 73 frames (`736×1312 → 1472×2624`) in **`3.07 s`** (`auto`, `5.97 GiB`) or **`2.81 s`** (`--vram-budget 3gb`, **`2.61 GiB`**, bit-exact) — **`2.63×–2.87×` faster than ComfyUI (`8.07 s`)** at `41.02 dB` / `0.983` SSIM, and **`0.88 s`** on 2D stills (`2244×2804`).
 - **SeedVR2 (`--upscaler seedvr2` / `seedvr2-7b`):** 1-step 3D shifted-window NaDiT + causal 3D EMA VAE + CIELAB/wavelet color matching. Defaults to **`×2` + `INT8-ConvRot`** (native pre-quantized 3B, or automatic on-the-fly ConvRot-256 INT8 on 7B Sharp FP16; pass `:quant=bf16` for BF16) — running **`1.75×–2.02×` faster than ComfyUI** (`62.7 s` 3B / `66.5 s` 7B INT8 / `76.8 s` 7B BF16 vs `116.9 s` / `134.5 s` on 73f `1472×2624`), and **`2.60–4.61 s`** on 2D stills.
-- **TaoMate-RefVSR (`--latent-upscaler upsampler.safetensors:refvsr:x2`):** Native C++20/CUDA port of [`TaoLiveAIGC/TaoMate-RefVSR`](https://huggingface.co/TaoLiveAIGC/TaoMate-RefVSR) (`3D` latent upsampler + rank-128 Ref2VA LoRA + 2-step Euler refinement with locked audio and optional `--hd-reference` first-frame conditioning). Upscales 73 frames (`576×1024 → 1152×2048` 2K) in **`32.6 s` total (`0.76 s` lift, `18.3 s` DiT) on RTX 4090**, **`73.1 s` on RTX 3090** (`1.83×` faster than SeedVR2 7B), and fits inside `--vram-budget 12gb` (`11.13 GiB` peak, zero DiT slowdown).
+- **TaoMate-RefVSR (`--latent-upscaler upsampler.safetensors:x2`):** Native C++20/CUDA port of [`TaoLiveAIGC/TaoMate-RefVSR`](https://huggingface.co/TaoLiveAIGC/TaoMate-RefVSR), auto-detected from the upsampler checkpoint (`3D` spatial-residual latent upsampler + rank-128 Ref2VA LoRA + 2-step Euler refinement with locked audio). Upscales 73 frames (`576×1024 → 1152×2048` 2K) in **`32.6 s` total (`0.76 s` lift, `18.3 s` DiT) on RTX 4090**, **`73.1 s` on RTX 3090** (`1.83×` faster than SeedVR2 7B), and fits inside `--vram-budget 12gb` (`11.13 GiB` peak, zero DiT slowdown).
 
 All renders below ran on **RTX 4090 (`sm_89`)** with `0` hot register spills and `0.00 MiB` VRAM leak; click any preview for the full-resolution MP4 with audio (or PNG):
 
@@ -175,11 +175,11 @@ tela render --checkpoint minimax_h3_image_pruned_int8_convrot.safetensors \
   --frames 1 --size 1024x1376 --prompt @prompt.txt \
   --upscaler relayvsr -o out_2x.png
 
-# 3. TaoMate-RefVSR: 2K reference-guided H3 video upscaling (32.6 s on RTX 4090, fits in 12 GB VRAM)
+# 3. TaoMate-RefVSR: 2K reference-guided H3 video upscaling (auto-detected from upsampler; 32.6 s on RTX 4090, fits in 12 GB VRAM)
 tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 \
   --lora none --lora adapter.safetensors:1.0 \
-  --latent-upscaler upsampler.safetensors:refvsr:x2 \
+  --latent-upscaler upsampler.safetensors:x2 \
   --canvas clip_576x1024.mp4 --ref sheet.png:0.92mp \
   --spark on --prompt @prompt.txt -o clip_2k.mp4
 ```

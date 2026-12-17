@@ -49,8 +49,8 @@ struct LatentUpscalerSpec {
   int stage2_steps = 0;
   float split_sigma = 0.f;
   float denoise = 0.f;
-  float sigma = 0.5f;
   int refvsr_steps = 2;
+  bool has_explicit_steps = false;
   float scale = 2.0f;
   int width = 0, height = 0;
   bool active() const noexcept { return !checkpoint.empty(); }
@@ -82,7 +82,6 @@ struct Options : engine::Options {
   engine::WindowBlend window_blend{};
   std::filesystem::path dwd_adapter;
   LatentUpscalerSpec latent_upscaler;
-  std::filesystem::path hd_reference;
   int stop_after_step = 0;
   std::filesystem::path plato_key;
   std::filesystem::path first_frame;
