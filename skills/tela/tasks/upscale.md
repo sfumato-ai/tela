@@ -61,8 +61,7 @@ tela render \
 
 `--upscaler` above resamples decoded pixels at the end of the run. `--latent-upscaler` instead lifts
 the **video latents** between two sampling stages, so stage 2 keeps generating at the larger size.
-Accepted by `render` but not listed in `tela render --help`; bare filenames resolve inside
-`latent_upscale_models/` under the model roots.
+Bare filenames resolve inside `latent_upscale_models/` under the model roots.
 
 Use it when you need new detail at the target resolution, not just a resampled frame. Cost is
 2-4x a plain run, so cheap stills and thumbnail passes belong on `--upscaler`.
@@ -83,9 +82,31 @@ tela render ... --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.saf
 tela render ... --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:size=1920x1088
 ```
 
-Modifiers are shared with `docs/cli.md` section 10e: `:<S1>+<S2>`, `:split=<sigma>`, `:size=<WxH>`,
-`:x<scale>`, `:denoise=<d>`, `off|none`. `--steps` must equal `S1+S2` (or match the `--knots` count),
-and `:size` needs both edges on multiples of 32.
+Modifiers are shared with `docs/cli.md` section 10e: `:<S1>+<S2>`, `:split=<sigma>`, `:refvsr`,
+`:sigma=<f>`, `:steps=<1|2>`, `:size=<WxH>`, `:x<scale>`, `:denoise=<d>`, `off|none`. `--steps`
+must equal `S1+S2` (or match the `--knots` count), and `:size` needs both edges on multiples of 32.
+
+### TaoMate-RefVSR 2K upscaling (`:refvsr`)
+
+Use `:refvsr` with the TaoMate-RefVSR LoRA and spatial-residual latent upsampler for native 2K video
+super-resolution on MiniMax-H3. It defaults to `sigma=0.5`, `2` Euler steps, and automatic
+`--spark-warmup 0` whenever `--spark on` is passed without an explicit warmup. Pass `--canvas` to
+upscale an existing clip directly with locked audio, or omit `--canvas` to generate stage 1 first.
+Optional `--hd-reference <image>` prepends a 2-plane HD RoPE anchor on single-pass runs.
+
+```bash
+# Standalone 2x RefVSR 2K video upscale with Spark and optional HD anchor
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 \
+  --lora adapter.safetensors:1.0 \
+  --latent-upscaler upsampler.safetensors:refvsr:x2 --spark on \
+  --canvas clip.mp4 --ref face.png --hd-reference first_hd.png \
+  --prompt @prompt.txt -o clip_refvsr_2k.mp4
+```
+
+Measured on RTX 3090: `1.83×` faster than SeedVR2 7B at `46.11 dB` parity, and fits cleanly in
+`--vram-budget 12gb` at `11.13 GiB` peak VRAM with zero DiT slowdown.
 
 **Choosing a path for long clips.** Split mode holds stage 1 at step `S1` through an internal
 `--stop-after-step`, and the windowed sampler rejects that, so **split cannot run with

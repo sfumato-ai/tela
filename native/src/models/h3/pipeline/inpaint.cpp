@@ -167,6 +167,20 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
     eff.width = canvas.width, eff.height = canvas.height, eff.frames = canvas.frames;
     return;
   }
+  if (!pack.is_lock_video && opts.latent_upscaler.active() &&
+      opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr) {
+    cm = engine::inpaint::load_canvas(media_path, eff.frames > 0 ? eff.frames : 0);
+    init_refvsr_canvas(cm.frames.data(), cm.count, cm.width, cm.height, opts.latent_upscaler, "canvas", eff, canvas);
+    if (cm.audio_samples > 0 && cm.audio_rate > 0 && cm.audio.size() >= std::size_t(cm.audio_samples) * 2) {
+      canvas.audio = std::move(cm.audio);
+      canvas.audio_samples = cm.audio_samples;
+      canvas.audio_rate = cm.audio_rate;
+      canvas.encode_audio_locked = true;
+      cm.audio_samples = 0;
+      cm.audio_rate = 0;
+    }
+    return;
+  }
   const int max_frames = eff.frames > 0 ? engine::round_up_frames(eff.frames) : 0;
   cm = engine::inpaint::load_canvas(media_path, max_frames);
   int full_frames = 1;
@@ -218,27 +232,48 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
 
 void encode_canvas(const model::Options& opts, model::Model& model, engine::Codecs& codecs, const engine::Geometry& g,
                    CanvasState& canvas, cudaStream_t stream, engine::RenderResult& out) {
-  if (!canvas.active || !canvas.encoded.latent.empty()) return;
+  if (!canvas.active) return;
+  const bool need_vid = canvas.encoded.latent.empty();
+  const bool need_aud = canvas.encode_audio_locked && canvas.encoded.audio_latent.empty() &&
+                        canvas.audio_samples > 0 && canvas.audio_rate > 0 && g.audio_t > 0;
+  if (!need_vid && !need_aud) return;
   const auto c0 = Clock::now();
-  const std::uint8_t* rgb = canvas.crop_plan.active ? canvas.render_rgb.data() : canvas.orig_rgb.data();
-  const std::span<const float> mask =
-      canvas.crop_plan.active ? std::span<const float>(canvas.render_mask) : std::span<const float>(canvas.orig_mask);
-  const std::size_t need = codecs.canvas_encode_scratch_bytes(g.frames, g.height, g.width);
-  ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, need, std::size_t(512) << 20);
-  canvas.encoded.latent = codecs.encode_canvas(rgb, g.frames, g.height, g.width, model.arena, stream);
-  canvas.encoded.t = g.video_t;
-  canvas.encoded.h = g.height / 16;
-  canvas.encoded.w = g.width / 16;
-  if (!mask.empty()) {
-    std::vector<int> starts;
-    const engine::inpaint::MaskGrid grid = engine::h3_mask_grid(g.frames, starts);
-    canvas.encoded.mask = engine::inpaint::reduce_mask_to_latent(mask, g.frames, g.height, g.width, grid);
+  if (need_vid) {
+    const std::uint8_t* rgb = canvas.crop_plan.active ? canvas.render_rgb.data() : canvas.orig_rgb.data();
+    const std::span<const float> mask =
+        canvas.crop_plan.active ? std::span<const float>(canvas.render_mask) : std::span<const float>(canvas.orig_mask);
+    const std::size_t need = codecs.canvas_encode_scratch_bytes(g.frames, g.height, g.width);
+    ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, need, std::size_t(512) << 20);
+    canvas.encoded.latent = codecs.encode_canvas(rgb, g.frames, g.height, g.width, model.arena, stream);
+    canvas.encoded.t = g.video_t;
+    canvas.encoded.h = g.height / 16;
+    canvas.encoded.w = g.width / 16;
+    if (!mask.empty()) {
+      std::vector<int> starts;
+      const engine::inpaint::MaskGrid grid = engine::h3_mask_grid(g.frames, starts);
+      canvas.encoded.mask = engine::inpaint::reduce_mask_to_latent(mask, g.frames, g.height, g.width, grid);
+    }
+  }
+  if (need_aud) {
+    ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, std::size_t(750) << 20, std::size_t(256) << 20);
+    const int orig_frames = canvas.refvsr_framing.active ? canvas.refvsr_framing.src_frames : g.frames;
+    const int max_samples = std::max(1, int(std::llround(double(orig_frames) * double(canvas.audio_rate) / 24.0)));
+    const int use_samples = std::min(canvas.audio_samples, max_samples);
+    canvas.encoded.audio_latent =
+        codecs.encode_audio_ref_aligned(canvas.audio.data(), use_samples, 2, canvas.audio_rate, g.audio_t, model.arena,
+                                        stream);
+    canvas.encoded.audio_t = g.audio_t;
   }
   out.encode_ms += since_ms(c0);
 }
 
 void composite_canvas(const CanvasState& canvas, const engine::MaskSpec& mask, engine::Decoded& decoded) {
-  if (!canvas.active || canvas.orig_mask.empty() || decoded.frames.empty()) return;
+  if (!canvas.active || decoded.frames.empty()) return;
+  if (canvas.refvsr_framing.active) {
+    crop_refvsr_decoded(canvas.refvsr_framing, canvas.audio, canvas.audio_samples, canvas.audio_rate, decoded);
+    return;
+  }
+  if (canvas.orig_mask.empty()) return;
   if (canvas.crop_plan.active) {
     if (decoded.width != canvas.crop_plan.render_w || decoded.height != canvas.crop_plan.render_h ||
         decoded.frame_count != canvas.frames)

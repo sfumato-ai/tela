@@ -859,7 +859,7 @@ Modulation assign_modulation(const Request& request, const StepView& view, float
       case layout::Kind::text: return t_v;
       case layout::Kind::video: return video;
       case layout::Kind::audio: return audio;
-      case layout::Kind::cond:
+      case layout::Kind::cond: return request.cond_is_clean ? 1.0f : std::max(t_v, request.visual_aug);
       case layout::Kind::ref_img: return std::max(t_v, request.visual_aug);
       case layout::Kind::cond_audio:
       case layout::Kind::ref_audio: return std::max(t_a, request.audio_aug);

@@ -513,7 +513,6 @@ tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
 # 10e. Native Latent Upscaler / SelfLift Split (two-stage generation at a higher resolution)
 # Lifts the video latents between two sampling stages instead of upscaling decoded pixels at the end.
 # Bare filenames resolve inside latent_upscale_models/ under the model roots (--models / $TELA_MODELS).
-# Accepted by `render`, but not listed in `tela render --help`.
 tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --spark on --spark-warmup 0 \
   --size 960x544 --frames 362 --steps 8 --audio generate --seed 777 \
@@ -523,6 +522,9 @@ tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
 # Modifiers (`--latent-upscaler <name|path|off>[:<modifier>...]`, all optional):
 #   :<S1>+<S2>      split mode: S1 steps at --size, latent lift, S2 steps at the lifted size.
 #                   --steps must equal S1+S2 (or match the --knots count).
+#   :refvsr         TaoMate-RefVSR mode: latent lift + 2-step Euler refinement (default sigma=0.5, steps=2).
+#   :sigma=<f>      override :refvsr start sigma in (0, 1] (default 0.5)
+#   :steps=<1|2>    override :refvsr Euler step count (default 2)
 #   :size=<WxH>     lifted latent size, both multiples of 32 (default: scale from :x<scale>, else upscale-only)
 #   :x<scale>       scale factor instead of an absolute WxH target
 #   :split=<sigma>  override the split sigma (needs :<S1>+<S2>; must be below the stage-1 final sigma)
@@ -538,6 +540,19 @@ tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
 #   960x544 -> 1920x1088 :6+2  DiT 259.3 s + 4.8 s lift, decode 39.1 s, peak_mib 31278
 #                               (resident=43/50, block-ring streaming, streamed=7/50)
 #   960x544 -> 1920x1088 :7+1  DiT 178.9 s + 4.8 s lift, decode 39.0 s, peak_mib 31198 (resident=43/50)
+
+# 10f. Native TaoMate-RefVSR 2K Upscaling (:refvsr + optional --hd-reference)
+# Defaults to sigma=0.5, 2 Euler steps, and automatic --spark-warmup 0 when --spark on is set.
+# Pass --canvas <clip.mp4> to upscale an existing video directly; omit --canvas to run stage-1 generation first.
+# Optional --hd-reference <image> prepends a 2-plane HD RoPE anchor at the upscaled target size.
+# Measured on RTX 3090: 1.83x faster than SeedVR2 7B at 46.11 dB parity; fits in --vram-budget 12gb
+# at 11.13 GiB peak VRAM with zero DiT slowdown.
+tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 \
+  --lora adapter.safetensors:1.0 \
+  --latent-upscaler upsampler.safetensors:refvsr:x2 --spark on \
+  --canvas clip.mp4 --ref face.png --hd-reference first_frame_hd.png \
+  --prompt @prompt.txt -o clip_refvsr_2k.mp4
 
 # 11a. Build a Reusable RefMod (bare -o name saves to $TELA_MODELS/refmods/dama.safetensors)
 tela refmod \
@@ -1110,6 +1125,8 @@ python3 tools/calibrate_plato_key.py \
 | `--cfg <float>` | `1.0` | Classifier-free guidance scale; `>1.0` enables `--prompt-neg` |
 | `--shift <V/A>` | `12/3` | Dual-clock video/audio flow shift; `12/3` for default and `pi-H3`, `6/3` for LightX2V 8-step FL2VA |
 | `--dwd-adapter <path>` | off | Full LakonLab [`pi-H3 1.5`](https://huggingface.co/Lakonik/pi-H3) `.safetensors`; loads all 544 tensors and bypasses the 2.4B Video VAE |
+| `--latent-upscaler <spec>` | off | H3 latent upscaler `<name\|path\|off>` resolving bare names in `latent_upscale_models/`. Supports `:<S1>+<S2>` split mode with optional `:split=<sigma>`, `:denoise=<d>` refine mode, `:refvsr` TaoMate-RefVSR mode (`sigma=0.5`, `2` Euler steps, automatic `--spark-warmup 0` under `--spark on`, override with `:sigma=<f>` and `:steps=<1\|2>`), and target sizing via `:x<scale>` or `:size=<WxH>` |
+| `--hd-reference <path>` | off | Optional high-resolution anchor image for `--latent-upscaler <ckpt>:refvsr`; encodes a 2-plane HD prefix at the target resolution and shifts video/audio RoPE accordingly. Single-pass only |
 | `--image-vae <mode\|path>` | `auto` | 2D FP16 `MiniMaxH3ImageVAE` for `--frames 1` stills only; `auto` prefers `ostris_h3_image_vae_fp16` and falls back to `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE |
 | `--vae <path>` | auto (`flux2-vae.safetensors` for Ideogram 4.6) | Explicit VAE `.safetensors` path or bare filename in `vae/` for model families using `--vae` (e.g. Ideogram 4.6 dev Flux.2 32-ch VAE) |
 | `--snapback [on\|off]` | **`on`** (Ideogram 4.6) | Ideogram 4.6 dev pixel-exact background preservation when editing a `--ref` image (`out.size == ref[0].size`, automatic when `--size` is omitted; applies `change_thr=15`, `blur_sigma=8`, `feather=60`, CIE Lab shade match). Pass `--snapback off` for global restyles or multi-ref compositions. Oversized `--ref` inputs (`>4096×4096` / `>16.7 MP`) automatically downscale and snap to multiples of 32 before encoding (`max_reference_tokens=20480`). |

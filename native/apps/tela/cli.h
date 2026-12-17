@@ -32,6 +32,7 @@ inline std::string usage_text() {
       "                   [--controlnet <file>[:strength[:start[:end]]]] [--control <image|video>]\n"
       "                   [--cuda-graph off|on|auto] [--swiglu-quant on|off] [--spark-reblock-reuse on|off] [--capture-hessians <dir>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p]\n"
       "                   [--upscaler <name|path|off>[:x<scale>][:vae=<path>][:quant=int8|bf16][:detail=<0..1>][:interval=<n>][:color-fix=lab|wavelet|adain|off][:batch=<4k+1>][:overlap=<n>][:tile=<px>][:tile-overlap=<px>][:noise=<f>][:seed=<n>]]\n"
+      "                   [--latent-upscaler <name|path|off>[:<S1>+<S2>|:refvsr|:denoise=<d>][:split=<sigma>|:sigma=<f>][:steps=<1|2>][:size=<WxH>|:x<scale>]] [--hd-reference <path>]\n"
       "                   [-o out.mp4|out.png|folder/] [--name <template>] [--metadata embed|sidecar|none] [--from <file.png|json|mp4|safetensors>] [--offline]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela refmod --ref <path>[:<size>|:match|:max] ... -o <name|path> [--name <label>] [--mask <path>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n"

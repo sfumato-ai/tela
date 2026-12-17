@@ -7,6 +7,7 @@
 #include "models/common/vram.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/dit_spectral.h"
+#include "models/h3/latent_upscaler.h"
 #include "models/h3/pack.h"
 #include "models/h3/prompt_format.h"
 #include "models/h3/refmod.h"
@@ -606,7 +607,48 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
     s.eff_pack.extend_width = probe.width, s.eff_pack.extend_height = probe.height;
   }
   engine::inpaint::CanvasMedia cm;
+  if (opts.latent_upscaler.active() && opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr &&
+      opts.canvas.empty() && !s.eff_pack.is_prompt_guide(0)) {
+    const std::vector<tela_video> in_guides = engine::input_guides(s.eff, s.eff_pack.audio_mode, false);
+    if (in_guides.size() == 1 && in_guides[0].rgb != nullptr && in_guides[0].frames >= 1) {
+      const tela_video& g0 = in_guides[0];
+      init_refvsr_canvas(g0.rgb, g0.frames, g0.width, g0.height, opts.latent_upscaler, "guide", s.eff, s.canvas);
+      if (g0.audio != nullptr && g0.audio_samples > 0 && g0.audio_rate > 0 && g0.audio_channels > 0) {
+        s.canvas.audio_samples = g0.audio_samples;
+        s.canvas.audio_rate = g0.audio_rate;
+        s.canvas.audio.resize(std::size_t(g0.audio_samples) * 2);
+        for (int i = 0; i < g0.audio_samples; ++i) {
+          s.canvas.audio[std::size_t(i) * 2] = g0.audio[std::size_t(i) * g0.audio_channels];
+          s.canvas.audio[std::size_t(i) * 2 + 1] =
+              g0.audio[std::size_t(i) * g0.audio_channels + (g0.audio_channels > 1 ? 1 : 0)];
+        }
+        s.canvas.encode_audio_locked = true;
+      }
+      if (s.eff.audio == g0.audio) {
+        s.eff.audio = nullptr;
+        s.eff.audio_samples = s.eff.audio_rate = s.eff.audio_channels = 0;
+      }
+      s.eff.guide = nullptr;
+      s.eff.guides = nullptr;
+      s.eff.guide_count = 0;
+      s.eff.guide_frames = 0;
+      s.eff.guide_width = 0;
+      s.eff.guide_height = 0;
+    }
+  }
   prepare_canvas(opts, s.eff_pack, s.eff, s.canvas, cm);
+  if (s.canvas.active && opts.latent_upscaler.active() &&
+      opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr) {
+    if (!s.eff_pack.sheet_megapixels) s.eff_pack.sheet_short_edge = model::k_refvsr_ref_short_edge;
+    if (s.canvas.encode_audio_locked) {
+      if (model.weights.has_audio && s.eff_pack.audio_mode != engine::AudioMode::none &&
+          engine::input_audios(s.eff).empty()) {
+        s.eff_pack.audio_mode = engine::AudioMode::locked_latent;
+      } else {
+        s.canvas.encode_audio_locked = false;
+      }
+    }
+  }
   if (s.canvas.active &&
       std::any_of(opts.guide_clips.begin(), opts.guide_clips.end(),
                   [](const engine::GuideClipSpec& gc) { return gc.mode == engine::AnchorMode::mask; }))
@@ -713,10 +755,12 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
       guide_audio_possible && s.geometry.audio_t > 0 &&
       std::any_of(opts.guide_clips.begin(), opts.guide_clips.end(),
                   [](const engine::GuideClipSpec& gc) { return gc.include_audio; });
+  const bool need_canvas_audio = s.canvas.active && s.canvas.encode_audio_locked &&
+                                 s.canvas.encoded.audio_latent.empty() && s.geometry.audio_t > 0;
   const bool need_audio = s.geometry.has_any_vae_audio() ||
                           (!skip_decode && s.eff_pack.needs_audio_decode() && s.geometry.audio_t > 0) ||
                           (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0) ||
-                          need_guide_clip_audio;
+                          need_guide_clip_audio || need_canvas_audio;
   codecs.check_required(need_video_enc, !skip_decode && !use_dwd && !need_image_dec && !s.eff_pack.is_lock_video,
                         need_image_dec, need_audio);
 

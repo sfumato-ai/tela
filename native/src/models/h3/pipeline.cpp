@@ -683,7 +683,8 @@ class H3Pipeline final : public engine::Pipeline {
     engine::Codecs::PrefetchGuard prep_guard;
     if (!s.two_stage.active) prep_guard = start_decode_prefetch();
 
-    model::Result dit_result = run_dit(s, in, stream, out);
+    model::Result dit_result;
+    if (!s.two_stage.skip_stage1_dit) dit_result = run_dit(s, in, stream, out);
     if (s.two_stage.active) {
       const bool run_stage2 =
           models::h3::run_latent_upscale_handoff(options_, model_, ensure_codecs(), dit_result, stream, s, out);

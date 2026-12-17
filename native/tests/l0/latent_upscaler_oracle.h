@@ -137,6 +137,50 @@ inline std::vector<double> resize_bilinear_f64(const std::vector<double>& x, int
   return out;
 }
 
+inline std::vector<double> spatial_dwconv3x3_silu_f64(const std::vector<double>& x, const std::vector<double>& w,
+                                                      const std::vector<double>& b, int t, int h, int width,
+                                                      int channels) {
+  std::vector<double> out(std::size_t(t) * h * width * channels, 0.0);
+  for (int f = 0; f < t; ++f) {
+    for (int oy = 0; oy < h; ++oy) {
+      for (int ox = 0; ox < width; ++ox) {
+        for (int c = 0; c < channels; ++c) {
+          double acc = b.empty() ? 0.0 : b[std::size_t(c)];
+          for (int kh = 0; kh < 3; ++kh) {
+            const int iy = oy + kh - 1;
+            if (iy < 0 || iy >= h) continue;
+            for (int kw = 0; kw < 3; ++kw) {
+              const int ix = ox + kw - 1;
+              if (ix < 0 || ix >= width) continue;
+              acc += x[((std::size_t(f) * h + iy) * width + ix) * channels + c] *
+                     w[std::size_t(c) * 9 + kh * 3 + kw];
+            }
+          }
+          out[((std::size_t(f) * h + oy) * width + ox) * channels + c] = silu_f64(acc);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+inline std::vector<double> spatial_residual_f64(const std::vector<double>& x, const std::vector<double>& dw_w,
+                                                const std::vector<double>& dw_b, const std::vector<double>& pw_w,
+                                                const std::vector<double>& pw_b, int t, int h, int width,
+                                                int channels) {
+  const std::vector<double> dw = spatial_dwconv3x3_silu_f64(x, dw_w, dw_b, t, h, width, channels);
+  std::vector<double> out = x;
+  const std::size_t thw = std::size_t(t) * h * width;
+  for (std::size_t p = 0; p < thw; ++p) {
+    for (int co = 0; co < channels; ++co) {
+      double acc = pw_b.empty() ? 0.0 : pw_b[std::size_t(co)];
+      for (int ci = 0; ci < channels; ++ci) acc += dw[p * channels + ci] * pw_w[std::size_t(co) * channels + ci];
+      out[p * channels + co] += acc;
+    }
+  }
+  return out;
+}
+
 inline std::vector<double> read_f64(const Safetensors& st, std::string_view name) {
   const std::vector<float> tmp = read_as<float>(st, name);
   return std::vector<double>(tmp.begin(), tmp.end());
@@ -158,7 +202,9 @@ inline std::vector<double> mini_upscaler_forward_f64(const Safetensors& st, cons
                                   double(vae::k_default_latents_std[ch]);
         }
 
-  const double scale = 0.5 * (double(w2) / double(w1) + double(h2) / double(h1));
+  const bool has_sr = st.has("spatial_residual.depthwise.weight");
+  const double scale = has_sr ? std::sqrt((double(h2) * double(w2)) / (double(h1) * double(w1)))
+                              : 0.5 * (double(w2) / double(w1) + double(h2) / double(h1));
   const auto ew0 = read_f64(st, "embed.0.weight"), eb0 = read_f64(st, "embed.0.bias");
   const auto ew2 = read_f64(st, "embed.2.weight"), eb2 = read_f64(st, "embed.2.bias");
   std::vector<double> h0(static_cast<std::size_t>(emb), 0.0);
@@ -218,6 +264,12 @@ inline std::vector<double> mini_upscaler_forward_f64(const Safetensors& st, cons
 
   run_stage("in_blocks", h1, w1);
   x = resize_bilinear_f64(x, t, h1, w1, h2, w2, c);
+  if (has_sr) {
+    x = spatial_residual_f64(x, read_f64(st, "spatial_residual.depthwise.weight"),
+                             read_f64(st, "spatial_residual.depthwise.bias"),
+                             read_f64(st, "spatial_residual.pointwise.weight"),
+                             read_f64(st, "spatial_residual.pointwise.bias"), t, h2, w2, c);
+  }
   run_stage("out_blocks", h2, w2);
 
   auto ho = group_norm_clip_f64(x, read_f64(st, "norm_out.weight"), read_f64(st, "norm_out.bias"), t * h2 * w2, c,

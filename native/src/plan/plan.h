@@ -39,6 +39,7 @@ enum class RefCache : std::uint8_t { off, on, auto_, steps };
 struct Settings {
   Variant variant = Variant::dense;
   float warmup = 0.2f;
+  bool warmup_explicit = false;
   int min_rows = 12288;
   float topk = 0.2f;
   float tau = 1.f;

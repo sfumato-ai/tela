@@ -56,10 +56,12 @@ void test_lora_suffix_styles_and_mid(const fs::path& dir, int& cases) {
   const Style styles[] = {
       {"kohya", ".lora_down.weight", ".lora_up.weight"},
       {"diffusers", ".lora_A.weight", ".lora_B.weight"},
+      {"diffusers_lower", ".lora_a.weight", ".lora_b.weight"},
       {"dot", ".lora.down.weight", ".lora.up.weight"},
       {"under", "_lora.down.weight", "_lora.up.weight"},
       {"lin", ".lora_linear_layer.down.weight", ".lora_linear_layer.up.weight"},
       {"bare", ".lora_A", ".lora_B"},
+      {"bare_lower", ".lora_a", ".lora_b"},
   };
   for (const Style& s : styles) {
     StBuilder st;
@@ -165,6 +167,47 @@ void test_peft_infixes(const fs::path& dir, int& cases) {
     const fs::path p = dir / "peft_conflict.safetensors";
     st.write(p);
     require(fails_with([&] { (void)lora::open(std::array{lora::File{p, 1.f}}, lins); }, "style_a"), "peft conflict");
+    ++cases;
+  }
+  {
+    StBuilder st;
+    st.add_bf16("blocks.0.attn.out_proj.lora_a.default.weight", {R, K}, a);
+    st.add_bf16("blocks.0.attn.out_proj.lora_b.default.weight", {M, R}, b);
+    const fs::path p = dir / "peft_lower_no_alpha.safetensors";
+    st.write(p);
+    const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins);
+    require(stack.stats[0].skipped_tensors == 0 && stack.stats[0].matched_adapters == 1, "peft lower matched");
+    const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
+    require(near(hf.items[0].scale, 1.0, 1e-5), "peft lower implicit alpha == rank");
+    ++cases;
+  }
+  {
+    constexpr int R128 = 128, M_out = 64, K_out = 64, M_fc1 = 128, K_fc1 = 64;
+    const std::vector<lora::Linear> h3_lins{
+        {"diffusion_model.blocks.0.attn.out_proj", M_out, K_out},
+        {"diffusion_model.token_refiner.blocks.0.mlp.fc1", M_fc1, K_fc1},
+    };
+    StBuilder st;
+    st.add_f32("blocks.0.attn.out_proj.lora_a", {R128, K_out}, lora_oracle::rand_f32(rng, std::size_t(R128) * K_out, 0.1f));
+    st.add_f32("blocks.0.attn.out_proj.lora_b", {M_out, R128}, lora_oracle::rand_f32(rng, std::size_t(M_out) * R128, 0.1f));
+    st.add_f32("token_refiner.blocks.0.mlp.fc1.lora_a", {R128, K_fc1},
+               lora_oracle::rand_f32(rng, std::size_t(R128) * K_fc1, 0.1f));
+    st.add_f32("token_refiner.blocks.0.mlp.fc1.lora_b", {M_fc1, R128},
+               lora_oracle::rand_f32(rng, std::size_t(M_fc1) * R128, 0.1f));
+    st.metadata.emplace_back("format", "pt");
+    st.metadata.emplace_back("release", "1550-raw");
+    const fs::path p = dir / "taomate_refvsr_r128.safetensors";
+    st.write(p);
+    const lora::Stack stack1 = lora::open(std::array{lora::File{p, 1.f}}, h3_lins, model::lora_policy());
+    require(stack1.stats[0].matched_adapters == 2 && stack1.stats[0].skipped_tensors == 0, "refvsr r128 matched");
+    for (const lora::Linear& l : h3_lins) {
+      const auto hf = lora::read_host(stack1, lora::Apply::fold, l.key);
+      require(hf.items.size() == 1 && hf.items[0].lora.rank == R128 && near(hf.items[0].scale, 1.0, 1e-6),
+              "refvsr r128 implicit alpha=rank -> scale 1.0");
+    }
+    const lora::Stack stack_half = lora::open(std::array{lora::File{p, 0.5f}}, h3_lins, model::lora_policy());
+    const auto hf_half = lora::read_host(stack_half, lora::Apply::fold, h3_lins[0].key);
+    require(near(hf_half.items[0].scale, 0.5, 1e-6), "refvsr r128 strength 0.5 -> scale 0.5");
     ++cases;
   }
 }
@@ -893,6 +936,6 @@ int main() {
     test_warn_skip_and_fail_fast(scratch.dir, cases);
     test_skip_in_cols_fullwidth_adaln(scratch.dir, cases);
     test_concurrent_open_tsan(scratch.dir);
-    require(cases == 56, "expected 56 CPU matrix cases, ran " + std::to_string(cases));
+    require(cases == 60, "expected 60 CPU matrix cases, ran " + std::to_string(cases));
   });
 }

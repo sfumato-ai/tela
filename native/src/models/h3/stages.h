@@ -165,6 +165,7 @@ struct PackSettings {
   // 0 = not probed yet
   int extend_width = 0, extend_height = 0;
   std::optional<double> sheet_megapixels;
+  int sheet_short_edge = 0;
   float visual_aug = 0.999f, audio_aug = 1.f;
   AudioMode audio_mode = AudioMode::forced;
   AudioWindow audio_window{};

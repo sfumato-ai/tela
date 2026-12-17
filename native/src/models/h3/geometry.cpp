@@ -375,7 +375,10 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
   for (std::size_t si = 0; si < pics.size(); ++si) {
     const tela_picture& pic = pics[si];
     const bool prompt_only = settings.is_prompt_sheet(si);
-    if (settings.is_remake && pic.megapixels <= 0 && !settings.sheet_megapixels) {
+    if (settings.sheet_short_edge > 0 && pic.megapixels <= 0 && !settings.sheet_megapixels) {
+      const auto [sw, sh] = size_short_edge(pic.width, pic.height, settings.sheet_short_edge, settings.sheet_short_edge);
+      g.sheets.push_back({sw, sh, sw, sh, pic.window_mask, prompt_only});
+    } else if (settings.is_remake && pic.megapixels <= 0 && !settings.sheet_megapixels) {
       const auto [sw, sh] = size_short_edge(pic.width, pic.height, remake_short_edge, remake_short_edge);
       g.sheets.push_back({sw, sh, 0, 0, pic.window_mask, prompt_only});
     } else if (settings.is_image_model && pic.megapixels <= 0 && !settings.sheet_megapixels) {

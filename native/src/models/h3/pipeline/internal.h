@@ -47,12 +47,25 @@ struct ProgressRelay {
   }
 };
 
+struct RefvsrFraming {
+  bool active = false;
+  int src_frames = 0, native_frames = 0;
+  int src_width = 0, src_height = 0;
+  int pad_width = 0, pad_height = 0;
+  int pad_left = 0, pad_top = 0;
+  int stage2_width = 0, stage2_height = 0;
+  int crop_x = 0, crop_y = 0, out_width = 0, out_height = 0;
+};
+
 struct CanvasState {
   bool active = false;
   int frames = 0, width = 0, height = 0;
   engine::inpaint::CropPlan crop_plan;
+  RefvsrFraming refvsr_framing;
   std::vector<std::uint8_t> orig_rgb, render_rgb;
   std::vector<float> orig_mask, render_mask, audio;
+  int audio_samples = 0, audio_rate = 0;
+  bool encode_audio_locked = false;
   engine::Canvas encoded;
 };
 
@@ -64,6 +77,7 @@ struct TwoStagePlan {
   std::vector<float> stage2_knots;
   int stage1_stop_after_step = 0;
   float split_sigma = 0.f;
+  bool skip_stage1_dit = false;
 };
 
 struct RenderState {
@@ -145,6 +159,16 @@ void encode_guide_clips(const model::Options& opts, model::Model& model, engine:
                         cudaStream_t stream, engine::RenderResult& out);
 
 std::pair<int, int> resolve_upscale_target_size(const model::LatentUpscalerSpec& spec, int src_w, int src_h);
+RefvsrFraming plan_refvsr_framing(int src_frames, int src_w, int src_h, int requested_frames,
+                                  const model::LatentUpscalerSpec& spec);
+std::vector<std::uint8_t> edge_pad_video_rgb(const std::uint8_t* rgb, int src_frames, int src_w, int src_h,
+                                             const RefvsrFraming& f);
+void init_refvsr_canvas(const std::uint8_t* rgb, int src_frames, int src_w, int src_h,
+                        const model::LatentUpscalerSpec& spec, std::string_view mode_label, tela_inputs& eff,
+                        CanvasState& canvas);
+void crop_refvsr_decoded(const RefvsrFraming& f, std::span<const float> orig_audio, int orig_audio_samples,
+                         int orig_audio_rate, engine::Decoded& decoded);
+plan::Settings stage2_attention(const model::Options& opts, const plan::Settings& base) noexcept;
 engine::AudioMode stage2_audio_mode(model::LatentUpscaleMode mode, engine::AudioMode stage1_mode,
                                     bool has_audio_latent) noexcept;
 void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode audio_mode, int stage1_stop_step,
