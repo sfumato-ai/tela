@@ -1186,8 +1186,13 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
       cap_ptr = &dwd_capture;
     }
-    evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, b.x_in, b.denoised, cap_ptr, stream, 0,
-                          trace.view(0));
+    std::uint64_t exp_skip_mask = 0;
+    if (const char* env = std::getenv("TELA_EXP_LAST_STEP_SKIP_MASK"); env && *env) {
+      const int k = std::getenv("TELA_EXP_LAST_STEP_SKIP_K") ? std::atoi(std::getenv("TELA_EXP_LAST_STEP_SKIP_K")) : 1;
+      if (eval_idx >= eval_count - k) exp_skip_mask = std::strtoull(env, nullptr, 0);
+    }
+    evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, b.x_in, b.denoised, cap_ptr, stream,
+                          exp_skip_mask, trace.view(0));
     const bool slg_now = request.guidance.slg_active(ev.sigma, request.shift_video);
     if (has_cfg) {
       {
