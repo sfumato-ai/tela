@@ -190,6 +190,15 @@ MaskSpec parse_mask_spec(std::string_view key, std::string_view value) {
   return spec;
 }
 
+DiffDiffusion parse_diff_diffusion(std::string_view key, std::string_view value) {
+  static constexpr std::pair<std::string_view, DiffDiffusion> k_diff[] = {
+      {"auto", DiffDiffusion::auto_}, {"on", DiffDiffusion::on},   {"1", DiffDiffusion::on},
+      {"true", DiffDiffusion::on},    {"off", DiffDiffusion::off}, {"0", DiffDiffusion::off},
+      {"false", DiffDiffusion::off},
+  };
+  return parse::named(key, value, k_diff, parse::ascii_lower(value));
+}
+
 CanvasMedia load_canvas(const std::filesystem::path& path, int max_frames, double target_fps) {
   check_file(path, "canvas");
   if (is_image_path(path)) {

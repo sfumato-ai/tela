@@ -821,15 +821,6 @@ std::vector<hessian::LayerSpec> default_dit_layers(int blocks) {
   return out;
 }
 
-float diff_threshold_for_step(const Request& request, int step, bool for_output) noexcept {
-  if (!request.diff_diffusion || request.sigmas.size() < 2 || !(request.sigmas.front() > 0.f)) return -1.f;
-  const int steps = int(request.sigmas.size()) - 1;
-  if (step < 0 || step >= steps) return -1.f;
-  const float sigma_next = request.sigmas[std::size_t(step + 1)];
-  if (for_output && (step + 1 >= steps || sigma_next <= 0.f)) return -1.f;
-  return std::clamp(sigma_next / request.sigmas.front(), 0.f, 1.f);
-}
-
 StepView step_view(const Request& request, const EvalPoint& eval) {
   return {&request.active_layout(eval.sigma), request.video_h, request.video_w,
           {eval.sigma, eval.sigma, eval.sigma_next, eval.sigma_next}};
@@ -1263,7 +1254,8 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
     throw std::runtime_error("evaluate: step out of range for request.sigmas");
   if (request.audio_t > 0 || !request.cond_audio.empty()) require_audio_stream(w.has_audio);
   const StepView view = view_override ? *view_override : step_view(request, eval);
-  const Modulation mod = assign_modulation(request, view, diff_threshold_for_step(request, eval.step));
+  const Modulation mod =
+      assign_modulation(request, view, diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion));
   embed_layout_inputs(w, b, request, view, x_in, stream);
   run_dit_blocks(model, request, view, eval_idx, eval_count, eval.sigma, mod, attention, stream, skip_block_mask);
   capture_head_outputs(w, b, request, eval_idx, view, mod, x_in, denoised, capture, stream);

@@ -1,13 +1,16 @@
 #include "models/ideogram4/pipeline.h"
 
 #include "core/arena.h"
+#include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/log.h"
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
+#include "engine/inpaint.h"
 #include "models/common/codec_retain.h"
+#include "models/common/sampler.h"
 #include "models/common/tokenizer.h"
 #include "models/common/vram.h"
 #include "models/ideogram4/config.h"
@@ -356,10 +359,16 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       throw parse::ValidationError("ideogram4: checkpoint has no ref_latent_proj; reference images are not supported");
     }
 
+    const CanvasState canvas = prepare_canvas(opts_, in.width, in.height);
+    const bool has_mask = canvas.active && !canvas.orig_mask.empty();
+
     int gen_w = in.width;
     int gen_h = in.height;
     std::optional<std::pair<int, int>> output_size;
-    if (gen_w == 0 && gen_h == 0) {
+    if (canvas.active) {
+      gen_w = canvas.render_w;
+      gen_h = canvas.render_h;
+    } else if (gen_w == 0 && gen_h == 0) {
       if (!refs.empty()) {
         output_size = {refs[0].width, refs[0].height};
         const auto snapped = snap_reference_size(refs[0].width, refs[0].height);
@@ -398,12 +407,33 @@ class Ideogram4Pipeline final : public engine::Pipeline {
           std::format("ideogram4: reference images require {} tokens (max {})", total_ref_tokens, k_max_ref_tokens));
     }
 
-    const int final_w = output_size ? output_size->first : gen_w;
-    const int final_h = output_size ? output_size->second : gen_h;
+    const int final_w = canvas.active ? canvas.width : (output_size ? output_size->first : gen_w);
+    const int final_h = canvas.active ? canvas.height : (output_size ? output_size->second : gen_h);
     const int grid_h = gen_h / k_spatial_multiple;
     const int grid_w = gen_w / k_spatial_multiple;
     const int l_img = grid_h * grid_w;
-    const int steps = opts_.steps;
+
+    const std::vector<float> schedule = logit_normal_schedule(gen_h, gen_w, opts_.steps);
+    std::vector<float> base_sigmas(schedule.size());
+    for (std::size_t k = 0; k < schedule.size(); ++k) {
+      base_sigmas[k] = 1.f - schedule[schedule.size() - 1 - k];
+    }
+    const bool partial_denoise = canvas.active && opts_.denoise < 1.f - 1e-6f;
+    const std::vector<float> active_sigmas =
+        partial_denoise ? engine::inpaint::denoise_sigmas(base_sigmas, opts_.denoise) : base_sigmas;
+    const int steps = static_cast<int>(active_sigmas.size()) - 1;
+    std::vector<float> step_ts(static_cast<std::size_t>(steps));
+    std::vector<float> step_t_next(static_cast<std::size_t>(steps));
+    std::vector<float> step_deltas(static_cast<std::size_t>(steps));
+    for (int s = 0; s < steps; ++s) {
+      const float t_val = partial_denoise ? (1.f - active_sigmas[static_cast<std::size_t>(s)])
+                                          : schedule[static_cast<std::size_t>(steps - s)];
+      const float s_val = partial_denoise ? (1.f - active_sigmas[static_cast<std::size_t>(s + 1)])
+                                          : schedule[static_cast<std::size_t>(steps - 1 - s)];
+      step_ts[static_cast<std::size_t>(s)] = t_val;
+      step_t_next[static_cast<std::size_t>(s)] = s_val;
+      step_deltas[static_cast<std::size_t>(s)] = s_val - t_val;
+    }
 
     const auto t_total0 = Clock::now();
     engine::RenderResult res{};
@@ -423,6 +453,8 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     const auto t_enc0 = Clock::now();
     int l_text = 0;
     std::vector<__nv_bfloat16> llm_features_host;
+    std::vector<float> canvas_clean_host;
+    std::vector<float> canvas_mask_host;
     Arena ref_tokens_arena;
     {
       perf::Range nvtx_encode("encode");
@@ -507,63 +539,87 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       const int te_hidden = arch_.llm_features_dim / k_tap_count;
       llm_features_host = interleave_taps_channel_major(tapped_stacked, k_tap_count, l_text, te_hidden);
 
-      if (!refs.empty()) {
+      if (!refs.empty() || canvas.active) {
         throw_if_cancelled(cancel_flag_);
-        int max_ref_w = 0;
-        int max_ref_h = 0;
+        int max_enc_w = canvas.active ? gen_w : 0;
+        int max_enc_h = canvas.active ? gen_h : 0;
         for (const auto& [rw, rh] : snapped_ref_sizes) {
-          max_ref_w = std::max(max_ref_w, rw);
-          max_ref_h = std::max(max_ref_h, rh);
+          max_enc_w = std::max(max_enc_w, rw);
+          max_enc_h = std::max(max_enc_h, rh);
         }
-        prepare_stage_vram(Stage::vae_encode, flux2_vae::AutoEncoder::encode_working_bytes(max_ref_h, max_ref_w), stream);
+        prepare_stage_vram(Stage::vae_encode, flux2_vae::AutoEncoder::encode_working_bytes(max_enc_h, max_enc_w), stream);
         const Safetensors vae_st(vae_path_);
         vae_.load_encoder(vae_st, stream);
         ScopeGuard release_vae_enc([&] { vae_.release_encoder(); });
-        Arena norm_stats_arena;
-        norm_stats_arena.resize(2u * k_latent_shift.size() * sizeof(float));
-        auto* shift_dev = reinterpret_cast<float*>(norm_stats_arena.at(0));
-        auto* scale_dev = shift_dev + k_latent_shift.size();
-        {
-          gpu::StreamSyncGuard sg(stream);
-          CUDA_CHECK(cudaMemcpyAsync(shift_dev, k_latent_shift.data(), k_latent_shift.size() * sizeof(float),
-                                     cudaMemcpyHostToDevice, stream));
-          CUDA_CHECK(cudaMemcpyAsync(scale_dev, k_latent_scale.data(), k_latent_scale.size() * sizeof(float),
-                                     cudaMemcpyHostToDevice, stream));
-        }
-
-        ref_tokens_arena.resize(static_cast<std::size_t>(total_ref_tokens) *
-                                static_cast<std::size_t>(arch_.ref_in_channels) * sizeof(__nv_bfloat16));
-        auto* ref_dst = reinterpret_cast<__nv_bfloat16*>(ref_tokens_arena.at(0));
-
-        Arena lat_tmp;
-        int token_cursor = 0;
         const std::size_t enc_cap = remaining_budget_for(Stage::vae_encode);
-        for (std::size_t i = 0; i < refs.size(); ++i) {
-          throw_if_cancelled(cancel_flag_);
-          const auto [rw, rh] = snapped_ref_sizes[i];
-          std::vector<std::uint8_t> resized;
-          const std::uint8_t* src_rgb = refs[i].rgb;
-          if (refs[i].width != rw || refs[i].height != rh) {
-            resized = resize_rgb_bicubic(refs[i].rgb, refs[i].width, refs[i].height, rw, rh);
-            src_rgb = resized.data();
-          }
-          const int ae_ch = arch_.ae_channels();
-          const int lat_h = rh / k_ae_scale_factor;
-          const int lat_w = rw / k_ae_scale_factor;
-          const std::vector<float> z_host = vae_.encode(src_rgb, rh, rw, enc_cap, stream);
-          const std::size_t lat_bytes = z_host.size() * sizeof(float);
-          if (lat_bytes > lat_tmp.capacity()) lat_tmp.resize(lat_bytes);
-          auto* z_chw = reinterpret_cast<float*>(lat_tmp.at(0));
+
+        if (!refs.empty()) {
+          Arena norm_stats_arena;
+          norm_stats_arena.resize(2u * k_latent_shift.size() * sizeof(float));
+          auto* shift_dev = reinterpret_cast<float*>(norm_stats_arena.at(0));
+          auto* scale_dev = shift_dev + k_latent_shift.size();
           {
             gpu::StreamSyncGuard sg(stream);
-            CUDA_CHECK(cudaMemcpyAsync(z_chw, z_host.data(), lat_bytes, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(shift_dev, k_latent_shift.data(), k_latent_shift.size() * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(scale_dev, k_latent_scale.data(), k_latent_scale.size() * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream));
           }
-          kernels::ref_latent_norm_patchify(z_chw, shift_dev, scale_dev,
-                                            ref_dst + static_cast<std::size_t>(token_cursor) * arch_.ref_in_channels,
-                                            lat_h, lat_w, ae_ch, stream);
-          token_cursor += ref_grids[i].first * ref_grids[i].second;
+
+          ref_tokens_arena.resize(static_cast<std::size_t>(total_ref_tokens) *
+                                  static_cast<std::size_t>(arch_.ref_in_channels) * sizeof(__nv_bfloat16));
+          auto* ref_dst = reinterpret_cast<__nv_bfloat16*>(ref_tokens_arena.at(0));
+
+          Arena lat_tmp;
+          int token_cursor = 0;
+          for (std::size_t i = 0; i < refs.size(); ++i) {
+            throw_if_cancelled(cancel_flag_);
+            const auto [rw, rh] = snapped_ref_sizes[i];
+            std::vector<std::uint8_t> resized;
+            const std::uint8_t* src_rgb = refs[i].rgb;
+            if (refs[i].width != rw || refs[i].height != rh) {
+              resized = resize_rgb_bicubic(refs[i].rgb, refs[i].width, refs[i].height, rw, rh);
+              src_rgb = resized.data();
+            }
+            const int ae_ch = arch_.ae_channels();
+            const int lat_h = rh / k_ae_scale_factor;
+            const int lat_w = rw / k_ae_scale_factor;
+            const std::vector<float> z_host = vae_.encode(src_rgb, rh, rw, enc_cap, stream);
+            const std::size_t lat_bytes = z_host.size() * sizeof(float);
+            if (lat_bytes > lat_tmp.capacity()) lat_tmp.resize(lat_bytes);
+            auto* z_chw = reinterpret_cast<float*>(lat_tmp.at(0));
+            {
+              gpu::StreamSyncGuard sg(stream);
+              CUDA_CHECK(cudaMemcpyAsync(z_chw, z_host.data(), lat_bytes, cudaMemcpyHostToDevice, stream));
+            }
+            kernels::ref_latent_norm_patchify(z_chw, shift_dev, scale_dev,
+                                              ref_dst + static_cast<std::size_t>(token_cursor) * arch_.ref_in_channels,
+                                              lat_h, lat_w, ae_ch, stream);
+            token_cursor += ref_grids[i].first * ref_grids[i].second;
+          }
+          gpu::sync_setup(stream);
         }
-        gpu::sync_setup(stream);
+
+        if (canvas.active) {
+          throw_if_cancelled(cancel_flag_);
+          const std::uint8_t* canvas_rgb = canvas.crop_plan.active ? canvas.render_rgb.data() : canvas.orig_rgb.data();
+          const std::vector<float> z_chw = vae_.encode(canvas_rgb, gen_h, gen_w, enc_cap, stream);
+          canvas_clean_host = norm_patchify_2x2(z_chw, grid_h, grid_w, arch_.ae_channels());
+          if (has_mask) {
+            const std::span<const float> active_mask =
+                canvas.crop_plan.active ? std::span<const float>(canvas.render_mask)
+                                        : std::span<const float>(canvas.orig_mask);
+            const engine::inpaint::MaskGrid grid{
+                .latent_channels = 1,
+                .spatial_stride = k_ae_scale_factor,
+                .spatial_multiple = k_spatial_multiple,
+                .temporal_stride = 1,
+                .reduce = engine::inpaint::Reduce::mean,
+            };
+            const std::vector<float> mask_ae = engine::inpaint::reduce_mask_to_latent(active_mask, 1, gen_h, gen_w, grid);
+            canvas_mask_host = patchify_mask_2x2(mask_ae, grid_h, grid_w, arch_.ae_channels());
+          }
+        }
         sample_peak();
       }
     }
@@ -576,26 +632,27 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     throw_if_cancelled(cancel_flag_);
     const auto t_pack0 = Clock::now();
     const int l_total = l_text + total_ref_tokens + l_img;
-    const std::size_t dit_need =
-        dit_.is_loaded() ? dit_.full_vram_bytes(l_total) : Ideogram4Dit::estimate_vram_bytes(arch_, target_format_, l_total);
+    const std::size_t z_elems = static_cast<std::size_t>(l_img) * static_cast<std::size_t>(arch_.in_channels);
+    Bump sample_meas = Bump::measure();
+    (void)sample_meas.alloc<__nv_bfloat16>(z_elems);
+    if (canvas.active) (void)sample_meas.alloc<float>(z_elems);
+    if (has_mask) {
+      (void)sample_meas.alloc<float>(z_elems);
+      (void)sample_meas.alloc<float>(z_elems);
+    }
+    const std::size_t sample_extra = vram::sat_add(z_elems * sizeof(float), sample_meas.bytes());
+    const std::size_t local_dit_vram = vram::sat_add(sample_extra, ref_tokens_arena.capacity());
+    const std::size_t dit_need = vram::sat_add(
+        dit_.is_loaded() ? dit_.full_vram_bytes(l_total) : Ideogram4Dit::estimate_vram_bytes(arch_, target_format_, l_total),
+        local_dit_vram);
     prepare_stage_vram(Stage::dit, dit_need, stream);
-    const std::size_t dit_peer = vram::sat_sub(vram_mapped_bytes(), dit_.vram_mapped_bytes());
+    const std::size_t dit_peer =
+        vram::sat_add(vram::sat_sub(vram_mapped_bytes(), dit_.vram_mapped_bytes()), local_dit_vram);
     if (!dit_.is_loaded()) {
       auto dit_st = std::make_shared<const Safetensors>(ckpt_path_);
       dit_.load(dit_st, arch_, target_format_, loras_, vram_budget_bytes_, spill_dir_, stream, dit_peer);
     } else {
       dit_.rebudget(vram_budget_bytes_, stream, dit_peer, l_total);
-    }
-
-    const std::vector<float> schedule = logit_normal_schedule(gen_h, gen_w, steps);
-    std::vector<float> step_ts(static_cast<std::size_t>(steps));
-    std::vector<float> step_deltas(static_cast<std::size_t>(steps));
-    for (int s = 0; s < steps; ++s) {
-      const int idx = steps - 1 - s;
-      const float t_val = schedule[static_cast<std::size_t>(idx + 1)];
-      const float s_val = schedule[static_cast<std::size_t>(idx)];
-      step_ts[static_cast<std::size_t>(s)] = t_val;
-      step_deltas[static_cast<std::size_t>(s)] = s_val - t_val;
     }
 
     CondSpec cond{};
@@ -606,6 +663,8 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     cond.ref_grids = ref_grids;
     cond.grid_h = grid_h;
     cond.grid_w = grid_w;
+    Arena z_arena;
+    Arena sample_arena;
     ScopeGuard cleanup_dit_scratch([&] {
       gpu::drain_teardown(stream);
       dit_.release_scratch();
@@ -620,15 +679,44 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     pm.stage_ms = 0.0;
     emit_progress(fn, ctx, TELA_STAGE_SAMPLE_START, 0, steps, 0, arch_.num_layers, final_w, final_h, 1, pm);
 
-    const std::size_t z_elems = static_cast<std::size_t>(l_img) * static_cast<std::size_t>(arch_.in_channels);
-    Arena z_arena;
     z_arena.resize(z_elems * sizeof(float));
-    Arena v_arena;
-    v_arena.resize(z_elems * sizeof(__nv_bfloat16));
+    sample_arena.resize(sample_meas.bytes());
     auto* z_dev = reinterpret_cast<float*>(z_arena.at(0));
-    auto* v_dev = reinterpret_cast<__nv_bfloat16*>(v_arena.at(0));
+    Bump sb = Bump::over(sample_arena.at(0), sample_arena.capacity());
+    auto* v_dev = sb.alloc<__nv_bfloat16>(z_elems);
+    float* clean_dev = canvas.active ? sb.alloc<float>(z_elems) : nullptr;
+    float* noise_dev = has_mask ? sb.alloc<float>(z_elems) : nullptr;
+    float* mask_dev = has_mask ? sb.alloc<float>(z_elems) : nullptr;
 
-    kernels::fill_normal_philox(z_dev, z_elems, in.seed, stream);
+    if (canvas.active) {
+      {
+        gpu::StreamSyncGuard sg(stream);
+        CUDA_CHECK(cudaMemcpyAsync(clean_dev, canvas_clean_host.data(), z_elems * sizeof(float), cudaMemcpyHostToDevice,
+                                   stream));
+        if (has_mask) {
+          CUDA_CHECK(cudaMemcpyAsync(mask_dev, canvas_mask_host.data(), z_elems * sizeof(float), cudaMemcpyHostToDevice,
+                                     stream));
+        }
+      }
+      const float t0 = step_ts[0];
+      if (has_mask) {
+        kernels::fill_normal_philox(noise_dev, z_elems, in.seed, stream);
+        model::steps::linear(z_dev, clean_dev, nullptr, nullptr, noise_dev, z_elems, {0.f, t0, 0.f, 0.f, 1.f - t0},
+                             stream);
+      } else {
+        kernels::fill_normal_philox(z_dev, z_elems, in.seed, stream);
+        model::steps::linear(z_dev, clean_dev, nullptr, nullptr, nullptr, z_elems, {1.f - t0, t0, 0.f, 0.f, 0.f}, stream);
+      }
+    } else {
+      kernels::fill_normal_philox(z_dev, z_elems, in.seed, stream);
+    }
+
+    const std::span<const float> active_mask_px =
+        canvas.crop_plan.active ? std::span<const float>(canvas.render_mask) : std::span<const float>(canvas.orig_mask);
+    const bool diff_diffusion =
+        has_mask && (opts_.diff_diffusion == engine::DiffDiffusion::on ||
+                     (opts_.diff_diffusion == engine::DiffDiffusion::auto_ &&
+                      engine::inpaint::has_soft_mask(active_mask_px)));
 
     const auto t_sample0 = Clock::now();
     res.step_ms.reserve(static_cast<std::size_t>(steps));
@@ -640,6 +728,15 @@ class Ideogram4Pipeline final : public engine::Pipeline {
         perf::Range nvtx_step("dit_step");
         dit_.evaluate_step(s, z_dev, v_dev, cuda_graph_, stream);
         kernels::euler_step_f32(z_dev, v_dev, step_deltas[static_cast<std::size_t>(s)], z_elems, stream);
+        if (has_mask) {
+          const float thr_out = model::diff_threshold_for_step(active_sigmas, s, diff_diffusion, true);
+          if (s + 1 < steps) {
+            model::steps::mask_input(z_dev, noise_dev, clean_dev, mask_dev, z_dev, z_elems, z_elems,
+                                     step_t_next[static_cast<std::size_t>(s)], 1.f, stream, thr_out);
+          } else {
+            model::steps::mask_output(clean_dev, mask_dev, z_dev, z_elems, stream, thr_out, z_elems);
+          }
+        }
         step_done.record(stream);
         gpu::sync_diagnostic(step_done);
       }
@@ -650,7 +747,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       emit_progress(fn, ctx, TELA_STAGE_STEP_X0, s, steps, arch_.num_layers, arch_.num_layers, final_w, final_h, 1, pm);
     }
     res.sample_ms = elapsed_ms(t_sample0);
-    v_arena.release();
+    sample_arena.release();
     dit_.release_scratch();
     cleanup_dit_scratch.dismiss();
 
@@ -693,11 +790,21 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     }
 
     std::vector<std::uint8_t> final_rgb = std::move(gen_rgb);
-    if (output_size && (final_w != gen_w || final_h != gen_h)) {
-      final_rgb = resize_rgb_bicubic(final_rgb.data(), gen_w, gen_h, final_w, final_h);
-    }
-    if (opts_.snapback && !refs.empty() && final_w == refs[0].width && final_h == refs[0].height) {
-      final_rgb = apply_snapback(final_rgb.data(), refs[0].rgb, final_w, final_h);
+    if (has_mask) {
+      if (canvas.crop_plan.active) {
+        final_rgb = engine::inpaint::paste_back_crop(canvas.orig_rgb.data(), final_rgb.data(), canvas.orig_mask, 1,
+                                                     canvas.crop_plan, opts_.mask.feather_px);
+      } else {
+        final_rgb = engine::inpaint::composite_full(canvas.orig_rgb.data(), final_rgb.data(), canvas.orig_mask, 1,
+                                                    canvas.height, canvas.width, opts_.mask.feather_px);
+      }
+    } else if (!canvas.active) {
+      if (output_size && (final_w != gen_w || final_h != gen_h)) {
+        final_rgb = resize_rgb_bicubic(final_rgb.data(), gen_w, gen_h, final_w, final_h);
+      }
+      if (opts_.snapback && !refs.empty() && final_w == refs[0].width && final_h == refs[0].height) {
+        final_rgb = apply_snapback(final_rgb.data(), refs[0].rgb, final_w, final_h);
+      }
     }
 
     res.decode_ms = elapsed_ms(t_dec0);

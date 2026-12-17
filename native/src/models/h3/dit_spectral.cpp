@@ -167,7 +167,8 @@ void Trace::upload_modulation(const Lane& lane, int step, bool is_main, cudaStre
   using detail::upload;
   const Buffers& b = model_->buffers;
   const Branch& slot = lane.branch;
-  const Modulation mod = assign_modulation(*slot.request, lane.view, diff_threshold_for_step(*slot.request, step));
+  const Modulation mod = assign_modulation(
+      *slot.request, lane.view, diff_threshold_for_step(slot.request->sigmas, step, slot.request->diff_diffusion));
   if (int(mod.ranges.size()) > slot.range_count || int(mod.timesteps.size()) > b.timesteps)
     throw std::runtime_error("spectral: a resized layout needs more modulation slots than were planned");
   std::vector<norm::Range> ranges(std::size_t(slot.range_count));

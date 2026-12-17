@@ -396,7 +396,6 @@ struct Modulation {
   int video_t = 0, audio_t = 0;
   bool use_row_mod = false;
 };
-float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);
 Modulation assign_modulation(const Request& request, const StepView& view, float diff_threshold = -1.f);
 

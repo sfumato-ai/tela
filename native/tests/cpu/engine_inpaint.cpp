@@ -565,8 +565,9 @@ void test_pack_and_modulation_invariants() {
   settings.diff_diffusion = DiffDiffusion::auto_;
   const model::Request dd_req = pack(enc, in, settings);
   check::require(dd_req.diff_diffusion, "diff_diffusion=auto activates on soft mask");
-  const float tau0 = model::diff_threshold_for_step(dd_req, 0, false);
-  const float tau_last = model::diff_threshold_for_step(dd_req, int(dd_req.sigmas.size()) - 2, true);
+  const float tau0 = model::diff_threshold_for_step(dd_req.sigmas, 0, dd_req.diff_diffusion, false);
+  const float tau_last =
+      model::diff_threshold_for_step(dd_req.sigmas, int(dd_req.sigmas.size()) - 2, dd_req.diff_diffusion, true);
   check::require(tau0 > 0.f && tau0 < 1.f && tau_last < 0.f,
                  "diff threshold active on early steps and soft-blend on final output step");
   const model::Modulation dd_mod = model::assign_modulation(dd_req, dd_req.sigmas[0], tau0);
@@ -690,6 +691,54 @@ void test_pack_and_modulation_invariants() {
   }
 }
 
+void test_common_diff_threshold_and_parse() {
+  const std::vector<float> h3_sigmas = {1.0f, 0.8f, 0.4f, 0.0f};
+  check::require(model::diff_threshold_for_step(h3_sigmas, 0, false, false) < 0.f,
+                 "diff_threshold_for_step returns -1 when disabled");
+  check::require(model::diff_threshold_for_step(std::vector<float>{1.f}, 0, true, false) < 0.f,
+                 "diff_threshold_for_step returns -1 for <2 sigmas");
+  check::require(model::diff_threshold_for_step(h3_sigmas, -1, true, false) < 0.f &&
+                     model::diff_threshold_for_step(h3_sigmas, 3, true, false) < 0.f,
+                 "diff_threshold_for_step returns -1 out of range");
+  check::require(std::abs(model::diff_threshold_for_step(h3_sigmas, 0, true, false) - 0.8f) < 1e-6f &&
+                     std::abs(model::diff_threshold_for_step(h3_sigmas, 1, true, true) - 0.4f) < 1e-6f &&
+                     std::abs(model::diff_threshold_for_step(h3_sigmas, 2, true, false) - 0.0f) < 1e-6f &&
+                     model::diff_threshold_for_step(h3_sigmas, 2, true, true) < 0.f,
+                 "diff_threshold_for_step matches exact H3 ratio and final-output -1");
+
+  const std::vector<float> id4_sigmas = {0.90f, 0.55f, 0.20f, 0.000553f};
+  check::require(std::abs(model::diff_threshold_for_step(id4_sigmas, 0, true, false) - (0.55f / 0.90f)) < 1e-6f &&
+                     std::abs(model::diff_threshold_for_step(id4_sigmas, 2, true, false) - (0.000553f / 0.90f)) < 1e-6f &&
+                     model::diff_threshold_for_step(id4_sigmas, 2, true, true) < 0.f,
+                 "diff_threshold_for_step handles non-zero terminal sigma cleanly");
+
+  check::require(inpaint::parse_diff_diffusion("diff-diffusion", "auto") == DiffDiffusion::auto_ &&
+                     inpaint::parse_diff_diffusion("diff-diffusion", "on") == DiffDiffusion::on &&
+                     inpaint::parse_diff_diffusion("diff-diffusion", "off") == DiffDiffusion::off &&
+                     !check::error_of([] { (void)inpaint::parse_diff_diffusion("diff-diffusion", "bogus"); }).empty(),
+                 "parse_diff_diffusion parses auto/on/off and rejects invalid values");
+
+  constexpr int h = 32, w = 48, ch = 128;
+  std::vector<float> px(std::size_t(h) * w, 0.f);
+  for (int y = 0; y < 16; ++y)
+    for (int x = 16; x < 32; ++x) px[std::size_t(y) * w + x] = 0.5f;
+  for (int y = 16; y < 32; ++y)
+    for (int x = 32; x < 48; ++x) px[std::size_t(y) * w + x] = 1.0f;
+
+  const inpaint::MaskGrid grid{
+      .latent_channels = ch, .spatial_stride = 16, .spatial_multiple = 16, .temporal_stride = 1,
+      .reduce = inpaint::Reduce::mean};
+  const std::vector<float> out = inpaint::reduce_mask_to_latent(px, 1, h, w, grid);
+  constexpr int lh = h / 16, lw = w / 16, plane = lh * lw;
+  check::require(out.size() == std::size_t(ch) * plane, "128ch stride-16 latent mask size");
+  for (int p = 0; p < plane; ++p) {
+    const float expected = (p == 1) ? 0.5f : ((p == 5) ? 1.0f : 0.0f);
+    for (int c = 0; c < ch; ++c) {
+      check::require(std::abs(out[std::size_t(c) * plane + p] - expected) < 1e-6f, "128ch stride-16 indexing exact");
+    }
+  }
+}
+
 }
 
 int main() {
@@ -705,5 +754,6 @@ int main() {
     test_denoise_sigmas();
     test_facefix_crop_and_compositing();
     test_pack_and_modulation_invariants();
+    test_common_diff_threshold_and_parse();
   });
 }

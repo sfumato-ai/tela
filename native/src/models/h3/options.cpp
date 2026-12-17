@@ -534,12 +534,7 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     if (!(d > 0.f && d <= 1.f)) fail(key, value, "must be in (0, 1]");
     options.pack.denoise = d;
   } else if (key == "diff-diffusion") {
-    static constexpr std::pair<std::string_view, engine::DiffDiffusion> k_diff[] = {
-        {"auto", engine::DiffDiffusion::auto_}, {"on", engine::DiffDiffusion::on}, {"1", engine::DiffDiffusion::on},
-        {"true", engine::DiffDiffusion::on}, {"off", engine::DiffDiffusion::off}, {"0", engine::DiffDiffusion::off},
-        {"false", engine::DiffDiffusion::off},
-    };
-    options.pack.diff_diffusion = named(key, value, k_diff, ascii_lower(value));
+    options.pack.diff_diffusion = engine::inpaint::parse_diff_diffusion(key, value);
   } else if (key == "facefix") {
     options.pack.is_facefix = toggle(key, value);
   } else if (key == "dub") {

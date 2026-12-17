@@ -667,7 +667,7 @@ void test_stage2_canvas_lock_binary_and_soft_mask() {
                 std::abs(req_auto.clean_video[soft_idx] - expected_init) > 1.f,
             "soft mask stage2 keep anchor is uncontaminated pure canvas, distinct from blended seed");
 
-    const float step0_thresh = model::diff_threshold_for_step(req_auto, 0, false);
+    const float step0_thresh = model::diff_threshold_for_step(req_auto.sigmas, 0, req_auto.diff_diffusion, false);
     require(step0_thresh > 0.5f, "diff_diffusion step 0 clamps m=0.5 cell to clean_video");
     const float fake_denoised = 7.f;
     const float final_blend = fake_denoised * soft_mask[soft_idx] + req_auto.clean_video[soft_idx] * (1.f - soft_mask[soft_idx]);

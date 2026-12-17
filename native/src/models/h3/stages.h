@@ -127,7 +127,6 @@ struct Encoded {
 };
 
 enum class AudioMode : std::uint8_t { forced, generate, none, locked_latent };
-enum class DiffDiffusion : std::uint8_t { auto_, on, off };
 enum class WindowBlendMode : std::uint8_t { auto_, average, pin, warmup };
 
 struct WindowBlend {

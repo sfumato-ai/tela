@@ -1,7 +1,11 @@
 #include "models/ideogram4/options.h"
 
+#include "core/check.h"
+#include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "engine/media.h"
+#include "models/common/fit.h"
 #include "models/common/quantize.h"
 
 #include <algorithm>
@@ -59,9 +63,15 @@ std::span<const engine::OptionDef> option_defs() noexcept {
   using engine::HttpPolicy;
   using engine::OptionDef;
   using engine::OptionKind;
+  using engine::OptionRole;
   static constexpr OptionDef k_defs[] = {
       {.key = "vae", .kind = OptionKind::model_asset, .http = HttpPolicy::deny, .model_subdir = "vae"},
       {.key = "snapback", .kind = OptionKind::flag, .http = HttpPolicy::allow},
+      {.key = "canvas", .kind = OptionKind::media_input, .http = HttpPolicy::upload_only, .role = OptionRole::edit_canvas},
+      {.key = "mask", .kind = OptionKind::media_input, .http = HttpPolicy::upload_only, .role = OptionRole::edit_mask},
+      {.key = "denoise", .kind = OptionKind::number, .http = HttpPolicy::allow},
+      {.key = "diff-diffusion", .kind = OptionKind::text, .http = HttpPolicy::allow},
+      {.key = "facefix", .kind = OptionKind::flag, .http = HttpPolicy::allow},
   };
   return k_defs;
 }
@@ -181,6 +191,8 @@ Options parse(const engine::Options& base) {
     opts.text_precision = parse_text_precision(base.text_quant);
     opts.has_explicit_text_precision = (ascii_lower(base.text_quant) != "auto");
   }
+  opts.megapixels = base.megapixels;
+  opts.has_explicit_megapixels = base.has_explicit_megapixels;
   for (const std::string& raw : base.extra) {
     const parse::OptionPair pair = split_pair(raw);
     const std::string_view key = pair.key;
@@ -190,8 +202,20 @@ Options parse(const engine::Options& base) {
       opts.vae = parse::path_from_utf8(value);
     } else if (key == "snapback") {
       opts.snapback = toggle("snapback", value);
+    } else if (key == "canvas") {
+      parse::set_opt_path(opts.canvas, key, value);
+    } else if (key == "mask") {
+      opts.mask = engine::inpaint::parse_mask_spec(key, value);
+    } else if (key == "denoise") {
+      const float d = parse::number<float>(key, value, value);
+      if (!(d > 0.f && d <= 1.f)) fail(key, value, "must be in (0, 1]");
+      opts.denoise = d;
+    } else if (key == "diff-diffusion") {
+      opts.diff_diffusion = engine::inpaint::parse_diff_diffusion(key, value);
+    } else if (key == "facefix") {
+      opts.is_facefix = toggle(key, value);
     } else {
-      fail(key, value, "unsupported Ideogram 4.6 option (allowed: vae, snapback)");
+      fail(key, value, "unsupported Ideogram 4.6 option (allowed: vae, snapback, canvas, mask, denoise, diff-diffusion, facefix)");
     }
   }
   return opts;
@@ -306,7 +330,33 @@ void validate(const engine::Options& base) {
   if (opts.steps < 1) {
     throw parse::ValidationError("ideogram4: --steps must be >= 1", "steps");
   }
+  if (opts.canvas.empty()) {
+    if (!opts.mask.empty()) {
+      throw parse::ValidationError("ideogram4: --mask requires --canvas <image>", "mask");
+    }
+    if (opts.is_facefix) {
+      throw parse::ValidationError("ideogram4: --facefix requires --canvas <image> and --mask <image>", "facefix");
+    }
+    if (opts.denoise < 1.f - 1e-6f) {
+      throw parse::ValidationError("ideogram4: --denoise < 1.0 requires --canvas <image>", "denoise");
+    }
+  } else {
+    if (!engine::inpaint::is_image_path(opts.canvas)) {
+      throw parse::ValidationError("ideogram4: --canvas must be a still image (.png/.jpg/.jpeg/.bmp/.webp)", "canvas");
+    }
+    if (opts.is_facefix && opts.mask.empty()) {
+      throw parse::ValidationError("ideogram4: --facefix requires --mask <image>", "mask");
+    }
+    if (!opts.mask.empty() && !engine::inpaint::is_image_path(opts.mask.path)) {
+      throw parse::ValidationError("ideogram4: --mask must be a still image (.png/.jpg/.jpeg/.bmp/.webp)", "mask");
+    }
+  }
+  if (opts.diff_diffusion == engine::DiffDiffusion::on && opts.mask.empty()) {
+    throw parse::ValidationError("ideogram4: --diff-diffusion on requires --mask <image>", "diff-diffusion");
+  }
   if (!base.checkpoint.empty()) {
+    if (!opts.canvas.empty()) engine::check_file(opts.canvas, "canvas");
+    if (!opts.mask.empty()) engine::check_file(opts.mask.path, "mask");
     const fs::path vae_path = resolve_vae_path(base, opts, false);
     if (vae_path.empty()) {
       throw parse::ValidationError("ideogram4: Flux.2 VAE not found (place flux2-vae.safetensors in vae/ or pass --vae <path>)",
@@ -426,6 +476,59 @@ std::vector<__nv_bfloat16> build_sinusoidal_embeddings(std::span<const float> t_
   return out;
 }
 
+CanvasState prepare_canvas(const Options& opts, int req_w, int req_h) {
+  CanvasState c;
+  if (opts.canvas.empty()) return c;
+  const engine::inpaint::CanvasMedia cm = engine::inpaint::load_canvas(opts.canvas, 1);
+  if (cm.count < 1 || cm.width <= 0 || cm.height <= 0) {
+    throw parse::ValidationError("ideogram4: --canvas image is empty or invalid", "canvas");
+  }
+  int full_w = req_w;
+  int full_h = req_h;
+  if (full_w == 0 && full_h == 0) {
+    const double scale = opts.has_explicit_megapixels
+                             ? std::sqrt(opts.megapixels * 1024.0 * 1024.0 / (double(cm.width) * double(cm.height)))
+                             : 1.0;
+    const auto round16 = [](double v) {
+      return std::max(k_spatial_multiple,
+                      static_cast<int>(std::nearbyint(v / double(k_spatial_multiple))) * k_spatial_multiple);
+    };
+    full_w = round16(double(cm.width) * scale);
+    full_h = round16(double(cm.height) * scale);
+  } else if (full_w <= 0 || full_h <= 0) {
+    throw parse::ValidationError("ideogram4: both width and height must be positive (or both 0 for canvas auto-size)");
+  }
+  if ((full_w % k_spatial_multiple) != 0 || (full_h % k_spatial_multiple) != 0) {
+    throw parse::ValidationError(std::format("ideogram4: canvas width ({}) and height ({}) must be multiples of {}",
+                                             full_w, full_h, k_spatial_multiple));
+  }
+  check_image_size("canvas image", full_w, full_h);
+  c.active = true;
+  c.width = full_w;
+  c.height = full_h;
+  c.orig_rgb = vae::fit_cover(cm.frames.data(), 1, cm.width, cm.height, full_w, full_h);
+  if (!opts.mask.empty()) {
+    c.orig_mask = engine::inpaint::load_mask(opts.mask, 1, full_h, full_w);
+  }
+  if (opts.is_facefix) {
+    const double explicit_mp = opts.has_explicit_megapixels ? opts.megapixels : 0.0;
+    c.crop_plan = engine::inpaint::plan_facefix_crop(c.orig_mask, 1, full_h, full_w, explicit_mp, k_spatial_multiple);
+    c.render_rgb = engine::inpaint::crop_and_resize_rgb(c.orig_rgb.data(), 1, c.crop_plan);
+    c.render_mask = engine::inpaint::crop_and_resize_mask(c.orig_mask, 1, c.crop_plan);
+    c.render_w = c.crop_plan.render_w;
+    c.render_h = c.crop_plan.render_h;
+    log("inpaint", std::format("mode=facefix full={}x{} crop={},{} {}x{} render={}x{} denoise={:.2f}", full_w, full_h,
+                               c.crop_plan.x, c.crop_plan.y, c.crop_plan.w, c.crop_plan.h, c.render_w, c.render_h,
+                               opts.denoise));
+  } else {
+    c.render_w = full_w;
+    c.render_h = full_h;
+    log("inpaint", std::format("mode=canvas size={}x{} mask={} denoise={:.2f}", full_w, full_h,
+                               c.orig_mask.empty() ? "none" : "yes", opts.denoise));
+  }
+  return c;
+}
+
 std::pair<int, int> snap_reference_size(int width, int height) {
   if (width <= 0 || height <= 0) {
     throw parse::ValidationError("ideogram4: reference image dimensions must be positive");
@@ -458,6 +561,57 @@ std::string format_prompt(std::string_view prompt, bool has_refs) {
   out.append(prompt);
   out.append("<|im_end|>\n");
   if (!has_refs) out.append("<|im_start|>assistant\n");
+  return out;
+}
+
+std::vector<float> norm_patchify_2x2(std::span<const float> z_chw, int grid_h, int grid_w, int ae_ch) {
+  const int token_dim = k_patch_size * k_patch_size * ae_ch;
+  const int lh = grid_h * k_patch_size;
+  const int lw = grid_w * k_patch_size;
+  TELA_CHECK(grid_h > 0 && grid_w > 0 && ae_ch > 0 && token_dim == static_cast<int>(k_latent_shift.size()) &&
+                 z_chw.size() == static_cast<std::size_t>(ae_ch) * lh * lw,
+             "ideogram4::norm_patchify_2x2: invalid latent shape");
+  std::vector<float> out(static_cast<std::size_t>(grid_h) * grid_w * token_dim);
+  for (int row = 0; row < grid_h; ++row) {
+    for (int col = 0; col < grid_w; ++col) {
+      float* dst = out.data() + (static_cast<std::size_t>(row) * grid_w + col) * token_dim;
+      for (int pi = 0; pi < k_patch_size; ++pi) {
+        for (int pj = 0; pj < k_patch_size; ++pj) {
+          const int sub = (pi << 1) + pj;
+          const int y = row * k_patch_size + pi;
+          const int x = col * k_patch_size + pj;
+          for (int c = 0; c < ae_ch; ++c) {
+            const int feat = sub * ae_ch + c;
+            const float v = z_chw[(static_cast<std::size_t>(c) * lh + y) * lw + x];
+            dst[feat] =
+                (v - k_latent_shift[static_cast<std::size_t>(feat)]) / k_latent_scale[static_cast<std::size_t>(feat)];
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<float> patchify_mask_2x2(std::span<const float> mask_ae, int grid_h, int grid_w, int ae_ch) {
+  const int token_dim = k_patch_size * k_patch_size * ae_ch;
+  const int lh = grid_h * k_patch_size;
+  const int lw = grid_w * k_patch_size;
+  TELA_CHECK(grid_h > 0 && grid_w > 0 && ae_ch > 0 && mask_ae.size() == static_cast<std::size_t>(lh) * lw,
+             "ideogram4::patchify_mask_2x2: invalid mask shape");
+  std::vector<float> out(static_cast<std::size_t>(grid_h) * grid_w * token_dim);
+  for (int row = 0; row < grid_h; ++row) {
+    for (int col = 0; col < grid_w; ++col) {
+      float* dst = out.data() + (static_cast<std::size_t>(row) * grid_w + col) * token_dim;
+      for (int pi = 0; pi < k_patch_size; ++pi) {
+        for (int pj = 0; pj < k_patch_size; ++pj) {
+          const int sub = (pi << 1) + pj;
+          const float m = mask_ae[static_cast<std::size_t>(row * k_patch_size + pi) * lw + (col * k_patch_size + pj)];
+          std::fill_n(dst + static_cast<std::size_t>(sub) * ae_ch, ae_ch, m);
+        }
+      }
+    }
+  }
   return out;
 }
 

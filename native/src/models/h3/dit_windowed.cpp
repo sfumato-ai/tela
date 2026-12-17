@@ -441,7 +441,8 @@ void build_window_modulations(const Buffers& b, const Request& base, std::span<c
     for (int idx = 0; idx < ctx.eval_count; ++idx) {
       const EvalPoint& ev = ctx.evals[std::size_t(idx)];
       const Request& req = (ev.step < ctx.seq_steps || ctx.seq_steps == 0) ? ctx.win_reqs[wi] : unpinned;
-      const Modulation mod = assign_modulation(req, ev.sigma, diff_threshold_for_step(req, ev.step));
+      const Modulation mod =
+          assign_modulation(req, ev.sigma, diff_threshold_for_step(req.sigmas, ev.step, req.diff_diffusion));
       if (int(mod.timesteps.size()) > b.timesteps || int(mod.ranges.size()) > b.range_count ||
           (mod.use_row_mod && !b.row_mod) || (b.row_mod && int(mod.row_mod.size()) > b.row_mod_stride) ||
           (!mod.video_head_t.empty() && (!b.video_head_t || int(mod.video_head_t.size()) > b.video_head_stride)) ||
@@ -935,7 +936,7 @@ void normalize_windowed_output(const Request& base, const WindowContext& ctx, in
     }
   }
   if (ctx.has_video_mask && base.clean_video.size() >= ctx.total_v_floats) {
-    const float diff_t = diff_threshold_for_step(base, step, true);
+    const float diff_t = diff_threshold_for_step(base.sigmas, step, base.diff_diffusion, true);
     for (std::size_t i = 0; i < ctx.total_v_floats; ++i) {
       float m = base.mask_video[i];
       if (diff_t >= 0.f) m = (m > 1e-6f && m > diff_t) ? 1.f : 0.f;
@@ -1193,7 +1194,8 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
       const Request cand = build_window_request(base, w, with_pins, false);
       for (const EvalPoint& ev : evals) {
         if (ev.step < s_beg || ev.step >= s_end) continue;
-        const Modulation m = assign_modulation(cand, ev.sigma, diff_threshold_for_step(cand, ev.step));
+        const Modulation m =
+            assign_modulation(cand, ev.sigma, diff_threshold_for_step(cand.sigmas, ev.step, cand.diff_diffusion));
         out.min_timesteps = std::max(out.min_timesteps, int(m.timesteps.size()));
         out.min_ranges = std::max(out.min_ranges, int(m.ranges.size()));
         out.force_row_mod = out.force_row_mod || m.use_row_mod;

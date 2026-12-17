@@ -62,7 +62,8 @@ void mask_input_at(const Request& request, const Latents& latents, const EvalPoi
     audio_factor = (sigma_v / shift_sigma(sigma_v, request.shift_video, request.shift_audio)) / request.audio_scale;
   }
   steps::mask_input(x, latents.noise, latents.clean, latents.mask, x_in, latents.video_floats, latents.floats,
-                    request.visual_aug, audio_factor, stream, diff_threshold_for_step(request, eval.step, false));
+                    request.visual_aug, audio_factor, stream,
+                    diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion, false));
 }
 
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
@@ -82,7 +83,8 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   std::vector<std::int32_t> audio_head_t(b.audio_head_t ? std::size_t(eval_count) * b.audio_head_stride : 0, 0);
   for (int idx = 0; idx < eval_count; ++idx) {
     const EvalPoint& ev = evals[std::size_t(idx)];
-    const Modulation mod = assign_modulation(request, ev.sigma, diff_threshold_for_step(request, ev.step));
+    const Modulation mod =
+        assign_modulation(request, ev.sigma, diff_threshold_for_step(request.sigmas, ev.step, request.diff_diffusion));
     std::copy(mod.timesteps.begin(), mod.timesteps.end(), t.begin() + std::size_t(idx) * b.timesteps);
     std::copy(mod.ranges.begin(), mod.ranges.end(), ranges.begin() + std::size_t(idx) * b.range_count);
     if (b.row_mod)
@@ -380,7 +382,8 @@ std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attent
   range_count_out = 0;
   bool use_row_mod = false;
   for (const EvalPoint& ev : evals) {
-    const Modulation mod = assign_modulation(u_req, ev.sigma, diff_threshold_for_step(u_req, ev.step));
+    const Modulation mod =
+        assign_modulation(u_req, ev.sigma, diff_threshold_for_step(u_req.sigmas, ev.step, u_req.diff_diffusion));
     range_count_out = std::max(range_count_out, int(mod.ranges.size()));
     use_row_mod = use_row_mod || mod.use_row_mod;
   }
@@ -438,7 +441,8 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   std::vector<std::int32_t> u_row_mod(cfg.row_mod ? std::size_t(eval_count) * cfg.row_mod_stride : 0, 0);
   for (int idx = 0; idx < eval_count; ++idx) {
     const EvalPoint& ev = evals[std::size_t(idx)];
-    const Modulation mod = assign_modulation(cfg.req, ev.sigma, diff_threshold_for_step(cfg.req, ev.step));
+    const Modulation mod =
+        assign_modulation(cfg.req, ev.sigma, diff_threshold_for_step(cfg.req.sigmas, ev.step, cfg.req.diff_diffusion));
     std::copy(mod.ranges.begin(), mod.ranges.end(), u_ranges.begin() + std::size_t(idx) * cfg.range_count);
     if (cfg.row_mod)
       std::copy(mod.row_mod.begin(), mod.row_mod.end(), u_row_mod.begin() + std::size_t(idx) * cfg.row_mod_stride);
@@ -741,7 +745,8 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
   bool has_video_head_t = request.force_video_head_t;
   bool has_audio_head_t = request.force_audio_head_t;
   for (const EvalPoint& ev : evals) {
-    const Modulation mod = assign_modulation(request, ev.sigma, diff_threshold_for_step(request, ev.step));
+    const Modulation mod =
+        assign_modulation(request, ev.sigma, diff_threshold_for_step(request.sigmas, ev.step, request.diff_diffusion));
     s.timesteps = std::max(s.timesteps, int(mod.timesteps.size()));
     s.range_count = std::max(s.range_count, int(mod.ranges.size()));
     s.use_row_mod = s.use_row_mod || mod.use_row_mod;
@@ -755,7 +760,8 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
     u_req.layout = request.layout_uncond;
     u_req.layout_no_kf = request.layout_uncond_no_kf;
     for (const EvalPoint& ev : evals) {
-      const Modulation u_mod = assign_modulation(u_req, ev.sigma, diff_threshold_for_step(u_req, ev.step));
+      const Modulation u_mod =
+          assign_modulation(u_req, ev.sigma, diff_threshold_for_step(u_req.sigmas, ev.step, u_req.diff_diffusion));
       s.step_ranges_cap = std::max(s.step_ranges_cap, int(u_mod.ranges.size()));
       s.use_row_mod = s.use_row_mod || u_mod.use_row_mod;
     }
@@ -1343,7 +1349,7 @@ void mask_output(const Latents& latents, float* denoised, cudaStream_t stream) {
 
 void mask_output(const Request& request, const Latents& latents, int step, float* denoised, cudaStream_t stream) {
   steps::mask_output(latents.clean, latents.mask, denoised, latents.floats, stream,
-                     diff_threshold_for_step(request, step, true), latents.video_floats);
+                     diff_threshold_for_step(request.sigmas, step, request.diff_diffusion, true), latents.video_floats);
 }
 
 void step_sampler(const Request& request, const Latents& latents, int step, const float* denoised, const float* prev,

@@ -5,6 +5,7 @@
 #include "core/cuda_raii.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
+#include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
@@ -756,10 +757,174 @@ void test_pipeline_serve_multi_request_tight_budget() {
   require(pipe->vram_mapped_bytes() == 0, "pipeline release_vram drops mapped VRAM to 0");
 }
 
+void test_pipeline_inpaint_and_tight_budget_serve() {
+  const fs::path dir = fs::temp_directory_path() /
+                       ("tela_test_ideogram4_inpaint_" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::create_directories(dir);
+  ScopeGuard cleanup([&] {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  });
+
+  const fs::path dit_p = dir / "inp_dit.safetensors";
+  const fs::path te_p = dir / "inp_te.safetensors";
+  const fs::path vae_p = dir / "inp_vae.safetensors";
+  build_synthetic_pipeline_assets(dit_p, te_p, vae_p);
+
+  constexpr int W = 256, H = 256;
+  std::vector<std::uint8_t> canvas_rgb(std::size_t(W) * H * 3u);
+  std::vector<std::uint8_t> mask_rgb(std::size_t(W) * H * 3u, 0);
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const std::size_t idx = (std::size_t(y) * W + x) * 3u;
+      canvas_rgb[idx + 0] = static_cast<std::uint8_t>((x * 230) / W + 10);
+      canvas_rgb[idx + 1] = static_cast<std::uint8_t>((y * 230) / H + 10);
+      canvas_rgb[idx + 2] = static_cast<std::uint8_t>(((x + y) * 110) / W + 15);
+      if (y >= 96 && y < 160 && x >= 96 && x < 160) {
+        mask_rgb[idx + 0] = 255;
+        mask_rgb[idx + 1] = 255;
+        mask_rgb[idx + 2] = 255;
+      }
+    }
+  }
+  const fs::path canvas_p = dir / "canvas.png";
+  const fs::path mask_p = dir / "mask.png";
+  {
+    tela_outputs c_out{};
+    c_out.frames = canvas_rgb.data();
+    c_out.frame_count = 1;
+    c_out.width = W;
+    c_out.height = H;
+    engine::write_image(c_out, canvas_p);
+
+    tela_outputs m_out{};
+    m_out.frames = mask_rgb.data();
+    m_out.frame_count = 1;
+    m_out.width = W;
+    m_out.height = H;
+    engine::write_image(m_out, mask_p);
+  }
+
+  const gpu::Profile profile = gpu::pick(gpu::read(0), {});
+  gpu::Stream st = gpu::Stream::create();
+
+  engine::Options base{};
+  base.device = 0;
+  base.checkpoint = dit_p;
+  base.text_encoder = te_p;
+  base.tokenizer = check::repo("native/assets/qwen2-tokenizer");
+  base.extra = {
+      "vae=" + vae_p.string(),
+      "canvas=" + canvas_p.string(),
+      "mask=" + mask_p.string(),
+      "denoise=0.85",
+  };
+  base.steps = 4;
+  base.is_oneshot = false;
+  base.vram_budget_bytes = std::size_t(1100) << 20;
+
+  tela_inputs in{};
+  in.prompt = "an orange kitten";
+  in.seed = 42;
+
+  std::unique_ptr<engine::Pipeline> pipe = family().create();
+  pipe->configure(base, profile, st.get(), nullptr, nullptr);
+
+  const engine::RenderResult r1 = pipe->render(in, st.get(), nullptr, nullptr);
+  require(r1.width == W && r1.height == H && r1.frames.size() == canvas_rgb.size(),
+          "inpaint req 1 produces 256x256 RGB");
+  int max_outside_diff = 0;
+  int inside_changed = 0;
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const std::size_t idx = (std::size_t(y) * W + x) * 3u;
+      const bool inside = (y >= 96 && y < 160 && x >= 96 && x < 160);
+      if (!inside) {
+        for (int c = 0; c < 3; ++c) {
+          max_outside_diff = std::max(max_outside_diff, std::abs(int(r1.frames[idx + c]) - int(canvas_rgb[idx + c])));
+        }
+      } else if (y >= 108 && y < 148 && x >= 108 && x < 148) {
+        if (r1.frames[idx] != canvas_rgb[idx] || r1.frames[idx + 1] != canvas_rgb[idx + 1] ||
+            r1.frames[idx + 2] != canvas_rgb[idx + 2]) {
+          ++inside_changed;
+        }
+      }
+    }
+  }
+  require(max_outside_diff == 0, "masked inpaint preserves unmasked canvas pixels bit-exact");
+  require(inside_changed > 0, "masked inpaint modifies masked interior pixels");
+  const std::size_t vram_after_r1 = pipe->vram_mapped_bytes();
+
+  base.extra = {
+      "vae=" + vae_p.string(),
+      "canvas=" + canvas_p.string(),
+      "mask=" + mask_p.string() + ":feather=8",
+      "denoise=0.85",
+      "diff-diffusion=auto",
+  };
+  pipe->configure(base, profile, st.get(), nullptr, nullptr);
+  const engine::RenderResult r2 = pipe->render(in, st.get(), nullptr, nullptr);
+  require(r2.width == W && r2.height == H && r2.frames.size() == canvas_rgb.size(),
+          "feathered diff-diffusion req 2 succeeds under tight budget");
+  int far_outside_diff = 0;
+  for (int y = 0; y < 64; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      const std::size_t idx = (std::size_t(y) * W + x) * 3u;
+      for (int c = 0; c < 3; ++c) {
+        far_outside_diff = std::max(far_outside_diff, std::abs(int(r2.frames[idx + c]) - int(canvas_rgb[idx + c])));
+      }
+    }
+  }
+  require(far_outside_diff == 0, "feathered diff-diffusion preserves unmasked corner bit-exact");
+  require(pipe->vram_mapped_bytes() <= vram_after_r1 + (std::size_t(4) << 20),
+          "consecutive tight-budget inpaint serve reqs do not leak VRAM");
+
+  base.extra = {
+      "vae=" + vae_p.string(),
+      "canvas=" + canvas_p.string(),
+      "denoise=0.7",
+  };
+  pipe->configure(base, profile, st.get(), nullptr, nullptr);
+  const engine::RenderResult r3 = pipe->render(in, st.get(), nullptr, nullptr);
+  require(r3.width == W && r3.height == H && r3.frames.size() == canvas_rgb.size(),
+          "unmasked img2img req 3 produces 256x256 RGB");
+  require(r3.frames != canvas_rgb, "unmasked img2img modifies canvas pixels");
+  require(pipe->vram_mapped_bytes() <= vram_after_r1 + (std::size_t(4) << 20),
+          "unmasked img2img req 3 does not leak VRAM");
+
+  base.extra = {"vae=" + vae_p.string()};
+  pipe->configure(base, profile, st.get(), nullptr, nullptr);
+  tela_inputs t2i_in = in;
+  t2i_in.width = W;
+  t2i_in.height = H;
+  const engine::RenderResult r4 = pipe->render(t2i_in, st.get(), nullptr, nullptr);
+  require(r4.width == W && r4.height == H && r4.frames.size() == canvas_rgb.size(),
+          "warm switch back to plain T2I produces 256x256 RGB");
+  int t2i_corner_diff = 0;
+  for (int y = 0; y < 64; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      const std::size_t idx = (std::size_t(y) * W + x) * 3u;
+      for (int c = 0; c < 3; ++c) {
+        t2i_corner_diff = std::max(t2i_corner_diff, std::abs(int(r4.frames[idx + c]) - int(canvas_rgb[idx + c])));
+      }
+    }
+  }
+  require(t2i_corner_diff > 0, "warm switch to plain T2I clears canvas/mask state completely");
+  const engine::RenderResult r5 = pipe->render(t2i_in, st.get(), nullptr, nullptr);
+  require(r5.frames == r4.frames, "repeat plain T2I after inpaint is deterministic with graph reuse");
+  require(pipe->vram_mapped_bytes() <= vram_after_r1 + (std::size_t(4) << 20),
+          "warm inpaint->T2I transition maintains bounded idle VRAM");
+
+  pipe->release_vram(st.get());
+  require(pipe->vram_mapped_bytes() == 0, "inpaint pipeline release_vram drops mapped VRAM to 0");
+}
+
 }
 
 int main() {
   test_dit_graph_streaming_and_lora();
   test_pipeline_serve_multi_request_tight_budget();
+  test_pipeline_inpaint_and_tight_budget_serve();
   return 0;
 }

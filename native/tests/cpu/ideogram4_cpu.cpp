@@ -178,7 +178,8 @@ void test_probe_and_options() {
   }
 
   const auto defs = option_defs();
-  bool saw_vae = false, saw_snapback = false;
+  bool saw_vae = false, saw_snapback = false, saw_canvas = false, saw_mask = false, saw_denoise = false,
+       saw_diff = false, saw_facefix = false;
   for (const auto& d : defs) {
     if (d.key == "vae") {
       saw_vae = true;
@@ -186,9 +187,29 @@ void test_probe_and_options() {
     } else if (d.key == "snapback") {
       saw_snapback = true;
       require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::flag, "snapback policy");
+    } else if (d.key == "canvas") {
+      saw_canvas = true;
+      require(d.http == engine::HttpPolicy::upload_only && d.kind == engine::OptionKind::media_input &&
+                  d.role == engine::OptionRole::edit_canvas,
+              "canvas policy and role");
+    } else if (d.key == "mask") {
+      saw_mask = true;
+      require(d.http == engine::HttpPolicy::upload_only && d.kind == engine::OptionKind::media_input &&
+                  d.role == engine::OptionRole::edit_mask,
+              "mask policy and role");
+    } else if (d.key == "denoise") {
+      saw_denoise = true;
+      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::number, "denoise policy");
+    } else if (d.key == "diff-diffusion") {
+      saw_diff = true;
+      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::text, "diff-diffusion policy");
+    } else if (d.key == "facefix") {
+      saw_facefix = true;
+      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::flag, "facefix policy");
     }
   }
-  require(saw_vae && saw_snapback, "option defs present");
+  require(saw_vae && saw_snapback && saw_canvas && saw_mask && saw_denoise && saw_diff && saw_facefix,
+          "all ideogram4 option defs present");
 
   {
     engine::Options o{};
@@ -478,6 +499,97 @@ void test_vram_accounting_and_estimates() {
           "ultra-tight budget selects 0 resident layers with 1-slot streaming ring");
 }
 
+void test_inpaint_options_and_patchify() {
+  auto expect_invalid = [](std::initializer_list<std::string> extra, std::string_view want_param, const char* msg) {
+    engine::Options o{};
+    o.extra.assign(extra.begin(), extra.end());
+    bool caught = false;
+    try {
+      validate(o);
+    } catch (const parse::ValidationError& e) {
+      caught = true;
+      require(want_param.empty() || e.param == want_param,
+              std::string(msg) + " (got param='" + e.param + "', want='" + std::string(want_param) + "')");
+    }
+    require(caught, msg);
+  };
+
+  expect_invalid({"mask=m.png"}, "mask", "--mask without --canvas must reject");
+  expect_invalid({"denoise=0.8"}, "denoise", "--denoise < 1 without --canvas must reject");
+  expect_invalid({"facefix=on"}, "facefix", "--facefix without --canvas must reject");
+  expect_invalid({"canvas=c.png", "facefix=on"}, "mask", "--facefix without --mask must reject");
+  expect_invalid({"canvas=clip.mp4"}, "canvas", "video --canvas must reject");
+  expect_invalid({"canvas=c.png", "mask=clip.mp4"}, "mask", "video --mask must reject");
+  expect_invalid({"canvas=c.png", "denoise=0"}, "denoise", "--denoise=0 must reject");
+  expect_invalid({"canvas=c.png", "denoise=1.2"}, "denoise", "--denoise > 1 must reject");
+  expect_invalid({"canvas=c.png", "diff-diffusion=bogus"}, "diff-diffusion", "invalid --diff-diffusion must reject");
+  expect_invalid({"diff-diffusion=on"}, "diff-diffusion", "--diff-diffusion on without --mask must reject");
+  expect_invalid({"canvas=c.png", "diff-diffusion=on"}, "diff-diffusion",
+                 "--diff-diffusion on with --canvas but without --mask must reject");
+
+  {
+    engine::Options o{};
+    o.extra = {"canvas=c.png", "mask=m.png:invert:grow=4:feather=20", "denoise=0.9", "diff-diffusion=on", "facefix=on"};
+    validate(o);
+    const Options parsed = models::ideogram4::parse(o);
+    require(parsed.canvas == "c.png" && parsed.mask.path == "m.png" && parsed.mask.invert &&
+                parsed.mask.grow_px == 4 && parsed.mask.feather_px == 20 &&
+                std::abs(parsed.denoise - 0.9f) < 1e-6f && parsed.diff_diffusion == engine::DiffDiffusion::on &&
+                parsed.is_facefix,
+            "valid inpaint options parse accurately");
+  }
+  {
+    engine::Options o{};
+    o.extra = {"canvas=c.png", "canvas=off"};
+    validate(o);
+    require(models::ideogram4::parse(o).canvas.empty(), "canvas=off clears canvas");
+  }
+
+  constexpr int grid_h = 2, grid_w = 3, ae_ch = 32;
+  constexpr int lh = grid_h * k_patch_size, lw = grid_w * k_patch_size;
+  std::vector<float> z_chw(static_cast<std::size_t>(ae_ch) * lh * lw);
+  for (int c = 0; c < ae_ch; ++c)
+    for (int y = 0; y < lh; ++y)
+      for (int x = 0; x < lw; ++x)
+        z_chw[(static_cast<std::size_t>(c) * lh + y) * lw + x] = float(c * 100 + y * 10 + x) * 0.01f;
+
+  const std::vector<float> z_tok = norm_patchify_2x2(z_chw, grid_h, grid_w, ae_ch);
+  require(z_tok.size() == static_cast<std::size_t>(grid_h) * grid_w * 128, "norm_patchify_2x2 output size");
+  for (int row = 0; row < grid_h; ++row) {
+    for (int col = 0; col < grid_w; ++col) {
+      for (int feat = 0; feat < 128; ++feat) {
+        const int c = feat % ae_ch;
+        const int sub = feat / ae_ch;
+        const int y = row * 2 + (sub >> 1);
+        const int x = col * 2 + (sub & 1);
+        const float denorm = z_tok[(static_cast<std::size_t>(row) * grid_w + col) * 128 + feat] *
+                                 k_latent_scale[static_cast<std::size_t>(feat)] +
+                             k_latent_shift[static_cast<std::size_t>(feat)];
+        const float orig = z_chw[(static_cast<std::size_t>(c) * lh + y) * lw + x];
+        require(std::abs(denorm - orig) < 1e-5f, "norm_patchify_2x2 is exact inverse of denorm_unpatchify_2x2");
+      }
+    }
+  }
+
+  std::vector<float> mask_ae(static_cast<std::size_t>(lh) * lw);
+  for (int y = 0; y < lh; ++y)
+    for (int x = 0; x < lw; ++x) mask_ae[static_cast<std::size_t>(y) * lw + x] = float(y * lw + x) / float(lh * lw);
+  const std::vector<float> m_tok = patchify_mask_2x2(mask_ae, grid_h, grid_w, ae_ch);
+  require(m_tok.size() == static_cast<std::size_t>(grid_h) * grid_w * 128, "patchify_mask_2x2 output size");
+  for (int row = 0; row < grid_h; ++row) {
+    for (int col = 0; col < grid_w; ++col) {
+      for (int feat = 0; feat < 128; ++feat) {
+        const int sub = feat / ae_ch;
+        const int y = row * 2 + (sub >> 1);
+        const int x = col * 2 + (sub & 1);
+        const float got = m_tok[(static_cast<std::size_t>(row) * grid_w + col) * 128 + feat];
+        const float want = mask_ae[static_cast<std::size_t>(y) * lw + x];
+        require(std::abs(got - want) < 1e-6f, "patchify_mask_2x2 matches exact 8x8 VAE sub-cell");
+      }
+    }
+  }
+}
+
 }
 
 int main() {
@@ -488,5 +600,6 @@ int main() {
   test_snapback_and_bicubic();
   test_convrot_and_embed_dequant();
   test_vram_accounting_and_estimates();
+  test_inpaint_options_and_patchify();
   return 0;
 }
