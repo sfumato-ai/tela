@@ -94,6 +94,7 @@ struct SparkCtx {
   __nv_bfloat16* q_samples_bf16 = nullptr;
   std::int8_t* k_eng = nullptr;
   std::int8_t* v_eng = nullptr;
+  __nv_bfloat16* v_bf16 = nullptr;
   const __nv_bfloat16* q_norm = nullptr;
   const __nv_bfloat16* k_norm = nullptr;
   const __nv_bfloat16* rope = nullptr;

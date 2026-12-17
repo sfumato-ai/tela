@@ -437,6 +437,145 @@ void check_attn_paths_and_caches(Rng& rng, const gpu::Facts& facts, cudaStream_t
   }
 }
 
+void test_spark_cold_heterogeneous_v(const gpu::Facts& facts, cudaStream_t stream, bool fast = false) {
+  Rng rng(45501);
+  constexpr int k_rows = 1280;
+  constexpr int k_video = 1088;
+  constexpr int k_chunk = 320;
+  constexpr int k_heads = 4;
+  constexpr int k_inner = k_heads * attn::head_dim;
+  constexpr int k_samples = k_video / attn::tile;
+  constexpr float k_topk = 0.5f;
+
+  std::vector<__nv_bfloat16> h_qkv = test_gpu::rand_bf16(rng, sz(k_rows, 3 * k_inner), 0.35);
+  std::vector<float> expected_v_peak(sz(k_heads, attn::head_dim), 0.f);
+  for (int r = 0; r < k_rows; ++r) {
+    const int chunk_id = r / k_chunk;
+    const float base_scale = chunk_id == 0 ? 0.05f : (chunk_id == 1 ? 5.0f : 1.0f);
+    __nv_bfloat16* v_row = h_qkv.data() + sz(r, 3 * k_inner) + 2 * k_inner;
+    for (int h = 0; h < k_heads; ++h) {
+      for (int d = 0; d < attn::head_dim; ++d) {
+        const float ch_mult = (chunk_id == 1 && (d % 16 == 0)) ? 20.0f : 1.0f;
+        const float raw = __bfloat162float(v_row[h * attn::head_dim + d]);
+        const __nv_bfloat16 val = __float2bfloat16(raw * (base_scale * ch_mult / 0.35f));
+        v_row[h * attn::head_dim + d] = val;
+        float& pk = expected_v_peak[sz(h, attn::head_dim) + d];
+        pk = std::max(pk, std::fabs(__bfloat162float(val)));
+      }
+    }
+  }
+
+  const DeviceBuf<__nv_bfloat16> d_qkv(h_qkv);
+  const DeviceBuf<__nv_bfloat16> d_qn(test_gpu::rand_bf16(rng, sz(attn::head_dim), 0.25));
+  const DeviceBuf<__nv_bfloat16> d_kn(test_gpu::rand_bf16(rng, sz(attn::head_dim), 0.25));
+  std::vector<__nv_bfloat16> h_rope(sz(k_rows, 3 * 16 * 4));
+  for (std::size_t i = 0; i < h_rope.size(); ++i) h_rope[i] = __float2bfloat16((i % 2 == 0) ? 1.f : 0.f);
+  const DeviceBuf<__nv_bfloat16> d_rope(h_rope);
+
+  std::vector<std::int32_t> h_order(sz(k_heads, k_rows));
+  for (int h = 0; h < k_heads; ++h)
+    std::iota(h_order.begin() + sz(h, k_rows), h_order.begin() + sz(h + 1, k_rows), 0);
+  const DeviceBuf<std::int32_t> d_order(h_order);
+
+  std::vector<std::int32_t> h_qsamples(k_samples), h_slot(k_rows, -1);
+  for (int i = 0; i < k_samples; ++i) {
+    h_qsamples[i] = i * attn::tile;
+    h_slot[i * attn::tile] = i;
+  }
+  const DeviceBuf<std::int32_t> d_qsamples(h_qsamples), d_slot(h_slot);
+
+  auto make_planar = [&](int g_heads, int h0) {
+    const int g_dim = g_heads * attn::head_dim;
+    std::vector<__nv_bfloat16> pq(sz(k_rows, g_dim)), pk(sz(k_rows, g_dim)), pv(sz(k_rows, g_dim));
+    for (int r = 0; r < k_rows; ++r) {
+      const __nv_bfloat16* row = h_qkv.data() + sz(r, 3 * k_inner);
+      std::copy_n(row + h0 * attn::head_dim, g_dim, pq.data() + sz(r, g_dim));
+      std::copy_n(row + k_inner + h0 * attn::head_dim, g_dim, pk.data() + sz(r, g_dim));
+      std::copy_n(row + 2 * k_inner + h0 * attn::head_dim, g_dim, pv.data() + sz(r, g_dim));
+    }
+    return std::tuple{DeviceBuf<__nv_bfloat16>(pq), DeviceBuf<__nv_bfloat16>(pk), DeviceBuf<__nv_bfloat16>(pv)};
+  };
+
+  std::vector<attn::Path> paths = {attn::Path::mma_int8};
+  if (facts.has_fp8) paths.push_back(attn::Path::mma_fp8);
+  const std::vector<int> g_list = fast ? std::vector<int>{1, 2} : std::vector<int>{1, 2, 4};
+
+  const std::size_t stats_n = attn::chunked::stats_floats_per_slot(k_heads);
+  DeviceBuf<float> d_stats(stats_n), d_vnext(sz(k_heads, attn::head_dim));
+  DeviceBuf<std::int32_t> d_perm(sz(k_heads, k_video));
+  DeviceBuf<__nv_bfloat16> d_out_ref(sz(k_rows, k_inner)), d_out_g1(sz(k_rows, k_inner)), d_out(sz(k_rows, k_inner));
+
+  for (attn::Path path : paths) {
+    const DeviceBuf<std::byte> d_ws_ref(attn::spark_bytes(k_rows, k_heads));
+    for (bool odd_cached : {false, true}) {
+      for (int g_cnt : g_list) {
+        const int g_heads = k_heads / g_cnt;
+        const int g_dim = g_heads * attn::head_dim;
+        const bool unaliased = g_cnt > 1;
+        DeviceBuf<std::byte> d_ws(attn::chunked::spark_workspace_bytes(k_rows, k_video, g_heads, unaliased));
+        CUDA_CHECK(cudaMemsetAsync(d_stats.ptr, 0, stats_n * sizeof(float), stream));
+        for (int g = 0; g < g_cnt; ++g) {
+          const int h0 = g * g_heads;
+          auto [dq, dk, dv] = make_planar(g_heads, h0);
+          float* k_mean = d_stats.ptr + std::size_t(h0) * attn::head_dim;
+          float* v_peak = d_stats.ptr + std::size_t(k_heads) * attn::head_dim + std::size_t(h0) * attn::head_dim;
+          float* v_next = d_vnext.ptr + std::size_t(h0) * attn::head_dim;
+          const auto sctx = attn::chunked::spark_begin(
+              path, k_rows, k_rows, g_heads, k_video, k_topk, odd_cached, /*has_lagged=*/false, d_ws.ptr, d_out.ptr,
+              d_order.ptr + std::size_t(h0) * k_rows, d_qsamples.ptr, d_slot.ptr, k_samples,
+              d_perm.ptr + std::size_t(h0) * k_video, d_perm.ptr + std::size_t(h0) * k_video,
+              d_qn.ptr, d_kn.ptr, d_rope.ptr, 1e-5f, k_mean, v_peak, v_next, stream, unaliased, k_heads, h0);
+          for (int r0 = 0; r0 < k_rows; r0 += k_chunk) {
+            const int len = std::min(k_chunk, k_rows - r0);
+            const attn::chunked::QkvChunkView qv =
+                g_cnt == 1 ? attn::chunked::QkvChunkView::interleaved(d_qkv.ptr + sz(r0, 3 * k_inner), k_heads)
+                           : attn::chunked::QkvChunkView::planar(dq.ptr + sz(r0, g_dim), dk.ptr + sz(r0, g_dim),
+                                                                 dv.ptr + sz(r0, g_dim), g_heads);
+            attn::chunked::spark_consume_chunk(sctx, qv, r0, len, stream);
+          }
+          if (!odd_cached) attn::chunked::spark_even_reblock(sctx, stream);
+          attn::chunked::spark_finish_and_run(sctx, d_out.ptr + std::size_t(h0) * attn::head_dim, stream, k_heads);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        if (!odd_cached && g_cnt == 1) {
+          const attn::Source src{
+              .q = d_qkv.ptr, .k = d_qkv.ptr + k_inner, .v = d_qkv.ptr + 2 * k_inner,
+              .row_stride = 3 * k_inner, .head_stride = attn::head_dim, .input = attn::Input::qkv,
+              .q_norm = d_qn.ptr, .k_norm = d_kn.ptr, .rope = d_rope.ptr, .eps = 1e-5f, .queries = k_rows,
+          };
+          const attn::SparkArgs sa{
+              .rows = k_rows, .heads = k_heads, .video_tokens = k_video, .topk = k_topk,
+              .query_permutation = d_perm.ptr, .key_permutation = d_perm.ptr,
+          };
+          attn::spark::run_spark_ordered(src, sa, d_order.ptr, d_ws_ref.ptr, d_out_ref.ptr, path, stream);
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+
+        const auto got = d_out.download();
+        const auto ref = d_out_ref.download();
+        const double err = test_gpu::rel_l2(got, ref);
+        const auto got_stats = d_stats.download();
+        const float* got_vpeak = got_stats.data() + sz(k_heads, attn::head_dim);
+        double max_vp_err = 0.0;
+        for (std::size_t i = 0; i < expected_v_peak.size(); ++i)
+          max_vp_err = std::max(max_vp_err, std::fabs(double(got_vpeak[i]) - double(expected_v_peak[i])));
+        std::printf("  Spark cold heterogeneous V: path=%d odd=%d G=%d rel_l2=%.6f vpeak_err=%.6f\n",
+                    int(path), int(odd_cached), g_cnt, err, max_vp_err);
+        require(max_vp_err < 1e-4, "cold Spark must record exact full-sequence V peak across all chunks");
+        require(err < 0.03, "cold Spark heterogeneous V must match non-chunked Spark (no chunk-0 V clipping)");
+        if (g_cnt == 1) {
+          CUDA_CHECK(cudaMemcpy(d_out_g1.ptr, d_out.ptr, sz(k_rows, k_inner) * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice));
+        } else {
+          const double grp_err = test_gpu::rel_l2(got, d_out_g1.download());
+          require(grp_err == 0.0, "cold Spark head_groups must be bit-exact with G=1");
+        }
+      }
+    }
+  }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -458,6 +597,7 @@ int main(int argc, char** argv) {
       check_attn_paths_and_caches(rng, facts, stream, 1280, 1152, false);
       check_attn_paths_and_caches(rng, facts, stream, 1293, 1152, false);
     }
+    test_spark_cold_heterogeneous_v(facts, stream, fast);
     if (!fast) vram.check_clean("head_group_attn");
   });
 }

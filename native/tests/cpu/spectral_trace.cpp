@@ -1,4 +1,7 @@
 #include "check.h"
+#include "core/math.h"
+#include "kernels/attn/chunked.h"
+#include "kernels/attn/spark/reblock.h"
 #include "models/common/spectral.h"
 #include "models/h3/dit_spectral.h"
 #include "spectral_oracle.h"
@@ -675,6 +678,42 @@ void test_spectral_speed_refs() {
                 "mismatch", "mismatched cond_video size is rejected");
 }
 
+void test_spark_cold_workspace_layout() {
+  using namespace tela::attn;
+  const std::tuple<int, int, int> shapes[] = {
+      {1280, 1088, 4},
+      {10600, 9720, 24},
+      {23171, 22464, 24},
+      {23171, 22464, 6},
+      {65536, 65024, 24},
+  };
+  for (const auto [rows, sparse_rows, heads] : shapes) {
+    const spark::Dims dims = spark::make_dims(rows, rows, heads, sparse_rows, 0.2f);
+    const spark::Buffers b0 = spark::carve(nullptr, dims);
+    const std::size_t rb_b = sparse_rows >= k_spark_min_sparse_rows ? tela::round_up(reblock_bytes(sparse_rows, heads), 256) : 0;
+    const std::size_t vt_off = reinterpret_cast<std::uintptr_t>(b0.v_t);
+    const std::size_t even_q_off = std::max(rb_b, vt_off);
+    const std::size_t q_eng_b = tela::round_up(std::size_t(dims.tiles) * tile * heads * head_dim, 256);
+    const std::size_t sc_b = tela::round_up(std::size_t(rows) * heads * sizeof(float), 256);
+    const std::size_t qs_b = tela::round_up(std::size_t(std::max(1, sparse_rows / tile)) * heads * head_dim * sizeof(__nv_bfloat16), 256);
+    const std::size_t k_eng_b = tela::round_up(std::size_t(rows) * heads * head_dim, 256);
+    const std::size_t v_bf16_b = tela::round_up(std::size_t(rows) * heads * head_dim * sizeof(__nv_bfloat16), 256);
+
+    const std::size_t aliased_need = even_q_off + q_eng_b + 2 * sc_b + qs_b + k_eng_b;
+    const std::size_t unaliased_need = aliased_need + v_bf16_b;
+    const std::size_t aliased_ws = chunked::spark_workspace_bytes(rows, sparse_rows, heads, false);
+    const std::size_t unaliased_ws = chunked::spark_workspace_bytes(rows, sparse_rows, heads, true);
+    check::require(aliased_ws >= aliased_need, "G=1 cold Spark workspace must fit k_eng after q_samples_bf16");
+    check::require(unaliased_ws >= unaliased_need, "G>1 cold Spark workspace must fit k_eng + BF16 v_bf16");
+    check::require(unaliased_ws > aliased_ws, "unaliased cold Spark workspace must reserve extra BF16 V staging");
+  }
+  for (bool unaliased : {false, true}) {
+    const std::size_t coarse_ws = chunked::spark_workspace_bytes(10600, 9720, 24, unaliased);
+    const std::size_t full_ws = chunked::spark_workspace_bytes(23171, 22464, 24, unaliased);
+    check::require(coarse_ws <= full_ws, "coarse spectral Spark workspace must fit inside full-res workspace");
+  }
+}
+
 }
 
 int main() {
@@ -698,5 +737,6 @@ int main() {
     test_fixed_plan();
     test_dct_shrink_invariants();
     test_spectral_speed_refs();
+    test_spark_cold_workspace_layout();
   });
 }
