@@ -337,19 +337,6 @@ std::size_t Ideogram4Dit::full_vram_bytes(int l_total) const noexcept {
   return vram::sat_add(vram::sat_add(fixed_weight_bytes(), heap_.used()), estimate_workspace_bytes(arch_, l_total));
 }
 
-std::size_t Ideogram4Dit::restore_vram_bytes(int l_total) const noexcept {
-  if (!loaded_ || !parked_) return 0;
-  const bool all_res = (resident_blocks_ >= arch_.num_layers);
-  const std::size_t keep = all_res ? heap_.used() : blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset;
-  std::size_t max_blk = 0;
-  for (const BlockLayout& blk : blocks_) max_blk = std::max(max_blk, blk.bytes);
-  const std::size_t ring =
-      all_res ? 0 : (max_blk * static_cast<std::size_t>(std::max(1, ring_slots_)));
-  const std::size_t target =
-      vram::sat_add(vram::sat_add(fixed_weight_bytes(), vram::sat_add(keep, ring)), estimate_workspace_bytes(arch_, l_total));
-  return vram::sat_sub(target, vram_mapped_bytes());
-}
-
 std::size_t Ideogram4Dit::estimate_vram_bytes(const ArchConfig& arch, linear::Format format, int l_total) noexcept {
   const std::size_t layers = static_cast<std::size_t>(std::max(arch.num_layers, 0));
   const std::size_t blocks_bytes = layers * estimate_block_weight_bytes(arch, format);

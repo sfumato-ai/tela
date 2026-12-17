@@ -787,43 +787,35 @@ class Ideogram4Pipeline final : public engine::Pipeline {
   }
 
   void prepare_stage_vram(Stage stage, std::size_t need_bytes, cudaStream_t stream) {
-    if (stage_usable_bytes(stage) >= need_bytes) return;
+    auto fits = [&] { return stage_usable_bytes(stage) >= need_bytes; };
+    auto reclaim_dit = [&](const char* reason) {
+      if (dit_.scratch_bytes() > 0) {
+        dit_.release_scratch();
+        if (fits()) return;
+      }
+      evict_dit(stream, reason);
+    };
+    if (fits()) return;
     switch (stage) {
       case Stage::dit:
         evict_text_vram("dit_vram");
-        if (stage_usable_bytes(stage) >= need_bytes) return;
-        vae_.release_vram();
+        if (!fits()) vae_.release_vram();
         return;
       case Stage::text:
         vae_.release_vram();
-        if (stage_usable_bytes(stage) >= need_bytes) return;
-        if (dit_.scratch_bytes() > 0) {
-          dit_.release_scratch();
-          if (stage_usable_bytes(stage) >= need_bytes) return;
-        }
-        evict_dit(stream, "text_vram");
+        if (!fits()) reclaim_dit("text_vram");
         return;
       case Stage::vae_encode:
         evict_text_vram("vae_vram");
-        if (stage_usable_bytes(stage) >= need_bytes) return;
+        if (fits()) return;
         vae_.release_decoder();
-        if (stage_usable_bytes(stage) >= need_bytes) return;
-        if (dit_.scratch_bytes() > 0) {
-          dit_.release_scratch();
-          if (stage_usable_bytes(stage) >= need_bytes) return;
-        }
-        evict_dit(stream, "vae_vram");
+        if (!fits()) reclaim_dit("vae_vram");
         return;
       case Stage::vae_decode:
         vae_.release_encoder();
-        if (stage_usable_bytes(stage) >= need_bytes) return;
+        if (fits()) return;
         evict_text_vram("vae_vram");
-        if (stage_usable_bytes(stage) >= need_bytes) return;
-        if (dit_.scratch_bytes() > 0) {
-          dit_.release_scratch();
-          if (stage_usable_bytes(stage) >= need_bytes) return;
-        }
-        evict_dit(stream, "vae_vram");
+        if (!fits()) reclaim_dit("vae_vram");
         return;
     }
   }

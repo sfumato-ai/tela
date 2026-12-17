@@ -247,12 +247,12 @@ void test_dit_graph_streaming_and_lora() {
     require(dit.scratch_bytes() == 0 && !dit.is_parked() && dit.resident_blocks() == 1,
             "release_scratch drops transient scratch without parking weights");
     require(dit.free_vram(st.get()), "free_vram parks DiT heap once");
-    require(dit.is_parked() && dit.restore_vram_bytes() > 0, "parked DiT reports pending restore bytes");
+    require(dit.is_parked(), "parked DiT reports parked state");
     require(!dit.free_vram(st.get()), "second free_vram is a no-op");
     require(perf::state().snapshot().heap_parks == 0, "standalone free_vram does not mutate heap_parks");
     require(dit.host_shadow_bytes() > 0, "free_vram retains host shadow for warm restore");
     dit.prepare_conditioning(cond, st.get());
-    require(!dit.is_parked() && dit.restore_vram_bytes() == 0, "conditioning restores parked DiT");
+    require(!dit.is_parked(), "conditioning restores parked DiT");
     dit.prepare_timesteps(ts, st.get());
     dit.evaluate_step(1, reinterpret_cast<const float*>(d_z.at(0)), reinterpret_cast<__nv_bfloat16*>(d_v.at(0)),
                       plan::CudaGraph::off, st.get());
@@ -479,8 +479,6 @@ void test_dit_graph_streaming_and_lora() {
     require(d_unmapped.is_parked(), "0-resident free_vram marks DiT parked");
     require(d_unmapped.vram_mapped_bytes() == d_unmapped.fixed_weight_bytes(),
             "0-resident free_vram releases ring_arena and scratch");
-    require(d_unmapped.restore_vram_bytes() > 0,
-            "parked 0-resident DiT reports nonzero restore_vram_bytes (ring + workspace)");
     const auto out_unmapped_restored = eval_one(d_unmapped);
     require(!d_unmapped.is_parked() && d_unmapped.resident_blocks() == 0,
             "0-resident restore rebudgets cleanly under saved tight budget");

@@ -159,7 +159,6 @@ class Ideogram4Dit {
            cond_arena_.capacity() + step_arena_.capacity() + scratch_.capacity();
   }
   std::size_t full_vram_bytes(int l_total = 0) const noexcept;
-  std::size_t restore_vram_bytes(int l_total = 0) const noexcept;
   static std::size_t estimate_vram_bytes(const ArchConfig& arch, linear::Format format, int l_total = 0) noexcept;
   std::size_t host_shadow_bytes() const noexcept { return heap_.host_shadow_bytes(); }
   std::size_t spill_bytes() const noexcept { return heap_.spill_bytes(); }
