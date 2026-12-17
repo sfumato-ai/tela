@@ -13,6 +13,7 @@
 #include "engine/options.h"
 #include "kernels/common/l2.h"
 #include "lora/lora.h"
+#include "models/common/liteca.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
 #include "models/h3/adaln_prune.h"
@@ -108,7 +109,8 @@ bool same_codecs(const model::Options& a, const model::Options& b) {
 
 plan::Settings effective_attention(const model::Options& options) {
   plan::Settings s = options.attention;
-  if (options.codec_opsd.mode == engine::RefTokensMode::pcrg && s.reuse_blocks == 0 && !s.reuse_explicit) {
+  if (options.codec_opsd.mode == engine::RefTokensMode::pcrg && s.reuse_blocks == 0 && !s.reuse_explicit &&
+      s.step_cache != plan::StepCache::liteca) {
     s.step_cache = plan::StepCache::reuse, s.reuse_blocks = model::block_count, s.reuse_anchor = 0, s.reuse_adaptive = false;
   }
   return s;
@@ -336,6 +338,7 @@ std::unique_ptr<model::RefLora> open_ref_lora(const model::Options& options) {
 
 void clear_model_state(model::Model& model, bool release_va) noexcept {
   model.graph_cache.reset();
+  model.liteca_cache.reset();
   if (release_va) plan::close(model.plan);
   else plan::release_caches(model.plan);
   model.arena.release();
@@ -346,7 +349,8 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
 }
 
 std::size_t mapped_vram_bytes(const model::Model& model) noexcept {
-  return model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model) + model.arena.capacity();
+  return model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model) +
+         model.arena.capacity() + (model.liteca_cache ? model.liteca_cache->vram_bytes() : 0);
 }
 
 void unpin_dit_hosts(model::Model& model) noexcept {
@@ -357,6 +361,7 @@ void unpin_dit_hosts(model::Model& model) noexcept {
 void park_heaps(model::Model& model, cudaStream_t stream, const char* reason = nullptr) {
   if (stream) gpu::sync_setup(stream);
   plan::release_caches(model.plan);
+  model.liteca_cache.reset();
   model.arena.release();
   bool parked = false;
   if (model.heap.used() > 0 && !model.heap.is_parked()) model.heap.park(stream, HostPin::unpinned), parked = true;
@@ -808,6 +813,7 @@ class H3Pipeline final : public engine::Pipeline {
     }
     st.host_resident_bytes += model_.heap.host_shadow_bytes() + model_.branch_heap.host_shadow_bytes() +
                               (model_.refiner_pinned ? model_.refiner_pinned->size() : 0) +
+                              (model_.liteca_cache ? model_.liteca_cache->host_bytes() : 0) +
                               (model_.controlnet ? model_.controlnet->heap.host_shadow_bytes() : 0);
     st.spill_bytes += model_.heap.spill_bytes() + model_.branch_heap.spill_bytes() +
                       (model_.controlnet ? model_.controlnet->heap.spill_bytes() : 0);
@@ -1189,6 +1195,7 @@ class H3Pipeline final : public engine::Pipeline {
             ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
                                           s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
             : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
+    if (options_.is_oneshot) model_.liteca_cache.reset();
     if (decode_scratch > model_.arena.capacity()) {
       const std::size_t budget = models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
       const std::size_t mapped = model_.heap.mapped() + model_.branch_heap.mapped();
@@ -1403,6 +1410,7 @@ std::size_t effective_budget_bytes(const model::Model& model, int device, std::s
 void release_dit_host_pins(model::Model& model, cudaStream_t stream) {
   if (stream) gpu::sync_setup(stream);
   plan::release_caches(model.plan);
+  if (model.liteca_cache && model.liteca_cache->host_bytes() > 0) model.liteca_cache.reset();
   unpin_dit_hosts(model);
 }
 
@@ -1412,8 +1420,12 @@ void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes,
   const std::size_t mapped = model.heap.mapped() + model.branch_heap.mapped();
   if (mapped + need_bytes + headroom_bytes <= budget) {
     if (model.arena.capacity() > need_bytes) model.arena.release();
+    if (model.liteca_cache &&
+        mapped + model.arena.capacity() + model.liteca_cache->vram_bytes() + need_bytes + headroom_bytes > budget)
+      model.liteca_cache.reset();
     return;
   }
+  model.liteca_cache.reset();
   model.arena.release();
   const std::size_t keep_budget_bytes = budget > need_bytes + headroom_bytes ? budget - need_bytes - headroom_bytes : 0;
   bool evicted = false;

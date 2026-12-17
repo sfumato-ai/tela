@@ -158,6 +158,9 @@ void save_stage_range(Model& model, const Load& l, std::size_t heap_off, const s
                       std::size_t bytes);
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf);
 std::size_t load_arena_floor_bytes(const Model& model);
+bool heap_contains(const Heap& heap, const void* ptr, std::size_t bytes, std::size_t& out_off) noexcept;
+void read_heap_to_host(const Heap& heap, const void* ptr, std::size_t bytes, void* host_dst,
+                       PinnedUploader* uploader, cudaStream_t stream);
 
 template <class LinearBytesFn, class OnPlanFn, class LoadLinearFn, class OnBlockFn>
 int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_budget_bytes, std::size_t scratch_full,

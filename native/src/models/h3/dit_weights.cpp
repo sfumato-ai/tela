@@ -536,6 +536,49 @@ std::size_t load_arena_floor_bytes(const Model& model) {
          std::max({sc.attn_scratch, sc.out_scratch, sc.mlp_scratch});
 }
 
+bool heap_contains(const Heap& heap, const void* ptr, std::size_t bytes, std::size_t& out_off) noexcept {
+  const std::uintptr_t base = heap.base_address();
+  const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ptr);
+  if (base == 0 || addr < base || (addr - base) + bytes > heap.used()) return false;
+  out_off = static_cast<std::size_t>(addr - base);
+  return true;
+}
+
+void read_heap_to_host(const Heap& heap, const void* ptr, std::size_t bytes, void* host_dst,
+                       PinnedUploader* uploader, cudaStream_t stream) {
+  if (bytes == 0) return;
+  if (!ptr) {
+    std::memset(host_dst, 0, bytes);
+    return;
+  }
+  std::size_t heap_off = 0;
+  const bool in_heap = heap_contains(heap, ptr, bytes, heap_off);
+  if (!in_heap || (!heap.is_parked() && heap_off + bytes <= heap.mapped())) {
+    if (uploader) {
+      uploader->download(host_dst, ptr, bytes, stream);
+    } else {
+      CUDA_CHECK(cudaMemcpyAsync(host_dst, ptr, bytes, cudaMemcpyDeviceToHost, stream));
+      gpu::sync_download(stream);
+    }
+    return;
+  }
+  const std::vector<Copy> copies = heap.host_copies(heap_off, bytes);
+  std::vector<HostCopy> batch;
+  batch.reserve(copies.size());
+  auto* dst = static_cast<std::byte*>(host_dst);
+  for (const Copy& c : copies) {
+    const std::size_t file_off = c.file ? static_cast<std::size_t>(c.host - c.file->data()) : 0;
+    batch.push_back({dst + c.offset, ByteSource{c.host, c.bytes, c.file, file_off}});
+  }
+  PinnedUploader* up = uploader ? uploader : heap.stream_uploader();
+  std::optional<PinnedUploader> local_up;
+  if (!up) {
+    local_up.emplace("heap_host_read", std::size_t(4) << 20, 1);
+    up = &*local_up;
+  }
+  up->read_host_batch(batch);
+}
+
 }
 
 namespace {

@@ -34,10 +34,13 @@
 #include <utility>
 #include <vector>
 
+namespace tela::liteca { class Cache; }
+
 namespace tela::model {
 
 inline constexpr perf::OffReason k_off_rows_le_32k{"rows<=32k", false}, k_off_ref_lora{"ref_lora", false},
-    k_off_slg{"slg", false}, k_off_spectral_trace{"spectral_trace", false}, k_off_controlnet{"controlnet", false}, k_off_reuse_cache{"reuse_cache", false};
+    k_off_slg{"slg", false}, k_off_spectral_trace{"spectral_trace", false}, k_off_controlnet{"controlnet", false},
+    k_off_reuse_cache{"reuse_cache", false}, k_off_liteca{"liteca", false};
 inline constexpr perf::OffReason k_off_spark_reblock{"spark_reblock", true},
     k_off_streamed_branch{"streamed_branch", true};
 
@@ -45,6 +48,7 @@ inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidde
 
 struct DitGraphCache;
 struct ControlNet;
+struct LiteCaPass;
 namespace hessian { class Capture; struct LayerSpec; }
 
 struct Request {
@@ -254,6 +258,7 @@ struct Buffers {
   RingMode ring_mode = RingMode::none;
   bool branch_streamed = false;
   bool skip_reuse = false;
+  bool liteca_host_history = false;
   int qkv_cfg_branch = 0;
   float* qkv_stats = nullptr;
   float* qkv_v_peak_next = nullptr;
@@ -305,6 +310,7 @@ struct Model {
   std::unique_ptr<Pinned> refiner_pinned;
   std::unique_ptr<RefLora> ref_lora;
   std::unique_ptr<DitGraphCache> graph_cache;
+  std::unique_ptr<liteca::Cache> liteca_cache;
   std::atomic<std::uint64_t> heap_parks{0};
   std::unique_ptr<ControlNet> controlnet;
 

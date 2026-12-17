@@ -478,8 +478,12 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     } else if (value == "taylor" || value == "reuse+taylor") {
       settings.step_cache = StepCache::taylor;
       set_default_reuse(value == "reuse+taylor");
+    } else if (value == "liteca") {
+      settings.step_cache = StepCache::liteca;
+      settings.reuse_blocks = 0;
+      settings.reuse_adaptive = settings.reuse_explicit = false;
     } else {
-      fail(key, value, "off, reuse, tea, taylor, reuse+tea or reuse+taylor");
+      fail(key, value, "off, reuse, tea, taylor, reuse+tea, reuse+taylor or liteca");
     }
   } else if (k == "step-cache-thresh") {
     const float v = number<float>(key, value, value);

@@ -165,7 +165,8 @@ void test_windowed_attention_and_vram_invariants() {
           "unsanitized RefCache::on leaks ReuseCache bytes");
   const std::size_t spark_bytes = plan::state_bytes(ref_spark, lay.plan, dims);
 
-  for (plan::StepCache sc : {plan::StepCache::off, plan::StepCache::reuse, plan::StepCache::tea, plan::StepCache::taylor}) {
+  for (plan::StepCache sc : {plan::StepCache::off, plan::StepCache::reuse, plan::StepCache::tea, plan::StepCache::taylor,
+                             plan::StepCache::liteca}) {
     for (plan::RefCache rc : {plan::RefCache::off, plan::RefCache::on, plan::RefCache::auto_, plan::RefCache::steps}) {
       plan::Settings s;
       s.variant = plan::Variant::spark;

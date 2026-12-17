@@ -273,6 +273,8 @@ add_library(tela_common STATIC
   src/models/common/dial.cpp
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
+  src/models/common/liteca.cpp
+  src/models/common/liteca.cu
   src/models/common/plato_key.cpp
   src/models/common/sampler.cu
   src/models/common/guidance.cu
@@ -312,6 +314,7 @@ add_library(tela_h3_dit STATIC
   src/models/h3/dit.cpp
   src/models/h3/dit_branch.cpp
   src/models/h3/dit_graph.cpp
+  src/models/h3/dit_liteca.cpp
   src/models/h3/dit_quantize.cpp
   src/models/h3/dit_weights.cpp
   src/models/h3/dit_sampler.cpp
@@ -320,6 +323,7 @@ add_library(tela_h3_dit STATIC
   src/models/h3/dwd_head.cpp
   src/models/h3/refmod.cpp
   src/models/h3/kernels/dit_embed.cu
+  src/models/h3/kernels/liteca_gate.cu
   src/models/h3/kernels/dwd_kernels.cu
 )
 target_link_libraries(tela_h3_dit PUBLIC tela_common)
@@ -722,6 +726,10 @@ if(TELA_TESTS)
   tela_add_test(cpu kernels_w4a4_c tests/cpu/kernels_w4a4_c.cpp tela_kernels tela_w4a4)
   tela_add_test(cpu spectral_trace tests/cpu/spectral_trace.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu layout_regroup tests/cpu/layout_regroup.cpp tela_h3_dit)
+  tela_add_test(cpu liteca_basis tests/cpu/liteca_basis.cpp tela_common)
+  tela_add_test(cpu liteca_solver tests/cpu/liteca_solver.cpp tela_common)
+  tela_add_test(cpu liteca_forecast tests/cpu/liteca_forecast.cpp tela_common)
+  tela_add_test(cpu liteca_compat_guards tests/cpu/liteca_compat_guards.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu lora_universal tests/cpu/lora_universal.cpp tela_lora tela_h3_dit)
   tela_add_test(cpu model_anyflow2 tests/cpu/model_anyflow2.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_blob_store tests/cpu/model_blob_store.cpp tela_common tela_h3_pipeline)
@@ -856,6 +864,7 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_fuzz tests/l0/kernels_fuzz.cpp tela_kernels)
   tela_add_test(l0 kernels_hessian_gptq tests/l0/kernels_hessian_gptq.cpp tela_kernels tela_h3_dit)
   tela_add_test(l0 kernels_spectral tests/l0/kernels_spectral.cpp tela_common)
+  tela_add_test(l0 liteca_kernels tests/l0/liteca_kernels.cu tela_h3_dit)
   tela_add_test(l0 kernels_linear_bf16 tests/l0/kernels_linear_bf16.cu tela_kernels)
   tela_add_test(l0 kernels_linear_calibrate_int4 tests/l0/kernels_linear_calibrate_int4.cpp tela_kernels)
   tela_add_test(l0 kernels_linear_int4 tests/l0/kernels_linear_int4.cpp tela_kernels)

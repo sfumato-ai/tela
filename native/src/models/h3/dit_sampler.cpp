@@ -15,6 +15,7 @@
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
 #include "models/h3/dit_graph.h"
+#include "models/h3/dit_liteca.h"
 #include "models/h3/dit_spectral.h"
 #include "models/common/spectral_kernels.h"
 #include "models/h3/kernels/dit_embed.h"
@@ -28,6 +29,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -41,6 +43,23 @@ int text_rows(const Request& request) { return int(request.text.size() / text_di
 
 bool is_all(const std::vector<float>& values, float value) {
   return std::all_of(values.begin(), values.end(), [&](float v) { return v == value; });
+}
+
+bool prefer_liteca_host_history(const vram::Pick& vram_pick, const H3Mode* vram_mode,
+                                const vram::Pick& host_pick, const H3Mode* host_mode,
+                                bool has_blocks, os::HostTier host_tier) noexcept {
+  if (host_pick.index < 0 || !host_mode || host_tier == os::HostTier::disk) return false;
+  if (vram_pick.index < 0 || !vram_mode) return true;
+  if (has_blocks && host_pick.resident_blocks != vram_pick.resident_blocks)
+    return host_pick.resident_blocks > vram_pick.resident_blocks;
+  if (host_tier != os::HostTier::host_pinned) return false;
+  auto qkv_penalty = [](int q) noexcept -> std::int64_t {
+    return q == 0 ? std::numeric_limits<std::int64_t>::min() : -std::int64_t(q);
+  };
+  auto rank = [&](const H3Mode& m) noexcept {
+    return std::tuple{m.head_groups, m.stream_branch ? 1 : 0, qkv_penalty(m.qkv_chunk)};
+  };
+  return rank(*host_mode) < rank(*vram_mode);
 }
 
 void init_text_tables(Model& model, int n_text, cudaStream_t stream) {
@@ -579,6 +598,7 @@ struct StepCacheRunner {
 void run_dwd_head(Model& model, const Request& request, const DwdCapture& capture, CfgState& cfg, Result& result,
                   cudaStream_t stream) {
   if (model.graph_cache) model.graph_cache->clear();
+  model.liteca_cache.reset();
   cfg.arena.release();
   model.arena.release();
   const std::size_t dwd_need =
@@ -944,9 +964,10 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
   CUDA_CHECK(cudaGetDevice(&device));
   const std::size_t control_mapped = controlnet::mapped_bytes(model);
   const std::size_t control_fixed = controlnet::used_bytes(model);
-  out.budget = vram::usable_bytes(device,
-                                  model.arena.capacity() + model.heap.mapped() + model.branch_heap.mapped() + control_mapped,
-                                  model.vram_budget, control_fixed);
+  const std::size_t lc_mapped = model.liteca_cache ? model.liteca_cache->vram_bytes() : 0;
+  out.budget = vram::usable_bytes(
+      device, model.arena.capacity() + lc_mapped + model.heap.mapped() + model.branch_heap.mapped() + control_mapped,
+      model.vram_budget, control_fixed);
   const double blk_ms = std::max(0.5, (double(std::max(shape.rows, 1)) / 30000.0) *
                                           (128.0 / double(std::max(1, model.profile.facts.sms))) * 8.0);
   out.opts.reserve(out.modes.size());
@@ -981,16 +1002,59 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
   return out;
 }
 
+struct DitPlanChoice {
+  DitPlanPick plan;
+  bool liteca_host_history = false;
+};
+
+template <class BaseExtraFn>
+DitPlanChoice pick_dit_plan(const Model& model, const DitShape& shape, const Request* request,
+                            const plan::Settings& attention, int m_va, bool has_cfg, bool record_notes,
+                            BaseExtraFn&& base_extra_fn) {
+  const bool use_liteca = attention.step_cache == plan::StepCache::liteca;
+  const int lc_rank = liteca::default_schedule(shape.steps).k_rank;
+  auto eval_for = [&](bool host_history, bool notes) {
+    return eval_dit_modes(model, shape, request, attention, notes, [&](const plan::Settings& ma) {
+      const std::size_t lc_b =
+          ma.step_cache == plan::StepCache::liteca ? liteca_vram_bytes(m_va, lc_rank, has_cfg, host_history) : 0;
+      return base_extra_fn(ma) + lc_b;
+    });
+  };
+  DitPlanChoice out{eval_for(false, record_notes), false};
+  if (use_liteca) {
+    const std::size_t existing_host = model.liteca_cache ? model.liteca_cache->host_bytes() : 0;
+    const std::size_t extra_host = vram::sat_sub(liteca_host_bytes(m_va, lc_rank, has_cfg), existing_host);
+    const os::HostTier host_tier =
+        os::plan_host_tier(extra_host, extra_host, vram::probe_host_budget(model.heap.device()));
+    if (host_tier != os::HostTier::disk) {
+      DitPlanPick host_plan = eval_for(true, false);
+      const H3Mode* vram_mode =
+          out.plan.picked.index >= 0 ? &out.plan.modes[std::size_t(out.plan.picked.index)] : nullptr;
+      const H3Mode* host_mode =
+          host_plan.picked.index >= 0 ? &host_plan.modes[std::size_t(host_plan.picked.index)] : nullptr;
+      if (detail::prefer_liteca_host_history(out.plan.picked, vram_mode, host_plan.picked, host_mode,
+                                             out.plan.has_blocks, host_tier)) {
+        out.plan = std::move(host_plan);
+        out.liteca_host_history = true;
+      }
+    }
+  }
+  return out;
+}
+
 void prepare_dit_plan(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
                       cudaStream_t stream) {
   const Weights& w = model.weights;
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
   const DitShape shape = make_dit_shape(request, evals);
-  const DitPlanPick plan = eval_dit_modes(model, shape, &request, attention, true, [&](const plan::Settings& ma) {
-    return cfg_vram_bytes(request, ma, evals, shape.floats) +
-           dwd_capture_bytes(request.layout, !request.dwd_adapter.empty()) +
-           guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg);
-  });
+  const bool use_liteca = attention.step_cache == plan::StepCache::liteca;
+  const int m_va = use_liteca ? (audio_segment_rows(request.layout) + video_segment_rows(request.layout)) : 0;
+  auto [plan, liteca_host_history] = pick_dit_plan(
+      model, shape, &request, attention, m_va, shape.has_cfg, true, [&](const plan::Settings& ma) {
+        return cfg_vram_bytes(request, ma, evals, shape.floats) +
+               dwd_capture_bytes(request.layout, !request.dwd_adapter.empty()) +
+               guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg);
+      });
 
   int chosen_idx = plan.picked.index;
   int resident = plan.has_blocks ? plan.picked.resident_blocks : block_count;
@@ -1015,6 +1079,7 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
                                      model.buffers.ring_mode, model.buffers.branch_streamed};
   Slots final_slots;
   layout_dit_slots(model, shape, &request, attention, chosen, model.buffers, model.plan.step_cache, final_slots);
+  model.buffers.liteca_host_history = liteca_host_history;
 
   std::size_t floor_bytes = 0, slot_bytes = 0;
   if (streaming) {
@@ -1042,7 +1107,13 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
        prev_shape != cur_shape))
     model.graph_cache->clear();
 
+  const std::size_t planned_lc_bytes =
+      use_liteca ? liteca_vram_bytes(m_va, liteca::default_schedule(shape.steps).k_rank, shape.has_cfg, liteca_host_history)
+                 : 0;
+  if (!use_liteca || (model.liteca_cache && model.liteca_cache->vram_bytes() != planned_lc_bytes))
+    model.liteca_cache.reset();
   if (heap_changed || branch_changed) {
+    model.liteca_cache.reset();
     model.arena.release();
     if (heap_changed && heap_used > 0) model.heap.set_resident(keep_bytes, stream, HostPin::unpinned);
     if (branch_changed && branch_used > 0) model.branch_heap.set_resident(branch_keep, stream, HostPin::unpinned);
@@ -1126,6 +1197,10 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
 
   StepCacheRunner cache;
   cache.init(model, request, attention);
+  LiteCaSession liteca;
+  if (attention.step_cache == plan::StepCache::liteca) {
+    liteca.init(model, request, has_cfg, b.liteca_host_history, stream);
+  }
   detail::StepHistory hist{b.res_prev, b.res_prev2};
   StepNoiseStage noise_stage;
   if (b.latents.step_noise != nullptr && noise_count(request.sampler, request.sigmas) > 0) noise_stage.init(floats);
@@ -1186,14 +1261,18 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
       cap_ptr = &dwd_capture;
     }
+    std::optional<LiteCaPass> lc_cond;
+    if (liteca.active()) lc_cond = liteca.pass_for(0, ev.step, request.active_layout(ev.sigma));
     evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, b.x_in, b.denoised, cap_ptr, stream, 0,
-                          trace.view(0));
+                          trace.view(0), lc_cond ? &*lc_cond : nullptr);
     const bool slg_now = request.guidance.slg_active(ev.sigma, request.shift_video);
     if (has_cfg) {
       {
         CfgSwapGuard guard(model, cfg);
+        std::optional<LiteCaPass> lc_uncond;
+        if (liteca.active()) lc_uncond = liteca.pass_for(1, ev.step, cfg.req.active_layout(ev.sigma));
         evaluate_with_capture(model, cfg.req, eval_idx, eval_count, ev, attention, b.x_in, cfg.denoised, nullptr, stream,
-                              0, trace.view(1));
+                              0, trace.view(1), lc_uncond ? &*lc_uncond : nullptr);
       }
       if (request.guidance.needs_cfg()) {
         float* save_dst = (request.guidance.cfg_norm_strength > 0.f || slg_now) ? guidance_saved_cond : nullptr;
@@ -1252,7 +1331,8 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     cache.consec_skips = 0;
   };
 
-  const bool defer_sync = run_steps > 1 && !cache.active && !trace.active() && request.layout_no_kf.rows == 0 && !gpu::is_paced();
+  const bool defer_sync = run_steps > 1 && !cache.active && !liteca.active() && !trace.active() &&
+                          request.layout_no_kf.rows == 0 && !gpu::is_paced();
   if (defer_sync) {
     std::vector<gpu::Event> step_start, step_end;
     step_start.reserve(std::size_t(run_steps));
@@ -1300,13 +1380,50 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
                                  request.video_t, eval_h, eval_w, result.step_ms.back(), stream);
     }
     cache.log_step(attention, step, steps, skip, result.step_ms.back());
+    liteca.log_step(step, result.step_ms.back());
   }
+}
+
+bool has_heterogeneous_va_mask(const Request& request) noexcept {
+  if (request.diff_diffusion || request.force_row_mod || request.force_video_head_t || request.force_audio_head_t)
+    return true;
+  auto is_partial = [](const std::vector<float>& m) {
+    if (m.empty()) return false;
+    const bool all_one = std::all_of(m.begin(), m.end(), [](float v) { return v >= 1.f - 1e-3f; });
+    const bool all_zero = std::all_of(m.begin(), m.end(), [](float v) { return v == 0.f; });
+    return !all_one && !all_zero;
+  };
+  return is_partial(request.mask_video) || is_partial(request.mask_audio);
 }
 
 }
 
 plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable) {
   plan::Settings out = attention;
+  if (out.step_cache == plan::StepCache::liteca) {
+    const int steps = request.sigmas.size() >= 2 ? int(request.sigmas.size()) - 1 : 0;
+    const char* reason = nullptr;
+    if (steps < liteca::k_min_steps) reason = "too_few_steps";
+    else if (request.spectral.active()) reason = "spectral_trace";
+    else if (request.layout_no_kf.rows > 0) reason = "keyframe_until";
+    else if (stage_count(request.sampler) > 1) reason = "multi_stage_sampler";
+    else if (request.guidance.has_slg()) reason = "slg";
+    else if (!request.dwd_adapter.empty() || request.stop_after_step > 0) reason = "dwd_or_early_stop";
+    else if (!request.control_latent.empty()) reason = "controlnet";
+    else if (has_heterogeneous_va_mask(request)) reason = "heterogeneous_mask";
+
+    if (reason != nullptr) {
+      out.step_cache = plan::StepCache::off;
+      if (log_disable) perf::state().note("liteca_disable", reason);
+    } else {
+      const bool had_reuse = out.ref_cache != plan::RefCache::off || out.reuse_blocks > 0 || out.reuse_adaptive;
+      out.ref_cache = plan::RefCache::off;
+      out.ref_cache_mask = 0;
+      out.reuse_blocks = 0;
+      out.reuse_adaptive = false;
+      if (log_disable && had_reuse) perf::state().note("liteca_reuse_off", "liteca disables ref_cache and reuse");
+    }
+  }
   const bool spectral_on = request.spectral.active();
   if (request.layout_no_kf.rows > 0 || spectral_on) {
     const bool drop_step_cache = out.step_cache == plan::StepCache::reuse ||
@@ -1357,17 +1474,19 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
   const DitShape shape{.rows = rows, .text = std::max(1, text), .ref_rows = ref_rows,
                        .max_sparse_rows = max_sparse_rows, .steps = std::max(1, steps),
                        .timesteps = 4, .hist = 1, .floats = floats, .video_floats = floats, .has_mask = true};
-  const DitPlanPick r = eval_dit_modes(model, shape, nullptr, attention, false, [&](const plan::Settings& ma) {
-    std::size_t extra = has_dwd ? std::size_t(rows) * hidden * sizeof(__nv_bfloat16) : 0;
-    if (has_cfg)
-      extra += floats * sizeof(float) + std::size_t(shape.text) * hidden * sizeof(__nv_bfloat16) +
-               std::size_t(rows) * 3 * rope_freqs * 4 * sizeof(__nv_bfloat16);
-    if (ma.reuse_blocks > 0 || ma.step_cache == plan::StepCache::reuse)
-      extra += std::size_t(rows) * heads * head_dim * sizeof(__nv_bfloat16);
-    if (has_control) extra += controlnet::buffer_bytes(rows, floats);
-    return extra + guidance_bytes;
-  });
-  return {r.picked.index >= 0, r.picked.peak_bytes + vram::k_ctx_overhead_bytes};
+  const int m_va = std::max(0, rows - shape.text - std::max(0, ref_rows));
+  const DitPlanChoice c = pick_dit_plan(
+      model, shape, nullptr, attention, m_va, has_cfg, false, [&](const plan::Settings& ma) {
+        std::size_t extra = has_dwd ? std::size_t(rows) * hidden * sizeof(__nv_bfloat16) : 0;
+        if (has_cfg)
+          extra += floats * sizeof(float) + std::size_t(shape.text) * hidden * sizeof(__nv_bfloat16) +
+                   std::size_t(rows) * 3 * rope_freqs * 4 * sizeof(__nv_bfloat16);
+        if (ma.reuse_blocks > 0 || ma.step_cache == plan::StepCache::reuse)
+          extra += std::size_t(rows) * heads * head_dim * sizeof(__nv_bfloat16);
+        if (has_control) extra += controlnet::buffer_bytes(rows, floats);
+        return extra + guidance_bytes;
+      });
+  return {c.plan.picked.index >= 0, c.plan.picked.peak_bytes + vram::k_ctx_overhead_bytes};
 }
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,

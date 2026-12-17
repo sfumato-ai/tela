@@ -10,7 +10,7 @@
 | **Smaller Text Encoder (`2B/4B/8B`)** | Dynamic Qwen3-VL sizing + linear Plato Key (`41–81 MB`) | `--text-encoder Qwen3-VL-2B-Instruct --plato-key <key.safetensors>` |
 | **Tight Host RAM (8–16 GiB RAM)** | NVMe `O_DIRECT` weight spillover + cgroup-v2 cap | `--ram-budget 8gb --spill-dir /var/tmp/tela-spill` |
 | **Block-sparse attention** | Top-k sparse attention for video and `>= 8 MP` stills | `--spark on` (tune `--spark-topk`, `--spark-warmup`) |
-| **Multi-step caching (25+ steps)** | TeaCache / Taylor / reuse step skipping | `--step-cache tea --step-cache-thresh 0.30` |
+| **Multi-step caching (10+ steps)** | LiteCa low-rank AdaLN cache or TeaCache / Taylor / reuse skipping | `--step-cache liteca` or `--step-cache tea --step-cache-thresh 0.30` |
 | **Peak Blackwell throughput (`sm_120`/`sm_121`)** | NVFP4 weights + FP4 attention | `--quant dit=nvfp4 --quant attn=fp4` (or `dit=nvfp4a8` for higher quality) |
 | **Quieter / cooler GPU** | Closed-loop duty pacing | `--gpu-limit 70%` (`10..100`, `off`, `auto`) |
 
@@ -25,7 +25,7 @@
 ## Engine speed knobs
 
 - **Sparse attention (`--spark`):** `--spark on` defaults to `--spark-topk 0.2 --spark-warmup 0.2 --spark-min-rows 12288 --spark-tau 1.0` and harmlessly falls back to dense attention below `12,288` rows (aggressive 25-step setting: `--spark-topk 0.15 --spark-warmup 0.12`).
-- **Step caching (`--step-cache`):** `off`, `reuse`, `tea`, `taylor`, `reuse+tea`, or `reuse+taylor` with `--step-cache-thresh 0.22` (use `0.30` on 25-step runs).
+- **Step caching (`--step-cache`):** `off`, `reuse`, `tea`, `taylor`, `reuse+tea`, `reuse+taylor`, or `liteca`. For `tea`/`taylor`, pair with `--step-cache-thresh 0.22` or `0.30` on 25-step runs. `--step-cache liteca` requires zero threshold knobs, targets 10+ step un-distilled base schedules, keeps CUDA Graphs on for anchor steps, and automatically bypasses 6-step distilled schedules. On 25-step Base MiniMax-H3, LiteCa delivers `1.88×` DiT speedup on `CFG=2.5` at `29.52 dB` PSNR and `1.56×` DiT speedup on `CFG=1.0` with `0.0 dB` audio drift.
 - **Static CUDA Graph (`--cuda-graph`):** `off`, `on`, or `auto` (`auto` captures when tokens `<= 16,384`; bit-exact with eager execution).
 - **Hardware precision guards:**
   - Ampere (`sm_86`): `dit=w4a8|int8`, `attn=int8`. Rejects `nvfp4`, `nvfp4a8`, `attn=fp4`.

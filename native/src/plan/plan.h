@@ -32,7 +32,7 @@ class ReblockCache;
 struct AdaptiveBoundary;
 
 enum class Variant : std::uint8_t { dense, spark };
-enum class StepCache : std::uint8_t { off, reuse, tea, taylor };
+enum class StepCache : std::uint8_t { off, reuse, tea, taylor, liteca };
 enum class CudaGraph : std::uint8_t { off, on, auto_ };
 enum class RefCache : std::uint8_t { off, on, auto_, steps };
 

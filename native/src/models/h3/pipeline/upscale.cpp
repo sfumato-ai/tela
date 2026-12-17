@@ -4,6 +4,7 @@
 #include "core/perf.h"
 #include "engine/inpaint.h"
 #include "models/common/fit.h"
+#include "models/common/liteca.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
 #include "models/h3/controlnet.h"
@@ -495,6 +496,7 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   const int h2 = s.two_stage.target_height / 16;
   const int w2 = s.two_stage.target_width / 16;
 
+  model.liteca_cache.reset();
   model.arena.release();
   if (model.graph_cache) model.graph_cache->clear();
 
@@ -525,6 +527,7 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   std::vector<float> video_up;
   {
     ScopeGuard clear_up_arena{[&] {
+      model.liteca_cache.reset();
       model.arena.release();
       if (model.graph_cache) model.graph_cache->clear();
     }};

@@ -1,5 +1,6 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/controlnet.h"
+#include "models/h3/dit_liteca.h"
 
 #include "core/check.h"
 #include "core/cuda_raii.h"
@@ -74,14 +75,15 @@ int current_graph_device(const Model& model) {
   return dev;
 }
 
-WarmShapeKey make_warm_shape_key(const Model& model, int rows) {
+WarmShapeKey make_warm_shape_key(const Model& model, int rows, bool liteca_accum) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
   return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.swiglu_chunk,
-          b.swiglu_quant, p.weights, p.linear, p.dense, p.sparse};
+          b.swiglu_quant, liteca_accum, p.weights, p.linear, p.dense, p.sparse};
 }
 
-GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream) {
+GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream,
+                        const LiteCaPass* liteca) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
   return {
@@ -95,6 +97,8 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .range_count = b.range_count,
       .cfg_branch = b.qkv_cfg_branch,
       .has_lagged = has_lagged,
+      .liteca_accum = liteca != nullptr,
+      .liteca_va_begin = liteca ? liteca->va_begin : 0,
       .weights = p.weights,
       .linear = p.linear,
       .dense = p.dense,
@@ -120,6 +124,9 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .step_row_mod_ptr = reinterpret_cast<std::uintptr_t>(b.row_mod ? b.step_row_mod : nullptr),
       .qkv_stats_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_stats),
       .qkv_v_peak_next_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_v_peak_next),
+      .liteca_w_ptr = (liteca && liteca->cache) ? liteca->cache->w_ptr() : 0,
+      .liteca_accum_ptr = (liteca && liteca->cache) ? liteca->cache->accum_ptr() : 0,
+      .liteca_active_hash = (liteca && liteca->cache) ? liteca->cache->graph_hash() : 0,
       .weights_hash = hash_weights(model),
   };
 }
@@ -199,9 +206,10 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
     gpu::NothrowDeviceGuard dev_guard(dev);
     std::size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+      const std::size_t lc_vram = model.liteca_cache ? model.liteca_cache->vram_bytes() : 0;
       const std::size_t owned = vram::sat_add(
           vram::sat_add(model.heap.mapped(), model.branch_heap.mapped()),
-          vram::sat_add(model.arena.capacity(), vram::k_ctx_overhead_bytes));
+          vram::sat_add(vram::sat_add(model.arena.capacity(), lc_vram), vram::k_ctx_overhead_bytes));
       const std::size_t avail =
           model.vram_budget > 0 ? std::min(free_b, vram::sat_sub(model.vram_budget, owned)) : free_b;
       if (avail < graph_headroom) return {false, perf::k_off_low_vram};
@@ -215,7 +223,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
 
 void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, float sigma,
                          const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx,
-                         std::uint64_t skip_block_mask) {
+                         std::uint64_t skip_block_mask, const LiteCaPass* liteca) {
   const layout::Layout& layout = request.active_layout(sigma);
   const GraphGate gate = check_graph_gate(model, request, step, steps, sigma, attention, stream, skip_block_mask);
   if (!gate.eligible) {
@@ -227,7 +235,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
   if (!model.graph_cache) model.graph_cache = std::make_unique<DitGraphCache>();
   DitGraphCache& cache = *model.graph_cache;
   Buffers& b = model.buffers;
-  const WarmShapeKey shape = make_warm_shape_key(model, layout.rows);
+  const WarmShapeKey shape = make_warm_shape_key(model, layout.rows, liteca != nullptr);
   const bool chunked_qkv = b.qkv_chunk > 0 && linear::is_quantized(model.profile.precision.weights);
   const bool has_lagged = chunked_qkv && all_qkv_stats_valid(b);
 
@@ -238,7 +246,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
     return;
   }
 
-  const GraphKey key = make_graph_key(model, layout, has_lagged, stream);
+  const GraphKey key = make_graph_key(model, layout, has_lagged, stream, liteca);
   const bool cached = cache.contains(key);
   if (!cached) {
     if (!cache.is_warmed(shape)) {

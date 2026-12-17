@@ -1,5 +1,6 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit.h"
+#include "models/h3/dit_liteca.h"
 #include "models/h3/adaln_prune.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/hessian.h"
@@ -442,11 +443,12 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
 
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
-                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base);
+                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base,
+                    LiteCaPass* liteca = nullptr);
 
 void run_dit_blocks_eager(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
                           float sigma, const Modulation& mod, const plan::Settings& attention, bool allow_block_progress,
-                          cudaStream_t stream, std::uint64_t skip_block_mask = 0) {
+                          cudaStream_t stream, std::uint64_t skip_block_mask = 0, LiteCaPass* liteca = nullptr) {
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
   const layout::Layout& layout = *view.layout;
@@ -480,10 +482,10 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
         }
       }
     } else if (block < model.resident_blocks) {
-      run_block(model, w.blocks[block], at, mod, attention, b.h, stream, &layout);
+      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca);
     } else if (linear_2slot) {
       const int p_base = (block - model.resident_blocks) * 4;
-      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base);
+      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca);
     } else {
       auto guard = ring->lease(block - model.resident_blocks);
       Block local =
@@ -495,7 +497,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
         for (int j = 0; j < 4; ++j)
           local.branch[j] = rebase_branch_span(w.blocks[block].branch[j], br_old, br_new, model.branch_rebase_buf);
       }
-      run_block(model, local, at, mod, attention, b.h, stream, &layout);
+      run_block_impl(model, local, at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca);
     }
     if (control) controlnet::inject(model, request, block, at, mod, layout, stream);
     gpu::pace(stream);
@@ -508,7 +510,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
 
 void run_dit_blocks(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
                     float sigma, const Modulation& mod, const plan::Settings& attention, cudaStream_t stream,
-                    std::uint64_t skip_block_mask = 0) {
+                    std::uint64_t skip_block_mask = 0, LiteCaPass* liteca = nullptr) {
   struct EagerCtx {
     Model* model;
     const Request* request;
@@ -520,16 +522,17 @@ void run_dit_blocks(Model& model, const Request& request, const StepView& view, 
     const plan::Settings* attention;
     cudaStream_t stream;
     std::uint64_t skip_block_mask;
+    LiteCaPass* liteca;
   };
-  EagerCtx ctx{&model, &request, &view, eval_idx, eval_count, sigma, &mod, &attention, stream, skip_block_mask};
+  EagerCtx ctx{&model, &request, &view, eval_idx, eval_count, sigma, &mod, &attention, stream, skip_block_mask, liteca};
   dispatch_dit_blocks(
       model, request, eval_idx, eval_count, sigma, attention, stream,
       [](void* raw, bool allow_block_progress) {
         auto* c = static_cast<EagerCtx*>(raw);
         run_dit_blocks_eager(*c->model, *c->request, *c->view, c->eval_idx, c->eval_count, c->sigma, *c->mod, *c->attention,
-                             allow_block_progress, c->stream, c->skip_block_mask);
+                             allow_block_progress, c->stream, c->skip_block_mask, c->liteca);
       },
-      &ctx, skip_block_mask);
+      &ctx, skip_block_mask, liteca);
 }
 
 void capture_head_outputs(const Weights& w, const Buffers& b, const Request& request, int eval_idx,
@@ -611,7 +614,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
   const linear::Format format = precision.weights;
   const linear::Path lin_path = precision.linear;
   const bool fused_quant = linear::is_quantized(format);
-  const bool fuse_gate = should_fuse_gate(model.profile);
+  const bool fuse_gate = should_fuse_gate(model.profile) && attention.step_cache != plan::StepCache::liteca;
 
   DitScratchBytes out;
   out.needs_full_y = !fuse_gate;
@@ -981,7 +984,7 @@ namespace {
 
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
-                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base) {
+                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base, LiteCaPass* liteca) {
   Buffers& b = model.buffers;
   const Weights& w = model.weights;
   const gpu::Precision& precision = model.profile.precision;
@@ -1067,8 +1070,9 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   }
   g0.release();
 
-  const bool fuse_gate = should_fuse_gate(model.profile);
-  const perf::OffReason gate_off = !fused_quant ? nn::k_off_bf16 : nn::k_off_small_l2;
+  const bool fuse_gate = should_fuse_gate(model.profile) && (liteca == nullptr);
+  const perf::OffReason gate_off = !fused_quant ? nn::k_off_bf16
+                                                : liteca != nullptr ? k_off_liteca : nn::k_off_small_l2;
   perf::state().record_fusion("attn_gate", fuse_gate, gate_off);
   perf::state().record_fusion("mlp_gate", fuse_gate, gate_off);
 
@@ -1086,7 +1090,11 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     perf::Range nvtx_lin("linear");
     nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
     if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
-    else out_lin.forward(oc, attn_t, y_t, out_hooks);
+    else {
+      out_lin.forward(oc, attn_t, y_t, out_hooks);
+      if (liteca != nullptr && liteca->cache->is_module_active(2 * at.block))
+        liteca->cache->record_module(2 * at.block, liteca->va_slice(b.y), stream);
+    }
     g1.release();
   }
 
@@ -1113,7 +1121,11 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
     } else {
       mlp.forward(mc, norm2, h_t, y_t, mlp_hooks);
-      nn::add_gated(mc, mlp_gate, y_t);
+      if (liteca != nullptr && liteca->cache->is_module_active(2 * at.block + 1)) {
+        liteca_gate_add_accum(*liteca, 2 * at.block + 1, mlp_gate, b.y, stream);
+      } else {
+        nn::add_gated(mc, mlp_gate, y_t);
+      }
     }
     g23.release();
   }
@@ -1256,7 +1268,7 @@ void evaluate(Model& model, const Request& request, int step, const plan::Settin
 void evaluate_with_capture(Model& model, const Request& request, int eval_idx, int eval_count,
                            const EvalPoint& eval, const plan::Settings& attention, const float* x_in,
                            float* denoised, const DwdCapture* capture, cudaStream_t stream,
-                           std::uint64_t skip_block_mask, const StepView* view_override) {
+                           std::uint64_t skip_block_mask, const StepView* view_override, LiteCaPass* liteca) {
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
   if (eval_idx < 0 || eval_idx >= eval_count || eval.step < 0 || std::size_t(eval.step) >= request.sigmas.size())
@@ -1265,7 +1277,17 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
   const StepView view = view_override ? *view_override : step_view(request, eval);
   const Modulation mod = assign_modulation(request, view, diff_threshold_for_step(request, eval.step));
   embed_layout_inputs(w, b, request, view, x_in, stream);
-  run_dit_blocks(model, request, view, eval_idx, eval_count, eval.sigma, mod, attention, stream, skip_block_mask);
+  LiteCaPass* active_liteca = (skip_block_mask == 0) ? liteca : nullptr;
+  if (active_liteca != nullptr && active_liteca->skip) {
+    active_liteca->cache->reconstruct_skip(active_liteca->branch, active_liteca->step, active_liteca->va_slice(b.h),
+                                           stream);
+  } else {
+    if (active_liteca != nullptr) active_liteca->cache->begin_anchor(active_liteca->va_slice(b.h), stream);
+    run_dit_blocks(model, request, view, eval_idx, eval_count, eval.sigma, mod, attention, stream, skip_block_mask,
+                   active_liteca);
+    if (active_liteca != nullptr)
+      active_liteca->session->finish_anchor(*active_liteca, model, request, eval_idx, view, mod, b.h, stream);
+  }
   capture_head_outputs(w, b, request, eval_idx, view, mod, x_in, denoised, capture, stream);
 }
 

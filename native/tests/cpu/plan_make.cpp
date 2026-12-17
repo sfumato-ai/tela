@@ -494,6 +494,14 @@ int main() {
         const attn::Plan p = plan_at(m, layout, 0, 6, state);
         check::require(p.keys == attn::Keys::all && p.rows.reuse == attn::Reuse::none, "plan_at works for tea/taylor");
       }
+      {
+        plan::Settings lc;
+        check::require(plan::set(lc, "step-cache", "liteca", k_blocks) && lc.step_cache == plan::StepCache::liteca &&
+                           lc.reuse_blocks == 0 && !lc.reuse_adaptive,
+                       "step-cache=liteca parses and clears reuse");
+        check::require(plan::state_bytes(lc, layout.plan, k_dims) == plan::state_bytes({}, layout.plan, k_dims),
+                       "liteca adds zero plan_state bytes");
+      }
 
       plan::Settings tuned;
       check::require(plan::set(tuned, "step-cache-thresh", "0.25", k_blocks) && tuned.tea_threshold == 0.25f &&
