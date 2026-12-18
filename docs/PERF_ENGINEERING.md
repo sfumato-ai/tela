@@ -42,6 +42,8 @@ Per-render isolation is enforced via RAII `perf::RunScope` (resetting on entry a
 - `pdl` records a warning `OffReason` while `launches == 0`.
 - `text_evictions > 0`, `heap_parks > 0`, or any `perf::state().note(...)` fallback fires.
 
+Pass `--strict-fastpath` (or `--no-strict-fastpath`, or `TELA_STRICT_FASTPATH=1`) to throw `std::runtime_error("[tela:perf:strict] ...")` on any `[tela:perf:warn]` trigger instead of degrading silently. `tela serve` also exposes the last render's fast-path gates and warnings under `GET /health` (`perf` object).
+
 ### Adding a New Fallback Hook
 
 Include `"core/perf.h"` and add one line on the slow path (zero cost on the fast path; guard with `#ifndef TELA_W4A4_BUILDING_SHARED` inside files compiled into standalone `libtela_w4a4`):
@@ -66,8 +68,9 @@ Stdlib-only Python static analyzer scanning `native/src/` and `native/apps/` in 
 # CI gate (default & --strict): fail (exit 1) on ANY unannotated violation
 python3 scripts/perf_lint.py
 
-# Full breakdown by rule and file (exits 0)
+# Full breakdown by rule and file (exits 0; --root scans another checkout read-only)
 python3 scripts/perf_lint.py --report
+python3 scripts/perf_lint.py --root /path/to/repo --report
 ```
 
 ### Rules Checked
@@ -86,6 +89,9 @@ python3 scripts/perf_lint.py --report
 - `unguarded-optional-data`: passing `.data()` of optional request vectors (`noise_video`, `clean_audio`, etc.) to `slice_*` / `memcpy` without checking `.empty()` / `.size()`.
 - `note-shadowing-perf-field`: calling `perf::state().note("<field>", ...)` with a top-level `[tela:perf]` field name (`cuda_graph`, `pdl`, `qkv_chunk`, etc.) instead of using the typed recorder or a suffixed tag (`cuda_graph_error`).
 - `raw-tela-perf-log`: raw `log("[tela:perf]", ...)` or `notice("[tela:perf]...")` inside DiT / `models/common/` / `nn/` code instead of `perf::state()`.
+- `hot-stack-h2d`: `cudaMemcpyAsync(..., cudaMemcpyHostToDevice, ...)` inside hot model execution files copying from a stack scalar (`&x`), `const T&` param, `std::array`, `std::vector`, or local value `.data()` instead of a persistent pinned buffer (`model::PinnedStepStage` / `Pinned` / `PinnedUploader`), unless explicitly annotated or guarded by a `pageable_h2d` perf note.
+- `hot-arena-resize`: `Arena::resize()` / `try_resize()` or sized `DeviceBuf` allocation inside hot model step/forward/tile functions (outside setup/plan/prepare/ensure/stage-orchestrator functions) that triggers hidden synchronous `cudaMalloc`/`cudaFree`.
+- `silent-graph-disable`: CUDA graph disable or bypass branch inside `dit*.cpp` without nearby `perf::state().record_graph_off(...)` or `perf::state().note(...)` telemetry (excluding explicit eager/capture helpers).
 
 ### Annotating Justified Exceptions
 
@@ -126,6 +132,19 @@ scripts/profile_nsys.sh -o <scratch>/tela_video -- \
 4. **`cuda_api_sum`** — Host-side CUDA runtime API call counts and durations (`cudaGraphLaunch`, `cudaLaunchKernel`, `cudaLaunchKernelExC`, `cudaStreamSynchronize`, `cudaDeviceSynchronize`).
 5. **CUDA Graph & Sync Sanity Check** — Concise post-summary block parsed from `cuda_api_sum` CSV reporting `cudaGraphLaunch` calls, eager `cudaLaunchKernel` / `cudaLaunchKernelExC` counts, and top sync calls (`cudaStreamSynchronize`, `cudaDeviceSynchronize`). Automatically flags when `cudaGraphLaunch == 0` while eager kernel launches dominate or when any `cudaDeviceSynchronize` stall occurs.
 6. Open `<output>.nsys-rep` in the Nsight Systems GUI to inspect GPU idle bubbles and stream concurrency visually.
+
+### Automated SQLite Budget Gate (`scripts/check_nsys_budget.py`)
+
+Audit any exported Nsight Systems `.sqlite` trace (default-scoped to `dit_step` NVTX ranges, with explicit `--window-start-s`/`--window-end-s` or `--skip-first-nvtx` options) for steady-state regressions:
+
+```bash
+# Enforce 0 hot cudaMalloc/cudaFree, 0 pageable H2D, 0 cudaDeviceSynchronize, 0 live graph instantiations, and active CUDA graphs
+python3 scripts/check_nsys_budget.py --sqlite <scratch>/tela_video.sqlite --skip-first-nvtx 2 --strict
+
+# Save and compare against a timing baseline (fail on >3% wall or GPU time regression)
+python3 scripts/check_nsys_budget.py --sqlite <scratch>/base.sqlite --skip-first-nvtx 2 --save-baseline <scratch>/base.json --strict
+python3 scripts/check_nsys_budget.py --sqlite <scratch>/after.sqlite --skip-first-nvtx 2 --baseline <scratch>/base.json --max-regress-pct 3.0 --strict
+```
 
 ---
 

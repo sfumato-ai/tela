@@ -337,6 +337,11 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     opts.has_explicit_preload_codecs = true;
     return true;
   }
+  if (norm == "strict-fastpath") {
+    opts.is_strict_fastpath = toggle(norm, value);
+    opts.has_explicit_strict_fastpath = true;
+    return true;
+  }
   if (norm == "one-shot" || norm == "oneshot") {
     opts.is_oneshot = toggle(norm, value);
     return true;
@@ -442,6 +447,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"device", OptionKind::integer, HttpPolicy::deny},
       {"encode-cache", OptionKind::flag, HttpPolicy::deny},
       {"preload-codecs", OptionKind::flag, HttpPolicy::deny},
+      {"strict-fastpath", OptionKind::flag, HttpPolicy::deny},
       {"one-shot", OptionKind::flag, HttpPolicy::deny},
       {"oneshot", OptionKind::flag, HttpPolicy::deny},
       {"decode", OptionKind::flag, HttpPolicy::deny},
@@ -542,6 +548,7 @@ void apply_env_defaults(Options& opts) {
   if (!opts.has_explicit_spill_dir) opts.spill_dir = parse::default_spill_dir();
   if (!opts.has_explicit_gpu_limit) opts.gpu_limit = parse::default_gpu_limit();
   if (!opts.has_explicit_preload_codecs) opts.is_preload_codecs = parse::default_preload_codecs();
+  if (!opts.has_explicit_strict_fastpath) opts.is_strict_fastpath = parse::default_strict_fastpath();
 }
 
 void apply_pairs(Options& opts, std::span<const std::string_view> pairs, RepeatState& seen) {

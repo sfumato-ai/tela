@@ -1483,10 +1483,8 @@ void run_vision_pieces(Ring& ring, const Config& cfg, int v_pieces, std::span<co
       all_grids[ch.span_begin + j] = make_int2(s.grid.h, s.grid.w);
     }
   }
-  CUDA_CHECK(cudaMemcpyAsync(vs.segs.data, all_segs.data(), all_segs.size() * sizeof(std::int32_t),
-                             cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(vs.grids.data, all_grids.data(), all_grids.size() * sizeof(int2),
-                             cudaMemcpyHostToDevice, stream));
+  gpu::copy_h2d_stage(vs.segs.data, all_segs.data(), all_segs.size() * sizeof(std::int32_t), stream);
+  gpu::copy_h2d_stage(vs.grids.data, all_grids.data(), all_grids.size() * sizeof(int2), stream);
 
   const bool single_chunk = chunks.size() == 1;
   auto single_patch_sc = c.scope();

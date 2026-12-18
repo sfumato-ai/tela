@@ -92,6 +92,7 @@ def step_lint() -> None:
     _run([py, "scripts/perf_lint.py", "--strict"])
     for self_test in (
         "scripts/test_perf_lint.py",
+        "scripts/test_check_nsys_budget.py",
         "scripts/test_style_scan.py",
         "scripts/test_profile_mem.py",
         "scripts/test_check_spills.py",

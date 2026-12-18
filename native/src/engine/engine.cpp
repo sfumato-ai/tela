@@ -172,6 +172,8 @@ Options make_upscaler_options(const Options& base, const fs::path& ckpt) {
   up_opts.has_explicit_spill_dir = base.has_explicit_spill_dir;
   up_opts.gpu_limit = base.gpu_limit;
   up_opts.has_explicit_gpu_limit = base.has_explicit_gpu_limit;
+  up_opts.is_strict_fastpath = base.is_strict_fastpath;
+  up_opts.has_explicit_strict_fastpath = base.has_explicit_strict_fastpath;
   up_opts.is_oneshot = true;
   up_opts.cuda_graph = base.cuda_graph;
   up_opts.upscaler = base.upscaler;
@@ -552,6 +554,8 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
     e.needs_reconfigure = false;
   }
   gpu::DutyScope duty_scope(e.options.gpu_limit);
+  perf::StrictFastpathScope strict_scope(e.options.is_strict_fastpath,
+                                         e.options.has_explicit_strict_fastpath || e.options.is_strict_fastpath);
 
   RenderResult base;
   RenderMeta base_meta;

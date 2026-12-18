@@ -179,6 +179,12 @@ void Ideogram4Dit::ensure_restored(cudaStream_t stream) {
   rebudget(vram_budget_bytes_, stream, 0, 0);
 }
 
+void Ideogram4Dit::ensure_scratch(std::size_t bytes) {
+  if (bytes <= scratch_.capacity()) return;
+  scratch_.resize(bytes);
+  clear_graph_cache();
+}
+
 void Ideogram4Dit::prepare_conditioning(const CondSpec& spec, cudaStream_t stream) {
   gpu::DeviceGuard dg(device_);
   ensure_restored(stream);
@@ -246,9 +252,10 @@ void Ideogram4Dit::prepare_conditioning(const CondSpec& spec, cudaStream_t strea
   nn::Ctx meas = nn::Ctx::measure();
   run_llm_chunk(meas, chunk_max, nullptr, nullptr);
   run_ref(meas);
-  const std::uintptr_t old_scratch = reinterpret_cast<std::uintptr_t>(scratch_.at(0));
-  if (meas.total_bytes() > scratch_.capacity()) scratch_.resize(meas.total_bytes());
-  if (reinterpret_cast<std::uintptr_t>(scratch_.at(0)) != old_scratch) clear_graph_cache();
+  const bool all_resident = (resident_blocks_ == arch_.num_layers);
+  nn::Ctx body_meas = nn::Ctx::measure();
+  run_body_impl(body_meas, nullptr, nullptr, all_resident, nullptr, nullptr);
+  ensure_scratch(std::max(meas.total_bytes(), body_meas.total_bytes()));
 
   nn::Ctx ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
   for (int row = 0; row < spec.l_text; row += k_llm_chunk_tokens) {
@@ -657,17 +664,14 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
   const bool all_resident = (resident_blocks_ == arch_.num_layers);
   nn::Ctx meas = nn::Ctx::measure();
   run_body_impl(meas, z_f32_dev, v_bf16_dev, all_resident, nullptr, nullptr);
-  const std::uintptr_t old_scratch = reinterpret_cast<std::uintptr_t>(scratch_.at(0));
-  if (meas.total_bytes() > scratch_.capacity()) scratch_.resize(meas.total_bytes());
-  if (reinterpret_cast<std::uintptr_t>(scratch_.at(0)) != old_scratch) clear_graph_cache();
+  ensure_scratch(meas.total_bytes());
 
   const bool allow_graph = all_resident && graph_mode != plan::CudaGraph::off && stream != nullptr && on_block == nullptr;
   if (!allow_graph) {
-    if (on_block == nullptr) {
-      if (graph_mode == plan::CudaGraph::off) perf::state().record_graph_off(perf::k_off_user);
-      else if (stream == nullptr) perf::state().record_graph_off(perf::k_off_default_stream);
-      else if (!all_resident) perf::state().record_graph_off(perf::k_off_streamed_blocks);
-    }
+    if (graph_mode == plan::CudaGraph::off) perf::state().record_graph_off(perf::k_off_user);
+    else if (stream == nullptr) perf::state().record_graph_off(perf::k_off_default_stream);
+    else if (!all_resident) perf::state().record_graph_off(perf::k_off_streamed_blocks);
+    else if (on_block != nullptr) perf::state().record_graph_off(perf::OffReason{"progress_cb", false});
     run_body(z_f32_dev, v_bf16_dev, all_resident, stream, on_block, on_block_ctx);
     return;
   }

@@ -697,6 +697,7 @@ if(TELA_TESTS)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
   set_tests_properties(os_cgroup_mem_info PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   tela_add_test(cpu core_perf tests/cpu/core_perf.cpp tela_core)
+  tela_add_test(cpu fastpath_contracts tests/cpu/fastpath_contracts.cpp tela_cli_support)
   tela_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp tela_core)
   tela_add_test(cpu engine_banner tests/cpu/engine_banner.cpp tela_engine_util)
   tela_add_test(cpu engine_cache tests/cpu/engine_cache.cpp tela_engine)
@@ -824,6 +825,7 @@ if(TELA_TESTS)
     engine_output_name
     engine_preview
     engine_serve
+    fastpath_contracts
     health_residency
     lora_universal
     model_blob_store

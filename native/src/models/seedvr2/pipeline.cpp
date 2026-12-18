@@ -324,11 +324,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
         float* d = cond_host.data() + std::size_t(c) * ch.len * hw_l;
         std::memcpy(d, s, std::size_t(ch.len) * hw_l * sizeof(float));
       }
-      {
-        gpu::StreamSyncGuard sg(stream);
-        CUDA_CHECK(cudaMemcpyAsync(cond_dev, cond_host.data(), chunk_elems * sizeof(float), cudaMemcpyHostToDevice,
-                                   stream));
-      }
+      gpu::copy_h2d_stage(cond_dev, cond_host.data(), chunk_elems * sizeof(float), stream);
 
       ops::fill_normal(x_dev, chunk_elems, base_seed + ci, opts_.noise_scale, stream);
 

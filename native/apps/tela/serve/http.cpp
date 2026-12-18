@@ -472,6 +472,10 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
     else if (key == "allow-local-paths") cfg.allow_local_paths = eq ? parse::toggle(key, *eq) : true;
     else if (key == "allow-legacy-render") cfg.allow_legacy_render = eq ? parse::toggle(key, *eq) : true;
     else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
+    else if (key == "no-strict-fastpath") {
+      if (eq) usage("--no-strict-fastpath does not take a value");
+      push_engine_opt(cfg.engine_options, "strict-fastpath", "off");
+    }
     else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, video_flags)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   cfg.api_key = auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));

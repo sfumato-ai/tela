@@ -132,6 +132,7 @@ class AutoEncoder {
                                           std::size_t vram_budget_bytes, cudaStream_t stream);
 
  private:
+  void ensure_scratch(std::size_t bytes);
   std::vector<float> encode_tile(const std::uint8_t* rgb_u8, int height, int width, cudaStream_t stream);
   std::vector<std::uint8_t> decode_tile(const float* z_chw, bool is_device_ptr, int latent_h, int latent_w,
                                         cudaStream_t stream);

@@ -478,6 +478,8 @@ inline std::size_t default_ram_budget_bytes() { return os::host_ram_env_bytes();
 
 inline bool default_preload_codecs() { return bool_env("TELA_PRELOAD_CODECS").value_or(false); }
 
+inline bool default_strict_fastpath() { return bool_env("TELA_STRICT_FASTPATH").value_or(false); }
+
 inline int gpu_limit(std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(trim_env_value(value));
   if (low == "off" || low == "auto") return 100;

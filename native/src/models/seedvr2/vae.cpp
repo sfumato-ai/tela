@@ -145,9 +145,9 @@ struct CausalCache {
   }
   void begin_slice() noexcept { cursor = 0; }
   CacheSlot& next() { return slots[static_cast<std::size_t>(cursor++)]; }
-  void materialize(Arena& arena) {
+  void ensure_arena(Arena& arena) {
     if (bump.bytes() == 0) return;
-    arena.resize(bump.bytes());
+    if (arena.capacity() < bump.bytes()) arena.resize(bump.bytes());
     Bump cb = Bump::over(arena.at(0), arena.capacity());
     for (CacheSlot& s : slots) {
       if (s.elems > 0) s.dev = cb.alloc<__nv_bfloat16>(s.elems);
@@ -304,6 +304,10 @@ void run_resnet(nn::Ctx& c, const VaeResnetW& r, __nv_bfloat16* x, __nv_bfloat16
 
 }
 
+void SeedVr2Vae::ensure_scratch(std::size_t bytes) {
+  if (bytes > scratch_.capacity()) scratch_.resize(bytes);
+}
+
 std::vector<float> SeedVr2Vae::encode_tile(const std::uint8_t* rgb_u8, int src_h, int src_w, int y0, int x0, int t_in,
                                            int tile_h, int tile_w, int t_pad, int slice_latents, cudaStream_t stream) {
   const int t_lat_total = (t_pad - 1) / 4 + 1;
@@ -414,8 +418,8 @@ std::vector<float> SeedVr2Vae::encode_tile(const std::uint8_t* rgb_u8, int src_h
     cache.measuring = false;
     max_scratch = std::max(max_scratch, m.total_bytes());
   }
-  scratch_.resize(max_scratch);
-  cache.materialize(cache_arena_);
+  ensure_scratch(max_scratch);
+  cache.ensure_arena(cache_arena_);
 
   std::vector<std::uint8_t> tile_u8;
   for (std::size_t si = 0; si < slices.size(); ++si) {
@@ -673,8 +677,8 @@ void SeedVr2Vae::decode_tile_slices(const float* lat_cthw, int full_h_lat, int f
     cache.measuring = false;
     max_scratch = std::max(max_scratch, m.total_bytes());
   }
-  scratch_.resize(max_scratch);
-  cache.materialize(cache_arena_);
+  ensure_scratch(max_scratch);
+  cache.ensure_arena(cache_arena_);
 
   int max_f_count = 0;
   for (const SliceSpec& sl : slices) max_f_count = std::max(max_f_count, sl.f_count);

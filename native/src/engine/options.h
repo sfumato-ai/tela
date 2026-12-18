@@ -125,6 +125,8 @@ struct Options {
   bool has_explicit_spill_dir = false;
   bool has_explicit_gpu_limit = false;
   bool has_explicit_preload_codecs = false;
+  bool is_strict_fastpath = false;
+  bool has_explicit_strict_fastpath = false;
   bool has_explicit_text_encoder = false;
   bool has_explicit_text_quant = false;
   bool has_explicit_cfg = false;

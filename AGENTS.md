@@ -6,7 +6,7 @@
 
 Before editing `native/src/` or `native/apps/`, read:
 1. **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — C++20/CUDA architecture, Code Judo, layer boundaries, RAII, Windows invariants.
-2. **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — `[tela:perf]`, `perf_lint.py`, `nsys`, and `ncu`.
+2. **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** — `[tela:perf]`, `--strict-fastpath`, `perf_lint.py`, `check_nsys_budget.py`, `nsys`, and `ncu`.
 
 ## House Personas
 
@@ -92,4 +92,5 @@ Every agent or contributor capturing Hessians, exporting 4-bit weights (`INT4` /
 | **Parser fuzz corpus replay** | `test_fuzz_corpus_replay` + `native/tests/fuzz/corpus/` (`-L cpu`) | Deterministic malformed-input replay across safetensors, audio resample, BPE tokenizer, HTTP, and refmod/blob parsers; commit a seed per parser bug fix. |
 | **Raw-socket server torture** | `test_engine_serve` (`-L cpu;mt`) | Zero-sleep `std::barrier` raw-socket tests for SSE disconnect, shutdown ordering, concurrent cancel isolation, and artifact cleanup. |
 | **Residency & Graph parity** | `test_residency_and_graph_parity` (`-L l0`) | Eager == CUDA Graph parity, repeat `rel_l2 == 0`, park/rebudget/restore, `ring_slots=1`, `Ring::lease_pair` unwind, and `delta_free == 0` VRAM leak check. |
+| **nsys SQLite budget & strict fast-path gate** | `python3 scripts/check_nsys_budget.py --sqlite <trace>.sqlite --strict`, `--strict-fastpath` / `TELA_STRICT_FASTPATH=1`, `test_fastpath_contracts` (`-L cpu;mt`) | Enforces 0 hot `cudaMalloc`/pageable H2D/device sync/live graph instantiate in steady-state `dit_step`, loud exit on silent fast-path fallback, and TSan-safe `perf::State` + `/health` gate exposition. |
 | **GPU L0 subsystem suites** | `wan_vae_ops`, `audio_vae_conv1d`, `video_vae_patch_and_conv3d`, `w4a4_c_gpu` (`-L l0`) | Sub-second FP64-oracle GPU coverage for Wan VAE, H3 Audio/Video VAE ops, and standalone shared `libtela_w4a4` C ABI GPU execution. |

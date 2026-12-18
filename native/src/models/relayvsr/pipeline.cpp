@@ -265,10 +265,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
       float* x1_dev = rb.alloc<float>(z0_elems);
       auto* z0_dev = rb.alloc<__nv_bfloat16>(z0_elems);
 
-      {
-        gpu::StreamSyncGuard sg(stream);
-        CUDA_CHECK(cudaMemcpyAsync(kf_dev, kf_host.data(), kf_host.size(), cudaMemcpyHostToDevice, stream));
-      }
+      gpu::copy_h2d_stage(kf_dev, kf_host.data(), kf_host.size(), stream);
       const std::uint64_t seed = opts_.seed.value_or(in.seed);
       ops::fill_normal_f32(x1_dev, z0_elems, seed, stream);
 

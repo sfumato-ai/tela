@@ -189,4 +189,10 @@ inline void copy_d2d(void* dst, const void* src, std::size_t bytes, cudaStream_t
   CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream));
 }
 
+inline void copy_h2d_stage(void* dst_dev, const void* src_host, std::size_t bytes, cudaStream_t stream) {
+  if (bytes == 0) return;
+  StreamSyncGuard sg(stream);
+  CUDA_CHECK(cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, stream));
+}
+
 }

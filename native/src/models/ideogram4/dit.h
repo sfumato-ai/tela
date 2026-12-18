@@ -175,6 +175,7 @@ class Ideogram4Dit {
  private:
   vram::RingPlan plan_ring(std::size_t vram_budget_bytes, std::size_t peer_vram_bytes, int l_total) const;
   void ensure_restored(cudaStream_t stream);
+  void ensure_scratch(std::size_t bytes);
   void refresh_weights_hash() noexcept;
   void run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident,
                      void (*on_block)(void* ctx, int block, int total), void* on_block_ctx);

@@ -76,6 +76,7 @@ void RelayDit::release_vram() noexcept {
   kv_cache_arena_.release();
   kv_caches_.clear();
   step_arena_.release();
+  step_stage_.reset();
   fixed_arena_.release();
   heap_.reset_nothrow();
   blocks_.clear();
@@ -118,6 +119,12 @@ void RelayDit::ensure_restored(cudaStream_t stream) {
                                              static_cast<std::uint64_t>(arch_.weight_format),
                                              reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
                                              heap_.base_address(), static_cast<std::uint64_t>(resident_blocks_)});
+}
+
+void RelayDit::ensure_scratch(std::size_t bytes) {
+  if (bytes <= scratch_.capacity()) return;
+  scratch_.resize(bytes);
+  clear_graph_cache();
 }
 
 void RelayDit::ensure_rope(int k_frames, int hp, int wp, cudaStream_t stream) {
@@ -520,18 +527,12 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
     mlp_chunk /= 2;
     peak_scratch = measure_for(chunk, max_past, mlp_chunk);
   }
-  const void* prev_scratch = scratch_.at(0);
-  const std::size_t prev_scratch_bytes = scratch_.capacity();
-  scratch_.resize(peak_scratch);
-  if (scratch_.at(0) != prev_scratch || scratch_.capacity() != prev_scratch_bytes) clear_graph_cache();
+  ensure_scratch(peak_scratch);
 
   {
     const std::vector<__nv_bfloat16> sin_host = sinusoidal_embedding_1d_bf16(arch_.freq_dim, timestep);
-    {
-      gpu::StreamSyncGuard sg(stream);
-      CUDA_CHECK(cudaMemcpyAsync(t_sin_dev_, sin_host.data(), sin_host.size() * sizeof(__nv_bfloat16),
-                                 cudaMemcpyHostToDevice, stream));
-    }
+    step_stage_.upload(t_sin_dev_, sin_host.data(), sin_host.size() * sizeof(__nv_bfloat16), stream,
+                       "relayvsr::dit: step host staging fell back to pageable H2D");
     nn::Ctx emb_ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
     auto h1 = emb_ctx.alloc<__nv_bfloat16>(1, arch_.dim);
     auto e_silu = emb_ctx.alloc<__nv_bfloat16>(1, arch_.dim);
@@ -565,10 +566,8 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
   const bool can_graph = !multi_chunk && all_resident && (stream != nullptr) && (graph_mode != plan::CudaGraph::off);
   if (can_graph) {
     const norm::Range r0{0, k_frames * hp * wp, 0};
-    {
-      gpu::StreamSyncGuard sg(stream);
-      CUDA_CHECK(cudaMemcpyAsync(range_dev_, &r0, sizeof(r0), cudaMemcpyHostToDevice, stream));
-    }
+    step_stage_.upload(range_dev_, &r0, sizeof(r0), stream,
+                       "relayvsr::dit: range staging fell back to pageable H2D");
     const WarmShapeKey shape_key{device_,     k_frames,   h_in,         w_in,         h_lat,        w_lat,
                                  arch_.depth, arch_.dim,  arch_.heads,  arch_.ffn_dim, mlp_chunk,    arch_.weight_format};
     if (!graph_cache_.is_warmed(shape_key)) {
@@ -620,10 +619,8 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
     const int end = std::min(start + chunk, k_frames);
     const int fc = end - start;
     const norm::Range r0{0, fc * hp * wp, 0};
-    {
-      gpu::StreamSyncGuard sg(stream);
-      CUDA_CHECK(cudaMemcpyAsync(range_dev_, &r0, sizeof(r0), cudaMemcpyHostToDevice, stream));
-    }
+    step_stage_.upload(range_dev_, &r0, sizeof(r0), stream,
+                       "relayvsr::dit: chunk range staging fell back to pageable H2D");
     run_chunk(kf_rgb_u8_dev, x1_cthw_dev, z0_fhwc_dev, v_out_cthw_dev, k_frames, start, fc, h_in, w_in, h_lat, w_lat,
               mlp_chunk, all_resident, end < k_frames, stream, on_block, on_block_ctx);
   }

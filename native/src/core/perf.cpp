@@ -2,8 +2,10 @@
 
 #include "core/duty.h"
 #include "core/log.h"
+#include "core/parse.h"
 
 #include <format>
+#include <stdexcept>
 
 namespace tela::perf {
 namespace {
@@ -31,7 +33,16 @@ std::string format_pdl(const Snapshot& s) {
   return std::format("OFF({})", s.pdl_off.reason ? s.pdl_off.reason : "not_enabled");
 }
 
+std::atomic<bool>& strict_fastpath_flag() noexcept {
+  static std::atomic<bool> flag{parse::default_strict_fastpath()};
+  return flag;
 }
+
+}
+
+bool strict_fastpath() noexcept { return strict_fastpath_flag().load(std::memory_order_acquire); }
+
+void set_strict_fastpath(bool on) noexcept { strict_fastpath_flag().store(on, std::memory_order_release); }
 
 Fusion Snapshot::fusion(std::string_view name) const {
   const auto it = find_key(fusions, name);
@@ -61,6 +72,16 @@ Snapshot State::snapshot() const {
   Snapshot s = data_;
   s.pdl_launches = pdl.launches.load(std::memory_order_acquire);
   return s;
+}
+
+std::optional<LastPerf> State::last_emitted() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return last_emitted_;
+}
+
+void State::clear_last_emitted() noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  last_emitted_.reset();
 }
 
 void State::record_fusion(const char* name, bool active, OffReason off) {
@@ -182,9 +203,18 @@ std::string State::format_warnings() const {
 
 void State::emit(const EmitArgs& a) {
   finalize_pdl(a.cc);
-  notice(format_summary(a));
+  const Snapshot snap = snapshot();
+  const std::string summary = format_summary(a);
   const std::string warns = format_warnings();
-  if (!warns.empty()) notice("[tela:perf:warn] " + warns);
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    last_emitted_ = LastPerf{snap, format_graph(snap.graph), format_pdl(snap), summary, warns};
+  }
+  notice(summary);
+  if (!warns.empty()) {
+    notice("[tela:perf:warn] " + warns);
+    if (strict_fastpath()) throw std::runtime_error("[tela:perf:strict] " + warns);
+  }
 }
 
 }

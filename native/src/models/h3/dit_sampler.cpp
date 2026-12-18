@@ -1179,6 +1179,27 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
                   model.buffers.head_groups, model.buffers.branch_streamed ? "on" : "off", peak_mib));
 }
 
+void prepare_guidance_arena(Arena& arena, const GuidanceConfig& cfg, std::size_t floats, bool has_cfg,
+                            guidance::Workspace& ws, float*& saved_cond, float*& slg_out) {
+  const bool need_saved = cfg.cfg_norm_strength > 0.f || cfg.has_slg();
+  const bool need_mom = cfg.mode == CfgMode::apg && cfg.apg_momentum != 0.f;
+  const bool need_slg_buf = cfg.has_slg() && !has_cfg;
+  const std::size_t gbytes = guidance::workspace_bytes(cfg, floats, has_cfg);
+  arena.resize(gbytes);
+  Bump gb = Bump::over(arena.at(0), arena.capacity());
+  ws.scratch = gb.alloc<double>(guidance::k_scratch_doubles, 256);
+  if (need_saved) saved_cond = gb.alloc<float>(floats, 256);
+  if (need_mom) ws.apg_momentum = gb.alloc<float>(floats, 256);
+  if (need_slg_buf) slg_out = gb.alloc<float>(floats, 256);
+}
+
+void prepare_dwd_capture_arena(Arena& arena, const layout::Layout& lay, int dwd_video_rows, DwdCapture& capture) {
+  arena.resize(dwd_capture_bytes(lay, true));
+  Bump da = Bump::over(arena.at(0), arena.capacity());
+  capture.video_h = da.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
+  capture.t_emb = da.alloc<float>(curve_dim, 256);
+}
+
 void run_denoise_loop(Model& model, const Request& request, const plan::Settings& planned_attention,
                       std::span<const EvalPoint> evals, bool has_cfg, bool has_dwd, CfgState& cfg, Arena& dwd_cap_arena,
                       DwdCapture& dwd_capture, Result& result, const TimerEvents& timer, cudaStream_t stream) {
@@ -1225,16 +1246,11 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     if (a_floats > 0)
       guidance_streams.push_back(
           {v_floats, a_floats, audio_in, std::size_t(audio_streams) * std::size_t(request.audio_t)});
-    const bool need_saved = request.guidance.cfg_norm_strength > 0.f || request.guidance.has_slg();
-    const bool need_mom = request.guidance.mode == CfgMode::apg && request.guidance.apg_momentum != 0.f;
-    const bool need_slg_buf = request.guidance.has_slg() && !has_cfg;
-    const std::size_t gbytes = guidance::workspace_bytes(request.guidance, floats, has_cfg);
-    guidance_arena.resize(gbytes);
-    Bump gb = Bump::over(guidance_arena.at(0), guidance_arena.capacity());
-    guidance_ws.scratch = gb.alloc<double>(guidance::k_scratch_doubles, 256);
-    if (need_saved) guidance_saved_cond = gb.alloc<float>(floats, 256);
-    if (need_mom) guidance_ws.apg_momentum = gb.alloc<float>(floats, 256);
-    if (need_slg_buf) guidance_slg_out = gb.alloc<float>(floats, 256);
+    prepare_guidance_arena(guidance_arena, request.guidance, floats, has_cfg, guidance_ws, guidance_saved_cond,
+                           guidance_slg_out);
+  }
+  if (has_dwd && dwd_video_rows > 0) {
+    prepare_dwd_capture_arena(dwd_cap_arena, request.layout, dwd_video_rows, dwd_capture);
   }
   const coarse::Branch main_branch{&request, &request.layout, b.rope, &model.plan, b.plan_state,
                                      b.ranges, b.range_count, b.row_mod, b.row_mod_stride};
@@ -1259,14 +1275,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       prev_no_kf = cur_no_kf;
     }
     detail::mask_input_at(request, b.latents, ev, x_src, b.x_in, stream);
-    const DwdCapture* cap_ptr = nullptr;
-    if (allow_dwd && has_dwd && dwd_video_rows > 0) {
-      dwd_cap_arena.resize(dwd_capture_bytes(request.layout, true));
-      Bump da = Bump::over(dwd_cap_arena.at(0), dwd_cap_arena.capacity());
-      dwd_capture.video_h = da.alloc<__nv_bfloat16>(std::size_t(dwd_video_rows) * hidden, 256);
-      dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
-      cap_ptr = &dwd_capture;
-    }
+    const DwdCapture* cap_ptr = (allow_dwd && has_dwd && dwd_video_rows > 0) ? &dwd_capture : nullptr;
     std::optional<LiteCaPass> lc_cond;
     if (liteca.active()) lc_cond = liteca.pass_for(0, ev.step, request.active_layout(ev.sigma));
     evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, b.x_in, b.denoised, cap_ptr, stream, 0,

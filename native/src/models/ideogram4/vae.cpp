@@ -181,7 +181,7 @@ struct Packer {
     }
   }
 
-  void flush(const char* uploader_tag, cudaStream_t stream) const {
+  void load_flush(const char* uploader_tag, cudaStream_t stream) const {
     PinnedUploader up(uploader_tag);
     PinnedUploader::DrainGuard drain(up);
 
@@ -500,7 +500,7 @@ void AutoEncoder::load_encoder(const Safetensors& st, cudaStream_t stream) {
   enc_arena_.resize(bytes);
   Packer pack{&st, cfg_, Bump::over(enc_arena_.at(0), bytes), true};
   pack.pack_encoder(enc_);
-  pack.flush("flux2_vae_enc_unpinned", stream);
+  pack.load_flush("flux2_vae_enc_unpinned", stream);
   has_enc_ = true;
 }
 
@@ -517,8 +517,12 @@ void AutoEncoder::load_decoder(const Safetensors& st, cudaStream_t stream) {
   dec_arena_.resize(bytes);
   Packer pack{&st, cfg_, Bump::over(dec_arena_.at(0), bytes), true};
   pack.pack_decoder(dec_);
-  pack.flush("flux2_vae_dec_unpinned", stream);
+  pack.load_flush("flux2_vae_dec_unpinned", stream);
   has_dec_ = true;
+}
+
+void AutoEncoder::ensure_scratch(std::size_t bytes) {
+  if (bytes > scratch_.capacity()) scratch_.resize(bytes);
 }
 
 std::vector<float> AutoEncoder::encode_tile(const std::uint8_t* rgb_u8, int height, int width, cudaStream_t stream) {
@@ -581,7 +585,7 @@ std::vector<float> AutoEncoder::encode_tile(const std::uint8_t* rgb_u8, int heig
   nn::Ctx meas = nn::Ctx::measure();
   auto z_meas = meas.alloc<float>(cfg_.z_channels * lh, lw);
   run(meas, z_meas.data);
-  scratch_.resize(meas.total_bytes());
+  ensure_scratch(meas.total_bytes());
 
   nn::Ctx ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
   auto z_dev = ctx.alloc<float>(cfg_.z_channels * lh, lw);
@@ -663,7 +667,7 @@ std::vector<std::uint8_t> AutoEncoder::decode_tile(const float* z_chw, bool is_d
   nn::Ctx meas = nn::Ctx::measure();
   auto rgb_meas = meas.alloc<std::uint8_t>(height * width, 3);
   run(meas, rgb_meas.data);
-  scratch_.resize(meas.total_bytes());
+  ensure_scratch(meas.total_bytes());
 
   nn::Ctx ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
   auto rgb_dev = ctx.alloc<std::uint8_t>(height * width, 3);

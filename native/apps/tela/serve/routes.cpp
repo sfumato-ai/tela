@@ -1,6 +1,7 @@
 #include "serve/internal.h"
 
 #include "core/fetch.h"
+#include "core/perf.h"
 #include "engine/pipeline.h"
 #include "serve/auth.h"
 
@@ -456,12 +457,36 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
   const bool has_live = static_cast<bool>(s.backend.residency_status);
   const engine::ResidencyStatus rs = has_live ? s.backend.residency_status() : engine::ResidencyStatus{};
   const bool eff_preload = has_live ? (rs.has_aux_stages ? rs.aux_resident : false) : s.backend.preload_codecs;
+  nlohmann::json perf_json = {
+      {"strict_fastpath", perf::strict_fastpath()},
+      {"has_render", false},
+  };
+  if (const auto lp = perf::state().last_emitted()) {
+    nlohmann::json fusions_json = nlohmann::json::object();
+    for (const auto& [name, f] : lp->snapshot.fusions) {
+      if (!f.seen) continue;
+      fusions_json[name] = f.off.reason ? std::format("OFF({})", f.off.reason) : std::string("ON");
+    }
+    nlohmann::json notes_json = nlohmann::json::array();
+    for (const auto& [tag, info] : lp->snapshot.notes) {
+      notes_json.push_back({{"tag", tag}, {"count", info.first}, {"reason", info.second}});
+    }
+    perf_json["has_render"] = true;
+    perf_json["cuda_graph"] = lp->cuda_graph;
+    perf_json["pdl"] = lp->pdl;
+    perf_json["fusions"] = std::move(fusions_json);
+    perf_json["text_evictions"] = lp->snapshot.text_evictions;
+    perf_json["heap_parks"] = lp->snapshot.heap_parks;
+    perf_json["warnings"] = lp->warnings;
+    perf_json["notes"] = std::move(notes_json);
+  }
   send_json(res, 200,
             {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
              {"ok", true}, {"ready", is_r}, {"version", TELA_VERSION}, {"abi_version", tela_abi_version()},
              {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
              {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
              {"jobs_queued", queued}, {"jobs_in_progress", running},
+             {"perf", std::move(perf_json)},
              {"residency",
               {{"has_aux_stages", rs.has_aux_stages},
                {"preload_requested", has_live ? rs.preload_requested : s.backend.preload_codecs},

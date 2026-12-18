@@ -1,14 +1,20 @@
 #pragma once
 
 #include "core/check.h"
+#include "core/cuda_raii.h"
+#include "core/os.h"
 #include "core/perf.h"
+#include "core/ring.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
+#include <memory>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -235,5 +241,57 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries, WarmKe
   return capture_or_replay(cache, key, stream, std::forward<RunFn>(run_capture), [] { return Payload{}; },
                            static_cast<GraphCacheEntry<Key, Payload>**>(nullptr), record_cuda_graph);
 }
+
+class PinnedStepStage {
+ public:
+  static constexpr int k_slots = 16;
+  static constexpr std::size_t k_slot_bytes = 2048;
+
+  PinnedStepStage() = default;
+  PinnedStepStage(const PinnedStepStage&) = delete;
+  PinnedStepStage& operator=(const PinnedStepStage&) = delete;
+
+  void reset() noexcept {
+    pin_.reset();
+    for (gpu::Event& ev : events_) ev.reset();
+    cursor_ = 0;
+    tried_ = false;
+  }
+
+  void upload(void* dst_dev, const void* src_host, std::size_t bytes, cudaStream_t stream,
+              const char* fallback_reason) {
+    if (bytes == 0) return;
+    if (!tried_) {
+      tried_ = true;
+      try {
+        pin_ = try_pin(std::size_t(k_slots) * k_slot_bytes, os::host_pin_headroom_bytes());
+        if (pin_ && !pin_->is_pinned()) pin_.reset();
+      } catch (const std::exception&) {
+        pin_.reset();
+      }
+    }
+    if (pin_ && pin_->is_pinned() && bytes <= k_slot_bytes) {
+      const int slot = cursor_;
+      cursor_ = (cursor_ + 1) % k_slots;
+      gpu::Event& ev = events_[static_cast<std::size_t>(slot)];
+      if (!ev) ev = gpu::Event::create();
+      else if (!ev.query()) gpu::sync_stage(ev);
+      std::byte* stage = pin_->data() + std::size_t(slot) * k_slot_bytes;
+      std::memcpy(stage, src_host, bytes);
+      CUDA_CHECK(cudaMemcpyAsync(dst_dev, stage, bytes, cudaMemcpyHostToDevice, stream));
+      ev.record(stream);
+      return;
+    }
+    perf::state().note("pageable_h2d", fallback_reason);
+    gpu::StreamSyncGuard sg(stream);
+    CUDA_CHECK(cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, stream));
+  }
+
+ private:
+  std::unique_ptr<Pinned> pin_;
+  std::array<gpu::Event, k_slots> events_{};
+  int cursor_ = 0;
+  bool tried_ = false;
+};
 
 }

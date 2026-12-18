@@ -113,6 +113,7 @@ void SeedVr2Dit::release_vram() noexcept {
   win_even_.buf.release();
   win_odd_.buf.release();
   step_arena_.release();
+  step_stage_.reset();
   fixed_arena_.release();
   heap_.reset_nothrow();
   blocks_.clear();
@@ -152,6 +153,12 @@ void SeedVr2Dit::ensure_restored(cudaStream_t stream) {
                                              static_cast<std::uint64_t>(arch_.weight_format),
                                              reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
                                              heap_.base_address(), static_cast<std::uint64_t>(resident_blocks_)});
+}
+
+void SeedVr2Dit::ensure_scratch(std::size_t bytes) {
+  if (bytes <= scratch_.capacity()) return;
+  scratch_.resize(bytes);
+  clear_graph_cache();
 }
 
 void SeedVr2Dit::prepare_windows(int t_lat, int h_lat, int w_lat, int txt_len, cudaStream_t stream) {
@@ -438,17 +445,12 @@ void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, fl
     mlp_chunk /= 2;
     peak_scratch = measure_for_chunk(mlp_chunk);
   }
-  const void* prev_scratch = scratch_.at(0);
-  const std::size_t prev_scratch_bytes = scratch_.capacity();
-  scratch_.resize(peak_scratch);
-  if (scratch_.at(0) != prev_scratch || scratch_.capacity() != prev_scratch_bytes) clear_graph_cache();
+  ensure_scratch(peak_scratch);
 
   {
     const auto sin_host = build_sinusoidal_256(timestep);
-    {
-      gpu::StreamSyncGuard sg(stream);
-      CUDA_CHECK(cudaMemcpyAsync(t_sin_dev_, sin_host.data(), sizeof(sin_host), cudaMemcpyHostToDevice, stream));
-    }
+    step_stage_.upload(t_sin_dev_, sin_host.data(), sizeof(sin_host), stream,
+                       "seedvr2::dit: step host staging fell back to pageable H2D");
     nn::Ctx emb_ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
     auto h1 = emb_ctx.alloc<__nv_bfloat16>(1, arch_.dim);
     auto h2 = emb_ctx.alloc<__nv_bfloat16>(1, arch_.dim);
