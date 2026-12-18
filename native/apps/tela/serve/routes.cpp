@@ -458,7 +458,7 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
   const engine::ResidencyStatus rs = has_live ? s.backend.residency_status() : engine::ResidencyStatus{};
   const bool eff_preload = has_live ? (rs.has_aux_stages ? rs.aux_resident : false) : s.backend.preload_codecs;
   nlohmann::json perf_json = {
-      {"strict_fastpath", perf::strict_fastpath()},
+      {"strict_fastpath", s.backend.strict_fastpath || perf::strict_fastpath()},
       {"has_render", false},
   };
   if (const auto lp = perf::state().last_emitted()) {

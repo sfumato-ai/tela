@@ -91,6 +91,7 @@ SeedVr2Dit::~SeedVr2Dit() noexcept { release_vram(); }
 bool SeedVr2Dit::free_vram(cudaStream_t stream) {
   gpu::DeviceGuard dg(device_);
   clear_graph_cache();
+  step_stage_.reset();
   scratch_.release();
   ring_arena_.release();
   win_even_.buf.release();
@@ -108,12 +109,12 @@ bool SeedVr2Dit::free_vram(cudaStream_t stream) {
 void SeedVr2Dit::release_vram() noexcept {
   gpu::NothrowDeviceGuard dg(device_);
   clear_graph_cache();
+  step_stage_.reset();
   scratch_.release();
   ring_arena_.release();
   win_even_.buf.release();
   win_odd_.buf.release();
   step_arena_.release();
-  step_stage_.reset();
   fixed_arena_.release();
   heap_.reset_nothrow();
   blocks_.clear();

@@ -42,7 +42,7 @@ Per-render isolation is enforced via RAII `perf::RunScope` (resetting on entry a
 - `pdl` records a warning `OffReason` while `launches == 0`.
 - `text_evictions > 0`, `heap_parks > 0`, or any `perf::state().note(...)` fallback fires.
 
-Pass `--strict-fastpath` (or `--no-strict-fastpath`, or `TELA_STRICT_FASTPATH=1`) to throw `std::runtime_error("[tela:perf:strict] ...")` on any `[tela:perf:warn]` trigger instead of degrading silently. `tela serve` also exposes the last render's fast-path gates and warnings under `GET /health` (`perf` object).
+Pass `--strict-fastpath` (or `--strict-fastpath off`, or `TELA_STRICT_FASTPATH=1`) to throw `std::runtime_error("[tela:perf:strict] ...")` on any `[tela:perf:warn]` trigger instead of degrading silently. `tela serve` also exposes the last render's fast-path gates and warnings under `GET /health` (`perf` object).
 
 ### Adding a New Fallback Hook
 

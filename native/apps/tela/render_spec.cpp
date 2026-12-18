@@ -523,6 +523,17 @@ bool serves_preloaded_codecs(const std::vector<std::string>& engine_options) {
   return true;
 }
 
+bool serves_strict_fastpath(const std::vector<std::string>& engine_options) {
+  for (auto opt = engine_options.rbegin(); opt != engine_options.rend(); ++opt) {
+    const auto [key, value, has_eq] = parse::split_pair(*opt, true);
+    if (has_eq && key == "strict-fastpath") {
+      const std::string low = ascii_lower(value);
+      return !(low == "off" || low == "0" || low == "false" || low == "no");
+    }
+  }
+  return parse::default_strict_fastpath();
+}
+
 std::filesystem::path dub_source_video(const std::vector<std::string>& options) {
   std::string dub;
   for (const std::string& opt : options) {

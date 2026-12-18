@@ -190,22 +190,25 @@ void test_env_and_cli_flag_parsing() {
   const cli::ServeConfig cfg_on = cli::parse_serve_args({"--strict-fastpath"});
   require(cli::find_option_value(cfg_on.engine_options, "strict-fastpath") == "on",
           "serve --strict-fastpath must set strict-fastpath=on");
+  require(cli::serves_strict_fastpath(cfg_on.engine_options),
+          "serves_strict_fastpath must resolve true for --strict-fastpath");
 
-  const cli::ServeConfig cfg_off = cli::parse_serve_args({"--strict-fastpath", "--no-strict-fastpath"});
+  const cli::ServeConfig cfg_off = cli::parse_serve_args({"--strict-fastpath", "--strict-fastpath", "off"});
   require(cli::find_option_value(cfg_off.engine_options, "strict-fastpath") == "off",
-          "serve --no-strict-fastpath must override to strict-fastpath=off");
-
-  const std::string bad_eq = check::error_of([] { (void)cli::parse_serve_args({"--no-strict-fastpath=1"}); });
-  require(contains(bad_eq, "--no-strict-fastpath"), "serve --no-strict-fastpath=1 must reject value");
+          "serve --strict-fastpath off must override to strict-fastpath=off");
+  require(!cli::serves_strict_fastpath(cfg_off.engine_options),
+          "serves_strict_fastpath must resolve false for --strict-fastpath off");
 }
 
 void test_serve_health_perf_exposure_survives_run_scope() {
   ScopedPerfReset guard(false);
   const check::ScratchDir tmp("fastpath_contracts_health");
 
+  const cli::ServeConfig strict_cfg = cli::parse_serve_args({"--strict-fastpath"});
   cli::RenderBackend backend;
   backend.work_dir = tmp.dir / "work";
   backend.models_dir = tmp.dir / "models";
+  backend.strict_fastpath = cli::serves_strict_fastpath(strict_cfg.engine_options);
   cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
   server.start();
 
@@ -218,7 +221,8 @@ void test_serve_health_perf_exposure_survives_run_scope() {
     const auto h = nlohmann::json::parse(res->body);
     require(h.contains("perf") && !h.at("perf").at("has_render").get<bool>(),
             "initial /health perf.has_render must be false");
-    require(!h.at("perf").at("strict_fastpath").get<bool>(), "initial strict_fastpath must be false");
+    require(h.at("perf").at("strict_fastpath").get<bool>(),
+            "backend.strict_fastpath=true must be reported in /health even when global flag is false");
   }
 
   {
@@ -231,14 +235,13 @@ void test_serve_health_perf_exposure_survives_run_scope() {
     perf::state().emit({.cc = 120, .dit_ms = 50.0, .total_ms = 100.0});
   }
 
-  perf::set_strict_fastpath(true);
   {
     const auto res = client.Get("/health");
     require(res && res->status == 200, "post-render GET /health failed");
     const auto h = nlohmann::json::parse(res->body);
     const auto& p = h.at("perf");
     require(p.at("has_render").get<bool>(), "post-render perf.has_render must be true after RunScope exit");
-    require(p.at("strict_fastpath").get<bool>(), "strict_fastpath=true must be reflected in /health");
+    require(p.at("strict_fastpath").get<bool>(), "strict_fastpath=true must remain reported in /health");
     require(p.at("cuda_graph").get<std::string>() == "ON(nodes=320,replays=2)",
             "health cuda_graph mismatch: " + p.at("cuda_graph").get<std::string>());
     require(p.at("pdl").get<std::string>() == "ON(launches=128)", "health pdl mismatch");
@@ -266,15 +269,22 @@ void test_state_multithreaded_tsan() {
     threads.emplace_back([&, t] {
       try {
         sync_point.arrive_and_wait();
+        const bool want_strict = (t & 1) == 0;
+        perf::StrictFastpathScope tls_guard(want_strict);
         for (int i = 0; i < k_iters; ++i) {
+          if (perf::strict_fastpath() != want_strict) failures.fetch_add(1, std::memory_order_relaxed);
           const char* fname = k_fusions[static_cast<std::size_t>((t + i) % int(k_fusions.size()))];
           st.record_fusion(fname, (i & 1) == 0, perf::OffReason{"rows<=32k", false});
           if ((t & 1) == 0) st.record_graph_replay(400);
           else st.record_graph_off(perf::k_off_single_step);
           st.pdl.record_launch(1);
           st.set_field("ref_cache", "ON");
-          if (i % 16 == 0) st.note("mt_note", "stress");
-          if (i % 8 == 0) st.emit({.cc = 120, .dit_ms = 12.0, .total_ms = 20.0});
+          if (i % 8 == 0) {
+            perf::StrictFastpathScope quiet_emit(false);
+            if (i % 16 == 0) st.note("mt_note", "stress");
+            st.emit({.cc = 120, .dit_ms = 12.0, .total_ms = 20.0});
+          }
+          if (perf::strict_fastpath() != want_strict) failures.fetch_add(1, std::memory_order_relaxed);
           const std::string line = st.format_summary({.cc = 120});
           const std::string warns = st.format_warnings();
           const auto lp = st.last_emitted();

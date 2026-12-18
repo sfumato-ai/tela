@@ -89,6 +89,7 @@ struct RenderBackend {
   bool allow_local_paths = false;
   bool allow_legacy_render = false;
   bool preload_codecs = true;
+  bool strict_fastpath = false;
   bool initially_ready = true;
 };
 

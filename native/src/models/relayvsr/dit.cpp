@@ -50,6 +50,7 @@ RelayDit::~RelayDit() noexcept { release_vram(); }
 bool RelayDit::free_vram(cudaStream_t stream) {
   gpu::DeviceGuard dg(device_);
   clear_graph_cache();
+  step_stage_.reset();
   scratch_.release();
   ring_arena_.release();
   rope_arena_.release();
@@ -70,13 +71,13 @@ bool RelayDit::free_vram(cudaStream_t stream) {
 void RelayDit::release_vram() noexcept {
   gpu::NothrowDeviceGuard dg(device_);
   clear_graph_cache();
+  step_stage_.reset();
   scratch_.release();
   ring_arena_.release();
   rope_arena_.release();
   kv_cache_arena_.release();
   kv_caches_.clear();
   step_arena_.release();
-  step_stage_.reset();
   fixed_arena_.release();
   heap_.reset_nothrow();
   blocks_.clear();

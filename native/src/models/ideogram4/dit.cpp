@@ -327,9 +327,7 @@ void Ideogram4Dit::prepare_timesteps(std::span<const float> t_values, cudaStream
 
   nn::Ctx meas = nn::Ctx::measure();
   run_ts(meas);
-  const std::uintptr_t old_scratch = reinterpret_cast<std::uintptr_t>(scratch_.at(0));
-  if (meas.total_bytes() > scratch_.capacity()) scratch_.resize(meas.total_bytes());
-  if (reinterpret_cast<std::uintptr_t>(scratch_.at(0)) != old_scratch) clear_graph_cache();
+  ensure_scratch(meas.total_bytes());
 
   nn::Ctx ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
   run_ts(ctx);

@@ -248,19 +248,31 @@ class PinnedStepStage {
   static constexpr std::size_t k_slot_bytes = 2048;
 
   PinnedStepStage() = default;
+  ~PinnedStepStage() noexcept { reset(); }
   PinnedStepStage(const PinnedStepStage&) = delete;
   PinnedStepStage& operator=(const PinnedStepStage&) = delete;
+  PinnedStepStage(PinnedStepStage&&) = delete;
+  PinnedStepStage& operator=(PinnedStepStage&&) = delete;
 
   void reset() noexcept {
-    pin_.reset();
+    gpu::NothrowDeviceGuard dg(device_);
+    for (gpu::Event& ev : events_)
+      if (ev) gpu::drain_teardown(ev);
     for (gpu::Event& ev : events_) ev.reset();
+    pin_.reset();
     cursor_ = 0;
     tried_ = false;
+    device_ = -1;
   }
 
   void upload(void* dst_dev, const void* src_host, std::size_t bytes, cudaStream_t stream,
               const char* fallback_reason) {
     if (bytes == 0) return;
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+      throw std::logic_error("PinnedStepStage::upload: cannot stage host H2D while stream is capturing a CUDA graph");
+    }
+    if (device_ < 0) CUDA_CHECK(cudaGetDevice(&device_));
     if (!tried_) {
       tried_ = true;
       try {
@@ -288,6 +300,7 @@ class PinnedStepStage {
   }
 
  private:
+  int device_ = -1;
   std::unique_ptr<Pinned> pin_;
   std::array<gpu::Event, k_slots> events_{};
   int cursor_ = 0;

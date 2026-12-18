@@ -33,16 +33,78 @@ std::string format_pdl(const Snapshot& s) {
   return std::format("OFF({})", s.pdl_off.reason ? s.pdl_off.reason : "not_enabled");
 }
 
-std::atomic<bool>& strict_fastpath_flag() noexcept {
+std::atomic<bool>& strict_fastpath_global() noexcept {
   static std::atomic<bool> flag{parse::default_strict_fastpath()};
   return flag;
 }
 
+std::optional<bool>& strict_fastpath_tls() noexcept {
+  thread_local std::optional<bool> override_val;
+  return override_val;
 }
 
-bool strict_fastpath() noexcept { return strict_fastpath_flag().load(std::memory_order_acquire); }
+std::string format_summary_from(const Snapshot& s, const EmitArgs& a) {
+  std::string out = "[tela:perf]";
+  for (const auto& [name, f] : s.fusions) {
+    if (!f.seen) continue;
+    out += f.off.reason ? std::format(" {}=OFF({})", name, f.off.reason) : std::format(" {}=ON", name);
+  }
+  if (s.graph.seen) out += " cuda_graph=" + format_graph(s.graph);
+  if (s.pdl_seen || s.pdl_launches > 0) out += " pdl=" + format_pdl(s);
+  if (s.text_evictions > 0) out += std::format(" text_evictions={}", s.text_evictions);
+  if (s.heap_parks > 0) out += std::format(" heap_parks={}", s.heap_parks);
+  if (a.total_blocks > 0) out += std::format(" streamed_blocks={}/{}", a.streamed_blocks, a.total_blocks);
+  if (const gpu::DutyPacer* p = gpu::active_pacer()) out += std::format(" gpu_limit={}%", p->duty());
+  if (a.load_ms >= 5.0) out += std::format(" load={:.2f}s", a.load_ms / 1000.0);
+  out += std::format(" enc={:.2f}s dit={:.2f}s vae={:.2f}s total={:.2f}s", a.enc_ms / 1000.0, a.dit_ms / 1000.0,
+                     a.vae_ms / 1000.0, a.total_ms / 1000.0);
+  if (a.peak_vram_bytes > 0)
+    out += std::format(" peak_vram={:.2f}GiB", double(a.peak_vram_bytes) / double(std::size_t(1) << 30));
+  for (const auto& [k, v] : s.fields) out += std::format(" {}={}", k, v);
+  return out;
+}
 
-void set_strict_fastpath(bool on) noexcept { strict_fastpath_flag().store(on, std::memory_order_release); }
+std::string format_warnings_from(const Snapshot& s) {
+  std::string warns;
+  auto add = [&](std::string_view item) { if (!warns.empty()) warns += "; "; warns += item; };
+  for (const auto& [name, f] : s.fusions)
+    if (f.off.warn) add(std::format("{}=OFF({})", name, f.off.reason ? f.off.reason : "unknown"));
+  if (s.graph.off.warn) {
+    const char* r = s.graph.off.reason ? s.graph.off.reason : "unknown";
+    add(s.graph.captures + s.graph.replays > 0 ? std::format("cuda_graph=ON(partial={})", r)
+                                               : std::format("cuda_graph=OFF({})", r));
+  }
+  if (s.pdl_off.warn && s.pdl_launches == 0)
+    add(std::format("pdl=OFF({})", s.pdl_off.reason ? s.pdl_off.reason : "unknown"));
+  if (s.text_evictions > 0)
+    add(std::format("text_evictions={} (text_encoder evicted after encode_prompt)", s.text_evictions));
+  if (s.heap_parks > 0)
+    add(std::format("heap_parks={} ({})", s.heap_parks, s.heap_park_reason ? s.heap_park_reason : "vram"));
+  for (const auto& [tag, info] : s.notes)
+    add(std::format("{}(x{}: {})", tag, info.first,
+                    info.second.empty() ? std::string_view("fallback") : std::string_view(info.second)));
+  return warns;
+}
+
+}
+
+bool strict_fastpath() noexcept {
+  if (const auto tls = strict_fastpath_tls()) return *tls;
+  return strict_fastpath_global().load(std::memory_order_acquire);
+}
+
+void set_strict_fastpath(bool on) noexcept { strict_fastpath_global().store(on, std::memory_order_release); }
+
+StrictFastpathScope::StrictFastpathScope(bool on, bool apply) noexcept : active(apply) {
+  if (active) {
+    prev = strict_fastpath_tls();
+    strict_fastpath_tls() = on;
+  }
+}
+
+StrictFastpathScope::~StrictFastpathScope() noexcept {
+  if (active) strict_fastpath_tls() = prev;
+}
 
 Fusion Snapshot::fusion(std::string_view name) const {
   const auto it = find_key(fusions, name);
@@ -156,56 +218,15 @@ void State::note(const char* tag, const char* reason) {
 std::string State::cuda_graph_summary() const { return format_graph(snapshot().graph); }
 std::string State::pdl_summary() const { return format_pdl(snapshot()); }
 
-std::string State::format_summary(const EmitArgs& a) const {
-  const Snapshot s = snapshot();
-  std::string out = "[tela:perf]";
-  for (const auto& [name, f] : s.fusions) {
-    if (!f.seen) continue;
-    out += f.off.reason ? std::format(" {}=OFF({})", name, f.off.reason) : std::format(" {}=ON", name);
-  }
-  if (s.graph.seen) out += " cuda_graph=" + format_graph(s.graph);
-  if (s.pdl_seen || s.pdl_launches > 0) out += " pdl=" + format_pdl(s);
-  if (s.text_evictions > 0) out += std::format(" text_evictions={}", s.text_evictions);
-  if (s.heap_parks > 0) out += std::format(" heap_parks={}", s.heap_parks);
-  if (a.total_blocks > 0) out += std::format(" streamed_blocks={}/{}", a.streamed_blocks, a.total_blocks);
-  if (const gpu::DutyPacer* p = gpu::active_pacer()) out += std::format(" gpu_limit={}%", p->duty());
-  if (a.load_ms >= 5.0) out += std::format(" load={:.2f}s", a.load_ms / 1000.0);
-  out += std::format(" enc={:.2f}s dit={:.2f}s vae={:.2f}s total={:.2f}s", a.enc_ms / 1000.0, a.dit_ms / 1000.0,
-                     a.vae_ms / 1000.0, a.total_ms / 1000.0);
-  if (a.peak_vram_bytes > 0)
-    out += std::format(" peak_vram={:.2f}GiB", double(a.peak_vram_bytes) / double(std::size_t(1) << 30));
-  for (const auto& [k, v] : s.fields) out += std::format(" {}={}", k, v);
-  return out;
-}
+std::string State::format_summary(const EmitArgs& a) const { return format_summary_from(snapshot(), a); }
 
-std::string State::format_warnings() const {
-  const Snapshot s = snapshot();
-  std::string warns;
-  auto add = [&](std::string_view item) { if (!warns.empty()) warns += "; "; warns += item; };
-  for (const auto& [name, f] : s.fusions)
-    if (f.off.warn) add(std::format("{}=OFF({})", name, f.off.reason ? f.off.reason : "unknown"));
-  if (s.graph.off.warn) {
-    const char* r = s.graph.off.reason ? s.graph.off.reason : "unknown";
-    add(s.graph.captures + s.graph.replays > 0 ? std::format("cuda_graph=ON(partial={})", r)
-                                               : std::format("cuda_graph=OFF({})", r));
-  }
-  if (s.pdl_off.warn && s.pdl_launches == 0)
-    add(std::format("pdl=OFF({})", s.pdl_off.reason ? s.pdl_off.reason : "unknown"));
-  if (s.text_evictions > 0)
-    add(std::format("text_evictions={} (text_encoder evicted after encode_prompt)", s.text_evictions));
-  if (s.heap_parks > 0)
-    add(std::format("heap_parks={} ({})", s.heap_parks, s.heap_park_reason ? s.heap_park_reason : "vram"));
-  for (const auto& [tag, info] : s.notes)
-    add(std::format("{}(x{}: {})", tag, info.first,
-                    info.second.empty() ? std::string_view("fallback") : std::string_view(info.second)));
-  return warns;
-}
+std::string State::format_warnings() const { return format_warnings_from(snapshot()); }
 
 void State::emit(const EmitArgs& a) {
   finalize_pdl(a.cc);
   const Snapshot snap = snapshot();
-  const std::string summary = format_summary(a);
-  const std::string warns = format_warnings();
+  const std::string summary = format_summary_from(snap, a);
+  const std::string warns = format_warnings_from(snap);
   {
     std::lock_guard<std::mutex> lk(mu_);
     last_emitted_ = LastPerf{snap, format_graph(snap.graph), format_pdl(snap), summary, warns};

@@ -217,12 +217,22 @@ def test_model_fastpath_contract_rules() -> None:
                     "  CUDA_CHECK(cudaMemcpyAsync(dst, host_vec.data(), 64, cudaMemcpyHostToDevice, s));",
                     "  CUDA_CHECK(cudaMemcpyAsync(dst, host_arr.data(), 16, cudaMemcpyHostToDevice, s));",
                     "  CUDA_CHECK(cudaMemcpyAsync(dst, host_auto.data(), 16, cudaMemcpyHostToDevice, s));",
-                    "  CUDA_CHECK(cudaMemcpyAsync(dst, &step, 4, cudaMemcpyHostToDevice, s));",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, &step, step < 2 ? 4 : 8, cudaMemcpyHostToDevice, s));",
                     "  CUDA_CHECK(cudaMemcpyAsync(dst, &p.range, 12, cudaMemcpyHostToDevice, s));",
                     "  const std::byte* pinned_stage = pin_->data();",
                     "  CUDA_CHECK(cudaMemcpyAsync(dst, pinned_stage, 64, cudaMemcpyHostToDevice, s));",
                     '  perf::state().note("pageable_h2d", "explicit fallback");',
                     "  CUDA_CHECK(cudaMemcpyAsync(dst, host_arr.data(), 16, cudaMemcpyHostToDevice, s));",
+                    "}",
+                    "void BadDit::run_denoise_loop(int steps) {",
+                    "  scratch_.resize(2048);",
+                    "  auto eval_step = [&]() {",
+                    "    scratch_.resize(4096);",
+                    "  };",
+                    "  for (int i = 0; i < steps; ++i) {",
+                    "    scratch_.resize(1024);",
+                    "    eval_step();",
+                    "  }",
                     "}",
                     "void BadDit::run_eager(int step) {",
                     "  graphs_enabled_ = false;",
@@ -233,18 +243,13 @@ def test_model_fastpath_contract_rules() -> None:
                     "  if (!allow_graph) {",
                     "    run_eager(0);",
                     "  }",
+                    "  capture_or_replay(0);",
                     "}",
                     "void BadDit::evaluate_noted(bool ok) {",
                     "  const bool allow_graph = ok;",
                     "  if (!allow_graph) {",
                     "    perf::state().record_graph_off(perf::k_off_user);",
                     "    run_eager(0);",
-                    "  }",
-                    "}",
-                    "void BadDit::evaluate_legacy_noted(bool ok) {",
-                    "  if (!ok) {",
-                    '    perf::state().cuda_graph.record_off("disabled");',
-                    "    graphs_enabled_ = false;",
                     "  }",
                     "}",
                 ]
@@ -271,8 +276,27 @@ def test_model_fastpath_contract_rules() -> None:
             "native/src/models/badfam/pipeline.cpp",
             "\n".join(
                 [
-                    "void BadPipeline::render(Arena& stage) {",
+                    "void BadPipeline::render(Arena& stage, cudaStream_t s) {",
                     "  stage.resize(4096);",
+                    "  std::vector<float> cold(8);",
+                    "  {",
+                    "    gpu::StreamSyncGuard sg(s);",
+                    "    CUDA_CHECK(cudaMemcpyAsync(dst, cold.data(), 32, cudaMemcpyHostToDevice, s));",
+                    "  }",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        # Fail-closed coverage: brand-new model file name is scanned automatically.
+        write_case(
+            root,
+            "native/src/models/newfam/stepper.cpp",
+            "\n".join(
+                [
+                    "void step_once(cudaStream_t s) {",
+                    "  std::array<float, 4> tmp{};",
+                    "  CUDA_CHECK(cudaMemcpyAsync(dst, tmp.data(), 16, cudaMemcpyHostToDevice, s));",
                     "}",
                 ]
             )
@@ -284,10 +308,12 @@ def test_model_fastpath_contract_rules() -> None:
         for f in findings:
             by_rule.setdefault(f.rule, []).append((f.file, f.line))
 
-        assert by_rule.get("hot-arena-resize") == [
+        assert sorted(by_rule.get("hot-arena-resize", [])) == [
             ("native/src/models/badfam/dit.cpp", 15),
             ("native/src/models/badfam/dit.cpp", 16),
             ("native/src/models/badfam/dit.cpp", 17),
+            ("native/src/models/badfam/dit.cpp", 35),
+            ("native/src/models/badfam/dit.cpp", 38),
         ], f"hot-arena-resize mismatch: {by_rule}"
         assert by_rule.get("hot-stack-h2d") == [
             ("native/src/models/badfam/dit.cpp", 22),
@@ -295,10 +321,11 @@ def test_model_fastpath_contract_rules() -> None:
             ("native/src/models/badfam/dit.cpp", 24),
             ("native/src/models/badfam/dit.cpp", 25),
             ("native/src/models/badfam/dit.cpp", 26),
+            ("native/src/models/newfam/stepper.cpp", 3),
         ], f"hot-stack-h2d mismatch: {by_rule}"
         assert by_rule.get("silent-graph-disable") == [
-            ("native/src/models/badfam/dit.cpp", 36),
-            ("native/src/models/badfam/dit.cpp", 38),
+            ("native/src/models/badfam/dit.cpp", 46),
+            ("native/src/models/badfam/dit.cpp", 48),
         ], f"silent-graph-disable mismatch: {by_rule}"
 
 

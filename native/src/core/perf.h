@@ -101,13 +101,9 @@ void set_strict_fastpath(bool on) noexcept;
 
 struct StrictFastpathScope {
   bool active = false;
-  bool prev = false;
-  explicit StrictFastpathScope(bool on, bool apply = true) noexcept : active(apply) {
-    if (active) { prev = strict_fastpath(); set_strict_fastpath(on); }
-  }
-  ~StrictFastpathScope() noexcept {
-    if (active) set_strict_fastpath(prev);
-  }
+  std::optional<bool> prev;
+  explicit StrictFastpathScope(bool on, bool apply = true) noexcept;
+  ~StrictFastpathScope() noexcept;
   StrictFastpathScope(const StrictFastpathScope&) = delete;
   StrictFastpathScope& operator=(const StrictFastpathScope&) = delete;
 };

@@ -273,9 +273,6 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       cli.dry_run = eq ? parse::toggle(key, *eq) : true;
     } else if (norm == "offline") {
       fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
-    } else if (norm == "no-strict-fastpath") {
-      if (eq) usage("--no-strict-fastpath does not take a value");
-      apply_spec_field(cli.spec, "strict-fastpath", "off", SpecPolicy::local_fs);
     } else if (norm == "cfg" || norm == "size" || norm == "seed" || norm == "width" || norm == "height" ||
                norm == "frames" || norm == "seconds" || norm == "crf" || norm == "pix-fmt" ||
                norm == "video-codec" || norm == "video-preset" || norm == "model") {

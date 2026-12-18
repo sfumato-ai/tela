@@ -588,7 +588,10 @@ class Ideogram4Pipeline final : public engine::Pipeline {
             const std::size_t lat_bytes = z_host.size() * sizeof(float);
             if (lat_bytes > lat_tmp.capacity()) lat_tmp.resize(lat_bytes);
             auto* z_chw = reinterpret_cast<float*>(lat_tmp.at(0));
-            gpu::copy_h2d_stage(z_chw, z_host.data(), lat_bytes, stream);
+            {
+              gpu::StreamSyncGuard sg(stream);
+              CUDA_CHECK(cudaMemcpyAsync(z_chw, z_host.data(), lat_bytes, cudaMemcpyHostToDevice, stream));
+            }
             kernels::ref_latent_norm_patchify(z_chw, shift_dev, scale_dev,
                                               ref_dst + static_cast<std::size_t>(token_cursor) * arch_.ref_in_channels,
                                               lat_h, lat_w, ae_ch, stream);
@@ -686,8 +689,15 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     float* mask_dev = has_mask ? sb.alloc<float>(z_elems) : nullptr;
 
     if (canvas.active) {
-      gpu::copy_h2d_stage(clean_dev, canvas_clean_host.data(), z_elems * sizeof(float), stream);
-      if (has_mask) gpu::copy_h2d_stage(mask_dev, canvas_mask_host.data(), z_elems * sizeof(float), stream);
+      {
+        gpu::StreamSyncGuard sg(stream);
+        CUDA_CHECK(cudaMemcpyAsync(clean_dev, canvas_clean_host.data(), z_elems * sizeof(float), cudaMemcpyHostToDevice,
+                                   stream));
+        if (has_mask) {
+          CUDA_CHECK(cudaMemcpyAsync(mask_dev, canvas_mask_host.data(), z_elems * sizeof(float), cudaMemcpyHostToDevice,
+                                     stream));
+        }
+      }
       const float t0 = step_ts[0];
       if (has_mask) {
         kernels::fill_normal_philox(noise_dev, z_elems, in.seed, stream);

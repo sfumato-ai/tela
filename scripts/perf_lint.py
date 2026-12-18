@@ -33,10 +33,8 @@ PIN_DIRS = (
 DIT_FILE_RE = re.compile(r"^native/src/models/[^/]+/dit")
 DIT_PREFIXES = ("native/src/models/common/", "native/src/nn/")
 LAYER_BOUNDARY_DIRS = ("native/src/kernels/", "native/src/nn/")
-MODEL_WEIGHTS_FILE_RE = re.compile(r"(?:^|_)weights\.cpp$")
-MODEL_HOT_EXEC_RE = re.compile(
-    r"^native/src/models/(?!common/)[^/]+/"
-    r"(?:pipeline/[^/]+\.cpp|(?:dit|sampler|pipeline|forward|(?:[a-z]+_)?vae|qwen|refiner|t5gemma|wav2vec|tae|dwd_head|latent_upscaler)[^/]*\.cpp)$"
+MODEL_NON_EXEC_FILE_RE = re.compile(
+    r"^(?:.*_)?(?:weights|options|config|prompt_format|tokens|window|lora_policy)\.cpp$"
 )
 MODEL_DIT_EXEC_RE = re.compile(r"^native/src/models/(?!common/)[^/]+/dit(?!.*_weights\.cpp$)[^/]*\.cpp$")
 SETUP_FN_PREFIX_RE = re.compile(
@@ -45,44 +43,34 @@ SETUP_FN_PREFIX_RE = re.compile(
 STAGE_ORCHESTRATOR_FN_RE = re.compile(
     r"^(?:render|upscale|run_pass|encode_taps|encode_text|decode|run_stage\d+)$"
 )
+LOOP_DRIVER_FN_RE = re.compile(r"(?:^|_)loop$")
 EAGER_OR_HELPER_GRAPH_FN_RE = re.compile(
     r"(?:^|::)(?:~|.*_eager\b|run_eager\b|clear_graphs\b|set_cuda_graph\b|capture_or_replay\b|check_graph_gate\b)"
 )
 MEMCPY_ASYNC_RE = re.compile(r"\bcudaMemcpyAsync\s*\(")
-COPY_H2D_STAGE_RE = re.compile(r"\bcopy_h2d_stage\s*\(")
 ARENA_DECL_RE = re.compile(r"\bArena\s*(?:[*&]\s*)?([A-Za-z_]\w*)\b")
-ARENA_RESIZE_CALL_RE = re.compile(
-    r"(?:(?:\b[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)*)\s*(?:\.|->)\s*(?:try_resize|resize))\s*\("
-)
-DEVICE_BUF_ALLOC_RE = re.compile(
-    r"\b(?:cuda::|gpu::|tela::)?DeviceBuf(?:fer)?\s*(?:([A-Za-z_]\w*)\s*)?([({])"
-)
+ARENA_RESIZE_CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(?:\.|->)\s*(try_resize|resize)\s*\(")
+DEVICE_BUF_ALLOC_RE = re.compile(r"\b(?:cuda::|gpu::|tela::)?DeviceBuf(?:fer)?\s*(?:[A-Za-z_]\w*\s*)?([({])")
 STACK_CONTAINER_DECL_RE = re.compile(
     r"(?:\bstd::(?:array|vector)\s*<[^;{}]+>\s+(?:const\s+)?([A-Za-z_]\w*)\b"
     r"|\b(?:const\s+)?auto\s+([A-Za-z_]\w*)\s*=([^;{}]*))"
 )
 STACK_SCALAR_OR_REF_DECL_RE = re.compile(
     r"(?:^|[;{}])\s*(?:const\s+)?(?:std::)?(?:int\d*_t|uint\d*_t|size_t|int|float|double|bool|char|long|short|auto|[A-Za-z_][\w:]*)"
-    r"(\s*[&*])?\s+(?:const\s+)?([A-Za-z_]\w*)\s*(?:=([^;{}]*)|[({;])"
+    r"(?:\s*([&*])\s*|\s+)(?:const\s+)?([A-Za-z_]\w*)\s*(?:=([^;{}]*)|[({;])"
 )
 PINNED_REF_HINT_RE = re.compile(
-    r"\b(?:pinned|pin_|in_pin|out_pin|host_pin|stage_|in_host|out_host|host_buf|uploader|mapped)\b",
+    r"\b(?:pinned\w*|pin_\w*|in_pin\w*|out_pin\w*|host_pin\w*|stage_\w*|host_buf\w*|uploader\w*|mapped\w*)\b",
     re.IGNORECASE,
 )
-SILENT_GRAPH_DISABLE_RE = re.compile(
+SILENT_GRAPH_RE = re.compile(
     r"(?:\b(?:graphs_enabled_|cuda_graph_enabled|allow_graph|use_graph|can_graph|want_graph|graph_ok)\s*=\s*"
     r"(?:false\b|[^;\n]*\?[^:;\n]*:\s*false\b)"
-    r"|\b(?:cuda_graph|graph_mode)\s*=\s*(?:plan::)?CudaGraph::off\b)"
+    r"|\b(?:cuda_graph|graph_mode)\s*=\s*(?:plan::)?CudaGraph::off\b"
+    r"|\bif\s*\(\s*!\s*(?:allow_graph|can_graph|want_graph|use_graph|use_cuda_graph|graphs_enabled_|cuda_graph_enabled)\s*\))"
 )
-GRAPH_OFF_BRANCH_RE = re.compile(
-    r"\bif\s*\(\s*!\s*(?:allow_graph|can_graph|want_graph|use_graph|use_cuda_graph|graphs_enabled_|cuda_graph_enabled)\s*\)"
-)
-GRAPH_TELEMETRY_TOKENS = (
-    "record_graph_off",
-    "cuda_graph.record_off",
-    "perf::state().note",
-    "capture_or_replay",
-)
+GRAPH_TELEMETRY_TOKENS = ("record_graph_off", "perf::state().note")
+LOOP_KW_RE = re.compile(r"\b(?:for|while)\s*\(")
 
 PERF_SHADOW_FIELDS = (
     "cuda_graph",
@@ -236,8 +224,10 @@ def _strip_ctor_init_list(cand: str) -> str:
     return cand
 
 
-def _split_call_args(s: str, open_paren_pos: int) -> tuple[list[str], int]:
-    """Return (args, end_pos_after_close_paren) for a call starting at '('."""
+def _split_call_args(
+    s: str, open_paren_pos: int, *, allow_angle_first_arg: bool = False
+) -> tuple[list[str], int, bool]:
+    """Return (args, close_paren_pos, closed) for a call starting at '('."""
     n = len(s)
     i = open_paren_pos + 1
     paren = 1
@@ -252,7 +242,7 @@ def _split_call_args(s: str, open_paren_pos: int) -> tuple[list[str], int]:
             paren -= 1
             if paren == 0:
                 args.append(s[start:i].strip())
-                return args, i + 1
+                return args, i, True
         elif ch == "{":
             brace += 1
         elif ch == "}" and brace > 0:
@@ -261,15 +251,19 @@ def _split_call_args(s: str, open_paren_pos: int) -> tuple[list[str], int]:
             bracket += 1
         elif ch == "]" and bracket > 0:
             bracket -= 1
-        elif ch == "<" and paren == 1 and brace == 0 and bracket == 0:
-            angle += 1
-        elif ch == ">" and angle > 0 and paren == 1 and brace == 0 and bracket == 0:
-            angle -= 1
-        elif ch == "," and paren == 1 and brace == 0 and bracket == 0 and angle == 0:
+        elif allow_angle_first_arg and paren == 1 and brace == 0 and bracket == 0 and not args:
+            if ch == "<":
+                angle += 1
+            elif ch == ">" and angle > 0:
+                angle -= 1
+            elif ch == "," and angle == 0:
+                args.append(s[start:i].strip())
+                start = i + 1
+        elif ch == "," and paren == 1 and brace == 0 and bracket == 0:
             args.append(s[start:i].strip())
             start = i + 1
         i += 1
-    return args, i
+    return args, i, False
 
 
 def index_host_functions(masked: str) -> list[HostFunc]:
@@ -374,6 +368,56 @@ def _enclosing_host_func(funcs: list[HostFunc], pos: int) -> HostFunc | None:
     return None
 
 
+def _index_fn_locals(fn: HostFunc, masked: str) -> tuple[dict[str, int], dict[str, tuple[int, bool]]]:
+    """Pre-index local container and scalar/ref declarations in fn once."""
+    body = masked[fn.body_start : fn.body_end]
+    containers: dict[str, int] = {}
+    for cm in STACK_CONTAINER_DECL_RE.finditer(body):
+        pos = fn.body_start + cm.start()
+        if cm.group(1):
+            containers.setdefault(cm.group(1), pos)
+        elif cm.group(2):
+            rhs = (cm.group(3) or "").strip()
+            if not PINNED_REF_HINT_RE.search(rhs) and "try_pin" not in rhs:
+                containers.setdefault(cm.group(2), pos)
+
+    # Map var -> (first_decl_pos, is_pinned_ref)
+    locals_map: dict[str, tuple[int, bool]] = {}
+    for dm in STACK_SCALAR_OR_REF_DECL_RE.finditer(body):
+        var = dm.group(2)
+        ptr_or_ref = (dm.group(1) or "").strip()
+        init_expr = (dm.group(3) or "").strip()
+        is_pinned = ptr_or_ref == "*" or (ptr_or_ref == "&" and bool(PINNED_REF_HINT_RE.search(init_expr)))
+        pos = fn.body_start + dm.start()
+        prev = locals_map.get(var)
+        locals_map[var] = (min(prev[0], pos), prev[1] or is_pinned) if prev else (pos, is_pinned)
+    return containers, locals_map
+
+
+def _is_in_loop_or_lambda(masked: str, fn: HostFunc, pos: int) -> bool:
+    """Return True if pos lies inside a for/while loop or lambda body within fn."""
+    for _, l_start, l_end, _ in _parse_lambdas(masked[fn.body_start : fn.body_end]):
+        if fn.body_start + l_start <= pos < fn.body_start + l_end:
+            return True
+    body = masked[fn.body_start : fn.body_end]
+    rel_pos = pos - fn.body_start
+    for lm in LOOP_KW_RE.finditer(body):
+        if lm.start() >= rel_pos:
+            break
+        cond_end = _skip_balanced(body, lm.end() - 1, "(", ")")
+        j = cond_end
+        while j < len(body) and body[j].isspace():
+            j += 1
+        if j < len(body) and body[j] == "{":
+            if j <= rel_pos < _skip_balanced(body, j, "{", "}"):
+                return True
+        else:
+            semi = body.find(";", j)
+            if semi != -1 and j <= rel_pos <= semi:
+                return True
+    return False
+
+
 def find_model_fastpath_hazards(
     rel: str,
     masked: str,
@@ -381,153 +425,130 @@ def find_model_fastpath_hazards(
     family_arena_names: frozenset[str] = frozenset(),
 ) -> list[Finding]:
     """Check model fast-path contracts: hot-stack-h2d, hot-arena-resize, silent-graph-disable."""
-    if not rel.startswith("native/src/models/") or not rel.endswith(".cpp"):
+    if not rel.startswith("native/src/models/") or rel.startswith("native/src/models/common/") or not rel.endswith(".cpp"):
         return []
     fname = Path(rel).name
-    if MODEL_WEIGHTS_FILE_RE.search(fname):
+    if MODEL_NON_EXEC_FILE_RE.match(fname):
         return []
 
-    is_hot_exec = bool(MODEL_HOT_EXEC_RE.match(rel))
     is_dit_exec = bool(MODEL_DIT_EXEC_RE.match(rel))
-    if not is_hot_exec and not is_dit_exec:
-        return []
-
     findings: list[Finding] = []
     host_funcs = index_host_functions(masked)
+    fn_locals_cache: dict[int, tuple[dict[str, int], dict[str, tuple[int, bool]]]] = {}
 
-    if is_hot_exec:
-        # 1. hot-stack-h2d: cudaMemcpyAsync H2D from stack scalar, const T& param, std::array, or std::vector
-        for m in MEMCPY_ASYNC_RE.finditer(masked):
-            open_pos = m.end() - 1
-            args, _ = _split_call_args(masked, open_pos)
-            if len(args) < 4 or "cudaMemcpyHostToDevice" not in args[3]:
-                continue
-            ln = masked.count("\n", 0, m.start()) + 1
-            if is_allowed(raw_lines, ln - 1):
-                continue
-            fn = _enclosing_host_func(host_funcs, m.start())
-            if _is_setup_function(fn):
-                continue
-            fn_lo = (fn.start_line - 1) if fn else 0
-            fn_hi = fn.end_line if fn else len(raw_lines)
-            note_lo = max(fn_lo, ln - 1 - 10)
-            note_hi = min(fn_hi, ln - 1 + 3)
-            if any("pageable_h2d" in raw_lines[j] for j in range(note_lo, note_hi)):
-                continue
+    def get_fn_locals(fn: HostFunc) -> tuple[dict[str, int], dict[str, tuple[int, bool]]]:
+        cached = fn_locals_cache.get(fn.body_start)
+        if cached is None:
+            cached = _index_fn_locals(fn, masked)
+            fn_locals_cache[fn.body_start] = cached
+        return cached
 
-            src = args[1].strip()
-            body_prefix = masked[fn.body_start : m.start()] if fn else masked[: m.start()]
-            params_str = fn.params if fn else ""
+    # 1. hot-stack-h2d: cudaMemcpyAsync H2D from stack scalar, const T& param, std::array, or std::vector
+    for m in MEMCPY_ASYNC_RE.finditer(masked):
+        args, _, closed = _split_call_args(masked, m.end() - 1)
+        if not closed or len(args) < 4 or "cudaMemcpyHostToDevice" not in args[3]:
+            continue
+        ln = masked.count("\n", 0, m.start()) + 1
+        if is_allowed(raw_lines, ln - 1):
+            continue
+        fn = _enclosing_host_func(host_funcs, m.start())
+        if _is_setup_function(fn):
+            continue
+        fn_lo = (fn.start_line - 1) if fn else 0
+        fn_hi = fn.end_line if fn else len(raw_lines)
+        if any("pageable_h2d" in raw_lines[j] for j in range(max(fn_lo, ln - 11), min(fn_hi, ln + 2))):
+            continue
+        if (
+            fn is not None
+            and STAGE_ORCHESTRATOR_FN_RE.match(fn.short_name)
+            and any("StreamSyncGuard" in raw_lines[j] for j in range(max(fn_lo, ln - 10), ln))
+        ):
+            continue
 
-            # Case A: local std::array / std::vector / value-auto .data()
-            dm = re.match(r"^([A-Za-z_]\w*)\s*\.\s*data\s*\(\s*\)", src)
-            if dm:
-                var = dm.group(1)
-                if not PINNED_REF_HINT_RE.search(var):
-                    stack_containers: set[str] = set()
-                    for cm in STACK_CONTAINER_DECL_RE.finditer(body_prefix):
-                        if cm.group(1):
-                            stack_containers.add(cm.group(1))
-                        elif cm.group(2):
-                            init_rhs = (cm.group(3) or "").strip()
-                            if not PINNED_REF_HINT_RE.search(init_rhs) and "try_pin" not in init_rhs:
-                                stack_containers.add(cm.group(2))
-                    if var in stack_containers:
-                        findings.append(
-                            Finding(
-                                rel,
-                                ln,
-                                "hot-stack-h2d",
-                                f"cudaMemcpyAsync H2D reads stack container '{var}.data()' in {fn.short_name if fn else fname}(); "
-                                "stage through persistent Pinned/PinnedUploader buffer",
-                            )
-                        )
-                        continue
-
-            # Case B: &local or &local.field (excluding pointers/pinned staging references)
-            am = re.match(r"^&\s*([A-Za-z_]\w*)((?:\.[A-Za-z_]\w*|\[[^\]]*\])*)$", src)
-            if am:
-                var = am.group(1)
-                if PINNED_REF_HINT_RE.search(src) or var in ("state_", "scratch_", "weights_", "s_"):
-                    continue
-                is_pinned_ref = False
-                is_local_or_host_ref = False
-                for dm2 in STACK_SCALAR_OR_REF_DECL_RE.finditer(body_prefix):
-                    if dm2.group(2) != var:
-                        continue
-                    ptr_or_ref = (dm2.group(1) or "").strip()
-                    init_expr = (dm2.group(3) or "").strip()
-                    if ptr_or_ref == "*":
-                        is_pinned_ref = True
-                    elif ptr_or_ref == "&":
-                        if PINNED_REF_HINT_RE.search(init_expr):
-                            is_pinned_ref = True
-                        else:
-                            is_local_or_host_ref = True
-                    else:
-                        is_local_or_host_ref = True
-                if not is_local_or_host_ref and not is_pinned_ref:
-                    pm = re.search(rf"(?:^|,)\s*([^,]*?)\b{re.escape(var)}\b\s*(?:=|,|$)", params_str)
-                    if pm:
-                        ptype = pm.group(1)
-                        if "*" not in ptype and (
-                            "&" not in ptype or ("const" in ptype and not PINNED_REF_HINT_RE.search(ptype))
-                        ):
-                            is_local_or_host_ref = True
-                if is_local_or_host_ref and not is_pinned_ref:
-                    findings.append(
-                        Finding(
-                            rel,
-                            ln,
-                            "hot-stack-h2d",
-                            f"cudaMemcpyAsync H2D takes address of stack/pageable '{src}' in {fn.short_name if fn else fname}(); "
-                            "stage through persistent Pinned/PinnedUploader buffer",
-                        )
+        src = args[1].strip()
+        containers, locals_map = get_fn_locals(fn) if fn else ({}, {})
+        dm = re.match(r"^([A-Za-z_]\w*)\s*\.\s*data\s*\(\s*\)", src)
+        if dm:
+            var = dm.group(1)
+            if not PINNED_REF_HINT_RE.search(var) and var in containers and containers[var] < m.start():
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "hot-stack-h2d",
+                        f"cudaMemcpyAsync H2D reads stack container '{var}.data()' in {fn.short_name if fn else fname}(); "
+                        "stage through persistent Pinned/PinnedUploader buffer",
                     )
+                )
+                continue
 
-        # 2. hot-arena-resize: Arena::resize()/try_resize() or DeviceBuf sized GPU alloc in hot functions
-        file_arenas = set(family_arena_names)
-        file_arenas.update(m.group(1) for m in ARENA_DECL_RE.finditer(masked))
-        for m in ARENA_RESIZE_CALL_RE.finditer(masked):
-            call_text = m.group(0)
-            is_try = "try_resize" in call_text
-            recv_match = re.search(r"([A-Za-z_]\w*)\s*(?:\.|->)\s*(?:try_resize|resize)\s*\($", call_text)
-            recv = recv_match.group(1) if recv_match else ""
-            if not is_try and recv not in file_arenas and "arena" not in recv.lower():
+        am = re.match(r"^&\s*([A-Za-z_]\w*)((?:\.[A-Za-z_]\w*|\[[^\]]*\])*)$", src)
+        if am:
+            var = am.group(1)
+            if PINNED_REF_HINT_RE.search(src) or var in ("state_", "scratch_", "weights_", "s_"):
                 continue
-            ln = masked.count("\n", 0, m.start()) + 1
-            if is_allowed(raw_lines, ln - 1):
-                continue
-            fn = _enclosing_host_func(host_funcs, m.start())
-            if fn is None or _is_setup_function(fn) or STAGE_ORCHESTRATOR_FN_RE.match(fn.short_name):
-                continue
+            loc = locals_map.get(var)
+            is_bad = bool(loc and loc[0] < m.start() and not loc[1])
+            if not loc and fn is not None:
+                pm = re.search(rf"(?:^|,)\s*([^,]*?)\b{re.escape(var)}\b\s*(?:=|,|$)", fn.params)
+                if pm and "*" not in pm.group(1):
+                    ptype = pm.group(1)
+                    if "&" not in ptype or ("const" in ptype and not PINNED_REF_HINT_RE.search(ptype)):
+                        is_bad = True
+            if is_bad:
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "hot-stack-h2d",
+                        f"cudaMemcpyAsync H2D takes address of stack/pageable '{src}' in {fn.short_name if fn else fname}(); "
+                        "stage through persistent Pinned/PinnedUploader buffer",
+                    )
+                )
+
+    # 2. hot-arena-resize: Arena::resize()/try_resize() or DeviceBuf sized GPU alloc in hot functions
+    file_arenas = set(family_arena_names)
+    file_arenas.update(m.group(1) for m in ARENA_DECL_RE.finditer(masked))
+
+    def is_hot_alloc_site(pos: int, ln: int) -> HostFunc | None:
+        if is_allowed(raw_lines, ln - 1):
+            return None
+        fn = _enclosing_host_func(host_funcs, pos)
+        if fn is None or _is_setup_function(fn) or STAGE_ORCHESTRATOR_FN_RE.match(fn.short_name):
+            return None
+        if LOOP_DRIVER_FN_RE.search(fn.short_name) and not _is_in_loop_or_lambda(masked, fn, pos):
+            return None
+        return fn
+
+    for m in ARENA_RESIZE_CALL_RE.finditer(masked):
+        recv, method = m.group(1), m.group(2)
+        if method != "try_resize" and recv not in file_arenas and "arena" not in recv.lower():
+            continue
+        ln = masked.count("\n", 0, m.start()) + 1
+        fn = is_hot_alloc_site(m.start(), ln)
+        if fn is not None:
             findings.append(
                 Finding(
                     rel,
                     ln,
                     "hot-arena-resize",
-                    f"Arena::{'try_resize' if is_try else 'resize'}() on '{recv}' inside hot {fn.short_name}() "
+                    f"Arena::{method}() on '{recv}' inside hot {fn.short_name}() "
                     "triggers synchronous cudaMalloc/cudaFree; pre-size in prepare()/plan() or nn::Ctx",
                 )
             )
 
-        for m in DEVICE_BUF_ALLOC_RE.finditer(masked):
-            open_pos = m.end() - 1
-            open_ch = m.group(2)
-            close_ch = ")" if open_ch == "(" else "}"
-            close_pos = _skip_balanced(masked, open_pos, open_ch, close_ch)
-            inner = masked[open_pos + 1 : max(open_pos + 1, close_pos - 1)].strip()
-            if not inner:
-                continue
-            before = masked[max(0, m.start() - 32) : m.start()].rstrip()
-            if before.endswith(("std::vector<", "optional<", "unique_ptr<", "shared_ptr<")):
-                continue
-            ln = masked.count("\n", 0, m.start()) + 1
-            if is_allowed(raw_lines, ln - 1):
-                continue
-            fn = _enclosing_host_func(host_funcs, m.start())
-            if fn is None or _is_setup_function(fn) or STAGE_ORCHESTRATOR_FN_RE.match(fn.short_name):
-                continue
+    for m in DEVICE_BUF_ALLOC_RE.finditer(masked):
+        open_pos = m.end() - 1
+        close_pos = _skip_balanced(masked, open_pos, m.group(1), ")" if m.group(1) == "(" else "}")
+        if not masked[open_pos + 1 : max(open_pos + 1, close_pos - 1)].strip():
+            continue
+        if masked[max(0, m.start() - 32) : m.start()].rstrip().endswith(
+            ("std::vector<", "optional<", "unique_ptr<", "shared_ptr<")
+        ):
+            continue
+        ln = masked.count("\n", 0, m.start()) + 1
+        fn = is_hot_alloc_site(m.start(), ln)
+        if fn is not None:
             findings.append(
                 Finding(
                     rel,
@@ -538,65 +559,29 @@ def find_model_fastpath_hazards(
                 )
             )
 
-    # 3. silent-graph-disable and hot copy_h2d_stage inside dit*.cpp
+    # 3. silent-graph-disable inside dit*.cpp
     if is_dit_exec:
-        for m in COPY_H2D_STAGE_RE.finditer(masked):
-            ln = masked.count("\n", 0, m.start()) + 1
-            if is_allowed(raw_lines, ln - 1):
-                continue
-            fn = _enclosing_host_func(host_funcs, m.start())
-            if _is_setup_function(fn):
-                continue
-            findings.append(
-                Finding(
-                    rel,
-                    ln,
-                    "hot-stack-h2d",
-                    f"gpu::copy_h2d_stage() inside hot DiT {fn.short_name if fn else fname}() stalls stream with pageable H2D; "
-                    "use model::PinnedStepStage",
-                )
-            )
         mk_lines = masked.split("\n")
-        line_offsets: list[int] = []
         off = 0
-        for line_s in mk_lines:
-            line_offsets.append(off)
-            off += len(line_s) + 1
-
-        def has_graph_telemetry(idx_line: int, fn: HostFunc | None) -> bool:
-            lo = max((fn.start_line - 1) if fn else 0, idx_line - 10)
-            hi = min(fn.end_line if fn else len(raw_lines), idx_line + 12)
-            return any(any(tok in raw_lines[j] for tok in GRAPH_TELEMETRY_TOKENS) for j in range(lo, hi))
-
         for idx, code in enumerate(mk_lines):
-            if not code.strip():
+            line_off = off
+            off += len(code) + 1
+            if not code.strip() or not SILENT_GRAPH_RE.search(code) or is_allowed(raw_lines, idx):
                 continue
-            ln = idx + 1
-            if is_allowed(raw_lines, idx):
-                continue
-            fn = _enclosing_host_func(host_funcs, line_offsets[idx])
+            fn = _enclosing_host_func(host_funcs, line_off)
             if fn is not None and (_is_setup_function(fn) or EAGER_OR_HELPER_GRAPH_FN_RE.search(fn.qual_name)):
                 continue
-            if SILENT_GRAPH_DISABLE_RE.search(code):
-                if not has_graph_telemetry(idx, fn):
-                    findings.append(
-                        Finding(
-                            rel,
-                            ln,
-                            "silent-graph-disable",
-                            "silent CUDA graph disable in DiT without nearby perf::state().record_graph_off(...) telemetry",
-                        )
+            lo = max((fn.start_line - 1) if fn else 0, idx - 10)
+            hi = min(fn.end_line if fn else len(raw_lines), idx + 12)
+            if not any(any(tok in raw_lines[j] for tok in GRAPH_TELEMETRY_TOKENS) for j in range(lo, hi)):
+                findings.append(
+                    Finding(
+                        rel,
+                        idx + 1,
+                        "silent-graph-disable",
+                        "silent CUDA graph disable/bypass in DiT without nearby perf::state().record_graph_off(...) telemetry",
                     )
-            elif GRAPH_OFF_BRANCH_RE.search(code):
-                if not has_graph_telemetry(idx, fn):
-                    findings.append(
-                        Finding(
-                            rel,
-                            ln,
-                            "silent-graph-disable",
-                            "CUDA graph bypass branch in DiT without nearby perf::state().record_graph_off(...) telemetry",
-                        )
-                    )
+                )
 
     return findings
 
@@ -706,51 +691,12 @@ def index_cuda_functions(comment_free: str, masked: str) -> list[CudaFunc]:
 def parse_pdl_launch_calls(masked: str) -> list[tuple[int, int, list[str]]]:
     """Return (start_line, end_line, args) for each pdl_launch(...) call."""
     calls: list[tuple[int, int, list[str]]] = []
-    n = len(masked)
     for m in PDL_LAUNCH_RE.finditer(masked):
-        prefix = masked[max(0, m.start() - 32) : m.start()].rstrip()
-        if prefix.endswith(("cudaError_t", "void", "auto")):
+        if masked[max(0, m.start() - 32) : m.start()].rstrip().endswith(("cudaError_t", "void", "auto")):
             continue
-        i = m.end()
-        paren = 1
-        brace = 0
-        bracket = 0
-        angle = 0
-        start = i
-        args: list[str] = []
-        while i < n and paren > 0:
-            ch = masked[i]
-            if ch == "(":
-                paren += 1
-            elif ch == ")":
-                paren -= 1
-                if paren == 0:
-                    args.append(masked[start:i].strip())
-                    break
-            elif ch == "{":
-                brace += 1
-            elif ch == "}" and brace > 0:
-                brace -= 1
-            elif ch == "[":
-                bracket += 1
-            elif ch == "]" and bracket > 0:
-                bracket -= 1
-            elif paren == 1 and brace == 0 and bracket == 0 and len(args) == 0:
-                if ch == "<":
-                    angle += 1
-                elif ch == ">" and angle > 0:
-                    angle -= 1
-                elif ch == "," and angle == 0:
-                    args.append(masked[start:i].strip())
-                    start = i + 1
-            elif ch == "," and paren == 1 and brace == 0 and bracket == 0:
-                args.append(masked[start:i].strip())
-                start = i + 1
-            i += 1
-        if paren == 0 and len(args) >= 6:
-            start_line = masked.count("\n", 0, m.start()) + 1
-            end_line = masked.count("\n", 0, i) + 1
-            calls.append((start_line, end_line, args))
+        args, close_pos, closed = _split_call_args(masked, m.end() - 1, allow_angle_first_arg=True)
+        if closed and len(args) >= 6:
+            calls.append((masked.count("\n", 0, m.start()) + 1, masked.count("\n", 0, close_pos) + 1, args))
     return calls
 
 
@@ -932,23 +878,8 @@ def resolve_pdl_waits(
 
 def has_zero_headroom_pin(code: str) -> bool:
     for m in PIN_CALL_START_RE.finditer(code):
-        i = m.end()
-        depth = 1
-        args: list[str] = []
-        start = i
-        while i < len(code) and depth > 0:
-            ch = code[i]
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    args.append(code[start:i].strip())
-            elif ch == "," and depth == 1:
-                args.append(code[start:i].strip())
-                start = i + 1
-            i += 1
-        if depth != 0:
+        args, _, closed = _split_call_args(code, m.end() - 1)
+        if not closed:
             continue
         if len(args) == 1 and args[0]:
             return True
@@ -991,35 +922,8 @@ def is_telemetry_reason(lines: list[str], idx: int) -> bool:
 
 
 def _first_call_arg(masked: str, open_paren_pos: int) -> str:
-    n = len(masked)
-    i = open_paren_pos + 1
-    paren = 1
-    brace = bracket = angle = 0
-    start = i
-    while i < n and paren > 0:
-        ch = masked[i]
-        if ch == "(":
-            paren += 1
-        elif ch == ")":
-            paren -= 1
-            if paren == 0:
-                return masked[start:i].strip()
-        elif ch == "{":
-            brace += 1
-        elif ch == "}" and brace > 0:
-            brace -= 1
-        elif ch == "[":
-            bracket += 1
-        elif ch == "]" and bracket > 0:
-            bracket -= 1
-        elif ch == "<" and paren == 1 and brace == 0 and bracket == 0:
-            angle += 1
-        elif ch == ">" and angle > 0 and paren == 1 and brace == 0 and bracket == 0:
-            angle -= 1
-        elif ch == "," and paren == 1 and brace == 0 and bracket == 0 and angle == 0:
-            return masked[start:i].strip()
-        i += 1
-    return ""
+    args, _, closed = _split_call_args(masked, open_paren_pos)
+    return args[0] if (closed and args) else ""
 
 
 def _is_cuda_call_checked(masked: str, call_start: int, open_paren_pos: int) -> bool:
