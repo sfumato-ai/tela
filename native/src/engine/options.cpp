@@ -126,7 +126,8 @@ void apply_quant(Options& opts, std::string_view value) {
 
   if (part == "dit") {
     const auto [fmt, path] = named("quant", value, k_dit, type);
-    opts.overrides.weights = fmt, opts.overrides.linear = path;
+    opts.overrides.weights = fmt;
+    opts.overrides.linear = path;
   } else if (part == "attn") {
     opts.overrides.dense = opts.overrides.sparse = named("quant", value, k_attn, type);
   } else if (part == "attn-dense") {

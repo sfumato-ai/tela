@@ -19,15 +19,20 @@ enum class Format : std::uint8_t {
   bf16,
   int4,
   nvfp4,
+  int8_cb4,
 };
+
+enum class AsymMode : std::uint8_t { int8, chunk, fused };
+
 inline constexpr std::pair<std::string_view, Format> format_names[] = {
-    {"int8", Format::int8}, {"bf16", Format::bf16}, {"int4", Format::int4}, {"nvfp4", Format::nvfp4}};
+    {"int8", Format::int8}, {"bf16", Format::bf16}, {"int4", Format::int4}, {"nvfp4", Format::nvfp4},
+    {"int8_cb4", Format::int8_cb4}};
 
 enum class Path : std::uint8_t { base, w4a8 };
 inline constexpr std::pair<std::string_view, Path> path_names[] = {{"base", Path::base}, {"w4a8", Path::w4a8}};
 
 inline constexpr bool is_quantized(Format format) {
-  return format == Format::int8 || format == Format::int4 || format == Format::nvfp4;
+  return format == Format::int8 || format == Format::int4 || format == Format::nvfp4 || format == Format::int8_cb4;
 }
 
 struct Weight {
@@ -45,6 +50,8 @@ struct Weight {
   const std::uint8_t* block_scale = nullptr;
   int hadamard = 0;
   int scale_stride = 0;
+  const std::int8_t* codebook_lut = nullptr;
+  AsymMode asym = AsymMode::int8;
 };
 
 enum class Input : std::uint8_t {
@@ -108,11 +115,14 @@ Coded quantize(Format format, Path path, Input input, const __nv_bfloat16* x, in
 Coded quantize_norm(Format format, Path path, const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, void* memory,
                     cudaStream_t stream, const Weight* w = nullptr, __nv_bfloat16* smooth_out = nullptr);
 
-void multiply(Format format, Path path, const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+void multiply(Format format, Path path, const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream,
+              void* scratch = nullptr, std::size_t scratch_bytes = 0);
 
-void multiply_gate(Format format, Path path, const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
+void multiply_gate(Format format, Path path, const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream,
+                   void* scratch = nullptr, std::size_t scratch_bytes = 0);
 
-void multiply_swiglu(Format format, Path path, const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+void multiply_swiglu(Format format, Path path, const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream,
+                     void* scratch = nullptr, std::size_t scratch_bytes = 0);
 
 enum class SwiGLUQuantGate : std::uint8_t { ready, old_arch, small_smem, unsupported_format, unknown };
 SwiGLUQuantGate swiglu_quant_gate(Format format, Path path, int group_size = 0);
