@@ -621,6 +621,22 @@ tela render \
   --prompt "Steady rain on cobblestones, distant traffic hum, soft leather footsteps." \
   -o dubbed.mp4
 
+# 13e. Two-Pass Latent Handoff (--decode=off writes AV latents; --canvas reads them back, zero VAE round-trip)
+# Pass 1 stops before the Video/Audio VAE decode and writes a tela_av_latent_v1 .safetensors
+# (a .safetensors -o implies --decode=off; an .mp4 still needs the flag spelled out).
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on \
+  --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
+  --ref face.png:0.5mp --size 960x544 --frames 209 --audio generate --steps 8 --seed 42 \
+  --prompt @swap_prompt.txt -o pass1.safetensors
+# Pass 2 refines the same latents with a different sampler / step count / LoRA and decodes once.
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on --lora none \
+  --canvas pass1.safetensors --denoise 0.35 --sampler euler --steps 4 --seed 43 \
+  --audio generate -o pass2.mp4
+
 # 14. Alternative Flow-Matching Samplers (res_2s, er_sde, dpmpp_2m, dpmpp_2m_sde, dpmpp_3m_sde, euler_ancestral, res_multistep)
 tela render \
   --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
@@ -705,7 +721,7 @@ tela render --checkpoint ideogram_4.6_int8_convrot.safetensors --lora adapter.sa
 
 ### Localized Inpainting & FaceFix (`--canvas`, `--mask`, `--denoise`, `--diff-diffusion`, `--facefix`)
 
-Pass `--canvas <image|video>` to edit an existing still or video in latent space while locking untouched tokens at clean anchor `0.999`. Pass `--audio <canvas.mp4>` on video edits to preserve the original audio track cleanly.
+Pass `--canvas <image|video|latents.safetensors>` to edit an existing still or video in latent space while locking untouched tokens at clean anchor `0.999`; a `.safetensors` canvas is taken as already-encoded AV latents (see the latent-handoff recipe below). Pass `--audio <canvas.mp4>` on video edits to preserve the original audio track cleanly.
 
 - **`--mask` format contract:** Standard black-and-white or grayscale PNG or MP4. `tela` computes RGB luminance (`0.299 R + 0.587 G + 0.114 B`, scaled `0..1`) and ignores the PNG alpha channel:
   - **White (`255` / `1.0`)** regenerates / edits that region.
@@ -714,6 +730,7 @@ Pass `--canvas <image|video>` to edit an existing still or video in latent space
   - **Inline modifiers:** `--mask <path>[:invert|:grow=<px>|:feather=<px>]` flips black and white (`:invert` / `:inv`), dilates the white mask by `<px>` pixels (`:grow=<px>`), and blurs edges by `<px>` pixels (`:feather=<px>`).
 - **`--denoise <0..1>`:** Denoising strength (default `1.0`). Lower values (`0.55–0.75`) keep more underlying structure from the canvas.
 - **`--facefix`:** Computes the union bounding box of active mask pixels across all frames, crops with context padding, upscales and renders only that crop at high detail (`--size` or at least `0.26 MP`, `3–7×` faster DiT than full-frame), and feathers it back seamlessly onto `--canvas`.
+- **Latent canvas (`--canvas <latents>.safetensors`):** A `.safetensors` canvas is read as *latents*, not pixels: the Video VAE encode is skipped entirely and the file's own geometry and frame count define the render. Pass 1 writes that file with `--decode=off -o pass1.safetensors` (metadata `format: tela_av_latent_v1`, tensor `video [24,T,H,W]` F32, plus `audio [32,2,A]` when the model generates audio). Pass 2 hands it back with `--canvas pass1.safetensors --denoise <d>` and may swap `--checkpoint`, `--lora`, `--sampler`, `--steps` and the prompt, so a cheap low-step pass can be refined by a different stack with no pixel round-trip. Constraints: same model family (the latent layout is family-specific), no `--mask` / `--facefix` (a latent canvas cannot carry a pixel mask), no `--megapixels` (the size comes from the latent), and any explicit `--size` / `--frames` must match the latent exactly.
 
 ### Structure Control (`--controlnet`, `--control`)
 
@@ -1006,6 +1023,7 @@ curl -s http://127.0.0.1:8765/v1/models -H "x-api-key: s3cret"
 | `--frames 1` (or `.png`/`.jpg`/`.webp`) + `--ref <video>`, `--first-frame`/`--last-frame`, or `--pins` | Guide videos and frame pins require a multi-frame video timeline | Use `--frames >= 5` and a `.mp4` output |
 | `--audio forced` + silent input (0 guides or silent guide outside `--remake`) or `>= 2` standalone audio refs | Forced audio copies one clean target soundtrack verbatim; there is no single track to hold | Use `--audio generate` or `--audio none` (or pass one audio track) |
 | `--facefix` + `--remake`, `--first-frame`/`--last-frame`, or `--pins` (or without `--canvas` + `--mask`) | FaceFix crops spatially around `--mask` on `--canvas`; full-frame remake guides and keyframes/pins conflict with cropped re-rendering | Pass `--canvas` and `--mask` without `--remake`, keyframes, or `--pins` (and `--mask` / `--denoise < 1.0` also require `--canvas`) |
+| `.safetensors` `--canvas` (AV latents) + `--mask`, `--facefix`, or `--megapixels` | The latent canvas is already encoded: there is no pixel frame to mask, and its geometry/frame count are authoritative | Use a pixel `--canvas` for masked edits, and omit `--megapixels` / `--size` / `--frames` (or match the latent exactly) |
 | `--remake` + `> 1` guide video, `0` guides, `0` ref images/RefMods, or `--frames 1` | Viggle Remake expects `[1 guide, >= 1 sheet/RefMod]`, video output (`>= 5` frames), and an explicit `--checkpoint` | Pass one guide video and at least one `--ref` image or `--refmod` |
 | `--dwd-adapter` + `--cfg > 1.0` | `pi-H3` DWD decodes distilled `cfg=1.0` final-step hidden states directly to pixels | Use `--cfg 1.0` with `--dwd-adapter`, or omit `--dwd-adapter` for CFG renders |
 | Windowed render + `--dwd-adapter` | `pi-H3` DWD decodes single-pass latent grids directly to pixels without overlap blending | Render single-pass (omit `--window-frames`) or pass the adapter via `--lora` for Video VAE decode |
