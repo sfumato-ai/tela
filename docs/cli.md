@@ -519,15 +519,17 @@ tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:6+2:size=1920x1088 \
   --prompt @prompt.txt -o out_1920x1088.mp4
 
-# Modifiers (`--latent-upscaler <name|path|off>[:<modifier>...]`, all optional):
+# Modifiers (`--latent-upscaler <name|path|none>[:<modifier>...]`, all optional):
 #   :<S1>+<S2>      split mode: S1 steps at --size, latent lift, S2 steps at the lifted size.
 #                   --steps must equal S1+S2 (or match the --knots count).
 #   :size=<WxH>     lifted latent size, both multiples of 32 (default: scale from :x<scale>, else upscale-only)
 #   :x<scale>       scale factor instead of an absolute WxH target
 #   :split=<sigma>  override the split sigma (needs :<S1>+<S2>; must be below the stage-1 final sigma)
 #   :denoise=<d>    refine mode denoise strength, or start sigma in (0, 1] for TaoMate-RefVSR (default 0.5)
+#   none:denoise=<d> same-size refine: no checkpoint, no latent lift, the stage-1 latent is refined in place
+#                   (e.g. --latent-upscaler none:denoise=0.3; :x<scale>/:size=/:<S1>+<S2>/:split= are rejected)
 #   :steps=<1|2>    Euler step count for TaoMate-RefVSR upsamplers (default 2)
-#   off | none      disable
+#   off | none      disable (bare `none`; only `none:` turns on the same-size refine)
 # Split mode cannot be combined with --denoise < 1.0, --dwd-adapter, --remake, --audio START-END,
 # --stop-after-step or --resume-step.
 # Split mode stops stage 1 at S1 and cannot be combined with --window-frames > 0

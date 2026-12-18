@@ -4,6 +4,7 @@
 #include "core/safetensors.h"
 #include "engine/engine_internal.h"
 #include "engine/options.h"
+#include "engine/inpaint.h"
 #include "engine/pipeline.h"
 #include "tela/engine.h"
 #include "models/common/sampler.h"
@@ -137,6 +138,19 @@ void test_option_grammar_and_colon_splitter() {
     require(s.mode == model::LatentUpscaleMode::upscale_only, "upscale_only");
     require(std::abs(s.scale - 2.0f) < 1e-6f, "x2");
   }
+  {
+    const auto s = model::parse_latent_upscaler_spec("latent-upscaler", "none:denoise=0.3");
+    require(s.same_size && s.checkpoint.empty(), "same-size refine carries no checkpoint");
+    require(s.active(), "same-size refine is active");
+    require(s.mode == model::LatentUpscaleMode::refine, "same-size refine mode is refine");
+    require(std::abs(s.denoise - 0.3f) < 1e-6f, "same-size refine denoise");
+    const auto [w, h] = models::h3::resolve_upscale_target_size(s, 1024, 576);
+    require(w == 1024 && h == 576, "same-size refine keeps the source size");
+    const auto off = model::parse_latent_upscaler_spec("latent-upscaler", "off:denoise=0.5");
+    require(off.same_size && off.checkpoint.empty(), ":off head means same size too");
+    const model::LatentUpscalerSpec inactive{};
+    require(!inactive.active() && !inactive.same_size, "default spec stays inactive");
+  }
   const auto toks = parse::split_colon_modifiers(R"(C:\dir\a.safetensors:vae=D:\dir\b.safetensors:x2)");
   require(toks.size() == 3 && toks[0] == R"(C:\dir\a.safetensors)" && toks[1] == R"(vae=D:\dir\b.safetensors)" &&
               toks[2] == "x2",
@@ -153,6 +167,11 @@ void test_option_grammar_and_colon_splitter() {
            "up.safetensors:x0",
            "up.safetensors:x2:size=1024x1024",
            "up.safetensors:0+2",
+           "none",
+           "none:x2:denoise=0.3",
+           "none:size=1024x1024:denoise=0.3",
+           "none:2+1:denoise=0.3",
+           "none:split=0.5:denoise=0.3",
        }) {
     require(!error_of([&] { (void)model::parse_latent_upscaler_spec("latent-upscaler", bad); }).empty(),
             std::string("rejected bad spec: ") + std::string(bad));
@@ -311,6 +330,18 @@ void test_probe_slab_schedule_and_audio_math() {
     require(std::abs(plan.split_sigma - 0.72f) < 1e-6f && plan.stage2_knots.size() == 2 &&
                 std::abs(plan.stage2_knots[0] - 0.72f) < 1e-6f,
             "custom split=0.72");
+  }
+  {
+    const std::string_view pss[] = {"latent-upscaler=none:denoise=0.3"};
+    const model::Options o = model::parse(pss);
+    require(o.latent_upscaler.same_size && o.latent_upscaler.checkpoint.empty(), "parse keeps same-size spec");
+    const std::vector<float> k = {1.0f, 0.75f, 0.5f, 0.25f, 0.f};
+    const auto s2 = engine::inpaint::denoise_sigmas(k, 0.3f);
+    require(!s2.empty() && std::abs(s2.front() - 0.3f) < 1e-4f && s2.back() == 0.f,
+            "same-size refine re-noises the stage-1 latent at :denoise");
+    require(models::h3::stage2_audio_mode(model::LatentUpscaleMode::refine, engine::AudioMode::generate, true) ==
+                engine::AudioMode::locked_latent,
+            "same-size refine locks generated audio like upscale refine");
   }
   {
     const float alpha = model::shift_video / model::shift_audio;

@@ -182,7 +182,7 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
     engine::check_file(opts.dwd_adapter, "DWD adapter");
     model::SolH3DWDHead::validate(opts.dwd_adapter);
   }
-  if (opts.latent_upscaler.active()) {
+  if (opts.latent_upscaler.active() && !opts.latent_upscaler.checkpoint.empty()) {
     engine::check_file(opts.latent_upscaler.checkpoint, "latent_upscaler");
     model::LatentUpscaler::probe(opts.latent_upscaler.checkpoint);
   }
@@ -270,7 +270,7 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
                               ? dm
                               : parse::resolve_model(options.dwd_adapter, "loras", roots, "dwd_adapter", true, emit_log);
   }
-  if (options.latent_upscaler.active()) {
+  if (options.latent_upscaler.active() && !options.latent_upscaler.checkpoint.empty()) {
     options.latent_upscaler.checkpoint = parse::resolve_model(
         options.latent_upscaler.checkpoint, "latent_upscale_models", roots, "latent_upscaler", true, emit_log);
     engine::check_file(options.latent_upscaler.checkpoint, "latent_upscaler");

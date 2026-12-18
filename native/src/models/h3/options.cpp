@@ -700,12 +700,15 @@ std::span<const engine::OptionDef> option_defs() noexcept {
 LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_view value) {
   if (value.empty())
     fail(key, value,
-         "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>][:steps=<1|2>]");
+         "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>][:steps=<1|2>], "
+         "or none:denoise=<d> for a same-size refine");
   const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
   if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing latent upscaler checkpoint before ':'");
 
   LatentUpscalerSpec spec;
-  spec.checkpoint = parse::path_from_utf8(tokens[0]);
+  const std::string head = ascii_lower(tokens[0]);
+  if (head == "none" || head == "off") spec.same_size = true;
+  else spec.checkpoint = parse::path_from_utf8(tokens[0]);
   bool has_split_steps = false, has_split_sigma = false, has_denoise = false, has_scale = false, has_size = false;
   bool has_steps = false;
 
@@ -716,6 +719,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     if (eq == std::string_view::npos) {
       const std::size_t plus = tok.find('+');
       if (plus != std::string_view::npos) {
+        if (spec.same_size)
+          fail(key, value, "same-size refine (none) takes :denoise=<d> only; drop the <S1>+<S2> modifier");
         if (has_split_steps) fail(key, value, "duplicate <S1>+<S2> modifier");
         if (plus == 0 || plus + 1 == tok.size() || tok.find('+', plus + 1) != std::string_view::npos)
           fail(key, value, "wanted <S1>+<S2> with positive integers (e.g. :2+1 or :3+1)");
@@ -728,6 +733,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
         continue;
       }
       if ((tok[0] == 'x' || tok[0] == 'X') && tok.size() > 1) {
+        if (spec.same_size)
+          fail(key, value, "same-size refine (none) does not scale; drop the :x<scale> modifier");
         if (has_scale || has_size) fail(key, value, "cannot specify multiple scale/size modifiers");
         spec.scale = positive<float>(key, value, tok.substr(1));
         has_scale = true;
@@ -743,6 +750,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     std::replace(mk.begin(), mk.end(), '_', '-');
     const std::string_view mv = tok.substr(eq + 1);
     if (mk == "split") {
+      if (spec.same_size)
+        fail(key, value, "same-size refine (none) takes :denoise=<d> only; drop the :split=<sigma> modifier");
       if (has_split_sigma) fail(key, value, "duplicate split modifier");
       const float s = number<float>(key, value, mv);
       if (!(s > 0.f && s < 1.f)) fail(key, value, "split sigma must be in (0, 1)");
@@ -762,6 +771,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       spec.has_explicit_steps = true;
       has_steps = true;
     } else if (mk == "size") {
+      if (spec.same_size)
+        fail(key, value, "same-size refine (none) does not rescale; drop the :size=WxH modifier");
       if (has_size || has_scale) fail(key, value, "cannot specify multiple scale/size modifiers");
       const std::size_t x = mv.find_first_of("xX");
       if (x == std::string_view::npos || x == 0 || x + 1 == mv.size() || mv.find_first_of("xX", x + 1) != std::string_view::npos)
@@ -780,6 +791,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
   if (has_split_steps && has_denoise) fail(key, value, "cannot combine :<S1>+<S2> with :denoise=<d>");
   if (has_split_steps && has_steps) fail(key, value, "cannot combine :<S1>+<S2> with :steps=<1|2>");
   if (has_split_sigma && !has_split_steps) fail(key, value, ":split=<sigma> requires :<S1>+<S2>");
+  if (spec.same_size && !has_denoise)
+    fail(key, value, "same-size refine needs :denoise=<d> (e.g. --latent-upscaler none:denoise=0.3)");
   if (has_split_steps) spec.mode = LatentUpscaleMode::split;
   else if (has_denoise) spec.mode = LatentUpscaleMode::refine;
   else spec.mode = LatentUpscaleMode::upscale_only;

@@ -53,7 +53,8 @@ struct LatentUpscalerSpec {
   bool has_explicit_steps = false;
   float scale = 2.0f;
   int width = 0, height = 0;
-  bool active() const noexcept { return !checkpoint.empty(); }
+  bool same_size = false;  // `none:denoise=<d>`: refine in place, no checkpoint and no upscaler network
+  bool active() const noexcept { return !checkpoint.empty() || same_size; }
   bool operator==(const LatentUpscalerSpec&) const = default;
 };
 

@@ -86,6 +86,7 @@ std::vector<float> unscale_audio_latent(std::span<const float> audio, float audi
 }
 
 std::pair<int, int> resolve_upscale_target_size(const model::LatentUpscalerSpec& spec, int src_w, int src_h) {
+  if (spec.same_size) return {src_w, src_h};
   if (spec.width > 0 && spec.height > 0) return {spec.width, spec.height};
   return {round_to_32(double(src_w) * spec.scale), round_to_32(double(src_h) * spec.scale)};
 }
@@ -531,7 +532,10 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
       model.arena.release();
       if (model.graph_cache) model.graph_cache->clear();
     }};
-    {
+    if (opts.latent_upscaler.same_size) {
+      video_up = std::move(stage1_res.video);
+      log("latent_upscaler", std::format("mode=same_size src={}x{} t={} ms=0.0", w1 * 16, h1 * 16, t));
+    } else {
       perf::Range nvtx_up("latent_upscale");
       video_up = model::LatentUpscaler::upscale(opts.latent_upscaler.checkpoint, lr_video, t, h1, w1, h2, w2, exec,
                                                 stream);
