@@ -432,6 +432,7 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
     pack2.visual_aug = model::k_refvsr_visual_aug;
     pack2.audio_aug = 1.0f;
   }
+  if (opts.latent_upscaler.has_stage2_sampler) pack2.sampler = opts.latent_upscaler.stage2_sampler;
   if (!pack2.sheet_megapixels && pack2.sheet_short_edge <= 0) {
     pack2.sheet_megapixels = double(s.geometry.width) * double(s.geometry.height) / (1024.0 * 1024.0);
   }
@@ -582,6 +583,11 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
     s.eff_pack.audio_aug = 1.0f;
   }
   s.eff_attn = stage2_attention(opts, s.eff_attn);
+  if (opts.latent_upscaler.has_stage2_sampler && s.eff_pack.sampler != opts.latent_upscaler.stage2_sampler) {
+    log("latent_upscaler", std::format("stage2 sampler={} (stage1 {})", opts.latent_upscaler.stage2_sampler_name,
+                                      parse::name_of(model::sampler_names, s.eff_pack.sampler)));
+    s.eff_pack.sampler = opts.latent_upscaler.stage2_sampler;
+  }
   s.eff_pack.audio_mode = stage2_audio_mode(opts.latent_upscaler.mode, s.eff_pack.audio_mode, !audio_vae.empty());
 
   const bool stage2_mask_lock =

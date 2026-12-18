@@ -137,6 +137,28 @@ void test_option_grammar_and_colon_splitter() {
     require(s.mode == model::LatentUpscaleMode::upscale_only, "upscale_only");
     require(std::abs(s.scale - 2.0f) < 1e-6f, "x2");
   }
+  {
+    const auto s = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:2+1:sampler=euler");
+    require(s.mode == model::LatentUpscaleMode::split && s.has_stage2_sampler &&
+                s.stage2_sampler == model::Sampler::euler && s.stage2_sampler_name == "euler",
+            "2+1:sampler=euler");
+  }
+  {
+    const auto s = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:denoise=0.4:sampler=EULER");
+    require(s.mode == model::LatentUpscaleMode::refine && s.has_stage2_sampler &&
+                s.stage2_sampler == model::Sampler::euler && s.stage2_sampler_name == "euler",
+            "refine :sampler=EULER lowercases the name");
+  }
+  {
+    const model::StepHead head{};
+    const std::string_view base_spec[] = {"latent-upscaler=up.safetensors:2+1"};
+    const std::string_view euler_spec[] = {"latent-upscaler=up.safetensors:2+1:sampler=euler"};
+    const auto plan_base = models::h3::plan_two_stage_schedule(model::parse(base_spec), head);
+    const auto plan_euler = models::h3::plan_two_stage_schedule(model::parse(euler_spec), head);
+    require(plan_base.stage1_knots == plan_euler.stage1_knots &&
+                plan_base.stage2_knots == plan_euler.stage2_knots && plan_base.split_sigma == plan_euler.split_sigma,
+            ":sampler=euler leaves the two-stage sigma schedule untouched");
+  }
   const auto toks = parse::split_colon_modifiers(R"(C:\dir\a.safetensors:vae=D:\dir\b.safetensors:x2)");
   require(toks.size() == 3 && toks[0] == R"(C:\dir\a.safetensors)" && toks[1] == R"(vae=D:\dir\b.safetensors)" &&
               toks[2] == "x2",
@@ -153,6 +175,10 @@ void test_option_grammar_and_colon_splitter() {
            "up.safetensors:x0",
            "up.safetensors:x2:size=1024x1024",
            "up.safetensors:0+2",
+           "up.safetensors:sampler=euler",
+           "up.safetensors:x2:sampler=euler",
+           "up.safetensors:2+1:sampler=bogus",
+           "up.safetensors:2+1:sampler=euler:sampler=lcm",
        }) {
     require(!error_of([&] { (void)model::parse_latent_upscaler_spec("latent-upscaler", bad); }).empty(),
             std::string("rejected bad spec: ") + std::string(bad));

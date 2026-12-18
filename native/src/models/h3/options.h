@@ -5,6 +5,7 @@
 #include "engine/options.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
+#include "models/common/sampler.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/refmod.h"
 #include "models/h3/stages.h"
@@ -53,6 +54,10 @@ struct LatentUpscalerSpec {
   bool has_explicit_steps = false;
   float scale = 2.0f;
   int width = 0, height = 0;
+  // :sampler=<name> stage2
+  bool has_stage2_sampler = false;
+  Sampler stage2_sampler = Sampler::lcm;
+  std::string stage2_sampler_name;
   bool active() const noexcept { return !checkpoint.empty(); }
   bool operator==(const LatentUpscalerSpec&) const = default;
 };

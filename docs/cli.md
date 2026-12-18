@@ -527,6 +527,9 @@ tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
 #   :split=<sigma>  override the split sigma (needs :<S1>+<S2>; must be below the stage-1 final sigma)
 #   :denoise=<d>    refine mode denoise strength, or start sigma in (0, 1] for TaoMate-RefVSR (default 0.5)
 #   :steps=<1|2>    Euler step count for TaoMate-RefVSR upsamplers (default 2)
+#   :sampler=<name> refine-pass solver override: stage 1 keeps --sampler, stage 2 runs the named one
+#                   (needs :<S1>+<S2> or :denoise=<d>; the sigma schedule still comes from stage 1,
+#                   so only the solver changes, e.g. --sampler lcm ... :2+1:sampler=euler)
 #   off | none      disable
 # Split mode cannot be combined with --denoise < 1.0, --dwd-adapter, --remake, --audio START-END,
 # --stop-after-step or --resume-step.

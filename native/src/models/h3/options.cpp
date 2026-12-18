@@ -700,7 +700,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
 LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_view value) {
   if (value.empty())
     fail(key, value,
-         "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>][:steps=<1|2>]");
+         "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>][:steps=<1|2>]"
+         "[:sampler=<name>]");
   const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
   if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing latent upscaler checkpoint before ':'");
 
@@ -735,7 +736,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       }
       fail(key, value,
            "unknown modifier '" + std::string(tok) +
-               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, or :steps=<1|2>)");
+               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, :steps=<1|2>, "
+               "or :sampler=<name>)");
     }
     if (eq == 0 || eq + 1 == tok.size())
       fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
@@ -773,8 +775,14 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       spec.width = w;
       spec.height = h;
       has_size = true;
+    } else if (mk == "sampler") {
+      if (spec.has_stage2_sampler) fail(key, value, "duplicate sampler modifier");
+      const std::string low = ascii_lower(mv);
+      spec.stage2_sampler = named(key, value, sampler_names, low);
+      spec.stage2_sampler_name = low;
+      spec.has_stage2_sampler = true;
     } else {
-      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, or size)");
+      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, size, or sampler)");
     }
   }
   if (has_split_steps && has_denoise) fail(key, value, "cannot combine :<S1>+<S2> with :denoise=<d>");
@@ -783,6 +791,9 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
   if (has_split_steps) spec.mode = LatentUpscaleMode::split;
   else if (has_denoise) spec.mode = LatentUpscaleMode::refine;
   else spec.mode = LatentUpscaleMode::upscale_only;
+  if (spec.has_stage2_sampler && spec.mode == LatentUpscaleMode::upscale_only)
+    fail(key, value,
+         ":sampler=<name> overrides the refine pass only; add :<S1>+<S2> or :denoise=<d> so a second pass exists");
   return spec;
 }
 
