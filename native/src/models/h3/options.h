@@ -83,6 +83,7 @@ struct Options : engine::Options {
   std::filesystem::path dwd_adapter;
   LatentUpscalerSpec latent_upscaler;
   int stop_after_step = 0;
+  bool stop_preview = false;
   std::filesystem::path plato_key;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;

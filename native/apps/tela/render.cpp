@@ -33,6 +33,7 @@ struct RenderCli {
   std::vector<fs::path> batch_guides;
   fs::path output;
   std::string request, name, shots, from;
+  fs::path stop_preview;
   bool has_prompt = false;
   bool has_name = false;
   bool dry_run = false;
@@ -266,6 +267,10 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "preview-scale") {
       cli.preview_scale = parse_flag_float(key, cur.need(key, eq));
       if (cli.preview_scale < 0.5f || cli.preview_scale > 4.0f) usage("--preview-scale must be in [0.5, 4]");
+    } else if (norm == "stop-preview") {
+      cli.stop_preview = cur.need(key, eq);
+      if (ascii_lower(cli.stop_preview.extension().string()) != ".mp4")
+        usage("--stop-preview writes a video preview and needs a .mp4 path");
     } else if (norm == "metadata") {
       try { cli.metadata = parse_metadata_mode(cur.need(key, eq)); }
       catch (const std::exception& e) { usage(e.what()); }
@@ -666,6 +671,14 @@ void run_clips(const RenderCli& cli) {
   const bool is_latent_out = is_latent_output_ext(cli.output);
   if (const std::string lkey = active_latent_only_key(cli.spec.options); !lkey.empty() && !is_latent_out)
     throw std::runtime_error("--" + lkey + " outputs latents and requires -o <path.safetensors>");
+  if (!cli.stop_preview.empty()) {
+    if (!is_latent_out)
+      throw std::runtime_error("--stop-preview decodes the early-stop x0, so -o must stay a <path.safetensors>");
+    if (!has_option_key(cli.spec.options, "stop-after-step"))
+      throw std::runtime_error("--stop-preview needs --stop-after-step <k>");
+    if (is_decode_disabled(cli.spec.options))
+      throw std::runtime_error("--stop-preview needs the VAE decode that --decode=off turns off");
+  }
   if (is_decode_disabled(cli.spec.options) && !is_latent_out)
     throw std::runtime_error("--decode=off outputs latents and requires -o <path.safetensors>");
   const bool is_upscaler = pre_target.standalone_upscaler || (pre_probed && pre_probed->spec.is_upscaler);
@@ -692,6 +705,8 @@ void run_clips(const RenderCli& cli) {
     engine::require_media_tool("ffmpeg", cli.output.empty()
                                              ? "output " + parse::utf8_from_path(planned_out.filename())
                                              : "-o " + parse::utf8_from_path(cli.output));
+  if (!cli.stop_preview.empty())
+    engine::require_media_tool("ffmpeg", "--stop-preview " + parse::utf8_from_path(cli.stop_preview));
   const std::vector<std::string> refmods = collect_asset_values(cli.spec.options, "refmods");
 
   auto make_fields = [&](std::size_t idx, const engine::RenderMeta& meta, int w, int h, int frames) {
@@ -720,7 +735,9 @@ void run_clips(const RenderCli& cli) {
   if (init_refs.has_prompt_refs()) engine_options.push_back("prompt-refs=" + prompt_refs_value(init_refs));
   if (run_count == 1 && !has_option_key(engine_options, "one-shot") && !has_option_key(engine_options, "oneshot"))
     engine_options.push_back("one-shot=on");
-  if (is_latent_out && !has_option_key(engine_options, "decode")) engine_options.push_back("decode=off");
+  if (is_latent_out && cli.stop_preview.empty() && !has_option_key(engine_options, "decode"))
+    engine_options.push_back("decode=off");
+  if (!cli.stop_preview.empty()) engine_options.push_back("stop-preview=on");
 
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(engine_options), 2))
@@ -781,6 +798,12 @@ void run_clips(const RenderCli& cli) {
         write_latent_output(engine.handle, out, out_meta, dst, embed_json);
         reserved->commit();
         if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);
+        if (!cli.stop_preview.empty()) {
+          if (!out.frames)
+            throw std::runtime_error("--stop-preview decoded no frames from the early-stop x0");
+          write_output_media(out, cli.stop_preview, cli.spec.video_encode, fps, {}, {});
+          log("saved", cli.stop_preview.string());
+        }
       } else {
         if (!out.frames && !(out.audio && out.audio_samples > 0) && out.latent)
           throw std::runtime_error(

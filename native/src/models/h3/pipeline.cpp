@@ -722,7 +722,7 @@ class H3Pipeline final : public engine::Pipeline {
     ensure_dit_loaded(stream, fn, ctx);
     if (fn) s.relay.base.resident_blocks = model_.resident_blocks;
 
-    const bool skip_decode = !options_.is_decode || options_.stop_after_step > 0;
+    const bool skip_decode = !options_.is_decode || (options_.stop_after_step > 0 && !options_.stop_preview);
     auto start_decode_prefetch = [&]() -> engine::Codecs::PrefetchGuard {
       if (in.request || skip_decode) return {};
       std::vector<engine::Stage> stages;
@@ -1117,7 +1117,7 @@ class H3Pipeline final : public engine::Pipeline {
       log("[tela:perf]", "event=windowed_cache_disable reason=windowed impact=reuse_ref_and_step_cache_off");
     const std::size_t stage_bytes =
         (s.wplan.is_windowed() || in.request || !s.request.dwd_adapter.empty() || !options_.is_decode ||
-         options_.stop_after_step > 0 || s.two_stage.active)
+         (options_.stop_after_step > 0 && !options_.stop_preview) || s.two_stage.active)
             ? 0
             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                    s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window,

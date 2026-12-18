@@ -1474,6 +1474,19 @@ int main(int argc, char** argv) {
                 codecs.video_vae_decode == "dec.safetensors" && codecs.audio_vae == "aud.safetensors" &&
                 codecs.tokenizer == "/tmp/tok" && !codecs.is_cache,
             "codec path overrides and encode-cache=off");
+    const engine::Family* h3 = nullptr;
+    for (const engine::Family& f : engine::families()) {
+      if (std::string_view(f.name) == "h3") h3 = &f;
+    }
+    const engine::OptionDef* stop_preview = h3 ? engine::find_option("stop-preview", h3) : nullptr;
+    require(stop_preview != nullptr && stop_preview->role == engine::OptionRole::latent_only &&
+                stop_preview->http == engine::HttpPolicy::deny,
+            "stop-preview is registered as a latent-only, loopback-only option");
+    const model::Options stopped = parse({"stop-after-step=2", "stop-preview=on"});
+    require(stopped.stop_after_step == 2 && stopped.stop_preview,
+            "stop-preview opts the early stop into decoding the step-k x0");
+    require(!parse({"stop-preview=off"}).stop_preview, "stop-preview=off keeps the default and needs no early stop");
+    expect_rejected("stop-preview=on", "stop-preview");
     expect_rejected("text-encoder=", "text-encoder");
     expect_rejected("video-vae=", "video-vae");
     expect_rejected("video-vae-decode=", "video-vae-decode");
