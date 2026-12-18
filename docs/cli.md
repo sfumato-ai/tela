@@ -520,6 +520,13 @@ tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:6+2:size=1920x1088 \
   --prompt @prompt.txt -o out_1920x1088.mp4
 
+# Refine pass with an explicit step count (stage 1 keeps its own --steps, stage 2 runs :steps=<n>):
+tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on \
+  --size 960x544 --frames 209 --steps 8 --audio generate --seed 777 \
+  --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:denoise=0.3:steps=4 \
+  --prompt @prompt.txt -o out_refined.mp4
+
 # Modifiers (`--latent-upscaler <name|path|off>[:<modifier>...]`, all optional):
 #   :<S1>+<S2>      split mode: S1 steps at --size, latent lift, S2 steps at the lifted size.
 #                   --steps must equal S1+S2 (or match the --knots count).
@@ -527,7 +534,8 @@ tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
 #   :x<scale>       scale factor instead of an absolute WxH target
 #   :split=<sigma>  override the split sigma (needs :<S1>+<S2>; must be below the stage-1 final sigma)
 #   :denoise=<d>    refine mode denoise strength, or start sigma in (0, 1] for TaoMate-RefVSR (default 0.5)
-#   :steps=<1|2>    Euler step count for TaoMate-RefVSR upsamplers (default 2)
+#   :steps=<n>      Euler step count: 1|2 for TaoMate-RefVSR upsamplers (default 2); with :denoise it forces
+#                   that many evenly spaced refine steps (default: reuse the stage-1 knots below :denoise)
 #   off | none      disable
 # Split mode cannot be combined with --denoise < 1.0, --dwd-adapter, --remake, --audio START-END,
 # --stop-after-step or --resume-step.

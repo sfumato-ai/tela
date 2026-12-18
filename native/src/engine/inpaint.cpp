@@ -313,10 +313,31 @@ std::vector<float> reduce_mask_to_latent(std::span<const float> pixel_mask, int 
   return out;
 }
 
-std::vector<float> denoise_sigmas(std::span<const float> base_knots, float denoise) {
+namespace {
+inline float shift_sigma(float sigma, float from, float to) noexcept {
+  const float base = sigma / (from + sigma * (1.f - from));
+  return to * base / (1.f + (to - 1.f) * base);
+}
+}  // namespace
+
+std::vector<float> denoise_sigmas(std::span<const float> base_knots, float denoise, float shift_video,
+                                  int steps_override) {
   if (base_knots.size() < 2) throw std::invalid_argument("inpaint: base knots need at least 2 sigmas");
   if (!(denoise > 0.f && denoise <= 1.f)) throw std::invalid_argument("inpaint: denoise must be in (0, 1]");
-  if (denoise >= 1.f - 1e-6f) return {base_knots.begin(), base_knots.end()};
+  if (steps_override < 0) throw std::invalid_argument("inpaint: steps_override must be >= 0");
+  if (steps_override == 0 && denoise >= 1.f - 1e-6f) return {base_knots.begin(), base_knots.end()};
+
+  if (steps_override > 0) {
+    const float shift = shift_video > 0.f ? shift_video : 1.f;
+    const float t_start = shift_sigma(denoise, shift, 1.f);
+    std::vector<float> out(std::size_t(steps_override) + 1, 0.f);
+    out[0] = denoise;
+    for (int i = 1; i < steps_override; ++i) {
+      const float t = float(double(t_start) * double(steps_override - i) / double(steps_override));
+      out[std::size_t(i)] = shift_sigma(t, 1.f, shift);
+    }
+    return out;
+  }
 
   constexpr float k_snap_eps = 1e-4f;
   const std::size_t last = base_knots.size() - 1;

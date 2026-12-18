@@ -47,6 +47,7 @@ struct LatentUpscalerSpec {
   Mode mode = Mode::upscale_only;
   int stage1_steps = 0;
   int stage2_steps = 0;
+  int refine_steps = 0;
   float split_sigma = 0.f;
   float denoise = 0.f;
   int refvsr_steps = 2;

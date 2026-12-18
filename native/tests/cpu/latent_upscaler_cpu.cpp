@@ -3,6 +3,7 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/engine_internal.h"
+#include "engine/inpaint.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "tela/engine.h"
@@ -28,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -990,6 +992,51 @@ void test_refvsr_framing_and_ref_sizing() {
   }
 }
 
+void test_refine_steps_override() {
+  {
+    const auto s = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:denoise=0.3:steps=4");
+    require(s.mode == model::LatentUpscaleMode::refine, "denoise+steps stays refine");
+    require(std::abs(s.denoise - 0.3f) < 1e-6f, "denoise 0.3");
+    require(s.refine_steps == 4, "refine_steps 4");
+  }
+  {
+    const auto s = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:denoise=0.3");
+    require(s.refine_steps == 0, "refine_steps stays auto by default");
+  }
+  for (std::string_view bad : {
+           "up.safetensors:steps=4",
+           "up.safetensors:steps=0",
+           "up.safetensors:2+1:steps=3",
+           "up.safetensors:denoise=0.3:steps=4:steps=5",
+       }) {
+    require(!error_of([&] { (void)model::parse_latent_upscaler_spec("latent-upscaler", bad); }).empty(),
+            std::string("rejected bad refine-steps spec: ") + std::string(bad));
+  }
+
+  const std::vector<float> base8{1.0f, 0.875f, 0.75f, 0.625f, 0.5f, 0.375f, 0.25f, 0.125f, 0.0f};
+  auto check = [&](int override_steps, std::size_t want_knots) {
+    const std::vector<float> knots = engine::inpaint::denoise_sigmas(base8, 0.3f, 1.0f, override_steps);
+    require(knots.size() == want_knots, std::format("override {} -> {} knots", override_steps, want_knots));
+    require(std::abs(knots.front() - 0.3f) < 1e-6f, "schedule starts at the denoise sigma");
+    require(std::abs(knots.back()) < 1e-6f, "schedule ends at zero");
+    for (std::size_t i = 1; i < knots.size(); ++i)
+      require(knots[i] < knots[i - 1], "schedule is strictly decreasing");
+    return knots;
+  };
+  const std::vector<float> reused = check(0, 4);
+  require(reused[1] == 0.25f && reused[2] == 0.125f,
+          "default refine path reuses the stage-1 knots below the denoise sigma");
+  check(4, 5);
+  check(5, 6);
+  check(2, 3);
+  check(1, 2);
+  check(12, 13);
+  require(!error_of([&] {
+            (void)engine::inpaint::denoise_sigmas(base8, 0.3f, 1.0f, -1);
+          }).empty(),
+          "negative steps override rejected");
+}
+
 }
 
 int main() {
@@ -1001,5 +1048,6 @@ int main() {
   test_vram_planner_and_c_api_null_guards();
   test_refvsr_probe_autodetect_and_schedule();
   test_refvsr_framing_and_ref_sizing();
+  test_refine_steps_override();
   return 0;
 }

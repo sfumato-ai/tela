@@ -257,7 +257,7 @@ void resolve_latent_upscaler_mode(model::LatentUpscalerSpec& spec, bool has_spat
       log("latent_upscaler",
           std::format("auto-detected TaoMate-RefVSR upsampler (denoise={:g} steps={})", spec.denoise,
                       spec.refvsr_steps));
-  } else if (spec.has_explicit_steps) {
+  } else if (spec.has_explicit_steps && spec.mode != model::LatentUpscaleMode::refine) {
     throw engine::ValidationError("latent-upscaler: :steps=<1|2> is only supported on TaoMate-RefVSR upsamplers",
                                   "latent-upscaler");
   }
@@ -356,7 +356,8 @@ TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::St
   }
   if (spec.mode == model::LatentUpscaleMode::refine) {
     p.stage1_knots = opts.pack.knots;
-    p.stage2_knots = engine::inpaint::denoise_sigmas(opts.pack.knots, spec.denoise);
+    p.stage2_knots =
+        engine::inpaint::denoise_sigmas(opts.pack.knots, spec.denoise, opts.pack.shift_video, spec.refine_steps);
     p.split_sigma = p.stage2_knots.front();
     return p;
   }

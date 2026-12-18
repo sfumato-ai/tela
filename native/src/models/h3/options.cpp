@@ -700,7 +700,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
 LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_view value) {
   if (value.empty())
     fail(key, value,
-         "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>][:steps=<1|2>]");
+         "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>][:steps=<n>]");
   const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
   if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing latent upscaler checkpoint before ':'");
 
@@ -708,6 +708,7 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
   spec.checkpoint = parse::path_from_utf8(tokens[0]);
   bool has_split_steps = false, has_split_sigma = false, has_denoise = false, has_scale = false, has_size = false;
   bool has_steps = false;
+  int steps_value = 0;
 
   for (std::size_t i = 1; i < tokens.size(); ++i) {
     const std::string_view tok = tokens[i];
@@ -735,7 +736,7 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       }
       fail(key, value,
            "unknown modifier '" + std::string(tok) +
-               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, or :steps=<1|2>)");
+               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, or :steps=<n>)");
     }
     if (eq == 0 || eq + 1 == tok.size())
       fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
@@ -756,10 +757,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       has_denoise = true;
     } else if (mk == "steps") {
       if (has_steps) fail(key, value, "duplicate steps modifier");
-      const int st = number<int>(key, value, mv);
-      if (st != 1 && st != 2) fail(key, value, "steps must be 1 or 2");
-      spec.refvsr_steps = st;
-      spec.has_explicit_steps = true;
+      steps_value = number<int>(key, value, mv);
+      if (steps_value < 1) fail(key, value, "steps must be >= 1");
       has_steps = true;
     } else if (mk == "size") {
       if (has_size || has_scale) fail(key, value, "cannot specify multiple scale/size modifiers");
@@ -778,8 +777,17 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     }
   }
   if (has_split_steps && has_denoise) fail(key, value, "cannot combine :<S1>+<S2> with :denoise=<d>");
-  if (has_split_steps && has_steps) fail(key, value, "cannot combine :<S1>+<S2> with :steps=<1|2>");
+  if (has_split_steps && has_steps) fail(key, value, "cannot combine :<S1>+<S2> with :steps=<n>");
   if (has_split_sigma && !has_split_steps) fail(key, value, ":split=<sigma> requires :<S1>+<S2>");
+  if (has_steps && !has_denoise && steps_value != 1 && steps_value != 2)
+    fail(key, value, "steps must be 1 or 2 unless :denoise=<d> selects the refine pass");
+  if (has_steps) {
+    if (has_denoise) spec.refine_steps = steps_value;
+    if (!has_denoise || steps_value <= 2) {
+      spec.refvsr_steps = steps_value;
+      spec.has_explicit_steps = true;
+    }
+  }
   if (has_split_steps) spec.mode = LatentUpscaleMode::split;
   else if (has_denoise) spec.mode = LatentUpscaleMode::refine;
   else spec.mode = LatentUpscaleMode::upscale_only;
