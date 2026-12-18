@@ -211,6 +211,7 @@ void test_security_rejections() {
 
 void test_cache_offline_and_comfy_readonly() {
   check::ScratchDir scratch("core_fetch_cache");
+  const ScopedEnv guard_hf("HF_HOME", "off"), guard_hfc("HF_HUB_CACHE", "off");
   const fs::path root_primary = scratch.dir / "primary";
   const fs::path root_comfy = scratch.dir / "comfy";
   const fs::path cached = root_comfy / "loras" / "cached_lora.safetensors";
@@ -259,6 +260,54 @@ void test_cache_offline_and_comfy_readonly() {
     const fs::path resolved = fetch::resolve_url("hf://org/repo/in_tela_only.safetensors", "loras", comfy_only, "lora", false);
     require(resolved == in_writable, "comfyui-only roots route write_base to writable TELA_MODELS, never comfyui");
     require(!fs::exists(root_comfy / "loras" / "in_tela_only.safetensors"), "comfyui root stays untouched");
+
+    const fs::path hf_home = scratch.dir / "hf_home";
+    const fs::path hf_snap = hf_home / "hub" / "models--org--repo" / "snapshots" / "deadbeef";
+    const fs::path hf_snap_v2 = hf_home / "hub" / "models--org--repo" / "snapshots" / "cafebabe";
+    const fs::path hf_file = hf_snap / "diffusion_models" / "cached_hf.safetensors";
+    const fs::path hf_file_v2 = hf_snap_v2 / "diffusion_models" / "cached_hf.safetensors";
+    const fs::path hf_file_sp = hf_snap / "dit" / "my model.safetensors";
+    write_stub_file(hf_file, "hf_stub_main");
+    write_stub_file(hf_file_v2, "hf_stub_v2");
+    write_stub_file(hf_file_sp, "hf_stub_space");
+    write_stub_file(hf_home / "hub" / "models--org--repo" / "refs" / "main", "deadbeef\n");
+    write_stub_file(hf_home / "hub" / "models--org--repo" / "refs" / "v2", "cafebabe\n");
+
+    const fs::path hf_nomain = hf_home / "hub" / "models--org--branchonly" / "snapshots" / "111111";
+    write_stub_file(hf_nomain / "m.safetensors", "branch_only");
+
+    const std::string hf_home_str = parse::utf8_from_path(hf_home);
+    const ScopedEnv env_hf("HF_HOME", hf_home_str.c_str()), env_hfc("HF_HUB_CACHE", "");
+
+    const std::vector<parse::ModelRoot> hf_only = {{hf_snap, "hf_cache"}};
+    const std::vector<parse::ModelRoot> roots_with_hf = {{root_primary, "tela"}, {root_comfy, "comfyui"}, {hf_snap, "hf_cache"}};
+    require(fetch::resolve_url("hf://org/repo/in_tela_only.safetensors", "loras", hf_only, "lora", false) == in_writable,
+            "hf_cache-only roots route write_base to writable TELA_MODELS, never hf_cache");
+    require(fetch::resolve_url("hf://org/repo/diffusion_models/cached_hf.safetensors", "diffusion_models", roots_with_hf, "checkpoint", false) == hf_file,
+            "hf:// URL hits local HuggingFace Hub cache under ScopedOffline(true)");
+    require(fetch::resolve_url("hf://org/repo@v2/diffusion_models/cached_hf.safetensors", "diffusion_models", roots_with_hf, "checkpoint", false) == hf_file_v2,
+            "hf://@v2 resolves exact @v2 snapshot even when roots includes hf_cache main");
+    require(fetch::resolve_url("https://huggingface.co/org/repo/resolve/v2/diffusion_models/cached_hf.safetensors",
+                               "diffusion_models", roots_with_hf, "checkpoint", false) == hf_file_v2,
+            "https://huggingface.co/resolve/v2 hits exact @v2 snapshot");
+    require(fetch::resolve_url("https://huggingface.co/org/repo/resolve/main/dit/my%20model.safetensors",
+                               "diffusion_models", roots_with_hf, "checkpoint", false) == hf_file_sp,
+            "URL-decoded %20 path hits local HF Hub cache");
+    require(!check::error_of([&] {
+              (void)fetch::resolve_url("hf://other-org/other-repo/diffusion_models/cached_hf.safetensors",
+                                       "diffusion_models", roots_with_hf, "checkpoint", false);
+            }).empty(),
+            "different HF repo is never hijacked by bare filename in hf_cache root");
+    require(!check::error_of([&] {
+              (void)fetch::resolve_url("https://huggingface.co/org/branchonly/resolve/main/m.safetensors",
+                                       "diffusion_models", roots_with_hf, "checkpoint", false);
+            }).empty(),
+            "explicit /resolve/main does not silently fall back to unrelated snapshot when refs/main is absent");
+    const std::vector<parse::ModelRoot> iso = {{root_primary, "explicit"}};
+    require(!check::error_of([&] {
+              (void)fetch::resolve_url("hf://org/repo/diffusion_models/cached_hf.safetensors", "diffusion_models", iso, "checkpoint", false);
+            }).empty(),
+            "--models isolation prevents HF URL from reading global HF Hub cache");
   }
 
   const auto toks = parse::split_colon_modifiers(

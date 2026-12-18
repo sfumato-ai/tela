@@ -263,12 +263,8 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
   if (!options.tokenizer.empty())
     options.tokenizer = parse::resolve_model(options.tokenizer, "text_encoders", roots, "tokenizer", true, emit_log);
   if (!options.dwd_adapter.empty()) {
-    const fs::path dm = parse::resolve_model(options.dwd_adapter, "diffusion_models", roots, "dwd_adapter",
-                                             !parse::is_bare_filename(options.dwd_adapter), emit_log);
-    std::error_code ec;
-    options.dwd_adapter = (!parse::is_bare_filename(options.dwd_adapter) || (fs::exists(dm, ec) && !ec))
-                              ? dm
-                              : parse::resolve_model(options.dwd_adapter, "loras", roots, "dwd_adapter", true, emit_log);
+    static constexpr std::string_view k_dwd_folders[2] = {"diffusion_models", "loras"};
+    options.dwd_adapter = parse::resolve_model(options.dwd_adapter, k_dwd_folders, roots, "dwd_adapter", true, emit_log);
   }
   if (options.latent_upscaler.active()) {
     options.latent_upscaler.checkpoint = parse::resolve_model(

@@ -884,9 +884,9 @@ std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> r
 }
 
 std::filesystem::path find_default_preview_tae(std::span<const parse::ModelRoot> roots) {
+  static constexpr std::string_view k_folders[2] = {"vae_approx", "vae"};
   static constexpr std::string_view k_order[2] = {k_taeh3_int8_file, k_taeh3_file};
-  if (const auto hit = parse::find_first_file(roots, "vae_approx", k_order); !hit.empty()) return hit;
-  return parse::find_first_file(roots, "vae", k_order);
+  return parse::find_first_file(roots, k_folders, k_order);
 }
 
 std::filesystem::path resolve_preview_vae(const engine::PreviewVaeSpec& spec, std::span<const parse::ModelRoot> roots,
@@ -918,12 +918,8 @@ std::filesystem::path resolve_preview_vae(const engine::PreviewVaeSpec& spec, st
         if (!allow_download) return {};
         return fetch::resolve_url(raw, "vae_approx", roots, "preview_vae", emit_log);
       }
-      if (!parse::is_bare_filename(spec.path))
-        return parse::resolve_model(spec.path, "vae_approx", roots, "preview_vae", true, emit_log);
-      const fs::path approx = parse::resolve_model(spec.path, "vae_approx", roots, "preview_vae", false, emit_log);
-      std::error_code ec;
-      if (fs::exists(approx, ec) && !ec) return approx;
-      return parse::resolve_model(spec.path, "vae", roots, "preview_vae", true, emit_log);
+      static constexpr std::string_view k_folders[2] = {"vae_approx", "vae"};
+      return parse::resolve_model(spec.path, k_folders, roots, "preview_vae", true, emit_log);
     }
   }
   return {};

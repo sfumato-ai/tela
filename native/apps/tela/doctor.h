@@ -291,9 +291,9 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
   r.pin_free_bytes = budget.pin_free_bytes, r.allow_pin = budget.allow_pin;
   r.ram_budget_bytes = os::host_ram_budget_bytes();
   for (const char* env_name :
-       {"TELA_MODELS", "COMFYUI_MODELS", "TELA_CACHE", "TELA_SPILL_DIR", "TELA_VRAM_BUDGET", "TELA_RAM_BUDGET",
-        "TELA_GPU_LIMIT", "TELA_PRELOAD_CODECS", "TELA_STRICT_FASTPATH", "TELA_OUTPUT_DIR", "TELA_CRF",
-        "TELA_PREVIEW_PROTO", "TELA_FFMPEG", "TELA_FFPROBE"}) {
+       {"TELA_MODELS", "COMFYUI_MODELS", "HF_HUB_CACHE", "HF_HOME", "TELA_CACHE", "TELA_SPILL_DIR", "TELA_VRAM_BUDGET",
+        "TELA_RAM_BUDGET", "TELA_GPU_LIMIT", "TELA_PRELOAD_CODECS", "TELA_STRICT_FASTPATH", "TELA_OUTPUT_DIR",
+        "TELA_CRF", "TELA_PREVIEW_PROTO", "TELA_FFMPEG", "TELA_FFPROBE"}) {
     if (const std::string val = os::env_var(env_name); !val.empty()) r.env_overrides.emplace(env_name, val);
   }
   r.ffmpeg_version = probe_media_tool_version("ffmpeg");

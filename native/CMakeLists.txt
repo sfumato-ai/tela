@@ -186,6 +186,7 @@ add_library(tela_core STATIC
   src/core/heap.cpp
   src/core/log.cpp
   ${_tela_os_sources}
+  src/core/parse.cpp
   src/core/perf.cpp
   src/core/pinned_uploader.cpp
   src/core/ring.cpp

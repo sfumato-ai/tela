@@ -814,6 +814,7 @@ TEST_NOINLINE void test_doctor_diagnostics(const fs::path& scratch, const fs::pa
     fs::create_directories(doc_home);
     check::EnvGuard g_h("HOME", doc_home.string()), g_u("USERPROFILE", doc_home.string()),
         g_tm("TELA_MODELS", missing_models.string()), g_cm("COMFYUI_MODELS", (scratch / "comfy_env").string()),
+        g_hf("HF_HOME"), g_hfc("HF_HUB_CACHE"), g_xdg("XDG_CACHE_HOME"),
         g_c("TELA_CACHE", (scratch / "cache_env").string()), g_gl("TELA_GPU_LIMIT", "80%"),
         g_od("TELA_OUTPUT_DIR", (scratch / "out_env").string()), g_crf("TELA_CRF", "19"),
         g_pp("TELA_PREVIEW_PROTO", "halfblock"), g_key("TELA_API_KEY", "sk-secret-never-leak");
@@ -2281,7 +2282,8 @@ int main(int argc, char** argv) {
         fs::create_directories(fake_home);
         check::EnvGuard g_home("HOME", fake_home.string()), g_up("USERPROFILE", fake_home.string()),
                                g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS"), g_tc("TELA_CACHE"),
-                               g_tv("TELA_VRAM_BUDGET"), g_gl("TELA_GPU_LIMIT"), g_tp("TELA_PRELOAD_CODECS");
+                               g_tv("TELA_VRAM_BUDGET"), g_gl("TELA_GPU_LIMIT"), g_tp("TELA_PRELOAD_CODECS"),
+                               g_hf("HF_HOME"), g_hfc("HF_HUB_CACHE"), g_xdg("XDG_CACHE_HOME");
 
         require(tela::parse::resolve_models_dir().empty(), "empty models dir when none exist");
         const std::string miss_doc = cli::format_doctor_text(cli::DoctorReport{}, false);
@@ -2380,7 +2382,8 @@ int main(int argc, char** argv) {
         fs::create_directories(mr_home);
         fs::create_directories(mr_cwd);
         check::EnvGuard g_home("HOME", mr_home.string()), g_up("USERPROFILE", mr_home.string()),
-                               g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS");
+                               g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS"),
+                               g_hf("HF_HOME"), g_hfc("HF_HUB_CACHE"), g_xdg("XDG_CACHE_HOME");
 
         require(tela::parse::is_bare_filename("foo.safetensors") && tela::parse::is_bare_filename("qwen2-tokenizer"),
                 "bare filenames detected");
@@ -2552,6 +2555,151 @@ int main(int argc, char** argv) {
         const cli::DoctorReport dr_iso = cli::collect_doctor_report(0, mr_explicit);
         require(dr_iso.roots.size() == 1 && dr_iso.roots[0].source == "explicit" && dr_iso.checkpoints.empty(),
                 "doctor --models isolates single root");
+
+        {
+          const fs::path hf_base = mr_base / "hf_case";
+          const fs::path hf_home = hf_base / "hf_home";
+          const fs::path hf_hub_custom = hf_base / "hub_custom";
+          const fs::path xdg_cache = hf_base / "xdg_cache";
+          check::EnvGuard gh1("HF_HUB_CACHE"), gh2("HF_HOME"), gh3("XDG_CACHE_HOME");
+
+          require(tela::parse::hf_hub_cache_root() == mr_home / ".cache" / "huggingface" / "hub",
+                  "hf_hub_cache_root defaults to ~/.cache/huggingface/hub");
+          tela::os::set_env("XDG_CACHE_HOME", xdg_cache.string().c_str());
+          require(tela::parse::hf_hub_cache_root() == xdg_cache / "huggingface" / "hub",
+                  "XDG_CACHE_HOME overrides ~/.cache for HF hub");
+          tela::os::set_env("HF_HOME", ("  \"" + hf_home.string() + "\"  ").c_str());
+          require(tela::parse::hf_hub_cache_root() == hf_home / "hub", "HF_HOME/hub trims quotes and overrides XDG");
+          tela::os::set_env("HF_HUB_CACHE", "'~/custom_hub'");
+          require(tela::parse::hf_hub_cache_root() == mr_home / "custom_hub", "HF_HUB_CACHE trims quotes and expands ~");
+          tela::os::set_env("HF_HUB_CACHE", hf_hub_custom.string().c_str());
+          require(tela::parse::hf_hub_cache_root() == hf_hub_custom, "HF_HUB_CACHE overrides HF_HOME");
+          tela::os::set_env("HF_HUB_CACHE", "off");
+          require(tela::parse::hf_hub_cache_root().empty(), "HF_HUB_CACHE=off disables HF cache");
+          tela::os::unset_env("HF_HUB_CACHE");
+          tela::os::set_env("HF_HOME", "none");
+          require(tela::parse::hf_hub_cache_root().empty(), "HF_HOME=none disables HF cache");
+          tela::os::set_env("HF_HOME", hf_home.string().c_str());
+
+          const fs::path hub = hf_home / "hub";
+          const fs::path comfy_repo = hub / "models--Comfy-Org--MiniMax-H3";
+          const fs::path snap_main = comfy_repo / "snapshots" / "aaa111";
+          const fs::path snap_v2 = comfy_repo / "snapshots" / "bbb222";
+          fs::create_directories(comfy_repo / "refs");
+          fs::create_directories(snap_main / "diffusion_models");
+          fs::create_directories(snap_main / "loras");
+          fs::create_directories(snap_v2 / "diffusion_models");
+          { std::ofstream(comfy_repo / "refs" / "main", std::ios::binary) << "  aaa111 \r\n"; }
+          { std::ofstream(comfy_repo / "refs" / "v2", std::ios::binary) << "bbb222\r\n"; }
+          { std::ofstream(comfy_repo / "refs" / "dangling", std::ios::binary) << "no_such_sha\n"; }
+          write_h3_stub(snap_main / "diffusion_models" / "hf_only_ckpt.safetensors", true, 4);
+          write_h3_stub(snap_v2 / "diffusion_models" / "hf_v2_ckpt.safetensors", true, 4);
+          { std::ofstream(snap_main / "loras" / "only_hf.safetensors") << "hf"; }
+          { std::ofstream(snap_main / "loras" / "only_comfy.safetensors") << "hf_shadowed"; }
+
+          const fs::path diffusers_repo = hub / "models--black-forest-labs--FLUX.1-dev";
+          const fs::path diffusers_snap = diffusers_repo / "snapshots" / "diff111";
+          fs::create_directories(diffusers_snap / "vae");
+          { std::ofstream(diffusers_snap / "model_index.json") << "{}"; }
+          { std::ofstream(diffusers_snap / "vae" / "config.json") << "{}"; }
+          { std::ofstream(diffusers_snap / "vae" / "diffusion_pytorch_model.safetensors") << "x"; }
+
+          const fs::path diffusers_vae_only = hub / "models--madebyollin--sdxl-vae";
+          const fs::path diffusers_vae_snap = diffusers_vae_only / "snapshots" / "dvae111";
+          fs::create_directories(diffusers_vae_snap / "vae");
+          { std::ofstream(diffusers_vae_snap / "vae" / "config.json") << "{}"; }
+
+          const fs::path flat_repo = hub / "models--ostris--ostris_h3_image_vae";
+          const fs::path flat_snap = flat_repo / "snapshots" / "ccc333";
+          fs::create_directories(flat_snap);
+          { std::ofstream(flat_snap / "flat_only_vae.safetensors") << "vae"; }
+          { std::ofstream(flat_snap / "shared.safetensors") << "flat_hf_should_lose"; }
+
+          std::error_code sym_ec;
+          fs::create_directory_symlink(hub / "nonexistent_target", hub / "models--broken--link", sym_ec);
+
+          const auto hf_roots = tela::parse::model_search_roots();
+          require(hf_roots.size() == 3 &&
+                      std::string_view(hf_roots[0].source) == "tela" &&
+                      std::string_view(hf_roots[1].source) == "comfyui" &&
+                      std::string_view(hf_roots[2].source) == "hf_cache" && hf_roots[2].dir == snap_main,
+                  "model_search_roots orders [tela, comfyui, hf_cache] and excludes Diffusers/flat/broken repos");
+          require(tela::parse::writable_models_dir() == mr_tela,
+                  "writable_models_dir never targets hf_cache");
+
+          require(tela::parse::resolve_model("only_hf.safetensors", "loras", hf_roots, "lora") ==
+                      snap_main / "loras" / "only_hf.safetensors",
+                  "bare filename resolves from ComfyUI-layout hf_cache root");
+          require(tela::parse::resolve_model("only_comfy.safetensors", "loras", hf_roots, "lora") ==
+                      mr_comfy / "loras" / "only_comfy.safetensors",
+                  "comfyui wins over hf_cache on bare filename collision");
+          require(tela::parse::resolve_model("flat_only_vae.safetensors", "vae", hf_roots, "vae") ==
+                      flat_snap / "flat_only_vae.safetensors",
+                  "bare filename falls back to detached-HEAD flat hf_cache snapshot");
+          const std::string_view multi_folders[2] = {"diffusion_models", "loras"};
+          require(tela::parse::resolve_model("shared.safetensors", multi_folders, hf_roots, "dwd_adapter") ==
+                      mr_tela / "loras" / "shared.safetensors",
+                  "multi-folder resolve checks all roots/folders before flat hf_cache fallback");
+          const std::string_view vae_names[] = {"flat_only_vae.safetensors"};
+          require(tela::parse::find_first_file(hf_roots, "vae", vae_names) == flat_snap / "flat_only_vae.safetensors",
+                  "find_first_file falls back to flat hf_cache snapshot");
+
+          require(tela::parse::resolve_model("Comfy-Org/MiniMax-H3/diffusion_models/hf_only_ckpt.safetensors",
+                                             "diffusion_models", hf_roots, "checkpoint") ==
+                      snap_main / "diffusion_models" / "hf_only_ckpt.safetensors",
+                  "org/repo/subpath resolves via CRLF refs/main in hf_cache");
+          require(tela::parse::resolve_model("Comfy-Org/MiniMax-H3@v2/diffusion_models/hf_v2_ckpt.safetensors",
+                                             "diffusion_models", hf_roots, "checkpoint") ==
+                      snap_v2 / "diffusion_models" / "hf_v2_ckpt.safetensors",
+                  "org/repo@rev/subpath resolves pinned ref in hf_cache");
+          require(tela::parse::resolve_model("Comfy-Org/MiniMax-H3@bbb222/diffusion_models/hf_v2_ckpt.safetensors",
+                                             "diffusion_models", hf_roots, "checkpoint") ==
+                      snap_v2 / "diffusion_models" / "hf_v2_ckpt.safetensors",
+                  "org/repo@sha/subpath resolves direct snapshot SHA in hf_cache");
+          require(tela::parse::resolve_model("ostris/ostris_h3_image_vae/", "vae", hf_roots, "vae") == flat_snap &&
+                      tela::parse::resolve_model("Comfy-Org/MiniMax-H3/diffusion_models/", "diffusion_models", hf_roots, "checkpoint") ==
+                          snap_main / "diffusion_models",
+                  "org/repo/ and org/repo/subdir/ handle trailing slash consistently");
+          require(tela::parse::resolve_hf_hub_entry(hub, "Comfy-Org/MiniMax-H3@missing/diffusion_models/hf_only_ckpt.safetensors").empty() &&
+                      tela::parse::resolve_hf_hub_entry(hub, "Comfy-Org/MiniMax-H3@dangling/diffusion_models/hf_only_ckpt.safetensors").empty() &&
+                      tela::parse::resolve_hf_hub_entry(hub, "Comfy-Org/MiniMax-H3@v1@v2/diffusion_models/hf_only_ckpt.safetensors").empty(),
+                  "missing, dangling, or double-@ explicit rev fails cleanly");
+          require(tela::parse::resolve_hf_hub_entry(hub, "Comfy-Org/MiniMax-H3/../../etc/passwd").empty(),
+                  "path traversal inside HF subpath rejected");
+
+          {
+            const fs::path orig_cwd = fs::current_path();
+            struct CwdGuard { fs::path p; ~CwdGuard() { std::error_code ec; fs::current_path(p, ec); } } cg{orig_cwd};
+            fs::create_directories(mr_cwd / "ostris" / "ostris_h3_image_vae");
+            fs::current_path(mr_cwd);
+            require(tela::parse::resolve_model("ostris/ostris_h3_image_vae", "vae", hf_roots, "vae") ==
+                        fs::path("ostris/ostris_h3_image_vae"),
+                    "existing local relative path wins over HF cache org/repo");
+          }
+
+          require(tela::parse::resolve_model("Comfy-Org/MiniMax-H3/diffusion_models/hf_only_ckpt.safetensors",
+                                             "diffusion_models", iso_roots, "checkpoint") ==
+                      fs::path("Comfy-Org/MiniMax-H3/diffusion_models/hf_only_ckpt.safetensors"),
+                  "--models isolation disables org/repo hf_cache fallback");
+          require(!check::error_of([&] {
+                    (void)tela::parse::resolve_model("flat_only_vae.safetensors", "vae", iso_roots, "vae");
+                  }).empty(),
+                  "--models isolation disables bare filename hf_cache fallback");
+
+          {
+            const fs::path hf_only_home = hf_base / "hf_only_home";
+            fs::create_directories(hf_only_home);
+            check::EnvGuard gh_only_h("HOME", hf_only_home.string()), gh_only_u("USERPROFILE", hf_only_home.string());
+            require(tela::parse::resolve_models_dir() == snap_main &&
+                        tela::parse::writable_models_dir() == hf_only_home / ".tela" / "models",
+                    "hf_cache-only fallback populates resolve_models_dir while keeping writable_models_dir on ~/.tela/models");
+          }
+
+          const cli::DoctorReport dr_hf = cli::collect_doctor_report(0);
+          require(dr_hf.roots.size() == 3 && dr_hf.roots[2].source == "hf_cache" && dr_hf.checkpoints.size() == 3 &&
+                      dr_hf.env_overrides.count("HF_HOME") == 1,
+                  "doctor surfaces hf_cache root, cached checkpoint, and HF_HOME override");
+        }
       }
       {
         const model::Options kf = parse({"first-frame=start.png", "last-frame=end.png"});

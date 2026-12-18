@@ -26,11 +26,12 @@ Override version or prefix with `TELA_VERSION` (default `latest`) and `TELA_INST
 
 `tela` resolves bare model filenames across ordered model roots with zero symlinks:
 
-1. `$TELA_MODELS` (default `~/.tela/models`) is the primary root and the only default write target (`tela refmod` writes here, never into ComfyUI).
+1. `$TELA_MODELS` (default `~/.tela/models`) is the primary root and the only default write target (`tela refmod` writes here, never into ComfyUI or the HuggingFace cache).
 2. `$COMFYUI_MODELS` is an optional read-only fallback. When unset, `tela` auto-discovers `~/ComfyUI/models` (and `%USERPROFILE%\Documents\ComfyUI\models` on Windows). Set `COMFYUI_MODELS` to a `models/` directory, a ComfyUI root (`~/ComfyUI`), or a Windows Portable root (`D:\ComfyUI_windows_portable`), or set `COMFYUI_MODELS=off` to disable fallback.
-3. Passing `--models <dir>` enforces strict single-root isolation with no ComfyUI fallback.
-4. Explicit paths (`/abs/file.safetensors`, `./local.safetensors`, `../file.safetensors`, `C:\file.safetensors`) bypass root search and load directly with zero fallback. Bare filenames (`--checkpoint foo.safetensors`, `--lora bar.safetensors`, `--refmod hero`) search the active roots in order and log the winning path and source.
-5. **Direct HuggingFace & Civitai URLs:** Any model flag (`--checkpoint`, `--lora`, `--upscaler`, `--video-vae`, `--text-encoder`, `--refmod`, `--controlnet`, `--dial`, etc.) accepts a direct `https://huggingface.co/...`, `hf://<owner>/<repo>[@<rev>]/<path>`, or `https://civitai.com/models/<id>[?modelVersionId=<vid>]` (`civitai.red` and `/api/download/models/<vid>` also work) URL. `tela` downloads it once into `<models>/<folder>/<filename>` (resumable `.part` + atomic rename, SHA256-verified on Civitai) and reuses the local cache on every subsequent run:
+3. **HuggingFace Hub cache** (`$HF_HUB_CACHE` → `$HF_HOME/hub` → `$XDG_CACHE_HOME/huggingface/hub` → `~/.cache/huggingface/hub`) is a read-only fallback after ComfyUI (`HF_HUB_CACHE=off` or `HF_HOME=off` disables it). Bare filenames resolve in cached ComfyUI-layout and flat snapshots, repo specs (`org/repo[@rev][/subpath]`) resolve directly into cached snapshots, and `hf://` / `https://huggingface.co/...` URLs reuse cached snapshot files with zero download.
+4. Passing `--models <dir>` enforces strict single-root isolation with no ComfyUI or HuggingFace cache fallback.
+5. Explicit paths (`/abs/file.safetensors`, `./local.safetensors`, `../file.safetensors`, `C:\file.safetensors`) bypass root search and load directly with zero fallback. Bare filenames (`--checkpoint foo.safetensors`, `--lora bar.safetensors`, `--refmod hero`) search the active roots in order and log the winning path and source.
+6. **Direct HuggingFace & Civitai URLs:** Any model flag (`--checkpoint`, `--lora`, `--upscaler`, `--video-vae`, `--text-encoder`, `--refmod`, `--controlnet`, `--dial`, etc.) accepts a direct `https://huggingface.co/...`, `hf://<owner>/<repo>[@<rev>]/<path>`, or `https://civitai.com/models/<id>[?modelVersionId=<vid>]` (`civitai.red` and `/api/download/models/<vid>` also work) URL. `tela` downloads it once into `<models>/<folder>/<filename>` (resumable `.part` + atomic rename, SHA256-verified on Civitai) and reuses the local cache on every subsequent run:
 
 ```bash
 tela render \
@@ -1078,7 +1079,7 @@ python3 tools/calibrate_plato_key.py \
 
 | Flag | Default | Values & Purpose |
 |---|---|---|
-| `--models <dir>` | `$TELA_MODELS` → `$COMFYUI_MODELS` / `~/ComfyUI/models` | Strict single-root model directory override (disables ComfyUI fallback); expects `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/`, `plato_keys/` |
+| `--models <dir>` | `$TELA_MODELS` → `$COMFYUI_MODELS` → HuggingFace Hub cache | Strict single-root model directory override (disables ComfyUI and HuggingFace cache fallback); expects `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `refmods/`, `plato_keys/` |
 | `--preset <name\|path>` | `default` | Named preset in `presets/` (e.g. `anyflow2-ref2va`, `anyflow2-t2va`, `viggle-remake`, `ideogram4.6`) or path to a `key=value` preset file; omitting both `--checkpoint` and `--preset` auto-loads `presets/default.txt` (default checkpoint, 6-step Pika LoRA, knots, `spark=on`) and logs it at startup |
 | `--checkpoint <file>` | preset default | DiT `.safetensors` checkpoint (`MiniMax-H3` INT4/NVFP4/INT8, `Viggle Remake`, or `Ideogram 4.6 dev` INT8/BF16 — auto-probed by tensor layout) |
 | `--text-encoder <path>` | auto in `text_encoders/` (H3: `nvfp4_awq` → `nvfp4` on Blackwell, then `int4` → `int8_convrot` → `bf16`; Ideogram 4.6: `qwen3vl_8b_int8_convrot` or `bf16` with `text=bf16`) | Qwen3-VL text encoder override (`.safetensors` file or sharded Hugging Face directory); auto-sizes `2B / 4B / 8B / 32B` dimensions from the checkpoint header (on H3, `hidden != 5120` requires `--plato-key`; Ideogram 4.6 taps 13 layers of `Qwen3-VL-8B` directly) |
@@ -1180,6 +1181,7 @@ Explicit CLI flags override environment variables.
 |---|---|---|
 | `TELA_MODELS` | `~/.tela/models` | Primary model root and default write target (`refmods/`). Bare filenames search here first. Overridden by `--models`. |
 | `COMFYUI_MODELS` | `~/ComfyUI/models` (plus `%USERPROFILE%\Documents\ComfyUI\models` on Windows) | Optional read-only fallback root for ComfyUI weights. Accepts a `models/` folder, a ComfyUI root, or a Windows Portable root; set `off` or `none` to disable. Ignored when `--models` is passed. |
+| `HF_HUB_CACHE` / `HF_HOME` | `~/.cache/huggingface/hub` (or `$XDG_CACHE_HOME/huggingface/hub`) | Read-only fallback after ComfyUI for locally cached HuggingFace snapshots (bare filenames, `org/repo[@rev][/subpath]`, and `hf://` / `huggingface.co` URL cache hits). Set `off` or `none` to disable. Ignored when `--models` is passed. |
 | `TELA_CACHE` | `~/.cache/tela`, fallback `<tmp>/tela` | Cache root for auto-calibrated DiT weights in `w4a4/` and `nvfp4/`, and packed W4A16 text encoder weights in `text-w4a16/`. |
 | `TELA_OUTPUT_DIR` | `~/tela-output` | Output folder used when `-o` is omitted on `tela render`. |
 | `TELA_OUTPUT_NAME` | `%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%` | Default ComfyUI-style filename template when `-o` is omitted or a directory. Overridden by `--name`. |

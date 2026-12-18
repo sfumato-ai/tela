@@ -292,7 +292,8 @@ void test_resolve_options_and_pack(const fs::path& dir) {
     fs::create_directories(rm_comfy / "refmods");
     fs::create_directories(rm_cwd);
     check::EnvGuard g_home("HOME", rm_home.string()), g_up("USERPROFILE", rm_home.string()),
-                           g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS");
+                           g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS"),
+                           g_hf("HF_HOME"), g_hfc("HF_HUB_CACHE"), g_xdg("XDG_CACHE_HOME");
 
     const fs::path comfy_rm = rm_comfy / "refmods" / "comfy_hero.safetensors";
     refmod::save(comfy_rm, std::span(&img, 1));

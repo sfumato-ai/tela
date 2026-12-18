@@ -10,10 +10,17 @@ namespace tela::parse { struct ModelRoot; }
 
 namespace tela::fetch {
 
+struct HfHubRef {
+  std::string org, repo, rev, subpath;
+  bool explicit_rev = false;
+  bool empty() const noexcept { return org.empty() || repo.empty(); }
+};
+
 struct ParsedUrl {
   enum class Host { huggingface, civitai };
   Host host = Host::huggingface;
   std::string url, filename, civitai_version_id;
+  HfHubRef hf_ref{};
 };
 
 struct CivitaiAsset {

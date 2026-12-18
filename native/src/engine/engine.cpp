@@ -309,14 +309,8 @@ const Family* probe_family_or_throw(const fs::path& path) {
 fs::path resolve_quantize_input(const Options& opts) {
   const auto roots = parse::model_search_roots(opts.has_explicit_models ? opts.models : fs::path{});
   if (opts.checkpoint.empty()) return resolve_checkpoint(opts, nullptr);
-  if (fetch::is_url(parse::utf8_from_path(opts.checkpoint)))
-    return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint");
-  if (!parse::is_bare_filename(opts.checkpoint)) return opts.checkpoint;
-  try {
-    return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint");
-  } catch (...) {
-    return parse::resolve_model(opts.checkpoint, "text_encoders", roots, "checkpoint");
-  }
+  static constexpr std::string_view k_folders[2] = {"diffusion_models", "text_encoders"};
+  return parse::resolve_model(opts.checkpoint, k_folders, roots, "checkpoint");
 }
 
 }
@@ -342,7 +336,8 @@ fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::Mode
   if (spec.empty()) throw parse::ValidationError("upscaler: checkpoint is empty", "upscaler");
   if (fetch::is_url(parse::utf8_from_path(spec)))
     return parse::resolve_model(spec, "diffusion_models", roots, "upscaler", true, emit_log);
-  if (!parse::is_bare_filename(spec)) return spec;
+  if (!parse::is_bare_filename(spec))
+    return parse::resolve_model(spec, "diffusion_models", roots, "upscaler", true, emit_log);
   std::error_code ec;
   for (const char* folder : {"diffusion_models", "upscale_models"}) {
     for (const parse::ModelRoot& rt : roots) {

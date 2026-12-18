@@ -72,7 +72,8 @@ Bare filenames resolve in order:
 1. `--models <dir>` — strict single-root override (disables fallback).
 2. `$TELA_MODELS` (default `~/.tela/models`) — primary root and the only write target (`tela refmod` writes to `refmods/`).
 3. `$COMFYUI_MODELS` (auto-discovers `~/ComfyUI/models`, or `%USERPROFILE%\Documents\ComfyUI\models` on Windows) — read-only fallback (`COMFYUI_MODELS=off` disables).
-4. Explicit paths (`/abs/...`, `./...`) load directly with zero search.
+4. HuggingFace Hub cache (`$HF_HUB_CACHE` → `$HF_HOME/hub` → `$XDG_CACHE_HOME/huggingface/hub` → `~/.cache/huggingface/hub`) — read-only fallback after ComfyUI for bare filenames, `org/repo[@rev][/subpath]`, and `hf://` / `huggingface.co` URL cache hits (`HF_HUB_CACHE=off` or `HF_HOME=off` disables).
+5. Explicit paths (`/abs/...`, `./...`) load directly with zero search.
 
 Expected subfolders under a root: `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `model_patches/`, `refmods/`, `plato_keys/`.
 
@@ -95,6 +96,6 @@ tela --version && tela doctor --json
 
 Environment variables (CLI flags always override env):
 
-- `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `TELA_CACHE` (`~/.cache/tela`)
+- `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `HF_HUB_CACHE` / `HF_HOME` (`~/.cache/huggingface/hub`, `off` disables), `TELA_CACHE` (`~/.cache/tela`)
 - `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME` (`%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%`), `TELA_OVERWRITE` (`0`)
 - `TELA_CRF` (`16`, `0..51`), `TELA_VIDEO_CODEC` (`libx264`, `h264_nvenc`, or `auto`), `TELA_VIDEO_PRESET` (`p1..p7` or `x264` preset), `TELA_VRAM_BUDGET` (`auto`), `TELA_RAM_BUDGET` (`auto`), `TELA_SPILL_DIR`, `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto`), `TELA_API_KEY` (optional `tela serve` auth key), `TELA_OFFLINE` (`0`, disable URL downloads), `HF_TOKEN` / `CIVITAI_TOKEN` (optional gated URL auth), `NO_COLOR`

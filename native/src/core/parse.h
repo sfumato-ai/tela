@@ -330,6 +330,33 @@ inline bool is_bare_filename(const std::filesystem::path& p) {
   return s != "." && s != ".." && s.find('\\') == std::string::npos && !has_drive_prefix(s);
 }
 
+inline bool is_explicit_relative_spec(std::string_view raw) noexcept {
+  return raw == "." || raw == ".." ||
+         (raw.size() >= 2 && raw[0] == '.' && (raw[1] == '/' || raw[1] == '\\')) ||
+         (raw.size() >= 3 && raw[0] == '.' && raw[1] == '.' && (raw[2] == '/' || raw[2] == '\\'));
+}
+
+inline bool is_readonly_model_source(const char* source) noexcept {
+  if (!source) return false;
+  const std::string_view sv(source);
+  return sv == "comfyui" || sv == "hf_cache";
+}
+
+inline bool is_isolated_roots(std::span<const ModelRoot> roots) noexcept {
+  return roots.size() == 1 && roots[0].source && std::string_view(roots[0].source) == "explicit";
+}
+
+inline bool is_safe_path_component(std::string_view s) noexcept {
+  if (s.empty() || s == "." || s == "..") return false;
+  for (unsigned char c : s)
+    if (c < 0x20u || c == 0x7fu || c == '/' || c == '\\' || c == ':') return false;
+  return true;
+}
+
+inline bool is_safe_hf_id(std::string_view s) noexcept {
+  return is_safe_path_component(s) && s.find('@') == std::string_view::npos;
+}
+
 inline std::string_view trim_env_value(std::string_view s) noexcept {
   constexpr std::string_view k_ws = " \t\r\n";
   const std::size_t a = s.find_first_not_of(k_ws);
@@ -343,8 +370,7 @@ inline std::string_view trim_env_value(std::string_view s) noexcept {
   return s;
 }
 
-inline std::filesystem::path expand_env_path(std::string_view raw) {
-  const std::string_view s = trim_env_value(raw);
+inline std::filesystem::path expand_trimmed_env_path(std::string_view s) {
   if (s.empty()) return {};
   if (s == "~") return os::home_dir();
   if (s.size() >= 2 && s[0] == '~' && (s[1] == '/' || s[1] == '\\')) {
@@ -352,6 +378,10 @@ inline std::filesystem::path expand_env_path(std::string_view raw) {
       return home / path_from_utf8(s.substr(2));
   }
   return path_from_utf8(s);
+}
+
+inline std::filesystem::path expand_env_path(std::string_view raw) {
+  return expand_trimmed_env_path(trim_env_value(raw));
 }
 
 inline std::filesystem::path normalize_comfy_models(const std::filesystem::path& p) {
@@ -363,6 +393,14 @@ inline std::filesystem::path normalize_comfy_models(const std::filesystem::path&
   if (fs::is_directory(p / "ComfyUI" / "models", ec)) return p / "ComfyUI" / "models";
   return p;
 }
+
+std::filesystem::path hf_hub_cache_root();
+std::filesystem::path resolve_hf_snapshot_dir(const std::filesystem::path& repo_dir, std::string_view rev = "main",
+                                              bool allow_latest_fallback = true);
+std::filesystem::path resolve_hf_hub_entry(const std::filesystem::path& hub_root, const fetch::HfHubRef& ref);
+std::filesystem::path resolve_hf_hub_entry(const std::filesystem::path& hub_root, std::string_view spec);
+std::vector<std::filesystem::path> hf_hub_snapshot_roots(const std::filesystem::path& hub_root,
+                                                         bool comfy_layout_only = false);
 
 inline std::filesystem::path writable_models_dir(const std::filesystem::path& explicit_dir = {}) {
   if (!explicit_dir.empty()) return explicit_dir;
@@ -380,13 +418,15 @@ inline std::vector<ModelRoot> model_search_roots(const std::filesystem::path& ex
   const std::string comfy_low = ascii_lower(comfy_sv);
   if (comfy_low != "off" && comfy_low != "none") {
     if (!comfy_sv.empty()) {
-      candidates.push_back({normalize_comfy_models(expand_env_path(comfy_sv)), "comfyui"});
+      candidates.push_back({normalize_comfy_models(expand_trimmed_env_path(comfy_sv)), "comfyui"});
     } else if (const fs::path home = os::home_dir(); !home.empty()) {
       candidates.push_back({home / "ComfyUI" / "models", "comfyui"});
       if constexpr (os::k_is_windows)
         candidates.push_back({home / "Documents" / "ComfyUI" / "models", "comfyui"});
     }
   }
+  for (fs::path& snap : hf_hub_snapshot_roots(hf_hub_cache_root(), true))
+    candidates.push_back({std::move(snap), "hf_cache"});
   std::vector<ModelRoot> roots;
   std::error_code ec;
   for (ModelRoot& c : candidates) {
@@ -400,30 +440,57 @@ inline std::vector<ModelRoot> model_search_roots(const std::filesystem::path& ex
   return roots;
 }
 
-inline std::filesystem::path resolve_model(const std::filesystem::path& spec, std::string_view folder,
+inline std::filesystem::path resolve_model(const std::filesystem::path& spec,
+                                           std::span<const std::string_view> folders,
                                            std::span<const ModelRoot> roots, std::string_view role,
                                            bool required = true, bool emit_log = true) {
   namespace fs = std::filesystem;
   if (spec.empty()) return spec;
+  const std::string_view primary_folder = folders.empty() ? std::string_view{} : folders.front();
   const std::string raw = utf8_from_path(spec);
-  if (fetch::is_url(raw)) return fetch::resolve_url(raw, folder, roots, role, emit_log);
+  if (fetch::is_url(raw)) return fetch::resolve_url(raw, primary_folder, roots, role, emit_log);
+  const bool isolated = is_isolated_roots(roots);
+  std::error_code ec;
   if (!is_bare_filename(spec)) {
+    if (!isolated && !spec.is_absolute() && !has_drive_prefix(raw) && !is_explicit_relative_spec(raw) &&
+        !(fs::exists(spec, ec) && !ec)) {
+      if (const fs::path hf_hit = resolve_hf_hub_entry(hf_hub_cache_root(), raw); !hf_hit.empty()) {
+        if (emit_log) log("model", std::string(role) + "=" + utf8_from_path(hf_hit) + " [hf_cache]");
+        return hf_hit;
+      }
+    }
     if (emit_log) log("model", std::string(role) + "=" + raw + " [path]");
     return spec;
   }
-  std::error_code ec;
   fs::path hit;
   const char* hit_src = nullptr;
   std::string shadows, tried;
-  const fs::path sub = path_from_utf8(folder);
-  for (const ModelRoot& r : roots) {
-    const fs::path cand = r.dir / sub / spec;
-    if (fs::exists(cand, ec) && !ec) {
-      if (hit.empty()) { hit = cand; hit_src = r.source; }
-      else { if (!shadows.empty()) shadows += ", "; shadows += utf8_from_path(cand); }
-    } else {
+  for (const std::string_view folder : folders) {
+    const fs::path sub = path_from_utf8(folder);
+    for (const ModelRoot& r : roots) {
+      const fs::path cand = r.dir / sub / spec;
+      if (fs::exists(cand, ec) && !ec) {
+        if (hit.empty()) { hit = cand; hit_src = r.source; }
+        else { if (!shadows.empty()) shadows += ", "; shadows += utf8_from_path(cand); }
+      } else {
+        if (!tried.empty()) tried += ", ";
+        tried += utf8_from_path(cand) + " [" + r.source + "]";
+      }
+    }
+    if (!hit.empty()) break;
+  }
+  if (hit.empty() && !isolated) {
+    const fs::path hf_root = hf_hub_cache_root();
+    for (const fs::path& snap : hf_hub_snapshot_roots(hf_root, false)) {
+      const fs::path cand = snap / spec;
+      if (fs::exists(cand, ec) && !ec) {
+        if (hit.empty()) { hit = cand; hit_src = "hf_cache"; }
+        else { if (!shadows.empty()) shadows += ", "; shadows += utf8_from_path(cand); }
+      }
+    }
+    if (hit.empty() && !hf_root.empty() && fs::is_directory(hf_root, ec) && !ec) {
       if (!tried.empty()) tried += ", ";
-      tried += utf8_from_path(cand) + " [" + r.source + "]";
+      tried += utf8_from_path(hf_root) + " [hf_cache]";
     }
   }
   if (!hit.empty()) {
@@ -433,24 +500,50 @@ inline std::filesystem::path resolve_model(const std::filesystem::path& spec, st
     }
     return hit;
   }
-  if (!required) return roots.empty() ? spec : roots.front().dir / sub / spec;
+  if (!required) return roots.empty() ? spec : roots.front().dir / path_from_utf8(primary_folder) / spec;
   throw std::runtime_error(std::string(role) + " '" + utf8_from_path(spec) + "' not found" +
                            (tried.empty() ? " (set TELA_MODELS or pass --models)" : " (searched: " + tried + ")"));
 }
 
-inline std::filesystem::path find_first_file(std::span<const ModelRoot> roots, std::string_view folder,
+inline std::filesystem::path resolve_model(const std::filesystem::path& spec, std::string_view folder,
+                                           std::span<const ModelRoot> roots, std::string_view role,
+                                           bool required = true, bool emit_log = true) {
+  const std::string_view f[1] = {folder};
+  return resolve_model(spec, std::span<const std::string_view>(f, 1), roots, role, required, emit_log);
+}
+
+inline std::filesystem::path find_first_file(std::span<const ModelRoot> roots,
+                                             std::span<const std::string_view> folders,
                                              std::span<const std::string_view> names) {
   std::error_code ec;
-  const std::filesystem::path sub = path_from_utf8(folder);
-  for (const std::string_view name : names) {
-    const std::filesystem::path leaf = path_from_utf8(name);
-    for (const ModelRoot& rt : roots) {
-      if (rt.dir.empty()) continue;
-      const std::filesystem::path cand = rt.dir / sub / leaf;
-      if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
+  for (const std::string_view folder : folders) {
+    const std::filesystem::path sub = path_from_utf8(folder);
+    for (const std::string_view name : names) {
+      const std::filesystem::path leaf = path_from_utf8(name);
+      for (const ModelRoot& rt : roots) {
+        if (rt.dir.empty()) continue;
+        const std::filesystem::path cand = rt.dir / sub / leaf;
+        if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
+      }
+    }
+  }
+  if (!is_isolated_roots(roots)) {
+    const auto snaps = hf_hub_snapshot_roots(hf_hub_cache_root(), false);
+    for (const std::string_view name : names) {
+      const std::filesystem::path leaf = path_from_utf8(name);
+      for (const std::filesystem::path& snap : snaps) {
+        const std::filesystem::path cand = snap / leaf;
+        if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
+      }
     }
   }
   return {};
+}
+
+inline std::filesystem::path find_first_file(std::span<const ModelRoot> roots, std::string_view folder,
+                                             std::span<const std::string_view> names) {
+  const std::string_view f[1] = {folder};
+  return find_first_file(roots, std::span<const std::string_view>(f, 1), names);
 }
 
 inline std::filesystem::path resolve_models_dir(const std::filesystem::path& explicit_dir = {}) {
