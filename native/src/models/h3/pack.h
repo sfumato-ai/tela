@@ -128,4 +128,6 @@ void validate_mask_bridge_span(int resolved_frame_index, int guide_frames, int t
 
 layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prompt& prompt_neg);
 
+void check_cfg_supported(float cfg_scale, const Prompt& prompt_neg);
+
 }

@@ -490,6 +490,19 @@ void test_ffmpeg_cli_preflight(const TempDir& tmp) {
           "doctor --json must not crash on invalid TELA_FFMPEG (rc=" + std::to_string(c_doc) + "): " + o_doc);
 }
 
+void test_cfg_requires_prompt_neg() {
+  const engine::Prompt empty_neg{};
+  engine::Prompt filled_neg{};
+  filled_neg.states.assign(2, __nv_bfloat16(0.f));
+  const std::string no_neg = check::error_of([&] { engine::check_cfg_supported(5.f, empty_neg); });
+  require(no_neg.find("--prompt-neg") != std::string::npos,
+          "cfg>1 without prompt-neg must fail fast, got: " + no_neg);
+  require(check::error_of([&] { engine::check_cfg_supported(5.f, filled_neg); }).empty(),
+          "cfg>1 with prompt-neg must stay accepted");
+  require(check::error_of([&] { engine::check_cfg_supported(1.f, empty_neg); }).empty(),
+          "cfg=1 must stay accepted without prompt-neg");
+}
+
 }
 
 int main() {
@@ -499,6 +512,7 @@ int main() {
       if (std::string_view(f.name) == "h3") fam = &f;
     require(fam != nullptr && fam->validate != nullptr, "h3 family available");
     TempDir tmp("tela_failfast_guards");
+    test_cfg_requires_prompt_neg();
     test_validate_matrix(*fam, tmp);
     test_windowed_attention_and_vram_invariants();
     test_geometry_and_cli_guards(tmp);

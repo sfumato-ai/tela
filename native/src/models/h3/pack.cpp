@@ -204,12 +204,12 @@ std::span<const Sheet> encoded_sheets(const Encoded& e) {
 }
 
 void set_cfg_fields(model::Request& r, const Encoded& e, float cfg_scale) {
-  if (cfg_scale > 1.0f && !e.prompt_neg.states.empty()) {
-    r.text_uncond = e.prompt_neg.states;
-    r.layout_uncond = build_uncond_layout(r.layout, e.prompt_neg);
-    if (r.layout_no_kf.rows > 0) r.layout_uncond_no_kf = build_uncond_layout(r.layout_no_kf, e.prompt_neg);
-    r.cfg_scale = cfg_scale;
-  }
+  if (cfg_scale <= 1.0f) return;
+  check_cfg_supported(cfg_scale, e.prompt_neg);
+  r.text_uncond = e.prompt_neg.states;
+  r.layout_uncond = build_uncond_layout(r.layout, e.prompt_neg);
+  if (r.layout_no_kf.rows > 0) r.layout_uncond_no_kf = build_uncond_layout(r.layout_no_kf, e.prompt_neg);
+  r.cfg_scale = cfg_scale;
 }
 
 void check_knots(const std::vector<float>& knots, std::string_view who) {
@@ -1438,6 +1438,14 @@ layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prom
     row_cursor += n;
   }
   return layout::regroup(segments, positions, prompt_neg.tags);
+}
+
+void check_cfg_supported(float cfg_scale, const Prompt& prompt_neg) {
+  if (cfg_scale > 1.0f && prompt_neg.states.empty())
+    throw engine::ValidationError(
+        "--cfg > 1 requires --prompt-neg: the CFG pass is built from the negative prompt, so without it --cfg is "
+        "ignored, guidance stays linear and --slg has no effect",
+        "cfg");
 }
 
 }
