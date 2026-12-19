@@ -276,9 +276,8 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
   if (lu.active() && (parsed.stop_after_step > 0 || parsed.pack.resume_step > 0))
     throw engine::ValidationError("latent-upscaler: cannot be combined with --stop-after-step or --resume-step",
                                   "latent-upscaler");
-  if (lu.active() && (parsed.pack.is_remake || parsed.pack.has_audio_window()))
-    throw engine::ValidationError("latent-upscaler: cannot be combined with --remake or --audio START-END window",
-                                  "latent-upscaler");
+  if (lu.active() && parsed.pack.is_remake)
+    throw engine::ValidationError("latent-upscaler: cannot be combined with --remake", "latent-upscaler");
   if (lu.active() && parsed.pack.is_facefix)
     throw engine::ValidationError("latent-upscaler: cannot be combined with --facefix", "latent-upscaler");
   const bool stage2_mask_lock =

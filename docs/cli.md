@@ -529,8 +529,11 @@ tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
 #   :denoise=<d>    refine mode denoise strength, or start sigma in (0, 1] for TaoMate-RefVSR (default 0.5)
 #   :steps=<1|2>    Euler step count for TaoMate-RefVSR upsamplers (default 2)
 #   off | none      disable
-# Split mode cannot be combined with --denoise < 1.0, --dwd-adapter, --remake, --audio START-END,
+# Split mode cannot be combined with --denoise < 1.0, --dwd-adapter, --remake,
 # --stop-after-step or --resume-step.
+# A pinned audio window (--audio <path>:START-END) survives the lift: both stages sample the window
+# rows from the forced soundtrack, and the seam splice runs once at the final decode, so a continued
+# segment keeps its audio lock at the lifted size.
 # Split mode stops stage 1 at S1 and cannot be combined with --window-frames > 0
 # (refine and upscale-only do window, and windowed clips also need --cfg 1.0).
 #   windowed 960x544 (--window-frames 209 --window-overlap 39): DiT 94.2 s, total 111.5 s, peak_mib 23469

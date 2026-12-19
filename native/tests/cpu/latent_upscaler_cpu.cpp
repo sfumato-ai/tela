@@ -191,7 +191,6 @@ void test_validation_guards_and_http_policy() {
   check_err({"latent-upscaler=up.safetensors:2+1", "stop-after-step=1"}, "lu + stop");
   check_err({"latent-upscaler=up.safetensors:2+1", "resume-step=1", "canvas=x.safetensors"}, "lu + resume");
   check_err({"latent-upscaler=up.safetensors:2+1", "remake=on"}, "lu + remake");
-  check_err({"latent-upscaler=up.safetensors:2+1", "audio=forced:0.5s-2.0s"}, "lu + audio window");
   check_err({"latent-upscaler=up.safetensors:2+1", "steps=6"}, "lu steps mismatch");
   check_err({"latent-upscaler=up.safetensors:2+1", "denoise=0.7"}, "lu split + denoise < 1");
   check_err({"resume-step=2"}, "resume without canvas");
@@ -227,6 +226,17 @@ void test_validation_guards_and_http_policy() {
             "lu split + facefix");
   check_err({"latent-upscaler=up.safetensors:denoise=0.45", "steps=4", lock_canvas, lock_mask, "facefix=on"},
             "lu refine + facefix");
+  check_ok({"latent-upscaler=up.safetensors:2+1", "steps=3", "audio=forced:0.5s-2.0s"},
+           "lu split accepts a pinned --audio window");
+  check_ok({"latent-upscaler=up.safetensors:denoise=0.45", "steps=4", "audio=forced:0.5s-2.0s"},
+           "lu refine accepts a pinned --audio window");
+  check_ok({"latent-upscaler=up.safetensors:2+1", "steps=3", lock_canvas, lock_mask, "audio=forced:0.5s-2.0s"},
+           "lu split accepts a continuation canvas lock plus audio window");
+  check_ok({"latent-upscaler=up.safetensors:denoise=0.45", "steps=4", lock_canvas, lock_mask,
+            "audio=forced:0.5s-2.0s"},
+           "lu refine accepts a continuation canvas lock plus audio window");
+  check_err({"latent-upscaler=up.safetensors:2+1", "steps=3", "audio=forced:0.5s-2.0s", "remake=on"},
+            "lu + remake still rejected with an audio window");
   {
     const std::vector<std::string_view> v = {"latent-upscaler=up.safetensors:6+2", "steps=8"};
     const engine::Options common = engine::parse(v);
