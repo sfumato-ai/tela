@@ -93,6 +93,13 @@ void tela_cancel(tela_engine* engine) {
   if (engine) engine->cancelled.store(true, std::memory_order_release);
 }
 
+void tela_progress_pass(const tela_engine* engine, int* pass, int* passes) {
+  int current = 0, total = 1;
+  if (engine && engine->pipeline) engine->pipeline->sample_pass(&current, &total);
+  if (pass) *pass = current;
+  if (passes) *passes = total;
+}
+
 int tela_get_audio_latent(const tela_engine* engine, const float** data, size_t* floats, int shape[4], int* ndim) {
   if (!engine || !data) {
     return guarded(open_error, [] { throw std::runtime_error("tela_get_audio_latent: engine and data must not be NULL"); });

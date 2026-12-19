@@ -734,6 +734,8 @@ class H3Pipeline final : public engine::Pipeline {
     if (!s.two_stage.active) prep_guard = start_decode_prefetch();
 
     model::Result dit_result;
+    sample_pass_.store(0, std::memory_order_relaxed);
+    sample_passes_.store(s.sample_passes, std::memory_order_relaxed);
     if (!s.two_stage.skip_stage1_dit) dit_result = run_dit(s, in, stream, out);
     if (s.two_stage.active) {
       const bool run_stage2 =
@@ -741,6 +743,8 @@ class H3Pipeline final : public engine::Pipeline {
       s.two_stage.active = false;
       prep_guard = start_decode_prefetch();
       if (run_stage2) {
+        s.sample_pass = s.two_stage.skip_stage1_dit ? 0 : 1;
+        sample_pass_.store(s.sample_pass, std::memory_order_relaxed);
         const double s1_refiner = dit_result.refiner_ms, s1_sample = out.sample_ms, s1_restore = out.restore_ms;
         std::vector<double> s1_steps = std::move(dit_result.step_ms);
         dit_result = run_dit(s, in, stream, out);
@@ -778,6 +782,11 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_flag_ = flag; }
+
+  void sample_pass(int* pass, int* passes) const noexcept override {
+    if (pass) *pass = sample_pass_.load(std::memory_order_relaxed);
+    if (passes) *passes = sample_passes_.load(std::memory_order_relaxed);
+  }
 
   void free_vram(cudaStream_t stream) override {
     if (stream) gpu::sync_setup(stream);
@@ -1324,6 +1333,8 @@ class H3Pipeline final : public engine::Pipeline {
   bool dit_load_pending_ = false;
   bool banner_pending_ = false;
   const std::atomic<bool>* cancel_flag_ = nullptr;
+  std::atomic<int> sample_pass_{0};
+  std::atomic<int> sample_passes_{1};
 };
 
 void validate_options(const engine::Options& common) {

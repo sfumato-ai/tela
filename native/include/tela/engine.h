@@ -177,6 +177,9 @@ TELA_API int tela_get_output_spec(const tela_engine* engine, tela_output_spec* s
 TELA_API size_t tela_output_spec_bytes(void);
 TELA_API size_t tela_progress_event_bytes(void);
 TELA_API size_t tela_audio_ref_bytes(void);
+// Sampling pass currently reporting (0-based) and how many the render planned (>= 1; 2 for a two-stage
+// latent-upscaler lift). Read it from a progress callback: the render thread keeps both current.
+TELA_API void tela_progress_pass(const tela_engine* engine, int* pass, int* passes);
 TELA_API void tela_cancel(tela_engine* engine);
 // Returns 0 on success (1 if engine or data is NULL, populating tela_error(NULL)).
 // Sets *data = NULL, *floats = 0, *ndim = 0 if the last render produced no audio latent.

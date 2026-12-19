@@ -15,6 +15,7 @@ tela_outputs_bytes
 tela_picture_bytes
 tela_preview_mode
 tela_progress_event_bytes
+tela_progress_pass
 tela_quantize_checkpoint
 tela_render
 tela_set

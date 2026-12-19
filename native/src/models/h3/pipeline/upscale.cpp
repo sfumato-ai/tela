@@ -417,6 +417,9 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   s.two_stage.target_width = w2;
   s.two_stage.target_height = h2;
   s.eff_pack.knots = s.two_stage.stage1_knots;
+  const int stage1_pass = s.two_stage.skip_stage1_dit ? 0 : 1;
+  const int stage2_pass = s.two_stage.stage2_knots.size() >= 2 ? 1 : 0;
+  s.sample_passes = std::max(1, stage1_pass + stage2_pass);
 
   if (opts.latent_upscaler.mode == model::LatentUpscaleMode::upscale_only) return;
 

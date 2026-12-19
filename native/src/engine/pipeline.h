@@ -132,6 +132,10 @@ struct Pipeline {
   virtual std::size_t vram_mapped_bytes() const noexcept { return 0; }
   virtual ResidencyStatus residency_status() const noexcept { return {}; }
   virtual PreviewFramesView preview_frames() const noexcept { return {}; }
+  virtual void sample_pass(int* pass, int* passes) const noexcept {
+    if (pass) *pass = 0;
+    if (passes) *passes = 1;
+  }
 };
 
 struct Family {

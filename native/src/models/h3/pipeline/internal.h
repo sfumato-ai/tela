@@ -98,6 +98,7 @@ struct RenderState {
   CanvasState canvas;
   std::vector<engine::RefModBlock> refmod_blocks;
   TwoStagePlan two_stage;
+  int sample_pass = 0, sample_passes = 1;
   std::optional<engine::Encoded> stage2_encoded;
   std::optional<engine::GazeSet> stage2_gazes;
   double stage2_gaze_ms = 0.0;

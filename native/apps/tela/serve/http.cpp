@@ -6,6 +6,7 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "serve/auth.h"
+#include "serve/progress.h"
 
 #include <cuda_runtime.h>
 
@@ -103,28 +104,15 @@ struct ServerState {
 struct RelayCtx {
   const ProgressFn* on_progress = nullptr;
   int last_pct = 0;
+  tela_engine* engine = nullptr;
 };
 
 void relay_progress(void* raw, const tela_progress_event* ev) {
   auto* ctx = static_cast<RelayCtx*>(raw);
   if (!ctx || !ev || !ctx->on_progress || !*ctx->on_progress) return;
-  int pct = ctx->last_pct;
-  switch (ev->stage) {
-    case TELA_STAGE_ENCODE_START: pct = 5; break;
-    case TELA_STAGE_ENCODE_DONE: pct = 15; break;
-    case TELA_STAGE_SAMPLE_START: pct = 18; break;
-    case TELA_STAGE_BLOCK:
-      if (ev->steps > 0 && ev->blocks > 0)
-        pct = 18 + int(std::clamp((double(ev->step) + double(ev->block) / ev->blocks) / ev->steps, 0.0, 1.0) * 67.0);
-      break;
-    case TELA_STAGE_STEP_X0:
-      if (ev->steps > 0) pct = 18 + int(std::clamp(double(ev->step + 1) / ev->steps, 0.0, 1.0) * 67.0);
-      break;
-    case TELA_STAGE_DECODE_START: pct = 86; break;
-    case TELA_STAGE_DECODE_DONE: pct = 95; break;
-    case TELA_STAGE_DONE: pct = 99; break;
-    default: break;
-  }
+  int pass = 0, passes = 1;
+  tela_progress_pass(ctx->engine, &pass, &passes);
+  const int pct = serve::advance_pct(ctx->last_pct, *ev, pass, passes);
   if (pct > ctx->last_pct) { ctx->last_pct = pct; (*ctx->on_progress)(pct); }
 }
 
@@ -180,7 +168,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
                                             job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
                                             job.prompt_neg, job.cfg);
-    RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
+    RelayCtx rctx{on_progress ? &on_progress : nullptr, 0, st.engine};
     if (on_progress) tela_set_progress(st.engine, &relay_progress, &rctx);
     struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
 
