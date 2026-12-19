@@ -663,7 +663,7 @@ cli::RenderBackend make_stub_backend(const fs::path& root_dir, StubBackendState&
     st.free_calls.fetch_add(1, std::memory_order_relaxed);
     return std::pair<std::uint64_t, std::uint64_t>{12288, 16384};
   };
-  backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& job, const cli::RenderProgress& on_progress) -> cli::RenderResult {
     const int id = st.render_calls.fetch_add(1, std::memory_order_relaxed);
     if (job.frames > 1) {
       if (on_progress) on_progress(25);

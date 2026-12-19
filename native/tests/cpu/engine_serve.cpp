@@ -295,7 +295,7 @@ void test_canvas_upload_preflight() {
   std::atomic<int> renders{0};
   cli::RenderBackend backend;
   backend.work_dir = tmp.dir / "work";
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
     ++renders;
     const fs::path uploaded = cli::find_option_value(spec.options, "canvas");
     require(uploaded.extension() == ".safetensors" && read_as<float>(Safetensors(uploaded), "video") == values,
@@ -351,7 +351,7 @@ void test_openai_error_envelope_and_wire_http() {
   backend.work_dir = tmp.dir / "work";
   backend.cors_origin = "https://app.example.com";
   backend.max_body_mb = 1;
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
     write_bytes(spec.out, fake_png);
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.1, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
   };
@@ -443,7 +443,7 @@ void test_openai_images_generations_and_edits() {
   backend.default_model = "minimax-h3-img.safetensors";
   backend.work_dir = tmp.dir / "work";
   backend.max_image_artifacts = 3;
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
     render_calls.fetch_add(1, std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> lk(cap_mu);
@@ -615,7 +615,7 @@ void test_openai_videos_contract() {
   backend.work_dir = tmp.dir / "work";
   backend.job_ttl_s = 1800;
   backend.max_video_jobs = 8;
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress& on_progress) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(gate_mu);
       rendered_prompts.push_back(spec.prompt);
@@ -771,7 +771,7 @@ void test_http_smuggling_fail_closed() {
   cli::RenderBackend backend;
   backend.default_model = "minimax-h3.safetensors";
   backend.work_dir = work_dir;
-  backend.render = [&](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec&, const cli::RenderProgress&) -> cli::RenderResult {
     backend_calls.fetch_add(1, std::memory_order_relaxed);
     return {};
   };
@@ -830,7 +830,7 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   backend.initially_ready = false;
   backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{8192, 24576}; };
   backend.free_vram = [] { return std::pair<std::uint64_t, std::uint64_t>{16384, 24576}; };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
     write_bytes(spec.out, payload_mp4);
     return cli::RenderResult{spec.out, 2.0, 1.0, 0.2, 0.1, 0.0, 0.5, 0.2, 0.1, false, 24, 64, 64, 0, 0};
   };
@@ -958,7 +958,7 @@ void test_video_job_failure_logging() {
       backend.initially_ready = true;
       std::promise<void> render_invoked;
       auto render_future = render_invoked.get_future();
-      backend.render = [&render_invoked](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+      backend.render = [&render_invoked](const cli::RenderSpec&, const cli::RenderProgress&) -> cli::RenderResult {
         render_invoked.set_value();
         throw std::runtime_error("boom_gpu_oom");
       };
@@ -1046,7 +1046,7 @@ void test_serve_json_log_sink_and_lifecycle() {
       backend.allow_legacy_render = true;
       backend.log_format = "json";
       backend.initially_ready = true;
-      backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+      backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
         write_bytes(spec.out, "PNG");
         return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.1, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
       };
@@ -1077,7 +1077,7 @@ void test_serve_json_log_sink_and_lifecycle() {
       backend.work_dir = tmp.dir / "work_inj";
       backend.log_format = "json";
       backend.initially_ready = true;
-      backend.render = [&err_payload](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+      backend.render = [&err_payload](const cli::RenderSpec&, const cli::RenderProgress&) -> cli::RenderResult {
         throw std::runtime_error(err_payload);
       };
       cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
@@ -1350,7 +1350,7 @@ void test_structured_refs_inpaint_and_refmods() {
   backend.default_model = "h3-test";
   backend.api_key = "secret-key-137";
   backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{20000, 24000}; };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
     captured = spec;
     write_bytes(spec.out, "stub-png-bytes");
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 1, 16, 16, 0, 0};
@@ -1494,7 +1494,7 @@ void test_torture_abrupt_sse_disconnects() {
   cli::RenderBackend backend;
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress& on_progress) -> cli::RenderResult {
     if (on_progress) on_progress(25);
     {
       std::unique_lock<std::mutex> lk(mu);
@@ -1570,7 +1570,7 @@ void test_torture_stop_with_active_sse_and_queued_jobs() {
     cancelled = true;
     cv.notify_all();
   };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress& on_progress) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(mu);
       started_prompts.push_back(spec.prompt);
@@ -1643,7 +1643,7 @@ void test_torture_concurrent_images_and_delete_videos() {
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
   backend.cancel = [&] { cancel_calls.fetch_add(1, std::memory_order_acq_rel); };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
     if (spec.frames == 1) {
       {
         std::unique_lock<std::mutex> lk(mu);
@@ -1727,7 +1727,7 @@ void test_torture_cancel_during_set_and_needs_reconfigure() {
     cancel_flag.store(true, std::memory_order_release);
     cv.notify_all();
   };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
     // Mirrors execute_render + CancelScope: reset stale cancel flag at start, run set/reconfigure, fail cleanly if cancelled.
     struct Guard {
       std::atomic<bool>& flag;
@@ -1816,7 +1816,7 @@ void test_torture_unlocked_mp4_mux_barrier() {
     mux_gate.arrive_and_wait();
     return {20000, 24000};
   };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(render_mu);
       // Engine GPU render + copy_output completes here; render_mu is released before mux!
@@ -1896,7 +1896,7 @@ void test_openai_100_parity_images_and_cors() {
   backend.work_dir = tmp.dir / "work";
   backend.cors_origin = "https://sdk.example.com";
   backend.max_image_artifacts = 8;
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
     int my_call = 0;
     {
       std::lock_guard<std::mutex> lk(cap_mu);
@@ -2079,7 +2079,7 @@ void test_openai_100_parity_videos_and_remix() {
   backend.resolve_spec = [&](std::string_view) -> std::optional<engine::ModelSpec> {
     return engine::ModelSpec{.family = "h3", .default_fps = custom_fps, .supports_video = true, .supports_image = true};
   };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(mu);
       captured_specs.push_back(spec);
@@ -2340,7 +2340,7 @@ void test_openai_100_parity_videos_and_remix() {
     ttl_backend.default_model = "h3-test";
     ttl_backend.work_dir = tmp.dir / "work_ttl";
     ttl_backend.job_ttl_s = 2;
-    ttl_backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    ttl_backend.render = [&](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
       write_bytes(spec.out, fake_mp4);
       return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
     };

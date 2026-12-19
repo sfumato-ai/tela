@@ -510,76 +510,9 @@ std::uint32_t read_be32(const std::uint8_t* p) noexcept {
   return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
 }
 
-void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::path& path,
-                    std::string_view png_text_json = {}) {
-  const std::size_t raw_bytes = std::size_t(height) * (1 + std::size_t(width) * 3);
-  const int hw = std::max(1, int(std::thread::hardware_concurrency()));
-  const int stripes = raw_bytes >= (std::size_t(256) << 10) ? std::min({hw, 8, height}) : 1;
-  std::vector<StripeEncoded> parts(static_cast<std::size_t>(stripes));
-  if (stripes == 1) {
-    parts[0] = encode_png_stripe(rgb, width, 0, height);
-  } else {
-    std::vector<std::future<StripeEncoded>> futs;
-    futs.reserve(static_cast<std::size_t>(stripes - 1));
-    for (int s = 1; s < stripes; ++s) {
-      const int y0 = (height * s) / stripes;
-      const int y1 = (height * (s + 1)) / stripes;
-      futs.push_back(std::async(std::launch::async, [=] { return encode_png_stripe(rgb, width, y0, y1); }));
-    }
-    parts[0] = encode_png_stripe(rgb, width, 0, height / stripes);
-    for (int s = 1; s < stripes; ++s) parts[static_cast<std::size_t>(s)] = futs[static_cast<std::size_t>(s - 1)].get();
-  }
-
-  std::size_t idat_bytes = 2 + 5 + 4;
-  std::uint32_t adler = 1;
-  for (const StripeEncoded& p : parts) {
-    idat_bytes += p.deflate.size();
-    adler = adler32_combine(adler, p.adler, p.raw_bytes);
-  }
-  if (idat_bytes > 0x7FFFFFFFu) fail("PNG exceeds 2 GiB IDAT chunk limit");
-  if (!png_text_json.empty() && 5 + png_text_json.size() > 0x7FFFFFFFu)
-    fail("PNG tEXt metadata exceeds 2 GiB chunk limit");
-  const std::size_t text_chunk_bytes = png_text_json.empty() ? 0 : (12 + 5 + png_text_json.size());
-
-  std::vector<std::uint8_t> png;
-  png.reserve(8 + 25 + text_chunk_bytes + 12 + idat_bytes + 12);
-  static constexpr std::uint8_t k_sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-  png.insert(png.end(), k_sig, k_sig + 8);
-
-  std::uint8_t ihdr[17] = {'I', 'H', 'D', 'R', 0, 0, 0, 0, 0, 0, 0, 0, 8, 2, 0, 0, 0};
-  ihdr[4] = static_cast<std::uint8_t>((width >> 24) & 0xFFu);
-  ihdr[5] = static_cast<std::uint8_t>((width >> 16) & 0xFFu);
-  ihdr[6] = static_cast<std::uint8_t>((width >> 8) & 0xFFu);
-  ihdr[7] = static_cast<std::uint8_t>(width & 0xFFu);
-  ihdr[8] = static_cast<std::uint8_t>((height >> 24) & 0xFFu);
-  ihdr[9] = static_cast<std::uint8_t>((height >> 16) & 0xFFu);
-  ihdr[10] = static_cast<std::uint8_t>((height >> 8) & 0xFFu);
-  ihdr[11] = static_cast<std::uint8_t>(height & 0xFFu);
-  push_be32(png, 13u);
-  png.insert(png.end(), ihdr, ihdr + 17);
-  push_be32(png, crc32_update(0, ihdr, 17));
-
-  if (!png_text_json.empty()) {
-    push_be32(png, static_cast<std::uint32_t>(5 + png_text_json.size()));
-    const std::size_t text_type_pos = png.size();
-    png.insert(png.end(), {'t', 'E', 'X', 't', 't', 'e', 'l', 'a', 0});
-    for (char ch : png_text_json) png.push_back(static_cast<std::uint8_t>(ch));
-    push_be32(png, crc32_update(0, png.data() + text_type_pos, png.size() - text_type_pos));
-  }
-
-  push_be32(png, static_cast<std::uint32_t>(idat_bytes));
-  const std::size_t idat_type_pos = png.size();
-  png.insert(png.end(), {'I', 'D', 'A', 'T', 0x78, 0x01});
-  for (const StripeEncoded& p : parts) png.insert(png.end(), p.deflate.begin(), p.deflate.end());
-  png.insert(png.end(), {0x01, 0x00, 0x00, 0xFF, 0xFF});
-  push_be32(png, adler);
-  push_be32(png, crc32_update(0, png.data() + idat_type_pos, png.size() - idat_type_pos));
-
-  static constexpr std::uint8_t k_iend[12] = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
-  png.insert(png.end(), k_iend, k_iend + 12);
-
+void write_png_file(const fs::path& path, std::string_view bytes) {
   std::FILE* fp = os::open_file_write(path);
-  const bool ok = fp != nullptr && std::fwrite(png.data(), 1, png.size(), fp) == png.size();
+  const bool ok = fp != nullptr && std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size();
   const bool closed = fp == nullptr || std::fclose(fp) == 0;
   if (!ok || !closed) fail("cannot write " + path.string());
 }
@@ -666,6 +599,77 @@ void append_video_codec_args(Args& args, const VideoEncodeOptions& encode, std::
                            "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart"});
 }
 
+}
+
+std::vector<std::uint8_t> encode_png_rgb(const std::uint8_t* rgb, int width, int height,
+                                         std::string_view metadata_json) {
+  if (!rgb || width <= 0 || height <= 0) fail("encode_png_rgb: needs a positive-size RGB frame");
+  const std::size_t raw_bytes = std::size_t(height) * (1 + std::size_t(width) * 3);
+  const int hw = std::max(1, int(std::thread::hardware_concurrency()));
+  const int stripes = raw_bytes >= (std::size_t(256) << 10) ? std::min({hw, 8, height}) : 1;
+  std::vector<StripeEncoded> parts(static_cast<std::size_t>(stripes));
+  if (stripes == 1) {
+    parts[0] = encode_png_stripe(rgb, width, 0, height);
+  } else {
+    std::vector<std::future<StripeEncoded>> futs;
+    futs.reserve(static_cast<std::size_t>(stripes - 1));
+    for (int s = 1; s < stripes; ++s) {
+      const int y0 = (height * s) / stripes;
+      const int y1 = (height * (s + 1)) / stripes;
+      futs.push_back(std::async(std::launch::async, [=] { return encode_png_stripe(rgb, width, y0, y1); }));
+    }
+    parts[0] = encode_png_stripe(rgb, width, 0, height / stripes);
+    for (int s = 1; s < stripes; ++s) parts[static_cast<std::size_t>(s)] = futs[static_cast<std::size_t>(s - 1)].get();
+  }
+
+  std::size_t idat_bytes = 2 + 5 + 4;
+  std::uint32_t adler = 1;
+  for (const StripeEncoded& p : parts) {
+    idat_bytes += p.deflate.size();
+    adler = adler32_combine(adler, p.adler, p.raw_bytes);
+  }
+  if (idat_bytes > 0x7FFFFFFFu) fail("PNG exceeds 2 GiB IDAT chunk limit");
+  if (!metadata_json.empty() && 5 + metadata_json.size() > 0x7FFFFFFFu)
+    fail("PNG tEXt metadata exceeds 2 GiB chunk limit");
+  const std::size_t text_chunk_bytes = metadata_json.empty() ? 0 : (12 + 5 + metadata_json.size());
+
+  std::vector<std::uint8_t> png;
+  png.reserve(8 + 25 + text_chunk_bytes + 12 + idat_bytes + 12);
+  static constexpr std::uint8_t k_sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  png.insert(png.end(), k_sig, k_sig + 8);
+
+  std::uint8_t ihdr[17] = {'I', 'H', 'D', 'R', 0, 0, 0, 0, 0, 0, 0, 0, 8, 2, 0, 0, 0};
+  ihdr[4] = static_cast<std::uint8_t>((width >> 24) & 0xFFu);
+  ihdr[5] = static_cast<std::uint8_t>((width >> 16) & 0xFFu);
+  ihdr[6] = static_cast<std::uint8_t>((width >> 8) & 0xFFu);
+  ihdr[7] = static_cast<std::uint8_t>(width & 0xFFu);
+  ihdr[8] = static_cast<std::uint8_t>((height >> 24) & 0xFFu);
+  ihdr[9] = static_cast<std::uint8_t>((height >> 16) & 0xFFu);
+  ihdr[10] = static_cast<std::uint8_t>((height >> 8) & 0xFFu);
+  ihdr[11] = static_cast<std::uint8_t>(height & 0xFFu);
+  push_be32(png, 13u);
+  png.insert(png.end(), ihdr, ihdr + 17);
+  push_be32(png, crc32_update(0, ihdr, 17));
+
+  if (!metadata_json.empty()) {
+    push_be32(png, static_cast<std::uint32_t>(5 + metadata_json.size()));
+    const std::size_t text_type_pos = png.size();
+    png.insert(png.end(), {'t', 'E', 'X', 't', 't', 'e', 'l', 'a', 0});
+    for (char ch : metadata_json) png.push_back(static_cast<std::uint8_t>(ch));
+    push_be32(png, crc32_update(0, png.data() + text_type_pos, png.size() - text_type_pos));
+  }
+
+  push_be32(png, static_cast<std::uint32_t>(idat_bytes));
+  const std::size_t idat_type_pos = png.size();
+  png.insert(png.end(), {'I', 'D', 'A', 'T', 0x78, 0x01});
+  for (const StripeEncoded& p : parts) png.insert(png.end(), p.deflate.begin(), p.deflate.end());
+  png.insert(png.end(), {0x01, 0x00, 0x00, 0xFF, 0xFF});
+  push_be32(png, adler);
+  push_be32(png, crc32_update(0, png.data() + idat_type_pos, png.size() - idat_type_pos));
+
+  static constexpr std::uint8_t k_iend[12] = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+  png.insert(png.end(), k_iend, k_iend + 12);
+  return png;
 }
 
 void check_file(const fs::path& file, const char* what) {
@@ -907,7 +911,8 @@ void write_image(const tela_outputs& out, const fs::path& image, std::string_vie
     fail("no image frame to write");
   const std::string ext = parse::ascii_lower(image.extension().string());
   if (ext == ".png") {
-    write_png_fast(out.frames, out.width, out.height, image, metadata_json);
+    const std::vector<std::uint8_t> png = encode_png_rgb(out.frames, out.width, out.height, metadata_json);
+    write_png_file(image, std::string_view(reinterpret_cast<const char*>(png.data()), png.size()));
     return;
   }
   if (ext != ".jpg" && ext != ".jpeg" && ext != ".webp")
@@ -1059,7 +1064,8 @@ bool convert_openai_rgba_mask(const fs::path& src, const fs::path& dst) {
     rgb[i * 3 + 1] = v;
     rgb[i * 3 + 2] = v;
   }
-  write_png_fast(rgb.data(), w, h, dst);
+  const std::vector<std::uint8_t> png = encode_png_rgb(rgb.data(), w, h);
+  write_png_file(dst, std::string_view(reinterpret_cast<const char*>(png.data()), png.size()));
   return true;
 }
 

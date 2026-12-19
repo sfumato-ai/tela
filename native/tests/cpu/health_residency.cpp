@@ -48,7 +48,7 @@ void test_health_lifecycle_and_families() {
     std::lock_guard<std::mutex> lk(st_mu);
     return live;
   };
-  backend.render = [](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [](const cli::RenderSpec&, const cli::RenderProgress&) -> cli::RenderResult {
     throw std::runtime_error("render failure");
   };
 

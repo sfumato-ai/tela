@@ -25,6 +25,7 @@ using serve_detail::ArtifactLookup;
 using serve_detail::Clock;
 using serve_detail::DeleteResult;
 using serve_detail::ImageArtifact;
+using serve_detail::PreviewLookup;
 using serve_detail::RemixSource;
 using serve_detail::ServerCore;
 using serve_detail::VideoJobStatus;
@@ -71,6 +72,22 @@ nlohmann::json format_video_job(const VideoRecord& rec, bool force_cancelled = f
     j["width"] = rec.result->width, j["height"] = rec.result->height;
     j["tela"] = {{"wall_ms", rec.result->wall_ms}, {"dit_ms", rec.result->dit_ms}, {"encode_ms", rec.result->encode_ms},
                  {"decode_ms", rec.result->decode_ms}, {"io_ms", rec.result->io_ms}, {"cache_hit", rec.result->cache_hit}};
+  }
+  if (!rec.spec.preview.empty() && rec.spec.preview != "off") {
+    const bool available = rec.preview.png && !rec.preview.png->empty();
+    j["preview"] = {
+        {"enabled", true},
+        {"available", available},
+        {"url", "/v1/videos/" + rec.id + "/preview"},
+        {"revision", rec.preview_revision},
+        {"source", rec.preview.source},
+        {"step", rec.preview.step},
+        {"steps", rec.preview.steps},
+        {"frame_count", rec.preview.frame_count},
+        {"frame_width", rec.preview.frame_width},
+        {"frame_height", rec.preview.frame_height},
+        {"fps", rec.preview.fps},
+    };
   }
   return j;
 }
@@ -168,6 +185,22 @@ ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& i
   if (it->second->status != VideoJobStatus::completed || !it->second->artifact)
     return {ArtifactLookup::Status::not_ready, nullptr};
   return {ArtifactLookup::Status::ok, it->second->artifact};
+}
+
+PreviewLookup serve_detail::ServerCore::get_video_preview(const std::string& id) {
+  std::lock_guard<std::mutex> lk(jobs_mu);
+  reap_expired_locked(*this);
+  const auto it = jobs.find(id);
+  if (it == jobs.end()) return {PreviewLookup::Status::not_found, nullptr};
+  const VideoRecord& rec = *it->second;
+  if (rec.spec.preview.empty() || rec.spec.preview == "off")
+    return {PreviewLookup::Status::disabled, nullptr};
+  if (!rec.preview.png || rec.preview.png->empty()) {
+    if (rec.status == VideoJobStatus::queued || rec.status == VideoJobStatus::in_progress)
+      return {PreviewLookup::Status::not_ready, nullptr};
+    return {PreviewLookup::Status::unavailable, nullptr};
+  }
+  return {PreviewLookup::Status::ok, rec.preview.png};
 }
 
 RemixSource serve_detail::ServerCore::get_video_remix_source(const std::string& id) {
@@ -289,10 +322,23 @@ void serve_detail::ServerCore::run_video_worker() {
     }
     events_cv.notify_all();
 
-    const ProgressFn on_progress = [this, rec](int pct) {
+    RenderProgress on_progress;
+    on_progress.percent = [this, rec](int pct) {
       { std::lock_guard<std::mutex> lk(jobs_mu); if (rec->status == VideoJobStatus::in_progress) { rec->progress = std::clamp(pct, 1, 99); ++rec->version; } }
       events_cv.notify_all();
     };
+    if (!rec->spec.preview.empty() && rec->spec.preview != "off") {
+      on_progress.preview = [this, rec](PreviewUpdate update) {
+        {
+          std::lock_guard<std::mutex> lk(jobs_mu);
+          if (rec->status != VideoJobStatus::in_progress) return;
+          rec->preview = std::move(update);
+          ++rec->preview_revision;
+          ++rec->version;
+        }
+        events_cv.notify_all();
+      };
+    }
     auto finish = [&](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art, std::optional<std::string> err) {
       bool remove_output = false;
       {

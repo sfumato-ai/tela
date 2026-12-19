@@ -805,7 +805,9 @@ curl -s -X POST http://127.0.0.1:8765/v1/images/generations \
 # Async video render (/v1/videos -> poll -> download /content)
 JOB_ID=$(curl -s -X POST http://127.0.0.1:8765/v1/videos \
   -H "Content-Type: application/json" \
-  -d '{"prompt":"Ocean waves at golden hour","size":"736x1024","frames":73,"audio":"generate","seed":42}' | jq -r .id)
+  -d '{"prompt":"Ocean waves at golden hour","size":"736x1024","frames":73,"audio":"generate","seed":42,"preview":"vae:fps=6"}' | jq -r .id)
+# after GET /v1/videos/$JOB_ID reports .preview.available == true:
+curl -fsS "http://127.0.0.1:8765/v1/videos/$JOB_ID/preview" -o live-preview.png
 curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
 ```
 

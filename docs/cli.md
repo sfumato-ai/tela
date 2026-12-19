@@ -901,9 +901,10 @@ tela quantize --format int4 --in base_int8.safetensors \
 | `POST /v1/images/edits` | sync | Multipart or JSON (`image`/`ref` data URI or file upload) reference-conditioned image edit (`n` `1..10`, `output_compression` `0..100`); accepts structured refs, top-level `inpaint_mask` and `mask_invert`/`mask_grow`/`mask_feather` (0–256) |
 | `GET /v1/videos` | sync | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
 | `POST /v1/videos` | async (`202`) | Enqueue video render job (JSON or multipart); accepts `input_reference`, structured `refs[]`, media upload options, and top-level `mask`/`inpaint_mask` + modifiers; returns `{"id":"vid_...","object":"video","status":"queued",...}` |
-| `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional geometry/duration/model overrides); attaches the source MP4 and sets `remixed_from_video_id` |
-| `GET /v1/videos/{id}` | sync | Poll async video job `status`, live `progress` (`0..100`), `prompt`, `elapsed_s`, and `error` (emits `openai-poll-after-ms: 1000` while active) |
+| `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional geometry/duration/model/preview overrides); attaches the source MP4 and sets `remixed_from_video_id` |
+| `GET /v1/videos/{id}` | sync | Poll async video job `status`, live `progress` (`0..100`), `prompt`, `elapsed_s`, `error`, and live `preview` metadata when requested (emits `openai-poll-after-ms: 1000` while active) |
 | `GET /v1/videos/{id}/events` | SSE | Live Server-Sent Events progress stream (`event: progress`, `completed`, `failed`) |
+| `GET /v1/videos/{id}/preview` | sync | Latest live preview PNG for a job that requested `"preview"` (`image/png`, horizontal filmstrip of `frame_count` frames; `409 preview_not_ready` with `x-should-retry: true` until the first step, `404 preview_not_enabled` or `preview_unavailable` otherwise) |
 | `GET /v1/videos/{id}/content` | sync | Stream completed `video/mp4` bytes (`400 video_failed` if failed, `409` with `x-should-retry: false` while still running) |
 | `DELETE /v1/videos/{id}` | sync | Remove a completed, failed, or queued video job and delete its temporary MP4 |
 | `POST /render` *(deprecated)* | sync | 1-release compatibility shim forwarding into the same handler (`Deprecation: true` header) |
@@ -930,8 +931,10 @@ curl -s -X POST http://127.0.0.1:8765/v1/images/edits \
 # Async multi-video Ref2VA via JSON "refs" (or repeatable multipart -F "video=@v1.mp4" -F "video=@v2.mp4")
 JOB_ID=$(curl -s -X POST http://127.0.0.1:8765/v1/videos \
   -H "Content-Type: application/json" \
-  -d '{"prompt":"Combine <Picture 1>, <Video 1>, and <Video 2>","refs":["/abs/sheet.png:0.92mp","/abs/v1.mp4","/abs/v2.mp4:0.23mp"],"frames":73,"seed":1489}' | jq -r .id)
-curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID"
+  -d '{"prompt":"Combine <Picture 1>, <Video 1>, and <Video 2>","refs":["/abs/sheet.png:0.92mp","/abs/v1.mp4","/abs/v2.mp4:0.23mp"],"frames":73,"seed":1489,"preview":"vae:fps=6"}' | jq -r .id)
+curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID" | jq .preview
+# once .preview.available is true:
+curl -fsS "http://127.0.0.1:8765/v1/videos/$JOB_ID/preview" -o live-preview.png
 curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
 curl -s -X DELETE "http://127.0.0.1:8765/v1/videos/$JOB_ID"
 
@@ -939,6 +942,12 @@ curl -s -X POST http://127.0.0.1:8765/free
 ```
 
 `tela serve` accepts `--crf <0..51>`, `--pix-fmt <yuv420p|yuv444p>`, `--video-codec <libx264|h264_nvenc|auto>`, and `--video-preset <preset>` as server-wide `.mp4` defaults (falling back to `$TELA_CRF` / `16`, `yuv420p`, `$TELA_VIDEO_CODEC` / `libx264`, and `$TELA_VIDEO_PRESET`), overridable per request via JSON `"crf"`, `"pix_fmt"`, `"video_codec"`, and `"video_preset"`. A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md). `--port <n>` is shorthand for `--listen 127.0.0.1:<n>` and rejects values outside `1..65535`.
+
+#### Live Video Preview
+
+Video jobs can opt into live denoising previews with top-level JSON `"preview"` (or multipart `-F "preview=..."`). Preview is off by default with zero extra work. Use `"vae"` to use a locally installed TAEH3 model when available and fall back to fast linear latent projection when it is not; use `"linear"` to force the linear projection. Append `:fps=<N>` (`1..24`) to `"vae"` to choose TAEH3 output FPS. Local paths and URLs are rejected over HTTP, and `tela serve` never downloads preview weights during a render.
+
+While the job runs, `GET /v1/videos/{id}` and `/v1/videos/{id}/events` carry a `preview` object with `enabled`, `available`, `url`, `revision`, `source` (`"vae"` or `"linear"`), `step`, `steps`, `frame_count`, `frame_width`, `frame_height`, and `fps` (`0` for linear keyframe strips). Fetch `GET /v1/videos/{id}/preview` for the latest `image/png`, a horizontal filmstrip of `frame_count` frames each `frame_width x frame_height` pixels. Before the first step it returns `409 preview_not_ready` with `x-should-retry: true`. Previews are scoped to the job that requested them; jobs without `"preview"` return `404 preview_not_enabled`, and a failed job that never produced a frame returns `404 preview_unavailable`.
 
 ### Server Flags
 

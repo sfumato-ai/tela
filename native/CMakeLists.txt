@@ -564,6 +564,7 @@ endif()
 add_library(tela_cli_support STATIC
   apps/tela/render_spec.cpp
   apps/tela/serve/jobs.cpp
+  apps/tela/serve/live_preview.cpp
   apps/tela/serve/routes.cpp
   apps/tela/serve/http.cpp
   apps/tela/preview.cpp
@@ -719,6 +720,7 @@ if(TELA_TESTS)
   tela_add_test(cpu engine_registry tests/cpu/engine_registry.cpp tela_engine)
   tela_add_test(cpu engine_request tests/cpu/engine_request.cpp tela_engine)
   tela_add_test(cpu engine_serve tests/cpu/engine_serve.cpp tela_cli_support)
+  tela_add_test(cpu serve_preview tests/cpu/serve_preview.cpp tela_cli_support)
   tela_add_test(cpu serve_auth tests/cpu/serve_auth.cpp tela_cli_support)
   add_dependencies(test_serve_auth tela-cli)
   tela_add_test(cpu engine_switch_cpu tests/cpu/engine_switch_cpu.cpp tela_engine_util)
@@ -826,6 +828,7 @@ if(TELA_TESTS)
     engine_output_name
     engine_preview
     engine_serve
+    serve_preview
     fastpath_contracts
     health_residency
     lora_universal

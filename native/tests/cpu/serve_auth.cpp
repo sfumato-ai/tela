@@ -100,7 +100,7 @@ void test_presented_key() {
 void test_route_needs_key() {
   for (const char* p : {"/v1/models", "/v1/models/h3-int4", "/v1/images/generations", "/v1/images/edits",
                         "/v1/images/img_1/content", "/v1/videos", "/v1/videos/vid_1",
-                        "/v1/videos/vid_1/content", "/v1/videos/vid_1/events", "/v1/nope",
+                        "/v1/videos/vid_1/content", "/v1/videos/vid_1/preview", "/v1/videos/vid_1/events", "/v1/nope",
                         "/free", "/render"}) {
     require(auth::route_needs_key(p), std::string("route must require key: ") + p);
   }
@@ -246,7 +246,7 @@ void test_live_http_auth() {
     };
     b.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{8192, 24576}; };
     b.free_vram = [] { return std::pair<std::uint64_t, std::uint64_t>{16384, 24576}; };
-    b.render = [&](const tela::cli::RenderSpec& spec, const tela::cli::ProgressFn&) -> tela::cli::RenderResult {
+    b.render = [&](const tela::cli::RenderSpec& spec, const tela::cli::RenderProgress&) -> tela::cli::RenderResult {
       write_bytes(spec.out, fake_png);
       return {.out = spec.out, .frames = 1, .width = 64, .height = 64};
     };
@@ -271,7 +271,7 @@ void test_live_http_auth() {
   srv.start();
   httplib::Client cli("127.0.0.1", srv.port());
 
-  for (const char* path : {"/v1/models", "/v1/videos", "/v1/nope"}) {
+  for (const char* path : {"/v1/models", "/v1/videos", "/v1/videos/vid_missing/preview", "/v1/nope"}) {
     assert_401_response(cli.Get(path), std::string("unauth GET ") + path);
   }
   for (const char* path : {"/v1/images/generations", "/v1/videos", "/free", "/render"}) {
@@ -303,6 +303,9 @@ void test_live_http_auth() {
   {
     const auto r_nope = cli.Get("/v1/nope", httplib::Headers{{"x-api-key", key}});
     require(r_nope && r_nope->status == 404, "authenticated /v1/nope returns 404");
+
+    const auto r_prev = cli.Get("/v1/videos/vid_missing/preview", httplib::Headers{{"x-api-key", key}});
+    require(r_prev && r_prev->status == 404, "authenticated GET /v1/videos/{id}/preview returns 404 for missing job");
 
     const auto r_free = cli.Post("/free", httplib::Headers{{"x-api-key", key}}, "", "application/json");
     require(r_free && r_free->status == 200, "authenticated POST /free returns 200");

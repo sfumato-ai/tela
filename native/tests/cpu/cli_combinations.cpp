@@ -274,7 +274,7 @@ void test_serve_videos_canvas_mask() {
   backend.models_dir = tmp.dir / "models";
   backend.work_dir = tmp.dir / "work";
   backend.allow_local_paths = true;
-  backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& job, const cli::RenderProgress&) -> cli::RenderResult {
     {
       std::lock_guard<std::mutex> lk(mu);
       captured = job;

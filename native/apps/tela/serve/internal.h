@@ -54,6 +54,10 @@ struct ArtifactLookup {
   enum class Status : std::uint8_t { ok, not_found, not_ready, failed } status = Status::not_found;
   std::shared_ptr<ArtifactFile> file;
 };
+struct PreviewLookup {
+  enum class Status : std::uint8_t { ok, not_found, disabled, not_ready, unavailable } status = Status::not_found;
+  std::shared_ptr<const std::string> png;
+};
 struct RemixSource {
   ArtifactLookup::Status status = ArtifactLookup::Status::not_found;
   std::shared_ptr<ArtifactFile> file;
@@ -78,6 +82,8 @@ struct VideoRecord {
   std::shared_ptr<ArtifactFile> artifact;
   std::filesystem::path output_path;
   ScopedTempFiles temp_inputs;
+  PreviewUpdate preview;
+  std::uint64_t preview_revision = 0;
 };
 
 inline double since_ms(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
@@ -136,6 +142,7 @@ struct ServerCore {
   std::vector<nlohmann::json> list_videos(bool asc);
   std::optional<nlohmann::json> get_video_json(const std::string& id);
   ArtifactLookup get_video_artifact(const std::string& id);
+  PreviewLookup get_video_preview(const std::string& id);
   RemixSource get_video_remix_source(const std::string& id);
   DeleteResult delete_video(const std::string& id);
   void handle_video_events(httplib::Response& res, std::string_view id);

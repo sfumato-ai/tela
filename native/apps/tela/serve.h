@@ -62,10 +62,30 @@ struct RenderResult {
   int audio_rate = 0;
 };
 
-using ProgressFn = std::function<void(int)>;
+struct PreviewUpdate {
+  std::shared_ptr<const std::string> png;
+  std::string source;
+  int step = 0;
+  int steps = 0;
+  int frame_count = 0;
+  int frame_width = 0;
+  int frame_height = 0;
+  float fps = 0.f;
+};
+
+struct RenderProgress {
+  std::function<void(int)> percent;
+  std::function<void(PreviewUpdate)> preview;
+  void operator()(int pct) const {
+    if (percent) percent(pct);
+  }
+  explicit operator bool() const noexcept {
+    return static_cast<bool>(percent) || static_cast<bool>(preview);
+  }
+};
 
 struct RenderBackend {
-  std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;
+  std::function<RenderResult(const RenderSpec&, const RenderProgress&)> render;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
   std::function<engine::ResidencyStatus()> residency_status;

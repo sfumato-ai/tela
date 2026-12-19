@@ -14,7 +14,8 @@
 | `POST /v1/images/generations` | sync | Image generation (`response_format`: `b64_json` or `url` → `GET /v1/images/{id}/content`) |
 | `POST /v1/images/edits` | sync | Reference-conditioned edit or masked inpaint (multipart or JSON) |
 | `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); returns `{"id":"vid_...","status":"queued",...}` |
-| `GET /v1/videos/{id}` | sync | Poll async video job (`queued` \| `in_progress` \| `completed` \| `failed`, `progress` `0..100`) |
+| `GET /v1/videos/{id}` | sync | Poll async video job (`queued` \| `in_progress` \| `completed` \| `failed`, `progress` `0..100`, optional live `preview` metadata) |
+| `GET /v1/videos/{id}/preview` | sync | Latest live preview PNG (`image/png` filmstrip) for a job that requested `"preview"` |
 | `GET /v1/videos/{id}/content` | sync | Download completed `video/mp4` |
 | `DELETE /v1/videos/{id}` | sync | Delete job entry and temporary `.mp4` |
 | `POST /render` *(deprecated)* | sync | Legacy compatibility shim (`prompt` + `out` path) |
@@ -86,19 +87,23 @@ curl -fsS -X POST http://127.0.0.1:8765/v1/images/edits \
 JSON fields:
 - Media arrays (`"refs"`, `"images"`, `"videos"`, `"audios"`): arrays of local paths (supporting `:size` and `:w<spec>`), raw base64, or `data:` URIs. Multi-video (`>= 2`) auto-defaults `"audio"` to `"generate"`.
 - Rendering controls: `"frames"` (int), `"size"` (`"WxH"` or `"0.92mp"`), `"seed"` (int, `-1` random), `"audio"` (`"forced"|"forced:<start>-<end>"|"generate"|"none"` with `s`/`ms` units), `"sampler"`, `"steps"`, `"cfg"`, `"quant"` (CSV string or string array), `"crf"` (`0..51`), `"pix_fmt"` (`"yuv420p"|"yuv444p"`), `"window_frames"`, `"window_overlap"`, `"window_blend"`, `"window_rope"`, `"first_frame"`, `"last_frame"`, `"remake"`, `"pins"`, `"keyframe_until"`, `"options"` (`["key=value", ...]`).
-- Multipart accepts repeatable `-F "image=@..."`, `-F "video=@..."`, `-F "audio=@..."`, `-F "ref=@..."`, `-F "options=key=value"`.
+- Live preview: `"preview"` (`"off"` default, `"vae"` for local TAEH3 with linear fallback, `"linear"` for latent projection only; `"vae:fps=6"` / `"vae:fps=12"` selects playback FPS). Poll `preview` in `GET /v1/videos/{id}` (`available`, `url`, `revision`, `source`, `step`, `steps`, `frame_count`, `frame_width`, `frame_height`, `fps`; `fps` is `0` for linear keyframe strips) and download `GET /v1/videos/{id}/preview` as `image/png` (horizontal strip of frames; `409 preview_not_ready` with `x-should-retry: true` before step 1, `404 preview_not_enabled` or `preview_unavailable` otherwise). Preview is per job and off adds zero overhead.
+- Multipart accepts repeatable `-F "image=@..."`, `-F "video=@..."`, `-F "audio=@..."`, `-F "ref=@..."`, `-F "options=key=value"`, plus `-F "preview=vae:fps=6"`.
 
 ```bash
 BODY=$(jq -n --rawfile p /abs/prompt.txt '{
   prompt: $p,
   refs: ["/abs/sheet.png:0.92mp", "/abs/guide.mp4"],
   frames: 73,
-  seed: 1489
+  seed: 1489,
+  preview: "vae:fps=6"
 }')
 VID=$(curl -fsS -X POST http://127.0.0.1:8765/v1/videos \
   -H "Content-Type: application/json" -d "$BODY" | jq -r .id)
 
 curl -fsS "http://127.0.0.1:8765/v1/videos/$VID"
+# once .preview.available is true:
+curl -fsS "http://127.0.0.1:8765/v1/videos/$VID/preview" -o /abs/live-preview.png
 curl -fsS "http://127.0.0.1:8765/v1/videos/$VID/content" -o /abs/out.mp4
 curl -fsS -X DELETE "http://127.0.0.1:8765/v1/videos/$VID"
 ```

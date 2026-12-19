@@ -360,6 +360,10 @@ void test_png_and_mp4_metadata(const fs::path& dir) {
     return chunks;
   };
 
+  const std::vector<std::uint8_t> encoded = engine::encode_png_rgb(rgb.data(), w, h);
+  check::require(encoded.size() >= 8 && std::memcmp(encoded.data(), "\x89PNG\r\n\x1a\n", 8) == 0,
+                 "encode_png_rgb emits PNG signature");
+  check::require(encoded == raw_a, "encode_png_rgb must match write_image bytes");
   const auto plain_chunks = scan_png(raw_a);
   for (const auto& [type, _] : plain_chunks)
     check::require(type != "tEXt", "default write_image must emit no tEXt chunk");

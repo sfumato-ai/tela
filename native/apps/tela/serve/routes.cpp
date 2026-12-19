@@ -103,6 +103,25 @@ std::string option_key(std::string_view key) {
   return out;
 }
 
+constexpr const char* k_preview_usage = "'preview' must be off, vae, or linear (:fps=<N> only with vae)";
+
+std::string parse_http_preview(std::string_view raw) {
+  const std::string trimmed(parse::trim(raw));
+  const std::string low = ascii_lower(trimmed);
+  const std::string_view base = std::string_view(low).substr(0, low.find(':'));
+  const bool safe = base == "off" || base == "vae" || base == "linear";
+  if (!safe) throw BadRequest(k_preview_usage, "preview", 400, "invalid_value");
+  engine::PreviewSpec spec;
+  try {
+    spec = engine::parse_preview_spec("preview", trimmed);
+  } catch (const engine::ValidationError& e) {
+    throw BadRequest(e.what(), "preview", 400, "invalid_value");
+  }
+  if (base == "off") return "off";
+  if (base == "linear") return "linear";
+  return spec.vae.fps > 0.f ? std::format("on:fps={:g}", spec.vae.fps) : std::string("on");
+}
+
 int read_json_int_in_range(const nlohmann::json& v, const char* param, int lo, int hi) {
   if (!v.is_number_integer() || v.is_boolean())
     throw BadRequest("'" + std::string(param) + "' must be an integer in " + std::to_string(lo) + ".." +
@@ -902,6 +921,7 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
     } else if (norm == "size") out.size_val = field.content;
     else if (norm == "width") out.width_val = field.content;
     else if (norm == "height") out.height_val = field.content;
+    else if (norm == "preview") spec.preview = parse_http_preview(field.content);
     else if (norm == "input_reference[image_url]") {
       spec.refs.push_back(resolver.resolve_media("input_reference", field.content, ".png"));
     } else if (norm == "input_reference[file_id]") {
@@ -943,6 +963,11 @@ void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, 
                       std::string_view fallback_model, RenderSpec& spec, ParsedVideoRequest& out) {
   nlohmann::json j = parse_json_object(req.body);
   resolve_json_model(s, j, fallback_model, spec.model, out.family, out.mspec);
+  if (j.contains("preview") && !j["preview"].is_null()) {
+    if (!j["preview"].is_string()) throw BadRequest("'preview' must be a string", "preview");
+    spec.preview = parse_http_preview(j["preview"].get<std::string>());
+    j.erase("preview");
+  }
   if (j.contains("input_reference") && !j["input_reference"].is_null()) {
     const auto& ir = j["input_reference"];
     if (ir.is_string()) {
@@ -1096,6 +1121,7 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
       p == "/v1/refmods" || single_segment_suffix(p, "/v1/models/") ||
       single_segment_between(p, "/v1/images/", "/content") ||
       single_segment_between(p, "/v1/videos/", "/content") ||
+      single_segment_between(p, "/v1/videos/", "/preview") ||
       single_segment_between(p, "/v1/videos/", "/events"))
     return "GET";
   if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" ||
@@ -1176,6 +1202,35 @@ void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req, 
       case serve_detail::ArtifactLookup::Status::not_ready:
         res.set_header("x-should-retry", "false");
         send_json(res, 409, openai_error(409, "video job is not completed yet", "id"));
+        break;
+    }
+    return;
+  }
+  if (const auto id_sv = single_segment_between(p, "/v1/videos/", "/preview")) {
+    const std::string id(*id_sv);
+    const auto lookup = s.get_video_preview(id);
+    switch (lookup.status) {
+      case serve_detail::PreviewLookup::Status::ok:
+        res.status = 200;
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(*lookup.png, "image/png");
+        break;
+      case serve_detail::PreviewLookup::Status::not_found:
+        send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
+        break;
+      case serve_detail::PreviewLookup::Status::disabled:
+        send_json(res, 404, openai_error(404, "live preview is not enabled for video job: " + id, "id",
+                                        "preview_not_enabled"));
+        break;
+      case serve_detail::PreviewLookup::Status::not_ready:
+        res.set_header("Cache-Control", "no-store");
+        res.set_header("x-should-retry", "true");
+        res.set_header("openai-poll-after-ms", "1000");
+        send_json(res, 409, openai_error(409, "video preview is not ready yet", "id", "preview_not_ready"));
+        break;
+      case serve_detail::PreviewLookup::Status::unavailable:
+        send_json(res, 404, openai_error(404, "no preview frame is available for video job: " + id, "id",
+                                        "preview_unavailable"));
         break;
     }
     return;

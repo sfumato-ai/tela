@@ -431,7 +431,7 @@ void test_p1_5_serve_async_default_model() {
   backend.resolve_spec = [](std::string_view) -> std::optional<engine::ModelSpec> {
     return engine::ModelSpec{"h3", 0, 16, 24, 24.f, true, true};
   };
-  backend.render = [](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [](const cli::RenderSpec& spec, const cli::RenderProgress&) -> cli::RenderResult {
     std::ofstream(spec.out, std::ios::binary) << "mp4";
     return {.out = spec.out, .frames = spec.frames > 0 ? spec.frames : 24, .width = 512, .height = 512};
   };

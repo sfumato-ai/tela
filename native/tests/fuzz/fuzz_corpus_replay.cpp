@@ -153,7 +153,7 @@ void fuzz_http_corpus(const fs::path& dir) {
   cli::RenderBackend backend;
   backend.default_model = "h3-fuzz";
   backend.work_dir = tmp.dir / "work";
-  backend.render = [](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [](const cli::RenderSpec&, const cli::RenderProgress&) -> cli::RenderResult {
     throw std::runtime_error("fuzz seed must never trigger render");
   };
   cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);

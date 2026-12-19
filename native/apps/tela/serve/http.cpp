@@ -1,4 +1,5 @@
 #include "serve/internal.h"
+#include "serve/live_preview.h"
 
 #include "core/check.h"
 #include "core/fetch.h"
@@ -101,13 +102,16 @@ struct ServerState {
 };
 
 struct RelayCtx {
-  const ProgressFn* on_progress = nullptr;
+  const RenderProgress* on_progress = nullptr;
+  LivePreviewCapture* preview = nullptr;
   int last_pct = 0;
 };
 
 void relay_progress(void* raw, const tela_progress_event* ev) {
   auto* ctx = static_cast<RelayCtx*>(raw);
-  if (!ctx || !ev || !ctx->on_progress || !*ctx->on_progress) return;
+  if (!ctx || !ev) return;
+  if (ctx->preview && ev->stage == TELA_STAGE_STEP_X0) ctx->preview->submit(*ev);
+  if (!ctx->on_progress || !ctx->on_progress->percent) return;
   int pct = ctx->last_pct;
   switch (ev->stage) {
     case TELA_STAGE_ENCODE_START: pct = 5; break;
@@ -125,10 +129,10 @@ void relay_progress(void* raw, const tela_progress_event* ev) {
     case TELA_STAGE_DONE: pct = 99; break;
     default: break;
   }
-  if (pct > ctx->last_pct) { ctx->last_pct = pct; (*ctx->on_progress)(pct); }
+  if (pct > ctx->last_pct) { ctx->last_pct = pct; ctx->on_progress->percent(pct); }
 }
 
-RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress) {
+RenderResult execute_render(ServerState& st, const RenderSpec& job, const RenderProgress& on_progress) {
   const fetch::ScopedOffline no_remote_fetch;
   const auto t0 = Clock::now();
   if (output_needs_ffmpeg(parse::path_from_utf8(job.out)))
@@ -155,6 +159,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   }
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
+  if (!job.preview.empty() && job.preview != "off") eff.push_back("preview=" + job.preview);
   engine::VideoEncodeOptions encode = st.video_encode;
   if (job.video_flags.has_crf) encode.crf = job.video_encode.crf;
   if (!job.video_encode.pix_fmt.empty()) encode.pix_fmt = job.video_encode.pix_fmt;
@@ -180,7 +185,15 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
                                             job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
                                             job.prompt_neg, job.cfg);
-    RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
+    std::unique_ptr<LivePreviewCapture> live_preview;
+    if (on_progress.preview && !job.preview.empty() && job.preview != "off") {
+      try {
+        live_preview = std::make_unique<LivePreviewCapture>(st.engine, on_progress.preview);
+      } catch (const std::exception& e) {
+        warn("serve", std::format("live preview disabled: {}", e.what()));
+      }
+    }
+    RelayCtx rctx{on_progress ? &on_progress : nullptr, live_preview.get(), 0};
     if (on_progress) tela_set_progress(st.engine, &relay_progress, &rctx);
     struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
 
@@ -370,7 +383,7 @@ int serve(const ServeConfig& cfg) {
     return query_vram_mb(st.device);
   };
   backend.cancel = [&] { if (tela_engine* eng = st.live_engine.load(std::memory_order_acquire)) tela_cancel(eng); };
-  backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };
+  backend.render = [&](const RenderSpec& job, const RenderProgress& on_progress) { return execute_render(st, job, on_progress); };
 
   HttpServer server(std::move(backend), cfg.host, cfg.port);
   server.start();
