@@ -161,7 +161,7 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
   auto scan_subdir = [&](const char* sub, std::vector<std::string>& out) {
     std::set<std::string> seen;
     const bool allow_sharded = std::string_view(sub) == "text_encoders";
-    const bool allow_depth2 = std::string_view(sub) == "loras";
+    const bool allow_depth2 = std::string_view(sub) == "loras" || parse::allows_nested_lookup(sub);
     for (const parse::ModelRoot& rt : active_roots) {
       std::error_code ec;
       const fs::path d = rt.dir / sub;

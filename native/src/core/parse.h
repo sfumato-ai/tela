@@ -330,6 +330,35 @@ inline bool is_bare_filename(const std::filesystem::path& p) {
   return s != "." && s != ".." && s.find('\\') == std::string::npos && !has_drive_prefix(s);
 }
 
+// vae/ nests one level.
+inline bool allows_nested_lookup(std::string_view folder) noexcept { return folder == "vae"; }
+
+inline std::vector<std::filesystem::path> sorted_subdirs(const std::filesystem::path& dir) {
+  std::vector<std::filesystem::path> subs;
+  std::error_code d_ec;
+  if (!std::filesystem::is_directory(dir, d_ec) || d_ec) return subs;
+  for (const std::filesystem::directory_entry& e :
+       std::filesystem::directory_iterator(dir, std::filesystem::directory_options::skip_permission_denied, d_ec)) {
+    std::error_code s_ec;
+    if (e.is_directory(s_ec) && !s_ec) subs.push_back(e.path());
+  }
+  std::sort(subs.begin(), subs.end());
+  return subs;
+}
+
+inline bool is_folder_relative_nested(const std::filesystem::path& p) {
+  if (p.empty() || p.is_absolute() || p.has_root_name()) return false;
+  const std::string s = utf8_from_path(p);
+  if (s.find('\\') != std::string::npos || s.starts_with("./") || s.starts_with("../") || has_drive_prefix(s))
+    return false;
+  if (!s.empty() && s.back() == '/') return false;
+  const std::filesystem::path parent = p.parent_path();
+  if (parent.empty() || parent.has_root_name()) return false;
+  const std::filesystem::path grand = parent.parent_path();
+  if (!grand.empty() && grand.has_parent_path()) return false;
+  return is_bare_filename(parent.filename()) && is_bare_filename(p.filename());
+}
+
 inline bool is_explicit_relative_spec(std::string_view raw) noexcept {
   return raw == "." || raw == ".." ||
          (raw.size() >= 2 && raw[0] == '.' && (raw[1] == '/' || raw[1] == '\\')) ||
@@ -451,9 +480,23 @@ inline std::filesystem::path resolve_model(const std::filesystem::path& spec,
   if (fetch::is_url(raw)) return fetch::resolve_url(raw, primary_folder, roots, role, emit_log);
   const bool isolated = is_isolated_roots(roots);
   std::error_code ec;
-  if (!is_bare_filename(spec)) {
+  const bool bare = is_bare_filename(spec);
+  const bool spec_exists = fs::exists(spec, ec) && !ec;
+  fs::path lookup = spec;
+  std::string_view nested_folder;
+  if (!bare && !spec_exists && is_folder_relative_nested(spec)) {
+    for (const std::string_view folder : folders) {
+      if (!allows_nested_lookup(folder)) continue;
+      const std::string prefix = std::string(folder) + "/";
+      if (!raw.starts_with(prefix)) continue;
+      nested_folder = folder;
+      lookup = path_from_utf8(raw.substr(prefix.size()));
+      break;
+    }
+  }
+  if (!bare && nested_folder.empty()) {
     if (!isolated && !spec.is_absolute() && !has_drive_prefix(raw) && !is_explicit_relative_spec(raw) &&
-        !(fs::exists(spec, ec) && !ec)) {
+        !spec_exists) {
       if (const fs::path hf_hit = resolve_hf_hub_entry(hf_hub_cache_root(), raw); !hf_hit.empty()) {
         if (emit_log) log("model", std::string(role) + "=" + utf8_from_path(hf_hit) + " [hf_cache]");
         return hf_hit;
@@ -468,7 +511,7 @@ inline std::filesystem::path resolve_model(const std::filesystem::path& spec,
   for (const std::string_view folder : folders) {
     const fs::path sub = path_from_utf8(folder);
     for (const ModelRoot& r : roots) {
-      const fs::path cand = r.dir / sub / spec;
+      const fs::path cand = r.dir / sub / lookup;
       if (fs::exists(cand, ec) && !ec) {
         if (hit.empty()) { hit = cand; hit_src = r.source; }
         else { if (!shadows.empty()) shadows += ", "; shadows += utf8_from_path(cand); }
@@ -478,6 +521,28 @@ inline std::filesystem::path resolve_model(const std::filesystem::path& spec,
       }
     }
     if (!hit.empty()) break;
+  }
+  if (hit.empty() && bare) {
+    for (const std::string_view folder : folders) {
+      if (!allows_nested_lookup(folder)) continue;
+      const fs::path sub = path_from_utf8(folder);
+      for (const ModelRoot& r : roots) {
+        const std::vector<fs::path> subs = sorted_subdirs(r.dir / sub);
+        if (subs.empty()) continue;
+        for (const fs::path& s : subs) {
+          const fs::path cand = s / spec;
+          std::error_code s_ec;
+          if (fs::is_regular_file(cand, s_ec) && !s_ec) {
+            if (hit.empty()) { hit = cand; hit_src = r.source; }
+            else { if (!shadows.empty()) shadows += ", "; shadows += utf8_from_path(cand); }
+          }
+        }
+        if (hit.empty()) {
+          if (!tried.empty()) tried += ", ";
+          tried += utf8_from_path(r.dir / sub / "*" / spec) + " [" + r.source + "]";
+        }
+      }
+    }
   }
   if (hit.empty() && !isolated) {
     const fs::path hf_root = hf_hub_cache_root();
@@ -524,6 +589,20 @@ inline std::filesystem::path find_first_file(std::span<const ModelRoot> roots,
         if (rt.dir.empty()) continue;
         const std::filesystem::path cand = rt.dir / sub / leaf;
         if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
+      }
+    }
+  }
+  for (const std::string_view name : names) {
+    const std::filesystem::path leaf = path_from_utf8(name);
+    for (const std::string_view folder : folders) {
+      if (!allows_nested_lookup(folder)) continue;
+      const std::filesystem::path sub = path_from_utf8(folder);
+      for (const ModelRoot& rt : roots) {
+        if (rt.dir.empty()) continue;
+        for (const std::filesystem::path& s : sorted_subdirs(rt.dir / sub)) {
+          const std::filesystem::path cand = s / leaf;
+          if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
+        }
       }
     }
   }

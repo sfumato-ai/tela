@@ -75,7 +75,7 @@ Bare filenames resolve in order:
 4. HuggingFace Hub cache (`$HF_HUB_CACHE` → `$HF_HOME/hub` → `$XDG_CACHE_HOME/huggingface/hub` → `~/.cache/huggingface/hub`) — read-only fallback after ComfyUI for bare filenames, `org/repo[@rev][/subpath]`, and `hf://` / `huggingface.co` URL cache hits (`HF_HUB_CACHE=off` or `HF_HOME=off` disables).
 5. Explicit paths (`/abs/...`, `./...`) load directly with zero search.
 
-Expected subfolders under a root: `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `model_patches/`, `refmods/`, `plato_keys/`.
+Expected subfolders under a root: `diffusion_models/`, `text_encoders/`, `vae/`, `loras/`, `model_patches/`, `refmods/`, `plato_keys/`. `vae/` also accepts one nesting level (`vae/<family>/<file>`): flat files win, families are scanned in sorted order, and every other folder stays flat.
 
 ## Universal golden rules
 

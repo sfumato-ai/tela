@@ -646,6 +646,57 @@ TEST_NOINLINE void test_low_step_no_lora_warning() {
   }
 }
 
+TEST_NOINLINE void test_vae_nested_lookup() {
+  check::ScratchDir scratch("engine_options_vae_nested");
+  const fs::path root_a = scratch.dir / "models_a";
+  const fs::path root_b = scratch.dir / "models_b";
+  const fs::path root_c = scratch.dir / "models_c";
+  const fs::path root_d = scratch.dir / "models_d";
+  fs::create_directories(root_a / "vae" / "flux");
+  fs::create_directories(root_a / "vae" / "minimax_video");
+  fs::create_directories(root_a / "vae" / "aaa_family");
+  fs::create_directories(root_a / "vae" / "zzz_family");
+  fs::create_directories(root_b / "vae" / "flux");
+  fs::create_directories(root_c / "vae" / "minimax_video");
+  fs::create_directories(root_d / "vae" / "family");
+  std::ofstream(root_a / "vae" / "flat_vae.safetensors") << "x";
+  std::ofstream(root_a / "vae" / "minimax_video" / "nested_vae.safetensors") << "x";
+  std::ofstream(root_a / "vae" / "flux" / "dup_vae.safetensors") << "a";
+  std::ofstream(root_b / "vae" / "flux" / "dup_vae.safetensors") << "b";
+  std::ofstream(root_a / "vae" / "aaa_family" / "ordered_vae.safetensors") << "a";
+  std::ofstream(root_a / "vae" / "zzz_family" / "ordered_vae.safetensors") << "z";
+  std::ofstream(root_c / "vae" / "minimax_video" / "taeh3_vae.safetensors") << "c";
+  std::ofstream(root_d / "vae" / "taeh3_flat.safetensors") << "flat";
+  std::ofstream(root_d / "vae" / "family" / "taeh3_flat.safetensors") << "nested";
+  const std::vector<tela::parse::ModelRoot> roots{{root_a, "explicit"}, {root_b, "explicit"}};
+  const auto r = [&](const std::string& spec) { return tela::parse::resolve_model(spec, "vae", roots, "vae"); };
+  require(r("flat_vae.safetensors") == root_a / "vae" / "flat_vae.safetensors",
+          "flat vae file still wins over nested families");
+  require(r("nested_vae.safetensors") == root_a / "vae" / "minimax_video" / "nested_vae.safetensors",
+          "bare vae name resolves one level down");
+  require(r("vae/flux/dup_vae.safetensors") == root_a / "vae" / "flux" / "dup_vae.safetensors",
+          "vae/<sub>/<file> spelling resolves without a cwd hit");
+  require(r("ordered_vae.safetensors") == root_a / "vae" / "aaa_family" / "ordered_vae.safetensors",
+          "nested subfolders are scanned in sorted order");
+  require(!tela::parse::is_folder_relative_nested("sub/..") &&
+              !tela::parse::is_folder_relative_nested("sub/.") && !tela::parse::is_folder_relative_nested("sub/"),
+          "dot segments and trailing slashes are not nested specs");
+  const std::string_view names[] = {"dup_vae.safetensors"};
+  require(tela::parse::find_first_file(roots, "vae", names) == root_a / "vae" / "flux" / "dup_vae.safetensors",
+          "find_first_file reaches nested vae families");
+  const std::vector<tela::parse::ModelRoot> nested_only{{root_c, "explicit"}};
+  const std::string_view folders[] = {"vae", "."};
+  require(tela::quant::find_matching_safetensors(nested_only, std::span<const std::string_view>(folders),
+                                                 std::span<const std::string_view>{}, "", "taeh3") ==
+              root_c / "vae" / "minimax_video" / "taeh3_vae.safetensors",
+          "vae auto-discovery reaches a nested family");
+  const std::vector<tela::parse::ModelRoot> flat_first{{root_d, "explicit"}};
+  require(tela::quant::find_matching_safetensors(flat_first, std::span<const std::string_view>(folders),
+                                                 std::span<const std::string_view>{}, "", "taeh3") ==
+              root_d / "vae" / "taeh3_flat.safetensors",
+          "flat vae wins over nested family in auto-discovery");
+}
+
 TEST_NOINLINE void test_doctor_diagnostics(const fs::path& scratch, const fs::path& h3_bin, int argc, char** argv) {
   const fs::path doc_cache = scratch / "doc_cache";
   const fs::path doc_spill = scratch / "doc_spill";
@@ -3074,6 +3125,7 @@ int main(int argc, char** argv) {
                     "two distinct explicit LoRAs preserved untouched with zero warning");
           }
 
+          test_vae_nested_lookup();
           test_multi_audio_and_dry_run(scratch, h3_bin, custom_preset);
           test_doctor_diagnostics(scratch, h3_bin, argc, argv);
         }

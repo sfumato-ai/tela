@@ -86,6 +86,8 @@ Set `HF_TOKEN` (or `HUGGING_FACE_HUB_TOKEN`) for gated HuggingFace repos, `CIVIT
     └── codecopsd_minimax_h3_ref2va.safetensors                    # optional CodecOPSD reference-row LoRA (`--ref-tokens codec`)
 ```
 
+`vae/` accepts one level of nesting, so ComfyUI family trees work as-is: `vae/minimax_video/minimax_h3_video_vae_int8_convrot.safetensors` resolves from either a bare filename or the `vae/<family>/<file>` spelling. Flat files in `vae/` always win over a nested family, nested subfolders are scanned in sorted order, and `tela doctor` reports `vae/<family>/` files too. Discovery is scoped to `vae/`; every other folder stays flat.
+
 `minimax_h3_video_vae_fp16.safetensors` is optional (5.2 GB) and enables native FP16 decoding via `--quant vae-video-dec=fp16`. `minimax_h3_video_vae_int8_convrot.safetensors` already bundles full F16/F32 encoder weights alongside the default INT8 decoder, so `tela` uses it automatically whenever the FP16 file is absent. Pure text-to-video with `--dwd-adapter` requires no Video VAE file at all.
 
 Unpruned Comfy-Org H3 checkpoints (`minimax_h3_{fl2va,ref2va}_{bf16,int8_convrot}.safetensors`) also load directly: `tela` projects their AdaLN layers to rank-8 on the fly at load time with zero extra runtime VRAM or latency (`--controlnet` and AdaLN-targeting LoRAs still require a pruned checkpoint or `tela quantize`).

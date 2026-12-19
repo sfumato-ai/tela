@@ -636,21 +636,36 @@ std::filesystem::path find_matching_safetensors(std::span<const parse::ModelRoot
       }
     }
   }
+  auto accepts = [&](const fs::path& p) {
+    if (!fs::is_regular_file(p, ec) || ec) return false;
+    const std::string low = parse::ascii_lower(p.filename().string());
+    if (!low.ends_with(".safetensors")) return false;
+    if (!substr_a.empty() && low.find(substr_a) == std::string::npos) return false;
+    if (!substr_b.empty() && low.find(substr_b) == std::string::npos) return false;
+    if (!exclude_a.empty() && low.find(exclude_a) != std::string::npos) return false;
+    if (!exclude_b.empty() && low.find(exclude_b) != std::string::npos) return false;
+    return true;
+  };
   std::vector<fs::path> hits;
+  auto collect = [&](const fs::path& dir, bool recurse) {
+    if (!fs::is_directory(dir, ec) || ec) return;
+    for (const auto& de : fs::directory_iterator(dir, ec))
+      if (accepts(de.path())) hits.push_back(de.path());
+    if (!recurse) return;
+    for (const fs::path& s : parse::sorted_subdirs(dir))
+      for (const auto& de : fs::directory_iterator(s, ec))
+        if (accepts(de.path())) hits.push_back(de.path());
+  };
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
-    for (const std::string_view folder : folders) {
-      const fs::path dir = rt.dir / folder;
-      if (!fs::is_directory(dir, ec) || ec) continue;
-      for (const auto& de : fs::directory_iterator(dir, ec)) {
-        if (!fs::is_regular_file(de.path(), ec) || ec) continue;
-        const std::string low = parse::ascii_lower(de.path().filename().string());
-        if (!low.ends_with(".safetensors")) continue;
-        if (!substr_a.empty() && low.find(substr_a) == std::string::npos) continue;
-        if (!substr_b.empty() && low.find(substr_b) == std::string::npos) continue;
-        if (!exclude_a.empty() && low.find(exclude_a) != std::string::npos) continue;
-        if (!exclude_b.empty() && low.find(exclude_b) != std::string::npos) continue;
-        hits.push_back(de.path());
+    for (const std::string_view folder : folders) collect(rt.dir / folder, false);
+  }
+  if (hits.empty()) {
+    for (const parse::ModelRoot& rt : roots) {
+      if (rt.dir.empty()) continue;
+      for (const std::string_view folder : folders) {
+        if (!parse::allows_nested_lookup(folder)) continue;
+        collect(rt.dir / folder, true);
       }
     }
   }
