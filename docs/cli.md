@@ -879,6 +879,8 @@ tela quantize --format int4 --in base_int8.safetensors \
 
 **Zero render-time flags needed:** `tela` auto-detects per-block formats directly from the `.safetensors` checkpoint and runs each block in its stored precision (including under `--cuda-graph`). For published weights, always document the exact verbatim capture + `tela quantize` CLI commands and BEFORE/AFTER video+audio metrics in the model card.
 
+Every export now also carries the namespaced `tela.*` metadata layer beside the legacy keys; [`docs/weights-metadata.md`](weights-metadata.md) lists the full key set, the legacy mapping and the weight dialects the loader accepts or rejects.
+
 > **On INT8, a `:branch` LoRA also drops the fused `quant_norm` and `swiglu_quant` kernels.** The telemetry then reports `quant_norm=OFF(branch_lora)` and `swiglu_quant=OFF(branch_lora)`, while `:fold` keeps both `ON`. This is INT8-specific: with a branch LoRA on the default INT4 layout (`g=256`, `r=32`, W4A4 and W4A8) both stay `ON`, and NVFP4 reports `quant_norm=ON` with `swiglu_quant=OFF(mode)` regardless of the LoRA. `OFF` here only means the fused norm+quant and SwiGLU+quant kernels are skipped — activations are still quantized in the separate `linear::quantize()` pass, and INT4/NVFP4 always quantize activations, so only `--quant dit=bf16` runs the MLP activations unquantized. `:branch` vs `:fold` on INT8 is therefore a three-way change (LoRA placement, fused RMSNorm quant, fused SwiGLU quant); to vary only the LoRA, compare `:fold` with `--lora none`.
 
 ---

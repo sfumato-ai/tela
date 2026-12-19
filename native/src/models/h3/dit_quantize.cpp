@@ -1,5 +1,6 @@
 #include "models/common/quantize.h"
 #include "models/h3/dit_weights_internal.h"
+#include "models/h3/quant_schema.h"
 
 #include "core/log.h"
 #include "core/math.h"
@@ -465,6 +466,8 @@ std::vector<std::pair<std::string, std::string>> build_metadata(const QuantConfi
                                                                 const std::filesystem::path& act_scales_path,
                                                                 std::string_view schema_tag) {
   std::vector<std::pair<std::string, std::string>> meta;
+  const bool diag_gptq =
+      !cfg.is_nvfp4() && !cfg.use_hess && cfg.int4_opts.diag_gptq && cfg.int4_opts.gamma > 0.f && cfg.group_size == 256;
   if (cfg.is_nvfp4()) {
     meta = {{"format", "nvfp4"}, {"self_contained", self_contained ? "true" : "false"},
             {"block_size", std::to_string(linear::nvfp4::k_block_elems)}, {"scale_dtype", "F8_E4M3"},
@@ -474,7 +477,6 @@ std::vector<std::pair<std::string, std::string>> build_metadata(const QuantConfi
             {"act_scales", cfg.use_hess ? "hessian_av" : act_scales_path.filename().string()}};
   } else {
     const auto& o = cfg.int4_opts;
-    const bool diag_gptq = !cfg.use_hess && o.diag_gptq && o.gamma > 0.f && cfg.group_size == 256;
     meta = {
         {"calibrator", cfg.use_hess ? "native_full_hessian_gptq" : (diag_gptq ? "native_hsvd_diag_gptq" : "native_hsvd_rtn")},
         {"clip_w", cfg.use_hess ? "gptq_10pt" : (o.clip_w <= 0.f ? "auto_10pt" : std::format("{:.3g}", o.clip_w))},
@@ -491,6 +493,20 @@ std::vector<std::pair<std::string, std::string>> build_metadata(const QuantConfi
   }
   if (cfg.use_hess) meta.emplace_back("av_lambda", std::format("{:.4g}", cfg.av_lambda));
   if (cfg.keep_int8_mask != 0) meta.emplace_back("keep_int8_blocks", format_keep_int8_blocks(cfg.keep_int8_mask));
+  schema::QuantFields fields;
+  fields.nvfp4 = cfg.is_nvfp4();
+  fields.format = cfg.is_nvfp4() ? "nvfp4" : (self_contained ? "tela_w4a4_v1" : "h3_svdquant_w4a4_v1");
+  fields.block_size = cfg.is_nvfp4() ? linear::nvfp4::k_block_elems : 0;
+  fields.group_size = cfg.is_nvfp4() ? 0 : cfg.group_size;
+  fields.rank = cfg.max_rank;
+  fields.hadamard = cfg.is_nvfp4() ? cfg.hadamard_label() : std::string_view("walsh");
+  fields.calibrator = cfg.use_hess ? "native_full_hessian_gptq" : (diag_gptq ? "native_hsvd_diag_gptq" : "native_hsvd_rtn");
+  fields.calibration = cfg.is_nvfp4() ? cfg.cal_name : std::string_view{};
+  fields.av_lambda = cfg.use_hess ? std::format("{:.4g}", cfg.av_lambda) : std::string{};
+  fields.keep_int8_blocks =
+      cfg.keep_int8_mask != 0 ? format_keep_int8_blocks(cfg.keep_int8_mask) : std::string{};
+  const auto named = schema::tela_keys(fields);
+  meta.insert(meta.end(), named.begin(), named.end());
   return meta;
 }
 
