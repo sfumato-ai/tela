@@ -514,6 +514,21 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
   return {};
 }
 
+std::filesystem::path find_data_file(std::string_view name, const std::filesystem::path& exe_dir) {
+  namespace fs = std::filesystem;
+  if (name.empty()) return {};
+  std::error_code ec;
+  const fs::path literal = parse::path_from_utf8(name);
+  if (fs::is_regular_file(literal, ec)) return fs::weakly_canonical(literal, ec);
+  if (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos) return {};
+  const fs::path file = parse::path_from_utf8(name);
+  for (const fs::path& dir : preset_search_dirs(exe_dir)) {
+    const fs::path p = dir / file;
+    if (fs::is_regular_file(p, ec)) return fs::weakly_canonical(p, ec);
+  }
+  return {};
+}
+
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) {
   return find_preset("default.txt", exe_dir);
 }
