@@ -39,7 +39,7 @@ Six subcommands:
 - `tela serve [--listen 127.0.0.1:8765] [--api-key <key> | --api-key-file <path>] [render-defaults]` — persistent HTTP/JSON server keeping weights and caches warm (when auth is enabled via flag or `TELA_API_KEY`, pass `-H "Authorization: Bearer <key>"` or `-H "x-api-key: <key>"` on `/v1/*` and `/free` requests).
 - `tela doctor [--json] [--device N] [--models dir]` — verify GPU arch, VRAM, host RAM, model roots, cache, and `ffmpeg`/`ffprobe`.
 - `tela quantize --in <ckpt> -o <out.safetensors> [--format int4|nvfp4] [flags]` — export quantized checkpoints.
-- `tela pull <recipe> [--models dir] [--quant <component>=<format>] [--yes] [--offline]` — fetch a recipe's weights into the write root (`tela pull --list` shows recipes, sizes, dests, and licenses). Variants may pin `rev` (default `main`), which selects `/resolve/<rev>/<path>` upstream.
+- `tela pull <recipe> [--models dir] [--quant <component>=<format>] [--gpu auto|off|sm_<n>] [--yes] [--offline]` — fetch a recipe's weights into the write root (`tela pull --list` shows recipes, sizes, dests, licenses and any per-architecture `auto` pack; `--gpu auto` fetches the pack matching the local card, `--quant` still wins, and without `--gpu` nothing changes). Variants may pin `rev` (default `main`), which selects `/resolve/<rev>/<path>` upstream.
 
 Universal `tela render` flags:
 
