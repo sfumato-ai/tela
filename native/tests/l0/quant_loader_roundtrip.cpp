@@ -195,16 +195,42 @@ void test_int8_convrot_loader_roundtrip(const fs::path& dir, Rng& rng, cudaStrea
 
   std::vector<std::vector<double>> act_rows;
   act_rows.reserve(sz(k_m));
-  for (int r = 0; r < k_m; ++r) {
-    act_rows.push_back(test_gpu::to_f64(x_h.data() + sz(r, k_k), sz(k_k)));
+  std::vector<double> unrot_ref(sz(k_m, k_n), 0.0);
+  std::vector<double> rot_inner_ref(sz(k_m, k_n), 0.0);
+  std::vector<float> w_rot_f32(sz(k_n, k_k));
+  for (int o = 0; o < k_n; ++o) {
+    std::copy_n(w_raw.data() + sz(o, k_k), sz(k_k), w_rot_f32.data() + sz(o, k_k));
+    quant::convrot_256_inplace(w_rot_f32.data() + sz(o, k_k), k_k);
   }
+  for (int r = 0; r < k_m; ++r) {
+    auto x_row_f64 = test_gpu::to_f64(x_h.data() + sz(r, k_k), sz(k_k));
+    std::vector<float> x_rot(sz(k_k));
+    for (int c = 0; c < k_k; ++c) x_rot[sz(c)] = static_cast<float>(x_row_f64[sz(c)]);
+    quant::convrot_256_inplace(x_rot.data(), k_k);
+    for (int o = 0; o < k_n; ++o) {
+      double acc_raw = 0.0;
+      double acc_rot = 0.0;
+      for (int c = 0; c < k_k; ++c) {
+        acc_raw += x_row_f64[sz(c)] * double(w_raw[sz(o, k_k) + sz(c)]);
+        acc_rot += double(x_rot[sz(c)]) * double(w_rot_f32[sz(o, k_k) + sz(c)]);
+      }
+      unrot_ref[sz(r, k_n) + sz(o)] = acc_raw;
+      rot_inner_ref[sz(r, k_n) + sz(o)] = acc_rot;
+    }
+    act_rows.push_back(std::move(x_row_f64));
+  }
+  const double ortho_rel = test_gpu::rel_l2(rot_inner_ref, unrot_ref, true);
+  require(ortho_rel < 1.0e-5, "convrot_256 orthogonality (Rx)(Rw)^T == x w^T failed: rel_l2=" + std::to_string(ortho_rel));
+
   const auto ref = oracle::products(act_rows, q_row.data(), s_row.data(), k_n, k_k, {});
   const auto got = y_dev.download();
-  const auto par = test_gpu::compare_parity(got.data(), ref.exact.data(), ref.exact.size(), true);
-  std::printf("[quant_loader_roundtrip] %-18s rel_l2=%.3e cos=%.6f max_abs=%.3e\n", "int8_convrot", par.rel_l2,
-              par.cosine, par.max_abs);
-  require(par.rel_l2 < 2.0e-2 && par.cosine > 0.9995,
-          "int8_convrot loader parity failure rel_l2=" + std::to_string(par.rel_l2));
+  const auto par_q = test_gpu::compare_parity(got.data(), ref.exact.data(), ref.exact.size(), true);
+  const auto par_raw = test_gpu::compare_parity(got.data(), unrot_ref.data(), unrot_ref.size(), true);
+  std::printf("[quant_loader_roundtrip] %-18s rel_q=%.3e rel_raw=%.3e ortho=%.2e cos=%.6f\n", "int8_convrot",
+              par_q.rel_l2, par_raw.rel_l2, ortho_rel, par_raw.cosine);
+  require(par_q.rel_l2 < 2.0e-2 && par_raw.rel_l2 < 2.5e-2 && par_raw.cosine > 0.9995,
+          "int8_convrot loader parity failure rel_q=" + std::to_string(par_q.rel_l2) +
+              " rel_raw=" + std::to_string(par_raw.rel_l2));
 
   const std::string cq_bad = R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":64})";
   const std::vector<std::uint8_t> cq_bad_bytes(cq_bad.begin(), cq_bad.end());
@@ -253,6 +279,7 @@ void test_w4a8_loader_roundtrip(const fs::path& dir, Rng& rng, cudaStream_t stre
   test_gpu::upload_vec(const_cast<__nv_bfloat16*>(w_view.lora_up), lu);
   const DeviceBuf<__half> sc_dev(sc);
   const DeviceBuf<__nv_bfloat16> ld_dev(ld), sm_dev(sm), bias_dev(bias);
+  CUDA_CHECK(cudaStreamSynchronize(0));
   linear::int4::prepare_weight(sc_dev.ptr, ld_dev.ptr, sm_dev.ptr, w_view, stream);
   w_view.bias = bias_dev.ptr;
 
@@ -369,7 +396,7 @@ void test_nvfp4_loader_roundtrip(const fs::path& dir, Rng& rng, cudaStream_t str
 int main() {
   return test_gpu::run("quant_loader_roundtrip", [] {
     check::ScratchDir scratch("quant_loader_roundtrip");
-    gpu::Stream stream = gpu::Stream::create();
+    gpu::Stream stream = gpu::Stream::create(false);
     Rng rng(20260420ull);
     test_bf16_loader_roundtrip(scratch.dir, rng, stream);
     test_int8_convrot_loader_roundtrip(scratch.dir, rng, stream);

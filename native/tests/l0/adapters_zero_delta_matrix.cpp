@@ -401,7 +401,7 @@ void test_dial_zero_delta_and_active(const fs::path& dir, Rng& rng, cudaStream_t
 int main() {
   return test_gpu::run("adapters_zero_delta_matrix", [] {
     check::ScratchDir scratch("adapters_zero_delta_matrix");
-    gpu::Stream stream = gpu::Stream::create();
+    gpu::Stream stream = gpu::Stream::create(false);
     Rng rng(20260421ull);
     test_lora_fold_and_branch_matrix(scratch.dir, rng, stream);
     test_controlnet_zero_delta_and_active(rng, stream);

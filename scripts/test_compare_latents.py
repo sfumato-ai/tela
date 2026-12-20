@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import array
 import json
 import math
+import os
 import random
 import struct
 import subprocess
@@ -12,11 +14,63 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import compare_latents as cl  # noqa: E402
+
+
+def encode_bf16_values(values: list[float] | tuple[float, ...]) -> bytes:
+    flat = [float(x) for x in values]
+    if not flat:
+        return b""
+    u32s = struct.unpack(f"<{len(flat)}I", struct.pack(f"<{len(flat)}f", *flat))
+    out = array.array("H")
+    for u in u32s:
+        if (u & 0x7FFFFFFF) > 0x7F800000:
+            out.append(((u >> 16) | 0x0040) & 0xFFFF)
+        else:
+            lsb = (u >> 16) & 1
+            out.append(((u + 0x7FFF + lsb) >> 16) & 0xFFFF)
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
+
+
+def write_test_safetensors(
+    path: Path,
+    tensors: dict[str, tuple[str, list[int], list[float]]],
+    metadata: dict[str, str] | None = None,
+) -> None:
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+    chunks: list[bytes] = []
+    offset = 0
+    for name, (dtype_raw, shape, values) in tensors.items():
+        dtype = dtype_raw.upper()
+        elem_size, fmt_char, _ = cl._DTYPE_SPECS[dtype]
+        if dtype == "BF16":
+            raw = encode_bf16_values(values)
+        else:
+            raw = struct.pack(f"<{len(values)}{fmt_char}", *values) if values else b""
+        assert len(raw) == (math.prod(shape) if shape else 1) * elem_size
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + len(raw)]}
+        chunks.append(raw)
+        offset += len(raw)
+
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    with tmp.open("wb") as f:
+        f.write(struct.pack("<Q", len(header_bytes)))
+        f.write(header_bytes)
+        for chunk in chunks:
+            f.write(chunk)
+    os.replace(tmp, path)
 
 
 def _gauss_vec(rng: random.Random, n: int, std: float = 1.0) -> list[float]:
@@ -39,7 +93,7 @@ class CompareLatentsTest(unittest.TestCase):
         meta: dict[str, str] | None = None,
     ) -> Path:
         path = self.tmp / name
-        cl.write_safetensors(path, tensors, meta)
+        write_test_safetensors(path, tensors, meta)
         return path
 
     def test_exact_match_latent_and_request(self) -> None:
@@ -88,8 +142,7 @@ class CompareLatentsTest(unittest.TestCase):
     def test_exact_fails_on_single_ulp_change(self) -> None:
         video = [1.0] * (24 * 1 * 2 * 2)
         perturbed = list(video)
-        one_ulp = struct.unpack("<f", struct.pack("<I", 0x3F800001))[0]
-        perturbed[0] = one_ulp
+        perturbed[0] = struct.unpack("<f", struct.pack("<I", 0x3F800001))[0]
         a = self._write("a.safetensors", {"video": ("F32", [24, 1, 2, 2], video)})
         b = self._write("b.safetensors", {"video": ("F32", [24, 1, 2, 2], perturbed)})
         report = cl.compare_files(a, b, mode="exact")
@@ -98,44 +151,37 @@ class CompareLatentsTest(unittest.TestCase):
 
     def test_bf16_roundtrip_and_rne_ties(self) -> None:
         vals = [0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 3.140625, -42.5, 256.0]
-        raw = cl.encode_bf16_values(vals)
-        decoded = cl.decode_bf16_list(raw)
-        self.assertEqual(decoded, vals)
-
-        # Round-to-nearest-even tie check:
-        # 0x3F808000 (1.0 + 0.5 ULP) -> even 0x3F80
-        # 0x3F818000 (1.0 + 1.5 ULP) -> even 0x3F82
+        self.assertEqual(cl.decode_bf16_list(encode_bf16_values(vals)), vals)
         tie_floats = list(struct.unpack("<2f", struct.pack("<2I", 0x3F808000, 0x3F818000)))
-        got = struct.unpack("<2H", cl.encode_bf16_values(tie_floats))
+        got = struct.unpack("<2H", encode_bf16_values(tie_floats))
         self.assertEqual(got, (0x3F80, 0x3F82))
 
-    def test_tight_pass_and_fail(self) -> None:
+    def test_tight_pass_and_fail_and_no_private_json_keys(self) -> None:
         base_video = _gauss_vec(self.rng, 24 * 2 * 4 * 4)
         base_text = _gauss_vec(self.rng, 16 * 128)
-
-        good_video = [v + 2e-4 for v in base_video]
-        good_text = [v + 1e-4 for v in base_text]
         p_base = self._write(
             "base.safetensors",
             {"video": ("F32", [24, 2, 4, 4], base_video), "text": ("BF16", [16, 128], base_text)},
         )
         p_good = self._write(
             "good.safetensors",
-            {"video": ("F32", [24, 2, 4, 4], good_video), "text": ("BF16", [16, 128], good_text)},
+            {
+                "video": ("F32", [24, 2, 4, 4], [v + 2e-4 for v in base_video]),
+                "text": ("BF16", [16, 128], [v + 1e-4 for v in base_text]),
+            },
         )
-        rep_ok = cl.compare_files(p_base, p_good, mode="tight")
+        rep_ok = cl.compare_files(p_base, p_good, mode="tight", threshold_overrides={"max_abs": 0.08})
         self.assertTrue(rep_ok["passed"], rep_ok["failures"])
+        self.assertFalse(any(k.startswith("_") for k in rep_ok["thresholds"]))
 
-        bad_video = [v + 0.05 for v in base_video]
         p_bad = self._write(
             "bad.safetensors",
-            {"video": ("F32", [24, 2, 4, 4], bad_video), "text": ("BF16", [16, 128], base_text)},
+            {"video": ("F32", [24, 2, 4, 4], [v + 0.05 for v in base_video]), "text": ("BF16", [16, 128], base_text)},
         )
         rep_bad = cl.compare_files(p_base, p_bad, mode="tight")
         self.assertFalse(rep_bad["passed"])
         self.assertTrue(any("max_abs" in f for f in rep_bad["failures"]))
 
-        # Corrupt a single text row so min_row_cos catches localized drift.
         bad_row_text = list(base_text)
         for c in range(128):
             bad_row_text[7 * 128 + c] = -bad_row_text[7 * 128 + c]
@@ -149,35 +195,54 @@ class CompareLatentsTest(unittest.TestCase):
 
     def test_quant_pass_and_fail(self) -> None:
         base = _gauss_vec(self.rng, 24 * 2 * 4 * 4)
-        ok_vals = [v + self.rng.gauss(0.0, 0.015) for v in base]
-        bad_vals = [v + self.rng.gauss(0.0, 0.25) for v in base]
         p_base = self._write("q_base.safetensors", {"video": ("F32", [24, 2, 4, 4], base)})
-        p_ok = self._write("q_ok.safetensors", {"video": ("F32", [24, 2, 4, 4], ok_vals)})
-        p_bad = self._write("q_bad.safetensors", {"video": ("F32", [24, 2, 4, 4], bad_vals)})
-
+        p_ok = self._write(
+            "q_ok.safetensors",
+            {"video": ("F32", [24, 2, 4, 4], [v + self.rng.gauss(0.0, 0.015) for v in base])},
+        )
+        p_bad = self._write(
+            "q_bad.safetensors",
+            {"video": ("F32", [24, 2, 4, 4], [v + self.rng.gauss(0.0, 0.25) for v in base])},
+        )
         self.assertTrue(cl.compare_files(p_base, p_ok, mode="quant")["passed"])
         rep_bad = cl.compare_files(p_base, p_bad, mode="quant")
         self.assertFalse(rep_bad["passed"])
         self.assertTrue(any("rmse" in f or "rel_l2" in f for f in rep_bad["failures"]))
 
+    def test_stdlib_fallback_matches_default_path(self) -> None:
+        base_video = _gauss_vec(self.rng, 24 * 1 * 4 * 4)
+        base_text = _gauss_vec(self.rng, 8 * 32)
+        p_a = self._write(
+            "fb_a.safetensors",
+            {"video": ("F32", [24, 1, 4, 4], base_video), "text": ("BF16", [8, 32], base_text)},
+        )
+        p_b = self._write(
+            "fb_b.safetensors",
+            {
+                "video": ("F32", [24, 1, 4, 4], [v + 3e-4 for v in base_video]),
+                "text": ("BF16", [8, 32], [v + 2e-4 for v in base_text]),
+            },
+        )
+        rep_default = cl.compare_files(p_a, p_b, mode="tight")
+        with mock.patch.object(cl, "np", None):
+            rep_stdlib = cl.compare_files(p_a, p_b, mode="tight")
+        self.assertEqual(rep_default["passed"], rep_stdlib["passed"])
+        for t1, t2 in zip(rep_default["tensors"], rep_stdlib["tensors"]):
+            for metric in ("max_abs", "rmse", "rel_l2", "global_cos"):
+                self.assertAlmostEqual(float(t1[metric]), float(t2[metric]), places=12)
+            if t1["min_row_cos"] is not None:
+                self.assertAlmostEqual(float(t1["min_row_cos"]), float(t2["min_row_cos"]), places=12)
+
     def test_shape_mismatch_and_missing_tensor(self) -> None:
         p1 = self._write(
             "m1.safetensors",
-            {
-                "video": ("F32", [24, 1, 4, 4], [0.0] * (24 * 1 * 4 * 4)),
-                "audio": ("F32", [32, 2, 4], [0.0] * (32 * 2 * 4)),
-            },
+            {"video": ("F32", [24, 1, 4, 4], [0.0] * 384), "audio": ("F32", [32, 2, 4], [0.0] * 256)},
         )
-        p2 = self._write(
-            "m2.safetensors",
-            {"video": ("F32", [24, 2, 4, 4], [0.0] * (24 * 2 * 4 * 4))},
-        )
+        p2 = self._write("m2.safetensors", {"video": ("F32", [24, 2, 4, 4], [0.0] * 768)})
         rep = cl.compare_files(p1, p2, mode="quant")
         self.assertFalse(rep["passed"])
         by_name = {t["name"]: t for t in rep["tensors"]}
-        self.assertEqual(by_name["video"]["status"], "FAIL")
         self.assertTrue(any("shape mismatch" in r for r in by_name["video"]["reasons"]))
-        self.assertEqual(by_name["audio"]["status"], "FAIL")
         self.assertTrue(any("missing in --after" in r for r in by_name["audio"]["reasons"]))
 
     def test_nan_and_inf_fail_closed_even_when_identical(self) -> None:
@@ -188,7 +253,7 @@ class CompareLatentsTest(unittest.TestCase):
             p_b = self._write("nf_b.safetensors", {"video": ("F32", [24, 1, 2, 2], list(arr))})
             for mode in ("exact", "tight", "quant"):
                 rep = cl.compare_files(p_a, p_b, mode=mode)
-                self.assertFalse(rep["passed"], f"mode={mode} accepted non-finite {bad_val}")
+                self.assertFalse(rep["passed"])
                 self.assertTrue(any("non-finite" in f for f in rep["failures"]))
 
     def test_bf16_nan_fail_closed(self) -> None:

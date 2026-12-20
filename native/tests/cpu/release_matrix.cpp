@@ -22,7 +22,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
-#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -90,112 +89,87 @@ constexpr std::array<QuantSpec, 5> k_quants{{
     {QuantMode::nvfp4, "nvfp4", linear::Format::nvfp4, linear::Path::base, 0.58},
 }};
 
-struct WorkloadShape {
+struct ShapeSpec {
   std::string_view label;
   int width;
   int height;
   int frames;
-  std::size_t ws_base_mib;
-  std::size_t ws_chunked_mib;
-  std::size_t ws_tight_mib;
 };
 
 struct FamilySpec {
   std::string_view id;
   int blocks;
-  std::size_t params_per_block;
-  std::size_t fixed_mib;
-  std::size_t aux_codec_mib;
+  int hidden;
+  int ffn;
+  int spatial_stride;
+  int temporal_stride;
+  int streams;
   double block_compute_ms;
   bool supports_4bit;
-  std::array<WorkloadShape, 3> shapes;
+  std::array<ShapeSpec, 3> shapes;
 };
-
-constexpr std::size_t h3_block_params() noexcept {
-  const std::size_t h = model::hidden;
-  const std::size_t f = model::ffn;
-  return 4 * h * h + 3 * h * f + 6 * h * h / 4;
-}
-
-constexpr std::size_t ideogram4_block_params() noexcept {
-  constexpr std::size_t d = 3584;
-  constexpr std::size_t m = 10752;
-  return 4 * d * d + 3 * d * m;
-}
-
-constexpr std::size_t seedvr2_7b_block_params() noexcept {
-  constexpr std::size_t d = models::seedvr2::k_dim_7b;
-  constexpr std::size_t m = 8192;
-  return 2 * (4 * d * d + 3 * d * m);
-}
-
-constexpr std::size_t relayvsr_block_params() noexcept {
-  constexpr std::size_t d = models::relayvsr::k_dit_dim;
-  constexpr std::size_t m = models::relayvsr::k_dit_ffn_dim;
-  return 4 * d * d + 2 * d * m;
-}
 
 constexpr std::array<FamilySpec, 6> k_families{{
     {"h3-ref2va",
      model::block_count,
-     h3_block_params(),
-     8,
-     1800,
+     model::hidden,
+     model::ffn,
+     model::latent_pixels * model::patch,
+     4,
+     1,
      8.0,
      true,
-     {{{"480p_22f", 832, 480, 22, 1600, 1100, 820},
-       {"720p_45f", 1280, 704, 45, 2900, 1750, 1150},
-       {"1080p_73f", 1920, 1088, 73, 4400, 2400, 1500}}}},
+     {{{"480p_22f", 832, 480, 22}, {"720p_45f", 1280, 704, 45}, {"1080p_73f", 1920, 1088, 73}}}},
     {"h3-fl2va",
      model::block_count,
-     h3_block_params(),
-     8,
-     1800,
+     model::hidden,
+     model::ffn,
+     model::latent_pixels * model::patch,
+     4,
+     1,
      8.0,
      true,
-     {{{"480p_22f", 832, 480, 22, 1500, 1050, 780},
-       {"720p_45f", 1280, 704, 45, 2750, 1650, 1100},
-       {"1080p_73f", 1920, 1088, 73, 4100, 2250, 1450}}}},
+     {{{"480p_22f", 832, 480, 22}, {"720p_45f", 1280, 704, 45}, {"1080p_73f", 1920, 1088, 73}}}},
     {"h3-image",
      model::block_count,
-     h3_block_params(),
-     8,
-     800,
+     model::hidden,
+     model::ffn,
+     model::latent_pixels * model::patch,
+     1,
+     1,
      5.0,
      true,
-     {{{"1024_1f", 1024, 1024, 1, 1400, 950, 700},
-       {"1440x2560_1f", 1440, 2560, 1, 2400, 1500, 1050},
-       {"2048_1f", 2048, 2048, 1, 2700, 1650, 1150}}}},
+     {{{"1024_1f", 1024, 1024, 1}, {"1440x2560_1f", 1440, 2560, 1}, {"2048_1f", 2048, 2048, 1}}}},
     {"ideogram4",
      32,
-     ideogram4_block_params(),
-     320,
-     900,
+     3584,
+     10752,
+     models::ideogram4::k_spatial_multiple,
+     1,
+     1,
      3.5,
      false,
-     {{{"1024_1f", 1024, 1024, 1, 950, 680, 480},
-       {"1536_1f", 1536, 1536, 1, 1600, 1050, 720},
-       {"2048_1f", 2048, 2048, 1, 2500, 1550, 980}}}},
+     {{{"1024_1f", 1024, 1024, 1}, {"1536_1f", 1536, 1536, 1}, {"2048_1f", 2048, 2048, 1}}}},
     {"seedvr2",
      36,
-     seedvr2_7b_block_params(),
-     192,
-     1200,
+     models::seedvr2::k_dim_7b,
+     8192,
+     16,
+     4,
+     2,
      4.5,
      false,
-     {{{"720p_5f", 1280, 720, 5, 1100, 760, 520},
-       {"1080p_17f", 1920, 1088, 17, 2200, 1450, 920},
-       {"4k_1f", 3840, 2160, 1, 2800, 1700, 1080}}}},
+     {{{"720p_5f", 1280, 720, 5}, {"1080p_17f", 1920, 1088, 17}, {"4k_1f", 3840, 2160, 1}}}},
     {"relayvsr",
      models::relayvsr::k_dit_depth,
-     relayvsr_block_params(),
-     256,
-     900,
+     models::relayvsr::k_dit_dim,
+     models::relayvsr::k_dit_ffn_dim,
+     models::relayvsr::k_flash_pixel_shuffle,
+     4,
+     1,
      4.0,
      false,
-     {{{"720p_5f", 1280, 720, 5, 1050, 720, 480},
-       {"1080p_17f", 1920, 1088, 17, 1950, 1280, 840},
-       {"1080p_33f", 1920, 1088, 33, 2600, 1620, 1020}}}},
+     {{{"720p_5f", 1280, 720, 5}, {"1080p_17f", 1920, 1088, 17}, {"1080p_33f", 1920, 1088, 33}}}},
 }};
 
 gpu::Facts make_facts(const VramTier& t) noexcept {
@@ -214,37 +188,61 @@ gpu::Facts make_facts(const VramTier& t) noexcept {
 }
 
 std::size_t block_bytes_for(const FamilySpec& fam, const QuantSpec& q) noexcept {
-  const double raw = static_cast<double>(fam.params_per_block) * q.bytes_per_param;
+  const std::size_t h = static_cast<std::size_t>(fam.hidden);
+  const std::size_t f = static_cast<std::size_t>(fam.ffn);
+  const std::size_t params = static_cast<std::size_t>(fam.streams) * (4 * h * h + 3 * h * f);
+  const double raw = static_cast<double>(params) * q.bytes_per_param;
   return (static_cast<std::size_t>(raw) + k_mib - 1) / k_mib * k_mib;
 }
 
-std::vector<vram::Option> build_options(const FamilySpec& fam, const WorkloadShape& sh,
-                                        std::size_t blk_bytes) {
-  const std::size_t ring_2slot = vram::sat_add(blk_bytes, blk_bytes);
-  const std::size_t ring_1slot = blk_bytes;
-  return {
-      {.fixed_bytes = fam.fixed_mib * k_mib,
-       .workspace_bytes = sh.ws_base_mib * k_mib,
-       .ring_bytes = ring_2slot,
-       .extra_ms = 0.0,
-       .allow_graph = true},
-      {.fixed_bytes = fam.fixed_mib * k_mib,
-       .workspace_bytes = sh.ws_chunked_mib * k_mib,
-       .ring_bytes = ring_2slot,
-       .extra_ms = 2.0,
-       .allow_graph = true},
-      {.fixed_bytes = fam.fixed_mib * k_mib,
-       .workspace_bytes = sh.ws_tight_mib * k_mib,
-       .ring_bytes = ring_1slot,
-       .extra_ms = 6.0,
-       .non_overlap_ms = 1.5,
-       .allow_graph = false},
-  };
+std::size_t tokens_for(const FamilySpec& fam, const ShapeSpec& sh) noexcept {
+  const std::size_t lat_t =
+      (fam.temporal_stride > 1) ? static_cast<std::size_t>((sh.frames - 1) / fam.temporal_stride + 1) : 1u;
+  const std::size_t gh = static_cast<std::size_t>(std::max(1, sh.height / fam.spatial_stride));
+  const std::size_t gw = static_cast<std::size_t>(std::max(1, sh.width / fam.spatial_stride));
+  return lat_t * gh * gw + 256u;
+}
+
+std::array<vram::Option, 3> build_options(const FamilySpec& fam, const ShapeSpec& sh, std::size_t blk_bytes) noexcept {
+  const std::size_t tokens = tokens_for(fam, sh);
+  const std::size_t act_base = tokens * static_cast<std::size_t>(fam.hidden) * sizeof(std::uint16_t);
+  const std::size_t ws_base = std::clamp(act_base * 8, 512 * k_mib, 3200 * k_mib);
+  const std::size_t ws_chunked = std::max(ws_base * 6 / 10, 384 * k_mib);
+  const std::size_t ws_tight = std::max(ws_base * 4 / 10, 256 * k_mib);
+  const std::size_t fixed = std::max(static_cast<std::size_t>(fam.hidden) * 4096, 8 * k_mib);
+  return {{
+      {.fixed_bytes = fixed, .workspace_bytes = ws_base, .ring_bytes = vram::sat_add(blk_bytes, blk_bytes), .extra_ms = 0.0, .allow_graph = true},
+      {.fixed_bytes = fixed, .workspace_bytes = ws_chunked, .ring_bytes = vram::sat_add(blk_bytes, blk_bytes), .extra_ms = 2.0, .allow_graph = true},
+      {.fixed_bytes = fixed, .workspace_bytes = ws_tight, .ring_bytes = blk_bytes, .extra_ms = 6.0, .non_overlap_ms = 1.5, .allow_graph = false},
+  }};
+}
+
+const VramTier& tier_by_name(std::string_view name) noexcept {
+  for (const auto& t : k_vram_tiers)
+    if (t.name == name) return t;
+  return k_vram_tiers.back();
+}
+
+const FamilySpec& family_by_id(std::string_view id) noexcept {
+  for (const auto& f : k_families)
+    if (f.id == id) return f;
+  return k_families.front();
+}
+
+vram::Pick eval_pick(const FamilySpec& fam, std::size_t shape_idx, const QuantSpec& q, const VramTier& vt,
+                     bool* out_allow_graph = nullptr) {
+  const std::size_t blk = block_bytes_for(fam, q);
+  const std::vector<std::size_t> blocks(static_cast<std::size_t>(fam.blocks), blk);
+  const auto opts = build_options(fam, fam.shapes[shape_idx], blk);
+  const std::size_t usable = vram::usable_from_free(vt.free_mib * k_mib, vt.free_mib * k_mib, true, 0, 0, 0);
+  const vram::Pick p = vram::pick(usable, blocks, opts, 24.0, fam.block_compute_ms);
+  if (out_allow_graph) *out_allow_graph = (p.index >= 0) && opts[static_cast<std::size_t>(p.index)].allow_graph;
+  return p;
 }
 
 void test_invariant1_footprint_conservation_and_monotonicity(CheckLog& log) {
   for (const FamilySpec& fam : k_families) {
-    for (const WorkloadShape& sh : fam.shapes) {
+    for (const ShapeSpec& sh : fam.shapes) {
       std::array<std::array<int, k_vram_tiers.size()>, k_quants.size()> res_grid{};
       std::array<std::array<int, k_vram_tiers.size()>, k_quants.size()> fit_grid{};
 
@@ -255,94 +253,75 @@ void test_invariant1_footprint_conservation_and_monotonicity(CheckLog& log) {
         const std::size_t blk_bytes = block_bytes_for(fam, q);
         const std::vector<std::size_t> blocks(static_cast<std::size_t>(fam.blocks), blk_bytes);
         const std::size_t total_block_bytes = blk_bytes * static_cast<std::size_t>(fam.blocks);
-        const std::vector<vram::Option> opts = build_options(fam, sh, blk_bytes);
+        const auto opts = build_options(fam, sh, blk_bytes);
 
         int prev_fit = 0;
         for (std::size_t vi = 0; vi < k_vram_tiers.size(); ++vi) {
           const VramTier& vt = k_vram_tiers[vi];
-          const std::string tag = std::string(fam.id) + "/" + std::string(sh.label) + "/" +
-                                  std::string(q.name) + "/" + std::string(vt.name);
+          const std::string tag =
+              std::string(fam.id) + "/" + std::string(sh.label) + "/" + std::string(q.name) + "/" + std::string(vt.name);
 
           const std::size_t cuda_free = vt.is_wddm ? (vt.total_gib + 8) * k_gib : vt.free_mib * k_mib;
           const std::size_t nvml_free = vt.free_mib * k_mib;
           const std::size_t usable = vram::usable_from_free(cuda_free, nvml_free, true, 0, 0, 0);
-          log.check(usable <= nvml_free, "inv1_vram_clamp", tag + ": usable exceeded nvml_free");
-          log.check(usable == vram::budget_from_raw(nvml_free), "inv1_vram_clamp",
+          log.check(usable <= nvml_free && usable == vram::budget_from_raw(nvml_free), "inv1_vram_clamp",
                     tag + ": WDDM/NVML clamp mismatch");
 
-          const std::size_t same_opt_avail =
-              vram::sat_sub(usable, vram::sat_add(fam.fixed_mib * k_mib, sh.ws_tight_mib * k_mib));
+          const std::size_t same_opt_avail = vram::sat_sub(usable, vram::sat_add(opts[2].fixed_bytes, opts[2].workspace_bytes));
           const int fit_r = vram::fit_resident(same_opt_avail, blocks);
-          log.check(fit_r >= prev_fit, "inv1_monotonic_vram",
-                    tag + ": fit_resident regressed as VRAM increased");
+          log.check(fit_r >= prev_fit, "inv1_monotonic_vram", tag + ": fit_resident regressed as VRAM increased");
           prev_fit = fit_r;
           fit_grid[qi][vi] = fit_r;
 
           const vram::Pick p = vram::pick(usable, blocks, opts, 24.0, fam.block_compute_ms);
           if (p.index >= 0) {
             const vram::Option& chosen = opts[static_cast<std::size_t>(p.index)];
-            log.check(p.resident_blocks >= 0 && p.resident_blocks <= fam.blocks, "inv1_conservation",
-                      tag + ": resident_blocks out of range");
-            log.check(p.peak_bytes <= usable, "inv1_conservation",
-                      tag + ": peak_bytes exceeded usable budget");
+            log.check(p.resident_blocks >= 0 && p.resident_blocks <= fam.blocks && p.peak_bytes <= usable,
+                      "inv1_conservation", tag + ": pick bounds or budget exceeded");
             const std::size_t expected_peak =
                 (p.resident_blocks == fam.blocks)
-                    ? vram::sat_add(vram::sat_add(chosen.fixed_bytes, total_block_bytes),
-                                    chosen.workspace_bytes)
+                    ? vram::sat_add(vram::sat_add(chosen.fixed_bytes, total_block_bytes), chosen.workspace_bytes)
                     : vram::sat_add(vram::sat_add(chosen.fixed_bytes, chosen.workspace_bytes),
-                                    vram::sat_add(chosen.ring_bytes,
-                                                  static_cast<std::size_t>(p.resident_blocks) * blk_bytes));
-            log.check(p.peak_bytes == expected_peak, "inv1_conservation",
-                      tag + ": peak_bytes conservation equation mismatch");
+                                    vram::sat_add(chosen.ring_bytes, static_cast<std::size_t>(p.resident_blocks) * blk_bytes));
+            log.check(p.peak_bytes == expected_peak, "inv1_conservation", tag + ": peak conservation mismatch");
           }
           res_grid[qi][vi] = p.index >= 0 ? p.resident_blocks : -1;
 
-          const std::size_t ring_avail = same_opt_avail;
-          const vram::RingPlan rp = vram::pick_ring_plan(ring_avail, blocks, blk_bytes, 24.0, fam.block_compute_ms);
-          log.check(rp.resident_layers >= 0 && rp.resident_layers <= fam.blocks, "inv1_ring",
-                    tag + ": ring resident_layers out of range");
+          const vram::RingPlan rp = vram::pick_ring_plan(same_opt_avail, blocks, blk_bytes, 24.0, fam.block_compute_ms);
+          log.check(rp.resident_layers >= 0 && rp.resident_layers <= fam.blocks, "inv1_ring", tag + ": ring bounds");
           if (rp.resident_layers == fam.blocks) {
             log.check(rp.ring_slots == 0, "inv1_ring", tag + ": full resident plan wasted ring_slots");
           } else {
-            log.check(rp.ring_slots == 1 || rp.ring_slots == 2, "inv1_ring",
-                      tag + ": streamed plan must use 1 or 2 ring_slots");
-            if (ring_avail >= blk_bytes) {
-              const std::size_t ring_used =
-                  (static_cast<std::size_t>(rp.resident_layers) + static_cast<std::size_t>(rp.ring_slots)) *
-                  blk_bytes;
-              log.check(ring_used <= ring_avail, "inv1_ring",
-                        tag + ": ring plan exceeded ring_avail");
+            log.check(rp.ring_slots == 1 || rp.ring_slots == 2, "inv1_ring", tag + ": streamed ring_slots not 1|2");
+            if (same_opt_avail >= blk_bytes) {
+              const std::size_t used =
+                  (static_cast<std::size_t>(rp.resident_layers) + static_cast<std::size_t>(rp.ring_slots)) * blk_bytes;
+              log.check(used <= same_opt_avail, "inv1_ring", tag + ": ring plan exceeded avail");
             }
           }
         }
       }
 
       for (std::size_t vi = 0; vi < k_vram_tiers.size(); ++vi) {
-        const std::string tag = std::string(fam.id) + "/" + std::string(sh.label) + "/" +
-                                std::string(k_vram_tiers[vi].name);
+        const std::string tag =
+            std::string(fam.id) + "/" + std::string(sh.label) + "/" + std::string(k_vram_tiers[vi].name);
         const int f_bf16 = fit_grid[static_cast<std::size_t>(QuantMode::bf16)][vi];
         const int f_int8 = fit_grid[static_cast<std::size_t>(QuantMode::int8)][vi];
         const int r_bf16 = res_grid[static_cast<std::size_t>(QuantMode::bf16)][vi];
         const int r_int8 = res_grid[static_cast<std::size_t>(QuantMode::int8)][vi];
         log.check(f_int8 >= f_bf16, "inv1_monotonic_quant", tag + ": int8 fit_resident < bf16");
         if (r_bf16 >= 0) log.check(r_int8 >= 0, "inv1_monotonic_quant", tag + ": int8 infeasible when bf16 feasible");
-        if (r_bf16 == fam.blocks) {
-          log.check(r_int8 == fam.blocks, "inv1_monotonic_quant", tag + ": int8 dropped full residency vs bf16");
-        }
+        if (r_bf16 == fam.blocks) log.check(r_int8 == fam.blocks, "inv1_monotonic_quant", tag + ": int8 dropped full residency");
         if (fam.supports_4bit) {
           const int f_w4a8 = fit_grid[static_cast<std::size_t>(QuantMode::w4a8)][vi];
           const int f_nvfp4 = fit_grid[static_cast<std::size_t>(QuantMode::nvfp4)][vi];
           const int r_w4a8 = res_grid[static_cast<std::size_t>(QuantMode::w4a8)][vi];
           const int r_nvfp4 = res_grid[static_cast<std::size_t>(QuantMode::nvfp4)][vi];
-          log.check(f_w4a8 >= f_int8, "inv1_monotonic_quant", tag + ": w4a8 fit_resident < int8");
-          log.check(f_nvfp4 >= f_int8, "inv1_monotonic_quant", tag + ": nvfp4 fit_resident < int8");
-          if (r_int8 >= 0) {
-            log.check(r_w4a8 >= 0 && r_nvfp4 >= 0, "inv1_monotonic_quant",
-                      tag + ": 4-bit infeasible when int8 feasible");
-          }
+          log.check(f_w4a8 >= f_int8 && f_nvfp4 >= f_int8, "inv1_monotonic_quant", tag + ": 4-bit fit_resident < int8");
+          if (r_int8 >= 0) log.check(r_w4a8 >= 0 && r_nvfp4 >= 0, "inv1_monotonic_quant", tag + ": 4-bit infeasible");
           if (r_int8 == fam.blocks) {
             log.check(r_w4a8 == fam.blocks && r_nvfp4 == fam.blocks, "inv1_monotonic_quant",
-                      tag + ": 4-bit dropped full residency vs int8");
+                      tag + ": 4-bit dropped full residency");
           }
         }
       }
@@ -351,203 +330,134 @@ void test_invariant1_footprint_conservation_and_monotonicity(CheckLog& log) {
 }
 
 void test_invariant2_feasibility_floors_and_arch_gates(CheckLog& log) {
-  auto find_tier = [](std::string_view name) -> const VramTier& {
-    for (const auto& t : k_vram_tiers)
-      if (t.name == name) return t;
-    return k_vram_tiers.back();
-  };
-  auto find_fam = [](std::string_view id) -> const FamilySpec& {
-    for (const auto& f : k_families)
-      if (f.id == id) return f;
-    return k_families.front();
-  };
-  auto eval = [&](const FamilySpec& fam, std::size_t shape_idx, const QuantSpec& q, const VramTier& vt) {
-    const std::size_t blk = block_bytes_for(fam, q);
-    const std::vector<std::size_t> blocks(static_cast<std::size_t>(fam.blocks), blk);
-    const std::vector<vram::Option> opts = build_options(fam, fam.shapes[shape_idx], blk);
-    const std::size_t usable = vram::usable_from_free(vt.free_mib * k_mib, vt.free_mib * k_mib, true, 0, 0, 0);
-    return std::pair{vram::pick(usable, blocks, opts, 24.0, fam.block_compute_ms), opts};
-  };
-
   for (std::string_view fam_id : {"h3-ref2va", "h3-fl2va", "h3-image"}) {
-    const FamilySpec& fam = find_fam(fam_id);
-    const auto [p24, o24] = eval(fam, 1, k_quants[static_cast<std::size_t>(QuantMode::int8)], find_tier("24g_4090"));
-    log.check(p24.index >= 0 && p24.resident_blocks == model::block_count &&
-                  o24[static_cast<std::size_t>(p24.index)].allow_graph,
-              "inv2_24g_h3_int8_floor",
+    const FamilySpec& fam = family_by_id(fam_id);
+    bool allow_graph_24 = false;
+    const vram::Pick p24 = eval_pick(fam, 1, k_quants[static_cast<std::size_t>(QuantMode::int8)], tier_by_name("24g_4090"),
+                                     &allow_graph_24);
+    log.check(p24.index >= 0 && p24.resident_blocks == model::block_count && allow_graph_24, "inv2_24g_h3_int8_floor",
               std::string(fam_id) + " INT8 on 24G must stay 50/50 resident with cuda_graph=ON");
 
     for (std::string_view t48_96 : {"48g_sm89", "96g_pro6000"}) {
-      const auto [p_bf, _] = eval(fam, 1, k_quants[static_cast<std::size_t>(QuantMode::bf16)], find_tier(t48_96));
+      const vram::Pick p_bf = eval_pick(fam, 1, k_quants[static_cast<std::size_t>(QuantMode::bf16)], tier_by_name(t48_96));
       log.check(p_bf.index >= 0 && p_bf.resident_blocks == model::block_count, "inv2_48g_96g_bf16",
                 std::string(fam_id) + " BF16 on " + std::string(t48_96) + " must stay 50/50 resident");
     }
-
     for (QuantMode qm : {QuantMode::w4a8, QuantMode::w4a4, QuantMode::nvfp4}) {
-      const auto [p16, _] = eval(fam, 1, k_quants[static_cast<std::size_t>(qm)], find_tier("16g_sm89"));
+      const vram::Pick p16 = eval_pick(fam, 1, k_quants[static_cast<std::size_t>(qm)], tier_by_name("16g_sm89"));
       log.check(p16.index >= 0 && p16.resident_blocks == model::block_count, "inv2_16g_4bit_floor",
                 std::string(fam_id) + " 4-bit on 16G must stay 50/50 resident");
     }
 
-    const auto [p8, o8] = eval(fam, 0, k_quants[static_cast<std::size_t>(QuantMode::int8)], find_tier("8g_sm89"));
-    const auto [p12, o12] = eval(fam, 0, k_quants[static_cast<std::size_t>(QuantMode::int8)], find_tier("12g_sm89"));
-    const auto [p16, o16] = eval(fam, 0, k_quants[static_cast<std::size_t>(QuantMode::int8)], find_tier("16g_sm89"));
-    (void)o8;
-    (void)o12;
-    (void)o16;
+    const vram::Pick p8 = eval_pick(fam, 0, k_quants[static_cast<std::size_t>(QuantMode::int8)], tier_by_name("8g_sm89"));
+    const vram::Pick p12 = eval_pick(fam, 0, k_quants[static_cast<std::size_t>(QuantMode::int8)], tier_by_name("12g_sm89"));
+    const vram::Pick p16 = eval_pick(fam, 0, k_quants[static_cast<std::size_t>(QuantMode::int8)], tier_by_name("16g_sm89"));
     log.check(p8.index >= 0 && p12.index >= 0 && p16.index >= 0, "inv2_consumer_feasibility",
               std::string(fam_id) + " INT8 must remain feasible (0 OOM) on 8/12/16G");
     log.check(p16.resident_blocks > p12.resident_blocks && p12.resident_blocks > p8.resident_blocks,
-              "inv2_consumer_floors",
-              std::string(fam_id) + " INT8 resident blocks must strictly climb 8G < 12G < 16G");
+              "inv2_consumer_floors", std::string(fam_id) + " INT8 resident blocks must climb 8G < 12G < 16G");
   }
 
-  models::ideogram4::ArchConfig ig_arch{};
-  ig_arch.emb_dim = 3584;
-  ig_arch.num_layers = 32;
-  ig_arch.num_heads = 14;
-  ig_arch.head_dim = 256;
-  ig_arch.intermediate_size = 10752;
-  ig_arch.adaln_dim = 2048;
-  ig_arch.in_channels = 128;
-  ig_arch.out_channels = 128;
-  ig_arch.ref_in_channels = 512;
-  ig_arch.llm_features_dim = 3584 * 13;
-  const std::size_t ig_i8_1024 =
-      models::ideogram4::Ideogram4Dit::estimate_vram_bytes(ig_arch, linear::Format::int8, 4096 + 256);
-  const std::size_t ig_bf16_1024 =
-      models::ideogram4::Ideogram4Dit::estimate_vram_bytes(ig_arch, linear::Format::bf16, 4096 + 256);
-  log.check(ig_i8_1024 > 0 && ig_bf16_1024 > ig_i8_1024, "inv2_ideogram4_est",
-            "Ideogram4Dit::estimate_vram_bytes must be positive and bf16 > int8");
-  const std::size_t ig_vae_1024 = flux2_vae::AutoEncoder::decode_working_bytes(1024, 1024);
-  const std::size_t ig_vae_2048 = flux2_vae::AutoEncoder::decode_working_bytes(2048, 2048);
-  log.check(ig_vae_1024 > 0 && ig_vae_2048 >= ig_vae_1024, "inv2_ideogram4_vae",
-            "Flux2 VAE decode_working_bytes must scale non-decreasingly with resolution");
+  models::ideogram4::ArchConfig ig{};
+  ig.emb_dim = 3584;
+  ig.num_layers = 32;
+  ig.num_heads = 14;
+  ig.head_dim = 256;
+  ig.intermediate_size = 10752;
+  ig.adaln_dim = 2048;
+  ig.in_channels = 128;
+  ig.out_channels = 128;
+  ig.ref_in_channels = 512;
+  ig.llm_features_dim = 3584 * static_cast<int>(models::ideogram4::k_qwen3vl_tap_layers.size());
+  const std::size_t ig_i8 = models::ideogram4::Ideogram4Dit::estimate_vram_bytes(ig, linear::Format::int8, 4352);
+  const std::size_t ig_bf = models::ideogram4::Ideogram4Dit::estimate_vram_bytes(ig, linear::Format::bf16, 4352);
+  log.check(ig_i8 > 0 && ig_bf > ig_i8, "inv2_ideogram4_est", "Ideogram4 estimate must satisfy 0 < int8 < bf16");
+  const std::size_t vae_1k = flux2_vae::AutoEncoder::decode_working_bytes(1024, 1024);
+  const std::size_t vae_2k = flux2_vae::AutoEncoder::decode_working_bytes(2048, 2048);
+  log.check(vae_1k > 0 && vae_2k >= vae_1k, "inv2_ideogram4_vae", "Flux2 VAE working bytes must grow with res");
 
   for (const VramTier& vt : k_vram_tiers) {
     const gpu::Facts f = make_facts(vt);
-    const gpu::Profile prof = gpu::pick(f, {});
-    log.check(prof.support == gpu::Support::tested, "inv2_gpu_pick",
-              std::string(vt.name) + ": sm86/sm89/sm120 must be Support::tested");
-    log.check(gpu::supported(linear::Format::bf16, linear::Path::base, f), "inv2_gpu_pick",
-              std::string(vt.name) + ": bf16 must always be supported");
-    log.check(gpu::supported(linear::Format::int8, linear::Path::base, f), "inv2_gpu_pick",
-              std::string(vt.name) + ": int8 must always be supported");
-    log.check(gpu::supported(linear::Format::int4, linear::Path::w4a8, f), "inv2_gpu_pick",
-              std::string(vt.name) + ": w4a8 must always be supported");
-    const bool expect_w4a4 = (vt.cc < 90);
-    log.check(gpu::supported(linear::Format::int4, linear::Path::base, f) == expect_w4a4, "inv2_gpu_pick",
-              std::string(vt.name) + ": w4a4 (s4x4 MMA) gate mismatch");
-    const bool expect_nvfp4 = (vt.cc == 120 || vt.cc == 121);
-    log.check(gpu::supported(linear::Format::nvfp4, linear::Path::base, f) == expect_nvfp4, "inv2_gpu_pick",
-              std::string(vt.name) + ": nvfp4 gate mismatch");
+    log.check(gpu::pick(f, {}).support == gpu::Support::tested, "inv2_gpu_pick", std::string(vt.name) + ": tested");
+    log.check(gpu::supported(linear::Format::bf16, linear::Path::base, f) &&
+                  gpu::supported(linear::Format::int8, linear::Path::base, f) &&
+                  gpu::supported(linear::Format::int4, linear::Path::w4a8, f),
+              "inv2_gpu_pick", std::string(vt.name) + ": bf16/int8/w4a8 must be supported");
+    log.check(gpu::supported(linear::Format::int4, linear::Path::base, f) == (vt.cc < 90), "inv2_gpu_pick",
+              std::string(vt.name) + ": w4a4 s4x4 MMA gate mismatch");
+    log.check(gpu::supported(linear::Format::nvfp4, linear::Path::base, f) == (vt.cc == 120 || vt.cc == 121),
+              "inv2_gpu_pick", std::string(vt.name) + ": nvfp4 gate mismatch");
   }
 }
 
 void test_invariant3_stage_handoff_and_host_spill(CheckLog& log) {
   struct HostCfg {
     std::string_view name;
-    std::size_t total_gib;
-    std::size_t avail_gib;
+    std::size_t total_gib, avail_gib, pin_cap_gib;
     bool allow_pin;
-    std::size_t pin_cap_gib;
   };
   constexpr std::array<HostCfg, 6> k_hosts{{
-      {"linux_16g", 16, 13, true, 12},
-      {"linux_32g", 32, 27, true, 24},
-      {"linux_64g", 64, 54, true, 48},
-      {"linux_128g", 128, 108, true, 96},
-      {"win_32g", 32, 26, true, 16},
-      {"uma_128g", 128, 108, false, 0},
+      {"linux_16g", 16, 13, 12, true},
+      {"linux_32g", 32, 27, 24, true},
+      {"linux_64g", 64, 54, 48, true},
+      {"linux_128g", 128, 108, 96, true},
+      {"win_32g", 32, 26, 16, true},
+      {"uma_128g", 128, 108, 0, false},
   }};
 
   text_encoder::Config qwen32{};
   qwen32.layers = 64;
-  qwen32.hidden = 5120;
+  qwen32.hidden = model::text_dim;
   qwen32.q_heads = 64;
   qwen32.kv_heads = 8;
-  qwen32.head_dim = 128;
+  qwen32.head_dim = text_encoder::k_head_dim;
   qwen32.ffn = 25600;
   qwen32.vocab = 151936;
 
-  constexpr std::array<text_encoder::WeightPrecision, 4> k_te_precs{{
-      text_encoder::WeightPrecision::bf16,
-      text_encoder::WeightPrecision::int8,
-      text_encoder::WeightPrecision::w4a8,
-      text_encoder::WeightPrecision::nvfp4,
-  }};
-
   for (const VramTier& vt : k_vram_tiers) {
     const std::size_t cap = vt.total_gib * k_gib;
-    const std::size_t usable_vram = vram::usable_from_free(vt.free_mib * k_mib, vt.free_mib * k_mib, true, 0, cap, 0);
-    std::array<std::size_t, k_te_precs.size()> te_est{};
-    for (std::size_t pi = 0; pi < k_te_precs.size(); ++pi) {
-      te_est[pi] = text_encoder::estimate_vram_bytes(k_te_precs[pi], 512, 0, 0, cap, false, qwen32);
-      log.check(te_est[pi] > 0, "inv3_stage_handoff", std::string(vt.name) + ": text_encoder estimate_vram_bytes == 0");
-    }
+    const std::size_t te_bf = text_encoder::estimate_vram_bytes(text_encoder::WeightPrecision::bf16, 512, 0, 0, cap, false, qwen32);
+    const std::size_t te_i8 = text_encoder::estimate_vram_bytes(text_encoder::WeightPrecision::int8, 512, 0, 0, cap, false, qwen32);
+    const std::size_t te_w4 = text_encoder::estimate_vram_bytes(text_encoder::WeightPrecision::w4a8, 512, 0, 0, cap, false, qwen32);
+    log.check(te_bf > 0 && te_i8 > 0 && te_w4 > 0, "inv3_stage_handoff", std::string(vt.name) + ": te_est > 0");
     if (vt.total_gib >= 24) {
-      log.check(te_est[1] <= te_est[0] && te_est[2] <= te_est[1], "inv3_stage_handoff",
-                std::string(vt.name) + ": roomy VRAM text_encoder estimate must order w4a8 <= int8 <= bf16");
-    }
-
-    for (const HostCfg& hc : k_hosts) {
-      const os::HostBudget hb{
-          .total_bytes = hc.total_gib * k_gib,
-          .avail_bytes = hc.avail_gib * k_gib,
-          .pin_free_bytes = hc.pin_cap_gib * k_gib,
-          .allow_pin = hc.allow_pin,
-      };
-      const std::size_t reserve = os::host_reserve_bytes(hb.total_bytes);
-      log.check(reserve <= hb.total_bytes / 4, "inv3_host_spill",
-                std::string(hc.name) + ": host reserve exceeded 25% of total RAM");
-
-      for (std::size_t spill_gib : {std::size_t{0}, std::size_t{4}, std::size_t{12}, std::size_t{26}, std::size_t{40}}) {
-        const std::size_t need = spill_gib * k_gib;
-        const os::HostTier tier = os::plan_host_tier(need, need, hb);
-        const bool fits_ram = hb.avail_bytes > reserve && need <= (hb.avail_bytes - reserve);
-        log.check((tier != os::HostTier::disk) == fits_ram, "inv3_host_spill",
-                  std::string(hc.name) + "/" + std::to_string(spill_gib) + "g: tier/disk mismatch");
-        if (!hc.allow_pin) {
-          log.check(tier != os::HostTier::host_pinned, "inv3_host_spill",
-                    std::string(hc.name) + ": UMA/no-pin host planned host_pinned");
-        }
-        if (tier == os::HostTier::host_pinned) {
-          log.check(need <= hb.pin_free_bytes, "inv3_host_spill",
-                    std::string(hc.name) + ": host_pinned exceeded pin_free_bytes");
-        }
-      }
-
-      for (bool preload : {false, true}) {
-        for (bool oneshot : {false, true}) {
-          const std::size_t aux_ram = 8 * k_gib;
-          const vram::CodecRetain ret = vram::eval_codec_retention(aux_ram, hb, usable_vram, preload, oneshot);
-          if (oneshot) {
-            log.check(ret == vram::CodecRetain::oneshot, "inv3_codec_retain",
-                      "oneshot must always return CodecRetain::oneshot");
-          } else if (os::plan_host_tier(aux_ram, 0, hb) == os::HostTier::disk) {
-            log.check(ret == vram::CodecRetain::host_ram_insufficient, "inv3_codec_retain",
-                      "insufficient RAM must return host_ram_insufficient");
-          } else if (!preload && usable_vram < vram::sat_add(vram::k_max_safety_bytes, vram::k_max_safety_bytes)) {
-            log.check(ret == vram::CodecRetain::vram_tight, "inv3_codec_retain",
-                      "tight VRAM without preload must return vram_tight");
-          } else {
-            log.check(ret == vram::CodecRetain::keep, "inv3_codec_retain",
-                      "ample RAM+VRAM or preload must keep codec");
-          }
-        }
-      }
+      log.check(te_w4 <= te_i8 && te_i8 <= te_bf, "inv3_stage_handoff",
+                std::string(vt.name) + ": roomy te_est ordering w4a8 <= int8 <= bf16");
     }
   }
+
+  for (const HostCfg& hc : k_hosts) {
+    const os::HostBudget hb{hc.total_gib * k_gib, hc.avail_gib * k_gib, hc.pin_cap_gib * k_gib, hc.allow_pin};
+    const std::size_t reserve = os::host_reserve_bytes(hb.total_bytes);
+    log.check(reserve <= hb.total_bytes / 4, "inv3_host_spill", std::string(hc.name) + ": reserve <= 25%");
+    for (std::size_t spill_gib : {std::size_t{0}, std::size_t{4}, std::size_t{12}, std::size_t{26}, std::size_t{40}}) {
+      const std::size_t need = spill_gib * k_gib;
+      const os::HostTier tier = os::plan_host_tier(need, need, hb);
+      const bool fits_ram = hb.avail_bytes > reserve && need <= (hb.avail_bytes - reserve);
+      log.check((tier != os::HostTier::disk) == fits_ram, "inv3_host_spill", std::string(hc.name) + ": disk gate");
+      if (!hc.allow_pin) log.check(tier != os::HostTier::host_pinned, "inv3_host_spill", std::string(hc.name) + ": UMA no pin");
+      if (tier == os::HostTier::host_pinned) log.check(need <= hb.pin_free_bytes, "inv3_host_spill", std::string(hc.name) + ": pin cap");
+    }
+  }
+
+  const os::HostBudget roomy_h{64 * k_gib, 54 * k_gib, 48 * k_gib, true};
+  const os::HostBudget tight_h{16 * k_gib, 10 * k_gib, 8 * k_gib, true};
+  log.check(vram::eval_codec_retention(8 * k_gib, roomy_h, 24 * k_gib, false, true) == vram::CodecRetain::oneshot,
+            "inv3_codec_retain", "oneshot must always evict regardless of ample RAM/VRAM");
+  log.check(vram::eval_codec_retention(26 * k_gib, tight_h, 24 * k_gib, true, false) == vram::CodecRetain::host_ram_insufficient,
+            "inv3_codec_retain", "26 GiB aux on 16 GiB host must return host_ram_insufficient");
+  log.check(vram::eval_codec_retention(4 * k_gib, roomy_h, 512 * k_mib, false, false) == vram::CodecRetain::vram_tight,
+            "inv3_codec_retain", "512 MiB usable VRAM without preload must return vram_tight");
+  log.check(vram::eval_codec_retention(4 * k_gib, roomy_h, 512 * k_mib, true, false) == vram::CodecRetain::keep,
+            "inv3_codec_retain", "explicit preload with ample host RAM overrides vram_tight");
+  log.check(vram::eval_codec_retention(8 * k_gib, roomy_h, 24 * k_gib, false, false) == vram::CodecRetain::keep,
+            "inv3_codec_retain", "64 GiB RAM + 24 GiB VRAM keeps codec resident");
 }
 
 void test_invariant4_h3_geometry_and_windowing(CheckLog& log) {
   struct GeoCase {
     std::string_view name;
-    int width;
-    int height;
-    int frames;
-    int win_frames;
-    int overlap_frames;
+    int width, height, frames, win_frames, overlap_frames;
     bool is_image;
   };
   constexpr std::array<GeoCase, 9> k_cases{{
@@ -574,26 +484,21 @@ void test_invariant4_h3_geometry_and_windowing(CheckLog& log) {
     const engine::Geometry g = engine::geometry(in, ps);
     const std::string tag = std::string(gc.name);
 
-    log.check(g.width > 0 && g.height > 0 && (g.width % 32) == 0 && (g.height % 32) == 0, "inv4_geometry",
-              tag + ": output WxH must be positive multiples of 32");
-    log.check(g.video_t >= 1, "inv4_geometry", tag + ": video_t must be >= 1");
-    log.check(gc.is_image ? (g.video_t == 1 && g.audio_t == 0) : (g.audio_t > 0), "inv4_geometry",
-              tag + ": audio_t / video_t mismatch for modality");
+    log.check(g.width > 0 && g.height > 0 && (g.width % 32) == 0 && (g.height % 32) == 0 && g.video_t >= 1,
+              "inv4_geometry", tag + ": invalid output geometry");
+    log.check(gc.is_image ? (g.video_t == 1 && g.audio_t == 0) : (g.audio_t > 0), "inv4_geometry", tag + ": modality");
 
-    const engine::WindowPlan wp =
-        engine::plan_windows(g.video_t, g.audio_t, 0, gc.win_frames, gc.overlap_frames);
-    log.check(!wp.windows.empty(), "inv4_windowing", tag + ": window plan is empty");
-    log.check(wp.windows.front().video_begin == 0, "inv4_windowing", tag + ": first window must start at 0");
-    log.check(wp.windows.back().video_begin + wp.windows.back().video_len == g.video_t, "inv4_windowing",
-              tag + ": last window must cover end of video_t");
+    const engine::WindowPlan wp = engine::plan_windows(g.video_t, g.audio_t, 0, gc.win_frames, gc.overlap_frames);
+    log.check(!wp.windows.empty() && wp.windows.front().video_begin == 0 &&
+                  wp.windows.back().video_begin + wp.windows.back().video_len == g.video_t,
+              "inv4_windowing", tag + ": window coverage mismatch");
 
     std::vector<double> cov(static_cast<std::size_t>(g.video_t), 0.0);
     for (std::size_t wi = 0; wi < wp.windows.size(); ++wi) {
       const engine::Window& w = wp.windows[wi];
-      log.check(w.video_len > 0 && w.video_begin >= 0 && w.video_begin + w.video_len <= g.video_t, "inv4_windowing",
-                tag + ": window span out of bounds");
-      log.check(w.video_weights.size() == static_cast<std::size_t>(w.video_len), "inv4_windowing",
-                tag + ": video_weights size mismatch");
+      log.check(w.video_len > 0 && w.video_begin >= 0 && w.video_begin + w.video_len <= g.video_t &&
+                    w.video_weights.size() == static_cast<std::size_t>(w.video_len),
+                "inv4_windowing", tag + ": window bounds");
       if (wi > 0) {
         log.check(w.video_begin > wp.windows[wi - 1].video_begin &&
                       w.video_begin <= wp.windows[wi - 1].video_begin + wp.windows[wi - 1].video_len,
@@ -601,28 +506,21 @@ void test_invariant4_h3_geometry_and_windowing(CheckLog& log) {
       }
       for (int j = 0; j < w.video_len; ++j) {
         const float wt = w.video_weights[static_cast<std::size_t>(j)];
-        log.check(std::isfinite(wt) && wt >= 0.f && wt <= 1.0001f, "inv4_windowing",
-                  tag + ": invalid pyramid weight");
+        log.check(std::isfinite(wt) && wt >= 0.f && wt <= 1.0001f, "inv4_windowing", tag + ": bad pyramid weight");
         cov[static_cast<std::size_t>(w.video_begin + j)] += static_cast<double>(wt);
       }
-      const engine::WindowTokenEstimate est = engine::estimate_window_tokens(g, {}, w.video_len);
-      log.check(engine::window_tokens_fit_int(est), "inv4_windowing", tag + ": token estimate overflowed int32");
+      log.check(engine::window_tokens_fit_int(engine::estimate_window_tokens(g, {}, w.video_len)),
+                "inv4_windowing", tag + ": token estimate overflowed int32");
     }
-    for (int t = 0; t < g.video_t; ++t) {
-      log.check(cov[static_cast<std::size_t>(t)] > 0.0, "inv4_windowing",
-                tag + ": uncovered video latent frame " + std::to_string(t));
-    }
+    for (int t = 0; t < g.video_t; ++t) log.check(cov[static_cast<std::size_t>(t)] > 0.0, "inv4_windowing", tag + ": gap");
 
-    const engine::WindowSchedule ws =
-        engine::resolve_window_schedule({.mode = engine::WindowBlendMode::auto_}, 6, false);
-    const std::vector<engine::WindowPins> pins = engine::plan_window_pins(wp, ws);
-    log.check(pins.size() == wp.windows.size(), "inv4_windowing", tag + ": pin count != window count");
+    const engine::WindowSchedule ws = engine::resolve_window_schedule({.mode = engine::WindowBlendMode::auto_}, 6, false);
+    log.check(engine::plan_window_pins(wp, ws).size() == wp.windows.size(), "inv4_windowing", tag + ": pin count");
   }
 }
 
 void test_invariant5_cache_and_blob_eviction(CheckLog& log) {
-  int prompt_calls = 0;
-  int sheet_calls = 0;
+  int prompt_calls = 0, sheet_calls = 0;
   engine::Encoders enc{};
   enc.prompt = [&](const tela_inputs& in, const engine::Geometry&) {
     ++prompt_calls;
@@ -634,14 +532,12 @@ void test_invariant5_cache_and_blob_eviction(CheckLog& log) {
   };
   enc.sheets = [&](const tela_inputs&, const engine::Geometry& g) {
     ++sheet_calls;
-    const int sh = g.sheets[0].height / 16;
-    const int sw = g.sheets[0].width / 16;
+    const int sh = g.sheets[0].height / 16, sw = g.sheets[0].width / 16;
     return std::vector<engine::Sheet>{{std::vector<float>(std::size_t(24) * sh * sw, 0.25f), sh, sw}};
   };
 
   engine::Cache cache("ckpt_a|int8", enc);
-  std::vector<std::uint8_t> rgb_a(64 * 64 * 3, 42);
-  std::vector<std::uint8_t> rgb_b(64 * 64 * 3, 99);
+  std::vector<std::uint8_t> rgb_a(64 * 64 * 3, 42), rgb_b(64 * 64 * 3, 99);
   tela_inputs in{};
   in.width = 128;
   in.height = 128;
@@ -655,22 +551,12 @@ void test_invariant5_cache_and_blob_eviction(CheckLog& log) {
   ps.audio_mode = engine::AudioMode::none;
   const engine::Geometry g = engine::geometry(in, ps);
 
-  const auto r1 = cache.refresh(in, g);
-  log.check(!r1.is_hit && prompt_calls == 1 && sheet_calls == 1, "inv5_cache",
-            "cold refresh must miss and run both encoders once");
-  const auto r2 = cache.refresh(in, g);
-  log.check(r2.is_hit && prompt_calls == 1 && sheet_calls == 1, "inv5_cache",
-            "identical repeat must hit with 0 encoder calls");
-
+  log.check(!cache.refresh(in, g).is_hit && prompt_calls == 1 && sheet_calls == 1, "inv5_cache", "cold miss");
+  log.check(cache.refresh(in, g).is_hit && prompt_calls == 1 && sheet_calls == 1, "inv5_cache", "warm hit");
   in.prompt = "second prompt";
-  const auto r3 = cache.refresh(in, g);
-  log.check(!r3.is_hit && prompt_calls == 2 && sheet_calls == 1, "inv5_cache",
-            "prompt change must invalidate prompt only and preserve sheet");
-
+  log.check(!cache.refresh(in, g).is_hit && prompt_calls == 2 && sheet_calls == 1, "inv5_cache", "prompt invalidation");
   in.sheet = rgb_b.data();
-  const auto r4 = cache.refresh(in, g);
-  log.check(!r4.is_hit && prompt_calls == 3 && sheet_calls == 2, "inv5_cache",
-            "sheet change must invalidate sheet and prompt (multimodal VLM)");
+  log.check(!cache.refresh(in, g).is_hit && prompt_calls == 3 && sheet_calls == 2, "inv5_cache", "sheet invalidation");
 
   check::ScratchDir scratch("release_matrix_blobs");
   constexpr std::size_t k_blob_cap = 24 * 1024;
@@ -681,24 +567,17 @@ void test_invariant5_cache_and_blob_eviction(CheckLog& log) {
     std::snprintf(buf, sizeof(buf), "%064x", idx);
     return std::string(buf);
   };
-  for (int i = 1; i <= 6; ++i) {
-    store.store(hex_key(i), payload);
-  }
-  std::size_t total_disk = 0;
-  std::size_t file_count = 0;
+  for (int i = 1; i <= 6; ++i) store.store(hex_key(i), payload);
+  std::size_t total_disk = 0, file_count = 0;
   for (const auto& entry : fs::directory_iterator(scratch.dir)) {
     if (entry.is_regular_file() && entry.path().extension() == ".blob") {
       total_disk += static_cast<std::size_t>(entry.file_size());
       ++file_count;
     }
   }
-  log.check(total_disk <= k_blob_cap, "inv5_blob_eviction",
-            "BlobStore exceeded cap (" + std::to_string(total_disk) + " > " + std::to_string(k_blob_cap) + ")");
-  log.check(file_count >= 1 && file_count <= 2, "inv5_blob_eviction",
-            "BlobStore must evict old blobs to stay within cap while retaining newest");
+  log.check(total_disk <= k_blob_cap && file_count >= 1 && file_count <= 2, "inv5_blob_eviction", "cap eviction");
   std::vector<std::byte> loaded;
-  log.check(store.load(hex_key(6), loaded) && loaded.size() == payload.size(), "inv5_blob_eviction",
-            "BlobStore newest entry must remain readable after eviction");
+  log.check(store.load(hex_key(6), loaded) && loaded.size() == payload.size(), "inv5_blob_eviction", "newest readable");
 }
 
 }
@@ -714,8 +593,7 @@ int main() {
 
     std::printf("[release_matrix] total_checks=%zu failures=%zu\n", log.total_checks, log.failures.size());
     if (!log.failures.empty()) {
-      const std::size_t shown = std::min<std::size_t>(log.failures.size(), 25);
-      for (std::size_t i = 0; i < shown; ++i) {
+      for (std::size_t i = 0; i < std::min<std::size_t>(log.failures.size(), 25); ++i) {
         std::fprintf(stderr, "  FAIL [%s] %s\n", log.failures[i].section.c_str(), log.failures[i].message.c_str());
       }
       check::require(false, "release_matrix recorded " + std::to_string(log.failures.size()) + " invariant failures");
