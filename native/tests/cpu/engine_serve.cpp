@@ -2592,9 +2592,20 @@ void test_start_free_and_idle_unload() {
     const bool unloaded = st_cv.wait_for(lk, std::chrono::seconds(3), [&] { return free_count >= 1; });
     require(unloaded && free_count == 1, "idle timer triggers automatic unload after idle window");
   }
-  const auto h1 = c.Get("/health");
-  require(h1 && h1->status == 200 && !nlohmann::json::parse(h1->body)["vram_loaded"].get<bool>(),
-          "vram_loaded becomes false after idle unload");
+  {
+    // Wait for ServerCore::run_video_worker's ScopeGuard to clear vram_loaded after free_vram() returns.
+    bool cleared = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto h1 = c.Get("/health");
+      if (h1 && h1->status == 200 && !nlohmann::json::parse(h1->body)["vram_loaded"].get<bool>()) {
+        cleared = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    require(cleared, "vram_loaded becomes false after idle unload");
+  }
 
   {
     std::lock_guard<std::mutex> lk(st_mu);
