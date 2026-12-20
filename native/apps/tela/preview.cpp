@@ -294,12 +294,7 @@ bool supports_kitty_graphics() {
 }
 
 std::pair<int, int> kitty_preview_size(int decoded_w, int decoded_h, float scale) {
-  const int max_edge = int(std::lround(256 * scale));
-  if (decoded_w <= 0 || decoded_h <= 0 || max_edge <= 0) return {0, 0};
-  const int long_edge = std::max(decoded_w, decoded_h);
-  if (long_edge <= max_edge) return {decoded_w, decoded_h};
-  const double ratio = double(max_edge) / double(long_edge);
-  return {std::max(1, int(std::lround(decoded_w * ratio))), std::max(1, int(std::lround(decoded_h * ratio)))};
+  return fit_preview_pixels(decoded_w, decoded_h, int(std::lround(256 * scale)));
 }
 
 std::string render_kitty_image(const std::uint8_t* rgb, int w, int h, int cols, int rows, std::uint32_t image_id) {

@@ -1129,6 +1129,8 @@ void test_serve_idle_unload_tsan_stress() {
   TempDir tmp("tela_tsan_idle_srv");
   std::atomic<int> render_calls{0};
   std::atomic<int> free_calls{0};
+  std::atomic<int> active_frees{0};
+  std::atomic<bool> overlapped_free{false};
   std::mutex free_mu;
   std::condition_variable free_cv;
 
@@ -1140,7 +1142,11 @@ void test_serve_idle_unload_tsan_stress() {
   backend.idle_unload_ms = 20;
   backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{12288, 16384}; };
   backend.free_vram = [&] {
+    if (active_frees.fetch_add(1, std::memory_order_acq_rel) != 0)
+      overlapped_free.store(true, std::memory_order_release);
+    std::this_thread::yield();
     free_calls.fetch_add(1, std::memory_order_acq_rel);
+    active_frees.fetch_sub(1, std::memory_order_acq_rel);
     {
       std::lock_guard<std::mutex> lk(free_mu);
     }
@@ -1209,6 +1215,8 @@ void test_serve_idle_unload_tsan_stress() {
           "idle unload settled vram_loaded=false after concurrent stress");
   require(render_calls.load(std::memory_order_acquire) > 0 && free_calls.load(std::memory_order_acquire) > 0,
           "idle stress exercised renders and unloads");
+  require(!overlapped_free.load(std::memory_order_acquire),
+          "POST /free and idle unload never overlapped under concurrent TSan stress");
   server.stop();
 }
 

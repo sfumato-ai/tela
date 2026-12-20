@@ -2383,7 +2383,7 @@ void test_weighted_multistage_sse_progress() {
     std::vector<int> direct;
     const cli::ProgressFn on_pct = [&](int p) { direct.push_back(p); };
     tela_engine stub{};
-    cli::ProgressRelay relay{&on_pct, &stub, {}, false, 0};
+    cli::ProgressRelay relay{&on_pct, &stub, 0};
 
     auto emit = [&](tela_stage st, int step = 0, int steps = 0, int block = 0, int blocks = 0) {
       tela_progress_event ev{};
@@ -2429,7 +2429,7 @@ void test_weighted_multistage_sse_progress() {
     };
     wait_flag(allow_pass0);
     tela_engine stub{};
-    cli::ProgressRelay relay{&on_progress, &stub, {}, false, 0};
+    cli::ProgressRelay relay{&on_progress, &stub, 0};
     auto emit = [&](tela_stage st, int step = 0, int steps = 0) {
       tela_progress_event ev{};
       ev.stage = st, ev.step = step, ev.steps = steps;
@@ -2623,6 +2623,53 @@ void test_start_free_and_idle_unload() {
   require(vid_done && vid_done->status == 200 && nlohmann::json::parse(vid_done->body)["status"] == "completed",
           "video job completed cleanly");
   server.stop();
+
+  require(!check::error_of([] { (void)cli::parse_serve_args({"--idle-unload-seconds", "31536001"}); }).empty(),
+          "parse_serve_args rejects --idle-unload-seconds > 365 days");
+
+  {
+    const TempDir fail_tmp("tela_start_free_fail");
+    std::atomic<int> fail_free_calls{0};
+    std::atomic<bool> should_fail{true};
+    cli::RenderBackend fb;
+    fb.default_model = "h3-test";
+    fb.work_dir = fail_tmp.dir / "work";
+    fb.start_free = true;
+    fb.idle_unload_ms = 30;
+    fb.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{16384, 16384}; };
+    fb.free_vram = [&] {
+      fail_free_calls.fetch_add(1, std::memory_order_acq_rel);
+      return std::pair<std::uint64_t, std::uint64_t>{16384, 16384};
+    };
+    fb.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+      if (should_fail.load(std::memory_order_acquire)) throw std::runtime_error("failed before tela_open");
+      write_bytes(spec.out, "OK_PNG");
+      return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
+    };
+    cli::HttpServer srv(std::move(fb), "127.0.0.1", 0, 4);
+    srv.start();
+    httplib::Client fc("127.0.0.1", srv.port());
+
+    const auto bad = fc.Post("/v1/images/generations", R"({"prompt":"boom","width":64,"height":64})", "application/json");
+    require(bad && bad->status == 500, "pre-open render failure returns 500");
+    const auto h_after_fail = fc.Get("/health");
+    require(h_after_fail && h_after_fail->status == 200 &&
+                !nlohmann::json::parse(h_after_fail->body)["vram_loaded"].get<bool>(),
+            "failed --start-free render before load does NOT leave vram_loaded=true");
+    require(fail_free_calls.load(std::memory_order_acquire) == 0,
+            "failed --start-free render before load does not trigger spurious free_vram");
+
+    should_fail.store(false, std::memory_order_release);
+    const auto ok = fc.Post("/v1/images/generations", R"({"prompt":"ok","width":64,"height":64})", "application/json");
+    require(ok && ok->status == 200, "subsequent render succeeds");
+    const auto fr = fc.Post("/free", "", "application/json");
+    require(fr && fr->status == 200, "POST /free returns 200");
+    const auto h_after_free = fc.Get("/health");
+    require(h_after_free && h_after_free->status == 200 &&
+                !nlohmann::json::parse(h_after_free->body)["vram_loaded"].get<bool>(),
+            "POST /free clears vram_loaded=false");
+    srv.stop();
+  }
 }
 
 void test_serve_multishot_and_cli_parity() {
@@ -2656,6 +2703,10 @@ void test_serve_multishot_and_cli_parity() {
   cli::RenderBackend backend;
   backend.default_model = "h3-test";
   backend.work_dir = work_dir;
+  const engine::Family* h3_fam = nullptr;
+  for (const engine::Family& f : engine::families())
+    if (std::string_view(f.name) == "h3") h3_fam = &f;
+  backend.resolve_family = [h3_fam](std::string_view) -> const engine::Family* { return h3_fam; };
   backend.concat_clips = [&](std::span<const fs::path> clips, const fs::path& dst,
                              const engine::VideoEncodeOptions&, std::string_view) {
     std::string merged;
@@ -2703,10 +2754,22 @@ void test_serve_multishot_and_cli_parity() {
            R"({"prompt":"conflict","shots":[{"prompt":"a"}]})",
            R"({"shots":[{"prompt":"a","decode":"off"}]})",
            R"({"shots":[{"prompt":"a","chain":"yes"}]})",
+           R"({"options":["save-request=req.safetensors"],"shots":[{"prompt":"a"}]})",
+           R"({"shots":[{"prompt":"a","options":["save-request=req.safetensors"]}]})",
+           R"({"shots":[{"prompt":"a","cfg":3.5}]})",
+           R"({"cfg":2.5,"shots":[{"prompt":"a"}]})",
+           R"({"shots":[{"prompt":"a","cfg":2.5,"prompt_neg":"   "}]})",
        }) {
     const auto r = c.Post("/v1/videos", bad_body, "application/json");
     require(r && r->status == 400, std::string("invalid shots rejected with 400: ") + bad_body);
     assert_openai_error_envelope(r->status, r->body, "invalid_request_error", "invalid shots");
+  }
+
+  {
+    nlohmann::json too_many = nlohmann::json::array();
+    for (std::size_t i = 0; i <= cli::k_max_shots; ++i) too_many.push_back({{"prompt", "shot"}});
+    const auto r_max = c.Post("/v1/videos", nlohmann::json{{"shots", too_many}}.dump(), "application/json");
+    require(r_max && r_max->status == 400, "shots exceeding k_max_shots rejected with 400");
   }
 
   const std::string valid_body = R"({
@@ -2722,7 +2785,8 @@ void test_serve_multishot_and_cli_parity() {
   const auto created = c.Post("/v1/videos", valid_body, "application/json");
   require(created && created->status == 202, "valid multi-shot POST /v1/videos returns 202");
   const auto cj = nlohmann::json::parse(created->body);
-  require(cj["shots_count"].get<int>() == 3 && cj["prompt"] == "shot one", "job metadata reports shots_count and lead prompt");
+  require(cj["shots_count"].get<int>() == 3 && cj["prompt"] == "shot one" && cj["frames"].get<int>() == 48,
+          "job metadata reports shots_count, lead prompt, and summed shot frames");
   const std::string vid_id = cj["id"].get<std::string>();
 
   std::string sse_buf;
@@ -2799,6 +2863,29 @@ void test_serve_multishot_and_cli_parity() {
   const cli::ShotFrames sf1 = cli::resolve_shot_frames(cli_shots[1], "", "", "first-frame", "last-frame", 1, 3);
   const cli::ShotFrames sf2 = cli::resolve_shot_frames(cli_shots[2], "", "", "first-frame", "last-frame", 2, 3);
   require(sf1.chains_prev && !sf2.chains_prev, "CLI resolve_shot_frames chaining parity");
+
+  {
+    cli::RenderSpec base_sr;
+    base_sr.options.push_back("save-request=req.safetensors");
+    require(!check::error_of([&] {
+               cli::validate_shots_upfront(base_sr, {}, cli_shots, cli::SpecPolicy::local_fs);
+             }).empty(),
+            "CLI validate_shots_upfront rejects top-level --save-request with --shots");
+
+    const std::vector<cli::ShotEntry> cfg_bad =
+        cli::load_shots_json(R"([{"prompt":"a","cfg":3.0}])", cli::SpecPolicy::local_fs);
+    bool caught_cfg = false;
+    try {
+      cli::validate_shots_upfront({}, {}, cfg_bad, cli::SpecPolicy::local_fs);
+    } catch (const engine::ValidationError& e) {
+      caught_cfg = (e.param == "prompt-neg");
+    }
+    require(caught_cfg, "CLI validate_shots_upfront throws ValidationError(prompt-neg) for H3 cfg>1 without prompt_neg");
+
+    cli::RenderSpec base_pneg;
+    base_pneg.prompt_neg = "blurry";
+    cli::validate_shots_upfront(base_pneg, {}, cfg_bad, cli::SpecPolicy::local_fs);
+  }
 
   server.stop();
 }
@@ -3047,6 +3134,173 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
   server.stop();
 }
 
+void test_serve_audit_regressions() {
+  {
+    std::mutex cons_mu;
+    std::condition_variable cons_cv;
+    bool hold_stage1 = true;
+    bool stage1_entered = false;
+    std::vector<cli::PreviewFrame> frames;
+
+    cli::ServePreviewCapture cap(
+        [&](cli::PreviewFrame f) {
+          std::unique_lock<std::mutex> lk(cons_mu);
+          frames.push_back(f);
+          if (!stage1_entered) {
+            stage1_entered = true;
+            cons_cv.notify_all();
+            cons_cv.wait(lk, [&] { return !hold_stage1; });
+          }
+        },
+        256);
+
+    std::vector<float> z1(std::size_t(cli::k_latent_rgb_channels) * 2 * 4 * 6, 0.1f);
+    std::vector<float> z2(std::size_t(cli::k_latent_rgb_channels) * 2 * 8 * 12, 0.3f);
+
+    tela_progress_event s1{};
+    s1.stage = TELA_STAGE_SAMPLE_START;
+    s1.video_t = 2, s1.video_h = 4, s1.video_w = 6, s1.width = 96, s1.height = 64;
+    s1.latent_channels = cli::k_latent_rgb_channels;
+    cap.on_event(s1);
+
+    tela_progress_event e1 = s1;
+    e1.stage = TELA_STAGE_STEP_X0, e1.step = 0, e1.steps = 4, e1.denoised = z1.data();
+    cap.on_event(e1);
+    {
+      std::unique_lock<std::mutex> lk(cons_mu);
+      require(cons_cv.wait_for(lk, std::chrono::seconds(3), [&] { return stage1_entered; }),
+              "stage 1 frame reached consumer");
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    tela_progress_event s2{};
+    s2.stage = TELA_STAGE_SAMPLE_START;
+    s2.video_t = 2, s2.video_h = 8, s2.video_w = 12, s2.width = 192, s2.height = 128;
+    s2.latent_channels = cli::k_latent_rgb_channels;
+    cap.on_event(s2);
+
+    tela_progress_event e2 = s2;
+    e2.stage = TELA_STAGE_STEP_X0, e2.step = 3, e2.steps = 4, e2.denoised = z2.data();
+    cap.on_event(e2);
+    const double resize_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    require(resize_ms < 250.0,
+            "multi-pass SAMPLE_START resize never waits on blocked consumer (ms=" + std::to_string(resize_ms) + ")");
+
+    {
+      std::lock_guard<std::mutex> lk(cons_mu);
+      hold_stage1 = false;
+    }
+    cons_cv.notify_all();
+    cap.finish();
+
+    require(frames.size() == 2, "both stage 1 and resized stage 2 frames published");
+    require(frames[0].width == 96 && frames[0].height == 64 && frames[1].width == 192 && frames[1].height == 128,
+            "stage 2 frame rendered at enlarged target resolution");
+  }
+
+  {
+    std::vector<int> pcts;
+    cli::ServePreviewCapture throwing_cap([](cli::PreviewFrame) { throw std::runtime_error("preview sink boom"); });
+    const cli::ProgressFn prog = [&](int p) { pcts.push_back(p); };
+    cli::ProgressRelay relay{&prog, nullptr, 0, &throwing_cap};
+    std::vector<std::uint8_t> rgb(16 * 16 * 3, 90);
+    tela_progress_event ev{};
+    ev.stage = TELA_STAGE_STEP_X0, ev.step = 1, ev.steps = 2;
+    ev.decoded_rgb = rgb.data(), ev.decoded_w = 16, ev.decoded_h = 16;
+    relay.on_event(&ev);
+    throwing_cap.finish();
+    require(pcts.size() == 1 && pcts[0] > 0, "preview exception never aborts ProgressRelay progress delivery");
+  }
+
+  {
+    const TempDir tmp("tela_multishot_preview_seq");
+    std::mutex mu;
+    std::condition_variable cv;
+    int shot_ready = 0;
+    int allow_shot_finish = 0;
+
+    cli::RenderBackend backend;
+    backend.default_model = "h3-test";
+    backend.work_dir = tmp.dir / "work";
+    backend.concat_clips = [](std::span<const fs::path>, const fs::path& dst, const engine::VideoEncodeOptions&,
+                              std::string_view) { write_bytes(dst, "CONCAT_MP4"); };
+    backend.render_with_preview = [&](const cli::RenderSpec& spec, const cli::ProgressFn&,
+                                      const cli::PreviewFn& on_preview) -> cli::RenderResult {
+      const int idx = (spec.prompt == "s1") ? 1 : 2;
+      std::mutex pmu;
+      std::condition_variable pcv;
+      bool published = false;
+      cli::ServePreviewCapture cap([&](cli::PreviewFrame frame) {
+        if (on_preview) on_preview(std::move(frame));
+        {
+          std::lock_guard<std::mutex> lk(pmu);
+          published = true;
+        }
+        pcv.notify_all();
+      });
+      std::vector<std::uint8_t> rgb(16 * 16 * 3, static_cast<std::uint8_t>(idx * 60));
+      tela_progress_event ev{};
+      ev.stage = TELA_STAGE_STEP_X0, ev.step = 0, ev.steps = 2;
+      ev.decoded_rgb = rgb.data(), ev.decoded_w = 16, ev.decoded_h = 16;
+      cap.on_event(ev);
+      {
+        std::unique_lock<std::mutex> lk(pmu);
+        pcv.wait_for(lk, std::chrono::seconds(3), [&] { return published; });
+      }
+      cap.finish();
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        shot_ready = idx;
+        cv.notify_all();
+        cv.wait(lk, [&] { return allow_shot_finish >= idx; });
+      }
+      write_bytes(spec.out, "SHOT");
+      return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 8, 64, 64, 0, 0};
+    };
+
+    cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+    server.start();
+    httplib::Client c("127.0.0.1", server.port());
+
+    const auto r = c.Post("/v1/videos",
+                          R"({"preview":"linear","shots":[{"prompt":"s1","frames":8},{"prompt":"s2","frames":8}]})",
+                          "application/json");
+    require(r && r->status == 202, "multi-shot preview job accepted");
+    const std::string vid_id = nlohmann::json::parse(r->body)["id"].get<std::string>();
+
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      require(cv.wait_for(lk, std::chrono::seconds(3), [&] { return shot_ready >= 1; }), "shot 1 preview ready");
+    }
+    const auto p1 = c.Get("/v1/videos/" + vid_id + "/preview");
+    require(p1 && p1->status == 200, "shot 1 preview 200");
+    const std::uint64_t seq1 = std::stoull(p1->get_header_value("X-Tela-Preview-Seq"));
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      allow_shot_finish = 1;
+    }
+    cv.notify_all();
+
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      require(cv.wait_for(lk, std::chrono::seconds(3), [&] { return shot_ready >= 2; }), "shot 2 preview ready");
+    }
+    const auto p2 = c.Get("/v1/videos/" + vid_id + "/preview");
+    require(p2 && p2->status == 200, "shot 2 preview 200");
+    const std::uint64_t seq2 = std::stoull(p2->get_header_value("X-Tela-Preview-Seq"));
+    require(seq1 == 1 && seq2 > seq1, "multi-shot preview_seq is strictly monotonic across shots (" +
+                                          std::to_string(seq1) + " -> " + std::to_string(seq2) + ")");
+
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      allow_shot_finish = 2;
+    }
+    cv.notify_all();
+    server.stop();
+  }
+}
+
 }
 
 int main() {
@@ -3077,5 +3331,6 @@ int main() {
     test_start_free_and_idle_unload();
     test_serve_multishot_and_cli_parity();
     test_serve_live_preview_lifecycle_and_backpressure();
+    test_serve_audit_regressions();
   });
 }

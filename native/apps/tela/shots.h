@@ -18,6 +18,8 @@
 
 namespace tela::cli {
 
+inline constexpr std::size_t k_max_shots = 64;
+
 struct ShotEntry {
   RenderSpec spec;
   RefBundle refs;

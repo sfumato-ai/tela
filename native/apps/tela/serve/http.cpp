@@ -87,14 +87,12 @@ int ProgressRelay::map_event(const tela_progress_event& ev, const engine::Progre
 
 void ProgressRelay::on_event(const tela_progress_event* ev) {
   if (!ev) return;
-  if (preview_capture) preview_capture->on_event(*ev);
+  if (preview_capture) {
+    try { preview_capture->on_event(*ev); } catch (...) {}
+  }
   if (!on_progress || !*on_progress) return;
   engine::ProgressBand band{};
-  if (use_fixed_band) {
-    band = fixed_band;
-  } else if (engine) {
-    (void)tela_get_progress_pass(engine, &band.index, &band.count, &band.start, &band.end);
-  }
+  if (engine) (void)tela_get_progress_pass(engine, &band.index, &band.count, &band.start, &band.end);
   const int pct = map_event(*ev, band);
   if (pct > last_pct) {
     last_pct = pct;
@@ -160,6 +158,7 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
 struct ServerState {
   tela_engine* engine = nullptr;
   std::atomic<tela_engine*> live_engine{nullptr};
+  std::atomic<bool> vram_resident{false};
   int device = 0;
   engine::VideoEncodeOptions video_encode{};
   ServeOptionPolicy policy;
@@ -223,6 +222,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
       if (!eng) throw std::runtime_error(tela_error(nullptr));
       st.engine = eng;
       st.live_engine.store(eng, std::memory_order_release);
+      st.vram_resident.store(true, std::memory_order_release);
       st.last_options = eff;
     } else if (eff != st.last_options) {
       std::vector<std::string> reset_opts{"reset=on"};
@@ -238,7 +238,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
                                             job.prompt_neg, job.cfg);
     std::unique_ptr<ServePreviewCapture> preview_capture;
     if (preview_enabled) preview_capture = std::make_unique<ServePreviewCapture>(on_preview);
-    ProgressRelay rctx{on_progress ? &on_progress : nullptr, st.engine, {}, false, 0, preview_capture.get()};
+    ProgressRelay rctx{on_progress ? &on_progress : nullptr, st.engine, 0, preview_capture.get()};
     if (on_progress || preview_capture) tela_set_progress(st.engine, &ProgressRelay::callback, &rctx);
     struct Detach {
       tela_engine* eng;
@@ -249,6 +249,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
       }
     } detach{st.engine, preview_capture.get()};
 
+    st.vram_resident.store(true, std::memory_order_release);
     tela_outputs out{};
     if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
     tela_output_spec ospec{};
@@ -393,6 +394,7 @@ int serve(const ServeConfig& cfg) {
   auto close_engine_now = [&] {
     std::lock_guard<std::mutex> rlk(st.render_mu);
     st.live_engine.store(nullptr, std::memory_order_release);
+    st.vram_resident.store(false, std::memory_order_release);
     if (st.engine) {
       tela_close(st.engine);
       st.engine = nullptr;
@@ -449,7 +451,11 @@ int serve(const ServeConfig& cfg) {
           st.policy.startup_is_upscaler = standalone_up || probed->spec.is_upscaler;
         }
       }
-    } catch (...) {}
+    } catch (const std::exception& e) {
+      warn("serve", std::format("start-free startup probe skipped: {}", e.what()));
+    } catch (...) {
+      warn("serve", "start-free startup probe skipped");
+    }
   }
 
   RenderBackend backend;
@@ -472,6 +478,7 @@ int serve(const ServeConfig& cfg) {
                                                                                   : probe_model_in_roots(model, st.model_roots);
   };
   backend.vram_mb = [&] { return query_vram_mb(st.device); };
+  backend.is_vram_resident = [&st] { return st.vram_resident.load(std::memory_order_acquire); };
   const bool want_preload = backend.preload_codecs;
   backend.residency_status = [&st, want_preload]() -> engine::ResidencyStatus {
     if (tela_engine* eng = st.live_engine.load(std::memory_order_acquire)) return engine::residency_status(eng);
@@ -479,8 +486,12 @@ int serve(const ServeConfig& cfg) {
   };
   backend.free_vram = [&] {
     std::lock_guard<std::mutex> lock(st.render_mu);
-    if (!st.engine) return query_vram_mb(st.device);
+    if (!st.engine) {
+      st.vram_resident.store(false, std::memory_order_release);
+      return query_vram_mb(st.device);
+    }
     if (tela_free_vram(st.engine)) throw std::runtime_error(tela_error(st.engine));
+    st.vram_resident.store(false, std::memory_order_release);
     return query_vram_mb(st.device);
   };
   backend.cancel = [&] { if (tela_engine* eng = st.live_engine.load(std::memory_order_acquire)) tela_cancel(eng); };
@@ -524,6 +535,7 @@ int serve(const ServeConfig& cfg) {
           std::lock_guard<std::mutex> rlk(st.render_mu);
           st.engine = eng;
           st.live_engine.store(eng, std::memory_order_release);
+          st.vram_resident.store(true, std::memory_order_release);
           st.policy.startup_family = init_spec.family ? init_spec.family : "";
           st.policy.startup_checkpoint = parse::utf8_from_path(engine::resolved_checkpoint(st.engine));
           st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
@@ -603,7 +615,9 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
     else if (key == "start-free") cfg.start_free = eq ? parse::toggle(key, *eq) : true;
     else if (key == "idle-unload-seconds") {
       cfg.idle_unload_seconds = parse_flag_int<int>(key, cur.need(key, eq));
-      if (cfg.idle_unload_seconds < 0) usage("--idle-unload-seconds must be 0 or more");
+      constexpr int k_max_idle_unload_s = 86400 * 365;
+      if (cfg.idle_unload_seconds < 0 || cfg.idle_unload_seconds > k_max_idle_unload_s)
+        usage("--idle-unload-seconds must be in 0.." + std::to_string(k_max_idle_unload_s));
     } else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, video_flags)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }

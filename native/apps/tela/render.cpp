@@ -749,7 +749,13 @@ void run_shots(const RenderCli& cli) {
   engine::require_media_tool("ffmpeg", "--shots");
 
   const std::vector<ShotEntry> shots = load_shots_json(cli.shots);
-  validate_shots_upfront(cli.spec, cli.refs, shots, SpecPolicy::local_fs);
+  const ProbedCliTarget pre_target = probe_cli_target(cli.spec.options);
+  engine::ModelSpec standalone_spec{};
+  standalone_spec.is_upscaler = true;
+  const engine::Family* pre_family = pre_target.probed ? pre_target.probed->family : nullptr;
+  const engine::ModelSpec* pre_mspec =
+      pre_target.probed ? &pre_target.probed->spec : (pre_target.standalone_upscaler ? &standalone_spec : nullptr);
+  validate_shots_upfront(cli.spec, cli.refs, shots, SpecPolicy::local_fs, pre_family, pre_mspec);
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, false, output_name::overwrite_enabled()};

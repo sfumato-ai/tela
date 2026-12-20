@@ -44,10 +44,23 @@ std::string format_seconds_str(double sec) {
 
 nlohmann::json format_video_job(const VideoRecord& rec, bool force_cancelled = false) {
   const VideoJobStatus eff_status = force_cancelled ? VideoJobStatus::failed : rec.status;
-  const int frames = rec.result ? rec.result->frames : rec.spec.frames;
   const double fps = rec.fps > 0.0 ? rec.fps : double(k_default_video_fps);
+  int planned_frames = rec.spec.frames;
+  if (!rec.shots.empty()) {
+    const int base_f = resolve_frames_for_fps(rec.spec, fps);
+    int sum = 0;
+    for (const ShotEntry& sh : rec.shots) {
+      const int ef = (sh.spec.frames > 0 || sh.spec.seconds) ? resolve_frames_for_fps(sh.spec, fps) : base_f;
+      if (ef > 0) sum += ef;
+    }
+    if (sum > 0) planned_frames = sum;
+  }
+  const int frames = rec.result ? rec.result->frames : planned_frames;
   const double sec_val =
-      rec.spec.seconds ? *rec.spec.seconds : (frames > 0 ? double(frames) / fps : double(k_default_video_seconds));
+      (!rec.shots.empty() && frames > 0)
+          ? (double(frames) / fps)
+          : (rec.spec.seconds ? *rec.spec.seconds
+                              : (frames > 0 ? double(frames) / fps : double(k_default_video_seconds)));
   const std::string size_str =
       (rec.result && rec.result->width > 0 && rec.result->height > 0)
           ? (std::to_string(rec.result->width) + "x" + std::to_string(rec.result->height))
@@ -126,40 +139,62 @@ std::pair<int, int> serve_detail::ServerCore::count_active_jobs() {
   return {queued, running};
 }
 
-void serve_detail::ServerCore::begin_sync_render() {
+serve_detail::RenderTicket serve_detail::ServerCore::begin_sync_render() {
   std::unique_lock<std::mutex> lk(jobs_mu);
-  idle_cv.wait(lk, [&] { return !unload_in_progress || worker_stop; });
+  idle_cv.wait(lk, [&] { return !unload_in_progress; });
+  if (draining.load(std::memory_order_acquire) || worker_stop)
+    throw BadRequest("server is shutting down", std::nullopt, 503, "service_unavailable");
   ++active_sync_renders;
-  vram_loaded = true;
-  ++render_epoch;
+  return RenderTicket{vram_loaded, ++render_start_epoch};
 }
 
-void serve_detail::ServerCore::end_sync_render() noexcept {
+void serve_detail::ServerCore::end_sync_render(const RenderTicket& ticket, bool succeeded) noexcept {
   {
     std::lock_guard<std::mutex> lk(jobs_mu);
     if (active_sync_renders > 0) --active_sync_renders;
-    ++render_epoch;
+    if (backend.is_vram_resident) {
+      vram_loaded = backend.is_vram_resident();
+    } else if (succeeded) {
+      vram_loaded = true;
+    } else if (!ticket.prev_vram_loaded && active_sync_renders == 0 && active_video_renders == 0 &&
+               render_start_epoch == ticket.start_epoch) {
+      vram_loaded = false;
+    }
     if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = Clock::now();
   }
   jobs_cv.notify_all();
 }
 
-std::uint64_t serve_detail::ServerCore::current_render_epoch() {
-  std::lock_guard<std::mutex> lk(jobs_mu);
-  return render_epoch;
-}
-
-void serve_detail::ServerCore::mark_vram_freed(std::uint64_t epoch_before) noexcept {
-  std::lock_guard<std::mutex> lk(jobs_mu);
-  if (active_sync_renders == 0 && active_video_renders == 0 && render_epoch == epoch_before) {
-    vram_loaded = false;
-    last_idle_tp = Clock::now();
+std::pair<std::uint64_t, std::uint64_t> serve_detail::ServerCore::free_vram_now() {
+  if (!backend.free_vram) throw std::runtime_error("free_vram unavailable");
+  std::uint64_t ep = 0;
+  {
+    std::unique_lock<std::mutex> lk(jobs_mu);
+    idle_cv.wait(lk, [&] { return !unload_in_progress; });
+    unload_in_progress = true;
+    ep = render_start_epoch;
   }
+  bool freed = false;
+  const ScopeGuard release_unload{[&] {
+    {
+      std::lock_guard<std::mutex> lk(jobs_mu);
+      unload_in_progress = false;
+      if (freed && active_sync_renders == 0 && active_video_renders == 0 && render_start_epoch == ep) {
+        vram_loaded = false;
+        last_idle_tp = Clock::now();
+      }
+    }
+    idle_cv.notify_all();
+    jobs_cv.notify_all();
+  }};
+  const auto mb = backend.free_vram();
+  freed = true;
+  return mb;
 }
 
 bool serve_detail::ServerCore::is_vram_loaded() {
   std::lock_guard<std::mutex> lk(jobs_mu);
-  return vram_loaded;
+  return backend.is_vram_resident ? backend.is_vram_resident() : vram_loaded;
 }
 
 void serve_detail::ServerCore::on_ready_changed(bool is_ready) {
@@ -184,7 +219,6 @@ std::optional<nlohmann::json> serve_detail::ServerCore::enqueue_video(const std:
     jobs.emplace(rec->id, rec);
     job_order.push_back(rec->id);
     queue.push_back(rec->id);
-    ++render_epoch;
   }
   jobs_cv.notify_one();
   return reply;
@@ -342,16 +376,20 @@ std::optional<ImageArtifact> serve_detail::ServerCore::find_image_artifact(const
 void serve_detail::ServerCore::run_video_worker() {
   while (true) {
     std::shared_ptr<VideoRecord> rec;
+    serve_detail::RenderTicket ticket{};
     bool run_idle_unload = false;
     {
       std::unique_lock<std::mutex> lk(jobs_mu);
       const auto can_idle_unload = [&] {
-        return backend.idle_unload_ms > 0 && backend.free_vram && vram_loaded &&
+        const bool loaded = backend.is_vram_resident ? backend.is_vram_resident() : vram_loaded;
+        return backend.idle_unload_ms > 0 && backend.free_vram && loaded && !unload_in_progress &&
                ready.load(std::memory_order_acquire) && !draining.load(std::memory_order_acquire) &&
                active_sync_renders == 0 && active_video_renders == 0 && queue.empty();
       };
       const bool armed = can_idle_unload();
-      const auto wake_pred = [&] { return worker_stop || !queue.empty() || (!armed && can_idle_unload()); };
+      const auto wake_pred = [&] {
+        return worker_stop || (!unload_in_progress && (!queue.empty() || (!armed && can_idle_unload())));
+      };
       if (armed) {
         const auto deadline = last_idle_tp + std::chrono::milliseconds(backend.idle_unload_ms);
         const auto now = Clock::now();
@@ -363,6 +401,7 @@ void serve_detail::ServerCore::run_video_worker() {
       }
       reap_expired_locked(*this);
       if (worker_stop) return;
+      if (unload_in_progress) continue;
       if (queue.empty()) {
         if (can_idle_unload() && Clock::now() >= last_idle_tp + std::chrono::milliseconds(backend.idle_unload_ms)) {
           unload_in_progress = true;
@@ -382,12 +421,24 @@ void serve_detail::ServerCore::run_video_worker() {
         rec->status = VideoJobStatus::in_progress, rec->progress = 1, ++rec->version;
         rec->started_tp = Clock::now(), rec->has_started = true;
         ++active_video_renders;
-        vram_loaded = true;
-        ++render_epoch;
+        ticket = serve_detail::RenderTicket{vram_loaded, ++render_start_epoch};
       }
     }
     if (run_idle_unload) {
       bool freed = false;
+      const ScopeGuard release_idle_unload{[&] {
+        {
+          std::lock_guard<std::mutex> lk(jobs_mu);
+          unload_in_progress = false;
+          if (freed) {
+            vram_loaded = false;
+          } else {
+            last_idle_tp = Clock::now();
+          }
+        }
+        idle_cv.notify_all();
+        jobs_cv.notify_all();
+      }};
       try {
         (void)backend.free_vram();
         freed = true;
@@ -396,24 +447,21 @@ void serve_detail::ServerCore::run_video_worker() {
       } catch (...) {
         warn("serve", "idle unload failed: unknown error");
       }
-      {
-        std::lock_guard<std::mutex> lk(jobs_mu);
-        unload_in_progress = false;
-        if (freed) {
-          vram_loaded = false;
-          ++idle_unloads;
-        } else {
-          last_idle_tp = Clock::now();
-        }
-      }
-      idle_cv.notify_all();
       continue;
     }
+    bool video_succeeded = false;
     const ScopeGuard video_activity_guard{[&] {
       {
         std::lock_guard<std::mutex> lk(jobs_mu);
         if (active_video_renders > 0) --active_video_renders;
-        ++render_epoch;
+        if (backend.is_vram_resident) {
+          vram_loaded = backend.is_vram_resident();
+        } else if (video_succeeded) {
+          vram_loaded = true;
+        } else if (!ticket.prev_vram_loaded && active_sync_renders == 0 && active_video_renders == 0 &&
+                   render_start_epoch == ticket.start_epoch) {
+          vram_loaded = false;
+        }
         if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = Clock::now();
       }
       jobs_cv.notify_all();
@@ -429,6 +477,7 @@ void serve_detail::ServerCore::run_video_worker() {
       {
         std::lock_guard<std::mutex> lk(jobs_mu);
         if (rec->status != VideoJobStatus::in_progress || rec->cancelled) return;
+        frame.seq = ++rec->preview_seq;
         rec->preview = std::move(frame);
         ++rec->version;
       }
@@ -469,8 +518,10 @@ void serve_detail::ServerCore::run_video_worker() {
     try {
       if (!backend.render && !backend.render_with_preview) throw std::runtime_error("render backend not configured");
       auto run_one = [&](const RenderSpec& spec, const ProgressFn& prog_cb) -> RenderResult {
-        if (backend.render_with_preview) return backend.render_with_preview(spec, prog_cb, on_preview);
-        return backend.render(spec, prog_cb);
+        RenderResult r = backend.render_with_preview ? backend.render_with_preview(spec, prog_cb, on_preview)
+                                                     : backend.render(spec, prog_cb);
+        video_succeeded = true;
+        return r;
       };
       RenderResult res;
       if (!rec->shots.empty()) {
@@ -498,9 +549,9 @@ void serve_detail::ServerCore::run_video_worker() {
                                       sr.audio_rate, wrote_last};
             },
             work_dir, concat_cb);
-        res = RenderResult{rec->output_path.string(), serve_detail::since_ms(shots_t0), st.sample_ms, st.encode_ms,
-                           st.pack_ms, st.restore_ms, st.sample_ms, st.decode_ms, st.io_ms, st.cache_hit, st.frames,
-                           st.width, st.height, st.audio_samples, st.audio_rate};
+        res = RenderResult{parse::utf8_from_path(rec->output_path), serve_detail::since_ms(shots_t0), st.sample_ms,
+                           st.encode_ms, st.pack_ms, st.restore_ms, st.sample_ms, st.decode_ms, st.io_ms, st.cache_hit,
+                           st.frames, st.width, st.height, st.audio_samples, st.audio_rate};
       } else {
         res = run_one(rec->spec, on_progress);
       }

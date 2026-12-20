@@ -873,6 +873,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     item_spec.out = out_path.string();
     auto out_art = std::make_shared<ArtifactFile>(out_path);
     const RenderResult rr = s.backend.render(item_spec, {});
+    image_render_guard.mark_succeeded();
     s.renders.fetch_add(1, std::memory_order_relaxed);
     out_w = rr.width, out_h = rr.height;
     std::error_code sz_ec;
@@ -1054,8 +1055,11 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   if (!parsed.shots.empty()) {
     if (!remix_from.empty()) throw BadRequest("shots cannot be combined with remix", "shots");
     if (!rec->spec.prompt.empty()) throw BadRequest("shots cannot be combined with prompt", "shots");
+    engine::ModelSpec standalone_spec{};
+    standalone_spec.is_upscaler = true;
+    const engine::ModelSpec* eff_sp = parsed.mspec ? &*parsed.mspec : (parsed.standalone_up ? &standalone_spec : nullptr);
     validate_shots_upfront(rec->spec, parse_refs(rec->spec.refs), parsed.shots, SpecPolicy::http_upload, parsed.family,
-                           parsed.mspec ? &*parsed.mspec : nullptr);
+                           eff_sp);
     rec->shots = std::move(parsed.shots);
     rec->family = parsed.family;
   }
@@ -1127,6 +1131,7 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
     if (!s.backend.render) throw std::runtime_error("render backend not configured");
     serve_detail::SyncRenderGuard legacy_guard(s);
     const RenderResult rr = s.backend.render(spec, {});
+    legacy_guard.mark_succeeded();
     s.renders.fetch_add(1, std::memory_order_relaxed);
     send_json(res, 200, {{"ok", true}, {"out", rr.out}, {"frames", rr.frames}, {"width", rr.width}, {"height", rr.height},
                          {"wall_ms", rr.wall_ms}, {"dit_ms", rr.dit_ms}, {"encode_ms", rr.encode_ms},
@@ -1275,9 +1280,7 @@ void handle_post_route(serve_detail::ServerCore& s, const httplib::Request& req,
   const std::string& p = req.path;
   if (p == "/free") {
     if (!s.backend.free_vram) { send_json(res, 500, openai_error(500, "free_vram unavailable")); return; }
-    const std::uint64_t ep = s.current_render_epoch();
-    const auto [free_mb, total_mb] = s.backend.free_vram();
-    s.mark_vram_freed(ep);
+    const auto [free_mb, total_mb] = s.free_vram_now();
     send_json(res, 200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
     return;
   }

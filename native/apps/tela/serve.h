@@ -82,8 +82,6 @@ class ServePreviewCapture;
 struct ProgressRelay {
   const ProgressFn* on_progress = nullptr;
   const tela_engine* engine = nullptr;
-  engine::ProgressBand fixed_band{};
-  bool use_fixed_band = false;
   int last_pct = 0;
   ServePreviewCapture* preview_capture = nullptr;
 
@@ -99,6 +97,7 @@ struct RenderBackend {
   std::function<RenderResult(const RenderSpec&, const ProgressFn&, const PreviewFn&)> render_with_preview;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
+  std::function<bool()> is_vram_resident;
   std::function<engine::ResidencyStatus()> residency_status;
   std::function<void()> cancel;
   std::function<nlohmann::json()> list_models;

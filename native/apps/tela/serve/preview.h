@@ -26,11 +26,10 @@ class ServePreviewCapture {
   ServePreviewCapture(const ServePreviewCapture&) = delete;
   ServePreviewCapture& operator=(const ServePreviewCapture&) = delete;
 
-  void on_event(const tela_progress_event& ev);
+  void on_event(const tela_progress_event& ev) noexcept;
   void finish() noexcept;
 
-  std::uint64_t published_count() const noexcept { return published_.load(std::memory_order_acquire); }
-  std::uint64_t dropped_count() const noexcept { return dropped_.load(std::memory_order_acquire); }
+  std::uint64_t dropped_count() const noexcept { return dropped_.load(std::memory_order_relaxed); }
 
  private:
   enum class SlotState : std::uint8_t { free, writing, ready, reading };
@@ -48,14 +47,21 @@ class ServePreviewCapture {
     std::uint64_t seq = 0;
   };
 
-  struct Slot {
-    SlotState state = SlotState::free;
+  struct SlotBuf {
     std::unique_ptr<Pinned> pinned_latent;
     std::size_t pinned_floats = 0;
     std::vector<float> host_latent;
     std::vector<std::uint8_t> rgb_buf;
     gpu::Event dma_done;
     bool dma_pending = false;
+    int device = -1;
+
+    ~SlotBuf() noexcept;
+  };
+
+  struct Slot {
+    SlotState state = SlotState::free;
+    std::shared_ptr<SlotBuf> buf;
     FrameMeta meta{};
   };
 
@@ -63,26 +69,26 @@ class ServePreviewCapture {
   void handle_frame_event(const tela_progress_event& ev);
   int try_claim_write_slot_locked() noexcept;
   void worker_loop();
-  void encode_and_publish(const Slot& slot, std::vector<std::uint8_t>& scratch_rgb,
+  void encode_and_publish(const SlotBuf& buf, const FrameMeta& meta, std::vector<std::uint8_t>& scratch_rgb,
                           std::vector<std::uint8_t>& resized_rgb);
 
   PreviewFn on_preview_;
   int max_edge_ = k_serve_preview_max_edge;
   int device_ = -1;
-  bool events_created_ = false;
+  bool prepared_device_ = false;
   std::size_t prepared_latent_floats_ = 0;
   std::size_t prepared_rgb_bytes_ = 0;
 
   std::mutex mu_;
   std::condition_variable cv_;
   std::array<Slot, 2> slots_;
+  std::vector<std::shared_ptr<SlotBuf>> retired_bufs_;
   int latest_slot_ = -1;
   std::uint64_t next_seq_ = 0;
   bool stop_ = false;
   bool finished_ = false;
   std::thread worker_;
 
-  std::atomic<std::uint64_t> published_{0};
   std::atomic<std::uint64_t> dropped_{0};
 };
 

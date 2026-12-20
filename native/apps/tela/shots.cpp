@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/os.h"
+#include "engine/options.h"
 
 #include <algorithm>
 #include <cmath>
@@ -117,6 +118,8 @@ std::vector<ShotEntry> parse_shots_array(const nlohmann::json& arr, SpecPolicy p
                                          const MediaResolver* resolver) {
   if (!arr.is_array() || arr.empty())
     throw BadRequest("--shots: expected a non-empty JSON array of shots", "shots");
+  if (arr.size() > k_max_shots)
+    throw BadRequest("--shots: too many shots (max " + std::to_string(k_max_shots) + ")", "shots");
   const std::string ff_key = role_key(engine::OptionRole::first_frame, family);
   const std::string lf_key = role_key(engine::OptionRole::last_frame, family);
   std::vector<ShotEntry> shots;
@@ -198,9 +201,13 @@ void validate_shot_media_upfront(std::span<const ShotEntry> shots, const engine:
 void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, std::span<const ShotEntry> shots,
                             SpecPolicy policy, const engine::Family* family, const engine::ModelSpec* model_spec) {
   if (shots.empty()) throw BadRequest("--shots: expected a non-empty JSON array of shots", "shots");
+  if (shots.size() > k_max_shots)
+    throw BadRequest("--shots: too many shots (max " + std::to_string(k_max_shots) + ")", "shots");
   if (const std::string lkey = active_latent_only_key(base.options, family); !lkey.empty())
     throw BadRequest("--shots cannot be combined with --" + lkey, "shots");
   if (is_decode_disabled(base.options)) throw BadRequest("--shots cannot be combined with --decode=off", "shots");
+  if (!is_off_token(find_option_value(base.options, "save-request")))
+    throw BadRequest("--shots cannot be combined with --save-request", "shots");
   if (!dub_source_video(base.options).empty()) throw BadRequest("--shots cannot be combined with --dub", "shots");
   if (policy == SpecPolicy::local_fs) {
     check_refs_exist(base_refs);
@@ -211,6 +218,9 @@ void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, 
   const std::string lf_key = role_key(engine::OptionRole::last_frame, family);
   const std::string base_ff = role_value(base.options, engine::OptionRole::first_frame, family);
   const std::string base_lf = role_value(base.options, engine::OptionRole::last_frame, family);
+  const bool target_is_h3 = !(model_spec && model_spec->is_upscaler) &&
+                            ((!family && policy == SpecPolicy::local_fs) ||
+                             (family && std::string_view(family->name) == "h3"));
 
   for (std::size_t i = 0; i < shots.size(); ++i) {
     const ShotEntry& sh = shots[i];
@@ -218,6 +228,8 @@ void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, 
     if (const std::string lkey = active_latent_only_key(sh.spec.options, family); !lkey.empty())
       throw BadRequest(tag + "cannot use --" + lkey + " in --shots", "shots");
     if (is_decode_disabled(sh.spec.options)) throw BadRequest(tag + "cannot use --decode=off in --shots", "shots");
+    if (!is_off_token(find_option_value(sh.spec.options, "save-request")))
+      throw BadRequest(tag + "cannot use --save-request in --shots", "shots");
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : base_refs;
     if (policy == SpecPolicy::local_fs) check_refs_exist(eff_refs, tag);
     const ShotFrames sf = resolve_shot_frames(sh, base_ff, base_lf, ff_key, lf_key, i, shots.size());
@@ -237,6 +249,18 @@ void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, 
     if (eff_refs.has_prompt_refs()) check_opts.push_back("prompt-refs=" + prompt_refs_value(eff_refs));
     if (!dub_source_video(check_opts).empty()) throw BadRequest(tag + "cannot use --dub in --shots", "shots");
     preflight_validate_options(check_opts, family, model_spec);
+    if (target_is_h3) {
+      std::vector<std::string_view> views(check_opts.begin(), check_opts.end());
+      const engine::Options parsed_opts = engine::parse(views);
+      const float shot_cfg = sh.has_cfg ? sh.spec.cfg : (base.cfg > 0.0f ? base.cfg : parsed_opts.cfg_scale);
+      const std::string_view shot_pneg = !sh.spec.prompt_neg.empty()
+                                             ? std::string_view(sh.spec.prompt_neg)
+                                             : (!base.prompt_neg.empty() ? std::string_view(base.prompt_neg)
+                                                                         : std::string_view(parsed_opts.prompt_neg));
+      if (shot_cfg > 1.0f && parse::trim(shot_pneg).empty())
+        throw engine::ValidationError(tag + "cfg: --cfg > 1.0 requires a non-empty --prompt-neg (negative prompt)",
+                                      policy == SpecPolicy::http_upload ? "prompt_neg" : "prompt-neg");
+    }
   }
   if (policy == SpecPolicy::local_fs) validate_shot_media_upfront(shots, family);
 }

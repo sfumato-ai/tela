@@ -84,8 +84,14 @@ struct VideoRecord {
   std::optional<RenderResult> result;
   std::shared_ptr<ArtifactFile> artifact;
   PreviewFrame preview;
+  std::uint64_t preview_seq = 0;
   std::filesystem::path output_path;
   ScopedTempFiles temp_inputs;
+};
+
+struct RenderTicket {
+  bool prev_vram_loaded = false;
+  std::uint64_t start_epoch = 0;
 };
 
 inline double since_ms(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
@@ -117,8 +123,7 @@ struct ServerCore {
   bool vram_loaded = true;
   bool unload_in_progress = false;
   Clock::time_point last_idle_tp = Clock::now();
-  std::uint64_t render_epoch = 0;
-  std::uint64_t idle_unloads = 0;
+  std::uint64_t render_start_epoch = 0;
   std::map<std::string, std::shared_ptr<VideoRecord>> jobs;
   std::deque<std::string> job_order, queue;
   std::thread worker;
@@ -146,10 +151,9 @@ struct ServerCore {
   }
 
   std::pair<int, int> count_active_jobs();
-  void begin_sync_render();
-  void end_sync_render() noexcept;
-  std::uint64_t current_render_epoch();
-  void mark_vram_freed(std::uint64_t epoch_before) noexcept;
+  RenderTicket begin_sync_render();
+  void end_sync_render(const RenderTicket& ticket, bool succeeded) noexcept;
+  std::pair<std::uint64_t, std::uint64_t> free_vram_now();
   bool is_vram_loaded();
   void on_ready_changed(bool is_ready);
   std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<VideoRecord>& rec);
@@ -168,8 +172,11 @@ struct ServerCore {
 
 struct SyncRenderGuard {
   ServerCore& core;
-  explicit SyncRenderGuard(ServerCore& c) : core(c) { core.begin_sync_render(); }
-  ~SyncRenderGuard() noexcept { core.end_sync_render(); }
+  RenderTicket ticket;
+  bool succeeded = false;
+  explicit SyncRenderGuard(ServerCore& c) : core(c), ticket(core.begin_sync_render()) {}
+  ~SyncRenderGuard() noexcept { core.end_sync_render(ticket, succeeded); }
+  void mark_succeeded() noexcept { succeeded = true; }
   SyncRenderGuard(const SyncRenderGuard&) = delete;
   SyncRenderGuard& operator=(const SyncRenderGuard&) = delete;
 };
