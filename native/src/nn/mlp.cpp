@@ -82,8 +82,9 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                       (fc2.w.cols % 256 == 0) && (fc1.w.cols % 256 == 0);
   const linear::SwiGLUQuantGate sq_gate = linear::swiglu_quant_gate(fc1.format, fc1.path, fc2.w.group_size);
   const bool sq_hw = sq_gate == linear::SwiGLUQuantGate::ready;
-  const bool sq_int8 = swiglu_shape_ok && sq_hw && fc1.format == linear::Format::int8 && !fc1.has_branch() &&
-                       (fc2.in_features() % 256 == 0) && (fc1.in_features() % 16 == 0);
+  const bool sq_int8 = swiglu_shape_ok && sq_hw && fc1.format == linear::Format::int8 &&
+                       branch_fusable(fc1.branch) && (fc2.in_features() % 256 == 0) &&
+                       (fc1.in_features() % 16 == 0);
   const bool sq_format_ok = swiglu_shape_ok && fc1.format == linear::Format::int4 &&
                             fc1.w.group_size == fc2.w.group_size && fc2.w.lora_down != nullptr &&
                             fc1.w.bias == nullptr;
@@ -189,7 +190,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       __nv_bfloat16* sq_act_out = sq_emit_act ? act_buf.data : nullptr;
       if (sq_int8) {
         fc2_in = linear::int8::multiply_swiglu_quantize(fc1_in.coded, fc1.w, fc2_ws.data, sq_f32_ws.data, c.stream,
-                                                        sq_act_out);
+                                                        sq_branches, n_br, sq_act_out);
       } else {
         fc2_in = (fc1.path == linear::Path::w4a8)
                      ? linear::w4a8::multiply_swiglu_quantize(fc1_in.coded, fc1.w, fc2.w, fc2_ws.data, sq_f32_ws.data,
