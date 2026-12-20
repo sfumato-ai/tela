@@ -1727,6 +1727,7 @@ void test_torture_cancel_during_set_and_needs_reconfigure() {
   backend.default_model = "h3-test";
   backend.work_dir = tmp.dir / "work";
   backend.cancel = [&] {
+    std::lock_guard<std::mutex> lk(mu);
     cancel_flag.store(true, std::memory_order_release);
     cv.notify_all();
   };
@@ -1807,6 +1808,9 @@ void test_torture_unlocked_mp4_mux_barrier() {
 
   // 2. Deterministic std::barrier(2) proving POST /free acquires render_mu while MP4 mux is unlocked in progress.
   std::mutex render_mu;
+  std::mutex mux_mu;
+  std::condition_variable mux_cv;
+  bool in_mux = false;
   std::barrier mux_gate(2);
   std::atomic<bool> free_ran_during_mux{false};
 
@@ -1824,6 +1828,11 @@ void test_torture_unlocked_mp4_mux_barrier() {
       std::lock_guard<std::mutex> lk(render_mu);
       // Engine GPU render + copy_output completes here; render_mu is released before mux!
     }
+    {
+      std::lock_guard<std::mutex> lk(mux_mu);
+      in_mux = true;
+    }
+    mux_cv.notify_all();
     mux_gate.arrive_and_wait();
     write_bytes(spec.out, "MP4_UNLOCKED");
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 2, 4, 4, 64, 32000};
@@ -1835,6 +1844,12 @@ void test_torture_unlocked_mp4_mux_barrier() {
   const auto rv = c.Post("/v1/videos", R"({"prompt":"unlocked-mux","frames":2})", "application/json");
   require(rv && rv->status == 202, "enqueue unlocked-mux video");
   const std::string vid = nlohmann::json::parse(rv->body).at("id").get<std::string>();
+  {
+    // Wait until the video worker has entered the unlocked mux phase before POST /free sets unload_in_progress.
+    std::unique_lock<std::mutex> lk(mux_mu);
+    require(mux_cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_mux; }),
+            "unlocked-mux video entered mux phase");
+  }
 
   const auto rf = c.Post("/free", "", "application/json");
   require(rf && rf->status == 200 && free_ran_during_mux.load(std::memory_order_acquire),
