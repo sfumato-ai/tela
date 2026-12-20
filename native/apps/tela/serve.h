@@ -64,6 +64,18 @@ struct RenderResult {
 
 using ProgressFn = std::function<void(int)>;
 
+struct ProgressRelay {
+  const ProgressFn* on_progress = nullptr;
+  const tela_engine* engine = nullptr;
+  engine::ProgressBand fixed_band{};
+  bool use_fixed_band = false;
+  int last_pct = 0;
+
+  int map_event(const tela_progress_event& ev, const engine::ProgressBand& band) const noexcept;
+  void on_event(const tela_progress_event* ev);
+  static void callback(void* raw, const tela_progress_event* ev);
+};
+
 struct RenderBackend {
   std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;

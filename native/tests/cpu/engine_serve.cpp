@@ -2,6 +2,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "engine/engine_internal.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -2371,6 +2372,148 @@ void test_openai_100_parity_videos_and_remix() {
   }
 }
 
+void test_weighted_multistage_sse_progress() {
+  const TempDir tmp("tela_multistage_sse");
+  const auto bands = engine::compute_progress_bands(std::array<double, 2>{17.0, 8.0});
+  require(bands.size() == 2, "two bands for 17+8");
+
+  {
+    std::vector<int> direct;
+    const cli::ProgressFn on_pct = [&](int p) { direct.push_back(p); };
+    tela_engine stub{};
+    cli::ProgressRelay relay{&on_pct, &stub, {}, false, 0};
+
+    auto emit = [&](tela_stage st, int step = 0, int steps = 0, int block = 0, int blocks = 0) {
+      tela_progress_event ev{};
+      ev.stage = st, ev.step = step, ev.steps = steps, ev.block = block, ev.blocks = blocks;
+      cli::ProgressRelay::callback(&relay, &ev);
+    };
+    emit(TELA_STAGE_ENCODE_START);
+    emit(TELA_STAGE_ENCODE_DONE);
+    {
+      engine::ScopedProgressBand p0(&stub.progress_bands, bands[0]);
+      emit(TELA_STAGE_SAMPLE_START);
+      for (int s = 0; s < 17; ++s) emit(TELA_STAGE_STEP_X0, s, 17);
+    }
+    const int after_pass0 = relay.last_pct;
+    require(after_pass0 >= 62 && after_pass0 <= 65,
+            "pass 0 of 17+8 ends near 64% (not 85%), got " + std::to_string(after_pass0));
+    {
+      engine::ScopedProgressBand p1(&stub.progress_bands, bands[1]);
+      emit(TELA_STAGE_SAMPLE_START);
+      for (int s = 0; s < 8; ++s) emit(TELA_STAGE_STEP_X0, s, 8);
+    }
+    require(relay.last_pct == 85, "pass 1 of 17+8 reaches 85%, got " + std::to_string(relay.last_pct));
+    emit(TELA_STAGE_DECODE_START);
+    emit(TELA_STAGE_DECODE_DONE);
+    emit(TELA_STAGE_DONE);
+    require(relay.last_pct == 99, "final stage reaches 99%");
+    for (std::size_t i = 1; i < direct.size(); ++i)
+      require(direct[i] > direct[i - 1], "ProgressRelay emits strictly monotonic percentages");
+  }
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool allow_pass0 = false;
+  bool allow_pass1 = false;
+  bool allow_done = false;
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+    auto wait_flag = [&](bool& flag) {
+      std::unique_lock<std::mutex> lk(gate_mu);
+      gate_cv.wait(lk, [&] { return flag; });
+    };
+    wait_flag(allow_pass0);
+    tela_engine stub{};
+    cli::ProgressRelay relay{&on_progress, &stub, {}, false, 0};
+    auto emit = [&](tela_stage st, int step = 0, int steps = 0) {
+      tela_progress_event ev{};
+      ev.stage = st, ev.step = step, ev.steps = steps;
+      cli::ProgressRelay::callback(&relay, &ev);
+    };
+    emit(TELA_STAGE_ENCODE_START);
+    emit(TELA_STAGE_ENCODE_DONE);
+    {
+      engine::ScopedProgressBand p0(&stub.progress_bands, bands[0]);
+      emit(TELA_STAGE_SAMPLE_START);
+      for (int s = 0; s < 17; ++s) emit(TELA_STAGE_STEP_X0, s, 17);
+    }
+    wait_flag(allow_pass1);
+    {
+      engine::ScopedProgressBand p1(&stub.progress_bands, bands[1]);
+      emit(TELA_STAGE_SAMPLE_START);
+      for (int s = 0; s < 8; ++s) emit(TELA_STAGE_STEP_X0, s, 8);
+    }
+    wait_flag(allow_done);
+    emit(TELA_STAGE_DECODE_START);
+    emit(TELA_STAGE_DECODE_DONE);
+    emit(TELA_STAGE_DONE);
+    write_bytes(spec.out, "MP4");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+  const auto created = c.Post("/v1/videos", R"({"prompt":"two-stage","frames":16})", "application/json");
+  require(created && created->status == 202, "enqueue two-stage video job");
+  const std::string id = nlohmann::json::parse(created->body)["id"].get<std::string>();
+
+  std::vector<int> sse_progress;
+  std::string sse_buf;
+  bool saw_pass0 = false;
+  bool saw_pass1 = false;
+  const auto ev_res = c.Get("/v1/videos/" + id + "/events", [&](const char* data, std::size_t len) {
+    sse_buf.append(data, len);
+    for (std::size_t pos = sse_buf.find("\n\n"); pos != std::string::npos; pos = sse_buf.find("\n\n")) {
+      const std::string block = sse_buf.substr(0, pos);
+      sse_buf.erase(0, pos + 2);
+      const std::size_t dpos = block.find("data: ");
+      if (dpos != std::string::npos) {
+        const auto j = nlohmann::json::parse(block.substr(dpos + 6));
+        if (j.contains("progress")) {
+          const int pct = j["progress"].get<int>();
+          sse_progress.push_back(pct);
+          bool notify = false;
+          {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            if (!allow_pass0) {
+              allow_pass0 = true;
+              notify = true;
+            }
+            if (pct >= 62 && pct <= 65 && !allow_pass1) {
+              saw_pass0 = true;
+              allow_pass1 = true;
+              notify = true;
+            }
+            if (pct == 85 && !allow_done) {
+              saw_pass1 = true;
+              allow_done = true;
+              notify = true;
+            }
+          }
+          if (notify) gate_cv.notify_all();
+        }
+      }
+    }
+    return true;
+  });
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    allow_pass0 = allow_pass1 = allow_done = true;
+  }
+  gate_cv.notify_all();
+  server.stop();
+
+  require(ev_res && ev_res->status == 200, "SSE stream completed cleanly");
+  require(saw_pass0 && saw_pass1 && !sse_progress.empty() && sse_progress.back() == 100,
+          "SSE observed pass-0 (~64%), pass-1 (85%), and 100% completion");
+  for (std::size_t i = 1; i < sse_progress.size(); ++i)
+    require(sse_progress[i] >= sse_progress[i - 1], "SSE progress must be monotonic across both passes");
+}
+
 }
 
 int main() {
@@ -2397,5 +2540,6 @@ int main() {
     test_openai_100_parity_images_and_cors();
     test_openai_100_parity_videos_and_remix();
     test_spectral_http_policy();
+    test_weighted_multistage_sse_progress();
   });
 }

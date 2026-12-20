@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
@@ -52,6 +53,54 @@ std::pair<std::string, int> parse_listen_addr(std::string_view addr) {
   int port = 0;
   if (!read_integer(port_sv, port) || port < 0 || port > 65535) usage("--listen port must be in 0..65535");
   return {std::move(host), port};
+}
+
+int ProgressRelay::map_event(const tela_progress_event& ev, const engine::ProgressBand& band) const noexcept {
+  const double lo_norm = std::clamp(band.start, 0.0, 1.0);
+  const double hi_norm = std::clamp(band.end, lo_norm, 1.0);
+  const double sample_lo = 18.0 + lo_norm * 67.0;
+  const double sample_hi = 18.0 + hi_norm * 67.0;
+  const bool intermediate = (band.count > 1 && band.index + 1 < band.count);
+  switch (ev.stage) {
+    case TELA_STAGE_ENCODE_START: return 5;
+    case TELA_STAGE_ENCODE_DONE: return 15;
+    case TELA_STAGE_SAMPLE_START: return static_cast<int>(std::lround(sample_lo));
+    case TELA_STAGE_BLOCK:
+      if (ev.steps > 0 && ev.blocks > 0) {
+        const double frac = std::clamp((double(ev.step) + double(ev.block) / double(ev.blocks)) / double(ev.steps), 0.0, 1.0);
+        return static_cast<int>(std::lround(sample_lo + frac * (sample_hi - sample_lo)));
+      }
+      return last_pct;
+    case TELA_STAGE_STEP_X0:
+      if (ev.steps > 0) {
+        const double frac = std::clamp(double(ev.step + 1) / double(ev.steps), 0.0, 1.0);
+        return static_cast<int>(std::lround(sample_lo + frac * (sample_hi - sample_lo)));
+      }
+      return last_pct;
+    case TELA_STAGE_DECODE_START: return intermediate ? static_cast<int>(std::lround(sample_hi)) : 86;
+    case TELA_STAGE_DECODE_DONE: return intermediate ? static_cast<int>(std::lround(sample_hi)) : 95;
+    case TELA_STAGE_DONE: return intermediate ? static_cast<int>(std::lround(sample_hi)) : 99;
+    default: return last_pct;
+  }
+}
+
+void ProgressRelay::on_event(const tela_progress_event* ev) {
+  if (!ev || !on_progress || !*on_progress) return;
+  engine::ProgressBand band{};
+  if (use_fixed_band) {
+    band = fixed_band;
+  } else if (engine) {
+    (void)tela_get_progress_pass(engine, &band.index, &band.count, &band.start, &band.end);
+  }
+  const int pct = map_event(*ev, band);
+  if (pct > last_pct) {
+    last_pct = pct;
+    (*on_progress)(pct);
+  }
+}
+
+void ProgressRelay::callback(void* raw, const tela_progress_event* ev) {
+  if (auto* ctx = static_cast<ProgressRelay*>(raw)) ctx->on_event(ev);
 }
 
 namespace {
@@ -99,34 +148,6 @@ struct ServerState {
   std::vector<std::string> last_options;
   std::mutex render_mu;
 };
-
-struct RelayCtx {
-  const ProgressFn* on_progress = nullptr;
-  int last_pct = 0;
-};
-
-void relay_progress(void* raw, const tela_progress_event* ev) {
-  auto* ctx = static_cast<RelayCtx*>(raw);
-  if (!ctx || !ev || !ctx->on_progress || !*ctx->on_progress) return;
-  int pct = ctx->last_pct;
-  switch (ev->stage) {
-    case TELA_STAGE_ENCODE_START: pct = 5; break;
-    case TELA_STAGE_ENCODE_DONE: pct = 15; break;
-    case TELA_STAGE_SAMPLE_START: pct = 18; break;
-    case TELA_STAGE_BLOCK:
-      if (ev->steps > 0 && ev->blocks > 0)
-        pct = 18 + int(std::clamp((double(ev->step) + double(ev->block) / ev->blocks) / ev->steps, 0.0, 1.0) * 67.0);
-      break;
-    case TELA_STAGE_STEP_X0:
-      if (ev->steps > 0) pct = 18 + int(std::clamp(double(ev->step + 1) / ev->steps, 0.0, 1.0) * 67.0);
-      break;
-    case TELA_STAGE_DECODE_START: pct = 86; break;
-    case TELA_STAGE_DECODE_DONE: pct = 95; break;
-    case TELA_STAGE_DONE: pct = 99; break;
-    default: break;
-  }
-  if (pct > ctx->last_pct) { ctx->last_pct = pct; (*ctx->on_progress)(pct); }
-}
 
 RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress) {
   const fetch::ScopedOffline no_remote_fetch;
@@ -180,8 +201,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
                                             job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
                                             job.prompt_neg, job.cfg);
-    RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
-    if (on_progress) tela_set_progress(st.engine, &relay_progress, &rctx);
+    ProgressRelay rctx{on_progress ? &on_progress : nullptr, st.engine, {}, false, 0};
+    if (on_progress) tela_set_progress(st.engine, &ProgressRelay::callback, &rctx);
     struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
 
     tela_outputs out{};
