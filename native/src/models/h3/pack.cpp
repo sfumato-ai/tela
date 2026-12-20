@@ -653,7 +653,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   r.audio_scale = settings.shift_video / settings.shift_audio;
   r.dial_shift = settings.dial_shift;
   if (settings.has_audio_window()) {
-    if (eff_audio != AudioMode::forced)
+    if (!is_partial_audio_lock(eff_audio, settings.audio_window))
       fail("pack: --audio window requires forced audio (--audio <path>:START-END or --audio forced:START-END)");
     const double output_duration_ms = double(g.frames) * 1000.0 / 24.0;
     if (double(settings.audio_window.start_ms) >= output_duration_ms)
@@ -1305,10 +1305,12 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
   if (c.audio_window.active()) {
     if (g.audio_t <= 0)
       fail("--audio window requires video generation with audio (--frames >= 5)");
-    if (c.audio_mode != AudioMode::forced)
+    if (!is_partial_audio_lock(c.audio_mode, c.audio_window))
       fail("--audio window requires forced audio (--audio <path>:START-END or --audio forced:START-END)");
     if (g.is_remake && !g.has_any_audio())
       fail("--audio window requires a guide video with audio in --remake mode");
+    if (c.audio_mode == AudioMode::locked_latent && !g.is_remake && g.forced_audio().cut <= 0)
+      fail("--audio window requires forced audio source (--audio <path>:START-END or --audio forced:START-END)");
     const double output_duration_ms = double(g.frames) * 1000.0 / 24.0;
     if (double(c.audio_window.start_ms) >= output_duration_ms)
       fail("--audio window start (" + std::to_string(c.audio_window.start_ms) + " ms) is at or past output duration (" +
