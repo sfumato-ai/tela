@@ -55,10 +55,14 @@ struct ArtifactLookup {
   enum class Status : std::uint8_t { ok, not_found, not_ready, failed } status = Status::not_found;
   std::shared_ptr<ArtifactFile> file;
 };
+struct PreviewLookup {
+  enum class Status : std::uint8_t { ok, not_found, not_ready, finished } status = Status::not_found;
+  PreviewFrame frame;
+};
 struct RemixSource {
   ArtifactLookup::Status status = ArtifactLookup::Status::not_found;
   std::shared_ptr<ArtifactFile> file;
-  std::string model, size;
+  std::string model, size, preview;
   int width = 0, height = 0, frames = 0;
   std::optional<double> seconds;
 };
@@ -79,6 +83,7 @@ struct VideoRecord {
   const engine::Family* family = nullptr;
   std::optional<RenderResult> result;
   std::shared_ptr<ArtifactFile> artifact;
+  PreviewFrame preview;
   std::filesystem::path output_path;
   ScopedTempFiles temp_inputs;
 };
@@ -151,6 +156,7 @@ struct ServerCore {
   std::vector<nlohmann::json> list_videos(bool asc);
   std::optional<nlohmann::json> get_video_json(const std::string& id);
   ArtifactLookup get_video_artifact(const std::string& id);
+  PreviewLookup get_video_preview(const std::string& id);
   RemixSource get_video_remix_source(const std::string& id);
   DeleteResult delete_video(const std::string& id);
   void handle_video_events(httplib::Response& res, std::string_view id);

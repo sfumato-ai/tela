@@ -9,6 +9,7 @@
 #include "models/h3/options.h"
 #include "render_spec.h"
 #include "serve.h"
+#include "serve/preview.h"
 #include "shots.h"
 
 #include <httplib.h>
@@ -2802,6 +2803,250 @@ void test_serve_multishot_and_cli_parity() {
   server.stop();
 }
 
+void test_serve_live_preview_lifecycle_and_backpressure() {
+  {
+    std::mutex cons_mu;
+    std::condition_variable cons_cv;
+    bool hold_consumer = true;
+    bool consumer_entered = false;
+    std::vector<cli::PreviewFrame> received;
+
+    cli::ServePreviewCapture cap(
+        [&](cli::PreviewFrame f) {
+          {
+            std::unique_lock<std::mutex> lk(cons_mu);
+            received.push_back(f);
+            if (!consumer_entered) {
+              consumer_entered = true;
+              cons_cv.notify_all();
+              cons_cv.wait(lk, [&] { return !hold_consumer; });
+            }
+          }
+        },
+        128);
+
+    constexpr int H = 4, W = 6, T = 3;
+    std::vector<float> z_valid(std::size_t(cli::k_latent_rgb_channels) * T * H * W, 0.1f);
+    std::vector<float> z_other(std::size_t(16) * T * H * W, 0.2f);
+    std::vector<std::uint8_t> rgb(std::size_t(64) * 48 * 3, 180);
+
+    tela_progress_event start_ev{};
+    start_ev.stage = TELA_STAGE_SAMPLE_START;
+    start_ev.video_t = T, start_ev.video_h = H, start_ev.video_w = W;
+    start_ev.width = 96, start_ev.height = 64;
+    start_ev.latent_channels = cli::k_latent_rgb_channels;
+    cap.on_event(start_ev);
+
+    tela_progress_event bad_ch = start_ev;
+    bad_ch.stage = TELA_STAGE_STEP_X0;
+    bad_ch.step = 0, bad_ch.steps = 64;
+    bad_ch.denoised = z_other.data();
+    bad_ch.latent_channels = 16;
+    cap.on_event(bad_ch);
+
+    tela_progress_event first_ev = start_ev;
+    first_ev.stage = TELA_STAGE_STEP_X0;
+    first_ev.step = 0, first_ev.steps = 64;
+    first_ev.denoised = z_valid.data();
+    cap.on_event(first_ev);
+
+    {
+      std::unique_lock<std::mutex> lk(cons_mu);
+      require(cons_cv.wait_for(lk, std::chrono::seconds(3), [&] { return consumer_entered; }),
+              "preview worker picked up first frame");
+    }
+
+    const auto prod_t0 = std::chrono::steady_clock::now();
+    for (int step = 1; step < 64; ++step) {
+      tela_progress_event ev = start_ev;
+      ev.stage = TELA_STAGE_STEP_X0;
+      ev.step = step, ev.steps = 64;
+      if ((step & 1) == 0) {
+        ev.decoded_rgb = rgb.data();
+        ev.decoded_w = 64, ev.decoded_h = 48;
+      } else {
+        ev.denoised = z_valid.data();
+      }
+      cap.on_event(ev);
+    }
+    const double prod_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prod_t0).count();
+    require(prod_ms < 500.0 && cap.dropped_count() > 0,
+            "producer never blocked on slow consumer and dropped stale frames (prod_ms=" + std::to_string(prod_ms) +
+                " dropped=" + std::to_string(cap.dropped_count()) + ")");
+
+    {
+      std::lock_guard<std::mutex> lk(cons_mu);
+      hold_consumer = false;
+    }
+    cons_cv.notify_all();
+    cap.finish();
+
+    require(received.size() >= 2, "worker published first and latest frames");
+    for (const cli::PreviewFrame& f : received) {
+      require(f.png && f.png->size() > 8 && f.png->starts_with("\x89PNG\r\n\x1A\n"), "published valid PNG bytes");
+      require(f.width > 0 && f.height > 0 && f.width <= 128 && f.height <= 128, "preview dimensions bounded");
+    }
+    require(received.back().step == 63, "latest-wins delivered final step 63");
+  }
+
+  const TempDir tmp("tela_serve_preview_http");
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool allow_publish = false;
+  bool allow_finish = false;
+  bool in_render = false;
+  bool published_done = false;
+  std::weak_ptr<const std::string> weak_png;
+  std::vector<std::string> seen_previews;
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.render_with_preview = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress,
+                                    const cli::PreviewFn& on_preview) -> cli::RenderResult {
+    {
+      std::lock_guard<std::mutex> lk(gate_mu);
+      seen_previews.push_back(spec.preview);
+      in_render = true;
+    }
+    gate_cv.notify_all();
+
+    if (spec.prompt == "gated-preview") {
+      {
+        std::unique_lock<std::mutex> lk(gate_mu);
+        gate_cv.wait(lk, [&] { return allow_publish; });
+      }
+      if (on_progress) on_progress(40);
+      std::vector<std::uint8_t> rgb(16 * 16 * 3, 200);
+      cli::ServePreviewCapture cap([&](cli::PreviewFrame frame) {
+        {
+          std::lock_guard<std::mutex> lk(gate_mu);
+          weak_png = frame.png;
+          published_done = true;
+        }
+        if (on_preview) on_preview(std::move(frame));
+        gate_cv.notify_all();
+      });
+      tela_progress_event ev{};
+      ev.stage = TELA_STAGE_STEP_X0;
+      ev.step = 2, ev.steps = 6;
+      ev.decoded_rgb = rgb.data(), ev.decoded_w = 16, ev.decoded_h = 16;
+      cap.on_event(ev);
+      {
+        std::unique_lock<std::mutex> lk(gate_mu);
+        gate_cv.wait(lk, [&] { return published_done; });
+      }
+      cap.finish();
+      {
+        std::unique_lock<std::mutex> lk(gate_mu);
+        gate_cv.wait(lk, [&] { return allow_finish; });
+      }
+    }
+    write_bytes(spec.out, "FAKE_MP4");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+
+  for (const char* bad_prev : {
+           R"({"prompt":"p","preview":"/etc/passwd"})",
+           R"({"prompt":"p","preview":"https://example.com/tae.safetensors"})",
+           R"({"prompt":"p","preview":"tae.safetensors"})",
+           R"({"prompt":"p","preview":"bogus"})",
+           R"({"prompt":"p","preview":123})",
+       }) {
+    const auto r = c.Post("/v1/videos", bad_prev, "application/json");
+    require(r && r->status == 400, std::string("bad preview rejected with 400: ") + bad_prev);
+  }
+
+  require(c.Get("/v1/videos/vid_missing/preview")->status == 404, "missing job /preview returns 404");
+  const auto bad_method = c.Post("/v1/videos/vid_missing/preview", "", "application/json");
+  require(bad_method && bad_method->status == 405 && bad_method->get_header_value("Allow") == "GET",
+          "POST /preview returns 405 Allow: GET");
+
+  const auto r_create = c.Post("/v1/videos", R"({"prompt":"gated-preview","frames":16,"preview":"linear"})",
+                               "application/json");
+  require(r_create && r_create->status == 202, "POST /v1/videos with preview=linear returns 202");
+  const std::string vid_id = nlohmann::json::parse(r_create->body)["id"].get<std::string>();
+
+  {
+    std::unique_lock<std::mutex> lk(gate_mu);
+    require(gate_cv.wait_for(lk, std::chrono::seconds(3), [&] { return in_render; }), "render started");
+  }
+  const auto p_before = c.Get("/v1/videos/" + vid_id + "/preview");
+  require(p_before && p_before->status == 404, "GET /preview before first frame returns 404");
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    allow_publish = true;
+  }
+  gate_cv.notify_all();
+  {
+    std::unique_lock<std::mutex> lk(gate_mu);
+    require(gate_cv.wait_for(lk, std::chrono::seconds(3), [&] { return published_done; }), "preview frame published");
+  }
+
+  const auto st_live = c.Get("/v1/videos/" + vid_id);
+  require(st_live && st_live->status == 200 && nlohmann::json::parse(st_live->body)["preview_available"].get<bool>(),
+          "GET /v1/videos/:id reports preview_available=true");
+
+  const auto p_live = c.Get("/v1/videos/" + vid_id + "/preview");
+  require(p_live && p_live->status == 200, "GET /preview while in_progress returns 200");
+  require(p_live->get_header_value("Content-Type") == "image/png" &&
+              p_live->get_header_value("Cache-Control") == "no-store" &&
+              p_live->get_header_value("X-Tela-Preview-Step") == "2" &&
+              p_live->get_header_value("X-Tela-Preview-Steps") == "6",
+          "GET /preview headers and PNG content-type exact");
+  require(p_live->body.starts_with("\x89PNG\r\n\x1A\n"), "GET /preview returns valid PNG body");
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    allow_finish = true;
+  }
+  gate_cv.notify_all();
+
+  const auto wait_completed = [&](const std::string& id) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto g = c.Get("/v1/videos/" + id);
+      const auto gj = nlohmann::json::parse(g->body);
+      if (gj["status"] == "completed") return gj;
+      std::this_thread::yield();
+    }
+    throw std::runtime_error("timeout waiting for completed: " + id);
+  };
+  const auto done_j = wait_completed(vid_id);
+  require(!done_j["preview_available"].get<bool>(), "completed job clears preview_available");
+  require(weak_png.expired(), "preview PNG bytes released immediately on job completion (0 pinned RAM)");
+  const auto p_after = c.Get("/v1/videos/" + vid_id + "/preview");
+  require(p_after && p_after->status == 404, "GET /preview after completion returns 404");
+
+  const auto r_rmx_inh = c.Post("/v1/videos/" + vid_id + "/remix", R"({"prompt":"remix-inherit"})", "application/json");
+  require(r_rmx_inh && r_rmx_inh->status == 202, "remix inheriting preview accepted");
+  (void)wait_completed(nlohmann::json::parse(r_rmx_inh->body)["id"].get<std::string>());
+
+  const auto r_rmx_off =
+      c.Post("/v1/videos/" + vid_id + "/remix", R"({"prompt":"remix-off","preview":"off"})", "application/json");
+  require(r_rmx_off && r_rmx_off->status == 202, "remix overriding preview=off accepted");
+  (void)wait_completed(nlohmann::json::parse(r_rmx_off->body)["id"].get<std::string>());
+
+  const auto r_rmx_vae =
+      c.Post("/v1/videos/" + vid_id + "/remix", R"({"prompt":"remix-vae","preview":"vae"})", "application/json");
+  require(r_rmx_vae && r_rmx_vae->status == 202, "remix overriding preview=vae accepted");
+  (void)wait_completed(nlohmann::json::parse(r_rmx_vae->body)["id"].get<std::string>());
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    require(seen_previews.size() == 4 && seen_previews[0] == "linear" && seen_previews[1] == "linear" &&
+                seen_previews[2] == "off" && seen_previews[3] == "vae",
+            "remix inherits preview when omitted and overrides cleanly when set");
+  }
+  server.stop();
+}
+
 }
 
 int main() {
@@ -2831,5 +3076,6 @@ int main() {
     test_weighted_multistage_sse_progress();
     test_start_free_and_idle_unload();
     test_serve_multishot_and_cli_parity();
+    test_serve_live_preview_lifecycle_and_backpressure();
   });
 }

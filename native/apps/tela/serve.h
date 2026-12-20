@@ -66,20 +66,37 @@ struct RenderResult {
 
 using ProgressFn = std::function<void(int)>;
 
+struct PreviewFrame {
+  std::shared_ptr<const std::string> png;
+  int step = 0;
+  int steps = 0;
+  int width = 0;
+  int height = 0;
+  std::uint64_t seq = 0;
+};
+
+using PreviewFn = std::function<void(PreviewFrame)>;
+
+class ServePreviewCapture;
+
 struct ProgressRelay {
   const ProgressFn* on_progress = nullptr;
   const tela_engine* engine = nullptr;
   engine::ProgressBand fixed_band{};
   bool use_fixed_band = false;
   int last_pct = 0;
+  ServePreviewCapture* preview_capture = nullptr;
 
   int map_event(const tela_progress_event& ev, const engine::ProgressBand& band) const noexcept;
   void on_event(const tela_progress_event* ev);
   static void callback(void* raw, const tela_progress_event* ev);
 };
 
+std::string validate_http_preview(std::string_view raw);
+
 struct RenderBackend {
   std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;
+  std::function<RenderResult(const RenderSpec&, const ProgressFn&, const PreviewFn&)> render_with_preview;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
   std::function<engine::ResidencyStatus()> residency_status;

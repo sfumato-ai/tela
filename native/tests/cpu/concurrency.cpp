@@ -11,6 +11,7 @@
 #include "tela/engine.h"
 #include "preview.h"
 #include "serve.h"
+#include "serve/preview.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -1211,6 +1212,105 @@ void test_serve_idle_unload_tsan_stress() {
   server.stop();
 }
 
+void test_serve_live_preview_tsan_stress() {
+  TempDir tmp("tela_tsan_preview_srv");
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool render_started = false;
+  bool readers_done = false;
+  std::atomic<int> preview_hits{0};
+
+  cli::RenderBackend backend;
+  backend.gpu_name = "TSan-Preview";
+  backend.default_model = "default_h3.safetensors";
+  backend.work_dir = tmp.dir / "work";
+  backend.render_with_preview = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress,
+                                    const cli::PreviewFn& on_preview) -> cli::RenderResult {
+    cli::ServePreviewCapture cap(on_preview, 128);
+    constexpr int H = 4, W = 4, T = 2;
+    std::vector<float> z(std::size_t(cli::k_latent_rgb_channels) * T * H * W, 0.25f);
+    std::vector<std::uint8_t> rgb(32 * 32 * 3, 140);
+    tela_progress_event start_ev{};
+    start_ev.stage = TELA_STAGE_SAMPLE_START;
+    start_ev.video_t = T, start_ev.video_h = H, start_ev.video_w = W;
+    start_ev.width = 64, start_ev.height = 64;
+    start_ev.latent_channels = cli::k_latent_rgb_channels;
+    cap.on_event(start_ev);
+    {
+      std::lock_guard<std::mutex> lk(gate_mu);
+      render_started = true;
+    }
+    gate_cv.notify_all();
+
+    for (int step = 0; step < 24; ++step) {
+      if (on_progress) on_progress(18 + step * 2);
+      tela_progress_event ev = start_ev;
+      ev.stage = TELA_STAGE_STEP_X0;
+      ev.step = step, ev.steps = 24;
+      if ((step & 1) == 0) {
+        ev.decoded_rgb = rgb.data(), ev.decoded_w = 32, ev.decoded_h = 32;
+      } else {
+        ev.denoised = z.data();
+      }
+      cap.on_event(ev);
+    }
+    {
+      std::unique_lock<std::mutex> lk(gate_mu);
+      gate_cv.wait(lk, [&] { return readers_done; });
+    }
+    cap.finish();
+    const std::string payload = "PREVIEW_TSAN_MP4";
+    std::vector<std::byte> bytes(payload.size());
+    std::memcpy(bytes.data(), payload.data(), payload.size());
+    write_bytes_file(job.out, bytes);
+    return cli::RenderResult{job.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  server.start();
+  const int port = server.port();
+
+  const auto created = http_raw_exchange(
+      "127.0.0.1", port,
+      build_http_req("POST", "/v1/videos", R"({"prompt":"tsan preview","frames":16,"preview":"linear"})"));
+  require(created.status == 202, "tsan preview video accepted");
+  const std::string vid_id = nlohmann::json::parse(created.body)["id"].get<std::string>();
+
+  {
+    std::unique_lock<std::mutex> lk(gate_mu);
+    require(gate_cv.wait_for(lk, std::chrono::seconds(3), [&] { return render_started; }), "tsan preview render started");
+  }
+
+  run_parallel(8, [&](int) {
+    for (int i = 0; i < 8; ++i) {
+      const auto p = http_raw_exchange("127.0.0.1", port, build_http_req("GET", "/v1/videos/" + vid_id + "/preview"));
+      require(p.status == 200 || p.status == 404, "concurrent GET /preview returns 200 or 404");
+      if (p.status == 200) {
+        require(p.body.starts_with("\x89PNG\r\n\x1A\n"), "concurrent GET /preview returns valid PNG");
+        preview_hits.fetch_add(1, std::memory_order_relaxed);
+      }
+      const auto st = http_raw_exchange("127.0.0.1", port, build_http_req("GET", "/v1/videos/" + vid_id));
+      require(st.status == 200, "concurrent GET /v1/videos/:id 200");
+    }
+  });
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    readers_done = true;
+  }
+  gate_cv.notify_all();
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto st = http_raw_exchange("127.0.0.1", port, build_http_req("GET", "/v1/videos/" + vid_id));
+    if (st.status == 200 && nlohmann::json::parse(st.body)["status"] == "completed") break;
+    std::this_thread::yield();
+  }
+  require(http_raw_exchange("127.0.0.1", port, build_http_req("GET", "/v1/videos/" + vid_id + "/preview")).status == 404,
+          "GET /preview returns 404 after completion");
+  server.stop();
+}
+
 }
 
 int main() {
@@ -1224,6 +1324,7 @@ int main() {
     test_preview_hud_worker_stress();
     test_http_serve_tcp_stress();
     test_serve_idle_unload_tsan_stress();
+    test_serve_live_preview_tsan_stress();
     test_concurrent_shared_mapped_file_read_direct();
     test_concurrent_ram_budget_and_mem_info();
     test_concurrent_session_dirs_unique();

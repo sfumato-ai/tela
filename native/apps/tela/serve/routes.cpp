@@ -897,6 +897,7 @@ struct ParsedVideoRequest {
   std::optional<std::string> size_val, width_val, height_val;
   std::string mask_path, mask_suffix;
   std::vector<ShotEntry> shots;
+  bool has_preview = false;
   bool standalone_up = false;
 };
 
@@ -913,6 +914,9 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
       has_prompt = true;
     } else if (norm == "shots") {
       out.shots = load_shots_json(field.content, SpecPolicy::http_upload, out.family, &resolver);
+    } else if (norm == "preview") {
+      spec.preview = validate_http_preview(field.content);
+      out.has_preview = true;
     } else if (norm == "size") out.size_val = field.content;
     else if (norm == "width") out.width_val = field.content;
     else if (norm == "height") out.height_val = field.content;
@@ -978,6 +982,18 @@ void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, 
     out.shots = parse_shots_array(j["shots"], SpecPolicy::http_upload, out.family, &resolver);
     j.erase("shots");
   }
+  if (j.contains("preview") && !j["preview"].is_null()) {
+    const auto& pv = j["preview"];
+    if (pv.is_boolean()) {
+      spec.preview = pv.get<bool>() ? "on" : "off";
+    } else if (pv.is_string()) {
+      spec.preview = validate_http_preview(pv.get<std::string>());
+    } else {
+      throw BadRequest("'preview' must be a boolean or string", "preview");
+    }
+    out.has_preview = true;
+    j.erase("preview");
+  }
   extract_typed_refs_and_inpaint_mask(j, spec, resolver, out.mask_path, out.mask_suffix);
   extract_json_geometry(j, out.size_val, out.width_val, out.height_val);
   parse_spec_json(j, spec, SpecPolicy::http_upload, out.family, &resolver, false);
@@ -1021,6 +1037,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
       rec->spec.frames = remix_src.frames;
       rec->spec.seconds = remix_src.seconds;
     }
+    if (!parsed.has_preview && !remix_src.preview.empty()) rec->spec.preview = remix_src.preview;
   }
   wire_mask(s, rec->spec, parsed.mask_path, rec->temp_inputs, parsed.family, parsed.mask_suffix, false);
 
@@ -1126,6 +1143,7 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
       p == "/v1/refmods" || single_segment_suffix(p, "/v1/models/") ||
       single_segment_between(p, "/v1/images/", "/content") ||
       single_segment_between(p, "/v1/videos/", "/content") ||
+      single_segment_between(p, "/v1/videos/", "/preview") ||
       single_segment_between(p, "/v1/videos/", "/events"))
     return "GET";
   if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" ||
@@ -1206,6 +1224,31 @@ void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req, 
       case serve_detail::ArtifactLookup::Status::not_ready:
         res.set_header("x-should-retry", "false");
         send_json(res, 409, openai_error(409, "video job is not completed yet", "id"));
+        break;
+    }
+    return;
+  }
+  if (const auto id_sv = single_segment_between(p, "/v1/videos/", "/preview")) {
+    const std::string id(*id_sv);
+    const auto lookup = s.get_video_preview(id);
+    switch (lookup.status) {
+      case serve_detail::PreviewLookup::Status::ok:
+        res.status = 200;
+        res.set_header("Cache-Control", "no-store");
+        res.set_header("X-Tela-Preview-Step", std::to_string(lookup.frame.step));
+        res.set_header("X-Tela-Preview-Steps", std::to_string(lookup.frame.steps));
+        res.set_header("X-Tela-Preview-Seq", std::to_string(lookup.frame.seq));
+        res.set_content(*lookup.frame.png, "image/png");
+        break;
+      case serve_detail::PreviewLookup::Status::not_found:
+        send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
+        break;
+      case serve_detail::PreviewLookup::Status::finished:
+        send_json(res, 404, openai_error(404, "preview is only available while a video job is in_progress", "id",
+                                         "preview_unavailable"));
+        break;
+      case serve_detail::PreviewLookup::Status::not_ready:
+        send_json(res, 404, openai_error(404, "no preview frame available yet", "id", "preview_not_ready"));
         break;
     }
     return;

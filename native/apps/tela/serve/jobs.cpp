@@ -25,6 +25,7 @@ using serve_detail::ArtifactLookup;
 using serve_detail::Clock;
 using serve_detail::DeleteResult;
 using serve_detail::ImageArtifact;
+using serve_detail::PreviewLookup;
 using serve_detail::RemixSource;
 using serve_detail::ServerCore;
 using serve_detail::VideoJobStatus;
@@ -70,6 +71,8 @@ nlohmann::json format_video_job(const VideoRecord& rec, bool force_cancelled = f
       {"error", err_json},
   };
   if (!rec.shots.empty()) j["shots_count"] = rec.shots.size();
+  j["preview_available"] = (rec.preview.png != nullptr);
+  if (rec.preview.png) j["preview_seq"] = rec.preview.seq;
   if (rec.result) {
     j["width"] = rec.result->width, j["height"] = rec.result->height;
     j["tela"] = {{"wall_ms", rec.result->wall_ms}, {"dit_ms", rec.result->dit_ms}, {"encode_ms", rec.result->encode_ms},
@@ -220,6 +223,19 @@ ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& i
   return {ArtifactLookup::Status::ok, it->second->artifact};
 }
 
+PreviewLookup serve_detail::ServerCore::get_video_preview(const std::string& id) {
+  std::lock_guard<std::mutex> lk(jobs_mu);
+  reap_expired_locked(*this);
+  const auto it = jobs.find(id);
+  if (it == jobs.end()) return {PreviewLookup::Status::not_found, {}};
+  const VideoRecord& rec = *it->second;
+  if (rec.status == VideoJobStatus::completed || rec.status == VideoJobStatus::failed)
+    return {PreviewLookup::Status::finished, {}};
+  if (rec.status != VideoJobStatus::in_progress || !rec.preview.png)
+    return {PreviewLookup::Status::not_ready, {}};
+  return {PreviewLookup::Status::ok, rec.preview};
+}
+
 RemixSource serve_detail::ServerCore::get_video_remix_source(const std::string& id) {
   std::lock_guard<std::mutex> lk(jobs_mu);
   reap_expired_locked(*this);
@@ -228,7 +244,7 @@ RemixSource serve_detail::ServerCore::get_video_remix_source(const std::string& 
   const VideoRecord& rec = *it->second;
   if (rec.status == VideoJobStatus::failed) return {ArtifactLookup::Status::failed};
   if (rec.status != VideoJobStatus::completed || !rec.artifact) return {ArtifactLookup::Status::not_ready};
-  return {ArtifactLookup::Status::ok, rec.artifact, rec.spec.model, rec.spec.size,
+  return {ArtifactLookup::Status::ok, rec.artifact, rec.spec.model, rec.spec.size, rec.spec.preview,
           rec.spec.width, rec.spec.height, rec.spec.frames, rec.spec.seconds};
 }
 
@@ -248,6 +264,7 @@ DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
       it->second->cancelled = true;
       ++it->second->version;
     }
+    it->second->preview = {};
     jobs.erase(it);
     queue.erase(std::remove(queue.begin(), queue.end(), id), queue.end());
     job_order.erase(std::remove(job_order.begin(), job_order.end(), id), job_order.end());
@@ -407,11 +424,22 @@ void serve_detail::ServerCore::run_video_worker() {
       { std::lock_guard<std::mutex> lk(jobs_mu); if (rec->status == VideoJobStatus::in_progress) { rec->progress = std::clamp(pct, 1, 99); ++rec->version; } }
       events_cv.notify_all();
     };
+    const PreviewFn on_preview = [this, rec](PreviewFrame frame) {
+      if (!frame.png || frame.png->empty()) return;
+      {
+        std::lock_guard<std::mutex> lk(jobs_mu);
+        if (rec->status != VideoJobStatus::in_progress || rec->cancelled) return;
+        rec->preview = std::move(frame);
+        ++rec->version;
+      }
+      events_cv.notify_all();
+    };
     auto finish = [&](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art, std::optional<std::string> err) {
       bool remove_output = false;
       {
         std::lock_guard<std::mutex> lk(jobs_mu);
         const std::int64_t now = unix_now();
+        rec->preview = {};
         if (err || rec->cancelled) {
           rec->status = VideoJobStatus::failed;
           rec->error = err ? std::move(*err) : std::string("cancelled");
@@ -439,7 +467,11 @@ void serve_detail::ServerCore::run_video_worker() {
       }
     };
     try {
-      if (!backend.render) throw std::runtime_error("render backend not configured");
+      if (!backend.render && !backend.render_with_preview) throw std::runtime_error("render backend not configured");
+      auto run_one = [&](const RenderSpec& spec, const ProgressFn& prog_cb) -> RenderResult {
+        if (backend.render_with_preview) return backend.render_with_preview(spec, prog_cb, on_preview);
+        return backend.render(spec, prog_cb);
+      };
       RenderResult res;
       if (!rec->shots.empty()) {
         const auto shots_t0 = Clock::now();
@@ -458,7 +490,7 @@ void serve_detail::ServerCore::run_video_worker() {
                 std::lock_guard<std::mutex> lk(jobs_mu);
                 if (worker_stop || rec->cancelled) throw std::runtime_error("cancelled");
               }
-              const RenderResult sr = backend.render(ctx.spec, ctx.on_progress);
+              const RenderResult sr = run_one(ctx.spec, ctx.on_progress);
               std::error_code lf_ec;
               const bool wrote_last = !ctx.last_frame_png.empty() && fs::exists(ctx.last_frame_png, lf_ec) && !lf_ec;
               return ShotRenderOutput{sr.frames, sr.width, sr.height, sr.encode_ms, sr.pack_ms, sr.restore_ms,
@@ -470,7 +502,7 @@ void serve_detail::ServerCore::run_video_worker() {
                            st.pack_ms, st.restore_ms, st.sample_ms, st.decode_ms, st.io_ms, st.cache_hit, st.frames,
                            st.width, st.height, st.audio_samples, st.audio_rate};
       } else {
-        res = backend.render(rec->spec, on_progress);
+        res = run_one(rec->spec, on_progress);
       }
       renders.fetch_add(1, std::memory_order_relaxed);
       std::error_code sz_ec;

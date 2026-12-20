@@ -6,6 +6,7 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "serve/auth.h"
+#include "serve/preview.h"
 
 #include <cuda_runtime.h>
 
@@ -85,7 +86,9 @@ int ProgressRelay::map_event(const tela_progress_event& ev, const engine::Progre
 }
 
 void ProgressRelay::on_event(const tela_progress_event* ev) {
-  if (!ev || !on_progress || !*on_progress) return;
+  if (!ev) return;
+  if (preview_capture) preview_capture->on_event(*ev);
+  if (!on_progress || !*on_progress) return;
   engine::ProgressBand band{};
   if (use_fixed_band) {
     band = fixed_band;
@@ -101,6 +104,22 @@ void ProgressRelay::on_event(const tela_progress_event* ev) {
 
 void ProgressRelay::callback(void* raw, const tela_progress_event* ev) {
   if (auto* ctx = static_cast<ProgressRelay*>(raw)) ctx->on_event(ev);
+}
+
+std::string validate_http_preview(std::string_view raw) {
+  const std::string_view trimmed = parse::trim(raw);
+  if (trimmed.empty()) throw BadRequest("'preview' must not be empty", "preview");
+  engine::PreviewSpec spec;
+  try {
+    spec = engine::parse_preview_spec("preview", trimmed);
+  } catch (const std::exception& e) {
+    throw BadRequest(e.what(), "preview");
+  }
+  if (spec.vae.mode == engine::PreviewVaeMode::explicit_path) {
+    throw BadRequest("preview must be off, linear, vae, auto, or on (file paths and URLs are not allowed over HTTP)",
+                     "preview");
+  }
+  return std::string(trimmed);
 }
 
 namespace {
@@ -149,7 +168,8 @@ struct ServerState {
   std::mutex render_mu;
 };
 
-RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress) {
+RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress,
+                            const PreviewFn& on_preview = {}) {
   const fetch::ScopedOffline no_remote_fetch;
   const auto t0 = Clock::now();
   if (output_needs_ffmpeg(parse::path_from_utf8(job.out)))
@@ -175,7 +195,12 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
       target_family = p->spec.family ? std::string(p->spec.family) : std::string(p->family->name);
   }
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
+  if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
+  const std::string eff_preview_val = find_option_value(eff, "preview");
+  const bool preview_enabled =
+      on_preview && !eff_preview_val.empty() &&
+      engine::parse_preview_spec("preview", eff_preview_val).hud != engine::PreviewMode::off;
   engine::VideoEncodeOptions encode = st.video_encode;
   if (job.video_flags.has_crf) encode.crf = job.video_encode.crf;
   if (!job.video_encode.pix_fmt.empty()) encode.pix_fmt = job.video_encode.pix_fmt;
@@ -211,9 +236,18 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
                                             job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
                                             job.prompt_neg, job.cfg);
-    ProgressRelay rctx{on_progress ? &on_progress : nullptr, st.engine, {}, false, 0};
-    if (on_progress) tela_set_progress(st.engine, &ProgressRelay::callback, &rctx);
-    struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
+    std::unique_ptr<ServePreviewCapture> preview_capture;
+    if (preview_enabled) preview_capture = std::make_unique<ServePreviewCapture>(on_preview);
+    ProgressRelay rctx{on_progress ? &on_progress : nullptr, st.engine, {}, false, 0, preview_capture.get()};
+    if (on_progress || preview_capture) tela_set_progress(st.engine, &ProgressRelay::callback, &rctx);
+    struct Detach {
+      tela_engine* eng;
+      ServePreviewCapture* cap;
+      ~Detach() {
+        tela_set_progress(eng, nullptr, nullptr);
+        if (cap) cap->finish();
+      }
+    } detach{st.engine, preview_capture.get()};
 
     tela_outputs out{};
     if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
@@ -367,7 +401,7 @@ int serve(const ServeConfig& cfg) {
   const ScopeGuard close_engine{close_engine_now};
   st.device = cfg.device, st.video_encode = cfg.video_encode;
   partition_startup_options(cfg.engine_options, st.policy);
-  st.policy.global_options.emplace_back("preview=off");
+  if (!has_option_key(st.policy.global_options, "preview")) st.policy.global_options.emplace_back("preview=off");
   const std::string explicit_models = find_option_value(st.policy.global_options, "models");
   st.model_roots = parse::model_search_roots(explicit_models);
 
@@ -451,6 +485,9 @@ int serve(const ServeConfig& cfg) {
   };
   backend.cancel = [&] { if (tela_engine* eng = st.live_engine.load(std::memory_order_acquire)) tela_cancel(eng); };
   backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };
+  backend.render_with_preview = [&](const RenderSpec& job, const ProgressFn& on_progress, const PreviewFn& on_preview) {
+    return execute_render(st, job, on_progress, on_preview);
+  };
 
   HttpServer server(std::move(backend), cfg.host, cfg.port);
   server.start();
@@ -476,7 +513,7 @@ int serve(const ServeConfig& cfg) {
       try {
         std::vector<std::string> open_options{"preload-codecs=on"};
         open_options.insert(open_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
-        open_options.emplace_back("preview=off");
+        if (!has_option_key(cfg.engine_options, "preview")) open_options.emplace_back("preview=off");
         std::vector<const char*> ptrs;
         for (const std::string& o : open_options) ptrs.push_back(o.c_str());
         tela_engine* eng = tela_open(ptrs.data(), int(ptrs.size()));
