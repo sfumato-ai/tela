@@ -98,6 +98,7 @@ struct SwiGLUBranch {
   const __nv_bfloat16* up = nullptr;
   int rank = 0;
 };
+inline constexpr int k_max_swiglu_branches = 4;
 
 std::size_t weight_bytes(Format format, int rows, int cols);
 Weight slice_rows(const Weight& w, Format format, int row_begin, int count);

@@ -369,7 +369,6 @@ void test_swiglu_quant_branches(Rng& rng, bool fast) {
     linear::multiply(linear::Format::int8, linear::Path::base, cx, fc1_w, fc1_unfused.ptr, 0);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    // Exact FP64 oracle for branch addition + SwiGLU on top of base fc1 output.
     auto fc1_h = fc1_unfused.download();
     std::vector<__nv_bfloat16> act_ref(sz(tc.m, tc.h));
     for (int row = 0; row < tc.m; ++row) {

@@ -16,12 +16,13 @@ struct QkvGroup {
 
   static void measure(nn::Ctx& c, const nn::Linear& qkv, const nn::CodedTensor& x, int width,
                       bool has_shared_mid = false) {
+    static const __nv_bfloat16 k_measure_mid{};
     std::array<std::vector<lora::Factors>, 3> branches;
     for (int begin = 0; begin < qkv.out_features() / 3; begin += width) {
       auto scope = c.scope();
       QkvGroup group{};
       group.slice(qkv, begin, width, branches);
-      group.forward(c, x, has_shared_mid ? reinterpret_cast<const __nv_bfloat16*>(16) : nullptr, 0);
+      group.forward(c, x, has_shared_mid ? &k_measure_mid : nullptr, 0);
       if (!qkv.has_branch() || !group.shared.empty()) break;
     }
   }

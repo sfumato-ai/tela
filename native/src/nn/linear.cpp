@@ -362,6 +362,9 @@ CodedTensor Linear::quantize_norm_into(Ctx& c, const AdaNorm& norm, Tensor<__nv_
                                        Workspace ws, int tap_slot) const {
   if (r0 < 0 || n < 0 || r0 > h.rows || n > h.rows - r0 || h.cols != in_features())
     throw std::invalid_argument("Linear::quantize_norm: shape or range mismatch");
+  const std::size_t need_ws = detail::coded_bytes_for(format, path, linear::Input::plain, n, in_features(), w);
+  if (n > 0 && !c.is_measuring() && (ws.bytes < need_ws || (need_ws > 0 && ws.data == nullptr)))
+    throw std::invalid_argument("Linear::quantize_norm_into: workspace too small or null");
   const bool fuse_qnorm = norm.can_fuse_quant() && linear::is_quantized(format) &&
                           (!has_branch() || detail::can_emit_qnorm(format, path, w)) && !c.tap.active();
   const bool need_norm_tmp = !fuse_qnorm || has_branch() || detail::needs_qnorm_tmp(format, path, w);
@@ -378,6 +381,12 @@ CodedTensor Linear::quantize_norm_into(Ctx& c, const AdaNorm& norm, Tensor<__nv_
 CodedTensor Linear::quantize_norm(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0, int n,
                                   int tap_slot) const {
   auto ws = c.alloc_ws(detail::coded_bytes_for(format, path, linear::Input::plain, n, in_features(), w));
+  if (!has_branch() && linear::is_quantized(format)) {
+    auto ns = c.scope();
+    CodedTensor out = quantize_norm_into(c, norm, h, r0, n, ws, tap_slot);
+    out.plain = {};
+    return out;
+  }
   return quantize_norm_into(c, norm, h, r0, n, ws, tap_slot);
 }
 

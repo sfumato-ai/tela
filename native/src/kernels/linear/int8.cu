@@ -1522,8 +1522,6 @@ struct DualSwiGLUQuant {
   static_assert(sizeof(SharedStorage) >= 49152);
 };
 
-constexpr int k_max_swiglu_branches = 4;
-
 struct SwiGLUQuantArgs {
   int m, h, k;
   const std::int8_t* a;
@@ -1936,7 +1934,7 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
   for (const void* p : {static_cast<const void*>(x), static_cast<const void*>(norm.weight), static_cast<const void*>(norm.shift),
                         static_cast<const void*>(norm.scale)})
     if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0) throw std::invalid_argument("int8 quantize_norm: rows and tables must be 16-byte aligned");
-  if (norm_out && reinterpret_cast<std::uintptr_t>(norm_out) % 16 != 0)
+  if (norm_out && !kernels::is_aligned16(norm_out))
     throw std::invalid_argument("int8 quantize_norm: norm_out must be 16-byte aligned");
   if (norm.residual) {
     for (const void* p : {static_cast<const void*>(norm.residual->y), static_cast<const void*>(norm.residual->gate)})
@@ -2099,6 +2097,8 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   const CodedBuf out = coded_at(fc2_codes_mem, m, h);
   if (m == 0) return out.view();
+  if (!x.codes || !x.scale || !w.codes || !w.scale || !fc2_codes_mem || !scratch_f32)
+    throw std::invalid_argument("int8 multiply_swiglu_quantize: null pointer");
   auto* scratch_bytes = static_cast<std::uint8_t*>(scratch_f32);
   const std::size_t peak_bytes = round_up(std::size_t(m) * sizeof(unsigned), std::size_t(256));
   const std::size_t gpeak_bytes = round_up(std::size_t(m) * std::size_t(h / 256) * sizeof(float), std::size_t(256));

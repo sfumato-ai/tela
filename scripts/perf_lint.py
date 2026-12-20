@@ -37,7 +37,6 @@ MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {}
 PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST: dict[str, int] = {
     "native/src/kernels/attn/fp4_dense_120a.cu": 2,
     "native/src/kernels/linear/nvfp4_quant_120a.cu": 8,
-    "native/src/lora/branch.cu": 2,
 }
 MODEL_NON_EXEC_FILE_RE = re.compile(
     r"^(?:.*_)?(?:weights|options|config|prompt_format|tokens|window|lora_policy)\.cpp$"

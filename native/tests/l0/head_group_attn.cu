@@ -239,7 +239,8 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
                                            static_cast<__nv_bfloat16*>(mid_ws.data), stream);
                 xq_full.plain = {};
               }
-              mid_ptr = c.is_measuring() ? reinterpret_cast<const __nv_bfloat16*>(16)
+              static const __nv_bfloat16 k_measure_mid{};
+              mid_ptr = c.is_measuring() ? &k_measure_mid
                                          : static_cast<const __nv_bfloat16*>(mid_ws.data);
             } else {
               xq_full = full.quantize_norm(c, norm1, h_t, 0, k_rows);
