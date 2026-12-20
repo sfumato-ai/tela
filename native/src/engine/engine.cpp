@@ -71,29 +71,6 @@ void select_device(int device) {
   verify_device_select(cudaSetDevice(device), device, "cudaSetDevice", __FILE__, __LINE__);
 }
 
-struct RamBudgetGuard {
-  bool active = false;
-  bool had_explicit = false;
-  std::size_t prev_bytes = 0;
-
-  explicit RamBudgetGuard(const Options& opts, const Options* before = nullptr, bool is_fresh = false) noexcept {
-    if (!opts.has_explicit_ram_budget && !opts.has_reset && !is_fresh) return;
-    active = true;
-    had_explicit = before && before->has_explicit_ram_budget;
-    prev_bytes = before ? before->ram_budget_bytes : 0;
-    if (opts.has_explicit_ram_budget) os::set_host_ram_budget_bytes(opts.ram_budget_bytes);
-    else os::clear_host_ram_budget_bytes();
-  }
-  void commit() noexcept { active = false; }
-  ~RamBudgetGuard() noexcept {
-    if (!active) return;
-    if (had_explicit) os::set_host_ram_budget_bytes(prev_bytes);
-    else os::clear_host_ram_budget_bytes();
-  }
-  RamBudgetGuard(const RamBudgetGuard&) = delete;
-  RamBudgetGuard& operator=(const RamBudgetGuard&) = delete;
-};
-
 void recreate_stream_on_device(tela_engine& e, int to_device) {
   if (e.stream) {
     (void)cudaSetDevice(e.options.device);
@@ -484,7 +461,9 @@ void set(tela_engine& e, const char* const* options, int count) {
   if (!next.preset.empty() &&
       (!e.is_ready || next.preset != e.options.preset || next.is_auto_preset != e.options.is_auto_preset))
     log("model", "preset=" + parse::utf8_from_path(next.preset) + (next.is_auto_preset ? " (auto)" : ""));
-  RamBudgetGuard ram_guard(next, &e.options, !e.is_ready);
+  os::ScopedRamBudget ram_guard(
+      next.has_explicit_ram_budget ? std::optional<std::size_t>(next.ram_budget_bytes) : std::nullopt,
+      next.has_explicit_ram_budget || next.has_reset || !e.is_ready);
   bool ckpt_passed = false;
   for (int i = 0; i < count; ++i) {
     const std::string k = parse::split_pair(options[i], true).key;
@@ -869,7 +848,8 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   Options opts = parse_c_options(options, count, {}, false);
   if (!opts.preset.empty())
     log("model", "preset=" + parse::utf8_from_path(opts.preset) + (opts.is_auto_preset ? " (auto)" : ""));
-  RamBudgetGuard ram_guard(opts, nullptr, true);
+  os::ScopedRamBudget ram_guard(
+      opts.has_explicit_ram_budget ? std::optional<std::size_t>(opts.ram_budget_bytes) : std::nullopt, true);
   opts.checkpoint = resolve_quantize_input(opts);
   check_file(opts.checkpoint, "checkpoint");
 

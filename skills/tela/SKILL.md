@@ -32,9 +32,10 @@ Always read **both** your model's prompting guide (`models/<model>.md`) and its 
 
 ## Quick CLI overview
 
-Six subcommands:
+Seven subcommands:
 
 - `tela render [flags]` — generate a still, video, batch (`--guides list.txt`), or storyboard (`--shots @board.json`).
+- `tela decode <seg1.safetensors> [<seg2.safetensors>[:overlap=<N|auto>] ...] -o <out.mp4|out.png|out.safetensors>` — stitch and single-pass VAE-decode `tela_av_latent_v1` latents (or stitch CPU-only into `.safetensors`).
 - `tela refmod --ref <path>[:size] ... -o <name|path>` — pre-encode references into reusable `.safetensors` latents.
 - `tela serve [--listen 127.0.0.1:8765 | --port N] [--api-key <key> | --api-key-file <path>] [--start-free] [--idle-unload-seconds N] [render-defaults]` — persistent HTTP/JSON server keeping weights and caches warm (when auth is enabled via flag or `TELA_API_KEY`, pass `-H "Authorization: Bearer <key>"` or `-H "x-api-key: <key>"` on `/v1/*` and `/free` requests).
 - `tela doctor [--json] [--device N] [--models dir]` — verify GPU arch, VRAM, host RAM, model roots, cache, and `ffmpeg`/`ffprobe`.
@@ -57,7 +58,7 @@ Universal `tela render` flags:
 | `--size <WxH\|Xmp>` / `--frames <N>` | Output resolution (multiples of 32 on H3, multiples of 16 on Ideogram 4.6) and frame count (`1` for stills) |
 | `--audio <forced\|generate\|none\|path>[:<start>-<end>]` | Reuse guide audio (`forced`), synthesize audio (`generate`), mute (`none`), or attach an audio file; append `:<start>-<end>` with `s`/`ms` units for partial dialogue locks (`MiniMaxH3DialogueAudioLock` parity) keeping `[start, end)` sample-exact while regenerating ambience/SFX around it (e.g. `--audio voice.wav:0.4s-2.8s`, `--audio voice.wav:400ms-2800ms`, or `--audio forced:0.4s-2.8s` with a guide/`--canvas` video) |
 | `--dub <video\|off>` | Lossless `-c:v copy` video-to-audio dubbing (skips Video VAE decode, defaults to `--audio generate`; see [`tasks/minimax-h3/v2v-edit.md`](tasks/minimax-h3/v2v-edit.md)) |
-| `--extend <clip>[:<frames>][:at=<idx>][:no-audio][:soft]` | Seamless multi-frame video+audio clip continuation (defaults to locked mask-bridge at frame `0` with audio; see [`tasks/minimax-h3/long-video.md`](tasks/minimax-h3/long-video.md)) |
+| `--extend <clip>[:<frames>][:at=<idx>][:head\|:tail][:no-audio][:soft]` | Seamless multi-frame video+audio clip continuation from a video or lossless `tela_av_latent_v1` `.safetensors` (`.safetensors` defaults to `:tail` when `:at >= 0`, skipping VAE encode; pair with `--decode=off` and `tela decode` for continuous single-pass decoding; see [`tasks/minimax-h3/long-video.md`](tasks/minimax-h3/long-video.md)) |
 | `--prefix-noise-aug <0..0.5>` | Asymmetric flow-matching noise augmentation on pinned video prefix frames (`--extend`, `--window-blend pin`/`warmup`, e.g. `0.05`–`0.10`) with matching video AdaLN timesteps; rejected with `--dub`/`--canvas`/`--mask`/`--facefix` |
 | `--sampler <name>` / `--steps <N>` / `--knots <csv>` / `--shift <V/A>` | Flow-matching solver, step count or explicit sigma ladder (mutually exclusive), and shift |
 | `--quant <part>=<type>` | Repeatable precision override (default full-fidelity INT8: `--quant dit=int8 --quant text=int8`; optional low-VRAM 4-bit: `dit=w4a8\|nvfp4\|nvfp4a8`, `text=w4a8\|nvfp4a8`, `attn=fp8\|int8\|fp4`, `vae-video-dec=int8`) |

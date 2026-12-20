@@ -232,7 +232,9 @@ std::filesystem::path resolve_preview_vae(const engine::PreviewVaeSpec& spec, st
                                           bool allow_download, bool emit_log = true);
 void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae,
                        bool emit_log = true, bool allow_preview_download = false);
-engine::CodecPaths make_codec_paths(const Options& opts, bool refmod_only = false);
+enum class CodecPathScope : std::uint8_t { full, refmod, decode };
+
+engine::CodecPaths make_codec_paths(const Options& opts, CodecPathScope scope = CodecPathScope::full);
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options);
 

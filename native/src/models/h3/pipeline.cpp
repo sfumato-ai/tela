@@ -1523,6 +1523,7 @@ const engine::Family& family() {
       },
       .create = []() -> std::unique_ptr<engine::Pipeline> { return std::make_unique<H3Pipeline>(); },
       .quantize = &quantize_model,
+      .decode_latents = &decode_latents,
   };
   return k_h3_family;
 }

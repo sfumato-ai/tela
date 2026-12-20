@@ -27,7 +27,7 @@ int main(int argc, char** argv) {
       break;
     }
     if (cmd_i >= args.size())
-      tela::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, `quantize`, or `pull`");
+      tela::cli::usage("the command is `render`, `decode`, `refmod`, `serve`, `doctor`, `quantize`, or `pull`");
     const std::string& cmd = args[cmd_i];
     if (cmd == "--version" || cmd == "-V" || cmd == "version") {
       std::printf("sfumato tela %s (abi v%u)\n", TELA_VERSION, tela_abi_version());
@@ -39,12 +39,13 @@ int main(int argc, char** argv) {
     }
     const std::vector<std::string> rest(args.begin() + static_cast<std::ptrdiff_t>(cmd_i + 1), args.end());
     if (cmd == "render") return tela::cli::render::run(rest);
+    if (cmd == "decode") return tela::cli::decode::run(rest);
     if (cmd == "refmod") return tela::cli::refmod::run(rest);
     if (cmd == "serve") return tela::cli::http::run(rest);
     if (cmd == "doctor") return tela::cli::doctor::run(rest);
     if (cmd == "quantize") return tela::cli::quantize::run(rest);
     if (cmd == "pull") return tela::cli::pull::run(rest);
-    tela::cli::usage("the command is `render`, `refmod`, `serve`, `doctor`, `quantize`, or `pull`");
+    tela::cli::usage("the command is `render`, `decode`, `refmod`, `serve`, `doctor`, `quantize`, or `pull`");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "tela: %s\n", error.what());
     return 1;

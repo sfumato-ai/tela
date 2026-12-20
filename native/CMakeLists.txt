@@ -466,6 +466,7 @@ foreach(_cg_cand "${TELA_CODEC_GAZER_ROOT}" "$ENV{TELA_CODEC_GAZER_ROOT}" "$ENV{
 endforeach()
 
 add_library(tela_h3_pipeline STATIC
+  src/models/h3/av_latent.cpp
   src/models/h3/options.cpp
   src/models/h3/geometry.cpp
   src/models/h3/pack.cpp
@@ -473,6 +474,7 @@ add_library(tela_h3_pipeline STATIC
   src/models/h3/cache.cpp
   src/models/h3/codecs.cpp
   src/models/h3/codecopsd.cpp
+  src/models/h3/decode_latents.cpp
   src/models/h3/prompt_format.cpp
   src/models/h3/refmod_build.cpp
   src/models/h3/pipeline.cpp
@@ -564,6 +566,7 @@ if(UNIX AND NOT APPLE)
 endif()
 
 add_library(tela_cli_support STATIC
+  apps/tela/decode.cpp
   apps/tela/render_spec.cpp
   apps/tela/shots.cpp
   apps/tela/pull.cpp
@@ -712,6 +715,8 @@ if(TELA_TESTS)
   add_dependencies(test_engine_failfast_guards tela-cli)
   tela_add_test(cpu engine_geometry tests/cpu/engine_geometry.cpp tela_engine)
   tela_add_test(cpu engine_inpaint tests/cpu/engine_inpaint.cpp tela_engine)
+  tela_add_test(cpu h3_av_latent tests/cpu/h3_av_latent.cpp tela_cli_support)
+  add_dependencies(test_h3_av_latent tela-cli)
   tela_add_test(cpu engine_interactions tests/cpu/engine_interactions.cpp tela_cli_support)
   tela_add_test(cpu engine_media tests/cpu/engine_media.cpp tela_engine_util)
   tela_add_test(cpu host_ram_guard tests/cpu/host_ram_guard.cpp tela_engine_util)

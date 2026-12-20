@@ -473,10 +473,10 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     } else {
       const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
       if (tokens.empty() || tokens[0].empty())
-        fail(key, value, "wanted <path>[:<frames>][:at=<idx>][:no-audio][:soft]");
+        fail(key, value, "wanted <path>[:<frames>][:at=<idx>][:head|:tail][:no-audio][:soft]");
       engine::GuideClipSpec spec;
       spec.path = parse::path_from_utf8(tokens[0]);
-      bool seen_audio = false, seen_soft = false, seen_frames = false, seen_at = false;
+      bool seen_audio = false, seen_soft = false, seen_frames = false, seen_at = false, seen_anchor = false;
       for (std::size_t ti = 1; ti < tokens.size(); ++ti) {
         const std::string_view tok = tokens[ti];
         if (tok.empty()) fail(key, value, "empty modifier after ':'");
@@ -493,6 +493,14 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
           if (seen_soft) fail(key, value, "duplicate :soft modifier");
           seen_soft = true;
           spec.mode = engine::AnchorMode::cond;
+        } else if (low_tok == "head") {
+          if (seen_anchor) fail(key, value, "duplicate :head/:tail modifier");
+          seen_anchor = true;
+          spec.anchor = engine::ClipAnchor::head;
+        } else if (low_tok == "tail") {
+          if (seen_anchor) fail(key, value, "duplicate :head/:tail modifier");
+          seen_anchor = true;
+          spec.anchor = engine::ClipAnchor::tail;
         } else if (low_tok.starts_with("at=")) {
           if (seen_at) fail(key, value, "duplicate :at=<idx> modifier");
           seen_at = true;
@@ -503,7 +511,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
           const auto [stop, ec] = std::from_chars(tok.data(), end, f);
           if (ec != std::errc{} || stop != end)
             fail(key, value,
-                 "unknown modifier '" + std::string(tok) + "' (expected :<frames>, :at=<idx>, :no-audio, or :soft)");
+                 "unknown modifier '" + std::string(tok) +
+                     "' (expected :<frames>, :at=<idx>, :head, :tail, :no-audio, or :soft)");
           if (seen_frames) fail(key, value, "duplicate frames modifier");
           if (f <= 0) fail(key, value, "frames must be positive");
           spec.max_frames = f;
@@ -676,12 +685,12 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"ref-mask", K::media_input, H::upload_only},
       {"first-frame", K::media_input, H::upload_only, R::first_frame},
       {"last-frame", K::media_input, H::upload_only, R::last_frame},
-      {"extend", K::media_input, H::upload_only, R::none, nullptr, true},
+      {"extend", K::media_input, H::upload_only, R::none, nullptr, true, false, false, true},
       {"ref-vlm-drop", K::flag, H::allow},
       {"remake", K::flag, H::allow},
       {"pins", K::text, H::allow},
       {"keyframe-until", K::number, H::allow},
-      {"canvas", K::media_input, H::upload_only, R::edit_canvas},
+      {"canvas", K::media_input, H::upload_only, R::edit_canvas, nullptr, false, false, false, true},
       {"mask", K::media_input, H::upload_only, R::edit_mask},
       {"denoise", K::number, H::allow},
       {"diff-diffusion", K::text, H::allow},
@@ -989,15 +998,17 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
   opts.preview_vae.path = resolve_preview_vae(opts.preview_vae, roots, can_dl_preview, emit_log);
 }
 
-engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
+engine::CodecPaths make_codec_paths(const Options& o, CodecPathScope scope) {
+  const bool need_text = (scope == CodecPathScope::full);
+  const bool need_image_vae = (scope != CodecPathScope::refmod);
   return {
-      .text_encoder = refmod_only ? std::filesystem::path{} : o.text_encoder,
-      .plato_key = refmod_only ? std::filesystem::path{} : o.plato_key,
+      .text_encoder = need_text ? o.text_encoder : std::filesystem::path{},
+      .plato_key = need_text ? o.plato_key : std::filesystem::path{},
       .video_vae = o.video_vae,
       .video_vae_decode = o.video_vae_decode,
-      .image_vae = refmod_only ? std::filesystem::path{} : o.image_vae,
+      .image_vae = need_image_vae ? o.image_vae : std::filesystem::path{},
       .audio_vae = o.audio_vae,
-      .tokenizer = refmod_only ? std::filesystem::path{} : o.tokenizer,
+      .tokenizer = need_text ? o.tokenizer : std::filesystem::path{},
       .models = o.models,
       .has_explicit_models = o.has_explicit_models,
       .is_vae_encode_int8 = o.is_vae_encode_int8,
@@ -1007,7 +1018,7 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
       .is_preload_codecs = o.is_preload_codecs,
       .device = o.device,
       .spill_dir = o.spill_dir,
-      .prompt_dir = refmod_only ? std::filesystem::path{} : (parse::default_cache_dir() / "prompts"),
+      .prompt_dir = need_text ? (parse::default_cache_dir() / "prompts") : std::filesystem::path{},
       .is_oneshot = o.is_oneshot,
   };
 }

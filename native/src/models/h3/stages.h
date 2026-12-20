@@ -72,6 +72,7 @@ struct Sound {
   AudioTrack target;
 };
 enum class AnchorMode : std::uint8_t { cond, mask };
+enum class ClipAnchor : std::uint8_t { auto_, head, tail };
 
 struct GuideClipSpec {
   std::filesystem::path path;
@@ -79,6 +80,7 @@ struct GuideClipSpec {
   int frame_index = 0;
   bool include_audio = true;
   AnchorMode mode = AnchorMode::mask;
+  ClipAnchor anchor = ClipAnchor::auto_;
   bool operator==(const GuideClipSpec&) const = default;
 };
 
@@ -301,6 +303,8 @@ int latent_frames(int frames);
 
 int round_up_frames(int frames);
 
+int audio_ticks_for_frames(int frames);
+
 inline inpaint::MaskGrid h3_mask_grid(int frames, std::vector<int>& starts) {
   starts = (frames == 1) ? std::vector<int>{0} : frame_groups(frames);
   return {model::latent_channels, 16, 32, 1, starts};
@@ -411,6 +415,9 @@ class Codecs {
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
                                    AudioWindow audio_window = {}, bool lock_video = false) const;
+  Decoded decode_latent(std::span<const float> video, int t, int h, int w,
+                        std::span<const float> audio, int audio_t, float audio_scale,
+                        Arena& arena, cudaStream_t stream) const;
   Decoded decode(const model::Result& result, const model::Request& request, const tela_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
                  AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {},

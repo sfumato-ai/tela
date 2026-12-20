@@ -92,6 +92,14 @@ int round_up_frames(int frames) {
   return frames + rem;
 }
 
+int audio_ticks_for_frames(int frames) {
+  if (frames <= 1) return 0;
+  const double audio_ticks = std::nearbyint(double(frames) / k_fps * k_audio_hz);
+  if (!std::isfinite(audio_ticks) || audio_ticks < 0.0 || audio_ticks > double(std::numeric_limits<int>::max()))
+    throw std::runtime_error("inputs: audio tick count exceeds maximum supported value");
+  return int(audio_ticks);
+}
+
 std::vector<tela_picture> input_sheets(const tela_inputs& in) {
   if (in.sheet_count < 0) throw std::runtime_error("inputs: sheet_count must not be negative");
   if (in.sheet_count > 0) {
@@ -334,12 +342,7 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
   g.has_first_frame = has_first;
   g.has_last_frame = has_last;
   g.video_t = latent_frames(g.frames);
-  if (g.frames > 1) {
-    const double audio_ticks = std::nearbyint(g.frames / k_fps * k_audio_hz);
-    if (!std::isfinite(audio_ticks) || audio_ticks < 0.0 || audio_ticks > double(std::numeric_limits<int>::max()))
-      refuse("audio tick count exceeds maximum supported value");
-    g.audio_t = int(audio_ticks);
-  }
+  g.audio_t = audio_ticks_for_frames(g.frames);
 
   if (!guides.empty() && g.frames >= 5) {
     g.guides.reserve(guides.size());

@@ -7,6 +7,7 @@
 #include "models/common/liteca.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
+#include "models/h3/av_latent.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/latent_upscaler.h"
@@ -317,9 +318,9 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
     throw engine::ValidationError("latent-upscaler: cannot be combined with --facefix", "latent-upscaler");
   const bool stage2_mask_lock =
       (lu.mode == model::LatentUpscaleMode::split || lu.mode == model::LatentUpscaleMode::refine) &&
-      !parsed.canvas.empty() && !parsed.mask.empty() && !is_latent_canvas_path(parsed.canvas);
-  const bool refvsr_canvas =
-      lu.mode == model::LatentUpscaleMode::refvsr && !parsed.canvas.empty() && parsed.mask.empty();
+      !parsed.canvas.empty() && !parsed.mask.empty() && !av_latent::is_path(parsed.canvas);
+  const bool refvsr_canvas = lu.mode == model::LatentUpscaleMode::refvsr && !parsed.canvas.empty() &&
+                             parsed.mask.empty() && !av_latent::is_path(parsed.canvas);
   if (lu.active() && (!parsed.canvas.empty() || !parsed.mask.empty()) && !stage2_mask_lock && !refvsr_canvas)
     throw engine::ValidationError(
         "latent-upscaler: --canvas/--mask needs a two-stage mode (:<S1>+<S2> or :denoise=<d>), a media --canvas and "
@@ -354,7 +355,7 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
         std::format("stop-after-step={} must be < total steps ({})", parsed.stop_after_step, known_steps),
         "stop-after-step");
   if (parsed.pack.resume_step > 0) {
-    if (parsed.canvas.empty() || !is_latent_canvas_path(parsed.canvas))
+    if (parsed.canvas.empty() || !av_latent::is_path(parsed.canvas))
       throw engine::ValidationError("resume-step: requires a latent --canvas <file.safetensors>", "resume-step");
     if (parsed.pack.denoise < 1.f - 1e-6f)
       throw engine::ValidationError("resume-step: cannot be combined with --denoise < 1.0", "resume-step");
@@ -473,6 +474,22 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   s.eff_pack.knots = s.two_stage.stage1_knots;
 
   if (opts.latent_upscaler.mode == model::LatentUpscaleMode::upscale_only) return;
+
+  if ((w2 != s.geometry.width || h2 != s.geometry.height) &&
+      std::any_of(opts.guide_clips.begin(), opts.guide_clips.end(),
+                  [](const engine::GuideClipSpec& gc) { return av_latent::is_path(gc.path); })) {
+    throw engine::ValidationError(
+        std::format("extend: latent --extend cannot be combined with geometry-changing two-stage --latent-upscaler "
+                    "({}x{} -> {}x{}); use upscale-only mode, same-size refine (none:denoise=<d>), or a video --extend",
+                    s.geometry.width, s.geometry.height, w2, h2),
+        "extend");
+  }
+  if (s.canvas.active && !opts.canvas.empty() && av_latent::is_path(opts.canvas)) {
+    throw engine::ValidationError(
+        "latent-upscaler: latent --canvas cannot be combined with two-stage --latent-upscaler; use upscale-only mode "
+        "or a pixel --canvas",
+        "latent-upscaler");
+  }
 
   tela_inputs eff2 = s.eff;
   eff2.width = w2;
@@ -638,7 +655,7 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   s.eff_attn = stage2_attention(opts, s.eff_attn);
 
   const bool stage2_mask_lock =
-      s.canvas.active && !s.canvas.orig_mask.empty() && !opts.canvas.empty() && !is_latent_canvas_path(opts.canvas);
+      s.canvas.active && !s.canvas.orig_mask.empty() && !opts.canvas.empty() && !av_latent::is_path(opts.canvas);
   std::vector<float> preserved_canvas_audio = std::move(s.canvas.audio);
   const int preserved_audio_samples = s.canvas.audio_samples;
   const int preserved_audio_rate = s.canvas.audio_rate;

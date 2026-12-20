@@ -118,7 +118,6 @@ void release_dit_host_pins(model::Model& model, cudaStream_t stream);
 void ensure_vram(model::Model& model, int device, std::size_t vram_budget_bytes, cudaStream_t stream,
                  std::size_t need_bytes, std::size_t headroom_bytes, const char* reason = "ensure_vram");
 
-bool is_latent_canvas_path(const std::filesystem::path& path);
 void check_canvas_options(const model::Options& opts);
 void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, tela_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm);

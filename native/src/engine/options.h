@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/parse.h"
+#include "engine/media.h"
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
@@ -222,5 +223,33 @@ struct RefModSummary {
 
 std::optional<float> parse_refmod_retention(std::string_view text);
 RefModSummary build_refmod(const RefModBuild& req);
+
+struct DecodeLatentInput {
+  std::filesystem::path path;
+  int overlap_frames = -1;
+};
+
+struct DecodeBuild {
+  std::vector<DecodeLatentInput> inputs;
+  std::filesystem::path output;
+  VideoEncodeOptions video_encode;
+  std::vector<std::string> options;
+};
+
+struct DecodeSummary {
+  std::filesystem::path path;
+  std::string family;
+  int width = 0;
+  int height = 0;
+  int frames = 0;
+  int segments = 0;
+  std::vector<int> overlap_frames;
+  bool has_audio = false;
+  bool latent_only = false;
+  double decode_ms = 0.0;
+  double elapsed_ms = 0.0;
+};
+
+DecodeSummary decode_latents(const DecodeBuild& req);
 
 }

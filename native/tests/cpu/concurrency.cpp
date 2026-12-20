@@ -8,7 +8,10 @@
 #include "core/safetensors.h"
 #include "core/spill_file.h"
 #include "engine/media.h"
+#include "engine/options.h"
 #include "engine/pipeline.h"
+#include "models/h3/av_latent.h"
+#include "models/h3/stages.h"
 #include "tela/engine.h"
 #include "preview.h"
 #include "serve.h"
@@ -1404,6 +1407,56 @@ void test_streaming_video_io_and_ram_budget_stress() {
           "8-thread concurrent VideoReader/VideoWriter + cancel + ram-budget stress passed");
 }
 
+void test_av_latent_and_decode_cpu_stress() {
+  constexpr int k_threads = 8;
+  TempDir tmp("tela_tsan_avlat");
+  namespace av = models::h3::av_latent;
+
+  auto make_seg = [](int t, float base) {
+    av::Data d;
+    d.info.t = t;
+    d.info.h = 2;
+    d.info.w = 2;
+    d.info.frames = (t - 2) / 5 * 17 + 5;
+    d.info.audio_t = engine::audio_ticks_for_frames(d.info.frames);
+    d.video.assign(std::size_t(model::latent_channels) * std::size_t(t) * 4, base);
+    d.audio.assign(std::size_t(model::audio_in) * model::audio_streams * std::size_t(d.info.audio_t), base * 0.5f);
+    return d;
+  };
+
+  av::Data s0 = make_seg(17, 0.25f);
+  for (int f = 0; f < 17; ++f) {
+    for (int c = 0; c < model::latent_channels; ++c)
+      for (int p = 0; p < 4; ++p) s0.video[(std::size_t(c) * 17 + std::size_t(f)) * 4 + std::size_t(p)] = float(f) * 0.1f;
+  }
+  av::Data s1 = make_seg(17, 1.5f);
+  for (int f = 0; f < 12; ++f) {
+    for (int c = 0; c < model::latent_channels; ++c)
+      for (int p = 0; p < 4; ++p)
+        s1.video[(std::size_t(c) * 17 + std::size_t(f)) * 4 + std::size_t(p)] =
+            s0.video[(std::size_t(c) * 17 + std::size_t(5 + f)) * 4 + std::size_t(p)];
+  }
+  const fs::path p0 = tmp.dir / "seg0.safetensors";
+  const fs::path p1 = tmp.dir / "seg1.safetensors";
+  av::write(p0, s0, "h3");
+  av::write(p1, s1, "h3");
+
+  run_parallel(k_threads, [&](int t) {
+    for (int i = 0; i < 4; ++i) {
+      const av::Data r0 = av::read(p0, "tsan");
+      const av::Data sl = av::slice(r0, 39, true, true, "tsan");
+      require(sl.info.frames == 39 && sl.info.audio_t == 65, "concurrent av_latent slice exact");
+      const fs::path out = tmp.dir / ("stitched_" + std::to_string(t) + "_" + std::to_string(i) + ".safetensors");
+      engine::DecodeBuild req;
+      req.inputs = {{p0, -1}, {p1, -1}};
+      req.output = out;
+      const engine::DecodeSummary sum = engine::decode_latents(req);
+      require(sum.latent_only && sum.frames == 73 && sum.overlap_frames == std::vector<int>({39}),
+              "concurrent CPU-only decode_latents exact");
+    }
+  });
+}
+
 }
 
 int main() {
@@ -1425,5 +1478,6 @@ int main() {
     test_layer_table_and_safetensors_concurrent_stress();
     test_ring_feeder_stress();
     test_streaming_video_io_and_ram_budget_stress();
+    test_av_latent_and_decode_cpu_stress();
   });
 }

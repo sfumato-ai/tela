@@ -284,29 +284,33 @@ void test_unwritable_dir_no_throw(const fs::path& root) {
 void test_codec_paths_prompt_dir() {
   require(engine::CodecPaths{}.prompt_dir.empty(), "hand-constructed CodecPaths must default to empty prompt_dir");
   const model::Options opts;
-  const engine::CodecPaths normal = model::make_codec_paths(opts, false);
-  const engine::CodecPaths refmod = model::make_codec_paths(opts, true);
+  const engine::CodecPaths normal = model::make_codec_paths(opts, model::CodecPathScope::full);
+  const engine::CodecPaths refmod = model::make_codec_paths(opts, model::CodecPathScope::refmod);
+  const engine::CodecPaths decode = model::make_codec_paths(opts, model::CodecPathScope::decode);
   require(normal.prompt_dir == parse::default_cache_dir() / "prompts",
           "make_codec_paths must populate prompt_dir under default_cache_dir()/prompts");
-  require(refmod.prompt_dir.empty(), "refmod_only CodecPaths must keep prompt_dir empty");
+  require(refmod.prompt_dir.empty() && refmod.image_vae.empty() && refmod.text_encoder.empty(),
+          "refmod CodecPaths must clear prompt_dir, text_encoder, and image_vae");
+  require(decode.prompt_dir.empty() && decode.text_encoder.empty() && decode.image_vae == opts.image_vae,
+          "decode CodecPaths must clear prompt_dir/text_encoder while preserving image_vae for 1-frame stills");
   require(!normal.is_oneshot, "make_codec_paths defaults is_oneshot to false");
 
   const std::string_view cli_pairs[] = {"one-shot=on"};
   const engine::Options parsed_common = engine::parse(cli_pairs);
   const model::Options parsed_h3 = model::parse(parsed_common);
-  require(parsed_h3.is_oneshot && model::make_codec_paths(parsed_h3, false).is_oneshot,
+  require(parsed_h3.is_oneshot && model::make_codec_paths(parsed_h3, model::CodecPathScope::full).is_oneshot,
           "one-shot=on must survive engine::parse -> model::parse -> make_codec_paths");
 
   engine::Options direct_common;
   direct_common.is_oneshot = true;
   const model::Options direct_h3 = model::parse(direct_common);
-  require(direct_h3.is_oneshot && model::make_codec_paths(direct_h3, false).is_oneshot,
+  require(direct_h3.is_oneshot && model::make_codec_paths(direct_h3, model::CodecPathScope::full).is_oneshot,
           "direct common.is_oneshot=true must survive model::parse -> make_codec_paths");
 
   engine::Options cleared_common = parsed_common;
   cleared_common.is_oneshot = false;
   const model::Options cleared_h3 = model::parse(cleared_common);
-  require(!cleared_h3.is_oneshot && !model::make_codec_paths(cleared_h3, false).is_oneshot,
+  require(!cleared_h3.is_oneshot && !model::make_codec_paths(cleared_h3, model::CodecPathScope::full).is_oneshot,
           "programmatic common.is_oneshot=false override must clear one-shot=on history");
 }
 

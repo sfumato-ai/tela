@@ -19,7 +19,7 @@ namespace tela::cli {
 inline std::string usage_text() {
   return
       "usage: tela render [-i|--input <path>] [--ref <path>[:<size>|:match|:max][:w<range>][:prompt] ...] [--refmod <name|path>[:strength[:copies]] ...] [--shots <@storyboard.json>]\n"
-      "                   [--first-frame <path>] [--last-frame <path>] [--extend <path>[:<frames>][:at=<idx>][:no-audio][:soft] ...] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
+      "                   [--first-frame <path>] [--last-frame <path>] [--extend <path>[:<frames>][:at=<idx>][:head|:tail][:no-audio][:soft] ...] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
       "                   [--sampler <lcm|euler|piflow|res_multistep|res_2s|er_sde|euler_ancestral|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
       "                   [--guidance off|linear|zero-star[:zero-init]|apg[:eta[:norm_thresh[:momentum]]]|tcfg|norm=<f>[:pre|:post],...] [--slg off|<blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]]\n"
@@ -35,6 +35,7 @@ inline std::string usage_text() {
       "                   [--latent-upscaler <name|path|none>[:<S1>+<S2>|:denoise=<d>][:split=<sigma>][:steps=<n>][:sampler=<name>][:size=<WxH>|:x<scale>]]\n"
       "                   [-o out.mp4|out.png|folder/] [--name <template>] [--metadata embed|sidecar|none] [--from <file.png|json|mp4|safetensors>] [--offline]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
+      "       tela decode <seg1.safetensors> [<seg2.safetensors>[:overlap=<N|auto>] ...] -o <out.mp4|out.png|out.safetensors> [--overlap <auto|N>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>] [--models <dir>] [--device <n>] [--vram-budget <spec>] [--quant vae-video-dec=<type>]\n"
       "       tela refmod --ref <path>[:<size>|:match|:max] ... -o <name|path> [--name <label>] [--mask <path>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--api-key <key> | --api-key-file <path>] [--start-free] [--idle-unload-seconds <n>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
@@ -150,6 +151,14 @@ inline void resolve_video_encode(engine::VideoEncodeOptions& opt, const VideoEnc
 }
 
 namespace render { int run(const std::vector<std::string>& args); }
+namespace decode {
+struct ParsedArgs {
+  engine::DecodeBuild build;
+  std::optional<bool> offline;
+};
+ParsedArgs parse_args(const std::vector<std::string>& args);
+int run(const std::vector<std::string>& args);
+}
 namespace quantize { int run(const std::vector<std::string>& args); }
 namespace refmod { int run(const std::vector<std::string>& args); }
 namespace http { int run(const std::vector<std::string>& args); }

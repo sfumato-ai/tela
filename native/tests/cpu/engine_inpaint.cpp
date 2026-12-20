@@ -648,7 +648,9 @@ void test_pack_and_modulation_invariants() {
   {
     auto mk_win = [](int text_n, int cond_n, bool use_base) {
       model::ContextWindow w{};
-      std::vector<layout::Segment> segs = {{0, text_n, layout::Kind::text, 0, 0, 0}};
+      std::vector<layout::Segment> segs;
+      segs.reserve(3);
+      segs.push_back({0, text_n, layout::Kind::text, 0, 0, 0});
       int row = text_n;
       if (cond_n > 0) { segs.push_back({row, row + cond_n, layout::Kind::cond, 1, 4, 4}); row += cond_n; }
       segs.push_back({row, row + 7 * 16, layout::Kind::video, 7, 4, 4});

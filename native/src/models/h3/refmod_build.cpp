@@ -104,7 +104,7 @@ engine::RefModSummary build_bundle(const engine::RefModBuild& req) {
   verify_device_select(cudaSetDevice(opts.device), opts.device, "cudaSetDevice", __FILE__, __LINE__);
   gpu::Stream stream = gpu::Stream::create(false);
 
-  engine::Codecs codecs(model::make_codec_paths(opts, true));
+  engine::Codecs codecs(model::make_codec_paths(opts, model::CodecPathScope::refmod));
   codecs.check_required(need_video, false, false, need_audio);
 
   Arena arena;

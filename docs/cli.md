@@ -276,15 +276,18 @@ tela render --vram-budget 6gb \
   --prompt "Beat 0 matching <Video 1> || Beat 1 continuation of <Picture 1>" -o long_scoped.mp4
 
 # 8. Seamless Multi-Frame Video+Audio Continuation (--extend; omitted --size inherits clip geometry)
+#    Use .safetensors segments with --decode=off + `tela decode` for lossless latent chaining (zero VAE round-trip).
 tela render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 --spark on \
   --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0:fold \
   --sampler euler --cfg 1.0 --shift 6/3 \
   --knots 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0 \
-  --extend intro.mp4:39 --frames 124 --audio generate --seed 42 \
+  --extend seg1.safetensors:39 --frames 90 --audio generate --seed 43 --decode=off \
   --prompt "She turns toward the window as rain clears and footsteps fade down the corridor." \
-  -o continued.mp4
+  -o seg2.safetensors
+
+tela decode seg1.safetensors seg2.safetensors -o continued.mp4
 
 # 9. Viggle Remake Swap & Edit (--pins locks keyframes; use --pins none,0 to leave sheet.png unpinned)
 tela render --preset viggle-remake \
@@ -595,6 +598,7 @@ Render flags (`--checkpoint`, `--quant`, `--crf`, `--pix-fmt`, `--video-codec`, 
 | Subcommand | Purpose |
 |---|---|
 | `tela render [flags]` | Render a still, video, batch (`--guides`), or storyboard (`--shots`). Passing `--request <req.safetensors> -o <latent.safetensors>` runs sampling-only on a request produced by `--save-request <path.safetensors>` (or C API `engine::request::write`), skipping prompt/ref encode and VAE decode. |
+| `tela decode <seg1.safetensors> [<seg2.safetensors>[:overlap=<N\|auto>] ...] -o <out>` | Stitch (`1..64` segments, auto-detected or explicit `5+17k` overlap, drift-free audio join) and single-pass VAE-decode `tela_av_latent_v1` `.safetensors` files into `.mp4`/`.png`, or stitch CPU-only into `-o <out.safetensors>`. Accepts `--overlap`, `--crf`, `--pix-fmt`, `--video-codec`, `--video-preset`, and model/VAE/VRAM flags. |
 | `tela refmod --ref <path> ... -o <name\|path>` | Pre-encode image, video, or audio references into a reusable `.safetensors` latent bundle (bare names save under `$TELA_MODELS/refmods/`). |
 | `tela serve [server-flags] [render-defaults]` | Persistent OpenAI-compatible HTTP/JSON server keeping weights and caches warm. |
 | `tela doctor [--json] [--device N] [--models dir]` | Inspect GPU, `sm_arch`, residency plan, model roots, cache, `ffmpeg`/`ffprobe`, and `codec_gazer`. |
@@ -693,7 +697,7 @@ python3 tools/calibrate_plato_key.py \
 | `--stop-preview <path.mp4>` | off | Also VAE-decode the `--stop-after-step` `x0` into a confirmation preview `.mp4` (requires `--stop-after-step`, `-o <path.safetensors>`, video output, `ffmpeg`) |
 | `--resume-step <k>` | `0` | Second half of an early-stopped run: requires a latent `.safetensors` `--canvas` (the `--stop-after-step <k>` dump) together with the same `k`, continuing on the original sigma tail with exact audio continuity; must be `< total steps`; rejected with `--denoise < 1.0`, `--latent-upscaler`, and `--spectral` |
 | `--decode <on\|off>` | `on` (`off` when `-o` ends in `.safetensors`) | Toggle final VAE decode; `--decode=off` writes raw `tela_av_latent_v1` `.safetensors` |
-| `--extend <spec>` | none, repeatable | Video + audio continuation anchor: `<path>[:<frames>][:at=<idx>][:no-audio][:soft]` (default locks at frame `0` on `5+17k` / `39+51k` boundaries; negative `:at=` counts from end; `:soft` allows arbitrary frames and `--latent-upscaler`; omitted `--size` inherits clip geometry) |
+| `--extend <spec>` | none, repeatable | Video + audio continuation anchor: `<path>[:<frames>][:at=<idx>][:head\|:tail][:no-audio][:soft]`. Accepts video files or lossless `tela_av_latent_v1` `.safetensors` (skips VAE encode; defaults to `:tail` when `:at >= 0` and `:head` when `:at < 0`; video files keep `:head` unless `:tail` is passed). Default locks at frame `0` on `5+17k` / `39+51k` boundaries; `:soft` allows arbitrary frames and `--latent-upscaler`; omitted `--size` inherits clip geometry |
 | `--prompt <text\|@file>` | required (except standalone `--upscaler`, `--request`, `--shots`) | Positive prompt string or `@path/to/prompt.txt` |
 | `--prompt-neg <text\|@file>` | empty | Negative prompt; **required** (non-empty) whenever `--cfg > 1.0` |
 | `-o <path>` | auto in `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, `.safetensors`, `.wav`, or directory |

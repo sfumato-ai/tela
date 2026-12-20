@@ -702,6 +702,11 @@ std::size_t host_ram_env_bytes() noexcept {
 
 std::size_t host_ram_budget_bytes() noexcept { return host_mem_override_bytes(); }
 
+std::optional<std::size_t> explicit_host_ram_budget_bytes() noexcept {
+  const std::size_t v = g_host_ram_budget_bytes.load(std::memory_order_acquire);
+  return v == k_ram_budget_unset ? std::nullopt : std::optional<std::size_t>(v);
+}
+
 void set_host_ram_budget_bytes(std::size_t bytes) noexcept {
   g_host_ram_budget_bytes.store(bytes, std::memory_order_release);
 }
