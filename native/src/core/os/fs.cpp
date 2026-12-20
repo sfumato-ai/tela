@@ -695,7 +695,7 @@ void sync_file(std::FILE* fp, const fs::path& path) {
 #endif
 }
 
-DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) : path_(path) {
+DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes, bool allow_sparse) : path_(path) {
   if (preallocate_bytes == 0 || (preallocate_bytes & (k_align_bytes - 1)) != 0)
     throw std::invalid_argument("DirectWriter: preallocate_bytes must be a positive 4096B multiple");
 #ifdef _WIN32
@@ -713,7 +713,8 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
                              std::to_string(GetLastError()) + "); pass --spill-dir <dir>");
   }
   DWORD sparse_ret = 0;
-  const bool sparse = DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &sparse_ret, nullptr) != 0;
+  const bool sparse =
+      allow_sparse && DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &sparse_ret, nullptr) != 0;
   LARGE_INTEGER li{};
   li.QuadPart = static_cast<LONGLONG>(preallocate_bytes);
   if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) {
@@ -723,6 +724,7 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
                              std::to_string(err) + "); pass --spill-dir <dir>");
   }
   handle_ = h;
+  capacity_bytes_ = preallocate_bytes;
   is_direct_.store(direct, std::memory_order_release);
   is_sparse_ = sparse;
 #else
@@ -750,7 +752,8 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
                              "; pass --spill-dir <dir>");
   }
   fd_ = fd;
-  is_sparse_ = true;
+  capacity_bytes_ = preallocate_bytes;
+  is_sparse_ = allow_sparse;
 #endif
 }
 
@@ -763,6 +766,7 @@ DirectWriter::DirectWriter(DirectWriter&& other) noexcept
 #else
       fd_(std::exchange(other.fd_, -1)),
 #endif
+      capacity_bytes_(std::exchange(other.capacity_bytes_, 0)),
       is_direct_(other.is_direct_.exchange(false, std::memory_order_acq_rel)),
       is_sparse_(std::exchange(other.is_sparse_, false)) {}
 
@@ -775,6 +779,7 @@ DirectWriter& DirectWriter::operator=(DirectWriter&& other) noexcept {
 #else
     fd_ = std::exchange(other.fd_, -1);
 #endif
+    capacity_bytes_ = std::exchange(other.capacity_bytes_, 0);
     is_direct_.store(other.is_direct_.exchange(false, std::memory_order_acq_rel), std::memory_order_release);
     is_sparse_ = std::exchange(other.is_sparse_, false);
   }
@@ -793,6 +798,7 @@ void DirectWriter::close() noexcept {
     fd_ = -1;
   }
 #endif
+  capacity_bytes_ = 0;
   is_direct_.store(false, std::memory_order_release);
   is_sparse_ = false;
 }
@@ -844,6 +850,12 @@ void DirectWriter::write_at(std::size_t aligned_offset, const void* src, std::si
   if (bytes == 0) return;
   if ((aligned_offset & (k_align_bytes - 1)) != 0)
     throw std::invalid_argument("DirectWriter::write_at: offset must be 4096B aligned");
+  if (!src) throw std::invalid_argument("DirectWriter::write_at: null source");
+  if (bytes > std::numeric_limits<std::size_t>::max() - (k_align_bytes - 1))
+    throw std::overflow_error("DirectWriter::write_at: byte size overflow");
+  const std::size_t aligned_bytes = round_up(bytes, k_align_bytes);
+  if (aligned_offset > capacity_bytes_ || aligned_bytes > capacity_bytes_ - aligned_offset)
+    throw std::out_of_range("DirectWriter::write_at: write exceeds preallocated capacity");
   const auto* p = static_cast<const std::byte*>(src);
   const bool src_aligned = (reinterpret_cast<std::uintptr_t>(p) & (k_align_bytes - 1)) == 0;
   if (src_aligned || !is_direct_.load(std::memory_order_acquire)) {
