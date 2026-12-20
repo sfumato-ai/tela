@@ -484,6 +484,8 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
             {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
              {"ok", true}, {"ready", is_r}, {"version", TELA_VERSION}, {"abi_version", tela_abi_version()},
              {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
+             {"vram_loaded", s.is_vram_loaded()},
+             {"idle_unload_seconds", s.backend.idle_unload_ms > 0 ? (s.backend.idle_unload_ms / 1000) : 0},
              {"preload_codecs", eff_preload}, {"renders", s.renders.load(std::memory_order_relaxed)},
              {"jobs_queued", queued}, {"jobs_in_progress", running},
              {"perf", std::move(perf_json)},
@@ -854,8 +856,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   nlohmann::json data = nlohmann::json::array();
   int out_w = 0, out_h = 0;
 
-  s.active_image_renders.fetch_add(1, std::memory_order_acq_rel);
-  const ScopeGuard image_render_guard{[&] { s.active_image_renders.fetch_sub(1, std::memory_order_acq_rel); }};
+  serve_detail::SyncRenderGuard image_render_guard(s);
   for (int i = 0; i < parsed.count; ++i) {
     if (s.draining.load(std::memory_order_acquire))
       throw BadRequest("server is shutting down", std::nullopt, 503, "service_unavailable");
@@ -1089,6 +1090,7 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
     if (spec.out.empty()) throw BadRequest("missing required string field 'out'", "out");
     validate_spec_geometry(spec);
     if (!s.backend.render) throw std::runtime_error("render backend not configured");
+    serve_detail::SyncRenderGuard legacy_guard(s);
     const RenderResult rr = s.backend.render(spec, {});
     s.renders.fetch_add(1, std::memory_order_relaxed);
     send_json(res, 200, {{"ok", true}, {"out", rr.out}, {"frames", rr.frames}, {"width", rr.width}, {"height", rr.height},
@@ -1212,7 +1214,9 @@ void handle_post_route(serve_detail::ServerCore& s, const httplib::Request& req,
   const std::string& p = req.path;
   if (p == "/free") {
     if (!s.backend.free_vram) { send_json(res, 500, openai_error(500, "free_vram unavailable")); return; }
+    const std::uint64_t ep = s.current_render_epoch();
     const auto [free_mb, total_mb] = s.backend.free_vram();
+    s.mark_vram_freed(ep);
     send_json(res, 200, {{"ok", true}, {"status", "ok"}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}});
     return;
   }

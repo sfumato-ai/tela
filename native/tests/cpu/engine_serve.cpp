@@ -2514,6 +2514,115 @@ void test_weighted_multistage_sse_progress() {
     require(sse_progress[i] >= sse_progress[i - 1], "SSE progress must be monotonic across both passes");
 }
 
+void test_start_free_and_idle_unload() {
+  {
+    const cli::ServeConfig def = cli::parse_serve_args({});
+    require(!def.start_free && def.idle_unload_seconds == 0, "defaults: start_free=false, idle_unload_seconds=0");
+    const cli::ServeConfig on = cli::parse_serve_args({"--start-free", "--idle-unload-seconds", "45"});
+    require(on.start_free && on.idle_unload_seconds == 45, "parse --start-free and --idle-unload-seconds");
+    const cli::ServeConfig eq = cli::parse_serve_args({"--start-free=on", "--idle-unload-seconds=0"});
+    require(eq.start_free && eq.idle_unload_seconds == 0, "parse = form with 0");
+    for (const char* bad : {"-1", "-60", "nan", "NaN", "1.5", "abc", ""}) {
+      const std::string err = check::error_of([&] {
+        (void)cli::parse_serve_args({"--idle-unload-seconds", bad});
+      });
+      require(!err.empty(), std::string("reject invalid --idle-unload-seconds=") + bad);
+    }
+  }
+
+  const TempDir tmp("tela_start_free_idle");
+  std::mutex st_mu;
+  std::condition_variable st_cv;
+  bool hold_render = false;
+  bool in_render = false;
+  int free_count = 0;
+  int render_count = 0;
+  bool overlapped_free = false;
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.start_free = true;
+  backend.idle_unload_ms = 60;
+  backend.vram_mb = [&] {
+    std::lock_guard<std::mutex> lk(st_mu);
+    return std::pair<std::uint64_t, std::uint64_t>{render_count > free_count ? 4096 : 16384, 16384};
+  };
+  backend.free_vram = [&] {
+    std::lock_guard<std::mutex> lk(st_mu);
+    if (in_render) overlapped_free = true;
+    ++free_count;
+    st_cv.notify_all();
+    return std::pair<std::uint64_t, std::uint64_t>{16384, 16384};
+  };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    {
+      std::unique_lock<std::mutex> lk(st_mu);
+      in_render = true;
+      ++render_count;
+      st_cv.notify_all();
+      st_cv.wait(lk, [&] { return !hold_render; });
+      in_render = false;
+    }
+    write_bytes(spec.out, "PNG_OR_MP4");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false,
+                             spec.frames > 0 ? spec.frames : 1, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+
+  const auto h0 = c.Get("/health");
+  require(h0 && h0->status == 200, "GET /health 200 on --start-free");
+  const auto hj0 = nlohmann::json::parse(h0->body);
+  require(!hj0["vram_loaded"].get<bool>(), "--start-free begins with vram_loaded=false");
+  {
+    std::unique_lock<std::mutex> lk(st_mu);
+    const bool spurious = st_cv.wait_for(lk, std::chrono::milliseconds(140), [&] { return free_count > 0; });
+    require(!spurious && free_count == 0, "--start-free must not spuriously call free_vram before first render");
+  }
+
+  const auto img1 = c.Post("/v1/images/generations", R"({"prompt":"first","width":64,"height":64})", "application/json");
+  require(img1 && img1->status == 200, "first request loads on demand");
+  {
+    std::unique_lock<std::mutex> lk(st_mu);
+    const bool unloaded = st_cv.wait_for(lk, std::chrono::seconds(3), [&] { return free_count >= 1; });
+    require(unloaded && free_count == 1, "idle timer triggers automatic unload after idle window");
+  }
+  const auto h1 = c.Get("/health");
+  require(h1 && h1->status == 200 && !nlohmann::json::parse(h1->body)["vram_loaded"].get<bool>(),
+          "vram_loaded becomes false after idle unload");
+
+  {
+    std::lock_guard<std::mutex> lk(st_mu);
+    hold_render = true;
+  }
+  const auto vid_res = c.Post("/v1/videos", R"({"prompt":"hold-active","frames":8,"width":64,"height":64})", "application/json");
+  require(vid_res && vid_res->status == 202, "enqueue gated video reloads transparently");
+  const std::string vid_id = nlohmann::json::parse(vid_res->body)["id"].get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(st_mu);
+    require(st_cv.wait_for(lk, std::chrono::seconds(3), [&] { return in_render; }), "video render started");
+    const bool fired_while_active = st_cv.wait_for(lk, std::chrono::milliseconds(160), [&] { return free_count > 1; });
+    require(!fired_while_active && free_count == 1, "active video render suppresses idle unload");
+    hold_render = false;
+  }
+  st_cv.notify_all();
+
+  {
+    std::unique_lock<std::mutex> lk(st_mu);
+    const bool unloaded2 = st_cv.wait_for(lk, std::chrono::seconds(3), [&] { return free_count >= 2; });
+    require(unloaded2 && free_count == 2 && !overlapped_free,
+            "idle unload fires cleanly after active video completes with zero overlap");
+  }
+
+  const auto vid_done = c.Get("/v1/videos/" + vid_id);
+  require(vid_done && vid_done->status == 200 && nlohmann::json::parse(vid_done->body)["status"] == "completed",
+          "video job completed cleanly");
+  server.stop();
+}
+
 }
 
 int main() {
@@ -2541,5 +2650,6 @@ int main() {
     test_openai_100_parity_videos_and_remix();
     test_spectral_http_policy();
     test_weighted_multistage_sse_progress();
+    test_start_free_and_idle_unload();
   });
 }

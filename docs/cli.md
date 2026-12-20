@@ -1009,6 +1009,8 @@ Render flags are accepted after `tela serve` as `--key value` pairs and forwarde
 | `--log-format <text\|json>` | `text` | Access-log encoding: one human line or one JSON object per request and per job transition. |
 | `--allow-local-paths` | off | Lets clients pass server-side filesystem paths in `refs` / `image` instead of uploading bytes or data URIs. |
 | `--allow-legacy-render` | off | Re-enables the deprecated `POST /render` shim; without it that route answers `404`. |
+| `--start-free` | off | Starts the HTTP server immediately without loading weights onto the GPU; models load transparently on the first generation request. |
+| `--idle-unload-seconds <n>` | `0` (disabled) | Automatically releases GPU memory after `<n>` seconds with no active or queued generation requests; reloads transparently on the next request. Must be `0` or more. |
 | `--api-key <key>`, `--api-key-file <path>` | unset | See *API Key Authentication* below; `TELA_API_KEY` is the environment fallback. |
 
 

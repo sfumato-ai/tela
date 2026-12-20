@@ -120,6 +120,52 @@ std::pair<int, int> serve_detail::ServerCore::count_active_jobs() {
   return {queued, running};
 }
 
+void serve_detail::ServerCore::begin_sync_render() {
+  std::unique_lock<std::mutex> lk(jobs_mu);
+  idle_cv.wait(lk, [&] { return !unload_in_progress || worker_stop; });
+  ++active_sync_renders;
+  vram_loaded = true;
+  ++render_epoch;
+}
+
+void serve_detail::ServerCore::end_sync_render() noexcept {
+  {
+    std::lock_guard<std::mutex> lk(jobs_mu);
+    if (active_sync_renders > 0) --active_sync_renders;
+    ++render_epoch;
+    if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = Clock::now();
+  }
+  jobs_cv.notify_all();
+}
+
+std::uint64_t serve_detail::ServerCore::current_render_epoch() {
+  std::lock_guard<std::mutex> lk(jobs_mu);
+  return render_epoch;
+}
+
+void serve_detail::ServerCore::mark_vram_freed(std::uint64_t epoch_before) noexcept {
+  std::lock_guard<std::mutex> lk(jobs_mu);
+  if (active_sync_renders == 0 && active_video_renders == 0 && render_epoch == epoch_before) {
+    vram_loaded = false;
+    last_idle_tp = Clock::now();
+  }
+}
+
+bool serve_detail::ServerCore::is_vram_loaded() {
+  std::lock_guard<std::mutex> lk(jobs_mu);
+  return vram_loaded;
+}
+
+void serve_detail::ServerCore::on_ready_changed(bool is_ready) {
+  {
+    std::lock_guard<std::mutex> lk(jobs_mu);
+    ready.store(is_ready, std::memory_order_release);
+    if (is_ready && active_sync_renders == 0 && active_video_renders == 0 && queue.empty())
+      last_idle_tp = Clock::now();
+  }
+  jobs_cv.notify_all();
+}
+
 std::optional<nlohmann::json> serve_detail::ServerCore::enqueue_video(const std::shared_ptr<VideoRecord>& rec) {
   nlohmann::json reply;
   {
@@ -132,6 +178,7 @@ std::optional<nlohmann::json> serve_detail::ServerCore::enqueue_video(const std:
     jobs.emplace(rec->id, rec);
     job_order.push_back(rec->id);
     queue.push_back(rec->id);
+    ++render_epoch;
   }
   jobs_cv.notify_one();
   return reply;
@@ -193,7 +240,7 @@ DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
       if (!backend.cancel) return DeleteResult::conflict;
       it->second->cancelled = true;
       ++it->second->version;
-      trigger_cancel = (active_image_renders.load(std::memory_order_acquire) == 0);
+      trigger_cancel = (active_sync_renders == 0);
     } else {
       it->second->cancelled = true;
       ++it->second->version;
@@ -201,8 +248,10 @@ DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
     jobs.erase(it);
     queue.erase(std::remove(queue.begin(), queue.end(), id), queue.end());
     job_order.erase(std::remove(job_order.begin(), job_order.end(), id), job_order.end());
+    if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = Clock::now();
   }
   if (trigger_cancel) backend.cancel();
+  jobs_cv.notify_all();
   events_cv.notify_all();
   return DeleteResult::ok;
 }
@@ -273,20 +322,82 @@ std::optional<ImageArtifact> serve_detail::ServerCore::find_image_artifact(const
 void serve_detail::ServerCore::run_video_worker() {
   while (true) {
     std::shared_ptr<VideoRecord> rec;
+    bool run_idle_unload = false;
     {
       std::unique_lock<std::mutex> lk(jobs_mu);
-      jobs_cv.wait_for(lk, std::chrono::seconds(5), [&] { return worker_stop || !queue.empty(); });
+      const auto can_idle_unload = [&] {
+        return backend.idle_unload_ms > 0 && backend.free_vram && vram_loaded &&
+               ready.load(std::memory_order_acquire) && !draining.load(std::memory_order_acquire) &&
+               active_sync_renders == 0 && active_video_renders == 0 && queue.empty();
+      };
+      const bool armed = can_idle_unload();
+      const auto wake_pred = [&] { return worker_stop || !queue.empty() || (!armed && can_idle_unload()); };
+      if (armed) {
+        const auto deadline = last_idle_tp + std::chrono::milliseconds(backend.idle_unload_ms);
+        const auto now = Clock::now();
+        if (now < deadline) {
+          jobs_cv.wait_until(lk, std::min(deadline, now + std::chrono::seconds(5)), wake_pred);
+        }
+      } else {
+        jobs_cv.wait_for(lk, std::chrono::seconds(5), wake_pred);
+      }
       reap_expired_locked(*this);
       if (worker_stop) return;
-      if (queue.empty()) continue;
-      const std::string id = std::move(queue.front());
-      queue.pop_front();
-      const auto it = jobs.find(id);
-      if (it == jobs.end()) continue;
-      rec = it->second;
-      rec->status = VideoJobStatus::in_progress, rec->progress = 1, ++rec->version;
-      rec->started_tp = Clock::now(), rec->has_started = true;
+      if (queue.empty()) {
+        if (can_idle_unload() && Clock::now() >= last_idle_tp + std::chrono::milliseconds(backend.idle_unload_ms)) {
+          unload_in_progress = true;
+          run_idle_unload = true;
+        } else {
+          continue;
+        }
+      } else {
+        const std::string id = std::move(queue.front());
+        queue.pop_front();
+        const auto it = jobs.find(id);
+        if (it == jobs.end()) {
+          if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = Clock::now();
+          continue;
+        }
+        rec = it->second;
+        rec->status = VideoJobStatus::in_progress, rec->progress = 1, ++rec->version;
+        rec->started_tp = Clock::now(), rec->has_started = true;
+        ++active_video_renders;
+        vram_loaded = true;
+        ++render_epoch;
+      }
     }
+    if (run_idle_unload) {
+      bool freed = false;
+      try {
+        (void)backend.free_vram();
+        freed = true;
+      } catch (const std::exception& e) {
+        warn("serve", std::format("idle unload failed: {}", e.what()));
+      } catch (...) {
+        warn("serve", "idle unload failed: unknown error");
+      }
+      {
+        std::lock_guard<std::mutex> lk(jobs_mu);
+        unload_in_progress = false;
+        if (freed) {
+          vram_loaded = false;
+          ++idle_unloads;
+        } else {
+          last_idle_tp = Clock::now();
+        }
+      }
+      idle_cv.notify_all();
+      continue;
+    }
+    const ScopeGuard video_activity_guard{[&] {
+      {
+        std::lock_guard<std::mutex> lk(jobs_mu);
+        if (active_video_renders > 0) --active_video_renders;
+        ++render_epoch;
+        if (active_sync_renders == 0 && active_video_renders == 0 && queue.empty()) last_idle_tp = Clock::now();
+      }
+      jobs_cv.notify_all();
+    }};
     events_cv.notify_all();
 
     const ProgressFn on_progress = [this, rec](int pct) {
@@ -346,6 +457,7 @@ void serve_detail::ServerCore::stop_worker() noexcept {
   { std::lock_guard<std::mutex> jlk(jobs_mu); worker_stop = true; }
   jobs_cv.notify_all();
   events_cv.notify_all();
+  idle_cv.notify_all();
   if (worker.joinable()) worker.join();
   { std::lock_guard<std::mutex> jlk(jobs_mu); jobs.clear(); queue.clear(); job_order.clear(); }
   { std::lock_guard<std::mutex> ilk(img_mu); images.clear(); image_order.clear(); }

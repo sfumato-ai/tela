@@ -188,8 +188,18 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   double fps = double(k_default_video_fps);
   {
     std::lock_guard<std::mutex> lk(st.render_mu);
-    if (!st.engine) throw std::runtime_error("engine is not loaded");
-    if (eff != st.last_options) {
+    if (!st.engine) {
+      std::vector<std::string> open_opts{"preload-codecs=on"};
+      open_opts.insert(open_opts.end(), eff.begin(), eff.end());
+      std::vector<const char*> ptrs;
+      ptrs.reserve(open_opts.size());
+      for (const std::string& o : open_opts) ptrs.push_back(o.c_str());
+      tela_engine* eng = tela_open(ptrs.data(), int(ptrs.size()));
+      if (!eng) throw std::runtime_error(tela_error(nullptr));
+      st.engine = eng;
+      st.live_engine.store(eng, std::memory_order_release);
+      st.last_options = eff;
+    } else if (eff != st.last_options) {
       std::vector<std::string> reset_opts{"reset=on"};
       reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
       std::vector<const char*> ptrs;
@@ -225,7 +235,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 
 serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int workers)
     : backend(std::move(b)), bind_host(std::move(h)), max_workers(std::max(2, workers)),
-      default_model(backend.default_model) {
+      vram_loaded(!backend.start_free), last_idle_tp(Clock::now()), default_model(backend.default_model) {
   if (has_header_crlf(backend.cors_origin))
     throw BadRequest("cors_origin must not contain CR or LF characters", "cors_origin");
   if (has_header_crlf(backend.api_key))
@@ -280,6 +290,7 @@ void serve_detail::ServerCore::stop() noexcept {
   }
   jobs_cv.notify_all();
   events_cv.notify_all();
+  idle_cv.notify_all();
   if (backend.cancel) { try { backend.cancel(); } catch (...) {} }
   http.stop();
   if (listen_thread.joinable() && listen_thread.get_id() != std::this_thread::get_id()) listen_thread.join();
@@ -294,7 +305,7 @@ int HttpServer::port() const noexcept { return impl_->bound_port; }
 const std::string& HttpServer::host() const noexcept { return impl_->bind_host; }
 void HttpServer::start() { impl_->start_bg(); }
 void HttpServer::stop() noexcept { impl_->stop(); }
-void HttpServer::set_ready(bool r) noexcept { impl_->ready.store(r, std::memory_order_release); }
+void HttpServer::set_ready(bool r) noexcept { impl_->on_ready_changed(r); }
 void HttpServer::set_default_model(std::string model) { impl_->set_default_model(std::move(model)); }
 void HttpServer::set_draining(bool d) noexcept { impl_->draining.store(d, std::memory_order_release); }
 bool HttpServer::is_ready() const noexcept {
@@ -361,6 +372,44 @@ int serve(const ServeConfig& cfg) {
   engine::ModelSpec startup_spec{};
   std::exception_ptr load_error;
 
+  if (cfg.start_free) {
+    const fetch::ScopedOffline no_fetch;
+    std::vector<std::string_view> views;
+    views.reserve(cfg.engine_options.size());
+    for (const std::string& o : cfg.engine_options) views.emplace_back(o);
+    try {
+      const engine::Options parsed = engine::parse_with_auto_preset(views);
+      fs::path ckpt = parsed.checkpoint;
+      bool standalone_up = false;
+      if (!ckpt.empty()) {
+        ckpt = parse::resolve_model(ckpt, "diffusion_models", st.model_roots, "checkpoint", true, false);
+      } else if (parsed.upscaler) {
+        standalone_up = true;
+        ckpt = engine::resolve_upscaler_path(parsed.upscaler->checkpoint, st.model_roots, false);
+      } else {
+        for (const engine::Family& f : engine::families()) {
+          if (f.find_default_ckpt) {
+            if (const fs::path cand = f.find_default_ckpt(st.model_roots, false); !cand.empty()) {
+              ckpt = cand;
+              break;
+            }
+          }
+        }
+      }
+      if (!ckpt.empty()) {
+        st.policy.startup_checkpoint = parse::utf8_from_path(ckpt);
+        active_model = parse::utf8_from_path(ckpt.filename());
+        if (const auto probed = probe_cached(ckpt)) {
+          startup_spec = probed->spec;
+          st.policy.startup_family =
+              probed->spec.family ? std::string(probed->spec.family)
+                                  : (probed->family ? std::string(probed->family->name) : std::string{});
+          st.policy.startup_is_upscaler = standalone_up || probed->spec.is_upscaler;
+        }
+      }
+    } catch (...) {}
+  }
+
   RenderBackend backend;
   backend.gpu_name = gpu_name, backend.default_model = active_model;
   backend.models_dir = parse::resolve_models_dir(explicit_models), backend.model_roots = st.model_roots;
@@ -368,7 +417,9 @@ int serve(const ServeConfig& cfg) {
   backend.log_format = cfg.log_format, backend.job_ttl_s = cfg.job_ttl_s, backend.max_work_mb = cfg.max_work_mb;
   backend.max_body_mb = cfg.max_body_mb, backend.max_video_jobs = cfg.max_video_jobs;
   backend.max_image_artifacts = cfg.max_image_artifacts, backend.allow_local_paths = cfg.allow_local_paths;
-  backend.allow_legacy_render = cfg.allow_legacy_render, backend.initially_ready = false;
+  backend.allow_legacy_render = cfg.allow_legacy_render, backend.initially_ready = cfg.start_free;
+  backend.start_free = cfg.start_free;
+  backend.idle_unload_ms = static_cast<std::int64_t>(cfg.idle_unload_seconds) * 1000;
   backend.preload_codecs = serves_preloaded_codecs(st.policy.global_options);
   backend.strict_fastpath = serves_strict_fastpath(st.policy.global_options);
   backend.resolve_spec = [&](std::string_view model) -> std::optional<engine::ModelSpec> {
@@ -386,7 +437,7 @@ int serve(const ServeConfig& cfg) {
   };
   backend.free_vram = [&] {
     std::lock_guard<std::mutex> lock(st.render_mu);
-    if (!st.engine) throw std::runtime_error("engine is not loaded");
+    if (!st.engine) return query_vram_mb(st.device);
     if (tela_free_vram(st.engine)) throw std::runtime_error(tela_error(st.engine));
     return query_vram_mb(st.device);
   };
@@ -395,7 +446,15 @@ int serve(const ServeConfig& cfg) {
 
   HttpServer server(std::move(backend), cfg.host, cfg.port);
   server.start();
-  log("serve", std::format("listening on {}:{} gpu={} (loading weights...)", server.host(), server.port(), gpu_name));
+  if (cfg.start_free) {
+    log("serve", std::format("listening on {}:{} gpu={} (start-free: models load on first request{})",
+                             server.host(), server.port(), gpu_name,
+                             cfg.idle_unload_seconds > 0
+                                 ? std::format(", idle_unload_s={}", cfg.idle_unload_seconds)
+                                 : std::string{}));
+  } else {
+    log("serve", std::format("listening on {}:{} gpu={} (loading weights...)", server.host(), server.port(), gpu_name));
+  }
   if (cfg.api_key.empty() && !auth::is_loopback_host(server.host())) {
     warn("serve", std::format("listening on {} with no --api-key: anyone able to reach this port can submit renders",
                               server.host()));
@@ -403,54 +462,57 @@ int serve(const ServeConfig& cfg) {
     log("serve", "API key required on /v1/* routes");
   }
 
-  std::thread loader([&] {
-    try {
-      std::vector<std::string> open_options{"preload-codecs=on"};
-      open_options.insert(open_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
-      open_options.emplace_back("preview=off");
-      std::vector<const char*> ptrs;
-      for (const std::string& o : open_options) ptrs.push_back(o.c_str());
-      tela_engine* eng = tela_open(ptrs.data(), int(ptrs.size()));
-      if (!eng) throw std::runtime_error(tela_error(nullptr));
-      tela_output_spec init_spec{};
-      tela_get_output_spec(eng, &init_spec);
-      {
-        std::lock_guard<std::mutex> rlk(st.render_mu);
-        st.engine = eng;
-        st.live_engine.store(eng, std::memory_order_release);
-        st.policy.startup_family = init_spec.family ? init_spec.family : "";
-        st.policy.startup_checkpoint = parse::utf8_from_path(engine::resolved_checkpoint(st.engine));
-        st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
+  std::thread loader;
+  if (!cfg.start_free) {
+    loader = std::thread([&] {
+      try {
+        std::vector<std::string> open_options{"preload-codecs=on"};
+        open_options.insert(open_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
+        open_options.emplace_back("preview=off");
+        std::vector<const char*> ptrs;
+        for (const std::string& o : open_options) ptrs.push_back(o.c_str());
+        tela_engine* eng = tela_open(ptrs.data(), int(ptrs.size()));
+        if (!eng) throw std::runtime_error(tela_error(nullptr));
+        tela_output_spec init_spec{};
+        tela_get_output_spec(eng, &init_spec);
+        {
+          std::lock_guard<std::mutex> rlk(st.render_mu);
+          st.engine = eng;
+          st.live_engine.store(eng, std::memory_order_release);
+          st.policy.startup_family = init_spec.family ? init_spec.family : "";
+          st.policy.startup_checkpoint = parse::utf8_from_path(engine::resolved_checkpoint(st.engine));
+          st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
+        }
+        const std::string loaded_name =
+            !st.policy.startup_checkpoint.empty()
+                ? parse::utf8_from_path(parse::path_from_utf8(st.policy.startup_checkpoint).filename())
+                : engine::render_meta(eng).model;
+        engine::ModelSpec sp{};
+        if (!st.policy.startup_checkpoint.empty()) {
+          if (auto p = probe_cached(parse::path_from_utf8(st.policy.startup_checkpoint))) sp = p->spec;
+        }
+        else sp = {init_spec.family ? init_spec.family : "", 0, 16, init_spec.latent_c, init_spec.fps, init_spec.fps > 0.f, false};
+        {
+          std::lock_guard<std::mutex> rlk(st.render_mu);
+          st.policy.startup_is_upscaler = sp.is_upscaler;
+          st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
+        }
+        { std::lock_guard<std::mutex> lk(meta_mu); active_model = loaded_name; startup_spec = sp; }
+        if (!loaded_name.empty()) server.set_default_model(loaded_name);
+        server.set_ready(true);
+        const std::string preset = engine::resolved_preset_label(eng);
+        if (preset.empty()) {
+          log("serve", std::format("ready model={} ready_s={:.2f}", loaded_name, since_ms(start_tp) / 1000.0));
+        } else {
+          log("serve", std::format("ready model={} preset={} ready_s={:.2f}", loaded_name, preset,
+                                   since_ms(start_tp) / 1000.0));
+        }
+      } catch (...) {
+        load_error = std::current_exception();
+        g_stop.store(true, std::memory_order_release);
       }
-      const std::string loaded_name =
-          !st.policy.startup_checkpoint.empty()
-              ? parse::utf8_from_path(parse::path_from_utf8(st.policy.startup_checkpoint).filename())
-              : engine::render_meta(eng).model;
-      engine::ModelSpec sp{};
-      if (!st.policy.startup_checkpoint.empty()) {
-        if (auto p = probe_cached(parse::path_from_utf8(st.policy.startup_checkpoint))) sp = p->spec;
-      }
-      else sp = {init_spec.family ? init_spec.family : "", 0, 16, init_spec.latent_c, init_spec.fps, init_spec.fps > 0.f, false};
-      {
-        std::lock_guard<std::mutex> rlk(st.render_mu);
-        st.policy.startup_is_upscaler = sp.is_upscaler;
-        st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
-      }
-      { std::lock_guard<std::mutex> lk(meta_mu); active_model = loaded_name; startup_spec = sp; }
-      if (!loaded_name.empty()) server.set_default_model(loaded_name);
-      server.set_ready(true);
-      const std::string preset = engine::resolved_preset_label(eng);
-      if (preset.empty()) {
-        log("serve", std::format("ready model={} ready_s={:.2f}", loaded_name, since_ms(start_tp) / 1000.0));
-      } else {
-        log("serve", std::format("ready model={} preset={} ready_s={:.2f}", loaded_name, preset,
-                                 since_ms(start_tp) / 1000.0));
-      }
-    } catch (...) {
-      load_error = std::current_exception();
-      g_stop.store(true, std::memory_order_release);
-    }
-  });
+    });
+  }
   const ScopeGuard join_loader{[&] {
     g_stop.store(true, std::memory_order_release);
     if (loader.joinable()) loader.join();
@@ -493,7 +555,11 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
     else if (key == "log-format") { cfg.log_format = ascii_lower(cur.need(key, eq)); if (cfg.log_format != "text" && cfg.log_format != "json") usage("--log-format must be text or json"); }
     else if (key == "allow-local-paths") cfg.allow_local_paths = eq ? parse::toggle(key, *eq) : true;
     else if (key == "allow-legacy-render") cfg.allow_legacy_render = eq ? parse::toggle(key, *eq) : true;
-    else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
+    else if (key == "start-free") cfg.start_free = eq ? parse::toggle(key, *eq) : true;
+    else if (key == "idle-unload-seconds") {
+      cfg.idle_unload_seconds = parse_flag_int<int>(key, cur.need(key, eq));
+      if (cfg.idle_unload_seconds < 0) usage("--idle-unload-seconds must be 0 or more");
+    } else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, video_flags)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   cfg.api_key = auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));

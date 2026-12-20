@@ -40,6 +40,8 @@ struct ServeConfig {
   std::size_t max_image_artifacts = k_max_image_artifacts;
   bool allow_local_paths = false;
   bool allow_legacy_render = false;
+  bool start_free = false;
+  int idle_unload_seconds = 0;
   std::vector<std::string> engine_options;
   engine::VideoEncodeOptions video_encode{};
 };
@@ -103,6 +105,8 @@ struct RenderBackend {
   bool preload_codecs = true;
   bool strict_fastpath = false;
   bool initially_ready = true;
+  bool start_free = false;
+  std::int64_t idle_unload_ms = 0;
 };
 
 bool has_header_crlf(std::string_view value) noexcept;

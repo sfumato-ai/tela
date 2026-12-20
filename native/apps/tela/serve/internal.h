@@ -99,12 +99,18 @@ struct ServerCore {
   std::thread listen_thread;
 
   std::atomic<bool> ready{true}, draining{false};
-  std::atomic<int> active_image_renders{0};
   std::atomic<std::uint64_t> seq{0}, renders{0}, requests_total{0};
 
   std::mutex jobs_mu;
-  std::condition_variable jobs_cv, events_cv;
+  std::condition_variable jobs_cv, events_cv, idle_cv;
   bool worker_stop = false;
+  int active_sync_renders = 0;
+  int active_video_renders = 0;
+  bool vram_loaded = true;
+  bool unload_in_progress = false;
+  Clock::time_point last_idle_tp = Clock::now();
+  std::uint64_t render_epoch = 0;
+  std::uint64_t idle_unloads = 0;
   std::map<std::string, std::shared_ptr<VideoRecord>> jobs;
   std::deque<std::string> job_order, queue;
   std::thread worker;
@@ -132,6 +138,12 @@ struct ServerCore {
   }
 
   std::pair<int, int> count_active_jobs();
+  void begin_sync_render();
+  void end_sync_render() noexcept;
+  std::uint64_t current_render_epoch();
+  void mark_vram_freed(std::uint64_t epoch_before) noexcept;
+  bool is_vram_loaded();
+  void on_ready_changed(bool is_ready);
   std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<VideoRecord>& rec);
   std::vector<nlohmann::json> list_videos(bool asc);
   std::optional<nlohmann::json> get_video_json(const std::string& id);
@@ -143,6 +155,14 @@ struct ServerCore {
   std::optional<ImageArtifact> find_image_artifact(const std::string& id);
   void run_video_worker();
   void stop_worker() noexcept;
+};
+
+struct SyncRenderGuard {
+  ServerCore& core;
+  explicit SyncRenderGuard(ServerCore& c) : core(c) { core.begin_sync_render(); }
+  ~SyncRenderGuard() noexcept { core.end_sync_render(); }
+  SyncRenderGuard(const SyncRenderGuard&) = delete;
+  SyncRenderGuard& operator=(const SyncRenderGuard&) = delete;
 };
 
 }
