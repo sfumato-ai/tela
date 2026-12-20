@@ -269,10 +269,36 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
            {"explicit_model", "explicit_model.safetensors"},
            {"startup.safetensors", "startup.safetensors"},
        }) {
-    const std::string body = nlohmann::json{{"prompt", "hi"}, {"cfg", 2.5}, {"model", req_model}}.dump();
+    const std::string body =
+        nlohmann::json{{"prompt", "hi"}, {"prompt_neg", "blurry"}, {"cfg", 2.5}, {"model", req_model}}.dump();
     const auto r = http.Post("/v1/images/generations", body, "application/json");
-    require(r && r->status == 200 && last_job.model == want_id && std::fabs(last_job.cfg - 2.5f) < 1e-6f,
-            "images/generations explicit model+cfg returns 200");
+    require(r && r->status == 200 && last_job.model == want_id && std::fabs(last_job.cfg - 2.5f) < 1e-6f &&
+                last_job.prompt_neg == "blurry",
+            "images/generations explicit model+cfg+prompt_neg returns 200");
+  }
+
+  for (const char* endpoint : {"/v1/images/generations", "/v1/videos"}) {
+    for (const nlohmann::json& bad_body : std::vector<nlohmann::json>{
+             {{"prompt", "hi"}, {"cfg", 2.5}},
+             {{"prompt", "hi"}, {"cfg", 2.5}, {"prompt_neg", ""}},
+             {{"prompt", "hi"}, {"cfg", 2.5}, {"prompt_neg", "   \t\n  "}},
+             {{"prompt", "hi"}, {"options", nlohmann::json::array({"cfg=3.0"})}},
+         }) {
+      const auto r = http.Post(endpoint, bad_body.dump(), "application/json");
+      require(r && r->status == 400 && nlohmann::json::parse(r->body)["error"]["param"] == "prompt_neg",
+              std::string(endpoint) + " rejects H3 cfg>1 without prompt_neg with HTTP 400: " +
+                  (r ? r->body : "null"));
+    }
+    const auto r_cfg1 = http.Post(endpoint, nlohmann::json{{"prompt", "hi"}, {"cfg", 1.0}}.dump(), "application/json");
+    require(r_cfg1 && (r_cfg1->status == 200 || r_cfg1->status == 202),
+            std::string(endpoint) + " allows cfg==1.0 without prompt_neg");
+  }
+
+  {
+    const auto r_vid_ok = http.Post(
+        "/v1/videos", nlohmann::json{{"prompt", "hi"}, {"cfg", 3.0}, {"prompt_neg", "artifacts"}}.dump(),
+        "application/json");
+    require(r_vid_ok && r_vid_ok->status == 202, "/v1/videos accepts H3 cfg>1 with non-empty prompt_neg");
   }
 
   const std::string data_uri = "data:image/png;base64," + cli::base64::encode(fake_png);
@@ -331,6 +357,56 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
             std::string("local path ref rejected with HTTP 400 param=refs for ") + missing);
   }
   server.stop();
+
+  {
+    const engine::Family* seedvr2_fam = nullptr;
+    const engine::Family* ideogram4_fam = nullptr;
+    for (const engine::Family& f : engine::families()) {
+      if (std::string_view(f.name) == "seedvr2") seedvr2_fam = &f;
+      if (std::string_view(f.name) == "ideogram4") ideogram4_fam = &f;
+    }
+    require(seedvr2_fam != nullptr && ideogram4_fam != nullptr, "seedvr2 and ideogram4 families registered");
+    cli::RenderBackend mm_backend;
+    mm_backend.default_model = "seedvr2.safetensors";
+    mm_backend.models_dir = tmp.dir / "models";
+    mm_backend.work_dir = tmp.dir / "work_mm";
+    mm_backend.list_models = [] {
+      return nlohmann::json{
+          {"object", "list"},
+          {"data",
+           nlohmann::json::array({{{"id", "seedvr2.safetensors"}, {"object", "model"}},
+                                  {{"id", "ideogram4.safetensors"}, {"object", "model"}}})}};
+    };
+    mm_backend.resolve_family = [seedvr2_fam, ideogram4_fam](std::string_view model) -> const engine::Family* {
+      return model.find("ideogram4") != std::string_view::npos ? ideogram4_fam : seedvr2_fam;
+    };
+    mm_backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn&) -> cli::RenderResult {
+      write_bytes_file(job.out, fake_png);
+      return {.out = job.out, .frames = 1, .width = 512, .height = 512};
+    };
+    cli::HttpServer mm_server(std::move(mm_backend), "127.0.0.1", 0, 4);
+    mm_server.start();
+    httplib::Client mm_http("127.0.0.1", mm_server.port());
+
+    const auto r_s2_img = mm_http.Post(
+        "/v1/images/generations",
+        nlohmann::json{{"prompt", "upscale"}, {"model", "seedvr2.safetensors"}, {"cfg", 2.0}}.dump(),
+        "application/json");
+    require(r_s2_img && r_s2_img->status == 200, "SeedVR2 cfg>1 without prompt_neg is NOT rejected on /v1/images");
+    const auto r_s2_vid = mm_http.Post(
+        "/v1/videos",
+        nlohmann::json{{"prompt", "upscale"}, {"model", "seedvr2.safetensors"}, {"cfg", 2.0}}.dump(),
+        "application/json");
+    require(r_s2_vid && r_s2_vid->status == 202, "SeedVR2 cfg>1 without prompt_neg is NOT rejected on /v1/videos");
+
+    const auto r_ig4 = mm_http.Post(
+        "/v1/images/generations",
+        nlohmann::json{{"prompt", "hi"}, {"model", "ideogram4.safetensors"}, {"cfg", 2.5}, {"prompt_neg", "blurry"}}
+            .dump(),
+        "application/json");
+    require(r_ig4 && r_ig4->status == 400, "Ideogram4 rejects cfg>1 with HTTP 400 via forwarded cfg option");
+    mm_server.stop();
+  }
 }
 
 }

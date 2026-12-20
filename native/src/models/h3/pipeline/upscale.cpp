@@ -463,6 +463,7 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
       g2, wplan2,
       {.has_dwd_adapter = !opts.dwd_adapter.empty(),
        .cfg_scale = eff2.cfg_scale,
+       .prompt_neg = eff2.prompt_neg ? std::string_view(eff2.prompt_neg) : std::string_view{},
        .keyframe_until = pack2.keyframe_until,
        .ref_tokens_mode = opts.codec_opsd.mode,
        .has_ref_mask = !opts.codec_opsd.ref_mask.empty(),

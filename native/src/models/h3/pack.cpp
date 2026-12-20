@@ -204,7 +204,9 @@ std::span<const Sheet> encoded_sheets(const Encoded& e) {
 }
 
 void set_cfg_fields(model::Request& r, const Encoded& e, float cfg_scale) {
-  if (cfg_scale > 1.0f && !e.prompt_neg.states.empty()) {
+  if (cfg_scale > 1.0f) {
+    if (e.prompt_neg.states.empty() || e.prompt_neg.tags.empty())
+      fail("pack: --cfg > 1.0 requires an encoded negative prompt (--prompt-neg)");
     r.text_uncond = e.prompt_neg.states;
     r.layout_uncond = build_uncond_layout(r.layout, e.prompt_neg);
     if (r.layout_no_kf.rows > 0) r.layout_uncond_no_kf = build_uncond_layout(r.layout_no_kf, e.prompt_neg);
@@ -1285,6 +1287,8 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
                   [](const engine::GuideClipSpec& gc) { return gc.mode == engine::AnchorMode::cond; });
   if (c.has_dwd_adapter && c.cfg_scale > 1.0f)
     fail("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
+  if (c.cfg_scale > 1.0f && parse::trim(c.prompt_neg).empty())
+    throw ValidationError("cfg: --cfg > 1.0 requires a non-empty --prompt-neg (negative prompt)", "prompt-neg");
   if (c.ref_tokens_mode == RefTokensMode::pcrg && !g.guides.empty() && g.guides[0].is_prompt_only)
     fail("--ref-tokens pcrg needs VAE rows, but the first guide is :prompt; use --ref-tokens full or codec");
   if (g.guides.size() > 1) {

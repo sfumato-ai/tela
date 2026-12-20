@@ -769,6 +769,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
       s.geometry, s.wplan,
       {.has_dwd_adapter = !opts.dwd_adapter.empty() && !s.two_stage.active,
        .cfg_scale = s.eff.cfg_scale,
+       .prompt_neg = s.eff.prompt_neg ? std::string_view(s.eff.prompt_neg) : std::string_view{},
        .keyframe_until = s.eff_pack.keyframe_until,
        .ref_tokens_mode = opts.codec_opsd.mode,
        .has_ref_mask = !opts.codec_opsd.ref_mask.empty(),
