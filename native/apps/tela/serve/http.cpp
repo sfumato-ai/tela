@@ -261,9 +261,10 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
         (live_up_spec ? live_up_spec->supports_streaming_sink : live_spec.supports_streaming_sink) &&
         !is_image_out && dub_source_video(eff).empty();
 
+    const std::atomic<bool>* cancel = engine::cancel_flag(st.engine);
     std::unique_ptr<engine::VideoReader> stream_reader;
     if (can_stream_source) {
-      stream_reader = std::make_unique<engine::VideoReader>(refs.guides[0].path);
+      stream_reader = std::make_unique<engine::VideoReader>(refs.guides[0].path, cancel);
     } else if (pre_stream_source && !refs.guides.empty()) {
       media.clips.push_back(engine::read_clip(refs.guides[0].path, job.frames > 0 ? job.frames + 32 : 0,
                                               standalone_http_upscale ? 0.0 : 24.0));
@@ -274,6 +275,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     if (can_stream_sink) {
       engine::VideoWriterOptions wopts;
       wopts.encode = encode;
+      wopts.cancel = cancel;
       if (!job.last_frame_out.empty()) wopts.save_last_frame_png = parse::path_from_utf8(job.last_frame_out);
       if (stream_reader && stream_reader->probe().has_audio) {
         wopts.default_audio = {engine::AudioSourceKind::copy_from_file, refs.guides[0].path,

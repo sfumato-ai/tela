@@ -455,8 +455,8 @@ bool render_stream(tela_engine* engine, const tela_inputs& inputs, const RenderI
   }
 }
 
-bool last_render_streamed(const tela_engine* engine) noexcept {
-  return engine && engine->last_result.streamed_output;
+const std::atomic<bool>* cancel_flag(const tela_engine* engine) noexcept {
+  return engine ? &engine->cancelled : nullptr;
 }
 
 ModelSpec active_model_spec(const tela_engine* engine) noexcept {

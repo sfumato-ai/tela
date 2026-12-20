@@ -158,6 +158,7 @@ bool probe_nvenc_1frame(const std::string& ffmpeg_bin, const VideoEncodeOptions&
     if (auto it = cache.find(key); it != cache.end()) return it->second;
   }
 
+  if (cancel && cancel->load(std::memory_order_acquire)) fail("cancelled");
   bool ok = false;
   try {
     Args args = {ffmpeg_bin, "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
@@ -176,8 +177,10 @@ bool probe_nvenc_1frame(const std::string& ffmpeg_bin, const VideoEncodeOptions&
     }
     ok = (proc.finish(0, cancel) == 0);
   } catch (...) {
+    if (cancel && cancel->load(std::memory_order_acquire)) throw;
     ok = false;
   }
+  if (cancel && cancel->load(std::memory_order_acquire)) fail("cancelled");
 
   std::lock_guard<std::mutex> lk(mu);
   if (cache.find(key) == cache.end()) {

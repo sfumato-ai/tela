@@ -10,11 +10,13 @@
 #include "shots.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -698,9 +700,10 @@ void run_clips(const RenderCli& cli) {
       std::vector<engine::Clip> run_clips_vec;
       std::unique_ptr<engine::VideoReader> stream_reader;
       fs::path stream_guide_path;
+      const std::atomic<bool>* cancel = engine::cancel_flag(engine.handle);
       if (can_stream_source) {
         stream_guide_path = is_batch ? cli.batch_guides[i] : cli.refs.guides[0].path;
-        stream_reader = std::make_unique<engine::VideoReader>(stream_guide_path);
+        stream_reader = std::make_unique<engine::VideoReader>(stream_guide_path, cancel);
       } else {
         if (i == 0) {
           if (pre_stream_source && !init_refs.guides.empty()) {
@@ -729,31 +732,54 @@ void run_clips(const RenderCli& cli) {
                                             cli.spec.width, cli.spec.height, eff_frames, cli.spec.seed,
                                             cli.spec.prompt_neg, cli.spec.cfg);
 
-      std::shared_ptr<output_name::ReservedPath> stream_reserved;
-      std::unique_ptr<engine::VideoWriter> stream_writer;
+      struct DeferredCliVideoSink final : public engine::FrameSink {
+        std::function<output_name::ReservedPath(int, int, int)> reserve_fn;
+        std::function<std::string(int, int, int)> metadata_fn;
+        engine::VideoWriterOptions base_opts;
+        std::shared_ptr<output_name::ReservedPath> reserved;
+        std::optional<engine::VideoWriter> writer;
+        void open(int w, int h, int expected_frames, double fps, const engine::VideoAudioSource& audio,
+                  int fps_num, int fps_den) override {
+          reserved = std::make_shared<output_name::ReservedPath>(reserve_fn(w, h, expected_frames));
+          engine::VideoWriterOptions wopts = base_opts;
+          if (metadata_fn) wopts.metadata_comment = metadata_fn(w, h, expected_frames);
+          writer.emplace(reserved->path(), std::move(wopts));
+          writer->open(w, h, expected_frames, fps, audio, fps_num, fps_den);
+        }
+        void write_frame(const std::uint8_t* rgb) override { writer->write_frame(rgb); }
+        void finish() override {
+          if (writer) writer->finish();
+        }
+      };
+
+      std::unique_ptr<DeferredCliVideoSink> stream_sink;
       if (can_stream_sink) {
         flush_write();
-        stream_reserved = std::make_shared<output_name::ReservedPath>(output_name::reserve(out_spec, pre_fields));
-        const RenderSpec pre_resolved = make_resolved_spec(
-            cli.spec, meta, engine.handle, pre_fields.width, pre_fields.height, pre_fields.frames,
-            is_batch ? &cli.batch_guides[i] : nullptr);
-        engine::VideoWriterOptions wopts;
-        wopts.encode = cli.spec.video_encode;
-        if (cli.metadata == MetadataMode::embed) wopts.metadata_comment = spec_to_json(pre_resolved).dump();
-        if (stream_reader && stream_reader->probe().has_audio) {
-          wopts.default_audio = {engine::AudioSourceKind::copy_from_file, stream_guide_path,
-                                 stream_reader->probe().audio_codec, {}};
+        stream_sink = std::make_unique<DeferredCliVideoSink>();
+        stream_sink->reserve_fn = [&](int w, int h, int f) {
+          return output_name::reserve(out_spec, make_fields(i, meta, w, h, f));
+        };
+        if (cli.metadata == MetadataMode::embed) {
+          const fs::path* guide_ptr = is_batch ? &cli.batch_guides[i] : nullptr;
+          stream_sink->metadata_fn = [&, guide_ptr](int w, int h, int f) {
+            return spec_to_json(make_resolved_spec(cli.spec, meta, engine.handle, w, h, f, guide_ptr)).dump();
+          };
         }
-        stream_writer = std::make_unique<engine::VideoWriter>(stream_reserved->path(), std::move(wopts));
+        stream_sink->base_opts.encode = cli.spec.video_encode;
+        stream_sink->base_opts.cancel = cancel;
+        if (stream_reader && stream_reader->probe().has_audio) {
+          stream_sink->base_opts.default_audio = {engine::AudioSourceKind::copy_from_file, stream_guide_path,
+                                                  stream_reader->probe().audio_codec, {}};
+        }
       }
 
-      const engine::RenderIO io{stream_reader.get(), stream_writer.get()};
+      const engine::RenderIO io{stream_reader.get(), stream_sink.get()};
       bool had_preview = false;
       bool streamed_output = false;
       const tela_outputs out = render_with_hud(engine, inputs, hud_name, cli.preview_scale, detach, had_preview,
                                                &out_spec, &pre_fields, io, &streamed_output);
       if (stream_reader) stream_reader->close();
-      if (stream_writer && streamed_output) stream_writer->finish();
+      if (stream_sink && streamed_output) stream_sink->finish();
 
       tela_output_spec out_meta{};
       tela_get_output_spec(engine.handle, &out_meta);
@@ -761,11 +787,10 @@ void run_clips(const RenderCli& cli) {
       flush_write();
 
       std::shared_ptr<output_name::ReservedPath> reserved;
-      if (streamed_output && stream_reserved) {
-        reserved = std::move(stream_reserved);
+      if (streamed_output && stream_sink && stream_sink->reserved) {
+        reserved = std::move(stream_sink->reserved);
       } else {
-        stream_writer.reset();
-        stream_reserved.reset();
+        stream_sink.reset();
         const output_name::Fields post_fields =
             is_latent_out ? pre_fields : make_fields(i, meta, out.width, out.height, out.frame_count);
         reserved = std::make_shared<output_name::ReservedPath>(output_name::reserve(out_spec, post_fields));
@@ -888,6 +913,7 @@ void run_shots(const RenderCli& cli) {
         if (can_stream_shot_sink) {
           engine::VideoWriterOptions wopts;
           wopts.encode = cli.spec.video_encode;
+          wopts.cancel = engine::cancel_flag(engine.handle);
           wopts.save_last_frame_png = ctx.last_frame_png;
           shot_writer = std::make_unique<engine::VideoWriter>(ctx.shot_mp4, std::move(wopts));
         }

@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "engine/options.h"
@@ -11,6 +12,8 @@
 #include "models/relayvsr/options.h"
 #include "models/relayvsr/pipeline.h"
 #include "models/relayvsr/schedule.h"
+
+#include <nlohmann/json.hpp>
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -369,6 +372,46 @@ void test_pipeline_streaming_end_to_end(const fs::path& root, const fs::path& di
     require(out_clip.count == t_in && out_clip.width == w_in * 2 && out_clip.height == h_in * 2 &&
                 out_clip.audio_samples > 0,
             "streamed MP4 output has exact frame count, 2x dimensions, and preserved audio");
+
+    const fs::path exe_dir = os::executable_dir();
+    const fs::path tela_bin = fs::exists(exe_dir / "tela.exe") ? (exe_dir / "tela.exe") : (exe_dir / "tela");
+    if (fs::exists(tela_bin)) {
+      const fs::path cli_dir = root / "cli_out";
+      fs::create_directories(cli_dir);
+      const std::vector<std::string> argv = {
+          parse::utf8_from_path(tela_bin),
+          "render",
+          "--upscaler",
+          "relayvsr:x2:interval=8",
+          "-i",
+          parse::utf8_from_path(in_mp4),
+          "--models",
+          parse::utf8_from_path(root),
+          "--name",
+          "up_%w%x%h%",
+          "-o",
+          parse::utf8_from_path(cli_dir),
+          "--metadata",
+          "embed",
+          "--cuda-graph=off",
+          "--seed",
+          "42",
+      };
+      os::Process proc(argv, false, true, true);
+      const std::vector<std::uint8_t> cli_log = proc.read_all();
+      const int cli_rc = proc.finish();
+      require(cli_rc == 0,
+              "CLI streamed relayvsr render exited 0: " + std::string(cli_log.begin(), cli_log.end()));
+      const fs::path expected_mp4 = cli_dir / "up_64x64.mp4";
+      require(fs::exists(expected_mp4),
+              "CLI streamed output resolved %w%x%h% to post-upscale 64x64 filename");
+      const std::optional<std::string> comment = engine::read_media_comment(expected_mp4);
+      require(comment.has_value(), "CLI streamed MP4 embedded metadata comment");
+      const nlohmann::json meta_j = nlohmann::json::parse(*comment);
+      require(meta_j.at("width").get<int>() == w_in * 2 && meta_j.at("height").get<int>() == h_in * 2 &&
+                  meta_j.at("frames").get<int>() == t_in,
+              "CLI streamed MP4 metadata has exact post-upscale width/height/frames: " + *comment);
+    }
   }
 
   {

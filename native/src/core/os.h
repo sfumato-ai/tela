@@ -135,7 +135,7 @@ class Process {
   int in_ = -1;
   int out_ = -1;
 #endif
-  std::unique_ptr<StderrState> err_;
+  std::shared_ptr<StderrState> err_;
 };
 
 void* alloc_host(std::size_t bytes);

@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -365,11 +366,21 @@ void test_nvenc_auto_probe_and_cache(const fs::path& dir) {
           "\"\n"
           "is_nvenc=0\n"
           "is_lossless=0\n"
+          "is_slow=0\n"
           "for a in \"$@\"; do\n"
           "  if [ \"$a\" = \"h264_nvenc\" ]; then is_nvenc=1; fi\n"
           "  if [ \"$a\" = \"lossless\" ]; then is_lossless=1; fi\n"
+          "  if [ \"$a\" = \"112x64\" ]; then is_slow=1; fi\n"
           "done\n"
           "cat > /dev/null\n"
+          "if [ \"$is_slow\" = \"1\" ] && [ ! -f \"" +
+          parse::utf8_from_path(dir / "slow_done.flag") +
+          "\" ]; then\n"
+          "  : > \"" +
+          parse::utf8_from_path(dir / "slow_done.flag") +
+          "\"\n"
+          "  sleep 2\n"
+          "fi\n"
           "if [ \"$is_nvenc\" = \"1\" ] && [ \"$is_lossless\" = \"1\" ]; then\n"
           "  echo 'nvenc lossless unsupported' >&2\n"
           "  exit 1\n"
@@ -407,6 +418,46 @@ void test_nvenc_auto_probe_and_cache(const fs::path& dir) {
     const perf::Snapshot snap = perf::state().snapshot();
     require(snap.note_count("nvenc_fallback") == 1, "nvenc_fallback perf note emitted on probe failure");
     w2.abort();
+  }
+
+  {
+    perf::RunScope scope;
+    std::atomic<bool> cancel{true};
+    engine::VideoWriterOptions cancel_opts;
+    cancel_opts.encode = {16, "yuv420p", "auto", "p4"};
+    cancel_opts.cancel = &cancel;
+    engine::VideoWriter w_cancel(dir / "nvenc_cancel.mp4", std::move(cancel_opts));
+    const std::string cerr = error_of([&] { w_cancel.open(96, 64, 1, 24.0); });
+    require(cerr.find("cancel") != std::string::npos, "cancelled NVENC probe throws cancellation: " + cerr);
+    require(perf::state().snapshot().note_count("nvenc_fallback") == 0,
+            "cancelled NVENC probe must not emit nvenc_fallback");
+
+    engine::VideoWriter w_after(dir / "nvenc_after_cancel.mp4", {{16, "yuv420p", "auto", "p4"}});
+    w_after.open(96, 64, 1, 24.0);
+    require(w_after.resolved_codec() == "h264_nvenc",
+            "cancelled NVENC probe must not poison cache for subsequent renders");
+    w_after.abort();
+
+    std::atomic<bool> mid_cancel{false};
+    std::thread canceller([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(80));
+      mid_cancel.store(true, std::memory_order_release);
+    });
+    engine::VideoWriterOptions mid_opts;
+    mid_opts.encode = {16, "yuv420p", "auto", "p4"};
+    mid_opts.cancel = &mid_cancel;
+    engine::VideoWriter w_mid(dir / "nvenc_mid_cancel.mp4", std::move(mid_opts));
+    const std::string merr = error_of([&] { w_mid.open(112, 64, 1, 24.0); });
+    canceller.join();
+    require(merr.find("cancel") != std::string::npos, "mid-probe cancelled NVENC throws cancellation: " + merr);
+    require(perf::state().snapshot().note_count("nvenc_fallback") == 0,
+            "mid-probe cancelled NVENC must not emit nvenc_fallback");
+
+    engine::VideoWriter w_after_mid(dir / "nvenc_after_mid_cancel.mp4", {{16, "yuv420p", "auto", "p4"}});
+    w_after_mid.open(112, 64, 1, 24.0);
+    require(w_after_mid.resolved_codec() == "h264_nvenc",
+            "mid-probe cancelled NVENC must not poison cache for subsequent renders");
+    w_after_mid.abort();
   }
 
   {

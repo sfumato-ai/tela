@@ -141,6 +141,15 @@ struct Process::StderrState {
     } catch (...) {
     }
   }
+
+  static void settle(std::shared_ptr<StderrState>& err, bool reaped) noexcept {
+    if (!err || !err->drainer.joinable()) return;
+    if (reaped) err->drainer.join();
+    else {
+      err->drainer.detach();
+      err.reset();
+    }
+  }
 };
 
 Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr,
@@ -187,7 +196,7 @@ Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pip
     }
 
     STARTUPINFOEXW si{};
-    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.cb = sizeof(si.StartupInfo);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.StartupInfo.hStdInput = pipe_stdin ? in_rd : GetStdHandle(STD_INPUT_HANDLE);
     si.StartupInfo.hStdOutput = pipe_stdout ? out_wr : GetStdHandle(STD_OUTPUT_HANDLE);
@@ -235,6 +244,7 @@ Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pip
         throw std::runtime_error(name_ + ": UpdateProcThreadAttribute failed (win32 error " + std::to_string(err) +
                                  ")");
       }
+      si.StartupInfo.cb = sizeof(si);
       si.lpAttributeList = attr_list;
       create_flags |= EXTENDED_STARTUPINFO_PRESENT;
       inherit = TRUE;
@@ -256,11 +266,20 @@ Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pip
   in_ = in_wr;
   out_ = out_rd;
   if (capture_stderr) {
-    err_ = std::make_unique<StderrState>();
-    StderrState* st = err_.get();
+    struct ErrRollback {
+      Process* self;
+      HANDLE& rd;
+      bool armed = true;
+      ~ErrRollback() noexcept {
+        if (!armed) return;
+        if (rd) CloseHandle(rd), rd = nullptr;
+        self->terminate();
+      }
+    } rollback{this, err_rd, true};
+    err_ = std::make_shared<StderrState>();
+    std::shared_ptr<StderrState> st = err_;
     HANDLE rd = err_rd;
-    err_rd = nullptr;
-    err_->drainer = std::thread([st, rd]() noexcept {
+    err_->drainer = std::thread([st = std::move(st), rd]() noexcept {
       char buf[4096];
       for (;;) {
         DWORD got = 0;
@@ -270,6 +289,8 @@ Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pip
       }
       CloseHandle(rd);
     });
+    err_rd = nullptr;
+    rollback.armed = false;
   }
 #else
   int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1};
@@ -294,19 +315,21 @@ Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pip
   }
   if (pipe_stdin) {
     posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO);
-    posix_spawn_file_actions_addclose(&actions, in[0]);
-    posix_spawn_file_actions_addclose(&actions, in[1]);
+    if (in[0] != STDIN_FILENO) posix_spawn_file_actions_addclose(&actions, in[0]);
+    if (in[1] != STDIN_FILENO) posix_spawn_file_actions_addclose(&actions, in[1]);
   }
   if (pipe_stdout) {
     posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
     if (merge_stderr) posix_spawn_file_actions_adddup2(&actions, out[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, out[0]);
-    posix_spawn_file_actions_addclose(&actions, out[1]);
+    if (out[0] != STDOUT_FILENO && (!merge_stderr || out[0] != STDERR_FILENO))
+      posix_spawn_file_actions_addclose(&actions, out[0]);
+    if (out[1] != STDOUT_FILENO && (!merge_stderr || out[1] != STDERR_FILENO))
+      posix_spawn_file_actions_addclose(&actions, out[1]);
   }
   if (capture_stderr) {
     posix_spawn_file_actions_adddup2(&actions, err[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, err[0]);
-    posix_spawn_file_actions_addclose(&actions, err[1]);
+    if (err[0] != STDERR_FILENO) posix_spawn_file_actions_addclose(&actions, err[0]);
+    if (err[1] != STDERR_FILENO) posix_spawn_file_actions_addclose(&actions, err[1]);
   }
   pid_t child = -1;
   const int rc = ::posix_spawnp(&child, c_args[0], &actions, nullptr, c_args.data(), environ);
@@ -327,10 +350,20 @@ Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pip
   }
   if (capture_stderr) {
     ::close(err[1]);
-    err_ = std::make_unique<StderrState>();
-    StderrState* st = err_.get();
+    struct ErrRollback {
+      Process* self;
+      int& fd;
+      bool armed = true;
+      ~ErrRollback() noexcept {
+        if (!armed) return;
+        if (fd >= 0) ::close(fd), fd = -1;
+        self->terminate();
+      }
+    } rollback{this, err[0], true};
+    err_ = std::make_shared<StderrState>();
+    std::shared_ptr<StderrState> st = err_;
     const int err_fd = err[0];
-    err_->drainer = std::thread([st, err_fd]() noexcept {
+    err_->drainer = std::thread([st = std::move(st), err_fd]() noexcept {
       char buf[4096];
       for (;;) {
         const ssize_t n = ::read(err_fd, buf, sizeof(buf));
@@ -340,6 +373,8 @@ Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pip
       }
       ::close(err_fd);
     });
+    err[0] = -1;
+    rollback.armed = false;
   }
 #endif
 }
@@ -381,6 +416,7 @@ Process::~Process() noexcept { terminate(); }
 
 void Process::terminate() noexcept {
   close_stdin();
+  bool reaped = true;
 #ifdef _WIN32
   if (out_) {
     CloseHandle(static_cast<HANDLE>(out_));
@@ -389,8 +425,8 @@ void Process::terminate() noexcept {
   if (process_) {
     HANDLE h = static_cast<HANDLE>(process_);
     if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0) {
-      (void)TerminateProcess(h, 1);
-      (void)WaitForSingleObject(h, INFINITE);
+      if (!TerminateProcess(h, 1) && WaitForSingleObject(h, 0) != WAIT_OBJECT_0) reaped = false;
+      else (void)WaitForSingleObject(h, INFINITE);
     }
     CloseHandle(h);
     process_ = nullptr;
@@ -413,16 +449,18 @@ void Process::terminate() noexcept {
         if (rc < 0 && errno == EINTR) rc = 0;
       }
       if (rc == 0) {
-        (void)::kill(child, SIGKILL);
-        do {
-          rc = ::waitpid(child, &status, 0);
-        } while (rc < 0 && errno == EINTR);
+        if (::kill(child, SIGKILL) != 0 && errno != ESRCH) reaped = false;
+        else {
+          do {
+            rc = ::waitpid(child, &status, 0);
+          } while (rc < 0 && errno == EINTR);
+        }
       }
     }
     pid_ = 0;
   }
 #endif
-  if (err_ && err_->drainer.joinable()) err_->drainer.join();
+  StderrState::settle(err_, reaped);
 }
 
 std::string Process::stderr_tail() const {
@@ -635,7 +673,7 @@ int Process::finish(int timeout_ms, const std::atomic<bool>* cancel) {
   close_stdin();
 #ifdef _WIN32
   if (!process_) {
-    if (err_ && err_->drainer.joinable()) err_->drainer.join();
+    StderrState::settle(err_, true);
     return -1;
   }
   const auto deadline = timeout_ms > 0 ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
@@ -682,7 +720,7 @@ int Process::finish(int timeout_ms, const std::atomic<bool>* cancel) {
   CloseHandle(static_cast<HANDLE>(process_));
   process_ = nullptr;
   if (out_) CloseHandle(static_cast<HANDLE>(out_)), out_ = nullptr;
-  if (err_ && err_->drainer.joinable()) err_->drainer.join();
+  StderrState::settle(err_, !term_failed);
   if (term_failed) throw std::runtime_error(name_ + ": TerminateProcess failed while waiting for exit");
   if (cancelled) return -1;
   if (wait == WAIT_FAILED) throw std::runtime_error(name_ + ": waiting for exit failed");
@@ -690,7 +728,7 @@ int Process::finish(int timeout_ms, const std::atomic<bool>* cancel) {
   return static_cast<int>(code);
 #else
   if (pid_ <= 0) {
-    if (err_ && err_->drainer.joinable()) err_->drainer.join();
+    StderrState::settle(err_, true);
     return -1;
   }
   int status = 0;
@@ -704,7 +742,7 @@ int Process::finish(int timeout_ms, const std::atomic<bool>* cancel) {
     if (::kill(static_cast<pid_t>(pid_), SIGKILL) != 0 && errno != ESRCH) {
       pid_ = 0;
       if (out_ >= 0) ::close(out_), out_ = -1;
-      if (err_ && err_->drainer.joinable()) err_->drainer.join();
+      StderrState::settle(err_, false);
       throw std::runtime_error(name_ + ": kill failed while waiting for exit");
     }
     do {

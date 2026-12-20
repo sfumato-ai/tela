@@ -8,6 +8,7 @@
 #include "models/common/spectral.h"
 #include "plan/plan.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -184,7 +185,7 @@ struct AudioStateView {
 };
 AudioStateView last_audio_state(const tela_engine* engine) noexcept;
 bool render_stream(tela_engine* engine, const tela_inputs& inputs, const RenderIO& io, tela_outputs& outputs);
-bool last_render_streamed(const tela_engine* engine) noexcept;
+const std::atomic<bool>* cancel_flag(const tela_engine* engine) noexcept;
 ModelSpec active_model_spec(const tela_engine* engine) noexcept;
 std::optional<ModelSpec> active_upscaler_spec(const tela_engine* engine) noexcept;
 enum class RefModKind : std::uint8_t { image, video, audio };

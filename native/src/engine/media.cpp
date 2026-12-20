@@ -7,6 +7,7 @@
 #include "models/common/fit.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
