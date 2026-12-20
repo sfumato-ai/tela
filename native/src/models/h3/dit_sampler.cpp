@@ -81,8 +81,11 @@ void mask_input_at(const Request& request, const Latents& latents, const EvalPoi
     const float sigma_v = std::max(eval.sigma, 1e-6f);
     audio_factor = (sigma_v / shift_sigma(sigma_v, request.shift_video, request.shift_audio)) / request.audio_scale;
   }
+  const float video_aug = request.prefix_noise_aug > 0.f
+                              ? pinned_video_timestep(request.prefix_noise_aug, eval.sigma, k_visual_pin)
+                              : request.visual_aug;
   steps::mask_input(x, latents.noise, latents.clean, latents.mask, x_in, latents.video_floats, latents.floats,
-                    request.visual_aug, audio_factor, stream,
+                    video_aug, audio_factor, stream,
                     diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion, false));
 }
 

@@ -160,6 +160,7 @@ Request build_window_request(const Request& base, const ContextWindow& win, bool
   r.cond_audio = win.cond_audio;
   r.visual_aug = base.visual_aug;
   r.audio_aug = base.audio_aug;
+  r.prefix_noise_aug = base.prefix_noise_aug;
   r.video_t = win.video_len;
   r.video_h = base.video_h;
   r.video_w = base.video_w;

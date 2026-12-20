@@ -21,6 +21,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -45,6 +46,15 @@ inline constexpr perf::OffReason k_off_spark_reblock{"spark_reblock", true},
     k_off_streamed_branch{"streamed_branch", true};
 
 inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidden};
+inline constexpr float k_visual_pin = 0.999f;
+
+inline float pinned_video_timestep(float prefix_noise_aug, float sigma_v, float default_pin = k_visual_pin) noexcept {
+  const float sv = std::max(sigma_v, 1e-6f);
+  const float t_v = 1.f - sv;
+  if (!(prefix_noise_aug > 0.f)) return std::max(t_v, default_pin);
+  const float sigma_pin = std::min(prefix_noise_aug, sv);
+  return std::max(t_v, std::min(default_pin, 1.f - sigma_pin));
+}
 
 struct DitGraphCache;
 struct ControlNet;
@@ -57,6 +67,7 @@ struct Request {
   std::vector<float> cond_video;
   std::vector<float> cond_audio;
   float visual_aug = 0, audio_aug = 0;
+  float prefix_noise_aug = 0.f;
   std::vector<float> video;
   int video_t = 0, video_h = 0, video_w = 0;
   std::vector<float> audio;

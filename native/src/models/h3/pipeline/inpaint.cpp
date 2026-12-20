@@ -111,6 +111,12 @@ CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& ef
 }
 
 void check_canvas_options(const model::Options& opts) {
+  if (opts.pack.prefix_noise_aug > 0.f &&
+      (opts.pack.is_lock_video || !opts.dub.empty() || !opts.canvas.empty() || !opts.mask.empty() ||
+       opts.pack.is_facefix))
+    throw engine::ValidationError(
+        "prefix-noise-aug: cannot be combined with --dub, --canvas, --mask, or --facefix",
+        "prefix-noise-aug");
   if (opts.pack.is_lock_video || !opts.dub.empty()) {
     if (!opts.canvas.empty())
       throw engine::ValidationError("dub: --dub cannot be combined with --canvas", "dub");

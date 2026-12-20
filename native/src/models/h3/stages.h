@@ -167,6 +167,7 @@ struct PackSettings {
   std::optional<double> sheet_megapixels;
   int sheet_short_edge = 0;
   float visual_aug = 0.999f, audio_aug = 1.f;
+  float prefix_noise_aug = 0.f;
   AudioMode audio_mode = AudioMode::forced;
   AudioWindow audio_window{};
   bool is_image_model = false;

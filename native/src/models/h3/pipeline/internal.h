@@ -176,6 +176,9 @@ bool carry_standalone_canvas_audio(bool skip_stage1_dit, bool has_canvas_audio, 
                                    engine::AudioWindow audio_window = {}) noexcept;
 engine::AudioMode stage2_audio_mode(model::LatentUpscaleMode mode, engine::AudioMode stage1_mode,
                                     bool has_audio_latent, engine::AudioWindow audio_window = {}) noexcept;
+engine::PackSettings stage2_pack_settings(const model::Options& opts, const TwoStagePlan& plan,
+                                          const engine::Geometry& stage1_geom, engine::PackSettings base,
+                                          bool has_stage1_audio);
 void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode audio_mode, int stage1_stop_step,
                              std::vector<float>& stage1_audio_state,
                              std::vector<std::vector<float>>& stage1_step_noise_audio,

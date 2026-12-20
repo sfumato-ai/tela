@@ -652,6 +652,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   const std::uint64_t seed = inputs.seed;
   r.text = e.prompt.states;
   r.visual_aug = settings.visual_aug, r.audio_aug = settings.audio_aug;
+  r.prefix_noise_aug = settings.prefix_noise_aug;
   r.video_t = g.video_t, r.video_h = g.height / latent_pixels, r.video_w = g.width / latent_pixels, r.audio_t = g.audio_t;
   const std::size_t video_floats = std::size_t(latent_channels) * r.video_t * r.video_h * r.video_w;
   const std::size_t audio_floats = std::size_t(audio_in) * audio_streams * r.audio_t;

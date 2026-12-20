@@ -235,6 +235,27 @@ engine::AudioMode stage2_audio_mode(model::LatentUpscaleMode mode, engine::Audio
   return stage1_mode;
 }
 
+engine::PackSettings stage2_pack_settings(const model::Options& opts, const TwoStagePlan& plan,
+                                          const engine::Geometry& stage1_geom, engine::PackSettings base,
+                                          bool has_stage1_audio) {
+  base.knots = plan.stage2_knots;
+  base.denoise = 1.0f;
+  base.resume_step = 0;
+  base.prefix_noise_aug = 0.f;
+  if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr) {
+    base.sampler = model::Sampler::euler;
+    base.visual_aug = model::k_refvsr_visual_aug;
+    base.audio_aug = 1.0f;
+  }
+  if (opts.latent_upscaler.stage2_sampler) base.sampler = *opts.latent_upscaler.stage2_sampler;
+  if (!base.sheet_megapixels && base.sheet_short_edge <= 0) {
+    base.sheet_megapixels = double(stage1_geom.width) * double(stage1_geom.height) / (1024.0 * 1024.0);
+  }
+  base.audio_mode =
+      stage2_audio_mode(opts.latent_upscaler.mode, base.audio_mode, has_stage1_audio, base.audio_window);
+  return base;
+}
+
 void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode audio_mode, int stage1_stop_step,
                              std::vector<float>& stage1_audio_state,
                              std::vector<std::vector<float>>& stage1_step_noise_audio,
@@ -456,27 +477,13 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   tela_inputs eff2 = s.eff;
   eff2.width = w2;
   eff2.height = h2;
-  engine::PackSettings pack2 = s.eff_pack;
-  pack2.knots = s.two_stage.stage2_knots;
-  pack2.denoise = 1.0f;
-  pack2.resume_step = 0;
-  if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr) {
-    pack2.sampler = model::Sampler::euler;
-    pack2.visual_aug = model::k_refvsr_visual_aug;
-    pack2.audio_aug = 1.0f;
-  }
-  if (opts.latent_upscaler.stage2_sampler) pack2.sampler = *opts.latent_upscaler.stage2_sampler;
-  if (!pack2.sheet_megapixels && pack2.sheet_short_edge <= 0) {
-    pack2.sheet_megapixels = double(s.geometry.width) * double(s.geometry.height) / (1024.0 * 1024.0);
-  }
   const bool has_canvas_audio = s.canvas.encode_audio_locked || !s.canvas.encoded.audio_latent.empty();
   const bool has_stage1_audio =
       s.geometry.audio_t > 0 &&
       (!s.two_stage.skip_stage1_dit ||
-       carry_standalone_canvas_audio(s.two_stage.skip_stage1_dit, has_canvas_audio, pack2.audio_mode,
-                                     pack2.audio_window));
-  pack2.audio_mode =
-      stage2_audio_mode(opts.latent_upscaler.mode, pack2.audio_mode, has_stage1_audio, pack2.audio_window);
+       carry_standalone_canvas_audio(s.two_stage.skip_stage1_dit, has_canvas_audio, s.eff_pack.audio_mode,
+                                     s.eff_pack.audio_window));
+  engine::PackSettings pack2 = stage2_pack_settings(opts, s.two_stage, s.geometry, s.eff_pack, has_stage1_audio);
   const bool drop_kf = pack2.keyframe_until > 0.f && pack2.knots.front() < pack2.keyframe_until;
   if (drop_kf) {
     pack2.pins.clear();
@@ -618,32 +625,17 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   const int s1_stop = s.two_stage.stage1_stop_after_step;
   std::vector<std::vector<float>> stage1_step_noise_audio = std::move(s.request.step_noise_audio);
 
-  if (!s.eff_pack.sheet_megapixels && s.eff_pack.sheet_short_edge <= 0) {
-    s.eff_pack.sheet_megapixels = double(s.geometry.width) * double(s.geometry.height) / (1024.0 * 1024.0);
-  }
   s.eff.width = s.two_stage.target_width;
   s.eff.height = s.two_stage.target_height;
   if (!standalone_refvsr) s.eff.seed += 1;
-  s.eff_pack.knots = s.two_stage.stage2_knots;
-  s.eff_pack.denoise = 1.0f;
-  s.eff_pack.resume_step = 0;
   const model::Sampler stage1_sampler = s.eff_pack.sampler;
-  if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr) {
-    s.eff_pack.sampler = model::Sampler::euler;
-    s.eff_pack.visual_aug = model::k_refvsr_visual_aug;
-    s.eff_pack.audio_aug = 1.0f;
-  }
+  if (opts.latent_upscaler.stage2_sampler && *opts.latent_upscaler.stage2_sampler != stage1_sampler)
+    log("latent_upscaler",
+        std::format("stage2 sampler={} (stage1 {})",
+                    parse::name_of(model::sampler_names, *opts.latent_upscaler.stage2_sampler),
+                    parse::name_of(model::sampler_names, stage1_sampler)));
+  s.eff_pack = stage2_pack_settings(opts, s.two_stage, s.geometry, std::move(s.eff_pack), !audio_vae.empty());
   s.eff_attn = stage2_attention(opts, s.eff_attn);
-  if (opts.latent_upscaler.stage2_sampler) {
-    if (*opts.latent_upscaler.stage2_sampler != stage1_sampler)
-      log("latent_upscaler",
-          std::format("stage2 sampler={} (stage1 {})",
-                      parse::name_of(model::sampler_names, *opts.latent_upscaler.stage2_sampler),
-                      parse::name_of(model::sampler_names, stage1_sampler)));
-    s.eff_pack.sampler = *opts.latent_upscaler.stage2_sampler;
-  }
-  s.eff_pack.audio_mode = stage2_audio_mode(opts.latent_upscaler.mode, s.eff_pack.audio_mode, !audio_vae.empty(),
-                                            s.eff_pack.audio_window);
 
   const bool stage2_mask_lock =
       s.canvas.active && !s.canvas.orig_mask.empty() && !opts.canvas.empty() && !is_latent_canvas_path(opts.canvas);

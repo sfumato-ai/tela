@@ -444,7 +444,7 @@ tela render --from hero.png --prompt "Same framing at golden hour" --size 1024x1
 - **Overlap blend modes (`--window-blend`):**
   - `auto` *(default)*: `pin` for unguided T2V/I2V, `average` for guided `--ref <video>` swaps.
   - `warmup[:steps[:carry]]`: runs `steps` sequential warm-up steps carrying `carry` frames on GPU, then finishes with MultiDiffusion averaging (`−52%` lower seam jumps vs `average`, 0 extra DiT passes, supports multi-speaker audio refs). The sequential count clamps to `--steps` (with `--steps 4`, use `warmup:2:5` or bare `warmup` to keep a blended tail).
-  - `pin[:carry]`: freezes carried overlap frames (`mask = 0`) sequentially with a 75 ms linear audio seam crossfade. Supports all 10 samplers, including multistep history solvers.
+  - `pin[:carry]`: freezes carried overlap frames (`mask = 0`) sequentially with a 75 ms linear audio seam crossfade. Supports all 10 samplers, including multistep history solvers. Pair with `--prefix-noise-aug <0..0.5>` (e.g. `0.05`–`0.10`) to apply asymmetric flow-matching noise augmentation to pinned video prefix frames (clamped to `min(aug, sigma)` and matching DiT AdaLN timesteps while leaving `--ref` images and output clean-pinning untouched).
   - `average`: joint MultiDiffusion pyramid averaging across overlaps (0-history samplers only).
 - **Few-step windowed runs (`--steps <= 4`):** Pass `--spark-reblock-reuse off` (~`+1%` DiT time) so sparse block ordering recomputes cleanly across windows without losing subject continuity.
 - **Per-window prompts & `:w<spec>` scoping:** Split beats with ` || ` (multi-line safe) or ` | ` (single-paragraph); extra windows repeat the last beat. Append `:w0`, `:w0-2`, or `:w0,2` (combinable with `:size`/`:match`/`:max` in either order) to scope image/video refs (and embedded audio) to listed 0-based windows while keeping `<Picture K>`/`<Video K>`/`<Audio K>` indices stable.
@@ -749,6 +749,7 @@ python3 tools/calibrate_plato_key.py \
 | `--refiner-residency <auto\|host>` | `auto` | H3 only: `host` keeps text refiner in ~1.5 GiB system RAM to free VRAM |
 | `--qkv-chunk <auto\|off\|N>` | `auto` | Chunked QKV (`auto` starts at 4096 rows above 32,768 tokens; explicit `N` multiple of 64) |
 | `--window-frames <N>`, `--window-overlap <N>`, `--window-blend <mode>`, `--window-rope <local\|global>` | `0`, `0`, `auto`, `local` | Context window length (snapped to `5k+2` latent span), overlap, blend mode (`auto`, `warmup[:steps[:carry]]`, `pin[:carry]`, `average`), and RoPE clock |
+| `--prefix-noise-aug <0..0.5>` | `0.0` | Asymmetric prefix noise augmentation for pinned video frames (`--extend` and `--window-blend pin`/`warmup`): injects `t_pin = max(1 - sigma, min(0.999, 1 - min(aug, sigma)))` into `mask_video == 0` inputs and video AdaLN modulation while keeping `--ref` images clean and `mask_output` pinned to clean latents; rejected with `--dub`, `--canvas`, `--mask`, `--facefix` |
 | `--preview <mode\|path>[:fps=<N>]`, `--preview-scale <0.5..4>` | `auto`, `1` | Live CLI HUD & TAEH3 neural preview (`auto`, `on`, `vae`, `linear`, `off`, or `<path>`) with optional `:fps=<N\|full>` and terminal scale factor |
 | `--device <idx>` | `0` | CUDA GPU index |
 
