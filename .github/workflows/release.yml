@@ -8,10 +8,43 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
+  check-ci:
+    name: Check main CI on exact SHA
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ci_verified: ${{ steps.probe.outputs.ci_verified }}
+    steps:
+      - id: probe
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ci_verified="false"
+          runs_json="$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=${{ github.sha }}&status=completed&per_page=10" 2>/dev/null || echo '{"workflow_runs":[]}')"
+          for run_id in $(jq -r '.workflow_runs[] | select(.conclusion == "success") | .id' <<< "$runs_json"); do
+            jobs_json="$(gh api "repos/${{ github.repository }}/actions/runs/${run_id}/jobs?per_page=100" 2>/dev/null || echo '{"jobs":[]}')"
+            linux_ok="$(jq '[.jobs[] | select((.name | startswith("Linux CPU Tests (GCC 13") and contains("Release")) and .conclusion == "success")] | length' <<< "$jobs_json")"
+            win_ok="$(jq '[.jobs[] | select((.name | startswith("Windows CPU Tests")) and .conclusion == "success")] | length' <<< "$jobs_json")"
+            lint_ok="$(jq '[.jobs[] | select(.name == "Static Lint & Python Tests" and .conclusion == "success")] | length' <<< "$jobs_json")"
+            if [[ "$linux_ok" -ge 1 && "$win_ok" -ge 1 && "$lint_ok" -ge 1 ]]; then
+              echo "Verified green CI run ${run_id} on exact SHA ${{ github.sha }} (Lint + Linux + Windows CPU tests passed)"
+              ci_verified="true"
+              break
+            fi
+          done
+          if [[ "$ci_verified" != "true" ]]; then
+            echo "No completed green native CI run found for exact SHA ${{ github.sha }}; release will build and run full CPU test suite."
+          fi
+          echo "ci_verified=${ci_verified}" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.os_label }} · ${{ matrix.cuda_tag }})
+    needs: check-ci
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
@@ -123,7 +156,7 @@ jobs:
           }
 
       - name: Install Windows ffmpeg (for media, serve RGBA mask, and sampler tests)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && needs.check-ci.outputs.ci_verified != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -185,6 +218,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          BUILD_TESTS="ON"
+          if [[ "${{ needs.check-ci.outputs.ci_verified }}" == "true" ]]; then
+            BUILD_TESTS="OFF"
+          fi
           EXTRA_FLAGS=(-DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer")
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             EXTRA_FLAGS+=(
@@ -205,15 +242,20 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DTELA_WARNINGS_AS_ERRORS=ON \
-            -DTELA_TESTS=ON \
+            -DTELA_TESTS="$BUILD_TESTS" \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
       - name: Build shipped binaries, shared libraries, and CPU tests
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/#[0-9]+:/{print "test_" $3}')
-          cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench "${cpu_targets[@]}"
+          if [[ "${{ needs.check-ci.outputs.ci_verified }}" == "true" ]]; then
+            echo "Exact SHA ${{ github.sha }} already passed CI; building shipped targets only (skipping 90 test binaries)."
+            cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench
+          else
+            mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/#[0-9]+:/{print "test_" $3}')
+            cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench "${cpu_targets[@]}"
+          fi
 
       - name: Static SASS register spill audit (${{ matrix.cuda_tag }})
         if: runner.os == 'Linux'
@@ -227,6 +269,7 @@ jobs:
           python3 scripts/check_spills.py build --strict-hot --baseline "$baseline" --json build/spills.json
 
       - name: Run CPU unit tests (zero skips allowed; codec gazer required)
+        if: needs.check-ci.outputs.ci_verified != 'true'
         shell: bash
         run: |
           set -euo pipefail
