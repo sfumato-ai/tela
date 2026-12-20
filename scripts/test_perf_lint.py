@@ -553,6 +553,84 @@ def test_stale_model_leak_allowlist() -> None:
             perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.update(orig_pdl)
 
 
+def test_overloaded_sys_helpers_and_deterministic_pdl_allowlist() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_overload_pdl_") as td:
+        root = Path(td)
+        # Overloaded __device__ helpers: 1st overload uses .sys PTX, 2nd same-name overload does not.
+        write_case(
+            root,
+            "native/src/kernels/moe/overload_sys.cu",
+            "\n".join(
+                [
+                    "__device__ void signal_sys(uint32_t* p, uint32_t v) {",
+                    '  asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v));',
+                    "}",
+                    "__device__ void signal_sys(int x) { (void)x; }",
+                    "__device__ uint32_t poll_sys(const uint32_t* p) {",
+                    '  uint32_t v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p)); return v;',
+                    "}",
+                    "__device__ uint32_t poll_sys(int x) { return uint32_t(x); }",
+                    "__global__ void pub(Args a, int tid) {",
+                    "  a.ctrl->meta = 1u;",
+                    "  signal_sys(&a.ctrl->ticket, 1u);",
+                    "}",
+                    "__global__ void sub(Args a, int tid) {",
+                    "  while (poll_sys(&a.ctrl->done) == 0u) {}",
+                    "  float x = __ldcv(a.out_host_dev + tid);",
+                    "  a.out_gpu[tid] = x;",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        hits, _ = perf_lint.scan_tree(root)
+        by_rule: dict[str, list[int]] = {}
+        for f in hits:
+            if f.file == "native/src/kernels/moe/overload_sys.cu":
+                by_rule.setdefault(f.rule, []).append(f.line)
+        assert by_rule.get("sys-release-plain-store") == [10], by_rule
+        assert by_rule.get("sys-acquire-weak-load") == [15], by_rule
+
+        # Deterministic PDL allowlist slicing (helper on line 1, kernel hits on lines 4 & 5 -> cap=2 reports line 5).
+        orig_ml = dict(perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST)
+        orig_pdl = dict(perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST)
+        try:
+            perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST.clear()
+            perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.clear()
+            rel_pdl = "native/src/kernels/moe/pdl_slice.cu"
+            perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.update({
+                rel_pdl: 2,
+                "native/src/kernels/moe/ghost_pdl.cu": 1,
+            })
+            write_case(
+                root,
+                rel_pdl,
+                "\n".join(
+                    [
+                        "__device__ int h(const int* p) { return __ldg(p); }",
+                        "__global__ void k(const int* p) {",
+                        "  pdl_wait();",
+                        "  int a = __ldg(p);",
+                        "  int b = __ldg(p + 1);",
+                        "  (void)(a + b + h(p));",
+                        "}",
+                        "void go(cudaStream_t s, const int* p) { pdl_launch(k, dim3(1), dim3(32), 0, s, true, p); }",
+                    ]
+                )
+                + "\n",
+            )
+            pdl_hits, _ = perf_lint.scan_tree(root, check_stale_allowlists=True)
+            reported = [f.line for f in pdl_hits if f.file == rel_pdl and f.rule == "pdl-noncoherent-ldg"]
+            assert reported == [5], f"expected deterministic slice reporting line [5], got {reported}"
+            stale_pdl = [f.file for f in pdl_hits if f.rule == "stale-pdl-ldg-allowlist"]
+            assert stale_pdl == ["native/src/kernels/moe/ghost_pdl.cu"], stale_pdl
+        finally:
+            perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST.clear()
+            perf_lint.MODEL_LEAK_LEGACY_ALLOWLIST.update(orig_ml)
+            perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.clear()
+            perf_lint.PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.update(orig_pdl)
+
+
 def test_cli_root_flag() -> None:
     rc = perf_lint.main(["--root", str(perf_lint.ROOT), "--strict"])
     assert rc == 0, f"perf_lint --root failed with rc={rc}"
@@ -584,10 +662,11 @@ def main() -> int:
     test_sys_mapped_host_coherence_rules()
     test_dead_l2_persist_member()
     test_stale_model_leak_allowlist()
+    test_overloaded_sys_helpers_and_deterministic_pdl_allowlist()
     test_cli_root_flag()
     test_empty_tree_fails_closed()
     test_live_repo_clean_and_counts_all_families()
-    print("PASS test_perf_lint (15/15)")
+    print("PASS test_perf_lint (16/16)")
     return 0
 
 

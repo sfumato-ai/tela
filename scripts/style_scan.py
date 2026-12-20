@@ -113,8 +113,7 @@ def _norm_rel(rel: str, pfx: str = "") -> str:
     return norm[len(norm_pfx) :] if norm_pfx and norm.startswith(norm_pfx) else norm
 
 
-def check_src_guardrails(rel: str, loc: int = 0, pfx: str = "") -> list[dict]:
-    _ = loc
+def check_src_guardrails(rel: str, pfx: str = "") -> list[dict]:
     trimmed = _norm_rel(rel, pfx)
     if not trimmed.startswith("src/"):
         return []
@@ -649,7 +648,7 @@ def scan_repo(
             elif style == 4:
                 four_space_files += 1
             hits = scan_cpp_file(rel, text, lines, sl, helper_defs, block_hashes, lut_hashes, body_hashes)
-            hits.extend(check_src_guardrails(rel, len(lines), pfx))
+            hits.extend(check_src_guardrails(rel, pfx))
         else:
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):

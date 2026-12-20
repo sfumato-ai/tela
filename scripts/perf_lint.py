@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
@@ -764,7 +764,7 @@ def _collect_sys_helpers(funcs: list[CudaFunc], comment_free: str) -> tuple[set[
     dev_bodies: dict[str, str] = {}
     for fn in funcs:
         if fn.kind == "__device__":
-            dev_bodies[fn.name] = comment_free[fn.body_start : fn.body_end]
+            dev_bodies[fn.name] = dev_bodies.get(fn.name, "") + "\n" + comment_free[fn.body_start : fn.body_end]
 
     rel_helpers = {nm for nm, body in dev_bodies.items() if SYS_RELEASE_RE.search(body)}
     acq_helpers = {nm for nm, body in dev_bodies.items() if SYS_ACQUIRE_RE.search(body)}
@@ -1552,17 +1552,17 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                 dev_by_name.setdefault(fn.name, []).append(fn)
         checked: list[CudaFunc] = list(pdl_in_file)
         seen_dev: set[str] = set()
-        queue: set[str] = set()
-        for fn in pdl_in_file:
-            queue |= fn.callees
+        queue: deque[str] = deque(sorted({c for fn in pdl_in_file for c in fn.callees}))
         while queue:
-            dname = queue.pop()
+            dname = queue.popleft()
             if dname in seen_dev or dname not in dev_by_name:
                 continue
             seen_dev.add(dname)
             for dfn in dev_by_name[dname]:
                 checked.append(dfn)
-                queue |= dfn.callees
+                for callee in sorted(dfn.callees):
+                    if callee not in seen_dev:
+                        queue.append(callee)
         mk_lines = masked_by_file[rel].splitlines()
         raw_lines = raw_lines_by_file[rel]
         seen_lines: set[int] = set()
@@ -1585,6 +1585,7 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                             "ld_ro_weight_* for immutable weights",
                         )
                     )
+        file_pdl_hits.sort(key=lambda f: f.line)
         pdl_ldg_counts[rel] = len(file_pdl_hits)
         cap = PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST.get(rel, 0)
         if len(file_pdl_hits) > cap:
@@ -1627,7 +1628,7 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                     Finding(
                         allow_rel,
                         1,
-                        "stale-model-leak-allowlist",
+                        "stale-pdl-ldg-allowlist",
                         "deleted or cleaned file still listed in PDL_NONCOHERENT_LDG_LEGACY_ALLOWLIST; remove stale entry",
                     )
                 )

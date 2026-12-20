@@ -256,8 +256,8 @@ def main() -> int:
             print(f"  report={report.get('rule_counts')}")
 
         checks += 1
-        win_slop = ss.check_src_guardrails(r"native\src\nn\math_utils.cpp", 10, pfx="native/")
-        win_fam = ss.check_src_guardrails(r"native\src\models\common\seedvr2_ops.cpp", 10, pfx="native/")
+        win_slop = ss.check_src_guardrails(r"native\src\nn\math_utils.cpp", pfx="native/")
+        win_fam = ss.check_src_guardrails(r"native\src\models\common\seedvr2_ops.cpp", pfx="native/")
         ok = any(h["rule"] == "slop_filename" for h in win_slop) and any(
             h["rule"] == "shared_family_filename" for h in win_fam
         )
