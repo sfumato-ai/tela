@@ -9,6 +9,7 @@
 #include "models/h3/options.h"
 #include "render_spec.h"
 #include "serve.h"
+#include "shots.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -2623,6 +2624,184 @@ void test_start_free_and_idle_unload() {
   server.stop();
 }
 
+void test_serve_multishot_and_cli_parity() {
+  const TempDir tmp("tela_serve_shots");
+  const fs::path work_dir = tmp.dir / "work";
+
+  auto count_shot_temp_dirs = [&] {
+    std::size_t n = 0;
+    std::error_code ec;
+    if (!fs::is_directory(work_dir, ec)) return n;
+    for (const auto& entry : fs::directory_iterator(work_dir, ec)) {
+      if (entry.is_directory(ec) && entry.path().filename().string().starts_with("tela-shots-")) ++n;
+    }
+    return n;
+  };
+
+  struct RecordedShot {
+    std::string prompt;
+    int frames = 0;
+    std::uint64_t seed = 0;
+    std::string first_frame;
+    bool had_last_frame_out = false;
+  };
+
+  std::mutex rec_mu;
+  std::vector<RecordedShot> recorded;
+  std::vector<int> progress_seen;
+  std::atomic<bool> fail_second{false};
+  int concat_count = 0;
+
+  cli::RenderBackend backend;
+  backend.default_model = "h3-test";
+  backend.work_dir = work_dir;
+  backend.concat_clips = [&](std::span<const fs::path> clips, const fs::path& dst,
+                             const engine::VideoEncodeOptions&, std::string_view) {
+    std::string merged;
+    for (const fs::path& p : clips) {
+      std::ifstream in(p, std::ios::binary);
+      merged.append((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      merged += "|";
+    }
+    write_bytes(dst, merged);
+    ++concat_count;
+  };
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+    const std::string ff = cli::find_option_value(spec.options, "first-frame");
+    std::size_t idx = 0;
+    {
+      std::lock_guard<std::mutex> lk(rec_mu);
+      idx = recorded.size();
+      recorded.push_back({spec.prompt, spec.frames, spec.seed, ff, !spec.last_frame_out.empty()});
+    }
+    if (fail_second.load(std::memory_order_acquire) && idx == 1)
+      throw std::runtime_error("injected shot 2 failure");
+    if (on_progress) {
+      on_progress(15);
+      on_progress(50);
+      on_progress(95);
+    }
+    write_bytes(spec.out, "SHOT:" + spec.prompt);
+    if (!spec.last_frame_out.empty()) {
+      const std::uint8_t px[4] = {255, 0, 0, 255};
+      write_test_rgba_png(px, 1, 1, spec.last_frame_out);
+    }
+    return cli::RenderResult{spec.out, 2.0, 1.0, 0.2, 0.0, 0.0, 0.5, 0.2, 0.1, false,
+                             spec.frames > 0 ? spec.frames : 16, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+
+  for (const char* bad_body : {
+           R"({"shots":[]})",
+           R"({"shots":"not-an-array"})",
+           R"({"shots":[{}]})",
+           R"({"shots":[{"prompt":"ok","frames":8,"seconds":2}]})",
+           R"({"prompt":"conflict","shots":[{"prompt":"a"}]})",
+           R"({"shots":[{"prompt":"a","decode":"off"}]})",
+           R"({"shots":[{"prompt":"a","chain":"yes"}]})",
+       }) {
+    const auto r = c.Post("/v1/videos", bad_body, "application/json");
+    require(r && r->status == 400, std::string("invalid shots rejected with 400: ") + bad_body);
+    assert_openai_error_envelope(r->status, r->body, "invalid_request_error", "invalid shots");
+  }
+
+  const std::string valid_body = R"({
+    "seed": 100,
+    "width": 64,
+    "height": 64,
+    "shots": [
+      {"prompt": "shot one", "frames": 12, "chain": true},
+      {"prompt": "shot two", "frames": 24, "first_frame": "prev"},
+      {"prompt": "shot three", "frames": 12, "chain": false, "seed": 777}
+    ]
+  })";
+  const auto created = c.Post("/v1/videos", valid_body, "application/json");
+  require(created && created->status == 202, "valid multi-shot POST /v1/videos returns 202");
+  const auto cj = nlohmann::json::parse(created->body);
+  require(cj["shots_count"].get<int>() == 3 && cj["prompt"] == "shot one", "job metadata reports shots_count and lead prompt");
+  const std::string vid_id = cj["id"].get<std::string>();
+
+  std::string sse_buf;
+  const auto ev_res = c.Get("/v1/videos/" + vid_id + "/events", [&](const char* data, std::size_t len) {
+    sse_buf.append(data, len);
+    for (std::size_t pos = sse_buf.find("\n\n"); pos != std::string::npos; pos = sse_buf.find("\n\n")) {
+      const std::string block = sse_buf.substr(0, pos);
+      sse_buf.erase(0, pos + 2);
+      const std::size_t dpos = block.find("data: ");
+      if (dpos != std::string::npos) {
+        const auto j = nlohmann::json::parse(block.substr(dpos + 6));
+        if (j.contains("progress")) progress_seen.push_back(j["progress"].get<int>());
+      }
+    }
+    return true;
+  });
+  require(ev_res && ev_res->status == 200, "multi-shot SSE completed");
+  require(!progress_seen.empty() && progress_seen.back() == 100, "multi-shot SSE reached 100%");
+  for (std::size_t i = 1; i < progress_seen.size(); ++i)
+    require(progress_seen[i] >= progress_seen[i - 1], "multi-shot progress strictly monotonic");
+
+  {
+    std::lock_guard<std::mutex> lk(rec_mu);
+    require(recorded.size() == 3, "all 3 shots executed");
+    require(recorded[0].prompt == "shot one" && recorded[0].frames == 12 && recorded[0].seed == 100 &&
+                recorded[0].had_last_frame_out,
+            "shot 1 captured last frame for chaining");
+    require(recorded[1].prompt == "shot two" && recorded[1].frames == 24 && recorded[1].seed == 101 &&
+                !recorded[1].first_frame.empty() && recorded[1].first_frame != "off" && !recorded[1].had_last_frame_out,
+            "shot 2 chained from shot 1 last frame and skipped last_frame_out since shot 3 unchained");
+    require(recorded[2].prompt == "shot three" && recorded[2].frames == 12 && recorded[2].seed == 777 &&
+                (recorded[2].first_frame.empty() || recorded[2].first_frame == "off"),
+            "shot 3 respected chain=false and explicit seed override");
+  }
+  require(concat_count == 1, "concat_clips invoked once for multi-shot job");
+  require(count_shot_temp_dirs() == 0, "multi-shot RAII temp dir cleaned up after success");
+
+  const auto content = c.Get("/v1/videos/" + vid_id + "/content");
+  require(content && content->status == 200 &&
+              content->body == "SHOT:shot one|SHOT:shot two|SHOT:shot three|",
+          "multi-shot /content serves concatenated output");
+
+  const auto remix_shots =
+      c.Post("/v1/videos/" + vid_id + "/remix", R"({"shots":[{"prompt":"nope"}]})", "application/json");
+  require(remix_shots && remix_shots->status == 400, "shots rejected on /remix with 400");
+
+  {
+    std::lock_guard<std::mutex> lk(rec_mu);
+    recorded.clear();
+  }
+  fail_second.store(true, std::memory_order_release);
+  const auto fail_res = c.Post("/v1/videos", valid_body, "application/json");
+  require(fail_res && fail_res->status == 202, "enqueue failing multi-shot job");
+  const std::string fail_id = nlohmann::json::parse(fail_res->body)["id"].get<std::string>();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  std::string final_status;
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto g = c.Get("/v1/videos/" + fail_id);
+    const auto gj = nlohmann::json::parse(g->body);
+    final_status = gj["status"].get<std::string>();
+    if (final_status == "failed" || final_status == "completed") break;
+    std::this_thread::yield();
+  }
+  require(final_status == "failed", "failing multi-shot transitions to failed");
+  {
+    std::lock_guard<std::mutex> lk(rec_mu);
+    require(recorded.size() == 2, "shot 3 not executed after shot 2 failure");
+  }
+  require(count_shot_temp_dirs() == 0, "multi-shot RAII temp dir cleaned up on error/cancel");
+
+  const std::vector<cli::ShotEntry> cli_shots = cli::load_shots_json(valid_body, cli::SpecPolicy::local_fs);
+  require(cli_shots.size() == 3 && cli_shots[0].spec.prompt == "shot one" && cli_shots[2].spec.seed == 777,
+          "CLI load_shots_json parity with HTTP shots parser");
+  const cli::ShotFrames sf1 = cli::resolve_shot_frames(cli_shots[1], "", "", "first-frame", "last-frame", 1, 3);
+  const cli::ShotFrames sf2 = cli::resolve_shot_frames(cli_shots[2], "", "", "first-frame", "last-frame", 2, 3);
+  require(sf1.chains_prev && !sf2.chains_prev, "CLI resolve_shot_frames chaining parity");
+
+  server.stop();
+}
+
 }
 
 int main() {
@@ -2651,5 +2830,6 @@ int main() {
     test_spectral_http_policy();
     test_weighted_multistage_sse_progress();
     test_start_free_and_idle_unload();
+    test_serve_multishot_and_cli_parity();
   });
 }

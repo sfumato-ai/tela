@@ -896,6 +896,7 @@ struct ParsedVideoRequest {
   std::optional<engine::ModelSpec> mspec;
   std::optional<std::string> size_val, width_val, height_val;
   std::string mask_path, mask_suffix;
+  std::vector<ShotEntry> shots;
   bool standalone_up = false;
 };
 
@@ -910,6 +911,8 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
     if (norm == "prompt") {
       apply_spec_field(spec, "prompt", field.content, SpecPolicy::http_upload, out.family, &resolver);
       has_prompt = true;
+    } else if (norm == "shots") {
+      out.shots = load_shots_json(field.content, SpecPolicy::http_upload, out.family, &resolver);
     } else if (norm == "size") out.size_val = field.content;
     else if (norm == "width") out.width_val = field.content;
     else if (norm == "height") out.height_val = field.content;
@@ -936,7 +939,8 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
       apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, out.family, &resolver);
     }
   }
-  out.standalone_up = validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, has_prompt, true, false);
+  out.standalone_up =
+      validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, has_prompt || !out.shots.empty(), true, false);
   apply_http_geometry(spec, out.size_val, out.width_val, out.height_val, out.family, resolver);
   for (const auto& [k, f] : req.form.files) {
     const std::string norm = ascii_lower(k);
@@ -970,10 +974,16 @@ void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, 
     }
     j.erase("input_reference");
   }
+  if (j.contains("shots") && !j["shots"].is_null()) {
+    out.shots = parse_shots_array(j["shots"], SpecPolicy::http_upload, out.family, &resolver);
+    j.erase("shots");
+  }
   extract_typed_refs_and_inpaint_mask(j, spec, resolver, out.mask_path, out.mask_suffix);
   extract_json_geometry(j, out.size_val, out.width_val, out.height_val);
   parse_spec_json(j, spec, SpecPolicy::http_upload, out.family, &resolver, false);
-  out.standalone_up = validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, !spec.prompt.empty(), true, true);
+  out.standalone_up =
+      validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, !spec.prompt.empty() || !out.shots.empty(),
+                                        true, true);
   apply_http_geometry(spec, out.size_val, out.width_val, out.height_val, out.family, resolver);
 }
 
@@ -1024,6 +1034,14 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));
   validate_spec_geometry(rec->spec);
   preflight_validate_spec(rec->spec, parsed.family, parsed.mspec);
+  if (!parsed.shots.empty()) {
+    if (!remix_from.empty()) throw BadRequest("shots cannot be combined with remix", "shots");
+    if (!rec->spec.prompt.empty()) throw BadRequest("shots cannot be combined with prompt", "shots");
+    validate_shots_upfront(rec->spec, parse_refs(rec->spec.refs), parsed.shots, SpecPolicy::http_upload, parsed.family,
+                           parsed.mspec ? &*parsed.mspec : nullptr);
+    rec->shots = std::move(parsed.shots);
+    rec->family = parsed.family;
+  }
 
   if (!remix_from.empty()) {
     const std::uint64_t n = s.seq.fetch_add(1, std::memory_order_relaxed) + 1;

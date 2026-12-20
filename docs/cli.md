@@ -951,7 +951,7 @@ tela quantize --format int4 --in base_int8.safetensors \
 | `POST /v1/images/generations` | sync | OpenAI image generation (`prompt`, `size`, `model`, `n` `1..10`, `response_format` `b64_json`/`url`, `output_format` `png`/`jpeg`/`webp`, `output_compression` `0..100`, `seed`, `steps`, `cfg`, `quant`) |
 | `POST /v1/images/edits` | sync | Multipart or JSON (`image`/`ref` data URI or file upload) reference-conditioned image edit (`n` `1..10`, `output_compression` `0..100`); accepts structured refs, top-level `inpaint_mask` and `mask_invert`/`mask_grow`/`mask_feather` (0–256) |
 | `GET /v1/videos` | sync | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
-| `POST /v1/videos` | async (`202`) | Enqueue video render job (JSON or multipart); accepts `input_reference`, structured `refs[]`, media upload options, and top-level `mask`/`inpaint_mask` + modifiers; returns `{"id":"vid_...","object":"video","status":"queued",...}` |
+| `POST /v1/videos` | async (`202`) | Enqueue video render job (JSON or multipart); accepts `input_reference`, structured `refs[]`, multi-shot `"shots": [...]`, media upload options, and top-level `mask`/`inpaint_mask` + modifiers; returns `{"id":"vid_...","object":"video","status":"queued",...}` |
 | `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional geometry/duration/model overrides); attaches the source MP4 and sets `remixed_from_video_id` |
 | `GET /v1/videos/{id}` | sync | Poll async video job `status`, live `progress` (`0..100`), `prompt`, `elapsed_s`, and `error` (emits `openai-poll-after-ms: 1000` while active) |
 | `GET /v1/videos/{id}/events` | SSE | Live Server-Sent Events progress stream (`event: progress`, `completed`, `failed`) |

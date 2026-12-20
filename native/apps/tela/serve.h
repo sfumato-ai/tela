@@ -87,6 +87,8 @@ struct RenderBackend {
   std::function<nlohmann::json()> list_models;
   std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
   std::function<const engine::Family*(std::string_view)> resolve_family;
+  std::function<void(std::span<const std::filesystem::path>, const std::filesystem::path&,
+                     const engine::VideoEncodeOptions&, std::string_view)> concat_clips;
   std::string gpu_name = "CUDA GPU";
   std::string default_model = "tela";
   std::filesystem::path models_dir;

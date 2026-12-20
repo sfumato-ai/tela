@@ -224,6 +224,14 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   }
   const auto io0 = Clock::now();
   write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
+  if (!job.last_frame_out.empty() && !owned.frames.empty() && owned.meta.frame_count > 0 && owned.meta.width > 0 &&
+      owned.meta.height > 0) {
+    tela_outputs last_view = owned.view();
+    const std::size_t fbytes = std::size_t(owned.meta.width) * std::size_t(owned.meta.height) * 3;
+    last_view.frames = owned.frames.data() + std::size_t(owned.meta.frame_count - 1) * fbytes;
+    last_view.frame_count = 1;
+    engine::write_image(last_view, parse::path_from_utf8(job.last_frame_out));
+  }
   const tela_outputs& out = owned.meta;
   const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,

@@ -56,8 +56,10 @@ nlohmann::json format_video_job(const VideoRecord& rec, bool force_cancelled = f
   const nlohmann::json err_json =
       rec.error ? nlohmann::json({{"code", "server_error"}, {"message", *rec.error}})
                 : (force_cancelled ? nlohmann::json({{"code", "server_error"}, {"message", "cancelled"}}) : nlohmann::json(nullptr));
+  const std::string& prompt_label =
+      (!rec.spec.prompt.empty() || rec.shots.empty()) ? rec.spec.prompt : rec.shots.front().spec.prompt;
   nlohmann::json j = {
-      {"id", rec.id}, {"object", "video"}, {"model", rec.model}, {"prompt", rec.spec.prompt},
+      {"id", rec.id}, {"object", "video"}, {"model", rec.model}, {"prompt", prompt_label},
       {"status", status_text(eff_status)}, {"progress", rec.progress}, {"created_at", rec.created_at},
       {"completed_at", rec.completed_at ? nlohmann::json(*rec.completed_at) : nlohmann::json(nullptr)},
       {"expires_at", rec.expires_at ? nlohmann::json(*rec.expires_at) : nlohmann::json(nullptr)},
@@ -67,6 +69,7 @@ nlohmann::json format_video_job(const VideoRecord& rec, bool force_cancelled = f
       {"frames", frames}, {"seconds", format_seconds_str(sec_val)},
       {"error", err_json},
   };
+  if (!rec.shots.empty()) j["shots_count"] = rec.shots.size();
   if (rec.result) {
     j["width"] = rec.result->width, j["height"] = rec.result->height;
     j["tela"] = {{"wall_ms", rec.result->wall_ms}, {"dit_ms", rec.result->dit_ms}, {"encode_ms", rec.result->encode_ms},
@@ -437,7 +440,38 @@ void serve_detail::ServerCore::run_video_worker() {
     };
     try {
       if (!backend.render) throw std::runtime_error("render backend not configured");
-      RenderResult res = backend.render(rec->spec, on_progress);
+      RenderResult res;
+      if (!rec->shots.empty()) {
+        const auto shots_t0 = Clock::now();
+        const RefBundle base_refs = parse_refs(rec->spec.refs);
+        ShotConcatFn concat_cb;
+        if (backend.concat_clips) {
+          concat_cb = [&](std::span<const fs::path> clips, const ShotRunStats&) {
+            backend.concat_clips(clips, rec->output_path, rec->spec.video_encode, {});
+          };
+        }
+        const ShotRunStats st = execute_shots(
+            rec->spec, base_refs, rec->shots, rec->fps, rec->output_path, rec->spec.video_encode, {}, rec->family,
+            on_progress,
+            [&](const ShotRenderContext& ctx) -> ShotRenderOutput {
+              {
+                std::lock_guard<std::mutex> lk(jobs_mu);
+                if (worker_stop || rec->cancelled) throw std::runtime_error("cancelled");
+              }
+              const RenderResult sr = backend.render(ctx.spec, ctx.on_progress);
+              std::error_code lf_ec;
+              const bool wrote_last = !ctx.last_frame_png.empty() && fs::exists(ctx.last_frame_png, lf_ec) && !lf_ec;
+              return ShotRenderOutput{sr.frames, sr.width, sr.height, sr.encode_ms, sr.pack_ms, sr.restore_ms,
+                                      sr.sample_ms, sr.decode_ms, sr.io_ms, sr.cache_hit, sr.audio_samples,
+                                      sr.audio_rate, wrote_last};
+            },
+            work_dir, concat_cb);
+        res = RenderResult{rec->output_path.string(), serve_detail::since_ms(shots_t0), st.sample_ms, st.encode_ms,
+                           st.pack_ms, st.restore_ms, st.sample_ms, st.decode_ms, st.io_ms, st.cache_hit, st.frames,
+                           st.width, st.height, st.audio_samples, st.audio_rate};
+      } else {
+        res = backend.render(rec->spec, on_progress);
+      }
       renders.fetch_add(1, std::memory_order_relaxed);
       std::error_code sz_ec;
       const std::uint64_t sz = fs::file_size(rec->output_path, sz_ec);

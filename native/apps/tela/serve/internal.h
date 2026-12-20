@@ -2,6 +2,7 @@
 
 #include "cli.h"
 #include "serve.h"
+#include "shots.h"
 
 #include <httplib.h>
 
@@ -74,6 +75,8 @@ struct VideoRecord {
   Clock::time_point started_tp{}, ended_tp{};
   bool has_started = false, has_ended = false, cancelled = false;
   RenderSpec spec;
+  std::vector<ShotEntry> shots;
+  const engine::Family* family = nullptr;
   std::optional<RenderResult> result;
   std::shared_ptr<ArtifactFile> artifact;
   std::filesystem::path output_path;
