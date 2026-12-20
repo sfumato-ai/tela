@@ -711,8 +711,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
       }
     });
     scoped(oc, [&] {
-      nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), blk_fmt, blk_path, blk.branch[1]);
-      out_lin.chunk_rows = out.qkv_chunk;
+      const nn::Linear out_lin = make_linear(sized_weight(blk.out, hidden, k_inner), blk_fmt, blk_path, blk.branch[1]);
       if (fuse_gate) out_lin.add_to(oc, attn_full, gate);
       else out_lin.forward(oc, attn_full, h_full);
     });
@@ -1073,8 +1072,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
       model.branch_rebase_buf.clear();
       bind_slot(1, block.out, block_in.out, g1.ptr, 0);
     }
-    nn::Linear out_lin = make_linear(block.out, blk_fmt, blk_path, block.branch[1]);
-    out_lin.chunk_rows = b.qkv_chunk;
+    const nn::Linear out_lin = make_linear(block.out, blk_fmt, blk_path, block.branch[1]);
     const nn::LinearHooks out_hooks{.tap_slot = 1, .post = ref_active ? &post_ref_out : nullptr,
                                     .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");

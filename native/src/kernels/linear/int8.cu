@@ -1398,11 +1398,11 @@ direct_gemm_kernel(int m, int n, int k,
       const int c_loc = wn * 64 + ni * 8 + 2 * t;
       const std::int32_t* d = acc + (mi + ni * 4) * 4;
       *reinterpret_cast<__nv_bfloat162*>(&smem.epi.bf16[r0_loc][c_loc]) = __floats2bfloat162_rn(
-          __fadd_rn(__fmul_rn(__fmul_rn(float(d[0]), xs0), ws0[ni]), b0[ni]),
-          __fadd_rn(__fmul_rn(__fmul_rn(float(d[1]), xs0), ws1[ni]), b1[ni]));
+          fmaf(__fmul_rn(float(d[0]), xs0), ws0[ni], b0[ni]),
+          fmaf(__fmul_rn(float(d[1]), xs0), ws1[ni], b1[ni]));
       *reinterpret_cast<__nv_bfloat162*>(&smem.epi.bf16[r1_loc][c_loc]) = __floats2bfloat162_rn(
-          __fadd_rn(__fmul_rn(__fmul_rn(float(d[2]), xs1), ws0[ni]), b0[ni]),
-          __fadd_rn(__fmul_rn(__fmul_rn(float(d[3]), xs1), ws1[ni]), b1[ni]));
+          fmaf(__fmul_rn(float(d[2]), xs1), ws0[ni], b0[ni]),
+          fmaf(__fmul_rn(float(d[3]), xs1), ws1[ni], b1[ni]));
     }
     __syncthreads();
 #pragma unroll
@@ -1776,7 +1776,7 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
     return;
   }
   const bool small_l2 = device_l2_bytes() < (32ull << 20);
-  if (w.rows >= 16384 && (w.rows % 8 == 0) && (w.cols % 16 == 0) &&
+  if (w.rows >= 1024 && (w.rows % 256 == 0) && (w.cols % 16 == 0) &&
       (reinterpret_cast<std::uintptr_t>(y) % 16 == 0)) {
     launch_direct_gemm<false>(x, w, y, Gate{}, small_l2, stream);
     return;
