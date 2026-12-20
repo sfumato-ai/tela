@@ -14,6 +14,10 @@ jobs:
     name: Build (${{ matrix.os_label }} · ${{ matrix.cuda_tag }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    env:
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_BASEDIR: ${{ github.workspace }}
     strategy:
       fail-fast: false
       matrix:
@@ -62,13 +66,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y software-properties-common ninja-build curl ca-certificates gnupg ffmpeg
           sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
           sudo dpkg -i /tmp/cuda-keyring.deb
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
+              ninja-build ffmpeg make patch bzip2 xz-utils \
               g++-13 gcc-13 \
               "cuda-nvcc-${{ matrix.cuda_pkg }}" \
               "cuda-cuobjdump-${{ matrix.cuda_pkg }}" \
@@ -76,6 +79,10 @@ jobs:
               "cuda-cudart-dev-${{ matrix.cuda_pkg }}" \
               "libcublas-dev-${{ matrix.cuda_pkg }}" \
               "cuda-nvml-dev-${{ matrix.cuda_pkg }}" && break
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "apt failed after 5 attempts" >&2
+              exit 1
+            fi
             echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
             sleep 15
           done
@@ -90,7 +97,6 @@ jobs:
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" >> "$GITHUB_ENV"
-          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime,locale" >> "$GITHUB_ENV"
 
       - name: Install Windows CUDA ${{ matrix.cuda_ver }} Toolkit
         if: runner.os == 'Windows'
@@ -177,8 +183,6 @@ jobs:
 
       - name: Configure CMake (fatbin sm_86;sm_89;sm_120)
         shell: bash
-        env:
-          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
         run: |
           set -euo pipefail
           EXTRA_FLAGS=(-DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer")
@@ -200,13 +204,12 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
       - name: Build shipped binaries, shared libraries, and CPU tests
         shell: bash
-        env:
-          CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
         run: |
           set -euo pipefail
           mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/#[0-9]+:/{print "test_" $3}')
