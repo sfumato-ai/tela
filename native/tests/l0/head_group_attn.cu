@@ -194,7 +194,7 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
     };
     const BranchCase branch_cases[] = {
         {"lora", {&small, 1}, true}, {"lokr", {&kron, 1}, false},
-        {"lora128", {&wide, 1}, true}, {"stacked", stacked, false}, {"partial", {&partial, 1}, false},
+        {"lora128", {&wide, 1}, true}, {"stacked", stacked, true}, {"partial", {&partial, 1}, false},
     };
     const auto cases = std::span(branch_cases).first(cb.fmt == linear::Format::int8 ? std::size(branch_cases) : 2);
     for (const auto& [bname, bspan, share_int8] : cases) {
