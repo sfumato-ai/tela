@@ -729,7 +729,7 @@ __device__ __forceinline__ void tile_softmax_pv_fp4_mode(const float (&p)[8][4],
   fp4::accumulate_pv_fp4(pa, vb, sv_base, v_off0, vsf4, sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane, o_acc);
 }
 
-template <bool IsGuarded, bool DoubleBuf = true>
+template <bool IsGuarded>
 __device__ __forceinline__ void tile_softmax_pv_fp8_mode(const float (&p)[8][4], const float (&q_eff)[2],
                                                          float (&bmax)[2], bool (&has)[2], std::uint32_t sv_base,
                                                          int lane, float pv_tau, float (&m_r)[2], float (&l_r)[2],
@@ -775,79 +775,45 @@ __device__ __forceinline__ void tile_softmax_pv_fp8_mode(const float (&p)[8][4],
     pa0[1] = ptx::pack_e4m3(f02, f03, f12, f13);
     pa0[3] = ptx::pack_e4m3(f22, f23, f32, f33);
   }
-  if constexpr (DoubleBuf) {
-    {
-      const float e00 = ptx::ex2(fmaf(p[4][0], q_eff[0], ref0)), e01 = ptx::ex2(fmaf(p[4][1], q_eff[0], ref0));
-      const float e10 = ptx::ex2(fmaf(p[5][0], q_eff[0], ref0)), e11 = ptx::ex2(fmaf(p[5][1], q_eff[0], ref0));
-      const float e20 = ptx::ex2(fmaf(p[6][0], q_eff[0], ref0)), e21 = ptx::ex2(fmaf(p[6][1], q_eff[0], ref0));
-      const float e30 = ptx::ex2(fmaf(p[7][0], q_eff[0], ref0)), e31 = ptx::ex2(fmaf(p[7][1], q_eff[0], ref0));
-      sum0 += (e00 + e01) + (e10 + e11) + (e20 + e21) + (e30 + e31);
-      pa1[0] = ptx::pack_e4m3(e00, e01, e10, e11);
-      pa1[2] = ptx::pack_e4m3(e20, e21, e30, e31);
-      const float f02 = ptx::ex2(fmaf(p[4][2], q_eff[1], ref1)), f03 = ptx::ex2(fmaf(p[4][3], q_eff[1], ref1));
-      const float f12 = ptx::ex2(fmaf(p[5][2], q_eff[1], ref1)), f13 = ptx::ex2(fmaf(p[5][3], q_eff[1], ref1));
-      const float f22 = ptx::ex2(fmaf(p[6][2], q_eff[1], ref1)), f23 = ptx::ex2(fmaf(p[6][3], q_eff[1], ref1));
-      const float f32 = ptx::ex2(fmaf(p[7][2], q_eff[1], ref1)), f33 = ptx::ex2(fmaf(p[7][3], q_eff[1], ref1));
-      sum1 += (f02 + f03) + (f12 + f13) + (f22 + f23) + (f32 + f33);
-      pa1[1] = ptx::pack_e4m3(f02, f03, f12, f13);
-      pa1[3] = ptx::pack_e4m3(f22, f23, f32, f33);
-    }
-    l_r[0] += sum0;
-    l_r[1] += sum1;
-    const std::uint32_t v0 = sv_base + ptx::swizzle64(lane & 7, lane >> 3);
-    std::uint32_t b0[4], b1[4];
-    ptx::ldsm4(b0, v0);
+  const std::uint32_t v_lo = sv_base + ptx::swizzle64(lane & 7, (lane >> 3) & 1);
+  const std::uint32_t v_hi = v_lo ^ 32u;
+  std::uint32_t b[2][2];
+  ptx::ldsm2(b[0], v_lo);
 #pragma unroll
-    for (int np = 0; np < k_out_tiles / 2; ++np) {
-      const int nt0 = 2 * np, nt1 = nt0 + 1;
-      ptx::ldsm4(b1, v0 + std::uint32_t(nt1 * 8 * tile));
-      ptx::mma_e4m3_f16(o16[nt0], pa0, b0[0], b0[1]);
-      ptx::mma_e4m3_f16(o16[nt1], pa0, b1[0], b1[1]);
-      ptx::mma_e4m3_f16(o16[nt0], pa1, b0[2], b0[3]);
-      if (np + 1 < k_out_tiles / 2) ptx::ldsm4(b0, v0 + std::uint32_t((nt0 + 2) * 8 * tile));
-      ptx::mma_e4m3_f16(o16[nt1], pa1, b1[2], b1[3]);
+  for (int nt = 0; nt < k_out_tiles; ++nt) {
+    const int cur = nt & 1;
+    if (nt + 1 < k_out_tiles) ptx::ldsm2(b[cur ^ 1], v_lo + std::uint32_t((nt + 1) * 8 * tile));
+    else ptx::ldsm2(b[cur ^ 1], v_hi);
+    ptx::mma_e4m3_f16(o16[nt], pa0, b[cur][0], b[cur][1]);
+    if (nt < 8 && (nt & 1) == 0) {
+      const int j = nt >> 1;
+      const float v0 = ptx::ex2(fmaf(p[4 + j][0], q_eff[0], ref0));
+      const float v1 = ptx::ex2(fmaf(p[4 + j][1], q_eff[0], ref0));
+      sum0 += v0 + v1;
+      const std::uint32_t pk = std::uint32_t(ptx::pack_e4m3x2(v0, v1));
+      if (j == 0) pa1[0] = pk;
+      else if (j == 1) pa1[0] |= pk << 16;
+      else if (j == 2) pa1[2] = pk;
+      else pa1[2] |= pk << 16;
+    } else if (nt < 8) {
+      const int j = nt >> 1;
+      const float v2 = ptx::ex2(fmaf(p[4 + j][2], q_eff[1], ref1));
+      const float v3 = ptx::ex2(fmaf(p[4 + j][3], q_eff[1], ref1));
+      sum1 += v2 + v3;
+      const std::uint32_t pk = std::uint32_t(ptx::pack_e4m3x2(v2, v3));
+      if (j == 0) pa1[1] = pk;
+      else if (j == 1) pa1[1] |= pk << 16;
+      else if (j == 2) pa1[3] = pk;
+      else pa1[3] |= pk << 16;
     }
-  } else {
-    const std::uint32_t v_lo = sv_base + ptx::swizzle64(lane & 7, (lane >> 3) & 1);
-    const std::uint32_t v_hi = v_lo ^ 32u;
-    std::uint32_t b[2][2];
-    ptx::ldsm2(b[0], v_lo);
+  }
+  l_r[0] += sum0;
+  l_r[1] += sum1;
 #pragma unroll
-    for (int nt = 0; nt < k_out_tiles; ++nt) {
-      const int cur = nt & 1;
-      if (nt + 1 < k_out_tiles) ptx::ldsm2(b[cur ^ 1], v_lo + std::uint32_t((nt + 1) * 8 * tile));
-      else ptx::ldsm2(b[cur ^ 1], v_hi);
-      ptx::mma_e4m3_f16(o16[nt], pa0, b[cur][0], b[cur][1]);
-      if (nt < 8 && (nt & 1) == 0) {
-        const int j = nt >> 1;
-        const float v0 = ptx::ex2(fmaf(p[4 + j][0], q_eff[0], ref0));
-        const float v1 = ptx::ex2(fmaf(p[4 + j][1], q_eff[0], ref0));
-        sum0 += v0 + v1;
-        const std::uint32_t pk = std::uint32_t(ptx::pack_e4m3x2(v0, v1));
-        if (j == 0) pa1[0] = pk;
-        else if (j == 1) pa1[0] |= pk << 16;
-        else if (j == 2) pa1[2] = pk;
-        else pa1[2] |= pk << 16;
-      } else if (nt < 8) {
-        const int j = nt >> 1;
-        const float v2 = ptx::ex2(fmaf(p[4 + j][2], q_eff[1], ref1));
-        const float v3 = ptx::ex2(fmaf(p[4 + j][3], q_eff[1], ref1));
-        sum1 += v2 + v3;
-        const std::uint32_t pk = std::uint32_t(ptx::pack_e4m3x2(v2, v3));
-        if (j == 0) pa1[1] = pk;
-        else if (j == 1) pa1[1] |= pk << 16;
-        else if (j == 2) pa1[3] = pk;
-        else pa1[3] |= pk << 16;
-      }
-    }
-    l_r[0] += sum0;
-    l_r[1] += sum1;
-#pragma unroll
-    for (int nt = 0; nt < k_out_tiles; ++nt) {
-      const int cur = nt & 1;
-      if (nt + 1 < k_out_tiles) ptx::ldsm2(b[cur ^ 1], v_hi + std::uint32_t((nt + 1) * 8 * tile));
-      ptx::mma_e4m3_f16(o16[nt], pa1, b[cur][0], b[cur][1]);
-    }
+  for (int nt = 0; nt < k_out_tiles; ++nt) {
+    const int cur = nt & 1;
+    if (nt + 1 < k_out_tiles) ptx::ldsm2(b[cur ^ 1], v_hi + std::uint32_t((nt + 1) * 8 * tile));
+    ptx::mma_e4m3_f16(o16[nt], pa1, b[cur][0], b[cur][1]);
   }
 }
 
@@ -1063,8 +1029,7 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
         bmax[1] = fmaxf(bmax[1], fmaxf(p[nt][2], p[nt][3]));
       }
       bool has[2] = {true, true};
-      tile_softmax_pv_fp8_mode<false, (DWarps != 8)>(p, q_eff, bmax, has, sbase + k_k_bytes, lane, pm.pv_tau, m_r, l_r,
-                                                     o16);
+      tile_softmax_pv_fp8_mode<false>(p, q_eff, bmax, has, sbase + k_k_bytes, lane, pm.pv_tau, m_r, l_r, o16);
     }
     wait_copies<0>();
     tela::kernels::pdl_launch_dependents();
