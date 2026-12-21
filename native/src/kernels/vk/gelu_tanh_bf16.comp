@@ -1,0 +1,44 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer BufX { uint x_words[]; };
+
+layout(push_constant) uniform Push {
+  uint count;
+} pc;
+
+float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
+float hi_bf16(uint word) { return uintBitsToFloat((word >> 16u) << 16u); }
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+float gelu_tanh_f32(float x) {
+  const float k = 0.7978845608028654; // sqrt(2 / pi)
+  float inner = k * (x + 0.044715 * x * x * x);
+  return 0.5 * x * (1.0 + tanh(inner));
+}
+
+void main() {
+  uint word_count = (pc.count + 1u) >> 1u;
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= word_count) return;
+
+  uint w = x_words[idx];
+  float y0 = gelu_tanh_f32(lo_bf16(w));
+  uint out_w = f32_to_bf16_bits(y0);
+  if (idx * 2u + 1u < pc.count) {
+    float y1 = gelu_tanh_f32(hi_bf16(w));
+    out_w |= f32_to_bf16_bits(y1) << 16u;
+  } else {
+    out_w |= w & 0xFFFF0000u;
+  }
+  x_words[idx] = out_w;
+}

@@ -1,0 +1,102 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer BufQ { uint q_words[]; };
+layout(set = 0, binding = 1, std430) buffer BufK { uint k_words[]; };
+
+layout(push_constant) uniform Push {
+  uint tokens;
+  uint q_heads;
+  uint kv_heads;
+  uint head_dim;
+  uint rotary_dim;
+  uint q_row_stride_words;
+  uint k_row_stride_words;
+  int pos_offset;
+  float neg_2_log_theta_over_d;
+  float inv_scale;
+  float yarn_low;
+  float yarn_inv_span;
+  float attn_scale;
+} pc;
+
+float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
+float hi_bf16(uint word) { return uintBitsToFloat((word >> 16u) << 16u); }
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+void main() {
+  uint token = gl_WorkGroupID.y;
+  if (token >= pc.tokens) return;
+  uint half_dim = pc.rotary_dim >> 1u;
+  uint half_words = half_dim >> 1u;
+  uint total_heads = pc.q_heads + pc.kv_heads;
+  uint idx = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+  uint total_work = total_heads * half_words;
+  if (idx >= total_work) return;
+
+  uint head = idx / half_words;
+  uint pw = idx - head * half_words;
+  uint p0 = pw * 2u;
+  uint p1 = p0 + 1u;
+
+  float pos = float(pc.pos_offset + int(token));
+
+  float b0 = exp(float(p0) * pc.neg_2_log_theta_over_d);
+  float b1 = exp(float(p1) * pc.neg_2_log_theta_over_d);
+  float f0 = b0 * pc.inv_scale;
+  float f1 = b1 * pc.inv_scale;
+  if (pc.yarn_inv_span > 0.0) {
+    float r0 = 1.0 - clamp((float(p0) - pc.yarn_low) * pc.yarn_inv_span, 0.0, 1.0);
+    float r1 = 1.0 - clamp((float(p1) - pc.yarn_low) * pc.yarn_inv_span, 0.0, 1.0);
+    f0 = b0 * fma(r0, 1.0 - pc.inv_scale, pc.inv_scale);
+    f1 = b1 * fma(r1, 1.0 - pc.inv_scale, pc.inv_scale);
+  }
+
+  float a0 = pos * f0;
+  float a1 = pos * f1;
+  float c0 = cos(a0) * pc.attn_scale;
+  float s0 = sin(a0) * pc.attn_scale;
+  float c1 = cos(a1) * pc.attn_scale;
+  float s1 = sin(a1) * pc.attn_scale;
+
+  uint head_words = pc.head_dim >> 1u;
+  if (head < pc.q_heads) {
+    uint base = token * pc.q_row_stride_words + head * head_words;
+    uint w_lo = q_words[base + pw];
+    uint w_hi = q_words[base + half_words + pw];
+    float x0 = lo_bf16(w_lo);
+    float x1 = hi_bf16(w_lo);
+    float y0 = lo_bf16(w_hi);
+    float y1 = hi_bf16(w_hi);
+    uint o_lo0 = f32_to_bf16_bits(fma(x0, c0, -y0 * s0));
+    uint o_lo1 = f32_to_bf16_bits(fma(x1, c1, -y1 * s1));
+    uint o_hi0 = f32_to_bf16_bits(fma(x0, s0, y0 * c0));
+    uint o_hi1 = f32_to_bf16_bits(fma(x1, s1, y1 * c1));
+    q_words[base + pw] = o_lo0 | (o_lo1 << 16u);
+    q_words[base + half_words + pw] = o_hi0 | (o_hi1 << 16u);
+  } else {
+    uint kh = head - pc.q_heads;
+    uint base = token * pc.k_row_stride_words + kh * head_words;
+    uint w_lo = k_words[base + pw];
+    uint w_hi = k_words[base + half_words + pw];
+    float x0 = lo_bf16(w_lo);
+    float x1 = hi_bf16(w_lo);
+    float y0 = lo_bf16(w_hi);
+    float y1 = hi_bf16(w_hi);
+    uint o_lo0 = f32_to_bf16_bits(fma(x0, c0, -y0 * s0));
+    uint o_lo1 = f32_to_bf16_bits(fma(x1, c1, -y1 * s1));
+    uint o_hi0 = f32_to_bf16_bits(fma(x0, s0, y0 * c0));
+    uint o_hi1 = f32_to_bf16_bits(fma(x1, s1, y1 * c1));
+    k_words[base + pw] = o_lo0 | (o_lo1 << 16u);
+    k_words[base + half_words + pw] = o_hi0 | (o_hi1 << 16u);
+  }
+}

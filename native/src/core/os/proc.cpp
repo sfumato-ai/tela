@@ -789,6 +789,21 @@ bool has_cuda_driver() noexcept {
   return present;
 }
 
+const char* vulkan_loader_library_name() noexcept {
+#ifdef _WIN32
+  return "vulkan-1.dll";
+#elif defined(__APPLE__)
+  return "libvulkan.1.dylib";
+#else
+  return "libvulkan.so.1";
+#endif
+}
+
+bool has_vulkan_driver() noexcept {
+  static const bool present = load_library(vulkan_loader_library_name()) != nullptr;
+  return present;
+}
+
 void* load_nvml_library() noexcept {
 #ifdef _WIN32
   if (HMODULE lib = LoadLibraryW(L"nvml.dll")) return static_cast<void*>(lib);

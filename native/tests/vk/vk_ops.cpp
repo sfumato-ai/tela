@@ -1,0 +1,422 @@
+#include "core/os.h"
+#include "core/vk.h"
+#include "kernels/vk/ops.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+using tela::vk::Buffer;
+using tela::vk::Context;
+using tela::vk::MemoryUsage;
+using tela::vk_ops::Kernels;
+using tela::vk_ops::pack_bf16;
+using tela::vk_ops::unpack_bf16;
+
+void check_cond(bool ok, const char* msg) {
+  if (!ok) throw std::runtime_error(msg);
+}
+
+std::vector<std::uint16_t> rand_bf16(std::mt19937& rng, std::size_t n, float lo = -1.5f, float hi = 1.5f) {
+  std::uniform_real_distribution<float> dist(lo, hi);
+  std::vector<std::uint16_t> out(n);
+  for (std::size_t i = 0; i < n; ++i) out[i] = pack_bf16(dist(rng));
+  return out;
+}
+
+std::vector<float> rand_f32(std::mt19937& rng, std::size_t n, float lo = -1.0f, float hi = 1.0f) {
+  std::uniform_real_distribution<float> dist(lo, hi);
+  std::vector<float> out(n);
+  for (std::size_t i = 0; i < n; ++i) out[i] = dist(rng);
+  return out;
+}
+
+std::vector<std::int8_t> rand_i8(std::mt19937& rng, std::size_t n) {
+  std::uniform_int_distribution<int> dist(-127, 127);
+  std::vector<std::int8_t> out(n);
+  for (std::size_t i = 0; i < n; ++i) out[i] = static_cast<std::int8_t>(dist(rng));
+  return out;
+}
+
+void check_close_bf16(const char* name, const std::vector<std::uint16_t>& got, const std::vector<double>& ref,
+                      double max_abs_tol, double rel_l2_tol) {
+  check_cond(got.size() == ref.size(), name);
+  double max_abs = 0.0;
+  double num = 0.0;
+  double den = 0.0;
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    const double g = double(unpack_bf16(got[i]));
+    const double r = ref[i];
+    const double d = std::abs(g - r);
+    max_abs = std::max(max_abs, d);
+    num += d * d;
+    den += r * r;
+  }
+  const double rel_l2 = std::sqrt(num / std::max(den, 1e-30));
+  if (max_abs > max_abs_tol || rel_l2 > rel_l2_tol) {
+    std::fprintf(stderr, "FAIL %s: max_abs=%.6g (tol %.6g) rel_l2=%.6g (tol %.6g)\n", name, max_abs, max_abs_tol,
+                 rel_l2, rel_l2_tol);
+    throw std::runtime_error(name);
+  }
+  std::printf("  PASS %-32s max_abs=%.5f rel_l2=%.5f\n", name, max_abs, rel_l2);
+}
+
+void test_gemm_bf16(Context& ctx, Kernels& k, std::mt19937& rng, int m, int n, int cols_k, bool with_bias,
+                    const char* label) {
+  const auto a = rand_bf16(rng, std::size_t(m) * std::size_t(cols_k), -1.0f, 1.0f);
+  const auto b = rand_bf16(rng, std::size_t(n) * std::size_t(cols_k), -1.0f, 1.0f);
+  const auto bias = with_bias ? rand_bf16(rng, std::size_t(n), -0.5f, 0.5f) : std::vector<std::uint16_t>{};
+
+  std::vector<double> ref(std::size_t(m) * std::size_t(n), 0.0);
+  for (int r = 0; r < m; ++r) {
+    for (int c = 0; c < n; ++c) {
+      double acc = with_bias ? double(unpack_bf16(bias[std::size_t(c)])) : 0.0;
+      for (int i = 0; i < cols_k; ++i) {
+        acc += double(unpack_bf16(a[std::size_t(r) * cols_k + i])) *
+               double(unpack_bf16(b[std::size_t(c) * cols_k + i]));
+      }
+      ref[std::size_t(r) * n + c] = acc;
+    }
+  }
+
+  Buffer da(ctx, a.size() * 2, MemoryUsage::device_local);
+  Buffer db(ctx, b.size() * 2, MemoryUsage::device_local);
+  Buffer dc(ctx, ref.size() * 2, MemoryUsage::device_local);
+  Buffer dbias;
+  da.upload(ctx, a.data(), a.size() * 2);
+  db.upload(ctx, b.data(), b.size() * 2);
+  if (with_bias) {
+    dbias = Buffer(ctx, bias.size() * 2, MemoryUsage::device_local);
+    dbias.upload(ctx, bias.data(), bias.size() * 2);
+  }
+
+  k.gemm_bf16(ctx, da, db, with_bias ? &dbias : nullptr, dc, m, n, cols_k);
+  std::vector<std::uint16_t> got(ref.size());
+  dc.download(ctx, got.data(), got.size() * 2);
+  check_close_bf16(label, got, ref, 0.12, 0.008);
+}
+
+void test_gemm_int8(Context& ctx, Kernels& k, std::mt19937& rng, int m, int n, int cols_k, bool with_bias,
+                    const char* label) {
+  const auto a = rand_bf16(rng, std::size_t(m) * std::size_t(cols_k), -1.0f, 1.0f);
+  const auto b = rand_i8(rng, std::size_t(n) * std::size_t(cols_k));
+  const auto scale = rand_f32(rng, std::size_t(n), 0.005f, 0.02f);
+  const auto bias = with_bias ? rand_bf16(rng, std::size_t(n), -0.5f, 0.5f) : std::vector<std::uint16_t>{};
+
+  std::vector<double> ref(std::size_t(m) * std::size_t(n), 0.0);
+  for (int r = 0; r < m; ++r) {
+    for (int c = 0; c < n; ++c) {
+      double acc = 0.0;
+      for (int i = 0; i < cols_k; ++i) {
+        acc += double(unpack_bf16(a[std::size_t(r) * cols_k + i])) * double(b[std::size_t(c) * cols_k + i]);
+      }
+      acc *= double(scale[std::size_t(c)]);
+      if (with_bias) acc += double(unpack_bf16(bias[std::size_t(c)]));
+      ref[std::size_t(r) * n + c] = acc;
+    }
+  }
+
+  Buffer da(ctx, a.size() * 2, MemoryUsage::device_local);
+  Buffer db(ctx, b.size(), MemoryUsage::device_local);
+  Buffer ds(ctx, scale.size() * sizeof(float), MemoryUsage::device_local);
+  Buffer dc(ctx, ref.size() * 2, MemoryUsage::device_local);
+  Buffer dbias;
+  da.upload(ctx, a.data(), a.size() * 2);
+  db.upload(ctx, b.data(), b.size());
+  ds.upload(ctx, scale.data(), scale.size() * sizeof(float));
+  if (with_bias) {
+    dbias = Buffer(ctx, bias.size() * 2, MemoryUsage::device_local);
+    dbias.upload(ctx, bias.data(), bias.size() * 2);
+  }
+
+  k.gemm_int8(ctx, da, db, ds, with_bias ? &dbias : nullptr, dc, m, n, cols_k);
+  std::vector<std::uint16_t> got(ref.size());
+  dc.download(ctx, got.data(), got.size() * 2);
+  check_close_bf16(label, got, ref, 0.12, 0.008);
+}
+
+void test_rmsnorm(Context& ctx, Kernels& k, std::mt19937& rng, int rows, int cols, bool with_w, bool with_ada,
+                  bool with_res, const char* label) {
+  constexpr float k_eps = 1e-5f;
+  const auto x = rand_bf16(rng, std::size_t(rows) * std::size_t(cols), -2.0f, 2.0f);
+  const auto w = with_w ? rand_bf16(rng, std::size_t(cols), 0.25f, 2.0f) : std::vector<std::uint16_t>{};
+  const auto shift = with_ada ? rand_f32(rng, std::size_t(cols), -0.5f, 0.5f) : std::vector<float>{};
+  const auto scale = with_ada ? rand_f32(rng, std::size_t(cols), -0.5f, 0.5f) : std::vector<float>{};
+  const auto res = with_res ? rand_bf16(rng, std::size_t(rows) * std::size_t(cols), -1.0f, 1.0f)
+                            : std::vector<std::uint16_t>{};
+  const auto gate = with_res ? rand_f32(rng, std::size_t(cols), 0.1f, 1.2f) : std::vector<float>{};
+
+  std::vector<double> ref(x.size(), 0.0);
+  for (int r = 0; r < rows; ++r) {
+    double sum_sq = 0.0;
+    for (int c = 0; c < cols; ++c) {
+      double xv = double(unpack_bf16(x[std::size_t(r) * cols + c]));
+      if (with_res) xv += double(unpack_bf16(res[std::size_t(r) * cols + c])) * double(gate[std::size_t(c)]);
+      sum_sq += xv * xv;
+    }
+    const double inv_rms = 1.0 / std::sqrt(sum_sq / double(cols) + double(k_eps));
+    for (int c = 0; c < cols; ++c) {
+      double xv = double(unpack_bf16(x[std::size_t(r) * cols + c]));
+      if (with_res) xv += double(unpack_bf16(res[std::size_t(r) * cols + c])) * double(gate[std::size_t(c)]);
+      double y = xv * inv_rms;
+      if (with_w) y *= double(unpack_bf16(w[std::size_t(c)]));
+      if (with_ada) y = y * (1.0 + double(scale[std::size_t(c)])) + double(shift[std::size_t(c)]);
+      ref[std::size_t(r) * cols + c] = y;
+    }
+  }
+
+  Buffer dx(ctx, x.size() * 2, MemoryUsage::device_local);
+  Buffer dout(ctx, x.size() * 2, MemoryUsage::device_local);
+  dx.upload(ctx, x.data(), x.size() * 2);
+  Buffer dw, dshift, dscale, dres, dgate;
+  if (with_w) {
+    dw = Buffer(ctx, w.size() * 2, MemoryUsage::device_local);
+    dw.upload(ctx, w.data(), w.size() * 2);
+  }
+  if (with_ada) {
+    dshift = Buffer(ctx, shift.size() * sizeof(float), MemoryUsage::device_local);
+    dscale = Buffer(ctx, scale.size() * sizeof(float), MemoryUsage::device_local);
+    dshift.upload(ctx, shift.data(), shift.size() * sizeof(float));
+    dscale.upload(ctx, scale.data(), scale.size() * sizeof(float));
+  }
+  if (with_res) {
+    dres = Buffer(ctx, res.size() * 2, MemoryUsage::device_local);
+    dgate = Buffer(ctx, gate.size() * sizeof(float), MemoryUsage::device_local);
+    dres.upload(ctx, res.data(), res.size() * 2);
+    dgate.upload(ctx, gate.data(), gate.size() * sizeof(float));
+  }
+
+  k.rmsnorm_bf16(ctx, dx, with_w ? &dw : nullptr, with_ada ? &dshift : nullptr, with_ada ? &dscale : nullptr,
+                 with_res ? &dres : nullptr, with_res ? &dgate : nullptr, dout, rows, cols, k_eps);
+  std::vector<std::uint16_t> got(ref.size());
+  dout.download(ctx, got.data(), got.size() * 2);
+  check_close_bf16(label, got, ref, 0.05, 0.006);
+}
+
+void test_swiglu(Context& ctx, Kernels& k, std::mt19937& rng, int rows, int cols) {
+  const auto in = rand_bf16(rng, std::size_t(rows) * std::size_t(cols) * 2u, -3.0f, 3.0f);
+  std::vector<double> ref(std::size_t(rows) * std::size_t(cols));
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      const double g = double(unpack_bf16(in[std::size_t(r) * cols * 2 + c]));
+      const double u = double(unpack_bf16(in[std::size_t(r) * cols * 2 + cols + c]));
+      ref[std::size_t(r) * cols + c] = (g / (1.0 + std::exp(-g))) * u;
+    }
+  }
+  Buffer din(ctx, in.size() * 2, MemoryUsage::device_local);
+  Buffer dout(ctx, ref.size() * 2, MemoryUsage::device_local);
+  din.upload(ctx, in.data(), in.size() * 2);
+  k.swiglu_bf16(ctx, din, dout, rows, cols);
+  std::vector<std::uint16_t> got(ref.size());
+  dout.download(ctx, got.data(), got.size() * 2);
+  check_close_bf16("swiglu_bf16", got, ref, 0.08, 0.006);
+}
+
+void test_gelu_tanh(Context& ctx, Kernels& k, std::mt19937& rng, std::size_t count, const char* label) {
+  const auto in = rand_bf16(rng, count, -4.0f, 4.0f);
+  std::vector<double> ref(count);
+  constexpr double k_c = 0.7978845608028654;
+  for (std::size_t i = 0; i < count; ++i) {
+    const double x = double(unpack_bf16(in[i]));
+    ref[i] = 0.5 * x * (1.0 + std::tanh(k_c * (x + 0.044715 * x * x * x)));
+  }
+  const std::size_t buf_bytes = ((count + 1u) / 2u) * sizeof(std::uint32_t);
+  std::vector<std::uint16_t> padded(buf_bytes / 2u, 0u);
+  std::copy(in.begin(), in.end(), padded.begin());
+
+  Buffer dx(ctx, buf_bytes, MemoryUsage::device_local);
+  dx.upload(ctx, padded.data(), buf_bytes);
+  k.gelu_tanh_bf16(ctx, dx, count);
+  std::vector<std::uint16_t> got_padded(buf_bytes / 2u, 0u);
+  dx.download(ctx, got_padded.data(), buf_bytes);
+  std::vector<std::uint16_t> got(got_padded.begin(), got_padded.begin() + std::ptrdiff_t(count));
+  check_close_bf16(label, got, ref, 0.04, 0.006);
+}
+
+void test_rope(Context& ctx, Kernels& k, std::mt19937& rng) {
+  constexpr int k_tokens = 11;
+  constexpr int k_q_heads = 4;
+  constexpr int k_kv_heads = 2;
+  constexpr int k_head_dim = 64;
+  constexpr int k_rotary_dim = 48;
+  constexpr float k_theta = 10000.0f;
+  constexpr int k_pos_offset = 7;
+
+  auto q = rand_bf16(rng, std::size_t(k_tokens) * k_q_heads * k_head_dim, -1.5f, 1.5f);
+  auto kv = rand_bf16(rng, std::size_t(k_tokens) * k_kv_heads * k_head_dim, -1.5f, 1.5f);
+  std::vector<double> q_ref(q.size()), k_ref(kv.size());
+  for (std::size_t i = 0; i < q.size(); ++i) q_ref[i] = double(unpack_bf16(q[i]));
+  for (std::size_t i = 0; i < kv.size(); ++i) k_ref[i] = double(unpack_bf16(kv[i]));
+
+  const int half = k_rotary_dim / 2;
+  const double log_theta = std::log(double(k_theta));
+  auto apply_ref = [&](std::vector<double>& buf, int heads) {
+    for (int t = 0; t < k_tokens; ++t) {
+      const double pos = double(k_pos_offset + t);
+      for (int h = 0; h < heads; ++h) {
+        const std::size_t base = (std::size_t(t) * heads + h) * k_head_dim;
+        for (int p = 0; p < half; ++p) {
+          const double inv_freq = std::exp(double(p) * (-2.0 * log_theta / double(k_rotary_dim)));
+          const double ang = pos * inv_freq;
+          const double c = std::cos(ang);
+          const double s = std::sin(ang);
+          const double x0 = buf[base + p];
+          const double x1 = buf[base + p + half];
+          buf[base + p] = x0 * c - x1 * s;
+          buf[base + p + half] = x0 * s + x1 * c;
+        }
+      }
+    }
+  };
+  apply_ref(q_ref, k_q_heads);
+  apply_ref(k_ref, k_kv_heads);
+
+  Buffer dq(ctx, q.size() * 2, MemoryUsage::device_local);
+  Buffer dk(ctx, kv.size() * 2, MemoryUsage::device_local);
+  dq.upload(ctx, q.data(), q.size() * 2);
+  dk.upload(ctx, kv.data(), kv.size() * 2);
+
+  tela::vk_ops::RopeParams rp;
+  rp.theta = k_theta;
+  rp.head_dim = k_head_dim;
+  rp.rotary_dim = k_rotary_dim;
+  rp.pos_offset = k_pos_offset;
+  k.rope_neox_bf16(ctx, dq, &dk, k_tokens, k_q_heads, k_kv_heads, rp);
+
+  std::vector<std::uint16_t> q_got(q.size()), k_got(kv.size());
+  dq.download(ctx, q_got.data(), q_got.size() * 2);
+  dk.download(ctx, k_got.data(), k_got.size() * 2);
+  check_close_bf16("rope_neox_bf16 (Q partial)", q_got, q_ref, 0.03, 0.005);
+  check_close_bf16("rope_neox_bf16 (K partial)", k_got, k_ref, 0.03, 0.005);
+}
+
+void test_attn(Context& ctx, Kernels& k, std::mt19937& rng, int q_len, int kv_len, int q_heads, int kv_heads,
+               int head_dim, bool causal, const char* label) {
+  const auto q = rand_bf16(rng, std::size_t(q_len) * q_heads * head_dim, -1.0f, 1.0f);
+  const auto kk = rand_bf16(rng, std::size_t(kv_len) * kv_heads * head_dim, -1.0f, 1.0f);
+  const auto v = rand_bf16(rng, std::size_t(kv_len) * kv_heads * head_dim, -1.0f, 1.0f);
+  const double scale = 1.0 / std::sqrt(double(head_dim));
+  const int group = q_heads / kv_heads;
+
+  std::vector<double> ref(q.size(), 0.0);
+  std::vector<double> scores(std::size_t(kv_len), 0.0);
+  for (int qi = 0; qi < q_len; ++qi) {
+    const int limit = causal ? std::min(kv_len, qi + (kv_len >= q_len ? kv_len - q_len : 0) + 1) : kv_len;
+    for (int qh = 0; qh < q_heads; ++qh) {
+      const int kh = qh / group;
+      const std::size_t q_base = (std::size_t(qi) * q_heads + qh) * head_dim;
+      double m = -1e300;
+      for (int ki = 0; ki < limit; ++ki) {
+        const std::size_t kv_base = (std::size_t(ki) * kv_heads + kh) * head_dim;
+        double dot = 0.0;
+        for (int d = 0; d < head_dim; ++d) {
+          dot += double(unpack_bf16(q[q_base + d])) * double(unpack_bf16(kk[kv_base + d]));
+        }
+        scores[std::size_t(ki)] = dot * scale;
+        m = std::max(m, scores[std::size_t(ki)]);
+      }
+      double sum = 0.0;
+      for (int ki = 0; ki < limit; ++ki) {
+        scores[std::size_t(ki)] = std::exp(scores[std::size_t(ki)] - m);
+        sum += scores[std::size_t(ki)];
+      }
+      for (int d = 0; d < head_dim; ++d) {
+        double acc = 0.0;
+        for (int ki = 0; ki < limit; ++ki) {
+          const std::size_t kv_base = (std::size_t(ki) * kv_heads + kh) * head_dim;
+          acc += scores[std::size_t(ki)] * double(unpack_bf16(v[kv_base + d]));
+        }
+        ref[q_base + d] = sum > 0.0 ? acc / sum : 0.0;
+      }
+    }
+  }
+
+  Buffer dq(ctx, q.size() * 2, MemoryUsage::device_local);
+  Buffer dk(ctx, kk.size() * 2, MemoryUsage::device_local);
+  Buffer dv(ctx, v.size() * 2, MemoryUsage::device_local);
+  Buffer do_buf(ctx, ref.size() * 2, MemoryUsage::device_local);
+  dq.upload(ctx, q.data(), q.size() * 2);
+  dk.upload(ctx, kk.data(), kk.size() * 2);
+  dv.upload(ctx, v.data(), v.size() * 2);
+
+  tela::vk_ops::AttnParams ap;
+  ap.q_len = q_len;
+  ap.kv_len = kv_len;
+  ap.q_heads = q_heads;
+  ap.kv_heads = kv_heads;
+  ap.head_dim = head_dim;
+  ap.causal = causal;
+  k.attn_bf16(ctx, dq, dk, dv, do_buf, ap);
+
+  std::vector<std::uint16_t> got(ref.size());
+  do_buf.download(ctx, got.data(), got.size() * 2);
+  check_close_bf16(label, got, ref, 0.03, 0.006);
+}
+
+void test_determinism_and_errors(Context& ctx, Kernels& k, std::mt19937& rng) {
+  const auto a = rand_bf16(rng, 17 * 33);
+  const auto b = rand_bf16(rng, 64 * 33);
+  Buffer da(ctx, a.size() * 2, MemoryUsage::device_local);
+  Buffer db(ctx, b.size() * 2, MemoryUsage::device_local);
+  Buffer dc(ctx, 17 * 64 * 2, MemoryUsage::device_local);
+  da.upload(ctx, a.data(), a.size() * 2);
+  db.upload(ctx, b.data(), b.size() * 2);
+
+  std::vector<std::uint16_t> run0(17 * 64), run1(17 * 64);
+  k.gemm_bf16(ctx, da, db, nullptr, dc, 17, 64, 33);
+  dc.download(ctx, run0.data(), run0.size() * 2);
+  k.gemm_bf16(ctx, da, db, nullptr, dc, 17, 64, 33);
+  dc.download(ctx, run1.data(), run1.size() * 2);
+  check_cond(run0 == run1, "gemm_bf16 must be bit-exact deterministic across repeats");
+
+  bool threw = false;
+  try {
+    k.gemm_bf16(ctx, da, db, nullptr, dc, 17, 63, 33);
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  check_cond(threw, "gemm_bf16 must reject odd n");
+}
+
+}
+
+int main() {
+  if (!tela::os::has_vulkan_driver()) {
+    std::fprintf(stderr, "vk_ops: Vulkan loader not available (skip)\n");
+    return 77;
+  }
+  const auto devices = tela::vk::enumerate_devices();
+  if (devices.empty()) {
+    std::fprintf(stderr, "vk_ops: no Vulkan compute devices found (skip)\n");
+    return 77;
+  }
+
+  Context ctx(0, true);
+  Kernels kernels(ctx);
+  std::mt19937 rng(0x7E1A2026u);
+
+  std::printf("vk_ops on %s (%s)\n", ctx.info().name.c_str(), ctx.info().driver_name.c_str());
+  test_gemm_bf16(ctx, kernels, rng, 32, 64, 64, false, "gemm_bf16 32x64x64");
+  test_gemm_bf16(ctx, kernels, rng, 19, 38, 53, true, "gemm_bf16 19x38x53+bias");
+  test_gemm_int8(ctx, kernels, rng, 25, 64, 49, false, "gemm_int8 25x64x49");
+  test_gemm_int8(ctx, kernels, rng, 13, 34, 71, true, "gemm_int8 13x34x71+bias");
+  test_rmsnorm(ctx, kernels, rng, 7, 128, false, false, false, "rmsnorm_bf16 plain");
+  test_rmsnorm(ctx, kernels, rng, 9, 514, true, false, false, "rmsnorm_bf16 weighted 514");
+  test_rmsnorm(ctx, kernels, rng, 5, 300, true, true, true, "rmsnorm_bf16 w+adaln+res 300");
+  test_swiglu(ctx, kernels, rng, 11, 258);
+  test_gelu_tanh(ctx, kernels, rng, 513, "gelu_tanh_bf16 odd 513");
+  test_rope(ctx, kernels, rng);
+  test_attn(ctx, kernels, rng, 17, 23, 4, 2, 64, false, "attn_bf16 gqa 17x23 d=64");
+  test_attn(ctx, kernels, rng, 19, 19, 4, 4, 128, true, "attn_bf16 causal 19x19 d=128");
+  test_attn(ctx, kernels, rng, 5, 13, 2, 1, 256, true, "attn_bf16 gqa causal d=256");
+  test_determinism_and_errors(ctx, kernels, rng);
+
+  std::printf("vk_ops OK (all 14 oracle suites passed)\n");
+  return 0;
+}

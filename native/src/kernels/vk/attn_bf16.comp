@@ -1,0 +1,114 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { uint q_words[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufK { uint k_words[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufV { uint v_words[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufO { uint o_words[]; };
+
+layout(push_constant) uniform Push {
+  uint q_len;
+  uint kv_len;
+  uint q_heads;
+  uint kv_heads;
+  uint head_dim;
+  float scale;
+  uint causal;
+} pc;
+
+float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
+float hi_bf16(uint word) { return uintBitsToFloat((word >> 16u) << 16u); }
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+shared float s_q0[128];
+shared float s_q1[128];
+shared float s_red[128];
+shared float s_alpha;
+shared float s_p;
+
+void main() {
+  uint q_idx = gl_WorkGroupID.x;
+  uint qh = gl_WorkGroupID.y;
+  if (q_idx >= pc.q_len || qh >= pc.q_heads) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint half_words = pc.head_dim >> 1u;
+  uint group_size = pc.q_heads / pc.kv_heads;
+  uint kh = qh / group_size;
+
+  uint q_base = (q_idx * pc.q_heads + qh) * half_words;
+  float q0 = 0.0;
+  float q1 = 0.0;
+  if (tid < half_words) {
+    uint qw = q_words[q_base + tid];
+    q0 = lo_bf16(qw);
+    q1 = hi_bf16(qw);
+  }
+  s_q0[tid] = q0;
+  s_q1[tid] = q1;
+
+  uint kv_limit = pc.kv_len;
+  if (pc.causal != 0u) {
+    uint diag = q_idx + (pc.kv_len >= pc.q_len ? (pc.kv_len - pc.q_len) : 0u);
+    kv_limit = min(pc.kv_len, diag + 1u);
+  }
+
+  float m_val = -3.402823466e+38;
+  float l_val = 0.0;
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+
+  for (uint k_idx = 0u; k_idx < kv_limit; ++k_idx) {
+    uint kv_base = (k_idx * pc.kv_heads + kh) * half_words;
+    float part = 0.0;
+    if (tid < half_words) {
+      uint kw = k_words[kv_base + tid];
+      part = fma(s_q0[tid], lo_bf16(kw), s_q1[tid] * hi_bf16(kw));
+    }
+    s_red[tid] = part;
+    barrier();
+
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) s_red[tid] += s_red[tid + stride];
+      barrier();
+    }
+
+    if (tid == 0u) {
+      float score = s_red[0] * pc.scale;
+      float new_m = max(m_val, score);
+      float alpha = (l_val == 0.0) ? 0.0 : exp(m_val - new_m);
+      float p = exp(score - new_m);
+      l_val = fma(l_val, alpha, p);
+      m_val = new_m;
+      s_alpha = alpha;
+      s_p = p;
+    }
+    barrier();
+
+    if (tid < half_words) {
+      uint vw = v_words[kv_base + tid];
+      acc0 = fma(acc0, s_alpha, s_p * lo_bf16(vw));
+      acc1 = fma(acc1, s_alpha, s_p * hi_bf16(vw));
+    }
+  }
+
+  barrier();
+  if (tid == 0u) {
+    s_alpha = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+  }
+  barrier();
+
+  if (tid < half_words) {
+    float inv_l = s_alpha;
+    o_words[q_base + tid] = f32_to_bf16_bits(acc0 * inv_l) | (f32_to_bf16_bits(acc1 * inv_l) << 16u);
+  }
+}

@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.28)
 
+set(TELA_BACKEND "auto" CACHE STRING "GPU backend: auto, cuda, or vulkan")
+set_property(CACHE TELA_BACKEND PROPERTY STRINGS auto cuda vulkan)
+
 if(UNIX AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
   find_program(TELA_CXX NAMES g++-15 g++-14 g++-13 g++)
   if(TELA_CXX)
@@ -17,11 +20,38 @@ if(UNIX AND NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX} AND EXI
   set(CMAKE_CUDA_COMPILER /usr/local/cuda/bin/nvcc)
 endif()
 
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 86 89 120)
+set(_tela_backend_resolved "${TELA_BACKEND}")
+if(_tela_backend_resolved STREQUAL "auto")
+  set(_tela_nvcc_found OFF)
+  if(DEFINED CMAKE_CUDA_COMPILER AND EXISTS "${CMAKE_CUDA_COMPILER}")
+    set(_tela_nvcc_found ON)
+  elseif(DEFINED ENV{CUDACXX} AND EXISTS "$ENV{CUDACXX}")
+    set(_tela_nvcc_found ON)
+  else()
+    find_program(_tela_nvcc_probe nvcc)
+    if(_tela_nvcc_probe)
+      set(_tela_nvcc_found ON)
+    endif()
+  endif()
+  if(_tela_nvcc_found)
+    set(_tela_backend_resolved "cuda")
+  else()
+    set(_tela_backend_resolved "vulkan")
+  endif()
 endif()
 
-project(tela LANGUAGES C CXX CUDA)
+if(_tela_backend_resolved STREQUAL "vulkan")
+  project(tela LANGUAGES C CXX)
+elseif(_tela_backend_resolved STREQUAL "cuda")
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 86 89 120)
+  endif()
+  project(tela LANGUAGES C CXX CUDA)
+else()
+  message(FATAL_ERROR "Unsupported TELA_BACKEND='${TELA_BACKEND}' (expected 'auto', 'cuda', or 'vulkan')")
+endif()
+
+message(STATUS "tela backend: ${_tela_backend_resolved}")
 
 option(TELA_TESTS "Build the tests" ON)
 option(TELA_ROOFLINE_BENCH "Build GPU roofline benchmark CLI" ON)
@@ -51,9 +81,11 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_CUDA_STANDARD 20)
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_EXTENSIONS OFF)
+if(_tela_backend_resolved STREQUAL "cuda")
+  set(CMAKE_CUDA_STANDARD 20)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  set(CMAKE_CUDA_EXTENSIONS OFF)
+endif()
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -63,9 +95,132 @@ if(MSVC)
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
-find_package(CUDAToolkit REQUIRED)
-
 find_package(Threads REQUIRED)
+
+if(_tela_backend_resolved STREQUAL "vulkan")
+  find_package(Vulkan REQUIRED)
+  find_program(TELA_GLSLC NAMES glslc)
+  find_program(TELA_GLSLANG NAMES glslangValidator)
+  find_program(TELA_SPIRV_VAL NAMES spirv-val)
+  if(NOT TELA_GLSLC AND NOT TELA_GLSLANG)
+    message(FATAL_ERROR "TELA_BACKEND=vulkan requires glslc or glslangValidator to compile compute shaders")
+  endif()
+
+  function(tela_apply_vk_warnings target)
+    if(MSVC)
+      set(_flags /W4 /utf-8 /Zc:preprocessor /Zc:__cplusplus /bigobj /wd4100 /wd4244 /wd4267 /wd4324 /we4715)
+      if(TELA_WARNINGS_AS_ERRORS)
+        list(APPEND _flags /WX)
+      endif()
+      target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_flags}>")
+    else()
+      set(_flags -Wall -Wextra -Wno-missing-field-initializers -Werror=switch -Werror=return-type -Wformat -Wformat-security -Woverloaded-virtual)
+      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        list(APPEND _flags -Wno-dangling-reference)
+      endif()
+      if(TELA_WARNINGS_AS_ERRORS)
+        list(APPEND _flags -Werror)
+      endif()
+      target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_flags}>")
+    endif()
+  endfunction()
+
+  set(_vk_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+  file(MAKE_DIRECTORY "${_vk_gen_dir}")
+  set(_vk_shader_names
+    gemm_bf16
+    gemm_int8
+    rmsnorm_bf16
+    swiglu_bf16
+    gelu_tanh_bf16
+    rope_bf16
+    attn_bf16
+  )
+  set(_vk_shader_headers "")
+  foreach(_sh IN LISTS _vk_shader_names)
+    set(_comp "${PROJECT_SOURCE_DIR}/src/kernels/vk/${_sh}.comp")
+    set(_spv "${_vk_gen_dir}/${_sh}.spv")
+    set(_hdr "${_vk_gen_dir}/vk_${_sh}_spv.h")
+    if(TELA_GLSLC)
+      set(_compile_cmd ${TELA_GLSLC} --target-env=vulkan1.2 -O -o "${_spv}" "${_comp}")
+    else()
+      set(_compile_cmd ${TELA_GLSLANG} -V --target-env vulkan1.2 -o "${_spv}" "${_comp}")
+    endif()
+    set(_val_cmd "")
+    if(TELA_SPIRV_VAL)
+      set(_val_cmd COMMAND ${TELA_SPIRV_VAL} --target-env vulkan1.2 "${_spv}")
+    endif()
+    add_custom_command(
+      OUTPUT "${_hdr}"
+      COMMAND ${_compile_cmd}
+      ${_val_cmd}
+      COMMAND ${CMAKE_COMMAND} -DIN=${_spv} -DOUT=${_hdr} -DNAME=${_sh} -P "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+      DEPENDS "${_comp}" "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+      COMMENT "Compiling Vulkan shader ${_sh}.comp -> SPIR-V"
+      VERBATIM
+    )
+    list(APPEND _vk_shader_headers "${_hdr}")
+  endforeach()
+
+  add_library(tela_vk_core STATIC
+    src/core/fetch.cpp
+    src/core/log.cpp
+    src/core/os/fs.cpp
+    src/core/os/mem.cpp
+    src/core/os/proc.cpp
+    src/core/os/term.cpp
+    src/core/parse.cpp
+    src/core/vk.cpp
+  )
+  target_include_directories(tela_vk_core PUBLIC src include)
+  target_include_directories(tela_vk_core SYSTEM PRIVATE third_party)
+  target_link_libraries(tela_vk_core PUBLIC Vulkan::Vulkan Threads::Threads)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(tela_vk_core PRIVATE ${CMAKE_DL_LIBS})
+  elseif(WIN32)
+    target_link_libraries(tela_vk_core PRIVATE shell32)
+  endif()
+  target_compile_definitions(tela_vk_core PUBLIC TELA_BACKEND_VULKAN=1)
+  tela_apply_vk_warnings(tela_vk_core)
+
+  add_library(tela_vk_kernels STATIC
+    src/kernels/vk/ops.cpp
+    ${_vk_shader_headers}
+  )
+  target_include_directories(tela_vk_kernels PRIVATE "${_vk_gen_dir}")
+  target_link_libraries(tela_vk_kernels PUBLIC tela_vk_core)
+  tela_apply_vk_warnings(tela_vk_kernels)
+
+  add_executable(tela-cli apps/tela/main_vk.cpp)
+  set_target_properties(tela-cli PROPERTIES OUTPUT_NAME tela)
+  target_include_directories(tela-cli SYSTEM PRIVATE third_party)
+  target_link_libraries(tela-cli PRIVATE tela_vk_kernels tela_vk_core)
+  tela_apply_vk_warnings(tela-cli)
+
+  install(TARGETS tela-cli RUNTIME DESTINATION bin)
+
+  if(TELA_TESTS)
+    enable_testing()
+
+    add_executable(test_vk_core tests/vk/vk_core.cpp)
+    target_link_libraries(test_vk_core PRIVATE tela_vk_core)
+    tela_apply_vk_warnings(test_vk_core)
+    add_test(NAME vk_core COMMAND test_vk_core)
+    set_tests_properties(vk_core PROPERTIES LABELS "vk;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 60)
+
+    add_executable(test_vk_ops tests/vk/vk_ops.cpp)
+    target_link_libraries(test_vk_ops PRIVATE tela_vk_kernels tela_vk_core)
+    tela_apply_vk_warnings(test_vk_ops)
+    if(NOT MSVC)
+      target_compile_options(test_vk_ops PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+    add_test(NAME vk_ops COMMAND test_vk_ops)
+    set_tests_properties(vk_ops PROPERTIES LABELS "vk;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
+  endif()
+  return()
+endif()
+
+find_package(CUDAToolkit REQUIRED)
 
 add_library(tela_httplib INTERFACE)
 target_include_directories(tela_httplib SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)

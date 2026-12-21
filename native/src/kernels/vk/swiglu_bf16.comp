@@ -1,0 +1,42 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufIn { uint in_words[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufOut { uint out_words[]; };
+
+layout(push_constant) uniform Push {
+  uint rows;
+  uint cols;
+} pc;
+
+float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
+float hi_bf16(uint word) { return uintBitsToFloat((word >> 16u) << 16u); }
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+float silu(float x) { return x / (1.0 + exp(-x)); }
+
+void main() {
+  uint pairs = pc.cols >> 1u;
+  uint total_pairs = pc.rows * pairs;
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= total_pairs) return;
+
+  uint row = idx / pairs;
+  uint p = idx - row * pairs;
+  uint in_row_base = row * pc.cols;
+
+  uint gw = in_words[in_row_base + p];
+  uint uw = in_words[in_row_base + pairs + p];
+  float y0 = silu(lo_bf16(gw)) * lo_bf16(uw);
+  float y1 = silu(hi_bf16(gw)) * hi_bf16(uw);
+  out_words[idx] = f32_to_bf16_bits(y0) | (f32_to_bf16_bits(y1) << 16u);
+}

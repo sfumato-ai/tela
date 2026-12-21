@@ -1,0 +1,221 @@
+#pragma once
+
+#include <vulkan/vulkan.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace tela::vk {
+
+enum class MemoryUsage : std::uint8_t {
+  device_local,
+  host_upload,
+  host_readback,
+  unified,
+};
+
+struct MemoryInfo {
+  std::size_t free_bytes = 0;
+  std::size_t total_bytes = 0;
+  std::size_t used_bytes = 0;
+  bool has_budget_ext = false;
+};
+
+struct DeviceInfo {
+  int index = 0;
+  std::string name;
+  std::string driver_name;
+  std::string driver_info;
+  std::uint32_t vendor_id = 0;
+  std::uint32_t device_id = 0;
+  std::uint32_t api_version = 0;
+  std::uint32_t driver_version = 0;
+  std::uint32_t device_type = 0;
+  std::uint32_t subgroup_size = 0;
+  std::uint32_t max_shared_mem_bytes = 0;
+  std::uint32_t max_workgroup_invocations = 0;
+  std::uint32_t max_push_constant_bytes = 0;
+  std::uint32_t compute_queue_family = 0;
+  std::size_t device_local_bytes = 0;
+  std::size_t host_visible_bytes = 0;
+  std::size_t vram_free_bytes = 0;
+  std::size_t vram_total_bytes = 0;
+  bool is_integrated = false;
+  bool has_fp16 = false;
+  bool has_int8 = false;
+  bool has_storage_16bit = false;
+  bool has_storage_8bit = false;
+  bool has_coop_mat = false;
+  bool has_bda = false;
+  bool has_timeline_semaphore = false;
+  bool has_sync2 = false;
+  bool has_memory_budget = false;
+};
+
+const char* result_name(VkResult result) noexcept;
+void check_vk(VkResult result, const char* expr, const char* file, int line);
+std::string format_api_version(std::uint32_t version);
+const char* device_type_name(std::uint32_t device_type) noexcept;
+
+std::vector<DeviceInfo> enumerate_devices();
+
+class Buffer;
+
+class Context {
+ public:
+  Context() noexcept = default;
+  explicit Context(int device_index, bool enable_validation = false);
+  ~Context() noexcept;
+  Context(const Context&) = delete;
+  Context& operator=(const Context&) = delete;
+  Context(Context&& other) noexcept;
+  Context& operator=(Context&& other) noexcept;
+
+  static Context create(int device_index = 0, bool enable_validation = false);
+  void reset() noexcept;
+
+  const DeviceInfo& info() const noexcept { return info_; }
+  VkInstance instance() const noexcept { return instance_; }
+  VkPhysicalDevice physical_device() const noexcept { return physical_; }
+  VkDevice device() const noexcept { return device_; }
+  VkQueue queue() const noexcept { return queue_; }
+  std::uint32_t queue_family() const noexcept { return info_.compute_queue_family; }
+  VkCommandPool command_pool() const noexcept { return pool_; }
+  VkCommandBuffer command_buffer() const noexcept { return cmd_; }
+  bool validation_enabled() const noexcept { return validation_active_; }
+  bool valid() const noexcept { return device_ != VK_NULL_HANDLE; }
+  explicit operator bool() const noexcept { return valid(); }
+
+  std::uint32_t find_memory_type(std::uint32_t type_bits, VkMemoryPropertyFlags required,
+                                 VkMemoryPropertyFlags preferred = 0) const;
+  MemoryInfo memory_info() const noexcept;
+
+  void begin_commands();
+  void compute_barrier();
+  void transfer_to_compute_barrier();
+  void compute_to_transfer_barrier();
+  void compute_to_host_barrier();
+  void submit_and_wait();
+
+  template <class Fn>
+  void run_commands(Fn&& fn) {
+    begin_commands();
+    try {
+      fn(cmd_);
+    } catch (...) {
+      abort_commands();
+      throw;
+    }
+    submit_and_wait();
+  }
+
+ private:
+  void abort_commands() noexcept;
+  VkInstance instance_ = VK_NULL_HANDLE;
+  VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
+  VkPhysicalDevice physical_ = VK_NULL_HANDLE;
+  VkDevice device_ = VK_NULL_HANDLE;
+  VkQueue queue_ = VK_NULL_HANDLE;
+  VkCommandPool pool_ = VK_NULL_HANDLE;
+  VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+  VkFence fence_ = VK_NULL_HANDLE;
+  DeviceInfo info_{};
+  bool validation_active_ = false;
+  bool cmd_recording_ = false;
+};
+
+class Buffer {
+ public:
+  Buffer() noexcept = default;
+  Buffer(Context& ctx, std::size_t bytes, MemoryUsage usage = MemoryUsage::device_local);
+  ~Buffer() noexcept;
+  Buffer(const Buffer&) = delete;
+  Buffer& operator=(const Buffer&) = delete;
+  Buffer(Buffer&& other) noexcept;
+  Buffer& operator=(Buffer&& other) noexcept;
+
+  static Buffer create(Context& ctx, std::size_t bytes, MemoryUsage usage = MemoryUsage::device_local) {
+    return Buffer(ctx, bytes, usage);
+  }
+
+  void reset() noexcept;
+  void upload(Context& ctx, const void* src, std::size_t bytes, std::size_t dst_offset = 0);
+  void download(Context& ctx, void* dst, std::size_t bytes, std::size_t src_offset = 0) const;
+  void copy_from(Context& ctx, const Buffer& src, std::size_t bytes, std::size_t dst_offset = 0,
+                 std::size_t src_offset = 0);
+  void fill_zero(Context& ctx, std::size_t bytes = 0, std::size_t offset = 0);
+
+  VkBuffer handle() const noexcept { return buffer_; }
+  VkDeviceMemory memory() const noexcept { return memory_; }
+  std::size_t size_bytes() const noexcept { return size_bytes_; }
+  MemoryUsage usage() const noexcept { return usage_; }
+  void* mapped() const noexcept { return mapped_; }
+  bool is_host_visible() const noexcept { return mapped_ != nullptr; }
+  bool valid() const noexcept { return buffer_ != VK_NULL_HANDLE; }
+  explicit operator bool() const noexcept { return valid(); }
+
+ private:
+  VkDevice device_ = VK_NULL_HANDLE;
+  VkBuffer buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory memory_ = VK_NULL_HANDLE;
+  void* mapped_ = nullptr;
+  std::size_t size_bytes_ = 0;
+  MemoryUsage usage_ = MemoryUsage::device_local;
+  bool host_coherent_ = false;
+};
+
+struct BufferBinding {
+  const Buffer* buffer = nullptr;
+  std::size_t offset = 0;
+  std::size_t range = VK_WHOLE_SIZE;
+};
+
+class ComputePipeline {
+ public:
+  ComputePipeline() noexcept = default;
+  ComputePipeline(Context& ctx, std::span<const std::uint32_t> spirv_words, std::uint32_t storage_buffer_count,
+                  std::uint32_t push_constant_bytes = 0, std::string_view entry = "main",
+                  std::uint32_t max_sets = 64);
+  ~ComputePipeline() noexcept;
+  ComputePipeline(const ComputePipeline&) = delete;
+  ComputePipeline& operator=(const ComputePipeline&) = delete;
+  ComputePipeline(ComputePipeline&& other) noexcept;
+  ComputePipeline& operator=(ComputePipeline&& other) noexcept;
+
+  void reset() noexcept;
+  void reset_descriptors();
+  VkDescriptorSet write_descriptors(std::span<const BufferBinding> bindings);
+
+  void record_dispatch(VkCommandBuffer cmd, std::span<const BufferBinding> bindings, std::uint32_t group_x,
+                       std::uint32_t group_y = 1, std::uint32_t group_z = 1, const void* push_data = nullptr,
+                       std::uint32_t push_bytes = 0);
+
+  void dispatch(Context& ctx, std::span<const BufferBinding> bindings, std::uint32_t group_x,
+                std::uint32_t group_y = 1, std::uint32_t group_z = 1, const void* push_data = nullptr,
+                std::uint32_t push_bytes = 0);
+
+  VkPipeline handle() const noexcept { return pipeline_; }
+  bool valid() const noexcept { return pipeline_ != VK_NULL_HANDLE; }
+  explicit operator bool() const noexcept { return valid(); }
+
+ private:
+  VkDevice device_ = VK_NULL_HANDLE;
+  VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout layout_ = VK_NULL_HANDLE;
+  VkShaderModule shader_ = VK_NULL_HANDLE;
+  VkPipeline pipeline_ = VK_NULL_HANDLE;
+  VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
+  std::vector<VkDescriptorSet> sets_;
+  std::uint32_t next_set_ = 0;
+  std::uint32_t binding_count_ = 0;
+  std::uint32_t push_bytes_ = 0;
+};
+
+}
+
+#define TELA_VK_CHECK(expr) ::tela::vk::check_vk((expr), #expr, __FILE__, __LINE__)

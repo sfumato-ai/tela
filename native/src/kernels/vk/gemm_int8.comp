@@ -1,0 +1,94 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufA { uint a_words[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { uint b_words[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufScale { float scales[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufBias { uint bias_words[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufC { uint c_words[]; };
+
+layout(push_constant) uniform Push {
+  uint m;
+  uint n;
+  uint k;
+  uint has_bias;
+} pc;
+
+float read_bf16_a(uint idx) {
+  uint word = a_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+float read_i8_b(uint idx) {
+  uint word = b_words[idx >> 2u];
+  int shift = int((idx & 3u) * 8u);
+  return float(bitfieldExtract(int(word), shift, 8));
+}
+
+float read_bf16_bias(uint idx) {
+  uint word = bias_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+shared float tile_a[16][16];
+shared float tile_b[32][16];
+
+void main() {
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+  uint row = gl_WorkGroupID.y * 16u + ly;
+  uint col_pair_base = gl_WorkGroupID.x * 16u;
+  uint col_base = col_pair_base * 2u;
+  uint col0 = col_base + lx * 2u;
+  uint col1 = col0 + 1u;
+
+  float acc0 = 0.0;
+  float acc1 = 0.0;
+
+  uint tiles = (pc.k + 15u) / 16u;
+  for (uint t = 0u; t < tiles; ++t) {
+    uint ak = t * 16u + lx;
+    tile_a[ly][lx] = (row < pc.m && ak < pc.k) ? read_bf16_a(row * pc.k + ak) : 0.0;
+
+    uint bk = t * 16u + lx;
+    uint bn0 = col_base + ly;
+    uint bn1 = bn0 + 16u;
+    tile_b[ly][lx] = (bn0 < pc.n && bk < pc.k) ? read_i8_b(bn0 * pc.k + bk) : 0.0;
+    tile_b[ly + 16u][lx] = (bn1 < pc.n && bk < pc.k) ? read_i8_b(bn1 * pc.k + bk) : 0.0;
+
+    barrier();
+
+    uint col_local0 = lx * 2u;
+    uint col_local1 = col_local0 + 1u;
+    for (uint i = 0u; i < 16u; ++i) {
+      float av = tile_a[ly][i];
+      acc0 = fma(av, tile_b[col_local0][i], acc0);
+      acc1 = fma(av, tile_b[col_local1][i], acc1);
+    }
+
+    barrier();
+  }
+
+  if (row < pc.m && col1 < pc.n) {
+    acc0 *= scales[col0];
+    acc1 *= scales[col1];
+    if (pc.has_bias != 0u) {
+      acc0 += read_bf16_bias(col0);
+      acc1 += read_bf16_bias(col1);
+    }
+    uint out_word = f32_to_bf16_bits(acc0) | (f32_to_bf16_bits(acc1) << 16u);
+    c_words[(row * (pc.n >> 1u)) + col_pair_base + lx] = out_word;
+  }
+}

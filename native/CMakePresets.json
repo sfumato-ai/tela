@@ -58,6 +58,17 @@
       }
     },
     {
+      "name": "vulkan",
+      "displayName": "Vulkan compute backend (no CUDA Toolkit required)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "TELA_BACKEND": "vulkan",
+        "TELA_TESTS": "ON"
+      }
+    },
+    {
       "name": "cpu-asan",
       "displayName": "CPU tests with ASan + UBSan",
       "generator": "Ninja",
@@ -112,6 +123,10 @@
       "configurePreset": "release"
     },
     {
+      "name": "vulkan",
+      "configurePreset": "vulkan"
+    },
+    {
       "name": "cpu-asan",
       "configurePreset": "cpu-asan",
       "targets": [
@@ -157,6 +172,18 @@
       "filter": {
         "include": {
           "label": "cpu"
+        }
+      }
+    },
+    {
+      "name": "vulkan",
+      "configurePreset": "vulkan",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "vk"
         }
       }
     },
