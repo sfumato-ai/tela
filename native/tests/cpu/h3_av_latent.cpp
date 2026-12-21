@@ -654,6 +654,7 @@ void test_latent_extend_pipeline_cpu(const fs::path& dir) {
 
   auto run_resolve = [&](model::Options opts, int width, int height, int frames) {
     if (opts.pack.knots.empty()) opts.pack.knots = {1.f, 0.5f, 0.f};
+    if (opts.window_frames == 0) opts.window_frames = frames;
     models::h3::RenderState st;
     st.eff.prompt = "continuation";
     st.eff.width = width;
