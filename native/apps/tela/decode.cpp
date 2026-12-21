@@ -2,6 +2,7 @@
 #include "core/fetch.h"
 #include "core/parse.h"
 #include "engine/options.h"
+#include "render_spec.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -60,9 +61,12 @@ engine::DecodeLatentInput parse_input_spec(std::string_view raw, std::size_t ind
 }
 
 bool is_allowed_decode_option(std::string_view norm) noexcept {
-  return norm == "models" || norm == "device" || norm == "vram-budget" || norm == "ram-budget" ||
-         norm == "spill-dir" || norm == "video-vae-decode" || norm == "image-vae" || norm == "audio-vae" ||
-         norm == "quant";
+  if (norm == "models" || norm == "device" || norm == "vram-budget" || norm == "ram-budget" ||
+      norm == "spill-dir" || norm == "quant")
+    return true;
+  const engine::OptionDef* def = find_known_option(norm);
+  return def && def->kind == engine::OptionKind::model_asset && def->model_subdir &&
+         std::string_view(def->model_subdir) == "vae";
 }
 
 bool is_toggle_word(std::string_view sv) noexcept {

@@ -527,6 +527,11 @@ void test_decode_cli_and_cpu_roundtrip(const fs::path& dir) {
                        bare_before_pos.build.inputs.size() == 1 &&
                        bare_before_pos.build.inputs[0].path == "seg1.safetensors",
                    "decode parse_args treats bare --offline before filename as true without consuming filename");
+
+    const cli::decode::ParsedArgs vae_opt =
+        cli::decode::parse_args({"seg1.safetensors", "--vae", "/v/flux_vae.safetensors", "-o", "out.png"});
+    check::require(vae_opt.build.options == std::vector<std::string>{"vae=/v/flux_vae.safetensors"},
+                   "decode parse_args accepts any family OptionDef with model_subdir=vae without H3 hardcoding");
   }
 
   for (const std::vector<std::string>& bad : std::vector<std::vector<std::string>>{
@@ -595,6 +600,22 @@ void test_decode_cli_and_cpu_roundtrip(const fs::path& dir) {
                    (void)engine::decode_latents(bad_req);
                  }).find("unsupported") != std::string::npos,
                  "decode_latents rejects unknown family");
+
+  const fs::path non_latent = dir / "non_latent.safetensors";
+  {
+    const std::vector<float> dummy(4, 1.f);
+    const TensorSpec spec{"weight", "F32", {4}, dummy.size() * sizeof(float)};
+    SafetensorsStreamWriter w(non_latent, std::span<const TensorSpec>(&spec, 1));
+    w.write_host(dummy.data(), spec.bytes);
+    w.finish();
+  }
+  check::require(check::error_of([&] {
+                   engine::DecodeBuild bad_req;
+                   bad_req.inputs = {{non_latent, -1}};
+                   bad_req.output = dir / "non_latent_out.safetensors";
+                   (void)engine::decode_latents(bad_req);
+                 }).find("missing 'family' metadata") != std::string::npos,
+                 "decode_latents rejects non-latent safetensors missing family and format metadata");
 
   const fs::path state_path = dir / "early_stop.safetensors";
   av::write(state_path, make_synthetic_latent(12, 2, 2, true, 0.f, 0.01f, true), "h3");

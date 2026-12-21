@@ -40,10 +40,20 @@ DecodeSummary decode_latents(const DecodeBuild& req) {
   for (std::size_t i = 0; i < req.inputs.size(); ++i) {
     check_file(req.inputs[i].path, "decode");
     const Safetensors st(req.inputs[i].path);
-    std::string cur = "h3";
+    std::string cur;
     if (const auto it = st.metadata().find("family"); it != st.metadata().end()) {
-      const std::string trimmed = parse::ascii_lower(parse::trim(it->second));
-      if (!trimmed.empty()) cur = trimmed;
+      cur = parse::ascii_lower(parse::trim(it->second));
+    }
+    if (cur.empty()) {
+      const auto fmt_it = st.metadata().find("format");
+      if (fmt_it != st.metadata().end() && parse::trim(fmt_it->second) == "tela_av_latent_v1") {
+        cur = "h3";
+      } else {
+        throw ValidationError(
+            std::format("decode: '{}' is missing 'family' metadata (expected a tela latent file)",
+                        parse::utf8_from_path(req.inputs[i].path)),
+            "inputs");
+      }
     }
     if (i == 0) {
       family_name = std::move(cur);
