@@ -1,0 +1,29 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufIds { int ids[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufTable { uint table_words[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufOut { uint out_words[]; };
+
+layout(push_constant) uniform Push {
+  uint tokens;
+  uint hidden;
+  uint vocab;
+} pc;
+
+void main() {
+  uint pairs = pc.hidden >> 1u;
+  uint total_pairs = pc.tokens * pairs;
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= total_pairs) return;
+
+  uint t = idx / pairs;
+  uint p = idx - t * pairs;
+  int id = ids[t];
+  if (id < 0 || uint(id) >= pc.vocab) {
+    out_words[idx] = 0u;
+    return;
+  }
+  out_words[idx] = table_words[uint(id) * pairs + p];
+}

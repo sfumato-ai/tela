@@ -295,6 +295,7 @@ class Batch {
 
   VkCommandBuffer cmd() const noexcept { return ctx_.command_buffer(); }
   void barrier();
+  void copy_buffer(BufferBinding src, BufferBinding dst, std::size_t bytes);
   void track(ComputePipeline* pipeline);
   void submit();
   bool active() const noexcept { return active_; }

@@ -47,12 +47,17 @@ class Kernels {
   Kernels& operator=(Kernels&&) noexcept = default;
 
   bool has_coop_mat_fp16() const noexcept { return has_coop_mat_fp16_; }
+  bool has_coop_mat_int8() const noexcept { return has_coop_mat_int8_; }
 
   void record_gemm_bf16(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b,
                         const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k);
 
   void record_gemm_int8(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b_i8, vk::BufferBinding scale,
                         const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k);
+
+  void record_gemm_int8_coop(vk::Batch& batch, vk::BufferBinding a_i8, vk::BufferBinding b_i8,
+                             vk::BufferBinding act_scale, vk::BufferBinding w_scale, const vk::BufferBinding* bias,
+                             vk::BufferBinding c, int m, int n, int k);
 
   void record_gemm_int4(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b_i4, vk::BufferBinding scale,
                         const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k, int group_size);
@@ -69,6 +74,12 @@ class Kernels {
                            const vk::BufferBinding* shift, const vk::BufferBinding* scale,
                            const vk::BufferBinding* residual, const vk::BufferBinding* gate, vk::BufferBinding out,
                            int rows, int cols, float eps = 1e-6f);
+
+  void record_rmsnorm_heads_bf16(vk::Batch& batch, vk::BufferBinding x, vk::BufferBinding weight, int rows,
+                                 int head_dim, float eps = 1e-6f);
+
+  void record_embed_bf16(vk::Batch& batch, vk::BufferBinding ids, vk::BufferBinding table, vk::BufferBinding out,
+                         int tokens, int hidden, int vocab);
 
   void record_swiglu_bf16(vk::Batch& batch, vk::BufferBinding gate_up, vk::BufferBinding out, int rows, int cols);
 
@@ -88,6 +99,9 @@ class Kernels {
 
   void gemm_int8(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer& b_i8, const vk::Buffer& scale,
                  const vk::Buffer* bias, vk::Buffer& c, int m, int n, int k);
+
+  void gemm_int8_coop(vk::Context& ctx, const vk::Buffer& a_i8, const vk::Buffer& b_i8, const vk::Buffer& act_scale,
+                      const vk::Buffer& w_scale, const vk::Buffer* bias, vk::Buffer& c, int m, int n, int k);
 
   void gemm_int4(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer& b_i4, const vk::Buffer& scale,
                  const vk::Buffer* bias, vk::Buffer& c, int m, int n, int k, int group_size);
@@ -119,11 +133,14 @@ class Kernels {
 
   vk::ComputePipeline gemm_bf16_;
   vk::ComputePipeline gemm_int8_;
+  vk::ComputePipeline gemm_int8_coop_;
   vk::ComputePipeline gemm_int4_;
   vk::ComputePipeline gemm_nvfp4_;
   vk::ComputePipeline gemm_fp16_;
   vk::ComputePipeline gemm_fp16_coop_;
   vk::ComputePipeline rmsnorm_bf16_;
+  vk::ComputePipeline rmsnorm_heads_bf16_;
+  vk::ComputePipeline embed_bf16_;
   vk::ComputePipeline swiglu_bf16_;
   vk::ComputePipeline gelu_tanh_bf16_;
   vk::ComputePipeline add_bf16_;
@@ -131,6 +148,7 @@ class Kernels {
   vk::ComputePipeline attn_bf16_;
   vk::Buffer dummy_;
   bool has_coop_mat_fp16_ = false;
+  bool has_coop_mat_int8_ = false;
 };
 
 }

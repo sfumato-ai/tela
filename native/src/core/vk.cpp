@@ -1080,6 +1080,23 @@ void Batch::barrier() {
   ctx_.compute_barrier();
 }
 
+void Batch::copy_buffer(BufferBinding src, BufferBinding dst, std::size_t bytes) {
+  if (!active_) throw std::logic_error("vulkan: Batch::copy_buffer after submit");
+  if (bytes == 0) return;
+  if (!src.buffer || !src.buffer->valid() || !dst.buffer || !dst.buffer->valid()) {
+    throw std::invalid_argument("vulkan: Batch::copy_buffer null buffer");
+  }
+  cmd_barrier(ctx_.command_buffer(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+  VkBufferCopy region{};
+  region.srcOffset = static_cast<VkDeviceSize>(src.offset);
+  region.dstOffset = static_cast<VkDeviceSize>(dst.offset);
+  region.size = static_cast<VkDeviceSize>(bytes);
+  vkCmdCopyBuffer(ctx_.command_buffer(), src.buffer->handle(), dst.buffer->handle(), 1, &region);
+  cmd_barrier(ctx_.command_buffer(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+}
+
 void Batch::track(ComputePipeline* pipeline) {
   if (!pipeline) return;
   for (ComputePipeline* p : tracked_)

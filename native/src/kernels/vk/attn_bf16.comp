@@ -29,11 +29,14 @@ uint f32_to_bf16_bits(float x) {
   return (u + 0x7FFFu + lsb) >> 16u;
 }
 
+const uint TILE_K = 16u;
+
 shared float s_q0[128];
 shared float s_q1[128];
+shared float s_scores[TILE_K];
+shared float s_weights[TILE_K];
 shared float s_red[128];
 shared float s_alpha;
-shared float s_p;
 
 void main() {
   uint q_idx = gl_WorkGroupID.x;
@@ -67,41 +70,56 @@ void main() {
   float acc0 = 0.0;
   float acc1 = 0.0;
 
-  for (uint k_idx = 0u; k_idx < kv_limit; ++k_idx) {
-    uint kv_base = (k_idx * pc.kv_heads + kh) * half_words;
-    float part = 0.0;
-    if (tid < half_words) {
-      uint kw = k_words[kv_base + tid];
-      part = fma(s_q0[tid], lo_bf16(kw), s_q1[tid] * hi_bf16(kw));
-    }
-    s_red[tid] = part;
-    barrier();
+  for (uint k_start = 0u; k_start < kv_limit; k_start += TILE_K) {
+    uint valid_k = min(TILE_K, kv_limit - k_start);
 
-    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
-      if (tid < stride) s_red[tid] += s_red[tid + stride];
+    for (uint tk = 0u; tk < valid_k; ++tk) {
+      float part = 0.0;
+      if (tid < half_words) {
+        uint kv_base = ((k_start + tk) * pc.kv_heads + kh) * half_words;
+        uint kw = k_words[kv_base + tid];
+        part = fma(s_q0[tid], lo_bf16(kw), s_q1[tid] * hi_bf16(kw));
+      }
+      s_red[tid] = part;
       barrier();
+
+      for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_red[tid] += s_red[tid + stride];
+        barrier();
+      }
+      if (tid == 0u) s_scores[tk] = s_red[0] * pc.scale;
     }
 
     if (tid == 0u) {
-      float score = s_red[0] * pc.scale;
-      float new_m = max(m_val, score);
-      float alpha = (l_val == 0.0) ? 0.0 : exp(m_val - new_m);
-      float p = exp(score - new_m);
-      l_val = fma(l_val, alpha, p);
-      m_val = new_m;
+      float tile_m = m_val;
+      for (uint tk = 0u; tk < valid_k; ++tk) tile_m = max(tile_m, s_scores[tk]);
+      float alpha = (l_val == 0.0) ? 0.0 : exp(m_val - tile_m);
+      float tile_l = l_val * alpha;
+      for (uint tk = 0u; tk < valid_k; ++tk) {
+        float w = exp(s_scores[tk] - tile_m);
+        s_weights[tk] = w;
+        tile_l += w;
+      }
       s_alpha = alpha;
-      s_p = p;
+      l_val = tile_l;
+      m_val = tile_m;
     }
     barrier();
 
     if (tid < half_words) {
-      uint vw = v_words[kv_base + tid];
-      acc0 = fma(acc0, s_alpha, s_p * lo_bf16(vw));
-      acc1 = fma(acc1, s_alpha, s_p * hi_bf16(vw));
+      acc0 *= s_alpha;
+      acc1 *= s_alpha;
+      for (uint tk = 0u; tk < valid_k; ++tk) {
+        float w = s_weights[tk];
+        uint kv_base = ((k_start + tk) * pc.kv_heads + kh) * half_words;
+        uint vw = v_words[kv_base + tid];
+        acc0 = fma(w, lo_bf16(vw), acc0);
+        acc1 = fma(w, hi_bf16(vw), acc1);
+      }
     }
+    barrier();
   }
 
-  barrier();
   if (tid == 0u) {
     s_alpha = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
   }

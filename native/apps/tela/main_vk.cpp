@@ -169,8 +169,8 @@ int run_doctor(const std::vector<std::string>& args) {
   }
   out += std::format("        host        {} / {} free RAM | os={}\n", fmt_gib(host.avail_bytes),
                      fmt_gib(host.total_bytes), tela::os::k_is_windows ? "windows" : "linux");
-  out += "        kernels     gemm_bf16 gemm_int8 gemm_int4 gemm_nvfp4 gemm_fp16(coop) rmsnorm_bf16 swiglu_bf16 gelu_tanh_bf16 add_bf16 rope_bf16 attn_bf16\n";
-  out += "        status      Vulkan compute backend active; full model render/serve pipelines require CUDA\n";
+  out += "        kernels     gemm_bf16 gemm_int8(coop) gemm_int4 gemm_nvfp4 gemm_fp16(coop) rmsnorm_bf16 rmsnorm_heads_bf16 embed_bf16 swiglu_bf16 gelu_tanh_bf16 add_bf16 rope_bf16 attn_bf16\n";
+  out += "        models      qwen3vl_vk (text encoder + KV cache; full render/serve pipelines require CUDA)\n";
   std::fwrite(out.data(), 1, out.size(), stdout);
   return has_device ? 0 : 1;
 }

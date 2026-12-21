@@ -3,6 +3,7 @@
 #include "core/dtype.h"
 #include "vk_add_bf16_spv.h"
 #include "vk_attn_bf16_spv.h"
+#include "vk_embed_bf16_spv.h"
 #include "vk_gelu_tanh_bf16_spv.h"
 #include "vk_gemm_bf16_spv.h"
 #include "vk_gemm_fp16_spv.h"
@@ -10,11 +11,15 @@
 #include "vk_gemm_int8_spv.h"
 #include "vk_gemm_nvfp4_spv.h"
 #include "vk_rmsnorm_bf16_spv.h"
+#include "vk_rmsnorm_heads_bf16_spv.h"
 #include "vk_rope_bf16_spv.h"
 #include "vk_swiglu_bf16_spv.h"
 
 #ifdef TELA_VK_HAVE_COOP_MAT
 #include "vk_gemm_fp16_coop_spv.h"
+#endif
+#ifdef TELA_VK_HAVE_COOP_MAT_INT8
+#include "vk_gemm_int8_coop_spv.h"
 #endif
 
 #include <algorithm>
@@ -75,6 +80,18 @@ struct RmsNormPush {
   std::uint32_t flags;
 };
 
+struct RmsNormHeadsPush {
+  std::uint32_t rows;
+  std::uint32_t head_dim;
+  float eps;
+};
+
+struct EmbedPush {
+  std::uint32_t tokens;
+  std::uint32_t hidden;
+  std::uint32_t vocab;
+};
+
 struct SwiGLUPush {
   std::uint32_t rows;
   std::uint32_t cols;
@@ -124,6 +141,9 @@ Kernels::Kernels(vk::Context& ctx)
       gemm_nvfp4_(ctx, vk_shaders::k_gemm_nvfp4_spv, 5, sizeof(GemmNvfp4Push), "main", k_max_batch_sets),
       gemm_fp16_(ctx, vk_shaders::k_gemm_fp16_spv, 4, sizeof(GemmPush), "main", k_max_batch_sets),
       rmsnorm_bf16_(ctx, vk_shaders::k_rmsnorm_bf16_spv, 7, sizeof(RmsNormPush), "main", k_max_batch_sets),
+      rmsnorm_heads_bf16_(ctx, vk_shaders::k_rmsnorm_heads_bf16_spv, 2, sizeof(RmsNormHeadsPush), "main",
+                          k_max_batch_sets),
+      embed_bf16_(ctx, vk_shaders::k_embed_bf16_spv, 3, sizeof(EmbedPush), "main", k_max_batch_sets),
       swiglu_bf16_(ctx, vk_shaders::k_swiglu_bf16_spv, 2, sizeof(SwiGLUPush), "main", k_max_batch_sets),
       gelu_tanh_bf16_(ctx, vk_shaders::k_gelu_tanh_bf16_spv, 1, sizeof(CountPush), "main", k_max_batch_sets),
       add_bf16_(ctx, vk_shaders::k_add_bf16_spv, 2, sizeof(CountPush), "main", k_max_batch_sets),
@@ -136,6 +156,14 @@ Kernels::Kernels(vk::Context& ctx)
     gemm_fp16_coop_ =
         vk::ComputePipeline(ctx, vk_shaders::k_gemm_fp16_coop_spv, 4, sizeof(GemmPush), "main", k_max_batch_sets);
     has_coop_mat_fp16_ = gemm_fp16_coop_.valid();
+  }
+#endif
+#ifdef TELA_VK_HAVE_COOP_MAT_INT8
+  if (ctx.info().coop_mat_enabled && ctx.info().has_coop_mat_int8 && ctx.info().has_int8 &&
+      ctx.info().has_storage_8bit) {
+    gemm_int8_coop_ =
+        vk::ComputePipeline(ctx, vk_shaders::k_gemm_int8_coop_spv, 6, sizeof(GemmPush), "main", k_max_batch_sets);
+    has_coop_mat_int8_ = gemm_int8_coop_.valid();
   }
 #endif
 }
@@ -175,6 +203,29 @@ void Kernels::record_gemm_int8(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
   batch.track(&gemm_int8_);
   gemm_int8_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n / 2), 16u),
                              div_up_u32(std::uint32_t(m), 16u), 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_gemm_int8_coop(vk::Batch& batch, vk::BufferBinding a_i8, vk::BufferBinding b_i8,
+                                    vk::BufferBinding act_scale, vk::BufferBinding w_scale,
+                                    const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k) {
+  if (!has_coop_mat_int8_) {
+    throw std::runtime_error("vk_ops::gemm_int8_coop: cooperative matrix INT8 not supported on this device");
+  }
+  if (m <= 0 || n <= 0 || k <= 0 || (m % 16) != 0 || (n % 16) != 0 || (k % 16) != 0) {
+    throw std::invalid_argument("vk_ops::gemm_int8_coop: m, n, k must be positive multiples of 16");
+  }
+  require_bytes(a_i8, std::size_t(m) * std::size_t(k), "gemm_int8_coop", "a_i8");
+  require_bytes(b_i8, std::size_t(n) * std::size_t(k), "gemm_int8_coop", "b_i8");
+  require_bytes(act_scale, std::size_t(m) * sizeof(float), "gemm_int8_coop", "act_scale");
+  require_bytes(w_scale, std::size_t(n) * sizeof(float), "gemm_int8_coop", "w_scale");
+  require_bytes(c, std::size_t(m) * std::size_t(n) * sizeof(std::uint16_t), "gemm_int8_coop", "c");
+  if (bias) require_bytes(*bias, std::size_t(n) * sizeof(std::uint16_t), "gemm_int8_coop", "bias");
+
+  const GemmPush pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), bias ? 1u : 0u};
+  const std::array<vk::BufferBinding, 6> bindings = {{a_i8, b_i8, act_scale, w_scale, bias ? *bias : dummy_binding(), c}};
+  batch.track(&gemm_int8_coop_);
+  gemm_int8_coop_.record_dispatch(batch.cmd(), bindings, std::uint32_t(n / 16), std::uint32_t(m / 16), 1u, &pc,
+                                  sizeof(pc));
 }
 
 void Kernels::record_gemm_int4(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b_i4, vk::BufferBinding scale,
@@ -298,6 +349,34 @@ void Kernels::record_rmsnorm_bf16(vk::Batch& batch, vk::BufferBinding x, const v
   }};
   batch.track(&rmsnorm_bf16_);
   rmsnorm_bf16_.record_dispatch(batch.cmd(), bindings, std::uint32_t(rows), 1u, 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_rmsnorm_heads_bf16(vk::Batch& batch, vk::BufferBinding x, vk::BufferBinding weight, int rows,
+                                        int head_dim, float eps) {
+  if (rows < 0 || head_dim < 0) throw std::invalid_argument("vk_ops::rmsnorm_heads_bf16: negative dimension");
+  if (rows == 0 || head_dim == 0) return;
+  if ((head_dim % 2) != 0) throw std::invalid_argument("vk_ops::rmsnorm_heads_bf16: head_dim must be even");
+  require_bytes(x, std::size_t(rows) * std::size_t(head_dim) * sizeof(std::uint16_t), "rmsnorm_heads_bf16", "x");
+  require_bytes(weight, std::size_t(head_dim) * sizeof(std::uint16_t), "rmsnorm_heads_bf16", "weight");
+  const RmsNormHeadsPush pc{std::uint32_t(rows), std::uint32_t(head_dim), eps};
+  const std::array<vk::BufferBinding, 2> bindings = {{x, weight}};
+  batch.track(&rmsnorm_heads_bf16_);
+  rmsnorm_heads_bf16_.record_dispatch(batch.cmd(), bindings, std::uint32_t(rows), 1u, 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_embed_bf16(vk::Batch& batch, vk::BufferBinding ids, vk::BufferBinding table,
+                                vk::BufferBinding out, int tokens, int hidden, int vocab) {
+  if (tokens < 0 || hidden <= 0 || vocab <= 0) throw std::invalid_argument("vk_ops::embed_bf16: invalid dims");
+  if (tokens == 0) return;
+  if ((hidden % 2) != 0) throw std::invalid_argument("vk_ops::embed_bf16: hidden must be even");
+  require_bytes(ids, std::size_t(tokens) * sizeof(std::int32_t), "embed_bf16", "ids");
+  require_bytes(table, std::size_t(vocab) * std::size_t(hidden) * sizeof(std::uint16_t), "embed_bf16", "table");
+  require_bytes(out, std::size_t(tokens) * std::size_t(hidden) * sizeof(std::uint16_t), "embed_bf16", "out");
+  const EmbedPush pc{std::uint32_t(tokens), std::uint32_t(hidden), std::uint32_t(vocab)};
+  const std::array<vk::BufferBinding, 3> bindings = {{ids, table, out}};
+  const std::uint32_t total_pairs = std::uint32_t(std::size_t(tokens) * std::size_t(hidden / 2));
+  batch.track(&embed_bf16_);
+  embed_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(total_pairs, 256u), 1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_swiglu_bf16(vk::Batch& batch, vk::BufferBinding gate_up, vk::BufferBinding out, int rows,
@@ -458,6 +537,16 @@ void Kernels::gemm_int8(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer&
   vk::Batch batch(ctx);
   const auto bias_b = bias ? std::optional<vk::BufferBinding>(whole(*bias)) : std::nullopt;
   record_gemm_int8(batch, whole(a), whole(b_i8), whole(scale), bias_b ? &*bias_b : nullptr, whole(c), m, n, k);
+  batch.submit();
+}
+
+void Kernels::gemm_int8_coop(vk::Context& ctx, const vk::Buffer& a_i8, const vk::Buffer& b_i8,
+                             const vk::Buffer& act_scale, const vk::Buffer& w_scale, const vk::Buffer* bias,
+                             vk::Buffer& c, int m, int n, int k) {
+  vk::Batch batch(ctx);
+  const auto bias_b = bias ? std::optional<vk::BufferBinding>(whole(*bias)) : std::nullopt;
+  record_gemm_int8_coop(batch, whole(a_i8), whole(b_i8), whole(act_scale), whole(w_scale),
+                        bias_b ? &*bias_b : nullptr, whole(c), m, n, k);
   batch.submit();
 }
 
