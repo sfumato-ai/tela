@@ -4,6 +4,7 @@
 #include "vk_add_bf16_spv.h"
 #include "vk_attn_bf16_spv.h"
 #include "vk_conv2d_bf16_spv.h"
+#include "vk_conv3d_bf16_spv.h"
 #include "vk_embed_bf16_spv.h"
 #include "vk_gated_add_bf16_spv.h"
 #include "vk_gelu_tanh_bf16_spv.h"
@@ -18,6 +19,7 @@
 #include "vk_latent_to_rgb_u8_spv.h"
 #include "vk_layernorm_bf16_spv.h"
 #include "vk_patchify_bf16_spv.h"
+#include "vk_pixel_shuffle_f32_spv.h"
 #include "vk_rmsnorm_bf16_spv.h"
 #include "vk_rmsnorm_heads_bf16_spv.h"
 #include "vk_rope_3d_bf16_spv.h"
@@ -187,6 +189,34 @@ struct Conv2dPush {
   std::uint32_t flags;
 };
 
+struct Conv3dPush {
+  std::uint32_t in_c;
+  std::uint32_t in_t;
+  std::uint32_t in_h;
+  std::uint32_t in_w;
+  std::uint32_t out_c;
+  std::uint32_t out_t;
+  std::uint32_t out_h;
+  std::uint32_t out_w;
+  std::uint32_t kt;
+  std::uint32_t kh;
+  std::uint32_t kw;
+  std::uint32_t pad_hw;
+  std::uint32_t causal;
+  std::uint32_t flags;
+};
+
+struct PixelShufflePush {
+  std::uint32_t in_c;
+  std::uint32_t in_t;
+  std::uint32_t in_h;
+  std::uint32_t in_w;
+  std::uint32_t rt;
+  std::uint32_t rh;
+  std::uint32_t rw;
+  std::uint32_t drop_head;
+};
+
 struct GroupNormPush {
   std::uint32_t frames;
   std::uint32_t channels;
@@ -252,6 +282,9 @@ Kernels::Kernels(vk::Context& ctx)
       attn_bf16_(ctx, vk_shaders::k_attn_bf16_spv, 4, sizeof(AttnPush), "main", k_max_batch_sets),
       sampler_f32_(ctx, vk_shaders::k_sampler_f32_spv, 3, sizeof(SamplerPush), "main", k_max_batch_sets),
       conv2d_bf16_(ctx, vk_shaders::k_conv2d_bf16_spv, 4, sizeof(Conv2dPush), "main", k_max_batch_sets),
+      conv3d_bf16_(ctx, vk_shaders::k_conv3d_bf16_spv, 4, sizeof(Conv3dPush), "main", k_max_batch_sets),
+      pixel_shuffle_f32_(ctx, vk_shaders::k_pixel_shuffle_f32_spv, 2, sizeof(PixelShufflePush), "main",
+                         k_max_batch_sets),
       groupnorm_bf16_(ctx, vk_shaders::k_groupnorm_bf16_spv, 4, sizeof(GroupNormPush), "main", k_max_batch_sets),
       patchify_bf16_(ctx, vk_shaders::k_patchify_bf16_spv, 4, sizeof(PatchPush), "main", k_max_batch_sets),
       latent_to_rgb_u8_(ctx, vk_shaders::k_latent_to_rgb_u8_spv, 2, sizeof(RgbPush), "main", k_max_batch_sets),
@@ -605,8 +638,7 @@ void Kernels::record_gemm_w4a4_bf16(vk::Batch& batch, vk::BufferBinding x_rot_f3
       out_bf16,
   }};
   batch.track(&gemm_w4a4_bf16_);
-  gemm_w4a4_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n / 2), 16u),
-                                  div_up_u32(std::uint32_t(m), 16u), 1u, &pc, sizeof(pc));
+  gemm_w4a4_bf16_.record_dispatch(batch.cmd(), bindings, std::uint32_t(n / 2), std::uint32_t(m), 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_rmsnorm_heads_bf16(vk::Batch& batch, vk::BufferBinding x, vk::BufferBinding weight, int rows,
@@ -851,6 +883,59 @@ void Kernels::record_conv2d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBi
   batch.track(&conv2d_bf16_);
   conv2d_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 256u), 1u, 1u,
                                &pc, sizeof(pc));
+}
+
+void Kernels::record_conv3d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding weight_bf16,
+                            const vk::BufferBinding* bias_bf16, vk::BufferBinding out, const Conv3dParams& p) {
+  if (p.in_c <= 0 || p.in_t <= 0 || p.in_h <= 0 || p.in_w <= 0 || p.out_c <= 0 || p.kt <= 0 || p.kh <= 0 ||
+      p.kw <= 0 || p.pad_hw < 0) {
+    throw std::invalid_argument("vk_ops::conv3d: invalid dimensions");
+  }
+  const int out_h = p.in_h + 2 * p.pad_hw - p.kh + 1;
+  const int out_w = p.in_w + 2 * p.pad_hw - p.kw + 1;
+  const int out_t = p.in_t;
+  if (out_h <= 0 || out_w <= 0) throw std::invalid_argument("vk_ops::conv3d: non-positive output shape");
+  const std::size_t in_total = std::size_t(p.in_c) * p.in_t * p.in_h * p.in_w;
+  const std::size_t out_total = std::size_t(p.out_c) * out_t * out_h * out_w;
+  require_bytes(in, in_total * sizeof(float), "conv3d", "in");
+  require_bytes(weight_bf16, std::size_t(p.out_c) * p.in_c * p.kt * p.kh * p.kw * sizeof(std::uint16_t), "conv3d",
+                "weight");
+  if (bias_bf16) require_bytes(*bias_bf16, std::size_t(p.out_c) * sizeof(std::uint16_t), "conv3d", "bias");
+  require_bytes(out, out_total * sizeof(float), "conv3d", "out");
+
+  std::uint32_t flags = 0;
+  if (bias_bf16) flags |= 1u;
+  if (p.silu) flags |= 2u;
+  const Conv3dPush pc{std::uint32_t(p.in_c), std::uint32_t(p.in_t), std::uint32_t(p.in_h), std::uint32_t(p.in_w),
+                      std::uint32_t(p.out_c), std::uint32_t(out_t), std::uint32_t(out_h), std::uint32_t(out_w),
+                      std::uint32_t(p.kt), std::uint32_t(p.kh), std::uint32_t(p.kw), std::uint32_t(p.pad_hw),
+                      p.causal ? 1u : 0u, flags};
+  const std::array<vk::BufferBinding, 4> bindings = {{in, weight_bf16, bias_bf16 ? *bias_bf16 : dummy_binding(), out}};
+  batch.track(&conv3d_bf16_);
+  conv3d_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(out_total), 256u), 1u, 1u,
+                               &pc, sizeof(pc));
+}
+
+void Kernels::record_pixel_shuffle(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding out,
+                                   const PixelShuffleParams& p) {
+  if (p.in_c <= 0 || p.in_t <= 0 || p.in_h <= 0 || p.in_w <= 0 || p.rt <= 0 || p.rh <= 0 || p.rw <= 0) {
+    throw std::invalid_argument("vk_ops::pixel_shuffle: invalid dims");
+  }
+  const int factor = p.rt * p.rh * p.rw;
+  if ((p.in_c % factor) != 0 || p.drop_head < 0 || p.drop_head >= p.in_t * p.rt) {
+    throw std::invalid_argument("vk_ops::pixel_shuffle: incompatible channels or drop_head");
+  }
+  const std::size_t in_total = std::size_t(p.in_c) * p.in_t * p.in_h * p.in_w;
+  const std::size_t out_total = std::size_t(p.in_c / factor) * (p.in_t * p.rt - p.drop_head) * (p.in_h * p.rh) *
+                                (p.in_w * p.rw);
+  require_bytes(in, in_total * sizeof(float), "pixel_shuffle", "in");
+  require_bytes(out, out_total * sizeof(float), "pixel_shuffle", "out");
+  const PixelShufflePush pc{std::uint32_t(p.in_c), std::uint32_t(p.in_t), std::uint32_t(p.in_h), std::uint32_t(p.in_w),
+                            std::uint32_t(p.rt), std::uint32_t(p.rh), std::uint32_t(p.rw), std::uint32_t(p.drop_head)};
+  const std::array<vk::BufferBinding, 2> bindings = {{in, out}};
+  batch.track(&pixel_shuffle_f32_);
+  pixel_shuffle_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(out_total), 256u),
+                                     1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_groupnorm(vk::Batch& batch, vk::BufferBinding in, const vk::BufferBinding* weight_bf16,

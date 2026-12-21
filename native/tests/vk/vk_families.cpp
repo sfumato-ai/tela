@@ -3,9 +3,13 @@
 #include "core/safetensors.h"
 #include "core/vk.h"
 #include "kernels/vk/ops.h"
+#include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
+#include "models/ideogram4/vae_vk.h"
 #include "models/ideogram4/vk.h"
+#include "models/relayvsr/flash_vae_vk.h"
 #include "models/relayvsr/vk.h"
+#include "models/seedvr2/vae_vk.h"
 #include "models/seedvr2/vk.h"
 #include "nn/vk.h"
 
@@ -35,6 +39,7 @@ void check_cond(bool ok, const char* msg) {
 }
 
 std::vector<BF16> rand_bf16(std::mt19937& rng, std::size_t n, float scale = 0.5f) {
+  if (scale <= 0.0f) return std::vector<BF16>(n, float_to_bf16(0.0f));
   std::normal_distribution<float> dist(0.0f, scale);
   std::vector<BF16> out(n);
   for (BF16& v : out) v = float_to_bf16(dist(rng));
@@ -612,6 +617,250 @@ void test_h3_w4a4_e2e(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::m
   check_finite_and_det("h3_vk w4a4 e2e deterministic", o1, o2, lat.size());
 }
 
+void test_conv3d_and_pixel_shuffle(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::mt19937& rng) {
+  constexpr int ic = 2, it = 3, ih = 4, iw = 5, oc = 3, kt = 2, kh = 3, kw = 3, pad = 1;
+  const auto x = rand_f32(rng, std::size_t(ic) * it * ih * iw, 0.5f);
+  const auto w = rand_bf16(rng, std::size_t(oc) * ic * kt * kh * kw, 0.3f);
+  const auto b = rand_bf16(rng, oc, 0.1f);
+  const auto dx = upload_vec(ctx, x), dw = upload_vec(ctx, w), db = upload_vec(ctx, b);
+  tela::vk::Buffer dout(ctx, std::size_t(oc) * it * ih * iw * sizeof(float), tela::vk::MemoryUsage::device_local);
+  {
+    tela::vk::Batch batch(ctx);
+    const auto bb = tela::vk_ops::whole(db);
+    ops.record_conv3d(batch, tela::vk_ops::whole(dx), tela::vk_ops::whole(dw), &bb, tela::vk_ops::whole(dout),
+                      {ic, it, ih, iw, oc, kt, kh, kw, pad, true, true});
+    batch.submit();
+  }
+  std::vector<double> ref(std::size_t(oc) * it * ih * iw, 0.0);
+  for (int oci = 0; oci < oc; ++oci) {
+    for (int ot = 0; ot < it; ++ot) {
+      for (int oh = 0; oh < ih; ++oh) {
+        for (int ow = 0; ow < iw; ++ow) {
+          double acc = double(bf16_to_float(b[static_cast<std::size_t>(oci)]));
+          for (int ici = 0; ici < ic; ++ici) {
+            for (int dt = 0; dt < kt; ++dt) {
+              const int st = std::max(0, ot - (kt - 1 - dt));
+              for (int ky = 0; ky < kh; ++ky) {
+                const int iy = oh + ky - pad;
+                if (iy < 0 || iy >= ih) continue;
+                for (int kx = 0; kx < kw; ++kx) {
+                  const int ix = ow + kx - pad;
+                  if (ix < 0 || ix >= iw) continue;
+                  const double xv = x[((std::size_t(ici) * it + st) * ih + iy) * iw + ix];
+                  const double wv = double(bf16_to_float(w[(((std::size_t(oci) * ic + ici) * kt + dt) * kh + ky) * kw + kx]));
+                  acc += xv * wv;
+                }
+              }
+            }
+          }
+          ref[((std::size_t(oci) * it + ot) * ih + oh) * iw + ow] = acc / (1.0 + std::exp(-acc));
+        }
+      }
+    }
+  }
+  check_f32("conv3d causal+bias+silu vs fp64", download_vec<float>(ctx, dout, ref.size()), ref, 1e-4, 1e-5);
+
+  constexpr int pc = 16, pt = 2, ph = 2, pw = 3, rt = 2, rh = 2, rw = 2, drop = 1;
+  const auto px = rand_f32(rng, std::size_t(pc) * pt * ph * pw, 1.0f);
+  const auto dpx = upload_vec(ctx, px);
+  const std::size_t p_out_n = std::size_t(pc / 8) * (pt * rt - drop) * (ph * rh) * (pw * rw);
+  tela::vk::Buffer dpo(ctx, p_out_n * sizeof(float), tela::vk::MemoryUsage::device_local);
+  {
+    tela::vk::Batch batch(ctx);
+    ops.record_pixel_shuffle(batch, tela::vk_ops::whole(dpx), tela::vk_ops::whole(dpo),
+                             {pc, pt, ph, pw, rt, rh, rw, drop});
+    batch.submit();
+  }
+  std::vector<double> pref(p_out_n);
+  const int out_t = pt * rt - drop, out_h = ph * rh, out_w = pw * rw;
+  for (int oci = 0; oci < pc / 8; ++oci) {
+    for (int t = 0; t < out_t; ++t) {
+      const int ft = t + drop, it_i = ft / rt, st_i = ft % rt;
+      for (int y = 0; y < out_h; ++y) {
+        const int ih_i = y / rh, sh_i = y % rh;
+        for (int xx = 0; xx < out_w; ++xx) {
+          const int iw_i = xx / rw, sw_i = xx % rw;
+          const int ci = ((oci * rt + st_i) * rh + sh_i) * rw + sw_i;
+          pref[((std::size_t(oci) * out_t + t) * out_h + y) * out_w + xx] =
+              double(px[((std::size_t(ci) * pt + it_i) * ph + ih_i) * pw + iw_i]);
+        }
+      }
+    }
+  }
+  check_f32("pixel_shuffle_3d drop_head vs fp64", download_vec<float>(ctx, dpo, pref.size()), pref, 0.0, 0.0);
+}
+
+void test_standalone_vaes(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::mt19937& rng) {
+  auto save_and_rm = [](const std::string& tag, const std::vector<std::pair<std::string, tela::TensorView>>& e) {
+    const auto p = std::filesystem::temp_directory_path() /
+                   ("tela_vk_vae_" + tag + "_" + std::to_string(tela::os::process_id()) + ".safetensors");
+    tela::write_safetensors(p, e);
+    return p;
+  };
+  auto push_b = [&](std::vector<std::vector<BF16>>& kb, std::vector<std::pair<std::string, tela::TensorView>>& e,
+                    std::string name, std::vector<std::int64_t> sh, float s = 0.1f) {
+    std::size_t n = 1;
+    for (auto d : sh) n *= std::size_t(d);
+    kb.push_back(rand_bf16(rng, n, s));
+    e.push_back({std::move(name),
+                 {tela::Dtype::bf16, std::move(sh), reinterpret_cast<const std::byte*>(kb.back().data()), n * 2, 0}});
+  };
+  auto push_f = [&](std::vector<std::vector<float>>& kf, std::vector<std::pair<std::string, tela::TensorView>>& e,
+                    std::string name, std::vector<std::int64_t> sh, float s = 0.1f) {
+    std::size_t n = 1;
+    for (auto d : sh) n *= std::size_t(d);
+    kf.push_back(rand_f32(rng, n, s));
+    e.push_back({std::move(name),
+                 {tela::Dtype::f32, std::move(sh), reinterpret_cast<const std::byte*>(kf.back().data()), n * 4, 0}});
+  };
+
+  {
+    std::vector<std::vector<BF16>> kb;
+    std::vector<std::vector<float>> kf;
+    std::vector<std::pair<std::string, tela::TensorView>> e;
+    constexpr int lc = 4, d = 64, ff = 64, ps = 4, pdim = 3 * ps * ps;
+    push_b(kb, e, "post_quant_conv.weight", {lc, lc, 1, 1});
+    push_b(kb, e, "post_quant_conv.bias", {lc});
+    push_b(kb, e, "decoder.x_embedder.weight", {d, lc});
+    push_b(kb, e, "decoder.x_embedder.bias", {d});
+    push_b(kb, e, "decoder.register_tokens", {1, 2, d});
+    push_b(kb, e, "decoder.norm_out.weight", {d}, 0.5f);
+    push_b(kb, e, "decoder.norm_out.bias", {d}, 0.0f);
+    push_b(kb, e, "decoder.proj_out.weight", {pdim, d});
+    push_b(kb, e, "decoder.proj_out.bias", {pdim});
+    push_b(kb, e, "decoder.transformer_blocks.0.norm1.weight", {d}, 0.5f);
+    push_f(kf, e, "decoder.transformer_blocks.0.scale1", {d}, 0.5f);
+    push_b(kb, e, "decoder.transformer_blocks.0.norm2.weight", {d}, 0.5f);
+    push_f(kf, e, "decoder.transformer_blocks.0.scale2", {d}, 0.5f);
+    push_b(kb, e, "decoder.transformer_blocks.0.attn.to_qkv.weight", {3 * d, d});
+    push_b(kb, e, "decoder.transformer_blocks.0.attn.to_qkv.bias", {3 * d});
+    push_b(kb, e, "decoder.transformer_blocks.0.attn.to_out.weight", {d, d});
+    push_b(kb, e, "decoder.transformer_blocks.0.attn.to_out.bias", {d});
+    push_b(kb, e, "decoder.transformer_blocks.0.ff.w1.weight", {2 * ff, d});
+    push_b(kb, e, "decoder.transformer_blocks.0.ff.w1.bias", {2 * ff});
+    push_b(kb, e, "decoder.transformer_blocks.0.ff.w2.weight", {d, ff});
+    push_b(kb, e, "decoder.transformer_blocks.0.ff.w2.bias", {d});
+    const auto p = save_and_rm("h3img", e);
+    const auto dec = tela::h3_vae_vk::ImageDecoder::load(ctx, p);
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+    const auto rgb = dec.decode_rgb24(ctx, ops, rand_f32(rng, lc * 2 * 2, 0.5f), 2, 2);
+    check_cond(rgb.size() == std::size_t(2 * ps) * (2 * ps) * 3u, "h3_vae_vk rgb size mismatch");
+    std::printf("  PASS %-34s rgb=%zux3\n", "h3_vae_vk ImageDecoder", rgb.size() / 3u);
+  }
+
+  {
+    std::vector<std::vector<BF16>> kb;
+    std::vector<std::pair<std::string, tela::TensorView>> e;
+    constexpr int lc = 4, c0 = 4;
+    auto push_r = [&](const std::string& pfx, int ci, int co) {
+      push_b(kb, e, pfx + ".norm1.weight", {ci}, 0.5f);
+      push_b(kb, e, pfx + ".norm1.bias", {ci}, 0.0f);
+      push_b(kb, e, pfx + ".conv1.weight", {co, ci, 3, 3});
+      push_b(kb, e, pfx + ".conv1.bias", {co});
+      push_b(kb, e, pfx + ".norm2.weight", {co}, 0.5f);
+      push_b(kb, e, pfx + ".norm2.bias", {co}, 0.0f);
+      push_b(kb, e, pfx + ".conv2.weight", {co, co, 3, 3});
+      push_b(kb, e, pfx + ".conv2.bias", {co});
+      if (ci != co) {
+        push_b(kb, e, pfx + ".nin_shortcut.weight", {co, ci, 1, 1});
+        push_b(kb, e, pfx + ".nin_shortcut.bias", {co});
+      }
+    };
+    const int mult[4] = {1, 2, 4, 4};
+    int cin = c0 * mult[3];
+    push_b(kb, e, "decoder.conv_in.weight", {cin, lc, 3, 3});
+    push_b(kb, e, "decoder.conv_in.bias", {cin});
+    push_r("decoder.mid.block_1", cin, cin);
+    push_r("decoder.mid.block_2", cin, cin);
+    for (int lvl = 3; lvl >= 0; --lvl) {
+      const int co = c0 * mult[lvl];
+      const std::string lp = "decoder.up." + std::to_string(lvl);
+      for (int bi = 0; bi < 3; ++bi) {
+        push_r(lp + ".block." + std::to_string(bi), cin, co);
+        cin = co;
+      }
+      if (lvl != 0) {
+        push_b(kb, e, lp + ".upsample.conv.weight", {co, co, 3, 3});
+        push_b(kb, e, lp + ".upsample.conv.bias", {co});
+      }
+    }
+    push_b(kb, e, "decoder.norm_out.weight", {cin}, 0.5f);
+    push_b(kb, e, "decoder.norm_out.bias", {cin}, 0.0f);
+    push_b(kb, e, "decoder.conv_out.weight", {3, cin, 3, 3});
+    push_b(kb, e, "decoder.conv_out.bias", {3});
+    const auto p = save_and_rm("ideo4vae", e);
+    const auto dec = tela::ideogram4_vae_vk::Decoder::load(ctx, p);
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+    const auto rgb = dec.decode_rgb24(ctx, ops, rand_f32(rng, lc * 2 * 2, 0.5f), 2, 2);
+    check_cond(rgb.size() == std::size_t(16 * 16) * 3u, "ideogram4_vae_vk rgb size mismatch");
+    std::printf("  PASS %-34s rgb=%zux3\n", "ideogram4_vae_vk Decoder", rgb.size() / 3u);
+  }
+
+  {
+    std::vector<std::vector<BF16>> kb;
+    std::vector<std::pair<std::string, tela::TensorView>> e;
+    constexpr int lc = 4, cm = 4;
+    push_b(kb, e, "decoder.conv_in.weight", {cm, lc, 3, 3, 3});
+    push_b(kb, e, "decoder.conv_in.bias", {cm});
+    push_b(kb, e, "decoder.up_blocks.0.resnets.0.norm1.weight", {cm}, 0.5f);
+    push_b(kb, e, "decoder.up_blocks.0.resnets.0.norm1.bias", {cm}, 0.0f);
+    push_b(kb, e, "decoder.up_blocks.0.resnets.0.conv1.weight", {cm, cm, 3, 3, 3});
+    push_b(kb, e, "decoder.up_blocks.0.resnets.0.conv1.bias", {cm});
+    push_b(kb, e, "decoder.up_blocks.0.resnets.0.norm2.weight", {cm}, 0.5f);
+    push_b(kb, e, "decoder.up_blocks.0.resnets.0.norm2.bias", {cm}, 0.0f);
+    push_b(kb, e, "decoder.up_blocks.0.resnets.0.conv2.weight", {cm, cm, 3, 3, 3});
+    push_b(kb, e, "decoder.up_blocks.0.resnets.0.conv2.bias", {cm});
+    push_b(kb, e, "decoder.conv_norm_out.weight", {cm}, 0.5f);
+    push_b(kb, e, "decoder.conv_norm_out.bias", {cm}, 0.0f);
+    push_b(kb, e, "decoder.conv_out.weight", {3, cm, 3, 3, 3});
+    push_b(kb, e, "decoder.conv_out.bias", {3});
+    const auto p = save_and_rm("seedvr2vae", e);
+    const auto dec = tela::seedvr2_vae_vk::Decoder::load(ctx, p);
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+    const auto rgb = dec.decode_rgb24(ctx, ops, rand_f32(rng, lc * 2 * 3 * 3, 0.5f), 2, 3, 3);
+    check_cond(rgb.size() == std::size_t(2 * 3 * 3) * 3u, "seedvr2_vae_vk rgb size mismatch");
+    std::printf("  PASS %-34s rgb=%zux3\n", "seedvr2_vae_vk 3D Decoder", rgb.size() / 3u);
+  }
+
+  {
+    std::vector<std::vector<BF16>> kb;
+    std::vector<std::pair<std::string, tela::TensorView>> e;
+    constexpr int d = 64, lc = 16, hd = 32, kvd = 32, ff = 64, shd = 32, rc = 48;
+    push_b(kb, e, "condition_encoder.projection.weight", {d, lc, 1, 1});
+    push_b(kb, e, "condition_encoder.projection.bias", {d});
+    push_b(kb, e, "condition_encoder.norm.weight", {d}, 0.5f);
+    push_b(kb, e, "spatial_head.0.weight", {shd, d});
+    push_b(kb, e, "spatial_head.0.bias", {shd});
+    push_b(kb, e, "residual_projection.weight", {rc, shd});
+    push_b(kb, e, "residual_projection.bias", {rc});
+    push_b(kb, e, "backbone.blocks.0.attention_norm.weight", {d}, 0.5f);
+    push_b(kb, e, "backbone.blocks.0.feed_forward_norm.weight", {d}, 0.5f);
+    push_b(kb, e, "backbone.blocks.0.attention.query.weight", {d, d});
+    push_b(kb, e, "backbone.blocks.0.attention.query.bias", {d});
+    push_b(kb, e, "backbone.blocks.0.attention.condition_key.weight", {kvd, d});
+    push_b(kb, e, "backbone.blocks.0.attention.condition_key.bias", {kvd});
+    push_b(kb, e, "backbone.blocks.0.attention.condition_value.weight", {kvd, d});
+    push_b(kb, e, "backbone.blocks.0.attention.condition_value.bias", {kvd});
+    push_b(kb, e, "backbone.blocks.0.attention.output.weight", {d, d});
+    push_b(kb, e, "backbone.blocks.0.attention.output.bias", {d});
+    push_b(kb, e, "backbone.blocks.0.attention.key_norm.weight", {hd}, 0.5f);
+    push_b(kb, e, "backbone.blocks.0.attention.value_norm.weight", {hd}, 0.5f);
+    push_b(kb, e, "backbone.blocks.0.feed_forward.gate_up_proj.weight", {2 * ff, d});
+    push_b(kb, e, "backbone.blocks.0.feed_forward.down.weight", {d, ff});
+    const auto p = save_and_rm("flashvae", e);
+    const auto dec = tela::relayvsr_flash_vae_vk::Decoder::load(ctx, p);
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+    const auto res = dec.decode_residual(ctx, ops, rand_f32(rng, lc * 2 * 2, 0.5f), 2, 2);
+    check_cond(res.size() == std::size_t(4) * rc, "relayvsr_flash_vae_vk size mismatch");
+    for (float v : res) check_cond(std::isfinite(v), "flash_vae NaN/Inf");
+    std::printf("  PASS %-34s size=%zu\n", "relayvsr_flash_vae_vk Decoder", res.size());
+  }
+}
+
 }
 
 int main() {
@@ -636,6 +885,8 @@ int main() {
   test_seedvr2_e2e(ctx, ops, rng);
   test_ideogram4_e2e(ctx, ops, rng);
   test_h3_w4a4_e2e(ctx, ops, rng);
+  test_conv3d_and_pixel_shuffle(ctx, ops, rng);
+  test_standalone_vaes(ctx, ops, rng);
 
   std::printf("vk_families OK\n");
   return 0;

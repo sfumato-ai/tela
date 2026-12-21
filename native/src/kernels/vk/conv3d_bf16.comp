@@ -1,0 +1,85 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufIn { float in_vals[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufW { uint w_words[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufBias { uint b_words[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufOut { float out_vals[]; };
+
+layout(push_constant) uniform Push {
+  uint in_c;
+  uint in_t;
+  uint in_h;
+  uint in_w;
+  uint out_c;
+  uint out_t;
+  uint out_h;
+  uint out_w;
+  uint kt;
+  uint kh;
+  uint kw;
+  uint pad_hw;
+  uint causal; // 1: replicate-pad left in time; 0: symmetric zero pad
+  uint flags;  // bit 0: bias, bit 1: silu
+} pc;
+
+float read_bf16_w(uint idx) {
+  uint word = w_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+float read_bf16_b(uint idx) {
+  uint word = b_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint total = pc.out_c * pc.out_t * pc.out_h * pc.out_w;
+  if (idx >= total) return;
+
+  uint ow = idx % pc.out_w;
+  uint tmp = idx / pc.out_w;
+  uint oh = tmp % pc.out_h;
+  tmp /= pc.out_h;
+  uint ot = tmp % pc.out_t;
+  uint oc = tmp / pc.out_t;
+
+  float acc = ((pc.flags & 1u) != 0u) ? read_bf16_b(oc) : 0.0;
+  uint in_hw = pc.in_h * pc.in_w;
+  uint in_thw = pc.in_t * in_hw;
+  uint k_hw = pc.kh * pc.kw;
+  uint k_thw = pc.kt * k_hw;
+  uint w_oc = oc * pc.in_c * k_thw;
+
+  for (uint ic = 0u; ic < pc.in_c; ++ic) {
+    uint in_c_base = ic * in_thw;
+    uint w_ic = w_oc + ic * k_thw;
+    for (uint dt = 0u; dt < pc.kt; ++dt) {
+      int it = (pc.causal != 0u) ? (int(ot) - int(pc.kt - 1u - dt)) : (int(ot + dt) - int(pc.kt / 2u));
+      if (it < 0) {
+        if (pc.causal != 0u) it = 0;
+        else continue;
+      }
+      if (uint(it) >= pc.in_t) continue;
+      uint in_t_base = in_c_base + uint(it) * in_hw;
+      uint w_t = w_ic + dt * k_hw;
+      for (uint ky = 0u; ky < pc.kh; ++ky) {
+        int iy = int(oh + ky) - int(pc.pad_hw);
+        if (iy < 0 || uint(iy) >= pc.in_h) continue;
+        for (uint kx = 0u; kx < pc.kw; ++kx) {
+          int ix = int(ow + kx) - int(pc.pad_hw);
+          if (ix < 0 || uint(ix) >= pc.in_w) continue;
+          float xv = in_vals[in_t_base + uint(iy) * pc.in_w + uint(ix)];
+          float wv = read_bf16_w(w_t + ky * pc.kw + kx);
+          acc = fma(xv, wv, acc);
+        }
+      }
+    }
+  }
+  if ((pc.flags & 2u) != 0u) acc = acc / (1.0 + exp(-acc));
+  out_vals[idx] = acc;
+}

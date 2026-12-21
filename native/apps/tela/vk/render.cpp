@@ -7,21 +7,28 @@
 #include "engine/media.h"
 #include "kernels/vk/ops.h"
 #include "models/diffusion_vk.h"
+#include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
+#include "models/ideogram4/vae_vk.h"
 #include "models/ideogram4/vk.h"
 #include "models/qwen3vl/vk.h"
+#include "models/relayvsr/flash_vae_vk.h"
 #include "models/relayvsr/vk.h"
+#include "models/seedvr2/vae_vk.h"
 #include "models/seedvr2/vk.h"
 #include "nn/vk.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -37,6 +44,7 @@ constexpr std::string_view k_render_usage =
     "usage: tela render --checkpoint <model.safetensors> -o <out.png|out.mp4|out.safetensors>\n"
     "                   [--width <w>] [--height <h>] [--frames <n>] [--steps <n>] [--seed <n>]\n"
     "                   [--shift <f>] [--cfg <f>] [--fps <f>] [--quant bf16|int8|int4|nvfp4] [--group-size <n>]\n"
+    "                   [--vae <vae.safetensors>] [--text-encoder <qwen3vl.safetensors>]\n"
     "                   [--tokens <id0,id1,...|@file>] [--kv-cache] [--device <n>]\n"
     "note:  Supports Vulkan diffusion_vk (PNG/MP4/safetensors), upstream DiT families\n"
     "       (h3, ideogram4, seedvr2, relayvsr -> latent safetensors), and qwen3vl_vk (text encoder).\n";
@@ -120,7 +128,7 @@ void save_diffusion_output(const diffusion_vk::RenderOutput& out, const fs::path
 
 namespace render {
 int run(const std::vector<std::string>& args) {
-  fs::path checkpoint, output;
+  fs::path checkpoint, output, vae_path, te_path;
   std::string tokens_spec;
   std::string quant = "bf16";
   int group_size = 32;
@@ -154,6 +162,8 @@ int run(const std::vector<std::string>& args) {
       return args[++i];
     };
     if (flag == "--checkpoint") checkpoint = parse::path_from_utf8(need_val());
+    else if (flag == "--vae") vae_path = parse::path_from_utf8(need_val());
+    else if (flag == "--text-encoder") te_path = parse::path_from_utf8(need_val());
     else if (flag == "--output") output = parse::path_from_utf8(need_val());
     else if (flag == "--tokens") tokens_spec = need_val();
     else if (flag == "--quant") quant = need_val();
@@ -218,8 +228,34 @@ int run(const std::vector<std::string>& args) {
   vk::Context ctx(device);
   vk_ops::Kernels ops(ctx);
 
+  auto make_noise = [](std::size_t n, std::uint64_t sd) {
+    std::mt19937_64 rng(sd);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+  };
+  auto make_sigmas = [](int n_steps, float sh) {
+    const int st = std::max(1, n_steps);
+    const double s = (std::isfinite(sh) && sh > 0.0f) ? double(sh) : 1.0;
+    std::vector<float> sig(static_cast<std::size_t>(st) + 1u);
+    for (int i = 0; i <= st; ++i) {
+      const double t = 1.0 - double(i) / double(st);
+      sig[static_cast<std::size_t>(i)] = static_cast<float>((s * t) / (1.0 + (s - 1.0) * t));
+    }
+    return sig;
+  };
+  auto run_text_encoder = [&]() -> std::vector<float> {
+    if (te_path.empty() || tokens_spec.empty()) return {};
+    const auto ids = parse_tokens(tokens_spec);
+    const auto enc = qwen3vl_vk::Encoder::load(ctx, te_path, fmt, group_size);
+    const auto hs = enc.encode(ctx, ops, ids);
+    std::vector<float> out(hs.size());
+    for (std::size_t i = 0; i < hs.size(); ++i) out[i] = host_dtype::bf16_to_float(hs[i]);
+    return out;
+  };
   auto save_family_latent = [&](std::string_view family, const std::vector<float>& lat,
-                                std::vector<std::int64_t> shape, double load_ms, double run_ms) {
+                                std::vector<std::int64_t> shape, double load_ms, double run_ms, int n_steps) {
     if (output.empty()) output = "out.safetensors";
     std::error_code ec;
     if (!output.parent_path().empty()) fs::create_directories(output.parent_path(), ec);
@@ -232,11 +268,12 @@ int run(const std::vector<std::string>& args) {
         {"format", "tela_av_latent_v1"},
         {"backend", "vulkan"},
         {"family", std::string(family)},
+        {"steps", std::to_string(n_steps)},
         {"device", ctx.info().name},
     };
     write_safetensors(output, tensors, meta);
-    std::printf("saved %s (family=%s, load=%.1f ms, dit=%.2f ms, gpu=%s)\n", output.string().c_str(),
-                std::string(family).c_str(), load_ms, run_ms, ctx.info().name.c_str());
+    std::printf("saved %s (family=%s, steps=%d, load=%.1f ms, dit=%.2f ms, gpu=%s)\n", output.string().c_str(),
+                std::string(family).c_str(), n_steps, load_ms, run_ms, ctx.info().name.c_str());
     return 0;
   };
 
@@ -246,23 +283,51 @@ int run(const std::vector<std::string>& args) {
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const int lat_c = dit.config().video_in / 4;
     const int lh = std::max(2, height / 16), lw = std::max(2, width / 16);
-    std::vector<float> lat_in(std::size_t(lat_c) * frames * lh * lw, 0.0f);
+    const auto txt_cond = run_text_encoder();
+    const auto sigmas = make_sigmas(steps, shift);
+    std::vector<float> lat = make_noise(std::size_t(lat_c) * frames * lh * lw, seed);
     const auto tr = std::chrono::steady_clock::now();
-    const auto out_lat = dit.forward_latent(ctx, ops, lat_in, {}, frames, lh, lw, 1.0f, 0);
+    for (int s = 0; s < std::max(1, steps); ++s) {
+      const float dt = sigmas[static_cast<std::size_t>(s + 1)] - sigmas[static_cast<std::size_t>(s)];
+      const auto v = dit.forward_latent(ctx, ops, lat, txt_cond, frames, lh, lw, sigmas[static_cast<std::size_t>(s)], s);
+      for (std::size_t i = 0; i < lat.size(); ++i) lat[i] += dt * v[i];
+    }
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
-    return save_family_latent("h3", out_lat, {lat_c, frames, lh, lw}, load_ms, run_ms);
+    if (!vae_path.empty() && parse::ascii_lower(output.extension().string()) == ".png") {
+      const auto dec = h3_vae_vk::ImageDecoder::load(ctx, vae_path);
+      const auto rgb = dec.decode_rgb24(ctx, ops, lat, lh, lw);
+      engine::write_png(rgb.data(), lw * dec.config().patch_size, lh * dec.config().patch_size, output);
+      std::printf("saved %s (family=h3+vae, steps=%d, load=%.1f ms, dit=%.2f ms, gpu=%s)\n", output.string().c_str(),
+                  steps, load_ms, run_ms, ctx.info().name.c_str());
+      return 0;
+    }
+    return save_family_latent("h3", lat, {lat_c, frames, lh, lw}, load_ms, run_ms, steps);
   }
   if (is_ideogram4) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto dit = ideogram4_vk::Dit::load(ctx, checkpoint);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const int gh = std::max(1, height / 16), gw = std::max(1, width / 16);
-    std::vector<float> z_in(std::size_t(gh) * gw * dit.config().in_channels, 0.0f);
-    std::vector<float> llm_in(std::size_t(dit.config().llm_features_dim), 0.0f);
+    auto llm_in = run_text_encoder();
+    if (llm_in.empty()) llm_in.assign(static_cast<std::size_t>(dit.config().llm_features_dim), 0.0f);
+    const auto sigmas = make_sigmas(steps, shift);
+    std::vector<float> z = make_noise(std::size_t(gh) * gw * dit.config().in_channels, seed);
     const auto tr = std::chrono::steady_clock::now();
-    const auto out_lat = dit.forward_latent(ctx, ops, z_in, llm_in, gh, gw, 0.5f);
+    for (int s = 0; s < std::max(1, steps); ++s) {
+      const float dt = sigmas[static_cast<std::size_t>(s + 1)] - sigmas[static_cast<std::size_t>(s)];
+      const auto v = dit.forward_latent(ctx, ops, z, llm_in, gh, gw, sigmas[static_cast<std::size_t>(s)]);
+      for (std::size_t i = 0; i < z.size(); ++i) z[i] += dt * v[i];
+    }
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
-    return save_family_latent("ideogram4", out_lat, {gh * gw, dit.config().in_channels}, load_ms, run_ms);
+    if (!vae_path.empty() && parse::ascii_lower(output.extension().string()) == ".png") {
+      const auto dec = ideogram4_vae_vk::Decoder::load(ctx, vae_path);
+      const auto rgb = dec.decode_rgb24(ctx, ops, z, gh, gw);
+      engine::write_png(rgb.data(), gw * 8, gh * 8, output);
+      std::printf("saved %s (family=ideogram4+vae, steps=%d, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
+                  output.string().c_str(), steps, load_ms, run_ms, ctx.info().name.c_str());
+      return 0;
+    }
+    return save_family_latent("ideogram4", z, {gh * gw, dit.config().in_channels}, load_ms, run_ms, steps);
   }
   if (is_seedvr2) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -270,22 +335,36 @@ int run(const std::vector<std::string>& args) {
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const int lh = std::max(2, height / 16), lw = std::max(2, width / 16);
     const int vid_rows = frames * (lh / 2) * (lw / 2);
-    std::vector<float> pin(std::size_t(vid_rows) * dit.config().vid_in_cols, 0.0f);
+    std::vector<float> pin = make_noise(std::size_t(vid_rows) * dit.config().vid_in_cols, seed);
     const auto tr = std::chrono::steady_clock::now();
     const auto out_lat = dit.forward_latent(ctx, ops, pin, frames, lh, lw, 1000.0f, false);
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
-    return save_family_latent("seedvr2", out_lat, {vid_rows, dit.config().vid_out_rows}, load_ms, run_ms);
+    if (!vae_path.empty() && parse::ascii_lower(output.extension().string()) == ".png") {
+      const auto dec = seedvr2_vae_vk::Decoder::load(ctx, vae_path);
+      const auto rgb = dec.decode_rgb24(ctx, ops, out_lat, frames, lh, lw);
+      engine::write_png(rgb.data(), lw, lh, output);
+      std::printf("saved %s (family=seedvr2+vae, load=%.1f ms, dit=%.2f ms, gpu=%s)\n", output.string().c_str(),
+                  load_ms, run_ms, ctx.info().name.c_str());
+      return 0;
+    }
+    return save_family_latent("seedvr2", out_lat, {vid_rows, dit.config().vid_out_rows}, load_ms, run_ms, 1);
   }
   if (is_relayvsr) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto dit = relayvsr_vk::Dit::load(ctx, checkpoint);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const int lh = std::max(2, height / 16), lw = std::max(2, width / 16);
-    std::vector<float> x1(std::size_t(dit.config().in_channels) * frames * lh * lw, 0.0f);
+    std::vector<float> x1 = make_noise(std::size_t(dit.config().in_channels) * frames * lh * lw, seed);
     const auto tr = std::chrono::steady_clock::now();
     const auto out_lat = dit.forward_latent(ctx, ops, x1, {}, frames, lh, lw, 1000.0f);
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
-    return save_family_latent("relayvsr", out_lat, {dit.config().out_channels, frames, lh, lw}, load_ms, run_ms);
+    if (!vae_path.empty()) {
+      const auto dec = relayvsr_flash_vae_vk::Decoder::load(ctx, vae_path);
+      const auto res = dec.decode_residual(ctx, ops, out_lat, lh, lw);
+      return save_family_latent("relayvsr+flash_vae", res, {lh * lw, dec.config().residual_channels}, load_ms, run_ms,
+                                1);
+    }
+    return save_family_latent("relayvsr", out_lat, {dit.config().out_channels, frames, lh, lw}, load_ms, run_ms, 1);
   }
 
   if (is_diffusion) {

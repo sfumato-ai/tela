@@ -1,0 +1,47 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufIn { float in_vals[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufOut { float out_vals[]; };
+
+layout(push_constant) uniform Push {
+  uint in_c;
+  uint in_t;
+  uint in_h;
+  uint in_w;
+  uint rt;
+  uint rh;
+  uint rw;
+  uint drop_head;
+} pc;
+
+void main() {
+  uint out_c = pc.in_c / (pc.rt * pc.rh * pc.rw);
+  uint full_t = pc.in_t * pc.rt;
+  uint out_t = full_t - pc.drop_head;
+  uint out_h = pc.in_h * pc.rh;
+  uint out_w = pc.in_w * pc.rw;
+  uint total = out_c * out_t * out_h * out_w;
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= total) return;
+
+  uint x = idx % out_w;
+  uint tmp = idx / out_w;
+  uint y = tmp % out_h;
+  tmp /= out_h;
+  uint t = tmp % out_t;
+  uint oc = tmp / out_t;
+
+  uint ft = t + pc.drop_head;
+  uint it = ft / pc.rt;
+  uint st = ft - it * pc.rt;
+  uint ih = y / pc.rh;
+  uint sh = y - ih * pc.rh;
+  uint iw = x / pc.rw;
+  uint sw = x - iw * pc.rw;
+
+  uint ic = ((oc * pc.rt + st) * pc.rh + sh) * pc.rw + sw;
+  uint src = ((ic * pc.in_t + it) * pc.in_h + ih) * pc.in_w + iw;
+  out_vals[idx] = in_vals[src];
+}

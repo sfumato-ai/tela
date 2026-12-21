@@ -1,6 +1,6 @@
 #version 450
 
-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer BufXRot { float x_rot[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufQ { uint q_words[]; };
@@ -51,57 +51,73 @@ uint f32_to_bf16_bits(float x) {
   return (u + 0x7FFFu + lsb) >> 16u;
 }
 
+shared float s_acc0[64];
+shared float s_acc1[64];
+
 void main() {
-  uint col_pair = gl_GlobalInvocationID.x;
-  uint row = gl_GlobalInvocationID.y;
+  uint col_pair = gl_WorkGroupID.x;
+  uint row = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
   uint n0 = col_pair * 2u;
   uint n1 = n0 + 1u;
   if (row >= pc.m || n0 >= pc.n) return;
 
-  uint groups_per_row = pc.k / pc.group_size;
   uint k_words = pc.k >> 3u;
+  uint grp_words = pc.group_size >> 3u;
+  uint groups_per_row = pc.k / pc.group_size;
   uint x_base = row * pc.k;
+  uint q0_row = n0 * k_words;
+  uint q1_row = n1 * k_words;
+  uint s0_row = n0 * groups_per_row;
+  uint s1_row = n1 * groups_per_row;
 
-  float acc0 = (pc.has_bias != 0u) ? read_bf16_b(n0) : 0.0;
-  float acc1 = (pc.has_bias != 0u && n1 < pc.n) ? read_bf16_b(n1) : 0.0;
+  float acc0 = 0.0;
+  float acc1 = 0.0;
 
-  for (uint g = 0u; g < groups_per_row; ++g) {
-    float s0 = read_f16_scale(n0 * groups_per_row + g);
-    float s1 = (n1 < pc.n) ? read_f16_scale(n1 * groups_per_row + g) : 0.0;
-    float gacc0 = 0.0;
-    float gacc1 = 0.0;
-    uint w_start = (g * pc.group_size) >> 3u;
-    uint w_count = pc.group_size >> 3u;
-    uint q0_base = n0 * k_words + w_start;
-    uint q1_base = n1 * k_words + w_start;
-    uint x_g = x_base + g * pc.group_size;
+  for (uint wi = tid; wi < k_words; wi += 64u) {
+    uint g = wi / grp_words;
+    float s0 = read_f16_scale(s0_row + g);
+    float s1 = read_f16_scale(s1_row + g);
+    uint qw0 = q_words[q0_row + wi];
+    uint qw1 = q_words[q1_row + wi];
+    uint xk = x_base + (wi << 3u);
 
-    for (uint wi = 0u; wi < w_count; ++wi) {
-      uint qw0 = q_words[q0_base + wi];
-      uint qw1 = (n1 < pc.n) ? q_words[q1_base + wi] : 0u;
-      uint xk = x_g + (wi << 3u);
-      for (uint j = 0u; j < 8u; ++j) {
-        int nib0 = bitfieldExtract(int(qw0), int(j * 4u), 4);
-        int nib1 = bitfieldExtract(int(qw1), int(j * 4u), 4);
-        float xv = x_rot[xk + j];
-        gacc0 = fma(xv, float(nib0), gacc0);
-        gacc1 = fma(xv, float(nib1), gacc1);
+    float d0 = 0.0;
+    float d1 = 0.0;
+    for (uint j = 0u; j < 8u; ++j) {
+      float xv = x_rot[xk + j];
+      d0 = fma(xv, float(bitfieldExtract(int(qw0), int(j * 4u), 4)), d0);
+      d1 = fma(xv, float(bitfieldExtract(int(qw1), int(j * 4u), 4)), d1);
+    }
+    acc0 = fma(d0, s0, acc0);
+    acc1 = fma(d1, s1, acc1);
+  }
+
+  s_acc0[tid] = acc0;
+  s_acc1[tid] = acc1;
+  barrier();
+
+  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_acc0[tid] += s_acc0[tid + stride];
+      s_acc1[tid] += s_acc1[tid + stride];
+    }
+    barrier();
+  }
+
+  if (tid == 0u) {
+    float y0 = s_acc0[0] + ((pc.has_bias != 0u) ? read_bf16_b(n0) : 0.0);
+    float y1 = s_acc1[0] + ((pc.has_bias != 0u) ? read_bf16_b(n1) : 0.0);
+    if (pc.rank > 0u) {
+      uint lt_base = row * pc.rank;
+      uint lu0_base = n0 * pc.rank;
+      uint lu1_base = n1 * pc.rank;
+      for (uint r = 0u; r < pc.rank; ++r) {
+        float t = read_bf16_lt(lt_base + r);
+        y0 = fma(t, read_bf16_lu(lu0_base + r), y0);
+        y1 = fma(t, read_bf16_lu(lu1_base + r), y1);
       }
     }
-    acc0 = fma(gacc0, s0, acc0);
-    acc1 = fma(gacc1, s1, acc1);
+    out_words[row * (pc.n >> 1u) + col_pair] = f32_to_bf16_bits(y0) | (f32_to_bf16_bits(y1) << 16u);
   }
-
-  if (pc.rank > 0u) {
-    uint lt_base = row * pc.rank;
-    uint lu0_base = n0 * pc.rank;
-    uint lu1_base = n1 * pc.rank;
-    for (uint r = 0u; r < pc.rank; ++r) {
-      float t = read_bf16_lt(lt_base + r);
-      acc0 = fma(t, read_bf16_lu(lu0_base + r), acc0);
-      if (n1 < pc.n) acc1 = fma(t, read_bf16_lu(lu1_base + r), acc1);
-    }
-  }
-
-  out_words[row * (pc.n >> 1u) + col_pair] = f32_to_bf16_bits(acc0) | (f32_to_bf16_bits(acc1) << 16u);
 }

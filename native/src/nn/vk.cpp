@@ -20,7 +20,10 @@ vk::Buffer upload_bf16_tensor(vk::Context& ctx, const Safetensors& st, std::stri
     dim0 = static_cast<int>(tv.shape[0]);
     dim1 = static_cast<int>(tv.shape[1]);
   } else {
-    throw std::runtime_error(std::string(key) + ": expected 1D or 2D tensor, got " + format_shape(tv.shape));
+    std::size_t count = 1;
+    for (std::int64_t d : tv.shape) count *= static_cast<std::size_t>(d);
+    dim0 = static_cast<int>(count);
+    dim1 = 1;
   }
   const std::size_t count = std::size_t(dim0) * std::size_t(dim1);
   const auto data = read_as<BF16>(st, key);

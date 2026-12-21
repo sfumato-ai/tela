@@ -149,6 +149,8 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     attn_bf16
     sampler_f32
     conv2d_bf16
+    conv3d_bf16
+    pixel_shuffle_f32
     groupnorm_bf16
     patchify_bf16
     latent_to_rgb_u8
@@ -285,9 +287,13 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/models/qwen3vl/vk.cpp
     src/models/diffusion_vk.cpp
     src/models/relayvsr/vk.cpp
+    src/models/relayvsr/flash_vae_vk.cpp
     src/models/seedvr2/vk.cpp
+    src/models/seedvr2/vae_vk.cpp
     src/models/ideogram4/vk.cpp
+    src/models/ideogram4/vae_vk.cpp
     src/models/h3/vk.cpp
+    src/models/h3/vae_vk.cpp
     ${_vk_shader_headers}
   )
   target_include_directories(tela_vk_kernels PRIVATE "${_vk_gen_dir}")

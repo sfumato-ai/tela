@@ -52,6 +52,31 @@ struct Rope3dParams {
   bool split_half = false;
 };
 
+struct Conv3dParams {
+  int in_c = 0;
+  int in_t = 1;
+  int in_h = 0;
+  int in_w = 0;
+  int out_c = 0;
+  int kt = 3;
+  int kh = 3;
+  int kw = 3;
+  int pad_hw = 1;
+  bool causal = true;
+  bool silu = false;
+};
+
+struct PixelShuffleParams {
+  int in_c = 0;
+  int in_t = 1;
+  int in_h = 0;
+  int in_w = 0;
+  int rt = 1;
+  int rh = 2;
+  int rw = 2;
+  int drop_head = 0;
+};
+
 struct Conv2dParams {
   int frames = 1;
   int in_c = 0;
@@ -163,6 +188,12 @@ class Kernels {
   void record_conv2d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding weight_bf16,
                      const vk::BufferBinding* bias_bf16, vk::BufferBinding out, const Conv2dParams& p);
 
+  void record_conv3d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding weight_bf16,
+                     const vk::BufferBinding* bias_bf16, vk::BufferBinding out, const Conv3dParams& p);
+
+  void record_pixel_shuffle(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding out,
+                            const PixelShuffleParams& p);
+
   void record_groupnorm(vk::Batch& batch, vk::BufferBinding in, const vk::BufferBinding* weight_bf16,
                         const vk::BufferBinding* bias_bf16, vk::BufferBinding out, const GroupNormParams& p);
 
@@ -238,6 +269,8 @@ class Kernels {
   vk::ComputePipeline attn_bf16_;
   vk::ComputePipeline sampler_f32_;
   vk::ComputePipeline conv2d_bf16_;
+  vk::ComputePipeline conv3d_bf16_;
+  vk::ComputePipeline pixel_shuffle_f32_;
   vk::ComputePipeline groupnorm_bf16_;
   vk::ComputePipeline patchify_bf16_;
   vk::ComputePipeline latent_to_rgb_u8_;
