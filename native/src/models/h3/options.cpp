@@ -991,6 +991,8 @@ void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, b
     if (opts.image_vae == "auto") opts.image_vae = find_default_image_vae(roots);
     else if (!opts.image_vae.empty())
       opts.image_vae = parse::resolve_model(opts.image_vae, "vae", roots, "image_vae", true, emit_log);
+  } else {
+    opts.image_vae.clear();
   }
   opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false, emit_log);
   const bool can_dl_preview = allow_preview_download && opts.dub.empty() &&

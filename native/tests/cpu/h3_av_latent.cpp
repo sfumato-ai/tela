@@ -754,7 +754,11 @@ void test_latent_extend_pipeline_cpu(const fs::path& dir) {
   }
 
   {
-    engine::Codecs codecs(engine::CodecPaths{.is_preload_codecs = false, .is_oneshot = true});
+    model::Options v_opts = model::parse(engine::Options{});
+    check::require(v_opts.image_vae == "auto", "default image_vae starts as auto");
+    model::resolve_vae_paths(v_opts, {}, false, false, false);
+    check::require(v_opts.image_vae.empty(), "resolve_vae_paths(include_image_vae=false) clears default auto image_vae");
+    engine::Codecs codecs(model::make_codec_paths(v_opts, model::CodecPathScope::decode));
     Arena arena;
     const std::vector<float> dummy(16, 0.f);
     check::require(check::error_of([&] {
