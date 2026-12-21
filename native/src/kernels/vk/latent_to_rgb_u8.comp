@@ -1,0 +1,32 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufIn { float in_vals[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufOut { uint out_rgba[]; };
+
+layout(push_constant) uniform Push {
+  uint frames;
+  uint h;
+  uint w;
+} pc;
+
+uint to_u8(float x) {
+  float v = clamp(x * 0.5 + 0.5, 0.0, 1.0) * 255.0;
+  return uint(round(v));
+}
+
+void main() {
+  uint hw = pc.h * pc.w;
+  uint total = pc.frames * hw;
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= total) return;
+
+  uint f = idx / hw;
+  uint p = idx - f * hw;
+  uint f_base = f * 3u * hw;
+  uint r = to_u8(in_vals[f_base + p]);
+  uint g = to_u8(in_vals[f_base + hw + p]);
+  uint b = to_u8(in_vals[f_base + 2u * hw + p]);
+  out_rgba[idx] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+}

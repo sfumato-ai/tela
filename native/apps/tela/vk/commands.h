@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/parse.h"
+#include "models/diffusion_vk.h"
 #include "nn/vk.h"
 
 #include <cstdint>
@@ -33,6 +34,9 @@ inline vk_nn::WeightFormat parse_weight_format(std::string_view raw) {
 
 QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const std::filesystem::path& output,
                                     std::string_view format, int group_size = 32);
+
+void save_diffusion_output(const diffusion_vk::RenderOutput& out, const std::filesystem::path& path, double fps,
+                           std::string_view metadata_json = {});
 
 namespace pull { int run(const std::vector<std::string>& args); }
 namespace quantize { int run(const std::vector<std::string>& args); }

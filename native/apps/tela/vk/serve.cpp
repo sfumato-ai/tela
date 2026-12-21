@@ -2,8 +2,10 @@
 
 #include "core/dtype.h"
 #include "core/parse.h"
+#include "core/safetensors.h"
 #include "core/vk.h"
 #include "kernels/vk/ops.h"
+#include "models/diffusion_vk.h"
 #include "models/qwen3vl/vk.h"
 #include "nn/vk.h"
 #include "tela/engine.h"
@@ -38,7 +40,7 @@ constexpr std::string_view k_serve_usage =
     "usage: tela serve [--port <n>] [--listen <host:port>] [--device <n>]\n"
     "                  [--checkpoint <qwen3vl.safetensors>] [--quant bf16|int8|int4|nvfp4] [--group-size <n>]\n"
     "                  [--api-key <key> | --api-key-file <path>]\n"
-    "routes: GET /health, GET /devices, POST /v1/encode, POST /v1/quantize, POST /free\n";
+    "routes: GET /health, GET /devices, POST /v1/encode, POST /v1/quantize, POST /v1/render, POST /free\n";
 
 std::atomic<httplib::Server*> g_active_server{nullptr};
 
@@ -327,9 +329,63 @@ int run(const std::vector<std::string>& args) {
     write_json(res, 200, {{"ok", true}, {"freed", true}});
   });
 
-  svr.Post("/v1/render", [&](const httplib::Request&, httplib::Response& res) {
-    write_json(res, 501,
-               {{"error", "diffusion image/video rendering requires -DTELA_BACKEND=cuda; use /v1/encode on Vulkan"}});
+  svr.Post("/v1/render", [&](const httplib::Request& req, httplib::Response& res) {
+    if (!check_auth(req, api_key)) {
+      write_json(res, 401, {{"error", "unauthorized"}});
+      return;
+    }
+    try {
+      const json body = json::parse(req.body);
+      std::lock_guard<std::mutex> lk(state.mu);
+      const fs::path ckpt = body.contains("checkpoint") ? parse::path_from_utf8(body["checkpoint"].get<std::string>())
+                                                        : state.checkpoint;
+      if (ckpt.empty()) {
+        write_json(res, 501,
+                   {{"error", "pass a Vulkan diffusion_vk 'checkpoint', or build with -DTELA_BACKEND=cuda for upstream families"}});
+        return;
+      }
+      {
+        Safetensors probe(ckpt);
+        if (!diffusion_vk::Config::matches(probe)) {
+          write_json(res, 501,
+                     {{"error", "upstream CUDA diffusion families require -DTELA_BACKEND=cuda"}});
+          return;
+        }
+      }
+      const std::string qfmt = body.value("quant", state.quant);
+      const int gsz = body.value("group_size", state.group_size);
+      const fs::path out_p = parse::path_from_utf8(body.value("output", "out.png"));
+      const double fps = body.value("fps", 24.0);
+
+      diffusion_vk::RenderRequest rreq;
+      rreq.width = body.value("width", 64);
+      rreq.height = body.value("height", 64);
+      rreq.frames = body.value("frames", 1);
+      rreq.steps = body.value("steps", 4);
+      rreq.seed = body.value("seed", std::uint64_t{0});
+      rreq.shift = body.value("shift", 1.0f);
+      rreq.cfg_scale = body.value("cfg", 1.0f);
+
+      state.ensure_ctx();
+      const auto pipe = diffusion_vk::Pipeline::load(*state.ctx, ckpt, parse_weight_format(qfmt), gsz);
+      const auto out = pipe.render(*state.ctx, *state.ops, rreq);
+      save_diffusion_output(out, out_p, fps);
+
+      write_json(res, 200,
+                 {{"ok", true},
+                  {"backend", "vulkan"},
+                  {"output", out_p.string()},
+                  {"width", out.width},
+                  {"height", out.height},
+                  {"frames", out.frames},
+                  {"steps", rreq.steps},
+                  {"seed", rreq.seed},
+                  {"dit_ms", out.dit_ms},
+                  {"vae_ms", out.vae_ms},
+                  {"total_ms", out.total_ms}});
+    } catch (const std::exception& e) {
+      write_json(res, 400, {{"error", e.what()}});
+    }
   });
 
   g_active_server.store(&svr, std::memory_order_release);

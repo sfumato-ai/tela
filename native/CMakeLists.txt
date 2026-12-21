@@ -141,6 +141,11 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     add_bf16
     rope_bf16
     attn_bf16
+    sampler_f32
+    conv2d_bf16
+    groupnorm_bf16
+    patchify_bf16
+    latent_to_rgb_u8
   )
   set(_vk_shader_headers "")
   foreach(_sh IN LISTS _vk_shader_names)
@@ -272,6 +277,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/kernels/vk/ops.cpp
     src/nn/vk.cpp
     src/models/qwen3vl/vk.cpp
+    src/models/diffusion_vk.cpp
     ${_vk_shader_headers}
   )
   target_include_directories(tela_vk_kernels PRIVATE "${_vk_gen_dir}")
@@ -291,6 +297,11 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     apps/tela/vk/refmod.cpp
     apps/tela/vk/render.cpp
     apps/tela/vk/serve.cpp
+    src/core/perf.cpp
+    src/engine/media.cpp
+    src/engine/media/png.cpp
+    src/engine/media/stream.cpp
+    src/models/common/fit.cpp
   )
   set_target_properties(tela-cli PROPERTIES OUTPUT_NAME tela)
   target_include_directories(tela-cli PRIVATE "${PROJECT_SOURCE_DIR}/apps/tela")
@@ -338,6 +349,15 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     endif()
     add_test(NAME vk_qwen3vl COMMAND test_vk_qwen3vl)
     set_tests_properties(vk_qwen3vl PROPERTIES LABELS "vk;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
+
+    add_executable(test_vk_diffusion tests/vk/vk_diffusion.cpp)
+    target_link_libraries(test_vk_diffusion PRIVATE tela_vk_kernels tela_vk_core)
+    tela_apply_vk_warnings(test_vk_diffusion)
+    if(NOT MSVC)
+      target_compile_options(test_vk_diffusion PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+    add_test(NAME vk_diffusion COMMAND test_vk_diffusion)
+    set_tests_properties(vk_diffusion PROPERTIES LABELS "vk;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
   endif()
   return()
 endif()

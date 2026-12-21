@@ -4,9 +4,13 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "core/vk.h"
+#include "engine/media.h"
 #include "kernels/vk/ops.h"
+#include "models/diffusion_vk.h"
 #include "models/qwen3vl/vk.h"
 #include "nn/vk.h"
+
+#include <nlohmann/json.hpp>
 
 #include <chrono>
 #include <cstdint>
@@ -26,16 +30,17 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::string_view k_render_usage =
-    "usage: tela render --checkpoint <qwen3vl.safetensors> --tokens <id0,id1,...|@file>\n"
-    "                   [--quant bf16|int8|int4|nvfp4] [--group-size <n>] [--kv-cache]\n"
-    "                   [--device <n>] [-o <hidden_states.safetensors>]\n"
-    "note:  On the Vulkan backend, render runs Qwen3VL text hidden-state encoding.\n"
-    "       Full image/video diffusion rendering (H3/Ideogram4/SeedVR2/RelayVSR) requires -DTELA_BACKEND=cuda.\n";
+    "usage: tela render --checkpoint <model.safetensors> -o <out.png|out.mp4|out.safetensors>\n"
+    "                   [--width <w>] [--height <h>] [--frames <n>] [--steps <n>] [--seed <n>]\n"
+    "                   [--shift <f>] [--cfg <f>] [--fps <f>] [--quant bf16|int8|int4|nvfp4] [--group-size <n>]\n"
+    "                   [--tokens <id0,id1,...|@file>] [--kv-cache] [--device <n>]\n"
+    "note:  Supports Vulkan diffusion_vk (image/video -> PNG/MP4/safetensors) and qwen3vl_vk (text encoder).\n"
+    "       Upstream CUDA diffusion families (h3, ideogram4, seedvr2, relayvsr) require -DTELA_BACKEND=cuda.\n";
 
 std::vector<std::int32_t> parse_tokens(std::string_view spec) {
   std::string body;
   if (spec.starts_with("@")) {
-    const fs::path p(spec.substr(1));
+    const fs::path p = parse::path_from_utf8(spec.substr(1));
     std::ifstream in(p, std::ios::binary);
     if (!in) throw std::runtime_error("render: cannot open tokens file " + p.string());
     body.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -55,7 +60,8 @@ std::vector<std::int32_t> parse_tokens(std::string_view spec) {
            body[j] != '\n') {
       ++j;
     }
-    ids.push_back(parse::number<std::int32_t>("--tokens", body.substr(i, j - i), body.substr(i, j - i)));
+    const std::string_view tok = std::string_view(body).substr(i, j - i);
+    ids.push_back(parse::number<std::int32_t>("--tokens", tok, tok));
     i = j;
   }
   if (ids.empty()) throw std::runtime_error("render: --tokens must contain at least one integer token ID");
@@ -64,13 +70,65 @@ std::vector<std::int32_t> parse_tokens(std::string_view spec) {
 
 }
 
+void save_diffusion_output(const diffusion_vk::RenderOutput& out, const fs::path& path, double fps,
+                           std::string_view metadata_json) {
+  std::error_code ec;
+  if (!path.parent_path().empty()) fs::create_directories(path.parent_path(), ec);
+  const std::string ext = parse::ascii_lower(path.extension().string());
+
+  if (ext == ".safetensors") {
+    const std::vector<std::pair<std::string, TensorView>> tensors = {
+        {"video",
+         {Dtype::f32,
+          {out.latent_c, out.frames, out.latent_h, out.latent_w},
+          reinterpret_cast<const std::byte*>(out.latent.data()),
+          out.latent.size() * sizeof(float),
+          0}},
+    };
+    std::vector<std::pair<std::string, std::string>> meta = {
+        {"format", "tela_av_latent_v1"},
+        {"backend", "vulkan"},
+        {"family", "diffusion_vk"},
+    };
+    if (!metadata_json.empty()) meta.emplace_back("tela", std::string(metadata_json));
+    write_safetensors(path, tensors, meta);
+    return;
+  }
+
+  if (ext == ".png") {
+    engine::write_png(out.rgb24.data(), out.width, out.height, path, metadata_json);
+    return;
+  }
+
+  if (ext == ".mp4" || ext == ".mkv" || ext == ".mov" || ext == ".webm") {
+    tela_outputs tout{};
+    tout.frames = out.rgb24.data();
+    tout.frame_count = out.frames;
+    tout.width = out.width;
+    tout.height = out.height;
+    engine::write_clip(tout, path, {}, fps > 0.0 ? fps : 24.0, metadata_json);
+    return;
+  }
+
+  throw std::invalid_argument("render: unsupported output extension '" + ext +
+                              "' (expected .png, .mp4, or .safetensors)");
+}
+
 namespace render {
 int run(const std::vector<std::string>& args) {
-  fs::path checkpoint, output = "hidden_states.safetensors";
+  fs::path checkpoint, output;
   std::string tokens_spec;
   std::string quant = "bf16";
   int group_size = 32;
   int device = 0;
+  int width = 64;
+  int height = 64;
+  int frames = 1;
+  int steps = 4;
+  std::uint64_t seed = 0;
+  float shift = 1.0f;
+  float cfg_scale = 1.0f;
+  double fps = 24.0;
   bool use_kv_cache = false;
 
   for (std::size_t i = 0; i < args.size(); ++i) {
@@ -81,7 +139,7 @@ int run(const std::vector<std::string>& args) {
     }
     if (arg == "-o") {
       if (i + 1 >= args.size()) throw std::runtime_error("render: -o requires a path");
-      output = args[++i];
+      output = parse::path_from_utf8(args[++i]);
       continue;
     }
     const std::size_t eq = arg.find('=');
@@ -91,39 +149,107 @@ int run(const std::vector<std::string>& args) {
       if (i + 1 >= args.size()) throw std::runtime_error("render: missing value for " + std::string(flag));
       return args[++i];
     };
-    if (flag == "--checkpoint") checkpoint = need_val();
+    if (flag == "--checkpoint") checkpoint = parse::path_from_utf8(need_val());
+    else if (flag == "--output") output = parse::path_from_utf8(need_val());
     else if (flag == "--tokens") tokens_spec = need_val();
     else if (flag == "--quant") quant = need_val();
     else if (flag == "--group-size") {
-      const std::string val = need_val();
-      group_size = parse::number<int>("--group-size", val, val);
+      const std::string v = need_val();
+      group_size = parse::number<int>("--group-size", v, v);
     } else if (flag == "--device") {
-      const std::string val = need_val();
-      device = parse::number<int>("--device", val, val);
-    }
-    else if (flag == "--kv-cache") use_kv_cache = eq == std::string_view::npos ? true : parse::toggle("kv-cache", need_val());
-    else if (flag == "--output") output = need_val();
-    else if (flag == "--prompt" || flag == "--size" || flag == "--frames" || flag == "--steps") {
-      throw std::runtime_error(
-          "render: diffusion flag '" + std::string(flag) +
-          "' requires a CUDA build (-DTELA_BACKEND=cuda); on Vulkan pass --checkpoint <qwen3vl.safetensors> --tokens <csv>");
+      const std::string v = need_val();
+      device = parse::number<int>("--device", v, v);
+    } else if (flag == "--width") {
+      const std::string v = need_val();
+      width = parse::number<int>("--width", v, v);
+    } else if (flag == "--height") {
+      const std::string v = need_val();
+      height = parse::number<int>("--height", v, v);
+    } else if (flag == "--frames") {
+      const std::string v = need_val();
+      frames = parse::number<int>("--frames", v, v);
+    } else if (flag == "--steps") {
+      const std::string v = need_val();
+      steps = parse::number<int>("--steps", v, v);
+    } else if (flag == "--seed") {
+      const std::string v = need_val();
+      seed = parse::number<std::uint64_t>("--seed", v, v);
+    } else if (flag == "--shift") {
+      const std::string v = need_val();
+      shift = parse::number<float>("--shift", v, v);
+    } else if (flag == "--cfg") {
+      const std::string v = need_val();
+      cfg_scale = parse::number<float>("--cfg", v, v);
+    } else if (flag == "--fps") {
+      const std::string v = need_val();
+      fps = parse::number<double>("--fps", v, v);
+    } else if (flag == "--kv-cache") {
+      use_kv_cache = eq == std::string_view::npos ? true : parse::toggle("kv-cache", need_val());
+    } else if (flag == "--prompt") {
+      (void)need_val();
     } else {
       throw std::runtime_error("render: unknown flag '" + std::string(arg) + "'");
     }
   }
 
   if (checkpoint.empty()) {
-    throw std::runtime_error("render: --checkpoint <qwen3vl.safetensors> is required on the Vulkan backend");
-  }
-  if (tokens_spec.empty()) {
-    throw std::runtime_error("render: --tokens <id0,id1,...|@file> is required on the Vulkan backend");
+    throw std::runtime_error("render: --checkpoint <model.safetensors> is required");
   }
 
   const auto fmt = parse_weight_format(quant);
-  const auto ids = parse_tokens(tokens_spec);
+  bool is_diffusion = false;
+  {
+    Safetensors probe(checkpoint);
+    is_diffusion = diffusion_vk::Config::matches(probe);
+  }
 
   vk::Context ctx(device);
   vk_ops::Kernels ops(ctx);
+
+  if (is_diffusion) {
+    if (output.empty()) output = frames > 1 ? fs::path("out.mp4") : fs::path("out.png");
+    const auto t_load0 = std::chrono::steady_clock::now();
+    const auto pipe = diffusion_vk::Pipeline::load(ctx, checkpoint, fmt, group_size);
+    const double load_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
+
+    diffusion_vk::RenderRequest req;
+    req.width = width;
+    req.height = height;
+    req.frames = frames;
+    req.steps = steps;
+    req.seed = seed;
+    req.shift = shift;
+    req.cfg_scale = cfg_scale;
+    const auto out = pipe.render(ctx, ops, req);
+
+    const nlohmann::json meta = {
+        {"backend", "vulkan"},
+        {"device", ctx.info().name},
+        {"quant", parse::ascii_lower(quant)},
+        {"width", out.width},
+        {"height", out.height},
+        {"frames", out.frames},
+        {"steps", steps},
+        {"seed", seed},
+        {"cfg", cfg_scale},
+    };
+    save_diffusion_output(out, output, fps, meta.dump());
+    std::printf("saved %s (%dx%d, %d frame%s, steps=%d, seed=%llu, quant=%s, load=%.1f ms, dit=%.2f ms, vae=%.2f ms, gpu=%s)\n",
+                output.string().c_str(), out.width, out.height, out.frames, out.frames == 1 ? "" : "s", steps,
+                static_cast<unsigned long long>(seed), parse::ascii_lower(quant).c_str(), load_ms, out.dit_ms,
+                out.vae_ms, ctx.info().name.c_str());
+    return 0;
+  }
+
+  if (tokens_spec.empty()) {
+    throw std::runtime_error(
+        "render: checkpoint is not a Vulkan diffusion_vk model; for qwen3vl_vk pass --tokens <csv|@file>, "
+        "or build with -DTELA_BACKEND=cuda for upstream diffusion families (h3/ideogram4/seedvr2/relayvsr)");
+  }
+  if (output.empty()) output = "hidden_states.safetensors";
+
+  const auto ids = parse_tokens(tokens_spec);
   const auto t_load0 = std::chrono::steady_clock::now();
   const auto enc = qwen3vl_vk::Encoder::load(ctx, checkpoint, fmt, group_size);
   const double load_ms =

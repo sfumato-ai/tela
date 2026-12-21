@@ -37,6 +37,29 @@ struct AttnParams {
   bool causal = false;
 };
 
+struct Conv2dParams {
+  int frames = 1;
+  int in_c = 0;
+  int in_h = 0;
+  int in_w = 0;
+  int out_c = 0;
+  int kh = 3;
+  int kw = 3;
+  int stride = 1;
+  int pad = 1;
+  bool silu = false;
+};
+
+struct GroupNormParams {
+  int frames = 1;
+  int channels = 0;
+  int h = 0;
+  int w = 0;
+  int groups = 1;
+  float eps = 1e-6f;
+  bool silu = false;
+};
+
 class Kernels {
  public:
   explicit Kernels(vk::Context& ctx);
@@ -94,6 +117,30 @@ class Kernels {
   void record_attn_bf16(vk::Batch& batch, vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
                         vk::BufferBinding out, const AttnParams& params);
 
+  void record_sampler_step(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* a,
+                           const vk::BufferBinding* b, std::size_t count, float c0, float c1, float c2);
+
+  void record_cfg_combine(vk::Batch& batch, vk::BufferBinding cond, vk::BufferBinding uncond, std::size_t count,
+                          float cfg_scale);
+
+  void record_conv2d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding weight_bf16,
+                     const vk::BufferBinding* bias_bf16, vk::BufferBinding out, const Conv2dParams& p);
+
+  void record_groupnorm(vk::Batch& batch, vk::BufferBinding in, const vk::BufferBinding* weight_bf16,
+                        const vk::BufferBinding* bias_bf16, vk::BufferBinding out, const GroupNormParams& p);
+
+  void record_patchify(vk::Batch& batch, vk::BufferBinding lat_f32, vk::BufferBinding tok_bf16, int frames,
+                       int channels, int h, int w, int patch);
+
+  void record_unpatchify(vk::Batch& batch, vk::BufferBinding tok_bf16, vk::BufferBinding lat_f32, int frames,
+                         int channels, int h, int w, int patch);
+
+  void record_upsample2x(vk::Batch& batch, vk::BufferBinding in_f32, vk::BufferBinding out_f32, int frames,
+                         int channels, int h, int w);
+
+  void record_latent_to_rgba(vk::Batch& batch, vk::BufferBinding in_f32, vk::BufferBinding out_rgba_u32, int frames,
+                             int h, int w);
+
   void gemm_bf16(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer& b, const vk::Buffer* bias,
                  vk::Buffer& c, int m, int n, int k);
 
@@ -146,6 +193,11 @@ class Kernels {
   vk::ComputePipeline add_bf16_;
   vk::ComputePipeline rope_bf16_;
   vk::ComputePipeline attn_bf16_;
+  vk::ComputePipeline sampler_f32_;
+  vk::ComputePipeline conv2d_bf16_;
+  vk::ComputePipeline groupnorm_bf16_;
+  vk::ComputePipeline patchify_bf16_;
+  vk::ComputePipeline latent_to_rgb_u8_;
   vk::Buffer dummy_;
   bool has_coop_mat_fp16_ = false;
   bool has_coop_mat_int8_ = false;

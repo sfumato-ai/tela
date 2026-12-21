@@ -1,8 +1,13 @@
 #pragma once
 
+#include "core/parse.h"
+
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -54,7 +59,11 @@ struct MaskGrid {
   Reduce reduce = Reduce::peak;
 };
 
-bool is_image_path(const std::filesystem::path& path);
+inline bool is_image_path(const std::filesystem::path& path) {
+  const std::string ext = parse::ascii_lower(path.extension().string());
+  constexpr std::array<std::string_view, 5> k_exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"};
+  return std::find(k_exts.begin(), k_exts.end(), ext) != k_exts.end();
+}
 MaskSpec parse_mask_spec(std::string_view key, std::string_view value);
 DiffDiffusion parse_diff_diffusion(std::string_view key, std::string_view value);
 CanvasMedia load_canvas(const std::filesystem::path& path, int max_frames = 0, double target_fps = 24.0);

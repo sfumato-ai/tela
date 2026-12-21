@@ -1,0 +1,82 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufIn { float in_vals[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufW { uint w_words[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufB { uint b_words[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufOut { float out_vals[]; };
+
+layout(push_constant) uniform Push {
+  uint frames;
+  uint channels;
+  uint hw;
+  uint groups;
+  float eps;
+  uint flags; // bit 0: affine weight/bias, bit 1: silu
+} pc;
+
+float read_bf16_w(uint idx) {
+  uint word = w_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+float read_bf16_b(uint idx) {
+  uint word = b_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+shared float s_sum[256];
+shared float s_sq[256];
+
+void main() {
+  uint fg = gl_WorkGroupID.x;
+  uint f = fg / pc.groups;
+  uint g = fg - f * pc.groups;
+  if (f >= pc.frames) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint c_per_g = pc.channels / pc.groups;
+  uint c_start = g * c_per_g;
+  uint elems = c_per_g * pc.hw;
+  uint base = (f * pc.channels + c_start) * pc.hw;
+
+  float sum = 0.0;
+  float sq = 0.0;
+  for (uint i = tid; i < elems; i += 256u) {
+    float v = in_vals[base + i];
+    sum += v;
+    sq = fma(v, v, sq);
+  }
+  s_sum[tid] = sum;
+  s_sq[tid] = sq;
+  barrier();
+
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_sum[tid] += s_sum[tid + stride];
+      s_sq[tid] += s_sq[tid + stride];
+    }
+    barrier();
+  }
+  float inv_n = 1.0 / float(elems);
+  float mean = s_sum[0] * inv_n;
+  float var = max(s_sq[0] * inv_n - mean * mean, 0.0);
+  float inv_std = inversesqrt(var + pc.eps);
+
+  bool affine = (pc.flags & 1u) != 0u;
+  bool do_silu = (pc.flags & 2u) != 0u;
+  for (uint i = tid; i < elems; i += 256u) {
+    uint c = c_start + (i / pc.hw);
+    float y = (in_vals[base + i] - mean) * inv_std;
+    if (affine) {
+      y = fma(y, read_bf16_w(c), read_bf16_b(c));
+    }
+    if (do_silu) {
+      y = y / (1.0 + exp(-y));
+    }
+    out_vals[base + i] = y;
+  }
+}

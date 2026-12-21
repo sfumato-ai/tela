@@ -1,0 +1,103 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufLat { float lat_vals[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufTok { uint tok_words[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufLatOut { float lat_out[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufTokIn { uint tok_in_words[]; };
+
+layout(push_constant) uniform Push {
+  uint frames;
+  uint channels;
+  uint h;
+  uint w;
+  uint patch_sz;
+  uint mode; // 0: patchify (f32 NCHW -> bf16 tokens); 1: unpatchify (bf16 tokens -> f32 NCHW); 2: nearest 2x upsample (f32 -> f32)
+} pc;
+
+float read_bf16_in(uint idx) {
+  uint word = tok_in_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+void main() {
+  if (pc.mode == 2u) {
+    uint oh = pc.h * 2u;
+    uint ow = pc.w * 2u;
+    uint total = pc.frames * pc.channels * oh * ow;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+    uint x = idx % ow;
+    uint tmp = idx / ow;
+    uint y = tmp % oh;
+    tmp /= oh;
+    uint c = tmp % pc.channels;
+    uint f = tmp / pc.channels;
+    uint src = ((f * pc.channels + c) * pc.h + (y >> 1u)) * pc.w + (x >> 1u);
+    lat_out[idx] = lat_vals[src];
+    return;
+  }
+
+  uint ph = pc.h / pc.patch_sz;
+  uint pw = pc.w / pc.patch_sz;
+  uint pdim = pc.channels * pc.patch_sz * pc.patch_sz;
+  uint tokens = pc.frames * ph * pw;
+
+  if (pc.mode == 0u) {
+    uint pairs = pdim >> 1u;
+    uint total_pairs = tokens * pairs;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total_pairs) return;
+    uint t_idx = idx / pairs;
+    uint d0 = (idx - t_idx * pairs) * 2u;
+    uint d1 = d0 + 1u;
+
+    uint px = t_idx % pw;
+    uint tmp = t_idx / pw;
+    uint py = tmp % ph;
+    uint f = tmp / ph;
+
+    uint pp = pc.patch_sz * pc.patch_sz;
+    uint c0 = d0 / pp;
+    uint rem0 = d0 - c0 * pp;
+    uint dy0 = rem0 / pc.patch_sz;
+    uint dx0 = rem0 - dy0 * pc.patch_sz;
+
+    uint c1 = d1 / pp;
+    uint rem1 = d1 - c1 * pp;
+    uint dy1 = rem1 / pc.patch_sz;
+    uint dx1 = rem1 - dy1 * pc.patch_sz;
+
+    uint s0 = ((f * pc.channels + c0) * pc.h + (py * pc.patch_sz + dy0)) * pc.w + (px * pc.patch_sz + dx0);
+    uint s1 = ((f * pc.channels + c1) * pc.h + (py * pc.patch_sz + dy1)) * pc.w + (px * pc.patch_sz + dx1);
+    tok_words[idx] = f32_to_bf16_bits(lat_vals[s0]) | (f32_to_bf16_bits(lat_vals[s1]) << 16u);
+  } else {
+    uint total = pc.frames * pc.channels * pc.h * pc.w;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+    uint x = idx % pc.w;
+    uint tmp = idx / pc.w;
+    uint y = tmp % pc.h;
+    tmp /= pc.h;
+    uint c = tmp % pc.channels;
+    uint f = tmp / pc.channels;
+    uint py = y / pc.patch_sz;
+    uint dy = y - py * pc.patch_sz;
+    uint px = x / pc.patch_sz;
+    uint dx = x - px * pc.patch_sz;
+    uint t_idx = (f * ph + py) * pw + px;
+    uint d = (c * pc.patch_sz + dy) * pc.patch_sz + dx;
+    lat_out[idx] = read_bf16_in(t_idx * pdim + d);
+  }
+}

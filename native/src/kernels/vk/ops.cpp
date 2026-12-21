@@ -3,6 +3,7 @@
 #include "core/dtype.h"
 #include "vk_add_bf16_spv.h"
 #include "vk_attn_bf16_spv.h"
+#include "vk_conv2d_bf16_spv.h"
 #include "vk_embed_bf16_spv.h"
 #include "vk_gelu_tanh_bf16_spv.h"
 #include "vk_gemm_bf16_spv.h"
@@ -10,9 +11,13 @@
 #include "vk_gemm_int4_spv.h"
 #include "vk_gemm_int8_spv.h"
 #include "vk_gemm_nvfp4_spv.h"
+#include "vk_groupnorm_bf16_spv.h"
+#include "vk_latent_to_rgb_u8_spv.h"
+#include "vk_patchify_bf16_spv.h"
 #include "vk_rmsnorm_bf16_spv.h"
 #include "vk_rmsnorm_heads_bf16_spv.h"
 #include "vk_rope_bf16_spv.h"
+#include "vk_sampler_f32_spv.h"
 #include "vk_swiglu_bf16_spv.h"
 
 #ifdef TELA_VK_HAVE_COOP_MAT
@@ -117,6 +122,53 @@ struct RopePush {
   float attn_scale;
 };
 
+struct SamplerPush {
+  std::uint32_t count;
+  std::uint32_t mode;
+  float c0;
+  float c1;
+  float c2;
+};
+
+struct Conv2dPush {
+  std::uint32_t frames;
+  std::uint32_t in_c;
+  std::uint32_t in_h;
+  std::uint32_t in_w;
+  std::uint32_t out_c;
+  std::uint32_t out_h;
+  std::uint32_t out_w;
+  std::uint32_t kh;
+  std::uint32_t kw;
+  std::uint32_t stride;
+  std::uint32_t pad;
+  std::uint32_t flags;
+};
+
+struct GroupNormPush {
+  std::uint32_t frames;
+  std::uint32_t channels;
+  std::uint32_t hw;
+  std::uint32_t groups;
+  float eps;
+  std::uint32_t flags;
+};
+
+struct PatchPush {
+  std::uint32_t frames;
+  std::uint32_t channels;
+  std::uint32_t h;
+  std::uint32_t w;
+  std::uint32_t patch;
+  std::uint32_t mode;
+};
+
+struct RgbPush {
+  std::uint32_t frames;
+  std::uint32_t h;
+  std::uint32_t w;
+};
+
 struct AttnPush {
   std::uint32_t q_len;
   std::uint32_t kv_len;
@@ -149,6 +201,11 @@ Kernels::Kernels(vk::Context& ctx)
       add_bf16_(ctx, vk_shaders::k_add_bf16_spv, 2, sizeof(CountPush), "main", k_max_batch_sets),
       rope_bf16_(ctx, vk_shaders::k_rope_bf16_spv, 2, sizeof(RopePush), "main", k_max_batch_sets),
       attn_bf16_(ctx, vk_shaders::k_attn_bf16_spv, 4, sizeof(AttnPush), "main", k_max_batch_sets),
+      sampler_f32_(ctx, vk_shaders::k_sampler_f32_spv, 3, sizeof(SamplerPush), "main", k_max_batch_sets),
+      conv2d_bf16_(ctx, vk_shaders::k_conv2d_bf16_spv, 4, sizeof(Conv2dPush), "main", k_max_batch_sets),
+      groupnorm_bf16_(ctx, vk_shaders::k_groupnorm_bf16_spv, 4, sizeof(GroupNormPush), "main", k_max_batch_sets),
+      patchify_bf16_(ctx, vk_shaders::k_patchify_bf16_spv, 4, sizeof(PatchPush), "main", k_max_batch_sets),
+      latent_to_rgb_u8_(ctx, vk_shaders::k_latent_to_rgb_u8_spv, 2, sizeof(RgbPush), "main", k_max_batch_sets),
       dummy_(ctx, 16, vk::MemoryUsage::device_local) {
   dummy_.fill_zero(ctx);
 #ifdef TELA_VK_HAVE_COOP_MAT
@@ -522,6 +579,158 @@ void Kernels::record_attn_bf16(vk::Batch& batch, vk::BufferBinding q, vk::Buffer
   batch.track(&attn_bf16_);
   attn_bf16_.record_dispatch(batch.cmd(), bindings, std::uint32_t(params.q_len), std::uint32_t(params.q_heads), 1u,
                              &pc, sizeof(pc));
+}
+
+void Kernels::record_sampler_step(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* a,
+                                  const vk::BufferBinding* b, std::size_t count, float c0, float c1, float c2) {
+  if (count == 0) return;
+  const std::size_t need = count * sizeof(float);
+  require_bytes(x, need, "sampler_step", "x");
+  if (a) require_bytes(*a, need, "sampler_step", "a");
+  if (b) require_bytes(*b, need, "sampler_step", "b");
+  const SamplerPush pc{static_cast<std::uint32_t>(count), 0u, c0, c1, c2};
+  const vk::BufferBinding dum = dummy_binding();
+  const std::array<vk::BufferBinding, 3> bindings = {{x, a ? *a : dum, b ? *b : dum}};
+  batch.track(&sampler_f32_);
+  sampler_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(count), 256u), 1u, 1u,
+                               &pc, sizeof(pc));
+}
+
+void Kernels::record_cfg_combine(vk::Batch& batch, vk::BufferBinding cond, vk::BufferBinding uncond, std::size_t count,
+                                 float cfg_scale) {
+  if (count == 0) return;
+  const std::size_t need = count * sizeof(float);
+  require_bytes(cond, need, "cfg_combine", "cond");
+  require_bytes(uncond, need, "cfg_combine", "uncond");
+  const SamplerPush pc{static_cast<std::uint32_t>(count), 1u, cfg_scale, 0.0f, 0.0f};
+  const std::array<vk::BufferBinding, 3> bindings = {{cond, dummy_binding(), uncond}};
+  batch.track(&sampler_f32_);
+  sampler_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(count), 256u), 1u, 1u,
+                               &pc, sizeof(pc));
+}
+
+void Kernels::record_conv2d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding weight_bf16,
+                            const vk::BufferBinding* bias_bf16, vk::BufferBinding out, const Conv2dParams& p) {
+  if (p.frames <= 0 || p.in_c <= 0 || p.in_h <= 0 || p.in_w <= 0 || p.out_c <= 0 || p.kh <= 0 || p.kw <= 0 ||
+      p.stride <= 0 || p.pad < 0) {
+    throw std::invalid_argument("vk_ops::conv2d: invalid dimensions");
+  }
+  const int out_h = (p.in_h + 2 * p.pad - p.kh) / p.stride + 1;
+  const int out_w = (p.in_w + 2 * p.pad - p.kw) / p.stride + 1;
+  if (out_h <= 0 || out_w <= 0) throw std::invalid_argument("vk_ops::conv2d: non-positive output shape");
+
+  require_bytes(in, std::size_t(p.frames) * p.in_c * p.in_h * p.in_w * sizeof(float), "conv2d", "in");
+  require_bytes(weight_bf16, std::size_t(p.out_c) * p.in_c * p.kh * p.kw * sizeof(std::uint16_t), "conv2d", "weight");
+  if (bias_bf16) require_bytes(*bias_bf16, std::size_t(p.out_c) * sizeof(std::uint16_t), "conv2d", "bias");
+  const std::size_t total = std::size_t(p.frames) * p.out_c * out_h * out_w;
+  require_bytes(out, total * sizeof(float), "conv2d", "out");
+
+  std::uint32_t flags = 0;
+  if (bias_bf16) flags |= 1u;
+  if (p.silu) flags |= 2u;
+  const Conv2dPush pc{std::uint32_t(p.frames), std::uint32_t(p.in_c), std::uint32_t(p.in_h), std::uint32_t(p.in_w),
+                      std::uint32_t(p.out_c), std::uint32_t(out_h), std::uint32_t(out_w), std::uint32_t(p.kh),
+                      std::uint32_t(p.kw), std::uint32_t(p.stride), std::uint32_t(p.pad), flags};
+  const std::array<vk::BufferBinding, 4> bindings = {{in, weight_bf16, bias_bf16 ? *bias_bf16 : dummy_binding(), out}};
+  batch.track(&conv2d_bf16_);
+  conv2d_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 256u), 1u, 1u,
+                               &pc, sizeof(pc));
+}
+
+void Kernels::record_groupnorm(vk::Batch& batch, vk::BufferBinding in, const vk::BufferBinding* weight_bf16,
+                               const vk::BufferBinding* bias_bf16, vk::BufferBinding out, const GroupNormParams& p) {
+  if (p.frames <= 0 || p.channels <= 0 || p.h <= 0 || p.w <= 0 || p.groups <= 0 || (p.channels % p.groups) != 0) {
+    throw std::invalid_argument("vk_ops::groupnorm: invalid dimensions");
+  }
+  if ((weight_bf16 == nullptr) != (bias_bf16 == nullptr)) {
+    throw std::invalid_argument("vk_ops::groupnorm: weight and bias must both be set or both null");
+  }
+  const std::size_t hw = std::size_t(p.h) * p.w;
+  const std::size_t bytes = std::size_t(p.frames) * p.channels * hw * sizeof(float);
+  require_bytes(in, bytes, "groupnorm", "in");
+  require_bytes(out, bytes, "groupnorm", "out");
+  if (weight_bf16) {
+    require_bytes(*weight_bf16, std::size_t(p.channels) * sizeof(std::uint16_t), "groupnorm", "weight");
+    require_bytes(*bias_bf16, std::size_t(p.channels) * sizeof(std::uint16_t), "groupnorm", "bias");
+  }
+  std::uint32_t flags = 0;
+  if (weight_bf16) flags |= 1u;
+  if (p.silu) flags |= 2u;
+  const GroupNormPush pc{std::uint32_t(p.frames), std::uint32_t(p.channels), static_cast<std::uint32_t>(hw),
+                         std::uint32_t(p.groups), p.eps, flags};
+  const vk::BufferBinding dum = dummy_binding();
+  const std::array<vk::BufferBinding, 4> bindings = {{in, weight_bf16 ? *weight_bf16 : dum, bias_bf16 ? *bias_bf16 : dum, out}};
+  batch.track(&groupnorm_bf16_);
+  groupnorm_bf16_.record_dispatch(batch.cmd(), bindings, std::uint32_t(p.frames * p.groups), 1u, 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_patchify(vk::Batch& batch, vk::BufferBinding lat_f32, vk::BufferBinding tok_bf16, int frames,
+                              int channels, int h, int w, int patch) {
+  if (frames <= 0 || channels <= 0 || h <= 0 || w <= 0 || patch <= 0 || (h % patch) != 0 || (w % patch) != 0) {
+    throw std::invalid_argument("vk_ops::patchify: invalid dims");
+  }
+  const int pdim = channels * patch * patch;
+  if ((pdim % 2) != 0) throw std::invalid_argument("vk_ops::patchify: patch dim must be even");
+  const int tokens = frames * (h / patch) * (w / patch);
+  require_bytes(lat_f32, std::size_t(frames) * channels * h * w * sizeof(float), "patchify", "lat");
+  require_bytes(tok_bf16, std::size_t(tokens) * pdim * sizeof(std::uint16_t), "patchify", "tok");
+  const PatchPush pc{std::uint32_t(frames), std::uint32_t(channels), std::uint32_t(h), std::uint32_t(w),
+                     std::uint32_t(patch), 0u};
+  const vk::BufferBinding dum = dummy_binding();
+  const std::array<vk::BufferBinding, 4> bindings = {{lat_f32, tok_bf16, dum, dum}};
+  batch.track(&patchify_bf16_);
+  patchify_bf16_.record_dispatch(batch.cmd(), bindings,
+                                 div_up_u32(std::uint32_t(std::size_t(tokens) * (pdim / 2)), 256u), 1u, 1u, &pc,
+                                 sizeof(pc));
+}
+
+void Kernels::record_unpatchify(vk::Batch& batch, vk::BufferBinding tok_bf16, vk::BufferBinding lat_f32, int frames,
+                                int channels, int h, int w, int patch) {
+  if (frames <= 0 || channels <= 0 || h <= 0 || w <= 0 || patch <= 0 || (h % patch) != 0 || (w % patch) != 0) {
+    throw std::invalid_argument("vk_ops::unpatchify: invalid dims");
+  }
+  const int pdim = channels * patch * patch;
+  const int tokens = frames * (h / patch) * (w / patch);
+  require_bytes(tok_bf16, std::size_t(tokens) * pdim * sizeof(std::uint16_t), "unpatchify", "tok");
+  const std::size_t total = std::size_t(frames) * channels * h * w;
+  require_bytes(lat_f32, total * sizeof(float), "unpatchify", "lat");
+  const PatchPush pc{std::uint32_t(frames), std::uint32_t(channels), std::uint32_t(h), std::uint32_t(w),
+                     std::uint32_t(patch), 1u};
+  const vk::BufferBinding dum = dummy_binding();
+  const std::array<vk::BufferBinding, 4> bindings = {{dum, dum, lat_f32, tok_bf16}};
+  batch.track(&patchify_bf16_);
+  patchify_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 256u), 1u, 1u,
+                                 &pc, sizeof(pc));
+}
+
+void Kernels::record_upsample2x(vk::Batch& batch, vk::BufferBinding in_f32, vk::BufferBinding out_f32, int frames,
+                                int channels, int h, int w) {
+  if (frames <= 0 || channels <= 0 || h <= 0 || w <= 0) {
+    throw std::invalid_argument("vk_ops::upsample2x: invalid dims");
+  }
+  const std::size_t in_total = std::size_t(frames) * channels * h * w;
+  const std::size_t out_total = in_total * 4u;
+  require_bytes(in_f32, in_total * sizeof(float), "upsample2x", "in");
+  require_bytes(out_f32, out_total * sizeof(float), "upsample2x", "out");
+  const PatchPush pc{std::uint32_t(frames), std::uint32_t(channels), std::uint32_t(h), std::uint32_t(w), 1u, 2u};
+  const vk::BufferBinding dum = dummy_binding();
+  const std::array<vk::BufferBinding, 4> bindings = {{in_f32, dum, out_f32, dum}};
+  batch.track(&patchify_bf16_);
+  patchify_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(out_total), 256u), 1u,
+                                 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_latent_to_rgba(vk::Batch& batch, vk::BufferBinding in_f32, vk::BufferBinding out_rgba_u32,
+                                    int frames, int h, int w) {
+  if (frames <= 0 || h <= 0 || w <= 0) throw std::invalid_argument("vk_ops::latent_to_rgba: invalid dims");
+  const std::size_t total = std::size_t(frames) * h * w;
+  require_bytes(in_f32, total * 3u * sizeof(float), "latent_to_rgba", "in");
+  require_bytes(out_rgba_u32, total * sizeof(std::uint32_t), "latent_to_rgba", "out");
+  const RgbPush pc{std::uint32_t(frames), std::uint32_t(h), std::uint32_t(w)};
+  const std::array<vk::BufferBinding, 2> bindings = {{in_f32, out_rgba_u32}};
+  batch.track(&latent_to_rgb_u8_);
+  latent_to_rgb_u8_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 256u), 1u,
+                                    1u, &pc, sizeof(pc));
 }
 
 void Kernels::gemm_bf16(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer& b, const vk::Buffer* bias,

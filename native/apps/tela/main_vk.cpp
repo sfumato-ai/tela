@@ -24,12 +24,13 @@ constexpr std::string_view k_usage =
     "       tela pull <recipe> [--models <dir>] [--quant <component>=<format>] [--gpu auto|off|sm_<n>] [--yes] [--offline]\n"
     "       tela quantize --in <checkpoint.safetensors> -o <out.safetensors> [--format int8|int4|nvfp4] [--group-size <n>]\n"
     "       tela refmod --ref <latent.safetensors> ... -o <name|path> [--name <label>] [--dtype f32|f16|bf16]\n"
-    "       tela render --checkpoint <qwen3vl.safetensors> --tokens <csv|@file> [--quant bf16|int8|int4|nvfp4] [--kv-cache] [-o <out.safetensors>]\n"
+    "       tela render --checkpoint <model.safetensors> [--width <w>] [--height <h>] [--frames <n>] [--steps <n>] [--seed <n>] [--quant bf16|int8|int4|nvfp4] [-o <out.png|out.mp4|out.safetensors>]\n"
     "       tela serve [--port <n>] [--listen <host:port>] [--device <n>] [--checkpoint <qwen3vl.safetensors>] [--api-key <key>]\n"
     "       tela --version\n"
     "       tela --help\n"
     "\n"
-    "Built with TELA_BACKEND=vulkan. Full image/video diffusion rendering requires -DTELA_BACKEND=cuda.\n";
+    "Built with TELA_BACKEND=vulkan (diffusion_vk + qwen3vl_vk).\n"
+    "Upstream CUDA families (h3, ideogram4, seedvr2, relayvsr) require -DTELA_BACKEND=cuda.\n";
 
 std::string fmt_gib(std::uint64_t bytes) {
   return std::format("{:.1f} GiB", double(bytes) / (1024.0 * 1024.0 * 1024.0));
@@ -128,7 +129,9 @@ int run_doctor(const std::vector<std::string>& args) {
         {"version", TELA_VERSION},
         {"abi_version", TELA_ABI_VERSION},
         {"backend", "vulkan"},
-        {"render_supported", false},
+        {"render_supported", true},
+        {"diffusion_vk", true},
+        {"upstream_families_supported", false},
         {"vulkan_loader", tela::os::has_vulkan_driver()},
         {"gpu",
          has_device ? nlohmann::json{{"ok", true},
@@ -174,8 +177,8 @@ int run_doctor(const std::vector<std::string>& args) {
   }
   out += std::format("        host        {} / {} free RAM | os={}\n", fmt_gib(host.avail_bytes),
                      fmt_gib(host.total_bytes), tela::os::k_is_windows ? "windows" : "linux");
-  out += "        kernels     gemm_bf16 gemm_int8(coop) gemm_int4 gemm_nvfp4 gemm_fp16(coop) rmsnorm_bf16 rmsnorm_heads_bf16 embed_bf16 swiglu_bf16 gelu_tanh_bf16 add_bf16 rope_bf16 attn_bf16\n";
-  out += "        models      qwen3vl_vk (text encoder + KV cache; full render/serve pipelines require CUDA)\n";
+  out += "        kernels     gemm_bf16 gemm_int8(coop) gemm_int4 gemm_nvfp4 gemm_fp16(coop) rmsnorm_bf16 rmsnorm_heads_bf16 embed_bf16 swiglu_bf16 gelu_tanh_bf16 add_bf16 rope_bf16 attn_bf16 sampler_f32 conv2d_bf16 groupnorm_bf16 patchify_bf16 latent_to_rgb_u8\n";
+  out += "        models      diffusion_vk (image/video -> PNG/MP4/safetensors) + qwen3vl_vk (text encoder + KV cache)\n";
   std::fwrite(out.data(), 1, out.size(), stdout);
   return has_device ? 0 : 1;
 }
