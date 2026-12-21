@@ -1,0 +1,60 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf { float x_data[]; };
+layout(std430, set = 0, binding = 1) readonly buffer UpFilter { float up_f[]; };
+layout(std430, set = 0, binding = 2) readonly buffer DownFilter { float down_f[]; };
+layout(std430, set = 0, binding = 3) readonly buffer AlphaBuf { float alpha_d[]; };
+layout(std430, set = 0, binding = 4) readonly buffer InvBetaBuf { float inv_beta_d[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer OutBuf { float y_data[]; };
+
+layout(push_constant) uniform Push {
+  int streams;
+  int rows;
+  int cols;
+} p;
+
+float snake_eval(float val, float a, float ib) {
+  float s = sin(a * val);
+  return val + (s * s) * ib;
+}
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint total = uint(p.streams) * uint(p.rows) * uint(p.cols);
+  if (idx >= total) return;
+
+  int c = int(idx % uint(p.cols));
+  uint rt = idx / uint(p.cols);
+  int q = int(rt % uint(p.rows));
+  int s = int(rt / uint(p.rows));
+
+  float a = alpha_d[c];
+  float ib = inv_beta_d[c];
+  int up_rows = p.rows * 2;
+  uint s_base = uint(s) * uint(p.rows) * uint(p.cols);
+
+  float out_sum = 0.0;
+  for (int f = 0; f < 12; ++f) {
+    int u = clamp(2 * q - 5 + f, 0, up_rows - 1);
+    int qi = u >> 1;
+    float up_sum = 0.0;
+    if ((u & 1) == 0) {
+      for (int k = 0; k < 6; ++k) {
+        int fi = 2 * k + 1;
+        int rr = clamp(qi + (5 - fi) / 2, 0, p.rows - 1);
+        up_sum += x_data[s_base + uint(rr) * uint(p.cols) + uint(c)] * up_f[fi];
+      }
+    } else {
+      for (int k = 0; k < 6; ++k) {
+        int fi = 2 * k;
+        int rr = clamp(qi + 3 - k, 0, p.rows - 1);
+        up_sum += x_data[s_base + uint(rr) * uint(p.cols) + uint(c)] * up_f[fi];
+      }
+    }
+    float sn = snake_eval(up_sum * 2.0, a, ib);
+    out_sum += sn * down_f[f];
+  }
+  y_data[idx] = out_sum;
+}

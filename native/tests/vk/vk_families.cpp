@@ -4,6 +4,7 @@
 #include "core/vk.h"
 #include "kernels/vk/ops.h"
 #include "lora/vk.h"
+#include "models/h3/audio_vae_vk.h"
 #include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
 #include "models/ideogram4/vae_vk.h"
@@ -657,6 +658,158 @@ void test_h3_w4a4_e2e(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::m
   std::printf("  PASS %-34s max_delta=%.5f\n", "h3_vk w4a4+lora delta", max_diff);
 }
 
+void test_audio_vae_vk(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::mt19937& rng) {
+  constexpr int streams = 2, rows = 7, in_c = 4, out_c = 6, taps = 3, stride = 2;
+  const auto x = rand_f32(rng, std::size_t(streams) * rows * in_c, 0.5f);
+  const auto w_t = rand_f32(rng, std::size_t(in_c) * out_c * taps, 0.3f);
+  const auto b = rand_f32(rng, out_c, 0.1f);
+  const auto dx = upload_vec(ctx, x), dw = upload_vec(ctx, w_t), db = upload_vec(ctx, b);
+  const int out_rows = rows * stride;
+  tela::vk::Buffer dout(ctx, std::size_t(streams) * out_rows * out_c * sizeof(float),
+                        tela::vk::MemoryUsage::device_local);
+  {
+    tela::vk::Batch bat(ctx);
+    const auto bb = tela::vk_ops::whole(db);
+    ops.record_conv1d_f32(bat, tela::vk_ops::whole(dx), tela::vk_ops::whole(dw), &bb, tela::vk_ops::whole(dout),
+                          {streams, rows, in_c, out_rows, out_c, taps, stride, 1, 1, 1, false});
+    bat.submit();
+  }
+  std::vector<double> tref(std::size_t(streams) * out_rows * out_c, 0.0);
+  for (int s = 0; s < streams; ++s) {
+    for (int t = 0; t < out_rows; ++t) {
+      for (int oc = 0; oc < out_c; ++oc) {
+        double acc = b[std::size_t(oc)];
+        for (int k = 0; k < taps; ++k) {
+          const int num = t + 1 - k;
+          if (num >= 0 && (num % stride) == 0) {
+            const int ti = num / stride;
+            if (ti < rows) {
+              for (int ic = 0; ic < in_c; ++ic) {
+                acc += double(x[(std::size_t(s) * rows + ti) * in_c + ic]) *
+                       double(w_t[(std::size_t(ic) * out_c + oc) * taps + k]);
+              }
+            }
+          }
+        }
+        tref[(std::size_t(s) * out_rows + t) * out_c + oc] = acc;
+      }
+    }
+  }
+  check_f32("conv1d_f32 transpose vs fp64", download_vec<float>(ctx, dout, tref.size()), tref, 1e-5, 1e-6);
+
+  const auto sx = rand_f32(rng, std::size_t(streams) * 8 * 4, 0.5f);
+  const auto uf = rand_f32(rng, 12, 0.2f);
+  const auto df = rand_f32(rng, 12, 0.2f);
+  const auto al = rand_f32(rng, 4, 0.3f);
+  const auto ib = rand_f32(rng, 4, 0.3f);
+  std::vector<float> al_e(4), ib_e(4);
+  for (int c = 0; c < 4; ++c) {
+    al_e[std::size_t(c)] = std::exp(al[std::size_t(c)]);
+    ib_e[std::size_t(c)] = 1.0f / (std::exp(ib[std::size_t(c)]) + 1e-9f);
+  }
+  const auto dsx = upload_vec(ctx, sx), duf = upload_vec(ctx, uf), ddf = upload_vec(ctx, df);
+  const auto dal = upload_vec(ctx, al_e), dib = upload_vec(ctx, ib_e);
+  tela::vk::Buffer dsy(ctx, sx.size() * sizeof(float), tela::vk::MemoryUsage::device_local);
+  {
+    tela::vk::Batch bat(ctx);
+    ops.record_alias_free_snake_f32(bat, tela::vk_ops::whole(dsx), tela::vk_ops::whole(duf), tela::vk_ops::whole(ddf),
+                                    tela::vk_ops::whole(dal), tela::vk_ops::whole(dib), tela::vk_ops::whole(dsy),
+                                    streams, 8, 4);
+    bat.submit();
+  }
+  std::vector<double> sref(sx.size(), 0.0);
+  for (int s = 0; s < streams; ++s) {
+    for (int q = 0; q < 8; ++q) {
+      for (int c = 0; c < 4; ++c) {
+        double sum = 0.0;
+        for (int f = 0; f < 12; ++f) {
+          const int u = std::clamp(2 * q - 5 + f, 0, 15);
+          const int qi = u >> 1;
+          double up = 0.0;
+          if ((u & 1) == 0) {
+            for (int k = 0; k < 6; ++k) {
+              const int fi = 2 * k + 1;
+              const int rr = std::clamp(qi + (5 - fi) / 2, 0, 7);
+              up += double(sx[(std::size_t(s) * 8 + rr) * 4 + c]) * double(uf[std::size_t(fi)]);
+            }
+          } else {
+            for (int k = 0; k < 6; ++k) {
+              const int fi = 2 * k;
+              const int rr = std::clamp(qi + 3 - k, 0, 7);
+              up += double(sx[(std::size_t(s) * 8 + rr) * 4 + c]) * double(uf[std::size_t(fi)]);
+            }
+          }
+          const double v = up * 2.0;
+          const double sn = std::sin(double(al_e[std::size_t(c)]) * v);
+          sum += (v + sn * sn * double(ib_e[std::size_t(c)])) * double(df[std::size_t(f)]);
+        }
+        sref[(std::size_t(s) * 8 + q) * 4 + c] = sum;
+      }
+    }
+  }
+  check_f32("alias_free_snake_f32 vs fp64", download_vec<float>(ctx, dsy, sref.size()), sref, 1e-5, 1e-6);
+
+  std::vector<std::vector<float>> keep;
+  std::vector<std::pair<std::string, tela::TensorView>> e;
+  auto push_f = [&](std::string name, std::vector<std::int64_t> sh, float s = 0.1f) {
+    std::size_t n = 1;
+    for (auto d : sh) n *= std::size_t(d);
+    keep.push_back(rand_f32(rng, n, s));
+    e.push_back({std::move(name),
+                 {tela::Dtype::f32, std::move(sh), reinterpret_cast<const std::byte*>(keep.back().data()), n * 4, 0}});
+  };
+  constexpr int lc = 4, pre_h = 8, ch0 = 8, ch1 = 4;
+  push_f("latents_mean", {lc}, 0.05f);
+  keep.push_back(std::vector<float>(lc, 1.0f));
+  e.push_back({"latents_std",
+               {tela::Dtype::f32, {lc}, reinterpret_cast<const std::byte*>(keep.back().data()), lc * 4, 0}});
+  push_f("dec_in_proj.weight", {pre_h, lc, 1});
+  push_f("dec_in_proj.bias", {pre_h}, 0.02f);
+  push_f("decoder.conv_pre.weight", {ch0, pre_h, 3});
+  push_f("decoder.conv_pre.bias", {ch0}, 0.02f);
+  push_f("decoder.ups.0.0.weight", {ch0, ch1, 4});
+  push_f("decoder.ups.0.0.bias", {ch1}, 0.02f);
+  auto push_act = [&](const std::string& pfx, int c) {
+    push_f(pfx + ".act.alpha", {c}, 0.1f);
+    push_f(pfx + ".act.beta", {c}, 0.1f);
+    push_f(pfx + ".upsample.filter", {1, 1, 12}, 0.05f);
+    push_f(pfx + ".downsample.lowpass.filter", {1, 1, 12}, 0.05f);
+  };
+  for (int j = 0; j < 3; ++j) {
+    const std::string rb = "decoder.resblocks." + std::to_string(j);
+    for (int a = 0; a < 6; ++a) push_act(rb + ".activations." + std::to_string(a), ch1);
+    for (int m = 0; m < 3; ++m) {
+      push_f(rb + ".convs1." + std::to_string(m) + ".weight", {ch1, ch1, 3});
+      push_f(rb + ".convs1." + std::to_string(m) + ".bias", {ch1}, 0.01f);
+      push_f(rb + ".convs2." + std::to_string(m) + ".weight", {ch1, ch1, 3});
+      push_f(rb + ".convs2." + std::to_string(m) + ".bias", {ch1}, 0.01f);
+    }
+  }
+  push_act("decoder.activation_post", ch1);
+  push_f("decoder.conv_post.weight", {1, ch1, 7});
+
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   ("tela_vk_avae_" + std::to_string(tela::os::process_id()) + ".safetensors");
+  const auto wav_tmp = std::filesystem::temp_directory_path() /
+                       ("tela_vk_avae_" + std::to_string(tela::os::process_id()) + ".wav");
+  const std::vector<std::pair<std::string, std::string>> meta = {{"up_rates", "2"}};
+  tela::write_safetensors(tmp, e, meta);
+  const auto dec = tela::h3_audio_vae_vk::Decoder::load(ctx, tmp);
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+
+  const auto lat = rand_f32(rng, std::size_t(lc) * 2 * 5, 0.3f);
+  const auto pcm1 = dec.decode_pcm(ctx, ops, lat, 5);
+  const auto pcm2 = dec.decode_pcm(ctx, ops, lat, 5);
+  check_finite_and_det("h3_audio_vae_vk e2e deterministic", pcm1, pcm2, std::size_t(5 * 2 * 2));
+  for (float v : pcm1) check_cond(v >= -1.0f && v <= 1.0f, "h3_audio_vae_vk pcm out of [-1, 1]");
+  tela::h3_audio_vae_vk::write_wav_i16(wav_tmp, pcm1.data(), 5 * 2, 2, 32000);
+  const auto fsz = std::filesystem::file_size(wav_tmp, ec);
+  std::filesystem::remove(wav_tmp, ec);
+  check_cond(!ec && fsz == 44u + pcm1.size() * 2u, "write_wav_i16 unexpected file size");
+  std::printf("  PASS %-34s bytes=%zu\n", "write_wav_i16 RIFF/PCM16", std::size_t(fsz));
+}
+
 void test_attn_spark(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::mt19937& rng) {
   constexpr int q_len = 192, kv_len = 192, qh = 4, kvh = 2, hd = 32;
   const auto q = rand_bf16(rng, std::size_t(q_len) * qh * hd, 0.8f);
@@ -1071,6 +1224,7 @@ int main() {
   test_seedvr2_e2e(ctx, ops, rng);
   test_ideogram4_e2e(ctx, ops, rng);
   test_h3_w4a4_e2e(ctx, ops, rng);
+  test_audio_vae_vk(ctx, ops, rng);
   test_attn_spark(ctx, ops, rng);
   test_lora_vk(ctx, ops, rng);
   test_conv3d_and_pixel_shuffle(ctx, ops, rng);

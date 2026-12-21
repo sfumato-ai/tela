@@ -2,8 +2,11 @@
 
 #include "core/dtype.h"
 #include "vk_add_bf16_spv.h"
+#include "vk_alias_free_snake_f32_spv.h"
 #include "vk_attn_bf16_spv.h"
 #include "vk_attn_spark_bf16_spv.h"
+#include "vk_audio_elt_f32_spv.h"
+#include "vk_conv1d_f32_spv.h"
 #include "vk_conv2d_bf16_spv.h"
 #include "vk_conv3d_bf16_spv.h"
 #include "vk_embed_bf16_spv.h"
@@ -265,6 +268,36 @@ struct AttnSparkPush {
   std::uint32_t sink_first;
 };
 
+struct Conv1dPush {
+  std::int32_t streams;
+  std::int32_t in_rows;
+  std::int32_t in_c;
+  std::int32_t out_rows;
+  std::int32_t out_c;
+  std::int32_t taps;
+  std::int32_t stride;
+  std::int32_t dil;
+  std::int32_t pad;
+  std::int32_t mode;
+  std::int32_t add_out;
+  std::int32_t has_bias;
+};
+
+struct SnakePush {
+  std::int32_t streams;
+  std::int32_t rows;
+  std::int32_t cols;
+};
+
+struct AudioEltPush {
+  std::int32_t count;
+  std::int32_t streams;
+  std::int32_t steps;
+  std::int32_t channels;
+  float scale;
+  std::int32_t mode;
+};
+
 }
 
 std::uint16_t pack_bf16(float value) noexcept { return host_dtype::float_to_bf16(value).bits; }
@@ -298,6 +331,10 @@ Kernels::Kernels(vk::Context& ctx)
       sampler_f32_(ctx, vk_shaders::k_sampler_f32_spv, 3, sizeof(SamplerPush), "main", k_max_batch_sets),
       conv2d_bf16_(ctx, vk_shaders::k_conv2d_bf16_spv, 4, sizeof(Conv2dPush), "main", k_max_batch_sets),
       conv3d_bf16_(ctx, vk_shaders::k_conv3d_bf16_spv, 4, sizeof(Conv3dPush), "main", k_max_batch_sets),
+      conv1d_f32_(ctx, vk_shaders::k_conv1d_f32_spv, 4, sizeof(Conv1dPush), "main", k_max_batch_sets),
+      alias_free_snake_f32_(ctx, vk_shaders::k_alias_free_snake_f32_spv, 6, sizeof(SnakePush), "main",
+                            k_max_batch_sets),
+      audio_elt_f32_(ctx, vk_shaders::k_audio_elt_f32_spv, 4, sizeof(AudioEltPush), "main", k_max_batch_sets),
       pixel_shuffle_f32_(ctx, vk_shaders::k_pixel_shuffle_f32_spv, 2, sizeof(PixelShufflePush), "main",
                          k_max_batch_sets),
       groupnorm_bf16_(ctx, vk_shaders::k_groupnorm_bf16_spv, 4, sizeof(GroupNormPush), "main", k_max_batch_sets),
@@ -1094,6 +1131,64 @@ void Kernels::record_latent_to_rgba(vk::Batch& batch, vk::BufferBinding in_f32, 
   batch.track(&latent_to_rgb_u8_);
   latent_to_rgb_u8_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 256u), 1u,
                                     1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_conv1d_f32(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding weight,
+                                const vk::BufferBinding* bias, vk::BufferBinding out, const Conv1dParams& p) {
+  const std::size_t total =
+      (p.mode == 2) ? (std::size_t(p.streams) * p.out_rows)
+                    : (std::size_t(p.streams) * p.out_rows * p.out_c);
+  if (total == 0) return;
+  const Conv1dPush pc{p.streams, p.in_rows, p.in_c, p.out_rows, p.out_c, p.taps,
+                      p.stride, p.dil, p.pad, p.mode, p.add_out ? 1 : 0, bias ? 1 : 0};
+  const std::array<vk::BufferBinding, 4> bindings = {{in, weight, bias ? *bias : dummy_binding(), out}};
+  batch.track(&conv1d_f32_);
+  conv1d_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 64u), 1u, 1u, &pc,
+                              sizeof(pc));
+}
+
+void Kernels::record_alias_free_snake_f32(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding up_filter,
+                                          vk::BufferBinding down_filter, vk::BufferBinding alpha,
+                                          vk::BufferBinding inv_beta, vk::BufferBinding out, int streams, int rows,
+                                          int cols) {
+  const std::size_t total = std::size_t(streams) * rows * cols;
+  if (total == 0) return;
+  const SnakePush pc{streams, rows, cols};
+  const std::array<vk::BufferBinding, 6> bindings = {{in, up_filter, down_filter, alpha, inv_beta, out}};
+  batch.track(&alias_free_snake_f32_);
+  alias_free_snake_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 64u),
+                                        1u, 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_audio_unnorm_f32(vk::Batch& batch, vk::BufferBinding src_cst, vk::BufferBinding mean,
+                                      vk::BufferBinding stddev, vk::BufferBinding dst_stc, int streams, int steps,
+                                      int channels) {
+  const std::size_t total = std::size_t(streams) * steps * channels;
+  if (total == 0) return;
+  const AudioEltPush pc{static_cast<std::int32_t>(total), streams, steps, channels, 1.0f, 0};
+  const std::array<vk::BufferBinding, 4> bindings = {{src_cst, mean, stddev, dst_stc}};
+  batch.track(&audio_elt_f32_);
+  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 64u), 1u, 1u,
+                                 &pc, sizeof(pc));
+}
+
+void Kernels::record_audio_add_f32(vk::Batch& batch, vk::BufferBinding src, vk::BufferBinding dst, std::size_t count) {
+  if (count == 0) return;
+  const AudioEltPush pc{static_cast<std::int32_t>(count), 1, 1, 1, 1.0f, 1};
+  const std::array<vk::BufferBinding, 4> bindings = {{src, dummy_binding(), dummy_binding(), dst}};
+  batch.track(&audio_elt_f32_);
+  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(count), 64u), 1u, 1u,
+                                 &pc, sizeof(pc));
+}
+
+void Kernels::record_audio_scale_f32(vk::Batch& batch, vk::BufferBinding src, vk::BufferBinding dst, std::size_t count,
+                                     float scale) {
+  if (count == 0) return;
+  const AudioEltPush pc{static_cast<std::int32_t>(count), 1, 1, 1, scale, 2};
+  const std::array<vk::BufferBinding, 4> bindings = {{src, dummy_binding(), dummy_binding(), dst}};
+  batch.track(&audio_elt_f32_);
+  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(count), 64u), 1u, 1u,
+                                 &pc, sizeof(pc));
 }
 
 void Kernels::gemm_bf16(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer& b, const vk::Buffer* bias,

@@ -86,6 +86,20 @@ struct PixelShuffleParams {
   int drop_head = 0;
 };
 
+struct Conv1dParams {
+  int streams = 2;
+  int in_rows = 0;
+  int in_c = 0;
+  int out_rows = 0;
+  int out_c = 0;
+  int taps = 1;
+  int stride = 1;
+  int dil = 1;
+  int pad = 0;
+  int mode = 0;
+  bool add_out = false;
+};
+
 struct Conv2dParams {
   int frames = 1;
   int in_c = 0;
@@ -206,6 +220,22 @@ class Kernels {
   void record_pixel_shuffle(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding out,
                             const PixelShuffleParams& p);
 
+  void record_conv1d_f32(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding weight,
+                         const vk::BufferBinding* bias, vk::BufferBinding out, const Conv1dParams& p);
+
+  void record_alias_free_snake_f32(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding up_filter,
+                                   vk::BufferBinding down_filter, vk::BufferBinding alpha, vk::BufferBinding inv_beta,
+                                   vk::BufferBinding out, int streams, int rows, int cols);
+
+  void record_audio_unnorm_f32(vk::Batch& batch, vk::BufferBinding src_cst, vk::BufferBinding mean,
+                               vk::BufferBinding stddev, vk::BufferBinding dst_stc, int streams, int steps,
+                               int channels);
+
+  void record_audio_add_f32(vk::Batch& batch, vk::BufferBinding src, vk::BufferBinding dst, std::size_t count);
+
+  void record_audio_scale_f32(vk::Batch& batch, vk::BufferBinding src, vk::BufferBinding dst, std::size_t count,
+                              float scale);
+
   void record_groupnorm(vk::Batch& batch, vk::BufferBinding in, const vk::BufferBinding* weight_bf16,
                         const vk::BufferBinding* bias_bf16, vk::BufferBinding out, const GroupNormParams& p);
 
@@ -283,6 +313,9 @@ class Kernels {
   vk::ComputePipeline sampler_f32_;
   vk::ComputePipeline conv2d_bf16_;
   vk::ComputePipeline conv3d_bf16_;
+  vk::ComputePipeline conv1d_f32_;
+  vk::ComputePipeline alias_free_snake_f32_;
+  vk::ComputePipeline audio_elt_f32_;
   vk::ComputePipeline pixel_shuffle_f32_;
   vk::ComputePipeline groupnorm_bf16_;
   vk::ComputePipeline patchify_bf16_;

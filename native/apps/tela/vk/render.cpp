@@ -8,6 +8,7 @@
 #include "kernels/vk/ops.h"
 #include "lora/vk.h"
 #include "models/diffusion_vk.h"
+#include "models/h3/audio_vae_vk.h"
 #include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
 #include "models/ideogram4/vae_vk.h"
@@ -49,7 +50,7 @@ constexpr std::string_view k_render_usage =
     "                   [--spark-tau <f>] [--spark-reblock-reuse[=on|off]]\n"
     "                   [--lora <file>[:<strength>[:fold|branch]] | --lora off|none]...\n"
     "                   [--audio generate|none|forced|forced:START-END|<path>[:START-END]]\n"
-    "                   [--vae <vae.safetensors>] [--audio-vae <audio_vae.safetensors>]\n"
+    "                   [--vae <vae.safetensors>] [--audio-vae <audio_vae.safetensors>] (writes .wav or muxed .mp4)\n"
     "                   [--text-encoder <qwen3vl.safetensors>]\n"
     "                   [--tokens <id0,id1,...|@file>] [--kv-cache] [--device <n>]\n"
     "note:  Supports Vulkan diffusion_vk (PNG/MP4/safetensors), upstream DiT families\n"
@@ -448,10 +449,73 @@ int run(const std::vector<std::string>& args) {
       for (std::size_t i = 0; i < a_lat.size(); ++i) a_lat[i] += dt_a * out_av.audio[i] * a_mask[i];
     }
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+    const std::string out_ext = parse::ascii_lower(output.extension().string());
+    const bool is_video_ext =
+        (out_ext == ".mp4" || out_ext == ".mkv" || out_ext == ".mov" || out_ext == ".webm");
+
+    std::vector<float> audio_pcm;
+    int audio_samples = 0;
+    int audio_rate = 32000;
+    double avae_ms = 0.0;
     if (!audio_vae_path.empty() && run_audio) {
-      std::fprintf(stderr, "render: warning: --audio-vae decode is not yet implemented on Vulkan; saving audio latent\n");
+      const auto ta0 = std::chrono::steady_clock::now();
+      const auto adec = h3_audio_vae_vk::Decoder::load(ctx, audio_vae_path);
+      audio_pcm = adec.decode_pcm(ctx, ops, a_lat, audio_t);
+      audio_samples = audio_t * adec.config().step_samples;
+      audio_rate = adec.config().sample_rate;
+      avae_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
+      if (out_ext == ".wav") {
+        h3_audio_vae_vk::write_wav_i16(output, audio_pcm.data(), audio_samples, adec.config().streams, audio_rate);
+        std::printf(
+            "saved %s (family=h3+audio_vae, steps=%d, spark=%s, lora=%zu, audio=%s, audio_t=%d, samples=%d, rate=%d, load=%.1f ms, dit=%.2f ms, avae=%.2f ms, gpu=%s)\n",
+            output.string().c_str(), steps, spark.enabled ? "on" : "off", lora_stack.pair_count(), audio_mode_str,
+            audio_t, audio_samples, audio_rate, load_ms, run_ms, avae_ms, ctx.info().name.c_str());
+        return 0;
+      }
+    } else if (out_ext == ".wav") {
+      throw std::runtime_error("render: .wav output requires --audio-vae and active audio stream");
     }
-    if (!vae_path.empty() && parse::ascii_lower(output.extension().string()) == ".png") {
+
+    if (is_video_ext) {
+      if (vae_path.empty()) {
+        throw std::runtime_error("render: .mp4 muxing requires --vae (or use -o out.wav for audio-only)");
+      }
+      const auto dec = h3_vae_vk::ImageDecoder::load(ctx, vae_path);
+      const int fw = lw * dec.config().patch_size;
+      const int fh = lh * dec.config().patch_size;
+      const std::size_t hw = std::size_t(lh) * std::size_t(lw);
+      std::vector<std::uint8_t> all_rgb;
+      all_rgb.reserve(std::size_t(frames) * std::size_t(fw) * std::size_t(fh) * 3u);
+      std::vector<float> frame_lat(std::size_t(lat_c) * hw);
+      for (int f = 0; f < frames; ++f) {
+        for (int c = 0; c < lat_c; ++c) {
+          std::copy_n(lat.data() + (std::size_t(c) * frames + f) * hw, hw, frame_lat.data() + std::size_t(c) * hw);
+        }
+        const auto rgb = dec.decode_rgb24(ctx, ops, frame_lat, lh, lw);
+        all_rgb.insert(all_rgb.end(), rgb.begin(), rgb.end());
+      }
+      tela_outputs tout{};
+      tout.frames = all_rgb.data();
+      tout.frame_count = frames;
+      tout.width = fw;
+      tout.height = fh;
+      if (!audio_pcm.empty()) {
+        tout.audio = audio_pcm.data();
+        tout.audio_samples = audio_samples;
+        tout.audio_rate = audio_rate;
+      }
+      std::error_code ec;
+      if (!output.parent_path().empty()) fs::create_directories(output.parent_path(), ec);
+      engine::write_clip(tout, output, {}, fps > 0.0 ? fps : 24.0);
+      std::printf(
+          "saved %s (family=h3+vae%s, %dx%d, %d frame%s, steps=%d, spark=%s, lora=%zu, audio=%s, samples=%d, load=%.1f ms, dit=%.2f ms, avae=%.2f ms, gpu=%s)\n",
+          output.string().c_str(), audio_pcm.empty() ? "" : "+audio_vae", fw, fh, frames, frames == 1 ? "" : "s",
+          steps, spark.enabled ? "on" : "off", lora_stack.pair_count(), audio_mode_str, audio_samples, load_ms,
+          run_ms, avae_ms, ctx.info().name.c_str());
+      return 0;
+    }
+
+    if (!vae_path.empty() && out_ext == ".png") {
       const auto dec = h3_vae_vk::ImageDecoder::load(ctx, vae_path);
       const auto rgb = dec.decode_rgb24(ctx, ops, lat, lh, lw);
       engine::write_png(rgb.data(), lw * dec.config().patch_size, lh * dec.config().patch_size, output);
@@ -492,6 +556,17 @@ int run(const std::vector<std::string>& args) {
                         std::to_string(audio_spec.window.start_ms) + "-" + std::to_string(audio_spec.window.end_ms));
     }
     write_safetensors(output, tensors, meta);
+    if (!audio_pcm.empty()) {
+      fs::path wav_out = output;
+      wav_out.replace_extension(".wav");
+      h3_audio_vae_vk::write_wav_i16(wav_out, audio_pcm.data(), audio_samples, dit.config().audio_streams, audio_rate);
+      std::printf(
+          "saved %s + %s (family=h3+audio_vae, steps=%d, spark=%s, lora=%zu, audio=%s, audio_t=%d, samples=%d, load=%.1f ms, dit=%.2f ms, avae=%.2f ms, gpu=%s)\n",
+          output.string().c_str(), wav_out.string().c_str(), steps, spark.enabled ? "on" : "off",
+          lora_stack.pair_count(), audio_mode_str, audio_t, audio_samples, load_ms, run_ms, avae_ms,
+          ctx.info().name.c_str());
+      return 0;
+    }
     std::printf("saved %s (family=h3, steps=%d, spark=%s, lora=%zu, audio=%s, audio_t=%d, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
                 output.string().c_str(), steps, spark.enabled ? "on" : "off", lora_stack.pair_count(),
                 audio_mode_str, audio_t, load_ms, run_ms, ctx.info().name.c_str());

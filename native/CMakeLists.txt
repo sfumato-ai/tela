@@ -151,6 +151,9 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     sampler_f32
     conv2d_bf16
     conv3d_bf16
+    conv1d_f32
+    alias_free_snake_f32
+    audio_elt_f32
     pixel_shuffle_f32
     groupnorm_bf16
     patchify_bf16
@@ -296,6 +299,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/models/ideogram4/vae_vk.cpp
     src/models/h3/vk.cpp
     src/models/h3/vae_vk.cpp
+    src/models/h3/audio_vae_vk.cpp
     ${_vk_shader_headers}
   )
   target_include_directories(tela_vk_kernels PRIVATE "${_vk_gen_dir}")
