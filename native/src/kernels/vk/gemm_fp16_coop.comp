@@ -1,0 +1,54 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufA { float16_t a_vals[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { float16_t b_vals[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufBias { float16_t bias_vals[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufC { float16_t c_vals[]; };
+
+layout(push_constant) uniform Push {
+  uint m;
+  uint n;
+  uint k;
+  uint has_bias;
+} pc;
+
+shared float s_c[256];
+
+void main() {
+  uint tile_row = gl_WorkGroupID.y * 16u;
+  uint tile_col = gl_WorkGroupID.x * 16u;
+
+  if (gl_SubgroupID == 0u) {
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint kt = 0u; kt < pc.k; kt += 16u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mat_a;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mat_b;
+      coopMatLoad(mat_a, a_vals, tile_row * pc.k + kt, pc.k, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(mat_b, b_vals, tile_col * pc.k + kt, pc.k, gl_CooperativeMatrixLayoutColumnMajor);
+      acc = coopMatMulAdd(mat_a, mat_b, acc);
+    }
+
+    coopMatStore(acc, s_c, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  }
+
+  barrier();
+
+  uint tid = gl_LocalInvocationID.x;
+  for (uint idx = tid; idx < 256u; idx += 64u) {
+    uint r = idx >> 4u;
+    uint c = idx & 15u;
+    float v = s_c[idx];
+    if (pc.has_bias != 0u) {
+      v += float(bias_vals[tile_col + c]);
+    }
+    c_vals[(tile_row + r) * pc.n + (tile_col + c)] = float16_t(v);
+  }
+}

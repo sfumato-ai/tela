@@ -40,7 +40,10 @@ struct DeviceInfo {
   std::uint32_t max_shared_mem_bytes = 0;
   std::uint32_t max_workgroup_invocations = 0;
   std::uint32_t max_push_constant_bytes = 0;
+  std::uint32_t min_storage_buffer_align = 256;
   std::uint32_t compute_queue_family = 0;
+  float timestamp_period_ns = 0.0f;
+  std::uint32_t timestamp_valid_bits = 0;
   std::size_t device_local_bytes = 0;
   std::size_t host_visible_bytes = 0;
   std::size_t vram_free_bytes = 0;
@@ -51,10 +54,14 @@ struct DeviceInfo {
   bool has_storage_16bit = false;
   bool has_storage_8bit = false;
   bool has_coop_mat = false;
+  bool has_coop_mat_fp16 = false;
+  bool has_coop_mat_int8 = false;
   bool has_bda = false;
   bool has_timeline_semaphore = false;
   bool has_sync2 = false;
   bool has_memory_budget = false;
+  bool coop_mat_enabled = false;
+  bool fp16_enabled = false;
 };
 
 const char* result_name(VkResult result) noexcept;
@@ -214,6 +221,91 @@ class ComputePipeline {
   std::uint32_t next_set_ = 0;
   std::uint32_t binding_count_ = 0;
   std::uint32_t push_bytes_ = 0;
+};
+
+class Arena {
+ public:
+  Arena() noexcept = default;
+  Arena(Context& ctx, std::size_t bytes, MemoryUsage usage = MemoryUsage::device_local);
+  Arena(const Arena&) = delete;
+  Arena& operator=(const Arena&) = delete;
+  Arena(Arena&& other) noexcept = default;
+  Arena& operator=(Arena&& other) noexcept = default;
+
+  void resize(Context& ctx, std::size_t bytes, MemoryUsage usage = MemoryUsage::device_local);
+  void release() noexcept;
+  void rewind(std::size_t offset = 0);
+  BufferBinding alloc(std::size_t bytes);
+
+  struct Scope {
+    Arena* arena = nullptr;
+    std::size_t saved = 0;
+    Scope() noexcept = default;
+    Scope(Arena* a, std::size_t off) noexcept : arena(a), saved(off) {}
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+    Scope(Scope&& o) noexcept : arena(std::exchange(o.arena, nullptr)), saved(o.saved) {}
+    ~Scope() noexcept {
+      if (arena && saved <= arena->offset_) arena->offset_ = saved;
+    }
+  };
+
+  [[nodiscard]] Scope scope() noexcept { return {this, offset_}; }
+  const Buffer& buffer() const noexcept { return buffer_; }
+  Buffer& buffer_mut() noexcept { return buffer_; }
+  std::size_t capacity() const noexcept { return buffer_.size_bytes(); }
+  std::size_t used() const noexcept { return offset_; }
+  std::size_t align_bytes() const noexcept { return align_; }
+
+ private:
+  Buffer buffer_{};
+  std::size_t offset_ = 0;
+  std::size_t align_ = 256;
+};
+
+class Timer {
+ public:
+  Timer() noexcept = default;
+  explicit Timer(Context& ctx);
+  ~Timer() noexcept;
+  Timer(const Timer&) = delete;
+  Timer& operator=(const Timer&) = delete;
+  Timer(Timer&& other) noexcept;
+  Timer& operator=(Timer&& other) noexcept;
+
+  void reset() noexcept;
+  void begin(VkCommandBuffer cmd);
+  void end(VkCommandBuffer cmd);
+  double elapsed_ms() const;
+  bool valid() const noexcept { return pool_ != VK_NULL_HANDLE; }
+
+ private:
+  VkDevice device_ = VK_NULL_HANDLE;
+  VkQueryPool pool_ = VK_NULL_HANDLE;
+  float period_ns_ = 0.0f;
+  bool valid_bits_ = false;
+};
+
+class Batch {
+ public:
+  explicit Batch(Context& ctx, Timer* timer = nullptr);
+  ~Batch() noexcept;
+  Batch(const Batch&) = delete;
+  Batch& operator=(const Batch&) = delete;
+
+  VkCommandBuffer cmd() const noexcept { return ctx_.command_buffer(); }
+  void barrier();
+  void track(ComputePipeline* pipeline);
+  void submit();
+  bool active() const noexcept { return active_; }
+
+ private:
+  void finish_tracks() noexcept;
+
+  Context& ctx_;
+  Timer* timer_ = nullptr;
+  std::vector<ComputePipeline*> tracked_;
+  bool active_ = false;
 };
 
 }

@@ -1,9 +1,12 @@
 #pragma once
 
+#include "core/dtype.h"
+#ifndef TELA_BACKEND_VULKAN
 #include "kernels/linear/linear.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -49,9 +52,10 @@ struct Tensor {
   }
 };
 
-static_assert(std::is_trivially_copyable_v<Tensor<__nv_bfloat16>>);
-static_assert(!std::is_polymorphic_v<Tensor<__nv_bfloat16>>);
+static_assert(std::is_trivially_copyable_v<Tensor<BF16Elem>>);
+static_assert(!std::is_polymorphic_v<Tensor<BF16Elem>>);
 
+#ifndef TELA_BACKEND_VULKAN
 struct CodedTensor {
   void* codes = nullptr;
   float* scale = nullptr;
@@ -76,5 +80,6 @@ struct CodedTensor {
 };
 
 static_assert(std::is_trivially_copyable_v<CodedTensor>);
+#endif
 
 }

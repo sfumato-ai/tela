@@ -1,3 +1,4 @@
+#include "core/dtype.h"
 #include "core/os.h"
 #include "core/vk.h"
 #include "kernels/vk/ops.h"
@@ -17,7 +18,18 @@ using tela::vk::Context;
 using tela::vk::MemoryUsage;
 using tela::vk_ops::Kernels;
 using tela::vk_ops::pack_bf16;
+using tela::vk_ops::pack_fp16;
 using tela::vk_ops::unpack_bf16;
+using tela::vk_ops::unpack_fp16;
+
+float decode_e2m1_ref(std::uint8_t code) {
+  const std::uint32_t sign = (std::uint32_t(code) & 0x8u) << 28u;
+  const std::uint32_t mag = std::uint32_t(code) & 0x7u;
+  const std::uint32_t exp = mag >> 1u;
+  const std::uint32_t mant = mag & 1u;
+  const std::uint32_t bits = exp == 0u ? (mant ? 0x3F000000u : 0u) : (((exp + 126u) << 23u) | (mant << 22u));
+  return tela::host_dtype::bits_f32(sign | bits);
+}
 
 void check_cond(bool ok, const char* msg) {
   if (!ok) throw std::runtime_error(msg);
@@ -384,6 +396,252 @@ void test_determinism_and_errors(Context& ctx, Kernels& k, std::mt19937& rng) {
   check_cond(threw, "gemm_bf16 must reject odd n");
 }
 
+void test_gemm_int4(Context& ctx, Kernels& k, std::mt19937& rng, int m, int n, int cols_k, int group_size,
+                    bool with_bias, const char* label) {
+  const auto a = rand_bf16(rng, std::size_t(m) * std::size_t(cols_k), -1.0f, 1.0f);
+  const int groups_per_row = (cols_k + group_size - 1) / group_size;
+  std::uniform_int_distribution<int> qdist(-8, 7);
+  std::vector<std::int8_t> b_q(std::size_t(n) * std::size_t(cols_k));
+  for (auto& x : b_q) x = static_cast<std::int8_t>(qdist(rng));
+
+  const std::size_t b_words = (b_q.size() + 7u) / 8u;
+  std::vector<std::uint32_t> b_packed(b_words, 0u);
+  for (std::size_t i = 0; i < b_q.size(); ++i) {
+    b_packed[i >> 3u] |= (std::uint32_t(b_q[i]) & 0xFu) << ((i & 7u) * 4u);
+  }
+  const auto scales = rand_f32(rng, std::size_t(n) * std::size_t(groups_per_row), 0.01f, 0.08f);
+  const auto bias = with_bias ? rand_bf16(rng, std::size_t(n), -0.5f, 0.5f) : std::vector<std::uint16_t>{};
+
+  std::vector<double> ref(std::size_t(m) * std::size_t(n), 0.0);
+  for (int r = 0; r < m; ++r) {
+    for (int c = 0; c < n; ++c) {
+      double acc = with_bias ? double(unpack_bf16(bias[std::size_t(c)])) : 0.0;
+      for (int i = 0; i < cols_k; ++i) {
+        const int g = i / group_size;
+        const double w = double(b_q[std::size_t(c) * cols_k + i]) * double(scales[std::size_t(c) * groups_per_row + g]);
+        acc += double(unpack_bf16(a[std::size_t(r) * cols_k + i])) * w;
+      }
+      ref[std::size_t(r) * n + c] = acc;
+    }
+  }
+
+  Buffer da(ctx, a.size() * 2, MemoryUsage::device_local);
+  Buffer db(ctx, b_packed.size() * sizeof(std::uint32_t), MemoryUsage::device_local);
+  Buffer ds(ctx, scales.size() * sizeof(float), MemoryUsage::device_local);
+  Buffer dc(ctx, ref.size() * 2, MemoryUsage::device_local);
+  Buffer dbias;
+  da.upload(ctx, a.data(), a.size() * 2);
+  db.upload(ctx, b_packed.data(), b_packed.size() * sizeof(std::uint32_t));
+  ds.upload(ctx, scales.data(), scales.size() * sizeof(float));
+  if (with_bias) {
+    dbias = Buffer(ctx, bias.size() * 2, MemoryUsage::device_local);
+    dbias.upload(ctx, bias.data(), bias.size() * 2);
+  }
+  k.gemm_int4(ctx, da, db, ds, with_bias ? &dbias : nullptr, dc, m, n, cols_k, group_size);
+  std::vector<std::uint16_t> got(ref.size());
+  dc.download(ctx, got.data(), got.size() * 2);
+  check_close_bf16(label, got, ref, 0.08, 0.008);
+}
+
+void test_gemm_nvfp4(Context& ctx, Kernels& k, std::mt19937& rng, int m, int n, int cols_k, bool with_bias,
+                     const char* label) {
+  const auto a = rand_bf16(rng, std::size_t(m) * std::size_t(cols_k), -1.0f, 1.0f);
+  const int blocks_per_row = (cols_k + 15) / 16;
+  constexpr float k_global_scale = 0.025f;
+
+  std::uniform_int_distribution<int> e2m1_dist(0, 15);
+  std::uniform_int_distribution<int> ue4m3_dist(1, 96);
+  std::vector<std::uint8_t> codes(std::size_t(n) * std::size_t(cols_k));
+  std::vector<std::uint8_t> bscales(std::size_t(n) * std::size_t(blocks_per_row));
+  for (auto& x : codes) x = static_cast<std::uint8_t>(e2m1_dist(rng));
+  for (auto& x : bscales) x = static_cast<std::uint8_t>(ue4m3_dist(rng));
+
+  const std::size_t b_words = (codes.size() + 7u) / 8u;
+  std::vector<std::uint32_t> b_packed(b_words, 0u);
+  for (std::size_t i = 0; i < codes.size(); ++i) {
+    b_packed[i >> 3u] |= (std::uint32_t(codes[i]) & 0xFu) << ((i & 7u) * 4u);
+  }
+  const std::size_t bs_words = (bscales.size() + 3u) / 4u;
+  std::vector<std::uint32_t> bs_packed(bs_words, 0u);
+  for (std::size_t i = 0; i < bscales.size(); ++i) {
+    bs_packed[i >> 2u] |= std::uint32_t(bscales[i]) << ((i & 3u) * 8u);
+  }
+  const auto bias = with_bias ? rand_bf16(rng, std::size_t(n), -0.5f, 0.5f) : std::vector<std::uint16_t>{};
+
+  std::vector<double> ref(std::size_t(m) * std::size_t(n), 0.0);
+  for (int r = 0; r < m; ++r) {
+    for (int c = 0; c < n; ++c) {
+      double acc = 0.0;
+      for (int i = 0; i < cols_k; ++i) {
+        const float w_e2m1 = decode_e2m1_ref(codes[std::size_t(c) * cols_k + i]);
+        const float bs = tela::host_dtype::e4m3_to_float(bscales[std::size_t(c) * blocks_per_row + (i >> 4)]);
+        acc += double(unpack_bf16(a[std::size_t(r) * cols_k + i])) * double(w_e2m1) * double(bs);
+      }
+      acc *= double(k_global_scale);
+      if (with_bias) acc += double(unpack_bf16(bias[std::size_t(c)]));
+      ref[std::size_t(r) * n + c] = acc;
+    }
+  }
+
+  Buffer da(ctx, a.size() * 2, MemoryUsage::device_local);
+  Buffer db(ctx, b_packed.size() * sizeof(std::uint32_t), MemoryUsage::device_local);
+  Buffer dbs(ctx, bs_packed.size() * sizeof(std::uint32_t), MemoryUsage::device_local);
+  Buffer dc(ctx, ref.size() * 2, MemoryUsage::device_local);
+  Buffer dbias;
+  da.upload(ctx, a.data(), a.size() * 2);
+  db.upload(ctx, b_packed.data(), b_packed.size() * sizeof(std::uint32_t));
+  dbs.upload(ctx, bs_packed.data(), bs_packed.size() * sizeof(std::uint32_t));
+  if (with_bias) {
+    dbias = Buffer(ctx, bias.size() * 2, MemoryUsage::device_local);
+    dbias.upload(ctx, bias.data(), bias.size() * 2);
+  }
+  k.gemm_nvfp4(ctx, da, db, dbs, k_global_scale, with_bias ? &dbias : nullptr, dc, m, n, cols_k);
+  std::vector<std::uint16_t> got(ref.size());
+  dc.download(ctx, got.data(), got.size() * 2);
+  check_close_bf16(label, got, ref, 0.12, 0.008);
+}
+
+void test_gemm_fp16_and_coop(Context& ctx, Kernels& k, std::mt19937& rng) {
+  constexpr int k_m = 64, k_n = 64, k_k = 64;
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<std::uint16_t> a(k_m * k_k), b(k_n * k_k), bias(k_n);
+  for (auto& x : a) x = pack_fp16(dist(rng));
+  for (auto& x : b) x = pack_fp16(dist(rng));
+  for (auto& x : bias) x = pack_fp16(dist(rng) * 0.5f);
+
+  std::vector<double> ref(k_m * k_n, 0.0);
+  for (int r = 0; r < k_m; ++r) {
+    for (int c = 0; c < k_n; ++c) {
+      double acc = double(unpack_fp16(bias[std::size_t(c)]));
+      for (int i = 0; i < k_k; ++i) {
+        acc += double(unpack_fp16(a[std::size_t(r) * k_k + i])) * double(unpack_fp16(b[std::size_t(c) * k_k + i]));
+      }
+      ref[std::size_t(r) * k_n + c] = acc;
+    }
+  }
+
+  Buffer da(ctx, a.size() * 2, MemoryUsage::device_local);
+  Buffer db(ctx, b.size() * 2, MemoryUsage::device_local);
+  Buffer dbias(ctx, bias.size() * 2, MemoryUsage::device_local);
+  Buffer dc(ctx, ref.size() * 2, MemoryUsage::device_local);
+  da.upload(ctx, a.data(), a.size() * 2);
+  db.upload(ctx, b.data(), b.size() * 2);
+  dbias.upload(ctx, bias.data(), bias.size() * 2);
+
+  auto verify = [&](const char* name, bool allow_coop) {
+    k.gemm_fp16(ctx, da, db, &dbias, dc, k_m, k_n, k_k, allow_coop);
+    std::vector<std::uint16_t> got(ref.size());
+    dc.download(ctx, got.data(), got.size() * 2);
+    double max_abs = 0.0, num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      const double d = std::abs(double(unpack_fp16(got[i])) - ref[i]);
+      max_abs = std::max(max_abs, d);
+      num += d * d;
+      den += ref[i] * ref[i];
+    }
+    const double rel = std::sqrt(num / std::max(den, 1e-30));
+    if (max_abs > 0.02 || rel > 0.002) {
+      std::fprintf(stderr, "FAIL %s: max_abs=%.6g rel_l2=%.6g\n", name, max_abs, rel);
+      throw std::runtime_error(name);
+    }
+    std::printf("  PASS %-32s max_abs=%.5f rel_l2=%.5f\n", name, max_abs, rel);
+  };
+
+  verify("gemm_fp16 portable 64x64x64", false);
+  if (k.has_coop_mat_fp16()) {
+    verify("gemm_fp16 coop_mat 64x64x64", true);
+    constexpr int bm = 256, bn = 256, bk = 256;
+    std::vector<std::uint16_t> ba(bm * bk), bb(bn * bk);
+    for (auto& x : ba) x = pack_fp16(dist(rng));
+    for (auto& x : bb) x = pack_fp16(dist(rng));
+    Buffer dba(ctx, ba.size() * 2, MemoryUsage::device_local);
+    Buffer dbb(ctx, bb.size() * 2, MemoryUsage::device_local);
+    Buffer dbc(ctx, bm * bn * 2, MemoryUsage::device_local);
+    dba.upload(ctx, ba.data(), ba.size() * 2);
+    dbb.upload(ctx, bb.data(), bb.size() * 2);
+
+    k.gemm_fp16(ctx, dba, dbb, nullptr, dbc, bm, bn, bk, false);
+    k.gemm_fp16(ctx, dba, dbb, nullptr, dbc, bm, bn, bk, true);
+
+    tela::vk::Timer t_port(ctx), t_coop(ctx);
+    {
+      tela::vk::Batch batch(ctx, &t_port);
+      for (int i = 0; i < 4; ++i) {
+        k.record_gemm_fp16(batch, tela::vk_ops::whole(dba), tela::vk_ops::whole(dbb), nullptr,
+                           tela::vk_ops::whole(dbc), bm, bn, bk, false);
+        if (i < 3) batch.barrier();
+      }
+      batch.submit();
+    }
+    {
+      tela::vk::Batch batch(ctx, &t_coop);
+      for (int i = 0; i < 4; ++i) {
+        k.record_gemm_fp16(batch, tela::vk_ops::whole(dba), tela::vk_ops::whole(dbb), nullptr,
+                           tela::vk_ops::whole(dbc), bm, bn, bk, true);
+        if (i < 3) batch.barrier();
+      }
+      batch.submit();
+    }
+    const double ms_port = t_port.elapsed_ms();
+    const double ms_coop = t_coop.elapsed_ms();
+    std::printf("  BENCH fp16 4x(256x256x256): portable=%.3f ms | coop_mat=%.3f ms | speedup=%.2fx\n",
+                ms_port, ms_coop, ms_coop > 0.0 ? (ms_port / ms_coop) : 0.0);
+  }
+}
+
+void test_add_bf16(Context& ctx, Kernels& k, std::mt19937& rng) {
+  constexpr std::size_t k_count = 513;
+  const auto a = rand_bf16(rng, k_count, -2.0f, 2.0f);
+  const auto b = rand_bf16(rng, k_count, -2.0f, 2.0f);
+  std::vector<double> ref(k_count);
+  for (std::size_t i = 0; i < k_count; ++i) ref[i] = double(unpack_bf16(a[i])) + double(unpack_bf16(b[i]));
+
+  const std::size_t buf_bytes = ((k_count + 1u) / 2u) * sizeof(std::uint32_t);
+  std::vector<std::uint16_t> ap(buf_bytes / 2u, 0u), bp(buf_bytes / 2u, 0u);
+  std::copy(a.begin(), a.end(), ap.begin());
+  std::copy(b.begin(), b.end(), bp.begin());
+
+  Buffer da(ctx, buf_bytes, MemoryUsage::device_local);
+  Buffer db(ctx, buf_bytes, MemoryUsage::device_local);
+  da.upload(ctx, ap.data(), buf_bytes);
+  db.upload(ctx, bp.data(), buf_bytes);
+  k.add_bf16(ctx, da, db, k_count);
+  std::vector<std::uint16_t> got_p(buf_bytes / 2u, 0u);
+  da.download(ctx, got_p.data(), buf_bytes);
+  std::vector<std::uint16_t> got(got_p.begin(), got_p.begin() + std::ptrdiff_t(k_count));
+  check_close_bf16("add_bf16 odd 513", got, ref, 0.03, 0.005);
+}
+
+void test_batch_parity(Context& ctx, Kernels& k, std::mt19937& rng) {
+  constexpr int m = 16, n = 64, cols_k = 64;
+  const auto x = rand_bf16(rng, m * cols_k);
+  const auto w = rand_bf16(rng, n * cols_k);
+  Buffer dx(ctx, x.size() * 2, MemoryUsage::device_local);
+  Buffer dw(ctx, w.size() * 2, MemoryUsage::device_local);
+  Buffer tmp1(ctx, m * n * 2, MemoryUsage::device_local);
+  Buffer tmp2(ctx, m * n * 2, MemoryUsage::device_local);
+  dx.upload(ctx, x.data(), x.size() * 2);
+  dw.upload(ctx, w.data(), w.size() * 2);
+
+  k.gemm_bf16(ctx, dx, dw, nullptr, tmp1, m, n, cols_k);
+  k.gelu_tanh_bf16(ctx, tmp1, m * n);
+  std::vector<std::uint16_t> seq(m * n);
+  tmp1.download(ctx, seq.data(), seq.size() * 2);
+
+  {
+    tela::vk::Batch batch(ctx);
+    k.record_gemm_bf16(batch, tela::vk_ops::whole(dx), tela::vk_ops::whole(dw), nullptr, tela::vk_ops::whole(tmp2), m, n,
+                       cols_k);
+    batch.barrier();
+    k.record_gelu_tanh_bf16(batch, tela::vk_ops::whole(tmp2), m * n);
+    batch.submit();
+  }
+  std::vector<std::uint16_t> bat(m * n);
+  tmp2.download(ctx, bat.data(), bat.size() * 2);
+  check_cond(seq == bat, "batched dispatch must be bit-exact with sequential");
+  std::printf("  PASS %-32s bit-exact\n", "batch vs sequential parity");
+}
+
 }
 
 int main() {
@@ -401,22 +659,30 @@ int main() {
   Kernels kernels(ctx);
   std::mt19937 rng(0x7E1A2026u);
 
-  std::printf("vk_ops on %s (%s)\n", ctx.info().name.c_str(), ctx.info().driver_name.c_str());
+  std::printf("vk_ops on %s (%s) coop_mat_fp16=%s\n", ctx.info().name.c_str(), ctx.info().driver_name.c_str(),
+              kernels.has_coop_mat_fp16() ? "on" : "off");
   test_gemm_bf16(ctx, kernels, rng, 32, 64, 64, false, "gemm_bf16 32x64x64");
   test_gemm_bf16(ctx, kernels, rng, 19, 38, 53, true, "gemm_bf16 19x38x53+bias");
   test_gemm_int8(ctx, kernels, rng, 25, 64, 49, false, "gemm_int8 25x64x49");
   test_gemm_int8(ctx, kernels, rng, 13, 34, 71, true, "gemm_int8 13x34x71+bias");
+  test_gemm_int4(ctx, kernels, rng, 21, 64, 64, 32, false, "gemm_int4 g=32 21x64x64");
+  test_gemm_int4(ctx, kernels, rng, 13, 34, 72, 16, true, "gemm_int4 g=16 13x34x72+bias");
+  test_gemm_nvfp4(ctx, kernels, rng, 19, 64, 64, false, "gemm_nvfp4 19x64x64");
+  test_gemm_nvfp4(ctx, kernels, rng, 11, 34, 48, true, "gemm_nvfp4 11x34x48+bias");
+  test_gemm_fp16_and_coop(ctx, kernels, rng);
   test_rmsnorm(ctx, kernels, rng, 7, 128, false, false, false, "rmsnorm_bf16 plain");
   test_rmsnorm(ctx, kernels, rng, 9, 514, true, false, false, "rmsnorm_bf16 weighted 514");
   test_rmsnorm(ctx, kernels, rng, 5, 300, true, true, true, "rmsnorm_bf16 w+adaln+res 300");
   test_swiglu(ctx, kernels, rng, 11, 258);
   test_gelu_tanh(ctx, kernels, rng, 513, "gelu_tanh_bf16 odd 513");
+  test_add_bf16(ctx, kernels, rng);
   test_rope(ctx, kernels, rng);
   test_attn(ctx, kernels, rng, 17, 23, 4, 2, 64, false, "attn_bf16 gqa 17x23 d=64");
   test_attn(ctx, kernels, rng, 19, 19, 4, 4, 128, true, "attn_bf16 causal 19x19 d=128");
   test_attn(ctx, kernels, rng, 5, 13, 2, 1, 256, true, "attn_bf16 gqa causal d=256");
+  test_batch_parity(ctx, kernels, rng);
   test_determinism_and_errors(ctx, kernels, rng);
 
-  std::printf("vk_ops OK (all 14 oracle suites passed)\n");
+  std::printf("vk_ops OK (all oracle suites passed)\n");
   return 0;
 }

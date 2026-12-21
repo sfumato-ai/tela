@@ -178,6 +178,18 @@ DeviceInfo query_device_info(VkPhysicalDevice phys, int index, std::uint32_t com
   info.max_shared_mem_bytes = p.limits.maxComputeSharedMemorySize;
   info.max_workgroup_invocations = p.limits.maxComputeWorkGroupInvocations;
   info.max_push_constant_bytes = p.limits.maxPushConstantsSize;
+  info.min_storage_buffer_align =
+      std::max<std::uint32_t>(256u, static_cast<std::uint32_t>(p.limits.minStorageBufferOffsetAlignment));
+  info.timestamp_period_ns = p.limits.timestampPeriod;
+  {
+    std::uint32_t qcount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(phys, &qcount, nullptr);
+    if (compute_family < qcount) {
+      std::vector<VkQueueFamilyProperties> qprops(qcount);
+      vkGetPhysicalDeviceQueueFamilyProperties(phys, &qcount, qprops.data());
+      info.timestamp_valid_bits = qprops[compute_family].timestampValidBits;
+    }
+  }
 
   VkPhysicalDeviceVulkan12Features feat12{};
   feat12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -230,6 +242,30 @@ DeviceInfo query_device_info(VkPhysicalDevice phys, int index, std::uint32_t com
     }
   }
   return info;
+}
+
+void probe_coop_mat_caps(VkInstance instance, VkPhysicalDevice phys, DeviceInfo& info) noexcept {
+  if (!info.has_coop_mat || !instance || !phys) return;
+  auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+      vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+  if (!fn) return;
+  std::uint32_t count = 0;
+  if (fn(phys, &count, nullptr) != VK_SUCCESS || count == 0) return;
+  std::vector<VkCooperativeMatrixPropertiesKHR> props(count);
+  for (auto& pr : props) pr.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+  if (fn(phys, &count, props.data()) != VK_SUCCESS) return;
+  for (const auto& pr : props) {
+    if (pr.scope != VK_SCOPE_SUBGROUP_KHR || pr.MSize != 16 || pr.NSize != 16 || pr.KSize != 16) continue;
+    if (pr.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && pr.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+        pr.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && pr.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+      info.has_coop_mat_fp16 = true;
+    }
+    if (pr.AType == VK_COMPONENT_TYPE_SINT8_KHR && pr.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+        pr.CType == VK_COMPONENT_TYPE_SINT32_KHR && pr.ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+        pr.saturatingAccumulation == VK_FALSE) {
+      info.has_coop_mat_int8 = true;
+    }
+  }
 }
 
 void cmd_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src_stage, VkAccessFlags src_access,
@@ -303,7 +339,9 @@ std::vector<DeviceInfo> enumerate_devices() {
       for (VkPhysicalDevice p : phys) {
         const std::uint32_t family = pick_compute_queue_family(p);
         if (family == UINT32_MAX) continue;
-        out.push_back(query_device_info(p, out_idx++, family));
+        DeviceInfo info = query_device_info(p, out_idx++, family);
+        probe_coop_mat_caps(inst, p, info);
+        out.push_back(std::move(info));
       }
     }
   }
@@ -343,6 +381,7 @@ Context::Context(int device_index, bool enable_validation) {
     }
 
     info_ = query_device_info(physical_, device_index, family);
+    probe_coop_mat_caps(instance_, physical_, info_);
 
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qci{};
@@ -354,14 +393,40 @@ Context::Context(int device_index, bool enable_validation) {
     std::vector<const char*> dev_exts;
     if (info_.has_memory_budget) dev_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
+    const bool enable_fp16 = info_.has_fp16 && info_.has_storage_16bit && info_.api_version >= VK_API_VERSION_1_2;
+    const bool enable_cm = info_.has_coop_mat && (info_.has_coop_mat_fp16 || info_.has_coop_mat_int8) && enable_fp16;
+    if (enable_cm) dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+
+    VkPhysicalDevice16BitStorageFeatures feat16{};
+    feat16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    feat16.storageBuffer16BitAccess = enable_fp16 ? VK_TRUE : VK_FALSE;
+
+    VkPhysicalDeviceVulkan12Features feat12{};
+    feat12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    feat12.pNext = &feat16;
+    feat12.shaderFloat16 = enable_fp16 ? VK_TRUE : VK_FALSE;
+    feat12.shaderInt8 = (info_.has_int8 && info_.has_storage_8bit) ? VK_TRUE : VK_FALSE;
+    feat12.storageBuffer8BitAccess = info_.has_storage_8bit ? VK_TRUE : VK_FALSE;
+    feat12.vulkanMemoryModel = enable_cm ? VK_TRUE : VK_FALSE;
+    feat12.vulkanMemoryModelDeviceScope = enable_cm ? VK_TRUE : VK_FALSE;
+
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR feat_cm{};
+    feat_cm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+    feat_cm.pNext = &feat12;
+    feat_cm.cooperativeMatrix = enable_cm ? VK_TRUE : VK_FALSE;
+
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = static_cast<std::uint32_t>(dev_exts.size());
     dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
+    if (enable_cm) dci.pNext = &feat_cm;
+    else if (enable_fp16) dci.pNext = &feat12;
 
     TELA_VK_CHECK(vkCreateDevice(physical_, &dci, nullptr, &device_));
+    info_.fp16_enabled = enable_fp16;
+    info_.coop_mat_enabled = enable_cm;
     vkGetDeviceQueue(device_, family, 0, &queue_);
 
     VkCommandPoolCreateInfo pci{};
@@ -894,6 +959,154 @@ void ComputePipeline::dispatch(Context& ctx, std::span<const BufferBinding> bind
                     VK_ACCESS_SHADER_WRITE_BIT);
   });
   reset_descriptors();
+}
+
+Arena::Arena(Context& ctx, std::size_t bytes, MemoryUsage usage) { resize(ctx, bytes, usage); }
+
+void Arena::resize(Context& ctx, std::size_t bytes, MemoryUsage usage) {
+  offset_ = 0;
+  align_ = ctx.valid() ? static_cast<std::size_t>(ctx.info().min_storage_buffer_align) : 256u;
+  if (bytes == 0) {
+    buffer_.reset();
+    return;
+  }
+  if (buffer_.valid() && buffer_.size_bytes() == bytes && buffer_.usage() == usage) return;
+  buffer_ = Buffer(ctx, bytes, usage);
+}
+
+void Arena::release() noexcept {
+  buffer_.reset();
+  offset_ = 0;
+}
+
+void Arena::rewind(std::size_t offset) {
+  if (offset > offset_) throw std::logic_error("vulkan: Arena::rewind past current offset");
+  offset_ = offset;
+}
+
+BufferBinding Arena::alloc(std::size_t bytes) {
+  if (!buffer_.valid()) throw std::logic_error("vulkan: Arena::alloc on empty arena");
+  if (bytes == 0) return {&buffer_, 0, 0};
+  const std::size_t mask = align_ - 1u;
+  const std::size_t at = (offset_ + mask) & ~mask;
+  if (bytes > buffer_.size_bytes() || at > buffer_.size_bytes() - bytes) {
+    throw std::runtime_error(std::format("vulkan: Arena overflow (need {} bytes at {}, capacity {})", bytes, at,
+                                         buffer_.size_bytes()));
+  }
+  offset_ = at + bytes;
+  return {&buffer_, at, bytes};
+}
+
+Timer::Timer(Context& ctx)
+    : device_(ctx.device()),
+      period_ns_(ctx.info().timestamp_period_ns),
+      valid_bits_(ctx.info().timestamp_valid_bits > 0 && ctx.info().timestamp_period_ns > 0.0f) {
+  if (!ctx.valid() || !valid_bits_) {
+    device_ = VK_NULL_HANDLE;
+    return;
+  }
+  VkQueryPoolCreateInfo qci{};
+  qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+  qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+  qci.queryCount = 2;
+  TELA_VK_CHECK(vkCreateQueryPool(device_, &qci, nullptr, &pool_));
+}
+
+Timer::~Timer() noexcept { reset(); }
+
+Timer::Timer(Timer&& other) noexcept
+    : device_(std::exchange(other.device_, VK_NULL_HANDLE)),
+      pool_(std::exchange(other.pool_, VK_NULL_HANDLE)),
+      period_ns_(std::exchange(other.period_ns_, 0.0f)),
+      valid_bits_(std::exchange(other.valid_bits_, false)) {}
+
+Timer& Timer::operator=(Timer&& other) noexcept {
+  if (this != &other) {
+    reset();
+    device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+    pool_ = std::exchange(other.pool_, VK_NULL_HANDLE);
+    period_ns_ = std::exchange(other.period_ns_, 0.0f);
+    valid_bits_ = std::exchange(other.valid_bits_, false);
+  }
+  return *this;
+}
+
+void Timer::reset() noexcept {
+  if (device_ != VK_NULL_HANDLE && pool_ != VK_NULL_HANDLE) vkDestroyQueryPool(device_, pool_, nullptr);
+  device_ = VK_NULL_HANDLE;
+  pool_ = VK_NULL_HANDLE;
+  period_ns_ = 0.0f;
+  valid_bits_ = false;
+}
+
+void Timer::begin(VkCommandBuffer cmd) {
+  if (pool_ == VK_NULL_HANDLE) return;
+  vkCmdResetQueryPool(cmd, pool_, 0, 2);
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool_, 0);
+}
+
+void Timer::end(VkCommandBuffer cmd) {
+  if (pool_ == VK_NULL_HANDLE) return;
+  vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool_, 1);
+}
+
+double Timer::elapsed_ms() const {
+  if (pool_ == VK_NULL_HANDLE) return 0.0;
+  std::uint64_t stamps[2] = {0, 0};
+  TELA_VK_CHECK(vkGetQueryPoolResults(device_, pool_, 0, 2, sizeof(stamps), stamps, sizeof(std::uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+  if (stamps[1] < stamps[0]) return 0.0;
+  return double(stamps[1] - stamps[0]) * double(period_ns_) * 1e-6;
+}
+
+Batch::Batch(Context& ctx, Timer* timer) : ctx_(ctx), timer_(timer) {
+  ctx_.begin_commands();
+  if (timer_ && timer_->valid()) timer_->begin(ctx_.command_buffer());
+  active_ = true;
+}
+
+Batch::~Batch() noexcept {
+  if (active_) {
+    try {
+      submit();
+    } catch (...) {
+      finish_tracks();
+    }
+  }
+}
+
+void Batch::barrier() {
+  if (!active_) throw std::logic_error("vulkan: Batch::barrier after submit");
+  ctx_.compute_barrier();
+}
+
+void Batch::track(ComputePipeline* pipeline) {
+  if (!pipeline) return;
+  for (ComputePipeline* p : tracked_)
+    if (p == pipeline) return;
+  tracked_.push_back(pipeline);
+}
+
+void Batch::finish_tracks() noexcept {
+  for (ComputePipeline* p : tracked_) p->reset_descriptors();
+  tracked_.clear();
+}
+
+void Batch::submit() {
+  if (!active_) return;
+  if (timer_ && timer_->valid()) timer_->end(ctx_.command_buffer());
+  cmd_barrier(ctx_.command_buffer(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+              VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+              VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                  VK_ACCESS_SHADER_WRITE_BIT);
+  active_ = false;
+  try {
+    ctx_.submit_and_wait();
+  } catch (...) {
+    finish_tracks();
+    throw;
+  }
+  finish_tracks();
 }
 
 }

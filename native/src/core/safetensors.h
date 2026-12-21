@@ -1,10 +1,13 @@
 #pragma once
 
+#include "core/dtype.h"
 #include "core/os.h"
 
+#ifndef TELA_BACKEND_VULKAN
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -89,8 +92,8 @@ inline const TensorView& expect_float(const Safetensors& file, std::string_view 
 }
 
 void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count);
-void read_into(const Safetensors& file, std::string_view name, __half* dst, std::size_t count);
-void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* dst, std::size_t count);
+void read_into(const Safetensors& file, std::string_view name, F16Elem* dst, std::size_t count);
+void read_into(const Safetensors& file, std::string_view name, BF16Elem* dst, std::size_t count);
 double read_scalar_f64(const Safetensors& file, std::string_view name);
 
 template <class T>
@@ -106,10 +109,10 @@ std::vector<T> read_as(const Safetensors& file, std::string_view name) {
 template <class T>
 void queue_or_convert(const Safetensors& file, std::string_view name, std::span<const std::int64_t> shape, T* dst,
                       std::vector<HostCopy>& batch) {
-  static_assert(std::is_same_v<T, float> || std::is_same_v<T, __half> || std::is_same_v<T, __nv_bfloat16>,
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, F16Elem> || std::is_same_v<T, BF16Elem>,
                 "queue_or_convert: unsupported float type");
   constexpr Dtype target =
-      std::is_same_v<T, float> ? Dtype::f32 : (std::is_same_v<T, __half> ? Dtype::f16 : Dtype::bf16);
+      std::is_same_v<T, float> ? Dtype::f32 : (std::is_same_v<T, F16Elem> ? Dtype::f16 : Dtype::bf16);
   const TensorView& v = expect_float(file, name, shape);
   if (v.dtype == target) {
     batch.push_back({dst, file.slice(v)});
@@ -145,7 +148,9 @@ class SafetensorsStreamWriter {
   SafetensorsStreamWriter& operator=(const SafetensorsStreamWriter&) = delete;
 
   void write_host(const void* data, std::size_t bytes);
+#ifndef TELA_BACKEND_VULKAN
   void write_dev(const void* dev_ptr, std::size_t bytes, cudaStream_t stream);
+#endif
   void finish();
 
  private:

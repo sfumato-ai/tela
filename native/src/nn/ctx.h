@@ -1,10 +1,13 @@
 #pragma once
 
 #include "core/bump.h"
+#include "core/dtype.h"
 #include "nn/tensor.h"
 
+#ifndef TELA_BACKEND_VULKAN
 #include <cuda_bf16.h>
 #include <cuda_runtime_api.h>
+#endif
 
 #include <cstddef>
 #include <utility>
@@ -18,22 +21,24 @@ namespace detail {
 }
 
 struct Tap {
-  using Fn = void (*)(void* ctx, int slot, const __nv_bfloat16* x, int rows, int row_begin,
-                      cudaStream_t stream);
+  using Fn = void (*)(void* ctx, int slot, const BF16Elem* x, int rows, int row_begin,
+                      GpuStream stream);
   Fn fn = nullptr;
   void* ctx = nullptr;
   int slot_base = 0;
 
   constexpr bool active() const noexcept { return fn != nullptr; }
-  void emit(int slot_offset, Tensor<const __nv_bfloat16> x, int row_begin,
-            cudaStream_t stream) const {
+  void emit(int slot_offset, Tensor<const BF16Elem> x, int row_begin,
+            GpuStream stream) const {
     if (fn) fn(ctx, slot_base + slot_offset, x.data, x.rows, row_begin, stream);
   }
 };
 
+#ifndef TELA_BACKEND_VULKAN
 using PostChunkFn = void (*)(void* ctx, int row_begin, Tensor<__nv_bfloat16> out_chunk,
                              const Gate* gate, Tensor<const __nv_bfloat16> in_chunk,
                              linear::Input in_kind, cudaStream_t stream);
+#endif
 
 struct Workspace {
   void* data = nullptr;
@@ -43,12 +48,12 @@ struct Workspace {
 struct Ctx {
   Bump scratch{};
   std::size_t peak_bytes = 0;
-  cudaStream_t stream = nullptr;
+  GpuStream stream = nullptr;
   Tap tap{};
   bool record_perf = false;
 
   Ctx() = default;
-  Ctx(Bump b, std::size_t peak, cudaStream_t s, Tap t, bool perf) noexcept
+  Ctx(Bump b, std::size_t peak, GpuStream s, Tap t, bool perf) noexcept
       : scratch(b), peak_bytes(peak), stream(s), tap(t), record_perf(perf) {}
   Ctx(const Ctx&) = delete;
   Ctx& operator=(const Ctx&) = delete;
@@ -56,7 +61,7 @@ struct Ctx {
   Ctx& operator=(Ctx&&) noexcept = default;
 
   static Ctx measure(Tap tap = {}) noexcept { return {Bump::measure(), 0, nullptr, tap, false}; }
-  static Ctx over(void* mem, std::size_t bytes, cudaStream_t s, Tap t = {}, bool perf = false) {
+  static Ctx over(void* mem, std::size_t bytes, GpuStream s, Tap t = {}, bool perf = false) {
     return {Bump::over(mem, bytes), 0, s, t, perf};
   }
 

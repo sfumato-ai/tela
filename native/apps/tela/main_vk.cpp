@@ -101,6 +101,8 @@ int run_doctor(const std::vector<std::string>& args) {
             {"storage_16bit", d.has_storage_16bit},
             {"storage_8bit", d.has_storage_8bit},
             {"cooperative_matrix", d.has_coop_mat},
+            {"coop_mat_fp16_16x16x16", d.has_coop_mat_fp16},
+            {"coop_mat_int8_16x16x16", d.has_coop_mat_int8},
             {"buffer_device_address", d.has_bda},
             {"timeline_semaphore", d.has_timeline_semaphore},
             {"synchronization2", d.has_sync2},
@@ -156,17 +158,18 @@ int run_doctor(const std::vector<std::string>& args) {
                        fmt_gib(dev->vram_total_bytes), tela::vk::format_api_version(dev->api_version),
                        dev->driver_name, dev->driver_info);
     out += std::format(
-        "        caps        subgroup={} | smem={} KiB | fp16={} int8={} coop_mat={} bda={} sync2={} budget={}\n",
+        "        caps        subgroup={} | smem={} KiB | fp16={} int8={} coop_mat={} (fp16={} int8={}) bda={} sync2={} budget={}\n",
         dev->subgroup_size, dev->max_shared_mem_bytes >> 10, dev->has_fp16 ? "on" : "off",
-        dev->has_int8 ? "on" : "off", dev->has_coop_mat ? "on" : "off", dev->has_bda ? "on" : "off",
-        dev->has_sync2 ? "on" : "off", dev->has_memory_budget ? "on" : "off");
+        dev->has_int8 ? "on" : "off", dev->has_coop_mat ? "on" : "off", dev->has_coop_mat_fp16 ? "on" : "off",
+        dev->has_coop_mat_int8 ? "on" : "off", dev->has_bda ? "on" : "off", dev->has_sync2 ? "on" : "off",
+        dev->has_memory_budget ? "on" : "off");
   } else {
     out += std::format("  .:=#  gpu         not detected (Vulkan loader={}, requested device={})\n",
                        tela::os::has_vulkan_driver() ? "ok" : "missing", device);
   }
   out += std::format("        host        {} / {} free RAM | os={}\n", fmt_gib(host.avail_bytes),
                      fmt_gib(host.total_bytes), tela::os::k_is_windows ? "windows" : "linux");
-  out += "        kernels     gemm_bf16 gemm_int8 rmsnorm_bf16 swiglu_bf16 gelu_tanh_bf16 rope_bf16 attn_bf16\n";
+  out += "        kernels     gemm_bf16 gemm_int8 gemm_int4 gemm_nvfp4 gemm_fp16(coop) rmsnorm_bf16 swiglu_bf16 gelu_tanh_bf16 add_bf16 rope_bf16 attn_bf16\n";
   out += "        status      Vulkan compute backend active; full model render/serve pipelines require CUDA\n";
   std::fwrite(out.data(), 1, out.size(), stdout);
   return has_device ? 0 : 1;

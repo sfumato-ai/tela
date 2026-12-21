@@ -4,11 +4,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace tela::vk_ops {
 
 std::uint16_t pack_bf16(float value) noexcept;
 float unpack_bf16(std::uint16_t bits) noexcept;
+std::uint16_t pack_fp16(float value) noexcept;
+float unpack_fp16(std::uint16_t bits) noexcept;
+
+inline vk::BufferBinding whole(const vk::Buffer& buf) noexcept { return {&buf, 0, buf.size_bytes()}; }
 
 struct RopeParams {
   float theta = 10000.0f;
@@ -41,11 +46,57 @@ class Kernels {
   Kernels(Kernels&&) noexcept = default;
   Kernels& operator=(Kernels&&) noexcept = default;
 
+  bool has_coop_mat_fp16() const noexcept { return has_coop_mat_fp16_; }
+
+  void record_gemm_bf16(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b,
+                        const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k);
+
+  void record_gemm_int8(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b_i8, vk::BufferBinding scale,
+                        const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k);
+
+  void record_gemm_int4(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b_i4, vk::BufferBinding scale,
+                        const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k, int group_size);
+
+  void record_gemm_nvfp4(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b_fp4,
+                         vk::BufferBinding block_scale, float global_scale, const vk::BufferBinding* bias,
+                         vk::BufferBinding c, int m, int n, int k);
+
+  void record_gemm_fp16(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b,
+                        const vk::BufferBinding* bias, vk::BufferBinding c, int m, int n, int k,
+                        bool allow_coop_mat = true);
+
+  void record_rmsnorm_bf16(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* weight,
+                           const vk::BufferBinding* shift, const vk::BufferBinding* scale,
+                           const vk::BufferBinding* residual, const vk::BufferBinding* gate, vk::BufferBinding out,
+                           int rows, int cols, float eps = 1e-6f);
+
+  void record_swiglu_bf16(vk::Batch& batch, vk::BufferBinding gate_up, vk::BufferBinding out, int rows, int cols);
+
+  void record_gelu_tanh_bf16(vk::Batch& batch, vk::BufferBinding x, std::size_t count);
+
+  void record_add_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding src, std::size_t count);
+
+  void record_rope_neox_bf16(vk::Batch& batch, vk::BufferBinding q, const vk::BufferBinding* k, int tokens,
+                             int q_heads, int kv_heads, const RopeParams& params, int q_row_stride = 0,
+                             int k_row_stride = 0);
+
+  void record_attn_bf16(vk::Batch& batch, vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
+                        vk::BufferBinding out, const AttnParams& params);
+
   void gemm_bf16(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer& b, const vk::Buffer* bias,
                  vk::Buffer& c, int m, int n, int k);
 
   void gemm_int8(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer& b_i8, const vk::Buffer& scale,
                  const vk::Buffer* bias, vk::Buffer& c, int m, int n, int k);
+
+  void gemm_int4(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer& b_i4, const vk::Buffer& scale,
+                 const vk::Buffer* bias, vk::Buffer& c, int m, int n, int k, int group_size);
+
+  void gemm_nvfp4(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer& b_fp4, const vk::Buffer& block_scale,
+                  float global_scale, const vk::Buffer* bias, vk::Buffer& c, int m, int n, int k);
+
+  void gemm_fp16(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer& b, const vk::Buffer* bias,
+                 vk::Buffer& c, int m, int n, int k, bool allow_coop_mat = true);
 
   void rmsnorm_bf16(vk::Context& ctx, const vk::Buffer& x, const vk::Buffer* weight, const vk::Buffer* shift,
                     const vk::Buffer* scale, const vk::Buffer* residual, const vk::Buffer* gate, vk::Buffer& out,
@@ -55,6 +106,8 @@ class Kernels {
 
   void gelu_tanh_bf16(vk::Context& ctx, vk::Buffer& x, std::size_t count);
 
+  void add_bf16(vk::Context& ctx, vk::Buffer& dst, const vk::Buffer& src, std::size_t count);
+
   void rope_neox_bf16(vk::Context& ctx, vk::Buffer& q, vk::Buffer* k, int tokens, int q_heads, int kv_heads,
                       const RopeParams& params, int q_row_stride = 0, int k_row_stride = 0);
 
@@ -62,14 +115,22 @@ class Kernels {
                  const AttnParams& params);
 
  private:
+  vk::BufferBinding dummy_binding() const noexcept { return whole(dummy_); }
+
   vk::ComputePipeline gemm_bf16_;
   vk::ComputePipeline gemm_int8_;
+  vk::ComputePipeline gemm_int4_;
+  vk::ComputePipeline gemm_nvfp4_;
+  vk::ComputePipeline gemm_fp16_;
+  vk::ComputePipeline gemm_fp16_coop_;
   vk::ComputePipeline rmsnorm_bf16_;
   vk::ComputePipeline swiglu_bf16_;
   vk::ComputePipeline gelu_tanh_bf16_;
+  vk::ComputePipeline add_bf16_;
   vk::ComputePipeline rope_bf16_;
   vk::ComputePipeline attn_bf16_;
   vk::Buffer dummy_;
+  bool has_coop_mat_fp16_ = false;
 };
 
 }

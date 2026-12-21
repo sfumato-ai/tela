@@ -1,6 +1,8 @@
 #include "core/safetensors.h"
 
+#ifndef TELA_BACKEND_VULKAN
 #include "core/cast.cuh"
+#endif
 #include "core/check.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -59,10 +61,32 @@ void check_bytes(std::string_view name, const TensorView& v, std::size_t count, 
                              std::to_string(count * elem_bytes));
 }
 
+#ifdef TELA_BACKEND_VULKAN
+inline float elem_to_f32(float v) noexcept { return v; }
+inline float elem_to_f32(BF16 v) noexcept { return host_dtype::bf16_to_float(v); }
+inline float elem_to_f32(FP16 v) noexcept { return host_dtype::fp16_to_float(v); }
+template <class T>
+inline T f32_to_elem(float v) noexcept {
+  if constexpr (std::is_same_v<T, float>) return v;
+  else if constexpr (std::is_same_v<T, BF16>) return host_dtype::float_to_bf16(v);
+  else return host_dtype::float_to_fp16(v);
+}
+inline float elem_decode_e4m3(std::uint8_t c) noexcept { return host_dtype::e4m3_to_float(c); }
+#else
+inline float elem_to_f32(float v) noexcept { return to_f32(v); }
+inline float elem_to_f32(BF16Elem v) noexcept { return to_f32(v); }
+inline float elem_to_f32(F16Elem v) noexcept { return to_f32(v); }
+template <class T>
+inline T f32_to_elem(float v) noexcept {
+  return from_f32<T>(v);
+}
+inline float elem_decode_e4m3(std::uint8_t c) noexcept { return decode_e4m3(c); }
+#endif
+
 template <class T>
 constexpr Dtype float_dtype() {
   if constexpr (std::is_same_v<T, float>) return Dtype::f32;
-  else if constexpr (std::is_same_v<T, __half>) return Dtype::f16;
+  else if constexpr (std::is_same_v<T, F16Elem>) return Dtype::f16;
   else return Dtype::bf16;
 }
 
@@ -77,7 +101,7 @@ template <class Src, class T>
 void convert_float(std::string_view name, const TensorView& v, T* dst, std::size_t count) {
   check_bytes(name, v, count, sizeof(Src));
   for (std::size_t i = 0; i < count; ++i)
-    dst[i] = from_f32<T>(to_f32(load_unaligned<Src>(v.data + i * sizeof(Src))));
+    dst[i] = f32_to_elem<T>(elem_to_f32(load_unaligned<Src>(v.data + i * sizeof(Src))));
 }
 
 template <class T>
@@ -89,13 +113,13 @@ void read_float_into(const Safetensors& file, std::string_view name, T* dst, std
   } else if (v.dtype == Dtype::f32) {
     convert_float<float>(name, v, dst, count);
   } else if (v.dtype == Dtype::f16) {
-    convert_float<__half>(name, v, dst, count);
+    convert_float<F16Elem>(name, v, dst, count);
   } else if (v.dtype == Dtype::bf16) {
-    convert_float<__nv_bfloat16>(name, v, dst, count);
+    convert_float<BF16Elem>(name, v, dst, count);
   } else if (v.dtype == Dtype::f8_e4m3) {
     check_bytes(name, v, count, 1);
     for (std::size_t i = 0; i < count; ++i)
-      dst[i] = from_f32<T>(decode_e4m3(static_cast<std::uint8_t>(v.data[i])));
+      dst[i] = f32_to_elem<T>(elem_decode_e4m3(static_cast<std::uint8_t>(v.data[i])));
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype " + dtype_name(v.dtype) + " for " +
                              dtype_name(float_dtype<T>()) + " read");
@@ -500,6 +524,7 @@ void SafetensorsStreamWriter::write_host(const void* data, std::size_t bytes) {
   bytes_written_ += bytes;
 }
 
+#ifndef TELA_BACKEND_VULKAN
 void SafetensorsStreamWriter::write_dev(const void* dev_ptr, std::size_t bytes, cudaStream_t stream) {
   if (bytes == 0) return;
   if (dev_stage_.size() < bytes) dev_stage_.resize(bytes);
@@ -507,6 +532,7 @@ void SafetensorsStreamWriter::write_dev(const void* dev_ptr, std::size_t bytes, 
   gpu::sync_download(stream);
   write_host(dev_stage_.data(), bytes);
 }
+#endif
 
 void SafetensorsStreamWriter::finish() {
   if (finished_) return;
@@ -529,11 +555,11 @@ void read_into(const Safetensors& file, std::string_view name, float* dst, std::
   read_float_into(file, name, dst, count);
 }
 
-void read_into(const Safetensors& file, std::string_view name, __half* dst, std::size_t count) {
+void read_into(const Safetensors& file, std::string_view name, F16Elem* dst, std::size_t count) {
   read_float_into(file, name, dst, count);
 }
 
-void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* dst, std::size_t count) {
+void read_into(const Safetensors& file, std::string_view name, BF16Elem* dst, std::size_t count) {
   read_float_into(file, name, dst, count);
 }
 
@@ -545,8 +571,8 @@ double read_scalar_f64(const Safetensors& file, std::string_view name) {
                              format_shape(v.shape) + ", expected scalar [] or [1]");
   switch (v.dtype) {
     case Dtype::f32: check_bytes(name, v, 1, 4); return double(load_unaligned<float>(v.data));
-    case Dtype::f16: check_bytes(name, v, 1, 2); return double(to_f32(load_unaligned<__half>(v.data)));
-    case Dtype::bf16: check_bytes(name, v, 1, 2); return double(to_f32(load_unaligned<__nv_bfloat16>(v.data)));
+    case Dtype::f16: check_bytes(name, v, 1, 2); return double(elem_to_f32(load_unaligned<F16Elem>(v.data)));
+    case Dtype::bf16: check_bytes(name, v, 1, 2); return double(elem_to_f32(load_unaligned<BF16Elem>(v.data)));
     case Dtype::f64: check_bytes(name, v, 1, 8); return load_unaligned<double>(v.data);
     case Dtype::i32: check_bytes(name, v, 1, 4); return double(load_unaligned<std::int32_t>(v.data));
     case Dtype::i64: check_bytes(name, v, 1, 8); return double(load_unaligned<std::int64_t>(v.data));

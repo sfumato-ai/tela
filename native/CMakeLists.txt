@@ -130,9 +130,13 @@ if(_tela_backend_resolved STREQUAL "vulkan")
   set(_vk_shader_names
     gemm_bf16
     gemm_int8
+    gemm_int4
+    gemm_nvfp4
+    gemm_fp16
     rmsnorm_bf16
     swiglu_bf16
     gelu_tanh_bf16
+    add_bf16
     rope_bf16
     attn_bf16
   )
@@ -162,6 +166,45 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     list(APPEND _vk_shader_headers "${_hdr}")
   endforeach()
 
+  set(_vk_coop_enabled OFF)
+  set(_vk_coop_comp "${PROJECT_SOURCE_DIR}/src/kernels/vk/gemm_fp16_coop.comp")
+  set(_vk_coop_spv "${_vk_gen_dir}/gemm_fp16_coop.spv")
+  set(_vk_coop_hdr "${_vk_gen_dir}/vk_gemm_fp16_coop_spv.h")
+  if(EXISTS "${_vk_coop_comp}")
+    if(TELA_GLSLC)
+      execute_process(
+        COMMAND ${TELA_GLSLC} --target-env=vulkan1.3 -O -o "${_vk_coop_spv}" "${_vk_coop_comp}"
+        RESULT_VARIABLE _coop_rc ERROR_QUIET OUTPUT_QUIET)
+    else()
+      execute_process(
+        COMMAND ${TELA_GLSLANG} -V --target-env vulkan1.3 -o "${_vk_coop_spv}" "${_vk_coop_comp}"
+        RESULT_VARIABLE _coop_rc ERROR_QUIET OUTPUT_QUIET)
+    endif()
+    if(_coop_rc EQUAL 0)
+      set(_vk_coop_enabled ON)
+      if(TELA_GLSLC)
+        set(_coop_cmd ${TELA_GLSLC} --target-env=vulkan1.3 -O -o "${_vk_coop_spv}" "${_vk_coop_comp}")
+      else()
+        set(_coop_cmd ${TELA_GLSLANG} -V --target-env vulkan1.3 -o "${_vk_coop_spv}" "${_vk_coop_comp}")
+      endif()
+      set(_coop_val "")
+      if(TELA_SPIRV_VAL)
+        set(_coop_val COMMAND ${TELA_SPIRV_VAL} --target-env vulkan1.3 "${_vk_coop_spv}")
+      endif()
+      add_custom_command(
+        OUTPUT "${_vk_coop_hdr}"
+        COMMAND ${_coop_cmd}
+        ${_coop_val}
+        COMMAND ${CMAKE_COMMAND} -DIN=${_vk_coop_spv} -DOUT=${_vk_coop_hdr} -DNAME=gemm_fp16_coop -P "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+        DEPENDS "${_vk_coop_comp}" "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+        COMMENT "Compiling Vulkan cooperative matrix shader gemm_fp16_coop.comp -> SPIR-V"
+        VERBATIM
+      )
+      list(APPEND _vk_shader_headers "${_vk_coop_hdr}")
+    endif()
+  endif()
+  message(STATUS "tela vulkan cooperative matrix shader: ${_vk_coop_enabled}")
+
   add_library(tela_vk_core STATIC
     src/core/fetch.cpp
     src/core/log.cpp
@@ -170,6 +213,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/core/os/proc.cpp
     src/core/os/term.cpp
     src/core/parse.cpp
+    src/core/safetensors.cpp
     src/core/vk.cpp
   )
   target_include_directories(tela_vk_core PUBLIC src include)
@@ -185,10 +229,14 @@ if(_tela_backend_resolved STREQUAL "vulkan")
 
   add_library(tela_vk_kernels STATIC
     src/kernels/vk/ops.cpp
+    src/nn/vk.cpp
     ${_vk_shader_headers}
   )
   target_include_directories(tela_vk_kernels PRIVATE "${_vk_gen_dir}")
   target_link_libraries(tela_vk_kernels PUBLIC tela_vk_core)
+  if(_vk_coop_enabled)
+    target_compile_definitions(tela_vk_kernels PRIVATE TELA_VK_HAVE_COOP_MAT=1)
+  endif()
   tela_apply_vk_warnings(tela_vk_kernels)
 
   add_executable(tela-cli apps/tela/main_vk.cpp)
@@ -216,6 +264,15 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     endif()
     add_test(NAME vk_ops COMMAND test_vk_ops)
     set_tests_properties(vk_ops PROPERTIES LABELS "vk;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
+
+    add_executable(test_vk_nn tests/vk/vk_nn.cpp)
+    target_link_libraries(test_vk_nn PRIVATE tela_vk_kernels tela_vk_core)
+    tela_apply_vk_warnings(test_vk_nn)
+    if(NOT MSVC)
+      target_compile_options(test_vk_nn PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+    add_test(NAME vk_nn COMMAND test_vk_nn)
+    set_tests_properties(vk_nn PROPERTIES LABELS "vk;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
   endif()
   return()
 endif()
