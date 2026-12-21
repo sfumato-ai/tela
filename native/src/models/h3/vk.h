@@ -20,6 +20,8 @@ struct Config {
   int ffn = 0;
   int layers = 0;
   int video_in = 0;
+  int audio_in = 32;
+  int audio_streams = 2;
   int text_dim = 0;
   int curve_rows = 0;
   int curve_dim = 0;
@@ -44,6 +46,11 @@ struct Block {
   bool is_w4a4 = false;
 };
 
+struct AvOutput {
+  std::vector<float> video;
+  std::vector<float> audio;
+};
+
 class Dit {
  public:
   Dit() noexcept = default;
@@ -65,15 +72,22 @@ class Dit {
                                     float sigma = 1.0f, int pdd_step = 0,
                                     const vk_ops::SparkParams* spark = nullptr) const;
 
+  AvOutput forward_av(vk::Context& ctx, vk_ops::Kernels& ops, const std::vector<float>& video_lat_cthw,
+                      const std::vector<float>& audio_lat_cst, const std::vector<float>& text_cond, int frames,
+                      int h_lat, int w_lat, int audio_t, float sigma = 1.0f, int pdd_step = 0,
+                      const vk_ops::SparkParams* spark = nullptr) const;
+
  private:
   Config cfg_{};
   std::vector<float> curve_table_;
   std::vector<float> inv_freq_;
   vk_nn::Linear video_patch_proj_{};
+  vk_nn::Linear audio_patch_proj_{};
   vk_nn::Linear condition_proj_{};
   vk::Buffer final_norm_{};
   vk_nn::Linear final_adaln_proj_{};
   vk_nn::Linear final_video_out_{};
+  vk_nn::Linear final_audio_out_{};
   std::vector<Block> blocks_;
 };
 

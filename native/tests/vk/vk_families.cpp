@@ -583,6 +583,8 @@ void test_h3_w4a4_e2e(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::m
   push_f(dm + "rope.inv_freq", {8}, 0.1f);
   push_b(dm + "video_patch_proj.weight", {d, vin});
   push_f(dm + "video_patch_proj.bias", {d});
+  push_b(dm + "audio_patch_proj.weight", {d, 32});
+  push_f(dm + "audio_patch_proj.bias", {d});
   push_b(dm + "condition_proj.weight", {d, tdim});
   push_b(dm + "condition_proj.bias", {d});
   push_b(dm + "final_layer.norm.weight", {d}, 0.5f);
@@ -590,6 +592,8 @@ void test_h3_w4a4_e2e(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::m
   push_b(dm + "final_layer.adaln_proj.linear.bias", {2 * d});
   push_b(dm + "final_layer.video_out.weight", {2 * vin, d});
   push_f(dm + "final_layer.video_out.bias", {2 * vin});
+  push_b(dm + "final_layer.audio_out.weight", {2 * 32, d});
+  push_f(dm + "final_layer.audio_out.bias", {2 * 32});
   push_b(dm + "blocks.0.norm1.weight", {d}, 0.5f);
   push_b(dm + "blocks.0.norm2.weight", {d}, 0.5f);
   push_b(dm + "blocks.0.attn.q_norm.weight", {hd}, 0.5f);
@@ -609,13 +613,24 @@ void test_h3_w4a4_e2e(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::m
   std::error_code ec;
   std::filesystem::remove(tmp, ec);
 
-  check_cond(dit.config().format == tela::vk_nn::WeightFormat::w4a4 && dit.config().pdd_steps == 2,
+  check_cond(dit.config().format == tela::vk_nn::WeightFormat::w4a4 && dit.config().pdd_steps == 2 &&
+                 dit.config().has_audio,
              "h3_vk config probe mismatch");
   const auto lat = rand_f32(rng, std::size_t(4) * 1 * 4 * 4, 0.3f);
   const auto txt = rand_f32(rng, std::size_t(2) * tdim, 0.3f);
   const auto o1 = dit.forward_latent(ctx, ops, lat, txt, 1, 4, 4, 1.0f, 0);
   const auto o2 = dit.forward_latent(ctx, ops, lat, txt, 1, 4, 4, 1.0f, 0);
   check_finite_and_det("h3_vk w4a4 e2e deterministic", o1, o2, lat.size());
+
+  const auto alat = rand_f32(rng, std::size_t(32) * 2 * 3, 0.3f);
+  const auto av1 = dit.forward_av(ctx, ops, lat, alat, txt, 1, 4, 4, 3, 1.0f, 0);
+  const auto av2 = dit.forward_av(ctx, ops, lat, alat, txt, 1, 4, 4, 3, 1.0f, 0);
+  check_finite_and_det("h3_vk av video deterministic", av1.video, av2.video, lat.size());
+  check_finite_and_det("h3_vk av audio deterministic", av1.audio, av2.audio, alat.size());
+  double av_vdiff = 0.0;
+  for (std::size_t i = 0; i < o1.size(); ++i) av_vdiff = std::max(av_vdiff, std::abs(double(av1.video[i] - o1[i])));
+  check_cond(av_vdiff > 1e-4, "h3_vk av audio tokens did not couple into joint attention");
+  std::printf("  PASS %-34s max_delta=%.5f\n", "h3_vk av joint coupling", av_vdiff);
 
   std::vector<BF16> ldn = rand_bf16(rng, std::size_t(4) * inner, 0.25f);
   std::vector<BF16> lup = rand_bf16(rng, std::size_t(d) * 4, 0.25f);

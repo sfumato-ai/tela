@@ -51,19 +51,20 @@ void sample_curve(const std::vector<float>& table, int rows, int dim, float t, s
   }
 }
 
-std::vector<float> build_h3_rope_cs(int l_text, int frames, int ph, int pw, int head_dim,
+std::vector<float> build_h3_rope_cs(int l_text, int frames, int ph, int pw, int audio_streams, int audio_t, int head_dim,
                                     const std::vector<float>& inv_freq) {
   const int nf = static_cast<int>(inv_freq.size());
   const int rot_pairs = std::min(head_dim / 2, nf * 3);
   const int l_img = frames * ph * pw;
-  const int l_total = l_text + l_img;
+  const int l_audio = audio_streams * audio_t;
+  const int l_total = l_text + l_img + l_audio;
   std::vector<float> cs(std::size_t(l_total) * rot_pairs * 2u, 0.0f);
 
   for (int tok = 0; tok < l_total; ++tok) {
     float pos[3] = {0.0f, 0.0f, 0.0f};
     if (tok < l_text) {
       pos[0] = pos[1] = pos[2] = float(tok);
-    } else {
+    } else if (tok < l_text + l_img) {
       const int idx = tok - l_text;
       const int px = idx % pw;
       const int tmp = idx / pw;
@@ -72,6 +73,13 @@ std::vector<float> build_h3_rope_cs(int l_text, int frames, int ph, int pw, int 
       pos[0] = float(l_text + t);
       pos[1] = float(l_text + py);
       pos[2] = float(l_text + px);
+    } else {
+      const int idx = tok - l_text - l_img;
+      const int step = idx % std::max(1, audio_t);
+      const int pair = idx / std::max(1, audio_t);
+      pos[0] = float(l_text + step);
+      pos[1] = float(l_text + pair);
+      pos[2] = float(l_text + step);
     }
     float* dst = cs.data() + std::size_t(tok) * rot_pairs * 2u;
     for (int p = 0; p < rot_pairs; ++p) {
@@ -106,6 +114,9 @@ Config Config::probe(const Safetensors& st) {
   c.rope_freqs = static_cast<int>(rf.shape[0]);
   c.pdd_steps = std::max(1, static_cast<int>(vo.shape[0]) / std::max(1, c.video_in));
   c.has_audio = st.has(dm_key("final_layer.audio_out.weight"));
+  if (st.has(dm_key("audio_patch_proj.weight"))) {
+    c.audio_in = static_cast<int>(st.at(dm_key("audio_patch_proj.weight")).shape[1]);
+  }
   if (st.has(dm_key("condition_proj.weight"))) {
     c.text_dim = static_cast<int>(st.at(dm_key("condition_proj.weight")).shape[1]);
   }
@@ -163,6 +174,10 @@ Dit Dit::load(vk::Context& ctx, const Safetensors& st, int max_blocks, const vk_
   m.inv_freq_ = read_as<float>(st, dm_key("rope.inv_freq"));
   m.video_patch_proj_ =
       vk_nn::Linear::load_bf16(ctx, st, dm_key("video_patch_proj.weight"), dm_key("video_patch_proj.bias"), lora);
+  if (m.cfg_.has_audio && st.has(dm_key("audio_patch_proj.weight"))) {
+    m.audio_patch_proj_ =
+        vk_nn::Linear::load_bf16(ctx, st, dm_key("audio_patch_proj.weight"), dm_key("audio_patch_proj.bias"), lora);
+  }
   if (st.has(dm_key("condition_proj.weight"))) {
     m.condition_proj_ =
         vk_nn::Linear::load_bf16(ctx, st, dm_key("condition_proj.weight"), dm_key("condition_proj.bias"), lora);
@@ -172,6 +187,10 @@ Dit Dit::load(vk::Context& ctx, const Safetensors& st, int max_blocks, const vk_
                                                  dm_key("final_layer.adaln_proj.linear.bias"), lora);
   m.final_video_out_ = vk_nn::Linear::load_bf16(ctx, st, dm_key("final_layer.video_out.weight"),
                                                 dm_key("final_layer.video_out.bias"), lora);
+  if (m.cfg_.has_audio) {
+    m.final_audio_out_ = vk_nn::Linear::load_bf16(ctx, st, dm_key("final_layer.audio_out.weight"),
+                                                  dm_key("final_layer.audio_out.bias"), lora);
+  }
 
   const int n_blocks = (max_blocks > 0) ? std::min(max_blocks, m.cfg_.layers) : m.cfg_.layers;
   m.blocks_.reserve(std::size_t(n_blocks));
@@ -218,17 +237,34 @@ Dit Dit::load(vk::Context& ctx, const Safetensors& st, int max_blocks, const vk_
 std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, const std::vector<float>& video_lat_cthw,
                                        const std::vector<float>& text_cond, int frames, int h_lat, int w_lat,
                                        float sigma, int pdd_step, const vk_ops::SparkParams* spark) const {
+  return forward_av(ctx, ops, video_lat_cthw, {}, text_cond, frames, h_lat, w_lat, 0, sigma, pdd_step, spark).video;
+}
+
+AvOutput Dit::forward_av(vk::Context& ctx, vk_ops::Kernels& ops, const std::vector<float>& video_lat_cthw,
+                         const std::vector<float>& audio_lat_cst, const std::vector<float>& text_cond, int frames,
+                         int h_lat, int w_lat, int audio_t, float sigma, int pdd_step,
+                         const vk_ops::SparkParams* spark) const {
   if (frames <= 0 || h_lat <= 0 || w_lat <= 0 || (h_lat % 2) != 0 || (w_lat % 2) != 0) {
     throw std::invalid_argument("h3_vk: invalid latent dims (h_lat, w_lat must be even)");
+  }
+  if (audio_t < 0) throw std::invalid_argument("h3_vk: audio_t must be non-negative");
+  const bool with_audio = audio_t > 0;
+  if (with_audio && (!cfg_.has_audio || !audio_patch_proj_.valid() || !final_audio_out_.valid())) {
+    throw std::invalid_argument("h3_vk: checkpoint has no audio stream weights");
   }
   const int lat_c = cfg_.video_in / 4;
   if (video_lat_cthw.size() != std::size_t(lat_c) * frames * h_lat * w_lat) {
     throw std::invalid_argument("h3_vk: video latent size mismatch");
   }
+  const std::size_t audio_elems = with_audio ? std::size_t(cfg_.audio_in) * cfg_.audio_streams * audio_t : 0u;
+  if (with_audio && audio_lat_cst.size() != audio_elems) {
+    throw std::invalid_argument("h3_vk: audio latent size mismatch");
+  }
   const int ph = h_lat / 2, pw = w_lat / 2;
   const int l_img = frames * ph * pw;
+  const int l_audio = with_audio ? cfg_.audio_streams * audio_t : 0;
   const int l_text = (cfg_.text_dim > 0 && !text_cond.empty()) ? (int(text_cond.size()) / cfg_.text_dim) : 0;
-  const int l_total = l_text + l_img;
+  const int l_total = l_text + l_img + l_audio;
   const int d = cfg_.hidden;
   const int inner = cfg_.inner;
   const int ffn = cfg_.ffn;
@@ -237,16 +273,33 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
   sample_curve(curve_table_, cfg_.curve_rows, cfg_.curve_dim, 1.0f - std::clamp(sigma, 0.0f, 1.0f), curve_v);
   const vk::Buffer d_curve = vk_nn::upload_bf16_vec(ctx, curve_v);
   const vk::Buffer d_lat = vk_nn::upload_f32_vec(ctx, video_lat_cthw);
-  const vk::Buffer d_rope = vk_nn::upload_f32_vec(ctx, build_h3_rope_cs(l_text, frames, ph, pw, cfg_.head_dim, inv_freq_));
+  const vk::Buffer d_rope = vk_nn::upload_f32_vec(
+      ctx, build_h3_rope_cs(l_text, frames, ph, pw, with_audio ? cfg_.audio_streams : 0, audio_t, cfg_.head_dim,
+                            inv_freq_));
   vk::Buffer d_txt;
   if (l_text > 0) d_txt = vk_nn::upload_bf16_vec(ctx, text_cond);
+  vk::Buffer d_aud_rows;
+  if (with_audio) {
+    std::vector<float> a_rows(std::size_t(l_audio) * cfg_.audio_in);
+    for (int pair = 0; pair < cfg_.audio_streams; ++pair) {
+      for (int step = 0; step < audio_t; ++step) {
+        const std::size_t row = std::size_t(pair) * audio_t + step;
+        for (int c = 0; c < cfg_.audio_in; ++c) {
+          a_rows[row * cfg_.audio_in + c] = audio_lat_cst[(std::size_t(c) * cfg_.audio_streams + pair) * audio_t + step];
+        }
+      }
+    }
+    d_aud_rows = vk_nn::upload_bf16_vec(ctx, a_rows);
+  }
 
   const std::size_t al = ctx.info().min_storage_buffer_align;
   std::size_t w4_ws = 0;
   std::size_t lora_ws = std::max({video_patch_proj_.lora_scratch_bytes(l_img, al),
+                                  audio_patch_proj_.lora_scratch_bytes(std::max(1, l_audio), al),
                                   condition_proj_.lora_scratch_bytes(std::max(1, l_text), al),
                                   final_adaln_proj_.lora_scratch_bytes(1, al),
-                                  final_video_out_.lora_scratch_bytes(l_img, al)});
+                                  final_video_out_.lora_scratch_bytes(l_img, al),
+                                  final_audio_out_.lora_scratch_bytes(std::max(1, l_audio), al)});
   for (const auto& blk : blocks_) {
     lora_ws = std::max(lora_ws, blk.adaln_proj.lora_scratch_bytes(1, al));
     if (blk.is_w4a4) {
@@ -264,14 +317,18 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
   const std::size_t h_b = round_up(std::size_t(l_total) * d * 2u, al);
   const std::size_t i_b = round_up(std::size_t(l_total) * inner * 2u, al);
   const std::size_t f_b = round_up(std::size_t(l_total) * ffn * 2u, al);
-  const std::size_t scratch_b = h_b * 4u + i_b * 7u + f_b * 3u + w4_ws + lora_ws +
+  const std::size_t a_out_b =
+      with_audio ? round_up(std::size_t(l_audio) * std::size_t(final_audio_out_.out_features) * 2u, al) : 0u;
+  const std::size_t scratch_b = h_b * 4u + i_b * 7u + f_b * 3u + w4_ws + lora_ws + a_out_b +
                                 round_up(std::size_t(18) * d * 2u, al) +
                                 round_up(std::size_t(l_img) * cfg_.video_in * 2u * std::size_t(std::max(1, cfg_.pdd_steps)), al) +
-                                al * 28u;
+                                al * 32u;
   vk::Arena arena(ctx, scratch_b, vk::MemoryUsage::device_local);
 
   const vk::BufferBinding h = arena.alloc(std::size_t(l_total) * d * 2u);
   const vk::BufferBinding h_img{h.buffer, h.offset + std::size_t(l_text) * d * 2u, std::size_t(l_img) * d * 2u};
+  const vk::BufferBinding h_aud{h.buffer, h.offset + std::size_t(l_text + l_img) * d * 2u,
+                                std::size_t(l_audio) * d * 2u};
   {
     vk::Batch b(ctx);
     auto sc = arena.scope();
@@ -283,6 +340,9 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     ops.record_patchify(b, vk_ops::whole(d_lat), patch_tok, frames, lat_c, h_lat, w_lat, 2);
     b.barrier();
     video_patch_proj_.record(b, ops, patch_tok, h_img, l_img, &arena);
+    if (with_audio) {
+      audio_patch_proj_.record(b, ops, vk_ops::whole(d_aud_rows), h_aud, l_audio, &arena);
+    }
     b.submit();
   }
 
@@ -378,6 +438,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     }
   }
 
+  std::vector<float> out_audio;
   vk::Buffer d_out(ctx, video_lat_cthw.size() * sizeof(float), vk::MemoryUsage::device_local);
   {
     auto sc = arena.scope();
@@ -418,11 +479,39 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     vk::Batch ub(ctx);
     ops.record_unpatchify(ub, vk_ops::whole(d_sel), vk_ops::whole(d_out), frames, lat_c, h_lat, w_lat, 2);
     ub.submit();
+
+    if (with_audio) {
+      auto asc = arena.scope();
+      const vk::BufferBinding u_aud = arena.alloc(std::size_t(l_audio) * d * 2u);
+      const int a_out_cols = final_audio_out_.out_features;
+      const vk::BufferBinding all_a = arena.alloc(std::size_t(l_audio) * a_out_cols * 2u);
+      vk::Batch ab(ctx);
+      ops.record_rmsnorm_bf16(ab, h_aud, &fnw, &fsh, &fsc, nullptr, nullptr, u_aud, l_audio, d, cfg_.rms_eps);
+      ab.barrier();
+      final_audio_out_.record(ab, ops, u_aud, all_a, l_audio, &arena);
+      ab.submit();
+
+      std::vector<BF16> ah(std::size_t(l_audio) * a_out_cols);
+      all_a.buffer->download(ctx, ah.data(), ah.size() * 2u, all_a.offset);
+      const int a_heads = std::max(1, a_out_cols / std::max(1, cfg_.audio_in));
+      const int a_head = std::clamp(pdd_step, 0, a_heads - 1);
+      out_audio.assign(audio_elems, 0.0f);
+      for (int pair = 0; pair < cfg_.audio_streams; ++pair) {
+        for (int step = 0; step < audio_t; ++step) {
+          const std::size_t row = std::size_t(pair) * audio_t + step;
+          const BF16* src = ah.data() + row * a_out_cols + std::size_t(a_head) * cfg_.audio_in;
+          for (int c = 0; c < cfg_.audio_in; ++c) {
+            out_audio[(std::size_t(c) * cfg_.audio_streams + pair) * audio_t + step] =
+                host_dtype::bf16_to_float(src[c]);
+          }
+        }
+      }
+    }
   }
 
   std::vector<float> out(video_lat_cthw.size());
   d_out.download(ctx, out.data(), out.size() * sizeof(float));
-  return out;
+  return {std::move(out), std::move(out_audio)};
 }
 
 }

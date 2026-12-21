@@ -48,10 +48,59 @@ constexpr std::string_view k_render_usage =
     "                   [--spark[=on|off]] [--spark-warmup <f>] [--spark-min-rows <n>] [--spark-topk <f>]\n"
     "                   [--spark-tau <f>] [--spark-reblock-reuse[=on|off]]\n"
     "                   [--lora <file>[:<strength>[:fold|branch]] | --lora off|none]...\n"
-    "                   [--vae <vae.safetensors>] [--text-encoder <qwen3vl.safetensors>]\n"
+    "                   [--audio generate|none|forced|forced:START-END|<path>[:START-END]]\n"
+    "                   [--vae <vae.safetensors>] [--audio-vae <audio_vae.safetensors>]\n"
+    "                   [--text-encoder <qwen3vl.safetensors>]\n"
     "                   [--tokens <id0,id1,...|@file>] [--kv-cache] [--device <n>]\n"
     "note:  Supports Vulkan diffusion_vk (PNG/MP4/safetensors), upstream DiT families\n"
     "       (h3, ideogram4, seedvr2, relayvsr -> latent safetensors), and qwen3vl_vk (text encoder).\n";
+
+enum class AudioMode : std::uint8_t { auto_default, generate, none, forced };
+
+struct AudioSpec {
+  AudioMode mode = AudioMode::auto_default;
+  fs::path path;
+  bool has_window = false;
+  parse::TimeWindowMs window{};
+};
+
+AudioSpec parse_audio_arg(std::string_view raw) {
+  const std::string_view trimmed = parse::trim(raw);
+  if (trimmed.empty()) throw std::runtime_error("render: --audio value is empty");
+  const std::string low = parse::ascii_lower(trimmed);
+  if (low == "generate") return {AudioMode::generate, {}, false, {}};
+  if (low == "none") return {AudioMode::none, {}, false, {}};
+  if (low == "forced") return {AudioMode::forced, {}, false, {}};
+
+  const std::size_t first_colon = trimmed.find(':');
+  if (first_colon != std::string_view::npos) {
+    const std::string head = parse::ascii_lower(trimmed.substr(0, first_colon));
+    if (head == "generate" || head == "none" || head == "forced") {
+      if (head != "forced") {
+        throw std::runtime_error("render: --audio window is only valid with forced audio (forced:START-END or <path>:START-END)");
+      }
+      const auto win = parse::time_window_ms("audio", raw, trimmed.substr(first_colon + 1));
+      return {AudioMode::forced, {}, true, win};
+    }
+  }
+
+  const std::size_t base_start = parse::path_modifier_start(trimmed);
+  const std::size_t last_colon = trimmed.rfind(':');
+  if (last_colon != std::string_view::npos && last_colon >= base_start) {
+    const std::string_view path_part = trimmed.substr(0, last_colon);
+    const std::string_view tail = trimmed.substr(last_colon + 1);
+    parse::TimeWindowMs win{};
+    if (parse::try_time_window_ms(tail, win)) {
+      if (path_part.empty()) throw std::runtime_error("render: --audio missing path or 'forced' before window");
+      return {AudioMode::forced, parse::path_from_utf8(path_part), true, win};
+    }
+    if (parse::looks_like_time_window(tail)) {
+      if (path_part.empty()) throw std::runtime_error("render: --audio missing path or 'forced' before window");
+      (void)parse::time_window_ms("audio", raw, tail);
+    }
+  }
+  return {AudioMode::forced, parse::path_from_utf8(trimmed), false, {}};
+}
 
 std::vector<std::int32_t> parse_tokens(std::string_view spec) {
   std::string body;
@@ -132,7 +181,7 @@ void save_diffusion_output(const diffusion_vk::RenderOutput& out, const fs::path
 
 namespace render {
 int run(const std::vector<std::string>& args) {
-  fs::path checkpoint, output, vae_path, te_path;
+  fs::path checkpoint, output, vae_path, audio_vae_path, te_path;
   std::string tokens_spec;
   std::string quant = "bf16";
   int group_size = 32;
@@ -149,6 +198,7 @@ int run(const std::vector<std::string>& args) {
   vk_ops::SparkParams spark{};
   bool spark_reblock_reuse = true;
   std::vector<vk_lora::FileSpec> lora_specs;
+  AudioSpec audio_spec{};
 
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string_view arg = args[i];
@@ -170,6 +220,7 @@ int run(const std::vector<std::string>& args) {
     };
     if (flag == "--checkpoint") checkpoint = parse::path_from_utf8(need_val());
     else if (flag == "--vae") vae_path = parse::path_from_utf8(need_val());
+    else if (flag == "--audio-vae") audio_vae_path = parse::path_from_utf8(need_val());
     else if (flag == "--text-encoder") te_path = parse::path_from_utf8(need_val());
     else if (flag == "--output") output = parse::path_from_utf8(need_val());
     else if (flag == "--tokens") tokens_spec = need_val();
@@ -243,6 +294,8 @@ int run(const std::vector<std::string>& args) {
       } else {
         lora_specs.push_back(vk_lora::parse_spec(v));
       }
+    } else if (flag == "--audio") {
+      audio_spec = parse_audio_arg(need_val());
     } else if (flag == "--prompt") {
       (void)need_val();
     } else {
@@ -343,28 +396,106 @@ int run(const std::vector<std::string>& args) {
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const int lat_c = dit.config().video_in / 4;
     const int lh = std::max(2, height / 16), lw = std::max(2, width / 16);
+
+    const bool has_audio_stream = dit.config().has_audio;
+    AudioMode eff_audio = audio_spec.mode;
+    if (eff_audio == AudioMode::auto_default) {
+      eff_audio = (has_audio_stream && frames > 1) ? AudioMode::generate : AudioMode::none;
+    } else if (eff_audio != AudioMode::none && !has_audio_stream) {
+      throw std::runtime_error("render: --audio requires an audio-capable checkpoint (e.g., h3 ref2va/fl2va)");
+    }
+    const bool run_audio = (eff_audio != AudioMode::none);
+    const int audio_t = run_audio ? std::max(1, static_cast<int>(std::nearbyint(double(frames) / 24.0 * 40.0))) : 0;
+    const char* audio_mode_str = eff_audio == AudioMode::generate ? "generate"
+                                 : eff_audio == AudioMode::forced ? "forced"
+                                                                  : "none";
+    if (!audio_spec.path.empty()) {
+      (void)engine::read_pcm(audio_spec.path);
+    }
+
     const auto txt_cond = run_text_encoder();
     const auto sigmas = make_sigmas(steps, shift);
+    const auto a_sigmas = make_sigmas(steps, 3.0f);
     std::vector<float> lat = make_noise(std::size_t(lat_c) * frames * lh * lw, seed);
+    std::vector<float> a_lat = run_audio
+                                   ? make_noise(std::size_t(dit.config().audio_in) * dit.config().audio_streams * audio_t,
+                                                seed ^ 0xA0D10ULL)
+                                   : std::vector<float>{};
+    std::vector<float> a_mask(a_lat.size(), 1.0f);
+    if (run_audio && eff_audio == AudioMode::forced) {
+      constexpr double k_ms_per_step = 1000.0 / 40.0;
+      const int s0 = audio_spec.has_window
+                         ? std::clamp(static_cast<int>(std::llround(audio_spec.window.start_ms / k_ms_per_step)), 0, audio_t)
+                         : 0;
+      const int s1 = audio_spec.has_window
+                         ? std::clamp(static_cast<int>(std::llround(audio_spec.window.end_ms / k_ms_per_step)), 0, audio_t)
+                         : 0;
+      std::fill(a_mask.begin(), a_mask.end(), 0.0f);
+      if (s1 > s0) {
+        for (int c = 0; c < dit.config().audio_in * dit.config().audio_streams; ++c) {
+          std::fill_n(a_mask.begin() + std::size_t(c) * audio_t + s0, s1 - s0, 1.0f);
+        }
+      }
+    }
     const auto tr = std::chrono::steady_clock::now();
     const int n_steps = std::max(1, steps);
     for (int s = 0; s < n_steps; ++s) {
       const float dt = sigmas[static_cast<std::size_t>(s + 1)] - sigmas[static_cast<std::size_t>(s)];
-      const auto v = dit.forward_latent(ctx, ops, lat, txt_cond, frames, lh, lw, sigmas[static_cast<std::size_t>(s)], s,
-                                        step_spark(s, n_steps));
-      for (std::size_t i = 0; i < lat.size(); ++i) lat[i] += dt * v[i];
+      const float dt_a = a_sigmas[static_cast<std::size_t>(s + 1)] - a_sigmas[static_cast<std::size_t>(s)];
+      const auto out_av = dit.forward_av(ctx, ops, lat, a_lat, txt_cond, frames, lh, lw, audio_t,
+                                         sigmas[static_cast<std::size_t>(s)], s, step_spark(s, n_steps));
+      for (std::size_t i = 0; i < lat.size(); ++i) lat[i] += dt * out_av.video[i];
+      for (std::size_t i = 0; i < a_lat.size(); ++i) a_lat[i] += dt_a * out_av.audio[i] * a_mask[i];
     }
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+    if (!audio_vae_path.empty() && run_audio) {
+      std::fprintf(stderr, "render: warning: --audio-vae decode is not yet implemented on Vulkan; saving audio latent\n");
+    }
     if (!vae_path.empty() && parse::ascii_lower(output.extension().string()) == ".png") {
       const auto dec = h3_vae_vk::ImageDecoder::load(ctx, vae_path);
       const auto rgb = dec.decode_rgb24(ctx, ops, lat, lh, lw);
       engine::write_png(rgb.data(), lw * dec.config().patch_size, lh * dec.config().patch_size, output);
-      std::printf("saved %s (family=h3+vae, steps=%d, spark=%s, lora=%zu, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
-                  output.string().c_str(), steps, spark.enabled ? "on" : "off", lora_stack.pair_count(), load_ms,
-                  run_ms, ctx.info().name.c_str());
+      std::printf("saved %s (family=h3+vae, steps=%d, spark=%s, lora=%zu, audio=%s, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
+                  output.string().c_str(), steps, spark.enabled ? "on" : "off", lora_stack.pair_count(),
+                  audio_mode_str, load_ms, run_ms, ctx.info().name.c_str());
       return 0;
     }
-    return save_family_latent("h3", lat, {lat_c, frames, lh, lw}, load_ms, run_ms, steps);
+    if (output.empty()) output = "out.safetensors";
+    std::error_code ec;
+    if (!output.parent_path().empty()) fs::create_directories(output.parent_path(), ec);
+    std::vector<std::pair<std::string, TensorView>> tensors = {
+        {"video",
+         {Dtype::f32, {lat_c, frames, lh, lw}, reinterpret_cast<const std::byte*>(lat.data()),
+          lat.size() * sizeof(float), 0}},
+    };
+    if (run_audio) {
+      tensors.push_back({"audio",
+                         {Dtype::f32,
+                          {dit.config().audio_in, dit.config().audio_streams, audio_t},
+                          reinterpret_cast<const std::byte*>(a_lat.data()),
+                          a_lat.size() * sizeof(float),
+                          0}});
+    }
+    std::vector<std::pair<std::string, std::string>> meta = {
+        {"format", "tela_av_latent_v1"},
+        {"backend", "vulkan"},
+        {"family", "h3"},
+        {"steps", std::to_string(steps)},
+        {"spark", spark.enabled ? "on" : "off"},
+        {"lora_pairs", std::to_string(lora_stack.pair_count())},
+        {"audio_mode", audio_mode_str},
+        {"audio_t", std::to_string(audio_t)},
+        {"device", ctx.info().name},
+    };
+    if (audio_spec.has_window) {
+      meta.emplace_back("audio_window_ms",
+                        std::to_string(audio_spec.window.start_ms) + "-" + std::to_string(audio_spec.window.end_ms));
+    }
+    write_safetensors(output, tensors, meta);
+    std::printf("saved %s (family=h3, steps=%d, spark=%s, lora=%zu, audio=%s, audio_t=%d, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
+                output.string().c_str(), steps, spark.enabled ? "on" : "off", lora_stack.pair_count(),
+                audio_mode_str, audio_t, load_ms, run_ms, ctx.info().name.c_str());
+    return 0;
   }
   if (is_ideogram4) {
     const auto t0 = std::chrono::steady_clock::now();

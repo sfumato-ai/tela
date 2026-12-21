@@ -24,7 +24,7 @@ constexpr std::string_view k_usage =
     "       tela pull <recipe> [--models <dir>] [--quant <component>=<format>] [--gpu auto|off|sm_<n>] [--yes] [--offline]\n"
     "       tela quantize --in <checkpoint.safetensors> -o <out.safetensors> [--format int8|int4|nvfp4] [--group-size <n>]\n"
     "       tela refmod --ref <latent.safetensors> ... -o <name|path> [--name <label>] [--dtype f32|f16|bf16]\n"
-    "       tela render --checkpoint <model.safetensors> [--width <w>] [--height <h>] [--frames <n>] [--steps <n>] [--seed <n>] [--quant bf16|int8|int4|nvfp4] [--spark[=on|off]] [--spark-warmup <f>] [--spark-min-rows <n>] [--spark-topk <f>] [--spark-tau <f>] [--lora <file>[:<strength>[:fold|branch]]] [-o <out.png|out.mp4|out.safetensors>]\n"
+    "       tela render --checkpoint <model.safetensors> [--width <w>] [--height <h>] [--frames <n>] [--steps <n>] [--seed <n>] [--quant bf16|int8|int4|nvfp4] [--spark[=on|off]] [--spark-warmup <f>] [--spark-min-rows <n>] [--spark-topk <f>] [--spark-tau <f>] [--lora <file>[:<strength>[:fold|branch]]] [--audio generate|none|forced|forced:START-END|<path>[:START-END]] [-o <out.png|out.mp4|out.safetensors>]\n"
     "       tela serve [--port <n>] [--listen <host:port>] [--device <n>] [--checkpoint <qwen3vl.safetensors>] [--api-key <key>]\n"
     "       tela --version\n"
     "       tela --help\n"
