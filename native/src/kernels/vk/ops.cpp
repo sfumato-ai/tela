@@ -9,6 +9,7 @@
 #include "vk_conv1d_f32_spv.h"
 #include "vk_conv2d_bf16_spv.h"
 #include "vk_conv3d_bf16_spv.h"
+#include "vk_convrot256_bf16_spv.h"
 #include "vk_embed_bf16_spv.h"
 #include "vk_gated_add_bf16_spv.h"
 #include "vk_gelu_tanh_bf16_spv.h"
@@ -268,6 +269,11 @@ struct AttnSparkPush {
   std::uint32_t sink_first;
 };
 
+struct ConvrotPush {
+  std::int32_t rows;
+  std::int32_t cols;
+};
+
 struct Conv1dPush {
   std::int32_t streams;
   std::int32_t in_rows;
@@ -325,6 +331,7 @@ Kernels::Kernels(vk::Context& ctx)
       rope_3d_bf16_(ctx, vk_shaders::k_rope_3d_bf16_spv, 2, sizeof(Rope3dPush), "main", k_max_batch_sets),
       hadamard_smooth_bf16_(ctx, vk_shaders::k_hadamard_smooth_bf16_spv, 3, sizeof(HadamardPush), "main",
                             k_max_batch_sets),
+      convrot256_bf16_(ctx, vk_shaders::k_convrot256_bf16_spv, 2, sizeof(ConvrotPush), "main", k_max_batch_sets),
       gemm_w4a4_bf16_(ctx, vk_shaders::k_gemm_w4a4_bf16_spv, 7, sizeof(GemmW4a4Push), "main", k_max_batch_sets),
       attn_bf16_(ctx, vk_shaders::k_attn_bf16_spv, 4, sizeof(AttnPush), "main", k_max_batch_sets),
       attn_spark_bf16_(ctx, vk_shaders::k_attn_spark_bf16_spv, 4, sizeof(AttnSparkPush), "main", k_max_batch_sets),
@@ -1131,6 +1138,20 @@ void Kernels::record_latent_to_rgba(vk::Batch& batch, vk::BufferBinding in_f32, 
   batch.track(&latent_to_rgb_u8_);
   latent_to_rgb_u8_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 256u), 1u,
                                     1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_convrot256_bf16(vk::Batch& batch, vk::BufferBinding x_bf16, vk::BufferBinding y_bf16, int rows,
+                                     int cols) {
+  if (rows <= 0 || cols <= 0) return;
+  if ((cols % 256) != 0) throw std::invalid_argument("vk_ops::convrot256_bf16: cols must be a multiple of 256");
+  const std::size_t bytes = std::size_t(rows) * std::size_t(cols) * sizeof(std::uint16_t);
+  require_bytes(x_bf16, bytes, "convrot256_bf16", "x");
+  require_bytes(y_bf16, bytes, "convrot256_bf16", "y");
+  const ConvrotPush pc{rows, cols};
+  const std::array<vk::BufferBinding, 2> bindings = {{x_bf16, y_bf16}};
+  batch.track(&convrot256_bf16_);
+  convrot256_bf16_.record_dispatch(batch.cmd(), bindings, static_cast<std::uint32_t>(cols / 256),
+                                   static_cast<std::uint32_t>(rows), 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_conv1d_f32(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding weight,

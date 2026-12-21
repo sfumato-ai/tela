@@ -1,0 +1,83 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf { uint in_u32[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer OutBuf { uint out_u32[]; };
+
+layout(push_constant) uniform Push {
+  int rows;
+  int cols;
+} p;
+
+shared float sm[256];
+
+float bf16_to_f32(uint bits) {
+  return uintBitsToFloat((bits & 0xFFFFu) << 16u);
+}
+
+uint f32_to_bf16(float val) {
+  uint u = floatBitsToUint(val);
+  uint rounding_bias = ((u >> 16u) & 1u) + 0x7FFFu;
+  return (u + rounding_bias) >> 16u;
+}
+
+void h4(inout float a, inout float b, inout float c, inout float d) {
+  float s = (a + b) + (c + d);
+  float na = s - 2.0 * d;
+  float nb = s - 2.0 * c;
+  float nc = s - 2.0 * b;
+  float nd = s - 2.0 * a;
+  a = na;
+  b = nb;
+  c = nc;
+  d = nd;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint grp = gl_WorkGroupID.x;
+  uint row = gl_WorkGroupID.y;
+  if (row >= uint(p.rows)) return;
+  uint groups_per_row = uint(p.cols) >> 8u;
+  if (grp >= groups_per_row) return;
+
+  uint base_u32 = (row * uint(p.cols) + grp * 256u) >> 1u;
+  for (uint i = tid; i < 128u; i += 64u) {
+    uint pk = in_u32[base_u32 + i];
+    sm[i * 2u] = bf16_to_f32(pk);
+    sm[i * 2u + 1u] = bf16_to_f32(pk >> 16u);
+  }
+  barrier();
+
+  {
+    uint i0 = tid;
+    h4(sm[i0], sm[i0 + 64u], sm[i0 + 128u], sm[i0 + 192u]);
+  }
+  barrier();
+
+  {
+    uint b0 = (tid >> 4u) * 64u + (tid & 15u);
+    h4(sm[b0], sm[b0 + 32u], sm[b0 + 16u], sm[b0 + 48u]);
+  }
+  barrier();
+
+  {
+    uint b0 = (tid >> 2u) * 16u + (tid & 3u);
+    h4(sm[b0], sm[b0 + 4u], sm[b0 + 8u], sm[b0 + 12u]);
+  }
+  barrier();
+
+  {
+    uint b0 = tid * 4u;
+    h4(sm[b0], sm[b0 + 1u], sm[b0 + 2u], sm[b0 + 3u]);
+  }
+  barrier();
+
+  for (uint i = tid; i < 128u; i += 64u) {
+    uint lo = f32_to_bf16(sm[i * 2u] * 0.0625);
+    uint hi = f32_to_bf16(sm[i * 2u + 1u] * 0.0625);
+    out_u32[base_u32 + i] = lo | (hi << 16u);
+  }
+}

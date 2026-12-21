@@ -480,23 +480,37 @@ int run(const std::vector<std::string>& args) {
       if (vae_path.empty()) {
         throw std::runtime_error("render: .mp4 muxing requires --vae (or use -o out.wav for audio-only)");
       }
-      const auto dec = h3_vae_vk::ImageDecoder::load(ctx, vae_path);
-      const int fw = lw * dec.config().patch_size;
-      const int fh = lh * dec.config().patch_size;
-      const std::size_t hw = std::size_t(lh) * std::size_t(lw);
+      int fw = 0, fh = 0, out_frames = frames;
       std::vector<std::uint8_t> all_rgb;
-      all_rgb.reserve(std::size_t(frames) * std::size_t(fw) * std::size_t(fh) * 3u);
-      std::vector<float> frame_lat(std::size_t(lat_c) * hw);
-      for (int f = 0; f < frames; ++f) {
-        for (int c = 0; c < lat_c; ++c) {
-          std::copy_n(lat.data() + (std::size_t(c) * frames + f) * hw, hw, frame_lat.data() + std::size_t(c) * hw);
+      const bool is_3d_vae = [&]() {
+        Safetensors vst(vae_path);
+        return h3_vae_vk::VideoConfig::matches(vst);
+      }();
+      if (is_3d_vae) {
+        const auto vdec = h3_vae_vk::VideoDecoder::load(ctx, vae_path);
+        fw = lw * vdec.config().patch_size;
+        fh = lh * vdec.config().patch_size;
+        out_frames = h3_vae_vk::VideoDecoder::output_frames(frames, vdec.config().clip_length,
+                                                            vdec.config().token_drop, vdec.config().ratio_t);
+        all_rgb = vdec.decode_rgb24(ctx, ops, lat, frames, lh, lw);
+      } else {
+        const auto dec = h3_vae_vk::ImageDecoder::load(ctx, vae_path);
+        fw = lw * dec.config().patch_size;
+        fh = lh * dec.config().patch_size;
+        const std::size_t hw = std::size_t(lh) * std::size_t(lw);
+        all_rgb.reserve(std::size_t(frames) * std::size_t(fw) * std::size_t(fh) * 3u);
+        std::vector<float> frame_lat(std::size_t(lat_c) * hw);
+        for (int f = 0; f < frames; ++f) {
+          for (int c = 0; c < lat_c; ++c) {
+            std::copy_n(lat.data() + (std::size_t(c) * frames + f) * hw, hw, frame_lat.data() + std::size_t(c) * hw);
+          }
+          const auto rgb = dec.decode_rgb24(ctx, ops, frame_lat, lh, lw);
+          all_rgb.insert(all_rgb.end(), rgb.begin(), rgb.end());
         }
-        const auto rgb = dec.decode_rgb24(ctx, ops, frame_lat, lh, lw);
-        all_rgb.insert(all_rgb.end(), rgb.begin(), rgb.end());
       }
       tela_outputs tout{};
       tout.frames = all_rgb.data();
-      tout.frame_count = frames;
+      tout.frame_count = out_frames;
       tout.width = fw;
       tout.height = fh;
       if (!audio_pcm.empty()) {
@@ -508,20 +522,33 @@ int run(const std::vector<std::string>& args) {
       if (!output.parent_path().empty()) fs::create_directories(output.parent_path(), ec);
       engine::write_clip(tout, output, {}, fps > 0.0 ? fps : 24.0);
       std::printf(
-          "saved %s (family=h3+vae%s, %dx%d, %d frame%s, steps=%d, spark=%s, lora=%zu, audio=%s, samples=%d, load=%.1f ms, dit=%.2f ms, avae=%.2f ms, gpu=%s)\n",
-          output.string().c_str(), audio_pcm.empty() ? "" : "+audio_vae", fw, fh, frames, frames == 1 ? "" : "s",
-          steps, spark.enabled ? "on" : "off", lora_stack.pair_count(), audio_mode_str, audio_samples, load_ms,
-          run_ms, avae_ms, ctx.info().name.c_str());
+          "saved %s (family=h3+%s%s, %dx%d, %d frame%s, steps=%d, spark=%s, lora=%zu, audio=%s, samples=%d, load=%.1f ms, dit=%.2f ms, avae=%.2f ms, gpu=%s)\n",
+          output.string().c_str(), is_3d_vae ? "video_vae" : "vae", audio_pcm.empty() ? "" : "+audio_vae", fw, fh,
+          out_frames, out_frames == 1 ? "" : "s", steps, spark.enabled ? "on" : "off", lora_stack.pair_count(),
+          audio_mode_str, audio_samples, load_ms, run_ms, avae_ms, ctx.info().name.c_str());
       return 0;
     }
 
     if (!vae_path.empty() && out_ext == ".png") {
-      const auto dec = h3_vae_vk::ImageDecoder::load(ctx, vae_path);
-      const auto rgb = dec.decode_rgb24(ctx, ops, lat, lh, lw);
-      engine::write_png(rgb.data(), lw * dec.config().patch_size, lh * dec.config().patch_size, output);
-      std::printf("saved %s (family=h3+vae, steps=%d, spark=%s, lora=%zu, audio=%s, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
-                  output.string().c_str(), steps, spark.enabled ? "on" : "off", lora_stack.pair_count(),
-                  audio_mode_str, load_ms, run_ms, ctx.info().name.c_str());
+      const bool is_3d_vae = [&]() {
+        Safetensors vst(vae_path);
+        return h3_vae_vk::VideoConfig::matches(vst);
+      }();
+      if (is_3d_vae) {
+        const auto vdec = h3_vae_vk::VideoDecoder::load(ctx, vae_path);
+        const auto rgb = vdec.decode_rgb24(ctx, ops, lat, 1, lh, lw);
+        engine::write_png(rgb.data(), lw * vdec.config().patch_size, lh * vdec.config().patch_size, output);
+        std::printf("saved %s (family=h3+video_vae, steps=%d, spark=%s, lora=%zu, audio=%s, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
+                    output.string().c_str(), steps, spark.enabled ? "on" : "off", lora_stack.pair_count(),
+                    audio_mode_str, load_ms, run_ms, ctx.info().name.c_str());
+      } else {
+        const auto dec = h3_vae_vk::ImageDecoder::load(ctx, vae_path);
+        const auto rgb = dec.decode_rgb24(ctx, ops, lat, lh, lw);
+        engine::write_png(rgb.data(), lw * dec.config().patch_size, lh * dec.config().patch_size, output);
+        std::printf("saved %s (family=h3+vae, steps=%d, spark=%s, lora=%zu, audio=%s, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
+                    output.string().c_str(), steps, spark.enabled ? "on" : "off", lora_stack.pair_count(),
+                    audio_mode_str, load_ms, run_ms, ctx.info().name.c_str());
+      }
       return 0;
     }
     if (output.empty()) output = "out.safetensors";

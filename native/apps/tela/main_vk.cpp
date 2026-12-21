@@ -177,7 +177,7 @@ int run_doctor(const std::vector<std::string>& args) {
   }
   out += std::format("        host        {} / {} free RAM | os={}\n", fmt_gib(host.avail_bytes),
                      fmt_gib(host.total_bytes), tela::os::k_is_windows ? "windows" : "linux");
-  out += "        kernels     gemm_bf16 gemm_int8(coop) gemm_int4 gemm_nvfp4 gemm_fp16(coop) gemm_w4a4_bf16 hadamard_smooth_bf16 rmsnorm_bf16 layernorm_bf16 rmsnorm_heads_bf16 embed_bf16 swiglu_bf16 silu_bf16 gelu_tanh_bf16 add_bf16 gated_add_bf16 rope_bf16 rope_3d_bf16 attn_bf16 attn_spark_bf16 sampler_f32 conv1d_f32 alias_free_snake_f32 conv2d_bf16 groupnorm_bf16 patchify_bf16 latent_to_rgb_u8\n";
+  out += "        kernels     gemm_bf16 gemm_int8(coop) gemm_int4 gemm_nvfp4 gemm_fp16(coop) gemm_w4a4_bf16 hadamard_smooth_bf16 convrot256_bf16 rmsnorm_bf16 layernorm_bf16 rmsnorm_heads_bf16 embed_bf16 swiglu_bf16 silu_bf16 gelu_tanh_bf16 add_bf16 gated_add_bf16 rope_bf16 rope_3d_bf16 attn_bf16 attn_spark_bf16 sampler_f32 conv1d_f32 alias_free_snake_f32 conv2d_bf16 groupnorm_bf16 patchify_bf16 latent_to_rgb_u8\n";
   out += "        models      diffusion_vk h3_vk(w4a4/bf16) ideogram4_vk seedvr2_vk relayvsr_vk qwen3vl_vk\n";
   std::fwrite(out.data(), 1, out.size(), stdout);
   return has_device ? 0 : 1;

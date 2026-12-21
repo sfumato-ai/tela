@@ -145,6 +145,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     rope_bf16
     rope_3d_bf16
     hadamard_smooth_bf16
+    convrot256_bf16
     gemm_w4a4_bf16
     attn_bf16
     attn_spark_bf16

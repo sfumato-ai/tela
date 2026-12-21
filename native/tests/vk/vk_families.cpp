@@ -810,6 +810,128 @@ void test_audio_vae_vk(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::
   std::printf("  PASS %-34s bytes=%zu\n", "write_wav_i16 RIFF/PCM16", std::size_t(fsz));
 }
 
+void test_convrot_and_h3_video_vae(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::mt19937& rng) {
+  constexpr int rows = 3, cols = 256;
+  const auto x = rand_bf16(rng, std::size_t(rows) * cols, 0.8f);
+  const auto dx = upload_vec(ctx, x);
+  tela::vk::Buffer dy(ctx, x.size() * 2u, tela::vk::MemoryUsage::device_local);
+  tela::vk::Buffer dz(ctx, x.size() * 2u, tela::vk::MemoryUsage::device_local);
+  {
+    tela::vk::Batch b(ctx);
+    ops.record_convrot256_bf16(b, tela::vk_ops::whole(dx), tela::vk_ops::whole(dy), rows, cols);
+    b.barrier();
+    ops.record_convrot256_bf16(b, tela::vk_ops::whole(dy), tela::vk_ops::whole(dz), rows, cols);
+    b.submit();
+  }
+  auto h4 = [](double& a, double& b, double& c, double& d) {
+    const double s = (a + b) + (c + d);
+    const double na = s - 2.0 * d, nb = s - 2.0 * c, nc = s - 2.0 * b, nd = s - 2.0 * a;
+    a = na;
+    b = nb;
+    c = nc;
+    d = nd;
+  };
+  std::vector<double> ref(x.size()), xref(x.size());
+  for (int r = 0; r < rows; ++r) {
+    double g[256];
+    for (int i = 0; i < 256; ++i) {
+      g[i] = double(bf16_to_float(x[std::size_t(r) * 256 + i]));
+      xref[std::size_t(r) * 256 + i] = g[i];
+    }
+    for (int k = 0; k < 64; ++k) h4(g[k], g[k + 64], g[k + 128], g[k + 192]);
+    for (int k = 0; k < 64; ++k) {
+      const int b0 = (k / 16) * 64 + (k % 16);
+      h4(g[b0], g[b0 + 32], g[b0 + 16], g[b0 + 48]);
+    }
+    for (int k = 0; k < 64; ++k) {
+      const int b0 = (k / 4) * 16 + (k % 4);
+      h4(g[b0], g[b0 + 4], g[b0 + 8], g[b0 + 12]);
+    }
+    for (int k = 0; k < 64; ++k) {
+      const int b0 = k * 4;
+      h4(g[b0], g[b0 + 1], g[b0 + 2], g[b0 + 3]);
+    }
+    for (int i = 0; i < 256; ++i) ref[std::size_t(r) * 256 + i] = g[i] * 0.0625;
+  }
+  check_bf16("convrot256_bf16 vs fp64", download_vec<BF16>(ctx, dy, ref.size()), ref, 0.02, 0.005);
+  check_bf16("convrot256_bf16 involution", download_vec<BF16>(ctx, dz, xref.size()), xref, 0.03, 0.01);
+
+  check_cond(tela::h3_vae_vk::VideoDecoder::output_frames(1) == 1, "output_frames(1) != 1");
+  check_cond(tela::h3_vae_vk::VideoDecoder::output_frames(5) == 17, "output_frames(5) != 17");
+
+  constexpr int lc = 4, d = 256, ff = 256, ps = 4, rt = 4, pdim = 3 * rt * ps * ps;
+  std::vector<std::vector<float>> kf;
+  std::vector<std::vector<std::int8_t>> ki8;
+  std::vector<std::vector<std::uint8_t>> ku8;
+  std::vector<std::pair<std::string, tela::TensorView>> e;
+  auto push_f = [&](std::string name, std::vector<std::int64_t> sh, float s = 0.1f) {
+    std::size_t n = 1;
+    for (auto x : sh) n *= std::size_t(x);
+    kf.push_back(rand_f32(rng, n, s));
+    e.push_back({std::move(name),
+                 {tela::Dtype::f32, std::move(sh), reinterpret_cast<const std::byte*>(kf.back().data()), n * 4, 0}});
+  };
+  auto push_i8 = [&](const std::string& stem, int out_n, int in_k) {
+    std::uniform_int_distribution<int> id(-64, 64);
+    std::vector<std::int8_t> w(std::size_t(out_n) * in_k);
+    for (auto& v : w) v = static_cast<std::int8_t>(id(rng));
+    ki8.push_back(std::move(w));
+    e.push_back({stem + ".weight",
+                 {tela::Dtype::i8, {out_n, in_k}, reinterpret_cast<const std::byte*>(ki8.back().data()),
+                  ki8.back().size(), 0}});
+    kf.push_back(std::vector<float>(std::size_t(out_n), 0.005f));
+    e.push_back({stem + ".weight_scale",
+                 {tela::Dtype::f32, {out_n, 1}, reinterpret_cast<const std::byte*>(kf.back().data()),
+                  kf.back().size() * 4, 0}});
+    push_f(stem + ".bias", {out_n}, 0.02f);
+    const std::string cq = "{\"format\": \"int8_tensorwise\", \"convrot\": true, \"convrot_groupsize\": 256}";
+    ku8.emplace_back(cq.begin(), cq.end());
+    e.push_back({stem + ".comfy_quant",
+                 {tela::Dtype::u8, {static_cast<std::int64_t>(ku8.back().size())},
+                  reinterpret_cast<const std::byte*>(ku8.back().data()), ku8.back().size(), 0}});
+  };
+  push_f("latents_mean", {lc}, 0.0f);
+  kf.push_back(std::vector<float>(lc, 1.0f));
+  e.push_back({"latents_std",
+               {tela::Dtype::f32, {lc}, reinterpret_cast<const std::byte*>(kf.back().data()), lc * 4, 0}});
+  push_f("post_quant_conv.weight", {lc, lc, 1, 1, 1}, 0.1f);
+  push_f("post_quant_conv.bias", {lc}, 0.0f);
+  push_f("decoder.x_embedder.weight", {d, lc}, 0.1f);
+  push_f("decoder.x_embedder.bias", {d}, 0.02f);
+  push_f("decoder.register_tokens", {1, 4, d}, 0.1f);
+  push_f("decoder.mask_token", {1, 1, d}, 0.0f);
+  push_f("decoder.norm_out.weight", {d}, 0.5f);
+  push_f("decoder.norm_out.bias", {d}, 0.0f);
+  push_f("decoder.proj_out.weight", {pdim, d}, 0.05f);
+  push_f("decoder.proj_out.bias", {pdim}, 0.0f);
+  push_f("decoder.transformer_blocks.0.norm1.weight", {d}, 0.5f);
+  push_f("decoder.transformer_blocks.0.scale1", {d}, 0.5f);
+  push_f("decoder.transformer_blocks.0.norm2.weight", {d}, 0.5f);
+  push_f("decoder.transformer_blocks.0.scale2", {d}, 0.5f);
+  push_i8("decoder.transformer_blocks.0.attn.to_qkv", 3 * d, d);
+  push_i8("decoder.transformer_blocks.0.attn.to_out", d, d);
+  push_i8("decoder.transformer_blocks.0.ff.w1", 2 * ff, d);
+  push_i8("decoder.transformer_blocks.0.ff.w2", d, ff);
+
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   ("tela_vk_vvae_" + std::to_string(tela::os::process_id()) + ".safetensors");
+  const std::vector<std::pair<std::string, std::string>> meta = {{"patch_size", "4"}, {"ratio_t", "4"},
+                                                                 {"head_dim", "64"}};
+  tela::write_safetensors(tmp, e, meta);
+  const auto vdec = tela::h3_vae_vk::VideoDecoder::load(ctx, tmp);
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+
+  check_cond(vdec.config().is_int8 && vdec.config().convrot && vdec.config().rope_pairs == 24,
+             "h3_vae_vk VideoDecoder config mismatch");
+  const auto lat = rand_f32(rng, std::size_t(lc) * 5 * 2 * 2, 0.5f);
+  const auto rgb1 = vdec.decode_rgb24(ctx, ops, lat, 5, 2, 2);
+  const auto rgb2 = vdec.decode_rgb24(ctx, ops, lat, 5, 2, 2);
+  check_cond(rgb1.size() == std::size_t(17) * (2 * ps) * (2 * ps) * 3u && rgb1 == rgb2,
+             "h3_vae_vk VideoDecoder output mismatch");
+  std::printf("  PASS %-34s frames=17 rgb=%zux3\n", "h3_vae_vk VideoDecoder i8+convrot", rgb1.size() / 3u);
+}
+
 void test_attn_spark(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::mt19937& rng) {
   constexpr int q_len = 192, kv_len = 192, qh = 4, kvh = 2, hd = 32;
   const auto q = rand_bf16(rng, std::size_t(q_len) * qh * hd, 0.8f);
@@ -1225,6 +1347,7 @@ int main() {
   test_ideogram4_e2e(ctx, ops, rng);
   test_h3_w4a4_e2e(ctx, ops, rng);
   test_audio_vae_vk(ctx, ops, rng);
+  test_convrot_and_h3_video_vae(ctx, ops, rng);
   test_attn_spark(ctx, ops, rng);
   test_lora_vk(ctx, ops, rng);
   test_conv3d_and_pixel_shuffle(ctx, ops, rng);

@@ -175,6 +175,9 @@ class Kernels {
                                    const vk::BufferBinding* smooth_bf16, vk::BufferBinding out_f32,
                                    int rows, int cols, int group_size);
 
+  void record_convrot256_bf16(vk::Batch& batch, vk::BufferBinding x_bf16, vk::BufferBinding y_bf16, int rows,
+                              int cols);
+
   void record_gemm_w4a4_bf16(vk::Batch& batch, vk::BufferBinding x_rot_f32, vk::BufferBinding q_w_u8,
                              vk::BufferBinding w_scale_f16, const vk::BufferBinding* lora_t_bf16,
                              const vk::BufferBinding* lora_up_bf16, const vk::BufferBinding* bias_bf16,
@@ -307,6 +310,7 @@ class Kernels {
   vk::ComputePipeline rope_bf16_;
   vk::ComputePipeline rope_3d_bf16_;
   vk::ComputePipeline hadamard_smooth_bf16_;
+  vk::ComputePipeline convrot256_bf16_;
   vk::ComputePipeline gemm_w4a4_bf16_;
   vk::ComputePipeline attn_bf16_;
   vk::ComputePipeline attn_spark_bf16_;
