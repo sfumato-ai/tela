@@ -3,6 +3,7 @@
 #include "core/parse.h"
 #include "core/vk.h"
 #include "tela/engine.h"
+#include "vk/commands.h"
 
 #include <nlohmann/json.hpp>
 
@@ -20,11 +21,15 @@ namespace {
 
 constexpr std::string_view k_usage =
     "usage: tela doctor [--json] [--device <n>] [--models <dir>]\n"
+    "       tela pull <recipe> [--models <dir>] [--quant <component>=<format>] [--gpu auto|off|sm_<n>] [--yes] [--offline]\n"
+    "       tela quantize --in <checkpoint.safetensors> -o <out.safetensors> [--format int8|int4|nvfp4] [--group-size <n>]\n"
+    "       tela refmod --ref <latent.safetensors> ... -o <name|path> [--name <label>] [--dtype f32|f16|bf16]\n"
+    "       tela render --checkpoint <qwen3vl.safetensors> --tokens <csv|@file> [--quant bf16|int8|int4|nvfp4] [--kv-cache] [-o <out.safetensors>]\n"
+    "       tela serve [--port <n>] [--listen <host:port>] [--device <n>] [--checkpoint <qwen3vl.safetensors>] [--api-key <key>]\n"
     "       tela --version\n"
     "       tela --help\n"
     "\n"
-    "This binary was built with TELA_BACKEND=vulkan.\n"
-    "CUDA-only subcommands (render, refmod, serve, quantize, pull) require a CUDA build.\n";
+    "Built with TELA_BACKEND=vulkan. Full image/video diffusion rendering requires -DTELA_BACKEND=cuda.\n";
 
 std::string fmt_gib(std::uint64_t bytes) {
   return std::format("{:.1f} GiB", double(bytes) / (1024.0 * 1024.0 * 1024.0));
@@ -212,12 +217,11 @@ int main(int argc, char** argv) {
     }
     const std::vector<std::string> rest(args.begin() + static_cast<std::ptrdiff_t>(cmd_i + 1), args.end());
     if (cmd == "doctor") return run_doctor(rest);
-    if (cmd == "render" || cmd == "refmod" || cmd == "serve" || cmd == "quantize" || cmd == "pull") {
-      std::fprintf(stderr,
-                   "tela: subcommand '%s' is not yet available on the Vulkan backend (build with -DTELA_BACKEND=cuda)\n",
-                   cmd.c_str());
-      return 1;
-    }
+    if (cmd == "pull") return tela::cli::vk_cmd::pull::run(rest);
+    if (cmd == "quantize") return tela::cli::vk_cmd::quantize::run(rest);
+    if (cmd == "refmod") return tela::cli::vk_cmd::refmod::run(rest);
+    if (cmd == "render") return tela::cli::vk_cmd::render::run(rest);
+    if (cmd == "serve") return tela::cli::vk_cmd::serve::run(rest);
     std::fprintf(stderr, "tela: unknown command '%s'\n%.*s", cmd.c_str(), int(k_usage.size()), k_usage.data());
     return 2;
   } catch (const std::exception& error) {

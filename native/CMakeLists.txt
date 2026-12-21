@@ -284,10 +284,21 @@ if(_tela_backend_resolved STREQUAL "vulkan")
   endif()
   tela_apply_vk_warnings(tela_vk_kernels)
 
-  add_executable(tela-cli apps/tela/main_vk.cpp)
+  add_executable(tela-cli
+    apps/tela/main_vk.cpp
+    apps/tela/vk/pull.cpp
+    apps/tela/vk/quantize.cpp
+    apps/tela/vk/refmod.cpp
+    apps/tela/vk/render.cpp
+    apps/tela/vk/serve.cpp
+  )
   set_target_properties(tela-cli PROPERTIES OUTPUT_NAME tela)
-  target_include_directories(tela-cli SYSTEM PRIVATE third_party)
-  target_link_libraries(tela-cli PRIVATE tela_vk_kernels tela_vk_core)
+  target_include_directories(tela-cli PRIVATE "${PROJECT_SOURCE_DIR}/apps/tela")
+  target_include_directories(tela-cli SYSTEM PRIVATE third_party "${PROJECT_SOURCE_DIR}/third_party/cpp-httplib")
+  target_link_libraries(tela-cli PRIVATE tela_vk_kernels tela_vk_core Threads::Threads)
+  if(WIN32)
+    target_link_libraries(tela-cli PRIVATE ws2_32 crypt32)
+  endif()
   tela_apply_vk_warnings(tela-cli)
 
   install(TARGETS tela-cli RUNTIME DESTINATION bin)

@@ -1,0 +1,346 @@
+#include "commands.h"
+
+#include "core/dtype.h"
+#include "core/parse.h"
+#include "core/vk.h"
+#include "kernels/vk/ops.h"
+#include "models/qwen3vl/vk.h"
+#include "nn/vk.h"
+#include "tela/engine.h"
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace tela::cli::vk_cmd {
+namespace {
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+constexpr std::string_view k_serve_usage =
+    "usage: tela serve [--port <n>] [--listen <host:port>] [--device <n>]\n"
+    "                  [--checkpoint <qwen3vl.safetensors>] [--quant bf16|int8|int4|nvfp4] [--group-size <n>]\n"
+    "                  [--api-key <key> | --api-key-file <path>]\n"
+    "routes: GET /health, GET /devices, POST /v1/encode, POST /v1/quantize, POST /free\n";
+
+std::atomic<httplib::Server*> g_active_server{nullptr};
+
+void handle_signal(int) noexcept {
+  if (httplib::Server* svr = g_active_server.load(std::memory_order_acquire)) {
+    svr->stop();
+  }
+}
+
+std::string load_key_file(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw std::runtime_error("serve: cannot open --api-key-file " + path.string());
+  std::string key((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  while (!key.empty() && (key.back() == '\r' || key.back() == '\n' || key.back() == ' ')) key.pop_back();
+  return key;
+}
+
+bool check_auth(const httplib::Request& req, const std::string& expected) {
+  if (expected.empty()) return true;
+  if (req.has_header("X-API-Key") && req.get_header_value("X-API-Key") == expected) return true;
+  if (req.has_header("Authorization")) {
+    const std::string auth = req.get_header_value("Authorization");
+    if (auth.starts_with("Bearer ") && auth.substr(7) == expected) return true;
+  }
+  return false;
+}
+
+void write_json(httplib::Response& res, int status, const json& body) {
+  res.status = status;
+  res.set_content(body.dump() + "\n", "application/json");
+}
+
+struct ServerState {
+  std::mutex mu;
+  int device = 0;
+  std::string quant = "bf16";
+  int group_size = 32;
+  fs::path checkpoint;
+  std::unique_ptr<vk::Context> ctx;
+  std::unique_ptr<vk_ops::Kernels> ops;
+  std::unique_ptr<qwen3vl_vk::Encoder> encoder;
+
+  void ensure_ctx() {
+    if (!ctx) ctx = std::make_unique<vk::Context>(device);
+    if (!ops) ops = std::make_unique<vk_ops::Kernels>(*ctx);
+  }
+
+  void ensure_loaded(const fs::path& ckpt, const std::string& qfmt, int gsz) {
+    ensure_ctx();
+    if (encoder && checkpoint == ckpt && quant == qfmt && group_size == gsz) return;
+    encoder = std::make_unique<qwen3vl_vk::Encoder>(
+        qwen3vl_vk::Encoder::load(*ctx, ckpt, parse_weight_format(qfmt), gsz));
+    checkpoint = ckpt;
+    quant = qfmt;
+    group_size = gsz;
+  }
+
+  void free_vram() noexcept {
+    encoder.reset();
+    ops.reset();
+    ctx.reset();
+  }
+};
+
+}
+
+namespace serve {
+int run(const std::vector<std::string>& args) {
+  std::string host = "127.0.0.1";
+  int port = 8765;
+  int device = 0;
+  fs::path checkpoint;
+  std::string quant = "bf16";
+  int group_size = 32;
+  std::string api_key;
+
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const std::string_view arg = args[i];
+    if (arg == "--help" || arg == "-h") {
+      std::fwrite(k_serve_usage.data(), 1, k_serve_usage.size(), stdout);
+      return 0;
+    }
+    const std::size_t eq = arg.find('=');
+    const std::string_view flag = eq == std::string_view::npos ? arg : arg.substr(0, eq);
+    auto need_val = [&]() -> std::string {
+      if (eq != std::string_view::npos) return std::string(arg.substr(eq + 1));
+      if (i + 1 >= args.size()) throw std::runtime_error("serve: missing value for " + std::string(flag));
+      return args[++i];
+    };
+    if (flag == "--port") {
+      const std::string val = need_val();
+      port = parse::number<int>("--port", val, val);
+    } else if (flag == "--listen") {
+      const std::string val = need_val();
+      const std::size_t colon = val.rfind(':');
+      if (colon == std::string::npos || colon == 0 || colon + 1 >= val.size()) {
+        throw std::runtime_error("serve: --listen expects host:port, got '" + val + "'");
+      }
+      host = val.substr(0, colon);
+      port = parse::number<int>("--listen", val.substr(colon + 1), val.substr(colon + 1));
+    } else if (flag == "--device") {
+      const std::string val = need_val();
+      device = parse::number<int>("--device", val, val);
+    } else if (flag == "--checkpoint") checkpoint = need_val();
+    else if (flag == "--quant") quant = need_val();
+    else if (flag == "--group-size") {
+      const std::string val = need_val();
+      group_size = parse::number<int>("--group-size", val, val);
+    }
+    else if (flag == "--api-key") api_key = need_val();
+    else if (flag == "--api-key-file") api_key = load_key_file(need_val());
+    else throw std::runtime_error("serve: unknown flag '" + std::string(arg) + "'");
+  }
+  if (port <= 0 || port > 65535) throw std::runtime_error("serve: port must be in 1..65535");
+
+  ServerState state;
+  state.device = device;
+  state.quant = quant;
+  state.group_size = group_size;
+  state.checkpoint = checkpoint;
+
+  if (!checkpoint.empty()) {
+    std::lock_guard<std::mutex> lk(state.mu);
+    state.ensure_loaded(checkpoint, quant, group_size);
+  }
+
+  httplib::Server svr;
+  svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
+    std::lock_guard<std::mutex> lk(state.mu);
+    const auto devs = vk::enumerate_devices();
+    json gpu = json::object();
+    if (state.ctx && state.ctx->valid()) {
+      const auto mem = state.ctx->memory_info();
+      gpu = {
+          {"ok", true},
+          {"name", state.ctx->info().name},
+          {"driver", state.ctx->info().driver_name},
+          {"api_version", vk::format_api_version(state.ctx->info().api_version)},
+          {"vram_free_mb", mem.free_bytes >> 20},
+          {"vram_total_mb", mem.total_bytes >> 20},
+          {"coop_mat_fp16", state.ctx->info().has_coop_mat_fp16},
+          {"coop_mat_int8", state.ctx->info().has_coop_mat_int8},
+      };
+    } else if (device >= 0 && std::size_t(device) < devs.size()) {
+      const auto& d = devs[std::size_t(device)];
+      gpu = {
+          {"ok", true},
+          {"name", d.name},
+          {"driver", d.driver_name},
+          {"api_version", vk::format_api_version(d.api_version)},
+          {"vram_free_mb", d.vram_free_bytes >> 20},
+          {"vram_total_mb", d.vram_total_bytes >> 20},
+          {"coop_mat_fp16", d.has_coop_mat_fp16},
+          {"coop_mat_int8", d.has_coop_mat_int8},
+      };
+    } else {
+      gpu = {{"ok", false}};
+    }
+    write_json(res, 200,
+               {{"ok", true},
+                {"version", TELA_VERSION},
+                {"abi_version", TELA_ABI_VERSION},
+                {"backend", "vulkan"},
+                {"loaded", state.encoder != nullptr},
+                {"checkpoint", state.checkpoint.string()},
+                {"quant", state.quant},
+                {"gpu", std::move(gpu)}});
+  });
+
+  svr.Get("/devices", [&](const httplib::Request&, httplib::Response& res) {
+    json list = json::array();
+    for (const auto& d : vk::enumerate_devices()) {
+      list.push_back({{"index", d.index},
+                      {"name", d.name},
+                      {"type", vk::device_type_name(d.device_type)},
+                      {"driver", d.driver_name},
+                      {"api_version", vk::format_api_version(d.api_version)},
+                      {"vram_free_mb", d.vram_free_bytes >> 20},
+                      {"vram_total_mb", d.vram_total_bytes >> 20},
+                      {"coop_mat_fp16", d.has_coop_mat_fp16},
+                      {"coop_mat_int8", d.has_coop_mat_int8}});
+    }
+    write_json(res, 200, {{"devices", std::move(list)}});
+  });
+
+  svr.Post("/v1/encode", [&](const httplib::Request& req, httplib::Response& res) {
+    if (!check_auth(req, api_key)) {
+      write_json(res, 401, {{"error", "unauthorized"}});
+      return;
+    }
+    try {
+      const json body = json::parse(req.body);
+      if (!body.contains("tokens") || !body["tokens"].is_array() || body["tokens"].empty()) {
+        write_json(res, 400, {{"error", "missing non-empty 'tokens' integer array"}});
+        return;
+      }
+      std::vector<std::int32_t> ids;
+      ids.reserve(body["tokens"].size());
+      for (const auto& t : body["tokens"]) ids.push_back(t.get<std::int32_t>());
+      const bool kv_flag = body.value("kv_cache", false);
+      const bool ret_vals = body.value("return_values", false);
+
+      std::lock_guard<std::mutex> lk(state.mu);
+      const fs::path ckpt = body.contains("checkpoint") ? parse::path_from_utf8(body["checkpoint"].get<std::string>())
+                                                        : state.checkpoint;
+      if (ckpt.empty()) {
+        write_json(res, 400, {{"error", "no checkpoint loaded; pass --checkpoint or JSON 'checkpoint'"}});
+        return;
+      }
+      const std::string qfmt = body.value("quant", state.quant);
+      const int gsz = body.value("group_size", state.group_size);
+      state.ensure_loaded(ckpt, qfmt, gsz);
+
+      const auto t0 = std::chrono::steady_clock::now();
+      std::vector<BF16> out;
+      if (kv_flag) {
+        vk_nn::KVCache kv(*state.ctx, state.encoder->config().layers, static_cast<int>(ids.size()),
+                          state.encoder->config().kv_heads, state.encoder->config().head_dim);
+        out = state.encoder->encode(*state.ctx, *state.ops, ids, &kv);
+      } else {
+        out = state.encoder->encode(*state.ctx, *state.ops, ids);
+      }
+      const double elapsed_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+      double sum = 0.0, sq = 0.0;
+      for (BF16 v : out) {
+        const double f = double(host_dtype::bf16_to_float(v));
+        sum += f;
+        sq += f * f;
+      }
+      json reply = {
+          {"ok", true},
+          {"backend", "vulkan"},
+          {"model", "qwen3vl_vk"},
+          {"seq_len", ids.size()},
+          {"hidden", state.encoder->config().hidden},
+          {"dtype", "bf16"},
+          {"elapsed_ms", elapsed_ms},
+          {"mean", out.empty() ? 0.0 : (sum / double(out.size()))},
+          {"norm_l2", std::sqrt(sq)},
+      };
+      if (ret_vals) {
+        json arr = json::array();
+        for (BF16 v : out) arr.push_back(host_dtype::bf16_to_float(v));
+        reply["hidden_states"] = std::move(arr);
+      }
+      write_json(res, 200, reply);
+    } catch (const std::exception& e) {
+      write_json(res, 500, {{"error", e.what()}});
+    }
+  });
+
+  svr.Post("/v1/quantize", [&](const httplib::Request& req, httplib::Response& res) {
+    if (!check_auth(req, api_key)) {
+      write_json(res, 401, {{"error", "unauthorized"}});
+      return;
+    }
+    try {
+      const json body = json::parse(req.body);
+      const fs::path in_p = body.at("in").get<std::string>();
+      const fs::path out_p = body.at("out").get<std::string>();
+      const std::string fmt = body.value("format", "int8");
+      const int gsz = body.value("group_size", 32);
+      const QuantizeSummary s = quantize_checkpoint(in_p, out_p, fmt, gsz);
+      write_json(res, 200,
+                 {{"ok", true},
+                  {"output", s.output.string()},
+                  {"format", s.format},
+                  {"quantized_tensors", s.quantized_tensors},
+                  {"copied_tensors", s.copied_tensors},
+                  {"input_bytes", s.input_bytes},
+                  {"output_bytes", s.output_bytes}});
+    } catch (const std::exception& e) {
+      write_json(res, 400, {{"error", e.what()}});
+    }
+  });
+
+  svr.Post("/free", [&](const httplib::Request& req, httplib::Response& res) {
+    if (!check_auth(req, api_key)) {
+      write_json(res, 401, {{"error", "unauthorized"}});
+      return;
+    }
+    std::lock_guard<std::mutex> lk(state.mu);
+    state.free_vram();
+    write_json(res, 200, {{"ok", true}, {"freed", true}});
+  });
+
+  svr.Post("/v1/render", [&](const httplib::Request&, httplib::Response& res) {
+    write_json(res, 501,
+               {{"error", "diffusion image/video rendering requires -DTELA_BACKEND=cuda; use /v1/encode on Vulkan"}});
+  });
+
+  g_active_server.store(&svr, std::memory_order_release);
+  std::signal(SIGINT, handle_signal);
+  std::signal(SIGTERM, handle_signal);
+  std::printf("tela serve (vulkan) listening on http://%s:%d\n", host.c_str(), port);
+  std::fflush(stdout);
+  const bool ok = svr.listen(host, port);
+  g_active_server.store(nullptr, std::memory_order_release);
+  return ok ? 0 : 1;
+}
+}
+
+}
