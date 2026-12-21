@@ -3,6 +3,7 @@
 #include "core/dtype.h"
 #include "vk_add_bf16_spv.h"
 #include "vk_attn_bf16_spv.h"
+#include "vk_attn_spark_bf16_spv.h"
 #include "vk_conv2d_bf16_spv.h"
 #include "vk_conv3d_bf16_spv.h"
 #include "vk_embed_bf16_spv.h"
@@ -251,6 +252,19 @@ struct AttnPush {
   std::uint32_t causal;
 };
 
+struct AttnSparkPush {
+  std::uint32_t q_len;
+  std::uint32_t kv_len;
+  std::uint32_t q_heads;
+  std::uint32_t kv_heads;
+  std::uint32_t head_dim;
+  float scale;
+  float inv_tau;
+  std::uint32_t causal;
+  std::uint32_t topk_tiles;
+  std::uint32_t sink_first;
+};
+
 }
 
 std::uint16_t pack_bf16(float value) noexcept { return host_dtype::float_to_bf16(value).bits; }
@@ -280,6 +294,7 @@ Kernels::Kernels(vk::Context& ctx)
                             k_max_batch_sets),
       gemm_w4a4_bf16_(ctx, vk_shaders::k_gemm_w4a4_bf16_spv, 7, sizeof(GemmW4a4Push), "main", k_max_batch_sets),
       attn_bf16_(ctx, vk_shaders::k_attn_bf16_spv, 4, sizeof(AttnPush), "main", k_max_batch_sets),
+      attn_spark_bf16_(ctx, vk_shaders::k_attn_spark_bf16_spv, 4, sizeof(AttnSparkPush), "main", k_max_batch_sets),
       sampler_f32_(ctx, vk_shaders::k_sampler_f32_spv, 3, sizeof(SamplerPush), "main", k_max_batch_sets),
       conv2d_bf16_(ctx, vk_shaders::k_conv2d_bf16_spv, 4, sizeof(Conv2dPush), "main", k_max_batch_sets),
       conv3d_bf16_(ctx, vk_shaders::k_conv3d_bf16_spv, 4, sizeof(Conv3dPush), "main", k_max_batch_sets),
@@ -827,6 +842,53 @@ void Kernels::record_attn_bf16(vk::Batch& batch, vk::BufferBinding q, vk::Buffer
   batch.track(&attn_bf16_);
   attn_bf16_.record_dispatch(batch.cmd(), bindings, std::uint32_t(params.q_len), std::uint32_t(params.q_heads), 1u,
                              &pc, sizeof(pc));
+}
+
+void Kernels::record_attn_spark_bf16(vk::Batch& batch, vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
+                                     vk::BufferBinding out, const AttnParams& params, const SparkParams& spark) {
+  constexpr int k_spark_tile = 64;
+  constexpr int k_max_tiles = 1024;
+  if (!spark.enabled || params.kv_len < spark.min_rows) {
+    record_attn_bf16(batch, q, k, v, out, params);
+    return;
+  }
+  const int num_tiles = (params.kv_len + k_spark_tile - 1) / k_spark_tile;
+  const int topk_tiles = std::max(1, static_cast<int>(std::ceil(double(spark.topk) * double(num_tiles))));
+  if (num_tiles <= topk_tiles || num_tiles > k_max_tiles) {
+    record_attn_bf16(batch, q, k, v, out, params);
+    return;
+  }
+  if (params.q_heads <= 0 || params.kv_heads <= 0 || (params.q_heads % params.kv_heads) != 0 ||
+      params.head_dim <= 0 || params.head_dim > 256 || (params.head_dim % 2) != 0) {
+    throw std::invalid_argument("vk_ops::attn_spark_bf16: invalid head dimensions");
+  }
+  const std::size_t q_bytes = std::size_t(params.q_len) * std::size_t(params.q_heads) * std::size_t(params.head_dim) *
+                              sizeof(std::uint16_t);
+  const std::size_t kv_bytes = std::size_t(params.kv_len) * std::size_t(params.kv_heads) *
+                               std::size_t(params.head_dim) * sizeof(std::uint16_t);
+  require_bytes(q, q_bytes, "attn_spark_bf16", "q");
+  require_bytes(k, kv_bytes, "attn_spark_bf16", "k");
+  require_bytes(v, kv_bytes, "attn_spark_bf16", "v");
+  require_bytes(out, q_bytes, "attn_spark_bf16", "out");
+
+  const float scale = params.scale > 0.0f ? params.scale : (1.0f / std::sqrt(static_cast<float>(params.head_dim)));
+  const float inv_tau = (spark.tau > 0.0f && std::isfinite(spark.tau)) ? (1.0f / spark.tau) : 1.0f;
+  const AttnSparkPush pc{
+      std::uint32_t(params.q_len),
+      std::uint32_t(params.kv_len),
+      std::uint32_t(params.q_heads),
+      std::uint32_t(params.kv_heads),
+      std::uint32_t(params.head_dim),
+      scale,
+      inv_tau,
+      params.causal ? 1u : 0u,
+      std::uint32_t(topk_tiles),
+      spark.sink_first ? 1u : 0u,
+  };
+  const std::array<vk::BufferBinding, 4> bindings = {{q, k, v, out}};
+  batch.track(&attn_spark_bf16_);
+  attn_spark_bf16_.record_dispatch(batch.cmd(), bindings, std::uint32_t(params.q_len), std::uint32_t(params.q_heads),
+                                   1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_sampler_step(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* a,

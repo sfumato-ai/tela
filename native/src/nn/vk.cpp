@@ -106,7 +106,7 @@ bool LinearW4A4::exists(const Safetensors& st, std::string_view stem) noexcept {
 }
 
 LinearW4A4 LinearW4A4::load(vk::Context& ctx, const Safetensors& st, std::string_view stem, int group_size,
-                            std::string_view bias_key) {
+                            std::string_view bias_key, const vk_lora::Stack* lora) {
   const std::string qk = join_key(stem, ".q_weight");
   const std::string sk = join_key(stem, ".w_scale");
   const std::string smk = join_key(stem, ".smooth_scale");
@@ -131,13 +131,16 @@ LinearW4A4 LinearW4A4::load(vk::Context& ctx, const Safetensors& st, std::string
     lin.lora_up = upload_bf16(ctx, st, luk);
   }
   if (!bias_key.empty() && st.has(bias_key)) lin.bias = upload_bf16(ctx, st, bias_key);
+  if (lora && !lora->empty()) {
+    lin.lora_branches = lora->upload_branches(ctx, stem, lin.out_features, lin.in_features, true);
+  }
   return lin;
 }
 
 std::size_t LinearW4A4::scratch_bytes(int rows, std::size_t align_bytes) const noexcept {
   const std::size_t xrot = round_up(std::size_t(rows) * std::size_t(in_features) * sizeof(float), align_bytes);
   const std::size_t lt = rank > 0 ? round_up(std::size_t(rows) * std::size_t(rank) * sizeof(BF16), align_bytes) : 0u;
-  return xrot + lt;
+  return xrot + lt + vk_lora::branches_scratch_bytes(lora_branches, rows, align_bytes);
 }
 
 void LinearW4A4::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, vk::BufferBinding x,
@@ -158,19 +161,46 @@ void LinearW4A4::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena
   ops.record_gemm_w4a4_bf16(batch, x_rot, vk_ops::whole(q_weight), vk_ops::whole(w_scale),
                             rank > 0 ? &lt : nullptr, rank > 0 ? &lu : nullptr, bias.valid() ? &b : nullptr, y, rows,
                             out_features, in_features, group_size, rank);
+  vk_lora::record_branches(batch, ops, arena, lora_branches, x, y, rows);
+}
+
+void Linear::attach_lora(vk::Context& ctx, const vk_lora::Stack* lora, std::string_view key, bool include_fold) {
+  if (lora && !lora->empty()) {
+    lora_branches = lora->upload_branches(ctx, key, out_features, in_features, include_fold);
+  }
+}
+
+std::size_t Linear::lora_scratch_bytes(int rows, std::size_t align_bytes) const noexcept {
+  return vk_lora::branches_scratch_bytes(lora_branches, rows, align_bytes);
 }
 
 Linear Linear::load_bf16(vk::Context& ctx, const Safetensors& st, std::string_view weight_key,
-                         std::string_view bias_key) {
+                         std::string_view bias_key, const vk_lora::Stack* lora) {
   Linear lin;
   lin.format = WeightFormat::bf16;
-  lin.weight = upload_bf16_tensor(ctx, st, weight_key, lin.out_features, lin.in_features);
+  const TensorView& tv = st.at(weight_key);
+  if (tv.shape.size() == 1) {
+    lin.out_features = static_cast<int>(tv.shape[0]);
+    lin.in_features = 1;
+  } else if (tv.shape.size() == 2) {
+    lin.out_features = static_cast<int>(tv.shape[0]);
+    lin.in_features = static_cast<int>(tv.shape[1]);
+  } else {
+    throw std::runtime_error(std::string(weight_key) + ": expected 1D or 2D tensor, got " + format_shape(tv.shape));
+  }
+  auto data = read_as<BF16>(st, weight_key);
+  if (lora && !lora->empty()) {
+    lora->fold_into_bf16(weight_key, data, lin.out_features, lin.in_features);
+    lin.attach_lora(ctx, lora, weight_key, false);
+  }
+  lin.weight = vk::Buffer(ctx, data.size() * sizeof(BF16), vk::MemoryUsage::device_local);
+  lin.weight.upload(ctx, data.data(), data.size() * sizeof(BF16));
   maybe_load_bias(ctx, st, bias_key, lin.out_features, lin.bias);
   return lin;
 }
 
 Linear Linear::load_int8(vk::Context& ctx, const Safetensors& st, std::string_view weight_key,
-                         std::string_view scale_key, std::string_view bias_key) {
+                         std::string_view scale_key, std::string_view bias_key, const vk_lora::Stack* lora) {
   const TensorView& tv = st.at(weight_key);
   if (tv.dtype != Dtype::i8 || tv.shape.size() != 2) {
     throw std::runtime_error(std::string(weight_key) + ": expected 2D I8 weight tensor");
@@ -182,11 +212,13 @@ Linear Linear::load_int8(vk::Context& ctx, const Safetensors& st, std::string_vi
   lin.weight = upload_raw_tensor(ctx, st, weight_key);
   lin.scale = upload_f32_tensor(ctx, st, scale_key);
   maybe_load_bias(ctx, st, bias_key, lin.out_features, lin.bias);
+  lin.attach_lora(ctx, lora, weight_key, true);
   return lin;
 }
 
 Linear Linear::load_int4(vk::Context& ctx, const Safetensors& st, std::string_view weight_key,
-                         std::string_view scale_key, int group_size, std::string_view bias_key) {
+                         std::string_view scale_key, int group_size, std::string_view bias_key,
+                         const vk_lora::Stack* lora) {
   if (group_size <= 0) throw std::invalid_argument("vk_nn::Linear::load_int4: group_size must be positive");
   const TensorView& sv = st.at(scale_key);
   if (sv.shape.size() != 2) throw std::runtime_error(std::string(scale_key) + ": expected 2D scale tensor");
@@ -198,11 +230,13 @@ Linear Linear::load_int4(vk::Context& ctx, const Safetensors& st, std::string_vi
   lin.weight = upload_raw_tensor(ctx, st, weight_key);
   lin.scale = upload_f32_tensor(ctx, st, scale_key);
   maybe_load_bias(ctx, st, bias_key, lin.out_features, lin.bias);
+  lin.attach_lora(ctx, lora, weight_key, true);
   return lin;
 }
 
 Linear Linear::load_nvfp4(vk::Context& ctx, const Safetensors& st, std::string_view weight_key,
-                          std::string_view block_scale_key, float global_scale, std::string_view bias_key) {
+                          std::string_view block_scale_key, float global_scale, std::string_view bias_key,
+                          const vk_lora::Stack* lora) {
   const TensorView& bsv = st.at(block_scale_key);
   if (bsv.shape.size() != 2) {
     throw std::runtime_error(std::string(block_scale_key) + ": expected 2D block_scale tensor");
@@ -215,25 +249,26 @@ Linear Linear::load_nvfp4(vk::Context& ctx, const Safetensors& st, std::string_v
   lin.weight = upload_raw_tensor(ctx, st, weight_key);
   lin.scale = upload_raw_tensor(ctx, st, block_scale_key);
   maybe_load_bias(ctx, st, bias_key, lin.out_features, lin.bias);
+  lin.attach_lora(ctx, lora, weight_key, true);
   return lin;
 }
 
 Linear Linear::load_auto(vk::Context& ctx, const Safetensors& st, std::string_view prefix, WeightFormat fmt,
-                         int group_size, float global_scale) {
+                         int group_size, float global_scale, const vk_lora::Stack* lora) {
   const std::string wk = join_key(prefix, ".weight");
   const std::string bk = join_key(prefix, ".bias");
   switch (fmt) {
     case WeightFormat::bf16:
-      return load_bf16(ctx, st, wk, bk);
+      return load_bf16(ctx, st, wk, bk, lora);
     case WeightFormat::int8:
-      return load_int8(ctx, st, wk, join_key(prefix, ".weight_scale"), bk);
+      return load_int8(ctx, st, wk, join_key(prefix, ".weight_scale"), bk, lora);
     case WeightFormat::int4:
-      return load_int4(ctx, st, wk, join_key(prefix, ".weight_scale"), group_size, bk);
+      return load_int4(ctx, st, wk, join_key(prefix, ".weight_scale"), group_size, bk, lora);
     case WeightFormat::nvfp4: {
       float gs = global_scale;
       const std::string gsk = join_key(prefix, ".weight_global_scale");
       if (st.has(gsk)) gs = static_cast<float>(read_scalar_f64(st, gsk));
-      return load_nvfp4(ctx, st, wk, join_key(prefix, ".weight_scale"), gs, bk);
+      return load_nvfp4(ctx, st, wk, join_key(prefix, ".weight_scale"), gs, bk, lora);
     }
     case WeightFormat::w4a4:
       throw std::invalid_argument("vk_nn::Linear::load_auto: use LinearW4A4::load for w4a4 weights");
@@ -241,7 +276,8 @@ Linear Linear::load_auto(vk::Context& ctx, const Safetensors& st, std::string_vi
   throw std::invalid_argument("vk_nn::Linear::load_auto: unsupported format");
 }
 
-void Linear::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::BufferBinding x, vk::BufferBinding y, int rows) const {
+void Linear::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::BufferBinding x, vk::BufferBinding y, int rows,
+                    vk::Arena* arena) const {
   const vk::BufferBinding bias_b = vk_ops::whole(bias);
   const vk::BufferBinding* bias_ptr = has_bias() ? &bias_b : nullptr;
   switch (format) {
@@ -262,6 +298,10 @@ void Linear::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::BufferBinding x,
       break;
     case WeightFormat::w4a4:
       throw std::invalid_argument("vk_nn::Linear::record: use LinearW4A4::record for w4a4 weights");
+  }
+  if (!lora_branches.empty()) {
+    if (!arena) throw std::invalid_argument("vk_nn::Linear::record: arena required for LoRA branches");
+    vk_lora::record_branches(batch, ops, *arena, lora_branches, x, y, rows);
   }
 }
 
@@ -288,7 +328,7 @@ void KVCache::advance(int tokens) {
 }
 
 TransformerBlock TransformerBlock::load(vk::Context& ctx, const Safetensors& st, std::string_view prefix,
-                                        const BlockConfig& cfg) {
+                                        const BlockConfig& cfg, const vk_lora::Stack* lora) {
   if (cfg.hidden <= 0 || cfg.intermediate <= 0 || cfg.q_heads <= 0 || cfg.kv_heads <= 0 || cfg.head_dim <= 0) {
     throw std::invalid_argument("vk_nn::TransformerBlock: invalid config dimensions");
   }
@@ -311,10 +351,10 @@ TransformerBlock TransformerBlock::load(vk::Context& ctx, const Safetensors& st,
                                      ? join_key(prefix, "mlp.")
                                      : std::string(prefix);
 
-  blk.q_proj = Linear::load_auto(ctx, st, attn_prefix + "q_proj", cfg.format, cfg.int4_group_size);
-  blk.k_proj = Linear::load_auto(ctx, st, attn_prefix + "k_proj", cfg.format, cfg.int4_group_size);
-  blk.v_proj = Linear::load_auto(ctx, st, attn_prefix + "v_proj", cfg.format, cfg.int4_group_size);
-  blk.o_proj = Linear::load_auto(ctx, st, attn_prefix + "o_proj", cfg.format, cfg.int4_group_size);
+  blk.q_proj = Linear::load_auto(ctx, st, attn_prefix + "q_proj", cfg.format, cfg.int4_group_size, 1.0f, lora);
+  blk.k_proj = Linear::load_auto(ctx, st, attn_prefix + "k_proj", cfg.format, cfg.int4_group_size, 1.0f, lora);
+  blk.v_proj = Linear::load_auto(ctx, st, attn_prefix + "v_proj", cfg.format, cfg.int4_group_size, 1.0f, lora);
+  blk.o_proj = Linear::load_auto(ctx, st, attn_prefix + "o_proj", cfg.format, cfg.int4_group_size, 1.0f, lora);
 
   if (cfg.has_qk_norm) {
     const std::string qn_key = attn_prefix + "q_norm.weight";
@@ -328,8 +368,8 @@ TransformerBlock TransformerBlock::load(vk::Context& ctx, const Safetensors& st,
   blk.norm2_w = upload_bf16_tensor(ctx, st, n2_key, d0, d1);
   if (d0 != cfg.hidden) throw std::runtime_error("vk_nn::TransformerBlock: norm2 weight dim mismatch");
 
-  blk.gate_up_proj = Linear::load_auto(ctx, st, mlp_prefix + "gate_up_proj", cfg.format, cfg.int4_group_size);
-  blk.down_proj = Linear::load_auto(ctx, st, mlp_prefix + "down_proj", cfg.format, cfg.int4_group_size);
+  blk.gate_up_proj = Linear::load_auto(ctx, st, mlp_prefix + "gate_up_proj", cfg.format, cfg.int4_group_size, 1.0f, lora);
+  blk.down_proj = Linear::load_auto(ctx, st, mlp_prefix + "down_proj", cfg.format, cfg.int4_group_size, 1.0f, lora);
   return blk;
 }
 
@@ -341,13 +381,20 @@ std::size_t TransformerBlock::scratch_bytes(int seq_len, std::size_t align_bytes
   const std::size_t kv_bytes = round_up(t * std::size_t(cfg.kv_heads * cfg.head_dim) * sizeof(BF16), align_bytes);
   const std::size_t gu_bytes = round_up(t * std::size_t(cfg.intermediate) * 2u * sizeof(BF16), align_bytes);
   const std::size_t mid_bytes = round_up(t * std::size_t(cfg.intermediate) * sizeof(BF16), align_bytes);
-  const std::size_t attn_phase = h_bytes + q_bytes + kv_bytes + kv_bytes + q_bytes;
-  const std::size_t mlp_phase = h_bytes + gu_bytes + mid_bytes;
+  const std::size_t lora_ws = std::max({q_proj.lora_scratch_bytes(seq_len, align_bytes),
+                                        k_proj.lora_scratch_bytes(seq_len, align_bytes),
+                                        v_proj.lora_scratch_bytes(seq_len, align_bytes),
+                                        o_proj.lora_scratch_bytes(seq_len, align_bytes),
+                                        gate_up_proj.lora_scratch_bytes(seq_len, align_bytes),
+                                        down_proj.lora_scratch_bytes(seq_len, align_bytes)});
+  const std::size_t attn_phase = h_bytes + q_bytes + kv_bytes + kv_bytes + q_bytes + lora_ws;
+  const std::size_t mlp_phase = h_bytes + gu_bytes + mid_bytes + lora_ws;
   return std::max(attn_phase, mlp_phase) + align_bytes;
 }
 
 void TransformerBlock::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, vk::BufferBinding hidden,
-                              int seq_len, int pos_offset, KVCache* kv_cache, int layer_idx) const {
+                              int seq_len, int pos_offset, KVCache* kv_cache, int layer_idx,
+                              const vk_ops::SparkParams* spark) const {
   if (seq_len <= 0) return;
   const std::size_t t = std::size_t(seq_len);
   const std::size_t h_bytes = t * std::size_t(cfg.hidden) * sizeof(BF16);
@@ -374,9 +421,9 @@ void TransformerBlock::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena&
                             cfg.rms_eps);
     batch.barrier();
 
-    q_proj.record(batch, ops, norm_out, q, seq_len);
-    k_proj.record(batch, ops, norm_out, k, seq_len);
-    v_proj.record(batch, ops, norm_out, v, seq_len);
+    q_proj.record(batch, ops, norm_out, q, seq_len, &arena);
+    k_proj.record(batch, ops, norm_out, k, seq_len, &arena);
+    v_proj.record(batch, ops, norm_out, v, seq_len, &arena);
     batch.barrier();
 
     if (cfg.has_qk_norm && q_norm_w.valid() && k_norm_w.valid()) {
@@ -415,10 +462,14 @@ void TransformerBlock::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena&
     ap.kv_heads = cfg.kv_heads;
     ap.head_dim = cfg.head_dim;
     ap.causal = cfg.causal;
-    ops.record_attn_bf16(batch, q, k_attn, v_attn, attn_out, ap);
+    if (spark && spark->enabled) {
+      ops.record_attn_spark_bf16(batch, q, k_attn, v_attn, attn_out, ap, *spark);
+    } else {
+      ops.record_attn_bf16(batch, q, k_attn, v_attn, attn_out, ap);
+    }
     batch.barrier();
 
-    o_proj.record(batch, ops, attn_out, norm_out, seq_len);
+    o_proj.record(batch, ops, attn_out, norm_out, seq_len, &arena);
     batch.barrier();
 
     ops.record_add_bf16(batch, hidden, norm_out, t * std::size_t(cfg.hidden));
@@ -436,13 +487,13 @@ void TransformerBlock::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena&
                             cfg.rms_eps);
     batch.barrier();
 
-    gate_up_proj.record(batch, ops, norm_out, gate_up, seq_len);
+    gate_up_proj.record(batch, ops, norm_out, gate_up, seq_len, &arena);
     batch.barrier();
 
     ops.record_swiglu_bf16(batch, gate_up, mid, seq_len, cfg.intermediate);
     batch.barrier();
 
-    down_proj.record(batch, ops, mid, norm_out, seq_len);
+    down_proj.record(batch, ops, mid, norm_out, seq_len, &arena);
     batch.barrier();
 
     ops.record_add_bf16(batch, hidden, norm_out, t * std::size_t(cfg.hidden));

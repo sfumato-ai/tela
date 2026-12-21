@@ -134,17 +134,17 @@ Config Config::probe(const Safetensors& st) {
 }
 
 Pipeline Pipeline::load(vk::Context& ctx, const std::filesystem::path& path, vk_nn::WeightFormat format,
-                        int int4_group_size) {
+                        int int4_group_size, const vk_lora::Stack* lora) {
   Safetensors st(path);
   Pipeline p;
   p.cfg_ = Config::probe(st);
   p.cfg_.format = format;
   p.cfg_.int4_group_size = int4_group_size;
 
-  p.proj_in_ = vk_nn::Linear::load_bf16(ctx, st, "dit.proj_in.weight", "dit.proj_in.bias");
-  p.time_proj_ = vk_nn::Linear::load_bf16(ctx, st, "dit.time_proj.weight", "dit.time_proj.bias");
+  p.proj_in_ = vk_nn::Linear::load_bf16(ctx, st, "dit.proj_in.weight", "dit.proj_in.bias", lora);
+  p.time_proj_ = vk_nn::Linear::load_bf16(ctx, st, "dit.time_proj.weight", "dit.time_proj.bias", lora);
   p.final_norm_ = upload_bf16(ctx, st, "dit.final_norm.weight");
-  p.proj_out_ = vk_nn::Linear::load_bf16(ctx, st, "dit.proj_out.weight", "dit.proj_out.bias");
+  p.proj_out_ = vk_nn::Linear::load_bf16(ctx, st, "dit.proj_out.weight", "dit.proj_out.bias", lora);
 
   vk_nn::BlockConfig bcfg;
   bcfg.hidden = p.cfg_.hidden;
@@ -161,7 +161,7 @@ Pipeline Pipeline::load(vk::Context& ctx, const std::filesystem::path& path, vk_
 
   p.blocks_.reserve(std::size_t(p.cfg_.layers));
   for (int i = 0; i < p.cfg_.layers; ++i) {
-    p.blocks_.push_back(vk_nn::TransformerBlock::load(ctx, st, "dit.blocks." + std::to_string(i) + ".", bcfg));
+    p.blocks_.push_back(vk_nn::TransformerBlock::load(ctx, st, "dit.blocks." + std::to_string(i) + ".", bcfg, lora));
   }
 
   p.vae_conv_in_w_ = upload_bf16(ctx, st, "vae.conv_in.weight");
@@ -179,7 +179,7 @@ Pipeline Pipeline::load(vk::Context& ctx, const std::filesystem::path& path, vk_
 
 void Pipeline::run_dit_pass(vk::Context& ctx, vk_ops::Kernels& ops, vk::Arena& arena, const vk::Buffer& x_lat,
                             vk::Buffer& v_out, const std::vector<float>& t_embed, const std::vector<float>& cond_add,
-                            int frames, int lat_h, int lat_w) const {
+                            int frames, int lat_h, int lat_w, const vk_ops::SparkParams* spark) const {
   const int p = cfg_.patch_size;
   const int pdim = cfg_.latent_channels * p * p;
   const int tokens = frames * (lat_h / p) * (lat_w / p);
@@ -211,8 +211,8 @@ void Pipeline::run_dit_pass(vk::Context& ctx, vk_ops::Kernels& ops, vk::Arena& a
   ops.record_patchify(batch, vk_ops::whole(x_lat), tok, frames, cfg_.latent_channels, lat_h, lat_w, p);
   batch.barrier();
 
-  proj_in_.record(batch, ops, tok, hidden, tokens);
-  time_proj_.record(batch, ops, vk_ops::whole(d_temb), t_hidden, 1);
+  proj_in_.record(batch, ops, tok, hidden, tokens, &arena);
+  time_proj_.record(batch, ops, vk_ops::whole(d_temb), t_hidden, 1, &arena);
   batch.barrier();
 
   for (int t = 0; t < tokens; ++t) {
@@ -224,7 +224,7 @@ void Pipeline::run_dit_pass(vk::Context& ctx, vk_ops::Kernels& ops, vk::Arena& a
   batch.barrier();
 
   for (int i = 0; i < static_cast<int>(blocks_.size()); ++i) {
-    blocks_[std::size_t(i)].record(batch, ops, arena, hidden, tokens, 0);
+    blocks_[std::size_t(i)].record(batch, ops, arena, hidden, tokens, 0, nullptr, 0, spark);
   }
 
   const vk::BufferBinding fnw = vk_ops::whole(final_norm_);
@@ -232,7 +232,7 @@ void Pipeline::run_dit_pass(vk::Context& ctx, vk_ops::Kernels& ops, vk::Arena& a
                           cfg_.rms_eps);
   batch.barrier();
 
-  proj_out_.record(batch, ops, norm_tmp, pred_tok, tokens);
+  proj_out_.record(batch, ops, norm_tmp, pred_tok, tokens, &arena);
   batch.barrier();
 
   ops.record_unpatchify(batch, pred_tok, vk_ops::whole(v_out), frames, cfg_.latent_channels, lat_h, lat_w, p);
@@ -267,22 +267,26 @@ RenderOutput Pipeline::render(vk::Context& ctx, vk_ops::Kernels& ops, const Rend
   const std::size_t al = ctx.info().min_storage_buffer_align;
   std::size_t dit_scratch = 0;
   for (const auto& blk : blocks_) dit_scratch = std::max(dit_scratch, blk.scratch_bytes(tokens, al));
+  dit_scratch += std::max({proj_in_.lora_scratch_bytes(tokens, al), time_proj_.lora_scratch_bytes(1, al),
+                           proj_out_.lora_scratch_bytes(tokens, al)});
   dit_scratch += std::size_t(tokens) * (std::size_t(cfg_.hidden) * 2u + std::size_t(cfg_.latent_channels * p * p) * 2u) *
                      sizeof(BF16) +
                  std::size_t(cfg_.hidden) * sizeof(BF16) + al * 8u;
   vk::Arena arena(ctx, dit_scratch, vk::MemoryUsage::device_local);
 
   const std::vector<float> sigmas = make_sigmas(req.steps, req.shift);
+  const int warmup_steps = req.spark.enabled ? static_cast<int>(std::floor(req.spark.warmup * float(req.steps))) : 0;
   const auto t_dit0 = std::chrono::steady_clock::now();
   for (int s = 0; s < req.steps; ++s) {
     const float sigma_t = sigmas[std::size_t(s)];
     const float sigma_next = sigmas[std::size_t(s + 1)];
     const float dt = sigma_next - sigma_t;
     const auto t_emb = make_sinusoidal_time(sigma_t);
+    const vk_ops::SparkParams* step_spark = (req.spark.enabled && s >= warmup_steps) ? &req.spark : nullptr;
 
-    run_dit_pass(ctx, ops, arena, d_x, d_v, t_emb, req.cond_bias, req.frames, lat_h, lat_w);
+    run_dit_pass(ctx, ops, arena, d_x, d_v, t_emb, req.cond_bias, req.frames, lat_h, lat_w, step_spark);
     if (use_cfg) {
-      run_dit_pass(ctx, ops, arena, d_x, d_vu, t_emb, req.uncond_bias, req.frames, lat_h, lat_w);
+      run_dit_pass(ctx, ops, arena, d_x, d_vu, t_emb, req.uncond_bias, req.frames, lat_h, lat_w, step_spark);
       vk::Batch batch(ctx);
       ops.record_cfg_combine(batch, vk_ops::whole(d_v), vk_ops::whole(d_vu), lat_elems, req.cfg_scale);
       batch.submit();

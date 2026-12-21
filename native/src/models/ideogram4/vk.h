@@ -47,13 +47,13 @@ class Dit {
   Dit(Dit&&) noexcept = default;
   Dit& operator=(Dit&&) noexcept = default;
 
-  static Dit load(vk::Context& ctx, const std::filesystem::path& path);
-  static Dit load(vk::Context& ctx, const Safetensors& st);
+  static Dit load(vk::Context& ctx, const std::filesystem::path& path, const vk_lora::Stack* lora = nullptr);
+  static Dit load(vk::Context& ctx, const Safetensors& st, const vk_lora::Stack* lora = nullptr);
 
   const Config& config() const noexcept { return cfg_; }
   std::vector<float> forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, const std::vector<float>& z_tokens,
                                     const std::vector<float>& llm_cond, int grid_h, int grid_w,
-                                    float timestep = 0.5f) const;
+                                    float timestep = 0.5f, const vk_ops::SparkParams* spark = nullptr) const;
 
  private:
   Config cfg_{};

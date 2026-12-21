@@ -52,15 +52,18 @@ class Dit {
   Dit(Dit&&) noexcept = default;
   Dit& operator=(Dit&&) noexcept = default;
 
-  static Dit load(vk::Context& ctx, const std::filesystem::path& path, int max_blocks = -1);
-  static Dit load(vk::Context& ctx, const Safetensors& st, int max_blocks = -1);
+  static Dit load(vk::Context& ctx, const std::filesystem::path& path, int max_blocks = -1,
+                  const vk_lora::Stack* lora = nullptr);
+  static Dit load(vk::Context& ctx, const Safetensors& st, int max_blocks = -1,
+                  const vk_lora::Stack* lora = nullptr);
 
   const Config& config() const noexcept { return cfg_; }
   int loaded_blocks() const noexcept { return static_cast<int>(blocks_.size()); }
 
   std::vector<float> forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, const std::vector<float>& video_lat_cthw,
                                     const std::vector<float>& text_cond, int frames, int h_lat, int w_lat,
-                                    float sigma = 1.0f, int pdd_step = 0) const;
+                                    float sigma = 1.0f, int pdd_step = 0,
+                                    const vk_ops::SparkParams* spark = nullptr) const;
 
  private:
   Config cfg_{};

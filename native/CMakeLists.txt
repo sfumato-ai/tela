@@ -147,6 +147,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     hadamard_smooth_bf16
     gemm_w4a4_bf16
     attn_bf16
+    attn_spark_bf16
     sampler_f32
     conv2d_bf16
     conv3d_bf16
@@ -283,6 +284,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
 
   add_library(tela_vk_kernels STATIC
     src/kernels/vk/ops.cpp
+    src/lora/vk.cpp
     src/nn/vk.cpp
     src/models/qwen3vl/vk.cpp
     src/models/diffusion_vk.cpp

@@ -41,6 +41,7 @@ struct RenderRequest {
   float cfg_scale = 1.0f;
   std::vector<float> cond_bias{};
   std::vector<float> uncond_bias{};
+  vk_ops::SparkParams spark{};
 };
 
 struct RenderOutput {
@@ -66,7 +67,8 @@ class Pipeline {
   Pipeline& operator=(Pipeline&&) noexcept = default;
 
   static Pipeline load(vk::Context& ctx, const std::filesystem::path& path,
-                       vk_nn::WeightFormat format = vk_nn::WeightFormat::bf16, int int4_group_size = 32);
+                       vk_nn::WeightFormat format = vk_nn::WeightFormat::bf16, int int4_group_size = 32,
+                       const vk_lora::Stack* lora = nullptr);
 
   const Config& config() const noexcept { return cfg_; }
   RenderOutput render(vk::Context& ctx, vk_ops::Kernels& ops, const RenderRequest& req) const;
@@ -74,7 +76,7 @@ class Pipeline {
  private:
   void run_dit_pass(vk::Context& ctx, vk_ops::Kernels& ops, vk::Arena& arena, const vk::Buffer& x_lat,
                     vk::Buffer& v_out, const std::vector<float>& t_embed, const std::vector<float>& cond_add,
-                    int frames, int lat_h, int lat_w) const;
+                    int frames, int lat_h, int lat_w, const vk_ops::SparkParams* spark) const;
 
   Config cfg_{};
   vk_nn::Linear proj_in_{};

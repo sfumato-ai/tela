@@ -3,6 +3,7 @@
 #include "core/safetensors.h"
 #include "core/vk.h"
 #include "kernels/vk/ops.h"
+#include "lora/vk.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -31,11 +32,12 @@ struct LinearW4A4 {
   vk::Buffer lora_down{};
   vk::Buffer lora_up{};
   vk::Buffer bias{};
+  std::vector<vk_lora::GpuBranch> lora_branches;
 
   bool valid() const noexcept { return q_weight.valid() && w_scale.valid(); }
   static bool exists(const Safetensors& st, std::string_view stem) noexcept;
   static LinearW4A4 load(vk::Context& ctx, const Safetensors& st, std::string_view stem, int group_size = 256,
-                         std::string_view bias_key = {});
+                         std::string_view bias_key = {}, const vk_lora::Stack* lora = nullptr);
   std::size_t scratch_bytes(int rows, std::size_t align_bytes = 256) const noexcept;
   void record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, vk::BufferBinding x, vk::BufferBinding y,
               int rows) const;
@@ -50,22 +52,29 @@ struct Linear {
   vk::Buffer weight{};
   vk::Buffer scale{};
   vk::Buffer bias{};
+  std::vector<vk_lora::GpuBranch> lora_branches;
 
   bool valid() const noexcept { return weight.valid(); }
   bool has_bias() const noexcept { return bias.valid(); }
+  void attach_lora(vk::Context& ctx, const vk_lora::Stack* lora, std::string_view key, bool include_fold);
 
   static Linear load_bf16(vk::Context& ctx, const Safetensors& st, std::string_view weight_key,
-                          std::string_view bias_key = {});
+                          std::string_view bias_key = {}, const vk_lora::Stack* lora = nullptr);
   static Linear load_int8(vk::Context& ctx, const Safetensors& st, std::string_view weight_key,
-                          std::string_view scale_key, std::string_view bias_key = {});
+                          std::string_view scale_key, std::string_view bias_key = {},
+                          const vk_lora::Stack* lora = nullptr);
   static Linear load_int4(vk::Context& ctx, const Safetensors& st, std::string_view weight_key,
-                          std::string_view scale_key, int group_size, std::string_view bias_key = {});
+                          std::string_view scale_key, int group_size, std::string_view bias_key = {},
+                          const vk_lora::Stack* lora = nullptr);
   static Linear load_nvfp4(vk::Context& ctx, const Safetensors& st, std::string_view weight_key,
-                           std::string_view block_scale_key, float global_scale, std::string_view bias_key = {});
+                           std::string_view block_scale_key, float global_scale, std::string_view bias_key = {},
+                           const vk_lora::Stack* lora = nullptr);
   static Linear load_auto(vk::Context& ctx, const Safetensors& st, std::string_view prefix, WeightFormat fmt,
-                          int group_size = 32, float global_scale = 1.0f);
+                          int group_size = 32, float global_scale = 1.0f, const vk_lora::Stack* lora = nullptr);
 
-  void record(vk::Batch& batch, vk_ops::Kernels& ops, vk::BufferBinding x, vk::BufferBinding y, int rows) const;
+  std::size_t lora_scratch_bytes(int rows, std::size_t align_bytes = 256) const noexcept;
+  void record(vk::Batch& batch, vk_ops::Kernels& ops, vk::BufferBinding x, vk::BufferBinding y, int rows,
+              vk::Arena* arena = nullptr) const;
 };
 
 struct BlockConfig {
@@ -126,7 +135,7 @@ struct TransformerBlock {
   Linear down_proj{};
 
   static TransformerBlock load(vk::Context& ctx, const Safetensors& st, std::string_view prefix,
-                               const BlockConfig& cfg);
+                               const BlockConfig& cfg, const vk_lora::Stack* lora = nullptr);
   static TransformerBlock load_bf16(vk::Context& ctx, const Safetensors& st, std::string_view prefix,
                                     const BlockConfig& cfg) {
     BlockConfig c = cfg;
@@ -136,7 +145,8 @@ struct TransformerBlock {
 
   std::size_t scratch_bytes(int seq_len, std::size_t align_bytes = 256) const noexcept;
   void record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, vk::BufferBinding hidden, int seq_len,
-              int pos_offset = 0, KVCache* kv_cache = nullptr, int layer_idx = 0) const;
+              int pos_offset = 0, KVCache* kv_cache = nullptr, int layer_idx = 0,
+              const vk_ops::SparkParams* spark = nullptr) const;
 };
 
 }

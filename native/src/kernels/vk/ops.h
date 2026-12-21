@@ -37,6 +37,15 @@ struct AttnParams {
   bool causal = false;
 };
 
+struct SparkParams {
+  bool enabled = false;
+  float warmup = 0.2f;
+  int min_rows = 12288;
+  float topk = 0.2f;
+  float tau = 1.0f;
+  bool sink_first = true;
+};
+
 struct LayerNormParams {
   int rows = 0;
   int cols = 0;
@@ -179,6 +188,9 @@ class Kernels {
   void record_attn_bf16(vk::Batch& batch, vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
                         vk::BufferBinding out, const AttnParams& params);
 
+  void record_attn_spark_bf16(vk::Batch& batch, vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
+                              vk::BufferBinding out, const AttnParams& params, const SparkParams& spark);
+
   void record_sampler_step(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* a,
                            const vk::BufferBinding* b, std::size_t count, float c0, float c1, float c2);
 
@@ -267,6 +279,7 @@ class Kernels {
   vk::ComputePipeline hadamard_smooth_bf16_;
   vk::ComputePipeline gemm_w4a4_bf16_;
   vk::ComputePipeline attn_bf16_;
+  vk::ComputePipeline attn_spark_bf16_;
   vk::ComputePipeline sampler_f32_;
   vk::ComputePipeline conv2d_bf16_;
   vk::ComputePipeline conv3d_bf16_;

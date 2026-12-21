@@ -6,6 +6,7 @@
 #include "core/vk.h"
 #include "engine/media.h"
 #include "kernels/vk/ops.h"
+#include "lora/vk.h"
 #include "models/diffusion_vk.h"
 #include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
@@ -44,6 +45,9 @@ constexpr std::string_view k_render_usage =
     "usage: tela render --checkpoint <model.safetensors> -o <out.png|out.mp4|out.safetensors>\n"
     "                   [--width <w>] [--height <h>] [--frames <n>] [--steps <n>] [--seed <n>]\n"
     "                   [--shift <f>] [--cfg <f>] [--fps <f>] [--quant bf16|int8|int4|nvfp4] [--group-size <n>]\n"
+    "                   [--spark[=on|off]] [--spark-warmup <f>] [--spark-min-rows <n>] [--spark-topk <f>]\n"
+    "                   [--spark-tau <f>] [--spark-reblock-reuse[=on|off]]\n"
+    "                   [--lora <file>[:<strength>[:fold|branch]] | --lora off|none]...\n"
     "                   [--vae <vae.safetensors>] [--text-encoder <qwen3vl.safetensors>]\n"
     "                   [--tokens <id0,id1,...|@file>] [--kv-cache] [--device <n>]\n"
     "note:  Supports Vulkan diffusion_vk (PNG/MP4/safetensors), upstream DiT families\n"
@@ -142,6 +146,9 @@ int run(const std::vector<std::string>& args) {
   float cfg_scale = 1.0f;
   double fps = 24.0;
   bool use_kv_cache = false;
+  vk_ops::SparkParams spark{};
+  bool spark_reblock_reuse = true;
+  std::vector<vk_lora::FileSpec> lora_specs;
 
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string_view arg = args[i];
@@ -199,6 +206,43 @@ int run(const std::vector<std::string>& args) {
       fps = parse::number<double>("--fps", v, v);
     } else if (flag == "--kv-cache") {
       use_kv_cache = eq == std::string_view::npos ? true : parse::toggle("kv-cache", need_val());
+    } else if (flag == "--spark") {
+      spark.enabled = eq == std::string_view::npos ? true : parse::toggle("spark", need_val());
+    } else if (flag == "--spark-warmup") {
+      const std::string v = need_val();
+      spark.warmup = parse::number<float>("--spark-warmup", v, v);
+      if (!std::isfinite(spark.warmup) || spark.warmup < 0.0f || spark.warmup > 1.0f) {
+        throw std::runtime_error("render: --spark-warmup must be in [0, 1]");
+      }
+    } else if (flag == "--spark-min-rows") {
+      const std::string v = need_val();
+      spark.min_rows = parse::number<int>("--spark-min-rows", v, v);
+      if (spark.min_rows < 0) {
+        throw std::runtime_error("render: --spark-min-rows must be >= 0");
+      }
+    } else if (flag == "--spark-topk") {
+      const std::string v = need_val();
+      spark.topk = parse::number<float>("--spark-topk", v, v);
+      if (!std::isfinite(spark.topk) || spark.topk <= 0.0f || spark.topk >= 1.0f) {
+        throw std::runtime_error("render: --spark-topk must be in (0, 1)");
+      }
+    } else if (flag == "--spark-tau") {
+      const std::string v = need_val();
+      spark.tau = parse::number<float>("--spark-tau", v, v);
+      if (!std::isfinite(spark.tau) || spark.tau <= 0.0f) {
+        throw std::runtime_error("render: --spark-tau must be > 0 and finite");
+      }
+    } else if (flag == "--spark-reblock-reuse") {
+      spark_reblock_reuse = eq == std::string_view::npos ? true : parse::toggle("spark-reblock-reuse", need_val());
+      (void)spark_reblock_reuse;
+    } else if (flag == "--lora") {
+      const std::string v = need_val();
+      const std::string vl = parse::ascii_lower(v);
+      if (vl == "off" || vl == "none") {
+        lora_specs.clear();
+      } else {
+        lora_specs.push_back(vk_lora::parse_spec(v));
+      }
     } else if (flag == "--prompt") {
       (void)need_val();
     } else {
@@ -225,8 +269,21 @@ int run(const std::vector<std::string>& args) {
     is_relayvsr = !is_diffusion && !is_h3 && !is_ideogram4 && !is_seedvr2 && relayvsr_vk::Config::matches(probe);
   }
 
+  const vk_lora::Stack lora_stack = lora_specs.empty() ? vk_lora::Stack{} : vk_lora::Stack::load(lora_specs);
+  const vk_lora::Stack* lora_ptr = lora_stack.empty() ? nullptr : &lora_stack;
+  if (!lora_specs.empty() && lora_stack.empty()) {
+    std::fprintf(stderr, "render: warning: loaded 0 matching LoRA pairs from %zu spec(s)\n", lora_specs.size());
+  }
+
   vk::Context ctx(device);
   vk_ops::Kernels ops(ctx);
+
+  auto step_spark = [&](int step_idx, int total_steps) -> const vk_ops::SparkParams* {
+    if (!spark.enabled) return nullptr;
+    const int n_st = std::max(1, total_steps);
+    if (double(step_idx) < std::floor(double(spark.warmup) * double(n_st))) return nullptr;
+    return &spark;
+  };
 
   auto make_noise = [](std::size_t n, std::uint64_t sd) {
     std::mt19937_64 rng(sd);
@@ -269,17 +326,20 @@ int run(const std::vector<std::string>& args) {
         {"backend", "vulkan"},
         {"family", std::string(family)},
         {"steps", std::to_string(n_steps)},
+        {"spark", spark.enabled ? "on" : "off"},
+        {"lora_pairs", std::to_string(lora_stack.pair_count())},
         {"device", ctx.info().name},
     };
     write_safetensors(output, tensors, meta);
-    std::printf("saved %s (family=%s, steps=%d, load=%.1f ms, dit=%.2f ms, gpu=%s)\n", output.string().c_str(),
-                std::string(family).c_str(), n_steps, load_ms, run_ms, ctx.info().name.c_str());
+    std::printf("saved %s (family=%s, steps=%d, spark=%s, lora=%zu, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
+                output.string().c_str(), std::string(family).c_str(), n_steps, spark.enabled ? "on" : "off",
+                lora_stack.pair_count(), load_ms, run_ms, ctx.info().name.c_str());
     return 0;
   };
 
   if (is_h3) {
     const auto t0 = std::chrono::steady_clock::now();
-    const auto dit = h3_vk::Dit::load(ctx, checkpoint);
+    const auto dit = h3_vk::Dit::load(ctx, checkpoint, -1, lora_ptr);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const int lat_c = dit.config().video_in / 4;
     const int lh = std::max(2, height / 16), lw = std::max(2, width / 16);
@@ -287,9 +347,11 @@ int run(const std::vector<std::string>& args) {
     const auto sigmas = make_sigmas(steps, shift);
     std::vector<float> lat = make_noise(std::size_t(lat_c) * frames * lh * lw, seed);
     const auto tr = std::chrono::steady_clock::now();
-    for (int s = 0; s < std::max(1, steps); ++s) {
+    const int n_steps = std::max(1, steps);
+    for (int s = 0; s < n_steps; ++s) {
       const float dt = sigmas[static_cast<std::size_t>(s + 1)] - sigmas[static_cast<std::size_t>(s)];
-      const auto v = dit.forward_latent(ctx, ops, lat, txt_cond, frames, lh, lw, sigmas[static_cast<std::size_t>(s)], s);
+      const auto v = dit.forward_latent(ctx, ops, lat, txt_cond, frames, lh, lw, sigmas[static_cast<std::size_t>(s)], s,
+                                        step_spark(s, n_steps));
       for (std::size_t i = 0; i < lat.size(); ++i) lat[i] += dt * v[i];
     }
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
@@ -297,15 +359,16 @@ int run(const std::vector<std::string>& args) {
       const auto dec = h3_vae_vk::ImageDecoder::load(ctx, vae_path);
       const auto rgb = dec.decode_rgb24(ctx, ops, lat, lh, lw);
       engine::write_png(rgb.data(), lw * dec.config().patch_size, lh * dec.config().patch_size, output);
-      std::printf("saved %s (family=h3+vae, steps=%d, load=%.1f ms, dit=%.2f ms, gpu=%s)\n", output.string().c_str(),
-                  steps, load_ms, run_ms, ctx.info().name.c_str());
+      std::printf("saved %s (family=h3+vae, steps=%d, spark=%s, lora=%zu, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
+                  output.string().c_str(), steps, spark.enabled ? "on" : "off", lora_stack.pair_count(), load_ms,
+                  run_ms, ctx.info().name.c_str());
       return 0;
     }
     return save_family_latent("h3", lat, {lat_c, frames, lh, lw}, load_ms, run_ms, steps);
   }
   if (is_ideogram4) {
     const auto t0 = std::chrono::steady_clock::now();
-    const auto dit = ideogram4_vk::Dit::load(ctx, checkpoint);
+    const auto dit = ideogram4_vk::Dit::load(ctx, checkpoint, lora_ptr);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const int gh = std::max(1, height / 16), gw = std::max(1, width / 16);
     auto llm_in = run_text_encoder();
@@ -313,9 +376,11 @@ int run(const std::vector<std::string>& args) {
     const auto sigmas = make_sigmas(steps, shift);
     std::vector<float> z = make_noise(std::size_t(gh) * gw * dit.config().in_channels, seed);
     const auto tr = std::chrono::steady_clock::now();
-    for (int s = 0; s < std::max(1, steps); ++s) {
+    const int n_steps = std::max(1, steps);
+    for (int s = 0; s < n_steps; ++s) {
       const float dt = sigmas[static_cast<std::size_t>(s + 1)] - sigmas[static_cast<std::size_t>(s)];
-      const auto v = dit.forward_latent(ctx, ops, z, llm_in, gh, gw, sigmas[static_cast<std::size_t>(s)]);
+      const auto v = dit.forward_latent(ctx, ops, z, llm_in, gh, gw, sigmas[static_cast<std::size_t>(s)],
+                                        step_spark(s, n_steps));
       for (std::size_t i = 0; i < z.size(); ++i) z[i] += dt * v[i];
     }
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
@@ -323,40 +388,42 @@ int run(const std::vector<std::string>& args) {
       const auto dec = ideogram4_vae_vk::Decoder::load(ctx, vae_path);
       const auto rgb = dec.decode_rgb24(ctx, ops, z, gh, gw);
       engine::write_png(rgb.data(), gw * 8, gh * 8, output);
-      std::printf("saved %s (family=ideogram4+vae, steps=%d, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
-                  output.string().c_str(), steps, load_ms, run_ms, ctx.info().name.c_str());
+      std::printf("saved %s (family=ideogram4+vae, steps=%d, spark=%s, lora=%zu, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
+                  output.string().c_str(), steps, spark.enabled ? "on" : "off", lora_stack.pair_count(), load_ms,
+                  run_ms, ctx.info().name.c_str());
       return 0;
     }
     return save_family_latent("ideogram4", z, {gh * gw, dit.config().in_channels}, load_ms, run_ms, steps);
   }
   if (is_seedvr2) {
     const auto t0 = std::chrono::steady_clock::now();
-    const auto dit = seedvr2_vk::Dit::load(ctx, checkpoint);
+    const auto dit = seedvr2_vk::Dit::load(ctx, checkpoint, lora_ptr);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const int lh = std::max(2, height / 16), lw = std::max(2, width / 16);
     const int vid_rows = frames * (lh / 2) * (lw / 2);
     std::vector<float> pin = make_noise(std::size_t(vid_rows) * dit.config().vid_in_cols, seed);
     const auto tr = std::chrono::steady_clock::now();
-    const auto out_lat = dit.forward_latent(ctx, ops, pin, frames, lh, lw, 1000.0f, false);
+    const auto out_lat = dit.forward_latent(ctx, ops, pin, frames, lh, lw, 1000.0f, false, step_spark(0, 1));
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
     if (!vae_path.empty() && parse::ascii_lower(output.extension().string()) == ".png") {
       const auto dec = seedvr2_vae_vk::Decoder::load(ctx, vae_path);
       const auto rgb = dec.decode_rgb24(ctx, ops, out_lat, frames, lh, lw);
       engine::write_png(rgb.data(), lw, lh, output);
-      std::printf("saved %s (family=seedvr2+vae, load=%.1f ms, dit=%.2f ms, gpu=%s)\n", output.string().c_str(),
-                  load_ms, run_ms, ctx.info().name.c_str());
+      std::printf("saved %s (family=seedvr2+vae, spark=%s, lora=%zu, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
+                  output.string().c_str(), spark.enabled ? "on" : "off", lora_stack.pair_count(), load_ms, run_ms,
+                  ctx.info().name.c_str());
       return 0;
     }
     return save_family_latent("seedvr2", out_lat, {vid_rows, dit.config().vid_out_rows}, load_ms, run_ms, 1);
   }
   if (is_relayvsr) {
     const auto t0 = std::chrono::steady_clock::now();
-    const auto dit = relayvsr_vk::Dit::load(ctx, checkpoint);
+    const auto dit = relayvsr_vk::Dit::load(ctx, checkpoint, lora_ptr);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const int lh = std::max(2, height / 16), lw = std::max(2, width / 16);
     std::vector<float> x1 = make_noise(std::size_t(dit.config().in_channels) * frames * lh * lw, seed);
     const auto tr = std::chrono::steady_clock::now();
-    const auto out_lat = dit.forward_latent(ctx, ops, x1, {}, frames, lh, lw, 1000.0f);
+    const auto out_lat = dit.forward_latent(ctx, ops, x1, {}, frames, lh, lw, 1000.0f, step_spark(0, 1));
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
     if (!vae_path.empty()) {
       const auto dec = relayvsr_flash_vae_vk::Decoder::load(ctx, vae_path);
@@ -370,7 +437,7 @@ int run(const std::vector<std::string>& args) {
   if (is_diffusion) {
     if (output.empty()) output = frames > 1 ? fs::path("out.mp4") : fs::path("out.png");
     const auto t_load0 = std::chrono::steady_clock::now();
-    const auto pipe = diffusion_vk::Pipeline::load(ctx, checkpoint, fmt, group_size);
+    const auto pipe = diffusion_vk::Pipeline::load(ctx, checkpoint, fmt, group_size, lora_ptr);
     const double load_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
 
@@ -382,6 +449,7 @@ int run(const std::vector<std::string>& args) {
     req.seed = seed;
     req.shift = shift;
     req.cfg_scale = cfg_scale;
+    req.spark = spark;
     const auto out = pipe.render(ctx, ops, req);
 
     const nlohmann::json meta = {
@@ -394,12 +462,15 @@ int run(const std::vector<std::string>& args) {
         {"steps", steps},
         {"seed", seed},
         {"cfg", cfg_scale},
+        {"spark", spark.enabled ? "on" : "off"},
+        {"lora_pairs", lora_stack.pair_count()},
     };
     save_diffusion_output(out, output, fps, meta.dump());
-    std::printf("saved %s (%dx%d, %d frame%s, steps=%d, seed=%llu, quant=%s, load=%.1f ms, dit=%.2f ms, vae=%.2f ms, gpu=%s)\n",
+    std::printf("saved %s (%dx%d, %d frame%s, steps=%d, seed=%llu, quant=%s, spark=%s, lora=%zu, load=%.1f ms, dit=%.2f ms, vae=%.2f ms, gpu=%s)\n",
                 output.string().c_str(), out.width, out.height, out.frames, out.frames == 1 ? "" : "s", steps,
-                static_cast<unsigned long long>(seed), parse::ascii_lower(quant).c_str(), load_ms, out.dit_ms,
-                out.vae_ms, ctx.info().name.c_str());
+                static_cast<unsigned long long>(seed), parse::ascii_lower(quant).c_str(),
+                spark.enabled ? "on" : "off", lora_stack.pair_count(), load_ms, out.dit_ms, out.vae_ms,
+                ctx.info().name.c_str());
     return 0;
   }
 

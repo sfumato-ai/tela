@@ -151,27 +151,27 @@ Config Config::probe(const Safetensors& st) {
   return c;
 }
 
-Dit Dit::load(vk::Context& ctx, const std::filesystem::path& path, int max_blocks) {
+Dit Dit::load(vk::Context& ctx, const std::filesystem::path& path, int max_blocks, const vk_lora::Stack* lora) {
   Safetensors st(path);
-  return load(ctx, st, max_blocks);
+  return load(ctx, st, max_blocks, lora);
 }
 
-Dit Dit::load(vk::Context& ctx, const Safetensors& st, int max_blocks) {
+Dit Dit::load(vk::Context& ctx, const Safetensors& st, int max_blocks, const vk_lora::Stack* lora) {
   Dit m;
   m.cfg_ = Config::probe(st);
   m.curve_table_ = read_as<float>(st, dm_key("adaln_t_table"));
   m.inv_freq_ = read_as<float>(st, dm_key("rope.inv_freq"));
   m.video_patch_proj_ =
-      vk_nn::Linear::load_bf16(ctx, st, dm_key("video_patch_proj.weight"), dm_key("video_patch_proj.bias"));
+      vk_nn::Linear::load_bf16(ctx, st, dm_key("video_patch_proj.weight"), dm_key("video_patch_proj.bias"), lora);
   if (st.has(dm_key("condition_proj.weight"))) {
     m.condition_proj_ =
-        vk_nn::Linear::load_bf16(ctx, st, dm_key("condition_proj.weight"), dm_key("condition_proj.bias"));
+        vk_nn::Linear::load_bf16(ctx, st, dm_key("condition_proj.weight"), dm_key("condition_proj.bias"), lora);
   }
   m.final_norm_ = vk_nn::upload_bf16(ctx, st, dm_key("final_layer.norm.weight"));
   m.final_adaln_proj_ = vk_nn::Linear::load_bf16(ctx, st, dm_key("final_layer.adaln_proj.linear.weight"),
-                                                 dm_key("final_layer.adaln_proj.linear.bias"));
-  m.final_video_out_ =
-      vk_nn::Linear::load_bf16(ctx, st, dm_key("final_layer.video_out.weight"), dm_key("final_layer.video_out.bias"));
+                                                 dm_key("final_layer.adaln_proj.linear.bias"), lora);
+  m.final_video_out_ = vk_nn::Linear::load_bf16(ctx, st, dm_key("final_layer.video_out.weight"),
+                                                dm_key("final_layer.video_out.bias"), lora);
 
   const int n_blocks = (max_blocks > 0) ? std::min(max_blocks, m.cfg_.layers) : m.cfg_.layers;
   m.blocks_.reserve(std::size_t(n_blocks));
@@ -182,7 +182,7 @@ Dit Dit::load(vk::Context& ctx, const Safetensors& st, int max_blocks) {
     blk.q_norm_w = vk_nn::upload_bf16(ctx, st, block_dm_key(i, "attn.q_norm.weight"));
     blk.k_norm_w = vk_nn::upload_bf16(ctx, st, block_dm_key(i, "attn.k_norm.weight"));
     blk.adaln_proj = vk_nn::Linear::load_bf16(ctx, st, block_dm_key(i, "adaln_proj.linear.weight"),
-                                              block_dm_key(i, "adaln_proj.linear.bias"));
+                                              block_dm_key(i, "adaln_proj.linear.bias"), lora);
 
     const std::string qstem = block_quant_stem(i, "attn.qkv_proj");
     const std::string ostem = block_quant_stem(i, "attn.out_proj");
@@ -190,25 +190,25 @@ Dit Dit::load(vk::Context& ctx, const Safetensors& st, int max_blocks) {
     const std::string f2stem = block_quant_stem(i, "mlp.fc2");
     if (vk_nn::LinearW4A4::exists(st, qstem)) {
       blk.is_w4a4 = true;
-      blk.qkv_w4 = vk_nn::LinearW4A4::load(ctx, st, qstem, m.cfg_.group_size);
-      blk.out_w4 = vk_nn::LinearW4A4::load(ctx, st, ostem, m.cfg_.group_size);
-      blk.fc1_w4 = vk_nn::LinearW4A4::load(ctx, st, f1stem, m.cfg_.group_size);
-      blk.fc2_w4 = vk_nn::LinearW4A4::load(ctx, st, f2stem, m.cfg_.group_size);
+      blk.qkv_w4 = vk_nn::LinearW4A4::load(ctx, st, qstem, m.cfg_.group_size, {}, lora);
+      blk.out_w4 = vk_nn::LinearW4A4::load(ctx, st, ostem, m.cfg_.group_size, {}, lora);
+      blk.fc1_w4 = vk_nn::LinearW4A4::load(ctx, st, f1stem, m.cfg_.group_size, {}, lora);
+      blk.fc2_w4 = vk_nn::LinearW4A4::load(ctx, st, f2stem, m.cfg_.group_size, {}, lora);
     } else if (vk_nn::LinearW4A4::exists(st, dm_key(qstem))) {
       blk.is_w4a4 = true;
-      blk.qkv_w4 = vk_nn::LinearW4A4::load(ctx, st, dm_key(qstem), m.cfg_.group_size);
-      blk.out_w4 = vk_nn::LinearW4A4::load(ctx, st, dm_key(ostem), m.cfg_.group_size);
-      blk.fc1_w4 = vk_nn::LinearW4A4::load(ctx, st, dm_key(f1stem), m.cfg_.group_size);
-      blk.fc2_w4 = vk_nn::LinearW4A4::load(ctx, st, dm_key(f2stem), m.cfg_.group_size);
+      blk.qkv_w4 = vk_nn::LinearW4A4::load(ctx, st, dm_key(qstem), m.cfg_.group_size, {}, lora);
+      blk.out_w4 = vk_nn::LinearW4A4::load(ctx, st, dm_key(ostem), m.cfg_.group_size, {}, lora);
+      blk.fc1_w4 = vk_nn::LinearW4A4::load(ctx, st, dm_key(f1stem), m.cfg_.group_size, {}, lora);
+      blk.fc2_w4 = vk_nn::LinearW4A4::load(ctx, st, dm_key(f2stem), m.cfg_.group_size, {}, lora);
     } else {
       blk.qkv_bf16 = vk_nn::Linear::load_bf16(ctx, st, block_dm_key(i, "attn.qkv_proj.weight"),
-                                              block_dm_key(i, "attn.qkv_proj.bias"));
+                                              block_dm_key(i, "attn.qkv_proj.bias"), lora);
       blk.out_bf16 = vk_nn::Linear::load_bf16(ctx, st, block_dm_key(i, "attn.out_proj.weight"),
-                                              block_dm_key(i, "attn.out_proj.bias"));
+                                              block_dm_key(i, "attn.out_proj.bias"), lora);
       blk.fc1_bf16 = vk_nn::Linear::load_bf16(ctx, st, block_dm_key(i, "mlp.fc1.weight"),
-                                              block_dm_key(i, "mlp.fc1.bias"));
+                                              block_dm_key(i, "mlp.fc1.bias"), lora);
       blk.fc2_bf16 = vk_nn::Linear::load_bf16(ctx, st, block_dm_key(i, "mlp.fc2.weight"),
-                                              block_dm_key(i, "mlp.fc2.bias"));
+                                              block_dm_key(i, "mlp.fc2.bias"), lora);
     }
     m.blocks_.push_back(std::move(blk));
   }
@@ -217,7 +217,7 @@ Dit Dit::load(vk::Context& ctx, const Safetensors& st, int max_blocks) {
 
 std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, const std::vector<float>& video_lat_cthw,
                                        const std::vector<float>& text_cond, int frames, int h_lat, int w_lat,
-                                       float sigma, int pdd_step) const {
+                                       float sigma, int pdd_step, const vk_ops::SparkParams* spark) const {
   if (frames <= 0 || h_lat <= 0 || w_lat <= 0 || (h_lat % 2) != 0 || (w_lat % 2) != 0) {
     throw std::invalid_argument("h3_vk: invalid latent dims (h_lat, w_lat must be even)");
   }
@@ -243,21 +243,31 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
 
   const std::size_t al = ctx.info().min_storage_buffer_align;
   std::size_t w4_ws = 0;
+  std::size_t lora_ws = std::max({video_patch_proj_.lora_scratch_bytes(l_img, al),
+                                  condition_proj_.lora_scratch_bytes(std::max(1, l_text), al),
+                                  final_adaln_proj_.lora_scratch_bytes(1, al),
+                                  final_video_out_.lora_scratch_bytes(l_img, al)});
   for (const auto& blk : blocks_) {
+    lora_ws = std::max(lora_ws, blk.adaln_proj.lora_scratch_bytes(1, al));
     if (blk.is_w4a4) {
       w4_ws = std::max(w4_ws, blk.qkv_w4.scratch_bytes(l_total, al));
       w4_ws = std::max(w4_ws, blk.out_w4.scratch_bytes(l_total, al));
       w4_ws = std::max(w4_ws, blk.fc1_w4.scratch_bytes(l_total, al));
       w4_ws = std::max(w4_ws, blk.fc2_w4.scratch_bytes(l_total, al));
+    } else {
+      lora_ws = std::max({lora_ws, blk.qkv_bf16.lora_scratch_bytes(l_total, al),
+                          blk.out_bf16.lora_scratch_bytes(l_total, al),
+                          blk.fc1_bf16.lora_scratch_bytes(l_total, al),
+                          blk.fc2_bf16.lora_scratch_bytes(l_total, al)});
     }
   }
   const std::size_t h_b = round_up(std::size_t(l_total) * d * 2u, al);
   const std::size_t i_b = round_up(std::size_t(l_total) * inner * 2u, al);
   const std::size_t f_b = round_up(std::size_t(l_total) * ffn * 2u, al);
-  const std::size_t scratch_b = h_b * 4u + i_b * 7u + f_b * 3u + w4_ws +
+  const std::size_t scratch_b = h_b * 4u + i_b * 7u + f_b * 3u + w4_ws + lora_ws +
                                 round_up(std::size_t(18) * d * 2u, al) +
                                 round_up(std::size_t(l_img) * cfg_.video_in * 2u * std::size_t(std::max(1, cfg_.pdd_steps)), al) +
-                                al * 24u;
+                                al * 28u;
   vk::Arena arena(ctx, scratch_b, vk::MemoryUsage::device_local);
 
   const vk::BufferBinding h = arena.alloc(std::size_t(l_total) * d * 2u);
@@ -266,12 +276,13 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     vk::Batch b(ctx);
     auto sc = arena.scope();
     if (l_text > 0 && condition_proj_.valid()) {
-      condition_proj_.record(b, ops, vk_ops::whole(d_txt), {h.buffer, h.offset, std::size_t(l_text) * d * 2u}, l_text);
+      condition_proj_.record(b, ops, vk_ops::whole(d_txt), {h.buffer, h.offset, std::size_t(l_text) * d * 2u}, l_text,
+                             &arena);
     }
     const vk::BufferBinding patch_tok = arena.alloc(std::size_t(l_img) * cfg_.video_in * 2u);
     ops.record_patchify(b, vk_ops::whole(d_lat), patch_tok, frames, lat_c, h_lat, w_lat, 2);
     b.barrier();
-    video_patch_proj_.record(b, ops, patch_tok, h_img, l_img);
+    video_patch_proj_.record(b, ops, patch_tok, h_img, l_img, &arena);
     b.submit();
   }
 
@@ -281,7 +292,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     const vk::BufferBinding mod_b = arena.alloc(std::size_t(adaln_out) * 2u);
     {
       vk::Batch mb(ctx);
-      blk.adaln_proj.record(mb, ops, vk_ops::whole(d_curve), mod_b, 1);
+      blk.adaln_proj.record(mb, ops, vk_ops::whole(d_curve), mod_b, 1, &arena);
       mb.submit();
     }
     std::vector<BF16> mh(static_cast<std::size_t>(adaln_out));
@@ -311,7 +322,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       ops.record_rmsnorm_bf16(b, h, &n1w, &sh1, &sc1, nullptr, nullptr, u, l_total, d, cfg_.rms_eps);
       b.barrier();
       if (blk.is_w4a4) blk.qkv_w4.record(b, ops, arena, u, qkv, l_total);
-      else blk.qkv_bf16.record(b, ops, u, qkv, l_total);
+      else blk.qkv_bf16.record(b, ops, u, qkv, l_total, &arena);
       b.submit();
     }
 
@@ -341,11 +352,12 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       ops.record_rope_3d_bf16(b, kb, vk_ops::whole(d_rope),
                               {l_total, cfg_.heads, cfg_.head_dim, rot_pairs, 0, false});
       b.barrier();
-      ops.record_attn_bf16(b, qb, kb, vb, ao,
-                           {l_total, l_total, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false});
+      const vk_ops::AttnParams ap{l_total, l_total, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false};
+      if (spark && spark->enabled) ops.record_attn_spark_bf16(b, qb, kb, vb, ao, ap, *spark);
+      else ops.record_attn_bf16(b, qb, kb, vb, ao, ap);
       b.barrier();
       if (blk.is_w4a4) blk.out_w4.record(b, ops, arena, ao, po, l_total);
-      else blk.out_bf16.record(b, ops, ao, po, l_total);
+      else blk.out_bf16.record(b, ops, ao, po, l_total, &arena);
       b.barrier();
       ops.record_gated_add_bf16(b, h, po, g1, l_total, d, false);
       b.barrier();
@@ -354,12 +366,12 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       ops.record_rmsnorm_bf16(b, h, &n2w, &sh2, &sc2, nullptr, nullptr, u, l_total, d, cfg_.rms_eps);
       b.barrier();
       if (blk.is_w4a4) blk.fc1_w4.record(b, ops, arena, u, gu, l_total);
-      else blk.fc1_bf16.record(b, ops, u, gu, l_total);
+      else blk.fc1_bf16.record(b, ops, u, gu, l_total, &arena);
       b.barrier();
       ops.record_swiglu_bf16(b, gu, mid, l_total, ffn);
       b.barrier();
       if (blk.is_w4a4) blk.fc2_w4.record(b, ops, arena, mid, po, l_total);
-      else blk.fc2_bf16.record(b, ops, mid, po, l_total);
+      else blk.fc2_bf16.record(b, ops, mid, po, l_total, &arena);
       b.barrier();
       ops.record_gated_add_bf16(b, h, po, g2, l_total, d, false);
       b.submit();
@@ -372,7 +384,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     const vk::BufferBinding fmod_b = arena.alloc(std::size_t(2) * d * 2u);
     {
       vk::Batch b(ctx);
-      final_adaln_proj_.record(b, ops, vk_ops::whole(d_curve), fmod_b, 1);
+      final_adaln_proj_.record(b, ops, vk_ops::whole(d_curve), fmod_b, 1, &arena);
       b.submit();
     }
     std::vector<BF16> fh(std::size_t(2) * d);
@@ -390,7 +402,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     vk::Batch b(ctx);
     ops.record_rmsnorm_bf16(b, h_img, &fnw, &fsh, &fsc, nullptr, nullptr, u_img, l_img, d, cfg_.rms_eps);
     b.barrier();
-    final_video_out_.record(b, ops, u_img, all_v, l_img);
+    final_video_out_.record(b, ops, u_img, all_v, l_img, &arena);
     b.submit();
 
     const int head_idx = std::clamp(pdd_step, 0, std::max(0, cfg_.pdd_steps - 1));

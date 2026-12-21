@@ -3,6 +3,7 @@
 #include "core/safetensors.h"
 #include "core/vk.h"
 #include "kernels/vk/ops.h"
+#include "lora/vk.h"
 #include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
 #include "models/ideogram4/vae_vk.h"
@@ -615,6 +616,176 @@ void test_h3_w4a4_e2e(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::m
   const auto o1 = dit.forward_latent(ctx, ops, lat, txt, 1, 4, 4, 1.0f, 0);
   const auto o2 = dit.forward_latent(ctx, ops, lat, txt, 1, 4, 4, 1.0f, 0);
   check_finite_and_det("h3_vk w4a4 e2e deterministic", o1, o2, lat.size());
+
+  std::vector<BF16> ldn = rand_bf16(rng, std::size_t(4) * inner, 0.25f);
+  std::vector<BF16> lup = rand_bf16(rng, std::size_t(d) * 4, 0.25f);
+  std::vector<std::pair<std::string, tela::TensorView>> lentries = {
+      {"diffusion_model.blocks.0.attn.out_proj.lora_down.weight",
+       {tela::Dtype::bf16, {4, inner}, reinterpret_cast<const std::byte*>(ldn.data()), ldn.size() * 2, 0}},
+      {"diffusion_model.blocks.0.attn.out_proj.lora_up.weight",
+       {tela::Dtype::bf16, {d, 4}, reinterpret_cast<const std::byte*>(lup.data()), lup.size() * 2, 0}},
+  };
+  const auto ltmp = std::filesystem::temp_directory_path() /
+                    ("tela_vk_h3_lora_" + std::to_string(tela::os::process_id()) + ".safetensors");
+  tela::write_safetensors(tmp, entries, meta);
+  tela::write_safetensors(ltmp, lentries);
+  const auto lstack = tela::vk_lora::Stack::load({{ltmp, 1.5f, tela::vk_lora::ApplyMode::fold}});
+  const auto dit_lora = tela::h3_vk::Dit::load(ctx, tmp, -1, &lstack);
+  std::filesystem::remove(tmp, ec);
+  std::filesystem::remove(ltmp, ec);
+  const auto ol1 = dit_lora.forward_latent(ctx, ops, lat, txt, 1, 4, 4, 1.0f, 0);
+  const auto ol2 = dit_lora.forward_latent(ctx, ops, lat, txt, 1, 4, 4, 1.0f, 0);
+  check_finite_and_det("h3_vk w4a4+lora branch", ol1, ol2, lat.size());
+  double max_diff = 0.0;
+  for (std::size_t i = 0; i < o1.size(); ++i) max_diff = std::max(max_diff, std::abs(double(ol1[i] - o1[i])));
+  check_cond(max_diff > 1e-4, "h3_vk w4a4+lora produced no change");
+  std::printf("  PASS %-34s max_delta=%.5f\n", "h3_vk w4a4+lora delta", max_diff);
+}
+
+void test_attn_spark(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::mt19937& rng) {
+  constexpr int q_len = 192, kv_len = 192, qh = 4, kvh = 2, hd = 32;
+  const auto q = rand_bf16(rng, std::size_t(q_len) * qh * hd, 0.8f);
+  const auto k = rand_bf16(rng, std::size_t(kv_len) * kvh * hd, 0.8f);
+  const auto v = rand_bf16(rng, std::size_t(kv_len) * kvh * hd, 0.8f);
+  const auto dq = upload_vec(ctx, q), dk = upload_vec(ctx, k), dv = upload_vec(ctx, v);
+  tela::vk::Buffer d_dense(ctx, q.size() * 2u, tela::vk::MemoryUsage::device_local);
+  tela::vk::Buffer d_spark(ctx, q.size() * 2u, tela::vk::MemoryUsage::device_local);
+
+  for (bool causal : {false, true}) {
+    const tela::vk_ops::AttnParams ap{q_len, kv_len, qh, kvh, hd, 0.0f, causal};
+    {
+      tela::vk::Batch b(ctx);
+      ops.record_attn_bf16(b, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                           tela::vk_ops::whole(d_dense), ap);
+      b.submit();
+    }
+    const auto dense_h = download_vec<BF16>(ctx, d_dense, q.size());
+    std::vector<double> dense_ref(dense_h.size());
+    for (std::size_t i = 0; i < dense_h.size(); ++i) dense_ref[i] = double(bf16_to_float(dense_h[i]));
+
+    tela::vk_ops::SparkParams bypass{true, 0.0f, 512, 0.35f, 1.0f, true};
+    {
+      tela::vk::Batch b(ctx);
+      ops.record_attn_spark_bf16(b, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                                 tela::vk_ops::whole(d_spark), ap, bypass);
+      b.submit();
+    }
+    check_bf16(causal ? "attn_spark min_rows bypass causal" : "attn_spark min_rows bypass",
+               download_vec<BF16>(ctx, d_spark, q.size()), dense_ref, 0.0, 0.0);
+
+    tela::vk_ops::SparkParams all_tiles{true, 0.0f, 0, 0.99f, 1.0f, true};
+    {
+      tela::vk::Batch b(ctx);
+      ops.record_attn_spark_bf16(b, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                                 tela::vk_ops::whole(d_spark), ap, all_tiles);
+      b.submit();
+    }
+    check_bf16(causal ? "attn_spark full-tile parity causal" : "attn_spark full-tile parity",
+               download_vec<BF16>(ctx, d_spark, q.size()), dense_ref, 0.025, 0.005);
+
+    tela::vk_ops::SparkParams sparse{true, 0.0f, 0, 0.34f, 1.0f, true};
+    {
+      tela::vk::Batch b(ctx);
+      ops.record_attn_spark_bf16(b, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                                 tela::vk_ops::whole(d_spark), ap, sparse);
+      b.submit();
+    }
+    const auto sp_h = download_vec<BF16>(ctx, d_spark, q.size());
+    double max_delta = 0.0;
+    for (std::size_t i = 0; i < sp_h.size(); ++i) {
+      const float sv = bf16_to_float(sp_h[i]);
+      check_cond(std::isfinite(sv), "attn_spark sparse produced NaN/Inf");
+      max_delta = std::max(max_delta, std::abs(double(sv) - dense_ref[i]));
+    }
+    check_cond(max_delta > 1e-4, "attn_spark sparse did not prune any tile");
+    std::printf("  PASS %-34s max_delta=%.5f\n",
+                causal ? "attn_spark sparse routed causal" : "attn_spark sparse routed", max_delta);
+  }
+}
+
+void test_lora_vk(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::mt19937& rng) {
+  const auto s1 = tela::vk_lora::parse_spec("foo/bar.safetensors:0.75:branch");
+  check_cond(s1.path == std::filesystem::path("foo/bar.safetensors") && std::abs(s1.strength - 0.75f) < 1e-6f &&
+                 s1.apply == tela::vk_lora::ApplyMode::branch,
+             "parse_spec branch failed");
+  const auto s2 = tela::vk_lora::parse_spec("baz.safetensors");
+  check_cond(s2.strength == 1.0f && s2.apply == tela::vk_lora::ApplyMode::fold, "parse_spec defaults failed");
+  bool threw = false;
+  try {
+    (void)tela::vk_lora::parse_spec("bad.safetensors:1.0:bogus");
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  check_cond(threw, "parse_spec invalid mode did not throw");
+
+  constexpr int m = 4, n = 32, k = 48, r = 8;
+  const auto x = rand_bf16(rng, std::size_t(m) * k, 0.5f);
+  const auto w = rand_bf16(rng, std::size_t(n) * k, 0.3f);
+  const auto dn = rand_bf16(rng, std::size_t(r) * k, 0.2f);
+  const auto up = rand_bf16(rng, std::size_t(n) * r, 0.2f);
+  const float alpha = 16.0f;
+  const float strength = 0.5f;
+  const float scale = strength * (alpha / float(r));
+
+  const auto w_tmp = std::filesystem::temp_directory_path() /
+                     ("tela_vk_lora_w_" + std::to_string(tela::os::process_id()) + ".safetensors");
+  const auto l_tmp = std::filesystem::temp_directory_path() /
+                     ("tela_vk_lora_a_" + std::to_string(tela::os::process_id()) + ".safetensors");
+  const std::vector<std::pair<std::string, tela::TensorView>> w_entries = {
+      {"model.diffusion_model.blk.proj.weight",
+       {tela::Dtype::bf16, {n, k}, reinterpret_cast<const std::byte*>(w.data()), w.size() * 2, 0}},
+  };
+  const std::vector<std::pair<std::string, tela::TensorView>> l_entries = {
+      {"transformer.blk.proj.lora_A.weight",
+       {tela::Dtype::bf16, {r, k}, reinterpret_cast<const std::byte*>(dn.data()), dn.size() * 2, 0}},
+      {"transformer.blk.proj.lora_B.weight",
+       {tela::Dtype::bf16, {n, r}, reinterpret_cast<const std::byte*>(up.data()), up.size() * 2, 0}},
+      {"transformer.blk.proj.alpha",
+       {tela::Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&alpha), 4, 0}},
+  };
+  tela::write_safetensors(w_tmp, w_entries);
+  tela::write_safetensors(l_tmp, l_entries);
+
+  const auto fold_stack = tela::vk_lora::Stack::load({{l_tmp, strength, tela::vk_lora::ApplyMode::fold}});
+  const auto br_stack = tela::vk_lora::Stack::load({{l_tmp, strength, tela::vk_lora::ApplyMode::branch}});
+  tela::Safetensors wst(w_tmp);
+  std::error_code ec;
+  std::filesystem::remove(w_tmp, ec);
+  std::filesystem::remove(l_tmp, ec);
+
+  auto folded = w;
+  check_cond(fold_stack.fold_into_bf16("model.diffusion_model.blk.proj.weight", folded, n, k),
+             "fold_into_bf16 did not match key");
+  std::vector<double> w_ref(std::size_t(n) * k);
+  for (int row = 0; row < n; ++row) {
+    for (int col = 0; col < k; ++col) {
+      double v = double(bf16_to_float(w[std::size_t(row) * k + col]));
+      for (int rk = 0; rk < r; ++rk) {
+        v += double(scale) * double(bf16_to_float(up[std::size_t(row) * r + rk])) *
+             double(bf16_to_float(dn[std::size_t(rk) * k + col]));
+      }
+      w_ref[std::size_t(row) * k + col] = v;
+    }
+  }
+  check_bf16("lora fold_into_bf16 vs fp64", folded, w_ref, 0.015, 0.005);
+
+  const auto lin_fold = tela::vk_nn::Linear::load_bf16(ctx, wst, "model.diffusion_model.blk.proj.weight", {}, &fold_stack);
+  const auto lin_br = tela::vk_nn::Linear::load_bf16(ctx, wst, "model.diffusion_model.blk.proj.weight", {}, &br_stack);
+  const auto dx = upload_vec(ctx, x);
+  tela::vk::Buffer y_fold(ctx, std::size_t(m) * n * 2u, tela::vk::MemoryUsage::device_local);
+  tela::vk::Buffer y_br(ctx, std::size_t(m) * n * 2u, tela::vk::MemoryUsage::device_local);
+  const std::size_t al = ctx.info().min_storage_buffer_align;
+  tela::vk::Arena arena(ctx, lin_br.lora_scratch_bytes(m, al) + al * 4u, tela::vk::MemoryUsage::device_local);
+  {
+    tela::vk::Batch b(ctx);
+    lin_fold.record(b, ops, tela::vk_ops::whole(dx), tela::vk_ops::whole(y_fold), m, &arena);
+    lin_br.record(b, ops, tela::vk_ops::whole(dx), tela::vk_ops::whole(y_br), m, &arena);
+    b.submit();
+  }
+  const auto yf = download_vec<BF16>(ctx, y_fold, std::size_t(m) * n);
+  std::vector<double> yf_ref(yf.size());
+  for (std::size_t i = 0; i < yf.size(); ++i) yf_ref[i] = double(bf16_to_float(yf[i]));
+  check_bf16("lora branch vs fold GPU parity", download_vec<BF16>(ctx, y_br, std::size_t(m) * n), yf_ref, 0.04, 0.01);
 }
 
 void test_conv3d_and_pixel_shuffle(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::mt19937& rng) {
@@ -885,6 +1056,8 @@ int main() {
   test_seedvr2_e2e(ctx, ops, rng);
   test_ideogram4_e2e(ctx, ops, rng);
   test_h3_w4a4_e2e(ctx, ops, rng);
+  test_attn_spark(ctx, ops, rng);
+  test_lora_vk(ctx, ops, rng);
   test_conv3d_and_pixel_shuffle(ctx, ops, rng);
   test_standalone_vaes(ctx, ops, rng);
 

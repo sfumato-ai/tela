@@ -77,13 +77,14 @@ std::vector<float> build_mrope_cs(int l_text, int grid_h, int grid_w, int head_d
   return cs;
 }
 
-vk_nn::Linear load_lin(vk::Context& ctx, const Safetensors& st, const std::string& stem, vk_nn::WeightFormat fmt) {
+vk_nn::Linear load_lin(vk::Context& ctx, const Safetensors& st, const std::string& stem, vk_nn::WeightFormat fmt,
+                       const vk_lora::Stack* lora = nullptr) {
   const std::string wk = stem + ".weight";
   const std::string bk = stem + ".bias";
   if (fmt == vk_nn::WeightFormat::int8 && st.at(wk).dtype == Dtype::i8) {
-    return vk_nn::Linear::load_int8(ctx, st, wk, stem + ".weight_scale", bk);
+    return vk_nn::Linear::load_int8(ctx, st, wk, stem + ".weight_scale", bk, lora);
   }
-  return vk_nn::Linear::load_bf16(ctx, st, wk, bk);
+  return vk_nn::Linear::load_bf16(ctx, st, wk, bk, lora);
 }
 
 }
@@ -122,12 +123,12 @@ Config Config::probe(const Safetensors& st) {
   return c;
 }
 
-Dit Dit::load(vk::Context& ctx, const std::filesystem::path& path) {
+Dit Dit::load(vk::Context& ctx, const std::filesystem::path& path, const vk_lora::Stack* lora) {
   Safetensors st(path);
-  return load(ctx, st);
+  return load(ctx, st, lora);
 }
 
-Dit Dit::load(vk::Context& ctx, const Safetensors& st) {
+Dit Dit::load(vk::Context& ctx, const Safetensors& st, const vk_lora::Stack* lora) {
   Dit m;
   m.cfg_ = Config::probe(st);
   const std::string& pfx = m.cfg_.prefix;
@@ -135,13 +136,13 @@ Dit Dit::load(vk::Context& ctx, const Safetensors& st) {
   m.embed_image_ind_ = vk_nn::upload_bf16(ctx, st, pfx + "embed_image_indicator.weight");
   m.ref_latent_ind_ = vk_nn::maybe_upload_bf16(ctx, st, pfx + "reference_latent_indicator.weight");
   m.llm_cond_norm_ = vk_nn::upload_bf16(ctx, st, pfx + "llm_cond_norm.weight");
-  m.input_proj_ = load_lin(ctx, st, pfx + "input_proj", vk_nn::WeightFormat::bf16);
-  m.llm_cond_proj_ = load_lin(ctx, st, pfx + "llm_cond_proj", vk_nn::WeightFormat::bf16);
-  m.t_mlp_in_ = load_lin(ctx, st, pfx + "t_embedding.mlp_in", vk_nn::WeightFormat::bf16);
-  m.t_mlp_out_ = load_lin(ctx, st, pfx + "t_embedding.mlp_out", vk_nn::WeightFormat::bf16);
-  m.adaln_proj_ = load_lin(ctx, st, pfx + "adaln_proj", vk_nn::WeightFormat::bf16);
-  m.final_adaln_ = load_lin(ctx, st, pfx + "final_layer.adaln_modulation", vk_nn::WeightFormat::bf16);
-  m.final_linear_ = load_lin(ctx, st, pfx + "final_layer.linear", vk_nn::WeightFormat::bf16);
+  m.input_proj_ = load_lin(ctx, st, pfx + "input_proj", vk_nn::WeightFormat::bf16, lora);
+  m.llm_cond_proj_ = load_lin(ctx, st, pfx + "llm_cond_proj", vk_nn::WeightFormat::bf16, lora);
+  m.t_mlp_in_ = load_lin(ctx, st, pfx + "t_embedding.mlp_in", vk_nn::WeightFormat::bf16, lora);
+  m.t_mlp_out_ = load_lin(ctx, st, pfx + "t_embedding.mlp_out", vk_nn::WeightFormat::bf16, lora);
+  m.adaln_proj_ = load_lin(ctx, st, pfx + "adaln_proj", vk_nn::WeightFormat::bf16, lora);
+  m.final_adaln_ = load_lin(ctx, st, pfx + "final_layer.adaln_modulation", vk_nn::WeightFormat::bf16, lora);
+  m.final_linear_ = load_lin(ctx, st, pfx + "final_layer.linear", vk_nn::WeightFormat::bf16, lora);
   m.final_norm_w_ = vk_nn::maybe_upload_bf16(ctx, st, pfx + "final_layer.norm.weight");
 
   m.blocks_.reserve(std::size_t(m.cfg_.num_layers));
@@ -152,11 +153,11 @@ Dit Dit::load(vk::Context& ctx, const Safetensors& st) {
     blk.norm2_w = vk_nn::upload_bf16(ctx, st, lp + "norm2.weight");
     blk.q_norm_w = vk_nn::maybe_upload_bf16(ctx, st, lp + "attention.q_norm.weight");
     blk.k_norm_w = vk_nn::maybe_upload_bf16(ctx, st, lp + "attention.k_norm.weight");
-    blk.adaln_modulation = load_lin(ctx, st, lp + "adaln_modulation", vk_nn::WeightFormat::bf16);
-    blk.qkv = load_lin(ctx, st, lp + "attention.qkv", m.cfg_.format);
-    blk.o = load_lin(ctx, st, lp + "attention.o", m.cfg_.format);
-    blk.w13 = load_lin(ctx, st, lp + "feed_forward.w13", m.cfg_.format);
-    blk.w2 = load_lin(ctx, st, lp + "feed_forward.w2", m.cfg_.format);
+    blk.adaln_modulation = load_lin(ctx, st, lp + "adaln_modulation", vk_nn::WeightFormat::bf16, lora);
+    blk.qkv = load_lin(ctx, st, lp + "attention.qkv", m.cfg_.format, lora);
+    blk.o = load_lin(ctx, st, lp + "attention.o", m.cfg_.format, lora);
+    blk.w13 = load_lin(ctx, st, lp + "feed_forward.w13", m.cfg_.format, lora);
+    blk.w2 = load_lin(ctx, st, lp + "feed_forward.w2", m.cfg_.format, lora);
     m.blocks_.push_back(std::move(blk));
   }
   return m;
@@ -164,7 +165,7 @@ Dit Dit::load(vk::Context& ctx, const Safetensors& st) {
 
 std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, const std::vector<float>& z_tokens,
                                        const std::vector<float>& llm_cond, int grid_h, int grid_w,
-                                       float timestep) const {
+                                       float timestep, const vk_ops::SparkParams* spark) const {
   const int l_img = grid_h * grid_w;
   const int l_text = int(llm_cond.size()) / cfg_.llm_features_dim;
   const int l_total = l_text + l_img;
@@ -181,13 +182,25 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
   const auto d_rope = vk_nn::upload_f32_vec(ctx, build_mrope_cs(l_text, grid_h, grid_w, cfg_.head_dim));
 
   const std::size_t al = ctx.info().min_storage_buffer_align;
+  std::size_t lora_ws = std::max({input_proj_.lora_scratch_bytes(l_img, al),
+                                  llm_cond_proj_.lora_scratch_bytes(l_text, al),
+                                  t_mlp_in_.lora_scratch_bytes(1, al),
+                                  t_mlp_out_.lora_scratch_bytes(1, al),
+                                  adaln_proj_.lora_scratch_bytes(1, al),
+                                  final_adaln_.lora_scratch_bytes(1, al),
+                                  final_linear_.lora_scratch_bytes(l_img, al)});
+  for (const auto& blk : blocks_) {
+    lora_ws = std::max({lora_ws, blk.adaln_modulation.lora_scratch_bytes(1, al),
+                        blk.qkv.lora_scratch_bytes(l_total, al), blk.o.lora_scratch_bytes(l_total, al),
+                        blk.w13.lora_scratch_bytes(l_total, al), blk.w2.lora_scratch_bytes(l_total, al)});
+  }
   const std::size_t h_b = round_up(std::size_t(l_total) * d * 2u, al);
   const std::size_t qkv_b = round_up(std::size_t(l_total) * 3 * d * 2u, al);
   const std::size_t mlp_b = round_up(std::size_t(l_total) * 2 * inter * 2u, al);
-  const std::size_t scratch_b = h_b * 7u + qkv_b + mlp_b + round_up(std::size_t(4) * d * 2u, al) +
+  const std::size_t scratch_b = h_b * 7u + qkv_b + mlp_b + lora_ws + round_up(std::size_t(4) * d * 2u, al) +
                                 round_up(std::size_t(l_text) * cfg_.llm_features_dim * 2u, al) +
                                 round_up(std::size_t(cfg_.adaln_dim) * 2u, al) +
-                                round_up(std::size_t(l_img) * cfg_.in_channels * 2u, al) + al * 24u;
+                                round_up(std::size_t(l_img) * cfg_.in_channels * 2u, al) + al * 28u;
   vk::Arena arena(ctx, scratch_b, vk::MemoryUsage::device_local);
 
   const vk::BufferBinding h = arena.alloc(std::size_t(l_total) * d * 2u);
@@ -204,18 +217,18 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     ops.record_rmsnorm_bf16(batch, vk_ops::whole(d_llm), &lnw, nullptr, nullptr, nullptr, nullptr, ln_out, l_text,
                             cfg_.llm_features_dim, 1e-6f);
     batch.barrier();
-    llm_cond_proj_.record(batch, ops, ln_out, h_text, l_text);
-    input_proj_.record(batch, ops, vk_ops::whole(d_z), h_img, l_img);
+    llm_cond_proj_.record(batch, ops, ln_out, h_text, l_text, &arena);
+    input_proj_.record(batch, ops, vk_ops::whole(d_z), h_img, l_img, &arena);
 
     const vk::BufferBinding t1 = arena.alloc(std::size_t(d) * 2u);
     const vk::BufferBinding t2 = arena.alloc(std::size_t(d) * 2u);
-    t_mlp_in_.record(batch, ops, vk_ops::whole(d_tsin), t1, 1);
+    t_mlp_in_.record(batch, ops, vk_ops::whole(d_tsin), t1, 1, &arena);
     batch.barrier();
     ops.record_silu_bf16(batch, t1, nullptr, std::size_t(d));
     batch.barrier();
-    t_mlp_out_.record(batch, ops, t1, t2, 1);
+    t_mlp_out_.record(batch, ops, t1, t2, 1, &arena);
     batch.barrier();
-    adaln_proj_.record(batch, ops, t2, adaln_slot, 1);
+    adaln_proj_.record(batch, ops, t2, adaln_slot, 1, &arena);
     batch.barrier();
     ops.record_silu_bf16(batch, adaln_slot, nullptr, std::size_t(cfg_.adaln_dim));
     batch.barrier();
@@ -249,7 +262,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     const vk::BufferBinding mod_bf16 = arena.alloc(std::size_t(4) * d * 2u);
     {
       vk::Batch mb(ctx);
-      blk.adaln_modulation.record(mb, ops, adaln_slot, mod_bf16, 1);
+      blk.adaln_modulation.record(mb, ops, adaln_slot, mod_bf16, 1, &arena);
       mb.submit();
     }
     std::vector<BF16> mh(std::size_t(4) * d);
@@ -277,7 +290,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       const auto n1w = vk_ops::whole(blk.norm1_w);
       ops.record_rmsnorm_bf16(b, h, &n1w, &zero_b, &sc1, nullptr, nullptr, u, l_total, d, cfg_.rms_eps);
       b.barrier();
-      blk.qkv.record(b, ops, u, qkv, l_total);
+      blk.qkv.record(b, ops, u, qkv, l_total, &arena);
       b.submit();
     }
     std::vector<BF16> qkv_h(std::size_t(l_total) * 3 * d);
@@ -309,10 +322,11 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       ops.record_rope_3d_bf16(b, kb, vk_ops::whole(d_rope),
                               {l_total, cfg_.num_heads, cfg_.head_dim, cfg_.head_dim / 2, 0, true});
       b.barrier();
-      ops.record_attn_bf16(b, qb, kb, vb, ao,
-                           {l_total, l_total, cfg_.num_heads, cfg_.num_heads, cfg_.head_dim, 0.0f, false});
+      const vk_ops::AttnParams ap{l_total, l_total, cfg_.num_heads, cfg_.num_heads, cfg_.head_dim, 0.0f, false};
+      if (spark && spark->enabled) ops.record_attn_spark_bf16(b, qb, kb, vb, ao, ap, *spark);
+      else ops.record_attn_bf16(b, qb, kb, vb, ao, ap);
       b.barrier();
-      blk.o.record(b, ops, ao, po, l_total);
+      blk.o.record(b, ops, ao, po, l_total, &arena);
       b.barrier();
       ops.record_gated_add_bf16(b, h, po, g1, l_total, d, true);
       b.barrier();
@@ -320,11 +334,11 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       const auto n2w = vk_ops::whole(blk.norm2_w);
       ops.record_rmsnorm_bf16(b, h, &n2w, &zero_b, &sc2, nullptr, nullptr, u, l_total, d, cfg_.rms_eps);
       b.barrier();
-      blk.w13.record(b, ops, u, gu, l_total);
+      blk.w13.record(b, ops, u, gu, l_total, &arena);
       b.barrier();
       ops.record_swiglu_bf16(b, gu, mid, l_total, inter);
       b.barrier();
-      blk.w2.record(b, ops, mid, po, l_total);
+      blk.w2.record(b, ops, mid, po, l_total, &arena);
       b.barrier();
       ops.record_gated_add_bf16(b, h, po, g2, l_total, d, true);
       b.submit();
@@ -337,7 +351,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     const vk::BufferBinding fmod_bf16 = arena.alloc(std::size_t(d) * 2u);
     {
       vk::Batch b(ctx);
-      final_adaln_.record(b, ops, final_silu, fmod_bf16, 1);
+      final_adaln_.record(b, ops, final_silu, fmod_bf16, 1, &arena);
       b.submit();
     }
     std::vector<BF16> fh(d);
@@ -353,7 +367,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     ops.record_rmsnorm_bf16(b, h_img, final_norm_w_.valid() ? &fnw : nullptr, &zero_b, &fsc_b, nullptr, nullptr, u_img,
                             l_img, d, cfg_.rms_eps);
     b.barrier();
-    final_linear_.record(b, ops, u_img, vk_ops::whole(d_out), l_img);
+    final_linear_.record(b, ops, u_img, vk_ops::whole(d_out), l_img, &arena);
     b.submit();
   }
 
