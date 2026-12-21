@@ -6,7 +6,11 @@
 #include "core/vk.h"
 #include "kernels/vk/ops.h"
 #include "models/diffusion_vk.h"
+#include "models/h3/vk.h"
+#include "models/ideogram4/vk.h"
 #include "models/qwen3vl/vk.h"
+#include "models/relayvsr/vk.h"
+#include "models/seedvr2/vk.h"
 #include "nn/vk.h"
 #include "tela/engine.h"
 
@@ -344,13 +348,69 @@ int run(const std::vector<std::string>& args) {
                    {{"error", "pass a Vulkan diffusion_vk 'checkpoint', or build with -DTELA_BACKEND=cuda for upstream families"}});
         return;
       }
+      bool is_diff = false;
+      const char* family = nullptr;
       {
         Safetensors probe(ckpt);
-        if (!diffusion_vk::Config::matches(probe)) {
-          write_json(res, 501,
-                     {{"error", "upstream CUDA diffusion families require -DTELA_BACKEND=cuda"}});
+        if (diffusion_vk::Config::matches(probe)) is_diff = true;
+        else if (h3_vk::Config::matches(probe)) family = "h3";
+        else if (ideogram4_vk::Config::matches(probe)) family = "ideogram4";
+        else if (seedvr2_vk::Config::matches(probe)) family = "seedvr2";
+        else if (relayvsr_vk::Config::matches(probe)) family = "relayvsr";
+        if (!is_diff && !family) {
+          write_json(res, 400, {{"error", "unrecognized checkpoint family"}});
           return;
         }
+      }
+      if (family) {
+        const fs::path out_p = parse::path_from_utf8(body.value("output", "out.safetensors"));
+        const int w = body.value("width", 64);
+        const int h = body.value("height", 64);
+        const int f = body.value("frames", 1);
+        state.ensure_ctx();
+        std::vector<float> lat;
+        std::vector<std::int64_t> shape;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (std::string_view(family) == "h3") {
+          const auto dit = h3_vk::Dit::load(*state.ctx, ckpt);
+          const int lc = dit.config().video_in / 4, lh = std::max(2, h / 16), lw = std::max(2, w / 16);
+          lat = dit.forward_latent(*state.ctx, *state.ops, std::vector<float>(std::size_t(lc) * f * lh * lw, 0.0f), {},
+                                   f, lh, lw, 1.0f, 0);
+          shape = {lc, f, lh, lw};
+        } else if (std::string_view(family) == "ideogram4") {
+          const auto dit = ideogram4_vk::Dit::load(*state.ctx, ckpt);
+          const int gh = std::max(1, h / 16), gw = std::max(1, w / 16);
+          lat = dit.forward_latent(*state.ctx, *state.ops,
+                                   std::vector<float>(std::size_t(gh) * gw * dit.config().in_channels, 0.0f),
+                                   std::vector<float>(std::size_t(dit.config().llm_features_dim), 0.0f), gh, gw, 0.5f);
+          shape = {gh * gw, dit.config().in_channels};
+        } else if (std::string_view(family) == "seedvr2") {
+          const auto dit = seedvr2_vk::Dit::load(*state.ctx, ckpt);
+          const int lh = std::max(2, h / 16), lw = std::max(2, w / 16);
+          const int vr = f * (lh / 2) * (lw / 2);
+          lat = dit.forward_latent(*state.ctx, *state.ops, std::vector<float>(std::size_t(vr) * dit.config().vid_in_cols, 0.0f),
+                                   f, lh, lw, 1000.0f, false);
+          shape = {vr, dit.config().vid_out_rows};
+        } else {
+          const auto dit = relayvsr_vk::Dit::load(*state.ctx, ckpt);
+          const int lh = std::max(2, h / 16), lw = std::max(2, w / 16);
+          lat = dit.forward_latent(*state.ctx, *state.ops,
+                                   std::vector<float>(std::size_t(dit.config().in_channels) * f * lh * lw, 0.0f), {}, f,
+                                   lh, lw, 1000.0f);
+          shape = {dit.config().out_channels, f, lh, lw};
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::error_code ec;
+        if (!out_p.parent_path().empty()) fs::create_directories(out_p.parent_path(), ec);
+        const std::vector<std::pair<std::string, TensorView>> tensors = {
+            {"video", {Dtype::f32, shape, reinterpret_cast<const std::byte*>(lat.data()), lat.size() * 4, 0}},
+        };
+        const std::vector<std::pair<std::string, std::string>> meta = {
+            {"format", "tela_av_latent_v1"}, {"backend", "vulkan"}, {"family", family}};
+        write_safetensors(out_p, tensors, meta);
+        write_json(res, 200, {{"ok", true}, {"backend", "vulkan"}, {"family", family}, {"output", out_p.string()},
+                              {"total_ms", ms}});
+        return;
       }
       const std::string qfmt = body.value("quant", state.quant);
       const int gsz = body.value("group_size", state.group_size);

@@ -5,6 +5,7 @@
 #include "vk_attn_bf16_spv.h"
 #include "vk_conv2d_bf16_spv.h"
 #include "vk_embed_bf16_spv.h"
+#include "vk_gated_add_bf16_spv.h"
 #include "vk_gelu_tanh_bf16_spv.h"
 #include "vk_gemm_bf16_spv.h"
 #include "vk_gemm_fp16_spv.h"
@@ -141,6 +142,12 @@ struct CountPush {
   std::uint32_t count;
 };
 
+struct GatedAddPush {
+  std::uint32_t rows;
+  std::uint32_t cols;
+  std::uint32_t mode;
+};
+
 struct RopePush {
   std::uint32_t tokens;
   std::uint32_t q_heads;
@@ -236,6 +243,7 @@ Kernels::Kernels(vk::Context& ctx)
       silu_bf16_(ctx, vk_shaders::k_silu_bf16_spv, 2, sizeof(SiluPush), "main", k_max_batch_sets),
       gelu_tanh_bf16_(ctx, vk_shaders::k_gelu_tanh_bf16_spv, 1, sizeof(CountPush), "main", k_max_batch_sets),
       add_bf16_(ctx, vk_shaders::k_add_bf16_spv, 2, sizeof(CountPush), "main", k_max_batch_sets),
+      gated_add_bf16_(ctx, vk_shaders::k_gated_add_bf16_spv, 3, sizeof(GatedAddPush), "main", k_max_batch_sets),
       rope_bf16_(ctx, vk_shaders::k_rope_bf16_spv, 2, sizeof(RopePush), "main", k_max_batch_sets),
       rope_3d_bf16_(ctx, vk_shaders::k_rope_3d_bf16_spv, 2, sizeof(Rope3dPush), "main", k_max_batch_sets),
       hadamard_smooth_bf16_(ctx, vk_shaders::k_hadamard_smooth_bf16_spv, 3, sizeof(HadamardPush), "main",
@@ -666,6 +674,21 @@ void Kernels::record_add_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::Buffe
   batch.track(&add_bf16_);
   add_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>((count + 1u) / 2u), 256u), 1u,
                             1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_gated_add_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding src,
+                                    vk::BufferBinding gate_f32, int rows, int cols, bool use_tanh) {
+  if (rows <= 0 || cols <= 0) return;
+  if ((cols % 2) != 0) throw std::invalid_argument("vk_ops::gated_add_bf16: cols must be even");
+  const std::size_t mat_bytes = std::size_t(rows) * std::size_t(cols) * sizeof(std::uint16_t);
+  require_bytes(dst, mat_bytes, "gated_add_bf16", "dst");
+  require_bytes(src, mat_bytes, "gated_add_bf16", "src");
+  require_bytes(gate_f32, std::size_t(cols) * sizeof(float), "gated_add_bf16", "gate");
+  const GatedAddPush pc{std::uint32_t(rows), std::uint32_t(cols), use_tanh ? 1u : 0u};
+  const std::array<vk::BufferBinding, 3> bindings = {{dst, src, gate_f32}};
+  const std::uint32_t total_pairs = std::uint32_t(std::size_t(rows) * std::size_t(cols / 2));
+  batch.track(&gated_add_bf16_);
+  gated_add_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(total_pairs, 256u), 1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_rope_neox_bf16(vk::Batch& batch, vk::BufferBinding q, const vk::BufferBinding* k, int tokens,

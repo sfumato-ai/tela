@@ -141,6 +141,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     silu_bf16
     gelu_tanh_bf16
     add_bf16
+    gated_add_bf16
     rope_bf16
     rope_3d_bf16
     hadamard_smooth_bf16
@@ -283,9 +284,14 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/nn/vk.cpp
     src/models/qwen3vl/vk.cpp
     src/models/diffusion_vk.cpp
+    src/models/relayvsr/vk.cpp
+    src/models/seedvr2/vk.cpp
+    src/models/ideogram4/vk.cpp
+    src/models/h3/vk.cpp
     ${_vk_shader_headers}
   )
   target_include_directories(tela_vk_kernels PRIVATE "${_vk_gen_dir}")
+  target_include_directories(tela_vk_kernels SYSTEM PRIVATE third_party)
   target_link_libraries(tela_vk_kernels PUBLIC tela_vk_core)
   if(_vk_coop_enabled)
     target_compile_definitions(tela_vk_kernels PRIVATE TELA_VK_HAVE_COOP_MAT=1)

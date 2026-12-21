@@ -144,6 +144,9 @@ class Kernels {
 
   void record_add_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding src, std::size_t count);
 
+  void record_gated_add_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding src, vk::BufferBinding gate_f32,
+                             int rows, int cols, bool use_tanh = false);
+
   void record_rope_neox_bf16(vk::Batch& batch, vk::BufferBinding q, const vk::BufferBinding* k, int tokens,
                              int q_heads, int kv_heads, const RopeParams& params, int q_row_stride = 0,
                              int k_row_stride = 0);
@@ -227,6 +230,7 @@ class Kernels {
   vk::ComputePipeline silu_bf16_;
   vk::ComputePipeline gelu_tanh_bf16_;
   vk::ComputePipeline add_bf16_;
+  vk::ComputePipeline gated_add_bf16_;
   vk::ComputePipeline rope_bf16_;
   vk::ComputePipeline rope_3d_bf16_;
   vk::ComputePipeline hadamard_smooth_bf16_;

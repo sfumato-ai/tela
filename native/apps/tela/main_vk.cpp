@@ -29,8 +29,7 @@ constexpr std::string_view k_usage =
     "       tela --version\n"
     "       tela --help\n"
     "\n"
-    "Built with TELA_BACKEND=vulkan (diffusion_vk + qwen3vl_vk).\n"
-    "Upstream CUDA families (h3, ideogram4, seedvr2, relayvsr) require -DTELA_BACKEND=cuda.\n";
+    "Built with TELA_BACKEND=vulkan (diffusion_vk, h3, ideogram4, seedvr2, relayvsr, qwen3vl_vk).\n";
 
 std::string fmt_gib(std::uint64_t bytes) {
   return std::format("{:.1f} GiB", double(bytes) / (1024.0 * 1024.0 * 1024.0));
@@ -131,7 +130,8 @@ int run_doctor(const std::vector<std::string>& args) {
         {"backend", "vulkan"},
         {"render_supported", true},
         {"diffusion_vk", true},
-        {"upstream_families_supported", false},
+        {"upstream_families_supported", true},
+        {"families", nlohmann::json::array({"diffusion_vk", "h3", "ideogram4", "seedvr2", "relayvsr", "qwen3vl_vk"})},
         {"vulkan_loader", tela::os::has_vulkan_driver()},
         {"gpu",
          has_device ? nlohmann::json{{"ok", true},
@@ -177,8 +177,8 @@ int run_doctor(const std::vector<std::string>& args) {
   }
   out += std::format("        host        {} / {} free RAM | os={}\n", fmt_gib(host.avail_bytes),
                      fmt_gib(host.total_bytes), tela::os::k_is_windows ? "windows" : "linux");
-  out += "        kernels     gemm_bf16 gemm_int8(coop) gemm_int4 gemm_nvfp4 gemm_fp16(coop) rmsnorm_bf16 rmsnorm_heads_bf16 embed_bf16 swiglu_bf16 gelu_tanh_bf16 add_bf16 rope_bf16 attn_bf16 sampler_f32 conv2d_bf16 groupnorm_bf16 patchify_bf16 latent_to_rgb_u8\n";
-  out += "        models      diffusion_vk (image/video -> PNG/MP4/safetensors) + qwen3vl_vk (text encoder + KV cache)\n";
+  out += "        kernels     gemm_bf16 gemm_int8(coop) gemm_int4 gemm_nvfp4 gemm_fp16(coop) gemm_w4a4_bf16 hadamard_smooth_bf16 rmsnorm_bf16 layernorm_bf16 rmsnorm_heads_bf16 embed_bf16 swiglu_bf16 silu_bf16 gelu_tanh_bf16 add_bf16 gated_add_bf16 rope_bf16 rope_3d_bf16 attn_bf16 sampler_f32 conv2d_bf16 groupnorm_bf16 patchify_bf16 latent_to_rgb_u8\n";
+  out += "        models      diffusion_vk h3_vk(w4a4/bf16) ideogram4_vk seedvr2_vk relayvsr_vk qwen3vl_vk\n";
   std::fwrite(out.data(), 1, out.size(), stdout);
   return has_device ? 0 : 1;
 }

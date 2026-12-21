@@ -1,0 +1,46 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer BufDst { uint dst_words[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufSrc { uint src_words[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufGate { float gate_vals[]; };
+
+layout(push_constant) uniform Push {
+  uint rows;
+  uint cols;
+  uint mode; // 0: gate[c]; 1: tanh(gate[c])
+} pc;
+
+float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
+float hi_bf16(uint word) { return uintBitsToFloat((word >> 16u) << 16u); }
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+void main() {
+  uint pairs = pc.cols >> 1u;
+  uint total = pc.rows * pairs;
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= total) return;
+
+  uint p = idx % pairs;
+  uint c0 = p * 2u;
+  float g0 = gate_vals[c0];
+  float g1 = gate_vals[c0 + 1u];
+  if (pc.mode == 1u) {
+    g0 = tanh(g0);
+    g1 = tanh(g1);
+  }
+  uint dw = dst_words[idx];
+  uint sw = src_words[idx];
+  float y0 = fma(lo_bf16(sw), g0, lo_bf16(dw));
+  float y1 = fma(hi_bf16(sw), g1, hi_bf16(dw));
+  dst_words[idx] = f32_to_bf16_bits(y0) | (f32_to_bf16_bits(y1) << 16u);
+}

@@ -7,7 +7,11 @@
 #include "engine/media.h"
 #include "kernels/vk/ops.h"
 #include "models/diffusion_vk.h"
+#include "models/h3/vk.h"
+#include "models/ideogram4/vk.h"
 #include "models/qwen3vl/vk.h"
+#include "models/relayvsr/vk.h"
+#include "models/seedvr2/vk.h"
 #include "nn/vk.h"
 
 #include <nlohmann/json.hpp>
@@ -34,8 +38,8 @@ constexpr std::string_view k_render_usage =
     "                   [--width <w>] [--height <h>] [--frames <n>] [--steps <n>] [--seed <n>]\n"
     "                   [--shift <f>] [--cfg <f>] [--fps <f>] [--quant bf16|int8|int4|nvfp4] [--group-size <n>]\n"
     "                   [--tokens <id0,id1,...|@file>] [--kv-cache] [--device <n>]\n"
-    "note:  Supports Vulkan diffusion_vk (image/video -> PNG/MP4/safetensors) and qwen3vl_vk (text encoder).\n"
-    "       Upstream CUDA diffusion families (h3, ideogram4, seedvr2, relayvsr) require -DTELA_BACKEND=cuda.\n";
+    "note:  Supports Vulkan diffusion_vk (PNG/MP4/safetensors), upstream DiT families\n"
+    "       (h3, ideogram4, seedvr2, relayvsr -> latent safetensors), and qwen3vl_vk (text encoder).\n";
 
 std::vector<std::int32_t> parse_tokens(std::string_view spec) {
   std::string body;
@@ -198,13 +202,91 @@ int run(const std::vector<std::string>& args) {
 
   const auto fmt = parse_weight_format(quant);
   bool is_diffusion = false;
+  bool is_h3 = false;
+  bool is_ideogram4 = false;
+  bool is_seedvr2 = false;
+  bool is_relayvsr = false;
   {
     Safetensors probe(checkpoint);
     is_diffusion = diffusion_vk::Config::matches(probe);
+    is_h3 = !is_diffusion && h3_vk::Config::matches(probe);
+    is_ideogram4 = !is_diffusion && !is_h3 && ideogram4_vk::Config::matches(probe);
+    is_seedvr2 = !is_diffusion && !is_h3 && !is_ideogram4 && seedvr2_vk::Config::matches(probe);
+    is_relayvsr = !is_diffusion && !is_h3 && !is_ideogram4 && !is_seedvr2 && relayvsr_vk::Config::matches(probe);
   }
 
   vk::Context ctx(device);
   vk_ops::Kernels ops(ctx);
+
+  auto save_family_latent = [&](std::string_view family, const std::vector<float>& lat,
+                                std::vector<std::int64_t> shape, double load_ms, double run_ms) {
+    if (output.empty()) output = "out.safetensors";
+    std::error_code ec;
+    if (!output.parent_path().empty()) fs::create_directories(output.parent_path(), ec);
+    const std::vector<std::pair<std::string, TensorView>> tensors = {
+        {"video",
+         {Dtype::f32, std::move(shape), reinterpret_cast<const std::byte*>(lat.data()),
+          lat.size() * sizeof(float), 0}},
+    };
+    const std::vector<std::pair<std::string, std::string>> meta = {
+        {"format", "tela_av_latent_v1"},
+        {"backend", "vulkan"},
+        {"family", std::string(family)},
+        {"device", ctx.info().name},
+    };
+    write_safetensors(output, tensors, meta);
+    std::printf("saved %s (family=%s, load=%.1f ms, dit=%.2f ms, gpu=%s)\n", output.string().c_str(),
+                std::string(family).c_str(), load_ms, run_ms, ctx.info().name.c_str());
+    return 0;
+  };
+
+  if (is_h3) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto dit = h3_vk::Dit::load(ctx, checkpoint);
+    const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const int lat_c = dit.config().video_in / 4;
+    const int lh = std::max(2, height / 16), lw = std::max(2, width / 16);
+    std::vector<float> lat_in(std::size_t(lat_c) * frames * lh * lw, 0.0f);
+    const auto tr = std::chrono::steady_clock::now();
+    const auto out_lat = dit.forward_latent(ctx, ops, lat_in, {}, frames, lh, lw, 1.0f, 0);
+    const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+    return save_family_latent("h3", out_lat, {lat_c, frames, lh, lw}, load_ms, run_ms);
+  }
+  if (is_ideogram4) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto dit = ideogram4_vk::Dit::load(ctx, checkpoint);
+    const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const int gh = std::max(1, height / 16), gw = std::max(1, width / 16);
+    std::vector<float> z_in(std::size_t(gh) * gw * dit.config().in_channels, 0.0f);
+    std::vector<float> llm_in(std::size_t(dit.config().llm_features_dim), 0.0f);
+    const auto tr = std::chrono::steady_clock::now();
+    const auto out_lat = dit.forward_latent(ctx, ops, z_in, llm_in, gh, gw, 0.5f);
+    const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+    return save_family_latent("ideogram4", out_lat, {gh * gw, dit.config().in_channels}, load_ms, run_ms);
+  }
+  if (is_seedvr2) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto dit = seedvr2_vk::Dit::load(ctx, checkpoint);
+    const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const int lh = std::max(2, height / 16), lw = std::max(2, width / 16);
+    const int vid_rows = frames * (lh / 2) * (lw / 2);
+    std::vector<float> pin(std::size_t(vid_rows) * dit.config().vid_in_cols, 0.0f);
+    const auto tr = std::chrono::steady_clock::now();
+    const auto out_lat = dit.forward_latent(ctx, ops, pin, frames, lh, lw, 1000.0f, false);
+    const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+    return save_family_latent("seedvr2", out_lat, {vid_rows, dit.config().vid_out_rows}, load_ms, run_ms);
+  }
+  if (is_relayvsr) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto dit = relayvsr_vk::Dit::load(ctx, checkpoint);
+    const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const int lh = std::max(2, height / 16), lw = std::max(2, width / 16);
+    std::vector<float> x1(std::size_t(dit.config().in_channels) * frames * lh * lw, 0.0f);
+    const auto tr = std::chrono::steady_clock::now();
+    const auto out_lat = dit.forward_latent(ctx, ops, x1, {}, frames, lh, lw, 1000.0f);
+    const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+    return save_family_latent("relayvsr", out_lat, {dit.config().out_channels, frames, lh, lw}, load_ms, run_ms);
+  }
 
   if (is_diffusion) {
     if (output.empty()) output = frames > 1 ? fs::path("out.mp4") : fs::path("out.png");
@@ -244,8 +326,8 @@ int run(const std::vector<std::string>& args) {
 
   if (tokens_spec.empty()) {
     throw std::runtime_error(
-        "render: checkpoint is not a Vulkan diffusion_vk model; for qwen3vl_vk pass --tokens <csv|@file>, "
-        "or build with -DTELA_BACKEND=cuda for upstream diffusion families (h3/ideogram4/seedvr2/relayvsr)");
+        "render: unrecognized checkpoint; expected diffusion_vk, h3, ideogram4, seedvr2, relayvsr, "
+        "or qwen3vl_vk (with --tokens <csv|@file>)");
   }
   if (output.empty()) output = "hidden_states.safetensors";
 
