@@ -1,0 +1,71 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer BufX { uint x_words[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufRope { vec2 rope_cs[]; };
+
+layout(push_constant) uniform Push {
+  uint tokens;
+  uint heads;
+  uint head_dim;
+  uint rot_pairs;
+  uint row_stride_words;
+  uint pair_mode; // 0: interleaved (2p, 2p+1); 1: split-half (p, p + rot_pairs), requires even rot_pairs
+} pc;
+
+float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
+float hi_bf16(uint word) { return uintBitsToFloat((word >> 16u) << 16u); }
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+void main() {
+  uint tok = gl_WorkGroupID.y;
+  if (tok >= pc.tokens) return;
+  uint row_elems = pc.row_stride_words * 2u;
+
+  if (pc.pair_mode == 0u) {
+    uint total = pc.heads * pc.rot_pairs;
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= total) return;
+    uint h = g / pc.rot_pairs;
+    uint p = g - h * pc.rot_pairs;
+    vec2 cs = rope_cs[tok * pc.rot_pairs + p];
+    uint w_idx = ((tok * row_elems + h * pc.head_dim) >> 1u) + p;
+    uint w = x_words[w_idx];
+    float x0 = lo_bf16(w);
+    float x1 = hi_bf16(w);
+    float y0 = fma(x0, cs.x, -x1 * cs.y);
+    float y1 = fma(x0, cs.y, x1 * cs.x);
+    x_words[w_idx] = f32_to_bf16_bits(y0) | (f32_to_bf16_bits(y1) << 16u);
+  } else {
+    uint half_p = pc.rot_pairs >> 1u;
+    uint total = pc.heads * half_p;
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= total) return;
+    uint h = g / half_p;
+    uint pw = g - h * half_p;
+    uint p0 = pw * 2u;
+    uint p1 = p0 + 1u;
+    vec2 cs0 = rope_cs[tok * pc.rot_pairs + p0];
+    vec2 cs1 = rope_cs[tok * pc.rot_pairs + p1];
+    uint base_w = (tok * row_elems + h * pc.head_dim) >> 1u;
+    uint w0 = x_words[base_w + pw];
+    uint w1 = x_words[base_w + half_p + pw];
+    float a0 = lo_bf16(w0), a1 = hi_bf16(w0);
+    float b0 = lo_bf16(w1), b1 = hi_bf16(w1);
+    float ya0 = fma(a0, cs0.x, -b0 * cs0.y);
+    float yb0 = fma(a0, cs0.y, b0 * cs0.x);
+    float ya1 = fma(a1, cs1.x, -b1 * cs1.y);
+    float yb1 = fma(a1, cs1.y, b1 * cs1.x);
+    x_words[base_w + pw] = f32_to_bf16_bits(ya0) | (f32_to_bf16_bits(ya1) << 16u);
+    x_words[base_w + half_p + pw] = f32_to_bf16_bits(yb0) | (f32_to_bf16_bits(yb1) << 16u);
+  }
+}

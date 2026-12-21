@@ -1,0 +1,43 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer BufX { uint x_words[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufY { uint y_words[]; };
+
+layout(push_constant) uniform Push {
+  uint count;
+  uint mode; // 0: x = silu(x); 1: x = silu(x) * y
+} pc;
+
+float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
+float hi_bf16(uint word) { return uintBitsToFloat((word >> 16u) << 16u); }
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+float silu(float x) { return x / (1.0 + exp(-x)); }
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint pairs = (pc.count + 1u) >> 1u;
+  if (idx >= pairs) return;
+
+  uint xw = x_words[idx];
+  float x0 = silu(lo_bf16(xw));
+  float x1 = silu(hi_bf16(xw));
+  if (pc.mode == 1u) {
+    uint yw = y_words[idx];
+    x0 *= lo_bf16(yw);
+    x1 *= hi_bf16(yw);
+  }
+  uint i0 = idx * 2u;
+  uint hi_bits = (i0 + 1u < pc.count) ? f32_to_bf16_bits(x1) : (xw >> 16u);
+  x_words[idx] = f32_to_bf16_bits(x0) | (hi_bits << 16u);
+}

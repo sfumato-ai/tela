@@ -11,13 +11,18 @@
 #include "vk_gemm_int4_spv.h"
 #include "vk_gemm_int8_spv.h"
 #include "vk_gemm_nvfp4_spv.h"
+#include "vk_gemm_w4a4_bf16_spv.h"
 #include "vk_groupnorm_bf16_spv.h"
+#include "vk_hadamard_smooth_bf16_spv.h"
 #include "vk_latent_to_rgb_u8_spv.h"
+#include "vk_layernorm_bf16_spv.h"
 #include "vk_patchify_bf16_spv.h"
 #include "vk_rmsnorm_bf16_spv.h"
 #include "vk_rmsnorm_heads_bf16_spv.h"
+#include "vk_rope_3d_bf16_spv.h"
 #include "vk_rope_bf16_spv.h"
 #include "vk_sampler_f32_spv.h"
+#include "vk_silu_bf16_spv.h"
 #include "vk_swiglu_bf16_spv.h"
 
 #ifdef TELA_VK_HAVE_COOP_MAT
@@ -83,6 +88,36 @@ struct RmsNormPush {
   std::uint32_t cols;
   float eps;
   std::uint32_t flags;
+};
+
+struct SiluPush {
+  std::uint32_t count;
+  std::uint32_t mode;
+};
+
+struct Rope3dPush {
+  std::uint32_t tokens;
+  std::uint32_t heads;
+  std::uint32_t head_dim;
+  std::uint32_t rot_pairs;
+  std::uint32_t row_stride_words;
+  std::uint32_t pair_mode;
+};
+
+struct HadamardPush {
+  std::uint32_t rows;
+  std::uint32_t cols;
+  std::uint32_t group_size;
+  std::uint32_t has_smooth;
+};
+
+struct GemmW4a4Push {
+  std::uint32_t m;
+  std::uint32_t n;
+  std::uint32_t k;
+  std::uint32_t group_size;
+  std::uint32_t rank;
+  std::uint32_t has_bias;
 };
 
 struct RmsNormHeadsPush {
@@ -193,13 +228,19 @@ Kernels::Kernels(vk::Context& ctx)
       gemm_nvfp4_(ctx, vk_shaders::k_gemm_nvfp4_spv, 5, sizeof(GemmNvfp4Push), "main", k_max_batch_sets),
       gemm_fp16_(ctx, vk_shaders::k_gemm_fp16_spv, 4, sizeof(GemmPush), "main", k_max_batch_sets),
       rmsnorm_bf16_(ctx, vk_shaders::k_rmsnorm_bf16_spv, 7, sizeof(RmsNormPush), "main", k_max_batch_sets),
+      layernorm_bf16_(ctx, vk_shaders::k_layernorm_bf16_spv, 8, sizeof(RmsNormPush), "main", k_max_batch_sets),
       rmsnorm_heads_bf16_(ctx, vk_shaders::k_rmsnorm_heads_bf16_spv, 2, sizeof(RmsNormHeadsPush), "main",
                           k_max_batch_sets),
       embed_bf16_(ctx, vk_shaders::k_embed_bf16_spv, 3, sizeof(EmbedPush), "main", k_max_batch_sets),
       swiglu_bf16_(ctx, vk_shaders::k_swiglu_bf16_spv, 2, sizeof(SwiGLUPush), "main", k_max_batch_sets),
+      silu_bf16_(ctx, vk_shaders::k_silu_bf16_spv, 2, sizeof(SiluPush), "main", k_max_batch_sets),
       gelu_tanh_bf16_(ctx, vk_shaders::k_gelu_tanh_bf16_spv, 1, sizeof(CountPush), "main", k_max_batch_sets),
       add_bf16_(ctx, vk_shaders::k_add_bf16_spv, 2, sizeof(CountPush), "main", k_max_batch_sets),
       rope_bf16_(ctx, vk_shaders::k_rope_bf16_spv, 2, sizeof(RopePush), "main", k_max_batch_sets),
+      rope_3d_bf16_(ctx, vk_shaders::k_rope_3d_bf16_spv, 2, sizeof(Rope3dPush), "main", k_max_batch_sets),
+      hadamard_smooth_bf16_(ctx, vk_shaders::k_hadamard_smooth_bf16_spv, 3, sizeof(HadamardPush), "main",
+                            k_max_batch_sets),
+      gemm_w4a4_bf16_(ctx, vk_shaders::k_gemm_w4a4_bf16_spv, 7, sizeof(GemmW4a4Push), "main", k_max_batch_sets),
       attn_bf16_(ctx, vk_shaders::k_attn_bf16_spv, 4, sizeof(AttnPush), "main", k_max_batch_sets),
       sampler_f32_(ctx, vk_shaders::k_sampler_f32_spv, 3, sizeof(SamplerPush), "main", k_max_batch_sets),
       conv2d_bf16_(ctx, vk_shaders::k_conv2d_bf16_spv, 4, sizeof(Conv2dPush), "main", k_max_batch_sets),
@@ -406,6 +447,158 @@ void Kernels::record_rmsnorm_bf16(vk::Batch& batch, vk::BufferBinding x, const v
   }};
   batch.track(&rmsnorm_bf16_);
   rmsnorm_bf16_.record_dispatch(batch.cmd(), bindings, std::uint32_t(rows), 1u, 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_layernorm_bf16(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* weight,
+                                    const vk::BufferBinding* bias, const vk::BufferBinding* shift,
+                                    const vk::BufferBinding* scale, const vk::BufferBinding* residual,
+                                    const vk::BufferBinding* gate, vk::BufferBinding out,
+                                    const LayerNormParams& params) {
+  if (params.rows < 0 || params.cols < 0) throw std::invalid_argument("vk_ops::layernorm_bf16: negative dimension");
+  if (params.rows == 0 || params.cols == 0) return;
+  if ((params.cols % 2) != 0) throw std::invalid_argument("vk_ops::layernorm_bf16: cols must be even");
+  if ((shift == nullptr) != (scale == nullptr)) {
+    throw std::invalid_argument("vk_ops::layernorm_bf16: shift and scale must both be set or both null");
+  }
+  if ((residual == nullptr) != (gate == nullptr)) {
+    throw std::invalid_argument("vk_ops::layernorm_bf16: residual and gate must both be set or both null");
+  }
+  const std::size_t mat_bytes = std::size_t(params.rows) * std::size_t(params.cols) * sizeof(std::uint16_t);
+  require_bytes(x, mat_bytes, "layernorm_bf16", "x");
+  require_bytes(out, mat_bytes, "layernorm_bf16", "out");
+  if (weight) require_bytes(*weight, std::size_t(params.cols) * sizeof(std::uint16_t), "layernorm_bf16", "weight");
+  if (bias) require_bytes(*bias, std::size_t(params.cols) * sizeof(std::uint16_t), "layernorm_bf16", "bias");
+  if (shift) {
+    require_bytes(*shift, std::size_t(params.cols) * sizeof(float), "layernorm_bf16", "shift");
+    require_bytes(*scale, std::size_t(params.cols) * sizeof(float), "layernorm_bf16", "scale");
+  }
+  if (residual) {
+    require_bytes(*residual, mat_bytes, "layernorm_bf16", "residual");
+    require_bytes(*gate, std::size_t(params.cols) * sizeof(float), "layernorm_bf16", "gate");
+  }
+  std::uint32_t flags = 0;
+  if (weight) flags |= 1u;
+  if (bias) flags |= 2u;
+  if (shift) flags |= 4u;
+  if (residual) flags |= 8u;
+  const RmsNormPush pc{std::uint32_t(params.rows), std::uint32_t(params.cols), params.eps, flags};
+  const vk::BufferBinding dum = dummy_binding();
+  const std::array<vk::BufferBinding, 8> bindings = {{
+      x,
+      weight ? *weight : dum,
+      bias ? *bias : dum,
+      shift ? *shift : dum,
+      scale ? *scale : dum,
+      residual ? *residual : dum,
+      gate ? *gate : dum,
+      out,
+  }};
+  batch.track(&layernorm_bf16_);
+  layernorm_bf16_.record_dispatch(batch.cmd(), bindings, std::uint32_t(params.rows), 1u, 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_silu_bf16(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* mul,
+                               std::size_t count) {
+  if (count == 0) return;
+  const std::size_t need = ((count + 1u) / 2u) * sizeof(std::uint32_t);
+  require_bytes(x, need, "silu_bf16", "x");
+  if (mul) require_bytes(*mul, need, "silu_bf16", "mul");
+  const SiluPush pc{static_cast<std::uint32_t>(count), mul ? 1u : 0u};
+  const std::array<vk::BufferBinding, 2> bindings = {{x, mul ? *mul : dummy_binding()}};
+  batch.track(&silu_bf16_);
+  silu_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>((count + 1u) / 2u), 256u),
+                             1u, 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_rope_3d_bf16(vk::Batch& batch, vk::BufferBinding x, vk::BufferBinding rope_cs_f32,
+                                  const Rope3dParams& params) {
+  if (params.tokens <= 0 || params.heads <= 0 || params.head_dim <= 0 || params.rot_pairs <= 0) return;
+  if (params.rot_pairs * 2 > params.head_dim || (params.head_dim % 2) != 0) {
+    throw std::invalid_argument("vk_ops::rope_3d_bf16: invalid head_dim or rot_pairs");
+  }
+  if (params.split_half && (params.rot_pairs % 2) != 0) {
+    throw std::invalid_argument("vk_ops::rope_3d_bf16: split_half requires even rot_pairs");
+  }
+  const int row_stride = params.row_stride > 0 ? params.row_stride : (params.heads * params.head_dim);
+  if (row_stride < params.heads * params.head_dim || (row_stride % 2) != 0) {
+    throw std::invalid_argument("vk_ops::rope_3d_bf16: invalid row_stride");
+  }
+  require_bytes(x, std::size_t(params.tokens) * std::size_t(row_stride) * sizeof(std::uint16_t), "rope_3d_bf16", "x");
+  require_bytes(rope_cs_f32, std::size_t(params.tokens) * std::size_t(params.rot_pairs) * 2u * sizeof(float),
+                "rope_3d_bf16", "rope_cs");
+  const Rope3dPush pc{
+      std::uint32_t(params.tokens),
+      std::uint32_t(params.heads),
+      std::uint32_t(params.head_dim),
+      std::uint32_t(params.rot_pairs),
+      std::uint32_t(row_stride / 2),
+      params.split_half ? 1u : 0u,
+  };
+  const std::uint32_t work =
+      std::uint32_t(params.heads) * std::uint32_t(params.split_half ? (params.rot_pairs / 2) : params.rot_pairs);
+  const std::array<vk::BufferBinding, 2> bindings = {{x, rope_cs_f32}};
+  batch.track(&rope_3d_bf16_);
+  rope_3d_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(work, 128u), std::uint32_t(params.tokens), 1u, &pc,
+                                sizeof(pc));
+}
+
+void Kernels::record_hadamard_smooth_bf16(vk::Batch& batch, vk::BufferBinding x_bf16,
+                                          const vk::BufferBinding* smooth_bf16, vk::BufferBinding out_f32,
+                                          int rows, int cols, int group_size) {
+  if (rows <= 0 || cols <= 0) return;
+  if (group_size != 64 && group_size != 128 && group_size != 256) {
+    throw std::invalid_argument("vk_ops::hadamard_smooth_bf16: group_size must be 64, 128, or 256");
+  }
+  if ((cols % group_size) != 0) {
+    throw std::invalid_argument("vk_ops::hadamard_smooth_bf16: cols must be divisible by group_size");
+  }
+  const std::size_t elems = std::size_t(rows) * std::size_t(cols);
+  require_bytes(x_bf16, elems * sizeof(std::uint16_t), "hadamard_smooth_bf16", "x");
+  if (smooth_bf16) require_bytes(*smooth_bf16, std::size_t(cols) * sizeof(std::uint16_t), "hadamard_smooth_bf16", "sm");
+  require_bytes(out_f32, elems * sizeof(float), "hadamard_smooth_bf16", "out");
+  const HadamardPush pc{std::uint32_t(rows), std::uint32_t(cols), std::uint32_t(group_size), smooth_bf16 ? 1u : 0u};
+  const std::array<vk::BufferBinding, 3> bindings = {{x_bf16, smooth_bf16 ? *smooth_bf16 : dummy_binding(), out_f32}};
+  const std::uint32_t groups = std::uint32_t(rows) * std::uint32_t(cols / group_size);
+  batch.track(&hadamard_smooth_bf16_);
+  hadamard_smooth_bf16_.record_dispatch(batch.cmd(), bindings, groups, 1u, 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_gemm_w4a4_bf16(vk::Batch& batch, vk::BufferBinding x_rot_f32, vk::BufferBinding q_w_u8,
+                                    vk::BufferBinding w_scale_f16, const vk::BufferBinding* lora_t_bf16,
+                                    const vk::BufferBinding* lora_up_bf16, const vk::BufferBinding* bias_bf16,
+                                    vk::BufferBinding out_bf16, int m, int n, int k, int group_size, int rank) {
+  if (m <= 0 || n <= 0 || k <= 0) return;
+  if ((n % 2) != 0 || (k % group_size) != 0 || (group_size != 64 && group_size != 128 && group_size != 256)) {
+    throw std::invalid_argument("vk_ops::gemm_w4a4_bf16: invalid n, k, or group_size");
+  }
+  if (rank > 0 && (!lora_t_bf16 || !lora_up_bf16)) {
+    throw std::invalid_argument("vk_ops::gemm_w4a4_bf16: lora buffers required when rank > 0");
+  }
+  const std::size_t k_groups = std::size_t(k / group_size);
+  require_bytes(x_rot_f32, std::size_t(m) * k * sizeof(float), "gemm_w4a4_bf16", "x_rot");
+  require_bytes(q_w_u8, std::size_t(n) * (k / 2), "gemm_w4a4_bf16", "q_w");
+  require_bytes(w_scale_f16, std::size_t(n) * k_groups * sizeof(std::uint16_t), "gemm_w4a4_bf16", "w_scale");
+  if (rank > 0) {
+    require_bytes(*lora_t_bf16, std::size_t(m) * rank * sizeof(std::uint16_t), "gemm_w4a4_bf16", "lora_t");
+    require_bytes(*lora_up_bf16, std::size_t(n) * rank * sizeof(std::uint16_t), "gemm_w4a4_bf16", "lora_up");
+  }
+  if (bias_bf16) require_bytes(*bias_bf16, std::size_t(n) * sizeof(std::uint16_t), "gemm_w4a4_bf16", "bias");
+  require_bytes(out_bf16, std::size_t(m) * n * sizeof(std::uint16_t), "gemm_w4a4_bf16", "out");
+  const GemmW4a4Push pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), std::uint32_t(group_size),
+                        std::uint32_t(std::max(rank, 0)), bias_bf16 ? 1u : 0u};
+  const vk::BufferBinding dum = dummy_binding();
+  const std::array<vk::BufferBinding, 7> bindings = {{
+      x_rot_f32,
+      q_w_u8,
+      w_scale_f16,
+      rank > 0 ? *lora_t_bf16 : dum,
+      rank > 0 ? *lora_up_bf16 : dum,
+      bias_bf16 ? *bias_bf16 : dum,
+      out_bf16,
+  }};
+  batch.track(&gemm_w4a4_bf16_);
+  gemm_w4a4_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n / 2), 16u),
+                                  div_up_u32(std::uint32_t(m), 16u), 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_rmsnorm_heads_bf16(vk::Batch& batch, vk::BufferBinding x, vk::BufferBinding weight, int rows,

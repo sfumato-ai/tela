@@ -12,7 +12,34 @@
 
 namespace tela::vk_nn {
 
-enum class WeightFormat : std::uint8_t { bf16, int8, int4, nvfp4 };
+enum class WeightFormat : std::uint8_t { bf16, int8, int4, nvfp4, w4a4 };
+
+vk::Buffer upload_bf16(vk::Context& ctx, const Safetensors& st, std::string_view key);
+vk::Buffer maybe_upload_bf16(vk::Context& ctx, const Safetensors& st, std::string_view key);
+vk::Buffer upload_f32(vk::Context& ctx, const Safetensors& st, std::string_view key);
+vk::Buffer upload_f32_vec(vk::Context& ctx, const std::vector<float>& vals);
+vk::Buffer upload_bf16_vec(vk::Context& ctx, const std::vector<float>& vals);
+
+struct LinearW4A4 {
+  int out_features = 0;
+  int in_features = 0;
+  int group_size = 256;
+  int rank = 0;
+  vk::Buffer q_weight{};
+  vk::Buffer w_scale{};
+  vk::Buffer smooth_scale{};
+  vk::Buffer lora_down{};
+  vk::Buffer lora_up{};
+  vk::Buffer bias{};
+
+  bool valid() const noexcept { return q_weight.valid() && w_scale.valid(); }
+  static bool exists(const Safetensors& st, std::string_view stem) noexcept;
+  static LinearW4A4 load(vk::Context& ctx, const Safetensors& st, std::string_view stem, int group_size = 256,
+                         std::string_view bias_key = {});
+  std::size_t scratch_bytes(int rows, std::size_t align_bytes = 256) const noexcept;
+  void record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, vk::BufferBinding x, vk::BufferBinding y,
+              int rows) const;
+};
 
 struct Linear {
   WeightFormat format = WeightFormat::bf16;

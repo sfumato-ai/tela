@@ -70,6 +70,93 @@ std::string join_key(std::string_view prefix, std::string_view suffix) {
 
 }
 
+vk::Buffer upload_bf16(vk::Context& ctx, const Safetensors& st, std::string_view key) {
+  int d0 = 0, d1 = 0;
+  return upload_bf16_tensor(ctx, st, key, d0, d1);
+}
+
+vk::Buffer maybe_upload_bf16(vk::Context& ctx, const Safetensors& st, std::string_view key) {
+  if (key.empty() || !st.has(key)) return {};
+  return upload_bf16(ctx, st, key);
+}
+
+vk::Buffer upload_f32(vk::Context& ctx, const Safetensors& st, std::string_view key) {
+  return upload_f32_tensor(ctx, st, key);
+}
+
+vk::Buffer upload_f32_vec(vk::Context& ctx, const std::vector<float>& vals) {
+  vk::Buffer buf(ctx, vals.size() * sizeof(float), vk::MemoryUsage::device_local);
+  if (!vals.empty()) buf.upload(ctx, vals.data(), vals.size() * sizeof(float));
+  return buf;
+}
+
+vk::Buffer upload_bf16_vec(vk::Context& ctx, const std::vector<float>& vals) {
+  std::vector<BF16> out(vals.size());
+  for (std::size_t i = 0; i < vals.size(); ++i) out[i] = host_dtype::float_to_bf16(vals[i]);
+  vk::Buffer buf(ctx, out.size() * sizeof(BF16), vk::MemoryUsage::device_local);
+  if (!out.empty()) buf.upload(ctx, out.data(), out.size() * sizeof(BF16));
+  return buf;
+}
+
+bool LinearW4A4::exists(const Safetensors& st, std::string_view stem) noexcept {
+  return st.has(join_key(stem, ".q_weight")) && st.has(join_key(stem, ".w_scale"));
+}
+
+LinearW4A4 LinearW4A4::load(vk::Context& ctx, const Safetensors& st, std::string_view stem, int group_size,
+                            std::string_view bias_key) {
+  const std::string qk = join_key(stem, ".q_weight");
+  const std::string sk = join_key(stem, ".w_scale");
+  const std::string smk = join_key(stem, ".smooth_scale");
+  const std::string ldk = join_key(stem, ".lora_down");
+  const std::string luk = join_key(stem, ".lora_up");
+  const TensorView& qv = st.at(qk);
+  const TensorView& sv = st.at(sk);
+  if (qv.shape.size() != 2 || sv.shape.size() != 2) {
+    throw std::runtime_error(qk + ": expected 2D q_weight and w_scale tensors");
+  }
+  LinearW4A4 lin;
+  lin.out_features = static_cast<int>(qv.shape[0]);
+  lin.in_features = static_cast<int>(qv.shape[1]) * 2;
+  lin.group_size = sv.shape[1] > 0 ? (lin.in_features / static_cast<int>(sv.shape[1])) : group_size;
+  lin.q_weight = upload_raw_tensor(ctx, st, qk);
+  lin.w_scale = upload_raw_tensor(ctx, st, sk);
+  if (st.has(smk)) lin.smooth_scale = upload_bf16(ctx, st, smk);
+  if (st.has(ldk) && st.has(luk)) {
+    const TensorView& lv = st.at(ldk);
+    lin.rank = static_cast<int>(lv.shape[0]);
+    lin.lora_down = upload_bf16(ctx, st, ldk);
+    lin.lora_up = upload_bf16(ctx, st, luk);
+  }
+  if (!bias_key.empty() && st.has(bias_key)) lin.bias = upload_bf16(ctx, st, bias_key);
+  return lin;
+}
+
+std::size_t LinearW4A4::scratch_bytes(int rows, std::size_t align_bytes) const noexcept {
+  const std::size_t xrot = round_up(std::size_t(rows) * std::size_t(in_features) * sizeof(float), align_bytes);
+  const std::size_t lt = rank > 0 ? round_up(std::size_t(rows) * std::size_t(rank) * sizeof(BF16), align_bytes) : 0u;
+  return xrot + lt;
+}
+
+void LinearW4A4::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, vk::BufferBinding x,
+                        vk::BufferBinding y, int rows) const {
+  if (!valid() || rows <= 0) return;
+  auto scope = arena.scope();
+  const vk::BufferBinding x_rot = arena.alloc(std::size_t(rows) * std::size_t(in_features) * sizeof(float));
+  const vk::BufferBinding sm = vk_ops::whole(smooth_scale);
+  ops.record_hadamard_smooth_bf16(batch, x, smooth_scale.valid() ? &sm : nullptr, x_rot, rows, in_features, group_size);
+  vk::BufferBinding lt{};
+  if (rank > 0) {
+    lt = arena.alloc(std::size_t(rows) * std::size_t(rank) * sizeof(BF16));
+    ops.record_gemm_bf16(batch, x, vk_ops::whole(lora_down), nullptr, lt, rows, rank, in_features);
+  }
+  batch.barrier();
+  const vk::BufferBinding lu = vk_ops::whole(lora_up);
+  const vk::BufferBinding b = vk_ops::whole(bias);
+  ops.record_gemm_w4a4_bf16(batch, x_rot, vk_ops::whole(q_weight), vk_ops::whole(w_scale),
+                            rank > 0 ? &lt : nullptr, rank > 0 ? &lu : nullptr, bias.valid() ? &b : nullptr, y, rows,
+                            out_features, in_features, group_size, rank);
+}
+
 Linear Linear::load_bf16(vk::Context& ctx, const Safetensors& st, std::string_view weight_key,
                          std::string_view bias_key) {
   Linear lin;
@@ -145,6 +232,8 @@ Linear Linear::load_auto(vk::Context& ctx, const Safetensors& st, std::string_vi
       if (st.has(gsk)) gs = static_cast<float>(read_scalar_f64(st, gsk));
       return load_nvfp4(ctx, st, wk, join_key(prefix, ".weight_scale"), gs, bk);
     }
+    case WeightFormat::w4a4:
+      throw std::invalid_argument("vk_nn::Linear::load_auto: use LinearW4A4::load for w4a4 weights");
   }
   throw std::invalid_argument("vk_nn::Linear::load_auto: unsupported format");
 }
@@ -168,6 +257,8 @@ void Linear::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::BufferBinding x,
       ops.record_gemm_nvfp4(batch, x, vk_ops::whole(weight), vk_ops::whole(scale), global_scale, bias_ptr, y, rows,
                             out_features, in_features);
       break;
+    case WeightFormat::w4a4:
+      throw std::invalid_argument("vk_nn::Linear::record: use LinearW4A4::record for w4a4 weights");
   }
 }
 

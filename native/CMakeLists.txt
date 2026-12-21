@@ -134,12 +134,17 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     gemm_nvfp4
     gemm_fp16
     rmsnorm_bf16
+    layernorm_bf16
     rmsnorm_heads_bf16
     embed_bf16
     swiglu_bf16
+    silu_bf16
     gelu_tanh_bf16
     add_bf16
     rope_bf16
+    rope_3d_bf16
+    hadamard_smooth_bf16
+    gemm_w4a4_bf16
     attn_bf16
     sampler_f32
     conv2d_bf16
@@ -358,6 +363,15 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     endif()
     add_test(NAME vk_diffusion COMMAND test_vk_diffusion)
     set_tests_properties(vk_diffusion PROPERTIES LABELS "vk;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
+
+    add_executable(test_vk_families tests/vk/vk_families.cpp)
+    target_link_libraries(test_vk_families PRIVATE tela_vk_kernels tela_vk_core)
+    tela_apply_vk_warnings(test_vk_families)
+    if(NOT MSVC)
+      target_compile_options(test_vk_families PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+    add_test(NAME vk_families COMMAND test_vk_families)
+    set_tests_properties(vk_families PROPERTIES LABELS "vk;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
   endif()
   return()
 endif()

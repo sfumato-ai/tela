@@ -1,0 +1,68 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufX { uint x_words[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufSmooth { uint sm_words[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufOut { float out_vals[]; };
+
+layout(push_constant) uniform Push {
+  uint rows;
+  uint cols;
+  uint group_size; // 64, 128, or 256
+  uint has_smooth;
+} pc;
+
+float read_bf16_x(uint idx) {
+  uint w = x_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+float read_bf16_sm(uint idx) {
+  uint w = sm_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+shared float s_buf[256];
+
+void main() {
+  uint groups_per_row = pc.cols / pc.group_size;
+  uint wg = gl_WorkGroupID.x;
+  uint row = wg / groups_per_row;
+  uint grp = wg - row * groups_per_row;
+  if (row >= pc.rows) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint col_base = grp * pc.group_size;
+  if (tid < pc.group_size) {
+    float v = read_bf16_x(row * pc.cols + col_base + tid);
+    if (pc.has_smooth != 0u) {
+      float s = read_bf16_sm(col_base + tid);
+      v = (s != 0.0) ? (v / s) : v;
+    }
+    s_buf[tid] = v;
+  } else {
+    s_buf[tid] = 0.0;
+  }
+  barrier();
+
+  for (uint step = 1u; step < pc.group_size; step <<= 1u) {
+    float partner = 0.0;
+    if (tid < pc.group_size) {
+      partner = s_buf[tid ^ step];
+    }
+    barrier();
+    if (tid < pc.group_size) {
+      float self = s_buf[tid];
+      s_buf[tid] = ((tid & step) == 0u) ? (self + partner) : (partner - self);
+    }
+    barrier();
+  }
+
+  if (tid < pc.group_size) {
+    float norm = inversesqrt(float(pc.group_size));
+    out_vals[row * pc.cols + col_base + tid] = s_buf[tid] * norm;
+  }
+}

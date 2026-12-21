@@ -37,6 +37,21 @@ struct AttnParams {
   bool causal = false;
 };
 
+struct LayerNormParams {
+  int rows = 0;
+  int cols = 0;
+  float eps = 1e-6f;
+};
+
+struct Rope3dParams {
+  int tokens = 0;
+  int heads = 0;
+  int head_dim = 0;
+  int rot_pairs = 0;
+  int row_stride = 0;
+  bool split_half = false;
+};
+
 struct Conv2dParams {
   int frames = 1;
   int in_c = 0;
@@ -97,6 +112,25 @@ class Kernels {
                            const vk::BufferBinding* shift, const vk::BufferBinding* scale,
                            const vk::BufferBinding* residual, const vk::BufferBinding* gate, vk::BufferBinding out,
                            int rows, int cols, float eps = 1e-6f);
+
+  void record_layernorm_bf16(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* weight,
+                             const vk::BufferBinding* bias, const vk::BufferBinding* shift,
+                             const vk::BufferBinding* scale, const vk::BufferBinding* residual,
+                             const vk::BufferBinding* gate, vk::BufferBinding out, const LayerNormParams& params);
+
+  void record_silu_bf16(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* mul, std::size_t count);
+
+  void record_rope_3d_bf16(vk::Batch& batch, vk::BufferBinding x, vk::BufferBinding rope_cs_f32,
+                           const Rope3dParams& params);
+
+  void record_hadamard_smooth_bf16(vk::Batch& batch, vk::BufferBinding x_bf16,
+                                   const vk::BufferBinding* smooth_bf16, vk::BufferBinding out_f32,
+                                   int rows, int cols, int group_size);
+
+  void record_gemm_w4a4_bf16(vk::Batch& batch, vk::BufferBinding x_rot_f32, vk::BufferBinding q_w_u8,
+                             vk::BufferBinding w_scale_f16, const vk::BufferBinding* lora_t_bf16,
+                             const vk::BufferBinding* lora_up_bf16, const vk::BufferBinding* bias_bf16,
+                             vk::BufferBinding out_bf16, int m, int n, int k, int group_size, int rank);
 
   void record_rmsnorm_heads_bf16(vk::Batch& batch, vk::BufferBinding x, vk::BufferBinding weight, int rows,
                                  int head_dim, float eps = 1e-6f);
@@ -186,12 +220,17 @@ class Kernels {
   vk::ComputePipeline gemm_fp16_;
   vk::ComputePipeline gemm_fp16_coop_;
   vk::ComputePipeline rmsnorm_bf16_;
+  vk::ComputePipeline layernorm_bf16_;
   vk::ComputePipeline rmsnorm_heads_bf16_;
   vk::ComputePipeline embed_bf16_;
   vk::ComputePipeline swiglu_bf16_;
+  vk::ComputePipeline silu_bf16_;
   vk::ComputePipeline gelu_tanh_bf16_;
   vk::ComputePipeline add_bf16_;
   vk::ComputePipeline rope_bf16_;
+  vk::ComputePipeline rope_3d_bf16_;
+  vk::ComputePipeline hadamard_smooth_bf16_;
+  vk::ComputePipeline gemm_w4a4_bf16_;
   vk::ComputePipeline attn_bf16_;
   vk::ComputePipeline sampler_f32_;
   vk::ComputePipeline conv2d_bf16_;

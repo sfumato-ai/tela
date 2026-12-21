@@ -1,0 +1,108 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufX { uint x_words[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufW { uint w_words[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufB { uint b_words[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufShift { float shift_vals[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufScale { float scale_vals[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufRes { uint res_words[]; };
+layout(set = 0, binding = 6, std430) readonly buffer BufGate { float gate_vals[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer BufOut { uint out_words[]; };
+
+layout(push_constant) uniform Push {
+  uint rows;
+  uint cols;
+  float eps;
+  uint flags; // bit 0: weight, bit 1: bias, bit 2: adaln, bit 3: residual
+} pc;
+
+float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
+float hi_bf16(uint word) { return uintBitsToFloat((word >> 16u) << 16u); }
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+shared float s_sum[256];
+shared float s_sq[256];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= pc.rows) return;
+  uint tid = gl_LocalInvocationID.x;
+  uint pairs = pc.cols >> 1u;
+  uint row_base = row * pairs;
+
+  bool has_w = (pc.flags & 1u) != 0u;
+  bool has_b = (pc.flags & 2u) != 0u;
+  bool has_adaln = (pc.flags & 4u) != 0u;
+  bool has_res = (pc.flags & 8u) != 0u;
+
+  float sum = 0.0;
+  float sq = 0.0;
+  for (uint p = tid; p < pairs; p += 256u) {
+    uint xw = x_words[row_base + p];
+    float x0 = lo_bf16(xw);
+    float x1 = hi_bf16(xw);
+    if (has_res) {
+      uint rw = res_words[row_base + p];
+      uint c0 = p * 2u;
+      x0 = fma(lo_bf16(rw), gate_vals[c0], x0);
+      x1 = fma(hi_bf16(rw), gate_vals[c0 + 1u], x1);
+    }
+    sum += x0 + x1;
+    sq = fma(x0, x0, fma(x1, x1, sq));
+  }
+  s_sum[tid] = sum;
+  s_sq[tid] = sq;
+  barrier();
+
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_sum[tid] += s_sum[tid + stride];
+      s_sq[tid] += s_sq[tid + stride];
+    }
+    barrier();
+  }
+  float inv_n = 1.0 / float(pc.cols);
+  float mean = s_sum[0] * inv_n;
+  float var = max(s_sq[0] * inv_n - mean * mean, 0.0);
+  float inv_std = inversesqrt(var + pc.eps);
+
+  for (uint p = tid; p < pairs; p += 256u) {
+    uint xw = x_words[row_base + p];
+    float x0 = lo_bf16(xw);
+    float x1 = hi_bf16(xw);
+    uint c0 = p * 2u;
+    uint c1 = c0 + 1u;
+    if (has_res) {
+      uint rw = res_words[row_base + p];
+      x0 = fma(lo_bf16(rw), gate_vals[c0], x0);
+      x1 = fma(hi_bf16(rw), gate_vals[c1], x1);
+    }
+    float y0 = (x0 - mean) * inv_std;
+    float y1 = (x1 - mean) * inv_std;
+    if (has_w) {
+      uint ww = w_words[p];
+      y0 *= lo_bf16(ww);
+      y1 *= hi_bf16(ww);
+    }
+    if (has_b) {
+      uint bw = b_words[p];
+      y0 += lo_bf16(bw);
+      y1 += hi_bf16(bw);
+    }
+    if (has_adaln) {
+      y0 = fma(y0, 1.0 + scale_vals[c0], shift_vals[c0]);
+      y1 = fma(y1, 1.0 + scale_vals[c1], shift_vals[c1]);
+    }
+    out_words[row_base + p] = f32_to_bf16_bits(y0) | (f32_to_bf16_bits(y1) << 16u);
+  }
+}
