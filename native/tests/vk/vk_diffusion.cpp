@@ -430,6 +430,18 @@ void test_end_to_end_pipeline(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops
   check_cond(std::sqrt(diff_sq) > 1e-4, "CFG output did not differ from unguided output");
   std::printf("  PASS %-32s %dx%dx%d cfg_l2=%.5f dit=%.2fms vae=%.2fms\n", "video e2e + CFG", vid_cfg.width,
               vid_cfg.height, vid_cfg.frames, std::sqrt(diff_sq), vid_cfg.dit_ms, vid_cfg.vae_ms);
+
+  tela::diffusion_vk::RenderRequest hi_req;
+  hi_req.width = 128;
+  hi_req.height = 128;
+  hi_req.frames = 1;
+  hi_req.steps = 1;
+  hi_req.seed = 99;
+  hi_req.cfg_scale = 1.0f;
+  const auto hi_out = pipe.render(ctx, ops, hi_req);
+  check_cond(hi_out.rgb24.size() == std::size_t(128) * 128 * 3, "128x128 (256 tokens) rgb24 size mismatch");
+  for (float v : hi_out.latent) check_cond(std::isfinite(v), "128x128 latent contains NaN/Inf");
+  std::printf("  PASS %-32s %dx%d (256 tokens)\n", "high-token add_row broadcast", hi_out.width, hi_out.height);
 }
 
 }

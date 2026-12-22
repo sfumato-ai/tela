@@ -433,6 +433,52 @@ int main() {
     std::printf("  PASS %-32s l2=%.4f\n", "streamed W4A8 + I8 embed encode", std::sqrt(norm_sq));
   }
 
+  {
+    constexpr int d_vocab = 16, d_hidden = 64, d_inter = 128, d_qh = 2, d_kvh = 1, d_hd = 32, d_layers = 32;
+    const auto d_emb = rand_bf16(rng, std::size_t(d_vocab) * d_hidden, 0.2f);
+    const std::vector<BF16> ones_h(d_hidden, float_to_bf16(1.0f));
+    const std::vector<BF16> ones_hd(d_hd, float_to_bf16(1.0f));
+    const auto q_w = rand_bf16(rng, std::size_t(d_qh * d_hd) * d_hidden, 0.05f);
+    const auto k_w = rand_bf16(rng, std::size_t(d_kvh * d_hd) * d_hidden, 0.05f);
+    const auto v_w = rand_bf16(rng, std::size_t(d_kvh * d_hd) * d_hidden, 0.05f);
+    const auto o_w = rand_bf16(rng, std::size_t(d_hidden) * (d_qh * d_hd), 0.05f);
+    const auto gu_w = rand_bf16(rng, std::size_t(d_inter * 2) * d_hidden, 0.05f);
+    const auto dn_w = rand_bf16(rng, std::size_t(d_hidden) * d_inter, 0.05f);
+
+    std::vector<std::pair<std::string, tela::TensorView>> d_entries;
+    auto push_v = [&](std::string name, const std::vector<BF16>& v, std::vector<std::int64_t> sh) {
+      d_entries.push_back(
+          {std::move(name),
+           {tela::Dtype::bf16, std::move(sh), reinterpret_cast<const std::byte*>(v.data()), v.size() * 2, 0}});
+    };
+    push_v("model.embed_tokens.weight", d_emb, {d_vocab, d_hidden});
+    push_v("model.norm.weight", ones_h, {d_hidden});
+    for (int l = 0; l < d_layers; ++l) {
+      const std::string p = "model.layers." + std::to_string(l) + ".";
+      push_v(p + "input_layernorm.weight", ones_h, {d_hidden});
+      push_v(p + "post_attention_layernorm.weight", ones_h, {d_hidden});
+      push_v(p + "self_attn.q_norm.weight", ones_hd, {d_hd});
+      push_v(p + "self_attn.k_norm.weight", ones_hd, {d_hd});
+      push_v(p + "self_attn.q_proj.weight", q_w, {d_qh * d_hd, d_hidden});
+      push_v(p + "self_attn.k_proj.weight", k_w, {d_kvh * d_hd, d_hidden});
+      push_v(p + "self_attn.v_proj.weight", v_w, {d_kvh * d_hd, d_hidden});
+      push_v(p + "self_attn.o_proj.weight", o_w, {d_hidden, d_qh * d_hd});
+      push_v(p + "mlp.gate_up_proj.weight", gu_w, {d_inter * 2, d_hidden});
+      push_v(p + "mlp.down_proj.weight", dn_w, {d_hidden, d_inter});
+    }
+    const auto tmp_deep = std::filesystem::temp_directory_path() /
+                          ("tela_vk_qwen3vl_deep_" + std::to_string(tela::os::process_id()) + ".safetensors");
+    tela::write_safetensors(tmp_deep, d_entries);
+    const auto deep_enc = tela::qwen3vl_vk::Encoder::load(ctx, tmp_deep);
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_deep, rm_ec);
+    const std::vector<std::int32_t> d_ids = {1, 3, 5, 7};
+    const auto d_out = deep_enc.encode(ctx, ops, d_ids);
+    check_cond(d_out.size() == d_ids.size() * d_hidden, "32-layer deep encode output size mismatch");
+    for (BF16 v : d_out) check_cond(std::isfinite(bf16_to_float(v)), "32-layer deep encode non-finite");
+    std::printf("  PASS %-32s layers=%d\n", "32-layer descriptor slab growth", d_layers);
+  }
+
   std::printf("vk_qwen3vl OK\n");
   return 0;
 }

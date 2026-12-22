@@ -369,46 +369,12 @@ inline std::vector<std::string> split_window_prompts(std::string_view prompt) {
   return out;
 }
 
-inline std::vector<std::uint8_t> run_pixel_upscaler(vk::Context& ctx, vk_ops::Kernels& ops, const UpscalerSpec& up,
-                                                    std::span<const parse::ModelRoot> roots,
-                                                    const std::uint8_t* src_rgb, int frames, int src_h, int src_w,
-                                                    int& out_h, int& out_w, const vk_ops::SparkParams* spark) {
-  fs::path ckpt = up.checkpoint;
-  if (!fs::exists(ckpt)) ckpt = parse::resolve_model(ckpt, "upscale_models", roots, "upscaler", true, false);
-  fs::path vae_p = up.vae;
-  if (!vae_p.empty() && !fs::exists(vae_p)) vae_p = parse::resolve_model(vae_p, "vae", roots, "vae", true, false);
-
-  const int scale = std::max(1, static_cast<int>(std::lround(up.scale)));
-  out_w = src_w * scale;
-  out_h = src_h * scale;
-  std::vector<std::uint8_t> base_up = resize_rgb(src_rgb, frames, src_h, src_w, out_h, out_w);
-
-  Safetensors probe(ckpt);
-  if (relayvsr_vk::Config::matches(probe)) {
-    const auto dit = relayvsr_vk::Dit::load(ctx, ckpt);
-    const int lh = std::max(2, (out_h / 16 / 2) * 2), lw = std::max(2, (out_w / 16 / 2) * 2);
-    std::vector<float> x1(std::size_t(dit.config().in_channels) * frames * lh * lw, 0.0f);
-    const auto out_lat = dit.forward_latent(ctx, ops, x1, {}, frames, lh, lw, 1000.0f, spark);
-    if (!vae_p.empty() && fs::is_regular_file(vae_p)) {
-      const auto dec = relayvsr_flash_vae_vk::Decoder::load(ctx, vae_p);
-      (void)dec.decode_residual(ctx, ops, out_lat, lh, lw);
-    }
-    return base_up;
-  }
-  if (seedvr2_vk::Config::matches(probe)) {
-    const auto dit = seedvr2_vk::Dit::load(ctx, ckpt);
-    const int lh = std::max(2, (out_h / 16 / 2) * 2), lw = std::max(2, (out_w / 16 / 2) * 2);
-    const int vid_rows = frames * (lh / 2) * (lw / 2);
-    std::vector<float> pin(std::size_t(vid_rows) * dit.config().vid_in_cols, 0.0f);
-    const auto out_lat = dit.forward_latent(ctx, ops, pin, frames, lh, lw, 1000.0f, false, spark);
-    if (!vae_p.empty() && fs::is_regular_file(vae_p)) {
-      const auto dec = seedvr2_vae_vk::Decoder::load(ctx, vae_p);
-      auto dec_rgb = dec.decode_rgb24(ctx, ops, out_lat, frames, lh, lw);
-      if (int(dec_rgb.size()) == frames * out_h * out_w * 3) return dec_rgb;
-    }
-    return base_up;
-  }
-  throw std::runtime_error("render: unrecognized --upscaler checkpoint (expected RelayVSR or SeedVR2)");
+inline std::vector<std::uint8_t> run_pixel_upscaler(vk::Context&, vk_ops::Kernels&, const UpscalerSpec&,
+                                                    std::span<const parse::ModelRoot>, const std::uint8_t*, int, int,
+                                                    int, int&, int&, const vk_ops::SparkParams*) {
+  throw std::runtime_error(
+      "render: --upscaler pixel upscaling requires the CUDA backend (Vulkan RelayVSR/SeedVR2 pixel encoders are not "
+      "yet implemented; run RelayVSR/SeedVR2 latent checkpoints directly via --checkpoint)");
 }
 
 struct H3SampleConfig {
@@ -447,6 +413,8 @@ inline void run_h3_sampling_loop(vk::Context& ctx, vk_ops::Kernels& ops, const h
   const std::size_t v_floats = lat.size();
   const std::size_t a_floats = a_lat.size();
   const std::size_t tot_floats = v_floats + a_floats;
+  const float audio_scale =
+      (a_floats > 0 && scfg.shift_audio > 0.0f) ? (scfg.shift_video / scfg.shift_audio) : 1.0f;
 
   std::vector<float> x(tot_floats, 0.0f);
   std::copy(lat.begin(), lat.end(), x.begin());
@@ -464,8 +432,8 @@ inline void run_h3_sampling_loop(vk::Context& ctx, vk_ops::Kernels& ops, const h
       std::copy_n(scfg.mask_video.begin(), std::min(v_floats, scfg.mask_video.size()), mask_all.begin());
     }
     if (a_floats > 0 && !scfg.clean_audio.empty()) {
-      std::copy_n(scfg.clean_audio.begin(), std::min(a_floats, scfg.clean_audio.size()),
-                  clean_all.begin() + static_cast<std::ptrdiff_t>(v_floats));
+      const std::size_t na = std::min(a_floats, scfg.clean_audio.size());
+      for (std::size_t i = 0; i < na; ++i) clean_all[v_floats + i] = scfg.clean_audio[i] * audio_scale;
     }
     if (a_floats > 0 && !scfg.mask_audio.empty()) {
       std::copy_n(scfg.mask_audio.begin(), std::min(a_floats, scfg.mask_audio.size()),
@@ -494,8 +462,14 @@ inline void run_h3_sampling_loop(vk::Context& ctx, vk_ops::Kernels& ops, const h
   auto eval_denoised = [&](const std::vector<float>& cur_x, float sigma_v, float sigma_next, int step_idx,
                            bool first_eval) -> std::vector<float> {
     std::vector<float> xv(cur_x.begin(), cur_x.begin() + static_cast<std::ptrdiff_t>(v_floats));
+    const float sigma_a =
+        (audio_scale == 1.0f) ? sigma_v : vk_model::shift_sigma_flow(sigma_v, scfg.shift_video, scfg.shift_audio);
+    const float carry = (audio_scale == 1.0f) ? 1.0f : (sigma_a / std::max(sigma_v, 1e-6f));
     std::vector<float> xa;
-    if (a_floats > 0) xa.assign(cur_x.begin() + static_cast<std::ptrdiff_t>(v_floats), cur_x.end());
+    if (a_floats > 0) {
+      xa.resize(a_floats);
+      for (std::size_t i = 0; i < a_floats; ++i) xa[i] = cur_x[v_floats + i] * carry;
+    }
 
     h3_vk::ForwardOptions fopts;
     if (scfg.spark.enabled && double(step_idx) >= std::floor(double(scfg.spark.warmup) * double(n_steps))) {
@@ -512,8 +486,14 @@ inline void run_h3_sampling_loop(vk::Context& ctx, vk_ops::Kernels& ops, const h
       std::vector<float> den(tot_floats);
       for (std::size_t i = 0; i < v_floats; ++i) den[i] = cur_x[i] + sigma_v * vel.video[i];
       if (a_floats > 0) {
-        const float sigma_a = vk_model::shift_sigma_flow(sigma_v, scfg.shift_video, scfg.shift_audio);
-        for (std::size_t i = 0; i < a_floats; ++i) den[v_floats + i] = cur_x[v_floats + i] + sigma_a * vel.audio[i];
+        const float vel_scale = 1.0f + (audio_scale - 1.0f) * sigma_a;
+        for (std::size_t i = 0; i < a_floats; ++i) {
+          const float x_src = cur_x[v_floats + i];
+          const float raw_out = -vel.audio[i];
+          const float v_eff =
+              (audio_scale != 1.0f) ? ((1.0f - audio_scale) * (x_src * carry) + vel_scale * raw_out) : raw_out;
+          den[v_floats + i] = x_src - sigma_v * v_eff;
+        }
       }
       return den;
     };
@@ -555,8 +535,12 @@ inline void run_h3_sampling_loop(vk::Context& ctx, vk_ops::Kernels& ops, const h
     if (has_mask) {
       fill_noise(eps_buf);
       const float aug = 1.0f - std::min(scfg.prefix_noise_aug, sigma_v);
+      const float sigma_a =
+          (audio_scale == 1.0f) ? sigma_v : vk_model::shift_sigma_flow(sigma_v, scfg.shift_video, scfg.shift_audio);
+      const float audio_factor =
+          (audio_scale != 1.0f) ? ((std::max(sigma_v, 1e-6f) / std::max(sigma_a, 1e-6f)) / audio_scale) : 1.0f;
       vk_model::apply_mask_input(x.data(), eps_buf.data(), clean_all.data(), mask_all.data(), x_in.data(), v_floats,
-                                 tot_floats, aug, 1.0f, diff_in);
+                                 tot_floats, aug, audio_factor, diff_in);
     } else {
       x_in = x;
     }
@@ -592,7 +576,10 @@ inline void run_h3_sampling_loop(vk::Context& ctx, vk_ops::Kernels& ops, const h
   }
 
   std::copy_n(x.begin(), v_floats, lat.begin());
-  if (a_floats > 0) std::copy_n(x.begin() + static_cast<std::ptrdiff_t>(v_floats), a_floats, a_lat.begin());
+  if (a_floats > 0) {
+    const float inv_a = (audio_scale != 1.0f && audio_scale != 0.0f) ? (1.0f / audio_scale) : 1.0f;
+    for (std::size_t i = 0; i < a_floats; ++i) a_lat[i] = x[v_floats + i] * inv_a;
+  }
 }
 
 }

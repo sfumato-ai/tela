@@ -11,7 +11,9 @@
 #include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
 #include "models/ideogram4/snapback.h"
+#include "models/ideogram4/vae_vk.h"
 #include "models/ideogram4/vk.h"
+#include "models/seedvr2/vae_vk.h"
 
 #include <cmath>
 #include <cstdint>
@@ -273,7 +275,23 @@ void test_h3_int8_convrot_slg_refs_gpu(vk::Context& ctx, vk_ops::Kernels& ops, c
   const auto ref2 = dit.forward_av_step(ctx, ops, vlat, alat, txt, 1, 2, 2, 2, 0.8f, 0.4f, 12.0f, 3.0f, ref_opts);
   require(scache.hits == 1, "H3 StepCache hit on identical step input");
   require(ref1.video == ref2.video && ref1.audio == ref2.audio, "H3 StepCache returns exact cached output");
-  std::printf("  [ok] H3 INT8+convrot256 + SLG + refs + dial + StepCache on Vulkan GPU\n");
+
+  for (auto mode : {h3_vk::StepCacheMode::taylor, h3_vk::StepCacheMode::liteca}) {
+    h3_vk::StepCacheState sc;
+    sc.mode = mode;
+    sc.threshold = 0.5f;
+    sc.alpha = 0.5f;
+    h3_vk::ForwardOptions mo;
+    mo.step_cache = &sc;
+    const auto m1 = dit.forward_av_step(ctx, ops, vlat, alat, txt, 1, 2, 2, 2, 0.8f, 0.4f, 12.0f, 3.0f, mo);
+    const auto m2 = dit.forward_av_step(ctx, ops, vlat, alat, txt, 1, 2, 2, 2, 0.6f, 0.3f, 12.0f, 3.0f, mo);
+    const auto m3 = dit.forward_av_step(ctx, ops, vlat, alat, txt, 1, 2, 2, 2, 0.6f, 0.3f, 12.0f, 3.0f, mo);
+    for (float v : m1.video) require(std::isfinite(v), "H3 StepCache m1 finite");
+    for (float v : m2.video) require(std::isfinite(v), "H3 StepCache m2 finite");
+    for (float v : m3.video) require(std::isfinite(v), "H3 StepCache m3 finite");
+    require(sc.hits >= 1, "H3 StepCache taylor/liteca hit on repeated step");
+  }
+  std::printf("  [ok] H3 INT8+convrot256 + SLG + refs + dial + StepCache (tea/taylor/liteca) on Vulkan GPU\n");
 }
 
 void test_video_vae_encoder_gpu(vk::Context& ctx, vk_ops::Kernels& ops, const fs::path& scratch) {
@@ -329,7 +347,13 @@ void test_video_vae_encoder_gpu(vk::Context& ctx, vk_ops::Kernels& ops, const fs
   const auto lat = enc.encode_rgb24(ctx, ops, img.data(), 1, 8, 8);
   require(lat.size() == std::size_t(4 * 1 * 4 * 4), "VideoEncoder output shape [4,1,4,4]");
   for (float v : lat) require(std::isfinite(v), "VideoEncoder latent finite");
-  std::printf("  [ok] H3 Video VAE Encoder on Vulkan GPU\n");
+  std::vector<std::uint8_t> vid(std::size_t(5) * 8 * 8 * 3, 120);
+  for (std::size_t i = 0; i < vid.size(); ++i) vid[i] = static_cast<std::uint8_t>((i * 13u) & 0xFFu);
+  const auto vlat = enc.encode_rgb24(ctx, ops, vid.data(), 5, 8, 8);
+  const int expected_lt = h3_vae_vk::VideoEncoder::latent_frames(5, enc.config().clip_length, enc.config().token_drop);
+  require(vlat.size() == std::size_t(4) * expected_lt * 4 * 4, "VideoEncoder 5-frame CTHW output shape mismatch");
+  for (float v : vlat) require(std::isfinite(v), "VideoEncoder 5-frame latent finite");
+  std::printf("  [ok] H3 Video VAE Encoder (1f + 5f CTHW GroupNorm) on Vulkan GPU\n");
 }
 
 void test_audio_vae_encoder_gpu(vk::Context& ctx, vk_ops::Kernels& ops, const fs::path& scratch) {
@@ -395,11 +419,115 @@ void test_audio_vae_encoder_gpu(vk::Context& ctx, vk_ops::Kernels& ops, const fs
   const auto enc = h3_audio_vae_vk::Encoder::load(ctx, p);
   require(enc.config().channels == LatC && enc.config().step_samples == Stride, "AudioEncoder probed");
   std::vector<float> pcm(32 * 2, 0.1f);
+  for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = 0.05f * std::sin(0.3f * float(i));
   int steps = 0;
   const auto lat = enc.encode_pcm(ctx, ops, pcm.data(), 32, 2, 32000, steps);
   require(steps == 16 && lat.size() == std::size_t(LatC) * 2 * steps, "AudioEncoder output shape");
   for (float v : lat) require(std::isfinite(v), "AudioEncoder latent finite");
-  std::printf("  [ok] H3 Audio VAE Encoder on Vulkan GPU\n");
+
+  std::vector<float> pcm_future = pcm;
+  pcm_future[31 * 2] += 10.0f;
+  pcm_future[31 * 2 + 1] -= 10.0f;
+  int steps2 = 0;
+  const auto lat_future = enc.encode_pcm(ctx, ops, pcm_future.data(), 32, 2, 32000, steps2);
+  require(steps2 == steps, "AudioEncoder causal steps match");
+  double max_t0_diff = 0.0;
+  for (int ch = 0; ch < LatC * 2; ++ch) {
+    max_t0_diff = std::max(max_t0_diff, std::abs(double(lat[std::size_t(ch) * steps]) -
+                                                 double(lat_future[std::size_t(ch) * steps])));
+  }
+  require(max_t0_diff < 1e-5, "AudioEncoder pre_block attention must be causal (t=0 leaked from future sample)");
+  std::printf("  [ok] H3 Audio VAE Encoder (causal pre_block + GEGLU) on Vulkan GPU\n");
+}
+
+void test_ideogram4_and_seedvr2_vaes_gpu(vk::Context& ctx, vk_ops::Kernels& ops, const fs::path& scratch) {
+  std::vector<std::vector<std::byte>> store;
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  auto add_bf16 = [&](std::string name, std::vector<std::int64_t> shape, float val) {
+    std::size_t n = 1;
+    for (auto d : shape) n *= static_cast<std::size_t>(d);
+    store.emplace_back(n * 2u);
+    auto* p = reinterpret_cast<BF16*>(store.back().data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = host_dtype::float_to_bf16(val);
+    tensors.push_back({std::move(name), {Dtype::bf16, std::move(shape), store.back().data(), store.back().size(), 0}});
+  };
+
+  auto push_res2d = [&](const std::string& pfx, int c) {
+    add_bf16(pfx + ".norm1.weight", {c}, 1.0f);
+    add_bf16(pfx + ".norm1.bias", {c}, 0.0f);
+    add_bf16(pfx + ".conv1.weight", {c, c, 3, 3}, 0.02f);
+    add_bf16(pfx + ".conv1.bias", {c}, 0.0f);
+    add_bf16(pfx + ".norm2.weight", {c}, 1.0f);
+    add_bf16(pfx + ".norm2.bias", {c}, 0.0f);
+    add_bf16(pfx + ".conv2.weight", {c, c, 3, 3}, 0.02f);
+    add_bf16(pfx + ".conv2.bias", {c}, 0.0f);
+  };
+
+  add_bf16("decoder.conv_in.weight", {8, 4, 3, 3}, 0.05f);
+  add_bf16("decoder.conv_in.bias", {8}, 0.0f);
+  push_res2d("decoder.mid.block_1", 8);
+  add_bf16("decoder.mid.attn_1.norm.weight", {8}, 1.0f);
+  add_bf16("decoder.mid.attn_1.norm.bias", {8}, 0.0f);
+  add_bf16("decoder.mid.attn_1.q.weight", {8, 8, 1, 1}, 0.1f);
+  add_bf16("decoder.mid.attn_1.q.bias", {8}, 0.0f);
+  add_bf16("decoder.mid.attn_1.k.weight", {8, 8, 1, 1}, 0.1f);
+  add_bf16("decoder.mid.attn_1.k.bias", {8}, 0.0f);
+  add_bf16("decoder.mid.attn_1.v.weight", {8, 8, 1, 1}, 0.1f);
+  add_bf16("decoder.mid.attn_1.v.bias", {8}, 0.0f);
+  add_bf16("decoder.mid.attn_1.proj_out.weight", {8, 8, 1, 1}, 0.25f);
+  add_bf16("decoder.mid.attn_1.proj_out.bias", {8}, 0.05f);
+  push_res2d("decoder.mid.block_2", 8);
+  for (int lvl = 0; lvl < 4; ++lvl) {
+    const std::string p = "decoder.up." + std::to_string(lvl);
+    for (int bi = 0; bi < 3; ++bi) push_res2d(p + ".block." + std::to_string(bi), 8);
+    if (lvl != 0) {
+      add_bf16(p + ".upsample.conv.weight", {8, 8, 3, 3}, 0.02f);
+      add_bf16(p + ".upsample.conv.bias", {8}, 0.0f);
+    }
+  }
+  add_bf16("decoder.norm_out.weight", {8}, 1.0f);
+  add_bf16("decoder.norm_out.bias", {8}, 0.0f);
+  add_bf16("decoder.conv_out.weight", {3, 8, 3, 3}, 0.05f);
+  add_bf16("decoder.conv_out.bias", {3}, 0.0f);
+
+  const fs::path p_id = scratch / "ideogram4_vae_midattn.safetensors";
+  write_safetensors(p_id, tensors, {});
+  const auto id_dec = ideogram4_vae_vk::Decoder::load(ctx, p_id);
+  std::vector<float> id_lat(4 * 2 * 2, 0.5f);
+  const auto id_rgb = id_dec.decode_rgb24(ctx, ops, id_lat, 2, 2);
+  require(id_rgb.size() == std::size_t(16 * 16 * 3), "Ideogram4 VAE mid_attn RGB size");
+  std::printf("  [ok] Ideogram4 VAE mid_attn_1 on Vulkan GPU\n");
+
+  store.clear();
+  tensors.clear();
+  auto push_res3d = [&](const std::string& pfx, int c) {
+    add_bf16(pfx + ".norm1.weight", {c}, 1.0f);
+    add_bf16(pfx + ".norm1.bias", {c}, 0.0f);
+    add_bf16(pfx + ".conv1.weight", {c, c, 3, 3, 3}, 0.01f);
+    add_bf16(pfx + ".conv1.bias", {c}, 0.0f);
+    add_bf16(pfx + ".norm2.weight", {c}, 1.0f);
+    add_bf16(pfx + ".norm2.bias", {c}, 0.0f);
+    add_bf16(pfx + ".conv2.weight", {c, c, 3, 3, 3}, 0.01f);
+    add_bf16(pfx + ".conv2.bias", {c}, 0.0f);
+  };
+  add_bf16("decoder.conv_in.weight", {8, 4, 3, 3, 3}, 0.05f);
+  add_bf16("decoder.conv_in.bias", {8}, 0.0f);
+  push_res3d("decoder.mid_block.resnets.0", 8);
+  push_res3d("decoder.up_blocks.0.resnets.0", 8);
+  add_bf16("decoder.up_blocks.0.upsamplers.0.upsample_conv.weight", {32, 8, 3, 3, 3}, 0.02f);
+  add_bf16("decoder.up_blocks.0.upsamplers.0.upsample_conv.bias", {32}, 0.0f);
+  add_bf16("decoder.conv_norm_out.weight", {8}, 1.0f);
+  add_bf16("decoder.conv_norm_out.bias", {8}, 0.0f);
+  add_bf16("decoder.conv_out.weight", {3, 8, 3, 3, 3}, 0.05f);
+  add_bf16("decoder.conv_out.bias", {3}, 0.0f);
+
+  const fs::path p_sv = scratch / "seedvr2_vae_ps.safetensors";
+  write_safetensors(p_sv, tensors, {});
+  const auto sv_dec = seedvr2_vae_vk::Decoder::load(ctx, p_sv);
+  std::vector<float> sv_lat(4 * 2 * 4 * 4, 0.25f);
+  const auto sv_rgb = sv_dec.decode_rgb24(ctx, ops, sv_lat, 2, 4, 4);
+  require(sv_rgb.size() == std::size_t(2 * 8 * 8 * 3), "SeedVR2 VAE pixel_shuffle 2x spatial upsample size");
+  std::printf("  [ok] SeedVR2 VAE mid_block + pixel_shuffle upsampler on Vulkan GPU\n");
 }
 
 void test_av_latent_slice_and_stitch(const fs::path& scratch) {
@@ -504,6 +632,7 @@ int main() {
     test_h3_int8_convrot_slg_refs_gpu(ctx, ops, scratch);
     test_video_vae_encoder_gpu(ctx, ops, scratch);
     test_audio_vae_encoder_gpu(ctx, ops, scratch);
+    test_ideogram4_and_seedvr2_vaes_gpu(ctx, ops, scratch);
   } catch (const std::exception& e) {
     std::error_code ec;
     fs::remove_all(scratch, ec);

@@ -31,6 +31,20 @@ constexpr float k_e2m1_max = 6.0f;
 constexpr float k_ue4m3_max = 448.0f;
 constexpr float k_scale_min = 1e-12f;
 
+void fwht16_inplace(float* x) noexcept {
+  for (int len = 1; len < 16; len <<= 1) {
+    for (int i = 0; i < 16; i += len * 2) {
+      for (int j = 0; j < len; ++j) {
+        const float u = x[i + j];
+        const float v = x[i + j + len];
+        x[i + j] = u + v;
+        x[i + j + len] = u - v;
+      }
+    }
+  }
+  for (int i = 0; i < 16; ++i) x[i] *= 0.25f;
+}
+
 std::uint8_t quant_encode_e2m1(float x) noexcept {
   const std::uint32_t bits = host_dtype::f32_bits(x);
   const std::uint8_t sign = static_cast<std::uint8_t>((bits >> 28u) & 0x8u);
@@ -184,15 +198,23 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
       out_tensors.push_back({replace_suffix(name, ".weight", ".weight_scale"),
                              {Dtype::f32, {rows}, owned.back().data(), owned.back().size(), 0}});
     } else if (eff_fmt == "int4") {
+      if (opts.hadamard && (cols % 16) == 0) {
+        for (int r = 0; r < rows; ++r) {
+          float* row = vals.data() + std::size_t(r) * std::size_t(cols);
+          for (int c = 0; c < cols; c += 16) fwht16_inplace(row + c);
+        }
+      }
       const int groups = static_cast<int>(div_up(cols, opts.group_size));
-      const std::size_t packed_words = div_up(std::size_t(rows) * std::size_t(cols), std::size_t(8));
-      owned.emplace_back(packed_words * sizeof(std::uint32_t), std::byte{0});
+      const std::size_t row_words = div_up(std::size_t(cols), std::size_t(8));
+      const std::size_t row_bytes = row_words * sizeof(std::uint32_t);
+      owned.emplace_back(std::size_t(rows) * row_bytes, std::byte{0});
       auto* words = reinterpret_cast<std::uint32_t*>(owned.back().data());
       owned.emplace_back(std::size_t(rows) * std::size_t(groups) * sizeof(float));
       auto* scales = reinterpret_cast<float*>(owned.back().data());
 
       for (int r = 0; r < rows; ++r) {
         const float* row = vals.data() + std::size_t(r) * std::size_t(cols);
+        std::uint32_t* dst_row = words + std::size_t(r) * row_words;
         for (int g = 0; g < groups; ++g) {
           const int c0 = g * opts.group_size;
           const int c1 = std::min(c0 + opts.group_size, cols);
@@ -203,18 +225,15 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
           const float inv = amax > 0.0f ? (7.0f / amax) : 0.0f;
           for (int c = c0; c < c1; ++c) {
             const int v = std::clamp(static_cast<int>(std::lround(row[c] * inv)), -7, 7);
-            const std::size_t idx = std::size_t(r) * std::size_t(cols) + std::size_t(c);
-            words[idx >> 3u] |= (std::uint32_t(static_cast<std::int8_t>(v)) & 0xFu) << ((idx & 7u) * 4u);
+            dst_row[std::size_t(c) >> 3u] |=
+                (std::uint32_t(static_cast<std::int8_t>(v)) & 0xFu) << ((std::size_t(c) & 7u) * 4u);
           }
         }
       }
       out_tensors.push_back(
           {name,
-           {Dtype::u8,
-            {rows, static_cast<std::int64_t>(packed_words * 4 / std::size_t(rows > 0 ? rows : 1))},
-            owned[owned.size() - 2].data(),
-            owned[owned.size() - 2].size(),
-            0}});
+           {Dtype::u8, {rows, static_cast<std::int64_t>(row_bytes)}, owned[owned.size() - 2].data(),
+            owned[owned.size() - 2].size(), 0}});
       out_tensors.push_back({replace_suffix(name, ".weight", ".weight_scale"),
                              {Dtype::f32, {rows, groups}, owned.back().data(), owned.back().size(), 0}});
     } else {
@@ -224,9 +243,10 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
       const float gscale =
           global_amax > 0.0f ? std::max(global_amax / (k_e2m1_max * k_ue4m3_max), k_scale_min) : 1.0f;
 
-      const std::size_t packed_words = div_up(std::size_t(rows) * std::size_t(cols), std::size_t(8));
+      const std::size_t row_words = div_up(std::size_t(cols), std::size_t(8));
+      const std::size_t row_bytes = row_words * sizeof(std::uint32_t);
       const std::size_t bs_bytes = std::size_t(rows) * std::size_t(blocks);
-      owned.emplace_back(packed_words * sizeof(std::uint32_t), std::byte{0});
+      owned.emplace_back(std::size_t(rows) * row_bytes, std::byte{0});
       auto* words = reinterpret_cast<std::uint32_t*>(owned.back().data());
       owned.emplace_back(bs_bytes, std::byte{0});
       auto* bscales = reinterpret_cast<std::uint8_t*>(owned.back().data());
@@ -235,6 +255,7 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
 
       for (int r = 0; r < rows; ++r) {
         const float* row = vals.data() + std::size_t(r) * std::size_t(cols);
+        std::uint32_t* dst_row = words + std::size_t(r) * row_words;
         for (int b = 0; b < blocks; ++b) {
           const int c0 = b * 16;
           const int c1 = std::min(c0 + 16, cols);
@@ -247,13 +268,12 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
           const float inv = actual_bs > 0.0f ? (1.0f / actual_bs) : 0.0f;
           for (int c = c0; c < c1; ++c) {
             const std::uint8_t q = quant_encode_e2m1(row[c] * inv);
-            const std::size_t idx = std::size_t(r) * std::size_t(cols) + std::size_t(c);
-            words[idx >> 3u] |= (std::uint32_t(q) & 0xFu) << ((idx & 7u) * 4u);
+            dst_row[std::size_t(c) >> 3u] |= (std::uint32_t(q) & 0xFu) << ((std::size_t(c) & 7u) * 4u);
           }
         }
       }
       out_tensors.push_back({name,
-                             {Dtype::u8, {rows, static_cast<std::int64_t>(div_up(cols, 2))},
+                             {Dtype::u8, {rows, static_cast<std::int64_t>(row_bytes)},
                               owned[owned.size() - 3].data(), owned[owned.size() - 3].size(), 0}});
       out_tensors.push_back({replace_suffix(name, ".weight", ".weight_scale"),
                              {Dtype::u8, {rows, blocks}, owned[owned.size() - 2].data(),
@@ -266,8 +286,8 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
   std::vector<std::pair<std::string, std::string>> meta = {
       {"tela_backend", "vulkan"},
       {"tela_quant_format", fmt},
-      {"tela_av_lambda", std::to_string(opts.av_lambda)},
-      {"tela_hadamard", opts.hadamard ? "16" : "off"},
+      {"tela_quant_method", "rtn_absmax"},
+      {"tela_hadamard", (fmt == "int4" && opts.hadamard) ? "16" : "off"},
   };
   if (fmt == "int4") meta.emplace_back("tela_quant_group_size", std::to_string(opts.group_size));
 

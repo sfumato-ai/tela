@@ -191,6 +191,21 @@ void test_cli_binary(const fs::path& bin) {
     require(code == 1, "serve both api-key and api-key-file must fail (CUDA parity)");
     require_contains("serve api-key mutual exclusion", out, "not both");
   }
+  {
+    const auto [code, out] = run_tela(bin, {"serve", "--strict-fastpath"});
+    require(code == 1, "serve --strict-fastpath must fail loudly on Vulkan");
+    require_contains("serve strict-fastpath msg", out, "not yet supported");
+  }
+  {
+    const auto [code, out] = run_tela(bin, {"render", "--strict-fastpath"});
+    require(code == 1, "render --strict-fastpath must fail loudly on Vulkan");
+    require_contains("render strict-fastpath msg", out, "not yet supported");
+  }
+  {
+    const auto [code, out] = run_tela(bin, {"render", "--first-frame", "a.png"});
+    require(code == 1, "render --first-frame must fail loudly on Vulkan");
+    require_contains("render first-frame msg", out, "not yet supported");
+  }
 
   const fs::path scratch = fs::temp_directory_path() / ("tela_vk_cli_parity_" + std::to_string(tela::os::process_id()));
   fs::create_directories(scratch);
@@ -210,6 +225,46 @@ void test_cli_binary(const fs::path& bin) {
                                               "--device", "0", "--offline"});
       require(code == 0, "quantize default format + new parity flags failed: " + out);
       require_contains("quantize default format is int4 (CUDA parity)", out, "format=int4");
+      tela::Safetensors qst(out_ckpt);
+      require(qst.metadata().count("tela_quant_method") && qst.metadata().at("tela_quant_method") == "rtn_absmax",
+              "quantize emits honest rtn_absmax method metadata");
+      require(!qst.metadata().count("tela_av_lambda"), "quantize does not fabricate tela_av_lambda");
+      require(qst.metadata().count("tela_hadamard") && qst.metadata().at("tela_hadamard") == "16",
+              "quantize records hadamard=16 for int4");
+
+      const fs::path out_no_had = scratch / "tiny_q_nohad.safetensors";
+      const auto [c2, o2] = run_tela(bin, {"quantize", "--in", in_ckpt.string(), "-o", out_no_had.string(),
+                                           "--hadamard", "off", "--offline"});
+      require(c2 == 0, "quantize --hadamard off failed: " + o2);
+      tela::Safetensors qst2(out_no_had);
+      const auto& tv1 = qst.at("layer.weight");
+      const auto& tv2 = qst2.at("layer.weight");
+      require(tv1.bytes == tv2.bytes && std::memcmp(tv1.data, tv2.data, tv1.bytes) != 0,
+              "quantize --hadamard 16 must apply real FWHT-16 rotation (not no-op)");
+
+      const fs::path odd_in = scratch / "odd_cols.safetensors";
+      const fs::path odd_i4 = scratch / "odd_i4.safetensors";
+      const fs::path odd_fp4 = scratch / "odd_fp4.safetensors";
+      std::vector<float> odd_w(3 * 10, 0.5f);
+      const std::vector<std::pair<std::string, tela::TensorView>> odd_ts = {
+          {"proj.weight", {tela::Dtype::f32, {3, 10}, reinterpret_cast<const std::byte*>(odd_w.data()),
+                           odd_w.size() * sizeof(float), 0}},
+      };
+      tela::write_safetensors(odd_in, odd_ts, {});
+      const auto [c3, o3] = run_tela(bin, {"quantize", "--in", odd_in.string(), "-o", odd_i4.string(), "--format",
+                                           "int4", "--group-size", "4", "--offline"});
+      require(c3 == 0, "quantize odd cols int4 failed: " + o3);
+      tela::Safetensors st_i4(odd_i4);
+      require(st_i4.at("proj.weight").shape == std::vector<std::int64_t>({3, 8}) &&
+                  st_i4.at("proj.weight").bytes == 24,
+              "quantize int4 non-multiple-of-8 cols pads rows cleanly to [3,8]");
+      const auto [c4, o4] = run_tela(bin, {"quantize", "--in", odd_in.string(), "-o", odd_fp4.string(), "--format",
+                                           "nvfp4", "--offline"});
+      require(c4 == 0, "quantize odd cols nvfp4 failed: " + o4);
+      tela::Safetensors st_fp4(odd_fp4);
+      require(st_fp4.at("proj.weight").shape == std::vector<std::int64_t>({3, 8}) &&
+                  st_fp4.at("proj.weight").bytes == 24,
+              "quantize nvfp4 non-multiple-of-8 cols pads rows cleanly to [3,8]");
     }
     {
       const auto [code, out] = run_tela(bin, {"doctor", "--json", "--models", scratch.string()});
@@ -476,6 +531,18 @@ void test_cli_binary(const fs::path& bin) {
         auto r = cli.Post("/render", "{}", "application/json");
         require(r && r->status == 400 && r->get_header_value("Deprecation") == "true",
                 "POST /render enabled with --allow-legacy-render & Deprecation header");
+      }
+      {
+        auto r = cli.Get("/v1/videos?limit=abc");
+        require(r && r->status == 400, "GET /v1/videos?limit=abc returns 400 instead of crashing");
+      }
+      {
+        auto r1 = cli.Post("/v1/encode", R"({"tokens":[1,2],"checkpoint":"/etc/passwd"})", "application/json");
+        require(r1 && r1->status == 403, "POST /v1/encode rejects local checkpoint without --allow-local-paths");
+        auto r2 = cli.Post("/v1/quantize", R"({"in":"/etc/passwd","out":"/tmp/x.safetensors"})", "application/json");
+        require(r2 && r2->status == 403, "POST /v1/quantize rejects local paths without --allow-local-paths");
+        auto r3 = cli.Post("/v1/render", R"({"checkpoint":"/etc/passwd","output":"/tmp/x.png"})", "application/json");
+        require(r3 && r3->status == 403, "POST /v1/render rejects local paths without --allow-local-paths");
       }
       {
         auto r = cli.Post("/free", "", "application/json");

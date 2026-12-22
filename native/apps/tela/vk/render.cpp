@@ -751,6 +751,20 @@ int run(const std::vector<std::string>& args) {
 
   if (has_width && !has_height) throw std::runtime_error("render: --width requires --height");
   if (has_height && !has_width) throw std::runtime_error("render: --height requires --width");
+  if (strict_fastpath) {
+    throw std::runtime_error("render: --strict-fastpath is not yet supported on the Vulkan backend");
+  }
+  if (!first_frame_path.empty() || !last_frame_path.empty() || !pins.empty()) {
+    throw std::runtime_error(
+        "render: --first-frame, --last-frame, and --pins are not yet supported on the Vulkan backend");
+  }
+  if (remake) {
+    throw std::runtime_error("render: --remake is not yet supported on the Vulkan backend");
+  }
+  if (window_blend.mode == rh::WindowBlendMode::warmup) {
+    throw std::runtime_error(
+        "render: --window-blend warmup is not yet supported on the Vulkan backend (use auto, average, or pin)");
+  }
   if (has_frames && seconds.has_value()) throw std::runtime_error("render: pass either --frames or --seconds, not both");
   if (seconds.has_value()) frames = vk_flags::seconds_to_h3_frames(*seconds, fps);
   if (megapixels > 0.0 && !has_width) {
@@ -1077,18 +1091,28 @@ int run(const std::vector<std::string>& args) {
 
   vk::Context ctx(device);
   vk_ops::Kernels ops(ctx);
+  if (strict_fastpath) {
+    throw std::runtime_error("render: --strict-fastpath is not yet supported on the Vulkan backend");
+  }
+  if (!first_frame_path.empty() || !last_frame_path.empty()) {
+    throw std::runtime_error("render: --first-frame/--last-frame keyframe conditioning is not yet implemented on the "
+                             "Vulkan backend (use --extend <clip> or --canvas)");
+  }
+  if (!pins.empty()) {
+    throw std::runtime_error("render: --pins is not yet implemented on the Vulkan backend");
+  }
+  if (remake) {
+    throw std::runtime_error("render: --remake is not yet implemented on the Vulkan backend");
+  }
   (void)vram_budget_bytes;
   (void)ram_budget_bytes;
   (void)gpu_limit;
-  (void)strict_fastpath;
   (void)preload_codecs;
   (void)one_shot;
   (void)guide_megapixels;
   (void)sheet_megapixels;
   (void)keyframe_until;
-  (void)remake;
   (void)spark_reblock_reuse;
-  (void)pins;
 
   auto make_noise = [](std::size_t n, std::uint64_t sd) {
     std::mt19937_64 rng(sd);
@@ -1403,8 +1427,15 @@ int run(const std::vector<std::string>& args) {
         if (!full_pixel_mask.empty()) {
           auto active_m = crop_plan.active ? engine::inpaint::crop_and_resize_mask(full_pixel_mask, canvas_media->count, crop_plan)
                                            : full_pixel_mask;
-          engine::inpaint::MaskGrid mg{lat_c, ratio, ratio, 1, {}, engine::inpaint::Reduce::peak};
-          scfg.mask_video = engine::inpaint::reduce_mask_to_latent(active_m, h3_lat_t, enc_h, enc_w, mg);
+          std::vector<int> f_starts;
+          if (h3_lat_t > 1) {
+            f_starts.reserve(static_cast<std::size_t>(h3_lat_t));
+            for (int ti = 0; ti < h3_lat_t; ++ti) {
+              f_starts.push_back(std::min(canvas_media->count - 1, (ti * canvas_media->count) / h3_lat_t));
+            }
+          }
+          engine::inpaint::MaskGrid mg{lat_c, ratio, ratio, 1, f_starts, engine::inpaint::Reduce::peak};
+          scfg.mask_video = engine::inpaint::reduce_mask_to_latent(active_m, canvas_media->count, enc_h, enc_w, mg);
           scfg.diff_diffusion = (diff_diffusion == engine::DiffDiffusion::on) ||
                                 (diff_diffusion == engine::DiffDiffusion::auto_ && engine::inpaint::has_soft_mask(active_m));
         }
@@ -1433,16 +1464,16 @@ int run(const std::vector<std::string>& args) {
         if (!audio_vae_path.empty() && fs::is_regular_file(audio_vae_path)) {
           int st_a = 0;
           auto enc_a = ensure_aud_enc().encode_pcm(ctx, ops, pcm.samples.data(), pcm.count, 2, pcm.rate, st_a);
-          if (st_a >= audio_t) {
-            scfg.clean_audio.assign(a_lat.size(), 0.0f);
-            for (int c = 0; c < dit.config().audio_in; ++c) {
-              for (int st = 0; st < dit.config().audio_streams; ++st) {
-                std::copy_n(enc_a.data() + (std::size_t(c) * dit.config().audio_streams + st) * st_a, audio_t,
-                            scfg.clean_audio.data() + (std::size_t(c) * dit.config().audio_streams + st) * audio_t);
-              }
+          if (st_a <= 0) throw std::runtime_error("render: --audio forced produced 0 audio latent ticks");
+          scfg.clean_audio.assign(a_lat.size(), 0.0f);
+          const int copy_t = std::min(st_a, audio_t);
+          for (int c = 0; c < dit.config().audio_in; ++c) {
+            for (int st = 0; st < dit.config().audio_streams; ++st) {
+              std::copy_n(enc_a.data() + (std::size_t(c) * dit.config().audio_streams + st) * st_a, copy_t,
+                          scfg.clean_audio.data() + (std::size_t(c) * dit.config().audio_streams + st) * audio_t);
             }
-            a_lat = scfg.clean_audio;
           }
+          a_lat = scfg.clean_audio;
         }
       }
       scfg.mask_audio.assign(a_lat.size(), 0.0f);
@@ -1461,6 +1492,14 @@ int run(const std::vector<std::string>& args) {
     const auto tr = std::chrono::steady_clock::now();
     const int win_t_cfg = window_frames > 0 ? std::max(2, rh::h3_latent_frames(rh::h3_round_up_frames(window_frames))) : 0;
     if (win_t_cfg > 0 && h3_lat_t > win_t_cfg) {
+      if (run_audio && audio_t > 0) {
+        throw std::runtime_error(
+            "render: windowed long-video sampling with audio is not yet supported on Vulkan (pass --audio none)");
+      }
+      if (window_blend.mode == rh::WindowBlendMode::warmup) {
+        throw std::runtime_error(
+            "render: --window-blend warmup is not yet supported on Vulkan (use average or pin)");
+      }
       const int win = win_t_cfg;
       const int ov = std::clamp(rh::h3_latent_frames(rh::h3_snap_guide_frames(std::max(1, window_overlap))), 1, win - 1);
       const int stride = std::max(1, win - ov);
@@ -1651,31 +1690,45 @@ int run(const std::vector<std::string>& args) {
 
     std::error_code ec;
     if (!output.parent_path().empty()) fs::create_directories(output.parent_path(), ec);
-    std::vector<std::pair<std::string, TensorView>> tensors = {
-        {"video",
-         {Dtype::f32, {lat_c, h3_lat_t, lh, lw}, reinterpret_cast<const std::byte*>(lat.data()),
-          lat.size() * sizeof(float), 0}},
-    };
-    if (run_audio && audio_t > 0 && !a_lat.empty()) {
-      tensors.push_back({"audio",
-                         {Dtype::f32, {dit.config().audio_in, dit.config().audio_streams, audio_t},
-                          reinterpret_cast<const std::byte*>(a_lat.data()), a_lat.size() * sizeof(float), 0}});
+    if (stop_after_step == 0 && lat_c == model::latent_channels) {
+      models::h3::av_latent::Data d;
+      d.info.t = h3_lat_t;
+      d.info.h = lh;
+      d.info.w = lw;
+      d.info.frames = h3_vae_vk::VideoDecoder::output_frames(h3_lat_t);
+      d.video = lat;
+      if (run_audio && audio_t > 0 && !a_lat.empty()) {
+        d.info.audio_t = audio_t;
+        d.audio = a_lat;
+      }
+      models::h3::av_latent::write(output, d, "h3", meta_str);
+    } else {
+      std::vector<std::pair<std::string, TensorView>> tensors = {
+          {"video",
+           {Dtype::f32, {lat_c, h3_lat_t, lh, lw}, reinterpret_cast<const std::byte*>(lat.data()),
+            lat.size() * sizeof(float), 0}},
+      };
+      if (run_audio && audio_t > 0 && !a_lat.empty()) {
+        tensors.push_back({"audio",
+                           {Dtype::f32, {dit.config().audio_in, dit.config().audio_streams, audio_t},
+                            reinterpret_cast<const std::byte*>(a_lat.data()), a_lat.size() * sizeof(float), 0}});
+      }
+      std::vector<std::pair<std::string, std::string>> meta = {
+          {"format", "tela_av_latent_v1"},
+          {"backend", "vulkan"},
+          {"family", "h3"},
+          {"sampler", std::string(vk_model::sampler_name(sampler))},
+          {"steps", std::to_string(n_steps)},
+          {"stop_after_step", std::to_string(stop_after_step)},
+          {"spark", spark.enabled ? "on" : "off"},
+          {"lora_pairs", std::to_string(lora_stack.pair_count())},
+          {"audio_mode", audio_mode_str},
+          {"audio_t", std::to_string(audio_t)},
+          {"device", ctx.info().name},
+      };
+      if (!meta_str.empty()) meta.emplace_back("tela", meta_str);
+      write_safetensors(output, tensors, meta);
     }
-    std::vector<std::pair<std::string, std::string>> meta = {
-        {"format", "tela_av_latent_v1"},
-        {"backend", "vulkan"},
-        {"family", "h3"},
-        {"sampler", std::string(vk_model::sampler_name(sampler))},
-        {"steps", std::to_string(n_steps)},
-        {"stop_after_step", std::to_string(stop_after_step)},
-        {"spark", spark.enabled ? "on" : "off"},
-        {"lora_pairs", std::to_string(lora_stack.pair_count())},
-        {"audio_mode", audio_mode_str},
-        {"audio_t", std::to_string(audio_t)},
-        {"device", ctx.info().name},
-    };
-    if (!meta_str.empty()) meta.emplace_back("tela", meta_str);
-    write_safetensors(output, tensors, meta);
     write_sidecar_if_requested(metadata_mode, output, render_meta);
     if (reserved_out) reserved_out->commit();
     if (!audio_pcm.empty()) {
@@ -1691,45 +1744,55 @@ int run(const std::vector<std::string>& args) {
   }
 
   if (is_ideogram4) {
+    for (const auto& rf : ref_specs) {
+      if (!rf.prompt_only) {
+        throw std::runtime_error(
+            "render: ideogram4 image --ref encoding is not yet implemented on the Vulkan backend (omit --ref for T2I)");
+      }
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const auto dit = ideogram4_vk::Dit::load(ctx, checkpoint, lora_ptr);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const int gh = std::max(1, height / 16), gw = std::max(1, width / 16);
-    auto llm_in = encode_prompt_str(ctx, ops, prompt_text, true);
+    const std::string ideo_prompt =
+        prompt_text.empty() ? std::string{} : ("<|im_start|>user\n" + prompt_text + "<|im_end|>\n<|im_start|>assistant\n");
+    auto llm_in = encode_prompt_str(ctx, ops, ideo_prompt, true);
     if (llm_in.empty()) llm_in.assign(static_cast<std::size_t>(dit.config().llm_features_dim), 0.0f);
     const auto sigmas = !explicit_knots.empty() ? explicit_knots : vk_model::build_shifted_schedule(std::max(1, steps), shift.video, 1.0f, 1.0f);
     std::vector<float> z = make_noise(std::size_t(gh) * gw * dit.config().in_channels, seed);
-
-    std::vector<ideogram4_vk::Dit::RefImageTokens> ideo_refs;
-    std::optional<engine::Picture> snap_ref_pic;
-    for (const auto& rf : ref_specs) {
-      if (rf.prompt_only) continue;
-      if (is_image_extension(parse::ascii_lower(rf.path.extension().string()))) {
-        auto pic = engine::read_picture(rf.path);
-        if (!snap_ref_pic) snap_ref_pic = pic;
-        std::vector<float> rtok(std::size_t(gh) * gw * dit.config().in_channels, 0.0f);
-        ideo_refs.push_back({std::move(rtok), gh, gw});
-      }
-    }
 
     const auto tr = std::chrono::steady_clock::now();
     const int n_steps = std::max(1, static_cast<int>(sigmas.size()) - 1);
     for (int s = 0; s < n_steps; ++s) {
       const float dt = sigmas[static_cast<std::size_t>(s + 1)] - sigmas[static_cast<std::size_t>(s)];
       const vk_ops::SparkParams* sp = (spark.enabled && double(s) >= std::floor(double(spark.warmup) * double(n_steps))) ? &spark : nullptr;
-      const auto v = dit.forward_latent(ctx, ops, z, llm_in, gh, gw, sigmas[static_cast<std::size_t>(s)], sp, ideo_refs);
+      const auto v = dit.forward_latent(ctx, ops, z, llm_in, gh, gw, sigmas[static_cast<std::size_t>(s)], sp);
       for (std::size_t i = 0; i < z.size(); ++i) z[i] += dt * v[i];
     }
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
     if (!vae_path.empty() && is_image_extension(parse::ascii_lower(output.extension().string()))) {
       const auto dec = ideogram4_vae_vk::Decoder::load(ctx, vae_path);
-      auto rgb = dec.decode_rgb24(ctx, ops, z, gh, gw);
-      const int out_w = gw * 8, out_h = gh * 8;
-      if ((snapback || (!has_snapback && !ideo_refs.empty())) && snap_ref_pic) {
-        const auto ref_fit = rh::resize_rgb(snap_ref_pic->rgb.data(), 1, snap_ref_pic->height, snap_ref_pic->width,
-                                            out_h, out_w);
-        rgb = models::ideogram4::apply_snapback(rgb.data(), ref_fit.data(), out_w, out_h);
+      const int zc = dec.config().z_channels;
+      const int lh_v = gh * 2, lw_v = gw * 2;
+      if (dit.config().in_channels != zc * 4) {
+        throw std::runtime_error("render: ideogram4 DiT in_channels does not match 4 * VAE z_channels");
       }
+      std::vector<float> z_chw(std::size_t(zc) * lh_v * lw_v, 0.0f);
+      for (int r = 0; r < gh; ++r) {
+        for (int c = 0; c < gw; ++c) {
+          const float* tok = z.data() + (std::size_t(r) * gw + c) * dit.config().in_channels;
+          for (int ch = 0; ch < zc; ++ch) {
+            for (int pr = 0; pr < 2; ++pr) {
+              for (int pc = 0; pc < 2; ++pc) {
+                z_chw[(std::size_t(ch) * lh_v + (r * 2 + pr)) * lw_v + (c * 2 + pc)] =
+                    tok[(ch * 2 + pr) * 2 + pc];
+              }
+            }
+          }
+        }
+      }
+      auto rgb = dec.decode_rgb24(ctx, ops, z_chw, lh_v, lw_v);
+      const int out_w = lw_v * 8, out_h = lh_v * 8;
       tela_outputs tout{};
       tout.frames = rgb.data();
       tout.frame_count = 1;
@@ -1738,8 +1801,8 @@ int run(const std::vector<std::string>& args) {
       engine::write_image(tout, output, meta_str);
       write_sidecar_if_requested(metadata_mode, output, render_meta);
       if (reserved_out) reserved_out->commit();
-      std::printf("saved %s (family=ideogram4+vae, steps=%d, snapback=%s, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
-                  output.string().c_str(), n_steps, snapback ? "on" : "off", load_ms, run_ms, ctx.info().name.c_str());
+      std::printf("saved %s (family=ideogram4+vae, steps=%d, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
+                  output.string().c_str(), n_steps, load_ms, run_ms, ctx.info().name.c_str());
       return 0;
     }
     return save_family_latent("ideogram4", z, {gh * gw, dit.config().in_channels}, load_ms, run_ms, n_steps);
@@ -1749,7 +1812,7 @@ int run(const std::vector<std::string>& args) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto dit = seedvr2_vk::Dit::load(ctx, checkpoint, lora_ptr);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    const int lh = std::max(2, height / 16), lw = std::max(2, width / 16);
+    const int lh = std::max(2, (height / 16 / 2) * 2), lw = std::max(2, (width / 16 / 2) * 2);
     const int vid_rows = frames * (lh / 2) * (lw / 2);
     std::vector<float> pin = make_noise(std::size_t(vid_rows) * dit.config().vid_in_cols, seed);
     const auto tr = std::chrono::steady_clock::now();
@@ -1757,17 +1820,40 @@ int run(const std::vector<std::string>& args) {
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
     if (!vae_path.empty() && is_image_extension(parse::ascii_lower(output.extension().string()))) {
       const auto dec = seedvr2_vae_vk::Decoder::load(ctx, vae_path);
-      const auto rgb = dec.decode_rgb24(ctx, ops, out_lat, frames, lh, lw);
+      const int zc = dec.config().z_channels;
+      if (dit.config().vid_out_rows != zc * 4) {
+        throw std::runtime_error("render: seedvr2 DiT vid_out_rows does not match 4 * VAE z_channels");
+      }
+      std::vector<float> lat_cthw(std::size_t(zc) * frames * lh * lw, 0.0f);
+      const int gh = lh / 2, gw = lw / 2;
+      for (int f = 0; f < frames; ++f) {
+        for (int r = 0; r < gh; ++r) {
+          for (int c = 0; c < gw; ++c) {
+            const float* tok = out_lat.data() + ((std::size_t(f) * gh + r) * gw + c) * dit.config().vid_out_rows;
+            for (int ch = 0; ch < zc; ++ch) {
+              for (int pr = 0; pr < 2; ++pr) {
+                for (int pc = 0; pc < 2; ++pc) {
+                  lat_cthw[((std::size_t(ch) * frames + f) * lh + (r * 2 + pr)) * lw + (c * 2 + pc)] =
+                      tok[(pr * 2 + pc) * zc + ch];
+                }
+              }
+            }
+          }
+        }
+      }
+      const auto rgb = dec.decode_rgb24(ctx, ops, lat_cthw, frames, lh, lw);
+      const int scale_sq = static_cast<int>(rgb.size() / std::max<std::size_t>(1u, std::size_t(frames) * lh * lw * 3u));
+      const int s_up = std::max(1, static_cast<int>(std::lround(std::sqrt(double(scale_sq)))));
       tela_outputs tout{};
       tout.frames = rgb.data();
       tout.frame_count = 1;
-      tout.width = lw;
-      tout.height = lh;
+      tout.width = lw * s_up;
+      tout.height = lh * s_up;
       engine::write_image(tout, output, meta_str);
       write_sidecar_if_requested(metadata_mode, output, render_meta);
       if (reserved_out) reserved_out->commit();
-      std::printf("saved %s (family=seedvr2+vae, load=%.1f ms, dit=%.2f ms, gpu=%s)\n", output.string().c_str(),
-                  load_ms, run_ms, ctx.info().name.c_str());
+      std::printf("saved %s (family=seedvr2+vae, %dx%d, load=%.1f ms, dit=%.2f ms, gpu=%s)\n", output.string().c_str(),
+                  tout.width, tout.height, load_ms, run_ms, ctx.info().name.c_str());
       return 0;
     }
     return save_family_latent("seedvr2", out_lat, {vid_rows, dit.config().vid_out_rows}, load_ms, run_ms, 1);
@@ -1777,7 +1863,7 @@ int run(const std::vector<std::string>& args) {
     const auto t0 = std::chrono::steady_clock::now();
     const auto dit = relayvsr_vk::Dit::load(ctx, checkpoint, lora_ptr);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    const int lh = std::max(2, height / 16), lw = std::max(2, width / 16);
+    const int lh = std::max(2, (height / 16 / 2) * 2), lw = std::max(2, (width / 16 / 2) * 2);
     std::vector<float> x1 = make_noise(std::size_t(dit.config().in_channels) * frames * lh * lw, seed);
     const auto tr = std::chrono::steady_clock::now();
     const auto out_lat = dit.forward_latent(ctx, ops, x1, {}, frames, lh, lw, 1000.0f, spark.enabled ? &spark : nullptr);

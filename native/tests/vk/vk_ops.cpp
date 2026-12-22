@@ -785,6 +785,80 @@ void test_embed_and_qk_norm(Context& ctx, Kernels& k, std::mt19937& rng) {
   check_close_bf16("rmsnorm_heads_bf16 12x64", q_got, ref, 0.03, 0.006);
 }
 
+void test_conv1d_add_out_bias_and_add_row(Context& ctx, Kernels& k, std::mt19937& rng) {
+  constexpr int streams = 2, in_c = 4, out_c = 6, len = 11, ks = 3, stride = 1, dil = 1, pad = 1;
+  const auto x = rand_f32(rng, std::size_t(streams) * len * in_c, -1.0f, 1.0f);
+  const auto w = rand_f32(rng, std::size_t(out_c) * in_c * ks, -0.5f, 0.5f);
+  const auto b = rand_f32(rng, std::size_t(out_c), 0.25f, 1.25f);
+  const auto y_init = rand_f32(rng, std::size_t(streams) * len * out_c, -0.75f, 0.75f);
+
+  std::vector<double> ref(std::size_t(streams) * len * out_c, 0.0);
+  for (int s = 0; s < streams; ++s) {
+    for (int t = 0; t < len; ++t) {
+      for (int oc = 0; oc < out_c; ++oc) {
+        const std::size_t y_idx = (std::size_t(s) * len + t) * out_c + oc;
+        double acc = double(y_init[y_idx]) + double(b[std::size_t(oc)]);
+        for (int ki = 0; ki < ks; ++ki) {
+          const int ti = t * stride + ki * dil - pad;
+          if (ti >= 0 && ti < len) {
+            for (int ic = 0; ic < in_c; ++ic) {
+              const std::size_t x_idx = (std::size_t(s) * len + ti) * in_c + ic;
+              const std::size_t w_idx = (std::size_t(oc) * in_c + ic) * ks + ki;
+              acc += double(x[x_idx]) * double(w[w_idx]);
+            }
+          }
+        }
+        ref[y_idx] = acc;
+      }
+    }
+  }
+
+  Buffer dx(ctx, x.size() * sizeof(float), MemoryUsage::device_local);
+  Buffer dw(ctx, w.size() * sizeof(float), MemoryUsage::device_local);
+  Buffer db(ctx, b.size() * sizeof(float), MemoryUsage::device_local);
+  Buffer dy(ctx, y_init.size() * sizeof(float), MemoryUsage::device_local);
+  dx.upload(ctx, x.data(), x.size() * sizeof(float));
+  dw.upload(ctx, w.data(), w.size() * sizeof(float));
+  db.upload(ctx, b.data(), b.size() * sizeof(float));
+  dy.upload(ctx, y_init.data(), y_init.size() * sizeof(float));
+  {
+    tela::vk::Batch batch(ctx);
+    const auto bb = tela::vk_ops::whole(db);
+    k.record_conv1d_f32(batch, tela::vk_ops::whole(dx), tela::vk_ops::whole(dw), &bb, tela::vk_ops::whole(dy),
+                        {streams, len, in_c, len, out_c, ks, stride, dil, pad, 0, true});
+    batch.submit();
+  }
+  std::vector<float> got_y(ref.size());
+  dy.download(ctx, got_y.data(), got_y.size() * sizeof(float));
+  double max_abs = 0.0;
+  for (std::size_t i = 0; i < ref.size(); ++i) max_abs = std::max(max_abs, std::abs(double(got_y[i]) - ref[i]));
+  check_cond(max_abs < 1e-4, "conv1d_f32 add_out+bias mismatch");
+  std::printf("  PASS %-32s max_abs=%.6g\n", "conv1d_f32 add_out+bias", max_abs);
+
+  constexpr int rows = 19, cols = 64;
+  const auto dst_h = rand_bf16(rng, std::size_t(rows) * cols, -1.0f, 1.0f);
+  const auto row_h = rand_bf16(rng, std::size_t(cols), -0.5f, 0.5f);
+  std::vector<double> rref(dst_h.size());
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      rref[std::size_t(r) * cols + c] =
+          double(unpack_bf16(dst_h[std::size_t(r) * cols + c])) + double(unpack_bf16(row_h[std::size_t(c)]));
+    }
+  }
+  Buffer dd(ctx, dst_h.size() * 2, MemoryUsage::device_local);
+  Buffer dr(ctx, row_h.size() * 2, MemoryUsage::device_local);
+  dd.upload(ctx, dst_h.data(), dst_h.size() * 2);
+  dr.upload(ctx, row_h.data(), row_h.size() * 2);
+  {
+    tela::vk::Batch batch(ctx);
+    k.record_add_row_bf16(batch, tela::vk_ops::whole(dd), tela::vk_ops::whole(dr), rows, cols);
+    batch.submit();
+  }
+  std::vector<std::uint16_t> got_r(dst_h.size());
+  dd.download(ctx, got_r.data(), got_r.size() * 2);
+  check_close_bf16("add_row_bf16 19x64", got_r, rref, 0.02, 0.005);
+}
+
 }
 
 int main() {
@@ -822,6 +896,7 @@ int main() {
   test_swiglu(ctx, kernels, rng, 11, 258);
   test_gelu_tanh(ctx, kernels, rng, 513, "gelu_tanh_bf16 odd 513");
   test_add_bf16(ctx, kernels, rng);
+  test_conv1d_add_out_bias_and_add_row(ctx, kernels, rng);
   test_rope(ctx, kernels, rng);
   test_attn(ctx, kernels, rng, 17, 23, 4, 2, 64, false, "attn_bf16 gqa 17x23 d=64");
   test_attn(ctx, kernels, rng, 19, 19, 4, 4, 128, true, "attn_bf16 causal 19x19 d=128");

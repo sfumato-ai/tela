@@ -11,8 +11,10 @@
 #include "kernels/vk/ops.h"
 #include "models/common/guidance_vk.h"
 #include "models/common/sampler_vk.h"
+#include "models/common/tokenizer.h"
 #include "models/diffusion_vk.h"
 #include "models/h3/audio_vae_vk.h"
+#include "models/h3/av_latent.h"
 #include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
 #include "models/ideogram4/vae_vk.h"
@@ -71,10 +73,46 @@ constexpr std::string_view k_serve_usage =
     "        POST /v1/videos/:id/remix, POST /v1/encode /v1/quantize /v1/render /free\n"
     "env:    TELA_LISTEN, TELA_API_KEY\n";
 
-std::atomic<httplib::Server*> g_active_server{nullptr};
+std::atomic<bool> g_stop_requested{false};
 
 void handle_signal(int) noexcept {
-  if (httplib::Server* svr = g_active_server.load(std::memory_order_acquire)) svr->stop();
+  g_stop_requested.store(true, std::memory_order_relaxed);
+}
+
+bool has_parent_traversal(const fs::path& p) noexcept {
+  for (const auto& part : p) {
+    if (part == "..") return true;
+  }
+  return false;
+}
+
+fs::path find_serve_tokenizer_dir(const fs::path& explicit_dir, std::span<const parse::ModelRoot> roots) {
+  auto is_tok = [](const fs::path& d) {
+    std::error_code ec;
+    return !d.empty() && fs::is_regular_file(d / "vocab.json", ec) && fs::is_regular_file(d / "merges.txt", ec);
+  };
+  if (is_tok(explicit_dir)) return explicit_dir;
+  for (const auto& rt : roots) {
+    const fs::path c = rt.dir / "text_encoders" / "qwen2-tokenizer";
+    if (is_tok(c)) return c;
+  }
+#ifdef TELA_ASSETS_DIR
+  const fs::path bundled = parse::path_from_utf8(TELA_ASSETS_DIR) / "qwen2-tokenizer";
+  if (is_tok(bundled)) return bundled;
+#endif
+  return {};
+}
+
+fs::path find_serve_text_encoder(const fs::path& explicit_te, std::span<const parse::ModelRoot> roots) {
+  if (!explicit_te.empty() && fs::is_regular_file(explicit_te)) return explicit_te;
+  static constexpr std::array<std::string_view, 5> k_order = {
+      "qwen3vl_32b_minimax_h3_int4.safetensors",
+      "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+      "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "qwen3vl_32b_minimax_h3_nvfp4.safetensors",
+      "qwen3vl_32b_minimax_h3_bf16.safetensors",
+  };
+  return parse::find_first_file(roots, "text_encoders", k_order);
 }
 
 std::string b64_encode(const std::uint8_t* data, std::size_t len) {
@@ -256,6 +294,7 @@ struct ServerState {
   std::unique_ptr<vk::Context> ctx;
   std::unique_ptr<vk_ops::Kernels> ops;
   std::unique_ptr<qwen3vl_vk::Encoder> encoder;
+  std::vector<vk::DeviceInfo> cached_devices;
 
   std::atomic<std::uint64_t> req_total{0};
   std::atomic<std::uint64_t> renders_total{0};
@@ -269,6 +308,35 @@ struct ServerState {
   std::deque<std::string> queue;
   std::string active_job_id;
   json last_perf = json::object();
+
+  void evict_expired_locked() {
+    if (job_ttl_s <= 0) return;
+    const std::int64_t now = unix_ts();
+    std::vector<std::string> stale_jobs;
+    for (const auto& [id, j] : jobs) {
+      if ((j.status == "completed" || j.status == "failed") && j.completed_at > 0 && (now - j.completed_at) > job_ttl_s) {
+        stale_jobs.push_back(id);
+      }
+    }
+    for (const std::string& id : stale_jobs) {
+      std::error_code ec;
+      if (auto it = jobs.find(id); it != jobs.end()) {
+        if (!it->second.output_path.empty()) fs::remove(it->second.output_path, ec);
+        if (!it->second.preview_path.empty()) fs::remove(it->second.preview_path, ec);
+        jobs.erase(it);
+      }
+      std::erase(job_order, id);
+    }
+    for (auto it = images.begin(); it != images.end();) {
+      if (it->second.created > 0 && (now - it->second.created) > job_ttl_s) {
+        std::error_code ec;
+        if (!it->second.path.empty()) fs::remove(it->second.path, ec);
+        it = images.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
 
   void ensure_ctx() {
     if (!ctx) ctx = std::make_unique<vk::Context>(device);
@@ -298,8 +366,9 @@ struct ServerState {
     return parse::resolve_model(p, "diffusion_models", roots, "checkpoint", true, false);
   }
 
-  void render_media(const fs::path& ckpt, int w, int h, int frames, int steps, std::uint64_t seed, float cfg,
-                    const fs::path& out_path, const std::string& out_ext, double& out_ms) {
+  void render_media(const fs::path& ckpt, const std::string& prompt, int w, int h, int frames, int steps,
+                    std::uint64_t seed, float cfg, const fs::path& out_path, const std::string& out_ext,
+                    double& out_ms) {
     const auto t0 = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(mu);
     ensure_ctx();
@@ -321,33 +390,53 @@ struct ServerState {
       return;
     }
     if (h3_vk::Config::matches(probe)) {
+      std::vector<float> text_cond;
+      if (!prompt.empty()) {
+        const fs::path te = find_serve_text_encoder(te_path, roots);
+        if (te.empty()) {
+          throw std::runtime_error("serve: H3 prompt encoding requires --text-encoder <qwen3vl_*.safetensors>");
+        }
+        const fs::path tok_dir = find_serve_tokenizer_dir(tokenizer_path, roots);
+        if (tok_dir.empty()) {
+          throw std::runtime_error("serve: H3 prompt encoding requires --tokenizer <qwen2-tokenizer>");
+        }
+        const text_encoder::Tokenizer tok(tok_dir);
+        const std::vector<std::int32_t> ids = tok.encode(prompt);
+        const auto enc = qwen3vl_vk::Encoder::load(*ctx, te, parse_weight_format(quant), group_size);
+        const std::vector<BF16> hid = enc.encode(*ctx, *ops, ids);
+        text_cond.resize(hid.size());
+        for (std::size_t i = 0; i < hid.size(); ++i) text_cond[i] = host_dtype::bf16_to_float(hid[i]);
+      }
       const auto dit = h3_vk::Dit::load(*ctx, ckpt);
       const int lc = dit.config().video_in / 4;
+      const int h3_lat_t = (out_ext == ".mp4")
+                               ? vk_render_helpers::h3_latent_frames(vk_render_helpers::h3_round_up_frames(frames))
+                               : 1;
       const int lh = std::max(2, (h / 16 / 2) * 2), lw = std::max(2, (w / 16 / 2) * 2);
       std::mt19937_64 rng(seed);
       std::normal_distribution<float> dist(0.0f, 1.0f);
-      std::vector<float> lat(std::size_t(lc) * frames * lh * lw);
+      std::vector<float> lat(std::size_t(lc) * h3_lat_t * lh * lw);
       for (float& x : lat) x = dist(rng);
       std::vector<float> a_lat;
       vk_render_helpers::H3SampleConfig scfg;
       scfg.sigmas = h3_vk::build_video_sigmas(dit.config().pdd_sigmas, steps, h3_vk::k_default_shift_video);
       scfg.seed = seed;
       scfg.cfg_scale = cfg;
-      vk_render_helpers::run_h3_sampling_loop(*ctx, *ops, dit, lat, a_lat, {}, {}, frames, lh, lw, 0, scfg);
+      vk_render_helpers::run_h3_sampling_loop(*ctx, *ops, dit, lat, a_lat, text_cond, {}, h3_lat_t, lh, lw, 0, scfg);
 
       if (!vae_path.empty() && fs::is_regular_file(vae_path) && out_ext != ".safetensors") {
         Safetensors vst(vae_path);
         std::vector<std::uint8_t> rgb;
-        int fw = 0, fh = 0, out_f = frames;
+        int fw = 0, fh = 0, out_f = 1;
         if (h3_vae_vk::VideoConfig::matches(vst)) {
           const auto vdec = h3_vae_vk::VideoDecoder::load(*ctx, vae_path);
           fw = lw * vdec.config().patch_size;
           fh = lh * vdec.config().patch_size;
-          out_f = (out_ext == ".mp4") ? h3_vae_vk::VideoDecoder::output_frames(frames, vdec.config().clip_length,
+          out_f = (out_ext == ".mp4") ? h3_vae_vk::VideoDecoder::output_frames(h3_lat_t, vdec.config().clip_length,
                                                                                vdec.config().token_drop,
                                                                                vdec.config().ratio_t)
                                       : 1;
-          rgb = vdec.decode_rgb24(*ctx, *ops, lat, (out_ext == ".mp4") ? frames : 1, lh, lw);
+          rgb = vdec.decode_rgb24(*ctx, *ops, lat, (out_ext == ".mp4") ? h3_lat_t : 1, lh, lw);
         } else {
           const auto dec = h3_vae_vk::ImageDecoder::load(*ctx, vae_path);
           fw = lw * dec.config().patch_size;
@@ -363,13 +452,13 @@ struct ServerState {
         if (out_ext == ".mp4") engine::write_clip(tout, out_path, video_encode, 24.0);
         else engine::write_image(tout, out_path);
       } else {
-        const std::vector<std::pair<std::string, TensorView>> tensors = {
-            {"video", {Dtype::f32, {lc, frames, lh, lw}, reinterpret_cast<const std::byte*>(lat.data()),
-                       lat.size() * sizeof(float), 0}},
-        };
-        const std::vector<std::pair<std::string, std::string>> h3_meta = {
-            {"format", "tela_av_latent_v1"}, {"backend", "vulkan"}, {"family", "h3"}};
-        write_safetensors(out_path, tensors, h3_meta);
+        models::h3::av_latent::Data d;
+        d.info.t = h3_lat_t;
+        d.info.h = lh;
+        d.info.w = lw;
+        d.info.frames = (h3_lat_t == 1) ? 1 : ((h3_lat_t - 2) / 5) * 17 + 5;
+        d.video = lat;
+        models::h3::av_latent::write(out_path, d, "h3");
       }
       out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       ++renders_total;
@@ -379,6 +468,19 @@ struct ServerState {
     throw std::runtime_error("serve: unsupported checkpoint family for media generation");
   }
 };
+
+bool require_allowed_local_path(const ServerState& state, const fs::path& p, httplib::Response& res) {
+  if (!state.allow_local_paths) {
+    write_json(res, 403, {{"error", {{"message", "local filesystem paths require --allow-local-paths"}}}},
+               state.cors_origin);
+    return false;
+  }
+  if (has_parent_traversal(p)) {
+    write_json(res, 400, {{"error", {{"message", "path traversal ('..') is not allowed"}}}}, state.cors_origin);
+    return false;
+  }
+  return true;
+}
 
 }
 
@@ -490,7 +592,11 @@ int run(const std::vector<std::string>& args) {
                key == "spark-warmup" || key == "spark-min-rows" || key == "spark-topk" || key == "spark-tau" ||
                key == "audio" || key == "vram-budget" || key == "ram-budget" || key == "gpu-limit") {
       (void)cur.need(key, eq);
-    } else if (key == "spark" || key == "spark-reblock-reuse" || key == "strict-fastpath" || key == "preload-codecs") {
+    } else if (key == "strict-fastpath") {
+      if (parse::toggle(key, cur.opt(eq))) {
+        throw std::runtime_error("serve: --strict-fastpath is not yet supported on the Vulkan backend");
+      }
+    } else if (key == "spark" || key == "spark-reblock-reuse" || key == "preload-codecs") {
       (void)parse::toggle(key, cur.opt(eq));
     } else if (vk_flags::is_cuda_only_serve_flag(key)) {
       vk_flags::reject_cuda_only_flag("serve", key);
@@ -534,6 +640,7 @@ int run(const std::vector<std::string>& args) {
   state.allow_local_paths = allow_local_paths;
   state.allow_legacy_render = allow_legacy_render;
   state.cors_origin = cors_origin;
+  state.cached_devices = vk::enumerate_devices();
 
   if (!checkpoint.empty() && !start_free) {
     try {
@@ -554,6 +661,7 @@ int run(const std::vector<std::string>& args) {
       {
         std::unique_lock<std::mutex> lk(state.jobs_mu);
         state.jobs_cv.wait(lk, [&]() { return state.stopping || !state.queue.empty(); });
+        state.evict_expired_locked();
         if (state.stopping) break;
         jid = state.queue.front();
         state.queue.pop_front();
@@ -574,7 +682,7 @@ int run(const std::vector<std::string>& args) {
         const fs::path ckpt = state.resolve_ckpt(snap.model);
         if (ckpt.empty()) throw std::runtime_error("no checkpoint configured for video generation");
         double ms = 0.0;
-        state.render_media(ckpt, snap.width, snap.height, snap.frames, snap.steps, snap.seed, snap.cfg,
+        state.render_media(ckpt, snap.prompt, snap.width, snap.height, snap.frames, snap.steps, snap.seed, snap.cfg,
                            snap.output_path, ".mp4", ms);
       } catch (const std::exception& e) {
         err_msg = e.what();
@@ -594,10 +702,23 @@ int run(const std::vector<std::string>& args) {
             it->second.error = err_msg;
           }
         }
+        state.evict_expired_locked();
       }
       state.jobs_cv.notify_all();
     }
   });
+  struct WorkerGuard {
+    ServerState& st;
+    std::thread& th;
+    ~WorkerGuard() {
+      {
+        std::lock_guard<std::mutex> lk(st.jobs_mu);
+        st.stopping = true;
+      }
+      st.jobs_cv.notify_all();
+      if (th.joinable()) th.join();
+    }
+  } worker_guard{state, worker};
 
   httplib::Server svr;
   svr.set_payload_max_length(static_cast<std::size_t>(max_body_mb) << 20u);
@@ -631,8 +752,14 @@ int run(const std::vector<std::string>& args) {
       act = state.active_job_id.empty() ? 0u : 1u;
     }
     std::uint64_t vram_free = 0;
-    const auto devs = vk::enumerate_devices();
-    if (device >= 0 && std::size_t(device) < devs.size()) vram_free = devs[std::size_t(device)].vram_free_bytes;
+    {
+      std::lock_guard<std::mutex> lk(state.mu);
+      if (state.ctx && state.ctx->valid()) {
+        vram_free = state.ctx->memory_info().free_bytes;
+      } else if (device >= 0 && std::size_t(device) < state.cached_devices.size()) {
+        vram_free = state.cached_devices[std::size_t(device)].vram_free_bytes;
+      }
+    }
     std::string body;
     body += "tela_ready " + std::to_string((state.ready.load() && !state.draining.load()) ? 1 : 0) + "\n";
     body += "tela_jobs_queued " + std::to_string(q_sz) + "\n";
@@ -648,7 +775,6 @@ int run(const std::vector<std::string>& args) {
   svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
     ++state.req_total;
     std::lock_guard<std::mutex> lk(state.mu);
-    const auto devs = vk::enumerate_devices();
     json gpu = json::object();
     if (state.ctx && state.ctx->valid()) {
       const auto mem = state.ctx->memory_info();
@@ -657,8 +783,8 @@ int run(const std::vector<std::string>& args) {
              {"vram_free_mb", mem.free_bytes >> 20}, {"vram_total_mb", mem.total_bytes >> 20},
              {"coop_mat_fp16", state.ctx->info().has_coop_mat_fp16},
              {"coop_mat_int8", state.ctx->info().has_coop_mat_int8}};
-    } else if (device >= 0 && std::size_t(device) < devs.size()) {
-      const auto& d = devs[std::size_t(device)];
+    } else if (device >= 0 && std::size_t(device) < state.cached_devices.size()) {
+      const auto& d = state.cached_devices[std::size_t(device)];
       gpu = {{"ok", true}, {"name", d.name}, {"driver", d.driver_name},
              {"api_version", vk::format_api_version(d.api_version)}, {"vram_free_mb", d.vram_free_bytes >> 20},
              {"vram_total_mb", d.vram_total_bytes >> 20}, {"coop_mat_fp16", d.has_coop_mat_fp16},
@@ -685,7 +811,7 @@ int run(const std::vector<std::string>& args) {
   svr.Get("/devices", [&](const httplib::Request&, httplib::Response& res) {
     ++state.req_total;
     json list = json::array();
-    for (const auto& d : vk::enumerate_devices()) {
+    for (const auto& d : state.cached_devices) {
       list.push_back({{"index", d.index}, {"name", d.name}, {"type", vk::device_type_name(d.device_type)},
                       {"driver", d.driver_name}, {"api_version", vk::format_api_version(d.api_version)},
                       {"vram_free_mb", d.vram_free_bytes >> 20}, {"vram_total_mb", d.vram_total_bytes >> 20},
@@ -729,8 +855,13 @@ int run(const std::vector<std::string>& args) {
         body = json::parse(req.body);
       } else if (req.is_multipart_form_data()) {
         for (const auto& [fk, fv] : req.form.fields) {
-          if (fk == "n") body["n"] = std::stoi(fv.content);
-          else body[fk] = fv.content;
+          if (fk == "n") {
+            int nv = 1;
+            if (!vk_flags::read_integer(fv.content, nv)) throw std::runtime_error("invalid integer for 'n'");
+            body["n"] = nv;
+          } else {
+            body[fk] = fv.content;
+          }
         }
       }
       if (body.contains("quant")) {
@@ -752,6 +883,7 @@ int run(const std::vector<std::string>& args) {
                    state.cors_origin);
         return;
       }
+      const std::string prompt = body.value("prompt", std::string{});
       const int steps = body.value("steps", 4);
       const std::uint64_t base_seed = body.value("seed", std::uint64_t{42});
       const float cfg = body.value("cfg", 1.0f);
@@ -761,7 +893,7 @@ int run(const std::vector<std::string>& args) {
         const std::string img_id = "img_" + std::to_string(state.id_seq.fetch_add(1));
         const fs::path out_p = state.work_dir / (img_id + ext);
         double ms = 0.0;
-        state.render_media(ckpt, w, h, 1, steps, base_seed + std::uint64_t(i), cfg, out_p, ext, ms);
+        state.render_media(ckpt, prompt, w, h, 1, steps, base_seed + std::uint64_t(i), cfg, out_p, ext, ms);
         if (resp_fmt == "url") {
           {
             std::lock_guard<std::mutex> jlk(state.jobs_mu);
@@ -809,7 +941,15 @@ int run(const std::vector<std::string>& args) {
   svr.Get("/v1/videos", [&](const httplib::Request& req, httplib::Response& res) {
     ++state.req_total;
     if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
-    const int limit = req.has_param("limit") ? std::clamp(std::stoi(req.get_param_value("limit")), 1, 100) : 20;
+    int limit = 20;
+    if (req.has_param("limit")) {
+      int parsed_limit = 0;
+      if (!vk_flags::read_integer(req.get_param_value("limit"), parsed_limit) || parsed_limit < 1) {
+        write_json(res, 400, {{"error", {{"message", "invalid 'limit' query parameter"}}}}, state.cors_origin);
+        return;
+      }
+      limit = std::clamp(parsed_limit, 1, 100);
+    }
     const std::string order = req.has_param("order") ? parse::ascii_lower(req.get_param_value("order")) : "desc";
     const std::string after = req.has_param("after") ? req.get_param_value("after") : "";
     json data = json::array();
@@ -840,8 +980,13 @@ int run(const std::vector<std::string>& args) {
       if (!req.body.empty() && req.body.front() == '{') body = json::parse(req.body);
       else if (req.is_multipart_form_data()) {
         for (const auto& [fk, fv] : req.form.fields) {
-          if (fk == "frames") body["frames"] = std::stoi(fv.content);
-          else body[fk] = fv.content;
+          if (fk == "frames") {
+            int fv_int = 4;
+            if (!vk_flags::read_integer(fv.content, fv_int)) throw std::runtime_error("invalid integer for 'frames'");
+            body["frames"] = fv_int;
+          } else {
+            body[fk] = fv.content;
+          }
         }
       }
       VideoJob job;
@@ -866,6 +1011,7 @@ int run(const std::vector<std::string>& args) {
       job.output_path = state.work_dir / (job.id + ".mp4");
       {
         std::lock_guard<std::mutex> jlk(state.jobs_mu);
+        state.evict_expired_locked();
         if (int(state.queue.size()) >= state.max_queue) {
           write_json(res, 429, {{"error", {{"message", "video queue is full"}}}}, state.cors_origin);
           return;
@@ -1004,6 +1150,11 @@ int run(const std::vector<std::string>& args) {
       job.output_path = state.work_dir / (job.id + ".mp4");
       {
         std::lock_guard<std::mutex> jlk(state.jobs_mu);
+        state.evict_expired_locked();
+        if (int(state.queue.size()) >= state.max_queue) {
+          write_json(res, 429, {{"error", {{"message", "video queue is full"}}}}, state.cors_origin);
+          return;
+        }
         state.job_order.push_back(job.id);
         state.jobs[job.id] = job;
         state.queue.push_back(job.id);
@@ -1056,13 +1207,16 @@ int run(const std::vector<std::string>& args) {
       const bool kv_flag = body.value("kv_cache", false);
       const bool ret_vals = body.value("return_values", false);
 
-      std::lock_guard<std::mutex> lk(state.mu);
-      const fs::path ckpt = body.contains("checkpoint") ? parse::path_from_utf8(body["checkpoint"].get<std::string>())
-                                                        : state.checkpoint;
+      fs::path ckpt = state.checkpoint;
+      if (body.contains("checkpoint")) {
+        ckpt = parse::path_from_utf8(body["checkpoint"].get<std::string>());
+        if (!require_allowed_local_path(state, ckpt, res)) return;
+      }
       if (ckpt.empty()) {
         write_json(res, 400, {{"error", "no checkpoint loaded; pass --checkpoint or JSON 'checkpoint'"}}, state.cors_origin);
         return;
       }
+      std::lock_guard<std::mutex> lk(state.mu);
       const std::string qfmt = body.value("quant", state.quant);
       const int gsz = body.value("group_size", state.group_size);
       state.ensure_loaded(ckpt, qfmt, gsz);
@@ -1103,8 +1257,10 @@ int run(const std::vector<std::string>& args) {
     if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
     try {
       const json body = json::parse(req.body);
-      const fs::path in_p = body.at("in").get<std::string>();
-      const fs::path out_p = body.at("out").get<std::string>();
+      const fs::path in_p = parse::path_from_utf8(body.at("in").get<std::string>());
+      const fs::path out_p = parse::path_from_utf8(body.at("out").get<std::string>());
+      if (!require_allowed_local_path(state, in_p, res)) return;
+      if (!require_allowed_local_path(state, out_p, res)) return;
       const std::string fmt = body.value("format", "int8");
       const int gsz = body.value("group_size", 32);
       const QuantizeSummary s = quantize_checkpoint(in_p, out_p, fmt, gsz);
@@ -1136,19 +1292,24 @@ int run(const std::vector<std::string>& args) {
     if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
     try {
       const json body = json::parse(req.body);
-      const fs::path ckpt = body.contains("checkpoint") ? parse::path_from_utf8(body["checkpoint"].get<std::string>())
-                                                        : state.checkpoint;
+      fs::path ckpt = state.checkpoint;
+      if (body.contains("checkpoint")) {
+        ckpt = parse::path_from_utf8(body["checkpoint"].get<std::string>());
+        if (!require_allowed_local_path(state, ckpt, res)) return;
+      }
       if (ckpt.empty()) {
         write_json(res, 400, {{"error", "pass 'checkpoint' or start serve with --checkpoint"}}, state.cors_origin);
         return;
       }
       const fs::path out_p = parse::path_from_utf8(body.value("output", "out.png"));
+      if (!require_allowed_local_path(state, out_p, res)) return;
+      const std::string prompt = body.value("prompt", std::string{});
       const int w = body.value("width", 64), h = body.value("height", 64), f = body.value("frames", 1);
       const int st = body.value("steps", 4);
       const std::uint64_t sd = body.value("seed", std::uint64_t{0});
       const float cfg = body.value("cfg", 1.0f);
       double ms = 0.0;
-      state.render_media(ckpt, w, h, f, st, sd, cfg, out_p, parse::ascii_lower(out_p.extension().string()), ms);
+      state.render_media(ckpt, prompt, w, h, f, st, sd, cfg, out_p, parse::ascii_lower(out_p.extension().string()), ms);
       write_json(res, 200,
                  {{"ok", true}, {"backend", "vulkan"}, {"output", out_p.string()}, {"width", w}, {"height", h},
                   {"frames", f}, {"steps", st}, {"seed", sd}, {"total_ms", ms}},
@@ -1165,43 +1326,42 @@ int run(const std::vector<std::string>& args) {
     handle_direct_render(req, res, true);
   });
 
-  g_active_server.store(&svr, std::memory_order_release);
+  g_stop_requested.store(false, std::memory_order_relaxed);
   std::signal(SIGINT, handle_signal);
   std::signal(SIGTERM, handle_signal);
   int bound_port = port;
   if (port == 0) {
     bound_port = svr.bind_to_any_port(host);
     if (bound_port <= 0) {
-      g_active_server.store(nullptr, std::memory_order_release);
-      {
-        std::lock_guard<std::mutex> lk(state.jobs_mu);
-        state.stopping = true;
-      }
-      state.jobs_cv.notify_all();
-      worker.join();
       throw std::runtime_error("serve: failed to bind " + host + ":0");
     }
   } else if (!svr.bind_to_port(host, port)) {
-    g_active_server.store(nullptr, std::memory_order_release);
-    {
-      std::lock_guard<std::mutex> lk(state.jobs_mu);
-      state.stopping = true;
-    }
-    state.jobs_cv.notify_all();
-    worker.join();
     throw std::runtime_error("serve: failed to bind " + host + ":" + std::to_string(port));
   }
+  std::atomic<bool> listen_done{false};
+  std::thread signal_watcher([&]() {
+    while (!listen_done.load(std::memory_order_relaxed)) {
+      if (g_stop_requested.load(std::memory_order_relaxed)) {
+        state.draining.store(true);
+        svr.stop();
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+  });
+  struct WatcherGuard {
+    std::atomic<bool>& done;
+    std::thread& th;
+    ~WatcherGuard() {
+      done.store(true, std::memory_order_relaxed);
+      if (th.joinable()) th.join();
+    }
+  } watcher_guard{listen_done, signal_watcher};
   std::printf("tela serve (vulkan) listening on http://%s:%d\n", host.c_str(), bound_port);
   std::fflush(stdout);
   const bool ok = svr.listen_after_bind();
-  g_active_server.store(nullptr, std::memory_order_release);
+  listen_done.store(true, std::memory_order_relaxed);
   state.draining.store(true);
-  {
-    std::lock_guard<std::mutex> lk(state.jobs_mu);
-    state.stopping = true;
-  }
-  state.jobs_cv.notify_all();
-  worker.join();
   return ok ? 0 : 1;
 }
 }
