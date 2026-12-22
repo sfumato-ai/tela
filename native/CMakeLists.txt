@@ -290,6 +290,8 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/kernels/vk/ops.cpp
     src/lora/vk.cpp
     src/nn/vk.cpp
+    src/models/common/tokenizer.cpp
+    src/models/common/tokenizer_load.cpp
     src/models/qwen3vl/vk.cpp
     src/models/diffusion_vk.cpp
     src/models/relayvsr/vk.cpp
@@ -330,6 +332,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
   set_target_properties(tela-cli PROPERTIES OUTPUT_NAME tela)
   target_include_directories(tela-cli PRIVATE "${PROJECT_SOURCE_DIR}/apps/tela")
   target_include_directories(tela-cli SYSTEM PRIVATE third_party "${PROJECT_SOURCE_DIR}/third_party/cpp-httplib")
+  target_compile_definitions(tela-cli PRIVATE TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
   target_link_libraries(tela-cli PRIVATE tela_vk_kernels tela_vk_core Threads::Threads)
   if(WIN32)
     target_link_libraries(tela-cli PRIVATE ws2_32 crypt32)
@@ -391,6 +394,14 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     endif()
     add_test(NAME vk_families COMMAND test_vk_families)
     set_tests_properties(vk_families PROPERTIES LABELS "vk;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
+
+    add_executable(test_vk_cli_parity tests/vk/vk_cli_parity.cpp)
+    target_include_directories(test_vk_cli_parity PRIVATE "${PROJECT_SOURCE_DIR}/apps/tela")
+    target_compile_definitions(test_vk_cli_parity PRIVATE TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
+    target_link_libraries(test_vk_cli_parity PRIVATE tela_vk_kernels tela_vk_core)
+    tela_apply_vk_warnings(test_vk_cli_parity)
+    add_test(NAME vk_cli_parity COMMAND test_vk_cli_parity $<TARGET_FILE:tela-cli>)
+    set_tests_properties(vk_cli_parity PROPERTIES LABELS "vk;cpu" TIMEOUT 60)
   endif()
   return()
 endif()

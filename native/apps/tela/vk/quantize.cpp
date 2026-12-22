@@ -1,6 +1,7 @@
 #include "commands.h"
 
 #include "core/dtype.h"
+#include "core/fetch.h"
 #include "core/math.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
@@ -21,7 +22,7 @@ namespace {
 
 constexpr std::string_view k_quantize_usage =
     "usage: tela quantize --in <checkpoint.safetensors> -o <out.safetensors>\n"
-    "                     [--format int8|int4|nvfp4] [--group-size <n>]\n";
+    "                     [--format int4|int8|nvfp4] [--group-size <n>] [--models <dir>] [--device <n>] [--offline]\n";
 
 constexpr float k_e2m1_max = 6.0f;
 constexpr float k_ue4m3_max = 448.0f;
@@ -232,40 +233,52 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
 
 namespace quantize {
 int run(const std::vector<std::string>& args) {
-  std::filesystem::path input, output;
-  std::string format = "int8";
-  int group_size = 32;
-
-  for (std::size_t i = 0; i < args.size(); ++i) {
-    const std::string_view arg = args[i];
+  for (const std::string& arg : args) {
     if (arg == "--help" || arg == "-h") {
       std::fwrite(k_quantize_usage.data(), 1, k_quantize_usage.size(), stdout);
       return 0;
     }
-    if (arg == "-o") {
-      if (i + 1 >= args.size()) throw std::runtime_error("quantize: -o requires a path");
-      output = args[++i];
-      continue;
-    }
-    const std::size_t eq = arg.find('=');
-    const std::string_view flag = eq == std::string_view::npos ? arg : arg.substr(0, eq);
-    auto need_val = [&]() -> std::string {
-      if (eq != std::string_view::npos) return std::string(arg.substr(eq + 1));
-      if (i + 1 >= args.size()) throw std::runtime_error("quantize: missing value for " + std::string(flag));
-      return args[++i];
-    };
-    if (flag == "--in" || flag == "--checkpoint") input = need_val();
-    else if (flag == "--output") output = need_val();
-    else if (flag == "--format") format = need_val();
-    else if (flag == "--group-size") {
-      const std::string val = need_val();
+  }
+
+  std::filesystem::path input, output, models_dir;
+  std::string format = "int4";
+  int group_size = 32;
+  int device = 0;
+
+  for (vk_flags::FlagCursor cur{args, "quantize", 0, true}; !cur.done();) {
+    auto [key, eq] = cur.next();
+    if (key == "in" || key == "checkpoint") {
+      input = parse::path_from_utf8(cur.need(key, eq));
+    } else if (key == "output") {
+      output = parse::path_from_utf8(cur.need(key, eq));
+    } else if (key == "format") {
+      format = cur.need(key, eq);
+    } else if (key == "group-size") {
+      const std::string val = cur.need(key, eq);
       group_size = parse::number<int>("--group-size", val, val);
+    } else if (key == "models") {
+      models_dir = parse::path_from_utf8(cur.need(key, eq));
+    } else if (key == "device") {
+      const std::string val = cur.need(key, eq);
+      if (!vk_flags::read_integer(val, device) || device < 0) {
+        throw std::runtime_error("quantize: --device must be a non-negative integer");
+      }
+    } else if (key == "offline") {
+      fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
+    } else if (vk_flags::is_cuda_only_quantize_flag(key)) {
+      vk_flags::reject_cuda_only_flag("quantize", key);
+    } else {
+      throw std::runtime_error("quantize: unknown flag '--" + key + "'");
     }
-    else throw std::runtime_error("quantize: unknown flag '" + std::string(arg) + "'");
   }
 
   if (input.empty()) throw std::runtime_error("quantize: --in <checkpoint.safetensors> is missing");
   if (output.empty()) throw std::runtime_error("quantize: -o <out.safetensors> is missing");
+  if (!models_dir.empty() && !std::filesystem::exists(input)) {
+    const auto roots = parse::model_search_roots(models_dir);
+    input = parse::resolve_model(input, "diffusion_models", roots, "checkpoint", true, false);
+  }
+  (void)device;
 
   const QuantizeSummary s = quantize_checkpoint(input, output, format, group_size);
   std::printf("quantized %s -> %s (format=%s, tensors=%d quantized / %d copied, %.2f MiB -> %.2f MiB)\n",

@@ -4,6 +4,7 @@
 #include "core/vk.h"
 #include "tela/engine.h"
 #include "vk/commands.h"
+#include "vk/flags.h"
 
 #include <nlohmann/json.hpp>
 
@@ -21,11 +22,12 @@ namespace {
 
 constexpr std::string_view k_usage =
     "usage: tela doctor [--json] [--device <n>] [--models <dir>]\n"
-    "       tela pull <recipe> [--models <dir>] [--quant <component>=<format>] [--gpu auto|off|sm_<n>] [--yes] [--offline]\n"
-    "       tela quantize --in <checkpoint.safetensors> -o <out.safetensors> [--format int8|int4|nvfp4] [--group-size <n>]\n"
-    "       tela refmod --ref <latent.safetensors> ... -o <name|path> [--name <label>] [--dtype f32|f16|bf16]\n"
-    "       tela render --checkpoint <model.safetensors> [--width <w>] [--height <h>] [--frames <n>] [--steps <n>] [--seed <n>] [--quant bf16|int8|int4|nvfp4] [--spark[=on|off]] [--spark-warmup <f>] [--spark-min-rows <n>] [--spark-topk <f>] [--spark-tau <f>] [--lora <file>[:<strength>[:fold|branch]]] [--audio generate|none|forced|forced:START-END|<path>[:START-END]] [-o <out.png|out.mp4|out.safetensors>]\n"
-    "       tela serve [--port <n>] [--listen <host:port>] [--device <n>] [--checkpoint <qwen3vl.safetensors>] [--api-key <key>]\n"
+    "       tela pull <recipe> [--models <dir>] [--quant <component>=<format> ...] [--gpu auto|off|sm_<n>] [--yes] [--offline]\n"
+    "       tela pull --list\n"
+    "       tela quantize --in <checkpoint.safetensors> -o <out.safetensors> [--format int4|int8|nvfp4] [--group-size <n>] [--models <dir>] [--device <n>] [--offline]\n"
+    "       tela refmod --ref <latent.safetensors>[:<size>|:match|:max] ... -o <name|path> [--name <label>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>] [--offline]\n"
+    "       tela render --checkpoint <model.safetensors> [--model <model.safetensors>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--steps <n>] [--seed <n|-1>] [--shift <vid/aud|f>] [--cfg <f>] [--quant <part>=<type> ...] [--spark [on|off]] [--spark-warmup <f>] [--spark-min-rows <n>] [--spark-topk <f>] [--spark-tau <f>] [--spark-reblock-reuse [on|off]] [--lora none|<file>[:<strength>[:fold|branch]]] [--audio forced|generate|none|<path>[:<start>-<end>]] [--vae|--video-vae|--image-vae <path>] [--audio-vae <path>] [--text-encoder <path>] [--models <dir>] [--device <n>] [--offline] [-o <out.png|out.mp4|out.safetensors>]\n"
+    "       tela serve [--models <dir>] [--checkpoint <file>] [--port 8765 | --listen 127.0.0.1:8765] [--device <n>] [--quant <part>=<type> ...] [--api-key <key> | --api-key-file <path>] [--offline]\n"
     "       tela --version\n"
     "       tela --help\n"
     "\n"
@@ -33,17 +35,6 @@ constexpr std::string_view k_usage =
 
 std::string fmt_gib(std::uint64_t bytes) {
   return std::format("{:.1f} GiB", double(bytes) / (1024.0 * 1024.0 * 1024.0));
-}
-
-bool read_non_neg_int(std::string_view text, int& out) {
-  if (text.empty()) return false;
-  int val = 0;
-  for (char c : text) {
-    if (c < '0' || c > '9') return false;
-    val = val * 10 + (c - '0');
-  }
-  out = val;
-  return true;
 }
 
 int run_doctor(const std::vector<std::string>& args) {
@@ -64,7 +55,7 @@ int run_doctor(const std::vector<std::string>& args) {
     if (flag == "--json" && eq == std::string_view::npos) {
       as_json = true;
     } else if (flag == "--device") {
-      if (!read_non_neg_int(need_val(), device)) {
+      if (!tela::cli::vk_flags::read_integer(need_val(), device) || device < 0) {
         throw std::runtime_error("doctor: --device must be a non-negative integer");
       }
     } else if (flag == "--models") {
@@ -205,8 +196,9 @@ int main(int argc, char** argv) {
       break;
     }
     if (cmd_i >= args.size()) {
-      std::fwrite(k_usage.data(), 1, k_usage.size(), stderr);
-      return 2;
+      std::fprintf(stderr, "tela: the command is `render`, `refmod`, `serve`, `doctor`, `quantize`, or `pull`\n%.*s",
+                   int(k_usage.size()), k_usage.data());
+      return 1;
     }
     const std::string& cmd = args[cmd_i];
     if (cmd == "--version" || cmd == "-V" || cmd == "version") {
@@ -226,7 +218,7 @@ int main(int argc, char** argv) {
     if (cmd == "render") return tela::cli::vk_cmd::render::run(rest);
     if (cmd == "serve") return tela::cli::vk_cmd::serve::run(rest);
     std::fprintf(stderr, "tela: unknown command '%s'\n%.*s", cmd.c_str(), int(k_usage.size()), k_usage.data());
-    return 2;
+    return 1;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "tela: %s\n", error.what());
     return 1;

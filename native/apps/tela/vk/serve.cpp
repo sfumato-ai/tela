@@ -1,6 +1,8 @@
 #include "commands.h"
 
 #include "core/dtype.h"
+#include "core/fetch.h"
+#include "core/os.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "core/vk.h"
@@ -12,6 +14,7 @@
 #include "models/relayvsr/vk.h"
 #include "models/seedvr2/vk.h"
 #include "nn/vk.h"
+#include "serve/auth.h"
 #include "tela/engine.h"
 
 #include <httplib.h>
@@ -41,10 +44,11 @@ namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 constexpr std::string_view k_serve_usage =
-    "usage: tela serve [--port <n>] [--listen <host:port>] [--device <n>]\n"
-    "                  [--checkpoint <qwen3vl.safetensors>] [--quant bf16|int8|int4|nvfp4] [--group-size <n>]\n"
-    "                  [--api-key <key> | --api-key-file <path>]\n"
-    "routes: GET /health, GET /devices, POST /v1/encode, POST /v1/quantize, POST /v1/render, POST /free\n";
+    "usage: tela serve [--models <dir>] [--checkpoint <file>] [--port 8765 | --listen 127.0.0.1:8765]\n"
+    "                  [--device <n>] [--quant <part>=<type> ...] [--group-size <n>]\n"
+    "                  [--api-key <key> | --api-key-file <path>] [--offline]\n"
+    "routes: GET /health, GET /devices, POST /v1/encode, POST /v1/quantize, POST /v1/render, POST /free\n"
+    "env:    TELA_LISTEN, TELA_API_KEY\n";
 
 std::atomic<httplib::Server*> g_active_server{nullptr};
 
@@ -54,22 +58,12 @@ void handle_signal(int) noexcept {
   }
 }
 
-std::string load_key_file(const fs::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) throw std::runtime_error("serve: cannot open --api-key-file " + path.string());
-  std::string key((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  while (!key.empty() && (key.back() == '\r' || key.back() == '\n' || key.back() == ' ')) key.pop_back();
-  return key;
-}
-
 bool check_auth(const httplib::Request& req, const std::string& expected) {
   if (expected.empty()) return true;
-  if (req.has_header("X-API-Key") && req.get_header_value("X-API-Key") == expected) return true;
-  if (req.has_header("Authorization")) {
-    const std::string auth = req.get_header_value("Authorization");
-    if (auth.starts_with("Bearer ") && auth.substr(7) == expected) return true;
-  }
-  return false;
+  const std::string x_key = req.has_header("X-API-Key") ? req.get_header_value("X-API-Key") : std::string{};
+  const std::string auth_hdr = req.has_header("Authorization") ? req.get_header_value("Authorization") : std::string{};
+  const std::string_view presented = auth::presented_key(x_key, auth_hdr);
+  return !presented.empty() && auth::keys_match(presented, expected);
 }
 
 void write_json(httplib::Response& res, int status, const json& body) {
@@ -113,52 +107,72 @@ struct ServerState {
 
 namespace serve {
 int run(const std::vector<std::string>& args) {
-  std::string host = "127.0.0.1";
-  int port = 8765;
-  int device = 0;
-  fs::path checkpoint;
-  std::string quant = "bf16";
-  int group_size = 32;
-  std::string api_key;
-
-  for (std::size_t i = 0; i < args.size(); ++i) {
-    const std::string_view arg = args[i];
+  for (const std::string& arg : args) {
     if (arg == "--help" || arg == "-h") {
       std::fwrite(k_serve_usage.data(), 1, k_serve_usage.size(), stdout);
       return 0;
     }
-    const std::size_t eq = arg.find('=');
-    const std::string_view flag = eq == std::string_view::npos ? arg : arg.substr(0, eq);
-    auto need_val = [&]() -> std::string {
-      if (eq != std::string_view::npos) return std::string(arg.substr(eq + 1));
-      if (i + 1 >= args.size()) throw std::runtime_error("serve: missing value for " + std::string(flag));
-      return args[++i];
-    };
-    if (flag == "--port") {
-      const std::string val = need_val();
-      port = parse::number<int>("--port", val, val);
-    } else if (flag == "--listen") {
-      const std::string val = need_val();
-      const std::size_t colon = val.rfind(':');
-      if (colon == std::string::npos || colon == 0 || colon + 1 >= val.size()) {
-        throw std::runtime_error("serve: --listen expects host:port, got '" + val + "'");
-      }
-      host = val.substr(0, colon);
-      port = parse::number<int>("--listen", val.substr(colon + 1), val.substr(colon + 1));
-    } else if (flag == "--device") {
-      const std::string val = need_val();
-      device = parse::number<int>("--device", val, val);
-    } else if (flag == "--checkpoint") checkpoint = need_val();
-    else if (flag == "--quant") quant = need_val();
-    else if (flag == "--group-size") {
-      const std::string val = need_val();
-      group_size = parse::number<int>("--group-size", val, val);
-    }
-    else if (flag == "--api-key") api_key = need_val();
-    else if (flag == "--api-key-file") api_key = load_key_file(need_val());
-    else throw std::runtime_error("serve: unknown flag '" + std::string(arg) + "'");
   }
-  if (port <= 0 || port > 65535) throw std::runtime_error("serve: port must be in 1..65535");
+
+  std::string host = "127.0.0.1";
+  int port = 8765;
+  if (const std::string ls = os::env_var("TELA_LISTEN"); !ls.empty()) {
+    std::tie(host, port) = vk_flags::parse_listen_addr(ls);
+  }
+  int device = 0;
+  fs::path checkpoint, models_dir;
+  std::string quant = "bf16";
+  int group_size = 32;
+  bool has_api_key = false;
+  bool has_api_key_file = false;
+  std::string raw_api_key;
+  std::string api_key_file;
+
+  for (vk_flags::FlagCursor cur{args, "serve", 0, false}; !cur.done();) {
+    auto [key, eq] = cur.next();
+    if (key == "port") {
+      const std::string val = cur.need(key, eq);
+      if (!vk_flags::read_integer(val, port) || port <= 0 || port > 65535) {
+        throw std::runtime_error("serve: --port must be in 1..65535");
+      }
+    } else if (key == "listen") {
+      std::tie(host, port) = vk_flags::parse_listen_addr(cur.need(key, eq));
+    } else if (key == "device") {
+      const std::string val = cur.need(key, eq);
+      if (!vk_flags::read_integer(val, device) || device < 0) {
+        throw std::runtime_error("serve: --device must be a non-negative integer");
+      }
+    } else if (key == "models") {
+      models_dir = parse::path_from_utf8(cur.need(key, eq));
+    } else if (key == "checkpoint") {
+      checkpoint = parse::path_from_utf8(cur.need(key, eq));
+    } else if (key == "quant") {
+      const std::string val = cur.need(key, eq);
+      const vk_flags::QuantChoice qc = vk_flags::parse_quant_spec(val);
+      if (qc.part == "dit" || qc.part == "text") quant = val;
+    } else if (key == "group-size") {
+      const std::string val = cur.need(key, eq);
+      group_size = parse::number<int>("--group-size", val, val);
+    } else if (key == "api-key") {
+      has_api_key = true;
+      raw_api_key = cur.need(key, eq);
+    } else if (key == "api-key-file") {
+      has_api_key_file = true;
+      api_key_file = cur.need(key, eq);
+    } else if (key == "offline") {
+      fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
+    } else if (vk_flags::is_cuda_only_serve_flag(key)) {
+      vk_flags::reject_cuda_only_flag("serve", key);
+    } else {
+      throw std::runtime_error("serve: unknown flag '--" + key + "'");
+    }
+  }
+  const std::string api_key =
+      auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));
+  if (!checkpoint.empty() && !models_dir.empty() && !fs::exists(checkpoint)) {
+    const auto roots = parse::model_search_roots(models_dir);
+    checkpoint = parse::resolve_model(checkpoint, "diffusion_models", roots, "checkpoint", true, false);
+  }
 
   ServerState state;
   state.device = device;
@@ -451,9 +465,20 @@ int run(const std::vector<std::string>& args) {
   g_active_server.store(&svr, std::memory_order_release);
   std::signal(SIGINT, handle_signal);
   std::signal(SIGTERM, handle_signal);
-  std::printf("tela serve (vulkan) listening on http://%s:%d\n", host.c_str(), port);
+  int bound_port = port;
+  if (port == 0) {
+    bound_port = svr.bind_to_any_port(host);
+    if (bound_port <= 0) {
+      g_active_server.store(nullptr, std::memory_order_release);
+      throw std::runtime_error("serve: failed to bind " + host + ":0");
+    }
+  } else if (!svr.bind_to_port(host, port)) {
+    g_active_server.store(nullptr, std::memory_order_release);
+    throw std::runtime_error("serve: failed to bind " + host + ":" + std::to_string(port));
+  }
+  std::printf("tela serve (vulkan) listening on http://%s:%d\n", host.c_str(), bound_port);
   std::fflush(stdout);
-  const bool ok = svr.listen(host, port);
+  const bool ok = svr.listen_after_bind();
   g_active_server.store(nullptr, std::memory_order_release);
   return ok ? 0 : 1;
 }

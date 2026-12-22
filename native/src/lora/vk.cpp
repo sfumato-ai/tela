@@ -97,7 +97,10 @@ FileSpec parse_spec(std::string_view raw) {
     const std::string mode = parse::ascii_lower(tail[2]);
     if (mode == "fold") spec.apply = ApplyMode::fold;
     else if (mode == "branch") spec.apply = ApplyMode::branch;
-    else throw std::invalid_argument("lora: mode must be 'fold' or 'branch', got '" + std::string(tail[2]) + "'");
+    else if (mode == "ref") {
+      throw std::runtime_error("lora: :ref mode is not yet supported on the Vulkan backend (build with -DTELA_BACKEND=cuda)");
+    }
+    else throw std::invalid_argument("lora: mode must be 'fold', 'branch', or 'ref', got '" + std::string(tail[2]) + "'");
   }
   return spec;
 }

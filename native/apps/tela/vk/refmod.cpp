@@ -1,6 +1,7 @@
 #include "commands.h"
 
 #include "core/dtype.h"
+#include "core/fetch.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 
@@ -23,9 +24,9 @@ namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 constexpr std::string_view k_refmod_usage =
-    "usage: tela refmod --ref <latent.safetensors> ... -o <name|path>\n"
+    "usage: tela refmod --ref <latent.safetensors>[:<size>|:match|:max] ... -o <name|path>\n"
     "                   [--name <label>] [--concept <type>] [--description <text>]\n"
-    "                   [--retention <0..1>] [--dtype f32|f16|bf16] [--models <dir>]\n"
+    "                   [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>] [--offline]\n"
     "note:  On the Vulkan backend, refmod bundles pre-encoded .safetensors latents.\n"
     "       Raw RGB image/video/audio encoding requires the CUDA H3 VAE.\n";
 
@@ -44,50 +45,56 @@ fs::path resolve_output_path(const std::string& raw, const fs::path& models_dir)
 
 namespace refmod {
 int run(const std::vector<std::string>& args) {
+  for (const std::string& arg : args) {
+    if (arg == "--help" || arg == "-h") {
+      std::fwrite(k_refmod_usage.data(), 1, k_refmod_usage.size(), stdout);
+      return 0;
+    }
+  }
+
   std::vector<fs::path> refs;
   std::string output, name, concept_type = "generic", description;
   float retention = 1.0f;
   Dtype dtype = Dtype::f32;
   fs::path models_dir;
+  int device = 0;
 
-  for (std::size_t i = 0; i < args.size(); ++i) {
-    const std::string_view arg = args[i];
-    if (arg == "--help" || arg == "-h") {
-      std::fwrite(k_refmod_usage.data(), 1, k_refmod_usage.size(), stdout);
-      return 0;
-    }
-    if (arg == "-o") {
-      if (i + 1 >= args.size()) throw std::runtime_error("refmod: -o requires a path");
-      output = args[++i];
-      continue;
-    }
-    const std::size_t eq = arg.find('=');
-    const std::string_view flag = eq == std::string_view::npos ? arg : arg.substr(0, eq);
-    auto need_val = [&]() -> std::string {
-      if (eq != std::string_view::npos) return std::string(arg.substr(eq + 1));
-      if (i + 1 >= args.size()) throw std::runtime_error("refmod: missing value for " + std::string(flag));
-      return args[++i];
-    };
-    if (flag == "--ref") refs.emplace_back(need_val());
-    else if (flag == "--output") output = need_val();
-    else if (flag == "--name") name = need_val();
-    else if (flag == "--concept" || flag == "--concept-type") concept_type = need_val();
-    else if (flag == "--description") description = need_val();
-    else if (flag == "--models") models_dir = need_val();
-    else if (flag == "--retention") {
-      const std::string val = need_val();
-      retention = parse::number<float>("--retention", val, val);
-      if (!(retention >= 0.0f && retention <= 1.0f)) throw std::runtime_error("refmod: --retention must be in [0, 1]");
-    } else if (flag == "--dtype") {
-      const std::string low = parse::ascii_lower(need_val());
+  for (vk_flags::FlagCursor cur{args, "refmod", 0, true}; !cur.done();) {
+    auto [key, eq] = cur.next();
+    if (key == "ref") {
+      refs.emplace_back(parse::path_from_utf8(vk_flags::strip_refmod_ref_modifiers(cur.need(key, eq))));
+    } else if (key == "output") {
+      output = cur.need(key, eq);
+    } else if (key == "name") {
+      name = cur.need(key, eq);
+    } else if (key == "concept" || key == "concept-type") {
+      concept_type = cur.need(key, eq);
+    } else if (key == "description") {
+      description = cur.need(key, eq);
+    } else if (key == "models") {
+      models_dir = parse::path_from_utf8(cur.need(key, eq));
+    } else if (key == "device") {
+      const std::string val = cur.need(key, eq);
+      if (!vk_flags::read_integer(val, device) || device < 0) {
+        throw std::runtime_error("refmod: --device must be a non-negative integer");
+      }
+    } else if (key == "offline") {
+      fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
+    } else if (key == "retention") {
+      retention = vk_flags::parse_retention_spec(cur.need(key, eq));
+    } else if (key == "dtype") {
+      const std::string low = parse::ascii_lower(cur.need(key, eq));
       if (low == "f32" || low == "fp32") dtype = Dtype::f32;
       else if (low == "f16" || low == "fp16") dtype = Dtype::f16;
       else if (low == "bf16") dtype = Dtype::bf16;
       else throw std::runtime_error("refmod: --dtype must be f32, f16, or bf16");
+    } else if (vk_flags::is_cuda_only_refmod_flag(key)) {
+      vk_flags::reject_cuda_only_flag("refmod", key);
     } else {
-      throw std::runtime_error("refmod: unknown flag '" + std::string(arg) + "'");
+      throw std::runtime_error("refmod: unknown flag '--" + key + "'");
     }
   }
+  (void)device;
 
   if (refs.empty()) throw std::runtime_error("refmod: at least one --ref <latent.safetensors> is required");
   if (output.empty()) throw std::runtime_error("refmod: -o <name|path> is missing");

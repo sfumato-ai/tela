@@ -94,6 +94,7 @@ fs::path find_recipes_path() {
   const fs::path candidates[] = {
       exe_dir / "presets" / "recipes.json",
       exe_dir / ".." / "presets" / "recipes.json",
+      exe_dir / ".." / "native" / "presets" / "recipes.json",
       exe_dir / ".." / ".." / "presets" / "recipes.json",
       fs::current_path(ec) / "native" / "presets" / "recipes.json",
       fs::current_path(ec) / "presets" / "recipes.json",
@@ -190,10 +191,10 @@ std::string human_bytes(std::uint64_t b) {
 }
 
 std::string arch_from_sm(int cc) {
-  if (cc >= 100) return "blackwell";
-  if (cc >= 89) return "ada";
-  if (cc >= 80) return "ampere";
-  if (cc >= 75) return "turing";
+  if (cc == 120 || cc == 121) return "blackwell";
+  if (cc == 89) return "ada";
+  if (cc == 86) return "ampere";
+  if (cc == 75) return "turing";
   return {};
 }
 
@@ -207,6 +208,13 @@ std::string variant_url(std::string_view endpoint, const Variant& v) {
 
 namespace pull {
 int run(const std::vector<std::string>& args) {
+  for (const std::string& arg : args) {
+    if (arg == "--help" || arg == "-h") {
+      std::fwrite(k_pull_usage.data(), 1, k_pull_usage.size(), stdout);
+      return 0;
+    }
+  }
+
   bool list_only = false;
   bool yes = false;
   bool offline = fetch::is_offline();
@@ -215,39 +223,47 @@ int run(const std::vector<std::string>& args) {
   fs::path models_dir;
   std::vector<std::pair<std::string, std::string>> quant_overrides;
 
-  for (std::size_t i = 0; i < args.size(); ++i) {
-    const std::string_view arg = args[i];
-    if (arg == "--help" || arg == "-h") {
-      std::fwrite(k_pull_usage.data(), 1, k_pull_usage.size(), stdout);
-      return 0;
+  for (vk_flags::FlagCursor cur{args, "pull", 0, false}; !cur.done();) {
+    if (cur.peek()) {
+      const std::string next = cur.args[cur.i++];
+      if (!recipe_name.empty()) {
+        throw std::runtime_error("pull: expected one recipe, got '" + recipe_name + "' and '" + next + "'");
+      }
+      recipe_name = next;
+      continue;
     }
-    const std::size_t eq = arg.find('=');
-    const std::string_view flag = eq == std::string_view::npos ? arg : arg.substr(0, eq);
-    auto need_val = [&]() -> std::string {
-      if (eq != std::string_view::npos) return std::string(arg.substr(eq + 1));
-      if (i + 1 >= args.size()) throw std::runtime_error("pull: missing value for " + std::string(flag));
-      return args[++i];
-    };
-    if (flag == "--list") list_only = true;
-    else if (flag == "--yes" || flag == "-y") yes = true;
-    else if (flag == "--offline") offline = eq == std::string_view::npos ? true : parse::toggle("offline", need_val());
-    else if (flag == "--models") models_dir = need_val();
-    else if (flag == "--gpu") gpu_mode = need_val();
-    else if (flag == "--quant") {
-      const std::string kv = need_val();
+    auto [key, eq] = cur.next();
+    if (key == "list") {
+      cur.require_no_value(key, eq);
+      list_only = true;
+    } else if (key == "yes") {
+      cur.require_no_value(key, eq);
+      yes = true;
+    } else if (key == "offline") {
+      cur.require_no_value(key, eq);
+      offline = true;
+    } else if (key == "models") {
+      const std::string value = cur.need(key, eq);
+      if (parse::trim(value).empty()) {
+        throw std::runtime_error("pull: --models needs a directory, got an empty value");
+      }
+      models_dir = parse::path_from_utf8(value);
+    } else if (key == "gpu") {
+      gpu_mode = parse::ascii_lower(parse::trim(cur.need(key, eq)));
+    } else if (key == "quant") {
+      const std::string kv = cur.need(key, eq);
       const std::size_t pos = kv.find('=');
       if (pos == std::string::npos || pos == 0 || pos + 1 >= kv.size()) {
         throw std::runtime_error("pull: --quant expects <component>=<format>, got '" + kv + "'");
       }
       quant_overrides.push_back({kv.substr(0, pos), kv.substr(pos + 1)});
-    } else if (arg.starts_with("-")) {
-      throw std::runtime_error("pull: unknown flag '" + std::string(arg) + "'");
-    } else if (recipe_name.empty()) {
-      recipe_name = std::string(arg);
     } else {
-      throw std::runtime_error("pull: unexpected extra argument '" + std::string(arg) + "'");
+      throw std::runtime_error("pull: unknown flag '--" + key + "'");
     }
   }
+
+  if (list_only && !recipe_name.empty()) throw std::runtime_error("pull: --list takes no recipe");
+  if (!list_only && recipe_name.empty()) throw std::runtime_error("pull: missing <recipe> name (use --list to inspect)");
 
   const auto recipes = load_recipes(find_recipes_path());
   if (list_only) {
@@ -256,7 +272,6 @@ int run(const std::vector<std::string>& args) {
     }
     return 0;
   }
-  if (recipe_name.empty()) throw std::runtime_error("pull: missing <recipe> name (use --list to inspect)");
 
   const Recipe* recipe = nullptr;
   for (const Recipe& r : recipes) {
@@ -266,6 +281,14 @@ int run(const std::vector<std::string>& args) {
     }
   }
   if (!recipe) throw std::runtime_error("pull: unknown recipe '" + recipe_name + "' (use --list)");
+  for (const auto& [comp_name, fmt] : quant_overrides) {
+    bool known = false;
+    for (const Component& c : recipe->components) known = known || (c.name == comp_name);
+    if (!known) {
+      throw std::runtime_error("pull: recipe " + recipe->name + " has no component '" + comp_name +
+                               "' (--quant " + comp_name + "=" + fmt + ")");
+    }
+  }
 
   std::string arch;
   if (gpu_mode == "auto") {
@@ -275,9 +298,12 @@ int run(const std::vector<std::string>& args) {
     } else {
       std::printf("pull: no GPU device detected; keeping recipe defaults\n");
     }
-  } else if (gpu_mode.starts_with("sm_")) {
+  } else if (gpu_mode.starts_with("sm_") && gpu_mode.size() > 3) {
     const std::string_view digits = std::string_view(gpu_mode).substr(3);
-    const int cc = parse::number<int>("--gpu", gpu_mode, digits);
+    int cc = 0;
+    if (!vk_flags::read_integer(digits, cc) || cc <= 0) {
+      throw std::runtime_error("pull: --gpu must be auto, off, or sm_<n>");
+    }
     arch = arch_from_sm(cc);
   } else if (gpu_mode != "off") {
     throw std::runtime_error("pull: --gpu must be auto, off, or sm_<n>");

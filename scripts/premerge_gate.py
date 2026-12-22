@@ -105,6 +105,7 @@ def step_lint() -> None:
     _run([py, "scripts/style_scan.py", ".", "--include-tests", "--strict"])
     _run([py, "scripts/perf_lint.py", "--strict"])
     self_tests = [
+        "scripts/test_cli_flag_parity.py",
         "scripts/test_perf_lint.py",
         "scripts/test_check_nsys_budget.py",
         "scripts/test_style_scan.py",

@@ -3,6 +3,7 @@
 #include "core/parse.h"
 #include "models/diffusion_vk.h"
 #include "nn/vk.h"
+#include "vk/flags.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -23,13 +24,7 @@ struct QuantizeSummary {
 };
 
 inline vk_nn::WeightFormat parse_weight_format(std::string_view raw) {
-  const std::string low = parse::ascii_lower(raw);
-  if (low == "bf16") return vk_nn::WeightFormat::bf16;
-  if (low == "int8" || low == "w8a8") return vk_nn::WeightFormat::int8;
-  if (low == "int4" || low == "w4a8") return vk_nn::WeightFormat::int4;
-  if (low == "nvfp4") return vk_nn::WeightFormat::nvfp4;
-  throw std::invalid_argument("unsupported --quant '" + std::string(raw) +
-                              "' (expected bf16, int8, int4, or nvfp4)");
+  return vk_flags::parse_quant_spec(raw).format;
 }
 
 QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const std::filesystem::path& output,
