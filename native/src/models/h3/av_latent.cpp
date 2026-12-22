@@ -2,11 +2,15 @@
 
 #include "core/parse.h"
 #include "core/safetensors.h"
+#ifdef TELA_BACKEND_VULKAN
+#include "models/h3/vae_vk.h"
+#else
 #include "engine/options.h"
 #include "models/h3/pack.h"
 #include "models/h3/stages.h"
 #include "models/h3/video_vae.h"
 #include "models/h3/video_vae_config.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +20,36 @@
 #include <numbers>
 #include <string>
 #include <utility>
+
+#ifdef TELA_BACKEND_VULKAN
+namespace tela::engine {
+using parse::ValidationError;
+inline int latent_frames(int frames) {
+  if (frames <= 0) return 0;
+  if (frames == 1) return 1;
+  return frames <= 5 ? 2 : (frames - 5) / 17 * 5 + 2;
+}
+inline int snap_guide_frames(int raw_frames) {
+  if (raw_frames <= 0) throw ValidationError("extend: frame count must be positive", "extend");
+  if (raw_frames < 5) return 1;
+  return ((raw_frames - 5) / 17) * 17 + 5;
+}
+inline int audio_ticks_for_frames(int frames) {
+  if (frames <= 1) return 0;
+  const double ticks = std::nearbyint(double(frames) / 24.0 * 40.0);
+  if (!std::isfinite(ticks) || ticks < 0.0 || ticks > double(std::numeric_limits<int>::max()))
+    throw ValidationError("inputs: audio tick count exceeds maximum supported value", "audio");
+  return int(ticks);
+}
+}
+namespace tela::vae {
+inline constexpr int k_clip_length = 17;
+inline constexpr int k_vae_ratio = 16;
+struct Decoder {
+  static int output_frames(int latent_t) { return h3_vae_vk::VideoDecoder::output_frames(latent_t); }
+};
+}
+#endif
 
 namespace tela::models::h3::av_latent {
 namespace {

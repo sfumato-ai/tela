@@ -324,6 +324,91 @@ void test_cli_binary(const fs::path& bin) {
       require_contains("dry-run reports codec", out, "libx264");
     }
     {
+      const auto [code, out] = run_tela(bin, {"decode", "--help"});
+      require(code == 0, "decode --help succeeded");
+      require_contains("decode help lists overlap", out, "--overlap");
+    }
+    {
+      const fs::path lat1 = scratch / "seg1.safetensors";
+      const fs::path lat2 = scratch / "seg2.safetensors";
+      const fs::path still_lat = scratch / "still.safetensors";
+      const fs::path stitched = scratch / "stitched.safetensors";
+      const int c_dim = 24, t_seg = 7, lh = 2, lw = 2;
+      const std::size_t hw = std::size_t(lh) * lw;
+      std::vector<float> v1(std::size_t(c_dim) * t_seg * hw, 0.0f);
+      std::vector<float> v2(std::size_t(c_dim) * t_seg * hw, 0.0f);
+      for (int c = 0; c < c_dim; ++c) {
+        for (int ti = 0; ti < t_seg; ++ti) {
+          for (std::size_t p = 0; p < hw; ++p) {
+            v1[(std::size_t(c) * t_seg + ti) * hw + p] = 0.25f * float(ti) + 0.01f * float(c + int(p));
+            v2[(std::size_t(c) * t_seg + ti) * hw + p] = 3.0f + 0.25f * float(ti) + 0.01f * float(c + int(p));
+          }
+        }
+      }
+      for (int c = 0; c < c_dim; ++c) {
+        std::copy_n(v1.data() + (std::size_t(c) * t_seg + (t_seg - 2)) * hw, 2 * hw,
+                    v2.data() + std::size_t(c) * t_seg * hw);
+      }
+      std::vector<float> vs(std::size_t(c_dim) * 1 * hw, 0.5f);
+      auto save_lat = [](const fs::path& p, const std::vector<float>& v, int t) {
+        const std::vector<std::pair<std::string, tela::TensorView>> ts = {
+            {"video", {tela::Dtype::f32, {24, t, 2, 2}, reinterpret_cast<const std::byte*>(v.data()),
+                       v.size() * sizeof(float), 0}},
+        };
+        const std::vector<std::pair<std::string, std::string>> meta = {
+            {"format", "tela_av_latent_v1"},
+            {"family", "h3"},
+        };
+        tela::write_safetensors(p, ts, meta);
+      };
+      save_lat(lat1, v1, t_seg);
+      save_lat(lat2, v2, t_seg);
+      save_lat(still_lat, vs, 1);
+
+      {
+        const auto [code, out] = run_tela(bin, {"decode", lat1.string(), lat2.string(), "-o", stitched.string()});
+        require(code == 0, "decode auto-overlap stitch failed: " + out);
+        require_contains("decode reports 39f", out, "39f");
+        require_contains("decode reports overlaps=[5]", out, "overlaps=[5]");
+        tela::Safetensors st_out(stitched);
+        require(st_out.at("video").shape == std::vector<std::int64_t>({24, 12, 2, 2}),
+                "stitched latent shape is [24,12,2,2]");
+      }
+      {
+        const auto [code, out] =
+            run_tela(bin, {"decode", lat1.string(), lat2.string() + ":overlap=5", "-o", stitched.string()});
+        require(code == 0, "decode explicit :overlap=5 failed: " + out);
+      }
+      {
+        const auto [code, out] =
+            run_tela(bin, {"decode", lat1.string() + ":overlap=5", lat2.string(), "-o", stitched.string()});
+        require(code == 1, "decode :overlap= on first segment must fail");
+      }
+      {
+        const auto [code, out] = run_tela(bin, {"decode", still_lat.string(), "-o", (scratch / "bad.mp4").string()});
+        require(code == 1, "decode still latent to .mp4 must fail");
+      }
+      {
+        const auto [code, out] = run_tela(bin, {"decode", lat1.string(), "-o", (scratch / "bad.png").string()});
+        require(code == 1, "decode video latent to .png must fail");
+      }
+      {
+        const auto [code, out] = run_tela(
+            bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--dry-run", "--explain",
+                  "--extend", lat1.string() + ":5", "--frames", "22", "--audio", "none"});
+        require(code == 0, "render --dry-run --extend latent with inherited size failed: " + out);
+        require_contains("dry-run inherited 32x32 from latent extend", out, "32x32");
+        require_contains("dry-run reports extend=1", out, "extend=1");
+      }
+      {
+        const auto [code, out] = run_tela(
+            bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--dry-run", "--explain",
+                  "--extend", lat1.string() + ":5", "--size", "64x64", "--frames", "22", "--audio", "none"});
+        require(code == 1, "render --extend latent with mismatched --size must fail");
+        require_contains("mismatched size error mentions cannot rescale", out, "cannot rescale");
+      }
+    }
+    {
       // Live HTTP parity test for tela serve (/livez, /readyz, /metrics, /health, /v1/models, /v1/refmods, /v1/videos, /render, /free).
       const fs::path serve_models = scratch / "serve_models";
       fs::create_directories(serve_models / "diffusion_models");

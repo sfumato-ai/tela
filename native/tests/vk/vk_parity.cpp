@@ -6,6 +6,7 @@
 #include "models/common/guidance_vk.h"
 #include "models/common/sampler_vk.h"
 #include "models/h3/audio_vae_vk.h"
+#include "models/h3/av_latent.h"
 #include "models/h3/refmod_vk.h"
 #include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
@@ -401,6 +402,71 @@ void test_audio_vae_encoder_gpu(vk::Context& ctx, vk_ops::Kernels& ops, const fs
   std::printf("  [ok] H3 Audio VAE Encoder on Vulkan GPU\n");
 }
 
+void test_av_latent_slice_and_stitch(const fs::path& scratch) {
+  namespace av = models::h3::av_latent;
+  auto make_seg = [](int t, int h, int w, int audio_t, float seed_val) {
+    av::Data d;
+    d.info.t = t;
+    d.info.h = h;
+    d.info.w = w;
+    d.info.frames = (t == 1) ? 1 : ((t - 2) / 5) * 17 + 5;
+    d.info.audio_t = audio_t;
+    d.video.resize(std::size_t(24) * t * h * w);
+    for (int c = 0; c < 24; ++c) {
+      for (int ti = 0; ti < t; ++ti) {
+        for (int p = 0; p < h * w; ++p) {
+          d.video[(std::size_t(c) * t + ti) * (h * w) + p] = seed_val + 0.01f * float(ti) + 0.001f * float(c + p);
+        }
+      }
+    }
+    if (audio_t > 0) {
+      d.audio.resize(std::size_t(64) * audio_t);
+      for (int r = 0; r < 64; ++r) {
+        for (int ai = 0; ai < audio_t; ++ai) {
+          d.audio[std::size_t(r) * audio_t + ai] = seed_val * 0.5f + 0.005f * float(ai) + 0.001f * float(r);
+        }
+      }
+    }
+    return d;
+  };
+
+  const av::Data seg1 = make_seg(12, 2, 2, 65, 1.0f);
+  const fs::path p1 = scratch / "av_seg1.safetensors";
+  av::write(p1, seg1, "h3");
+  const av::Data rd1 = av::read(p1);
+  require(rd1.info.t == 12 && rd1.info.frames == 39 && rd1.info.audio_t == 65, "av_latent roundtrip info");
+
+  const av::Data tail = av::slice(rd1, 22, true, true);
+  require(tail.info.t == 7 && tail.info.frames == 22 && tail.info.audio_t == 37, "av_latent tail slice 22f");
+
+  av::Data seg2 = make_seg(12, 2, 2, 65, 2.0f);
+  const std::size_t hw = 4;
+  for (int c = 0; c < 24; ++c) {
+    std::copy_n(tail.video.data() + std::size_t(c) * 7 * hw, 7 * hw, seg2.video.data() + std::size_t(c) * 12 * hw);
+  }
+  for (int r = 0; r < 64; ++r) {
+    std::copy_n(tail.audio.data() + std::size_t(r) * 37, 37, seg2.audio.data() + std::size_t(r) * 65);
+  }
+
+  const std::array<av::Data, 2> segs = {rd1, seg2};
+  const av::StitchResult st = av::stitch(segs);
+  require(st.overlap_frames.size() == 1 && st.overlap_frames[0] == 22, "av_latent auto-detected 22f overlap");
+  require(st.data.info.t == 17 && st.data.info.frames == 56 && st.data.info.audio_t == 93,
+          "av_latent stitched 39f+39f-22f=56f");
+
+  av::Data incomplete = rd1;
+  incomplete.info.has_audio_state = true;
+  incomplete.audio_state = rd1.audio;
+  bool threw = false;
+  try {
+    (void)av::slice(incomplete, 22, true, true);
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  require(threw, "av_latent rejects slicing incomplete audio_state latent");
+  std::printf("  [ok] H3 av_latent write/read/slice/stitch (auto-overlap + audio)\n");
+}
+
 void test_ideogram4_snapback() {
   std::vector<std::uint8_t> ref(16 * 16 * 3, 100);
   std::vector<std::uint8_t> gen = ref;
@@ -424,6 +490,7 @@ int main() {
     test_all_10_samplers();
     test_guidance_and_slg();
     test_refmod_v4_v5_roundtrip(scratch);
+    test_av_latent_slice_and_stitch(scratch);
     test_ideogram4_snapback();
 
     const auto devs = vk::enumerate_devices();

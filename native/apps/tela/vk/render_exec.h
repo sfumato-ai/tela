@@ -58,13 +58,79 @@ struct UpscalerSpec {
   bool empty() const noexcept { return checkpoint.empty(); }
 };
 
+enum class ExtendAnchor : std::uint8_t { auto_, head, tail };
+
 struct ExtendSpec {
   fs::path path;
   int max_frames = 0;
   int frame_index = 0;
   bool include_audio = true;
   bool soft = false;
+  ExtendAnchor anchor = ExtendAnchor::auto_;
 };
+
+inline bool extend_uses_tail(const ExtendSpec& sp, bool is_latent) noexcept {
+  if (sp.anchor == ExtendAnchor::tail) return true;
+  if (sp.anchor == ExtendAnchor::head) return false;
+  return is_latent ? (sp.frame_index >= 0) : false;
+}
+
+inline int h3_round_up_frames(int frames) {
+  if (frames <= 1) return 1;
+  const int rem = (5 - (frames % 17) + 17) % 17;
+  return frames + rem;
+}
+
+inline int h3_latent_frames(int pixel_frames) {
+  if (pixel_frames <= 0) return 0;
+  if (pixel_frames == 1) return 1;
+  return pixel_frames <= 5 ? 2 : (pixel_frames - 5) / 17 * 5 + 2;
+}
+
+inline int h3_snap_guide_frames(int raw_frames) {
+  if (raw_frames <= 0) throw std::runtime_error("extend: frame count must be positive");
+  if (raw_frames < 5) return 1;
+  return ((raw_frames - 5) / 17) * 17 + 5;
+}
+
+inline int h3_resolve_guide_frame_index(int frame_index, int total_frames, int guide_frames) {
+  if (total_frames <= 0 || guide_frames <= 0) {
+    throw std::runtime_error("extend: total_frames and guide_frames must be positive");
+  }
+  const int resolved = frame_index >= 0 ? frame_index : (total_frames + frame_index);
+  if (resolved < 0 || resolved + guide_frames > total_frames) {
+    throw std::runtime_error("extend: frame_index " + std::to_string(frame_index) + " (resolved " +
+                             std::to_string(resolved) + ") with " + std::to_string(guide_frames) +
+                             " frames exceeds target " + std::to_string(total_frames));
+  }
+  return resolved;
+}
+
+inline void h3_validate_mask_bridge_span(int resolved_frame_index, int guide_frames, int total_frames, bool has_audio) {
+  if (guide_frames < 5 || (guide_frames - 5) % 17 != 0) {
+    throw std::runtime_error("extend: locked span requires frame length 5 + 17k (5, 22, 39, ...), got " +
+                             std::to_string(guide_frames) +
+                             "; pass :soft for 1 or 5+17k lengths and arbitrary :at=<idx> offsets");
+  }
+  if (resolved_frame_index < 0 || resolved_frame_index + guide_frames > total_frames) {
+    throw std::runtime_error("extend: locked span out of target range");
+  }
+  if (resolved_frame_index % 17 != 0) {
+    throw std::runtime_error("extend: locked start offset " + std::to_string(resolved_frame_index) +
+                             " must be divisible by 17 (5-latent video boundary); pass :soft for arbitrary offsets");
+  }
+  if (has_audio) {
+    if (resolved_frame_index % 51 != 0) {
+      throw std::runtime_error("extend: locked audio+video span requires start offset divisible by 51 (shared AV "
+                               "boundary), got " +
+                               std::to_string(resolved_frame_index) + "; pass :no-audio or :soft");
+    }
+    if (guide_frames < 39 || (guide_frames - 39) % 51 != 0) {
+      throw std::runtime_error("extend: locked audio+video span requires length 39 + 51k (39, 90, 141, ...), got " +
+                               std::to_string(guide_frames) + "; pass :<N> (e.g. :39), :no-audio, or :soft");
+    }
+  }
+}
 
 struct RefItemSpec {
   fs::path path;
@@ -149,13 +215,38 @@ inline ExtendSpec parse_extend_spec(std::string_view raw) {
   if (tokens.empty() || tokens[0].empty()) throw std::runtime_error("render: --extend missing path");
   ExtendSpec sp;
   sp.path = parse::path_from_utf8(tokens[0]);
+  bool seen_audio = false, seen_soft = false, seen_anchor = false, seen_at = false, seen_frames = false;
   for (std::size_t i = 1; i < tokens.size(); ++i) {
-    const std::string low = parse::ascii_lower(tokens[i]);
-    if (low == "no-audio" || low == "no_audio") sp.include_audio = false;
-    else if (low == "audio") sp.include_audio = true;
-    else if (low == "soft") sp.soft = true;
-    else if (low.starts_with("at=")) sp.frame_index = parse::number<int>("--extend", raw, low.substr(3));
-    else sp.max_frames = parse::number<int>("--extend", raw, tokens[i]);
+    const std::string_view tok = tokens[i];
+    if (tok.empty()) throw std::runtime_error("render: --extend has empty modifier in '" + std::string(raw) + "'");
+    const std::string low = parse::ascii_lower(tok);
+    if (low == "no-audio" || low == "no_audio") {
+      if (seen_audio) throw std::runtime_error("render: --extend duplicate :no-audio modifier");
+      seen_audio = true;
+      sp.include_audio = false;
+    } else if (low == "soft") {
+      if (seen_soft) throw std::runtime_error("render: --extend duplicate :soft modifier");
+      seen_soft = true;
+      sp.soft = true;
+    } else if (low == "head") {
+      if (seen_anchor) throw std::runtime_error("render: --extend duplicate :head/:tail modifier");
+      seen_anchor = true;
+      sp.anchor = ExtendAnchor::head;
+    } else if (low == "tail") {
+      if (seen_anchor) throw std::runtime_error("render: --extend duplicate :head/:tail modifier");
+      seen_anchor = true;
+      sp.anchor = ExtendAnchor::tail;
+    } else if (low.starts_with("at=")) {
+      if (seen_at) throw std::runtime_error("render: --extend duplicate :at=<idx> modifier");
+      seen_at = true;
+      sp.frame_index = parse::number<int>("--extend", raw, low.substr(3));
+    } else {
+      if (seen_frames) throw std::runtime_error("render: --extend duplicate frames modifier");
+      const int f = parse::number<int>("--extend", raw, tok);
+      if (f <= 0) throw std::runtime_error("render: --extend frames must be positive");
+      sp.max_frames = f;
+      seen_frames = true;
+    }
   }
   return sp;
 }
@@ -490,6 +581,12 @@ inline void run_h3_sampling_loop(vk::Context& ctx, vk_ops::Kernels& ops, const h
       const int nh = vk_model::sampler_history_count(scfg.sampler);
       if (nh >= 2) d_hist[1] = std::move(d_hist[0]);
       if (nh >= 1) d_hist[0] = std::move(d0);
+    }
+  }
+
+  if (has_mask && scfg.stop_after_step == 0) {
+    for (std::size_t i = 0; i < tot_floats; ++i) {
+      if (mask_all[i] == 0.0f) x[i] = clean_all[i];
     }
   }
 

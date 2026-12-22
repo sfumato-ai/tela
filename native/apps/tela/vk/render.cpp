@@ -20,6 +20,7 @@
 #include "models/common/tokenizer.h"
 #include "models/diffusion_vk.h"
 #include "models/h3/audio_vae_vk.h"
+#include "models/h3/av_latent.h"
 #include "models/h3/refmod_vk.h"
 #include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
@@ -388,6 +389,7 @@ int run(const std::vector<std::string>& args) {
   int width = 64, height = 64;
   bool has_width = false, has_height = false;
   double megapixels = 0.0, guide_megapixels = 0.0, sheet_megapixels = 0.0;
+  bool has_megapixels = false;
   int frames = 1;
   bool has_frames = false;
   std::optional<double> seconds;
@@ -481,8 +483,10 @@ int run(const std::vector<std::string>& args) {
     } else if (key == "height") {
       if (!vk_flags::read_integer(v, height) || height <= 0) throw std::runtime_error("render: --height must be positive");
       has_height = true;
-    } else if (key == "megapixels") megapixels = parse::positive<double>("--megapixels", v, v);
-    else if (key == "guide-megapixels") guide_megapixels = parse::positive<double>("--guide-megapixels", v, v);
+    } else if (key == "megapixels") {
+      megapixels = parse::positive<double>("--megapixels", v, v);
+      has_megapixels = true;
+    } else if (key == "guide-megapixels") guide_megapixels = parse::positive<double>("--guide-megapixels", v, v);
     else if (key == "sheet-megapixels") sheet_megapixels = parse::positive<double>("--sheet-megapixels", v, v);
     else if (key == "frames") {
       if (!vk_flags::read_integer(v, frames) || frames <= 0) throw std::runtime_error("render: --frames must be positive");
@@ -752,6 +756,12 @@ int run(const std::vector<std::string>& args) {
     const int side = std::max(32, static_cast<int>(std::llround(std::sqrt(megapixels * 1024.0 * 1024.0) / 32.0)) * 32);
     width = height = side;
   }
+  if (!extend_specs.empty() && !has_width && !has_megapixels && canvas_path.empty() &&
+      models::h3::av_latent::is_path(extend_specs[0].path)) {
+    const auto ext_info = models::h3::av_latent::probe(extend_specs[0].path, "extend");
+    width = ext_info.width();
+    height = ext_info.height();
+  }
   engine::validate_video_encode(video_encode);
   if (checkpoint.empty() && !model_alias.empty()) checkpoint = model_alias;
 
@@ -864,6 +874,25 @@ int run(const std::vector<std::string>& args) {
   const std::string meta_str = (metadata_mode == rh::MetadataMode::embed) ? render_meta.dump() : std::string{};
 
   if (dry_run || explain) {
+    if (is_h3 && !extend_specs.empty()) {
+      const int target_f = (frames <= 1) ? 1 : rh::h3_round_up_frames(frames);
+      const bool allow_aud_global =
+          h3_cfg && h3_cfg->has_audio && audio_spec.mode != AudioMode::none && target_f > 1;
+      for (const auto& sp : extend_specs) {
+        if (!models::h3::av_latent::is_path(sp.path)) continue;
+        const auto info = models::h3::av_latent::probe(sp.path, "extend");
+        if (info.width() != width || info.height() != height) {
+          throw std::runtime_error(std::format(
+              "extend: latent {} is {}x{}, but target geometry is {}x{} (latent --extend cannot rescale; pass --size {}x{} or omit --size)",
+              parse::utf8_from_path(sp.path.filename()), info.width(), info.height(), width, height, info.width(),
+              info.height()));
+        }
+        const auto plan = models::h3::av_latent::plan_slice(info, sp.max_frames, rh::extend_uses_tail(sp, true),
+                                                            sp.include_audio && allow_aud_global, "extend");
+        const int resolved_f = rh::h3_resolve_guide_frame_index(sp.frame_index, target_f, plan.out.frames);
+        if (!sp.soft) rh::h3_validate_mask_bridge_span(resolved_f, plan.out.frames, target_f, plan.out.audio_t > 0);
+      }
+    }
     std::printf("tela render plan (backend=vulkan):\n");
     std::printf("  family      : %s\n", family_name);
     std::printf("  checkpoint  : %s\n", checkpoint.string().c_str());
@@ -871,9 +900,9 @@ int run(const std::vector<std::string>& args) {
     std::printf("  sampler     : %s (steps=%d, cfg=%.2f, seed=%llu, shift=%.2f/%.2f)\n",
                 std::string(vk_model::sampler_name(sampler)).c_str(), steps, cfg_scale,
                 static_cast<unsigned long long>(seed), shift.video, shift.audio);
-    std::printf("  features    : spark=%s step_cache=%d loras=%zu refs=%zu refmods=%zu dials=%zu\n",
+    std::printf("  features    : spark=%s step_cache=%d loras=%zu refs=%zu refmods=%zu dials=%zu extend=%zu\n",
                 spark.enabled ? "on" : "off", int(step_cache.mode), lora_specs.size(), ref_specs.size(),
-                refmod_specs.size(), dial_specs.size());
+                refmod_specs.size(), dial_specs.size(), extend_specs.size());
     std::printf("  encode      : codec=%s crf=%d pix_fmt=%s\n", video_encode.codec.c_str(), video_encode.crf,
                 video_encode.pix_fmt.c_str());
     if (!output.empty()) std::printf("  output      : %s\n", output.string().c_str());
@@ -1059,7 +1088,6 @@ int run(const std::vector<std::string>& args) {
   (void)remake;
   (void)spark_reblock_reuse;
   (void)pins;
-  (void)extend_specs;
 
   auto make_noise = [](std::size_t n, std::uint64_t sd) {
     std::mt19937_64 rng(sd);
@@ -1186,7 +1214,12 @@ int run(const std::vector<std::string>& args) {
 
     const AudioMode eff_audio = h3_eff_audio;
     const bool run_audio = h3_run_audio;
-    const int audio_t = run_audio ? std::max(1, static_cast<int>(std::nearbyint(double(frames) / 24.0 * 40.0))) : 0;
+    const int h3_pixel_frames = (frames <= 1) ? 1 : rh::h3_round_up_frames(frames);
+    int h3_lat_t = rh::h3_latent_frames(h3_pixel_frames);
+    const int audio_t =
+        (run_audio && h3_pixel_frames > 1)
+            ? std::max(1, static_cast<int>(std::nearbyint(double(h3_pixel_frames) / 24.0 * 40.0)))
+            : 0;
     const char* audio_mode_str = eff_audio == AudioMode::generate ? "generate" : (eff_audio == AudioMode::forced ? "forced" : "none");
 
     const float eff_shift_video = has_shift ? shift.video : h3_vk::k_default_shift_video;
@@ -1199,8 +1232,8 @@ int run(const std::vector<std::string>& args) {
     }
     const int n_steps = std::max(1, static_cast<int>(sigmas.size()) - 1);
 
-    std::vector<float> lat = make_noise(std::size_t(lat_c) * frames * lh * lw, seed);
-    std::vector<float> a_lat = run_audio
+    std::vector<float> lat = make_noise(std::size_t(lat_c) * h3_lat_t * lh * lw, seed);
+    std::vector<float> a_lat = (run_audio && audio_t > 0)
                                    ? make_noise(std::size_t(dit.config().audio_in) * dit.config().audio_streams * audio_t,
                                                 seed ^ 0xA0D10ULL)
                                    : std::vector<float>{};
@@ -1218,10 +1251,101 @@ int run(const std::vector<std::string>& args) {
     scfg.stop_after_step = stop_after_step;
     scfg.resume_step = resume_step;
     scfg.prefix_noise_aug = prefix_noise_aug;
-    scfg.video_refs = video_refs;
-    scfg.audio_refs = audio_refs;
     scfg.dial_shift = dial_res.shift;
     scfg.dial_cond_bias = dial_res.condition_bias;
+
+    auto apply_extend_span = [&](const std::vector<float>& ext_vid, int ext_t, int ext_frames,
+                                 const std::vector<float>& ext_aud, int ext_aud_t, const rh::ExtendSpec& sp) {
+      const int resolved_f = rh::h3_resolve_guide_frame_index(sp.frame_index, h3_pixel_frames, ext_frames);
+      const bool has_aud = !ext_aud.empty() && ext_aud_t > 0 && run_audio && audio_t > 0;
+      if (sp.soft) {
+        video_refs.push_back({ext_vid, ext_t, lh, lw, 1.0f});
+        if (has_aud) audio_refs.push_back({ext_aud, ext_aud_t, 1.0f});
+        return;
+      }
+      rh::h3_validate_mask_bridge_span(resolved_f, ext_frames, h3_pixel_frames, has_aud);
+      const int start_t = (resolved_f / 17) * 5;
+      const std::size_t hw = std::size_t(lh) * std::size_t(lw);
+      if (scfg.clean_video.size() != lat.size()) scfg.clean_video.assign(lat.size(), 0.0f);
+      if (scfg.mask_video.size() != lat.size()) scfg.mask_video.assign(lat.size(), 1.0f);
+      for (int c = 0; c < lat_c; ++c) {
+        const float* src = ext_vid.data() + std::size_t(c) * std::size_t(ext_t) * hw;
+        const std::size_t dst_off = (std::size_t(c) * std::size_t(h3_lat_t) + std::size_t(start_t)) * hw;
+        std::copy_n(src, std::size_t(ext_t) * hw, scfg.clean_video.data() + dst_off);
+        std::copy_n(src, std::size_t(ext_t) * hw, lat.data() + dst_off);
+        std::fill_n(scfg.mask_video.begin() + static_cast<std::ptrdiff_t>(dst_off), std::size_t(ext_t) * hw, 0.0f);
+      }
+      if (has_aud) {
+        const int a_rows = dit.config().audio_in * dit.config().audio_streams;
+        const int start_a = static_cast<int>(std::nearbyint(double(resolved_f) / 24.0 * 40.0));
+        if (start_a < 0 || start_a + ext_aud_t > audio_t) {
+          throw std::runtime_error("extend: locked audio span exceeds target audio length");
+        }
+        if (scfg.clean_audio.size() != a_lat.size()) scfg.clean_audio.assign(a_lat.size(), 0.0f);
+        if (scfg.mask_audio.size() != a_lat.size()) scfg.mask_audio.assign(a_lat.size(), 1.0f);
+        for (int r = 0; r < a_rows; ++r) {
+          const float* src = ext_aud.data() + std::size_t(r) * std::size_t(ext_aud_t);
+          const std::size_t dst_off = std::size_t(r) * std::size_t(audio_t) + std::size_t(start_a);
+          std::copy_n(src, std::size_t(ext_aud_t), scfg.clean_audio.data() + dst_off);
+          std::copy_n(src, std::size_t(ext_aud_t), a_lat.data() + dst_off);
+          std::fill_n(scfg.mask_audio.begin() + static_cast<std::ptrdiff_t>(dst_off), std::size_t(ext_aud_t), 0.0f);
+        }
+      }
+    };
+
+    for (const auto& sp : extend_specs) {
+      if (models::h3::av_latent::is_path(sp.path)) {
+        const auto full = models::h3::av_latent::read(sp.path, "extend");
+        if (full.info.width() != lw * 16 || full.info.height() != lh * 16) {
+          throw std::runtime_error(std::format(
+              "extend: latent {} is {}x{}, but target geometry is {}x{} (latent --extend cannot rescale; pass --size {}x{} or omit --size)",
+              parse::utf8_from_path(sp.path.filename()), full.info.width(), full.info.height(), lw * 16, lh * 16,
+              full.info.width(), full.info.height()));
+        }
+        const bool from_tail = rh::extend_uses_tail(sp, true);
+        const bool allow_aud = sp.include_audio && run_audio && audio_t > 0;
+        const auto sliced = models::h3::av_latent::slice(full, sp.max_frames, from_tail, allow_aud, "extend");
+        apply_extend_span(sliced.video, sliced.info.t, sliced.info.frames, sliced.audio, sliced.info.audio_t, sp);
+      } else {
+        const bool from_tail = rh::extend_uses_tail(sp, false);
+        const auto media = engine::inpaint::load_canvas(sp.path, from_tail ? 0 : sp.max_frames, 24.0);
+        if (media.count <= 0) throw std::runtime_error("extend: video has no frames");
+        const int raw_f = sp.max_frames > 0 ? std::min(media.count, sp.max_frames) : media.count;
+        const int snapped = rh::h3_snap_guide_frames(raw_f);
+        const int start_f = from_tail ? (media.count - snapped) : 0;
+        const std::size_t frame_bytes = os::checked_rgb_bytes(1, media.height, media.width);
+        const std::uint8_t* rgb_ptr = media.frames.data() + std::size_t(start_f) * frame_bytes;
+        const auto fit_rgb = rh::resize_rgb(rgb_ptr, snapped, media.height, media.width, lh * 16, lw * 16);
+        const auto& ve = ensure_vid_enc();
+        const auto ext_vid = ve.encode_rgb24(ctx, ops, fit_rgb.data(), snapped, lh * 16, lw * 16);
+        const int ext_t = rh::h3_latent_frames(snapped);
+        std::vector<float> ext_aud;
+        int ext_aud_t = 0;
+        const bool allow_aud = sp.include_audio && run_audio && audio_t > 0 && !media.audio.empty() &&
+                               media.audio_samples > 0 && media.audio_rate > 0;
+        if (allow_aud) {
+          const int span_s = std::max(1, static_cast<int>(std::llround(double(snapped) * double(media.audio_rate) / 24.0)));
+          const int use_s = std::min(media.audio_samples, span_s);
+          const int start_s = from_tail ? (media.audio_samples - use_s) : 0;
+          int enc_st = 0;
+          auto raw_a = ensure_aud_enc().encode_pcm(ctx, ops, media.audio.data() + std::size_t(start_s) * 2u, use_s, 2,
+                                                   media.audio_rate, enc_st);
+          const int want_st = std::max(1, static_cast<int>(std::nearbyint(double(snapped) / 24.0 * 40.0)));
+          const int a_rows = dit.config().audio_in * dit.config().audio_streams;
+          ext_aud_t = sp.soft ? enc_st : want_st;
+          ext_aud.assign(std::size_t(a_rows) * std::size_t(ext_aud_t), 0.0f);
+          const int copy_st = std::min(enc_st, ext_aud_t);
+          for (int r = 0; r < a_rows; ++r) {
+            std::copy_n(raw_a.data() + std::size_t(r) * std::size_t(enc_st), std::size_t(copy_st),
+                        ext_aud.data() + std::size_t(r) * std::size_t(ext_aud_t));
+          }
+        }
+        apply_extend_span(ext_vid, ext_t, snapped, ext_aud, ext_aud_t, sp);
+      }
+    }
+
+    scfg.video_refs = video_refs;
+    scfg.audio_refs = audio_refs;
 
     std::optional<engine::inpaint::CanvasMedia> canvas_media;
     std::vector<float> full_pixel_mask;
@@ -1231,7 +1355,7 @@ int run(const std::vector<std::string>& args) {
         Safetensors cst(canvas_path);
         const auto& tv = cst.at("video");
         if (tv.shape.size() == 4) {
-          frames = static_cast<int>(tv.shape[1]);
+          h3_lat_t = static_cast<int>(tv.shape[1]);
           lh = static_cast<int>(tv.shape[2]);
           lw = static_cast<int>(tv.shape[3]);
           scfg.clean_video = read_as<float>(cst, "video");
@@ -1269,7 +1393,7 @@ int run(const std::vector<std::string>& args) {
         enc_rgb = rh::resize_rgb(enc_rgb.data(), canvas_media->count, crop_plan.active ? crop_plan.render_h : canvas_media->height,
                                  crop_plan.active ? crop_plan.render_w : canvas_media->width, enc_h, enc_w);
         scfg.clean_video = ve.encode_rgb24(ctx, ops, enc_rgb.data(), canvas_media->count, enc_h, enc_w);
-        frames = h3_vae_vk::VideoEncoder::latent_frames(canvas_media->count, ve.config().clip_length, ve.config().token_drop);
+        h3_lat_t = h3_vae_vk::VideoEncoder::latent_frames(canvas_media->count, ve.config().clip_length, ve.config().token_drop);
         lh = enc_h / ratio;
         lw = enc_w / ratio;
         lat = make_noise(scfg.clean_video.size(), seed);
@@ -1279,7 +1403,7 @@ int run(const std::vector<std::string>& args) {
           auto active_m = crop_plan.active ? engine::inpaint::crop_and_resize_mask(full_pixel_mask, canvas_media->count, crop_plan)
                                            : full_pixel_mask;
           engine::inpaint::MaskGrid mg{lat_c, ratio, ratio, 1, {}, engine::inpaint::Reduce::peak};
-          scfg.mask_video = engine::inpaint::reduce_mask_to_latent(active_m, frames, enc_h, enc_w, mg);
+          scfg.mask_video = engine::inpaint::reduce_mask_to_latent(active_m, h3_lat_t, enc_h, enc_w, mg);
           scfg.diff_diffusion = (diff_diffusion == engine::DiffDiffusion::on) ||
                                 (diff_diffusion == engine::DiffDiffusion::auto_ && engine::inpaint::has_soft_mask(active_m));
         }
@@ -1295,7 +1419,7 @@ int run(const std::vector<std::string>& args) {
       const int ew = std::max(align, (media.width / align) * align);
       const auto rgb = rh::resize_rgb(media.frames.data(), media.count, media.height, media.width, eh, ew);
       scfg.clean_video = ve.encode_rgb24(ctx, ops, rgb.data(), media.count, eh, ew);
-      frames = h3_vae_vk::VideoEncoder::latent_frames(media.count, ve.config().clip_length, ve.config().token_drop);
+      h3_lat_t = h3_vae_vk::VideoEncoder::latent_frames(media.count, ve.config().clip_length, ve.config().token_drop);
       lh = eh / ratio;
       lw = ew / ratio;
       lat = scfg.clean_video;
@@ -1334,19 +1458,20 @@ int run(const std::vector<std::string>& args) {
     }
 
     const auto tr = std::chrono::steady_clock::now();
-    if (window_frames > 0 && frames > window_frames) {
-      const int win = std::max(2, window_frames);
-      const int ov = std::clamp(window_overlap, 1, win - 1);
+    const int win_t_cfg = window_frames > 0 ? std::max(2, rh::h3_latent_frames(rh::h3_round_up_frames(window_frames))) : 0;
+    if (win_t_cfg > 0 && h3_lat_t > win_t_cfg) {
+      const int win = win_t_cfg;
+      const int ov = std::clamp(rh::h3_latent_frames(rh::h3_snap_guide_frames(std::max(1, window_overlap))), 1, win - 1);
       const int stride = std::max(1, win - ov);
       const std::size_t hw = std::size_t(lh) * lw;
-      std::vector<float> accum(lat.size(), 0.0f), wsum(std::size_t(frames), 0.0f);
+      std::vector<float> accum(lat.size(), 0.0f), wsum(std::size_t(h3_lat_t), 0.0f);
       int widx = 0;
-      for (int f0 = 0; f0 < frames; f0 += stride, ++widx) {
-        const int f1 = std::min(frames, f0 + win);
+      for (int f0 = 0; f0 < h3_lat_t; f0 += stride, ++widx) {
+        const int f1 = std::min(h3_lat_t, f0 + win);
         const int wf = f1 - f0;
         std::vector<float> w_lat(std::size_t(lat_c) * wf * hw);
         for (int c = 0; c < lat_c; ++c) {
-          std::copy_n(lat.data() + (std::size_t(c) * frames + f0) * hw, std::size_t(wf) * hw,
+          std::copy_n(lat.data() + (std::size_t(c) * h3_lat_t + f0) * hw, std::size_t(wf) * hw,
                       w_lat.data() + std::size_t(c) * wf * hw);
         }
         std::vector<float> w_aud;
@@ -1366,7 +1491,7 @@ int run(const std::vector<std::string>& args) {
               const float denom = std::max(wsum[std::size_t(f0 + f)], 1e-6f);
               for (std::size_t i = 0; i < hw; ++i) {
                 wcfg.clean_video[(std::size_t(c) * wf + f) * hw + i] =
-                    accum[(std::size_t(c) * frames + f0 + f) * hw + i] / denom;
+                    accum[(std::size_t(c) * h3_lat_t + f0 + f) * hw + i] / denom;
                 wcfg.mask_video[(std::size_t(c) * wf + f) * hw + i] = 0.0f;
               }
             }
@@ -1379,22 +1504,22 @@ int run(const std::vector<std::string>& args) {
           wsum[std::size_t(f0 + f)] += wt;
           for (int c = 0; c < lat_c; ++c) {
             const float* src = w_lat.data() + (std::size_t(c) * wf + f) * hw;
-            float* dst = accum.data() + (std::size_t(c) * frames + f0 + f) * hw;
+            float* dst = accum.data() + (std::size_t(c) * h3_lat_t + f0 + f) * hw;
             for (std::size_t i = 0; i < hw; ++i) dst[i] += src[i] * wt;
           }
         }
-        if (f1 >= frames) break;
+        if (f1 >= h3_lat_t) break;
       }
       for (int c = 0; c < lat_c; ++c) {
-        for (int f = 0; f < frames; ++f) {
+        for (int f = 0; f < h3_lat_t; ++f) {
           const float inv = 1.0f / std::max(wsum[std::size_t(f)], 1e-6f);
-          float* dst = lat.data() + (std::size_t(c) * frames + f) * hw;
-          const float* src = accum.data() + (std::size_t(c) * frames + f) * hw;
+          float* dst = lat.data() + (std::size_t(c) * h3_lat_t + f) * hw;
+          const float* src = accum.data() + (std::size_t(c) * h3_lat_t + f) * hw;
           for (std::size_t i = 0; i < hw; ++i) dst[i] = src[i] * inv;
         }
       }
     } else {
-      rh::run_h3_sampling_loop(ctx, ops, dit, lat, a_lat, txt_cond, txt_neg, frames, lh, lw, audio_t, scfg);
+      rh::run_h3_sampling_loop(ctx, ops, dit, lat, a_lat, txt_cond, txt_neg, h3_lat_t, lh, lw, audio_t, scfg);
     }
     const double run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
 
@@ -1404,7 +1529,7 @@ int run(const std::vector<std::string>& args) {
     std::vector<float> audio_pcm;
     int audio_samples = 0, audio_rate = 32000;
     double avae_ms = 0.0;
-    if (decode_enabled && stop_after_step == 0 && !audio_vae_path.empty() && run_audio) {
+    if (decode_enabled && stop_after_step == 0 && !audio_vae_path.empty() && run_audio && audio_t > 0) {
       const auto ta0 = std::chrono::steady_clock::now();
       const auto adec = h3_audio_vae_vk::Decoder::load(ctx, audio_vae_path);
       audio_pcm = adec.decode_pcm(ctx, ops, a_lat, audio_t);
@@ -1443,21 +1568,21 @@ int run(const std::vector<std::string>& args) {
         fh = lh * vdec.config().patch_size;
         out_frames = is_image_extension(out_ext)
                          ? 1
-                         : h3_vae_vk::VideoDecoder::output_frames(frames, vdec.config().clip_length,
+                         : h3_vae_vk::VideoDecoder::output_frames(h3_lat_t, vdec.config().clip_length,
                                                                   vdec.config().token_drop, vdec.config().ratio_t);
-        all_rgb = vdec.decode_rgb24(ctx, ops, lat, is_image_extension(out_ext) ? 1 : frames, lh, lw);
+        all_rgb = vdec.decode_rgb24(ctx, ops, lat, is_image_extension(out_ext) ? 1 : h3_lat_t, lh, lw);
       } else {
         const auto dec = h3_vae_vk::ImageDecoder::load(ctx, vae_path);
         fw = lw * dec.config().patch_size;
         fh = lh * dec.config().patch_size;
-        const int dec_f = is_image_extension(out_ext) ? 1 : frames;
+        const int dec_f = is_image_extension(out_ext) ? 1 : h3_lat_t;
         out_frames = dec_f;
         const std::size_t hw = std::size_t(lh) * std::size_t(lw);
         all_rgb.reserve(std::size_t(dec_f) * std::size_t(fw) * std::size_t(fh) * 3u);
         std::vector<float> frame_lat(std::size_t(lat_c) * hw);
         for (int f = 0; f < dec_f; ++f) {
           for (int c = 0; c < lat_c; ++c) {
-            std::copy_n(lat.data() + (std::size_t(c) * frames + f) * hw, hw, frame_lat.data() + std::size_t(c) * hw);
+            std::copy_n(lat.data() + (std::size_t(c) * h3_lat_t + f) * hw, hw, frame_lat.data() + std::size_t(c) * hw);
           }
           const auto rgb = dec.decode_rgb24(ctx, ops, frame_lat, lh, lw);
           all_rgb.insert(all_rgb.end(), rgb.begin(), rgb.end());
@@ -1527,10 +1652,10 @@ int run(const std::vector<std::string>& args) {
     if (!output.parent_path().empty()) fs::create_directories(output.parent_path(), ec);
     std::vector<std::pair<std::string, TensorView>> tensors = {
         {"video",
-         {Dtype::f32, {lat_c, frames, lh, lw}, reinterpret_cast<const std::byte*>(lat.data()),
+         {Dtype::f32, {lat_c, h3_lat_t, lh, lw}, reinterpret_cast<const std::byte*>(lat.data()),
           lat.size() * sizeof(float), 0}},
     };
-    if (run_audio) {
+    if (run_audio && audio_t > 0 && !a_lat.empty()) {
       tensors.push_back({"audio",
                          {Dtype::f32, {dit.config().audio_in, dit.config().audio_streams, audio_t},
                           reinterpret_cast<const std::byte*>(a_lat.data()), a_lat.size() * sizeof(float), 0}});

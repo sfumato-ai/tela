@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 VULKAN_ONLY_ALLOWLIST: dict[str, set[str]] = {
     "doctor": set(),
+    "decode": set(),
     "pull": set(),
     "quantize": {"group-size"},
     "refmod": set(),
@@ -55,6 +56,15 @@ def _cuda_flags() -> dict[str, set[str]]:
     doctor_run = doctor_src[doctor_src.index("namespace doctor") :]
     doctor_flags = _extract_key_eq_checks(doctor_run, ("flag",))
 
+    decode_src = _read("native/apps/tela/decode.cpp")
+    decode_parse = decode_src[decode_src.index("ParsedArgs parse_args") : decode_src.index("int run(")]
+    video_encode_flags = {"crf", "pix-fmt", "video-codec", "video-preset"}
+    decode_opt_flags = {
+        "models", "device", "vram-budget", "ram-budget", "spill-dir", "quant",
+        "vae", "video-vae", "video-vae-decode", "image-vae", "audio-vae",
+    }
+    decode_flags = _extract_key_eq_checks(decode_parse, ("key",)) | video_encode_flags | decode_opt_flags
+
     pull_src = _read("native/apps/tela/pull.cpp")
     pull_parse = pull_src[pull_src.index("PullCli parse_args") : pull_src.index("void print_list")]
     pull_flags = _extract_key_eq_checks(pull_parse, ("key",))
@@ -76,6 +86,7 @@ def _cuda_flags() -> dict[str, set[str]]:
 
     return {
         "doctor": doctor_flags,
+        "decode": decode_flags,
         "pull": pull_flags,
         "quantize": quantize_flags,
         "refmod": refmod_flags,
@@ -95,6 +106,10 @@ def _vulkan_flags() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     main_vk = _read("native/apps/tela/main_vk.cpp")
     doctor_vk = main_vk[main_vk.index("int run_doctor") : main_vk.index("int main(")]
     vk_doctor = _extract_key_eq_checks(doctor_vk, ("flag",))
+
+    decode_vk = _read("native/apps/tela/vk/decode.cpp")
+    decode_vk = decode_vk[decode_vk.index("int run(") :]
+    vk_decode = _extract_key_eq_checks(decode_vk, ("key",))
 
     pull_vk = _read("native/apps/tela/vk/pull.cpp")
     pull_vk = pull_vk[pull_vk.index("namespace pull") :]
@@ -118,6 +133,7 @@ def _vulkan_flags() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
 
     direct = {
         "doctor": vk_doctor,
+        "decode": vk_decode,
         "pull": vk_pull,
         "quantize": vk_quant,
         "refmod": vk_refmod,
@@ -126,6 +142,7 @@ def _vulkan_flags() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     }
     compat = {
         "doctor": set(),
+        "decode": set(),
         "pull": set(),
         "quantize": q_compat,
         "refmod": rm_compat,
@@ -140,7 +157,7 @@ def main() -> int:
     vk_direct, vk_compat = _vulkan_flags()
     errors: list[str] = []
 
-    for cmd in ("doctor", "pull", "quantize", "refmod", "serve", "render"):
+    for cmd in ("doctor", "decode", "pull", "quantize", "refmod", "serve", "render"):
         recognized = vk_direct[cmd] | vk_compat[cmd]
         missing = sorted(cuda[cmd] - recognized)
         if missing:

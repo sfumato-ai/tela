@@ -31,6 +31,7 @@ constexpr std::string_view k_usage =
     "       tela pull --list\n"
     "       tela quantize --in <checkpoint.safetensors> -o <out.safetensors> [--format int4|int8|nvfp4] [--group-size <n>] [--lora <spec>] [--keep-int8-blocks <csv>] [--av-lambda <f>] [--hadamard [on|off|16]] [--models <dir>] [--device <n>] [--offline]\n"
     "       tela refmod --ref <image|video|audio|latent.safetensors>[:<size>|:match|:max] ... -o <name|path> [--name <label>] [--concept <type>] [--description <text>] [--mask <path>] [--size <WxH|Xmp>] [--frames <n>] [--max-seconds <f>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--vae <path>] [--audio-vae <path>] [--models <dir>] [--device <n>] [--offline]\n"
+    "       tela decode <seg1.safetensors> [<seg2.safetensors>[:overlap=<N|auto>] ...] -o <out.mp4|out.png|out.safetensors> [--overlap <auto|N>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec <codec>] [--video-preset <preset>] [--models <dir>] [--device <n>] [--video-vae-decode <path>] [--image-vae auto|off|<path>] [--audio-vae <path>] [--quant <spec>] [--offline [on|off]]\n"
     "       tela render [--preset <name>] [--checkpoint <model.safetensors>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n> | --seconds <f>] [--steps <n>] [--sampler <name>] [--knots <csv>] [--seed <n|-1>] [--shift <vid/aud|f>] [--cfg <f>] [--prompt-neg <text>] [--guidance <spec>] [--slg <spec>] [--step-cache <spec>] [--quant <part>=<type> ...] [--spark [on|off]] [--lora <spec>] [--dial <spec>] [--ref <spec>] [--refmod <spec>] [--first-frame <p>] [--last-frame <p>] [--extend <spec>] [--canvas <p>] [--mask <spec>] [--denoise <f>] [--facefix] [--dub <p>] [--window-frames <n>] [--window-overlap <n>] [--window-blend <spec>] [--shots <@json>] [--upscaler <spec>] [-i <media>] [--from <file>] [--metadata embed|sidecar|none] [--dry-run] [--explain] [-o <out>]\n"
     "       tela serve [--models <dir>] [--checkpoint <file>] [--port 8765 | --listen 127.0.0.1:8765] [--device <n>] [--quant <part>=<type> ...] [--allow-local-paths] [--allow-legacy-render] [--cors-origin <o>] [--api-key <key> | --api-key-file <path>] [--offline]\n"
     "       tela --version\n"
@@ -267,7 +268,7 @@ int main(int argc, char** argv) {
       break;
     }
     if (cmd_i >= args.size()) {
-      std::fprintf(stderr, "tela: the command is `render`, `refmod`, `serve`, `doctor`, `quantize`, or `pull`\n%.*s",
+      std::fprintf(stderr, "tela: the command is `render`, `decode`, `refmod`, `serve`, `doctor`, `quantize`, or `pull`\n%.*s",
                    int(k_usage.size()), k_usage.data());
       return 1;
     }
@@ -283,6 +284,7 @@ int main(int argc, char** argv) {
     }
     const std::vector<std::string> rest(args.begin() + static_cast<std::ptrdiff_t>(cmd_i + 1), args.end());
     if (cmd == "doctor") return run_doctor(rest);
+    if (cmd == "decode") return tela::cli::vk_cmd::decode::run(rest);
     if (cmd == "pull") return tela::cli::vk_cmd::pull::run(rest);
     if (cmd == "quantize") return tela::cli::vk_cmd::quantize::run(rest);
     if (cmd == "refmod") return tela::cli::vk_cmd::refmod::run(rest);
