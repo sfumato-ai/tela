@@ -356,6 +356,83 @@ int main() {
   std::printf("  PASS %-32s max_abs=%.5f rel_l2=%.5f\n", "KV-cache prefill+decode parity", kv_max_abs, kv_rel);
 
   test_quantized_block_load(ctx, ops, rng);
+
+  {
+    constexpr int w4_vocab = 16, w4_hidden = 64, w4_inter = 128, w4_qh = 2, w4_kvh = 1, w4_hd = 32, w4_gs = 64,
+                  w4_rank = 4;
+    const int q_dim = w4_qh * w4_hd, kv_dim = w4_kvh * w4_hd, qkv_dim = q_dim + 2 * kv_dim;
+    std::uniform_int_distribution<int> i8d(-100, 100);
+    std::uniform_int_distribution<int> u8d(0, 255);
+    std::vector<std::int8_t> emb_i8(std::size_t(w4_vocab) * w4_hidden);
+    for (auto& x : emb_i8) x = static_cast<std::int8_t>(i8d(rng));
+    std::vector<float> emb_sc(w4_vocab, 0.01f);
+    std::vector<std::vector<std::byte>> store;
+    std::vector<std::pair<std::string, tela::TensorView>> entries;
+    auto put_raw = [&](std::string k, tela::Dtype dt, std::vector<std::int64_t> sh, const void* ptr, std::size_t bytes) {
+      store.emplace_back(bytes);
+      std::memcpy(store.back().data(), ptr, bytes);
+      entries.push_back({std::move(k), {dt, std::move(sh), store.back().data(), bytes, 0}});
+    };
+    auto put_bf16 = [&](std::string k, std::vector<std::int64_t> sh, const std::vector<BF16>& v) {
+      put_raw(std::move(k), tela::Dtype::bf16, std::move(sh), v.data(), v.size() * sizeof(BF16));
+    };
+    auto put_w4 = [&](const std::string& stem, int r, int c) {
+      std::vector<std::uint8_t> qw(std::size_t(r) * (c / 2));
+      for (auto& b : qw) b = static_cast<std::uint8_t>(u8d(rng));
+      std::vector<tela::FP16> ws(std::size_t(r) * (c / w4_gs), tela::host_dtype::float_to_fp16(0.05f));
+      std::vector<BF16> sm(c, float_to_bf16(1.0f));
+      const auto ld = rand_bf16(rng, std::size_t(w4_rank) * c, 0.05f);
+      const auto lu = rand_bf16(rng, std::size_t(r) * w4_rank, 0.05f);
+      put_raw(stem + ".q_weight", tela::Dtype::u8, {r, c / 2}, qw.data(), qw.size());
+      put_raw(stem + ".w_scale", tela::Dtype::f16, {r, c / w4_gs}, ws.data(), ws.size() * sizeof(tela::FP16));
+      put_bf16(stem + ".smooth_scale", {c}, sm);
+      put_bf16(stem + ".lora_down", {w4_rank, c}, ld);
+      put_bf16(stem + ".lora_up", {r, w4_rank}, lu);
+    };
+    put_raw("model.embed_tokens.weight", tela::Dtype::i8, {w4_vocab, w4_hidden}, emb_i8.data(), emb_i8.size());
+    put_raw("model.embed_tokens.weight_scale", tela::Dtype::f32, {w4_vocab, 1}, emb_sc.data(),
+            emb_sc.size() * sizeof(float));
+    put_bf16("model.layers.0.input_layernorm.weight", {w4_hidden}, std::vector<BF16>(w4_hidden, float_to_bf16(1.0f)));
+    put_bf16("model.layers.0.post_attention_layernorm.weight", {w4_hidden},
+             std::vector<BF16>(w4_hidden, float_to_bf16(1.0f)));
+    put_bf16("model.layers.0.self_attn.q_norm.weight", {w4_hd}, std::vector<BF16>(w4_hd, float_to_bf16(1.0f)));
+    put_bf16("model.layers.0.self_attn.k_norm.weight", {w4_hd}, std::vector<BF16>(w4_hd, float_to_bf16(1.0f)));
+    put_w4("model.layers.0.self_attn.qkv_proj", qkv_dim, w4_hidden);
+    put_w4("model.layers.0.self_attn.o_proj", w4_hidden, q_dim);
+    put_w4("model.layers.0.mlp.gate_up_proj", 2 * w4_inter, w4_hidden);
+    put_w4("model.layers.0.mlp.down_proj", w4_hidden, w4_inter);
+
+    const auto tmp_w4 = std::filesystem::temp_directory_path() /
+                        ("tela_vk_qwen3vl_w4a8_" + std::to_string(tela::os::process_id()) + ".safetensors");
+    const std::vector<std::pair<std::string, std::string>> w4_meta = {
+        {"format", "tela_qwen3vl_w4a8_v1"},
+        {"group_size", "64"},
+        {"minimax_h3_te", R"({"num_hidden_layers": 1, "output": "unnormalized_hidden_after_layer_1"})"},
+    };
+    tela::write_safetensors(tmp_w4, entries, w4_meta);
+    const auto w4_enc = tela::qwen3vl_vk::Encoder::load(ctx, tmp_w4);
+    check_cond(w4_enc.config().is_w4a4 && w4_enc.config().embed_i8 && !w4_enc.config().has_final_norm &&
+                   w4_enc.config().q_heads == w4_qh && w4_enc.config().kv_heads == w4_kvh &&
+                   w4_enc.config().intermediate == w4_inter,
+               "qwen3vl_vk w4a8 config probe mismatch");
+    const std::vector<std::int32_t> w4_ids = {1, 4, 2, 9};
+    const auto w4_o1 = w4_enc.encode(ctx, ops, w4_ids);
+    const auto w4_o2 = w4_enc.encode(ctx, ops, w4_ids);
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_w4, rm_ec);
+    check_cond(w4_o1.size() == w4_ids.size() * w4_hidden &&
+                   std::memcmp(w4_o1.data(), w4_o2.data(), w4_o1.size() * sizeof(BF16)) == 0,
+               "qwen3vl_vk w4a8 deterministic mismatch");
+    double norm_sq = 0.0;
+    for (BF16 v : w4_o1) {
+      const float f = bf16_to_float(v);
+      check_cond(std::isfinite(f), "qwen3vl_vk w4a8 non-finite output");
+      norm_sq += double(f) * double(f);
+    }
+    check_cond(norm_sq > 1e-6, "qwen3vl_vk w4a8 output all zero");
+    std::printf("  PASS %-32s l2=%.4f\n", "streamed W4A8 + I8 embed encode", std::sqrt(norm_sq));
+  }
+
   std::printf("vk_qwen3vl OK\n");
   return 0;
 }
