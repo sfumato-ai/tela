@@ -123,11 +123,38 @@ LinearW4A4 LinearW4A4::load(vk::Context& ctx, const Safetensors& st, std::string
   lin.group_size = sv.shape[1] > 0 ? (lin.in_features / static_cast<int>(sv.shape[1])) : group_size;
   lin.q_weight = upload_raw_tensor(ctx, st, qk);
   lin.w_scale = upload_raw_tensor(ctx, st, sk);
-  if (st.has(smk)) lin.smooth_scale = upload_bf16(ctx, st, smk);
+  std::vector<BF16> sm_host;
+  if (st.has(smk)) {
+    sm_host = read_as<BF16>(st, smk);
+    if (static_cast<int>(sm_host.size()) != lin.in_features) {
+      throw std::runtime_error(smk + ": smooth_scale length mismatch");
+    }
+    lin.smooth_scale = vk::Buffer(ctx, sm_host.size() * sizeof(BF16), vk::MemoryUsage::device_local);
+    lin.smooth_scale.upload(ctx, sm_host.data(), sm_host.size() * sizeof(BF16));
+  }
   if (st.has(ldk) && st.has(luk)) {
     const TensorView& lv = st.at(ldk);
     lin.rank = static_cast<int>(lv.shape[0]);
-    lin.lora_down = upload_bf16(ctx, st, ldk);
+    if (!sm_host.empty()) {
+      std::vector<BF16> ld = read_as<BF16>(st, ldk);
+      if (ld.size() != std::size_t(lin.rank) * std::size_t(lin.in_features)) {
+        throw std::runtime_error(ldk + ": lora_down shape mismatch");
+      }
+      for (int r = 0; r < lin.rank; ++r) {
+        const std::size_t row_off = std::size_t(r) * std::size_t(lin.in_features);
+        for (int c = 0; c < lin.in_features; ++c) {
+          const float sm = host_dtype::bf16_to_float(sm_host[static_cast<std::size_t>(c)]);
+          if (sm != 0.0f) {
+            const float v = host_dtype::bf16_to_float(ld[row_off + static_cast<std::size_t>(c)]);
+            ld[row_off + static_cast<std::size_t>(c)] = host_dtype::float_to_bf16(v / sm);
+          }
+        }
+      }
+      lin.lora_down = vk::Buffer(ctx, ld.size() * sizeof(BF16), vk::MemoryUsage::device_local);
+      lin.lora_down.upload(ctx, ld.data(), ld.size() * sizeof(BF16));
+    } else {
+      lin.lora_down = upload_bf16(ctx, st, ldk);
+    }
     lin.lora_up = upload_bf16(ctx, st, luk);
   }
   if (!bias_key.empty() && st.has(bias_key)) lin.bias = upload_bf16(ctx, st, bias_key);

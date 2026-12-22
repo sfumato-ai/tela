@@ -243,10 +243,10 @@ class Kernels {
                         const vk::BufferBinding* bias_bf16, vk::BufferBinding out, const GroupNormParams& p);
 
   void record_patchify(vk::Batch& batch, vk::BufferBinding lat_f32, vk::BufferBinding tok_bf16, int frames,
-                       int channels, int h, int w, int patch);
+                       int channels, int h, int w, int patch, bool cfhw = false);
 
   void record_unpatchify(vk::Batch& batch, vk::BufferBinding tok_bf16, vk::BufferBinding lat_f32, int frames,
-                         int channels, int h, int w, int patch);
+                         int channels, int h, int w, int patch, bool cfhw = false);
 
   void record_upsample2x(vk::Batch& batch, vk::BufferBinding in_f32, vk::BufferBinding out_f32, int frames,
                          int channels, int h, int w);

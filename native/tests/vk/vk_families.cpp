@@ -315,6 +315,67 @@ void test_hadamard_and_w4a4(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, 
     }
   }
   check_bf16("gemm_w4a4_bf16+smooth+lora+bias", download_vec<BF16>(ctx, dout, ref.size()), ref, 0.04, 0.005);
+
+  // Regression (Bug A): LinearW4A4::load must fold 1/smooth_scale into lora_down
+  // so that the low-rank branch evaluates (x / smooth_scale) @ lora_down_raw^T @ lora_up^T.
+  {
+    const auto p = std::filesystem::temp_directory_path() /
+                   ("tela_vk_w4a4_smooth_fold_" + std::to_string(tela::os::process_id()) + ".safetensors");
+    const std::string stem = "lin";
+    std::vector<std::pair<std::string, tela::TensorView>> entries = {
+        {stem + ".q_weight", {tela::Dtype::u8, {n, k / 2}, reinterpret_cast<const std::byte*>(qw.data()), qw.size(), 0}},
+        {stem + ".w_scale",
+         {tela::Dtype::f16, {n, k / gs}, reinterpret_cast<const std::byte*>(wscale.data()), wscale.size() * 2u, 0}},
+        {stem + ".smooth_scale",
+         {tela::Dtype::bf16, {k}, reinterpret_cast<const std::byte*>(smooth.data()), smooth.size() * 2u, 0}},
+        {stem + ".lora_down",
+         {tela::Dtype::bf16, {rank, k}, reinterpret_cast<const std::byte*>(lora_down.data()), lora_down.size() * 2u, 0}},
+        {stem + ".lora_up",
+         {tela::Dtype::bf16, {n, rank}, reinterpret_cast<const std::byte*>(lora_up.data()), lora_up.size() * 2u, 0}},
+        {stem + ".bias", {tela::Dtype::bf16, {n}, reinterpret_cast<const std::byte*>(bias.data()), bias.size() * 2u, 0}},
+    };
+    tela::write_safetensors(p, entries);
+    const auto lin = tela::vk_nn::LinearW4A4::load(ctx, tela::Safetensors(p), stem, gs, stem + ".bias");
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+
+    const std::size_t al = ctx.info().min_storage_buffer_align;
+    tela::vk::Arena arena(ctx, lin.scratch_bytes(m, al) + al * 4u, tela::vk::MemoryUsage::device_local);
+    tela::vk::Buffer dout_folded(ctx, std::size_t(m) * n * sizeof(BF16), tela::vk::MemoryUsage::device_local);
+    {
+      tela::vk::Batch batch(ctx);
+      lin.record(batch, ops, arena, tela::vk_ops::whole(dx), tela::vk_ops::whole(dout_folded), m);
+      batch.submit();
+    }
+    std::vector<double> ref_folded(std::size_t(m) * n, 0.0);
+    for (int r = 0; r < m; ++r) {
+      std::vector<double> lt(rank, 0.0);
+      for (int rk = 0; rk < rank; ++rk) {
+        double acc = 0.0;
+        for (int c = 0; c < k; ++c) {
+          const double xs =
+              double(bf16_to_float(x[std::size_t(r) * k + c])) / double(bf16_to_float(smooth[std::size_t(c)]));
+          acc += xs * double(bf16_to_float(lora_down[std::size_t(rk) * k + c]));
+        }
+        lt[std::size_t(rk)] = acc;
+      }
+      for (int col = 0; col < n; ++col) {
+        double acc = double(bf16_to_float(bias[std::size_t(col)]));
+        const double sc = double(fp16_to_float(wscale[std::size_t(col)]));
+        double gacc = 0.0;
+        for (int c = 0; c < k; ++c) {
+          gacc += xrot_ref[std::size_t(r) * k + c] * double(qw_i8[std::size_t(col) * k + c]);
+        }
+        acc += gacc * sc;
+        for (int rk = 0; rk < rank; ++rk) {
+          acc += lt[std::size_t(rk)] * double(bf16_to_float(lora_up[std::size_t(col) * rank + rk]));
+        }
+        ref_folded[std::size_t(r) * n + col] = acc;
+      }
+    }
+    check_bf16("LinearW4A4 smooth_scale lora_down fold", download_vec<BF16>(ctx, dout_folded, ref_folded.size()),
+               ref_folded, 0.05, 0.008);
+  }
 }
 
 void test_gated_add(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::mt19937& rng) {
@@ -628,6 +689,107 @@ void test_h3_w4a4_e2e(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::m
   const auto av2 = dit.forward_av(ctx, ops, lat, alat, txt, 1, 4, 4, 3, 1.0f, 0);
   check_finite_and_det("h3_vk av video deterministic", av1.video, av2.video, lat.size());
   check_finite_and_det("h3_vk av audio deterministic", av1.audio, av2.audio, alat.size());
+
+  const std::vector<float> pdd_s = {1.0f, 0.75f, 0.0f};
+  const auto sig_pdd = tela::h3_vk::build_video_sigmas(pdd_s, 0, 12.0f);
+  check_cond(sig_pdd == pdd_s, "build_video_sigmas must use checkpoint pdd_sigmas when steps omitted");
+  const auto sig_def = tela::h3_vk::build_video_sigmas({}, 0, 12.0f);
+  check_cond(sig_def.size() == 7 && std::abs(sig_def[0] - 1.0f) < 1e-6f && sig_def.back() == 0.0f,
+             "build_video_sigmas default 6-step schedule mismatch");
+  const auto sig_exp = tela::h3_vk::build_video_sigmas(pdd_s, 4, 12.0f);
+  check_cond(sig_exp.size() == 5 && std::abs(sig_exp[0] - 1.0f) < 1e-6f && sig_exp.back() == 0.0f,
+             "build_video_sigmas explicit steps mismatch");
+  const auto b_single = tela::h3_vk::plan_pdd_blend(pdd_s, 2, 1.0f, 0.75f, 12.0f, 12.0f);
+  check_cond(b_single.start == 0 && b_single.count == 1 && std::abs(b_single.weights[0] - 1.0f) < 1e-5f,
+             "plan_pdd_blend single bin mismatch");
+  const auto b_multi = tela::h3_vk::plan_pdd_blend(pdd_s, 2, 0.90f, 0.60f, 12.0f, 12.0f);
+  check_cond(b_multi.start == 0 && b_multi.count == 2 && std::abs(b_multi.weights[0] - 0.5f) < 1e-4f &&
+                 std::abs(b_multi.weights[1] - 0.5f) < 1e-4f,
+             "plan_pdd_blend multi-bin 50/50 overlap mismatch");
+  const auto b_shift = tela::h3_vk::plan_pdd_blend(pdd_s, 2, 1.0f, 0.75f, 12.0f, 3.0f);
+  check_cond(b_shift.start == 0 && b_shift.count >= 1, "plan_pdd_blend shifted audio grid mismatch");
+  const auto step_b0 = dit.forward_av_step(ctx, ops, lat, alat, txt, 1, 4, 4, 3, 1.0f, 0.92f, 12.0f, 3.0f);
+  const auto step_b1 = dit.forward_av_step(ctx, ops, lat, alat, txt, 1, 4, 4, 3, 0.50f, 0.0f, 12.0f, 3.0f);
+  const auto step_mix = dit.forward_av_step(ctx, ops, lat, alat, txt, 1, 4, 4, 3, 1.0f, 0.0f, 12.0f, 3.0f);
+  check_cond(step_b0.video.size() == lat.size() && step_b1.video.size() == lat.size() &&
+                 step_mix.video.size() == lat.size(),
+             "forward_av_step video size mismatch");
+  for (float v : step_mix.video) check_cond(std::isfinite(v), "forward_av_step non-finite");
+  double mix_vs_b0 = 0.0;
+  for (std::size_t i = 0; i < lat.size(); ++i) mix_vs_b0 = std::max(mix_vs_b0, std::abs(double(step_mix.video[i] - step_b0.video[i])));
+  check_cond(mix_vs_b0 > 1e-4, "forward_av_step multi-bin PDD blend produced no change vs single bin");
+  std::printf("  PASS %-34s mix_delta=%.5f\n", "h3_vk pdd sigmas & blend", mix_vs_b0);
+
+  // Regression (Bug B): H3 3D RoPE coordinates must match CUDA layout::spatial_axis & pack::frame_span.
+  {
+    constexpr int lt = 3, fr = 6, hl = 8, wl = 12, as = 2, at = 4, rhd = 128, nf = 16;
+    std::vector<float> inv_f(nf);
+    for (int i = 0; i < nf; ++i) inv_f[std::size_t(i)] = std::pow(10000.0f, -float(i) / float(nf));
+    const auto cs = tela::h3_vk::build_rope_cs(lt, fr, hl, wl, as, at, rhd, inv_f);
+    const int ph = hl / 2, pw = wl / 2;
+    const int l_tot = lt + fr * ph * pw + as * at;
+    check_cond(cs.size() == std::size_t(l_tot) * 48u * 2u, "build_rope_cs output size mismatch");
+    const double ry = double(hl) / std::sqrt(double(hl) * wl);
+    const double rx = double(wl) / std::sqrt(double(hl) * wl);
+    auto ax_val = [](int i, int n, double ratio) { return (double(i) * (ratio / n) + (1.0 - ratio) / 2.0) * 32.0; };
+    // Text token 2: pos = {2, 0, 0} -> Y/X cos=1, sin=0.
+    const float* txt2 = cs.data() + std::size_t(2) * 96u;
+    check_cond(std::abs(txt2[0] - std::cos(2.0f * inv_f[0])) < 1e-5f &&
+                   std::abs(txt2[16 * 2] - 1.0f) < 1e-6f && std::abs(txt2[16 * 2 + 1]) < 1e-6f &&
+                   std::abs(txt2[32 * 2] - 1.0f) < 1e-6f && std::abs(txt2[32 * 2 + 1]) < 1e-6f,
+               "build_rope_cs text token position mismatch");
+    // Video token (t=5, py=2, px=4): span_sum = (1+4+4+4+4) * 5/3 = 85/3.
+    const int vid_tok = lt + (5 * ph + 2) * pw + 4;
+    const float* v5 = cs.data() + std::size_t(vid_tok) * 96u;
+    const float exp_t = float(double(lt) + 17.0 * (5.0 / 3.0)) * inv_f[1];
+    const float exp_y = float(ax_val(2, ph, ry)) * inv_f[2];
+    const float exp_x = float(ax_val(4, pw, rx)) * inv_f[3];
+    check_cond(std::abs(v5[1 * 2] - std::cos(exp_t)) < 1e-4f &&
+                   std::abs(v5[(16 + 2) * 2] - std::cos(exp_y)) < 1e-4f &&
+                   std::abs(v5[(32 + 3) * 2] - std::cos(exp_x)) < 1e-4f,
+               "build_rope_cs video spatial_axis/frame_span mismatch");
+    // Audio token (pair=1, step=3): pos = {lt + 3, 0, col_at.back()}.
+    const int aud_tok = lt + fr * ph * pw + 1 * at + 3;
+    const float* a13 = cs.data() + std::size_t(aud_tok) * 96u;
+    const float exp_at = float(lt + 3) * inv_f[0];
+    const float exp_aw = float(ax_val(pw - 1, pw, rx)) * inv_f[0];
+    check_cond(std::abs(a13[0] - std::cos(exp_at)) < 1e-4f && std::abs(a13[16 * 2] - 1.0f) < 1e-6f &&
+                   std::abs(a13[32 * 2] - std::cos(exp_aw)) < 1e-4f,
+               "build_rope_cs audio position mismatch");
+    std::printf("  PASS %-34s rows=%d pairs=48\n", "h3_vk 3D RoPE coords", l_tot);
+  }
+
+  // Regression (Bug C): Perturbing modality-1 (text) and modality-2 (audio) AdaLN slots must
+  // affect outputs even when modality-0 (video) AdaLN parameters are unchanged.
+  {
+    const std::string adaln_b_key = dm + "blocks.0.adaln_proj.linear.bias";
+    auto entries_m = entries;
+    std::vector<BF16> adaln_b_mod(std::size_t(18 * d));
+    for (const auto& [k, tv] : entries_m) {
+      if (k == adaln_b_key) {
+        std::memcpy(adaln_b_mod.data(), tv.data, adaln_b_mod.size() * sizeof(BF16));
+      }
+    }
+    for (int i = 6 * d; i < 18 * d; ++i) {
+      const float v = bf16_to_float(adaln_b_mod[std::size_t(i)]) + 1.5f;
+      adaln_b_mod[std::size_t(i)] = float_to_bf16(v);
+    }
+    for (auto& [k, tv] : entries_m) {
+      if (k == adaln_b_key) tv.data = reinterpret_cast<const std::byte*>(adaln_b_mod.data());
+    }
+    const auto tmp_m = std::filesystem::temp_directory_path() /
+                       ("tela_vk_h3_mod_" + std::to_string(tela::os::process_id()) + ".safetensors");
+    tela::write_safetensors(tmp_m, entries_m, meta);
+    const auto dit_m = tela::h3_vk::Dit::load(ctx, tmp_m);
+    std::filesystem::remove(tmp_m, ec);
+
+    const auto av_mod = dit_m.forward_av_step(ctx, ops, lat, alat, txt, 1, 4, 4, 3, 1.0f, 0.92f, 12.0f, 3.0f);
+    double dv = 0.0, da = 0.0;
+    for (std::size_t i = 0; i < lat.size(); ++i) dv = std::max(dv, std::abs(double(av_mod.video[i] - step_b0.video[i])));
+    for (std::size_t i = 0; i < alat.size(); ++i) da = std::max(da, std::abs(double(av_mod.audio[i] - step_b0.audio[i])));
+    check_cond(dv > 1e-4 && da > 1e-4, "3-modality AdaLN text/audio slots had no effect on output");
+    std::printf("  PASS %-34s dv=%.5f da=%.5f\n", "h3_vk 3-modality AdaLN", dv, da);
+  }
   double av_vdiff = 0.0;
   for (std::size_t i = 0; i < o1.size(); ++i) av_vdiff = std::max(av_vdiff, std::abs(double(av1.video[i] - o1[i])));
   check_cond(av_vdiff > 1e-4, "h3_vk av audio tokens did not couple into joint attention");

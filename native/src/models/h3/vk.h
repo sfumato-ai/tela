@@ -5,12 +5,32 @@
 #include "kernels/vk/ops.h"
 #include "nn/vk.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace tela::h3_vk {
+
+inline constexpr float k_default_shift_video = 12.0f;
+inline constexpr float k_default_shift_audio = 3.0f;
+inline constexpr std::array<float, 7> k_default_sigmas = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
+
+struct PddBlend {
+  int start = 0;
+  int count = 1;
+  std::array<float, 64> weights{1.0f};
+};
+
+float shift_sigma(float sigma, float from, float to) noexcept;
+std::vector<float> pdd_grid(int pdd_steps, float flow_shift = k_default_shift_video);
+PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float cur_v, float next_v,
+                        float shift_from = k_default_shift_video, float shift_to = k_default_shift_video);
+std::vector<float> build_video_sigmas(const std::vector<float>& pdd_sigmas, int explicit_steps, float shift_video);
+std::vector<float> build_rope_cs(int l_text, int frames, int h_lat, int w_lat, int audio_streams, int audio_t,
+                                 int head_dim, std::span<const float> inv_freq);
 
 struct Config {
   int hidden = 0;
@@ -27,9 +47,10 @@ struct Config {
   int curve_dim = 0;
   int rope_freqs = 16;
   int pdd_steps = 1;
+  int pdd_audio_steps = 1;
   bool has_audio = false;
   int group_size = 256;
-  float rms_eps = 1e-6f;
+  float rms_eps = 1e-5f;
   vk_nn::WeightFormat format = vk_nn::WeightFormat::bf16;
   std::vector<float> pdd_sigmas;
 
@@ -44,6 +65,12 @@ struct Block {
   vk_nn::Linear qkv_bf16{}, out_bf16{}, fc1_bf16{}, fc2_bf16{};
   vk_nn::LinearW4A4 qkv_w4{}, out_w4{}, fc1_w4{}, fc2_w4{};
   bool is_w4a4 = false;
+};
+
+struct RefinerBlock {
+  vk::Buffer norm1_w{}, norm2_w{};
+  vk::Buffer q_norm_w{}, k_norm_w{};
+  vk_nn::Linear qkv{}, out{}, fc1{}, fc2{};
 };
 
 struct AvOutput {
@@ -77,6 +104,12 @@ class Dit {
                       int h_lat, int w_lat, int audio_t, float sigma = 1.0f, int pdd_step = 0,
                       const vk_ops::SparkParams* spark = nullptr) const;
 
+  AvOutput forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std::vector<float>& video_lat_cthw,
+                           const std::vector<float>& audio_lat_cst, const std::vector<float>& text_cond, int frames,
+                           int h_lat, int w_lat, int audio_t, float sigma, float sigma_next,
+                           float shift_video = k_default_shift_video, float shift_audio = k_default_shift_audio,
+                           const vk_ops::SparkParams* spark = nullptr) const;
+
  private:
   Config cfg_{};
   std::vector<float> curve_table_;
@@ -84,6 +117,8 @@ class Dit {
   vk_nn::Linear video_patch_proj_{};
   vk_nn::Linear audio_patch_proj_{};
   vk_nn::Linear condition_proj_{};
+  std::vector<RefinerBlock> refiner_blocks_;
+  vk::Buffer refiner_final_norm_{};
   vk::Buffer final_norm_{};
   vk_nn::Linear final_adaln_proj_{};
   vk_nn::Linear final_video_out_{};

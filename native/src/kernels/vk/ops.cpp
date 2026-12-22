@@ -1072,7 +1072,7 @@ void Kernels::record_groupnorm(vk::Batch& batch, vk::BufferBinding in, const vk:
 }
 
 void Kernels::record_patchify(vk::Batch& batch, vk::BufferBinding lat_f32, vk::BufferBinding tok_bf16, int frames,
-                              int channels, int h, int w, int patch) {
+                              int channels, int h, int w, int patch, bool cfhw) {
   if (frames <= 0 || channels <= 0 || h <= 0 || w <= 0 || patch <= 0 || (h % patch) != 0 || (w % patch) != 0) {
     throw std::invalid_argument("vk_ops::patchify: invalid dims");
   }
@@ -1082,7 +1082,7 @@ void Kernels::record_patchify(vk::Batch& batch, vk::BufferBinding lat_f32, vk::B
   require_bytes(lat_f32, std::size_t(frames) * channels * h * w * sizeof(float), "patchify", "lat");
   require_bytes(tok_bf16, std::size_t(tokens) * pdim * sizeof(std::uint16_t), "patchify", "tok");
   const PatchPush pc{std::uint32_t(frames), std::uint32_t(channels), std::uint32_t(h), std::uint32_t(w),
-                     std::uint32_t(patch), 0u};
+                     std::uint32_t(patch), cfhw ? 3u : 0u};
   const vk::BufferBinding dum = dummy_binding();
   const std::array<vk::BufferBinding, 4> bindings = {{lat_f32, tok_bf16, dum, dum}};
   batch.track(&patchify_bf16_);
@@ -1092,7 +1092,7 @@ void Kernels::record_patchify(vk::Batch& batch, vk::BufferBinding lat_f32, vk::B
 }
 
 void Kernels::record_unpatchify(vk::Batch& batch, vk::BufferBinding tok_bf16, vk::BufferBinding lat_f32, int frames,
-                                int channels, int h, int w, int patch) {
+                                int channels, int h, int w, int patch, bool cfhw) {
   if (frames <= 0 || channels <= 0 || h <= 0 || w <= 0 || patch <= 0 || (h % patch) != 0 || (w % patch) != 0) {
     throw std::invalid_argument("vk_ops::unpatchify: invalid dims");
   }
@@ -1102,7 +1102,7 @@ void Kernels::record_unpatchify(vk::Batch& batch, vk::BufferBinding tok_bf16, vk
   const std::size_t total = std::size_t(frames) * channels * h * w;
   require_bytes(lat_f32, total * sizeof(float), "unpatchify", "lat");
   const PatchPush pc{std::uint32_t(frames), std::uint32_t(channels), std::uint32_t(h), std::uint32_t(w),
-                     std::uint32_t(patch), 1u};
+                     std::uint32_t(patch), cfhw ? 4u : 1u};
   const vk::BufferBinding dum = dummy_binding();
   const std::array<vk::BufferBinding, 4> bindings = {{dum, dum, lat_f32, tok_bf16}};
   batch.track(&patchify_bf16_);

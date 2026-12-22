@@ -282,7 +282,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     text_emb2_.record(batch, ops, t0, ctx_tok, tlen, &arena);
 
     const vk::BufferBinding patch_tok = arena.alloc(std::size_t(rows) * pdim * sizeof(BF16));
-    ops.record_patchify(batch, vk_ops::whole(d_x1), patch_tok, frames, cfg_.in_channels, h_lat, w_lat, 2);
+    ops.record_patchify(batch, vk_ops::whole(d_x1), patch_tok, frames, cfg_.in_channels, h_lat, w_lat, 2, true);
     batch.barrier();
     patch_embed_.record(batch, ops, patch_tok, hidden, rows, &arena);
     if (d_lq.valid()) {
@@ -402,7 +402,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     batch.barrier();
     head_proj_.record(batch, ops, u_head, head_tok, rows, &arena);
     batch.barrier();
-    ops.record_unpatchify(batch, head_tok, vk_ops::whole(d_out), frames, cfg_.out_channels, h_lat, w_lat, 2);
+    ops.record_unpatchify(batch, head_tok, vk_ops::whole(d_out), frames, cfg_.out_channels, h_lat, w_lat, 2, true);
     batch.submit();
   }
 

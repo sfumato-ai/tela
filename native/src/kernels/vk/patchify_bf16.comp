@@ -13,7 +13,7 @@ layout(push_constant) uniform Push {
   uint h;
   uint w;
   uint patch_sz;
-  uint mode; // 0: patchify (f32 NCHW -> bf16 tokens); 1: unpatchify (bf16 tokens -> f32 NCHW); 2: nearest 2x upsample (f32 -> f32)
+  uint mode; // 0: patchify FCHW; 1: unpatchify FCHW; 2: nearest 2x upsample FCHW; 3: patchify CFHW; 4: unpatchify CFHW
 } pc;
 
 float read_bf16_in(uint idx) {
@@ -54,7 +54,8 @@ void main() {
   uint pdim = pc.channels * pc.patch_sz * pc.patch_sz;
   uint tokens = pc.frames * ph * pw;
 
-  if (pc.mode == 0u) {
+  if (pc.mode == 0u || pc.mode == 3u) {
+    bool is_cfhw = (pc.mode == 3u);
     uint pairs = pdim >> 1u;
     uint total_pairs = tokens * pairs;
     uint idx = gl_GlobalInvocationID.x;
@@ -79,10 +80,15 @@ void main() {
     uint dy1 = rem1 / pc.patch_sz;
     uint dx1 = rem1 - dy1 * pc.patch_sz;
 
-    uint s0 = ((f * pc.channels + c0) * pc.h + (py * pc.patch_sz + dy0)) * pc.w + (px * pc.patch_sz + dx0);
-    uint s1 = ((f * pc.channels + c1) * pc.h + (py * pc.patch_sz + dy1)) * pc.w + (px * pc.patch_sz + dx1);
+    uint s0 = is_cfhw
+                  ? (((c0 * pc.frames + f) * pc.h + (py * pc.patch_sz + dy0)) * pc.w + (px * pc.patch_sz + dx0))
+                  : (((f * pc.channels + c0) * pc.h + (py * pc.patch_sz + dy0)) * pc.w + (px * pc.patch_sz + dx0));
+    uint s1 = is_cfhw
+                  ? (((c1 * pc.frames + f) * pc.h + (py * pc.patch_sz + dy1)) * pc.w + (px * pc.patch_sz + dx1))
+                  : (((f * pc.channels + c1) * pc.h + (py * pc.patch_sz + dy1)) * pc.w + (px * pc.patch_sz + dx1));
     tok_words[idx] = f32_to_bf16_bits(lat_vals[s0]) | (f32_to_bf16_bits(lat_vals[s1]) << 16u);
   } else {
+    bool is_cfhw = (pc.mode == 4u);
     uint total = pc.frames * pc.channels * pc.h * pc.w;
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= total) return;
@@ -90,8 +96,8 @@ void main() {
     uint tmp = idx / pc.w;
     uint y = tmp % pc.h;
     tmp /= pc.h;
-    uint c = tmp % pc.channels;
-    uint f = tmp / pc.channels;
+    uint c = is_cfhw ? (tmp / pc.frames) : (tmp % pc.channels);
+    uint f = is_cfhw ? (tmp % pc.frames) : (tmp / pc.channels);
     uint py = y / pc.patch_sz;
     uint dy = y - py * pc.patch_sz;
     uint px = x / pc.patch_sz;

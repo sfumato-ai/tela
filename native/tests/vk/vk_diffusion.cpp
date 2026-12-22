@@ -223,6 +223,48 @@ void test_patch_upsample_rgb(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops,
   for (std::size_t i = 0; i < n; ++i) ref[i] = double(bf16_to_float(float_to_bf16(lat[i])));
   check_close("patchify+unpatchify roundtrip", download_vec<float>(ctx, drout, n), ref, 0.0, 0.0);
 
+  // Regression (Bug D): CFHW patchify/unpatchify must index ((c * f + fi) * h + y) * w + x.
+  {
+    constexpr int cf = 3, cc = 4, ch = 8, cw = 6, cp = 2;
+    const std::size_t cn = std::size_t(cf) * cc * ch * cw;
+    const auto clat = rand_f32(rng, cn, 1.0f);
+    const auto dclat = upload_vec(ctx, clat);
+    tela::vk::Buffer dctok(ctx, cn * sizeof(BF16), tela::vk::MemoryUsage::device_local);
+    tela::vk::Buffer dcout(ctx, cn * sizeof(float), tela::vk::MemoryUsage::device_local);
+    {
+      tela::vk::Batch batch(ctx);
+      ops.record_patchify(batch, tela::vk_ops::whole(dclat), tela::vk_ops::whole(dctok), cf, cc, ch, cw, cp, true);
+      batch.barrier();
+      ops.record_unpatchify(batch, tela::vk_ops::whole(dctok), tela::vk_ops::whole(dcout), cf, cc, ch, cw, cp, true);
+      batch.submit();
+    }
+    const int ph = ch / cp, pw = cw / cp, pdim = cc * cp * cp;
+    std::vector<double> tok_ref(cn);
+    for (int fi = 0; fi < cf; ++fi) {
+      for (int py = 0; py < ph; ++py) {
+        for (int px = 0; px < pw; ++px) {
+          const std::size_t t_idx = (std::size_t(fi) * ph + py) * pw + px;
+          for (int ci = 0; ci < cc; ++ci) {
+            for (int dy = 0; dy < cp; ++dy) {
+              for (int dx = 0; dx < cp; ++dx) {
+                const std::size_t d = (std::size_t(ci) * cp + dy) * cp + dx;
+                const std::size_t src = ((std::size_t(ci) * cf + fi) * ch + (py * cp + dy)) * cw + (px * cp + dx);
+                tok_ref[t_idx * pdim + d] = double(bf16_to_float(float_to_bf16(clat[src])));
+              }
+            }
+          }
+        }
+      }
+    }
+    const auto tok_got_bf16 = download_vec<BF16>(ctx, dctok, cn);
+    std::vector<float> tok_got(cn);
+    for (std::size_t i = 0; i < cn; ++i) tok_got[i] = bf16_to_float(tok_got_bf16[i]);
+    check_close("patchify CFHW tokens vs fp64", tok_got, tok_ref, 0.0, 0.0);
+    std::vector<double> cref(cn);
+    for (std::size_t i = 0; i < cn; ++i) cref[i] = double(bf16_to_float(float_to_bf16(clat[i])));
+    check_close("unpatchify CFHW roundtrip", download_vec<float>(ctx, dcout, cn), cref, 0.0, 0.0);
+  }
+
   tela::vk::Buffer dup(ctx, n * 4u * sizeof(float), tela::vk::MemoryUsage::device_local);
   {
     tela::vk::Batch batch(ctx);
