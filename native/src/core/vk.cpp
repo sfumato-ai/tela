@@ -757,14 +757,13 @@ void Buffer::fill_zero(Context& ctx, std::size_t bytes, std::size_t offset) {
     std::memset(static_cast<std::byte*>(mapped_) + offset, 0, len);
     return;
   }
-  if ((offset & 3u) != 0 || ((len & 3u) != 0 && offset + len != size_bytes_)) {
+  if ((offset & 3u) != 0 || (len & 3u) != 0) {
     const std::vector<std::uint8_t> zeros(len, 0u);
     upload(ctx, zeros.data(), len, offset);
     return;
   }
-  const VkDeviceSize vk_len = (offset + len == size_bytes_ && (len & 3u) != 0) ? VK_WHOLE_SIZE : static_cast<VkDeviceSize>(len);
   ctx.run_commands([&](VkCommandBuffer cmd) {
-    vkCmdFillBuffer(cmd, buffer_, static_cast<VkDeviceSize>(offset), vk_len, 0u);
+    vkCmdFillBuffer(cmd, buffer_, static_cast<VkDeviceSize>(offset), static_cast<VkDeviceSize>(len), 0u);
     cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
   });
@@ -853,9 +852,9 @@ void ComputePipeline::allocate_descriptor_slab(std::uint32_t count) {
   dsai.descriptorPool = pool;
   dsai.descriptorSetCount = count;
   dsai.pSetLayouts = layouts.data();
-  const std::size_t old_n = sets_.size();
-  sets_.resize(old_n + count);
-  TELA_VK_CHECK(vkAllocateDescriptorSets(device_, &dsai, sets_.data() + old_n));
+  std::vector<VkDescriptorSet> new_sets(count, VK_NULL_HANDLE);
+  TELA_VK_CHECK(vkAllocateDescriptorSets(device_, &dsai, new_sets.data()));
+  sets_.insert(sets_.end(), new_sets.begin(), new_sets.end());
 }
 
 ComputePipeline::~ComputePipeline() noexcept { reset(); }

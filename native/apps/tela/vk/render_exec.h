@@ -75,6 +75,19 @@ inline bool extend_uses_tail(const ExtendSpec& sp, bool is_latent) noexcept {
   return is_latent ? (sp.frame_index >= 0) : false;
 }
 
+inline std::span<const std::pair<std::string_view, std::int32_t>> h3_added_tokens() noexcept {
+  static constexpr std::array<std::pair<std::string_view, std::int32_t>, 7> k_tokens = {{
+      {"<d>", 151669},
+      {"</d>", 151670},
+      {"<|cutoff|>", 151671},
+      {"<|lyrics_start|>", 151672},
+      {"<|lyrics_end|>", 151673},
+      {"<|caption_start|>", 151674},
+      {"<|caption_end|>", 151675},
+  }};
+  return k_tokens;
+}
+
 inline int h3_round_up_frames(int frames) {
   if (frames <= 1) return 1;
   const int rem = (5 - (frames % 17) + 17) % 17;

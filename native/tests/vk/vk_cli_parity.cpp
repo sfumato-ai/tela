@@ -543,6 +543,16 @@ void test_cli_binary(const fs::path& bin) {
         require(r2 && r2->status == 403, "POST /v1/quantize rejects local paths without --allow-local-paths");
         auto r3 = cli.Post("/v1/render", R"({"checkpoint":"/etc/passwd","output":"/tmp/x.png"})", "application/json");
         require(r3 && r3->status == 403, "POST /v1/render rejects local paths without --allow-local-paths");
+        auto r4 = cli.Post("/v1/images/generations", R"({"prompt":"hi","model":"/etc/passwd"})", "application/json");
+        require(r4 && (r4->status == 400 || r4->status == 403),
+                "POST /v1/images/generations rejects local model path without --allow-local-paths");
+        auto r5 = cli.Post("/v1/images/generations", R"({"prompt":"hi","model":"https://example.com/a.safetensors"})",
+                           "application/json");
+        require(r5 && (r5->status == 400 || r5->status == 403),
+                "POST /v1/images/generations rejects remote URL in model field");
+        auto r6 = cli.Post("/v1/videos", R"({"prompt":"hi","model":"/etc/passwd"})", "application/json");
+        require(r6 && (r6->status == 400 || r6->status == 403),
+                "POST /v1/videos rejects local model path without --allow-local-paths");
       }
       {
         auto r = cli.Post("/free", "", "application/json");

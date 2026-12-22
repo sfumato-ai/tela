@@ -41,9 +41,9 @@ float decode_ue4m3(uint code) {
 }
 
 float read_nvfp4_b(uint row, uint col, uint blocks_per_row) {
-  uint idx = row * pc.k + col;
-  uint word = b_words[idx >> 3u];
-  uint code = (word >> ((idx & 7u) * 4u)) & 0xFu;
+  uint row_words = (pc.k + 7u) >> 3u;
+  uint word = b_words[row * row_words + (col >> 3u)];
+  uint code = (word >> ((col & 7u) * 4u)) & 0xFu;
 
   uint bs_idx = row * blocks_per_row + (col >> 4u);
   uint bs_word = bs_words[bs_idx >> 2u];

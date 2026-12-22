@@ -452,7 +452,8 @@ void Kernels::record_gemm_int4(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
   if ((n % 2) != 0) throw std::invalid_argument("vk_ops::gemm_int4: n must be even for packed BF16 output");
 
   const std::size_t groups_per_row = div_up_u32(std::uint32_t(k), std::uint32_t(group_size));
-  const std::size_t b_need = div_up_u32(std::uint32_t(std::size_t(n) * std::size_t(k)), 8u) * sizeof(std::uint32_t);
+  const std::size_t row_words = div_up_u32(std::uint32_t(k), 8u);
+  const std::size_t b_need = std::size_t(n) * row_words * sizeof(std::uint32_t);
   require_bytes(a, std::size_t(m) * std::size_t(k) * sizeof(std::uint16_t), "gemm_int4", "a");
   require_bytes(b_i4, b_need, "gemm_int4", "b_i4");
   require_bytes(scale, std::size_t(n) * groups_per_row * sizeof(float), "gemm_int4", "scale");
@@ -475,7 +476,8 @@ void Kernels::record_gemm_nvfp4(vk::Batch& batch, vk::BufferBinding a, vk::Buffe
   if ((n % 2) != 0) throw std::invalid_argument("vk_ops::gemm_nvfp4: n must be even for packed BF16 output");
 
   const std::size_t blocks_per_row = div_up_u32(std::uint32_t(k), 16u);
-  const std::size_t b_need = div_up_u32(std::uint32_t(std::size_t(n) * std::size_t(k)), 8u) * sizeof(std::uint32_t);
+  const std::size_t row_words = div_up_u32(std::uint32_t(k), 8u);
+  const std::size_t b_need = std::size_t(n) * row_words * sizeof(std::uint32_t);
   const std::size_t bs_need =
       div_up_u32(std::uint32_t(std::size_t(n) * blocks_per_row), 4u) * sizeof(std::uint32_t);
   require_bytes(a, std::size_t(m) * std::size_t(k) * sizeof(std::uint16_t), "gemm_nvfp4", "a");

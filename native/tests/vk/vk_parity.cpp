@@ -368,7 +368,7 @@ void test_audio_vae_encoder_gpu(vk::Context& ctx, vk_ops::Kernels& ops, const fs
     tensors.push_back({std::move(name), {Dtype::f32, std::move(shape), store.back().data(), store.back().size(), 0}});
   };
 
-  constexpr int C0 = 4, C1 = 8, LatC = 4, Stride = 2;
+  constexpr int C0 = 4, C1 = 64, LatC = 4, Stride = 2;
   add_f32("latents_mean", {LatC}, 0.0f);
   add_f32("latents_std", {LatC}, 1.0f);
   add_f32("encoder.block.0.weight", {C0, 1, 3}, 0.05f);

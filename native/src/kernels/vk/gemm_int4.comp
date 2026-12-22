@@ -23,9 +23,9 @@ float read_bf16_a(uint idx) {
 }
 
 float read_i4_b(uint row, uint col, uint groups_per_row) {
-  uint idx = row * pc.k + col;
-  uint word = b_words[idx >> 3u];
-  int shift = int((idx & 7u) * 4u);
+  uint row_words = (pc.k + 7u) >> 3u;
+  uint word = b_words[row * row_words + (col >> 3u)];
+  int shift = int((col & 7u) * 4u);
   int q = bitfieldExtract(int(word), shift, 4);
   uint g = col / pc.group_size;
   return float(q) * scales[row * groups_per_row + g];

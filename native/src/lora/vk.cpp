@@ -238,6 +238,7 @@ void record_branches(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, c
     ops.record_gemm_bf16(batch, mid, vk_ops::whole(br.up), nullptr, dlt, rows, br.out_features, br.rank);
     batch.barrier();
     ops.record_gated_add_bf16(batch, y, dlt, vk_ops::whole(br.scale_vec), rows, br.out_features, false);
+    batch.barrier();
   }
 }
 

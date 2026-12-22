@@ -581,7 +581,9 @@ std::vector<float> Encoder::encode_pcm(vk::Context& ctx, vk_ops::Kernels& ops, c
   std::vector<float> qkv(std::size_t(rows) * 3 * w);
   host_linear_f32(n1.data(), qkv_w_.data(), qkv_b_.data(), qkv.data(), rows, 3 * w, w);
 
-  const int attn_heads = (w >= 16 * c && (w % (16 * c)) == 0) ? 16 : std::max(1, w / c);
+  const int attn_heads = (w >= 256 && (w % 256) == 0 && (256 % c) == 0)
+                             ? (w / 256)
+                             : ((w >= 8 * c && (w % (8 * c)) == 0) ? 8 : std::max(1, w / c));
   const int hdim = std::max(1, w / attn_heads);
   const int pool = std::max(1, hdim / c);
   const float scale = 1.0f / std::sqrt(float(hdim));

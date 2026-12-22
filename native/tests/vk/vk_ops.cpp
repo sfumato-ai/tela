@@ -404,10 +404,14 @@ void test_gemm_int4(Context& ctx, Kernels& k, std::mt19937& rng, int m, int n, i
   std::vector<std::int8_t> b_q(std::size_t(n) * std::size_t(cols_k));
   for (auto& x : b_q) x = static_cast<std::int8_t>(qdist(rng));
 
-  const std::size_t b_words = (b_q.size() + 7u) / 8u;
-  std::vector<std::uint32_t> b_packed(b_words, 0u);
-  for (std::size_t i = 0; i < b_q.size(); ++i) {
-    b_packed[i >> 3u] |= (std::uint32_t(b_q[i]) & 0xFu) << ((i & 7u) * 4u);
+  const std::size_t row_words = (std::size_t(cols_k) + 7u) / 8u;
+  std::vector<std::uint32_t> b_packed(std::size_t(n) * row_words, 0u);
+  for (int row = 0; row < n; ++row) {
+    for (int col = 0; col < cols_k; ++col) {
+      const std::int8_t v = b_q[std::size_t(row) * cols_k + col];
+      b_packed[std::size_t(row) * row_words + (std::size_t(col) >> 3u)] |=
+          (std::uint32_t(v) & 0xFu) << ((std::size_t(col) & 7u) * 4u);
+    }
   }
   const auto scales = rand_f32(rng, std::size_t(n) * std::size_t(groups_per_row), 0.01f, 0.08f);
   const auto bias = with_bias ? rand_bf16(rng, std::size_t(n), -0.5f, 0.5f) : std::vector<std::uint16_t>{};
@@ -456,10 +460,14 @@ void test_gemm_nvfp4(Context& ctx, Kernels& k, std::mt19937& rng, int m, int n, 
   for (auto& x : codes) x = static_cast<std::uint8_t>(e2m1_dist(rng));
   for (auto& x : bscales) x = static_cast<std::uint8_t>(ue4m3_dist(rng));
 
-  const std::size_t b_words = (codes.size() + 7u) / 8u;
-  std::vector<std::uint32_t> b_packed(b_words, 0u);
-  for (std::size_t i = 0; i < codes.size(); ++i) {
-    b_packed[i >> 3u] |= (std::uint32_t(codes[i]) & 0xFu) << ((i & 7u) * 4u);
+  const std::size_t row_words = (std::size_t(cols_k) + 7u) / 8u;
+  std::vector<std::uint32_t> b_packed(std::size_t(n) * row_words, 0u);
+  for (int row = 0; row < n; ++row) {
+    for (int col = 0; col < cols_k; ++col) {
+      const std::uint8_t v = codes[std::size_t(row) * cols_k + col];
+      b_packed[std::size_t(row) * row_words + (std::size_t(col) >> 3u)] |=
+          (std::uint32_t(v) & 0xFu) << ((std::size_t(col) & 7u) * 4u);
+    }
   }
   const std::size_t bs_words = (bscales.size() + 3u) / 4u;
   std::vector<std::uint32_t> bs_packed(bs_words, 0u);
@@ -857,6 +865,15 @@ void test_conv1d_add_out_bias_and_add_row(Context& ctx, Kernels& k, std::mt19937
   std::vector<std::uint16_t> got_r(dst_h.size());
   dd.download(ctx, got_r.data(), got_r.size() * 2);
   check_close_bf16("add_row_bf16 19x64", got_r, rref, 0.02, 0.005);
+
+  Buffer d_odd(ctx, 13u, MemoryUsage::device_local);
+  const std::vector<std::uint8_t> dirty(13u, 0xA5u);
+  d_odd.upload(ctx, dirty.data(), dirty.size());
+  d_odd.fill_zero(ctx);
+  std::vector<std::uint8_t> cleared(13u, 0xFFu);
+  d_odd.download(ctx, cleared.data(), cleared.size());
+  for (std::uint8_t byte : cleared) check_cond(byte == 0u, "fill_zero left trailing non-4-byte bytes unzeroed");
+  std::printf("  PASS %-32s bytes=13\n", "Buffer::fill_zero unaligned tail");
 }
 
 }
@@ -886,8 +903,10 @@ int main() {
   test_gemm_int8_coop(ctx, kernels, rng);
   test_gemm_int4(ctx, kernels, rng, 21, 64, 64, 32, false, "gemm_int4 g=32 21x64x64");
   test_gemm_int4(ctx, kernels, rng, 13, 34, 72, 16, true, "gemm_int4 g=16 13x34x72+bias");
+  test_gemm_int4(ctx, kernels, rng, 9, 18, 18, 6, true, "gemm_int4 odd-k 9x18x18+bias");
   test_gemm_nvfp4(ctx, kernels, rng, 19, 64, 64, false, "gemm_nvfp4 19x64x64");
   test_gemm_nvfp4(ctx, kernels, rng, 11, 34, 48, true, "gemm_nvfp4 11x34x48+bias");
+  test_gemm_nvfp4(ctx, kernels, rng, 7, 16, 18, true, "gemm_nvfp4 odd-k 7x16x18+bias");
   test_gemm_fp16_and_coop(ctx, kernels, rng);
   test_rmsnorm(ctx, kernels, rng, 7, 128, false, false, false, "rmsnorm_bf16 plain");
   test_rmsnorm(ctx, kernels, rng, 9, 514, true, false, false, "rmsnorm_bf16 weighted 514");

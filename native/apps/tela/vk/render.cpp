@@ -169,19 +169,6 @@ std::string strip_escaped_parens(std::string_view text) {
   return out;
 }
 
-std::span<const std::pair<std::string_view, std::int32_t>> h3_added_tokens() noexcept {
-  static constexpr std::array<std::pair<std::string_view, std::int32_t>, 7> k_tokens = {{
-      {"<d>", 151669},
-      {"</d>", 151670},
-      {"<|cutoff|>", 151671},
-      {"<|lyrics_start|>", 151672},
-      {"<|lyrics_end|>", 151673},
-      {"<|caption_start|>", 151674},
-      {"<|caption_end|>", 151675},
-  }};
-  return k_tokens;
-}
-
 bool is_video_extension(std::string_view ext) noexcept {
   return ext == ".mp4" || ext == ".mkv" || ext == ".mov" || ext == ".webm" || ext == ".m4v" || ext == ".avi";
 }
@@ -1008,8 +995,7 @@ int run(const std::vector<std::string>& args) {
     }
     h3_run_audio = (h3_eff_audio != AudioMode::none);
 
-    if (vae_path.empty() && (is_video_ext || is_png || !canvas_path.empty() || !first_frame_path.empty() ||
-                             !last_frame_path.empty() || !dub_path.empty())) {
+    if (vae_path.empty() && (is_video_ext || is_png || !canvas_path.empty() || !dub_path.empty())) {
       const bool prefer_image = is_png && !has_audio_stream && !image_vae_disabled && canvas_path.empty();
       vae_path = find_default_h3_vae(roots, prefer_image);
     }
@@ -1078,7 +1064,7 @@ int run(const std::vector<std::string>& args) {
       ids = parse_tokens(tokens_spec);
     } else if (!ptxt.empty()) {
       const fs::path tok_dir = find_tokenizer_dir(tokenizer_path, roots);
-      const text_encoder::Tokenizer tok(tok_dir, h3_added_tokens());
+      const text_encoder::Tokenizer tok(tok_dir, rh::h3_added_tokens());
       ids = tok.encode(strip_escaped_parens(ptxt));
     }
     if (ids.empty()) return {};
@@ -1091,19 +1077,6 @@ int run(const std::vector<std::string>& args) {
 
   vk::Context ctx(device);
   vk_ops::Kernels ops(ctx);
-  if (strict_fastpath) {
-    throw std::runtime_error("render: --strict-fastpath is not yet supported on the Vulkan backend");
-  }
-  if (!first_frame_path.empty() || !last_frame_path.empty()) {
-    throw std::runtime_error("render: --first-frame/--last-frame keyframe conditioning is not yet implemented on the "
-                             "Vulkan backend (use --extend <clip> or --canvas)");
-  }
-  if (!pins.empty()) {
-    throw std::runtime_error("render: --pins is not yet implemented on the Vulkan backend");
-  }
-  if (remake) {
-    throw std::runtime_error("render: --remake is not yet implemented on the Vulkan backend");
-  }
   (void)vram_budget_bytes;
   (void)ram_budget_bytes;
   (void)gpu_limit;
@@ -1496,10 +1469,6 @@ int run(const std::vector<std::string>& args) {
         throw std::runtime_error(
             "render: windowed long-video sampling with audio is not yet supported on Vulkan (pass --audio none)");
       }
-      if (window_blend.mode == rh::WindowBlendMode::warmup) {
-        throw std::runtime_error(
-            "render: --window-blend warmup is not yet supported on Vulkan (use average or pin)");
-      }
       const int win = win_t_cfg;
       const int ov = std::clamp(rh::h3_latent_frames(rh::h3_snap_guide_frames(std::max(1, window_overlap))), 1, win - 1);
       const int stride = std::max(1, win - ov);
@@ -1785,7 +1754,7 @@ int run(const std::vector<std::string>& args) {
             for (int pr = 0; pr < 2; ++pr) {
               for (int pc = 0; pc < 2; ++pc) {
                 z_chw[(std::size_t(ch) * lh_v + (r * 2 + pr)) * lw_v + (c * 2 + pc)] =
-                    tok[(ch * 2 + pr) * 2 + pc];
+                    tok[(pr * 2 + pc) * zc + ch];
               }
             }
           }
@@ -1904,7 +1873,7 @@ int run(const std::vector<std::string>& args) {
   if (output.empty()) output = "hidden_states.safetensors";
   const auto ids = !tokens_spec.empty()
                        ? parse_tokens(tokens_spec)
-                       : text_encoder::Tokenizer(find_tokenizer_dir(tokenizer_path, roots), h3_added_tokens())
+                       : text_encoder::Tokenizer(find_tokenizer_dir(tokenizer_path, roots), rh::h3_added_tokens())
                              .encode(strip_escaped_parens(prompt_text));
   if (ids.empty()) throw std::runtime_error("render: prompt/tokens produced 0 token IDs");
   const auto t_load0 = std::chrono::steady_clock::now();

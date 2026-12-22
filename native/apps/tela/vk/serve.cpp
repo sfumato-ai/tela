@@ -361,8 +361,19 @@ struct ServerState {
 
   fs::path resolve_ckpt(const std::string& requested) const {
     if (requested.empty()) return checkpoint;
-    fs::path p = parse::path_from_utf8(requested);
+    if (fetch::is_url(requested)) {
+      throw std::runtime_error("remote URLs are not allowed in HTTP model fields");
+    }
+    const fs::path p = parse::path_from_utf8(requested);
+    if (has_parent_traversal(p)) {
+      throw std::runtime_error("path traversal ('..') is not allowed");
+    }
     if (allow_local_paths && fs::is_regular_file(p)) return p;
+    if (!allow_local_paths && (p.is_absolute() || p.has_parent_path() ||
+                               requested.find('/') != std::string::npos ||
+                               requested.find('\\') != std::string::npos)) {
+      throw std::runtime_error("local filesystem paths require --allow-local-paths");
+    }
     return parse::resolve_model(p, "diffusion_models", roots, "checkpoint", true, false);
   }
 
@@ -400,7 +411,7 @@ struct ServerState {
         if (tok_dir.empty()) {
           throw std::runtime_error("serve: H3 prompt encoding requires --tokenizer <qwen2-tokenizer>");
         }
-        const text_encoder::Tokenizer tok(tok_dir);
+        const text_encoder::Tokenizer tok(tok_dir, vk_render_helpers::h3_added_tokens());
         const std::vector<std::int32_t> ids = tok.encode(prompt);
         const auto enc = qwen3vl_vk::Encoder::load(*ctx, te, parse_weight_format(quant), group_size);
         const std::vector<BF16> hid = enc.encode(*ctx, *ops, ids);
@@ -409,7 +420,8 @@ struct ServerState {
       }
       const auto dit = h3_vk::Dit::load(*ctx, ckpt);
       const int lc = dit.config().video_in / 4;
-      const int h3_lat_t = (out_ext == ".mp4")
+      const bool is_img_out = (out_ext == ".png" || out_ext == ".jpg" || out_ext == ".jpeg" || out_ext == ".webp");
+      const int h3_lat_t = (frames > 1 && !is_img_out)
                                ? vk_render_helpers::h3_latent_frames(vk_render_helpers::h3_round_up_frames(frames))
                                : 1;
       const int lh = std::max(2, (h / 16 / 2) * 2), lw = std::max(2, (w / 16 / 2) * 2);
@@ -993,6 +1005,7 @@ int run(const std::vector<std::string>& args) {
       job.id = "vid_" + std::to_string(state.id_seq.fetch_add(1));
       job.prompt = body.value("prompt", "");
       job.model = body.value("model", "");
+      if (!job.model.empty()) (void)state.resolve_ckpt(job.model);
       if (body.contains("size") && body["size"].is_string()) {
         std::tie(job.width, job.height) = vk_flags::parse_size_spec(body["size"].get<std::string>());
       } else {
