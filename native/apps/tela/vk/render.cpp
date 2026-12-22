@@ -683,7 +683,8 @@ int run(const std::vector<std::string>& args) {
     if (j.contains("options") && j["options"].is_array()) {
       for (const auto& o : j["options"]) {
         if (!o.is_string()) continue;
-        const auto sp = parse::split_pair(o.get<std::string>(), true);
+        const std::string raw_opt = o.get<std::string>();
+        const auto sp = parse::split_pair(raw_opt, true);
         apply_kv(sp.key, std::string(sp.value));
       }
     }

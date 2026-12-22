@@ -49,6 +49,7 @@ std::vector<BF16> rand_bf16(std::mt19937& rng, std::size_t n, float scale = 0.5f
 }
 
 std::vector<float> rand_f32(std::mt19937& rng, std::size_t n, float scale = 1.0f) {
+  if (scale <= 0.0f) return std::vector<float>(n, 0.0f);
   std::normal_distribution<float> dist(0.0f, scale);
   std::vector<float> out(n);
   for (float& v : out) v = dist(rng);

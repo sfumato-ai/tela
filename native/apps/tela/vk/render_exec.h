@@ -150,7 +150,8 @@ inline MetadataMode parse_metadata_mode(std::string_view raw) {
 }
 
 inline WindowBlendSpec parse_window_blend(std::string_view raw) {
-  const auto parts = parse::split(parse::ascii_lower(parse::trim(raw)), ':');
+  const std::string low = parse::ascii_lower(parse::trim(raw));
+  const auto parts = parse::split(low, ':');
   if (parts.empty() || parts[0].empty()) throw std::runtime_error("render: --window-blend is empty");
   WindowBlendSpec wb;
   if (parts[0] == "auto") wb.mode = WindowBlendMode::auto_;
