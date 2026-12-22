@@ -1,4 +1,5 @@
 #include "commands.h"
+#include "render_exec.h"
 
 #include "core/dtype.h"
 #include "core/fetch.h"
@@ -72,38 +73,6 @@ fs::path find_video_vae_default(std::span<const parse::ModelRoot> roots) {
 fs::path find_audio_vae_default(std::span<const parse::ModelRoot> roots) {
   static constexpr std::array<std::string_view, 1> k_order = {"minimax_h3_audio_vae_fp32.safetensors"};
   return parse::find_first_file(roots, "vae", k_order);
-}
-
-std::vector<std::uint8_t> resize_rgb_bilinear(const std::uint8_t* src, int frames, int sh, int sw, int dh, int dw) {
-  if (sh == dh && sw == dw) {
-    return std::vector<std::uint8_t>(src, src + std::size_t(frames) * sh * sw * 3u);
-  }
-  std::vector<std::uint8_t> dst(std::size_t(frames) * dh * dw * 3u);
-  for (int f = 0; f < frames; ++f) {
-    const std::uint8_t* sf = src + std::size_t(f) * sh * sw * 3u;
-    std::uint8_t* df = dst.data() + std::size_t(f) * dh * dw * 3u;
-    for (int y = 0; y < dh; ++y) {
-      const float fy = (float(y) + 0.5f) * float(sh) / float(dh) - 0.5f;
-      const int y0 = std::clamp(int(std::floor(fy)), 0, sh - 1);
-      const int y1 = std::min(y0 + 1, sh - 1);
-      const float wy = std::clamp(fy - float(y0), 0.0f, 1.0f);
-      for (int x = 0; x < dw; ++x) {
-        const float fx = (float(x) + 0.5f) * float(sw) / float(dw) - 0.5f;
-        const int x0 = std::clamp(int(std::floor(fx)), 0, sw - 1);
-        const int x1 = std::min(x0 + 1, sw - 1);
-        const float wx = std::clamp(fx - float(x0), 0.0f, 1.0f);
-        for (int c = 0; c < 3; ++c) {
-          const float v00 = float(sf[(std::size_t(y0) * sw + x0) * 3u + c]);
-          const float v01 = float(sf[(std::size_t(y0) * sw + x1) * 3u + c]);
-          const float v10 = float(sf[(std::size_t(y1) * sw + x0) * 3u + c]);
-          const float v11 = float(sf[(std::size_t(y1) * sw + x1) * 3u + c]);
-          const float v = (v00 * (1.0f - wx) + v01 * wx) * (1.0f - wy) + (v10 * (1.0f - wx) + v11 * wx) * wy;
-          df[(std::size_t(y) * dw + x) * 3u + c] = static_cast<std::uint8_t>(std::clamp(int(std::lrint(v)), 0, 255));
-        }
-      }
-    }
-  }
-  return dst;
 }
 
 }
@@ -295,7 +264,7 @@ int run(const std::vector<std::string>& args) {
       int dst_h = target_h > 0 ? target_h : media.height;
       dst_w = std::max(align, (dst_w / align) * align);
       dst_h = std::max(align, (dst_h / align) * align);
-      auto rgb = resize_rgb_bilinear(media.frames.data(), media.count, media.height, media.width, dst_h, dst_w);
+      auto rgb = vk_render_helpers::resize_rgb(media.frames.data(), media.count, media.height, media.width, dst_h, dst_w);
       if (!mask_spec.empty()) {
         const auto m = engine::inpaint::load_mask(mask_spec, media.count, dst_h, dst_w, 24.0);
         for (std::size_t i = 0; i < m.size(); ++i) {

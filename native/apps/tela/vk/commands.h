@@ -50,7 +50,6 @@ void save_diffusion_output(const diffusion_vk::RenderOutput& out, const std::fil
                            std::string_view metadata_json = {}, const engine::VideoEncodeOptions& encode = {});
 
 namespace decode { int run(const std::vector<std::string>& args); }
-namespace pull { int run(const std::vector<std::string>& args); }
 namespace quantize { int run(const std::vector<std::string>& args); }
 namespace refmod { int run(const std::vector<std::string>& args); }
 namespace render { int run(const std::vector<std::string>& args); }

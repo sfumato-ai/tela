@@ -166,3 +166,16 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--------------------------------------------------------------------------------
+8. Khronos Vulkan Headers & Loader (Apache License 2.0)
+--------------------------------------------------------------------------------
+Linked dynamically when built with -DTELA_BACKEND=vulkan (system libvulkan.so /
+vulkan-1.dll; SPIR-V shaders compiled at build time via glslc / glslangValidator).
+Upstream: https://github.com/KhronosGroup/Vulkan-Headers
+
+Copyright (c) The Khronos Group Inc.
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+these files except in compliance with the License. You may obtain a copy of the
+License at:
+  https://www.apache.org/licenses/LICENSE-2.0

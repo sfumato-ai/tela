@@ -111,8 +111,8 @@ def _vulkan_flags() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     decode_vk = decode_vk[decode_vk.index("int run(") :]
     vk_decode = _extract_key_eq_checks(decode_vk, ("key",))
 
-    pull_vk = _read("native/apps/tela/vk/pull.cpp")
-    pull_vk = pull_vk[pull_vk.index("namespace pull") :]
+    pull_vk = _read("native/apps/tela/pull.cpp")
+    pull_vk = pull_vk[pull_vk.index("PullCli parse_args") : pull_vk.index("void print_list")]
     vk_pull = _extract_key_eq_checks(pull_vk, ("key",))
 
     quant_vk = _read("native/apps/tela/vk/quantize.cpp")

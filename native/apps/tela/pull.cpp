@@ -1,11 +1,15 @@
 #include "pull.h"
 
+#ifdef TELA_BACKEND_VULKAN
+#include "vk/flags.h"
+#else
 #include "cli.h"
+#include "engine/options.h"
+#include "gpu/profile.h"
+#endif
 #include "core/fetch.h"
 #include "core/os.h"
 #include "core/parse.h"
-#include "engine/options.h"
-#include "gpu/profile.h"
 
 #include <nlohmann/json.hpp>
 
@@ -254,7 +258,11 @@ void require_no_value(const std::string& key, const std::optional<std::string>& 
 
 PullCli parse_args(const std::vector<std::string>& args) {
   PullCli cli;
+#ifdef TELA_BACKEND_VULKAN
+  for (vk_flags::FlagCursor cur{args, "pull", 0, false}; !cur.done();) {
+#else
   for (FlagCursor cur{args, 0, false}; !cur.done();) {
+#endif
     if (cur.peek()) {
       const std::string next = cur.args[cur.i++];
       if (!cli.recipe.empty()) bad("pull: expected one recipe, got '" + cli.recipe + "' and '" + next + "'");
@@ -332,12 +340,17 @@ std::string detect_arch(const GpuSpec& gpu) {
     case GpuMode::off: return {};
     case GpuMode::pinned: return arch_name(gpu.cc);
     case GpuMode::auto_detect:
+#ifdef TELA_BACKEND_VULKAN
+      std::printf("pull: Vulkan backend active, keeping the recipe defaults\n");
+      return {};
+#else
       try {
         return arch_name(gpu::read(0).cc);
       } catch (const std::exception&) {
         std::printf("pull: no CUDA device on this host, keeping the recipe defaults\n");
         return {};
       }
+#endif
   }
   return {};
 }
@@ -474,11 +487,35 @@ std::string human_bytes(std::uint64_t bytes) {
 
 std::filesystem::path recipes_path() {
   if (const std::string env(parse::trim(os::env_var("TELA_RECIPES"))); !env.empty()) return parse::path_from_utf8(env);
+#ifdef TELA_BACKEND_VULKAN
+  std::error_code ec;
+  const fs::path exe = os::executable_dir();
+  if (!exe.empty()) {
+    for (const char* rel : {"presets/recipes.json", "../presets/recipes.json", "../../presets/recipes.json",
+                            "../../native/presets/recipes.json", "../native/presets/recipes.json"}) {
+      const fs::path cand = exe / rel;
+      if (fs::is_regular_file(cand, ec)) return fs::weakly_canonical(cand, ec);
+    }
+  }
+#ifdef TELA_ASSETS_DIR
+  if (const fs::path cand = parse::path_from_utf8(TELA_ASSETS_DIR) / "../presets/recipes.json";
+      fs::is_regular_file(cand, ec)) {
+    return fs::weakly_canonical(cand, ec);
+  }
+#endif
+  for (const char* rel : {"native/presets/recipes.json", "presets/recipes.json"}) {
+    const fs::path cand = fs::current_path(ec) / rel;
+    if (fs::is_regular_file(cand, ec)) return fs::weakly_canonical(cand, ec);
+  }
+  throw std::runtime_error("pull: recipes.json was not found next to the binary (presets/) or under TELA_ASSETS_DIR; "
+                           "set TELA_RECIPES to point at it explicitly");
+#else
   const fs::path found = engine::find_data_file("recipes.json", os::executable_dir());
   if (found.empty())
     throw std::runtime_error("pull: recipes.json was not found next to the binary (presets/) or under TELA_ASSETS_DIR; "
                              "set TELA_RECIPES to point at it explicitly");
   return found;
+#endif
 }
 
 bool existing_matches(const Variant& variant, const std::filesystem::path& dest) {

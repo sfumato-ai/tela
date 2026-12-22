@@ -151,6 +151,12 @@ float border_ramp(int x, int y, const CropPlan& plan) {
 
 }
 
+bool is_image_path(const std::filesystem::path& path) {
+  const std::string ext = parse::ascii_lower(path.extension().string());
+  constexpr std::array<std::string_view, 5> k_exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp"};
+  return std::find(k_exts.begin(), k_exts.end(), ext) != k_exts.end();
+}
+
 MaskSpec parse_mask_spec(std::string_view key, std::string_view value) {
   const std::string low = parse::ascii_lower(value);
   if (low.empty() || low == "off" || low == "none") return {};

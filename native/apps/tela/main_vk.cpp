@@ -3,6 +3,7 @@
 #include "core/parse.h"
 #include "core/vk.h"
 #include "engine/media.h"
+#include "pull.h"
 #include "tela/engine.h"
 #include "vk/commands.h"
 #include "vk/flags.h"
@@ -285,7 +286,7 @@ int main(int argc, char** argv) {
     const std::vector<std::string> rest(args.begin() + static_cast<std::ptrdiff_t>(cmd_i + 1), args.end());
     if (cmd == "doctor") return run_doctor(rest);
     if (cmd == "decode") return tela::cli::vk_cmd::decode::run(rest);
-    if (cmd == "pull") return tela::cli::vk_cmd::pull::run(rest);
+    if (cmd == "pull") return tela::cli::pull::run(rest);
     if (cmd == "quantize") return tela::cli::vk_cmd::quantize::run(rest);
     if (cmd == "refmod") return tela::cli::vk_cmd::refmod::run(rest);
     if (cmd == "render") return tela::cli::vk_cmd::render::run(rest);
