@@ -349,6 +349,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/models/ideogram4/vae_vk.cpp
     src/models/h3/av_latent.cpp
     src/models/h3/refmod_vk.cpp
+    src/models/h3/tae_vk.cpp
     src/models/h3/vk.cpp
     src/models/h3/vae_vk.cpp
     src/models/h3/audio_vae_vk.cpp
@@ -367,6 +368,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
 
   add_executable(tela-cli
     apps/tela/main_vk.cpp
+    apps/tela/preview.cpp
     apps/tela/pull.cpp
     apps/tela/vk/decode.cpp
     apps/tela/vk/quantize.cpp

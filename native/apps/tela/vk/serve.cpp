@@ -1,4 +1,5 @@
 #include "commands.h"
+#include "preview.h"
 #include "render_exec.h"
 
 #include "core/dtype.h"
@@ -8,6 +9,7 @@
 #include "core/safetensors.h"
 #include "core/vk.h"
 #include "engine/media.h"
+#include "engine/preview_options.h"
 #include "kernels/vk/ops.h"
 #include "models/common/guidance_vk.h"
 #include "models/common/sampler_vk.h"
@@ -15,6 +17,7 @@
 #include "models/diffusion_vk.h"
 #include "models/h3/audio_vae_vk.h"
 #include "models/h3/av_latent.h"
+#include "models/h3/tae_vk.h"
 #include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
 #include "models/ideogram4/vae_vk.h"
@@ -62,6 +65,7 @@ using json = nlohmann::json;
 constexpr std::string_view k_serve_usage =
     "usage: tela serve [--models <dir>] [--checkpoint <file>] [--port 8765 | --listen 127.0.0.1:8765]\n"
     "                  [--device <n>] [--quant <part>=<type> ...] [--group-size <n>]\n"
+    "                  [--preview <auto|on|off|linear|vae|path>[:fps=<N>]]\n"
     "                  [--allow-local-paths] [--allow-legacy-render] [--cors-origin <origin>]\n"
     "                  [--work-dir <dir>] [--max-body-mb <n>] [--max-queue <n>] [--max-work-mb <n>]\n"
     "                  [--job-ttl-s <n>] [--idle-unload-seconds <n>] [--start-free] [--log-format text|json]\n"
@@ -77,6 +81,25 @@ std::atomic<bool> g_stop_requested{false};
 
 void handle_signal(int) noexcept {
   g_stop_requested.store(true, std::memory_order_relaxed);
+}
+
+std::string parse_http_preview_field(const json& body) {
+  if (!body.contains("preview")) return {};
+  std::string raw_prev;
+  if (body["preview"].is_boolean()) {
+    raw_prev = body["preview"].get<bool>() ? "on" : "off";
+  } else if (body["preview"].is_string()) {
+    raw_prev = std::string(parse::trim(body["preview"].get<std::string>()));
+  } else {
+    throw std::runtime_error("'preview' must be a string or boolean");
+  }
+  if (raw_prev.empty()) throw std::runtime_error("'preview' must not be empty");
+  const engine::PreviewSpec ps = engine::parse_preview_spec("preview", raw_prev);
+  if (ps.vae.mode == engine::PreviewVaeMode::explicit_path) {
+    throw std::runtime_error(
+        "preview must be off, linear, vae, auto, or on (file paths and URLs are not allowed over HTTP)");
+  }
+  return raw_prev;
 }
 
 bool has_parent_traversal(const fs::path& p) noexcept {
@@ -241,6 +264,7 @@ struct VideoJob {
   std::string prompt;
   std::string model;
   std::string remixed_from;
+  std::string preview_opt;
   int width = 64, height = 64, frames = 4, steps = 4;
   std::uint64_t seed = 0;
   float cfg = 1.0f;
@@ -290,6 +314,7 @@ struct ServerState {
   bool allow_local_paths = false;
   bool allow_legacy_render = false;
   std::string cors_origin;
+  engine::PreviewSpec default_preview{};
 
   std::unique_ptr<vk::Context> ctx;
   std::unique_ptr<vk_ops::Kernels> ops;
@@ -379,7 +404,8 @@ struct ServerState {
 
   void render_media(const fs::path& ckpt, const std::string& prompt, int w, int h, int frames, int steps,
                     std::uint64_t seed, float cfg, const fs::path& out_path, const std::string& out_ext,
-                    double& out_ms) {
+                    double& out_ms, const fs::path* preview_out = nullptr,
+                    const engine::PreviewSpec* preview_cfg = nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(mu);
     ensure_ctx();
@@ -434,6 +460,68 @@ struct ServerState {
       scfg.sigmas = h3_vk::build_video_sigmas(dit.config().pdd_sigmas, steps, h3_vk::k_default_shift_video);
       scfg.seed = seed;
       scfg.cfg_scale = cfg;
+      std::optional<tae_vk::Decoder> srv_tae;
+      const engine::PreviewSpec eff_prev = preview_cfg ? *preview_cfg : default_preview;
+      if (preview_out && !preview_out->empty() && eff_prev.hud != engine::PreviewMode::off) {
+        if (eff_prev.vae.mode != engine::PreviewVaeMode::off && lc == 24) {
+          const bool required_tae = (eff_prev.vae.mode == engine::PreviewVaeMode::required ||
+                                     eff_prev.vae.mode == engine::PreviewVaeMode::explicit_path);
+          const fs::path tp = engine::resolve_preview_vae(eff_prev.vae, roots, required_tae, false);
+          if (required_tae && (tp.empty() || !tae_vk::Decoder::is_taeh3_file(tp))) {
+            throw std::runtime_error("serve: preview=vae TAEH3 checkpoint is missing or invalid");
+          }
+          if (!tp.empty() && tae_vk::Decoder::is_taeh3_file(tp)) {
+            try {
+              srv_tae.emplace(tae_vk::Decoder::load(*ctx, tp));
+            } catch (...) {
+              if (required_tae) throw;
+              srv_tae.reset();
+            }
+          }
+        }
+        scfg.on_step_x0 = [&](int, int, const float* den, int vt, int vh, int vw, double) {
+          if (!den || vt <= 0 || vh <= 0 || vw <= 0) return;
+          std::vector<std::uint8_t> rgb;
+          int pw = 0, ph = 0;
+          if (srv_tae) {
+            try {
+              const auto vr = srv_tae->decode_video(*ctx, *ops, den, vt, vh, vw, eff_prev.vae.fps);
+              if (!vr.rgb.empty() && vr.frame_count > 0) {
+                const int mid = vr.frame_count / 2;
+                const std::size_t fb = std::size_t(vr.width) * std::size_t(vr.height) * 3u;
+                rgb.assign(vr.rgb.begin() + std::ptrdiff_t(std::size_t(mid) * fb),
+                           vr.rgb.begin() + std::ptrdiff_t(std::size_t(mid + 1) * fb));
+                pw = vr.width;
+                ph = vr.height;
+              }
+            } catch (...) { srv_tae.reset(); }
+          }
+          if (rgb.empty() && lc == 24) {
+            std::vector<float> z0(24u * std::size_t(vh) * std::size_t(vw));
+            const std::size_t hw_l = std::size_t(vh) * std::size_t(vw);
+            const std::size_t stride_c = std::size_t(vt) * hw_l;
+            const std::size_t mid_off = std::size_t(vt / 2) * hw_l;
+            for (int c = 0; c < 24; ++c) {
+              std::copy_n(den + std::size_t(c) * stride_c + mid_off, hw_l, z0.data() + std::size_t(c) * hw_l);
+            }
+            rgb.resize(hw_l * 3u);
+            cli::project_latent_rgb(z0.data(), vh, vw, rgb.data());
+            pw = vw;
+            ph = vh;
+          }
+          if (!rgb.empty() && pw > 0 && ph > 0) {
+            tela_outputs p_out{};
+            p_out.frames = rgb.data();
+            p_out.frame_count = 1;
+            p_out.width = pw;
+            p_out.height = ph;
+            fs::path tmp_p = *preview_out;
+            tmp_p += ".tmp.png";
+            engine::write_image(p_out, tmp_p);
+            os::atomic_replace(tmp_p, *preview_out);
+          }
+        };
+      }
       vk_render_helpers::run_h3_sampling_loop(*ctx, *ops, dit, lat, a_lat, text_cond, {}, h3_lat_t, lh, lw, 0, scfg);
 
       if (!vae_path.empty() && fs::is_regular_file(vae_path) && out_ext != ".safetensors") {
@@ -518,6 +606,7 @@ int run(const std::vector<std::string>& args) {
   bool allow_local_paths = false, allow_legacy_render = false, start_free = false;
   bool has_api_key = false, has_api_key_file = false;
   std::string raw_api_key, api_key_file;
+  engine::PreviewSpec default_preview{};
   engine::VideoEncodeOptions video_encode{
       engine::default_video_crf(), "yuv420p", engine::default_video_codec(), engine::default_video_preset()};
 
@@ -608,6 +697,8 @@ int run(const std::vector<std::string>& args) {
       if (parse::toggle(key, cur.opt(eq))) {
         throw std::runtime_error("serve: --strict-fastpath is not yet supported on the Vulkan backend");
       }
+    } else if (key == "preview") {
+      default_preview = engine::parse_preview_spec("preview", cur.opt(eq));
     } else if (key == "spark" || key == "spark-reblock-reuse" || key == "preload-codecs") {
       (void)parse::toggle(key, cur.opt(eq));
     } else if (vk_flags::is_cuda_only_serve_flag(key)) {
@@ -652,6 +743,7 @@ int run(const std::vector<std::string>& args) {
   state.allow_local_paths = allow_local_paths;
   state.allow_legacy_render = allow_legacy_render;
   state.cors_origin = cors_origin;
+  state.default_preview = default_preview;
   state.cached_devices = vk::enumerate_devices();
 
   if (!checkpoint.empty() && !start_free) {
@@ -694,8 +786,11 @@ int run(const std::vector<std::string>& args) {
         const fs::path ckpt = state.resolve_ckpt(snap.model);
         if (ckpt.empty()) throw std::runtime_error("no checkpoint configured for video generation");
         double ms = 0.0;
+        const engine::PreviewSpec jprev =
+            snap.preview_opt.empty() ? state.default_preview : engine::parse_preview_spec("preview", snap.preview_opt);
         state.render_media(ckpt, snap.prompt, snap.width, snap.height, snap.frames, snap.steps, snap.seed, snap.cfg,
-                           snap.output_path, ".mp4", ms);
+                           snap.output_path, ".mp4", ms, snap.preview_path.empty() ? nullptr : &snap.preview_path,
+                           &jprev);
       } catch (const std::exception& e) {
         err_msg = e.what();
       }
@@ -1006,6 +1101,7 @@ int run(const std::vector<std::string>& args) {
       job.prompt = body.value("prompt", "");
       job.model = body.value("model", "");
       if (!job.model.empty()) (void)state.resolve_ckpt(job.model);
+      job.preview_opt = parse_http_preview_field(body);
       if (body.contains("size") && body["size"].is_string()) {
         std::tie(job.width, job.height) = vk_flags::parse_size_spec(body["size"].get<std::string>());
       } else {
@@ -1022,6 +1118,7 @@ int run(const std::vector<std::string>& args) {
       job.cfg = body.value("cfg", 1.0f);
       job.created_at = unix_ts();
       job.output_path = state.work_dir / (job.id + ".mp4");
+      job.preview_path = state.work_dir / (job.id + "_preview.png");
       {
         std::lock_guard<std::mutex> jlk(state.jobs_mu);
         state.evict_expired_locked();
@@ -1090,14 +1187,26 @@ int run(const std::vector<std::string>& args) {
     ++state.req_total;
     if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
     const std::string id = req.matches[1];
-    std::lock_guard<std::mutex> jlk(state.jobs_mu);
-    auto it = state.jobs.find(id);
-    if (it == state.jobs.end() || it->second.status != "in_progress" || it->second.preview_path.empty() ||
-        !fs::exists(it->second.preview_path)) {
+    fs::path ppath;
+    {
+      std::lock_guard<std::mutex> jlk(state.jobs_mu);
+      auto it = state.jobs.find(id);
+      if (it == state.jobs.end() || it->second.status != "in_progress" || it->second.preview_path.empty()) {
+        write_json(res, 404, {{"error", {{"message", "preview not available"}}}}, state.cors_origin);
+        return;
+      }
+      ppath = it->second.preview_path;
+    }
+    std::error_code ec;
+    if (!fs::is_regular_file(ppath, ec) || ec) {
       write_json(res, 404, {{"error", {{"message", "preview not available"}}}}, state.cors_origin);
       return;
     }
-    std::ifstream in(it->second.preview_path, std::ios::binary);
+    std::ifstream in(ppath, std::ios::binary);
+    if (!in) {
+      write_json(res, 404, {{"error", {{"message", "preview not available"}}}}, state.cors_origin);
+      return;
+    }
     std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     add_cors(res, state.cors_origin);
     res.status = 200;
@@ -1158,9 +1267,11 @@ int run(const std::vector<std::string>& args) {
       job.remixed_from = src_id;
       job.prompt = body.value("prompt", src_job.prompt);
       job.seed = body.value("seed", src_job.seed + 1u);
+      if (body.contains("preview")) job.preview_opt = parse_http_preview_field(body);
       job.created_at = unix_ts();
       job.completed_at = 0;
       job.output_path = state.work_dir / (job.id + ".mp4");
+      job.preview_path = state.work_dir / (job.id + "_preview.png");
       {
         std::lock_guard<std::mutex> jlk(state.jobs_mu);
         state.evict_expired_locked();
@@ -1183,7 +1294,7 @@ int run(const std::vector<std::string>& args) {
     ++state.req_total;
     if (!check_auth(req, api_key)) { write_json(res, 401, {{"error", "unauthorized"}}, state.cors_origin); return; }
     const std::string id = req.matches[1];
-    fs::path rm_path;
+    fs::path rm_path, rm_preview;
     {
       std::lock_guard<std::mutex> jlk(state.jobs_mu);
       auto it = state.jobs.find(id);
@@ -1196,12 +1307,14 @@ int run(const std::vector<std::string>& args) {
         return;
       }
       rm_path = it->second.output_path;
+      rm_preview = it->second.preview_path;
       state.jobs.erase(it);
       std::erase(state.job_order, id);
       std::erase(state.queue, id);
     }
     std::error_code ec;
     if (!rm_path.empty()) fs::remove(rm_path, ec);
+    if (!rm_preview.empty()) fs::remove(rm_preview, ec);
     write_json(res, 200, {{"id", id}, {"object", "video.deleted"}, {"deleted", true}}, state.cors_origin);
   });
 

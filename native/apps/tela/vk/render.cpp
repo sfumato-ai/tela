@@ -1,5 +1,6 @@
 #include "commands.h"
 #include "output_name.h"
+#include "preview.h"
 #include "render_exec.h"
 
 #include "core/dtype.h"
@@ -11,6 +12,7 @@
 #include "core/vk.h"
 #include "engine/inpaint.h"
 #include "engine/media.h"
+#include "engine/preview_options.h"
 #include "kernels/vk/ops.h"
 #include "lora/vk.h"
 #include "models/common/dial.h"
@@ -22,6 +24,7 @@
 #include "models/h3/audio_vae_vk.h"
 #include "models/h3/av_latent.h"
 #include "models/h3/refmod_vk.h"
+#include "models/h3/tae_vk.h"
 #include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
 #include "models/ideogram4/snapback.h"
@@ -76,6 +79,7 @@ constexpr std::string_view k_render_usage =
     "                   [--audio forced|generate|none|<path>[:START-END]] [--shots <@storyboard.json>]\n"
     "                   [-i <media>] [--upscaler <spec>] [--snapback [on|off]]\n"
     "                   [--crf <n>] [--video-codec <c>] [--video-preset <p>] [--pix-fmt <f>]\n"
+    "                   [--preview <auto|on|off|linear|vae|path>[:fps=<N>]] [--preview-scale <0.5..4>]\n"
     "                   [--from <file>] [--request <json>] [--metadata embed|sidecar|none] [--name <tmpl>] [--dry-run] [--explain]\n"
     "                   [--vae|--video-vae|--image-vae <path>] [--audio-vae <path>] [--text-encoder <path>] [--tokenizer <dir>]\n"
     "                   [--models <dir>] [--device <n>] [--offline]\n";
@@ -420,6 +424,8 @@ int run(const std::vector<std::string>& args) {
       engine::default_video_crf(), "yuv420p", engine::default_video_codec(), engine::default_video_preset()};
   std::size_t vram_budget_bytes = 0, ram_budget_bytes = 0;
   int gpu_limit = 100;
+  engine::PreviewSpec preview_spec{};
+  float preview_scale = 1.0f;
 
   auto apply_kv = [&](const std::string& key, const std::string& v) {
     if (key == "checkpoint") checkpoint = parse::path_from_utf8(v);
@@ -624,6 +630,13 @@ int run(const std::vector<std::string>& args) {
       gpu_limit = parse::gpu_limit("--gpu-limit", v);
     } else if (key == "strict-fastpath") {
       strict_fastpath = parse::toggle(key, v);
+    } else if (key == "preview") {
+      preview_spec = engine::parse_preview_spec("preview", v);
+    } else if (key == "preview-scale") {
+      preview_scale = parse::number<float>("--preview-scale", v, v);
+      if (!(preview_scale >= 0.5f && preview_scale <= 4.0f)) {
+        throw std::runtime_error("render: --preview-scale must be in [0.5, 4]");
+      }
     } else if (key == "preload-codecs") {
       preload_codecs = parse::toggle(key, v);
     } else if (key == "one-shot" || key == "oneshot") {
@@ -723,11 +736,13 @@ int run(const std::vector<std::string>& args) {
              key == "window-blend" || key == "prefix-noise-aug" || key == "stop-after-step" ||
              key == "resume-step" || key == "save-request" || key == "shots" || key == "upscaler" ||
              key == "crf" || key == "pix-fmt" || key == "video-codec" || key == "video-preset" ||
-             key == "metadata" || key == "vram-budget" || key == "ram-budget" || key == "gpu-limit") {
+             key == "metadata" || key == "vram-budget" || key == "ram-budget" || key == "gpu-limit" ||
+             key == "preview-scale") {
       apply_kv(key, cur.need(key, eq));
     } else if (key == "kv-cache" || key == "spark" || key == "spark-reblock-reuse" || key == "remake" ||
                key == "facefix" || key == "decode" || key == "snapback" || key == "strict-fastpath" ||
-               key == "preload-codecs" || key == "one-shot" || key == "oneshot" || key == "offline") {
+               key == "preload-codecs" || key == "one-shot" || key == "oneshot" || key == "offline" ||
+               key == "preview") {
       apply_kv(key, cur.opt(eq));
     } else if (vk_flags::is_cuda_only_render_flag(key)) {
       vk_flags::reject_cuda_only_flag("render", key);
@@ -907,6 +922,16 @@ int run(const std::vector<std::string>& args) {
                 refmod_specs.size(), dial_specs.size(), extend_specs.size());
     std::printf("  encode      : codec=%s crf=%d pix_fmt=%s\n", video_encode.codec.c_str(), video_encode.crf,
                 video_encode.pix_fmt.c_str());
+    const char* prev_hud = preview_spec.hud == engine::PreviewMode::off
+                               ? "off"
+                               : (preview_spec.hud == engine::PreviewMode::on ? "on" : "auto");
+    const char* prev_vae = preview_spec.vae.mode == engine::PreviewVaeMode::off
+                               ? "linear"
+                               : (preview_spec.vae.mode == engine::PreviewVaeMode::required
+                                      ? "vae"
+                                      : (preview_spec.vae.mode == engine::PreviewVaeMode::explicit_path ? "path" : "auto"));
+    std::printf("  preview     : hud=%s decoder=%s fps=%.1f scale=%.2f\n", prev_hud, prev_vae,
+                double(preview_spec.vae.fps), double(preview_scale));
     if (!output.empty()) std::printf("  output      : %s\n", output.string().c_str());
     if (!save_request_path.empty()) write_text_file(save_request_path, render_meta.dump(2) + "\n");
     return 0;
@@ -1075,6 +1100,32 @@ int run(const std::vector<std::string>& args) {
     return out;
   };
 
+  const bool hud_enabled = cli::is_preview_enabled(static_cast<int>(preview_spec.hud), 2);
+  fs::path preview_tae_path;
+  if (is_h3 && preview_spec.vae.mode != engine::PreviewVaeMode::off) {
+    const bool required_tae = (preview_spec.vae.mode == engine::PreviewVaeMode::required ||
+                               preview_spec.vae.mode == engine::PreviewVaeMode::explicit_path);
+    if (required_tae) {
+      preview_tae_path = engine::resolve_preview_vae(preview_spec.vae, roots, true, false);
+      if (preview_tae_path.empty() || !tae_vk::Decoder::is_taeh3_file(preview_tae_path)) {
+        throw std::runtime_error("render: --preview TAEH3 checkpoint is invalid or missing: " +
+                                 preview_tae_path.string());
+      }
+    } else if (hud_enabled) {
+      preview_tae_path = engine::find_default_preview_tae(roots);
+      if (preview_tae_path.empty() && !fetch::is_offline()) {
+        try {
+          preview_tae_path = fetch::resolve_url(engine::k_taeh3_url, "vae_approx", roots, "preview_vae", false);
+        } catch (const std::exception&) {
+          preview_tae_path.clear();
+        }
+      }
+      if (!preview_tae_path.empty() && !tae_vk::Decoder::is_taeh3_file(preview_tae_path)) {
+        preview_tae_path.clear();
+      }
+    }
+  }
+
   vk::Context ctx(device);
   vk_ops::Kernels ops(ctx);
   (void)vram_budget_bytes;
@@ -1086,6 +1137,112 @@ int run(const std::vector<std::string>& args) {
   (void)sheet_megapixels;
   (void)keyframe_until;
   (void)spark_reblock_reuse;
+
+  struct VkPreviewSession {
+    std::unique_ptr<cli::PreviewHud> hud;
+    std::optional<tae_vk::Decoder> tae;
+    tae_vk::VideoResult last_tae;
+    bool tae_failed = false;
+    float tae_fps = 0.f;
+    std::string gpu_name;
+    std::string quant_label;
+    tela_progress_event base{};
+
+    ~VkPreviewSession() { finish(); }
+
+    void init(vk::Context& c, const fs::path& out_p, float scale, const std::string& q, bool spk, float spk_topk,
+              const fs::path& tae_path, float fps_in, bool required_tae) {
+      gpu_name = c.info().name;
+      quant_label = parse::ascii_lower(q);
+      for (char& ch : quant_label) {
+        if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
+      }
+      tae_fps = fps_in;
+      hud = std::make_unique<cli::PreviewHud>(out_p.empty() ? "out.mp4" : out_p.filename().string(), scale);
+      hud->set_vram_query([&c]() -> std::pair<std::size_t, std::size_t> {
+        const auto m = c.memory_info();
+        return {m.free_bytes, m.total_bytes};
+      });
+      base.gpu_name = gpu_name.c_str();
+      base.quant = quant_label.c_str();
+      base.cc = 0;
+      base.is_spark = spk ? 1 : 0;
+      base.spark_topk = spk_topk;
+      base.encode_ms = -1.0;
+      base.dit_ms = -1.0;
+      base.decode_ms = -1.0;
+      if (!tae_path.empty()) {
+        try {
+          tae.emplace(tae_vk::Decoder::load(c, tae_path));
+        } catch (const std::exception&) {
+          if (required_tae) throw;
+          tae.reset();
+          tae_failed = true;
+        }
+      }
+    }
+
+    void emit(tela_stage stage, double stage_ms = 0.0, const std::uint8_t* rgb = nullptr, int rw = 0, int rh = 0) {
+      if (!hud) return;
+      tela_progress_event ev = base;
+      ev.stage = stage;
+      ev.stage_ms = stage_ms;
+      ev.decoded_rgb = rgb;
+      ev.decoded_w = rw;
+      ev.decoded_h = rh;
+      cli::PreviewHud::callback(hud.get(), &ev);
+    }
+
+    void on_h3_step(vk::Context& c, vk_ops::Kernels& k, int step, int total_steps, const float* denoised, int vt,
+                    int vh, int vw, double step_ms) {
+      if (!hud) return;
+      base.dit_ms = (base.dit_ms < 0.0 ? 0.0 : base.dit_ms) + step_ms;
+      tela_progress_event ev = base;
+      ev.stage = TELA_STAGE_STEP_X0;
+      ev.step = step;
+      ev.steps = total_steps;
+      ev.video_t = vt;
+      ev.video_h = vh;
+      ev.video_w = vw;
+      ev.stage_ms = step_ms;
+      ev.denoised = denoised;
+      ev.is_device = 0;
+      if (tae && !tae_failed && denoised && vt > 0 && vh > 0 && vw > 0 && base.latent_channels == 24) {
+        try {
+          last_tae = tae->decode_video(c, k, denoised, vt, vh, vw, tae_fps);
+          if (!last_tae.rgb.empty() && last_tae.frame_count > 0 && last_tae.width > 0 && last_tae.height > 0) {
+            const int mid = last_tae.frame_count / 2;
+            const std::size_t fbytes = std::size_t(last_tae.width) * std::size_t(last_tae.height) * 3u;
+            hud->set_preview_frames(last_tae.rgb.data(), last_tae.frame_count, last_tae.width, last_tae.height,
+                                    last_tae.fps);
+            ev.decoded_rgb = last_tae.rgb.data() + std::size_t(mid) * fbytes;
+            ev.decoded_w = last_tae.width;
+            ev.decoded_h = last_tae.height;
+          }
+        } catch (const std::exception&) {
+          tae.reset();
+          tae_failed = true;
+          hud->set_preview_frames(nullptr, 0, 0, 0, 0.f);
+        }
+      }
+      cli::PreviewHud::callback(hud.get(), &ev);
+    }
+
+    void finish() noexcept {
+      if (hud) {
+        try { hud->finish(); } catch (...) {}
+        hud.reset();
+      }
+    }
+  };
+
+  VkPreviewSession preview_sess;
+  if (hud_enabled && (is_h3 || is_diffusion)) {
+    const bool required_tae = (preview_spec.vae.mode == engine::PreviewVaeMode::required ||
+                               preview_spec.vae.mode == engine::PreviewVaeMode::explicit_path);
+    preview_sess.init(ctx, output, preview_scale, quant, spark.enabled, spark.topk, preview_tae_path,
+                      preview_spec.vae.fps, required_tae);
+  }
 
   auto make_noise = [](std::size_t n, std::uint64_t sd) {
     std::mt19937_64 rng(sd);
@@ -1126,6 +1283,17 @@ int run(const std::vector<std::string>& args) {
 
   if (is_h3) {
     const auto t_total0 = std::chrono::steady_clock::now();
+    if (preview_sess.hud) {
+      preview_sess.base.width = width;
+      preview_sess.base.height = height;
+      preview_sess.base.frames = frames;
+      preview_sess.base.steps = steps;
+      preview_sess.base.latent_channels = h3_cfg ? (h3_cfg->video_in / 4) : 24;
+      preview_sess.base.blocks = h3_cfg ? h3_cfg->layers : 50;
+      preview_sess.base.total_blocks = preview_sess.base.blocks;
+      preview_sess.base.resident_blocks = preview_sess.base.blocks;
+      preview_sess.emit(TELA_STAGE_ENCODE_START);
+    }
     const auto t_enc0 = std::chrono::steady_clock::now();
     const auto win_prompts = rh::split_window_prompts(prompt_text);
     const auto txt_cond = encode_prompt_str(ctx, ops, win_prompts.front(), true);
@@ -1133,6 +1301,10 @@ int run(const std::vector<std::string>& args) {
                              ? encode_prompt_str(ctx, ops, prompt_neg.empty() ? " " : prompt_neg, false)
                              : std::vector<float>{};
     const double enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
+    if (preview_sess.hud) {
+      preview_sess.base.encode_ms = enc_ms;
+      preview_sess.emit(TELA_STAGE_ENCODE_DONE, enc_ms);
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     const auto dit = h3_vk::Dit::load(ctx, checkpoint, -1, lora_ptr);
@@ -1463,6 +1635,23 @@ int run(const std::vector<std::string>& args) {
     }
 
     const auto tr = std::chrono::steady_clock::now();
+    if (preview_sess.hud) {
+      preview_sess.base.width = lw * 16;
+      preview_sess.base.height = lh * 16;
+      preview_sess.base.frames = h3_vae_vk::VideoDecoder::output_frames(h3_lat_t);
+      preview_sess.base.video_t = h3_lat_t;
+      preview_sess.base.video_h = lh;
+      preview_sess.base.video_w = lw;
+      preview_sess.base.latent_channels = lat_c;
+      preview_sess.base.steps = n_steps;
+      preview_sess.base.blocks = dit.config().layers;
+      preview_sess.base.total_blocks = dit.config().layers;
+      preview_sess.base.resident_blocks = dit.config().layers;
+      preview_sess.emit(TELA_STAGE_SAMPLE_START);
+      scfg.on_step_x0 = [&](int step, int total_s, const float* den, int vt, int vh, int vw, double sms) {
+        preview_sess.on_h3_step(ctx, ops, step, total_s, den, vt, vh, vw, sms);
+      };
+    }
     const int win_t_cfg = window_frames > 0 ? std::max(2, rh::h3_latent_frames(rh::h3_round_up_frames(window_frames))) : 0;
     if (win_t_cfg > 0 && h3_lat_t > win_t_cfg) {
       if (run_audio && audio_t > 0) {
@@ -1549,6 +1738,14 @@ int run(const std::vector<std::string>& args) {
         engine::remux_video_with_audio(dub_path, audio_pcm.data(), audio_samples, audio_rate, output, meta_str);
         write_sidecar_if_requested(metadata_mode, output, render_meta);
         if (reserved_out) reserved_out->commit();
+        if (preview_sess.hud) {
+          preview_sess.base.dit_ms = run_ms;
+          preview_sess.base.decode_ms = avae_ms;
+          const double tot_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_total0).count();
+          preview_sess.emit(TELA_STAGE_DONE, tot_ms);
+          preview_sess.finish();
+        }
         std::printf("saved %s (dubbed lossless video + generated audio, dit=%.2f ms, avae=%.2f ms)\n",
                     output.string().c_str(), run_ms, avae_ms);
         return 0;
@@ -1557,6 +1754,14 @@ int run(const std::vector<std::string>& args) {
         h3_audio_vae_vk::write_wav_i16(output, audio_pcm.data(), audio_samples, adec.config().streams, audio_rate);
         write_sidecar_if_requested(metadata_mode, output, render_meta);
         if (reserved_out) reserved_out->commit();
+        if (preview_sess.hud) {
+          preview_sess.base.dit_ms = run_ms;
+          preview_sess.base.decode_ms = avae_ms;
+          const double tot_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_total0).count();
+          preview_sess.emit(TELA_STAGE_DONE, tot_ms);
+          preview_sess.finish();
+        }
         std::printf("saved %s (family=h3+audio_vae, steps=%d, samples=%d, rate=%d, dit=%.2f ms, avae=%.2f ms)\n",
                     output.string().c_str(), n_steps, audio_samples, audio_rate, run_ms, avae_ms);
         return 0;
@@ -1564,6 +1769,10 @@ int run(const std::vector<std::string>& args) {
     }
 
     if (decode_enabled && stop_after_step == 0 && (is_video_ext || is_image_extension(out_ext))) {
+      if (preview_sess.hud) {
+        preview_sess.base.dit_ms = run_ms;
+        preview_sess.emit(TELA_STAGE_DECODE_START);
+      }
       const auto tv0 = std::chrono::steady_clock::now();
       int fw = 0, fh = 0, out_frames = frames;
       std::vector<std::uint8_t> all_rgb;
@@ -1626,6 +1835,16 @@ int run(const std::vector<std::string>& args) {
 
       const double vae_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
       const double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_total0).count();
+      if (preview_sess.hud) {
+        preview_sess.base.dit_ms = run_ms;
+        preview_sess.base.decode_ms = vae_ms + avae_ms;
+        const int mid_f = std::max(0, out_frames / 2);
+        const std::uint8_t* mid_rgb =
+            !all_rgb.empty() ? (all_rgb.data() + std::size_t(mid_f) * std::size_t(fw) * std::size_t(fh) * 3u) : nullptr;
+        preview_sess.emit(TELA_STAGE_DECODE_DONE, vae_ms + avae_ms, mid_rgb, fw, fh);
+        preview_sess.emit(TELA_STAGE_DONE, tot_s * 1000.0, mid_rgb, fw, fh);
+        preview_sess.finish();
+      }
 
       tela_outputs tout{};
       tout.frames = all_rgb.data();
@@ -1704,6 +1923,12 @@ int run(const std::vector<std::string>& args) {
       fs::path wav_out = output;
       wav_out.replace_extension(".wav");
       h3_audio_vae_vk::write_wav_i16(wav_out, audio_pcm.data(), audio_samples, dit.config().audio_streams, audio_rate);
+    }
+    if (preview_sess.hud) {
+      preview_sess.base.dit_ms = run_ms;
+      const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_total0).count();
+      preview_sess.emit(TELA_STAGE_DONE, tot_ms);
+      preview_sess.finish();
     }
     std::printf("saved %s (family=h3, sampler=%s, steps=%d, spark=%s, lora=%zu, audio=%s, load=%.1f ms, dit=%.2f ms, gpu=%s)\n",
                 output.string().c_str(), std::string(vk_model::sampler_name(sampler)).c_str(), n_steps,
@@ -1859,7 +2084,32 @@ int run(const std::vector<std::string>& args) {
     req.shift = shift.video;
     req.cfg_scale = cfg_scale;
     req.spark = spark;
+    if (preview_sess.hud) {
+      preview_sess.base.width = width;
+      preview_sess.base.height = height;
+      preview_sess.base.frames = frames;
+      preview_sess.base.steps = steps;
+      preview_sess.base.blocks = pipe.config().layers;
+      preview_sess.base.total_blocks = pipe.config().layers;
+      preview_sess.base.resident_blocks = pipe.config().layers;
+      preview_sess.emit(TELA_STAGE_SAMPLE_START);
+    }
     const auto out = pipe.render(ctx, ops, req);
+    if (preview_sess.hud) {
+      preview_sess.base.width = out.width;
+      preview_sess.base.height = out.height;
+      preview_sess.base.frames = out.frames;
+      preview_sess.base.steps = steps;
+      preview_sess.base.dit_ms = out.dit_ms;
+      preview_sess.base.decode_ms = out.vae_ms;
+      const int mid_f = std::max(0, out.frames / 2);
+      const std::uint8_t* mid_rgb =
+          !out.rgb24.empty() ? (out.rgb24.data() + std::size_t(mid_f) * std::size_t(out.width) * std::size_t(out.height) * 3u)
+                             : nullptr;
+      preview_sess.emit(TELA_STAGE_DECODE_DONE, out.vae_ms, mid_rgb, out.width, out.height);
+      preview_sess.emit(TELA_STAGE_DONE, out.total_ms, mid_rgb, out.width, out.height);
+      preview_sess.finish();
+    }
     save_diffusion_output(out, output, fps, meta_str, video_encode);
     write_sidecar_if_requested(metadata_mode, output, render_meta);
     if (reserved_out) reserved_out->commit();

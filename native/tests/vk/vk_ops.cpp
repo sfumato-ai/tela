@@ -874,6 +874,58 @@ void test_conv1d_add_out_bias_and_add_row(Context& ctx, Kernels& k, std::mt19937
   d_odd.download(ctx, cleared.data(), cleared.size());
   for (std::uint8_t byte : cleared) check_cond(byte == 0u, "fill_zero left trailing non-4-byte bytes unzeroed");
   std::printf("  PASS %-32s bytes=13\n", "Buffer::fill_zero unaligned tail");
+
+  constexpr int c2_f = 2, c2_ic = 4, c2_oc = 6, c2_h = 5, c2_w = 5;
+  const auto x2 = rand_f32(rng, std::size_t(c2_f) * c2_ic * c2_h * c2_w, -1.0f, 1.0f);
+  const auto w2 = rand_bf16(rng, std::size_t(c2_oc) * c2_ic * 3 * 3, -0.5f, 0.5f);
+  const auto b2 = rand_bf16(rng, c2_oc, -0.3f, 0.3f);
+  const auto y2_init = rand_f32(rng, std::size_t(c2_f) * c2_oc * c2_h * c2_w, -0.5f, 0.5f);
+  std::vector<double> ref2(y2_init.size(), 0.0);
+  for (int f = 0; f < c2_f; ++f) {
+    for (int oc = 0; oc < c2_oc; ++oc) {
+      for (int y = 0; y < c2_h; ++y) {
+        for (int xx = 0; xx < c2_w; ++xx) {
+          const std::size_t oidx = ((std::size_t(f) * c2_oc + oc) * c2_h + y) * c2_w + xx;
+          double acc = double(y2_init[oidx]) + double(unpack_bf16(b2[std::size_t(oc)]));
+          for (int ic = 0; ic < c2_ic; ++ic) {
+            for (int ky = 0; ky < 3; ++ky) {
+              const int iy = y + ky - 1;
+              if (iy < 0 || iy >= c2_h) continue;
+              for (int kx = 0; kx < 3; ++kx) {
+                const int ix = xx + kx - 1;
+                if (ix < 0 || ix >= c2_w) continue;
+                const std::size_t xidx = ((std::size_t(f) * c2_ic + ic) * c2_h + iy) * c2_w + ix;
+                const std::size_t widx = ((std::size_t(oc) * c2_ic + ic) * 3 + ky) * 3 + kx;
+                acc += double(x2[xidx]) * double(unpack_bf16(w2[widx]));
+              }
+            }
+          }
+          ref2[oidx] = std::max(0.0, acc);
+        }
+      }
+    }
+  }
+  Buffer dx2(ctx, x2.size() * sizeof(float), MemoryUsage::device_local);
+  Buffer dw2(ctx, w2.size() * 2, MemoryUsage::device_local);
+  Buffer db2(ctx, b2.size() * 2, MemoryUsage::device_local);
+  Buffer dy2(ctx, y2_init.size() * sizeof(float), MemoryUsage::device_local);
+  dx2.upload(ctx, x2.data(), x2.size() * sizeof(float));
+  dw2.upload(ctx, w2.data(), w2.size() * 2);
+  db2.upload(ctx, b2.data(), b2.size() * 2);
+  dy2.upload(ctx, y2_init.data(), y2_init.size() * sizeof(float));
+  {
+    tela::vk::Batch batch(ctx);
+    const auto bb2 = tela::vk_ops::whole(db2);
+    k.record_conv2d(batch, tela::vk_ops::whole(dx2), tela::vk_ops::whole(dw2), &bb2, tela::vk_ops::whole(dy2),
+                    {c2_f, c2_ic, c2_h, c2_w, c2_oc, 3, 3, 1, 1, false, true, true});
+    batch.submit();
+  }
+  std::vector<float> got2(ref2.size());
+  dy2.download(ctx, got2.data(), got2.size() * sizeof(float));
+  double max_abs2 = 0.0;
+  for (std::size_t i = 0; i < ref2.size(); ++i) max_abs2 = std::max(max_abs2, std::abs(double(got2[i]) - ref2[i]));
+  check_cond(max_abs2 < 1e-4, "conv2d add_out+relu mismatch");
+  std::printf("  PASS %-32s max_abs=%.6g\n", "conv2d_bf16 add_out+relu", max_abs2);
 }
 
 }

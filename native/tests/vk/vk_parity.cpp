@@ -8,6 +8,7 @@
 #include "models/h3/audio_vae_vk.h"
 #include "models/h3/av_latent.h"
 #include "models/h3/refmod_vk.h"
+#include "models/h3/tae_vk.h"
 #include "models/h3/vae_vk.h"
 #include "models/h3/vk.h"
 #include "models/ideogram4/snapback.h"
@@ -530,6 +531,92 @@ void test_ideogram4_and_seedvr2_vaes_gpu(vk::Context& ctx, vk_ops::Kernels& ops,
   std::printf("  [ok] SeedVR2 VAE mid_block + pixel_shuffle upsampler on Vulkan GPU\n");
 }
 
+void test_taeh3_vk_decoder_gpu(vk::Context& ctx, vk_ops::Kernels& ops, const fs::path& scratch) {
+  std::vector<std::vector<std::byte>> store;
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  auto add_i8 = [&](std::string name, std::vector<std::int64_t> shape, std::int8_t val, float sc) {
+    std::size_t n = 1;
+    for (auto d : shape) n *= static_cast<std::size_t>(d);
+    store.emplace_back(n);
+    std::memset(store.back().data(), static_cast<unsigned char>(val), n);
+    tensors.push_back({name, {Dtype::i8, shape, store.back().data(), store.back().size(), 0}});
+    const std::size_t k = static_cast<std::size_t>(shape[0]);
+    std::vector<float> scales(k, sc);
+    store.emplace_back(k * sizeof(float));
+    std::memcpy(store.back().data(), scales.data(), store.back().size());
+    tensors.push_back({name + "_scale", {Dtype::f32, {shape[0]}, store.back().data(), store.back().size(), 0}});
+  };
+  auto add_f16 = [&](std::string name, std::vector<std::int64_t> shape, float val) {
+    std::size_t n = 1;
+    for (auto d : shape) n *= static_cast<std::size_t>(d);
+    store.emplace_back(n * 2u);
+    auto* p = reinterpret_cast<FP16*>(store.back().data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = host_dtype::float_to_fp16(val);
+    tensors.push_back({std::move(name), {Dtype::f16, std::move(shape), store.back().data(), store.back().size(), 0}});
+  };
+
+  add_i8("decoder.1.weight", {256, 24, 3, 3}, 1, 0.002f);
+  add_f16("decoder.1.bias", {256}, 0.05f);
+  constexpr std::array<int, 3> k_c = {256, 128, 64};
+  constexpr std::array<int, 3> k_oc = {128, 64, 64};
+  constexpr std::array<int, 3> k_ts = {1, 2, 2};
+  constexpr std::array<int, 3> k_bb = {3, 9, 15};
+  constexpr std::array<int, 3> k_tg = {7, 13, 19};
+  constexpr std::array<int, 3> k_dn = {8, 14, 20};
+  for (int s = 0; s < 3; ++s) {
+    for (int b = 0; b < 3; ++b) {
+      const std::string pfx = "decoder." + std::to_string(k_bb[s] + b) + ".conv.";
+      add_i8(pfx + "0.weight", {k_c[s], k_c[s] * 2, 3, 3}, 1, 0.0005f);
+      add_f16(pfx + "0.bias", {k_c[s]}, 0.0f);
+      add_i8(pfx + "2.weight", {k_c[s], k_c[s], 3, 3}, 1, 0.0005f);
+      add_f16(pfx + "2.bias", {k_c[s]}, 0.0f);
+      add_i8(pfx + "4.weight", {k_c[s], k_c[s], 3, 3}, 1, 0.0005f);
+      add_f16(pfx + "4.bias", {k_c[s]}, 0.0f);
+    }
+    add_i8("decoder." + std::to_string(k_tg[s]) + ".conv.weight", {k_c[s] * k_ts[s], k_c[s], 1, 1}, 1, 0.002f);
+    add_i8("decoder." + std::to_string(k_dn[s]) + ".weight", {k_oc[s], k_c[s], 3, 3}, 1, 0.001f);
+  }
+  add_i8("decoder.22.weight", {12, 64, 3, 3}, 1, 0.002f);
+  add_f16("decoder.22.bias", {12}, 0.5f);
+
+  const fs::path tae_p = scratch / "taeh3_decoder_int8.safetensors";
+  write_safetensors(tae_p, tensors, {});
+  require(tae_vk::Decoder::is_taeh3_file(tae_p), "tae_vk::is_taeh3_file accepts valid INT8 TAEH3");
+  const fs::path bad_p = scratch / "not_tae.safetensors";
+  {
+    std::vector<float> dummy(4, 0.0f);
+    const std::vector<std::pair<std::string, TensorView>> bad_ts = {
+        {"foo", {Dtype::f32, {4}, reinterpret_cast<const std::byte*>(dummy.data()), 16, 0}},
+    };
+    write_safetensors(bad_p, bad_ts, {});
+  }
+  require(!tae_vk::Decoder::is_taeh3_file(bad_p), "tae_vk::is_taeh3_file rejects non-TAEH3 file");
+
+  const auto dec = tae_vk::Decoder::load(ctx, tae_p);
+  std::vector<float> lat(std::size_t(24) * 6 * 2 * 2, 0.25f);
+  const auto r6 = dec.decode_video(ctx, ops, lat.data(), 6, 2, 2, 6.0f);
+  require(r6.width == 32 && r6.height == 32 && r6.frame_count == 5 &&
+              r6.rgb.size() == std::size_t(5 * 32 * 32 * 3),
+          "TAEH3 6fps subsampled multi-chunk decode shape");
+  const auto r75 = dec.decode_video(ctx, ops, lat.data(), 6, 2, 2, 7.5f);
+  require(r75.width == 32 && r75.height == 32 && r75.frame_count == 6 &&
+              r75.rgb.size() == std::size_t(6 * 32 * 32 * 3),
+          "TAEH3 7.5fps native-rate multi-chunk decode shape");
+  const auto r24 = dec.decode_video(ctx, ops, lat.data(), 6, 2, 2, 24.0f);
+  require(r24.width == 32 && r24.height == 32 && r24.frame_count == 18 &&
+              r24.rgb.size() == std::size_t(18 * 32 * 32 * 3),
+          "TAEH3 24fps temporal 4x decode shape");
+  bool any_nonzero = false;
+  for (std::uint8_t px : r24.rgb) {
+    if (px > 0) {
+      any_nonzero = true;
+      break;
+    }
+  }
+  require(any_nonzero, "TAEH3 decoded RGB must be non-zero");
+  std::printf("  [ok] H3 TAEH3 INT8 Vulkan GPU decoder (multi-chunk 6fps + 24fps)\n");
+}
+
 void test_av_latent_slice_and_stitch(const fs::path& scratch) {
   namespace av = models::h3::av_latent;
   auto make_seg = [](int t, int h, int w, int audio_t, float seed_val) {
@@ -633,6 +720,7 @@ int main() {
     test_video_vae_encoder_gpu(ctx, ops, scratch);
     test_audio_vae_encoder_gpu(ctx, ops, scratch);
     test_ideogram4_and_seedvr2_vaes_gpu(ctx, ops, scratch);
+    test_taeh3_vk_decoder_gpu(ctx, ops, scratch);
   } catch (const std::exception& e) {
     std::error_code ec;
     fs::remove_all(scratch, ec);

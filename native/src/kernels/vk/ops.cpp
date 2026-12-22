@@ -1015,13 +1015,14 @@ void Kernels::record_conv2d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBi
   std::uint32_t flags = 0;
   if (bias_bf16) flags |= 1u;
   if (p.silu) flags |= 2u;
+  if (p.relu) flags |= 4u;
+  if (p.add_out) flags |= 8u;
   const Conv2dPush pc{std::uint32_t(p.frames), std::uint32_t(p.in_c), std::uint32_t(p.in_h), std::uint32_t(p.in_w),
                       std::uint32_t(p.out_c), std::uint32_t(out_h), std::uint32_t(out_w), std::uint32_t(p.kh),
                       std::uint32_t(p.kw), std::uint32_t(p.stride), std::uint32_t(p.pad), flags};
   const std::array<vk::BufferBinding, 4> bindings = {{in, weight_bf16, bias_bf16 ? *bias_bf16 : dummy_binding(), out}};
   batch.track(&conv2d_bf16_);
-  conv2d_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 256u), 1u, 1u,
-                               &pc, sizeof(pc));
+  conv2d_bf16_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(total, 256u), 1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_conv3d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding weight_bf16,

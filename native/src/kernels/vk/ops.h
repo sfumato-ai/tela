@@ -119,6 +119,8 @@ struct Conv2dParams {
   int stride = 1;
   int pad = 1;
   bool silu = false;
+  bool relu = false;
+  bool add_out = false;
 };
 
 struct GroupNormParams {

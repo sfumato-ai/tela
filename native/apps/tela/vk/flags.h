@@ -375,31 +375,31 @@ inline bool contains_flag(const std::array<std::string_view, N>& flags, std::str
 }
 
 inline bool is_cuda_engine_or_model_option(std::string_view key) noexcept {
-  static constexpr std::array<std::string_view, 29> k_cuda_only = {
+  static constexpr std::array<std::string_view, 27> k_cuda_only = {
       "act-scales",       "capture-hessians", "control",           "controlnet",       "cuda-graph",
       "dwd-adapter",      "encode-cache",     "hessians",          "latent-upscaler",  "plato-key",
-      "preview",          "prompt-refs",      "qkv-chunk",         "ref-cache",        "ref-mask",
+      "prompt-refs",      "qkv-chunk",        "ref-cache",         "ref-mask",
       "ref-tokens",       "ref-vlm-drop",     "refiner-residency", "residency",        "reuse",
       "reuse-anchor",     "reuse-blocks",     "reuse-schedule",    "spectral",         "spill-dir",
-      "stop-preview",     "swiglu-quant",     "preview-scale",     "window-rope",
+      "stop-preview",     "swiglu-quant",     "window-rope",
   };
   return contains_flag(k_cuda_only, key);
 }
 
 inline bool is_cuda_only_quantize_flag(std::string_view key) noexcept {
-  static constexpr std::array<std::string_view, 56> k_q_unused = {
+  static constexpr std::array<std::string_view, 57> k_q_unused = {
       "audio",           "audio-vae",        "canvas",           "cfg",              "decode",
       "denoise",         "dial",             "diff-diffusion",   "dub",              "extend",
       "facefix",         "first-frame",      "gpu-limit",        "guidance",         "guide-megapixels",
       "image-vae",       "keyframe-until",   "knots",            "last-frame",       "mask",
       "megapixels",      "one-shot",         "oneshot",          "pins",             "prefix-noise-aug",
-      "preload-codecs",  "preset",           "prompt-neg",       "quant",            "ram-budget",
-      "refmod",          "remake",           "reset",            "resume-step",      "sampler",
-      "save-request",    "sheet-megapixels", "shift",            "slg",              "snapback",
-      "spark",           "spark-min-rows",   "spark-reblock-reuse", "spark-tau",     "spark-topk",
-      "spark-warmup",    "step-cache",       "step-cache-alpha", "step-cache-thresh","steps",
-      "stop-after-step", "strict-fastpath",  "text-encoder",     "tokenizer",        "upscaler",
-      "vae",
+      "preload-codecs",  "preset",           "preview",          "prompt-neg",       "quant",
+      "ram-budget",      "refmod",           "remake",           "reset",            "resume-step",
+      "sampler",         "save-request",     "sheet-megapixels", "shift",            "slg",
+      "snapback",        "spark",            "spark-min-rows",   "spark-reblock-reuse", "spark-tau",
+      "spark-topk",      "spark-warmup",     "step-cache",       "step-cache-alpha", "step-cache-thresh",
+      "steps",           "stop-after-step",  "strict-fastpath",  "text-encoder",     "tokenizer",
+      "upscaler",        "vae",
   };
   static constexpr std::array<std::string_view, 6> k_q_more = {
       "video-vae", "video-vae-decode", "vram-budget", "window-blend", "window-frames", "window-overlap",
@@ -408,19 +408,19 @@ inline bool is_cuda_only_quantize_flag(std::string_view key) noexcept {
 }
 
 inline bool is_cuda_only_refmod_flag(std::string_view key) noexcept {
-  static constexpr std::array<std::string_view, 58> k_rm_unused = {
+  static constexpr std::array<std::string_view, 59> k_rm_unused = {
       "audio",           "av-lambda",        "canvas",           "cfg",              "checkpoint",
       "decode",          "denoise",          "dial",             "diff-diffusion",   "dub",
       "extend",          "facefix",          "first-frame",      "format",           "gpu-limit",
       "guidance",        "guide-megapixels", "hadamard",         "image-vae",        "keep-int8-blocks",
       "keyframe-until",  "knots",            "last-frame",       "lora",             "megapixels",
       "one-shot",        "oneshot",          "pins",             "prefix-noise-aug", "preload-codecs",
-      "preset",          "prompt-neg",       "quant",            "ram-budget",       "refmod",
-      "remake",          "reset",            "resume-step",      "sampler",          "save-request",
-      "sheet-megapixels","shift",            "slg",              "snapback",         "spark",
-      "spark-min-rows",  "spark-reblock-reuse", "spark-tau",     "spark-topk",       "spark-warmup",
-      "step-cache",      "step-cache-alpha", "step-cache-thresh","steps",            "stop-after-step",
-      "strict-fastpath", "text-encoder",     "tokenizer",
+      "preset",          "preview",          "prompt-neg",       "quant",            "ram-budget",
+      "refmod",          "remake",           "reset",            "resume-step",      "sampler",
+      "save-request",    "sheet-megapixels", "shift",            "slg",              "snapback",
+      "spark",           "spark-min-rows",   "spark-reblock-reuse", "spark-tau",     "spark-topk",
+      "spark-warmup",    "step-cache",       "step-cache-alpha", "step-cache-thresh","steps",
+      "stop-after-step", "strict-fastpath",  "text-encoder",     "tokenizer",
   };
   static constexpr std::array<std::string_view, 6> k_rm_more = {
       "upscaler", "video-vae-decode", "vram-budget", "window-blend", "window-frames", "window-overlap",

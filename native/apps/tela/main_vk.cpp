@@ -3,6 +3,7 @@
 #include "core/parse.h"
 #include "core/vk.h"
 #include "engine/media.h"
+#include "preview.h"
 #include "pull.h"
 #include "tela/engine.h"
 #include "vk/commands.h"
@@ -33,8 +34,8 @@ constexpr std::string_view k_usage =
     "       tela quantize --in <checkpoint.safetensors> -o <out.safetensors> [--format int4|int8|nvfp4] [--group-size <n>] [--lora <spec>] [--keep-int8-blocks <csv>] [--av-lambda <f>] [--hadamard [on|off|16]] [--models <dir>] [--device <n>] [--offline]\n"
     "       tela refmod --ref <image|video|audio|latent.safetensors>[:<size>|:match|:max] ... -o <name|path> [--name <label>] [--concept <type>] [--description <text>] [--mask <path>] [--size <WxH|Xmp>] [--frames <n>] [--max-seconds <f>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--vae <path>] [--audio-vae <path>] [--models <dir>] [--device <n>] [--offline]\n"
     "       tela decode <seg1.safetensors> [<seg2.safetensors>[:overlap=<N|auto>] ...] -o <out.mp4|out.png|out.safetensors> [--overlap <auto|N>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec <codec>] [--video-preset <preset>] [--models <dir>] [--device <n>] [--video-vae-decode <path>] [--image-vae auto|off|<path>] [--audio-vae <path>] [--quant <spec>] [--offline [on|off]]\n"
-    "       tela render [--preset <name>] [--checkpoint <model.safetensors>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n> | --seconds <f>] [--steps <n>] [--sampler <name>] [--knots <csv>] [--seed <n|-1>] [--shift <vid/aud|f>] [--cfg <f>] [--prompt-neg <text>] [--guidance <spec>] [--slg <spec>] [--step-cache <spec>] [--quant <part>=<type> ...] [--spark [on|off]] [--lora <spec>] [--dial <spec>] [--ref <spec>] [--refmod <spec>] [--first-frame <p>] [--last-frame <p>] [--extend <spec>] [--canvas <p>] [--mask <spec>] [--denoise <f>] [--facefix] [--dub <p>] [--window-frames <n>] [--window-overlap <n>] [--window-blend <spec>] [--shots <@json>] [--upscaler <spec>] [-i <media>] [--from <file>] [--metadata embed|sidecar|none] [--dry-run] [--explain] [-o <out>]\n"
-    "       tela serve [--models <dir>] [--checkpoint <file>] [--port 8765 | --listen 127.0.0.1:8765] [--device <n>] [--quant <part>=<type> ...] [--allow-local-paths] [--allow-legacy-render] [--cors-origin <o>] [--api-key <key> | --api-key-file <path>] [--offline]\n"
+    "       tela render [--preset <name>] [--checkpoint <model.safetensors>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n> | --seconds <f>] [--steps <n>] [--sampler <name>] [--knots <csv>] [--seed <n|-1>] [--shift <vid/aud|f>] [--cfg <f>] [--prompt-neg <text>] [--guidance <spec>] [--slg <spec>] [--step-cache <spec>] [--quant <part>=<type> ...] [--spark [on|off]] [--lora <spec>] [--dial <spec>] [--ref <spec>] [--refmod <spec>] [--first-frame <p>] [--last-frame <p>] [--extend <spec>] [--canvas <p>] [--mask <spec>] [--denoise <f>] [--facefix] [--dub <p>] [--window-frames <n>] [--window-overlap <n>] [--window-blend <spec>] [--shots <@json>] [--upscaler <spec>] [-i <media>] [--preview <auto|on|off|linear|vae|path>[:fps=<N>]] [--preview-scale <0.5..4>] [--from <file>] [--metadata embed|sidecar|none] [--dry-run] [--explain] [-o <out>]\n"
+    "       tela serve [--models <dir>] [--checkpoint <file>] [--port 8765 | --listen 127.0.0.1:8765] [--device <n>] [--quant <part>=<type> ...] [--preview <auto|on|off|linear|vae|path>[:fps=<N>]] [--allow-local-paths] [--allow-legacy-render] [--cors-origin <o>] [--api-key <key> | --api-key-file <path>] [--offline]\n"
     "       tela --version\n"
     "       tela --help\n"
     "\n"
@@ -251,6 +252,7 @@ int run_doctor(const std::vector<std::string>& args) {
 
 int main(int argc, char** argv) {
   tela::os::init_console_utf8();
+  tela::cli::install_cli_signal_handlers();
   try {
     const std::vector<std::string> args = tela::os::command_line_args(argc, argv);
     std::size_t cmd_i = 1;

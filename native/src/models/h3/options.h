@@ -35,10 +35,9 @@ inline constexpr std::string_view k_vae_fp16_file = "minimax_h3_video_vae_fp16.s
 inline constexpr std::string_view k_vae_int8_file = "minimax_h3_video_vae_int8_convrot.safetensors";
 inline constexpr std::string_view k_ostris_image_vae_file = "ostris_h3_image_vae_fp16.safetensors";
 inline constexpr std::string_view k_minimax_image_vae_file = "minimax_h3_image_vae_fp16.safetensors";
-inline constexpr std::string_view k_taeh3_int8_file = "taeh3_decoder_int8.safetensors";
-inline constexpr std::string_view k_taeh3_file = "taeh3.safetensors";
-inline constexpr std::string_view k_taeh3_url =
-    "https://huggingface.co/sfumato-ai/TAEH3/resolve/main/taeh3_decoder_int8.safetensors";
+using engine::k_taeh3_file;
+using engine::k_taeh3_int8_file;
+using engine::k_taeh3_url;
 
 inline constexpr dial::Schema k_h3_dial_schema{
     .hidden = hidden, .model_family = k_dial_family, .shift_names = k_dial_shift_names, .bias_names = k_dial_bias_names};

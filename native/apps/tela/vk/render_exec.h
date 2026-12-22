@@ -23,10 +23,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <random>
@@ -413,6 +415,8 @@ struct H3SampleConfig {
   std::span<const float> dial_shift{};
   std::span<const float> dial_cond_bias{};
   double rope_time_offset = 0.0;
+  std::function<void(int step, int steps, const float* denoised_video, int vt, int vh, int vw, double step_ms)>
+      on_step_x0{};
 };
 
 inline void run_h3_sampling_loop(vk::Context& ctx, vk_ops::Kernels& ops, const h3_vk::Dit& dit,
@@ -540,6 +544,7 @@ inline void run_h3_sampling_loop(vk::Context& ctx, vk_ops::Kernels& ops, const h
   };
 
   for (int s = start_step; s < end_step; ++s) {
+    const auto t_step0 = std::chrono::steady_clock::now();
     const float sigma_v = scfg.sigmas[static_cast<std::size_t>(s)];
     const float sigma_next = scfg.sigmas[static_cast<std::size_t>(s + 1)];
     const float diff_in = vk_model::diff_threshold_for_step(scfg.sigmas, s, scfg.diff_diffusion, false);
@@ -570,12 +575,22 @@ inline void run_h3_sampling_loop(vk::Context& ctx, vk_ops::Kernels& ops, const h
       if (has_mask) vk_model::apply_mask_output(clean_all.data(), mask_all.data(), d_mid.data(), tot_floats, diff_out, v_floats);
       const auto c = vk_model::compute_step_coeffs(scfg.sampler, scfg.sigmas, s, scfg.shift_video);
       vk_model::apply_step_linear(x.data(), d_mid.data(), d0.data(), nullptr, nullptr, tot_floats, c);
+      if (scfg.on_step_x0) {
+        const double step_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
+        scfg.on_step_x0(s, end_step, d_mid.data(), frames, lh, lw, step_ms);
+      }
     } else {
       const auto c = vk_model::compute_step_coeffs(scfg.sampler, scfg.sigmas, s, scfg.shift_video);
       if (c.c_eps != 0.0f) fill_noise(eps_buf);
       const float* d1 = d_hist[0].empty() ? nullptr : d_hist[0].data();
       const float* d2 = d_hist[1].empty() ? nullptr : d_hist[1].data();
       vk_model::apply_step_linear(x.data(), d0.data(), d1, d2, c.c_eps != 0.0f ? eps_buf.data() : nullptr, tot_floats, c);
+      if (scfg.on_step_x0) {
+        const double step_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
+        scfg.on_step_x0(s, end_step, d0.data(), frames, lh, lw, step_ms);
+      }
       const int nh = vk_model::sampler_history_count(scfg.sampler);
       if (nh >= 2) d_hist[1] = std::move(d_hist[0]);
       if (nh >= 1) d_hist[0] = std::move(d0);

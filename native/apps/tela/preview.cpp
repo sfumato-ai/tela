@@ -3,9 +3,11 @@
 #include "core/check.h"
 #include "core/os.h"
 #include "core/parse.h"
-#include "engine/banner.h"
+#include "engine/palette.h"
 
+#ifndef TELA_BACKEND_VULKAN
 #include <cuda_runtime.h>
+#endif
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -114,6 +116,7 @@ std::string build_kitty_preview_apc(const std::uint8_t* decoded_rgb, int decoded
   return render_kitty_image(kitty_rgb.data(), kw, kh, grid.cols, grid.rows, image_id);
 }
 
+#ifndef TELA_BACKEND_VULKAN
 template <class Payload, void (PreviewHud::*Method)(const Payload&)>
 void launch_host_event(cudaStream_t stream, Payload payload) {
   TELA_CHECK(stream != nullptr, "PreviewHud: cudaLaunchHostFunc requires a non-null CUDA stream");
@@ -125,6 +128,7 @@ void launch_host_event(cudaStream_t stream, Payload payload) {
   const cudaError_t err = cudaLaunchHostFunc(stream, trampoline, box);
   if (err != cudaSuccess) { delete box; CUDA_CHECK(err); }
 }
+#endif
 
 }
 
@@ -453,9 +457,15 @@ std::string format_calibrate_line(int block, int blocks, double elapsed_s, std::
 std::array<std::string, 5> format_hud_lines(const HudSnapshot& s) {
   const std::string sep = std::format(" {}\xc2\xb7{} ", pal::smoke600, pal::reset);
   const double mp = (s.width > 0 && s.height > 0) ? (double(s.width) * double(s.height) / (1024.0 * 1024.0)) : 0.0;
-  std::string line1 = std::format("{} {}tela{}  {}{:.2f} MP{}{}{}f{}{}{} (sm_{}){}{}{}{}",
+#ifdef TELA_BACKEND_VULKAN
+  const std::string arch_tag = s.cc > 0 ? std::format("sm_{}", s.cc) : std::string("vulkan");
+#else
+  const std::string arch_tag = std::format("sm_{}", s.cc);
+#endif
+  std::string line1 = std::format("{} {}tela{}  {}{:.2f} MP{}{}{}f{}{}{} ({}){}{}{}{}",
                                   pal::sfumato_mark, pal::bone_bold, pal::reset, pal::smoke300, mp, sep, pal::smoke300,
-                                  s.frames, sep, pal::smoke300, s.gpu_name, s.cc, sep, pal::smoke300, s.quant, pal::reset);
+                                  s.frames, sep, pal::smoke300, s.gpu_name, arch_tag, sep, pal::smoke300, s.quant,
+                                  pal::reset);
 
   std::string stage_lbl, bar, timing = std::format("{}{:5.1f} s{}", pal::bone100, s.elapsed_s, pal::reset);
   if (s.phase == HudPhase::calibrate) {
@@ -559,6 +569,20 @@ void PreviewHud::set_output_name(std::string output_name) {
   snap_.output_name = output_name.empty() ? "out.mp4" : std::move(output_name);
 }
 
+void PreviewHud::set_vram_query(std::function<std::pair<std::size_t, std::size_t>()> fn) {
+  std::lock_guard<std::mutex> lock(mu_);
+  vram_query_ = std::move(fn);
+}
+
+void PreviewHud::set_preview_frames(const std::uint8_t* rgb, int count, int w, int h, float fps) {
+  std::lock_guard<std::mutex> lock(mu_);
+  ext_frames_rgb_ = rgb;
+  ext_frames_count_ = count;
+  ext_frames_w_ = w;
+  ext_frames_h_ = h;
+  ext_frames_fps_ = fps;
+}
+
 HudSnapshot PreviewHud::snapshot() const {
   std::lock_guard<std::mutex> lock(mu_);
   return snap_;
@@ -614,10 +638,12 @@ PreviewHud::PreviewHud(std::string output_name, float scale) : scale_(scale) {
 
 PreviewHud::~PreviewHud() {
   try { finish(); } catch (...) {}
+#ifndef TELA_BACKEND_VULKAN
   if (stream_device_ >= 0) {
     gpu::NothrowDeviceGuard dg(stream_device_);
     slot_dma_done_ = {};
   }
+#endif
 }
 
 void PreviewHud::callback(void* ctx, const tela_progress_event* event) {
@@ -625,6 +651,7 @@ void PreviewHud::callback(void* ctx, const tela_progress_event* event) {
 }
 
 void PreviewHud::sync_stream() {
+#ifndef TELA_BACKEND_VULKAN
   std::optional<gpu::NothrowDeviceGuard> dg;
   if (stream_device_ >= 0) dg.emplace(stream_device_);
   for (std::size_t i = 0; i < slot_dma_done_.size(); ++i) {
@@ -637,6 +664,7 @@ void PreviewHud::sync_stream() {
     gpu::sync_download(static_cast<cudaStream_t>(last_stream_));
     has_stream_work_ = false;
   }
+#endif
 }
 
 void PreviewHud::clear_cal_line() {
@@ -672,19 +700,37 @@ void PreviewHud::ensure_buffers(int video_h, int video_w, int num_frames) {
   latent_dirty_ = false;
   slot_busy_ = {false, false};
   for (auto& buf : pinned_z0_) {
+#ifdef TELA_BACKEND_VULKAN
+    buf.assign(floats, 0.0f);
+#else
     buf.reset();
     buf = std::make_unique<Pinned>(need_bytes);
+#endif
   }
   pinned_floats_ = floats;
 }
 
 void PreviewHud::refresh_vram() {
+#ifdef TELA_BACKEND_VULKAN
+  std::function<std::pair<std::size_t, std::size_t>()> q;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    q = vram_query_;
+  }
+  if (q) {
+    const auto [free_b, total_b] = q();
+    std::lock_guard<std::mutex> lock(mu_);
+    snap_.vram_used_bytes = total_b >= free_b ? total_b - free_b : 0;
+    snap_.vram_total_bytes = total_b;
+  }
+#else
   std::size_t free_b = 0, total_b = 0;
   if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
     std::lock_guard<std::mutex> lock(mu_);
     snap_.vram_used_bytes = total_b >= free_b ? total_b - free_b : 0;
     snap_.vram_total_bytes = total_b;
   }
+#endif
 }
 
 void PreviewHud::start_worker() {
@@ -853,8 +899,25 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
     const std::uint8_t* multi_rgb = nullptr;
     int multi_count = 0, multi_w = 0, multi_h = 0;
     float multi_fps = 0.f;
-    if (engine_ && tela_get_preview_frames(engine_, &multi_rgb, &multi_count, &multi_w, &multi_h, &multi_fps) == 0 &&
-        multi_rgb && multi_count > 1 && multi_w > 0 && multi_h > 0) {
+    bool has_multi = false;
+#ifndef TELA_BACKEND_VULKAN
+    has_multi = engine_ &&
+                tela_get_preview_frames(engine_, &multi_rgb, &multi_count, &multi_w, &multi_h, &multi_fps) == 0 &&
+                multi_rgb && multi_count > 1 && multi_w > 0 && multi_h > 0;
+#else
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (ext_frames_rgb_ && ext_frames_count_ > 1 && ext_frames_w_ > 0 && ext_frames_h_ > 0) {
+        multi_rgb = ext_frames_rgb_;
+        multi_count = ext_frames_count_;
+        multi_w = ext_frames_w_;
+        multi_h = ext_frames_h_;
+        multi_fps = ext_frames_fps_;
+        has_multi = true;
+      }
+    }
+#endif
+    if (has_multi) {
       const int max_hud_frames = std::min(multi_count, 16);
       const std::size_t src_stride = std::size_t(multi_w) * std::size_t(multi_h) * 3;
       const double clip_s = (multi_fps > 0.f) ? double(multi_count) / double(multi_fps) : 1.0;
@@ -912,10 +975,12 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
     ensure_buffers(ev.video_h, ev.video_w, nframes);
     const std::size_t hw = std::size_t(ev.video_h) * std::size_t(ev.video_w), frame_floats = 24u * hw;
     const int wi = next_write_buf_;
+#ifndef TELA_BACKEND_VULKAN
     if (slot_dma_pending_[std::size_t(wi)]) {
       slot_dma_done_[std::size_t(wi)].sync();
       slot_dma_pending_[std::size_t(wi)] = false;
     }
+#endif
     float* dst = nullptr;
     std::size_t cap_floats = 0;
     std::uint64_t seq = 0;
@@ -942,6 +1007,7 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
       const StepReady ready{this, wi, ev.step, ev.steps, nframes, ev.video_h, ev.video_w,
                             ev.stage_ms, ev.dit_ms, ev.step_tflops, seq};
       if (ev.is_device) {
+#ifndef TELA_BACKEND_VULKAN
         if (stream_device_ < 0 && cudaGetDevice(&stream_device_) != cudaSuccess) {
           (void)cudaGetLastError();
           stream_device_ = -1;
@@ -960,6 +1026,7 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
         slot_dma_done_[std::size_t(wi)].record(stream);
         slot_dma_pending_[std::size_t(wi)] = true;
         release_busy.dismiss();
+#endif
       } else {
         const std::size_t stride = std::size_t(ev.video_t) * hw;
         for (int fi = 0; fi < nframes; ++fi)
@@ -1009,6 +1076,7 @@ void PreviewHud::on_done(const tela_progress_event& ev) {
   if (is_finished_.exchange(true, std::memory_order_acq_rel)) return;
   sync_stream();
   stop_worker();
+  if (!has_drawn_) clear_cal_line();
   {
     std::lock_guard<std::mutex> lock(mu_);
     apply_common_locked(ev);
@@ -1064,6 +1132,7 @@ void PreviewHud::on_event(const tela_progress_event& ev) {
         on_block_host(tick);
         break;
       }
+#ifndef TELA_BACKEND_VULKAN
       if (stream_device_ < 0 && cudaGetDevice(&stream_device_) != cudaSuccess) {
         (void)cudaGetLastError();
         stream_device_ = -1;
@@ -1071,6 +1140,9 @@ void PreviewHud::on_event(const tela_progress_event& ev) {
       if (has_stream_work_ && last_stream_ != ev.cuda_stream) sync_stream();
       last_stream_ = ev.cuda_stream, has_stream_work_ = true;
       launch_host_event<BlockTick, &PreviewHud::on_block_host>(static_cast<cudaStream_t>(ev.cuda_stream), tick);
+#else
+      on_block_host(tick);
+#endif
       break;
     }
     case TELA_STAGE_STEP_X0: on_step_x0(ev); break;

@@ -931,45 +931,12 @@ std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> r
 }
 
 std::filesystem::path find_default_preview_tae(std::span<const parse::ModelRoot> roots) {
-  static constexpr std::string_view k_folders[2] = {"vae_approx", "vae"};
-  static constexpr std::string_view k_order[2] = {k_taeh3_int8_file, k_taeh3_file};
-  return parse::find_first_file(roots, k_folders, k_order);
+  return engine::find_default_preview_tae(roots);
 }
 
 std::filesystem::path resolve_preview_vae(const engine::PreviewVaeSpec& spec, std::span<const parse::ModelRoot> roots,
                                           bool allow_download, bool emit_log) {
-  namespace fs = std::filesystem;
-  switch (spec.mode) {
-    case engine::PreviewVaeMode::off: return {};
-    case engine::PreviewVaeMode::auto_: return find_default_preview_tae(roots);
-    case engine::PreviewVaeMode::required: {
-      if (const fs::path hit = find_default_preview_tae(roots); !hit.empty()) return hit;
-      if (!allow_download) return {};
-      if (fetch::is_offline())
-        throw engine::ValidationError(
-            "preview=vae: TAEH3 not found in vae_approx/ or vae/ and remote downloads are disabled (--offline / "
-            "TELA_OFFLINE=1); download taeh3_decoder_int8.safetensors to $TELA_MODELS/vae_approx/ or use --preview linear",
-            "preview");
-      try {
-        return fetch::resolve_url(k_taeh3_url, "vae_approx", roots, "preview_vae", emit_log);
-      } catch (const std::exception& err) {
-        throw std::runtime_error(std::format(
-            "preview=vae: failed to download taeh3_decoder_int8.safetensors ({}); place it in "
-            "$TELA_MODELS/vae_approx/ or use --preview linear",
-            err.what()));
-      }
-    }
-    case engine::PreviewVaeMode::explicit_path: {
-      const std::string raw = parse::utf8_from_path(spec.path);
-      if (fetch::is_url(raw)) {
-        if (!allow_download) return {};
-        return fetch::resolve_url(raw, "vae_approx", roots, "preview_vae", emit_log);
-      }
-      static constexpr std::string_view k_folders[2] = {"vae_approx", "vae"};
-      return parse::resolve_model(spec.path, k_folders, roots, "preview_vae", true, emit_log);
-    }
-  }
-  return {};
+  return engine::resolve_preview_vae(spec, roots, allow_download, emit_log);
 }
 
 void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae, bool emit_log,

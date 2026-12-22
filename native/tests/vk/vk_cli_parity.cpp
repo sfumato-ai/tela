@@ -1,5 +1,6 @@
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "engine/preview_options.h"
 #include "models/common/tokenizer.h"
 #include "vk/flags.h"
 
@@ -105,6 +106,32 @@ void test_unit_parsers() {
   require_contains("refmod :w0 rejected",
                    error_of([] { (void)vf::strip_refmod_ref_modifiers("foo.safetensors:w0"); }),
                    ":w<spec>");
+
+  {
+    namespace eng = tela::engine;
+    const auto p_auto = eng::parse_preview_spec("preview", "auto");
+    require(p_auto.hud == eng::PreviewMode::auto_ && p_auto.vae.mode == eng::PreviewVaeMode::auto_ &&
+                p_auto.vae.fps == 0.f,
+            "preview=auto");
+    const auto p_on = eng::parse_preview_spec("preview", "");
+    require(p_on.hud == eng::PreviewMode::on && p_on.vae.mode == eng::PreviewVaeMode::auto_, "bare preview=on");
+    const auto p_off = eng::parse_preview_spec("preview", "off");
+    require(p_off.hud == eng::PreviewMode::off && p_off.vae.mode == eng::PreviewVaeMode::off, "preview=off");
+    const auto p_lin = eng::parse_preview_spec("preview", "linear");
+    require(p_lin.hud == eng::PreviewMode::on && p_lin.vae.mode == eng::PreviewVaeMode::off, "preview=linear");
+    const auto p_vae = eng::parse_preview_spec("preview", "vae:fps=6");
+    require(p_vae.hud == eng::PreviewMode::on && p_vae.vae.mode == eng::PreviewVaeMode::required &&
+                std::fabs(p_vae.vae.fps - 6.0f) < 1e-6f,
+            "preview=vae:fps=6");
+    const auto p_path = eng::parse_preview_spec("preview", "/models/taeh3.safetensors:fps=12");
+    require(p_path.hud == eng::PreviewMode::on && p_path.vae.mode == eng::PreviewVaeMode::explicit_path &&
+                std::fabs(p_path.vae.fps - 12.0f) < 1e-6f,
+            "preview=path:fps=12");
+    require(!error_of([] { (void)eng::parse_preview_spec("preview", "off:fps=6"); }).empty(), "off:fps rejected");
+    require(!error_of([] { (void)eng::parse_preview_spec("preview", "linear:fps=6"); }).empty(), "linear:fps rejected");
+    require(!error_of([] { (void)eng::parse_preview_spec("preview", "vae:fps=30"); }).empty(), "fps>24 rejected");
+    require(!error_of([] { (void)eng::parse_preview_spec("preview", "bogus"); }).empty(), "bogus preview rejected");
+  }
 }
 
 void test_cli_binary(const fs::path& bin) {
@@ -373,10 +400,29 @@ void test_cli_binary(const fs::path& bin) {
           bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--dry-run", "--explain",
                 "--sampler", "dpmpp_2m", "--seconds", "2", "--guidance", "zero-star,tcfg", "--slg",
                 "0:scale=2.0:range=0.1..0.5", "--step-cache", "tea", "--crf", "18", "--video-codec", "libx264",
-                "--window-frames", "16", "--window-blend", "pin", "--prefix-noise-aug", "0.05", "--metadata", "sidecar"});
+                "--window-frames", "16", "--window-blend", "pin", "--prefix-noise-aug", "0.05", "--metadata", "sidecar",
+                "--preview", "vae:fps=6", "--preview-scale", "1.5"});
       require(code == 0, "render --dry-run --explain with full parity flags must succeed: " + out);
       require_contains("dry-run reports sampler", out, "dpmpp_2m");
       require_contains("dry-run reports codec", out, "libx264");
+      require_contains("dry-run reports preview", out, "hud=on decoder=vae fps=6.0 scale=1.50");
+    }
+    {
+      const auto [code, out] = run_tela(bin, {"render", "--preview", "bogus"});
+      require(code == 1, "render --preview bogus must fail");
+    }
+    {
+      const auto [code, out] = run_tela(bin, {"render", "--preview-scale", "9.0"});
+      require(code == 1, "render --preview-scale 9.0 must fail");
+      require_contains("preview-scale range error", out, "[0.5, 4]");
+    }
+    {
+      const fs::path offline_out = scratch / "offline_vae.safetensors";
+      const auto [code, out] = run_tela(
+          bin, {"render", "--offline", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(),
+                "--audio", "none", "--preview", "vae", "-o", offline_out.string()});
+      require(code == 1, "offline --preview vae without cached TAEH3 must fail upfront");
+      require_contains("offline preview=vae actionable error", out, "--preview linear");
     }
     {
       const auto [code, out] = run_tela(bin, {"decode", "--help"});
@@ -553,6 +599,19 @@ void test_cli_binary(const fs::path& bin) {
         auto r6 = cli.Post("/v1/videos", R"({"prompt":"hi","model":"/etc/passwd"})", "application/json");
         require(r6 && (r6->status == 400 || r6->status == 403),
                 "POST /v1/videos rejects local model path without --allow-local-paths");
+        auto r7 = cli.Post("/v1/videos", R"({"prompt":"hi","preview":"/etc/passwd"})", "application/json");
+        require(r7 && r7->status == 400, "POST /v1/videos rejects file path in preview over HTTP");
+        auto r8 = cli.Post("/v1/videos", R"({"prompt":"hi","preview":"https://example.com/t.safetensors"})",
+                           "application/json");
+        require(r8 && r8->status == 400, "POST /v1/videos rejects URL in preview over HTTP");
+        auto r9 = cli.Post("/v1/videos", R"({"prompt":"hi","preview":"linear","frames":1,"steps":1})",
+                           "application/json");
+        require(r9 && r9->status == 202, "POST /v1/videos accepts preview=linear over HTTP");
+        auto r10 = cli.Post("/v1/videos", R"({"prompt":"hi","preview":true,"frames":1,"steps":1})", "application/json");
+        require(r10 && r10->status == 202, "POST /v1/videos accepts boolean preview=true over HTTP");
+        auto r11 =
+            cli.Post("/v1/videos", R"({"prompt":"hi","preview":false,"frames":1,"steps":1})", "application/json");
+        require(r11 && r11->status == 202, "POST /v1/videos accepts boolean preview=false over HTTP");
       }
       {
         auto r = cli.Post("/free", "", "application/json");

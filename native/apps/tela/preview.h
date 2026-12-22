@@ -1,9 +1,11 @@
 #pragma once
 
 #include "core/base64.h"
+#ifndef TELA_BACKEND_VULKAN
 #include "core/cuda_raii.h"
-#include "core/log.h"
 #include "core/ring.h"
+#endif
+#include "core/log.h"
 #include "tela/engine.h"
 
 #include <array>
@@ -13,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -104,6 +107,8 @@ class PreviewHud {
 
   void set_output_name(std::string output_name);
   void set_engine(tela_engine* engine) noexcept { engine_ = engine; }
+  void set_vram_query(std::function<std::pair<std::size_t, std::size_t>()> fn);
+  void set_preview_frames(const std::uint8_t* rgb, int count, int w, int h, float fps);
   void finish();
   HudSnapshot snapshot() const;
   bool has_decoded_preview() const;
@@ -131,10 +136,15 @@ class PreviewHud {
   void clear_cal_line();
   void reset_grid_locked(int video_w, int video_h);
   void ensure_buffers(int video_h, int video_w, int num_frames = k_max_preview_frames);
-  float* pinned_ptr(int idx) const {
+  float* pinned_ptr(int idx) {
     if (idx < 0 || idx >= 2) return nullptr;
+#ifdef TELA_BACKEND_VULKAN
+    auto& buf = pinned_z0_[std::size_t(idx)];
+    return buf.empty() ? nullptr : buf.data();
+#else
     const auto& buf = pinned_z0_[std::size_t(idx)];
     return buf ? reinterpret_cast<float*>(buf->data()) : nullptr;
+#endif
   }
   void refresh_vram();
   void start_worker();
@@ -151,9 +161,12 @@ class PreviewHud {
   bool running_ = false, dirty_ = false, has_drawn_ = false, has_cal_line_ = false;
   int saved_stderr_fd_ = -1, term_cols_ = 80, term_rows_ = 0;
   std::FILE* tty_ = nullptr;
-  bool has_grid_ = false, has_stream_work_ = false;
+  bool has_grid_ = false;
+#ifndef TELA_BACKEND_VULKAN
+  bool has_stream_work_ = false;
   void* last_stream_ = nullptr;
   int stream_device_ = -1;
+#endif
 
   HudSnapshot snap_;
   const float scale_;
@@ -161,9 +174,17 @@ class PreviewHud {
   std::uint64_t grid_gen_ = 0;
   std::chrono::steady_clock::time_point render_t0_{}, stage_t0_{}, last_anim_t_{}, last_step_t_{};
 
+#ifdef TELA_BACKEND_VULKAN
+  std::array<std::vector<float>, 2> pinned_z0_;
+#else
   std::array<std::unique_ptr<Pinned>, 2> pinned_z0_;
   std::array<gpu::Event, 2> slot_dma_done_;
   std::array<bool, 2> slot_dma_pending_{false, false};
+#endif
+  std::function<std::pair<std::size_t, std::size_t>()> vram_query_;
+  const std::uint8_t* ext_frames_rgb_ = nullptr;
+  int ext_frames_count_ = 0, ext_frames_w_ = 0, ext_frames_h_ = 0;
+  float ext_frames_fps_ = 0.f;
   std::array<bool, 2> slot_busy_{false, false};
   std::array<std::uint64_t, 2> slot_seq_{0, 0};
   std::uint64_t next_slot_seq_ = 0;
