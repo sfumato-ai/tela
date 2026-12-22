@@ -2,6 +2,7 @@
 
 #include "core/math.h"
 #include "core/os.h"
+#include "models/common/resample.h"
 
 #include <algorithm>
 #include <cmath>
@@ -348,6 +349,302 @@ void write_wav_i16(const std::filesystem::path& path, const float* pcm_interleav
   const bool ok = std::fwrite(hdr, 1, sizeof(hdr), out.get()) == sizeof(hdr) &&
                   std::fwrite(buf.data(), 1, data_bytes, out.get()) == data_bytes;
   if (!ok) throw std::runtime_error("write_wav_i16: failed writing " + path.string());
+}
+
+namespace {
+
+void host_layernorm_f32(const float* x, const float* gamma, const float* beta, float* out, int rows, int cols,
+                        float eps = 1e-5f) {
+  for (int r = 0; r < rows; ++r) {
+    const float* xr = x + std::size_t(r) * cols;
+    float* yr = out + std::size_t(r) * cols;
+    double sum = 0.0, sq = 0.0;
+    for (int c = 0; c < cols; ++c) {
+      sum += double(xr[c]);
+      sq += double(xr[c]) * double(xr[c]);
+    }
+    const double mean = sum / double(cols);
+    const double inv = 1.0 / std::sqrt(std::max(0.0, sq / double(cols) - mean * mean) + double(eps));
+    for (int c = 0; c < cols; ++c) {
+      yr[c] = float((double(xr[c]) - mean) * inv) * gamma[c] + beta[c];
+    }
+  }
+}
+
+void host_linear_f32(const float* x, const float* w, const float* b, float* y, int rows, int out_c, int in_c,
+                     bool add = false) {
+  for (int r = 0; r < rows; ++r) {
+    const float* xr = x + std::size_t(r) * in_c;
+    float* yr = y + std::size_t(r) * out_c;
+    for (int o = 0; o < out_c; ++o) {
+      double acc = add ? double(yr[o]) : 0.0;
+      if (b) acc += double(b[o]);
+      const float* wr = w + std::size_t(o) * in_c;
+      for (int i = 0; i < in_c; ++i) acc += double(xr[i]) * double(wr[i]);
+      yr[o] = float(acc);
+    }
+  }
+}
+
+}
+
+bool EncoderConfig::matches(const Safetensors& st) noexcept {
+  return st.has("encoder.block.0.weight") && st.has("mean_proj.weight") && st.has("latents_mean") &&
+         st.has("latents_std");
+}
+
+Encoder Encoder::load(vk::Context& ctx, const std::filesystem::path& path) {
+  Safetensors st(path);
+  return load(ctx, st);
+}
+
+Encoder Encoder::load(vk::Context& ctx, const Safetensors& st) {
+  if (!EncoderConfig::matches(st)) throw std::runtime_error(st.path().string() + ": not an H3 audio VAE encoder");
+  Encoder enc;
+  enc.latents_mean_ = upload_f32(ctx, st, "latents_mean");
+  enc.latents_std_ = upload_f32(ctx, st, "latents_std");
+  enc.cfg_.channels = static_cast<int>(st.at("latents_mean").shape[0]);
+  enc.stem_ = load_conv(ctx, st, "encoder.block.0", false);
+
+  static constexpr int k_enc_dil[3] = {1, 3, 9};
+  int stride_prod = 1;
+  int blk_idx = 1;
+  while (st.has("encoder.block." + std::to_string(blk_idx) + ".block.4.weight")) {
+    const std::string bp = "encoder.block." + std::to_string(blk_idx) + ".block.";
+    EncBlock eb;
+    for (int u = 0; u < 3; ++u) {
+      const std::string up = bp + std::to_string(u) + ".block.";
+      eb.units[u].alpha_a = upload_f32(ctx, st, up + "0.alpha");
+      eb.units[u].wide = load_conv(ctx, st, up + "1", false);
+      eb.units[u].alpha_b = upload_f32(ctx, st, up + "2.alpha");
+      eb.units[u].narrow = load_conv(ctx, st, up + "3", false);
+      eb.units[u].dilation = k_enc_dil[u];
+    }
+    eb.alpha = upload_f32(ctx, st, bp + "3.alpha");
+    eb.down = load_conv(ctx, st, bp + "4", false);
+    eb.stride = std::max(1, eb.down.taps / 2);
+    stride_prod *= eb.stride;
+    enc.blocks_.push_back(std::move(eb));
+    ++blk_idx;
+  }
+  enc.cfg_.num_blocks = static_cast<int>(enc.blocks_.size());
+  enc.cfg_.step_samples = stride_prod;
+  enc.final_alpha_ = upload_f32(ctx, st, "encoder.block." + std::to_string(blk_idx) + ".alpha");
+  enc.last_ = load_conv(ctx, st, "encoder.block." + std::to_string(blk_idx + 1), false);
+  enc.cfg_.width = enc.last_.out_c;
+
+  const int w = enc.cfg_.width;
+  const int c = enc.cfg_.channels;
+  enc.norm1_w_ = read_as<float>(st, "pre_block.norm1.weight");
+  enc.norm1_b_ = read_as<float>(st, "pre_block.norm1.bias");
+  enc.norm3_w_ = read_as<float>(st, "pre_block.norm3.weight");
+  enc.norm3_b_ = read_as<float>(st, "pre_block.norm3.bias");
+  enc.qkv_w_ = read_as<float>(st, "pre_block.attn.qkv.weight");
+  enc.qkv_b_.resize(std::size_t(3) * w, 0.0f);
+  if (st.has("pre_block.attn.q_bias")) {
+    const auto qb = read_as<float>(st, "pre_block.attn.q_bias");
+    const auto kb = st.has("pre_block.attn.zero_k_bias") ? read_as<float>(st, "pre_block.attn.zero_k_bias")
+                                                         : std::vector<float>(std::size_t(w), 0.0f);
+    const auto vb = read_as<float>(st, "pre_block.attn.v_bias");
+    std::copy_n(qb.begin(), w, enc.qkv_b_.begin());
+    std::copy_n(kb.begin(), w, enc.qkv_b_.begin() + w);
+    std::copy_n(vb.begin(), w, enc.qkv_b_.begin() + 2 * w);
+  }
+  enc.proj_w_ = read_as<float>(st, "pre_block.proj.weight");
+  enc.proj_b_ = read_as<float>(st, "pre_block.proj.bias");
+  enc.attn_proj_w_ = read_as<float>(st, "pre_block.attn.proj.weight");
+  enc.attn_proj_b_ = read_as<float>(st, "pre_block.attn.proj.bias");
+  enc.norm2_w_ = read_as<float>(st, "pre_block.norm2.weight");
+  enc.norm2_b_ = read_as<float>(st, "pre_block.norm2.bias");
+  enc.norm_mlp_w_ = read_as<float>(st, "pre_block.mlp.norm.weight");
+  enc.norm_mlp_b_ = read_as<float>(st, "pre_block.mlp.norm.bias");
+  enc.mlp_w0_w_ = read_as<float>(st, "pre_block.mlp.w0.weight");
+  enc.mlp_w0_b_ = read_as<float>(st, "pre_block.mlp.w0.bias");
+  enc.mlp_w1_w_ = read_as<float>(st, "pre_block.mlp.w1.weight");
+  enc.mlp_w1_b_ = read_as<float>(st, "pre_block.mlp.w1.bias");
+  enc.mlp_w2_w_ = read_as<float>(st, "pre_block.mlp.w2.weight");
+  enc.mlp_w2_b_ = read_as<float>(st, "pre_block.mlp.w2.bias");
+  enc.mean_proj_w_ = read_as<float>(st, "mean_proj.weight");
+  enc.mean_proj_b_ = read_as<float>(st, "mean_proj.bias");
+  (void)c;
+  return enc;
+}
+
+std::vector<float> Encoder::encode_pcm(vk::Context& ctx, vk_ops::Kernels& ops, const float* pcm_interleaved,
+                                       int samples, int channels, int sample_rate, int& out_steps) const {
+  if (!pcm_interleaved || samples <= 0 || channels < 1 || channels > 2 || sample_rate <= 0) {
+    throw std::invalid_argument("h3_audio_vae_vk::Encoder: invalid PCM input");
+  }
+  const media::ResampledAudio rs =
+      media::resample_polyphase(pcm_interleaved, samples, channels, sample_rate, cfg_.streams, cfg_.sample_rate);
+  const int steps = rs.count / cfg_.step_samples;
+  if (steps < 1) throw std::invalid_argument("h3_audio_vae_vk::Encoder: audio shorter than 1 latent step");
+  out_steps = steps;
+  const int first = (rs.count % cfg_.step_samples) / 2;
+  const int c_len = steps * cfg_.step_samples;
+
+  // Input layout for conv1d_f32: [streams, rows, in_c=1]
+  std::vector<float> wave_in(std::size_t(cfg_.streams) * c_len);
+  for (int s = 0; s < cfg_.streams; ++s) {
+    std::copy_n(rs.samples.data() + std::size_t(s) * rs.count + first, c_len,
+                wave_in.data() + std::size_t(s) * c_len);
+  }
+
+  std::size_t max_elems = std::size_t(cfg_.streams) * c_len * stem_.out_c;
+  {
+    int cur_r = c_len;
+    for (const auto& blk : blocks_) {
+      max_elems = std::max(max_elems, std::size_t(cfg_.streams) * cur_r * blk.down.in_c);
+      cur_r /= blk.stride;
+      max_elems = std::max(max_elems, std::size_t(cfg_.streams) * cur_r * blk.down.out_c);
+    }
+  }
+  const std::size_t al = ctx.info().min_storage_buffer_align;
+  const std::size_t slot_b = round_up(max_elems * sizeof(float), al);
+  vk::Arena arena(ctx, slot_b * 3u + round_up(wave_in.size() * sizeof(float), al) + al * 8u,
+                  vk::MemoryUsage::device_local);
+  const vk::BufferBinding d_wave = arena.alloc(wave_in.size() * sizeof(float));
+  vk::BufferBinding x_b = arena.alloc(slot_b);
+  vk::BufferBinding h_b = arena.alloc(slot_b);
+  vk::BufferBinding g_b = arena.alloc(slot_b);
+  arena.buffer_mut().upload(ctx, wave_in.data(), wave_in.size() * sizeof(float), d_wave.offset);
+
+  auto run_conv = [&](vk::Batch& b, const Conv1dLayer& l, vk::BufferBinding in, vk::BufferBinding out, int in_rows,
+                      int out_rows, int stride, int dil, int pad, bool add_out) {
+    const auto wb = vk_ops::whole(l.weight);
+    const auto bb = vk_ops::whole(l.bias);
+    ops.record_conv1d_f32(b, in, wb, l.bias.valid() ? &bb : nullptr, out,
+                          {cfg_.streams, in_rows, l.in_c, out_rows, l.out_c, l.taps, stride, dil, pad, 0, add_out});
+  };
+
+  int cur_rows = c_len;
+  int cur_cols = stem_.out_c;
+  {
+    vk::Batch b(ctx);
+    run_conv(b, stem_, d_wave, {x_b.buffer, x_b.offset, std::size_t(cfg_.streams) * cur_rows * cur_cols * 4u}, cur_rows,
+             cur_rows, 1, 1, (stem_.taps - 1) / 2, false);
+    b.submit();
+  }
+
+  for (const EncBlock& blk : blocks_) {
+    const std::size_t cur_bytes = std::size_t(cfg_.streams) * cur_rows * cur_cols * sizeof(float);
+    const int nxt_rows = cur_rows / blk.stride;
+    const int nxt_cols = blk.down.out_c;
+    const std::size_t nxt_bytes = std::size_t(cfg_.streams) * nxt_rows * nxt_cols * sizeof(float);
+    vk::Batch b(ctx);
+    for (const EncUnit& u : blk.units) {
+      ops.record_audio_snake1d_f32(b, {x_b.buffer, x_b.offset, cur_bytes}, vk_ops::whole(u.alpha_a),
+                                   {h_b.buffer, h_b.offset, cur_bytes}, cfg_.streams, cur_rows, cur_cols);
+      b.barrier();
+      run_conv(b, u.wide, {h_b.buffer, h_b.offset, cur_bytes}, {g_b.buffer, g_b.offset, cur_bytes}, cur_rows, cur_rows,
+               1, u.dilation, ((u.wide.taps - 1) / 2) * u.dilation, false);
+      b.barrier();
+      ops.record_audio_snake1d_f32(b, {g_b.buffer, g_b.offset, cur_bytes}, vk_ops::whole(u.alpha_b),
+                                   {h_b.buffer, h_b.offset, cur_bytes}, cfg_.streams, cur_rows, cur_cols);
+      b.barrier();
+      run_conv(b, u.narrow, {h_b.buffer, h_b.offset, cur_bytes}, {x_b.buffer, x_b.offset, cur_bytes}, cur_rows,
+               cur_rows, 1, 1, 0, true);
+      b.barrier();
+    }
+    ops.record_audio_snake1d_f32(b, {x_b.buffer, x_b.offset, cur_bytes}, vk_ops::whole(blk.alpha),
+                                 {h_b.buffer, h_b.offset, cur_bytes}, cfg_.streams, cur_rows, cur_cols);
+    b.barrier();
+    run_conv(b, blk.down, {h_b.buffer, h_b.offset, cur_bytes}, {g_b.buffer, g_b.offset, nxt_bytes}, cur_rows, nxt_rows,
+             blk.stride, 1, (blk.stride + 1) / 2, false);
+    b.submit();
+    std::swap(x_b, g_b);
+    cur_rows = nxt_rows;
+    cur_cols = nxt_cols;
+  }
+
+  const std::size_t enc_bytes = std::size_t(cfg_.streams) * steps * cur_cols * sizeof(float);
+  {
+    vk::Batch b(ctx);
+    ops.record_audio_snake1d_f32(b, {x_b.buffer, x_b.offset, enc_bytes}, vk_ops::whole(final_alpha_),
+                                 {h_b.buffer, h_b.offset, enc_bytes}, cfg_.streams, steps, cur_cols);
+    b.barrier();
+    run_conv(b, last_, {h_b.buffer, h_b.offset, enc_bytes}, {g_b.buffer, g_b.offset, enc_bytes}, steps, steps, 1, 1,
+             (last_.taps - 1) / 2, false);
+    b.submit();
+  }
+
+  const int rows = cfg_.streams * steps;
+  const int w = cfg_.width;
+  const int c = cfg_.channels;
+  std::vector<float> enc_h(std::size_t(rows) * w);
+  g_b.buffer->download(ctx, enc_h.data(), enc_bytes, g_b.offset);
+
+  std::vector<float> n1(enc_h.size()), n3(enc_h.size());
+  host_layernorm_f32(enc_h.data(), norm1_w_.data(), norm1_b_.data(), n1.data(), rows, w);
+  host_layernorm_f32(enc_h.data(), norm3_w_.data(), norm3_b_.data(), n3.data(), rows, w);
+
+  std::vector<float> qkv(std::size_t(rows) * 3 * w);
+  host_linear_f32(n1.data(), qkv_w_.data(), qkv_b_.data(), qkv.data(), rows, 3 * w, w);
+
+  const int attn_heads = std::max(1, c);
+  const int hdim = std::max(1, w / attn_heads);
+  const float scale = 1.0f / std::sqrt(float(hdim));
+  std::vector<float> pooled(std::size_t(rows) * c, 0.0f);
+  for (int s = 0; s < cfg_.streams; ++s) {
+    for (int t = 0; t < steps; ++t) {
+      const int row_q = s * steps + t;
+      for (int hd = 0; hd < attn_heads; ++hd) {
+        const float* q_ptr = qkv.data() + std::size_t(row_q) * 3 * w + std::size_t(hd) * hdim;
+        double max_sc = -1e30;
+        std::vector<double> scores(static_cast<std::size_t>(steps));
+        for (int tk = 0; tk < steps; ++tk) {
+          const float* k_ptr = qkv.data() + std::size_t(s * steps + tk) * 3 * w + w + std::size_t(hd) * hdim;
+          double dot = 0.0;
+          for (int d = 0; d < hdim; ++d) dot += double(q_ptr[d]) * double(k_ptr[d]);
+          scores[std::size_t(tk)] = dot * double(scale);
+          max_sc = std::max(max_sc, scores[std::size_t(tk)]);
+        }
+        double denom = 0.0;
+        for (double& sc : scores) {
+          sc = std::exp(sc - max_sc);
+          denom += sc;
+        }
+        double mean_v = 0.0;
+        for (int tk = 0; tk < steps; ++tk) {
+          const float* v_ptr = qkv.data() + std::size_t(s * steps + tk) * 3 * w + 2 * w + std::size_t(hd) * hdim;
+          const double wt = scores[std::size_t(tk)] / std::max(denom, 1e-12);
+          double hsum = 0.0;
+          for (int d = 0; d < hdim; ++d) hsum += double(v_ptr[d]);
+          mean_v += wt * (hsum / double(hdim));
+        }
+        pooled[std::size_t(row_q) * c + hd] = float(mean_v);
+      }
+    }
+  }
+
+  std::vector<float> mixed(std::size_t(rows) * c, 0.0f);
+  host_linear_f32(n3.data(), proj_w_.data(), proj_b_.data(), mixed.data(), rows, c, w, false);
+  host_linear_f32(pooled.data(), attn_proj_w_.data(), attn_proj_b_.data(), mixed.data(), rows, c, c, true);
+
+  std::vector<float> n2(mixed.size()), nb(mixed.size());
+  host_layernorm_f32(mixed.data(), norm2_w_.data(), norm2_b_.data(), n2.data(), rows, c);
+  host_layernorm_f32(n2.data(), norm_mlp_w_.data(), norm_mlp_b_.data(), nb.data(), rows, c);
+  const int mlp_h = static_cast<int>(mlp_w0_b_.size());
+  std::vector<float> g0(std::size_t(rows) * mlp_h), g1(std::size_t(rows) * mlp_h);
+  host_linear_f32(nb.data(), mlp_w0_w_.data(), mlp_w0_b_.data(), g0.data(), rows, mlp_h, c);
+  host_linear_f32(nb.data(), mlp_w1_w_.data(), mlp_w1_b_.data(), g1.data(), rows, mlp_h, c);
+  for (std::size_t i = 0; i < g0.size(); ++i) g0[i] = (g0[i] / (1.0f + std::exp(-g0[i]))) * g1[i];
+  host_linear_f32(g0.data(), mlp_w2_w_.data(), mlp_w2_b_.data(), mixed.data(), rows, c, mlp_h, true);
+
+  std::vector<float> z_stc(std::size_t(rows) * c);
+  host_linear_f32(mixed.data(), mean_proj_w_.data(), mean_proj_b_.data(), z_stc.data(), rows, c, c);
+
+  const vk::Buffer d_z = upload_f32_vec(ctx, z_stc);
+  vk::Buffer d_lat(ctx, z_stc.size() * sizeof(float), vk::MemoryUsage::device_local);
+  {
+    vk::Batch b(ctx);
+    ops.record_audio_norm_f32(b, vk_ops::whole(d_z), vk_ops::whole(latents_mean_), vk_ops::whole(latents_std_),
+                              vk_ops::whole(d_lat), cfg_.streams, steps, c);
+    b.submit();
+  }
+  std::vector<float> lat_cst(z_stc.size());
+  d_lat.download(ctx, lat_cst.data(), lat_cst.size() * sizeof(float));
+  return lat_cst;
 }
 
 }

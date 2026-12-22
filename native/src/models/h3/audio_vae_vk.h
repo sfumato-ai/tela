@@ -80,4 +80,59 @@ class Decoder {
 void write_wav_i16(const std::filesystem::path& path, const float* pcm_interleaved, int samples, int channels,
                    int sample_rate);
 
+struct EncUnit {
+  vk::Buffer alpha_a{};
+  vk::Buffer alpha_b{};
+  Conv1dLayer wide{};
+  Conv1dLayer narrow{};
+  int dilation = 1;
+};
+
+struct EncBlock {
+  EncUnit units[3]{};
+  vk::Buffer alpha{};
+  Conv1dLayer down{};
+  int stride = 2;
+};
+
+struct EncoderConfig {
+  int channels = 32;
+  int streams = 2;
+  int sample_rate = 32000;
+  int step_samples = 800;
+  int width = 0;
+  int num_blocks = 0;
+
+  static bool matches(const Safetensors& st) noexcept;
+};
+
+class Encoder {
+ public:
+  Encoder() noexcept = default;
+  Encoder(const Encoder&) = delete;
+  Encoder& operator=(const Encoder&) = delete;
+  Encoder(Encoder&&) noexcept = default;
+  Encoder& operator=(Encoder&&) noexcept = default;
+
+  static Encoder load(vk::Context& ctx, const std::filesystem::path& path);
+  static Encoder load(vk::Context& ctx, const Safetensors& st);
+
+  const EncoderConfig& config() const noexcept { return cfg_; }
+  std::vector<float> encode_pcm(vk::Context& ctx, vk_ops::Kernels& ops, const float* pcm_interleaved, int samples,
+                                int channels, int sample_rate, int& out_steps) const;
+
+ private:
+  EncoderConfig cfg_{};
+  Conv1dLayer stem_{};
+  std::vector<EncBlock> blocks_;
+  vk::Buffer final_alpha_{};
+  Conv1dLayer last_{};
+  std::vector<float> norm1_w_, norm1_b_, norm2_w_, norm2_b_, norm3_w_, norm3_b_, norm_mlp_w_, norm_mlp_b_;
+  std::vector<float> qkv_w_, qkv_b_, attn_proj_w_, attn_proj_b_, proj_w_, proj_b_;
+  std::vector<float> mlp_w0_w_, mlp_w0_b_, mlp_w1_w_, mlp_w1_b_, mlp_w2_w_, mlp_w2_b_;
+  std::vector<float> mean_proj_w_, mean_proj_b_;
+  vk::Buffer latents_mean_{};
+  vk::Buffer latents_std_{};
+};
+
 }

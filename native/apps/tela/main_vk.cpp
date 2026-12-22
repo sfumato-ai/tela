@@ -2,6 +2,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/vk.h"
+#include "engine/media.h"
 #include "tela/engine.h"
 #include "vk/commands.h"
 #include "vk/flags.h"
@@ -9,10 +10,12 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <format>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,14 +23,16 @@
 
 namespace {
 
+namespace fs = std::filesystem;
+
 constexpr std::string_view k_usage =
     "usage: tela doctor [--json] [--device <n>] [--models <dir>]\n"
     "       tela pull <recipe> [--models <dir>] [--quant <component>=<format> ...] [--gpu auto|off|sm_<n>] [--yes] [--offline]\n"
     "       tela pull --list\n"
-    "       tela quantize --in <checkpoint.safetensors> -o <out.safetensors> [--format int4|int8|nvfp4] [--group-size <n>] [--models <dir>] [--device <n>] [--offline]\n"
-    "       tela refmod --ref <latent.safetensors>[:<size>|:match|:max] ... -o <name|path> [--name <label>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>] [--offline]\n"
-    "       tela render --checkpoint <model.safetensors> [--model <model.safetensors>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--steps <n>] [--seed <n|-1>] [--shift <vid/aud|f>] [--cfg <f>] [--quant <part>=<type> ...] [--spark [on|off]] [--spark-warmup <f>] [--spark-min-rows <n>] [--spark-topk <f>] [--spark-tau <f>] [--spark-reblock-reuse [on|off]] [--lora none|<file>[:<strength>[:fold|branch]]] [--audio forced|generate|none|<path>[:<start>-<end>]] [--vae|--video-vae|--image-vae <path>] [--audio-vae <path>] [--text-encoder <path>] [--models <dir>] [--device <n>] [--offline] [-o <out.png|out.mp4|out.safetensors>]\n"
-    "       tela serve [--models <dir>] [--checkpoint <file>] [--port 8765 | --listen 127.0.0.1:8765] [--device <n>] [--quant <part>=<type> ...] [--api-key <key> | --api-key-file <path>] [--offline]\n"
+    "       tela quantize --in <checkpoint.safetensors> -o <out.safetensors> [--format int4|int8|nvfp4] [--group-size <n>] [--lora <spec>] [--keep-int8-blocks <csv>] [--av-lambda <f>] [--hadamard [on|off|16]] [--models <dir>] [--device <n>] [--offline]\n"
+    "       tela refmod --ref <image|video|audio|latent.safetensors>[:<size>|:match|:max] ... -o <name|path> [--name <label>] [--concept <type>] [--description <text>] [--mask <path>] [--size <WxH|Xmp>] [--frames <n>] [--max-seconds <f>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--vae <path>] [--audio-vae <path>] [--models <dir>] [--device <n>] [--offline]\n"
+    "       tela render [--preset <name>] [--checkpoint <model.safetensors>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n> | --seconds <f>] [--steps <n>] [--sampler <name>] [--knots <csv>] [--seed <n|-1>] [--shift <vid/aud|f>] [--cfg <f>] [--prompt-neg <text>] [--guidance <spec>] [--slg <spec>] [--step-cache <spec>] [--quant <part>=<type> ...] [--spark [on|off]] [--lora <spec>] [--dial <spec>] [--ref <spec>] [--refmod <spec>] [--first-frame <p>] [--last-frame <p>] [--extend <spec>] [--canvas <p>] [--mask <spec>] [--denoise <f>] [--facefix] [--dub <p>] [--window-frames <n>] [--window-overlap <n>] [--window-blend <spec>] [--shots <@json>] [--upscaler <spec>] [-i <media>] [--from <file>] [--metadata embed|sidecar|none] [--dry-run] [--explain] [-o <out>]\n"
+    "       tela serve [--models <dir>] [--checkpoint <file>] [--port 8765 | --listen 127.0.0.1:8765] [--device <n>] [--quant <part>=<type> ...] [--allow-local-paths] [--allow-legacy-render] [--cors-origin <o>] [--api-key <key> | --api-key-file <path>] [--offline]\n"
     "       tela --version\n"
     "       tela --help\n"
     "\n"
@@ -37,10 +42,52 @@ std::string fmt_gib(std::uint64_t bytes) {
   return std::format("{:.1f} GiB", double(bytes) / (1024.0 * 1024.0 * 1024.0));
 }
 
+std::vector<std::string> scan_folder_models(std::span<const tela::parse::ModelRoot> roots, std::string_view subdir) {
+  std::set<std::string> names;
+  for (const auto& rt : roots) {
+    if (rt.dir.empty()) continue;
+    const fs::path dir = rt.dir / subdir;
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) continue;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+      std::error_code f_ec;
+      if (!fs::is_regular_file(entry.path(), f_ec)) continue;
+      if (tela::parse::ascii_lower(entry.path().extension().string()) == ".safetensors") {
+        names.insert(entry.path().filename().string());
+      }
+    }
+  }
+  return {names.begin(), names.end()};
+}
+
+std::vector<std::string> discover_presets() {
+  std::set<std::string> out;
+  std::vector<fs::path> dirs;
+  if (const fs::path exe = tela::os::executable_dir(); !exe.empty()) {
+    for (const char* rel : {"presets", "../presets", "../../presets", "../../native/presets", "../native/presets"}) {
+      dirs.push_back(exe / rel);
+    }
+  }
+#ifdef TELA_ASSETS_DIR
+  dirs.push_back(tela::parse::path_from_utf8(TELA_ASSETS_DIR) / "../presets");
+#endif
+  std::error_code ec;
+  dirs.push_back(fs::current_path(ec) / "native" / "presets");
+  for (const fs::path& d : dirs) {
+    if (!fs::is_directory(d, ec)) continue;
+    for (const auto& e : fs::directory_iterator(d, ec)) {
+      if (fs::is_regular_file(e.path(), ec) && tela::parse::ascii_lower(e.path().extension().string()) == ".txt") {
+        out.insert(e.path().stem().string());
+      }
+    }
+  }
+  return {out.begin(), out.end()};
+}
+
 int run_doctor(const std::vector<std::string>& args) {
   bool as_json = false;
   int device = 0;
-  std::filesystem::path models_dir;
+  fs::path models_dir;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string_view arg = args[i];
     const std::size_t eq = arg.find('=');
@@ -73,6 +120,15 @@ int run_doctor(const std::vector<std::string>& args) {
   const bool unified = dev && dev->is_integrated;
   const tela::os::HostBudget host = tela::os::probe_host_budget(!unified);
   const auto roots = tela::parse::model_search_roots(models_dir);
+  const auto ffmpeg = tela::engine::find_media_tool("ffmpeg");
+  const auto ffprobe = tela::engine::find_media_tool("ffprobe");
+  const auto dits = scan_folder_models(roots, "diffusion_models");
+  const auto tes = scan_folder_models(roots, "text_encoders");
+  const auto vaes = scan_folder_models(roots, "vae");
+  const auto loras = scan_folder_models(roots, "loras");
+  const auto refmods = scan_folder_models(roots, "refmods");
+  const auto upscalers = scan_folder_models(roots, "upscale_models");
+  const auto presets = discover_presets();
 
   if (as_json) {
     nlohmann::json dev_list = nlohmann::json::array();
@@ -111,7 +167,7 @@ int run_doctor(const std::vector<std::string>& args) {
       roots_json.push_back({
           {"path", rt.dir.string()},
           {"source", rt.source ? rt.source : ""},
-          {"exists", std::filesystem::is_directory(rt.dir, ec)},
+          {"exists", fs::is_directory(rt.dir, ec)},
       });
     }
     nlohmann::json doc = {
@@ -123,7 +179,11 @@ int run_doctor(const std::vector<std::string>& args) {
         {"diffusion_vk", true},
         {"upstream_families_supported", true},
         {"families", nlohmann::json::array({"diffusion_vk", "h3", "ideogram4", "seedvr2", "relayvsr", "qwen3vl_vk"})},
+        {"samplers", nlohmann::json::array({"lcm", "euler", "piflow", "res_multistep", "res_2s", "er_sde",
+                                            "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde"})},
         {"vulkan_loader", tela::os::has_vulkan_driver()},
+        {"media", {{"ffmpeg", ffmpeg.has_value()}, {"ffprobe", ffprobe.has_value()}}},
+        {"presets", presets},
         {"gpu",
          has_device ? nlohmann::json{{"ok", true},
                                      {"device", dev->index},
@@ -142,7 +202,14 @@ int run_doctor(const std::vector<std::string>& args) {
           {"ram_total_mb", host.total_bytes >> 20},
           {"ram_avail_mb", host.avail_bytes >> 20},
           {"unified", unified}}},
-        {"models", {{"roots", std::move(roots_json)}}},
+        {"models",
+         {{"roots", std::move(roots_json)},
+          {"diffusion_models", dits},
+          {"text_encoders", tes},
+          {"vae", vaes},
+          {"loras", loras},
+          {"refmods", refmods},
+          {"upscale_models", upscalers}}},
     };
     const std::string text = doc.dump(2) + "\n";
     std::fwrite(text.data(), 1, text.size(), stdout);
@@ -166,10 +233,14 @@ int run_doctor(const std::vector<std::string>& args) {
     out += std::format("  .:=#  gpu         not detected (Vulkan loader={}, requested device={})\n",
                        tela::os::has_vulkan_driver() ? "ok" : "missing", device);
   }
-  out += std::format("        host        {} / {} free RAM | os={}\n", fmt_gib(host.avail_bytes),
-                     fmt_gib(host.total_bytes), tela::os::k_is_windows ? "windows" : "linux");
-  out += "        kernels     gemm_bf16 gemm_int8(coop) gemm_int4 gemm_nvfp4 gemm_fp16(coop) gemm_w4a4_bf16 hadamard_smooth_bf16 convrot256_bf16 rmsnorm_bf16 layernorm_bf16 rmsnorm_heads_bf16 embed_bf16 swiglu_bf16 silu_bf16 gelu_tanh_bf16 add_bf16 gated_add_bf16 rope_bf16 rope_3d_bf16 attn_bf16 attn_spark_bf16 sampler_f32 conv1d_f32 alias_free_snake_f32 conv2d_bf16 groupnorm_bf16 patchify_bf16 latent_to_rgb_u8\n";
-  out += "        models      diffusion_vk h3_vk(w4a4/bf16) ideogram4_vk seedvr2_vk relayvsr_vk qwen3vl_vk\n";
+  out += std::format("        host        {} / {} free RAM | os={} | ffmpeg={} ffprobe={}\n", fmt_gib(host.avail_bytes),
+                     fmt_gib(host.total_bytes), tela::os::k_is_windows ? "windows" : "linux",
+                     ffmpeg ? "ok" : "missing", ffprobe ? "ok" : "missing");
+  out += std::format("        models      dit={} text={} vae={} lora={} refmod={} upscaler={} presets={}\n",
+                     dits.size(), tes.size(), vaes.size(), loras.size(), refmods.size(), upscalers.size(),
+                     presets.size());
+  out += "        samplers    lcm euler piflow res_multistep res_2s er_sde euler_ancestral dpmpp_2m dpmpp_2m_sde dpmpp_3m_sde\n";
+  out += "        models_vk   diffusion_vk h3_vk(w4a4/int8+convrot/int4/nvfp4/bf16+enc/dec) ideogram4_vk(+snapback) seedvr2_vk relayvsr_vk qwen3vl_vk\n";
   std::fwrite(out.data(), 1, out.size(), stdout);
   return has_device ? 0 : 1;
 }

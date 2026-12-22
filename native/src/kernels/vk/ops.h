@@ -73,6 +73,14 @@ struct Conv3dParams {
   int pad_hw = 1;
   bool causal = true;
   bool silu = false;
+  int stride_t = 1;
+  int stride_hw = 1;
+  int pad_front = -1;
+  int pad_top = -1;
+  int pad_bottom = -1;
+  int pad_left = -1;
+  int pad_right = -1;
+  bool add_out = false;
 };
 
 struct PixelShuffleParams {
@@ -238,6 +246,13 @@ class Kernels {
 
   void record_audio_scale_f32(vk::Batch& batch, vk::BufferBinding src, vk::BufferBinding dst, std::size_t count,
                               float scale);
+
+  void record_audio_snake1d_f32(vk::Batch& batch, vk::BufferBinding src, vk::BufferBinding alpha,
+                                vk::BufferBinding dst, int streams, int rows, int channels);
+
+  void record_audio_norm_f32(vk::Batch& batch, vk::BufferBinding src_stc, vk::BufferBinding mean,
+                             vk::BufferBinding stddev, vk::BufferBinding dst_cst, int streams, int steps,
+                             int channels);
 
   void record_groupnorm(vk::Batch& batch, vk::BufferBinding in, const vk::BufferBinding* weight_bf16,
                         const vk::BufferBinding* bias_bf16, vk::BufferBinding out, const GroupNormParams& p);

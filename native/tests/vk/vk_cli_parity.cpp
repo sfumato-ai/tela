@@ -3,6 +3,10 @@
 #include "models/common/tokenizer.h"
 #include "vk/flags.h"
 
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -11,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -172,12 +177,12 @@ void test_cli_binary(const fs::path& bin) {
     require_contains("quantize CUDA-only msg", out, "not yet supported on the Vulkan backend");
   }
   {
-    const auto [code, out] = run_tela(bin, {"refmod", "--mask", "m.png"});
+    const auto [code, out] = run_tela(bin, {"refmod", "--controlnet", "cn.safetensors"});
     require(code == 1, "refmod CUDA-only flag must fail clearly");
     require_contains("refmod CUDA-only msg", out, "not yet supported on the Vulkan backend");
   }
   {
-    const auto [code, out] = run_tela(bin, {"serve", "--start-free"});
+    const auto [code, out] = run_tela(bin, {"serve", "--cuda-graph", "on"});
     require(code == 1, "serve CUDA-only flag must fail clearly");
     require_contains("serve CUDA-only msg", out, "not yet supported on the Vulkan backend");
   }
@@ -201,9 +206,17 @@ void test_cli_binary(const fs::path& bin) {
     tela::write_safetensors(in_ckpt, tensors, {});
     {
       const auto [code, out] = run_tela(bin, {"quantize", "--in", in_ckpt.string(), "-o", out_ckpt.string(),
+                                              "--keep-int8-blocks", "0", "--av-lambda", "0.25", "--hadamard", "16",
                                               "--device", "0", "--offline"});
-      require(code == 0, "quantize default format failed: " + out);
+      require(code == 0, "quantize default format + new parity flags failed: " + out);
       require_contains("quantize default format is int4 (CUDA parity)", out, "format=int4");
+    }
+    {
+      const auto [code, out] = run_tela(bin, {"doctor", "--json", "--models", scratch.string()});
+      require(code == 0 || code == 1, "doctor --json executed");
+      const auto j = nlohmann::json::parse(out);
+      require(j.contains("samplers") && j["samplers"].size() == 10, "doctor --json lists all 10 samplers");
+      require(j.contains("media") && j.contains("presets"), "doctor --json reports media & presets");
     }
     {
       const auto [code, out] = run_tela(bin, {"refmod", "--ref", in_ckpt.string() + ":match", "-o", out_rm.string(),
@@ -299,6 +312,92 @@ void test_cli_binary(const fs::path& bin) {
       require(code == 1, "auto-discovered VAE stub with missing TE should fail on TE, not VAE");
       require_contains("auto-discovered sibling VAE passed VAE check and reached TE check", out,
                        "requires a text encoder");
+    }
+    {
+      const auto [code, out] = run_tela(
+          bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--dry-run", "--explain",
+                "--sampler", "dpmpp_2m", "--seconds", "2", "--guidance", "zero-star,tcfg", "--slg",
+                "0:scale=2.0:range=0.1..0.5", "--step-cache", "tea", "--crf", "18", "--video-codec", "libx264",
+                "--window-frames", "16", "--window-blend", "pin", "--prefix-noise-aug", "0.05", "--metadata", "sidecar"});
+      require(code == 0, "render --dry-run --explain with full parity flags must succeed: " + out);
+      require_contains("dry-run reports sampler", out, "dpmpp_2m");
+      require_contains("dry-run reports codec", out, "libx264");
+    }
+    {
+      // Live HTTP parity test for tela serve (/livez, /readyz, /metrics, /health, /v1/models, /v1/refmods, /v1/videos, /render, /free).
+      const fs::path serve_models = scratch / "serve_models";
+      fs::create_directories(serve_models / "diffusion_models");
+      fs::create_directories(serve_models / "refmods");
+      fs::copy_file(h3_ckpt, serve_models / "diffusion_models" / "demo_h3.safetensors", fs::copy_options::overwrite_existing);
+      fs::copy_file(out_rm, serve_models / "refmods" / "hero.safetensors", fs::copy_options::overwrite_existing);
+      const int test_port = 18765 + static_cast<int>(tela::os::process_id() % 1000);
+      const std::string listen_arg = "127.0.0.1:" + std::to_string(test_port);
+      tela::os::Process srv({bin.string(), "serve", "--listen", listen_arg, "--models", serve_models.string(),
+                             "--start-free", "--allow-legacy-render", "--cors-origin", "*"},
+                            false, true, true);
+      httplib::Client cli("127.0.0.1", test_port);
+      cli.set_connection_timeout(2, 0);
+      cli.set_read_timeout(5, 0);
+      bool up = false;
+      for (int attempt = 0; attempt < 40; ++attempt) {
+        if (auto r = cli.Get("/livez"); r && r->status == 200) {
+          up = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      require(up, "tela serve failed to start on " + listen_arg);
+      {
+        auto r = cli.Get("/readyz");
+        require(r && r->status == 200, "/readyz 200");
+        require(r->get_header_value("Access-Control-Allow-Origin") == "*", "CORS header set");
+      }
+      {
+        auto r = cli.Get("/metrics");
+        require(r && r->status == 200 && r->body.find("tela_ready 1") != std::string::npos, "/metrics Prometheus");
+      }
+      {
+        auto r = cli.Get("/v1/models");
+        require(r && r->status == 200, "/v1/models 200");
+        const auto mj = nlohmann::json::parse(r->body);
+        require(mj["object"] == "list" && mj["data"].size() == 1 && mj["data"][0]["family"] == "h3",
+                "/v1/models lists probed h3 checkpoint");
+        auto r1 = cli.Get("/v1/models/demo_h3");
+        require(r1 && r1->status == 200, "/v1/models/:id resolves by stem");
+      }
+      {
+        auto r = cli.Get("/v1/refmods");
+        require(r && r->status == 200, "/v1/refmods 200");
+        const auto rj = nlohmann::json::parse(r->body);
+        require(rj["data"].size() == 1 && rj["data"][0]["id"] == "hero", "/v1/refmods lists hero");
+      }
+      {
+        auto r = cli.Post("/v1/images/generations", R"({"prompt":"hi","quant":"int8"})", "application/json");
+        require(r && r->status == 400, "/v1/images/generations rejects quant over HTTP");
+      }
+      {
+        auto r = cli.Post("/v1/videos", R"({"prompt":"test","frames":1,"steps":1})", "application/json");
+        require(r && r->status == 202, "/v1/videos returns 202 Accepted");
+        const auto vj = nlohmann::json::parse(r->body);
+        const std::string jid = vj.at("id").get<std::string>();
+        auto rl = cli.Get("/v1/videos?limit=5&order=desc");
+        require(rl && rl->status == 200 && rl->body.find(jid) != std::string::npos, "GET /v1/videos lists job");
+        auto re = cli.Get(("/v1/videos/" + jid + "/events").c_str());
+        require(re && re->status == 200 && re->body.find("event:") != std::string::npos, "GET /v1/videos/:id/events SSE");
+        auto rd = cli.Delete(("/v1/videos/" + jid).c_str());
+        require(rd && rd->status == 200, "DELETE /v1/videos/:id");
+      }
+      {
+        auto r = cli.Post("/render", "{}", "application/json");
+        require(r && r->status == 400 && r->get_header_value("Deprecation") == "true",
+                "POST /render enabled with --allow-legacy-render & Deprecation header");
+      }
+      {
+        auto r = cli.Post("/free", "", "application/json");
+        require(r && r->status == 200, "POST /free 200");
+      }
+      srv.terminate();
+      (void)srv.finish();
     }
 #ifdef TELA_ASSETS_DIR
     {

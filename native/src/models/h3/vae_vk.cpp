@@ -818,4 +818,282 @@ std::vector<std::uint8_t> VideoDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
   return rgb;
 }
 
+namespace {
+
+int enc_pick_groups(int channels, int max_groups) noexcept {
+  int g = std::min(max_groups, channels);
+  while (g > 1 && (channels % g) != 0) --g;
+  return std::max(1, g);
+}
+
+EncConv load_enc_conv(vk::Context& ctx, const Safetensors& st, const std::string& prefix) {
+  const std::string wk = prefix + ".weight";
+  const TensorView& tv = st.at(wk);
+  if (tv.shape.size() != 5) throw std::runtime_error(wk + ": expected 5D Conv3D weight");
+  EncConv c;
+  c.out_c = static_cast<int>(tv.shape[0]);
+  c.in_c = static_cast<int>(tv.shape[1]);
+  c.kt = static_cast<int>(tv.shape[2]);
+  c.kh = static_cast<int>(tv.shape[3]);
+  c.kw = static_cast<int>(tv.shape[4]);
+  c.weight = vk_nn::upload_bf16(ctx, st, wk);
+  c.bias = vk_nn::maybe_upload_bf16(ctx, st, prefix + ".bias");
+  return c;
+}
+
+EncNorm load_enc_norm(vk::Context& ctx, const Safetensors& st, const std::string& prefix, int max_groups) {
+  const std::string wk = prefix + ".weight";
+  const TensorView& tv = st.at(wk);
+  EncNorm n;
+  n.channels = static_cast<int>(tv.shape[0]);
+  n.groups = enc_pick_groups(n.channels, max_groups);
+  n.weight = vk_nn::upload_bf16(ctx, st, wk);
+  n.bias = vk_nn::upload_bf16(ctx, st, prefix + ".bias");
+  return n;
+}
+
+}
+
+bool VideoEncoderConfig::matches(const Safetensors& st) noexcept {
+  return st.has("encoder.conv_in.weight") && st.has("encoder.conv_out.weight") && st.has("quant_conv.weight");
+}
+
+int VideoEncoder::latent_frames(int frames, int clip_length, int token_drop) {
+  if (frames <= 0) throw std::invalid_argument("h3_vae_vk::VideoEncoder: frames must be positive");
+  if (frames == 1) return 1;
+  return std::max(1, div_up(frames, clip_length) * 5 - token_drop);
+}
+
+VideoEncoder VideoEncoder::load(vk::Context& ctx, const std::filesystem::path& path) {
+  Safetensors st(path);
+  return load(ctx, st);
+}
+
+VideoEncoder VideoEncoder::load(vk::Context& ctx, const Safetensors& st) {
+  if (!VideoEncoderConfig::matches(st)) {
+    throw std::runtime_error(st.path().string() + ": not an H3 Video VAE encoder checkpoint");
+  }
+  VideoEncoder enc;
+  enc.conv_in_ = load_enc_conv(ctx, st, "encoder.conv_in");
+  enc.conv_out_ = load_enc_conv(ctx, st, "encoder.conv_out");
+  enc.quant_conv_ = load_enc_conv(ctx, st, "quant_conv");
+  enc.norm_out_ = load_enc_norm(ctx, st, "encoder.norm_out", enc.cfg_.groups);
+  enc.cfg_.latent_channels = enc.quant_conv_.out_c / 2;
+
+  if (st.has("latents_mean")) {
+    enc.mean_ = read_as<float>(st, "latents_mean");
+    enc.cfg_.latent_channels = static_cast<int>(enc.mean_.size());
+  } else {
+    enc.mean_.assign(static_cast<std::size_t>(enc.cfg_.latent_channels), 0.0f);
+  }
+  if (st.has("latents_std")) {
+    enc.std_ = read_as<float>(st, "latents_std");
+  } else {
+    enc.std_.assign(static_cast<std::size_t>(enc.cfg_.latent_channels), 1.0f);
+  }
+
+  static constexpr int k_def_space_down[6] = {2, 2, 2, 2, 1, 1};
+  static constexpr int k_def_time_down[6] = {1, 2, 2, 1, 1, 1};
+  int spatial_prod = 1;
+  for (int lvl = 0;; ++lvl) {
+    const std::string lp = "encoder.down." + std::to_string(lvl);
+    if (!st.has(lp + ".block.0.conv1.weight")) break;
+    EncLevel lv;
+    for (int blk = 0;; ++blk) {
+      const std::string bp = lp + ".block." + std::to_string(blk);
+      if (!st.has(bp + ".conv1.weight")) break;
+      EncResBlock rb;
+      rb.norm1 = load_enc_norm(ctx, st, bp + ".norm1", enc.cfg_.groups);
+      rb.conv1 = load_enc_conv(ctx, st, bp + ".conv1");
+      rb.norm2 = load_enc_norm(ctx, st, bp + ".norm2", enc.cfg_.groups);
+      rb.conv2 = load_enc_conv(ctx, st, bp + ".conv2");
+      if (st.has(bp + ".nin_shortcut.weight")) {
+        rb.shortcut = load_enc_conv(ctx, st, bp + ".nin_shortcut");
+        rb.has_shortcut = true;
+      }
+      lv.blocks.push_back(std::move(rb));
+    }
+    if (st.has(lp + ".downsample.conv.weight")) {
+      lv.downsample = load_enc_conv(ctx, st, lp + ".downsample.conv");
+      lv.has_downsample = true;
+      lv.stride_hw = (lvl < 6) ? k_def_space_down[lvl] : 2;
+      lv.stride_t = (lvl < 6) ? k_def_time_down[lvl] : 1;
+      spatial_prod *= lv.stride_hw;
+    }
+    enc.levels_.push_back(std::move(lv));
+  }
+  enc.cfg_.levels = static_cast<int>(enc.levels_.size());
+  enc.cfg_.spatial_ratio = std::max(1, spatial_prod);
+  return enc;
+}
+
+std::vector<float> VideoEncoder::encode_rgb24(vk::Context& ctx, vk_ops::Kernels& ops, const std::uint8_t* rgb24,
+                                              int frames, int height, int width) const {
+  if (!rgb24 || frames <= 0 || height <= 0 || width <= 0 || (height % cfg_.spatial_ratio) != 0 ||
+      (width % cfg_.spatial_ratio) != 0) {
+    throw std::invalid_argument("h3_vae_vk::VideoEncoder: invalid dimensions (must be multiples of spatial_ratio)");
+  }
+  const bool single = (frames == 1);
+  const int d_chunk = single ? 1 : cfg_.clip_length;
+  const int num_chunks = single ? 1 : div_up(frames, cfg_.clip_length);
+  const int d_lat_chunk = single ? 1 : 5;
+  const int total_lat_t = single ? 1 : latent_frames(frames, cfg_.clip_length, cfg_.token_drop);
+  const int out_h = height / cfg_.spatial_ratio;
+  const int out_w = width / cfg_.spatial_ratio;
+  const int lat_c = cfg_.latent_channels;
+  std::vector<float> latent(std::size_t(lat_c) * total_lat_t * out_h * out_w, 0.0f);
+
+  auto run_gn_silu = [&](vk::Batch& b, vk::BufferBinding in, const EncNorm& norm, vk::BufferBinding out, int t, int h,
+                         int w) {
+    const auto nw = vk_ops::whole(norm.weight);
+    const auto nb = vk_ops::whole(norm.bias);
+    ops.record_groupnorm(b, in, &nw, &nb, out, {t, norm.channels, h, w, norm.groups, cfg_.eps, true});
+  };
+  auto run_c3 = [&](vk::Batch& b, vk::BufferBinding in, const EncConv& cv, vk::BufferBinding out, int t, int h, int w,
+                    int st_t, int st_hw, int p_front, int p_top, int p_bot, int p_left, int p_right, bool add_out) {
+    const auto bw = vk_ops::whole(cv.bias);
+    ops.record_conv3d(b, in, vk_ops::whole(cv.weight), cv.bias.valid() ? &bw : nullptr, out,
+                      {cv.in_c, t, h, w, cv.out_c, cv.kt, cv.kh, cv.kw, 0, true, false, st_t, st_hw, p_front, p_top,
+                       p_bot, p_left, p_right, add_out});
+  };
+
+  for (int ch = 0; ch < num_chunks; ++ch) {
+    const int f0 = ch * cfg_.clip_length;
+    const int valid_t = std::min(d_chunk, frames - f0);
+    std::vector<float> chunk_in(std::size_t(3) * d_chunk * height * width, 0.0f);
+    const std::size_t hw = std::size_t(height) * width;
+    for (int f = 0; f < d_chunk; ++f) {
+      const int src_f = f0 + std::min(f, valid_t - 1);
+      const std::uint8_t* src = rgb24 + std::size_t(src_f) * hw * 3u;
+      for (std::size_t i = 0; i < hw; ++i) {
+        for (int ci = 0; ci < 3; ++ci) {
+          const float v = (float(src[i * 3u + ci]) / 255.0f - k_imagenet_mean[ci]) / k_imagenet_std[ci];
+          chunk_in[(std::size_t(ci) * d_chunk + f) * hw + i] = v;
+        }
+      }
+    }
+
+    int cur_t = d_chunk, cur_h = height, cur_w = width, cur_c = conv_in_.out_c;
+    std::size_t max_elems = std::size_t(std::max(3, cur_c)) * cur_t * cur_h * cur_w;
+    {
+      int tt = cur_t, th = cur_h, tw = cur_w;
+      for (const auto& lv : levels_) {
+        for (const auto& rb : lv.blocks) {
+          max_elems = std::max(max_elems, std::size_t(rb.conv1.out_c) * tt * th * tw);
+          max_elems = std::max(max_elems, std::size_t(rb.conv2.out_c) * tt * th * tw);
+        }
+        if (lv.has_downsample) {
+          const int pf = lv.downsample.kt - 1;
+          tt = (tt + pf - lv.downsample.kt) / lv.stride_t + 1;
+          th = (th + (lv.stride_hw == 2 ? 1 : 0) - lv.downsample.kh) / lv.stride_hw + 1;
+          tw = (tw + (lv.stride_hw == 2 ? 1 : 0) - lv.downsample.kw) / lv.stride_hw + 1;
+        }
+      }
+      max_elems = std::max(max_elems, std::size_t(conv_out_.out_c) * tt * th * tw);
+    }
+
+    const std::size_t al = ctx.info().min_storage_buffer_align;
+    const std::size_t slot_b = round_up(max_elems * sizeof(float), al);
+    vk::Arena arena(ctx, slot_b * 4u + al * 8u, vk::MemoryUsage::device_local);
+    vk::BufferBinding x_b = arena.alloc(slot_b);
+    vk::BufferBinding h_b = arena.alloc(slot_b);
+    vk::BufferBinding tmp_b = arena.alloc(slot_b);
+    vk::BufferBinding res_b = arena.alloc(slot_b);
+    arena.buffer_mut().upload(ctx, chunk_in.data(), chunk_in.size() * sizeof(float), tmp_b.offset);
+
+    const int pf_init = conv_in_.kt - 1;
+    {
+      vk::Batch b(ctx);
+      run_c3(b, {tmp_b.buffer, tmp_b.offset, chunk_in.size() * sizeof(float)}, conv_in_,
+             {x_b.buffer, x_b.offset, std::size_t(cur_c) * cur_t * cur_h * cur_w * sizeof(float)}, cur_t, cur_h, cur_w,
+             1, 1, pf_init, conv_in_.kh / 2, conv_in_.kh / 2, conv_in_.kw / 2, conv_in_.kw / 2, false);
+      b.submit();
+    }
+
+    for (const auto& lv : levels_) {
+      for (const auto& rb : lv.blocks) {
+        const std::size_t in_b = std::size_t(cur_c) * cur_t * cur_h * cur_w * sizeof(float);
+        const std::size_t out_b = std::size_t(rb.conv1.out_c) * cur_t * cur_h * cur_w * sizeof(float);
+        const int pf1 = rb.conv1.kt - 1;
+        const int pf2 = rb.conv2.kt - 1;
+        vk::Batch b(ctx);
+        run_gn_silu(b, {x_b.buffer, x_b.offset, in_b}, rb.norm1, {tmp_b.buffer, tmp_b.offset, in_b}, cur_t, cur_h,
+                    cur_w);
+        b.barrier();
+        run_c3(b, {tmp_b.buffer, tmp_b.offset, in_b}, rb.conv1, {h_b.buffer, h_b.offset, out_b}, cur_t, cur_h, cur_w,
+               1, 1, pf1, rb.conv1.kh / 2, rb.conv1.kh / 2, rb.conv1.kw / 2, rb.conv1.kw / 2, false);
+        b.barrier();
+        if (rb.has_shortcut) {
+          run_c3(b, {x_b.buffer, x_b.offset, in_b}, rb.shortcut, {res_b.buffer, res_b.offset, out_b}, cur_t, cur_h,
+                 cur_w, 1, 1, 0, 0, 0, 0, 0, false);
+          b.barrier();
+        } else {
+          b.copy_buffer({x_b.buffer, x_b.offset, out_b}, {res_b.buffer, res_b.offset, out_b}, out_b);
+          b.barrier();
+        }
+        run_gn_silu(b, {h_b.buffer, h_b.offset, out_b}, rb.norm2, {tmp_b.buffer, tmp_b.offset, out_b}, cur_t, cur_h,
+                    cur_w);
+        b.barrier();
+        run_c3(b, {tmp_b.buffer, tmp_b.offset, out_b}, rb.conv2, {res_b.buffer, res_b.offset, out_b}, cur_t, cur_h,
+               cur_w, 1, 1, pf2, rb.conv2.kh / 2, rb.conv2.kh / 2, rb.conv2.kw / 2, rb.conv2.kw / 2, true);
+        b.submit();
+        std::swap(x_b, res_b);
+        cur_c = rb.conv2.out_c;
+      }
+      if (lv.has_downsample) {
+        const int pf = lv.downsample.kt - 1;
+        const int p_bot = (lv.stride_hw == 2) ? 1 : 0;
+        const int p_right = (lv.stride_hw == 2) ? 1 : 0;
+        const int nxt_t = (cur_t + pf - lv.downsample.kt) / lv.stride_t + 1;
+        const int nxt_h = (cur_h + p_bot - lv.downsample.kh) / lv.stride_hw + 1;
+        const int nxt_w = (cur_w + p_right - lv.downsample.kw) / lv.stride_hw + 1;
+        const std::size_t in_b = std::size_t(cur_c) * cur_t * cur_h * cur_w * sizeof(float);
+        const std::size_t out_b = std::size_t(lv.downsample.out_c) * nxt_t * nxt_h * nxt_w * sizeof(float);
+        vk::Batch b(ctx);
+        run_c3(b, {x_b.buffer, x_b.offset, in_b}, lv.downsample, {h_b.buffer, h_b.offset, out_b}, cur_t, cur_h, cur_w,
+               lv.stride_t, lv.stride_hw, pf, 0, p_bot, 0, p_right, false);
+        b.submit();
+        std::swap(x_b, h_b);
+        cur_t = nxt_t;
+        cur_h = nxt_h;
+        cur_w = nxt_w;
+        cur_c = lv.downsample.out_c;
+      }
+    }
+
+    const std::size_t pre_b = std::size_t(cur_c) * cur_t * cur_h * cur_w * sizeof(float);
+    const std::size_t q_b = std::size_t(conv_out_.out_c) * cur_t * cur_h * cur_w * sizeof(float);
+    const int pf_out = conv_out_.kt - 1;
+    {
+      vk::Batch b(ctx);
+      run_gn_silu(b, {x_b.buffer, x_b.offset, pre_b}, norm_out_, {tmp_b.buffer, tmp_b.offset, pre_b}, cur_t, cur_h,
+                  cur_w);
+      b.barrier();
+      run_c3(b, {tmp_b.buffer, tmp_b.offset, pre_b}, conv_out_, {h_b.buffer, h_b.offset, q_b}, cur_t, cur_h, cur_w, 1,
+             1, pf_out, conv_out_.kh / 2, conv_out_.kh / 2, conv_out_.kw / 2, conv_out_.kw / 2, false);
+      b.barrier();
+      run_c3(b, {h_b.buffer, h_b.offset, q_b}, quant_conv_, {res_b.buffer, res_b.offset, q_b}, cur_t, cur_h, cur_w, 1,
+             1, 0, 0, 0, 0, 0, false);
+      b.submit();
+    }
+
+    std::vector<float> q_host(std::size_t(quant_conv_.out_c) * cur_t * cur_h * cur_w);
+    res_b.buffer->download(ctx, q_host.data(), q_host.size() * sizeof(float), res_b.offset);
+
+    const int t_dst_base = ch * d_lat_chunk;
+    const int t_copy = std::min(cur_t, std::max(0, total_lat_t - t_dst_base));
+    const std::size_t ohw = std::size_t(out_h) * out_w;
+    for (int c = 0; c < lat_c; ++c) {
+      const float mu = mean_[std::size_t(c)];
+      const float inv_s = 1.0f / std::max(std_[std::size_t(c)], 1e-8f);
+      for (int t = 0; t < t_copy; ++t) {
+        const float* sp = q_host.data() + (std::size_t(c) * cur_t + t) * ohw;
+        float* dp = latent.data() + (std::size_t(c) * total_lat_t + (t_dst_base + t)) * ohw;
+        for (std::size_t i = 0; i < ohw; ++i) dp[i] = (sp[i] - mu) * inv_s;
+      }
+    }
+  }
+  return latent;
+}
+
 }

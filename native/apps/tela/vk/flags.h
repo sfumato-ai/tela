@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/os.h"
 #include "core/parse.h"
 #include "nn/vk.h"
 
@@ -8,6 +9,8 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -133,8 +136,18 @@ inline QuantChoice parse_quant_spec(std::string_view raw) {
     throw std::invalid_argument("quant=" + std::string(raw) +
                                 ": text must be one of auto int8 int4 w4a8 w4a16 nvfp4 nvfp4a8 bf16");
   }
-  if (part == "attn" || part == "attn-dense" || part == "attn-sparse" ||
-      part == "vae-video-enc" || part == "vae-video-dec") {
+  if (part == "vae-video-dec") {
+    if (type == "int8" || type == "int8:bf16") return {"vae-video-dec", vk_nn::WeightFormat::int8};
+    if (type == "fp16" || type == "bf16") return {"vae-video-dec", vk_nn::WeightFormat::bf16};
+    if (type == "int4") return {"vae-video-dec", vk_nn::WeightFormat::int4};
+    throw std::invalid_argument("quant=" + std::string(raw) + ": vae-video-dec must be int8, int8:bf16, int4, or fp16");
+  }
+  if (part == "vae-video-enc") {
+    if (type == "int8") return {"vae-video-enc", vk_nn::WeightFormat::int8};
+    if (type == "fp16" || type == "bf16") return {"vae-video-enc", vk_nn::WeightFormat::bf16};
+    throw std::invalid_argument("quant=" + std::string(raw) + ": vae-video-enc must be int8 or fp16");
+  }
+  if (part == "attn" || part == "attn-dense" || part == "attn-sparse") {
     throw std::runtime_error("--quant " + part + "=... is not yet supported on the Vulkan backend (build with -DTELA_BACKEND=cuda)");
   }
   throw std::invalid_argument("quant=" + std::string(raw) +
@@ -238,6 +251,98 @@ inline float parse_retention_spec(std::string_view raw) {
   return val;
 }
 
+inline std::vector<float> parse_knots_spec(std::string_view raw) {
+  std::vector<float> out;
+  for (std::string_view tok : parse::split(raw, ',')) {
+    out.push_back(parse::number<float>("--knots", raw, parse::trim(tok)));
+  }
+  if (out.size() < 2) throw std::runtime_error("render: --knots needs at least 2 values");
+  if (out.front() > 1.0f || out.back() < 0.0f) throw std::runtime_error("render: --knots must lie in [0, 1]");
+  for (std::size_t i = 1; i < out.size(); ++i) {
+    if (!(out[i] < out[i - 1])) throw std::runtime_error("render: --knots must strictly decrease");
+  }
+  return out;
+}
+
+inline std::uint64_t parse_keep_int8_blocks_spec(std::string_view raw, int max_blocks = 64) {
+  const std::string low = parse::ascii_lower(parse::trim(raw));
+  if (low.empty() || low == "none" || low == "off") return 0;
+  std::uint64_t mask = 0;
+  const int cap = std::clamp(max_blocks, 1, 64);
+  for (std::string_view tok : parse::split(low, ',')) {
+    const std::string_view t = parse::trim(tok);
+    if (t.empty()) continue;
+    const std::size_t dash = t.find('-');
+    int lo = 0, hi = 0;
+    if (dash == std::string_view::npos) {
+      lo = hi = parse::number<int>("--keep-int8-blocks", raw, t);
+    } else {
+      lo = parse::number<int>("--keep-int8-blocks", raw, parse::trim(t.substr(0, dash)));
+      hi = parse::number<int>("--keep-int8-blocks", raw, parse::trim(t.substr(dash + 1)));
+      if (lo > hi) throw std::runtime_error("--keep-int8-blocks: invalid range");
+    }
+    if (lo < 0 || hi >= cap) throw std::runtime_error("--keep-int8-blocks: block index out of range");
+    for (int b = lo; b <= hi; ++b) mask |= (std::uint64_t{1} << b);
+  }
+  return mask;
+}
+
+inline int seconds_to_h3_frames(double seconds, double fps = 24.0) {
+  if (!(seconds > 0.0) || !std::isfinite(seconds)) {
+    throw std::runtime_error("render: --seconds must be positive");
+  }
+  const int raw = std::max(1, static_cast<int>(std::llround(seconds * (fps > 0.0 ? fps : 24.0))));
+  if (raw <= 5) return raw == 1 ? 1 : 5;
+  const int k = std::max(0, static_cast<int>(std::llround(double(raw - 5) / 17.0)));
+  return 17 * k + 5;
+}
+
+inline std::filesystem::path find_preset_file(std::string_view name) {
+  namespace fs = std::filesystem;
+  if (name.empty()) return {};
+  std::error_code ec;
+  const fs::path literal = parse::path_from_utf8(name);
+  if (fs::is_regular_file(literal, ec)) return fs::weakly_canonical(literal, ec);
+  const std::string file = name.ends_with(".txt") ? std::string(name) : (std::string(name) + ".txt");
+  std::vector<fs::path> dirs;
+  if (const fs::path exe = os::executable_dir(); !exe.empty()) {
+    for (const char* rel : {"presets", "../presets", "../../presets", "../../native/presets", "../native/presets"}) {
+      dirs.push_back(exe / rel);
+    }
+  }
+#ifdef TELA_ASSETS_DIR
+  dirs.push_back(parse::path_from_utf8(TELA_ASSETS_DIR) / "../presets");
+#endif
+  dirs.push_back(fs::current_path(ec) / "native" / "presets");
+  dirs.push_back(fs::current_path(ec) / "presets");
+  for (const fs::path& d : dirs) {
+    const fs::path cand = d / file;
+    if (fs::is_regular_file(cand, ec)) return fs::weakly_canonical(cand, ec);
+  }
+  return {};
+}
+
+inline std::vector<std::pair<std::string, std::string>> read_preset_pairs(std::string_view name) {
+  const auto path = find_preset_file(name);
+  if (path.empty()) throw std::runtime_error("preset '" + std::string(name) + "' not found");
+  std::ifstream in(path);
+  if (!in) throw std::runtime_error("cannot read preset " + path.string());
+  std::vector<std::pair<std::string, std::string>> out;
+  std::string line;
+  int ln = 0;
+  while (std::getline(in, line)) {
+    ++ln;
+    if (ln == 1 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
+    const std::string_view sv = parse::trim(line);
+    if (sv.empty() || sv.front() == '#') continue;
+    const std::size_t eq = sv.find('=');
+    const std::string k = normalize_key(eq == std::string_view::npos ? sv : parse::trim(sv.substr(0, eq)));
+    const std::string v = (eq == std::string_view::npos) ? std::string("on") : std::string(parse::trim(sv.substr(eq + 1)));
+    out.emplace_back(k, v);
+  }
+  return out;
+}
+
 inline std::string strip_refmod_ref_modifiers(std::string_view raw) {
   const std::vector<std::string_view> tokens = parse::split_colon_modifiers(raw);
   if (tokens.empty() || tokens[0].empty()) {
@@ -270,61 +375,77 @@ inline bool contains_flag(const std::array<std::string_view, N>& flags, std::str
 }
 
 inline bool is_cuda_engine_or_model_option(std::string_view key) noexcept {
-  static constexpr std::array<std::string_view, 83> k_opts = {
-      "act-scales",       "audio",            "audio-vae",        "av-lambda",        "canvas",
-      "capture-hessians", "cfg",              "checkpoint",       "control",          "controlnet",
-      "cuda-graph",       "decode",           "denoise",          "device",           "dial",
-      "diff-diffusion",   "dub",              "dwd-adapter",      "encode-cache",     "extend",
-      "facefix",          "first-frame",      "format",           "gpu-limit",        "guidance",
-      "guide-megapixels", "hadamard",         "hessians",         "image-vae",        "keep-int8-blocks",
-      "keyframe-until",   "knots",            "last-frame",       "latent-upscaler",  "lora",
-      "mask",             "megapixels",       "models",           "one-shot",         "oneshot",
-      "pins",             "plato-key",        "prefix-noise-aug", "preload-codecs",   "preset",
-      "preview",          "prompt-neg",       "prompt-refs",      "qkv-chunk",        "quant",
-      "ram-budget",       "ref-cache",        "ref-mask",         "ref-tokens",       "ref-vlm-drop",
-      "refiner-residency","refmod",           "remake",           "reset",            "residency",
-      "resume-step",      "reuse",            "reuse-anchor",     "reuse-blocks",     "reuse-schedule",
-      "sampler",          "save-request",     "sheet-megapixels", "shift",            "slg",
-      "snapback",         "spark",            "spark-min-rows",   "spark-reblock-reuse", "spark-tau",
-      "spark-topk",       "spark-warmup",     "spectral",         "spill-dir",        "step-cache",
-      "step-cache-alpha", "step-cache-thresh","steps",
+  static constexpr std::array<std::string_view, 29> k_cuda_only = {
+      "act-scales",       "capture-hessians", "control",           "controlnet",       "cuda-graph",
+      "dwd-adapter",      "encode-cache",     "hessians",          "latent-upscaler",  "plato-key",
+      "preview",          "prompt-refs",      "qkv-chunk",         "ref-cache",        "ref-mask",
+      "ref-tokens",       "ref-vlm-drop",     "refiner-residency", "residency",        "reuse",
+      "reuse-anchor",     "reuse-blocks",     "reuse-schedule",    "spectral",         "spill-dir",
+      "stop-preview",     "swiglu-quant",     "preview-scale",     "window-rope",
   };
-  static constexpr std::array<std::string_view, 14> k_more = {
-      "stop-after-step", "stop-preview",   "strict-fastpath", "swiglu-quant", "text-encoder",
-      "tokenizer",       "upscaler",       "vae",             "video-vae",    "video-vae-decode",
-      "vram-budget",     "window-blend",   "window-frames",   "window-overlap",
-  };
-  return key == "window-rope" || contains_flag(k_opts, key) || contains_flag(k_more, key);
+  return contains_flag(k_cuda_only, key);
 }
 
 inline bool is_cuda_only_quantize_flag(std::string_view key) noexcept {
-  return is_cuda_engine_or_model_option(key);
+  static constexpr std::array<std::string_view, 56> k_q_unused = {
+      "audio",           "audio-vae",        "canvas",           "cfg",              "decode",
+      "denoise",         "dial",             "diff-diffusion",   "dub",              "extend",
+      "facefix",         "first-frame",      "gpu-limit",        "guidance",         "guide-megapixels",
+      "image-vae",       "keyframe-until",   "knots",            "last-frame",       "mask",
+      "megapixels",      "one-shot",         "oneshot",          "pins",             "prefix-noise-aug",
+      "preload-codecs",  "preset",           "prompt-neg",       "quant",            "ram-budget",
+      "refmod",          "remake",           "reset",            "resume-step",      "sampler",
+      "save-request",    "sheet-megapixels", "shift",            "slg",              "snapback",
+      "spark",           "spark-min-rows",   "spark-reblock-reuse", "spark-tau",     "spark-topk",
+      "spark-warmup",    "step-cache",       "step-cache-alpha", "step-cache-thresh","steps",
+      "stop-after-step", "strict-fastpath",  "text-encoder",     "tokenizer",        "upscaler",
+      "vae",
+  };
+  static constexpr std::array<std::string_view, 6> k_q_more = {
+      "video-vae", "video-vae-decode", "vram-budget", "window-blend", "window-frames", "window-overlap",
+  };
+  return is_cuda_engine_or_model_option(key) || contains_flag(k_q_unused, key) || contains_flag(k_q_more, key);
 }
 
 inline bool is_cuda_only_refmod_flag(std::string_view key) noexcept {
-  static constexpr std::array<std::string_view, 4> k_flags = {
-      "frames", "mask", "max-seconds", "size",
+  static constexpr std::array<std::string_view, 58> k_rm_unused = {
+      "audio",           "av-lambda",        "canvas",           "cfg",              "checkpoint",
+      "decode",          "denoise",          "dial",             "diff-diffusion",   "dub",
+      "extend",          "facefix",          "first-frame",      "format",           "gpu-limit",
+      "guidance",        "guide-megapixels", "hadamard",         "image-vae",        "keep-int8-blocks",
+      "keyframe-until",  "knots",            "last-frame",       "lora",             "megapixels",
+      "one-shot",        "oneshot",          "pins",             "prefix-noise-aug", "preload-codecs",
+      "preset",          "prompt-neg",       "quant",            "ram-budget",       "refmod",
+      "remake",          "reset",            "resume-step",      "sampler",          "save-request",
+      "sheet-megapixels","shift",            "slg",              "snapback",         "spark",
+      "spark-min-rows",  "spark-reblock-reuse", "spark-tau",     "spark-topk",       "spark-warmup",
+      "step-cache",      "step-cache-alpha", "step-cache-thresh","steps",            "stop-after-step",
+      "strict-fastpath", "text-encoder",     "tokenizer",
   };
-  return contains_flag(k_flags, key) || is_cuda_engine_or_model_option(key);
+  static constexpr std::array<std::string_view, 6> k_rm_more = {
+      "upscaler", "video-vae-decode", "vram-budget", "window-blend", "window-frames", "window-overlap",
+  };
+  return is_cuda_engine_or_model_option(key) || contains_flag(k_rm_unused, key) || contains_flag(k_rm_more, key);
 }
 
 inline bool is_cuda_only_serve_flag(std::string_view key) noexcept {
-  static constexpr std::array<std::string_view, 15> k_flags = {
-      "allow-legacy-render", "allow-local-paths", "cors-origin", "crf",         "idle-unload-seconds",
-      "job-ttl-s",           "log-format",        "max-body-mb", "max-queue",   "max-work-mb",
-      "pix-fmt",             "start-free",        "video-codec", "video-preset","work-dir",
+  static constexpr std::array<std::string_view, 32> k_sv_unused = {
+      "av-lambda",       "canvas",           "decode",           "denoise",          "dial",
+      "diff-diffusion",  "dub",              "extend",           "facefix",          "first-frame",
+      "format",          "guide-megapixels", "hadamard",         "keep-int8-blocks", "keyframe-until",
+      "last-frame",      "mask",             "megapixels",       "one-shot",         "oneshot",
+      "pins",            "prefix-noise-aug", "remake",           "reset",            "resume-step",
+      "save-request",    "sheet-megapixels", "snapback",         "stop-after-step",  "upscaler",
+      "window-blend",    "window-frames",
   };
-  return contains_flag(k_flags, key) || is_cuda_engine_or_model_option(key);
+  return is_cuda_engine_or_model_option(key) || contains_flag(k_sv_unused, key) || key == "window-overlap";
 }
 
 inline bool is_cuda_only_render_flag(std::string_view key) noexcept {
-  static constexpr std::array<std::string_view, 20> k_cli = {
-      "crf",        "dry-run",      "explain",     "from",          "guide",
-      "guides",     "input",        "metadata",    "name",          "pix-fmt",
-      "preview-scale", "prompt-neg", "ref",        "request",       "seconds",
-      "sheet",      "shots",        "stop-preview","video-codec",   "video-preset",
+  static constexpr std::array<std::string_view, 4> k_r_unused = {
+      "av-lambda", "format", "hadamard", "keep-int8-blocks",
   };
-  return contains_flag(k_cli, key) || is_cuda_engine_or_model_option(key);
+  return is_cuda_engine_or_model_option(key) || contains_flag(k_r_unused, key);
 }
 
 }

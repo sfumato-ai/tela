@@ -28,7 +28,20 @@ void main() {
     dst_d[i] = src_d[src_i] * std_d[c] + mean_d[c];
   } else if (p.mode == 1) {
     dst_d[i] += src_d[i];
-  } else {
+  } else if (p.mode == 2) {
     dst_d[i] = src_d[i] * p.scale;
+  } else if (p.mode == 3) {
+    int c = int(i % uint(p.channels));
+    float a = mean_d[c];
+    float x = src_d[i];
+    float sv = sin(a * x);
+    dst_d[i] = x + (sv * sv) / (a + 1e-9);
+  } else {
+    int t = int(i % uint(p.steps));
+    uint cs = i / uint(p.steps);
+    int s = int(cs % uint(p.streams));
+    int c = int(cs / uint(p.streams));
+    uint src_i = (uint(s) * uint(p.steps) + uint(t)) * uint(p.channels) + uint(c);
+    dst_d[i] = (src_d[src_i] - mean_d[c]) / std_d[c];
   }
 }

@@ -51,9 +51,15 @@ class Dit {
   static Dit load(vk::Context& ctx, const Safetensors& st, const vk_lora::Stack* lora = nullptr);
 
   const Config& config() const noexcept { return cfg_; }
+  struct RefImageTokens {
+    std::vector<float> tokens;
+    int grid_h = 0;
+    int grid_w = 0;
+  };
   std::vector<float> forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, const std::vector<float>& z_tokens,
                                     const std::vector<float>& llm_cond, int grid_h, int grid_w,
-                                    float timestep = 0.5f, const vk_ops::SparkParams* spark = nullptr) const;
+                                    float timestep = 0.5f, const vk_ops::SparkParams* spark = nullptr,
+                                    std::span<const RefImageTokens> refs = {}) const;
 
  private:
   Config cfg_{};

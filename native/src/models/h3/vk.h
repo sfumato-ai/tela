@@ -30,9 +30,54 @@ PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float 
                         float shift_from = k_default_shift_video, float shift_to = k_default_shift_video);
 std::vector<float> build_video_sigmas(const std::vector<float>& pdd_sigmas, int explicit_steps, float shift_video);
 std::vector<float> build_rope_cs(int l_text, int frames, int h_lat, int w_lat, int audio_streams, int audio_t,
-                                 int head_dim, std::span<const float> inv_freq);
+                                 int head_dim, std::span<const float> inv_freq, double time_offset = 0.0);
+
+struct VideoRefLatent {
+  std::vector<float> latent_cthw;
+  int frames = 1;
+  int h_lat = 0;
+  int w_lat = 0;
+  float strength = 1.0f;
+};
+
+struct AudioRefLatent {
+  std::vector<float> latent_cst;
+  int steps = 0;
+  float strength = 1.0f;
+};
+
+enum class StepCacheMode : std::uint8_t { off, tea, taylor, liteca };
+
+struct StepCacheState {
+  StepCacheMode mode = StepCacheMode::off;
+  float threshold = 0.25f;
+  float alpha = 0.5f;
+  float accum_delta = 0.0f;
+  std::vector<float> prev_input;
+  std::vector<float> prev_output;
+  int hits = 0;
+
+  void reset() noexcept {
+    accum_delta = 0.0f;
+    prev_input.clear();
+    prev_output.clear();
+    hits = 0;
+  }
+};
+
+struct ForwardOptions {
+  const vk_ops::SparkParams* spark = nullptr;
+  std::uint64_t slg_block_mask = 0;
+  std::span<const VideoRefLatent> video_refs{};
+  std::span<const AudioRefLatent> audio_refs{};
+  std::span<const float> dial_shift{};
+  std::span<const float> dial_cond_bias{};
+  double rope_time_offset = 0.0;
+  StepCacheState* step_cache = nullptr;
+};
 
 struct Config {
+  std::string prefix = "model.diffusion_model.";
   int hidden = 0;
   int inner = 0;
   int heads = 0;
@@ -49,6 +94,7 @@ struct Config {
   int pdd_steps = 1;
   int pdd_audio_steps = 1;
   bool has_audio = false;
+  bool unpruned_adaln = false;
   int group_size = 256;
   float rms_eps = 1e-5f;
   vk_nn::WeightFormat format = vk_nn::WeightFormat::bf16;
@@ -62,9 +108,13 @@ struct Block {
   vk::Buffer norm1_w{}, norm2_w{};
   vk::Buffer q_norm_w{}, k_norm_w{};
   vk_nn::Linear adaln_proj{};
-  vk_nn::Linear qkv_bf16{}, out_bf16{}, fc1_bf16{}, fc2_bf16{};
+  vk_nn::Linear qkv_lin{}, out_lin{}, fc1_lin{}, fc2_lin{};
   vk_nn::LinearW4A4 qkv_w4{}, out_w4{}, fc1_w4{}, fc2_w4{};
   bool is_w4a4 = false;
+  bool qkv_convrot = false;
+  bool out_convrot = false;
+  bool fc1_convrot = false;
+  bool fc2_convrot = false;
 };
 
 struct RefinerBlock {
@@ -109,6 +159,11 @@ class Dit {
                            int h_lat, int w_lat, int audio_t, float sigma, float sigma_next,
                            float shift_video = k_default_shift_video, float shift_audio = k_default_shift_audio,
                            const vk_ops::SparkParams* spark = nullptr) const;
+
+  AvOutput forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std::vector<float>& video_lat_cthw,
+                           const std::vector<float>& audio_lat_cst, const std::vector<float>& text_cond, int frames,
+                           int h_lat, int w_lat, int audio_t, float sigma, float sigma_next, float shift_video,
+                           float shift_audio, const ForwardOptions& opts) const;
 
  private:
   Config cfg_{};

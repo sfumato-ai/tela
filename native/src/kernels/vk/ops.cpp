@@ -209,6 +209,11 @@ struct Conv3dPush {
   std::uint32_t pad_hw;
   std::uint32_t causal;
   std::uint32_t flags;
+  std::uint32_t stride_t;
+  std::uint32_t stride_hw;
+  std::uint32_t pad_front;
+  std::uint32_t pad_top;
+  std::uint32_t pad_left;
 };
 
 struct PixelShufflePush {
@@ -994,13 +999,19 @@ void Kernels::record_conv2d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBi
 void Kernels::record_conv3d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding weight_bf16,
                             const vk::BufferBinding* bias_bf16, vk::BufferBinding out, const Conv3dParams& p) {
   if (p.in_c <= 0 || p.in_t <= 0 || p.in_h <= 0 || p.in_w <= 0 || p.out_c <= 0 || p.kt <= 0 || p.kh <= 0 ||
-      p.kw <= 0 || p.pad_hw < 0) {
+      p.kw <= 0 || p.pad_hw < 0 || p.stride_t <= 0 || p.stride_hw <= 0) {
     throw std::invalid_argument("vk_ops::conv3d: invalid dimensions");
   }
-  const int out_h = p.in_h + 2 * p.pad_hw - p.kh + 1;
-  const int out_w = p.in_w + 2 * p.pad_hw - p.kw + 1;
-  const int out_t = p.in_t;
-  if (out_h <= 0 || out_w <= 0) throw std::invalid_argument("vk_ops::conv3d: non-positive output shape");
+  const int pad_front = (p.pad_front >= 0) ? p.pad_front : (p.causal ? (p.kt - 1) : (p.kt / 2));
+  const int pad_back = (p.pad_front >= 0) ? 0 : (p.causal ? 0 : (p.kt - 1 - p.kt / 2));
+  const int pad_top = (p.pad_top >= 0) ? p.pad_top : p.pad_hw;
+  const int pad_bottom = (p.pad_bottom >= 0) ? p.pad_bottom : p.pad_hw;
+  const int pad_left = (p.pad_left >= 0) ? p.pad_left : p.pad_hw;
+  const int pad_right = (p.pad_right >= 0) ? p.pad_right : p.pad_hw;
+  const int out_t = (p.in_t + pad_front + pad_back - p.kt) / p.stride_t + 1;
+  const int out_h = (p.in_h + pad_top + pad_bottom - p.kh) / p.stride_hw + 1;
+  const int out_w = (p.in_w + pad_left + pad_right - p.kw) / p.stride_hw + 1;
+  if (out_t <= 0 || out_h <= 0 || out_w <= 0) throw std::invalid_argument("vk_ops::conv3d: non-positive output shape");
   const std::size_t in_total = std::size_t(p.in_c) * p.in_t * p.in_h * p.in_w;
   const std::size_t out_total = std::size_t(p.out_c) * out_t * out_h * out_w;
   require_bytes(in, in_total * sizeof(float), "conv3d", "in");
@@ -1012,10 +1023,12 @@ void Kernels::record_conv3d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBi
   std::uint32_t flags = 0;
   if (bias_bf16) flags |= 1u;
   if (p.silu) flags |= 2u;
+  if (p.add_out) flags |= 4u;
   const Conv3dPush pc{std::uint32_t(p.in_c), std::uint32_t(p.in_t), std::uint32_t(p.in_h), std::uint32_t(p.in_w),
                       std::uint32_t(p.out_c), std::uint32_t(out_t), std::uint32_t(out_h), std::uint32_t(out_w),
                       std::uint32_t(p.kt), std::uint32_t(p.kh), std::uint32_t(p.kw), std::uint32_t(p.pad_hw),
-                      p.causal ? 1u : 0u, flags};
+                      p.causal ? 1u : 0u, flags, std::uint32_t(p.stride_t), std::uint32_t(p.stride_hw),
+                      std::uint32_t(pad_front), std::uint32_t(pad_top), std::uint32_t(pad_left)};
   const std::array<vk::BufferBinding, 4> bindings = {{in, weight_bf16, bias_bf16 ? *bias_bf16 : dummy_binding(), out}};
   batch.track(&conv3d_bf16_);
   conv3d_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(out_total), 256u), 1u, 1u,
@@ -1209,6 +1222,29 @@ void Kernels::record_audio_scale_f32(vk::Batch& batch, vk::BufferBinding src, vk
   const std::array<vk::BufferBinding, 4> bindings = {{src, dummy_binding(), dummy_binding(), dst}};
   batch.track(&audio_elt_f32_);
   audio_elt_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(count), 64u), 1u, 1u,
+                                 &pc, sizeof(pc));
+}
+
+void Kernels::record_audio_snake1d_f32(vk::Batch& batch, vk::BufferBinding src, vk::BufferBinding alpha,
+                                       vk::BufferBinding dst, int streams, int rows, int channels) {
+  const std::size_t total = std::size_t(streams) * rows * channels;
+  if (total == 0) return;
+  const AudioEltPush pc{static_cast<std::int32_t>(total), streams, rows, channels, 1.0f, 3};
+  const std::array<vk::BufferBinding, 4> bindings = {{src, alpha, dummy_binding(), dst}};
+  batch.track(&audio_elt_f32_);
+  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 64u), 1u, 1u,
+                                 &pc, sizeof(pc));
+}
+
+void Kernels::record_audio_norm_f32(vk::Batch& batch, vk::BufferBinding src_stc, vk::BufferBinding mean,
+                                    vk::BufferBinding stddev, vk::BufferBinding dst_cst, int streams, int steps,
+                                    int channels) {
+  const std::size_t total = std::size_t(streams) * steps * channels;
+  if (total == 0) return;
+  const AudioEltPush pc{static_cast<std::int32_t>(total), streams, steps, channels, 1.0f, 4};
+  const std::array<vk::BufferBinding, 4> bindings = {{src_stc, mean, stddev, dst_cst}};
+  batch.track(&audio_elt_f32_);
+  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 64u), 1u, 1u,
                                  &pc, sizeof(pc));
 }
 

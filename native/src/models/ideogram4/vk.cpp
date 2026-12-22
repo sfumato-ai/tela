@@ -41,10 +41,13 @@ std::vector<float> build_sinusoidal_t(float t, int dim) {
   return out;
 }
 
-std::vector<float> build_mrope_cs(int l_text, int grid_h, int grid_w, int head_dim) {
+std::vector<float> build_mrope_cs(int l_text, int grid_h, int grid_w, int head_dim,
+                                  std::span<const Dit::RefImageTokens> refs = {}) {
   const int half = head_dim / 2;
   const int l_img = grid_h * grid_w;
-  const int l_total = l_text + l_img;
+  int l_ref = 0;
+  for (const auto& rf : refs) l_ref += rf.grid_h * rf.grid_w;
+  const int l_total = l_text + l_img + l_ref;
   std::vector<double> inv_freq(static_cast<std::size_t>(half));
   for (int k = 0; k < half; ++k) {
     inv_freq[std::size_t(k)] = 1.0 / std::pow(k_rope_theta, double(2 * k) / double(head_dim));
@@ -52,18 +55,7 @@ std::vector<float> build_mrope_cs(int l_text, int grid_h, int grid_w, int head_d
   const int h_end = std::min(half, k_mrope_section[1] * 3);
   const int w_end = std::min(half, k_mrope_section[2] * 3);
   std::vector<float> cs(std::size_t(l_total) * half * 2u);
-  for (int tok = 0; tok < l_total; ++tok) {
-    float pt = 0.0f, ph = 0.0f, pw = 0.0f;
-    if (tok < l_text) {
-      pt = ph = pw = float(tok);
-    } else {
-      const int idx = tok - l_text;
-      const int r = idx / grid_w;
-      const int c = idx - r * grid_w;
-      pt = float(k_image_pos_offset);
-      ph = float(k_image_pos_offset + r);
-      pw = float(k_image_pos_offset + c);
-    }
+  auto write_pos = [&](int tok, float pt, float ph, float pw) {
     float* row = cs.data() + std::size_t(tok) * half * 2u;
     for (int k = 0; k < half; ++k) {
       float p_axis = pt;
@@ -73,6 +65,23 @@ std::vector<float> build_mrope_cs(int l_text, int grid_h, int grid_w, int head_d
       row[k * 2] = static_cast<float>(std::cos(ang));
       row[k * 2 + 1] = static_cast<float>(std::sin(ang));
     }
+  };
+  for (int tok = 0; tok < l_text; ++tok) write_pos(tok, float(tok), float(tok), float(tok));
+  for (int idx = 0; idx < l_img; ++idx) {
+    const int r = idx / grid_w, c = idx - r * grid_w;
+    write_pos(l_text + idx, float(k_image_pos_offset), float(k_image_pos_offset + r), float(k_image_pos_offset + c));
+  }
+  int cursor = l_text + l_img;
+  int ref_t = 1;
+  for (const auto& rf : refs) {
+    const int n = rf.grid_h * rf.grid_w;
+    for (int idx = 0; idx < n; ++idx) {
+      const int r = idx / rf.grid_w, c = idx - r * rf.grid_w;
+      write_pos(cursor + idx, float(k_image_pos_offset + ref_t), float(k_image_pos_offset + r),
+                float(k_image_pos_offset + c));
+    }
+    cursor += n;
+    ++ref_t;
   }
   return cs;
 }
@@ -165,10 +174,20 @@ Dit Dit::load(vk::Context& ctx, const Safetensors& st, const vk_lora::Stack* lor
 
 std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, const std::vector<float>& z_tokens,
                                        const std::vector<float>& llm_cond, int grid_h, int grid_w,
-                                       float timestep, const vk_ops::SparkParams* spark) const {
+                                       float timestep, const vk_ops::SparkParams* spark,
+                                       std::span<const RefImageTokens> refs) const {
   const int l_img = grid_h * grid_w;
+  int l_ref = 0;
+  for (const auto& rf : refs) {
+    if (rf.grid_h <= 0 || rf.grid_w <= 0 ||
+        rf.tokens.size() != std::size_t(rf.grid_h) * rf.grid_w * cfg_.in_channels) {
+      throw std::invalid_argument("ideogram4_vk: ref image token shape mismatch");
+    }
+    l_ref += rf.grid_h * rf.grid_w;
+  }
+  const int l_img_all = l_img + l_ref;
   const int l_text = int(llm_cond.size()) / cfg_.llm_features_dim;
-  const int l_total = l_text + l_img;
+  const int l_total = l_text + l_img_all;
   const int d = cfg_.emb_dim;
   const int inter = cfg_.intermediate_size;
   if (z_tokens.size() != std::size_t(l_img) * cfg_.in_channels || l_text <= 0 ||
@@ -176,13 +195,18 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     throw std::invalid_argument("ideogram4_vk: input token shape mismatch");
   }
 
-  const auto d_z = vk_nn::upload_bf16_vec(ctx, z_tokens);
+  std::vector<float> z_all = z_tokens;
+  if (l_ref > 0) {
+    z_all.reserve(std::size_t(l_img_all) * cfg_.in_channels);
+    for (const auto& rf : refs) z_all.insert(z_all.end(), rf.tokens.begin(), rf.tokens.end());
+  }
+  const auto d_z = vk_nn::upload_bf16_vec(ctx, z_all);
   const auto d_llm = vk_nn::upload_bf16_vec(ctx, llm_cond);
   const auto d_tsin = vk_nn::upload_bf16_vec(ctx, build_sinusoidal_t(timestep, d));
-  const auto d_rope = vk_nn::upload_f32_vec(ctx, build_mrope_cs(l_text, grid_h, grid_w, cfg_.head_dim));
+  const auto d_rope = vk_nn::upload_f32_vec(ctx, build_mrope_cs(l_text, grid_h, grid_w, cfg_.head_dim, refs));
 
   const std::size_t al = ctx.info().min_storage_buffer_align;
-  std::size_t lora_ws = std::max({input_proj_.lora_scratch_bytes(l_img, al),
+  std::size_t lora_ws = std::max({input_proj_.lora_scratch_bytes(l_img_all, al),
                                   llm_cond_proj_.lora_scratch_bytes(l_text, al),
                                   t_mlp_in_.lora_scratch_bytes(1, al),
                                   t_mlp_out_.lora_scratch_bytes(1, al),
@@ -200,7 +224,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
   const std::size_t scratch_b = h_b * 7u + qkv_b + mlp_b + lora_ws + round_up(std::size_t(4) * d * 2u, al) +
                                 round_up(std::size_t(l_text) * cfg_.llm_features_dim * 2u, al) +
                                 round_up(std::size_t(cfg_.adaln_dim) * 2u, al) +
-                                round_up(std::size_t(l_img) * cfg_.in_channels * 2u, al) + al * 28u;
+                                round_up(std::size_t(l_img_all) * cfg_.in_channels * 2u, al) + al * 28u;
   vk::Arena arena(ctx, scratch_b, vk::MemoryUsage::device_local);
 
   const vk::BufferBinding h = arena.alloc(std::size_t(l_total) * d * 2u);
@@ -208,6 +232,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
   const vk::BufferBinding final_silu = arena.alloc(std::size_t(cfg_.adaln_dim) * 2u);
   const vk::BufferBinding h_text{h.buffer, h.offset, std::size_t(l_text) * d * 2u};
   const vk::BufferBinding h_img{h.buffer, h.offset + std::size_t(l_text) * d * 2u, std::size_t(l_img) * d * 2u};
+  const vk::BufferBinding h_img_all{h.buffer, h.offset + std::size_t(l_text) * d * 2u, std::size_t(l_img_all) * d * 2u};
 
   {
     vk::Batch batch(ctx);
@@ -218,7 +243,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
                             cfg_.llm_features_dim, 1e-6f);
     batch.barrier();
     llm_cond_proj_.record(batch, ops, ln_out, h_text, l_text, &arena);
-    input_proj_.record(batch, ops, vk_ops::whole(d_z), h_img, l_img, &arena);
+    input_proj_.record(batch, ops, vk_ops::whole(d_z), h_img_all, l_img_all, &arena);
 
     const vk::BufferBinding t1 = arena.alloc(std::size_t(d) * 2u);
     const vk::BufferBinding t2 = arena.alloc(std::size_t(d) * 2u);
@@ -241,17 +266,18 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
   std::vector<BF16> img_ind_h(std::size_t(2) * d), ref_ind_h(std::size_t(2) * d, BF16(0));
   embed_image_ind_.download(ctx, img_ind_h.data(), img_ind_h.size() * 2);
   if (ref_latent_ind_.valid()) ref_latent_ind_.download(ctx, ref_ind_h.data(), ref_ind_h.size() * 2);
-  std::vector<BF16> h_img_cpu(std::size_t(l_img) * d);
-  h_img.buffer->download(ctx, h_img_cpu.data(), h_img_cpu.size() * 2, h_img.offset);
-  for (int r = 0; r < l_img; ++r) {
+  std::vector<BF16> h_img_cpu(std::size_t(l_img_all) * d);
+  h_img_all.buffer->download(ctx, h_img_cpu.data(), h_img_cpu.size() * 2, h_img_all.offset);
+  for (int r = 0; r < l_img_all; ++r) {
+    const bool is_ref = (r >= l_img);
     for (int c = 0; c < d; ++c) {
       const float v = host_dtype::bf16_to_float(h_img_cpu[std::size_t(r) * d + c]) +
                       host_dtype::bf16_to_float(img_ind_h[std::size_t(d + c)]) +
-                      host_dtype::bf16_to_float(ref_ind_h[std::size_t(c)]);
+                      host_dtype::bf16_to_float(ref_ind_h[std::size_t((is_ref ? d : 0) + c)]);
       h_img_cpu[std::size_t(r) * d + c] = host_dtype::float_to_bf16(v);
     }
   }
-  arena.buffer_mut().upload(ctx, h_img_cpu.data(), h_img_cpu.size() * 2, h_img.offset);
+  arena.buffer_mut().upload(ctx, h_img_cpu.data(), h_img_cpu.size() * 2, h_img_all.offset);
 
   const vk::Buffer d_zero = vk_nn::upload_f32_vec(ctx, std::vector<float>(std::size_t(d), 0.0f));
   const vk::BufferBinding zero_b = vk_ops::whole(d_zero);

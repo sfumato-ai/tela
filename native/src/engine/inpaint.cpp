@@ -3,7 +3,11 @@
 #include "core/parse.h"
 #include "engine/media.h"
 #include "models/common/fit.h"
+#ifdef TELA_BACKEND_VULKAN
+#include "models/common/sampler_vk.h"
+#else
 #include "models/common/sampler.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -319,8 +323,13 @@ std::vector<float> denoise_sigmas(std::span<const float> base_knots, float denoi
   if (steps_override == 0 && denoise >= 1.f - 1e-6f) return {base_knots.begin(), base_knots.end()};
 
   if (steps_override > 0) {
+#ifdef TELA_BACKEND_VULKAN
+    const float max_raw_t = std::clamp(vk_model::shift_sigma_flow(denoise, shift_video, 1.f), 0.f, 1.f);
+    std::vector<float> out = vk_model::build_shifted_schedule(steps_override, shift_video, max_raw_t, 1.f);
+#else
     const float max_raw_t = std::clamp(model::shift_sigma(denoise, shift_video, 1.f), 0.f, 1.f);
     std::vector<float> out = model::shifted_schedule(steps_override, shift_video, max_raw_t, 1.f);
+#endif
     out.front() = denoise;
     if (!(out[1] < out[0])) throw std::invalid_argument("inpaint: denoise schedule is not strictly decreasing");
     return out;

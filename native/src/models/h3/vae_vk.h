@@ -127,4 +127,73 @@ class VideoDecoder {
   std::vector<VideoBlock> blocks_;
 };
 
+struct EncConv {
+  int out_c = 0;
+  int in_c = 0;
+  int kt = 3, kh = 3, kw = 3;
+  vk::Buffer weight{};
+  vk::Buffer bias{};
+};
+
+struct EncNorm {
+  int channels = 0;
+  int groups = 32;
+  vk::Buffer weight{};
+  vk::Buffer bias{};
+};
+
+struct EncResBlock {
+  EncNorm norm1{}, norm2{};
+  EncConv conv1{}, conv2{};
+  EncConv shortcut{};
+  bool has_shortcut = false;
+};
+
+struct EncLevel {
+  std::vector<EncResBlock> blocks;
+  EncConv downsample{};
+  bool has_downsample = false;
+  int stride_t = 1;
+  int stride_hw = 1;
+};
+
+struct VideoEncoderConfig {
+  int latent_channels = 24;
+  int spatial_ratio = 16;
+  int clip_length = 17;
+  int token_drop = 3;
+  int levels = 6;
+  int groups = 32;
+  float eps = 1e-6f;
+
+  static bool matches(const Safetensors& st) noexcept;
+};
+
+class VideoEncoder {
+ public:
+  VideoEncoder() noexcept = default;
+  VideoEncoder(const VideoEncoder&) = delete;
+  VideoEncoder& operator=(const VideoEncoder&) = delete;
+  VideoEncoder(VideoEncoder&&) noexcept = default;
+  VideoEncoder& operator=(VideoEncoder&&) noexcept = default;
+
+  static VideoEncoder load(vk::Context& ctx, const std::filesystem::path& path);
+  static VideoEncoder load(vk::Context& ctx, const Safetensors& st);
+  static int latent_frames(int frames, int clip_length = 17, int token_drop = 3);
+
+  const VideoEncoderConfig& config() const noexcept { return cfg_; }
+  std::vector<float> encode_rgb24(vk::Context& ctx, vk_ops::Kernels& ops, const std::uint8_t* rgb24, int frames,
+                                  int height, int width) const;
+
+ private:
+  VideoEncoderConfig cfg_{};
+  std::vector<float> mean_;
+  std::vector<float> std_;
+  EncConv conv_in_{};
+  std::vector<EncLevel> levels_;
+  EncNorm norm_out_{};
+  EncConv conv_out_{};
+  EncConv quant_conv_{};
+};
+
 }

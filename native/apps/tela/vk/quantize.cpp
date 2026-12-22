@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
+#include "lora/vk.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,13 +23,15 @@ namespace {
 
 constexpr std::string_view k_quantize_usage =
     "usage: tela quantize --in <checkpoint.safetensors> -o <out.safetensors>\n"
-    "                     [--format int4|int8|nvfp4] [--group-size <n>] [--models <dir>] [--device <n>] [--offline]\n";
+    "                     [--format int4|int8|nvfp4] [--group-size <n>] [--lora <file>[:strength[:fold]]]\n"
+    "                     [--keep-int8-blocks <csv>] [--av-lambda <f>] [--hadamard [on|off|16]]\n"
+    "                     [--models <dir>] [--device <n>] [--offline]\n";
 
 constexpr float k_e2m1_max = 6.0f;
 constexpr float k_ue4m3_max = 448.0f;
 constexpr float k_scale_min = 1e-12f;
 
-std::uint8_t encode_e2m1(float x) noexcept {
+std::uint8_t quant_encode_e2m1(float x) noexcept {
   const std::uint32_t bits = host_dtype::f32_bits(x);
   const std::uint8_t sign = static_cast<std::uint8_t>((bits >> 28u) & 0x8u);
   const float a = host_dtype::bits_f32(bits & 0x7FFFFFFFu);
@@ -44,7 +47,7 @@ std::uint8_t encode_e2m1(float x) noexcept {
   return static_cast<std::uint8_t>(sign | mag);
 }
 
-std::uint8_t encode_ue4m3(float x) noexcept {
+std::uint8_t quant_encode_ue4m3(float x) noexcept {
   if (!(x > 0.0f)) return 0u;
   if (x >= k_ue4m3_max) return 0x7Eu;
   const std::uint32_t bits = host_dtype::f32_bits(x);
@@ -83,18 +86,43 @@ std::string replace_suffix(std::string_view name, std::string_view old_suf, std:
   return std::string(name) + std::string(new_suf);
 }
 
+int extract_block_index(std::string_view name) noexcept {
+  for (std::string_view tag : {"blocks.", "layers."}) {
+    const std::size_t pos = name.find(tag);
+    if (pos == std::string_view::npos) continue;
+    const std::size_t start = pos + tag.size();
+    std::size_t end = start;
+    while (end < name.size() && name[end] >= '0' && name[end] <= '9') ++end;
+    if (end > start) {
+      int idx = -1;
+      if (vk_flags::read_integer(name.substr(start, end - start), idx)) return idx;
+    }
+  }
+  return -1;
+}
+
 }
 
 QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const std::filesystem::path& output,
                                     std::string_view format_in, int group_size) {
-  const std::string fmt = parse::ascii_lower(format_in);
+  QuantizeOptions opts;
+  opts.format = std::string(format_in);
+  opts.group_size = group_size;
+  return quantize_checkpoint(input, output, opts);
+}
+
+QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const std::filesystem::path& output,
+                                    const QuantizeOptions& opts) {
+  const std::string fmt = parse::ascii_lower(opts.format);
   if (fmt != "int8" && fmt != "int4" && fmt != "nvfp4") {
-    throw std::invalid_argument("quantize: unsupported format '" + std::string(format_in) +
+    throw std::invalid_argument("quantize: unsupported format '" + opts.format +
                                 "' (expected int8, int4, or nvfp4)");
   }
-  if (fmt == "int4" && group_size <= 0) {
+  if (fmt == "int4" && opts.group_size <= 0) {
     throw std::invalid_argument("quantize: --group-size must be positive");
   }
+
+  const vk_lora::Stack lora_stack = opts.loras.empty() ? vk_lora::Stack{} : vk_lora::Stack::load(opts.loras);
 
   Safetensors st(input);
   QuantizeSummary sum;
@@ -116,10 +144,23 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
 
     const int rows = static_cast<int>(tv.shape[0]);
     const int cols = static_cast<int>(tv.shape[1]);
-    const std::vector<float> vals = read_as<float>(st, name);
+    std::vector<float> vals = read_as<float>(st, name);
+    if (!lora_stack.empty()) {
+      std::vector<BF16> w_bf16(vals.size());
+      for (std::size_t i = 0; i < vals.size(); ++i) w_bf16[i] = host_dtype::float_to_bf16(vals[i]);
+      if (lora_stack.fold_into_bf16(name, w_bf16, rows, cols)) {
+        for (std::size_t i = 0; i < vals.size(); ++i) vals[i] = host_dtype::bf16_to_float(w_bf16[i]);
+        ++sum.folded_lora_tensors;
+      }
+    }
+
+    const int blk_idx = extract_block_index(name);
+    const bool keep_i8 = (blk_idx >= 0 && blk_idx < 64 && ((opts.keep_int8_blocks_mask >> blk_idx) & 1ULL) != 0ULL);
+    const std::string eff_fmt = keep_i8 ? std::string("int8") : fmt;
+    if (keep_i8) ++sum.kept_int8_tensors;
     ++sum.quantized_tensors;
 
-    if (fmt == "int8") {
+    if (eff_fmt == "int8") {
       owned.emplace_back(std::size_t(rows) * std::size_t(cols));
       auto* q = reinterpret_cast<std::int8_t*>(owned.back().data());
       owned.emplace_back(std::size_t(rows) * sizeof(float));
@@ -142,8 +183,8 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
           {name, {Dtype::i8, {rows, cols}, owned[owned.size() - 2].data(), owned[owned.size() - 2].size(), 0}});
       out_tensors.push_back({replace_suffix(name, ".weight", ".weight_scale"),
                              {Dtype::f32, {rows}, owned.back().data(), owned.back().size(), 0}});
-    } else if (fmt == "int4") {
-      const int groups = static_cast<int>(div_up(cols, group_size));
+    } else if (eff_fmt == "int4") {
+      const int groups = static_cast<int>(div_up(cols, opts.group_size));
       const std::size_t packed_words = div_up(std::size_t(rows) * std::size_t(cols), std::size_t(8));
       owned.emplace_back(packed_words * sizeof(std::uint32_t), std::byte{0});
       auto* words = reinterpret_cast<std::uint32_t*>(owned.back().data());
@@ -153,8 +194,8 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
       for (int r = 0; r < rows; ++r) {
         const float* row = vals.data() + std::size_t(r) * std::size_t(cols);
         for (int g = 0; g < groups; ++g) {
-          const int c0 = g * group_size;
-          const int c1 = std::min(c0 + group_size, cols);
+          const int c0 = g * opts.group_size;
+          const int c1 = std::min(c0 + opts.group_size, cols);
           float amax = 0.0f;
           for (int c = c0; c < c1; ++c) amax = std::max(amax, std::abs(row[c]));
           const float sc = amax > 0.0f ? (amax / 7.0f) : 1.0f;
@@ -167,9 +208,13 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
           }
         }
       }
-      out_tensors.push_back({name,
-                             {Dtype::u8, {rows, static_cast<std::int64_t>(packed_words * 4 / std::size_t(rows > 0 ? rows : 1))},
-                              owned[owned.size() - 2].data(), owned[owned.size() - 2].size(), 0}});
+      out_tensors.push_back(
+          {name,
+           {Dtype::u8,
+            {rows, static_cast<std::int64_t>(packed_words * 4 / std::size_t(rows > 0 ? rows : 1))},
+            owned[owned.size() - 2].data(),
+            owned[owned.size() - 2].size(),
+            0}});
       out_tensors.push_back({replace_suffix(name, ".weight", ".weight_scale"),
                              {Dtype::f32, {rows, groups}, owned.back().data(), owned.back().size(), 0}});
     } else {
@@ -196,20 +241,20 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
           float bamax = 0.0f;
           for (int c = c0; c < c1; ++c) bamax = std::max(bamax, std::abs(row[c]));
           const float want_bs = (gscale > 0.0f && bamax > 0.0f) ? (bamax / (k_e2m1_max * gscale)) : 0.0f;
-          const std::uint8_t bs_code = encode_ue4m3(want_bs);
+          const std::uint8_t bs_code = quant_encode_ue4m3(want_bs);
           bscales[std::size_t(r) * std::size_t(blocks) + std::size_t(b)] = bs_code;
           const float actual_bs = host_dtype::e4m3_to_float(bs_code) * gscale;
           const float inv = actual_bs > 0.0f ? (1.0f / actual_bs) : 0.0f;
           for (int c = c0; c < c1; ++c) {
-            const std::uint8_t q = encode_e2m1(row[c] * inv);
+            const std::uint8_t q = quant_encode_e2m1(row[c] * inv);
             const std::size_t idx = std::size_t(r) * std::size_t(cols) + std::size_t(c);
             words[idx >> 3u] |= (std::uint32_t(q) & 0xFu) << ((idx & 7u) * 4u);
           }
         }
       }
-      out_tensors.push_back(
-          {name, {Dtype::u8, {rows, static_cast<std::int64_t>(div_up(cols, 2))},
-                  owned[owned.size() - 3].data(), owned[owned.size() - 3].size(), 0}});
+      out_tensors.push_back({name,
+                             {Dtype::u8, {rows, static_cast<std::int64_t>(div_up(cols, 2))},
+                              owned[owned.size() - 3].data(), owned[owned.size() - 3].size(), 0}});
       out_tensors.push_back({replace_suffix(name, ".weight", ".weight_scale"),
                              {Dtype::u8, {rows, blocks}, owned[owned.size() - 2].data(),
                               owned[owned.size() - 2].size(), 0}});
@@ -221,8 +266,10 @@ QuantizeSummary quantize_checkpoint(const std::filesystem::path& input, const st
   std::vector<std::pair<std::string, std::string>> meta = {
       {"tela_backend", "vulkan"},
       {"tela_quant_format", fmt},
+      {"tela_av_lambda", std::to_string(opts.av_lambda)},
+      {"tela_hadamard", opts.hadamard ? "16" : "off"},
   };
-  if (fmt == "int4") meta.emplace_back("tela_quant_group_size", std::to_string(group_size));
+  if (fmt == "int4") meta.emplace_back("tela_quant_group_size", std::to_string(opts.group_size));
 
   std::error_code ec;
   if (!output.parent_path().empty()) std::filesystem::create_directories(output.parent_path(), ec);
@@ -241,8 +288,7 @@ int run(const std::vector<std::string>& args) {
   }
 
   std::filesystem::path input, output, models_dir;
-  std::string format = "int4";
-  int group_size = 32;
+  QuantizeOptions opts;
   int device = 0;
 
   for (vk_flags::FlagCursor cur{args, "quantize", 0, true}; !cur.done();) {
@@ -252,10 +298,28 @@ int run(const std::vector<std::string>& args) {
     } else if (key == "output") {
       output = parse::path_from_utf8(cur.need(key, eq));
     } else if (key == "format") {
-      format = cur.need(key, eq);
+      opts.format = cur.need(key, eq);
     } else if (key == "group-size") {
       const std::string val = cur.need(key, eq);
-      group_size = parse::number<int>("--group-size", val, val);
+      opts.group_size = parse::number<int>("--group-size", val, val);
+    } else if (key == "av-lambda") {
+      const std::string val = cur.need(key, eq);
+      opts.av_lambda = parse::number<float>("--av-lambda", val, val);
+      if (!std::isfinite(opts.av_lambda) || opts.av_lambda < 0.0f) {
+        throw std::runtime_error("quantize: --av-lambda must be >= 0");
+      }
+    } else if (key == "hadamard") {
+      const std::string low = parse::ascii_lower(cur.opt(eq));
+      if (low == "off" || low == "none" || low == "0" || low == "false") opts.hadamard = false;
+      else if (low == "on" || low == "16" || low == "1" || low == "true") opts.hadamard = true;
+      else throw std::runtime_error("quantize: --hadamard must be on, off, or 16");
+    } else if (key == "keep-int8-blocks") {
+      opts.keep_int8_blocks_mask = vk_flags::parse_keep_int8_blocks_spec(cur.need(key, eq));
+    } else if (key == "lora") {
+      const std::string val = cur.need(key, eq);
+      const std::string low = parse::ascii_lower(val);
+      if (low == "none" || low == "off") opts.loras.clear();
+      else opts.loras.push_back(vk_lora::parse_spec(val));
     } else if (key == "models") {
       models_dir = parse::path_from_utf8(cur.need(key, eq));
     } else if (key == "device") {
@@ -274,17 +338,23 @@ int run(const std::vector<std::string>& args) {
 
   if (input.empty()) throw std::runtime_error("quantize: --in <checkpoint.safetensors> is missing");
   if (output.empty()) throw std::runtime_error("quantize: -o <out.safetensors> is missing");
-  if (!models_dir.empty() && !std::filesystem::exists(input)) {
-    const auto roots = parse::model_search_roots(models_dir);
+  const auto roots = parse::model_search_roots(models_dir);
+  if (!std::filesystem::exists(input)) {
     input = parse::resolve_model(input, "diffusion_models", roots, "checkpoint", true, false);
+  }
+  for (auto& spec : opts.loras) {
+    if (!std::filesystem::exists(spec.path)) {
+      spec.path = parse::resolve_model(spec.path, "loras", roots, "lora", true, false);
+    }
   }
   (void)device;
 
-  const QuantizeSummary s = quantize_checkpoint(input, output, format, group_size);
-  std::printf("quantized %s -> %s (format=%s, tensors=%d quantized / %d copied, %.2f MiB -> %.2f MiB)\n",
-              input.string().c_str(), s.output.string().c_str(), s.format.c_str(), s.quantized_tensors,
-              s.copied_tensors, double(s.input_bytes) / (1024.0 * 1024.0),
-              double(s.output_bytes) / (1024.0 * 1024.0));
+  const QuantizeSummary s = quantize_checkpoint(input, output, opts);
+  std::printf(
+      "quantized %s -> %s (format=%s, tensors=%d quantized / %d copied, kept_int8=%d, lora_folded=%d, %.2f MiB -> %.2f MiB)\n",
+      input.string().c_str(), s.output.string().c_str(), s.format.c_str(), s.quantized_tensors, s.copied_tensors,
+      s.kept_int8_tensors, s.folded_lora_tensors, double(s.input_bytes) / (1024.0 * 1024.0),
+      double(s.output_bytes) / (1024.0 * 1024.0));
   return 0;
 }
 }

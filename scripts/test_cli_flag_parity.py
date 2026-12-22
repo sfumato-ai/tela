@@ -87,7 +87,7 @@ def _cuda_flags() -> dict[str, set[str]]:
 def _vulkan_flags() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     flags_h = _read("native/apps/tela/vk/flags.h")
     eng_compat = _extract_string_array(flags_h, "is_cuda_engine_or_model_option")
-    q_compat = eng_compat
+    q_compat = _extract_string_array(flags_h, "is_cuda_only_quantize_flag") | eng_compat
     rm_compat = _extract_string_array(flags_h, "is_cuda_only_refmod_flag") | eng_compat
     sv_compat = _extract_string_array(flags_h, "is_cuda_only_serve_flag") | eng_compat
     rn_compat = _extract_string_array(flags_h, "is_cuda_only_render_flag") | eng_compat

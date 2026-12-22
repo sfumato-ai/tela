@@ -290,6 +290,10 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/kernels/vk/ops.cpp
     src/lora/vk.cpp
     src/nn/vk.cpp
+    src/models/common/dial.cpp
+    src/models/common/guidance_vk.cpp
+    src/models/common/resample.cpp
+    src/models/common/sampler_vk.cpp
     src/models/common/tokenizer.cpp
     src/models/common/tokenizer_load.cpp
     src/models/qwen3vl/vk.cpp
@@ -298,8 +302,10 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/models/relayvsr/flash_vae_vk.cpp
     src/models/seedvr2/vk.cpp
     src/models/seedvr2/vae_vk.cpp
+    src/models/ideogram4/snapback.cpp
     src/models/ideogram4/vk.cpp
     src/models/ideogram4/vae_vk.cpp
+    src/models/h3/refmod_vk.cpp
     src/models/h3/vk.cpp
     src/models/h3/vae_vk.cpp
     src/models/h3/audio_vae_vk.cpp
@@ -324,6 +330,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     apps/tela/vk/render.cpp
     apps/tela/vk/serve.cpp
     src/core/perf.cpp
+    src/engine/inpaint.cpp
     src/engine/media.cpp
     src/engine/media/png.cpp
     src/engine/media/stream.cpp
@@ -397,11 +404,21 @@ if(_tela_backend_resolved STREQUAL "vulkan")
 
     add_executable(test_vk_cli_parity tests/vk/vk_cli_parity.cpp)
     target_include_directories(test_vk_cli_parity PRIVATE "${PROJECT_SOURCE_DIR}/apps/tela")
+    target_include_directories(test_vk_cli_parity SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party" "${PROJECT_SOURCE_DIR}/third_party/cpp-httplib")
     target_compile_definitions(test_vk_cli_parity PRIVATE TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
     target_link_libraries(test_vk_cli_parity PRIVATE tela_vk_kernels tela_vk_core)
     tela_apply_vk_warnings(test_vk_cli_parity)
     add_test(NAME vk_cli_parity COMMAND test_vk_cli_parity $<TARGET_FILE:tela-cli>)
     set_tests_properties(vk_cli_parity PROPERTIES LABELS "vk;cpu" TIMEOUT 60)
+
+    add_executable(test_vk_parity tests/vk/vk_parity.cpp)
+    target_link_libraries(test_vk_parity PRIVATE tela_vk_kernels tela_vk_core)
+    tela_apply_vk_warnings(test_vk_parity)
+    if(NOT MSVC)
+      target_compile_options(test_vk_parity PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+    add_test(NAME vk_parity COMMAND test_vk_parity)
+    set_tests_properties(vk_parity PROPERTIES LABELS "vk;gpu" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
   endif()
   return()
 endif()
