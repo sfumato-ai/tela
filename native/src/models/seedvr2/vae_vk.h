@@ -37,6 +37,13 @@ struct Config {
   static Config probe(const Safetensors& st);
 };
 
+struct UpStageW {
+  std::vector<Res3W> resnets;
+  Conv3W upsample_conv{};
+  bool has_upsample = false;
+  int temporal_up = 1;
+};
+
 class Decoder {
  public:
   Decoder() noexcept = default;
@@ -55,7 +62,8 @@ class Decoder {
  private:
   Config cfg_{};
   Conv3W conv_in_{};
-  std::vector<Res3W> up_res_;
+  std::vector<Res3W> mid_res_;
+  std::vector<UpStageW> up_stages_;
   NormW norm_out_{};
   Conv3W conv_out_{};
 };

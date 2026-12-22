@@ -171,7 +171,6 @@ Dit Dit::load(vk::Context& ctx, const Safetensors& st, const vk_lora::Stack* lor
   m.time_proj_ = load_linear(ctx, st, pfx + "time_projection.1", vk_nn::WeightFormat::bf16, lora);
   m.head_mod_ = vk_nn::upload_bf16(ctx, st, pfx + "head.modulation");
   m.head_proj_ = load_linear(ctx, st, pfx + "head.head", vk_nn::WeightFormat::bf16, lora);
-  m.ones_f32_ = vk_nn::upload_f32_vec(ctx, std::vector<float>(std::size_t(m.cfg_.dim), 1.0f));
 
   m.blocks_.reserve(std::size_t(m.cfg_.depth));
   for (int i = 0; i < m.cfg_.depth; ++i) {
@@ -309,17 +308,21 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
   const vk::Buffer d_hshift = vk_nn::upload_f32_vec(ctx, hshift);
   const vk::Buffer d_hscale = vk_nn::upload_f32_vec(ctx, hscale);
 
+  const std::size_t mod_slot_floats = vk_nn::align_up_bytes(std::size_t(d) * sizeof(float), al) / sizeof(float);
   for (int i = 0; i < cfg_.depth; ++i) {
     const Block& blk = blocks_[std::size_t(i)];
     std::vector<BF16> bmod_h(std::size_t(6) * d);
     blk.modulation.download(ctx, bmod_h.data(), bmod_h.size() * sizeof(BF16));
-    std::vector<float> m6(std::size_t(6) * d);
-    for (std::size_t j = 0; j < m6.size(); ++j) {
-      m6[j] = host_dtype::bf16_to_float(e0_h[j]) + host_dtype::bf16_to_float(bmod_h[j]);
+    std::vector<float> m6(6u * mod_slot_floats, 0.0f);
+    for (int sl = 0; sl < 6; ++sl) {
+      for (int c = 0; c < d; ++c) {
+        const std::size_t j = std::size_t(sl * d + c);
+        m6[std::size_t(sl) * mod_slot_floats + c] = host_dtype::bf16_to_float(e0_h[j]) + host_dtype::bf16_to_float(bmod_h[j]);
+      }
     }
     const vk::Buffer d_mod = vk_nn::upload_f32_vec(ctx, m6);
     auto slice_f = [&](int slot) -> vk::BufferBinding {
-      return {&d_mod, std::size_t(slot) * d * sizeof(float), std::size_t(d) * sizeof(float)};
+      return {&d_mod, std::size_t(slot) * mod_slot_floats * sizeof(float), std::size_t(d) * sizeof(float)};
     };
     const vk::BufferBinding sh_sa = slice_f(0), sc_sa = slice_f(1), g_sa = slice_f(2);
     const vk::BufferBinding sh_ff = slice_f(3), sc_ff = slice_f(4), g_ff = slice_f(5);

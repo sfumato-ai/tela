@@ -55,12 +55,14 @@ struct StepCacheState {
   float accum_delta = 0.0f;
   std::vector<float> prev_input;
   std::vector<float> prev_output;
+  std::vector<float> prev2_output;
   int hits = 0;
 
   void reset() noexcept {
     accum_delta = 0.0f;
     prev_input.clear();
     prev_output.clear();
+    prev2_output.clear();
     hits = 0;
   }
 };

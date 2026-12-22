@@ -53,7 +53,7 @@ class Decoder {
  private:
   Config cfg_{};
   vk_nn::Linear cond_proj_{};
-  vk::Buffer cond_norm_{}, cond_type_embed_{};
+  vk::Buffer cond_norm_{};
   vk_nn::Linear spatial_head_{}, residual_proj_{};
   std::vector<Block> blocks_;
 };

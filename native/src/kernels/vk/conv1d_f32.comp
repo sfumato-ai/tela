@@ -23,62 +23,64 @@ layout(push_constant) uniform Push {
 } p;
 
 void main() {
-  uint idx = gl_GlobalInvocationID.x;
+  uint stride_g = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
   if (p.mode == 2) {
     uint total = uint(p.streams) * uint(p.out_rows);
-    if (idx >= total) return;
-    int t = int(idx % uint(p.out_rows));
-    int s = int(idx / uint(p.out_rows));
-    float sum = (p.has_bias != 0) ? b_data[0] : 0.0;
-    for (int ic = 0; ic < p.in_c; ++ic) {
-      for (int k = 0; k < p.taps; ++k) {
-        int ti = t + k - p.pad;
-        if (ti >= 0 && ti < p.in_rows) {
-          float xv = x_data[(uint(s) * uint(p.in_rows) + uint(ti)) * uint(p.in_c) + uint(ic)];
-          float wv = w_data[uint(ic) * uint(p.taps) + uint(k)];
-          sum += xv * wv;
+    for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += stride_g) {
+      int t = int(idx % uint(p.out_rows));
+      int s = int(idx / uint(p.out_rows));
+      float sum = (p.has_bias != 0) ? b_data[0] : 0.0;
+      for (int ic = 0; ic < p.in_c; ++ic) {
+        for (int k = 0; k < p.taps; ++k) {
+          int ti = t + k - p.pad;
+          if (ti >= 0 && ti < p.in_rows) {
+            float xv = x_data[(uint(s) * uint(p.in_rows) + uint(ti)) * uint(p.in_c) + uint(ic)];
+            float wv = w_data[uint(ic) * uint(p.taps) + uint(k)];
+            sum += xv * wv;
+          }
         }
       }
+      y_data[uint(t) * uint(p.streams) + uint(s)] = clamp(sum, -1.0, 1.0);
     }
-    y_data[uint(t) * uint(p.streams) + uint(s)] = clamp(sum, -1.0, 1.0);
     return;
   }
 
   uint total = uint(p.streams) * uint(p.out_rows) * uint(p.out_c);
-  if (idx >= total) return;
-  int oc = int(idx % uint(p.out_c));
-  uint rt = idx / uint(p.out_c);
-  int t = int(rt % uint(p.out_rows));
-  int s = int(rt / uint(p.out_rows));
+  for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += stride_g) {
+    int oc = int(idx % uint(p.out_c));
+    uint rt = idx / uint(p.out_c);
+    int t = int(rt % uint(p.out_rows));
+    int s = int(rt / uint(p.out_rows));
 
-  float acc = (p.add_out != 0) ? y_data[idx] : ((p.has_bias != 0) ? b_data[oc] : 0.0);
+    float acc = ((p.add_out != 0) ? y_data[idx] : 0.0) + ((p.has_bias != 0) ? b_data[oc] : 0.0);
 
-  if (p.mode == 0) {
-    uint w_base = uint(oc) * uint(p.in_c) * uint(p.taps);
-    for (int k = 0; k < p.taps; ++k) {
-      int ti = t * p.stride + k * p.dil - p.pad;
-      if (ti >= 0 && ti < p.in_rows) {
-        uint x_row = (uint(s) * uint(p.in_rows) + uint(ti)) * uint(p.in_c);
-        for (int ic = 0; ic < p.in_c; ++ic) {
-          acc += x_data[x_row + uint(ic)] * w_data[w_base + uint(ic) * uint(p.taps) + uint(k)];
-        }
-      }
-    }
-  } else {
-    for (int k = 0; k < p.taps; ++k) {
-      int num = t + p.pad - k;
-      if (num >= 0 && (num % p.stride) == 0) {
-        int ti = num / p.stride;
-        if (ti < p.in_rows) {
+    if (p.mode == 0) {
+      uint w_base = uint(oc) * uint(p.in_c) * uint(p.taps);
+      for (int k = 0; k < p.taps; ++k) {
+        int ti = t * p.stride + k * p.dil - p.pad;
+        if (ti >= 0 && ti < p.in_rows) {
           uint x_row = (uint(s) * uint(p.in_rows) + uint(ti)) * uint(p.in_c);
           for (int ic = 0; ic < p.in_c; ++ic) {
-            uint w_idx = (uint(ic) * uint(p.out_c) + uint(oc)) * uint(p.taps) + uint(k);
-            acc += x_data[x_row + uint(ic)] * w_data[w_idx];
+            acc += x_data[x_row + uint(ic)] * w_data[w_base + uint(ic) * uint(p.taps) + uint(k)];
+          }
+        }
+      }
+    } else {
+      for (int k = 0; k < p.taps; ++k) {
+        int num = t + p.pad - k;
+        if (num >= 0 && (num % p.stride) == 0) {
+          int ti = num / p.stride;
+          if (ti < p.in_rows) {
+            uint x_row = (uint(s) * uint(p.in_rows) + uint(ti)) * uint(p.in_c);
+            for (int ic = 0; ic < p.in_c; ++ic) {
+              uint w_idx = (uint(ic) * uint(p.out_c) + uint(oc)) * uint(p.taps) + uint(k);
+              acc += x_data[x_row + uint(ic)] * w_data[w_idx];
+            }
           }
         }
       }
     }
-  }
 
-  y_data[idx] = acc;
+    y_data[idx] = acc;
+  }
 }

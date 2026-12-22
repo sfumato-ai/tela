@@ -21,6 +21,18 @@ vk::Buffer upload_f32(vk::Context& ctx, const Safetensors& st, std::string_view 
 vk::Buffer upload_f32_vec(vk::Context& ctx, const std::vector<float>& vals);
 vk::Buffer upload_bf16_vec(vk::Context& ctx, const std::vector<float>& vals);
 
+inline int pick_groups(int channels) noexcept {
+  for (int g : {32, 16, 8, 4, 2, 1}) {
+    if (channels % g == 0) return g;
+  }
+  return 1;
+}
+
+inline std::size_t align_up_bytes(std::size_t bytes, std::size_t align) noexcept {
+  if (align <= 1) return bytes;
+  return (bytes + align - 1u) & ~(align - 1u);
+}
+
 struct LinearW4A4 {
   int out_features = 0;
   int in_features = 0;

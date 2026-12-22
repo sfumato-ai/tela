@@ -266,6 +266,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
   std::vector<BF16> emb6_h(std::size_t(6) * d);
   emb6.buffer->download(ctx, emb6_h.data(), emb6_h.size() * sizeof(BF16), emb6.offset);
 
+  const std::size_t mod_slot_floats = vk_nn::align_up_bytes(std::size_t(d) * sizeof(float), al) / sizeof(float);
   auto stage_ada = [&](const Branch& br) {
     std::vector<BF16> a0(d), a1(d), a2(d), m0(d), m1(d), m2(d);
     br.attn_shift.download(ctx, a0.data(), a0.size() * 2);
@@ -274,19 +275,19 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     br.mlp_shift.download(ctx, m0.data(), m0.size() * 2);
     br.mlp_scale.download(ctx, m1.data(), m1.size() * 2);
     br.mlp_gate.download(ctx, m2.data(), m2.size() * 2);
-    std::vector<float> out(std::size_t(6) * d);
+    std::vector<float> out(6u * mod_slot_floats, 0.0f);
     for (int c = 0; c < d; ++c) {
-      out[std::size_t(0 * d + c)] = host_dtype::bf16_to_float(emb6_h[std::size_t(0 * d + c)]) + host_dtype::bf16_to_float(a0[std::size_t(c)]);
-      out[std::size_t(1 * d + c)] = host_dtype::bf16_to_float(emb6_h[std::size_t(1 * d + c)]) + host_dtype::bf16_to_float(a1[std::size_t(c)]);
-      out[std::size_t(2 * d + c)] = host_dtype::bf16_to_float(emb6_h[std::size_t(2 * d + c)]) + host_dtype::bf16_to_float(a2[std::size_t(c)]);
-      out[std::size_t(3 * d + c)] = host_dtype::bf16_to_float(emb6_h[std::size_t(3 * d + c)]) + host_dtype::bf16_to_float(m0[std::size_t(c)]);
-      out[std::size_t(4 * d + c)] = host_dtype::bf16_to_float(emb6_h[std::size_t(4 * d + c)]) + host_dtype::bf16_to_float(m1[std::size_t(c)]);
-      out[std::size_t(5 * d + c)] = host_dtype::bf16_to_float(emb6_h[std::size_t(5 * d + c)]) + host_dtype::bf16_to_float(m2[std::size_t(c)]);
+      out[0u * mod_slot_floats + c] = host_dtype::bf16_to_float(emb6_h[std::size_t(0 * d + c)]) + host_dtype::bf16_to_float(a0[std::size_t(c)]);
+      out[1u * mod_slot_floats + c] = host_dtype::bf16_to_float(emb6_h[std::size_t(1 * d + c)]) + host_dtype::bf16_to_float(a1[std::size_t(c)]);
+      out[2u * mod_slot_floats + c] = host_dtype::bf16_to_float(emb6_h[std::size_t(2 * d + c)]) + host_dtype::bf16_to_float(a2[std::size_t(c)]);
+      out[3u * mod_slot_floats + c] = host_dtype::bf16_to_float(emb6_h[std::size_t(3 * d + c)]) + host_dtype::bf16_to_float(m0[std::size_t(c)]);
+      out[4u * mod_slot_floats + c] = host_dtype::bf16_to_float(emb6_h[std::size_t(4 * d + c)]) + host_dtype::bf16_to_float(m1[std::size_t(c)]);
+      out[5u * mod_slot_floats + c] = host_dtype::bf16_to_float(emb6_h[std::size_t(5 * d + c)]) + host_dtype::bf16_to_float(m2[std::size_t(c)]);
     }
     return vk_nn::upload_f32_vec(ctx, out);
   };
   auto slice_f = [&](const vk::Buffer& buf, int slot) -> vk::BufferBinding {
-    return {&buf, std::size_t(slot) * d * sizeof(float), std::size_t(d) * sizeof(float)};
+    return {&buf, std::size_t(slot) * mod_slot_floats * sizeof(float), std::size_t(d) * sizeof(float)};
   };
 
   const vk::BufferBinding ones_b = vk_ops::whole(ones_bf16_);
@@ -341,17 +342,28 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
 
     {
       vk::Batch ab(ctx);
-      ops.record_rmsnorm_heads_bf16(ab, {q_all.buffer, q_all.offset, std::size_t(vid_rows) * d * 2},
-                                    vk_ops::whole(bv.norm_q), vid_rows * cfg_.heads, cfg_.head_dim, cfg_.norm_eps);
-      ops.record_rmsnorm_heads_bf16(ab, {k_all.buffer, k_all.offset, std::size_t(vid_rows) * d * 2},
-                                    vk_ops::whole(bv.norm_k), vid_rows * cfg_.heads, cfg_.head_dim, cfg_.norm_eps);
-      ops.record_rmsnorm_heads_bf16(
-          ab, {q_all.buffer, q_all.offset + std::size_t(vid_rows) * d * 2, std::size_t(txt_rows) * d * 2},
-          vk_ops::whole(bt.norm_q), txt_rows * cfg_.heads, cfg_.head_dim, cfg_.norm_eps);
-      ops.record_rmsnorm_heads_bf16(
-          ab, {k_all.buffer, k_all.offset + std::size_t(vid_rows) * d * 2, std::size_t(txt_rows) * d * 2},
-          vk_ops::whole(bt.norm_k), txt_rows * cfg_.heads, cfg_.head_dim, cfg_.norm_eps);
-      ab.barrier();
+      const std::size_t vid_b = std::size_t(vid_rows) * d * 2u;
+      const std::size_t txt_b = std::size_t(txt_rows) * d * 2u;
+      ops.record_rmsnorm_heads_bf16(ab, {q_all.buffer, q_all.offset, vid_b}, vk_ops::whole(bv.norm_q),
+                                    vid_rows * cfg_.heads, cfg_.head_dim, cfg_.norm_eps);
+      ops.record_rmsnorm_heads_bf16(ab, {k_all.buffer, k_all.offset, vid_b}, vk_ops::whole(bv.norm_k),
+                                    vid_rows * cfg_.heads, cfg_.head_dim, cfg_.norm_eps);
+      {
+        auto tsc = arena.scope();
+        const vk::BufferBinding tq = arena.alloc(txt_b);
+        const vk::BufferBinding tk = arena.alloc(txt_b);
+        ab.copy_buffer({q_all.buffer, q_all.offset + vid_b, txt_b}, tq, txt_b);
+        ab.copy_buffer({k_all.buffer, k_all.offset + vid_b, txt_b}, tk, txt_b);
+        ab.barrier();
+        ops.record_rmsnorm_heads_bf16(ab, tq, vk_ops::whole(bt.norm_q), txt_rows * cfg_.heads, cfg_.head_dim,
+                                      cfg_.norm_eps);
+        ops.record_rmsnorm_heads_bf16(ab, tk, vk_ops::whole(bt.norm_k), txt_rows * cfg_.heads, cfg_.head_dim,
+                                      cfg_.norm_eps);
+        ab.barrier();
+        ab.copy_buffer(tq, {q_all.buffer, q_all.offset + vid_b, txt_b}, txt_b);
+        ab.copy_buffer(tk, {k_all.buffer, k_all.offset + vid_b, txt_b}, txt_b);
+        ab.barrier();
+      }
       ops.record_rope_3d_bf16(ab, q_all, vk_ops::whole(d_rope),
                               {total_rows, cfg_.heads, cfg_.head_dim, cfg_.head_dim / 2, 0, false});
       ops.record_rope_3d_bf16(ab, k_all, vk_ops::whole(d_rope),
@@ -362,19 +374,23 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       else ops.record_attn_bf16(ab, q_all, k_all, v_all, a_all, ap);
       ab.barrier();
 
-      const vk::BufferBinding va{a_all.buffer, a_all.offset, std::size_t(vid_rows) * d * 2};
+      const vk::BufferBinding va{a_all.buffer, a_all.offset, vid_b};
       bv.out.record(ab, ops, va, vn, vid_rows, &arena);
       ab.barrier();
       ops.record_gated_add_bf16(ab, vid, vn, v_ag, vid_rows, d, false);
 
       if (!is_final) {
-        const vk::BufferBinding ta{a_all.buffer, a_all.offset + std::size_t(vid_rows) * d * 2,
-                                   std::size_t(txt_rows) * d * 2};
+        auto tsc = arena.scope();
+        const vk::BufferBinding ta = arena.alloc(txt_b);
+        ab.copy_buffer({a_all.buffer, a_all.offset + vid_b, txt_b}, ta, txt_b);
+        ab.barrier();
         bt.out.record(ab, ops, ta, tn, txt_rows, &arena);
         ab.barrier();
         ops.record_gated_add_bf16(ab, txt, tn, t_ag, txt_rows, d, false);
+        ab.barrier();
+      } else {
+        ab.barrier();
       }
-      ab.barrier();
 
       auto run_mlp = [&](const Branch& br, const vk::Buffer& m_buf, vk::BufferBinding x, int rows) {
         auto msc = arena.scope();
@@ -400,6 +416,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
         }
         ab.barrier();
         ops.record_gated_add_bf16(ab, x, h_out, mg, rows, d, false);
+        ab.barrier();
       };
 
       run_mlp(bv, mv, vid, vid_rows);

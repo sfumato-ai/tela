@@ -50,7 +50,6 @@ Decoder Decoder::load(vk::Context& ctx, const Safetensors& st) {
   d.cond_proj_.weight = vk_nn::upload_bf16(ctx, st, "condition_encoder.projection.weight");
   d.cond_proj_.bias = vk_nn::maybe_upload_bf16(ctx, st, "condition_encoder.projection.bias");
   d.cond_norm_ = vk_nn::upload_bf16(ctx, st, "condition_encoder.norm.weight");
-  d.cond_type_embed_ = vk_nn::maybe_upload_bf16(ctx, st, "condition_type_embedding");
   d.spatial_head_ = vk_nn::Linear::load_bf16(ctx, st, "spatial_head.0.weight", "spatial_head.0.bias");
   d.residual_proj_ = vk_nn::Linear::load_bf16(ctx, st, "residual_projection.weight", "residual_projection.bias");
 

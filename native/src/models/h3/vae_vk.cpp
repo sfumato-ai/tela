@@ -947,7 +947,7 @@ std::vector<float> VideoEncoder::encode_rgb24(vk::Context& ctx, vk_ops::Kernels&
                          int w) {
     const auto nw = vk_ops::whole(norm.weight);
     const auto nb = vk_ops::whole(norm.bias);
-    ops.record_groupnorm(b, in, &nw, &nb, out, {t, norm.channels, h, w, norm.groups, cfg_.eps, true});
+    ops.record_groupnorm(b, in, &nw, &nb, out, {1, norm.channels, t * h, w, norm.groups, cfg_.eps, true});
   };
   auto run_c3 = [&](vk::Batch& b, vk::BufferBinding in, const EncConv& cv, vk::BufferBinding out, int t, int h, int w,
                     int st_t, int st_hw, int p_front, int p_top, int p_bot, int p_left, int p_right, bool add_out) {

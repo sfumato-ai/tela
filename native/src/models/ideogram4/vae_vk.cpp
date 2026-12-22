@@ -3,19 +3,13 @@
 #include "nn/vk.h"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace tela::ideogram4_vae_vk {
 namespace {
-
-int pick_groups(int c) noexcept {
-  for (int g : {32, 16, 8, 4, 2, 1}) {
-    if ((c % g) == 0) return g;
-  }
-  return 1;
-}
 
 std::string resolve_key(const Safetensors& st, bool diffusers, const std::string& native_key) {
   if (!diffusers || st.has(native_key)) return native_key;
@@ -24,6 +18,16 @@ std::string resolve_key(const Safetensors& st, bool diffusers, const std::string
   if (native_key == "decoder.norm_out.bias") return "decoder.conv_norm_out.bias";
   if (native_key.starts_with("decoder.mid.block_1.")) return "decoder.mid_block.resnets.0." + native_key.substr(20);
   if (native_key.starts_with("decoder.mid.block_2.")) return "decoder.mid_block.resnets.1." + native_key.substr(20);
+  if (native_key.starts_with("decoder.mid.attn_1.norm."))
+    return "decoder.mid_block.attentions.0.group_norm." + native_key.substr(24);
+  if (native_key.starts_with("decoder.mid.attn_1.q."))
+    return "decoder.mid_block.attentions.0.to_q." + native_key.substr(21);
+  if (native_key.starts_with("decoder.mid.attn_1.k."))
+    return "decoder.mid_block.attentions.0.to_k." + native_key.substr(21);
+  if (native_key.starts_with("decoder.mid.attn_1.v."))
+    return "decoder.mid_block.attentions.0.to_v." + native_key.substr(21);
+  if (native_key.starts_with("decoder.mid.attn_1.proj_out."))
+    return "decoder.mid_block.attentions.0.to_out.0." + native_key.substr(28);
   if (native_key.starts_with("decoder.up.")) {
     const std::string rest = native_key.substr(11);
     const std::size_t dot = rest.find('.');
@@ -49,7 +53,7 @@ ConvW load_conv(vk::Context& ctx, const Safetensors& st, bool diff, const std::s
   ConvW c;
   c.out_c = static_cast<int>(tv.shape[0]);
   c.in_c = static_cast<int>(tv.shape[1]);
-  c.k = static_cast<int>(tv.shape[2]);
+  c.k = tv.shape.size() >= 3 ? static_cast<int>(tv.shape[2]) : 1;
   c.w = vk_nn::upload_bf16(ctx, st, wk);
   c.b = vk_nn::maybe_upload_bf16(ctx, st, bk);
   return c;
@@ -96,7 +100,7 @@ vk::Buffer run_norm(vk::Context& ctx, vk_ops::Kernels& ops, const vk::Buffer& in
   vk::Batch b(ctx);
   const auto wb = vk_ops::whole(nw.w), bb = vk_ops::whole(nw.b);
   ops.record_groupnorm(b, vk_ops::whole(in), &wb, &bb, vk_ops::whole(out),
-                       {1, nw.channels, h, w, pick_groups(nw.channels), eps, silu});
+                       {1, nw.channels, h, w, vk_nn::pick_groups(nw.channels), eps, silu});
   b.submit();
   return out;
 }
@@ -122,6 +126,53 @@ vk::Buffer run_res(vk::Context& ctx, vk_ops::Kernels& ops, const vk::Buffer& x, 
   return out;
 }
 
+vk::Buffer run_mid_attn(vk::Context& ctx, vk_ops::Kernels& ops, const vk::Buffer& x, const MidAttnW& a, int h, int w,
+                        float eps) {
+  if (!a.valid()) return vk::Buffer{};
+  const int c = a.norm.channels;
+  const int hw = h * w;
+  vk::Buffer xn = run_norm(ctx, ops, x, a.norm, h, w, eps, false);
+  vk::Buffer qb = run_conv(ctx, ops, xn, a.q, h, w);
+  vk::Buffer kb = run_conv(ctx, ops, xn, a.k, h, w);
+  vk::Buffer vb = run_conv(ctx, ops, xn, a.v, h, w);
+  std::vector<float> qh(std::size_t(c) * hw), kh(qh.size()), vh(qh.size());
+  qb.download(ctx, qh.data(), qh.size() * sizeof(float));
+  kb.download(ctx, kh.data(), kh.size() * sizeof(float));
+  vb.download(ctx, vh.data(), vh.size() * sizeof(float));
+  const double scale = 1.0 / std::sqrt(double(c));
+  std::vector<float> ah(qh.size(), 0.0f);
+  std::vector<double> scores(static_cast<std::size_t>(hw));
+  for (int i = 0; i < hw; ++i) {
+    double mx = -1e30;
+    for (int j = 0; j < hw; ++j) {
+      double dot = 0.0;
+      for (int ch = 0; ch < c; ++ch) dot += double(qh[std::size_t(ch) * hw + i]) * double(kh[std::size_t(ch) * hw + j]);
+      scores[std::size_t(j)] = dot * scale;
+      mx = std::max(mx, scores[std::size_t(j)]);
+    }
+    double denom = 0.0;
+    for (double& s : scores) {
+      s = std::exp(s - mx);
+      denom += s;
+    }
+    const double inv = 1.0 / std::max(denom, 1e-12);
+    for (int ch = 0; ch < c; ++ch) {
+      double sum = 0.0;
+      const float* vrow = vh.data() + std::size_t(ch) * hw;
+      for (int j = 0; j < hw; ++j) sum += (scores[std::size_t(j)] * inv) * double(vrow[j]);
+      ah[std::size_t(ch) * hw + i] = float(sum);
+    }
+  }
+  vk::Buffer ab = vk_nn::upload_f32_vec(ctx, ah);
+  vk::Buffer proj = run_conv(ctx, ops, ab, a.proj_out, h, w);
+  vk::Buffer out(ctx, proj.size_bytes(), vk::MemoryUsage::device_local);
+  vk::Batch b(ctx);
+  const auto xb = vk_ops::whole(x), pb = vk_ops::whole(proj);
+  ops.record_sampler_step(b, vk_ops::whole(out), &xb, &pb, proj.size_bytes() / sizeof(float), 0.0f, 1.0f, 1.0f);
+  b.submit();
+  return out;
+}
+
 }
 
 bool Config::matches(const Safetensors& st) noexcept {
@@ -136,7 +187,7 @@ Config Config::probe(const Safetensors& st) {
   c.z_channels = static_cast<int>(cin.shape[1]);
   const std::string out_k = c.diffusers_keys ? "decoder.up_blocks.3.resnets.0.conv2.weight" : "decoder.up.0.block.0.conv2.weight";
   c.ch = static_cast<int>(st.at(out_k).shape[0]);
-  c.groups = pick_groups(c.ch);
+  c.groups = vk_nn::pick_groups(c.ch);
   return c;
 }
 
@@ -153,6 +204,14 @@ Decoder Decoder::load(vk::Context& ctx, const Safetensors& st) {
   if (st.has(pq)) d.post_quant_conv_ = load_conv(ctx, st, diff, "decoder.post_quant_conv");
   d.conv_in_ = load_conv(ctx, st, diff, "decoder.conv_in");
   d.mid1_ = load_res(ctx, st, diff, "decoder.mid.block_1");
+  const std::string aq = resolve_key(st, diff, "decoder.mid.attn_1.q.weight");
+  if (st.has(aq)) {
+    d.mid_attn_.norm = load_norm(ctx, st, diff, "decoder.mid.attn_1.norm");
+    d.mid_attn_.q = load_conv(ctx, st, diff, "decoder.mid.attn_1.q");
+    d.mid_attn_.k = load_conv(ctx, st, diff, "decoder.mid.attn_1.k");
+    d.mid_attn_.v = load_conv(ctx, st, diff, "decoder.mid.attn_1.v");
+    d.mid_attn_.proj_out = load_conv(ctx, st, diff, "decoder.mid.attn_1.proj_out");
+  }
   d.mid2_ = load_res(ctx, st, diff, "decoder.mid.block_2");
   for (int lvl = 3; lvl >= 0; --lvl) {
     const std::string p = "decoder.up." + std::to_string(lvl);
@@ -178,6 +237,7 @@ std::vector<std::uint8_t> Decoder::decode_rgb24(vk::Context& ctx, vk_ops::Kernel
   if (post_quant_conv_.w.valid()) cur = run_conv(ctx, ops, cur, post_quant_conv_, h, w);
   cur = run_conv(ctx, ops, cur, conv_in_, h, w);
   cur = run_res(ctx, ops, cur, mid1_, h, w, cfg_.eps);
+  if (mid_attn_.valid()) cur = run_mid_attn(ctx, ops, cur, mid_attn_, h, w, cfg_.eps);
   cur = run_res(ctx, ops, cur, mid2_, h, w, cfg_.eps);
   for (int lvl = 3; lvl >= 0; --lvl) {
     const auto& stg = up_[static_cast<std::size_t>(lvl)];

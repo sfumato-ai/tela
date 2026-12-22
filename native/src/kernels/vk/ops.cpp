@@ -56,6 +56,17 @@ constexpr std::uint32_t div_up_u32(std::uint32_t n, std::uint32_t d) noexcept {
   return n == 0 ? 0u : (n - 1u) / d + 1u;
 }
 
+constexpr std::uint32_t clamped_grid_1d(std::size_t n, std::uint32_t local) noexcept {
+  if (n == 0) return 0u;
+  const std::size_t groups = (n - 1u) / local + 1u;
+  return static_cast<std::uint32_t>(std::min<std::size_t>(groups, 65535u));
+}
+
+struct AddPush {
+  std::uint32_t count;
+  std::uint32_t src_word_mod;
+};
+
 std::size_t binding_bytes(const vk::BufferBinding& b) noexcept {
   if (!b.buffer || !b.buffer->valid()) return 0;
   if (b.range == VK_WHOLE_SIZE) return b.offset <= b.buffer->size_bytes() ? (b.buffer->size_bytes() - b.offset) : 0;
@@ -330,7 +341,7 @@ Kernels::Kernels(vk::Context& ctx)
       swiglu_bf16_(ctx, vk_shaders::k_swiglu_bf16_spv, 2, sizeof(SwiGLUPush), "main", k_max_batch_sets),
       silu_bf16_(ctx, vk_shaders::k_silu_bf16_spv, 2, sizeof(SiluPush), "main", k_max_batch_sets),
       gelu_tanh_bf16_(ctx, vk_shaders::k_gelu_tanh_bf16_spv, 1, sizeof(CountPush), "main", k_max_batch_sets),
-      add_bf16_(ctx, vk_shaders::k_add_bf16_spv, 2, sizeof(CountPush), "main", k_max_batch_sets),
+      add_bf16_(ctx, vk_shaders::k_add_bf16_spv, 2, sizeof(AddPush), "main", k_max_batch_sets),
       gated_add_bf16_(ctx, vk_shaders::k_gated_add_bf16_spv, 3, sizeof(GatedAddPush), "main", k_max_batch_sets),
       rope_bf16_(ctx, vk_shaders::k_rope_bf16_spv, 2, sizeof(RopePush), "main", k_max_batch_sets),
       rope_3d_bf16_(ctx, vk_shaders::k_rope_3d_bf16_spv, 2, sizeof(Rope3dPush), "main", k_max_batch_sets),
@@ -762,14 +773,29 @@ void Kernels::record_gelu_tanh_bf16(vk::Batch& batch, vk::BufferBinding x, std::
 
 void Kernels::record_add_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding src, std::size_t count) {
   if (count == 0) return;
-  const std::size_t need = ((count + 1u) / 2u) * sizeof(std::uint32_t);
+  const std::size_t words = (count + 1u) / 2u;
+  const std::size_t need = words * sizeof(std::uint32_t);
   require_bytes(dst, need, "add_bf16", "dst");
   require_bytes(src, need, "add_bf16", "src");
-  const CountPush pc{static_cast<std::uint32_t>(count)};
+  const AddPush pc{static_cast<std::uint32_t>(count), 0u};
   const std::array<vk::BufferBinding, 2> bindings = {{dst, src}};
   batch.track(&add_bf16_);
-  add_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>((count + 1u) / 2u), 256u), 1u,
-                            1u, &pc, sizeof(pc));
+  add_bf16_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(words, 256u), 1u, 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_add_row_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding row_src, int rows,
+                                  int cols) {
+  if (rows < 0 || cols < 0) throw std::invalid_argument("vk_ops::add_row_bf16: negative dimension");
+  if (rows == 0 || cols == 0) return;
+  if ((cols % 2) != 0) throw std::invalid_argument("vk_ops::add_row_bf16: cols must be even");
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  const std::size_t words = total / 2u;
+  require_bytes(dst, total * sizeof(std::uint16_t), "add_row_bf16", "dst");
+  require_bytes(row_src, std::size_t(cols) * sizeof(std::uint16_t), "add_row_bf16", "row_src");
+  const AddPush pc{static_cast<std::uint32_t>(total), static_cast<std::uint32_t>(cols / 2)};
+  const std::array<vk::BufferBinding, 2> bindings = {{dst, row_src}};
+  batch.track(&add_bf16_);
+  add_bf16_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(words, 256u), 1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_gated_add_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding src,
@@ -1169,83 +1195,113 @@ void Kernels::record_convrot256_bf16(vk::Batch& batch, vk::BufferBinding x_bf16,
 
 void Kernels::record_conv1d_f32(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding weight,
                                 const vk::BufferBinding* bias, vk::BufferBinding out, const Conv1dParams& p) {
+  if (p.streams < 0 || p.in_rows < 0 || p.in_c < 0 || p.out_rows < 0 || p.out_c < 0 || p.taps <= 0 || p.stride <= 0 ||
+      p.dil <= 0) {
+    throw std::invalid_argument("vk_ops::conv1d_f32: invalid dims");
+  }
   const std::size_t total =
-      (p.mode == 2) ? (std::size_t(p.streams) * p.out_rows)
-                    : (std::size_t(p.streams) * p.out_rows * p.out_c);
+      (p.mode == 2) ? (std::size_t(p.streams) * std::size_t(p.out_rows))
+                    : (std::size_t(p.streams) * std::size_t(p.out_rows) * std::size_t(p.out_c));
   if (total == 0) return;
+  require_bytes(in, std::size_t(p.streams) * std::size_t(p.in_rows) * std::size_t(p.in_c) * sizeof(float),
+                "conv1d_f32", "in");
+  const std::size_t w_elems =
+      (p.mode == 2) ? (std::size_t(p.in_c) * std::size_t(p.taps))
+                    : (std::size_t(p.out_c) * std::size_t(p.in_c) * std::size_t(p.taps));
+  require_bytes(weight, w_elems * sizeof(float), "conv1d_f32", "weight");
+  if (bias) require_bytes(*bias, std::size_t(p.mode == 2 ? 1 : p.out_c) * sizeof(float), "conv1d_f32", "bias");
+  require_bytes(out, total * sizeof(float), "conv1d_f32", "out");
   const Conv1dPush pc{p.streams, p.in_rows, p.in_c, p.out_rows, p.out_c, p.taps,
                       p.stride, p.dil, p.pad, p.mode, p.add_out ? 1 : 0, bias ? 1 : 0};
   const std::array<vk::BufferBinding, 4> bindings = {{in, weight, bias ? *bias : dummy_binding(), out}};
   batch.track(&conv1d_f32_);
-  conv1d_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 64u), 1u, 1u, &pc,
-                              sizeof(pc));
+  conv1d_f32_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(total, 64u), 1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_alias_free_snake_f32(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding up_filter,
                                           vk::BufferBinding down_filter, vk::BufferBinding alpha,
                                           vk::BufferBinding inv_beta, vk::BufferBinding out, int streams, int rows,
                                           int cols) {
-  const std::size_t total = std::size_t(streams) * rows * cols;
+  if (streams < 0 || rows < 0 || cols < 0) throw std::invalid_argument("vk_ops::alias_free_snake_f32: negative dim");
+  const std::size_t total = std::size_t(streams) * std::size_t(rows) * std::size_t(cols);
   if (total == 0) return;
+  require_bytes(in, total * sizeof(float), "alias_free_snake_f32", "in");
+  require_bytes(up_filter, 12u * sizeof(float), "alias_free_snake_f32", "up_filter");
+  require_bytes(down_filter, 12u * sizeof(float), "alias_free_snake_f32", "down_filter");
+  require_bytes(alpha, std::size_t(cols) * sizeof(float), "alias_free_snake_f32", "alpha");
+  require_bytes(inv_beta, std::size_t(cols) * sizeof(float), "alias_free_snake_f32", "inv_beta");
+  require_bytes(out, total * sizeof(float), "alias_free_snake_f32", "out");
   const SnakePush pc{streams, rows, cols};
   const std::array<vk::BufferBinding, 6> bindings = {{in, up_filter, down_filter, alpha, inv_beta, out}};
   batch.track(&alias_free_snake_f32_);
-  alias_free_snake_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 64u),
-                                        1u, 1u, &pc, sizeof(pc));
+  alias_free_snake_f32_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(total, 64u), 1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_audio_unnorm_f32(vk::Batch& batch, vk::BufferBinding src_cst, vk::BufferBinding mean,
                                       vk::BufferBinding stddev, vk::BufferBinding dst_stc, int streams, int steps,
                                       int channels) {
-  const std::size_t total = std::size_t(streams) * steps * channels;
+  if (streams < 0 || steps < 0 || channels < 0) throw std::invalid_argument("vk_ops::audio_unnorm_f32: negative dim");
+  const std::size_t total = std::size_t(streams) * std::size_t(steps) * std::size_t(channels);
   if (total == 0) return;
+  require_bytes(src_cst, total * sizeof(float), "audio_unnorm_f32", "src");
+  require_bytes(mean, std::size_t(channels) * sizeof(float), "audio_unnorm_f32", "mean");
+  require_bytes(stddev, std::size_t(channels) * sizeof(float), "audio_unnorm_f32", "stddev");
+  require_bytes(dst_stc, total * sizeof(float), "audio_unnorm_f32", "dst");
   const AudioEltPush pc{static_cast<std::int32_t>(total), streams, steps, channels, 1.0f, 0};
   const std::array<vk::BufferBinding, 4> bindings = {{src_cst, mean, stddev, dst_stc}};
   batch.track(&audio_elt_f32_);
-  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 64u), 1u, 1u,
-                                 &pc, sizeof(pc));
+  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(total, 64u), 1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_audio_add_f32(vk::Batch& batch, vk::BufferBinding src, vk::BufferBinding dst, std::size_t count) {
   if (count == 0) return;
+  require_bytes(src, count * sizeof(float), "audio_add_f32", "src");
+  require_bytes(dst, count * sizeof(float), "audio_add_f32", "dst");
   const AudioEltPush pc{static_cast<std::int32_t>(count), 1, 1, 1, 1.0f, 1};
   const std::array<vk::BufferBinding, 4> bindings = {{src, dummy_binding(), dummy_binding(), dst}};
   batch.track(&audio_elt_f32_);
-  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(count), 64u), 1u, 1u,
-                                 &pc, sizeof(pc));
+  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(count, 64u), 1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_audio_scale_f32(vk::Batch& batch, vk::BufferBinding src, vk::BufferBinding dst, std::size_t count,
                                      float scale) {
   if (count == 0) return;
+  require_bytes(src, count * sizeof(float), "audio_scale_f32", "src");
+  require_bytes(dst, count * sizeof(float), "audio_scale_f32", "dst");
   const AudioEltPush pc{static_cast<std::int32_t>(count), 1, 1, 1, scale, 2};
   const std::array<vk::BufferBinding, 4> bindings = {{src, dummy_binding(), dummy_binding(), dst}};
   batch.track(&audio_elt_f32_);
-  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(count), 64u), 1u, 1u,
-                                 &pc, sizeof(pc));
+  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(count, 64u), 1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_audio_snake1d_f32(vk::Batch& batch, vk::BufferBinding src, vk::BufferBinding alpha,
                                        vk::BufferBinding dst, int streams, int rows, int channels) {
-  const std::size_t total = std::size_t(streams) * rows * channels;
+  if (streams < 0 || rows < 0 || channels < 0) throw std::invalid_argument("vk_ops::audio_snake1d_f32: negative dim");
+  const std::size_t total = std::size_t(streams) * std::size_t(rows) * std::size_t(channels);
   if (total == 0) return;
+  require_bytes(src, total * sizeof(float), "audio_snake1d_f32", "src");
+  require_bytes(alpha, std::size_t(channels) * sizeof(float), "audio_snake1d_f32", "alpha");
+  require_bytes(dst, total * sizeof(float), "audio_snake1d_f32", "dst");
   const AudioEltPush pc{static_cast<std::int32_t>(total), streams, rows, channels, 1.0f, 3};
   const std::array<vk::BufferBinding, 4> bindings = {{src, alpha, dummy_binding(), dst}};
   batch.track(&audio_elt_f32_);
-  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 64u), 1u, 1u,
-                                 &pc, sizeof(pc));
+  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(total, 64u), 1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_audio_norm_f32(vk::Batch& batch, vk::BufferBinding src_stc, vk::BufferBinding mean,
                                     vk::BufferBinding stddev, vk::BufferBinding dst_cst, int streams, int steps,
                                     int channels) {
-  const std::size_t total = std::size_t(streams) * steps * channels;
+  if (streams < 0 || steps < 0 || channels < 0) throw std::invalid_argument("vk_ops::audio_norm_f32: negative dim");
+  const std::size_t total = std::size_t(streams) * std::size_t(steps) * std::size_t(channels);
   if (total == 0) return;
+  require_bytes(src_stc, total * sizeof(float), "audio_norm_f32", "src");
+  require_bytes(mean, std::size_t(channels) * sizeof(float), "audio_norm_f32", "mean");
+  require_bytes(stddev, std::size_t(channels) * sizeof(float), "audio_norm_f32", "stddev");
+  require_bytes(dst_cst, total * sizeof(float), "audio_norm_f32", "dst");
   const AudioEltPush pc{static_cast<std::int32_t>(total), streams, steps, channels, 1.0f, 4};
   const std::array<vk::BufferBinding, 4> bindings = {{src_stc, mean, stddev, dst_cst}};
   batch.track(&audio_elt_f32_);
-  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 64u), 1u, 1u,
-                                 &pc, sizeof(pc));
+  audio_elt_f32_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(total, 64u), 1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::gemm_bf16(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer& b, const vk::Buffer* bias,

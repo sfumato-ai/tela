@@ -203,6 +203,8 @@ class Kernels {
 
   void record_add_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding src, std::size_t count);
 
+  void record_add_row_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding row_src, int rows, int cols);
+
   void record_gated_add_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding src, vk::BufferBinding gate_f32,
                              int rows, int cols, bool use_tanh = false);
 

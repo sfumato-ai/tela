@@ -107,6 +107,7 @@ class Context {
   void transfer_to_compute_barrier();
   void compute_to_transfer_barrier();
   void compute_to_host_barrier();
+  void abort_commands() noexcept;
   void submit_and_wait();
 
   template <class Fn>
@@ -122,7 +123,6 @@ class Context {
   }
 
  private:
-  void abort_commands() noexcept;
   VkInstance instance_ = VK_NULL_HANDLE;
   VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
   VkPhysicalDevice physical_ = VK_NULL_HANDLE;
@@ -211,13 +211,16 @@ class ComputePipeline {
   explicit operator bool() const noexcept { return valid(); }
 
  private:
+  void allocate_descriptor_slab(std::uint32_t count);
+
   VkDevice device_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
   VkShaderModule shader_ = VK_NULL_HANDLE;
   VkPipeline pipeline_ = VK_NULL_HANDLE;
-  VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
+  std::vector<VkDescriptorPool> desc_pools_;
   std::vector<VkDescriptorSet> sets_;
+  std::uint32_t slab_sets_ = 64;
   std::uint32_t next_set_ = 0;
   std::uint32_t binding_count_ = 0;
   std::uint32_t push_bytes_ = 0;

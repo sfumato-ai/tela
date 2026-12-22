@@ -54,26 +54,6 @@ constexpr int sampler_history_count(Sampler sampler) noexcept {
   return 0;
 }
 
-constexpr int sampler_stage_count(Sampler sampler) noexcept {
-  return sampler == Sampler::res_2s ? 2 : 1;
-}
-
-constexpr bool sampler_needs_noise(Sampler sampler) noexcept {
-  switch (sampler) {
-    case Sampler::lcm:
-    case Sampler::er_sde:
-    case Sampler::euler_ancestral:
-    case Sampler::dpmpp_2m_sde:
-    case Sampler::dpmpp_3m_sde: return true;
-    case Sampler::euler:
-    case Sampler::piflow:
-    case Sampler::res_multistep:
-    case Sampler::res_2s:
-    case Sampler::dpmpp_2m: return false;
-  }
-  return false;
-}
-
 struct EvalPoint {
   int step = 0;
   int stage = 0;

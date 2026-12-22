@@ -198,7 +198,9 @@ DeviceInfo query_device_info(VkPhysicalDevice phys, int index, std::uint32_t com
   feat13.pNext = &feat12;
   VkPhysicalDevice16BitStorageFeatures feat16{};
   feat16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
-  feat16.pNext = (p.apiVersion >= VK_API_VERSION_1_2) ? static_cast<void*>(&feat13) : nullptr;
+  feat16.pNext = (p.apiVersion >= VK_API_VERSION_1_3) ? static_cast<void*>(&feat13)
+               : (p.apiVersion >= VK_API_VERSION_1_2) ? static_cast<void*>(&feat12)
+                                                      : nullptr;
   VkPhysicalDeviceFeatures2 feat2{};
   feat2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
   feat2.pNext = &feat16;
@@ -755,8 +757,14 @@ void Buffer::fill_zero(Context& ctx, std::size_t bytes, std::size_t offset) {
     std::memset(static_cast<std::byte*>(mapped_) + offset, 0, len);
     return;
   }
+  if ((offset & 3u) != 0 || ((len & 3u) != 0 && offset + len != size_bytes_)) {
+    const std::vector<std::uint8_t> zeros(len, 0u);
+    upload(ctx, zeros.data(), len, offset);
+    return;
+  }
+  const VkDeviceSize vk_len = (offset + len == size_bytes_ && (len & 3u) != 0) ? VK_WHOLE_SIZE : static_cast<VkDeviceSize>(len);
   ctx.run_commands([&](VkCommandBuffer cmd) {
-    vkCmdFillBuffer(cmd, buffer_, static_cast<VkDeviceSize>(offset), static_cast<VkDeviceSize>(len), 0u);
+    vkCmdFillBuffer(cmd, buffer_, static_cast<VkDeviceSize>(offset), vk_len, 0u);
     cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
   });
@@ -817,31 +825,37 @@ ComputePipeline::ComputePipeline(Context& ctx, std::span<const std::uint32_t> sp
     cpci.layout = layout_;
     TELA_VK_CHECK(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline_));
 
-    if (storage_buffer_count > 0) {
-      VkDescriptorPoolSize ps{};
-      ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      ps.descriptorCount = storage_buffer_count * max_sets;
-
-      VkDescriptorPoolCreateInfo dpci{};
-      dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-      dpci.maxSets = max_sets;
-      dpci.poolSizeCount = 1;
-      dpci.pPoolSizes = &ps;
-      TELA_VK_CHECK(vkCreateDescriptorPool(device_, &dpci, nullptr, &desc_pool_));
-
-      std::vector<VkDescriptorSetLayout> layouts(max_sets, set_layout_);
-      VkDescriptorSetAllocateInfo dsai{};
-      dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-      dsai.descriptorPool = desc_pool_;
-      dsai.descriptorSetCount = max_sets;
-      dsai.pSetLayouts = layouts.data();
-      sets_.resize(max_sets);
-      TELA_VK_CHECK(vkAllocateDescriptorSets(device_, &dsai, sets_.data()));
-    }
+    slab_sets_ = max_sets;
+    if (storage_buffer_count > 0) allocate_descriptor_slab(max_sets);
   } catch (...) {
     reset();
     throw;
   }
+}
+
+void ComputePipeline::allocate_descriptor_slab(std::uint32_t count) {
+  VkDescriptorPoolSize ps{};
+  ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  ps.descriptorCount = binding_count_ * count;
+
+  VkDescriptorPoolCreateInfo dpci{};
+  dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+  dpci.maxSets = count;
+  dpci.poolSizeCount = 1;
+  dpci.pPoolSizes = &ps;
+  VkDescriptorPool pool = VK_NULL_HANDLE;
+  TELA_VK_CHECK(vkCreateDescriptorPool(device_, &dpci, nullptr, &pool));
+  desc_pools_.push_back(pool);
+
+  std::vector<VkDescriptorSetLayout> layouts(count, set_layout_);
+  VkDescriptorSetAllocateInfo dsai{};
+  dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  dsai.descriptorPool = pool;
+  dsai.descriptorSetCount = count;
+  dsai.pSetLayouts = layouts.data();
+  const std::size_t old_n = sets_.size();
+  sets_.resize(old_n + count);
+  TELA_VK_CHECK(vkAllocateDescriptorSets(device_, &dsai, sets_.data() + old_n));
 }
 
 ComputePipeline::~ComputePipeline() noexcept { reset(); }
@@ -852,8 +866,9 @@ ComputePipeline::ComputePipeline(ComputePipeline&& other) noexcept
       layout_(std::exchange(other.layout_, VK_NULL_HANDLE)),
       shader_(std::exchange(other.shader_, VK_NULL_HANDLE)),
       pipeline_(std::exchange(other.pipeline_, VK_NULL_HANDLE)),
-      desc_pool_(std::exchange(other.desc_pool_, VK_NULL_HANDLE)),
+      desc_pools_(std::move(other.desc_pools_)),
       sets_(std::move(other.sets_)),
+      slab_sets_(std::exchange(other.slab_sets_, 64)),
       next_set_(std::exchange(other.next_set_, 0)),
       binding_count_(std::exchange(other.binding_count_, 0)),
       push_bytes_(std::exchange(other.push_bytes_, 0)) {}
@@ -866,8 +881,9 @@ ComputePipeline& ComputePipeline::operator=(ComputePipeline&& other) noexcept {
     layout_ = std::exchange(other.layout_, VK_NULL_HANDLE);
     shader_ = std::exchange(other.shader_, VK_NULL_HANDLE);
     pipeline_ = std::exchange(other.pipeline_, VK_NULL_HANDLE);
-    desc_pool_ = std::exchange(other.desc_pool_, VK_NULL_HANDLE);
+    desc_pools_ = std::move(other.desc_pools_);
     sets_ = std::move(other.sets_);
+    slab_sets_ = std::exchange(other.slab_sets_, 64);
     next_set_ = std::exchange(other.next_set_, 0);
     binding_count_ = std::exchange(other.binding_count_, 0);
     push_bytes_ = std::exchange(other.push_bytes_, 0);
@@ -877,7 +893,9 @@ ComputePipeline& ComputePipeline::operator=(ComputePipeline&& other) noexcept {
 
 void ComputePipeline::reset() noexcept {
   if (device_ != VK_NULL_HANDLE) {
-    if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
+    for (VkDescriptorPool p : desc_pools_) {
+      if (p != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, p, nullptr);
+    }
     if (pipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(device_, pipeline_, nullptr);
     if (shader_ != VK_NULL_HANDLE) vkDestroyShaderModule(device_, shader_, nullptr);
     if (layout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, layout_, nullptr);
@@ -888,8 +906,9 @@ void ComputePipeline::reset() noexcept {
   layout_ = VK_NULL_HANDLE;
   shader_ = VK_NULL_HANDLE;
   pipeline_ = VK_NULL_HANDLE;
-  desc_pool_ = VK_NULL_HANDLE;
+  desc_pools_.clear();
   sets_.clear();
+  slab_sets_ = 64;
   next_set_ = 0;
   binding_count_ = 0;
   push_bytes_ = 0;
@@ -904,7 +923,7 @@ VkDescriptorSet ComputePipeline::write_descriptors(std::span<const BufferBinding
   }
   if (binding_count_ == 0) return VK_NULL_HANDLE;
   if (next_set_ >= sets_.size()) {
-    throw std::runtime_error("vulkan: descriptor ring exhausted; call reset_descriptors() after sync");
+    allocate_descriptor_slab(std::max<std::uint32_t>(slab_sets_, 64u));
   }
   const VkDescriptorSet set = sets_[next_set_++];
   std::vector<VkDescriptorBufferInfo> buf_infos(binding_count_);
@@ -1067,11 +1086,9 @@ Batch::Batch(Context& ctx, Timer* timer) : ctx_(ctx), timer_(timer) {
 
 Batch::~Batch() noexcept {
   if (active_) {
-    try {
-      submit();
-    } catch (...) {
-      finish_tracks();
-    }
+    active_ = false;
+    ctx_.abort_commands();
+    finish_tracks();
   }
 }
 

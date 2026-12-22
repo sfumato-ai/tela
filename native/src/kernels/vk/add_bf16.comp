@@ -7,6 +7,7 @@ layout(set = 0, binding = 1, std430) readonly buffer BufSrc { uint src_words[]; 
 
 layout(push_constant) uniform Push {
   uint count;
+  uint src_word_mod;
 } pc;
 
 float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
@@ -23,18 +24,19 @@ uint f32_to_bf16_bits(float x) {
 
 void main() {
   uint word_count = (pc.count + 1u) >> 1u;
-  uint idx = gl_GlobalInvocationID.x;
-  if (idx >= word_count) return;
-
-  uint dw = dst_words[idx];
-  uint sw = src_words[idx];
-  float y0 = lo_bf16(dw) + lo_bf16(sw);
-  uint out_w = f32_to_bf16_bits(y0);
-  if (idx * 2u + 1u < pc.count) {
-    float y1 = hi_bf16(dw) + hi_bf16(sw);
-    out_w |= f32_to_bf16_bits(y1) << 16u;
-  } else {
-    out_w |= dw & 0xFFFF0000u;
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  for (uint idx = gl_GlobalInvocationID.x; idx < word_count; idx += stride) {
+    uint dw = dst_words[idx];
+    uint sidx = (pc.src_word_mod > 0u) ? (idx % pc.src_word_mod) : idx;
+    uint sw = src_words[sidx];
+    float y0 = lo_bf16(dw) + lo_bf16(sw);
+    uint out_w = f32_to_bf16_bits(y0);
+    if (idx * 2u + 1u < pc.count) {
+      float y1 = hi_bf16(dw) + hi_bf16(sw);
+      out_w |= f32_to_bf16_bits(y1) << 16u;
+    } else {
+      out_w |= dw & 0xFFFF0000u;
+    }
+    dst_words[idx] = out_w;
   }
-  dst_words[idx] = out_w;
 }

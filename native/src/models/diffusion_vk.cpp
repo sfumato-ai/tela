@@ -16,18 +16,6 @@ namespace {
 
 constexpr int k_time_dim = 128;
 
-vk::Buffer upload_bf16(vk::Context& ctx, const Safetensors& st, const std::string& key) {
-  const auto vals = read_as<BF16>(st, key);
-  vk::Buffer buf(ctx, vals.size() * sizeof(BF16), vk::MemoryUsage::device_local);
-  buf.upload(ctx, vals.data(), vals.size() * sizeof(BF16));
-  return buf;
-}
-
-vk::Buffer maybe_upload_bf16(vk::Context& ctx, const Safetensors& st, const std::string& key) {
-  if (!st.has(key)) return {};
-  return upload_bf16(ctx, st, key);
-}
-
 std::vector<float> make_sinusoidal_time(float sigma) {
   std::vector<float> emb(k_time_dim, 0.0f);
   const int half = k_time_dim / 2;
@@ -59,13 +47,6 @@ std::vector<float> make_sigmas(int steps, float shift) {
   return sigmas;
 }
 
-int pick_groups(int channels) noexcept {
-  for (int g : {32, 16, 8, 4, 2, 1}) {
-    if ((channels % g) == 0) return g;
-  }
-  return 1;
-}
-
 }
 
 bool Config::matches(const Safetensors& st) noexcept {
@@ -85,7 +66,7 @@ Config Config::probe(const Safetensors& st) {
   c.hidden = static_cast<int>(pin.shape[0]);
   c.latent_channels = static_cast<int>(cin.shape[1]);
   c.vae_mid = static_cast<int>(cin.shape[0]);
-  c.vae_groups = pick_groups(c.vae_mid);
+  c.vae_groups = vk_nn::pick_groups(c.vae_mid);
 
   const int patch_dim = static_cast<int>(pout.shape[0]);
   if (c.latent_channels <= 0 || (patch_dim % c.latent_channels) != 0) {
@@ -143,7 +124,7 @@ Pipeline Pipeline::load(vk::Context& ctx, const std::filesystem::path& path, vk_
 
   p.proj_in_ = vk_nn::Linear::load_bf16(ctx, st, "dit.proj_in.weight", "dit.proj_in.bias", lora);
   p.time_proj_ = vk_nn::Linear::load_bf16(ctx, st, "dit.time_proj.weight", "dit.time_proj.bias", lora);
-  p.final_norm_ = upload_bf16(ctx, st, "dit.final_norm.weight");
+  p.final_norm_ = vk_nn::upload_bf16(ctx, st, "dit.final_norm.weight");
   p.proj_out_ = vk_nn::Linear::load_bf16(ctx, st, "dit.proj_out.weight", "dit.proj_out.bias", lora);
 
   vk_nn::BlockConfig bcfg;
@@ -164,16 +145,16 @@ Pipeline Pipeline::load(vk::Context& ctx, const std::filesystem::path& path, vk_
     p.blocks_.push_back(vk_nn::TransformerBlock::load(ctx, st, "dit.blocks." + std::to_string(i) + ".", bcfg, lora));
   }
 
-  p.vae_conv_in_w_ = upload_bf16(ctx, st, "vae.conv_in.weight");
-  p.vae_conv_in_b_ = maybe_upload_bf16(ctx, st, "vae.conv_in.bias");
-  p.vae_norm1_w_ = upload_bf16(ctx, st, "vae.norm1.weight");
-  p.vae_norm1_b_ = upload_bf16(ctx, st, "vae.norm1.bias");
-  p.vae_conv_mid_w_ = upload_bf16(ctx, st, "vae.conv_mid.weight");
-  p.vae_conv_mid_b_ = maybe_upload_bf16(ctx, st, "vae.conv_mid.bias");
-  p.vae_norm2_w_ = upload_bf16(ctx, st, "vae.norm2.weight");
-  p.vae_norm2_b_ = upload_bf16(ctx, st, "vae.norm2.bias");
-  p.vae_conv_out_w_ = upload_bf16(ctx, st, "vae.conv_out.weight");
-  p.vae_conv_out_b_ = maybe_upload_bf16(ctx, st, "vae.conv_out.bias");
+  p.vae_conv_in_w_ = vk_nn::upload_bf16(ctx, st, "vae.conv_in.weight");
+  p.vae_conv_in_b_ = vk_nn::maybe_upload_bf16(ctx, st, "vae.conv_in.bias");
+  p.vae_norm1_w_ = vk_nn::upload_bf16(ctx, st, "vae.norm1.weight");
+  p.vae_norm1_b_ = vk_nn::upload_bf16(ctx, st, "vae.norm1.bias");
+  p.vae_conv_mid_w_ = vk_nn::upload_bf16(ctx, st, "vae.conv_mid.weight");
+  p.vae_conv_mid_b_ = vk_nn::maybe_upload_bf16(ctx, st, "vae.conv_mid.bias");
+  p.vae_norm2_w_ = vk_nn::upload_bf16(ctx, st, "vae.norm2.weight");
+  p.vae_norm2_b_ = vk_nn::upload_bf16(ctx, st, "vae.norm2.bias");
+  p.vae_conv_out_w_ = vk_nn::upload_bf16(ctx, st, "vae.conv_out.weight");
+  p.vae_conv_out_b_ = vk_nn::maybe_upload_bf16(ctx, st, "vae.conv_out.bias");
   return p;
 }
 
@@ -215,13 +196,12 @@ void Pipeline::run_dit_pass(vk::Context& ctx, vk_ops::Kernels& ops, vk::Arena& a
   time_proj_.record(batch, ops, vk_ops::whole(d_temb), t_hidden, 1, &arena);
   batch.barrier();
 
-  for (int t = 0; t < tokens; ++t) {
-    const vk::BufferBinding row{hidden.buffer, hidden.offset + std::size_t(t) * std::size_t(cfg_.hidden) * sizeof(BF16),
-                                std::size_t(cfg_.hidden) * sizeof(BF16)};
-    ops.record_add_bf16(batch, row, t_hidden, std::size_t(cfg_.hidden));
-    if (has_cond) ops.record_add_bf16(batch, row, vk_ops::whole(d_cond), std::size_t(cfg_.hidden));
-  }
+  ops.record_add_row_bf16(batch, hidden, t_hidden, tokens, cfg_.hidden);
   batch.barrier();
+  if (has_cond) {
+    ops.record_add_row_bf16(batch, hidden, vk_ops::whole(d_cond), tokens, cfg_.hidden);
+    batch.barrier();
+  }
 
   for (int i = 0; i < static_cast<int>(blocks_.size()); ++i) {
     blocks_[std::size_t(i)].record(batch, ops, arena, hidden, tokens, 0, nullptr, 0, spark);

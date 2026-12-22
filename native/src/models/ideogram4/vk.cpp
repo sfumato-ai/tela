@@ -221,29 +221,34 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
   const std::size_t h_b = round_up(std::size_t(l_total) * d * 2u, al);
   const std::size_t qkv_b = round_up(std::size_t(l_total) * 3 * d * 2u, al);
   const std::size_t mlp_b = round_up(std::size_t(l_total) * 2 * inter * 2u, al);
-  const std::size_t scratch_b = h_b * 7u + qkv_b + mlp_b + lora_ws + round_up(std::size_t(4) * d * 2u, al) +
+  const std::size_t scratch_b = h_b * 9u + qkv_b + mlp_b + lora_ws + round_up(std::size_t(4) * d * 2u, al) +
                                 round_up(std::size_t(l_text) * cfg_.llm_features_dim * 2u, al) +
                                 round_up(std::size_t(cfg_.adaln_dim) * 2u, al) +
-                                round_up(std::size_t(l_img_all) * cfg_.in_channels * 2u, al) + al * 28u;
+                                round_up(std::size_t(l_img_all) * cfg_.in_channels * 2u, al) + al * 32u;
   vk::Arena arena(ctx, scratch_b, vk::MemoryUsage::device_local);
 
   const vk::BufferBinding h = arena.alloc(std::size_t(l_total) * d * 2u);
   const vk::BufferBinding adaln_slot = arena.alloc(std::size_t(cfg_.adaln_dim) * 2u);
   const vk::BufferBinding final_silu = arena.alloc(std::size_t(cfg_.adaln_dim) * 2u);
   const vk::BufferBinding h_text{h.buffer, h.offset, std::size_t(l_text) * d * 2u};
-  const vk::BufferBinding h_img{h.buffer, h.offset + std::size_t(l_text) * d * 2u, std::size_t(l_img) * d * 2u};
-  const vk::BufferBinding h_img_all{h.buffer, h.offset + std::size_t(l_text) * d * 2u, std::size_t(l_img_all) * d * 2u};
+  const vk::BufferBinding h_img_off{h.buffer, h.offset + std::size_t(l_text) * d * 2u, std::size_t(l_img) * d * 2u};
+  const vk::BufferBinding h_img_all_off{h.buffer, h.offset + std::size_t(l_text) * d * 2u,
+                                        std::size_t(l_img_all) * d * 2u};
 
   {
     vk::Batch batch(ctx);
     auto sc = arena.scope();
     const vk::BufferBinding ln_out = arena.alloc(std::size_t(l_text) * cfg_.llm_features_dim * 2u);
+    const vk::BufferBinding img_tmp = arena.alloc(std::size_t(l_img_all) * d * 2u);
     const auto lnw = vk_ops::whole(llm_cond_norm_);
     ops.record_rmsnorm_bf16(batch, vk_ops::whole(d_llm), &lnw, nullptr, nullptr, nullptr, nullptr, ln_out, l_text,
                             cfg_.llm_features_dim, 1e-6f);
     batch.barrier();
     llm_cond_proj_.record(batch, ops, ln_out, h_text, l_text, &arena);
-    input_proj_.record(batch, ops, vk_ops::whole(d_z), h_img_all, l_img_all, &arena);
+    input_proj_.record(batch, ops, vk_ops::whole(d_z), img_tmp, l_img_all, &arena);
+    batch.barrier();
+    batch.copy_buffer(img_tmp, h_img_all_off, std::size_t(l_img_all) * d * 2u);
+    batch.barrier();
 
     const vk::BufferBinding t1 = arena.alloc(std::size_t(d) * 2u);
     const vk::BufferBinding t2 = arena.alloc(std::size_t(d) * 2u);
@@ -267,7 +272,7 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
   embed_image_ind_.download(ctx, img_ind_h.data(), img_ind_h.size() * 2);
   if (ref_latent_ind_.valid()) ref_latent_ind_.download(ctx, ref_ind_h.data(), ref_ind_h.size() * 2);
   std::vector<BF16> h_img_cpu(std::size_t(l_img_all) * d);
-  h_img_all.buffer->download(ctx, h_img_cpu.data(), h_img_cpu.size() * 2, h_img_all.offset);
+  h_img_all_off.buffer->download(ctx, h_img_cpu.data(), h_img_cpu.size() * 2, h_img_all_off.offset);
   for (int r = 0; r < l_img_all; ++r) {
     const bool is_ref = (r >= l_img);
     for (int c = 0; c < d; ++c) {
@@ -277,10 +282,11 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
       h_img_cpu[std::size_t(r) * d + c] = host_dtype::float_to_bf16(v);
     }
   }
-  arena.buffer_mut().upload(ctx, h_img_cpu.data(), h_img_cpu.size() * 2, h_img_all.offset);
+  arena.buffer_mut().upload(ctx, h_img_cpu.data(), h_img_cpu.size() * 2, h_img_all_off.offset);
 
   const vk::Buffer d_zero = vk_nn::upload_f32_vec(ctx, std::vector<float>(std::size_t(d), 0.0f));
   const vk::BufferBinding zero_b = vk_ops::whole(d_zero);
+  const std::size_t mod_slot_floats = vk_nn::align_up_bytes(std::size_t(d) * sizeof(float), al) / sizeof(float);
 
   for (int i = 0; i < cfg_.num_layers; ++i) {
     const Block& blk = blocks_[std::size_t(i)];
@@ -293,11 +299,13 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     }
     std::vector<BF16> mh(std::size_t(4) * d);
     mod_bf16.buffer->download(ctx, mh.data(), mh.size() * 2, mod_bf16.offset);
-    std::vector<float> mf(mh.size());
-    for (std::size_t j = 0; j < mh.size(); ++j) mf[j] = host_dtype::bf16_to_float(mh[j]);
+    std::vector<float> mf(4u * mod_slot_floats, 0.0f);
+    for (int sl = 0; sl < 4; ++sl) {
+      for (int c = 0; c < d; ++c) mf[std::size_t(sl) * mod_slot_floats + c] = host_dtype::bf16_to_float(mh[std::size_t(sl * d + c)]);
+    }
     const vk::Buffer d_mod = vk_nn::upload_f32_vec(ctx, mf);
     auto slice_f = [&](int slot) -> vk::BufferBinding {
-      return {&d_mod, std::size_t(slot) * d * sizeof(float), std::size_t(d) * sizeof(float)};
+      return {&d_mod, std::size_t(slot) * mod_slot_floats * sizeof(float), std::size_t(d) * sizeof(float)};
     };
     const auto sc1 = slice_f(0), g1 = slice_f(1), sc2 = slice_f(2), g2 = slice_f(3);
 
@@ -386,12 +394,15 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
     for (int c = 0; c < d; ++c) fsc[std::size_t(c)] = host_dtype::bf16_to_float(fh[std::size_t(c)]);
     const vk::Buffer d_fsc = vk_nn::upload_f32_vec(ctx, fsc);
     const vk::BufferBinding fsc_b = vk_ops::whole(d_fsc);
+    const vk::BufferBinding h_img_al = arena.alloc(std::size_t(l_img) * d * 2u);
     const vk::BufferBinding u_img = arena.alloc(std::size_t(l_img) * d * 2u);
     const vk::BufferBinding fnw = vk_ops::whole(final_norm_w_);
 
     vk::Batch b(ctx);
-    ops.record_rmsnorm_bf16(b, h_img, final_norm_w_.valid() ? &fnw : nullptr, &zero_b, &fsc_b, nullptr, nullptr, u_img,
-                            l_img, d, cfg_.rms_eps);
+    b.copy_buffer(h_img_off, h_img_al, std::size_t(l_img) * d * 2u);
+    b.barrier();
+    ops.record_rmsnorm_bf16(b, h_img_al, final_norm_w_.valid() ? &fnw : nullptr, &zero_b, &fsc_b, nullptr, nullptr,
+                            u_img, l_img, d, cfg_.rms_eps);
     b.barrier();
     final_linear_.record(b, ops, u_img, vk_ops::whole(d_out), l_img, &arena);
     b.submit();

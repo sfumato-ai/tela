@@ -73,7 +73,6 @@ class Dit {
   vk_nn::Linear time_emb0_{}, time_emb2_{}, time_proj_{};
   vk::Buffer head_mod_{};
   vk_nn::Linear head_proj_{};
-  vk::Buffer ones_f32_{};
   std::vector<Block> blocks_;
 };
 

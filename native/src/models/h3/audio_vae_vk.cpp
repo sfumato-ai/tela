@@ -581,18 +581,21 @@ std::vector<float> Encoder::encode_pcm(vk::Context& ctx, vk_ops::Kernels& ops, c
   std::vector<float> qkv(std::size_t(rows) * 3 * w);
   host_linear_f32(n1.data(), qkv_w_.data(), qkv_b_.data(), qkv.data(), rows, 3 * w, w);
 
-  const int attn_heads = std::max(1, c);
+  const int attn_heads = (w >= 16 * c && (w % (16 * c)) == 0) ? 16 : std::max(1, w / c);
   const int hdim = std::max(1, w / attn_heads);
+  const int pool = std::max(1, hdim / c);
   const float scale = 1.0f / std::sqrt(float(hdim));
   std::vector<float> pooled(std::size_t(rows) * c, 0.0f);
+  std::vector<double> acc(static_cast<std::size_t>(hdim));
+  std::vector<double> scores(static_cast<std::size_t>(steps));
   for (int s = 0; s < cfg_.streams; ++s) {
     for (int t = 0; t < steps; ++t) {
       const int row_q = s * steps + t;
+      std::fill(acc.begin(), acc.end(), 0.0);
       for (int hd = 0; hd < attn_heads; ++hd) {
         const float* q_ptr = qkv.data() + std::size_t(row_q) * 3 * w + std::size_t(hd) * hdim;
         double max_sc = -1e30;
-        std::vector<double> scores(static_cast<std::size_t>(steps));
-        for (int tk = 0; tk < steps; ++tk) {
+        for (int tk = 0; tk <= t; ++tk) {
           const float* k_ptr = qkv.data() + std::size_t(s * steps + tk) * 3 * w + w + std::size_t(hd) * hdim;
           double dot = 0.0;
           for (int d = 0; d < hdim; ++d) dot += double(q_ptr[d]) * double(k_ptr[d]);
@@ -600,19 +603,22 @@ std::vector<float> Encoder::encode_pcm(vk::Context& ctx, vk_ops::Kernels& ops, c
           max_sc = std::max(max_sc, scores[std::size_t(tk)]);
         }
         double denom = 0.0;
-        for (double& sc : scores) {
-          sc = std::exp(sc - max_sc);
-          denom += sc;
+        for (int tk = 0; tk <= t; ++tk) {
+          scores[std::size_t(tk)] = std::exp(scores[std::size_t(tk)] - max_sc);
+          denom += scores[std::size_t(tk)];
         }
-        double mean_v = 0.0;
-        for (int tk = 0; tk < steps; ++tk) {
+        const double inv_denom = 1.0 / std::max(denom, 1e-12);
+        for (int tk = 0; tk <= t; ++tk) {
           const float* v_ptr = qkv.data() + std::size_t(s * steps + tk) * 3 * w + 2 * w + std::size_t(hd) * hdim;
-          const double wt = scores[std::size_t(tk)] / std::max(denom, 1e-12);
-          double hsum = 0.0;
-          for (int d = 0; d < hdim; ++d) hsum += double(v_ptr[d]);
-          mean_v += wt * (hsum / double(hdim));
+          const double wt = scores[std::size_t(tk)] * inv_denom;
+          for (int d = 0; d < hdim; ++d) acc[std::size_t(d)] += wt * double(v_ptr[d]);
         }
-        pooled[std::size_t(row_q) * c + hd] = float(mean_v);
+      }
+      const double norm_f = 1.0 / double(attn_heads * pool);
+      for (int ch = 0; ch < c; ++ch) {
+        double psum = 0.0;
+        for (int pi = 0; pi < pool && ch * pool + pi < hdim; ++pi) psum += acc[std::size_t(ch * pool + pi)];
+        pooled[std::size_t(row_q) * c + ch] = float(psum * norm_f);
       }
     }
   }
@@ -628,7 +634,10 @@ std::vector<float> Encoder::encode_pcm(vk::Context& ctx, vk_ops::Kernels& ops, c
   std::vector<float> g0(std::size_t(rows) * mlp_h), g1(std::size_t(rows) * mlp_h);
   host_linear_f32(nb.data(), mlp_w0_w_.data(), mlp_w0_b_.data(), g0.data(), rows, mlp_h, c);
   host_linear_f32(nb.data(), mlp_w1_w_.data(), mlp_w1_b_.data(), g1.data(), rows, mlp_h, c);
-  for (std::size_t i = 0; i < g0.size(); ++i) g0[i] = (g0[i] / (1.0f + std::exp(-g0[i]))) * g1[i];
+  for (std::size_t i = 0; i < g0.size(); ++i) {
+    const float g = g0[i];
+    g0[i] = 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g))) * g1[i];
+  }
   host_linear_f32(g0.data(), mlp_w2_w_.data(), mlp_w2_b_.data(), mixed.data(), rows, c, mlp_h, true);
 
   std::vector<float> z_stc(std::size_t(rows) * c);

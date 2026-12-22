@@ -233,7 +233,7 @@ float diff_threshold_for_step(std::span<const float> sigmas, int step, bool diff
 
 bool has_substep(Sampler sampler, std::span<const float> sigmas, int step) {
   check_step_range(sigmas, step);
-  if (sampler_stage_count(sampler) < 2) return false;
+  if (sampler != Sampler::res_2s) return false;
   const double ss = double(sigmas[static_cast<std::size_t>(step)]);
   const double st = double(sigmas[static_cast<std::size_t>(step + 1)]);
   if (!std::isfinite(ss) || !std::isfinite(st)) throw std::runtime_error("sampler: sigmas must be finite");
@@ -268,7 +268,7 @@ std::vector<EvalPoint> build_eval_schedule(Sampler sampler, std::span<const floa
   if (sigmas.size() < 2) throw std::runtime_error("sampler: sigmas needs at least 2 entries");
   const int steps = int(sigmas.size()) - 1;
   std::vector<EvalPoint> out;
-  out.reserve(static_cast<std::size_t>(steps * sampler_stage_count(sampler)));
+  out.reserve(static_cast<std::size_t>(steps * (sampler == Sampler::res_2s ? 2 : 1)));
   for (int i = 0; i < steps; ++i) {
     const float s = sigmas[static_cast<std::size_t>(i)];
     const float t = sigmas[static_cast<std::size_t>(i + 1)];

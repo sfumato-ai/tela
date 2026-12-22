@@ -40,6 +40,12 @@ struct Config {
   static Config probe(const Safetensors& st);
 };
 
+struct MidAttnW {
+  NormW norm{};
+  ConvW q{}, k{}, v{}, proj_out{};
+  bool valid() const noexcept { return q.w.valid() && k.w.valid() && v.w.valid() && proj_out.w.valid(); }
+};
+
 class Decoder {
  public:
   Decoder() noexcept = default;
@@ -60,6 +66,7 @@ class Decoder {
   ConvW post_quant_conv_{};
   ConvW conv_in_{};
   ResnetW mid1_{}, mid2_{};
+  MidAttnW mid_attn_{};
   struct UpStage {
     std::array<ResnetW, 3> blocks{};
     ConvW upsample{};
