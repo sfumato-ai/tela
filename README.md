@@ -711,20 +711,37 @@ tela doctor
 <details>
 <summary><strong>Build from source (Linux, Windows &amp; ARM64 / DGX Spark)</strong></summary>
 
-Requires CUDA Toolkit 12.8+, CMake 3.28+, Ninja, and `g++-13`/`g++-15` on Linux or MSVC 2022 on Windows:
+Requires CMake 3.28+, Ninja, and `g++-13`/`g++-15` on Linux or MSVC 2022 on Windows. Select the GPU backend with `-DTELA_BACKEND=<auto|cuda|vulkan>`:
+
+| `TELA_BACKEND` | Behavior | Additional Requirements |
+|---|---|---|
+| `auto` | Default. Uses `cuda` when `nvcc` is found; otherwise falls back to `vulkan`. | Either CUDA or Vulkan toolchain below. |
+| `cuda` | Builds the NVIDIA CUDA backend. | CUDA Toolkit 12.8+. |
+| `vulkan` | Builds the Vulkan 1.2+ compute backend without CUDA. | Vulkan SDK/loader and `glslc` or `glslangValidator`. |
 
 ```bash
 git clone https://github.com/sfumato-ai/tela.git && cd tela
 
-# Local GPU build (on Ubuntu 22.04 add -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13)
-cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native
+# CUDA build for the local GPU
+# On Ubuntu 22.04, add -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13
+cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTELA_BACKEND=cuda -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build --parallel && cmake --install build --prefix ~/.local
 
-# Optional CPU unit tests (no GPU required)
+# Optional CPU unit tests for CUDA builds
 ctest --test-dir build -L cpu --output-on-failure
 ```
 
-For portable release fatbins, replace `-DCMAKE_CUDA_ARCHITECTURES=native` with `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`. On Windows, run from an **x64 Native Tools Command Prompt for VS 2022**.
+```bash
+# Vulkan build without the CUDA toolkit
+cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTELA_BACKEND=vulkan
+cmake --build build --parallel && cmake --install build --prefix ~/.local
+
+# Vulkan backend test suite
+ctest --test-dir build --output-on-failure
+```
+
+For portable CUDA release fatbins, replace `-DCMAKE_CUDA_ARCHITECTURES=native` with `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`. On Windows, run from an **x64 Native Tools Command Prompt for VS 2022**.
 
 </details>
 
