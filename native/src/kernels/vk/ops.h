@@ -141,6 +141,7 @@ struct Conv3dParams {
   int pad_left = -1;
   int pad_right = -1;
   bool add_out = false;
+  bool reflect_hw = false;
 };
 
 struct PixelShuffleParams {

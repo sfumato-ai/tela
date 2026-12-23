@@ -412,6 +412,8 @@ struct H3SampleConfig {
   std::vector<float> mask_audio;
   std::span<const h3_vk::VideoRefLatent> video_refs{};
   std::span<const h3_vk::AudioRefLatent> audio_refs{};
+  std::span<const std::uint8_t> text_tags{};
+  std::span<const std::uint8_t> text_neg_tags{};
   std::span<const float> dial_shift{};
   std::span<const float> dial_cond_bias{};
   double rope_time_offset = 0.0;
@@ -494,6 +496,7 @@ inline void run_h3_sampling_loop(vk::Context& ctx, vk_ops::Kernels& ops, const h
     }
     fopts.video_refs = scfg.video_refs;
     fopts.audio_refs = scfg.audio_refs;
+    fopts.text_tags = scfg.text_tags;
     fopts.dial_shift = scfg.dial_shift;
     fopts.dial_cond_bias = scfg.dial_cond_bias;
     fopts.rope_time_offset = scfg.rope_time_offset;
@@ -522,6 +525,7 @@ inline void run_h3_sampling_loop(vk::Context& ctx, vk_ops::Kernels& ops, const h
     if (do_cfg) {
       h3_vk::ForwardOptions uopts = fopts;
       uopts.step_cache = nullptr;
+      if (!scfg.text_neg_tags.empty()) uopts.text_tags = scfg.text_neg_tags;
       const auto out_u = dit.forward_av_step(ctx, ops, xv, xa, txt_neg, frames, lh, lw, audio_t, sigma_v, sigma_next,
                                              scfg.shift_video, scfg.shift_audio, uopts);
       std::vector<float> uncond_den = pack_den(out_u);

@@ -25,7 +25,7 @@ layout(push_constant) uniform Push {
   uint kw;
   uint pad_hw;
   uint causal;
-  uint flags; // bit 0: bias, bit 1: silu, bit 2: add_out
+  uint flags; // bit 0: bias, bit 1: silu, bit 2: add_out, bit 3: reflect_hw
   uint stride_t;
   uint stride_hw;
   uint pad_front;
@@ -55,6 +55,11 @@ float pow2_inv_from_bits(uint max_u) {
   if (max_u == 0u) return 1.0;
   int sh = clamp(int((max_u >> 23u) & 0xFFu) - 140, 1, 114);
   return uintBitsToFloat(uint(127 - sh) << 23u);
+}
+
+int reflect_coord(int i, int n) {
+  if (n <= 1) return 0;
+  return (i < 0) ? -i : ((i >= n) ? (2 * n - 2 - i) : i);
 }
 
 const uint SA = 40u;
@@ -181,6 +186,10 @@ void main() {
           if (it < 0 && pc.causal != 0u) it = 0;
           int iy = sm_iy0[r] + sm_ky[c];
           int ix = sm_ix0[r] + sm_kx[c];
+          if ((pc.flags & 8u) != 0u) {
+            iy = reflect_coord(iy, int(pc.in_h));
+            ix = reflect_coord(ix, int(pc.in_w));
+          }
           if (it >= 0 && uint(it) < pc.in_t && iy >= 0 && uint(iy) < pc.in_h && ix >= 0 && uint(ix) < pc.in_w) {
             av = in_vals[sm_ic[c] + uint(it) * in_hw + uint(iy) * pc.in_w + uint(ix)];
             uint au = floatBitsToUint(abs(av));
@@ -233,6 +242,10 @@ void main() {
               if (it < 0 && pc.causal != 0u) it = 0;
               int iy = sm_iy0[r] + sm_ky[c];
               int ix = sm_ix0[r] + sm_kx[c];
+              if ((pc.flags & 8u) != 0u) {
+                iy = reflect_coord(iy, int(pc.in_h));
+                ix = reflect_coord(ix, int(pc.in_w));
+              }
               if (it >= 0 && uint(it) < pc.in_t && iy >= 0 && uint(iy) < pc.in_h && ix >= 0 && uint(ix) < pc.in_w) {
                 av = in_vals[sm_ic[c] + uint(it) * in_hw + uint(iy) * pc.in_w + uint(ix)] * pow2_inv_from_bits(mu);
               }

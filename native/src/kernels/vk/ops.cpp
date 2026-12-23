@@ -1436,6 +1436,7 @@ void Kernels::record_conv3d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBi
   if (bias_bf16) flags |= 1u;
   if (p.silu) flags |= 2u;
   if (p.add_out) flags |= 4u;
+  if (p.reflect_hw) flags |= 8u;
   const Conv3dPush pc{std::uint32_t(p.in_c), std::uint32_t(p.in_t), std::uint32_t(p.in_h), std::uint32_t(p.in_w),
                       std::uint32_t(p.out_c), std::uint32_t(out_t), std::uint32_t(out_h), std::uint32_t(out_w),
                       std::uint32_t(p.kt), std::uint32_t(p.kh), std::uint32_t(p.kw), std::uint32_t(p.pad_hw),

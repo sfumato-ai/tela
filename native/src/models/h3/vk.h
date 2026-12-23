@@ -73,8 +73,11 @@ struct ForwardOptions {
   std::uint64_t slg_block_mask = 0;
   std::span<const VideoRefLatent> video_refs{};
   std::span<const AudioRefLatent> audio_refs{};
+  std::span<const std::uint8_t> text_tags{};
   std::span<const float> dial_shift{};
   std::span<const float> dial_cond_bias{};
+  float visual_aug = 0.999f;
+  float audio_aug = 1.0f;
   double rope_time_offset = 0.0;
   StepCacheState* step_cache = nullptr;
 };

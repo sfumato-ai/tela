@@ -1092,8 +1092,10 @@ int run(const std::vector<std::string>& args) {
     }
     h3_run_audio = (h3_eff_audio != AudioMode::none);
 
-    if (vae_path.empty() && (is_video_out || is_still_out || !canvas_path.empty() || !dub_path.empty())) {
-      const bool prefer_image = is_still_out && !has_audio_stream && !image_vae_disabled && canvas_path.empty();
+    if (vae_path.empty() &&
+        (is_video_out || is_still_out || !canvas_path.empty() || !dub_path.empty() || !ref_specs.empty())) {
+      const bool prefer_image = is_still_out && !has_audio_stream && !image_vae_disabled && canvas_path.empty() &&
+                                ref_specs.empty();
       vae_path = find_default_h3_vae(roots, prefer_image);
     }
     if (audio_vae_path.empty() && h3_run_audio && (is_wav || is_video_ext)) {
@@ -1154,9 +1156,25 @@ int run(const std::vector<std::string>& args) {
   const vk_lora::Stack lora_stack = lora_specs.empty() ? vk_lora::Stack{} : vk_lora::Stack::load(lora_specs);
   const vk_lora::Stack* lora_ptr = lora_stack.empty() ? nullptr : &lora_stack;
 
-  auto encode_prompt_str = [&](vk::Context& ctx, vk_ops::Kernels& ops, const std::string& ptxt,
-                               bool use_explicit_tokens) -> std::vector<float> {
+  struct EncodedPrompt {
+    std::vector<float> states;
+    std::vector<std::uint8_t> tags;
+  };
+  auto encode_prompt_mm = [&](vk::Context& ctx, vk_ops::Kernels& ops, const std::string& ptxt,
+                              bool use_explicit_tokens, std::span<const qwen3vl_vk::Picture> sheets,
+                              std::string_view picture_label) -> EncodedPrompt {
     if (te_path.empty()) return {};
+    if (!sheets.empty() && (!use_explicit_tokens || tokens_spec.empty())) {
+      const fs::path tok_dir = find_tokenizer_dir(tokenizer_path, roots);
+      const text_encoder::Tokenizer tok(tok_dir, rh::h3_added_tokens());
+      const auto enc = qwen3vl_vk::Encoder::load(ctx, te_path, te_fmt, group_size);
+      const auto mm = enc.encode_multimodal(ctx, ops, tok, sheets, strip_escaped_parens(ptxt), picture_label);
+      EncodedPrompt out;
+      out.states.resize(mm.states.size());
+      for (std::size_t i = 0; i < mm.states.size(); ++i) out.states[i] = host_dtype::bf16_to_float(mm.states[i]);
+      out.tags = mm.tags;
+      return out;
+    }
     std::vector<std::int32_t> ids;
     if (use_explicit_tokens && !tokens_spec.empty()) {
       ids = parse_tokens(tokens_spec);
@@ -1168,9 +1186,15 @@ int run(const std::vector<std::string>& args) {
     if (ids.empty()) return {};
     const auto enc = qwen3vl_vk::Encoder::load(ctx, te_path, te_fmt, group_size);
     const auto hs = enc.encode(ctx, ops, ids);
-    std::vector<float> out(hs.size());
-    for (std::size_t i = 0; i < hs.size(); ++i) out[i] = host_dtype::bf16_to_float(hs[i]);
+    EncodedPrompt out;
+    out.states.resize(hs.size());
+    for (std::size_t i = 0; i < hs.size(); ++i) out.states[i] = host_dtype::bf16_to_float(hs[i]);
+    out.tags.assign(ids.size(), 1u);
     return out;
+  };
+  auto encode_prompt_str = [&](vk::Context& ctx, vk_ops::Kernels& ops, const std::string& ptxt,
+                               bool use_explicit_tokens) -> std::vector<float> {
+    return encode_prompt_mm(ctx, ops, ptxt, use_explicit_tokens, {}, "<Picture %d>: ").states;
   };
 
   const bool hud_enabled = cli::is_preview_enabled(static_cast<int>(preview_spec.hud), 2);
@@ -1368,6 +1392,58 @@ int run(const std::vector<std::string>& args) {
 
   if (is_h3) {
     const auto t_total0 = std::chrono::steady_clock::now();
+    int lh = std::max(2, (height / 16 / 2) * 2);
+    int lw = std::max(2, (width / 16 / 2) * 2);
+
+    struct LoadedRefSheet {
+      std::vector<std::uint8_t> rgb;
+      int width = 0;
+      int height = 0;
+      int label_index = 0;
+      bool prompt_only = false;
+    };
+    struct LoadedRefVideo {
+      std::vector<std::uint8_t> rgb;
+      int frames = 0;
+      int width = 0;
+      int height = 0;
+    };
+    std::vector<LoadedRefSheet> loaded_sheets;
+    std::vector<LoadedRefVideo> loaded_videos;
+    int next_sheet_label = 1;
+    for (const auto& rf : ref_specs) {
+      const std::string ext = parse::ascii_lower(rf.path.extension().string());
+      if (is_image_extension(ext)) {
+        const auto media = engine::inpaint::load_canvas(rf.path, 0, fps);
+        const auto snap32 = [](double v) { return std::max(32, static_cast<int>(std::nearbyint(v / 32.0)) * 32); };
+        int rw = 0, rh_px = 0;
+        if (rf.width > 0 && rf.height > 0) {
+          rw = snap32(double(rf.width));
+          rh_px = snap32(double(rf.height));
+        } else {
+          const double target_px = (rf.mp > 0.0) ? (rf.mp * 1024.0 * 1024.0) : double(lw * 16) * double(lh * 16);
+          const double scale = std::min(1.0, std::sqrt(target_px / (double(media.width) * double(media.height))));
+          rw = snap32(double(media.width) * scale);
+          rh_px = snap32(double(media.height) * scale);
+        }
+        auto fitted = vae::fit_sheet(media.frames.data(), media.width, media.height, rw, rh_px);
+        loaded_sheets.push_back({std::move(fitted), rw, rh_px, next_sheet_label++, rf.prompt_only});
+      } else if (!rf.prompt_only && is_video_extension(ext)) {
+        const auto media = engine::inpaint::load_canvas(rf.path, 0, fps);
+        const auto snap32 = [](double v) { return std::max(32, static_cast<int>(std::nearbyint(v / 32.0)) * 32); };
+        const int rw = snap32(double(rf.width > 0 ? rf.width : media.width));
+        const int rh_px = snap32(double(rf.height > 0 ? rf.height : media.height));
+        auto fitted = vae::fit_frames(media.frames.data(), media.count, media.width, media.height, rw, rh_px);
+        loaded_videos.push_back({std::move(fitted), media.count, rw, rh_px});
+      }
+    }
+    std::vector<qwen3vl_vk::Picture> qwen_sheets;
+    qwen_sheets.reserve(loaded_sheets.size());
+    for (const auto& sh : loaded_sheets) {
+      qwen_sheets.push_back({sh.rgb.data(), sh.height, sh.width, sh.label_index});
+    }
+    const std::string_view pic_label = (h3_cfg && h3_cfg->has_audio) ? "<Picture %d>: " : "Picture %d: ";
+
     if (preview_sess.hud) {
       preview_sess.base.width = width;
       preview_sess.base.height = height;
@@ -1381,10 +1457,13 @@ int run(const std::vector<std::string>& args) {
     }
     const auto t_enc0 = std::chrono::steady_clock::now();
     const auto win_prompts = rh::split_window_prompts(prompt_text);
-    const auto txt_cond = encode_prompt_str(ctx, ops, win_prompts.front(), true);
-    const auto txt_neg = (cfg_scale > 1.0f || guidance.needs_cfg())
-                             ? encode_prompt_str(ctx, ops, prompt_neg.empty() ? " " : prompt_neg, false)
-                             : std::vector<float>{};
+    const auto txt_cond_ep = encode_prompt_mm(ctx, ops, win_prompts.front(), true, qwen_sheets, pic_label);
+    const auto txt_neg_ep = (cfg_scale > 1.0f || guidance.needs_cfg())
+                                ? encode_prompt_mm(ctx, ops, prompt_neg.empty() ? " " : prompt_neg, false, qwen_sheets,
+                                                   pic_label)
+                                : EncodedPrompt{};
+    const auto& txt_cond = txt_cond_ep.states;
+    const auto& txt_neg = txt_neg_ep.states;
     const double enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
     if (preview_sess.hud) {
       preview_sess.base.encode_ms = enc_ms;
@@ -1395,8 +1474,6 @@ int run(const std::vector<std::string>& args) {
     const auto dit = h3_vk::Dit::load(ctx, checkpoint, -1, lora_ptr);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const int lat_c = dit.config().video_in / 4;
-    int lh = std::max(2, (height / 16 / 2) * 2);
-    int lw = std::max(2, (width / 16 / 2) * 2);
 
     // Load dials if provided.
     dial::Result dial_res;
@@ -1439,6 +1516,29 @@ int run(const std::vector<std::string>& args) {
       return *aud_enc;
     };
 
+    auto aug_video_ref = [&](std::vector<float>& vlat) {
+      constexpr float k_vaug = 0.999f;
+      std::mt19937_64 rng(seed ^ 0xC0AD1E5ULL);
+      std::normal_distribution<float> nd(0.0f, 1.0f);
+      for (float& v : vlat) v = k_vaug * v + (1.0f - k_vaug) * nd(rng);
+    };
+
+    for (const auto& sh : loaded_sheets) {
+      if (sh.prompt_only) continue;
+      const auto& ve = ensure_vid_enc();
+      const int ratio = ve.config().spatial_ratio;
+      auto vlat = ve.encode_rgb24(ctx, ops, sh.rgb.data(), 1, sh.height, sh.width);
+      aug_video_ref(vlat);
+      video_refs.push_back({std::move(vlat), 1, sh.height / ratio, sh.width / ratio, 1.0f});
+    }
+    for (const auto& vd : loaded_videos) {
+      const auto& ve = ensure_vid_enc();
+      const int ratio = ve.config().spatial_ratio;
+      auto vlat = ve.encode_rgb24(ctx, ops, vd.rgb.data(), vd.frames, vd.height, vd.width);
+      aug_video_ref(vlat);
+      const int rt = h3_vae_vk::VideoEncoder::latent_frames(vd.frames, ve.config().clip_length, ve.config().token_drop);
+      video_refs.push_back({std::move(vlat), rt, vd.height / ratio, vd.width / ratio, 1.0f});
+    }
     for (const auto& rf : ref_specs) {
       if (rf.prompt_only) continue;
       const std::string ext = parse::ascii_lower(rf.path.extension().string());
@@ -1446,24 +1546,17 @@ int run(const std::vector<std::string>& args) {
         const auto b = h3_refmod_vk::load(rf.path);
         for (const auto& it : b.items) {
           if (it.kind == h3_refmod_vk::Kind::audio) audio_refs.push_back({it.latent, it.t, it.retention});
-          else video_refs.push_back({it.latent, it.t, it.h, it.w, it.retention});
+          else {
+            auto vlat = it.latent;
+            aug_video_ref(vlat);
+            video_refs.push_back({std::move(vlat), it.t, it.h, it.w, it.retention});
+          }
         }
       } else if (is_audio_extension(ext)) {
         const auto pcm = engine::read_pcm(rf.path);
         int st_a = 0;
         auto alat = ensure_aud_enc().encode_pcm(ctx, ops, pcm.samples.data(), pcm.count, 2, pcm.rate, st_a);
         audio_refs.push_back({std::move(alat), st_a, 1.0f});
-      } else if (is_image_extension(ext) || is_video_extension(ext)) {
-        const auto media = engine::inpaint::load_canvas(rf.path, 0, fps);
-        const auto& ve = ensure_vid_enc();
-        const int ratio = ve.config().spatial_ratio;
-        const int align = std::max(ratio * 2, 32);
-        const int rw = std::max(align, ((rf.width > 0 ? rf.width : media.width) / align) * align);
-        const int rh_px = std::max(align, ((rf.height > 0 ? rf.height : media.height) / align) * align);
-        const auto rgb = rh::resize_rgb(media.frames.data(), media.count, media.height, media.width, rh_px, rw);
-        auto vlat = ve.encode_rgb24(ctx, ops, rgb.data(), media.count, rh_px, rw);
-        const int rt = h3_vae_vk::VideoEncoder::latent_frames(media.count, ve.config().clip_length, ve.config().token_drop);
-        video_refs.push_back({std::move(vlat), rt, rh_px / ratio, rw / ratio, 1.0f});
       }
     }
 
@@ -1601,6 +1694,8 @@ int run(const std::vector<std::string>& args) {
 
     scfg.video_refs = video_refs;
     scfg.audio_refs = audio_refs;
+    scfg.text_tags = txt_cond_ep.tags;
+    scfg.text_neg_tags = txt_neg_ep.tags;
 
     std::optional<engine::inpaint::CanvasMedia> canvas_media;
     std::vector<float> full_pixel_mask;
@@ -1759,8 +1854,12 @@ int run(const std::vector<std::string>& args) {
         }
         std::vector<float> w_aud;
         const auto& w_prompt = win_prompts[std::min<std::size_t>(widx, win_prompts.size() - 1)];
-        const auto w_txt = (widx == 0 || win_prompts.size() == 1) ? txt_cond : encode_prompt_str(ctx, ops, w_prompt, false);
+        const auto w_ep = (widx == 0 || win_prompts.size() == 1)
+                              ? txt_cond_ep
+                              : encode_prompt_mm(ctx, ops, w_prompt, false, qwen_sheets, pic_label);
+        const auto& w_txt = w_ep.states;
         auto wcfg = scfg;
+        wcfg.text_tags = w_ep.tags;
         wcfg.clean_video.clear();
         wcfg.mask_video.clear();
         wcfg.clean_audio.clear();

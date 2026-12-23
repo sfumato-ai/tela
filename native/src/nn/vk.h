@@ -158,7 +158,7 @@ struct TransformerBlock {
   std::size_t scratch_bytes(int seq_len, std::size_t align_bytes = 256) const noexcept;
   void record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, vk::BufferBinding hidden, int seq_len,
               int pos_offset = 0, KVCache* kv_cache = nullptr, int layer_idx = 0,
-              const vk_ops::SparkParams* spark = nullptr) const;
+              const vk_ops::SparkParams* spark = nullptr, const vk::BufferBinding* rope_cs_f32 = nullptr) const;
 };
 
 }

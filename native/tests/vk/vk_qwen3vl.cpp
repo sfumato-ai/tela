@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -477,6 +478,150 @@ int main() {
     check_cond(d_out.size() == d_ids.size() * d_hidden, "32-layer deep encode output size mismatch");
     for (BF16 v : d_out) check_cond(std::isfinite(bf16_to_float(v)), "32-layer deep encode non-finite");
     std::printf("  PASS %-32s layers=%d\n", "32-layer descriptor slab growth", d_layers);
+  }
+
+  // Regression: Qwen3VL vision tower + 3D MRoPE + DeepStack multimodal encoding.
+  {
+    constexpr int vh = 64, vheads = 16, vffn = 128, ps = 16, tp = 2, sm = 2, pgrid = 4;
+    constexpr int pcols = 3 * tp * ps * ps;
+    constexpr int mcols = vh * sm * sm;
+    constexpr int m_hidden = 64, m_qh = 4, m_kvh = 2, m_hd = 16, m_ffn = 128, m_vocab = 260;
+    std::vector<std::vector<BF16>> keep;
+    std::vector<std::pair<std::string, tela::TensorView>> me;
+    auto push_b = [&](std::string name, std::vector<std::int64_t> sh, float s = 0.1f) {
+      std::size_t n = 1;
+      for (auto dim : sh) n *= std::size_t(dim);
+      keep.push_back(rand_bf16(rng, n, s));
+      me.push_back({std::move(name),
+                    {tela::Dtype::bf16, std::move(sh), reinterpret_cast<const std::byte*>(keep.back().data()), n * 2,
+                     0}});
+    };
+
+    push_b("model.embed_tokens.weight", {m_vocab, m_hidden}, 0.2f);
+    push_b("model.norm.weight", {m_hidden}, 0.5f);
+    for (int li = 0; li < 2; ++li) {
+      const std::string p = "model.layers." + std::to_string(li) + ".";
+      push_b(p + "input_layernorm.weight", {m_hidden}, 0.5f);
+      push_b(p + "post_attention_layernorm.weight", {m_hidden}, 0.5f);
+      push_b(p + "self_attn.q_norm.weight", {m_hd}, 0.5f);
+      push_b(p + "self_attn.k_norm.weight", {m_hd}, 0.5f);
+      push_b(p + "self_attn.q_proj.weight", {m_qh * m_hd, m_hidden}, 0.1f);
+      push_b(p + "self_attn.k_proj.weight", {m_kvh * m_hd, m_hidden}, 0.1f);
+      push_b(p + "self_attn.v_proj.weight", {m_kvh * m_hd, m_hidden}, 0.1f);
+      push_b(p + "self_attn.o_proj.weight", {m_hidden, m_qh * m_hd}, 0.1f);
+      push_b(p + "mlp.gate_up_proj.weight", {2 * m_ffn, m_hidden}, 0.1f);
+      push_b(p + "mlp.down_proj.weight", {m_hidden, m_ffn}, 0.1f);
+    }
+
+    push_b("visual.patch_embed.proj.weight", {vh, 3, tp, ps, ps}, 0.1f);
+    push_b("visual.patch_embed.proj.bias", {vh}, 0.05f);
+    push_b("visual.pos_embed.weight", {pgrid * pgrid, vh}, 0.1f);
+    for (int bi = 0; bi < 2; ++bi) {
+      const std::string vp = "visual.blocks." + std::to_string(bi) + ".";
+      push_b(vp + "norm1.weight", {vh}, 0.5f);
+      push_b(vp + "norm1.bias", {vh}, 0.0f);
+      push_b(vp + "norm2.weight", {vh}, 0.5f);
+      push_b(vp + "norm2.bias", {vh}, 0.0f);
+      push_b(vp + "attn.qkv.weight", {3 * vh, vh}, 0.1f);
+      push_b(vp + "attn.qkv.bias", {3 * vh}, 0.05f);
+      push_b(vp + "attn.proj.weight", {vh, vh}, 0.1f);
+      push_b(vp + "attn.proj.bias", {vh}, 0.05f);
+      push_b(vp + "mlp.linear_fc1.weight", {vffn, vh}, 0.1f);
+      push_b(vp + "mlp.linear_fc1.bias", {vffn}, 0.05f);
+      push_b(vp + "mlp.linear_fc2.weight", {vh, vffn}, 0.1f);
+      push_b(vp + "mlp.linear_fc2.bias", {vh}, 0.05f);
+    }
+    push_b("visual.merger.norm.weight", {vh}, 0.5f);
+    push_b("visual.merger.norm.bias", {vh}, 0.0f);
+    push_b("visual.merger.linear_fc1.weight", {mcols, mcols}, 0.1f);
+    push_b("visual.merger.linear_fc1.bias", {mcols}, 0.05f);
+    push_b("visual.merger.linear_fc2.weight", {m_hidden, mcols}, 0.1f);
+    push_b("visual.merger.linear_fc2.bias", {m_hidden}, 0.05f);
+    push_b("visual.deepstack_merger_list.0.norm.weight", {mcols}, 0.5f);
+    push_b("visual.deepstack_merger_list.0.norm.bias", {mcols}, 0.0f);
+    push_b("visual.deepstack_merger_list.0.linear_fc1.weight", {mcols, mcols}, 0.1f);
+    push_b("visual.deepstack_merger_list.0.linear_fc1.bias", {mcols}, 0.05f);
+    push_b("visual.deepstack_merger_list.0.linear_fc2.weight", {m_hidden, mcols}, 0.1f);
+    push_b("visual.deepstack_merger_list.0.linear_fc2.bias", {m_hidden}, 0.05f);
+
+    const auto pid_str = std::to_string(tela::os::process_id());
+    const auto tmp_mm = std::filesystem::temp_directory_path() / ("tela_vk_qwen3vl_mm_" + pid_str + ".safetensors");
+    const auto tmp_tok = std::filesystem::temp_directory_path() / ("tela_vk_qwen3vl_tok_" + pid_str);
+    std::filesystem::create_directories(tmp_tok);
+    {
+      auto utf8_of = [](int cp) {
+        std::string s;
+        if (cp < 0x80) {
+          s.push_back(static_cast<char>(cp));
+        } else {
+          s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+          s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+        return s;
+      };
+      std::ofstream vf(tmp_tok / "vocab.json");
+      vf << "{";
+      int extra = 256;
+      for (int b = 0; b < 256; ++b) {
+        const bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        const int cp = direct ? b : extra++;
+        const std::string tok_s = utf8_of(cp);
+        if (b > 0) vf << ",";
+        vf << "\"";
+        for (char ch : tok_s) {
+          if (ch == '"' || ch == '\\') vf << '\\';
+          vf << ch;
+        }
+        vf << "\":" << b;
+      }
+      vf << "}";
+      std::ofstream mf(tmp_tok / "merges.txt");
+      mf << "#version: 0.2\n";
+      std::ofstream tf(tmp_tok / "tokenizer_config.json");
+      tf << "{\"added_tokens_decoder\":{\"256\":{\"content\":\"<|vision_start|>\",\"special\":true},"
+            "\"257\":{\"content\":\"<|vision_end|>\",\"special\":true}}}";
+    }
+    tela::write_safetensors(tmp_mm, me);
+    const auto mm_enc = tela::qwen3vl_vk::Encoder::load(ctx, tmp_mm, tela::vk_nn::WeightFormat::bf16, 32, m_hd);
+    const tela::text_encoder::Tokenizer tok(tmp_tok);
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_mm, rm_ec);
+    std::filesystem::remove_all(tmp_tok, rm_ec);
+
+    check_cond(mm_enc.config().has_vision() && mm_enc.config().vision_blocks == 2 &&
+                   mm_enc.config().vision_heads == vheads && mm_enc.config().deepstack_count == 1 &&
+                   mm_enc.config().patch_cols() == pcols,
+               "qwen3vl_vk vision config probe mismatch");
+
+    std::vector<std::uint8_t> img_a(std::size_t(64) * 64 * 3u, 32u);
+    std::vector<std::uint8_t> img_b(std::size_t(64) * 64 * 3u, 224u);
+    const tela::qwen3vl_vk::Picture pic_a{img_a.data(), 64, 64, 1};
+    const tela::qwen3vl_vk::Picture pic_b{img_b.data(), 64, 64, 1};
+    const auto out_a1 = mm_enc.encode_multimodal(ctx, ops, tok, std::span(&pic_a, 1), "abc");
+    const auto out_a2 = mm_enc.encode_multimodal(ctx, ops, tok, std::span(&pic_a, 1), "abc");
+    const auto out_b = mm_enc.encode_multimodal(ctx, ops, tok, std::span(&pic_b, 1), "abc");
+
+    check_cond(!out_a1.tags.empty() && out_a1.states.size() == out_a1.tags.size() * m_hidden,
+               "qwen3vl_vk multimodal output size mismatch");
+    int vis_tag_count = 0, txt_tag_count = 0;
+    for (std::uint8_t tg : out_a1.tags) {
+      if (tg == 0u) ++vis_tag_count;
+      else ++txt_tag_count;
+    }
+    check_cond(vis_tag_count == 6 && txt_tag_count > 0, "qwen3vl_vk multimodal tags mismatch (expected 2+4 vision tokens)");
+    double det_diff = 0.0, img_diff = 0.0;
+    for (std::size_t i = 0; i < out_a1.states.size(); ++i) {
+      const float va1 = bf16_to_float(out_a1.states[i]);
+      const float va2 = bf16_to_float(out_a2.states[i]);
+      const float vb = bf16_to_float(out_b.states[i]);
+      check_cond(std::isfinite(va1) && std::isfinite(vb), "qwen3vl_vk multimodal NaN/Inf");
+      det_diff = std::max(det_diff, std::abs(double(va1 - va2)));
+      img_diff = std::max(img_diff, std::abs(double(va1 - vb)));
+    }
+    check_cond(det_diff == 0.0, "qwen3vl_vk multimodal non-deterministic");
+    check_cond(img_diff > 1e-3, "qwen3vl_vk multimodal output did not respond to input image pixels");
+    std::printf("  PASS %-32s seq=%zu vis_tags=%d img_diff=%.5f\n", "qwen3vl_vk vision+MRoPE+DS", out_a1.tags.size(),
+                vis_tag_count, img_diff);
   }
 
   std::printf("vk_qwen3vl OK\n");

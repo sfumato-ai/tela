@@ -984,8 +984,8 @@ std::vector<float> VideoEncoder::encode_rgb24(vk::Context& ctx, vk_ops::Kernels&
                     int st_t, int st_hw, int p_front, int p_top, int p_bot, int p_left, int p_right, bool add_out) {
     const auto bw = vk_ops::whole(cv.bias);
     ops.record_conv3d(b, in, vk_ops::whole(cv.weight), cv.bias.valid() ? &bw : nullptr, out,
-                      {cv.in_c, t, h, w, cv.out_c, cv.kt, cv.kh, cv.kw, 0, true, false, st_t, st_hw, p_front, p_top,
-                       p_bot, p_left, p_right, add_out});
+                      {cv.in_c, t, h, w, cv.out_c, cv.kt, cv.kh, cv.kw, 0, false, false, st_t, st_hw, p_front, p_top,
+                       p_bot, p_left, p_right, add_out, true});
   };
 
   for (int ch = 0; ch < num_chunks; ++ch) {

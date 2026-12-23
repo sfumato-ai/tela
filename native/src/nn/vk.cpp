@@ -421,7 +421,7 @@ std::size_t TransformerBlock::scratch_bytes(int seq_len, std::size_t align_bytes
 
 void TransformerBlock::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, vk::BufferBinding hidden,
                               int seq_len, int pos_offset, KVCache* kv_cache, int layer_idx,
-                              const vk_ops::SparkParams* spark) const {
+                              const vk_ops::SparkParams* spark, const vk::BufferBinding* rope_cs_f32) const {
   if (seq_len <= 0) return;
   const std::size_t t = std::size_t(seq_len);
   const std::size_t h_bytes = t * std::size_t(cfg.hidden) * sizeof(BF16);
@@ -461,12 +461,21 @@ void TransformerBlock::record(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena&
       batch.barrier();
     }
 
-    vk_ops::RopeParams rp;
-    rp.theta = cfg.rope_theta;
-    rp.head_dim = cfg.head_dim;
-    rp.rotary_dim = cfg.head_dim;
-    rp.pos_offset = eff_pos;
-    ops.record_rope_neox_bf16(batch, q, &k, seq_len, cfg.q_heads, cfg.kv_heads, rp);
+    if (rope_cs_f32) {
+      ops.record_rope_3d_bf16(
+          batch, q, *rope_cs_f32,
+          {seq_len, cfg.q_heads, cfg.head_dim, cfg.head_dim / 2, cfg.q_heads * cfg.head_dim, true});
+      ops.record_rope_3d_bf16(
+          batch, k, *rope_cs_f32,
+          {seq_len, cfg.kv_heads, cfg.head_dim, cfg.head_dim / 2, cfg.kv_heads * cfg.head_dim, true});
+    } else {
+      vk_ops::RopeParams rp;
+      rp.theta = cfg.rope_theta;
+      rp.head_dim = cfg.head_dim;
+      rp.rotary_dim = cfg.head_dim;
+      rp.pos_offset = eff_pos;
+      ops.record_rope_neox_bf16(batch, q, &k, seq_len, cfg.q_heads, cfg.kv_heads, rp);
+    }
     batch.barrier();
 
     vk::BufferBinding k_attn = k;

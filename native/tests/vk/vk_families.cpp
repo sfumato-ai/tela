@@ -790,6 +790,38 @@ void test_h3_w4a4_e2e(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::m
     for (std::size_t i = 0; i < alat.size(); ++i) da = std::max(da, std::abs(double(av_mod.audio[i] - step_b0.audio[i])));
     check_cond(dv > 1e-4 && da > 1e-4, "3-modality AdaLN text/audio slots had no effect on output");
     std::printf("  PASS %-34s dv=%.5f da=%.5f\n", "h3_vk 3-modality AdaLN", dv, da);
+
+    // Regression: vision-tagged rows (tag=0) in text_tags must route through modality-0 (video)
+    // instead of modality-1 (text), and video_refs must use visual_aug clean timestep + ref RoPE.
+    const std::vector<std::uint8_t> tags_text = {1u, 1u};
+    const std::vector<std::uint8_t> tags_vis = {1u, 0u};
+    tela::h3_vk::ForwardOptions fo_txt{};
+    fo_txt.text_tags = tags_text;
+    tela::h3_vk::ForwardOptions fo_vis{};
+    fo_vis.text_tags = tags_vis;
+    const auto out_t = dit_m.forward_av_step(ctx, ops, lat, {}, txt, 1, 4, 4, 0, 1.0f, 0.92f, 12.0f, 3.0f, fo_txt);
+    const auto out_v = dit_m.forward_av_step(ctx, ops, lat, {}, txt, 1, 4, 4, 0, 1.0f, 0.92f, 12.0f, 3.0f, fo_vis);
+    double dtag = 0.0;
+    for (std::size_t i = 0; i < lat.size(); ++i) dtag = std::max(dtag, std::abs(double(out_v.video[i] - out_t.video[i])));
+    check_cond(dtag > 1e-4, "h3_vk text_tags=0 vision modality routing had no effect");
+
+    const std::vector<tela::h3_vk::VideoRefLatent> vrefs = {{rand_f32(rng, lat.size(), 0.5f), 1, 4, 4, 1.0f}};
+    tela::h3_vk::ForwardOptions fo_clean{};
+    fo_clean.video_refs = vrefs;
+    fo_clean.visual_aug = 0.999f;
+    tela::h3_vk::ForwardOptions fo_noisy{};
+    fo_noisy.video_refs = vrefs;
+    fo_noisy.visual_aug = 0.0f;
+    const auto ref_clean = dit.forward_av_step(ctx, ops, lat, {}, txt, 1, 4, 4, 0, 1.0f, 0.92f, 12.0f, 3.0f, fo_clean);
+    const auto ref_noisy = dit.forward_av_step(ctx, ops, lat, {}, txt, 1, 4, 4, 0, 1.0f, 0.92f, 12.0f, 3.0f, fo_noisy);
+    double dref_t = 0.0, dref_base = 0.0;
+    for (std::size_t i = 0; i < lat.size(); ++i) {
+      dref_t = std::max(dref_t, std::abs(double(ref_clean.video[i] - ref_noisy.video[i])));
+      dref_base = std::max(dref_base, std::abs(double(ref_clean.video[i] - o1[i])));
+    }
+    check_cond(dref_t > 1e-4, "h3_vk video_refs visual_aug clean AdaLN timestep had no effect");
+    check_cond(dref_base > 1e-4, "h3_vk video_refs did not couple into target output");
+    std::printf("  PASS %-34s dtag=%.5f dref_t=%.5f dref=%.5f\n", "h3_vk ref AdaLN+tags+RoPE", dtag, dref_t, dref_base);
   }
   double av_vdiff = 0.0;
   for (std::size_t i = 0; i < o1.size(); ++i) av_vdiff = std::max(av_vdiff, std::abs(double(av1.video[i] - o1[i])));
@@ -1283,6 +1315,58 @@ void test_conv3d_and_pixel_shuffle(tela::vk::Context& ctx, tela::vk_ops::Kernels
     }
   }
   check_f32("conv3d causal+bias+silu vs fp64", download_vec<float>(ctx, dout, ref.size()), ref, 1e-4, 1e-5);
+
+  // Regression: H3 VideoEncoder single-frame Conv3D uses temporal zero-padding (causal=false, pad_front=kt-1)
+  // and spatial reflect-padding (reflect_hw=true) so prior temporal taps (dt < kt-1) are zeroed, not replicated.
+  {
+    constexpr int sic = 16, soc = 16, sit = 1, sih = 6, siw = 6, skt = 3, skh = 3, skw = 3;
+    const auto sx = rand_f32(rng, std::size_t(sic) * sit * sih * siw, 0.5f);
+    auto sw = rand_bf16(rng, std::size_t(soc) * sic * skt * skh * skw, 0.2f);
+    for (int oci = 0; oci < soc; ++oci) {
+      for (int ici = 0; ici < sic; ++ici) {
+        for (int dt = 0; dt < skt - 1; ++dt) {
+          for (int ky = 0; ky < skh; ++ky) {
+            for (int kx = 0; kx < skw; ++kx) {
+              sw[(((std::size_t(oci) * sic + ici) * skt + dt) * skh + ky) * skw + kx] = float_to_bf16(10.0f);
+            }
+          }
+        }
+      }
+    }
+    const auto sb = rand_bf16(rng, soc, 0.1f);
+    const auto dsx = upload_vec(ctx, sx), dsw = upload_vec(ctx, sw), dsb = upload_vec(ctx, sb);
+    tela::vk::Buffer dsout(ctx, std::size_t(soc) * sit * sih * siw * sizeof(float), tela::vk::MemoryUsage::device_local);
+    {
+      tela::vk::Batch batch(ctx);
+      const auto bb = tela::vk_ops::whole(dsb);
+      ops.record_conv3d(batch, tela::vk_ops::whole(dsx), tela::vk_ops::whole(dsw), &bb, tela::vk_ops::whole(dsout),
+                        {sic, sit, sih, siw, soc, skt, skh, skw, 0, false, false, 1, 1, skt - 1, 1, 1, 1, 1, false, true});
+      batch.submit();
+    }
+    auto refl = [](int i, int n) { return (n <= 1) ? 0 : (i < 0 ? -i : (i >= n ? 2 * n - 2 - i : i)); };
+    std::vector<double> sref(std::size_t(soc) * sit * sih * siw, 0.0);
+    for (int oci = 0; oci < soc; ++oci) {
+      for (int oh = 0; oh < sih; ++oh) {
+        for (int ow = 0; ow < siw; ++ow) {
+          double acc = double(bf16_to_float(sb[std::size_t(oci)]));
+          for (int ici = 0; ici < sic; ++ici) {
+            for (int ky = 0; ky < skh; ++ky) {
+              const int iy = refl(oh + ky - 1, sih);
+              for (int kx = 0; kx < skw; ++kx) {
+                const int ix = refl(ow + kx - 1, siw);
+                const double xv = sx[(std::size_t(ici) * sih + iy) * siw + ix];
+                const double wv =
+                    double(bf16_to_float(sw[(((std::size_t(oci) * sic + ici) * skt + (skt - 1)) * skh + ky) * skw + kx]));
+                acc += xv * wv;
+              }
+            }
+          }
+          sref[(std::size_t(oci) * sih + oh) * siw + ow] = acc;
+        }
+      }
+    }
+    check_f32("conv3d t=1 zero-front+reflect_hw", download_vec<float>(ctx, dsout, sref.size()), sref, 5e-3, 1e-3);
+  }
 
   constexpr int pc = 16, pt = 2, ph = 2, pw = 3, rt = 2, rh = 2, rw = 2, drop = 1;
   const auto px = rand_f32(rng, std::size_t(pc) * pt * ph * pw, 1.0f);
