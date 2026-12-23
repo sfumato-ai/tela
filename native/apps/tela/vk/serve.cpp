@@ -446,8 +446,10 @@ struct ServerState {
       }
       const auto dit = h3_vk::Dit::load(*ctx, ckpt);
       const int lc = dit.config().video_in / 4;
-      const bool is_img_out = (out_ext == ".png" || out_ext == ".jpg" || out_ext == ".jpeg" || out_ext == ".webp");
-      const int h3_lat_t = (frames > 1 && !is_img_out)
+      const bool is_still_img =
+          (out_ext == ".png" || out_ext == ".jpg" || out_ext == ".jpeg" || (out_ext == ".webp" && frames <= 1));
+      const bool is_video_out = !is_still_img && out_ext != ".safetensors";
+      const int h3_lat_t = (frames > 1 && !is_still_img)
                                ? vk_render_helpers::h3_latent_frames(vk_render_helpers::h3_round_up_frames(frames))
                                : 1;
       const int lh = std::max(2, (h / 16 / 2) * 2), lw = std::max(2, (w / 16 / 2) * 2);
@@ -532,11 +534,11 @@ struct ServerState {
           const auto vdec = h3_vae_vk::VideoDecoder::load(*ctx, vae_path);
           fw = lw * vdec.config().patch_size;
           fh = lh * vdec.config().patch_size;
-          out_f = (out_ext == ".mp4") ? h3_vae_vk::VideoDecoder::output_frames(h3_lat_t, vdec.config().clip_length,
-                                                                               vdec.config().token_drop,
-                                                                               vdec.config().ratio_t)
-                                      : 1;
-          rgb = vdec.decode_rgb24(*ctx, *ops, lat, (out_ext == ".mp4") ? h3_lat_t : 1, lh, lw);
+          out_f = is_video_out ? h3_vae_vk::VideoDecoder::output_frames(h3_lat_t, vdec.config().clip_length,
+                                                                        vdec.config().token_drop,
+                                                                        vdec.config().ratio_t)
+                               : 1;
+          rgb = vdec.decode_rgb24(*ctx, *ops, lat, is_video_out ? h3_lat_t : 1, lh, lw);
         } else {
           const auto dec = h3_vae_vk::ImageDecoder::load(*ctx, vae_path);
           fw = lw * dec.config().patch_size;
@@ -549,7 +551,7 @@ struct ServerState {
         tout.frame_count = out_f;
         tout.width = fw;
         tout.height = fh;
-        if (out_ext == ".mp4") engine::write_clip(tout, out_path, video_encode, 24.0);
+        if (is_video_out) engine::write_clip(tout, out_path, video_encode, 24.0);
         else engine::write_image(tout, out_path);
       } else {
         models::h3::av_latent::Data d;

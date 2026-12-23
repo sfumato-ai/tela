@@ -12,7 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -462,6 +464,9 @@ void write_image(const tela_outputs& out, const fs::path& image, std::string_vie
 
   const int rc = os::run_subprocess_stdin(args, out.frames, os::checked_rgb_bytes(1, out.height, out.width));
   if (rc != 0) fail("ffmpeg failed (status " + std::to_string(rc) + ")");
+  if (ext == ".webp" && !metadata_json.empty()) {
+    media_detail::embed_webp_metadata(image, out.width, out.height, metadata_json);
+  }
 }
 
 void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const VideoEncodeOptions& encode,
@@ -469,6 +474,7 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const V
   validate_video_encode(encode);
   if (inputs.empty()) fail("concat_clips: no input clips");
   const std::string u8 = parse::utf8_from_path(mp4);
+  const std::string ext_low = parse::ascii_lower(parse::utf8_from_path(mp4.extension()));
   const std::string ffmpeg_bin = require_media_tool("ffmpeg", "concatenating " + u8);
   if (!mp4.parent_path().empty()) fs::create_directories(mp4.parent_path());
   const std::string tag = media_detail::unique_tmp_tag();
@@ -491,9 +497,16 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const V
     fail("cannot write " + parse::utf8_from_path(list_file));
   }
   Args copy_args = {ffmpeg_bin, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i",
-                    parse::utf8_from_path(list_file), "-c", "copy", "-movflags", "+faststart"};
-  if (!metadata_comment.empty())
-    copy_args.insert(copy_args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
+                    parse::utf8_from_path(list_file)};
+  if (ext_low == ".webp") {
+    const int webp_q = (encode.crf == 0) ? 100 : std::clamp(100 - encode.crf, 10, 100);
+    copy_args.insert(copy_args.end(), {"-an", "-c:v", "libwebp_anim", "-loop", "0", "-quality", std::to_string(webp_q)});
+    if (encode.crf == 0) copy_args.insert(copy_args.end(), {"-lossless", "1"});
+  } else {
+    copy_args.insert(copy_args.end(), {"-c", "copy", "-movflags", "+faststart"});
+    if (!metadata_comment.empty())
+      copy_args.insert(copy_args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
+  }
   copy_args.push_back(u8);
   int rc = 1;
   try {
@@ -508,11 +521,189 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const V
   std::error_code ec;
   fs::remove(list_file, ec);
   if (rc != 0) fail("ffmpeg concat failed (status " + std::to_string(rc) + ")");
+  if (ext_low == ".webp" && !metadata_comment.empty()) {
+    const auto [w, h] = probe_size(mp4);
+    media_detail::embed_webp_metadata(mp4, w, h, metadata_comment);
+  }
+}
+
+namespace media_detail {
+
+namespace {
+
+std::uint32_t read_u32_le(const std::uint8_t* p) noexcept {
+  return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8u) | (std::uint32_t(p[2]) << 16u) |
+         (std::uint32_t(p[3]) << 24u);
+}
+
+void write_u32_le(std::uint8_t* p, std::uint32_t v) noexcept {
+  p[0] = static_cast<std::uint8_t>(v & 0xFFu);
+  p[1] = static_cast<std::uint8_t>((v >> 8u) & 0xFFu);
+  p[2] = static_cast<std::uint8_t>((v >> 16u) & 0xFFu);
+  p[3] = static_cast<std::uint8_t>((v >> 24u) & 0xFFu);
+}
+
+void append_u32_le(std::vector<std::uint8_t>& out, std::uint32_t v) {
+  std::uint8_t b[4];
+  write_u32_le(b, v);
+  out.insert(out.end(), b, b + 4);
+}
+
+std::string xml_escape(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 32u);
+  for (char c : s) {
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      case '\'': out += "&apos;"; break;
+      default: out.push_back(c); break;
+    }
+  }
+  return out;
+}
+
+std::string xml_unescape(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (std::size_t i = 0; i < s.size();) {
+    if (s[i] == '&') {
+      if (s.substr(i, 5) == "&amp;") { out.push_back('&'); i += 5; continue; }
+      if (s.substr(i, 4) == "&lt;") { out.push_back('<'); i += 4; continue; }
+      if (s.substr(i, 4) == "&gt;") { out.push_back('>'); i += 4; continue; }
+      if (s.substr(i, 6) == "&quot;") { out.push_back('"'); i += 6; continue; }
+      if (s.substr(i, 6) == "&apos;") { out.push_back('\''); i += 6; continue; }
+    }
+    out.push_back(s[i++]);
+  }
+  return out;
+}
+
+constexpr std::string_view k_xmp_open =
+    "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+    "<rdf:Description xmlns:tela=\"https://sfumato.ai/ns/tela/1.0/\"><tela:metadata>";
+constexpr std::string_view k_xmp_close = "</tela:metadata></rdf:Description></rdf:RDF></x:xmpmeta>";
+
+}
+
+void embed_webp_metadata(const fs::path& file, int width, int height, std::string_view metadata_json) {
+  if (metadata_json.empty() || width <= 0 || height <= 0) return;
+  std::ifstream in(file, std::ios::binary);
+  if (!in) fail("cannot open WebP file for metadata embed: " + parse::utf8_from_path(file));
+  std::vector<std::uint8_t> src((std::istreambuf_iterator<char>(in)), {});
+  in.close();
+  if (src.size() < 20u || std::memcmp(src.data(), "RIFF", 4) != 0 || std::memcmp(src.data() + 8, "WEBP", 4) != 0) {
+    return;
+  }
+
+  std::string xmp;
+  xmp.reserve(k_xmp_open.size() + metadata_json.size() + k_xmp_close.size() + 32u);
+  xmp.append(k_xmp_open);
+  xmp.append(xml_escape(metadata_json));
+  xmp.append(k_xmp_close);
+
+  std::vector<std::uint8_t> dst;
+  dst.reserve(src.size() + xmp.size() + 32u);
+  dst.insert(dst.end(), src.begin(), src.begin() + 12);
+
+  const bool has_vp8x = (std::memcmp(src.data() + 12, "VP8X", 4) == 0);
+  if (!has_vp8x) {
+    const std::uint8_t vp8x_hdr[4] = {'V', 'P', '8', 'X'};
+    dst.insert(dst.end(), vp8x_hdr, vp8x_hdr + 4);
+    append_u32_le(dst, 10u);
+    const std::uint32_t w1 = static_cast<std::uint32_t>(width - 1);
+    const std::uint32_t h1 = static_cast<std::uint32_t>(height - 1);
+    const std::uint8_t payload[10] = {
+        0x04u, 0x00u, 0x00u, 0x00u,
+        static_cast<std::uint8_t>(w1 & 0xFFu), static_cast<std::uint8_t>((w1 >> 8u) & 0xFFu),
+        static_cast<std::uint8_t>((w1 >> 16u) & 0xFFu),
+        static_cast<std::uint8_t>(h1 & 0xFFu), static_cast<std::uint8_t>((h1 >> 8u) & 0xFFu),
+        static_cast<std::uint8_t>((h1 >> 16u) & 0xFFu),
+    };
+    dst.insert(dst.end(), payload, payload + 10);
+  }
+
+  std::size_t off = 12u;
+  while (off + 8u <= src.size()) {
+    const std::uint32_t sz = read_u32_le(src.data() + off + 4u);
+    const std::size_t padded = std::size_t(sz) + (sz & 1u);
+    if (off + 8u + padded > src.size()) break;
+    const bool is_xmp = (std::memcmp(src.data() + off, "XMP ", 4) == 0);
+    if (!is_xmp) {
+      const std::size_t dst_off = dst.size();
+      dst.insert(dst.end(), src.begin() + static_cast<std::ptrdiff_t>(off),
+                 src.begin() + static_cast<std::ptrdiff_t>(off + 8u + padded));
+      if (has_vp8x && off == 12u && sz >= 4u) {
+        dst[dst_off + 8u] |= 0x04u;
+      }
+    }
+    off += 8u + padded;
+  }
+
+  const std::uint8_t xmp_fourcc[4] = {'X', 'M', 'P', ' '};
+  dst.insert(dst.end(), xmp_fourcc, xmp_fourcc + 4);
+  append_u32_le(dst, static_cast<std::uint32_t>(xmp.size()));
+  dst.insert(dst.end(), reinterpret_cast<const std::uint8_t*>(xmp.data()),
+             reinterpret_cast<const std::uint8_t*>(xmp.data() + xmp.size()));
+  if ((xmp.size() & 1u) != 0u) dst.push_back(0u);
+  write_u32_le(dst.data() + 4u, static_cast<std::uint32_t>(dst.size() - 8u));
+
+  const fs::path parent = file.parent_path();
+  const fs::path tmp = parent.empty() ? parse::path_from_utf8(unique_tmp_tag() + ".webp")
+                                      : (parent / parse::path_from_utf8(unique_tmp_tag() + ".webp"));
+  std::FILE* out_f = os::open_file_write(tmp);
+  const bool wrote = out_f != nullptr && std::fwrite(dst.data(), 1, dst.size(), out_f) == dst.size();
+  const bool closed = out_f == nullptr || std::fclose(out_f) == 0;
+  if (!wrote || !closed) {
+    std::error_code ec;
+    fs::remove(tmp, ec);
+    fail("cannot write WebP metadata to " + parse::utf8_from_path(file));
+  }
+  os::atomic_replace(tmp, file);
+}
+
+std::optional<std::string> read_webp_metadata(const fs::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  if (!in) return std::nullopt;
+  std::uint8_t hdr[12];
+  in.read(reinterpret_cast<char*>(hdr), 12);
+  if (in.gcount() != 12 || std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WEBP", 4) != 0) {
+    return std::nullopt;
+  }
+  constexpr std::uint32_t k_max_xmp = 4u << 20;
+  while (in) {
+    std::uint8_t ch[8];
+    in.read(reinterpret_cast<char*>(ch), 8);
+    if (in.gcount() != 8) break;
+    const std::uint32_t sz = read_u32_le(ch + 4);
+    const std::size_t padded = std::size_t(sz) + (sz & 1u);
+    if (std::memcmp(ch, "XMP ", 4) == 0 && sz > 0u && sz <= k_max_xmp) {
+      std::string payload(sz, '\0');
+      in.read(payload.data(), static_cast<std::streamsize>(sz));
+      if (static_cast<std::size_t>(in.gcount()) != sz) return std::nullopt;
+      constexpr std::string_view k_tag_open = "<tela:metadata>";
+      constexpr std::string_view k_tag_close = "</tela:metadata>";
+      const std::size_t a = payload.find(k_tag_open);
+      if (a == std::string::npos) return std::nullopt;
+      const std::size_t b = payload.find(k_tag_close, a + k_tag_open.size());
+      if (b == std::string::npos) return std::nullopt;
+      return xml_unescape(std::string_view(payload).substr(a + k_tag_open.size(), b - (a + k_tag_open.size())));
+    }
+    in.seekg(static_cast<std::streamoff>(padded), std::ios::cur);
+  }
+  return std::nullopt;
+}
+
 }
 
 std::optional<std::string> read_media_comment(const fs::path& file) {
   const std::string u8 = parse::utf8_from_path(file);
   if (!fs::exists(file)) fail("no such file " + u8);
+  if (parse::ascii_lower(parse::utf8_from_path(file.extension())) == ".webp") {
+    if (auto meta = media_detail::read_webp_metadata(file); meta && !meta->empty()) return meta;
+  }
   const std::vector<std::uint8_t> raw =
       capture({require_media_tool("ffprobe", "reading metadata from " + u8), "-v", "error", "-show_entries",
                "format_tags=comment", "-of", "default=nw=1:nk=1", u8});

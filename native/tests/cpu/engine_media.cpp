@@ -415,6 +415,36 @@ void test_png_and_mp4_metadata(const fs::path& dir) {
                  "read_media_comment returns nullopt for plain MP4");
   check::require(engine::read_media_comment(embed_mp4) == payload,
                  "read_media_comment extracts exact JSON comment from MP4");
+
+  const std::string xml_payload =
+      R"({"frames":4,"prompt":"a <beaver> & \"friends\" 'ok'","seed":42,"width":32,"height":24})";
+  const fs::path still_webp = dir / "meta_still.webp";
+  const fs::path anim_webp = dir / "meta_anim.webp";
+  engine::write_image(pout, still_webp, xml_payload, 90);
+  const engine::Picture webp_pic = engine::read_picture(still_webp);
+  check::require(webp_pic.width == w && webp_pic.height == h && webp_pic.rgb.size() == rgb.size(),
+                 "still .webp decodes with exact dimensions");
+  check::require(engine::read_media_comment(still_webp) == xml_payload,
+                 "still .webp embedded XMP metadata roundtrips verbatim");
+
+  std::vector<std::uint8_t> webp_clip_rgb(std::size_t(mf) * rgb.size());
+  for (int f = 0; f < mf; ++f) {
+    const std::size_t base = std::size_t(f) * rgb.size();
+    for (std::size_t i = 0; i < rgb.size(); ++i)
+      webp_clip_rgb[base + i] = static_cast<std::uint8_t>((rgb[i] + f * 41) & 0xFF);
+  }
+  std::vector<float> dummy_audio(3200 * 2, 0.0f);
+  tela_outputs webp_av = mout;
+  webp_av.frames = webp_clip_rgb.data();
+  webp_av.audio = dummy_audio.data();
+  webp_av.audio_samples = 3200;
+  webp_av.audio_rate = 32000;
+  engine::write_clip(webp_av, anim_webp, {}, 24.0, xml_payload);
+  check::require(engine::read_media_comment(anim_webp) == xml_payload,
+                 "animated .webp embedded XMP metadata roundtrips verbatim");
+  const engine::Clip webp_clip = engine::read_clip(anim_webp, 0, 0.0);
+  check::require(webp_clip.width == w && webp_clip.height == h && webp_clip.count == mf,
+                 "animated .webp decodes all frames");
 }
 
 }  // namespace

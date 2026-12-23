@@ -177,6 +177,8 @@ bool is_video_extension(std::string_view ext) noexcept {
   return ext == ".mp4" || ext == ".mkv" || ext == ".mov" || ext == ".webm" || ext == ".m4v" || ext == ".avi";
 }
 
+bool is_webp_extension(std::string_view ext) noexcept { return ext == ".webp"; }
+
 bool is_image_extension(std::string_view ext) noexcept {
   return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp";
 }
@@ -335,7 +337,7 @@ void save_diffusion_output(const diffusion_vk::RenderOutput& out, const fs::path
     return;
   }
 
-  if (is_image_extension(ext)) {
+  if (is_image_extension(ext) && !(is_webp_extension(ext) && out.frames > 1)) {
     tela_outputs tout{};
     tout.frames = out.rgb24.data();
     tout.frame_count = 1;
@@ -345,7 +347,7 @@ void save_diffusion_output(const diffusion_vk::RenderOutput& out, const fs::path
     return;
   }
 
-  if (is_video_extension(ext)) {
+  if (is_video_extension(ext) || is_webp_extension(ext)) {
     tela_outputs tout{};
     tout.frames = out.rgb24.data();
     tout.frame_count = out.frames;
@@ -812,7 +814,7 @@ int run(const std::vector<std::string>& args) {
       tout.audio_rate = media.audio_rate;
     }
     const std::string ext = parse::ascii_lower(output.extension().string());
-    if (is_image_extension(ext)) engine::write_image(tout, output);
+    if (is_image_extension(ext) && !(is_webp_extension(ext) && media.count > 1)) engine::write_image(tout, output);
     else engine::write_clip(tout, output, video_encode, fps);
     std::printf("saved %s (upscaled %dx%d -> %dx%d, %d frame%s, %.1f ms, gpu=%s)\n", output.string().c_str(),
                 media.width, media.height, out_w, out_h, media.count, media.count == 1 ? "" : "s", up_ms,
@@ -1000,11 +1002,14 @@ int run(const std::vector<std::string>& args) {
       output = "out.safetensors";
     }
     const std::string out_ext = parse::ascii_lower(output.extension().string());
+    const bool is_webp = is_webp_extension(out_ext);
+    const bool is_anim_webp = is_webp && frames > 1;
     const bool is_video_ext = is_video_extension(out_ext);
-    const bool is_png = is_image_extension(out_ext);
+    const bool is_video_out = is_video_ext || is_anim_webp;
+    const bool is_still_out = is_image_extension(out_ext) && !is_anim_webp;
     const bool is_wav = (out_ext == ".wav");
     const bool is_st = (out_ext == ".safetensors");
-    if (!is_video_ext && !is_png && !is_wav && !is_st) {
+    if (!is_video_out && !is_still_out && !is_wav && !is_st) {
       throw std::runtime_error("render: unsupported output extension '" + out_ext +
                                "' (expected .mp4, .mkv, .mov, .webm, .png, .jpg, .webp, .wav, or .safetensors)");
     }
@@ -1012,16 +1017,19 @@ int run(const std::vector<std::string>& args) {
     const bool has_audio_stream = h3_cfg->has_audio;
     if (!dub_path.empty()) {
       if (!has_audio_stream) throw std::runtime_error("render: --dub requires an audio-capable checkpoint");
+      if (is_webp || is_still_out) {
+        throw std::runtime_error("render: --dub requires an audio-capable video output (.mp4, .mkv, .mov, .webm)");
+      }
       h3_eff_audio = AudioMode::generate;
     } else if (h3_eff_audio == AudioMode::auto_default) {
-      h3_eff_audio = (has_audio_stream && frames > 1) ? AudioMode::generate : AudioMode::none;
+      h3_eff_audio = (has_audio_stream && frames > 1 && !is_webp && !is_still_out) ? AudioMode::generate : AudioMode::none;
     } else if (h3_eff_audio != AudioMode::none && !has_audio_stream) {
       throw std::runtime_error("render: --audio requires an audio-capable checkpoint (e.g., h3 ref2va/fl2va)");
     }
     h3_run_audio = (h3_eff_audio != AudioMode::none);
 
-    if (vae_path.empty() && (is_video_ext || is_png || !canvas_path.empty() || !dub_path.empty())) {
-      const bool prefer_image = is_png && !has_audio_stream && !image_vae_disabled && canvas_path.empty();
+    if (vae_path.empty() && (is_video_out || is_still_out || !canvas_path.empty() || !dub_path.empty())) {
+      const bool prefer_image = is_still_out && !has_audio_stream && !image_vae_disabled && canvas_path.empty();
       vae_path = find_default_h3_vae(roots, prefer_image);
     }
     if (audio_vae_path.empty() && h3_run_audio && (is_wav || is_video_ext)) {
@@ -1030,12 +1038,13 @@ int run(const std::vector<std::string>& args) {
 
     std::error_code f_ec;
     if (decode_enabled && stop_after_step == 0) {
-      if (is_video_ext && (vae_path.empty() || !fs::is_regular_file(vae_path, f_ec) || f_ec)) {
+      if (is_video_out && (vae_path.empty() || !fs::is_regular_file(vae_path, f_ec) || f_ec)) {
         throw std::runtime_error("render: " + out_ext +
-                                 " muxing requires --vae (not found in model search paths; pass --vae <path> or --models <dir>, or use -o out.wav for audio-only)");
+                                 " output requires --vae (not found in model search paths; pass --vae <path> or --models <dir>, or use -o out.wav for audio-only)");
       }
-      if (is_png && (vae_path.empty() || !fs::is_regular_file(vae_path, f_ec) || f_ec)) {
-        throw std::runtime_error("render: .png output requires --vae (not found in model search paths; pass --vae <path> or --models <dir>)");
+      if (is_still_out && (vae_path.empty() || !fs::is_regular_file(vae_path, f_ec) || f_ec)) {
+        throw std::runtime_error("render: " + out_ext +
+                                 " output requires --vae (not found in model search paths; pass --vae <path> or --models <dir>)");
       }
       if (is_wav && (!h3_run_audio || audio_vae_path.empty() || !fs::is_regular_file(audio_vae_path, f_ec) || f_ec)) {
         throw std::runtime_error("render: .wav output requires --audio-vae and active audio stream");
@@ -1723,12 +1732,15 @@ int run(const std::vector<std::string>& args) {
 
     const std::string out_ext = parse::ascii_lower(output.extension().string());
     const bool is_video_ext = is_video_extension(out_ext);
+    const bool is_anim_webp = is_webp_extension(out_ext) && h3_lat_t > 1;
+    const bool is_still_out = is_image_extension(out_ext) && !is_anim_webp;
 
     std::vector<float> audio_pcm;
     int audio_samples = 0, audio_rate = 32000;
     double avae_ms = 0.0;
     double avae_load_ms = 0.0;
-    if (decode_enabled && stop_after_step == 0 && !audio_vae_path.empty() && run_audio && audio_t > 0) {
+    if (decode_enabled && stop_after_step == 0 && !audio_vae_path.empty() && run_audio && audio_t > 0 &&
+        (is_video_ext || out_ext == ".wav")) {
       const auto tal0 = std::chrono::steady_clock::now();
       const auto adec = h3_audio_vae_vk::Decoder::load(ctx, audio_vae_path);
       avae_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tal0).count();
@@ -1792,12 +1804,23 @@ int run(const std::vector<std::string>& args) {
         vae_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
         fw = lw * vdec.config().patch_size;
         fh = lh * vdec.config().patch_size;
-        out_frames = is_image_extension(out_ext)
+        const int dec_t = is_still_out ? 1 : h3_lat_t;
+        out_frames = is_still_out
                          ? 1
                          : h3_vae_vk::VideoDecoder::output_frames(h3_lat_t, vdec.config().clip_length,
                                                                   vdec.config().token_drop, vdec.config().ratio_t);
         const auto td0 = std::chrono::steady_clock::now();
-        all_rgb = vdec.decode_rgb24(ctx, ops, lat, is_image_extension(out_ext) ? 1 : h3_lat_t, lh, lw);
+        if (dec_t == 1 && h3_lat_t > 1) {
+          const std::size_t hw = std::size_t(lh) * std::size_t(lw);
+          std::vector<float> lat0(std::size_t(lat_c) * hw);
+          for (int c = 0; c < lat_c; ++c) {
+            std::copy_n(lat.data() + std::size_t(c) * std::size_t(h3_lat_t) * hw, hw,
+                        lat0.data() + std::size_t(c) * hw);
+          }
+          all_rgb = vdec.decode_rgb24(ctx, ops, lat0, 1, lh, lw);
+        } else {
+          all_rgb = vdec.decode_rgb24(ctx, ops, lat, dec_t, lh, lw);
+        }
         vae_decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
       } else {
         const auto tl0 = std::chrono::steady_clock::now();
@@ -1805,7 +1828,7 @@ int run(const std::vector<std::string>& args) {
         vae_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
         fw = lw * dec.config().patch_size;
         fh = lh * dec.config().patch_size;
-        const int dec_f = is_image_extension(out_ext) ? 1 : h3_lat_t;
+        const int dec_f = is_still_out ? 1 : h3_lat_t;
         out_frames = dec_f;
         const std::size_t hw = std::size_t(lh) * std::size_t(lw);
         all_rgb.reserve(std::size_t(dec_f) * std::size_t(fw) * std::size_t(fh) * 3u);
@@ -1876,7 +1899,7 @@ int run(const std::vector<std::string>& args) {
       }
       std::error_code ec;
       if (!output.parent_path().empty()) fs::create_directories(output.parent_path(), ec);
-      if (is_image_extension(out_ext)) engine::write_image(tout, output, meta_str);
+      if (is_still_out) engine::write_image(tout, output, meta_str);
       else engine::write_clip(tout, output, video_encode, fps > 0.0 ? fps : 24.0, meta_str);
       write_sidecar_if_requested(metadata_mode, output, render_meta);
       if (reserved_out) reserved_out->commit();

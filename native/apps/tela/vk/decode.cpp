@@ -46,15 +46,16 @@ struct InputSegment {
   int overlap_frames = -1;
 };
 
-enum class OutputKind : std::uint8_t { latent, image, video };
+enum class OutputKind : std::uint8_t { latent, image, webp, video };
 
 OutputKind classify_output_kind(const fs::path& output) {
   const std::string ext = parse::ascii_lower(parse::utf8_from_path(output.extension()));
   if (ext == ".safetensors") return OutputKind::latent;
-  if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp") return OutputKind::image;
+  if (ext == ".webp") return OutputKind::webp;
+  if (ext == ".png" || ext == ".jpg" || ext == ".jpeg") return OutputKind::image;
   if (ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm" || ext == ".avi") return OutputKind::video;
   throw std::runtime_error(
-      std::format("decode: unsupported output extension '{}' (expected .mp4/.mov/.mkv/.webm/.avi, .png/.jpg/.webp, or "
+      std::format("decode: unsupported output extension '{}' (expected .mp4/.mov/.mkv/.webm/.avi/.webp, .png/.jpg/.webp, or "
                   ".safetensors)",
                   ext));
 }
@@ -104,15 +105,19 @@ bool is_toggle_word(std::string_view sv) noexcept {
 }
 
 fs::path find_default_vae(std::span<const parse::ModelRoot> roots, bool prefer_image) {
-  static constexpr std::array<std::string_view, 5> k_vid = {
+  static constexpr std::array<std::string_view, 7> k_vid = {
       "minimax_h3_video_vae_decode_int8_convrot.safetensors",
+      "minimax_h3_video_vae_int8_convrot.safetensors",
       "minimax_h3_video_vae_decode_int8.safetensors",
       "minimax_h3_video_vae_decode.safetensors",
+      "minimax_h3_video_vae_fp16.safetensors",
       "minimax_h3_video_vae.safetensors",
       "h3_video_vae.safetensors",
   };
-  static constexpr std::array<std::string_view, 3> k_img = {
+  static constexpr std::array<std::string_view, 5> k_img = {
       "minimax_h3_image_vae_decode.safetensors",
+      "ostris_h3_image_vae_fp16.safetensors",
+      "minimax_h3_image_vae_fp16.safetensors",
       "minimax_h3_image_vae.safetensors",
       "h3_image_vae.safetensors",
   };
@@ -277,15 +282,18 @@ int run(const std::vector<std::string>& args) {
   av::validate_stitch_headers(probes, join_overlaps, "decode");
 
   const bool is_still = (inputs.size() == 1 && probes[0].frames == 1);
+  const bool is_webp_out = (out_kind == OutputKind::webp);
+  const bool write_as_image = (out_kind == OutputKind::image) || (is_webp_out && is_still);
+  const bool write_as_video = (out_kind == OutputKind::video) || (is_webp_out && !is_still);
   if (is_still && out_kind == OutputKind::video) {
     throw std::runtime_error(
         "decode: 1-frame still latent requires an image output (.png/.jpg/.webp) or .safetensors");
   }
   if (!is_still && out_kind == OutputKind::image) {
     throw std::runtime_error(
-        "decode: multi-frame video latent requires a video output (.mp4/.mov/.mkv/.webm/.avi) or .safetensors");
+        "decode: multi-frame video latent requires a video output (.mp4/.mov/.mkv/.webm/.avi/.webp) or .safetensors");
   }
-  if (out_kind == OutputKind::video) {
+  if (write_as_video || is_webp_out) {
     engine::require_media_tool("ffmpeg", "decode -o " + parse::utf8_from_path(output));
   }
 
@@ -299,7 +307,7 @@ int run(const std::vector<std::string>& args) {
   segments.shrink_to_fit();
 
   const av::Info out_info = stitched.data.info;
-  const bool has_audio = !stitched.data.audio.empty() && out_info.audio_t > 0;
+  const bool has_audio = !stitched.data.audio.empty() && out_info.audio_t > 0 && !is_webp_out;
 
   std::string ov_text;
   if (!stitched.overlap_frames.empty()) {
@@ -406,7 +414,7 @@ int run(const std::vector<std::string>& args) {
     out.audio_samples = audio_samples;
     out.audio_rate = audio_rate;
   }
-  if (out_kind == OutputKind::image) engine::write_image(out, output);
+  if (write_as_image) engine::write_image(out, output);
   else engine::write_clip(out, output, video_encode, 24.0);
 
   const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

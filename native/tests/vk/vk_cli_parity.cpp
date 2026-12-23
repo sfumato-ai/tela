@@ -494,6 +494,25 @@ void test_cli_binary(const fs::path& bin) {
         require(code == 1, "decode video latent to .png must fail");
       }
       {
+        const auto [code, out] = run_tela(bin, {"decode", lat1.string(), "--models", empty_dir.string(), "-o",
+                                                (scratch / "anim.webp").string()});
+        require(code == 1, "decode video latent to .webp without VAE fails on missing VAE");
+        require_contains("decode accepts multi-frame .webp (reaches VAE check)", out, "VAE checkpoint");
+      }
+      {
+        const auto [code, out] = run_tela(bin, {"decode", still_lat.string(), "--models", empty_dir.string(), "-o",
+                                                (scratch / "still.webp").string()});
+        require(code == 1, "decode still latent to .webp without VAE fails on missing VAE");
+        require_contains("decode accepts still .webp (reaches VAE check)", out, "VAE checkpoint");
+      }
+      {
+        const auto [code, out] = run_tela(
+            bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--frames", "5", "-o",
+                  (scratch / "no_vae_anim.webp").string()});
+        require(code == 1, "H3 animated .webp without VAE must fail on missing VAE");
+        require_contains("animated .webp upfront VAE check", out, "requires --vae");
+      }
+      {
         const auto [code, out] = run_tela(
             bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--dry-run", "--explain",
                   "--extend", lat1.string() + ":5", "--frames", "22", "--audio", "none"});

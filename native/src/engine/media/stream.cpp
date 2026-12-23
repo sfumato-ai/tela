@@ -424,11 +424,17 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
   if (!opts_.save_last_frame_png.empty()) last_frame_rgb_.resize(frame_bytes_);
 
   const std::string ffmpeg_bin = require_media_tool("ffmpeg", "encoding " + parse::utf8_from_path(output_path_));
-  resolved_codec_ = resolve_video_codec(ffmpeg_bin, opts_.encode, width, height, opts_.cancel);
-
   const std::string tag = media_detail::unique_tmp_tag();
   const std::string ext_raw = parse::utf8_from_path(output_path_.extension());
   const std::string ext_low = parse::ascii_lower(ext_raw);
+  const bool is_webp = (ext_low == ".webp");
+  if (is_webp) {
+    if (ffmpeg_has_encoder(ffmpeg_bin, "libwebp_anim")) resolved_codec_ = "libwebp_anim";
+    else if (ffmpeg_has_encoder(ffmpeg_bin, "libwebp")) resolved_codec_ = "libwebp";
+    else fail("ffmpeg does not have libwebp_anim or libwebp encoder (required for .webp output)");
+  } else {
+    resolved_codec_ = resolve_video_codec(ffmpeg_bin, opts_.encode, width, height, opts_.cancel);
+  }
   const std::string tmp_ext = ext_raw.empty() ? std::string(".mp4") : ext_raw;
   tmp_out_ = parent.empty() ? parse::path_from_utf8(tag + tmp_ext) : (parent / parse::path_from_utf8(tag + tmp_ext));
 
@@ -440,7 +446,7 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
                std::to_string(width) + "x" + std::to_string(height), "-r", fps_str, "-i", "-"};
 
   try {
-    if (eff_audio.kind == AudioSourceKind::pcm_f32 && eff_audio.pcm.pcm && eff_audio.pcm.samples > 0 &&
+    if (!is_webp && eff_audio.kind == AudioSourceKind::pcm_f32 && eff_audio.pcm.pcm && eff_audio.pcm.samples > 0 &&
         eff_audio.pcm.rate > 0) {
       tmp_audio_ =
           parent.empty() ? parse::path_from_utf8(tag + ".f32") : (parent / parse::path_from_utf8(tag + ".f32"));
@@ -452,7 +458,7 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
       args.insert(args.end(), {"-f", "f32le", "-ar", std::to_string(eff_audio.pcm.rate), "-ac", "2", "-i",
                                parse::utf8_from_path(tmp_audio_), "-map", "0:v:0", "-map", "1:a:0", "-c:a",
                                ext_low == ".webm" ? "libopus" : "aac", "-b:a", "192k"});
-    } else if (eff_audio.kind == AudioSourceKind::copy_from_file && !eff_audio.src_file.empty()) {
+    } else if (!is_webp && eff_audio.kind == AudioSourceKind::copy_from_file && !eff_audio.src_file.empty()) {
       args.insert(args.end(), {"-i", parse::utf8_from_path(eff_audio.src_file), "-map", "0:v:0", "-map", "1:a:0",
                                "-shortest"});
       if (audio_copy_compatible(ext_low, parse::ascii_lower(eff_audio.src_codec))) {
@@ -462,10 +468,16 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
       }
     }
 
-    const bool faststart = (ext_low.empty() || ext_low == ".mp4" || ext_low == ".mov" || ext_low == ".m4v");
-    append_video_codec_args(args, opts_.encode, resolved_codec_, faststart);
-    if (!opts_.metadata_comment.empty())
-      args.insert(args.end(), {"-metadata", "comment=" + opts_.metadata_comment});
+    if (is_webp) {
+      const int webp_q = (opts_.encode.crf == 0) ? 100 : std::clamp(100 - opts_.encode.crf, 10, 100);
+      args.insert(args.end(), {"-c:v", resolved_codec_, "-loop", "0", "-quality", std::to_string(webp_q)});
+      if (opts_.encode.crf == 0) args.insert(args.end(), {"-lossless", "1"});
+    } else {
+      const bool faststart = (ext_low.empty() || ext_low == ".mp4" || ext_low == ".mov" || ext_low == ".m4v");
+      append_video_codec_args(args, opts_.encode, resolved_codec_, faststart);
+      if (!opts_.metadata_comment.empty())
+        args.insert(args.end(), {"-metadata", "comment=" + opts_.metadata_comment});
+    }
     args.push_back(parse::utf8_from_path(tmp_out_));
 
     proc_ = os::Process(args, true, false, false, true);
@@ -518,6 +530,10 @@ void VideoWriter::finish() {
     fail("ffmpeg failed (status " + std::to_string(rc) + ")" + (tail.empty() ? "" : (": " + tail)));
   }
   try {
+    if (parse::ascii_lower(parse::utf8_from_path(output_path_.extension())) == ".webp" &&
+        !opts_.metadata_comment.empty()) {
+      media_detail::embed_webp_metadata(tmp_out_, width_, height_, opts_.metadata_comment);
+    }
     os::atomic_replace(tmp_out_, output_path_);
     tmp_out_.clear();
   } catch (...) {
@@ -572,8 +588,12 @@ void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeO
                 std::string_view metadata_comment) {
   validate_video_encode(encode);
   if (!std::isfinite(fps) || fps <= 0.0) fail("fps must be positive and finite");
-  if (!out.frames || out.frame_count <= 0 || out.width <= 0 || out.height <= 0 || out.width % 2 || out.height % 2)
-    fail("the frames must be a positive, even size to encode as h264");
+  const bool is_webp = (parse::ascii_lower(parse::utf8_from_path(mp4.extension())) == ".webp");
+  if (!out.frames || out.frame_count <= 0 || out.width <= 0 || out.height <= 0 ||
+      (!is_webp && (out.width % 2 || out.height % 2))) {
+    fail(is_webp ? "the frames must be a positive size to encode as webp"
+                 : "the frames must be a positive, even size to encode as h264");
+  }
 
   VideoWriterOptions opts;
   opts.encode = encode;
