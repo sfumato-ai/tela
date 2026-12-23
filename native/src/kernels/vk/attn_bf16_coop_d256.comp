@@ -34,6 +34,18 @@ uint f32_to_bf16_bits(float x) {
   return (u + 0x7FFFu + lsb) >> 16u;
 }
 
+float pow2_scale_from_bits(uint max_u) {
+  if (max_u == 0u) return 1.0;
+  int sh = clamp(int((max_u >> 23u) & 0xFFu) - 140, 1, 114);
+  return uintBitsToFloat(uint(127 + sh) << 23u);
+}
+
+float pow2_inv_from_bits(uint max_u) {
+  if (max_u == 0u) return 1.0;
+  int sh = clamp(int((max_u >> 23u) & 0xFFu) - 140, 1, 114);
+  return uintBitsToFloat(uint(127 - sh) << 23u);
+}
+
 const uint BR = 16u;
 const uint BC = 32u;
 const uint SK = 264u;
@@ -46,6 +58,9 @@ shared float sm_o[4][16u * 64u];    // 16,384 B (4 quarters x 16x64 FP32 accum)
 shared float sm_m[16];
 shared float sm_l[16];
 shared float sm_alpha[16];
+shared uint sm_max_q;
+shared uint sm_max_k;
+shared uint sm_max_v;
 
 void main() {
   uint q_block = gl_WorkGroupID.x * BR;
@@ -70,19 +85,24 @@ void main() {
   uint kv_diag_off = (pc.kv_len >= pc.q_len) ? (pc.kv_len - pc.q_len) : 0u;
   uint wg_kv_limit = (pc.causal != 0u) ? min(pc.kv_len, last_q + kv_diag_off + 1u) : pc.kv_len;
 
+  if (tid == 0u) { sm_max_q = 0u; sm_max_k = 0u; sm_max_v = 0u; }
+  barrier();
+
   // Stage Q[0..15, 0..255] into sm_kv.
   for (uint idx = tid; idx < 16u * 128u; idx += 128u) {
     uint r = idx >> 7u;
     uint p = idx & 127u;
     uint qi = q_block + r;
-    float16_t v0 = float16_t(0.0), v1 = float16_t(0.0);
+    float fq0 = 0.0, fq1 = 0.0;
     if (qi < pc.q_len) {
       uint w = q_words[seg_q_base + (qi * pc.q_heads + qh) * half_words + p];
-      v0 = float16_t(lo_bf16(w));
-      v1 = float16_t(hi_bf16(w));
+      fq0 = lo_bf16(w);
+      fq1 = hi_bf16(w);
+      uint qu = floatBitsToUint(max(abs(fq0), abs(fq1)));
+      if (qu > 0x47000000u && qu < 0x7F800000u) atomicMax(sm_max_q, qu);
     }
-    sm_kv[r * SK + p * 2u] = v0;
-    sm_kv[r * SK + p * 2u + 1u] = v1;
+    sm_kv[r * SK + p * 2u] = float16_t(fq0);
+    sm_kv[r * SK + p * 2u + 1u] = float16_t(fq1);
   }
   if (tid < 16u) {
     sm_m[tid] = -1e30;
@@ -93,6 +113,23 @@ void main() {
     sm_o[idx >> 10u][idx & 1023u] = 0.0;
   }
   barrier();
+
+  uint qu_tile = sm_max_q;
+  if (qu_tile != 0u) {
+    float inv_sq = pow2_inv_from_bits(qu_tile);
+    for (uint idx = tid; idx < 16u * 128u; idx += 128u) {
+      uint r = idx >> 7u;
+      uint p = idx & 127u;
+      uint qi = q_block + r;
+      if (qi < pc.q_len) {
+        uint w = q_words[seg_q_base + (qi * pc.q_heads + qh) * half_words + p];
+        sm_kv[r * SK + p * 2u] = float16_t(lo_bf16(w) * inv_sq);
+        sm_kv[r * SK + p * 2u + 1u] = float16_t(hi_bf16(w) * inv_sq);
+      }
+    }
+    barrier();
+  }
+  float sq = pow2_scale_from_bits(qu_tile);
 
   // Wave32/wave16: 4 subgroups own 1 quarter each (q0..q3). Wave64: 2 subgroups own 2 quarters each (q0..q7).
   bool split2 = (n_sg == 2u);
@@ -116,19 +153,38 @@ void main() {
   for (uint k_start = 0u; k_start < wg_kv_limit; k_start += BC) {
     uint valid_k = min(BC, wg_kv_limit - k_start);
 
+    if (tid == 0u) sm_max_v = 0u;
     for (uint idx = tid; idx < BC * 128u; idx += 128u) {
       uint tk = idx >> 7u;
       uint p = idx & 127u;
-      float16_t k0 = float16_t(0.0), k1 = float16_t(0.0);
+      float fk0 = 0.0, fk1 = 0.0;
       if (tk < valid_k) {
         uint kw = k_words[seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * half_words + p];
-        k0 = float16_t(lo_bf16(kw));
-        k1 = float16_t(hi_bf16(kw));
+        fk0 = lo_bf16(kw);
+        fk1 = hi_bf16(kw);
+        uint ku = floatBitsToUint(max(abs(fk0), abs(fk1)));
+        if (ku > 0x47000000u && ku < 0x7F800000u) atomicMax(sm_max_k, ku);
       }
-      sm_kv[tk * SK + p * 2u] = k0;
-      sm_kv[tk * SK + p * 2u + 1u] = k1;
+      sm_kv[tk * SK + p * 2u] = float16_t(fk0);
+      sm_kv[tk * SK + p * 2u + 1u] = float16_t(fk1);
     }
     barrier();
+
+    uint ku_tile = sm_max_k;
+    if (ku_tile != 0u) {
+      float inv_sk = pow2_inv_from_bits(ku_tile);
+      for (uint idx = tid; idx < BC * 128u; idx += 128u) {
+        uint tk = idx >> 7u;
+        uint p = idx & 127u;
+        if (tk < valid_k) {
+          uint kw = k_words[seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * half_words + p];
+          sm_kv[tk * SK + p * 2u] = float16_t(lo_bf16(kw) * inv_sk);
+          sm_kv[tk * SK + p * 2u + 1u] = float16_t(hi_bf16(kw) * inv_sk);
+        }
+      }
+      barrier();
+    }
+    float tile_scale_log2 = scale_log2 * (sq * pow2_scale_from_bits(ku_tile));
 
     if (active_sg) {
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
@@ -176,18 +232,20 @@ void main() {
     }
     barrier();
 
-    // Load V tile into sm_kv and compute row-wise softmax over the summed partials.
+    if (tid == 0u) sm_max_k = 0u;
     for (uint idx = tid; idx < BC * 128u; idx += 128u) {
       uint tk = idx >> 7u;
       uint p = idx & 127u;
-      float16_t v0 = float16_t(0.0), v1 = float16_t(0.0);
+      float fv0 = 0.0, fv1 = 0.0;
       if (tk < valid_k) {
         uint vw = v_words[seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * half_words + p];
-        v0 = float16_t(lo_bf16(vw));
-        v1 = float16_t(hi_bf16(vw));
+        fv0 = lo_bf16(vw);
+        fv1 = hi_bf16(vw);
+        uint vu = floatBitsToUint(max(abs(fv0), abs(fv1)));
+        if (vu > 0x47000000u && vu < 0x7F800000u) atomicMax(sm_max_v, vu);
       }
-      sm_kv[tk * SK + p * 2u] = v0;
-      sm_kv[tk * SK + p * 2u + 1u] = v1;
+      sm_kv[tk * SK + p * 2u] = float16_t(fv0);
+      sm_kv[tk * SK + p * 2u + 1u] = float16_t(fv1);
     }
 
     if (tid < 16u) {
@@ -199,7 +257,7 @@ void main() {
       for (uint c = 0u; c < row_valid; ++c) {
         float sc = split2 ? (sm_s[0][r * BC + c] + sm_s[1][r * BC + c])
                           : (sm_s[0][r * BC + c] + sm_s[1][r * BC + c] + sm_s[2][r * BC + c] + sm_s[3][r * BC + c]);
-        sc *= scale_log2;
+        sc *= tile_scale_log2;
         sm_s[0][r * BC + c] = sc;
         m_tile = max(m_tile, sc);
       }
@@ -225,6 +283,22 @@ void main() {
     }
     barrier();
 
+    uint vu_tile = sm_max_v;
+    if (vu_tile != 0u) {
+      float inv_sv = pow2_inv_from_bits(vu_tile);
+      for (uint idx = tid; idx < BC * 128u; idx += 128u) {
+        uint tk = idx >> 7u;
+        uint p = idx & 127u;
+        if (tk < valid_k) {
+          uint vw = v_words[seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * half_words + p];
+          sm_kv[tk * SK + p * 2u] = float16_t(lo_bf16(vw) * inv_sv);
+          sm_kv[tk * SK + p * 2u + 1u] = float16_t(hi_bf16(vw) * inv_sv);
+        }
+      }
+      barrier();
+    }
+    float sv = pow2_scale_from_bits(vu_tile);
+
     if (active_sg) {
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> p0, p1;
       coopMatLoad(p0, sm_p, 0u, BC, gl_CooperativeMatrixLayoutRowMajor);
@@ -246,7 +320,7 @@ void main() {
           for (uint idx = lane; idx < 256u; idx += sg_sz) {
             uint r = idx >> 4u;
             uint c = idx & 15u;
-            sm_o[o_slot][r * 64u + dc + c] = fma(sm_o[o_slot][r * 64u + dc + c], sm_alpha[r], sm_s[sg][idx]);
+            sm_o[o_slot][r * 64u + dc + c] = fma(sm_o[o_slot][r * 64u + dc + c], sm_alpha[r], sm_s[sg][idx] * sv);
           }
           subgroupBarrier();
         }

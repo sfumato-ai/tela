@@ -1514,6 +1514,226 @@ void test_dit_wave_kernels(Context& ctx, Kernels& k, std::mt19937& rng) {
   }
 }
 
+void test_coop_fp16_overflow_safety(Context& ctx, Kernels& k, std::mt19937& rng) {
+  auto check_finite_and_rel = [](const char* name, const std::vector<std::uint16_t>& got,
+                                 const std::vector<double>& ref, double max_rel) {
+    check_cond(got.size() == ref.size(), "overflow test size mismatch");
+    double num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      const float g = unpack_bf16(got[i]);
+      if (!std::isfinite(g)) {
+        throw std::runtime_error(std::string(name) + ": non-finite output at idx " + std::to_string(i));
+      }
+      const double d = double(g) - ref[i];
+      num += d * d;
+      den += ref[i] * ref[i];
+    }
+    const double rel = std::sqrt(num / std::max(den, 1e-30));
+    if (!(rel <= max_rel)) {
+      throw std::runtime_error(std::string(name) + ": rel_l2=" + std::to_string(rel) + " > " + std::to_string(max_rel));
+    }
+    std::printf("  PASS %-32s finite=100%% rel_l2=%.5f\n", name, rel);
+  };
+
+  // 1. gemm_bf16_coop: rows 0..15 have 1.5e6 outliers, rows 16..31 have O(1) values (exact H3 sink+video pattern).
+  {
+    constexpr int m = 32, n = 64, kk = 64;
+    auto a = rand_bf16(rng, std::size_t(m) * kk, -1.0f, 1.0f);
+    for (int r = 0; r < 16; ++r) {
+      for (int c = 0; c < kk; c += 7) a[std::size_t(r) * kk + c] = pack_bf16((c % 2 == 0) ? 1.5e6f : -2.0e5f);
+    }
+    const auto b = rand_bf16(rng, std::size_t(n) * kk, -0.5f, 0.5f);
+    std::vector<double> ref(std::size_t(m) * n, 0.0);
+    for (int r = 0; r < m; ++r) {
+      for (int c = 0; c < n; ++c) {
+        double acc = 0.0;
+        for (int j = 0; j < kk; ++j) acc += double(unpack_bf16(a[std::size_t(r) * kk + j])) * double(unpack_bf16(b[std::size_t(c) * kk + j]));
+        ref[std::size_t(r) * n + c] = acc;
+      }
+    }
+    Buffer da(ctx, a.size() * 2u, MemoryUsage::device_local);
+    Buffer db(ctx, b.size() * 2u, MemoryUsage::device_local);
+    Buffer dc(ctx, ref.size() * 2u, MemoryUsage::device_local);
+    da.upload(ctx, a.data(), a.size() * 2u);
+    db.upload(ctx, b.data(), b.size() * 2u);
+    k.gemm_bf16(ctx, da, db, nullptr, dc, m, n, kk);
+    std::vector<std::uint16_t> got(ref.size());
+    dc.download(ctx, got.data(), got.size() * 2u);
+    check_finite_and_rel("gemm_bf16_coop overflow 1.5e6", got, ref, 0.008);
+    // Verify normal rows 16..31 kept full precision (unscaled strip).
+    std::vector<std::uint16_t> g_norm(got.begin() + 16 * n, got.end());
+    std::vector<double> r_norm(ref.begin() + 16 * n, ref.end());
+    check_finite_and_rel("gemm_bf16_coop normal strip", g_norm, r_norm, 0.008);
+  }
+
+  // 2. gemm_w8a16_coop & gemm_w4a16_coop & gemm_nvfp4_coop with 1e6 inputs
+  {
+    constexpr int m = 32, n = 64, kk = 64;
+    auto a = rand_bf16(rng, std::size_t(m) * kk, -1.0f, 1.0f);
+    for (int r = 0; r < 16; ++r) a[std::size_t(r) * kk + (r % kk)] = pack_bf16(1.2e6f);
+    Buffer da(ctx, a.size() * 2u, MemoryUsage::device_local);
+    da.upload(ctx, a.data(), a.size() * 2u);
+
+    // W8A16
+    std::vector<std::int8_t> bi8(std::size_t(n) * kk);
+    std::uniform_int_distribution<int> di8(-120, 120);
+    for (auto& v : bi8) v = static_cast<std::int8_t>(di8(rng));
+    const auto sc8 = rand_f32(rng, n, 0.002f, 0.02f);
+    std::vector<double> ref8(std::size_t(m) * n, 0.0);
+    for (int r = 0; r < m; ++r) {
+      for (int c = 0; c < n; ++c) {
+        double acc = 0.0;
+        for (int j = 0; j < kk; ++j) acc += double(unpack_bf16(a[std::size_t(r) * kk + j])) * double(bi8[std::size_t(c) * kk + j]);
+        ref8[std::size_t(r) * n + c] = acc * double(sc8[std::size_t(c)]);
+      }
+    }
+    Buffer db8(ctx, bi8.size(), MemoryUsage::device_local);
+    Buffer ds8(ctx, sc8.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dc8(ctx, ref8.size() * 2u, MemoryUsage::device_local);
+    db8.upload(ctx, bi8.data(), bi8.size());
+    ds8.upload(ctx, sc8.data(), sc8.size() * sizeof(float));
+    k.gemm_int8(ctx, da, db8, ds8, nullptr, dc8, m, n, kk);
+    std::vector<std::uint16_t> got8(ref8.size());
+    dc8.download(ctx, got8.data(), got8.size() * 2u);
+    check_finite_and_rel("gemm_w8a16_coop overflow 1.2e6", got8, ref8, 0.008);
+
+    // W4A16 (group_size=32)
+    constexpr int gs = 32;
+    const int groups = kk / gs;
+    std::vector<std::uint32_t> bi4(std::size_t(n) * (kk / 8), 0u);
+    std::vector<int> q4(std::size_t(n) * kk);
+    std::uniform_int_distribution<int> di4(-7, 7);
+    for (int c = 0; c < n; ++c) {
+      for (int j = 0; j < kk; ++j) {
+        const int v = di4(rng);
+        q4[std::size_t(c) * kk + j] = v;
+        bi4[std::size_t(c) * (kk / 8) + (j / 8)] |= (std::uint32_t(v & 0xF) << ((j & 7) * 4));
+      }
+    }
+    const auto sc4 = rand_f32(rng, std::size_t(n) * groups, 0.01f, 0.08f);
+    std::vector<double> ref4(std::size_t(m) * n, 0.0);
+    for (int r = 0; r < m; ++r) {
+      for (int c = 0; c < n; ++c) {
+        double acc = 0.0;
+        for (int j = 0; j < kk; ++j) {
+          acc += double(unpack_bf16(a[std::size_t(r) * kk + j])) * double(q4[std::size_t(c) * kk + j]) *
+                 double(sc4[std::size_t(c) * groups + (j / gs)]);
+        }
+        ref4[std::size_t(r) * n + c] = acc;
+      }
+    }
+    Buffer db4(ctx, bi4.size() * sizeof(std::uint32_t), MemoryUsage::device_local);
+    Buffer ds4(ctx, sc4.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dc4(ctx, ref4.size() * 2u, MemoryUsage::device_local);
+    db4.upload(ctx, bi4.data(), bi4.size() * sizeof(std::uint32_t));
+    ds4.upload(ctx, sc4.data(), sc4.size() * sizeof(float));
+    k.gemm_int4(ctx, da, db4, ds4, nullptr, dc4, m, n, kk, gs);
+    std::vector<std::uint16_t> got4(ref4.size());
+    dc4.download(ctx, got4.data(), got4.size() * 2u);
+    check_finite_and_rel("gemm_w4a16_coop overflow 1.2e6", got4, ref4, 0.008);
+  }
+
+  // 3. gemm_w4a4_coop with BOTH x_rot > 65504 and lora_t > 65504 (the exact H3 block-49 failure mode).
+  {
+    constexpr int m = 32, n = 64, kk = 256, gs = 256, rank = 32;
+    auto xrot = rand_f32(rng, std::size_t(m) * kk, -2.0f, 2.0f);
+    for (int r = 0; r < 16; ++r) xrot[std::size_t(r) * kk + r] = 1.8e5f;
+    std::vector<std::uint8_t> qw(std::size_t(n) * (kk / 2), 0u);
+    std::vector<int> qv(std::size_t(n) * kk);
+    std::uniform_int_distribution<int> di4(-7, 7);
+    for (int c = 0; c < n; ++c) {
+      for (int j = 0; j < kk; ++j) {
+        const int v = di4(rng);
+        qv[std::size_t(c) * kk + j] = v;
+        if ((j & 1) == 0) qw[std::size_t(c) * (kk / 2) + (j / 2)] = static_cast<std::uint8_t>(v & 0xF);
+        else qw[std::size_t(c) * (kk / 2) + (j / 2)] |= static_cast<std::uint8_t>((v & 0xF) << 4);
+      }
+    }
+    std::vector<std::uint16_t> ws_f16(static_cast<std::size_t>(n));
+    for (int c = 0; c < n; ++c) ws_f16[std::size_t(c)] = pack_fp16(0.05f);
+    auto lt = rand_bf16(rng, std::size_t(m) * rank, -1.0f, 1.0f);
+    for (int r = 0; r < 16; ++r) lt[std::size_t(r) * rank] = pack_bf16(1.2e5f);
+    const auto lu = rand_bf16(rng, std::size_t(n) * rank, -0.25f, 0.25f);
+    std::vector<double> ref(std::size_t(m) * n, 0.0);
+    for (int r = 0; r < m; ++r) {
+      for (int c = 0; c < n; ++c) {
+        double acc = 0.0;
+        const double sc = double(unpack_fp16(ws_f16[std::size_t(c)]));
+        for (int j = 0; j < kk; ++j) acc += double(xrot[std::size_t(r) * kk + j]) * double(qv[std::size_t(c) * kk + j]) * sc;
+        for (int rk = 0; rk < rank; ++rk) {
+          acc += double(unpack_bf16(lt[std::size_t(r) * rank + rk])) * double(unpack_bf16(lu[std::size_t(c) * rank + rk]));
+        }
+        ref[std::size_t(r) * n + c] = acc;
+      }
+    }
+    Buffer dx(ctx, xrot.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dq(ctx, qw.size(), MemoryUsage::device_local);
+    Buffer ds(ctx, ws_f16.size() * 2u, MemoryUsage::device_local);
+    Buffer dlt(ctx, lt.size() * 2u, MemoryUsage::device_local);
+    Buffer dlu(ctx, lu.size() * 2u, MemoryUsage::device_local);
+    Buffer dout(ctx, ref.size() * 2u, MemoryUsage::device_local);
+    dx.upload(ctx, xrot.data(), xrot.size() * sizeof(float));
+    dq.upload(ctx, qw.data(), qw.size());
+    ds.upload(ctx, ws_f16.data(), ws_f16.size() * 2u);
+    dlt.upload(ctx, lt.data(), lt.size() * 2u);
+    dlu.upload(ctx, lu.data(), lu.size() * 2u);
+    {
+      tela::vk::Batch b(ctx);
+      const auto ltb = tela::vk_ops::whole(dlt), lub = tela::vk_ops::whole(dlu);
+      k.record_gemm_w4a4_bf16(b, tela::vk_ops::whole(dx), tela::vk_ops::whole(dq), tela::vk_ops::whole(ds), &ltb, &lub,
+                              nullptr, tela::vk_ops::whole(dout), m, n, kk, gs, rank);
+      b.submit();
+    }
+    std::vector<std::uint16_t> got(ref.size());
+    dout.download(ctx, got.data(), got.size() * 2u);
+    check_finite_and_rel("gemm_w4a4_coop overflow+lora", got, ref, 0.008);
+  }
+
+  // 4. attn_bf16_coop_d128 with V exceeding FP16 max (un-normed V stream).
+  {
+    constexpr int len = 64, heads = 2, hd = 128;
+    const auto q = rand_bf16(rng, std::size_t(len) * heads * hd, -0.5f, 0.5f);
+    const auto kk = rand_bf16(rng, std::size_t(len) * heads * hd, -0.5f, 0.5f);
+    auto v = rand_bf16(rng, std::size_t(len) * heads * hd, -1.0f, 1.0f);
+    for (int h = 0; h < heads; ++h) v[std::size_t(h) * hd] = pack_bf16(2.5e5f);
+    const double scale = 1.0 / std::sqrt(double(hd));
+    std::vector<double> ref(std::size_t(len) * heads * hd, 0.0);
+    for (int h = 0; h < heads; ++h) {
+      for (int qi = 0; qi < len; ++qi) {
+        std::vector<double> sc(len);
+        double mx = -1e300;
+        for (int ki = 0; ki < len; ++ki) {
+          double dot = 0.0;
+          for (int d = 0; d < hd; ++d) {
+            dot += double(unpack_bf16(q[(std::size_t(qi) * heads + h) * hd + d])) *
+                   double(unpack_bf16(kk[(std::size_t(ki) * heads + h) * hd + d]));
+          }
+          sc[ki] = dot * scale;
+          mx = std::max(mx, sc[ki]);
+        }
+        double sum = 0.0;
+        for (int ki = 0; ki < len; ++ki) { sc[ki] = std::exp(sc[ki] - mx); sum += sc[ki]; }
+        for (int d = 0; d < hd; ++d) {
+          double acc = 0.0;
+          for (int ki = 0; ki < len; ++ki) acc += (sc[ki] / sum) * double(unpack_bf16(v[(std::size_t(ki) * heads + h) * hd + d]));
+          ref[(std::size_t(qi) * heads + h) * hd + d] = acc;
+        }
+      }
+    }
+    Buffer dq(ctx, q.size() * 2u, MemoryUsage::device_local);
+    Buffer dk(ctx, kk.size() * 2u, MemoryUsage::device_local);
+    Buffer dv(ctx, v.size() * 2u, MemoryUsage::device_local);
+    Buffer dout(ctx, ref.size() * 2u, MemoryUsage::device_local);
+    dq.upload(ctx, q.data(), q.size() * 2u);
+    dk.upload(ctx, kk.data(), kk.size() * 2u);
+    dv.upload(ctx, v.data(), v.size() * 2u);
+    k.attn_bf16(ctx, dq, dk, dv, dout, {len, len, heads, heads, hd, 0.0f, false});
+    std::vector<std::uint16_t> got(ref.size());
+    dout.download(ctx, got.data(), got.size() * 2u);
+    check_finite_and_rel("attn_bf16_coop_d128 V=2.5e5", got, ref, 0.01);
+  }
+}
+
 }
 
 int main() {
@@ -1556,6 +1776,7 @@ int main() {
   test_conv1d_add_out_bias_and_add_row(ctx, kernels, rng);
   test_decode_wave_kernels(ctx, kernels, rng);
   test_dit_wave_kernels(ctx, kernels, rng);
+  test_coop_fp16_overflow_safety(ctx, kernels, rng);
   test_rope(ctx, kernels, rng);
   test_attn(ctx, kernels, rng, 17, 23, 4, 2, 64, false, "attn_bf16 gqa 17x23 d=64");
   test_attn(ctx, kernels, rng, 19, 19, 4, 4, 128, true, "attn_bf16 causal 19x19 d=128");

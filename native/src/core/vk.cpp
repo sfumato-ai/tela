@@ -401,7 +401,8 @@ Context::Context(int device_index, bool enable_validation) {
     if (enable_push_desc) dev_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
 
     const bool enable_fp16 = info_.has_fp16 && info_.has_storage_16bit && info_.api_version >= VK_API_VERSION_1_2;
-    const bool enable_cm = info_.has_coop_mat && (info_.has_coop_mat_fp16 || info_.has_coop_mat_int8) && enable_fp16;
+    const bool enable_cm = info_.has_coop_mat && (info_.has_coop_mat_fp16 || info_.has_coop_mat_int8) && enable_fp16 &&
+                           !env_flag_enabled("TELA_VK_NO_COOP_MAT");
     if (enable_cm) dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
 
     VkPhysicalDevice16BitStorageFeatures feat16{};
