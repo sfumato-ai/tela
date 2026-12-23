@@ -5,7 +5,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
 #extension GL_KHR_shader_subgroup_basic : enable
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer BufA { int8_t a_vals[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufB { int8_t b_vals[]; };
@@ -36,12 +36,12 @@ uint f32_to_bf16_bits(float x) {
   return (u + 0x7FFFu + lsb) >> 16u;
 }
 
-const uint SA = 48u;
-const uint SB = 48u;
+const uint SA = 80u;
+const uint SB = 80u;
 
-shared int8_t sm_a[64u * SA];
-shared int8_t sm_b[64u * SB];
-shared int sm_c[4][256];
+shared int8_t sm_a[128u * SA];
+shared int8_t sm_b[128u * SB];
+shared int sm_c[8][256];
 
 void store_tile(coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc,
                 uint sg_slot, uint base_r, uint base_c) {
@@ -71,29 +71,29 @@ void store_tile(coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> 
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
-  uint tile_row = gl_WorkGroupID.y * 64u;
-  uint tile_col = gl_WorkGroupID.x * 64u;
+  uint tile_row = gl_WorkGroupID.y * 128u;
+  uint tile_col = gl_WorkGroupID.x * 128u;
 
-  uint sg_step = min(gl_NumSubgroups, 4u);
-  for (uint q_base = 0u; q_base < 4u; q_base += sg_step) {
-    uint quad = q_base + gl_SubgroupID;
-    bool active_sg = (gl_SubgroupID < sg_step) && (quad < 4u);
-    uint qm = (quad >> 1u) * 32u;
-    uint qn = (quad & 1u) * 32u;
+  uint sg_step = min(gl_NumSubgroups, 8u);
+  for (uint s_base = 0u; s_base < 8u; s_base += sg_step) {
+    uint slot = s_base + gl_SubgroupID;
+    bool active_sg = (gl_SubgroupID < sg_step) && (slot < 8u);
+    uint qm = (slot >> 1u) * 32u;
+    uint qn = (slot & 1u) * 64u;
 
-    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
-        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
-    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 =
-        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
-    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 =
-        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
-    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 =
-        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c01 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c02 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c03 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c10 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c11 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c12 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c13 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
 
-    for (uint kt = 0u; kt < pc.k; kt += 32u) {
-      for (uint idx = tid; idx < 64u * 32u; idx += 128u) {
-        uint r = idx >> 5u;
-        uint c = idx & 31u;
+    for (uint kt = 0u; kt < pc.k; kt += 64u) {
+      for (uint idx = tid; idx < 128u * 64u; idx += 256u) {
+        uint r = idx >> 6u;
+        uint c = idx & 63u;
         uint gr = tile_row + r;
         uint gc = tile_col + r;
         uint kk = kt + c;
@@ -103,27 +103,37 @@ void main() {
       barrier();
 
       if (active_sg) {
-        for (uint ks = 0u; ks < 32u; ks += 16u) {
+        for (uint ks = 0u; ks < 64u; ks += 16u) {
           coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
-          coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+          coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1, b2, b3;
           coopMatLoad(a0, sm_a, (qm + 0u) * SA + ks, SA, gl_CooperativeMatrixLayoutRowMajor);
           coopMatLoad(a1, sm_a, (qm + 16u) * SA + ks, SA, gl_CooperativeMatrixLayoutRowMajor);
           coopMatLoad(b0, sm_b, (qn + 0u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
           coopMatLoad(b1, sm_b, (qn + 16u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
-          acc00 = coopMatMulAdd(a0, b0, acc00);
-          acc01 = coopMatMulAdd(a0, b1, acc01);
-          acc10 = coopMatMulAdd(a1, b0, acc10);
-          acc11 = coopMatMulAdd(a1, b1, acc11);
+          coopMatLoad(b2, sm_b, (qn + 32u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(b3, sm_b, (qn + 48u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
+          c00 = coopMatMulAdd(a0, b0, c00);
+          c01 = coopMatMulAdd(a0, b1, c01);
+          c02 = coopMatMulAdd(a0, b2, c02);
+          c03 = coopMatMulAdd(a0, b3, c03);
+          c10 = coopMatMulAdd(a1, b0, c10);
+          c11 = coopMatMulAdd(a1, b1, c11);
+          c12 = coopMatMulAdd(a1, b2, c12);
+          c13 = coopMatMulAdd(a1, b3, c13);
         }
       }
       barrier();
     }
 
     if (active_sg) {
-      store_tile(acc00, gl_SubgroupID, tile_row + qm + 0u, tile_col + qn + 0u);
-      store_tile(acc01, gl_SubgroupID, tile_row + qm + 0u, tile_col + qn + 16u);
-      store_tile(acc10, gl_SubgroupID, tile_row + qm + 16u, tile_col + qn + 0u);
-      store_tile(acc11, gl_SubgroupID, tile_row + qm + 16u, tile_col + qn + 16u);
+      store_tile(c00, gl_SubgroupID, tile_row + qm + 0u, tile_col + qn + 0u);
+      store_tile(c01, gl_SubgroupID, tile_row + qm + 0u, tile_col + qn + 16u);
+      store_tile(c02, gl_SubgroupID, tile_row + qm + 0u, tile_col + qn + 32u);
+      store_tile(c03, gl_SubgroupID, tile_row + qm + 0u, tile_col + qn + 48u);
+      store_tile(c10, gl_SubgroupID, tile_row + qm + 16u, tile_col + qn + 0u);
+      store_tile(c11, gl_SubgroupID, tile_row + qm + 16u, tile_col + qn + 16u);
+      store_tile(c12, gl_SubgroupID, tile_row + qm + 16u, tile_col + qn + 32u);
+      store_tile(c13, gl_SubgroupID, tile_row + qm + 16u, tile_col + qn + 48u);
     }
     barrier();
   }

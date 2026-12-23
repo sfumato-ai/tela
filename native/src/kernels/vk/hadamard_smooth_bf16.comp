@@ -1,4 +1,6 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -28,41 +30,51 @@ float read_bf16_sm(uint idx) {
 shared float s_buf[256];
 
 void main() {
-  uint groups_per_row = pc.cols / pc.group_size;
-  uint wg = gl_WorkGroupID.x;
-  uint row = wg / groups_per_row;
-  uint grp = wg - row * groups_per_row;
-  if (row >= pc.rows) return;
-
   uint tid = gl_LocalInvocationID.x;
-  uint col_base = grp * pc.group_size;
-  if (tid < pc.group_size) {
-    float v = read_bf16_x(row * pc.cols + col_base + tid);
+  uint gs = pc.group_size;
+  uint groups_per_wg = 256u / gs;
+  uint local_grp = tid / gs;
+  uint lid = tid - local_grp * gs;
+  uint global_grp = gl_WorkGroupID.x * groups_per_wg + local_grp;
+  uint groups_per_row = pc.cols / gs;
+  uint total_groups = pc.rows * groups_per_row;
+  bool valid = (global_grp < total_groups);
+
+  uint row = valid ? (global_grp / groups_per_row) : 0u;
+  uint grp = valid ? (global_grp - row * groups_per_row) : 0u;
+  uint col_base = grp * gs;
+
+  float v = 0.0;
+  if (valid) {
+    v = read_bf16_x(row * pc.cols + col_base + lid);
     if (pc.has_smooth != 0u) {
-      float s = read_bf16_sm(col_base + tid);
+      float s = read_bf16_sm(col_base + lid);
       v = (s != 0.0) ? (v / s) : v;
     }
+  }
+
+  // Register-only butterfly stages within each subgroup (zero barriers, zero LDS traffic).
+  uint sg_sz = gl_SubgroupSize;
+  uint sg_limit = min(gs, sg_sz);
+  for (uint step = 1u; step < sg_limit; step <<= 1u) {
+    float partner = subgroupShuffleXor(v, step);
+    v = ((lid & step) == 0u) ? (v + partner) : (partner - v);
+  }
+
+  // Remaining cross-subgroup stages (0 stages for gs<=sg_sz, 1-2 stages for gs=128/256).
+  if (gs > sg_sz) {
     s_buf[tid] = v;
-  } else {
-    s_buf[tid] = 0.0;
-  }
-  barrier();
-
-  for (uint step = 1u; step < pc.group_size; step <<= 1u) {
-    float partner = 0.0;
-    if (tid < pc.group_size) {
-      partner = s_buf[tid ^ step];
-    }
     barrier();
-    if (tid < pc.group_size) {
-      float self = s_buf[tid];
-      s_buf[tid] = ((tid & step) == 0u) ? (self + partner) : (partner - self);
+    for (uint step = sg_sz; step < gs; step <<= 1u) {
+      float partner = s_buf[tid ^ step];
+      barrier();
+      v = ((lid & step) == 0u) ? (v + partner) : (partner - v);
+      s_buf[tid] = v;
+      barrier();
     }
-    barrier();
   }
 
-  if (tid < pc.group_size) {
-    float norm = inversesqrt(float(pc.group_size));
-    out_vals[row * pc.cols + col_base + tid] = s_buf[tid] * norm;
+  if (valid) {
+    out_vals[row * pc.cols + col_base + lid] = v * inversesqrt(float(gs));
   }
 }

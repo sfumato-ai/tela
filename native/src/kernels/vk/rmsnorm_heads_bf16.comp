@@ -1,4 +1,6 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -23,7 +25,7 @@ uint f32_to_bf16_bits(float x) {
   return (u + 0x7FFFu + lsb) >> 16u;
 }
 
-shared float s_sum[128];
+shared float s_sg[32];
 
 void main() {
   uint row = gl_WorkGroupID.x;
@@ -33,27 +35,53 @@ void main() {
   uint row_base = row * pairs;
 
   float sum_sq = 0.0;
-  for (uint p = tid; p < pairs; p += 128u) {
-    uint xw = x_words[row_base + p];
-    float x0 = lo_bf16(xw);
-    float x1 = hi_bf16(xw);
-    sum_sq = fma(x0, x0, sum_sq);
-    sum_sq = fma(x1, x1, sum_sq);
+  float rx0[8];
+  float rx1[8];
+  bool cached = (pairs <= 1024u);
+
+  if (cached) {
+    uint slot = 0u;
+    for (uint p = tid; p < pairs; p += 128u) {
+      uint xw = x_words[row_base + p];
+      float x0 = lo_bf16(xw);
+      float x1 = hi_bf16(xw);
+      rx0[slot] = x0;
+      rx1[slot] = x1;
+      ++slot;
+      sum_sq = fma(x0, x0, fma(x1, x1, sum_sq));
+    }
+  } else {
+    for (uint p = tid; p < pairs; p += 128u) {
+      uint xw = x_words[row_base + p];
+      float x0 = lo_bf16(xw);
+      float x1 = hi_bf16(xw);
+      sum_sq = fma(x0, x0, fma(x1, x1, sum_sq));
+    }
   }
-  s_sum[tid] = sum_sq;
+
+  float sg_sum = subgroupAdd(sum_sq);
+  if (subgroupElect()) s_sg[gl_SubgroupID] = sg_sum;
   barrier();
 
-  for (uint stride = 64u; stride > 0u; stride >>= 1u) {
-    if (tid < stride) s_sum[tid] += s_sum[tid + stride];
-    barrier();
-  }
-  float inv_rms = inversesqrt(s_sum[0] / float(pc.head_dim) + pc.eps);
+  float total_sq = 0.0;
+  for (uint s = 0u; s < gl_NumSubgroups; ++s) total_sq += s_sg[s];
+  float inv_rms = inversesqrt(total_sq / float(pc.head_dim) + pc.eps);
 
+  uint slot = 0u;
   for (uint p = tid; p < pairs; p += 128u) {
-    uint xw = x_words[row_base + p];
+    float x0, x1;
+    if (cached) {
+      x0 = rx0[slot];
+      x1 = rx1[slot];
+      ++slot;
+    } else {
+      uint xw = x_words[row_base + p];
+      x0 = lo_bf16(xw);
+      x1 = hi_bf16(xw);
+    }
     uint ww = w_words[p];
-    float y0 = lo_bf16(xw) * inv_rms * lo_bf16(ww);
-    float y1 = hi_bf16(xw) * inv_rms * hi_bf16(ww);
+    float y0 = x0 * inv_rms * lo_bf16(ww);
+    float y1 = x1 * inv_rms * hi_bf16(ww);
     x_words[row_base + p] = f32_to_bf16_bits(y0) | (f32_to_bf16_bits(y1) << 16u);
   }
 }

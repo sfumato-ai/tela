@@ -183,13 +183,16 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     silu_bf16
     gelu_tanh_bf16
     add_bf16
+    add_slice_bf16
     gated_add_bf16
+    pdd_blend_bf16
     rope_bf16
     rope_3d_bf16
     hadamard_smooth_bf16
     convrot256_bf16
     gemm_w4a4_bf16
     attn_bf16
+    spark_k_means
     attn_spark_bf16
     mid_attn_f32
     qkv_split_bf16
@@ -266,7 +269,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
         VERBATIM
       )
       list(APPEND _vk_shader_headers "${_vk_coop_hdr}")
-      foreach(_csh IN ITEMS gemm_bf16_coop gemm_w8a16_coop attn_bf16_coop conv2d_bf16_coop conv3d_bf16_coop)
+      foreach(_csh IN ITEMS gemm_bf16_coop gemm_w8a16_coop gemm_w4a16_coop gemm_nvfp4_coop gemm_w4a4_coop attn_bf16_coop attn_bf16_coop_d128 attn_bf16_coop_d256 attn_spark_coop_d128 conv2d_bf16_coop conv3d_bf16_coop)
         set(_ccomp "${PROJECT_SOURCE_DIR}/src/kernels/vk/${_csh}.comp")
         set(_cspv "${_vk_gen_dir}/${_csh}.spv")
         set(_chdr "${_vk_gen_dir}/vk_${_csh}_spv.h")

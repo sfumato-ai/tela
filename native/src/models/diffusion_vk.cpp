@@ -116,6 +116,7 @@ Config Config::probe(const Safetensors& st) {
 
 Pipeline Pipeline::load(vk::Context& ctx, const std::filesystem::path& path, vk_nn::WeightFormat format,
                         int int4_group_size, const vk_lora::Stack* lora) {
+  auto up = ctx.batch_uploads();
   Safetensors st(path);
   Pipeline p;
   p.cfg_ = Config::probe(st);
@@ -158,28 +159,14 @@ Pipeline Pipeline::load(vk::Context& ctx, const std::filesystem::path& path, vk_
   return p;
 }
 
-void Pipeline::run_dit_pass(vk::Context& ctx, vk_ops::Kernels& ops, vk::Arena& arena, const vk::Buffer& x_lat,
-                            vk::Buffer& v_out, const std::vector<float>& t_embed, const std::vector<float>& cond_add,
-                            int frames, int lat_h, int lat_w, const vk_ops::SparkParams* spark) const {
+void Pipeline::record_dit_pass(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, const vk::Buffer& x_lat,
+                               vk::Buffer& v_out, vk::BufferBinding t_embed, const vk::BufferBinding* cond_add,
+                               int frames, int lat_h, int lat_w, const vk_ops::SparkParams* spark) const {
   const int p = cfg_.patch_size;
   const int pdim = cfg_.latent_channels * p * p;
   const int tokens = frames * (lat_h / p) * (lat_w / p);
   const std::size_t tok_bytes = std::size_t(tokens) * std::size_t(pdim) * sizeof(BF16);
   const std::size_t h_bytes = std::size_t(tokens) * std::size_t(cfg_.hidden) * sizeof(BF16);
-
-  std::vector<BF16> t_bf16(k_time_dim);
-  for (int i = 0; i < k_time_dim; ++i) t_bf16[std::size_t(i)] = host_dtype::float_to_bf16(t_embed[std::size_t(i)]);
-  vk::Buffer d_temb(ctx, t_bf16.size() * sizeof(BF16), vk::MemoryUsage::device_local);
-  d_temb.upload(ctx, t_bf16.data(), t_bf16.size() * sizeof(BF16));
-
-  vk::Buffer d_cond;
-  const bool has_cond = cond_add.size() == std::size_t(cfg_.hidden);
-  if (has_cond) {
-    std::vector<BF16> cb(std::size_t(cfg_.hidden));
-    for (int i = 0; i < cfg_.hidden; ++i) cb[std::size_t(i)] = host_dtype::float_to_bf16(cond_add[std::size_t(i)]);
-    d_cond = vk::Buffer(ctx, cb.size() * sizeof(BF16), vk::MemoryUsage::device_local);
-    d_cond.upload(ctx, cb.data(), cb.size() * sizeof(BF16));
-  }
 
   auto scope = arena.scope();
   const vk::BufferBinding tok = arena.alloc(tok_bytes);
@@ -188,18 +175,17 @@ void Pipeline::run_dit_pass(vk::Context& ctx, vk_ops::Kernels& ops, vk::Arena& a
   const vk::BufferBinding norm_tmp = arena.alloc(h_bytes);
   const vk::BufferBinding pred_tok = arena.alloc(tok_bytes);
 
-  vk::Batch batch(ctx);
   ops.record_patchify(batch, vk_ops::whole(x_lat), tok, frames, cfg_.latent_channels, lat_h, lat_w, p);
   batch.barrier();
 
   proj_in_.record(batch, ops, tok, hidden, tokens, &arena);
-  time_proj_.record(batch, ops, vk_ops::whole(d_temb), t_hidden, 1, &arena);
+  time_proj_.record(batch, ops, t_embed, t_hidden, 1, &arena);
   batch.barrier();
 
   ops.record_add_row_bf16(batch, hidden, t_hidden, tokens, cfg_.hidden);
   batch.barrier();
-  if (has_cond) {
-    ops.record_add_row_bf16(batch, hidden, vk_ops::whole(d_cond), tokens, cfg_.hidden);
+  if (cond_add) {
+    ops.record_add_row_bf16(batch, hidden, *cond_add, tokens, cfg_.hidden);
     batch.barrier();
   }
 
@@ -216,7 +202,6 @@ void Pipeline::run_dit_pass(vk::Context& ctx, vk_ops::Kernels& ops, vk::Arena& a
   batch.barrier();
 
   ops.record_unpatchify(batch, pred_tok, vk_ops::whole(v_out), frames, cfg_.latent_channels, lat_h, lat_w, p);
-  batch.submit();
 }
 
 RenderOutput Pipeline::render(vk::Context& ctx, vk_ops::Kernels& ops, const RenderRequest& req) const {
@@ -256,22 +241,45 @@ RenderOutput Pipeline::render(vk::Context& ctx, vk_ops::Kernels& ops, const Rend
 
   const std::vector<float> sigmas = make_sigmas(req.steps, req.shift);
   const int warmup_steps = req.spark.enabled ? static_cast<int>(std::floor(req.spark.warmup * float(req.steps))) : 0;
+  const std::size_t t_stride = vk_nn::align_up_bytes(std::size_t(k_time_dim) * sizeof(BF16), al);
+  std::vector<std::uint8_t> t_all(std::size_t(req.steps) * t_stride, 0u);
+  for (int s = 0; s < req.steps; ++s) {
+    const auto te = make_sinusoidal_time(sigmas[std::size_t(s)]);
+    auto* dst = reinterpret_cast<BF16*>(t_all.data() + std::size_t(s) * t_stride);
+    for (int i = 0; i < k_time_dim; ++i) dst[i] = host_dtype::float_to_bf16(te[std::size_t(i)]);
+  }
+  vk::Buffer d_tembs(ctx, t_all.size(), vk::MemoryUsage::device_local);
+  vk::Buffer d_cond, d_uncond;
+  {
+    auto up = ctx.batch_uploads();
+    d_tembs.upload(ctx, t_all.data(), t_all.size());
+    if (req.cond_bias.size() == std::size_t(cfg_.hidden)) d_cond = vk_nn::upload_bf16_vec(ctx, req.cond_bias);
+    if (use_cfg && req.uncond_bias.size() == std::size_t(cfg_.hidden)) {
+      d_uncond = vk_nn::upload_bf16_vec(ctx, req.uncond_bias);
+    }
+  }
+  const vk::BufferBinding cond_b = d_cond.valid() ? vk_ops::whole(d_cond) : vk::BufferBinding{};
+  const vk::BufferBinding uncond_b = d_uncond.valid() ? vk_ops::whole(d_uncond) : vk::BufferBinding{};
+
   const auto t_dit0 = std::chrono::steady_clock::now();
   for (int s = 0; s < req.steps; ++s) {
     const float sigma_t = sigmas[std::size_t(s)];
     const float sigma_next = sigmas[std::size_t(s + 1)];
     const float dt = sigma_next - sigma_t;
-    const auto t_emb = make_sinusoidal_time(sigma_t);
+    const vk::BufferBinding t_b{&d_tembs, std::size_t(s) * t_stride, std::size_t(k_time_dim) * sizeof(BF16)};
     const vk_ops::SparkParams* step_spark = (req.spark.enabled && s >= warmup_steps) ? &req.spark : nullptr;
 
-    run_dit_pass(ctx, ops, arena, d_x, d_v, t_emb, req.cond_bias, req.frames, lat_h, lat_w, step_spark);
-    if (use_cfg) {
-      run_dit_pass(ctx, ops, arena, d_x, d_vu, t_emb, req.uncond_bias, req.frames, lat_h, lat_w, step_spark);
-      vk::Batch batch(ctx);
-      ops.record_cfg_combine(batch, vk_ops::whole(d_v), vk_ops::whole(d_vu), lat_elems, req.cfg_scale);
-      batch.submit();
-    }
     vk::Batch batch(ctx);
+    record_dit_pass(batch, ops, arena, d_x, d_v, t_b, d_cond.valid() ? &cond_b : nullptr, req.frames, lat_h, lat_w,
+                    step_spark);
+    batch.barrier();
+    if (use_cfg) {
+      record_dit_pass(batch, ops, arena, d_x, d_vu, t_b, d_uncond.valid() ? &uncond_b : nullptr, req.frames, lat_h,
+                      lat_w, step_spark);
+      batch.barrier();
+      ops.record_cfg_combine(batch, vk_ops::whole(d_v), vk_ops::whole(d_vu), lat_elems, req.cfg_scale);
+      batch.barrier();
+    }
     const vk::BufferBinding vb = vk_ops::whole(d_v);
     ops.record_sampler_step(batch, vk_ops::whole(d_x), &vb, nullptr, lat_elems, 1.0f, dt, 0.0f);
     batch.submit();

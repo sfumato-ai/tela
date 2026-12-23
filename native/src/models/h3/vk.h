@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -181,6 +182,24 @@ class Dit {
   vk_nn::Linear final_video_out_{};
   vk_nn::Linear final_audio_out_{};
   std::vector<Block> blocks_;
+
+  struct StepWorkspace {
+    vk::Arena arena{};
+    std::size_t arena_cap = 0;
+    vk::Buffer d_curve{};
+    vk::Buffer d_lat{};
+    vk::Buffer d_out{};
+    vk::Buffer d_aud_rows{};
+    vk::Buffer d_rope{};
+    std::vector<int> rope_key;
+    double rope_time_offset = 0.0;
+    vk::Buffer d_text_refined{};
+    int cached_l_text = 0;
+    std::vector<float> cached_text_cond;
+    std::vector<float> cached_dial_bias;
+    std::vector<float> cached_dial_shift;
+  };
+  mutable std::unique_ptr<StepWorkspace> ws_{};
 };
 
 }

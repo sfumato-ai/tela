@@ -1,6 +1,6 @@
 #version 450
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InBuf { uint in_u32[]; };
 layout(std430, set = 0, binding = 1) writeonly buffer OutBuf { uint out_u32[]; };
@@ -10,7 +10,7 @@ layout(push_constant) uniform Push {
   int cols;
 } p;
 
-shared float sm[256];
+shared float sm[4][256];
 
 float bf16_to_f32(uint bits) {
   return uintBitsToFloat((bits & 0xFFFFu) << 16u);
@@ -36,47 +36,53 @@ void h4(inout float a, inout float b, inout float c, inout float d) {
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
-  uint grp = gl_WorkGroupID.x;
+  uint lg = tid >> 6u;     // 0..3: 4 groups of 256 per WG
+  uint lane = tid & 63u;   // 0..63 within each 256-group
+  uint grp = gl_WorkGroupID.x * 4u + lg;
   uint row = gl_WorkGroupID.y;
-  if (row >= uint(p.rows)) return;
   uint groups_per_row = uint(p.cols) >> 8u;
-  if (grp >= groups_per_row) return;
+  bool valid = (row < uint(p.rows)) && (grp < groups_per_row);
 
-  uint base_u32 = (row * uint(p.cols) + grp * 256u) >> 1u;
-  for (uint i = tid; i < 128u; i += 64u) {
-    uint pk = in_u32[base_u32 + i];
-    sm[i * 2u] = bf16_to_f32(pk);
-    sm[i * 2u + 1u] = bf16_to_f32(pk >> 16u);
+  uint base_u32 = valid ? ((row * uint(p.cols) + grp * 256u) >> 1u) : 0u;
+  if (valid) {
+    uint pk0 = in_u32[base_u32 + lane];
+    uint pk1 = in_u32[base_u32 + lane + 64u];
+    sm[lg][lane * 2u] = bf16_to_f32(pk0);
+    sm[lg][lane * 2u + 1u] = bf16_to_f32(pk0 >> 16u);
+    sm[lg][(lane + 64u) * 2u] = bf16_to_f32(pk1);
+    sm[lg][(lane + 64u) * 2u + 1u] = bf16_to_f32(pk1 >> 16u);
   }
   barrier();
 
-  {
-    uint i0 = tid;
-    h4(sm[i0], sm[i0 + 64u], sm[i0 + 128u], sm[i0 + 192u]);
+  if (valid) {
+    h4(sm[lg][lane], sm[lg][lane + 64u], sm[lg][lane + 128u], sm[lg][lane + 192u]);
   }
   barrier();
 
-  {
-    uint b0 = (tid >> 4u) * 64u + (tid & 15u);
-    h4(sm[b0], sm[b0 + 32u], sm[b0 + 16u], sm[b0 + 48u]);
+  if (valid) {
+    uint b0 = (lane >> 4u) * 64u + (lane & 15u);
+    h4(sm[lg][b0], sm[lg][b0 + 32u], sm[lg][b0 + 16u], sm[lg][b0 + 48u]);
   }
   barrier();
 
-  {
-    uint b0 = (tid >> 2u) * 16u + (tid & 3u);
-    h4(sm[b0], sm[b0 + 4u], sm[b0 + 8u], sm[b0 + 12u]);
+  if (valid) {
+    uint b0 = (lane >> 2u) * 16u + (lane & 3u);
+    h4(sm[lg][b0], sm[lg][b0 + 4u], sm[lg][b0 + 8u], sm[lg][b0 + 12u]);
   }
   barrier();
 
-  {
-    uint b0 = tid * 4u;
-    h4(sm[b0], sm[b0 + 1u], sm[b0 + 2u], sm[b0 + 3u]);
+  if (valid) {
+    uint b0 = lane * 4u;
+    h4(sm[lg][b0], sm[lg][b0 + 1u], sm[lg][b0 + 2u], sm[lg][b0 + 3u]);
   }
   barrier();
 
-  for (uint i = tid; i < 128u; i += 64u) {
-    uint lo = f32_to_bf16(sm[i * 2u] * 0.0625);
-    uint hi = f32_to_bf16(sm[i * 2u + 1u] * 0.0625);
-    out_u32[base_u32 + i] = lo | (hi << 16u);
+  if (valid) {
+    uint lo0 = f32_to_bf16(sm[lg][lane * 2u] * 0.0625);
+    uint hi0 = f32_to_bf16(sm[lg][lane * 2u + 1u] * 0.0625);
+    out_u32[base_u32 + lane] = lo0 | (hi0 << 16u);
+    uint lo1 = f32_to_bf16(sm[lg][(lane + 64u) * 2u] * 0.0625);
+    uint hi1 = f32_to_bf16(sm[lg][(lane + 64u) * 2u + 1u] * 0.0625);
+    out_u32[base_u32 + lane + 64u] = lo1 | (hi1 << 16u);
   }
 }

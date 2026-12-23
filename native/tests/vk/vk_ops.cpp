@@ -1303,6 +1303,217 @@ void test_decode_wave_kernels(Context& ctx, Kernels& k, std::mt19937& rng) {
   }
 }
 
+void test_dit_wave_kernels(Context& ctx, Kernels& k, std::mt19937& rng) {
+  test_attn(ctx, k, rng, 65, 65, 4, 2, 128, false, "attn_bf16 coop 65x65 d=128");
+  test_attn(ctx, k, rng, 65, 65, 4, 2, 128, true, "attn_bf16 coop causal 65x65 d=128");
+  test_attn(ctx, k, rng, 33, 33, 2, 1, 256, false, "attn_bf16 coop 33x33 d=256");
+
+  // Segmented BF16 AdaLN rmsnorm + gated_add (non-zero row offsets & BF16 modulation offsets)
+  {
+    constexpr int total_rows = 11, row0 = 3, seg_rows = 5, cols = 128;
+    const auto x = rand_bf16(rng, std::size_t(total_rows) * cols, -1.0f, 1.0f);
+    const auto w = rand_bf16(rng, cols, 0.5f, 1.5f);
+    const auto mod = rand_bf16(rng, std::size_t(6) * cols, -0.5f, 0.5f);
+    const auto src = rand_bf16(rng, std::size_t(total_rows) * cols, -0.5f, 0.5f);
+    std::vector<double> ref_norm(std::size_t(seg_rows) * cols, 0.0);
+    std::vector<double> ref_gate(std::size_t(seg_rows) * cols, 0.0);
+    for (int r = 0; r < seg_rows; ++r) {
+      double sq = 0.0;
+      for (int c = 0; c < cols; ++c) {
+        const double xv = double(unpack_bf16(x[std::size_t(row0 + r) * cols + c]));
+        sq += xv * xv;
+      }
+      const double inv = 1.0 / std::sqrt(sq / double(cols) + 1e-5);
+      for (int c = 0; c < cols; ++c) {
+        const double xv = double(unpack_bf16(x[std::size_t(row0 + r) * cols + c]));
+        const double wv = double(unpack_bf16(w[c]));
+        const double sh = double(unpack_bf16(mod[std::size_t(2 * cols + c)]));
+        const double sc = double(unpack_bf16(mod[std::size_t(3 * cols + c)]));
+        const double gv = std::tanh(double(unpack_bf16(mod[std::size_t(4 * cols + c)])));
+        const double sv = double(unpack_bf16(src[std::size_t(row0 + r) * cols + c]));
+        ref_norm[std::size_t(r) * cols + c] = xv * inv * wv * (1.0 + sc) + sh;
+        ref_gate[std::size_t(r) * cols + c] = xv + sv * gv;
+      }
+    }
+    Buffer dx(ctx, x.size() * 2u, MemoryUsage::device_local);
+    Buffer dw(ctx, w.size() * 2u, MemoryUsage::device_local);
+    Buffer dm(ctx, mod.size() * 2u, MemoryUsage::device_local);
+    Buffer dsrc(ctx, src.size() * 2u, MemoryUsage::device_local);
+    Buffer dout(ctx, std::size_t(seg_rows) * cols * 2u, MemoryUsage::device_local);
+    dx.upload(ctx, x.data(), x.size() * 2u);
+    dw.upload(ctx, w.data(), w.size() * 2u);
+    dm.upload(ctx, mod.data(), mod.size() * 2u);
+    dsrc.upload(ctx, src.data(), src.size() * 2u);
+    {
+      tela::vk::Batch b(ctx);
+      const auto wb = tela::vk_ops::whole(dw), mb = tela::vk_ops::whole(dm);
+      k.record_rmsnorm_bf16_slice(b, tela::vk_ops::whole(dx), &wb, &mb, &mb, nullptr, nullptr,
+                                  tela::vk_ops::whole(dout),
+                                  {seg_rows, cols, 1e-5f, row0, 0, 2 * cols, 3 * cols, 0, true});
+      b.barrier();
+      k.record_gated_add_bf16_slice(b, tela::vk_ops::whole(dx), tela::vk_ops::whole(dsrc), mb,
+                                    {seg_rows, cols, true, true, row0, row0, 4 * cols});
+      b.submit();
+    }
+    std::vector<std::uint16_t> got_n(ref_norm.size()), got_x(x.size());
+    dout.download(ctx, got_n.data(), got_n.size() * 2u);
+    dx.download(ctx, got_x.data(), got_x.size() * 2u);
+    std::vector<std::uint16_t> got_g(got_x.begin() + std::ptrdiff_t(row0 * cols),
+                                     got_x.begin() + std::ptrdiff_t((row0 + seg_rows) * cols));
+    check_close_bf16("rmsnorm_bf16_slice mod_bf16", got_n, ref_norm, 0.03, 0.006);
+    check_close_bf16("gated_add_bf16_slice tanh+bf16", got_g, ref_gate, 0.03, 0.006);
+  }
+
+  // Weighted GQA qkv_split_bf16 + interleaved RoPE + dst_row_offset
+  {
+    constexpr int rows = 5, qh = 4, kvh = 2, hd = 64, rot_pairs = 32, dst_off = 2, rope_off = 3;
+    const int q_dim = qh * hd, kv_dim = kvh * hd, qkv_dim = q_dim + 2 * kv_dim;
+    const auto qkv = rand_bf16(rng, std::size_t(rows) * qkv_dim, -1.0f, 1.0f);
+    const auto qw = rand_bf16(rng, hd, 0.5f, 1.5f);
+    const auto kw = rand_bf16(rng, hd, 0.5f, 1.5f);
+    std::vector<float> rope(std::size_t(rope_off + rows) * rot_pairs * 2u);
+    for (int r = 0; r < rope_off + rows; ++r) {
+      for (int p = 0; p < rot_pairs; ++p) {
+        const float a = float(r + 1) * float(p + 1) * 0.07f;
+        rope[(std::size_t(r) * rot_pairs + p) * 2u] = std::cos(a);
+        rope[(std::size_t(r) * rot_pairs + p) * 2u + 1u] = std::sin(a);
+      }
+    }
+    std::vector<double> ref_q(std::size_t(rows) * q_dim, 0.0);
+    std::vector<double> ref_k(std::size_t(rows) * kv_dim, 0.0);
+    std::vector<double> ref_v(std::size_t(rows) * kv_dim, 0.0);
+    for (int r = 0; r < rows; ++r) {
+      for (int h = 0; h < qh; ++h) {
+        std::vector<double> vq(hd);
+        double sq = 0.0;
+        for (int d = 0; d < hd; ++d) {
+          vq[d] = double(unpack_bf16(qkv[std::size_t(r) * qkv_dim + h * hd + d]));
+          sq += vq[d] * vq[d];
+        }
+        const double inv = 1.0 / std::sqrt(sq / double(hd) + 1e-5);
+        for (int d = 0; d < hd; ++d) vq[d] *= inv * double(unpack_bf16(qw[d]));
+        for (int p = 0; p < rot_pairs; ++p) {
+          const double c = rope[(std::size_t(rope_off + r) * rot_pairs + p) * 2u];
+          const double s = rope[(std::size_t(rope_off + r) * rot_pairs + p) * 2u + 1u];
+          const double a = vq[p * 2], b = vq[p * 2 + 1];
+          vq[p * 2] = a * c - b * s;
+          vq[p * 2 + 1] = a * s + b * c;
+        }
+        for (int d = 0; d < hd; ++d) ref_q[std::size_t(r) * q_dim + h * hd + d] = vq[d];
+      }
+      for (int h = 0; h < kvh; ++h) {
+        std::vector<double> vk(hd);
+        double sq = 0.0;
+        for (int d = 0; d < hd; ++d) {
+          vk[d] = double(unpack_bf16(qkv[std::size_t(r) * qkv_dim + q_dim + h * hd + d]));
+          sq += vk[d] * vk[d];
+          ref_v[std::size_t(r) * kv_dim + h * hd + d] =
+              double(unpack_bf16(qkv[std::size_t(r) * qkv_dim + q_dim + kv_dim + h * hd + d]));
+        }
+        const double inv = 1.0 / std::sqrt(sq / double(hd) + 1e-5);
+        for (int d = 0; d < hd; ++d) vk[d] *= inv * double(unpack_bf16(kw[d]));
+        for (int p = 0; p < rot_pairs; ++p) {
+          const double c = rope[(std::size_t(rope_off + r) * rot_pairs + p) * 2u];
+          const double s = rope[(std::size_t(rope_off + r) * rot_pairs + p) * 2u + 1u];
+          const double a = vk[p * 2], b = vk[p * 2 + 1];
+          vk[p * 2] = a * c - b * s;
+          vk[p * 2 + 1] = a * s + b * c;
+        }
+        for (int d = 0; d < hd; ++d) ref_k[std::size_t(r) * kv_dim + h * hd + d] = vk[d];
+      }
+    }
+    Buffer dqkv(ctx, qkv.size() * 2u, MemoryUsage::device_local);
+    Buffer drope(ctx, rope.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dqw(ctx, qw.size() * 2u, MemoryUsage::device_local);
+    Buffer dkw(ctx, kw.size() * 2u, MemoryUsage::device_local);
+    Buffer dq(ctx, std::size_t(dst_off + rows) * q_dim * 2u, MemoryUsage::device_local);
+    Buffer dk(ctx, std::size_t(dst_off + rows) * kv_dim * 2u, MemoryUsage::device_local);
+    Buffer dv(ctx, std::size_t(dst_off + rows) * kv_dim * 2u, MemoryUsage::device_local);
+    dqkv.upload(ctx, qkv.data(), qkv.size() * 2u);
+    drope.upload(ctx, rope.data(), rope.size() * sizeof(float));
+    dqw.upload(ctx, qw.data(), qw.size() * 2u);
+    dkw.upload(ctx, kw.data(), kw.size() * 2u);
+    {
+      tela::vk::Batch b(ctx);
+      const auto rb = tela::vk_ops::whole(drope), qwb = tela::vk_ops::whole(dqw), kwb = tela::vk_ops::whole(dkw);
+      tela::vk_ops::QkvSplitParams qsp{};
+      qsp.rows = rows;
+      qsp.heads = qh;
+      qsp.kv_heads = kvh;
+      qsp.head_dim = hd;
+      qsp.rot_pairs = rot_pairs;
+      qsp.eps = 1e-5f;
+      qsp.qk_rmsnorm = true;
+      qsp.apply_rope = true;
+      qsp.dst_row_offset = dst_off;
+      qsp.rope_row_offset = rope_off;
+      qsp.rope_interleaved = true;
+      k.record_qkv_split_bf16(b, tela::vk_ops::whole(dqkv), &rb, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk),
+                              tela::vk_ops::whole(dv), qsp, &qwb, &kwb);
+      b.submit();
+    }
+    std::vector<std::uint16_t> gq(std::size_t(dst_off + rows) * q_dim), gk(std::size_t(dst_off + rows) * kv_dim),
+        gv(gk.size());
+    dq.download(ctx, gq.data(), gq.size() * 2u);
+    dk.download(ctx, gk.data(), gk.size() * 2u);
+    dv.download(ctx, gv.data(), gv.size() * 2u);
+    std::vector<std::uint16_t> sq(gq.begin() + std::ptrdiff_t(dst_off * q_dim), gq.end());
+    std::vector<std::uint16_t> sk(gk.begin() + std::ptrdiff_t(dst_off * kv_dim), gk.end());
+    std::vector<std::uint16_t> sv(gv.begin() + std::ptrdiff_t(dst_off * kv_dim), gv.end());
+    check_close_bf16("qkv_split GQA+w+rope Q", sq, ref_q, 0.03, 0.006);
+    check_close_bf16("qkv_split GQA+w+rope K", sk, ref_k, 0.03, 0.006);
+    check_close_bf16("qkv_split GQA+w+rope V", sv, ref_v, 1e-6, 1e-6);
+  }
+
+  // add_slice_bf16 (broadcast + offset) and pdd_blend_bf16 (multi-head blend)
+  {
+    constexpr int rows = 7, cols = 64, heads = 4;
+    const auto a = rand_bf16(rng, std::size_t(rows) * cols, -1.0f, 1.0f);
+    const auto b_vec = rand_bf16(rng, std::size_t(2) * cols, -0.5f, 0.5f);
+    std::vector<double> ref_add(std::size_t(rows - 2) * cols);
+    for (int r = 0; r < rows - 2; ++r) {
+      for (int c = 0; c < cols; ++c) {
+        ref_add[std::size_t(r) * cols + c] =
+            double(unpack_bf16(a[std::size_t(r + 2) * cols + c])) + double(unpack_bf16(b_vec[std::size_t(cols + c)]));
+      }
+    }
+    const auto pdd_in = rand_bf16(rng, std::size_t(rows) * heads * cols, -1.0f, 1.0f);
+    const std::array<float, 3> pdd_w = {0.2f, 0.5f, 0.3f};
+    std::vector<double> ref_pdd(std::size_t(rows) * cols, 0.0);
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < cols; ++c) {
+        double acc = 0.0;
+        for (int h = 0; h < 3; ++h) {
+          acc += double(pdd_w[h]) * double(unpack_bf16(pdd_in[(std::size_t(r) * heads + (1 + h)) * cols + c]));
+        }
+        ref_pdd[std::size_t(r) * cols + c] = acc;
+      }
+    }
+    Buffer da(ctx, a.size() * 2u, MemoryUsage::device_local);
+    Buffer db(ctx, b_vec.size() * 2u, MemoryUsage::device_local);
+    Buffer dout_a(ctx, ref_add.size() * 2u, MemoryUsage::device_local);
+    Buffer dp_in(ctx, pdd_in.size() * 2u, MemoryUsage::device_local);
+    Buffer dp_out(ctx, ref_pdd.size() * 2u, MemoryUsage::device_local);
+    da.upload(ctx, a.data(), a.size() * 2u);
+    db.upload(ctx, b_vec.data(), b_vec.size() * 2u);
+    dp_in.upload(ctx, pdd_in.data(), pdd_in.size() * 2u);
+    {
+      tela::vk::Batch b(ctx);
+      k.record_add_slice_bf16(b, tela::vk_ops::whole(da), tela::vk_ops::whole(db), tela::vk_ops::whole(dout_a),
+                              {std::size_t(rows - 2) * cols, std::size_t(2) * cols, std::size_t(cols), 0u, 0u,
+                               std::size_t(cols)});
+      k.record_pdd_blend_bf16(b, tela::vk_ops::whole(dp_in), tela::vk_ops::whole(dp_out),
+                              {rows, cols, heads * cols, 1, 3, pdd_w.data()});
+      b.submit();
+    }
+    std::vector<std::uint16_t> ga(ref_add.size()), gp(ref_pdd.size());
+    dout_a.download(ctx, ga.data(), ga.size() * 2u);
+    dp_out.download(ctx, gp.data(), gp.size() * 2u);
+    check_close_bf16("add_slice_bf16 offset+bcast", ga, ref_add, 0.02, 0.005);
+    check_close_bf16("pdd_blend_bf16 3-head blend", gp, ref_pdd, 0.02, 0.005);
+  }
+}
+
 }
 
 int main() {
@@ -1344,6 +1555,7 @@ int main() {
   test_add_bf16(ctx, kernels, rng);
   test_conv1d_add_out_bias_and_add_row(ctx, kernels, rng);
   test_decode_wave_kernels(ctx, kernels, rng);
+  test_dit_wave_kernels(ctx, kernels, rng);
   test_rope(ctx, kernels, rng);
   test_attn(ctx, kernels, rng, 17, 23, 4, 2, 64, false, "attn_bf16 gqa 17x23 d=64");
   test_attn(ctx, kernels, rng, 19, 19, 4, 4, 128, true, "attn_bf16 causal 19x19 d=128");

@@ -1,0 +1,50 @@
+#version 450
+
+// Pass 1 of 2-pass Spark attention: compute per-64-token K-tile means once in O(kv_len).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufK { uint k_words[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufKMeans { uint km_words[]; };
+
+layout(push_constant) uniform Push {
+  uint kv_len;
+  uint kv_heads;
+  uint head_dim;
+  uint num_tiles;
+} pc;
+
+float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
+float hi_bf16(uint word) { return uintBitsToFloat((word >> 16u) << 16u); }
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+void main() {
+  uint tile = gl_WorkGroupID.x;
+  uint kh = gl_WorkGroupID.y;
+  if (tile >= pc.num_tiles || kh >= pc.kv_heads) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint half_words = pc.head_dim >> 1u;
+  if (tid >= half_words) return;
+
+  uint t0 = tile * 64u;
+  uint t1 = min(pc.kv_len, t0 + 64u);
+  float inv_len = 1.0 / float(max(1u, t1 - t0));
+
+  float s0 = 0.0;
+  float s1 = 0.0;
+  for (uint pos = t0; pos < t1; ++pos) {
+    uint kw = k_words[(pos * pc.kv_heads + kh) * half_words + tid];
+    s0 += lo_bf16(kw);
+    s1 += hi_bf16(kw);
+  }
+  km_words[(kh * pc.num_tiles + tile) * half_words + tid] =
+      f32_to_bf16_bits(s0 * inv_len) | (f32_to_bf16_bits(s1 * inv_len) << 16u);
+}

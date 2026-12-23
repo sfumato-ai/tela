@@ -1,11 +1,15 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
+// Portable Pass 2 of 2-pass Spark attention for arbitrary head_dim <= 256.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer BufQ { uint q_words[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufK { uint k_words[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufV { uint v_words[]; };
-layout(set = 0, binding = 3, std430) writeonly buffer BufO { uint o_words[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufKMeans { uint km_words[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufO { uint o_words[]; };
 
 layout(push_constant) uniform Push {
   uint q_len;
@@ -33,16 +37,16 @@ uint f32_to_bf16_bits(float x) {
 }
 
 const uint SPARK_TILE = 64u;
-const uint TILE_K = 16u;
 const uint MAX_TILES = 1024u;
+const float LOG2E = 1.4426950408889634;
 
 shared float s_q0[128];
 shared float s_q1[128];
-shared float s_scores[TILE_K];
-shared float s_weights[TILE_K];
-shared float s_red[128];
+shared float s_scores[SPARK_TILE];
+shared float s_weights[SPARK_TILE];
+shared float s_sg[32];
 shared float s_tile_score[MAX_TILES];
-shared uint s_tile_sel[MAX_TILES];
+shared uint s_sel_list[MAX_TILES];
 shared float s_alpha;
 
 void main() {
@@ -51,9 +55,13 @@ void main() {
   if (q_idx >= pc.q_len || qh >= pc.q_heads) return;
 
   uint tid = gl_LocalInvocationID.x;
+  uint sg_id = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint n_sg = gl_NumSubgroups;
   uint half_words = pc.head_dim >> 1u;
   uint group_size = pc.q_heads / pc.kv_heads;
   uint kh = qh / group_size;
+  float scale_log2 = pc.scale * LOG2E;
 
   uint q_base = (q_idx * pc.q_heads + qh) * half_words;
   float q0 = 0.0;
@@ -65,63 +73,46 @@ void main() {
   }
   s_q0[tid] = q0;
   s_q1[tid] = q1;
+  barrier();
 
   uint kv_limit = pc.kv_len;
   if (pc.causal != 0u) {
     uint diag = q_idx + (pc.kv_len >= pc.q_len ? (pc.kv_len - pc.q_len) : 0u);
     kv_limit = min(pc.kv_len, diag + 1u);
   }
+  uint total_tiles = (pc.kv_len + SPARK_TILE - 1u) / SPARK_TILE;
   uint num_tiles = (kv_limit + SPARK_TILE - 1u) / SPARK_TILE;
   uint keep = min(num_tiles, max(1u, pc.topk_tiles));
 
-  for (uint kt = 0u; kt < num_tiles; ++kt) {
-    uint t0 = kt * SPARK_TILE;
-    uint t1 = min(kv_limit, t0 + SPARK_TILE);
-    uint tlen = t1 - t0;
-    float km0 = 0.0;
-    float km1 = 0.0;
-    if (tid < half_words) {
-      for (uint pos = t0; pos < t1; ++pos) {
-        uint kv_base = (pos * pc.kv_heads + kh) * half_words;
-        uint kw = k_words[kv_base + tid];
-        km0 += lo_bf16(kw);
-        km1 += hi_bf16(kw);
-      }
-      float inv_len = 1.0 / float(tlen);
-      s_red[tid] = fma(s_q0[tid], km0 * inv_len, s_q1[tid] * (km1 * inv_len));
-    } else {
-      s_red[tid] = 0.0;
+  // Score precomputed K-tile means in parallel (1 thread per tile, zero K re-reads).
+  uint km_head_base = kh * total_tiles * half_words;
+  for (uint kt = tid; kt < num_tiles; kt += 128u) {
+    uint km_off = km_head_base + kt * half_words;
+    float dot = 0.0;
+    for (uint p = 0u; p < half_words; ++p) {
+      uint kw = km_words[km_off + p];
+      dot = fma(s_q0[p], lo_bf16(kw), fma(s_q1[p], hi_bf16(kw), dot));
     }
-    barrier();
-    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
-      if (tid < stride) s_red[tid] += s_red[tid + stride];
-      barrier();
-    }
-    if (tid == 0u) {
-      float sc = s_red[0] * pc.scale * pc.inv_tau;
-      if (pc.sink_first != 0u && kt == 0u) sc = 3.402823466e+38;
-      if (pc.causal != 0u && kt + 1u == num_tiles) sc = 3.402823466e+38;
-      s_tile_score[kt] = sc;
-      s_tile_sel[kt] = 0u;
-    }
-    barrier();
+    float sc = dot * pc.scale * pc.inv_tau;
+    if (pc.sink_first != 0u && kt == 0u) sc = 3.402823466e+38;
+    if (pc.causal != 0u && kt + 1u == num_tiles) sc = 3.402823466e+38;
+    s_tile_score[kt] = sc;
   }
+  barrier();
 
   if (tid == 0u) {
     for (uint pick = 0u; pick < keep; ++pick) {
       float best = -3.402823466e+38;
       uint best_idx = 0u;
-      bool found = false;
       for (uint kt = 0u; kt < num_tiles; ++kt) {
-        if (s_tile_sel[kt] != 0u) continue;
         float sc = s_tile_score[kt];
-        if (!found || sc > best) {
+        if (sc > best) {
           best = sc;
           best_idx = kt;
-          found = true;
         }
       }
-      if (found) s_tile_sel[best_idx] = 1u;
+      s_sel_list[pick] = best_idx;
+      s_tile_score[best_idx] = -3.402823466e+38;
     }
   }
   barrier();
@@ -131,57 +122,53 @@ void main() {
   float acc0 = 0.0;
   float acc1 = 0.0;
 
-  for (uint kt = 0u; kt < num_tiles; ++kt) {
-    if (s_tile_sel[kt] == 0u) continue;
+  for (uint si = 0u; si < keep; ++si) {
+    uint kt = s_sel_list[si];
     uint t0 = kt * SPARK_TILE;
     uint t1 = min(kv_limit, t0 + SPARK_TILE);
-    for (uint k_start = t0; k_start < t1; k_start += TILE_K) {
-      uint valid_k = min(TILE_K, t1 - k_start);
-      for (uint tk = 0u; tk < valid_k; ++tk) {
-        float part = 0.0;
-        if (tid < half_words) {
-          uint kv_base = ((k_start + tk) * pc.kv_heads + kh) * half_words;
-          uint kw = k_words[kv_base + tid];
-          part = fma(s_q0[tid], lo_bf16(kw), s_q1[tid] * hi_bf16(kw));
-        }
-        s_red[tid] = part;
-        barrier();
-        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
-          if (tid < stride) s_red[tid] += s_red[tid + stride];
-          barrier();
-        }
-        if (tid == 0u) s_scores[tk] = s_red[0] * pc.scale;
-      }
+    uint valid_k = t1 - t0;
 
-      if (tid == 0u) {
-        float tile_m = m_val;
-        for (uint tk = 0u; tk < valid_k; ++tk) tile_m = max(tile_m, s_scores[tk]);
-        float alpha = (l_val == 0.0) ? 0.0 : exp(m_val - tile_m);
-        float tile_l = l_val * alpha;
-        for (uint tk = 0u; tk < valid_k; ++tk) {
-          float w = exp(s_scores[tk] - tile_m);
-          s_weights[tk] = w;
-          tile_l += w;
-        }
-        s_alpha = alpha;
-        l_val = tile_l;
-        m_val = tile_m;
+    // Each subgroup reduces 1 K token at a time using subgroupAdd (zero WG barriers per token).
+    for (uint tk = sg_id; tk < valid_k; tk += n_sg) {
+      uint kv_base = ((t0 + tk) * pc.kv_heads + kh) * half_words;
+      float part = 0.0;
+      for (uint p = lane; p < half_words; p += gl_SubgroupSize) {
+        uint kw = k_words[kv_base + p];
+        part = fma(s_q0[p], lo_bf16(kw), fma(s_q1[p], hi_bf16(kw), part));
       }
-      barrier();
-
-      if (tid < half_words) {
-        acc0 *= s_alpha;
-        acc1 *= s_alpha;
-        for (uint tk = 0u; tk < valid_k; ++tk) {
-          float w = s_weights[tk];
-          uint kv_base = ((k_start + tk) * pc.kv_heads + kh) * half_words;
-          uint vw = v_words[kv_base + tid];
-          acc0 = fma(w, lo_bf16(vw), acc0);
-          acc1 = fma(w, hi_bf16(vw), acc1);
-        }
-      }
-      barrier();
+      float tot = subgroupAdd(part);
+      if (lane == 0u) s_scores[tk] = tot * scale_log2;
     }
+    barrier();
+
+    if (tid == 0u) {
+      float tile_m = m_val;
+      for (uint tk = 0u; tk < valid_k; ++tk) tile_m = max(tile_m, s_scores[tk]);
+      float alpha = (l_val == 0.0) ? 0.0 : exp2(m_val - tile_m);
+      float tile_l = l_val * alpha;
+      for (uint tk = 0u; tk < valid_k; ++tk) {
+        float w = exp2(s_scores[tk] - tile_m);
+        s_weights[tk] = w;
+        tile_l += w;
+      }
+      s_alpha = alpha;
+      l_val = tile_l;
+      m_val = tile_m;
+    }
+    barrier();
+
+    if (tid < half_words) {
+      acc0 *= s_alpha;
+      acc1 *= s_alpha;
+      for (uint tk = 0u; tk < valid_k; ++tk) {
+        float w = s_weights[tk];
+        uint kv_base = ((t0 + tk) * pc.kv_heads + kh) * half_words;
+        uint vw = v_words[kv_base + tid];
+        acc0 = fma(w, lo_bf16(vw), acc0);
+        acc1 = fma(w, hi_bf16(vw), acc1);
+      }
+    }
+    barrier();
   }
 
   if (tid == 0u) s_alpha = (l_val > 0.0) ? (1.0 / l_val) : 0.0;

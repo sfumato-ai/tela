@@ -1,0 +1,54 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufIn { uint in_words[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufOut { uint out_words[]; };
+
+layout(push_constant) uniform Push {
+  uint rows;
+  uint head_words;
+  uint out_words_per_row;
+  uint start_head;
+  uint count;
+  uint total_heads;
+  float weights[24];
+} pc;
+
+float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
+float hi_bf16(uint word) { return uintBitsToFloat((word >> 16u) << 16u); }
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+void main() {
+  uint total = pc.rows * pc.head_words;
+  uint idx = gl_GlobalInvocationID.x;
+  uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint i = idx; i < total; i += stride) {
+    uint r = i / pc.head_words;
+    uint p = i - r * pc.head_words;
+    uint row_base = r * pc.out_words_per_row;
+    if (pc.count == 1u) {
+      uint h_idx = min(pc.start_head, pc.total_heads - 1u);
+      out_words[i] = in_words[row_base + h_idx * pc.head_words + p];
+    } else {
+      float a0 = 0.0;
+      float a1 = 0.0;
+      for (uint k = 0u; k < pc.count; ++k) {
+        uint h_idx = min(pc.start_head + k, pc.total_heads - 1u);
+        uint w = in_words[row_base + h_idx * pc.head_words + p];
+        float wt = pc.weights[k];
+        a0 = fma(wt, lo_bf16(w), a0);
+        a1 = fma(wt, hi_bf16(w), a1);
+      }
+      out_words[i] = f32_to_bf16_bits(a0) | (f32_to_bf16_bits(a1) << 16u);
+    }
+  }
+}

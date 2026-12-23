@@ -51,6 +51,50 @@ struct QkvSplitParams {
   bool head_interleaved = false;
   bool qk_rmsnorm = false;
   bool apply_rope = false;
+  int kv_heads = 0;
+  int dst_row_offset = 0;
+  int rope_row_offset = 0;
+  bool rope_interleaved = false;
+};
+
+struct NormSliceParams {
+  int rows = 0;
+  int cols = 0;
+  float eps = 1e-6f;
+  int in_row_offset = 0;
+  int out_row_offset = 0;
+  int shift_off_elems = 0;
+  int scale_off_elems = 0;
+  int gate_off_elems = 0;
+  bool mod_bf16 = false;
+};
+
+struct GatedAddSliceParams {
+  int rows = 0;
+  int cols = 0;
+  bool use_tanh = false;
+  bool gate_bf16 = false;
+  int dst_row_offset = 0;
+  int src_row_offset = 0;
+  int gate_off_elems = 0;
+};
+
+struct AddSliceParams {
+  std::size_t count = 0;
+  std::size_t a_off_elems = 0;
+  std::size_t b_off_elems = 0;
+  std::size_t out_off_elems = 0;
+  std::size_t a_mod_elems = 0;
+  std::size_t b_mod_elems = 0;
+};
+
+struct PddBlendParams {
+  int rows = 0;
+  int head_cols = 0;
+  int out_cols = 0;
+  int start_head = 0;
+  int count = 1;
+  const float* weights = nullptr;
 };
 
 struct SparkParams {
@@ -210,10 +254,21 @@ class Kernels {
                            const vk::BufferBinding* residual, const vk::BufferBinding* gate, vk::BufferBinding out,
                            int rows, int cols, float eps = 1e-6f);
 
+  void record_rmsnorm_bf16_slice(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* weight,
+                                 const vk::BufferBinding* shift, const vk::BufferBinding* scale,
+                                 const vk::BufferBinding* residual, const vk::BufferBinding* gate,
+                                 vk::BufferBinding out, const NormSliceParams& params);
+
   void record_layernorm_bf16(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* weight,
                              const vk::BufferBinding* bias, const vk::BufferBinding* shift,
                              const vk::BufferBinding* scale, const vk::BufferBinding* residual,
                              const vk::BufferBinding* gate, vk::BufferBinding out, const LayerNormParams& params);
+
+  void record_layernorm_bf16_slice(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* weight,
+                                   const vk::BufferBinding* bias, const vk::BufferBinding* shift,
+                                   const vk::BufferBinding* scale, const vk::BufferBinding* residual,
+                                   const vk::BufferBinding* gate, vk::BufferBinding out,
+                                   const NormSliceParams& params);
 
   void record_silu_bf16(vk::Batch& batch, vk::BufferBinding x, const vk::BufferBinding* mul, std::size_t count);
 
@@ -246,8 +301,17 @@ class Kernels {
 
   void record_add_row_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding row_src, int rows, int cols);
 
+  void record_add_slice_bf16(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b, vk::BufferBinding out,
+                             const AddSliceParams& params);
+
   void record_gated_add_bf16(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding src, vk::BufferBinding gate_f32,
                              int rows, int cols, bool use_tanh = false);
+
+  void record_gated_add_bf16_slice(vk::Batch& batch, vk::BufferBinding dst, vk::BufferBinding src,
+                                   vk::BufferBinding gate, const GatedAddSliceParams& params);
+
+  void record_pdd_blend_bf16(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding out,
+                             const PddBlendParams& params);
 
   void record_rope_neox_bf16(vk::Batch& batch, vk::BufferBinding q, const vk::BufferBinding* k, int tokens,
                              int q_heads, int kv_heads, const RopeParams& params, int q_row_stride = 0,
@@ -258,7 +322,8 @@ class Kernels {
 
   void record_qkv_split_bf16(vk::Batch& batch, vk::BufferBinding qkv, const vk::BufferBinding* rope_cs_f32,
                              vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
-                             const QkvSplitParams& params);
+                             const QkvSplitParams& params, const vk::BufferBinding* q_norm_w = nullptr,
+                             const vk::BufferBinding* k_norm_w = nullptr);
 
   void record_attn_spark_bf16(vk::Batch& batch, vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
                               vk::BufferBinding out, const AttnParams& params, const SparkParams& spark);
@@ -366,7 +431,9 @@ class Kernels {
   vk::ComputePipeline gemm_w8a16_coop_;
   vk::ComputePipeline gemm_int8_coop_;
   vk::ComputePipeline gemm_int4_;
+  vk::ComputePipeline gemm_w4a16_coop_;
   vk::ComputePipeline gemm_nvfp4_;
+  vk::ComputePipeline gemm_nvfp4_coop_;
   vk::ComputePipeline gemm_fp16_;
   vk::ComputePipeline gemm_fp16_coop_;
   vk::ComputePipeline qkv_split_bf16_;
@@ -378,15 +445,22 @@ class Kernels {
   vk::ComputePipeline silu_bf16_;
   vk::ComputePipeline gelu_tanh_bf16_;
   vk::ComputePipeline add_bf16_;
+  vk::ComputePipeline add_slice_bf16_;
   vk::ComputePipeline gated_add_bf16_;
+  vk::ComputePipeline pdd_blend_bf16_;
   vk::ComputePipeline rope_bf16_;
   vk::ComputePipeline rope_3d_bf16_;
   vk::ComputePipeline hadamard_smooth_bf16_;
   vk::ComputePipeline convrot256_bf16_;
   vk::ComputePipeline gemm_w4a4_bf16_;
+  vk::ComputePipeline gemm_w4a4_coop_;
   vk::ComputePipeline attn_bf16_;
   vk::ComputePipeline attn_bf16_coop_;
+  vk::ComputePipeline attn_bf16_coop_d128_;
+  vk::ComputePipeline attn_bf16_coop_d256_;
+  vk::ComputePipeline spark_k_means_;
   vk::ComputePipeline attn_spark_bf16_;
+  vk::ComputePipeline attn_spark_coop_d128_;
   vk::ComputePipeline mid_attn_f32_;
   vk::ComputePipeline sampler_f32_;
   vk::ComputePipeline conv2d_bf16_;
@@ -401,7 +475,9 @@ class Kernels {
   vk::ComputePipeline patchify_bf16_;
   vk::ComputePipeline latent_to_rgb_u8_;
   vk::ComputePipeline vae_unpatch_blend_;
+  vk::Context* ctx_ = nullptr;
   vk::Buffer dummy_;
+  vk::Buffer spark_k_means_buf_;
   bool has_coop_mat_fp16_ = false;
   bool has_coop_mat_int8_ = false;
 };

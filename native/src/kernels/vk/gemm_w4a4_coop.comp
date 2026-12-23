@@ -1,0 +1,234 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufXRot { vec4 x_rot4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQ { uint q_words[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufScale { uint s_words[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufLoraT { uint lt_words[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufLoraUp { uint lu_words[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufBias { uint b_words[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer BufOut { uint out_words[]; };
+
+layout(push_constant) uniform Push {
+  uint m;
+  uint n;
+  uint k;
+  uint group_size;
+  uint rank;
+  uint has_bias;
+} pc;
+
+float lo_bf16(uint w) { return uintBitsToFloat((w & 0xFFFFu) << 16u); }
+float hi_bf16(uint w) { return uintBitsToFloat((w >> 16u) << 16u); }
+
+float read_bf16_lt(uint idx) {
+  uint w = lt_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+float read_bf16_lu(uint idx) {
+  uint w = lu_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+float read_bf16_b(uint idx) {
+  uint w = b_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+float read_f16_scale(uint idx) {
+  vec2 v = unpackHalf2x16(s_words[idx >> 1u]);
+  return ((idx & 1u) == 0u) ? v.x : v.y;
+}
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+const uint SA = 40u;
+const uint SB = 40u;
+
+shared float16_t sm_a[128u * SA];
+shared float16_t sm_b[128u * SB];
+shared float sm_c[8][256];
+
+void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc,
+                uint sg_slot, uint base_r, uint base_c) {
+  coopMatStore(acc, sm_c[sg_slot], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupBarrier();
+  uint lane = gl_SubgroupInvocationID;
+  uint sg_sz = gl_SubgroupSize;
+  uint n_half = pc.n >> 1u;
+  for (uint idx = lane; idx < 128u; idx += sg_sz) {
+    uint r = idx >> 3u;
+    uint cp = idx & 7u;
+    uint gr = base_r + r;
+    uint gc0 = base_c + cp * 2u;
+    if (gr < pc.m && gc0 + 1u < pc.n) {
+      float v0 = sm_c[sg_slot][r * 16u + cp * 2u];
+      float v1 = sm_c[sg_slot][r * 16u + cp * 2u + 1u];
+      if (pc.has_bias != 0u) {
+        v0 += read_bf16_b(gc0);
+        v1 += read_bf16_b(gc0 + 1u);
+      }
+      out_words[gr * n_half + (gc0 >> 1u)] = f32_to_bf16_bits(v0) | (f32_to_bf16_bits(v1) << 16u);
+    }
+  }
+  subgroupBarrier();
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint tile_row = gl_WorkGroupID.y * 128u;
+  uint tile_col = gl_WorkGroupID.x * 128u;
+  uint k_words = pc.k >> 3u;
+  uint k_vec4 = pc.k >> 2u;
+  uint groups_per_row = pc.k / pc.group_size;
+
+  uint sg_step = min(gl_NumSubgroups, 8u);
+  for (uint s_base = 0u; s_base < 8u; s_base += sg_step) {
+    uint slot = s_base + gl_SubgroupID;
+    bool active_sg = (gl_SubgroupID < sg_step) && (slot < 8u);
+    uint qm = (slot >> 1u) * 32u;
+    uint qn = (slot & 1u) * 64u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c02 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c03 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c10 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c11 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c12 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c13 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint kt = 0u; kt < pc.k; kt += 32u) {
+      for (uint idx = tid; idx < 128u * 8u; idx += 256u) {
+        uint r = idx >> 3u;
+        uint cv = idx & 7u;
+        uint gr = tile_row + r;
+        uint kv = (kt >> 2u) + cv;
+        uint base_a = r * SA + cv * 4u;
+        if (gr < pc.m && kv < k_vec4) {
+          vec4 v = x_rot4[gr * k_vec4 + kv];
+          sm_a[base_a + 0u] = float16_t(v.x);
+          sm_a[base_a + 1u] = float16_t(v.y);
+          sm_a[base_a + 2u] = float16_t(v.z);
+          sm_a[base_a + 3u] = float16_t(v.w);
+        } else {
+          sm_a[base_a + 0u] = float16_t(0.0);
+          sm_a[base_a + 1u] = float16_t(0.0);
+          sm_a[base_a + 2u] = float16_t(0.0);
+          sm_a[base_a + 3u] = float16_t(0.0);
+        }
+      }
+
+      uint g = kt / pc.group_size;
+      for (uint idx = tid; idx < 128u * 4u; idx += 256u) {
+        uint r = idx >> 2u;
+        uint cw = idx & 3u;
+        uint gc = tile_col + r;
+        uint wi = (kt >> 3u) + cw;
+        uint base_sm = r * SB + cw * 8u;
+        if (gc < pc.n && wi < k_words) {
+          float sc = read_f16_scale(gc * groups_per_row + g);
+          int qw = int(q_words[gc * k_words + wi]);
+          sm_b[base_sm + 0u] = float16_t(float(bitfieldExtract(qw, 0, 4)) * sc);
+          sm_b[base_sm + 1u] = float16_t(float(bitfieldExtract(qw, 4, 4)) * sc);
+          sm_b[base_sm + 2u] = float16_t(float(bitfieldExtract(qw, 8, 4)) * sc);
+          sm_b[base_sm + 3u] = float16_t(float(bitfieldExtract(qw, 12, 4)) * sc);
+          sm_b[base_sm + 4u] = float16_t(float(bitfieldExtract(qw, 16, 4)) * sc);
+          sm_b[base_sm + 5u] = float16_t(float(bitfieldExtract(qw, 20, 4)) * sc);
+          sm_b[base_sm + 6u] = float16_t(float(bitfieldExtract(qw, 24, 4)) * sc);
+          sm_b[base_sm + 7u] = float16_t(float(bitfieldExtract(qw, 28, 4)) * sc);
+        } else {
+          for (uint j = 0u; j < 8u; ++j) sm_b[base_sm + j] = float16_t(0.0);
+        }
+      }
+      barrier();
+
+      if (active_sg) {
+        for (uint ks = 0u; ks < 32u; ks += 16u) {
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1, b2, b3;
+          coopMatLoad(a0, sm_a, (qm + 0u) * SA + ks, SA, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(a1, sm_a, (qm + 16u) * SA + ks, SA, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(b0, sm_b, (qn + 0u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(b1, sm_b, (qn + 16u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(b2, sm_b, (qn + 32u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(b3, sm_b, (qn + 48u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
+          c00 = coopMatMulAdd(a0, b0, c00);
+          c01 = coopMatMulAdd(a0, b1, c01);
+          c02 = coopMatMulAdd(a0, b2, c02);
+          c03 = coopMatMulAdd(a0, b3, c03);
+          c10 = coopMatMulAdd(a1, b0, c10);
+          c11 = coopMatMulAdd(a1, b1, c11);
+          c12 = coopMatMulAdd(a1, b2, c12);
+          c13 = coopMatMulAdd(a1, b3, c13);
+        }
+      }
+      barrier();
+    }
+
+    // Fuse low-rank LoRA-up accumulation directly into the FP32 WMMA accumulators.
+    for (uint rt = 0u; rt < pc.rank; rt += 32u) {
+      for (uint idx = tid; idx < 128u * 32u; idx += 256u) {
+        uint r = idx >> 5u;
+        uint c = idx & 31u;
+        uint gr = tile_row + r;
+        uint gc = tile_col + r;
+        uint rk = rt + c;
+        sm_a[r * SA + c] = (gr < pc.m && rk < pc.rank) ? float16_t(read_bf16_lt(gr * pc.rank + rk)) : float16_t(0.0);
+        sm_b[r * SB + c] = (gc < pc.n && rk < pc.rank) ? float16_t(read_bf16_lu(gc * pc.rank + rk)) : float16_t(0.0);
+      }
+      barrier();
+
+      if (active_sg) {
+        for (uint ks = 0u; ks < 32u; ks += 16u) {
+          if (rt + ks >= pc.rank) break;
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1, b2, b3;
+          coopMatLoad(a0, sm_a, (qm + 0u) * SA + ks, SA, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(a1, sm_a, (qm + 16u) * SA + ks, SA, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(b0, sm_b, (qn + 0u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(b1, sm_b, (qn + 16u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(b2, sm_b, (qn + 32u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(b3, sm_b, (qn + 48u) * SB + ks, SB, gl_CooperativeMatrixLayoutColumnMajor);
+          c00 = coopMatMulAdd(a0, b0, c00);
+          c01 = coopMatMulAdd(a0, b1, c01);
+          c02 = coopMatMulAdd(a0, b2, c02);
+          c03 = coopMatMulAdd(a0, b3, c03);
+          c10 = coopMatMulAdd(a1, b0, c10);
+          c11 = coopMatMulAdd(a1, b1, c11);
+          c12 = coopMatMulAdd(a1, b2, c12);
+          c13 = coopMatMulAdd(a1, b3, c13);
+        }
+      }
+      barrier();
+    }
+
+    if (active_sg) {
+      store_tile(c00, gl_SubgroupID, tile_row + qm + 0u, tile_col + qn + 0u);
+      store_tile(c01, gl_SubgroupID, tile_row + qm + 0u, tile_col + qn + 16u);
+      store_tile(c02, gl_SubgroupID, tile_row + qm + 0u, tile_col + qn + 32u);
+      store_tile(c03, gl_SubgroupID, tile_row + qm + 0u, tile_col + qn + 48u);
+      store_tile(c10, gl_SubgroupID, tile_row + qm + 16u, tile_col + qn + 0u);
+      store_tile(c11, gl_SubgroupID, tile_row + qm + 16u, tile_col + qn + 16u);
+      store_tile(c12, gl_SubgroupID, tile_row + qm + 16u, tile_col + qn + 32u);
+      store_tile(c13, gl_SubgroupID, tile_row + qm + 16u, tile_col + qn + 48u);
+    }
+    barrier();
+  }
+}

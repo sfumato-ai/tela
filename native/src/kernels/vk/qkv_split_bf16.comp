@@ -1,21 +1,28 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer BufQKV { uint qkv_words[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufRope { vec2 rope_cs[]; };
-layout(set = 0, binding = 2, std430) writeonly buffer BufQ { uint q_words[]; };
-layout(set = 0, binding = 3, std430) writeonly buffer BufK { uint k_words[]; };
-layout(set = 0, binding = 4, std430) writeonly buffer BufV { uint v_words[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufQNormW { uint qn_words[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufKNormW { uint kn_words[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufQ { uint q_words[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer BufK { uint k_words[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer BufV { uint v_words[]; };
 
 layout(push_constant) uniform Push {
   uint rows;
-  uint heads;
+  uint q_heads;
+  uint kv_heads;
   uint head_dim;
   uint rot_pairs;
   uint tile_rows;
+  uint dst_row_offset;
+  uint rope_row_offset;
   float eps;
-  uint flags; // bit 0: head-interleaved [rows, heads, 3, hd], bit 1: qk rmsnorm, bit 2: 3d split-half rope
+  uint flags; // 0:head_interleaved 1:qk_rmsnorm 2:rope 3:q_norm_w 4:k_norm_w 5:rope_interleaved
 } pc;
 
 float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
@@ -32,36 +39,47 @@ uint f32_to_bf16_bits(float x) {
 
 shared float s_q[256];
 shared float s_k[256];
-shared float s_red_q[64];
-shared float s_red_k[64];
+shared float s_sg_q[16];
+shared float s_sg_k[16];
 
 void main() {
   uint h = gl_WorkGroupID.x;
   uint row = gl_WorkGroupID.y;
-  if (h >= pc.heads || row >= pc.rows) return;
+  if (h >= pc.q_heads || row >= pc.rows) return;
 
   uint tid = gl_LocalInvocationID.x;
   uint hw = pc.head_dim >> 1u;
-  uint dim_w = pc.heads * hw;
-  uint dst_base = row * dim_w + h * hw;
+  uint q_dim_w = pc.q_heads * hw;
+  uint kv_dim_w = pc.kv_heads * hw;
+  uint dst_row = pc.dst_row_offset + row;
+  uint q_dst_base = dst_row * q_dim_w + h * hw;
+  uint kv_dst_base = dst_row * kv_dim_w + h * hw;
+  bool has_kv = (h < pc.kv_heads);
 
-  bool interleaved = (pc.flags & 1u) != 0u;
-  bool do_norm = (pc.flags & 2u) != 0u;
+  bool head_interleaved = (pc.flags & 1u) != 0u;
+  bool qk_norm = (pc.flags & 2u) != 0u;
   bool do_rope = (pc.flags & 4u) != 0u;
+  bool has_qw = (pc.flags & 8u) != 0u;
+  bool has_kw = (pc.flags & 16u) != 0u;
+  bool rope_interleaved = (pc.flags & 32u) != 0u;
+  bool do_q_norm = qk_norm || has_qw;
+  bool do_k_norm = has_kv && (qk_norm || has_kw);
 
-  uint q_src_base = interleaved ? (row * 3u * dim_w + h * 3u * hw) : (row * 3u * dim_w + h * hw);
-  uint k_src_base = interleaved ? (q_src_base + hw) : (q_src_base + dim_w);
-  uint v_src_base = interleaved ? (q_src_base + 2u * hw) : (q_src_base + 2u * dim_w);
+  uint row_stride_w = head_interleaved ? (3u * q_dim_w) : (q_dim_w + 2u * kv_dim_w);
+  uint q_src_base = head_interleaved ? (row * row_stride_w + h * 3u * hw) : (row * row_stride_w + h * hw);
+  uint k_src_base = head_interleaved ? (q_src_base + hw) : (row * row_stride_w + q_dim_w + h * hw);
+  uint v_src_base = head_interleaved ? (q_src_base + 2u * hw) : (row * row_stride_w + q_dim_w + kv_dim_w + h * hw);
 
-  // V needs neither norm nor RoPE — copy packed words directly.
-  for (uint p = tid; p < hw; p += 64u) {
-    v_words[dst_base + p] = qkv_words[v_src_base + p];
+  if (has_kv) {
+    for (uint p = tid; p < hw; p += 64u) {
+      v_words[kv_dst_base + p] = qkv_words[v_src_base + p];
+    }
   }
 
-  if (!do_norm && !do_rope) {
+  if (!do_q_norm && !do_k_norm && !do_rope) {
     for (uint p = tid; p < hw; p += 64u) {
-      q_words[dst_base + p] = qkv_words[q_src_base + p];
-      k_words[dst_base + p] = qkv_words[k_src_base + p];
+      q_words[q_dst_base + p] = qkv_words[q_src_base + p];
+      if (has_kv) k_words[kv_dst_base + p] = qkv_words[k_src_base + p];
     }
     return;
   }
@@ -70,57 +88,84 @@ void main() {
   float sq_k = 0.0;
   for (uint p = tid; p < hw; p += 64u) {
     uint qw = qkv_words[q_src_base + p];
-    uint kw = qkv_words[k_src_base + p];
     float q0 = lo_bf16(qw), q1 = hi_bf16(qw);
-    float k0 = lo_bf16(kw), k1 = hi_bf16(kw);
     s_q[p * 2u] = q0;
     s_q[p * 2u + 1u] = q1;
-    s_k[p * 2u] = k0;
-    s_k[p * 2u + 1u] = k1;
     sq_q = fma(q0, q0, fma(q1, q1, sq_q));
-    sq_k = fma(k0, k0, fma(k1, k1, sq_k));
+    if (has_kv) {
+      uint kw = qkv_words[k_src_base + p];
+      float k0 = lo_bf16(kw), k1 = hi_bf16(kw);
+      s_k[p * 2u] = k0;
+      s_k[p * 2u + 1u] = k1;
+      sq_k = fma(k0, k0, fma(k1, k1, sq_k));
+    }
   }
 
-  if (do_norm) {
-    s_red_q[tid] = sq_q;
-    s_red_k[tid] = sq_k;
-    barrier();
-    for (uint st = 32u; st > 0u; st >>= 1u) {
-      if (tid < st) {
-        s_red_q[tid] += s_red_q[tid + st];
-        s_red_k[tid] += s_red_k[tid + st];
-      }
-      barrier();
+  if (do_q_norm || do_k_norm) {
+    float sgq = subgroupAdd(sq_q);
+    float sgk = subgroupAdd(sq_k);
+    if (subgroupElect()) {
+      s_sg_q[gl_SubgroupID] = sgq;
+      s_sg_k[gl_SubgroupID] = sgk;
     }
-    float inv_q = inversesqrt(s_red_q[0] / float(pc.head_dim) + pc.eps);
-    float inv_k = inversesqrt(s_red_k[0] / float(pc.head_dim) + pc.eps);
-    for (uint d = tid; d < pc.head_dim; d += 64u) {
-      s_q[d] *= inv_q;
-      s_k[d] *= inv_k;
+    barrier();
+    float tot_q = 0.0, tot_k = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+      tot_q += s_sg_q[s];
+      tot_k += s_sg_k[s];
+    }
+    float inv_q = inversesqrt(tot_q / float(pc.head_dim) + pc.eps);
+    float inv_k = inversesqrt(tot_k / float(pc.head_dim) + pc.eps);
+    for (uint p = tid; p < hw; p += 64u) {
+      if (do_q_norm) {
+        float w0 = 1.0, w1 = 1.0;
+        if (has_qw) {
+          uint ww = qn_words[p];
+          w0 = lo_bf16(ww);
+          w1 = hi_bf16(ww);
+        }
+        s_q[p * 2u] *= inv_q * w0;
+        s_q[p * 2u + 1u] *= inv_q * w1;
+      }
+      if (do_k_norm) {
+        float w0 = 1.0, w1 = 1.0;
+        if (has_kw) {
+          uint ww = kn_words[p];
+          w0 = lo_bf16(ww);
+          w1 = hi_bf16(ww);
+        }
+        s_k[p * 2u] *= inv_k * w0;
+        s_k[p * 2u + 1u] *= inv_k * w1;
+      }
     }
   }
   barrier();
 
   if (do_rope) {
-    uint tok = (pc.tile_rows > 0u) ? (row % pc.tile_rows) : row;
+    uint tok = (pc.tile_rows > 0u) ? (row % pc.tile_rows) : (pc.rope_row_offset + row);
     uint rope_base = tok * pc.rot_pairs;
     for (uint p = tid; p < pc.rot_pairs; p += 64u) {
       vec2 cs = rope_cs[rope_base + p];
-      float qa = s_q[p];
-      float qb = s_q[p + pc.rot_pairs];
-      s_q[p] = fma(qa, cs.x, -qb * cs.y);
-      s_q[p + pc.rot_pairs] = fma(qa, cs.y, qb * cs.x);
-
-      float ka = s_k[p];
-      float kb = s_k[p + pc.rot_pairs];
-      s_k[p] = fma(ka, cs.x, -kb * cs.y);
-      s_k[p + pc.rot_pairs] = fma(ka, cs.y, kb * cs.x);
+      uint i0 = rope_interleaved ? (p * 2u) : p;
+      uint i1 = rope_interleaved ? (p * 2u + 1u) : (p + pc.rot_pairs);
+      float qa = s_q[i0];
+      float qb = s_q[i1];
+      s_q[i0] = fma(qa, cs.x, -qb * cs.y);
+      s_q[i1] = fma(qa, cs.y, qb * cs.x);
+      if (has_kv) {
+        float ka = s_k[i0];
+        float kb = s_k[i1];
+        s_k[i0] = fma(ka, cs.x, -kb * cs.y);
+        s_k[i1] = fma(ka, cs.y, kb * cs.x);
+      }
     }
     barrier();
   }
 
   for (uint p = tid; p < hw; p += 64u) {
-    q_words[dst_base + p] = f32_to_bf16_bits(s_q[p * 2u]) | (f32_to_bf16_bits(s_q[p * 2u + 1u]) << 16u);
-    k_words[dst_base + p] = f32_to_bf16_bits(s_k[p * 2u]) | (f32_to_bf16_bits(s_k[p * 2u + 1u]) << 16u);
+    q_words[q_dst_base + p] = f32_to_bf16_bits(s_q[p * 2u]) | (f32_to_bf16_bits(s_q[p * 2u + 1u]) << 16u);
+    if (has_kv) {
+      k_words[kv_dst_base + p] = f32_to_bf16_bits(s_k[p * 2u]) | (f32_to_bf16_bits(s_k[p * 2u + 1u]) << 16u);
+    }
   }
 }

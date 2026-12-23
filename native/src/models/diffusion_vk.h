@@ -74,9 +74,9 @@ class Pipeline {
   RenderOutput render(vk::Context& ctx, vk_ops::Kernels& ops, const RenderRequest& req) const;
 
  private:
-  void run_dit_pass(vk::Context& ctx, vk_ops::Kernels& ops, vk::Arena& arena, const vk::Buffer& x_lat,
-                    vk::Buffer& v_out, const std::vector<float>& t_embed, const std::vector<float>& cond_add,
-                    int frames, int lat_h, int lat_w, const vk_ops::SparkParams* spark) const;
+  void record_dit_pass(vk::Batch& batch, vk_ops::Kernels& ops, vk::Arena& arena, const vk::Buffer& x_lat,
+                       vk::Buffer& v_out, vk::BufferBinding t_embed, const vk::BufferBinding* cond_add, int frames,
+                       int lat_h, int lat_w, const vk_ops::SparkParams* spark) const;
 
   Config cfg_{};
   vk_nn::Linear proj_in_{};

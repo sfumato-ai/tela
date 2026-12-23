@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,21 @@ class Dit {
   vk::Buffer head_mod_{};
   vk_nn::Linear head_proj_{};
   std::vector<Block> blocks_;
+
+  struct StepWorkspace {
+    vk::Arena arena{};
+    std::size_t arena_cap = 0;
+    vk::Buffer d_tsin{};
+    vk::Buffer d_x1{};
+    vk::Buffer d_lq{};
+    vk::Buffer d_out{};
+    vk::Buffer d_rope{};
+    int rope_f = 0;
+    int rope_hp = 0;
+    int rope_wp = 0;
+    vk::Buffer d_ctx_tok{};
+  };
+  mutable std::unique_ptr<StepWorkspace> ws_{};
 };
 
 }

@@ -1,0 +1,42 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufA { uint a_words[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { uint b_words[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufOut { uint out_words[]; };
+
+layout(push_constant) uniform Push {
+  uint count_words;
+  uint a_off_words;
+  uint b_off_words;
+  uint out_off_words;
+  uint a_mod_words;
+  uint b_mod_words;
+} pc;
+
+float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
+float hi_bf16(uint word) { return uintBitsToFloat((word >> 16u) << 16u); }
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint stride = gl_NumWorkGroups.x * 256u;
+  for (uint i = idx; i < pc.count_words; i += stride) {
+    uint ai = pc.a_off_words + ((pc.a_mod_words > 0u) ? (i % pc.a_mod_words) : i);
+    uint bi = pc.b_off_words + ((pc.b_mod_words > 0u) ? (i % pc.b_mod_words) : i);
+    uint aw = a_words[ai];
+    uint bw = b_words[bi];
+    float y0 = lo_bf16(aw) + lo_bf16(bw);
+    float y1 = hi_bf16(aw) + hi_bf16(bw);
+    out_words[pc.out_off_words + i] = f32_to_bf16_bits(y0) | (f32_to_bf16_bits(y1) << 16u);
+  }
+}

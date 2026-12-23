@@ -1,20 +1,27 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer BufX { uint x_words[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufW { uint w_words[]; };
-layout(set = 0, binding = 2, std430) readonly buffer BufShift { float shift_vals[]; };
-layout(set = 0, binding = 3, std430) readonly buffer BufScale { float scale_vals[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufShift { uint shift_words[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufScale { uint scale_words[]; };
 layout(set = 0, binding = 4, std430) readonly buffer BufRes { uint res_words[]; };
-layout(set = 0, binding = 5, std430) readonly buffer BufGate { float gate_vals[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufGate { uint gate_words[]; };
 layout(set = 0, binding = 6, std430) writeonly buffer BufOut { uint out_words[]; };
 
 layout(push_constant) uniform Push {
   uint rows;
   uint cols;
   float eps;
-  uint flags; // bit 0: weight, bit 1: adaln, bit 2: residual
+  uint flags; // bit 0: weight, bit 1: shift, bit 2: residual, bit 3: scale, bit 4: mod_bf16
+  uint in_row_offset;
+  uint out_row_offset;
+  uint shift_off_elems;
+  uint scale_off_elems;
+  uint gate_off_elems;
 } pc;
 
 float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
@@ -29,53 +36,111 @@ uint f32_to_bf16_bits(float x) {
   return (u + 0x7FFFu + lsb) >> 16u;
 }
 
-shared float s_sum[256];
+shared float s_sg[64];
 
 void main() {
   uint row = gl_WorkGroupID.x;
   if (row >= pc.rows) return;
   uint tid = gl_LocalInvocationID.x;
   uint pairs = pc.cols >> 1u;
-  uint row_base = row * pairs;
+  uint in_base = (pc.in_row_offset + row) * pairs;
+  uint out_base = (pc.out_row_offset + row) * pairs;
 
   bool has_weight = (pc.flags & 1u) != 0u;
-  bool has_adaln = (pc.flags & 2u) != 0u;
+  bool has_shift = (pc.flags & 2u) != 0u;
   bool has_res = (pc.flags & 4u) != 0u;
+  bool has_scale = (pc.flags & 8u) != 0u;
+  bool mod_bf16 = (pc.flags & 16u) != 0u;
 
   float sum_sq = 0.0;
-  for (uint p = tid; p < pairs; p += 256u) {
-    uint xw = x_words[row_base + p];
-    float x0 = lo_bf16(xw);
-    float x1 = hi_bf16(xw);
-    if (has_res) {
-      uint rw = res_words[row_base + p];
-      float g0 = gate_vals[p * 2u];
-      float g1 = gate_vals[p * 2u + 1u];
-      x0 = fma(lo_bf16(rw), g0, x0);
-      x1 = fma(hi_bf16(rw), g1, x1);
+  float rx0[8];
+  float rx1[8];
+  bool cached = (pairs <= 2048u);
+
+  if (cached) {
+    uint slot = 0u;
+    for (uint p = tid; p < pairs; p += 256u) {
+      uint xw = x_words[in_base + p];
+      float x0 = lo_bf16(xw);
+      float x1 = hi_bf16(xw);
+      if (has_res) {
+        uint rw = res_words[in_base + p];
+        float g0, g1;
+        if (mod_bf16) {
+          uint gw = gate_words[(pc.gate_off_elems >> 1u) + p];
+          g0 = lo_bf16(gw);
+          g1 = hi_bf16(gw);
+        } else {
+          uint c0 = pc.gate_off_elems + p * 2u;
+          g0 = uintBitsToFloat(gate_words[c0]);
+          g1 = uintBitsToFloat(gate_words[c0 + 1u]);
+        }
+        x0 = fma(lo_bf16(rw), g0, x0);
+        x1 = fma(hi_bf16(rw), g1, x1);
+      }
+      rx0[slot] = x0;
+      rx1[slot] = x1;
+      ++slot;
+      sum_sq = fma(x0, x0, fma(x1, x1, sum_sq));
     }
-    sum_sq = fma(x0, x0, sum_sq);
-    sum_sq = fma(x1, x1, sum_sq);
+  } else {
+    for (uint p = tid; p < pairs; p += 256u) {
+      uint xw = x_words[in_base + p];
+      float x0 = lo_bf16(xw);
+      float x1 = hi_bf16(xw);
+      if (has_res) {
+        uint rw = res_words[in_base + p];
+        float g0, g1;
+        if (mod_bf16) {
+          uint gw = gate_words[(pc.gate_off_elems >> 1u) + p];
+          g0 = lo_bf16(gw);
+          g1 = hi_bf16(gw);
+        } else {
+          uint c0 = pc.gate_off_elems + p * 2u;
+          g0 = uintBitsToFloat(gate_words[c0]);
+          g1 = uintBitsToFloat(gate_words[c0 + 1u]);
+        }
+        x0 = fma(lo_bf16(rw), g0, x0);
+        x1 = fma(hi_bf16(rw), g1, x1);
+      }
+      sum_sq = fma(x0, x0, fma(x1, x1, sum_sq));
+    }
   }
-  s_sum[tid] = sum_sq;
+
+  float sg_sum = subgroupAdd(sum_sq);
+  if (subgroupElect()) s_sg[gl_SubgroupID] = sg_sum;
   barrier();
 
-  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-    if (tid < stride) s_sum[tid] += s_sum[tid + stride];
-    barrier();
-  }
-  float inv_rms = inversesqrt(s_sum[0] / float(pc.cols) + pc.eps);
+  float total_sq = 0.0;
+  for (uint s = 0u; s < gl_NumSubgroups; ++s) total_sq += s_sg[s];
+  float inv_rms = inversesqrt(total_sq / float(pc.cols) + pc.eps);
 
+  uint slot = 0u;
   for (uint p = tid; p < pairs; p += 256u) {
-    uint xw = x_words[row_base + p];
-    float x0 = lo_bf16(xw);
-    float x1 = hi_bf16(xw);
-    uint c0 = p * 2u;
-    uint c1 = c0 + 1u;
-    if (has_res) {
-      uint rw = res_words[row_base + p];
-      x0 = fma(lo_bf16(rw), gate_vals[c0], x0);
-      x1 = fma(hi_bf16(rw), gate_vals[c1], x1);
+    float x0, x1;
+    if (cached) {
+      x0 = rx0[slot];
+      x1 = rx1[slot];
+      ++slot;
+    } else {
+      uint xw = x_words[in_base + p];
+      x0 = lo_bf16(xw);
+      x1 = hi_bf16(xw);
+      if (has_res) {
+        uint rw = res_words[in_base + p];
+        float g0, g1;
+        if (mod_bf16) {
+          uint gw = gate_words[(pc.gate_off_elems >> 1u) + p];
+          g0 = lo_bf16(gw);
+          g1 = hi_bf16(gw);
+        } else {
+          uint c0 = pc.gate_off_elems + p * 2u;
+          g0 = uintBitsToFloat(gate_words[c0]);
+          g1 = uintBitsToFloat(gate_words[c0 + 1u]);
+        }
+        x0 = fma(lo_bf16(rw), g0, x0);
+        x1 = fma(hi_bf16(rw), g1, x1);
+      }
     }
     float y0 = x0 * inv_rms;
     float y1 = x1 * inv_rms;
@@ -84,10 +149,33 @@ void main() {
       y0 *= lo_bf16(ww);
       y1 *= hi_bf16(ww);
     }
-    if (has_adaln) {
-      y0 = fma(y0, 1.0 + scale_vals[c0], shift_vals[c0]);
-      y1 = fma(y1, 1.0 + scale_vals[c1], shift_vals[c1]);
+    if (has_scale || has_shift) {
+      float sc0 = 0.0, sc1 = 0.0, sh0 = 0.0, sh1 = 0.0;
+      if (has_scale) {
+        if (mod_bf16) {
+          uint sw = scale_words[(pc.scale_off_elems >> 1u) + p];
+          sc0 = lo_bf16(sw);
+          sc1 = hi_bf16(sw);
+        } else {
+          uint c0 = pc.scale_off_elems + p * 2u;
+          sc0 = uintBitsToFloat(scale_words[c0]);
+          sc1 = uintBitsToFloat(scale_words[c0 + 1u]);
+        }
+      }
+      if (has_shift) {
+        if (mod_bf16) {
+          uint sw = shift_words[(pc.shift_off_elems >> 1u) + p];
+          sh0 = lo_bf16(sw);
+          sh1 = hi_bf16(sw);
+        } else {
+          uint c0 = pc.shift_off_elems + p * 2u;
+          sh0 = uintBitsToFloat(shift_words[c0]);
+          sh1 = uintBitsToFloat(shift_words[c0 + 1u]);
+        }
+      }
+      y0 = fma(y0, 1.0 + sc0, sh0);
+      y1 = fma(y1, 1.0 + sc1, sh1);
     }
-    out_words[row_base + p] = f32_to_bf16_bits(y0) | (f32_to_bf16_bits(y1) << 16u);
+    out_words[out_base + p] = f32_to_bf16_bits(y0) | (f32_to_bf16_bits(y1) << 16u);
   }
 }

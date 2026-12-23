@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -38,8 +39,7 @@ struct Config {
 };
 
 struct Branch {
-  vk::Buffer attn_shift{}, attn_scale{}, attn_gate{};
-  vk::Buffer mlp_shift{}, mlp_scale{}, mlp_gate{};
+  vk::Buffer ada6{};
   vk::Buffer norm_q{}, norm_k{};
   vk_nn::Linear qkv{};
   vk_nn::Linear out{};
@@ -77,10 +77,26 @@ class Dit {
   vk_nn::Linear vid_in_{}, txt_in_{};
   vk_nn::Linear emb_in_{}, emb_hid_{}, emb_out_{};
   vk_nn::Linear vid_out_{};
-  vk::Buffer vid_out_norm_{}, vid_out_shift_{}, vid_out_scale_{};
+  vk::Buffer vid_out_norm_{}, vid_out_ada2_{};
   vk::Buffer ones_bf16_{};
   std::vector<float> rope_freqs_;
   std::vector<Block> blocks_;
+
+  struct StepWorkspace {
+    vk::Arena arena{};
+    std::size_t arena_cap = 0;
+    vk::Buffer d_vid_in{};
+    vk::Buffer d_tsin{};
+    vk::Buffer d_out{};
+    vk::Buffer d_rope{};
+    int rope_t = 0;
+    int rope_hp = 0;
+    int rope_wp = 0;
+    int rope_txt = 0;
+    vk::Buffer d_txt_pos{};
+    vk::Buffer d_txt_neg{};
+  };
+  mutable std::unique_ptr<StepWorkspace> ws_{};
 };
 
 }
