@@ -297,131 +297,135 @@ std::vector<float> Dit::forward_latent(vk::Context& ctx, vk_ops::Kernels& ops, c
 
   {
     vk::Batch b(ctx);
+    auto sc = arena.scope();
+    const vk::BufferBinding th = arena.alloc(std::size_t(d) * sizeof(BF16));
+    time_emb0_.record(b, ops, tsin_b, th, 1, &arena);
+    b.barrier();
+    ops.record_silu_bf16(b, th, nullptr, std::size_t(d));
+    b.barrier();
+    time_emb2_.record(b, ops, th, e1, 1, &arena);
+    b.barrier();
+    const vk::BufferBinding e_silu = arena.alloc(std::size_t(d) * sizeof(BF16));
+    b.copy_buffer(e1, e_silu, std::size_t(d) * sizeof(BF16));
+    b.barrier();
+    ops.record_silu_bf16(b, e_silu, nullptr, std::size_t(d));
+    b.barrier();
+    time_proj_.record(b, ops, e_silu, e0, 1, &arena);
 
-    {
-      auto sc = arena.scope();
-      const vk::BufferBinding th = arena.alloc(std::size_t(d) * sizeof(BF16));
-      time_emb0_.record(b, ops, tsin_b, th, 1, &arena);
+    if (!ctx_hit) {
+      const vk::BufferBinding t0 = arena.alloc(ctx_tok_bytes);
+      text_emb0_.record(b, ops, vk_ops::whole(pos_cond_), t0, tlen, &arena);
       b.barrier();
-      ops.record_silu_bf16(b, th, nullptr, std::size_t(d));
+      ops.record_gelu_tanh_bf16(b, t0, std::size_t(tlen) * d);
       b.barrier();
-      time_emb2_.record(b, ops, th, e1, 1, &arena);
-      b.barrier();
-      const vk::BufferBinding e_silu = arena.alloc(std::size_t(d) * sizeof(BF16));
-      b.copy_buffer(e1, e_silu, std::size_t(d) * sizeof(BF16));
-      b.barrier();
-      ops.record_silu_bf16(b, e_silu, nullptr, std::size_t(d));
-      b.barrier();
-      time_proj_.record(b, ops, e_silu, e0, 1, &arena);
-
-      if (!ctx_hit) {
-        const vk::BufferBinding t0 = arena.alloc(ctx_tok_bytes);
-        text_emb0_.record(b, ops, vk_ops::whole(pos_cond_), t0, tlen, &arena);
-        b.barrier();
-        ops.record_gelu_tanh_bf16(b, t0, std::size_t(tlen) * d);
-        b.barrier();
-        text_emb2_.record(b, ops, t0, ctx_tok, tlen, &arena);
-      }
-
-      const vk::BufferBinding patch_tok = arena.alloc(std::size_t(rows) * pdim * sizeof(BF16));
-      ops.record_patchify(b, x1_b, patch_tok, frames, cfg_.in_channels, h_lat, w_lat, 2, true);
-      b.barrier();
-      patch_embed_.record(b, ops, patch_tok, hidden, rows, &arena);
-      if (lq_bytes > 0u) {
-        const vk::BufferBinding lq_h = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
-        lq_linear_.record(b, ops, {&ws.d_lq, 0u, lq_bytes}, lq_h, rows, &arena);
-        b.barrier();
-        ops.record_add_bf16(b, hidden, lq_h, std::size_t(rows) * d);
-      }
-      b.barrier();
+      text_emb2_.record(b, ops, t0, ctx_tok, tlen, &arena);
     }
 
-    for (int i = 0; i < cfg_.depth; ++i) {
-      const Block& blk = blocks_[std::size_t(i)];
-      auto sc = arena.scope();
-      const vk::BufferBinding mod6 = arena.alloc(std::size_t(6) * d * sizeof(BF16));
-      const vk::BufferBinding u = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
-      const vk::BufferBinding q = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
-      const vk::BufferBinding k = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
-      const vk::BufferBinding v = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
-      const vk::BufferBinding ao = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
-      const vk::BufferBinding po = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
-      const vk::BufferBinding kc = arena.alloc(ctx_tok_bytes);
-      const vk::BufferBinding vc = arena.alloc(ctx_tok_bytes);
-      const vk::BufferBinding fm = arena.alloc(std::size_t(rows) * ffn * sizeof(BF16));
+    const vk::BufferBinding patch_tok = arena.alloc(std::size_t(rows) * pdim * sizeof(BF16));
+    ops.record_patchify(b, x1_b, patch_tok, frames, cfg_.in_channels, h_lat, w_lat, 2, true);
+    b.barrier();
+    patch_embed_.record(b, ops, patch_tok, hidden, rows, &arena);
+    if (lq_bytes > 0u) {
+      const vk::BufferBinding lq_h = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
+      lq_linear_.record(b, ops, {&ws.d_lq, 0u, lq_bytes}, lq_h, rows, &arena);
+      b.barrier();
+      ops.record_add_bf16(b, hidden, lq_h, std::size_t(rows) * d);
+    }
+    b.submit();
+  }
 
-      ops.record_add_slice_bf16(b, e0, vk_ops::whole(blk.modulation), mod6, {std::size_t(6) * d, 0u, 0u, 0u, 0u, 0u});
-      b.barrier();
+  for (int i = 0; i < cfg_.depth; ++i) {
+    const Block& blk = blocks_[std::size_t(i)];
+    auto sc = arena.scope();
+    const vk::BufferBinding mod6 = arena.alloc(std::size_t(6) * d * sizeof(BF16));
+    const vk::BufferBinding u = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
+    const vk::BufferBinding q = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
+    const vk::BufferBinding k = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
+    const vk::BufferBinding v = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
+    const vk::BufferBinding ao = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
+    const vk::BufferBinding po = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
+    const vk::BufferBinding kc = arena.alloc(ctx_tok_bytes);
+    const vk::BufferBinding vc = arena.alloc(ctx_tok_bytes);
+    const vk::BufferBinding fm = arena.alloc(std::size_t(rows) * ffn * sizeof(BF16));
 
-      ops.record_layernorm_bf16_slice(b, hidden, nullptr, nullptr, &mod6, &mod6, nullptr, nullptr, u,
-                                      {rows, d, cfg_.norm_eps, 0, 0, 0, d, 0, true});
-      b.barrier();
-      blk.sa_q.record(b, ops, u, q, rows, &arena);
-      blk.sa_k.record(b, ops, u, k, rows, &arena);
-      blk.sa_v.record(b, ops, u, v, rows, &arena);
-      b.barrier();
-      ops.record_rmsnorm_heads_bf16(b, q, vk_ops::whole(blk.sa_norm_q), rows, d, cfg_.norm_eps);
-      ops.record_rmsnorm_heads_bf16(b, k, vk_ops::whole(blk.sa_norm_k), rows, d, cfg_.norm_eps);
-      b.barrier();
-      ops.record_rope_3d_bf16(b, q, rope_b, {rows, cfg_.heads, cfg_.head_dim, cfg_.head_dim / 2, 0, false});
-      ops.record_rope_3d_bf16(b, k, rope_b, {rows, cfg_.heads, cfg_.head_dim, cfg_.head_dim / 2, 0, false});
-      b.barrier();
-      const vk_ops::AttnParams sa_ap{rows, rows, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false};
-      if (spark && spark->enabled) ops.record_attn_spark_bf16(b, q, k, v, ao, sa_ap, *spark);
-      else ops.record_attn_bf16(b, q, k, v, ao, sa_ap);
-      b.barrier();
-      blk.sa_o.record(b, ops, ao, po, rows, &arena);
-      b.barrier();
-      ops.record_gated_add_bf16_slice(b, hidden, po, mod6, {rows, d, false, true, 0, 0, 2 * d});
-      b.barrier();
+    std::optional<vk::Batch> b;
+    b.emplace(ctx);
+    ops.record_add_slice_bf16(*b, e0, vk_ops::whole(blk.modulation), mod6, {std::size_t(6) * d, 0u, 0u, 0u, 0u, 0u});
+    b->barrier();
 
-      const vk::BufferBinding n3w = vk_ops::whole(blk.norm3_w);
-      const vk::BufferBinding n3b = vk_ops::whole(blk.norm3_b);
-      ops.record_layernorm_bf16(b, hidden, &n3w, &n3b, nullptr, nullptr, nullptr, nullptr, u, {rows, d, cfg_.norm_eps});
-      b.barrier();
-      blk.ca_q.record(b, ops, u, q, rows, &arena);
-      blk.ca_k.record(b, ops, ctx_tok, kc, tlen, &arena);
-      blk.ca_v.record(b, ops, ctx_tok, vc, tlen, &arena);
-      b.barrier();
-      ops.record_rmsnorm_heads_bf16(b, q, vk_ops::whole(blk.ca_norm_q), rows, d, cfg_.norm_eps);
-      ops.record_rmsnorm_heads_bf16(b, kc, vk_ops::whole(blk.ca_norm_k), tlen, d, cfg_.norm_eps);
-      b.barrier();
-      ops.record_attn_bf16(b, q, kc, vc, ao, {rows, tlen, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false});
-      b.barrier();
-      blk.ca_o.record(b, ops, ao, po, rows, &arena);
-      b.barrier();
-      ops.record_add_bf16(b, hidden, po, std::size_t(rows) * d);
-      b.barrier();
-
-      ops.record_layernorm_bf16_slice(b, hidden, nullptr, nullptr, &mod6, &mod6, nullptr, nullptr, u,
-                                      {rows, d, cfg_.norm_eps, 0, 0, 3 * d, 4 * d, 0, true});
-      b.barrier();
-      blk.ffn0.record(b, ops, u, fm, rows, &arena);
-      b.barrier();
-      ops.record_gelu_tanh_bf16(b, fm, std::size_t(rows) * ffn);
-      b.barrier();
-      blk.ffn2.record(b, ops, fm, po, rows, &arena);
-      b.barrier();
-      ops.record_gated_add_bf16_slice(b, hidden, po, mod6, {rows, d, false, true, 0, 0, 5 * d});
-      b.barrier();
+    ops.record_layernorm_bf16_slice(*b, hidden, nullptr, nullptr, &mod6, &mod6, nullptr, nullptr, u,
+                                    {rows, d, cfg_.norm_eps, 0, 0, 0, d, 0, true});
+    b->barrier();
+    blk.sa_q.record(*b, ops, u, q, rows, &arena);
+    blk.sa_k.record(*b, ops, u, k, rows, &arena);
+    blk.sa_v.record(*b, ops, u, v, rows, &arena);
+    b->barrier();
+    ops.record_rmsnorm_heads_bf16(*b, q, vk_ops::whole(blk.sa_norm_q), rows, d, cfg_.norm_eps);
+    ops.record_rmsnorm_heads_bf16(*b, k, vk_ops::whole(blk.sa_norm_k), rows, d, cfg_.norm_eps);
+    b->barrier();
+    ops.record_rope_3d_bf16(*b, q, rope_b, {rows, cfg_.heads, cfg_.head_dim, cfg_.head_dim / 2, 0, false});
+    ops.record_rope_3d_bf16(*b, k, rope_b, {rows, cfg_.heads, cfg_.head_dim, cfg_.head_dim / 2, 0, false});
+    b->barrier();
+    const vk_ops::AttnParams sa_ap{rows, rows, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false};
+    if (spark && spark->enabled) ops.record_attn_spark_bf16(*b, q, k, v, ao, sa_ap, *spark);
+    else ops.record_attn_bf16(*b, q, k, v, ao, sa_ap);
+    b->barrier();
+    blk.sa_o.record(*b, ops, ao, po, rows, &arena);
+    b->barrier();
+    ops.record_gated_add_bf16_slice(*b, hidden, po, mod6, {rows, d, false, true, 0, 0, 2 * d});
+    if (rows > 2048) {
+      b->submit();
+      b.emplace(ctx);
+    } else {
+      b->barrier();
     }
 
-    {
-      auto sc = arena.scope();
-      const vk::BufferBinding hmod2 = arena.alloc(std::size_t(2) * d * sizeof(BF16));
-      const vk::BufferBinding u_head = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
-      const vk::BufferBinding head_tok = arena.alloc(std::size_t(rows) * pdim * sizeof(BF16));
-      ops.record_add_slice_bf16(b, e1, vk_ops::whole(head_mod_), hmod2,
-                                {std::size_t(2) * d, 0u, 0u, 0u, std::size_t(d), 0u});
-      b.barrier();
-      ops.record_layernorm_bf16_slice(b, hidden, nullptr, nullptr, &hmod2, &hmod2, nullptr, nullptr, u_head,
-                                      {rows, d, cfg_.norm_eps, 0, 0, 0, d, 0, true});
-      b.barrier();
-      head_proj_.record(b, ops, u_head, head_tok, rows, &arena);
-      b.barrier();
-      ops.record_unpatchify(b, head_tok, out_b, frames, cfg_.out_channels, h_lat, w_lat, 2, true);
-    }
+    const vk::BufferBinding n3w = vk_ops::whole(blk.norm3_w);
+    const vk::BufferBinding n3b = vk_ops::whole(blk.norm3_b);
+    ops.record_layernorm_bf16(*b, hidden, &n3w, &n3b, nullptr, nullptr, nullptr, nullptr, u, {rows, d, cfg_.norm_eps});
+    b->barrier();
+    blk.ca_q.record(*b, ops, u, q, rows, &arena);
+    blk.ca_k.record(*b, ops, ctx_tok, kc, tlen, &arena);
+    blk.ca_v.record(*b, ops, ctx_tok, vc, tlen, &arena);
+    b->barrier();
+    ops.record_rmsnorm_heads_bf16(*b, q, vk_ops::whole(blk.ca_norm_q), rows, d, cfg_.norm_eps);
+    ops.record_rmsnorm_heads_bf16(*b, kc, vk_ops::whole(blk.ca_norm_k), tlen, d, cfg_.norm_eps);
+    b->barrier();
+    ops.record_attn_bf16(*b, q, kc, vc, ao, {rows, tlen, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false});
+    b->barrier();
+    blk.ca_o.record(*b, ops, ao, po, rows, &arena);
+    b->barrier();
+    ops.record_add_bf16(*b, hidden, po, std::size_t(rows) * d);
+    b->barrier();
 
+    ops.record_layernorm_bf16_slice(*b, hidden, nullptr, nullptr, &mod6, &mod6, nullptr, nullptr, u,
+                                    {rows, d, cfg_.norm_eps, 0, 0, 3 * d, 4 * d, 0, true});
+    b->barrier();
+    blk.ffn0.record(*b, ops, u, fm, rows, &arena);
+    b->barrier();
+    ops.record_gelu_tanh_bf16(*b, fm, std::size_t(rows) * ffn);
+    b->barrier();
+    blk.ffn2.record(*b, ops, fm, po, rows, &arena);
+    b->barrier();
+    ops.record_gated_add_bf16_slice(*b, hidden, po, mod6, {rows, d, false, true, 0, 0, 5 * d});
+    b->submit();
+  }
+
+  {
+    vk::Batch b(ctx);
+    auto sc = arena.scope();
+    const vk::BufferBinding hmod2 = arena.alloc(std::size_t(2) * d * sizeof(BF16));
+    const vk::BufferBinding u_head = arena.alloc(std::size_t(rows) * d * sizeof(BF16));
+    const vk::BufferBinding head_tok = arena.alloc(std::size_t(rows) * pdim * sizeof(BF16));
+    ops.record_add_slice_bf16(b, e1, vk_ops::whole(head_mod_), hmod2,
+                              {std::size_t(2) * d, 0u, 0u, 0u, std::size_t(d), 0u});
+    b.barrier();
+    ops.record_layernorm_bf16_slice(b, hidden, nullptr, nullptr, &hmod2, &hmod2, nullptr, nullptr, u_head,
+                                    {rows, d, cfg_.norm_eps, 0, 0, 0, d, 0, true});
+    b.barrier();
+    head_proj_.record(b, ops, u_head, head_tok, rows, &arena);
+    b.barrier();
+    ops.record_unpatchify(b, head_tok, out_b, frames, cfg_.out_channels, h_lat, w_lat, 2, true);
     b.submit();
   }
 

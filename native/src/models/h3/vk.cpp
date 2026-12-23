@@ -919,7 +919,6 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
 
   {
     vk::Batch b(ctx);
-
     {
       auto sc = arena.scope();
       const vk::BufferBinding patch_tok = arena.alloc(std::size_t(l_video_all) * cfg_.video_in * 2u);
@@ -1032,148 +1031,156 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
         }
       }
       b.copy_buffer(h_txt, {&ws.d_text_refined, 0u, std::size_t(l_text) * d * 2u}, std::size_t(l_text) * d * 2u);
-      b.barrier();
       ws.cached_l_text = l_text;
       ws.cached_text_cond = text_cond;
       ws.cached_dial_bias.assign(opts.dial_cond_bias.begin(), opts.dial_cond_bias.end());
       ws.cached_dial_shift.assign(opts.dial_shift.begin(), opts.dial_shift.end());
     }
+    b.submit();
+  }
 
-    for (std::size_t bi = 0; bi < blocks_.size(); ++bi) {
-      if (bi < 64u && ((opts.slg_block_mask >> bi) & 1ULL) != 0ULL) continue;
-      const auto& blk = blocks_[bi];
-      auto sc = arena.scope();
-      const int adaln_out = blk.adaln_proj.out_features;
-      const vk::BufferBinding mod_b = arena.alloc(std::size_t(n_t) * std::size_t(adaln_out) * 2u);
-      const vk::BufferBinding u = arena.alloc(std::size_t(l_total) * d * 2u);
-      const vk::BufferBinding qkv = arena.alloc(std::size_t(l_total) * 3 * inner * 2u);
-      const vk::BufferBinding qb = arena.alloc(std::size_t(l_total) * inner * 2u);
-      const vk::BufferBinding kb = arena.alloc(std::size_t(l_total) * inner * 2u);
-      const vk::BufferBinding vb = arena.alloc(std::size_t(l_total) * inner * 2u);
-      const vk::BufferBinding ao = arena.alloc(std::size_t(l_total) * inner * 2u);
-      const vk::BufferBinding po = arena.alloc(std::size_t(l_total) * d * 2u);
-      const vk::BufferBinding gu = arena.alloc(std::size_t(l_total) * 2 * ffn * 2u);
-      const vk::BufferBinding mid = arena.alloc(std::size_t(l_total) * ffn * 2u);
+  for (std::size_t bi = 0; bi < blocks_.size(); ++bi) {
+    if (bi < 64u && ((opts.slg_block_mask >> bi) & 1ULL) != 0ULL) continue;
+    const auto& blk = blocks_[bi];
+    auto sc = arena.scope();
+    const int adaln_out = blk.adaln_proj.out_features;
+    const vk::BufferBinding mod_b = arena.alloc(std::size_t(n_t) * std::size_t(adaln_out) * 2u);
+    const vk::BufferBinding u = arena.alloc(std::size_t(l_total) * d * 2u);
+    const vk::BufferBinding qkv = arena.alloc(std::size_t(l_total) * 3 * inner * 2u);
+    const vk::BufferBinding qb = arena.alloc(std::size_t(l_total) * inner * 2u);
+    const vk::BufferBinding kb = arena.alloc(std::size_t(l_total) * inner * 2u);
+    const vk::BufferBinding vb = arena.alloc(std::size_t(l_total) * inner * 2u);
+    const vk::BufferBinding ao = arena.alloc(std::size_t(l_total) * inner * 2u);
+    const vk::BufferBinding po = arena.alloc(std::size_t(l_total) * d * 2u);
+    const vk::BufferBinding gu = arena.alloc(std::size_t(l_total) * 2 * ffn * 2u);
+    const vk::BufferBinding mid = arena.alloc(std::size_t(l_total) * ffn * 2u);
 
-      blk.adaln_proj.record(b, ops, curve_b, mod_b, n_t, &arena);
-      b.barrier();
-
-      auto mod_off = [&](int mod_idx, int slot) -> int {
-        const int src_t_row = (mod_idx == 2 && l_audio_all > 0) ? 1 : 0;
-        const int src_col0 = (mod_idx * 6 * d + 6 * d <= adaln_out) ? (mod_idx * 6 * d) : 0;
-        return src_t_row * adaln_out + src_col0 + slot * d;
-      };
-      auto record_mod_norm = [&](const vk::BufferBinding& nw, int shift_slot, int scale_slot) {
-        if (l_text > 0) {
-          ops.record_rmsnorm_bf16_slice(
-              b, h, &nw, &mod_b, &mod_b, nullptr, nullptr, u,
-              {l_text, d, cfg_.rms_eps, 0, 0, mod_off(1, shift_slot), mod_off(1, scale_slot), 0, true});
-        }
-        if (l_video_all > 0) {
-          ops.record_rmsnorm_bf16_slice(
-              b, h, &nw, &mod_b, &mod_b, nullptr, nullptr, u,
-              {l_video_all, d, cfg_.rms_eps, l_text, l_text, mod_off(0, shift_slot), mod_off(0, scale_slot), 0, true});
-        }
-        if (l_audio_all > 0) {
-          ops.record_rmsnorm_bf16_slice(b, h, &nw, &mod_b, &mod_b, nullptr, nullptr, u,
-                                        {l_audio_all, d, cfg_.rms_eps, l_text + l_video_all, l_text + l_video_all,
-                                         mod_off(2, shift_slot), mod_off(2, scale_slot), 0, true});
-        }
-      };
-      auto record_mod_gate_add = [&](int gate_slot) {
-        if (l_text > 0) {
-          ops.record_gated_add_bf16_slice(b, h, po, mod_b, {l_text, d, false, true, 0, 0, mod_off(1, gate_slot)});
-        }
-        if (l_video_all > 0) {
-          ops.record_gated_add_bf16_slice(b, h, po, mod_b,
-                                          {l_video_all, d, false, true, l_text, l_text, mod_off(0, gate_slot)});
-        }
-        if (l_audio_all > 0) {
-          ops.record_gated_add_bf16_slice(b, h, po, mod_b,
-                                          {l_audio_all, d, false, true, l_text + l_video_all, l_text + l_video_all,
-                                           mod_off(2, gate_slot)});
-        }
-      };
-
-      const auto n1w = vk_ops::whole(blk.norm1_w);
-      const auto qnw = vk_ops::whole(blk.q_norm_w);
-      const auto knw = vk_ops::whole(blk.k_norm_w);
-      record_mod_norm(n1w, 0, 1);
-      b.barrier();
-      if (blk.is_w4a4) blk.qkv_w4.record(b, ops, arena, u, qkv, l_total);
-      else record_linear_opt_convrot(b, ops, arena, blk.qkv_lin, blk.qkv_convrot, u, qkv, l_total);
-      b.barrier();
-      vk_ops::QkvSplitParams qsp{};
-      qsp.rows = l_total;
-      qsp.heads = cfg_.heads;
-      qsp.head_dim = cfg_.head_dim;
-      qsp.rot_pairs = rot_pairs;
-      qsp.eps = cfg_.rms_eps;
-      qsp.qk_rmsnorm = true;
-      qsp.apply_rope = (rot_pairs > 0);
-      ops.record_qkv_split_bf16(b, qkv, rot_pairs > 0 ? &rope_b : nullptr, qb, kb, vb, qsp, &qnw, &knw);
-      b.barrier();
-      const vk_ops::AttnParams ap{l_total, l_total, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false};
-      if (opts.spark && opts.spark->enabled) ops.record_attn_spark_bf16(b, qb, kb, vb, ao, ap, *opts.spark);
-      else ops.record_attn_bf16(b, qb, kb, vb, ao, ap);
-      b.barrier();
-      if (blk.is_w4a4) blk.out_w4.record(b, ops, arena, ao, po, l_total);
-      else record_linear_opt_convrot(b, ops, arena, blk.out_lin, blk.out_convrot, ao, po, l_total);
-      b.barrier();
-      record_mod_gate_add(2);
-      b.barrier();
-
-      const auto n2w = vk_ops::whole(blk.norm2_w);
-      record_mod_norm(n2w, 3, 4);
-      b.barrier();
-      if (blk.is_w4a4) blk.fc1_w4.record(b, ops, arena, u, gu, l_total);
-      else record_linear_opt_convrot(b, ops, arena, blk.fc1_lin, blk.fc1_convrot, u, gu, l_total);
-      b.barrier();
-      ops.record_swiglu_bf16(b, gu, mid, l_total, ffn);
-      b.barrier();
-      if (blk.is_w4a4) blk.fc2_w4.record(b, ops, arena, mid, po, l_total);
-      else record_linear_opt_convrot(b, ops, arena, blk.fc2_lin, blk.fc2_convrot, mid, po, l_total);
-      b.barrier();
-      record_mod_gate_add(5);
-      b.barrier();
-    }
-
-    {
-      auto sc = arena.scope();
-      const vk::BufferBinding fmod_b = arena.alloc(std::size_t(n_t) * 2u * std::size_t(d) * 2u);
-      const vk::BufferBinding u_img = arena.alloc(std::size_t(l_img) * d * 2u);
-      const vk::BufferBinding all_v = arena.alloc(std::size_t(l_img) * out_cols * 2u);
-      const vk::BufferBinding sel_v = arena.alloc(std::size_t(l_img) * cfg_.video_in * 2u);
-      const vk::BufferBinding fnw = vk_ops::whole(final_norm_);
-
-      final_adaln_proj_.record(b, ops, curve_b, fmod_b, n_t, &arena);
-      b.barrier();
-      ops.record_rmsnorm_bf16_slice(b, h, &fnw, &fmod_b, &fmod_b, nullptr, nullptr, u_img,
-                                    {l_img, d, cfg_.rms_eps, l_text, 0, 0, d, 0, true});
-      b.barrier();
-      final_video_out_.record(b, ops, u_img, all_v, l_img, &arena);
-      b.barrier();
-      ops.record_pdd_blend_bf16(b, all_v, sel_v,
-                                {l_img, cfg_.video_in, out_cols, v_blend.start, v_blend.count, v_blend.weights.data()});
-      b.barrier();
-      ops.record_unpatchify(b, sel_v, out_v_b, frames, lat_c, h_lat, w_lat, 2, true);
-
-      if (with_audio) {
-        auto asc = arena.scope();
-        const vk::BufferBinding u_aud = arena.alloc(std::size_t(l_audio) * d * 2u);
-        const vk::BufferBinding all_a = arena.alloc(std::size_t(l_audio) * a_out_cols * 2u);
-        const int a_off = (l_audio_all > 0) ? (2 * d) : 0;
-        ops.record_rmsnorm_bf16_slice(b, h, &fnw, &fmod_b, &fmod_b, nullptr, nullptr, u_aud,
-                                      {l_audio, d, cfg_.rms_eps, l_text + l_video_all, 0, a_off, a_off + d, 0, true});
-        b.barrier();
-        final_audio_out_.record(b, ops, u_aud, all_a, l_audio, &arena);
-        b.barrier();
-        ops.record_pdd_blend_bf16(
-            b, all_a, sel_a_out,
-            {l_audio, cfg_.audio_in, a_out_cols, a_blend.start, a_blend.count, a_blend.weights.data()});
+    auto mod_off = [&](int mod_idx, int slot) -> int {
+      const int src_t_row = (mod_idx == 2 && l_audio_all > 0) ? 1 : 0;
+      const int src_col0 = (mod_idx * 6 * d + 6 * d <= adaln_out) ? (mod_idx * 6 * d) : 0;
+      return src_t_row * adaln_out + src_col0 + slot * d;
+    };
+    auto record_mod_norm = [&](vk::Batch& b, const vk::BufferBinding& nw, int shift_slot, int scale_slot) {
+      if (l_text > 0) {
+        ops.record_rmsnorm_bf16_slice(
+            b, h, &nw, &mod_b, &mod_b, nullptr, nullptr, u,
+            {l_text, d, cfg_.rms_eps, 0, 0, mod_off(1, shift_slot), mod_off(1, scale_slot), 0, true});
       }
+      if (l_video_all > 0) {
+        ops.record_rmsnorm_bf16_slice(
+            b, h, &nw, &mod_b, &mod_b, nullptr, nullptr, u,
+            {l_video_all, d, cfg_.rms_eps, l_text, l_text, mod_off(0, shift_slot), mod_off(0, scale_slot), 0, true});
+      }
+      if (l_audio_all > 0) {
+        ops.record_rmsnorm_bf16_slice(b, h, &nw, &mod_b, &mod_b, nullptr, nullptr, u,
+                                      {l_audio_all, d, cfg_.rms_eps, l_text + l_video_all, l_text + l_video_all,
+                                       mod_off(2, shift_slot), mod_off(2, scale_slot), 0, true});
+      }
+    };
+    auto record_mod_gate_add = [&](vk::Batch& b, int gate_slot) {
+      if (l_text > 0) {
+        ops.record_gated_add_bf16_slice(b, h, po, mod_b, {l_text, d, false, true, 0, 0, mod_off(1, gate_slot)});
+      }
+      if (l_video_all > 0) {
+        ops.record_gated_add_bf16_slice(b, h, po, mod_b,
+                                        {l_video_all, d, false, true, l_text, l_text, mod_off(0, gate_slot)});
+      }
+      if (l_audio_all > 0) {
+        ops.record_gated_add_bf16_slice(b, h, po, mod_b,
+                                        {l_audio_all, d, false, true, l_text + l_video_all, l_text + l_video_all,
+                                         mod_off(2, gate_slot)});
+      }
+    };
+
+    const auto n1w = vk_ops::whole(blk.norm1_w);
+    const auto qnw = vk_ops::whole(blk.q_norm_w);
+    const auto knw = vk_ops::whole(blk.k_norm_w);
+    const auto n2w = vk_ops::whole(blk.norm2_w);
+    const bool split_subblocks = (l_total > 2048);
+
+    std::optional<vk::Batch> b;
+    b.emplace(ctx);
+    blk.adaln_proj.record(*b, ops, curve_b, mod_b, n_t, &arena);
+    b->barrier();
+    record_mod_norm(*b, n1w, 0, 1);
+    b->barrier();
+    if (blk.is_w4a4) blk.qkv_w4.record(*b, ops, arena, u, qkv, l_total);
+    else record_linear_opt_convrot(*b, ops, arena, blk.qkv_lin, blk.qkv_convrot, u, qkv, l_total);
+    b->barrier();
+    vk_ops::QkvSplitParams qsp{};
+    qsp.rows = l_total;
+    qsp.heads = cfg_.heads;
+    qsp.head_dim = cfg_.head_dim;
+    qsp.rot_pairs = rot_pairs;
+    qsp.eps = cfg_.rms_eps;
+    qsp.qk_rmsnorm = true;
+    qsp.apply_rope = (rot_pairs > 0);
+    ops.record_qkv_split_bf16(*b, qkv, rot_pairs > 0 ? &rope_b : nullptr, qb, kb, vb, qsp, &qnw, &knw);
+    b->barrier();
+    const vk_ops::AttnParams ap{l_total, l_total, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false};
+    if (opts.spark && opts.spark->enabled) ops.record_attn_spark_bf16(*b, qb, kb, vb, ao, ap, *opts.spark);
+    else ops.record_attn_bf16(*b, qb, kb, vb, ao, ap);
+    b->barrier();
+    if (blk.is_w4a4) blk.out_w4.record(*b, ops, arena, ao, po, l_total);
+    else record_linear_opt_convrot(*b, ops, arena, blk.out_lin, blk.out_convrot, ao, po, l_total);
+    b->barrier();
+    record_mod_gate_add(*b, 2);
+    if (split_subblocks) {
+      b->submit();
+      b.emplace(ctx);
+    } else {
+      b->barrier();
     }
 
+    record_mod_norm(*b, n2w, 3, 4);
+    b->barrier();
+    if (blk.is_w4a4) blk.fc1_w4.record(*b, ops, arena, u, gu, l_total);
+    else record_linear_opt_convrot(*b, ops, arena, blk.fc1_lin, blk.fc1_convrot, u, gu, l_total);
+    b->barrier();
+    ops.record_swiglu_bf16(*b, gu, mid, l_total, ffn);
+    b->barrier();
+    if (blk.is_w4a4) blk.fc2_w4.record(*b, ops, arena, mid, po, l_total);
+    else record_linear_opt_convrot(*b, ops, arena, blk.fc2_lin, blk.fc2_convrot, mid, po, l_total);
+    b->barrier();
+    record_mod_gate_add(*b, 5);
+    b->submit();
+  }
+
+  {
+    vk::Batch b(ctx);
+    auto sc = arena.scope();
+    const vk::BufferBinding fmod_b = arena.alloc(std::size_t(n_t) * 2u * std::size_t(d) * 2u);
+    const vk::BufferBinding u_img = arena.alloc(std::size_t(l_img) * d * 2u);
+    const vk::BufferBinding all_v = arena.alloc(std::size_t(l_img) * out_cols * 2u);
+    const vk::BufferBinding sel_v = arena.alloc(std::size_t(l_img) * cfg_.video_in * 2u);
+    const vk::BufferBinding fnw = vk_ops::whole(final_norm_);
+
+    final_adaln_proj_.record(b, ops, curve_b, fmod_b, n_t, &arena);
+    b.barrier();
+    ops.record_rmsnorm_bf16_slice(b, h, &fnw, &fmod_b, &fmod_b, nullptr, nullptr, u_img,
+                                  {l_img, d, cfg_.rms_eps, l_text, 0, 0, d, 0, true});
+    b.barrier();
+    final_video_out_.record(b, ops, u_img, all_v, l_img, &arena);
+    b.barrier();
+    ops.record_pdd_blend_bf16(b, all_v, sel_v,
+                              {l_img, cfg_.video_in, out_cols, v_blend.start, v_blend.count, v_blend.weights.data()});
+    b.barrier();
+    ops.record_unpatchify(b, sel_v, out_v_b, frames, lat_c, h_lat, w_lat, 2, true);
+
+    if (with_audio) {
+      auto asc = arena.scope();
+      const vk::BufferBinding u_aud = arena.alloc(std::size_t(l_audio) * d * 2u);
+      const vk::BufferBinding all_a = arena.alloc(std::size_t(l_audio) * a_out_cols * 2u);
+      const int a_off = (l_audio_all > 0) ? (2 * d) : 0;
+      ops.record_rmsnorm_bf16_slice(b, h, &fnw, &fmod_b, &fmod_b, nullptr, nullptr, u_aud,
+                                    {l_audio, d, cfg_.rms_eps, l_text + l_video_all, 0, a_off, a_off + d, 0, true});
+      b.barrier();
+      final_audio_out_.record(b, ops, u_aud, all_a, l_audio, &arena);
+      b.barrier();
+      ops.record_pdd_blend_bf16(
+          b, all_a, sel_a_out,
+          {l_audio, cfg_.audio_in, a_out_cols, a_blend.start, a_blend.count, a_blend.weights.data()});
+    }
     b.submit();
   }
 

@@ -515,12 +515,13 @@ std::vector<BF16> Encoder::encode(vk::Context& ctx, vk_ops::Kernels& ops, std::s
       scratch = std::max(scratch, h_bytes + ctx.info().min_storage_buffer_align);
     }
     vk::Arena arena(ctx, scratch, vk::MemoryUsage::device_local);
-    vk::Batch batch(ctx);
     for (int i = 0; i < static_cast<int>(blocks_.size()); ++i) {
+      vk::Batch batch(ctx);
       blocks_[std::size_t(i)].record(batch, ops, arena, vk_ops::whole(hidden_buf), seq_len, base_pos, kv_cache, i);
-      batch.barrier();
+      batch.submit();
     }
     if (cfg_.has_final_norm && final_norm_.valid()) {
+      vk::Batch batch(ctx);
       auto scope = arena.scope();
       const vk::BufferBinding norm_tmp = arena.alloc(h_bytes);
       const vk::BufferBinding fnw = vk_ops::whole(final_norm_);
@@ -528,8 +529,8 @@ std::vector<BF16> Encoder::encode(vk::Context& ctx, vk_ops::Kernels& ops, std::s
                               seq_len, cfg_.hidden, cfg_.rms_eps);
       batch.barrier();
       batch.copy_buffer(norm_tmp, vk_ops::whole(hidden_buf), h_bytes);
+      batch.submit();
     }
-    batch.submit();
   }
   if (kv_cache) kv_cache->advance(seq_len);
 
