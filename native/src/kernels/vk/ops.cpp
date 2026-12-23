@@ -5,6 +5,8 @@
 #include "vk_alias_free_snake_f32_spv.h"
 #include "vk_attn_bf16_spv.h"
 #include "vk_attn_spark_bf16_spv.h"
+#include "vk_mid_attn_f32_spv.h"
+#include "vk_qkv_split_bf16_spv.h"
 #include "vk_audio_elt_f32_spv.h"
 #include "vk_conv1d_f32_spv.h"
 #include "vk_conv2d_bf16_spv.h"
@@ -32,9 +34,15 @@
 #include "vk_sampler_f32_spv.h"
 #include "vk_silu_bf16_spv.h"
 #include "vk_swiglu_bf16_spv.h"
+#include "vk_vae_unpatch_blend_spv.h"
 
 #ifdef TELA_VK_HAVE_COOP_MAT
+#include "vk_attn_bf16_coop_spv.h"
+#include "vk_conv2d_bf16_coop_spv.h"
+#include "vk_conv3d_bf16_coop_spv.h"
+#include "vk_gemm_bf16_coop_spv.h"
 #include "vk_gemm_fp16_coop_spv.h"
+#include "vk_gemm_w8a16_coop_spv.h"
 #endif
 #ifdef TELA_VK_HAVE_COOP_MAT_INT8
 #include "vk_gemm_int8_coop_spv.h"
@@ -260,6 +268,36 @@ struct RgbPush {
   std::uint32_t frames;
   std::uint32_t h;
   std::uint32_t w;
+  std::uint32_t mode;
+};
+
+struct MidAttnPush {
+  std::uint32_t channels;
+  std::uint32_t hw;
+  float scale;
+};
+
+struct VaeUnpatchBlendPush {
+  std::uint32_t mode;
+  std::uint32_t tile_row_off;
+  std::uint32_t proj_dim;
+  std::uint32_t ratio_t;
+  std::uint32_t patch_size;
+  std::uint32_t th_lat;
+  std::uint32_t tw_lat;
+  std::uint32_t py0;
+  std::uint32_t px0;
+  std::uint32_t H;
+  std::uint32_t W;
+  std::uint32_t oy_prev;
+  std::uint32_t oy_next;
+  std::uint32_t ox_prev;
+  std::uint32_t ox_next;
+  std::uint32_t part0;
+  std::uint32_t part1;
+  std::uint32_t f0_base;
+  std::uint32_t f1_base;
+  std::uint32_t dst_off;
 };
 
 struct AttnPush {
@@ -270,6 +308,16 @@ struct AttnPush {
   std::uint32_t head_dim;
   float scale;
   std::uint32_t causal;
+};
+
+struct QkvSplitPush {
+  std::uint32_t rows;
+  std::uint32_t heads;
+  std::uint32_t head_dim;
+  std::uint32_t rot_pairs;
+  std::uint32_t tile_rows;
+  float eps;
+  std::uint32_t flags;
 };
 
 struct AttnSparkPush {
@@ -333,6 +381,7 @@ Kernels::Kernels(vk::Context& ctx)
       gemm_int4_(ctx, vk_shaders::k_gemm_int4_spv, 5, sizeof(GemmInt4Push), "main", k_max_batch_sets),
       gemm_nvfp4_(ctx, vk_shaders::k_gemm_nvfp4_spv, 5, sizeof(GemmNvfp4Push), "main", k_max_batch_sets),
       gemm_fp16_(ctx, vk_shaders::k_gemm_fp16_spv, 4, sizeof(GemmPush), "main", k_max_batch_sets),
+      qkv_split_bf16_(ctx, vk_shaders::k_qkv_split_bf16_spv, 5, sizeof(QkvSplitPush), "main", k_max_batch_sets),
       rmsnorm_bf16_(ctx, vk_shaders::k_rmsnorm_bf16_spv, 7, sizeof(RmsNormPush), "main", k_max_batch_sets),
       layernorm_bf16_(ctx, vk_shaders::k_layernorm_bf16_spv, 8, sizeof(RmsNormPush), "main", k_max_batch_sets),
       rmsnorm_heads_bf16_(ctx, vk_shaders::k_rmsnorm_heads_bf16_spv, 2, sizeof(RmsNormHeadsPush), "main",
@@ -351,6 +400,7 @@ Kernels::Kernels(vk::Context& ctx)
       gemm_w4a4_bf16_(ctx, vk_shaders::k_gemm_w4a4_bf16_spv, 7, sizeof(GemmW4a4Push), "main", k_max_batch_sets),
       attn_bf16_(ctx, vk_shaders::k_attn_bf16_spv, 4, sizeof(AttnPush), "main", k_max_batch_sets),
       attn_spark_bf16_(ctx, vk_shaders::k_attn_spark_bf16_spv, 4, sizeof(AttnSparkPush), "main", k_max_batch_sets),
+      mid_attn_f32_(ctx, vk_shaders::k_mid_attn_f32_spv, 4, sizeof(MidAttnPush), "main", k_max_batch_sets),
       sampler_f32_(ctx, vk_shaders::k_sampler_f32_spv, 3, sizeof(SamplerPush), "main", k_max_batch_sets),
       conv2d_bf16_(ctx, vk_shaders::k_conv2d_bf16_spv, 4, sizeof(Conv2dPush), "main", k_max_batch_sets),
       conv3d_bf16_(ctx, vk_shaders::k_conv3d_bf16_spv, 4, sizeof(Conv3dPush), "main", k_max_batch_sets),
@@ -363,12 +413,26 @@ Kernels::Kernels(vk::Context& ctx)
       groupnorm_bf16_(ctx, vk_shaders::k_groupnorm_bf16_spv, 4, sizeof(GroupNormPush), "main", k_max_batch_sets),
       patchify_bf16_(ctx, vk_shaders::k_patchify_bf16_spv, 4, sizeof(PatchPush), "main", k_max_batch_sets),
       latent_to_rgb_u8_(ctx, vk_shaders::k_latent_to_rgb_u8_spv, 2, sizeof(RgbPush), "main", k_max_batch_sets),
+      vae_unpatch_blend_(ctx, vk_shaders::k_vae_unpatch_blend_spv, 5, sizeof(VaeUnpatchBlendPush), "main",
+                         k_max_batch_sets),
       dummy_(ctx, 16, vk::MemoryUsage::device_local) {
   dummy_.fill_zero(ctx);
 #ifdef TELA_VK_HAVE_COOP_MAT
   if (ctx.info().coop_mat_enabled && ctx.info().has_coop_mat_fp16 && ctx.info().fp16_enabled) {
     gemm_fp16_coop_ =
         vk::ComputePipeline(ctx, vk_shaders::k_gemm_fp16_coop_spv, 4, sizeof(GemmPush), "main", k_max_batch_sets);
+    gemm_bf16_coop_ =
+        vk::ComputePipeline(ctx, vk_shaders::k_gemm_bf16_coop_spv, 4, sizeof(GemmPush), "main", k_max_batch_sets);
+    gemm_w8a16_coop_ =
+        vk::ComputePipeline(ctx, vk_shaders::k_gemm_w8a16_coop_spv, 5, sizeof(GemmPush), "main", k_max_batch_sets);
+    if (ctx.info().max_shared_mem_bytes >= 40960u) {
+      attn_bf16_coop_ =
+          vk::ComputePipeline(ctx, vk_shaders::k_attn_bf16_coop_spv, 4, sizeof(AttnPush), "main", k_max_batch_sets);
+    }
+    conv2d_bf16_coop_ =
+        vk::ComputePipeline(ctx, vk_shaders::k_conv2d_bf16_coop_spv, 4, sizeof(Conv2dPush), "main", k_max_batch_sets);
+    conv3d_bf16_coop_ =
+        vk::ComputePipeline(ctx, vk_shaders::k_conv3d_bf16_coop_spv, 4, sizeof(Conv3dPush), "main", k_max_batch_sets);
     has_coop_mat_fp16_ = gemm_fp16_coop_.valid();
   }
 #endif
@@ -395,9 +459,15 @@ void Kernels::record_gemm_bf16(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
 
   const GemmPush pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), bias ? 1u : 0u};
   const std::array<vk::BufferBinding, 4> bindings = {{a, b, bias ? *bias : dummy_binding(), c}};
-  batch.track(&gemm_bf16_);
-  gemm_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n / 2), 16u),
-                             div_up_u32(std::uint32_t(m), 16u), 1u, &pc, sizeof(pc));
+  if (gemm_bf16_coop_.valid() && m >= 16 && n >= 16 && k >= 16) {
+    batch.track(&gemm_bf16_coop_);
+    gemm_bf16_coop_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 128u),
+                                    div_up_u32(std::uint32_t(m), 128u), 1u, &pc, sizeof(pc));
+  } else {
+    batch.track(&gemm_bf16_);
+    gemm_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 64u),
+                               div_up_u32(std::uint32_t(m), 64u), 1u, &pc, sizeof(pc));
+  }
 }
 
 void Kernels::record_gemm_int8(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b_i8, vk::BufferBinding scale,
@@ -414,9 +484,15 @@ void Kernels::record_gemm_int8(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
 
   const GemmPush pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), bias ? 1u : 0u};
   const std::array<vk::BufferBinding, 5> bindings = {{a, b_i8, scale, bias ? *bias : dummy_binding(), c}};
-  batch.track(&gemm_int8_);
-  gemm_int8_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n / 2), 16u),
-                             div_up_u32(std::uint32_t(m), 16u), 1u, &pc, sizeof(pc));
+  if (gemm_w8a16_coop_.valid() && m >= 16 && n >= 16 && k >= 16) {
+    batch.track(&gemm_w8a16_coop_);
+    gemm_w8a16_coop_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 128u),
+                                     div_up_u32(std::uint32_t(m), 128u), 1u, &pc, sizeof(pc));
+  } else {
+    batch.track(&gemm_int8_);
+    gemm_int8_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 64u),
+                               div_up_u32(std::uint32_t(m), 64u), 1u, &pc, sizeof(pc));
+  }
 }
 
 void Kernels::record_gemm_int8_coop(vk::Batch& batch, vk::BufferBinding a_i8, vk::BufferBinding b_i8,
@@ -425,8 +501,8 @@ void Kernels::record_gemm_int8_coop(vk::Batch& batch, vk::BufferBinding a_i8, vk
   if (!has_coop_mat_int8_) {
     throw std::runtime_error("vk_ops::gemm_int8_coop: cooperative matrix INT8 not supported on this device");
   }
-  if (m <= 0 || n <= 0 || k <= 0 || (m % 16) != 0 || (n % 16) != 0 || (k % 16) != 0) {
-    throw std::invalid_argument("vk_ops::gemm_int8_coop: m, n, k must be positive multiples of 16");
+  if (m <= 0 || n <= 0 || k <= 0 || (n % 2) != 0) {
+    throw std::invalid_argument("vk_ops::gemm_int8_coop: m, n, k must be positive and n even");
   }
   require_bytes(a_i8, std::size_t(m) * std::size_t(k), "gemm_int8_coop", "a_i8");
   require_bytes(b_i8, std::size_t(n) * std::size_t(k), "gemm_int8_coop", "b_i8");
@@ -438,8 +514,8 @@ void Kernels::record_gemm_int8_coop(vk::Batch& batch, vk::BufferBinding a_i8, vk
   const GemmPush pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), bias ? 1u : 0u};
   const std::array<vk::BufferBinding, 6> bindings = {{a_i8, b_i8, act_scale, w_scale, bias ? *bias : dummy_binding(), c}};
   batch.track(&gemm_int8_coop_);
-  gemm_int8_coop_.record_dispatch(batch.cmd(), bindings, std::uint32_t(n / 16), std::uint32_t(m / 16), 1u, &pc,
-                                  sizeof(pc));
+  gemm_int8_coop_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 64u),
+                                  div_up_u32(std::uint32_t(m), 64u), 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_gemm_int4(vk::Batch& batch, vk::BufferBinding a, vk::BufferBinding b_i4, vk::BufferBinding scale,
@@ -508,11 +584,11 @@ void Kernels::record_gemm_fp16(vk::Batch& batch, vk::BufferBinding a, vk::Buffer
   const GemmPush pc{std::uint32_t(m), std::uint32_t(n), std::uint32_t(k), bias ? 1u : 0u};
   const std::array<vk::BufferBinding, 4> bindings = {{a, b, bias ? *bias : dummy_binding(), c}};
 
-  const bool use_coop = allow_coop_mat && has_coop_mat_fp16_ && (m % 16 == 0) && (n % 16 == 0) && (k % 16 == 0);
+  const bool use_coop = allow_coop_mat && has_coop_mat_fp16_;
   if (use_coop) {
     batch.track(&gemm_fp16_coop_);
-    gemm_fp16_coop_.record_dispatch(batch.cmd(), bindings, std::uint32_t(n / 16), std::uint32_t(m / 16), 1u, &pc,
-                                    sizeof(pc));
+    gemm_fp16_coop_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n), 64u),
+                                    div_up_u32(std::uint32_t(m), 64u), 1u, &pc, sizeof(pc));
   } else {
     batch.track(&gemm_fp16_);
     gemm_fp16_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(n / 2), 16u),
@@ -896,9 +972,10 @@ void Kernels::record_attn_bf16(vk::Batch& batch, vk::BufferBinding q, vk::Buffer
     throw std::invalid_argument("vk_ops::attn_bf16: head_dim must be even and in [2, 256]");
   }
 
-  const std::size_t q_bytes = std::size_t(params.q_len) * std::size_t(params.q_heads) * std::size_t(params.head_dim) *
-                              sizeof(std::uint16_t);
-  const std::size_t kv_bytes = std::size_t(params.kv_len) * std::size_t(params.kv_heads) *
+  const int batch_count = std::max(1, params.batch_count);
+  const std::size_t q_bytes = std::size_t(batch_count) * std::size_t(params.q_len) * std::size_t(params.q_heads) *
+                              std::size_t(params.head_dim) * sizeof(std::uint16_t);
+  const std::size_t kv_bytes = std::size_t(batch_count) * std::size_t(params.kv_len) * std::size_t(params.kv_heads) *
                                std::size_t(params.head_dim) * sizeof(std::uint16_t);
   require_bytes(q, q_bytes, "attn_bf16", "q");
   require_bytes(k, kv_bytes, "attn_bf16", "k");
@@ -916,9 +993,55 @@ void Kernels::record_attn_bf16(vk::Batch& batch, vk::BufferBinding q, vk::Buffer
       params.causal ? 1u : 0u,
   };
   const std::array<vk::BufferBinding, 4> bindings = {{q, k, v, out}};
-  batch.track(&attn_bf16_);
-  attn_bf16_.record_dispatch(batch.cmd(), bindings, std::uint32_t(params.q_len), std::uint32_t(params.q_heads), 1u,
-                             &pc, sizeof(pc));
+  if (attn_bf16_coop_.valid() && params.head_dim == 64 && params.q_len >= 32 && params.kv_len >= 32) {
+    batch.track(&attn_bf16_coop_);
+    attn_bf16_coop_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(params.q_len), 64u),
+                                    std::uint32_t(params.q_heads), std::uint32_t(batch_count), &pc, sizeof(pc));
+  } else {
+    batch.track(&attn_bf16_);
+    attn_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(params.q_len), 16u),
+                               std::uint32_t(params.q_heads), std::uint32_t(batch_count), &pc, sizeof(pc));
+  }
+}
+
+void Kernels::record_qkv_split_bf16(vk::Batch& batch, vk::BufferBinding qkv, const vk::BufferBinding* rope_cs_f32,
+                                    vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
+                                    const QkvSplitParams& params) {
+  if (params.rows <= 0 || params.heads <= 0 || params.head_dim <= 0) return;
+  if ((params.head_dim % 2) != 0 || params.head_dim > 256) {
+    throw std::invalid_argument("vk_ops::qkv_split_bf16: head_dim must be even and in [2, 256]");
+  }
+  if (params.apply_rope && (!rope_cs_f32 || params.rot_pairs <= 0 || params.rot_pairs * 2 > params.head_dim)) {
+    throw std::invalid_argument("vk_ops::qkv_split_bf16: invalid RoPE parameters");
+  }
+  const std::size_t dim = std::size_t(params.heads) * std::size_t(params.head_dim);
+  const std::size_t q_bytes = std::size_t(params.rows) * dim * sizeof(std::uint16_t);
+  require_bytes(qkv, q_bytes * 3u, "qkv_split_bf16", "qkv");
+  require_bytes(q, q_bytes, "qkv_split_bf16", "q");
+  require_bytes(k, q_bytes, "qkv_split_bf16", "k");
+  require_bytes(v, q_bytes, "qkv_split_bf16", "v");
+  if (params.apply_rope) {
+    const int rope_rows = params.tile_rows > 0 ? params.tile_rows : params.rows;
+    require_bytes(*rope_cs_f32, std::size_t(rope_rows) * std::size_t(params.rot_pairs) * 2u * sizeof(float),
+                  "qkv_split_bf16", "rope_cs");
+  }
+  std::uint32_t flags = 0u;
+  if (params.head_interleaved) flags |= 1u;
+  if (params.qk_rmsnorm) flags |= 2u;
+  if (params.apply_rope) flags |= 4u;
+  const QkvSplitPush pc{
+      std::uint32_t(params.rows),
+      std::uint32_t(params.heads),
+      std::uint32_t(params.head_dim),
+      std::uint32_t(params.rot_pairs),
+      std::uint32_t(std::max(0, params.tile_rows)),
+      params.eps,
+      flags,
+  };
+  const std::array<vk::BufferBinding, 5> bindings = {{qkv, rope_cs_f32 ? *rope_cs_f32 : dummy_binding(), q, k, v}};
+  batch.track(&qkv_split_bf16_);
+  qkv_split_bf16_.record_dispatch(batch.cmd(), bindings, std::uint32_t(params.heads), std::uint32_t(params.rows), 1u,
+                                  &pc, sizeof(pc));
 }
 
 void Kernels::record_attn_spark_bf16(vk::Batch& batch, vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
@@ -1021,8 +1144,16 @@ void Kernels::record_conv2d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBi
                       std::uint32_t(p.out_c), std::uint32_t(out_h), std::uint32_t(out_w), std::uint32_t(p.kh),
                       std::uint32_t(p.kw), std::uint32_t(p.stride), std::uint32_t(p.pad), flags};
   const std::array<vk::BufferBinding, 4> bindings = {{in, weight_bf16, bias_bf16 ? *bias_bf16 : dummy_binding(), out}};
-  batch.track(&conv2d_bf16_);
-  conv2d_bf16_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(total, 256u), 1u, 1u, &pc, sizeof(pc));
+  const std::uint32_t m_spatial = static_cast<std::uint32_t>(std::size_t(p.frames) * out_h * out_w);
+  const std::uint32_t gx = div_up_u32(std::uint32_t(p.out_c), 64u);
+  const std::uint32_t gy = div_up_u32(m_spatial, 64u);
+  if (conv2d_bf16_coop_.valid() && p.in_c >= 16 && p.out_c >= 16 && m_spatial >= 32u) {
+    batch.track(&conv2d_bf16_coop_);
+    conv2d_bf16_coop_.record_dispatch(batch.cmd(), bindings, gx, gy, 1u, &pc, sizeof(pc));
+  } else {
+    batch.track(&conv2d_bf16_);
+    conv2d_bf16_.record_dispatch(batch.cmd(), bindings, gx, gy, 1u, &pc, sizeof(pc));
+  }
 }
 
 void Kernels::record_conv3d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding weight_bf16,
@@ -1059,9 +1190,16 @@ void Kernels::record_conv3d(vk::Batch& batch, vk::BufferBinding in, vk::BufferBi
                       p.causal ? 1u : 0u, flags, std::uint32_t(p.stride_t), std::uint32_t(p.stride_hw),
                       std::uint32_t(pad_front), std::uint32_t(pad_top), std::uint32_t(pad_left)};
   const std::array<vk::BufferBinding, 4> bindings = {{in, weight_bf16, bias_bf16 ? *bias_bf16 : dummy_binding(), out}};
-  batch.track(&conv3d_bf16_);
-  conv3d_bf16_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(out_total), 256u), 1u, 1u,
-                               &pc, sizeof(pc));
+  const std::uint32_t m_spatial = static_cast<std::uint32_t>(std::size_t(out_t) * out_h * out_w);
+  const std::uint32_t gx = div_up_u32(std::uint32_t(p.out_c), 64u);
+  const std::uint32_t gy = div_up_u32(m_spatial, 64u);
+  if (conv3d_bf16_coop_.valid() && p.in_c >= 16 && p.out_c >= 16 && m_spatial >= 32u) {
+    batch.track(&conv3d_bf16_coop_);
+    conv3d_bf16_coop_.record_dispatch(batch.cmd(), bindings, gx, gy, 1u, &pc, sizeof(pc));
+  } else {
+    batch.track(&conv3d_bf16_);
+    conv3d_bf16_.record_dispatch(batch.cmd(), bindings, gx, gy, 1u, &pc, sizeof(pc));
+  }
 }
 
 void Kernels::record_pixel_shuffle(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding out,
@@ -1170,16 +1308,70 @@ void Kernels::record_upsample2x(vk::Batch& batch, vk::BufferBinding in_f32, vk::
 }
 
 void Kernels::record_latent_to_rgba(vk::Batch& batch, vk::BufferBinding in_f32, vk::BufferBinding out_rgba_u32,
-                                    int frames, int h, int w) {
+                                    int frames, int h, int w, int mode) {
   if (frames <= 0 || h <= 0 || w <= 0) throw std::invalid_argument("vk_ops::latent_to_rgba: invalid dims");
   const std::size_t total = std::size_t(frames) * h * w;
-  require_bytes(in_f32, total * 3u * sizeof(float), "latent_to_rgba", "in");
+  if (mode == 2) {
+    if ((h % 2) != 0 || (w % 2) != 0) throw std::invalid_argument("vk_ops::latent_to_rgba: mode 2 requires even h,w");
+    require_bytes(in_f32, std::size_t(frames) * 12u * (h / 2) * (w / 2) * sizeof(float), "latent_to_rgba", "in");
+  } else {
+    require_bytes(in_f32, total * 3u * sizeof(float), "latent_to_rgba", "in");
+  }
   require_bytes(out_rgba_u32, total * sizeof(std::uint32_t), "latent_to_rgba", "out");
-  const RgbPush pc{std::uint32_t(frames), std::uint32_t(h), std::uint32_t(w)};
+  const RgbPush pc{std::uint32_t(frames), std::uint32_t(h), std::uint32_t(w), std::uint32_t(mode)};
   const std::array<vk::BufferBinding, 2> bindings = {{in_f32, out_rgba_u32}};
   batch.track(&latent_to_rgb_u8_);
-  latent_to_rgb_u8_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 256u), 1u,
-                                    1u, &pc, sizeof(pc));
+  latent_to_rgb_u8_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(total, 256u), 1u, 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_mid_attn_f32(vk::Batch& batch, vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
+                                  vk::BufferBinding out, int channels, int hw) {
+  if (channels <= 0 || channels > 2048 || hw <= 0) {
+    throw std::invalid_argument("vk_ops::mid_attn_f32: invalid dims");
+  }
+  const std::size_t bytes = std::size_t(channels) * std::size_t(hw) * sizeof(float);
+  require_bytes(q, bytes, "mid_attn_f32", "q");
+  require_bytes(k, bytes, "mid_attn_f32", "k");
+  require_bytes(v, bytes, "mid_attn_f32", "v");
+  require_bytes(out, bytes, "mid_attn_f32", "out");
+  const MidAttnPush pc{std::uint32_t(channels), std::uint32_t(hw), 1.0f / std::sqrt(static_cast<float>(channels))};
+  const std::array<vk::BufferBinding, 4> bindings = {{q, k, v, out}};
+  batch.track(&mid_attn_f32_);
+  mid_attn_f32_.record_dispatch(batch.cmd(), bindings, std::uint32_t(hw), 1u, 1u, &pc, sizeof(pc));
+}
+
+void Kernels::record_vae_unpatch_blend(vk::Batch& batch, const vk::BufferBinding* proj_bf16,
+                                       vk::BufferBinding canvas_f32, vk::BufferBinding wsum_f32,
+                                       const vk::BufferBinding* prev_ov_f32, const vk::BufferBinding* out_rgba_u32,
+                                       const VaeUnpatchBlendParams& p) {
+  const VaeUnpatchBlendPush pc{
+      std::uint32_t(p.mode),       std::uint32_t(p.tile_row_off), std::uint32_t(p.proj_dim),
+      std::uint32_t(p.ratio_t),    std::uint32_t(p.patch_size),   std::uint32_t(p.th_lat),
+      std::uint32_t(p.tw_lat),     std::uint32_t(p.py0),          std::uint32_t(p.px0),
+      std::uint32_t(p.h),          std::uint32_t(p.w),            std::uint32_t(p.oy_prev),
+      std::uint32_t(p.oy_next),    std::uint32_t(p.ox_prev),      std::uint32_t(p.ox_next),
+      std::uint32_t(p.part0),      std::uint32_t(p.part1),        std::uint32_t(p.f0_base),
+      std::uint32_t(p.f1_base),    std::uint32_t(p.dst_off),
+  };
+  std::size_t work = 0;
+  if (p.mode == 0) {
+    work = std::size_t(p.th_lat * p.patch_size) * std::size_t(p.tw_lat * p.patch_size);
+  } else if (p.mode == 2) {
+    work = std::size_t(p.h) * std::size_t(p.w);
+  } else {
+    work = std::size_t(p.part0) * std::size_t(p.h) * std::size_t(p.w);
+  }
+  if (work == 0) return;
+  const vk::BufferBinding dum = dummy_binding();
+  const std::array<vk::BufferBinding, 5> bindings = {{
+      proj_bf16 ? *proj_bf16 : dum,
+      canvas_f32,
+      wsum_f32,
+      prev_ov_f32 ? *prev_ov_f32 : dum,
+      out_rgba_u32 ? *out_rgba_u32 : dum,
+  }};
+  batch.track(&vae_unpatch_blend_);
+  vae_unpatch_blend_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(work, 256u), 1u, 1u, &pc, sizeof(pc));
 }
 
 void Kernels::record_convrot256_bf16(vk::Batch& batch, vk::BufferBinding x_bf16, vk::BufferBinding y_bf16, int rows,
@@ -1218,7 +1410,17 @@ void Kernels::record_conv1d_f32(vk::Batch& batch, vk::BufferBinding in, vk::Buff
                       p.stride, p.dil, p.pad, p.mode, p.add_out ? 1 : 0, bias ? 1 : 0};
   const std::array<vk::BufferBinding, 4> bindings = {{in, weight, bias ? *bias : dummy_binding(), out}};
   batch.track(&conv1d_f32_);
-  conv1d_f32_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(total, 64u), 1u, 1u, &pc, sizeof(pc));
+  if (p.mode == 2) {
+    conv1d_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(static_cast<std::uint32_t>(total), 256u), 1u, 1u, &pc,
+                                sizeof(pc));
+  } else if (p.mode == 0) {
+    conv1d_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(p.out_c), 64u),
+                                div_up_u32(std::uint32_t(p.out_rows), 64u), std::uint32_t(p.streams), &pc, sizeof(pc));
+  } else {
+    const std::uint32_t t_per_phase = div_up_u32(std::uint32_t(p.out_rows), std::uint32_t(p.stride));
+    conv1d_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(p.out_c), 64u),
+                                div_up_u32(t_per_phase, 64u), std::uint32_t(p.streams * p.stride), &pc, sizeof(pc));
+  }
 }
 
 void Kernels::record_alias_free_snake_f32(vk::Batch& batch, vk::BufferBinding in, vk::BufferBinding up_filter,
@@ -1237,7 +1439,9 @@ void Kernels::record_alias_free_snake_f32(vk::Batch& batch, vk::BufferBinding in
   const SnakePush pc{streams, rows, cols};
   const std::array<vk::BufferBinding, 6> bindings = {{in, up_filter, down_filter, alpha, inv_beta, out}};
   batch.track(&alias_free_snake_f32_);
-  alias_free_snake_f32_.record_dispatch(batch.cmd(), bindings, clamped_grid_1d(total, 64u), 1u, 1u, &pc, sizeof(pc));
+  alias_free_snake_f32_.record_dispatch(batch.cmd(), bindings, div_up_u32(std::uint32_t(cols), 32u),
+                                        clamped_grid_1d(std::size_t(rows), 8u), std::uint32_t(streams), &pc,
+                                        sizeof(pc));
 }
 
 void Kernels::record_audio_unnorm_f32(vk::Batch& batch, vk::BufferBinding src_cst, vk::BufferBinding mean,

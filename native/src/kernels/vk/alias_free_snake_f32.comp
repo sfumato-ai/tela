@@ -1,6 +1,8 @@
 #version 450
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+// Coalesced shared-memory tiled 2-stage Alias-Free Snake:
+// Computes each 2x-upsampled Snake(up(x)) once per tile (eliminating ~4x-6x redundant sin() & global reads).
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InBuf { float x_data[]; };
 layout(std430, set = 0, binding = 1) readonly buffer UpFilter { float up_f[]; };
@@ -17,44 +19,78 @@ layout(push_constant) uniform Push {
 
 float snake_eval(float val, float a, float ib) {
   float s = sin(a * val);
-  return val + (s * s) * ib;
+  return fma(s * s, ib, val);
 }
 
+shared float s_up[12];
+shared float s_dn[12];
+// Output tile covers 8 time steps q0..q0+7 -> 26 upsampled points u = 2*q0-5 .. 2*(q0+7)+6.
+// Input rows needed: rr in [q0-6 .. q0+12] -> 20 input rows x 32 channels.
+shared float s_in[20][32];
+shared float s_sn[26][32];
+
 void main() {
-  uint total = uint(p.streams) * uint(p.rows) * uint(p.cols);
-  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
-  for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += stride) {
-    int c = int(idx % uint(p.cols));
-    uint rt = idx / uint(p.cols);
-    int q = int(rt % uint(p.rows));
-    int s = int(rt / uint(p.rows));
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+  uint tid = ly * 32u + lx;
 
-    float a = alpha_d[c];
-    float ib = inv_beta_d[c];
-    int up_rows = p.rows * 2;
-    uint s_base = uint(s) * uint(p.rows) * uint(p.cols);
+  int c = int(gl_WorkGroupID.x * 32u + lx);
+  int s = int(gl_WorkGroupID.z);
+  if (s >= p.streams) return;
 
-    float out_sum = 0.0;
-    for (int f = 0; f < 12; ++f) {
-      int u = clamp(2 * q - 5 + f, 0, up_rows - 1);
+  if (tid < 12u) {
+    s_up[tid] = up_f[tid];
+    s_dn[tid] = down_f[tid];
+  }
+
+  uint s_base = uint(s) * uint(p.rows) * uint(p.cols);
+  bool c_ok = (c < p.cols);
+  float a = c_ok ? alpha_d[c] : 0.0;
+  float ib = c_ok ? inv_beta_d[c] : 0.0;
+  int up_rows = p.rows * 2;
+  int q_stride = int(gl_NumWorkGroups.y * 8u);
+
+  for (int q0 = int(gl_WorkGroupID.y * 8u); q0 < p.rows; q0 += q_stride) {
+    int rr_base = q0 - 6;
+    for (int r_off = int(ly); r_off < 20; r_off += 8) {
+      int rr = clamp(rr_base + r_off, 0, p.rows - 1);
+      s_in[r_off][lx] = c_ok ? x_data[s_base + uint(rr) * uint(p.cols) + uint(c)] : 0.0;
+    }
+    barrier();
+
+    int u0 = 2 * q0 - 5;
+    for (int u_off = int(ly); u_off < 26; u_off += 8) {
+      int u = clamp(u0 + u_off, 0, up_rows - 1);
       int qi = u >> 1;
       float up_sum = 0.0;
       if ((u & 1) == 0) {
         for (int k = 0; k < 6; ++k) {
           int fi = 2 * k + 1;
           int rr = clamp(qi + (5 - fi) / 2, 0, p.rows - 1);
-          up_sum += x_data[s_base + uint(rr) * uint(p.cols) + uint(c)] * up_f[fi];
+          int idx = clamp(rr - rr_base, 0, 19);
+          up_sum = fma(s_in[idx][lx], s_up[fi], up_sum);
         }
       } else {
         for (int k = 0; k < 6; ++k) {
           int fi = 2 * k;
           int rr = clamp(qi + 3 - k, 0, p.rows - 1);
-          up_sum += x_data[s_base + uint(rr) * uint(p.cols) + uint(c)] * up_f[fi];
+          int idx = clamp(rr - rr_base, 0, 19);
+          up_sum = fma(s_in[idx][lx], s_up[fi], up_sum);
         }
       }
-      float sn = snake_eval(up_sum * 2.0, a, ib);
-      out_sum += sn * down_f[f];
+      s_sn[u_off][lx] = snake_eval(up_sum * 2.0, a, ib);
     }
-    y_data[idx] = out_sum;
+    barrier();
+
+    int q = q0 + int(ly);
+    if (c_ok && q < p.rows) {
+      float out_sum = 0.0;
+      int base = int(ly) * 2;
+      for (int f = 0; f < 12; ++f) {
+        out_sum = fma(s_sn[base + f][lx], s_dn[f], out_sum);
+      }
+      y_data[s_base + uint(q) * uint(p.cols) + uint(c)] = out_sum;
+    }
+    barrier();
   }
 }

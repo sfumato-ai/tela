@@ -14,6 +14,9 @@ std::uint16_t pack_fp16(float value) noexcept;
 float unpack_fp16(std::uint16_t bits) noexcept;
 
 inline vk::BufferBinding whole(const vk::Buffer& buf) noexcept { return {&buf, 0, buf.size_bytes()}; }
+inline vk::BufferBinding slice(const vk::BufferBinding& b, std::size_t extra_off, std::size_t bytes) noexcept {
+  return {b.buffer, b.offset + extra_off, bytes};
+}
 
 struct RopeParams {
   float theta = 10000.0f;
@@ -35,6 +38,19 @@ struct AttnParams {
   int head_dim = 0;
   float scale = 0.0f;
   bool causal = false;
+  int batch_count = 1;
+};
+
+struct QkvSplitParams {
+  int rows = 0;
+  int heads = 0;
+  int head_dim = 0;
+  int rot_pairs = 0;
+  int tile_rows = 0;
+  float eps = 1e-5f;
+  bool head_interleaved = false;
+  bool qk_rmsnorm = false;
+  bool apply_rope = false;
 };
 
 struct SparkParams {
@@ -121,6 +137,29 @@ struct Conv2dParams {
   bool silu = false;
   bool relu = false;
   bool add_out = false;
+};
+
+struct VaeUnpatchBlendParams {
+  int mode = 0;
+  int tile_row_off = 0;
+  int proj_dim = 0;
+  int ratio_t = 1;
+  int patch_size = 16;
+  int th_lat = 0;
+  int tw_lat = 0;
+  int py0 = 0;
+  int px0 = 0;
+  int h = 0;
+  int w = 0;
+  int oy_prev = 0;
+  int oy_next = 0;
+  int ox_prev = 0;
+  int ox_next = 0;
+  int part0 = 0;
+  int part1 = 0;
+  int f0_base = 0;
+  int f1_base = 0;
+  int dst_off = 0;
 };
 
 struct GroupNormParams {
@@ -217,6 +256,10 @@ class Kernels {
   void record_attn_bf16(vk::Batch& batch, vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
                         vk::BufferBinding out, const AttnParams& params);
 
+  void record_qkv_split_bf16(vk::Batch& batch, vk::BufferBinding qkv, const vk::BufferBinding* rope_cs_f32,
+                             vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
+                             const QkvSplitParams& params);
+
   void record_attn_spark_bf16(vk::Batch& batch, vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
                               vk::BufferBinding out, const AttnParams& params, const SparkParams& spark);
 
@@ -271,7 +314,14 @@ class Kernels {
                          int channels, int h, int w);
 
   void record_latent_to_rgba(vk::Batch& batch, vk::BufferBinding in_f32, vk::BufferBinding out_rgba_u32, int frames,
-                             int h, int w);
+                             int h, int w, int mode = 0);
+
+  void record_mid_attn_f32(vk::Batch& batch, vk::BufferBinding q, vk::BufferBinding k, vk::BufferBinding v,
+                           vk::BufferBinding out, int channels, int hw);
+
+  void record_vae_unpatch_blend(vk::Batch& batch, const vk::BufferBinding* proj_bf16, vk::BufferBinding canvas_f32,
+                                vk::BufferBinding wsum_f32, const vk::BufferBinding* prev_ov_f32,
+                                const vk::BufferBinding* out_rgba_u32, const VaeUnpatchBlendParams& p);
 
   void gemm_bf16(vk::Context& ctx, const vk::Buffer& a, const vk::Buffer& b, const vk::Buffer* bias,
                  vk::Buffer& c, int m, int n, int k);
@@ -311,12 +361,15 @@ class Kernels {
   vk::BufferBinding dummy_binding() const noexcept { return whole(dummy_); }
 
   vk::ComputePipeline gemm_bf16_;
+  vk::ComputePipeline gemm_bf16_coop_;
   vk::ComputePipeline gemm_int8_;
+  vk::ComputePipeline gemm_w8a16_coop_;
   vk::ComputePipeline gemm_int8_coop_;
   vk::ComputePipeline gemm_int4_;
   vk::ComputePipeline gemm_nvfp4_;
   vk::ComputePipeline gemm_fp16_;
   vk::ComputePipeline gemm_fp16_coop_;
+  vk::ComputePipeline qkv_split_bf16_;
   vk::ComputePipeline rmsnorm_bf16_;
   vk::ComputePipeline layernorm_bf16_;
   vk::ComputePipeline rmsnorm_heads_bf16_;
@@ -332,10 +385,14 @@ class Kernels {
   vk::ComputePipeline convrot256_bf16_;
   vk::ComputePipeline gemm_w4a4_bf16_;
   vk::ComputePipeline attn_bf16_;
+  vk::ComputePipeline attn_bf16_coop_;
   vk::ComputePipeline attn_spark_bf16_;
+  vk::ComputePipeline mid_attn_f32_;
   vk::ComputePipeline sampler_f32_;
   vk::ComputePipeline conv2d_bf16_;
+  vk::ComputePipeline conv2d_bf16_coop_;
   vk::ComputePipeline conv3d_bf16_;
+  vk::ComputePipeline conv3d_bf16_coop_;
   vk::ComputePipeline conv1d_f32_;
   vk::ComputePipeline alias_free_snake_f32_;
   vk::ComputePipeline audio_elt_f32_;
@@ -343,6 +400,7 @@ class Kernels {
   vk::ComputePipeline groupnorm_bf16_;
   vk::ComputePipeline patchify_bf16_;
   vk::ComputePipeline latent_to_rgb_u8_;
+  vk::ComputePipeline vae_unpatch_blend_;
   vk::Buffer dummy_;
   bool has_coop_mat_fp16_ = false;
   bool has_coop_mat_int8_ = false;

@@ -344,7 +344,6 @@ int run(const std::vector<std::string>& args) {
 
   vk::Context ctx(device);
   vk_ops::Kernels ops(ctx);
-  const auto d0 = Clock::now();
   std::vector<std::uint8_t> rgb;
   int fw = out_info.width();
   int fh = out_info.height();
@@ -354,31 +353,47 @@ int run(const std::vector<std::string>& args) {
     Safetensors vst(active_vae);
     return h3_vae_vk::VideoConfig::matches(vst);
   }();
+  double vae_load_ms = 0.0;
+  double decode_ms = 0.0;
   if (is_3d_vae) {
+    const auto l0 = Clock::now();
     const auto vdec = h3_vae_vk::VideoDecoder::load(ctx, active_vae);
+    vae_load_ms += std::chrono::duration<double, std::milli>(Clock::now() - l0).count();
     fw = out_info.w * vdec.config().patch_size;
     fh = out_info.h * vdec.config().patch_size;
     frame_count = h3_vae_vk::VideoDecoder::output_frames(out_info.t, vdec.config().clip_length,
                                                          vdec.config().token_drop, vdec.config().ratio_t);
+    const auto d0 = Clock::now();
     rgb = vdec.decode_rgb24(ctx, ops, stitched.data.video, out_info.t, out_info.h, out_info.w);
+    decode_ms += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
   } else {
+    const auto l0 = Clock::now();
     const auto dec = h3_vae_vk::ImageDecoder::load(ctx, active_vae);
+    vae_load_ms += std::chrono::duration<double, std::milli>(Clock::now() - l0).count();
     fw = out_info.w * dec.config().patch_size;
     fh = out_info.h * dec.config().patch_size;
     frame_count = 1;
+    const auto d0 = Clock::now();
     rgb = dec.decode_rgb24(ctx, ops, stitched.data.video, out_info.h, out_info.w);
+    decode_ms += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
   }
 
   std::vector<float> audio_pcm;
   int audio_samples = 0;
   int audio_rate = 32000;
   if (has_audio) {
+    const auto l0 = Clock::now();
     const auto adec = h3_audio_vae_vk::Decoder::load(ctx, audio_vae_path);
+    vae_load_ms += std::chrono::duration<double, std::milli>(Clock::now() - l0).count();
+    const auto d0 = Clock::now();
     audio_pcm = adec.decode_pcm(ctx, ops, stitched.data.audio, out_info.audio_t);
+    decode_ms += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     audio_samples = out_info.audio_t * adec.config().step_samples;
     audio_rate = adec.config().sample_rate;
   }
-  const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+  ctx.record_profile_sample("vae_load", vae_load_ms);
+  ctx.record_profile_sample("vae_decode", decode_ms);
+  ctx.dump_profile("decode");
 
   if (!output.parent_path().empty()) fs::create_directories(output.parent_path(), ec);
   tela_outputs out{};

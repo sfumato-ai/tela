@@ -1,0 +1,109 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Coalesced CHW-native FP32 single-head self-attention for VAE mid_attn (arbitrary channel count C <= 2048).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { float q_vals[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufK { float k_vals[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufV { float v_vals[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufOut { float out_vals[]; };
+
+layout(push_constant) uniform Push {
+  uint channels;
+  uint hw;
+  float scale;
+} pc;
+
+shared float s_q[2048];
+shared float s_acc[2048];
+shared float s_w[256];
+shared float s_sg[32];
+shared float s_m;
+shared float s_l;
+shared float s_alpha;
+
+void main() {
+  uint qi = gl_WorkGroupID.x;
+  if (qi >= pc.hw) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint sg_id = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint sg_sz = gl_SubgroupSize;
+  uint n_sg = gl_NumSubgroups;
+  uint C = pc.channels;
+  uint HW = pc.hw;
+
+  for (uint c = tid; c < C; c += 256u) {
+    s_q[c] = q_vals[c * HW + qi];
+    s_acc[c] = 0.0;
+  }
+  if (tid == 0u) {
+    s_m = -3.402823466e+38;
+    s_l = 0.0;
+    s_alpha = 0.0;
+  }
+  barrier();
+
+  for (uint j0 = 0u; j0 < HW; j0 += 256u) {
+    uint valid_j = min(256u, HW - j0);
+    uint j = j0 + tid;
+    float sc = -3.402823466e+38;
+    if (tid < valid_j) {
+      float dot = 0.0;
+      for (uint c = 0u; c < C; ++c) {
+        dot = fma(s_q[c], k_vals[c * HW + j], dot);
+      }
+      sc = dot * pc.scale;
+    }
+
+    float sg_mx = subgroupMax(sc);
+    if (lane == 0u) s_sg[sg_id] = sg_mx;
+    barrier();
+
+    if (tid == 0u) {
+      float tile_m = s_sg[0];
+      for (uint s = 1u; s < n_sg; ++s) tile_m = max(tile_m, s_sg[s]);
+      float m_new = max(s_m, tile_m);
+      s_alpha = (s_l == 0.0) ? 0.0 : exp(s_m - m_new);
+      s_m = m_new;
+    }
+    barrier();
+
+    float m_cur = s_m;
+    float w = (tid < valid_j) ? exp(sc - m_cur) : 0.0;
+    s_w[tid] = w;
+    float sg_sum = subgroupAdd(w);
+    if (lane == 0u) s_sg[sg_id] = sg_sum;
+    barrier();
+
+    if (tid == 0u) {
+      float tile_l = 0.0;
+      for (uint s = 0u; s < n_sg; ++s) tile_l += s_sg[s];
+      s_l = fma(s_l, s_alpha, tile_l);
+    }
+    barrier();
+
+    float al = s_alpha;
+    // Each subgroup accumulates one channel at a time with coalesced V reads across j and zero WG barriers.
+    for (uint c = sg_id; c < C; c += n_sg) {
+      uint v_base = c * HW + j0;
+      float psum = 0.0;
+      for (uint jl = lane; jl < valid_j; jl += sg_sz) {
+        psum = fma(s_w[jl], v_vals[v_base + jl], psum);
+      }
+      float csum = subgroupAdd(psum);
+      if (lane == 0u) {
+        s_acc[c] = fma(s_acc[c], al, csum);
+      }
+    }
+    barrier();
+  }
+
+  float inv_l = (s_l > 0.0) ? (1.0 / s_l) : 0.0;
+  for (uint c = tid; c < C; c += 256u) {
+    out_vals[c * HW + qi] = s_acc[c] * inv_l;
+  }
+}

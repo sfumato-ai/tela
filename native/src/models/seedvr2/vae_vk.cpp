@@ -54,46 +54,50 @@ Res3W load_res3(vk::Context& ctx, const Safetensors& st, const std::string& pfx)
   return r;
 }
 
-vk::Buffer run_conv3(vk::Context& ctx, vk_ops::Kernels& ops, const vk::Buffer& in, const Conv3W& cw, int t, int h,
-                     int w) {
-  vk::Buffer out(ctx, std::size_t(cw.out_c) * t * h * w * sizeof(float), vk::MemoryUsage::device_local);
-  vk::Batch b(ctx);
+void rec_conv3(vk::Batch& b, vk_ops::Kernels& ops, const vk::BufferBinding& in, const Conv3W& cw,
+               const vk::BufferBinding& out, int t, int h, int w) {
   const auto bb = vk_ops::whole(cw.b);
-  ops.record_conv3d(b, vk_ops::whole(in), vk_ops::whole(cw.w), cw.b.valid() ? &bb : nullptr, vk_ops::whole(out),
+  ops.record_conv3d(b, vk_ops::slice(in, 0u, std::size_t(cw.in_c) * t * h * w * sizeof(float)), vk_ops::whole(cw.w),
+                    cw.b.valid() ? &bb : nullptr,
+                    vk_ops::slice(out, 0u, std::size_t(cw.out_c) * t * h * w * sizeof(float)),
                     {cw.in_c, t, h, w, cw.out_c, cw.kt, cw.kh, cw.kw, cw.kh / 2, true, false});
-  b.submit();
-  return out;
 }
 
-vk::Buffer run_norm_cthw(vk::Context& ctx, vk_ops::Kernels& ops, const vk::Buffer& in, const NormW& nw, int t, int h,
-                         int w, float eps, bool silu) {
-  vk::Buffer out(ctx, in.size_bytes(), vk::MemoryUsage::device_local);
-  vk::Batch b(ctx);
+void rec_norm_cthw(vk::Batch& b, vk_ops::Kernels& ops, const vk::BufferBinding& in, const NormW& nw,
+                   const vk::BufferBinding& out, int t, int h, int w, float eps, bool silu) {
+  const std::size_t bytes = std::size_t(nw.channels) * t * h * w * sizeof(float);
   const auto wb = vk_ops::whole(nw.w), bb = vk_ops::whole(nw.b);
-  ops.record_groupnorm(b, vk_ops::whole(in), &wb, &bb, vk_ops::whole(out),
+  ops.record_groupnorm(b, vk_ops::slice(in, 0u, bytes), &wb, &bb, vk_ops::slice(out, 0u, bytes),
                        {1, nw.channels, t * h, w, vk_nn::pick_groups(nw.channels), eps, silu});
-  b.submit();
-  return out;
 }
 
-vk::Buffer run_res3(vk::Context& ctx, vk_ops::Kernels& ops, const vk::Buffer& x, const Res3W& r, int t, int h, int w,
-                    float eps) {
-  vk::Buffer u = run_norm_cthw(ctx, ops, x, r.norm1, t, h, w, eps, true);
-  u = run_conv3(ctx, ops, u, r.conv1, t, h, w);
-  u = run_norm_cthw(ctx, ops, u, r.norm2, t, h, w, eps, true);
-  u = run_conv3(ctx, ops, u, r.conv2, t, h, w);
-  vk::Buffer skip_b;
-  const vk::Buffer* skip = &x;
+void rec_res3(vk::Batch& b, vk_ops::Kernels& ops, vk::BufferBinding& cur, vk::BufferBinding& tmp0,
+              vk::BufferBinding& tmp1, const Res3W& r, int t, int h, int w, float eps) {
+  rec_norm_cthw(b, ops, cur, r.norm1, tmp0, t, h, w, eps, true);
+  b.barrier();
+  rec_conv3(b, ops, tmp0, r.conv1, tmp1, t, h, w);
+  b.barrier();
+  rec_norm_cthw(b, ops, tmp1, r.norm2, tmp0, t, h, w, eps, true);
+  b.barrier();
+  rec_conv3(b, ops, tmp0, r.conv2, tmp1, t, h, w);
+  b.barrier();
+
+  const std::size_t out_elems = std::size_t(r.conv2.out_c) * t * h * w;
+  const std::size_t out_bytes = out_elems * sizeof(float);
   if (r.has_shortcut) {
-    skip_b = run_conv3(ctx, ops, x, r.shortcut, t, h, w);
-    skip = &skip_b;
+    rec_conv3(b, ops, cur, r.shortcut, tmp0, t, h, w);
+    b.barrier();
+    const auto sb = vk_ops::slice(tmp0, 0u, out_bytes);
+    const auto ub = vk_ops::slice(tmp1, 0u, out_bytes);
+    ops.record_sampler_step(b, vk_ops::slice(cur, 0u, out_bytes), &sb, &ub, out_elems, 0.0f, 1.0f, 1.0f);
+    b.barrier();
+  } else {
+    const auto sb = vk_ops::slice(cur, 0u, out_bytes);
+    const auto ub = vk_ops::slice(tmp1, 0u, out_bytes);
+    ops.record_sampler_step(b, vk_ops::slice(tmp0, 0u, out_bytes), &sb, &ub, out_elems, 0.0f, 1.0f, 1.0f);
+    b.barrier();
+    std::swap(cur, tmp0);
   }
-  vk::Buffer out(ctx, u.size_bytes(), vk::MemoryUsage::device_local);
-  vk::Batch b(ctx);
-  const auto sb = vk_ops::whole(*skip), ub = vk_ops::whole(u);
-  ops.record_sampler_step(b, vk_ops::whole(out), &sb, &ub, u.size_bytes() / sizeof(float), 0.0f, 1.0f, 1.0f);
-  b.submit();
-  return out;
 }
 
 }
@@ -120,6 +124,7 @@ Decoder Decoder::load(vk::Context& ctx, const std::filesystem::path& path) {
 Decoder Decoder::load(vk::Context& ctx, const Safetensors& st) {
   Decoder d;
   d.cfg_ = Config::probe(st);
+  auto up = ctx.batch_uploads();
   d.conv_in_ = load_conv3(ctx, st, "decoder.conv_in");
   for (int r = 0; st.has("decoder.mid_block.resnets." + std::to_string(r) + ".conv1.weight"); ++r) {
     d.mid_res_.push_back(load_res3(ctx, st, "decoder.mid_block.resnets." + std::to_string(r)));
@@ -157,58 +162,116 @@ std::vector<std::uint8_t> Decoder::decode_rgb24(vk::Context& ctx, vk_ops::Kernel
   }
   std::vector<float> scaled(lat_cthw.size());
   for (std::size_t i = 0; i < lat_cthw.size(); ++i) scaled[i] = lat_cthw[i] * cfg_.inv_scale;
-  int cur_t = lat_t, cur_h = lat_h, cur_w = lat_w;
-  vk::Buffer cur = vk_nn::upload_f32_vec(ctx, scaled);
-  cur = run_conv3(ctx, ops, cur, conv_in_, cur_t, cur_h, cur_w);
-  for (const auto& r : mid_res_) cur = run_res3(ctx, ops, cur, r, cur_t, cur_h, cur_w, cfg_.eps);
+
+  std::size_t max_slot_bytes = std::size_t(cfg_.z_channels) * lat_t * lat_h * lat_w * sizeof(float);
+  auto bump = [&](int c, int tt, int hh, int ww) {
+    max_slot_bytes = std::max(max_slot_bytes, std::size_t(c) * tt * hh * ww * sizeof(float));
+  };
+  int sim_t = lat_t, sim_h = lat_h, sim_w = lat_w;
+  bump(conv_in_.out_c, sim_t, sim_h, sim_w);
+  for (const auto& r : mid_res_) {
+    bump(r.norm1.channels, sim_t, sim_h, sim_w);
+    bump(r.conv1.out_c, sim_t, sim_h, sim_w);
+    bump(r.conv2.out_c, sim_t, sim_h, sim_w);
+  }
   for (const auto& stg : up_stages_) {
-    for (const auto& r : stg.resnets) cur = run_res3(ctx, ops, cur, r, cur_t, cur_h, cur_w, cfg_.eps);
+    for (const auto& r : stg.resnets) {
+      bump(r.norm1.channels, sim_t, sim_h, sim_w);
+      bump(r.conv1.out_c, sim_t, sim_h, sim_w);
+      bump(r.conv2.out_c, sim_t, sim_h, sim_w);
+    }
     if (stg.has_upsample) {
       const int c_in = stg.upsample_conv.in_c;
       const int c_out = stg.upsample_conv.out_c;
       if (c_out == c_in * 4 || c_out == c_in * 8) {
-        vk::Buffer exp_b = run_conv3(ctx, ops, cur, stg.upsample_conv, cur_t, cur_h, cur_w);
+        bump(c_out, sim_t, sim_h, sim_w);
         const int rt = stg.temporal_up;
-        const bool drop_head = (rt == 2 && cur_t > 1);
-        const int out_t = rt == 2 ? (drop_head ? cur_t * 2 - 1 : cur_t * 2) : cur_t;
-        const int out_h = cur_h * 2;
-        const int out_w = cur_w * 2;
-        vk::Buffer shuf(ctx, std::size_t(c_in) * out_t * out_h * out_w * sizeof(float), vk::MemoryUsage::device_local);
-        vk::Batch b(ctx);
-        ops.record_pixel_shuffle(b, vk_ops::whole(exp_b), vk_ops::whole(shuf),
-                                 {c_out, cur_t, cur_h, cur_w, rt, 2, 2, drop_head ? 1 : 0});
-        b.submit();
-        cur = std::move(shuf);
-        cur_t = out_t;
-        cur_h = out_h;
-        cur_w = out_w;
+        const bool drop_head = (rt == 2 && sim_t > 1);
+        sim_t = rt == 2 ? (drop_head ? sim_t * 2 - 1 : sim_t * 2) : sim_t;
+        sim_h *= 2;
+        sim_w *= 2;
+        bump(c_in, sim_t, sim_h, sim_w);
       } else {
-        vk::Buffer up_b(ctx, std::size_t(c_in) * cur_t * (cur_h * 2) * (cur_w * 2) * sizeof(float),
-                        vk::MemoryUsage::device_local);
-        vk::Batch b(ctx);
-        ops.record_upsample2x(b, vk_ops::whole(cur), vk_ops::whole(up_b), cur_t, c_in, cur_h, cur_w);
-        b.submit();
-        cur_h *= 2;
-        cur_w *= 2;
-        cur = run_conv3(ctx, ops, up_b, stg.upsample_conv, cur_t, cur_h, cur_w);
+        sim_h *= 2;
+        sim_w *= 2;
+        bump(c_in, sim_t, sim_h, sim_w);
+        bump(c_out, sim_t, sim_h, sim_w);
       }
     }
   }
-  cur = run_norm_cthw(ctx, ops, cur, norm_out_, cur_t, cur_h, cur_w, cfg_.eps, true);
-  cur = run_conv3(ctx, ops, cur, conv_out_, cur_t, cur_h, cur_w);
+  bump(norm_out_.channels, sim_t, sim_h, sim_w);
+  bump(conv_out_.out_c, sim_t, sim_h, sim_w);
 
-  std::vector<float> rgb_cthw(std::size_t(3) * cur_t * cur_h * cur_w);
-  cur.download(ctx, rgb_cthw.data(), rgb_cthw.size() * sizeof(float));
-  const std::size_t hw = std::size_t(cur_h) * cur_w;
-  std::vector<std::uint8_t> rgb(std::size_t(cur_t) * hw * 3u);
-  for (int t = 0; t < cur_t; ++t) {
-    for (std::size_t p = 0; p < hw; ++p) {
-      for (int ch = 0; ch < 3; ++ch) {
-        const float v = rgb_cthw[(std::size_t(ch) * cur_t + t) * hw + p];
-        const int u8 = static_cast<int>(std::round(std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f));
-        rgb[(std::size_t(t) * hw + p) * 3u + ch] = static_cast<std::uint8_t>(u8);
+  const std::size_t align = std::max<std::size_t>(ctx.info().min_storage_buffer_align, 256u);
+  auto align_up = [&](std::size_t n) { return (n + align - 1u) & ~(align - 1u); };
+  const std::size_t arena_bytes = align_up(max_slot_bytes) * 3u + align * 8u;
+
+  const vk::Buffer d_in = vk_nn::upload_f32_vec(ctx, scaled);
+  vk::Arena arena(ctx, arena_bytes, vk::MemoryUsage::device_local);
+  vk::BufferBinding cur = arena.alloc(max_slot_bytes);
+  vk::BufferBinding tmp0 = arena.alloc(max_slot_bytes);
+  vk::BufferBinding tmp1 = arena.alloc(max_slot_bytes);
+
+  const std::size_t total_pixels = std::size_t(sim_t) * sim_h * sim_w;
+  vk::Buffer d_rgba(ctx, total_pixels * sizeof(std::uint32_t), vk::MemoryUsage::device_local);
+
+  int cur_t = lat_t, cur_h = lat_h, cur_w = lat_w;
+  {
+    vk::Batch b(ctx);
+    rec_conv3(b, ops, vk_ops::whole(d_in), conv_in_, cur, cur_t, cur_h, cur_w);
+    b.barrier();
+    for (const auto& r : mid_res_) rec_res3(b, ops, cur, tmp0, tmp1, r, cur_t, cur_h, cur_w, cfg_.eps);
+    for (const auto& stg : up_stages_) {
+      for (const auto& r : stg.resnets) rec_res3(b, ops, cur, tmp0, tmp1, r, cur_t, cur_h, cur_w, cfg_.eps);
+      if (stg.has_upsample) {
+        const int c_in = stg.upsample_conv.in_c;
+        const int c_out = stg.upsample_conv.out_c;
+        if (c_out == c_in * 4 || c_out == c_in * 8) {
+          rec_conv3(b, ops, cur, stg.upsample_conv, tmp0, cur_t, cur_h, cur_w);
+          b.barrier();
+          const int rt = stg.temporal_up;
+          const bool drop_head = (rt == 2 && cur_t > 1);
+          const int out_t = rt == 2 ? (drop_head ? cur_t * 2 - 1 : cur_t * 2) : cur_t;
+          const int out_h = cur_h * 2;
+          const int out_w = cur_w * 2;
+          ops.record_pixel_shuffle(b, vk_ops::slice(tmp0, 0u, std::size_t(c_out) * cur_t * cur_h * cur_w * sizeof(float)),
+                                   vk_ops::slice(tmp1, 0u, std::size_t(c_in) * out_t * out_h * out_w * sizeof(float)),
+                                   {c_out, cur_t, cur_h, cur_w, rt, 2, 2, drop_head ? 1 : 0});
+          b.barrier();
+          std::swap(cur, tmp1);
+          cur_t = out_t;
+          cur_h = out_h;
+          cur_w = out_w;
+        } else {
+          const std::size_t in_bytes = std::size_t(c_in) * cur_t * cur_h * cur_w * sizeof(float);
+          const std::size_t up_bytes = in_bytes * 4u;
+          ops.record_upsample2x(b, vk_ops::slice(cur, 0u, in_bytes), vk_ops::slice(tmp0, 0u, up_bytes), cur_t, c_in,
+                                cur_h, cur_w);
+          b.barrier();
+          cur_h *= 2;
+          cur_w *= 2;
+          rec_conv3(b, ops, tmp0, stg.upsample_conv, tmp1, cur_t, cur_h, cur_w);
+          b.barrier();
+          std::swap(cur, tmp1);
+        }
       }
     }
+    rec_norm_cthw(b, ops, cur, norm_out_, tmp0, cur_t, cur_h, cur_w, cfg_.eps, true);
+    b.barrier();
+    rec_conv3(b, ops, tmp0, conv_out_, tmp1, cur_t, cur_h, cur_w);
+    b.barrier();
+    ops.record_latent_to_rgba(b, vk_ops::slice(tmp1, 0u, std::size_t(3) * cur_t * cur_h * cur_w * sizeof(float)),
+                              vk_ops::whole(d_rgba), cur_t, cur_h, cur_w, 1);
+    b.submit();
+  }
+
+  std::vector<std::uint32_t> rgba(total_pixels);
+  d_rgba.download(ctx, rgba.data(), rgba.size() * sizeof(std::uint32_t));
+  std::vector<std::uint8_t> rgb(total_pixels * 3u);
+  for (std::size_t i = 0; i < total_pixels; ++i) {
+    rgb[i * 3u + 0u] = static_cast<std::uint8_t>(rgba[i] & 0xFFu);
+    rgb[i * 3u + 1u] = static_cast<std::uint8_t>((rgba[i] >> 8u) & 0xFFu);
+    rgb[i * 3u + 2u] = static_cast<std::uint8_t>((rgba[i] >> 16u) & 0xFFu);
   }
   return rgb;
 }

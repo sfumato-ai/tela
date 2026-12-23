@@ -111,9 +111,6 @@ class VideoDecoder {
                                          int lat_t, int lat_h, int lat_w) const;
 
  private:
-  std::vector<float> decode_tile_chunk(vk::Context& ctx, vk_ops::Kernels& ops, const std::vector<float>& tile_z_cthw,
-                                       int ct, int th_lat, int tw_lat) const;
-
   VideoConfig cfg_{};
   std::vector<float> mean_;
   std::vector<float> std_;

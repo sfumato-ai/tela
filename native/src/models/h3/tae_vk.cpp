@@ -75,11 +75,6 @@ ConvW load_conv(vk::Context& ctx, const Safetensors& st, const std::string& w_na
   return cw;
 }
 
-std::uint8_t clamp_pixel_u8(float v) noexcept {
-  const float c = std::clamp(v, 0.0f, 1.0f);
-  return static_cast<std::uint8_t>(c * 255.0f + 0.5f);
-}
-
 }
 
 bool Decoder::is_taeh3_file(const std::filesystem::path& path) {
@@ -98,6 +93,7 @@ bool Decoder::is_taeh3_file(const std::filesystem::path& path) {
 Decoder Decoder::load(vk::Context& ctx, const std::filesystem::path& checkpoint) {
   const Safetensors st(checkpoint);
   Decoder d;
+  auto up = ctx.batch_uploads();
   d.stem_ = load_conv(ctx, st, "decoder.1.weight", "decoder.1.bias", k_stage_c[0], k_latent_c, 3, 3);
   constexpr std::array<int, k_stages> k_block_base = {3, 9, 15};
   constexpr std::array<int, k_stages> k_tgrow_idx = {7, 13, 19};
@@ -139,7 +135,9 @@ VideoResult Decoder::decode_video(vk::Context& ctx, vk_ops::Kernels& ops, const 
   const int out_w = w_lat * 16;
   const int out_h = h_lat * 16;
   const int total_keep = static_cast<int>(plan.kept_raw.size());
-  const std::size_t frame_rgb_bytes = std::size_t(out_h) * std::size_t(out_w) * 3u;
+  const std::size_t frame_pixels = std::size_t(out_h) * std::size_t(out_w);
+  const std::size_t frame_rgb_bytes = frame_pixels * 3u;
+  const std::size_t frame_rgba_bytes = frame_pixels * sizeof(std::uint32_t);
 
   VideoResult res;
   res.frame_count = total_keep;
@@ -162,17 +160,80 @@ VideoResult Decoder::decode_video(vk::Context& ctx, vk_ops::Kernels& ops, const 
     }
   }
 
-  auto run_c2 = [&](vk::Batch& batch, const vk::Buffer& in, const ConvW& cw, const vk::Buffer& out, int frames, int h,
-                    int w, int pad, bool relu, bool add_out) {
+  std::size_t max_b = 0u;
+  std::size_t max_slot = 0u;
+  std::size_t max_aux = 0u;
+  std::size_t max_cat = 0u;
+  int sim_bt = chunk_b;
+  for (int s = 0; s < k_stages; ++s) {
+    const int sh = h_lat << s;
+    const int sw = w_lat << s;
+    const int c = k_stage_c[s];
+    const std::size_t batch_bytes = std::size_t(sim_bt) * c * sh * sw * sizeof(float);
+    max_b = std::max(max_b, batch_bytes);
+    max_slot = std::max(max_slot, batch_bytes);
+    max_aux = std::max(max_aux, batch_bytes);
+    max_cat = std::max(max_cat, batch_bytes * 2u);
+    if (s + 1 < k_stages) {
+      const int ts = (s == 1) ? plan.s1_stride : 1;
+      const int nxt_bt = sim_bt * ts;
+      const int nh = sh * 2, nw = sw * 2;
+      const std::size_t tg_bytes = std::size_t(nxt_bt) * c * sh * sw * sizeof(float);
+      const std::size_t up_bytes = std::size_t(nxt_bt) * c * nh * nw * sizeof(float);
+      const std::size_t down_bytes = std::size_t(nxt_bt) * k_stage_out_c[s] * nh * nw * sizeof(float);
+      max_aux = std::max(max_aux, tg_bytes);
+      max_slot = std::max(max_slot, std::max(up_bytes, down_bytes));
+      sim_bt = nxt_bt;
+    }
+  }
+  const int s2 = k_stages - 1;
+  const int s2h = h_lat << s2;
+  const int s2w = w_lat << s2;
+  const int s2c = k_stage_c[s2];
+  const int oh = s2h * 2;
+  const int ow = s2w * 2;
+  const int oc = k_stage_out_c[s2];
+  const int ts2 = plan.s2_stride;
+  const std::size_t tg2_bytes = std::size_t(sim_bt) * ts2 * s2c * s2h * s2w * sizeof(float);
+  max_cat = std::max(max_cat, tg2_bytes);
+  const int max_chunk_keep = std::max(1, chunk_b * plan.t_upscale);
+  const int sub_cap = std::min(max_chunk_keep, 4);
+  const std::size_t tg_frame_bytes = std::size_t(s2c) * s2h * s2w * sizeof(float);
+  const std::size_t gathered_bytes = std::size_t(sub_cap) * tg_frame_bytes;
+  const std::size_t up2_bytes = std::size_t(sub_cap) * s2c * oh * ow * sizeof(float);
+  const std::size_t dout_bytes = std::size_t(sub_cap) * oc * oh * ow * sizeof(float);
+  const std::size_t hout_bytes = std::size_t(sub_cap) * k_head_raw_c * oh * ow * sizeof(float);
+  max_slot = std::max({max_slot, gathered_bytes, up2_bytes, dout_bytes, hout_bytes});
+  max_aux = std::max({max_aux, gathered_bytes, dout_bytes});
+
+  const std::size_t align = std::max<std::size_t>(ctx.info().min_storage_buffer_align, 256u);
+  auto align_up = [&](std::size_t n) { return (n + align - 1u) & ~(align - 1u); };
+  const std::size_t arena_bytes =
+      align_up(max_slot) * 2u + align_up(max_aux) + align_up(max_cat) + align * 8u;
+
+  const std::size_t hw_lat = std::size_t(h_lat) * std::size_t(w_lat);
+  vk::Buffer d_in(ctx, std::size_t(chunk_b) * k_latent_c * hw_lat * sizeof(float), vk::MemoryUsage::device_local);
+  vk::Buffer d_rgba(ctx, std::size_t(max_chunk_keep) * frame_rgba_bytes, vk::MemoryUsage::device_local);
+  vk::Arena arena(ctx, arena_bytes, vk::MemoryUsage::device_local);
+  vk::BufferBinding slot_cur = arena.alloc(max_slot);
+  vk::BufferBinding slot_tmp = arena.alloc(max_slot);
+  const vk::BufferBinding slot_aux = arena.alloc(max_aux);
+  const vk::BufferBinding slot_cat = arena.alloc(max_cat);
+
+  auto run_c2 = [&](vk::Batch& batch, const vk::BufferBinding& in, const ConvW& cw, const vk::BufferBinding& out,
+                    int frames, int h, int w, int pad, bool relu, bool add_out) {
     const auto bb = vk_ops::whole(cw.b);
-    ops.record_conv2d(batch, vk_ops::whole(in), vk_ops::whole(cw.w), cw.b.valid() ? &bb : nullptr, vk_ops::whole(out),
+    ops.record_conv2d(batch, vk_ops::slice(in, 0u, std::size_t(frames) * cw.c * h * w * sizeof(float)),
+                      vk_ops::whole(cw.w), cw.b.valid() ? &bb : nullptr,
+                      vk_ops::slice(out, 0u, std::size_t(frames) * cw.k * h * w * sizeof(float)),
                       {frames, cw.c, h, w, cw.k, cw.r, cw.s, 1, pad, false, relu, add_out});
   };
 
-  const std::size_t hw_lat = std::size_t(h_lat) * std::size_t(w_lat);
   const std::size_t c_stride = std::size_t(video_t) * hw_lat;
   std::size_t keep_cursor = 0;
   int out_frame_off = 0;
+  std::vector<float> z_nchw;
+  std::vector<std::uint32_t> rgba_host;
 
   for (int t0 = 0; t0 < video_t; t0 += chunk_b) {
     const int bt = std::min(chunk_b, video_t - t0);
@@ -184,7 +245,7 @@ VideoResult Decoder::decode_video(vk::Context& ctx, vk_ops::Kernels& ops, const 
       ++keep_cursor;
     }
 
-    std::vector<float> z_nchw(std::size_t(bt) * k_latent_c * hw_lat);
+    z_nchw.resize(std::size_t(bt) * k_latent_c * hw_lat);
     for (int f = 0; f < bt; ++f) {
       for (int c = 0; c < k_latent_c; ++c) {
         const float* src = denoised_cfhw + std::size_t(c) * c_stride + std::size_t(t0 + f) * hw_lat;
@@ -192,167 +253,125 @@ VideoResult Decoder::decode_video(vk::Context& ctx, vk_ops::Kernels& ops, const 
         for (std::size_t i = 0; i < hw_lat; ++i) dst[i] = std::tanh(src[i] / 3.0f) * 3.0f;
       }
     }
-
-    vk::Buffer d_in(ctx, z_nchw.size() * sizeof(float), vk::MemoryUsage::device_local);
     d_in.upload(ctx, z_nchw.data(), z_nchw.size() * sizeof(float));
-    vk::Buffer cur(ctx, std::size_t(bt) * k_stage_c[0] * hw_lat * sizeof(float), vk::MemoryUsage::device_local);
+
+    const int n_keep = static_cast<int>(local_keep.size());
     {
       vk::Batch b(ctx);
-      run_c2(b, d_in, stem_, cur, bt, h_lat, w_lat, 1, true, false);
+      run_c2(b, vk_ops::whole(d_in), stem_, slot_cur, bt, h_lat, w_lat, 1, true, false);
+
+      int cur_bt = bt;
+      for (int s = 0; s < k_stages; ++s) {
+        const int sh = h_lat << s;
+        const int sw = w_lat << s;
+        const int c = k_stage_c[s];
+        const std::size_t frame_bytes = std::size_t(c) * sh * sw * sizeof(float);
+        const std::size_t batch_bytes = std::size_t(cur_bt) * frame_bytes;
+
+        for (int bi = 0; bi < k_blocks_per_stage; ++bi) {
+          const auto& mb = stages_[s].blocks[bi];
+          b.compute_to_transfer_barrier();
+          for (int f = 0; f < cur_bt; ++f) {
+            const std::size_t src_off = std::size_t(f) * frame_bytes;
+            const std::size_t dst_cur_off = std::size_t(f) * 2u * frame_bytes;
+            const std::size_t dst_mem_off = dst_cur_off + frame_bytes;
+            b.copy_buffer_raw(vk_ops::slice(slot_cur, src_off, frame_bytes),
+                              vk_ops::slice(slot_cat, dst_cur_off, frame_bytes), frame_bytes);
+            if (f > 0) {
+              b.copy_buffer_raw(vk_ops::slice(slot_cur, std::size_t(f - 1) * frame_bytes, frame_bytes),
+                                vk_ops::slice(slot_cat, dst_mem_off, frame_bytes), frame_bytes);
+            } else if (has_carry[s][bi]) {
+              b.copy_buffer_raw({&carry[s][bi], 0, frame_bytes}, vk_ops::slice(slot_cat, dst_mem_off, frame_bytes),
+                                frame_bytes);
+            } else {
+              b.fill_zero(vk_ops::slice(slot_cat, dst_mem_off, frame_bytes), frame_bytes);
+            }
+          }
+          b.transfer_to_compute_barrier();
+          run_c2(b, slot_cat, mb.conv0, slot_tmp, cur_bt, sh, sw, 1, true, false);
+          b.barrier();
+          run_c2(b, slot_tmp, mb.conv2, slot_aux, cur_bt, sh, sw, 1, true, false);
+          b.compute_to_transfer_barrier();
+          b.copy_buffer_raw(vk_ops::slice(slot_cur, 0u, batch_bytes), vk_ops::slice(slot_tmp, 0u, batch_bytes),
+                            batch_bytes);
+          if (need_carry && t0 + bt < video_t) {
+            b.copy_buffer_raw(vk_ops::slice(slot_cur, std::size_t(cur_bt - 1) * frame_bytes, frame_bytes),
+                              {&carry[s][bi], 0, frame_bytes}, frame_bytes);
+            has_carry[s][bi] = true;
+          }
+          b.transfer_to_compute_barrier();
+          run_c2(b, slot_aux, mb.conv4, slot_tmp, cur_bt, sh, sw, 1, true, true);
+          std::swap(slot_cur, slot_tmp);
+        }
+
+        if (s + 1 < k_stages) {
+          const int ts = (s == 1) ? plan.s1_stride : 1;
+          const ConvW& tgw = (ts == 2 && stages_[s].has_tgrow_2x) ? stages_[s].tgrow_2x : stages_[s].tgrow_1x;
+          const int nxt_bt = cur_bt * ts;
+          const int nh = sh * 2, nw = sw * 2;
+          b.barrier();
+          run_c2(b, slot_cur, tgw, slot_aux, cur_bt, sh, sw, 0, false, false);
+          b.barrier();
+          ops.record_upsample2x(b, vk_ops::slice(slot_aux, 0u, std::size_t(nxt_bt) * c * sh * sw * sizeof(float)),
+                                vk_ops::slice(slot_tmp, 0u, std::size_t(nxt_bt) * c * nh * nw * sizeof(float)), nxt_bt,
+                                c, sh, sw);
+          b.barrier();
+          run_c2(b, slot_tmp, stages_[s].down, slot_cur, nxt_bt, nh, nw, 1, false, false);
+          cur_bt = nxt_bt;
+        }
+      }
+
+      if (n_keep > 0) {
+        const ConvW& tgw2 = (ts2 == 2 && stages_[s2].has_tgrow_2x) ? stages_[s2].tgrow_2x : stages_[s2].tgrow_1x;
+        b.barrier();
+        run_c2(b, slot_cur, tgw2, slot_cat, cur_bt, s2h, s2w, 0, false, false);
+
+        for (int f0 = 0; f0 < n_keep; f0 += sub_cap) {
+          const int sub_n = std::min(sub_cap, n_keep - f0);
+          b.compute_to_transfer_barrier();
+          for (int i = 0; i < sub_n; ++i) {
+            const int raw_idx = local_keep[std::size_t(f0 + i)];
+            b.copy_buffer_raw(vk_ops::slice(slot_cat, std::size_t(raw_idx) * tg_frame_bytes, tg_frame_bytes),
+                              vk_ops::slice(slot_cur, std::size_t(i) * tg_frame_bytes, tg_frame_bytes),
+                              tg_frame_bytes);
+          }
+          b.transfer_to_compute_barrier();
+          ops.record_upsample2x(b, vk_ops::slice(slot_cur, 0u, std::size_t(sub_n) * tg_frame_bytes),
+                                vk_ops::slice(slot_tmp, 0u, std::size_t(sub_n) * s2c * oh * ow * sizeof(float)), sub_n,
+                                s2c, s2h, s2w);
+          b.barrier();
+          const auto bb_d = vk_ops::whole(stages_[s2].down.b);
+          ops.record_conv2d(b, vk_ops::slice(slot_tmp, 0u, std::size_t(sub_n) * s2c * oh * ow * sizeof(float)),
+                            vk_ops::whole(stages_[s2].down.w), stages_[s2].down.b.valid() ? &bb_d : nullptr,
+                            vk_ops::slice(slot_aux, 0u, std::size_t(sub_n) * oc * oh * ow * sizeof(float)),
+                            {sub_n, s2c, oh, ow, oc, 3, 3, 1, 1, false, true, false});
+          b.barrier();
+          const auto bb_h = vk_ops::whole(head_.b);
+          ops.record_conv2d(b, vk_ops::slice(slot_aux, 0u, std::size_t(sub_n) * oc * oh * ow * sizeof(float)),
+                            vk_ops::whole(head_.w), head_.b.valid() ? &bb_h : nullptr,
+                            vk_ops::slice(slot_tmp, 0u, std::size_t(sub_n) * k_head_raw_c * oh * ow * sizeof(float)),
+                            {sub_n, oc, oh, ow, k_head_raw_c, 3, 3, 1, 1, false, false, false});
+          b.barrier();
+          ops.record_latent_to_rgba(
+              b, vk_ops::slice(slot_tmp, 0u, std::size_t(sub_n) * k_head_raw_c * oh * ow * sizeof(float)),
+              {&d_rgba, std::size_t(f0) * frame_rgba_bytes, std::size_t(sub_n) * frame_rgba_bytes}, sub_n, out_h, out_w,
+              2);
+        }
+      }
       b.submit();
     }
 
-    int cur_bt = bt;
-    for (int s = 0; s < k_stages; ++s) {
-      const int sh = h_lat << s;
-      const int sw = w_lat << s;
-      const int c = k_stage_c[s];
-      const std::size_t frame_bytes = std::size_t(c) * sh * sw * sizeof(float);
-      const std::size_t batch_bytes = std::size_t(cur_bt) * frame_bytes;
-
-      vk::Buffer cat(ctx, batch_bytes * 2u, vk::MemoryUsage::device_local);
-      vk::Buffer tmp(ctx, batch_bytes, vk::MemoryUsage::device_local);
-      vk::Buffer next_cur(ctx, batch_bytes, vk::MemoryUsage::device_local);
-      vk::Buffer zero_frame(ctx, frame_bytes, vk::MemoryUsage::device_local);
-      zero_frame.fill_zero(ctx);
-
-      for (int bi = 0; bi < k_blocks_per_stage; ++bi) {
-        const auto& mb = stages_[s].blocks[bi];
-        vk::Batch b(ctx);
-        for (int f = 0; f < cur_bt; ++f) {
-          const std::size_t src_off = std::size_t(f) * frame_bytes;
-          const std::size_t dst_cur_off = std::size_t(f) * 2u * frame_bytes;
-          const std::size_t dst_mem_off = dst_cur_off + frame_bytes;
-          b.copy_buffer({&cur, src_off, frame_bytes}, {&cat, dst_cur_off, frame_bytes}, frame_bytes);
-          if (f > 0) {
-            b.copy_buffer({&cur, std::size_t(f - 1) * frame_bytes, frame_bytes}, {&cat, dst_mem_off, frame_bytes},
-                          frame_bytes);
-          } else if (has_carry[s][bi]) {
-            b.copy_buffer({&carry[s][bi], 0, frame_bytes}, {&cat, dst_mem_off, frame_bytes}, frame_bytes);
-          } else {
-            b.copy_buffer({&zero_frame, 0, frame_bytes}, {&cat, dst_mem_off, frame_bytes}, frame_bytes);
-          }
-        }
-        b.barrier();
-        run_c2(b, cat, mb.conv0, tmp, cur_bt, sh, sw, 1, true, false);
-        b.barrier();
-        run_c2(b, tmp, mb.conv2, next_cur, cur_bt, sh, sw, 1, true, false);
-        b.barrier();
-        b.copy_buffer(vk_ops::whole(cur), vk_ops::whole(tmp), batch_bytes);
-        b.barrier();
-        run_c2(b, next_cur, mb.conv4, tmp, cur_bt, sh, sw, 1, true, true);
-        if (need_carry && t0 + bt < video_t) {
-          b.barrier();
-          b.copy_buffer({&cur, std::size_t(cur_bt - 1) * frame_bytes, frame_bytes}, {&carry[s][bi], 0, frame_bytes},
-                        frame_bytes);
-          has_carry[s][bi] = true;
-        }
-        b.submit();
-        std::swap(cur, tmp);
-      }
-
-      if (s + 1 < k_stages) {
-        const int ts = (s == 1) ? plan.s1_stride : 1;
-        const ConvW& tgw = (ts == 2 && stages_[s].has_tgrow_2x) ? stages_[s].tgrow_2x : stages_[s].tgrow_1x;
-        const int nxt_bt = cur_bt * ts;
-        const int nh = sh * 2, nw = sw * 2;
-        vk::Buffer tg(ctx, std::size_t(nxt_bt) * c * sh * sw * sizeof(float), vk::MemoryUsage::device_local);
-        vk::Buffer up(ctx, std::size_t(nxt_bt) * c * nh * nw * sizeof(float), vk::MemoryUsage::device_local);
-        vk::Buffer down_out(ctx, std::size_t(nxt_bt) * k_stage_out_c[s] * nh * nw * sizeof(float),
-                            vk::MemoryUsage::device_local);
-        vk::Batch b(ctx);
-        run_c2(b, cur, tgw, tg, cur_bt, sh, sw, 0, false, false);
-        b.barrier();
-        ops.record_upsample2x(b, vk_ops::whole(tg), vk_ops::whole(up), nxt_bt, c, sh, sw);
-        b.barrier();
-        run_c2(b, up, stages_[s].down, down_out, nxt_bt, nh, nw, 1, false, false);
-        b.submit();
-        cur = std::move(down_out);
-        cur_bt = nxt_bt;
-      }
-    }
-
-    const int n_keep = static_cast<int>(local_keep.size());
     if (n_keep > 0) {
-      const int s2 = k_stages - 1;
-      const int s2h = h_lat << s2;
-      const int s2w = w_lat << s2;
-      const int s2c = k_stage_c[s2];
-      const int oh = s2h * 2;
-      const int ow = s2w * 2;
-      const int oc = k_stage_out_c[s2];
-      const int ts2 = plan.s2_stride;
-      const ConvW& tgw2 = (ts2 == 2 && stages_[s2].has_tgrow_2x) ? stages_[s2].tgrow_2x : stages_[s2].tgrow_1x;
-
-      vk::Buffer tg(ctx, std::size_t(cur_bt) * ts2 * s2c * s2h * s2w * sizeof(float), vk::MemoryUsage::device_local);
-      {
-        vk::Batch b(ctx);
-        run_c2(b, cur, tgw2, tg, cur_bt, s2h, s2w, 0, false, false);
-        b.submit();
-      }
-
-      const std::size_t tg_frame_bytes = std::size_t(s2c) * s2h * s2w * sizeof(float);
-      const int sub_cap = std::min(n_keep, 4);
-      vk::Buffer gathered(ctx, std::size_t(sub_cap) * tg_frame_bytes, vk::MemoryUsage::device_local);
-      vk::Buffer up(ctx, std::size_t(sub_cap) * s2c * oh * ow * sizeof(float), vk::MemoryUsage::device_local);
-      vk::Buffer d_out(ctx, std::size_t(sub_cap) * oc * oh * ow * sizeof(float), vk::MemoryUsage::device_local);
-      vk::Buffer h_out(ctx, std::size_t(sub_cap) * k_head_raw_c * oh * ow * sizeof(float),
-                       vk::MemoryUsage::device_local);
-      std::vector<float> head_host;
-
-      for (int f0 = 0; f0 < n_keep; f0 += sub_cap) {
-        const int sub_n = std::min(sub_cap, n_keep - f0);
-        vk::Batch b(ctx);
-        for (int i = 0; i < sub_n; ++i) {
-          const int raw_idx = local_keep[std::size_t(f0 + i)];
-          b.copy_buffer({&tg, std::size_t(raw_idx) * tg_frame_bytes, tg_frame_bytes},
-                        {&gathered, std::size_t(i) * tg_frame_bytes, tg_frame_bytes}, tg_frame_bytes);
-        }
-        b.barrier();
-        ops.record_upsample2x(b, {&gathered, 0, std::size_t(sub_n) * tg_frame_bytes},
-                              {&up, 0, std::size_t(sub_n) * s2c * oh * ow * sizeof(float)}, sub_n, s2c, s2h, s2w);
-        b.barrier();
-        const auto bb_d = vk_ops::whole(stages_[s2].down.b);
-        ops.record_conv2d(b, {&up, 0, std::size_t(sub_n) * s2c * oh * ow * sizeof(float)},
-                          vk_ops::whole(stages_[s2].down.w), stages_[s2].down.b.valid() ? &bb_d : nullptr,
-                          {&d_out, 0, std::size_t(sub_n) * oc * oh * ow * sizeof(float)},
-                          {sub_n, s2c, oh, ow, oc, 3, 3, 1, 1, false, true, false});
-        b.barrier();
-        const auto bb_h = vk_ops::whole(head_.b);
-        ops.record_conv2d(b, {&d_out, 0, std::size_t(sub_n) * oc * oh * ow * sizeof(float)}, vk_ops::whole(head_.w),
-                          head_.b.valid() ? &bb_h : nullptr,
-                          {&h_out, 0, std::size_t(sub_n) * k_head_raw_c * oh * ow * sizeof(float)},
-                          {sub_n, oc, oh, ow, k_head_raw_c, 3, 3, 1, 1, false, false, false});
-        b.submit();
-
-        const std::size_t head_elems = std::size_t(sub_n) * k_head_raw_c * oh * ow;
-        head_host.resize(head_elems);
-        h_out.download(ctx, head_host.data(), head_elems * sizeof(float));
-
-        const std::size_t hw_o = std::size_t(oh) * std::size_t(ow);
-        for (int fi = 0; fi < sub_n; ++fi) {
-          const float* fp = head_host.data() + std::size_t(fi) * k_head_raw_c * hw_o;
-          std::uint8_t* dst_frame = res.rgb.data() + std::size_t(out_frame_off + f0 + fi) * frame_rgb_bytes;
-          for (int y = 0; y < oh; ++y) {
-            std::uint8_t* r0 = dst_frame + std::size_t(y * 2) * std::size_t(out_w) * 3u;
-            std::uint8_t* r1 = dst_frame + std::size_t(y * 2 + 1) * std::size_t(out_w) * 3u;
-            for (int x = 0; x < ow; ++x) {
-              const std::size_t p = std::size_t(y) * std::size_t(ow) + std::size_t(x);
-              const std::size_t xo = std::size_t(x) * 6u;
-              r0[xo + 0u] = clamp_pixel_u8(fp[0u * hw_o + p]);
-              r0[xo + 1u] = clamp_pixel_u8(fp[4u * hw_o + p]);
-              r0[xo + 2u] = clamp_pixel_u8(fp[8u * hw_o + p]);
-              r0[xo + 3u] = clamp_pixel_u8(fp[1u * hw_o + p]);
-              r0[xo + 4u] = clamp_pixel_u8(fp[5u * hw_o + p]);
-              r0[xo + 5u] = clamp_pixel_u8(fp[9u * hw_o + p]);
-              r1[xo + 0u] = clamp_pixel_u8(fp[2u * hw_o + p]);
-              r1[xo + 1u] = clamp_pixel_u8(fp[6u * hw_o + p]);
-              r1[xo + 2u] = clamp_pixel_u8(fp[10u * hw_o + p]);
-              r1[xo + 3u] = clamp_pixel_u8(fp[3u * hw_o + p]);
-              r1[xo + 4u] = clamp_pixel_u8(fp[7u * hw_o + p]);
-              r1[xo + 5u] = clamp_pixel_u8(fp[11u * hw_o + p]);
-            }
-          }
+      rgba_host.resize(std::size_t(n_keep) * frame_pixels);
+      d_rgba.download(ctx, rgba_host.data(), rgba_host.size() * sizeof(std::uint32_t));
+      for (int fi = 0; fi < n_keep; ++fi) {
+        const std::uint32_t* src = rgba_host.data() + std::size_t(fi) * frame_pixels;
+        std::uint8_t* dst = res.rgb.data() + std::size_t(out_frame_off + fi) * frame_rgb_bytes;
+        for (std::size_t p = 0; p < frame_pixels; ++p) {
+          const std::uint32_t px = src[p];
+          dst[p * 3u + 0u] = static_cast<std::uint8_t>(px & 0xFFu);
+          dst[p * 3u + 1u] = static_cast<std::uint8_t>((px >> 8u) & 0xFFu);
+          dst[p * 3u + 2u] = static_cast<std::uint8_t>((px >> 16u) & 0xFFu);
         }
       }
       out_frame_off += n_keep;

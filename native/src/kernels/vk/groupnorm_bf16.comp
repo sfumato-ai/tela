@@ -1,4 +1,6 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -28,8 +30,8 @@ float read_bf16_b(uint idx) {
   return uintBitsToFloat(h << 16u);
 }
 
-shared float s_sum[256];
-shared float s_sq[256];
+shared float s_sum[32];
+shared float s_sq[32];
 
 void main() {
   uint fg = gl_WorkGroupID.x;
@@ -38,6 +40,10 @@ void main() {
   if (f >= pc.frames) return;
 
   uint tid = gl_LocalInvocationID.x;
+  uint sg_id = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint n_sg = gl_NumSubgroups;
+
   uint c_per_g = pc.channels / pc.groups;
   uint c_start = g * c_per_g;
   uint elems = c_per_g * pc.hw;
@@ -50,33 +56,39 @@ void main() {
     sum += v;
     sq = fma(v, v, sq);
   }
-  s_sum[tid] = sum;
-  s_sq[tid] = sq;
+  float sg_sum = subgroupAdd(sum);
+  float sg_sq = subgroupAdd(sq);
+  if (lane == 0u) {
+    s_sum[sg_id] = sg_sum;
+    s_sq[sg_id] = sg_sq;
+  }
   barrier();
 
-  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-    if (tid < stride) {
-      s_sum[tid] += s_sum[tid + stride];
-      s_sq[tid] += s_sq[tid + stride];
-    }
-    barrier();
+  float tot_sum = 0.0;
+  float tot_sq = 0.0;
+  for (uint s = 0u; s < n_sg; ++s) {
+    tot_sum += s_sum[s];
+    tot_sq += s_sq[s];
   }
+
   float inv_n = 1.0 / float(elems);
-  float mean = s_sum[0] * inv_n;
-  float var = max(s_sq[0] * inv_n - mean * mean, 0.0);
+  float mean = tot_sum * inv_n;
+  float var = max(tot_sq * inv_n - mean * mean, 0.0);
   float inv_std = inversesqrt(var + pc.eps);
 
   bool affine = (pc.flags & 1u) != 0u;
   bool do_silu = (pc.flags & 2u) != 0u;
-  for (uint i = tid; i < elems; i += 256u) {
-    uint c = c_start + (i / pc.hw);
-    float y = (in_vals[base + i] - mean) * inv_std;
-    if (affine) {
-      y = fma(y, read_bf16_w(c), read_bf16_b(c));
+
+  // Loop outer over channels to eliminate per-element integer division and hoist affine weight/bias loads.
+  for (uint ci = 0u; ci < c_per_g; ++ci) {
+    uint c = c_start + ci;
+    float w_scale = affine ? (read_bf16_w(c) * inv_std) : inv_std;
+    float w_bias = affine ? (read_bf16_b(c) - mean * w_scale) : (-mean * inv_std);
+    uint c_off = base + ci * pc.hw;
+    for (uint p = tid; p < pc.hw; p += 256u) {
+      float y = fma(in_vals[c_off + p], w_scale, w_bias);
+      if (do_silu) y = y / (1.0 + exp(-y));
+      out_vals[c_off + p] = y;
     }
-    if (do_silu) {
-      y = y / (1.0 + exp(-y));
-    }
-    out_vals[base + i] = y;
   }
 }

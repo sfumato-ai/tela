@@ -122,6 +122,37 @@ void test_arena_timer_batch(tela::vk::Context& ctx) {
     const double ms = timer.elapsed_ms();
     check_cond(ms >= 0.0, "Timer elapsed_ms must be non-negative");
   }
+
+  // Test batched uploads + coalesced raw copies + fill_zero on Batch.
+  std::vector<std::uint32_t> a_host(256), b_host(256);
+  for (std::size_t i = 0; i < 256; ++i) {
+    a_host[i] = static_cast<std::uint32_t>(i * 17u + 3u);
+    b_host[i] = static_cast<std::uint32_t>(i * 31u + 9u);
+  }
+  tela::vk::Buffer ba(ctx, 256 * sizeof(std::uint32_t), tela::vk::MemoryUsage::device_local);
+  tela::vk::Buffer bb(ctx, 256 * sizeof(std::uint32_t), tela::vk::MemoryUsage::device_local);
+  tela::vk::Buffer bc(ctx, 512 * sizeof(std::uint32_t), tela::vk::MemoryUsage::device_local);
+  {
+    auto up = ctx.batch_uploads();
+    ba.upload(ctx, a_host.data(), a_host.size() * sizeof(std::uint32_t));
+    bb.upload(ctx, b_host.data(), b_host.size() * sizeof(std::uint32_t));
+    up.flush();
+  }
+  {
+    tela::vk::Batch batch(ctx);
+    batch.fill_zero({&bc, 0, bc.size_bytes()}, bc.size_bytes());
+    batch.compute_to_transfer_barrier();
+    batch.copy_buffer_raw({&ba, 0, ba.size_bytes()}, {&bc, 0, ba.size_bytes()}, ba.size_bytes());
+    batch.copy_buffer_raw({&bb, 0, bb.size_bytes()}, {&bc, ba.size_bytes(), bb.size_bytes()}, bb.size_bytes());
+    batch.transfer_to_compute_barrier();
+    batch.submit();
+  }
+  std::vector<std::uint32_t> c_got(512, 0u);
+  bc.download(ctx, c_got.data(), c_got.size() * sizeof(std::uint32_t));
+  for (std::size_t i = 0; i < 256; ++i) {
+    check_cond(c_got[i] == a_host[i], "batched upload / raw copy part A mismatch");
+    check_cond(c_got[256 + i] == b_host[i], "batched upload / raw copy part B mismatch");
+  }
 }
 
 void test_dtype_and_safetensors() {

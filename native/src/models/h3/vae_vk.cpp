@@ -52,6 +52,7 @@ ImageDecoder ImageDecoder::load(vk::Context& ctx, const std::filesystem::path& p
 }
 
 ImageDecoder ImageDecoder::load(vk::Context& ctx, const Safetensors& st) {
+  auto up = ctx.batch_uploads();
   ImageDecoder dec;
   dec.cfg_ = Config::probe(st);
   if (st.has("latents_mean")) dec.mean_ = read_as<float>(st, "latents_mean");
@@ -120,110 +121,109 @@ std::vector<std::uint8_t> ImageDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
   }
   const vk::Buffer d_tin = vk_nn::upload_bf16_vec(ctx, tok_in);
 
+  const int ps = cfg_.patch_size;
+  const int out_h = lat_h * ps, out_w = lat_w * ps;
   const std::size_t al = ctx.info().min_storage_buffer_align;
   const std::size_t h_b = round_up(std::size_t(total_tok) * d * 2u, al);
   const std::size_t ff_b = round_up(std::size_t(total_tok) * 2u * cfg_.ff_dim * 2u, al);
-  vk::Arena arena(ctx, h_b * 10u + ff_b + round_up(std::size_t(hw) * cfg_.proj_dim * 2u, al) + al * 16u,
+  const std::size_t proj_b = round_up(std::size_t(hw) * cfg_.proj_dim * 2u, al);
+  const std::size_t canvas_b = round_up(std::size_t(3) * out_h * out_w * sizeof(float), al);
+  const std::size_t wsum_b = round_up(std::size_t(out_h) * out_w * sizeof(float), al);
+  const std::size_t rgba_b = round_up(std::size_t(out_h) * out_w * sizeof(std::uint32_t), al);
+  vk::Arena arena(ctx, h_b * 10u + ff_b + proj_b + canvas_b + wsum_b + rgba_b + al * 20u,
                   vk::MemoryUsage::device_local);
 
   const vk::BufferBinding h = arena.alloc(std::size_t(total_tok) * d * 2u);
+  const vk::BufferBinding d_rgba = arena.alloc(std::size_t(out_h) * out_w * sizeof(std::uint32_t));
   {
     vk::Batch b(ctx);
     x_emb_.record(b, ops, vk_ops::whole(d_tin), {h.buffer, h.offset, std::size_t(hw) * d * 2u}, hw);
     if (cfg_.reg_tokens > 0 && reg_tokens_.valid()) {
-      b.copy_buffer(vk_ops::whole(reg_tokens_),
-                    {h.buffer, h.offset + std::size_t(hw) * d * 2u, std::size_t(cfg_.reg_tokens) * d * 2u},
-                    std::size_t(cfg_.reg_tokens) * d * 2u);
+      b.compute_to_transfer_barrier();
+      b.copy_buffer_raw(vk_ops::whole(reg_tokens_),
+                        {h.buffer, h.offset + std::size_t(hw) * d * 2u, std::size_t(cfg_.reg_tokens) * d * 2u},
+                        std::size_t(cfg_.reg_tokens) * d * 2u);
+      b.transfer_to_compute_barrier();
+    } else {
+      b.barrier();
     }
-    b.submit();
-  }
-
-  for (const auto& blk : blocks_) {
-    auto sc = arena.scope();
-    const vk::BufferBinding u = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding qkv = arena.alloc(std::size_t(total_tok) * 3 * d * 2u);
-    const vk::BufferBinding qb = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding kb = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding vb = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding ao = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding po = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding gu = arena.alloc(std::size_t(total_tok) * 2u * cfg_.ff_dim * 2u);
-    const vk::BufferBinding mid = arena.alloc(std::size_t(total_tok) * cfg_.ff_dim * 2u);
 
     {
-      vk::Batch b(ctx);
-      const auto n1 = vk_ops::whole(blk.norm1_w);
-      ops.record_rmsnorm_bf16(b, h, &n1, nullptr, nullptr, nullptr, nullptr, u, total_tok, d, cfg_.eps);
-      b.barrier();
-      blk.qkv.record(b, ops, u, qkv, total_tok);
-      b.submit();
-    }
-    std::vector<BF16> qkv_h(std::size_t(total_tok) * 3 * d);
-    qkv.buffer->download(ctx, qkv_h.data(), qkv_h.size() * 2, qkv.offset);
-    std::vector<BF16> qh(std::size_t(total_tok) * d), kh(qh.size()), vh(qh.size());
-    for (int r = 0; r < total_tok; ++r) {
-      const BF16* src = qkv_h.data() + std::size_t(r) * 3 * d;
-      std::copy_n(src + 0 * d, d, qh.data() + std::size_t(r) * d);
-      std::copy_n(src + 1 * d, d, kh.data() + std::size_t(r) * d);
-      std::copy_n(src + 2 * d, d, vh.data() + std::size_t(r) * d);
-    }
-    arena.buffer_mut().upload(ctx, qh.data(), qh.size() * 2, qb.offset);
-    arena.buffer_mut().upload(ctx, kh.data(), kh.size() * 2, kb.offset);
-    arena.buffer_mut().upload(ctx, vh.data(), vh.size() * 2, vb.offset);
+      auto sc = arena.scope();
+      const vk::BufferBinding u = arena.alloc(std::size_t(total_tok) * d * 2u);
+      const vk::BufferBinding qkv = arena.alloc(std::size_t(total_tok) * 3 * d * 2u);
+      const vk::BufferBinding qb = arena.alloc(std::size_t(total_tok) * d * 2u);
+      const vk::BufferBinding kb = arena.alloc(std::size_t(total_tok) * d * 2u);
+      const vk::BufferBinding vb = arena.alloc(std::size_t(total_tok) * d * 2u);
+      const vk::BufferBinding ao = arena.alloc(std::size_t(total_tok) * d * 2u);
+      const vk::BufferBinding po = arena.alloc(std::size_t(total_tok) * d * 2u);
+      const vk::BufferBinding gu = arena.alloc(std::size_t(total_tok) * 2u * cfg_.ff_dim * 2u);
+      const vk::BufferBinding mid = arena.alloc(std::size_t(total_tok) * cfg_.ff_dim * 2u);
 
-    {
-      vk::Batch b(ctx);
-      ops.record_attn_bf16(b, qb, kb, vb, ao, {total_tok, total_tok, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false});
-      b.barrier();
-      blk.out.record(b, ops, ao, po, total_tok);
-      b.barrier();
-      ops.record_gated_add_bf16(b, h, po, vk_ops::whole(blk.scale1), total_tok, d, false);
-      b.barrier();
-      const auto n2 = vk_ops::whole(blk.norm2_w);
-      ops.record_rmsnorm_bf16(b, h, &n2, nullptr, nullptr, nullptr, nullptr, u, total_tok, d, cfg_.eps);
-      b.barrier();
-      blk.w1.record(b, ops, u, gu, total_tok);
-      b.barrier();
-      ops.record_swiglu_bf16(b, gu, mid, total_tok, cfg_.ff_dim);
-      b.barrier();
-      blk.w2.record(b, ops, mid, po, total_tok);
-      b.barrier();
-      ops.record_gated_add_bf16(b, h, po, vk_ops::whole(blk.scale2), total_tok, d, false);
-      b.submit();
-    }
-  }
-
-  vk::Buffer d_proj(ctx, std::size_t(hw) * cfg_.proj_dim * 2u, vk::MemoryUsage::device_local);
-  {
-    auto sc = arena.scope();
-    const vk::BufferBinding u = arena.alloc(std::size_t(hw) * d * 2u);
-    const vk::BufferBinding h_img{h.buffer, h.offset, std::size_t(hw) * d * 2u};
-    const auto nw = vk_ops::whole(norm_out_w_), nb = vk_ops::whole(norm_out_b_);
-    vk::Batch b(ctx);
-    ops.record_layernorm_bf16(b, h_img, &nw, &nb, nullptr, nullptr, nullptr, nullptr, u, {hw, d, cfg_.eps});
-    b.barrier();
-    proj_out_.record(b, ops, u, vk_ops::whole(d_proj), hw);
-    b.submit();
-  }
-
-  std::vector<BF16> proj_h(std::size_t(hw) * cfg_.proj_dim);
-  d_proj.download(ctx, proj_h.data(), proj_h.size() * 2);
-  const int ps = cfg_.patch_size;
-  const int out_h = lat_h * ps, out_w = lat_w * ps;
-  std::vector<std::uint8_t> rgb(std::size_t(out_h) * out_w * 3u);
-  for (int py = 0; py < lat_h; ++py) {
-    for (int px = 0; px < lat_w; ++px) {
-      const BF16* row = proj_h.data() + std::size_t(py * lat_w + px) * cfg_.proj_dim;
-      for (int c_i = 0; c_i < 3; ++c_i) {
-        for (int dy = 0; dy < ps; ++dy) {
-          for (int dx = 0; dx < ps; ++dx) {
-            const float v = host_dtype::bf16_to_float(row[(c_i * ps + dy) * ps + dx]);
-            const int u8 = static_cast<int>(std::round(std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f));
-            rgb[(std::size_t(py * ps + dy) * out_w + (px * ps + dx)) * 3u + c_i] = static_cast<std::uint8_t>(u8);
-          }
-        }
+      for (const auto& blk : blocks_) {
+        const auto n1 = vk_ops::whole(blk.norm1_w);
+        ops.record_rmsnorm_bf16(b, h, &n1, nullptr, nullptr, nullptr, nullptr, u, total_tok, d, cfg_.eps);
+        b.barrier();
+        blk.qkv.record(b, ops, u, qkv, total_tok);
+        b.barrier();
+        ops.record_qkv_split_bf16(b, qkv, nullptr, qb, kb, vb,
+                                  {total_tok, cfg_.heads, cfg_.head_dim, 0, 0, cfg_.eps, false, false, false});
+        b.barrier();
+        ops.record_attn_bf16(b, qb, kb, vb, ao,
+                             {total_tok, total_tok, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false, 1});
+        b.barrier();
+        blk.out.record(b, ops, ao, po, total_tok);
+        b.barrier();
+        ops.record_gated_add_bf16(b, h, po, vk_ops::whole(blk.scale1), total_tok, d, false);
+        b.barrier();
+        const auto n2 = vk_ops::whole(blk.norm2_w);
+        ops.record_rmsnorm_bf16(b, h, &n2, nullptr, nullptr, nullptr, nullptr, u, total_tok, d, cfg_.eps);
+        b.barrier();
+        blk.w1.record(b, ops, u, gu, total_tok);
+        b.barrier();
+        ops.record_swiglu_bf16(b, gu, mid, total_tok, cfg_.ff_dim);
+        b.barrier();
+        blk.w2.record(b, ops, mid, po, total_tok);
+        b.barrier();
+        ops.record_gated_add_bf16(b, h, po, vk_ops::whole(blk.scale2), total_tok, d, false);
+        b.barrier();
       }
     }
+
+    {
+      auto sc = arena.scope();
+      const vk::BufferBinding u = arena.alloc(std::size_t(hw) * d * 2u);
+      const vk::BufferBinding d_proj = arena.alloc(std::size_t(hw) * cfg_.proj_dim * 2u);
+      const vk::BufferBinding d_canvas = arena.alloc(std::size_t(3) * out_h * out_w * sizeof(float));
+      const vk::BufferBinding d_wsum = arena.alloc(std::size_t(out_h) * out_w * sizeof(float));
+      const vk::BufferBinding h_img{h.buffer, h.offset, std::size_t(hw) * d * 2u};
+      const auto nw = vk_ops::whole(norm_out_w_), nb = vk_ops::whole(norm_out_b_);
+      ops.record_layernorm_bf16(b, h_img, &nw, &nb, nullptr, nullptr, nullptr, nullptr, u, {hw, d, cfg_.eps});
+      b.barrier();
+      proj_out_.record(b, ops, u, d_proj, hw);
+      b.compute_to_transfer_barrier();
+      b.fill_zero(d_canvas, d_canvas.range);
+      b.fill_zero(d_wsum, d_wsum.range);
+      b.transfer_to_compute_barrier();
+      ops.record_vae_unpatch_blend(b, &d_proj, d_canvas, d_wsum, nullptr, nullptr,
+                                   {0, 0, cfg_.proj_dim, 1, ps, lat_h, lat_w, 0, 0, out_h, out_w, 0, 0, 0, 0, 1, 0, 0,
+                                    0, 0});
+      b.barrier();
+      ops.record_vae_unpatch_blend(b, nullptr, d_canvas, d_wsum, nullptr, &d_rgba,
+                                   {1, 0, 0, 1, ps, 0, 0, 0, 0, out_h, out_w, 0, 0, 0, 0, 1, 0, 0, 0, 0});
+    }
+    b.submit();
+  }
+
+  const std::size_t pixels = std::size_t(out_h) * out_w;
+  std::vector<std::uint32_t> rgba(pixels);
+  d_rgba.buffer->download(ctx, rgba.data(), pixels * sizeof(std::uint32_t), d_rgba.offset);
+  std::vector<std::uint8_t> rgb(pixels * 3u);
+  for (std::size_t i = 0; i < pixels; ++i) {
+    const std::uint32_t px = rgba[i];
+    rgb[i * 3u + 0u] = static_cast<std::uint8_t>(px & 0xFFu);
+    rgb[i * 3u + 1u] = static_cast<std::uint8_t>((px >> 8u) & 0xFFu);
+    rgb[i * 3u + 2u] = static_cast<std::uint8_t>((px >> 16u) & 0xFFu);
   }
   return rgb;
 }
@@ -439,6 +439,7 @@ VideoDecoder VideoDecoder::load(vk::Context& ctx, const std::filesystem::path& p
 }
 
 VideoDecoder VideoDecoder::load(vk::Context& ctx, const Safetensors& st) {
+  auto up = ctx.batch_uploads();
   VideoDecoder dec;
   dec.cfg_ = VideoConfig::probe(st);
   if (st.has("latents_mean")) dec.mean_ = read_as<float>(st, "latents_mean");
@@ -472,196 +473,6 @@ VideoDecoder VideoDecoder::load(vk::Context& ctx, const Safetensors& st) {
   return dec;
 }
 
-std::vector<float> VideoDecoder::decode_tile_chunk(vk::Context& ctx, vk_ops::Kernels& ops,
-                                                   const std::vector<float>& tile_z_cthw, int ct, int th_lat,
-                                                   int tw_lat) const {
-  const int c = cfg_.latent_channels;
-  const int num_patches = ct * th_lat * tw_lat;
-  const int suffix = cfg_.reg_tokens + cfg_.mask_tokens;
-  const int total_tok = num_patches + suffix;
-  const int d = cfg_.dim;
-
-  std::vector<float> tok_in(std::size_t(num_patches) * c, 0.0f);
-  const bool has_pq = (post_q_w_.size() == std::size_t(c) * c);
-  for (int idx = 0; idx < num_patches; ++idx) {
-    if (has_pq) {
-      for (int oc = 0; oc < c; ++oc) {
-        float acc = (oc < int(post_q_b_.size())) ? post_q_b_[std::size_t(oc)] : 0.0f;
-        for (int ic = 0; ic < c; ++ic) {
-          acc += tile_z_cthw[std::size_t(ic) * num_patches + idx] * post_q_w_[std::size_t(oc) * c + ic];
-        }
-        tok_in[std::size_t(idx) * c + oc] = acc;
-      }
-    } else {
-      for (int ic = 0; ic < c; ++ic) {
-        tok_in[std::size_t(idx) * c + ic] = tile_z_cthw[std::size_t(ic) * num_patches + idx];
-      }
-    }
-  }
-  const vk::Buffer d_tin = vk_nn::upload_bf16_vec(ctx, tok_in);
-  const vk::Buffer d_rope = vk_nn::upload_f32_vec(
-      ctx, build_video_rope_cs(ct, th_lat, tw_lat, suffix, cfg_.rope_pairs, cfg_.rope_theta));
-
-  const std::size_t al = ctx.info().min_storage_buffer_align;
-  const std::size_t h_b = round_up(std::size_t(total_tok) * d * 2u, al);
-  const std::size_t ff_b = round_up(std::size_t(total_tok) * 2u * cfg_.ff_dim * 2u, al);
-  vk::Arena arena(ctx, h_b * 11u + ff_b * 2u + round_up(std::size_t(num_patches) * cfg_.proj_dim * 2u, al) + al * 20u,
-                  vk::MemoryUsage::device_local);
-
-  const vk::BufferBinding h = arena.alloc(std::size_t(total_tok) * d * 2u);
-  {
-    vk::Batch b(ctx);
-    x_emb_.record(b, ops, vk_ops::whole(d_tin), {h.buffer, h.offset, std::size_t(num_patches) * d * 2u}, num_patches);
-    if (cfg_.reg_tokens > 0 && reg_tokens_.valid()) {
-      b.copy_buffer(vk_ops::whole(reg_tokens_),
-                    {h.buffer, h.offset + std::size_t(num_patches) * d * 2u,
-                     std::size_t(cfg_.reg_tokens) * d * 2u},
-                    std::size_t(cfg_.reg_tokens) * d * 2u);
-    }
-    b.submit();
-  }
-  if (cfg_.mask_tokens > 0) {
-    const std::vector<BF16> zeros(std::size_t(cfg_.mask_tokens) * d, BF16(0));
-    arena.buffer_mut().upload(ctx, zeros.data(), zeros.size() * 2u,
-                              h.offset + std::size_t(num_patches + cfg_.reg_tokens) * d * 2u);
-  }
-
-  for (const VideoBlock& blk : blocks_) {
-    auto sc = arena.scope();
-    const vk::BufferBinding u = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding rbuf = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding qkv = arena.alloc(std::size_t(total_tok) * 3 * d * 2u);
-    const vk::BufferBinding qb = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding kb = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding vb = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding ao = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding po = arena.alloc(std::size_t(total_tok) * d * 2u);
-    const vk::BufferBinding gu = arena.alloc(std::size_t(total_tok) * 2u * cfg_.ff_dim * 2u);
-    const vk::BufferBinding mid = arena.alloc(std::size_t(total_tok) * cfg_.ff_dim * 2u);
-    const vk::BufferBinding mid_r = arena.alloc(std::size_t(total_tok) * cfg_.ff_dim * 2u);
-
-    {
-      vk::Batch b(ctx);
-      const auto n1 = vk_ops::whole(blk.norm1_w);
-      ops.record_rmsnorm_bf16(b, h, &n1, nullptr, nullptr, nullptr, nullptr, u, total_tok, d, cfg_.eps);
-      b.barrier();
-      vk::BufferBinding qkv_in = u;
-      if (blk.qkv_convrot && (d % 256) == 0) {
-        ops.record_convrot256_bf16(b, u, rbuf, total_tok, d);
-        b.barrier();
-        qkv_in = rbuf;
-      }
-      blk.qkv.record(b, ops, qkv_in, qkv, total_tok);
-      b.submit();
-    }
-
-    std::vector<BF16> qkv_h(std::size_t(total_tok) * 3 * d);
-    qkv.buffer->download(ctx, qkv_h.data(), qkv_h.size() * 2u, qkv.offset);
-    std::vector<BF16> qh(std::size_t(total_tok) * d), kh(qh.size()), vh(qh.size());
-    const int hd = cfg_.head_dim;
-    for (int r = 0; r < total_tok; ++r) {
-      const BF16* src = qkv_h.data() + std::size_t(r) * 3 * d;
-      BF16* qd = qh.data() + std::size_t(r) * d;
-      BF16* kd = kh.data() + std::size_t(r) * d;
-      BF16* vd = vh.data() + std::size_t(r) * d;
-      for (int hi = 0; hi < cfg_.heads; ++hi) {
-        const BF16* hb = src + std::size_t(hi) * (3 * hd);
-        std::copy_n(hb + 0 * hd, hd, qd + std::size_t(hi) * hd);
-        std::copy_n(hb + 1 * hd, hd, kd + std::size_t(hi) * hd);
-        std::copy_n(hb + 2 * hd, hd, vd + std::size_t(hi) * hd);
-      }
-    }
-    arena.buffer_mut().upload(ctx, qh.data(), qh.size() * 2u, qb.offset);
-    arena.buffer_mut().upload(ctx, kh.data(), kh.size() * 2u, kb.offset);
-    arena.buffer_mut().upload(ctx, vh.data(), vh.size() * 2u, vb.offset);
-
-    {
-      vk::Batch b(ctx);
-      ops.record_rmsnorm_heads_bf16(b, qb, vk_ops::whole(ones_head_), total_tok * cfg_.heads, cfg_.head_dim, cfg_.eps);
-      ops.record_rmsnorm_heads_bf16(b, kb, vk_ops::whole(ones_head_), total_tok * cfg_.heads, cfg_.head_dim, cfg_.eps);
-      b.barrier();
-      ops.record_rope_3d_bf16(b, qb, vk_ops::whole(d_rope),
-                              {total_tok, cfg_.heads, cfg_.head_dim, cfg_.rope_pairs, 0, true});
-      ops.record_rope_3d_bf16(b, kb, vk_ops::whole(d_rope),
-                              {total_tok, cfg_.heads, cfg_.head_dim, cfg_.rope_pairs, 0, true});
-      b.barrier();
-      ops.record_attn_bf16(b, qb, kb, vb, ao, {total_tok, total_tok, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false});
-      b.barrier();
-      vk::BufferBinding out_in = ao;
-      if (blk.out_convrot && (d % 256) == 0) {
-        ops.record_convrot256_bf16(b, ao, rbuf, total_tok, d);
-        b.barrier();
-        out_in = rbuf;
-      }
-      blk.out.record(b, ops, out_in, po, total_tok);
-      b.barrier();
-      ops.record_gated_add_bf16(b, h, po, vk_ops::whole(blk.scale1), total_tok, d, false);
-      b.barrier();
-
-      const auto n2 = vk_ops::whole(blk.norm2_w);
-      ops.record_rmsnorm_bf16(b, h, &n2, nullptr, nullptr, nullptr, nullptr, u, total_tok, d, cfg_.eps);
-      b.barrier();
-      vk::BufferBinding w1_in = u;
-      if (blk.w1_convrot && (d % 256) == 0) {
-        ops.record_convrot256_bf16(b, u, rbuf, total_tok, d);
-        b.barrier();
-        w1_in = rbuf;
-      }
-      blk.w1.record(b, ops, w1_in, gu, total_tok);
-      b.barrier();
-      ops.record_swiglu_bf16(b, gu, mid, total_tok, cfg_.ff_dim);
-      b.barrier();
-      vk::BufferBinding w2_in = mid;
-      if (blk.w2_convrot && (cfg_.ff_dim % 256) == 0) {
-        ops.record_convrot256_bf16(b, mid, mid_r, total_tok, cfg_.ff_dim);
-        b.barrier();
-        w2_in = mid_r;
-      }
-      blk.w2.record(b, ops, w2_in, po, total_tok);
-      b.barrier();
-      ops.record_gated_add_bf16(b, h, po, vk_ops::whole(blk.scale2), total_tok, d, false);
-      b.submit();
-    }
-  }
-
-  vk::Buffer d_proj(ctx, std::size_t(num_patches) * cfg_.proj_dim * 2u, vk::MemoryUsage::device_local);
-  {
-    auto sc = arena.scope();
-    const vk::BufferBinding u = arena.alloc(std::size_t(num_patches) * d * 2u);
-    const vk::BufferBinding h_img{h.buffer, h.offset, std::size_t(num_patches) * d * 2u};
-    const auto nw = vk_ops::whole(norm_out_w_), nb = vk_ops::whole(norm_out_b_);
-    vk::Batch b(ctx);
-    ops.record_layernorm_bf16(b, h_img, &nw, &nb, nullptr, nullptr, nullptr, nullptr, u, {num_patches, d, cfg_.eps});
-    b.barrier();
-    proj_out_.record(b, ops, u, vk_ops::whole(d_proj), num_patches);
-    b.submit();
-  }
-
-  std::vector<BF16> proj_h(std::size_t(num_patches) * cfg_.proj_dim);
-  d_proj.download(ctx, proj_h.data(), proj_h.size() * 2u);
-
-  const int F = ct * cfg_.ratio_t;
-  const int Hp = th_lat * cfg_.patch_size;
-  const int Wp = tw_lat * cfg_.patch_size;
-  std::vector<float> px(std::size_t(F) * 3u * Hp * Wp, 0.0f);
-  for (int f = 0; f < F; ++f) {
-    const int tf = f / cfg_.ratio_t, ft = f % cfg_.ratio_t;
-    for (int y = 0; y < Hp; ++y) {
-      const int py = y / cfg_.patch_size, fy = y % cfg_.patch_size;
-      for (int x = 0; x < Wp; ++x) {
-        const int px_i = x / cfg_.patch_size, fx = x % cfg_.patch_size;
-        const int tok = (tf * th_lat + py) * tw_lat + px_i;
-        const BF16* row = proj_h.data() + std::size_t(tok) * cfg_.proj_dim;
-        for (int ci = 0; ci < 3; ++ci) {
-          const int col = ((ci * cfg_.ratio_t + ft) * cfg_.patch_size + fy) * cfg_.patch_size + fx;
-          px[(std::size_t(f) * 3u + ci) * Hp * Wp + std::size_t(y) * Wp + x] = host_dtype::bf16_to_float(row[col]);
-        }
-      }
-    }
-  }
-  return px;
-}
-
 std::vector<std::uint8_t> VideoDecoder::decode_rgb24(vk::Context& ctx, vk_ops::Kernels& ops,
                                                      const std::vector<float>& lat_cthw, int lat_t, int lat_h,
                                                      int lat_w) const {
@@ -672,7 +483,8 @@ std::vector<std::uint8_t> VideoDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
   const int H = lat_h * cfg_.patch_size;
   const int W = lat_w * cfg_.patch_size;
   const int out_f = output_frames(lat_t, cfg_.clip_length, cfg_.token_drop, cfg_.ratio_t);
-  const std::size_t frame_elems = std::size_t(3) * H * W;
+  const std::size_t frame_hw = std::size_t(H) * W;
+  const std::size_t frame_elems = std::size_t(3) * frame_hw;
 
   const auto ty = split_tiles_1d(H, k_tile_overlap, k_tile_size, cfg_.patch_size);
   const auto tx = split_tiles_1d(W, k_tile_overlap, k_tile_size, cfg_.patch_size);
@@ -683,137 +495,355 @@ std::vector<std::uint8_t> VideoDecoder::decode_rgb24(vk::Context& ctx, vk_ops::K
   const auto [pad, num_chunks] = still ? std::pair<int, int>{0, 1} : decode_temporal_chunks(lat_t, cfg_.token_drop);
   const int z_t = still ? k_tokens_chunk_size : (lat_t + pad);
 
-  std::vector<float> all_frames;
-  all_frames.reserve(std::size_t(out_f) * frame_elems);
-  std::vector<float> prev_ov;
+  const std::size_t n_vox = std::size_t(lat_t) * lat_h * lat_w;
+  const bool has_pq = (post_q_w_.size() == std::size_t(c) * c);
+  std::vector<BF16> full_tok(n_vox * c);
+  std::vector<float> tmp_z(static_cast<std::size_t>(c));
+  for (int t = 0; t < lat_t; ++t) {
+    for (int y = 0; y < lat_h; ++y) {
+      for (int x = 0; x < lat_w; ++x) {
+        const std::size_t vox = (std::size_t(t) * lat_h + y) * lat_w + x;
+        for (int ci = 0; ci < c; ++ci) {
+          const float v = lat_cthw[((std::size_t(ci) * lat_t + t) * lat_h + y) * lat_w + x];
+          tmp_z[std::size_t(ci)] = v * std_[std::size_t(ci)] + mean_[std::size_t(ci)];
+        }
+        BF16* dst = full_tok.data() + vox * c;
+        if (has_pq) {
+          for (int oc = 0; oc < c; ++oc) {
+            float acc = (oc < int(post_q_b_.size())) ? post_q_b_[std::size_t(oc)] : 0.0f;
+            const float* wrow = post_q_w_.data() + std::size_t(oc) * c;
+            for (int ic = 0; ic < c; ++ic) acc += tmp_z[std::size_t(ic)] * wrow[ic];
+            dst[oc] = host_dtype::float_to_bf16(acc);
+          }
+        } else {
+          for (int ci = 0; ci < c; ++ci) dst[ci] = host_dtype::float_to_bf16(tmp_z[std::size_t(ci)]);
+        }
+      }
+    }
+  }
+
+  struct TileDesc {
+    int y0 = 0, x0 = 0, th_lat = 0, tw_lat = 0;
+    int py0 = 0, px0 = 0;
+    int oy_prev = 0, oy_next = 0, ox_prev = 0, ox_next = 0;
+  };
+  std::vector<TileDesc> tiles;
+  tiles.reserve(std::size_t(ny) * nx);
+  int max_th_lat = 1, max_tw_lat = 1;
+  for (int ti = 0; ti < ny; ++ti) {
+    for (int tj = 0; tj < nx; ++tj) {
+      TileDesc td;
+      td.py0 = ty.start[std::size_t(ti)];
+      td.px0 = tx.start[std::size_t(tj)];
+      td.y0 = td.py0 / cfg_.patch_size;
+      td.x0 = td.px0 / cfg_.patch_size;
+      td.th_lat = ty.length[std::size_t(ti)] / cfg_.patch_size;
+      td.tw_lat = tx.length[std::size_t(tj)] / cfg_.patch_size;
+      td.oy_prev = ti > 0 ? ty.overlap[std::size_t(ti - 1)] : 0;
+      td.oy_next = ti < ny - 1 ? ty.overlap[std::size_t(ti)] : 0;
+      td.ox_prev = tj > 0 ? tx.overlap[std::size_t(tj - 1)] : 0;
+      td.ox_next = tj < nx - 1 ? tx.overlap[std::size_t(tj)] : 0;
+      max_th_lat = std::max(max_th_lat, td.th_lat);
+      max_tw_lat = std::max(max_tw_lat, td.tw_lat);
+      tiles.push_back(td);
+    }
+  }
+
+  const int max_ct = still ? k_tokens_chunk_size : std::min(z_t, k_tokens_chunk_size + k_token_overlap);
+  const int suffix = cfg_.reg_tokens + cfg_.mask_tokens;
+  const int max_patches = max_ct * max_th_lat * max_tw_lat;
+  const int max_rows_per_tile = max_patches + suffix;
+  const int d = cfg_.dim;
+  const std::size_t al = ctx.info().min_storage_buffer_align;
+
+  // Size tile batch B_max to maximize GEMM/Attn occupancy while respecting GPU VRAM & 65535 dispatch limit.
+  const int max_kept = still ? 1 : (cfg_.clip_length + k_frame_overlap);
+  const std::size_t canvas_bytes = std::size_t(max_kept) * frame_elems * sizeof(float);
+  const std::size_t wsum_bytes = frame_hw * sizeof(float);
+  const std::size_t prev_ov_bytes = std::size_t(k_frame_overlap) * frame_elems * sizeof(float);
+  const std::size_t rgba_bytes = std::size_t(out_f) * frame_hw * sizeof(std::uint32_t);
+
+  auto arena_bytes_for_b = [&](int b_cnt) -> std::size_t {
+    const std::size_t tr = std::size_t(b_cnt) * max_rows_per_tile;
+    const std::size_t hb = round_up(tr * d * 2u, al);
+    const std::size_t qkv_b = round_up(tr * 3u * d * 2u, al);
+    const std::size_t ffb = round_up(tr * 2u * cfg_.ff_dim * 2u, al);
+    const std::size_t mid_b = round_up(tr * cfg_.ff_dim * 2u, al);
+    const std::size_t proj_b = round_up(tr * cfg_.proj_dim * 2u, al);
+    const std::size_t attn_ws = hb * 6u + qkv_b;
+    const std::size_t mlp_ws = hb * 3u + ffb + mid_b * 2u;
+    const std::size_t head_ws = hb + proj_b;
+    return hb + std::max({attn_ws, mlp_ws, head_ws}) + al * 24u;
+  };
+
+  const std::size_t vram_free = ctx.memory_info().free_bytes;
+  const std::size_t fixed_ws = canvas_bytes + wsum_bytes + prev_ov_bytes + rgba_bytes;
+  const std::size_t budget = (vram_free > fixed_ws + (std::size_t(128) << 20))
+                                 ? ((vram_free - fixed_ws) / 2u)
+                                 : (std::size_t(256) << 20);
+  int b_max = std::min({static_cast<int>(tiles.size()), 16, std::max(1, 65535 / std::max(1, max_rows_per_tile))});
+  while (b_max > 1 && arena_bytes_for_b(b_max) > budget) --b_max;
+
+  vk::Arena arena(ctx, arena_bytes_for_b(b_max), vk::MemoryUsage::device_local);
+  vk::Buffer d_tin(ctx, std::size_t(b_max) * max_patches * c * sizeof(BF16), vk::MemoryUsage::device_local);
+  vk::Buffer d_canvas(ctx, canvas_bytes, vk::MemoryUsage::device_local);
+  vk::Buffer d_wsum(ctx, wsum_bytes, vk::MemoryUsage::device_local);
+  vk::Buffer d_prev_ov(ctx, prev_ov_bytes, vk::MemoryUsage::device_local);
+  vk::Buffer d_rgba(ctx, rgba_bytes, vk::MemoryUsage::device_local);
+
+  std::vector<BF16> batch_tin(std::size_t(b_max) * max_patches * c);
+  vk::Buffer d_rope;
+  int rope_ct = -1, rope_th = -1, rope_tw = -1;
+
+  int emitted_frames = 0;
   int prev_ov_f = 0;
+  const int chunk_dec = k_tokens_chunk_size * cfg_.ratio_t;
 
   for (int ch = 0; ch < num_chunks; ++ch) {
     int t0_lat = 0, ct = z_t, part0_len = 1, part1_len = 0;
-    std::vector<int> kept;
-    if (still) {
-      kept.push_back(k_frame_pre_padding);
-    } else {
+    int f0_base = k_frame_pre_padding, f1_base = chunk_dec + k_frame_pre_padding;
+    if (!still) {
       const ChunkFrames cf = make_chunk_frames(ch, z_t, cfg_.ratio_t);
       t0_lat = cf.t0_lat;
       ct = cf.t1_lat - cf.t0_lat;
       part0_len = cf.part0;
       part1_len = cf.part1;
-      const int chunk_dec = k_tokens_chunk_size * cfg_.ratio_t;
-      for (int k = 0; k < cf.part0; ++k) kept.push_back(k_frame_pre_padding + k);
-      for (int k = 0; k < cf.part1; ++k) kept.push_back(chunk_dec + k_frame_pre_padding + k);
     }
-    const int kept_n = static_cast<int>(kept.size());
-    std::vector<float> canvas(std::size_t(kept_n) * frame_elems, 0.0f);
-    std::vector<float> wsum(std::size_t(H) * W, 0.0f);
+    const int kept_n = part0_len + part1_len;
+    const std::size_t chunk_canvas_bytes = std::size_t(kept_n) * frame_elems * sizeof(float);
 
-    for (int ti = 0; ti < ny; ++ti) {
-      for (int tj = 0; tj < nx; ++tj) {
-        const int y0 = ty.start[std::size_t(ti)] / cfg_.patch_size;
-        const int x0 = tx.start[std::size_t(tj)] / cfg_.patch_size;
-        const int th_lat = ty.length[std::size_t(ti)] / cfg_.patch_size;
-        const int tw_lat = tx.length[std::size_t(tj)] / cfg_.patch_size;
-        const int th = ty.length[std::size_t(ti)];
-        const int tw = tx.length[std::size_t(tj)];
-        const int oy_prev = ti > 0 ? ty.overlap[std::size_t(ti - 1)] : 0;
-        const int oy_next = ti < ny - 1 ? ty.overlap[std::size_t(ti)] : 0;
-        const int ox_prev = tj > 0 ? tx.overlap[std::size_t(tj - 1)] : 0;
-        const int ox_next = tj < nx - 1 ? tx.overlap[std::size_t(tj)] : 0;
+    std::size_t tile_idx = 0;
+    bool first_batch_in_chunk = true;
+    while (tile_idx < tiles.size()) {
+      const int th_lat = tiles[tile_idx].th_lat;
+      const int tw_lat = tiles[tile_idx].tw_lat;
+      int B = 0;
+      while (tile_idx + std::size_t(B) < tiles.size() && B < b_max &&
+             tiles[tile_idx + std::size_t(B)].th_lat == th_lat && tiles[tile_idx + std::size_t(B)].tw_lat == tw_lat) {
+        ++B;
+      }
+      const bool last_batch_in_chunk = (tile_idx + std::size_t(B) >= tiles.size());
+      const int num_patches = ct * th_lat * tw_lat;
+      const int rows_per_tile = num_patches + suffix;
+      const int total_rows = B * rows_per_tile;
 
-        std::vector<float> tz(std::size_t(c) * ct * th_lat * tw_lat);
-        for (int ci = 0; ci < c; ++ci) {
-          const float mu = mean_[std::size_t(ci)];
-          const float sd = std_[std::size_t(ci)];
-          for (int dt = 0; dt < ct; ++dt) {
-            const int src_t = std::min(t0_lat + dt, lat_t - 1);
-            for (int dy = 0; dy < th_lat; ++dy) {
-              for (int dx = 0; dx < tw_lat; ++dx) {
-                const float v = lat_cthw[((std::size_t(ci) * lat_t + src_t) * lat_h + (y0 + dy)) * lat_w + (x0 + dx)];
-                tz[((std::size_t(ci) * ct + dt) * th_lat + dy) * tw_lat + dx] = v * sd + mu;
-              }
-            }
-          }
-        }
-        const auto tpx = decode_tile_chunk(ctx, ops, tz, ct, th_lat, tw_lat);
-        const int py0 = ty.start[std::size_t(ti)];
-        const int px0 = tx.start[std::size_t(tj)];
-        for (int dy = 0; dy < th; ++dy) {
-          float wy = 1.0f;
-          if (oy_prev > 0 && dy < oy_prev) wy *= float(dy) / float(oy_prev);
-          if (oy_next > 0 && dy >= th - oy_next) wy *= float(th - dy) / float(oy_next);
-          for (int dx = 0; dx < tw; ++dx) {
-            float wx = 1.0f;
-            if (ox_prev > 0 && dx < ox_prev) wx *= float(dx) / float(ox_prev);
-            if (ox_next > 0 && dx >= tw - ox_next) wx *= float(tw - dx) / float(ox_next);
-            const float wt = wy * wx;
-            const std::size_t dst_hw = std::size_t(py0 + dy) * W + (px0 + dx);
-            for (int ki = 0; ki < kept_n; ++ki) {
-              const int f_src = kept[std::size_t(ki)];
-              for (int ci = 0; ci < 3; ++ci) {
-                canvas[std::size_t(ki) * frame_elems + std::size_t(ci) * H * W + dst_hw] +=
-                    tpx[(std::size_t(f_src) * 3u + ci) * th * tw + std::size_t(dy) * tw + dx] * wt;
-              }
-            }
-            wsum[dst_hw] += wt;
+      if (rope_ct != ct || rope_th != th_lat || rope_tw != tw_lat) {
+        d_rope = vk_nn::upload_f32_vec(
+            ctx, build_video_rope_cs(ct, th_lat, tw_lat, suffix, cfg_.rope_pairs, cfg_.rope_theta));
+        rope_ct = ct;
+        rope_th = th_lat;
+        rope_tw = tw_lat;
+      }
+
+      const std::size_t row_bf16 = std::size_t(tw_lat) * c;
+      for (int bi = 0; bi < B; ++bi) {
+        const TileDesc& td = tiles[tile_idx + std::size_t(bi)];
+        BF16* dst_tile = batch_tin.data() + std::size_t(bi) * num_patches * c;
+        for (int dt = 0; dt < ct; ++dt) {
+          const int src_t = std::min(t0_lat + dt, lat_t - 1);
+          for (int dy = 0; dy < th_lat; ++dy) {
+            const std::size_t src_vox = (std::size_t(src_t) * lat_h + (td.y0 + dy)) * lat_w + td.x0;
+            std::memcpy(dst_tile + (std::size_t(dt) * th_lat + dy) * row_bf16,
+                        full_tok.data() + src_vox * c, row_bf16 * sizeof(BF16));
           }
         }
       }
-    }
-    for (int ki = 0; ki < kept_n; ++ki) {
-      for (int ci = 0; ci < 3; ++ci) {
-        float* plane = canvas.data() + std::size_t(ki) * frame_elems + std::size_t(ci) * H * W;
-        for (std::size_t i = 0; i < wsum.size(); ++i) {
-          if (wsum[i] > 0.0f) plane[i] /= wsum[i];
-        }
-      }
-    }
+      const std::size_t tin_bytes = std::size_t(B) * num_patches * c * sizeof(BF16);
+      d_tin.upload(ctx, batch_tin.data(), tin_bytes);
 
-    if (still) {
-      all_frames.insert(all_frames.end(), canvas.begin(), canvas.begin() + static_cast<std::ptrdiff_t>(frame_elems));
-      break;
-    }
-    if (part0_len > 0) {
-      if (prev_ov_f > 0) {
-        const int ext = std::min({prev_ov_f, part0_len, k_frame_overlap});
-        for (int e = 0; e < ext; ++e) {
-          const float wb = float(e) / float(ext);
-          const float wa = 1.0f - wb;
-          float* dst = canvas.data() + std::size_t(e) * frame_elems;
-          const float* src = prev_ov.data() + std::size_t(e) * frame_elems;
-          for (std::size_t i = 0; i < frame_elems; ++i) dst[i] = src[i] * wa + dst[i] * wb;
-        }
-        prev_ov_f = 0;
+      auto batch_scope = arena.scope();
+      const vk::BufferBinding h = arena.alloc(std::size_t(total_rows) * d * 2u);
+      const vk::BufferBinding rope_b = vk_ops::whole(d_rope);
+      const vk::BufferBinding canvas_b{&d_canvas, 0, chunk_canvas_bytes};
+      const vk::BufferBinding wsum_b = vk_ops::whole(d_wsum);
+      const vk::BufferBinding prev_b = vk_ops::whole(d_prev_ov);
+      const vk::BufferBinding rgba_b = vk_ops::whole(d_rgba);
+
+      vk::Batch b(ctx);
+      if (first_batch_in_chunk) {
+        b.fill_zero(canvas_b, chunk_canvas_bytes);
+        b.fill_zero(wsum_b, wsum_bytes);
       }
-      const int emit = std::min(part0_len, std::max(0, out_f - static_cast<int>(all_frames.size() / frame_elems)));
-      all_frames.insert(all_frames.end(), canvas.begin(),
-                        canvas.begin() + static_cast<std::ptrdiff_t>(std::size_t(emit) * frame_elems));
+      // Embed all B tiles and populate register + mask tokens.
+      const std::size_t patch_in_b = std::size_t(num_patches) * c * 2u;
+      const std::size_t patch_h_b = std::size_t(num_patches) * d * 2u;
+      const std::size_t tile_h_b = std::size_t(rows_per_tile) * d * 2u;
+      if (suffix > 0) {
+        for (int bi = 0; bi < B; ++bi) {
+          const std::size_t h_off = h.offset + std::size_t(bi) * tile_h_b;
+          if (cfg_.reg_tokens > 0 && reg_tokens_.valid()) {
+            b.copy_buffer_raw(vk_ops::whole(reg_tokens_),
+                              {h.buffer, h_off + patch_h_b, std::size_t(cfg_.reg_tokens) * d * 2u},
+                              std::size_t(cfg_.reg_tokens) * d * 2u);
+          }
+          if (cfg_.mask_tokens > 0) {
+            b.fill_zero({h.buffer, h_off + std::size_t(num_patches + cfg_.reg_tokens) * d * 2u,
+                         std::size_t(cfg_.mask_tokens) * d * 2u},
+                        std::size_t(cfg_.mask_tokens) * d * 2u);
+          }
+        }
+      }
+      if (first_batch_in_chunk || suffix > 0) b.transfer_to_compute_barrier();
+      for (int bi = 0; bi < B; ++bi) {
+        x_emb_.record(b, ops, {&d_tin, std::size_t(bi) * patch_in_b, patch_in_b},
+                      {h.buffer, h.offset + std::size_t(bi) * tile_h_b, patch_h_b}, num_patches);
+      }
+      b.barrier();
+
+      for (const VideoBlock& blk : blocks_) {
+        {
+          auto sc = arena.scope();
+          const vk::BufferBinding u = arena.alloc(std::size_t(total_rows) * d * 2u);
+          const vk::BufferBinding rbuf = arena.alloc(std::size_t(total_rows) * d * 2u);
+          const vk::BufferBinding qkv = arena.alloc(std::size_t(total_rows) * 3u * d * 2u);
+          const vk::BufferBinding qb = arena.alloc(std::size_t(total_rows) * d * 2u);
+          const vk::BufferBinding kb = arena.alloc(std::size_t(total_rows) * d * 2u);
+          const vk::BufferBinding vb = arena.alloc(std::size_t(total_rows) * d * 2u);
+          const vk::BufferBinding ao = arena.alloc(std::size_t(total_rows) * d * 2u);
+
+          const auto n1 = vk_ops::whole(blk.norm1_w);
+          ops.record_rmsnorm_bf16(b, h, &n1, nullptr, nullptr, nullptr, nullptr, u, total_rows, d, cfg_.eps);
+          b.barrier();
+          vk::BufferBinding qkv_in = u;
+          if (blk.qkv_convrot && (d % 256) == 0) {
+            ops.record_convrot256_bf16(b, u, rbuf, total_rows, d);
+            b.barrier();
+            qkv_in = rbuf;
+          }
+          blk.qkv.record(b, ops, qkv_in, qkv, total_rows);
+          b.barrier();
+          ops.record_qkv_split_bf16(b, qkv, &rope_b, qb, kb, vb,
+                                    {total_rows, cfg_.heads, cfg_.head_dim, cfg_.rope_pairs, rows_per_tile, cfg_.eps,
+                                     true, true, true});
+          b.barrier();
+          ops.record_attn_bf16(b, qb, kb, vb, ao,
+                               {rows_per_tile, rows_per_tile, cfg_.heads, cfg_.heads, cfg_.head_dim, 0.0f, false, B});
+          b.barrier();
+          vk::BufferBinding out_in = ao;
+          if (blk.out_convrot && (d % 256) == 0) {
+            ops.record_convrot256_bf16(b, ao, rbuf, total_rows, d);
+            b.barrier();
+            out_in = rbuf;
+          }
+          blk.out.record(b, ops, out_in, u, total_rows);
+          b.barrier();
+          ops.record_gated_add_bf16(b, h, u, vk_ops::whole(blk.scale1), total_rows, d, false);
+          b.barrier();
+        }
+        {
+          auto sc = arena.scope();
+          const vk::BufferBinding u = arena.alloc(std::size_t(total_rows) * d * 2u);
+          const vk::BufferBinding rbuf = arena.alloc(std::size_t(total_rows) * d * 2u);
+          const vk::BufferBinding gu = arena.alloc(std::size_t(total_rows) * 2u * cfg_.ff_dim * 2u);
+          const vk::BufferBinding mid = arena.alloc(std::size_t(total_rows) * cfg_.ff_dim * 2u);
+          const vk::BufferBinding mid_r = arena.alloc(std::size_t(total_rows) * cfg_.ff_dim * 2u);
+
+          const auto n2 = vk_ops::whole(blk.norm2_w);
+          ops.record_rmsnorm_bf16(b, h, &n2, nullptr, nullptr, nullptr, nullptr, u, total_rows, d, cfg_.eps);
+          b.barrier();
+          vk::BufferBinding w1_in = u;
+          if (blk.w1_convrot && (d % 256) == 0) {
+            ops.record_convrot256_bf16(b, u, rbuf, total_rows, d);
+            b.barrier();
+            w1_in = rbuf;
+          }
+          blk.w1.record(b, ops, w1_in, gu, total_rows);
+          b.barrier();
+          ops.record_swiglu_bf16(b, gu, mid, total_rows, cfg_.ff_dim);
+          b.barrier();
+          vk::BufferBinding w2_in = mid;
+          if (blk.w2_convrot && (cfg_.ff_dim % 256) == 0) {
+            ops.record_convrot256_bf16(b, mid, mid_r, total_rows, cfg_.ff_dim);
+            b.barrier();
+            w2_in = mid_r;
+          }
+          blk.w2.record(b, ops, w2_in, u, total_rows);
+          b.barrier();
+          ops.record_gated_add_bf16(b, h, u, vk_ops::whole(blk.scale2), total_rows, d, false);
+          b.barrier();
+        }
+      }
+
+      {
+        auto sc = arena.scope();
+        const vk::BufferBinding u = arena.alloc(std::size_t(total_rows) * d * 2u);
+        const vk::BufferBinding d_proj = arena.alloc(std::size_t(total_rows) * cfg_.proj_dim * 2u);
+        const auto nw = vk_ops::whole(norm_out_w_), nb = vk_ops::whole(norm_out_b_);
+        ops.record_layernorm_bf16(b, h, &nw, &nb, nullptr, nullptr, nullptr, nullptr, u, {total_rows, d, cfg_.eps});
+        b.barrier();
+        proj_out_.record(b, ops, u, d_proj, total_rows);
+        b.barrier();
+
+        for (int bi = 0; bi < B; ++bi) {
+          const TileDesc& td = tiles[tile_idx + std::size_t(bi)];
+          ops.record_vae_unpatch_blend(b, &d_proj, canvas_b, wsum_b, nullptr, nullptr,
+                                       {0, bi * rows_per_tile, cfg_.proj_dim, cfg_.ratio_t, cfg_.patch_size, th_lat,
+                                        tw_lat, td.py0, td.px0, H, W, td.oy_prev, td.oy_next, td.ox_prev, td.ox_next,
+                                        part0_len, part1_len, f0_base, f1_base, 0});
+          b.barrier();
+        }
+      }
+
+      if (last_batch_in_chunk) {
+        ops.record_vae_unpatch_blend(b, nullptr, canvas_b, wsum_b, nullptr, nullptr,
+                                     {2, 0, 0, 1, 1, 0, 0, 0, 0, H, W, 0, 0, 0, 0, 0, 0, 0, 0, kept_n});
+        b.barrier();
+        if (still) {
+          ops.record_vae_unpatch_blend(b, nullptr, canvas_b, wsum_b, nullptr, &rgba_b,
+                                       {1, 0, 0, 1, 1, 0, 0, 0, 0, H, W, 0, 0, 0, 0, 1, 0, 0, 1, 0});
+          emitted_frames = 1;
+        } else {
+          if (part0_len > 0) {
+            const int ext = (prev_ov_f > 0) ? std::min({prev_ov_f, part0_len, k_frame_overlap}) : 0;
+            const int emit = std::min(part0_len, std::max(0, out_f - emitted_frames));
+            if (emit > 0) {
+              ops.record_vae_unpatch_blend(
+                  b, nullptr, canvas_b, wsum_b, ext > 0 ? &prev_b : nullptr, &rgba_b,
+                  {1, 0, 0, 1, 1, 0, 0, 0, 0, H, W, 0, 0, 0, 0, emit, ext, 0, 1,
+                   static_cast<int>(std::size_t(emitted_frames) * frame_hw)});
+              emitted_frames += emit;
+            }
+            prev_ov_f = 0;
+          }
+          if (part1_len > 0) {
+            if (ch == num_chunks - 1) {
+              const int emit = std::min(part1_len, std::max(0, out_f - emitted_frames));
+              if (emit > 0) {
+                b.barrier();
+                ops.record_vae_unpatch_blend(
+                    b, nullptr, canvas_b, wsum_b, nullptr, &rgba_b,
+                    {1, 0, 0, 1, 1, 0, 0, 0, 0, H, W, 0, 0, 0, 0, emit, 0, part0_len, 1,
+                     static_cast<int>(std::size_t(emitted_frames) * frame_hw)});
+                emitted_frames += emit;
+              }
+            } else {
+              const std::size_t ov_bytes = std::size_t(part1_len) * frame_elems * sizeof(float);
+              b.compute_to_transfer_barrier();
+              b.copy_buffer_raw({&d_canvas, std::size_t(part0_len) * frame_elems * sizeof(float), ov_bytes},
+                                {&d_prev_ov, 0, ov_bytes}, ov_bytes);
+              b.transfer_to_compute_barrier();
+              prev_ov_f = part1_len;
+            }
+          }
+        }
+      }
+      b.submit();
+
+      first_batch_in_chunk = false;
+      tile_idx += std::size_t(B);
     }
-    if (part1_len > 0) {
-      prev_ov.assign(canvas.begin() + static_cast<std::ptrdiff_t>(std::size_t(part0_len) * frame_elems),
-                     canvas.begin() +
-                         static_cast<std::ptrdiff_t>(std::size_t(part0_len + part1_len) * frame_elems));
-      prev_ov_f = part1_len;
-    }
-    if (ch == num_chunks - 1 && prev_ov_f > 0) {
-      const int emit = std::min(prev_ov_f, std::max(0, out_f - static_cast<int>(all_frames.size() / frame_elems)));
-      all_frames.insert(all_frames.end(), prev_ov.begin(),
-                        prev_ov.begin() + static_cast<std::ptrdiff_t>(std::size_t(emit) * frame_elems));
-      prev_ov_f = 0;
-    }
+    if (still) break;
   }
 
-  const int final_f = static_cast<int>(all_frames.size() / frame_elems);
-  std::vector<std::uint8_t> rgb(std::size_t(final_f) * std::size_t(H) * W * 3u);
-  const std::size_t hw = std::size_t(H) * W;
-  for (int f = 0; f < final_f; ++f) {
-    const float* fp = all_frames.data() + std::size_t(f) * frame_elems;
-    std::uint8_t* dst = rgb.data() + std::size_t(f) * hw * 3u;
-    for (std::size_t i = 0; i < hw; ++i) {
-      for (int ci = 0; ci < 3; ++ci) {
-        const float v = std::clamp(fp[std::size_t(ci) * hw + i] * k_imagenet_std[ci] + k_imagenet_mean[ci], 0.0f, 1.0f);
-        dst[i * 3u + ci] = static_cast<std::uint8_t>(std::lrint(v * 255.0f));
-      }
-    }
+  const std::size_t total_pixels = std::size_t(emitted_frames) * frame_hw;
+  std::vector<std::uint32_t> rgba(total_pixels);
+  d_rgba.download(ctx, rgba.data(), total_pixels * sizeof(std::uint32_t));
+  std::vector<std::uint8_t> rgb(total_pixels * 3u);
+  for (std::size_t i = 0; i < total_pixels; ++i) {
+    const std::uint32_t px = rgba[i];
+    rgb[i * 3u + 0u] = static_cast<std::uint8_t>(px & 0xFFu);
+    rgb[i * 3u + 1u] = static_cast<std::uint8_t>((px >> 8u) & 0xFFu);
+    rgb[i * 3u + 2u] = static_cast<std::uint8_t>((px >> 16u) & 0xFFu);
   }
   return rgb;
 }
@@ -870,6 +900,7 @@ VideoEncoder VideoEncoder::load(vk::Context& ctx, const std::filesystem::path& p
 }
 
 VideoEncoder VideoEncoder::load(vk::Context& ctx, const Safetensors& st) {
+  auto up = ctx.batch_uploads();
   if (!VideoEncoderConfig::matches(st)) {
     throw std::runtime_error(st.path().string() + ": not an H3 Video VAE encoder checkpoint");
   }

@@ -1727,13 +1727,18 @@ int run(const std::vector<std::string>& args) {
     std::vector<float> audio_pcm;
     int audio_samples = 0, audio_rate = 32000;
     double avae_ms = 0.0;
+    double avae_load_ms = 0.0;
     if (decode_enabled && stop_after_step == 0 && !audio_vae_path.empty() && run_audio && audio_t > 0) {
-      const auto ta0 = std::chrono::steady_clock::now();
+      const auto tal0 = std::chrono::steady_clock::now();
       const auto adec = h3_audio_vae_vk::Decoder::load(ctx, audio_vae_path);
+      avae_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tal0).count();
+      const auto ta0 = std::chrono::steady_clock::now();
       audio_pcm = adec.decode_pcm(ctx, ops, a_lat, audio_t);
       audio_samples = audio_t * adec.config().step_samples;
       audio_rate = adec.config().sample_rate;
       avae_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
+      ctx.record_profile_sample("audio_vae_load", avae_load_ms);
+      ctx.record_profile_sample("audio_vae_decode", avae_ms);
       if (!dub_path.empty() && is_video_ext) {
         engine::remux_video_with_audio(dub_path, audio_pcm.data(), audio_samples, audio_rate, output, meta_str);
         write_sidecar_if_requested(metadata_mode, output, render_meta);
@@ -1773,7 +1778,8 @@ int run(const std::vector<std::string>& args) {
         preview_sess.base.dit_ms = run_ms;
         preview_sess.emit(TELA_STAGE_DECODE_START);
       }
-      const auto tv0 = std::chrono::steady_clock::now();
+      double vae_load_ms = 0.0;
+      double vae_decode_ms = 0.0;
       int fw = 0, fh = 0, out_frames = frames;
       std::vector<std::uint8_t> all_rgb;
       const bool is_3d_vae = [&]() {
@@ -1781,16 +1787,22 @@ int run(const std::vector<std::string>& args) {
         return h3_vae_vk::VideoConfig::matches(vst);
       }();
       if (is_3d_vae) {
+        const auto tl0 = std::chrono::steady_clock::now();
         const auto vdec = h3_vae_vk::VideoDecoder::load(ctx, vae_path);
+        vae_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
         fw = lw * vdec.config().patch_size;
         fh = lh * vdec.config().patch_size;
         out_frames = is_image_extension(out_ext)
                          ? 1
                          : h3_vae_vk::VideoDecoder::output_frames(h3_lat_t, vdec.config().clip_length,
                                                                   vdec.config().token_drop, vdec.config().ratio_t);
+        const auto td0 = std::chrono::steady_clock::now();
         all_rgb = vdec.decode_rgb24(ctx, ops, lat, is_image_extension(out_ext) ? 1 : h3_lat_t, lh, lw);
+        vae_decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
       } else {
+        const auto tl0 = std::chrono::steady_clock::now();
         const auto dec = h3_vae_vk::ImageDecoder::load(ctx, vae_path);
+        vae_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
         fw = lw * dec.config().patch_size;
         fh = lh * dec.config().patch_size;
         const int dec_f = is_image_extension(out_ext) ? 1 : h3_lat_t;
@@ -1798,6 +1810,7 @@ int run(const std::vector<std::string>& args) {
         const std::size_t hw = std::size_t(lh) * std::size_t(lw);
         all_rgb.reserve(std::size_t(dec_f) * std::size_t(fw) * std::size_t(fh) * 3u);
         std::vector<float> frame_lat(std::size_t(lat_c) * hw);
+        const auto td0 = std::chrono::steady_clock::now();
         for (int f = 0; f < dec_f; ++f) {
           for (int c = 0; c < lat_c; ++c) {
             std::copy_n(lat.data() + (std::size_t(c) * h3_lat_t + f) * hw, hw, frame_lat.data() + std::size_t(c) * hw);
@@ -1805,7 +1818,13 @@ int run(const std::vector<std::string>& args) {
           const auto rgb = dec.decode_rgb24(ctx, ops, frame_lat, lh, lw);
           all_rgb.insert(all_rgb.end(), rgb.begin(), rgb.end());
         }
+        vae_decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
       }
+      ctx.record_profile_sample("video_vae_load", vae_load_ms);
+      ctx.record_profile_sample("video_vae_decode", vae_decode_ms);
+      ctx.dump_profile("render:h3:decode");
+      const double vae_ms = vae_decode_ms;
+      (void)avae_load_ms;
 
       if (canvas_media && !full_pixel_mask.empty()) {
         if (crop_plan.active) {
@@ -1833,7 +1852,6 @@ int run(const std::vector<std::string>& args) {
         fw = up_w;
       }
 
-      const double vae_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
       const double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_total0).count();
       if (preview_sess.hud) {
         preview_sess.base.dit_ms = run_ms;

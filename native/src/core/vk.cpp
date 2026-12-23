@@ -3,6 +3,7 @@
 #include "core/os.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <format>
@@ -151,6 +152,7 @@ DeviceInfo query_device_info(VkPhysicalDevice phys, int index, std::uint32_t com
   const auto exts = device_extensions(phys);
   info.has_memory_budget = has_extension(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
   info.has_coop_mat = has_extension(exts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+  info.has_push_descriptor = has_extension(exts, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
 
   VkPhysicalDeviceDriverProperties driver_props{};
   driver_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
@@ -356,6 +358,7 @@ Context::Context(int device_index, bool enable_validation) {
   if (device_index < 0) throw std::invalid_argument("vulkan: device index must be non-negative");
 
   const bool want_val = enable_validation || env_flag_enabled("TELA_VK_VALIDATION");
+  profile_active_ = env_flag_enabled("TELA_VK_PROFILE");
   try {
     instance_ = create_instance(want_val, validation_active_);
     if (validation_active_) messenger_ = create_messenger(instance_);
@@ -394,6 +397,8 @@ Context::Context(int device_index, bool enable_validation) {
 
     std::vector<const char*> dev_exts;
     if (info_.has_memory_budget) dev_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    const bool enable_push_desc = info_.has_push_descriptor;
+    if (enable_push_desc) dev_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
 
     const bool enable_fp16 = info_.has_fp16 && info_.has_storage_16bit && info_.api_version >= VK_API_VERSION_1_2;
     const bool enable_cm = info_.has_coop_mat && (info_.has_coop_mat_fp16 || info_.has_coop_mat_int8) && enable_fp16;
@@ -429,6 +434,11 @@ Context::Context(int device_index, bool enable_validation) {
     TELA_VK_CHECK(vkCreateDevice(physical_, &dci, nullptr, &device_));
     info_.fp16_enabled = enable_fp16;
     info_.coop_mat_enabled = enable_cm;
+    if (enable_push_desc) {
+      pfn_push_desc_ = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
+          vkGetDeviceProcAddr(device_, "vkCmdPushDescriptorSetKHR"));
+      info_.push_descriptor_enabled = (pfn_push_desc_ != nullptr);
+    }
     vkGetDeviceQueue(device_, family, 0, &queue_);
 
     VkCommandPoolCreateInfo pci{};
@@ -464,9 +474,17 @@ Context::Context(Context&& other) noexcept
       pool_(std::exchange(other.pool_, VK_NULL_HANDLE)),
       cmd_(std::exchange(other.cmd_, VK_NULL_HANDLE)),
       fence_(std::exchange(other.fence_, VK_NULL_HANDLE)),
+      pfn_push_desc_(std::exchange(other.pfn_push_desc_, nullptr)),
+      upload_staging_(std::exchange(other.upload_staging_, StagingBuf{})),
+      readback_staging_(std::exchange(other.readback_staging_, StagingBuf{})),
+      upload_cursor_(std::exchange(other.upload_cursor_, 0)),
+      upload_batch_depth_(std::exchange(other.upload_batch_depth_, 0)),
+      upload_cmd_open_(std::exchange(other.upload_cmd_open_, false)),
       info_(std::move(other.info_)),
       validation_active_(std::exchange(other.validation_active_, false)),
-      cmd_recording_(std::exchange(other.cmd_recording_, false)) {}
+      profile_active_(std::exchange(other.profile_active_, false)),
+      cmd_recording_(std::exchange(other.cmd_recording_, false)),
+      profile_entries_(std::move(other.profile_entries_)) {}
 
 Context& Context::operator=(Context&& other) noexcept {
   if (this != &other) {
@@ -479,9 +497,17 @@ Context& Context::operator=(Context&& other) noexcept {
     pool_ = std::exchange(other.pool_, VK_NULL_HANDLE);
     cmd_ = std::exchange(other.cmd_, VK_NULL_HANDLE);
     fence_ = std::exchange(other.fence_, VK_NULL_HANDLE);
+    pfn_push_desc_ = std::exchange(other.pfn_push_desc_, nullptr);
+    upload_staging_ = std::exchange(other.upload_staging_, StagingBuf{});
+    readback_staging_ = std::exchange(other.readback_staging_, StagingBuf{});
+    upload_cursor_ = std::exchange(other.upload_cursor_, 0);
+    upload_batch_depth_ = std::exchange(other.upload_batch_depth_, 0);
+    upload_cmd_open_ = std::exchange(other.upload_cmd_open_, false);
     info_ = std::move(other.info_);
     validation_active_ = std::exchange(other.validation_active_, false);
+    profile_active_ = std::exchange(other.profile_active_, false);
     cmd_recording_ = std::exchange(other.cmd_recording_, false);
+    profile_entries_ = std::move(other.profile_entries_);
   }
   return *this;
 }
@@ -490,9 +516,200 @@ Context Context::create(int device_index, bool enable_validation) {
   return Context(device_index, enable_validation);
 }
 
-void Context::reset() noexcept {
+void Context::destroy_staging(StagingBuf& sb) noexcept {
   if (device_ != VK_NULL_HANDLE) {
+    if (sb.mapped && sb.memory != VK_NULL_HANDLE) vkUnmapMemory(device_, sb.memory);
+    if (sb.buffer != VK_NULL_HANDLE) vkDestroyBuffer(device_, sb.buffer, nullptr);
+    if (sb.memory != VK_NULL_HANDLE) vkFreeMemory(device_, sb.memory, nullptr);
+  }
+  sb = StagingBuf{};
+}
+
+void Context::ensure_staging(StagingBuf& sb, std::size_t min_bytes, bool readback) {
+  constexpr std::size_t k_min_staging = std::size_t(4) << 20;
+  constexpr std::size_t k_max_staging = std::size_t(32) << 20;
+  const std::size_t target = std::clamp(std::max(min_bytes, k_min_staging), k_min_staging, k_max_staging);
+  if (sb.buffer != VK_NULL_HANDLE && sb.size >= target) return;
+  if (sb.buffer != VK_NULL_HANDLE) {
+    if (upload_cmd_open_) flush_uploads();
+    destroy_staging(sb);
+  }
+  VkBufferCreateInfo bci{};
+  bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  bci.size = static_cast<VkDeviceSize>(target);
+  bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  try {
+    TELA_VK_CHECK(vkCreateBuffer(device_, &bci, nullptr, &sb.buffer));
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, sb.buffer, &req);
+    const VkMemoryPropertyFlags required =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkMemoryPropertyFlags preferred =
+        readback ? VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : VkMemoryPropertyFlags(0);
+    const std::uint32_t mem_type = find_memory_type(req.memoryTypeBits, required, preferred);
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = mem_type;
+    TELA_VK_CHECK(vkAllocateMemory(device_, &mai, nullptr, &sb.memory));
+    TELA_VK_CHECK(vkBindBufferMemory(device_, sb.buffer, sb.memory, 0));
+    TELA_VK_CHECK(vkMapMemory(device_, sb.memory, 0, static_cast<VkDeviceSize>(target), 0, &sb.mapped));
+    sb.size = target;
+  } catch (...) {
+    destroy_staging(sb);
+    throw;
+  }
+}
+
+void Context::UploadScope::flush() {
+  if (ctx) {
+    if (ctx->upload_batch_depth_ > 0) --ctx->upload_batch_depth_;
+    if (ctx->upload_batch_depth_ == 0) ctx->flush_uploads();
+    ctx = nullptr;
+  }
+}
+
+void Context::UploadScope::finish_noexcept() noexcept {
+  if (!ctx) return;
+  try {
+    flush();
+  } catch (...) {
+    if (ctx) {
+      ctx->upload_batch_depth_ = 0;
+      if (ctx->upload_cmd_open_) {
+        ctx->abort_commands();
+        ctx->upload_cmd_open_ = false;
+        ctx->upload_cursor_ = 0;
+      }
+      ctx = nullptr;
+    }
+  }
+}
+
+Context::UploadScope Context::batch_uploads() {
+  ++upload_batch_depth_;
+  return UploadScope(this);
+}
+
+void Context::flush_uploads() {
+  if (!upload_cmd_open_) return;
+  cmd_barrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+  upload_cmd_open_ = false;
+  upload_cursor_ = 0;
+  submit_and_wait();
+}
+
+void Context::staged_upload(VkBuffer dst, std::size_t dst_offset, const void* src, std::size_t bytes) {
+  if (bytes == 0) return;
+  ensure_staging(upload_staging_, bytes, false);
+  const auto* src_b = static_cast<const std::byte*>(src);
+  std::size_t remaining = bytes;
+  std::size_t cur_dst = dst_offset;
+  while (remaining > 0) {
+    const std::size_t aligned_off = (upload_cursor_ + 15u) & ~std::size_t(15u);
+    if (aligned_off >= upload_staging_.size || (upload_batch_depth_ > 0 && remaining <= upload_staging_.size &&
+                                                aligned_off + remaining > upload_staging_.size)) {
+      flush_uploads();
+    }
+    const std::size_t off = (upload_cursor_ + 15u) & ~std::size_t(15u);
+    const std::size_t chunk = std::min(remaining, upload_staging_.size - off);
+    std::memcpy(static_cast<std::byte*>(upload_staging_.mapped) + off, src_b, chunk);
+    if (!upload_cmd_open_) {
+      if (cmd_recording_) throw std::logic_error("vulkan: staged_upload while command buffer recording");
+      TELA_VK_CHECK(vkResetCommandBuffer(cmd_, 0));
+      VkCommandBufferBeginInfo bi{};
+      bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+      TELA_VK_CHECK(vkBeginCommandBuffer(cmd_, &bi));
+      cmd_recording_ = true;
+      upload_cmd_open_ = true;
+    }
+    VkBufferCopy region{};
+    region.srcOffset = static_cast<VkDeviceSize>(off);
+    region.dstOffset = static_cast<VkDeviceSize>(cur_dst);
+    region.size = static_cast<VkDeviceSize>(chunk);
+    vkCmdCopyBuffer(cmd_, upload_staging_.buffer, dst, 1, &region);
+    upload_cursor_ = off + chunk;
+    src_b += chunk;
+    cur_dst += chunk;
+    remaining -= chunk;
+    if (upload_batch_depth_ == 0 || remaining > 0) {
+      flush_uploads();
+    }
+  }
+}
+
+void Context::staged_download(VkBuffer src, std::size_t src_offset, void* dst, std::size_t bytes) {
+  if (bytes == 0) return;
+  if (upload_cmd_open_) flush_uploads();
+  ensure_staging(readback_staging_, bytes, true);
+  auto* dst_b = static_cast<std::byte*>(dst);
+  std::size_t remaining = bytes;
+  std::size_t cur_src = src_offset;
+  while (remaining > 0) {
+    const std::size_t chunk = std::min(remaining, readback_staging_.size);
+    run_commands([&](VkCommandBuffer cmd) {
+      VkBufferCopy region{};
+      region.srcOffset = static_cast<VkDeviceSize>(cur_src);
+      region.dstOffset = 0;
+      region.size = static_cast<VkDeviceSize>(chunk);
+      vkCmdCopyBuffer(cmd, src, readback_staging_.buffer, 1, &region);
+      cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                  VK_ACCESS_HOST_READ_BIT);
+    });
+    std::memcpy(dst_b, readback_staging_.mapped, chunk);
+    dst_b += chunk;
+    cur_src += chunk;
+    remaining -= chunk;
+  }
+}
+
+void Context::record_profile_sample(std::string_view label, double ms) noexcept {
+  if (!profile_active_) return;
+  for (auto& e : profile_entries_) {
+    if (e.label == label) {
+      e.total_ms += ms;
+      ++e.calls;
+      return;
+    }
+  }
+  try {
+    profile_entries_.push_back({std::string(label), ms, 1});
+  } catch (...) {
+  }
+}
+
+void Context::dump_profile(std::string_view header) noexcept {
+  if (!profile_active_ || profile_entries_.empty()) return;
+  std::vector<ProfileEntry> sorted = profile_entries_;
+  std::sort(sorted.begin(), sorted.end(),
+            [](const ProfileEntry& a, const ProfileEntry& b) { return a.total_ms > b.total_ms; });
+  double total = 0.0;
+  for (const auto& e : sorted) total += e.total_ms;
+  std::fprintf(stderr, "[tela:vk:profile] %.*s (total=%.2f ms)\n", int(header.size()), header.data(), total);
+  for (const auto& e : sorted) {
+    const double pct = total > 0.0 ? (100.0 * e.total_ms / total) : 0.0;
+    std::fprintf(stderr, "  %-28s %8.2f ms (%5.1f%%, %llu calls)\n", e.label.c_str(), e.total_ms, pct,
+                 static_cast<unsigned long long>(e.calls));
+  }
+  profile_entries_.clear();
+}
+
+void Context::reset() noexcept {
+  if (profile_active_ && !profile_entries_.empty()) dump_profile("context");
+  if (device_ != VK_NULL_HANDLE) {
+    if (upload_cmd_open_) {
+      abort_commands();
+      upload_cmd_open_ = false;
+      upload_cursor_ = 0;
+    }
     (void)vkDeviceWaitIdle(device_);
+    destroy_staging(upload_staging_);
+    destroy_staging(readback_staging_);
     if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
     if (pool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, pool_, nullptr);
     vkDestroyDevice(device_, nullptr);
@@ -507,8 +724,14 @@ void Context::reset() noexcept {
   pool_ = VK_NULL_HANDLE;
   cmd_ = VK_NULL_HANDLE;
   fence_ = VK_NULL_HANDLE;
+  pfn_push_desc_ = nullptr;
+  upload_cursor_ = 0;
+  upload_batch_depth_ = 0;
+  upload_cmd_open_ = false;
   validation_active_ = false;
+  profile_active_ = false;
   cmd_recording_ = false;
+  profile_entries_.clear();
 }
 
 std::uint32_t Context::find_memory_type(std::uint32_t type_bits, VkMemoryPropertyFlags required,
@@ -559,6 +782,7 @@ MemoryInfo Context::memory_info() const noexcept {
 
 void Context::begin_commands() {
   if (!valid()) throw std::logic_error("vulkan: begin_commands on empty context");
+  if (upload_cmd_open_) flush_uploads();
   if (cmd_recording_) throw std::logic_error("vulkan: command buffer already recording");
   TELA_VK_CHECK(vkResetCommandBuffer(cmd_, 0));
   VkCommandBufferBeginInfo bi{};
@@ -710,9 +934,7 @@ void Buffer::upload(Context& ctx, const void* src, std::size_t bytes, std::size_
     std::memcpy(static_cast<std::byte*>(mapped_) + dst_offset, src, bytes);
     return;
   }
-  Buffer staging(ctx, bytes, MemoryUsage::host_upload);
-  std::memcpy(staging.mapped(), src, bytes);
-  copy_from(ctx, staging, bytes, dst_offset, 0);
+  ctx.staged_upload(buffer_, dst_offset, src, bytes);
 }
 
 void Buffer::download(Context& ctx, void* dst, std::size_t bytes, std::size_t src_offset) const {
@@ -721,12 +943,11 @@ void Buffer::download(Context& ctx, void* dst, std::size_t bytes, std::size_t sr
   if (src_offset > size_bytes_ || bytes > size_bytes_ - src_offset)
     throw std::out_of_range("vulkan: Buffer::download out of bounds");
   if (mapped_ != nullptr) {
+    ctx.flush_uploads();
     std::memcpy(dst, static_cast<const std::byte*>(mapped_) + src_offset, bytes);
     return;
   }
-  Buffer staging(ctx, bytes, MemoryUsage::host_readback);
-  staging.copy_from(ctx, *this, bytes, 0, src_offset);
-  std::memcpy(dst, staging.mapped(), bytes);
+  ctx.staged_download(buffer_, src_offset, dst, bytes);
 }
 
 void Buffer::copy_from(Context& ctx, const Buffer& src, std::size_t bytes, std::size_t dst_offset,
@@ -771,8 +992,13 @@ void Buffer::fill_zero(Context& ctx, std::size_t bytes, std::size_t offset) {
 
 ComputePipeline::ComputePipeline(Context& ctx, std::span<const std::uint32_t> spirv_words,
                                  std::uint32_t storage_buffer_count, std::uint32_t push_constant_bytes,
-                                 std::string_view entry, std::uint32_t max_sets)
-    : device_(ctx.device()), binding_count_(storage_buffer_count), push_bytes_(push_constant_bytes) {
+                                 std::string_view entry, std::uint32_t max_sets, std::uint32_t spec_local_x)
+    : device_(ctx.device()),
+      pfn_push_desc_(ctx.cmd_push_descriptor_set()),
+      binding_count_(storage_buffer_count),
+      push_bytes_(push_constant_bytes),
+      use_push_desc_(ctx.info().push_descriptor_enabled && pfn_push_desc_ != nullptr && storage_buffer_count > 0 &&
+                     storage_buffer_count <= 16u) {
   if (!ctx.valid()) throw std::logic_error("vulkan: ComputePipeline created on empty context");
   if (spirv_words.empty()) throw std::invalid_argument("vulkan: empty SPIR-V module");
   if (max_sets == 0) throw std::invalid_argument("vulkan: max_sets must be positive");
@@ -791,6 +1017,8 @@ ComputePipeline::ComputePipeline(Context& ctx, std::span<const std::uint32_t> sp
 
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.flags = use_push_desc_ ? VkDescriptorSetLayoutCreateFlags(VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR)
+                                 : VkDescriptorSetLayoutCreateFlags(0);
     dslci.bindingCount = storage_buffer_count;
     dslci.pBindings = bindings.empty() ? nullptr : bindings.data();
     TELA_VK_CHECK(vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &set_layout_));
@@ -814,6 +1042,13 @@ ComputePipeline::ComputePipeline(Context& ctx, std::span<const std::uint32_t> sp
     smci.pCode = spirv_words.data();
     TELA_VK_CHECK(vkCreateShaderModule(device_, &smci, nullptr, &shader_));
 
+    VkSpecializationMapEntry spec_entry{0u, 0u, sizeof(std::uint32_t)};
+    VkSpecializationInfo spec_info{};
+    spec_info.mapEntryCount = 1u;
+    spec_info.pMapEntries = &spec_entry;
+    spec_info.dataSize = sizeof(std::uint32_t);
+    spec_info.pData = &spec_local_x;
+
     const std::string entry_name(entry);
     VkComputePipelineCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -821,11 +1056,12 @@ ComputePipeline::ComputePipeline(Context& ctx, std::span<const std::uint32_t> sp
     cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpci.stage.module = shader_;
     cpci.stage.pName = entry_name.c_str();
+    if (spec_local_x > 0u) cpci.stage.pSpecializationInfo = &spec_info;
     cpci.layout = layout_;
     TELA_VK_CHECK(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline_));
 
     slab_sets_ = max_sets;
-    if (storage_buffer_count > 0) allocate_descriptor_slab(max_sets);
+    if (storage_buffer_count > 0 && !use_push_desc_) allocate_descriptor_slab(max_sets);
   } catch (...) {
     reset();
     throw;
@@ -861,6 +1097,7 @@ ComputePipeline::~ComputePipeline() noexcept { reset(); }
 
 ComputePipeline::ComputePipeline(ComputePipeline&& other) noexcept
     : device_(std::exchange(other.device_, VK_NULL_HANDLE)),
+      pfn_push_desc_(std::exchange(other.pfn_push_desc_, nullptr)),
       set_layout_(std::exchange(other.set_layout_, VK_NULL_HANDLE)),
       layout_(std::exchange(other.layout_, VK_NULL_HANDLE)),
       shader_(std::exchange(other.shader_, VK_NULL_HANDLE)),
@@ -870,12 +1107,14 @@ ComputePipeline::ComputePipeline(ComputePipeline&& other) noexcept
       slab_sets_(std::exchange(other.slab_sets_, 64)),
       next_set_(std::exchange(other.next_set_, 0)),
       binding_count_(std::exchange(other.binding_count_, 0)),
-      push_bytes_(std::exchange(other.push_bytes_, 0)) {}
+      push_bytes_(std::exchange(other.push_bytes_, 0)),
+      use_push_desc_(std::exchange(other.use_push_desc_, false)) {}
 
 ComputePipeline& ComputePipeline::operator=(ComputePipeline&& other) noexcept {
   if (this != &other) {
     reset();
     device_ = std::exchange(other.device_, VK_NULL_HANDLE);
+    pfn_push_desc_ = std::exchange(other.pfn_push_desc_, nullptr);
     set_layout_ = std::exchange(other.set_layout_, VK_NULL_HANDLE);
     layout_ = std::exchange(other.layout_, VK_NULL_HANDLE);
     shader_ = std::exchange(other.shader_, VK_NULL_HANDLE);
@@ -886,6 +1125,7 @@ ComputePipeline& ComputePipeline::operator=(ComputePipeline&& other) noexcept {
     next_set_ = std::exchange(other.next_set_, 0);
     binding_count_ = std::exchange(other.binding_count_, 0);
     push_bytes_ = std::exchange(other.push_bytes_, 0);
+    use_push_desc_ = std::exchange(other.use_push_desc_, false);
   }
   return *this;
 }
@@ -901,6 +1141,7 @@ void ComputePipeline::reset() noexcept {
     if (set_layout_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
   }
   device_ = VK_NULL_HANDLE;
+  pfn_push_desc_ = nullptr;
   set_layout_ = VK_NULL_HANDLE;
   layout_ = VK_NULL_HANDLE;
   shader_ = VK_NULL_HANDLE;
@@ -911,6 +1152,7 @@ void ComputePipeline::reset() noexcept {
   next_set_ = 0;
   binding_count_ = 0;
   push_bytes_ = 0;
+  use_push_desc_ = false;
 }
 
 void ComputePipeline::reset_descriptors() { next_set_ = 0; }
@@ -925,8 +1167,18 @@ VkDescriptorSet ComputePipeline::write_descriptors(std::span<const BufferBinding
     allocate_descriptor_slab(std::max<std::uint32_t>(slab_sets_, 64u));
   }
   const VkDescriptorSet set = sets_[next_set_++];
-  std::vector<VkDescriptorBufferInfo> buf_infos(binding_count_);
-  std::vector<VkWriteDescriptorSet> writes(binding_count_);
+  std::array<VkDescriptorBufferInfo, 16> stack_infos{};
+  std::array<VkWriteDescriptorSet, 16> stack_writes{};
+  std::vector<VkDescriptorBufferInfo> heap_infos;
+  std::vector<VkWriteDescriptorSet> heap_writes;
+  VkDescriptorBufferInfo* buf_infos = stack_infos.data();
+  VkWriteDescriptorSet* writes = stack_writes.data();
+  if (binding_count_ > 16u) {
+    heap_infos.resize(binding_count_);
+    heap_writes.resize(binding_count_);
+    buf_infos = heap_infos.data();
+    writes = heap_writes.data();
+  }
   for (std::uint32_t i = 0; i < binding_count_; ++i) {
     if (!bindings[i].buffer || !bindings[i].buffer->valid()) {
       throw std::invalid_argument(std::format("vulkan: null buffer at binding {}", i));
@@ -934,6 +1186,7 @@ VkDescriptorSet ComputePipeline::write_descriptors(std::span<const BufferBinding
     buf_infos[i].buffer = bindings[i].buffer->handle();
     buf_infos[i].offset = static_cast<VkDeviceSize>(bindings[i].offset);
     buf_infos[i].range = static_cast<VkDeviceSize>(bindings[i].range);
+    writes[i] = {};
     writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[i].dstSet = set;
     writes[i].dstBinding = i;
@@ -941,7 +1194,7 @@ VkDescriptorSet ComputePipeline::write_descriptors(std::span<const BufferBinding
     writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[i].pBufferInfo = &buf_infos[i];
   }
-  vkUpdateDescriptorSets(device_, binding_count_, writes.data(), 0, nullptr);
+  vkUpdateDescriptorSets(device_, binding_count_, writes, 0, nullptr);
   return set;
 }
 
@@ -956,8 +1209,31 @@ void ComputePipeline::record_dispatch(VkCommandBuffer cmd, std::span<const Buffe
   }
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
   if (binding_count_ > 0) {
-    const VkDescriptorSet set = write_descriptors(bindings);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set, 0, nullptr);
+    if (use_push_desc_) {
+      if (bindings.size() != binding_count_) {
+        throw std::invalid_argument(std::format("vulkan: expected {} buffer bindings, got {}", binding_count_,
+                                                bindings.size()));
+      }
+      std::array<VkDescriptorBufferInfo, 16> buf_infos{};
+      std::array<VkWriteDescriptorSet, 16> writes{};
+      for (std::uint32_t i = 0; i < binding_count_; ++i) {
+        if (!bindings[i].buffer || !bindings[i].buffer->valid()) {
+          throw std::invalid_argument(std::format("vulkan: null buffer at binding {}", i));
+        }
+        buf_infos[i].buffer = bindings[i].buffer->handle();
+        buf_infos[i].offset = static_cast<VkDeviceSize>(bindings[i].offset);
+        buf_infos[i].range = static_cast<VkDeviceSize>(bindings[i].range);
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &buf_infos[i];
+      }
+      pfn_push_desc_(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, binding_count_, writes.data());
+    } else {
+      const VkDescriptorSet set = write_descriptors(bindings);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set, 0, nullptr);
+    }
   }
   if (push_bytes > 0) {
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_data);
@@ -1096,21 +1372,45 @@ void Batch::barrier() {
   ctx_.compute_barrier();
 }
 
-void Batch::copy_buffer(BufferBinding src, BufferBinding dst, std::size_t bytes) {
-  if (!active_) throw std::logic_error("vulkan: Batch::copy_buffer after submit");
-  if (bytes == 0) return;
-  if (!src.buffer || !src.buffer->valid() || !dst.buffer || !dst.buffer->valid()) {
-    throw std::invalid_argument("vulkan: Batch::copy_buffer null buffer");
-  }
+void Batch::compute_to_transfer_barrier() {
+  if (!active_) throw std::logic_error("vulkan: Batch::compute_to_transfer_barrier after submit");
   cmd_barrier(ctx_.command_buffer(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+}
+
+void Batch::transfer_to_compute_barrier() {
+  if (!active_) throw std::logic_error("vulkan: Batch::transfer_to_compute_barrier after submit");
+  cmd_barrier(ctx_.command_buffer(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+}
+
+void Batch::copy_buffer_raw(BufferBinding src, BufferBinding dst, std::size_t bytes) {
+  if (!active_) throw std::logic_error("vulkan: Batch::copy_buffer_raw after submit");
+  if (bytes == 0) return;
+  if (!src.buffer || !src.buffer->valid() || !dst.buffer || !dst.buffer->valid()) {
+    throw std::invalid_argument("vulkan: Batch::copy_buffer_raw null buffer");
+  }
   VkBufferCopy region{};
   region.srcOffset = static_cast<VkDeviceSize>(src.offset);
   region.dstOffset = static_cast<VkDeviceSize>(dst.offset);
   region.size = static_cast<VkDeviceSize>(bytes);
   vkCmdCopyBuffer(ctx_.command_buffer(), src.buffer->handle(), dst.buffer->handle(), 1, &region);
-  cmd_barrier(ctx_.command_buffer(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+}
+
+void Batch::fill_zero(BufferBinding dst, std::size_t bytes) {
+  if (!active_) throw std::logic_error("vulkan: Batch::fill_zero after submit");
+  if (bytes == 0) return;
+  if (!dst.buffer || !dst.buffer->valid()) throw std::invalid_argument("vulkan: Batch::fill_zero null buffer");
+  vkCmdFillBuffer(ctx_.command_buffer(), dst.buffer->handle(), static_cast<VkDeviceSize>(dst.offset),
+                  static_cast<VkDeviceSize>(bytes), 0u);
+}
+
+void Batch::copy_buffer(BufferBinding src, BufferBinding dst, std::size_t bytes) {
+  if (!active_) throw std::logic_error("vulkan: Batch::copy_buffer after submit");
+  if (bytes == 0) return;
+  compute_to_transfer_barrier();
+  copy_buffer_raw(src, dst, bytes);
+  transfer_to_compute_barrier();
 }
 
 void Batch::track(ComputePipeline* pipeline) {

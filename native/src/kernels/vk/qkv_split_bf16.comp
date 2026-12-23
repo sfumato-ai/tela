@@ -1,0 +1,126 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufQKV { uint qkv_words[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufRope { vec2 rope_cs[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufQ { uint q_words[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufK { uint k_words[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufV { uint v_words[]; };
+
+layout(push_constant) uniform Push {
+  uint rows;
+  uint heads;
+  uint head_dim;
+  uint rot_pairs;
+  uint tile_rows;
+  float eps;
+  uint flags; // bit 0: head-interleaved [rows, heads, 3, hd], bit 1: qk rmsnorm, bit 2: 3d split-half rope
+} pc;
+
+float lo_bf16(uint word) { return uintBitsToFloat((word & 0xFFFFu) << 16u); }
+float hi_bf16(uint word) { return uintBitsToFloat((word >> 16u) << 16u); }
+
+uint f32_to_bf16_bits(float x) {
+  uint u = floatBitsToUint(x);
+  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+    return (u >> 16u) | 0x0040u;
+  }
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7FFFu + lsb) >> 16u;
+}
+
+shared float s_q[256];
+shared float s_k[256];
+shared float s_red_q[64];
+shared float s_red_k[64];
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint row = gl_WorkGroupID.y;
+  if (h >= pc.heads || row >= pc.rows) return;
+
+  uint tid = gl_LocalInvocationID.x;
+  uint hw = pc.head_dim >> 1u;
+  uint dim_w = pc.heads * hw;
+  uint dst_base = row * dim_w + h * hw;
+
+  bool interleaved = (pc.flags & 1u) != 0u;
+  bool do_norm = (pc.flags & 2u) != 0u;
+  bool do_rope = (pc.flags & 4u) != 0u;
+
+  uint q_src_base = interleaved ? (row * 3u * dim_w + h * 3u * hw) : (row * 3u * dim_w + h * hw);
+  uint k_src_base = interleaved ? (q_src_base + hw) : (q_src_base + dim_w);
+  uint v_src_base = interleaved ? (q_src_base + 2u * hw) : (q_src_base + 2u * dim_w);
+
+  // V needs neither norm nor RoPE — copy packed words directly.
+  for (uint p = tid; p < hw; p += 64u) {
+    v_words[dst_base + p] = qkv_words[v_src_base + p];
+  }
+
+  if (!do_norm && !do_rope) {
+    for (uint p = tid; p < hw; p += 64u) {
+      q_words[dst_base + p] = qkv_words[q_src_base + p];
+      k_words[dst_base + p] = qkv_words[k_src_base + p];
+    }
+    return;
+  }
+
+  float sq_q = 0.0;
+  float sq_k = 0.0;
+  for (uint p = tid; p < hw; p += 64u) {
+    uint qw = qkv_words[q_src_base + p];
+    uint kw = qkv_words[k_src_base + p];
+    float q0 = lo_bf16(qw), q1 = hi_bf16(qw);
+    float k0 = lo_bf16(kw), k1 = hi_bf16(kw);
+    s_q[p * 2u] = q0;
+    s_q[p * 2u + 1u] = q1;
+    s_k[p * 2u] = k0;
+    s_k[p * 2u + 1u] = k1;
+    sq_q = fma(q0, q0, fma(q1, q1, sq_q));
+    sq_k = fma(k0, k0, fma(k1, k1, sq_k));
+  }
+
+  if (do_norm) {
+    s_red_q[tid] = sq_q;
+    s_red_k[tid] = sq_k;
+    barrier();
+    for (uint st = 32u; st > 0u; st >>= 1u) {
+      if (tid < st) {
+        s_red_q[tid] += s_red_q[tid + st];
+        s_red_k[tid] += s_red_k[tid + st];
+      }
+      barrier();
+    }
+    float inv_q = inversesqrt(s_red_q[0] / float(pc.head_dim) + pc.eps);
+    float inv_k = inversesqrt(s_red_k[0] / float(pc.head_dim) + pc.eps);
+    for (uint d = tid; d < pc.head_dim; d += 64u) {
+      s_q[d] *= inv_q;
+      s_k[d] *= inv_k;
+    }
+  }
+  barrier();
+
+  if (do_rope) {
+    uint tok = (pc.tile_rows > 0u) ? (row % pc.tile_rows) : row;
+    uint rope_base = tok * pc.rot_pairs;
+    for (uint p = tid; p < pc.rot_pairs; p += 64u) {
+      vec2 cs = rope_cs[rope_base + p];
+      float qa = s_q[p];
+      float qb = s_q[p + pc.rot_pairs];
+      s_q[p] = fma(qa, cs.x, -qb * cs.y);
+      s_q[p + pc.rot_pairs] = fma(qa, cs.y, qb * cs.x);
+
+      float ka = s_k[p];
+      float kb = s_k[p + pc.rot_pairs];
+      s_k[p] = fma(ka, cs.x, -kb * cs.y);
+      s_k[p + pc.rot_pairs] = fma(ka, cs.y, kb * cs.x);
+    }
+    barrier();
+  }
+
+  for (uint p = tid; p < hw; p += 64u) {
+    q_words[dst_base + p] = f32_to_bf16_bits(s_q[p * 2u]) | (f32_to_bf16_bits(s_q[p * 2u + 1u]) << 16u);
+    k_words[dst_base + p] = f32_to_bf16_bits(s_k[p * 2u]) | (f32_to_bf16_bits(s_k[p * 2u + 1u]) << 16u);
+  }
+}

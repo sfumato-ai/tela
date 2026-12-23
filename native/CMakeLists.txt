@@ -191,6 +191,8 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     gemm_w4a4_bf16
     attn_bf16
     attn_spark_bf16
+    mid_attn_f32
+    qkv_split_bf16
     sampler_f32
     conv2d_bf16
     conv3d_bf16
@@ -201,6 +203,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     groupnorm_bf16
     patchify_bf16
     latent_to_rgb_u8
+    vae_unpatch_blend
   )
   set(_vk_shader_headers "")
   foreach(_sh IN LISTS _vk_shader_names)
@@ -263,6 +266,30 @@ if(_tela_backend_resolved STREQUAL "vulkan")
         VERBATIM
       )
       list(APPEND _vk_shader_headers "${_vk_coop_hdr}")
+      foreach(_csh IN ITEMS gemm_bf16_coop gemm_w8a16_coop attn_bf16_coop conv2d_bf16_coop conv3d_bf16_coop)
+        set(_ccomp "${PROJECT_SOURCE_DIR}/src/kernels/vk/${_csh}.comp")
+        set(_cspv "${_vk_gen_dir}/${_csh}.spv")
+        set(_chdr "${_vk_gen_dir}/vk_${_csh}_spv.h")
+        if(TELA_GLSLC)
+          set(_ccmd ${TELA_GLSLC} --target-env=vulkan1.3 -O -o "${_cspv}" "${_ccomp}")
+        else()
+          set(_ccmd ${TELA_GLSLANG} -V --target-env vulkan1.3 -o "${_cspv}" "${_ccomp}")
+        endif()
+        set(_cval "")
+        if(TELA_SPIRV_VAL)
+          set(_cval COMMAND ${TELA_SPIRV_VAL} --target-env vulkan1.3 "${_cspv}")
+        endif()
+        add_custom_command(
+          OUTPUT "${_chdr}"
+          COMMAND ${_ccmd}
+          ${_cval}
+          COMMAND ${CMAKE_COMMAND} -DIN=${_cspv} -DOUT=${_chdr} -DNAME=${_csh} -P "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+          DEPENDS "${_ccomp}" "${PROJECT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+          COMMENT "Compiling Vulkan cooperative matrix shader ${_csh}.comp -> SPIR-V"
+          VERBATIM
+        )
+        list(APPEND _vk_shader_headers "${_chdr}")
+      endforeach()
     endif()
   endif()
   message(STATUS "tela vulkan cooperative matrix shader: ${_vk_coop_enabled}")

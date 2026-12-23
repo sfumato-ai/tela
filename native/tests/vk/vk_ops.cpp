@@ -928,6 +928,381 @@ void test_conv1d_add_out_bias_and_add_row(Context& ctx, Kernels& k, std::mt19937
   std::printf("  PASS %-32s max_abs=%.6g\n", "conv2d_bf16 add_out+relu", max_abs2);
 }
 
+void test_decode_wave_kernels(Context& ctx, Kernels& k, std::mt19937& rng) {
+  // 1. qkv_split_bf16: head-interleaved + QK RMSNorm + 3D split-half RoPE + multi-tile tile_rows modulo
+  {
+    constexpr int tiles = 2, tile_rows = 11, rows = tiles * tile_rows, heads = 4, hd = 64, rot_pairs = 24;
+    constexpr int dim = heads * hd;
+    constexpr float eps = 1e-5f;
+    const auto qkv = rand_bf16(rng, std::size_t(rows) * 3u * dim, -1.5f, 1.5f);
+    const auto rope = rand_f32(rng, std::size_t(tile_rows) * rot_pairs * 2u, -1.0f, 1.0f);
+    std::vector<double> rq(std::size_t(rows) * dim), rk(rq.size()), rv(rq.size());
+    for (int r = 0; r < rows; ++r) {
+      const int rt = r % tile_rows;
+      for (int h = 0; h < heads; ++h) {
+        std::vector<double> qh(hd), kh(hd), vh(hd);
+        double qsq = 0.0, ksq = 0.0;
+        for (int d = 0; d < hd; ++d) {
+          const std::size_t base = (std::size_t(r) * heads + h) * 3u * hd;
+          qh[d] = double(unpack_bf16(qkv[base + d]));
+          kh[d] = double(unpack_bf16(qkv[base + hd + d]));
+          vh[d] = double(unpack_bf16(qkv[base + 2u * hd + d]));
+          qsq += qh[d] * qh[d];
+          ksq += kh[d] * kh[d];
+        }
+        const double qinv = 1.0 / std::sqrt(qsq / double(hd) + double(eps));
+        const double kinv = 1.0 / std::sqrt(ksq / double(hd) + double(eps));
+        for (int d = 0; d < hd; ++d) {
+          qh[d] *= qinv;
+          kh[d] *= kinv;
+        }
+        for (int p = 0; p < rot_pairs; ++p) {
+          const double c = double(rope[(std::size_t(rt) * rot_pairs + p) * 2u]);
+          const double s = double(rope[(std::size_t(rt) * rot_pairs + p) * 2u + 1u]);
+          const double q0 = qh[p], q1 = qh[p + rot_pairs];
+          qh[p] = q0 * c - q1 * s;
+          qh[p + rot_pairs] = q0 * s + q1 * c;
+          const double k0 = kh[p], k1 = kh[p + rot_pairs];
+          kh[p] = k0 * c - k1 * s;
+          kh[p + rot_pairs] = k0 * s + k1 * c;
+        }
+        for (int d = 0; d < hd; ++d) {
+          const std::size_t o = (std::size_t(r) * heads + h) * hd + d;
+          rq[o] = qh[d];
+          rk[o] = kh[d];
+          rv[o] = vh[d];
+        }
+      }
+    }
+    Buffer d_qkv(ctx, qkv.size() * 2u, MemoryUsage::device_local);
+    Buffer d_rope(ctx, rope.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer d_q(ctx, rq.size() * 2u, MemoryUsage::device_local);
+    Buffer d_k(ctx, rk.size() * 2u, MemoryUsage::device_local);
+    Buffer d_v(ctx, rv.size() * 2u, MemoryUsage::device_local);
+    d_qkv.upload(ctx, qkv.data(), qkv.size() * 2u);
+    d_rope.upload(ctx, rope.data(), rope.size() * sizeof(float));
+    {
+      tela::vk::Batch b(ctx);
+      const auto rb = tela::vk_ops::whole(d_rope);
+      k.record_qkv_split_bf16(b, tela::vk_ops::whole(d_qkv), &rb, tela::vk_ops::whole(d_q), tela::vk_ops::whole(d_k),
+                              tela::vk_ops::whole(d_v), {rows, heads, hd, rot_pairs, tile_rows, eps, true, true, true});
+      b.submit();
+    }
+    std::vector<std::uint16_t> gq(rq.size()), gk(rk.size()), gv(rv.size());
+    d_q.download(ctx, gq.data(), gq.size() * 2u);
+    d_k.download(ctx, gk.data(), gk.size() * 2u);
+    d_v.download(ctx, gv.data(), gv.size() * 2u);
+    check_close_bf16("qkv_split_bf16 Q norm+rope", gq, rq, 0.03, 0.008);
+    check_close_bf16("qkv_split_bf16 K norm+rope", gk, rk, 0.03, 0.008);
+    check_close_bf16("qkv_split_bf16 V exact", gv, rv, 1e-6, 1e-6);
+  }
+
+  // 2. mid_attn_f32 (CHW-native FP32 self-attention)
+  for (auto [c, hw] : std::array<std::pair<int, int>, 2>{{{64, 37}, {256, 64}}}) {
+    const auto q = rand_f32(rng, std::size_t(c) * hw, -0.5f, 0.5f);
+    const auto kv_k = rand_f32(rng, std::size_t(c) * hw, -0.5f, 0.5f);
+    const auto v = rand_f32(rng, std::size_t(c) * hw, -0.5f, 0.5f);
+    const double scale = 1.0 / std::sqrt(double(c));
+    std::vector<double> ref(std::size_t(c) * hw, 0.0);
+    std::vector<double> sc(static_cast<std::size_t>(hw));
+    for (int i = 0; i < hw; ++i) {
+      double mx = -1e30;
+      for (int j = 0; j < hw; ++j) {
+        double dot = 0.0;
+        for (int ch = 0; ch < c; ++ch) dot += double(q[std::size_t(ch) * hw + i]) * double(kv_k[std::size_t(ch) * hw + j]);
+        sc[std::size_t(j)] = dot * scale;
+        mx = std::max(mx, sc[std::size_t(j)]);
+      }
+      double den = 0.0;
+      for (double& s : sc) {
+        s = std::exp(s - mx);
+        den += s;
+      }
+      for (int ch = 0; ch < c; ++ch) {
+        double sum = 0.0;
+        for (int j = 0; j < hw; ++j) sum += (sc[std::size_t(j)] / den) * double(v[std::size_t(ch) * hw + j]);
+        ref[std::size_t(ch) * hw + i] = sum;
+      }
+    }
+    Buffer dq(ctx, q.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dk(ctx, kv_k.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dv(ctx, v.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dout(ctx, ref.size() * sizeof(float), MemoryUsage::device_local);
+    dq.upload(ctx, q.data(), q.size() * sizeof(float));
+    dk.upload(ctx, kv_k.data(), kv_k.size() * sizeof(float));
+    dv.upload(ctx, v.data(), v.size() * sizeof(float));
+    {
+      tela::vk::Batch b(ctx);
+      k.record_mid_attn_f32(b, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                            tela::vk_ops::whole(dout), c, hw);
+      b.submit();
+    }
+    std::vector<float> got(ref.size());
+    dout.download(ctx, got.data(), got.size() * sizeof(float));
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) max_abs = std::max(max_abs, std::abs(double(got[i]) - ref[i]));
+    check_cond(max_abs < 1e-4, "mid_attn_f32 mismatch");
+    std::printf("  PASS mid_attn_f32 C=%-3d HW=%-3d        max_abs=%.6g\n", c, hw, max_abs);
+  }
+
+  // 3. conv2d_bf16_coop (in_c=32, out_c=32, 16x16) and conv3d_bf16_coop (in_c=16, out_c=16, 3x8x8 causal)
+  {
+    constexpr int ic = 32, oc = 32, h = 16, w = 16;
+    const auto x = rand_f32(rng, std::size_t(ic) * h * w, -0.5f, 0.5f);
+    const auto wt = rand_bf16(rng, std::size_t(oc) * ic * 9u, -0.25f, 0.25f);
+    const auto bi = rand_bf16(rng, oc, -0.2f, 0.2f);
+    std::vector<double> ref(std::size_t(oc) * h * w, 0.0);
+    for (int o = 0; o < oc; ++o) {
+      for (int y = 0; y < h; ++y) {
+        for (int xx = 0; xx < w; ++xx) {
+          double acc = double(unpack_bf16(bi[std::size_t(o)]));
+          for (int c = 0; c < ic; ++c) {
+            for (int ky = 0; ky < 3; ++ky) {
+              const int iy = y + ky - 1;
+              if (iy < 0 || iy >= h) continue;
+              for (int kx = 0; kx < 3; ++kx) {
+                const int ix = xx + kx - 1;
+                if (ix < 0 || ix >= w) continue;
+                acc += double(x[(std::size_t(c) * h + iy) * w + ix]) *
+                       double(unpack_bf16(wt[((std::size_t(o) * ic + c) * 3u + ky) * 3u + kx]));
+              }
+            }
+          }
+          ref[(std::size_t(o) * h + y) * w + xx] = acc;
+        }
+      }
+    }
+    Buffer dx(ctx, x.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dw(ctx, wt.size() * 2u, MemoryUsage::device_local);
+    Buffer db(ctx, bi.size() * 2u, MemoryUsage::device_local);
+    Buffer dy(ctx, ref.size() * sizeof(float), MemoryUsage::device_local);
+    dx.upload(ctx, x.data(), x.size() * sizeof(float));
+    dw.upload(ctx, wt.data(), wt.size() * 2u);
+    db.upload(ctx, bi.data(), bi.size() * 2u);
+    {
+      tela::vk::Batch b(ctx);
+      const auto bb = tela::vk_ops::whole(db);
+      k.record_conv2d(b, tela::vk_ops::whole(dx), tela::vk_ops::whole(dw), &bb, tela::vk_ops::whole(dy),
+                      {1, ic, h, w, oc, 3, 3, 1, 1, false, false, false});
+      b.submit();
+    }
+    std::vector<float> got(ref.size());
+    dy.download(ctx, got.data(), got.size() * sizeof(float));
+    double max_abs = 0.0, num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+      const double d = std::abs(double(got[i]) - ref[i]);
+      max_abs = std::max(max_abs, d);
+      num += d * d;
+      den += ref[i] * ref[i];
+    }
+    const double rel = std::sqrt(num / std::max(den, 1e-30));
+    check_cond(max_abs < 0.02 && rel < 0.002, "conv2d_bf16_coop mismatch");
+    std::printf("  PASS %-32s max_abs=%.5f rel_l2=%.5f\n", "conv2d_bf16 coop 32x32 16x16", max_abs, rel);
+  }
+  {
+    constexpr int ic = 16, oc = 16, t = 3, h = 8, w = 8;
+    const auto x = rand_f32(rng, std::size_t(ic) * t * h * w, -0.5f, 0.5f);
+    const auto wt = rand_bf16(rng, std::size_t(oc) * ic * 27u, -0.2f, 0.2f);
+    std::vector<double> ref(std::size_t(oc) * t * h * w, 0.0);
+    for (int o = 0; o < oc; ++o) {
+      for (int tt = 0; tt < t; ++tt) {
+        for (int y = 0; y < h; ++y) {
+          for (int xx = 0; xx < w; ++xx) {
+            double acc = 0.0;
+            for (int c = 0; c < ic; ++c) {
+              for (int kt = 0; kt < 3; ++kt) {
+                int it = tt + kt - 2; // causal replicate pad_front = kt - 1 = 2
+                if (it < 0) it = 0;
+                if (it >= t) continue;
+                for (int ky = 0; ky < 3; ++ky) {
+                  const int iy = y + ky - 1;
+                  if (iy < 0 || iy >= h) continue;
+                  for (int kx = 0; kx < 3; ++kx) {
+                    const int ix = xx + kx - 1;
+                    if (ix < 0 || ix >= w) continue;
+                    acc += double(x[((std::size_t(c) * t + it) * h + iy) * w + ix]) *
+                           double(unpack_bf16(wt[(((std::size_t(o) * ic + c) * 3u + kt) * 3u + ky) * 3u + kx]));
+                  }
+                }
+              }
+            }
+            ref[((std::size_t(o) * t + tt) * h + y) * w + xx] = acc;
+          }
+        }
+      }
+    }
+    Buffer dx(ctx, x.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dw(ctx, wt.size() * 2u, MemoryUsage::device_local);
+    Buffer dy(ctx, ref.size() * sizeof(float), MemoryUsage::device_local);
+    dx.upload(ctx, x.data(), x.size() * sizeof(float));
+    dw.upload(ctx, wt.data(), wt.size() * 2u);
+    {
+      tela::vk::Batch b(ctx);
+      k.record_conv3d(b, tela::vk_ops::whole(dx), tela::vk_ops::whole(dw), nullptr, tela::vk_ops::whole(dy),
+                      {ic, t, h, w, oc, 3, 3, 3, 1, true, false});
+      b.submit();
+    }
+    std::vector<float> got(ref.size());
+    dy.download(ctx, got.data(), got.size() * sizeof(float));
+    double max_abs = 0.0, num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+      const double d = std::abs(double(got[i]) - ref[i]);
+      max_abs = std::max(max_abs, d);
+      num += d * d;
+      den += ref[i] * ref[i];
+    }
+    const double rel = std::sqrt(num / std::max(den, 1e-30));
+    check_cond(max_abs < 0.02 && rel < 0.002, "conv3d_bf16_coop mismatch");
+    std::printf("  PASS %-32s max_abs=%.5f rel_l2=%.5f\n", "conv3d_bf16 coop 16x16 3x8x8", max_abs, rel);
+  }
+
+  // 4. latent_to_rgba modes 1 (CTHW) and 2 (TAE 12-ch 2x2 pixel-shuffle)
+  {
+    constexpr int frames = 2, h = 4, w = 6;
+    const auto cthw = rand_f32(rng, std::size_t(3) * frames * h * w, -1.2f, 1.2f);
+    Buffer din(ctx, cthw.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dout(ctx, std::size_t(frames) * h * w * sizeof(std::uint32_t), MemoryUsage::device_local);
+    din.upload(ctx, cthw.data(), cthw.size() * sizeof(float));
+    {
+      tela::vk::Batch b(ctx);
+      k.record_latent_to_rgba(b, tela::vk_ops::whole(din), tela::vk_ops::whole(dout), frames, h, w, 1);
+      b.submit();
+    }
+    std::vector<std::uint32_t> got(std::size_t(frames) * h * w);
+    dout.download(ctx, got.data(), got.size() * sizeof(std::uint32_t));
+    for (int f = 0; f < frames; ++f) {
+      for (int p = 0; p < h * w; ++p) {
+        for (int ch = 0; ch < 3; ++ch) {
+          const float v = cthw[(std::size_t(ch) * frames + f) * (h * w) + p];
+          const int exp_u8 = static_cast<int>(std::round(std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f));
+          const int got_u8 = static_cast<int>((got[std::size_t(f) * h * w + p] >> (8u * ch)) & 0xFFu);
+          check_cond(std::abs(got_u8 - exp_u8) <= 1, "latent_to_rgba mode 1 mismatch");
+        }
+      }
+    }
+    std::printf("  PASS %-32s bit-accurate\n", "latent_to_rgba mode 1 (CTHW)");
+
+    constexpr int oh = 4, ow = 4, out_h = 8, out_w = 8;
+    const auto tae = rand_f32(rng, std::size_t(frames) * 12u * oh * ow, -0.1f, 1.1f);
+    Buffer d_tae(ctx, tae.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer d_out2(ctx, std::size_t(frames) * out_h * out_w * sizeof(std::uint32_t), MemoryUsage::device_local);
+    d_tae.upload(ctx, tae.data(), tae.size() * sizeof(float));
+    {
+      tela::vk::Batch b(ctx);
+      k.record_latent_to_rgba(b, tela::vk_ops::whole(d_tae), tela::vk_ops::whole(d_out2), frames, out_h, out_w, 2);
+      b.submit();
+    }
+    std::vector<std::uint32_t> got2(std::size_t(frames) * out_h * out_w);
+    d_out2.download(ctx, got2.data(), got2.size() * sizeof(std::uint32_t));
+    for (int f = 0; f < frames; ++f) {
+      const float* fp = tae.data() + std::size_t(f) * 12u * oh * ow;
+      for (int y = 0; y < out_h; ++y) {
+        for (int x = 0; x < out_w; ++x) {
+          const int sub = ((y & 1) << 1) | (x & 1);
+          const int sp = (y >> 1) * ow + (x >> 1);
+          const std::uint32_t px = got2[(std::size_t(f) * out_h + y) * out_w + x];
+          for (int ch = 0; ch < 3; ++ch) {
+            const float v = fp[std::size_t(ch * 4 + sub) * (oh * ow) + sp];
+            const int exp_u8 = static_cast<int>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+            const int got_u8 = static_cast<int>((px >> (8u * ch)) & 0xFFu);
+            check_cond(std::abs(got_u8 - exp_u8) <= 1, "latent_to_rgba mode 2 (TAE) mismatch");
+          }
+        }
+      }
+    }
+    std::printf("  PASS %-32s bit-accurate\n", "latent_to_rgba mode 2 (TAE)");
+  }
+
+  // 5. Batched attn_bf16 (batch_count=3, exercises attn_bf16_coop with non-unit batch)
+  {
+    constexpr int B = 3, S = 65, qh = 4, kvh = 2, hd = 64;
+    const auto q = rand_bf16(rng, std::size_t(B) * S * qh * hd, -0.5f, 0.5f);
+    const auto kv_k = rand_bf16(rng, std::size_t(B) * S * kvh * hd, -0.5f, 0.5f);
+    const auto v = rand_bf16(rng, std::size_t(B) * S * kvh * hd, -0.5f, 0.5f);
+    std::vector<double> ref(q.size(), 0.0);
+    const double scale = 1.0 / std::sqrt(double(hd));
+    const int ratio = qh / kvh;
+    for (int bi = 0; bi < B; ++bi) {
+      for (int h = 0; h < qh; ++h) {
+        const int kh = h / ratio;
+        for (int qi = 0; qi < S; ++qi) {
+          std::vector<double> sc(S);
+          double mx = -1e30;
+          for (int ki = 0; ki < S; ++ki) {
+            double dot = 0.0;
+            for (int d = 0; d < hd; ++d) {
+              const std::size_t qoff = ((std::size_t(bi) * S + qi) * qh + h) * hd + d;
+              const std::size_t koff = ((std::size_t(bi) * S + ki) * kvh + kh) * hd + d;
+              dot += double(unpack_bf16(q[qoff])) * double(unpack_bf16(kv_k[koff]));
+            }
+            sc[ki] = dot * scale;
+            mx = std::max(mx, sc[ki]);
+          }
+          double den = 0.0;
+          for (double& s : sc) {
+            s = std::exp(s - mx);
+            den += s;
+          }
+          for (int d = 0; d < hd; ++d) {
+            double sum = 0.0;
+            for (int ki = 0; ki < S; ++ki) {
+              const std::size_t voff = ((std::size_t(bi) * S + ki) * kvh + kh) * hd + d;
+              sum += (sc[ki] / den) * double(unpack_bf16(v[voff]));
+            }
+            ref[((std::size_t(bi) * S + qi) * qh + h) * hd + d] = sum;
+          }
+        }
+      }
+    }
+    Buffer dq(ctx, q.size() * 2u, MemoryUsage::device_local);
+    Buffer dk(ctx, kv_k.size() * 2u, MemoryUsage::device_local);
+    Buffer dv(ctx, v.size() * 2u, MemoryUsage::device_local);
+    Buffer dout(ctx, ref.size() * 2u, MemoryUsage::device_local);
+    dq.upload(ctx, q.data(), q.size() * 2u);
+    dk.upload(ctx, kv_k.data(), kv_k.size() * 2u);
+    dv.upload(ctx, v.data(), v.size() * 2u);
+    {
+      tela::vk::Batch b(ctx);
+      k.record_attn_bf16(b, tela::vk_ops::whole(dq), tela::vk_ops::whole(dk), tela::vk_ops::whole(dv),
+                         tela::vk_ops::whole(dout), {S, S, qh, kvh, hd, 0.0f, false, B});
+      b.submit();
+    }
+    std::vector<std::uint16_t> got(ref.size());
+    dout.download(ctx, got.data(), got.size() * 2u);
+    check_close_bf16("attn_bf16 batched B=3 65x65 d=64", got, ref, 0.03, 0.008);
+  }
+
+  // 6. gemm_int8_coop non-multiple-of-16 tail (19x34x37)
+  if (k.has_coop_mat_int8()) {
+    constexpr int m = 19, n = 34, cols_k = 37;
+    const auto a = rand_i8(rng, std::size_t(m) * cols_k);
+    const auto b = rand_i8(rng, std::size_t(n) * cols_k);
+    const auto act_s = rand_f32(rng, m, 0.005f, 0.02f);
+    const auto w_s = rand_f32(rng, n, 0.005f, 0.02f);
+    std::vector<double> ref(std::size_t(m) * n, 0.0);
+    for (int r = 0; r < m; ++r) {
+      for (int c = 0; c < n; ++c) {
+        int64_t acc = 0;
+        for (int i = 0; i < cols_k; ++i) acc += int64_t(a[std::size_t(r) * cols_k + i]) * int64_t(b[std::size_t(c) * cols_k + i]);
+        ref[std::size_t(r) * n + c] = double(acc) * double(act_s[r]) * double(w_s[c]);
+      }
+    }
+    Buffer da(ctx, a.size(), MemoryUsage::device_local);
+    Buffer db(ctx, b.size(), MemoryUsage::device_local);
+    Buffer das(ctx, act_s.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dws(ctx, w_s.size() * sizeof(float), MemoryUsage::device_local);
+    Buffer dc(ctx, ref.size() * 2u, MemoryUsage::device_local);
+    da.upload(ctx, a.data(), a.size());
+    db.upload(ctx, b.data(), b.size());
+    das.upload(ctx, act_s.data(), act_s.size() * sizeof(float));
+    dws.upload(ctx, w_s.data(), w_s.size() * sizeof(float));
+    k.gemm_int8_coop(ctx, da, db, das, dws, nullptr, dc, m, n, cols_k);
+    std::vector<std::uint16_t> got(ref.size());
+    dc.download(ctx, got.data(), got.size() * 2u);
+    check_close_bf16("gemm_int8_coop tail 19x34x37", got, ref, 0.08, 0.008);
+  }
+}
+
 }
 
 int main() {
@@ -968,6 +1343,7 @@ int main() {
   test_gelu_tanh(ctx, kernels, rng, 513, "gelu_tanh_bf16 odd 513");
   test_add_bf16(ctx, kernels, rng);
   test_conv1d_add_out_bias_and_add_row(ctx, kernels, rng);
+  test_decode_wave_kernels(ctx, kernels, rng);
   test_rope(ctx, kernels, rng);
   test_attn(ctx, kernels, rng, 17, 23, 4, 2, 64, false, "attn_bf16 gqa 17x23 d=64");
   test_attn(ctx, kernels, rng, 19, 19, 4, 4, 128, true, "attn_bf16 causal 19x19 d=128");

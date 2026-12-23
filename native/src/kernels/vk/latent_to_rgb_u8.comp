@@ -9,24 +9,54 @@ layout(push_constant) uniform Push {
   uint frames;
   uint h;
   uint w;
+  uint mode; // 0: [F, 3, H, W] [-1,1]->[0,255]; 1: [3, F, H, W] [-1,1]->[0,255]; 2: TAE [F, 12, H/2, W/2] [0,1]->[0,255]
 } pc;
 
-uint to_u8(float x) {
+uint to_u8_m11(float x) {
   float v = clamp(x * 0.5 + 0.5, 0.0, 1.0) * 255.0;
   return uint(round(v));
+}
+
+uint to_u8_01(float x) {
+  return uint(clamp(x, 0.0, 1.0) * 255.0 + 0.5);
 }
 
 void main() {
   uint hw = pc.h * pc.w;
   uint total = pc.frames * hw;
-  uint idx = gl_GlobalInvocationID.x;
-  if (idx >= total) return;
+  uint stride_g = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
 
-  uint f = idx / hw;
-  uint p = idx - f * hw;
-  uint f_base = f * 3u * hw;
-  uint r = to_u8(in_vals[f_base + p]);
-  uint g = to_u8(in_vals[f_base + hw + p]);
-  uint b = to_u8(in_vals[f_base + 2u * hw + p]);
-  out_rgba[idx] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+  for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += stride_g) {
+    uint f = idx / hw;
+    uint p = idx - f * hw;
+    if (pc.mode == 0u) {
+      uint f_base = f * 3u * hw;
+      uint r = to_u8_m11(in_vals[f_base + p]);
+      uint g = to_u8_m11(in_vals[f_base + hw + p]);
+      uint b = to_u8_m11(in_vals[f_base + 2u * hw + p]);
+      out_rgba[idx] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+    } else if (pc.mode == 1u) {
+      uint c_stride = pc.frames * hw;
+      uint fp = f * hw + p;
+      uint r = to_u8_m11(in_vals[0u * c_stride + fp]);
+      uint g = to_u8_m11(in_vals[1u * c_stride + fp]);
+      uint b = to_u8_m11(in_vals[2u * c_stride + fp]);
+      out_rgba[idx] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+    } else {
+      uint oh = pc.h >> 1u;
+      uint ow = pc.w >> 1u;
+      uint y = p / pc.w;
+      uint x = p - y * pc.w;
+      uint sy = y >> 1u;
+      uint sx = x >> 1u;
+      uint sub = ((y & 1u) << 1u) | (x & 1u); // 0:(0,0), 1:(0,1), 2:(1,0), 3:(1,1)
+      uint hw_o = oh * ow;
+      uint sp = sy * ow + sx;
+      uint f_base = f * 12u * hw_o;
+      uint r = to_u8_01(in_vals[f_base + (0u + sub) * hw_o + sp]);
+      uint g = to_u8_01(in_vals[f_base + (4u + sub) * hw_o + sp]);
+      uint b = to_u8_01(in_vals[f_base + (8u + sub) * hw_o + sp]);
+      out_rgba[idx] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+    }
+  }
 }

@@ -1,0 +1,148 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufProj { uint proj_words[]; };
+layout(set = 0, binding = 1, std430) buffer BufCanvas { float canvas[]; };
+layout(set = 0, binding = 2, std430) buffer BufWsum { float wsum[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufPrevOv { float prev_ov[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufRgba { uint out_rgba[]; };
+
+layout(push_constant) uniform Push {
+  uint mode;          // 0: tile unpatch+accum into canvas+wsum; 1: normalize+temporal blend+RGBA8; 2: divide canvas by wsum only
+  uint tile_row_off;  // mode 0: starting row index in proj_words
+  uint proj_dim;      // mode 0: columns per token in proj_words
+  uint ratio_t;       // mode 0: temporal patch ratio
+  uint patch_size;    // mode 0: spatial patch size
+  uint th_lat;        // mode 0: tile latent height
+  uint tw_lat;        // mode 0: tile latent width
+  uint py0;           // mode 0: tile y offset in canvas
+  uint px0;           // mode 0: tile x offset in canvas
+  uint H;             // full frame height
+  uint W;             // full frame width
+  uint oy_prev;       // mode 0: overlap top
+  uint oy_next;       // mode 0: overlap bottom
+  uint ox_prev;       // mode 0: overlap left
+  uint ox_next;       // mode 0: overlap right
+  uint part0;         // mode 0: kept count in first segment; mode 1: emit_frames
+  uint part1;         // mode 0: kept count in second segment; mode 1: ext_frames (temporal overlap)
+  uint f0_base;       // mode 0: first segment raw frame start; mode 1: src_frame_offset in canvas
+  uint f1_base;       // mode 0: second segment raw frame start; mode 1: use_imagenet (1=ImageNet, 0=0.5/0.5)
+  uint dst_off;       // mode 1: output pixel offset in out_rgba (frames * H * W); mode 2: kept_n
+} pc;
+
+float read_bf16(uint idx) {
+  uint word = proj_words[idx >> 1u];
+  uint h = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+  return uintBitsToFloat(h << 16u);
+}
+
+uint to_u8(float x) {
+  return uint(clamp(x, 0.0, 1.0) * 255.0 + 0.5);
+}
+
+void main() {
+  uint stride_g = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+  if (pc.mode == 0u) {
+    uint th = pc.th_lat * pc.patch_size;
+    uint tw = pc.tw_lat * pc.patch_size;
+    uint tile_hw = th * tw;
+    uint kept_n = pc.part0 + pc.part1;
+    uint frame_hw = pc.H * pc.W;
+    uint frame_elems = 3u * frame_hw;
+
+    for (uint pix = gl_GlobalInvocationID.x; pix < tile_hw; pix += stride_g) {
+      uint dy = pix / tw;
+      uint dx = pix - dy * tw;
+
+      float wy = 1.0;
+      if (pc.oy_prev > 0u && dy < pc.oy_prev) wy *= float(dy) / float(pc.oy_prev);
+      if (pc.oy_next > 0u && dy >= th - pc.oy_next) wy *= float(th - dy) / float(pc.oy_next);
+      float wx = 1.0;
+      if (pc.ox_prev > 0u && dx < pc.ox_prev) wx *= float(dx) / float(pc.ox_prev);
+      if (pc.ox_next > 0u && dx >= tw - pc.ox_next) wx *= float(tw - dx) / float(pc.ox_next);
+      float wt = wy * wx;
+
+      uint dst_hw = (pc.py0 + dy) * pc.W + (pc.px0 + dx);
+      wsum[dst_hw] += wt;
+
+      uint py = dy / pc.patch_size;
+      uint fy = dy - py * pc.patch_size;
+      uint px_i = dx / pc.patch_size;
+      uint fx = dx - px_i * pc.patch_size;
+      uint ps2 = pc.patch_size * pc.patch_size;
+
+      for (uint ki = 0u; ki < kept_n; ++ki) {
+        uint f_src = (ki < pc.part0) ? (pc.f0_base + ki) : (pc.f1_base + (ki - pc.part0));
+        uint tf = f_src / pc.ratio_t;
+        uint ft = f_src - tf * pc.ratio_t;
+        uint tok = pc.tile_row_off + (tf * pc.th_lat + py) * pc.tw_lat + px_i;
+        uint row_base = tok * pc.proj_dim;
+        uint f_off = ki * frame_elems;
+        for (uint ci = 0u; ci < 3u; ++ci) {
+          uint col = ((ci * pc.ratio_t + ft) * pc.patch_size + fy) * pc.patch_size + fx;
+          canvas[f_off + ci * frame_hw + dst_hw] += read_bf16(row_base + col) * wt;
+        }
+      }
+    }
+    return;
+  }
+
+  uint frame_hw = pc.H * pc.W;
+  uint frame_elems = 3u * frame_hw;
+
+  if (pc.mode == 2u) {
+    // Normalize canvas[0..kept_n-1] in-place by wsum.
+    uint kept_n = pc.dst_off;
+    for (uint pix = gl_GlobalInvocationID.x; pix < frame_hw; pix += stride_g) {
+      float ws = wsum[pix];
+      if (ws > 0.0) {
+        float inv = 1.0 / ws;
+        for (uint ki = 0u; ki < kept_n; ++ki) {
+          uint f_off = ki * frame_elems;
+          canvas[f_off + 0u * frame_hw + pix] *= inv;
+          canvas[f_off + 1u * frame_hw + pix] *= inv;
+          canvas[f_off + 2u * frame_hw + pix] *= inv;
+        }
+      }
+    }
+    return;
+  }
+
+  // Mode 1: optional temporal blend with prev_ov on first ext_frames, then ImageNet/0.5 denorm -> RGBA8.
+  uint emit_frames = pc.part0;
+  uint ext = pc.part1;
+  uint src_f0 = pc.f0_base;
+  bool use_imagenet = (pc.f1_base != 0u);
+  uint total_pix = emit_frames * frame_hw;
+
+  float m0 = use_imagenet ? 0.485 : 0.5;
+  float m1 = use_imagenet ? 0.456 : 0.5;
+  float m2 = use_imagenet ? 0.406 : 0.5;
+  float s0 = use_imagenet ? 0.229 : 0.5;
+  float s1 = use_imagenet ? 0.224 : 0.5;
+  float s2 = use_imagenet ? 0.225 : 0.5;
+
+  for (uint idx = gl_GlobalInvocationID.x; idx < total_pix; idx += stride_g) {
+    uint f = idx / frame_hw;
+    uint p = idx - f * frame_hw;
+    uint cf = src_f0 + f;
+    uint c_off = cf * frame_elems;
+    float r = canvas[c_off + 0u * frame_hw + p];
+    float g = canvas[c_off + 1u * frame_hw + p];
+    float b = canvas[c_off + 2u * frame_hw + p];
+    if (f < ext) {
+      float wb = float(f) / float(ext);
+      float wa = 1.0 - wb;
+      uint p_off = f * frame_elems;
+      r = fma(prev_ov[p_off + 0u * frame_hw + p], wa, r * wb);
+      g = fma(prev_ov[p_off + 1u * frame_hw + p], wa, g * wb);
+      b = fma(prev_ov[p_off + 2u * frame_hw + p], wa, b * wb);
+    }
+    uint ur = to_u8(fma(r, s0, m0));
+    uint ug = to_u8(fma(g, s1, m1));
+    uint ub = to_u8(fma(b, s2, m2));
+    out_rgba[pc.dst_off + idx] = ur | (ug << 8u) | (ub << 16u) | 0xFF000000u;
+  }
+}

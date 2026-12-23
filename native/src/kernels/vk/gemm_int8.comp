@@ -15,6 +15,9 @@ layout(push_constant) uniform Push {
   uint has_bias;
 } pc;
 
+float lo_bf16(uint w) { return uintBitsToFloat((w & 0xFFFFu) << 16u); }
+float hi_bf16(uint w) { return uintBitsToFloat((w >> 16u) << 16u); }
+
 float read_bf16_a(uint idx) {
   uint word = a_words[idx >> 1u];
   uint h = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
@@ -42,53 +45,150 @@ uint f32_to_bf16_bits(float x) {
   return (u + 0x7FFFu + lsb) >> 16u;
 }
 
-shared float tile_a[16][16];
-shared float tile_b[32][16];
+shared float tile_a[64][33];
+shared float tile_b[64][33];
 
 void main() {
   uint lx = gl_LocalInvocationID.x;
   uint ly = gl_LocalInvocationID.y;
-  uint row = gl_WorkGroupID.y * 16u + ly;
-  uint col_pair_base = gl_WorkGroupID.x * 16u;
-  uint col_base = col_pair_base * 2u;
-  uint col0 = col_base + lx * 2u;
-  uint col1 = col0 + 1u;
+  uint tid = ly * 16u + lx;
+  uint tile_row = gl_WorkGroupID.y * 64u;
+  uint tile_col = gl_WorkGroupID.x * 64u;
 
-  float acc0 = 0.0;
-  float acc1 = 0.0;
+  float acc[4][4];
+  for (uint r = 0u; r < 4u; ++r) {
+    for (uint c = 0u; c < 4u; ++c) {
+      acc[r][c] = 0.0;
+    }
+  }
 
-  uint tiles = (pc.k + 15u) / 16u;
+  bool even_k = ((pc.k & 1u) == 0u);
+  bool quad_k = ((pc.k & 3u) == 0u);
+  uint k_half = pc.k >> 1u;
+  uint k_quad = pc.k >> 2u;
+  uint tiles = (pc.k + 31u) >> 5u;
+
   for (uint t = 0u; t < tiles; ++t) {
-    uint ak = t * 16u + lx;
-    tile_a[ly][lx] = (row < pc.m && ak < pc.k) ? read_bf16_a(row * pc.k + ak) : 0.0;
+    uint k_base = t * 32u;
+    if (even_k) {
+      for (uint e = 0u; e < 4u; ++e) {
+        uint idx = tid + e * 256u;
+        uint r = idx >> 4u;
+        uint cp = idx & 15u;
+        uint k0 = k_base + cp * 2u;
+        uint gr = tile_row + r;
+        float va0 = 0.0, va1 = 0.0;
+        if (gr < pc.m && k0 < pc.k) {
+          uint w = a_words[gr * k_half + (k0 >> 1u)];
+          va0 = lo_bf16(w);
+          va1 = hi_bf16(w);
+        }
+        tile_a[r][cp * 2u] = va0;
+        tile_a[r][cp * 2u + 1u] = va1;
+      }
+    } else {
+      for (uint e = 0u; e < 8u; ++e) {
+        uint idx = tid + e * 256u;
+        uint r = idx >> 5u;
+        uint c = idx & 31u;
+        uint kk = k_base + c;
+        uint gr = tile_row + r;
+        tile_a[r][c] = (gr < pc.m && kk < pc.k) ? read_bf16_a(gr * pc.k + kk) : 0.0;
+      }
+    }
 
-    uint bk = t * 16u + lx;
-    uint bn0 = col_base + ly;
-    uint bn1 = bn0 + 16u;
-    tile_b[ly][lx] = (bn0 < pc.n && bk < pc.k) ? read_i8_b(bn0 * pc.k + bk) : 0.0;
-    tile_b[ly + 16u][lx] = (bn1 < pc.n && bk < pc.k) ? read_i8_b(bn1 * pc.k + bk) : 0.0;
+    if (quad_k) {
+      for (uint e = 0u; e < 2u; ++e) {
+        uint idx = tid + e * 256u;
+        uint r = idx >> 3u;
+        uint cq = idx & 7u;
+        uint k0 = k_base + cq * 4u;
+        uint gc = tile_col + r;
+        float vb0 = 0.0, vb1 = 0.0, vb2 = 0.0, vb3 = 0.0;
+        if (gc < pc.n && k0 < pc.k) {
+          int w = int(b_words[gc * k_quad + (k0 >> 2u)]);
+          vb0 = float(bitfieldExtract(w, 0, 8));
+          vb1 = float(bitfieldExtract(w, 8, 8));
+          vb2 = float(bitfieldExtract(w, 16, 8));
+          vb3 = float(bitfieldExtract(w, 24, 8));
+        }
+        tile_b[r][cq * 4u + 0u] = vb0;
+        tile_b[r][cq * 4u + 1u] = vb1;
+        tile_b[r][cq * 4u + 2u] = vb2;
+        tile_b[r][cq * 4u + 3u] = vb3;
+      }
+    } else {
+      for (uint e = 0u; e < 8u; ++e) {
+        uint idx = tid + e * 256u;
+        uint r = idx >> 5u;
+        uint c = idx & 31u;
+        uint kk = k_base + c;
+        uint gc = tile_col + r;
+        tile_b[r][c] = (gc < pc.n && kk < pc.k) ? read_i8_b(gc * pc.k + kk) : 0.0;
+      }
+    }
 
     barrier();
 
-    uint col_local0 = lx * 2u;
-    uint col_local1 = col_local0 + 1u;
-    for (uint i = 0u; i < 16u; ++i) {
-      float av = tile_a[ly][i];
-      acc0 = fma(av, tile_b[col_local0][i], acc0);
-      acc1 = fma(av, tile_b[col_local1][i], acc1);
+    uint r_base = ly * 4u;
+    uint c_base = lx * 4u;
+    for (uint i = 0u; i < 32u; ++i) {
+      float a0 = tile_a[r_base + 0u][i];
+      float a1 = tile_a[r_base + 1u][i];
+      float a2 = tile_a[r_base + 2u][i];
+      float a3 = tile_a[r_base + 3u][i];
+      float b0 = tile_b[c_base + 0u][i];
+      float b1 = tile_b[c_base + 1u][i];
+      float b2 = tile_b[c_base + 2u][i];
+      float b3 = tile_b[c_base + 3u][i];
+
+      acc[0][0] = fma(a0, b0, acc[0][0]);
+      acc[0][1] = fma(a0, b1, acc[0][1]);
+      acc[0][2] = fma(a0, b2, acc[0][2]);
+      acc[0][3] = fma(a0, b3, acc[0][3]);
+
+      acc[1][0] = fma(a1, b0, acc[1][0]);
+      acc[1][1] = fma(a1, b1, acc[1][1]);
+      acc[1][2] = fma(a1, b2, acc[1][2]);
+      acc[1][3] = fma(a1, b3, acc[1][3]);
+
+      acc[2][0] = fma(a2, b0, acc[2][0]);
+      acc[2][1] = fma(a2, b1, acc[2][1]);
+      acc[2][2] = fma(a2, b2, acc[2][2]);
+      acc[2][3] = fma(a2, b3, acc[2][3]);
+
+      acc[3][0] = fma(a3, b0, acc[3][0]);
+      acc[3][1] = fma(a3, b1, acc[3][1]);
+      acc[3][2] = fma(a3, b2, acc[3][2]);
+      acc[3][3] = fma(a3, b3, acc[3][3]);
     }
 
     barrier();
   }
 
-  if (row < pc.m && col1 < pc.n) {
-    acc0 *= scales[col0];
-    acc1 *= scales[col1];
-    if (pc.has_bias != 0u) {
-      acc0 += read_bf16_bias(col0);
-      acc1 += read_bf16_bias(col1);
+  uint g_col0 = tile_col + lx * 4u;
+  uint n_half = pc.n >> 1u;
+  float sc[4];
+  float b_bias[4];
+  for (uint dc = 0u; dc < 4u; ++dc) {
+    uint gc = g_col0 + dc;
+    sc[dc] = (gc < pc.n) ? scales[gc] : 0.0;
+    b_bias[dc] = (pc.has_bias != 0u && gc < pc.n) ? read_bf16_bias(gc) : 0.0;
+  }
+
+  for (uint dr = 0u; dr < 4u; ++dr) {
+    uint gr = tile_row + ly * 4u + dr;
+    if (gr >= pc.m) continue;
+    uint row_out = gr * n_half;
+    if (g_col0 + 1u < pc.n) {
+      float v0 = fma(acc[dr][0], sc[0], b_bias[0]);
+      float v1 = fma(acc[dr][1], sc[1], b_bias[1]);
+      c_words[row_out + (g_col0 >> 1u)] = f32_to_bf16_bits(v0) | (f32_to_bf16_bits(v1) << 16u);
     }
-    uint out_word = f32_to_bf16_bits(acc0) | (f32_to_bf16_bits(acc1) << 16u);
-    c_words[(row * (pc.n >> 1u)) + col_pair_base + lx] = out_word;
+    if (g_col0 + 3u < pc.n) {
+      float v2 = fma(acc[dr][2], sc[2], b_bias[2]);
+      float v3 = fma(acc[dr][3], sc[3], b_bias[3]);
+      c_words[row_out + (g_col0 >> 1u) + 1u] = f32_to_bf16_bits(v2) | (f32_to_bf16_bits(v3) << 16u);
+    }
   }
 }

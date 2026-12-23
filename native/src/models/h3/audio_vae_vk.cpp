@@ -91,6 +91,7 @@ Decoder Decoder::load(vk::Context& ctx, const std::filesystem::path& path) {
 }
 
 Decoder Decoder::load(vk::Context& ctx, const Safetensors& st) {
+  auto up = ctx.batch_uploads();
   if (!Config::matches(st)) throw std::runtime_error(st.path().string() + ": not an H3 audio VAE checkpoint");
   Decoder dec;
   dec.latents_mean_ = upload_f32(ctx, st, "latents_mean");
@@ -228,6 +229,10 @@ std::vector<float> Decoder::decode_pcm(vk::Context& ctx, vk_ops::Kernels& ops, c
     int cur_rows = c_steps;
     int cur_cols = cfg_.base_channels;
 
+    const std::size_t out_samples = std::size_t(c_steps) * cfg_.step_samples;
+    const std::size_t pcm_bytes = out_samples * cfg_.streams * sizeof(float);
+    const vk::BufferBinding d_pcm = arena.alloc(pcm_bytes);
+
     {
       vk::Batch b(ctx);
       ops.record_audio_unnorm_f32(b, d_lat, vk_ops::whole(latents_mean_), vk_ops::whole(latents_std_), d_zu,
@@ -237,61 +242,51 @@ std::vector<float> Decoder::decode_pcm(vk::Context& ctx, vk_ops::Kernels& ops, c
       b.barrier();
       run_conv(b, conv_pre_, cur, nxt, c_steps, c_steps, 1, 1, (conv_pre_.taps - 1) / 2, 0, false);
       b.barrier();
-      b.submit();
-    }
-    std::swap(cur, nxt);
+      std::swap(cur, nxt);
 
-    for (const UpStage& st : stages_) {
-      const int next_rows = cur_rows * st.stride;
-      const int next_cols = st.up.out_c;
-      const std::size_t stage_elems = std::size_t(cfg_.streams) * next_rows * next_cols;
-      const std::size_t stage_bytes = stage_elems * sizeof(float);
-      const vk::BufferBinding up_out{nxt.buffer, nxt.offset, stage_bytes};
-      const vk::BufferBinding rb_x{cur.buffer, cur.offset, stage_bytes};
-      const vk::BufferBinding acc{acc_b.buffer, acc_b.offset, stage_bytes};
-      const vk::BufferBinding tmp1{t1_b.buffer, t1_b.offset, stage_bytes};
-      const vk::BufferBinding tmp2{t2_b.buffer, t2_b.offset, stage_bytes};
+      for (const UpStage& st : stages_) {
+        const int next_rows = cur_rows * st.stride;
+        const int next_cols = st.up.out_c;
+        const std::size_t stage_elems = std::size_t(cfg_.streams) * next_rows * next_cols;
+        const std::size_t stage_bytes = stage_elems * sizeof(float);
+        const vk::BufferBinding up_out{nxt.buffer, nxt.offset, stage_bytes};
+        const vk::BufferBinding rb_x{cur.buffer, cur.offset, stage_bytes};
+        const vk::BufferBinding acc{acc_b.buffer, acc_b.offset, stage_bytes};
+        const vk::BufferBinding tmp1{t1_b.buffer, t1_b.offset, stage_bytes};
+        const vk::BufferBinding tmp2{t2_b.buffer, t2_b.offset, stage_bytes};
 
-      vk::Batch b(ctx);
-      run_conv(b, st.up, cur, up_out, cur_rows, next_rows, st.stride, 1, (st.up.taps - st.stride) / 2, 1, false);
-      b.barrier();
-      for (int j = 0; j < 3; ++j) {
-        const AmpBlock& blk = st.resblocks[j];
-        b.copy_buffer(up_out, rb_x, stage_bytes);
-        b.barrier();
-        for (int m = 0; m < 3; ++m) {
-          const int d = k_dilations[m];
-          const int k = blk.convs1[m].taps;
-          run_act(b, blk.acts[2 * m], rb_x, tmp1, next_rows, next_cols);
-          b.barrier();
-          run_conv(b, blk.convs1[m], tmp1, tmp2, next_rows, next_rows, 1, d, (k * d - d) / 2, 0, false);
-          b.barrier();
-          run_act(b, blk.acts[2 * m + 1], tmp2, tmp1, next_rows, next_cols);
-          b.barrier();
-          run_conv(b, blk.convs2[m], tmp1, rb_x, next_rows, next_rows, 1, 1, (blk.convs2[m].taps - 1) / 2, 0, true);
-          b.barrier();
+        run_conv(b, st.up, cur, up_out, cur_rows, next_rows, st.stride, 1, (st.up.taps - st.stride) / 2, 1, false);
+        for (int j = 0; j < 3; ++j) {
+          const AmpBlock& blk = st.resblocks[j];
+          b.copy_buffer(up_out, rb_x, stage_bytes);
+          for (int m = 0; m < 3; ++m) {
+            const int d = k_dilations[m];
+            const int k = blk.convs1[m].taps;
+            run_act(b, blk.acts[2 * m], rb_x, tmp1, next_rows, next_cols);
+            b.barrier();
+            run_conv(b, blk.convs1[m], tmp1, tmp2, next_rows, next_rows, 1, d, (k * d - d) / 2, 0, false);
+            b.barrier();
+            run_act(b, blk.acts[2 * m + 1], tmp2, tmp1, next_rows, next_cols);
+            b.barrier();
+            run_conv(b, blk.convs2[m], tmp1, rb_x, next_rows, next_rows, 1, 1, (blk.convs2[m].taps - 1) / 2, 0, true);
+            b.barrier();
+          }
+          if (j == 0) {
+            b.copy_buffer(rb_x, acc, stage_bytes);
+          } else {
+            ops.record_audio_add_f32(b, rb_x, acc, stage_elems);
+            b.barrier();
+          }
         }
-        if (j == 0) {
-          b.copy_buffer(rb_x, acc, stage_bytes);
-        } else {
-          ops.record_audio_add_f32(b, rb_x, acc, stage_elems);
-        }
+        ops.record_audio_scale_f32(b, acc, up_out, stage_elems, 1.0f / 3.0f);
         b.barrier();
+
+        cur = up_out;
+        nxt = rb_x;
+        cur_rows = next_rows;
+        cur_cols = next_cols;
       }
-      ops.record_audio_scale_f32(b, acc, up_out, stage_elems, 1.0f / 3.0f);
-      b.submit();
 
-      cur = up_out;
-      nxt = rb_x;
-      cur_rows = next_rows;
-      cur_cols = next_cols;
-    }
-
-    const std::size_t out_samples = std::size_t(cur_rows);
-    const std::size_t pcm_bytes = out_samples * cfg_.streams * sizeof(float);
-    const vk::BufferBinding d_pcm = arena.alloc(pcm_bytes);
-    {
-      vk::Batch b(ctx);
       run_act(b, act_post_, cur, t1_b, cur_rows, cur_cols);
       b.barrier();
       run_conv(b, conv_post_, t1_b, d_pcm, cur_rows, cur_rows, 1, 1, (conv_post_.taps - 1) / 2, 2, false);
@@ -399,6 +394,7 @@ Encoder Encoder::load(vk::Context& ctx, const std::filesystem::path& path) {
 }
 
 Encoder Encoder::load(vk::Context& ctx, const Safetensors& st) {
+  auto up = ctx.batch_uploads();
   if (!EncoderConfig::matches(st)) throw std::runtime_error(st.path().string() + ": not an H3 audio VAE encoder");
   Encoder enc;
   enc.latents_mean_ = upload_f32(ctx, st, "latents_mean");

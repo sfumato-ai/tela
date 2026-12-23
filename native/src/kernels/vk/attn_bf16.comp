@@ -1,6 +1,8 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer BufQ { uint q_words[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufK { uint k_words[]; };
@@ -29,104 +31,245 @@ uint f32_to_bf16_bits(float x) {
   return (u + 0x7FFFu + lsb) >> 16u;
 }
 
-const uint TILE_K = 16u;
+const uint BR = 16u;
+const float LOG2E = 1.4426950408889634;
 
-shared float s_q0[128];
-shared float s_q1[128];
-shared float s_scores[TILE_K];
-shared float s_weights[TILE_K];
-shared float s_red[128];
-shared float s_alpha;
+shared uint s_k[2048];
+shared uint s_v[2048];
 
 void main() {
-  uint q_idx = gl_WorkGroupID.x;
+  uint q_block = gl_WorkGroupID.x * BR;
   uint qh = gl_WorkGroupID.y;
-  if (q_idx >= pc.q_len || qh >= pc.q_heads) return;
+  uint seg = gl_WorkGroupID.z;
+  if (q_block >= pc.q_len || qh >= pc.q_heads) return;
 
   uint tid = gl_LocalInvocationID.x;
+  uint sg_id = gl_SubgroupID;
+  uint sg_sz = gl_SubgroupSize;
+  uint lane = gl_SubgroupInvocationID;
+  uint n_sg = gl_NumSubgroups;
+
   uint half_words = pc.head_dim >> 1u;
   uint group_size = pc.q_heads / pc.kv_heads;
   uint kh = qh / group_size;
+  float scale_log2 = pc.scale * LOG2E;
 
-  uint q_base = (q_idx * pc.q_heads + qh) * half_words;
-  float q0 = 0.0;
-  float q1 = 0.0;
-  if (tid < half_words) {
-    uint qw = q_words[q_base + tid];
-    q0 = lo_bf16(qw);
-    q1 = hi_bf16(qw);
-  }
-  s_q0[tid] = q0;
-  s_q1[tid] = q1;
+  uint seg_q_base = seg * pc.q_len * pc.q_heads * half_words;
+  uint seg_kv_base = seg * pc.kv_len * pc.kv_heads * half_words;
 
-  uint kv_limit = pc.kv_len;
-  if (pc.causal != 0u) {
-    uint diag = q_idx + (pc.kv_len >= pc.q_len ? (pc.kv_len - pc.q_len) : 0u);
-    kv_limit = min(pc.kv_len, diag + 1u);
-  }
+  uint tile_k = (half_words <= 32u) ? 64u : ((half_words <= 64u) ? 32u : 16u);
 
-  float m_val = -3.402823466e+38;
-  float l_val = 0.0;
-  float acc0 = 0.0;
-  float acc1 = 0.0;
+  uint last_q = min(pc.q_len - 1u, q_block + BR - 1u);
+  uint kv_diag_off = (pc.kv_len >= pc.q_len) ? (pc.kv_len - pc.q_len) : 0u;
+  uint wg_kv_limit = (pc.causal != 0u) ? min(pc.kv_len, last_q + kv_diag_off + 1u) : pc.kv_len;
 
-  for (uint k_start = 0u; k_start < kv_limit; k_start += TILE_K) {
-    uint valid_k = min(TILE_K, kv_limit - k_start);
+  // Fast register-only path (zero local arrays / zero scratch spills): covers D <= 128 on wave64 and D <= 64 on wave32.
+  if (half_words <= sg_sz) {
+    uint rows_per_sg = (n_sg < BR) ? ((BR + n_sg - 1u) / n_sg) : 1u;
+    uint sg_q_start = sg_id * rows_per_sg;
+    bool lane_ok = (lane < half_words);
 
-    for (uint tk = 0u; tk < valid_k; ++tk) {
-      float part = 0.0;
-      if (tid < half_words) {
-        uint kv_base = ((k_start + tk) * pc.kv_heads + kh) * half_words;
-        uint kw = k_words[kv_base + tid];
-        part = fma(s_q0[tid], lo_bf16(kw), s_q1[tid] * hi_bf16(kw));
+    uint qi0 = q_block + sg_q_start + 0u;
+    uint qi1 = q_block + sg_q_start + 1u;
+    uint qi2 = q_block + sg_q_start + 2u;
+    uint qi3 = q_block + sg_q_start + 3u;
+
+    bool v0 = (sg_q_start + 0u < BR) && (qi0 < pc.q_len);
+    bool v1 = (rows_per_sg >= 2u) && (sg_q_start + 1u < BR) && (qi1 < pc.q_len);
+    bool v2 = (rows_per_sg >= 3u) && (sg_q_start + 2u < BR) && (qi2 < pc.q_len);
+    bool v3 = (rows_per_sg >= 4u) && (sg_q_start + 3u < BR) && (qi3 < pc.q_len);
+
+    uint kl0 = (pc.causal != 0u) ? min(pc.kv_len, qi0 + kv_diag_off + 1u) : pc.kv_len;
+    uint kl1 = (pc.causal != 0u) ? min(pc.kv_len, qi1 + kv_diag_off + 1u) : pc.kv_len;
+    uint kl2 = (pc.causal != 0u) ? min(pc.kv_len, qi2 + kv_diag_off + 1u) : pc.kv_len;
+    uint kl3 = (pc.causal != 0u) ? min(pc.kv_len, qi3 + kv_diag_off + 1u) : pc.kv_len;
+
+    uint qb0 = seg_q_base + (qi0 * pc.q_heads + qh) * half_words;
+    uint qb1 = seg_q_base + (qi1 * pc.q_heads + qh) * half_words;
+    uint qb2 = seg_q_base + (qi2 * pc.q_heads + qh) * half_words;
+    uint qb3 = seg_q_base + (qi3 * pc.q_heads + qh) * half_words;
+
+    float q0_lo = 0.0, q0_hi = 0.0;
+    float q1_lo = 0.0, q1_hi = 0.0;
+    float q2_lo = 0.0, q2_hi = 0.0;
+    float q3_lo = 0.0, q3_hi = 0.0;
+    if (lane_ok) {
+      if (v0) { uint w = q_words[qb0 + lane]; q0_lo = lo_bf16(w); q0_hi = hi_bf16(w); }
+      if (v1) { uint w = q_words[qb1 + lane]; q1_lo = lo_bf16(w); q1_hi = hi_bf16(w); }
+      if (v2) { uint w = q_words[qb2 + lane]; q2_lo = lo_bf16(w); q2_hi = hi_bf16(w); }
+      if (v3) { uint w = q_words[qb3 + lane]; q3_lo = lo_bf16(w); q3_hi = hi_bf16(w); }
+    }
+
+    float a0_lo = 0.0, a0_hi = 0.0, m0 = -1e30, l0 = 0.0;
+    float a1_lo = 0.0, a1_hi = 0.0, m1 = -1e30, l1 = 0.0;
+    float a2_lo = 0.0, a2_hi = 0.0, m2 = -1e30, l2 = 0.0;
+    float a3_lo = 0.0, a3_hi = 0.0, m3 = -1e30, l3 = 0.0;
+
+    for (uint k_start = 0u; k_start < wg_kv_limit; k_start += tile_k) {
+      uint valid_k = min(tile_k, wg_kv_limit - k_start);
+      uint total_kv_words = valid_k * half_words;
+      for (uint idx = tid; idx < total_kv_words; idx += 256u) {
+        uint tk = idx / half_words;
+        uint p = idx - tk * half_words;
+        uint g_off = seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * half_words + p;
+        s_k[idx] = k_words[g_off];
+        s_v[idx] = v_words[g_off];
       }
-      s_red[tid] = part;
       barrier();
 
-      for (uint stride = 64u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) s_red[tid] += s_red[tid + stride];
-        barrier();
+      if (v0) {
+        for (uint tk = 0u; tk < valid_k; ++tk) {
+          uint k_pos = k_start + tk;
+          uint sm_idx = tk * half_words + lane;
+          float k_lo = 0.0, k_hi = 0.0, v_lo = 0.0, v_hi = 0.0;
+          if (lane_ok) {
+            uint kw = s_k[sm_idx];
+            uint vw = s_v[sm_idx];
+            k_lo = lo_bf16(kw); k_hi = hi_bf16(kw);
+            v_lo = lo_bf16(vw); v_hi = hi_bf16(vw);
+          }
+
+          if (k_pos < kl0) {
+            float sc = subgroupAdd(fma(q0_lo, k_lo, q0_hi * k_hi)) * scale_log2;
+            float mn = max(m0, sc);
+            float al = (l0 == 0.0) ? 0.0 : exp2(m0 - mn);
+            float wt = exp2(sc - mn);
+            l0 = fma(l0, al, wt);
+            m0 = mn;
+            a0_lo = fma(wt, v_lo, a0_lo * al);
+            a0_hi = fma(wt, v_hi, a0_hi * al);
+          }
+          if (v1 && k_pos < kl1) {
+            float sc = subgroupAdd(fma(q1_lo, k_lo, q1_hi * k_hi)) * scale_log2;
+            float mn = max(m1, sc);
+            float al = (l1 == 0.0) ? 0.0 : exp2(m1 - mn);
+            float wt = exp2(sc - mn);
+            l1 = fma(l1, al, wt);
+            m1 = mn;
+            a1_lo = fma(wt, v_lo, a1_lo * al);
+            a1_hi = fma(wt, v_hi, a1_hi * al);
+          }
+          if (v2 && k_pos < kl2) {
+            float sc = subgroupAdd(fma(q2_lo, k_lo, q2_hi * k_hi)) * scale_log2;
+            float mn = max(m2, sc);
+            float al = (l2 == 0.0) ? 0.0 : exp2(m2 - mn);
+            float wt = exp2(sc - mn);
+            l2 = fma(l2, al, wt);
+            m2 = mn;
+            a2_lo = fma(wt, v_lo, a2_lo * al);
+            a2_hi = fma(wt, v_hi, a2_hi * al);
+          }
+          if (v3 && k_pos < kl3) {
+            float sc = subgroupAdd(fma(q3_lo, k_lo, q3_hi * k_hi)) * scale_log2;
+            float mn = max(m3, sc);
+            float al = (l3 == 0.0) ? 0.0 : exp2(m3 - mn);
+            float wt = exp2(sc - mn);
+            l3 = fma(l3, al, wt);
+            m3 = mn;
+            a3_lo = fma(wt, v_lo, a3_lo * al);
+            a3_hi = fma(wt, v_hi, a3_hi * al);
+          }
+        }
       }
-      if (tid == 0u) s_scores[tk] = s_red[0] * pc.scale;
+      barrier();
     }
 
-    if (tid == 0u) {
-      float tile_m = m_val;
-      for (uint tk = 0u; tk < valid_k; ++tk) tile_m = max(tile_m, s_scores[tk]);
-      float alpha = (l_val == 0.0) ? 0.0 : exp(m_val - tile_m);
-      float tile_l = l_val * alpha;
-      for (uint tk = 0u; tk < valid_k; ++tk) {
-        float w = exp(s_scores[tk] - tile_m);
-        s_weights[tk] = w;
-        tile_l += w;
+    if (lane_ok) {
+      if (v0) {
+        float inv = (l0 > 0.0) ? (1.0 / l0) : 0.0;
+        o_words[qb0 + lane] = f32_to_bf16_bits(a0_lo * inv) | (f32_to_bf16_bits(a0_hi * inv) << 16u);
       }
-      s_alpha = alpha;
-      l_val = tile_l;
-      m_val = tile_m;
-    }
-    barrier();
-
-    if (tid < half_words) {
-      acc0 *= s_alpha;
-      acc1 *= s_alpha;
-      for (uint tk = 0u; tk < valid_k; ++tk) {
-        float w = s_weights[tk];
-        uint kv_base = ((k_start + tk) * pc.kv_heads + kh) * half_words;
-        uint vw = v_words[kv_base + tid];
-        acc0 = fma(w, lo_bf16(vw), acc0);
-        acc1 = fma(w, hi_bf16(vw), acc1);
+      if (v1) {
+        float inv = (l1 > 0.0) ? (1.0 / l1) : 0.0;
+        o_words[qb1 + lane] = f32_to_bf16_bits(a1_lo * inv) | (f32_to_bf16_bits(a1_hi * inv) << 16u);
+      }
+      if (v2) {
+        float inv = (l2 > 0.0) ? (1.0 / l2) : 0.0;
+        o_words[qb2 + lane] = f32_to_bf16_bits(a2_lo * inv) | (f32_to_bf16_bits(a2_hi * inv) << 16u);
+      }
+      if (v3) {
+        float inv = (l3 > 0.0) ? (1.0 / l3) : 0.0;
+        o_words[qb3 + lane] = f32_to_bf16_bits(a3_lo * inv) | (f32_to_bf16_bits(a3_hi * inv) << 16u);
       }
     }
-    barrier();
+    return;
   }
 
-  if (tid == 0u) {
-    s_alpha = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
-  }
-  barrier();
+  // General path for larger head_dim (e.g. D=128 on wave32 or D=256).
+  uint n_iters = (half_words + sg_sz - 1u) / sg_sz;
+  for (uint q_pass = 0u; q_pass < BR; q_pass += n_sg) {
+    uint qi = q_block + q_pass + sg_id;
+    bool valid = (q_pass + sg_id < BR) && (qi < pc.q_len);
+    uint kv_lim = (pc.causal != 0u) ? min(pc.kv_len, qi + kv_diag_off + 1u) : pc.kv_len;
+    uint q_base = seg_q_base + (qi * pc.q_heads + qh) * half_words;
 
-  if (tid < half_words) {
-    float inv_l = s_alpha;
-    o_words[q_base + tid] = f32_to_bf16_bits(acc0 * inv_l) | (f32_to_bf16_bits(acc1 * inv_l) << 16u);
+    float q_lo[8], q_hi[8], acc_lo[8], acc_hi[8];
+    for (uint it = 0u; it < n_iters; ++it) {
+      uint p = lane + it * sg_sz;
+      acc_lo[it] = 0.0; acc_hi[it] = 0.0;
+      if (valid && p < half_words) {
+        uint qw = q_words[q_base + p];
+        q_lo[it] = lo_bf16(qw);
+        q_hi[it] = hi_bf16(qw);
+      } else {
+        q_lo[it] = 0.0; q_hi[it] = 0.0;
+      }
+    }
+    float mv = -1e30, lv = 0.0;
+
+    for (uint k_start = 0u; k_start < wg_kv_limit; k_start += tile_k) {
+      uint valid_k = min(tile_k, wg_kv_limit - k_start);
+      uint total_kv_words = valid_k * half_words;
+      for (uint idx = tid; idx < total_kv_words; idx += 256u) {
+        uint tk = idx / half_words;
+        uint p = idx - tk * half_words;
+        uint g_off = seg_kv_base + ((k_start + tk) * pc.kv_heads + kh) * half_words + p;
+        s_k[idx] = k_words[g_off];
+        s_v[idx] = v_words[g_off];
+      }
+      barrier();
+
+      if (valid) {
+        for (uint tk = 0u; tk < valid_k; ++tk) {
+          uint k_pos = k_start + tk;
+          if (k_pos >= kv_lim) break;
+          uint sm_row = tk * half_words;
+          float dot = 0.0;
+          for (uint it = 0u; it < n_iters; ++it) {
+            uint p = lane + it * sg_sz;
+            if (p < half_words) {
+              uint kw = s_k[sm_row + p];
+              dot = fma(q_lo[it], lo_bf16(kw), fma(q_hi[it], hi_bf16(kw), dot));
+            }
+          }
+          float sc = subgroupAdd(dot) * scale_log2;
+          float mn = max(mv, sc);
+          float al = (lv == 0.0) ? 0.0 : exp2(mv - mn);
+          float wt = exp2(sc - mn);
+          lv = fma(lv, al, wt);
+          mv = mn;
+          for (uint it = 0u; it < n_iters; ++it) {
+            uint p = lane + it * sg_sz;
+            if (p < half_words) {
+              uint vw = s_v[sm_row + p];
+              acc_lo[it] = fma(wt, lo_bf16(vw), acc_lo[it] * al);
+              acc_hi[it] = fma(wt, hi_bf16(vw), acc_hi[it] * al);
+            }
+          }
+        }
+      }
+      barrier();
+    }
+
+    if (valid) {
+      float inv = (lv > 0.0) ? (1.0 / lv) : 0.0;
+      for (uint it = 0u; it < n_iters; ++it) {
+        uint p = lane + it * sg_sz;
+        if (p < half_words) {
+          o_words[q_base + p] =
+              f32_to_bf16_bits(acc_lo[it] * inv) | (f32_to_bf16_bits(acc_hi[it] * inv) << 16u);
+        }
+      }
+    }
   }
 }

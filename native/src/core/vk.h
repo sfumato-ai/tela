@@ -60,8 +60,10 @@ struct DeviceInfo {
   bool has_timeline_semaphore = false;
   bool has_sync2 = false;
   bool has_memory_budget = false;
+  bool has_push_descriptor = false;
   bool coop_mat_enabled = false;
   bool fp16_enabled = false;
+  bool push_descriptor_enabled = false;
 };
 
 const char* result_name(VkResult result) noexcept;
@@ -94,13 +96,43 @@ class Context {
   std::uint32_t queue_family() const noexcept { return info_.compute_queue_family; }
   VkCommandPool command_pool() const noexcept { return pool_; }
   VkCommandBuffer command_buffer() const noexcept { return cmd_; }
+  PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set() const noexcept { return pfn_push_desc_; }
   bool validation_enabled() const noexcept { return validation_active_; }
+  bool profile_enabled() const noexcept { return profile_active_; }
   bool valid() const noexcept { return device_ != VK_NULL_HANDLE; }
   explicit operator bool() const noexcept { return valid(); }
 
   std::uint32_t find_memory_type(std::uint32_t type_bits, VkMemoryPropertyFlags required,
                                  VkMemoryPropertyFlags preferred = 0) const;
   MemoryInfo memory_info() const noexcept;
+
+  struct UploadScope {
+    Context* ctx = nullptr;
+    UploadScope() noexcept = default;
+    explicit UploadScope(Context* c) noexcept : ctx(c) {}
+    UploadScope(const UploadScope&) = delete;
+    UploadScope& operator=(const UploadScope&) = delete;
+    UploadScope(UploadScope&& o) noexcept : ctx(std::exchange(o.ctx, nullptr)) {}
+    UploadScope& operator=(UploadScope&& o) noexcept {
+      if (this != &o) {
+        finish_noexcept();
+        ctx = std::exchange(o.ctx, nullptr);
+      }
+      return *this;
+    }
+    void flush();
+    ~UploadScope() noexcept { finish_noexcept(); }
+
+   private:
+    void finish_noexcept() noexcept;
+  };
+
+  [[nodiscard]] UploadScope batch_uploads();
+  void flush_uploads();
+  void staged_upload(VkBuffer dst, std::size_t dst_offset, const void* src, std::size_t bytes);
+  void staged_download(VkBuffer src, std::size_t src_offset, void* dst, std::size_t bytes);
+  void record_profile_sample(std::string_view label, double ms) noexcept;
+  void dump_profile(std::string_view header = {}) noexcept;
 
   void begin_commands();
   void compute_barrier();
@@ -123,6 +155,22 @@ class Context {
   }
 
  private:
+  struct StagingBuf {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    std::size_t size = 0;
+  };
+
+  struct ProfileEntry {
+    std::string label;
+    double total_ms = 0.0;
+    std::uint64_t calls = 0;
+  };
+
+  void ensure_staging(StagingBuf& sb, std::size_t min_bytes, bool readback);
+  void destroy_staging(StagingBuf& sb) noexcept;
+
   VkInstance instance_ = VK_NULL_HANDLE;
   VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
   VkPhysicalDevice physical_ = VK_NULL_HANDLE;
@@ -131,9 +179,17 @@ class Context {
   VkCommandPool pool_ = VK_NULL_HANDLE;
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
   VkFence fence_ = VK_NULL_HANDLE;
+  PFN_vkCmdPushDescriptorSetKHR pfn_push_desc_ = nullptr;
+  StagingBuf upload_staging_{};
+  StagingBuf readback_staging_{};
+  std::size_t upload_cursor_ = 0;
+  int upload_batch_depth_ = 0;
+  bool upload_cmd_open_ = false;
   DeviceInfo info_{};
   bool validation_active_ = false;
+  bool profile_active_ = false;
   bool cmd_recording_ = false;
+  std::vector<ProfileEntry> profile_entries_;
 };
 
 class Buffer {
@@ -187,7 +243,7 @@ class ComputePipeline {
   ComputePipeline() noexcept = default;
   ComputePipeline(Context& ctx, std::span<const std::uint32_t> spirv_words, std::uint32_t storage_buffer_count,
                   std::uint32_t push_constant_bytes = 0, std::string_view entry = "main",
-                  std::uint32_t max_sets = 64);
+                  std::uint32_t max_sets = 64, std::uint32_t spec_local_x = 0);
   ~ComputePipeline() noexcept;
   ComputePipeline(const ComputePipeline&) = delete;
   ComputePipeline& operator=(const ComputePipeline&) = delete;
@@ -214,6 +270,7 @@ class ComputePipeline {
   void allocate_descriptor_slab(std::uint32_t count);
 
   VkDevice device_ = VK_NULL_HANDLE;
+  PFN_vkCmdPushDescriptorSetKHR pfn_push_desc_ = nullptr;
   VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
   VkShaderModule shader_ = VK_NULL_HANDLE;
@@ -224,6 +281,7 @@ class ComputePipeline {
   std::uint32_t next_set_ = 0;
   std::uint32_t binding_count_ = 0;
   std::uint32_t push_bytes_ = 0;
+  bool use_push_desc_ = false;
 };
 
 class Arena {
@@ -298,7 +356,11 @@ class Batch {
 
   VkCommandBuffer cmd() const noexcept { return ctx_.command_buffer(); }
   void barrier();
+  void compute_to_transfer_barrier();
+  void transfer_to_compute_barrier();
   void copy_buffer(BufferBinding src, BufferBinding dst, std::size_t bytes);
+  void copy_buffer_raw(BufferBinding src, BufferBinding dst, std::size_t bytes);
+  void fill_zero(BufferBinding dst, std::size_t bytes);
   void track(ComputePipeline* pipeline);
   void submit();
   bool active() const noexcept { return active_; }
