@@ -4,6 +4,7 @@ work/
 *.mp4
 *.npy
 *.pt
+*.webp
 build*/
 __pycache__/
 
