@@ -10,6 +10,7 @@
 #include "core/perf.h"
 #include "core/safetensors.h"
 #include "core/vk.h"
+#include "engine/banner.h"
 #include "engine/inpaint.h"
 #include "engine/media.h"
 #include "engine/preview_options.h"
@@ -361,8 +362,71 @@ void save_diffusion_output(const diffusion_vk::RenderOutput& out, const fs::path
                               "' (expected .png, .jpg, .webp, .mp4, or .safetensors)");
 }
 
+std::string_view weight_format_label(vk_nn::WeightFormat fmt) noexcept {
+  switch (fmt) {
+    case vk_nn::WeightFormat::bf16: return "bf16";
+    case vk_nn::WeightFormat::int8: return "int8";
+    case vk_nn::WeightFormat::int4: return "int4";
+    case vk_nn::WeightFormat::nvfp4: return "nvfp4";
+    case vk_nn::WeightFormat::w4a4: return "w4a4";
+  }
+  return "bf16";
+}
+
+std::string_view step_cache_label(h3_vk::StepCacheMode mode) noexcept {
+  switch (mode) {
+    case h3_vk::StepCacheMode::tea: return "step-cache tea";
+    case h3_vk::StepCacheMode::taylor: return "step-cache taylor";
+    case h3_vk::StepCacheMode::liteca: return "step-cache liteca";
+    case h3_vk::StepCacheMode::off: return "";
+  }
+  return "";
+}
+
+void emit_vk_banner(const vk::Context& ctx, const fs::path& ckpt, std::string_view preset_name,
+                    std::string_view weight_fmt, const std::vector<vk_lora::FileSpec>& loras,
+                    const vk_ops::SparkParams& spark, h3_vk::StepCacheMode step_cache_mode, int est_steps,
+                    int total_blocks, double ready_s, bool trailing_gap) {
+  engine::BannerSpec spec;
+  spec.model = ckpt.stem().string();
+  spec.preset = std::string(preset_name);
+  spec.ready_s = std::max(0.0, ready_s);
+  const vk::DeviceInfo& info = ctx.info();
+  const vk::MemoryInfo mem = ctx.memory_info();
+  spec.gpu = info.name;
+  spec.arch_tag = "vulkan";
+  std::string compute_tag = "fp32";
+  if (info.coop_mat_enabled) {
+    if (info.has_coop_mat_fp16 && info.has_coop_mat_int8) compute_tag = "coop_fp16.coop_int8";
+    else if (info.has_coop_mat_fp16) compute_tag = "coop_fp16";
+    else if (info.has_coop_mat_int8) compute_tag = "coop_int8";
+  }
+  spec.precision = weight_fmt.empty() ? compute_tag : std::format("{}.{}", weight_fmt, compute_tag);
+  std::error_code sz_ec;
+  const std::uintmax_t file_bytes = fs::file_size(ckpt, sz_ec);
+  spec.weights_bytes = sz_ec ? 0u : static_cast<std::size_t>(file_bytes);
+  spec.residency = total_blocks > 0 ? std::format("resident ({}/{})", total_blocks, total_blocks) : std::string("resident");
+  spec.loras.reserve(loras.size());
+  for (const auto& l : loras) {
+    spec.loras.push_back({l.path.stem().string(), double(l.strength), l.apply == vk_lora::ApplyMode::branch});
+  }
+  spec.is_spark = spark.enabled;
+  spec.spark_topk = spark.topk;
+  spec.dense_steps = spark.enabled ? std::max(0, static_cast<int>(std::floor(double(spark.warmup) * double(std::max(1, est_steps))))) : 0;
+  spec.attention_extra = std::string(step_cache_label(step_cache_mode));
+  spec.vram_bytes = mem.total_bytes > 0 ? mem.total_bytes : (info.vram_total_bytes > 0 ? info.vram_total_bytes : info.device_local_bytes);
+  spec.peak_bytes = mem.used_bytes > 0 ? mem.used_bytes : (spec.vram_bytes >= mem.free_bytes ? spec.vram_bytes - mem.free_bytes : 0u);
+  spec.arena_bytes = 0;
+  spec.is_colour = engine::has_colour(2);
+  std::string text = engine::banner(spec);
+  text += trailing_gap ? "\n\n" : "\n";
+  std::fwrite(text.data(), 1, text.size(), stderr);
+  std::fflush(stderr);
+}
+
 namespace render {
 int run(const std::vector<std::string>& args) {
+  const auto t_cli_start = std::chrono::steady_clock::now();
   for (const std::string& arg : args) {
     if (arg == "--help" || arg == "-h") {
       std::fwrite(k_render_usage.data(), 1, k_render_usage.size(), stdout);
@@ -1137,6 +1201,18 @@ int run(const std::vector<std::string>& args) {
 
   vk::Context ctx(device);
   vk_ops::Kernels ops(ctx);
+  const std::string eff_quant = (is_h3 && h3_cfg) ? std::string(weight_format_label(h3_cfg->format)) : parse::ascii_lower(quant);
+  const int banner_steps = !explicit_knots.empty()
+                               ? std::max(1, static_cast<int>(explicit_knots.size()) - 1)
+                               : (has_steps ? steps
+                                            : ((is_h3 && h3_cfg && !h3_cfg->pdd_sigmas.empty())
+                                                   ? std::max(1, static_cast<int>(h3_cfg->pdd_sigmas.size()) - 1)
+                                                   : steps));
+  const int banner_blocks = (is_h3 && h3_cfg) ? h3_cfg->layers : 0;
+  const bool will_show_hud = hud_enabled && (is_h3 || is_diffusion);
+  const double banner_ready_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_cli_start).count();
+  emit_vk_banner(ctx, checkpoint, preset_name, eff_quant, lora_specs, spark, step_cache.mode, banner_steps,
+                 banner_blocks, banner_ready_s, will_show_hud);
   (void)vram_budget_bytes;
   (void)ram_budget_bytes;
   (void)gpu_limit;
@@ -1246,10 +1322,10 @@ int run(const std::vector<std::string>& args) {
   };
 
   VkPreviewSession preview_sess;
-  if (hud_enabled && (is_h3 || is_diffusion)) {
+  if (will_show_hud) {
     const bool required_tae = (preview_spec.vae.mode == engine::PreviewVaeMode::required ||
                                preview_spec.vae.mode == engine::PreviewVaeMode::explicit_path);
-    preview_sess.init(ctx, output, preview_scale, quant, spark.enabled, spark.topk, preview_tae_path,
+    preview_sess.init(ctx, output, preview_scale, eff_quant, spark.enabled, spark.topk, preview_tae_path,
                       preview_spec.vae.fps, required_tae);
   }
 

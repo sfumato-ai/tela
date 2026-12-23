@@ -30,6 +30,7 @@ std::string join(const std::vector<Item>& items, std::string_view sep, auto&& te
 
 std::string gib(std::size_t bytes) { return std::format("{:.1f} GiB", double(bytes) / double(std::size_t(1) << 30)); }
 
+#ifndef TELA_BACKEND_VULKAN
 std::string_view support_note(const Banner& b) noexcept {
   if (!b.kernel_image_ok) return " unsupported: no kernel image in this build";
   switch (b.profile.support) {
@@ -39,6 +40,7 @@ std::string_view support_note(const Banner& b) noexcept {
   }
   return "";
 }
+#endif
 
 std::string bayer_row_colour(int row) {
   if ((row & 1) == 0) {
@@ -58,47 +60,36 @@ std::string_view bayer_row_ascii(int row) {
 
 bool has_colour(int fd) { return os::is_tty(fd) && os::env_var("NO_COLOR").empty(); }
 
-std::string banner(const Banner& b) {
+std::string banner(const BannerSpec& b) {
   const std::string_view sep = b.is_colour ? " \xc2\xb7 " : " | ";
-  const std::string gpu =
-      std::format("{} (sm_{}, {}){}{}{}{}", b.gpu, b.profile.facts.cc, gib(b.vram_bytes),
-                  support_note(b), sep, gpu::name(b.profile.precision),
-                  b.power_limit_w ? std::format("{}{} W", sep, *b.power_limit_w) : "");
+  std::string gpu = b.arch_tag.empty() ? std::format("{} ({}){}", b.gpu, gib(b.vram_bytes), b.support_note)
+                                       : std::format("{} ({}, {}){}", b.gpu, b.arch_tag, gib(b.vram_bytes), b.support_note);
+  if (!b.precision.empty()) gpu += std::format("{}{}", sep, b.precision);
+  if (b.power_limit_w) gpu += std::format("{}{} W", sep, *b.power_limit_w);
 
-  std::string residency_text = b.profile.residency == gpu::Residency::park ? "parked" : "resident";
-  if (b.total_blocks > 0) {
-    if (b.resident_blocks < b.total_blocks) {
-      residency_text = std::format("streamed ({}/{})", b.resident_blocks, b.total_blocks);
-    } else if (b.profile.residency != gpu::Residency::park) {
-      residency_text = std::format("resident ({}/{})", b.resident_blocks, b.total_blocks);
-    }
-  }
+  const std::string residency_text = b.residency.empty() ? std::string("resident") : b.residency;
   const std::string weights = std::format("{}{}{} {}", b.model, sep, gib(b.weights_bytes), residency_text);
-  const std::string loras = b.loras.empty() ? "none" : join(b.loras, sep, [](const lora::File& l) {
-    return std::format("{} {} {}", l.path.stem().string(), scale_text(l.strength),
-                       l.apply == lora::Apply::fold ? "fold" : "branch");
+  const std::string loras = b.loras.empty() ? "none" : join(b.loras, sep, [](const BannerLora& l) {
+    return std::format("{} {} {}", l.name, scale_text(l.strength), l.is_branch ? "branch" : "fold");
   });
-  const plan::Settings& a = b.attention;
-  const std::string attention =
-      (a.variant == plan::Variant::spark
-           ? std::format("Spark fidelity{}top-k {:.0f} %{}{} dense steps", sep, a.topk * 100, sep, b.dense_steps)
-           : std::string("dense")) +
-      (a.ref_cache != plan::RefCache::off
-           ? std::format("{}ref-cache {}", sep, plan::ref_cache_mode_label(a))
-           : (a.reuse_blocks > 0 ? std::format("{}reuse blocks 0-{}", sep, a.reuse_blocks - 1) : ""));
+  std::string attention =
+      b.is_spark ? std::format("Spark fidelity{}top-k {:.0f} %{}{} dense steps", sep, b.spark_topk * 100.0f, sep,
+                               b.dense_steps)
+                 : std::string("dense");
+  if (!b.attention_extra.empty()) attention += std::format("{}{}", sep, b.attention_extra);
   const std::string memory =
       std::format("{} of {} in use{}arena {}", gib(b.peak_bytes), gib(b.vram_bytes), sep, gib(b.arena_bytes));
   const std::string license = std::format("BUSL-1.1 (free < $1M){}enterprise@scrapegraphai.com", sep);
 
   std::vector<std::pair<std::string_view, std::string>> fields;
   fields.reserve(7);
-  fields.emplace_back("gpu", gpu);
+  fields.emplace_back("gpu", std::move(gpu));
   if (!b.preset.empty()) fields.emplace_back("preset", b.preset);
-  fields.emplace_back("weights", weights);
-  fields.emplace_back("LoRAs", loras);
-  fields.emplace_back("attention", attention);
-  fields.emplace_back("memory", memory);
-  fields.emplace_back("license", license);
+  fields.emplace_back("weights", std::move(weights));
+  fields.emplace_back("LoRAs", std::move(loras));
+  fields.emplace_back("attention", std::move(attention));
+  fields.emplace_back("memory", std::move(memory));
+  fields.emplace_back("license", std::move(license));
 
   constexpr std::string_view k_blank = "               ";
   auto gutter = [&](int row) -> std::string {
@@ -128,6 +119,47 @@ std::string banner(const Banner& b) {
   }
   return text;
 }
+
+#ifndef TELA_BACKEND_VULKAN
+std::string banner(const Banner& b) {
+  BannerSpec spec;
+  spec.model = b.model;
+  spec.preset = b.preset;
+  spec.ready_s = b.ready_s;
+  spec.gpu = b.gpu;
+  spec.arch_tag = std::format("sm_{}", b.profile.facts.cc);
+  spec.support_note = std::string(support_note(b));
+  spec.precision = gpu::name(b.profile.precision);
+  spec.power_limit_w = b.power_limit_w;
+  spec.residency = b.profile.residency == gpu::Residency::park ? "parked" : "resident";
+  if (b.total_blocks > 0) {
+    if (b.resident_blocks < b.total_blocks) {
+      spec.residency = std::format("streamed ({}/{})", b.resident_blocks, b.total_blocks);
+    } else if (b.profile.residency != gpu::Residency::park) {
+      spec.residency = std::format("resident ({}/{})", b.resident_blocks, b.total_blocks);
+    }
+  }
+  spec.loras.reserve(b.loras.size());
+  for (const lora::File& l : b.loras) {
+    spec.loras.push_back({l.path.stem().string(), double(l.strength), l.apply == lora::Apply::branch});
+  }
+  const plan::Settings& a = b.attention;
+  spec.is_spark = a.variant == plan::Variant::spark;
+  spec.spark_topk = a.topk;
+  spec.dense_steps = b.dense_steps;
+  if (a.ref_cache != plan::RefCache::off) {
+    spec.attention_extra = std::format("ref-cache {}", plan::ref_cache_mode_label(a));
+  } else if (a.reuse_blocks > 0) {
+    spec.attention_extra = std::format("reuse blocks 0-{}", a.reuse_blocks - 1);
+  }
+  spec.weights_bytes = b.weights_bytes;
+  spec.arena_bytes = b.arena_bytes;
+  spec.peak_bytes = b.peak_bytes;
+  spec.vram_bytes = b.vram_bytes;
+  spec.is_colour = b.is_colour;
+  return banner(spec);
+}
+#endif
 
 std::string render_line(const RenderLine& r) {
   std::string stages = std::format("DiT {:.1f}", r.dit_s);

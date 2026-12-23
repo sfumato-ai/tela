@@ -346,6 +346,7 @@ if(_tela_backend_resolved STREQUAL "vulkan")
     src/core/parse.cpp
     src/core/safetensors.cpp
     src/core/vk.cpp
+    src/engine/banner.cpp
   )
   target_include_directories(tela_vk_core PUBLIC src include)
   target_include_directories(tela_vk_core SYSTEM PRIVATE third_party)

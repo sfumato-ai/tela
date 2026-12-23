@@ -1,5 +1,6 @@
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "engine/banner.h"
 #include "engine/preview_options.h"
 #include "models/common/tokenizer.h"
 #include "vk/flags.h"
@@ -131,6 +132,50 @@ void test_unit_parsers() {
     require(!error_of([] { (void)eng::parse_preview_spec("preview", "linear:fps=6"); }).empty(), "linear:fps rejected");
     require(!error_of([] { (void)eng::parse_preview_spec("preview", "vae:fps=30"); }).empty(), "fps>24 rejected");
     require(!error_of([] { (void)eng::parse_preview_spec("preview", "bogus"); }).empty(), "bogus preview rejected");
+  }
+  {
+    namespace eng = tela::engine;
+    constexpr std::size_t gib = 1024ull * 1024 * 1024;
+    eng::BannerSpec spec;
+    spec.model = "minimax-h3-fl2va-int4";
+    spec.ready_s = 0.4;
+    spec.gpu = "AMD Radeon 780M Graphics (RADV PHOENIX)";
+    spec.arch_tag = "vulkan";
+    spec.precision = "w4a4.coop_fp16";
+    spec.residency = "resident (50/50)";
+    spec.loras = {{"style_v1", 1.0, false}, {"detail", 0.5, true}};
+    spec.is_spark = true;
+    spec.spark_topk = 0.2f;
+    spec.dense_steps = 2;
+    spec.weights_bytes = 11 * gib;
+    spec.arena_bytes = 0;
+    spec.peak_bytes = 2 * gib;
+    spec.vram_bytes = 24 * gib;
+    spec.is_colour = false;
+
+    const std::string plain = eng::banner(spec);
+    require_contains("banner plain header", plain, "  . : = +###   sfumato - tela v");
+    require_contains("banner plain gpu", plain, "   : = +####   gpu        AMD Radeon 780M Graphics (RADV PHOENIX) (vulkan, 24.0 GiB) | w4a4.coop_fp16");
+    require_contains("banner plain weights", plain, "  . : = +###   weights    minimax-h3-fl2va-int4 | 11.0 GiB resident (50/50)");
+    require_contains("banner plain loras", plain, "   : = +####   LoRAs      style_v1 1.0 fold | detail 0.5 branch");
+    require_contains("banner plain attention", plain, "  . : = +###   attention  Spark fidelity | top-k 20 % | 2 dense steps");
+    require_contains("banner plain memory", plain, "               memory     2.0 GiB of 24.0 GiB in use | arena 0.0 GiB");
+    require_contains("banner plain license", plain, "               license    BUSL-1.1 (free < $1M) | enterprise@scrapegraphai.com");
+    for (unsigned char c : plain) {
+      require(c < 128, "plain non-TTY banner must be 7-bit ASCII");
+    }
+
+    spec.is_colour = true;
+    spec.preset = "default.txt";
+    spec.loras.clear();
+    spec.is_spark = false;
+    const std::string coloured = eng::banner(spec);
+    require_contains("banner colour bayer dot", coloured, "\x1b[38;2;89;84;80m\xc2\xb7");
+    require_contains("banner colour bayer solid", coloured, "\x1b[38;2;244;239;231m\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88");
+    require_contains("banner colour header", coloured, "sfumato \xc2\xb7 tela v");
+    require_contains("banner colour preset", coloured, "preset");
+    require_contains("banner colour loras none", coloured, "none");
+    require_contains("banner colour dense", coloured, "dense");
   }
 }
 
