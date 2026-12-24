@@ -429,6 +429,20 @@ target_include_directories(tela_ideogram4 SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_ideogram4 PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_ideogram4)
 
+# QwenImage-2.1 load faces (family skeleton + int8 ConvRot DiT inventory/place +
+# decoder-only VAE). Heavy decode math reuses the exported wan_vae detail runners --
+# no foreign model dir is edited.
+add_library(tela_qwenimage STATIC
+  src/models/qwenimage/pipeline.cpp
+  src/models/qwenimage/dit_weights.cpp
+  src/models/qwenimage/dit.cpp
+  src/models/qwenimage/qi_sampler.cpp
+  src/models/qwenimage/vae.cpp
+  src/models/qwenimage/kernels/qi_ops.cu
+)
+target_link_libraries(tela_qwenimage PUBLIC tela_common tela_wan_vae tela_engine_util)
+tela_apply_warnings(tela_qwenimage)
+
 set(TELA_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_tela_cg_libs "")
 set(_tela_cg_dlls "")
@@ -514,7 +528,7 @@ target_compile_definitions(tela_engine_core PUBLIC TELA_STATIC)
 tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
-target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_engine_util)
+target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_qwenimage tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -768,6 +782,44 @@ if(TELA_TESTS)
   tela_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp tela_h3_pipeline tela_qwen3vl)
   tela_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp tela_h3_pipeline tela_qwen3vl)
+  # Family fingerprint probe: positive/negative samples over a synthetic mini Comfy-Org
+  # checkpoint -- pure header-level work, runs anywhere. The link face adds tela_qwen3vl:
+  # pipeline.cpp carries the production TE leg (lazy-open encode face) and this test pulls
+  # that object through qi::family().
+  tela_add_test(cpu qwenimage_probe tests/cpu/qwenimage_probe.cpp tela_qwenimage tela_qwen3vl)
+  # DiT load gate (L1): real 649-key DiT inventory + full place + byte reconciliation +
+  # dequant legs at blocks {0,16,31}; ~7 GB device residency.
+  tela_add_test(cpu qwenimage_dit_load_probe tests/cpu/qwenimage_dit_load_probe.cpp
+                tela_qwenimage tela_kernels)
+  set_tests_properties(qwenimage_dit_load_probe PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900)
+  # Text encoder gate (T1): the QI text encoder rides the existing qwen3vl open()/encode()
+  # face -- zero product-code changes; ~9.3 GB TE checkpoint streamed on open.
+  tela_add_test(l1 qwenimage_te_probe tests/cpu/qwenimage_te_probe.cpp tela_qwen3vl)
+  set_tests_properties(qwenimage_te_probe PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1200)
+  # VAE gate (V1): decoder-only VAE universe (synthetic fixture ~0.4 GB) + real-file leg +
+  # composite-decode finiteness/determinism.
+  tela_add_test(l1 qwenimage_vae_probe tests/cpu/qwenimage_vae_probe.cpp tela_qwenimage)
+  set_tests_properties(qwenimage_vae_probe PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900)
+  # Sampler gate: QiFlowSchedule vs external golden npy -- pure CPU, runs anywhere.
+  tela_add_test(cpu qwenimage_sampler_probe tests/cpu/qwenimage_sampler_probe.cpp tela_qwenimage)
+  # Forward gate (F1): convrot direction-contract parity (block-0 to_q device-vs-host
+  # reconstruct) + synthetic small-geometry full 32-block forward finiteness/bitwise
+  # determinism on real weights (~7 GB placed universe + ~0.85 GB slot arena).
+  tela_add_test(l1 qwenimage_dit_fwd_probe tests/cpu/qwenimage_dit_fwd_probe.cpp
+                tela_qwenimage tela_kernels)
+  set_tests_properties(qwenimage_dit_fwd_probe PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1200)
+  # End-to-end gate: prompt -> 1024^2 PNG (TE encode x2 -> 40-step Euler over the released
+  # schedule -> VAE decode -> white-composite RGB). Full-size geometry both prompts; generous
+  # wall clock keeps serial GPU boxes calm ("speed does not matter, stability does").
+  tela_add_test(l1 qwenimage_e2e_probe tests/cpu/qwenimage_e2e_probe.cpp
+                tela_qwenimage tela_qwen3vl tela_kernels)
+  set_tests_properties(qwenimage_e2e_probe PROPERTIES RESOURCE_LOCK gpu TIMEOUT 3600)
+  # Engine-entry smoke gate: family().create()/configure/render product-face smoke -- one
+  # prompt through RenderPipeline into the RGB24 frames contract + validate negative
+  # assertions (unknown-extra rejection, pending-CFG guard). Minutes-scale like its e2e sibling.
+  tela_add_test(l1 qwenimage_engine_entry_probe tests/cpu/qwenimage_engine_entry_probe.cpp
+                tela_qwenimage tela_qwen3vl tela_kernels tela_engine_util)
+  set_tests_properties(qwenimage_engine_entry_probe PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800)
   tela_add_test(cpu text_encoder_w4a8 tests/cpu/text_encoder_w4a8.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu vae_fit tests/cpu/vae_fit.cpp tela_h3_video_vae)
   tela_add_test(cpu vae_image tests/cpu/vae_image.cpp tela_h3_video_vae tela_cli_support)
