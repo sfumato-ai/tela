@@ -429,6 +429,18 @@ target_include_directories(tela_ideogram4 SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_ideogram4 PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_ideogram4)
 
+add_library(tela_zimage STATIC
+  src/models/zimage/options.cpp
+  src/models/zimage/dit_weights.cpp
+  src/models/zimage/dit.cpp
+  src/models/zimage/pipeline.cpp
+  src/models/zimage/kernels/ops.cu
+)
+target_link_libraries(tela_zimage PUBLIC tela_qwen3vl tela_ideogram4 tela_engine_util)
+target_include_directories(tela_zimage SYSTEM PRIVATE third_party)
+target_compile_definitions(tela_zimage PRIVATE TELA_STATIC)
+tela_apply_warnings(tela_zimage)
+
 set(TELA_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_tela_cg_libs "")
 set(_tela_cg_dlls "")
@@ -514,7 +526,7 @@ target_compile_definitions(tela_engine_core PUBLIC TELA_STATIC)
 tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
-target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_engine_util)
+target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_zimage tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -723,6 +735,7 @@ if(TELA_TESTS)
   tela_add_test(cpu streaming_video_io tests/cpu/streaming_video_io.cpp tela_cli_support)
   tela_add_test(cpu engine_modalities_samplers tests/cpu/engine_modalities_samplers.cpp tela_engine)
   tela_add_test(cpu sampler_oracle tests/cpu/sampler_oracle.cpp tela_h3_dit tela_engine)
+  tela_add_test(cpu zimage_probe tests/cpu/zimage_probe.cpp tela_engine)
   tela_add_test(cpu engine_options tests/cpu/engine_options.cpp tela_cli_support)
   add_dependencies(test_engine_options tela-cli)
   tela_add_test(cpu engine_output_name tests/cpu/engine_output_name.cpp tela_cli_support)

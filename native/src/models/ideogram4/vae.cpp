@@ -233,6 +233,17 @@ struct Packer {
     gpu::sync_setup(stream);
   }
 
+  bool optional_conv(const std::string& native_prefix, int c_out, int c_in, int k, ConvW& out) {
+    const std::string w_key = resolve_key(*st, cfg.is_diffusers, native_prefix + ".weight");
+    const std::string b_key = resolve_key(*st, cfg.is_diffusers, native_prefix + ".bias");
+    const bool has_w = st->has(w_key);
+    const bool has_b = st->has(b_key);
+    if (!has_w && !has_b) return false;
+    TELA_CHECK(has_w && has_b, "flux2_vae: partial " + native_prefix + " key pair in checkpoint");
+    conv(native_prefix, c_out, c_in, k, out);
+    return true;
+  }
+
   void resnet(const std::string& p, int c_in, int c_out, ResnetW& out) {
     norm(p + ".norm1", c_in, out.norm1);
     conv(p + ".conv1", c_out, c_in, 3, out.conv1);
@@ -267,11 +278,13 @@ struct Packer {
     mid("encoder.mid", c_in, enc.mid);
     norm("encoder.norm_out", c_in, enc.norm_out);
     conv("encoder.conv_out", 2 * cfg.z_channels, c_in, 3, enc.conv_out);
-    conv("encoder.quant_conv", 2 * cfg.z_channels, 2 * cfg.z_channels, 1, enc.quant_conv);
+    enc.has_quant_conv = optional_conv("encoder.quant_conv", 2 * cfg.z_channels, 2 * cfg.z_channels, 1,
+                                       enc.quant_conv);
   }
 
   void pack_decoder(DecoderW& dec) {
-    conv("decoder.post_quant_conv", cfg.z_channels, cfg.z_channels, 1, dec.post_quant_conv);
+    dec.has_post_quant_conv = optional_conv("decoder.post_quant_conv", cfg.z_channels, cfg.z_channels, 1,
+                                            dec.post_quant_conv);
     int c_in = cfg.ch * cfg.ch_mult[3];
     conv("decoder.conv_in", c_in, cfg.z_channels, 3, dec.conv_in);
     mid("decoder.mid", c_in, dec.mid);
@@ -575,9 +588,13 @@ std::vector<float> AutoEncoder::encode_tile(const std::uint8_t* rgb_u8, int heig
 
     run_group_norm(c, cfg_, enc_.norm_out, cur, cur, ch, cw, true);
     run_conv3x3(c, enc_.conv_out, cur, ch, cw, 1, 1, false, nxt);
-    run_conv1x1(c, enc_.quant_conv, nxt, ch * cw, cur);
+    const __nv_bfloat16* moments = nxt;
+    if (enc_.has_quant_conv) {
+      run_conv1x1(c, enc_.quant_conv, nxt, ch * cw, cur);
+      moments = cur;
+    }
     if (!c.is_measuring()) {
-      ideogram_ops::nhwc_bf16_to_nchw_f32_slice(cur, z_out_dev, ch, cw, 2 * cfg_.z_channels, cfg_.z_channels,
+      ideogram_ops::nhwc_bf16_to_nchw_f32_slice(moments, z_out_dev, ch, cw, 2 * cfg_.z_channels, cfg_.z_channels,
                                                 c.stream);
     }
   };
@@ -632,8 +649,12 @@ std::vector<std::uint8_t> AutoEncoder::decode_tile(const float* z_chw, bool is_d
         }
         ideogram_ops::nchw_f32_to_nhwc_bf16(z_src, z_nhwc.data, cfg_.z_channels, latent_h, latent_w, c.stream);
       }
-      run_conv1x1(c, dec_.post_quant_conv, z_nhwc.data, latent_h * latent_w, z_pq.data);
-      run_conv3x3(c, dec_.conv_in, z_pq.data, latent_h, latent_w, 1, 1, false, cur);
+      const __nv_bfloat16* z_conv_in = z_nhwc.data;
+      if (dec_.has_post_quant_conv) {
+        run_conv1x1(c, dec_.post_quant_conv, z_nhwc.data, latent_h * latent_w, z_pq.data);
+        z_conv_in = z_pq.data;
+      }
+      run_conv3x3(c, dec_.conv_in, z_conv_in, latent_h, latent_w, 1, 1, false, cur);
     }
 
     int ch = latent_h, cw = latent_w;

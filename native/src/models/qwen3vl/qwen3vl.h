@@ -118,6 +118,7 @@ struct OpenOptions {
   int target_hidden = 0;
   std::size_t peer_host_need_bytes = 0;
   bool allow_vram_cache = false;
+  float rope_theta_override = 0.0f;
 };
 
 inline constexpr std::array<int, 2> resolve_saliency_layers(int layers,

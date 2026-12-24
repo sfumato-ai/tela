@@ -84,6 +84,7 @@ struct EncoderW {
   NormW norm_out;
   ConvW conv_out;
   ConvW quant_conv;
+  bool has_quant_conv = false;
 };
 
 struct DecoderW {
@@ -93,6 +94,7 @@ struct DecoderW {
   std::array<UpLevelW, 4> up{};
   NormW norm_out;
   ConvW conv_out;
+  bool has_post_quant_conv = false;
 };
 
 class AutoEncoder {
