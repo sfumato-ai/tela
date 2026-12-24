@@ -346,6 +346,12 @@ std::vector<float> build_video_sigmas(const std::vector<float>& pdd_sigmas, int 
   return sig;
 }
 
+double time_span(int latent_frames) noexcept {
+  double sum = 0.0;
+  for (int k = 0; k < latent_frames; ++k) sum += frame_span(k);
+  return sum;
+}
+
 std::vector<float> build_rope_cs(int l_text, int frames, int h_lat, int w_lat, int audio_streams, int audio_t,
                                  int head_dim, std::span<const float> inv_freq, double time_offset) {
   const int nf = static_cast<int>(inv_freq.size());
@@ -372,6 +378,56 @@ std::vector<float> build_rope_cs(int l_text, int frames, int h_lat, int w_lat, i
     append_audio_rope_tokens(cs, rot_pairs, inv_freq, audio_streams, audio_t, cursor, w_low, w_high);
   }
   return cs;
+}
+
+std::vector<float> build_rope_cs(int l_text, int frames, int h_lat, int w_lat, int audio_streams, int audio_t,
+                                 int head_dim, std::span<const float> inv_freq, double time_offset,
+                                 std::span<const VideoRefLatent> video_refs,
+                                 std::span<const AudioRefLatent> audio_refs) {
+  const int nf = static_cast<int>(inv_freq.size());
+  const int rot_pairs = (std::min(head_dim / 2, nf * 3) / 2) * 2;
+  if (rot_pairs <= 0 || nf <= 0) return {};
+  const std::vector<double> col_at = spatial_axis(w_lat, h_lat, w_lat);
+  const double w_low = col_at.empty() ? 0.0 : col_at.front();
+  const double w_high = col_at.empty() ? 0.0 : col_at.back();
+
+  double sheet_span = 0.0;
+  for (const auto& vr : video_refs) {
+    if (vr.is_sheet) sheet_span += (vr.frames == 1) ? 1.0 : time_span(vr.frames);
+  }
+  double sheet_cursor = double(l_text);
+  double cursor = double(l_text) + sheet_span + time_offset;
+  std::vector<float> ref_v_rope;
+  for (const auto& vr : video_refs) {
+    const double span = (vr.frames == 1) ? 1.0 : time_span(vr.frames);
+    if (vr.is_sheet) {
+      append_rope_tokens(ref_v_rope, rot_pairs, inv_freq, vr.frames, vr.h_lat, vr.w_lat, sheet_cursor);
+      sheet_cursor += span;
+    } else {
+      append_rope_tokens(ref_v_rope, rot_pairs, inv_freq, vr.frames, vr.h_lat, vr.w_lat, cursor);
+      cursor += span;
+    }
+  }
+  std::vector<float> ref_a_rope;
+  for (const auto& ar : audio_refs) {
+    append_audio_rope_tokens(ref_a_rope, rot_pairs, inv_freq, audio_streams, ar.steps, cursor, w_low, w_high);
+    cursor += double(ar.steps);
+  }
+  const double target_offset = cursor - double(l_text);
+  std::vector<float> rope_cs =
+      build_rope_cs(l_text, frames, h_lat, w_lat, audio_streams, audio_t, head_dim, inv_freq, target_offset);
+  if (ref_v_rope.empty() && ref_a_rope.empty()) return rope_cs;
+
+  const int l_img = frames * (h_lat / 2) * (w_lat / 2);
+  const std::size_t floats_per_tok = std::size_t(rot_pairs) * 2u;
+  const std::size_t split_pos = std::size_t(l_text + l_img) * floats_per_tok;
+  std::vector<float> merged;
+  merged.reserve(rope_cs.size() + ref_v_rope.size() + ref_a_rope.size());
+  merged.insert(merged.end(), rope_cs.begin(), rope_cs.begin() + static_cast<std::ptrdiff_t>(split_pos));
+  merged.insert(merged.end(), ref_v_rope.begin(), ref_v_rope.end());
+  merged.insert(merged.end(), rope_cs.begin() + static_cast<std::ptrdiff_t>(split_pos), rope_cs.end());
+  merged.insert(merged.end(), ref_a_rope.begin(), ref_a_rope.end());
+  return merged;
 }
 
 bool Config::matches(const Safetensors& st) noexcept { return detect_h3_prefix(st) != "\x01"; }
@@ -737,6 +793,7 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
     rope_key.push_back(vr.frames);
     rope_key.push_back(vr.h_lat);
     rope_key.push_back(vr.w_lat);
+    rope_key.push_back(vr.is_sheet ? 1 : 0);
   }
   rope_key.push_back(-1);
   for (const auto& ar : opts.audio_refs) rope_key.push_back(ar.steps);
@@ -766,42 +823,9 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
     ws.d_lat.upload(ctx, video_lat_cthw.data(), lat_bytes);
 
     if (!rope_hit) {
-      std::vector<float> rope_cs;
-      if (rot_pairs > 0) {
-        const std::vector<double> col_at = spatial_axis(w_lat, h_lat, w_lat);
-        const double w_low = col_at.empty() ? 0.0 : col_at.front();
-        const double w_high = col_at.empty() ? 0.0 : col_at.back();
-        double cursor = double(l_text) + opts.rope_time_offset;
-        std::vector<float> ref_v_rope;
-        for (const auto& vr : opts.video_refs) {
-          append_rope_tokens(ref_v_rope, rot_pairs, inv_freq_, vr.frames, vr.h_lat, vr.w_lat, cursor);
-          if (vr.frames == 1) {
-            cursor += 1.0;
-          } else {
-            for (int t = 0; t < vr.frames; ++t) cursor += frame_span(t);
-          }
-        }
-        std::vector<float> ref_a_rope;
-        for (const auto& ar : opts.audio_refs) {
-          append_audio_rope_tokens(ref_a_rope, rot_pairs, inv_freq_, cfg_.audio_streams, ar.steps, cursor, w_low,
-                                   w_high);
-          cursor += double(ar.steps);
-        }
-        const double target_offset = cursor - double(l_text);
-        rope_cs = build_rope_cs(l_text, frames, h_lat, w_lat, with_audio ? cfg_.audio_streams : 0, audio_t,
-                                cfg_.head_dim, inv_freq_, target_offset);
-        if (!ref_v_rope.empty() || !ref_a_rope.empty()) {
-          const std::size_t floats_per_tok = std::size_t(rot_pairs) * 2u;
-          const std::size_t split_pos = std::size_t(l_text + l_img) * floats_per_tok;
-          std::vector<float> merged;
-          merged.reserve(std::size_t(l_total) * floats_per_tok);
-          merged.insert(merged.end(), rope_cs.begin(), rope_cs.begin() + static_cast<std::ptrdiff_t>(split_pos));
-          merged.insert(merged.end(), ref_v_rope.begin(), ref_v_rope.end());
-          merged.insert(merged.end(), rope_cs.begin() + static_cast<std::ptrdiff_t>(split_pos), rope_cs.end());
-          merged.insert(merged.end(), ref_a_rope.begin(), ref_a_rope.end());
-          rope_cs = std::move(merged);
-        }
-      }
+      std::vector<float> rope_cs =
+          build_rope_cs(l_text, frames, h_lat, w_lat, with_audio ? cfg_.audio_streams : 0, audio_t, cfg_.head_dim,
+                        inv_freq_, opts.rope_time_offset, opts.video_refs, opts.audio_refs);
       ws.d_rope = vk_nn::upload_f32_vec(ctx, rope_cs);
       ws.rope_key = std::move(rope_key);
       ws.rope_time_offset = opts.rope_time_offset;
@@ -1208,6 +1232,11 @@ AvOutput Dit::forward_av_step(vk::Context& ctx, vk_ops::Kernels& ops, const std:
     b->barrier();
     record_mod_gate_add(*b, 5);
     b->submit();
+    if (opts.on_block) {
+      const int done = static_cast<int>(bi) + 1;
+      const int total = static_cast<int>(blocks_.size());
+      if ((done % 5) == 0 || done == total) opts.on_block(opts.on_block_ctx, done, total);
+    }
   }
 
   {

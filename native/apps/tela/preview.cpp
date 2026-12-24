@@ -1184,7 +1184,8 @@ void PreviewHud::worker_loop() {
       const bool anim_tick =
           !has_decoded_rgb_ && preview_frames_.size() > 1 &&
           (Clock::now() - last_anim_t_ >= std::chrono::milliseconds(anim_period_ms_));
-      const bool periodic = (snap_.phase == HudPhase::encode || snap_.phase == HudPhase::decode);
+      const bool periodic =
+          (snap_.phase == HudPhase::encode || snap_.phase == HudPhase::sample || snap_.phase == HudPhase::decode);
       if (!dirty_ && !raw_frames_dirty_ && !periodic && !anim_tick) continue;
       dirty_ = false, snap = snap_, g = grid_, ggen = grid_gen_, is_redraw = has_drawn_;
       snap.elapsed_s = elapsed_sec(render_t0_), snap.stage_elapsed_s = elapsed_sec(stage_t0_);

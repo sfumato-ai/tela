@@ -9,11 +9,13 @@
 #include <charconv>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -68,6 +70,26 @@ inline std::string ascii_lower(std::string_view text) {
   std::string out(text);
   for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   return out;
+}
+
+template <class T>
+inline bool read_integer(std::string_view text, T& out) noexcept {
+  if (text.empty()) return false;
+  std::string_view digits = text;
+  if constexpr (std::is_signed_v<T>) {
+    if (digits.front() == '-') digits.remove_prefix(1);
+  }
+  if (digits.empty()) return false;
+  for (char c : digits) {
+    if (c < '0' || c > '9') return false;
+  }
+  const auto [stop, ec] = std::from_chars(text.data(), text.data() + text.size(), out);
+  return ec == std::errc{} && stop == text.data() + text.size();
+}
+
+inline std::uint64_t random_seed() {
+  std::random_device rd;
+  return std::uniform_int_distribution<std::uint32_t>(1u, 0xFFFFFFFFu)(rd);
 }
 
 inline std::string_view trim(std::string_view text) noexcept {

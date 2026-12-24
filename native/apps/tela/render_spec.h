@@ -10,7 +10,6 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
-#include <charconv>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -150,20 +149,8 @@ std::pair<std::string_view, std::string_view> split_media_option_modifiers(std::
                                                                             std::string_view key = {});
 std::filesystem::path extract_media_option_path(std::string_view value, std::string_view key = {});
 
-template <class T>
-inline bool read_integer(std::string_view text, T& out) {
-  if (text.empty()) return false;
-  std::string_view digits = text;
-  if constexpr (std::is_signed_v<T>)
-    if (digits.front() == '-') digits.remove_prefix(1);
-  if (digits.empty()) return false;
-  for (char c : digits)
-    if (c < '0' || c > '9') return false;
-  const auto [stop, ec] = std::from_chars(text.data(), text.data() + text.size(), out);
-  return ec == std::errc{} && stop == text.data() + text.size();
-}
-
-std::uint64_t random_seed();
+using parse::read_integer;
+using parse::random_seed;
 std::int64_t unix_now() noexcept;
 using parse::path_from_utf8;
 struct AudioSpec {

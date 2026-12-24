@@ -14,7 +14,6 @@
 #include <future>
 #include <map>
 #include <mutex>
-#include <random>
 
 namespace tela::cli {
 namespace {
@@ -286,11 +285,6 @@ std::string MediaResolver::resolve_media(std::string_view param, std::string_vie
   if (policy == SpecPolicy::local_fs || allow_local_paths) return std::string(value);
   throw BadRequest("local file paths are not allowed over HTTP for '" + std::string(param) + "'", std::string(param),
                    400, "invalid_value");
-}
-
-std::uint64_t random_seed() {
-  std::random_device rd;
-  return std::uniform_int_distribution<std::uint32_t>(1u, 0xFFFFFFFFu)(rd);
 }
 
 std::int64_t unix_now() noexcept {

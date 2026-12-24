@@ -75,7 +75,7 @@ constexpr std::string_view k_render_usage =
     "                   [--ref <media>[:size|:w<spec>]]... [--refmod <name>[:strength[:copies]]]...\n"
     "                   [--first-frame <p>] [--last-frame <p>] [--extend <spec>] [--pins <csv>] [--remake]\n"
     "                   [--canvas <p>] [--mask <spec>] [--denoise <f>] [--diff-diffusion auto|on|off] [--facefix] [--dub <p>]\n"
-    "                   [--window-frames <n>] [--window-overlap <n>] [--window-blend <spec>] [--prefix-noise-aug <f>]\n"
+    "                   [--window-frames <n>] [--window-overlap <n>] [--window-rope local|global] [--window-blend <spec>] [--prefix-noise-aug <f>]\n"
     "                   [--decode on|off] [--stop-after-step <k>] [--resume-step <k>] [--save-request <path>]\n"
     "                   [--audio forced|generate|none|<path>[:START-END]] [--shots <@storyboard.json>]\n"
     "                   [-i <media>] [--upscaler <spec>] [--snapback [on|off]]\n"
@@ -408,20 +408,441 @@ void emit_vk_banner(const vk::Context& ctx, const fs::path& ckpt, std::string_vi
   spec.residency = total_blocks > 0 ? std::format("resident ({}/{})", total_blocks, total_blocks) : std::string("resident");
   spec.loras.reserve(loras.size());
   for (const auto& l : loras) {
-    spec.loras.push_back({l.path.stem().string(), double(l.strength), l.apply == vk_lora::ApplyMode::branch});
+    const bool is_branch = l.apply == vk_lora::ApplyMode::branch;
+    spec.loras.push_back({l.path.stem().string(), double(l.strength), is_branch});
+    if (is_branch) {
+      std::error_code lec;
+      const std::uintmax_t lb = fs::file_size(l.path, lec);
+      if (!lec) spec.weights_bytes += static_cast<std::size_t>(lb);
+    }
   }
   spec.is_spark = spark.enabled;
   spec.spark_topk = spark.topk;
   spec.dense_steps = spark.enabled ? std::max(0, static_cast<int>(std::floor(double(spark.warmup) * double(std::max(1, est_steps))))) : 0;
   spec.attention_extra = std::string(step_cache_label(step_cache_mode));
   spec.vram_bytes = mem.total_bytes > 0 ? mem.total_bytes : (info.vram_total_bytes > 0 ? info.vram_total_bytes : info.device_local_bytes);
-  spec.peak_bytes = mem.used_bytes > 0 ? mem.used_bytes : (spec.vram_bytes >= mem.free_bytes ? spec.vram_bytes - mem.free_bytes : 0u);
   spec.arena_bytes = 0;
+  spec.peak_bytes = rh::banner_in_use_bytes(mem, spec.vram_bytes, spec.weights_bytes, spec.arena_bytes);
   spec.is_colour = engine::has_colour(2);
   std::string text = engine::banner(spec);
   text += trailing_gap ? "\n\n" : "\n";
   std::fwrite(text.data(), 1, text.size(), stderr);
   std::fflush(stderr);
+}
+
+struct EncodedPrompt {
+  std::vector<float> states;
+  std::vector<std::uint8_t> tags;
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void run_h3_windowed(vk::Context& ctx, vk_ops::Kernels& ops, const h3_vk::Dit& dit, std::vector<float>& lat,
+                     std::vector<float>& a_lat, const std::vector<float>& txt_neg, const EncodedPrompt& txt_cond_ep,
+                     bool has_pre_encoded_first, const std::vector<std::string>& win_prompts, int h3_lat_t, int lh,
+                     int lw, int audio_t, int win_t, int window_overlap, const rh::WindowBlendSpec& window_blend,
+                     bool has_guide, bool is_window_rope_global, const rh::H3SampleConfig& scfg,
+                     const std::function<EncodedPrompt(const std::string&)>& encode_prompt) {
+  const int lat_c = dit.config().video_in / 4;
+  const int a_lanes = dit.config().audio_in * dit.config().audio_streams;
+  const int n_steps = std::max(1, static_cast<int>(scfg.sigmas.size()) - 1);
+  if (scfg.stop_after_step > 0) {
+    throw std::runtime_error("sampler: render_windowed does not support --stop-after-step; pass --window-frames 0");
+  }
+  const rh::WindowScheduleSpec schedule = rh::resolve_h3_window_schedule(window_blend, n_steps, has_guide);
+  rh::check_windowed_sampler_compat(scfg.sampler, n_steps, schedule);
+
+  const bool has_audio = (audio_t > 0 && !a_lat.empty());
+  const std::vector<rh::WindowSpan> windows =
+      rh::plan_h3_windows(h3_lat_t, win_t, window_overlap, schedule, has_audio ? audio_t : 0);
+  if (windows.empty()) return;
+
+  const std::size_t hw = std::size_t(lh) * std::size_t(lw);
+  const std::size_t total_v = lat.size();
+  const std::size_t total_a = has_audio ? a_lat.size() : 0u;
+  const float audio_scale =
+      (total_a > 0 && scfg.shift_audio > 0.0f) ? (scfg.shift_video / scfg.shift_audio) : 1.0f;
+  const float inv_audio_scale = (audio_scale != 1.0f && audio_scale != 0.0f) ? (1.0f / audio_scale) : 1.0f;
+  const bool has_base_v_mask = !scfg.mask_video.empty() && scfg.mask_video.size() >= total_v &&
+                               scfg.clean_video.size() >= total_v;
+  const bool has_base_a_mask = has_audio && !scfg.mask_audio.empty() && scfg.mask_audio.size() >= total_a &&
+                               scfg.clean_audio.size() >= total_a;
+  const bool audio_forced =
+      has_base_a_mask &&
+      std::all_of(scfg.mask_audio.begin(), scfg.mask_audio.begin() + static_cast<std::ptrdiff_t>(total_a),
+                  [](float m) { return m == 0.0f; });
+
+  auto copy_v = [&](const float* src, int src_t, int src_off, float* dst, int dst_t, int dst_off, int count) {
+    if (count <= 0) return;
+    const std::size_t n = std::size_t(count) * hw;
+    for (int c = 0; c < lat_c; ++c) {
+      std::copy_n(src + (std::size_t(c) * std::size_t(src_t) + std::size_t(src_off)) * hw, n,
+                  dst + (std::size_t(c) * std::size_t(dst_t) + std::size_t(dst_off)) * hw);
+    }
+  };
+  auto copy_a = [&](const float* src, int src_t, int src_off, float* dst, int dst_t, int dst_off, int count) {
+    if (count <= 0) return;
+    for (int lane = 0; lane < a_lanes; ++lane) {
+      std::copy_n(src + std::size_t(lane) * std::size_t(src_t) + std::size_t(src_off), std::size_t(count),
+                  dst + std::size_t(lane) * std::size_t(dst_t) + std::size_t(dst_off));
+    }
+  };
+
+  auto slice_window_audio_refs = [&](const rh::WindowSpan& w, bool is_last) -> std::vector<h3_vk::AudioRefLatent> {
+    if (scfg.audio_refs.empty()) return {};
+    if (scfg.audio_refs.size() != 1 || w.audio_len <= 0 || scfg.audio_refs[0].steps <= w.audio_len) {
+      return {scfg.audio_refs.begin(), scfg.audio_refs.end()};
+    }
+    const auto& ar = scfg.audio_refs[0];
+    const int beg = rh::h3_audio_slice_begin(ar.steps, w.audio_len, h3_vk::time_span(w.video_begin), is_last);
+    h3_vk::AudioRefLatent sliced;
+    sliced.steps = w.audio_len;
+    sliced.strength = ar.strength;
+    sliced.latent_cst.assign(std::size_t(a_lanes) * std::size_t(w.audio_len), 0.0f);
+    copy_a(ar.latent_cst.data(), ar.steps, beg, sliced.latent_cst.data(), w.audio_len, 0, w.audio_len);
+    return {std::move(sliced)};
+  };
+
+  std::vector<EncodedPrompt> beat_eps(win_prompts.size());
+  for (std::size_t bi = 0; bi < win_prompts.size(); ++bi) {
+    if (win_prompts.size() == 1 || (bi == 0 && has_pre_encoded_first)) {
+      beat_eps[bi] = txt_cond_ep;
+    } else {
+      beat_eps[bi] = encode_prompt(win_prompts[bi]);
+    }
+  }
+  auto window_ep = [&](std::size_t wi) -> const EncodedPrompt& {
+    return beat_eps[std::min<std::size_t>(wi, beat_eps.size() - 1)];
+  };
+
+  std::vector<std::vector<h3_vk::AudioRefLatent>> win_arefs(windows.size());
+  for (std::size_t wi = 0; wi < windows.size(); ++wi) {
+    win_arefs[wi] = slice_window_audio_refs(windows[wi], wi + 1 == windows.size());
+  }
+
+  const std::vector<float> init_lat = lat;
+  const std::vector<float> init_a_lat = a_lat;
+  std::vector<float> clean_a_scaled;
+  if (has_base_a_mask) {
+    clean_a_scaled.resize(total_a);
+    for (std::size_t i = 0; i < total_a; ++i) clean_a_scaled[i] = scfg.clean_audio[i] * audio_scale;
+  }
+  std::vector<float> x_video;
+  std::vector<float> x_audio;
+
+  if (schedule.seq_steps > 0) {
+    x_video.assign(total_v, 0.0f);
+    if (has_audio) x_audio = audio_forced ? clean_a_scaled : std::vector<float>(total_a, 0.0f);
+    std::vector<float> prev_den_v;
+    std::vector<float> prev_den_a;
+    int owned_v = 0, owned_a = 0;
+    for (std::size_t wi = 0; wi < windows.size(); ++wi) {
+      const rh::WindowSpan& w = windows[wi];
+      const std::size_t w_v = std::size_t(lat_c) * std::size_t(w.video_len) * hw;
+      const std::size_t w_a = has_audio ? (std::size_t(a_lanes) * std::size_t(w.audio_len)) : 0u;
+      std::vector<float> w_lat(w_v, 0.0f);
+      copy_v(init_lat.data(), h3_lat_t, w.video_begin, w_lat.data(), w.video_len, 0, w.video_len);
+      std::vector<float> w_aud(w_a, 0.0f);
+      if (has_audio) copy_a(init_a_lat.data(), audio_t, w.audio_begin, w_aud.data(), w.audio_len, 0, w.audio_len);
+      const EncodedPrompt& w_ep = window_ep(wi);
+
+      auto wcfg = scfg;
+      wcfg.audio_refs = win_arefs[wi];
+      wcfg.text_tags = w_ep.tags;
+      wcfg.rope_time_offset = is_window_rope_global ? h3_vk::time_span(w.video_begin) : 0.0;
+      wcfg.resume_step = 0;
+      wcfg.stop_after_step = schedule.seq_steps;
+      wcfg.step_cache.reset();
+      wcfg.clean_video.clear();
+      wcfg.mask_video.clear();
+      wcfg.clean_audio.clear();
+      wcfg.mask_audio.clear();
+      wcfg.on_step_x0 = {};
+      if (scfg.on_block) {
+        const int total_units = static_cast<int>(windows.size()) * n_steps;
+        const int unit_base = static_cast<int>(wi) * schedule.seq_steps;
+        wcfg.on_block = [&, unit_base, total_units](int st, int, int blk, int blks) {
+          scfg.on_block(unit_base + st, total_units, blk, blks);
+        };
+      } else {
+        wcfg.on_block = {};
+      }
+
+      if (has_base_v_mask) {
+        wcfg.clean_video.assign(w_v, 0.0f);
+        wcfg.mask_video.assign(w_v, 1.0f);
+        copy_v(scfg.clean_video.data(), h3_lat_t, w.video_begin, wcfg.clean_video.data(), w.video_len, 0, w.video_len);
+        copy_v(scfg.mask_video.data(), h3_lat_t, w.video_begin, wcfg.mask_video.data(), w.video_len, 0, w.video_len);
+      }
+      if (has_base_a_mask) {
+        wcfg.clean_audio.assign(w_a, 0.0f);
+        wcfg.mask_audio.assign(w_a, 1.0f);
+        copy_a(scfg.clean_audio.data(), audio_t, w.audio_begin, wcfg.clean_audio.data(), w.audio_len, 0, w.audio_len);
+        copy_a(scfg.mask_audio.data(), audio_t, w.audio_begin, wcfg.mask_audio.data(), w.audio_len, 0, w.audio_len);
+      }
+      if (wi > 0 && !w.pin_video.empty()) {
+        if (wcfg.clean_video.size() != w_v) wcfg.clean_video.assign(w_v, 0.0f);
+        if (wcfg.mask_video.size() != w_v) wcfg.mask_video.assign(w_v, 1.0f);
+        const rh::WindowSpan& prev = windows[wi - 1];
+        const int src_v = (w.video_begin + w.pin_video.begin) - prev.video_begin;
+        copy_v(prev_den_v.data(), prev.video_len, src_v, wcfg.clean_video.data(), w.video_len, w.pin_video.begin,
+               w.pin_video.len());
+        for (int c = 0; c < lat_c; ++c) {
+          std::fill_n(wcfg.mask_video.data() +
+                          (std::size_t(c) * std::size_t(w.video_len) + std::size_t(w.pin_video.begin)) * hw,
+                      std::size_t(w.pin_video.len()) * hw, 0.0f);
+        }
+      }
+      if (has_audio && !audio_forced && wi > 0 && !w.pin_audio.empty()) {
+        if (wcfg.clean_audio.size() != w_a) wcfg.clean_audio.assign(w_a, 0.0f);
+        if (wcfg.mask_audio.size() != w_a) wcfg.mask_audio.assign(w_a, 1.0f);
+        const rh::WindowSpan& prev = windows[wi - 1];
+        const int src_a = (w.audio_begin + w.pin_audio.begin) - prev.audio_begin;
+        copy_a(prev_den_a.data(), prev.audio_len, src_a, wcfg.clean_audio.data(), w.audio_len, w.pin_audio.begin,
+               w.pin_audio.len());
+        for (int lane = 0; lane < a_lanes; ++lane) {
+          std::fill_n(wcfg.mask_audio.data() + std::size_t(lane) * std::size_t(w.audio_len) +
+                          std::size_t(w.pin_audio.begin),
+                      std::size_t(w.pin_audio.len()), 0.0f);
+        }
+      }
+
+      std::vector<float> cur_den_v, cur_den_a;
+      rh::run_h3_sampling_loop(ctx, ops, dit, w_lat, w_aud, w_ep.states, txt_neg, w.video_len, lh, lw, w.audio_len,
+                               wcfg, &cur_den_v, has_audio ? &cur_den_a : nullptr, false);
+
+      const int commit_v = std::clamp(owned_v - w.video_begin, 0, w.video_len);
+      const int own_v = w.video_len - commit_v;
+      copy_v(w_lat.data(), w.video_len, commit_v, x_video.data(), h3_lat_t, w.video_begin + commit_v, own_v);
+      owned_v = std::max(owned_v, w.video_begin + w.video_len);
+      prev_den_v = std::move(cur_den_v);
+
+      if (has_audio && !audio_forced) {
+        const int commit_a = std::clamp(owned_a - w.audio_begin, 0, w.audio_len);
+        const int own_a = w.audio_len - commit_a;
+        copy_a(w_aud.data(), w.audio_len, commit_a, x_audio.data(), audio_t, w.audio_begin + commit_a, own_a);
+        owned_a = std::max(owned_a, w.audio_begin + w.audio_len);
+        prev_den_a = std::move(cur_den_a);
+      }
+    }
+  } else {
+    x_video = init_lat;
+    if (has_audio) x_audio = audio_forced ? clean_a_scaled : init_a_lat;
+  }
+
+  if (schedule.seq_steps < n_steps) {
+    const bool do_cfg = (scfg.cfg_scale > 1.0f) || scfg.guidance.needs_cfg();
+    const bool any_mask = has_base_v_mask || has_base_a_mask;
+    std::mt19937_64 rng(scfg.seed ^ 0x5A17ULL);
+    std::normal_distribution<float> ndist(0.0f, 1.0f);
+    std::vector<vk_model::GuidanceState> win_gstate(windows.size());
+    std::vector<float> eps_v, eps_a;
+
+    struct JointAcc {
+      std::vector<float> video;
+      std::vector<float> audio;
+    };
+    auto eval_joint_stage = [&](const std::vector<float>& src_v, const std::vector<float>& src_a, float sigma_v,
+                                float sigma_next, int step_idx, bool first_eval) -> JointAcc {
+      JointAcc out;
+      out.video.assign(total_v, 0.0f);
+      if (has_audio && !audio_forced) out.audio.assign(total_a, 0.0f);
+      std::vector<float> wsum_v(static_cast<std::size_t>(h3_lat_t), 0.0f);
+      std::vector<float> wsum_a(static_cast<std::size_t>(has_audio ? audio_t : 0), 0.0f);
+      const float diff_in = vk_model::diff_threshold_for_step(scfg.sigmas, step_idx, scfg.diff_diffusion, false);
+      const float diff_out = vk_model::diff_threshold_for_step(scfg.sigmas, step_idx, scfg.diff_diffusion, true);
+
+      for (std::size_t wi = 0; wi < windows.size(); ++wi) {
+        const rh::WindowSpan& w = windows[wi];
+        const std::size_t w_v = std::size_t(lat_c) * std::size_t(w.video_len) * hw;
+        const std::size_t w_a = has_audio ? (std::size_t(a_lanes) * std::size_t(w.audio_len)) : 0u;
+        const std::size_t w_tot = w_v + w_a;
+        std::vector<float> w_x(w_tot, 0.0f);
+        copy_v(src_v.data(), h3_lat_t, w.video_begin, w_x.data(), w.video_len, 0, w.video_len);
+        if (w_a > 0) copy_a(src_a.data(), audio_t, w.audio_begin, w_x.data() + w_v, w.audio_len, 0, w.audio_len);
+
+        std::vector<float> w_clean, w_mask, w_noise, w_in(w_tot);
+        if (any_mask) {
+          w_clean.assign(w_tot, 0.0f);
+          w_mask.assign(w_tot, 1.0f);
+          w_noise.assign(w_tot, 0.0f);
+          if (has_base_v_mask) {
+            copy_v(scfg.clean_video.data(), h3_lat_t, w.video_begin, w_clean.data(), w.video_len, 0, w.video_len);
+            copy_v(scfg.mask_video.data(), h3_lat_t, w.video_begin, w_mask.data(), w.video_len, 0, w.video_len);
+            copy_v(init_lat.data(), h3_lat_t, w.video_begin, w_noise.data(), w.video_len, 0, w.video_len);
+          }
+          if (has_base_a_mask) {
+            copy_a(clean_a_scaled.data(), audio_t, w.audio_begin, w_clean.data() + w_v, w.audio_len, 0, w.audio_len);
+            copy_a(scfg.mask_audio.data(), audio_t, w.audio_begin, w_mask.data() + w_v, w.audio_len, 0, w.audio_len);
+          }
+          const float aug = 1.0f - std::min(scfg.prefix_noise_aug, sigma_v);
+          const float sigma_a =
+              (audio_scale == 1.0f) ? sigma_v : vk_model::shift_sigma_flow(sigma_v, scfg.shift_video, scfg.shift_audio);
+          const float audio_factor =
+              (audio_scale != 1.0f) ? ((std::max(sigma_v, 1e-6f) / std::max(sigma_a, 1e-6f)) / audio_scale) : 1.0f;
+          vk_model::apply_mask_input(w_x.data(), w_noise.data(), w_clean.data(), w_mask.data(), w_in.data(), w_v, w_tot,
+                                     aug, audio_factor, diff_in);
+        } else {
+          w_in = w_x;
+        }
+
+        const EncodedPrompt& w_ep = window_ep(wi);
+        auto wcfg = scfg;
+        wcfg.audio_refs = win_arefs[wi];
+        wcfg.text_tags = w_ep.tags;
+        wcfg.rope_time_offset = is_window_rope_global ? h3_vk::time_span(w.video_begin) : 0.0;
+        if (scfg.on_block) {
+          const int total_units = static_cast<int>(windows.size()) * n_steps;
+          const int unit = static_cast<int>(windows.size()) * schedule.seq_steps +
+                           (step_idx - schedule.seq_steps) * static_cast<int>(windows.size()) + static_cast<int>(wi);
+          wcfg.on_block = [&, unit, total_units](int, int, int blk, int blks) {
+            scfg.on_block(unit, total_units, blk, blks);
+          };
+        } else {
+          wcfg.on_block = {};
+        }
+        std::vector<vk_model::GuidanceStream> gstreams = {{0, w_v, lat_c, std::size_t(w.video_len) * hw}};
+        if (w_a > 0) {
+          gstreams.push_back(
+              {w_v, w_a, dit.config().audio_in, std::size_t(dit.config().audio_streams) * std::size_t(w.audio_len)});
+        }
+        std::vector<float> saved_cond(w_tot);
+        std::vector<float> w_den = rh::eval_h3_denoised_step(
+            ctx, ops, dit, w_in, w_ep.states, txt_neg, w.video_len, lh, lw, w.audio_len, w_v, w_a, audio_scale,
+            n_steps, sigma_v, sigma_next, step_idx, first_eval, do_cfg, wcfg, nullptr, gstreams, win_gstate[wi],
+            saved_cond);
+        if (any_mask) {
+          vk_model::apply_mask_output(w_clean.data(), w_mask.data(), w_den.data(), w_tot, diff_out, w_v);
+        }
+
+        for (int j = 0; j < w.video_len; ++j) {
+          const float wt = w.video_weights[static_cast<std::size_t>(j)];
+          wsum_v[static_cast<std::size_t>(w.video_begin + j)] += wt;
+          for (int c = 0; c < lat_c; ++c) {
+            const float* src_f = w_den.data() + (std::size_t(c) * std::size_t(w.video_len) + std::size_t(j)) * hw;
+            float* dst_f =
+                out.video.data() + (std::size_t(c) * std::size_t(h3_lat_t) + std::size_t(w.video_begin + j)) * hw;
+            for (std::size_t i = 0; i < hw; ++i) dst_f[i] += wt * src_f[i];
+          }
+        }
+        if (has_audio && !audio_forced) {
+          for (int j = 0; j < w.audio_len; ++j) {
+            const float wt = w.audio_weights[static_cast<std::size_t>(j)];
+            wsum_a[static_cast<std::size_t>(w.audio_begin + j)] += wt;
+            for (int lane = 0; lane < a_lanes; ++lane) {
+              out.audio[std::size_t(lane) * std::size_t(audio_t) + std::size_t(w.audio_begin + j)] +=
+                  wt * w_den[w_v + std::size_t(lane) * std::size_t(w.audio_len) + std::size_t(j)];
+            }
+          }
+        }
+      }
+
+      for (int c = 0; c < lat_c; ++c) {
+        for (int t = 0; t < h3_lat_t; ++t) {
+          const float inv = 1.0f / std::max(wsum_v[static_cast<std::size_t>(t)], 1e-6f);
+          float* dst_f = out.video.data() + (std::size_t(c) * std::size_t(h3_lat_t) + std::size_t(t)) * hw;
+          for (std::size_t i = 0; i < hw; ++i) dst_f[i] *= inv;
+        }
+      }
+      if (has_base_v_mask) {
+        vk_model::apply_mask_output(scfg.clean_video.data(), scfg.mask_video.data(), out.video.data(), total_v,
+                                    diff_out, total_v);
+      }
+      if (audio_forced) {
+        out.audio = clean_a_scaled;
+      } else if (has_audio) {
+        for (int lane = 0; lane < a_lanes; ++lane) {
+          for (int t = 0; t < audio_t; ++t) {
+            const float inv = 1.0f / std::max(wsum_a[static_cast<std::size_t>(t)], 1e-6f);
+            out.audio[std::size_t(lane) * std::size_t(audio_t) + std::size_t(t)] *= inv;
+          }
+        }
+        if (has_base_a_mask) {
+          vk_model::apply_mask_output(clean_a_scaled.data(), scfg.mask_audio.data(), out.audio.data(), total_a, -1.0f,
+                                      0u);
+        }
+      }
+      return out;
+    };
+
+    for (int s = schedule.seq_steps; s < n_steps; ++s) {
+      const auto t_step0 = std::chrono::steady_clock::now();
+      const float sigma_v = scfg.sigmas[static_cast<std::size_t>(s)];
+      const float sigma_next = scfg.sigmas[static_cast<std::size_t>(s + 1)];
+      JointAcc acc0 = eval_joint_stage(x_video, x_audio, sigma_v, sigma_next, s, s == schedule.seq_steps);
+
+      if (vk_model::has_substep(scfg.sampler, scfg.sigmas, s)) {
+        const float s_mid = vk_model::substep_sigma(scfg.sampler, scfg.sigmas, s);
+        const auto sub_c = vk_model::substep_coeffs(scfg.sampler, scfg.sigmas, s);
+        std::vector<float> x_mid_v = x_video;
+        std::vector<float> x_mid_a = x_audio;
+        vk_model::apply_step_linear(x_mid_v.data(), acc0.video.data(), nullptr, nullptr, nullptr, total_v, sub_c);
+        if (has_audio && !audio_forced) {
+          vk_model::apply_step_linear(x_mid_a.data(), acc0.audio.data(), nullptr, nullptr, nullptr, total_a, sub_c);
+        }
+        JointAcc acc_mid = eval_joint_stage(x_mid_v, x_mid_a, s_mid, sigma_next, s, false);
+        const auto c = vk_model::compute_step_coeffs(scfg.sampler, scfg.sigmas, s, scfg.shift_video);
+        vk_model::apply_step_linear(x_video.data(), acc_mid.video.data(), acc0.video.data(), nullptr, nullptr, total_v,
+                                    c);
+        if (has_audio && !audio_forced) {
+          vk_model::apply_step_linear(x_audio.data(), acc_mid.audio.data(), acc0.audio.data(), nullptr, nullptr,
+                                      total_a, c);
+        }
+        if (scfg.on_step_x0) {
+          const double step_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
+          const int total_units = static_cast<int>(windows.size()) * n_steps;
+          const int done_unit = static_cast<int>(windows.size()) * schedule.seq_steps +
+                                (s - schedule.seq_steps + 1) * static_cast<int>(windows.size()) - 1;
+          scfg.on_step_x0(done_unit, total_units, acc_mid.video.data(), h3_lat_t, lh, lw, step_ms);
+        }
+      } else {
+        const auto c = vk_model::compute_step_coeffs(scfg.sampler, scfg.sigmas, s, scfg.shift_video);
+        if (c.c_eps != 0.0f) {
+          eps_v.resize(total_v);
+          for (float& v : eps_v) v = ndist(rng);
+          if (has_audio && !audio_forced) {
+            eps_a.resize(total_a);
+            for (float& v : eps_a) v = ndist(rng);
+          }
+        }
+        vk_model::apply_step_linear(x_video.data(), acc0.video.data(), nullptr, nullptr,
+                                    c.c_eps != 0.0f ? eps_v.data() : nullptr, total_v, c);
+        if (has_audio && !audio_forced) {
+          vk_model::apply_step_linear(x_audio.data(), acc0.audio.data(), nullptr, nullptr,
+                                      c.c_eps != 0.0f ? eps_a.data() : nullptr, total_a, c);
+        }
+        if (scfg.on_step_x0) {
+          const double step_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
+          const int total_units = static_cast<int>(windows.size()) * n_steps;
+          const int done_unit = static_cast<int>(windows.size()) * schedule.seq_steps +
+                                (s - schedule.seq_steps + 1) * static_cast<int>(windows.size()) - 1;
+          scfg.on_step_x0(done_unit, total_units, acc0.video.data(), h3_lat_t, lh, lw, step_ms);
+        }
+      }
+    }
+  }
+
+  if (has_base_v_mask) {
+    for (std::size_t i = 0; i < total_v; ++i) {
+      if (scfg.mask_video[i] == 0.0f) x_video[i] = scfg.clean_video[i];
+    }
+  }
+  lat = std::move(x_video);
+  if (has_audio) {
+    if (audio_forced) {
+      a_lat = scfg.clean_audio;
+    } else {
+      if (has_base_a_mask) {
+        for (std::size_t i = 0; i < total_a; ++i) {
+          if (scfg.mask_audio[i] == 0.0f) x_audio[i] = clean_a_scaled[i];
+        }
+      }
+      for (std::size_t i = 0; i < total_a; ++i) a_lat[i] = x_audio[i] * inv_audio_scale;
+    }
+  }
 }
 
 namespace render {
@@ -481,7 +902,8 @@ int run(const std::vector<std::string>& args) {
   engine::MaskSpec mask_spec{};
   engine::DiffDiffusion diff_diffusion = engine::DiffDiffusion::auto_;
   rh::MetadataMode metadata_mode = rh::MetadataMode::embed;
-  int window_frames = 0, window_overlap = 22;
+  int window_frames = 0, window_overlap = 0;
+  bool is_window_rope_global = false;
   rh::WindowBlendSpec window_blend{};
   int stop_after_step = 0, resume_step = 0;
   rh::UpscalerSpec upscaler{};
@@ -653,9 +1075,15 @@ int run(const std::vector<std::string>& args) {
       const std::string low = parse::ascii_lower(v);
       dub_path = (low == "none" || low == "off") ? fs::path{} : parse::path_from_utf8(v);
     } else if (key == "window-frames") {
-      window_frames = parse::number<int>("--window-frames", v, v);
+      const std::string low = parse::ascii_lower(parse::trim(v));
+      window_frames = (low == "auto" || low == "off") ? 0 : parse::number<int>("--window-frames", v, v);
+      if (window_frames < 0) throw std::runtime_error("render: --window-frames must be 0 or more");
     } else if (key == "window-overlap") {
-      window_overlap = parse::number<int>("--window-overlap", v, v);
+      const std::string low = parse::ascii_lower(parse::trim(v));
+      window_overlap = (low == "auto" || low == "off") ? 0 : parse::number<int>("--window-overlap", v, v);
+      if (window_overlap < 0) throw std::runtime_error("render: --window-overlap must be 0 or more");
+    } else if (key == "window-rope") {
+      is_window_rope_global = rh::parse_window_rope(v);
     } else if (key == "window-blend") {
       window_blend = rh::parse_window_blend(v);
     } else if (key == "prefix-noise-aug") {
@@ -741,6 +1169,18 @@ int run(const std::vector<std::string>& args) {
     if (j.contains("seed") && j["seed"].is_number_unsigned()) seed = j["seed"].get<std::uint64_t>();
     if (j.contains("cfg") && j["cfg"].is_number()) cfg_scale = j["cfg"].get<float>();
     if (j.contains("sampler") && j["sampler"].is_string()) sampler = vk_model::parse_sampler_name(j["sampler"].get<std::string>());
+    if (j.contains("window_frames") && j["window_frames"].is_number_integer()) {
+      window_frames = j["window_frames"].get<int>();
+    }
+    if (j.contains("window_overlap") && j["window_overlap"].is_number_integer()) {
+      window_overlap = j["window_overlap"].get<int>();
+    }
+    if (j.contains("window_rope") && j["window_rope"].is_string()) {
+      is_window_rope_global = rh::parse_window_rope(j["window_rope"].get<std::string>());
+    }
+    if (j.contains("window_blend") && j["window_blend"].is_string()) {
+      window_blend = rh::parse_window_blend(j["window_blend"].get<std::string>());
+    }
     if (j.contains("refs") && j["refs"].is_array()) {
       for (const auto& r : j["refs"]) {
         if (r.is_string()) ref_specs.push_back(rh::parse_ref_spec(r.get<std::string>()));
@@ -799,7 +1239,7 @@ int run(const std::vector<std::string>& args) {
              key == "sheet" || key == "refmod" || key == "first-frame" || key == "last-frame" || key == "extend" ||
              key == "pins" || key == "keyframe-until" || key == "canvas" || key == "mask" || key == "denoise" ||
              key == "diff-diffusion" || key == "dub" || key == "window-frames" || key == "window-overlap" ||
-             key == "window-blend" || key == "prefix-noise-aug" || key == "stop-after-step" ||
+             key == "window-rope" || key == "window-blend" || key == "prefix-noise-aug" || key == "stop-after-step" ||
              key == "resume-step" || key == "save-request" || key == "shots" || key == "upscaler" ||
              key == "crf" || key == "pix-fmt" || key == "video-codec" || key == "video-preset" ||
              key == "metadata" || key == "vram-budget" || key == "ram-budget" || key == "gpu-limit" ||
@@ -828,10 +1268,6 @@ int run(const std::vector<std::string>& args) {
   }
   if (remake) {
     throw std::runtime_error("render: --remake is not yet supported on the Vulkan backend");
-  }
-  if (window_blend.mode == rh::WindowBlendMode::warmup) {
-    throw std::runtime_error(
-        "render: --window-blend warmup is not yet supported on the Vulkan backend (use auto, average, or pin)");
   }
   if (has_frames && seconds.has_value()) throw std::runtime_error("render: pass either --frames or --seconds, not both");
   if (seconds.has_value()) frames = vk_flags::seconds_to_h3_frames(*seconds, fps);
@@ -934,29 +1370,51 @@ int run(const std::vector<std::string>& args) {
     te_path = find_default_h3_text_encoder(roots);
   }
 
-  const nlohmann::json render_meta = {
-      {"backend", "vulkan"},
-      {"family", family_name},
-      {"checkpoint", checkpoint.string()},
-      {"prompt", prompt_text},
-      {"prompt_neg", prompt_neg},
-      {"width", width},
-      {"height", height},
-      {"frames", frames},
-      {"steps", steps},
-      {"sampler", std::string(vk_model::sampler_name(sampler))},
-      {"seed", seed},
-      {"cfg", cfg_scale},
-      {"shift_video", shift.video},
-      {"shift_audio", shift.audio},
-      {"quant", parse::ascii_lower(quant)},
-      {"spark", spark.enabled ? "on" : "off"},
-      {"denoise", denoise},
-      {"decode", decode_enabled},
-  };
+  nlohmann::json render_meta = nlohmann::json::object();
+  render_meta["backend"] = "vulkan";
+  render_meta["family"] = family_name;
+  render_meta["checkpoint"] = checkpoint.string();
+  render_meta["prompt"] = prompt_text;
+  render_meta["prompt_neg"] = prompt_neg;
+  render_meta["width"] = width;
+  render_meta["height"] = height;
+  render_meta["frames"] = frames;
+  render_meta["steps"] = steps;
+  render_meta["sampler"] = std::string(vk_model::sampler_name(sampler));
+  render_meta["seed"] = seed;
+  render_meta["cfg"] = cfg_scale;
+  render_meta["shift_video"] = shift.video;
+  render_meta["shift_audio"] = shift.audio;
+  render_meta["quant"] = parse::ascii_lower(quant);
+  render_meta["spark"] = spark.enabled ? "on" : "off";
+  render_meta["denoise"] = denoise;
+  render_meta["decode"] = decode_enabled;
+  render_meta["window_frames"] = window_frames;
+  render_meta["window_overlap"] = window_overlap;
+  render_meta["window_rope"] = is_window_rope_global ? "global" : "local";
+  render_meta["window_blend"] = rh::format_window_blend(window_blend);
   const std::string meta_str = (metadata_mode == rh::MetadataMode::embed) ? render_meta.dump() : std::string{};
 
   if (dry_run || explain) {
+    if (is_h3 && window_frames > 0) {
+      const int target_f = (frames <= 1) ? 1 : rh::h3_round_up_frames(frames);
+      const int target_t = rh::h3_latent_frames(target_f);
+      const int win_t_dry = std::max(2, rh::h3_latent_frames(rh::h3_round_up_frames(window_frames)));
+      if (target_t > win_t_dry) {
+        const int est_steps =
+            !explicit_knots.empty()
+                ? std::max(1, static_cast<int>(explicit_knots.size()) - 1)
+                : (has_steps ? steps
+                             : (h3_cfg && h3_cfg->pdd_sigmas.size() >= 2
+                                    ? static_cast<int>(h3_cfg->pdd_sigmas.size()) - 1
+                                    : static_cast<int>(h3_vk::k_default_sigmas.size()) - 1));
+        const bool has_video_guide = std::any_of(ref_specs.begin(), ref_specs.end(), [](const rh::RefItemSpec& rf) {
+          return !rf.prompt_only && is_video_extension(parse::ascii_lower(rf.path.extension().string()));
+        });
+        const auto sched = rh::resolve_h3_window_schedule(window_blend, est_steps, has_video_guide);
+        rh::check_windowed_sampler_compat(sampler, est_steps, sched);
+      }
+    }
     if (is_h3 && !extend_specs.empty()) {
       const int target_f = (frames <= 1) ? 1 : rh::h3_round_up_frames(frames);
       const bool allow_aud_global =
@@ -986,6 +1444,10 @@ int run(const std::vector<std::string>& args) {
     std::printf("  features    : spark=%s step_cache=%d loras=%zu refs=%zu refmods=%zu dials=%zu extend=%zu\n",
                 spark.enabled ? "on" : "off", int(step_cache.mode), lora_specs.size(), ref_specs.size(),
                 refmod_specs.size(), dial_specs.size(), extend_specs.size());
+    if (window_frames > 0 || is_window_rope_global || window_blend.mode != rh::WindowBlendMode::auto_) {
+      std::printf("  window      : frames=%d overlap=%d rope=%s blend=%s\n", window_frames, window_overlap,
+                  is_window_rope_global ? "global" : "local", rh::format_window_blend(window_blend).c_str());
+    }
     std::printf("  encode      : codec=%s crf=%d pix_fmt=%s\n", video_encode.codec.c_str(), video_encode.crf,
                 video_encode.pix_fmt.c_str());
     const char* prev_hud = preview_spec.hud == engine::PreviewMode::off
@@ -1156,10 +1618,6 @@ int run(const std::vector<std::string>& args) {
   const vk_lora::Stack lora_stack = lora_specs.empty() ? vk_lora::Stack{} : vk_lora::Stack::load(lora_specs);
   const vk_lora::Stack* lora_ptr = lora_stack.empty() ? nullptr : &lora_stack;
 
-  struct EncodedPrompt {
-    std::vector<float> states;
-    std::vector<std::uint8_t> tags;
-  };
   auto encode_prompt_mm = [&](vk::Context& ctx, vk_ops::Kernels& ops, const std::string& ptxt,
                               bool use_explicit_tokens, std::span<const qwen3vl_vk::Picture> sheets,
                               std::string_view picture_label) -> EncodedPrompt {
@@ -1299,6 +1757,17 @@ int run(const std::vector<std::string>& args) {
       ev.decoded_rgb = rgb;
       ev.decoded_w = rw;
       ev.decoded_h = rh;
+      cli::PreviewHud::callback(hud.get(), &ev);
+    }
+
+    void on_h3_block(int step, int total_steps, int block, int blocks) {
+      if (!hud) return;
+      tela_progress_event ev = base;
+      ev.stage = TELA_STAGE_BLOCK;
+      ev.step = step;
+      ev.steps = total_steps;
+      ev.block = block;
+      ev.blocks = blocks;
       cli::PreviewHud::callback(hud.get(), &ev);
     }
 
@@ -1455,8 +1924,15 @@ int run(const std::vector<std::string>& args) {
       preview_sess.base.resident_blocks = preview_sess.base.blocks;
       preview_sess.emit(TELA_STAGE_ENCODE_START);
     }
+    const int init_pixel_frames = (frames <= 1) ? 1 : rh::h3_round_up_frames(frames);
+    const int init_lat_t = rh::h3_latent_frames(init_pixel_frames);
+    const int win_t_cfg =
+        window_frames > 0 ? std::max(2, rh::h3_latent_frames(rh::h3_round_up_frames(window_frames))) : 0;
+    const bool pre_split_prompts = canvas_path.empty() && dub_path.empty() && win_t_cfg > 0 && init_lat_t > win_t_cfg;
     const auto t_enc0 = std::chrono::steady_clock::now();
-    const auto win_prompts = rh::split_window_prompts(prompt_text);
+    std::vector<std::string> win_prompts =
+        pre_split_prompts ? rh::split_window_prompts(prompt_text, !is_window_rope_global)
+                          : std::vector<std::string>{prompt_text};
     const auto txt_cond_ep = encode_prompt_mm(ctx, ops, win_prompts.front(), true, qwen_sheets, pic_label);
     const auto txt_neg_ep = (cfg_scale > 1.0f || guidance.needs_cfg())
                                 ? encode_prompt_mm(ctx, ops, prompt_neg.empty() ? " " : prompt_neg, false, qwen_sheets,
@@ -1499,19 +1975,19 @@ int run(const std::vector<std::string>& args) {
       }
     }
 
-    std::optional<h3_vae_vk::VideoEncoder> vid_enc;
-    std::optional<h3_audio_vae_vk::Encoder> aud_enc;
+    std::unique_ptr<h3_vae_vk::VideoEncoder> vid_enc;
+    std::unique_ptr<h3_audio_vae_vk::Encoder> aud_enc;
     auto ensure_vid_enc = [&]() -> const h3_vae_vk::VideoEncoder& {
       if (!vid_enc) {
         if (vae_path.empty()) throw std::runtime_error("render: visual encoding requires --video-vae");
-        vid_enc = h3_vae_vk::VideoEncoder::load(ctx, vae_path);
+        vid_enc = std::make_unique<h3_vae_vk::VideoEncoder>(h3_vae_vk::VideoEncoder::load(ctx, vae_path));
       }
       return *vid_enc;
     };
     auto ensure_aud_enc = [&]() -> const h3_audio_vae_vk::Encoder& {
       if (!aud_enc) {
         if (audio_vae_path.empty()) throw std::runtime_error("render: audio encoding requires --audio-vae");
-        aud_enc = h3_audio_vae_vk::Encoder::load(ctx, audio_vae_path);
+        aud_enc = std::make_unique<h3_audio_vae_vk::Encoder>(h3_audio_vae_vk::Encoder::load(ctx, audio_vae_path));
       }
       return *aud_enc;
     };
@@ -1529,7 +2005,7 @@ int run(const std::vector<std::string>& args) {
       const int ratio = ve.config().spatial_ratio;
       auto vlat = ve.encode_rgb24(ctx, ops, sh.rgb.data(), 1, sh.height, sh.width);
       aug_video_ref(vlat);
-      video_refs.push_back({std::move(vlat), 1, sh.height / ratio, sh.width / ratio, 1.0f});
+      video_refs.push_back({std::move(vlat), 1, sh.height / ratio, sh.width / ratio, 1.0f, true});
     }
     for (const auto& vd : loaded_videos) {
       const auto& ve = ensure_vid_enc();
@@ -1828,78 +2304,21 @@ int run(const std::vector<std::string>& args) {
       preview_sess.base.total_blocks = dit.config().layers;
       preview_sess.base.resident_blocks = dit.config().layers;
       preview_sess.emit(TELA_STAGE_SAMPLE_START);
+      scfg.on_block = [&](int step, int total_s, int blk, int blks) {
+        preview_sess.on_h3_block(step, total_s, blk, blks);
+      };
       scfg.on_step_x0 = [&](int step, int total_s, const float* den, int vt, int vh, int vw, double sms) {
         preview_sess.on_h3_step(ctx, ops, step, total_s, den, vt, vh, vw, sms);
       };
     }
-    const int win_t_cfg = window_frames > 0 ? std::max(2, rh::h3_latent_frames(rh::h3_round_up_frames(window_frames))) : 0;
     if (win_t_cfg > 0 && h3_lat_t > win_t_cfg) {
-      if (run_audio && audio_t > 0) {
-        throw std::runtime_error(
-            "render: windowed long-video sampling with audio is not yet supported on Vulkan (pass --audio none)");
+      if (!pre_split_prompts) {
+        win_prompts = rh::split_window_prompts(prompt_text, !is_window_rope_global);
       }
-      const int win = win_t_cfg;
-      const int ov = std::clamp(rh::h3_latent_frames(rh::h3_snap_guide_frames(std::max(1, window_overlap))), 1, win - 1);
-      const int stride = std::max(1, win - ov);
-      const std::size_t hw = std::size_t(lh) * lw;
-      std::vector<float> accum(lat.size(), 0.0f), wsum(std::size_t(h3_lat_t), 0.0f);
-      int widx = 0;
-      for (int f0 = 0; f0 < h3_lat_t; f0 += stride, ++widx) {
-        const int f1 = std::min(h3_lat_t, f0 + win);
-        const int wf = f1 - f0;
-        std::vector<float> w_lat(std::size_t(lat_c) * wf * hw);
-        for (int c = 0; c < lat_c; ++c) {
-          std::copy_n(lat.data() + (std::size_t(c) * h3_lat_t + f0) * hw, std::size_t(wf) * hw,
-                      w_lat.data() + std::size_t(c) * wf * hw);
-        }
-        std::vector<float> w_aud;
-        const auto& w_prompt = win_prompts[std::min<std::size_t>(widx, win_prompts.size() - 1)];
-        const auto w_ep = (widx == 0 || win_prompts.size() == 1)
-                              ? txt_cond_ep
-                              : encode_prompt_mm(ctx, ops, w_prompt, false, qwen_sheets, pic_label);
-        const auto& w_txt = w_ep.states;
-        auto wcfg = scfg;
-        wcfg.text_tags = w_ep.tags;
-        wcfg.clean_video.clear();
-        wcfg.mask_video.clear();
-        wcfg.clean_audio.clear();
-        wcfg.mask_audio.clear();
-        if (window_blend.mode == rh::WindowBlendMode::pin && f0 > 0) {
-          const int carry = std::min(ov, wf);
-          wcfg.clean_video = w_lat;
-          wcfg.mask_video.assign(w_lat.size(), 1.0f);
-          for (int c = 0; c < lat_c; ++c) {
-            for (int f = 0; f < carry; ++f) {
-              const float denom = std::max(wsum[std::size_t(f0 + f)], 1e-6f);
-              for (std::size_t i = 0; i < hw; ++i) {
-                wcfg.clean_video[(std::size_t(c) * wf + f) * hw + i] =
-                    accum[(std::size_t(c) * h3_lat_t + f0 + f) * hw + i] / denom;
-                wcfg.mask_video[(std::size_t(c) * wf + f) * hw + i] = 0.0f;
-              }
-            }
-          }
-        }
-        rh::run_h3_sampling_loop(ctx, ops, dit, w_lat, w_aud, w_txt, txt_neg, wf, lh, lw, 0, wcfg);
-        for (int f = 0; f < wf; ++f) {
-          float wt = 1.0f;
-          if (f0 > 0 && f < ov) wt = float(f + 1) / float(ov + 1);
-          wsum[std::size_t(f0 + f)] += wt;
-          for (int c = 0; c < lat_c; ++c) {
-            const float* src = w_lat.data() + (std::size_t(c) * wf + f) * hw;
-            float* dst = accum.data() + (std::size_t(c) * h3_lat_t + f0 + f) * hw;
-            for (std::size_t i = 0; i < hw; ++i) dst[i] += src[i] * wt;
-          }
-        }
-        if (f1 >= h3_lat_t) break;
-      }
-      for (int c = 0; c < lat_c; ++c) {
-        for (int f = 0; f < h3_lat_t; ++f) {
-          const float inv = 1.0f / std::max(wsum[std::size_t(f)], 1e-6f);
-          float* dst = lat.data() + (std::size_t(c) * h3_lat_t + f) * hw;
-          const float* src = accum.data() + (std::size_t(c) * h3_lat_t + f) * hw;
-          for (std::size_t i = 0; i < hw; ++i) dst[i] = src[i] * inv;
-        }
-      }
+      run_h3_windowed(ctx, ops, dit, lat, a_lat, txt_neg, txt_cond_ep, pre_split_prompts, win_prompts, h3_lat_t, lh,
+                      lw, run_audio ? audio_t : 0, win_t_cfg, window_overlap, window_blend, !loaded_videos.empty(),
+                      is_window_rope_global, scfg,
+                      [&](const std::string& wp) { return encode_prompt_mm(ctx, ops, wp, false, qwen_sheets, pic_label); });
     } else {
       rh::run_h3_sampling_loop(ctx, ops, dit, lat, a_lat, txt_cond, txt_neg, h3_lat_t, lh, lw, audio_t, scfg);
     }

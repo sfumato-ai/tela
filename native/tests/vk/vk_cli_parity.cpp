@@ -4,6 +4,7 @@
 #include "engine/preview_options.h"
 #include "models/common/tokenizer.h"
 #include "vk/flags.h"
+#include "vk/render_exec.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -109,6 +110,121 @@ void test_unit_parsers() {
                    ":w<spec>");
 
   {
+    namespace rh = tela::cli::vk_render_helpers;
+    require(!rh::parse_window_rope("local") && !rh::parse_window_rope(" LOCAL "), "window-rope local");
+    require(rh::parse_window_rope("global") && rh::parse_window_rope(" GLOBAL "), "window-rope global");
+    require_contains("window-rope invalid", error_of([] { (void)rh::parse_window_rope("middle"); }), "window-rope");
+    require_contains("window-rope empty", error_of([] { (void)rh::parse_window_rope(""); }), "window-rope");
+
+    const auto plain = rh::split_window_prompts("Plain prompt without delimiters", true);
+    require(plain.size() == 1 && plain[0] == "Plain prompt without delimiters", "plain prompt unsplit");
+    const auto sp_local = rh::split_window_prompts("Beat one | Beat two", true);
+    require(sp_local.size() == 2 && sp_local[0] == "Beat one" && sp_local[1] == "Beat two",
+            "single-line | splits under local RoPE");
+    const auto sp_global = rh::split_window_prompts("Beat one | Beat two", false);
+    require(sp_global.size() == 1 && sp_global[0] == "Beat one | Beat two",
+            "single-line | does not split under global RoPE");
+    const auto dbl_nl = rh::split_window_prompts("Line1\nWin one\n\n||\n\nLine2\nWin two", false);
+    require(dbl_nl.size() == 2 && dbl_nl[0] == "Line1\nWin one" && dbl_nl[1] == "Line2\nWin two",
+            "newline-padded || splits under global RoPE");
+    const auto dbl_crlf = rh::split_window_prompts("Win one\r\n||\r\nWin two", false);
+    require(dbl_crlf.size() == 2 && dbl_crlf[0] == "Win one" && dbl_crlf[1] == "Win two",
+            "CRLF-padded || splits cleanly");
+    const auto bare = rh::split_window_prompts("Beat A||Beat B", true);
+    require(bare.size() == 1 && bare[0] == "Beat A||Beat B", "bare || without whitespace does not split");
+    const auto one_beat = rh::split_window_prompts("Beat A\n||\n   ", true);
+    require(one_beat.size() == 1 && one_beat[0] == "Beat A\n||\n   ", "single non-empty beat falls back to full");
+
+    const auto wb_auto = rh::parse_window_blend("auto");
+    const auto wb_avg = rh::parse_window_blend("average");
+    const auto wb_pin = rh::parse_window_blend("pin");
+    const auto wb_pin_full = rh::parse_window_blend("pin:full");
+    const auto wb_pin_auto = rh::parse_window_blend("pin:auto");
+    const auto wb_pin22 = rh::parse_window_blend("pin:22");
+    const auto wb_w = rh::parse_window_blend("warmup");
+    const auto wb_w4 = rh::parse_window_blend("warmup:4");
+    const auto wb_w4_22 = rh::parse_window_blend("warmup:4:22");
+    const auto wb_wa_22 = rh::parse_window_blend("warmup:auto:22");
+    const auto wb_we_22 = rh::parse_window_blend("warmup::22");
+    require(wb_auto.mode == rh::WindowBlendMode::auto_ && wb_avg.mode == rh::WindowBlendMode::average &&
+                wb_pin.mode == rh::WindowBlendMode::pin && wb_pin.carry_frames == 0 &&
+                wb_pin_full.carry_frames == 0 && wb_pin_auto.carry_frames == 0 &&
+                wb_pin22.mode == rh::WindowBlendMode::pin && wb_pin22.carry_frames == 22 &&
+                wb_w.mode == rh::WindowBlendMode::warmup && wb_w.seq_steps == 0 && wb_w.carry_frames == 0 &&
+                wb_w4.seq_steps == 4 && wb_w4.carry_frames == 0 &&
+                wb_w4_22.seq_steps == 4 && wb_w4_22.carry_frames == 22 &&
+                wb_wa_22.seq_steps == 0 && wb_wa_22.carry_frames == 22 &&
+                wb_we_22.seq_steps == 0 && wb_we_22.carry_frames == 22,
+            "parse_window_blend valid forms");
+    require(rh::format_window_blend(wb_auto) == "auto" && rh::format_window_blend(wb_avg) == "average" &&
+                rh::format_window_blend(wb_pin) == "pin" && rh::format_window_blend(wb_pin22) == "pin:22" &&
+                rh::format_window_blend(wb_w) == "warmup" && rh::format_window_blend(wb_w4) == "warmup:4" &&
+                rh::format_window_blend(wb_w4_22) == "warmup:4:22" &&
+                rh::format_window_blend(wb_wa_22) == "warmup:auto:22",
+            "format_window_blend");
+    for (const char* bad_wb : {"", "bogus", "auto:1", "average:1", "pin:3", "pin:22:extra", "warmup:0", "warmup:-1",
+                               "warmup:4:3", "warmup:4:full", "warmup:4:5:extra"}) {
+      require(!error_of([&] { (void)rh::parse_window_blend(bad_wb); }).empty(),
+              std::string("parse_window_blend must reject '") + bad_wb + "'");
+    }
+
+    const auto s_w = rh::resolve_h3_window_schedule(wb_w, 6, false);
+    const auto s_w4_22 = rh::resolve_h3_window_schedule(wb_w4_22, 6, false);
+    const auto s_w_clamp = rh::resolve_h3_window_schedule(rh::parse_window_blend("warmup:10"), 6, false);
+    const auto s_pin = rh::resolve_h3_window_schedule(wb_pin, 6, false);
+    const auto s_avg = rh::resolve_h3_window_schedule(wb_avg, 6, false);
+    const auto s_ag = rh::resolve_h3_window_schedule(wb_auto, 6, true);
+    const auto s_at = rh::resolve_h3_window_schedule(wb_auto, 6, false);
+    require(s_w.seq_steps == 4 && s_w.carry_tokens == 2 &&
+                s_w4_22.seq_steps == 4 && s_w4_22.carry_tokens == 7 &&
+                s_w_clamp.seq_steps == 6 && s_w_clamp.carry_tokens == 2 &&
+                s_pin.seq_steps == 6 && s_pin.carry_tokens == 0 &&
+                s_avg.seq_steps == 0 && s_avg.carry_tokens == 0 &&
+                s_ag.seq_steps == 0 && s_at.seq_steps == 6,
+            "resolve_h3_window_schedule matches CUDA");
+
+    const auto wins_w = rh::plan_h3_windows(52, 27, 39, s_w, 292);
+    require(wins_w.size() == 3 && wins_w[0].video_begin == 0 && wins_w[1].video_begin == 15 &&
+                wins_w[2].video_begin == 25 && wins_w[0].pin_video == rh::WindowPinSpan{0, 0} &&
+                wins_w[1].pin_video == rh::WindowPinSpan{10, 12} && wins_w[2].pin_video == rh::WindowPinSpan{15, 17},
+            "plan_h3_windows warmup 3-window layout & tail carry pins match CUDA oracle");
+    require(wins_w[0].audio_begin == 0 && wins_w[0].audio_len == 150 &&
+                wins_w[1].audio_begin == 85 && wins_w[1].audio_len == 150 &&
+                wins_w[2].audio_begin == 142 && wins_w[2].audio_len == 150 &&
+                wins_w[0].pin_audio.empty() && wins_w[1].pin_audio == rh::WindowPinSpan{57, 65} &&
+                wins_w[2].pin_audio == rh::WindowPinSpan{85, 93},
+            "plan_h3_windows warmup audio spans & 8-tick tail carry pins match CUDA oracle");
+    {
+      std::vector<float> cov_a(292, 0.0f);
+      for (const auto& w : wins_w) {
+        for (int j = 0; j < w.audio_len; ++j) cov_a[std::size_t(w.audio_begin + j)] += w.audio_weights[std::size_t(j)];
+      }
+      for (float c : cov_a) require(c > 0.0f, "every audio tick must have positive pyramid coverage");
+    }
+    const auto wins_p = rh::plan_h3_windows(52, 27, 39, s_pin, 292);
+    require(wins_p.size() == 3 && wins_p[1].pin_video == rh::WindowPinSpan{0, 12} &&
+                wins_p[2].pin_video == rh::WindowPinSpan{0, 17} &&
+                wins_p[1].pin_audio == rh::WindowPinSpan{0, 65} &&
+                wins_p[2].pin_audio == rh::WindowPinSpan{0, 93},
+            "plan_h3_windows pin full overlap video+audio carry matches CUDA");
+    const auto wins_a = rh::plan_h3_windows(52, 27, 39, s_avg, 292);
+    require(wins_a.size() == 3 && wins_a[1].pin_video.empty() && wins_a[2].pin_video.empty() &&
+                wins_a[1].pin_audio.empty() && wins_a[2].pin_audio.empty(),
+            "plan_h3_windows average has no carry pins");
+
+    require(!error_of([&] { rh::check_windowed_sampler_compat(tela::vk_model::Sampler::dpmpp_2m, 6, s_w); }).empty(),
+            "dpmpp_2m rejected on warmup blended windowing");
+    require(!error_of([&] { rh::check_windowed_sampler_compat(tela::vk_model::Sampler::er_sde, 6, s_avg); }).empty(),
+            "er_sde rejected on average blended windowing");
+    require(error_of([&] { rh::check_windowed_sampler_compat(tela::vk_model::Sampler::dpmpp_2m, 6, s_pin); }).empty(),
+            "dpmpp_2m allowed on pin windowing");
+    require(error_of([&] { rh::check_windowed_sampler_compat(tela::vk_model::Sampler::res_2s, 6, s_w); }).empty(),
+            "res_2s allowed on warmup windowing");
+    require(error_of([&] { rh::check_windowed_sampler_compat(tela::vk_model::Sampler::euler, 6, s_w); }).empty(),
+            "euler allowed on warmup windowing");
+  }
+
+  {
     namespace eng = tela::engine;
     const auto p_auto = eng::parse_preview_spec("preview", "auto");
     require(p_auto.hud == eng::PreviewMode::auto_ && p_auto.vae.mode == eng::PreviewVaeMode::auto_ &&
@@ -176,6 +292,27 @@ void test_unit_parsers() {
     require_contains("banner colour preset", coloured, "preset");
     require_contains("banner colour loras none", coloured, "none");
     require_contains("banner colour dense", coloured, "dense");
+
+    namespace rh = tela::cli::vk_render_helpers;
+    tela::vk::MemoryInfo pre_load{};
+    pre_load.total_bytes = 24 * gib;
+    pre_load.free_bytes = 24 * gib;
+    pre_load.used_bytes = 0;
+    pre_load.has_budget_ext = true;
+    require(rh::banner_in_use_bytes(pre_load, 24 * gib, 11 * gib, 0) == 11 * gib,
+            "banner_in_use_bytes reports resident weights before load");
+    require(rh::banner_in_use_bytes(pre_load, 24 * gib, 11 * gib, 2 * gib) == 13 * gib,
+            "banner_in_use_bytes includes arena_bytes");
+
+    tela::vk::MemoryInfo live_high = pre_load;
+    live_high.used_bytes = 14 * gib;
+    live_high.free_bytes = 10 * gib;
+    require(rh::banner_in_use_bytes(live_high, 24 * gib, 11 * gib, 0) == 14 * gib,
+            "banner_in_use_bytes keeps higher live Vulkan usage");
+
+    tela::vk::MemoryInfo empty_mem{};
+    require(rh::banner_in_use_bytes(empty_mem, 24 * gib, 6 * gib, 0) == 6 * gib,
+            "banner_in_use_bytes avoids vram-0 bogus fallback when free_bytes is 0");
   }
 }
 
@@ -445,12 +582,67 @@ void test_cli_binary(const fs::path& bin) {
           bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--dry-run", "--explain",
                 "--sampler", "dpmpp_2m", "--seconds", "2", "--guidance", "zero-star,tcfg", "--slg",
                 "0:scale=2.0:range=0.1..0.5", "--step-cache", "tea", "--crf", "18", "--video-codec", "libx264",
-                "--window-frames", "16", "--window-blend", "pin", "--prefix-noise-aug", "0.05", "--metadata", "sidecar",
-                "--preview", "vae:fps=6", "--preview-scale", "1.5"});
+                "--window-frames", "16", "--window-blend", "pin", "--window-rope", "global", "--prefix-noise-aug",
+                "0.05", "--metadata", "sidecar", "--preview", "vae:fps=6", "--preview-scale", "1.5"});
       require(code == 0, "render --dry-run --explain with full parity flags must succeed: " + out);
       require_contains("dry-run reports sampler", out, "dpmpp_2m");
       require_contains("dry-run reports codec", out, "libx264");
       require_contains("dry-run reports preview", out, "hud=on decoder=vae fps=6.0 scale=1.50");
+      require_contains("dry-run reports window-rope global", out, "rope=global");
+    }
+    {
+      const fs::path req_json = scratch / "win_rope_req.json";
+      const auto [c1, o1] = run_tela(
+          bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--dry-run", "--explain",
+                "--window-frames", "22", "--window-rope", "local", "--save-request", req_json.string()});
+      require(c1 == 0, "render --window-rope local dry-run failed: " + o1);
+      require_contains("dry-run reports window-rope local", o1, "rope=local");
+      const auto [c2, o2] = run_tela(
+          bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--dry-run", "--explain",
+                "--window_rope=global"});
+      require(c2 == 0, "render --window_rope=global alias failed: " + o2);
+      require_contains("underscore alias reports rope=global", o2, "rope=global");
+      const fs::path global_req = scratch / "win_rope_global.json";
+      const auto [c3, o3] = run_tela(
+          bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--dry-run",
+                "--window-rope", "global", "--save-request", global_req.string()});
+      require(c3 == 0, "save-request with --window-rope global failed: " + o3);
+      const auto [c4, o4] = run_tela(
+          bin, {"render", "--request", global_req.string(), "--models", empty_dir.string(), "--dry-run", "--explain"});
+      require(c4 == 0, "render --request roundtrip of window_rope failed: " + o4);
+      require_contains("request JSON roundtrip preserves rope=global", o4, "rope=global");
+      const auto [c_bad, o_bad] = run_tela(
+          bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--window-rope", "bogus"});
+      require(c_bad == 1, "render --window-rope bogus must fail");
+      require_contains("render --window-rope bogus error", o_bad, "window-rope");
+      {
+        const fs::path warm_req = scratch / "win_blend_warmup.json";
+        const auto [cw, ow] = run_tela(
+            bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--dry-run", "--explain",
+                  "--sampler", "euler", "--frames", "73", "--window-frames", "39", "--window-overlap", "auto",
+                  "--window-blend", "warmup:4:5", "--save-request", warm_req.string()});
+        require(cw == 0, "render --window-blend warmup:4:5 dry-run failed: " + ow);
+        require_contains("dry-run reports blend=warmup:4:5", ow, "blend=warmup:4:5");
+        const auto [cw_rt, ow_rt] = run_tela(
+            bin, {"render", "--request", warm_req.string(), "--models", empty_dir.string(), "--dry-run", "--explain"});
+        require(cw_rt == 0, "render --request roundtrip of window_blend failed: " + ow_rt);
+        require_contains("request JSON roundtrip preserves blend=warmup:4:5", ow_rt, "blend=warmup:4:5");
+        const auto [cw_ms, ow_ms] = run_tela(
+            bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--dry-run",
+                  "--sampler", "dpmpp_2m", "--frames", "73", "--window-frames", "39", "--window-blend", "warmup"});
+        require(cw_ms == 1, "render --sampler dpmpp_2m + --window-blend warmup must fail");
+        require_contains("multistep sampler error on warmup", ow_ms, "not supported with blended windowing");
+        const auto [cw_bad, ow_bad] = run_tela(
+            bin, {"render", "--checkpoint", h3_ckpt.string(), "--models", empty_dir.string(), "--window-blend",
+                  "warmup:0"});
+        require(cw_bad == 1, "render --window-blend warmup:0 must fail");
+        require_contains("warmup:0 error mentions average", ow_bad, "average");
+      }
+      for (const char* sub : {"quantize", "refmod", "serve"}) {
+        const auto [cs, os] = run_tela(bin, {sub, "--window-rope", "global"});
+        require(cs == 1, std::string(sub) + " --window-rope must fail cleanly");
+        require_contains(std::string(sub) + " --window-rope msg", os, "not yet supported on the Vulkan backend");
+      }
     }
     {
       const auto [code, out] = run_tela(bin, {"render", "--preview", "bogus"});

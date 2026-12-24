@@ -30,6 +30,7 @@ std::vector<float> pdd_grid(int pdd_steps, float flow_shift = k_default_shift_vi
 PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float cur_v, float next_v,
                         float shift_from = k_default_shift_video, float shift_to = k_default_shift_video);
 std::vector<float> build_video_sigmas(const std::vector<float>& pdd_sigmas, int explicit_steps, float shift_video);
+double time_span(int latent_frames) noexcept;
 std::vector<float> build_rope_cs(int l_text, int frames, int h_lat, int w_lat, int audio_streams, int audio_t,
                                  int head_dim, std::span<const float> inv_freq, double time_offset = 0.0);
 
@@ -39,6 +40,7 @@ struct VideoRefLatent {
   int h_lat = 0;
   int w_lat = 0;
   float strength = 1.0f;
+  bool is_sheet = false;
 };
 
 struct AudioRefLatent {
@@ -46,6 +48,11 @@ struct AudioRefLatent {
   int steps = 0;
   float strength = 1.0f;
 };
+
+std::vector<float> build_rope_cs(int l_text, int frames, int h_lat, int w_lat, int audio_streams, int audio_t,
+                                 int head_dim, std::span<const float> inv_freq, double time_offset,
+                                 std::span<const VideoRefLatent> video_refs,
+                                 std::span<const AudioRefLatent> audio_refs);
 
 enum class StepCacheMode : std::uint8_t { off, tea, taylor, liteca };
 
@@ -80,6 +87,8 @@ struct ForwardOptions {
   float audio_aug = 1.0f;
   double rope_time_offset = 0.0;
   StepCacheState* step_cache = nullptr;
+  void (*on_block)(void* ctx, int block, int blocks) = nullptr;
+  void* on_block_ctx = nullptr;
 };
 
 struct Config {

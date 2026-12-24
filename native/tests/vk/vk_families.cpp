@@ -757,6 +757,37 @@ void test_h3_w4a4_e2e(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::m
     check_cond(std::abs(a13[0] - std::cos(exp_at)) < 1e-4f && std::abs(a13[16 * 2] - 1.0f) < 1e-6f &&
                    std::abs(a13[32 * 2] - std::cos(exp_aw)) < 1e-4f,
                "build_rope_cs audio position mismatch");
+
+    // Global --window-rope invariants: time_span, overlap frame alignment, unshifted sheets, shifted guides/targets.
+    check_cond(std::abs(tela::h3_vk::time_span(0) - 0.0) < 1e-12 &&
+                   std::abs(tela::h3_vk::time_span(1) - (5.0 / 3.0)) < 1e-12 &&
+                   std::abs(tela::h3_vk::time_span(5) - (85.0 / 3.0)) < 1e-12 &&
+                   std::abs(tela::h3_vk::time_span(15) - 85.0) < 1e-12,
+               "h3_vk::time_span mismatch");
+    const std::vector<tela::h3_vk::VideoRefLatent> r_vrefs = {
+        {{}, 1, 4, 4, 1.0f, true},
+        {{}, 2, 4, 4, 1.0f, false},
+    };
+    const std::vector<tela::h3_vk::AudioRefLatent> r_arefs = {{{}, 3, 1.0f}};
+    const double shift5 = tela::h3_vk::time_span(5);
+    const auto cs_w0 = tela::h3_vk::build_rope_cs(lt, fr, hl, wl, as, at, rhd, inv_f, 0.0, r_vrefs, r_arefs);
+    const auto cs_w1 = tela::h3_vk::build_rope_cs(lt, fr, hl, wl, as, at, rhd, inv_f, shift5, r_vrefs, r_arefs);
+    check_cond(cs_w0.size() == cs_w1.size(), "global window rope size mismatch");
+    const int tgt_t5_tok = lt + 5 * ph * pw;
+    const int tgt_t0_tok = lt;
+    for (int j = 0; j < 96; ++j) {
+      check_cond(std::abs(cs_w0[std::size_t(tgt_t5_tok) * 96u + j] - cs_w1[std::size_t(tgt_t0_tok) * 96u + j]) < 1e-4f,
+                 "global window RoPE overlap temporal coordinate mismatch (w0[t=5] != w1[t=0])");
+    }
+    const int sheet_tok = lt + fr * ph * pw;
+    for (int j = 0; j < 96; ++j) {
+      check_cond(std::abs(cs_w0[std::size_t(sheet_tok) * 96u + j] - cs_w1[std::size_t(sheet_tok) * 96u + j]) < 1e-6f,
+                 "global window RoPE must keep sheet ref pinned at l_text");
+    }
+    const int guide_tok = sheet_tok + 1 * (4 / 2) * (4 / 2);
+    const float exp_guide_t1 = float(double(lt) + 1.0 + shift5) * inv_f[1];
+    check_cond(std::abs(cs_w1[std::size_t(guide_tok) * 96u + 1 * 2] - std::cos(exp_guide_t1)) < 1e-4f,
+               "global window RoPE must shift non-sheet video ref by time_origin");
     std::printf("  PASS %-34s rows=%d pairs=48\n", "h3_vk 3D RoPE coords", l_tot);
   }
 
@@ -821,7 +852,46 @@ void test_h3_w4a4_e2e(tela::vk::Context& ctx, tela::vk_ops::Kernels& ops, std::m
     }
     check_cond(dref_t > 1e-4, "h3_vk video_refs visual_aug clean AdaLN timestep had no effect");
     check_cond(dref_base > 1e-4, "h3_vk video_refs did not couple into target output");
-    std::printf("  PASS %-34s dtag=%.5f dref_t=%.5f dref=%.5f\n", "h3_vk ref AdaLN+tags+RoPE", dtag, dref_t, dref_base);
+
+    tela::h3_vk::ForwardOptions fo_local{};
+    fo_local.rope_time_offset = 0.0;
+    std::vector<std::pair<int, int>> block_ticks;
+    fo_local.on_block = [](void* raw, int blk, int blks) {
+      static_cast<std::vector<std::pair<int, int>>*>(raw)->emplace_back(blk, blks);
+    };
+    fo_local.on_block_ctx = &block_ticks;
+    tela::h3_vk::ForwardOptions fo_global{};
+    fo_global.rope_time_offset = tela::h3_vk::time_span(15);
+    const auto out_rl0 = dit.forward_av_step(ctx, ops, lat, {}, txt, 1, 4, 4, 0, 1.0f, 0.92f, 12.0f, 3.0f, fo_local);
+    check_cond(!block_ticks.empty() && block_ticks.back() == std::pair<int, int>{dit.loaded_blocks(), dit.loaded_blocks()},
+               "h3_vk ForwardOptions::on_block must report final block completion");
+    fo_local.on_block = nullptr;
+    fo_local.on_block_ctx = nullptr;
+    const auto out_rg = dit.forward_av_step(ctx, ops, lat, {}, txt, 1, 4, 4, 0, 1.0f, 0.92f, 12.0f, 3.0f, fo_global);
+    const auto out_rl1 = dit.forward_av_step(ctx, ops, lat, {}, txt, 1, 4, 4, 0, 1.0f, 0.92f, 12.0f, 3.0f, fo_local);
+    double drope = 0.0, drevert = 0.0;
+    for (std::size_t i = 0; i < lat.size(); ++i) {
+      drope = std::max(drope, std::abs(double(out_rg.video[i] - out_rl0.video[i])));
+      drevert = std::max(drevert, std::abs(double(out_rl1.video[i] - out_rl0.video[i])));
+    }
+    check_cond(drope > 1e-4, "h3_vk rope_time_offset (global window RoPE) had no effect on Dit output");
+    check_cond(drevert == 0.0, "h3_vk rope_time_offset cache failed to restore bit-exact local RoPE output");
+
+    const std::vector<tela::h3_vk::VideoRefLatent> vref_sheet = {{vrefs[0].latent_cthw, 1, 4, 4, 1.0f, true}};
+    const std::vector<tela::h3_vk::VideoRefLatent> vref_non_sheet = {{vrefs[0].latent_cthw, 1, 4, 4, 1.0f, false}};
+    tela::h3_vk::ForwardOptions fo_gs = fo_global;
+    fo_gs.video_refs = vref_sheet;
+    tela::h3_vk::ForwardOptions fo_gn = fo_global;
+    fo_gn.video_refs = vref_non_sheet;
+    const auto out_gs = dit.forward_av_step(ctx, ops, lat, {}, txt, 1, 4, 4, 0, 1.0f, 0.92f, 12.0f, 3.0f, fo_gs);
+    const auto out_gn = dit.forward_av_step(ctx, ops, lat, {}, txt, 1, 4, 4, 0, 1.0f, 0.92f, 12.0f, 3.0f, fo_gn);
+    double dsheet = 0.0;
+    for (std::size_t i = 0; i < lat.size(); ++i) {
+      dsheet = std::max(dsheet, std::abs(double(out_gs.video[i] - out_gn.video[i])));
+    }
+    check_cond(dsheet > 1e-4, "h3_vk global window RoPE did not distinguish sheet vs non-sheet ref RoPE");
+    std::printf("  PASS %-34s dtag=%.5f dref_t=%.5f dref=%.5f drope=%.5f dsheet=%.5f\n",
+                "h3_vk ref AdaLN+tags+RoPE", dtag, dref_t, dref_base, drope, dsheet);
   }
   double av_vdiff = 0.0;
   for (std::size_t i = 0; i < o1.size(); ++i) av_vdiff = std::max(av_vdiff, std::abs(double(av1.video[i] - o1[i])));

@@ -6,17 +6,14 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <optional>
-#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -28,20 +25,8 @@ inline std::string normalize_key(std::string_view raw) {
   return out;
 }
 
-template <class T>
-inline bool read_integer(std::string_view text, T& out) noexcept {
-  if (text.empty()) return false;
-  std::string_view digits = text;
-  if constexpr (std::is_signed_v<T>) {
-    if (digits.front() == '-') digits.remove_prefix(1);
-  }
-  if (digits.empty()) return false;
-  for (char c : digits) {
-    if (c < '0' || c > '9') return false;
-  }
-  const auto [stop, ec] = std::from_chars(text.data(), text.data() + text.size(), out);
-  return ec == std::errc{} && stop == text.data() + text.size();
-}
+using parse::read_integer;
+using parse::random_seed;
 
 struct FlagCursor {
   const std::vector<std::string>& args;
@@ -173,13 +158,6 @@ inline ShiftSpec parse_shift_spec(std::string_view raw) {
   throw std::runtime_error("render: --shift wanted <float> or <video>/<audio>, got '" + std::string(raw) + "'");
 }
 
-inline std::uint64_t random_seed() {
-  std::random_device rd;
-  const std::uint64_t hi = static_cast<std::uint64_t>(rd());
-  const std::uint64_t lo = static_cast<std::uint64_t>(rd());
-  const std::uint64_t v = (hi << 32u) ^ lo;
-  return v == 0 ? 1ULL : v;
-}
 
 inline std::uint64_t parse_seed_spec(std::string_view raw) {
   const std::string low = parse::ascii_lower(parse::trim(raw));
@@ -375,13 +353,13 @@ inline bool contains_flag(const std::array<std::string_view, N>& flags, std::str
 }
 
 inline bool is_cuda_engine_or_model_option(std::string_view key) noexcept {
-  static constexpr std::array<std::string_view, 27> k_cuda_only = {
+  static constexpr std::array<std::string_view, 26> k_cuda_only = {
       "act-scales",       "capture-hessians", "control",           "controlnet",       "cuda-graph",
       "dwd-adapter",      "encode-cache",     "hessians",          "latent-upscaler",  "plato-key",
       "prompt-refs",      "qkv-chunk",        "ref-cache",         "ref-mask",
       "ref-tokens",       "ref-vlm-drop",     "refiner-residency", "residency",        "reuse",
       "reuse-anchor",     "reuse-blocks",     "reuse-schedule",    "spectral",         "spill-dir",
-      "stop-preview",     "swiglu-quant",     "window-rope",
+      "stop-preview",     "swiglu-quant",
   };
   return contains_flag(k_cuda_only, key);
 }
@@ -401,8 +379,8 @@ inline bool is_cuda_only_quantize_flag(std::string_view key) noexcept {
       "steps",           "stop-after-step",  "strict-fastpath",  "text-encoder",     "tokenizer",
       "upscaler",        "vae",
   };
-  static constexpr std::array<std::string_view, 6> k_q_more = {
-      "video-vae", "video-vae-decode", "vram-budget", "window-blend", "window-frames", "window-overlap",
+  static constexpr std::array<std::string_view, 7> k_q_more = {
+      "video-vae", "video-vae-decode", "vram-budget", "window-blend", "window-frames", "window-overlap", "window-rope",
   };
   return is_cuda_engine_or_model_option(key) || contains_flag(k_q_unused, key) || contains_flag(k_q_more, key);
 }
@@ -422,23 +400,23 @@ inline bool is_cuda_only_refmod_flag(std::string_view key) noexcept {
       "spark-warmup",    "step-cache",       "step-cache-alpha", "step-cache-thresh","steps",
       "stop-after-step", "strict-fastpath",  "text-encoder",     "tokenizer",
   };
-  static constexpr std::array<std::string_view, 6> k_rm_more = {
-      "upscaler", "video-vae-decode", "vram-budget", "window-blend", "window-frames", "window-overlap",
+  static constexpr std::array<std::string_view, 7> k_rm_more = {
+      "upscaler", "video-vae-decode", "vram-budget", "window-blend", "window-frames", "window-overlap", "window-rope",
   };
   return is_cuda_engine_or_model_option(key) || contains_flag(k_rm_unused, key) || contains_flag(k_rm_more, key);
 }
 
 inline bool is_cuda_only_serve_flag(std::string_view key) noexcept {
-  static constexpr std::array<std::string_view, 32> k_sv_unused = {
+  static constexpr std::array<std::string_view, 34> k_sv_unused = {
       "av-lambda",       "canvas",           "decode",           "denoise",          "dial",
       "diff-diffusion",  "dub",              "extend",           "facefix",          "first-frame",
       "format",          "guide-megapixels", "hadamard",         "keep-int8-blocks", "keyframe-until",
       "last-frame",      "mask",             "megapixels",       "one-shot",         "oneshot",
       "pins",            "prefix-noise-aug", "remake",           "reset",            "resume-step",
       "save-request",    "sheet-megapixels", "snapback",         "stop-after-step",  "upscaler",
-      "window-blend",    "window-frames",
+      "window-blend",    "window-frames",    "window-overlap",   "window-rope",
   };
-  return is_cuda_engine_or_model_option(key) || contains_flag(k_sv_unused, key) || key == "window-overlap";
+  return is_cuda_engine_or_model_option(key) || contains_flag(k_sv_unused, key);
 }
 
 inline bool is_cuda_only_render_flag(std::string_view key) noexcept {
