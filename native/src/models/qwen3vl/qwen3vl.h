@@ -49,6 +49,7 @@ inline constexpr bool is_nvfp4_precision(WeightPrecision precision) noexcept {
 enum class KeyPrefix : std::uint8_t {
   model,
   model_language_model,
+  language_model,  // MOSS Qwen3_5 bare "language_model." root (no "model." wrapper)
 };
 
 struct Config {
@@ -69,6 +70,17 @@ struct Config {
   KeyPrefix key_prefix = KeyPrefix::model;
   bool visual_under_model = false;
 
+  // ---- MOSS Qwen3_5 hybrid TE surface (all defaulted; zero impact on legacy configs) ----
+  bool moss_hybrid = false;         // checkpoint carries linear_attn (GDN) + full_attention layer mix
+  bool norms_zero_centered = false; // RMSNorm family uses (1+w); fold via kernel-side fp32 add
+  bool attn_output_gate = false;    // full-attn q_proj rows are per-head [q|gate] interleaved (halved heads)
+  int rope_pairs = -1;              // >=0: partial rotary pair count (MOSS=32 -> first 64 dims rotate)
+  int gdn_k_heads = 0;              // linear attention key/query heads
+  int gdn_v_heads = 0;              // linear attention value heads
+  int gdn_head_dim = 0;             // both k and v head dim for GDN (128)
+  int gdn_conv_k = 0;               // depthwise causal conv kernel size (4)
+  std::uint64_t full_attn_mask[4] = {};  // bit i set => layer i is full_attention (moss_hybrid only)
+
   int vision_hidden = 0;
   int vision_blocks = 0;
   int vision_heads = 0;
@@ -88,8 +100,15 @@ struct Config {
   constexpr int patch_cols() const noexcept { return 3 * temporal_patch * patch_size * patch_size; }
   constexpr int merged_cols() const noexcept { return vision_hidden * spatial_merge * spatial_merge; }
   constexpr std::string_view lm_root() const noexcept {
-    return key_prefix == KeyPrefix::model_language_model ? "model.language_model." : "model.";
+    switch (key_prefix) {
+      case KeyPrefix::model_language_model: return "model.language_model.";
+      case KeyPrefix::language_model: return "language_model.";
+      default: return "model.";
+    }
   }
+  // Number of rope cos/sin pairs per token row. <0 defaults to full-head rotary
+  // (head_dim/2); MOSS partial rotary sets rope_pairs=32 so only the first 64 dims rotate.
+  constexpr int rope_pair_count() const noexcept { return rope_pairs >= 0 ? rope_pairs : head_dim / 2; }
   constexpr std::string_view visual_root() const noexcept {
     return visual_under_model ? "model.visual." : "visual.";
   }
@@ -118,6 +137,7 @@ struct OpenOptions {
   int target_hidden = 0;
   std::size_t peer_host_need_bytes = 0;
   bool allow_vram_cache = false;
+  float rope_theta_override = 0.0f;
 };
 
 inline constexpr std::array<int, 2> resolve_saliency_layers(int layers,
@@ -157,9 +177,25 @@ struct Host {
   }
 };
 
+// Gated-delta-net block weights for one MOSS linear_attention layer (bf16 slot view).
+struct MossGdn {
+  linear::Weight in_qkv;  // [conv_dim, hidden] fused q|k|v pre-conv projection
+  linear::Weight in_z;    // [value_dim, hidden] output-gate projection
+  linear::Weight out;     // [hidden, value_dim]
+  const __nv_bfloat16* in_a = nullptr;   // [gdn_v_heads, hidden] alpha-gate input projection
+  const __nv_bfloat16* in_b = nullptr;   // [gdn_v_heads, hidden] beta-gate input projection
+  const __nv_bfloat16* conv_w = nullptr; // [conv_dim, gdn_conv_k] depthwise causal conv weight
+  const __nv_bfloat16* A_log = nullptr;  // [gdn_v_heads] log-space decay base
+  const __nv_bfloat16* dt_bias = nullptr; // [gdn_v_heads] timestep bias
+  const __nv_bfloat16* norm_w = nullptr; // [gdn_head_dim] RMSNormGated bare w (NOT zero-centered)
+};
+
 struct Layer {
   linear::Weight qkv, o, gate_up, down;
   const __nv_bfloat16 *ln1 = nullptr, *ln2 = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+  // Optional MOSS surfaces (null/empty rows for legacy checkpoints).
+  linear::Weight attn_gate;  // full-attn layers with attn_output_gate: [q_dim, hidden] gate half of q_proj
+  MossGdn gdn;               // linear_attention layers only
 };
 
 struct W4Linear {
@@ -250,6 +286,11 @@ std::size_t layer_slot_bytes(WeightPrecision precision, const Config& cfg = Conf
                              bool nvfp4_has_pre_scale = false);
 Layer layer_at(const std::byte* slot, const Config& cfg = Config::qwen3vl_32b());
 Layer layer_bf16_at(const std::byte* slot, const Config& cfg);
+// MOSS hybrid layer view (full_attn selects full-attention vs gated-delta-net layout).
+Layer layer_moss_at(const std::byte* slot, const Config& cfg, bool full_attn);
+inline bool moss_layer_is_full(const Config& cfg, int layer) noexcept {
+  return cfg.moss_hybrid && layer >= 0 && layer < 256 && ((cfg.full_attn_mask[layer / 64] >> (layer % 64)) & 1u);
+}
 LayerW4 layer_w4_at(const std::byte* slot, const Config& cfg = Config::qwen3vl_32b());
 LayerW4A8 layer_w4a8_at(const std::byte* slot, int group_size, int rank, bool has_smooth, bool prepared = true,
                         const Config& cfg = Config::qwen3vl_32b());

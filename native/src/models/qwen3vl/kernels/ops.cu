@@ -740,4 +740,342 @@ void widen_bf16(const __nv_bfloat16* src, float* dst, std::size_t n, cudaStream_
 
 }
 
+// MOSS surfaces -----------------------------------------------------------------------
+namespace {
+
+__global__ void zc_add_one_kernel(const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ out,
+                                  std::size_t n) {
+  const std::size_t i = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
+  if (i >= n) return;
+  out[i] = __float2bfloat16(__bfloat162float(w[i]) + 1.0f);  // fp32 fold, never bf16-domain (R2)
+}
+
+__global__ void sigmoid_gate_mul_kernel(__nv_bfloat16* __restrict__ attn,
+                                        const __nv_bfloat16* __restrict__ gate_logits, std::size_t n) {
+  const std::size_t i = std::size_t(blockIdx.x) * k_block_threads + threadIdx.x;
+  if (i >= n) return;
+  const float g = __bfloat162float(gate_logits[i]);
+  const float a = __bfloat162float(attn[i]);
+  attn[i] = __float2bfloat16(a / (1.0f + __expf(-g)));
+}
+
+}  // namespace
+
+namespace moss_ops {
+
+void zc_add_one(const __nv_bfloat16* w, __nv_bfloat16* out, std::size_t n, cudaStream_t stream) {
+  if (n == 0) return;
+  if (!w || !out) throw std::invalid_argument("moss_ops::zc_add_one: null pointer");
+  zc_add_one_kernel<<<blocks_for(n, k_block_threads), k_block_threads, 0, stream>>>(w, out, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void sigmoid_gate_mul(__nv_bfloat16* attn, const __nv_bfloat16* gate_logits, std::size_t n, cudaStream_t stream) {
+  if (n == 0) return;
+  if (!attn || !gate_logits) throw std::invalid_argument("moss_ops::sigmoid_gate_mul: null pointer");
+  sigmoid_gate_mul_kernel<<<blocks_for(n, k_block_threads), k_block_threads, 0, stream>>>(attn, gate_logits, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+// ---- MOSS d256 attention pre-pass ----------------------------------------------
+// One block per token row; the block walks that row's heads serially. Per head: load hd dims to
+// fp32 shared, zero-centered RMSNorm on q/k heads, partial rotary over the first 2*pairs dims
+// with pairing (j, j+pairs) — identical semantics to flash.cu rope_elem inside the slice — then
+// store bf16 back in place. v heads pass through untouched when norms/rope do not apply.
+__global__ void prep_qkv_d256_kernel(__nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ qw,
+                                     const __nv_bfloat16* __restrict__ kw, float eps, const float2* __restrict__ rope,
+                                     int pairs, int rows, int qd, int kvd, int hd) {
+  const int row = blockIdx.x;
+  if (row >= rows) return;
+  constexpr int k_hd_max = 512;
+  __shared__ float sm[k_hd_max];
+  __shared__ float red[32];
+  const int width = qd + 2 * kvd;
+  const int total_heads = width / hd;
+  for (int h = 0; h < total_heads; ++h) {
+    __nv_bfloat16* hp = qkv + std::size_t(row) * width + std::size_t(h) * hd;
+    const bool is_q = h * hd < qd;
+    const bool is_k = !is_q && (h * hd - qd) < kvd;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) sm[i] = __bfloat162float(hp[i]);
+    __syncthreads();
+    if ((is_q || is_k) && (qw != nullptr || kw != nullptr)) {
+      const __nv_bfloat16* w = is_q ? qw : kw;
+      float ss = 0.0f;
+      for (int i = threadIdx.x; i < hd; i += blockDim.x) ss += sm[i] * sm[i];
+      for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+      if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+      __syncthreads();
+      if (threadIdx.x < 32) {
+        float v = (threadIdx.x < (blockDim.x + 31) / 32) ? red[threadIdx.x] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (threadIdx.x == 0) red[0] = v;
+      }
+      __syncthreads();
+      const float inv = rsqrtf(red[0] / float(hd) + eps);
+      // w arrives ALREADY zero-centered-folded by the caller (zc_add_one): plain multiply here,
+      // never another +1 -- a previous revision double-folded (2+w) into every qk head.
+      for (int i = threadIdx.x; i < hd; i += blockDim.x) sm[i] *= inv * __bfloat162float(w[i]);
+      __syncthreads();
+    }
+    if (rope != nullptr && pairs > 0 && (is_q || is_k)) {
+      const float2* cs = rope + std::size_t(row) * pairs;
+      for (int j = threadIdx.x; j < pairs; j += blockDim.x) {
+        const float x1 = sm[j], x2 = sm[j + pairs];
+        sm[j] = x1 * cs[j].x - x2 * cs[j].y;
+        sm[j + pairs] = x2 * cs[j].x + x1 * cs[j].y;
+      }
+      __syncthreads();
+    }
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) hp[i] = __float2bfloat16(sm[i]);
+    __syncthreads();
+  }
+}
+
+void prep_qkv_d256(__nv_bfloat16* qkv, const __nv_bfloat16* qw, const __nv_bfloat16* kw, float eps,
+                   const float2* rope, int pairs, int rows, int qd, int kvd, int hd, cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (!qkv) throw std::invalid_argument("moss_ops::prep_qkv_d256: null qkv");
+  if ((qw == nullptr) != (kw == nullptr)) throw std::invalid_argument("moss_ops::prep_qkv_d256: norm weights must pair");
+  constexpr int k_block = 256;
+  prep_qkv_d256_kernel<<<rows, k_block, 0, stream>>>(qkv, qw, kw, eps, rope, pairs, rows, qd, kvd, hd);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+// ---- MOSS d256 causal attention core ----------------------------------------------
+// One block per (token, q-head): grid(rows, qh). Pass 1 walks keys s<=t computing fp32 dots with a
+// full block reduce each (uniform across threads -> local max bookkeeping stays consistent);
+// pass 2 exp-normalizes into the same shared score buffer; pass 3 accumulates weighted v rows over
+// strided dims. Scores live in dynamic smem (rows floats) — capped well below the 48KB default so
+// launch never silently fails on long prefixes. Deliberately naive: probe-scale seqs only.
+__global__ void attn_d256_causal_kernel(const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ out,
+                                        int qh, int kvh, int hd, int rows) {
+  extern __shared__ float scores[]; // <= rows entries, written under the causal diagonal
+  __shared__ float red[k_block_threads];
+  const int token = blockIdx.x;
+  const int head = blockIdx.y;
+  const int width = (qh + 2 * kvh) * hd;
+  const int kv_head = head / (qh / kvh); // HF repeat_kv (:781-790) contiguous groups, NOT h%kvh
+  const float scale = rsqrtf((float)hd);
+  const __nv_bfloat16* q_row = qkv + std::size_t(token) * width + std::size_t(head) * hd;
+  float my_max = -INFINITY;
+  for (int s = 0; s <= token; ++s) {
+    const __nv_bfloat16* k_row = qkv + std::size_t(s) * width + std::size_t(qh + kv_head) * hd;
+    float acc = 0.f;
+    for (int j = threadIdx.x; j < hd; j += blockDim.x) {
+      acc += __bfloat162float(q_row[j]) * __bfloat162float(k_row[j]);
+    }
+    const float sc = kernels::block_reduce_sum<k_block_threads>(acc, red) * scale;
+    if (threadIdx.x == 0) scores[s] = sc;
+    my_max = fmaxf(my_max, sc);
+  }
+  const float row_max = my_max; // every thread observed every key's score via the broadcast reduce
+  __syncthreads();
+  float my_sum = 0.f;
+  for (int s = threadIdx.x; s <= token; s += blockDim.x) {
+    const float e = __expf(scores[s] - row_max);
+    my_sum += e;
+    scores[s] = e; // unique owner per s within this strided pass — no races
+  }
+  const float denom = kernels::block_reduce_sum<k_block_threads>(my_sum, red);
+  const float inv = 1.f / denom;
+  __syncthreads();
+  for (int j = threadIdx.x; j < hd; j += blockDim.x) {
+    float acc = 0.f;
+    for (int s = 0; s <= token; ++s) {
+      // Row layout [q | k | v]: v heads START AFTER the whole k block -- offset (qh+kvh+head)*hd.
+      // An earlier revision dropped the +kvh term and attended over k rows as if they were v.
+      const __nv_bfloat16* v_base = qkv + std::size_t(s) * width + std::size_t(qh + kvh + kv_head) * hd;
+      acc += scores[s] * __bfloat162float(v_base[j]);
+    }
+    out[std::size_t(token) * qh * hd + std::size_t(head) * hd + j] = __float2bfloat16(acc * inv);
+  }
+}
+
+void attn_d256_causal(__nv_bfloat16* qkv, __nv_bfloat16* out, int q_heads, int kv_heads, int head_dim, int rows,
+                      cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (!qkv || !out) throw std::invalid_argument("moss_ops::attn_d256_causal: null pointer");
+  if (head_dim <= 0 || q_heads <= 0 || kv_heads <= 0) {
+    throw std::invalid_argument("moss_ops::attn_d256_causal: bad geometry");
+  }
+  const std::size_t smem = sizeof(float) * static_cast<std::size_t>(rows);
+  if (smem > 48u * 1024u) {
+    throw std::runtime_error("moss_ops::attn_d256_causal: row count exceeds 48KB score budget "
+                             "(correctness-first kernel; tile it before growing context)");
+  }
+  dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>(q_heads));
+  attn_d256_causal_kernel<<<grid, k_block_threads, smem, stream>>>(qkv, out, q_heads, kv_heads, head_dim, rows);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+// ---- MOSS gated-delta-net kernels --------------------------------------------------
+__global__ void gdn_conv_silu_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ w,
+                                     __nv_bfloat16* __restrict__ out, int rows, int conv_dim, int conv_k) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= conv_dim) return;
+  const int t = blockIdx.y;
+  // Causal window ending at t with left zero-pad (conv1d padding=k-1 semantics): tap j reads
+  // source row t - conv_k + 1 + j when that row exists. Fused SiLU on the fp32 accumulator.
+  float acc = 0.0f;
+  for (int j = 0; j < conv_k; ++j) {
+    const int src = t - conv_k + 1 + j;
+    if (src >= 0)
+      acc += __bfloat162float(qkv[std::size_t(src) * conv_dim + c]) *
+             __bfloat162float(w[std::size_t(c) * conv_k + j]);
+  }
+  out[std::size_t(t) * conv_dim + c] = __float2bfloat16(acc / (1.0f + __expf(-acc)));
+}
+
+void gdn_conv_silu(const __nv_bfloat16* qkv, const __nv_bfloat16* w, __nv_bfloat16* out, int rows, int conv_dim,
+                   int conv_k, cudaStream_t stream) {
+  if (rows <= 0 || conv_dim <= 0 || conv_k <= 0) return;
+  if (!qkv || !w || !out) throw std::invalid_argument("moss_ops::gdn_conv_silu: null pointer");
+  dim3 grid(blocks_for(conv_dim, k_block_threads), static_cast<unsigned>(rows));
+  gdn_conv_silu_kernel<<<grid, k_block_threads, 0, stream>>>(qkv, w, out, rows, conv_dim, conv_k);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+// One block per value-head, HD threads -- thread i owns COLUMN i of the state matrix S[HD,HD]:
+// every recurrence term (error dot, rank-1 update, readout dot) then runs register-local except
+// the two per-token L2-norm reductions, whose broadcast feeds shared-memory vectors. The s_col
+// register array only stays in registers because the j-loops carry compile-time bounds via HD.
+template <int HD>
+__global__ void gdn_delta_scan_kernel(const __nv_bfloat16* __restrict__ conved,
+                                      const __nv_bfloat16* __restrict__ a_logits,
+                                      const __nv_bfloat16* __restrict__ b_logits,
+                                      const __nv_bfloat16* __restrict__ A_log,
+                                      const __nv_bfloat16* __restrict__ dt_bias, float* __restrict__ state,
+                                      __nv_bfloat16* __restrict__ o_core, int kh, int vh, int rows, float eps) {
+  constexpr int k_warps = HD / 32;
+  __shared__ float red[k_warps > 0 ? k_warps : 1];
+  __shared__ float k_sh[HD], q_sh[HD];
+  const int hv = blockIdx.x;          // value-head id
+  const int group = vh / kh;          // HF repeat_interleave expansion factor (:500-503)
+  const int hq = hv / group;          // q/k head this v-head serves
+  const int conv_dim = 2 * kh * HD + vh * HD;
+  const int value_dim = vh * HD;
+  const int i = threadIdx.x;          // column owner 0..HD-1
+  const int k_off = kh * HD;
+  const int v_off = 2 * kh * HD;
+
+  // Zero the block's own [hd,hd] slice before scanning (caller buffer may hold stale bytes).
+  float s_col[HD];
+#pragma unroll
+  for (int j = 0; j < HD; ++j) s_col[j] = 0.0f;
+
+  // hf (:651-652): g = -exp(A_log) * softplus(a + dt_bias) -- A_log lives in LOG space, so the
+  // folded constant below is NEGATIVE EXP of it, not the raw value.
+  const float a_base = -__expf(__bfloat162float(A_log[hv]));
+  const float bias = __bfloat162float(dt_bias[hv]);
+  const float scale = rsqrtf((float)HD);
+
+#pragma unroll 1
+  for (int t = 0; t < rows; ++t) {
+    // Per-token gate scalars -- identical across all threads of this block by construction.
+    const float bv = __bfloat162float(b_logits[std::size_t(t) * vh + hv]);
+    const float beta = 1.0f / (1.0f + __expf(-bv));
+    const float av = __bfloat162float(a_logits[std::size_t(t) * vh + hv]) + bias;
+    const float sp = av > 20.0f ? av : log1pf(__expf(av));   // stable softplus branch
+    const float eg = __expf(a_base * sp);
+
+    // q/k slices for THIS token, L2-normalized (eps inside the rsqrt guard, hf l2norm :326-329).
+    const float xk = __bfloat162float(conved[std::size_t(t) * conv_dim + k_off + std::size_t(hq) * HD + i]);
+    const float xq = __bfloat162float(conved[std::size_t(t) * conv_dim + std::size_t(hq) * HD + i]);
+    const float sk = kernels::block_reduce_sum<HD>(xk * xk, red);
+    const float sq = kernels::block_reduce_sum<HD>(xq * xq, red);
+    k_sh[i] = xk * rsqrtf(sk + eps);
+    q_sh[i] = xq * rsqrtf(sq + eps) * scale;
+    __syncthreads();
+
+    const float vi = __bfloat162float(conved[std::size_t(t) * conv_dim + v_off + std::size_t(hv) * HD + i]);
+    // hf order EXACTLY (:523-530): decay -> memory read -> rank-1 write with beta-scaled error ->
+    // readout from the UPDATED state. All fp32.
+#pragma unroll
+    for (int j = 0; j < HD; ++j) s_col[j] *= eg;
+    float err = 0.0f;
+#pragma unroll
+    for (int j = 0; j < HD; ++j) err += k_sh[j] * s_col[j];
+    const float delta_i = beta * (vi - err);
+#pragma unroll
+    for (int j = 0; j < HD; ++j) s_col[j] += k_sh[j] * delta_i;
+    float o = 0.0f;
+#pragma unroll
+    for (int j = 0; j < HD; ++j) o += q_sh[j] * s_col[j];
+    o_core[std::size_t(t) * value_dim + std::size_t(hv) * HD + i] = __float2bfloat16(o);
+    __syncthreads();
+  }
+}
+
+template <int HD>
+void launch_gdn_delta_scan(const __nv_bfloat16* conved, const __nv_bfloat16* a_logits,
+                           const __nv_bfloat16* b_logits, const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias,
+                           float* state, __nv_bfloat16* o_core, int kh, int vh, int rows, float eps,
+                           cudaStream_t stream) {
+  gdn_delta_scan_kernel<HD><<<static_cast<unsigned>(vh), HD, 0, stream>>>(conved, a_logits, b_logits, A_log, dt_bias,
+                                                                          state, o_core, kh, vh, rows, eps);
+}
+
+void gdn_delta_scan(const __nv_bfloat16* conved, const __nv_bfloat16* a_logits, const __nv_bfloat16* b_logits,
+                    const __nv_bfloat16* A_log, const __nv_bfloat16* dt_bias, float* state, __nv_bfloat16* o_core,
+                    int k_heads, int v_heads, int head_dim, int rows, float eps, cudaStream_t stream) {
+  if (rows <= 0 || k_heads <= 0 || v_heads <= 0) return;
+  if (!conved || !a_logits || !b_logits || !A_log || !dt_bias || !state || !o_core)
+    throw std::invalid_argument("moss_ops::gdn_delta_scan: null pointer");
+  if (v_heads % k_heads != 0) throw std::invalid_argument("moss_ops::gdn_delta_scan: vh must be a kh multiple");
+  switch (head_dim) {
+    case 64:
+      launch_gdn_delta_scan<64>(conved, a_logits, b_logits, A_log, dt_bias, state, o_core, k_heads, v_heads, rows,
+                                eps, stream);
+      break;
+    case 128:
+      launch_gdn_delta_scan<128>(conved, a_logits, b_logits, A_log, dt_bias, state, o_core, k_heads, v_heads, rows,
+                                 eps, stream);
+      break;
+    case 256:
+      launch_gdn_delta_scan<256>(conved, a_logits, b_logits, A_log, dt_bias, state, o_core, k_heads, v_heads, rows,
+                                 eps, stream);
+      break;
+    default:
+      throw std::runtime_error("moss_ops::gdn_delta_scan: unsupported head_dim " + std::to_string(head_dim));
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void gdn_norm_gated_kernel(const __nv_bfloat16* __restrict__ o_core, const __nv_bfloat16* __restrict__ w,
+                                      const __nv_bfloat16* __restrict__ z, __nv_bfloat16* __restrict__ gated_out,
+                                      int value_dim, int hd, float eps) {
+  const int t = blockIdx.x, hv = blockIdx.y;
+  const __nv_bfloat16* xr = o_core + std::size_t(t) * value_dim + std::size_t(hv) * hd;
+  const __nv_bfloat16* zr = z + std::size_t(t) * value_dim + std::size_t(hv) * hd;
+  // Redundant-but-sync-free variance: every thread walks the whole slice (hd<=256 so each pass is
+  // tiny) and reaches the identical inv without any barrier -- cheaper than a reduce at this size.
+  float ss = 0.0f;
+  for (int j = 0; j < hd; ++j) {
+    const float x = __bfloat162float(xr[j]);
+    ss += x * x;
+  }
+  const float inv = rsqrtf(ss / float(hd) + eps);
+  for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+    const float x = __bfloat162float(xr[i]) * inv;
+    const float zv = __bfloat162float(zr[i]);
+    // hf :208 ACT2FN['silu'](gate) == gate*sigmoid(gate); fixed from sigmoid-only
+    // (1/(1+exp(-zv))), which under-gates by ~2.8x at the measured gate scale and desynchronizes
+    // the TE hidden from the HF reference. silu restores hf fidelity.
+    gated_out[std::size_t(t) * value_dim + std::size_t(hv) * hd + i] =
+        __float2bfloat16(x * __bfloat162float(w[i]) * (zv / (1.0f + __expf(-zv))));
+  }
+}
+
+void gdn_norm_gated(const __nv_bfloat16* o_core, const __nv_bfloat16* norm_w, const __nv_bfloat16* z,
+                    __nv_bfloat16* gated_out, int v_heads, int head_dim, int rows, float eps, cudaStream_t stream) {
+  if (rows <= 0 || v_heads <= 0 || head_dim <= 0) return;
+  if (!o_core || !norm_w || !z || !gated_out) throw std::invalid_argument("moss_ops::gdn_norm_gated: null pointer");
+  dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>(v_heads));
+  gdn_norm_gated_kernel<<<grid, k_block_threads, 0, stream>>>(o_core, norm_w, z, gated_out, v_heads * head_dim,
+                                                              head_dim, eps);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+}
+
 }

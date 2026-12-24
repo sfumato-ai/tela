@@ -429,6 +429,22 @@ target_include_directories(tela_ideogram4 SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_ideogram4 PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_ideogram4)
 
+# MOSS-Image family (DiT port + flow-match sampling + Flux2 VAE decode wiring).
+add_library(tela_moss STATIC
+  src/models/moss/dit_weights.cpp
+  src/models/moss/dit.cpp
+  src/models/moss/scheduler.cpp
+  src/models/moss/pipeline.cpp
+  src/models/moss/pipeline_impl.cpp
+  src/models/moss/vae.cpp
+  src/models/moss/kernels/ops.cu
+  src/models/moss/kernels/vae_ops.cu
+)
+target_link_libraries(tela_moss PUBLIC tela_qwen3vl tela_engine_util)
+target_include_directories(tela_moss SYSTEM PRIVATE third_party)
+target_compile_definitions(tela_moss PRIVATE TELA_STATIC)
+tela_apply_warnings(tela_moss)
+
 set(TELA_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_tela_cg_libs "")
 set(_tela_cg_dlls "")
@@ -514,7 +530,7 @@ target_compile_definitions(tela_engine_core PUBLIC TELA_STATIC)
 tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
-target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_engine_util)
+target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_moss tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -768,6 +784,62 @@ if(TELA_TESTS)
   tela_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp tela_h3_pipeline tela_qwen3vl)
   tela_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp tela_h3_pipeline tela_qwen3vl)
+  tela_add_test(cpu moss_load_face tests/cpu/moss_load_face.cpp tela_qwen3vl)
+  tela_add_test(cpu moss_full_layer_probe tests/cpu/moss_full_layer_probe.cpp tela_qwen3vl)
+  tela_add_test(cpu moss_gdn_layer_probe tests/cpu/moss_gdn_layer_probe.cpp tela_qwen3vl)
+  tela_add_test(cpu moss_te_e2e_probe tests/cpu/moss_te_e2e_probe.cpp tela_qwen3vl)
+  # Synthetic mini-checkpoint hermetic run always executes; the real-tree leg skips cleanly when
+  # the released checkpoint tree is absent. Real-weight streaming makes this heavier than the
+  # shared cpu-label cap.
+  tela_add_test(cpu moss_dit_probe tests/cpu/moss_dit_probe.cpp tela_moss tela_qwen3vl)
+  set_tests_properties(moss_dit_probe PROPERTIES TIMEOUT 600)
+  # Differential against EXTERNAL ground truth (real HF MOSSImageTransformer dumps): mod chain /
+  # text projection / all main blocks / head leg. Localization probe -- prints metrics without
+  # throwing on numeric gaps; skips cleanly when fixtures are absent.
+  tela_add_test(cpu moss_dit_gt_diff_probe tests/cpu/moss_dit_gt_diff_probe.cpp tela_moss tela_qwen3vl)
+  set_tests_properties(moss_dit_gt_diff_probe PROPERTIES TIMEOUT 900)
+  # Scheduler external-truth differential: native FlowMatchSchedule grids vs the real HF
+  # MOSSImageScheduler dumps. Pure CPU; replaces same-source goldens.
+  tela_add_test(cpu moss_sched_gt_diff_probe tests/cpu/moss_sched_gt_diff_probe.cpp tela_moss)
+  set_tests_properties(moss_sched_gt_diff_probe PROPERTIES TIMEOUT 120)
+  # VAE decode external-truth differential: native decode_flux2_rgb vs the real HF
+  # AutoencoderKLFlux2 output on a fixed packed latent. GPU leg.
+  tela_add_test(l1 moss_vae_decode_diff_probe tests/cpu/moss_vae_decode_diff_probe.cpp tela_moss)
+  set_tests_properties(moss_vae_decode_diff_probe PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900)
+  # Sampling-LOOP assembly differential: native sample_moss replayed on byte-identical inputs to
+  # a real HF MOSSImageTransformer+Scheduler run -- covers the one seam no stage probe reached
+  # (loop ordering / euler combine / head->latent handoff).
+  tela_add_test(l1 moss_sampler_loop_diff_probe tests/cpu/moss_sampler_loop_diff_probe.cpp tela_moss)
+  set_tests_properties(moss_sampler_loop_diff_probe PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1200)
+  # Sampler probe: golden leg is pure CPU; the GPU smoke leg re-runs mini-DiT sampling several
+  # times over tiny steps -- lighter than the dit differential above.
+  tela_add_test(cpu moss_sampler_probe tests/cpu/moss_sampler_probe.cpp tela_moss tela_qwen3vl)
+  set_tests_properties(moss_sampler_probe PROPERTIES TIMEOUT 600)
+  # VAE probe: kernel-unit exact oracles + synthetic graph smoke run anywhere with CUDA; the
+  # real-weight leg streams ~190 MB of released VAE fp32 weights before a tiny decode.
+  tela_add_test(cpu moss_vae_probe tests/cpu/moss_vae_probe.cpp tela_moss)
+  set_tests_properties(moss_vae_probe PROPERTIES TIMEOUT 600)
+  # Terminal gate: four TE tower passes (~17 GiB streamed each) + ~100 bf16 DiT forwards at 4096
+  # latent tokens + two full VAE decodes and PNG writes -- minutes-scale by design; skips cleanly
+  # when any real tree is absent.
+  tela_add_test(l1 moss_e2e_image_probe tests/cpu/moss_e2e_image_probe.cpp
+                tela_moss tela_qwen3vl tela_engine_util)
+  set_tests_properties(moss_e2e_image_probe PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800)
+  # Convergence gate: probe-posture vs engine-posture agreement on identical seed/params -- two
+  # full chain runs sequentially in one process (phase A fully released before phase B loads),
+  # exact bitwise agreement required on latents and RGB bytes; carries the mossimage validate
+  # unknown-extra-key negative assertion. Minutes-scale like its e2e sibling ("stability first").
+  tela_add_test(l1 moss_engine_entry_probe tests/cpu/moss_engine_entry_probe.cpp
+                tela_moss tela_qwen3vl tela_engine_util)
+  set_tests_properties(moss_engine_entry_probe PROPERTIES RESOURCE_LOCK gpu TIMEOUT 2400)
+  # Single-layer CPU reference transcription is genuinely ~75s on this class of box (fp32 GEMV walk
+  # over 400MB of weights); the shared cpu-label 60s cap would flake it red. Same rationale covers
+  # the GDN probe (same weights walk plus a device-side scan launch). The TE terminal probe
+  # streams the full 32-layer tower (~17 GiB host -> device per layer over PCIe), so it gets a
+  # wider ceiling on top of the same load-time cost.
+  set_tests_properties(moss_full_layer_probe PROPERTIES TIMEOUT 300)
+  set_tests_properties(moss_gdn_layer_probe PROPERTIES TIMEOUT 300)
+  set_tests_properties(moss_te_e2e_probe PROPERTIES TIMEOUT 900)
   tela_add_test(cpu text_encoder_w4a8 tests/cpu/text_encoder_w4a8.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu vae_fit tests/cpu/vae_fit.cpp tela_h3_video_vae)
   tela_add_test(cpu vae_image tests/cpu/vae_image.cpp tela_h3_video_vae tela_cli_support)

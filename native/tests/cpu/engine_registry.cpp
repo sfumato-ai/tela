@@ -30,6 +30,26 @@ void write_tensors(const fs::path& path, std::initializer_list<std::string_view>
   write_safetensors(path, tensors);
 }
 
+// Helper: variable-shape bf16 filler tensors (payload inert -- fingerprint probes
+// read shapes/keys only). Storage is reserved upfront so emplace_back never relocates a live view.
+void write_shape_tensor(const fs::path& path,
+                        std::initializer_list<std::pair<std::string_view, std::vector<int>>> spec) {
+  std::vector<std::vector<std::uint16_t>> storage;
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  storage.reserve(spec.size());
+  tensors.reserve(spec.size());
+  for (const auto& kv : spec) {
+    std::size_t elems = 1;
+    for (int dim : kv.second) elems *= static_cast<std::size_t>(dim);
+    storage.emplace_back(elems, static_cast<std::uint16_t>(0x3f80));  // bf16 1.0 filler
+    const std::vector<std::int64_t> dims(kv.second.begin(), kv.second.end());
+    tensors.emplace_back(std::string(kv.first),
+                         TensorView{Dtype::bf16, dims, reinterpret_cast<const std::byte*>(storage.back().data()),
+                                    elems * sizeof(std::uint16_t)});
+  }
+  write_safetensors(path, tensors);
+}
+
 void write_sharded_dir(const fs::path& dir, std::initializer_list<std::string_view> keys) {
   fs::create_directories(dir);
   const std::string shard_name = "model-00001-of-00001.safetensors";
@@ -142,6 +162,35 @@ int main() {
               "corrupt safetensors header returns nullopt cleanly in probe_model");
     }
 
+    // ---- moss family mount ----------------------------------------------------------------------
+    {
+      // Positive synthetic sample: five anchors pinned to self-consistent values -- dim=192 divides
+      // by the default heads=24 with head_dim=8 (%8==0), freq_dim even, ffn rows even, layer count
+      // read off layers.N.norm1.weight names. No sibling config.json exists in this temp dir, so the
+      // shape-only branch of probe_arch is what gets exercised.
+      const fs::path moss_pos = tmp.dir / "moss_mini.safetensors";
+      write_shape_tensor(moss_pos, {{"video_embedder.weight", {192, 128}},
+                                    {"text_embedder.proj.weight", {192, 64}},
+                                    {"time_embedding.0.weight", {192, 2}},
+                                    {"layers.0.norm1.weight", {192}},
+                                    {"layers.1.norm1.weight", {192}},
+                                    {"layers.0.proj.ffn_up_gate.weight", {64, 192}}});
+      const auto p_moss = engine::probe_model(moss_pos);
+      require(p_moss.has_value() && p_moss->family != nullptr, "MOSS-image synthetic DiT probed");
+      require(std::string_view(p_moss->family->name) == "mossimage" &&
+                  std::string_view(p_moss->spec.family) == "mossimage" && p_moss->spec.total_blocks == 2 &&
+                  p_moss->spec.latent_channels == 128 && p_moss->spec.spatial_multiple == 16 &&
+                  !p_moss->spec.supports_video && p_moss->spec.supports_image,
+              "MOSS-image ModelSpec fields round-trip through engine::probe_model");
+
+      // Negative class (contract violation): anchors present but dim=48 leaves head_dim=2, breaking
+      // the %8 contract inside MossArch::valid() -- the fingerprint must reject it cleanly.
+      const fs::path moss_bad = tmp.dir / "moss_contract_violation.safetensors";
+      write_shape_tensor(moss_bad, {{"video_embedder.weight", {48, 32}}, {"layers.0.norm1.weight", {48}}});
+      require(!engine::probe_model(moss_bad).has_value(),
+              "MOSS-anchor checkpoint violating the divisibility contract returns nullopt");
+    }
+
     require(tela_abi_version() == 5u, "ABI version is 5");
     require(tela_outputs_bytes() == sizeof(tela_outputs), "tela_outputs_bytes matches sizeof(tela_outputs)");
     require(tela_audio_ref_bytes() == sizeof(tela_audio_ref), "tela_audio_ref_bytes matches sizeof(tela_audio_ref)");
@@ -153,8 +202,26 @@ int main() {
 
     const auto fams = engine::families();
     require(!fams.empty(), "at least one engine family is registered");
+    // F1: unique slugs across the roster -- the moss mount must not shadow an existing family name.
+    for (std::size_t i = 0; i < fams.size(); ++i)
+      for (std::size_t j = i + 1; j < fams.size(); ++j)
+        require(std::string_view(fams[i].name) != std::string_view(fams[j].name),
+                "registered family names are unique");
+    bool saw_moss = false;
     for (const engine::Family& f : fams) {
       require(f.name && f.name[0] != '\0', "registered family has non-empty name");
+      if (std::string_view(f.name) == "mossimage") {
+        // Final wiring posture: create/options/validate carry real implementations and
+        // join the strict creation leg below; find_default_ckpt HONESTLY STAYS nullptr (released
+        // artifact is a sharded HF index layout, production-root naming unverified), likewise
+        // quantize/resolve_alias. Pinning the honest-null trio keeps accidental edits loud.
+        saw_moss = true;
+        require(f.probe != nullptr, "mossimage provides probe()");
+        require(f.options != nullptr && f.validate != nullptr && f.create != nullptr,
+                "mossimage engine entry slots (options/validate/create) must be wired");
+        require(f.find_default_ckpt == nullptr && f.quantize == nullptr && f.resolve_alias == nullptr,
+                "mossimage honest-null slots (find_default_ckpt/quantize/resolve_alias) stay pinned");
+      }
       require(f.create != nullptr, std::string("family ") + f.name + " provides create()");
       perf::state().reset();
       std::unique_ptr<engine::Pipeline> pipe = f.create();
@@ -164,5 +231,6 @@ int main() {
       require(perf::state().snapshot().heap_parks == 0,
               std::string("family ") + f.name + " release_vram performs 0 heap parks");
     }
+    require(saw_moss, "mossimage family visible in families() roster");
   });
 }

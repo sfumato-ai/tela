@@ -107,13 +107,16 @@ void fill_positions(Tokens& out, std::span<const std::pair<int, int>> spans, int
 }
 
 std::vector<float2> rope(std::span<const float> positions, int rows, const Config& cfg) {
-  const int pairs = cfg.head_dim / 2;
+  // partial rotary — emit only rope_pair_count() cos/sin pairs per row and scale the
+  // exponent by the ROTARY dim (2*pairs), not the full head width. Legacy checkpoints keep
+  // rope_pairs=-1 -> rope_pair_count()==head_dim/2 -> denominator==head_dim (byte-identical).
+  const int pairs = cfg.rope_pair_count();
   if (rows <= 0) return {};
   if (positions.size() < std::size_t(3) * rows)
     throw std::invalid_argument("rope: positions span shorter than 3 * rows");
   std::vector<float> inv_freq(static_cast<std::size_t>(pairs));
   for (int j = 0; j < pairs; ++j)
-    inv_freq[std::size_t(j)] = 1.0f / std::pow(cfg.rope_theta, float(2 * j) / float(cfg.head_dim));
+    inv_freq[std::size_t(j)] = 1.0f / std::pow(cfg.rope_theta, float(2 * j) / float(2 * pairs));
 
   const int s0 = cfg.mrope_section[0];
   const int s1 = cfg.mrope_section[1];

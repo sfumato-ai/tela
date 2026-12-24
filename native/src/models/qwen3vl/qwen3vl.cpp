@@ -92,6 +92,12 @@ struct Encoder {
     file.emplace(checkpoint);
     embed = detail::read_embed_meta(*file);
     cfg = Config::load(*file);
+    if (opts.rope_theta_override != 0.0f) {
+      if (!(opts.rope_theta_override > 0.0f) || !std::isfinite(opts.rope_theta_override)) {
+        throw std::runtime_error(checkpoint.string() + ": rope_theta override must be positive and finite");
+      }
+      cfg.rope_theta = opts.rope_theta_override;
+    }
     saliency_layers = resolve_saliency_layers(cfg.layers, opts.saliency_layers);
     if (!opts.plato_key.empty()) {
       plato_key = PlatoKey::load(opts.plato_key, cfg.hidden, opts.target_hidden);
@@ -325,24 +331,47 @@ void embed_vision_patches(nn::Ctx& c, const Config& cfg, const Vision& v, nn::Te
   }
 }
 
+// MOSS d256 attention path. flash::attend dispatches only head_dim in {64,72,128}, so
+// full-attn layers on a moss_hybrid config (head_dim 256) cannot route through it at all: their
+// fused prepare work — zero-centered qk-norm + partial rotary over the first 2*pairs dims with
+// pairing (j, j+pairs) — runs as moss_ops::prep_qkv_d256 (kernels/ops.cu), and the attention core
+// itself is a direct causal-softmax transcription below (moss_ops::attn_d256_causal). Legacy
+// configs never enter this branch; they keep the proven packed_qkv -> flash pipeline byte-for-byte.
+void attend_moss_d256(nn::Ctx& c, const Config& cfg, const Rows& r, nn::Tensor<__nv_bfloat16> qkv,
+                      nn::Tensor<__nv_bfloat16> attn, const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm) {
+  const int pairs = cfg.rope_pair_count();
+  moss_ops::prep_qkv_d256(qkv.data, cfg.has_qk_norm ? q_norm : nullptr, cfg.has_qk_norm ? k_norm : nullptr,
+                          cfg.rms_eps, r.rope, pairs, r.rows, cfg.q_dim(), cfg.kv_dim(), cfg.head_dim, c.stream);
+  moss_ops::attn_d256_causal(qkv.data, attn.data, cfg.q_heads, cfg.kv_heads, cfg.head_dim, r.rows, c.stream);
+}
+
 void attend_lm(nn::Ctx& c, int kv_slot_index, int real_index, const Config& cfg, const __nv_bfloat16* q_norm,
                const __nv_bfloat16* k_norm, const Rows& r, nn::Tensor<__nv_bfloat16> qkv,
                nn::Tensor<__nv_bfloat16> attn, __nv_bfloat16* prefix_kv, const AttnCapture* capture) {
+  // MOSS d256 divergent path (see attend_moss_d256 above for why flash cannot serve it).
+  // Measurement passes exist since S3 (arena sizing walks both MOSS surfaces through
+  // forward_lm_layer_bf16): kernel launches stay off while measuring, only the surrounding
+  // allocations record the transient footprint.
+  if (cfg.moss_hybrid && cfg.head_dim > k_head_dim) {
+    if (!c.is_measuring()) attend_moss_d256(c, cfg, r, qkv, attn, q_norm, k_norm);
+    return;
+  }
   const std::size_t kv_layer = std::size_t(2) * cfg.kv_heads * r.cached_rows * cfg.head_dim;
   __nv_bfloat16* cache = prefix_kv ? (prefix_kv + std::size_t(kv_slot_index) * kv_layer) : nullptr;
   if (r.prefix_rows > 0) {
     auto args = nn::packed_qkv(qkv.slice(0, r.prefix_rows), attn.slice(0, r.prefix_rows), cfg.q_heads, cfg.kv_heads,
-                               cfg.head_dim, r.rope, cfg.head_dim / 2)
+                               cfg.head_dim, r.rope, cfg.rope_pair_count())
                     .causal()
                     .write_kv(cache);
     if (cfg.has_qk_norm) args.qk_norm(q_norm, k_norm, cfg.rms_eps);
     nn::attend(c, args);
   }
   const int clip_rows = r.rows - r.prefix_rows;
-  const float2* clip_rope = r.rope ? (r.rope + std::size_t(r.prefix_rows) * (cfg.head_dim / 2)) : nullptr;
+  const float2* clip_rope =
+      r.rope ? (r.rope + std::size_t(r.prefix_rows) * std::size_t(cfg.rope_pair_count())) : nullptr;
   {
     auto args = nn::packed_qkv(qkv.slice(r.prefix_rows, clip_rows), attn.slice(r.prefix_rows, clip_rows), cfg.q_heads,
-                               cfg.kv_heads, cfg.head_dim, clip_rope, cfg.head_dim / 2)
+                               cfg.kv_heads, cfg.head_dim, clip_rope, cfg.rope_pair_count())
                     .causal()
                     .with_segments(r.segments, r.clips)
                     .prefix_kv(cache, r.cached_rows);
@@ -497,6 +526,188 @@ void run_lm_layer_bf16(nn::Ctx& c, int index, const Config& cfg, const LayerT& w
           add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
         }
       });
+}
+
+// MOSS full-attention layer forward. Deltas vs the legacy bf16 dense path:
+//   1. every zero-centered norm weight (ln1/ln2/q_norm/k_norm) folds (1+w) via an fp32-add
+//      scratch vector before use (moss_ops::zc_add_one; R2 forbids bf16-domain addition);
+//   2. partial rotary rides through attend_lm's rope_pair_count wiring (rope table carries only
+//      rope_pairs cos/sin pairs per row; flash leaves dims >= 2*pairs untouched);
+//   3. attn_output_gate: a second bf16 gemm on the SAME normed input emits [rows, q_dim] gate
+//      logits from the gathered attn_gate half; sigmoid(gate) multiplies the attention output
+//      in-place just before o_proj (hf-modeling :857-890).
+void forward_moss_full_layer(nn::Ctx& c, int index, const Config& cfg, const Layer& w_in, const Rows& r, float* h,
+                             __nv_bfloat16* prefix_kv, const AttnCapture* capture, int attn_chunk, int mlp_chunk_rows,
+                             bool is_single_kv_slot) {
+  if (r.rows <= 0) return;
+  auto sc = c.scope();
+  const int a_step = std::max(attn_chunk, 1), m_step = std::max(mlp_chunk_rows, 1);
+  // (1) zero-centered norm fold into scope-owned scratch weights.
+  Layer w = w_in;
+  auto zc = [&](const __nv_bfloat16* src, int n) -> const __nv_bfloat16* {
+    if (src == nullptr || c.is_measuring()) return src;
+    auto buf = c.alloc<__nv_bfloat16>(1, n);
+    moss_ops::zc_add_one(src, buf.data, std::size_t(n), c.stream);
+    return buf.data;
+  };
+  w.ln1 = zc(w.ln1, cfg.hidden);
+  w.ln2 = zc(w.ln2, cfg.hidden);
+  if (w.q_norm != nullptr) w.q_norm = zc(w.q_norm, cfg.head_dim);
+  if (w.k_norm != nullptr) w.k_norm = zc(w.k_norm, cfg.head_dim);
+
+  // Normed hidden state ONCE: consumed by both the fused [q|k|v] gemm and the gate gemm.
+  auto normed = c.alloc<__nv_bfloat16>(r.rows, cfg.hidden);
+  if (!c.is_measuring())
+    rms_norm_f32_to_bf16(h, w.ln1, r.rows, cfg.hidden, cfg.rms_eps, normed.data, c.stream);
+
+  // (2) fused [q|k|v] projection chunked like the dense path, then shared attention machinery.
+  auto qkv = c.alloc<__nv_bfloat16>(r.rows, cfg.qkv_rows());
+  auto attn = c.alloc<__nv_bfloat16>(r.rows, cfg.q_dim());
+  for (int begin = 0; begin < r.rows; begin += a_step) {
+    auto step = c.scope();
+    const int n = std::min(a_step, r.rows - begin);
+    if (!c.is_measuring())
+      linear::bf16::multiply({normed.data + std::size_t(begin) * cfg.hidden, nullptr, n, cfg.hidden}, w.qkv,
+                             qkv.slice(begin, n).data, c.stream);
+  }
+  attend_lm(c, is_single_kv_slot ? 0 : index, index, cfg, w.q_norm, w.k_norm, r, qkv, attn, prefix_kv, capture);
+
+  // (3) gate logits gemm + sigmoid-gate onto the attention output before o_proj.
+  if (!c.is_measuring() && w.attn_gate.codes != nullptr) {
+    auto gate_logits = c.alloc<__nv_bfloat16>(r.rows, cfg.q_dim());
+    for (int begin = 0; begin < r.rows; begin += a_step) {
+      auto step = c.scope();
+      const int n = std::min(a_step, r.rows - begin);
+      linear::bf16::multiply({normed.data + std::size_t(begin) * cfg.hidden, nullptr, n, cfg.hidden}, w.attn_gate,
+                             gate_logits.slice(begin, n).data, c.stream);
+      moss_ops::sigmoid_gate_mul(attn.data + std::size_t(begin) * cfg.q_dim(),
+                                 gate_logits.data + std::size_t(begin) * cfg.q_dim(),
+                                 std::size_t(n) * cfg.q_dim(), c.stream);
+    }
+  }
+
+  // o-proj + residual (chunked, mirrors the dense proj_add lambda).
+  for (int begin = 0; begin < r.rows; begin += a_step) {
+    auto step = c.scope();
+    const int n = std::min(a_step, r.rows - begin);
+    auto delta = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+    if (!c.is_measuring()) {
+      linear::bf16::multiply({attn.data + std::size_t(begin) * cfg.q_dim(), nullptr, n, cfg.q_dim()}, w.o,
+                             delta.data, c.stream);
+      add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
+    }
+  }
+
+  // MLP tail: zero-centered ln2, swiglu gate_up, down + residual — mirrors run_lm_layer's chunks.
+  for (int begin = 0; begin < r.rows; begin += m_step) {
+    auto step = c.scope();
+    const int n = std::min(m_step, r.rows - begin);
+    if (c.is_measuring()) continue;
+    auto normed2 = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+    auto gate_up = c.alloc<__nv_bfloat16>(n, 2 * cfg.ffn);
+    auto act = c.alloc<__nv_bfloat16>(n, cfg.ffn);
+    rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, w.ln2, n, cfg.hidden, cfg.rms_eps, normed2.data,
+                         c.stream);
+    linear::bf16::multiply({normed2.data, nullptr, n, cfg.hidden}, w.gate_up, gate_up.data, c.stream);
+    linear::bf16::quantize(linear::Input::swiglu, gate_up.data, n, cfg.ffn, act.data, c.stream);
+    auto delta = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+    linear::bf16::multiply({act.data, nullptr, n, cfg.ffn}, w.down, delta.data, c.stream);
+    add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
+  }
+}
+
+// MOSS gated-delta-net layer forward. Mirrors forward_moss_full_layer's shape and
+// fold discipline (zc-folded norms, chunked gemms, bf16 storage points at every gemm output) but
+// swaps attention for the GDN chain: fused [q|k|v]/z/a/b input projections -> depthwise causal
+// conv+SiLU -> fp32 sequential delta-rule scan -> RMSNormGated(o,w)*sigmoid(z) -> out_proj
+// residual -> SwiGLU tail. There is NO kv cache or saliency capture on this surface (single-pass
+// recurrence from zero state per forward), so prefix_kv/capture are accepted only for signature
+// parity with the dispatcher and intentionally unused. Accumulation domain: fp32 inside the
+// kernels, bf16 strictly as I/O storage (ticket dtype contract; config mamba_ssm_dtype=float32).
+void forward_moss_gdn_layer(nn::Ctx& c, int /*index*/, const Config& cfg, const Layer& w_in, const Rows& r, float* h,
+                            __nv_bfloat16* /*prefix_kv*/, const AttnCapture* /*capture*/, int attn_chunk,
+                            int mlp_chunk_rows, bool /*is_single_kv_slot*/) {
+  if (r.rows <= 0) return;
+  auto sc = c.scope();
+  const int kh = cfg.gdn_k_heads, vh = cfg.gdn_v_heads, hd = cfg.gdn_head_dim, ck = cfg.gdn_conv_k;
+  const int conv_dim = 2 * kh * hd + vh * hd, value_dim = vh * hd;
+  const int g_step = std::max(attn_chunk, 1), m_step = std::max(mlp_chunk_rows, 1);
+  // (1) zc folds (R2: fp32 add then bf16 store; bf16-domain addition forbidden). GDN's norm_w is
+  // deliberately NOT folded here -- RMSNormGated consumes a BARE weight (hf :194-210).
+  Layer w = w_in;
+  auto zc = [&](const __nv_bfloat16* src, int n) -> const __nv_bfloat16* {
+    if (src == nullptr || c.is_measuring()) return src;
+    auto buf = c.alloc<__nv_bfloat16>(1, n);
+    moss_ops::zc_add_one(src, buf.data, std::size_t(n), c.stream);
+    return buf.data;
+  };
+  w.ln1 = zc(w.ln1, cfg.hidden);
+  w.ln2 = zc(w.ln2, cfg.hidden);
+
+  // One normed buffer feeds all four input projections, chunked like the dense path. in_a/in_b are
+  // raw checkpoint rows shaped [vh, hidden]; wrap them as weights for the shared bf16 gemm.
+  auto normed = c.alloc<__nv_bfloat16>(r.rows, cfg.hidden);
+  if (!c.is_measuring())
+    rms_norm_f32_to_bf16(h, w.ln1, r.rows, cfg.hidden, cfg.rms_eps, normed.data, c.stream);
+  auto qkv = c.alloc<__nv_bfloat16>(r.rows, conv_dim);
+  auto z = c.alloc<__nv_bfloat16>(r.rows, value_dim);
+  auto a_logits = c.alloc<__nv_bfloat16>(r.rows, vh);
+  auto b_logits = c.alloc<__nv_bfloat16>(r.rows, vh);
+  linear::Weight wa{.rows = vh, .cols = cfg.hidden}, wb{.rows = vh, .cols = cfg.hidden};
+  wa.codes = const_cast<void*>(static_cast<const void*>(w.gdn.in_a));
+  wb.codes = const_cast<void*>(static_cast<const void*>(w.gdn.in_b));
+  for (int begin = 0; begin < r.rows; begin += g_step) {
+    auto step = c.scope();
+    const int n = std::min(g_step, r.rows - begin);
+    if (c.is_measuring()) continue;
+    const __nv_bfloat16* x = normed.data + std::size_t(begin) * cfg.hidden;
+    linear::bf16::multiply({x, nullptr, n, cfg.hidden}, w.gdn.in_qkv, qkv.slice(begin, n).data, c.stream);
+    linear::bf16::multiply({x, nullptr, n, cfg.hidden}, w.gdn.in_z, z.slice(begin, n).data, c.stream);
+    linear::bf16::multiply({x, nullptr, n, cfg.hidden}, wa, a_logits.slice(begin, n).data, c.stream);
+    linear::bf16::multiply({x, nullptr, n, cfg.hidden}, wb, b_logits.slice(begin, n).data, c.stream);
+  }
+
+  // (2) conv+SiLU, fp32 scan, gated norm. The whole stream rides one conved buffer -- the scan is
+  // a strict token-order recursion, so it cannot be row-chunked without carrying state segments.
+  auto conved = c.alloc<__nv_bfloat16>(r.rows, conv_dim);
+  auto o_core = c.alloc<__nv_bfloat16>(r.rows, value_dim);
+  auto gated = c.alloc<__nv_bfloat16>(r.rows, value_dim);
+  auto state = c.alloc<float>(vh, hd * hd);  // [vh,hd,hd] fp32; kernel zeroes its own region
+  if (!c.is_measuring()) {
+    moss_ops::gdn_conv_silu(qkv.data, w.gdn.conv_w, conved.data, r.rows, conv_dim, ck, c.stream);
+    moss_ops::gdn_delta_scan(conved.data, a_logits.data, b_logits.data, w.gdn.A_log, w.gdn.dt_bias, state.data,
+                             o_core.data, kh, vh, hd, r.rows, cfg.rms_eps, c.stream);
+    moss_ops::gdn_norm_gated(o_core.data, w.gdn.norm_w, z.data, gated.data, vh, hd, r.rows, cfg.rms_eps, c.stream);
+  }
+
+  // (3) out_proj + residual, chunked.
+  for (int begin = 0; begin < r.rows; begin += g_step) {
+    auto step = c.scope();
+    const int n = std::min(g_step, r.rows - begin);
+    auto delta = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+    if (!c.is_measuring()) {
+      linear::bf16::multiply({gated.data + std::size_t(begin) * value_dim, nullptr, n, value_dim}, w.gdn.out,
+                             delta.data, c.stream);
+      add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
+    }
+  }
+
+  // (4) MLP tail: identical shape to forward_moss_full_layer's (zc ln2 -> swiglu -> down -> resid).
+  for (int begin = 0; begin < r.rows; begin += m_step) {
+    auto step = c.scope();
+    const int n = std::min(m_step, r.rows - begin);
+    if (c.is_measuring()) continue;
+    auto normed2 = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+    auto gate_up = c.alloc<__nv_bfloat16>(n, 2 * cfg.ffn);
+    auto act = c.alloc<__nv_bfloat16>(n, cfg.ffn);
+    rms_norm_f32_to_bf16(h + std::size_t(begin) * cfg.hidden, w.ln2, n, cfg.hidden, cfg.rms_eps, normed2.data,
+                         c.stream);
+    linear::bf16::multiply({normed2.data, nullptr, n, cfg.hidden}, w.gate_up, gate_up.data, c.stream);
+    linear::bf16::quantize(linear::Input::swiglu, gate_up.data, n, cfg.ffn, act.data, c.stream);
+    auto delta = c.alloc<__nv_bfloat16>(n, cfg.hidden);
+    linear::bf16::multiply({act.data, nullptr, n, cfg.ffn}, w.down, delta.data, c.stream);
+    add_residual(h + std::size_t(begin) * cfg.hidden, delta.data, std::size_t(n) * cfg.hidden, c.stream);
+  }
 }
 
 linear::Weight ensure_nvfp4_scales(nn::Ctx& c, const linear::Weight& src, bool scales_packed) {
@@ -697,7 +908,7 @@ void append_token_rows(Stack& s, const Tokens& t, const Config& cfg, EmbedReader
                        std::span<const std::uint8_t> vision_keep) {
   const int base = s.rows;
   const auto table = rope(t, cfg);
-  const std::size_t pairs = std::size_t(cfg.head_dim / 2);
+  const std::size_t pairs = std::size_t(cfg.rope_pair_count());  // partial-rope aware stride
   int kept = 0;
   walk_tokens(
       t, vision_keep,
@@ -852,6 +1063,28 @@ std::size_t measure_lm_work(const Config& cfg, WeightPrecision precision, int ro
   nn::Ctx c = nn::Ctx::measure();
   const Rows r{.rows = rows};
   if (precision == WeightPrecision::bf16) {
+    if (cfg.moss_hybrid) {
+      // The executor routes EVERY MOSS layer to a dedicated surface (full-attn or GDN), so arena
+      // sizing must price both footprints and keep the max -- each pass runs under its own scope
+      // rewind, markers steer routing while null codes keep every kernel site measuring-guarded.
+      std::size_t peak = 0;
+      {
+        Layer mf = dummy_lm_layer<Layer>(cfg);
+        mf.attn_gate = {.rows = cfg.q_dim(), .cols = cfg.hidden};
+        auto sc = c.scope();
+        forward_lm_layer_bf16(c, 0, cfg, mf, r, nullptr, nullptr, nullptr, attn_chunk, mlp_chunk_rows, false);
+        peak = std::max(peak, c.total_bytes());
+      }
+      {
+        Layer mg = dummy_lm_layer<Layer>(cfg);
+        mg.gdn.in_qkv = {.rows = 2 * cfg.gdn_k_heads * cfg.gdn_head_dim + cfg.gdn_v_heads * cfg.gdn_head_dim,
+                         .cols = cfg.hidden};
+        auto sc = c.scope();
+        forward_lm_layer_bf16(c, 0, cfg, mg, r, nullptr, nullptr, nullptr, attn_chunk, mlp_chunk_rows, false);
+        peak = std::max(peak, c.total_bytes());
+      }
+      return std::max(peak, std::size_t(std::max(rows, 1)) * row_bytes_of(cfg));
+    }
     forward_lm_layer_bf16(c, 0, cfg, dummy_lm_layer<Layer>(cfg), r, nullptr, nullptr, nullptr, attn_chunk,
                           mlp_chunk_rows, false);
   } else if (is_nvfp4_precision(precision)) {
@@ -1158,6 +1391,17 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
   const auto exec_layer = [&](int layer, const std::byte* slot) {
     nn::Ctx ctx = nn::Ctx::over(lm_base, lm_bytes, stream);
     const WeightPrecision prec = e.host.precision;
+    // MOSS heterogeneous dispatch: per-layer full-attention vs gated-delta-net slot walk.
+    // One walk per surface type; forward_lm_layer_bf16 routes onward on route markers inside the
+    // Layer view (attn_gate half vs MossGdn block), so both surfaces share this entry point.
+    if (cfg.moss_hybrid && prec == WeightPrecision::bf16) {
+      const bool full = moss_layer_is_full(cfg, layer);
+      const Layer lw = layer_moss_at(slot, cfg, full);
+      forward_lm_layer_bf16(ctx, layer, cfg, lw, rows, h_ptr, kv_ptr, cap, plan.attn_chunk, plan.mlp_chunk_rows,
+                            plan.is_single_kv_slot);
+      on_layer_done(layer);
+      return;
+    }
     if (prec == WeightPrecision::bf16) {
       forward_lm_layer_bf16(ctx, layer, cfg, layer_bf16_at(slot, cfg), rows, h_ptr, kv_ptr, cap, plan.attn_chunk,
                             plan.mlp_chunk_rows, plan.is_single_kv_slot);
@@ -1555,6 +1799,23 @@ void forward_lm_layer(nn::Ctx& c, int index, const Config& cfg, const Layer& w, 
 void forward_lm_layer_bf16(nn::Ctx& c, int index, const Config& cfg, const Layer& w, const Rows& rows, float* h,
                            __nv_bfloat16* prefix_kv, const AttnCapture* capture, int attn_chunk, int mlp_chunk_rows,
                            bool is_single_kv_slot) {
+  // MOSS layers carry per-surface route markers set by the slot walkers --
+  // full-attn layers a gathered gate half (attn_gate.rows > 0), GDN layers the MossGdn block
+  // (in_qkv.rows > 0). Both route onto their dedicated surface before any legacy dense walk.
+  // Measurement shells may carry a marker with null codes: every kernel site inside those
+  // surfaces is !is_measuring-guarded, allocations alone record the footprint.
+  if (cfg.moss_hybrid) {
+    if (w.attn_gate.rows > 0) {
+      forward_moss_full_layer(c, index, cfg, w, rows, h, prefix_kv, capture, attn_chunk, mlp_chunk_rows,
+                              is_single_kv_slot);
+      return;
+    }
+    if (w.gdn.in_qkv.rows > 0) {
+      forward_moss_gdn_layer(c, index, cfg, w, rows, h, prefix_kv, capture, attn_chunk, mlp_chunk_rows,
+                             is_single_kv_slot);
+      return;
+    }
+  }
   run_lm_layer_bf16(c, index, cfg, w, rows, h, prefix_kv, capture, attn_chunk, mlp_chunk_rows, is_single_kv_slot,
                     [](const linear::Weight& lw) { return lw; });
 }

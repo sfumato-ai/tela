@@ -61,11 +61,29 @@ using detail::release_checkpoint_pages;
 std::optional<KeyPrefix> detect_key_prefix(const Safetensors& st) {
   if (st.has("model.language_model.layers.0.input_layernorm.weight")) return KeyPrefix::model_language_model;
   if (st.has("model.layers.0.input_layernorm.weight")) return KeyPrefix::model;
+  // MOSS Qwen3_5 TE uses the bare "language_model." root.
+  if (st.has("language_model.layers.0.input_layernorm.weight")) return KeyPrefix::language_model;
   return std::nullopt;
 }
 
 std::string_view lm_root_of(KeyPrefix prefix) noexcept {
-  return prefix == KeyPrefix::model_language_model ? "model.language_model." : "model.";
+  switch (prefix) {
+    case KeyPrefix::model_language_model: return "model.language_model.";
+    case KeyPrefix::language_model: return "language_model.";
+    default: return "model.";
+  }
+}
+
+// locate the probe layer / kind for hybrid checkpoints whose layer 0 may be a
+// GDN (linear_attention) layer without self_attn keys. Returns -1 when no such key exists.
+int find_self_attn_layer(const Safetensors& st, std::string_view lm, int layers) {
+  for (int i = 0; i < layers; ++i)
+    if (st.has(std::string(lm) + "layers." + std::to_string(i) + ".self_attn.q_proj.weight")) return i;
+  return -1;
+}
+
+bool has_gdn_layer_at(const Safetensors& st, std::string_view lm, int layer) {
+  return st.has(std::string(lm) + "layers." + std::to_string(layer) + ".linear_attn.in_proj_qkv.weight");
 }
 
 struct Job {
@@ -216,6 +234,28 @@ class Placer {
     return bases_[slot] ? bases_[slot] + at : nullptr;
   }
 
+  // advance the slot cursor and queue an H2D copy of an interior span [from, from+bytes)
+  // of an already-mapped source tensor (per-head [q|gate] gather on MOSS full-attention layers).
+  // Returns the destination pointer (null during sizing walks). Consecutive calls tile a region.
+  std::byte* queue_span(int slot, const std::byte* from, std::size_t bytes) {
+    const std::size_t at_off = round_up(ends_[slot], k_align);
+    ends_[slot] = at_off + bytes;
+    std::byte* to = bases_[slot] ? bases_[slot] + at_off : nullptr;
+    if (checkpoint_ && from) {
+      if (to) {
+        jobs_.push_back({to, from, bytes});
+      } else {
+        auto& list = copies_[slot];
+        if (!list.empty() && list.back().host + list.back().bytes == from &&
+            list.back().offset + list.back().bytes == at_off)
+          list.back().bytes += bytes;
+        else
+          list.push_back({from, at_off, bytes});
+      }
+    }
+    return to;
+  }
+
   const Safetensors* checkpoint() const { return checkpoint_; }
   std::size_t end(int slot) const { return ends_[slot]; }
   const std::vector<Job>& jobs() const { return jobs_; }
@@ -324,6 +364,123 @@ Layer walk_dense_layer(Placer& at, int slot, const std::string& p, const Config&
     bf16s_append(at, slot, a + "k_proj.bias", std::size_t(kv));
     bf16s_append(at, slot, a + "v_proj.bias", std::size_t(kv));
   }
+  return l;
+}
+
+// MOSS hybrid layer walker (bf16 only). `full_attn` selects between the full-attention
+// and gated-delta-net layouts; both share ln/ln2/mlp tails. Sizing, loading and view walks all go
+// through this single function so slot geometry stays in lockstep.
+inline void walk_moss_mlp(Placer& at, int slot, const std::string& m, const Config& cfg, Layer& l) {
+  const auto mat = [&](const std::string& name, int rows, int cols, bool cont) {
+    const std::size_t bytes = std::size_t(rows) * cols * sizeof(__nv_bfloat16);
+    return cont ? at.append(slot, name + ".weight", bytes, Dtype::bf16, {rows, cols})
+                : at(slot, name + ".weight", bytes, Dtype::bf16, {rows, cols});
+  };
+  // Shapes are part of the layer contract (gemms validate x.cols against them): fill rows/cols
+  // alongside the codes exactly like every dense walker does.
+  l.gate_up = {.rows = 2 * cfg.ffn, .cols = cfg.hidden};
+  l.gate_up.codes = mat(m + "gate_proj", cfg.ffn, cfg.hidden, false);
+  mat(m + "up_proj", cfg.ffn, cfg.hidden, true);
+  l.down = {.rows = cfg.hidden, .cols = cfg.ffn};
+  l.down.codes = mat(m + "down_proj", cfg.hidden, cfg.ffn, false);
+}
+
+// MOSS full-attention layer slot order (single source of truth for sizing/load/view walks):
+//   [q halves gathered per head][k][v][o][mlp.gate][mlp.up][mlp.down][ln1][ln2][q_norm][k_norm]
+//   [gate halves gathered per head]
+// The [q|k|v] prefix forms one composite weight whose gemm emits flash's packed row layout.
+inline Layer walk_moss_layer_full(Placer& at, int slot, const std::string& p, const Config& cfg) {
+  const int q = cfg.q_dim(), kv = cfg.kv_dim();
+  const std::string a = p + "self_attn.", m = p + "mlp.";
+  const std::size_t hb = std::size_t(cfg.head_dim) * cfg.hidden * sizeof(__nv_bfloat16);  // per-head block
+  Layer l;
+  l.qkv = {.rows = q + 2 * kv, .cols = cfg.hidden};
+  l.attn_gate = {.rows = q, .cols = cfg.hidden};
+  l.o = {.rows = cfg.hidden, .cols = q};
+  // Phase 1: gather the q half of the interleaved q_proj per head into the fused prefix base.
+  {
+    const std::byte* srow = nullptr;
+    if (at.checkpoint()) {
+      const TensorView& src = expect_tensor(*at.checkpoint(), a + "q_proj.weight", Dtype::bf16,
+                                            {static_cast<std::int64_t>(2 * q), cfg.hidden});
+      srow = static_cast<const std::byte*>(src.data);
+    }
+    std::byte* q_base = nullptr;
+    for (int h = 0; h < cfg.q_heads; ++h) {
+      std::byte* dst = at.queue_span(slot, srow ? srow + std::size_t(2 * h) * hb : nullptr, hb);
+      if (h == 0) q_base = dst;
+    }
+    l.qkv.codes = reinterpret_cast<__nv_bfloat16*>(q_base);
+  }
+  // Phase 2: k/v follow immediately so [q|k|v] stays contiguous for the packed-row gemm.
+  const auto mat = [&](const std::string& name, int rows, int cols, bool cont) {
+    const std::size_t bytes = std::size_t(rows) * cols * sizeof(__nv_bfloat16);
+    return cont ? at.append(slot, name + ".weight", bytes, Dtype::bf16, {rows, cols})
+                : at(slot, name + ".weight", bytes, Dtype::bf16, {rows, cols});
+  };
+  mat(a + "k_proj", kv, cfg.hidden, true);
+  mat(a + "v_proj", kv, cfg.hidden, true);
+  l.o.codes = mat(a + "o_proj", cfg.hidden, q, false);
+  walk_moss_mlp(at, slot, m, cfg, l);
+  l.ln1 = bf16s(at, slot, p + "input_layernorm.weight", std::size_t(cfg.hidden));
+  l.ln2 = bf16s(at, slot, p + "post_attention_layernorm.weight", std::size_t(cfg.hidden));
+  if (cfg.has_qk_norm) {
+    l.q_norm = bf16s(at, slot, a + "q_norm.weight", std::size_t(cfg.head_dim));
+    l.k_norm = bf16s(at, slot, a + "k_norm.weight", std::size_t(cfg.head_dim));
+  }
+  // Phase 3 (tail): gate half gathered into its own trailing region.
+  {
+    const std::byte* srow = nullptr;
+    if (at.checkpoint()) {
+      const TensorView& src = expect_tensor(*at.checkpoint(), a + "q_proj.weight", Dtype::bf16,
+                                            {static_cast<std::int64_t>(2 * q), cfg.hidden});
+      srow = static_cast<const std::byte*>(src.data);
+    }
+    std::byte* g_base = nullptr;
+    for (int h = 0; h < cfg.q_heads; ++h) {
+      std::byte* dst = at.queue_span(slot, srow ? srow + std::size_t(2 * h + 1) * hb : nullptr, hb);
+      if (h == 0) g_base = dst;
+    }
+    l.attn_gate.codes = reinterpret_cast<__nv_bfloat16*>(g_base);
+  }
+  return l;
+}
+
+// MOSS gated-delta-net layer slot order:
+//   [in_proj_qkv][in_proj_z][out][in_a][in_b][conv1d][A_log][dt_bias][norm][ln1][ln2][mlp.*]
+inline Layer walk_moss_layer_gdn(Placer& at, int slot, const std::string& p, const Config& cfg) {
+  const std::string g = p + "linear_attn.", m = p + "mlp.";
+  const int conv_dim = 2 * cfg.gdn_k_heads * cfg.gdn_head_dim + cfg.gdn_v_heads * cfg.gdn_head_dim;
+  const int value_dim = cfg.gdn_v_heads * cfg.gdn_head_dim;
+  Layer l;
+  l.gdn.in_qkv = {.rows = conv_dim, .cols = cfg.hidden};
+  l.gdn.in_z = {.rows = value_dim, .cols = cfg.hidden};
+  l.gdn.out = {.rows = cfg.hidden, .cols = value_dim};
+  const auto mat = [&](const std::string& name, int rows, int cols, bool cont) {
+    const std::size_t bytes = std::size_t(rows) * cols * sizeof(__nv_bfloat16);
+    return cont ? at.append(slot, name + ".weight", bytes, Dtype::bf16, {rows, cols})
+                : at(slot, name + ".weight", bytes, Dtype::bf16, {rows, cols});
+  };
+  const auto vec = [&](const std::string& name, std::initializer_list<std::int64_t> shape,
+                       std::size_t count) -> const __nv_bfloat16* {
+    return reinterpret_cast<const __nv_bfloat16*>(
+        at.append(slot, name, count * sizeof(__nv_bfloat16), Dtype::bf16, shape));
+  };
+  l.gdn.in_qkv.codes = mat(g + "in_proj_qkv", conv_dim, cfg.hidden, false);
+  l.gdn.in_z.codes = mat(g + "in_proj_z", value_dim, cfg.hidden, false);
+  l.gdn.out.codes = mat(g + "out_proj", cfg.hidden, value_dim, false);
+  l.gdn.in_a = vec(g + "in_proj_a.weight", {cfg.gdn_v_heads, cfg.hidden},
+                   std::size_t(cfg.gdn_v_heads) * cfg.hidden);
+  l.gdn.in_b = vec(g + "in_proj_b.weight", {cfg.gdn_v_heads, cfg.hidden},
+                   std::size_t(cfg.gdn_v_heads) * cfg.hidden);
+  l.gdn.conv_w = vec(g + "conv1d.weight", {conv_dim, 1, cfg.gdn_conv_k},
+                     std::size_t(conv_dim) * std::size_t(cfg.gdn_conv_k));
+  l.gdn.A_log = vec(g + "A_log", {cfg.gdn_v_heads}, std::size_t(cfg.gdn_v_heads));
+  l.gdn.dt_bias = vec(g + "dt_bias", {cfg.gdn_v_heads}, std::size_t(cfg.gdn_v_heads));
+  l.gdn.norm_w = vec(g + "norm.weight", {cfg.gdn_head_dim}, std::size_t(cfg.gdn_head_dim));
+  l.ln1 = bf16s(at, slot, p + "input_layernorm.weight", std::size_t(cfg.hidden));
+  l.ln2 = bf16s(at, slot, p + "post_attention_layernorm.weight", std::size_t(cfg.hidden));
+  walk_moss_mlp(at, slot, m, cfg, l);
   return l;
 }
 
@@ -856,6 +1013,18 @@ void load_final_norm(const Safetensors& ckpt, const Config& cfg, Host& host) {
   if (!ckpt.has(key)) return;
   host.final_norm.resize(std::size_t(cfg.hidden));
   read_into(ckpt, key, host.final_norm.data(), std::size_t(cfg.hidden));
+  // hf Qwen3_5RMSNorm.forward (:926-931) applies output * (1.0 + weight); layer
+  // norms get the zc fold per-forward via moss_ops::zc_add_one, but the final norm was loaded bare,
+  // desynchronizing the TE feed from the HF reference (feed-side rowcos 0.973 / rel_l2 4.95e-1 ->
+  // 0.9997 / 2.3e-2 after fold). Fold HERE at load time, gated on norms_zero_centered so legacy
+  // dense configs (bare-w semantics) are untouched byte-for-byte. fp32 add before bf16 store (R2),
+  // matching the layer-norm fold discipline.
+  if (cfg.norms_zero_centered) {
+    for (std::size_t i = 0; i < host.final_norm.size(); ++i) {
+      const __nv_bfloat16 v = host.final_norm[i];
+      host.final_norm[i] = static_cast<__nv_bfloat16>(__bfloat162float(v) + 1.0f);
+    }
+  }
 }
 
 bool is_32b_vision_layout(const Config& cfg) noexcept {
@@ -1461,6 +1630,18 @@ void apply_metadata_overrides(const Safetensors& st, Config& cfg) {
 
 }
 
+// read text_config object from sibling config.json (empty object when absent).
+static nlohmann::json read_text_config_json(const Safetensors& st) {
+  std::error_code ec;
+  const fs::path base_dir = fs::is_directory(st.path(), ec) ? st.path() : st.path().parent_path();
+  std::ifstream in(base_dir / "config.json", std::ios::binary);
+  if (!in) return {};
+  const nlohmann::json j = nlohmann::json::parse(in, nullptr, false, false);
+  if (j.is_discarded() || !j.is_object()) return {};
+  if (j.contains("text_config") && j["text_config"].is_object()) return j["text_config"];
+  return j;
+}
+
 Config Config::load(const Safetensors& st) {
   const auto prefix = detect_key_prefix(st);
   if (!prefix) {
@@ -1471,10 +1652,28 @@ Config Config::load(const Safetensors& st) {
   Config cfg{};
   cfg.key_prefix = *prefix;
   const std::string lm(cfg.lm_root());
-  const std::string p0 = lm + "layers.0.";
 
   while (st.has(lm + "layers." + std::to_string(cfg.layers) + ".input_layernorm.weight")) ++cfg.layers;
   if (cfg.layers <= 0) throw std::runtime_error(st.path().string() + ": no LM layers found");
+
+  // hybrid census — classify each layer by tensor presence (GDN vs full attention).
+  // full_attn_mask marks the full-attention half of the mix.
+  int gdn_count = 0;
+  for (int i = 0; i < cfg.layers; ++i) {
+    const std::string p = lm + "layers." + std::to_string(i) + ".";
+    if (has_gdn_layer_at(st, lm, i)) {
+      if (st.has(p + "self_attn.q_proj.weight"))
+        throw std::runtime_error(st.path().string() + ": layer " + std::to_string(i) +
+                                 " carries both linear_attn and self_attn keys");
+      ++gdn_count;
+    } else if (i < 256) {
+      cfg.full_attn_mask[i / 64] |= (std::uint64_t(1) << (i % 64));
+    }
+  }
+  cfg.moss_hybrid = gdn_count > 0;
+  const std::string p0 =
+      cfg.moss_hybrid ? lm + "layers." + std::to_string(find_self_attn_layer(st, lm, cfg.layers)) + "."
+                      : lm + "layers.0.";
 
   const TensorView& emb = st.at(lm + "embed_tokens.weight");
   if (emb.shape.size() != 2) throw std::runtime_error(st.path().string() + ": embed_tokens.weight must be rank 2");
@@ -1503,11 +1702,65 @@ Config Config::load(const Safetensors& st) {
     q_rows = int(o.shape[1]) * (o.dtype == Dtype::u8 ? 2 : 1);
     kv_rows = (int(qkv.shape[0]) - q_rows) / 2;
   } else {
-    throw std::runtime_error(st.path().string() + ": missing layer 0 self_attn q_proj/qkv_proj");
+    throw std::runtime_error(st.path().string() + ": missing probe-layer self_attn q_proj/qkv_proj");
+  }
+
+  // attn_output_gate — q_proj rows are per-head [q | gate] interleaved, so the true head
+  // count is half of the naive q_rows/head_dim inference (MOSS: 8192/256 would read as 32 heads).
+  const nlohmann::json tc_json = read_text_config_json(st);
+  const bool wants_gate = tc_json.is_object() && tc_json.contains("attn_output_gate") &&
+                          tc_json["attn_output_gate"].is_boolean() && tc_json["attn_output_gate"].get<bool>();
+  if (wants_gate) {
+    if ((q_rows % (2 * cfg.head_dim)) != 0)
+      throw std::runtime_error(st.path().string() +
+                               ": attn_output_gate requires q_proj rows divisible by 2*head_dim, got " +
+                               std::to_string(q_rows));
+    cfg.attn_output_gate = true;
   }
   if (cfg.head_dim > 0) {
-    cfg.q_heads = q_rows / cfg.head_dim;
+    cfg.q_heads = cfg.attn_output_gate ? q_rows / (2 * cfg.head_dim) : q_rows / cfg.head_dim;
     cfg.kv_heads = kv_rows / cfg.head_dim;
+  }
+
+  // partial rotary factor -> rope pair count (MOSS: 0.25 * 256 / 2 = 32 pairs).
+  if (tc_json.is_object()) {
+    double factor = 1.0;
+    if (tc_json.contains("rope_parameters") && tc_json["rope_parameters"].is_object() &&
+        tc_json["rope_parameters"].contains("partial_rotary_factor") &&
+        tc_json["rope_parameters"]["partial_rotary_factor"].is_number())
+      factor = tc_json["rope_parameters"]["partial_rotary_factor"].get<double>();
+    else if (tc_json.contains("partial_rotary_factor") && tc_json["partial_rotary_factor"].is_number())
+      factor = tc_json["partial_rotary_factor"].get<double>();
+    if (factor < 1.0) {
+      const int rot = static_cast<int>(double(cfg.head_dim) * factor);
+      if (rot <= 0 || (rot % 2) != 0)
+        throw std::runtime_error(st.path().string() + ": partial_rotary_factor yields invalid rotary dim " +
+                                 std::to_string(rot));
+      cfg.rope_pairs = rot / 2;
+    }
+  }
+
+  // GDN dimension derivation from the first linear_attention layer's tensors.
+  if (cfg.moss_hybrid) {
+    int g = -1;
+    for (int i = 0; i < cfg.layers; ++i)
+      if (has_gdn_layer_at(st, lm, i)) { g = i; break; }
+    const std::string gp = lm + "layers." + std::to_string(g) + ".linear_attn.";
+    const TensorView& conv = st.at(gp + "conv1d.weight");       // [conv_dim, 1, k]
+    const TensorView& in_qkv = st.at(gp + "in_proj_qkv.weight"); // [conv_dim, hidden]
+    const TensorView& in_z = st.at(gp + "in_proj_z.weight");     // [value_dim, hidden]
+    const TensorView& norm_w = st.at(gp + "norm.weight");        // [gdn_head_dim]
+    if (conv.shape.size() != 3 || conv.shape[0] != in_qkv.shape[0] || conv.shape[1] != 1)
+      throw std::runtime_error(st.path().string() + ": MOSS conv1d/in_proj_qkv shape mismatch");
+    if (norm_w.shape.size() != 1)
+      throw std::runtime_error(st.path().string() + ": MOSS linear_attn.norm.weight must be rank 1");
+    if ((in_z.shape[0] % int(norm_w.shape[0])) != 0 || ((int(conv.shape[0]) - int(in_z.shape[0])) % 2) != 0)
+      throw std::runtime_error(st.path().string() + ": MOSS GDN dims not derivable");
+    cfg.gdn_head_dim = int(norm_w.shape[0]);
+    cfg.gdn_v_heads = int(in_z.shape[0]) / cfg.gdn_head_dim;
+    cfg.gdn_k_heads = ((int(conv.shape[0]) - int(in_z.shape[0])) / 2) / cfg.gdn_head_dim;
+    cfg.gdn_conv_k = int(conv.shape[2]);
+    cfg.norms_zero_centered = true;
   }
 
   if (st.has(p0 + "mlp.gate_proj.weight")) {
@@ -1570,18 +1823,22 @@ Config Config::load(const Safetensors& st) {
   if (cfg.hidden <= 0 || (cfg.hidden % 256) != 0)
     throw std::runtime_error("text_encoder: hidden must be a positive multiple of 256, got " +
                              std::to_string(cfg.hidden));
-  if (cfg.head_dim != k_head_dim)
+  // MOSS hybrid checkpoints carry head_dim 256 on their full-attention layers.
+  const bool head_dim_ok = (cfg.head_dim == k_head_dim) || (cfg.moss_hybrid && cfg.head_dim == 2 * k_head_dim);
+  if (!head_dim_ok)
     throw std::runtime_error("text_encoder: unsupported head_dim " + std::to_string(cfg.head_dim) +
-                             " (expected 128)");
+                             " (expected 128" + (cfg.moss_hybrid ? ", or 256 for MOSS hybrid" : "") + ")");
+  const int expected_q_rows = cfg.attn_output_gate ? 2 * cfg.q_dim() : cfg.q_dim();
   if (cfg.q_heads <= 0 || cfg.kv_heads <= 0 || (cfg.q_heads % cfg.kv_heads) != 0 ||
-      q_rows != cfg.q_dim() || kv_rows != cfg.kv_dim()) {
+      q_rows != expected_q_rows || kv_rows != cfg.kv_dim()) {
     throw std::runtime_error("text_encoder: invalid GQA heads " + std::to_string(cfg.q_heads) + "/" +
                              std::to_string(cfg.kv_heads));
   }
   if (cfg.ffn <= 0 || (cfg.ffn % 8) != 0)
     throw std::runtime_error("text_encoder: ffn must be a positive multiple of 8, got " + std::to_string(cfg.ffn));
-  if (cfg.mrope_section[0] + cfg.mrope_section[1] + cfg.mrope_section[2] != cfg.head_dim / 2)
-    throw std::runtime_error("text_encoder: mrope_section sum must equal head_dim/2 (64)");
+  if (cfg.mrope_section[0] + cfg.mrope_section[1] + cfg.mrope_section[2] != cfg.rope_pair_count())
+    throw std::runtime_error("text_encoder: mrope_section sum must equal rope pair count (" +
+                             std::to_string(cfg.rope_pair_count()) + ")");
   if (cfg.has_vision()) {
     if (cfg.vision_hidden <= 0 || (cfg.vision_hidden % 2) != 0 || cfg.vision_heads <= 0 ||
         (cfg.vision_hidden % cfg.vision_heads) != 0 || cfg.vision_head_dim != cfg.vision_hidden / cfg.vision_heads ||
@@ -1627,8 +1884,12 @@ std::vector<VisionStage> vision_schedule(const Config& cfg, int v_pieces) {
 namespace detail {
 
 EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
-  const std::string base = checkpoint.has("model.language_model.embed_tokens.weight") ? "model.language_model.embed_tokens"
-                                                                                      : "model.embed_tokens";
+  std::string base;
+  for (std::string_view cand : {"model.language_model.embed_tokens", "model.embed_tokens",
+                                "language_model.embed_tokens"}) {
+    if (checkpoint.has(std::string(cand) + ".weight")) { base = std::string(cand); break; }
+  }
+  if (base.empty()) base = "model.embed_tokens";
   const TensorView& tv = checkpoint.at(base + ".weight");
   if ((tv.dtype != Dtype::bf16 && tv.dtype != Dtype::i8) || tv.shape.size() != 2 || tv.shape[1] <= 0 ||
       (tv.shape[1] % 256) != 0) {
@@ -1770,11 +2031,13 @@ bool is_qwen3vl_checkpoint(const Safetensors& checkpoint) {
   if (!prefix) return false;
   const std::string lm(lm_root_of(*prefix));
   if (!checkpoint.has(lm + "embed_tokens.weight")) return false;
-  return checkpoint.has("visual.patch_embed.proj.weight") ||
-         checkpoint.has("model.visual.patch_embed.proj.weight") ||
-         checkpoint.has(lm + "layers.0.self_attn.q_proj.weight") ||
-         checkpoint.has(lm + "layers.0.self_attn.qkv_proj.q_weight") ||
-         checkpoint.has(lm + "layers.0.self_attn.qkv_proj.weight");
+  // hybrid MOSS checkpoints may have a GDN layer 0 without any self_attn key.
+  int layers = 0;
+  while (checkpoint.has(lm + "layers." + std::to_string(layers) + ".input_layernorm.weight")) ++layers;
+  const bool gdn_probe = find_self_attn_layer(checkpoint, lm, layers) >= 0 ||
+                         (layers > 0 && has_gdn_layer_at(checkpoint, lm, 0));
+  return gdn_probe || checkpoint.has("visual.patch_embed.proj.weight") ||
+         checkpoint.has("model.visual.patch_embed.proj.weight");
 }
 
 bool is_w4a8_checkpoint(const Safetensors& checkpoint) {
@@ -1792,8 +2055,16 @@ bool is_nvfp4_checkpoint(const Safetensors& checkpoint) {
 bool is_bf16_checkpoint(const Safetensors& checkpoint) {
   const auto prefix = detect_key_prefix(checkpoint);
   if (!prefix) return false;
-  const std::string q_key = std::string(lm_root_of(*prefix)) + "layers.0.self_attn.q_proj.weight";
-  return checkpoint.has(q_key) && checkpoint.at(q_key).dtype == Dtype::bf16;
+  const std::string lm(lm_root_of(*prefix));
+  // probe the first full-attention layer (hybrid MOSS layer 0 may be GDN).
+  int layers = 0;
+  while (checkpoint.has(lm + "layers." + std::to_string(layers) + ".input_layernorm.weight")) ++layers;
+  const int attn = find_self_attn_layer(checkpoint, lm, layers);
+  const std::string probe =
+      attn >= 0 ? lm + "layers." + std::to_string(attn) + ".self_attn.q_proj.weight"
+                : (layers > 0 ? lm + "layers.0.linear_attn.in_proj_qkv.weight" : std::string());
+  if (probe.empty() || !checkpoint.has(probe)) return false;
+  return checkpoint.at(probe).dtype == Dtype::bf16;
 }
 
 std::size_t layer_slot_bytes(WeightPrecision precision, const Config& cfg, int w4a8_group_size, int w4a8_rank,
@@ -1816,6 +2087,12 @@ Layer layer_at(const std::byte* slot, const Config& cfg) {
 Layer layer_bf16_at(const std::byte* slot, const Config& cfg) {
   Placer view({const_cast<std::byte*>(slot)});
   return walk_dense_layer<Dtype::bf16>(view, 0, "", cfg);
+}
+
+// view accessor for MOSS hybrid layers (mirrors the loading walk exactly).
+Layer layer_moss_at(const std::byte* slot, const Config& cfg, bool full_attn) {
+  Placer view({const_cast<std::byte*>(slot)});
+  return full_attn ? walk_moss_layer_full(view, 0, "", cfg) : walk_moss_layer_gdn(view, 0, "", cfg);
 }
 
 LayerW4 layer_w4_at(const std::byte* slot, const Config& cfg) {
@@ -1866,6 +2143,32 @@ Host load(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bo
 Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_vision, bool allow_pin,
                std::size_t peer_host_need_bytes) {
   const auto t0 = std::chrono::steady_clock::now();
+  // MOSS hybrid checkpoints take the dedicated heterogeneous walker (text tower only;
+  // the visual tower axis-rope mismatch R4 defers vision support out of this ticket's scope).
+  if (cfg.moss_hybrid) {
+    if (load_vision && cfg.has_vision())
+      throw std::runtime_error(checkpoint.path().string() +
+                               ": MOSS TE supports the text tower only in this build (pass load_vision=false)");
+    std::vector<char> is_full(cfg.layers, 0);
+    const std::string lm(cfg.lm_root());
+    for (int i = 0; i < cfg.layers; ++i)
+      is_full[i] = checkpoint.has(lm + "layers." + std::to_string(i) + ".self_attn.q_proj.weight") ? 1 : 0;
+    const auto walk = [&](Placer& p, int slot, const std::string& pref) {
+      return is_full[std::size_t(slot)] ? walk_moss_layer_full(p, slot, pref, cfg)
+                                        : walk_moss_layer_gdn(p, slot, pref, cfg);
+    };
+    AllocatedHost alloc = load_host_layers(
+        checkpoint, cfg, WeightPrecision::bf16, 0, "text_moss_bf16_load", allow_pin,
+        [&](Placer& p, int slot) { walk(p, slot, ""); },
+        [&](Placer& p, int slot, const std::string& pref, bool) { walk(p, slot, pref); },
+        [] {}, false, peer_host_need_bytes);
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    log("text_moss", std::format("host={} gib={:.2f} slot_mb={:.1f} pieces={} load_s={:.2f}",
+                                 alloc.host.is_pinned() ? "pinned" : "mmap",
+                                 double(alloc.total) / double(std::size_t(1) << 30),
+                                 alloc.host.pieces.slot_bytes / 1048576.0, alloc.host.pieces.copies.size(), sec));
+    return std::move(alloc.host);
+  }
   AllocatedHost alloc = load_host_layers(
       checkpoint, cfg, WeightPrecision::bf16, pick_vision_pieces(cfg, load_vision, false), "text_bf16_load", allow_pin,
       [&](Placer& p, int slot) { walk_dense_layer<Dtype::bf16>(p, slot, "", cfg); },
