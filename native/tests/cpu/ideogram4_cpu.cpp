@@ -571,6 +571,16 @@ void test_inpaint_options_and_patchify() {
     }
   }
 
+  std::vector<float> velocity(z_tok.size()), z_part(z_tok.size()), latent;
+  for (std::size_t i = 0; i < z_tok.size(); ++i) {
+    velocity[i] = std::sin(float(i)) * 0.5f;
+    z_part[i] = z_tok[i] - 0.25f * velocity[i];
+  }
+  denoised_latent_2x2(z_part, velocity, 0.25f, grid_h, grid_w, ae_ch, latent);
+  require(latent.size() == z_chw.size(), "denoised_latent_2x2 output size");
+  for (std::size_t i = 0; i < latent.size(); ++i)
+    require(std::abs(latent[i] - z_chw[i]) < 1e-4f, "denoised_latent_2x2 steps to t=1 and undoes norm_patchify_2x2");
+
   std::vector<float> mask_ae(static_cast<std::size_t>(lh) * lw);
   for (int y = 0; y < lh; ++y)
     for (int x = 0; x < lw; ++x) mask_ae[static_cast<std::size_t>(y) * lw + x] = float(y * lw + x) / float(lh * lw);

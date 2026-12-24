@@ -527,9 +527,9 @@ tela render \
 | `GET /v1/models` | sync | List probed checkpoints across all active model roots (`diffusion_models/` and `upscale_models/`) for all families with `capabilities` and `upscaler` flags |
 | `GET /v1/models/{id}` | sync | Inspect a single installed checkpoint card |
 | `GET /v1/refmods` | sync | List available `refmods/*.safetensors` bundles (`object: "list"`, `data[].id`) |
-| `POST /v1/images/generations` | sync | Image generation (`prompt`, `size`, `model`, `n` `1..10`, `response_format` `b64_json`/`url`, `output_format` `png`/`jpeg`/`webp`, `output_compression` `0..100`, `seed`, `steps`, `cfg`, `options`; `quant` is denied over HTTP) |
+| `POST /v1/images/generations` | sync | Image generation (`prompt`, `size`, `model`, `n` `1..10`, `response_format` `b64_json`/`url`, `output_format` `png`/`jpeg`/`webp`, `output_compression` `0..100`, `seed`, `steps`, `cfg`, `options`, `stream` with `partial_images` `0..64`; `quant` is denied over HTTP) |
 | `GET /v1/images/{id}/content` | sync | Stream a `response_format: "url"` image artifact (`image/png`, `image/jpeg`, or `image/webp`) |
-| `POST /v1/images/edits` | sync | Multipart or JSON (`image`/`ref` upload or data URI) reference-conditioned edit or masked inpaint (`n` `1..10`, `output_compression` `0..100`, structured refs, `mask`/`inpaint_mask` + `mask_invert`/`mask_grow`/`mask_feather` `0..256`) |
+| `POST /v1/images/edits` | sync | Multipart or JSON (`image`/`ref` upload or data URI) reference-conditioned edit or masked inpaint (`n` `1..10`, `output_compression` `0..100`, structured refs, `stream` with `partial_images` `0..64`, `mask`/`inpaint_mask` + `mask_invert`/`mask_grow`/`mask_feather` `0..256`) |
 | `GET /v1/videos` | sync | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
 | `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); accepts `input_reference`, structured `refs[]`, multi-shot `"shots": [...]`, `"preview": true\|false\|"auto"\|"on"\|"off"\|"linear"\|"vae"` (with optional `:fps=<N>`), and `mask`/`inpaint_mask` + modifiers |
 | `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional overrides); attaches source MP4 and sets `remixed_from_video_id` |

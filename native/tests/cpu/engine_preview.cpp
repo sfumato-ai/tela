@@ -94,6 +94,29 @@ void test_preview_option_and_tty() {
 #endif
 }
 
+void test_flux2_latent_to_rgb_matrix() {
+  constexpr int H = 3, W = 4, HW = H * W, C = cli::k_flux2_latent_rgb_channels;
+  std::vector<float> z0(std::size_t(C) * HW);
+  for (std::size_t i = 0; i < z0.size(); ++i) z0[i] = std::sin(float(i) * 0.7f) * 1.5f;
+  std::vector<std::uint8_t> rgb(std::size_t(HW) * 3, 0);
+  require(cli::project_latent_rgb(z0.data(), C, H, W, rgb.data()), "32-channel latents project");
+  require(!cli::project_latent_rgb(z0.data(), 16, H, W, rgb.data()), "unknown channel counts are refused");
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      for (int ch = 0; ch < 3; ++ch) {
+        double acc = double(cli::k_flux2_latent_to_rgb_bias[ch]);
+        for (int c = 0; c < C; ++c)
+          for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx)
+              acc += double(cli::k_flux2_latent_to_rgb[ch][c * 9 + (dy + 1) * 3 + dx + 1]) *
+                     double(z0[std::size_t(c) * HW + std::clamp(y + dy, 0, H - 1) * W + std::clamp(x + dx, 0, W - 1)]);
+        require(std::abs(int(rgb[(y * W + x) * 3 + ch]) - int(std::clamp(acc, 0.0, 255.0) + 0.5)) <= 1,
+                "3x3 projection matches at " + std::to_string(y) + "," + std::to_string(x));
+      }
+    }
+  }
+}
+
 void test_latent_to_rgb_matrix() {
   constexpr int H = 4, W = 5, HW = H * W;
   std::vector<float> z0(std::size_t(24) * HW, 0.0f);
@@ -664,6 +687,7 @@ int main() {
     test_preview_defer_sync_race();
     test_preview_hud_log_capture();
     test_preview_option_and_tty();
+    test_flux2_latent_to_rgb_matrix();
     test_latent_to_rgb_matrix();
     test_grid_and_resize();
     test_kitty_graphics();

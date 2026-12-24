@@ -74,6 +74,14 @@ curl -fsS -X POST http://127.0.0.1:8765/v1/images/generations \
   }'
 ```
 
+**Stream step previews.** Pass `"stream": true` and `"partial_images": N` on either image route to get Server-Sent Events: up to `N` `image_generation.partial_image` events, then one `image_generation.completed` event with the final image. A render that fails after the stream has opened ends with an `error` event instead. Upscalers send no previews. Edits use the `image_edit.` prefix. Streaming needs `n` = 1 and `response_format` = `b64_json`. Closing the connection stops the render at the next step, streamed or not.
+
+```bash
+curl -fsSN -X POST http://127.0.0.1:8765/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "A red kettle on a white table", "seed": 5, "stream": true, "partial_images": 4}'
+```
+
 ### 3. Sync image edit & inpainting (`/v1/images/edits`)
 
 Accepts `multipart/form-data` (`image`, `image[]`, `ref`, `ref[]`, `mask`) or JSON (`image`/`ref`/`images`/`refs` as file paths, base64, or `data:` URIs).

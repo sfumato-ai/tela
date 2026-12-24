@@ -215,6 +215,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   LoadedRefs media = load_render_refs(eager_refs, job.frames, standalone_http_upscale ? 0.0 : 24.0);
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
+  else if (is_image_out && on_preview) eff.push_back("preview=on");
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
   const std::string eff_preview_val = find_option_value(eff, "preview");
   const bool preview_enabled =

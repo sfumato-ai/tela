@@ -1,5 +1,6 @@
 #pragma once
 
+#include "flux2_latent_rgb.h"
 #include "core/base64.h"
 #include "core/cuda_raii.h"
 #include "core/log.h"
@@ -36,6 +37,9 @@ inline constexpr float k_latent_to_rgb[3][24] = {
 };
 inline constexpr float k_latent_to_rgb_bias[3] = {+145.880188f, +138.969955f, +130.376190f};
 inline constexpr int k_latent_rgb_channels = static_cast<int>(std::size(k_latent_to_rgb[0]));
+constexpr bool has_latent_rgb(int channels) noexcept {
+  return channels == k_latent_rgb_channels || channels == k_flux2_latent_rgb_channels;
+}
 inline constexpr int k_max_preview_frames = 8;
 inline constexpr std::array<std::string_view, 5> k_sfumato_glyphs = {"\xc2\xb7", "\xe2\x96\x91", "\xe2\x96\x92", "\xe2\x96\x93", "\xe2\x96\x88"};
 

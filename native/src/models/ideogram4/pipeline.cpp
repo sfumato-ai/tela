@@ -726,6 +726,8 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     const auto t_sample0 = Clock::now();
     res.step_ms.reserve(static_cast<std::size_t>(steps));
     gpu::Event step_done = gpu::Event::create();
+    std::vector<float> x0_z, x0_v, x0_latent;
+    std::vector<__nv_bfloat16> x0_v_raw;
     for (int s = 0; s < steps; ++s) {
       throw_if_cancelled(cancel_flag_);
       const auto t_s0 = Clock::now();
@@ -749,7 +751,26 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       res.step_ms.push_back(ms);
       sample_peak();
       pm.stage_ms = ms;
-      emit_progress(fn, ctx, TELA_STAGE_STEP_X0, s, steps, arch_.num_layers, arch_.num_layers, final_w, final_h, 1, pm);
+      engine::ProgressMeta step_pm = pm;
+      if (fn && opts_.has_step_preview) {
+        x0_z.resize(z_elems), x0_v.resize(z_elems), x0_v_raw.resize(z_elems);
+        {
+          gpu::StreamSyncGuard sg(stream);
+          CUDA_CHECK(cudaMemcpyAsync(x0_z.data(), z_dev, z_elems * sizeof(float), cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaMemcpyAsync(x0_v_raw.data(), v_dev, z_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost,
+                                     stream));
+        }
+        std::transform(x0_v_raw.begin(), x0_v_raw.end(), x0_v.begin(),
+                       [](__nv_bfloat16 h) { return __bfloat162float(h); });
+        denoised_latent_2x2(x0_z, x0_v, 1.f - step_t_next[static_cast<std::size_t>(s)], grid_h, grid_w,
+                            arch_.ae_channels(), x0_latent);
+        step_pm.denoised = x0_latent.data();
+        step_pm.latent_channels = arch_.ae_channels();
+        step_pm.latent_h = grid_h * k_patch_size;
+        step_pm.latent_w = grid_w * k_patch_size;
+      }
+      emit_progress(fn, ctx, TELA_STAGE_STEP_X0, s, steps, arch_.num_layers, arch_.num_layers, final_w, final_h, 1,
+                    step_pm);
     }
     res.sample_ms = elapsed_ms(t_sample0);
     sample_arena.release();
