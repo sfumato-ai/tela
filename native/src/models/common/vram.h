@@ -30,6 +30,11 @@ constexpr std::size_t usable_from_free(std::size_t cuda_free_bytes, std::size_t 
   return sat_sub(budget_from_raw(raw), fixed_bytes);
 }
 
+// cap vs card usable
+constexpr bool ceiling_below_card(std::size_t usable_bytes, std::size_t card_usable_bytes) noexcept {
+  return usable_bytes < card_usable_bytes;
+}
+
 std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_bytes, std::size_t fixed_bytes = 0);
 std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::size_t cap_bytes,
                                      std::size_t fixed_bytes = 0);

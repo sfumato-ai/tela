@@ -244,6 +244,19 @@ void check_24gb_full_residency_regression() {
           "usable_from_free must remain overflow-safe at SIZE_MAX");
 }
 
+void check_ceiling_binding() {
+  const std::size_t free_20g = 20 * GiB;
+  const std::size_t card_only = vram::usable_from_free(free_20g, free_20g, true, 0, 0, 0);
+  require(!vram::ceiling_below_card(card_only, card_only), "an unset cap must not bind the ceiling");
+  require(!vram::ceiling_below_card(vram::usable_from_free(free_20g, free_20g, true, 0, 32 * GiB, 0), card_only),
+          "a cap above what the card leaves must not bind the ceiling");
+  require(vram::ceiling_below_card(vram::usable_from_free(free_20g, free_20g, true, 0, 8 * GiB, 0), card_only),
+          "a cap below what the card leaves must bind the ceiling");
+  require(!vram::ceiling_below_card(vram::usable_from_free(free_20g, free_20g, true, 1 * GiB, 32 * GiB, 0),
+                                   vram::usable_from_free(free_20g, free_20g, true, 1 * GiB, 0, 0)),
+          "owned bytes must not change the binding verdict");
+}
+
 }
 
 int main() {
@@ -258,5 +271,6 @@ int main() {
     check_sat_sub_and_budget_from_raw();
     check_usable_from_free_wddm_clamp();
     check_24gb_full_residency_regression();
+    check_ceiling_binding();
   });
 }

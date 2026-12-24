@@ -507,6 +507,33 @@ void encode_guide_clips(const model::Options& opts, model::Model& model, engine:
   log("extend", std::format("count={} ms={:.0f}", s.guide_clip_keyframes.size(), gc_ms));
 }
 
+struct CeilingFacts {
+  bool binds = false;
+  double usable_gib = 0.0;
+  double card_gib = 0.0;
+};
+
+CeilingFacts ceiling_facts(const model::Model& model, int device, std::size_t usable_bytes) {
+  const std::size_t card_bytes = effective_budget_bytes(model, device, 0);
+  return {.binds = vram::ceiling_below_card(usable_bytes, card_bytes),
+          .usable_gib = double(usable_bytes) / double(std::size_t(1) << 30),
+          .card_gib = double(card_bytes) / double(std::size_t(1) << 30)};
+}
+
+std::string window_budget_advice(const model::Options& opts, const CeilingFacts& cf) {
+  if (cf.binds)
+    return std::format(" Lower --size/--frames, or raise --vram-budget ({:.1f} of the {:.1f} GiB the card leaves "
+                       "usable), for single-pass.",
+                       cf.usable_gib, cf.card_gib);
+  if (opts.vram_budget_bytes > 0)
+    return std::format(" Lower --size/--frames for single-pass: --vram-budget is already at the {:.1f} GiB the card "
+                       "leaves usable.",
+                       cf.card_gib);
+  return std::format(" Lower --size/--frames for single-pass: --vram-budget is unset, so there is no ceiling to "
+                     "raise (the card leaves {:.1f} GiB).",
+                     cf.card_gib);
+}
+
 void pack_request_from_encoded(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                const engine::Encoded& encoded, bool has_guide, bool is_pcrg,
                                const engine::GazeSet* gazes, double gaze_ms, std::size_t eff_budget_bytes,
@@ -573,13 +600,14 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
     const double bud_gib = double(eff_budget_bytes) / double(std::size_t(1) << 30);
     const bool is_int4 = model.profile.precision.weights == linear::Format::int4 ||
                          model.profile.precision.weights == linear::Format::nvfp4;
+    const CeilingFacts cf = ceiling_facts(model, opts.device, eff_budget_bytes);
     warn("context_window",
-         std::format("auto-windowing enabled (single-pass needs ~{:.1f} GiB > {:.1f} GiB VRAM budget; {} windows of "
+         std::format("auto-windowing enabled (single-pass needs ~{:.1f} GiB > {:.1f} GiB usable VRAM; {} windows of "
                      "{}f, blend={}). Tip: separate per-window prompt beats with `||` (or `|`) so each window gets "
                      "its own prompt.{}",
                      need_gib, bud_gib, s.wplan.windows.size(), engine::window_pixel_frames(s.wplan.window_t),
                      blend_label,
-                     is_int4 ? " Lower --size/--frames or raise --vram-budget for single-pass."
+                     is_int4 ? window_budget_advice(opts, cf)
                              : " Consider --quant dit=w4a8 with an INT4/W4A4 checkpoint (~11.0 GiB) or lower "
                                "--size/--frames for single-pass."));
   }
@@ -834,9 +862,20 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
     model::coarse::check_shape(opts.spectral, s.geometry.video_t, s.geometry.height / model::latent_pixels,
                                s.geometry.width / model::latent_pixels, steps);
   }
-  if (!opts.controlnet.path.empty() && s.wplan.is_windowed())
-    throw std::runtime_error("controlnet: this render needs context windowing, which --controlnet does not support yet; "
-                             "lower --frames or --size, or raise --vram-budget");
+  if (!opts.controlnet.path.empty() && s.wplan.is_windowed()) {
+    const std::size_t usable = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
+    const CeilingFacts cf = ceiling_facts(model, opts.device, usable);
+    throw std::runtime_error(cf.binds
+        ? std::format("controlnet: this render needs context windowing, which --controlnet does not support yet; "
+                      "lower --frames or --size, or raise --vram-budget ({:.1f} of the {:.1f} GiB the card leaves "
+                      "usable)",
+                      cf.usable_gib, cf.card_gib)
+        : std::format("controlnet: this render needs context windowing, which --controlnet does not support yet; "
+                      "lower --frames or --size (--vram-budget is {}, the card leaves {:.1f} GiB)",
+                      opts.vram_budget_bytes > 0 ? "already at the card usable VRAM"
+                                                 : "unset, so there is no ceiling to raise",
+                      cf.card_gib));
+  }
   if (s.wplan.is_windowed() && opts.latent_upscaler.active() &&
       opts.latent_upscaler.mode == model::LatentUpscaleMode::split)
     throw engine::ValidationError(

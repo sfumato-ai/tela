@@ -589,15 +589,25 @@ class H3Pipeline final : public engine::Pipeline {
     if (!next.controlnet.empty()) {
       cn_bytes = model::controlnet::estimate_bytes(next.controlnet.path, profile.precision.weights);
       const std::size_t avail = vram::usable_bytes(next.device, mapped_vram_bytes(model_), next.vram_budget_bytes);
-      if (cn_bytes > avail)
+      if (cn_bytes > avail) {
+        const std::size_t card_bytes = vram::usable_bytes(next.device, mapped_vram_bytes(model_), 0);
+        const double avail_gib = double(avail) / double(std::size_t(1) << 30);
+        const double card_gib = double(card_bytes) / double(std::size_t(1) << 30);
+        const std::string fix =
+            vram::ceiling_below_card(avail, card_bytes)
+                ? std::format("raise --vram-budget ({:.2f} of the {:.2f} GiB the card leaves usable) or drop --controlnet",
+                              avail_gib, card_gib)
+                : std::format("drop --controlnet (--vram-budget is {}, the card leaves {:.2f} GiB)",
+                              next.vram_budget_bytes > 0 ? "already at the card usable VRAM"
+                                                         : "unset, so there is no ceiling to raise",
+                              card_gib);
         throw engine::ValidationError(
-            std::format("controlnet: {} requires {:.2f} GiB VRAM ({}) which exceeds the {:.2f} GiB usable VRAM budget; "
-                        "raise --vram-budget or drop --controlnet",
-                        parse::utf8_from_path(next.controlnet.path.filename()),
-                        double(cn_bytes) / double(std::size_t(1) << 30),
-                        profile.precision.weights == linear::Format::int8 ? "int8" : "bf16",
-                        double(avail) / double(std::size_t(1) << 30)),
+            std::format(
+                "controlnet: {} requires {:.2f} GiB VRAM ({}) which exceeds the {:.2f} GiB usable VRAM budget; {}",
+                parse::utf8_from_path(next.controlnet.path.filename()), double(cn_bytes) / double(std::size_t(1) << 30),
+                profile.precision.weights == linear::Format::int8 ? "int8" : "bf16", avail_gib, fix),
             "vram-budget");
+      }
     }
     const Safetensors ckpt_probe(next.checkpoint);
     model::validate_head_compat(ckpt_probe, next.checkpoint, next_eff, next.dwd_adapter, next_overlay);
