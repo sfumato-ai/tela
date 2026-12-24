@@ -582,7 +582,11 @@ HostBudget probe_host_budget(bool allow_pin) noexcept {
   };
 }
 
-HostMemInfo host_mem_info() noexcept {
+namespace {
+
+// Physical RAM, no ceiling.
+// No TELA_RAM_BUDGET / --ram-budget here, so reserve and advice stay about the real machine.
+HostMemInfo probe_host_mem_physical() noexcept {
   HostMemInfo info{};
 #ifdef _WIN32
   MEMORYSTATUSEX st{};
@@ -616,6 +620,13 @@ HostMemInfo host_mem_info() noexcept {
   }
 #endif
 #endif
+  return info;
+}
+
+}  // namespace
+
+HostMemInfo host_mem_info() noexcept {
+  HostMemInfo info = probe_host_mem_physical();
   if (const std::size_t over = host_mem_override_bytes(); over > 0) {
     const std::size_t priv_rss = process_private_rss_bytes();
     const std::size_t cap_avail = over > priv_rss ? (over - priv_rss) : 0;
@@ -749,10 +760,22 @@ void require_host_ram(std::size_t need_bytes, std::string_view label, const Host
   }
   msg += std::format(", reserve={:.2f} GiB, total={:.2f} GiB", double(reserve) / k_gib,
                      double(mem.total_bytes) / k_gib);
-  if (const std::size_t budget = host_ram_budget_bytes(); budget > 0) {
-    msg += std::format(", --ram-budget={:.2f} GiB", double(budget) / k_gib);
+  const std::size_t budget = host_ram_budget_bytes();
+  const std::size_t physical_total = probe_host_mem_physical().total_bytes;
+  if (budget > 0) msg += std::format(", --ram-budget={:.2f} GiB", double(budget) / k_gib);
+  msg += "); shorten the clip, lower resolution, or use a streaming upscaler";
+  // A ceiling, not a grant.
+  // Only a ceiling below physical RAM can be raised to buy headroom.
+  if (budget > 0 && physical_total > 0 && budget < physical_total) {
+    msg += std::format(", or raise --ram-budget (currently {:.2f} GiB of the {:.2f} GiB physical ceiling)",
+                       double(budget) / k_gib, double(physical_total) / k_gib);
+  } else if (budget > 0 && physical_total > 0) {
+    msg += std::format(". --ram-budget is already at or above the {:.2f} GiB physical ceiling, so raising it "
+                       "cannot add headroom",
+                       double(physical_total) / k_gib);
+  } else {
+    msg += " (--ram-budget is unset, so there is no ceiling to raise)";
   }
-  msg += "); shorten the clip, lower resolution, use a streaming upscaler, or raise --ram-budget";
   throw std::runtime_error(msg);
 }
 

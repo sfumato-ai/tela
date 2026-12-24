@@ -747,7 +747,7 @@ python3 tools/calibrate_plato_key.py \
 | `--reuse-blocks <N>` | `0` | Explicit reuse depth (`0..block_count`); `0` disables reuse, `> 0` flips `--step-cache` to `reuse` when `off`, `0` resets `--step-cache` to `off` only when it was `reuse` |
 | `--reuse-anchor <k>` | `0` | First step that takes part in block-KV reuse; steps before `k` skip block-KV reuse |
 | `--reuse-schedule <adaptive\|flat>` | follows `--reuse` / `--reuse-blocks` | `flat` keeps `--reuse-blocks` constant; `adaptive` ramps 48% → 60% → 72% across reused steps; also enables `--step-cache reuse` when it was `off` |
-| `--vram-budget <tier>`, `--ram-budget <tier>`, `--spill-dir <dir>` | `auto`, `$TELA_RAM_BUDGET` (physical RAM), `$TELA_SPILL_DIR` → `$TELA_CACHE/spill` | Hard VRAM cap (`auto`, `<N>mb`/`mib`, `<N>gb`/`gib` up to `1024 GiB`), host-RAM ceiling, and NVMe spillover directory for `disk`-tier streaming |
+| `--vram-budget <tier>`, `--ram-budget <tier>`, `--spill-dir <dir>` | `auto`, `$TELA_RAM_BUDGET` (physical RAM), `$TELA_SPILL_DIR` → `$TELA_CACHE/spill` | Hard VRAM cap (`auto`, `<N>mb`/`mib`, `<N>gb`/`gib` up to `1024 GiB`), host-RAM ceiling, and NVMe spillover directory for `disk`-tier streaming. The host-RAM ceiling is a cap, not a grant: a value above physical RAM cannot add headroom, because the guard reserves part of that ceiling before it measures what a buffer may take |
 | `--gpu-limit <10..100[%]\|off\|auto>` | `100` (`$TELA_GPU_LIMIT`) | Closed-loop GPU duty-cycle pacing |
 | `--swiglu-quant <on\|off>` | `on` | Fused SwiGLU + activation-quantize kernel in quantized DiT MLP (`off` splits BF16 SwiGLU + quantize on INT8) |
 | `--refiner-residency <auto\|host>` | `auto` | H3 only: `host` keeps text refiner in ~1.5 GiB system RAM to free VRAM |

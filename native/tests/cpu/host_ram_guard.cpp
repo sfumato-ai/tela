@@ -59,6 +59,36 @@ void test_headroom_and_synthetic_commit_cap() {
   }
 }
 
+void test_ram_budget_advice_matches_ceiling() {
+  constexpr std::size_t GiB = std::size_t(1) << 30;
+  struct BudgetReset {
+    ~BudgetReset() noexcept { os::clear_host_ram_budget_bytes(); }
+  } reset_guard;
+
+  os::clear_host_ram_budget_bytes();
+  const std::size_t physical = os::host_mem_info().total_bytes;
+  const os::HostMemInfo tight{std::size_t(32) * GiB, std::size_t(3) * GiB, std::size_t(3) * GiB, 0};
+
+  os::set_host_ram_budget_bytes(GiB);
+  const std::string below = error_of([&] { os::require_host_ram(std::size_t(16) * GiB, "budget_below", &tight); });
+  require(below.find("--ram-budget=") != std::string::npos && below.find("or raise --ram-budget") != std::string::npos,
+          "a ceiling below physical RAM is the one knob worth raising: " + below);
+
+  os::clear_host_ram_budget_bytes();
+  const std::string unset = error_of([&] { os::require_host_ram(std::size_t(16) * GiB, "budget_unset", &tight); });
+  require(unset.find("--ram-budget=") == std::string::npos && unset.find("or raise --ram-budget") == std::string::npos &&
+              unset.find("--ram-budget is unset") != std::string::npos,
+          "with no ceiling set, the flag is named as unset instead of being advertised: " + unset);
+
+  if (physical > 0) {
+    os::set_host_ram_budget_bytes(physical + GiB);
+    const std::string above = error_of([&] { os::require_host_ram(std::size_t(16) * GiB, "budget_above", &tight); });
+    require(above.find("physical ceiling") != std::string::npos &&
+                above.find("or raise --ram-budget") == std::string::npos,
+            "a ceiling above physical RAM is reported as unhelpful instead of advertised: " + above);
+  }
+}
+
 void test_ram_budget_and_streaming_differential() {
   check::ScratchDir scratch("host_ram_guard");
   constexpr int w = 128, h = 128, frames = 20;
@@ -103,6 +133,7 @@ int main() {
   return check::run("host_ram_guard", [] {
     test_checked_rgb_bytes_and_overflow();
     test_headroom_and_synthetic_commit_cap();
+    test_ram_budget_advice_matches_ceiling();
     test_ram_budget_and_streaming_differential();
   });
 }
