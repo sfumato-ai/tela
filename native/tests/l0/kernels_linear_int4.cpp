@@ -174,7 +174,7 @@ void test_gelu_tanh_quantize(Rng& rng) {
 
 void test_real_checkpoint(const std::filesystem::path& ckpt_path, bool break_lora, bool break_nibble) {
   if (!std::filesystem::exists(ckpt_path)) {
-    std::printf("  [real checkpoint] %s not found, skipping real-weight oracle\n", ckpt_path.c_str());
+    std::printf("  [real checkpoint] %s not found, skipping real-weight oracle\n", ckpt_path.string().c_str());
     return;
   }
   Safetensors st(ckpt_path);

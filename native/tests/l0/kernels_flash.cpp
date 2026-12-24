@@ -673,11 +673,11 @@ void test_golden_files() {
   const fs::path gdir = data_root / "R3-TE/flash";
   const fs::path bar_path = find_repo_root() / "results/R3-TE/flash-errors-4090.json";
   if (!fs::exists(gdir) || !fs::exists(bar_path)) {
-    std::printf("=== Golden files skipped (missing %s or %s) ===\n", gdir.c_str(), bar_path.c_str());
+    std::printf("=== Golden files skipped (missing %s or %s) ===\n", gdir.string().c_str(), bar_path.string().c_str());
     return;
   }
 
-  std::printf("=== Golden cases from %s (bars: %s) ===\n", gdir.c_str(), bar_path.c_str());
+  std::printf("=== Golden cases from %s (bars: %s) ===\n", gdir.string().c_str(), bar_path.string().c_str());
   json bars;
   {
     std::ifstream f(bar_path);

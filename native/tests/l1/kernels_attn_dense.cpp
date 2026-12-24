@@ -158,7 +158,7 @@ int verify_case(attn::Path path, const Case& c, const fs::path& oracle_file, con
   const char* label = path == attn::Path::mma_fp8 ? "mma_fp8" : path == attn::Path::mma_int8 ? "mma_int8" : "mma_int8_f16";
   if (!has_arm) {
     std::printf("%s %s: rows %d heads %d: missing reference arm %s in %s\n", label, c.name.c_str(), c.rows, c.heads,
-                arm.c_str(), ref_file.c_str());
+                arm.c_str(), ref_file.string().c_str());
     return 1;
   }
   std::printf("%s %s: rows %d heads %d: rel L2 median %.3e max %.3e, bar median %.3e; %d of %d heads over; hash %016llx\n", label,
@@ -184,7 +184,7 @@ int main() {
       auto run = [&](const std::string& name, const fs::path& inputs) {
         const fs::path oracle = goldens / (name + ".oracle.safetensors"), ref = goldens / (name + ".ref.safetensors");
         if (!fs::exists(inputs) || !fs::exists(oracle) || !fs::exists(ref)) {
-          std::printf("%s: skipped, %s or its goldens are missing\n", name.c_str(), inputs.c_str());
+          std::printf("%s: skipped, %s or its goldens are missing\n", name.c_str(), inputs.string().c_str());
           return;
         }
         Case c = upload(name, Safetensors(inputs));

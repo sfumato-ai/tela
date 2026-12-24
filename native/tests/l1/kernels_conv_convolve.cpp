@@ -271,7 +271,7 @@ std::unordered_map<std::string, double> load_reference_errors() {
     for (const auto& [k, v] : rows.items()) {
       if (v.contains("rel_l2")) out[k] = v.at("rel_l2").get<double>();
     }
-    std::printf("reference errors: read %zu entries from %s\n", out.size(), p.c_str());
+    std::printf("reference errors: read %zu entries from %s\n", out.size(), p.string().c_str());
     return out;
   }
   std::printf("reference errors: none yet (using FP64 rounding floor * %.2f)\n", floor_margin);

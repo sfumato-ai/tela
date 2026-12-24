@@ -34,7 +34,7 @@ using lora_oracle::Rng;
 using lora_oracle::StBuilder;
 namespace fs = std::filesystem;
 
-bool near(double a, double b, double tol = 1e-3) { return std::fabs(a - b) <= tol; }
+bool near_eq(double a, double b, double tol = 1e-3) { return std::fabs(a - b) <= tol; }
 
 bool fails_with(auto&& fn, std::string_view needle) {
   const std::string err = check::error_of(fn);
@@ -73,7 +73,7 @@ void test_lora_suffix_styles_and_mid(const fs::path& dir, int& cases) {
     const lora::Stack stack = lora::open(std::array{lora::File{p, 0.5f}}, lins);
     const lora::HostFactors hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
     require(hf.items.size() == 1 && hf.items[0].kind == lora::AdapterKind::lora, s.tag);
-    require(hf.items[0].lora.rank == R && near(hf.items[0].scale, 1.0f, 1e-5), s.tag);
+    require(hf.items[0].lora.rank == R && near_eq(hf.items[0].scale, 1.0f, 1e-5), s.tag);
     ++cases;
   }
 
@@ -93,7 +93,7 @@ void test_lora_suffix_styles_and_mid(const fs::path& dir, int& cases) {
     const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins);
     const lora::HostFactors hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
     require(hf.items.size() == 1 && hf.items[0].lora.rank == R_out, "lora_mid rank");
-    require(near(hf.items[0].alpha_scale, 8.0 / double(R_in), 1e-5), "lora_mid alpha uses R_in");
+    require(near_eq(hf.items[0].alpha_scale, 8.0 / double(R_in), 1e-5), "lora_mid alpha uses R_in");
     const auto mid_d = lora_oracle::bf16_to_f64(lora_oracle::to_bf16(mid));
     const auto a2_d = lora_oracle::bf16_to_f64(lora_oracle::to_bf16(a2));
     const auto want_a = lora_oracle::matmul(mid_d, R_out, R_in, a2_d, K);
@@ -120,7 +120,7 @@ void test_peft_infixes(const fs::path& dir, int& cases) {
     const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins);
     require(stack.stats[0].skipped_tensors == 0 && stack.stats[0].matched_adapters == 1, "peft default+.alpha");
     const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
-    require(near(hf.items[0].scale, 2.0, 1e-5), "peft default alpha scale");
+    require(near_eq(hf.items[0].scale, 2.0, 1e-5), "peft default alpha scale");
     ++cases;
   }
   {
@@ -133,7 +133,7 @@ void test_peft_infixes(const fs::path& dir, int& cases) {
     const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins);
     require(stack.stats[0].skipped_tensors == 0, "peft custom.alpha consumed");
     const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
-    require(near(hf.items[0].scale, 3.0, 1e-5), "peft custom alpha scale");
+    require(near_eq(hf.items[0].scale, 3.0, 1e-5), "peft custom alpha scale");
     ++cases;
   }
   {
@@ -144,7 +144,7 @@ void test_peft_infixes(const fs::path& dir, int& cases) {
     st.write(p);
     const lora::Stack stack = lora::open(std::array{lora::File{p, 0.75f}}, lins);
     const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
-    require(near(hf.items[0].scale, 0.75, 1e-5), "peft no alpha defaults to rank");
+    require(near_eq(hf.items[0].scale, 0.75, 1e-5), "peft no alpha defaults to rank");
     ++cases;
   }
   {
@@ -157,7 +157,7 @@ void test_peft_infixes(const fs::path& dir, int& cases) {
     st.write(p);
     const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins);
     const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
-    require(near(hf.items[0].scale, 2.0, 1e-5), "adapter-specific alpha wins");
+    require(near_eq(hf.items[0].scale, 2.0, 1e-5), "adapter-specific alpha wins");
     ++cases;
   }
   {
@@ -178,7 +178,7 @@ void test_peft_infixes(const fs::path& dir, int& cases) {
     const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins);
     require(stack.stats[0].skipped_tensors == 0 && stack.stats[0].matched_adapters == 1, "peft lower matched");
     const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
-    require(near(hf.items[0].scale, 1.0, 1e-5), "peft lower implicit alpha == rank");
+    require(near_eq(hf.items[0].scale, 1.0, 1e-5), "peft lower implicit alpha == rank");
     ++cases;
   }
   {
@@ -202,12 +202,12 @@ void test_peft_infixes(const fs::path& dir, int& cases) {
     require(stack1.stats[0].matched_adapters == 2 && stack1.stats[0].skipped_tensors == 0, "refvsr r128 matched");
     for (const lora::Linear& l : h3_lins) {
       const auto hf = lora::read_host(stack1, lora::Apply::fold, l.key);
-      require(hf.items.size() == 1 && hf.items[0].lora.rank == R128 && near(hf.items[0].scale, 1.0, 1e-6),
+      require(hf.items.size() == 1 && hf.items[0].lora.rank == R128 && near_eq(hf.items[0].scale, 1.0, 1e-6),
               "refvsr r128 implicit alpha=rank -> scale 1.0");
     }
     const lora::Stack stack_half = lora::open(std::array{lora::File{p, 0.5f}}, h3_lins, model::lora_policy());
     const auto hf_half = lora::read_host(stack_half, lora::Apply::fold, h3_lins[0].key);
-    require(near(hf_half.items[0].scale, 0.5, 1e-6), "refvsr r128 strength 0.5 -> scale 0.5");
+    require(near_eq(hf_half.items[0].scale, 0.5, 1e-6), "refvsr r128 strength 0.5 -> scale 0.5");
     ++cases;
   }
 }
@@ -362,7 +362,7 @@ void test_lycoris_lokr_loha_dora_diff(const fs::path& dir, int& cases) {
     const lora::Stack stack = lora::open(std::array{lora::File{p, 0.7f}}, lins);
     const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
     require(hf.items.size() == 1 && hf.items[0].kind == lora::AdapterKind::kron &&
-                near(hf.items[0].scale, 0.7, 1e-5) && near(hf.items[0].alpha_scale, 1.0, 1e-5),
+                near_eq(hf.items[0].scale, 0.7, 1e-5) && near_eq(hf.items[0].alpha_scale, 1.0, 1e-5),
             "direct LoKr ignores .alpha");
     ++cases;
   }
@@ -380,7 +380,7 @@ void test_lycoris_lokr_loha_dora_diff(const fs::path& dir, int& cases) {
     const lora::Stack stack = lora::open(std::array{lora::File{p, 0.5f}}, lins);
     const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
     require(hf.items.size() == 1 && hf.items[0].kind == lora::AdapterKind::kron &&
-                near(hf.items[0].alpha_scale, 6.0 / 3.0, 1e-5) && near(hf.items[0].scale, 1.0, 1e-5),
+                near_eq(hf.items[0].alpha_scale, 6.0 / 3.0, 1e-5) && near_eq(hf.items[0].scale, 1.0, 1e-5),
             "decomposed LoKr dim=w2_b.shape[0]");
     ++cases;
   }
@@ -395,7 +395,7 @@ void test_lycoris_lokr_loha_dora_diff(const fs::path& dir, int& cases) {
     st.write(p);
     const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins);
     const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
-    require(near(hf.items[0].alpha_scale, 4.0 / 2.0, 1e-5), "decomposed w1 uses w1_b.shape[0]");
+    require(near_eq(hf.items[0].alpha_scale, 4.0 / 2.0, 1e-5), "decomposed w1 uses w1_b.shape[0]");
     ++cases;
   }
   {
@@ -418,7 +418,7 @@ void test_lycoris_lokr_loha_dora_diff(const fs::path& dir, int& cases) {
         lora_oracle::bf16_to_f64(lora_oracle::to_bf16(w2a)), ra, 8,
         lora_oracle::bf16_to_f64(lora_oracle::to_bf16(t2)), rb);
     const auto want_w2 = lora_oracle::matmul(wa_eff, 8, rb, lora_oracle::bf16_to_f64(lora_oracle::to_bf16(w2b)), 6);
-    require(near(hf.items[0].alpha_scale, 8.0 / double(rb), 1e-5), "Tucker LoKr alpha dim=rb");
+    require(near_eq(hf.items[0].alpha_scale, 8.0 / double(rb), 1e-5), "Tucker LoKr alpha dim=rb");
     require(lora_oracle::rel_l2_bf16({hf.items[0].kron.w2, 48}, want_w2) < 1e-2, "Tucker LoKr w2 math");
     ++cases;
   }
@@ -434,7 +434,7 @@ void test_lycoris_lokr_loha_dora_diff(const fs::path& dir, int& cases) {
     const lora::Stack stack = lora::open(std::array{lora::File{p, 0.5f}}, lins);
     const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
     require(hf.items.size() == 1 && hf.items[0].kind == lora::AdapterKind::loha &&
-                hf.items[0].loha.r1 == 4 && hf.items[0].loha.r2 == 6 && near(hf.items[0].scale, 1.0, 1e-5),
+                hf.items[0].loha.r1 == 4 && hf.items[0].loha.r2 == 6 && near_eq(hf.items[0].scale, 1.0, 1e-5),
             "LoHa std");
     ++cases;
   }
@@ -474,7 +474,7 @@ void test_lycoris_lokr_loha_dora_diff(const fs::path& dir, int& cases) {
       const lora::Stack stack = lora::open(std::array{lora::File{p, 0.6f}}, lins);
       const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
       require(hf.items[0].dora_scale != nullptr && hf.items[0].dora_input_axis == is_in &&
-                  near(hf.items[0].strength, 0.6, 1e-5), "DoRA shape");
+                  near_eq(hf.items[0].strength, 0.6, 1e-5), "DoRA shape");
     }
     ++cases;
   }
@@ -494,7 +494,7 @@ void test_lycoris_lokr_loha_dora_diff(const fs::path& dir, int& cases) {
     lora::fold_bias(stack, lora::Apply::fold, lins[0].key, bias);
     for (int r = 0; r < M; ++r) {
       const int src_r = (r < M / 2) ? (r + M / 2) : (r - M / 2);
-      require(near(bias[r], 1.0 + 0.5 * double(diff_b[src_r]), 1e-5), "diff_b swap_up_halves");
+      require(near_eq(bias[r], 1.0 + 0.5 * double(diff_b[src_r]), 1e-5), "diff_b swap_up_halves");
     }
     ++cases;
   }
@@ -547,7 +547,7 @@ void test_dtypes_and_alpha_encodings(const fs::path& dir, int& cases) {
       const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f}}, lins);
       const auto hf = lora::read_host(stack, lora::Apply::fold, lins[0].key);
       const double want = mode == 0 ? 2.0 : (mode == 1 ? 3.0 : 4.0);
-      require(near(hf.items[0].scale, want, 1e-5), "int/meta alpha");
+      require(near_eq(hf.items[0].scale, want, 1e-5), "int/meta alpha");
     }
     ++cases;
   }
