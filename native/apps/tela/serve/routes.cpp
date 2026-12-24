@@ -7,17 +7,22 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -93,7 +98,7 @@ void stream_artifact(httplib::Response& res, std::shared_ptr<ArtifactFile> file,
 }
 
 constexpr const char* k_openai_ignored_image_keys[] = {
-    "quality", "background", "style", "user", "partial_images", "input_fidelity", "moderation",
+    "quality", "background", "style", "user", "input_fidelity", "moderation",
     "safety_identifier", "complexity",
 };
 
@@ -661,7 +666,11 @@ struct ParsedImageRequest {
   const engine::Family* family = nullptr;
   std::optional<engine::ModelSpec> mspec;
   int count = 1;
+  bool stream = false;
+  int partial_images = 0;
 };
+
+constexpr int k_max_partial_images = 64;
 
 void assign_multipart_mask(std::string& dst, std::string value, std::string_view param) {
   if (!dst.empty()) throw BadRequest("cannot pass both 'mask' and 'inpaint_mask'", std::string(param));
@@ -743,7 +752,11 @@ void parse_image_multipart(serve_detail::ServerCore& s, const httplib::Request& 
         throw BadRequest("'output_compression' must be in 0..100", "output_compression");
       out.spec.output_compression = c;
     } else if (norm == "stream") {
-      if (parse::toggle("stream", ascii_lower(field.content))) throw BadRequest("stream=true is not supported", "stream");
+      out.stream = parse::toggle("stream", ascii_lower(field.content));
+    } else if (norm == "partial_images") {
+      if (!read_integer(field.content, out.partial_images) || out.partial_images < 0 ||
+          out.partial_images > k_max_partial_images)
+        throw BadRequest("'partial_images' must be in 0..64", "partial_images");
     } else if (is_image_ref_field(norm)) {
       out.spec.refs.push_back(materialize_or_resolve_field(resolver, field, k, ".png"));
     } else if (norm == "mask" || norm == "inpaint_mask") {
@@ -786,8 +799,14 @@ void parse_image_json(serve_detail::ServerCore& s, const httplib::Request& req, 
     j.erase("n");
   }
   if (j.contains("stream") && !j["stream"].is_null()) {
-    if (!j["stream"].is_boolean() || j["stream"].get<bool>()) throw BadRequest("stream=true is not supported", "stream");
+    if (!j["stream"].is_boolean()) throw BadRequest("'stream' must be a boolean", "stream");
+    out.stream = j["stream"].get<bool>();
     j.erase("stream");
+  }
+  if (j.contains("partial_images")) {
+    if (!j["partial_images"].is_null())
+      out.partial_images = read_json_int_in_range(j["partial_images"], "partial_images", 0, k_max_partial_images);
+    j.erase("partial_images");
   }
   if (j.contains("output_compression") && !j["output_compression"].is_null()) {
     out.spec.output_compression = read_json_int_in_range(j["output_compression"], "output_compression", 0, 100);
@@ -815,9 +834,122 @@ void parse_image_json(serve_detail::ServerCore& s, const httplib::Request& req, 
   apply_http_geometry(out.spec, size_val, width_val, height_val, out.family, resolver);
 }
 
+struct ImageStream {
+  ScopedTempFiles temps;
+  RenderSpec spec;
+  std::string output_format, prefix;
+  int partial_images = 0;
+};
+
+nlohmann::json image_stream_event(const ImageStream& st, std::string_view kind, std::string_view image, int w, int h,
+                                  std::string_view format) {
+  return {{"type", st.prefix + "." + std::string(kind)}, {"b64_json", base64::encode(image)},
+          {"created_at", unix_now()}, {"size", std::to_string(w) + "x" + std::to_string(h)},
+          {"background", "opaque"}, {"output_format", std::string(format)}};
+}
+
+class EventQueue {
+ public:
+  void push(const nlohmann::json& event) {
+    std::string msg = "event: " + event["type"].get<std::string>() + "\ndata: " +
+                      event.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n\n";
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (abandoned_) return;
+      events_.push_back(std::move(msg));
+    }
+    cv_.notify_one();
+  }
+  std::optional<std::string> pop() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return closed_ || !events_.empty(); });
+    if (events_.empty()) return std::nullopt;
+    std::string msg = std::move(events_.front());
+    events_.pop_front();
+    return msg;
+  }
+  void close() {
+    { std::lock_guard<std::mutex> lk(mu_); closed_ = true; }
+    cv_.notify_one();
+  }
+  void abandon() {
+    std::lock_guard<std::mutex> lk(mu_);
+    abandoned_ = true;
+    events_.clear();
+  }
+  bool abandoned() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return abandoned_;
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::string> events_;
+  bool closed_ = false, abandoned_ = false;
+};
+
+nlohmann::json error_event(int status, std::string_view message, const std::optional<std::string>& param = std::nullopt,
+                           const std::optional<std::string>& code = std::nullopt) {
+  nlohmann::json err = openai_error(status, std::string(message), param, code);
+  err["type"] = "error";
+  return err;
+}
+
+void render_image_events(serve_detail::ServerCore& s, const ImageStream& st, const std::function<bool()>& is_gone,
+                         EventQueue& events) {
+  if (is_gone()) return;
+  serve_detail::SyncRenderGuard guard(s);
+  const ProgressFn on_progress = [&](int) {
+    if (s.backend.cancel && (events.abandoned() || is_gone())) s.backend.cancel();
+  };
+  int sent = 0;
+  const PreviewFn on_preview = [&](const PreviewFrame& f) {
+    const int n = std::min(st.partial_images, f.steps);
+    if (!f.png || sent == n || (f.step + 1) * n / f.steps == f.step * n / f.steps) return;
+    nlohmann::json ev = image_stream_event(st, "partial_image", *f.png, f.width, f.height, "png");
+    ev["partial_image_index"] = sent++;
+    ev["step"] = f.step + 1;
+    ev["steps"] = f.steps;
+    events.push(ev);
+  };
+  const RenderResult rr = s.backend.render_with_preview
+                              ? s.backend.render_with_preview(st.spec, on_progress, st.partial_images ? on_preview : PreviewFn{})
+                              : s.backend.render(st.spec, on_progress);
+  guard.mark_succeeded();
+  s.renders.fetch_add(1, std::memory_order_relaxed);
+  events.push(image_stream_event(st, "completed", read_file_bytes(parse::path_from_utf8(st.spec.out)), rr.width, rr.height,
+                                 st.output_format));
+}
+
+bool stream_image(serve_detail::ServerCore& s, const ImageStream& st, httplib::DataSink& sink,
+                  const std::function<bool()>& is_gone) {
+  EventQueue events;
+  std::thread renderer([&] {
+    try {
+      render_image_events(s, st, is_gone, events);
+    } catch (const BadRequest& e) {
+      events.push(error_event(e.status, e.what(), e.param, e.code));
+    } catch (const engine::ValidationError& e) {
+      events.push(error_event(400, e.what(), e.param.empty() ? std::nullopt : std::optional<std::string>(e.param)));
+    } catch (const std::exception& e) {
+      events.push(error_event(500, e.what()));
+    }
+    events.close();
+  });
+  while (const std::optional<std::string> msg = events.pop()) {
+    if (!sink.write(msg->data(), msg->size())) events.abandon();
+  }
+  renderer.join();
+  if (events.abandoned()) return false;
+  sink.done();
+  return true;
+}
+
 void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res, bool is_edit) {
   check_serving_ready(s);
-  ScopedTempFiles temps;
+  auto stream = std::make_shared<ImageStream>();
+  ScopedTempFiles& temps = stream->temps;
   const MediaResolver resolver = make_resolver(s, temps);
   ParsedImageRequest parsed;
   if (req.is_multipart_form_data()) {
@@ -851,6 +983,29 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
   const std::string url_base = parsed.response_format == "url" ? safe_url_base(req) : std::string{};
   const std::uint64_t base_seed = parsed.spec.seed;
 
+  if (parsed.stream) {
+    if (parsed.count != 1) throw BadRequest("'n' must be 1 when stream is true", "n");
+    if (parsed.response_format != "b64_json")
+      throw BadRequest("'response_format' must be b64_json when stream is true", "response_format");
+    auto art = std::make_shared<ArtifactFile>(s.work_dir / (next_id(s, "img") + ext));
+    stream->spec = std::move(parsed.spec);
+    stream->spec.out = art->path.string();
+    if (base_seed == 0) stream->spec.seed = random_seed();
+    stream->output_format = parsed.output_format;
+    stream->prefix = is_edit ? "image_edit" : "image_generation";
+    stream->partial_images = parsed.partial_images;
+    res.status = 200;
+    res.set_header("Cache-Control", "no-cache");
+    res.set_chunked_content_provider(
+        "text/event-stream", [&s, stream, art, is_gone = req.is_connection_closed](std::size_t, httplib::DataSink& sink) {
+          return stream_image(s, *stream, sink, is_gone);
+        });
+    return;
+  }
+  const ProgressFn cancel_if_disconnected = [&](int) {
+    if (s.backend.cancel && req.is_connection_closed()) s.backend.cancel();
+  };
+
   std::vector<std::pair<std::string, std::shared_ptr<ArtifactFile>>> staged;
   staged.reserve(static_cast<std::size_t>(parsed.count));
   nlohmann::json data = nlohmann::json::array();
@@ -872,7 +1027,7 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
     const fs::path out_path = s.work_dir / (img_id + ext);
     item_spec.out = out_path.string();
     auto out_art = std::make_shared<ArtifactFile>(out_path);
-    const RenderResult rr = s.backend.render(item_spec, {});
+    const RenderResult rr = s.backend.render(item_spec, cancel_if_disconnected);
     image_render_guard.mark_succeeded();
     s.renders.fetch_add(1, std::memory_order_relaxed);
     out_w = rr.width, out_h = rr.height;

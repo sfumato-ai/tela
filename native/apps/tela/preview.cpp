@@ -22,6 +22,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -187,8 +188,35 @@ std::pair<int, int> fit_preview_pixels(int src_w, int src_h, int max_edge) {
           std::max(1, int(std::lround(double(src_h) * ratio)))};
 }
 
+static void project_flux2_latent_rgb(const float* z0, int h, int w, std::uint8_t* rgb_out) {
+  const std::size_t hw = std::size_t(h) * std::size_t(w);
+  std::array<std::size_t, 9> at{};
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      for (int k = 0; k < 9; ++k) {
+        at[std::size_t(k)] = std::size_t(std::clamp(y + k / 3 - 1, 0, h - 1)) * std::size_t(w) +
+                             std::size_t(std::clamp(x + k % 3 - 1, 0, w - 1));
+      }
+      for (int rgb = 0; rgb < 3; ++rgb) {
+        const float* weight = k_flux2_latent_to_rgb[rgb];
+        float v = k_flux2_latent_to_rgb_bias[rgb];
+        for (int c = 0; c < k_flux2_latent_rgb_channels; ++c) {
+          const float* plane = z0 + std::size_t(c) * hw;
+          for (int k = 0; k < 9; ++k) v += *weight++ * plane[at[std::size_t(k)]];
+        }
+        rgb_out[(std::size_t(y) * std::size_t(w) + std::size_t(x)) * 3 + std::size_t(rgb)] =
+            static_cast<std::uint8_t>(std::clamp(v, 0.0f, 255.0f) + 0.5f);
+      }
+    }
+  }
+}
+
 bool project_latent_rgb(const float* z0, int channels, int video_h, int video_w, std::uint8_t* rgb_out) {
-  if (!z0 || !rgb_out || video_h <= 0 || video_w <= 0 || channels != k_latent_rgb_channels) return false;
+  if (!z0 || !rgb_out || video_h <= 0 || video_w <= 0 || !has_latent_rgb(channels)) return false;
+  if (channels == k_flux2_latent_rgb_channels) {
+    project_flux2_latent_rgb(z0, video_h, video_w, rgb_out);
+    return true;
+  }
   const std::size_t hw = std::size_t(video_h) * std::size_t(video_w);
   for (std::size_t idx = 0; idx < hw; ++idx) {
     for (int rgb = 0; rgb < 3; ++rgb) {

@@ -47,7 +47,7 @@ void ServePreviewCapture::finish() noexcept {
 void ServePreviewCapture::prepare_sample_buffers(const tela_progress_event& ev) {
   const int channels = ev.latent_channels;
   const std::size_t latent_floats =
-      (channels == k_latent_rgb_channels && ev.video_h > 0 && ev.video_w > 0)
+      (has_latent_rgb(channels) && ev.video_h > 0 && ev.video_w > 0)
           ? (std::size_t(channels) * std::size_t(ev.video_h) * std::size_t(ev.video_w))
           : 0;
   const std::size_t rgb_bytes =
@@ -156,7 +156,7 @@ void ServePreviewCapture::handle_frame_event(const tela_progress_event& ev) {
   const bool has_rgb = (ev.decoded_rgb != nullptr && ev.decoded_w > 0 && ev.decoded_h > 0);
   const int channels = ev.latent_channels;
   const bool has_latent = (!has_rgb && ev.denoised != nullptr && ev.video_t > 0 && ev.video_h > 0 && ev.video_w > 0 &&
-                           channels == k_latent_rgb_channels);
+                           has_latent_rgb(channels));
   if (!has_rgb && !has_latent) return;
 
   if (!ev.is_device && has_latent) {

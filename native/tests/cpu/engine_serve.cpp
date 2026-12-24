@@ -30,6 +30,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -519,9 +520,9 @@ void test_openai_images_generations_and_edits() {
   require(bad_fmt && bad_fmt->status == 400 && nlohmann::json::parse(bad_fmt->body)["error"]["param"] == "output_format",
           "invalid output_format rejected with 400");
 
-  const auto bad_stream = cli_http.Post("/v1/images/generations", R"({"prompt":"x","stream":true})", "application/json");
+  const auto bad_stream = cli_http.Post("/v1/images/generations", R"({"prompt":"x","stream":"yes"})", "application/json");
   require(bad_stream && bad_stream->status == 400 && nlohmann::json::parse(bad_stream->body)["error"]["param"] == "stream",
-          "stream=true rejected with 400");
+          "non-boolean stream rejected with 400");
 
   const int before_unknown = render_calls.load();
   const auto unk_model = cli_http.Post("/v1/images/generations", R"({"prompt":"x","model":"no-such-ckpt"})", "application/json");
@@ -1554,6 +1555,169 @@ void test_torture_abrupt_sse_disconnects() {
     release = true;
   }
   cv.notify_all();
+  server.stop();
+}
+
+void test_image_streaming_and_disconnect_cancel() {
+  TempDir tmp("serve_image_stream");
+  std::mutex mu;
+  std::condition_variable cv;
+  bool cancelled = false;
+  int entered = 0, stopped = 0;
+  std::atomic<bool> endless{false};
+  const auto png = std::make_shared<const std::string>("preview");
+
+  cli::RenderBackend backend;
+  backend.default_model = "image-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.cancel = [&] {
+    { std::lock_guard<std::mutex> lk(mu); cancelled = true; }
+    cv.notify_all();
+  };
+  backend.render_with_preview = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress,
+                                    const cli::PreviewFn& on_preview) -> cli::RenderResult {
+    if (spec.prompt == "invalid") throw engine::ValidationError("bad \xff path", "size");
+    { std::lock_guard<std::mutex> lk(mu); cancelled = false; ++entered; }
+    for (int step = 0; endless || step < 4; ++step) {
+      if (on_preview) on_preview(cli::PreviewFrame{png, step % 4, 4, 8, 8, std::uint64_t(step)});
+      if (on_progress) on_progress(step);
+      std::unique_lock<std::mutex> lk(mu);
+      if (endless) cv.wait_for(lk, std::chrono::milliseconds(5), [&] { return cancelled; });
+      if (cancelled) {
+        ++stopped;
+        cv.notify_all();
+        throw std::runtime_error("cancelled");
+      }
+    }
+    std::ofstream(spec.out, std::ios::binary) << "final";
+    cli::RenderResult r;
+    r.out = spec.out, r.width = 64, r.height = 32;
+    return r;
+  };
+  const auto render_with_preview = backend.render_with_preview;
+  backend.render = [render_with_preview](const cli::RenderSpec& spec, const cli::ProgressFn& p) {
+    return render_with_preview(spec, p, {});
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  httplib::Client c("127.0.0.1", server.port());
+  auto events = [](const std::string& body) {
+    std::vector<nlohmann::json> out;
+    for (std::size_t at = 0; (at = body.find("data: ", at)) != std::string::npos;) {
+      const std::size_t end = body.find('\n', at);
+      out.push_back(nlohmann::json::parse(body.substr(at + 6, end - at - 6)));
+      at = end;
+    }
+    return out;
+  };
+
+  const auto all = c.Post("/v1/images/generations", R"({"prompt":"x","stream":true,"partial_images":4})", "application/json");
+  require(all && all->status == 200 && all->get_header_value("Content-Type").starts_with("text/event-stream"),
+          "streamed image answers with an event stream");
+  const auto ev = events(all->body);
+  require(ev.size() == 5, "four partial images and a final one, got " + std::to_string(ev.size()));
+  for (int i = 0; i < 4; ++i)
+    require(ev[i]["type"] == "image_generation.partial_image" && ev[i]["partial_image_index"] == i && ev[i]["step"] == i + 1 &&
+                ev[i]["steps"] == 4 && ev[i]["b64_json"] == cli::base64::encode("preview"),
+            "partial image " + std::to_string(i));
+  require(ev[4]["type"] == "image_generation.completed" && ev[4]["b64_json"] == cli::base64::encode("final") &&
+              ev[4]["size"] == "64x32",
+          "completed event carries the image");
+
+  const auto two = c.Post("/v1/images/generations", R"({"prompt":"x","stream":true,"partial_images":2})", "application/json");
+  require(two && events(two->body).size() == 3, "partial_images limits the previews");
+  const auto none = c.Post("/v1/images/generations", R"({"prompt":"x","stream":true})", "application/json");
+  require(none && events(none->body).size() == 1, "no previews unless asked for");
+  const auto plain = c.Post("/v1/images/generations", R"({"prompt":"x","partial_images":2})", "application/json");
+  require(plain && plain->status == 200 && nlohmann::json::parse(plain->body)["data"][0]["b64_json"] == cli::base64::encode("final"),
+          "without stream the answer is unchanged");
+  for (const auto& [body, param] : {std::pair{R"({"prompt":"x","stream":true,"n":2})", "n"},
+                                    std::pair{R"({"prompt":"x","stream":true,"response_format":"url"})", "response_format"},
+                                    std::pair{R"({"prompt":"x","stream":true,"partial_images":65})", "partial_images"}}) {
+    const auto r = c.Post("/v1/images/generations", body, "application/json");
+    require(r && r->status == 400 && nlohmann::json::parse(r->body)["error"]["param"] == param,
+            std::string("streamed request rejected on ") + param);
+  }
+
+  const httplib::UploadFormDataItems edit{{"prompt", "x", {}, {}}, {"stream", "true", {}, {}}, {"partial_images", "4", {}, {}},
+                                          {"image", "rgb", "ref.png", "image/png"}};
+  const auto edited = c.Post("/v1/images/edits", edit);
+  require(edited && edited->status == 200 && events(edited->body).size() == 5 &&
+              events(edited->body)[0]["type"] == "image_edit.partial_image" &&
+              events(edited->body)[4]["type"] == "image_edit.completed",
+          "multipart edits stream with their own event names");
+
+  const auto invalid = c.Post("/v1/images/generations", R"({"prompt":"invalid","stream":true})", "application/json");
+  require(invalid && events(invalid->body).size() == 1, "a failed stream ends with one event");
+  const auto failure = events(invalid->body)[0];
+  require(failure["type"] == "error" && failure["error"]["param"] == "size" &&
+              failure["error"]["type"] == "invalid_request_error",
+          "validation errors keep their status and parameter: " + failure.dump());
+
+  endless = true;
+  for (const char* body : {R"({"prompt":"x"})", R"({"prompt":"x","stream":true,"partial_images":4})"}) {
+    int seen = 0, done = 0;
+    { std::lock_guard<std::mutex> lk(mu); seen = entered, done = stopped; }
+    std::thread caller([&] {
+      httplib::Client gone("127.0.0.1", server.port());
+      gone.set_read_timeout(0, 200000);
+      if (std::string_view(body).find("stream") == std::string_view::npos) {
+        (void)gone.Post("/v1/images/generations", body, "application/json");
+      } else {
+        (void)gone.Post("/v1/images/generations", httplib::Headers{}, body, "application/json",
+                        [](const char*, std::size_t) { return false; });
+      }
+    });
+    caller.join();
+    std::unique_lock<std::mutex> lk(mu);
+    require(cv.wait_for(lk, std::chrono::seconds(10), [&] { return stopped == done + 1; }) && entered == seen + 1,
+            std::string("render stops when the caller leaves: ") + body);
+  }
+  endless = false;
+  const auto after = c.Post("/v1/images/generations", R"({"prompt":"x"})", "application/json");
+  require(after && after->status == 200, "the next render is unaffected");
+  server.stop();
+}
+
+void test_image_stream_survives_a_stalled_reader() {
+  TempDir tmp("serve_image_stall");
+  const auto png = std::make_shared<const std::string>(1 << 20, 'p');
+  std::promise<void> rendered;
+  cli::RenderBackend backend;
+  backend.default_model = "image-test";
+  backend.work_dir = tmp.dir / "work";
+  backend.render_with_preview = [&](const cli::RenderSpec& spec, const cli::ProgressFn&,
+                                    const cli::PreviewFn& on_preview) -> cli::RenderResult {
+    for (int step = 0; step < 32; ++step) on_preview(cli::PreviewFrame{png, step, 32, 8, 8, std::uint64_t(step)});
+    std::ofstream(spec.out, std::ios::binary) << "final";
+    rendered.set_value();
+    cli::RenderResult r;
+    r.out = spec.out, r.width = 64, r.height = 32;
+    return r;
+  };
+  backend.render = [](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    write_bytes(spec.out, "plain");
+    return {.out = spec.out};
+  };
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+
+  bool finished_while_stalled = false, first = true;
+  std::string body;
+  httplib::Client reader("127.0.0.1", server.port());
+  const auto res = reader.Post("/v1/images/generations", httplib::Headers{}, R"({"prompt":"x","stream":true,"partial_images":32})",
+                               "application/json", [&](const char* data, std::size_t len) {
+                                 if (std::exchange(first, false))
+                                   finished_while_stalled = rendered.get_future().wait_for(std::chrono::seconds(20)) ==
+                                                            std::future_status::ready;
+                                 body.append(data, len);
+                                 return true;
+                               });
+  require(finished_while_stalled, "a reader that stops reading does not hold up the render");
+  require(res && res->status == 200 && body.ends_with("\n\n") &&
+              body.find("event: image_generation.completed") != std::string::npos,
+          "the stalled reader still gets every event");
   server.stop();
 }
 
@@ -3346,6 +3510,8 @@ int main() {
     test_controlnet_http_preflight();
     test_structured_refs_inpaint_and_refmods();
     test_torture_abrupt_sse_disconnects();
+    test_image_streaming_and_disconnect_cancel();
+    test_image_stream_survives_a_stalled_reader();
     test_torture_stop_with_active_sse_and_queued_jobs();
     test_torture_concurrent_images_and_delete_videos();
     test_torture_cancel_during_set_and_needs_reconfigure();

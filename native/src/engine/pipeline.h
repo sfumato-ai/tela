@@ -266,6 +266,11 @@ struct ProgressMeta {
   double encode_ms = -1.0;
   double dit_ms = -1.0;
   double decode_ms = -1.0;
+  // layout: host planar [latent_channels, 1, latent_h, latent_w], set on TELA_STAGE_STEP_X0 only
+  const float* denoised = nullptr;
+  int latent_channels = 0;
+  int latent_h = 0;
+  int latent_w = 0;
 };
 
 inline void emit_progress(tela_progress_fn fn, void* ctx, tela_stage stage, int step = 0, int steps = 0, int block = 0,
@@ -292,6 +297,13 @@ inline void emit_progress(tela_progress_fn fn, void* ctx, tela_stage stage, int 
   ev.dit_ms = meta.dit_ms;
   ev.decode_ms = meta.decode_ms;
   ev.cuda_stream = cuda_stream;
+  if (meta.denoised) {
+    ev.denoised = meta.denoised;
+    ev.latent_channels = meta.latent_channels;
+    ev.video_t = 1;
+    ev.video_h = meta.latent_h;
+    ev.video_w = meta.latent_w;
+  }
   fn(ctx, &ev);
 }
 
