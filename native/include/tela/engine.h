@@ -131,7 +131,7 @@ typedef struct tela_progress_event {
   size_t stream_bytes;             // streamed weight bytes per step when resident_blocks < total_blocks
   double stage_ms;                 // elapsed ms for the completed stage / step
   double encode_ms, dit_ms, decode_ms;  // < 0 until the stage completes
-  const float* denoised;           // TELA_STAGE_STEP_X0: planar [24, video_t, video_h, video_w] normalized float32
+  const float* denoised;           // TELA_STAGE_STEP_X0: planar [latent_channels, video_t, video_h, video_w] float32
   int is_device;                   // TELA_STAGE_STEP_X0: 1 if denoised is on GPU, 0 if host
   void* cuda_stream;               // active cudaStream_t
   const char* label;               // optional sub-stage / calibration cache key label

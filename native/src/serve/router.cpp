@@ -440,14 +440,17 @@ auto RenderRouter::run_sync_render(const std::shared_ptr<SyncCancelToken>& token
 }
 
 ImageRenderResult RenderRouter::run_sync_image(const ImageRenderRequest& request,
-                                               const std::shared_ptr<SyncCancelToken>& token) {
+                                               const std::shared_ptr<SyncCancelToken>& token,
+                                               const PreviewFn& on_preview) {
     if (backend_.render_image) {
-        return run_sync_render(token, [&](const RenderContext& ctx) {
+        return run_sync_render(token, [&](RenderContext& ctx) {
+            ctx.on_preview = on_preview;
             return backend_.render_image(request, ctx);
         });
     }
     if (!backend_.render) throw ServeError(500, "render backend not configured");
-    return run_sync_render(token, [&](const RenderContext& ctx) {
+    return run_sync_render(token, [&](RenderContext& ctx) {
+        ctx.on_preview = on_preview;
         const cli::RenderResult rr = backend_.render(request.spec, ctx);
         return ImageRenderResult{
             rr.width, rr.height,
