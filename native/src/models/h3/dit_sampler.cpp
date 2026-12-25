@@ -1,5 +1,6 @@
 #include "models/h3/dit_sampler_internal.h"
 #include "models/h3/controlnet.h"
+#include "models/h3/tst.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -912,6 +913,10 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
     slots.add(b.plan_scratch,
               max_over_layouts(*request, s.has_cfg, [&](const layout::Layout& l) { return plan::scratch_bytes(mode_attn, l.plan, heads); }),
               attention_in, attend);
+    if (request->tst_tau > 0.f && request->video_t >= 2)
+      slots.add(b.tst_scratch, tst::workspace_bytes(heads, request->video_t), attention_in, attend);
+    else
+      b.tst_scratch = nullptr;
   }
   slots.add(b.attn, std::size_t(s.rows) * inner, attend, attention_out);
   slots.add(b.y, std::size_t(sc.needs_full_y ? s.rows : s.text) * hidden, attention_out, mlp);

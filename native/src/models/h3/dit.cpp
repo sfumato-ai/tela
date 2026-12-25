@@ -5,6 +5,7 @@
 #include "models/h3/controlnet.h"
 #include "models/h3/hessian.h"
 #include "models/h3/qkv.h"
+#include "models/h3/tst.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/dit_sampler_internal.h"
 
@@ -229,9 +230,17 @@ std::span<const lora::Factors> rebase_branch_span(std::span<const lora::Factors>
   return {dst.data() + begin, src.size()};
 }
 
+struct TstPass {
+  tst::VideoSpan video{};
+  tst::Workspace ws{};
+  float tau = 0.f;
+  bool active() const noexcept { return tau > 0.f && video.active() && ws.q_sum != nullptr; }
+};
+
 void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position& at, const plan::Settings& attention,
                           const attn::Rows& rows, const nn::AdaNorm& norm1, nn::Tensor<__nv_bfloat16> h,
-                          const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac) {
+                          const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac,
+                          const TstPass* tst_pass = nullptr) {
   const gpu::Precision& precision = model.profile.precision;
   Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
@@ -327,6 +336,11 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
     QkvGroup qkv_sub{};
     if (G > 1) qkv_sub.slice(qkv_lin, d0, g_dim, br_sub);
 
+    const float tst_tau_eff =
+        (tst_pass && tst_pass->active()) ? tst::effective_tau(tst_pass->tau, at.block, at.blocks, at.step, at.steps)
+                                         : 0.f;
+    if (tst_tau_eff > 0.f) tst::reset_accumulators(tst_pass->ws, g_heads, tst_pass->video.frames, stream);
+
     auto feed_chunks = [&](auto&& consume_chunk, auto&& consume_tail) {
       perf::Range nvtx_lin("linear");
       for (int r0 = 0; r0 < n; r0 += b.qkv_chunk) {
@@ -349,6 +363,9 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
           attn::chunked::extract_reuse_kv_chunk(view, block.k_norm, b.rope, eps, r0, len, tail_begin, total_rows,
                                                 g_heads, reuse_store, stream, heads, h0);
         consume_chunk(view, r0, len);
+        if (tst_tau_eff > 0.f)
+          tst::accumulate_chunk(view, block.q_norm, block.k_norm, b.rope, eps, r0, len, tst_pass->video, g_heads,
+                                tst_pass->ws, stream);
       }
       if (reuse_load) consume_tail(reuse_load);
     };
@@ -362,6 +379,12 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
                     attn::chunked::dense_consume_chunk(dctx, qkv, r0, len, stream);
                   },
                   [&](const __nv_bfloat16* tail) { attn::chunked::dense_consume_reuse_tail(dctx, tail, stream); });
+      if (tst_tau_eff > 0.f) {
+        tst::compute_gamma(tst_pass->ws, g_heads, tst_pass->video.frames, tst_pass->video.rows_per_frame, tst_tau_eff,
+                           stream);
+        tst::scale_dense_q_scale(dctx.ops.q_scale, dctx.dense_inv, total_rows, g_heads, tst_pass->video.begin,
+                                 tst_pass->video.end(), tst_pass->ws.gamma, stream);
+      }
       perf::Range nvtx_attn("attention");
       attn::chunked::dense_finish_and_run(dctx, dense_shape, g_out, stream, heads);
     } else {
@@ -377,6 +400,16 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
                     attn::chunked::spark_consume_chunk(sctx, qkv, r0, len, stream);
                   },
                   [&](const __nv_bfloat16* tail) { attn::chunked::spark_consume_reuse_tail(sctx, tail, stream); });
+      if (tst_tau_eff > 0.f) {
+        tst::compute_gamma(tst_pass->ws, g_heads, tst_pass->video.frames, tst_pass->video.rows_per_frame, tst_tau_eff,
+                           stream);
+        if (sctx.mode == attn::chunked::SparkMode::odd_direct)
+          tst::scale_spark_ordered_q_scale(sctx.b.q_scale, sctx.inv_q, total_rows, g_heads, tst_pass->video.begin,
+                                           tst_pass->video.end(), tst_pass->ws.gamma, stream);
+        else
+          tst::scale_spark_eng_q_scale(sctx.q_scale_eng, g_heads, tst_pass->video.begin, tst_pass->video.end(),
+                                       tst_pass->ws.gamma, stream);
+      }
       perf::Range nvtx_attn("attention");
       if (!want_reuse) {
         attn::chunked::spark_even_reblock(sctx, stream);
@@ -402,7 +435,8 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
 
 void run_full_attn(Model& model, const Block& block, const plan::Position& at, const plan::Settings& attention,
                    const attn::Rows& rows, const nn::AdaNorm& norm1, nn::Tensor<__nv_bfloat16> h,
-                   const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac) {
+                   const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac,
+                   const TstPass* tst_pass = nullptr) {
   const gpu::Precision& precision = model.profile.precision;
   const Buffers& b = model.buffers;
   const cudaStream_t stream = ac.stream;
@@ -423,6 +457,31 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   perf::Range nvtx_attn("attention");
   const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
   if (plan.keys != attn::Keys::all) args.path = precision.sparse;
+  const float tst_tau_eff =
+      (tst_pass && tst_pass->active()) ? tst::effective_tau(tst_pass->tau, at.block, at.blocks, at.step, at.steps)
+                                       : 0.f;
+  if (tst_tau_eff > 0.f) {
+    tst::reset_accumulators(tst_pass->ws, heads, tst_pass->video.frames, stream);
+    tst::accumulate_chunk(attn::chunked::QkvChunkView::interleaved(qkv_full.data, heads), block.q_norm, block.k_norm,
+                          b.rope, eps, 0, rows.active_rows, tst_pass->video, heads, tst_pass->ws, stream);
+    tst::compute_gamma(tst_pass->ws, heads, tst_pass->video.frames, tst_pass->video.rows_per_frame, tst_tau_eff,
+                       stream);
+    if (plan.keys == attn::Keys::all) {
+      tst::norm_rope_scale_qkv_inplace(qkv_full.data, block.q_norm, block.k_norm, b.rope, eps, rows.active_rows, heads,
+                                       tst_pass->video.begin, tst_pass->video.end(), tst_pass->ws.gamma, stream);
+      const long long width = 1LL * heads * head_dim;
+      args.q = qkv_full.data;
+      args.k = qkv_full.data + width;
+      args.v = qkv_full.data + 2 * width;
+      args.q_row_stride = 3 * width;
+      args.kv_row_stride = 3 * width;
+      args.qkv = nullptr;
+    } else {
+      args.tst_gamma = tst_pass->ws.gamma;
+      args.tst_video_begin = tst_pass->video.begin;
+      args.tst_video_end = tst_pass->video.end();
+    }
+  }
   attn::attend(args, plan, stream);
   plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
 }
@@ -475,7 +534,7 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
                     const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base,
-                    LiteCaPass* liteca = nullptr);
+                    LiteCaPass* liteca = nullptr, const TstPass* tst_pass = nullptr);
 
 void run_dit_blocks_eager(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
                           float sigma, const Modulation& mod, const plan::Settings& attention, bool allow_block_progress,
@@ -483,6 +542,15 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
   const layout::Layout& layout = *view.layout;
+  TstPass tst_pass{};
+  if (request.tst_tau > 0.f && b.tst_scratch != nullptr) {
+    tst_pass.video = tst::find_video_span(layout);
+    if (tst_pass.video.active()) {
+      tst_pass.ws = tst::Workspace::bind(b.tst_scratch, heads, tst_pass.video.frames);
+      tst_pass.tau = request.tst_tau;
+    }
+  }
+  const TstPass* tst_ptr = tst_pass.active() ? &tst_pass : nullptr;
   const bool control = controlnet::is_on(request, sigma);
   if (skip_block_mask != 0 && control)
     throw std::logic_error("evaluate: SLG layer skipping cannot be combined with ControlNet");
@@ -513,10 +581,10 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
         }
       }
     } else if (block < model.resident_blocks) {
-      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca);
+      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca, tst_ptr);
     } else if (linear_2slot) {
       const int p_base = (block - model.resident_blocks) * 4;
-      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca);
+      run_block_impl(model, w.blocks[block], at, mod, attention, b.h, stream, &layout, &*ring, p_base, liteca, tst_ptr);
     } else {
       auto guard = ring->lease(block - model.resident_blocks);
       Block local =
@@ -528,7 +596,7 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
         for (int j = 0; j < 4; ++j)
           local.branch[j] = rebase_branch_span(w.blocks[block].branch[j], br_old, br_new, model.branch_rebase_buf);
       }
-      run_block_impl(model, local, at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca);
+      run_block_impl(model, local, at, mod, attention, b.h, stream, &layout, nullptr, 0, liteca, tst_ptr);
     }
     if (control) controlnet::inject(model, request, block, at, mod, layout, stream);
     gpu::pace(stream);
@@ -1029,7 +1097,8 @@ namespace {
 
 void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
-                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base, LiteCaPass* liteca) {
+                    const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base, LiteCaPass* liteca,
+                    const TstPass* tst_pass) {
   Buffers& b = model.buffers;
   const Weights& w = model.weights;
   const gpu::Precision& precision = model.profile.precision;
@@ -1109,9 +1178,9 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   {
     nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, block_tap, true);
     if (b.qkv_chunk > 0 && fused_quant)
-      run_qkv_chunked_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
+      run_qkv_chunked_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac, tst_pass);
     else
-      run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
+      run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac, tst_pass);
   }
   g0.release();
 

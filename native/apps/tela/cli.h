@@ -22,7 +22,7 @@ inline std::string usage_text() {
       "                   [--first-frame <path>] [--last-frame <path>] [--extend <path>[:<frames>][:at=<idx>][:head|:tail][:no-audio][:soft] ...] --prompt <text|@file> [--prompt-neg <text|@file>]\n"
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
       "                   [--sampler <lcm|euler|piflow|res_multistep|res_2s|er_sde|euler_ancestral|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
-      "                   [--guidance off|linear|zero-star[:zero-init]|apg[:eta[:norm_thresh[:momentum]]]|tcfg|norm=<f>[:pre|:post],...] [--slg off|<blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]]\n"
+      "                   [--guidance off|linear|zero-star[:zero-init]|apg[:eta[:norm_thresh[:momentum]]]|tcfg|norm=<f>[:pre|:post],...] [--slg off|<blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]] [--tst off|<tau>]\n"
       "                   [--spectral [off|on[:<delta>[:<min_scale>]|:<schedule>]|speed[:<delta>[:<min_scale>]|:<schedule>]]]\n"
       "                   [--audio forced|generate|none|<path>[:<start>-<end>]]\n"
       "                   [--lora none|file[:s[:fold|branch|ref]]] [--dial none|<name|path>[:strength[:hold]] ...]\n"

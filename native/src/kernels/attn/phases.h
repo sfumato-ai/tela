@@ -92,6 +92,8 @@ struct SparkArgs {
   float topk = 0;
   const std::int32_t* query_permutation = nullptr;
   const std::int32_t* key_permutation = nullptr;
+  const float* tst_gamma = nullptr;
+  int tst_video_begin = 0, tst_video_end = 0;
 };
 
 std::size_t spark_bytes(int rows, int heads);

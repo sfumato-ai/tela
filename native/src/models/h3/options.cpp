@@ -566,6 +566,16 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     apply_guidance(options.pack.guidance, key, value);
   } else if (key == "slg") {
     apply_slg(options.pack.guidance, key, value);
+  } else if (key == "tst") {
+    const std::string low = ascii_lower(trim(value));
+    if (low.empty() || low == "off" || low == "none" || low == "false") {
+      options.pack.tst_tau = 0.f;
+    } else {
+      const float tau = number<float>(key, value, value);
+      if (!(std::isfinite(tau) && tau >= 0.f && tau <= 2.f))
+        fail(key, value, "must be off or a finite number in [0, 2]");
+      options.pack.tst_tau = tau;
+    }
   } else if (key == "av-lambda") {
     const float lam = number<float>(key, value, value);
     if (!(std::isfinite(lam) && lam >= 0.f)) fail(key, value, "must be a finite number >= 0");
@@ -699,6 +709,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"dub", K::media_input, H::upload_only},
       {"guidance", K::text, H::allow},
       {"slg", K::text, H::allow},
+      {"tst", K::text, H::allow},
       {"av-lambda", K::number, H::deny},
       {"keep-int8-blocks", K::text, H::deny},
       {"spark", K::flag, H::allow},

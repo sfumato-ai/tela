@@ -331,6 +331,7 @@ add_library(tela_h3_dit STATIC
   src/models/h3/kernels/dit_embed.cu
   src/models/h3/kernels/liteca_gate.cu
   src/models/h3/kernels/dwd_kernels.cu
+  src/models/h3/kernels/tst.cu
 )
 target_link_libraries(tela_h3_dit PUBLIC tela_common)
 target_include_directories(tela_h3_dit SYSTEM PRIVATE third_party)
@@ -988,6 +989,7 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu tela_gpu)
   tela_add_test(l0 h3_latent_upscaler tests/l0/latent_upscaler_gpu.cu tela_h3_latent_upscaler)
   tela_add_test(l0 guidance_kernels tests/l0/guidance_kernels.cpp tela_common)
+  tela_add_test(l0 h3_tst tests/l0/h3_tst.cu tela_h3_dit)
   tela_add_test(l0 wan_vae_ops tests/l0/wan_vae_ops.cpp tela_wan_vae)
   tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
   tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)

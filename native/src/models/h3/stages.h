@@ -184,6 +184,7 @@ struct PackSettings {
   bool is_facefix = false;
   bool is_lock_video = false;
   model::GuidanceConfig guidance;
+  float tst_tau = 0.f;
   std::vector<float> dial_shift;
 
   bool is_prompt_sheet(std::size_t i) const noexcept {

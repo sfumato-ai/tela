@@ -29,7 +29,9 @@ void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaSt
   if (overlaps(args.out, out_bytes, args.qkv, qkv_bytes) || overlaps(args.out, out_bytes, args.workspace, need))
     throw std::runtime_error("attend: routed out overlaps qkv or workspace");
   const SparkArgs spark{.rows = args.rows, .heads = args.heads, .video_tokens = plan.sparse_rows, .topk = plan.topk,
-                        .query_permutation = plan.query_permutation, .key_permutation = plan.key_permutation};
+                        .query_permutation = plan.query_permutation, .key_permutation = plan.key_permutation,
+                        .tst_gamma = args.tst_gamma, .tst_video_begin = args.tst_video_begin,
+                        .tst_video_end = args.tst_video_end};
   spark::run_spark_ordered(src, spark, plan.order, args.workspace, args.out, args.path, stream);
 }
 

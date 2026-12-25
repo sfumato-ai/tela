@@ -40,7 +40,8 @@ namespace tela::liteca { class Cache; }
 namespace tela::model {
 
 inline constexpr perf::OffReason k_off_rows_le_32k{"rows<=32k", false}, k_off_ref_lora{"ref_lora", false},
-    k_off_slg{"slg", false}, k_off_spectral_trace{"spectral_trace", false}, k_off_controlnet{"controlnet", false},
+    k_off_slg{"slg", false}, k_off_tst{"tst", false}, k_off_spectral_trace{"spectral_trace", false},
+    k_off_controlnet{"controlnet", false},
     k_off_reuse_cache{"reuse_cache", false}, k_off_liteca{"liteca", false};
 inline constexpr perf::OffReason k_off_spark_reblock{"spark_reblock", true},
     k_off_streamed_branch{"streamed_branch", true};
@@ -84,6 +85,7 @@ struct Request {
   layout::Layout layout_uncond;
   float cfg_scale = 0.f;
   GuidanceConfig guidance;
+  float tst_tau = 0.f;
   std::filesystem::path dwd_adapter;
   float keyframe_until = 0.f;
   layout::Layout layout_no_kf;
@@ -288,6 +290,7 @@ struct Buffers {
   bool video_locked = false;
   float* spectral_eps = nullptr;
   void* spectral_scratch = nullptr;
+  void* tst_scratch = nullptr;
   double *ring_cross = nullptr, *ring_power = nullptr;
   int* ring_counts = nullptr;
   int ring_capacity = 0;

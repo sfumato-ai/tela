@@ -729,6 +729,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
 
   r.sampler = settings.sampler;
   r.guidance = settings.guidance;
+  r.tst_tau = settings.tst_tau;
   const int noises = model::noise_count(settings.sampler, r.sigmas);
   const int audio_noise_offset = resume_audio_state ? settings.resume_step : 0;
   for (int i = 0; i < noises; ++i) {

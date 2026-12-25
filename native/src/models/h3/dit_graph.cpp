@@ -166,6 +166,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
                            const plan::Settings& attention, cudaStream_t stream, std::uint64_t skip_block_mask) {
   if (attention.cuda_graph == plan::CudaGraph::off) return {false, perf::k_off_user};
   if (skip_block_mask != 0) return {false, k_off_slg};
+  if (request.tst_tau > 0.f) return {false, k_off_tst};
   if (gpu::is_paced()) return {false, perf::k_off_gpu_limit};
   if (model.hessian_capture != nullptr) return {false, nn::k_off_hessian_capture};
   if (stream == nullptr) return {false, perf::k_off_default_stream};

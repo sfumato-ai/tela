@@ -77,6 +77,8 @@ struct Args {
   const __nv_bfloat16* v = nullptr;
   long long q_row_stride = 0, kv_row_stride = 0;
   int kv_rows = 0;
+  const float* tst_gamma = nullptr;
+  int tst_video_begin = 0, tst_video_end = 0;
 };
 
 std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows = 0);

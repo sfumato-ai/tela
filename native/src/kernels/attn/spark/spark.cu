@@ -3,6 +3,7 @@
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
+#include "kernels/attn/spark/layout.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,16 @@
 
 namespace tela::attn {
 namespace {
+
+__global__ void scale_spark_q_scale_kernel(float* q_scale, const std::int32_t* query_perm, const std::int32_t* order,
+                                           int rows, int heads, int video_tokens, int video_begin, int video_end,
+                                           const float* gamma) {
+  const int pos = blockIdx.x * blockDim.x + threadIdx.x;
+  const int h = blockIdx.y;
+  if (pos >= rows || h >= heads) return;
+  const int e = spark::map_row(pos, query_perm, order, rows, video_tokens, h);
+  if (e >= video_begin && e < video_end) q_scale[std::size_t(h) * rows + pos] *= gamma[h];
+}
 
 using spark::Buffers;
 using spark::Dims;
@@ -109,6 +120,12 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
   if (src.input == Input::qkv) {
     CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));
     quantize_qkv_fast(src, dims, a.query_permutation, order, b, stream);
+    if (a.tst_gamma && a.tst_video_end > a.tst_video_begin) {
+      scale_spark_q_scale_kernel<<<dim3(div_up(dims.rows, 256), dims.heads), 256, 0, stream>>>(
+          b.q_scale, a.query_permutation, order, dims.rows, dims.heads, dims.video_tokens, a.tst_video_begin,
+          a.tst_video_end, a.tst_gamma);
+      CUDA_CHECK(cudaGetLastError());
+    }
     quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, true);
   } else {
     quantize(src, dims, a.query_permutation, a.key_permutation, order, b, stream);
