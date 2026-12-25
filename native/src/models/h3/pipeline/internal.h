@@ -150,6 +150,16 @@ ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options&
                              const gpu::Precision& next_precision, const std::vector<lora::File>& cur_eff,
                              const std::vector<lora::File>& next_eff);
 
+struct RefTokenPlan {
+  bool has_guide = false;
+  bool is_pcrg = false;
+  bool run_gaze = false;
+  bool pass_vlm_gazes = false;
+};
+
+RefTokenPlan plan_ref_tokens(const engine::Geometry& g, const engine::CodecOpsdSettings& settings,
+                             bool is_windowed) noexcept;
+
 void check_inputs(const tela_inputs& in);
 engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
                                    std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,

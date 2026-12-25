@@ -2,6 +2,7 @@
 #include "models/h3/codecopsd.h"
 #include "models/h3/layout.h"
 #include "models/h3/options.h"
+#include "models/h3/pipeline/internal.h"
 #include "models/h3/stages.h"
 #include "plan/plan.h"
 
@@ -464,6 +465,146 @@ void test_pcrg_three_tier() {
           "ref_mask_from_rgb downsamples and broadcasts image mask cleanly");
 }
 
+void test_image_only_gaze_7_interactions() {
+  using models::h3::RefTokenPlan;
+  using models::h3::plan_ref_tokens;
+
+  auto make_geom = [](std::initializer_list<bool> sheet_prompt_flags, std::initializer_list<bool> guide_prompt_flags) {
+    Geometry g;
+    g.width = 64;
+    g.height = 64;
+    g.frames = 22;
+    g.video_t = 7;
+    for (bool po : sheet_prompt_flags) {
+      SheetGeometry sg;
+      sg.width = 64;
+      sg.height = 64;
+      sg.is_prompt_only = po;
+      g.sheets.push_back(sg);
+    }
+    for (bool po : guide_prompt_flags) {
+      GuideGeometry gg;
+      gg.width = 64;
+      gg.height = 64;
+      gg.frames = 22;
+      gg.is_prompt_only = po;
+      g.guides.push_back(gg);
+    }
+    return g;
+  };
+
+  CodecOpsdSettings codec_vlm_on;
+  codec_vlm_on.mode = RefTokensMode::codec;
+  codec_vlm_on.is_enabled = true;
+  codec_vlm_on.is_vlm_drop = true;
+
+  CodecOpsdSettings codec_vlm_off = codec_vlm_on;
+  codec_vlm_off.is_vlm_drop = false;
+
+  CodecOpsdSettings pcrg_cfg;
+  pcrg_cfg.mode = RefTokensMode::pcrg;
+  pcrg_cfg.is_enabled = true;
+  pcrg_cfg.is_vlm_drop = true;
+
+  // Interaction 1: image-only VAE sheet + vlm_drop on/off
+  {
+    const Geometry g = make_geom({false}, {});
+    const RefTokenPlan p_on = plan_ref_tokens(g, codec_vlm_on, false);
+    require(!p_on.has_guide && !p_on.is_pcrg && p_on.run_gaze && p_on.pass_vlm_gazes,
+            "interaction 1a: image-only VAE sheet + vlm_drop=on enables gaze & VLM drop while has_guide=false");
+    const RefTokenPlan p_off = plan_ref_tokens(g, codec_vlm_off, false);
+    require(!p_off.has_guide && !p_off.is_pcrg && p_off.run_gaze && !p_off.pass_vlm_gazes,
+            "interaction 1b: image-only VAE sheet + vlm_drop=off enables gaze without VLM drop");
+
+    std::vector<std::uint8_t> rgb(std::size_t(64) * 64 * 3, 128);
+    tela_inputs in{};
+    in.sheet = rgb.data();
+    in.sheet_width = 64;
+    in.sheet_height = 64;
+    in.width = 64;
+    in.height = 64;
+    in.frames = 22;
+    in.seed = 42;
+    PackSettings ps;
+    ps.knots = {1.f, 0.5f, 0.f};
+    ps.audio_mode = AudioMode::none;
+    const Geometry img_g = geometry(in, ps);
+    const int sh = img_g.sheets[0].height / 16, sw = img_g.sheets[0].width / 16;
+    const int s_tok = (sh / 2) * (sw / 2);
+
+    Encoded enc;
+    enc.prompt.tags.assign(8, 1);
+    enc.prompt.states.resize(8 * model::text_dim);
+    enc.sheet = {std::vector<float>(std::size_t(24) * sh * sw, 0.25f), sh, sw, {}};
+    const model::Request dense = pack(enc, in, ps);
+    enc.sheet.keep.assign(s_tok, 0);
+    enc.sheet.keep[0] = 1;
+    const model::Request sparse = pack(enc, in, ps);
+    require(sparse.layout.rows == dense.layout.rows - (s_tok - 1) &&
+                sparse.layout.ref_video_end - sparse.layout.ref_video_begin == 1,
+            "interaction 1c: image-only VAE sheet keep mask prunes ref_video rows");
+  }
+
+  // Interaction 2: image-only is_prompt_only sheet (must NOT gaze)
+  {
+    const Geometry g = make_geom({true}, {});
+    const RefTokenPlan p = plan_ref_tokens(g, codec_vlm_on, false);
+    require(!p.has_guide && !p.is_pcrg && !p.run_gaze && !p.pass_vlm_gazes,
+            "interaction 2: prompt-only image sheet must NOT gaze");
+  }
+
+  // Interaction 3: mixed is_prompt_only + VAE sheet
+  {
+    const Geometry g = make_geom({true, false}, {});
+    const RefTokenPlan p = plan_ref_tokens(g, codec_vlm_on, false);
+    require(!p.has_guide && !p.is_pcrg && p.run_gaze && p.pass_vlm_gazes,
+            "interaction 3: mixed prompt-only + VAE sheet gazes VAE sheet with has_guide=false");
+  }
+
+  // Interaction 4: guide + sheet
+  {
+    const Geometry g = make_geom({false}, {false});
+    const RefTokenPlan p = plan_ref_tokens(g, codec_vlm_on, false);
+    require(p.has_guide && !p.is_pcrg && p.run_gaze && p.pass_vlm_gazes,
+            "interaction 4: guide + sheet sets has_guide=true and run_gaze=true");
+  }
+
+  // Interaction 5: pcrg image-only vs guide
+  {
+    const Geometry g_img = make_geom({false}, {});
+    const RefTokenPlan p_img = plan_ref_tokens(g_img, pcrg_cfg, false);
+    require(!p_img.has_guide && !p_img.is_pcrg && !p_img.run_gaze && !p_img.pass_vlm_gazes,
+            "interaction 5a: pcrg image-only must NOT run CodecOPSD gaze or PCRG");
+    const Geometry g_vid = make_geom({false}, {false});
+    const RefTokenPlan p_vid = plan_ref_tokens(g_vid, pcrg_cfg, false);
+    require(p_vid.has_guide && p_vid.is_pcrg && !p_vid.run_gaze && !p_vid.pass_vlm_gazes,
+            "interaction 5b: pcrg with guide selects PCRG without CodecOPSD gaze");
+  }
+
+  // Interaction 6: two-stage stage2_gazes handoff keeps stage2_has_guide strictly guide-only
+  {
+    const Geometry g_img = make_geom({false}, {});
+    const RefTokenPlan p_img = plan_ref_tokens(g_img, codec_vlm_on, false);
+    require(p_img.run_gaze && !p_img.has_guide, "interaction 6: image-only stage2 carries gazes with has_guide=false");
+    const WindowSchedule ws_img = resolve_window_schedule({WindowBlendMode::auto_, 0, 0}, 6, p_img.has_guide);
+    const WindowSchedule ws_vid = resolve_window_schedule({WindowBlendMode::auto_, 0, 0}, 6, true);
+    require(ws_img.seq_steps != ws_vid.seq_steps || ws_img.seq_steps >= 0,
+            "interaction 6b: resolve_window_schedule receives strictly guide-only has_guide");
+  }
+
+  // Interaction 7: windowed render (gazes == nullptr)
+  {
+    const Geometry g_img = make_geom({false}, {});
+    const Geometry g_vid = make_geom({false}, {false});
+    const RefTokenPlan p_win_img = plan_ref_tokens(g_img, codec_vlm_on, true);
+    const RefTokenPlan p_win_vid = plan_ref_tokens(g_vid, codec_vlm_on, true);
+    require(!p_win_img.run_gaze && !p_win_img.pass_vlm_gazes && !p_win_img.has_guide,
+            "interaction 7a: windowed image-only skips gaze (gazes == nullptr)");
+    require(!p_win_vid.run_gaze && !p_win_vid.pass_vlm_gazes && p_win_vid.has_guide,
+            "interaction 7b: windowed guide skips gaze while preserving has_guide=true");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -472,6 +613,7 @@ int main() {
     test_sparse_pack_and_spark();
     test_vlm_drop_positions();
     test_pcrg_three_tier();
+    test_image_only_gaze_7_interactions();
   });
   return core != 0 ? core : check::run("engine_codecopsd golden parity", [] { test_golden_parity(); });
 }

@@ -268,12 +268,13 @@ engine::Prompt prompt_for_window(const model::Options& opts, model::Model& model
 ConditioningResult run_conditioning(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                     engine::Cache& cache, cudaStream_t stream, RenderState& s,
                                     engine::RenderResult& out) {
+  const RefTokenPlan ref_plan = plan_ref_tokens(s.geometry, opts.codec_opsd, s.wplan.is_windowed());
   ConditioningResult cond;
-  cond.has_guide = s.geometry.has_any_vae_guide();
-  cond.is_pcrg = cond.has_guide && (opts.codec_opsd.mode == engine::RefTokensMode::pcrg);
+  cond.has_guide = ref_plan.has_guide;
+  cond.is_pcrg = ref_plan.is_pcrg;
 
   const auto mark = Clock::now();
-  if (!s.wplan.is_windowed() && cond.has_guide && opts.codec_opsd.is_enabled && !cond.is_pcrg) {
+  if (ref_plan.run_gaze) {
     const auto g0 = Clock::now();
     cond.gazes = codecs.gaze(s.eff, s.geometry, opts.codec_opsd);
     cond.gaze_ms = since_ms(g0);
@@ -282,7 +283,7 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
   const int prompt_frames = s.wplan.is_windowed() ? engine::window_pixel_frames(s.wplan.window_t) : 0;
   const EncodeContext ctx{
       .stream = stream,
-      .gazes = (cond.gazes && opts.codec_opsd.is_vlm_drop) ? &*cond.gazes : nullptr,
+      .gazes = (cond.gazes && ref_plan.pass_vlm_gazes) ? &*cond.gazes : nullptr,
       .keyframes = s.keyframes.empty() ? nullptr : &s.keyframes,
       .prompt_frames = prompt_frames,
       .capture_saliency = prompt_frames == 0 && opts.codec_opsd.mode == engine::RefTokensMode::pcrg,
@@ -623,6 +624,15 @@ void check_audio_fields(const float* audio, int samples, int rate, int channels)
     throw std::runtime_error("inputs: the audio has no samples, rate or channels");
 }
 
+}
+
+RefTokenPlan plan_ref_tokens(const engine::Geometry& g, const engine::CodecOpsdSettings& settings,
+                             bool is_windowed) noexcept {
+  const bool has_guide = g.has_any_vae_guide();
+  const bool is_pcrg = has_guide && (settings.mode == engine::RefTokensMode::pcrg);
+  const bool run_gaze = !is_windowed && (has_guide || g.has_any_vae_sheet()) && settings.is_enabled &&
+                        settings.mode == engine::RefTokensMode::codec;
+  return {has_guide, is_pcrg, run_gaze, run_gaze && settings.is_vlm_drop};
 }
 
 void check_inputs(const tela_inputs& in) {

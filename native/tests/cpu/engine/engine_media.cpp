@@ -1,6 +1,8 @@
 #include "common/test_support.h"
 #include "core/os.h"
+#include "core/sha256.h"
 #include "engine/media.h"
+#include "engine/media/internal.h"
 
 
 #include <cmath>
@@ -750,6 +752,108 @@ int main() {
         const std::string msg = e.what();
         check::require(msg.find("ffmpeg remux failed") != std::string::npos && msg.size() > 30,
                        "webm remux surfaces ffmpeg stderr diagnostics when codec/container rejects h264-in-webm");
+      }
+    }
+
+    {
+      constexpr int k_w = 32, k_h = 24;
+      const std::size_t frame_bytes = os::checked_rgb_bytes(1, k_h, k_w);
+      auto make_unique_frames = [&](int count) {
+        std::vector<std::uint8_t> buf(std::size_t(count) * frame_bytes);
+        for (int f = 0; f < count; ++f) {
+          for (std::size_t i = 0; i < frame_bytes; ++i) {
+            buf[std::size_t(f) * frame_bytes + i] = static_cast<std::uint8_t>((f * 37 + i * 13 + 7) & 0xFF);
+          }
+        }
+        return buf;
+      };
+      auto naive_resample = [&](const std::vector<std::uint8_t>& src, const std::vector<int>& picked) {
+        std::vector<std::uint8_t> out;
+        out.reserve(picked.size() * frame_bytes);
+        for (const int idx : picked) {
+          out.insert(out.end(), src.begin() + std::size_t(idx) * frame_bytes,
+                     src.begin() + std::size_t(idx + 1) * frame_bytes);
+        }
+        return out;
+      };
+
+      struct CompactCase {
+        const char* name;
+        int src_frames;
+        double src_fps;
+        double dst_fps;
+        int max_frames;
+        bool expect_inplace;
+      };
+      constexpr CompactCase k_cases[] = {
+          {"down_30_24", 60, 30.0, 24.0, 0, true},
+          {"down_60_24", 96, 60.0, 24.0, 0, true},
+          {"down_2997_24", 60, 30000.0 / 1001.0, 24.0, 0, true},
+          {"up_12_24", 24, 12.0, 24.0, 0, false},
+          {"up_23976_24_short", 48, 24000.0 / 1001.0, 24.0, 0, true},
+          {"up_23976_24_dup", 1010, 24000.0 / 1001.0, 24.0, 0, false},
+          {"identity_24_24", 32, 24.0, 24.0, 0, true},
+          {"trunc_max1", 30, 30.0, 24.0, 1, true},
+          {"trunc_lt_picked", 60, 60.0, 24.0, 10, true},
+          {"trunc_up_12_24", 24, 12.0, 24.0, 10, false},
+          {"zero_frames", 0, 30.0, 24.0, 0, true},
+          {"one_frame_down", 1, 60.0, 24.0, 0, true},
+          {"one_frame_up", 1, 12.0, 24.0, 0, true},
+          {"two_frame_up", 2, 12.0, 24.0, 0, false},
+      };
+
+      for (const CompactCase& c : k_cases) {
+        std::vector<int> picked = engine::media_detail::pick_clip_frames(c.src_frames, c.src_fps, c.dst_fps);
+        if (c.max_frames > 0 && int(picked.size()) > c.max_frames)
+          picked.resize(static_cast<std::size_t>(c.max_frames));
+        const std::vector<std::uint8_t> orig_src = make_unique_frames(c.src_frames);
+        const std::vector<std::uint8_t> expected = naive_resample(orig_src, picked);
+        std::vector<std::uint8_t> work = orig_src;
+        const std::uint8_t* orig_ptr = work.data();
+        std::vector<std::uint8_t> got;
+        const bool was_inplace =
+            engine::media_detail::resample_clip_frames(work, c.src_frames, frame_bytes, picked, got);
+        check::require(was_inplace == c.expect_inplace,
+                       std::string(c.name) + ": inplace flag mismatch (got " + std::to_string(was_inplace) + ")");
+        if (c.expect_inplace && !picked.empty()) {
+          check::require(got.data() == orig_ptr,
+                         std::string(c.name) + ": in-place compaction must allocate 0 extra resampled_bytes");
+        }
+        check::require(got.size() == expected.size() &&
+                           Sha256::hex_of(got.data(), got.size()) == Sha256::hex_of(expected.data(), expected.size()),
+                       std::string(c.name) + ": SHA-256 parity vs naive copy");
+      }
+
+      if (has_tool("ffmpeg") && has_tool("ffprobe")) {
+        const fs::path down_mp4 = dir / "compact_60fps_av.mp4";
+        constexpr int k_src_n = 60;
+        const std::vector<std::uint8_t> rgb = make_unique_frames(k_src_n);
+        std::vector<float> pcm(48000 * 2);
+        for (int i = 0; i < 48000; ++i) {
+          const float v = 0.2f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / 48000.0f);
+          pcm[2 * std::size_t(i)] = v;
+          pcm[2 * std::size_t(i) + 1] = -v;
+        }
+        tela_outputs out{};
+        out.frames = rgb.data();
+        out.frame_count = k_src_n;
+        out.width = k_w;
+        out.height = k_h;
+        out.audio = pcm.data();
+        out.audio_samples = 48000;
+        out.audio_rate = 48000;
+        engine::write_clip(out, down_mp4, {0, "yuv444p", "libx264", "ultrafast"}, 60.0);
+
+        const engine::Clip native = engine::read_clip(down_mp4, 0, 0.0);
+        const engine::Clip down = engine::read_clip(down_mp4, 0, 24.0);
+        const std::vector<int> picked = engine::media_detail::pick_clip_frames(native.count, native.fps, 24.0);
+        const std::vector<std::uint8_t> ref = naive_resample(native.frames, picked);
+        check::require(down.count == int(picked.size()) &&
+                           Sha256::hex_of(down.frames.data(), down.frames.size()) ==
+                               Sha256::hex_of(ref.data(), ref.size()),
+                       "end-to-end 60->24 read_clip SHA-256 parity");
+        check::require(down.audio_samples > 0 && rms(down.audio.data(), down.audio.size()) > 0.05,
+                       "end-to-end 60->24 read_clip preserved audio");
       }
     }
   });
