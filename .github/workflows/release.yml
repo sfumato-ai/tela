@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      warm_cache_only:
+        description: "Build and populate release compiler caches without packaging or uploading release artifacts"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -47,10 +52,6 @@ jobs:
     needs: check-ci
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
-    env:
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_BASEDIR: ${{ github.workspace }}
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +92,34 @@ jobs:
             l2_hints: "false"
 
     steps:
+      - name: Configure Windows Defender exclusions and D-drive temp
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $fastTmp = "$env:RUNNER_TEMP\tmp"
+          New-Item -ItemType Directory -Force -Path $fastTmp | Out-Null
+          "TEMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          try {
+            foreach ($p in @(
+              $env:GITHUB_WORKSPACE,
+              $env:RUNNER_TEMP,
+              "C:\Program Files\NVIDIA GPU Computing Toolkit",
+              "C:\Program Files\Microsoft Visual Studio"
+            )) {
+              if ($p) { Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }
+            }
+            foreach ($proc in @(
+              "nvcc.exe", "cicc.exe", "ptxas.exe", "cudafe++.exe", "fatbinary.exe",
+              "cl.exe", "link.exe", "lib.exe", "ninja.exe", "sccache.exe"
+            )) {
+              Add-MpPreference -ExclusionProcess $proc -ErrorAction SilentlyContinue
+            }
+          } catch {
+            Write-Warning "Skipping Windows Defender exclusions: $_"
+          }
+
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -120,10 +149,6 @@ jobs:
             sleep 15
           done
           command -v g++-13 >/dev/null
-          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
-          tar -xf /tmp/ccache.tar.xz -C /tmp
-          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
-          ccache --version
           "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" --version
           echo "/usr/local/cuda-${{ matrix.cuda_ver }}/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
@@ -181,11 +206,43 @@ jobs:
         with:
           arch: x64
 
-      - name: Restore ccache (${{ matrix.os_label }} · ${{ matrix.cuda_tag }})
-        uses: hendrikmuhs/ccache-action@v1.2
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
         with:
-          key: release-${{ matrix.os_label }}-${{ matrix.cuda_tag }}-sm86-89-120
-          max-size: 4G
+          version: "v0.22.0"
+          disable_annotations: "true"
+
+      - name: Configure sccache (Cloudflare R2 with local fallback)
+        shell: bash
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          sccache --version
+          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            PREFIX="tela-cuda-linux-${{ matrix.cuda_tag }}"
+          else
+            PREFIX="tela-cuda-win-${{ matrix.cuda_tag }}"
+          fi
+          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
+            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
+            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=${PREFIX}" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/${PREFIX})"
+          else
+            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=6G" >> "$GITHUB_ENV"
+            echo "sccache remote storage: disabled (fork PR or missing secrets), using local cache"
+          fi
 
       - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
         id: cache-codec-gazer
@@ -218,6 +275,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           BUILD_TESTS="ON"
           if [[ "${{ needs.check-ci.outputs.ci_verified }}" == "true" ]]; then
             BUILD_TESTS="OFF"
@@ -238,9 +296,9 @@ jobs:
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS="$BUILD_TESTS" \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
@@ -255,6 +313,13 @@ jobs:
           else
             cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
           fi
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Static SASS register spill audit (${{ matrix.cuda_tag }})
         if: runner.os == 'Linux'
@@ -277,7 +342,7 @@ jobs:
           "$PY" scripts/premerge_gate.py --step ctest-cpu --build build
 
       - name: Install and verify portable Linux artifacts (${{ matrix.cuda_tag }})
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && inputs.warm_cache_only != true }}
         shell: bash
         run: |
           set -euo pipefail
@@ -332,7 +397,7 @@ jobs:
           tar -czf "dist/tela-linux-x86_64-${{ matrix.cuda_tag }}.tar.gz" -C stage bin lib assets presets include LICENSE THIRD_PARTY_NOTICES.txt LICENSE.LGPL-2.1
 
       - name: Install and verify portable Windows artifacts (${{ matrix.cuda_tag }})
-        if: runner.os == 'Windows'
+        if: ${{ runner.os == 'Windows' && inputs.warm_cache_only != true }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -368,6 +433,7 @@ jobs:
           Compress-Archive -Path stage\bin, stage\lib, stage\assets, stage\presets, stage\include, stage\LICENSE, stage\THIRD_PARTY_NOTICES.txt, stage\LICENSE.LGPL-2.1 -DestinationPath "dist\tela-windows-x86_64-${{ matrix.cuda_tag }}.zip" -Force
 
       - name: Upload build artifacts
+        if: ${{ inputs.warm_cache_only != true }}
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.os_label }}-${{ matrix.cuda_tag }}
@@ -377,6 +443,7 @@ jobs:
   release:
     name: Package SHA256SUMS & Publish Release
     needs: build
+    if: ${{ inputs.warm_cache_only != true }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:

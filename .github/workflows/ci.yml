@@ -54,14 +54,10 @@ jobs:
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    env:
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_BASEDIR: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (g++-13, Ninja, ccache 4.10.2, CUDA 13.4, ffmpeg)
+      - name: Install Linux toolchain (g++-13, Ninja, CUDA 13.4, ffmpeg)
         shell: bash
         run: |
           set -euo pipefail
@@ -86,11 +82,7 @@ jobs:
             echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
             sleep 15
           done
-          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
-          tar -xf /tmp/ccache.tar.xz -C /tmp
-          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
           command -v g++-13 >/dev/null
-          ccache --version
           /usr/local/cuda-13.4/bin/nvcc --version
           /usr/local/cuda-13.4/bin/cuobjdump --version
           /usr/local/cuda-13.4/bin/nvdisasm --version
@@ -100,11 +92,38 @@ jobs:
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-13.4/bin/nvcc" >> "$GITHUB_ENV"
 
-      - name: Restore ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
         with:
-          key: release-linux-x86_64-cu134-sm86-89-120
-          max-size: 4G
+          version: "v0.22.0"
+          disable_annotations: "true"
+
+      - name: Configure sccache (Cloudflare R2 with local fallback)
+        shell: bash
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          sccache --version
+          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
+            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
+            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=tela-cuda-linux-cu134" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/tela-cuda-linux-cu134)"
+          else
+            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=4G" >> "$GITHUB_ENV"
+            echo "sccache remote storage: disabled (fork PR or missing secrets), using local cache"
+          fi
 
       - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
         id: cache-codec-gazer
@@ -124,12 +143,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=ON
@@ -148,6 +168,13 @@ jobs:
         run: |
           set -euo pipefail
           cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Static SASS register spill audit (CUDA 13.4)
         shell: bash
@@ -180,14 +207,10 @@ jobs:
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_BASEDIR: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (clang-18, g++-13 host for NVCC, Ninja, ccache 4.10.2, CUDA 12.8, ffmpeg)
+      - name: Install Linux toolchain (clang-18, g++-13 host for NVCC, Ninja, CUDA 12.8, ffmpeg)
         shell: bash
         run: |
           set -euo pipefail
@@ -206,10 +229,6 @@ jobs:
             echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
             sleep 15
           done
-          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
-          tar -xf /tmp/ccache.tar.xz -C /tmp
-          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
-          ccache --version
           clang++-18 --version
           g++-13 --version
           /usr/local/cuda-12.8/bin/nvcc --version
@@ -219,11 +238,38 @@ jobs:
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
 
-      - name: Restore ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
         with:
-          key: linux-asan-clang18-sm86
-          max-size: 4G
+          version: "v0.22.0"
+          disable_annotations: "true"
+
+      - name: Configure sccache (Cloudflare R2 with local fallback)
+        shell: bash
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          sccache --version
+          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
+            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
+            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=tela-ci-asan-linux-clang18-cu128" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/tela-ci-asan-linux-clang18-cu128)"
+          else
+            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=4G" >> "$GITHUB_ENV"
+            echo "sccache remote storage: disabled (fork PR or missing secrets), using local cache"
+          fi
 
       - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
         id: cache-codec-gazer
@@ -243,12 +289,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CUDA_ARCHITECTURES=86 \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DTELA_SANITIZER=asan \
             -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
             -DTELA_WARNINGS_AS_ERRORS=ON \
@@ -259,6 +306,13 @@ jobs:
         run: |
           set -euo pipefail
           cmake --build build --parallel --target tela_cpu_tests
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Run ALL CPU tests under ASan + LSan + UBSan (zero skips allowed)
         shell: bash
@@ -277,14 +331,10 @@ jobs:
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_BASEDIR: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (g++-13, Ninja, ccache 4.10.2, CUDA 12.8, ffmpeg)
+      - name: Install Linux toolchain (g++-13, Ninja, CUDA 12.8, ffmpeg)
         shell: bash
         run: |
           set -euo pipefail
@@ -302,11 +352,7 @@ jobs:
             echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
             sleep 15
           done
-          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
-          tar -xf /tmp/ccache.tar.xz -C /tmp
-          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
           command -v g++-13 >/dev/null
-          ccache --version
           /usr/local/cuda-12.8/bin/nvcc --version
           echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
@@ -314,22 +360,50 @@ jobs:
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
 
-      - name: Restore ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
         with:
-          key: linux-tsan-u24-sm86
-          max-size: 4G
+          version: "v0.22.0"
+          disable_annotations: "true"
+
+      - name: Configure sccache (Cloudflare R2 with local fallback)
+        shell: bash
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          sccache --version
+          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
+            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
+            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=tela-ci-tsan-linux-gcc13-cu128" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/tela-ci-tsan-linux-gcc13-cu128)"
+          else
+            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=4G" >> "$GITHUB_ENV"
+            echo "sccache remote storage: disabled (fork PR or missing secrets), using local cache"
+          fi
 
       - name: Configure CMake (TSan on C/C++ host code)
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CUDA_ARCHITECTURES=86 \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DTELA_SANITIZER=tsan \
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=ON
@@ -339,6 +413,13 @@ jobs:
         run: |
           set -euo pipefail
           cmake --build build --parallel --target tela_cpu_tests
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Run CPU tests under TSan (zero skips + 5x all-MT stress)
         shell: bash
@@ -355,11 +436,34 @@ jobs:
     if: needs.changes.outputs.native == 'true'
     runs-on: windows-2022
     timeout-minutes: 60
-    env:
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,locale
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_BASEDIR: ${{ github.workspace }}
     steps:
+      - name: Configure Windows Defender exclusions and D-drive temp
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $fastTmp = "$env:RUNNER_TEMP\tmp"
+          New-Item -ItemType Directory -Force -Path $fastTmp | Out-Null
+          "TEMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          try {
+            foreach ($p in @(
+              $env:GITHUB_WORKSPACE,
+              $env:RUNNER_TEMP,
+              "C:\Program Files\NVIDIA GPU Computing Toolkit",
+              "C:\Program Files\Microsoft Visual Studio"
+            )) {
+              if ($p) { Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }
+            }
+            foreach ($proc in @(
+              "nvcc.exe", "cicc.exe", "ptxas.exe", "cudafe++.exe", "fatbinary.exe",
+              "cl.exe", "link.exe", "lib.exe", "ninja.exe", "sccache.exe"
+            )) {
+              Add-MpPreference -ExclusionProcess $proc -ErrorAction SilentlyContinue
+            }
+          } catch {
+            Write-Warning "Skipping Windows Defender exclusions: $_"
+          }
+
       - uses: actions/checkout@v4
 
       - name: Install Windows CUDA 13.4 Toolkit
@@ -427,24 +531,52 @@ jobs:
           & C:\msys64\usr\bin\bash.exe -lc "set -euo pipefail; (command -v make >/dev/null && command -v patch >/dev/null) || pacman -Sy --noconfirm --needed make patch; scripts/build_codec_gazer.sh '$prefix'"
           if ($LASTEXITCODE -ne 0) { throw "build_codec_gazer.sh failed with exit code $LASTEXITCODE" }
 
-      - name: Restore ccache (Windows)
-        uses: hendrikmuhs/ccache-action@v1.2
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
         with:
-          key: release-windows-x86_64-cu134-sm86-89-120
-          max-size: 4G
+          version: "v0.22.0"
+          disable_annotations: "true"
+
+      - name: Configure sccache (Cloudflare R2 with local fallback)
+        shell: bash
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          sccache --version
+          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
+            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
+            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=tela-cuda-win-cu134" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/tela-cuda-win-cu134)"
+          else
+            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=4G" >> "$GITHUB_ENV"
+            echo "sccache remote storage: disabled (fork PR or missing secrets), using local cache"
+          fi
 
       - name: Configure CMake (MSVC · CUDA 13.4 · sm_86;89;120 Release + Werror)
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
             -DCMAKE_C_COMPILER=cl \
             -DCMAKE_CXX_COMPILER=cl \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
             -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
             -DTELA_WARNINGS_AS_ERRORS=ON \
@@ -455,6 +587,13 @@ jobs:
         run: |
           set -euo pipefail
           cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Verify C11/C++20 SDK install & isolated consumer link/run (Windows)
         shell: bash

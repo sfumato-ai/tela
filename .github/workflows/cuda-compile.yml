@@ -124,7 +124,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install toolchain (g++-13, Ninja, ccache 4.10.2, CUDA ${{ matrix.cuda_ver }})
+      - name: Install toolchain (g++-13, Ninja, CUDA ${{ matrix.cuda_ver }})
         shell: bash
         run: |
           set -euo pipefail
@@ -149,10 +149,6 @@ jobs:
             echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
             sleep 15
           done
-          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
-          tar -xf /tmp/ccache.tar.xz -C /tmp
-          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
-          ccache --version
           "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" --version
           "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/cuobjdump" --version
           "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvdisasm" --version
@@ -161,33 +157,51 @@ jobs:
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
-          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
-          echo "CCACHE_COMPRESSION=true" >> "$GITHUB_ENV"
-          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
 
-      - name: Restore ccache
-        id: ccache-restore
-        uses: actions/cache/restore@v4
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
         with:
-          path: ${{ runner.temp }}/ccache
-          key: cuda-compile-v1-linux-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-${{ github.sha }}
-          restore-keys: |
-            cuda-compile-v1-linux-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-
+          version: "v0.22.0"
+          disable_annotations: "true"
+
+      - name: Configure sccache (Cloudflare R2 with local fallback)
+        shell: bash
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          sccache --version
+          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
+            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
+            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=tela-cuda-linux-${{ matrix.cuda_tag }}" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/tela-cuda-linux-${{ matrix.cuda_tag }})"
+          else
+            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=4G" >> "$GITHUB_ENV"
+            echo "sccache remote storage: disabled (fork PR or missing secrets), using local cache"
+          fi
 
       - name: Configure CMake (${{ matrix.archs }})
         shell: bash
         run: |
           set -euo pipefail
-          ccache -z
-          ccache --max-size=4G
+          sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=${{ matrix.build_tests }}
           if [[ "${{ matrix.check_sm120a }}" == "true" ]]; then
@@ -200,15 +214,13 @@ jobs:
         run: |
           set -euo pipefail
           cmake --build build --target ${{ matrix.build_targets }} --parallel
-          ccache -s
 
-      - name: Save ccache
-        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: cuda-compile-v1-linux-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-${{ github.sha }}
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
 
       - name: Static SASS register spill check
         shell: bash
@@ -331,29 +343,37 @@ jobs:
           version: "v0.22.0"
           disable_annotations: "true"
 
-      - name: Configure sccache environment
-        shell: pwsh
+      - name: Configure sccache (Cloudflare R2 with local fallback)
+        shell: bash
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
-          $ErrorActionPreference = "Stop"
+          set -euo pipefail
           sccache --version
-          "SCCACHE_DIR=$env:RUNNER_TEMP\sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCCACHE_CACHE_SIZE=4G" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCCACHE_IDLE_TIMEOUT=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCCACHE_GHA_ENABLED=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
+            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
+            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
+            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=tela-cuda-win-${{ matrix.cuda_tag }}" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
+            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
+            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
+            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/tela-cuda-win-${{ matrix.cuda_tag }})"
+          else
+            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_CACHE_SIZE=4G" >> "$GITHUB_ENV"
+            echo "sccache remote storage: disabled (fork PR or missing secrets), using local cache"
+          fi
 
       - name: Setup MSVC 2022 environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-
-      - name: Restore sccache
-        id: sccache-restore
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: cuda-compile-v1-win-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-${{ github.sha }}
-          restore-keys: |
-            cuda-compile-v1-win-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-
 
       - name: Configure CMake (MSVC + ${{ matrix.archs }})
         shell: bash
@@ -364,6 +384,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=cl \
             -DCMAKE_CXX_COMPILER=cl \
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
@@ -387,11 +408,3 @@ jobs:
         run: |
           sccache --show-stats || true
           sccache --stop-server || true
-
-      - name: Save sccache
-        if: ${{ !cancelled() && steps.sccache-restore.outputs.cache-hit != 'true' }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: cuda-compile-v1-win-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-${{ github.sha }}
