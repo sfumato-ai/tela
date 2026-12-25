@@ -186,11 +186,13 @@ set(_tela_os_sources
 add_library(tela_core STATIC
   src/core/admission.cpp
   src/core/arena.cpp
+  src/core/capacity.cpp
   src/core/check.cpp
   src/core/fetch.cpp
   src/core/heap.cpp
   src/core/log.cpp
-  ${_tela_os_sources}
+  src/core/os/proc.cpp
+  src/core/os/term.cpp
   src/core/os/nvml.cpp
   src/core/parse.cpp
   src/core/perf.cpp

@@ -309,24 +309,14 @@ void clear_host_ram_budget_bytes() noexcept;
 class ScopedRamBudget {
  public:
   ScopedRamBudget() noexcept = default;
-  explicit ScopedRamBudget(std::optional<std::size_t> next_bytes, bool apply = true) noexcept
-      : active_(apply), prev_(apply ? explicit_host_ram_budget_bytes() : std::nullopt) {
-    if (!apply) return;
-    if (next_bytes) set_host_ram_budget_bytes(*next_bytes);
-    else clear_host_ram_budget_bytes();
-  }
-  void commit() noexcept { active_ = false; }
-  ~ScopedRamBudget() noexcept {
-    if (!active_) return;
-    if (prev_) set_host_ram_budget_bytes(*prev_);
-    else clear_host_ram_budget_bytes();
-  }
+  explicit ScopedRamBudget(std::optional<std::size_t> next_bytes, bool apply = true) noexcept;
+  void commit() noexcept;
+  ~ScopedRamBudget() noexcept;
   ScopedRamBudget(const ScopedRamBudget&) = delete;
   ScopedRamBudget& operator=(const ScopedRamBudget&) = delete;
 
  private:
-  bool active_ = false;
-  std::optional<std::size_t> prev_;
+  std::uint64_t token_ = 0;
 };
 std::size_t checked_rgb_bytes(int frames, int height, int width);
 void require_host_ram(std::size_t need_bytes, std::string_view label, const HostMemInfo* mem_override = nullptr);
@@ -334,7 +324,6 @@ bool prefers_nvme_spill(std::size_t need_bytes) noexcept;
 bool prefers_parallel_direct() noexcept;
 
 namespace detail {
-std::atomic<std::size_t>& pinned_bytes_counter() noexcept;
 struct CgroupMemCap {
   std::size_t limit = std::numeric_limits<std::size_t>::max();
   std::size_t available = std::numeric_limits<std::size_t>::max();

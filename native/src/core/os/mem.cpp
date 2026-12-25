@@ -13,7 +13,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <format>
 #include <fstream>
 #include <limits>
 #include <new>
@@ -65,9 +64,6 @@ std::optional<std::size_t> parse_env_mb_bytes(const char* name) noexcept {
   return static_cast<std::size_t>(mb) << 20;
 }
 
-constexpr std::size_t k_ram_budget_unset = std::numeric_limits<std::size_t>::max();
-std::atomic<std::size_t> g_host_ram_budget_bytes{k_ram_budget_unset};
-
 std::optional<std::size_t> parse_budget_env_str(std::string_view raw) noexcept {
   raw = parse::trim(raw);
   if (raw.empty()) return std::nullopt;
@@ -90,12 +86,6 @@ std::optional<std::size_t> parse_budget_env_str(std::string_view raw) noexcept {
   const double bytes = v * static_cast<double>(mult);
   constexpr double k_lim = static_cast<double>(std::numeric_limits<std::size_t>::max() / 2 + 1) * 2.0;
   return bytes >= k_lim ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(bytes);
-}
-
-std::size_t host_mem_override_bytes() noexcept {
-  const std::size_t explicit_bytes = g_host_ram_budget_bytes.load(std::memory_order_acquire);
-  if (explicit_bytes != k_ram_budget_unset) return explicit_bytes;
-  return host_ram_env_bytes();
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -651,10 +641,6 @@ std::size_t process_private_rss_bytes() noexcept {
 #endif
 }
 
-std::size_t currently_pinned_bytes() noexcept {
-  return detail::pinned_bytes_counter().load(std::memory_order_relaxed);
-}
-
 namespace {
 
 HostCapacity read_host_capacity(bool live) noexcept {
@@ -697,9 +683,11 @@ HostCapacity read_host_capacity(bool live) noexcept {
       info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
     }
   }
-  if (const std::size_t over = host_mem_override_bytes(); over > 0) {
+  if (const std::size_t over = host_ram_budget_bytes(); over > 0) {
     host.budget_cap_bytes = over;
-    detail::apply_ram_budget_cap(info, vram::sat_sub(over, process_private_rss_bytes()));
+    if (!live) {
+      detail::apply_ram_budget_cap(info, vram::sat_sub(over, process_private_rss_bytes()));
+    }
   }
   const std::size_t cg_tot = info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit)
                                                   : (cg.limit < std::numeric_limits<std::size_t>::max() ? cg.limit : 0);
@@ -796,45 +784,9 @@ HostRangeResidency host_range_residency(const void* ptr, std::size_t bytes) noex
 std::size_t host_mem_total_bytes() noexcept { return host_mem_info().total_bytes; }
 std::size_t host_mem_available_bytes() noexcept { return host_mem_info().available_bytes; }
 std::size_t host_ram_env_bytes() noexcept { return parse_budget_env_str(env_var("TELA_RAM_BUDGET")).value_or(0); }
-std::size_t host_ram_budget_bytes() noexcept { return host_mem_override_bytes(); }
-std::optional<std::size_t> explicit_host_ram_budget_bytes() noexcept {
-  const std::size_t v = g_host_ram_budget_bytes.load(std::memory_order_acquire);
-  return v == k_ram_budget_unset ? std::nullopt : std::optional<std::size_t>(v);
-}
-void set_host_ram_budget_bytes(std::size_t bytes) noexcept { g_host_ram_budget_bytes.store(bytes, std::memory_order_release); }
-void clear_host_ram_budget_bytes() noexcept { g_host_ram_budget_bytes.store(k_ram_budget_unset, std::memory_order_release); }
 std::size_t checked_rgb_bytes(int frames, int height, int width) {
   if (frames <= 0 || height <= 0 || width <= 0) throw std::invalid_argument("checked_rgb_bytes: dimensions must be positive");
   return checked::mul(frames, checked::mul(checked::mul(height, width), 3u));
-}
-
-void require_host_ram(std::size_t need_bytes, std::string_view label, const HostMemInfo* mem_override) {
-  if (need_bytes == 0) return;
-  const HostCapacity cap = mem_override ? HostCapacity{.memory = *mem_override} : read_host_capacity(false);
-  const HostMemInfo& mem = cap.memory;
-  const std::size_t headroom = host_alloc_headroom_bytes(mem, cap.budget_cap_bytes);
-  if (need_bytes <= headroom) return;
-  constexpr double k_gib = double(std::size_t(1) << 30);
-  const std::size_t reserve_base =
-      cap.budget_cap_bytes > 0 ? std::min(mem.total_bytes, cap.budget_cap_bytes) : mem.total_bytes;
-  const std::size_t reserve = host_reserve_bytes(reserve_base);
-  const std::size_t eff_avail = mem.effective_available_bytes();
-  std::string msg = std::format(
-      "{}: needs {:.2f} GiB host RAM, but only {:.2f} GiB headroom is available "
-      "(available={:.2f} GiB",
-      label.empty() ? std::string_view("host allocation") : label, double(need_bytes) / k_gib,
-      double(headroom) / k_gib, double(mem.available_bytes) / k_gib);
-  if (mem.commit_available_bytes < mem.available_bytes) {
-    msg += std::format(", commit_available={:.2f} GiB, effective={:.2f} GiB",
-                       double(mem.commit_available_bytes) / k_gib, double(eff_avail) / k_gib);
-  }
-  msg += std::format(", reserve={:.2f} GiB, total={:.2f} GiB", double(reserve) / k_gib,
-                     double(mem.total_bytes) / k_gib);
-  if (cap.budget_cap_bytes > 0) {
-    msg += std::format(", --ram-budget={:.2f} GiB", double(cap.budget_cap_bytes) / k_gib);
-  }
-  msg += "); shorten the clip, lower resolution, use a streaming upscaler, or raise --ram-budget";
-  throw std::runtime_error(msg);
 }
 
 bool prefers_nvme_spill(std::size_t need_bytes) noexcept { return plan_host_tier(need_bytes, 0, probe_host_budget(false)) == HostTier::disk; }
@@ -850,11 +802,6 @@ bool has_translating_gpu_iommu() noexcept {
 }
 
 namespace detail {
-
-std::atomic<std::size_t>& pinned_bytes_counter() noexcept {
-  static std::atomic<std::size_t> g_pinned_bytes{0};
-  return g_pinned_bytes;
-}
 
 std::size_t parse_proc_meminfo_cma_free_bytes(std::string_view meminfo) noexcept {
   constexpr std::size_t k_max_kib = std::numeric_limits<std::size_t>::max() / 1024u;
