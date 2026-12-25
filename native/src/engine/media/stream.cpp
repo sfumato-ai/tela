@@ -246,6 +246,18 @@ std::string unique_tmp_tag() {
 
 }
 
+namespace {
+
+fs::path make_temp_media_path(const fs::path& out, std::string_view forced_ext = {}) {
+  const fs::path parent = out.parent_path();
+  const std::string ext_raw = forced_ext.empty() ? parse::utf8_from_path(out.extension()) : std::string(forced_ext);
+  const std::string ext = ext_raw.empty() ? std::string(".mp4") : ext_raw;
+  const fs::path leaf = parse::path_from_utf8(media_detail::unique_tmp_tag() + ext);
+  return parent.empty() ? leaf : (parent / leaf);
+}
+
+}
+
 MemoryFrameSource::MemoryFrameSource(const std::uint8_t* rgb, int frames, int width, int height, double fps,
                                      int fps_num, int fps_den)
     : rgb_(rgb), frames_(frames), width_(width), height_(height), fps_(fps), fps_num_(fps_num), fps_den_(fps_den) {
@@ -451,11 +463,8 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
   ffmpeg_bin_ = require_media_tool("ffmpeg", "encoding " + parse::utf8_from_path(output_path_));
   resolved_codec_ = resolve_video_codec(ffmpeg_bin_, opts_.encode, width, height, opts_.cancel);
 
-  const std::string tag = media_detail::unique_tmp_tag();
-  const std::string ext_raw = parse::utf8_from_path(output_path_.extension());
-  const std::string ext_low = parse::ascii_lower(ext_raw);
-  const std::string tmp_ext = ext_raw.empty() ? std::string(".mp4") : ext_raw;
-  tmp_out_ = parent.empty() ? parse::path_from_utf8(tag + tmp_ext) : (parent / parse::path_from_utf8(tag + tmp_ext));
+  const std::string ext_low = parse::ascii_lower(parse::utf8_from_path(output_path_.extension()));
+  tmp_out_ = make_temp_media_path(output_path_);
 
   const VideoAudioSource& eff_audio =
       (audio.kind != AudioSourceKind::none) ? audio : opts_.default_audio;
@@ -471,8 +480,7 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
     if (eff_audio.kind == AudioSourceKind::pcm_f32 && eff_audio.pcm.pcm && eff_audio.pcm.samples > 0 &&
         eff_audio.pcm.rate > 0) {
       has_audio_ = true;
-      tmp_audio_ =
-          parent.empty() ? parse::path_from_utf8(tag + ".f32") : (parent / parse::path_from_utf8(tag + ".f32"));
+      tmp_audio_ = make_temp_media_path(output_path_, ".f32");
       const std::size_t audio_bytes = std::size_t(eff_audio.pcm.samples) * 2 * sizeof(float);
       std::FILE* fp = os::open_file_write(tmp_audio_);
       const bool ok = fp != nullptr && std::fwrite(eff_audio.pcm.pcm, 1, audio_bytes, fp) == audio_bytes;
@@ -552,15 +560,10 @@ void VideoWriter::finish() {
     cleanup_temps();
     fail("ffmpeg failed (status " + std::to_string(rc) + ")" + (tail.empty() ? "" : (": " + tail)));
   }
-  if (has_audio_ && (expected_frames_ <= 0 || frames_written_ != expected_frames_)) {
+  if (has_audio_ && (expected_frames_ <= 0 || frames_written_ < expected_frames_)) {
     const double actual_dur_s = rational_duration_s(frames_written_, fps_, fps_num_, fps_den_);
-    const fs::path parent = output_path_.parent_path();
-    const std::string ext_raw = parse::utf8_from_path(output_path_.extension());
-    const std::string ext_low = parse::ascii_lower(ext_raw);
-    const std::string tmp_ext = ext_raw.empty() ? std::string(".mp4") : ext_raw;
-    const std::string tag = media_detail::unique_tmp_tag();
-    const fs::path tmp_trim =
-        parent.empty() ? parse::path_from_utf8(tag + tmp_ext) : (parent / parse::path_from_utf8(tag + tmp_ext));
+    const std::string ext_low = parse::ascii_lower(parse::utf8_from_path(output_path_.extension()));
+    const fs::path tmp_trim = make_temp_media_path(output_path_);
     Args trim_args = {ffmpeg_bin_, "-v", "error", "-y", "-i", parse::utf8_from_path(tmp_out_), "-map", "0", "-c",
                       "copy", "-t", std::format("{:.6f}", actual_dur_s)};
     if (wants_faststart(ext_low)) trim_args.insert(trim_args.end(), {"-movflags", "+faststart"});

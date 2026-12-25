@@ -564,6 +564,17 @@ void read_int8_row_scales(const Safetensors& st, std::string_view prefix, int ro
   }
 }
 
+std::span<const std::byte> read_int8_row_scale_bytes(const Safetensors& st, std::string_view prefix, int rows,
+                                                     std::vector<float>& expanded) {
+  const TensorView& sc = check_int8_row_scales(st, prefix, rows);
+  if (sc.dtype == Dtype::f32 && sc.bytes == std::size_t(rows) * sizeof(float) && sc.data != nullptr) {
+    return {sc.data, sc.bytes};
+  }
+  expanded.resize(std::size_t(rows));
+  read_int8_row_scales(st, prefix, rows, expanded.data());
+  return std::as_bytes(std::span<const float>(expanded));
+}
+
 OnTheFlyInt8Stage::OnTheFlyInt8Stage(const char* note_tag) : uploader_(note_tag) {}
 
 OnTheFlyInt8Stage::~OnTheFlyInt8Stage() noexcept {

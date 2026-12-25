@@ -1606,6 +1606,10 @@ void test_video_only_lora_audio_warning() {
               true)
               .empty(),
           "zero-strength LoRA must not warn");
+  require(model::video_only_lora_audio_warning(
+              make_opts("multi2v_audio.safetensors", 1.0f, engine::AudioMode::generate, 1.0f), true)
+              .empty(),
+          "non-word-boundary substring like multi2v must not false-positive");
 }
 
 }

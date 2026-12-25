@@ -8,6 +8,7 @@
 #include "models/h3/dit.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <format>
 #include <optional>
@@ -746,7 +747,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       const std::size_t plus = tok.find('+');
       if (plus != std::string_view::npos) {
         if (spec.same_size)
-          fail(key, value, "same-size refine (none) cannot use :<S1>+<S2>; pass :denoise=<d>[:steps=<n>][:sampler=<name>]");
+          fail(key, value,
+               "same-size refine (none) cannot use :<S1>+<S2>; pass :denoise=<d>[:steps=<n>][:sampler=<name>][:spark-warmup=<0..1>]");
         if (has_split_steps) fail(key, value, "duplicate <S1>+<S2> modifier");
         if (plus == 0 || plus + 1 == tok.size() || tok.find('+', plus + 1) != std::string_view::npos)
           fail(key, value, "wanted <S1>+<S2> with positive integers (e.g. :2+1 or :3+1)");
@@ -778,7 +780,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     const std::string_view mv = tok.substr(eq + 1);
     if (mk == "split") {
       if (spec.same_size)
-        fail(key, value, "same-size refine (none) cannot use :split=<sigma>; pass :denoise=<d>[:steps=<n>][:sampler=<name>]");
+        fail(key, value,
+             "same-size refine (none) cannot use :split=<sigma>; pass :denoise=<d>[:steps=<n>][:sampler=<name>][:spark-warmup=<0..1>]");
       if (has_split_sigma) fail(key, value, "duplicate split modifier");
       const float s = number<float>(key, value, mv);
       if (!(s > 0.f && s < 1.f)) fail(key, value, "split sigma must be in (0, 1)");
@@ -1211,8 +1214,9 @@ std::string video_only_lora_audio_warning(const Options& options, bool has_audio
       std::size_t pos = low.find(tag);
       while (pos != std::string::npos) {
         const std::size_t end = pos + tag.size();
+        const bool word_start = (pos == 0) || !std::isalnum(static_cast<unsigned char>(low[pos - 1]));
         const bool is_av = (end < low.size() && low[end] == 'a');
-        if (!is_av) {
+        if (word_start && !is_av) {
           return "video-only LoRA '" + name +
                  "' paired with audio generation at cfg=1.0: audio latents are unguided and may degrade; "
                  "use an fl2va/ref2va audio-trained LoRA, --cfg > 1.0, or --audio none";

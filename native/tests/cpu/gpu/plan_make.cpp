@@ -1,6 +1,7 @@
 #include "common/test_support.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/perf.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/reblock.h"
@@ -263,6 +264,20 @@ void test_plan_spark_range() {
   check::require(plan::scratch_bytes(min_rows_spark, at_min, heads) > 0 &&
                      plan::state_bytes(min_rows_spark, at_min, k_dims) > plan::dense_state_bytes(at_min, heads),
                  "rows >= min_rows must still allocate full Spark state and scratch");
+  {
+    perf::RunScope run_scope;
+    perf::StrictFastpathScope strict_scope(true);
+    check::require(!plan::check_spark_eligible(min_rows_spark, below),
+                   "rows < min_rows must skip Spark");
+    check::require(perf::state().format_warnings().empty() && perf::state().snapshot().notes.empty(),
+                   "rows < min_rows skip must not emit perf warning or trip --strict-fastpath");
+    const plan::Layout sparse_too_small = make_lay(64, 12288);
+    check::require(!plan::check_spark_eligible(min_rows_spark, sparse_too_small),
+                   "rows >= min_rows with too few sparse rows must fall back to dense");
+    check::require(!perf::state().format_warnings().empty() &&
+                       perf::state().snapshot().note_count("spark_fallback") == 1,
+                   "rows >= min_rows out-of-range fallback must record spark_fallback warning");
+  }
 }
 
 void test_spark_reuse_active_samples() {

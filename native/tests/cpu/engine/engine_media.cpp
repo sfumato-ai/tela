@@ -824,6 +824,37 @@ int main() {
                        std::string(c.name) + ": SHA-256 parity vs naive copy");
       }
 
+      {
+        const std::vector<int> up_picked = {0, 0, 1, 1};
+        std::vector<std::uint8_t> aliased = make_unique_frames(2);
+        const std::vector<std::uint8_t> ref = naive_resample(aliased, up_picked);
+        const bool was_inplace =
+            engine::media_detail::resample_clip_frames(aliased, 2, frame_bytes, up_picked, aliased);
+        check::require(!was_inplace && aliased == ref, "self-aliased upsampling preserves frames");
+
+        const std::vector<int> down_picked = {0, 2};
+        std::vector<std::uint8_t> aliased_dn = make_unique_frames(3);
+        const std::uint8_t* ptr = aliased_dn.data();
+        const std::vector<std::uint8_t> ref_dn = naive_resample(aliased_dn, down_picked);
+        const bool dn_inplace =
+            engine::media_detail::resample_clip_frames(aliased_dn, 3, frame_bytes, down_picked, aliased_dn);
+        check::require(dn_inplace && aliased_dn.data() == ptr && aliased_dn == ref_dn,
+                       "self-aliased downsampling compacts in-place");
+
+        std::vector<std::uint8_t> oob_src = make_unique_frames(2);
+        std::vector<std::uint8_t> oob_out;
+        const std::vector<int> bad_hi = {0, 2};
+        const std::vector<int> bad_lo = {-1, 0};
+        check::require(!check::error_of([&] {
+                         (void)engine::media_detail::resample_clip_frames(oob_src, 2, frame_bytes, bad_hi, oob_out);
+                       }).empty(),
+                       "picked index >= source_frames throws");
+        check::require(!check::error_of([&] {
+                         (void)engine::media_detail::resample_clip_frames(oob_src, 2, frame_bytes, bad_lo, oob_out);
+                       }).empty(),
+                       "negative picked index throws");
+      }
+
       if (has_tool("ffmpeg") && has_tool("ffprobe")) {
         const fs::path down_mp4 = dir / "compact_60fps_av.mp4";
         constexpr int k_src_n = 60;

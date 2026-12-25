@@ -250,6 +250,30 @@ void test_convrot_ssot() {
           const float want = is_row ? row_vals[static_cast<std::size_t>(r)] : scalar_val[0];
           require(std::fabs(got[static_cast<std::size_t>(r)] - want) < 1e-6f, pfx + ": scale value parity");
         }
+
+        std::vector<float> expanded;
+        const std::span<const std::byte> sc_bytes = quant::read_int8_row_scale_bytes(vst, pfx, k_rows, expanded);
+        require(sc_bytes.size() == std::size_t(k_rows) * sizeof(float), pfx + ": exported scale bytes == rows*4");
+        const bool expect_borrow = (dt == Dtype::f32 && is_row && tv.data != nullptr);
+        require(expanded.empty() == expect_borrow, pfx + ": zero-copy borrow only for rowwise F32");
+        if (expect_borrow) require(sc_bytes.data() == tv.data, pfx + ": rowwise F32 zero-copy pointer");
+        std::vector<float> exported_f32(k_rows, 0.0f);
+        std::memcpy(exported_f32.data(), sc_bytes.data(), sc_bytes.size());
+        require(exported_f32 == got, pfx + ": read_int8_row_scale_bytes matches read_int8_row_scales bit-exact");
+
+        const fs::path exp_p = td.dir / ("kept_export_" + pfx + ".safetensors");
+        const std::vector<TensorSpec> exp_specs = {
+            {"blk.lin.weight_scale", "F32", {k_rows, 1}, static_cast<std::uint64_t>(sc_bytes.size())},
+        };
+        const std::vector<std::pair<std::string, std::string>> exp_meta = {{"format", "pt"}};
+        SafetensorsStreamWriter writer(exp_p, exp_specs, exp_meta);
+        writer.write_host(sc_bytes.data(), sc_bytes.size());
+        writer.finish();
+        const Safetensors est(exp_p);
+        const TensorView& etv = est.at("blk.lin.weight_scale");
+        require(etv.dtype == Dtype::f32 && etv.shape == std::vector<std::int64_t>{k_rows, 1} &&
+                    etv.bytes == sc_bytes.size() && std::memcmp(etv.data, sc_bytes.data(), sc_bytes.size()) == 0,
+                pfx + ": kept-INT8 stream-exported {rows,1} F32 scale byte-exact");
       }
     }
 

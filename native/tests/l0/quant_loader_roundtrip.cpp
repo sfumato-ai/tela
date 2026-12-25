@@ -23,7 +23,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -348,7 +350,63 @@ void test_int8_scale_shapes_and_dtypes_roundtrip(const fs::path& dir, Rng& rng, 
       require_exact(tag, run_variant(tag, make_view(Dtype::bf16, sp.shape, vals)), y_ref_bf16);
     }
   }
-  std::printf("[quant_loader_roundtrip] int8_scale_matrix 15/15 exact (rel_l2=0.0 max_abs=0.0)\n");
+
+  for (const auto& [tag, dt, shape] : std::vector<std::tuple<const char*, Dtype, std::vector<std::int64_t>>>{
+           {"kept_f32_scalar", Dtype::f32, {1}},
+           {"kept_f16_scalar", Dtype::f16, {}},
+           {"kept_bf16_row", Dtype::bf16, {k_n}},
+       }) {
+    const fs::path src_p = dir / (std::string(tag) + "_src.safetensors");
+    const std::size_t elems = (!shape.empty() && shape[0] == k_n) ? sz(k_n) : 1u;
+    if (dt == Dtype::f32) {
+      const std::vector<float> vals(elems, scalar_sc);
+      write_safetensors(src_p, std::vector<std::pair<std::string, TensorView>>{
+                                   {"blk.lin.weight", make_view(Dtype::i8, {k_n, k_k}, q_mat)},
+                                   {"blk.lin.weight_scale", make_view(Dtype::f32, shape, vals)},
+                               });
+    } else if (dt == Dtype::f16) {
+      const std::vector<__half> vals(elems, __float2half_rn(scalar_sc));
+      write_safetensors(src_p, std::vector<std::pair<std::string, TensorView>>{
+                                   {"blk.lin.weight", make_view(Dtype::i8, {k_n, k_k}, q_mat)},
+                                   {"blk.lin.weight_scale", make_view(Dtype::f16, shape, vals)},
+                               });
+    } else {
+      const std::vector<__nv_bfloat16> vals(elems, __float2bfloat16_rn(scalar_sc));
+      write_safetensors(src_p, std::vector<std::pair<std::string, TensorView>>{
+                                   {"blk.lin.weight", make_view(Dtype::i8, {k_n, k_k}, q_mat)},
+                                   {"blk.lin.weight_scale", make_view(Dtype::bf16, shape, vals)},
+                               });
+    }
+    const Safetensors src_st(src_p);
+    std::vector<float> expanded;
+    const std::span<const std::byte> sc_bytes = quant::read_int8_row_scale_bytes(src_st, "blk.lin", k_n, expanded);
+    const TensorView& w_tv = src_st.at("blk.lin.weight");
+    const fs::path exp_p = dir / (std::string(tag) + "_exp.safetensors");
+    const std::vector<TensorSpec> exp_specs = {
+        {"blk.lin.weight", "I8", {k_n, k_k}, static_cast<std::uint64_t>(w_tv.bytes)},
+        {"blk.lin.weight_scale", "F32", {k_n, 1}, static_cast<std::uint64_t>(sc_bytes.size())},
+    };
+    const std::vector<std::pair<std::string, std::string>> exp_meta = {{"format", "pt"}};
+    SafetensorsStreamWriter writer(exp_p, exp_specs, exp_meta);
+    writer.write_host(w_tv.data, w_tv.bytes);
+    writer.write_host(sc_bytes.data(), sc_bytes.size());
+    writer.finish();
+
+    const DeviceBuf<std::int8_t> d_w(q_mat);
+    DeviceBuf<float> d_sc(sz(k_n));
+    CUDA_CHECK(cudaMemcpyAsync(d_sc.ptr, sc_bytes.data(), sc_bytes.size(), cudaMemcpyHostToDevice, stream));
+    linear::Weight w_view{};
+    w_view.codes = d_w.ptr;
+    w_view.scale = d_sc.ptr;
+    w_view.rows = k_n;
+    w_view.cols = k_k;
+    DeviceBuf<__nv_bfloat16> y_dev(sz(k_m, k_n));
+    linear::multiply(linear::Format::int8, linear::Path::base, coded, w_view, y_dev.ptr, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto& y_ref = (dt == Dtype::f32) ? y_ref_f32 : (dt == Dtype::f16 ? y_ref_f16 : y_ref_bf16);
+    require_exact(tag, y_dev.download(), y_ref);
+  }
+  std::printf("[quant_loader_roundtrip] int8_scale_matrix 15/15 + kept_int8 3/3 exact (rel_l2=0.0 max_abs=0.0)\n");
 }
 
 void test_w4a8_loader_roundtrip(const fs::path& dir, Rng& rng, cudaStream_t stream) {

@@ -678,8 +678,14 @@ struct CalibSession {
       const detail::ResolvedTensor rw = detail::resolve_tensor(l, rel + ".weight");
       const detail::ResolvedTensor rs = detail::resolve_tensor(l, rel + ".weight_scale");
       if (!rw.swap_row_halves && !rs.swap_row_halves) {
-        const LayerPayload payload{linear::Format::int8, view_bytes(rw.file->at(rw.name)),
-                                   view_bytes(rs.file->at(rs.name)), {}, {}, {}, {}, 0, 256};
+        const std::string stem = rs.name.ends_with(".weight_scale")
+                                     ? rs.name.substr(0, rs.name.size() - std::string_view(".weight_scale").size())
+                                     : rel;
+        std::vector<float> expanded;
+        const std::span<const std::byte> sc_bytes =
+            quant::read_int8_row_scale_bytes(*rs.file, stem, sp.rows, expanded);
+        const LayerPayload payload{linear::Format::int8, view_bytes(rw.file->at(rw.name)), sc_bytes, {}, {}, {}, {}, 0,
+                                   256};
         return emit_host(l, sp, payload, out_mem, writer);
       }
     }

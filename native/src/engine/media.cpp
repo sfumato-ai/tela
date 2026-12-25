@@ -170,17 +170,22 @@ bool resample_clip_frames(std::vector<std::uint8_t>& source, int source_frames, 
       }
     }
     source.resize(picked.size() * frame_bytes);
-    out = std::move(source);
+    if (&out != &source) out = std::move(source);
     return true;
   }
   const std::size_t resampled_bytes = picked.size() * frame_bytes;
   os::require_host_ram(resampled_bytes, "read_clip resampled frames");
-  out.clear();
-  out.reserve(resampled_bytes);
+  std::vector<std::uint8_t> alias_tmp;
+  std::vector<std::uint8_t>& dst = (&out == &source) ? alias_tmp : out;
+  dst.clear();
+  dst.reserve(resampled_bytes);
   for (const int src_idx : picked) {
-    out.insert(out.end(), source.begin() + std::size_t(src_idx) * frame_bytes,
+    if (src_idx < 0 || src_idx >= source_frames)
+      throw std::out_of_range("resample_clip_frames: picked frame index out of range");
+    dst.insert(dst.end(), source.begin() + std::size_t(src_idx) * frame_bytes,
                source.begin() + std::size_t(src_idx + 1) * frame_bytes);
   }
+  if (&out == &source) out = std::move(alias_tmp);
   return false;
 }
 
