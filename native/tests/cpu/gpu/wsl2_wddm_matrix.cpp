@@ -129,7 +129,7 @@ void test_iommu_and_pagefile_helpers() {
   const fs::path root = check::scratch("iommu_synth");
   std::error_code ec;
   fs::remove_all(root, ec);
-  const fs::path dev = root / "0000:01:00.0";
+  const fs::path dev = root / "pci_0000_01_00_0";
   fs::create_directories(dev / "iommu_group");
   {
     std::ofstream(dev / "vendor") << "0x10de\n";
