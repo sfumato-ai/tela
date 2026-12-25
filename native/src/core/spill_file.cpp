@@ -143,6 +143,7 @@ SpillSession::Reservation SpillSession::reserve_span(std::size_t bytes) {
     std::error_code ec;
     fs::remove(path, ec);
   };
+  shards_.reserve(shards_.size() + 1);
   disk_grant.back(
       [&] {
         for (;;) {

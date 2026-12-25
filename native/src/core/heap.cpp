@@ -162,15 +162,12 @@ Heap::VmmChunk Heap::map_chunk_with_settle(std::uintptr_t address, std::size_t s
   const Driver& cu = driver();
   const CUmemAllocationProp prop = device_prop(device_);
   admission::Ledger::Grant grant;
-  try {
-    grant = cuda::reserve_device_vram(device_, size);
-  } catch (const admission::Exhausted&) {
-    if (is_wddm_ && unmapped_since_grow_) {
+  for (int attempt = 0;; ++attempt) {
+    try { grant = cuda::reserve_device_vram(device_, size); break; }
+    catch (const admission::Exhausted&) {
+      if (attempt > 0 || !is_wddm_ || !unmapped_since_grow_) throw std::runtime_error(oom_message(device_, "Heap: physical allocation"));
       unmapped_since_grow_ = false;
       std::this_thread::sleep_for(std::chrono::milliseconds(k_wddm_unmap_settle_ms));
-      grant = cuda::reserve_device_vram(device_, size);
-    } else {
-      throw std::runtime_error(oom_message(device_, "Heap: physical allocation"));
     }
   }
   CUmemGenericAllocationHandle handle = 0;
@@ -188,7 +185,7 @@ Heap::VmmChunk Heap::map_chunk_with_settle(std::uintptr_t address, std::size_t s
       [&] {
         if (handle) (void)cu.mem_release(handle);
       });
-  return {static_cast<unsigned long long>(handle), size, std::move(grant)};
+  return {static_cast<unsigned long long>(handle), std::move(grant)};
 }
 
 void Heap::clear_allocations() noexcept {

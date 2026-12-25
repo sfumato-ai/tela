@@ -18,6 +18,34 @@
 #include <string>
 #include <vector>
 
+namespace {
+
+struct RamBudgetState {
+  struct Entry { std::uint64_t id = 0; std::optional<std::size_t> value; };
+  std::mutex mu, sync_mu;
+  std::uint64_t next_id = 0;
+  std::vector<Entry> stack{Entry{}};
+  std::size_t active_cap = 0;
+  tela::admission::Ledger::Budget active_budget;
+};
+RamBudgetState& ram_budget_state() noexcept { static RamBudgetState state; return state; }
+
+void sync_ram_budget(tela::admission::Ledger& ledger) noexcept {
+  auto& st = ram_budget_state();
+  std::lock_guard sync_lock(st.sync_mu);
+  const std::size_t want = tela::os::host_ram_budget_bytes();
+  if (want == st.active_cap) return;
+  tela::admission::Ledger::Budget next;
+  if (want > 0) {
+    try { next = tela::admission::Ledger::Budget(ledger, {{{tela::admission::ResourceKind::ram, 0}, 0, want}, {{tela::admission::ResourceKind::commit, 0}, 0, want}}); }
+    catch (...) { return; }
+  }
+  st.active_cap = want;
+  std::swap(st.active_budget, next);
+}
+
+}  // namespace
+
 namespace tela::cuda {
 namespace {
 
@@ -82,12 +110,8 @@ std::optional<Reading> observe_host(const Limit& lim, const os::HostCapacity& ho
   if (!mem.total_bytes || lim.resource.id != 0) return {};
   const auto owned = lim.account.owned_bytes, rem = vram::sat_sub(mem.total_bytes, owned);
   switch (lim.resource.kind) {
-    case ResourceKind::ram: {
-      std::size_t cap = mem.total_bytes;
-      if (!os::explicit_host_ram_budget_bytes().has_value())
-        if (const std::size_t env = os::host_ram_env_bytes(); env > 0) cap = std::min(cap, env);
-      return Reading{.free_bytes = std::min(mem.available_bytes, rem), .cap_bytes = cap};
-    }
+    case ResourceKind::ram:
+      return Reading{.free_bytes = std::min(mem.available_bytes, rem), .cap_bytes = mem.total_bytes};
     case ResourceKind::commit: return Reading{.free_bytes = mem.commit_available_bytes};
     case ResourceKind::cgroup:
       return host.cgroup_available_bytes ? std::optional<Reading>(Reading{.free_bytes = *host.cgroup_available_bytes}) : std::nullopt;
@@ -108,15 +132,11 @@ Ledger::Grant reserve_retry(Ledger& ledger, std::span<const Amount> req, OnExhau
   try { return ledger.reserve(req); }
   catch (const Exhausted& e) { if (!on_exhausted(e)) throw; return ledger.reserve(req); }
 }
+
 }  // namespace
 
-DeviceVramInfo device_vram_info(int device) {
-  if (device == -1) CUDA_CHECK(cudaGetDevice(&device));
-  return query_vram_locked(device);
-}
-std::optional<DeviceVramInfo> try_device_vram_info(int device) noexcept {
-  try { return device_vram_info(device); } catch (...) { (void)cudaGetLastError(); return {}; }
-}
+DeviceVramInfo device_vram_info(int device) { if (device == -1) CUDA_CHECK(cudaGetDevice(&device)); return query_vram_locked(device); }
+std::optional<DeviceVramInfo> try_device_vram_info(int device) noexcept { try { return device_vram_info(device); } catch (...) { (void)cudaGetLastError(); return {}; } }
 std::optional<std::size_t> nvml_free_bytes(int device) {
   const os::NvmlClient& nvml = os::NvmlClient::instance();
   if (!nvml.has_memory_info()) return {};
@@ -179,6 +199,8 @@ Ledger& memory_ledger() {
     limits.push_back(Limit{k_disk, Account{.free_bytes = query_disk_free_bytes({})}, true, false});
     return limits;
   }(), discover_resource);
+  static const bool synced = (sync_ram_budget(ledger), true);
+  (void)synced;
   return ledger;
 }
 std::size_t refresh_host_memory() {
@@ -186,19 +208,18 @@ std::size_t refresh_host_memory() {
   const auto scopes = std::span(k_host_scopes).first(k_host_scopes.size() - !ledger.inspect(k_cgroup).has_value());
   std::optional<os::HostCapacity> host;
   ledger.refresh([&](const Limit& l) { if (!host) host = os::host_capacity(); return observe_host(l, *host); }, false, scopes);
+  sync_ram_budget(ledger);
   return host->pin_headroom_bytes;
 }
 void refresh_disk_memory(const std::filesystem::path& dir) {
-  const std::size_t free_b = query_disk_free_bytes(dir);
-  memory_ledger().refresh([free_b](const Limit&) { return Reading{.free_bytes = free_b}; }, false, std::span(&k_disk, 1));
+  memory_ledger().refresh([b = query_disk_free_bytes(dir)](const Limit&) { return Reading{.free_bytes = b}; }, false, std::span(&k_disk, 1));
 }
 std::size_t available_vram_bytes(int device, std::size_t floor_bytes, std::size_t cap_bytes,
                                  std::size_t owned_bytes, std::size_t fixed_bytes) {
   if (device == -1) CUDA_CHECK(cudaGetDevice(&device));
   auto& ledger = memory_ledger();
   const Resource target{ResourceKind::device, device}, proc{ResourceKind::process, device};
-  if (!ledger.inspect(target)) (void)ledger.reserve(std::array{Amount{target, 0}});
-  ledger.refresh(observe_memory, false, std::array{target, proc});
+  if (!ledger.ensure(target)) ledger.refresh(observe_memory, false, std::array{target, proc});
   const Account dev_acc = ledger.inspect(target)->account, proc_acc = ledger.inspect(proc)->account;
   const std::size_t eff_floor = std::max(dev_acc.floor_bytes, floor_bytes);
   std::size_t other_owned = vram::sat_sub(std::max(proc_acc.owned_bytes, proc_acc.observed_used_bytes), owned_bytes);
@@ -231,9 +252,7 @@ Ledger::Grant reserve_host_pin(std::size_t span_bytes, std::size_t headroom_byte
   return reserve_retry(ledger, std::span(reqs).first(n), [](const Exhausted& e) { return retry_host_exhausted(e, true); });
 }
 Ledger::Grant reserve_disk(const std::filesystem::path& dir, std::size_t bytes) {
-  auto& ledger = memory_ledger();
-  const std::array req{Amount{k_disk, bytes}};
-  return reserve_retry(ledger, req, [&](const Exhausted&) { refresh_disk_memory(dir); return true; });
+  return reserve_retry(memory_ledger(), std::array{Amount{k_disk, bytes}}, [&](const Exhausted&) { refresh_disk_memory(dir); return true; });
 }
 
 }  // namespace tela::cuda
@@ -241,39 +260,18 @@ Ledger::Grant reserve_disk(const std::filesystem::path& dir, std::size_t bytes) 
 namespace tela::os {
 namespace {
 
-struct RamBudgetState {
-  struct Entry { std::uint64_t id = 0; std::optional<std::size_t> value; admission::Ledger::Budget budget; };
-  std::mutex mu;
-  std::uint64_t next_id = 0;
-  std::vector<Entry> stack;
-  RamBudgetState() { stack.emplace_back(); }
-};
-RamBudgetState& ram_budget_state() noexcept { static RamBudgetState state; return state; }
-
-admission::Ledger::Budget make_ram_budget(std::optional<std::size_t> bytes) noexcept {
-  if (!bytes || *bytes == 0) return {};
-  try {
-    return admission::Ledger::Budget(cuda::memory_ledger(),
-                                     {{{admission::ResourceKind::ram, 0}, 0, *bytes}, {{admission::ResourceKind::commit, 0}, 0, *bytes}});
-  } catch (...) { return {}; }
-}
-void set_persistent_budget(std::optional<std::size_t> v) noexcept {
-  auto next = make_ram_budget(v);
-  auto& st = ram_budget_state();
-  std::lock_guard lock(st.mu);
-  st.stack[0].value = v; std::swap(st.stack[0].budget, next);
-}
 void pop_scope(std::uint64_t& token, bool commit_scope) noexcept {
   if (!token) return;
-  admission::Ledger::Budget old;
-  auto& st = ram_budget_state();
-  std::lock_guard lock(st.mu);
-  if (const auto it = std::ranges::find(st.stack, token, &RamBudgetState::Entry::id); it != st.stack.end() && it != st.stack.begin()) {
-    old = std::move(commit_scope ? st.stack[0].budget : it->budget);
-    if (commit_scope) { st.stack[0].value = it->value; st.stack[0].budget = std::move(it->budget); }
-    st.stack.erase(it);
+  {
+    auto& st = ram_budget_state();
+    std::lock_guard lock(st.mu);
+    if (const auto it = std::ranges::find(st.stack, token, &RamBudgetState::Entry::id); it != st.stack.end() && it != st.stack.begin()) {
+      if (commit_scope) st.stack[0].value = it->value;
+      st.stack.erase(it);
+    }
   }
   token = 0;
+  sync_ram_budget(cuda::memory_ledger());
 }
 
 }  // namespace
@@ -286,13 +284,18 @@ std::optional<std::size_t> explicit_host_ram_budget_bytes() noexcept {
   auto& st = ram_budget_state(); std::lock_guard lock(st.mu); return st.stack.back().value;
 }
 std::size_t host_ram_budget_bytes() noexcept { return explicit_host_ram_budget_bytes().value_or(host_ram_env_bytes()); }
-void set_host_ram_budget_bytes(std::size_t bytes) noexcept { set_persistent_budget(bytes); }
-void clear_host_ram_budget_bytes() noexcept { set_persistent_budget(std::nullopt); }
+void set_host_ram_budget_bytes(std::size_t bytes) noexcept {
+  { auto& st = ram_budget_state(); std::lock_guard lock(st.mu); st.stack[0].value = bytes; }
+  sync_ram_budget(cuda::memory_ledger());
+}
+void clear_host_ram_budget_bytes() noexcept {
+  { auto& st = ram_budget_state(); std::lock_guard lock(st.mu); st.stack[0].value.reset(); }
+  sync_ram_budget(cuda::memory_ledger());
+}
 ScopedRamBudget::ScopedRamBudget(std::optional<std::size_t> next_bytes, bool apply) noexcept {
   if (!apply) return;
-  auto budget = make_ram_budget(next_bytes);
-  auto& st = ram_budget_state(); std::lock_guard lock(st.mu);
-  st.stack.push_back({token_ = ++st.next_id, next_bytes, std::move(budget)});
+  { auto& st = ram_budget_state(); std::lock_guard lock(st.mu); st.stack.push_back({token_ = ++st.next_id, next_bytes}); }
+  sync_ram_budget(cuda::memory_ledger());
 }
 void ScopedRamBudget::commit() noexcept { pop_scope(token_, true); }
 ScopedRamBudget::~ScopedRamBudget() noexcept { pop_scope(token_, false); }
@@ -311,8 +314,9 @@ void require_host_ram(std::size_t need_bytes, std::string_view label, const Host
     if (const auto lim = cuda::memory_ledger().inspect({admission::ResourceKind::ram, 0})) {
       acc = lim->account; acc.free_bytes = eff_avail; acc.floor_bytes = std::max(acc.floor_bytes, reserve);
     }
+    acc.observed_used_bytes = std::max(acc.observed_used_bytes, process_private_rss_bytes());
     if (budget > 0) {
-      const std::size_t cap_eff = vram::sat_sub(vram::sat_sub(budget, process_private_rss_bytes()), reserve);
+      const std::size_t cap_eff = vram::sat_sub(budget, reserve);
       acc.cap_bytes = acc.cap_bytes ? std::min(*acc.cap_bytes, cap_eff) : cap_eff;
     }
   }
@@ -320,7 +324,8 @@ void require_host_ram(std::size_t need_bytes, std::string_view label, const Host
   if (!gap.max_bytes()) return;
   constexpr double k_gib = double(std::size_t(1) << 30);
   const std::size_t phys_head = vram::sat_sub(eff_avail, acc.floor_bytes);
-  const std::size_t head = acc.cap_bytes ? std::min(phys_head, vram::sat_sub(*acc.cap_bytes, acc.owned_bytes)) : phys_head;
+  const std::size_t used_own = vram::sat_add(std::max(acc.owned_bytes, acc.observed_used_bytes), acc.pending_owned_bytes);
+  const std::size_t head = acc.cap_bytes ? std::min(phys_head, vram::sat_sub(*acc.cap_bytes, used_own)) : phys_head;
   std::string msg = std::format(
       "{}: needs {:.2f} GiB host RAM, but only {:.2f} GiB headroom is available (available={:.2f} GiB{}, reserve={:.2f} GiB, total={:.2f} GiB{}); shorten the clip, lower resolution, {}use a streaming upscaler{}",
       label.empty() ? std::string_view("host allocation") : label, double(need_bytes) / k_gib, double(head) / k_gib,

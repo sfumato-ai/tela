@@ -158,10 +158,10 @@ Ledger::Ledger(std::vector<Limit> limits, Discover discover) : shared_(std::make
 
 Ledger::~Ledger() noexcept { std::lock_guard lock(shared_->mu_); shared_->retired_ = true; }
 
-void Ledger::include(Resource resource) {
+bool Ledger::ensure(Resource resource) {
   {
     std::lock_guard lock(shared_->mu_);
-    if (std::ranges::find(shared_->state_.limits, resource, &Limit::resource) != shared_->state_.limits.end()) return;
+    if (std::ranges::find(shared_->state_.limits, resource, &Limit::resource) != shared_->state_.limits.end()) return false;
     if (!shared_->discover_ || !valid(resource)) throw std::invalid_argument("unknown memory resource");
   }
   const std::vector<Limit> fresh = shared_->discover_(resource);
@@ -169,6 +169,7 @@ void Ledger::include(Resource resource) {
   if (std::ranges::find(fresh, resource, &Limit::resource) == fresh.end()) throw std::invalid_argument("invalid discovered memory limit");
   std::lock_guard lock(shared_->mu_);
   auto& ls = shared_->state_.limits;
+  if (std::ranges::find(ls, resource, &Limit::resource) != ls.end()) return false;
   const bool has_ram = std::ranges::find(ls, Resource{ResourceKind::ram}, &Limit::resource) != ls.end();
   ls.reserve(checked::add(ls.size(), fresh.size()));
   shared_->defaults_.reserve(checked::add(shared_->defaults_.size(), fresh.size()));
@@ -179,14 +180,13 @@ void Ledger::include(Resource resource) {
     shared_->defaults_.push_back({item.resource, item.account.floor_bytes, item.account.cap_bytes});
   }
   shared_->update_ceilings();
+  return true;
 }
 
 Ledger::Budget::Budget(Ledger& ledger, std::vector<Ceiling> ceilings) : ledger_(ledger.shared_) {
-  for (const auto& c : ceilings) ledger.include(c.resource);
-  std::lock_guard lock(ledger_->mu_);
-  ledger_->check_healthy();
-  id_ = ++ledger_->next_budget_id_;
-  ledger_->budgets_.push_back({id_, std::move(ceilings)});
+  for (const auto& c : ceilings) (void)ledger.ensure(c.resource);
+  std::lock_guard lock(ledger_->mu_); ledger_->check_healthy();
+  ledger_->budgets_.push_back({id_ = ++ledger_->next_budget_id_, std::move(ceilings)});
   ledger_->update_ceilings();
 }
 Ledger::Budget& Ledger::Budget::operator=(Budget&& o) noexcept {
@@ -198,8 +198,7 @@ void Ledger::Budget::reset() noexcept {
   if (!ledger_ || !id_) return;
   std::lock_guard lock(ledger_->mu_);
   std::erase_if(ledger_->budgets_, [id = id_](const State::BudgetEntry& e) { return e.id == id; });
-  ledger_->update_ceilings();
-  ledger_.reset(); id_ = 0;
+  ledger_->update_ceilings(); ledger_.reset(); id_ = 0;
 }
 
 std::optional<Limit> Ledger::inspect(Resource r) const noexcept {
@@ -208,11 +207,7 @@ std::optional<Limit> Ledger::inspect(Resource r) const noexcept {
   return it == shared_->state_.limits.end() ? std::nullopt : std::optional<Limit>(*it);
 }
 Balance Ledger::snapshot() const { std::lock_guard lock(shared_->mu_); return shared_->state_; }
-void Ledger::verify() const {
-  std::lock_guard lock(shared_->mu_);
-  shared_->check_healthy();
-  for (const auto& l : shared_->state_.limits) require_account(l, 0);
-}
+void Ledger::verify() const { std::lock_guard lock(shared_->mu_); shared_->check_healthy(); for (const auto& l : shared_->state_.limits) require_account(l, 0); }
 
 void Ledger::refresh(const Probe& observe, bool invalidate_pending, std::span<const Resource> resources) {
   std::vector<std::size_t> idx;
@@ -231,7 +226,7 @@ void Ledger::refresh(const Probe& observe, bool invalidate_pending, std::span<co
 }
 
 void Ledger::opaque(const Action& fence, const Probe& observe, const Action& op, std::optional<Resource> target) {
-  if (target) include(*target);
+  if (target) (void)ensure(*target);
   std::vector<std::size_t> idx;
   if (target) {
     std::lock_guard lock(shared_->mu_);
@@ -255,7 +250,7 @@ void Ledger::opaque(const Action& fence, const Probe& observe, const Action& op,
 
 Ledger::Grant Ledger::reserve(std::span<const Amount> requests) {
   if (requests.empty()) throw std::invalid_argument("empty memory reservation");
-  for (const auto& req : requests) include(req.resource);
+  for (const auto& req : requests) (void)ensure(req.resource);
   const GateGuard guard(shared_, false);
   std::lock_guard lock(shared_->mu_);
   shared_->check_healthy();
@@ -346,21 +341,19 @@ void Ledger::Grant::release_impl(std::optional<std::size_t> partial, const Actio
   const GateGuard guard(owner, false);
   auto& ls = owner->state_.limits;
   bool retiring = !partial.has_value();
-  try {
-    {
-      std::lock_guard lock(owner->mu_);
-      bool all_zero = true;
-      for (const auto& [i, b] : debits_) {
-        const std::size_t step = partial ? std::min(b, *partial) : b;
-        if (partial && b < *partial) throw std::logic_error("partial release exceeds grant");
-        if (ls[i].account.owned_bytes < step) throw std::logic_error("memory ownership lost");
-        (void)checked::add(ls[i].account.returned_bytes, step);
-        all_zero &= (b == step);
-      }
-      retiring |= all_zero;
+  {
+    std::lock_guard lock(owner->mu_);
+    bool all_zero = true;
+    for (const auto& [i, b] : debits_) {
+      const std::size_t step = partial ? std::min(b, *partial) : b;
+      if (partial && b < *partial) throw std::logic_error("partial release exceeds grant");
+      if (ls[i].account.owned_bytes < step) throw std::logic_error("memory ownership lost");
+      (void)checked::add(ls[i].account.returned_bytes, step);
+      all_zero &= (b == step);
     }
-    fn();
-  } catch (...) { owner->poison(); owner_.reset(); throw; }
+    retiring |= all_zero;
+  }
+  try { fn(); } catch (...) { owner->poison(); owner_.reset(); throw; }
   std::lock_guard lock(owner->mu_);
   for (auto& [i, b] : debits_) {
     const std::size_t step = partial ? *partial : b;
@@ -372,10 +365,8 @@ void Ledger::Grant::release_impl(std::optional<std::size_t> partial, const Actio
 }
 
 void Ledger::Grant::teardown_impl(std::optional<std::size_t> partial, const Action& fn) noexcept {
-  try {
-    if (!is_backed() || (partial && *partial == 0)) fn();
-    else release_impl(partial, fn);
-  } catch (const std::exception& e) { std::fprintf(stderr, "memory teardown failed: %s\n", e.what()); }
+  try { if (!is_backed() || (partial && *partial == 0)) fn(); else release_impl(partial, fn); }
+  catch (const std::exception& e) { std::fprintf(stderr, "memory teardown failed: %s\n", e.what()); }
   catch (...) { std::fputs("memory teardown failed\n", stderr); }
 }
 void Ledger::Grant::release(const Action& fn) { release_impl(std::nullopt, fn); }

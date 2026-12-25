@@ -110,6 +110,7 @@ class Ledger {
   ~Ledger() noexcept;
   Ledger(const Ledger&) = delete;
   Ledger& operator=(const Ledger&) = delete;
+  bool ensure(Resource resource);
   [[nodiscard]] Grant reserve(std::span<const Amount> requests);
   std::optional<Limit> inspect(Resource resource) const noexcept;
   Balance snapshot() const;
@@ -118,7 +119,6 @@ class Ledger {
   void verify() const;
 
  private:
-  void include(Resource resource);
   std::shared_ptr<State> shared_;
 };
 

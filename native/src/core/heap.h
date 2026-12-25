@@ -8,11 +8,13 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace tela {
@@ -130,7 +132,6 @@ class Heap {
                    std::size_t commit_from = 0, std::size_t commit_bytes = 0);
   struct VmmChunk {
     unsigned long long handle = 0;
-    std::size_t bytes = 0;
     admission::Ledger::Grant grant;
   };
   void unmap_from(std::size_t keep_chunks, bool is_nothrow);

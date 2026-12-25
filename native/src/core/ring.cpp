@@ -39,34 +39,35 @@ std::size_t uncovered_bytes(const std::vector<std::pair<std::size_t, std::size_t
   return total;
 }
 
-void merge_range(std::vector<std::pair<std::size_t, std::size_t>>& ranges, std::size_t a, std::size_t b) {
+void merge_range_inplace(std::vector<std::pair<std::size_t, std::size_t>>& ranges, std::size_t a, std::size_t b) noexcept {
   if (a >= b) return;
-  std::vector<std::pair<std::size_t, std::size_t>> out;
-  out.reserve(ranges.size() + 1);
-  bool placed = false;
-  for (const auto& [lo, hi] : ranges) {
-    if (hi < a) out.emplace_back(lo, hi);
-    else if (lo > b) { if (!placed) { out.emplace_back(a, b); placed = true; } out.emplace_back(lo, hi); }
-    else { a = std::min(a, lo); b = std::max(b, hi); }
-  }
-  if (!placed) out.emplace_back(a, b);
-  ranges.swap(out);
+  std::size_t i = 0;
+  while (i < ranges.size() && ranges[i].second < a) ++i;
+  std::size_t j = i;
+  for (; j < ranges.size() && ranges[j].first <= b; ++j) { a = std::min(a, ranges[j].first); b = std::max(b, ranges[j].second); }
+  if (i == j) ranges.insert(ranges.begin() + static_cast<std::ptrdiff_t>(i), {a, b});
+  else { ranges[i] = {a, b}; ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i + 1), ranges.begin() + static_cast<std::ptrdiff_t>(j)); }
 }
 
-std::size_t subtract_range(std::vector<std::pair<std::size_t, std::size_t>>& ranges, std::size_t a, std::size_t b) noexcept {
+std::size_t subtract_range_inplace(std::vector<std::pair<std::size_t, std::size_t>>& ranges, std::size_t a, std::size_t b,
+                                   bool& split_oom) noexcept {
+  split_oom = false;
   if (a >= b || ranges.empty()) return 0;
   std::size_t removed = 0;
-  std::vector<std::pair<std::size_t, std::size_t>> out;
-  out.reserve(ranges.size() + 1);
-  for (const auto& [lo, hi] : ranges) {
-    if (hi <= a || lo >= b) out.emplace_back(lo, hi);
-    else {
-      removed += std::min(hi, b) - std::max(lo, a);
-      if (lo < a) out.emplace_back(lo, a);
-      if (hi > b) out.emplace_back(b, hi);
+  for (std::size_t i = 0; i < ranges.size();) {
+    auto& [lo, hi] = ranges[i];
+    if (hi <= a) { ++i; continue; }
+    if (lo >= b) break;
+    if (lo < a && hi > b) {
+      if (ranges.size() == ranges.capacity()) { try { ranges.reserve(ranges.size() + 1); } catch (...) { split_oom = true; return 0; } }
+      const std::size_t right_hi = ranges[i].second;
+      ranges[i].second = a;
+      ranges.insert(ranges.begin() + static_cast<std::ptrdiff_t>(i + 1), {b, right_hi});
+      return b - a;
     }
+    removed += std::min(hi, b) - std::max(lo, a);
+    if (lo < a) { hi = a; ++i; } else if (hi > b) { lo = b; ++i; } else ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i));
   }
-  ranges.swap(out);
   return removed;
 }
 
@@ -74,6 +75,7 @@ std::size_t subtract_range(std::vector<std::pair<std::size_t, std::size_t>>& ran
 
 Pinned::Pinned(std::size_t bytes, UnpinnedTag) {
   size_ = align_page_checked(bytes);
+  committed_ranges_.reserve(1);
   admission::Ledger::Grant grant = cuda::reserve_host_ram(size_);
   grant.back([&] {
     data_ = static_cast<std::byte*>(size_ >= k_huge_bytes ? os::alloc_host_huge(size_) : os::alloc_host(size_));
@@ -114,10 +116,11 @@ void Pinned::commit(std::size_t offset_bytes, std::size_t bytes) {
   const std::size_t end = std::min(size_, checked::round_up(checked::add(offset_bytes, clamped), page));
   const std::size_t delta = uncovered_bytes(committed_ranges_, start, end);
   if (delta == 0) return;
+  committed_ranges_.reserve(committed_ranges_.size() + 2);
   admission::Ledger::Grant grant = cuda::reserve_host_ram(delta);
   grant.back([&] { os::commit_host(data_, start, end - start); });
   commit_grant_.absorb(std::move(grant));
-  merge_range(committed_ranges_, start, end);
+  merge_range_inplace(committed_ranges_, start, end);
 }
 
 void Pinned::decommit(std::size_t offset_bytes, std::size_t bytes) noexcept {
@@ -129,7 +132,10 @@ void Pinned::decommit(std::size_t offset_bytes, std::size_t bytes) noexcept {
   const std::size_t end = (req_end / page) * page;
   if (begin >= end) return;
   auto decommit_span = [&](std::size_t lo, std::size_t hi) noexcept {
-    if (lo < hi) commit_grant_.teardown_bytes(subtract_range(committed_ranges_, lo, hi), [&] { os::decommit_host(data_, lo, hi - lo); });
+    if (lo >= hi) return;
+    bool split_oom = false;
+    const std::size_t freed = subtract_range_inplace(committed_ranges_, lo, hi, split_oom);
+    if (!split_oom) commit_grant_.teardown_bytes(freed, [&] { os::decommit_host(data_, lo, hi - lo); });
   };
   if (!is_pinned_ || !pinned_base_ || pinned_bytes_ == 0) {
     decommit_span(begin, end);

@@ -72,6 +72,16 @@ void test_pinned_reserved_lazy_commit_under_tight_budget() {
     require(owned_of(k_ram) == ram0 && owned_of(k_commit) == commit0,
             "remaining decommit(32 MiB) returns ram and commit to baseline");
 
+    buf->commit(0, 64 * MiB);
+    buf->decommit(16 * MiB, 32 * MiB);
+    require(owned_of(k_ram) == ram0 + 32 * MiB && owned_of(k_commit) == commit0 + 32 * MiB,
+            "interior hole decommit splits range in-place and credits exact -32 MiB");
+    buf->commit(8 * MiB, 48 * MiB);
+    require(owned_of(k_ram) == ram0 + 64 * MiB && owned_of(k_commit) == commit0 + 64 * MiB,
+            "overlapping re-commit merges ranges in-place and debits exact +32 MiB");
+    buf->decommit(0, 64 * MiB);
+    require(owned_of(k_ram) == ram0 && owned_of(k_commit) == commit0, "full decommit restores baseline");
+
     buf->commit(0, 8 * MiB);
     const bool pinned = buf->pin(0, 8 * MiB, 0, nullptr);
     if (pinned) {
@@ -135,6 +145,72 @@ void test_scoped_ram_budget_restore_and_concurrency() {
           "commit() persists ScopedRamBudget past scope exit");
   os::clear_host_ram_budget_bytes();
   require(!os::explicit_host_ram_budget_bytes().has_value(), "clear_host_ram_budget_bytes clears committed budget");
+
+  {
+    const os::ScopedRamBudget outer(128 * MiB);
+    require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == std::optional<std::size_t>(128 * MiB),
+            "128 MiB outer cap installed");
+    {
+      const os::ScopedRamBudget wider(512 * MiB);
+      require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == std::optional<std::size_t>(512 * MiB),
+              "inner ScopedRamBudget widens Ledger cap 128 MiB -> 512 MiB");
+    }
+    require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == std::optional<std::size_t>(128 * MiB),
+            "widened scope exit restores 128 MiB cap");
+    {
+      const os::ScopedRamBudget clear_zero(std::size_t{0});
+      require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == base_cap,
+              "inner ScopedRamBudget(0) clears Ledger cap to physical total");
+    }
+    {
+      const os::ScopedRamBudget clear_opt(std::nullopt);
+      require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == base_cap,
+              "inner ScopedRamBudget(nullopt) clears Ledger cap when env unset");
+    }
+    require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == std::optional<std::size_t>(128 * MiB),
+            "clearing scope exits restore 128 MiB cap");
+  }
+  require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == base_cap, "outer exit restores base_cap");
+
+  os::set_env("TELA_RAM_BUDGET", "128M");
+  cuda::refresh_host_memory();
+  require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == std::optional<std::size_t>(128 * MiB),
+          "TELA_RAM_BUDGET env applies through active Ledger::Budget");
+  {
+    const os::ScopedRamBudget widen_env(512 * MiB);
+    require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == std::optional<std::size_t>(512 * MiB),
+            "ScopedRamBudget widens TELA_RAM_BUDGET 128 MiB -> 512 MiB");
+    {
+      const os::ScopedRamBudget clear_env(std::size_t{0});
+      require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == base_cap,
+              "ScopedRamBudget(0) overrides TELA_RAM_BUDGET to unlimited");
+    }
+    require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == std::optional<std::size_t>(512 * MiB),
+            "ScopedRamBudget(0) exit restores 512 MiB");
+  }
+  require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == std::optional<std::size_t>(128 * MiB),
+          "exit restores TELA_RAM_BUDGET env cap");
+  os::unset_env("TELA_RAM_BUDGET");
+  cuda::refresh_host_memory();
+  require(cuda::memory_ledger().inspect(k_ram)->account.cap_bytes == base_cap, "unset env restores base_cap");
+
+  {
+    const std::size_t rss0 = os::process_private_rss_bytes();
+    const std::size_t budget = std::max<std::size_t>(rss0 * 2 + 128 * MiB, 512 * MiB);
+    const std::size_t own = budget / 2 + 16 * MiB;
+    const os::HostCapacity hc = os::host_capacity();
+    if (hc.memory.effective_available_bytes() > own + 128 * MiB) {
+      const os::ScopedRamBudget cap_guard(budget);
+      auto grant = cuda::reserve_host_ram(own);
+      grant.back([] {});
+      require(owned_of(k_ram) >= own && own > budget / 2, "owned bytes exceed budget / 2");
+      os::require_host_ram(32 * MiB, "owned_over_half_budget");
+      const std::string over = check::error_of([&] { os::require_host_ram(budget, "over_budget"); });
+      require(over.find("--ram-budget") != std::string::npos,
+              "over_budget triggers ownership diagnostic: " + over);
+      grant.release([] {});
+    }
+  }
 
   constexpr int k_threads = 8;
   std::barrier start_gate(k_threads);

@@ -137,9 +137,13 @@ void test_uma_propagation_and_multi_gpu_isolation() {
   require(ledger.inspect(k_ram)->account.owned_bytes == 0, "discrete GPU 0 does not debit host RAM");
   require(!ledger.inspect(k_gpu1).has_value(), "GPU 1 still untouched");
 
+  require(ledger.ensure(k_gpu1), "ensure(k_gpu1) returns true on first discovery");
+  require(!ledger.ensure(k_gpu1), "ensure(k_gpu1) returns false when already discovered");
+  require(discovered_devs == 2, "ensure discovered GPU 1 once without dummy reserve");
+
   auto g1 = ledger.reserve(std::array{Amount{k_gpu1, 64}});
   g1.back([] {});
-  require(discovered_devs == 2, "lazy discovery ran independently for GPU 1");
+  require(discovered_devs == 2, "reserve reuses already-ensured GPU 1");
   require(ledger.inspect(k_gpu1)->account.owned_bytes == 64, "GPU 1 device debited");
   require(ledger.inspect(k_proc1)->account.owned_bytes == 64, "GPU 1 process debited");
   require(ledger.inspect(k_ram)->account.owned_bytes == 64, "UMA GPU 1 propagated to ram");
@@ -218,6 +222,10 @@ void test_grant_transactions_and_opaque() {
   require(ledger.inspect(k_gpu0)->account.owned_bytes == 48, "absorb combines backed debits");
   g1.teardown_bytes(16, [] {});
   require(ledger.inspect(k_gpu0)->account.owned_bytes == 32 && g1.is_backed(), "teardown_bytes releases partial delta");
+  require(ledger.snapshot().healthy, "ledger healthy before invalid partial release");
+  g1.teardown_bytes(64, [] {});
+  require(ledger.snapshot().healthy && ledger.inspect(k_gpu0)->account.owned_bytes == 32,
+          "invalid partial release > grant does not poison ledger or corrupt ownership");
   g1.teardown_bytes(32, [] {});
   require(ledger.inspect(k_gpu0)->account.owned_bytes == 0 && !g1.is_backed(), "final teardown_bytes retires grant");
 
