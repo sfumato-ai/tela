@@ -167,9 +167,9 @@ void check_nvidia_smi_csv_parser_fixtures() {
         << "  *--query-compute-apps=*)\n"
         << "    printf 'called\\n' > '" << apps_called.string() << "'\n"
         << "    printf 'bad_row\\n'\n"
-        << "    printf 'GPU-fake-uuid, 7777, /usr/bin/python.exe, [N/A]\\n'\n"
-        << "    printf 'GPU-fake-uuid, 8888, D:\\\\\\310\\355\\274\\376\\\\WeChat.exe, 0\\n'\n"
-        << "    printf 'GPU-fake-uuid, 9999, /usr/bin/worker, 10240\\n'\n"
+        << "    printf 'GPU-fake-uuid, 4200777, /usr/bin/python.exe, [N/A]\\n'\n"
+        << "    printf 'GPU-fake-uuid, 4200888, D:\\\\\\310\\355\\274\\376\\\\WeChat.exe, 0\\n'\n"
+        << "    printf 'GPU-fake-uuid, 4200999, /usr/bin/worker, 10240\\n'\n"
         << "    ;;\n"
         << "esac\n";
   }
@@ -187,9 +187,9 @@ void check_nvidia_smi_csv_parser_fixtures() {
   require(msg.find("RTX 4070") != std::string::npos, "CSV parser extracted GPU name: " + msg);
   require(msg.find("10,240 MiB") != std::string::npos && msg.find("worker") != std::string::npos,
           "CSV parser extracted numeric process MiB: " + msg);
-  require(msg.find("7777") != std::string::npos && msg.find("python.exe") != std::string::npos,
+  require(msg.find("4200777") != std::string::npos && msg.find("python.exe") != std::string::npos,
           "CSV parser tolerated WDDM [N/A] VRAM row: " + msg);
-  require(msg.find("8888") != std::string::npos && msg.find("WeChat.exe") != std::string::npos,
+  require(msg.find("4200888") != std::string::npos && msg.find("WeChat.exe") != std::string::npos,
           "CSV parser tolerated raw GBK path in process_name: " + msg);
 #endif
 }
