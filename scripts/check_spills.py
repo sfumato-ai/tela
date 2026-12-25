@@ -20,6 +20,8 @@ import argparse, concurrent.futures, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 ARCH_RE = re.compile(r"^\s*(?:arch\s*=\s*|code for\s+)(sm_\w+)\s*$")
+FATBIN_ARCH_RE = re.compile(r"^\s*arch\s*=\s*(sm_\w+)\s*$")
+CODE_ARCH_RE = re.compile(r"^\s*code for\s+(sm_\w+)\s*$")
 ARCH_FAMILY_RE = re.compile(r"^(sm_\d+)([af])$")
 RES_FUNC_RE = re.compile(r"^\s*Function\s+([^\s:]+)\s*:\s*$")
 RES_LINE_RE = re.compile(r"REG:(\d+).*?STACK:(\d+).*?SHARED:(\d+).*?LOCAL:(\d+)")
@@ -101,8 +103,17 @@ def parse_sass_spills(text: str) -> dict[tuple[str, str], tuple[int, int]]:
     counts: dict[tuple[str, str], list[int]] = {}
     arch, fn = "unknown", None
     for line in text.splitlines():
-        if m := ARCH_RE.match(line):
+        if m := FATBIN_ARCH_RE.match(line):
             arch, fn = m.group(1), None
+        elif m := CODE_ARCH_RE.match(line):
+            # CUDA 13.4+ cuobjdump emits `arch = sm_120f` followed by `\tcode for sm_120` for a
+            # single family-specific cubin; keep the authoritative fatbin arch instead of downgrading
+            # to the base ISA (which would split resource/SASS rows and trigger a false ODR hit).
+            code_arch = m.group(1)
+            fm = ARCH_FAMILY_RE.match(arch)
+            if not (fm and fm.group(1) == code_arch):
+                arch = code_arch
+            fn = None
         elif m := SASS_FUNC_RE.match(line):
             fn = m.group(1)
             counts.setdefault((arch, fn), [0, 0])

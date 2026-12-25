@@ -407,6 +407,45 @@ def main() -> int:
             failures += 1
             print(f"  out={out_odr[:300]}")
 
+        # CUDA 13.4 sm_120f cubin emits `arch = sm_120f` + `\tcode for sm_120` in --dump-sass;
+        # must stay unified under sm_120f (no split row, no false ODR collision).
+        checks += 1
+        sm120f_stub = write_stub(
+            work,
+            "sm120f_cu134",
+            ("arch = sm_120f", "Function _Z10fp4_kernelv:", "  REG:128 STACK:16 SHARED:0 LOCAL:0"),
+            (
+                "  arch = sm_120f",
+                "\tcode for sm_120",
+                "\t\tFunction : _Z10fp4_kernelv",
+                "        /*0010*/ STL [R1], R0 ;",
+                "        /*0020*/ LDL R0, [R1] ;",
+            ),
+        )
+        sm120f_json = work / "report_sm120f.json"
+        rc_120f, out_120f = run_gate(sm120f_stub, ("--strict-hot", "--json", str(sm120f_json)), work)
+        rep_120f = json.loads(sm120f_json.read_text(encoding="utf-8")) if sm120f_json.is_file() else {}
+        spills_120f = rep_120f.get("spills") or []
+        standalone_sass = gate.parse_sass_spills(
+            "code for sm_89\n\tFunction : _Z3foov\n/*0010*/ STL [R1], R0 ;\n"
+        )
+        ok = (
+            rc_120f == 1
+            and rep_120f.get("odr_collision_count") == 0
+            and rep_120f.get("frame_count") == 0
+            and len(spills_120f) == 1
+            and spills_120f[0].get("arch") == "sm_120f"
+            and spills_120f[0].get("regs") == 128
+            and spills_120f[0].get("stack") == 16
+            and spills_120f[0].get("stl") == 1
+            and spills_120f[0].get("ldl") == 1
+            and standalone_sass == {("sm_89", "_Z3foov"): (1, 0)}
+        )
+        print(f"{'PASS' if ok else 'FAIL'} sm120f-cu134-code-for-base: rc={rc_120f} odr={rep_120f.get('odr_collision_count')}")
+        if not ok:
+            failures += 1
+            print(f"  out={out_120f[:300]}")
+
         # Chunking respects max_count and Windows 16000 char cap
         checks += 1
         syms_130 = [f"_Z7suspect{i:03d}v" for i in range(130)]
