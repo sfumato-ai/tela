@@ -753,11 +753,8 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
     if (any_otf_no_fold) otf_stage.finish(stream);
   }
 
-  if (resident_blocks_ < arch_.num_layers) {
-    heap_.pin_host_tail(blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset);
-    quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
-    ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
-  }
+  (void)quant::finalize_block_ring(heap_, ring_arena_, std::span<const BlockLayout>(blocks_), resident_blocks_,
+                                   ring_slots_, ring_pieces_);
 
   loaded_ = true;
   refresh_weights_hash();

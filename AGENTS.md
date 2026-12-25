@@ -127,6 +127,8 @@ For multi-feature, multi-bug, or perf-wave requests, organize work into **Waves*
   - **Tier 3 — Pre-release gate (before any release tag):** Run `scripts/release_gate_gpu.py --manifest <manifest> --bin build/tela --tier release --compare-baseline <base.json>` across **all shipped families** and **ALL owned GPUs (`sm_86` RTX 3090, `sm_89` RTX 4090, `sm_120` RTX 5090, `sm_120a` RTX PRO 6000)** plus Windows MSVC (`cu128` + `cu134`) with fail-closed same-silicon timing/VRAM/RSS/video/audio ratchets.
   - **Push invariants down:** whenever a bug escapes to Tier 2/3, convert the invariant into a Tier 1 check (`style_scan`, `perf_lint`, CPU/L0 unit test, or `fuzz/corpus` seed) so it never needs real weights to catch again.
 - **Code & benchmark discipline:** Check prior art (`transformers`, `llama.cpp`, `vLLM`, `ComfyUI`, `diffusers`); read live callers first; add a general regression test per fix (`docs/CODING_STYLE.md` §6); keep all code portable across Linux GCC `-Wall -Wextra -Werror`, Windows MSVC `/W4`, and CUDA 12.8+ with no nested generic-lambda `constexpr` captures; apples-to-apples timings only.
+- **L0 GPU test fixture safety:** Never hand-compute raw `cudaMalloc` byte sizes for production structs in L0 GPU tests — allocate through production shape/allocator helpers and assert exact element/byte bounds before any kernel launch.
+- **Audit before bare-metal `compute-sanitizer`:** Any new L0 test constructing raw GPU fixtures must pass code audit on all device buffer sizes before running under `compute-sanitizer` on bare-metal GPUs (prevents `Xid 79` PCIe bus drops).
 
 ### SOTA Verification & Test Suite Matrix
 

@@ -131,23 +131,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
   Ideogram4Pipeline() = default;
   ~Ideogram4Pipeline() noexcept override { release_vram_impl(); }
 
-  engine::ModelSpec spec() const override {
-    engine::ModelSpec ms;
-    ms.family = "ideogram4";
-    ms.total_blocks = arch_.num_layers;
-    ms.spatial_multiple = k_spatial_multiple;
-    ms.latent_channels = arch_.in_channels > 0 ? arch_.ae_channels() : 32;
-    ms.default_fps = 0.f;
-    ms.supports_video = false;
-    ms.supports_audio = false;
-    ms.requires_prompt = true;
-    ms.is_upscaler = false;
-    ms.supports_image = true;
-    ms.supports_controlnet = false;
-    ms.supports_dials = false;
-    ms.min_vram_bytes = k_min_vram_bytes;
-    return ms;
-  }
+  engine::ModelSpec spec() const override { return probe_model_spec(arch_); }
 
   engine::RenderMeta meta() const override {
     engine::RenderMeta m;

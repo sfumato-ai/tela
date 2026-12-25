@@ -329,11 +329,13 @@ const nlohmann::json* read_quant_metadata_layers(const Safetensors& st) {
   return &cache.layers;
 }
 
+constexpr std::string_view k_model_diff_prefix = "model.diffusion_model.";
+constexpr std::string_view k_diff_prefix = "diffusion_model.";
+constexpr std::array<std::string_view, 3> k_safetensors_prefixes = {"", k_model_diff_prefix, k_diff_prefix};
+
 std::string_view strip_diffusion_root(std::string_view prefix) noexcept {
-  constexpr std::string_view k_model_diff = "model.diffusion_model.";
-  constexpr std::string_view k_diff = "diffusion_model.";
-  if (prefix.starts_with(k_model_diff)) return prefix.substr(k_model_diff.size());
-  if (prefix.starts_with(k_diff)) return prefix.substr(k_diff.size());
+  if (prefix.starts_with(k_model_diff_prefix)) return prefix.substr(k_model_diff_prefix.size());
+  if (prefix.starts_with(k_diff_prefix)) return prefix.substr(k_diff_prefix.size());
   return prefix;
 }
 
@@ -344,8 +346,8 @@ std::optional<QuantLayerJson> find_quant_metadata_layer(const Safetensors& st, s
   const std::array<std::string, 4> candidates{
       std::string(prefix),
       std::string(bare),
-      "model.diffusion_model." + std::string(bare),
-      "diffusion_model." + std::string(bare),
+      std::string(k_model_diff_prefix) + std::string(bare),
+      std::string(k_diff_prefix) + std::string(bare),
   };
   for (const std::string& cand : candidates) {
     const auto lit = layers->find(cand);
@@ -720,6 +722,35 @@ void populate_matrix_unmapped(const std::shared_ptr<const Safetensors>& st_owner
     const std::size_t bytes = elems * sizeof(__nv_bfloat16);
     read_into(st, w_key, reinterpret_cast<__nv_bfloat16*>(heap.host_mut_at(blk_heap_off + w_off, bytes)), elems);
   }
+}
+
+std::optional<std::string> detect_safetensors_prefix(const Safetensors& st,
+                                                     std::span<const std::string_view> required_keys,
+                                                     std::span<const std::string_view> any_of_keys) {
+  if (required_keys.empty() && any_of_keys.empty()) return std::nullopt;
+  for (const std::string_view pfx : k_safetensors_prefixes) {
+    const std::string p(pfx);
+    bool ok = true;
+    for (const std::string_view key : required_keys) {
+      if (!st.has(p + std::string(key))) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+    if (!any_of_keys.empty()) {
+      bool any_ok = false;
+      for (const std::string_view key : any_of_keys) {
+        if (st.has(p + std::string(key))) {
+          any_ok = true;
+          break;
+        }
+      }
+      if (!any_ok) continue;
+    }
+    return p;
+  }
+  return std::nullopt;
 }
 
 const TensorView& require_tensor(const Safetensors& st, const std::string& name, std::string_view param) {

@@ -28,14 +28,6 @@ using parse::fail;
 using parse::split_pair;
 using parse::toggle;
 
-std::optional<std::string> detect_prefix(const Safetensors& st) {
-  for (const char* pfx : {"", "model.diffusion_model.", "diffusion_model."}) {
-    const std::string p(pfx);
-    if (st.has(p + "embed_image_indicator.weight") && st.has(p + "input_proj.weight")) return p;
-  }
-  return std::nullopt;
-}
-
 [[noreturn]] void bad_ckpt(const Safetensors& st, const std::string& msg) {
   throw parse::ValidationError(st.path().string() + ": " + msg, "checkpoint");
 }
@@ -78,7 +70,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
 }
 
 std::optional<ArchConfig> probe_arch(const Safetensors& st) {
-  const std::optional<std::string> pfx_opt = detect_prefix(st);
+  static constexpr std::string_view k_req[] = {"embed_image_indicator.weight", "input_proj.weight"};
+  const std::optional<std::string> pfx_opt = quant::detect_safetensors_prefix(st, k_req);
   if (!pfx_opt) return std::nullopt;
   const std::string& pfx = *pfx_opt;
 
@@ -164,14 +157,12 @@ std::optional<ArchConfig> probe_arch(const Safetensors& st) {
   return cfg;
 }
 
-std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
-  const auto arch = probe_arch(st);
-  if (!arch) return std::nullopt;
+engine::ModelSpec probe_model_spec(const ArchConfig& arch) noexcept {
   engine::ModelSpec ms{};
   ms.family = "ideogram4";
-  ms.total_blocks = arch->num_layers;
+  ms.total_blocks = arch.num_layers;
   ms.spatial_multiple = k_spatial_multiple;
-  ms.latent_channels = arch->ae_channels();
+  ms.latent_channels = arch.in_channels > 0 ? arch.ae_channels() : 32;
   ms.default_fps = 0.f;
   ms.supports_video = false;
   ms.supports_audio = false;
@@ -182,6 +173,12 @@ std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
   ms.supports_dials = false;
   ms.min_vram_bytes = k_min_vram_bytes;
   return ms;
+}
+
+std::optional<engine::ModelSpec> probe_model_spec(const Safetensors& st) {
+  const auto arch = probe_arch(st);
+  if (!arch) return std::nullopt;
+  return probe_model_spec(*arch);
 }
 
 Options parse(const engine::Options& base) {

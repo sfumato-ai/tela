@@ -51,7 +51,7 @@ MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "native/src/lora/keys.cpp": 1,
     "native/src/models/common/horizon_basis.cu": 1,
     "native/src/models/common/plato_key.cpp": 1,
-    "native/src/models/common/quantize.cpp": 4,
+    "native/src/models/common/quantize.cpp": 2,
 }
 OPT_DATA_MEMCPY_LEGACY_ALLOWLIST: dict[str, int] = {
     "native/src/models/h3/audio_vae.cpp": 2,
