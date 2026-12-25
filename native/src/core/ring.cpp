@@ -321,8 +321,8 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
   const gpu::Event start = gpu::Event::create();
   start.record(compute_);
   start.wait_on(copy_);
+  CUDA_CHECK(cudaGetDevice(&dev_));
   if (uploader_) {
-    CUDA_CHECK(cudaGetDevice(&dev_));
     feeder_ = std::make_unique<RingFeeder>(
         window_.count, window_.slots,
         [this, dev_set = false](int piece) mutable {
@@ -350,6 +350,12 @@ Ring::~Ring() noexcept {
       if (uploader_) uploader_->drain();
       if (switched) (void)cudaSetDevice(prev_dev);
     }
+  } else if (window_.issued > window_.released) {
+    int prev_dev = -1;
+    const bool switched = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_);
+    if (switched) (void)cudaSetDevice(dev_);
+    gpu::drain_teardown(copy_);
+    if (switched) (void)cudaSetDevice(prev_dev);
   }
 }
 

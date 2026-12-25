@@ -448,11 +448,50 @@ class ReleaseGateGpuTest(unittest.TestCase):
             rc = rg._exec_guarded_command(marker, [sys.executable, "-c", "pass"])
         self.assertEqual(rc, 0)
         self.assertTrue(json.loads(marker.read_text(encoding="utf-8"))["exclusive_gpu"])
-
         with mock.patch.object(rg, "probe_competing_gpu_pids", side_effect=[[9999], []]):
             rc2 = rg._exec_guarded_command(marker, [sys.executable, "-c", "pass"])
         self.assertEqual(rc2, 0)
         self.assertFalse(json.loads(marker.read_text(encoding="utf-8"))["exclusive_gpu"])
+
+    def test_spark_and_a3_strict_fastpath_and_perf_warn_policy(self) -> None:
+        manifest = rg.load_and_resolve_manifest(self._make_manifest(create_files=True))
+        by_id = {s["id"]: s for s in rg.CASE_SPECS}
+
+        # Dense resident case keeps --strict-fastpath on and rejects spark_reblock/streamed_blocks warnings.
+        dense_plan = rg.build_case_commands(by_id["h3_ref2va_int8_spark_off"], manifest, Path("/fake/tela"), self.tmp)
+        self.assertIn("--strict-fastpath", dense_plan["commands"][0])
+        self.assertTrue(rg.evaluate_case_floors("h3_ref2va_int8_spark_off", {"perf_warns": ["cuda_graph=OFF(spark_reblock)"]}))
+        self.assertTrue(rg.evaluate_case_floors("h3_ref2va_int8_spark_off", {"perf_warns": ["cuda_graph=OFF(streamed_blocks)"]}))
+
+        # Spark-on cases omit --strict-fastpath on, allow spark_reblock, and fail on real fallbacks.
+        for cid in ("A1_h3_ref2va_crush_int8", "B1_h3_image_diner_16mp", "E1_mem_leak_and_request_replay", "h3_ref2va_int8_spark_on"):
+            plan = rg.build_case_commands(by_id[cid], manifest, Path("/fake/tela"), self.tmp)
+            for cmd in plan["commands"]:
+                self.assertNotIn("--strict-fastpath", cmd, f"{cid}: unexpected --strict-fastpath on spark-on case")
+            self.assertEqual(rg.evaluate_case_floors(cid, {"perf_warns": ["cuda_graph=OFF(spark_reblock)"]}), [])
+            for bad in (
+                "cuda_graph=OFF(capture_failed)",
+                "cuda_graph=OFF(low_vram)",
+                "cuda_graph=OFF(fallback)",
+                "cuda_graph=OFF(default_stream)",
+                "cuda_graph=OFF(no_staging)",
+                "cuda_graph=OFF(streamed_blocks)",
+            ):
+                self.assertTrue(rg.evaluate_case_floors(cid, {"perf_warns": [bad]}), f"{cid}: must reject {bad}")
+
+        # A3 omits --strict-fastpath on both passes, allows spark_reblock & streamed_blocks, rejects real fallbacks.
+        a3_plan = rg.build_case_commands(by_id["A3_h3_ugc_cara_quant_parity"], manifest, Path("/fake/tela"), self.tmp)
+        for cmd in a3_plan["commands"]:
+            self.assertNotIn("--strict-fastpath", cmd)
+        self.assertEqual(
+            rg.evaluate_case_floors(
+                "A3_h3_ugc_cara_quant_parity",
+                {"perf_warns": ["cuda_graph=OFF(spark_reblock); cuda_graph=OFF(streamed_blocks)"]},
+            ),
+            [],
+        )
+        for bad in ("cuda_graph=OFF(capture_failed)", "cuda_graph=OFF(low_vram)", "heap_parks=1 (vram)"):
+            self.assertTrue(rg.evaluate_case_floors("A3_h3_ugc_cara_quant_parity", {"perf_warns": [bad]}))
 
 
 if __name__ == "__main__":

@@ -32,9 +32,10 @@ struct FormatEntry {
   linear::Path path;
 };
 
-constexpr std::array<FormatEntry, 5> k_formats{{
+constexpr std::array<FormatEntry, 6> k_formats{{
     {"BF16", linear::Format::bf16, linear::Path::base},
     {"INT8", linear::Format::int8, linear::Path::base},
+    {"W4A4", linear::Format::int4, linear::Path::base},
     {"W4A8", linear::Format::int4, linear::Path::w4a8},
     {"NVFP4", linear::Format::nvfp4, linear::Path::base},
     {"NVFP4A8", linear::Format::nvfp4, linear::Path::w4a8},
@@ -52,7 +53,7 @@ constexpr std::array<int, 20> k_rows{{
     1, 2, 3, 7, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 513, 1024, 4096, 16384, 32768, 65536,
 }};
 
-constexpr std::size_t k_path_count = static_cast<std::size_t>(nn::DispatchPath::nvfp4a8_branch_swiglu) + 1;
+constexpr std::size_t k_path_count = static_cast<std::size_t>(nn::DispatchPath::nvfp4a8_swiglu) + 1;
 
 void test_single_router_matrix() {
   constexpr int k_hidden = 4096;
@@ -67,7 +68,10 @@ void test_single_router_matrix() {
     for (std::size_t fi = 0; fi < k_formats.size(); ++fi) {
       const FormatEntry& fe = k_formats[fi];
       const bool arch_fmt_ok = gpu::supported(fe.format, fe.path, arch.facts);
-      const bool expect_arch_fmt = (fe.format != linear::Format::nvfp4) || arch.facts.has_fp4;
+      const bool expect_arch_fmt =
+          fe.format == linear::Format::nvfp4
+              ? arch.facts.has_fp4
+              : !(fe.format == linear::Format::int4 && fe.path == linear::Path::base && arch.facts.cc >= 90);
       require(arch_fmt_ok == expect_arch_fmt,
               std::string("gpu::supported mismatch for ") + arch.name + "/" + fe.name);
 
@@ -81,8 +85,7 @@ void test_single_router_matrix() {
           ++total_cells;
           const nn::DispatchPath picked =
               nn::pick_dispatch_path(caps, fe.format, fe.path, epi, rows, k_hidden, k_ffn, 256, 32);
-          const bool sup = nn::supports_dispatch(caps, fe.format, fe.path, epi, rows, k_hidden, k_ffn, 256, 32);
-          require(sup == (picked != nn::DispatchPath::unsupported), "supports_dispatch must mirror pick_dispatch_path");
+          const bool sup = picked != nn::DispatchPath::unsupported;
           require(sup == arch_fmt_ok, "supported format/epilogue must agree with gpu::supported across all M");
 
           if (sup) {
@@ -122,6 +125,23 @@ void test_single_router_matrix() {
               std::string("unreachable (Format, Epilogue) cell ") + k_formats[fi].name + "/" + std::to_string(ei));
     }
   }
+
+  require(nn::pick_dispatch_path({86, 101376, false}, linear::Format::int4, linear::Path::base,
+                                 nn::EpilogueKind::swiglu, 64, k_hidden, k_ffn, 128, 64) ==
+              nn::DispatchPath::int4_swiglu_quant,
+          "W4A4 g=128 r=64 plain swiglu selects int4_swiglu_quant on sm_86");
+  require(nn::pick_dispatch_path({86, 101376, false}, linear::Format::int4, linear::Path::base,
+                                 nn::EpilogueKind::branch_lora, 64, k_hidden, k_ffn, 128, 64) ==
+              nn::DispatchPath::int4_split,
+          "W4A4 g=128 branch_lora falls back to int4_split");
+  require(nn::pick_dispatch_path({120, 101376, true}, linear::Format::nvfp4, linear::Path::base,
+                                 nn::EpilogueKind::swiglu, 64, k_hidden, 320, 16, 0) ==
+              nn::DispatchPath::nvfp4_split,
+          "NVFP4 odd ffn_dim % 128 != 0 falls back to nvfp4_split instead of unsupported");
+  require(nn::pick_dispatch_path({120, 101376, true}, linear::Format::nvfp4, linear::Path::w4a8,
+                                 nn::EpilogueKind::branch_lora, 64, k_hidden, 320, 16, 0) ==
+              nn::DispatchPath::nvfp4a8_split,
+          "NVFP4A8 odd ffn_dim % 128 != 0 falls back to nvfp4a8_split instead of unsupported");
 
   require(linear::swiglu_quant_gate_for(linear::Format::int8, linear::Path::base, 0, 75, 65536) ==
               linear::SwiGLUQuantGate::old_arch,

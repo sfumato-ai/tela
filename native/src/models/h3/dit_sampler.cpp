@@ -1205,7 +1205,8 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
     model.liteca_cache.reset();
     model.arena.release();
     if (control_changed && model.controlnet->heap.mapped() > plan.control_plan.keep_bytes)
-      (void)controlnet::apply_plan(*model.controlnet, plan.control_plan, stream);
+      model.controlnet->heap.set_resident(std::min(plan.control_plan.keep_bytes, model.controlnet->heap.used()), stream,
+                                          HostPin::unpinned);
     if (heap_changed && heap_used > 0) model.heap.set_resident(keep_bytes, stream, HostPin::unpinned);
     if (branch_changed && branch_used > 0) model.branch_heap.set_resident(branch_keep, stream, HostPin::unpinned);
     gpu::sync_setup(stream);

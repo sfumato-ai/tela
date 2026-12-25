@@ -49,6 +49,9 @@ class CheckAllocationTraceTest(unittest.TestCase):
             "trace malloc 0 999999 4096",
             "trace free 0 999999",
             "trace drain 0",
+            "trace fence 0 99",
+            "trace truncate 0 3 4096",
+            "trace write 0 3 0 4096",
             "trace mmap 0 150000000000 4096 0 0 0",
             "trace pin 0 150000000000 4096 1",
         ):

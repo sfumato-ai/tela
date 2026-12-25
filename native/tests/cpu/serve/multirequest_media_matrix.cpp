@@ -239,19 +239,21 @@ void test_multirequest_media_matrix_100x() {
           }
           const std::string job_id = nlohmann::json::parse(post->body)["id"].get<std::string>();
           std::string status;
-          for (int poll = 0; poll < 200; ++poll) {
+          for (int poll = 0; poll < 2500; ++poll) {
             const auto st = cli.Get(("/v1/videos/" + job_id).c_str());
             if (!st || st->status != 200) break;
             status = nlohmann::json::parse(st->body)["status"].get<std::string>();
             if (status == "completed" || status == "failed") break;
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
           }
-          if (status == "completed") {
-            const auto content = cli.Get(("/v1/videos/" + job_id + "/content").c_str());
-            if (!content || content->status != 200 || content->body != "MP4_PAYLOAD") {
-              record_fail("video content mismatch on iter " + std::to_string(iter));
-              return;
-            }
+          if (status != "completed") {
+            record_fail("video job did not complete on iter " + std::to_string(iter) + " (status=" + status + ")");
+            return;
+          }
+          const auto content = cli.Get(("/v1/videos/" + job_id + "/content").c_str());
+          if (!content || content->status != 200 || content->body != "MP4_PAYLOAD") {
+            record_fail("video content mismatch on iter " + std::to_string(iter));
+            return;
           }
           (void)cli.Delete(("/v1/videos/" + job_id).c_str());
           ok_video.fetch_add(1, std::memory_order_relaxed);

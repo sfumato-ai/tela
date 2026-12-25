@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <format>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
