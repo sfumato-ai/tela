@@ -156,6 +156,9 @@
     {
       "name": "dev",
       "configurePreset": "dev",
+      "execution": {
+        "jobs": 4
+      },
       "output": {
         "outputOnFailure": true
       },
@@ -172,6 +175,9 @@
     {
       "name": "cpu-tests",
       "configurePreset": "cpu-tests",
+      "execution": {
+        "jobs": 4
+      },
       "output": {
         "outputOnFailure": true
       },
@@ -187,6 +193,9 @@
     {
       "name": "cpu-asan",
       "configurePreset": "cpu-asan",
+      "execution": {
+        "jobs": 4
+      },
       "output": {
         "outputOnFailure": true
       },
@@ -205,6 +214,9 @@
     {
       "name": "cpu-tsan",
       "configurePreset": "cpu-tsan",
+      "execution": {
+        "jobs": 4
+      },
       "output": {
         "outputOnFailure": true
       },

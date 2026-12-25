@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -212,33 +213,52 @@ def step_abi(build_dir: Path) -> None:
     _run(cmd)
 
 
+def _run_parallel(cmds: list[list[str]]) -> None:
+    def _exec(cmd: list[str]) -> tuple[list[str], int, str]:
+        p = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        return cmd, p.returncode, p.stdout
+
+    workers = min(max(1, os.cpu_count() or 1), 4, len(cmds)) if cmds else 1
+    failed: tuple[list[str], int] | None = None
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for cmd, rc, out in pool.map(_exec, cmds):
+            print(f"\n==> {_fmt_cmd(cmd)}", flush=True)
+            if out:
+                print(out, end="" if out.endswith("\n") else "\n", flush=True)
+            if rc != 0 and failed is None:
+                failed = (cmd, rc)
+    if failed is not None:
+        cmd, rc = failed
+        print(f"\nPREMERGE GATE FAILED (exit {rc}): {_fmt_cmd(cmd)}", file=sys.stderr, flush=True)
+        raise SystemExit(rc)
+
+
 def step_lint(base: str | None = None) -> None:
     py = sys.executable
     dw_base = base or _detect_dead_wiring_base()
     style_cmd = [py, "scripts/style_scan.py", ".", "--include-tests", "--strict"]
     if dw_base:
         style_cmd += ["--check-dead-wiring", dw_base]
-    _run(style_cmd)
-    _run([py, "scripts/perf_lint.py", "--strict"])
-    self_tests = [
-        "scripts/test_perf_lint.py",
-        "scripts/test_check_nsys_budget.py",
-        "scripts/test_style_scan.py",
-        "scripts/test_check_refactor_parity.py",
-        "scripts/test_check_spills.py",
-        "scripts/test_check_dead_kernels.py",
-        "scripts/test_check_cuda_sanitizers.py",
-        "scripts/test_check_abi.py",
-        "scripts/test_premerge_gate.py",
-        "scripts/test_install_scripts.py",
-        "scripts/test_compare_latents.py",
-        "scripts/test_release_gate_gpu.py",
+    cmds: list[list[str]] = [
+        style_cmd,
+        [py, "scripts/perf_lint.py", "--strict"],
+        [py, "scripts/test_perf_lint.py"],
+        [py, "scripts/test_check_nsys_budget.py"],
+        [py, "scripts/test_style_scan.py"],
+        [py, "scripts/test_check_refactor_parity.py"],
+        [py, "scripts/test_check_spills.py"],
+        [py, "scripts/test_check_dead_kernels.py"],
+        [py, "scripts/test_check_cuda_sanitizers.py"],
+        [py, "scripts/test_check_abi.py"],
+        [py, "scripts/test_premerge_gate.py"],
+        [py, "scripts/test_install_scripts.py"],
+        [py, "scripts/test_compare_latents.py"],
+        [py, "scripts/test_release_gate_gpu.py"],
     ]
     if sys.platform.startswith("linux"):
-        self_tests.append("scripts/test_profile_mem.py")
-    for self_test in self_tests:
-        _run([py, self_test])
-    _run([py, "-m", "unittest", "discover", "-s", "comfyui", "-p", "test_*.py", "-v"])
+        cmds.append([py, "scripts/test_profile_mem.py"])
+    cmds.append([py, "-m", "unittest", "discover", "-s", "comfyui", "-p", "test_*.py", "-v"])
+    _run_parallel(cmds)
 
 
 def step_gpu(build_dir: Path, filt: str | None, baseline: str | None) -> None:

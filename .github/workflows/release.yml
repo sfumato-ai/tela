@@ -92,62 +92,28 @@ jobs:
             l2_hints: "false"
 
     steps:
-      - name: Configure Windows Defender exclusions and D-drive temp
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $fastTmp = "$env:RUNNER_TEMP\tmp"
-          New-Item -ItemType Directory -Force -Path $fastTmp | Out-Null
-          "TEMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "TMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          try {
-            foreach ($p in @(
-              $env:GITHUB_WORKSPACE,
-              $env:RUNNER_TEMP,
-              "C:\Program Files\NVIDIA GPU Computing Toolkit",
-              "C:\Program Files\Microsoft Visual Studio"
-            )) {
-              if ($p) { Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }
-            }
-            foreach ($proc in @(
-              "nvcc.exe", "cicc.exe", "ptxas.exe", "cudafe++.exe", "fatbinary.exe",
-              "cl.exe", "link.exe", "lib.exe", "ninja.exe", "sccache.exe"
-            )) {
-              Add-MpPreference -ExclusionProcess $proc -ErrorAction SilentlyContinue
-            }
-          } catch {
-            Write-Warning "Skipping Windows Defender exclusions: $_"
-          }
-
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Setup Windows fast build environment
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/setup-windows-fast
+        with:
+          include-cuda: "true"
+
       - name: Install Linux toolchain (g++-13, Ninja, CMake, CUDA ${{ matrix.cuda_ver }})
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/install-apt
+        with:
+          add-toolchain-ppa: "true"
+          cuda-ubuntu-repo: ubuntu2204
+          packages: ninja-build ffmpeg make patch bzip2 g++-13 gcc-13 cuda-nvcc-${{ matrix.cuda_pkg }} cuda-cuobjdump-${{ matrix.cuda_pkg }} cuda-nvdisasm-${{ matrix.cuda_pkg }} cuda-cudart-dev-${{ matrix.cuda_pkg }} libcublas-dev-${{ matrix.cuda_pkg }} cuda-nvml-dev-${{ matrix.cuda_pkg }}
+
+      - name: Configure Linux CUDA ${{ matrix.cuda_ver }} toolchain env
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
-          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
-          sudo dpkg -i /tmp/cuda-keyring.deb
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=10 update && sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-              ninja-build ffmpeg make patch bzip2 xz-utils \
-              g++-13 gcc-13 \
-              "cuda-nvcc-${{ matrix.cuda_pkg }}" \
-              "cuda-cuobjdump-${{ matrix.cuda_pkg }}" \
-              "cuda-nvdisasm-${{ matrix.cuda_pkg }}" \
-              "cuda-cudart-dev-${{ matrix.cuda_pkg }}" \
-              "libcublas-dev-${{ matrix.cuda_pkg }}" \
-              "cuda-nvml-dev-${{ matrix.cuda_pkg }}" && break
-            if [[ "${attempt}" -eq 5 ]]; then
-              echo "apt failed after 5 attempts" >&2
-              exit 1
-            fi
-            echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
-            sleep 15
-          done
           command -v g++-13 >/dev/null
           "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" --version
           echo "/usr/local/cuda-${{ matrix.cuda_ver }}/bin" >> "$GITHUB_PATH"
@@ -206,43 +172,15 @@ jobs:
         with:
           arch: x64
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
         with:
-          version: "v0.22.0"
-          disable_annotations: "true"
-
-      - name: Configure sccache (Cloudflare R2 with local fallback)
-        shell: bash
-        env:
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          set -euo pipefail
-          sccache --version
-          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
-          if [[ "${RUNNER_OS}" == "Linux" ]]; then
-            PREFIX="tela-cuda-linux-${{ matrix.cuda_tag }}"
-          else
-            PREFIX="tela-cuda-win-${{ matrix.cuda_tag }}"
-          fi
-          if [[ -n "${R2_BUCKET}" && -n "${R2_ENDPOINT}" && -n "${R2_ACCESS_KEY_ID}" && -n "${R2_SECRET_ACCESS_KEY}" ]]; then
-            echo "SCCACHE_BUCKET=${R2_BUCKET}" >> "$GITHUB_ENV"
-            echo "SCCACHE_ENDPOINT=${R2_ENDPOINT}" >> "$GITHUB_ENV"
-            echo "SCCACHE_REGION=auto" >> "$GITHUB_ENV"
-            echo "SCCACHE_S3_KEY_PREFIX=${PREFIX}" >> "$GITHUB_ENV"
-            echo "SCCACHE_S3_USE_SSL=true" >> "$GITHUB_ENV"
-            echo "AWS_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}" >> "$GITHUB_ENV"
-            echo "AWS_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}" >> "$GITHUB_ENV"
-            echo "sccache remote storage: Cloudflare R2 (${R2_BUCKET}/${PREFIX})"
-          else
-            echo "SCCACHE_DIR=${RUNNER_TEMP}/sccache" >> "$GITHUB_ENV"
-            echo "SCCACHE_CACHE_SIZE=6G" >> "$GITHUB_ENV"
-            echo "sccache remote storage: disabled (fork PR or missing secrets), using local cache"
-          fi
+          prefix: tela-cuda-${{ runner.os == 'Linux' && 'linux' || 'win' }}-${{ matrix.cuda_tag }}
+          fallback-size: 6G
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
         id: cache-codec-gazer
