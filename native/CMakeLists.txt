@@ -275,11 +275,16 @@ tela_apply_warnings(tela_vram)
 add_library(tela_common STATIC
   src/models/common/blob_store.cpp
   src/models/common/dial.cpp
+  src/models/common/cast.cu
   src/models/common/graph.cpp
+  src/models/common/lora_fold.cpp
   src/models/common/horizon_basis.cu
   src/models/common/liteca.cpp
   src/models/common/liteca.cu
+  src/models/common/noise.cpp
   src/models/common/plato_key.cpp
+  src/models/common/schedule.cpp
+  src/models/common/stage.cpp
   src/models/common/sampler.cu
   src/models/common/guidance.cu
   src/models/common/spectral.cpp
@@ -377,13 +382,22 @@ target_include_directories(tela_qwen3vl SYSTEM PRIVATE third_party)
 tela_apply_warnings(tela_qwen3vl)
 
 add_library(tela_wan_vae STATIC
+  src/models/wan_vae/blocks.cpp
+  src/models/wan_vae/kernels/vae_kernels.cu
+)
+target_link_libraries(tela_wan_vae PUBLIC tela_common tela_kernels tela_core)
+tela_apply_warnings(tela_wan_vae)
+
+# The video half. Only the two wan_vae suites reach it: no family links it, so its kernels are not
+# in the shipped binary and check_dead_kernels.py correctly treats it as test support.
+add_library(tela_wan_vae_video_test_support STATIC
   src/models/wan_vae/weights.cpp
   src/models/wan_vae/encode.cpp
   src/models/wan_vae/lightvae_decode.cpp
   src/models/wan_vae/kernels/ops.cu
 )
-target_link_libraries(tela_wan_vae PUBLIC tela_common)
-tela_apply_warnings(tela_wan_vae)
+target_link_libraries(tela_wan_vae_video_test_support PUBLIC tela_wan_vae tela_common tela_kernels tela_core)
+tela_apply_warnings(tela_wan_vae_video_test_support)
 
 add_library(tela_seedvr2 STATIC
   src/models/seedvr2/options.cpp
@@ -431,6 +445,41 @@ target_link_libraries(tela_ideogram4 PUBLIC tela_qwen3vl tela_engine_util)
 target_include_directories(tela_ideogram4 SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_ideogram4 PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_ideogram4)
+add_library(tela_krea2 STATIC
+  src/models/krea2/config.cpp
+  src/models/krea2/dit.cpp
+  src/models/krea2/kernels/blocks.cu
+  src/models/krea2/layout.cpp
+  src/models/krea2/options.cpp
+  src/models/krea2/pipeline.cpp
+  src/models/krea2/prompt_format.cpp
+  src/models/krea2/schedule.cpp
+  src/models/krea2/vae.cpp
+  src/models/krea2/weights.cpp
+)
+target_link_libraries(tela_krea2 PUBLIC tela_wan_vae tela_qwen3vl tela_common tela_engine_util tela_nn
+                                        tela_kernels tela_core)
+target_include_directories(tela_krea2 SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_krea2)
+
+add_library(tela_qwenimage STATIC
+  src/models/qwenimage/config.cpp
+  src/models/qwenimage/dit.cpp
+  src/models/qwenimage/kernels/joint.cu
+  src/models/qwenimage/kernels/latent.cu
+  src/models/qwenimage/kernels/modulation.cu
+  src/models/qwenimage/layout.cpp
+  src/models/qwenimage/options.cpp
+  src/models/qwenimage/pipeline.cpp
+  src/models/qwenimage/prompt_format.cpp
+  src/models/qwenimage/schedule.cpp
+  src/models/qwenimage/vae.cpp
+  src/models/qwenimage/vae_config.cpp
+  src/models/qwenimage/weights.cpp
+)
+target_link_libraries(tela_qwenimage PUBLIC tela_wan_vae tela_qwen3vl tela_common tela_engine_util)
+target_include_directories(tela_qwenimage SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_qwenimage)
 
 set(TELA_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_tela_cg_libs "")
@@ -523,7 +572,8 @@ target_compile_definitions(tela_engine_core PUBLIC TELA_STATIC)
 tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
-target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_engine_util)
+target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr
+                                              tela_ideogram4 tela_qwenimage tela_krea2 tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -777,6 +827,7 @@ if(TELA_TESTS)
   tela_add_test(cpu spectral_trace tests/cpu/sampler/spectral_trace.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu layout_regroup tests/cpu/models/layout_regroup.cpp tela_h3_dit)
   tela_add_test(cpu liteca_basis tests/cpu/sampler/liteca_basis.cpp tela_common)
+  tela_add_test(cpu noise tests/cpu/sampler/noise.cpp tela_common)
   tela_add_test(cpu liteca_solver tests/cpu/sampler/liteca_solver.cpp tela_common)
   tela_add_test(cpu liteca_forecast tests/cpu/sampler/liteca_forecast.cpp tela_common)
   tela_add_test(cpu liteca_compat_guards tests/cpu/sampler/liteca_compat_guards.cpp tela_h3_dit tela_engine)
@@ -814,6 +865,17 @@ if(TELA_TESTS)
   tela_add_test(cpu safetensors_prefix_filter tests/cpu/core/safetensors_prefix_filter.cpp tela_core)
   tela_add_test(cpu tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_common)
   tela_add_test(cpu regressions_v0518 tests/cpu/models/regressions_v0518.cpp tela_qwen3vl tela_cli_support)
+  tela_add_test(cpu qwenimage_config tests/cpu/models/qwenimage_config.cpp tela_qwenimage tela_core)
+  tela_add_test(cpu qwenimage_layout tests/cpu/models/qwenimage_layout.cpp tela_qwenimage tela_core)
+  tela_add_test(cpu qwenimage_lora tests/cpu/models/qwenimage_lora.cpp tela_qwenimage tela_common)
+  tela_add_test(cpu qwenimage_prompt tests/cpu/models/qwenimage_prompt.cpp tela_qwenimage)
+  tela_add_test(cpu qwenimage_schedule tests/cpu/models/qwenimage_schedule.cpp tela_qwenimage)
+  tela_add_test(cpu krea2_config tests/cpu/models/krea2_config.cpp tela_krea2 tela_core)
+  tela_add_test(cpu krea2_layout tests/cpu/models/krea2_layout.cpp tela_krea2 tela_core)
+  tela_add_test(cpu krea2_lora tests/cpu/models/krea2_lora.cpp tela_krea2 tela_lora tela_core)
+  tela_add_test(cpu krea2_options tests/cpu/models/krea2_options.cpp tela_krea2 tela_core)
+  tela_add_test(cpu krea2_prompt tests/cpu/models/krea2_prompt.cpp tela_krea2 tela_qwen3vl tela_core)
+  tela_add_test(cpu krea2_schedule tests/cpu/models/krea2_schedule.cpp tela_krea2 tela_core)
   add_dependencies(test_regressions_v0518 tela-cli)
   tela_add_test(cpu convrot_quant_ssot tests/cpu/kernels/convrot_quant_ssot.cpp tela_common)
   tela_add_test(cpu seedvr2_probe_and_validation tests/cpu/models/seedvr2_probe_and_validation.cpp tela_seedvr2)
@@ -948,6 +1010,11 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp tela_kernels tela_h3_dit)
   tela_add_test(l0 kernels_flash tests/l0/kernels_flash.cpp tela_kernels)
   tela_add_test(l0 kernels_fuzz tests/l0/kernels_fuzz.cpp tela_kernels)
+  tela_add_test(l0 krea2_dit tests/l0/krea2_dit.cpp tela_krea2)
+  tela_add_test(l0 krea2_inpaint tests/l0/krea2_inpaint.cpp tela_krea2)
+  tela_add_test(l0 krea2_vae tests/l0/krea2_vae.cpp tela_krea2)
+  tela_add_test(l0 qwenimage_dit tests/l0/qwenimage_dit.cpp tela_qwenimage)
+  tela_add_test(l0 qwenimage_vae tests/l0/qwenimage_vae.cpp tela_qwenimage)
   tela_add_test(l0 kernels_hessian_gptq tests/l0/kernels_hessian_gptq.cpp tela_kernels tela_h3_dit)
   tela_add_test(l0 kernels_spectral tests/l0/kernels_spectral.cpp tela_common)
   tela_add_test(l0 liteca_kernels tests/l0/liteca_kernels.cu tela_h3_dit)
@@ -989,7 +1056,7 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu tela_gpu)
   tela_add_test(l0 h3_latent_upscaler tests/l0/latent_upscaler_gpu.cu tela_h3_latent_upscaler)
   tela_add_test(l0 guidance_kernels tests/l0/guidance_kernels.cpp tela_common)
-  tela_add_test(l0 wan_vae_ops tests/l0/wan_vae_ops.cpp tela_wan_vae)
+  tela_add_test(l0 wan_vae_ops tests/l0/wan_vae_ops.cpp tela_wan_vae_video_test_support)
   tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
   tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)
   tela_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp tela_seedvr2 tela_core)
@@ -1070,6 +1137,6 @@ if(TELA_TESTS)
   tela_add_test(l1 branch_heap_lifecycle tests/l1/branch_heap_lifecycle.cu tela_h3_dit tela_engine)
   tela_add_test(l1 qwen3vl_prefix_hotswap tests/l1/qwen3vl_prefix_hotswap.cu tela_h3_pipeline tela_qwen3vl tela_engine)
   tela_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu tela_h3_video_vae)
-  tela_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp tela_wan_vae)
+  tela_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp tela_wan_vae_video_test_support)
   tela_add_test(l1 h3_latent_upscaler_parity tests/l1/latent_upscaler_parity.cpp tela_h3_latent_upscaler)
 endif()

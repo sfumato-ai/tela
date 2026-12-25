@@ -215,10 +215,13 @@ void run() {
       "quant=vae-video-dec=int8",
       "lora=r.safetensors:0.5:ref",
   });
+  // `--canvas`, `--mask` and `--denoise` are read by two families now, so they are parsed here
+  // rather than handed to one as an opaque string -- which is what keeps them out of `extra`.
+  require(with_h3.canvas == "a.png", "canvas parsed into opts.canvas");
+  require(with_h3.mask.path == "m.png", "mask parsed into opts.mask");
+  require(std::fabs(with_h3.denoise - 0.7f) < 1e-6f, "denoise parsed into opts.denoise");
+
   const std::vector<std::string> expected_extra = {
-      "canvas=a.png",
-      "mask=m.png",
-      "denoise=0.7",
       "knots=1,0.5,0",
       "spark=on",
       "quant=vae-video-dec=int8",
@@ -2536,6 +2539,15 @@ int main(int argc, char** argv) {
           require(tela::parse::resolve_model("qwen2-tokenizer", "text_encoders", roots, "tokenizer") ==
                       mr_comfy / "text_encoders" / "qwen2-tokenizer",
                   "resolve_model finds directory assets via fs::exists");
+
+          {
+            std::vector<lora::File> files{{.path = "only_comfy.safetensors", .strength = 1.f},
+                                          {.path = "shared.safetensors", .strength = 0.5f}};
+            engine::resolve_loras(files, roots, false);
+            require(files[0].path == mr_comfy / "loras" / "only_comfy.safetensors" &&
+                        files[1].path == mr_tela / "loras" / "shared.safetensors",
+                    "resolve_loras(span) resolves a bare filename for a family that holds its own options");
+          }
 
           const std::string miss_err = check::error_of([&] {
             (void)tela::parse::resolve_model("cwd_only.safetensors", "loras", roots, "lora");

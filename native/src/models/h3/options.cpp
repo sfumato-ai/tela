@@ -5,6 +5,7 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/inpaint.h"
+#include "models/common/schedule.h"
 #include "models/h3/dit.h"
 
 #include <algorithm>
@@ -51,16 +52,6 @@ int parse_nonneg_int(std::string_view key, std::string_view value) {
   const int n = number<int>(key, value, value);
   if (n < 0) fail(key, value, "must be 0 or more");
   return n;
-}
-
-std::vector<float> parse_knots(std::string_view key, std::string_view value) {
-  std::vector<float> out;
-  for (const std::string_view piece : split(value, ',')) out.push_back(number<float>(key, value, piece));
-  if (out.size() < 2) fail(key, value, "needs at least 2 values");
-  if (out.front() > 1.f || out.back() < 0.f) fail(key, value, "every knot must be in [0, 1]");
-  for (std::size_t i = 1; i < out.size(); ++i)
-    if (!(out[i] < out[i - 1])) fail(key, value, "knots must strictly decrease");
-  return out;
 }
 
 void apply_guidance(model::GuidanceConfig& dst, std::string_view key, std::string_view value) {
@@ -444,7 +435,7 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "audio") {
     apply_audio(options, key, value);
   } else if (key == "knots") {
-    options.pack.knots = parse_knots(key, value);
+    options.pack.knots = schedule::parse_knots(key, value);
     options.steps = 0, state.has_knots = true;
     if (!state.in_auto_preset) options.has_explicit_knots = true;
   } else if (key == "shift") {
@@ -547,14 +538,6 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     const float ku = number<float>(key, value, value);
     if (!(ku >= 0.f && ku <= 1.f)) fail(key, value, "must be in [0, 1]");
     options.pack.keyframe_until = ku;
-  } else if (key == "canvas") {
-    set_opt_path(options.canvas, key, value);
-  } else if (key == "mask") {
-    options.mask = engine::inpaint::parse_mask_spec(key, value);
-  } else if (key == "denoise") {
-    const float d = number<float>(key, value, value);
-    if (!(d > 0.f && d <= 1.f)) fail(key, value, "must be in (0, 1]");
-    options.pack.denoise = d;
   } else if (key == "diff-diffusion") {
     options.pack.diff_diffusion = engine::inpaint::parse_diff_diffusion(key, value);
   } else if (key == "facefix") {
@@ -646,6 +629,8 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
       options.pack.has_explicit_megapixels = options.has_explicit_megapixels;
     } else if (norm == "prompt-refs") {
       options.pack.prompt_refs = options.prompt_refs;
+    } else if (norm == "denoise") {
+      options.pack.denoise = options.denoise;
     }
     return;
   }
@@ -691,9 +676,6 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"remake", K::flag, H::allow},
       {"pins", K::text, H::allow},
       {"keyframe-until", K::number, H::allow},
-      {"canvas", K::media_input, H::upload_only, R::edit_canvas, nullptr, false, false, false, true},
-      {"mask", K::media_input, H::upload_only, R::edit_mask},
-      {"denoise", K::number, H::allow},
       {"diff-diffusion", K::text, H::allow},
       {"facefix", K::flag, H::allow},
       {"dub", K::media_input, H::upload_only},
