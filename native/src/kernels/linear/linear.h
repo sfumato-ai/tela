@@ -116,6 +116,8 @@ void multiply_gate(Format format, Path path, const Coded& x, const Weight& w, co
 void multiply_swiglu(Format format, Path path, const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 
 enum class SwiGLUQuantGate : std::uint8_t { ready, old_arch, small_smem, unsupported_format, unknown };
+SwiGLUQuantGate swiglu_quant_gate_for(Format format, Path path, int group_size, int cc,
+                                      std::size_t smem_optin_bytes) noexcept;
 SwiGLUQuantGate swiglu_quant_gate(Format format, Path path, int group_size = 0);
 const char* swiglu_quant_gate_tag(SwiGLUQuantGate gate);
 inline bool swiglu_quant_supported(Format format, Path path, int group_size = 0) {

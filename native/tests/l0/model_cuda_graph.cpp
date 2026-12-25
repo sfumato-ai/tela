@@ -992,9 +992,10 @@ int main() {
     verify_slg_layer_skip(facts, stream.handle);
     verify_swiglu_quant_toggle(facts, stream.handle);
     verify_horizon_basis_graph_and_hotswap(facts, stream.handle);
-    if (gpu::supported(linear::Format::int4, linear::Path::w4a8, facts)) {
-      verify_precision_parity(facts, "w4a8", linear::Format::int4, linear::Path::w4a8, stream.handle);
-      verify_mixed_precision_and_graph_hash(facts, stream.handle);
-    }
+    const bool expect_supported = true;
+    check::require(gpu::supported(linear::Format::int4, linear::Path::w4a8, facts) == expect_supported,
+                   "w4a8 must be supported on all tested GPU architectures");
+    verify_precision_parity(facts, "w4a8", linear::Format::int4, linear::Path::w4a8, stream.handle);
+    verify_mixed_precision_and_graph_hash(facts, stream.handle);
   });
 }

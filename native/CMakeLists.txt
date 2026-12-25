@@ -785,6 +785,8 @@ if(TELA_TESTS)
   tela_add_test(cpu engine_registry tests/cpu/engine/engine_registry.cpp tela_engine)
   tela_add_test(cpu engine_request tests/cpu/engine/engine_request.cpp tela_engine)
   tela_add_test(cpu engine_serve tests/cpu/serve/engine_serve.cpp tela_cli_support)
+  tela_add_test(cpu multirequest_media_matrix tests/cpu/serve/multirequest_media_matrix.cpp tela_cli_support)
+  tela_add_test(cpu dispatch_matrix tests/cpu/nn/dispatch_matrix.cpp tela_nn tela_gpu)
   tela_add_test(cpu serve_auth tests/cpu/serve/serve_auth.cpp tela_cli_support)
   add_dependencies(test_serve_auth tela-cli)
   tela_add_test(cpu engine_switch_cpu tests/cpu/engine/engine_switch_cpu.cpp tela_engine_util)
@@ -915,6 +917,7 @@ if(TELA_TESTS)
     engine_output_name
     engine_preview
     engine_serve
+    multirequest_media_matrix
     fastpath_contracts
     h3_preview_tae
     health_residency
@@ -942,6 +945,7 @@ if(TELA_TESTS)
     core_oom_report
     engine_interactions
     engine_serve
+    multirequest_media_matrix
     fastpath_contracts
     h3_preview_tae
     health_residency
@@ -991,6 +995,7 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_linear_int4 tests/l0/kernels_linear_int4.cpp tela_kernels)
   tela_add_test(l0 kernels_linear_int8 tests/l0/kernels_linear_int8.cpp tela_kernels)
   tela_add_test(l0 kernels_linear_matrix tests/l0/kernels_linear_matrix.cpp tela_kernels)
+  tela_add_test(l0 kernels_epilogue_matrix tests/l0/kernels_epilogue_matrix.cpp tela_kernels tela_gpu)
   tela_add_test(l0 quant_loader_roundtrip tests/l0/quant_loader_roundtrip.cpp tela_common tela_kernels tela_gpu)
   tela_add_test(l0 adapters_zero_delta_matrix tests/l0/adapters_zero_delta_matrix.cpp tela_lora tela_common tela_h3_dit tela_kernels)
   tela_add_test(l0 kernels_linear_norm tests/l0/kernels_linear_norm.cpp tela_kernels)
@@ -1062,6 +1067,7 @@ if(TELA_TESTS)
     kernels_linear_int4
     kernels_linear_int8
     kernels_linear_matrix
+    kernels_epilogue_matrix
     kernels_linear_norm
     kernels_linear_w4a8
     kernels_norm

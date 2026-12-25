@@ -176,7 +176,10 @@ int main() {
     if (!fs::exists(goldens)) throw check::Skip{goldens.string() + " is missing (attn-1's goldens)"};
     int failed = 0, verified = 0;
     for (attn::Path path : {attn::Path::mma_int8_f16, attn::Path::mma_fp8, attn::Path::mma_int8}) {
-      if (!gpu::supported(path, facts)) continue;
+      const bool expect_supported = (path == attn::Path::mma_fp8) ? (facts.cc >= 89) : true;
+      check::require(gpu::supported(path, facts) == expect_supported,
+                     "attn::Path support must match SM capability");
+      if (!expect_supported) continue;
       if (const char* only_path = std::getenv("H3_PATH")) {
         const char* pname = path == attn::Path::mma_fp8 ? "mma_fp8" : path == attn::Path::mma_int8 ? "mma_int8" : "mma_int8_f16";
         if (std::strcmp(only_path, pname) != 0) continue;

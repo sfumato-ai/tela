@@ -1449,38 +1449,42 @@ direct_gemm_kernel(int m, int n, int k,
       const int r_loc = warp + step * 8;
       const int w_m = r_loc >> 4, r_in_16 = r_loc & 15;
       const int r_glob = bm * 128 + w_m * 64 + mi * 16 + r_in_16;
-      if (r_glob < m && c_glob < n) {
-        const uint4 vo = *reinterpret_cast<const uint4*>(&smem.epi.bf16[r_loc][lane * 8]);
-        if constexpr (!IsGate) {
-          l2::store_f32x4_cs(reinterpret_cast<float*>(y + std::size_t(r_glob) * n + c_glob),
-                             *reinterpret_cast<const float4*>(&vo));
-        } else {
-          const int h_row = gate.begin + r_glob;
-          int mod = 0;
-          if (lane == 0) mod = norm::find_mod(gate.ranges, gate.count, gate.row_mod, h_row);
+      if (r_glob < m) {
+        int mod = 0;
+        if constexpr (IsGate) {
+          if (lane == 0) mod = norm::find_mod(gate.ranges, gate.count, gate.row_mod, gate.begin + r_glob);
           mod = __shfl_sync(all_lanes, mod, 0);
-          __nv_bfloat16* h_ptr = gate.h + std::size_t(h_row) * n + c_glob;
-          const uint4 h_raw = l2::ld_kv<l2::Evict::first>(h_ptr, pol);
-          const float* g_ptr = gate.table + std::size_t(mod) * gate.stride + c_glob;
-          const float4 g0 = __ldg(reinterpret_cast<const float4*>(g_ptr));
-          const float4 g1 = __ldg(reinterpret_cast<const float4*>(g_ptr + 4));
-          const auto* yp = reinterpret_cast<const __nv_bfloat162*>(&vo);
-          const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&h_raw);
-          uint4 out_u;
-          auto* op = reinterpret_cast<__nv_bfloat162*>(&out_u);
-          {
-            const float2 y0 = __bfloat1622float2(yp[0]), h0 = __bfloat1622float2(hp[0]);
-            op[0] = __floats2bfloat162_rn(fmaf(y0.x, g0.x, h0.x), fmaf(y0.y, g0.y, h0.y));
-            const float2 y1 = __bfloat1622float2(yp[1]), h1 = __bfloat1622float2(hp[1]);
-            op[1] = __floats2bfloat162_rn(fmaf(y1.x, g0.z, h1.x), fmaf(y1.y, g0.w, h1.y));
+        }
+        if (c_glob < n) {
+          const uint4 vo = *reinterpret_cast<const uint4*>(&smem.epi.bf16[r_loc][lane * 8]);
+          if constexpr (!IsGate) {
+            l2::store_f32x4_cs(reinterpret_cast<float*>(y + std::size_t(r_glob) * n + c_glob),
+                               *reinterpret_cast<const float4*>(&vo));
+          } else {
+            const int h_row = gate.begin + r_glob;
+            __nv_bfloat16* h_ptr = gate.h + std::size_t(h_row) * n + c_glob;
+            const uint4 h_raw = l2::ld_kv<l2::Evict::first>(h_ptr, pol);
+            const float* g_ptr = gate.table + std::size_t(mod) * gate.stride + c_glob;
+            const float4 g0 = __ldg(reinterpret_cast<const float4*>(g_ptr));
+            const float4 g1 = __ldg(reinterpret_cast<const float4*>(g_ptr + 4));
+            const auto* yp = reinterpret_cast<const __nv_bfloat162*>(&vo);
+            const auto* hp = reinterpret_cast<const __nv_bfloat162*>(&h_raw);
+            uint4 out_u;
+            auto* op = reinterpret_cast<__nv_bfloat162*>(&out_u);
+            {
+              const float2 y0 = __bfloat1622float2(yp[0]), h0 = __bfloat1622float2(hp[0]);
+              op[0] = __floats2bfloat162_rn(fmaf(y0.x, g0.x, h0.x), fmaf(y0.y, g0.y, h0.y));
+              const float2 y1 = __bfloat1622float2(yp[1]), h1 = __bfloat1622float2(hp[1]);
+              op[1] = __floats2bfloat162_rn(fmaf(y1.x, g0.z, h1.x), fmaf(y1.y, g0.w, h1.y));
+            }
+            {
+              const float2 y2 = __bfloat1622float2(yp[2]), h2 = __bfloat1622float2(hp[2]);
+              op[2] = __floats2bfloat162_rn(fmaf(y2.x, g1.x, h2.x), fmaf(y2.y, g1.y, h2.y));
+              const float2 y3 = __bfloat1622float2(yp[3]), h3 = __bfloat1622float2(hp[3]);
+              op[3] = __floats2bfloat162_rn(fmaf(y3.x, g1.z, h3.x), fmaf(y3.y, g1.w, h3.y));
+            }
+            l2::store_f32x4_cs(reinterpret_cast<float*>(h_ptr), *reinterpret_cast<const float4*>(&out_u));
           }
-          {
-            const float2 y2 = __bfloat1622float2(yp[2]), h2 = __bfloat1622float2(hp[2]);
-            op[2] = __floats2bfloat162_rn(fmaf(y2.x, g1.x, h2.x), fmaf(y2.y, g1.y, h2.y));
-            const float2 y3 = __bfloat1622float2(yp[3]), h3 = __bfloat1622float2(hp[3]);
-            op[3] = __floats2bfloat162_rn(fmaf(y3.x, g1.z, h3.x), fmaf(y3.y, g1.w, h3.y));
-          }
-          l2::store_f32x4_cs(reinterpret_cast<float*>(h_ptr), *reinterpret_cast<const float4*>(&out_u));
         }
       }
     }

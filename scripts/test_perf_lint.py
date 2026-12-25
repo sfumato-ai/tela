@@ -801,6 +801,7 @@ def test_raw_mem_get_info_silent_fallback_and_widened_layers() -> None:
         assert ("native/src/plan/leak.cpp", "model-leak-identifier") in rules, rules
         assert ("native/src/engine/bad_mem.cpp", "raw-mem-get-info") in rules, rules
         assert perf_lint.RAW_MEM_GET_INFO_LEGACY_ALLOWLIST == {}, perf_lint.RAW_MEM_GET_INFO_LEGACY_ALLOWLIST
+        assert perf_lint.SILENT_SKIP_TEST_LEGACY_ALLOWLIST == {}, perf_lint.SILENT_SKIP_TEST_LEGACY_ALLOWLIST
         assert ("native/src/models/h3/bad_fb.cpp", "silent-graph-fallback") in rules, rules
         assert ("native/src/models/h3/bad_fb.cpp", "hot-getenv") in rules, rules
         assert ("native/src/models/h3/bad_fb.cpp", "unguarded-optional-data") in rules, rules

@@ -55,11 +55,7 @@ MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "native/src/models/common/quantize.cpp": 4,
 }
 STATIC_GPU_BUFFER_LEGACY_ALLOWLIST: dict[str, int] = {}
-SILENT_SKIP_TEST_LEGACY_ALLOWLIST: dict[str, int] = {
-    "native/tests/l0/kernels_gqa_flash.cu": 2,
-    "native/tests/l0/model_cuda_graph.cpp": 1,
-    "native/tests/l1/kernels_attn_dense.cpp": 1,
-}
+SILENT_SKIP_TEST_LEGACY_ALLOWLIST: dict[str, int] = {}
 OPT_DATA_MEMCPY_LEGACY_ALLOWLIST: dict[str, int] = {
     "native/src/models/h3/audio_vae.cpp": 2,
     "native/src/models/h3/audio_vae_weights.cpp": 1,
