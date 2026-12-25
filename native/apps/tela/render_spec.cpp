@@ -1205,8 +1205,10 @@ std::vector<std::string> build_effective_options(const ServeOptionPolicy& policy
   if (!resolved_ckpt.empty() && !has_job_ckpt && !suppress_startup_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   if (!target_family.empty() && target_family == policy.startup_family)
     eff.insert(eff.end(), policy.startup_family_options.begin(), policy.startup_family_options.end());
-  for (const std::string& o : job_opts)
-    if (parse::split_pair(o, true).key != "checkpoint") eff.push_back(o);
+  for (const std::string& o : job_opts) {
+    const std::string k = parse::split_pair(o, true).key;
+    if (k != "checkpoint" && k != "reset") eff.push_back(o);
+  }
   if (!resolved_ckpt.empty() && has_job_ckpt && !suppress_startup_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   return eff;
 }

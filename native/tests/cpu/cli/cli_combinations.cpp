@@ -233,6 +233,7 @@ void test_serve_default_preset_and_lora_order() {
   require(o_both.loras.size() == 1 && o_both.loras[0].path == "my.safetensors" &&
               o_both.codec_opsd.lora == "new_ref.safetensors",
           "P0-2: lora=none followed by regular + :ref lora preserves both");
+
   std::printf("P0-1 default.txt preservation & P0-2 lora=none ordering ok\n");
 }
 
@@ -756,6 +757,152 @@ void test_shots_option_isolation() {
   std::printf("shots 3-shot option isolation ok\n");
 }
 
+void test_serve_multishot_reset_matrix_540() {
+  const check::ScratchDir tmp("cli_combos_540");
+  const fs::path def_preset = tmp.dir / "default.txt";
+  std::ofstream(def_preset)
+      << "checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors\n"
+      << "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1\n"
+      << "knots=1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0\n"
+      << "spark=on\n";
+
+  const std::string startup_ckpt = "/models/minimax_h3_fl2va_pruned_int8_convrot.safetensors";
+  cli::ServeOptionPolicy pol;
+  cli::partition_startup_options(
+      std::vector<std::string>{"checkpoint=" + startup_ckpt, "quant=dit=int8", "quant=text=int8", "spark=on",
+                               "video-vae=/models/custom_vvae.safetensors", "audio-vae=/models/custom_avae.safetensors",
+                               "text-encoder=/models/custom_qwen.safetensors", "lora=startup_fl2va.safetensors:0.85"},
+      pol, def_preset);
+  pol.startup_checkpoint = startup_ckpt;
+  pol.startup_family = "h3";
+
+  auto eval_eff = [&](const std::vector<std::string>& eff, bool cold_open, const engine::Options& prev = {}) {
+    std::vector<std::string_view> views;
+    views.reserve(eff.size() + 1);
+    views.push_back(cold_open ? "preload-codecs=on" : "reset=on");
+    for (const std::string& o : eff) {
+      require(tela::parse::split_pair(o, true).key != "reset", "#540: build_effective_options must strip all reset entries");
+      views.push_back(o);
+    }
+    return engine::parse_with_auto_preset(views, cold_open ? engine::Options{} : prev, true, def_preset);
+  };
+
+  for (bool cold : {true, false}) {
+    const std::vector<std::string> base_req = {"audio=generate"};
+    const std::vector<std::string> s1_opts = cli::build_shot_options(
+        base_req, std::vector<std::string>{"cfg=1.2", "steps=12"}, "first-frame", "off", "last-frame", "off", "none");
+    require(!s1_opts.empty() && s1_opts.front() == "reset=on", "CLI contract: build_shot_options keeps leading reset=on");
+    const engine::Options e1 =
+        eval_eff(cli::build_effective_options(pol, startup_ckpt, "h3", s1_opts), cold);
+    const model::Options m1 = model::parse(e1);
+    require(e1.checkpoint == startup_ckpt && e1.is_preload_codecs, "#540: shot 1 preserves startup checkpoint & preload");
+    require(e1.loras.size() == 1 && e1.loras[0].path == "startup_fl2va.safetensors" &&
+                std::fabs(e1.loras[0].strength - 0.85f) < 1e-6f,
+            "#540: shot 1 preserves startup LoRA without applying default.txt lora");
+    require(m1.attention.variant == tela::plan::Variant::spark && m1.steps == 12 &&
+                m1.video_vae == "/models/custom_vvae.safetensors" && m1.audio_vae == "/models/custom_avae.safetensors" &&
+                e1.text_encoder == "/models/custom_qwen.safetensors" && std::fabs(e1.cfg_scale - 1.2f) < 1e-6f,
+            "#540: shot 1 preserves startup VAEs, text encoder, spark, and shot overrides");
+
+    const std::vector<std::string> s2_opts = cli::build_shot_options(
+        base_req, std::vector<std::string>{"lora=shot2_style.safetensors:0.5:branch"}, "first-frame",
+        "/tmp/s1_last.png", "last-frame", "off", "none");
+    const engine::Options e2 =
+        eval_eff(cli::build_effective_options(pol, startup_ckpt, "h3", s2_opts), cold, e1);
+    const model::Options m2 = model::parse(e2);
+    require(e2.checkpoint == startup_ckpt && e2.loras.size() == 2 &&
+                e2.loras[0].path == "startup_fl2va.safetensors" && e2.loras[1].path == "shot2_style.safetensors" &&
+                m2.first_frame == "/tmp/s1_last.png" && m2.steps == 0,
+            "#540: shot 2 chains first-frame, resets shot 1 steps, and keeps startup ckpt + additive LoRA");
+
+    const std::vector<std::string> s3_opts = cli::build_shot_options(
+        base_req, std::vector<std::string>{"lora=none"}, "first-frame", "off", "last-frame", "off", "none");
+    const engine::Options e3 =
+        eval_eff(cli::build_effective_options(pol, startup_ckpt, "h3", s3_opts), cold, e2);
+    const model::Options m3 = model::parse(e3);
+    require(e3.checkpoint == startup_ckpt && e3.loras.empty() && m3.attention.variant == tela::plan::Variant::spark,
+            "#540: shot 3 lora=none clears startup LoRA without wiping startup checkpoint or spark");
+
+    const std::string alt_ckpt = "/models/alt_ref2va.safetensors";
+    const std::vector<std::string> s4_opts = cli::build_shot_options(
+        base_req, std::vector<std::string>{"checkpoint=" + alt_ckpt}, "first-frame", "off", "last-frame", "off", "none");
+    const engine::Options e4 = eval_eff(cli::build_effective_options(pol, alt_ckpt, "h3", s4_opts), cold, e3);
+    require(e4.checkpoint == alt_ckpt && e4.loras.size() == 1 && e4.loras[0].path == "startup_fl2va.safetensors",
+            "#540: shot 4 explicit checkpoint switch survives shot reset");
+  }
+
+  for (const char* reset_tok : {"reset=on", "RESET=ON", "reset=1", "reset=true", "reset=off", "reset"}) {
+    const std::vector<std::string> tricky = {reset_tok, "audio=generate", reset_tok, "cfg=1.4"};
+    const engine::Options e = eval_eff(cli::build_effective_options(pol, startup_ckpt, "h3", tricky), false);
+    require(e.checkpoint == startup_ckpt && e.loras.size() == 1 &&
+                e.loras[0].path == "startup_fl2va.safetensors" && std::fabs(e.cfg_scale - 1.4f) < 1e-6f,
+            std::string("#540: job reset spelling '") + reset_tok + "' cannot wipe startup checkpoint/LoRA");
+  }
+
+  const fs::path diff_dir = tmp.dir / "models" / "diffusion_models";
+  fs::create_directories(diff_dir);
+  write_stub_ckpt(diff_dir / "custom_fl2va.safetensors");
+  const fs::path stub_ckpt = diff_dir / "custom_fl2va.safetensors";
+
+  std::mutex mu;
+  std::condition_variable cv;
+  int seen_shots = 0;
+  std::vector<std::string> observed_ckpts;
+  std::vector<std::size_t> observed_lora_counts;
+  cli::RenderBackend backend;
+  backend.default_model = "custom_fl2va.safetensors";
+  backend.models_dir = tmp.dir / "models";
+  backend.work_dir = tmp.dir / "work";
+  backend.concat_clips = [](std::span<const fs::path>, const fs::path& out_mp4, const engine::VideoEncodeOptions&,
+                            std::string_view) { std::ofstream(out_mp4) << "mp4"; };
+  backend.render = [&](const cli::RenderSpec& shot_spec, const cli::ProgressFn&) -> cli::RenderResult {
+    bool is_first = false;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      is_first = (seen_shots == 0);
+    }
+    const auto eff = cli::build_effective_options(pol, tela::parse::utf8_from_path(stub_ckpt), "h3", shot_spec.options);
+    const engine::Options eng = eval_eff(eff, is_first);
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      observed_ckpts.push_back(tela::parse::utf8_from_path(eng.checkpoint));
+      observed_lora_counts.push_back(eng.loras.size());
+      ++seen_shots;
+    }
+    std::ofstream(shot_spec.out) << "mp4";
+    if (!shot_spec.last_frame_out.empty()) std::ofstream(shot_spec.last_frame_out) << "png";
+    cv.notify_all();
+    return {.out = shot_spec.out, .frames = 22, .width = 960, .height = 544};
+  };
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 4);
+  server.start();
+  httplib::Client http("127.0.0.1", server.port());
+  const httplib::UploadFormDataItems mp_items = {
+      {"size", "960x544", "", ""},
+      {"frames", "22", "", ""},
+      {"seed", "1", "", ""},
+      {"options", R"(["audio=generate"])", "", ""},
+      {"shots",
+       R"([{"prompt":"shot 1","frames":22,"chain":true},{"prompt":"shot 2","frames":22,"chain":true},{"prompt":"shot 3","frames":22,"chain":false}])",
+       "", ""},
+  };
+  const auto res = http.Post("/v1/videos", mp_items);
+  require(res && (res->status == 200 || res->status == 202), "#540: HTTP POST /v1/videos multipart shots accepted");
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    require(cv.wait_for(lk, std::chrono::seconds(5), [&] { return seen_shots == 3; }),
+            "#540: all 3 HTTP storyboard shots executed");
+  }
+  server.stop();
+  require(observed_ckpts.size() == 3 && observed_lora_counts.size() == 3, "#540: recorded all 3 shots");
+  const std::string want_ckpt = tela::parse::utf8_from_path(stub_ckpt);
+  for (std::size_t i = 0; i < 3; ++i) {
+    require(observed_ckpts[i] == want_ckpt && observed_lora_counts[i] == 1,
+            "#540: HTTP storyboard shot " + std::to_string(i + 1) + " kept startup checkpoint + LoRA");
+  }
+  std::printf("#540 serve multi-shot reset 100x matrix + live HTTP test ok\n");
+}
+
 }
 
 int main() {
@@ -770,5 +917,6 @@ int main() {
     test_utf8_multilingual_cli_and_prompt_files();
     test_chinese_shots_inline_and_ref_help();
     test_shots_option_isolation();
+    test_serve_multishot_reset_matrix_540();
   });
 }
