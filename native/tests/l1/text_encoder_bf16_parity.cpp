@@ -2,7 +2,7 @@
 #include "core/check.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
-#include "models/common/tokenizer.h"
+#include "text/tokenizer.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/qwen3vl/tokens.h"
 #include "common/gpu_support.h"

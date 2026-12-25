@@ -56,7 +56,11 @@ struct CpuTopology {
   int cgroup_cpu_quota = 0;
 };
 
-CpuTopology probe_cpu_topology() noexcept;  // dead-wiring-ok: wave-i2-encode-pool
+CpuTopology probe_cpu_topology() noexcept;
+
+using PerfNoteSink = void (*)(const char* tag, const char* reason);
+void set_perf_note_sink(PerfNoteSink sink) noexcept;
+void emit_perf_note(const char* tag, const char* reason) noexcept;
 
 class MappedFile {
  public:

@@ -56,21 +56,23 @@ Do not accept messy code merely because it works. Always prioritize structural s
 ```text
 core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> apps/tela/
   |         |                  ^
+  +-> text/ -------------------+ (pure-host, zero CUDA; above core/os, below models/)
   +-> plan/ -------------------+ (via models/common)
   +-> gpu/ --------------------+
 ```
 
 - **Strict layer boundaries:**
   1. `core/` — OS, GPU RAII (`cuda_raii.h`, `PinnedUploader`), `Arena`, `Bump`, `Heap`, `Ring`, `Safetensors`, `Perf`. Zero ML or tensor concepts.
-  2. `kernels/` — Hand-tuned CUDA/PTX primitives (`common/`, `linear/`, `flash/`, `attn/`, `norm/`, `conv/`, `embed/`). Never includes `nn/` or `models/`.
-  3. `lora/` — LoRA factor math and `:branch` fusion kernels. Never hardcodes model dimensions.
-  4. `nn/` — Model-agnostic PyTorch-style building blocks. **One primitive per file pair** (`tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`, `flash.h`) — never dump primitives into a kitchen-sink `nn.cpp`. Keep headers NVCC-free and zero-`virtual`.
-  5. `models/` (**Rule of Two:** code used by 1 model lives inside `models/<family>/`; once 2+ models need it, promote it to `models/common/` or a shared encoder folder `models/<encoder>/`):
-     - `models/common/` — Shared, 100% model-agnostic runtime (`graph`, `sampler`, `quantize`, `hessian`, `tokenizer` with `Tokenizer::special_id()`, `vram`, `fit`, `tile`, `resample`). **Never** includes `models/<family>/`.
+  2. `text/` — Layer 1 pure-host text subsystem (`tela_text`: `EncodePool`, ByteLevel BPE, SentencePiece BPE, JSON/legacy tokenizer loaders). Zero CUDA; links only `tela_os_host` + `tela_seppia_text` + `tela_utf8proc`, above `core/os`, below `models/`.
+  3. `kernels/` — Hand-tuned CUDA/PTX primitives (`common/`, `linear/`, `flash/`, `attn/`, `norm/`, `conv/`, `embed/`). Never includes `nn/` or `models/`.
+  4. `lora/` — LoRA factor math and `:branch` fusion kernels. Never hardcodes model dimensions.
+  5. `nn/` — Model-agnostic PyTorch-style building blocks. **One primitive per file pair** (`tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`, `flash.h`) — never dump primitives into a kitchen-sink `nn.cpp`. Keep headers NVCC-free and zero-`virtual`.
+  6. `models/` (**Rule of Two:** code used by 1 model lives inside `models/<family>/`; once 2+ models need it, promote it to `models/common/` or a shared encoder folder `models/<encoder>/`):
+     - `models/common/` — Shared, 100% model-agnostic runtime (`graph`, `sampler`, `quantize`, `hessian`, `vram`, `fit`, `tile`, `resample`). **Never** includes `models/<family>/`.
      - `models/<encoder>/` — Shared encoders reused across families (e.g., `models/qwen3vl/` with `Config::load(const Safetensors&)` deriving layer counts, dims, and prefixes directly from the checkpoint).
      - `models/<family>/` — **One self-contained folder per model family, one file (or zero-stutter subfolder) per component** (`models/h3/{config,pipeline,options,prompt_format,layout,dit,dwd_head,video_vae,image_vae,audio_vae,refmod,refmod_build}`). Family-specific `.cu`/`.cuh` kernels live inside `models/<family>/kernels/`.
-  6. `engine/` — Family-agnostic runtime facade: `pipeline.h` (`Family`, `Pipeline`, `ModelSpec`), `options.{h,cpp}` (`engine::Options` base + flat config structs), `c_api.cpp`, `media.{h,cpp}`, `inpaint.{h,cpp}`, `banner.{h,cpp}`. **Only `engine/registry.cpp` includes `models/<family>/` headers.** **Zero `argc`/`argv` parsing anywhere in `native/src/`.**
-  7. `apps/tela/` — Thin CLI & warm HTTP server, **one file (or zero-stutter subfolder) per subcommand** (`main.cpp`, `render.cpp`, `quantize.cpp`, `refmod.cpp`, `serve`, `doctor.h`, `preview.{h,cpp}`, `output_name.h`, `cli.h`). Zero `models/<family>/` includes; passes plain value structs or C ABI options into `engine/`.
+  7. `engine/` — Family-agnostic runtime facade: `pipeline.h` (`Family`, `Pipeline`, `ModelSpec`), `options.{h,cpp}` (`engine::Options` base + flat config structs), `c_api.cpp`, `media.{h,cpp}`, `inpaint.{h,cpp}`, `banner.{h,cpp}`. **Only `engine/registry.cpp` includes `models/<family>/` headers.** **Zero `argc`/`argv` parsing anywhere in `native/src/`.**
+  8. `apps/tela/` — Thin CLI & warm HTTP server, **one file (or zero-stutter subfolder) per subcommand** (`main.cpp`, `render.cpp`, `quantize.cpp`, `refmod.cpp`, `serve`, `doctor.h`, `preview.{h,cpp}`, `output_name.h`, `cli.h`). Zero `models/<family>/` includes; passes plain value structs or C ABI options into `engine/`.
 - **Single source of truth for model definitions — zero hardcoded dimensions:**
   - Every model family owns ONE config header (`models/<family>/config.h`) or `Config::load(const Safetensors&)` probe as its single source of truth for layer counts, dims, heads, channels, and defaults.
   - Family options live in `models/<family>/options.{h,cpp}` extending `engine::Options` via `extra`; prompt templates live in `models/<family>/prompt_format.{h,cpp}` calling `Tokenizer::special_id()`.

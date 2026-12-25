@@ -26,9 +26,12 @@ namespace tela::nn {
 struct Ctx;
 }
 
+namespace tela::text {
+class Tokenizer;
+}
+
 namespace tela::text_encoder {
 
-class Tokenizer;
 struct Tokens;
 
 inline constexpr int k_head_dim = 128;
@@ -342,7 +345,7 @@ std::size_t estimate_host_bytes(const std::filesystem::path& path, WeightPrecisi
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
                                      const OpenOptions& opts = {});
 const Config& config(const Encoder& encoder) noexcept;
-const Tokenizer& tokenizer(const Encoder& encoder) noexcept;
+const text::Tokenizer& tokenizer(const Encoder& encoder) noexcept;
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes);
 void set_vram_cache(Encoder& encoder, bool enable);

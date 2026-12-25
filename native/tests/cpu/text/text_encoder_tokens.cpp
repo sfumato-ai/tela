@@ -1,6 +1,6 @@
 #include "common/test_support.h"
 #include "core/safetensors.h"
-#include "models/common/tokenizer.h"
+#include "text/tokenizer.h"
 #include "models/h3/prompt_format.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/qwen3vl/tokens.h"
@@ -263,7 +263,7 @@ void check_config_load_and_mrope() {
   }
 }
 
-void check_crush_case(const Tokenizer& tok, const Config& cfg, const std::string& name, const nlohmann::json& ref,
+void check_crush_case(const tela::text::Tokenizer& tok, const Config& cfg, const std::string& name, const nlohmann::json& ref,
                       const std::string& prompt) {
   const auto sheet_hw = ref.at("sheet_hw").get<std::vector<int>>();
   const auto guide_hw = ref.at("guide_hw").get<std::vector<int>>();
@@ -356,7 +356,7 @@ void check_crush_case(const Tokenizer& tok, const Config& cfg, const std::string
 }
 
 struct RefTokenBuilder {
-  const Tokenizer& tok;
+  const tela::text::Tokenizer& tok;
   const Config& cfg;
   std::int32_t vis_start, vis_end;
   struct SpanRef { int start, count, gh, gw; };
@@ -410,7 +410,7 @@ int main() {
     check_config_load_and_mrope();
 
     const Config cfg = Config::qwen3vl_32b();
-    const Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), pf::added_tokens());
+    const tela::text::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), pf::added_tokens());
     const std::int32_t vis_start = tok.special_id("<|vision_start|>");
     const std::int32_t vis_end = tok.special_id("<|vision_end|>");
     check::require(vis_start == 151652 && vis_end == 151653, "vision special_id roundtrip mismatch");

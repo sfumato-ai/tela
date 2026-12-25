@@ -6,7 +6,7 @@
 #include "kernels/linear/calibrate_int4.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_weights_internal.h"
-#include "models/common/tokenizer.h"
+#include "text/tokenizer.h"
 #include "models/h3/prompt_format.h"
 
 #include <algorithm>
@@ -223,7 +223,7 @@ int main() {
 
     {
       const auto cfg = text_encoder::Config::qwen3vl_32b();
-      const text_encoder::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), model::prompt_format::added_tokens());
+      const text::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), model::prompt_format::added_tokens());
       const text_encoder::Picture pic{nullptr, 512, 512, {}};
       const text_encoder::Tokens t_video = model::prompt_format::format_sheets(tok, pic, cfg);
       const text_encoder::Tokens t_image = model::prompt_format::format_sheets(tok, pic, cfg, "Picture %d: ");

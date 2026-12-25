@@ -34,6 +34,7 @@ DIT_FILE_RE = re.compile(r"^native/src/models/[^/]+/dit")
 DIT_PREFIXES = ("native/src/models/common/", "native/src/nn/")
 LAYER_BOUNDARY_DIRS = (
     "native/src/core/",
+    "native/src/text/",
     "native/src/gpu/",
     "native/src/kernels/",
     "native/src/lora/",
@@ -253,7 +254,12 @@ BAD_TRIM_GATE_RE = re.compile(r"direct_align_bytes\s*\(\s*\)\s*==\s*0[^\n]*trim_
 ADVISE_DONTNEED_RE = re.compile(r"(?:\.|->)advise_dontneed\s*\(")
 WIN32_NARROW_IO_RE = re.compile(r"(?:(?:\bstd::|(?<!\w)::)\s*fopen\s*\(|\b(?:std::filesystem|fs)::rename\s*\()")
 LAYER_INCLUDE_LEAK_BY_LAYER = {
-    "core": re.compile(r'#\s*include\s*["<](?:gpu/|kernels/|lora/|nn/|plan/|models/|engine/|tela/engine\.h|h3/engine\.h)'),
+    "core": re.compile(r'#\s*include\s*["<](?:text/|gpu/|kernels/|lora/|nn/|plan/|models/|engine/|tela/engine\.h|h3/engine\.h)'),
+    "text": re.compile(
+        r'#\s*include\s*["<](?:gpu/|kernels/|lora/|nn/|plan/|models/|engine/|tela/engine\.h|h3/engine\.h'
+        r'|cuda_runtime|cuda_bf16|cublas|curand|nvtx3'
+        r'|core/(?:arena|capacity|check|cuda_raii|duty|fetch|heap|log|perf|pinned_uploader|ring|safetensors|spill_file)\.h)'
+    ),
     "gpu": re.compile(r'#\s*include\s*["<](?:lora/|nn/|plan/|models/|engine/|tela/engine\.h|h3/engine\.h)'),
     "kernels": re.compile(r'#\s*include\s*["<](?:lora/|nn/|plan/|models/|engine/|tela/engine\.h|h3/engine\.h)'),
     "lora": re.compile(r'#\s*include\s*["<](?:nn/|plan/|models/|engine/|tela/engine\.h|h3/engine\.h)'),
@@ -1388,6 +1394,8 @@ def find_unchecked_cuda_calls(rel: str, masked: str, raw_lines: list[str]) -> li
 def layer_of(rel: str) -> str | None:
     if rel.startswith("native/src/core/"):
         return "core"
+    if rel.startswith("native/src/text/"):
+        return "text"
     if rel.startswith("native/src/gpu/"):
         return "gpu"
     if rel.startswith("native/src/kernels/"):
@@ -1691,9 +1699,10 @@ def _find_model_leak_line_hit(
     name_re: re.Pattern[str] = MODEL_NAME_LEAK_RE,
 ) -> Finding | None:
     target = layer or "shared layer"
-    if m := MODEL_PRED_LEAK_RE.search(no_comment):
+    text_to_check = re.sub(r"\bSplitRule::qwen2\b", "", no_comment) if layer == "text" else no_comment
+    if m := MODEL_PRED_LEAK_RE.search(text_to_check):
         return Finding(rel, ln, "model-leak-identifier", f"model-specific predicate '{m.group(0).strip()}' in {target}")
-    if m := name_re.search(no_comment):
+    if m := name_re.search(text_to_check):
         return Finding(rel, ln, "model-leak-identifier", f"model-specific identifier/key '{m.group(1)}' in {target}")
     return None
 

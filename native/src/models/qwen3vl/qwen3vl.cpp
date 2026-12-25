@@ -17,7 +17,7 @@
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/norm/norm.h"
 #include "models/common/plato_key.h"
-#include "models/common/tokenizer.h"
+#include "text/tokenizer.h"
 #include "gpu/memory_plan.h"
 #include "models/qwen3vl/kernels/ops.h"
 #include "models/qwen3vl/tokens.h"
@@ -50,7 +50,7 @@ struct Encoder {
   std::filesystem::path checkpoint_path;
   Config cfg;
   detail::EmbedMeta embed;
-  Tokenizer tokenizer;
+  text::Tokenizer tokenizer;
   Host host;
   linear::Path nvfp4_proj_path = linear::Path::base;
   linear::Path nvfp4_down_path = linear::Path::w4a8;
@@ -1649,7 +1649,7 @@ std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, co
 
 const Config& config(const Encoder& encoder) noexcept { return encoder.cfg; }
 
-const Tokenizer& tokenizer(const Encoder& encoder) noexcept { return encoder.tokenizer; }
+const text::Tokenizer& tokenizer(const Encoder& encoder) noexcept { return encoder.tokenizer; }
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes) {
   encoder.vram_budget = bytes;

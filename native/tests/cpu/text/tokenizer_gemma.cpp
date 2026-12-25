@@ -1,6 +1,6 @@
 #include "common/test_support.h"
 #include "core/os.h"
-#include "models/common/tokenizer.h"
+#include "text/tokenizer.h"
 
 #include <nlohmann/json.hpp>
 
@@ -15,8 +15,8 @@
 #include <utility>
 #include <vector>
 
-using tela::text_encoder::PreTokenizer;
-using tela::text_encoder::Tokenizer;
+using tela::text::PreTokenizer;
+using tela::text::Tokenizer;
 namespace fs = std::filesystem;
 
 namespace {

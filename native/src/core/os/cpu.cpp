@@ -75,6 +75,17 @@ bool cgroup_has_controller(std::string_view controllers, std::string_view wanted
   return false;
 }
 
+bool has_parent_traversal(std::string_view rel) noexcept {
+  for (std::size_t pos = 0; pos <= rel.size();) {
+    const std::size_t next = rel.find_first_of("/\\", pos);
+    const std::size_t len = (next == std::string_view::npos) ? (rel.size() - pos) : (next - pos);
+    if (rel.substr(pos, len) == "..") return true;
+    if (next == std::string_view::npos) break;
+    pos = next + 1;
+  }
+  return false;
+}
+
 #if defined(__linux__)
 std::optional<int> read_sysfs_int(const fs::path& path) noexcept {
   const auto line = read_first_line(path);
@@ -117,6 +128,7 @@ CpuTopology probe_cpu_topology_linux() noexcept {
     topo.usable_physical_cores =
         !usable_cores.empty() ? static_cast<int>(usable_cores.size())
                               : (has_affinity && CPU_COUNT(&allowed) > 0 ? CPU_COUNT(&allowed) : topo.logical_cpus);
+    topo.usable_physical_cores = std::clamp(topo.usable_physical_cores, 1, topo.logical_cpus);
     topo.cgroup_cpu_quota = detail::read_cgroup_cpu_quota_at("/proc/self/cgroup", "/sys/fs/cgroup");
     if (topo.cgroup_cpu_quota > 0) {
       topo.usable_physical_cores = std::max(1, std::min(topo.usable_physical_cores, topo.cgroup_cpu_quota));
@@ -185,7 +197,9 @@ CpuTopology probe_cpu_topology_windows() noexcept {
       off += rec->Size;
     }
     const int hw = std::max(1, static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
-    return CpuTopology{logical > 0 ? logical : hw, usable > 0 ? usable : (logical > 0 ? logical : hw), 0};
+    const int resolved_logical = logical > 0 ? logical : hw;
+    const int resolved_usable = usable > 0 ? std::clamp(usable, 1, resolved_logical) : resolved_logical;
+    return CpuTopology{resolved_logical, resolved_usable, 0};
   } catch (...) {
     const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     return CpuTopology{hw, hw, 0};
@@ -238,7 +252,7 @@ int read_cgroup_cpu_quota_at(const fs::path& proc_cgroup_path, const fs::path& c
       if (q > 0) best_quota = (best_quota == 0) ? q : std::min(best_quota, q);
     };
 
-    if (!v2_rel.empty()) {
+    if (!v2_rel.empty() && !has_parent_traversal(v2_rel)) {
       std::string rel = v2_rel;
       while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
       fs::path cur = rel.empty() ? cgroup_root : (cgroup_root / parse::path_from_utf8(rel));
@@ -248,7 +262,7 @@ int read_cgroup_cpu_quota_at(const fs::path& proc_cgroup_path, const fs::path& c
         cur = cur.parent_path();
       }
     }
-    if (best_quota == 0 && !v1_rel.empty()) {
+    if (best_quota == 0 && !v1_rel.empty() && !has_parent_traversal(v1_rel)) {
       const std::array<fs::path, 4> roots = {
           cgroup_root / "cpu",
           cgroup_root / "cpu,cpuacct",

@@ -12,7 +12,7 @@
 #include "engine/inpaint.h"
 #include "models/common/codec_retain.h"
 #include "models/common/sampler.h"
-#include "models/common/tokenizer.h"
+#include "text/tokenizer.h"
 #include "gpu/memory_plan.h"
 #include "models/ideogram4/config.h"
 #include "models/ideogram4/dit.h"

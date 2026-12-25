@@ -198,14 +198,31 @@ target_link_libraries(tela_seppia_text PRIVATE tela_utf8proc)
 set_target_properties(tela_seppia_text PROPERTIES CXX_VISIBILITY_PRESET hidden)
 tela_apply_warnings(tela_seppia_text)
 
-set(_tela_os_sources
+add_library(tela_os_host STATIC
   src/core/os/cpu.cpp
-  src/core/os/mem.cpp
-  src/core/os/iommu.cpp
   src/core/os/proc.cpp
   src/core/os/term.cpp
-  src/core/os/fs.cpp
+  src/core/parse.cpp
 )
+tela_apply_warnings(tela_os_host)
+target_include_directories(tela_os_host PUBLIC src include)
+target_link_libraries(tela_os_host PUBLIC Threads::Threads)
+if(UNIX AND NOT APPLE)
+  target_link_libraries(tela_os_host PRIVATE ${CMAKE_DL_LIBS})
+elseif(WIN32)
+  target_link_libraries(tela_os_host PRIVATE shell32)
+endif()
+
+add_library(tela_text STATIC
+  src/text/bpe.cpp
+  src/text/tokenizer.cpp
+  src/text/tokenizer_json.cpp
+  src/text/tokenizer_sp.cpp
+)
+tela_apply_warnings(tela_text)
+target_include_directories(tela_text PUBLIC src)
+target_include_directories(tela_text SYSTEM PRIVATE third_party)
+target_link_libraries(tela_text PUBLIC tela_os_host tela_seppia_text PRIVATE tela_utf8proc)
 
 add_library(tela_admission_host STATIC
   src/core/admission.cpp
@@ -227,9 +244,10 @@ add_library(tela_core STATIC
   src/core/fetch.cpp
   src/core/heap.cpp
   src/core/log.cpp
-  ${_tela_os_sources}
+  src/core/os/fs.cpp
+  src/core/os/iommu.cpp
+  src/core/os/mem.cpp
   src/core/os/nvml.cpp
-  src/core/parse.cpp
   src/core/perf.cpp
   src/core/pinned_uploader.cpp
   src/core/ring.cpp
@@ -239,7 +257,7 @@ add_library(tela_core STATIC
 tela_apply_warnings(tela_core)
 target_include_directories(tela_core PUBLIC src include)
 target_include_directories(tela_core SYSTEM PRIVATE third_party)
-target_link_libraries(tela_core PUBLIC tela_admission_host CUDA::cudart)
+target_link_libraries(tela_core PUBLIC tela_os_host tela_admission_host CUDA::cudart)
 if(UNIX AND NOT APPLE)
   target_link_libraries(tela_core PRIVATE ${CMAKE_DL_LIBS})
 elseif(WIN32)
@@ -322,13 +340,11 @@ add_library(tela_common STATIC
   src/models/common/spectral_kernels.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
-  src/models/common/tokenizer.cpp
-  src/models/common/tokenizer_load.cpp
   src/models/common/fit.cpp
   src/models/common/tile.cpp
   src/models/common/resample.cpp
 )
-target_link_libraries(tela_common PUBLIC tela_nn tela_gpu tela_plan)
+target_link_libraries(tela_common PUBLIC tela_nn tela_gpu tela_plan tela_text)
 target_include_directories(tela_common SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_common PRIVATE TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_common)
@@ -859,7 +875,17 @@ if(TELA_TESTS)
   tela_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/core/spill_file.cpp tela_core)
   tela_add_test(cpu spill_borrow_complement tests/cpu/gpu/spill_borrow_complement.cpp tela_h3_dit)
   tela_add_test(cpu safetensors_prefix_filter tests/cpu/core/safetensors_prefix_filter.cpp tela_core)
-  tela_add_test(cpu tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_common)
+  tela_add_test(cpu tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_text)
+  tela_add_test(cpu tokenizer_encode_pool_threads_matrix tests/cpu/text/tokenizer_encode_pool_threads_matrix.cpp tela_text)
+  tela_add_test(cpu tokenizer_sp_parallel_oracle tests/cpu/text/tokenizer_sp_parallel_oracle.cpp tela_text)
+  tela_add_test(cpu tokenizer_encode_pool_tsan_torture tests/cpu/text/tokenizer_encode_pool_tsan_torture.cpp tela_text)
+  tela_add_test(cpu tokenizer_cpu_topology_cgroup tests/cpu/text/tokenizer_cpu_topology_cgroup.cpp tela_text tela_core)
+  if(WIN32)
+    add_dependencies(test_tokenizer_cpu_topology_cgroup tela)
+    target_compile_definitions(test_tokenizer_cpu_topology_cgroup PRIVATE TELA_SHARED_LIB_PATH="$<TARGET_FILE:tela>")
+    set_tests_properties(tokenizer_cpu_topology_cgroup PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:tela>")
+  endif()
   add_executable(test_seppia_pretokenize_smoke tests/cpu/text/seppia_pretokenize_smoke.cpp)
   target_link_libraries(test_seppia_pretokenize_smoke PRIVATE tela_seppia_text)
   tela_apply_warnings(test_seppia_pretokenize_smoke)
@@ -988,7 +1014,11 @@ if(TELA_TESTS)
     serve_auth
     stack_headroom
     streaming_video_io
+    tokenizer_cpu_topology_cgroup
+    tokenizer_encode_pool_threads_matrix
+    tokenizer_encode_pool_tsan_torture
     tokenizer_gemma
+    tokenizer_sp_parallel_oracle
     upscaler_cli_and_policy
     wsl2_wddm_matrix
     PROPERTIES LABELS "cpu;mt"
@@ -1010,6 +1040,7 @@ if(TELA_TESTS)
     regressions_v0518
     serve_auth
     streaming_video_io
+    tokenizer_cpu_topology_cgroup
     PROPERTIES RUN_SERIAL TRUE
   )
 

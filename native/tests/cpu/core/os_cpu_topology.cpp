@@ -84,6 +84,13 @@ void test_cgroup_tree_walk() {
   write_text(v1_root / "cpu,cpuacct" / "box" / "cpu.cfs_quota_us", "-1\n");
   require(os::detail::read_cgroup_cpu_quota_at(v1_proc, v1_root) == 0, "v1 unlimited -> 0");
 
+  const fs::path evil_proc = root / "proc_evil";
+  write_text(root / "cpu.max", "100000 100000\n");
+  write_text(evil_proc, "0::/parent/../../escape\n");
+  require(os::detail::read_cgroup_cpu_quota_at(evil_proc, v2_root) == 0, "v2 '..' path traversal rejected");
+  write_text(evil_proc, "4:cpu:/../escape\n");
+  require(os::detail::read_cgroup_cpu_quota_at(evil_proc, v1_root) == 0, "v1 '..' path traversal rejected");
+
   fs::remove_all(root, ec);
 }
 
