@@ -247,9 +247,9 @@ jobs:
           set -euo pipefail
           if [[ "${{ needs.check-ci.outputs.ci_verified }}" == "true" ]]; then
             echo "Exact SHA ${{ github.sha }} already passed CI; building shipped targets only (skipping 90 test binaries)."
-            cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench
+            cmake --build build --parallel 4 --target tela tela_w4a4 tela-cli tela-validate tela-bench
           else
-            cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
+            cmake --build build --parallel 4 --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
           fi
 
       - name: Show sccache stats & stop server

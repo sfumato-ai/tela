@@ -215,7 +215,9 @@ def step_abi(build_dir: Path) -> None:
 
 def _run_parallel(cmds: list[list[str]]) -> None:
     def _exec(cmd: list[str]) -> tuple[list[str], int, str]:
-        p = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        p = subprocess.run(
+            cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
+        )
         return cmd, p.returncode, p.stdout
 
     workers = min(max(1, os.cpu_count() or 1), 4, len(cmds)) if cmds else 1
@@ -254,11 +256,11 @@ def step_lint(base: str | None = None) -> None:
         [py, "scripts/test_install_scripts.py"],
         [py, "scripts/test_compare_latents.py"],
         [py, "scripts/test_release_gate_gpu.py"],
+        [py, "-m", "unittest", "discover", "-s", "comfyui", "-p", "test_*.py", "-v"],
     ]
-    if sys.platform.startswith("linux"):
-        cmds.append([py, "scripts/test_profile_mem.py"])
-    cmds.append([py, "-m", "unittest", "discover", "-s", "comfyui", "-p", "test_*.py", "-v"])
     _run_parallel(cmds)
+    if sys.platform.startswith("linux"):
+        _run([py, "scripts/test_profile_mem.py"])
 
 
 def step_gpu(build_dir: Path, filt: str | None, baseline: str | None) -> None:
