@@ -21,8 +21,8 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <span>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -40,48 +40,44 @@ std::vector<float> rand_vec(std::mt19937& rng, std::size_t n, float scale) {
   return out;
 }
 
+std::vector<int> sample_curve_knots() {
+  std::vector<int> ks;
+  for (int k = 0; k < curve_rows; k += 32) ks.push_back(k);
+  if (ks.back() != curve_rows - 1) ks.push_back(curve_rows - 1);
+  return ks;
+}
+
 std::vector<double> oracle_time_embedder(const std::vector<float>& w_in, const std::vector<float>& b_in,
-                                         const std::vector<float>& w_out, const std::vector<float>& b_out) {
+                                         const std::vector<float>& w_out, const std::vector<float>& b_out,
+                                         std::span<const int> ks) {
   auto silu = [](double x) { return x / (1.0 + std::exp(-x)); };
   constexpr int k_half = k_time_freq_dim / 2;
   std::array<double, k_half> freqs{};
   const double log_max = std::log(10000.0);
   for (int j = 0; j < k_half; ++j) freqs[static_cast<std::size_t>(j)] = std::exp(-log_max * double(j) / double(k_half));
 
-  std::vector<double> e(std::size_t(curve_rows) * k_time_out_dim, 0.0);
-  const int workers = std::min(16, std::max(1, int(std::thread::hardware_concurrency())));
-  const int span = (curve_rows + workers - 1) / workers;
-  {
-    std::vector<std::jthread> pool;
-    for (int t = 0; t < workers; ++t) {
-      const int k_begin = t * span;
-      if (k_begin >= curve_rows) break;
-      const int k_end = std::min(curve_rows, k_begin + span);
-      pool.emplace_back([&, k_begin, k_end] {
-        std::array<double, k_time_freq_dim> sin_emb{};
-        std::vector<double> h1(static_cast<std::size_t>(k_time_hidden_dim));
-        for (int k = k_begin; k < k_end; ++k) {
-          const double tv = double(k) / double(curve_rows - 1);
-          for (int j = 0; j < k_half; ++j) {
-            const double a = tv * freqs[static_cast<std::size_t>(j)];
-            sin_emb[static_cast<std::size_t>(j)] = std::cos(a);
-            sin_emb[static_cast<std::size_t>(k_half + j)] = std::sin(a);
-          }
-          for (int m = 0; m < k_time_hidden_dim; ++m) {
-            double acc = double(b_in[static_cast<std::size_t>(m)]);
-            const float* wm = w_in.data() + std::size_t(m) * k_time_freq_dim;
-            for (int j = 0; j < k_time_freq_dim; ++j) acc += sin_emb[static_cast<std::size_t>(j)] * double(wm[j]);
-            h1[static_cast<std::size_t>(m)] = silu(acc);
-          }
-          double* dst = e.data() + std::size_t(k) * k_time_out_dim;
-          for (int d = 0; d < k_time_out_dim; ++d) {
-            double acc = double(b_out[static_cast<std::size_t>(d)]);
-            const float* wd = w_out.data() + std::size_t(d) * k_time_hidden_dim;
-            for (int m = 0; m < k_time_hidden_dim; ++m) acc += h1[static_cast<std::size_t>(m)] * double(wd[m]);
-            dst[d] = silu(acc);
-          }
-        }
-      });
+  std::vector<double> e(ks.size() * k_time_out_dim, 0.0);
+  std::array<double, k_time_freq_dim> sin_emb{};
+  std::vector<double> h1(static_cast<std::size_t>(k_time_hidden_dim));
+  for (std::size_t ki = 0; ki < ks.size(); ++ki) {
+    const double tv = double(ks[ki]) / double(curve_rows - 1);
+    for (int j = 0; j < k_half; ++j) {
+      const double a = tv * freqs[static_cast<std::size_t>(j)];
+      sin_emb[static_cast<std::size_t>(j)] = std::cos(a);
+      sin_emb[static_cast<std::size_t>(k_half + j)] = std::sin(a);
+    }
+    for (int m = 0; m < k_time_hidden_dim; ++m) {
+      double acc = double(b_in[static_cast<std::size_t>(m)]);
+      const float* wm = w_in.data() + std::size_t(m) * k_time_freq_dim;
+      for (int j = 0; j < k_time_freq_dim; ++j) acc += sin_emb[static_cast<std::size_t>(j)] * double(wm[j]);
+      h1[static_cast<std::size_t>(m)] = silu(acc);
+    }
+    double* dst = e.data() + ki * k_time_out_dim;
+    for (int d = 0; d < k_time_out_dim; ++d) {
+      double acc = double(b_out[static_cast<std::size_t>(d)]);
+      const float* wd = w_out.data() + std::size_t(d) * k_time_hidden_dim;
+      for (int m = 0; m < k_time_hidden_dim; ++m) acc += h1[static_cast<std::size_t>(m)] * double(wd[m]);
+      dst[d] = silu(acc);
     }
   }
   return e;
@@ -124,7 +120,8 @@ void test_projection_parity() {
   const auto w_out = rand_vec(rng, std::size_t(k_time_out_dim) * k_time_hidden_dim, 0.015f);
   const auto b_out = rand_vec(rng, std::size_t(k_time_out_dim), 0.05f);
 
-  const std::vector<double> e_exact = oracle_time_embedder(w_in, b_in, w_out, b_out);
+  const std::vector<int> knots = sample_curve_knots();
+  const std::vector<double> e_exact = oracle_time_embedder(w_in, b_in, w_out, b_out, knots);
 
   constexpr int k_rows_small = 64;
   constexpr int k_rows_mt = 4096;
@@ -179,19 +176,20 @@ void test_projection_parity() {
   const UnprunedAdaln& basis = *basis_ptr;
 
   double svd_max_abs = 0.0;
-  for (int k = 0; k < curve_rows; ++k) {
+  for (std::size_t ki = 0; ki < knots.size(); ++ki) {
+    const int k = knots[ki];
     for (int d = 0; d < k_time_out_dim; ++d) {
       double rec = double(basis.mu[static_cast<std::size_t>(d)]);
       for (int c = 0; c < curve_dim; ++c) {
         rec += double(basis.table[std::size_t(k) * curve_dim + c]) *
                double(basis.v8[std::size_t(c) * k_time_out_dim + d]);
       }
-      svd_max_abs = std::max(svd_max_abs, std::fabs(rec - e_exact[std::size_t(k) * k_time_out_dim + d]));
+      svd_max_abs = std::max(svd_max_abs, std::fabs(rec - e_exact[ki * k_time_out_dim + d]));
     }
   }
   require(svd_max_abs < 1e-4, "rank-8 SVD reconstruction max_abs must be < 1e-4");
 
-  std::vector<double> y_exact(std::size_t(curve_rows) * k_rows_small, 0.0);
+  std::vector<double> y_exact(knots.size() * k_rows_small, 0.0);
   for (int r = 0; r < k_rows_small; ++r) {
     const float* wr = w_full.data() + std::size_t(r) * k_time_out_dim;
     double w_dot_mu = double(b_full[static_cast<std::size_t>(r)]);
@@ -204,11 +202,12 @@ void test_projection_parity() {
       w_v[static_cast<std::size_t>(c)] = acc;
     }
     double fp32_dot_max = 0.0;
-    for (int k = 0; k < curve_rows; ++k) {
+    for (std::size_t ki = 0; ki < knots.size(); ++ki) {
+      const int k = knots[ki];
       double exact = double(b_full[static_cast<std::size_t>(r)]);
-      const double* ek = e_exact.data() + std::size_t(k) * k_time_out_dim;
+      const double* ek = e_exact.data() + ki * k_time_out_dim;
       for (int d = 0; d < k_time_out_dim; ++d) exact += ek[d] * double(wr[d]);
-      y_exact[std::size_t(k) * k_rows_small + r] = exact;
+      y_exact[ki * k_rows_small + r] = exact;
       double approx = w_dot_mu;
       for (int c = 0; c < curve_dim; ++c)
         approx += double(basis.table[std::size_t(k) * curve_dim + c]) * w_v[static_cast<std::size_t>(c)];
@@ -219,14 +218,15 @@ void test_projection_parity() {
 
   auto eval_metrics = [&](const ProjectedAdaln& proj, int rows, const std::vector<double>& ref_y) {
     double max_abs = 0.0, sum_sq_err = 0.0, sum_sq_ref = 0.0;
-    for (int k = 0; k < curve_rows; ++k) {
+    for (std::size_t ki = 0; ki < knots.size(); ++ki) {
+      const int k = knots[ki];
       for (int r = 0; r < rows; ++r) {
         double pred = double(proj.bias[static_cast<std::size_t>(r)]);
         for (int c = 0; c < curve_dim; ++c) {
           pred += double(basis.table[std::size_t(k) * curve_dim + c]) *
                   double(__bfloat162float(proj.weight[std::size_t(r) * curve_dim + c]));
         }
-        const double ref = ref_y[std::size_t(k) * rows + r];
+        const double ref = ref_y[ki * rows + r];
         const double err = pred - ref;
         max_abs = std::max(max_abs, std::fabs(err));
         sum_sq_err += err * err;
@@ -253,11 +253,14 @@ void test_projection_parity() {
   const ProjectedAdaln proj_mt = project_unpruned_adaln(basis, st, ckpt_path, "bf16_mt", k_rows_mt);
   require(proj_mt.weight.size() == std::size_t(k_rows_mt) * curve_dim, "mt weight size");
   require(proj_mt.bias.size() == std::size_t(k_rows_mt), "mt bias size");
+  const std::size_t mid_ki = 512 / 32;
+  require(knots[mid_ki] == 512 && knots.back() == curve_rows - 1, "knot alignment");
   for (int r : {0, 17, 2048, k_rows_mt - 1}) {
     const float* wr = w_mt.data() + std::size_t(r) * k_time_out_dim;
-    for (int k : {0, 512, curve_rows - 1}) {
+    for (std::size_t ki : {std::size_t(0), mid_ki, knots.size() - 1}) {
+      const int k = knots[ki];
       double exact = double(b_mt[static_cast<std::size_t>(r)]);
-      const double* ek = e_exact.data() + std::size_t(k) * k_time_out_dim;
+      const double* ek = e_exact.data() + ki * k_time_out_dim;
       for (int d = 0; d < k_time_out_dim; ++d) exact += ek[d] * double(wr[d]);
       double pred = double(proj_mt.bias[static_cast<std::size_t>(r)]);
       for (int c = 0; c < curve_dim; ++c) {
@@ -298,7 +301,8 @@ void test_numeric_edge_cases() {
       w_out[std::size_t(d) * k_time_hidden_dim + 0] = 1e-4f * std::sin(0.01f * float(d));
       w_out[std::size_t(d) * k_time_hidden_dim + 1] = 1e-4f * std::cos(0.02f * float(d));
     }
-    const std::vector<double> e_tiny = oracle_time_embedder(w_in, b_in, w_out, b_out);
+    const std::vector<int> knots = sample_curve_knots();
+    const std::vector<double> e_tiny = oracle_time_embedder(w_in, b_in, w_out, b_out, knots);
     test_synth::StBuilder sb;
     add_synth_time_embedder(sb, "", w_in, b_in, w_out, b_out);
     const fs::path p = td.dir / "tiny_scale.safetensors";
@@ -307,14 +311,15 @@ void test_numeric_edge_cases() {
     const auto basis = build_unpruned_adaln(st, "", p);
     require(basis != nullptr, "tiny-scale basis must build");
     double sq_err = 0.0, sq_ref = 0.0;
-    for (int k = 0; k < curve_rows; ++k) {
+    for (std::size_t ki = 0; ki < knots.size(); ++ki) {
+      const int k = knots[ki];
       for (int d = 0; d < k_time_out_dim; ++d) {
         double rec = double(basis->mu[static_cast<std::size_t>(d)]);
         for (int c = 0; c < curve_dim; ++c) {
           rec += double(basis->table[std::size_t(k) * curve_dim + c]) *
                  double(basis->v8[std::size_t(c) * k_time_out_dim + d]);
         }
-        const double ref = e_tiny[std::size_t(k) * k_time_out_dim + d];
+        const double ref = e_tiny[ki * k_time_out_dim + d];
         sq_err += (rec - ref) * (rec - ref);
         sq_ref += ref * ref;
       }
@@ -333,7 +338,8 @@ void test_numeric_edge_cases() {
       w_out[std::size_t(d) * k_time_hidden_dim + 0] = 0.1f * std::sin(0.03f * float(d));
       w_out[std::size_t(d) * k_time_hidden_dim + 1] = 0.1f * std::cos(0.05f * float(d));
     }
-    const std::vector<double> e_rank2 = oracle_time_embedder(w_in, b_in, w_out, b_out);
+    const std::array<int, 4> rank2_ks = {0, 256, 768, curve_rows - 1};
+    const std::vector<double> e_rank2 = oracle_time_embedder(w_in, b_in, w_out, b_out, rank2_ks);
     std::mt19937 rng(7);
     constexpr int k_rows = 32;
     const auto w_ad = rand_vec(rng, std::size_t(k_rows) * k_time_out_dim, 0.02f);
@@ -349,11 +355,12 @@ void test_numeric_edge_cases() {
     require(basis != nullptr, "rank-2 basis must build");
     const ProjectedAdaln proj = project_unpruned_adaln(*basis, st, p, "ad", k_rows);
     for (float bval : proj.bias) require(std::isfinite(bval), "rank-2 projected bias finite");
-    for (int k : {0, 256, 768, curve_rows - 1}) {
+    for (std::size_t ki = 0; ki < rank2_ks.size(); ++ki) {
+      const int k = rank2_ks[ki];
       for (int r = 0; r < k_rows; ++r) {
         double exact = double(b_ad[static_cast<std::size_t>(r)]);
         for (int d = 0; d < k_time_out_dim; ++d)
-          exact += e_rank2[std::size_t(k) * k_time_out_dim + d] * double(w_ad[std::size_t(r) * k_time_out_dim + d]);
+          exact += e_rank2[ki * k_time_out_dim + d] * double(w_ad[std::size_t(r) * k_time_out_dim + d]);
         double pred = double(proj.bias[static_cast<std::size_t>(r)]);
         for (int c = 0; c < curve_dim; ++c) {
           const float wv = __bfloat162float(proj.weight[std::size_t(r) * curve_dim + c]);

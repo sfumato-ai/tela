@@ -795,7 +795,7 @@ if(TELA_TESTS)
   tela_add_test(cpu model_w4a4_checkpoint tests/cpu/models/model_w4a4_checkpoint.cpp tela_h3_dit)
   tela_add_test(cpu h3_unpruned_adaln tests/cpu/models/h3_unpruned_adaln.cpp tela_h3_dit)
   if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
-    set_tests_properties(h3_unpruned_adaln PROPERTIES TIMEOUT 1200)
+    set_tests_properties(h3_unpruned_adaln PROPERTIES TIMEOUT 300)
   else()
     set_tests_properties(h3_unpruned_adaln PROPERTIES TIMEOUT 180)
   endif()
@@ -890,7 +890,6 @@ if(TELA_TESTS)
     engine_serve
     fastpath_contracts
     h3_preview_tae
-    h3_unpruned_adaln
     health_residency
     host_ram_guard
     lora_universal
