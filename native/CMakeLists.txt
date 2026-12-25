@@ -904,6 +904,28 @@ if(TELA_TESTS)
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/.."
   )
 
+  if(UNIX AND NOT APPLE)
+    add_executable(test_allocation_trace tests/formal/allocations.cpp tests/formal/trace.cpp)
+    target_include_directories(test_allocation_trace PRIVATE
+      ${PROJECT_SOURCE_DIR}/tests
+      ${PROJECT_SOURCE_DIR}/src
+      ${PROJECT_SOURCE_DIR}/include
+    )
+    target_link_libraries(test_allocation_trace PRIVATE tela_core CUDA::cudart ${CMAKE_DL_LIBS})
+    tela_apply_warnings(test_allocation_trace)
+    foreach(symbol IN ITEMS dlsym mmap munmap ftruncate pwrite cudaMalloc cudaFree
+            cudaHostAlloc cudaFreeHost cudaHostRegister cudaHostUnregister
+            cudaHostGetDevicePointer cudaMemsetAsync cudaMemcpyAsync
+            cudaStreamSynchronize cudaDeviceSynchronize)
+      target_link_options(test_allocation_trace PRIVATE "LINKER:--wrap=${symbol}")
+    endforeach()
+    add_test(NAME allocation_trace COMMAND "${Python3_EXECUTABLE}"
+             "${PROJECT_SOURCE_DIR}/../scripts/check_allocation_trace.py"
+             "$<TARGET_FILE:test_allocation_trace>")
+    set_tests_properties(allocation_trace PROPERTIES LABELS "l0" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
+    add_dependencies(tela_l0_tests test_allocation_trace)
+  endif()
+
   set_tests_properties(
     c_abi_concurrency
     cli_combinations

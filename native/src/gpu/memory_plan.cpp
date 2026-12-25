@@ -244,6 +244,7 @@ Snapshot make_host_snapshot(const os::HostMemInfo& mem, std::size_t budget_cap_b
       os::host_reserve_bytes(budget_cap_bytes > 0 ? std::min(mem.total_bytes, budget_cap_bytes) : mem.total_bytes);
   const std::optional<std::size_t> cap_eff =
       budget_cap_bytes > 0 ? std::optional<std::size_t>(vram::sat_sub(budget_cap_bytes, reserve)) : std::nullopt;
+  snap.limits.reserve(3);
   snap.limits.push_back({{ResourceKind::ram, 0}, {.free_bytes = mem.available_bytes, .floor_bytes = reserve, .cap_bytes = cap_eff, .observed_used_bytes = process_rss_bytes}, true, false});
   snap.limits.push_back({{ResourceKind::commit, 0}, {.free_bytes = mem.commit_available_bytes, .floor_bytes = reserve, .cap_bytes = cap_eff, .observed_used_bytes = process_rss_bytes}, true, false});
   if (cgroup_avail_bytes)
