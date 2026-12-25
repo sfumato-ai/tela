@@ -106,6 +106,13 @@ T* alloc_fill(Heap& heap, std::size_t n, std::uint32_t& seed, float scale, cudaS
   return p;
 }
 
+linear::Weight make_bf16_linear(Heap& heap, int rows, int cols, std::uint32_t& seed, cudaStream_t stream) {
+  linear::Weight w{};
+  w.rows = rows, w.cols = cols;
+  w.codes = alloc_fill<__nv_bfloat16>(heap, std::size_t(rows) * cols, seed, 0.02f, stream);
+  return w;
+}
+
 linear::Weight make_i8_linear(Heap& heap, int rows, int cols, std::uint32_t& seed, cudaStream_t stream) {
   linear::Weight w{};
   w.rows = rows, w.cols = cols;
@@ -140,7 +147,8 @@ void build_synthetic_h3_model(model::Model& m, const models::h3::DitReloadSpec& 
   w.head_norm = norm_ones;
   w.curve_table = alloc_fill<float>(m.heap, std::size_t(model::curve_rows) * model::curve_dim, s, 0.05f, stream);
   w.inv_freq = alloc_fill<float>(m.heap, std::size_t(model::rope_freqs), s, 0.02f, stream);
-  w.condition = make_i8_linear(m.heap, model::hidden, model::text_dim, s, stream);
+  w.condition = make_bf16_linear(m.heap, model::hidden, model::text_dim, s, stream);
+  w.condition.bias = alloc_fill<__nv_bfloat16>(m.heap, model::hidden, s, 0.01f, stream);
 
   std::vector<__nv_bfloat16> vp_host(std::size_t(model::hidden) * model::video_in, __float2bfloat16(0.01f));
   if (!spec.overlay.empty()) {
@@ -165,10 +173,10 @@ void build_synthetic_h3_model(model::Model& m, const models::h3::DitReloadSpec& 
   w.head.base_video_w = w.head.video_w, w.head.base_video_b = w.head.video_b;
   w.head.base_audio_w = w.head.audio_w, w.head.base_audio_b = w.head.audio_b;
 
-  const linear::Weight ref_qkv = make_i8_linear(m.heap, 3 * model::hidden, model::hidden, s, stream);
-  const linear::Weight ref_out = make_i8_linear(m.heap, model::hidden, model::hidden, s, stream);
-  const linear::Weight ref_fc1 = make_i8_linear(m.heap, 2 * model::ffn, model::hidden, s, stream);
-  const linear::Weight ref_fc2 = make_i8_linear(m.heap, model::hidden, model::ffn, s, stream);
+  const linear::Weight ref_qkv = make_bf16_linear(m.heap, 3 * k_inner, model::hidden, s, stream);
+  const linear::Weight ref_out = make_bf16_linear(m.heap, model::hidden, k_inner, s, stream);
+  const linear::Weight ref_fc1 = make_bf16_linear(m.heap, 2 * model::ffn, model::hidden, s, stream);
+  const linear::Weight ref_fc2 = make_bf16_linear(m.heap, model::hidden, model::ffn, s, stream);
   for (int i = 0; i < model::refiner_block_count; ++i) {
     w.refiner[static_cast<std::size_t>(i)] = {.qkv = ref_qkv, .out = ref_out, .fc1 = ref_fc1, .fc2 = ref_fc2,
                                               .norm1 = norm_ones, .norm2 = norm_ones, .q_norm = qk_ones, .k_norm = qk_ones};
