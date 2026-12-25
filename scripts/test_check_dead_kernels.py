@@ -146,11 +146,55 @@ def test_canonical_demangled_base() -> None:
         assert got == want, f"{raw!r} -> {got!r} != {want!r}"
 
 
+def test_duplicate_archive_member_isolation() -> None:
+    nm_out = "\n".join([
+        "Symbols from libtela_kernels.a[route.cu.o]:",
+        "Name | Value | Class | Type | Size | Line | Section",
+        "__sti____cudaRegisterAll | 0000000000000000 | t | FUNC | 00000010 | | .text.startup",
+        "spark_route_kernel | 0000000000000000 | t | FUNC | 00000020 | | .text",
+        "spark_route | 0000000000000020 | T | FUNC | 00000020 | | .text",
+        "Symbols from libtela_kernels.a[route.cu.o]:",
+        "Name | Value | Class | Type | Size | Line | Section",
+        "__sti____cudaRegisterAll | 0000000000000000 | t | FUNC | 00000010 | | .text.startup",
+        "moe_dead_kernel | 0000000000000000 | t | FUNC | 00000020 | | .text",
+        "moe_dead_wrapper | 0000000000000020 | T | FUNC | 00000020 | | .text",
+    ])
+    members = cdk.parse_nm_sysv(nm_out, "libtela_kernels.a")
+    assert set(members.keys()) == {"route.cu.o", "route.cu.o#1"}, members.keys()
+
+    disasm_out = "\n".join([
+        "route.cu.o:     file format elf64-x86-64",
+        "Disassembly of section .text.startup:",
+        "0000000000000000 <__sti____cudaRegisterAll>:",
+        "  0: lea spark_route_kernel(%rip),%rdi",
+        "        0: R_X86_64_PC32 spark_route_kernel-0x4",
+        "Disassembly of section .text:",
+        "0000000000000020 <spark_route>:",
+        "  20: call 0 <spark_route_kernel>",
+        "",
+        "route.cu.o:     file format elf64-x86-64",
+        "Disassembly of section .text.startup:",
+        "0000000000000000 <__sti____cudaRegisterAll>:",
+        "  0: lea moe_dead_kernel(%rip),%rdi",
+        "        0: R_X86_64_PC32 moe_dead_kernel-0x4",
+        "Disassembly of section .text:",
+        "0000000000000020 <moe_dead_wrapper>:",
+        "  20: call 0 <moe_dead_kernel>",
+    ])
+    cdk.parse_objdump_disasm(disasm_out, members)
+    cli = cdk.MemberGraph(unit_id="tela-cli:main.cpp.o", archive_name="tela-cli", member_name="main.cpp.o")
+    cli.symbols["main"] = cdk.SymInfo("main", ".text", 0, 16, "FUNC", "GLOBAL")
+    cli.edges["main"].add("spark_route")
+    dead, _ = cdk.analyze_reachability(list(members.values()) + [cli])
+    assert [d.canonical_key for d in dead] == ["libtela_kernels.a:route.cu.o:moe_dead_kernel"], dead
+
+
 def main() -> int:
     test_sti_immunity_and_dead_detection()
     test_allowlist_and_stale_detection()
     test_canonical_demangled_base()
-    print("test_check_dead_kernels OK (3/3 tests passed)")
+    test_duplicate_archive_member_isolation()
+    print("test_check_dead_kernels OK (4/4 tests passed)")
     return 0
 
 

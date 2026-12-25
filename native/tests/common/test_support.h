@@ -132,15 +132,19 @@ inline CliResult run_cli_subprocess(const std::filesystem::path& bin, const std:
   return {code, std::string(raw.begin(), raw.end())};
 }
 
+namespace detail {
+template <class Fn>
+struct ScopeExit {
+  Fn cleanup;
+  ~ScopeExit() noexcept { cleanup(); }
+};
+template <class Fn>
+ScopeExit(Fn) -> ScopeExit<Fn>;
+}  // namespace detail
+
 template <class Fn>
 inline std::string capture_stderr(const std::filesystem::path& log_file, Fn&& fn) {
-  auto defer = [](auto f) {
-    struct ScopeExit {
-      decltype(f) cleanup;
-      ~ScopeExit() noexcept { cleanup(); }
-    };
-    return ScopeExit{std::move(f)};
-  };
+  auto defer = [](auto f) { return detail::ScopeExit{std::move(f)}; };
   if (!log_file.parent_path().empty()) std::filesystem::create_directories(log_file.parent_path());
 #ifdef _WIN32
   auto fd_dup = _dup;

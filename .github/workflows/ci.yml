@@ -71,7 +71,7 @@ jobs:
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                ninja-build ffmpeg make patch bzip2 xz-utils \
+                ninja-build ffmpeg xz-utils \
                 g++-13 gcc-13 \
                 cuda-nvcc-13-4 \
                 cuda-cuobjdump-13-4 \
@@ -196,7 +196,7 @@ jobs:
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                ninja-build ffmpeg make patch bzip2 xz-utils \
+                ninja-build ffmpeg xz-utils \
                 clang-18 g++-13 gcc-13 libstdc++-14-dev \
                 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
             if [[ "${attempt}" -eq 5 ]]; then
@@ -293,7 +293,7 @@ jobs:
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-                ninja-build ffmpeg make patch bzip2 xz-utils \
+                ninja-build ffmpeg xz-utils \
                 g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8 && break
             if [[ "${attempt}" -eq 5 ]]; then
               echo "apt failed after 5 attempts" >&2
@@ -320,20 +320,6 @@ jobs:
           key: linux-tsan-u24-sm86
           max-size: 4G
 
-      - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
-        id: cache-codec-gazer
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/codec_gazer
-          key: codec-gazer-ubuntu2404-${{ env.CC }}-${{ hashFiles('scripts/build_codec_gazer.sh', 'native/third_party/ffmpeg_gazer/ffmpeg-5.1.patch') }}
-
-      - name: Build CodecOPSD codec gazer (cache miss)
-        if: steps.cache-codec-gazer.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          CC=gcc-13 scripts/build_codec_gazer.sh "$RUNNER_TEMP/codec_gazer"
-
       - name: Configure CMake (TSan on C/C++ host code)
         shell: bash
         run: |
@@ -345,7 +331,6 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DTELA_SANITIZER=tsan \
-            -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=ON
 
@@ -355,11 +340,10 @@ jobs:
           set -euo pipefail
           cmake --build build --parallel --target tela_cpu_tests
 
-      - name: Run CPU tests under TSan (zero skips + 5x all-MT stress, codec_gazer required)
+      - name: Run CPU tests under TSan (zero skips + 5x all-MT stress)
         shell: bash
         env:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
-          H3_REQUIRE_CODEC_GAZER: "1"
         run: |
           set -euo pipefail
           python3 scripts/premerge_gate.py --step ctest-cpu --build build

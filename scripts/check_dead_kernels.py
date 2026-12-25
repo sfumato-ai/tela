@@ -192,8 +192,15 @@ def demangle_batch(names: list[str]) -> dict[str, str]:
     return dict(zip(names, lines))
 
 
+def _member_key(member: str, seen: dict[str, int]) -> str:
+    idx = seen[member]
+    seen[member] = idx + 1
+    return member if idx == 0 else f"{member}#{idx}"
+
+
 def parse_nm_sysv(nm_out: str, archive_name: str) -> dict[str, MemberGraph]:
     members: dict[str, MemberGraph] = {}
+    seen: dict[str, int] = defaultdict(int)
     cur: MemberGraph | None = None
     for raw_line in nm_out.splitlines():
         line = raw_line.strip()
@@ -203,11 +210,10 @@ def parse_nm_sysv(nm_out: str, archive_name: str) -> dict[str, MemberGraph]:
         if m:
             container = Path(m.group(1)).name
             member = m.group(2) if m.group(2) else container
-            unit_id = f"{archive_name}:{member}"
-            cur = members.get(member)
-            if cur is None:
-                cur = MemberGraph(unit_id=unit_id, archive_name=archive_name, member_name=member)
-                members[member] = cur
+            key = _member_key(member, seen)
+            unit_id = f"{archive_name}:{key}"
+            cur = MemberGraph(unit_id=unit_id, archive_name=archive_name, member_name=member)
+            members[key] = cur
             continue
         if cur is None or "|" not in line or line.startswith("Name"):
             continue
@@ -329,6 +335,7 @@ def _record_edge_or_reg(cur: MemberGraph, src: str, sec: str, target: str) -> No
 
 def parse_objdump_relocs(objdump_out: str, members: dict[str, MemberGraph]) -> None:
     """Parse `objdump -r` output (primarily for data/rodata vtables and tables)."""
+    seen: dict[str, int] = defaultdict(int)
     cur: MemberGraph | None = None
     cur_sec: str | None = None
     skip_sec = True
@@ -338,7 +345,8 @@ def parse_objdump_relocs(objdump_out: str, members: dict[str, MemberGraph]) -> N
             continue
         mm = OBJDUMP_MEMBER_RE.match(line)
         if mm:
-            cur = members.get(Path(mm.group(1)).name)
+            key = _member_key(Path(mm.group(1)).name, seen)
+            cur = members.get(key)
             cur_sec = None
             skip_sec = True
             continue
@@ -369,6 +377,7 @@ def parse_objdump_relocs(objdump_out: str, members: dict[str, MemberGraph]) -> N
 
 def parse_objdump_disasm(disasm_out: str, members: dict[str, MemberGraph]) -> None:
     """Parse `objdump -dr --no-show-raw-insn` for direct PC-relative & relocated edges."""
+    seen: dict[str, int] = defaultdict(int)
     cur: MemberGraph | None = None
     cur_sec: str | None = None
     cur_func: str | None = None
@@ -391,7 +400,8 @@ def parse_objdump_disasm(disasm_out: str, members: dict[str, MemberGraph]) -> No
             if "file format" in raw_line:
                 mm = OBJDUMP_MEMBER_RE.match(raw_line)
                 if mm:
-                    cur = members.get(Path(mm.group(1)).name)
+                    key = _member_key(Path(mm.group(1)).name, seen)
+                    cur = members.get(key)
                     cur_sec = None
                     cur_func = None
                     skip_sec = True
