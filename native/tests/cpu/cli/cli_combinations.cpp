@@ -114,10 +114,6 @@ void write_stub_ckpt(const fs::path& path) {
                               });
 }
 
-std::pair<int, std::string> run_tela(const fs::path& bin, const std::vector<std::string>& args) {
-  return check::run_cli_subprocess(bin, args);
-}
-
 void test_hybrid_keyframes_and_pins() {
   const std::uint8_t px[12]{};
   const float pcm[4]{0.1f, -0.1f, 0.2f, -0.2f};
@@ -467,7 +463,7 @@ void test_shots_upfront_cli_guards() {
       << R"([{"prompt":"shot 1"},{"prompt":"shot 2","ref":"/no/such/shot2_ref.png"}])";
 
   auto expect_fail = [&](const std::vector<std::string>& args, std::string_view needle, const std::string& label) {
-    const auto [code, out] = run_tela(bin, args);
+    const auto [code, out] = check::run_cli_subprocess(bin, args);
     require(code == 1, label + ": expected exit 1, got " + std::to_string(code) + " out=" + out);
     require_err(label, out, needle);
   };
@@ -533,7 +529,7 @@ void test_utf8_multilingual_cli_and_prompt_files() {
       "\xd1\x80\xd0\xb0\xd0\xb7\xd0\xbc\xd1\x8b\xd1\x82\xd0\xbe / \xc3\xbc" "berbelichtet";
 
   {
-    const auto [code, out] = run_tela(
+    const auto [code, out] = check::run_cli_subprocess(
         bin, {"render", "--prompt", multi_prompt, "--prompt-neg", multi_neg, "--models", models_utf8, "--dry-run"});
     require(code == 0, "inline multilingual --prompt --dry-run failed: " + out);
     const nlohmann::json doc = nlohmann::json::parse(out);
@@ -546,7 +542,7 @@ void test_utf8_multilingual_cli_and_prompt_files() {
     const fs::path plain_file = tmp.dir / "multilingual_utf8.txt";
     write_raw_file(plain_file, multi_prompt + "\n");
     const auto [code, out] =
-        run_tela(bin, {"render", "--prompt", "@" + path_to_utf8(plain_file), "--models", models_utf8, "--dry-run"});
+        check::run_cli_subprocess(bin, {"render", "--prompt", "@" + path_to_utf8(plain_file), "--models", models_utf8, "--dry-run"});
     require(code == 0, "UTF-8 @multilingual_utf8.txt --dry-run failed: " + out);
     require(nlohmann::json::parse(out).at("prompt").get<std::string>() == multi_prompt,
             "plain UTF-8 multilingual prompt file mismatch");
@@ -559,7 +555,7 @@ void test_utf8_multilingual_cli_and_prompt_files() {
     const fs::path uni_out = tmp.dir / cli::path_from_utf8("\xe8\xbe\x93\xe5\x87\xba_caf\xc3\xa9.mp4");
     const std::string bom_crlf = "\xEF\xBB\xBF" + multi_prompt + "\r\n[Shot 2]\r\n" + multi_neg + "\r\n";
     write_raw_file(uni_file, bom_crlf);
-    const auto [code, out] = run_tela(
+    const auto [code, out] = check::run_cli_subprocess(
         bin, {"render", "--prompt", "@" + path_to_utf8(uni_file), "-o", path_to_utf8(uni_out), "--models", models_utf8,
               "--dry-run"});
     require(code == 0, "UTF-8 BOM @Unicode-filename --dry-run failed: " + out);
@@ -583,7 +579,7 @@ void test_utf8_multilingual_cli_and_prompt_files() {
                 check::error_of([&] { (void)tela::cli::resolve_prompt_text("@" + u16_be.string()); }),
                 "UTF-16; save as UTF-8");
     const auto [code, out] =
-        run_tela(bin, {"render", "--prompt", "@" + path_to_utf8(u16_le), "--models", models_utf8, "--dry-run"});
+        check::run_cli_subprocess(bin, {"render", "--prompt", "@" + path_to_utf8(u16_le), "--models", models_utf8, "--dry-run"});
     require(code == 1, "UTF-16 LE BOM @prompt must fail fast");
     require_err("UTF-16 CLI error message", out, "UTF-16; save as UTF-8");
   }
@@ -592,7 +588,7 @@ void test_utf8_multilingual_cli_and_prompt_files() {
     const fs::path shots_bom = tmp.dir / "shots_bom.json";
     write_raw_file(shots_bom, "\xEF\xBB\xBF" + nlohmann::json::array({{{"prompt", multi_prompt}}}).dump() + "\r\n");
     const auto [code, out] =
-        run_tela(bin, {"render", "--shots", "@" + path_to_utf8(shots_bom), "--models", models_utf8, "--dry-run"});
+        check::run_cli_subprocess(bin, {"render", "--shots", "@" + path_to_utf8(shots_bom), "--models", models_utf8, "--dry-run"});
     require(code == 0, "UTF-8 BOM --shots --dry-run failed: " + out);
     require(nlohmann::json::parse(out).at("shots_count").get<std::size_t>() == 1, "BOM --shots count mismatch");
   }
@@ -603,7 +599,7 @@ void test_utf8_multilingual_cli_and_prompt_files() {
     const std::string err = check::error_of([&] { (void)tela::cli::resolve_prompt_text("@" + gbk_file.string()); });
     require_err("GBK prompt file rejected", err, "not valid UTF-8");
     const auto [code, out] =
-        run_tela(bin, {"render", "--prompt", "@" + path_to_utf8(gbk_file), "--models", models_utf8, "--dry-run"});
+        check::run_cli_subprocess(bin, {"render", "--prompt", "@" + path_to_utf8(gbk_file), "--models", models_utf8, "--dry-run"});
     require(code == 1, "GBK @prompt must fail fast");
     require_err("GBK CLI error message", out, "not valid UTF-8");
   }
@@ -635,7 +631,7 @@ void test_chinese_shots_inline_and_ref_help() {
                                                  {{"prompt", cn_single}, {"frames", 25}, {"seed", 2}}})
                               .dump());
     const auto [code, out] =
-        run_tela(bin, {"render", "--shots", "@" + path_to_utf8(board), "--models", models_utf8, "--dry-run"});
+        check::run_cli_subprocess(bin, {"render", "--shots", "@" + path_to_utf8(board), "--models", models_utf8, "--dry-run"});
     require(code == 0, "--shots @board_cn.json --dry-run failed: " + out);
     require(nlohmann::json::parse(out).at("shots_count").get<std::size_t>() == 2,
             "--shots @board_cn.json shots_count mismatch");
@@ -661,7 +657,7 @@ void test_chinese_shots_inline_and_ref_help() {
     write_raw_file(board_acp,
                    nlohmann::json::array({{{"prompt", cn_acp}, {"frames", 25}}}).dump());
     const auto [code, out] =
-        run_tela(bin, {"render", "--shots", "@" + path_to_utf8(board_acp), "--models", models_utf8, "--dry-run"});
+        check::run_cli_subprocess(bin, {"render", "--shots", "@" + path_to_utf8(board_acp), "--models", models_utf8, "--dry-run"});
     require(code == 0, "--shots @board_cn_acp.json (ACP-undecodable UTF-8) --dry-run failed: " + out);
     const auto acp_doc = nlohmann::json::parse(out);
     require(acp_doc.contains("shots") && acp_doc.at("shots").size() == 1,
@@ -674,7 +670,7 @@ void test_chinese_shots_inline_and_ref_help() {
     const std::string inline_shots =
         nlohmann::json::array({{{"prompt", cn_single}, {"frames", 25}, {"seed", 1}}}).dump();
     const auto [code, out] =
-        run_tela(bin, {"render", "--shots", inline_shots, "--models", models_utf8, "--dry-run"});
+        check::run_cli_subprocess(bin, {"render", "--shots", inline_shots, "--models", models_utf8, "--dry-run"});
     require(code == 0, "inline JSON --shots Chinese --dry-run failed: " + out);
     require(nlohmann::json::parse(out).at("shots_count").get<std::size_t>() == 1,
             "inline JSON --shots shots_count mismatch");
@@ -687,7 +683,7 @@ void test_chinese_shots_inline_and_ref_help() {
 
   {
     const auto [code, out] =
-        run_tela(bin, {"render", "--prompt", cn_single, "--models", models_utf8, "--dry-run"});
+        check::run_cli_subprocess(bin, {"render", "--prompt", cn_single, "--models", models_utf8, "--dry-run"});
     require(code == 0, "single-line Chinese --prompt --dry-run failed: " + out);
     require(nlohmann::json::parse(out).at("prompt").get<std::string>() == cn_single,
             "single-line Chinese --prompt corrupted in dry-run JSON");
@@ -703,7 +699,7 @@ void test_chinese_shots_inline_and_ref_help() {
   }
 
   {
-    const auto [code, out] = run_tela(bin, {"render", "--help"});
+    const auto [code, out] = check::run_cli_subprocess(bin, {"render", "--help"});
     require(code == 0, "tela render --help failed: " + out);
     require(out.find("--ref <path>[:<size>|:match|:max][:w<range>]") != std::string::npos &&
                 out.find(":w<n>") != std::string::npos && out.find(":w<a>-<b>") != std::string::npos &&
@@ -712,7 +708,7 @@ void test_chinese_shots_inline_and_ref_help() {
                     std::string::npos &&
                 out.find("speed: --spark") != std::string::npos,
             "tela render --help missing --ref :w<range> or --spectral docs: " + out);
-    const auto [sp_code, sp_out] = run_tela(bin, {"render", "--dry-run", "--spectral", "--prompt", "test"});
+    const auto [sp_code, sp_out] = check::run_cli_subprocess(bin, {"render", "--dry-run", "--spectral", "--prompt", "test"});
     require(sp_code == 0 || sp_out.find("missing value for --spectral") == std::string::npos,
             "bare --spectral must parse as on, got: " + sp_out);
   }

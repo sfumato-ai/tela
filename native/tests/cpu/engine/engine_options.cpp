@@ -24,12 +24,6 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-#include <io.h>
-#else
-#include <unistd.h>
-#endif
-
 namespace engine = tela::engine;
 namespace model = tela::model;
 namespace cli = tela::cli;
@@ -70,24 +64,10 @@ std::string preset_error(const std::string& text) {
   return check::error_of([&] { parse({"preset=" + file.string()}); });
 }
 
-struct CliResult {
-  int code = -1;
-  std::string output;
-};
-
-CliResult run_h3(const fs::path& bin, const std::vector<std::string>& args) {
-  std::vector<std::string> argv;
-  argv.reserve(args.size() + 1);
-  argv.push_back(bin.string());
-  argv.insert(argv.end(), args.begin(), args.end());
-  tela::os::Process proc(argv, false, true, true);
-  const std::vector<std::uint8_t> raw = proc.read_all();
-  const int code = proc.finish();
-  return {code, std::string(raw.begin(), raw.end())};
-}
+using check::CliResult;
 
 void expect_cli(const fs::path& bin, const std::vector<std::string>& args, const std::vector<std::string>& needles) {
-  const CliResult res = run_h3(bin, args);
+  const CliResult res = check::run_cli_subprocess(bin, args);
   require(res.code == 1, "expected exit 1, got " + std::to_string(res.code) + " output: " + res.output);
   for (const std::string& needle : needles)
     require(res.output.find(needle) != std::string::npos, "expected '" + needle + "' in: " + res.output);
@@ -117,19 +97,7 @@ namespace capability_tests {
 
 using namespace tela;
 
-struct TempFiles {
-  fs::path dir;
-  explicit TempFiles(const std::string& tag)
-      : dir(fs::temp_directory_path() / (tag + "_" + std::to_string(os::process_id()))) {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-  }
-  ~TempFiles() noexcept {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
+using check::TempDir;
 
 engine::Options parse_eng(std::initializer_list<std::string_view> pairs, engine::Options base = {}) {
   std::vector<std::string_view> v(pairs);
@@ -213,7 +181,7 @@ void run() {
                 parse::utf8_from_path(url_up.vae) == "hf://org/repo/vae.safetensors",
             "Upscaler URL with :x2 and :vae=hf://");
 
-    TempFiles up_tmp("url_upscaler_resolve");
+    TempDir up_tmp("url_upscaler_resolve");
     const fs::path cached_up = up_tmp.dir / "diffusion_models" / "up.safetensors";
     fs::create_directories(cached_up.parent_path());
     write_h3_stub(cached_up, false);
@@ -258,7 +226,7 @@ void run() {
   };
   require(with_h3.extra == expected_extra, "H3-only options forwarded verbatim into opts.extra");
 
-  TempFiles tmp("tela_cap_test");
+  TempDir tmp("tela_cap_test");
   const fs::path dummy_ckpt = tmp.dir / "dummy_ckpt.safetensors";
   const fs::path dummy_ref_lora = tmp.dir / "r.safetensors";
   const fs::path dummy_canvas = tmp.dir / "a.png";
@@ -469,19 +437,19 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
   if (!h3_bin.empty()) {
     const fs::path empty_models = meta_dir / "models";
     fs::create_directories(empty_models);
-    const CliResult def_dry = run_h3(h3_bin, {"render", "--prompt", "hi", "--models", empty_models.string(), "--dry-run"});
+    const CliResult def_dry = check::run_cli_subprocess(h3_bin, {"render", "--prompt", "hi", "--models", empty_models.string(), "--dry-run"});
     require(def_dry.code == 0 && nlohmann::json::parse(def_dry.output).at("metadata") == "embed",
             "default --metadata is embed in dry-run: " + def_dry.output);
     const CliResult none_dry =
-        run_h3(h3_bin, {"render", "--prompt", "hi", "--metadata", "none", "--models", empty_models.string(), "--dry-run"});
+        check::run_cli_subprocess(h3_bin, {"render", "--prompt", "hi", "--metadata", "none", "--models", empty_models.string(), "--dry-run"});
     require(none_dry.code == 0 && nlohmann::json::parse(none_dry.output).at("metadata") == "none",
             "--metadata none accepted in dry-run: " + none_dry.output);
     const CliResult sc_dry =
-        run_h3(h3_bin, {"render", "--prompt", "hi", "--metadata", "sidecar", "--models", empty_models.string(), "--dry-run"});
+        check::run_cli_subprocess(h3_bin, {"render", "--prompt", "hi", "--metadata", "sidecar", "--models", empty_models.string(), "--dry-run"});
     require(sc_dry.code == 0 && nlohmann::json::parse(sc_dry.output).at("metadata") == "sidecar",
             "--metadata sidecar accepted in dry-run: " + sc_dry.output);
     const CliResult em_dry =
-        run_h3(h3_bin, {"render", "--prompt", "hi", "--metadata=embed", "--models", empty_models.string(), "--dry-run"});
+        check::run_cli_subprocess(h3_bin, {"render", "--prompt", "hi", "--metadata=embed", "--models", empty_models.string(), "--dry-run"});
     require(em_dry.code == 0 && nlohmann::json::parse(em_dry.output).at("metadata") == "embed",
             "--metadata=embed accepted in dry-run: " + em_dry.output);
     expect_cli(h3_bin, {"render", "--prompt", "hi", "--metadata", "bogus", "--dry-run"},
@@ -502,7 +470,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
     cli::write_metadata_sidecar(replay_png, replay_spec);
 
     const CliResult from_png_dry =
-        run_h3(h3_bin, {"render", "--from", replay_png.string(), "--models", empty_models.string(), "--dry-run"});
+        check::run_cli_subprocess(h3_bin, {"render", "--from", replay_png.string(), "--models", empty_models.string(), "--dry-run"});
     require(from_png_dry.code == 0, "--from PNG dry-run failed: " + from_png_dry.output);
     const nlohmann::json fpj = nlohmann::json::parse(from_png_dry.output);
     require(fpj.at("prompt") == replay_spec.prompt && fpj.at("seed") == 1489 && fpj.at("width") == 736 &&
@@ -510,7 +478,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
                 fpj.at("metadata") == "embed",
             "--from PNG dry-run preserves RenderSpec 1:1 with empty output: " + from_png_dry.output);
 
-    const CliResult override_dry = run_h3(
+    const CliResult override_dry = check::run_cli_subprocess(
         h3_bin, {"render", "--from", replay_json.string(), "--seed", "99", "--prompt", "Remixed prompt",
                  "--models", empty_models.string(), "--dry-run"});
     require(override_dry.code == 0, "--from JSON + overrides dry-run failed: " + override_dry.output);
@@ -519,7 +487,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
                 ovj.at("height") == 1024 && ovj.at("frames") == 1,
             "--from JSON overrides seed & prompt while keeping saved geometry: " + override_dry.output);
 
-    const CliResult pre_override_dry = run_h3(
+    const CliResult pre_override_dry = check::run_cli_subprocess(
         h3_bin, {"render", "--seed", "77", "--from", replay_png.string(), "--models", empty_models.string(), "--dry-run"});
     require(pre_override_dry.code == 0 && nlohmann::json::parse(pre_override_dry.output).at("seed") == 77,
             "explicit --seed before --from still overrides loaded seed: " + pre_override_dry.output);
@@ -837,7 +805,7 @@ TEST_NOINLINE void test_doctor_diagnostics(const fs::path& scratch, const fs::pa
             "missing TELA_MODELS root shows (missing) and setup hint: " + env_txt);
   }
 
-  const CliResult hlp_env = run_h3(h3_bin, {"--help"});
+  const CliResult hlp_env = check::run_cli_subprocess(h3_bin, {"--help"});
   require(hlp_env.code == 0 && hlp_env.output.find("TELA_RAM_BUDGET") != std::string::npos &&
               hlp_env.output.find("TELA_SPILL_DIR") != std::string::npos,
           "--help env lists TELA_RAM_BUDGET and TELA_SPILL_DIR");
@@ -1382,7 +1350,7 @@ TEST_NOINLINE void test_multi_audio_and_dry_run(const fs::path& scratch, const f
   require(val_stderr.find("model ") == std::string::npos && val_stderr.find("anyflow2") == std::string::npos,
           "h3 validate_options must emit zero model/anyflow2 logs, got: " + val_stderr);
 
-  const CliResult dry_auto = run_h3(
+  const CliResult dry_auto = check::run_cli_subprocess(
       h3_bin, {"render", "--prompt", "hi", "--models", log_models.string(), "--dry-run"});
   require(dry_auto.code == 0, "--dry-run auto preset succeeded: " + dry_auto.output);
   require(dry_auto.output.find("model ") == std::string::npos,
@@ -1396,7 +1364,7 @@ TEST_NOINLINE void test_multi_audio_and_dry_run(const fs::path& scratch, const f
             "--dry-run auto-loads default.txt when installed");
   }
 
-  const CliResult dry_explicit = run_h3(
+  const CliResult dry_explicit = check::run_cli_subprocess(
       h3_bin,
       {"render", "--prompt", "hi", "--preset", custom_preset.string(), "--models", log_models.string(),
        "--dry-run"});
@@ -1406,7 +1374,7 @@ TEST_NOINLINE void test_multi_audio_and_dry_run(const fs::path& scratch, const f
               !dry_exp_j["preset_auto"].get<bool>(),
           "--dry-run explicit --preset reports path with preset_auto=false");
 
-  const CliResult dry_ckpt = run_h3(
+  const CliResult dry_ckpt = check::run_cli_subprocess(
       h3_bin,
       {"render", "--prompt", "hi", "--checkpoint", ckpt_f.string(), "--models", log_models.string(),
        "--dry-run"});
@@ -1854,7 +1822,7 @@ int main(int argc, char** argv) {
 #endif
     require(fs::exists(h3_bin), "missing tela binary at " + h3_bin.string());
 
-    const CliResult help = run_h3(h3_bin, {});
+    const CliResult help = check::run_cli_subprocess(h3_bin, {});
     require(help.code == 1 && help.output.find("--ref <path>[:<size>|:match|:max]") != std::string::npos &&
                 help.output.find("--prompt <text|@file>") != std::string::npos &&
                 help.output.find("--size <0.92mp|WxH>") != std::string::npos &&
@@ -2286,10 +2254,10 @@ int main(int argc, char** argv) {
       }
 
       {
-        const CliResult ver = run_h3(h3_bin, {"--version"});
+        const CliResult ver = check::run_cli_subprocess(h3_bin, {"--version"});
         require(ver.code == 0 && ver.output.find("sfumato tela " TELA_VERSION " (abi v5)") != std::string::npos,
                 "--version output: " + ver.output);
-        const CliResult hlp = run_h3(h3_bin, {"--help"});
+        const CliResult hlp = check::run_cli_subprocess(h3_bin, {"--help"});
         require(hlp.code == 0 && hlp.output.find("tela doctor") != std::string::npos &&
                     hlp.output.find("tela quantize") != std::string::npos,
                 "--help output: " + hlp.output);
@@ -2454,7 +2422,7 @@ int main(int argc, char** argv) {
                                    "ref-cache=dna:-1", "ref-cache=dna:64", "ref-cache=off:0"})
           expect_rejected(bad_rc, "ref-cache");
 
-        const CliResult hlp_rc = run_h3(h3_bin, {"--help"});
+        const CliResult hlp_rc = check::run_cli_subprocess(h3_bin, {"--help"});
         require(hlp_rc.output.find("--ref-cache off|auto|dna|dna:<steps>") != std::string::npos,
                 "--help lists --ref-cache");
         expect_cli(h3_bin,
@@ -2962,7 +2930,7 @@ int main(int argc, char** argv) {
         require(kf_clr.first_frame.empty() && kf_clr.last_frame.empty(), "first_frame=off and last-frame=none clear");
         expect_rejected("first-frame=", "first-frame");
         expect_rejected("last-frame=", "last-frame");
-        const CliResult hlp_kf = run_h3(h3_bin, {"--help"});
+        const CliResult hlp_kf = check::run_cli_subprocess(h3_bin, {"--help"});
         require(hlp_kf.output.find("--first-frame <path>") != std::string::npos &&
                     hlp_kf.output.find("--last-frame <path>") != std::string::npos,
                 "--help lists --first-frame and --last-frame");

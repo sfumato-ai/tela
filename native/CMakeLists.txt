@@ -435,6 +435,7 @@ tela_apply_warnings(tela_ideogram4)
 set(TELA_CODEC_GAZER_ROOT "" CACHE PATH "Prefix of patched FFmpeg 5.1 (codec_gazer) libs")
 set(_tela_cg_libs "")
 set(_tela_cg_dlls "")
+set(_tela_cg_shared_libs "")
 foreach(_cg_cand "${TELA_CODEC_GAZER_ROOT}" "$ENV{TELA_CODEC_GAZER_ROOT}" "$ENV{H3_CODEC_GAZER_ROOT}" "$ENV{H3_DATA}/tools/codec_gazer")
   if(WIN32 AND _cg_cand AND EXISTS "${_cg_cand}/lib/avformat.lib" AND EXISTS "${_cg_cand}/lib/avcodec.lib" AND EXISTS "${_cg_cand}/lib/avutil.lib")
     set(_tela_cg_dir "${_cg_cand}")
@@ -455,6 +456,11 @@ foreach(_cg_cand "${TELA_CODEC_GAZER_ROOT}" "$ENV{TELA_CODEC_GAZER_ROOT}" "$ENV{
       "${_cg_cand}/lib/libavformat${CMAKE_SHARED_LIBRARY_SUFFIX}"
       "${_cg_cand}/lib/libavcodec${CMAKE_SHARED_LIBRARY_SUFFIX}"
       "${_cg_cand}/lib/libavutil${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    )
+    file(GLOB _tela_cg_shared_libs
+      "${_cg_cand}/lib/libavformat${CMAKE_SHARED_LIBRARY_SUFFIX}*"
+      "${_cg_cand}/lib/libavcodec${CMAKE_SHARED_LIBRARY_SUFFIX}*"
+      "${_cg_cand}/lib/libavutil${CMAKE_SHARED_LIBRARY_SUFFIX}*"
     )
     break()
   elseif(_cg_cand AND EXISTS "${_cg_cand}/lib/libavformat.a" AND EXISTS "${_cg_cand}/lib/libavcodec.a" AND EXISTS "${_cg_cand}/lib/libavutil.a")
@@ -635,6 +641,13 @@ install(TARGETS tela tela_w4a4
   LIBRARY DESTINATION lib
   ARCHIVE DESTINATION lib
 )
+if(_tela_cg_dir)
+  if(WIN32 AND _tela_cg_dlls)
+    install(FILES ${_tela_cg_dlls} DESTINATION bin)
+  elseif(UNIX AND _tela_cg_shared_libs)
+    install(FILES ${_tela_cg_shared_libs} DESTINATION lib)
+  endif()
+endif()
 install(DIRECTORY include/tela DESTINATION include)
 install(DIRECTORY assets/ DESTINATION assets)
 install(DIRECTORY presets/ DESTINATION presets)

@@ -20,23 +20,10 @@ namespace fs = std::filesystem;
 using check::require;
 namespace auth = tela::cli::auth;
 
-void write_bytes(const fs::path& p, std::string_view data) {
-  if (p.has_parent_path()) fs::create_directories(p.parent_path());
-  std::FILE* fp = tela::os::open_file_write(p);
-  require(fp != nullptr, "open_file_write failed for " + p.string());
-  const bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), fp) == data.size();
-  const int rc = std::fclose(fp);
-  require(ok && rc == 0, "fwrite/fclose failed for " + p.string());
-}
-
 void require_err(const std::string& label, const std::string& err, std::string_view needle) {
   require(!err.empty(), label + ": expected error, got none");
   require(err.find(needle) != std::string::npos,
           label + ": expected '" + std::string(needle) + "' in '" + err + "'");
-}
-
-std::pair<int, std::string> run_tela(const fs::path& bin, const std::vector<std::string>& args) {
-  return check::run_cli_subprocess(bin, args);
 }
 
 void assert_401_response(const httplib::Result& res, std::string_view label) {
@@ -121,10 +108,10 @@ void test_resolve_key_and_cli_validation() {
   const fs::path empty_file = tmp.dir / "empty.key";
   const fs::path multi_file = tmp.dir / "multi.key";
   const fs::path missing_file = tmp.dir / "does_not_exist.key";
-  write_bytes(ok_file, "file-secret-42\n");
-  write_bytes(crlf_file, "  file-crlf-99 \r\n");
-  write_bytes(empty_file, "  \r\n\t ");
-  write_bytes(multi_file, "line1\nline2\n");
+  check::write_text(ok_file, "file-secret-42\n");
+  check::write_text(crlf_file, "  file-crlf-99 \r\n");
+  check::write_text(empty_file, "  \r\n\t ");
+  check::write_text(multi_file, "line1\nline2\n");
 
   require(auth::resolve_key(false, "", false, "", "").empty(), "no key leaves auth off");
   require(auth::resolve_key(false, "", false, "", "  env-key\n") == "env-key", "env fallback trimmed");
@@ -203,7 +190,7 @@ void test_resolve_key_and_cli_validation() {
   require(fs::exists(bin), "missing tela binary at " + bin.string());
 
   auto expect_cli_fail = [&](const std::vector<std::string>& args, std::string_view needle, const std::string& label) {
-    const auto [code, out] = run_tela(bin, args);
+    const auto [code, out] = check::run_cli_subprocess(bin, args);
     require(code != 0, label + ": expected non-zero exit, got 0 out=" + out);
     require_err(label, out, needle);
   };
@@ -216,7 +203,7 @@ void test_resolve_key_and_cli_validation() {
   expect_cli_fail({"serve", "--api-key-file", empty_file.string()}, "empty", "CLI empty --api-key-file");
   expect_cli_fail({"serve", "--api-key-file", multi_file.string()}, "newline", "CLI multiline --api-key-file");
 
-  const auto [help_code, help_out] = run_tela(bin, {"serve", "--help"});
+  const auto [help_code, help_out] = check::run_cli_subprocess(bin, {"serve", "--help"});
   require(help_code == 0, "tela serve --help failed: " + help_out);
   require(help_out.find("--api-key") != std::string::npos &&
               help_out.find("--api-key-file") != std::string::npos &&
@@ -240,7 +227,7 @@ void test_live_http_auth() {
     b.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{8192, 24576}; };
     b.free_vram = [] { return std::pair<std::uint64_t, std::uint64_t>{16384, 24576}; };
     b.render = [&](const tela::cli::RenderSpec& spec, const tela::cli::ProgressFn&) -> tela::cli::RenderResult {
-      write_bytes(spec.out, fake_png);
+      check::write_text(spec.out, fake_png);
       return {.out = spec.out, .frames = 1, .width = 64, .height = 64};
     };
     return b;

@@ -59,15 +59,6 @@ namespace {
 
 using check::TempDir;
 
-void write_bytes(const fs::path& p, std::string_view data) {
-  if (p.has_parent_path()) fs::create_directories(p.parent_path());
-  std::FILE* fp = os::open_file_write(p);
-  require(fp != nullptr, "open_file_write failed for " + p.string());
-  const bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), fp) == data.size();
-  const int rc = std::fclose(fp);
-  require(ok && rc == 0, "fwrite/fclose failed for " + p.string());
-}
-
 void write_test_rgba_png(const std::uint8_t* rgba, int width, int height, const fs::path& path) {
   auto push_be32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
     out.push_back(static_cast<std::uint8_t>(v >> 24)), out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
@@ -102,7 +93,7 @@ void write_test_rgba_png(const std::uint8_t* rgba, int width, int height, const 
   push_be32(png, static_cast<std::uint32_t>(idat.size() - 4)); png.insert(png.end(), idat.begin(), idat.end());
   push_be32(png, crc32(idat.data(), idat.size()));
   push_be32(png, 0u); png.insert(png.end(), {'I', 'E', 'N', 'D'}); push_be32(png, 0xAE426082u);
-  write_bytes(path, std::string_view(reinterpret_cast<const char*>(png.data()), png.size()));
+  check::write_text(path, std::string_view(reinterpret_cast<const char*>(png.data()), png.size()));
 }
 
 void write_stub_safetensors(const fs::path& path, std::initializer_list<std::string_view> keys, std::size_t elems = 4) {
@@ -208,7 +199,7 @@ void test_option_schema_completeness() {
   TempDir tmp("tela_schema_policy");
   const fs::path presets_dir = tmp.dir / "presets";
   fs::create_directories(presets_dir);
-  write_bytes(presets_dir / "default.txt",
+  check::write_text(presets_dir / "default.txt",
               "checkpoint=default_h3.safetensors\nlora=pika_default.safetensors:1\nspark=on\n");
 
   cli::ServeOptionPolicy p1;
@@ -293,7 +284,7 @@ void test_canvas_upload_preflight() {
     const fs::path uploaded = cli::find_option_value(spec.options, "canvas");
     require(uploaded.extension() == ".safetensors" && read_as<float>(Safetensors(uploaded), "video") == values,
             "backend receives the uploaded latent canvas");
-    write_bytes(spec.out, "image");
+    check::write_text(spec.out, "image");
     return {.out = spec.out};
   };
   cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
@@ -345,7 +336,7 @@ void test_openai_error_envelope_and_wire_http() {
   backend.cors_origin = "https://app.example.com";
   backend.max_body_mb = 1;
   backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
-    write_bytes(spec.out, fake_png);
+    check::write_text(spec.out, fake_png);
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.1, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
   };
 
@@ -450,7 +441,7 @@ void test_openai_images_generations_and_edits() {
         captured_mask_h = pic.height;
       }
     }
-    write_bytes(spec.out, fake_png);
+    check::write_text(spec.out, fake_png);
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.1, 0.0, 0.2, 0.1, 0.0, false, 1,
                              spec.width > 0 ? spec.width : 128, spec.height > 0 ? spec.height : 128, 0, 0};
   };
@@ -624,7 +615,7 @@ void test_openai_videos_contract() {
       gate_cv.notify_all();
       gate_cv.wait(lk, [&] { return !hold; });
     }
-    write_bytes(spec.out, fake_mp4);
+    check::write_text(spec.out, fake_mp4);
     return cli::RenderResult{spec.out, 3.0, 2.0, 0.2, 0.1, 0.0, 1.5, 0.3, 0.1, false,
                              spec.frames > 0 ? spec.frames : 96, spec.width > 0 ? spec.width : 720,
                              spec.height > 0 ? spec.height : 1280, 0, 0};
@@ -824,7 +815,7 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{8192, 24576}; };
   backend.free_vram = [] { return std::pair<std::uint64_t, std::uint64_t>{16384, 24576}; };
   backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
-    write_bytes(spec.out, payload_mp4);
+    check::write_text(spec.out, payload_mp4);
     return cli::RenderResult{spec.out, 2.0, 1.0, 0.2, 0.1, 0.0, 0.5, 0.2, 0.1, false, 24, 64, 64, 0, 0};
   };
 
@@ -1040,7 +1031,7 @@ void test_serve_json_log_sink_and_lifecycle() {
       backend.log_format = "json";
       backend.initially_ready = true;
       backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
-        write_bytes(spec.out, "PNG");
+        check::write_text(spec.out, "PNG");
         return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.1, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
       };
       cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
@@ -1329,10 +1320,10 @@ void test_structured_refs_inpaint_and_refmods() {
   const check::ScratchDir td("serve_parity_137");
   const fs::path rm_dir = td.dir / "refmods";
   fs::create_directories(rm_dir);
-  write_bytes(rm_dir / "hero.safetensors", "stub-refmod-bytes");
-  write_bytes(rm_dir / "alpha.safetensors", "stub-refmod-alpha");
+  check::write_text(rm_dir / "hero.safetensors", "stub-refmod-bytes");
+  check::write_text(rm_dir / "alpha.safetensors", "stub-refmod-alpha");
   const fs::path outside_refmod = td.dir / "outside.safetensors";
-  write_bytes(outside_refmod, "outside-file-must-not-leak");
+  check::write_text(outside_refmod, "outside-file-must-not-leak");
   std::error_code symlink_ec;
   fs::create_symlink(outside_refmod, rm_dir / "leak.safetensors", symlink_ec);
   const bool symlink_created = !symlink_ec;
@@ -1345,7 +1336,7 @@ void test_structured_refs_inpaint_and_refmods() {
   backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{20000, 24000}; };
   backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
     captured = spec;
-    write_bytes(spec.out, "stub-png-bytes");
+    check::write_text(spec.out, "stub-png-bytes");
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 1, 16, 16, 0, 0};
   };
 
@@ -1495,7 +1486,7 @@ void test_torture_abrupt_sse_disconnects() {
       cv.notify_all();
       cv.wait(lk, [&] { return release; });
     }
-    write_bytes(spec.out, "MP4");
+    check::write_text(spec.out, "MP4");
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
   };
 
@@ -1644,7 +1635,7 @@ void test_torture_concurrent_images_and_delete_videos() {
         cv.notify_all();
         cv.wait(lk, [&] { return img_release; });
       }
-      write_bytes(spec.out, "PNG");
+      check::write_text(spec.out, "PNG");
       return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 1, 64, 64, 0, 0};
     }
     {
@@ -1655,7 +1646,7 @@ void test_torture_concurrent_images_and_delete_videos() {
       cv.wait(lk, [&] { return vid_release; });
     }
     // Even if backend finishes writing output after DELETE cancelled it, ServerCore must remove the leaked artifact!
-    write_bytes(spec.out, "MP4_LEAK_GUARD");
+    check::write_text(spec.out, "MP4_LEAK_GUARD");
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
   };
 
@@ -1742,7 +1733,7 @@ void test_torture_cancel_during_set_and_needs_reconfigure() {
       last_opts = spec.options;
       ++completed;
     }
-    write_bytes(spec.out, "MP4_OK");
+    check::write_text(spec.out, "MP4_OK");
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 4, 64, 64, 0, 0};
   };
 
@@ -1824,7 +1815,7 @@ void test_torture_unlocked_mp4_mux_barrier() {
     }
     mux_cv.notify_all();
     mux_gate.arrive_and_wait();
-    write_bytes(spec.out, "MP4_UNLOCKED");
+    check::write_text(spec.out, "MP4_UNLOCKED");
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 2, 4, 4, 64, 32000};
   };
 
@@ -1915,7 +1906,7 @@ void test_openai_100_parity_images_and_cors() {
     if (spec.output_compression >= 0) {
       cli::write_output_media(noisy_out, spec.out, {}, 24.0, {}, {}, spec.output_compression);
     } else {
-      write_bytes(spec.out, "IMG_" + std::to_string(spec.seed));
+      check::write_text(spec.out, "IMG_" + std::to_string(spec.seed));
     }
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
   };
@@ -2106,7 +2097,7 @@ void test_openai_100_parity_videos_and_remix() {
       cv.notify_all();
       cv.wait(lk, [&] { return !hold; });
     }
-    write_bytes(spec.out, fake_mp4);
+    check::write_text(spec.out, fake_mp4);
     return cli::RenderResult{spec.out, 2.0, 1.0, 0.1, 0.0, 0.0, 0.5, 0.2, 0.1, false,
                              spec.frames > 0 ? spec.frames : 64, spec.width > 0 ? spec.width : 720,
                              spec.height > 0 ? spec.height : 1280, 0, 0};
@@ -2349,7 +2340,7 @@ void test_openai_100_parity_videos_and_remix() {
     ttl_backend.work_dir = tmp.dir / "work_ttl";
     ttl_backend.job_ttl_s = 2;
     ttl_backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
-      write_bytes(spec.out, fake_mp4);
+      check::write_text(spec.out, fake_mp4);
       return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
     };
     cli::HttpServer ttl_server(std::move(ttl_backend), "127.0.0.1", 0, 4);
@@ -2457,7 +2448,7 @@ void test_weighted_multistage_sse_progress() {
     emit(TELA_STAGE_DECODE_START);
     emit(TELA_STAGE_DECODE_DONE);
     emit(TELA_STAGE_DONE);
-    write_bytes(spec.out, "MP4");
+    check::write_text(spec.out, "MP4");
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
   };
 
@@ -2571,7 +2562,7 @@ void test_start_free_and_idle_unload() {
       st_cv.wait(lk, [&] { return !hold_render; });
       in_render = false;
     }
-    write_bytes(spec.out, "PNG_OR_MP4");
+    check::write_text(spec.out, "PNG_OR_MP4");
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false,
                              spec.frames > 0 ? spec.frames : 1, 64, 64, 0, 0};
   };
@@ -2659,7 +2650,7 @@ void test_start_free_and_idle_unload() {
     };
     fb.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
       if (should_fail.load(std::memory_order_acquire)) throw std::runtime_error("failed before tela_open");
-      write_bytes(spec.out, "OK_PNG");
+      check::write_text(spec.out, "OK_PNG");
       return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 1, 64, 64, 0, 0};
     };
     cli::HttpServer srv(std::move(fb), "127.0.0.1", 0, 4);
@@ -2731,7 +2722,7 @@ void test_serve_multishot_and_cli_parity() {
       merged.append((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
       merged += "|";
     }
-    write_bytes(dst, merged);
+    check::write_text(dst, merged);
     ++concat_count;
   };
   backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& on_progress) -> cli::RenderResult {
@@ -2749,7 +2740,7 @@ void test_serve_multishot_and_cli_parity() {
       on_progress(50);
       on_progress(95);
     }
-    write_bytes(spec.out, "SHOT:" + spec.prompt);
+    check::write_text(spec.out, "SHOT:" + spec.prompt);
     if (!spec.last_frame_out.empty()) {
       const std::uint8_t px[4] = {255, 0, 0, 255};
       write_test_rgba_png(px, 1, 1, spec.last_frame_out);
@@ -3046,7 +3037,7 @@ void test_serve_live_preview_lifecycle_and_backpressure() {
         gate_cv.wait(lk, [&] { return allow_finish; });
       }
     }
-    write_bytes(spec.out, "FAKE_MP4");
+    check::write_text(spec.out, "FAKE_MP4");
     return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
   };
 
@@ -3240,7 +3231,7 @@ void test_serve_audit_regressions() {
     backend.default_model = "h3-test";
     backend.work_dir = tmp.dir / "work";
     backend.concat_clips = [](std::span<const fs::path>, const fs::path& dst, const engine::VideoEncodeOptions&,
-                              std::string_view) { write_bytes(dst, "CONCAT_MP4"); };
+                              std::string_view) { check::write_text(dst, "CONCAT_MP4"); };
     backend.render_with_preview = [&](const cli::RenderSpec& spec, const cli::ProgressFn&,
                                       const cli::PreviewFn& on_preview) -> cli::RenderResult {
       const int idx = (spec.prompt == "s1") ? 1 : 2;
@@ -3271,7 +3262,7 @@ void test_serve_audit_regressions() {
         cv.notify_all();
         cv.wait(lk, [&] { return allow_shot_finish >= idx; });
       }
-      write_bytes(spec.out, "SHOT");
+      check::write_text(spec.out, "SHOT");
       return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 8, 64, 64, 0, 0};
     };
 

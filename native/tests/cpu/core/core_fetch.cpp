@@ -16,15 +16,6 @@ namespace parse = tela::parse;
 
 namespace {
 
-void write_stub_file(const fs::path& path, std::string_view bytes) {
-  fs::create_directories(path.parent_path());
-  std::FILE* fp = tela::os::open_file_write(path);
-  require(fp != nullptr, "open_file_write failed");
-  const std::size_t wrote = bytes.empty() ? 0 : std::fwrite(bytes.data(), 1, bytes.size(), fp);
-  const int closed = std::fclose(fp);
-  require(wrote == bytes.size() && closed == 0, "write stub file failed");
-}
-
 using ScopedEnv = check::EnvGuard;
 
 void test_is_url_and_parse_hf() {
@@ -204,7 +195,7 @@ void test_cache_offline_and_comfy_readonly() {
   const fs::path root_primary = scratch.dir / "primary";
   const fs::path root_comfy = scratch.dir / "comfy";
   const fs::path cached = root_comfy / "loras" / "cached_lora.safetensors";
-  write_stub_file(cached, "stub");
+  check::write_text(cached, "stub");
 
   const std::vector<parse::ModelRoot> roots = {
       {root_primary, "tela"},
@@ -241,7 +232,7 @@ void test_cache_offline_and_comfy_readonly() {
   {
     const fs::path tela_writable = scratch.dir / "tela_writable";
     const fs::path in_writable = tela_writable / "loras" / "in_tela_only.safetensors";
-    write_stub_file(in_writable, "stub");
+    check::write_text(in_writable, "stub");
     const std::string writable_str = parse::utf8_from_path(tela_writable);
     const ScopedEnv env_models("TELA_MODELS", writable_str.c_str());
     const std::vector<parse::ModelRoot> comfy_only = {{root_comfy, "comfyui"}};
@@ -256,14 +247,14 @@ void test_cache_offline_and_comfy_readonly() {
     const fs::path hf_file = hf_snap / "diffusion_models" / "cached_hf.safetensors";
     const fs::path hf_file_v2 = hf_snap_v2 / "diffusion_models" / "cached_hf.safetensors";
     const fs::path hf_file_sp = hf_snap / "dit" / "my model.safetensors";
-    write_stub_file(hf_file, "hf_stub_main");
-    write_stub_file(hf_file_v2, "hf_stub_v2");
-    write_stub_file(hf_file_sp, "hf_stub_space");
-    write_stub_file(hf_home / "hub" / "models--org--repo" / "refs" / "main", "deadbeef\n");
-    write_stub_file(hf_home / "hub" / "models--org--repo" / "refs" / "v2", "cafebabe\n");
+    check::write_text(hf_file, "hf_stub_main");
+    check::write_text(hf_file_v2, "hf_stub_v2");
+    check::write_text(hf_file_sp, "hf_stub_space");
+    check::write_text(hf_home / "hub" / "models--org--repo" / "refs" / "main", "deadbeef\n");
+    check::write_text(hf_home / "hub" / "models--org--repo" / "refs" / "v2", "cafebabe\n");
 
     const fs::path hf_nomain = hf_home / "hub" / "models--org--branchonly" / "snapshots" / "111111";
-    write_stub_file(hf_nomain / "m.safetensors", "branch_only");
+    check::write_text(hf_nomain / "m.safetensors", "branch_only");
 
     const std::string hf_home_str = parse::utf8_from_path(hf_home);
     const ScopedEnv env_hf("HF_HOME", hf_home_str.c_str()), env_hfc("HF_HUB_CACHE", "");
@@ -313,7 +304,7 @@ void test_download_verification() {
                                    "  \n<HTML><head></head></HTML>",
                                    "\xEF\xBB\xBF<html>login</html>"}) {
     const fs::path part = scratch.dir / "gated.safetensors.part";
-    write_stub_file(part, payload);
+    check::write_text(part, payload);
     const std::string err = check::error_of([&] { fetch::verify_downloaded_file(part, "gated.safetensors"); });
     require(err.find("HTML") != std::string::npos && err.find("CIVITAI_TOKEN") != std::string::npos,
             "HTML disguised as safetensors rejected, got: " + err);
@@ -321,25 +312,25 @@ void test_download_verification() {
   }
 
   const fs::path empty_part = scratch.dir / "zero.safetensors.part";
-  write_stub_file(empty_part, "");
+  check::write_text(empty_part, "");
   const std::string empty_err = check::error_of([&] { fetch::verify_downloaded_file(empty_part, "zero.safetensors"); });
   require(empty_err.find("empty") != std::string::npos, "0-byte safetensors rejected, got: " + empty_err);
   require(!fs::exists(empty_part), "0-byte .part file removed on rejection");
 
   const fs::path gguf_part = scratch.dir / "gated.gguf.part";
-  write_stub_file(gguf_part, "<!doctype html>login");
+  check::write_text(gguf_part, "<!doctype html>login");
   require(!check::error_of([&] { fetch::verify_downloaded_file(gguf_part, "gated.gguf"); }).empty(),
           "HTML disguised as gguf rejected");
   require(!fs::exists(gguf_part), "HTML gguf .part removed");
 
   const fs::path bin_part = scratch.dir / "real.safetensors.part";
   const std::string valid_hdr = std::string("\x3c\x00\x00\x00\x00\x00\x00\x00{}", 10);
-  write_stub_file(bin_part, valid_hdr);
+  check::write_text(bin_part, valid_hdr);
   fetch::verify_downloaded_file(bin_part, "real.safetensors");
   require(fs::exists(bin_part), "valid safetensors starting with 0x3c ('<') passes");
 
   const fs::path html_other = scratch.dir / "notes.html.part";
-  write_stub_file(html_other, "<!DOCTYPE html>");
+  check::write_text(html_other, "<!DOCTYPE html>");
   fetch::verify_downloaded_file(html_other, "notes.html");
   require(fs::exists(html_other), "non-weight filename is not rejected");
 }

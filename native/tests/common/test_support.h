@@ -46,27 +46,6 @@ inline std::string error_of(auto&& call) {
   return "";
 }
 
-struct SplitMix64 {
-  std::uint64_t state = 0x9e3779b97f4a7c15ULL;
-
-  explicit constexpr SplitMix64(std::uint64_t seed = 0x9e3779b97f4a7c15ULL) noexcept : state(seed) {}
-
-  constexpr std::uint64_t next_u64() noexcept {
-    std::uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    return z ^ (z >> 31);
-  }
-
-  double uniform() noexcept { return static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0); }
-
-  double gaussian() noexcept {
-    const double u1 = std::max(uniform(), 1e-12);
-    const double u2 = uniform();
-    return std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2);
-  }
-};
-
 class EnvGuard {
  public:
   explicit EnvGuard(const char* name, std::string value = "") : name_(name) {
@@ -137,8 +116,12 @@ inline void write_text(const std::filesystem::path& path, std::string_view conte
   require(std::fclose(fp) == 0, "fclose failed: " + path.string());
 }
 
-inline std::pair<int, std::string> run_cli_subprocess(const std::filesystem::path& bin,
-                                                      const std::vector<std::string>& args) {
+struct CliResult {
+  int code = -1;
+  std::string output;
+};
+
+inline CliResult run_cli_subprocess(const std::filesystem::path& bin, const std::vector<std::string>& args) {
   std::vector<std::string> argv;
   argv.reserve(args.size() + 1);
   argv.push_back(tela::parse::utf8_from_path(bin));
@@ -214,15 +197,8 @@ class TempDir {
  public:
   std::filesystem::path dir;
 
-  explicit TempDir(std::string_view prefix = "tela_test", const std::filesystem::path& base_dir = {}) {
-    static std::atomic<std::uint64_t> seq{0};
-    const std::uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
-    const std::filesystem::path root = base_dir.empty() ? std::filesystem::temp_directory_path() : base_dir;
-    dir = root / (std::string(prefix) + "_" + std::to_string(tela::os::process_id()) + "_" + std::to_string(id));
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir);
-  }
+  explicit TempDir(std::string_view prefix = "tela_test", const std::filesystem::path& base_dir = {})
+      : TempDir(RawPathTag{}, make_temp_path(prefix, base_dir)) {}
   ~TempDir() noexcept {
     std::error_code ec;
     if (!dir.empty()) std::filesystem::remove_all(dir, ec);
@@ -232,29 +208,32 @@ class TempDir {
 
   const std::filesystem::path& path() const noexcept { return dir; }
   std::filesystem::path child(std::string_view name) const { return dir / name; }
-};
 
-class ScratchDir {
- public:
-  std::filesystem::path dir;
-
-  explicit ScratchDir(const std::string& suffix) {
-    static std::atomic<std::uint64_t> seq{0};
-    const std::uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
-    dir = scratch(suffix + "-" + std::to_string(id));
+ protected:
+  struct RawPathTag {};
+  TempDir(RawPathTag, std::filesystem::path raw_dir) : dir(std::move(raw_dir)) {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir);
   }
-  ~ScratchDir() noexcept {
-    std::error_code ec;
-    if (!dir.empty()) std::filesystem::remove_all(dir, ec);
-  }
-  ScratchDir(const ScratchDir&) = delete;
-  ScratchDir& operator=(const ScratchDir&) = delete;
 
-  const std::filesystem::path& path() const noexcept { return dir; }
-  std::filesystem::path child(std::string_view name) const { return dir / name; }
+  static std::uint64_t next_seq() noexcept {
+    static std::atomic<std::uint64_t> seq{0};
+    return seq.fetch_add(1, std::memory_order_relaxed);
+  }
+
+ private:
+  static std::filesystem::path make_temp_path(std::string_view prefix, const std::filesystem::path& base_dir) {
+    const std::filesystem::path root = base_dir.empty() ? std::filesystem::temp_directory_path() : base_dir;
+    return root / (std::string(prefix) + "_" + std::to_string(tela::os::process_id()) + "_" +
+                   std::to_string(next_seq()));
+  }
+};
+
+class ScratchDir : public TempDir {
+ public:
+  explicit ScratchDir(const std::string& suffix)
+      : TempDir(RawPathTag{}, scratch(suffix + "-" + std::to_string(next_seq()))) {}
 };
 
 inline std::filesystem::path checkpoint() {

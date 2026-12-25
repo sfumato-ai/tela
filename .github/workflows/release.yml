@@ -253,8 +253,7 @@ jobs:
             echo "Exact SHA ${{ github.sha }} already passed CI; building shipped targets only (skipping 90 test binaries)."
             cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench
           else
-            mapfile -t cpu_targets < <(ctest --test-dir build -L cpu -N | tr -d '\r' | awk '/#[0-9]+:/{print "test_" $3}')
-            cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench "${cpu_targets[@]}"
+            cmake --build build --parallel --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
           fi
 
       - name: Static SASS register spill audit (${{ matrix.cuda_tag }})

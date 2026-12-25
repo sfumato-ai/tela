@@ -46,14 +46,6 @@ void expect(const char* name, const std::string& err, const char* needle) {
   else require(err.find(needle) != std::string::npos, std::string(name) + " must name '" + needle + "', got: " + err);
 }
 
-std::pair<int, std::string> run_cli(const fs::path& bin, std::initializer_list<std::string> args) {
-  std::vector<std::string> argv{bin.string()};
-  argv.insert(argv.end(), args.begin(), args.end());
-  os::Process proc(argv, false, true, true);
-  const std::vector<std::uint8_t> raw = proc.read_all();
-  return {proc.finish(), std::string(raw.begin(), raw.end())};
-}
-
 void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
   const std::string ckpt = "checkpoint=" + touch(tmp.dir / "h3.safetensors");
   const std::string models = "models=" + tmp.dir.string();
@@ -189,16 +181,16 @@ void test_geometry_and_cli_guards(const TempDir& tmp) {
   const fs::path bin = fs::exists(dir / "tela.exe") ? (dir / "tela.exe") : (dir / "tela");
   require(fs::exists(bin), "missing tela binary at " + bin.string());
   const std::string out_png = (tmp.dir / "out.png").string();
-  const auto [c1, o1] = run_cli(bin, {"render", "--ref", guide_mp4, "--frames", "1", "--prompt", "hi", "-o", out_png});
+  const auto [c1, o1] = check::run_cli_subprocess(bin, {"render", "--ref", guide_mp4, "--frames", "1", "--prompt", "hi", "-o", out_png});
   require(c1 == 1 && o1.find("--frames >= 5") != std::string::npos, "CLI rejects --ref <video> --frames 1: " + o1);
-  const auto [c2, o2] = run_cli(bin, {"render", "--ref", guide_mp4, "--prompt", "hi", "-o", out_png});
+  const auto [c2, o2] = check::run_cli_subprocess(bin, {"render", "--ref", guide_mp4, "--prompt", "hi", "-o", out_png});
   require(c2 == 1 && o2.find("--frames >= 5") != std::string::npos, "CLI rejects --ref <video> -o out.png: " + o2);
   const std::string out_mp4 = (tmp.dir / "cfg_guard.mp4").string();
-  const auto [c3, o3] = run_cli(bin, {"render", "--cfg", "4.5", "--one-shot=off", "--prompt", "hi", "-o", out_mp4});
+  const auto [c3, o3] = check::run_cli_subprocess(bin, {"render", "--cfg", "4.5", "--one-shot=off", "--prompt", "hi", "-o", out_mp4});
   require(c3 == 1 && o3.find("--prompt-neg") != std::string::npos,
           "CLI --one-shot=off rejects --cfg > 1 without --prompt-neg upfront: " + o3);
   const auto [c4, o4] =
-      run_cli(bin, {"render", "--cfg", "4.5", "--prompt-neg", "   ", "--prompt", "hi", "-o", out_mp4});
+      check::run_cli_subprocess(bin, {"render", "--cfg", "4.5", "--prompt-neg", "   ", "--prompt", "hi", "-o", out_mp4});
   require(c4 == 1 && o4.find("--prompt-neg") != std::string::npos,
           "CLI rejects --cfg > 1 with whitespace-only --prompt-neg upfront: " + o4);
 
@@ -489,72 +481,72 @@ void test_ffmpeg_cli_preflight(const TempDir& tmp) {
   const std::string out_jpg = (tmp.dir / "out.jpg").string();
   const std::string out_st = (tmp.dir / "out.safetensors").string();
 
-  const auto [c_mp4, o_mp4] = run_cli(bin, {"render", "--frames", "22", "--prompt", "hi", "-o", out_mp4});
+  const auto [c_mp4, o_mp4] = check::run_cli_subprocess(bin, {"render", "--frames", "22", "--prompt", "hi", "-o", out_mp4});
   require(c_mp4 == 1 && o_mp4.find("ffmpeg") != std::string::npos && o_mp4.find("TELA_FFMPEG") != std::string::npos,
           "CLI fails fast on .mp4 without ffmpeg: " + o_mp4);
 
-  const auto [c_def, o_def] = run_cli(bin, {"render", "--frames", "22", "--prompt", "hi"});
+  const auto [c_def, o_def] = check::run_cli_subprocess(bin, {"render", "--frames", "22", "--prompt", "hi"});
   require(c_def == 1 && o_def.find("ffmpeg") != std::string::npos, "CLI fails fast on default video output without ffmpeg: " + o_def);
 
-  const auto [c_jpg, o_jpg] = run_cli(bin, {"render", "--frames", "1", "--prompt", "hi", "-o", out_jpg});
+  const auto [c_jpg, o_jpg] = check::run_cli_subprocess(bin, {"render", "--frames", "1", "--prompt", "hi", "-o", out_jpg});
   require(c_jpg == 1 && o_jpg.find("ffmpeg") != std::string::npos, "CLI fails fast on .jpg without ffmpeg: " + o_jpg);
 
-  const auto [c_shots, o_shots] = run_cli(bin, {"render", "--shots", "@" + shots_json.string(), "-o", out_mp4});
+  const auto [c_shots, o_shots] = check::run_cli_subprocess(bin, {"render", "--shots", "@" + shots_json.string(), "-o", out_mp4});
   require(c_shots == 1 && o_shots.find("ffmpeg") != std::string::npos, "CLI fails fast on --shots without ffmpeg: " + o_shots);
 
-  const auto [c_dec, o_dec] = run_cli(bin, {"render", "--decode=off", "--prompt", "hi", "-o", out_mp4});
+  const auto [c_dec, o_dec] = check::run_cli_subprocess(bin, {"render", "--decode=off", "--prompt", "hi", "-o", out_mp4});
   require(c_dec == 1 && o_dec.find("--decode=off") != std::string::npos && o_dec.find("ffmpeg") == std::string::npos,
           "--decode=off error must precede ffmpeg preflight: " + o_dec);
 
-  const auto [c_f22_png, o_f22_png] = run_cli(bin, {"render", "--frames", "22", "--prompt", "hi", "-o", out_png});
+  const auto [c_f22_png, o_f22_png] = check::run_cli_subprocess(bin, {"render", "--frames", "22", "--prompt", "hi", "-o", out_png});
   require(c_f22_png == 1 && o_f22_png.find("--frames 1") != std::string::npos && o_f22_png.find("ffmpeg") == std::string::npos,
           "--frames 1 image guard must precede ffmpeg preflight: " + o_f22_png);
 
-  const auto [c_png, o_png] = run_cli(bin, {"render", "--frames", "1", "--prompt", "hi", "-o", out_png, "--models", empty_models.string()});
+  const auto [c_png, o_png] = check::run_cli_subprocess(bin, {"render", "--frames", "1", "--prompt", "hi", "-o", out_png, "--models", empty_models.string()});
   require(c_png == 1 && o_png.find("ffmpeg") == std::string::npos, ".png output must not require ffmpeg: " + o_png);
 
-  const auto [c_def1, o_def1] = run_cli(bin, {"render", "--frames", "1", "--prompt", "hi", "--models", empty_models.string()});
+  const auto [c_def1, o_def1] = check::run_cli_subprocess(bin, {"render", "--frames", "1", "--prompt", "hi", "--models", empty_models.string()});
   require(c_def1 == 1 && o_def1.find("ffmpeg") == std::string::npos, "default --frames 1 (.png) must not require ffmpeg: " + o_def1);
 
-  const auto [c_st, o_st] = run_cli(bin, {"render", "--decode=off", "--prompt", "hi", "-o", out_st, "--models", empty_models.string()});
+  const auto [c_st, o_st] = check::run_cli_subprocess(bin, {"render", "--decode=off", "--prompt", "hi", "-o", out_st, "--models", empty_models.string()});
   require(c_st == 1 && o_st.find("ffmpeg") == std::string::npos, ".safetensors output must not require ffmpeg: " + o_st);
 
   const std::string req_st = (tmp.dir / "req.safetensors").string();
   const auto [c_sr_req, o_sr_req] =
-      run_cli(bin, {"render", "--request", req_st, "--save-request", req_st, "-o", out_st});
+      check::run_cli_subprocess(bin, {"render", "--request", req_st, "--save-request", req_st, "-o", out_st});
   require(c_sr_req == 1 && o_sr_req.find("--save-request cannot be combined with --request") != std::string::npos,
           "--save-request + --request must fail fast: " + o_sr_req);
 
   const auto [c_sr_shots, o_sr_shots] =
-      run_cli(bin, {"render", "--shots", "@" + shots_json.string(), "--save-request", req_st, "-o", out_mp4});
+      check::run_cli_subprocess(bin, {"render", "--shots", "@" + shots_json.string(), "--save-request", req_st, "-o", out_mp4});
   require(c_sr_shots == 1 && o_sr_shots.find("--save-request cannot be combined with --shots") != std::string::npos,
           "--save-request + --shots must fail fast: " + o_sr_shots);
 
   const std::string prev_mp4 = (tmp.dir / "preview.mp4").string();
   const auto [c_sp_ext, o_sp_ext] =
-      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", out_png, "--prompt", "hi", "-o", out_st});
+      check::run_cli_subprocess(bin, {"render", "--stop-after-step", "2", "--stop-preview", out_png, "--prompt", "hi", "-o", out_st});
   require(c_sp_ext == 1 && o_sp_ext.find(".mp4") != std::string::npos,
           "--stop-preview must require .mp4 extension: " + o_sp_ext);
 
   const auto [c_sp_out, o_sp_out] =
-      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_mp4});
+      check::run_cli_subprocess(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_mp4});
   require(c_sp_out == 1 && o_sp_out.find(".safetensors") != std::string::npos &&
               o_sp_out.find("ffmpeg") == std::string::npos,
           "--stop-preview requires -o <path.safetensors> before ffmpeg preflight: " + o_sp_out);
 
   const auto [c_sp_nostop, o_sp_nostop] =
-      run_cli(bin, {"render", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_st});
+      check::run_cli_subprocess(bin, {"render", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_st});
   require(c_sp_nostop == 1 && o_sp_nostop.find("--stop-after-step") != std::string::npos &&
               o_sp_nostop.find("ffmpeg") == std::string::npos,
           "--stop-preview without --stop-after-step must fail fast: " + o_sp_nostop);
 
   const auto [c_sp_stop0, o_sp_stop0] =
-      run_cli(bin, {"render", "--stop-after-step", "0", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_st});
+      check::run_cli_subprocess(bin, {"render", "--stop-after-step", "0", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_st});
   require(c_sp_stop0 == 1 && o_sp_stop0.find("--stop-after-step") != std::string::npos,
           "--stop-preview with --stop-after-step 0 must fail fast: " + o_sp_stop0);
 
   const auto [c_sp_dec, o_sp_dec] =
-      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--decode=off", "--prompt", "hi",
+      check::run_cli_subprocess(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--decode=off", "--prompt", "hi",
                     "-o", out_st});
   require(c_sp_dec == 1 && o_sp_dec.find("--decode=off") != std::string::npos &&
               o_sp_dec.find("ffmpeg") == std::string::npos,
@@ -562,43 +554,43 @@ void test_ffmpeg_cli_preflight(const TempDir& tmp) {
 
   const std::string dub_mp4 = touch(tmp.dir / "dub_preview.mp4");
   const auto [c_sp_dub, o_sp_dub] =
-      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--dub", dub_mp4, "--prompt", "hi",
+      check::run_cli_subprocess(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--dub", dub_mp4, "--prompt", "hi",
                     "-o", out_st});
   require(c_sp_dub == 1 && o_sp_dub.find("--dub") != std::string::npos && o_sp_dub.find("ffmpeg") == std::string::npos,
           "--stop-preview with --dub must fail fast: " + o_sp_dub);
 
   const auto [c_sp_f1, o_sp_f1] =
-      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--frames", "1", "--prompt", "hi",
+      check::run_cli_subprocess(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--frames", "1", "--prompt", "hi",
                     "-o", out_st});
   require(c_sp_f1 == 1 && o_sp_f1.find("--frames >= 5") != std::string::npos &&
               o_sp_f1.find("ffmpeg") == std::string::npos,
           "--stop-preview with --frames 1 must fail fast: " + o_sp_f1);
 
   const auto [c_sp_shots, o_sp_shots] =
-      run_cli(bin, {"render", "--shots", "@" + shots_json.string(), "--stop-after-step", "2", "--stop-preview",
+      check::run_cli_subprocess(bin, {"render", "--shots", "@" + shots_json.string(), "--stop-after-step", "2", "--stop-preview",
                     prev_mp4, "-o", out_st});
   require(c_sp_shots == 1 && o_sp_shots.find("--stop-preview cannot be combined with --shots") != std::string::npos,
           "--stop-preview + --shots must fail fast: " + o_sp_shots);
 
   const auto [c_sp_req, o_sp_req] =
-      run_cli(bin, {"render", "--request", req_st, "--stop-after-step", "2", "--stop-preview", prev_mp4, "-o", out_st});
+      check::run_cli_subprocess(bin, {"render", "--request", req_st, "--stop-after-step", "2", "--stop-preview", prev_mp4, "-o", out_st});
   require(c_sp_req == 1 && o_sp_req.find("--stop-preview cannot be combined with --request") != std::string::npos,
           "--stop-preview + --request must fail fast: " + o_sp_req);
 
   const auto [c_sp_ff, o_sp_ff] =
-      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_st,
+      check::run_cli_subprocess(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_st,
                     "--models", empty_models.string()});
   require(c_sp_ff == 1 && o_sp_ff.find("ffmpeg") != std::string::npos,
           "valid --stop-preview must require ffmpeg upfront: " + o_sp_ff);
 
   const auto [c_sp_dry, o_sp_dry] =
-      run_cli(bin, {"render", "--dry-run", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--prompt", "hi",
+      check::run_cli_subprocess(bin, {"render", "--dry-run", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--prompt", "hi",
                     "-o", out_st, "--models", empty_models.string()});
   require(c_sp_dry == 0 && o_sp_dry.find("\"stop_preview\"") != std::string::npos,
           "--dry-run accepts valid --stop-preview and records it: " + o_sp_dry);
 
   os::set_env("TELA_FFMPEG", (tmp.dir / "missing_override").string().c_str());
-  const auto [c_doc, o_doc] = run_cli(bin, {"doctor", "--json", "--models", empty_models.string()});
+  const auto [c_doc, o_doc] = check::run_cli_subprocess(bin, {"doctor", "--json", "--models", empty_models.string()});
   require(o_doc.find("\"ffmpeg\": false") != std::string::npos && o_doc.find("TELA_FFMPEG") != std::string::npos,
           "doctor --json must not crash on invalid TELA_FFMPEG (rc=" + std::to_string(c_doc) + "): " + o_doc);
 }

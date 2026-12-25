@@ -542,15 +542,6 @@ void test_async_prefaulter() {
   fs::remove(file, ec);
 }
 
-void write_text(const fs::path& p, const std::string& content) {
-  std::error_code ec;
-  fs::create_directories(p.parent_path(), ec);
-  std::FILE* fp = os::open_file_write(p);
-  require(fp != nullptr, "open synthetic cgroup file");
-  require(std::fwrite(content.data(), 1, content.size(), fp) == content.size(), "write synthetic cgroup file");
-  std::fclose(fp);
-}
-
 void test_synthetic_cgroup_v2_parser() {
   constexpr std::size_t k_gib = std::size_t(1) << 30;
   constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
@@ -561,14 +552,14 @@ void test_synthetic_cgroup_v2_parser() {
   {
     const fs::path cg_root = root / "case_ancestor";
     const fs::path proc_cg = root / "proc_ancestor";
-    write_text(proc_cg, "0::/parent/leaf\n");
-    write_text(cg_root / "memory.max", std::to_string(16 * k_gib) + "\n");
-    write_text(cg_root / "memory.current", std::to_string(1 * k_gib) + "\n");
-    write_text(cg_root / "parent" / "memory.max", std::to_string(8 * k_gib) + "\n");
-    write_text(cg_root / "parent" / "memory.current", std::to_string(2 * k_gib) + "\n");
-    write_text(cg_root / "parent" / "memory.stat", "anon 1073741824\ninactive_file " + std::to_string(k_gib) + "\n");
-    write_text(cg_root / "parent" / "leaf" / "memory.max", std::to_string(12 * k_gib) + "\n");
-    write_text(cg_root / "parent" / "leaf" / "memory.current", std::to_string(2 * k_gib) + "\n");
+    check::write_text(proc_cg, "0::/parent/leaf\n");
+    check::write_text(cg_root / "memory.max", std::to_string(16 * k_gib) + "\n");
+    check::write_text(cg_root / "memory.current", std::to_string(1 * k_gib) + "\n");
+    check::write_text(cg_root / "parent" / "memory.max", std::to_string(8 * k_gib) + "\n");
+    check::write_text(cg_root / "parent" / "memory.current", std::to_string(2 * k_gib) + "\n");
+    check::write_text(cg_root / "parent" / "memory.stat", "anon 1073741824\ninactive_file " + std::to_string(k_gib) + "\n");
+    check::write_text(cg_root / "parent" / "leaf" / "memory.max", std::to_string(12 * k_gib) + "\n");
+    check::write_text(cg_root / "parent" / "leaf" / "memory.current", std::to_string(2 * k_gib) + "\n");
     const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v2_mem_at(proc_cg, cg_root);
     require(cap.limit == 8 * k_gib, "tighter ancestor limit wins");
     require(cap.available == 7 * k_gib, "inactive_file added to available headroom");
@@ -577,10 +568,10 @@ void test_synthetic_cgroup_v2_parser() {
   {
     const fs::path cg_root = root / "case_inactive_clamp";
     const fs::path proc_cg = root / "proc_inactive_clamp";
-    write_text(proc_cg, "0::/slice\n");
-    write_text(cg_root / "slice" / "memory.max", std::to_string(4 * k_gib) + "\n");
-    write_text(cg_root / "slice" / "memory.current", std::to_string(1 * k_gib) + "\n");
-    write_text(cg_root / "slice" / "memory.stat", "inactive_file " + std::to_string(5 * k_gib) + "\n");
+    check::write_text(proc_cg, "0::/slice\n");
+    check::write_text(cg_root / "slice" / "memory.max", std::to_string(4 * k_gib) + "\n");
+    check::write_text(cg_root / "slice" / "memory.current", std::to_string(1 * k_gib) + "\n");
+    check::write_text(cg_root / "slice" / "memory.stat", "inactive_file " + std::to_string(5 * k_gib) + "\n");
     const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v2_mem_at(proc_cg, cg_root);
     require(cap.limit == 4 * k_gib && cap.available == 4 * k_gib, "inactive_file clamped to limit");
   }
@@ -588,9 +579,9 @@ void test_synthetic_cgroup_v2_parser() {
   {
     const fs::path cg_root = root / "case_over_max";
     const fs::path proc_cg = root / "proc_over_max";
-    write_text(proc_cg, "0::/over\n");
-    write_text(cg_root / "over" / "memory.max", std::to_string(4 * k_gib) + "\n");
-    write_text(cg_root / "over" / "memory.current", std::to_string(5 * k_gib) + "\n");
+    check::write_text(proc_cg, "0::/over\n");
+    check::write_text(cg_root / "over" / "memory.max", std::to_string(4 * k_gib) + "\n");
+    check::write_text(cg_root / "over" / "memory.current", std::to_string(5 * k_gib) + "\n");
     const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v2_mem_at(proc_cg, cg_root);
     require(cap.limit == 4 * k_gib && cap.available == 0, "current > max saturates available to 0");
   }
@@ -598,9 +589,9 @@ void test_synthetic_cgroup_v2_parser() {
   {
     const fs::path cg_root = root / "case_unlimited";
     const fs::path proc_cg = root / "proc_unlimited";
-    write_text(proc_cg, "0::/free\n");
-    write_text(cg_root / "memory.max", "max\n");
-    write_text(cg_root / "free" / "memory.max", "max\n");
+    check::write_text(proc_cg, "0::/free\n");
+    check::write_text(cg_root / "memory.max", "max\n");
+    check::write_text(cg_root / "free" / "memory.max", "max\n");
     const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v2_mem_at(proc_cg, cg_root);
     require(cap.limit == k_max && cap.available == k_max, "all max returns SIZE_MAX");
   }
@@ -608,7 +599,7 @@ void test_synthetic_cgroup_v2_parser() {
   {
     const fs::path cg_root = root / "case_corrupt";
     const fs::path proc_cg = root / "proc_corrupt";
-    write_text(proc_cg, "1:name=systemd:/foo\n");
+    check::write_text(proc_cg, "1:name=systemd:/foo\n");
     const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v2_mem_at(proc_cg, cg_root);
     require(cap.limit == k_max && cap.available == k_max, "missing 0:: line returns SIZE_MAX");
   }

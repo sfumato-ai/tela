@@ -17,15 +17,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-void write_text_file(const fs::path& path, const std::string& content) {
-  fs::create_directories(path.parent_path());
-  std::FILE* fp = os::open_file_write(path);
-  check::require(fp != nullptr, "open_file_write failed for " + path.string());
-  check::require(std::fwrite(content.data(), 1, content.size(), fp) == content.size(),
-                 "fwrite failed for " + path.string());
-  check::require(std::fclose(fp) == 0, "fclose failed for " + path.string());
-}
-
 void write_f32_shard(const fs::path& path, const std::vector<std::pair<std::string, std::vector<float>>>& items) {
   std::vector<std::pair<std::string, TensorView>> views;
   views.reserve(items.size());
@@ -75,7 +66,7 @@ void test_safetensors_sharded() {
     write_f32_shard(sharded_dir / "model-00002-of-00003.safetensors", {{"t1", v1}});
     write_f32_shard(sharded_dir / "model-00003-of-00003.safetensors", {{"t2", v2}});
     const fs::path idx = sharded_dir / "model.safetensors.index.json";
-    write_text_file(idx, R"({
+    check::write_text(idx, R"({
       "metadata": {"total_size": 36},
       "weight_map": {
         "t2": "model-00003-of-00003.safetensors",
@@ -126,7 +117,7 @@ void test_safetensors_sharded() {
     const fs::path tx_dir = pipe_root / "transformer";
     write_f32_shard(tx_dir / "diffusion_pytorch_model-00001-of-00002.safetensors", {{"w0", {1.f}}});
     write_f32_shard(tx_dir / "diffusion_pytorch_model-00002-of-00002.safetensors", {{"w1", {2.f}}});
-    write_text_file(tx_dir / "diffusion_pytorch_model.safetensors.index.json", R"({
+    check::write_text(tx_dir / "diffusion_pytorch_model.safetensors.index.json", R"({
       "weight_map": {
         "w0": "diffusion_pytorch_model-00001-of-00002.safetensors",
         "w1": "diffusion_pytorch_model-00002-of-00002.safetensors"
@@ -140,14 +131,14 @@ void test_safetensors_sharded() {
 
   {
     const fs::path neg = root.dir / "neg_escape";
-    write_text_file(neg / "model.safetensors.index.json",
+    check::write_text(neg / "model.safetensors.index.json",
                     R"({"weight_map": {"a": "../escape.safetensors"}})");
     check::require(!check::error_of([&] { Safetensors s(neg); }).empty(), "path traversal throws");
   }
 
   {
     const fs::path neg = root.dir / "neg_missing";
-    write_text_file(neg / "model.safetensors.index.json",
+    check::write_text(neg / "model.safetensors.index.json",
                     R"({"weight_map": {"a": "missing.safetensors"}})");
     check::require(!check::error_of([&] { Safetensors s(neg); }).empty(), "missing shard throws");
   }
@@ -156,7 +147,7 @@ void test_safetensors_sharded() {
     const fs::path neg = root.dir / "neg_dup";
     write_f32_shard(neg / "s1.safetensors", {{"dup", {1.f}}});
     write_f32_shard(neg / "s2.safetensors", {{"dup", {2.f}}});
-    write_text_file(neg / "model.safetensors.index.json",
+    check::write_text(neg / "model.safetensors.index.json",
                     R"({"weight_map": {"dup": "s1.safetensors", "other": "s2.safetensors"}})");
     check::require(!check::error_of([&] { Safetensors s(neg); }).empty(), "duplicate tensor across shards throws");
   }
@@ -165,7 +156,7 @@ void test_safetensors_sharded() {
     const fs::path neg = root.dir / "neg_mismatch";
     write_f32_shard(neg / "s1.safetensors", {{"a", {1.f}}});
     write_f32_shard(neg / "s2.safetensors", {{"b", {2.f}}});
-    write_text_file(neg / "model.safetensors.index.json",
+    check::write_text(neg / "model.safetensors.index.json",
                     R"({"weight_map": {"a": "s2.safetensors", "b": "s1.safetensors"}})");
     check::require(!check::error_of([&] { Safetensors s(neg); }).empty(), "corrupt weight_map shard throws");
   }

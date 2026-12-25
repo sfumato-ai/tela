@@ -1,4 +1,3 @@
-#include "common/test_support.h"
 #include "core/check.h"
 #include "common/int8_oracle.h"
 #include "kernels/linear/linear.h"
