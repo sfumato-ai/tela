@@ -342,7 +342,7 @@ int main() {
     const fs::path abc = dir.dir / "abc.bin";
     write_text(abc, "abc");
     require(fetch::sha256_file(abc) == k_abc_sha256, "sha256 of \"abc\" matches the vector");
-    require(fetch::sha256_file(check::repo("native/tests/cpu/cli_pull.cpp")).size() == 64, "64 hex digits");
+    require(fetch::sha256_file(check::repo("native/tests/cpu/cli/cli_pull.cpp")).size() == 64, "64 hex digits");
     require(cli::pull::human_bytes(20ull * 1000 * 1000 * 1000).find("GB") != std::string::npos, "gigabytes");
     require(cli::pull::human_bytes(512ull * 1024).find("kB") != std::string::npos, "kilobytes");
   });

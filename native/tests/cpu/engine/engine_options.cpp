@@ -1531,7 +1531,7 @@ int main(int argc, char** argv) {
     capability_tests::run();
     test_spectral_trace();
     test_spectral_model_spec();
-    const fs::path preset = fs::path(__FILE__).parent_path() / "../../presets/default.txt";
+    const fs::path preset = check::repo("native/presets/default.txt");
     const model::Options base{}, loaded = parse({"preset=" + preset.string()});
     require(loaded.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors", "preset checkpoint");
     require(loaded.loras.size() == 1 && loaded.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" && loaded.loras[0].strength == 1.f,
