@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/release_gate_gpu.py (offline, zero GPU required)."""
+"""Unit tests for scripts/release_gate_gpu.py Schema v2 (offline, zero GPU required)."""
 
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -28,20 +29,28 @@ class ReleaseGateGpuTest(unittest.TestCase):
     def _make_manifest(self, create_files: bool = True) -> Path:
         slots = {
             "h3_ckpt": self.tmp / "h3_int8.safetensors",
+            "h3_ckpt_bf16": self.tmp / "h3_bf16.safetensors",
             "h3_ckpt_quant": self.tmp / "h3_int4.safetensors",
+            "h3_ckpt_mixed_scale": self.tmp / "h3_mixed_scale.safetensors",
             "h3_image_ckpt": self.tmp / "h3_image_int4.safetensors",
+            "h3_image_ckpt_int8": self.tmp / "h3_image_int8.safetensors",
             "ideogram4_ckpt": self.tmp / "ideogram4_int8.safetensors",
+            "controlnet_ckpt": self.tmp / "controlnet.safetensors",
             "dama_sheet": self.tmp / "dama_sheet_final.png",
             "cara_face": self.tmp / "cara-face.png",
             "guide_crush": self.tmp / "guide-crush-3s.mp4",
             "guide_nightcar": self.tmp / "drive-car-night-3s.mp4",
+            "relayvsr_clip_short_audio": self.tmp / "relay_short.mp4",
+            "relayvsr_clip_long_audio": self.tmp / "relay_long.mp4",
             "prompt_01_crush": self.tmp / "01_crush.txt",
             "prompt_02_nightcar": self.tmp / "02_nightcar.txt",
+            "prompt_03_milan": self.tmp / "03_milan.txt",
             "prompt_04_cara": self.tmp / "04_cara.txt",
             "prompt_05_diner": self.tmp / "05_diner.txt",
             "prompt_09_hallway_t2i": self.tmp / "09_hallway.txt",
             "pika_lora": self.tmp / "pika_ref2va.safetensors",
             "realism_lora": self.tmp / "realism_slider.safetensors",
+            "turbo8_lora": self.tmp / "fl2v_turbo_8step.safetensors",
         }
         if create_files:
             for p in slots.values():
@@ -56,7 +65,7 @@ class ReleaseGateGpuTest(unittest.TestCase):
                 "render · crush · 3.0 s at 0.92 MP · 12.4 s",
                 "[tela:perf] qkv_chunk=ON quant_norm=ON attn_gate=ON swiglu_quant=ON mlp_gate=ON "
                 "cuda_graph=ON(nodes=120,replays=6) text_evictions=0 heap_parks=0 streamed_blocks=0/50 "
-                "enc=1.42s dit=8.50s vae=0.00s total=10.10s",
+                "enc=1.42s dit=8.50s vae=0.00s total=10.10s peak_vram=18.50GiB",
                 "[tela:perf:warn] qkv_chunk=OFF(branch_lora); heap_parks=1 (vram)",
             ]
         )
@@ -67,6 +76,7 @@ class ReleaseGateGpuTest(unittest.TestCase):
         self.assertEqual(rec["total_blocks"], 50)
         self.assertAlmostEqual(rec["dit_s"], 8.50)
         self.assertAlmostEqual(rec["total_s"], 10.10)
+        self.assertAlmostEqual(rec["peak_vram_mib"], 18.50 * 1024.0, places=0)
 
         fails = rg.evaluate_case_floors("A1_h3_ref2va_crush_int8", {**rec, "perf_warns": parsed["perf_warns"]})
         self.assertTrue(any("[tela:perf:warn]" in f for f in fails))
@@ -83,86 +93,190 @@ class ReleaseGateGpuTest(unittest.TestCase):
             ["swiglu_quant=OFF(bug)"],
         )
 
-    def test_vram_leak_and_orphan_fail_closed(self) -> None:
-        clean = {"perf_warns": [], "heap_parks": 0, "vram_leak_mb": 0.0, "orphan_count": 0, "oom_killed": False}
+    def test_welch_psd_40hz_comb_detection(self) -> None:
+        sr = 32000
+        n = 16000  # 0.5 s = 3 overlapping 8000-sample windows
+        # Clean non-40Hz tone (e.g. 223 Hz + broadband floor) should have low comb metric (~0 dB)
+        clean = [0.15 * math.sin(2.0 * math.pi * 223.0 * i / sr) + 0.01 * math.sin(2.0 * math.pi * (50 + (i % 97)) * i / sr) for i in range(n)]
+        clean_res = rg.compute_audio_comb_40hz_db(clean, sample_rate=sr, nfft=8000)
+        self.assertIsNotNone(clean_res["audio_comb_40hz_db"])
+        self.assertGreater(clean_res["active_windows"], 0)
+
+        # Synthetic 40 Hz harmonic comb (k=1..10) + low floor produces strong positive comb peak (> 15 dB)
+        comb = [
+            sum(0.05 * math.sin(2.0 * math.pi * (40.0 * k) * i / sr) for k in range(1, 11))
+            + 0.002 * math.sin(2.0 * math.pi * 137.0 * i / sr)
+            for i in range(n)
+        ]
+        comb_res = rg.compute_audio_comb_40hz_db(comb, sample_rate=sr, nfft=8000)
+        self.assertIsNotNone(comb_res["audio_comb_40hz_db"])
+        self.assertGreater(comb_res["audio_comb_40hz_db"], 15.0)
+        self.assertGreater(comb_res["audio_comb_40hz_db"] - clean_res["audio_comb_40hz_db"], 10.0)
+
+        # Silent audio (< -60 dBFS) skips all windows and reports None comb + < -60 dBFS RMS
+        silent = [1e-5] * n
+        sil_res = rg.compute_audio_comb_40hz_db(silent, sample_rate=sr, nfft=8000)
+        self.assertIsNone(sil_res["audio_comb_40hz_db"])
+        self.assertLess(sil_res["audio_rms_dbfs"], -60.0)
+
+    def test_rgb24_noise_floor_laplacian_and_psnr(self) -> None:
+        w, h = 16, 16
+        # Smooth gradient image (natural luma & chroma variance, low Laplacian energy)
+        smooth = bytearray()
+        for r in range(h):
+            for c in range(w):
+                smooth.extend((min(255, r * 15), min(255, c * 15), min(255, (r + c) * 7)))
+        m_smooth = rg.compute_frame_metrics_rgb24(bytes(smooth), w, h, ref_rgb_bytes=bytes(smooth))
+        self.assertGreater(m_smooth["luma_std"], 1.0)
+        self.assertGreater(m_smooth["chroma_std"], 1.0)
+        self.assertAlmostEqual(m_smooth["frame_psnr_vs_baseline"], 99.0)
+        self.assertAlmostEqual(m_smooth["laplacian_ratio_vs_baseline"], 1.0)
+        self.assertEqual(m_smooth["nan_inf_count"], 0)
+
+        # Checkerboard pixel noise spikes Laplacian ratio >> 1.35x and drops PSNR << 34 dB
+        noisy = bytearray(smooth)
+        for r in range(h):
+            for c in range(w):
+                off = (r * w + c) * 3
+                delta = 40 if (r + c) % 2 == 0 else -40
+                for ch in range(3):
+                    noisy[off + ch] = max(0, min(255, noisy[off + ch] + delta))
+        m_noisy = rg.compute_frame_metrics_rgb24(bytes(noisy), w, h, ref_rgb_bytes=bytes(smooth))
+        self.assertGreater(m_noisy["laplacian_ratio_vs_baseline"], 1.35)
+        self.assertLess(m_noisy["frame_psnr_vs_baseline"], 26.0)
+
+    def test_same_silicon_fail_closed_and_hwm_dual_ratchet(self) -> None:
+        meta_4090 = {
+            "schema_version": 2, "sm_arch": "sm_89", "gpu_name": "RTX 4090",
+            "cuda_version": "12.8", "os": "linux",
+        }
+        meta_3090 = {**meta_4090, "sm_arch": "sm_86", "gpu_name": "RTX 3090"}
+
+        lat_base = self.tmp / "base_lat.safetensors"
+        lat_ok = self.tmp / "cur_lat_ok.safetensors"
+        vals = [0.25 * (i % 7 - 3) for i in range(24 * 1 * 2 * 2)]
+        write_test_safetensors(lat_base, {"video": ("F32", [24, 1, 2, 2], vals)})
+        write_test_safetensors(lat_ok, {"video": ("F32", [24, 1, 2, 2], [v + 1e-4 for v in vals])})
+
+        base_doc = {
+            "schema_version": 2,
+            "metadata": meta_4090,
+            "dry_run": False,
+            "ratchet_policy": rg.DEFAULT_RATCHET_POLICY,
+            "cases": {
+                "h3_ref2va_int8_spark_on": {
+                    "dit_s": 10.0, "total_s": 12.0, "wall_ms": 12000.0,
+                    "peak_vram_mib": 18000.0, "peak_host_rss_mib": 14000.0,
+                    "streamed_blocks": 0, "resolved_codec": "h264", "ram_cap_mode": "none",
+                    "audio_comb_40hz_db": 1.2,
+                    "compare_mode": "tight", "latent_path": str(lat_base),
+                }
+            },
+        }
+        # All-time HWM was faster (9.0 s) than prev tag (10.0 s)
+        hwm_doc = {
+            **base_doc,
+            "cases": {
+                "h3_ref2va_int8_spark_on": {
+                    **base_doc["cases"]["h3_ref2va_int8_spark_on"],
+                    "dit_s": 9.0,
+                }
+            },
+        }
+
+        cur_9_8 = {
+            "h3_ref2va_int8_spark_on": {
+                "status": "PASS", "dit_s": 9.8, "total_s": 12.2, "wall_ms": 12200.0,
+                "peak_vram_mib": 18200.0, "peak_host_rss_mib": 14200.0,
+                "streamed_blocks": 0, "resolved_codec": "h264", "ram_cap_mode": "none",
+                "audio_comb_40hz_db": 1.8, "compare_mode": "tight", "latent_path": str(lat_ok),
+                "params": {"model_family": "h3", "quant": "dit=int8", "lora_mode": "fold", "spark": "on", "vram_budget": "auto", "ram_budget": "auto"},
+            }
+        }
+        # Same silicon: passes vs prev tag (9.8 <= 1.05 * 10.0), but FAILS vs HWM (9.8 > 1.05 * 9.0 = 9.45)!
+        fails_prev, mismatch_prev = rg.compare_against_baseline(cur_9_8, base_doc, current_metadata=meta_4090)
+        self.assertEqual(fails_prev, [])
+        self.assertFalse(mismatch_prev)
+
+        fails_hwm, mismatch_hwm = rg.compare_against_baseline(cur_9_8, hwm_doc, current_metadata=meta_4090, label_prefix="[HWM] ")
+        self.assertFalse(mismatch_hwm)
+        self.assertTrue(any("[HWM]" in f and "dit_s" in f for f in fails_hwm), fails_hwm)
+
+        # Cross-arch fails closed with mismatch=True unless --allow-cross-arch / --quality-only is passed
+        fails_x, mismatch_x = rg.compare_against_baseline(cur_9_8, base_doc, current_metadata=meta_3090)
+        self.assertTrue(mismatch_x)
+        self.assertTrue(any("SAME-SILICON" in f for f in fails_x))
+
+        fails_x_ok, mismatch_x_ok = rg.compare_against_baseline(
+            cur_9_8, base_doc, current_metadata=meta_3090, allow_cross_arch=True
+        )
+        self.assertFalse(mismatch_x_ok)
+        self.assertEqual(fails_x_ok, [])
+
+        # Missing case fails closed unless --allow-subset
+        fails_sub, _ = rg.compare_against_baseline({}, base_doc, current_metadata=meta_4090)
+        self.assertTrue(any("missing from current run" in f for f in fails_sub))
+        fails_sub_ok, _ = rg.compare_against_baseline({}, base_doc, current_metadata=meta_4090, allow_subset=True)
+        self.assertEqual(fails_sub_ok, [])
+
+        # 40 Hz audio comb regression > +1.5 dB fails
+        cur_comb_bad = {
+            "h3_ref2va_int8_spark_on": {**cur_9_8["h3_ref2va_int8_spark_on"], "audio_comb_40hz_db": 4.0}
+        }
+        fails_comb, _ = rg.compare_against_baseline(cur_comb_bad, base_doc, current_metadata=meta_4090)
+        self.assertTrue(any("audio_comb_40hz_db" in f for f in fails_comb), fails_comb)
+
+        # Markdown parameter-matrix summary table includes LoRA, quant, spark, HWM delta
+        md = rg.format_comparison_markdown(cur_9_8, base_doc, hwm_doc)
+        self.assertIn("| `h3_ref2va_int8_spark_on` |", md)
+        self.assertIn("`fold`", md)
+        self.assertIn("[hwm ", md)
+
+    def test_dual_mode_tight_ram_and_xfail_and_guard_cmd(self) -> None:
+        cg32, fl32 = rg.compute_tight_ram_targets(32 * 1024)
+        self.assertEqual((cg32, fl32), ("25G", "24gb"))
+        cg64, fl64 = rg.compute_tight_ram_targets(64 * 1024)
+        self.assertEqual((cg64, fl64), ("28G", "24gb"))
+
+        # Check xfail_until_wave tags exist on known Wave 2/4/5 cases
+        by_id = {s["id"]: s for s in rg.CASE_SPECS}
+        self.assertEqual(by_id["h3_fl2va_w4a8_turbo8"]["xfail_until_wave"], 2)
+        self.assertEqual(by_id["h3_ref2va_tight_ram_cgroup"]["xfail_until_wave"], 4)
+        self.assertEqual(by_id["h3_controlnet_8gb_65f"]["xfail_until_wave"], 5)
+        self.assertEqual(by_id["h3_ref2va_tight_ram_cgroup"]["supported_os"], ("linux",))
+
+        # Check LoRA modes (none / fold / branch) all covered in CASE_SPECS
+        lora_modes = {s["params"]["lora_mode"] for s in rg.CASE_SPECS}
+        self.assertTrue({"none", "fold", "branch"} <= lora_modes, lora_modes)
+
+        # Per-case --guard-cmd wraps every command individually
+        manifest = rg.load_and_resolve_manifest(self._make_manifest(create_files=True))
+        plan = rg.build_case_commands(
+            by_id["h3_extend_latent_chain_decode"], manifest, Path("/fake/tela"), self.tmp,
+            guard_cmd="sfumato-guard gpu", host_ram_mib=32 * 1024,
+        )
+        self.assertEqual(len(plan["commands"]), 3)
+        for cmd in plan["commands"]:
+            self.assertEqual(cmd[:2], ["sfumato-guard", "gpu"])
+
+        # Windows skips Linux-only cgroup case cleanly
+        _, skipped_win, errs_win = rg.validate_manifest_for_cases(
+            manifest, [by_id["h3_ref2va_tight_ram_cgroup"], by_id["h3_ref2va_ram_budget_24gb"]],
+            tier="release", allow_missing=False, check_exists=False, host_os="windows",
+        )
+        self.assertEqual(errs_win, [])
+        self.assertIn("h3_ref2va_tight_ram_cgroup", skipped_win)
+        self.assertNotIn("h3_ref2va_ram_budget_24gb", skipped_win)
+
+    def test_vram_leak_exclusive_gpu_and_orphan_fail_closed(self) -> None:
+        clean = {"perf_warns": [], "heap_parks": 0, "vram_leak_mb": 0.0, "orphan_count": 0, "oom_killed": False, "exclusive_gpu": True}
         self.assertEqual(rg.evaluate_case_floors("E1_mem_leak_and_request_replay", clean), [])
-        leaked = {**clean, "vram_leak_mb": 12.5, "orphan_count": 1, "oom_killed": True}
+        leaked = {**clean, "vram_leak_mb": 12.5, "orphan_count": 1, "oom_killed": True, "exclusive_gpu": False}
         fails = rg.evaluate_case_floors("E1_mem_leak_and_request_replay", leaked)
         self.assertTrue(any("vram_leak_mb" in f for f in fails))
         self.assertTrue(any("orphan_count" in f for f in fails))
         self.assertTrue(any("OOM" in f for f in fails))
-
-    def test_baseline_ratchet_and_fail_closed_missing_golden(self) -> None:
-        lat_base = self.tmp / "base_lat.safetensors"
-        lat_ok = self.tmp / "cur_lat_ok.safetensors"
-        lat_bad = self.tmp / "cur_lat_bad.safetensors"
-        req_base = self.tmp / "base_req.safetensors"
-        req_ok = self.tmp / "cur_req_ok.safetensors"
-
-        vals = [0.25 * (i % 7 - 3) for i in range(24 * 1 * 2 * 2)]
-        text_vals = [0.5 * ((i % 11) - 5) for i in range(8 * 16)]
-        write_test_safetensors(lat_base, {"video": ("F32", [24, 1, 2, 2], vals)})
-        write_test_safetensors(lat_ok, {"video": ("F32", [24, 1, 2, 2], [v + 1e-4 for v in vals])})
-        write_test_safetensors(lat_bad, {"video": ("F32", [24, 1, 2, 2], [v + 0.5 for v in vals])})
-        write_test_safetensors(req_base, {"text": ("BF16", [8, 16], text_vals)})
-        write_test_safetensors(req_ok, {"text": ("BF16", [8, 16], text_vals)})
-
-        baseline_doc = {
-            "schema_version": rg.SCHEMA_VERSION,
-            "dry_run": False,
-            "ratchet_policy": rg.DEFAULT_RATCHET_POLICY,
-            "cases": {
-                "A1_h3_ref2va_crush_int8": {
-                    "dit_s": 10.0,
-                    "total_s": 12.0,
-                    "streamed_blocks": 0,
-                    "compare_mode": "tight",
-                    "latent_path": str(lat_base),
-                    "request_path": str(req_base),
-                }
-            },
-        }
-        cur_ok = {
-            "A1_h3_ref2va_crush_int8": {
-                "status": "PASS",
-                "dit_s": 10.5,
-                "total_s": 12.5,
-                "streamed_blocks": 0,
-                "compare_mode": "tight",
-                "latent_path": str(lat_ok),
-                "request_path": str(req_ok),
-            }
-        }
-        self.assertEqual(rg.compare_against_baseline(cur_ok, baseline_doc), [])
-
-        cur_missing_lat = {
-            "A1_h3_ref2va_crush_int8": {
-                **cur_ok["A1_h3_ref2va_crush_int8"],
-                "latent_path": str(self.tmp / "deleted_cur.safetensors"),
-            }
-        }
-        missing_fails = rg.compare_against_baseline(cur_missing_lat, baseline_doc)
-        self.assertTrue(any("missing on disk" in f for f in missing_fails))
-
-        cur_regressed = {
-            "A1_h3_ref2va_crush_int8": {
-                "status": "PASS",
-                "dit_s": 12.0,
-                "total_s": 14.0,
-                "streamed_blocks": 4,
-                "compare_mode": "tight",
-                "latent_path": str(lat_bad),
-                "request_path": str(req_ok),
-            }
-        }
-        fails = rg.compare_against_baseline(cur_regressed, baseline_doc)
-        self.assertTrue(any("dit_s" in f for f in fails))
-        self.assertTrue(any("total_s" in f for f in fails))
-        self.assertTrue(any("streamed_blocks" in f for f in fails))
-        self.assertTrue(any("golden latent drift" in f for f in fails))
-        self.assertTrue(
-            any("dry-run" in f for f in rg.compare_against_baseline(cur_ok, {**baseline_doc, "dry_run": True}))
-        )
+        self.assertTrue(any("exclusive" in f for f in fails))
 
     def test_dry_run_command_contracts_and_fail_closed_cli_flags(self) -> None:
         mp_full = self._make_manifest(create_files=True)
@@ -171,20 +285,19 @@ class ReleaseGateGpuTest(unittest.TestCase):
             [
                 sys.executable,
                 str(ROOT / "scripts/release_gate_gpu.py"),
-                "--manifest",
-                str(mp_full),
-                "--tier",
-                "release",
+                "--manifest", str(mp_full),
+                "--tier", "release",
                 "--dry-run",
-                "--json-out",
-                str(out_json),
+                "--guard-cmd", "sfumato-guard gpu",
+                "--json-out", str(out_json),
             ],
-            capture_output=True,
-            text=True,
-            check=False,
+            capture_output=True, text=True, check=False,
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         doc = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertEqual(doc["schema_version"], 2)
+        self.assertEqual(doc["metadata"]["schema_version"], 2)
+        self.assertTrue(doc["metadata"]["zero_tuning_flags"])
         self.assertTrue(doc["dry_run"] and doc["passed"])
         self.assertEqual(len(doc["cases"]), len(rg.CASE_SPECS))
 
@@ -192,55 +305,25 @@ class ReleaseGateGpuTest(unittest.TestCase):
         self.assertEqual(len(a3_cmds), 2)
         self.assertIn("dit=w4a8", a3_cmds[1])
         self.assertIn("--request", a3_cmds[1])
+        self.assertEqual(a3_cmds[0][:2], ["sfumato-guard", "gpu"])
 
-        b1_cmd = doc["cases"]["B1_h3_image_diner_16mp"]["commands"][0]
-        self.assertIn("dit=w4a8", b1_cmd)
-
-        c1_cmd = doc["cases"]["C1_h3_tight_12g_streaming"]["commands"][0]
-        idx_sf = c1_cmd.index("--strict-fastpath")
-        self.assertEqual(c1_cmd[idx_sf + 1], "off")
-
-        e1_cmds = doc["cases"]["E1_mem_leak_and_request_replay"]["commands"]
-        self.assertEqual(len(e1_cmds), 2)
-        self.assertIn("--spark", e1_cmds[1])
-        self.assertIn("--lora", e1_cmds[1])
-        self.assertIn("--strict-fastpath", e1_cmds[1])
-
-        r_bad_rec = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "scripts/release_gate_gpu.py"),
-                "--manifest",
-                str(mp_full),
-                "--dry-run",
-                "--record-baseline",
-                str(self.tmp / "base.json"),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(r_bad_rec.returncode, 2)
-
-        r_no_workdir = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "scripts/release_gate_gpu.py"),
-                "--manifest",
-                str(mp_full),
-                "--record-baseline",
-                str(self.tmp / "base.json"),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(r_no_workdir.returncode, 2)
-
+        # --tier release forbids --allow-missing and --family/--case subsets
         _, _, errs = rg.validate_manifest_for_cases(
             {}, rg.select_cases("release"), tier="release", allow_missing=True, check_exists=False
         )
         self.assertTrue(any("forbidden" in e for e in errs))
+
+        r_sub = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/release_gate_gpu.py"), "--manifest", str(mp_full), "--tier", "release", "--family", "h3", "--dry-run"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_sub.returncode, 2)
+
+        r_bad_save = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/release_gate_gpu.py"), "--manifest", str(mp_full), "--dry-run", "--save", str(self.tmp / "base.json")],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_bad_save.returncode, 2)
 
 
 if __name__ == "__main__":

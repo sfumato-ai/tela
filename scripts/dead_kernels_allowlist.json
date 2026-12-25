@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "description": "Shrinking allowlist of known test-only or arch-conditional CUDA __global__ kernels in tela production libraries. Any newly dead kernel or stale entry fails scripts/check_dead_kernels.py.",
+  "allow": {}
+}
