@@ -1,4 +1,5 @@
 #include "common/bf16_support.h"
+#include "core/bf16.h"
 #include "core/math.h"
 #include "core/safetensors.h"
 #include "models/h3/options.h"
@@ -158,7 +159,7 @@ void test_int8_embed_tokens() {
   for (int r = 0; r < k_vocab; ++r) {
     for (int c = 0; c < k_hidden; ++c) {
       const float v = (r == 0) ? 0.0f : (std::sin(float(r * 131 + c) * 0.017f) * (r == 3 ? 2.5f : 0.08f));
-      bf16_tbl[std::size_t(r) * k_hidden + c] = te::detail::f32_to_bf16(v);
+      bf16_tbl[std::size_t(r) * k_hidden + c] = bf16::from_f32<__nv_bfloat16>(v);
     }
     scales[r] = te::detail::quant_embed_int8(bf16_tbl.data() + std::size_t(r) * k_hidden,
                                              i8_tbl.data() + std::size_t(r) * k_hidden, k_hidden);
@@ -169,13 +170,13 @@ void test_int8_embed_tokens() {
     te::detail::dequant_embed_int8(i8_tbl.data() + std::size_t(r) * k_hidden, scales[r], deq_row.data(), k_hidden);
     if (r == 0) {
       for (int c = 0; c < k_hidden; ++c)
-        require(te::detail::bf16_to_f32(deq_row[c]) == 0.0f, "zero embed row must round-trip exactly");
+        require(bf16::to_f32(deq_row[c]) == 0.0f, "zero embed row must round-trip exactly");
       continue;
     }
     double dot = 0.0, na = 0.0, nb = 0.0;
     for (int c = 0; c < k_hidden; ++c) {
-      const double a = te::detail::bf16_to_f32(bf16_tbl[std::size_t(r) * k_hidden + c]);
-      const double b = te::detail::bf16_to_f32(deq_row[c]);
+      const double a = bf16::to_f32(bf16_tbl[std::size_t(r) * k_hidden + c]);
+      const double b = bf16::to_f32(deq_row[c]);
       dot += a * b;
       na += a * a;
       nb += b * b;
@@ -320,15 +321,15 @@ void test_comfy_nvfp4_transforms() {
 
   const float pre_vals[5] = {0.0625f, 0.75f, 1.0f, 16.5f, 0.0f};
   __nv_bfloat16 pre_bf[5], smooth_bf[5];
-  for (int i = 0; i < 5; ++i) pre_bf[i] = te::detail::f32_to_bf16(pre_vals[i]);
+  for (int i = 0; i < 5; ++i) pre_bf[i] = bf16::from_f32<__nv_bfloat16>(pre_vals[i]);
   te::detail::invert_pre_quant_scale(pre_bf, smooth_bf, 5);
   for (int i = 0; i < 4; ++i) {
     const float x = 1.375f;
-    const float want = x * te::detail::bf16_to_f32(pre_bf[i]);
-    const float got = x / te::detail::bf16_to_f32(smooth_bf[i]);
+    const float want = x * bf16::to_f32(pre_bf[i]);
+    const float got = x / bf16::to_f32(smooth_bf[i]);
     require(std::fabs(got - want) / std::fabs(want) < 0.005f, "invert_pre_quant_scale accuracy mismatch");
   }
-  require((1.375f / te::detail::bf16_to_f32(smooth_bf[4])) == 0.0f, "zero pre_quant_scale must map to zero output");
+  require((1.375f / bf16::to_f32(smooth_bf[4])) == 0.0f, "zero pre_quant_scale must map to zero output");
   std::printf("  [PASS] comfy NVFP4 transforms (hi_first swap + SWIZZLE_32_4_4 repack + split rescale + pre_scale)\n");
 }
 

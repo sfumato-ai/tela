@@ -219,8 +219,6 @@ std::vector<std::uint8_t> edge_pad_video_rgb(const std::uint8_t* rgb, int src_fr
 void init_refvsr_canvas(const std::uint8_t* rgb, int src_frames, int src_w, int src_h,
                         const model::LatentUpscalerSpec& spec, std::string_view mode_label, tela_inputs& eff,
                         CanvasState& canvas);
-void crop_refvsr_decoded(const RefvsrFraming& f, std::span<const float> orig_audio, int orig_audio_samples,
-                         int orig_audio_rate, engine::Decoded& decoded);
 plan::Settings stage2_attention(const model::Options& opts, const plan::Settings& base) noexcept;
 bool carry_standalone_canvas_audio(bool skip_stage1_dit, bool has_canvas_audio, engine::AudioMode audio_mode,
                                    engine::AudioWindow audio_window = {}) noexcept;

@@ -1,3 +1,4 @@
+#include "common/test_kernels.h"
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -206,7 +207,7 @@ struct CalibCaptureCtx {
   static void on_observe(void* ctx_ptr, int layer, int proj_idx, const __nv_bfloat16* x, int rows, int cols,
                          cudaStream_t stream) {
     auto* self = static_cast<CalibCaptureCtx*>(ctx_ptr);
-    te::detail::accumulate_col_sq_bf16(x, rows, cols, self->d_sum_sq[layer][proj_idx], stream);
+    test_kernels::accumulate_col_sq_bf16(x, rows, cols, self->d_sum_sq[layer][proj_idx], stream);
     self->row_counts[layer][proj_idx] += static_cast<std::uint64_t>(rows);
     if (self->hess_cap && proj_idx < 3) {
       const model::hessian::GroupSpan span{0, rows, 0};

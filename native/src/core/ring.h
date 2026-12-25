@@ -34,40 +34,10 @@ std::vector<PinSlice> plan_pin_slices(std::size_t total_bytes, std::size_t page_
                                       std::size_t slice_bytes = k_pin_slice_bytes,
                                       std::size_t max_slices = k_pin_max_slices);
 
-class SlicedPinnedHost {
- public:
-  SlicedPinnedHost() noexcept = default;
-  ~SlicedPinnedHost() noexcept { reset(); }
-  SlicedPinnedHost(const SlicedPinnedHost&) = delete;
-  SlicedPinnedHost& operator=(const SlicedPinnedHost&) = delete;
-  SlicedPinnedHost(SlicedPinnedHost&& o) noexcept { *this = std::move(o); }
-  SlicedPinnedHost& operator=(SlicedPinnedHost&& o) noexcept {
-    if (this != &o) {
-      reset();
-      data_ = std::exchange(o.data_, nullptr); size_ = std::exchange(o.size_, 0);
-      slices_ = std::move(o.slices_); device_ptrs_ = std::move(o.device_ptrs_);
-      commit_grant_ = std::move(o.commit_grant_); pin_grant_ = std::move(o.pin_grant_);
-    }
-    return *this;
-  }
+struct SlicedPinnedHost {
   static bool register_slices(std::byte* base, std::size_t span_bytes, unsigned flags,
                               std::vector<PinSlice>& out_slices, std::vector<void*>* out_dev_ptrs = nullptr) noexcept;
   static void unregister_slices(std::byte* base, std::vector<PinSlice>& slices) noexcept;
-  static std::optional<SlicedPinnedHost> try_create(std::size_t bytes, std::size_t headroom_bytes = 0,  // dead-wiring-ok: wddm-sliced-pin-api
-                                                    const char* perf_key = nullptr);
-  void reset() noexcept;
-  std::byte* data() const noexcept { return data_; }
-  std::size_t size() const noexcept { return size_; }
-  std::size_t slice_count() const noexcept { return slices_.size(); }  // dead-wiring-ok: wddm-sliced-pin-api
-  void* slice_device_ptr(std::size_t i) const noexcept { return i < device_ptrs_.size() ? device_ptrs_[i] : nullptr; }  // dead-wiring-ok: wddm-sliced-pin-api
-  bool is_pinned() const noexcept { return data_ != nullptr && !slices_.empty(); }
- private:
-  std::byte* data_ = nullptr;
-  std::size_t size_ = 0;
-  std::vector<PinSlice> slices_;
-  std::vector<void*> device_ptrs_;
-  admission::Ledger::Grant commit_grant_;
-  admission::Ledger::Grant pin_grant_;
 };
 
 }  // namespace cuda

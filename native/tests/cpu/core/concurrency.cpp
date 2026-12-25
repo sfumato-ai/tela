@@ -427,7 +427,7 @@ void test_pin_budget_and_ring_window_stress() {
 
       if ((i & 31) == 0) {
         (void)os::host_mem_info();
-        (void)os::host_pin_limit_bytes();
+        (void)os::host_capacity();
         (void)os::host_pin_headroom_bytes();
         auto buf = Pinned::reserved(2 * k_mib);
         buf->commit(0, k_mib);

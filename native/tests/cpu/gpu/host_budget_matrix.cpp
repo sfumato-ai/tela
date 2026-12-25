@@ -136,16 +136,25 @@ void test_exhausted_avail_and_pin_ceiling_budget_cap() {
           "total_bytes == 0 fallback uses cap_avail");
 
   check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
+  check::EnvGuard ram_guard("TELA_RAM_BUDGET");
   os::unset_env("TELA_HOST_PIN_LIMIT_MB");
-  const os::HostMemInfo host64{64 * GiB, 50 * GiB, 50 * GiB, 0};
+  os::unset_env("TELA_RAM_BUDGET");
   const bool wddm_host = os::k_is_windows || os::is_wsl();
-  const std::size_t uncapped = os::host_pin_ceiling_bytes(host64, 0, 0);
-  const std::size_t capped_8g = os::host_pin_ceiling_bytes(host64, 0, 8 * GiB);
-  const std::size_t capped_256g = os::host_pin_ceiling_bytes(host64, 0, 256 * GiB);
-  const std::size_t expect_8g = wddm_host ? (4 * GiB) : (6 * GiB);
-  require(capped_8g <= expect_8g && capped_8g < uncapped,
-          "BUG #2: host_pin_ceiling_bytes clamps total_bytes to budget_cap_bytes");
-  require(capped_256g == uncapped, "host_pin_ceiling_bytes never inflates beyond physical total_bytes");
+  const std::size_t uncapped = os::host_capacity().pin_limit_bytes;
+  {
+    os::ScopedRamBudget cap_1g(1 * GiB);
+    const std::size_t capped_1g = os::host_capacity().pin_limit_bytes;
+    const std::size_t expect_1g = wddm_host ? (512 * MiB) : (768 * MiB);
+    require(capped_1g <= expect_1g && (os::host_mem_info().total_bytes <= 1 * GiB || capped_1g < uncapped),
+            "BUG #2: host_capacity().pin_limit_bytes clamps total_bytes to budget_cap_bytes");
+    require(os::probe_host_budget(true).pin_free_bytes <= capped_1g,
+            "BUG #2: probe_host_budget().pin_free_bytes respects budget_cap_bytes");
+  }
+  {
+    os::ScopedRamBudget cap_huge(std::size_t(1) << 44);
+    require(os::host_capacity().pin_limit_bytes == uncapped,
+            "host_capacity().pin_limit_bytes never inflates beyond physical total_bytes");
+  }
 }
 
 }  // namespace

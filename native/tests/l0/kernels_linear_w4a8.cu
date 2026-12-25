@@ -1,3 +1,4 @@
+#include "common/test_kernels.h"
 #include "common/test_support.h"
 #include "core/check.h"
 #include "core/math.h"
@@ -65,7 +66,7 @@ void check_w4a8_vs_w4a4_accuracy_gain(Rng& rng) {
   const DeviceBuf<float> d_wf(wf);
   DeviceBuf<std::uint8_t> d_qw(sz(n, k / 2)), w_mem(linear::int4::weight_bytes(n, k, 0, grp));
   DeviceBuf<__half> d_ws_nk(sz(n, k / grp));
-  linear::int4::quantize_residual_weight(d_wf.ptr, n, k, 0.95f, d_qw.ptr, d_ws_nk.ptr, 0, grp);
+  test_kernels::quantize_residual_weight(d_wf.ptr, n, k, 0.95f, d_qw.ptr, d_ws_nk.ptr, 0, grp);
 
   const linear::Weight w = linear::int4::place_weight(w_mem.ptr, n, k, 0, grp);
   CUDA_CHECK(cudaMemcpy(const_cast<void*>(w.codes), d_qw.ptr, d_qw.bytes(), cudaMemcpyDeviceToDevice));

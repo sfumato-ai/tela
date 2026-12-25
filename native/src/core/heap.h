@@ -54,7 +54,6 @@ class Heap {
 
   Heap() noexcept = default;
   ~Heap() noexcept;
-  static Heap make_fallback() noexcept;  // dead-wiring-ok: non-vmm-fallback-api
   Heap(const Heap&) = delete;
   Heap& operator=(const Heap&) = delete;
   Heap(Heap&& other) noexcept;
@@ -103,7 +102,7 @@ class Heap {
   std::size_t granularity_bytes() const noexcept { return granularity_; }
   std::uintptr_t base_address() const noexcept { return base_; }
   int device() const noexcept { return device_; }
-  bool is_fallback() const noexcept { return is_fallback_; }  // dead-wiring-ok: non-vmm-fallback-api
+  bool is_fallback() const noexcept { return is_fallback_; }
   std::byte* host_mut_at(std::size_t offset, std::size_t commit_bytes = 0);
   bool is_parked() const noexcept { return is_parked_; }
   bool has_host() const noexcept { return host_ != nullptr; }
@@ -112,7 +111,6 @@ class Heap {
   std::size_t host_pinned_offset() const noexcept { return host_ ? host_->pinned_offset() : 0; }
 
  private:
-  explicit Heap(bool force_fallback) noexcept : is_fallback_(force_fallback), force_fallback_(force_fallback) {}
   struct Borrowed {
     std::size_t offset, bytes;
     std::shared_ptr<const os::MappedFile> file;
@@ -153,8 +151,7 @@ class Heap {
   std::vector<std::size_t> sizes_;
   Arena fallback_buf_;
   std::unique_ptr<Pinned> host_;
-  bool is_parked_ = false, host_defer_pin_ = false, is_fallback_ = false, force_fallback_ = false,
-       fallback_noted_ = false, is_wddm_ = false, unmapped_since_grow_ = false;
+  bool is_parked_ = false, host_defer_pin_ = false, is_fallback_ = false, fallback_noted_ = false, is_wddm_ = false, unmapped_since_grow_ = false;
 };
 
 }

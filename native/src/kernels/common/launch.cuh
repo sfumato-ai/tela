@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 #ifndef TELA_GRID_CONSTANT
 #if defined(__CUDACC__) && !defined(__clang__) && defined(__CUDACC_VER_MAJOR__) && \
@@ -65,10 +66,35 @@ struct FastDiv {
 };
 #endif
 
-template <class Fn>
-inline void dispatch_bool(bool flag, Fn&& fn) {
-  if (flag) fn(std::true_type{});
-  else fn(std::false_type{});
+namespace detail {
+
+template <class Fn, bool... Bs>
+inline void invoke_bool_dispatch(Fn&& fn) {
+  if constexpr (requires { std::forward<Fn>(fn).template operator()<Bs...>(); }) {
+    std::forward<Fn>(fn).template operator()<Bs...>();
+  } else {
+    std::forward<Fn>(fn)(std::bool_constant<Bs>{}...);
+  }
+}
+
+template <bool... Bs, class Fn>
+inline void dispatch_bool_rec(Fn&& fn) {
+  invoke_bool_dispatch<Fn, Bs...>(std::forward<Fn>(fn));
+}
+
+template <bool... Bs, class... Rest>
+  requires(sizeof...(Rest) >= 1)
+inline void dispatch_bool_rec(bool first, Rest&&... rest) {
+  if (first) dispatch_bool_rec<Bs..., true>(std::forward<Rest>(rest)...);
+  else dispatch_bool_rec<Bs..., false>(std::forward<Rest>(rest)...);
+}
+
+}  // namespace detail
+
+template <class... Args>
+  requires(sizeof...(Args) >= 1)
+inline void dispatch_bool(bool first, Args&&... rest) {
+  detail::dispatch_bool_rec<>(first, std::forward<Args>(rest)...);
 }
 
 template <auto Kernel, bool MaxCarveout = false>

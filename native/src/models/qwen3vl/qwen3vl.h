@@ -431,23 +431,6 @@ void run_vision_pieces(Ring& ring, const Config& cfg, int v_pieces, std::span<co
 
 namespace detail {
 
-inline float bf16_to_f32(const __nv_bfloat16& v) noexcept {
-  const std::uint16_t bits = static_cast<__nv_bfloat16_raw>(v).x;
-  const std::uint32_t u = std::uint32_t(bits) << 16;
-  float f = 0.0f;
-  std::memcpy(&f, &u, sizeof(f));
-  return f;
-}
-
-inline __nv_bfloat16 f32_to_bf16(float f) noexcept {
-  std::uint32_t u = 0;
-  std::memcpy(&u, &f, sizeof(u));
-  if ((u & 0x7fffffffu) <= 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
-  __nv_bfloat16_raw raw{};
-  raw.x = static_cast<std::uint16_t>(u >> 16);
-  return __nv_bfloat16(raw);
-}
-
 struct EmbedMeta {
   Dtype dtype = Dtype::bf16;
   bool convrot_256 = false;
@@ -479,7 +462,6 @@ struct ActObserver {
   void* ctx = nullptr;
 };
 
-void accumulate_col_sq_bf16(const __nv_bfloat16* x, int rows, int cols, double* sum_sq, cudaStream_t stream);
 void set_act_observer(Encoder& encoder, ActObserver observer);
 
 inline bool source_uses_mmap(const ByteSource& src) noexcept {

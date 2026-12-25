@@ -781,8 +781,6 @@ HostRangeResidency host_range_residency(const void* ptr, std::size_t bytes) noex
   return out;
 }
 
-std::size_t host_mem_total_bytes() noexcept { return host_mem_info().total_bytes; }
-std::size_t host_mem_available_bytes() noexcept { return host_mem_info().available_bytes; }
 std::size_t host_ram_env_bytes() noexcept { return parse_budget_env_str(env_var("TELA_RAM_BUDGET")).value_or(0); }
 std::size_t checked_rgb_bytes(int frames, int height, int width) {
   if (frames <= 0 || height <= 0 || width <= 0) throw std::invalid_argument("checked_rgb_bytes: dimensions must be positive");
@@ -903,18 +901,6 @@ CgroupMemCap read_cgroup_v1_mem_at(const fs::path& proc_cgroup_path, const fs::p
   return cap;
 }
 
-}
-
-std::size_t host_pin_limit_bytes() noexcept { return host_capacity().pin_limit_bytes; }
-
-std::size_t host_pin_ceiling_bytes(const HostMemInfo& mem, std::size_t already_pinned_bytes,
-                                   std::size_t budget_cap_bytes) noexcept {
-  HostMemInfo pin_mem = mem;
-  if (budget_cap_bytes > 0 && pin_mem.total_bytes > 0)
-    pin_mem.total_bytes = std::min(pin_mem.total_bytes, budget_cap_bytes);
-  const std::size_t pin_free =
-      host_pin_free_bytes(pin_mem, already_pinned_bytes, parse_env_mb_bytes("TELA_HOST_PIN_LIMIT_MB"), k_is_windows, is_wsl());
-  return vram::sat_add(already_pinned_bytes, pin_free);
 }
 
 std::size_t host_pin_headroom_bytes() noexcept { return host_capacity().pin_headroom_bytes; }

@@ -113,8 +113,6 @@ bool device_supports_vmm(int device) noexcept {
 
 }
 
-Heap Heap::make_fallback() noexcept { return Heap(true); }
-
 Heap::~Heap() noexcept { release(); }
 
 Heap::Heap(Heap&& other) noexcept { *this = std::move(other); }
@@ -133,7 +131,7 @@ Heap& Heap::operator=(Heap&& o) noexcept {
     device_ = std::exchange(o.device_, -1); chunks_ = std::move(o.chunks_);
     sizes_ = std::move(o.sizes_); fallback_buf_ = std::move(o.fallback_buf_); host_ = std::move(o.host_);
     is_parked_ = std::exchange(o.is_parked_, false); host_defer_pin_ = std::exchange(o.host_defer_pin_, false);
-    is_fallback_ = std::exchange(o.is_fallback_, false); force_fallback_ = std::exchange(o.force_fallback_, false);
+    is_fallback_ = std::exchange(o.is_fallback_, false);
     fallback_noted_ = std::exchange(o.fallback_noted_, false); is_wddm_ = std::exchange(o.is_wddm_, false);
     unmapped_since_grow_ = std::exchange(o.unmapped_since_grow_, false);
   }
@@ -201,7 +199,7 @@ void Heap::release() noexcept {
   reset_nothrow();
   if (is_fallback_) {
     fallback_buf_.release();
-    is_fallback_ = force_fallback_;
+    is_fallback_ = false;
     fallback_noted_ = false;
   } else if (base_ != 0) {
     (void)driver().mem_address_free(CUdeviceptr(base_), reserved_);
@@ -273,7 +271,7 @@ void Heap::reserve(std::size_t bytes) {
   }
   int dev = -1;
   CUDA_CHECK(cudaGetDevice(&dev));
-  if (force_fallback_ || !device_supports_vmm(dev)) {
+  if (!device_supports_vmm(dev)) {
     fallback_buf_.resize(bytes);
     device_ = dev;
     is_wddm_ = cuda::is_wddm_device(dev);
@@ -314,7 +312,7 @@ void Heap::ensure_reserved() {
   int dev = -1;
   CUDA_CHECK(cudaGetDevice(&dev));
   const cuda::DeviceVramInfo vram = cuda::device_vram_info(dev);
-  if (force_fallback_ || !device_supports_vmm(dev)) {
+  if (!device_supports_vmm(dev)) {
     reserve(std::min<std::size_t>(std::max<std::size_t>(vram.free_bytes / 2, std::size_t(16) << 20), std::size_t(64) << 20));
     return;
   }

@@ -250,41 +250,6 @@ void SlicedPinnedHost::unregister_slices(std::byte* base, std::vector<PinSlice>&
   slices.clear();
 }
 
-std::optional<SlicedPinnedHost> SlicedPinnedHost::try_create(std::size_t bytes, std::size_t headroom_bytes,
-                                                             const char* perf_key) {
-  if (bytes == 0) return std::nullopt;
-  const std::size_t span = align_page_checked(bytes);
-  admission::Ledger::Grant commit_grant, pin_grant;
-  try { commit_grant = reserve_host_ram(span); pin_grant = reserve_host_pin(span, headroom_bytes); }
-  catch (const admission::Exhausted& e) { note_pin_exhausted(perf_key, e); return std::nullopt; }
-  std::byte* buf = nullptr;
-  commit_grant.back([&] { buf = static_cast<std::byte*>(span >= k_huge_bytes ? os::alloc_host_huge(span) : os::alloc_host(span)); });
-  SlicedPinnedHost out;
-  out.data_ = buf; out.size_ = span; out.commit_grant_ = std::move(commit_grant);
-  try {
-    pin_grant.back([&] {
-      if (!register_slices(buf, span, cudaHostRegisterPortable | cudaHostRegisterMapped, out.slices_, &out.device_ptrs_))
-        throw PinRegisterFailed{};
-    });
-  } catch (const PinRegisterFailed&) {
-    out.reset();
-    if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
-    return std::nullopt;
-  }
-  out.pin_grant_ = std::move(pin_grant);
-  return out;
-}
-
-void SlicedPinnedHost::reset() noexcept {
-  if (data_) {
-    if (!slices_.empty()) pin_grant_.teardown([&] { unregister_slices(data_, slices_); });
-    std::byte* ptr = std::exchange(data_, nullptr);
-    const std::size_t sz = std::exchange(size_, 0);
-    commit_grant_.teardown([ptr, sz] { os::free_host(ptr, sz); });
-  }
-  pin_grant_ = {}; commit_grant_ = {}; device_ptrs_.clear();
-}
-
 }  // namespace cuda
 
 Pinned::~Pinned() noexcept {

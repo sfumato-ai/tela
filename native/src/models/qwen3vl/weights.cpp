@@ -1,6 +1,7 @@
 #include "models/qwen3vl/qwen3vl.h"
 
 #include "core/arena.h"
+#include "core/bf16.h"
 #include "core/bump.h"
 #include "core/capacity.h"
 #include "core/check.h"
@@ -164,12 +165,12 @@ void run_w4a8_prep_job(const W4A8PrepJob& j) {
   }
   if (j.rank > 0 && j.dst_lora_down && j.src_lora_down && j.src_smooth) {
     std::vector<float> inv_sm(static_cast<std::size_t>(j.cols));
-    for (int c = 0; c < j.cols; ++c) inv_sm[static_cast<std::size_t>(c)] = 1.0f / detail::bf16_to_f32(j.src_smooth[c]);
+    for (int c = 0; c < j.cols; ++c) inv_sm[static_cast<std::size_t>(c)] = 1.0f / bf16::to_f32(j.src_smooth[c]);
     for (int r = 0; r < j.rank; ++r) {
       const __nv_bfloat16* src = j.src_lora_down + std::size_t(r) * j.cols;
       __nv_bfloat16* dst = j.dst_lora_down + std::size_t(r) * j.cols;
       for (int c = 0; c < j.cols; ++c)
-        dst[c] = detail::f32_to_bf16(detail::bf16_to_f32(src[c]) * inv_sm[static_cast<std::size_t>(c)]);
+        dst[c] = bf16::from_f32<__nv_bfloat16>(bf16::to_f32(src[c]) * inv_sm[static_cast<std::size_t>(c)]);
     }
   }
 }
@@ -1339,7 +1340,7 @@ void run_comfy_nvfp4_jobs(PinnedUploader& loader, const std::vector<HostCopy>& c
   run_parallel(k_pack_threads, pre_scale_jobs.size(), [&](std::size_t i) {
     const PreScaleJob& j = pre_scale_jobs[i];
     if (j.src) detail::invert_pre_quant_scale(j.src, j.dst, j.cols);
-    else std::fill(j.dst, j.dst + j.cols, detail::f32_to_bf16(1.0f));
+    else std::fill(j.dst, j.dst + j.cols, bf16::from_f32<__nv_bfloat16>(1.0f));
   });
 }
 
@@ -1695,7 +1696,7 @@ EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
 
 float quant_embed_int8(const __nv_bfloat16* src, std::int8_t* dst, int cols) {
   float max_abs = 0.0f;
-  for (int c = 0; c < cols; ++c) max_abs = std::max(max_abs, std::fabs(bf16_to_f32(src[c])));
+  for (int c = 0; c < cols; ++c) max_abs = std::max(max_abs, std::fabs(bf16::to_f32(src[c])));
   if (!(max_abs > 0.0f)) {
     std::memset(dst, 0, static_cast<std::size_t>(cols));
     return 1.0f;
@@ -1703,7 +1704,7 @@ float quant_embed_int8(const __nv_bfloat16* src, std::int8_t* dst, int cols) {
   const float scale = max_abs / 127.0f;
   const float inv_scale = 127.0f / max_abs;
   for (int c = 0; c < cols; ++c) {
-    const int q = std::clamp(static_cast<int>(std::lrintf(bf16_to_f32(src[c]) * inv_scale)), -127, 127);
+    const int q = std::clamp(static_cast<int>(std::lrintf(bf16::to_f32(src[c]) * inv_scale)), -127, 127);
     dst[c] = static_cast<std::int8_t>(q);
   }
   return scale;
@@ -1711,7 +1712,7 @@ float quant_embed_int8(const __nv_bfloat16* src, std::int8_t* dst, int cols) {
 
 void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst, int cols, bool convrot_256) {
   if (!convrot_256) {
-    for (int c = 0; c < cols; ++c) dst[c] = f32_to_bf16(static_cast<float>(src[c]) * scale);
+    for (int c = 0; c < cols; ++c) dst[c] = bf16::from_f32<__nv_bfloat16>(static_cast<float>(src[c]) * scale);
     return;
   }
   TELA_CHECK(cols >= 0 && (cols % 256) == 0, "dequant_embed_int8: convrot_256 requires cols divisible by 256");
@@ -1719,7 +1720,7 @@ void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst,
   for (int base = 0; base < cols; base += 256) {
     for (int i = 0; i < 256; ++i) group_buf[i] = static_cast<float>(src[base + i]) * scale;
     quant::convrot_256_inplace(group_buf, 256);
-    for (int i = 0; i < 256; ++i) dst[base + i] = f32_to_bf16(group_buf[i]);
+    for (int i = 0; i < 256; ++i) dst[base + i] = bf16::from_f32<__nv_bfloat16>(group_buf[i]);
   }
 }
 
@@ -1780,8 +1781,9 @@ void repack_swizzled_nvfp4_scales(const std::uint8_t* src_swizzled, std::uint32_
 
 void invert_pre_quant_scale(const __nv_bfloat16* src_pre_scale, __nv_bfloat16* dst_smooth_scale, int cols) {
   for (int c = 0; c < cols; ++c) {
-    const float p = bf16_to_f32(src_pre_scale[c]);
-    dst_smooth_scale[c] = f32_to_bf16(p != 0.0f ? (1.0f / p) : std::numeric_limits<float>::infinity());
+    const float p = bf16::to_f32(src_pre_scale[c]);
+    dst_smooth_scale[c] =
+        bf16::from_f32<__nv_bfloat16>(p != 0.0f ? (1.0f / p) : std::numeric_limits<float>::infinity());
   }
 }
 

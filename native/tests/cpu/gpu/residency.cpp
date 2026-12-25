@@ -188,8 +188,8 @@ void test_small_host_monotonicity_and_zero_cliffs() {
     prev_reserve = r;
 
     os::set_host_ram_budget_bytes(total);
-    const std::size_t lim = os::host_pin_limit_bytes();
-    require(lim >= prev_pin_limit, "host_pin_limit_bytes monotonic non-decreasing");
+    const std::size_t lim = os::host_capacity().pin_limit_bytes;
+    require(lim >= prev_pin_limit, "host_capacity().pin_limit_bytes monotonic non-decreasing");
     const std::size_t expected_headroom =
         os::host_reserve_bytes(real_total > 0 ? std::min(real_total, total) : total);
     require(os::host_pin_headroom_bytes() == expected_headroom,

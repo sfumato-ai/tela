@@ -173,18 +173,6 @@ void init_refvsr_canvas(const std::uint8_t* rgb, int src_frames, int src_w, int 
                             f.stage2_height, f.out_width, f.out_height));
 }
 
-void crop_refvsr_decoded(const RefvsrFraming& f, std::span<const float> orig_audio, int orig_audio_samples,
-                         int orig_audio_rate, engine::Decoded& decoded) {
-  if (!f.active || decoded.frames.empty()) return;
-  CanvasState cv;
-  cv.active = true, cv.refvsr_framing = f;
-  if (!orig_audio.empty() && orig_audio_samples > 0 && orig_audio_rate > 0) {
-    cv.audio.assign(orig_audio.begin(), orig_audio.end());
-    cv.audio_samples = orig_audio_samples, cv.audio_rate = orig_audio_rate, cv.encode_audio_locked = true;
-  }
-  composite_canvas(cv, {}, decoded);
-}
-
 plan::Settings stage2_attention(const model::Options& opts, const plan::Settings& base) noexcept {
   plan::Settings out = base;
   if (opts.latent_upscaler.stage2_spark_warmup) {

@@ -209,8 +209,6 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
                                const SwiGLUBranch* branches = nullptr, int branch_count = 0,
                                __nv_bfloat16* act_out = nullptr);
 
-void quantize_residual_weight(const float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
-                              __half* w_scale_nk, cudaStream_t stream, int group = default_group_size);
 void add_dequant_residual_weight(float* residual, int rows, int cols, const std::uint8_t* q_weight,
                                  const __half* w_scale_nk, cudaStream_t stream, int group = default_group_size);
 }

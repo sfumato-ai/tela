@@ -986,11 +986,18 @@ void test_refvsr_framing_and_ref_sizing() {
     dec.audio.assign(std::size_t(32000) * 2, 0.25f);
     dec.audio_rate = 32000;
     std::vector<float> orig_pcm(std::size_t(48000) * 2, 0.5f);
-    models::h3::crop_refvsr_decoded(f_tiny, orig_pcm, 48000, 48000, dec);
+    models::h3::CanvasState cv;
+    cv.active = true;
+    cv.refvsr_framing = f_tiny;
+    cv.audio = orig_pcm;
+    cv.audio_samples = 48000;
+    cv.audio_rate = 48000;
+    cv.encode_audio_locked = true;
+    models::h3::composite_canvas(cv, {}, dec);
     require(dec.frame_count == 6 && dec.width == 20 && dec.height == 16 && dec.frames[0] == 123,
-            "crop_refvsr_decoded crops spatial + trims frames");
+            "composite_canvas crops spatial + trims frames for RefVSR");
     require(dec.audio_rate == 48000 && dec.audio.size() == std::size_t(12000) * 2 && dec.audio[0] == 0.5f,
-            "crop_refvsr_decoded restores original PCM trimmed to orig_frames");
+            "composite_canvas restores original PCM trimmed to orig_frames");
   }
 }
 

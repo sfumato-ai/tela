@@ -694,40 +694,29 @@ void test_seppia_elastic_vmm(std::mt19937& random) {
   require(moved.reserved() == 0 && moved.mapped() == 0 && moved.used() == 0, "release frees VA and pages");
 }
 
-void test_wave_d4_fallback_heap_and_sliced_pinning(std::mt19937& random) {
-  auto stream = tela::gpu::Stream::create(false, true);
-  tela::Heap fb = tela::Heap::make_fallback();
-  fb.reserve(16 * MiB);
-  require(fb.is_fallback() && fb.reserved() == 16 * MiB && fb.mapped() == 0,
-          "Heap::make_fallback reserve establishes fallback backing with mapped == 0");
-  constexpr std::size_t words = (2 * MiB) / 4;
-  Buffer b0{static_cast<std::uint32_t*>(fb.alloc(words * 4)), words, std::uint32_t(random())};
-  require(fb.mapped() >= words * 4, "fallback heap alloc advances mapped()");
-  fill(stream, b0);
-  CUDA_CHECK(cudaStreamSynchronize(stream));
-  require_pattern(b0, "fallback heap alloc pattern");
-  fb.reset();
-  require(fb.used() == 0 && fb.is_fallback(), "fallback heap reset preserves fallback mode");
-  fb.release();
-  require(fb.reserved() == 0 && fb.mapped() == 0, "fallback heap release frees cudaMalloc buffer");
-
+void test_wave_d4_sliced_pinning() {
   const std::size_t pins_before = tela::Pinned::total_pinned_bytes();
   {
     const auto plan = tela::cuda::plan_pin_slices(6 * MiB, 4096, 2 * MiB);
     require(plan.size() == 3 && plan[0].bytes == 2 * MiB && plan[2].offset_bytes == 4 * MiB,
             "plan_pin_slices splits 6 MiB into 3x2 MiB slices");
-    std::optional<tela::cuda::SlicedPinnedHost> sliced = tela::cuda::SlicedPinnedHost::try_create(6 * MiB, 0, nullptr);
-    require(sliced.has_value() && sliced->is_pinned() && sliced->size() == 6 * MiB && sliced->slice_count() >= 1,
-            "SlicedPinnedHost::try_create pins host buffer");
-    for (std::size_t s = 0; s < sliced->slice_count(); ++s) {
-      require(sliced->slice_device_ptr(s) != nullptr, "each registered slice exposes a device pointer");
-    }
-    require(tela::Pinned::total_pinned_bytes() >= pins_before + 6 * MiB,
-            "SlicedPinnedHost accounts total pinned bytes");
-    sliced->reset();
-    require(!sliced->is_pinned() && tela::Pinned::total_pinned_bytes() == pins_before,
-            "SlicedPinnedHost::reset restores pinned accounting");
+    auto* raw = static_cast<std::byte*>(tela::os::alloc_host(6 * MiB));
+    std::vector<tela::cuda::PinSlice> slices;
+    std::vector<void*> dev_ptrs;
+    require(tela::cuda::SlicedPinnedHost::register_slices(
+                raw, 6 * MiB, cudaHostRegisterPortable | cudaHostRegisterMapped, slices, &dev_ptrs) &&
+                !slices.empty() && dev_ptrs.size() == slices.size(),
+            "SlicedPinnedHost::register_slices pins host buffer");
+    for (void* dp : dev_ptrs) require(dp != nullptr, "each registered slice exposes a device pointer");
+    tela::cuda::SlicedPinnedHost::unregister_slices(raw, slices);
+    require(slices.empty(), "SlicedPinnedHost::unregister_slices clears slice list");
+    tela::os::free_host(raw, 6 * MiB);
+
+    tela::Pinned pinned(6 * MiB, 0, nullptr);
+    require(pinned.is_pinned() && pinned.size() == 6 * MiB, "Pinned(6 MiB) pins host buffer");
+    require(tela::Pinned::total_pinned_bytes() >= pins_before + 6 * MiB, "Pinned accounts total pinned bytes");
   }
+  require(tela::Pinned::total_pinned_bytes() == pins_before, "Pinned destructor restores pinned accounting");
 
   EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
   tela::os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
@@ -757,6 +746,6 @@ int main() {
     test_unpinned_evict_park_restore(random);
     test_deferred_reserve_align_and_restore(random);
     test_seppia_elastic_vmm(random);
-    test_wave_d4_fallback_heap_and_sliced_pinning(random);
+    test_wave_d4_sliced_pinning();
   });
 }

@@ -1,3 +1,4 @@
+#include "common/test_kernels.h"
 #include "common/test_support.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -109,7 +110,7 @@ void check_accumulate_col_sq_bf16(Rng& rng, int rows, int cols) {
   const DeviceBuf<__nv_bfloat16> d_x(x_host);
   DeviceBuf<double> d_sq(static_cast<std::size_t>(cols));
   CUDA_CHECK(cudaMemset(d_sq.ptr, 0, static_cast<std::size_t>(cols) * sizeof(double)));
-  text_encoder::detail::accumulate_col_sq_bf16(d_x.ptr, rows, cols, d_sq.ptr, 0);
+  test_kernels::accumulate_col_sq_bf16(d_x.ptr, rows, cols, d_sq.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   const auto got = d_sq.download();
   double max_rel = 0.0;

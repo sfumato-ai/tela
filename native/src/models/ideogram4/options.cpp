@@ -1,5 +1,6 @@
 #include "models/ideogram4/options.h"
 
+#include "core/bf16.h"
 #include "core/check.h"
 #include "core/log.h"
 #include "core/os.h"
@@ -444,15 +445,7 @@ std::vector<float> logit_normal_schedule(int height, int width, int steps, doubl
   return ts;
 }
 
-float bf16_round_f32(float x) noexcept {
-  std::uint32_t u = 0;
-  std::memcpy(&u, &x, sizeof(u));
-  if ((u & 0x7fffffffu) <= 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
-  u &= 0xffff0000u;
-  float out = 0.0f;
-  std::memcpy(&out, &u, sizeof(out));
-  return out;
-}
+float bf16_round_f32(float x) noexcept { return bf16::to_f32(bf16::from_f32(x)); }
 
 std::vector<__nv_bfloat16> build_sinusoidal_embeddings(std::span<const float> t_values, int emb_dim) {
   if (emb_dim <= 0 || (emb_dim % 2) != 0) {
