@@ -337,19 +337,24 @@ void test_scoped_verify_opaque_isolation_and_gate_upgrade() {
 
   ledger.verify(std::array{k_gpu0, k_proc0});
 
+  bool ran_op = false;
   bool opaque_saw_gpu0 = false;
   try {
     ledger.opaque(
         [] {},
         [](const Limit& lim) -> std::optional<Reading> {
           if (lim.resource == k_gpu0) return Reading{.free_bytes = 512};
-          return Reading{.free_bytes = 512, .used_bytes = 300};
+          return Reading{.free_bytes = 512, .used_bytes = 64};
         },
-        [] { throw Exhausted(k_gpu0, "gpu oom", Shortfall{64, 0}, 64); }, k_gpu0);
+        [&] {
+          ran_op = true;
+          throw Exhausted(k_gpu0, "gpu oom", Shortfall{64, 0}, 64);
+        },
+        k_gpu0);
   } catch (const Exhausted& e) {
-    opaque_saw_gpu0 = (e.resource == k_proc0 || e.resource == k_gpu0);
+    opaque_saw_gpu0 = (e.resource == k_gpu0);
   }
-  require(opaque_saw_gpu0, "scoped opaque(k_gpu0) never masks device exhaustion with unrelated ram");
+  require(ran_op && opaque_saw_gpu0, "scoped opaque(k_gpu0) runs op and never masks device exhaustion with unrelated ram");
 
   std::optional<std::size_t> observed_cap;
   {
