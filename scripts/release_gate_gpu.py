@@ -359,7 +359,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         required_slots=("relayvsr_clip_short_audio",),
         args=("-i", "{relayvsr_clip_short_audio}", "--upscaler", "relayvsr:quant=int8", "--seed", "42"),
         quant="upscaler=int8", lora_mode="none", spark="n/a", decode_mode="full_mux",
-        min_vram_gib=8, resident_min_vram_gib=12, expected_frames=48, audio_mode="forced", xfail_until_wave=2,
+        min_vram_gib=8, resident_min_vram_gib=12, expected_frames=None, audio_mode="forced", xfail_until_wave=2,
     ),
     _spec(
         "relayvsr_x2_long_audio", family="relayvsr", tiers=("release",),
@@ -367,7 +367,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         required_slots=("relayvsr_clip_long_audio",),
         args=("-i", "{relayvsr_clip_long_audio}", "--upscaler", "relayvsr:quant=int8", "--seed", "42"),
         quant="upscaler=int8", lora_mode="none", spark="n/a", decode_mode="full_mux",
-        min_vram_gib=8, resident_min_vram_gib=12, expected_frames=48, audio_mode="forced",
+        min_vram_gib=8, resident_min_vram_gib=12, expected_frames=None, audio_mode="forced",
     ),
     _spec(
         "relayvsr_x2_tight_vram", family="relayvsr", tiers=("release",),
@@ -375,7 +375,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         required_slots=("relayvsr_clip_short_audio",),
         args=("-i", "{relayvsr_clip_short_audio}", "--upscaler", "relayvsr:quant=int8", "--vram-budget", "8gb", "--seed", "42"),
         quant="upscaler=int8", lora_mode="none", spark="n/a", vram_budget="8gb", decode_mode="full_mux",
-        min_vram_gib=8, resident_min_vram_gib=12, expected_frames=48, audio_mode="forced", xfail_until_wave=2,
+        min_vram_gib=8, resident_min_vram_gib=12, expected_frames=None, audio_mode="forced", xfail_until_wave=2,
     ),
     _spec(
         "seedvr2_x2_canonical", family="seedvr2", tiers=("release",),
@@ -828,6 +828,47 @@ def compute_frame_metrics_rgb24(
         out["laplacian_ratio_vs_baseline"] = round(lap_ratio, 4)
 
     return out
+
+
+def _probe_video_frame_count(media_path: Path) -> int | None:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not media_path.is_file():
+        return None
+    proc = subprocess.run(
+        [
+            ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0",
+            "-show_entries", "stream=nb_read_frames", "-of", "json", str(media_path),
+        ],
+        capture_output=True, text=True, timeout=60.0, check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        streams = (json.loads(proc.stdout) or {}).get("streams") or []
+    except json.JSONDecodeError:
+        return None
+    if not streams:
+        return None
+    raw = str(streams[0].get("nb_read_frames", ""))
+    return int(raw) if raw.isdigit() else None
+
+
+def _resolve_expected_frames(spec: dict[str, Any], manifest: dict[str, Any]) -> int | None:
+    exp = spec.get("expected_frames")
+    if exp is not None:
+        return int(exp)
+    args = spec.get("args") or ()
+    for i, tok in enumerate(args):
+        if tok == "-i" and i + 1 < len(args):
+            m = re.fullmatch(r"\{([A-Za-z0-9_]+)\}", str(args[i + 1]))
+            if m:
+                slot = m.group(1)
+                p = manifest.get(slot)
+                if p is None and isinstance(manifest.get("assets"), dict):
+                    p = manifest["assets"].get(slot)
+                if p is not None:
+                    return _probe_video_frame_count(Path(p))
+    return None
 
 
 def probe_media_integrity(
@@ -1549,7 +1590,7 @@ def run_case(
     if media_p := plan.get("media_path"):
         media_info = probe_media_integrity(
             Path(media_p),
-            expected_frames=spec.get("expected_frames"),
+            expected_frames=_resolve_expected_frames(spec, manifest),
             fps=float(spec.get("fps", 24.0)),
             audio_mode=str(spec.get("audio_mode", "none")),
         )

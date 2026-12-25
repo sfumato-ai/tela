@@ -493,6 +493,22 @@ class ReleaseGateGpuTest(unittest.TestCase):
         for bad in ("cuda_graph=OFF(capture_failed)", "cuda_graph=OFF(low_vram)", "heap_parks=1 (vram)"):
             self.assertTrue(rg.evaluate_case_floors("A3_h3_ugc_cara_quant_parity", {"perf_warns": [bad]}))
 
+        # RelayVSR cases dynamically resolve expected_frames from their -i input clip (never hardcoded 48).
+        seen_paths: list[Path] = []
+        orig_probe = rg._probe_video_frame_count
+        try:
+            rg._probe_video_frame_count = lambda p: (seen_paths.append(p), 73)[1]  # type: ignore[assignment]
+            for cid, slot in (
+                ("relayvsr_x2_short_audio", "relayvsr_clip_short_audio"),
+                ("relayvsr_x2_long_audio", "relayvsr_clip_long_audio"),
+                ("relayvsr_x2_tight_vram", "relayvsr_clip_short_audio"),
+            ):
+                self.assertIsNone(by_id[cid]["expected_frames"])
+                self.assertEqual(rg._resolve_expected_frames(by_id[cid], manifest), 73)
+                self.assertEqual(seen_paths[-1], manifest[slot])
+        finally:
+            rg._probe_video_frame_count = orig_probe
+
 
 if __name__ == "__main__":
     unittest.main()
