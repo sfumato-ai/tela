@@ -32,6 +32,8 @@ std::uint64_t hash_weights(const Model& model) {
   mix(static_cast<std::uint64_t>(model.heap.mapped()));
   mix(static_cast<std::uint64_t>(model.branch_heap.base_address()));
   mix(static_cast<std::uint64_t>(model.branch_heap.mapped()));
+  mix(static_cast<std::uint64_t>(model.controlnet ? model.controlnet->heap.base_address() : 0));
+  mix(static_cast<std::uint64_t>(model.controlnet ? model.controlnet->heap.mapped() : 0));
   mix(model.weights.branch_generation);
   mix_ptr(model.weights.io.video_patch);
   mix_ptr(model.weights.io.audio_patch);
@@ -208,7 +210,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
       const std::size_t lc_vram = model.liteca_cache ? model.liteca_cache->vram_bytes() : 0;
       const std::size_t owned = vram::sat_add(
           vram::sat_add(model.heap.mapped(), model.branch_heap.mapped()),
-          vram::sat_add(model.arena.capacity(), lc_vram));
+          vram::sat_add(vram::sat_add(model.arena.capacity(), lc_vram), controlnet::mapped_bytes(model)));
       const std::size_t proc_used = std::max(owned, cuda::self_used_bytes(dev));
       const std::size_t avail =
           model.vram_budget > 0 ? std::min(info->free_bytes, vram::sat_sub(model.vram_budget, proc_used))
