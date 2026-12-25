@@ -558,15 +558,20 @@ void run_h3_windowed(vk::Context& ctx, vk_ops::Kernels& ops, const h3_vk::Dit& d
       wcfg.mask_video.clear();
       wcfg.clean_audio.clear();
       wcfg.mask_audio.clear();
-      wcfg.on_step_x0 = {};
-      if (scfg.on_block) {
+      if (scfg.on_block || scfg.on_step_x0) {
         const int total_units = static_cast<int>(windows.size()) * n_steps;
         const int unit_base = static_cast<int>(wi) * schedule.seq_steps;
-        wcfg.on_block = [&, unit_base, total_units](int st, int, int blk, int blks) {
-          scfg.on_block(unit_base + st, total_units, blk, blks);
-        };
-      } else {
-        wcfg.on_block = {};
+        if (scfg.on_block) {
+          wcfg.on_block = [&, unit_base, total_units](int st, int, int blk, int blks) {
+            scfg.on_block(unit_base + st, total_units, blk, blks);
+          };
+        }
+        if (scfg.on_step_x0) {
+          wcfg.on_step_x0 = [&, unit_base, total_units](int st, int, const float* den, int vt, int vh, int vw,
+                                                         double sms) {
+            scfg.on_step_x0(unit_base + st, total_units, den, vt, vh, vw, sms);
+          };
+        }
       }
 
       if (has_base_v_mask) {
