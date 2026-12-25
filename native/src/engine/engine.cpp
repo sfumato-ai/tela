@@ -1,5 +1,6 @@
 #include "engine/engine_internal.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
@@ -691,15 +692,13 @@ void render_stream(tela_engine& e, const tela_inputs& in, const RenderIO& io, te
       std::vector<std::uint8_t>().swap(xfer.frames);
     }
 
-    std::size_t free_before = 0, total_vram = 0;
-    const bool has_before = (cudaMemGetInfo(&free_before, &total_vram) == cudaSuccess);
-
     const int dev = e.options.device;
+    const auto before_vram = cuda::try_device_vram_info(dev);
     const std::size_t base_bytes = e.pipeline->vram_mapped_bytes();
-    const std::size_t post_park_vram = vram::usable_bytes_or_fallback(dev, base_bytes, e.options.vram_budget_bytes);
+    const std::size_t post_park_vram = vram::usable_bytes(dev, base_bytes, e.options.vram_budget_bytes);
     const std::size_t up_host_need =
         vram::sat_sub(static_cast<std::size_t>(e.upscaler_ckpt_bytes), post_park_vram);
-    const os::HostBudget budget = vram::probe_host_budget(dev);
+    const os::HostBudget budget = cuda::probe_host_budget(dev);
     bool hard_deload =
         e.options.is_oneshot ||
         os::plan_host_tier(vram::sat_add(base_bytes, up_host_need), 0, budget) == os::HostTier::disk;
@@ -707,7 +706,7 @@ void render_stream(tela_engine& e, const tela_inputs& in, const RenderIO& io, te
       e.pipeline->free_vram(e.stream);
       gpu::sync_setup(e.stream);
       if (e.upscaler_spec.min_vram_bytes > 0 &&
-          vram::usable_bytes_or_fallback(dev, 0, e.options.vram_budget_bytes) < e.upscaler_spec.min_vram_bytes) {
+          vram::usable_bytes(dev, 0, e.options.vram_budget_bytes) < e.upscaler_spec.min_vram_bytes) {
         hard_deload = true;
       }
     }
@@ -717,12 +716,12 @@ void render_stream(tela_engine& e, const tela_inputs& in, const RenderIO& io, te
       gpu::sync_setup(e.stream);
     }
 
-    std::size_t free_after = 0;
-    if (has_before && cudaMemGetInfo(&free_after, &total_vram) == cudaSuccess) {
-      const std::size_t freed_mib = (free_after > free_before) ? ((free_after - free_before) >> 20) : 0;
+    if (const auto after_vram = cuda::try_device_vram_info(dev); before_vram && after_vram) {
+      const std::size_t freed_mib =
+          (after_vram->free_bytes > before_vram->free_bytes) ? ((after_vram->free_bytes - before_vram->free_bytes) >> 20) : 0;
       log("upscaler",
           std::format("deloaded base generator ({}): upscaler_deload_base_mib={} free_vram_mib={}",
-                      hard_deload ? "release_vram" : "free_vram", freed_mib, free_after >> 20));
+                      hard_deload ? "release_vram" : "free_vram", freed_mib, after_vram->free_bytes >> 20));
     }
 
     if (e.cancelled.load(std::memory_order_acquire)) throw std::runtime_error("cancelled");

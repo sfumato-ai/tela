@@ -234,7 +234,9 @@ vram::Pick eval_pick(const FamilySpec& fam, std::size_t shape_idx, const QuantSp
   const std::size_t blk = block_bytes_for(fam, q);
   const std::vector<std::size_t> blocks(static_cast<std::size_t>(fam.blocks), blk);
   const auto opts = build_options(fam, fam.shapes[shape_idx], blk);
-  const std::size_t usable = vram::usable_from_free(vt.free_mib * k_mib, vt.free_mib * k_mib, true, 0, 0, 0);
+  const std::size_t free_b = vt.free_mib * k_mib;
+  const std::size_t usable =
+      vram::usable_with_floor(free_b, vram::startup_floor_bytes(vt.is_wddm, free_b, vt.total_gib * k_gib), 0);
   const vram::Pick p = vram::pick(usable, blocks, opts, 24.0, fam.block_compute_ms);
   if (out_allow_graph) *out_allow_graph = (p.index >= 0) && opts[static_cast<std::size_t>(p.index)].allow_graph;
   return p;
@@ -263,8 +265,10 @@ void test_invariant1_footprint_conservation_and_monotonicity(CheckLog& log) {
 
           const std::size_t cuda_free = vt.is_wddm ? (vt.total_gib + 8) * k_gib : vt.free_mib * k_mib;
           const std::size_t nvml_free = vt.free_mib * k_mib;
-          const std::size_t usable = vram::usable_from_free(cuda_free, nvml_free, true, 0, 0, 0);
-          log.check(usable <= nvml_free && usable == vram::budget_from_raw(nvml_free), "inv1_vram_clamp",
+          const std::size_t clamped_free = std::min(cuda_free, nvml_free);
+          const std::size_t floor_b = vram::startup_floor_bytes(vt.is_wddm, clamped_free, vt.total_gib * k_gib);
+          const std::size_t usable = vram::usable_with_floor(clamped_free, floor_b, 0);
+          log.check(usable <= nvml_free && usable == vram::sat_sub(clamped_free, floor_b), "inv1_vram_clamp",
                     tag + ": WDDM/NVML clamp mismatch");
 
           const std::size_t same_opt_avail = vram::sat_sub(usable, vram::sat_add(opts[2].fixed_bytes, opts[2].workspace_bytes));

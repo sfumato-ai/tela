@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/log.h"
@@ -315,7 +316,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     dit_.set_cancel_flag(cancel_flag_);
     vae_.set_cancel_flag(cancel_flag_);
 
-    const std::size_t usable = vram::usable_bytes_or_fallback(device_, 0, plan.vram_budget_bytes);
+    const std::size_t usable = vram::usable_bytes(device_, 0, plan.vram_budget_bytes);
     const std::size_t est_dit = Ideogram4Dit::estimate_vram_bytes(plan.arch, plan.target_format);
     const std::size_t te_est =
         text_encoder::estimate_vram_bytes(plan.te_precision, 512, 0, 0, plan.vram_budget_bytes, false, plan.te_cfg);
@@ -510,7 +511,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
         const std::size_t peer_ram = dit_.host_shadow_bytes();
         const std::size_t extra_ram =
             (te_ram > 0) ? peer_ram : vram::sat_add(text_encoder::estimate_host_bytes(te_path_, te_precision_), peer_ram);
-        os::HostBudget hb = vram::probe_host_budget(device_);
+        os::HostBudget hb = cuda::probe_host_budget(device_);
         if (hb.total_bytes > 0) {
           const std::size_t k_hyst = std::min(std::size_t(256) << 20, os::host_reserve_bytes(hb.total_bytes) / 2);
           hb.avail_bytes = vram::sat_add(hb.avail_bytes, k_hyst);
@@ -801,7 +802,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
         sample_peak();
         dec_lat_arena.release();
         const std::size_t free_after_dec =
-            vram::usable_bytes_or_fallback(device_, vram_mapped_bytes(), vram_budget_bytes_, vram_mapped_bytes());
+            vram::usable_bytes(device_, vram_mapped_bytes(), vram_budget_bytes_, vram_mapped_bytes());
         if (is_oneshot_ || free_after_dec < (std::size_t(1) << 30)) {
           vae_.release_decoder();
         }
@@ -888,7 +889,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
   std::size_t stage_usable_bytes(Stage stage) const {
     const std::size_t total_mapped = vram_mapped_bytes();
     const std::size_t peer_mapped = vram::sat_sub(total_mapped, stage_owned_bytes(stage));
-    return vram::usable_bytes_or_fallback(device_, total_mapped, vram_budget_bytes_, peer_mapped);
+    return vram::usable_bytes(device_, total_mapped, vram_budget_bytes_, peer_mapped);
   }
 
   std::size_t remaining_budget_for(Stage stage) const noexcept {

@@ -478,7 +478,7 @@ std::vector<float> SeedVr2Vae::encode(const std::uint8_t* rgb_u8, int t_in, int 
   const int w_lat = w_pad / 8;
 
   const std::size_t usable =
-      vram::usable_bytes_or_fallback(device_, scratch_.capacity() + cache_arena_.capacity(), vram_budget_bytes);
+      vram::usable_bytes(device_, scratch_.capacity() + cache_arena_.capacity(), vram_budget_bytes);
   const std::size_t tile_budget = (usable * 88) / 100;
   auto exact_enc_bytes = [&](int th, int tw, int s_lat) noexcept -> std::size_t {
     const int fp = (t_pad == 1) ? 1 : std::min(t_pad, s_lat * 4 + 1);
@@ -731,7 +731,7 @@ std::vector<float> SeedVr2Vae::decode(const float* lat_cthw, int t_lat, int h_la
   TELA_CHECK(t_out <= t_pix_pad && h_out <= h_pad && w_out <= w_pad, "seedvr2 vae::decode: crop exceeds decoded size");
 
   const std::size_t usable =
-      vram::usable_bytes_or_fallback(device_, scratch_.capacity() + cache_arena_.capacity(), vram_budget_bytes);
+      vram::usable_bytes(device_, scratch_.capacity() + cache_arena_.capacity(), vram_budget_bytes);
   const std::size_t tile_budget = (usable * 88) / 100;
   const int slice_lat = 1;
   const int f_peak = (t_lat == 1) ? 1 : std::min(t_pix_pad, slice_lat * 4 + 1);

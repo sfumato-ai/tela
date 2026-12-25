@@ -707,7 +707,7 @@ std::vector<float> AutoEncoder::encode(const std::uint8_t* rgb_u8, int height, i
   throw_if_cancelled(cancel_flag_);
 
   const std::size_t usable =
-      vram::usable_bytes_or_fallback(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
+      vram::usable_bytes(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
   const std::size_t est_bytes = encode_scratch_estimate(height, width, cfg_.ch);
   const bool need_tile = (std::int64_t(height) * width > k_max_untiled_pixels) || (est_bytes > usable);
   if (!need_tile) return encode_tile(rgb_u8, height, width, stream);
@@ -762,7 +762,7 @@ std::vector<std::uint8_t> AutoEncoder::decode(const float* z_chw, int latent_h, 
 
   const int height = latent_h * 8, width = latent_w * 8;
   const std::size_t usable =
-      vram::usable_bytes_or_fallback(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
+      vram::usable_bytes(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
   const std::size_t est_bytes = decode_scratch_estimate(height, width, cfg_.ch);
   const bool need_tile = (std::int64_t(height) * width > k_max_untiled_pixels) || (est_bytes > usable);
   if (!need_tile) return decode_tile(z_chw, false, latent_h, latent_w, stream);
@@ -822,7 +822,7 @@ std::vector<std::uint8_t> AutoEncoder::decode_device(const float* z_chw_dev, int
 
   const int height = latent_h * 8, width = latent_w * 8;
   const std::size_t usable =
-      vram::usable_bytes_or_fallback(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
+      vram::usable_bytes(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
   const std::size_t est_bytes = decode_scratch_estimate(height, width, cfg_.ch);
   const bool need_tile = (std::int64_t(height) * width > k_max_untiled_pixels) || (est_bytes > usable);
   if (!need_tile) return decode_tile(z_chw_dev, true, latent_h, latent_w, stream);

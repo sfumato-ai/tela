@@ -2,6 +2,7 @@
 #include "models/h3/controlnet.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
@@ -613,7 +614,7 @@ void run_dwd_head(Model& model, const Request& request, const DwdCapture& captur
       SolH3DWDHead::working_set_bytes(request.dwd_adapter, request.video_t, request.video_h, request.video_w);
   int dev = model.heap.device();
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
-  const std::size_t usable = vram::usable_bytes_or_fallback(dev, 0, model.vram_budget);
+  const std::size_t usable = vram::usable_bytes(dev, 0, model.vram_budget);
   if (usable < vram::sat_add(dwd_need, std::size_t(256) << 20)) {
     if (model.is_oneshot) {
       if (stream) gpu::sync_setup(stream);
@@ -1061,7 +1062,7 @@ DitPlanChoice pick_dit_plan(const Model& model, const DitShape& shape, const Req
     const std::size_t existing_host = model.liteca_cache ? model.liteca_cache->host_bytes() : 0;
     const std::size_t extra_host = vram::sat_sub(liteca_host_bytes(m_va, lc_rank, has_cfg), existing_host);
     const os::HostTier host_tier =
-        os::plan_host_tier(extra_host, extra_host, vram::probe_host_budget(model.heap.device()));
+        os::plan_host_tier(extra_host, extra_host, cuda::probe_host_budget(model.heap.device()));
     if (host_tier != os::HostTier::disk) {
       DitPlanPick host_plan = eval_for(true, false);
       const H3Mode* vram_mode =
@@ -1199,9 +1200,10 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
                     double(model.branch_heap.mapped()) / (1024.0 * 1024.0)));
   }
 
+  const std::size_t steady_floor = vram::steady_floor_bytes(model.profile.facts.is_wddm, model.profile.facts.vram);
   const std::size_t peak_mib =
       (keep_bytes + branch_keep + controlnet::mapped_bytes(model) + model.arena.capacity() +
-       plan.extra_vram[std::size_t(chosen_idx)] + vram::k_ctx_overhead_bytes) >> 20;
+       plan.extra_vram[std::size_t(chosen_idx)] + steady_floor) >> 20;
   perf::state().set_field(
       "vram_plan",
       std::format("resident={}/{},ring={},qkv_chunk={},head_groups={},branch_stream={},peak_mib={}",
@@ -1522,7 +1524,8 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
         if (has_control) extra += controlnet::buffer_bytes(rows, floats);
         return extra + guidance_bytes;
       });
-  return {c.plan.picked.index >= 0, c.plan.picked.peak_bytes + vram::k_ctx_overhead_bytes};
+  const std::size_t floor_bytes = vram::steady_floor_bytes(model.profile.facts.is_wddm, model.profile.facts.vram);
+  return {c.plan.picked.index >= 0, vram::sat_add(c.plan.picked.peak_bytes, floor_bytes)};
 }
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,

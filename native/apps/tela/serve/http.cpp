@@ -1,6 +1,7 @@
 #include "serve/internal.h"
 
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/fetch.h"
 #include "core/os.h"
 #include "engine/media.h"
@@ -148,12 +149,8 @@ std::string strip_ansi_escapes(std::string_view s) {
 void handle_signal(int) { g_stop.store(true, std::memory_order_release); }
 
 std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
-  std::size_t free_b = 0, total_b = 0;
-  if (cudaSetDevice(device) != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-    (void)cudaGetLastError();
-    return {0, 0};
-  }
-  return {free_b >> 20, total_b >> 20};
+  if (const auto info = cuda::try_device_vram_info(device)) return {info->free_bytes >> 20, info->total_bytes >> 20};
+  return {0, 0};
 }
 
 struct ServerState {

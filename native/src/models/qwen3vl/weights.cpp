@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -186,7 +187,7 @@ void run_parallel(int num_threads, std::size_t count, Fn&& fn) {
 }
 
 bool should_pin_host(std::size_t extra_ram_bytes, std::size_t extra_pin_bytes) noexcept {
-  return os::plan_host_tier(extra_ram_bytes, extra_pin_bytes, vram::probe_host_budget()) == os::HostTier::host_pinned;
+  return os::plan_host_tier(extra_ram_bytes, extra_pin_bytes, cuda::probe_host_budget()) == os::HostTier::host_pinned;
 }
 
 class Placer {
@@ -1198,7 +1199,7 @@ template <class PackLayerFn>
 bool load_packed_layers(const Safetensors& checkpoint, const Config& cfg, int v_pieces, const PieceLayout& lay,
                         const PackedCacheSpec& spec, const fs::path& spill_dir, bool allow_pin, const char* pack_tag,
                         Host& host, PackLayerFn&& pack_layer, std::size_t peer_host_need_bytes = 0) {
-  if (os::plan_host_tier(vram::sat_add(lay.total, peer_host_need_bytes), 0, vram::probe_host_budget()) ==
+  if (os::plan_host_tier(vram::sat_add(lay.total, peer_host_need_bytes), 0, cuda::probe_host_budget()) ==
       os::HostTier::disk) {
     if (auto mf = PackedLayerCache::open_mapped(spec, lay.total)) {
       bind_packed_cache(host, lay, std::move(mf));

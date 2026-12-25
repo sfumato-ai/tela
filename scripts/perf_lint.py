@@ -47,15 +47,7 @@ RAW_SM_DISPATCH_ALLOWED_FILES = {
 }
 RAW_SM_DISPATCH_LEGACY_ALLOWLIST: dict[str, int] = {}
 RAW_MEM_GET_INFO_ALLOWED_PREFIXES = ("native/src/core/",)
-RAW_MEM_GET_INFO_LEGACY_ALLOWLIST: dict[str, int] = {
-    "native/src/engine/engine.cpp": 2,
-    "native/src/models/common/vram.cpp": 2,
-    "native/src/models/h3/dit_graph.cpp": 1,
-    "native/apps/bench/roofline.cu": 1,
-    "native/apps/tela/doctor.h": 1,
-    "native/apps/tela/preview.cpp": 1,
-    "native/apps/tela/serve/http.cpp": 1,
-}
+RAW_MEM_GET_INFO_LEGACY_ALLOWLIST: dict[str, int] = {}
 MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "native/src/lora/keys.cpp": 1,
     "native/src/models/common/horizon_basis.cu": 1,

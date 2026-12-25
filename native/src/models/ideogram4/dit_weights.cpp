@@ -354,7 +354,7 @@ vram::RingPlan Ideogram4Dit::plan_ring(std::size_t vram_budget_bytes, std::size_
   const std::size_t owned = vram::sat_add(vram_mapped_bytes(), peer_vram_bytes);
   const std::size_t fixed =
       vram::sat_add(peer_vram_bytes, vram::sat_add(fixed_weight_bytes(), estimate_workspace_bytes(arch_, l_total)));
-  const std::size_t usable = vram::usable_bytes_or_fallback(device_, owned, vram_budget_bytes, fixed);
+  const std::size_t usable = vram::usable_bytes(device_, owned, vram_budget_bytes, fixed);
   return vram::pick_ring_plan(usable, blk_bytes_list, max_blk, 24.0, 2.5);
 }
 

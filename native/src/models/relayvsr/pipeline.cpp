@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/os.h"
@@ -160,7 +161,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
     dit_.set_cancel_flag(cancel_flag_);
     vae_.set_cancel_flag(cancel_flag_);
 
-    const std::size_t usable = vram::usable_bytes_or_fallback(device_, 0, plan.vram_budget_bytes);
+    const std::size_t usable = vram::usable_bytes(device_, 0, plan.vram_budget_bytes);
     const std::size_t elem_bytes = (plan.target_format == linear::Format::int8) ? 1u : 2u;
     const std::size_t per_blk =
         (8u * std::size_t(plan.arch.dim) * plan.arch.dim + 2u * std::size_t(plan.arch.dim) * plan.arch.ffn_dim) *
@@ -311,7 +312,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
 
     throw_if_cancelled(cancel_flag_);
     if (vae_.is_loaded() &&
-        (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) <
+        (is_oneshot_ || vram::usable_bytes(device_, 0, vram_budget_bytes_) <
                             vram::sat_add(dit_.host_bytes(), std::size_t(512) << 20)))
       vae_.release_vram();
     if (!dit_.is_loaded()) {
@@ -390,8 +391,8 @@ class RelayVsrPipeline final : public engine::Pipeline {
     const std::size_t vae_need = vram::sat_add(vae_file_bytes, std::size_t(768) << 20);
     if (is_oneshot_) {
       dit_.release_vram();
-    } else if (vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < vae_need) {
-      if (os::plan_host_tier(dit_.host_bytes(), 0, vram::probe_host_budget(device_)) == os::HostTier::disk)
+    } else if (vram::usable_bytes(device_, 0, vram_budget_bytes_) < vae_need) {
+      if (os::plan_host_tier(dit_.host_bytes(), 0, cuda::probe_host_budget(device_)) == os::HostTier::disk)
         dit_.release_vram();
       else if (dit_.free_vram(stream))
         perf::state().record_heap_park("vae_vram");

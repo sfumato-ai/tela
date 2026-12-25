@@ -2,6 +2,7 @@
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_liteca.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
@@ -203,18 +204,16 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
     const std::size_t graph_headroom =
         std::max<std::size_t>(std::size_t(block_count) * (2ull << 20), std::size_t(64) << 20);
     const int dev = current_graph_device(model);
-    gpu::NothrowDeviceGuard dev_guard(dev);
-    std::size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+    if (const auto info = cuda::try_device_vram_info(dev)) {
       const std::size_t lc_vram = model.liteca_cache ? model.liteca_cache->vram_bytes() : 0;
       const std::size_t owned = vram::sat_add(
           vram::sat_add(model.heap.mapped(), model.branch_heap.mapped()),
-          vram::sat_add(vram::sat_add(model.arena.capacity(), lc_vram), vram::k_ctx_overhead_bytes));
+          vram::sat_add(model.arena.capacity(), lc_vram));
+      const std::size_t proc_used = std::max(owned, cuda::self_used_bytes(dev));
       const std::size_t avail =
-          model.vram_budget > 0 ? std::min(free_b, vram::sat_sub(model.vram_budget, owned)) : free_b;
+          model.vram_budget > 0 ? std::min(info->free_bytes, vram::sat_sub(model.vram_budget, proc_used))
+                                : info->free_bytes;
       if (avail < graph_headroom) return {false, perf::k_off_low_vram};
-    } else {
-      (void)cudaGetLastError();
     }
   }
 

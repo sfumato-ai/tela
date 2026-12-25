@@ -1,5 +1,6 @@
 #include "models/h3/pipeline/internal.h"
 
+#include "core/capacity.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/perf.h"
@@ -193,7 +194,7 @@ void release_dit_pins_for_text(const model::Options& opts, model::Model& model, 
   const std::size_t enc_need =
       codecs.has_resident_text() ? 0 : text_encoder::estimate_host_bytes(opts.text_encoder, opts.text_precision);
   if (enc_need > 0 &&
-      os::plan_host_tier(enc_need, enc_need, vram::probe_host_budget(opts.device)) != os::HostTier::host_pinned)
+      os::plan_host_tier(enc_need, enc_need, cuda::probe_host_budget(opts.device)) != os::HostTier::host_pinned)
     release_dit_host_pins(model, stream);
 }
 

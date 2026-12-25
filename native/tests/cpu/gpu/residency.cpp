@@ -102,7 +102,8 @@ void test_cartesian_residency_matrix() {
 
   for (const Workload& w : workloads) {
     for (std::size_t vram_cap : vram_caps) {
-      const std::size_t usable_vram = vram::usable_from_free(vram_cap, vram_cap, true, 0, vram_cap, 0);
+      const std::size_t usable_vram =
+          vram::usable_with_floor(vram_cap, vram::startup_floor_bytes(false, vram_cap, vram_cap), vram_cap);
       const std::size_t dit_tail = vram::sat_sub(w.dit_bytes, usable_vram);
       for (std::size_t ram_cap : ram_caps) {
         const std::size_t reserve = os::host_reserve_bytes(ram_cap);

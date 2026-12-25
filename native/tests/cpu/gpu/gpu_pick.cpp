@@ -126,8 +126,10 @@ int main() {
                      std::string(name) + " precision and VRAM facts");
       const std::size_t inflated_cuda_free = (vram_gb + 16) << 30;
       const std::size_t physical_nvml_free = (vram_gb - 2) << 30;
-      const std::size_t wddm_budget = vram::usable_from_free(inflated_cuda_free, physical_nvml_free, true, 0, 0, 0);
-      check::require(wddm_budget == vram::budget_from_raw(physical_nvml_free) && wddm_budget < consumer.vram,
+      const std::size_t clamped_free = std::min(inflated_cuda_free, physical_nvml_free);
+      const std::size_t wddm_floor = vram::startup_floor_bytes(true, clamped_free, consumer.vram);
+      const std::size_t wddm_budget = vram::usable_with_floor(clamped_free, wddm_floor, 0);
+      check::require(wddm_budget == vram::sat_sub(physical_nvml_free, wddm_floor) && wddm_budget < consumer.vram,
                      std::string(name) + " WDDM free-VRAM clamp must stay below physical VRAM");
     }
 

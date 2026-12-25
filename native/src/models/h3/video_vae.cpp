@@ -5,6 +5,7 @@
 
 #include "core/arena.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
@@ -664,7 +665,8 @@ struct DecodeChoice {
 
 std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_bytes = 0) {
   if (vram_budget == 0) return std::numeric_limits<std::size_t>::max();
-  return vram::usable_bytes_or_fallback(-1, owned_bytes, vram_budget);
+  if (cuda::try_device_vram_info()) return vram::usable_bytes(-1, owned_bytes, vram_budget);
+  return vram::budget_from_raw(vram_budget);
 }
 
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,

@@ -2,6 +2,7 @@
 #include "models/h3/dit_weights_internal.h"
 #include "tela/engine.h"
 
+#include "core/capacity.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/parse.h"
@@ -911,7 +912,7 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
       false, false, expected_branch_bytes, branch_non_block_bytes);
   detail::drain_uploader(l);
   gpu::sync_setup(l.stream);
-  if (os::plan_host_tier(src_owner->total_bytes(), 0, vram::probe_host_budget(model.heap.device())) ==
+  if (os::plan_host_tier(src_owner->total_bytes(), 0, cuda::probe_host_budget(model.heap.device())) ==
       os::HostTier::disk) {
     src_owner->advise_dontneed();
     os::trim_working_set(std::size_t(256) << 20);

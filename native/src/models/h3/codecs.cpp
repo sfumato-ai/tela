@@ -1,5 +1,6 @@
 #include "models/h3/stages.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
@@ -340,12 +341,12 @@ struct Codecs::Impl {
       if (text) text_owned_ram = text_encoder::host_allocated_bytes(*text);
     }
     const std::size_t extra_ram = (text_owned_ram > 0) ? peer : vram::sat_add(text_est_bytes, peer);
-    os::HostBudget b = vram::probe_host_budget(device);
+    os::HostBudget b = cuda::probe_host_budget(device);
     if (warm && b.total_bytes > 0) {
       const std::size_t k_hyst = std::min(std::size_t(256) << 20, os::host_reserve_bytes(b.total_bytes) / 2);
       b.avail_bytes = vram::sat_add(b.avail_bytes, k_hyst);
     }
-    const std::size_t usable_vram = preload ? 0 : vram::usable_bytes_or_fallback(device, 0, budget);
+    const std::size_t usable_vram = preload ? 0 : vram::usable_bytes(device, 0, budget);
     return {vram::eval_codec_retention(extra_ram, b, usable_vram, preload, false), extra_ram, b};
   }
 
@@ -798,7 +799,7 @@ bool Codecs::host_fits_codecs(const CodecPaths& paths) noexcept {
   const std::size_t text_bytes =
       paths.text_encoder.empty() ? 0 : text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
   return os::plan_host_tier(vram::sat_add(text_bytes, paths.peer_host_need_bytes), 0,
-                            vram::probe_host_budget(paths.device)) != os::HostTier::disk;
+                            cuda::probe_host_budget(paths.device)) != os::HostTier::disk;
 }
 
 bool Codecs::has_resident_text() const noexcept { return impl_->has_resident_text(); }
@@ -897,7 +898,7 @@ void Codecs::finish_decode() {
   const bool keep = impl_->can_keep_resident();
   const bool tight_host =
       keep && os::plan_host_tier(std::size_t(512) << 20, std::size_t(512) << 20,
-                                 vram::probe_host_budget(impl_->device)) != os::HostTier::host_pinned;
+                                 cuda::probe_host_budget(impl_->device)) != os::HostTier::host_pinned;
   std::lock_guard<std::mutex> lock(impl_->state_mu);
   if (!keep) {
     impl_->video_dec.reset();
@@ -1327,7 +1328,7 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
     else if (st == Stage::image_dec) total_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
     else if (st == Stage::audio_dec) total_bytes += audio_vae::decode_weight_bytes();
   }
-  if (os::plan_host_tier(total_bytes, 0, vram::probe_host_budget(impl_->device)) == os::HostTier::disk) return {};
+  if (os::plan_host_tier(total_bytes, 0, cuda::probe_host_budget(impl_->device)) == os::HostTier::disk) return {};
 
   auto cancel = std::make_shared<std::atomic<bool>>(false);
   auto fut = std::async(

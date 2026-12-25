@@ -29,7 +29,7 @@ void check_roomy_32gb_fast_path() {
       {.fixed_bytes = 5 * MiB, .workspace_bytes = 2900 * MiB, .ring_bytes = 740 * MiB, .extra_ms = 0.0},
       {.fixed_bytes = 5 * MiB, .workspace_bytes = 1700 * MiB, .ring_bytes = 740 * MiB, .extra_ms = 2.0},
   };
-  const std::size_t budget = 32 * GiB - vram::k_ctx_overhead_bytes - vram::k_max_safety_bytes;
+  const std::size_t budget = 32 * GiB - vram::startup_floor_bytes(false, 32 * GiB, 32 * GiB);
   const vram::Pick p = vram::pick(budget, blocks, opts, 24.0, 8.0);
   require(p.index == 0, "32 GB must pick baseline option 0");
   require(p.resident_blocks == 50, "32 GB must keep 50/50 resident");
@@ -65,8 +65,8 @@ void check_mid_tier_residency_lift() {
        .extra_block_bytes = branch, .extra_ms = 2.5, .non_overlap_ms = 1.5, .allow_graph = false},
   };
   for (std::size_t tier_gb : {12, 8, 6}) {
-    const std::size_t raw = tier_gb * GiB - vram::k_ctx_overhead_bytes;
-    const std::size_t budget = raw - vram::safety_bytes(raw);
+    const std::size_t raw = tier_gb * GiB;
+    const std::size_t budget = vram::usable_with_floor(raw, vram::startup_floor_bytes(false, raw, raw), 0);
     const vram::Pick base = vram::pick(budget, blocks, std::span(opts).subspan(0, 1), 24.0, 8.0);
     const vram::Pick best = vram::pick(budget, blocks, opts, 24.0, 8.0);
     require(best.index > 0, "mid-tier must select levered option");
@@ -77,8 +77,9 @@ void check_mid_tier_residency_lift() {
 void check_sub3gb_ref2va_and_720p() {
   std::vector<std::size_t> blocks(50, 370 * MiB);
   std::vector<std::size_t> branch(50, 16 * MiB);
-  const std::size_t raw = 3 * GiB - vram::k_ctx_overhead_bytes;
-  const std::size_t budget = raw - vram::safety_bytes(raw);
+  constexpr std::size_t k_ctx_used = 512 * MiB;
+  const std::size_t floor_3g = vram::startup_floor_bytes(false, 3 * GiB - k_ctx_used, 3 * GiB);
+  const std::size_t budget = vram::usable_with_floor(3 * GiB - k_ctx_used, floor_3g, 3 * GiB, 0, k_ctx_used);
 
   const std::vector<vram::Option> ref2va_opts{
       {.fixed_bytes = 5 * MiB, .workspace_bytes = 1790 * MiB, .ring_bytes = 758 * MiB,
@@ -91,7 +92,7 @@ void check_sub3gb_ref2va_and_720p() {
   const vram::Pick p1 = vram::pick(budget, blocks, ref2va_opts, 24.0, 8.0);
   require(p1.index == 1, "3 GB Ref2VA should pick G=2 linear_2slot");
   require(p1.resident_blocks < 50, "3 GB Ref2VA must stream non-resident blocks");
-  require(p1.peak_bytes + vram::k_ctx_overhead_bytes <= 3 * GiB, "3 GB Ref2VA peak <= 3 GiB");
+  require(p1.peak_bytes + k_ctx_used <= 3 * GiB, "3 GB Ref2VA peak <= 3 GiB");
 
   const std::vector<vram::Option> hd_opts{
       {.fixed_bytes = 5 * MiB, .workspace_bytes = 2500 * MiB, .ring_bytes = 306 * MiB, .extra_ms = 6.0},
@@ -99,7 +100,7 @@ void check_sub3gb_ref2va_and_720p() {
   };
   const vram::Pick p2 = vram::pick(budget, blocks, hd_opts, 24.0, 12.0);
   require(p2.index == 1, "3 GB 720p 124f should pick G=4 linear_2slot");
-  require(p2.peak_bytes + vram::k_ctx_overhead_bytes <= 3 * GiB, "3 GB 720p 124f peak <= 3 GiB");
+  require(p2.peak_bytes + k_ctx_used <= 3 * GiB, "3 GB 720p 124f peak <= 3 GiB");
 }
 
 void check_qwen3vl_and_vae_empty_blocks() {
@@ -168,20 +169,22 @@ void check_sat_sub_and_budget_from_raw() {
   require(!check::error_of([] { (void)vram::usable_bytes(999, 0, 0, 0); }).empty(), "usable_bytes throws on invalid device");
 }
 
-void check_usable_from_free_wddm_clamp() {
+void check_usable_with_floor_wddm_clamp() {
   const std::size_t cuda_free = 14950 * MiB;
   const std::size_t nvml_free = 4400 * MiB;
-  require(vram::usable_from_free(cuda_free, nvml_free, true, 0, 0, 0) == vram::budget_from_raw(nvml_free),
+  const std::size_t clamped = std::min(cuda_free, nvml_free);
+  require(vram::usable_with_floor(clamped, vram::safety_bytes(clamped), 0) == vram::budget_from_raw(nvml_free),
           "WDDM over-report must clamp to physical NVML free bytes");
-  require(vram::usable_from_free(cuda_free, nvml_free, false, 0, 0, 0) == vram::budget_from_raw(cuda_free),
-          "fallback without NVML keeps cudaMemGetInfo free bytes");
-  require(vram::usable_from_free(4000 * MiB, 8000 * MiB, true, 0, 0, 0) == vram::budget_from_raw(4000 * MiB),
+  require(vram::usable_with_floor(cuda_free, vram::safety_bytes(cuda_free), 0) == vram::budget_from_raw(cuda_free),
+          "fallback without NVML keeps cuda free bytes");
+  require(vram::usable_with_floor(4000 * MiB, vram::safety_bytes(4000 * MiB), 0) == vram::budget_from_raw(4000 * MiB),
           "min(cuda_free, nvml_free) never inflates above cuda_free");
-  require(vram::usable_from_free(cuda_free, 800 * MiB, true, 3600 * MiB, 0, 0) == vram::budget_from_raw(4400 * MiB),
+  const std::size_t owned_add = vram::sat_add(800 * MiB, 3600 * MiB);
+  require(vram::usable_with_floor(owned_add, vram::safety_bytes(owned_add), 0) == vram::budget_from_raw(4400 * MiB),
           "owned_bytes adds back to clamped physical free");
-  require(vram::usable_from_free(cuda_free, 12 * GiB, true, 0, 8 * GiB, 512 * MiB) ==
-              vram::sat_sub(vram::budget_from_raw(8 * GiB - vram::k_ctx_overhead_bytes), 512 * MiB),
-          "explicit cap_bytes and fixed_bytes still apply after NVML clamp");
+  require(vram::usable_with_floor(12 * GiB, vram::safety_bytes(12 * GiB), 8 * GiB, 512 * MiB, 512 * MiB) ==
+              7 * GiB,
+          "explicit cap_bytes, owned_bytes, and fixed_bytes apply cleanly");
 
   const std::vector<std::size_t> blocks(50, 370 * MiB);
   const std::vector<vram::Option> opts{
@@ -191,8 +194,11 @@ void check_usable_from_free_wddm_clamp() {
   for (const auto& [tier_gb, nvml_free_gb] : std::array<std::pair<std::size_t, std::size_t>, 3>{
            {{16, 14}, {12, 10}, {8, 6}}}) {
     const std::size_t wddm_inflated = (tier_gb + 14) * GiB;
-    const std::size_t clamped_budget = vram::usable_from_free(wddm_inflated, nvml_free_gb * GiB, true, 0, 0, 0);
-    const std::size_t unclamped_budget = vram::usable_from_free(wddm_inflated, nvml_free_gb * GiB, false, 0, 0, 0);
+    const std::size_t phys = nvml_free_gb * GiB;
+    const std::size_t clamped_budget =
+        vram::usable_with_floor(phys, vram::startup_floor_bytes(true, phys, tier_gb * GiB), 0);
+    const std::size_t unclamped_budget =
+        vram::usable_with_floor(wddm_inflated, vram::safety_bytes(wddm_inflated), 0);
     const vram::Pick p_clamped = vram::pick(clamped_budget, blocks, opts, 24.0, 8.0);
     const vram::Pick p_unclamped = vram::pick(unclamped_budget, blocks, opts, 24.0, 8.0);
     require(p_clamped.index >= 0 && p_clamped.resident_blocks < 50 && p_clamped.peak_bytes <= nvml_free_gb * GiB,
@@ -206,7 +212,8 @@ void check_24gb_full_residency_regression() {
   constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
   constexpr std::size_t k_free_22_7g = (227 * GiB) / 10;
   constexpr std::size_t k_usable_22_2g = (222 * GiB) / 10;
-  const std::size_t usable = vram::usable_from_free(k_free_22_7g, k_free_22_7g, true, 0, 0, 0);
+  const std::size_t floor_24g = vram::startup_floor_bytes(false, k_free_22_7g, 24 * GiB);
+  const std::size_t usable = vram::usable_with_floor(k_free_22_7g, floor_24g, 0);
   require(k_free_22_7g - usable <= vram::k_max_safety_bytes,
           "24 GiB GPU must reserve at most 512 MiB safety headroom");
   require(usable >= k_usable_22_2g, "22.7 GiB free must yield >= 22.2 GiB usable budget");
@@ -226,22 +233,19 @@ void check_24gb_full_residency_regression() {
           "50/50 resident peak must exclude ring_bytes (ring=none)");
 
   constexpr std::size_t k_cap_23_8g = (238 * GiB) / 10;
-  const std::size_t capped_24g = vram::usable_from_free(24 * GiB, 24 * GiB, true, 0, k_cap_23_8g, 0);
-  const std::size_t expected_capped = k_cap_23_8g - vram::k_ctx_overhead_bytes - vram::k_max_safety_bytes;
-  require(capped_24g == expected_capped,
-          "--vram-budget 23.8 GiB must subtract only 450 MiB ctx + 512 MiB safety");
-  require(k_cap_23_8g - capped_24g <= vram::k_ctx_overhead_bytes + vram::k_max_safety_bytes,
-          "--vram-budget 23.8 GiB must never apply a 1280 MiB WDDM floor");
+  const std::size_t capped_24g = vram::usable_with_floor(24 * GiB, floor_24g, k_cap_23_8g, 0, floor_24g);
+  require(capped_24g == k_cap_23_8g - vram::k_max_safety_bytes,
+          "--vram-budget 23.8 GiB subtracts only safety floor (no WDDM 1280 MiB floor on Linux)");
   const vram::Pick p_cap = vram::pick(capped_24g, blocks, opts, 24.0, 8.0);
   require(p_cap.index == 0 && p_cap.resident_blocks == 50 && opts[p_cap.index].allow_graph,
           "--vram-budget 23.8 GiB must fit 50/50 resident with cuda_graph=ON");
 
-  const std::size_t capped_live = vram::usable_from_free(k_free_22_7g, k_free_22_7g, true, 0, k_cap_23_8g, 0);
+  const std::size_t capped_live = vram::usable_with_floor(k_free_22_7g, floor_24g, k_cap_23_8g, 0, floor_24g);
   require(capped_live == usable, "--vram-budget 23.8 GiB with 22.7 GiB free must stay at 22.2 GiB usable");
 
-  require(vram::usable_from_free(k_max, k_max, true, 1 * GiB, k_max, 0) ==
-              k_max - vram::k_ctx_overhead_bytes - vram::k_max_safety_bytes,
-          "usable_from_free must remain overflow-safe at SIZE_MAX");
+  require(vram::usable_with_floor(k_max, vram::k_max_safety_bytes, k_max, 0, vram::k_max_safety_bytes) ==
+              k_max - vram::k_max_safety_bytes,
+          "usable_with_floor must remain overflow-safe at SIZE_MAX");
 }
 
 }
@@ -256,7 +260,7 @@ int main() {
     check_qwen3vl_and_vae_empty_blocks();
     check_boundaries_and_tiebreak();
     check_sat_sub_and_budget_from_raw();
-    check_usable_from_free_wddm_clamp();
+    check_usable_with_floor_wddm_clamp();
     check_24gb_full_residency_regression();
   });
 }

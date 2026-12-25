@@ -1,6 +1,7 @@
 #include "models/h3/pipeline.h"
 #include "models/h3/pipeline/internal.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/fetch.h"
 #include "core/log.h"
@@ -888,7 +889,7 @@ class H3Pipeline final : public engine::Pipeline {
     try {
       Safetensors st(text_encoder);
       const std::size_t total = st.total_bytes();
-      if (total == 0 || os::plan_host_tier(total, 0, vram::probe_host_budget(device)) == os::HostTier::disk) return;
+      if (total == 0 || os::plan_host_tier(total, 0, cuda::probe_host_budget(device)) == os::HostTier::disk) return;
       std::vector<os::PrefaultRange> ranges;
       ranges.reserve(st.shard_count());
       for (std::size_t i = 0; i < st.shard_count(); ++i) {
@@ -912,7 +913,7 @@ class H3Pipeline final : public engine::Pipeline {
             : 0;
     if (!opts.controlnet.empty() && fs::is_regular_file(opts.controlnet.path, ec) && !ec)
       dit_est = vram::sat_add(dit_est, static_cast<std::size_t>(fs::file_size(opts.controlnet.path, ec)));
-    const std::size_t vram_avail = vram::usable_bytes_or_fallback(opts.device, 0, opts.vram_budget_bytes);
+    const std::size_t vram_avail = vram::usable_bytes(opts.device, 0, opts.vram_budget_bytes);
     return vram::sat_sub(dit_est, vram_avail);
   }
 

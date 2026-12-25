@@ -461,22 +461,19 @@ void test_vram_accounting_and_estimates() {
 
   const std::size_t te_vram = 3910 * MiB;
   const std::size_t vae_vram = 100 * MiB;
-  const std::size_t dit_fixed = 250 * MiB;
-  const std::size_t total_mapped = te_vram + vae_vram + dit_fixed;
   const std::size_t dit_peer = te_vram + vae_vram;
   const std::size_t dit_need = 9 * GiB;
 
-  const std::size_t sim12_with_te =
-      vram::usable_from_free(22 * GiB - total_mapped, 22 * GiB - total_mapped, true, total_mapped, 12 * GiB, dit_peer);
+  const std::size_t sim12_with_te = vram::usable_with_floor(
+      22 * GiB, vram::startup_floor_bytes(false, 22 * GiB, 24 * GiB), 12 * GiB, dit_peer, vram::k_max_safety_bytes);
   require(sim12_with_te < dit_need, "12 GB cap must see resident text_enc and force eviction before DiT");
 
-  const std::size_t sim12_after_te =
-      vram::usable_from_free(22 * GiB - (vae_vram + dit_fixed), 22 * GiB - (vae_vram + dit_fixed), true,
-                             vae_vram + dit_fixed, 12 * GiB, vae_vram);
+  const std::size_t sim12_after_te = vram::usable_with_floor(
+      22 * GiB, vram::startup_floor_bytes(false, 22 * GiB, 24 * GiB), 12 * GiB, vae_vram, vram::k_max_safety_bytes);
   require(sim12_after_te >= dit_need, "12 GB cap fits DiT cleanly once text_enc VRAM is evicted");
 
   const std::size_t roomy32_with_te =
-      vram::usable_from_free(30 * GiB - total_mapped, 30 * GiB - total_mapped, true, total_mapped, 0, dit_peer);
+      vram::usable_with_floor(30 * GiB, vram::startup_floor_bytes(false, 30 * GiB, 32 * GiB), 0, dit_peer);
   require(roomy32_with_te >= dit_need, "32 GB GPU keeps text_enc and VAE hot alongside DiT");
 
   const std::vector<std::size_t> blocks(34, 220 * MiB);

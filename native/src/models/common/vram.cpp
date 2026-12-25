@@ -1,66 +1,19 @@
 #include "models/common/vram.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
-#include "core/cuda_raii.h"
 #include "core/os.h"
-#include "core/os/nvml.h"
-#include "core/perf.h"
 
 #include <cuda_runtime.h>
 
 #include <array>
-#include <atomic>
 #include <cassert>
-#include <cstdint>
-#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace tela::vram {
 namespace {
-
-os::NvmlDevice nvml_handle_for_device(const os::NvmlClient& nvml, int device) noexcept {
-  if (!nvml.has_device_by_pci()) return nullptr;
-  int dev = device;
-  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
-    (void)cudaGetLastError();
-    return nullptr;
-  }
-  char pci_bus_id[64] = {};
-  if (cudaDeviceGetPCIBusId(pci_bus_id, int(sizeof(pci_bus_id)), dev) != cudaSuccess) {
-    (void)cudaGetLastError();
-    return nullptr;
-  }
-  os::NvmlDevice handle = nullptr;
-  if (nvml.device_by_pci(pci_bus_id, &handle) != os::k_nvml_success) return nullptr;
-  return handle;
-}
-
-bool query_nvml_free_bytes(int device, std::size_t& out_free_bytes) noexcept {
-  const os::NvmlClient& nvml = os::NvmlClient::instance();
-  if (!nvml.has_memory_info()) return false;
-  os::NvmlDevice handle = nvml_handle_for_device(nvml, device);
-  if (!handle) return false;
-  os::NvmlMemory mem{};
-  if (nvml.memory_info(handle, &mem) != os::k_nvml_success || mem.total == 0) return false;
-  out_free_bytes = static_cast<std::size_t>(mem.free);
-  return true;
-}
-
-bool query_nvml_self_used_bytes(int device, std::size_t total_vram, std::size_t& out_used_bytes) noexcept {
-  const os::NvmlClient& nvml = os::NvmlClient::instance();
-  os::NvmlDevice handle = nvml_handle_for_device(nvml, device);
-  if (!handle) return false;
-  try {
-    const auto used = nvml.process_usage_bytes(handle, os::process_id());
-    if (!used || *used == 0 || (total_vram > 0 && *used > total_vram)) return false;
-    out_used_bytes = *used;
-    return true;
-  } catch (...) {
-    return false;
-  }
-}
 
 std::pair<int, std::size_t> fit_prefix(std::size_t avail, std::span<const std::size_t> blocks,
                                        std::span<const std::size_t> extra) noexcept {
@@ -81,93 +34,12 @@ std::pair<int, std::size_t> fit_prefix(std::size_t avail, std::span<const std::s
 
 std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_bytes, std::size_t fixed_bytes) {
   if (!os::has_cuda_driver()) throw std::runtime_error("vram::usable_bytes: no CUDA driver");
-  gpu::DeviceGuard scope(device);
-  std::size_t free_bytes = 0, total_bytes = 0;
-  CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-  std::size_t nvml_free_bytes = 0;
-  const bool has_nvml_free = query_nvml_free_bytes(device, nvml_free_bytes);
-  if (cap_bytes > 0) return usable_from_free(free_bytes, nvml_free_bytes, has_nvml_free, owned_bytes, cap_bytes, fixed_bytes);
-  int integrated = 0, tcc = 0;
-  if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) != cudaSuccess) (void)cudaGetLastError();
-  if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device) != cudaSuccess) (void)cudaGetLastError();
-  const bool is_wddm = os::resolve_is_wddm(os::k_is_windows, os::is_wsl(), integrated != 0, tcc);
-  const std::size_t clamped_free = has_nvml_free ? std::min(free_bytes, nvml_free_bytes) : free_bytes;
-  const std::size_t raw = sat_add(clamped_free, owned_bytes);
-  return usable_with_floor(raw, startup_floor_bytes(is_wddm, raw, total_bytes), 0, fixed_bytes, 0);
-}
-
-std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::size_t cap_bytes,
-                                     std::size_t fixed_bytes) {
-  try {
-    return usable_bytes(device, owned_bytes, cap_bytes, fixed_bytes);
-  } catch (...) {
-    const std::size_t raw = cap_bytes > 0 ? sat_sub(cap_bytes, k_ctx_overhead_bytes) : (std::size_t(24) << 30);
-    perf::state().note("vram_estimate_fallback",
-                       cap_bytes > 0 ? "cudaMemGetInfo_failed; using vram_budget" : "cudaMemGetInfo_failed; assuming 24 GiB");
-    return sat_sub(budget_from_raw(raw), fixed_bytes);
-  }
-}
-
-std::size_t self_used_bytes(int device) noexcept {
-  if (!os::has_cuda_driver()) return 0;
   int dev = device;
-  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
-    (void)cudaGetLastError();
-    return 0;
-  }
-  if (dev < 0) return 0;
-  gpu::NothrowDeviceGuard scope(dev);
-  std::size_t free_bytes = 0, total_bytes = 0;
-  const bool has_mem = (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess);
-  if (!has_mem) (void)cudaGetLastError();
-  std::size_t nvml_used = 0;
-  if (query_nvml_self_used_bytes(dev, total_bytes, nvml_used)) return nvml_used;
-  return (has_mem && total_bytes >= free_bytes) ? (total_bytes - free_bytes) : 0;
-}
-
-bool is_unified_memory(int device) noexcept {
-  if (!os::has_cuda_driver()) return false;
-  int dev = device;
-  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
-    (void)cudaGetLastError();
-    dev = 0;
-  }
-  if (dev < 0) return false;
-  static std::array<std::atomic<std::int8_t>, 64> cache{};
-  if (dev < static_cast<int>(cache.size())) {
-    const std::int8_t cached = cache[static_cast<std::size_t>(dev)].load(std::memory_order_acquire);
-    if (cached != 0) return cached == 2;
-  }
-  int integrated = 0;
-  if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) {
-    (void)cudaGetLastError();
-    return false;
-  }
-  const bool result = (integrated != 0);
-  if (dev < static_cast<int>(cache.size())) {
-    cache[static_cast<std::size_t>(dev)].store(result ? 2 : 1, std::memory_order_release);
-  }
-  return result;
-}
-
-os::HostBudget probe_host_budget(int device) noexcept {
-  std::optional<std::size_t> dxgi_budget;
-  if (os::k_is_windows && os::has_cuda_driver()) {
-    int dev = device;
-    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
-      (void)cudaGetLastError();
-      dev = 0;
-    }
-    cudaDeviceProp prop{};
-    if (dev >= 0 && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.luidDeviceNodeMask != 0) {
-      std::array<char, 8> luid{};
-      std::memcpy(luid.data(), prop.luid, luid.size());
-      dxgi_budget = os::windows_dxgi_non_local_budget_bytes(luid, prop.luidDeviceNodeMask);
-    } else if (dev >= 0) {
-      (void)cudaGetLastError();
-    }
-  }
-  return os::probe_host_budget(!is_unified_memory(device), dxgi_budget);
+  if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
+  const cuda::DeviceVramInfo info = cuda::device_vram_info(dev);
+  const std::size_t raw = sat_add(info.free_bytes, owned_bytes);
+  const std::size_t floor_bytes = startup_floor_bytes(cuda::is_wddm_device(dev), raw, info.total_bytes);
+  return cuda::available_vram_bytes(dev, floor_bytes, cap_bytes, owned_bytes, fixed_bytes);
 }
 
 int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,

@@ -75,7 +75,7 @@ void check_fit_cover() {
 
 void check_decode_scratch_budgets() {
   using namespace tela;
-  constexpr std::size_t exhausted_cap = vram::k_ctx_overhead_bytes + vram::k_min_safety_bytes;
+  constexpr std::size_t exhausted_cap = vram::k_min_safety_bytes;
   for (const auto& [prec, tag] :
        std::vector<std::pair<vae::DecodePrecision, const char*>>{{vae::DecodePrecision::int8, "int8"},
                                                                  {vae::DecodePrecision::int8_bf16, "int8:bf16"},

@@ -316,7 +316,7 @@ void SeedVr2Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchCon
       (vram_budget_bytes > 0 && vram_budget_bytes <= (std::size_t(4) << 30)) ? (std::size_t(1200) << 20)
                                                                              : (std::size_t(900) << 20);
   const std::size_t est_work_bytes = std::max(base_work, quant_stage_overhead + (std::size_t(256) << 20));
-  const std::size_t avail = vram::usable_bytes_or_fallback(
+  const std::size_t avail = vram::usable_bytes(
       device_, 0, vram_budget_bytes, fixed_arena_.capacity() + step_arena_.capacity() + est_work_bytes);
   const vram::RingPlan rp = vram::pick_ring_plan(avail, blk_sizes, max_blk_bytes, 24.0, 4.0);
   resident_blocks_ = std::clamp(rp.resident_layers, 0, arch_.depth);
@@ -440,7 +440,7 @@ void SeedVr2Dit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
   const std::size_t max_blk = *std::max_element(blk_sizes.begin(), blk_sizes.end());
   const std::size_t owned = heap_.mapped_bytes() + ring_arena_.capacity() + scratch_.capacity();
   const std::size_t est_work = std::size_t(900) << 20;
-  const std::size_t avail = vram::usable_bytes_or_fallback(device_, owned, vram_budget_bytes, est_work);
+  const std::size_t avail = vram::usable_bytes(device_, owned, vram_budget_bytes, est_work);
   const vram::RingPlan rp = vram::pick_ring_plan(avail, blk_sizes, max_blk, 24.0, 4.0);
   const int target_res = std::clamp(rp.resident_layers, 0, arch_.depth);
   const int target_slots = (target_res < arch_.depth) ? std::max(1, rp.ring_slots) : 0;

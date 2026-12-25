@@ -5,6 +5,7 @@
 #include "models/common/quantize.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/log.h"
 #include "core/os.h"
@@ -170,7 +171,7 @@ void load_refiner_pinned(Model& model, const Load& l, const H3Linears& h3_lin, v
       measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, ref_lins[idx].rows, ref_lins[idx].cols));
   }
   measure.alloc<std::byte>(linear::weight_bytes(Format::bf16, cond_lin.rows, cond_lin.cols));
-  if (force_host && os::plan_host_tier(measure.bytes(), 0, vram::probe_host_budget(model.heap.device())) == os::HostTier::disk)
+  if (force_host && os::plan_host_tier(measure.bytes(), 0, cuda::probe_host_budget(model.heap.device())) == os::HostTier::disk)
     throw std::runtime_error("refiner-residency=host requires more available RAM. Use refiner-residency=auto.");
   model.refiner_pinned = Pinned::unpinned(measure.bytes());
   Bump host = Bump::over(model.refiner_pinned->data(), model.refiner_pinned->size());
@@ -1030,7 +1031,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   }
   uploader.drain();
   gpu::sync_setup(stream);
-  if (os::plan_host_tier(file.total_bytes(), 0, vram::probe_host_budget(model.heap.device())) == os::HostTier::disk) {
+  if (os::plan_host_tier(file.total_bytes(), 0, cuda::probe_host_budget(model.heap.device())) == os::HostTier::disk) {
     file.advise_dontneed();
     os::trim_working_set(std::size_t(256) << 20);
   }
