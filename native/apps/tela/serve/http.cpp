@@ -212,7 +212,25 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
       pre_spec && pre_spec->supports_streaming_source && !is_image_out && has_single_video_guide;
   RefBundle eager_refs = refs;
   if (pre_stream_source) eager_refs.guides.clear();
-  LoadedRefs media = load_render_refs(eager_refs, job.frames, standalone_http_upscale ? 0.0 : 24.0);
+  const double ref_fps = standalone_http_upscale ? 0.0 : 24.0;
+  LoadedRefs media;
+  {
+    std::unique_lock<std::mutex> retry_lock(st.render_mu, std::defer_lock);
+    std::size_t previous_need = 0;
+    for (int attempt = 0;; ++attempt) {
+      try {
+        media = load_render_refs(eager_refs, job.frames, ref_fps);
+        break;
+      } catch (const os::HostRamError& err) {
+        if (attempt >= 2) throw BadRequest(err.what(), "refs");
+        if (!retry_lock.owns_lock()) retry_lock.lock();
+        const auto need = err.retry_bytes(os::host_mem_info());
+        if (need <= previous_need || !engine::reclaim_host_ram(st.engine, need))
+          throw BadRequest(err.what(), "refs");
+        previous_need = need;
+      }
+    }
+  }
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
@@ -313,8 +331,16 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     tela_output_spec ospec{};
     tela_get_output_spec(st.engine, &ospec);
     if (ospec.fps > 0.f) fps = double(ospec.fps);
-    if (streamed_output) owned.meta = out;
-    else owned = copy_output(out);
+    auto completed = engine::take_serve_output(st.engine);
+    owned.meta = out;
+    owned.meta.frames = nullptr;
+    owned.meta.audio = nullptr;
+    owned.meta.latent = nullptr;
+    owned.meta.step_ms = nullptr;
+    if (!streamed_output) {
+      owned.frames = std::move(completed.frames);
+      owned.audio = std::move(completed.audio);
+    }
   }
   const auto io0 = Clock::now();
   if (!streamed_output) {

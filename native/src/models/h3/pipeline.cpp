@@ -22,6 +22,7 @@
 #include "models/h3/dit_spectral.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/hessian.h"
+#include "models/h3/host_recovery.h"
 #include "models/h3/latent_upscaler.h"
 #include "models/h3/lora_policy.h"
 #include "models/h3/ref_lora.h"
@@ -511,7 +512,7 @@ void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& d
   model.progress = &dit_progress;
 }
 
-void emit_summary(const model::Model& model, const tela_inputs& in, RenderState& s, const engine::Decoded& decoded,
+void emit_summary(const model::Model& model, int resident_blocks, const tela_inputs& in, RenderState& s, const engine::Decoded& decoded,
                   const engine::RenderResult& out, double dit_ms, double total_ms) {
   if (!in.request && !s.relay.fn) {
     const std::string up_str = s.upscale_ms > 0.0 ? std::format(" upscale_ms={:.1f}", s.upscale_ms) : std::string{};
@@ -528,7 +529,7 @@ void emit_summary(const model::Model& model, const tela_inputs& in, RenderState&
   if (!in.request) line.encode_s = out.encode_ms / 1000.0, line.decode_s = out.decode_ms / 1000.0, line.vae = decoded.vae_label;
   notice(engine::render_line(line));
   perf::state().emit({
-      .streamed_blocks = model::block_count - model.resident_blocks,
+      .streamed_blocks = model::block_count - resident_blocks,
       .total_blocks = model::block_count,
       .cc = model.profile.facts.cc,
       .enc_ms = in.request ? 0.0 : out.encode_ms,
@@ -579,11 +580,11 @@ class H3Pipeline final : public engine::Pipeline {
     if (!next.controlnet.path.empty() && profile.precision.weights != linear::Format::int8 &&
         profile.precision.weights != linear::Format::bf16)
       throw engine::ValidationError("controlnet: --controlnet needs --quant dit=int8 or dit=bf16", "controlnet");
-    const std::vector<lora::File> next_eff = effective_loras(next, model::has_dit_adapter_tensors(next.dwd_adapter));
+    std::vector<lora::File> next_eff = effective_loras(next, model::has_dit_adapter_tensors(next.dwd_adapter));
     const std::vector<lora::File> cur_eff =
         configured_ ? effective_loras(options_, model::has_dit_adapter_tensors(options_.dwd_adapter))
                     : std::vector<lora::File>{};
-    const fs::path next_overlay = model::resolve_adapter_overlay(next);
+    fs::path next_overlay = model::resolve_adapter_overlay(next);
     check_files(next);
     std::size_t cn_bytes = 0;
     if (!next.controlnet.empty()) {
@@ -651,18 +652,15 @@ class H3Pipeline final : public engine::Pipeline {
     stage_codecs(plan, stage, stream);
 
     commit_configure(plan, stage);
+    deferred_overlay_ = std::move(next_overlay);
+    deferred_eff_loras_ = std::move(next_eff);
+    deferred_cn_bytes_ = cn_bytes;
     if (plan.defer_dit_load) {
       dit_load_pending_ = true;
-      deferred_overlay_ = next_overlay;
-      deferred_eff_loras_ = next_eff;
-      deferred_cn_bytes_ = cn_bytes;
       banner_pending_ = plan.first_configure && options_.preview != engine::PreviewMode::on && !fn;
     } else if (plan.reloads_weights()) {
       dit_load_pending_ = false;
       banner_pending_ = false;
-      deferred_overlay_.clear();
-      deferred_eff_loras_.clear();
-      deferred_cn_bytes_ = 0;
     }
     committed = true;
     if (!plan.defer_dit_load && plan.first_configure && options_.preview != engine::PreviewMode::on && !fn)
@@ -711,8 +709,7 @@ class H3Pipeline final : public engine::Pipeline {
         models::h3::resolve_inputs(options_, model_, s);
         if (!options_.skips_decode() && !s.eff_pack.is_lock_video && s.geometry.frames > 0 && s.geometry.height > 0 &&
             s.geometry.width > 0) {
-          os::require_host_ram(os::checked_rgb_bytes(s.geometry.frames, s.geometry.height, s.geometry.width),
-                               "h3 decoded video frames");
+          require_frame_ram(os::checked_rgb_bytes(s.geometry.frames, s.geometry.height, s.geometry.width), stream, false);
         }
         engine::Codecs& codecs = ensure_codecs(stream);
         stop_text_prefault();
@@ -775,11 +772,13 @@ class H3Pipeline final : public engine::Pipeline {
         dit_result.step_ms = std::move(s1_steps);
       }
     }
+    const int resident_blocks = model_.resident_blocks;
     engine::Decoded decoded;
     if (!in.request && !skip_decode) decoded = decode_outputs(s, dit_result, stream, out);
 
     out.peak_bytes = std::max({s.dit_peak_bytes, mapped_vram_bytes(model_), engine::current_vram_used_bytes(options_.device)});
-    if (!options_.is_oneshot && model_.profile.residency == gpu::Residency::park) park_heaps(model_, stream);
+    if (!options_.is_oneshot && !dit_load_pending_ && model_.profile.residency == gpu::Residency::park)
+      park_heaps(model_, stream);
 
     out.frames = std::move(decoded.frames), out.frame_count = decoded.frame_count;
     out.width = decoded.width, out.height = decoded.height;
@@ -800,12 +799,18 @@ class H3Pipeline final : public engine::Pipeline {
     out.step_ms = std::move(dit_result.step_ms);
 
     const double dit_ms = dit_result.refiner_ms + std::accumulate(out.step_ms.begin(), out.step_ms.end(), 0.0);
-    emit_summary(model_, in, s, decoded, out, dit_ms, since_ms(start));
+    emit_summary(model_, resident_blocks, in, s, decoded, out, dit_ms, since_ms(start));
     return out;
   }
 
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_flag_ = flag; }
   void set_progress_tracker(engine::ProgressBandTracker* tracker) noexcept override { progress_tracker_ = tracker; }
+
+  bool reclaim_host_ram(std::size_t need, cudaStream_t stream) override {
+    if (!is_ready_) return false;
+    const auto mem = reclaim(need, stream, false);
+    return os::host_alloc_headroom_bytes(mem) >= need;
+  }
 
   void free_vram(cudaStream_t stream) override {
     if (stream) gpu::sync_setup(stream);
@@ -986,18 +991,70 @@ class H3Pipeline final : public engine::Pipeline {
       model_.controlnet = load_controlnet_weights(opts, model_.profile.precision.weights, cn_bytes, stream);
   }
 
+  model::StepHead head_metadata() const {
+    const auto& h = model_.weights.head;
+    return {.kind = h.kind, .pdd_steps = h.pdd_steps, .pdd_audio_steps = h.pdd_audio_steps,
+            .pdd_sigmas = h.pdd_sigmas, .basis_kind = h.basis_kind,
+            .default_final_step_scale = h.default_final_step_scale, .default_steps = h.default_steps};
+  }
+
+  void defer_weights(bool has_audio, model::StepHead head) noexcept {
+    auto ref = std::move(model_.ref_lora);
+    clear_model_state(model_, false);
+    model_.ref_lora = std::move(ref);
+    model_.weights.has_audio = has_audio;
+    model_.weights.head = std::move(head);
+    if (codecs_) codecs_->set_peer_host_need(dit_peer_host_need(options_));
+    dit_load_pending_ = true;
+  }
+
+  os::HostMemInfo reclaim(std::size_t need, cudaStream_t stream, bool decoding) {
+    using models::h3::Reclaim;
+    return models::h3::recover_host_ram(need, os::host_mem_info, [&](Reclaim step) {
+      switch (step) {
+        case Reclaim::scratch:
+          stop_text_prefault();
+          if (stream) gpu::sync_setup(stream);
+          if (codecs_) codecs_->trim_scratch();
+          if (!decoding) cache_ = engine::Cache(identity_of(options_));
+          model_.liteca_cache.reset();
+          log("[tela:perf]", "event=host_recovery reason=low_headroom impact=trim_caches");
+          break;
+        case Reclaim::text:
+          if (codecs_) codecs_->drop_text();
+          break;
+        case Reclaim::codecs:
+          if (codecs_) codecs_->drop_idle_vaes(decoding);
+          log("[tela:perf]", "event=host_recovery reason=low_headroom impact=drop_idle_codecs");
+          break;
+        case Reclaim::dit:
+          if (!dit_load_pending_ && model_.heap.used() > 0) {
+            if (model_.ref_lora) model_.ref_lora->sync();
+            defer_weights(model_.weights.has_audio, head_metadata());
+            perf::state().note("dit_evicted", "host_ram");
+            log("h3", "released DiT under host memory pressure");
+          }
+          break;
+      }
+    });
+  }
+
+  void require_frame_ram(std::size_t need, cudaStream_t stream, bool decoding) {
+    const auto mem = reclaim(need, stream, decoding);
+    os::require_host_ram(need, "h3 decoded video frames", &mem);
+  }
+
   void ensure_dit_loaded(cudaStream_t stream, tela_progress_fn fn, void* ctx) {
     if (!dit_load_pending_) return;
     if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
     const auto t0 = Clock::now();
     bool loaded = false;
+    const bool has_audio = model_.weights.has_audio;
+    auto head = head_metadata();
     ScopeGuard on_fail{[&] {
       if (loaded) return;
       if (stream) gpu::drain_teardown(stream);
-      clear_model_state(model_, false);
-      dit_load_pending_ = false;
-      banner_pending_ = false;
-      is_ready_ = false;
+      defer_weights(has_audio, std::move(head));
     }};
     if (stream) gpu::sync_setup(stream);
     model_.arena.release();
@@ -1007,6 +1064,7 @@ class H3Pipeline final : public engine::Pipeline {
         prepare_dit_load_opts(options_, model_.profile, gpu_name_, deferred_overlay_, stream, fn, ctx);
     load_dit_and_controlnet(options_, stack, deferred_eff_loras_, w4a4_opts, deferred_cn_bytes_, true, stream);
     dit_load_pending_ = false;
+    if (codecs_) codecs_->set_peer_host_need(0);
     loaded = true;
     if (banner_pending_) {
       banner_pending_ = false;
@@ -1027,7 +1085,8 @@ class H3Pipeline final : public engine::Pipeline {
     const model::W4A4LoadOptions w4a4_opts =
         prepare_dit_load_opts(next, stage.next_profile, stage.next_gpu_name, overlay, stream, fn, ctx);
     reset_for_weight_reload(plan, stage, stream, weights_released);
-    if (!codecs_) start_text_prefault(next.text_encoder, next.device);
+    if (!codecs_ && !next.is_preload_codecs && !next.is_oneshot)
+      start_text_prefault(next.text_encoder, next.device);
     load_dit_and_controlnet(next, *stage.lora_stack, next_eff, w4a4_opts, 0, false, stream);
   }
 
@@ -1245,8 +1304,7 @@ class H3Pipeline final : public engine::Pipeline {
       const int dec_frames = (s.request.video_t == 1 && !options_.image_vae.empty())
                                  ? 1
                                  : vae::Decoder::output_frames(s.request.video_t);
-      os::require_host_ram(os::checked_rgb_bytes(dec_frames, s.request.video_h * 16, s.request.video_w * 16),
-                           "h3 decoded video frames");
+      require_frame_ram(os::checked_rgb_bytes(dec_frames, s.request.video_h * 16, s.request.video_w * 16), stream, true);
     }
     const auto mark = Clock::now();
     engine::Decoded decoded;

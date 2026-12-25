@@ -1160,12 +1160,15 @@ template <class PackLayerFn>
 bool load_packed_layers(const Safetensors& checkpoint, const Config& cfg, int v_pieces, const PieceLayout& lay,
                         const PackedCacheSpec& spec, const fs::path& spill_dir, bool allow_pin, const char* pack_tag,
                         Host& host, PackLayerFn&& pack_layer, std::size_t peer_host_need_bytes = 0) {
-  if (os::plan_host_tier(vram::sat_add(lay.total, peer_host_need_bytes), 0, vram::probe_host_budget()) ==
-      os::HostTier::disk) {
+  const auto budget = vram::probe_host_budget();
+  const auto need = vram::sat_add(lay.total, peer_host_need_bytes);
+  if (os::plan_host_tier(vram::sat_add(need, lay.total), 0, budget) == os::HostTier::disk) {
     if (auto mf = PackedLayerCache::open_mapped(spec, lay.total)) {
       bind_packed_cache(host, lay, std::move(mf));
       return true;
     }
+  }
+  if (os::plan_host_tier(need, 0, budget) == os::HostTier::disk) {
     if (auto writer = PackedLayerCache::Writer::open(spec, lay.total)) {
       PinnedUploader loader(pack_tag);
       bool ok = true;
@@ -1315,9 +1318,7 @@ void run_w4_pack_jobs(const Safetensors& checkpoint, PinnedUploader& loader, con
                [&](std::size_t i) { pack_w4_rows(*slices[i].job, slices[i].row_begin, slices[i].row_end); });
 }
 
-Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision, bool load_vision,
-                      bool allow_pin, const fs::path& spill_dir, std::size_t peer_host_need_bytes) {
-  const auto t0 = std::chrono::steady_clock::now();
+bool comfy_pre_scale(const Safetensors& checkpoint, const Config& cfg) {
   const std::string lm(cfg.lm_root());
   bool has_pre_scale = false;
   for (int layer = 0; layer < cfg.layers; ++layer) {
@@ -1332,10 +1333,22 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPr
                     checkpoint.has(p + "mlp.down_proj.pre_quant_scale");
   }
 
-  const int v_pieces = pick_vision_pieces(cfg, load_vision, true);
-  const PieceLayout lay = measure_pieces(cfg, v_pieces, [&](Placer& p, int slot) {
+  return has_pre_scale;
+}
+
+PieceLayout comfy_layout(const Config& cfg, int v_pieces, bool has_pre_scale) {
+  return measure_pieces(cfg, v_pieces, [&](Placer& p, int slot) {
     walk_layer_nvfp4(p, slot, "", cfg, 0, true, has_pre_scale);
   });
+}
+
+Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision, bool load_vision,
+                      bool allow_pin, const fs::path& spill_dir, std::size_t peer_host_need_bytes) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string lm(cfg.lm_root());
+  const bool has_pre_scale = comfy_pre_scale(checkpoint, cfg);
+  const int v_pieces = pick_vision_pieces(cfg, load_vision, true);
+  const PieceLayout lay = comfy_layout(cfg, v_pieces, has_pre_scale);
   const PackedCacheSpec spec = comfy_nvfp4_cache_spec(checkpoint.path(), load_vision, has_pre_scale);
   Host host;
   host.precision = precision;
@@ -1763,6 +1776,42 @@ void invert_pre_quant_scale(const __nv_bfloat16* src_pre_scale, __nv_bfloat16* d
   }
 }
 
+}
+
+std::size_t map_packed_layers(const Safetensors& st, const Config& cfg, WeightPrecision precision, Host* out) {
+  const bool vision = cfg.has_vision();
+  const int pieces = pick_vision_pieces(cfg, vision, true);
+  auto bind = [&](const PieceLayout& lay, const PackedCacheSpec& spec, bool scale) -> std::size_t {
+    auto mf = PackedLayerCache::open_mapped(spec, lay.total);
+    if (!mf) return 0;
+    if (out) {
+      out->precision = precision;
+      out->vision_piece_count = pieces;
+      out->nvfp4_has_pre_scale = scale;
+      load_final_norm(st, cfg, *out);
+      bind_packed_cache(*out, lay, std::move(mf));
+    }
+    return lay.slot * 2;
+  };
+  if (precision == WeightPrecision::int4 && !is_nvfp4_checkpoint(st) && !is_w4a8_checkpoint(st)) {
+    const auto lay = measure_pieces(cfg, pieces, [&](Placer& p, int slot) { walk_layer_w4(p, slot, "", cfg); });
+    return bind(lay, w4_cache_spec(st.path(), vision), false);
+  }
+  if (is_nvfp4_precision(precision) && detail::is_comfy_nvfp4_checkpoint(st)) {
+    const bool scale = comfy_pre_scale(st, cfg);
+    return bind(comfy_layout(cfg, pieces, scale), comfy_nvfp4_cache_spec(st.path(), vision, scale), scale);
+  }
+  return 0;
+}
+
+std::size_t mapped_preload_bytes(const fs::path& path, WeightPrecision precision) noexcept {
+  if (precision != WeightPrecision::int4 && !is_nvfp4_precision(precision)) return 0;
+  try {
+    const Safetensors st(path);
+    return map_packed_layers(st, Config::load(st), precision, nullptr);
+  } catch (const std::exception&) {
+    return 0;
+  }
 }
 
 bool is_qwen3vl_checkpoint(const Safetensors& checkpoint) {

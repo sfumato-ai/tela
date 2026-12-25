@@ -337,6 +337,11 @@ struct Close {
 
 WeightPrecision default_precision();
 std::size_t checkpoint_store_bytes(const std::filesystem::path& path);
+std::size_t mapped_preload_bytes(const std::filesystem::path& path, WeightPrecision precision) noexcept;
+std::size_t map_packed_layers(const Safetensors& st, const Config& cfg, WeightPrecision precision, Host* out);
+std::size_t mapped_working_bytes(const Encoder& encoder) noexcept;
+std::unique_ptr<Encoder, Close> try_open_mapped(const std::filesystem::path& checkpoint,
+                                                const std::filesystem::path& tokenizer, const OpenOptions& opts);
 std::size_t estimate_host_bytes(const std::filesystem::path& path, WeightPrecision precision);
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
                                      const OpenOptions& opts = {});

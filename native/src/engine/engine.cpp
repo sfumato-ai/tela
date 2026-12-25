@@ -436,6 +436,19 @@ const std::atomic<bool>* cancel_flag(const tela_engine* engine) noexcept {
   return engine ? &engine->cancelled : nullptr;
 }
 
+bool reclaim_host_ram(tela_engine* e, std::size_t need) {
+  if (!e || !e->pipeline || !e->is_ready || e->needs_reconfigure) return false;
+  ScopeGuard sync_status([&] { publish_residency_status(*e); });
+  CUDA_CHECK(cudaSetDevice(e->options.device));
+  return e->pipeline->reclaim_host_ram(need, e->stream);
+}
+
+RenderResult take_serve_output(tela_engine* e) {
+  auto result = std::move(e->last_result);
+  e->last_result = {};
+  return result;
+}
+
 ModelSpec active_model_spec(const tela_engine* engine) noexcept {
   return (engine && engine->pipeline) ? engine->pipeline->spec() : ModelSpec{};
 }

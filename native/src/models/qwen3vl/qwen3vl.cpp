@@ -68,7 +68,7 @@ struct Encoder {
   mutable std::unique_ptr<PinnedUploader> uploader;
 
   Encoder(const std::filesystem::path& checkpoint, const std::filesystem::path& dir, const OpenOptions& opts,
-          bool emulate = false, linear::Path proj_path = linear::Path::base,
+          bool mapped_only = false, bool emulate = false, linear::Path proj_path = linear::Path::base,
           linear::Path down_path = linear::Path::w4a8)
       : checkpoint_path(checkpoint),
         tokenizer(dir, opts.added_tokens),
@@ -120,6 +120,11 @@ struct Encoder {
                                  std::to_string(facts.cc) + " impact=dequant_nvfp4_to_bf16");
         }
       }
+    }
+    if (mapped_only) {
+      if (!opts.load_vision || !map_packed_layers(*file, cfg, opts.precision, &host)) return;
+      log("text_encoder", "mode=cache_hit host=mmap");
+    } else if (is_nvfp4_precision(opts.precision)) {
       host = load_nvfp4(*file, cfg, opts.precision, load_vis, opts.allow_pin, opts.spill_dir, opts.peer_host_need_bytes);
     } else if (ckpt_is_nvfp4) {
       throw std::runtime_error(checkpoint.string() +
@@ -1599,7 +1604,7 @@ std::unique_ptr<Encoder, Close> open_nvfp4_emulated(
     const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer, linear::Path proj_path,
     linear::Path down_path, std::span<const std::pair<std::string_view, std::int32_t>> added_tokens) {
   OpenOptions opts{.precision = WeightPrecision::nvfp4, .allow_pin = true, .added_tokens = added_tokens};
-  return std::unique_ptr<Encoder, Close>(new Encoder(checkpoint, tokenizer, opts, true, proj_path, down_path));
+  return std::unique_ptr<Encoder, Close>(new Encoder(checkpoint, tokenizer, opts, false, true, proj_path, down_path));
 }
 
 void set_act_observer(Encoder& encoder, ActObserver observer) { encoder.act_observer = observer; }
@@ -1644,6 +1649,18 @@ void Close::operator()(Encoder* encoder) const { delete encoder; }
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
                                      const OpenOptions& opts) {
   return std::unique_ptr<Encoder, Close>(new Encoder(checkpoint, tokenizer, opts));
+}
+
+std::unique_ptr<Encoder, Close> try_open_mapped(const std::filesystem::path& checkpoint,
+                                                const std::filesystem::path& tokenizer, const OpenOptions& opts) {
+  std::unique_ptr<Encoder, Close> enc(new Encoder(checkpoint, tokenizer, opts, true));
+  if (enc->host.mapped_files.empty()) return {};
+  return enc;
+}
+
+std::size_t mapped_working_bytes(const Encoder& encoder) noexcept {
+  if (encoder.host.mapped_files.empty()) return 0;
+  return encoder.host.pieces.slot_bytes * 2;
 }
 
 const Config& config(const Encoder& encoder) noexcept { return encoder.cfg; }

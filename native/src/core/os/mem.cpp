@@ -753,7 +753,7 @@ void require_host_ram(std::size_t need_bytes, std::string_view label, const Host
     msg += std::format(", --ram-budget={:.2f} GiB", double(budget) / k_gib);
   }
   msg += "); shorten the clip, lower resolution, use a streaming upscaler, or raise --ram-budget";
-  throw std::runtime_error(msg);
+  throw HostRamError(msg, need_bytes, eff_avail);
 }
 
 bool prefers_nvme_spill(std::size_t need_bytes) noexcept {

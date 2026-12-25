@@ -60,6 +60,17 @@ void test_mapped_file() {
   require(mf.offset_of(mf.data() + 123, 456) == std::optional<std::size_t>(123), "offset_of interior");
   require(!mf.offset_of(mf.data() + payload.size() - 8, 16).has_value(), "offset_of past end");
   require(!mf.offset_of(nullptr, 1).has_value(), "offset_of nullptr");
+  const fs::path original = check::scratch("core_os_original.bin");
+  fs::rename(file, original);
+  { std::ofstream(file, std::ios::binary) << std::string(payload.size(), 'z'); }
+  std::string cached(payload.size(), 0);
+  mf.read_cached(0, cached.data(), cached.size());
+  require(cached == payload, "cached reads must follow the mapping after replacement");
+  void* direct = os::alloc_host(payload.size());
+  mf.read_direct(0, direct, payload.size());
+  const bool same = std::memcmp(direct, payload.data(), payload.size()) == 0;
+  os::free_host(direct, payload.size());
+  require(same, "direct reads must follow the mapping after replacement");
   mf.advise_dontneed(0, 4096);
   mf.advise_dontneed();
 
@@ -82,6 +93,8 @@ void test_mapped_file() {
 
   std::error_code ec;
   fs::remove(file, ec);
+  assigned = {};
+  fs::remove(original, ec);
   fs::remove(empty_file, ec);
 }
 

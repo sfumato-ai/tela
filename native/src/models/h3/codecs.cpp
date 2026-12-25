@@ -178,6 +178,13 @@ std::vector<float> encode_audio_chunks(audio_vae::HostModel& aud, const audio_va
   return out;
 }
 
+std::size_t preload_estimate(const CodecPaths& paths, std::size_t full, std::size_t peer,
+                             const os::HostBudget& budget) noexcept {
+  if (os::plan_host_tier(vram::sat_add(full, peer), 0, budget) != os::HostTier::disk) return full;
+  const auto mapped = text_encoder::mapped_preload_bytes(paths.text_encoder, paths.text_precision);
+  return mapped ? mapped : full;
+}
+
 }
 
 struct Codecs::Impl {
@@ -333,14 +340,18 @@ struct Codecs::Impl {
   RetentionEval probe_retention(bool preload, bool oneshot, std::size_t budget, std::size_t peer) const noexcept {
     if (oneshot) return {.retain = vram::CodecRetain::oneshot};
     bool warm = false;
-    std::size_t text_owned_ram = 0;
+    std::size_t need = text_est_bytes;
     {
       std::lock_guard<std::mutex> lock(state_mu);
       warm = (text != nullptr);
-      if (text) text_owned_ram = text_encoder::host_allocated_bytes(*text);
+      if (text && text_encoder::host_allocated_bytes(*text)) need = 0;
+      else if (text && preload) {
+        if (const auto mapped = text_encoder::mapped_working_bytes(*text)) need = mapped;
+      }
     }
-    const std::size_t extra_ram = (text_owned_ram > 0) ? peer : vram::sat_add(text_est_bytes, peer);
     os::HostBudget b = vram::probe_host_budget(device);
+    if (!warm && preload) need = preload_estimate(paths, need, peer, b);
+    const std::size_t extra_ram = vram::sat_add(need, peer);
     if (warm && b.total_bytes > 0) {
       const std::size_t k_hyst = std::min(std::size_t(256) << 20, os::host_reserve_bytes(b.total_bytes) / 2);
       b.avail_bytes = vram::sat_add(b.avail_bytes, k_hyst);
@@ -411,7 +422,7 @@ struct Codecs::Impl {
   }
 
   std::unique_ptr<text_encoder::Encoder, text_encoder::Close> open_text(std::size_t budget, std::size_t peer,
-                                                                        bool allow_pin) const {
+                                                                        bool allow_pin, bool mapped_only = false) const {
     const text_encoder::OpenOptions opts{
         .precision = paths.text_precision,
         .allow_pin = allow_pin,
@@ -424,6 +435,7 @@ struct Codecs::Impl {
         .target_hidden = model::text_dim,
         .peer_host_need_bytes = peer,
     };
+    if (mapped_only) return text_encoder::try_open_mapped(paths.text_encoder, tokenizer_dir, opts);
     return text_encoder::open(paths.text_encoder, tokenizer_dir, opts);
   }
 
@@ -532,19 +544,31 @@ struct Codecs::Impl {
       return !p.empty() && fs::exists(p, ec) && !ec;
     };
     StagedCodecs s;
-    if (!has_text) s.text = open_text(budget, peer, true);
+    auto fits = [&](std::size_t bytes) {
+      return os::plan_host_tier(vram::sat_add(peer, bytes), 0, vram::probe_host_budget(device)) != os::HostTier::disk;
+    };
+    if (!has_text) {
+      s.text = open_text(budget, peer, true, !fits(text_est_bytes));
+      if (!s.text) return {};
+    }
+    auto file_bytes = [](const fs::path& path) {
+      std::error_code ec;
+      const auto bytes = fs::file_size(path, ec);
+      return ec ? std::size_t{0} : static_cast<std::size_t>(bytes);
+    };
     if (paths.is_image_model) {
       if (exists(paths.image_vae)) {
-        if (!has_idec)
+        if (!has_idec && fits(vae::ImageDecoder::host_bytes(paths.image_vae)))
           s.image_dec = init_image_dec(vae::ImageDecoder::load(paths.image_vae, 0, nullptr, paths.spill_dir));
-      } else if (!has_vdec && exists(paths.video_vae_decode)) {
+      } else if (!has_vdec && exists(paths.video_vae_decode) && fits(vae::Decoder::host_bytes(paths.vae_decode_precision))) {
         s.video_dec = load_video_dec(budget);
       }
       return s;
     }
-    if (!has_venc && exists(paths.video_vae)) s.video_enc = load_video_enc(budget);
-    if (!has_vdec && exists(paths.video_vae_decode)) s.video_dec = load_video_dec(budget);
-    if (!has_audio && exists(paths.audio_vae)) s.audio = load_audio();
+    if (!has_venc && exists(paths.video_vae) && fits(file_bytes(paths.video_vae))) s.video_enc = load_video_enc(budget);
+    if (!has_vdec && exists(paths.video_vae_decode) && fits(vae::Decoder::host_bytes(paths.vae_decode_precision)))
+      s.video_dec = load_video_dec(budget);
+    if (!has_audio && exists(paths.audio_vae) && fits(file_bytes(paths.audio_vae))) s.audio = load_audio();
     return s;
   }
 
@@ -795,10 +819,10 @@ void Codecs::set_peer_host_need(std::size_t peer_host_need_bytes) noexcept {
 }
 
 bool Codecs::host_fits_codecs(const CodecPaths& paths) noexcept {
-  const std::size_t text_bytes =
-      paths.text_encoder.empty() ? 0 : text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
-  return os::plan_host_tier(vram::sat_add(text_bytes, paths.peer_host_need_bytes), 0,
-                            vram::probe_host_budget(paths.device)) != os::HostTier::disk;
+  const auto budget = vram::probe_host_budget(paths.device);
+  const auto full = paths.text_encoder.empty() ? 0 : text_encoder::estimate_host_bytes(paths.text_encoder, paths.text_precision);
+  const auto need = preload_estimate(paths, full, paths.peer_host_need_bytes, budget);
+  return os::plan_host_tier(vram::sat_add(need, paths.peer_host_need_bytes), 0, budget) != os::HostTier::disk;
 }
 
 bool Codecs::has_resident_text() const noexcept { return impl_->has_resident_text(); }
@@ -866,6 +890,35 @@ void Codecs::start_prep(const tela_inputs& in, const Geometry& g, bool need_guid
 void Codecs::clear_prep() {
   drain_future(impl_->prep_guides_rgb);
   drain_future(impl_->prep_sound_waves);
+}
+
+void Codecs::trim_scratch() {
+  clear_prep();
+  impl_->release_text_scratch();
+  impl_->prefix.reset();
+  impl_->prefix_sheets.clear();
+  impl_->prefix_vkeep.clear();
+}
+
+void Codecs::drop_text() {
+  std::lock_guard<std::mutex> lock(impl_->state_mu);
+  if (!impl_->text) return;
+  impl_->text.reset();
+  impl_->aux_evictions.fetch_add(1, std::memory_order_relaxed);
+  perf::state().record_text_eviction();
+  log("codecs", "released text encoder under host memory pressure");
+}
+
+void Codecs::drop_idle_vaes(bool decoding) {
+  if (!decoding) impl_->cancel_and_drain();
+  std::lock_guard<std::mutex> lock(impl_->state_mu);
+  impl_->video_enc.reset();
+  impl_->audio.reset();
+  if (!decoding) {
+    impl_->video_dec.reset();
+    impl_->image_dec.reset();
+    impl_->audio_dec.reset();
+  }
 }
 
 void Codecs::finish_encode() {

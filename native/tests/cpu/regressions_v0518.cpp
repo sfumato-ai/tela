@@ -268,6 +268,10 @@ void test_p0_2_load_w4_streaming_cache() {
           "P0-2: Run 2 under 3 GiB must hit mmap cache with no LayerTable");
   require(count_files(spill_dir) == 0, "P0-2: Run 2 must write 0 ephemeral spill files");
   assert_hosts_bit_identical(run1, run2, "P0-2 run1 vs run2");
+  te::Host preloaded;
+  require(te::map_packed_layers(st, cfg, te::WeightPrecision::int4, &preloaded) != 0,
+          "W4 mapped preload must bind a validated packed cache");
+  assert_hosts_bit_identical(run1, preloaded, "P0-2 W4 preload vs live");
 
   os::set_host_ram_budget_bytes(std::size_t(64) << 30);
   te::Host ram_ref = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
@@ -305,6 +309,8 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
           "P1-1: Run 1 under 3 GiB must stream Comfy NVFP4 directly to PackedLayerCache and mmap it");
   require(count_files(spill_dir) == 0, "P1-1: Run 1 must write 0 ephemeral spill files");
   require(count_files(cache_dir / "text-nvfp4-comfy") == 1, "P1-1: Run 1 must create 1 Comfy NVFP4 cache file");
+  require(te::mapped_preload_bytes(ckpt_path, te::WeightPrecision::nvfp4) == 0,
+          "text-only cache cannot satisfy vision preload");
 
   te::Host txt2 = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
   require(!txt2.store && txt2.data() == nullptr && txt2.mapped_files.size() == 1,
@@ -321,8 +327,28 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
           "P1-1: vision and text-only cache paths must differ");
 
   os::set_host_ram_budget_bytes(std::size_t(64) << 30);
+  require(te::mapped_preload_bytes(ckpt_path, te::WeightPrecision::nvfp4) > 0,
+          "validated packed vision cache supports mapped preload");
   te::Host ram_ref = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
+  require(ram_ref.store && !ram_ref.store.spilled(), "ample headroom retains RAM path");
   assert_hosts_bit_identical(txt2, ram_ref, "P1-1 mmap vs RAM");
+  te::Host mapped;
+  const auto working = te::map_packed_layers(st, cfg, te::WeightPrecision::nvfp4, &mapped);
+  require(working && working == te::mapped_preload_bytes(ckpt_path, te::WeightPrecision::nvfp4),
+          "preload and bind use the same working set");
+  assert_hosts_bit_identical(vis1, mapped, "P1-1 preloaded vs live");
+  require(mapped.final_norm.size() == vis1.final_norm.size() && mapped.vision_piece_count == vis1.vision_piece_count &&
+              mapped.nvfp4_has_pre_scale == vis1.nvfp4_has_pre_scale && mapped.precision == vis1.precision,
+          "preload preserves the encoder layout");
+  mapped = {};
+  const auto vision_cache = vis1.mapped_files[0]->path();
+  vis1 = {};
+  { std::ofstream(vision_cache, std::ios::binary | std::ios::trunc) << "incomplete"; }
+  require(te::mapped_preload_bytes(ckpt_path, te::WeightPrecision::nvfp4) == 0,
+          "incomplete cache cannot reduce the host estimate");
+  require(!te::map_packed_layers(st, cfg, te::WeightPrecision::nvfp4, &mapped) && !mapped.store &&
+              mapped.mapped_files.empty() && fs::file_size(vision_cache) == 10,
+          "invalidated cache skips speculative preload without repacking");
 
   const fs::path blocked_cache = tmp.dir / "blocked_cache";
   { std::ofstream(blocked_cache) << "x"; }

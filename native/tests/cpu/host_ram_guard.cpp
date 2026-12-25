@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/os.h"
+#include "models/h3/host_recovery.h"
 #include "core/parse.h"
 #include "engine/media.h"
 
@@ -59,6 +60,34 @@ void test_headroom_and_synthetic_commit_cap() {
   }
 }
 
+void test_staged_recovery() {
+  using models::h3::Reclaim;
+  constexpr std::size_t gib = std::size_t(1) << 30;
+  const os::HostRamError retry("resample", 2 * gib, 3 * gib);
+  require(retry.retry_bytes({32 * gib, 4 * gib, 5 * gib, 0}) == 3 * gib,
+          "retry includes decoded source released on unwind");
+  require(retry.retry_bytes({32 * gib, 4 * gib, 2 * gib, 0}) == 2 * gib,
+          "a drop in available commit must not shrink retry");
+  constexpr Reclaim order[]{Reclaim::scratch, Reclaim::text, Reclaim::codecs, Reclaim::dit};
+  for (int fits = 0; fits <= 5; ++fits) {
+    int actions = 0, probes = 0;
+    const auto mem = models::h3::recover_host_ram(gib, [&] {
+      require(actions == probes, "probe before each tier");
+      return os::HostMemInfo{32 * gib, 16 * gib, 5 * gib - (probes++ < fits ? 1 : 0), 0};
+    }, [&](Reclaim step) {
+      require(actions < 4 && step == order[actions], "cheap allocations before model weights");
+      ++actions;
+    });
+    require(actions == std::min(4, fits) && probes == actions + 1, "stop when host commit fits");
+    require(error_of([&] { os::require_host_ram(gib, "test", &mem); }).empty() == (fits <= 4),
+            "unrecoverable allocation still fails");
+  }
+  const auto impossible = models::h3::recover_host_ram(33 * gib,
+      [&] { return os::HostMemInfo{32 * gib, 16 * gib, 16 * gib, 0}; },
+      [](Reclaim) { require(false, "do not unload for impossible requests"); });
+  require(os::host_alloc_headroom_bytes(impossible) < 33 * gib, "impossible request remains blocked");
+}
+
 void test_ram_budget_and_streaming_differential() {
   check::ScratchDir scratch("host_ram_guard");
   constexpr int w = 128, h = 128, frames = 20;
@@ -77,7 +106,16 @@ void test_ram_budget_and_streaming_differential() {
   } reset_guard;
 
   os::set_host_ram_budget_bytes(std::size_t(1) << 20);
-  const std::string err = error_of([&] { (void)engine::read_clip(mp4, 0, 0.0); });
+  bool retryable = false;
+  const std::string err = error_of([&] {
+    try {
+      (void)engine::read_clip(mp4, 0, 0.0);
+    } catch (const os::HostRamError& error) {
+      retryable = error.need_bytes == os::checked_rgb_bytes(frames, h, w);
+      throw;
+    }
+  });
+  require(retryable, "reference read carries the actual allocation size to the server");
   require(err.find("read_clip") != std::string::npos && err.find("--ram-budget") != std::string::npos,
           "tight --ram-budget rejects materialized read_clip with clear diagnostic: " + err);
 
@@ -101,6 +139,7 @@ void test_ram_budget_and_streaming_differential() {
 
 int main() {
   return check::run("host_ram_guard", [] {
+    test_staged_recovery();
     test_checked_rgb_bytes_and_overflow();
     test_headroom_and_synthetic_commit_cap();
     test_ram_budget_and_streaming_differential();

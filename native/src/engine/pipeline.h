@@ -229,6 +229,7 @@ struct Pipeline {
   virtual std::size_t vram_mapped_bytes() const noexcept { return 0; }
   virtual ResidencyStatus residency_status() const noexcept { return {}; }
   virtual PreviewFramesView preview_frames() const noexcept { return {}; }
+  virtual bool reclaim_host_ram(std::size_t, cudaStream_t) { return false; }
 };
 
 struct Family {

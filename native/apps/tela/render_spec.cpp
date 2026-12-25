@@ -718,6 +718,7 @@ LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_tar
 
 LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps) {
   try { return load_refs(refs, frames > 0 ? frames + 32 : 0, clip_target_fps); }
+  catch (const os::HostRamError&) { throw; }
   catch (const BadRequest&) { throw; }
   catch (const std::exception& e) { throw BadRequest(e.what(), "refs"); }
 }

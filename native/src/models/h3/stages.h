@@ -387,6 +387,9 @@ class Codecs {
 
   void start_prep(const tela_inputs& inputs, const Geometry& geometry, bool need_guide, bool need_sound);
   void clear_prep();
+  void trim_scratch();
+  void drop_text();
+  void drop_idle_vaes(bool decoding);
   void finish_encode();
   void finish_decode();
   std::optional<Prompt> try_load_cached_prompt(const tela_inputs& inputs, const Geometry& geometry,

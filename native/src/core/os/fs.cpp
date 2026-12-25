@@ -137,6 +137,17 @@ struct MappedFile::DirectState {
   bool warm_cached = false;
 #else
   int direct_fd = -1;
+  dev_t device{};
+  ino_t inode{};
+
+  int reopen(const fs::path& path, int flags) const noexcept {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | flags);
+    if (fd < 0) return -1;
+    struct stat st {};
+    if (::fstat(fd, &st) == 0 && st.st_dev == device && st.st_ino == inode) return fd;
+    ::close(fd);
+    return -1;
+  }
 #  ifdef __linux__
   std::once_flag cached_open_once;
   std::atomic<int> cached_fd{-1};
@@ -213,6 +224,8 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
     ::close(fd);
     throw std::runtime_error(path.string() + ": not a regular file");
   }
+  direct->device = st.st_dev;
+  direct->inode = st.st_ino;
   size_ = static_cast<std::size_t>(st.st_size);
   if (size_ == 0) {
     ::close(fd);
@@ -299,7 +312,7 @@ void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const no
         (void)::posix_fadvise(existing, static_cast<off_t>(begin), static_cast<off_t>(end - begin),
                               POSIX_FADV_DONTNEED);
       } else {
-        const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+        const int fd = direct_->reopen(path_, 0);
         if (fd >= 0) {
           (void)::posix_fadvise(fd, static_cast<off_t>(begin), static_cast<off_t>(end - begin),
                                 POSIX_FADV_DONTNEED);
@@ -517,8 +530,8 @@ std::size_t MappedFile::direct_align_bytes() const noexcept {
   if (!direct_ || size_ == 0 || path_.empty()) return 0;
   std::call_once(direct_->open_once, [&] {
 #ifdef _WIN32
-    HANDLE h = CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                           FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+    HANDLE h = ReOpenFile(file_handle_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
     if (h != INVALID_HANDLE_VALUE) {
       std::size_t align = k_direct_align_min_bytes;
       FILE_STORAGE_INFO storage{};
@@ -531,7 +544,7 @@ std::size_t MappedFile::direct_align_bytes() const noexcept {
       direct_->align_bytes.store(align, std::memory_order_release);
     }
 #elif defined(O_DIRECT)
-    const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    const int fd = direct_->reopen(path_, O_DIRECT);
     if (fd >= 0) {
       direct_->direct_fd = fd;
       direct_->align_bytes.store(k_direct_align_min_bytes, std::memory_order_release);
@@ -645,7 +658,7 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
 #ifdef __linux__
   if (direct_ && !path_.empty()) {
     std::call_once(direct_->cached_open_once, [&] {
-      const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+      const int fd = direct_->reopen(path_, 0);
       if (fd >= 0) {
         (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
         direct_->cached_fd.store(fd, std::memory_order_release);

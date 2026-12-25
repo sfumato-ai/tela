@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -275,6 +276,18 @@ class ScopedRamBudget {
   std::optional<std::size_t> prev_;
 };
 std::size_t checked_rgb_bytes(int frames, int height, int width);
+struct HostRamError final : std::runtime_error {
+  HostRamError(const std::string& message, std::size_t need, std::size_t available)
+      : std::runtime_error(message), need_bytes(need), available_bytes(available) {}
+  std::size_t retry_bytes(const HostMemInfo& now) const noexcept {
+    const auto current = now.effective_available_bytes();
+    const auto unwound = current > available_bytes ? current - available_bytes : 0;
+    return need_bytes + std::min(unwound, std::numeric_limits<std::size_t>::max() - need_bytes);
+  }
+  std::size_t need_bytes;
+  std::size_t available_bytes;
+};
+
 void require_host_ram(std::size_t need_bytes, std::string_view label, const HostMemInfo* mem_override = nullptr);
 bool prefers_nvme_spill(std::size_t need_bytes) noexcept;
 bool prefers_parallel_direct() noexcept;
