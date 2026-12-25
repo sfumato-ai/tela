@@ -239,6 +239,7 @@ Snapshot make_host_snapshot(const os::HostMemInfo& mem, std::size_t budget_cap_b
                             std::optional<std::size_t> cgroup_avail_bytes, std::size_t process_rss_bytes) {
   Snapshot snap{};
   if (mem.total_bytes == 0) return snap;
+  snap.limits.reserve(cgroup_avail_bytes ? 3u : 2u);
   const std::size_t reserve =
       os::host_reserve_bytes(budget_cap_bytes > 0 ? std::min(mem.total_bytes, budget_cap_bytes) : mem.total_bytes);
   const std::optional<std::size_t> cap_eff =
