@@ -33,10 +33,10 @@ if(TELA_SANITIZER AND NOT MSVC)
   # Applied after project() so CUDA compiler ABI detection (CUDAHOSTCXX) never inherits host sanitizer runtimes.
   if(TELA_SANITIZER STREQUAL "asan")
     add_compile_options(
-      "$<$<COMPILE_LANGUAGE:C>:-fsanitize=address,undefined;-fno-omit-frame-pointer;-fno-sanitize-recover=all;-fsanitize=float-divide-by-zero>"
-      "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer;-D_GLIBCXX_ASSERTIONS;-fno-sanitize-recover=all;-fsanitize=float-divide-by-zero>"
+      "$<$<COMPILE_LANGUAGE:C>:-fsanitize=address,undefined,float-cast-overflow,float-divide-by-zero;-fno-omit-frame-pointer;-fno-sanitize-recover=all>"
+      "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined,float-cast-overflow,float-divide-by-zero;-fno-omit-frame-pointer;-D_GLIBCXX_ASSERTIONS;-fno-sanitize-recover=all>"
     )
-    add_link_options("$<$<LINK_LANGUAGE:C,CXX>:-fsanitize=address,undefined>")
+    add_link_options("$<$<LINK_LANGUAGE:C,CXX>:-fsanitize=address,undefined,float-cast-overflow,float-divide-by-zero>")
   elseif(TELA_SANITIZER STREQUAL "tsan")
     add_compile_options(
       "$<$<COMPILE_LANGUAGE:C>:-fsanitize=thread;-fno-omit-frame-pointer>"
@@ -61,6 +61,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(MSVC)
   add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/Zc:preprocessor;/Zc:__cplusplus;/bigobj>")
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  if(NOT DEFINED CMAKE_MSVC_DEBUG_INFORMATION_FORMAT)
+    set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
+  endif()
 endif()
 
 find_package(CUDAToolkit REQUIRED)
@@ -663,6 +666,10 @@ if(TELA_TESTS)
   )
   target_link_libraries(tela_test_support INTERFACE tela_gpu)
 
+  add_custom_target(tela_cpu_tests)
+  add_custom_target(tela_l0_tests)
+  add_custom_target(tela_l1_tests)
+
   function(tela_add_test label name rel_src)
     set(_full_src "${PROJECT_SOURCE_DIR}/${rel_src}")
     if(NOT EXISTS "${_full_src}")
@@ -678,17 +685,22 @@ if(TELA_TESTS)
       )
     endif()
     add_test(NAME ${name} COMMAND test_${name})
-    set_tests_properties(${name} PROPERTIES LABELS "${label}" SKIP_RETURN_CODE 77)
     if(label STREQUAL "cpu")
+      add_dependencies(tela_cpu_tests test_${name})
+      set_tests_properties(${name} PROPERTIES LABELS "${label}")
       if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
         set_tests_properties(${name} PROPERTIES TIMEOUT 180)
       else()
         set_tests_properties(${name} PROPERTIES TIMEOUT 60)
       endif()
     elseif(label STREQUAL "l0")
-      set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 120)
+      add_dependencies(tela_l0_tests test_${name})
+      set_tests_properties(${name} PROPERTIES LABELS "${label}" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
     elseif(label STREQUAL "l1")
-      set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu)
+      add_dependencies(tela_l1_tests test_${name})
+      set_tests_properties(${name} PROPERTIES LABELS "${label}" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu)
+    else()
+      set_tests_properties(${name} PROPERTIES LABELS "${label}" SKIP_RETURN_CODE 77)
     endif()
   endfunction()
 
@@ -704,7 +716,11 @@ if(TELA_TESTS)
   tela_add_test(cpu core_oom_report tests/cpu/core_oom_report.cpp tela_core)
   tela_add_test(cpu core_os tests/cpu/core_os.cpp tela_core)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
-  set_tests_properties(os_cgroup_mem_info PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    set_tests_properties(os_cgroup_mem_info PROPERTIES LABELS "cpu" TIMEOUT 180)
+  else()
+    set_tests_properties(os_cgroup_mem_info PROPERTIES LABELS "cpu" TIMEOUT 60)
+  endif()
   tela_add_test(cpu core_perf tests/cpu/core_perf.cpp tela_core)
   tela_add_test(cpu fastpath_contracts tests/cpu/fastpath_contracts.cpp tela_cli_support)
   tela_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp tela_core)
@@ -817,8 +833,13 @@ if(TELA_TESTS)
   if(UNIX AND NOT APPLE)
     set_target_properties(test_c_abi_smoke PROPERTIES BUILD_RPATH "$ORIGIN")
   endif()
+  add_dependencies(tela_cpu_tests test_c_abi_smoke)
   add_test(NAME c_abi_smoke COMMAND test_c_abi_smoke)
-  set_tests_properties(c_abi_smoke PROPERTIES LABELS "cpu" SKIP_RETURN_CODE 77 TIMEOUT 60)
+  if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    set_tests_properties(c_abi_smoke PROPERTIES LABELS "cpu" TIMEOUT 180)
+  else()
+    set_tests_properties(c_abi_smoke PROPERTIES LABELS "cpu" TIMEOUT 60)
+  endif()
   if(WIN32)
     set_tests_properties(c_abi_smoke PROPERTIES
       ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:tela>;PATH=path_list_prepend:$<TARGET_FILE_DIR:tela_w4a4>"
@@ -827,6 +848,7 @@ if(TELA_TESTS)
 
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_custom_target(test_abi_exports DEPENDS tela tela_w4a4)
+  add_dependencies(tela_cpu_tests test_abi_exports)
   add_test(NAME abi_exports
     COMMAND ${Python3_EXECUTABLE} "${PROJECT_SOURCE_DIR}/../scripts/check_abi.py"
             --lib "$<TARGET_FILE:tela>" --manifest "${PROJECT_SOURCE_DIR}/../scripts/abi_exports_tela.txt"
@@ -838,13 +860,17 @@ if(TELA_TESTS)
     c_abi_concurrency
     cli_combinations
     concurrency
+    core_duty
     core_log
+    core_oom_report
     core_os
     engine_interactions
     engine_output_name
     engine_preview
     engine_serve
     fastpath_contracts
+    h3_preview_tae
+    h3_unpruned_adaln
     health_residency
     host_ram_guard
     lora_universal
@@ -856,8 +882,23 @@ if(TELA_TESTS)
     streaming_video_io
     tokenizer_gemma
     upscaler_cli_and_policy
-    h3_preview_tae
     PROPERTIES LABELS "cpu;mt"
+  )
+
+  set_tests_properties(
+    cli_combinations
+    concurrency
+    core_duty
+    core_oom_report
+    engine_interactions
+    engine_serve
+    fastpath_contracts
+    h3_preview_tae
+    health_residency
+    regressions_v0518
+    serve_auth
+    streaming_video_io
+    PROPERTIES RUN_SERIAL TRUE
   )
 
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
@@ -944,6 +985,7 @@ if(TELA_TESTS)
   if(UNIX AND NOT APPLE)
     set_target_properties(test_w4a4_c_gpu PROPERTIES BUILD_RPATH "$ORIGIN")
   endif()
+  add_dependencies(tela_l0_tests test_w4a4_c_gpu)
   add_test(NAME w4a4_c_gpu COMMAND test_w4a4_c_gpu)
   set_tests_properties(w4a4_c_gpu PROPERTIES LABELS "l0" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
   if(WIN32)

@@ -1,6 +1,7 @@
 #include "check.h"
 #include "core/check.h"
 #include "core/math.h"
+#include "core/parse.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
@@ -174,7 +175,8 @@ void test_gelu_tanh_quantize(Rng& rng) {
 
 void test_real_checkpoint(const std::filesystem::path& ckpt_path, bool break_lora, bool break_nibble) {
   if (!std::filesystem::exists(ckpt_path)) {
-    std::printf("  [real checkpoint] %s not found, skipping real-weight oracle\n", ckpt_path.c_str());
+    std::printf("  [real checkpoint] %s not found, skipping real-weight oracle\n",
+                parse::utf8_from_path(ckpt_path).c_str());
     return;
   }
   Safetensors st(ckpt_path);

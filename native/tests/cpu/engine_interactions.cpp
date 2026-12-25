@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -250,6 +251,8 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
 
   const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d" "IHDR", 16);
   std::mutex last_job_mu;
+  std::condition_variable render_done_cv;
+  int render_done_count = 0;
   cli::RenderSpec last_job;
   auto snapshot_last_job = [&] {
     std::lock_guard<std::mutex> lk(last_job_mu);
@@ -260,24 +263,29 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
   backend.models_dir = tmp.dir / "models";
   backend.work_dir = tmp.dir / "work";
   backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn&) -> cli::RenderResult {
+    write_bytes_file(job.out, fake_png);
     {
       std::lock_guard<std::mutex> lk(last_job_mu);
       last_job = job;
+      ++render_done_count;
     }
-    write_bytes_file(job.out, fake_png);
+    render_done_cv.notify_all();
     return {.out = job.out, .frames = 1, .width = 512, .height = 512};
   };
   cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
   server.start();
   httplib::Client http("127.0.0.1", server.port());
   auto wait_video_done = [&](const std::string& id) {
-    for (int i = 0; i < 200; ++i) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
       const auto g = http.Get("/v1/videos/" + id);
       if (g && g->status == 200) {
         const std::string st = nlohmann::json::parse(g->body).value("status", "");
         if (st == "completed" || st == "failed") return st;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      std::unique_lock<std::mutex> lk(last_job_mu);
+      const int seen = render_done_count;
+      render_done_cv.wait_for(lk, std::chrono::milliseconds(5), [&] { return render_done_count != seen; });
     }
     return std::string("timeout");
   };

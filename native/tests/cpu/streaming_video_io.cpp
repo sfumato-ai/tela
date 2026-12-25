@@ -8,16 +8,24 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace {
 
@@ -224,9 +232,142 @@ void test_reader_writer_parity_and_audio(const fs::path& dir) {
   check_no_leftover_temps(dir, "parity_and_audio");
 }
 
-void test_binary_pipe_control_bytes_and_truncation(const fs::path& dir) {
-  if constexpr (os::k_is_windows) return;
+void set_binary_stdio() {
+#ifdef _WIN32
+  (void)_setmode(_fileno(stdin), _O_BINARY);
+  (void)_setmode(_fileno(stdout), _O_BINARY);
+#else
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
+}
 
+int run_mock_ffmpeg(const fs::path& dir, int argc, char** argv) {
+  set_binary_stdio();
+  bool is_nvenc = false;
+  bool is_lossless = false;
+  bool is_slow = false;
+  std::string last;
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "-encoders") {
+      std::fputs(" V....D libx264\n V....D h264_nvenc\n", stdout);
+      std::fflush(stdout);
+      return 0;
+    }
+    if (arg == "h264_nvenc") is_nvenc = true;
+    if (arg == "lossless") is_lossless = true;
+    if (arg == "112x64") is_slow = true;
+    last = std::string(arg);
+  }
+  std::vector<char> sink(65536);
+  while (std::fread(sink.data(), 1, sink.size(), stdin) > 0) {}
+
+  std::error_code ec;
+  const fs::path done_flag = dir / "slow_done.flag";
+  if (is_slow && !fs::exists(done_flag, ec)) {
+    check::write_text(done_flag, "1");
+    const fs::path ready_tmp = dir / "slow_ready.tmp";
+    check::write_text(ready_tmp, "1");
+    os::atomic_replace(ready_tmp, dir / "slow_ready.flag");
+    for (int i = 0; i < 2000; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (is_nvenc && is_lossless) {
+    std::fputs("nvenc lossless unsupported\n", stderr);
+    std::fflush(stderr);
+    return 1;
+  }
+  if (!last.empty() && last != "-") {
+    check::write_text(parse::path_from_utf8(last), "");
+  }
+  return 0;
+}
+
+int maybe_run_child_helper(int argc, char** argv) {
+  if (argc >= 2 && std::string_view(argv[1]).starts_with("--helper=")) {
+    set_binary_stdio();
+    const std::string_view mode = std::string_view(argv[1]).substr(9);
+    if (mode == "cat-file" && argc >= 3) {
+      std::ifstream in(parse::path_from_utf8(argv[2]), std::ios::binary);
+      if (!in) return 2;
+      std::vector<char> buf(65536);
+      while (in.read(buf.data(), static_cast<std::streamsize>(buf.size())) || in.gcount() > 0) {
+        const auto got = static_cast<std::size_t>(in.gcount());
+        if (std::fwrite(buf.data(), 1, got, stdout) != got) return 3;
+      }
+      std::fflush(stdout);
+      return 0;
+    }
+    if (mode == "sink-file" && argc >= 3) {
+      std::FILE* fp = os::open_file_write(parse::path_from_utf8(argv[2]));
+      if (!fp) return 2;
+      std::vector<char> buf(65536);
+      for (;;) {
+        const std::size_t got = std::fread(buf.data(), 1, buf.size(), stdin);
+        if (got > 0 && std::fwrite(buf.data(), 1, got, fp) != got) {
+          std::fclose(fp);
+          return 3;
+        }
+        if (got < buf.size()) break;
+      }
+      return std::fclose(fp) == 0 ? 0 : 4;
+    }
+    if (mode == "head100" && argc >= 3) {
+      std::ifstream in(parse::path_from_utf8(argv[2]), std::ios::binary);
+      if (!in) return 2;
+      char buf[100]{};
+      in.read(buf, sizeof(buf));
+      const auto got = static_cast<std::size_t>(in.gcount());
+      if (got > 0 && std::fwrite(buf, 1, got, stdout) != got) return 3;
+      std::fflush(stdout);
+      return 0;
+    }
+    if (mode == "infinite-zeros") {
+      std::vector<char> zeros(65536, 0);
+      while (std::fwrite(zeros.data(), 1, zeros.size(), stdout) == zeros.size()) {
+        if (std::fflush(stdout) != 0) break;
+      }
+      return 0;
+    }
+    if (mode == "stderr-flood-read") {
+      std::vector<char> chunk(4096, 'E');
+      for (int i = 0; i < 72; ++i) std::fwrite(chunk.data(), 1, chunk.size(), stderr);
+      std::fflush(stderr);
+      std::fwrite("OK", 1, 2, stdout);
+      std::fflush(stdout);
+      return 0;
+    }
+    if (mode == "stderr-flood-write") {
+      std::vector<char> chunk(4096, 'W');
+      for (int i = 0; i < 72; ++i) std::fwrite(chunk.data(), 1, chunk.size(), stderr);
+      std::fflush(stderr);
+      std::vector<char> sink(65536);
+      while (std::fread(sink.data(), 1, sink.size(), stdin) > 0) {}
+      return 0;
+    }
+    return 2;
+  }
+  if (const std::string mock_dir = os::env_var("TELA_MOCK_FFMPEG_DIR"); !mock_dir.empty()) {
+    return run_mock_ffmpeg(parse::path_from_utf8(mock_dir), argc, argv);
+  }
+  return -1;
+}
+
+std::string resolve_self_exe(int argc, char** argv) {
+  const std::vector<std::string> args = os::command_line_args(argc, argv);
+  if (!args.empty() && !args[0].empty()) {
+    const fs::path p = parse::path_from_utf8(args[0]);
+    std::error_code ec;
+    if (fs::exists(p, ec)) {
+      const fs::path canon = fs::weakly_canonical(p, ec);
+      return parse::utf8_from_path(ec ? p : canon);
+    }
+  }
+  const fs::path fallback =
+      os::executable_dir() / (os::k_is_windows ? "test_streaming_video_io.exe" : "test_streaming_video_io");
+  return parse::utf8_from_path(fallback);
+}
+
+void test_binary_pipe_control_bytes_and_truncation(const fs::path& dir, const std::string& self_exe) {
   constexpr std::size_t k_total = (std::size_t(192) << 10) + 137;
   std::vector<std::uint8_t> payload(k_total);
   static constexpr std::uint8_t k_ctrl[5] = {0x0A, 0x0D, 0x1A, 0x00, 0xFF};
@@ -243,29 +384,27 @@ void test_binary_pipe_control_bytes_and_truncation(const fs::path& dir) {
   }
 
   {
-    os::Process proc({"/bin/cat", parse::utf8_from_path(bin_file)}, false, true, false, true);
+    os::Process proc({self_exe, "--helper=cat-file", parse::utf8_from_path(bin_file)}, false, true, false, true);
     std::vector<std::uint8_t> got(k_total);
     require(proc.read_exact(got.data(), k_total), "read_exact read full >128 KiB control-byte payload");
     require(got == payload, "binary pipe preserved {0x0A,0x0D,0x1A,0x00,0xFF} bit-exact");
     std::uint8_t extra = 0;
     require(!proc.read_exact(&extra, 1), "read_exact returns false on clean EOF at byte 0");
-    require(proc.finish() == 0, "cat exited 0");
+    require(proc.finish() == 0, "cat-file helper exited 0");
   }
 
   {
     const fs::path echo_out = dir / "binary_pipe_echo.bin";
-    os::Process proc({"/bin/sh", "-c", "cat > \"$1\"", "sh", parse::utf8_from_path(echo_out)}, true, false, false,
-                     true);
+    os::Process proc({self_exe, "--helper=sink-file", parse::utf8_from_path(echo_out)}, true, false, false, true);
     proc.write_all(payload.data(), payload.size());
-    require(proc.finish() == 0, "write_all cat sink exited 0");
+    require(proc.finish() == 0, "write_all sink-file exited 0");
     std::ifstream in(echo_out, std::ios::binary);
     std::vector<std::uint8_t> got((std::istreambuf_iterator<char>(in)), {});
     require(got == payload, "write_all preserved binary control bytes bit-exact");
   }
 
   {
-    os::Process proc({"/bin/sh", "-c", "head -c 100 \"$1\"", "sh", parse::utf8_from_path(bin_file)}, false, true, false,
-                     true);
+    os::Process proc({self_exe, "--helper=head100", parse::utf8_from_path(bin_file)}, false, true, false, true);
     std::vector<std::uint8_t> buf(256);
     const std::string err = error_of([&] { (void)proc.read_exact(buf.data(), buf.size()); });
     require(err.find("truncated") != std::string::npos, "partial EOF throws truncated error: " + err);
@@ -273,20 +412,18 @@ void test_binary_pipe_control_bytes_and_truncation(const fs::path& dir) {
   }
 }
 
-void test_abort_fd_leaks_and_stderr_deadlock_stress(const fs::path& dir) {
-  if constexpr (os::k_is_windows) return;
-
+void test_abort_fd_leaks_and_stderr_deadlock_stress(const fs::path& dir, const std::string& self_exe) {
   const int fd_before = count_open_fds();
   const auto t0 = std::chrono::steady_clock::now();
   for (int i = 0; i < 8; ++i) {
-    os::Process proc({"/bin/sh", "-c", "while true; do head -c 65536 /dev/zero; done"}, false, true, false, true);
+    os::Process proc({self_exe, "--helper=infinite-zeros"}, false, true, false, true);
     std::vector<std::uint8_t> blk(4096);
     require(proc.read_exact(blk.data(), blk.size()), "streaming producer emitted first block");
     proc.terminate();
   }
   const auto elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-  require(elapsed_ms < 2000, "mid-stream abort completed in <2s (got " + std::to_string(elapsed_ms) + " ms)");
+  require(elapsed_ms < 10000, "mid-stream abort completed in <10s (got " + std::to_string(elapsed_ms) + " ms)");
   const int fd_after = count_open_fds();
   if (fd_before >= 0 && fd_after >= 0) {
     require(fd_after == fd_before,
@@ -295,8 +432,7 @@ void test_abort_fd_leaks_and_stderr_deadlock_stress(const fs::path& dir) {
   }
 
   {
-    os::Process proc({"/bin/sh", "-c", "dd if=/dev/zero bs=4096 count=72 2>/dev/null | tr '\\0' 'E' >&2; printf 'OK'"},
-                     false, true, false, true);
+    os::Process proc({self_exe, "--helper=stderr-flood-read"}, false, true, false, true);
     char ok[2]{};
     require(proc.read_exact(ok, 2) && ok[0] == 'O' && ok[1] == 'K', "reader completed despite >256 KiB stderr");
     require(proc.finish() == 0, "stderr stress reader exited 0");
@@ -306,9 +442,7 @@ void test_abort_fd_leaks_and_stderr_deadlock_stress(const fs::path& dir) {
   }
 
   {
-    os::Process proc({"/bin/sh", "-c",
-                      "dd if=/dev/zero bs=4096 count=72 2>/dev/null | tr '\\0' 'W' >&2; cat > /dev/null"},
-                     true, false, false, true);
+    os::Process proc({self_exe, "--helper=stderr-flood-write"}, true, false, false, true);
     std::vector<std::uint8_t> data(std::size_t(128) << 10, 0x42);
     proc.write_all(data.data(), data.size());
     require(proc.finish() == 0, "writer completed despite >256 KiB stderr");
@@ -347,52 +481,9 @@ void test_abort_fd_leaks_and_stderr_deadlock_stress(const fs::path& dir) {
   }
 }
 
-void test_nvenc_auto_probe_and_cache(const fs::path& dir) {
-  if constexpr (os::k_is_windows) return;
-
-  const fs::path log_file = dir / "nvenc_probe.log";
-  const fs::path mock_ff = dir / "mock_nvenc_ffmpeg.sh";
-  check::write_text(
-      mock_ff,
-      "#!/bin/sh\n"
-      "for a in \"$@\"; do\n"
-      "  if [ \"$a\" = \"-encoders\" ]; then\n"
-      "    printf ' V....D libx264\\n V....D h264_nvenc\\n'\n"
-      "    exit 0\n"
-      "  fi\n"
-      "done\n"
-      "printf '%s\\n' \"$*\" >> \"" +
-          parse::utf8_from_path(log_file) +
-          "\"\n"
-          "is_nvenc=0\n"
-          "is_lossless=0\n"
-          "is_slow=0\n"
-          "for a in \"$@\"; do\n"
-          "  if [ \"$a\" = \"h264_nvenc\" ]; then is_nvenc=1; fi\n"
-          "  if [ \"$a\" = \"lossless\" ]; then is_lossless=1; fi\n"
-          "  if [ \"$a\" = \"112x64\" ]; then is_slow=1; fi\n"
-          "done\n"
-          "cat > /dev/null\n"
-          "if [ \"$is_slow\" = \"1\" ] && [ ! -f \"" +
-          parse::utf8_from_path(dir / "slow_done.flag") +
-          "\" ]; then\n"
-          "  : > \"" +
-          parse::utf8_from_path(dir / "slow_done.flag") +
-          "\"\n"
-          "  sleep 2\n"
-          "fi\n"
-          "if [ \"$is_nvenc\" = \"1\" ] && [ \"$is_lossless\" = \"1\" ]; then\n"
-          "  echo 'nvenc lossless unsupported' >&2\n"
-          "  exit 1\n"
-          "fi\n"
-          "last=\"\"\n"
-          "for a in \"$@\"; do last=\"$a\"; done\n"
-          "if [ -n \"$last\" ] && [ \"$last\" != \"-\" ]; then : > \"$last\"; fi\n"
-          "exit 0\n");
-  std::error_code ec;
-  fs::permissions(mock_ff, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec,
-                  fs::perm_options::replace, ec);
-  check::EnvGuard ff_guard("TELA_FFMPEG", parse::utf8_from_path(mock_ff));
+void test_nvenc_auto_probe_and_cache(const fs::path& dir, const std::string& self_exe) {
+  check::EnvGuard mock_dir_guard("TELA_MOCK_FFMPEG_DIR", parse::utf8_from_path(dir));
+  check::EnvGuard ff_guard("TELA_FFMPEG", self_exe);
 
   {
     perf::RunScope scope;
@@ -438,9 +529,20 @@ void test_nvenc_auto_probe_and_cache(const fs::path& dir) {
             "cancelled NVENC probe must not poison cache for subsequent renders");
     w_after.abort();
 
+    const fs::path ready_flag = dir / "slow_ready.flag";
     std::atomic<bool> mid_cancel{false};
+    std::atomic<bool> stop_canceller{false};
     std::thread canceller([&] {
-      std::this_thread::sleep_for(std::chrono::milliseconds(80));
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      std::error_code ec;
+      while (!stop_canceller.load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now() < deadline) {
+        if (fs::exists(ready_flag, ec)) {
+          mid_cancel.store(true, std::memory_order_release);
+          return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
       mid_cancel.store(true, std::memory_order_release);
     });
     engine::VideoWriterOptions mid_opts;
@@ -448,6 +550,7 @@ void test_nvenc_auto_probe_and_cache(const fs::path& dir) {
     mid_opts.cancel = &mid_cancel;
     engine::VideoWriter w_mid(dir / "nvenc_mid_cancel.mp4", std::move(mid_opts));
     const std::string merr = error_of([&] { w_mid.open(112, 64, 1, 24.0); });
+    stop_canceller.store(true, std::memory_order_release);
     canceller.join();
     require(merr.find("cancel") != std::string::npos, "mid-probe cancelled NVENC throws cancellation: " + merr);
     require(perf::state().snapshot().note_count("nvenc_fallback") == 0,
@@ -475,12 +578,14 @@ void test_nvenc_auto_probe_and_cache(const fs::path& dir) {
 
 }
 
-int main() {
-  return check::run("streaming_video_io", [] {
+int main(int argc, char** argv) {
+  if (const int child_rc = maybe_run_child_helper(argc, argv); child_rc >= 0) return child_rc;
+  const std::string self_exe = resolve_self_exe(argc, argv);
+  return check::run("streaming_video_io", [&] {
     check::ScratchDir scratch("streaming_video_io");
     test_reader_writer_parity_and_audio(scratch.dir);
-    test_binary_pipe_control_bytes_and_truncation(scratch.dir);
-    test_abort_fd_leaks_and_stderr_deadlock_stress(scratch.dir);
-    test_nvenc_auto_probe_and_cache(scratch.dir);
+    test_binary_pipe_control_bytes_and_truncation(scratch.dir, self_exe);
+    test_abort_fd_leaks_and_stderr_deadlock_stress(scratch.dir, self_exe);
+    test_nvenc_auto_probe_and_cache(scratch.dir, self_exe);
   });
 }

@@ -1826,7 +1826,7 @@ def scan_repo(
     diff_base: str | None = None,
     check_stale_allowlists: bool | None = None,
     dead_wiring_base: str | None = None,
-    enable_ctest_labels: bool = False,
+    enable_ctest_labels: bool = True,
 ) -> dict:
     slices = build_slices(root)
     pfx = "native/" if (root / "native" / "src").is_dir() else ""
@@ -2121,7 +2121,12 @@ def main() -> int:
     ap.add_argument("--check-stale-allowlists", action="store_true", default=None, help="Enforce stale allowlist checks even outside REPO_ROOT")
     ap.add_argument("--diff", "--base", dest="diff_base", help="Per-PR mode: report findings only for files changed vs <base> (auto-enables dead-wiring check)")
     ap.add_argument("--check-dead-wiring", dest="dead_wiring_base", help="Diff-scoped anti-half-wiring gate vs <base-ref>: fail if newly added src/ helpers or fields have 0 production references in src/")
-    ap.add_argument("--check-ctest-labels", action="store_true", help="Audit CMakeLists.txt for missing mt/sanitizer_fast CTest labels")
+    ap.add_argument(
+        "--check-ctest-labels",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Audit CMakeLists.txt for missing mt/sanitizer_fast CTest labels (default: enabled)",
+    )
     ap.add_argument("--markdown", action="store_true", help="Print GitHub PR comment markdown")
     ap.add_argument("--json", dest="json_out")
     ap.add_argument("--top", type=int, default=6)

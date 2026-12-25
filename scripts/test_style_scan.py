@@ -65,9 +65,10 @@ CASES = (
     Case("family-pipeline-stutter-bad", "family_pipeline_stutter_bad", ("--strict",), 1, ("model_family_allowlist", "stuttering filename")),
     Case("multiline-cuda-check-ok", "multiline_cuda_check_ok", ("--strict",), 0, ("1_kernels", "0 /   1 dirty files")),
     Case("cmake-foreach-sources-ok", "cmake_foreach_sources_ok", ("--strict",), 0, ("2_models_nn", "0 /   2 dirty files")),
+    Case("ctest-missing-mt-default-bad", "ctest_missing_mt_bad", ("--strict", "--include-tests"), 1, ("ctest_missing_mt", "foo_mt")),
     Case("ctest-missing-mt-bad", "ctest_missing_mt_bad", ("--strict", "--include-tests", "--check-ctest-labels"), 1, ("ctest_missing_mt", "foo_mt")),
     Case("ctest-missing-sanfast-bad", "ctest_missing_sanfast_bad", ("--strict", "--include-tests", "--check-ctest-labels"), 1, ("ctest_missing_sanitizer_fast", "bar_l0")),
-    Case("ctest-labels-ok", "ctest_labels_ok", ("--strict", "--include-tests", "--check-ctest-labels"), 0, ("4_tests_build_docs", "0 /")),
+    Case("ctest-labels-ok", "ctest_labels_ok", ("--strict", "--include-tests"), 0, ("4_tests_build_docs", "0 /")),
     Case("per-file-hits-printed", "dirty", (), 0, ("--- 1_kernels", "src/kernels/bad.cu", "[marker]")),
 )
 

@@ -31,7 +31,7 @@ using check::require;
 struct TensorRec { std::string name; std::vector<std::int64_t> shape; float val = 0.01f; };
 using MetaVec = std::vector<std::pair<std::string, std::string>>;
 
-bool near(float a, float b) { return std::fabs(a - b) < 1e-6f; }
+bool approx_eq(float a, float b) { return std::fabs(a - b) < 1e-6f; }
 template <class Fn> bool fails(Fn&& fn, std::string_view needle = "") {
   const std::string err = check::error_of(fn);
   return !err.empty() && (needle.empty() || err.find(needle) != std::string::npos);
@@ -110,25 +110,25 @@ void test_basis_math_oracle() {
   for (const auto& sc : cases) {
     const auto sig = model::shifted_schedule(4, 12.f, 1.f, sc.scale);
     require(sig.size() == 5, sc.tag);
-    for (std::size_t i = 0; i < 5; ++i) require(near(sig[i], sc.want[i]), sc.tag);
+    for (std::size_t i = 0; i < 5; ++i) require(approx_eq(sig[i], sc.want[i]), sc.tag);
     for (const Peak& pk : sc.peaks)
-      require(near(basis::coeffs(basis::Kind::triangular, sig[pk.step], sig[pk.step + 1], 12.f, cv, 12.f), 1.f) &&
-                  near(basis::coeffs(basis::Kind::triangular, sig[pk.step], sig[pk.step + 1], 12.f, ca, 3.f), 1.f) &&
-                  near(cv[pk.idx], pk.v) && near(ca[pk.idx], pk.a), sc.tag);
+      require(approx_eq(basis::coeffs(basis::Kind::triangular, sig[pk.step], sig[pk.step + 1], 12.f, cv, 12.f), 1.f) &&
+                  approx_eq(basis::coeffs(basis::Kind::triangular, sig[pk.step], sig[pk.step + 1], 12.f, ca, 3.f), 1.f) &&
+                  approx_eq(cv[pk.idx], pk.v) && approx_eq(ca[pk.idx], pk.a), sc.tag);
   }
   for (int k : {1, 16, 128, 300}) {
     std::vector<float> c(static_cast<std::size_t>(k), 0.f);
-    require(near(basis::coeffs(basis::Kind::triangular, 0.8f, 0.2f, 1.f, c), 1.f) &&
-                near(basis::coeffs(basis::Kind::triangular, 0.5f, 0.5f, 12.f, c), 1.f) &&
-                near(basis::coeffs(basis::Kind::triangular, 1.f, 1.f, 12.f, c), 1.f) && near(c[0], 1.f) &&
-                near(basis::coeffs(basis::Kind::triangular, 0.f, 0.f, 12.f, c), 1.f) && near(c.back(), 1.f), "edge unity");
+    require(approx_eq(basis::coeffs(basis::Kind::triangular, 0.8f, 0.2f, 1.f, c), 1.f) &&
+                approx_eq(basis::coeffs(basis::Kind::triangular, 0.5f, 0.5f, 12.f, c), 1.f) &&
+                approx_eq(basis::coeffs(basis::Kind::triangular, 1.f, 1.f, 12.f, c), 1.f) && approx_eq(c[0], 1.f) &&
+                approx_eq(basis::coeffs(basis::Kind::triangular, 0.f, 0.f, 12.f, c), 1.f) && approx_eq(c.back(), 1.f), "edge unity");
   }
   std::vector<float> pt(16), cl(16), empty_c;
-  require(near(basis::coeffs(basis::Kind::triangular, 0.5f, 0.4999f, 1.0005f, pt), 1.f) &&
-              near(basis::coeffs(basis::Kind::triangular, 0.5f, 0.48f, 1.05f, cl), 1.f), "Taylor boundary");
+  require(approx_eq(basis::coeffs(basis::Kind::triangular, 0.5f, 0.4999f, 1.0005f, pt), 1.f) &&
+              approx_eq(basis::coeffs(basis::Kind::triangular, 0.5f, 0.48f, 1.05f, cl), 1.f), "Taylor boundary");
   (void)basis::coeffs(basis::Kind::triangular, 0.5f, 0.5f, 12.f, pt);
-  require(near(basis::coeffs(basis::Kind::triangular, 0.5f, 0.5f + 5e-6f, 12.f, cl), 1.f), "clamped unity");
-  for (std::size_t i = 0; i < pt.size(); ++i) require(near(pt[i], cl[i]), "clamped == exact");
+  require(approx_eq(basis::coeffs(basis::Kind::triangular, 0.5f, 0.5f + 5e-6f, 12.f, cl), 1.f), "clamped unity");
+  for (std::size_t i = 0; i < pt.size(); ++i) require(approx_eq(pt[i], cl[i]), "clamped == exact");
 
   const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
   for (auto [s0, s1, sh, tag] : std::array<std::tuple<float, float, float, const char*>, 6>{{
@@ -168,7 +168,7 @@ void test_policy_prefixes_and_guards() {
     require(src.has_value(), tag);
     basis::validate_streams(*src->file, src->path, model::basis_streams(true), 1.f);
     const basis::Meta m = basis::parse_meta(*src->file, src->path);
-    require(near(m.final_step_scale, 0.6f) && m.default_steps == 4, tag);
+    require(approx_eq(m.final_step_scale, 0.6f) && m.default_steps == 4, tag);
   }
 
   for (const auto& [file, tensors, needle] : std::vector<std::tuple<const char*, std::vector<TensorRec>, const char*>>{
@@ -216,7 +216,7 @@ void test_defaults_and_auto_preset() {
   require(is_af(model::apply_head_defaults(o0, af, true)) && o0.pack.sampler == model::Sampler::euler &&
               o0.cfg_scale == 1.f && o0.pack.knots.size() == 5, "default 4-step euler cfg=1");
   require(is_af(model::apply_head_defaults(o1, af, true)) && o1.pack.knots.size() == 9 &&
-              near(o1.pack.knots[1], model::shifted_schedule(8, 8.f, 1.f, 0.6f)[1]), "steps=8 shift=8/2");
+              approx_eq(o1.pack.knots[1], model::shifted_schedule(8, 8.f, 1.f, 0.6f)[1]), "steps=8 shift=8/2");
   require(!model::apply_head_defaults(o2, af, true) && o2.pack.knots.size() == 3 &&
               o2.pack.sampler == model::Sampler::lcm && o2.cfg_scale == 3.f, "explicit preserved");
 
@@ -254,9 +254,9 @@ void test_export_round_trip() {
   const Safetensors rt(dst);
   const basis::Meta m = basis::parse_meta(rt, dst);
   basis::validate_streams(rt, dst, streams, 1.f);
-  require(m.kind == basis::Kind::triangular && near(m.final_step_scale, 0.6f) && m.default_steps == 4 &&
-              near(lora::resolve_scale(rt, dst, "model.diffusion_model.proj_out.basis_proj", "", 8, 1.f), 0.75f) &&
-              near(lora::resolve_scale(rt, dst, "model.diffusion_model.audio_proj_out.basis_proj", "", 8, 1.f), 0.75f) &&
+  require(m.kind == basis::Kind::triangular && approx_eq(m.final_step_scale, 0.6f) && m.default_steps == 4 &&
+              approx_eq(lora::resolve_scale(rt, dst, "model.diffusion_model.proj_out.basis_proj", "", 8, 1.f), 0.75f) &&
+              approx_eq(lora::resolve_scale(rt, dst, "model.diffusion_model.audio_proj_out.basis_proj", "", 8, 1.f), 0.75f) &&
               basis::prepare_export(src_st, src, std::span(streams).subspan(0, 1), 1.f, "model.diffusion_model.").specs.size() == 2,
           "export round-trip");
 }

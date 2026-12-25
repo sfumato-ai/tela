@@ -1,0 +1,397 @@
+name: CUDA Compile & Spill Check
+
+on:
+  pull_request:
+    paths:
+      - "native/src/**/*.cu"
+      - "native/src/**/*.cuh"
+      - "native/src/**/*.cpp"
+      - "native/src/**/*.h"
+      - "native/src/**/*.hpp"
+      - "native/include/**"
+      - "native/apps/**"
+      - "native/tests/**"
+      - "native/CMakeLists.txt"
+      - "native/CMakePresets.json"
+      - "scripts/check_spills.py"
+      - "scripts/check_dead_kernels.py"
+      - "scripts/spills_baseline*.json"
+      - "scripts/dead_kernels_allowlist.json"
+      - ".github/workflows/cuda-compile.yml"
+  push:
+    branches: [main]
+    paths:
+      - "native/src/**/*.cu"
+      - "native/src/**/*.cuh"
+      - "native/src/**/*.cpp"
+      - "native/src/**/*.h"
+      - "native/src/**/*.hpp"
+      - "native/include/**"
+      - "native/apps/**"
+      - "native/tests/**"
+      - "native/CMakeLists.txt"
+      - "native/CMakePresets.json"
+      - "scripts/check_spills.py"
+      - "scripts/check_dead_kernels.py"
+      - "scripts/spills_baseline*.json"
+      - "scripts/dead_kernels_allowlist.json"
+      - ".github/workflows/cuda-compile.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: cuda-compile-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-cuda:
+    name: Linux CUDA ${{ matrix.cuda_ver }} (${{ matrix.label }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_pkg: "13-4"
+            label: "sm_86 binaries + strict spills"
+            cache_tag: "sm86"
+            archs: "86"
+            build_tests: "OFF"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench"
+            spill_baseline: "scripts/spills_baseline_cu134.json"
+            check_sm120a: "false"
+            check_dead_kernels: "false"
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_pkg: "13-4"
+            label: "sm_89 binaries + all cpu/l0/l1 tests + strict spills"
+            cache_tag: "sm89"
+            archs: "89"
+            build_tests: "ON"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests tela_l0_tests tela_l1_tests"
+            spill_baseline: "scripts/spills_baseline_cu134.json"
+            check_sm120a: "false"
+            check_dead_kernels: "false"
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_pkg: "13-4"
+            label: "sm_120/120a binaries + strict spills + dead kernels"
+            cache_tag: "sm120"
+            archs: "120"
+            build_tests: "ON"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench"
+            spill_baseline: "scripts/spills_baseline_cu134.json"
+            check_sm120a: "true"
+            check_dead_kernels: "true"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_pkg: "12-8"
+            label: "sm_86 binaries + strict spills"
+            cache_tag: "sm86"
+            archs: "86"
+            build_tests: "OFF"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench"
+            spill_baseline: "scripts/spills_baseline.json"
+            check_sm120a: "false"
+            check_dead_kernels: "false"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_pkg: "12-8"
+            label: "sm_89 binaries + all cpu/l0/l1 tests + strict spills"
+            cache_tag: "sm89"
+            archs: "89"
+            build_tests: "ON"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests tela_l0_tests tela_l1_tests"
+            spill_baseline: "scripts/spills_baseline.json"
+            check_sm120a: "false"
+            check_dead_kernels: "false"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_pkg: "12-8"
+            label: "sm_120/120a binaries + strict spills + dead kernels"
+            cache_tag: "sm120"
+            archs: "120"
+            build_tests: "ON"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench"
+            spill_baseline: "scripts/spills_baseline.json"
+            check_sm120a: "true"
+            check_dead_kernels: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain (g++-13, Ninja, ccache 4.10.2, CUDA ${{ matrix.cuda_ver }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=10 update
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build curl ca-certificates gnupg xz-utils
+          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=10 update && sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
+              g++-13 gcc-13 \
+              "cuda-nvcc-${{ matrix.cuda_pkg }}" \
+              "cuda-cuobjdump-${{ matrix.cuda_pkg }}" \
+              "cuda-nvdisasm-${{ matrix.cuda_pkg }}" \
+              "cuda-cudart-dev-${{ matrix.cuda_pkg }}" \
+              "libcublas-dev-${{ matrix.cuda_pkg }}" \
+              "cuda-nvml-dev-${{ matrix.cuda_pkg }}" && break
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "apt failed after 5 attempts" >&2
+              exit 1
+            fi
+            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
+            sleep 15
+          done
+          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
+          tar -xf /tmp/ccache.tar.xz -C /tmp
+          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
+          ccache --version
+          "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" --version
+          "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/cuobjdump" --version
+          "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvdisasm" --version
+          echo "/usr/local/cuda-${{ matrix.cuda_ver }}/bin" >> "$GITHUB_PATH"
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESSION=true" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: cuda-compile-v1-linux-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-${{ github.sha }}
+          restore-keys: |
+            cuda-compile-v1-linux-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-
+
+      - name: Configure CMake (${{ matrix.archs }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          ccache -z
+          ccache --max-size=4G
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DTELA_WARNINGS_AS_ERRORS=ON \
+            -DTELA_TESTS=${{ matrix.build_tests }}
+          if [[ "${{ matrix.check_sm120a }}" == "true" ]]; then
+            grep -q 'TELA_HAVE_SM120_ARCH' build/compile_commands.json
+            grep -q '_120a\.cu' build/compile_commands.json
+          fi
+
+      - name: Build targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --target ${{ matrix.build_targets }} --parallel
+          ccache -s
+
+      - name: Save ccache
+        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: cuda-compile-v1-linux-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-${{ github.sha }}
+
+      - name: Static SASS register spill check
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/premerge_gate.py --step spills --build build --baseline "${{ matrix.spill_baseline }}"
+
+      - name: Dead kernel production-reachability check
+        if: matrix.check_dead_kernels == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_dead_kernels.py --build build
+
+  windows-cuda:
+    name: Windows MSVC 2022 + CUDA ${{ matrix.cuda_ver }} (${{ matrix.label }})
+    runs-on: windows-2022
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_env_ver: "12_8"
+            installer_url: "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
+            installer_args: "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 nvml_dev_12.8"
+            label: "sm_89 binaries + all cpu/l0/l1 tests"
+            cache_tag: "sm89"
+            archs: "89"
+            build_tests: "ON"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests tela_l0_tests tela_l1_tests"
+            check_sm120a: "false"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_env_ver: "12_8"
+            installer_url: "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
+            installer_args: "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 nvml_dev_12.8"
+            label: "sm_120/120a probe + binaries"
+            cache_tag: "sm120"
+            archs: "120"
+            build_tests: "OFF"
+            build_targets: "tela tela_w4a4 tela-cli"
+            check_sm120a: "true"
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_env_ver: "13_4"
+            installer_url: "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe"
+            installer_args: "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4 nvml_dev_13.4"
+            label: "sm_89 binaries + all cpu/l0/l1 tests"
+            cache_tag: "sm89"
+            archs: "89"
+            build_tests: "ON"
+            build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests tela_l0_tests tela_l1_tests"
+            check_sm120a: "false"
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_env_ver: "13_4"
+            installer_url: "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe"
+            installer_args: "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4 nvml_dev_13.4"
+            label: "sm_120/120a probe + binaries"
+            cache_tag: "sm120"
+            archs: "120"
+            build_tests: "OFF"
+            build_targets: "tela tela_w4a4 tela-cli"
+            check_sm120a: "true"
+    steps:
+      - name: Configure Windows Defender exclusions and D-drive temp
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $fastTmp = "$env:RUNNER_TEMP\tmp"
+          New-Item -ItemType Directory -Force -Path $fastTmp | Out-Null
+          "TEMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          try {
+            foreach ($p in @(
+              $env:GITHUB_WORKSPACE,
+              $env:RUNNER_TEMP,
+              "C:\Program Files\NVIDIA GPU Computing Toolkit",
+              "C:\Program Files\Microsoft Visual Studio"
+            )) {
+              if ($p) { Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }
+            }
+            foreach ($proc in @(
+              "nvcc.exe", "cicc.exe", "ptxas.exe", "cudafe++.exe", "fatbinary.exe",
+              "cl.exe", "link.exe", "lib.exe", "ninja.exe", "sccache.exe"
+            )) {
+              Add-MpPreference -ExclusionProcess $proc -ErrorAction SilentlyContinue
+            }
+          } catch {
+            Write-Warning "Skipping Windows Defender exclusions: $_"
+          }
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Windows CUDA ${{ matrix.cuda_ver }} Toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = "$env:RUNNER_TEMP\cuda_${{ matrix.cuda_tag }}_windows_network.exe"
+          curl.exe -fsSL "${{ matrix.installer_url }}" -o $installer
+          $p = Start-Process -FilePath $installer -ArgumentList "${{ matrix.installer_args }}" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA ${{ matrix.cuda_ver }} installer failed with exit code $($p.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v${{ matrix.cuda_ver }}"
+          if (-not (Test-Path "$cudaPath\bin\nvcc.exe")) { throw "nvcc.exe not found at $cudaPath\bin\nvcc.exe" }
+          & "$cudaPath\bin\nvcc.exe" --version
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V${{ matrix.cuda_env_ver }}=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          if (Test-Path "$cudaPath\bin\x64") {
+            "$cudaPath\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: "v0.22.0"
+          disable_annotations: "true"
+
+      - name: Configure sccache environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          sccache --version
+          "SCCACHE_DIR=$env:RUNNER_TEMP\sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SCCACHE_CACHE_SIZE=4G" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SCCACHE_IDLE_TIMEOUT=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SCCACHE_GHA_ENABLED=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Setup MSVC 2022 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Restore sccache
+        id: sccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: cuda-compile-v1-win-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-${{ github.sha }}
+          restore-keys: |
+            cuda-compile-v1-win-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-
+
+      - name: Configure CMake (MSVC + ${{ matrix.archs }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          sccache --zero-stats || true
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=cl \
+            -DCMAKE_CXX_COMPILER=cl \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
+            -DTELA_WARNINGS_AS_ERRORS=ON \
+            -DTELA_TESTS=${{ matrix.build_tests }}
+          if [[ "${{ matrix.check_sm120a }}" == "true" ]]; then
+            grep -q 'TELA_HAVE_SM120_ARCH' build/compile_commands.json
+            grep -q '_120a\.cu' build/compile_commands.json
+          fi
+
+      - name: Build targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --target ${{ matrix.build_targets }} --parallel
+
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+
+      - name: Save sccache
+        if: ${{ !cancelled() && steps.sccache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: cuda-compile-v1-win-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-${{ github.sha }}

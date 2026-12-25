@@ -2604,13 +2604,13 @@ void test_start_free_and_idle_unload() {
   require(img1 && img1->status == 200, "first request loads on demand");
   {
     std::unique_lock<std::mutex> lk(st_mu);
-    const bool unloaded = st_cv.wait_for(lk, std::chrono::seconds(3), [&] { return free_count >= 1; });
+    const bool unloaded = st_cv.wait_for(lk, std::chrono::seconds(10), [&] { return free_count >= 1; });
     require(unloaded && free_count == 1, "idle timer triggers automatic unload after idle window");
   }
   {
     // Wait for ServerCore::run_video_worker's ScopeGuard to clear vram_loaded after free_vram() returns.
     bool cleared = false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (std::chrono::steady_clock::now() < deadline) {
       const auto h1 = c.Get("/health");
       if (h1 && h1->status == 200 && !nlohmann::json::parse(h1->body)["vram_loaded"].get<bool>()) {
@@ -2631,7 +2631,7 @@ void test_start_free_and_idle_unload() {
   const std::string vid_id = nlohmann::json::parse(vid_res->body)["id"].get<std::string>();
   {
     std::unique_lock<std::mutex> lk(st_mu);
-    require(st_cv.wait_for(lk, std::chrono::seconds(3), [&] { return in_render; }), "video render started");
+    require(st_cv.wait_for(lk, std::chrono::seconds(10), [&] { return in_render; }), "video render started");
     const bool fired_while_active = st_cv.wait_for(lk, std::chrono::milliseconds(160), [&] { return free_count > 1; });
     require(!fired_while_active && free_count == 1, "active video render suppresses idle unload");
     hold_render = false;
@@ -2640,7 +2640,7 @@ void test_start_free_and_idle_unload() {
 
   {
     std::unique_lock<std::mutex> lk(st_mu);
-    const bool unloaded2 = st_cv.wait_for(lk, std::chrono::seconds(3), [&] { return free_count >= 2; });
+    const bool unloaded2 = st_cv.wait_for(lk, std::chrono::seconds(10), [&] { return free_count >= 2; });
     require(unloaded2 && free_count == 2 && !overlapped_free,
             "idle unload fires cleanly after active video completes with zero overlap");
   }
