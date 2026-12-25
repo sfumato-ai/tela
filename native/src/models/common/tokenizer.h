@@ -96,5 +96,8 @@ class Tokenizer {
 namespace detail {
 inline constexpr std::string_view k_metaspace = "\xE2\x96\x81";
 }
+std::filesystem::path find_tokenizer_dir(const std::filesystem::path& given,  // checked, never searched
+                                         const std::filesystem::path& models, bool has_explicit_models,
+                                         std::string_view dir_name);
 
 }
