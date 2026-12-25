@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = "native/tests/formal/memory_cost.cpp"
-EXPECTED_CLAIMS = 8
+EXPECTED_CLAIMS = 7
 
 
 def verify(command: list[str], properties: list[str]) -> int:

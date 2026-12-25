@@ -236,7 +236,6 @@ struct Geometry {
   std::vector<AudioGeometry> standalone_audios;
   int target_audio_samples = 0;
 
-  bool has_guides() const noexcept { return !guides.empty(); }
   bool is_guide0_prompt_only() const noexcept { return !guides.empty() && guides[0].is_prompt_only; }
   bool has_any_vae_sheet() const noexcept {
     for (const SheetGeometry& sg : sheets)

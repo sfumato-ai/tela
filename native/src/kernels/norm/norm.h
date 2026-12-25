@@ -91,7 +91,6 @@ void f16_to_bf16_inplace(void* data, std::size_t count, cudaStream_t stream);
 void add_bias(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols, cudaStream_t stream);
 void geglu_tanh(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out, std::size_t count,
                 cudaStream_t stream);
-void swiglu(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, int cols, cudaStream_t stream);
 
 std::size_t group_norm_stats_workspace_bytes(int frames, int hw, int groups) noexcept;
 std::size_t group_norm_workspace_bytes(int frames, int hw, int groups) noexcept;

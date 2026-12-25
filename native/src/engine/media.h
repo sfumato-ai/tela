@@ -285,7 +285,7 @@ void write_png(const std::uint8_t* rgb, int width, int height, const std::filesy
 std::vector<std::uint8_t> encode_png(const std::uint8_t* rgb, int width, int height,
                                      std::string_view metadata_json = {});
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
-                  const VideoEncodeOptions& encode = {}, std::string_view metadata_comment = {});
+                  std::string_view metadata_comment = {});
 std::optional<std::string> read_png_metadata(const std::filesystem::path& png);
 std::optional<std::string> read_media_comment(const std::filesystem::path& file);
 bool convert_openai_rgba_mask(const std::filesystem::path& src, const std::filesystem::path& dst);

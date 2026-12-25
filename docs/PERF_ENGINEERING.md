@@ -95,7 +95,7 @@ python3 scripts/perf_lint.py --root /path/to/repo --report
 - `hot-arena-resize`: `Arena::resize()` / `try_resize()` or sized `DeviceBuf` allocation inside hot model step/forward/tile functions (outside setup/plan/prepare/ensure/stage-orchestrator functions) that triggers hidden synchronous `cudaMalloc`/`cudaFree`.
 - `silent-graph-disable` / `silent-graph-fallback`: CUDA graph disable or bypass branch inside `dit*.cpp` (or silent `graphs_enabled_ = false` without `perf::state()` reason telemetry).
 - `static-device-mailbox`: mutable `__device__` global scratch arrays in `native/src/kernels/` (must come from caller-owned `Arena`/`Bump` workspace).
-- `static-gpu-buffer` / `stale-static-gpu-buffer-allowlist`: function-local `static` or file-scope GPU buffer/stream/event/graph/arena/heap singletons (`DeviceBuf`, `Arena`, `Heap`, `Pinned`, `Stream`, `Event`, `Graph`) that cause cross-stream races, multi-GPU device-context corruption, or shutdown-order crashes.
+- `static-gpu-buffer`: function-local `static` or file-scope GPU buffer/stream/event/graph/arena/heap singletons (`DeviceBuf`, `Arena`, `Heap`, `Pinned`, `Stream`, `Event`, `Graph`) that cause cross-stream races, multi-GPU device-context corruption, or shutdown-order crashes.
 - `neg-capability-dispatch`: negated capability predicates (`!supports_*`, `!can_*`, `!has_*`) used directly in dispatch branches that silently drop fast paths instead of routing through one exhaustive `pick_*_path()` enum router.
 - `raw-sm-dispatch`: raw host-side `facts.cc >= ...` / `cc == ...` GPU-arch branching outside `gpu/`/`kernels/` capability routers.
 - `raw-mem-get-info`: raw `cudaMemGetInfo()` calls outside canonical `core/` capacity helpers (ratcheted down to zero non-core callers).

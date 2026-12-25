@@ -496,9 +496,7 @@ void write_image(const tela_outputs& out, const fs::path& image, std::string_vie
   if (rc != 0) fail("ffmpeg failed (status " + std::to_string(rc) + ")");
 }
 
-void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const VideoEncodeOptions& encode,
-                  std::string_view metadata_comment) {
-  validate_video_encode(encode);
+void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, std::string_view metadata_comment) {
   if (inputs.empty()) fail("concat_clips: no input clips");
   const std::string u8 = parse::utf8_from_path(mp4);
   const std::string ffmpeg_bin = require_media_tool("ffmpeg", "concatenating " + u8);

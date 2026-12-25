@@ -73,6 +73,49 @@ class CheckAllocationTraceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "overlapping"):
             cat.TraceVerifier(cat.read_events(overlap)).verify()
 
+    def test_munmap_prefix_suffix_trim_and_middle_split(self) -> None:
+        # Prefix + suffix trim (os::alloc_host_huge 2 MiB alignment trimming) + file-backed middle split.
+        trace = VALID_TRACE.replace(
+            "trace mmap 0 140000000000 65536 0 0 0",
+            "\n".join(
+                [
+                    "trace mmap 0 140000000000 65536 0 0 0",
+                    # Anonymous 6 MiB mapping trimmed at prefix (1 MiB) and suffix (1 MiB), leaving 4 MiB aligned middle.
+                    "trace mmap 0 200000000000 6291456 0 0 0",
+                    "trace munmap 0 200000000000 1048576",
+                    "trace munmap 0 200005242880 1048576",
+                    # File-backed 3 MiB mapping split by unmapping the middle 1 MiB.
+                    "trace mmap 0 300000000000 3145728 0 1 42",
+                    "trace munmap 0 300001048576 1048576",
+                    # Re-mapping the vacated middle must succeed without overlap.
+                    "trace mmap 0 300001048576 1048576 0 0 0",
+                ]
+            ),
+        ).replace(
+            "trace munmap 0 140000000000 65536",
+            "\n".join(
+                [
+                    "trace munmap 0 140000000000 65536",
+                    "trace munmap 0 200001048576 4194304",
+                    "trace munmap 0 300000000000 1048576",
+                    "trace munmap 0 300001048576 1048576",
+                    "trace munmap 0 300002097152 1048576",
+                ]
+            ),
+        )
+        report = cat.TraceVerifier(cat.read_events(trace)).verify()
+        self.assertEqual(report["hot_windows"], 1)
+
+        # Forgetting to free the remaining suffix after a middle split must still fail as a leak.
+        leaked_suffix = trace.replace("trace munmap 0 300002097152 1048576\n", "")
+        with self.assertRaisesRegex(ValueError, "leaked live resources"):
+            cat.TraceVerifier(cat.read_events(leaked_suffix)).verify()
+
+        # Forgetting to trim the unaligned suffix must still fail as a leak.
+        leaked_tail = trace.replace("trace munmap 0 200005242880 1048576\n", "")
+        with self.assertRaisesRegex(ValueError, "leaked live resources"):
+            cat.TraceVerifier(cat.read_events(leaked_tail)).verify()
+
 
 if __name__ == "__main__":
     unittest.main()

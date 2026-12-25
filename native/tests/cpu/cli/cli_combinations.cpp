@@ -853,8 +853,9 @@ void test_serve_multishot_reset_matrix_540() {
   backend.default_model = "custom_fl2va.safetensors";
   backend.models_dir = tmp.dir / "models";
   backend.work_dir = tmp.dir / "work";
-  backend.concat_clips = [](std::span<const fs::path>, const fs::path& out_mp4, const engine::VideoEncodeOptions&,
-                            std::string_view) { std::ofstream(out_mp4) << "mp4"; };
+  backend.concat_clips = [](std::span<const fs::path>, const fs::path& out_mp4, std::string_view) {
+    std::ofstream(out_mp4) << "mp4";
+  };
   backend.render = [&](const cli::RenderSpec& shot_spec, const cli::ProgressFn&) -> cli::RenderResult {
     bool is_first = false;
     {

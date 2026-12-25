@@ -354,7 +354,6 @@ struct HessianSource {
   std::optional<Safetensors> combined_samples;
 
   static HessianSource open(const std::filesystem::path& dir);
-  std::vector<float> load_tri(std::string_view layer_prefix, int expected_dim, float av_lambda = 0.25f) const;
   std::vector<__nv_bfloat16> load_av_act_scales(
       std::string_view layer_prefix, int expected_dim, float av_lambda = 0.35f, float ratio_cap = 6.0f,
       hessian::AvScaleMode mode = hessian::AvScaleMode::rms_blend) const;

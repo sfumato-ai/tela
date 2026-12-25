@@ -2714,8 +2714,7 @@ void test_serve_multishot_and_cli_parity() {
   for (const engine::Family& f : engine::families())
     if (std::string_view(f.name) == "h3") h3_fam = &f;
   backend.resolve_family = [h3_fam](std::string_view) -> const engine::Family* { return h3_fam; };
-  backend.concat_clips = [&](std::span<const fs::path> clips, const fs::path& dst,
-                             const engine::VideoEncodeOptions&, std::string_view) {
+  backend.concat_clips = [&](std::span<const fs::path> clips, const fs::path& dst, std::string_view) {
     std::string merged;
     for (const fs::path& p : clips) {
       std::ifstream in(p, std::ios::binary);
@@ -3230,8 +3229,9 @@ void test_serve_audit_regressions() {
     cli::RenderBackend backend;
     backend.default_model = "h3-test";
     backend.work_dir = tmp.dir / "work";
-    backend.concat_clips = [](std::span<const fs::path>, const fs::path& dst, const engine::VideoEncodeOptions&,
-                              std::string_view) { check::write_text(dst, "CONCAT_MP4"); };
+    backend.concat_clips = [](std::span<const fs::path>, const fs::path& dst, std::string_view) {
+      check::write_text(dst, "CONCAT_MP4");
+    };
     backend.render_with_preview = [&](const cli::RenderSpec& spec, const cli::ProgressFn&,
                                       const cli::PreviewFn& on_preview) -> cli::RenderResult {
       const int idx = (spec.prompt == "s1") ? 1 : 2;

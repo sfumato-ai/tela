@@ -62,6 +62,15 @@ os::NvmlDevice lookup_nvml(const os::NvmlClient& nvml, int device) {
   os::NvmlDevice handle = nullptr;
   return nvml_ok(nvml.device_by_pci(pci, &handle)) ? handle : nullptr;
 }
+std::optional<std::size_t> nvml_free_bytes(int device) {
+  const os::NvmlClient& nvml = os::NvmlClient::instance();
+  if (!nvml.has_memory_info()) return {};
+  const os::NvmlDevice h = lookup_nvml(nvml, device);
+  os::NvmlMemory info{};
+  if (!h || !nvml_ok(nvml.memory_info(h, &info))) return {};
+  if (!info.total || info.free > info.total) throw std::runtime_error("invalid NVML memory reading");
+  return checked::narrow<std::size_t>(info.free);
+}
 DeviceVramInfo query_vram_locked(int device) {
   int count = 0;
   CUDA_CHECK(cudaGetDeviceCount(&count));
@@ -122,15 +131,6 @@ Ledger::Grant reserve_retry(Ledger& ledger, std::span<const Amount> req, OnExhau
 
 DeviceVramInfo device_vram_info(int device) { if (!os::has_cuda_driver()) throw std::runtime_error("no CUDA driver"); if (device == -1) CUDA_CHECK(cudaGetDevice(&device)); return query_vram_locked(device); }
 std::optional<DeviceVramInfo> try_device_vram_info(int device) noexcept { if (!os::has_cuda_driver()) return {}; try { return device_vram_info(device); } catch (...) { (void)cudaGetLastError(); return {}; } }
-std::optional<std::size_t> nvml_free_bytes(int device) {
-  const os::NvmlClient& nvml = os::NvmlClient::instance();
-  if (!nvml.has_memory_info()) return {};
-  const os::NvmlDevice h = lookup_nvml(nvml, device);
-  os::NvmlMemory info{};
-  if (!h || !nvml_ok(nvml.memory_info(h, &info))) return {};
-  if (!info.total || info.free > info.total) throw std::runtime_error("invalid NVML memory reading");
-  return checked::narrow<std::size_t>(info.free);
-}
 std::optional<std::size_t> process_usage_bytes(int device) {
   const os::NvmlClient& nvml = os::NvmlClient::instance();
   if (!nvml.has_compute_running_processes() && !nvml.has_graphics_running_processes()) return {};
@@ -197,23 +197,11 @@ void sync_ram_budget_locked(LedgerHolder& h) noexcept {
   h.active_cap = want;
   std::swap(h.active_budget, next);
 }
-}  // namespace
-
-void sync_ram_budget_state() noexcept { sync_ram_budget_locked(ledger_holder()); }
-Ledger& memory_ledger() { auto& h = ledger_holder(); static const bool synced = (sync_ram_budget_locked(h), true); (void)synced; return h.ledger; }
-std::size_t refresh_host_memory() {
-  auto& h = ledger_holder();
-  const auto scopes = std::span(k_host_scopes).first(k_host_scopes.size() - !h.ledger.inspect(k_cgroup).has_value());
-  std::optional<os::HostCapacity> host;
-  h.ledger.refresh([&](const Limit& l) { if (!host) host = os::host_capacity(); return observe_host(l, *host); }, false, scopes);
-  sync_ram_budget_locked(h);
-  return host ? host->pin_headroom_bytes : os::host_capacity().pin_headroom_bytes;
-}
 void refresh_disk_memory(const std::filesystem::path& dir) {
   memory_ledger().refresh([b = query_disk_free_bytes(dir)](const Limit&) { return Reading{.free_bytes = b}; }, false, std::span(&k_disk, 1));
 }
 std::size_t available_vram_bytes(int device, std::size_t floor_bytes, std::size_t cap_bytes,
-                                 std::size_t owned_bytes, std::size_t fixed_bytes) {
+                                 std::size_t owned_bytes, std::size_t fixed_bytes = 0) {
   if (!os::has_cuda_driver()) throw std::runtime_error("no CUDA driver");
   if (device == -1) CUDA_CHECK(cudaGetDevice(&device));
   auto& ledger = memory_ledger();
@@ -225,6 +213,18 @@ std::size_t available_vram_bytes(int device, std::size_t floor_bytes, std::size_
   const std::size_t eff_cap = proc_acc.cap_bytes ? (cap_bytes ? std::min(cap_bytes, *proc_acc.cap_bytes) : *proc_acc.cap_bytes) : cap_bytes;
   if (eff_cap > 0) other_owned = std::max(other_owned, std::min(eff_floor, eff_cap));
   return vram::usable_with_floor(vram::sat_add(dev_acc.free_bytes, owned_bytes), eff_floor, eff_cap, fixed_bytes, other_owned);
+}
+}  // namespace
+
+void sync_ram_budget_state() noexcept { sync_ram_budget_locked(ledger_holder()); }
+Ledger& memory_ledger() { auto& h = ledger_holder(); static const bool synced = (sync_ram_budget_locked(h), true); (void)synced; return h.ledger; }
+std::size_t refresh_host_memory() {
+  auto& h = ledger_holder();
+  const auto scopes = std::span(k_host_scopes).first(k_host_scopes.size() - !h.ledger.inspect(k_cgroup).has_value());
+  std::optional<os::HostCapacity> host;
+  h.ledger.refresh([&](const Limit& l) { if (!host) host = os::host_capacity(); return observe_host(l, *host); }, false, scopes);
+  sync_ram_budget_locked(h);
+  return host ? host->pin_headroom_bytes : os::host_capacity().pin_headroom_bytes;
 }
 Ledger::Grant reserve_device_vram(int device, std::size_t bytes) {
   auto& ledger = memory_ledger();

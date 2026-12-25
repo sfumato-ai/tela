@@ -965,18 +965,6 @@ geglu_tanh_split_kernel(const __nv_bfloat16* gate, const __nv_bfloat16* __restri
   out[i] = __float2bfloat16_rn(g * __bfloat162float(up[i]));
 }
 
-__global__ void __launch_bounds__(block_threads)
-swiglu_packed_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __restrict__ out, int rows, int cols) {
-  const std::size_t total = std::size_t(rows) * std::size_t(cols);
-  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
-  if (i >= total) return;
-  const std::size_t r = i / std::size_t(cols);
-  const std::size_t c = i % std::size_t(cols);
-  const __nv_bfloat16* row_ptr = gate_up + r * (std::size_t(cols) * 2u);
-  const float g = apply_act<ActKind::silu, false>(__bfloat162float(row_ptr[c]));
-  out[i] = __float2bfloat16_rn(g * __bfloat162float(row_ptr[std::size_t(cols) + c]));
-}
-
 }  // namespace
 
 void add_f32_to_bf16(__nv_bfloat16* dst, const float* src, std::size_t count, cudaStream_t stream) {
@@ -1036,18 +1024,6 @@ void geglu_tanh(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat1
   TELA_CHECK(!tela::overlaps(up, bytes, out, bytes) && (gate == out || !tela::overlaps(gate, bytes, out, bytes)),
            "norm::geglu_tanh: overlapping buffers");
   geglu_tanh_split_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(gate, up, out, count);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void swiglu(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, int cols, cudaStream_t stream) {
-  TELA_CHECK(rows >= 0 && cols >= 0, "norm::swiglu: negative rows or cols");
-  if (rows == 0 || cols == 0) return;
-  TELA_CHECK(gate_up != nullptr && out != nullptr, "norm::swiglu: null pointer");
-  const std::size_t total = std::size_t(rows) * std::size_t(cols);
-  const std::size_t out_bytes = total * sizeof(__nv_bfloat16);
-  TELA_CHECK(!tela::overlaps(gate_up, out_bytes * 2u, out, out_bytes), "norm::swiglu: gate_up overlaps out");
-  swiglu_packed_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(
-      gate_up, out, rows, cols);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -698,16 +698,7 @@ def test_static_gpu_buffer_and_ratchet() -> None:
         findings, _ = perf_lint.scan_tree(root, check_stale_allowlists=False)
         sgb = [f.line for f in findings if f.rule == "static-gpu-buffer"]
         assert sgb == [2, 8, 9], f"expected static-gpu-buffer on [2, 8, 9] (factory decls excluded), got {sgb}"
-
-        orig = dict(perf_lint.STATIC_GPU_BUFFER_LEGACY_ALLOWLIST)
-        try:
-            perf_lint.STATIC_GPU_BUFFER_LEGACY_ALLOWLIST.clear()
-            perf_lint.STATIC_GPU_BUFFER_LEGACY_ALLOWLIST[rel] = 4
-            stale_hits, _ = perf_lint.scan_tree(root, check_stale_allowlists=True)
-            assert any(f.rule == "stale-static-gpu-buffer-allowlist" and f.file == rel for f in stale_hits), stale_hits
-        finally:
-            perf_lint.STATIC_GPU_BUFFER_LEGACY_ALLOWLIST.clear()
-            perf_lint.STATIC_GPU_BUFFER_LEGACY_ALLOWLIST.update(orig)
+        assert not hasattr(perf_lint, "STATIC_GPU_BUFFER_LEGACY_ALLOWLIST")
 
 
 def test_silent_skip_test_loop_and_unguarded_tok_gather() -> None:
@@ -800,8 +791,9 @@ def test_raw_mem_get_info_silent_fallback_and_widened_layers() -> None:
         assert ("native/src/core/bad_core.cpp", "layer-include-leak") in rules, rules
         assert ("native/src/plan/leak.cpp", "model-leak-identifier") in rules, rules
         assert ("native/src/engine/bad_mem.cpp", "raw-mem-get-info") in rules, rules
-        assert perf_lint.RAW_MEM_GET_INFO_LEGACY_ALLOWLIST == {}, perf_lint.RAW_MEM_GET_INFO_LEGACY_ALLOWLIST
-        assert perf_lint.SILENT_SKIP_TEST_LEGACY_ALLOWLIST == {}, perf_lint.SILENT_SKIP_TEST_LEGACY_ALLOWLIST
+        assert not hasattr(perf_lint, "RAW_MEM_GET_INFO_LEGACY_ALLOWLIST")
+        assert not hasattr(perf_lint, "SILENT_SKIP_TEST_LEGACY_ALLOWLIST")
+        assert not hasattr(perf_lint, "RAW_SM_DISPATCH_LEGACY_ALLOWLIST")
         assert ("native/src/models/h3/bad_fb.cpp", "silent-graph-fallback") in rules, rules
         assert ("native/src/models/h3/bad_fb.cpp", "hot-getenv") in rules, rules
         assert ("native/src/models/h3/bad_fb.cpp", "unguarded-optional-data") in rules, rules

@@ -918,7 +918,7 @@ void run_shots(const RenderCli& cli) {
   fs::path saved_path;
 
   (void)execute_shots(
-      cli.spec, cli.refs, shots, shot_fps, {}, cli.spec.video_encode, {}, nullptr, {},
+      cli.spec, cli.refs, shots, shot_fps, {}, {}, nullptr, {},
       [&](const ShotRenderContext& ctx) -> ShotRenderOutput {
         engine.set(ctx.spec.options);
         const LoadedRefs media = load_refs(ctx.eff_refs, ctx.spec.frames <= 0 ? 0 : ctx.spec.frames + 32);
@@ -977,7 +977,7 @@ void run_shots(const RenderCli& cli) {
         RenderSpec resolved = make_resolved_spec(cli.spec, meta, engine.handle, stats.width, stats.height, stats.frames);
         if (resolved.prompt.empty() && !shots.empty()) resolved.prompt = shots[0].spec.prompt;
         const std::string embed_json = cli.metadata == MetadataMode::embed ? spec_to_json(resolved).dump() : std::string{};
-        engine::concat_clips(shot_mp4s, reserved.path(), cli.spec.video_encode, embed_json);
+        engine::concat_clips(shot_mp4s, reserved.path(), embed_json);
         reserved.commit();
         if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(reserved.path(), resolved);
         saved_path = reserved.path();

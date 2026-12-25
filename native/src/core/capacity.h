@@ -16,7 +16,6 @@ struct DeviceVramInfo {
 
 DeviceVramInfo device_vram_info(int device = -1);
 std::optional<DeviceVramInfo> try_device_vram_info(int device = -1) noexcept;
-std::optional<std::size_t> nvml_free_bytes(int device);
 std::optional<std::size_t> process_usage_bytes(int device);
 std::size_t self_used_bytes(int device = -1) noexcept;
 bool is_unified_memory(int device = -1) noexcept;
@@ -31,9 +30,6 @@ constexpr admission::Reading observe_process_reading(std::size_t free_bytes,
 admission::Ledger& memory_ledger();
 std::optional<admission::Reading> observe_memory(const admission::Limit& limit);
 std::size_t refresh_host_memory();
-void refresh_disk_memory(const std::filesystem::path& dir);
-std::size_t available_vram_bytes(int device, std::size_t floor_bytes, std::size_t cap_bytes,
-                                 std::size_t owned_bytes, std::size_t fixed_bytes = 0);
 
 admission::Ledger::Grant reserve_device_vram(int device, std::size_t bytes);
 admission::Ledger::Grant reserve_host_ram(std::size_t bytes);

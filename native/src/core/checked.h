@@ -59,14 +59,8 @@ constexpr std::size_t usable_with_floor(std::size_t free_bytes, std::size_t floo
                      : sat_sub(free_bytes, floor_bytes),
                  fixed_bytes);
 }
-constexpr std::size_t phase_peak(std::size_t transient, std::size_t scratch,  // dead-wiring-ok: wave-e-memory-cost
-                                 std::size_t initial_kv) noexcept {
-  return transient > sat_add(scratch, initial_kv) ? transient : sat_add(scratch, initial_kv);
-}
-constexpr bool fits(std::size_t budget, std::size_t weights, std::size_t experts, std::size_t runtime,
-                    std::size_t shared_host) noexcept {
-  return weights <= budget && experts <= budget - weights && runtime <= budget - weights - experts &&
-         shared_host <= budget - weights - experts - runtime;
+constexpr bool fits(std::size_t budget, std::size_t a, std::size_t b, std::size_t c, std::size_t d) noexcept {
+  return a <= budget && b <= budget - a && c <= budget - a - b && d <= budget - a - b - c;
 }
 
 #ifndef __CPROVER__

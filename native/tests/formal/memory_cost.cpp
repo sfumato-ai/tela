@@ -19,11 +19,6 @@ int main() {
   __CPROVER_assert(tela::vram::sat_sub(a, b) == (a >= b ? a - b : static_cast<std::size_t>(0)),
                    "subtraction cannot wrap");
 
-  const Wide steady = static_cast<Wide>(b) + c;
-  const Wide peak = steady > a ? steady : static_cast<Wide>(a);
-  __CPROVER_assert(tela::vram::phase_peak(a, b, c) == (peak > max_size ? max_size : peak),
-                   "exclusive phases take exactly their maximum simultaneous allocation");
-
   __CPROVER_assert(tela::vram::fits(e, 0, 0, 0, 0), "empty allocation always fits");
   const bool tail_fits = a <= e && tela::vram::fits(e - a, b, c, d, 0);
   __CPROVER_assert(tela::vram::fits(e, a, b, c, d) == tail_fits,

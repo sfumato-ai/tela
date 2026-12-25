@@ -1,9 +1,6 @@
 {
   "note": "Pre-existing uncalled CUDA kernels in libtela_kernels.a / libtela_qwen3vl.a / tela_w4a4 (shrinking ratchet: new dead kernels fail CI, and wired/removed kernels must be pruned).",
   "allow": {
-    "libtela_kernels.a:conv1d.cu.o:group_norm_1d_kernel": "pre-existing helper kernel",
-    "libtela_kernels.a:conv1d.cu.o:tanh_f32_kernel": "pre-existing helper kernel",
-    "libtela_kernels.a:conv1d.cu.o:tanh_f32_vec4_kernel": "pre-existing helper kernel",
     "libtela_kernels.a:gqa_prefill.cu.o:dense_tc_kernel": "pre-existing LLM/GQA prefill kernel",
     "libtela_kernels.a:hessian_gptq.cu.o:frob_diff_eye_sq_f64_kernel": "pre-existing GPTQ diagnostic kernel",
     "libtela_kernels.a:hessian_gptq.cu.o:symmetrize_f64_kernel": "pre-existing GPTQ diagnostic kernel",
@@ -13,7 +10,6 @@
     "libtela_kernels.a:int8_groupwise.cu.o:quantize_groups_kernel": "pre-existing MoE/groupwise INT8 kernel",
     "libtela_kernels.a:norm.cu.o:add_bias_bf16_kernel": "pre-existing norm helper kernel",
     "libtela_kernels.a:norm.cu.o:geglu_tanh_split_kernel": "pre-existing activation helper kernel",
-    "libtela_kernels.a:norm.cu.o:swiglu_packed_kernel": "pre-existing activation helper kernel",
     "libtela_kernels.a:rope.cu.o:neox_rope_bf16_kernel": "pre-existing NeoX RoPE kernel",
     "libtela_kernels.a:route.cu.o:combine_scalar_kernel": "pre-existing MoE route kernel",
     "libtela_kernels.a:route.cu.o:combine_vec_kernel": "pre-existing MoE route kernel",

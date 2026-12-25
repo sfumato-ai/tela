@@ -158,9 +158,6 @@ int main() {
             "vram::usable_with_floor uncapped");
     require(tela::vram::usable_with_floor(1000, 200, 600, 100, 150) == 350u,
             "vram::usable_with_floor capped by cap - owned");
-    require(tela::vram::phase_peak(500, 200, 400) == 600u && tela::vram::phase_peak(700, 200, 400) == 700u,
-            "vram::phase_peak takes max(transient, scratch + initial_kv)");
-    require(tela::vram::phase_peak(10, k_max - 1, 5) == k_max, "vram::phase_peak saturates");
     require(tela::vram::fits(100, 40, 30, 20, 10) && !tela::vram::fits(99, 40, 30, 20, 10),
             "vram::fits exact boundary");
     require(!tela::vram::fits(k_max, k_max, 1, 0, 0), "vram::fits overflow-safe");

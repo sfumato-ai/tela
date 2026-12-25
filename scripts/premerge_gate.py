@@ -250,6 +250,7 @@ def step_lint(base: str | None = None) -> None:
         [py, "scripts/test_check_refactor_parity.py"],
         [py, "scripts/test_check_spills.py"],
         [py, "scripts/test_check_dead_kernels.py"],
+        [py, "scripts/test_allocation_trace.py"],
         [py, "scripts/test_check_cuda_sanitizers.py"],
         [py, "scripts/test_check_abi.py"],
         [py, "scripts/test_premerge_gate.py"],

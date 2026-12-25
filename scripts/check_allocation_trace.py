@@ -95,6 +95,25 @@ class TraceVerifier:
         if self.live.get(kind, {}).pop(identity, None) is None:
             raise ValueError(f"released missing {kind} ({identity:#x}) at event {idx}")
 
+    def _unmap_range(self, ptr: int, size: int, idx: int) -> None:
+        if ptr == 0 or size == 0:
+            return
+        end = ptr + size
+        if end > 2**64:
+            raise ValueError(f"overflowing range for munmap at event {idx}")
+        for kind in ("file", "anonymous"):
+            live_kind = self.live.get(kind)
+            if not live_kind:
+                continue
+            for start, (old_end, _old_size, orig_idx) in list(live_kind.items()):
+                if ptr >= old_end or start >= end:
+                    continue
+                del live_kind[start]
+                if start < ptr:
+                    live_kind[start] = (ptr, ptr - start, orig_idx)
+                if end < old_end:
+                    live_kind[end] = (old_end, old_end - end, orig_idx)
+
     def verify(self) -> dict[str, object]:
         if not self.events or self.events[0][0] != "begin" or self.events[-1][0] != "end":
             raise ValueError("trace must start with 'begin' and finish with 'end'")
@@ -150,11 +169,7 @@ class TraceVerifier:
                 ptr, size, _off, _dev, inode = vals[1], vals[2], vals[3], vals[4], vals[5]
                 self._acquire("file" if inode != 0 else "anonymous", ptr, size, idx)
             elif op == "munmap":
-                ptr = vals[1]
-                if ptr in self.live.get("file", {}):
-                    self._release("file", ptr, idx)
-                elif ptr in self.live.get("anonymous", {}):
-                    self._release("anonymous", ptr, idx)
+                self._unmap_range(vals[1], vals[2], idx)
 
         if in_hot:
             raise ValueError("unclosed hot_begin window before trace end")

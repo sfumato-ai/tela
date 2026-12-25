@@ -39,19 +39,6 @@ namespace tela::gpu {
 using admission::Limit;
 using admission::Resource;
 using admission::ResourceKind;
-using vram::budget_from_raw;
-using vram::fit_resident;
-using vram::k_max_safety_bytes;
-using vram::k_min_safety_bytes;
-using vram::Option;
-using vram::Pick;
-using vram::pick;
-using vram::pick_ring_plan;
-using vram::RingPlan;
-using vram::safety_bytes;
-using vram::startup_floor_bytes;
-using vram::steady_floor_bytes;
-using vram::wddm_steady_floor_bytes;
 
 enum class Phase : std::uint8_t { load, encode, sample, decode, upscale, release };
 

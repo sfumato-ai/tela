@@ -530,11 +530,11 @@ void serve_detail::ServerCore::run_video_worker() {
         ShotConcatFn concat_cb;
         if (backend.concat_clips) {
           concat_cb = [&](std::span<const fs::path> clips, const ShotRunStats&) {
-            backend.concat_clips(clips, rec->output_path, rec->spec.video_encode, {});
+            backend.concat_clips(clips, rec->output_path, {});
           };
         }
         const ShotRunStats st = execute_shots(
-            rec->spec, base_refs, rec->shots, rec->fps, rec->output_path, rec->spec.video_encode, {}, rec->family,
+            rec->spec, base_refs, rec->shots, rec->fps, rec->output_path, {}, rec->family,
             on_progress,
             [&](const ShotRenderContext& ctx) -> ShotRenderOutput {
               {

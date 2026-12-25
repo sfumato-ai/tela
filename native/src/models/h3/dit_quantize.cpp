@@ -1251,10 +1251,6 @@ std::pair<std::vector<float>, std::vector<__nv_bfloat16>> HessianSource::load_la
   return {std::move(v_tri), std::move(scales)};
 }
 
-std::vector<float> HessianSource::load_tri(std::string_view layer_prefix, int expected_dim, float av_lambda) const {
-  return load_layer(layer_prefix, expected_dim, av_lambda).first;
-}
-
 std::vector<__nv_bfloat16> HessianSource::load_av_act_scales(std::string_view layer_prefix, int expected_dim,
                                                              float av_lambda, float ratio_cap,
                                                              hessian::AvScaleMode mode) const {
