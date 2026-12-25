@@ -90,7 +90,7 @@ std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_by
   int integrated = 0, tcc = 0;
   if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) != cudaSuccess) (void)cudaGetLastError();
   if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device) != cudaSuccess) (void)cudaGetLastError();
-  const bool is_wddm = integrated == 0 && (os::is_wsl() || (os::k_is_windows && tcc == 0));
+  const bool is_wddm = os::resolve_is_wddm(os::k_is_windows, os::is_wsl(), integrated != 0, tcc);
   const std::size_t clamped_free = has_nvml_free ? std::min(free_bytes, nvml_free_bytes) : free_bytes;
   const std::size_t raw = sat_add(clamped_free, owned_bytes);
   return usable_with_floor(raw, startup_floor_bytes(is_wddm, raw, total_bytes), 0, fixed_bytes, 0);

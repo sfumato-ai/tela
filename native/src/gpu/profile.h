@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/os.h"
 #include "kernels/attn/attn.h"
 #include "kernels/linear/linear.h"
 
@@ -26,10 +27,7 @@ struct Facts {
   bool is_wddm = false;
 };
 
-constexpr bool resolve_is_wddm(bool is_windows, bool is_wsl, bool is_integrated, int tcc_driver) noexcept {
-  if (is_integrated) return false;
-  return is_wsl || (is_windows && tcc_driver == 0);
-}
+using os::resolve_is_wddm;
 
 enum class Support : std::uint8_t {
   tested,

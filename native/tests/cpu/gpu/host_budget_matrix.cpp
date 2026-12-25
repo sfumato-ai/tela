@@ -118,6 +118,36 @@ void test_vmm_grow_step_wddm_settle_and_pin_slices() {
   require(tela::cuda::plan_pin_slices(0, 4096).empty(), "0 bytes produces empty slice plan");
 }
 
+void test_exhausted_avail_and_pin_ceiling_budget_cap() {
+  os::HostMemInfo exhausted_ram{16 * GiB, 0, 8 * GiB, 0};
+  os::detail::apply_ram_budget_cap(exhausted_ram, 4 * GiB);
+  require(exhausted_ram.available_bytes == 0 && exhausted_ram.commit_available_bytes == 4 * GiB,
+          "BUG #1: exhausted available_bytes == 0 with total_bytes > 0 must stay 0 under --ram-budget");
+
+  os::HostMemInfo exhausted_commit{16 * GiB, 8 * GiB, 0, 512 * MiB};
+  os::detail::apply_ram_budget_cap(exhausted_commit, 4 * GiB);
+  require(exhausted_commit.available_bytes == 4 * GiB && exhausted_commit.commit_available_bytes == 0 &&
+              exhausted_commit.reclaimable_ws_bytes == 512 * MiB,
+          "BUG #1: exhausted commit_available_bytes == 0 with total_bytes > 0 must stay 0 under --ram-budget");
+
+  os::HostMemInfo unknown_host{0, 0, 0, 0};
+  os::detail::apply_ram_budget_cap(unknown_host, 4 * GiB);
+  require(unknown_host.available_bytes == 4 * GiB && unknown_host.commit_available_bytes == 4 * GiB,
+          "total_bytes == 0 fallback uses cap_avail");
+
+  check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
+  os::unset_env("TELA_HOST_PIN_LIMIT_MB");
+  const os::HostMemInfo host64{64 * GiB, 50 * GiB, 50 * GiB, 0};
+  const bool wddm_host = os::k_is_windows || os::is_wsl();
+  const std::size_t uncapped = os::host_pin_ceiling_bytes(host64, 0, 0);
+  const std::size_t capped_8g = os::host_pin_ceiling_bytes(host64, 0, 8 * GiB);
+  const std::size_t capped_256g = os::host_pin_ceiling_bytes(host64, 0, 256 * GiB);
+  const std::size_t expect_8g = wddm_host ? (4 * GiB) : (6 * GiB);
+  require(capped_8g <= expect_8g && capped_8g < uncapped,
+          "BUG #2: host_pin_ceiling_bytes clamps total_bytes to budget_cap_bytes");
+  require(capped_256g == uncapped, "host_pin_ceiling_bytes never inflates beyond physical total_bytes");
+}
+
 }  // namespace
 
 int main() {
@@ -126,5 +156,6 @@ int main() {
     test_ram_budget_never_mutates_total_or_inflates_reserve();
     test_lifted_budget_parse_over_1_tib();
     test_vmm_grow_step_wddm_settle_and_pin_slices();
+    test_exhausted_avail_and_pin_ceiling_budget_cap();
   });
 }

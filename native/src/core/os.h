@@ -186,10 +186,19 @@ struct HostCapacity {
 constexpr std::size_t k_win_commit_guard_bytes = std::size_t(4352) << 20;
 constexpr std::size_t k_win_commit_guard_min_total_bytes = std::size_t(8) << 30;
 
+constexpr bool resolve_is_wddm(bool is_windows, bool is_wsl_env, bool is_integrated, int tcc_driver) noexcept {
+  return !is_integrated && (is_wsl_env || (is_windows && tcc_driver == 0));
+}
+
 namespace detail {
 bool is_wsl_osrelease(std::string_view osrelease) noexcept;
 constexpr bool supports_vmm_ram_parking(bool is_linux, bool is_wsl_env) noexcept { return is_linux && !is_wsl_env; }
 constexpr bool pin_limit_is_wsl_or_windows(bool is_windows, bool is_wsl_env) noexcept { return is_windows || is_wsl_env; }
+constexpr void apply_ram_budget_cap(HostMemInfo& info, std::size_t cap_avail) noexcept {
+  info.available_bytes = info.total_bytes > 0 ? std::min(info.available_bytes, cap_avail) : cap_avail;
+  info.commit_available_bytes = info.total_bytes > 0 ? std::min(info.commit_available_bytes, cap_avail) : cap_avail;
+  info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
+}
 inline constexpr std::size_t k_cma_free_adjust_threshold_bytes = std::size_t(256) << 20;
 std::size_t parse_proc_meminfo_cma_free_bytes(std::string_view meminfo) noexcept;
 constexpr std::size_t apply_linux_cma_free_adjustment(std::size_t avail_bytes, std::size_t cma_free_bytes) noexcept {
@@ -337,7 +346,8 @@ CgroupMemCap read_cgroup_v1_mem_at(const std::filesystem::path& proc_cgroup_path
                                    std::size_t host_total_bytes = std::numeric_limits<std::size_t>::max()) noexcept;
 }
 std::size_t host_pin_limit_bytes() noexcept;
-std::size_t host_pin_ceiling_bytes(const HostMemInfo& mem, std::size_t already_pinned_bytes) noexcept;
+std::size_t host_pin_ceiling_bytes(const HostMemInfo& mem, std::size_t already_pinned_bytes,
+                                   std::size_t budget_cap_bytes = 0) noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 

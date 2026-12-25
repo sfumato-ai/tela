@@ -34,7 +34,7 @@ bool acquire_pin_budget(std::size_t span, std::size_t headroom_bytes, os::HostRa
       counter, {.span_bytes = span,
                 .headroom_bytes = headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes(),
                 .pinned_bytes = pinned_now,
-                .pin_limit_bytes = os::host_pin_ceiling_bytes(mem, pinned_now),
+                .pin_limit_bytes = os::host_pin_ceiling_bytes(mem, pinned_now, os::host_ram_budget_bytes()),
                 .mem = mem,
                 .residency = residency,
                 .is_reserved = is_reserved});
@@ -217,7 +217,6 @@ bool SlicedPinnedHost::register_slices(std::byte* base, std::size_t span_bytes, 
     if (planned.empty()) return false;
     out_slices.reserve(planned.size());
     if (out_dev_ptrs) out_dev_ptrs->reserve(planned.size());
-    (void)os::host_mem_info();
     for (const PinSlice& s : planned) {
       if (cudaHostRegister(base + s.offset_bytes, s.bytes, flags) != cudaSuccess) { (void)cudaGetLastError(); return rollback(); }
       if (out_dev_ptrs) {

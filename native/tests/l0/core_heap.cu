@@ -106,7 +106,8 @@ void test_park_restore_reset(std::mt19937& random) {
       fill(stream, buffers.back());
     }
   };
-  const bool counts_pages = !is_integrated();
+  const bool wsl = tela::os::is_wsl();
+  const bool counts_pages = !is_integrated() && !wsl;
   const std::size_t free_before = free_bytes();
   add_buffers(40);
   CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -114,10 +115,14 @@ void test_park_restore_reset(std::mt19937& random) {
   if (counts_pages) require(free_before - free_held >= mapped, "the heap's pages are not taken from the card");
 
   heap.park(stream);
-  require(heap.is_parked() && heap.used() == used, "park changed used() or did not set is_parked()");
-  const std::size_t free_parked = free_bytes();
-  if (counts_pages)
-    require(free_parked - free_held >= mapped - 64 * MiB, "park did not free the pages: only " + std::to_string((free_parked - free_held) / MiB) + " MiB came back of " + std::to_string(mapped / MiB));
+  if (!wsl) {
+    require(heap.is_parked() && heap.used() == used, "park changed used() or did not set is_parked()");
+    const std::size_t free_parked = free_bytes();
+    if (counts_pages)
+      require(free_parked - free_held >= mapped - 64 * MiB, "park did not free the pages: only " + std::to_string((free_parked - free_held) / MiB) + " MiB came back of " + std::to_string(mapped / MiB));
+  } else {
+    require(!heap.is_parked() && heap.used() == used, "WSL2 disables VMM RAM parking");
+  }
   dirty_free_pages();
   heap.restore(stream);
   require(!heap.is_parked() && heap.used() == used, "restore changed used() or left is_parked()");
@@ -180,7 +185,7 @@ void test_partial_residency(std::mt19937& random) {
   }
 
   heap.park(stream);
-  require(heap.is_parked() && heap.mapped() == 0, "park from partial residency failed");
+  if (!tela::os::is_wsl()) require(heap.is_parked() && heap.mapped() == 0, "park from partial residency failed");
   dirty_free_pages();
   heap.set_resident(offsets[5], stream);
   CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -230,7 +235,7 @@ void test_pageable_host_fallback(std::mt19937& random) {
   for (std::size_t i = 0; i < words; ++i) tail_words[i] = std::uint32_t(i) * 2654435761u + tail_seed;
 
   heap.park(stream);
-  require(heap.is_parked(), "pageable heap park failed");
+  if (!tela::os::is_wsl()) require(heap.is_parked(), "pageable heap park failed");
   dirty_free_pages();
   heap.restore(stream);
   CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -375,9 +380,10 @@ void test_tail_pinning_pr25(std::mt19937& random) {
             "load-resident to runtime-stream pins only evicted tail");
 
     heap.park(stream);
-    require(heap.is_parked() && heap.host_is_pinned() && heap.host_pinned_offset() == 0 &&
-                heap.host_pinned_bytes() == used,
-            "park pins full host shadow for fast restore");
+    if (!tela::os::is_wsl())
+      require(heap.is_parked() && heap.host_is_pinned() && heap.host_pinned_offset() == 0 &&
+                  heap.host_pinned_bytes() == used,
+              "park pins full host shadow for fast restore");
     dirty_free_pages();
 
     heap.restore(stream);
@@ -468,8 +474,9 @@ void test_unpinned_evict_park_restore(std::mt19937& random) {
   for (int i = 0; i < 2; ++i) require_pattern(blocks[i], "unpinned evict resident block " + std::to_string(i));
 
   heap.park(stream, tela::HostPin::unpinned);
-  require(heap.is_parked() && heap.mapped() == 0 && !heap.host_is_pinned() && heap.host_pinned_bytes() == 0,
-          "park(HostPin::unpinned) parks with zero pinned bytes");
+  if (!tela::os::is_wsl())
+    require(heap.is_parked() && heap.mapped() == 0 && !heap.host_is_pinned() && heap.host_pinned_bytes() == 0,
+            "park(HostPin::unpinned) parks with zero pinned bytes");
   dirty_free_pages();
 
   heap.restore(stream);
@@ -523,7 +530,7 @@ void test_deferred_reserve_align_and_restore(std::mt19937& random) {
   require(!heap.host_is_pinned(), "deferred alloc_unmapped + align_granularity stays unpinned");
 
   heap.park(stream, tela::HostPin::unpinned);
-  require(heap.is_parked() && !heap.host_is_pinned(), "unpinned park after deferred reserve");
+  if (!tela::os::is_wsl()) require(heap.is_parked() && !heap.host_is_pinned(), "unpinned park after deferred reserve");
   dirty_free_pages();
 
   heap.set_resident(heap.used(), stream, tela::HostPin::unpinned);

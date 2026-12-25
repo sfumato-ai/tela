@@ -38,8 +38,8 @@
 #  ifndef NOMINMAX
 #    define NOMINMAX
 #  endif
-#  include <dxgi1_4.h>
 #  include <windows.h>
+#  include <dxgi1_4.h>
 #else
 #  include <sys/mman.h>
 #  include <unistd.h>
@@ -207,23 +207,7 @@ std::optional<std::size_t> read_cgroup_u64(const fs::path& path) noexcept {
   } catch (...) { return std::nullopt; }
 }
 
-std::size_t read_cgroup_stat_field(const fs::path& path, std::string_view field) noexcept {
-  try {
-    std::ifstream in(path);
-    for (std::string line; std::getline(in, line);) {
-      const std::string_view sv = parse::trim(line);
-      const std::size_t sp = sv.find_first_of(" \t");
-      if (sp != std::string_view::npos && sv.substr(0, sp) == field) return parse_u64(sv.substr(sp + 1)).value_or(0);
-    }
-  } catch (...) {}
-  return 0;
-}
-
-std::size_t reclaimable_file_bytes(std::size_t inact, std::size_t act, std::size_t dirty, std::size_t wb) noexcept {
-  return vram::sat_sub(vram::sat_add(inact, act), vram::sat_add(dirty, wb));
-}
-
-std::size_t read_cgroup_v1_reclaimable_file(const fs::path& path) noexcept {
+std::size_t read_cgroup_reclaimable_file(const fs::path& path, bool is_v2) noexcept {
   try {
     std::ifstream in(path);
     std::optional<std::size_t> ti, ta, td, tw;
@@ -234,12 +218,14 @@ std::size_t read_cgroup_v1_reclaimable_file(const fs::path& path) noexcept {
       if (sp == std::string_view::npos) continue;
       const std::string_view k = sv.substr(0, sp);
       const std::size_t v = parse_u64(sv.substr(sp + 1)).value_or(0);
-      if (k == "total_inactive_file") ti = v; else if (k == "total_active_file") ta = v;
-      else if (k == "total_dirty") td = v; else if (k == "total_writeback") tw = v;
+      if (!is_v2 && k == "total_inactive_file") ti = v; else if (!is_v2 && k == "total_active_file") ta = v;
+      else if (!is_v2 && k == "total_dirty") td = v; else if (!is_v2 && k == "total_writeback") tw = v;
       else if (k == "inactive_file") li = v; else if (k == "active_file") la = v;
-      else if (k == "dirty") ld = v; else if (k == "writeback") lw = v;
+      else if (k == (is_v2 ? "file_dirty" : "dirty")) ld = v;
+      else if (k == (is_v2 ? "file_writeback" : "writeback")) lw = v;
     }
-    return reclaimable_file_bytes(ti.value_or(li), ta.value_or(la), td.value_or(ld), tw.value_or(lw));
+    return vram::sat_sub(vram::sat_add(ti.value_or(li), ta.value_or(la)),
+                         vram::sat_add(td.value_or(ld), tw.value_or(lw)));
   } catch (...) { return 0; }
 }
 
@@ -713,10 +699,7 @@ HostCapacity read_host_capacity(bool live) noexcept {
   }
   if (const std::size_t over = host_mem_override_bytes(); over > 0) {
     host.budget_cap_bytes = over;
-    const std::size_t cap_avail = vram::sat_sub(over, process_private_rss_bytes());
-    info.available_bytes = info.available_bytes > 0 ? std::min(info.available_bytes, cap_avail) : cap_avail;
-    info.commit_available_bytes = info.commit_available_bytes > 0 ? std::min(info.commit_available_bytes, cap_avail) : cap_avail;
-    info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
+    detail::apply_ram_budget_cap(info, vram::sat_sub(over, process_private_rss_bytes()));
   }
   const std::size_t cg_tot = info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit)
                                                   : (cg.limit < std::numeric_limits<std::size_t>::max() ? cg.limit : 0);
@@ -847,8 +830,8 @@ void require_host_ram(std::size_t need_bytes, std::string_view label, const Host
   }
   msg += std::format(", reserve={:.2f} GiB, total={:.2f} GiB", double(reserve) / k_gib,
                      double(mem.total_bytes) / k_gib);
-  if (const std::size_t budget = host_ram_budget_bytes(); budget > 0) {
-    msg += std::format(", --ram-budget={:.2f} GiB", double(budget) / k_gib);
+  if (cap.budget_cap_bytes > 0) {
+    msg += std::format(", --ram-budget={:.2f} GiB", double(cap.budget_cap_bytes) / k_gib);
   }
   msg += "); shorten the clip, lower resolution, use a streaming upscaler, or raise --ram-budget";
   throw std::runtime_error(msg);
@@ -930,10 +913,7 @@ CgroupMemCap read_cgroup_v2_mem_at(const fs::path& proc_cgroup_path, const fs::p
       if (!lim) continue;
       cap.limit = std::min(cap.limit, *lim);
       const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
-      const fs::path st = dir / "memory.stat";
-      const std::size_t reclaim = reclaimable_file_bytes(
-          read_cgroup_stat_field(st, "inactive_file"), read_cgroup_stat_field(st, "active_file"),
-          read_cgroup_stat_field(st, "file_dirty"), read_cgroup_stat_field(st, "file_writeback"));
+      const std::size_t reclaim = read_cgroup_reclaimable_file(dir / "memory.stat", true);
       cap.available = std::min(cap.available, vram::sat_sub(*lim, vram::sat_sub(cur, reclaim)));
     }
   } catch (...) {}
@@ -968,7 +948,7 @@ CgroupMemCap read_cgroup_v1_mem_at(const fs::path& proc_cgroup_path, const fs::p
           lim && *lim > 0 && *lim < k_unlimited && *lim < host_total_bytes) {
         cap.limit = std::min(cap.limit, *lim);
         const std::size_t cur = read_cgroup_u64(dir / "memory.usage_in_bytes").value_or(0);
-        const std::size_t reclaim = read_cgroup_v1_reclaimable_file(dir / "memory.stat");
+        const std::size_t reclaim = read_cgroup_reclaimable_file(dir / "memory.stat", false);
         cap.available = std::min(cap.available, vram::sat_sub(*lim, vram::sat_sub(cur, reclaim)));
       }
     }
@@ -980,9 +960,13 @@ CgroupMemCap read_cgroup_v1_mem_at(const fs::path& proc_cgroup_path, const fs::p
 
 std::size_t host_pin_limit_bytes() noexcept { return host_capacity().pin_limit_bytes; }
 
-std::size_t host_pin_ceiling_bytes(const HostMemInfo& mem, std::size_t already_pinned_bytes) noexcept {
+std::size_t host_pin_ceiling_bytes(const HostMemInfo& mem, std::size_t already_pinned_bytes,
+                                   std::size_t budget_cap_bytes) noexcept {
+  HostMemInfo pin_mem = mem;
+  if (budget_cap_bytes > 0 && pin_mem.total_bytes > 0)
+    pin_mem.total_bytes = std::min(pin_mem.total_bytes, budget_cap_bytes);
   const std::size_t pin_free =
-      host_pin_free_bytes(mem, already_pinned_bytes, parse_env_mb_bytes("TELA_HOST_PIN_LIMIT_MB"), k_is_windows, is_wsl());
+      host_pin_free_bytes(pin_mem, already_pinned_bytes, parse_env_mb_bytes("TELA_HOST_PIN_LIMIT_MB"), k_is_windows, is_wsl());
   return vram::sat_add(already_pinned_bytes, pin_free);
 }
 

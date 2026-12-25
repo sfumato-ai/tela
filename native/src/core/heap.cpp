@@ -102,7 +102,7 @@ bool query_device_is_wddm(int device) noexcept {
   int integrated = 0, tcc = 0;
   if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) != cudaSuccess) (void)cudaGetLastError();
   if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device) != cudaSuccess) (void)cudaGetLastError();
-  return integrated == 0 && (os::is_wsl() || (os::k_is_windows && tcc == 0));
+  return os::resolve_is_wddm(os::k_is_windows, os::is_wsl(), integrated != 0, tcc);
 }
 
 bool device_supports_vmm(int device) noexcept {
@@ -305,9 +305,11 @@ void Heap::ensure_reserved() {
     }
     if (base_ != 0) return;
   }
+  int dev = -1;
+  CUDA_CHECK(cudaGetDevice(&dev));
   std::size_t free = 0, total = 0;
   CUDA_CHECK(cudaMemGetInfo(&free, &total));
-  if (force_fallback_) {
+  if (force_fallback_ || !device_supports_vmm(dev)) {
     reserve(std::min<std::size_t>(std::max<std::size_t>(free / 2, std::size_t(16) << 20), std::size_t(64) << 20));
     return;
   }

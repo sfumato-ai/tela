@@ -6,6 +6,7 @@
 #include "preview.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
