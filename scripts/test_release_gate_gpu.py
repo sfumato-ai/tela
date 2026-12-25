@@ -364,11 +364,19 @@ class ReleaseGateGpuTest(unittest.TestCase):
             for idx, tok in enumerate(all_toks):
                 if tok == "--ref-tokens" and idx + 1 < len(all_toks) and all_toks[idx + 1].startswith("codec"):
                     self.assertTrue(any(lv.endswith(":ref") for lv in lora_vals), f"{cid}: --ref-tokens codec requires :ref LoRA")
-            # --latent-upscaler must include a real checkpoint path before ':'.
+            # --latent-upscaler must include a real checkpoint path and only valid options.cpp modifiers.
+            valid_lu_keys = {"split", "denoise", "steps", "size", "sampler"}
             for idx, tok in enumerate(all_toks):
                 if tok == "--latent-upscaler" and idx + 1 < len(all_toks):
-                    head = all_toks[idx + 1].split(":", 1)[0]
+                    parts = all_toks[idx + 1].split(":")
+                    head = parts[0]
                     self.assertNotIn(head, ("", "split"), f"{cid}: --latent-upscaler missing checkpoint path")
+                    for mod in parts[1:]:
+                        if "=" in mod:
+                            k, _ = mod.split("=", 1)
+                            self.assertIn(k, valid_lu_keys, f"{cid}: invalid --latent-upscaler modifier '{k}'")
+                        else:
+                            self.assertRegex(mod, r"^(\d+\+\d+|x\d+(?:\.\d+)?)$", f"{cid}: invalid --latent-upscaler token '{mod}'")
             # --extend chain must specify overlap and match expected_frames = 22 + 22 - overlap.
             if spec.get("extend_chain"):
                 self.assertEqual(spec["expected_frames"], 39)
