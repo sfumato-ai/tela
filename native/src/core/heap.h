@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/arena.h"
+#include "core/checked.h"
 #include "core/pinned_uploader.h"
 #include "core/spill_file.h"
 
@@ -14,6 +16,33 @@
 
 namespace tela {
 
+inline constexpr std::size_t k_wddm_max_grow_chunk_bytes = std::size_t(2) << 20;
+inline constexpr std::size_t k_wddm_regrow_cushion_bytes = std::size_t(64) << 20;
+inline constexpr int k_wddm_unmap_settle_ms = 5;
+
+constexpr std::size_t choose_vmm_grow_step_bytes(std::size_t remain_bytes, std::size_t chunk_bytes,
+                                                 std::size_t granularity_bytes, bool is_wddm) noexcept {
+  if (granularity_bytes == 0 || remain_bytes == 0) return 0;
+  std::size_t step = granularity_bytes;
+  if (chunk_bytes > 0) {
+    const std::size_t capped = chunk_bytes < remain_bytes ? chunk_bytes : remain_bytes;
+    const std::size_t rem = capped % granularity_bytes;
+    step = rem == 0 ? capped : (capped > std::numeric_limits<std::size_t>::max() - (granularity_bytes - rem)
+                                    ? remain_bytes : capped + (granularity_bytes - rem));
+  }
+  if (is_wddm) {
+    const std::size_t cap = std::max(granularity_bytes, k_wddm_max_grow_chunk_bytes);
+    if (step > cap) step = cap;
+  }
+  return step;
+}
+
+constexpr bool needs_wddm_regrow_settle(bool is_wddm, bool recently_unmapped, std::size_t free_vram_bytes,
+                                        std::size_t need_bytes) noexcept {
+  return is_wddm && recently_unmapped && need_bytes > 0 &&
+         free_vram_bytes < vram::sat_add(need_bytes, k_wddm_regrow_cushion_bytes);
+}
+
 enum class HostPin : std::uint8_t { tail, unpinned };
 
 class Heap {
@@ -22,6 +51,7 @@ class Heap {
 
   Heap() noexcept = default;
   ~Heap() noexcept;
+  static Heap make_fallback() noexcept;  // dead-wiring-ok: non-vmm-fallback-api
   Heap(const Heap&) = delete;
   Heap& operator=(const Heap&) = delete;
   Heap(Heap&& other) noexcept;
@@ -70,6 +100,7 @@ class Heap {
   std::size_t granularity_bytes() const noexcept { return granularity_; }
   std::uintptr_t base_address() const noexcept { return base_; }
   int device() const noexcept { return device_; }
+  bool is_fallback() const noexcept { return is_fallback_; }  // dead-wiring-ok: non-vmm-fallback-api
   std::byte* host_mut_at(std::size_t offset, std::size_t commit_bytes = 0);
   bool is_parked() const noexcept { return is_parked_; }
   bool has_host() const noexcept { return host_ != nullptr; }
@@ -78,6 +109,7 @@ class Heap {
   std::size_t host_pinned_offset() const noexcept { return host_ ? host_->pinned_offset() : 0; }
 
  private:
+  explicit Heap(bool force_fallback) noexcept : is_fallback_(force_fallback), force_fallback_(force_fallback) {}
   struct Borrowed {
     std::size_t offset, bytes;
     std::shared_ptr<const os::MappedFile> file;
@@ -100,21 +132,21 @@ class Heap {
   void clear_allocations() noexcept;
   void unpin_shadow() noexcept;
   void apply_pin_tail(std::size_t from_bytes, std::size_t end);
+  void enter_fallback();
+  void maybe_settle_wddm_regrow(std::size_t need_bytes) noexcept;
+  unsigned long long map_chunk_with_settle(std::uintptr_t address, std::size_t size);
 
   std::uintptr_t base_ = 0;
   std::size_t reserved_ = 0, mapped_ = 0, virtual_mapped_ = 0, used_ = 0, granularity_ = 0;
-  std::size_t tail_start_ = k_no_tail;
-  std::size_t host_valid_from_ = k_no_tail;
-  std::size_t host_reserved_ = 0;
-  std::size_t host_pin_from_ = k_no_tail;
-  std::size_t host_pin_end_ = 0;
-  std::size_t host_pin_failed_span_ = k_no_tail;
+  std::size_t tail_start_ = k_no_tail, host_valid_from_ = k_no_tail, host_reserved_ = 0;
+  std::size_t host_pin_from_ = k_no_tail, host_pin_end_ = 0, host_pin_failed_span_ = k_no_tail;
   int device_ = -1;
   std::vector<unsigned long long> handles_;
   std::vector<std::size_t> sizes_;
+  Arena fallback_buf_;
   std::unique_ptr<Pinned> host_;
-  bool is_parked_ = false;
-  bool host_defer_pin_ = false;
+  bool is_parked_ = false, host_defer_pin_ = false, is_fallback_ = false, force_fallback_ = false,
+       fallback_noted_ = false, is_wddm_ = false, unmapped_since_grow_ = false;
 };
 
 }
