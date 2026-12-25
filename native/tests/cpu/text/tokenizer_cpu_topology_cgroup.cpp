@@ -149,9 +149,13 @@ void test_dll_unload_smoke() {
   require(weak_pool.expired(), "EncodePool must join and destroy deterministically when last Tokenizer closes");
 
 #if defined(_WIN32) && defined(TELA_SHARED_LIB_PATH)
-  const char* lib_path = TELA_SHARED_LIB_PATH;
-  HMODULE mod = LoadLibraryExA(lib_path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-  require(mod != nullptr, std::string("LoadLibraryExA failed for ") + lib_path);
+  std::string win_path(TELA_SHARED_LIB_PATH);
+  for (char& ch : win_path) {
+    if (ch == '/') ch = '\\';
+  }
+  HMODULE mod = LoadLibraryExA(win_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+  require(mod != nullptr,
+          "LoadLibraryExA failed for " + win_path + " (GetLastError=" + std::to_string(GetLastError()) + ")");
   using VersionFn = unsigned int (*)();
   const auto ver_fn = reinterpret_cast<VersionFn>(GetProcAddress(mod, "tela_abi_version"));
   require(ver_fn != nullptr && ver_fn() == 5u, "tela_abi_version symbol missing or != 5 in tela.dll");

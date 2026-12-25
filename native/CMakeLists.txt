@@ -884,7 +884,7 @@ if(TELA_TESTS)
     add_dependencies(test_tokenizer_cpu_topology_cgroup tela)
     target_compile_definitions(test_tokenizer_cpu_topology_cgroup PRIVATE TELA_SHARED_LIB_PATH="$<TARGET_FILE:tela>")
     set_tests_properties(tokenizer_cpu_topology_cgroup PROPERTIES
-      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:tela>")
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:tela>;PATH=path_list_prepend:$<TARGET_FILE_DIR:tela_w4a4>")
   endif()
   add_executable(test_seppia_pretokenize_smoke tests/cpu/text/seppia_pretokenize_smoke.cpp)
   target_link_libraries(test_seppia_pretokenize_smoke PRIVATE tela_seppia_text)
