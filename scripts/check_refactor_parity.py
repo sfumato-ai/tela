@@ -313,13 +313,6 @@ def collect_ctest_metadata(build_dir: Path | None, ctest_bin: str = "ctest") -> 
     return dict(sorted(out.items()))
 
 
-def collect_ctest_labels(build_dir: Path | None, ctest_bin: str = "ctest") -> dict[str, list[str]] | None:
-    meta = collect_ctest_metadata(build_dir, ctest_bin)
-    if meta is None:
-        return None
-    return {name: list(info["labels"]) for name, info in meta.items()}
-
-
 def collect_cuda_kernels(build_dir: Path | None, skip: bool, cuobjdump_arg: str | None, jobs: int) -> dict[str, dict[str, int]] | None:
     if build_dir is None or skip or not build_dir.exists():
         return None

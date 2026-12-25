@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -32,10 +34,12 @@ class ReleaseGateGpuTest(unittest.TestCase):
             "h3_ckpt_bf16": self.tmp / "h3_bf16.safetensors",
             "h3_ckpt_quant": self.tmp / "h3_int4.safetensors",
             "h3_ckpt_mixed_scale": self.tmp / "h3_mixed_scale.safetensors",
+            "h3_latent_upscaler": self.tmp / "h3_latent_upscaler.safetensors",
             "h3_image_ckpt": self.tmp / "h3_image_int4.safetensors",
             "h3_image_ckpt_int8": self.tmp / "h3_image_int8.safetensors",
             "ideogram4_ckpt": self.tmp / "ideogram4_int8.safetensors",
             "controlnet_ckpt": self.tmp / "controlnet.safetensors",
+            "codecopsd_lora": self.tmp / "codecopsd_ref_lora.safetensors",
             "dama_sheet": self.tmp / "dama_sheet_final.png",
             "cara_face": self.tmp / "cara-face.png",
             "guide_crush": self.tmp / "guide-crush-3s.mp4",
@@ -324,6 +328,121 @@ class ReleaseGateGpuTest(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(r_bad_save.returncode, 2)
+
+    def test_case_specs_cli_contracts(self) -> None:
+        valid_quant_values = {
+            "dit": {"auto", "bf16", "int8", "int4", "w4a8", "w4a16", "nvfp4", "nvfp4a8"},
+            "text": {"auto", "bf16", "int8", "int4", "w4a8", "w4a16", "nvfp4", "nvfp4a8"},
+            "vae-video-dec": {"int8", "int8:bf16", "int4", "fp16"},
+            "vae-video-enc": {"int8", "int8:bf16", "int4", "fp16"},
+            "attn": {"auto", "bf16", "fp8", "int8"},
+        }
+        manifest = rg.load_and_resolve_manifest(self._make_manifest(create_files=True))
+        for spec in rg.CASE_SPECS:
+            cid = spec["id"]
+            plan = rg.build_case_commands(spec, manifest, Path("/fake/tela"), self.tmp)
+            all_toks = [tok for cmd in plan["commands"] for tok in cmd]
+            # Validate --quant values against Tela's real CLI enum set.
+            for idx, tok in enumerate(all_toks):
+                if tok == "--quant" and idx + 1 < len(all_toks):
+                    part, sep, val = all_toks[idx + 1].partition("=")
+                    self.assertEqual(sep, "=", f"{cid}: malformed --quant {all_toks[idx + 1]}")
+                    self.assertIn(part, valid_quant_values, f"{cid}: unknown --quant part {part}")
+                    self.assertIn(val, valid_quant_values[part], f"{cid}: invalid --quant {part}={val}")
+            # W4A8 must never pair with folded LoRA.
+            has_w4a8 = "dit=w4a8" in all_toks
+            lora_vals = [all_toks[i + 1] for i, t in enumerate(all_toks) if t == "--lora" and i + 1 < len(all_toks)]
+            active_loras = [lv for lv in lora_vals if lv != "none"]
+            if has_w4a8 and active_loras:
+                for lv in active_loras:
+                    self.assertTrue(lv.endswith(":branch"), f"{cid}: w4a8 requires :branch LoRA, got {lv}")
+                self.assertEqual(spec["params"]["lora_mode"], "branch")
+            # --controlnet must always pair with --control.
+            if "--controlnet" in all_toks:
+                self.assertIn("--control", all_toks, f"{cid}: --controlnet missing --control")
+            # --ref-tokens codec must always pair with :ref LoRA.
+            for idx, tok in enumerate(all_toks):
+                if tok == "--ref-tokens" and idx + 1 < len(all_toks) and all_toks[idx + 1].startswith("codec"):
+                    self.assertTrue(any(lv.endswith(":ref") for lv in lora_vals), f"{cid}: --ref-tokens codec requires :ref LoRA")
+            # --latent-upscaler must include a real checkpoint path before ':'.
+            for idx, tok in enumerate(all_toks):
+                if tok == "--latent-upscaler" and idx + 1 < len(all_toks):
+                    head = all_toks[idx + 1].split(":", 1)[0]
+                    self.assertNotIn(head, ("", "split"), f"{cid}: --latent-upscaler missing checkpoint path")
+            # --extend chain must specify overlap and match expected_frames = 22 + 22 - overlap.
+            if spec.get("extend_chain"):
+                self.assertEqual(spec["expected_frames"], 39)
+                self.assertTrue(any(":5" in tok for tok in all_toks), f"{cid}: --extend missing explicit :5 overlap")
+
+    def test_windows_self_comparison_and_e1_bypass(self) -> None:
+        meta_win = {
+            "schema_version": 2, "sm_arch": "sm_89", "gpu_name": "RTX 4090",
+            "cuda_version": "12.8", "os": "windows",
+        }
+        cases = {
+            "h3_ref2va_tight_ram_cgroup": {"id": "h3_ref2va_tight_ram_cgroup", "status": "SKIPPED", "reason": "os windows not in ('linux',)"},
+            "h3_ref2va_ram_budget_24gb": {"id": "h3_ref2va_ram_budget_24gb", "status": "PASS", "dit_s": 10.0, "wall_ms": 15000.0, "peak_vram_mib": 14000.0},
+        }
+        base_doc = {"schema_version": 2, "metadata": meta_win, "cases": cases}
+        fails, mismatch = rg.compare_against_baseline(cases, base_doc, current_metadata=meta_win)
+        self.assertFalse(mismatch)
+        self.assertEqual(fails, [])
+
+        # On Windows (non-Linux), E1 bypasses Linux-only profile_mem.py and runs direct --request replay.
+        by_id = {s["id"]: s for s in rg.CASE_SPECS}
+        manifest = rg.load_and_resolve_manifest(self._make_manifest(create_files=True))
+        with mock.patch.object(rg.sys, "platform", "win32"):
+            plan_win = rg.build_case_commands(by_id["E1_mem_leak_and_request_replay"], manifest, Path("/fake/tela.exe"), self.tmp)
+        self.assertNotIn("profile_mem_json", plan_win)
+        self.assertIn("replay_latent_path", plan_win)
+        self.assertTrue(all("profile_mem.py" not in " ".join(c) for c in plan_win["commands"]))
+
+    def test_end_to_end_frame_psnr_guarded_exclusive_and_ledger_dir(self) -> None:
+        # 1. End-to-end frame_psnr_vs_baseline populated & enforced via _decode_first_frame_rgb24
+        w, h = 16, 16
+        smooth = bytearray()
+        for r in range(h):
+            for c in range(w):
+                smooth.extend((min(255, r * 15), min(255, c * 15), min(255, (r + c) * 7)))
+        noisy = bytearray(smooth)
+        for i in range(0, len(noisy), 3):
+            noisy[i] = min(255, noisy[i] + 50)
+        b_media = self.tmp / "base.mp4"
+        c_media = self.tmp / "cur.mp4"
+        b_media.write_bytes(b"stub")
+        c_media.write_bytes(b"stub")
+        meta = {"schema_version": 2, "sm_arch": "sm_89", "gpu_name": "RTX 4090", "cuda_version": "12.8", "os": "linux"}
+        base_doc = {"schema_version": 2, "metadata": meta, "cases": {"c1": {"status": "PASS", "media_path": str(b_media), "dit_s": 10.0}}}
+        cur_cases = {"c1": {"status": "PASS", "media_path": str(c_media), "dit_s": 10.0}}
+
+        def fake_decode(p: Path, width: int = 0, height: int = 0) -> tuple[bytes, int, int]:
+            return (bytes(smooth) if p == b_media else bytes(noisy), w, h)
+
+        with mock.patch.object(rg, "_decode_first_frame_rgb24", side_effect=fake_decode):
+            fails, mismatch = rg.compare_against_baseline(cur_cases, base_doc, current_metadata=meta)
+        self.assertFalse(mismatch)
+        self.assertIn("frame_psnr_vs_baseline", cur_cases["c1"]["noise_floor"])
+        self.assertTrue(any("frame_psnr_vs_baseline" in f for f in fails), fails)
+
+        # 2. resolve_ledger_dir honors CLI > TELA_BENCH_LEDGER_DIR > ./bench-ledger
+        with mock.patch.dict(os.environ, {"TELA_BENCH_LEDGER_DIR": "/env/ledger"}, clear=False):
+            self.assertEqual(rg.resolve_ledger_dir(Path("/cli/ledger")), Path("/cli/ledger"))
+            self.assertEqual(rg.resolve_ledger_dir(None), Path("/env/ledger"))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TELA_BENCH_LEDGER_DIR", None)
+            self.assertEqual(rg.resolve_ledger_dir(None), Path("bench-ledger"))
+
+        # 3. _exec_guarded_command records GPU exclusivity strictly inside the lock boundary
+        marker = self.tmp / "excl.json"
+        with mock.patch.object(rg, "probe_competing_gpu_pids", side_effect=[[], []]):
+            rc = rg._exec_guarded_command(marker, [sys.executable, "-c", "pass"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(marker.read_text(encoding="utf-8"))["exclusive_gpu"])
+
+        with mock.patch.object(rg, "probe_competing_gpu_pids", side_effect=[[9999], []]):
+            rc2 = rg._exec_guarded_command(marker, [sys.executable, "-c", "pass"])
+        self.assertEqual(rc2, 0)
+        self.assertFalse(json.loads(marker.read_text(encoding="utf-8"))["exclusive_gpu"])
 
 
 if __name__ == "__main__":

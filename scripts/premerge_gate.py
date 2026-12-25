@@ -281,9 +281,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repeat", type=int, default=5, help="Repeat count for ctest-mt (default: 5)")
     ap.add_argument("-j", "--jobs", type=int, default=None, help="Parallel ctest jobs for CPU/MT suites (default: min(nproc, 4))")
     ap.add_argument("--bin", dest="tela_bin", default=None, help="tela binary for --step release-gpu")
+    ap.add_argument("--manifest", default=None, help="Asset manifest JSON for --step release-gpu")
+    ap.add_argument("--work-dir", default=None, help="Persistent artifact work dir for --step release-gpu")
     ap.add_argument("--tier", choices=("quick", "release"), default="release", help="Tier for --step release-gpu")
     ap.add_argument("--compare-baseline", default=None, help="Release baseline JSON for --step release-gpu")
     ap.add_argument("--record-baseline", default=None, help="Write release baseline JSON for --step release-gpu")
+    ap.add_argument("--hwm-baseline", default=None, help="All-time High-Water-Mark baseline JSON for --step release-gpu")
     ap.add_argument("--ledger-dir", default=None, help="Ledger output directory for --step release-gpu")
     ap.add_argument("--guard-cmd", default=None, help="Per-case GPU lock command for --step release-gpu")
     ap.add_argument("--dry-run", action="store_true", help="Dry-run mode for --step release-gpu")
@@ -291,12 +294,33 @@ def main(argv: list[str] | None = None) -> int:
     build_dir = Path(args.build) if Path(args.build).is_absolute() else (ROOT / args.build)
 
     if args.step == "release-gpu":
-        bin_path = args.tela_bin or str(build_dir / ("tela.exe" if os.name == "nt" else "tela"))
-        cmd = [sys.executable, "scripts/release_gate_gpu.py", "--bin", bin_path, "--tier", args.tier]
+        if not args.manifest:
+            ap.error("--manifest is required with --step release-gpu")
+        if args.tela_bin:
+            bin_path = args.tela_bin
+        elif os.name == "nt":
+            rel_exe = build_dir / "Release" / "tela.exe"
+            bin_path = str(rel_exe if rel_exe.is_file() else (build_dir / "tela.exe"))
+        else:
+            bin_path = str(build_dir / "tela")
+        cmd = [
+            sys.executable,
+            "scripts/release_gate_gpu.py",
+            "--manifest",
+            args.manifest,
+            "--bin",
+            bin_path,
+            "--tier",
+            args.tier,
+        ]
+        if args.work_dir:
+            cmd += ["--work-dir", args.work_dir]
         if args.compare_baseline:
             cmd += ["--compare-baseline", args.compare_baseline]
         if args.record_baseline:
             cmd += ["--record-baseline", args.record_baseline]
+        if args.hwm_baseline:
+            cmd += ["--hwm-baseline", args.hwm_baseline]
         if args.ledger_dir:
             cmd += ["--ledger-dir", args.ledger_dir]
         if args.guard_cmd:

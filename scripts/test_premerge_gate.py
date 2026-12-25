@@ -12,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import premerge_gate as pg  # noqa: E402
+import release_gate_gpu as rg  # noqa: E402
 
 
 class PremergeGateTests(unittest.TestCase):
@@ -62,12 +63,18 @@ class PremergeGateTests(unittest.TestCase):
                 [
                     "--step",
                     "release-gpu",
+                    "--manifest",
+                    "/tmp/manifest.json",
+                    "--work-dir",
+                    "/tmp/work",
                     "--bin",
                     "/fake/tela",
                     "--tier",
                     "quick",
                     "--compare-baseline",
                     "/tmp/base.json",
+                    "--hwm-baseline",
+                    "/tmp/hwm.json",
                     "--ledger-dir",
                     "/tmp/ledger",
                     "--guard-cmd",
@@ -78,11 +85,33 @@ class PremergeGateTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(seen), 1)
         cmd = seen[0]
-        self.assertIn("scripts/release_gate_gpu.py", cmd)
-        self.assertIn("--tier", cmd)
-        self.assertIn("quick", cmd)
-        self.assertIn("--guard-cmd", cmd)
-        self.assertIn("--dry-run", cmd)
+        self.assertEqual(cmd[1], "scripts/release_gate_gpu.py")
+        # Validate the forwarded argv directly against release_gate_gpu's real CLI parser!
+        parsed = rg.build_parser().parse_args(cmd[2:])
+        self.assertEqual(parsed.manifest, Path("/tmp/manifest.json"))
+        self.assertEqual(parsed.work_dir, Path("/tmp/work"))
+        self.assertEqual(parsed.tela_bin, Path("/fake/tela"))
+        self.assertEqual(parsed.tier, "quick")
+        self.assertEqual(parsed.compare_baseline, Path("/tmp/base.json"))
+        self.assertEqual(parsed.hwm_baseline, Path("/tmp/hwm.json"))
+        self.assertEqual(parsed.ledger_dir, Path("/tmp/ledger"))
+        self.assertEqual(parsed.guard_cmd, "sfumato-guard gpu")
+        self.assertTrue(parsed.dry_run)
+
+    def test_step_release_gpu_windows_release_exe_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            (bdir / "Release").mkdir()
+            rel_exe = bdir / "Release" / "tela.exe"
+            rel_exe.write_bytes(b"fake")
+            seen: list[list[str]] = []
+            with mock.patch.object(pg.os, "name", "nt"), mock.patch.object(
+                pg, "_run", side_effect=lambda cmd, env=None: seen.append(cmd)
+            ):
+                rc = pg.main(["--step", "release-gpu", "--build", str(bdir), "--manifest", "/tmp/m.json", "--dry-run"])
+            self.assertEqual(rc, 0)
+            parsed = rg.build_parser().parse_args(seen[0][2:])
+            self.assertEqual(parsed.tela_bin, rel_exe)
 
     def test_step_abi_invokes_check_abi(self) -> None:
         with tempfile.TemporaryDirectory() as td:

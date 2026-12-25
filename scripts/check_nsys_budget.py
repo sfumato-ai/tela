@@ -61,7 +61,6 @@ def _detect_gpu_arch(con: sqlite3.Connection, arch_override: str | None = None) 
 def _analyze_startup(
     con: sqlite3.Connection,
     active_w0: int,
-    first_work_ns: int,
 ) -> dict[str, Any]:
     t0_candidates: list[int] = []
     for tbl in (
@@ -117,8 +116,7 @@ def _analyze_startup(
     elif not has_driver:
         warnings.append("CUPTI_ACTIVITY_KIND_DRIVER table missing (VMM ioctl counts unavailable)")
 
-    load_end_ns = min(first_work_ns, active_w0)
-    load_and_capture_ms = max(0.0, (load_end_ns - trace_t0) / 1e6)
+    load_and_capture_ms = max(0.0, (active_w0 - trace_t0) / 1e6)
     return {
         "trace_t0_ns": trace_t0,
         "startup_window_ms": round(max(0.0, (active_w0 - trace_t0) / 1e6), 3),
@@ -275,7 +273,7 @@ def analyze_sqlite(
         starts = [s for s, _ in spans]
         span_min, span_max = spans[0][0], spans[-1][1]
         detected_arch = _detect_gpu_arch(con, arch)
-        startup = _analyze_startup(con, span_min, span_min)
+        startup = _analyze_startup(con, span_min)
         is_nvtx_mode = window_mode.startswith("nvtx:")
         has_strings = _has_table(con, "StringIds")
 
@@ -509,8 +507,9 @@ def compare_baseline(
 
 def format_report(r: dict[str, Any], diff: dict[str, Any] | None = None) -> str:
     w, a = r["window"], r["api"]
+    st = r.get("startup") or {}
     lines = [
-        f"SQLite     : {r['sqlite']}",
+        f"SQLite     : {r['sqlite']} (arch={r.get('gpu_arch', 'unknown')})",
         f"Window     : mode={w['mode']} [{w['window_start_s']:.3f}s .. {w['window_end_s']:.3f}s] spans={w['spans']} wall={w['wall_ms']:.2f} ms",
         f"GPU        : kernels={r['total_kernels']} (graph={r['graph_kernels']}, eager={r['eager_kernels']}) | gpu_sum={r['gpu_sum_ms']:.2f} ms | busy={r['gpu_busy_pct']:.1f}% ({r['gpu_busy_ms']:.2f} ms)",
         (
@@ -520,6 +519,12 @@ def format_report(r: dict[str, Any], diff: dict[str, Any] | None = None) -> str:
             f"dev_sync={a['device_sync']} | stream_sync={a['stream_sync']} | ev_sync={a['event_sync']} ({a['event_sync_ms']:.2f} ms)"
         ),
     ]
+    if st:
+        lines.append(
+            f"Startup    : load+capture={st.get('load_and_capture_ms', 0.0):.2f} ms | "
+            f"host_reg={st.get('host_register_calls', 0)} ({st.get('host_register_ms', 0.0):.2f} ms) | "
+            f"vmm=create:{st.get('vmm_create_calls', 0)}/map:{st.get('vmm_map_calls', 0)}/access:{st.get('vmm_set_access_calls', 0)} ({st.get('vmm_api_ms', 0.0):.2f} ms)"
+        )
     if r["top_kernels"]:
         lines.append("\nTop Kernels:")
         for k in r["top_kernels"][:5]:

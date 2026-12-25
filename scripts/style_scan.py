@@ -142,13 +142,7 @@ def check_canonical_filename(rel: str, pfx: str = "") -> dict | None:
     return None
 
 
-def check_src_guardrails(
-    rel: str,
-    loc: int = 0,
-    pfx: str = "",
-    check_stale_allowlists: bool = False,
-) -> list[dict]:
-    _ = (loc, check_stale_allowlists)
+def check_src_guardrails(rel: str, pfx: str = "") -> list[dict]:
     trimmed = _norm_rel(rel, pfx)
     hits: list[dict] = []
     fn_hit = check_canonical_filename(trimmed)
@@ -635,7 +629,7 @@ def find_dead_sources(root: Path, pfx: str, include_tests: bool, changed: set[st
         var_name = fm.group(1)
         items = [t for t in fm.group(2).split() if t not in ("IN", "LISTS", "ITEMS")]
         body = fm.group(3)
-        for lm in re.finditer(r"\b(?:tela|seppia)_library\s*\(([^)]*)\)", body, re.S):
+        for lm in re.finditer(r"\btela_library\s*\(([^)]*)\)", body, re.S):
             toks = lm.group(1).split()
             for tok in toks[1:]:
                 if f"${{{var_name}}}" in tok:
@@ -697,7 +691,7 @@ def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[t
                 labels_by_test[nm].update(labs)
 
     out: list[tuple[str, dict]] = []
-    for m in re.finditer(r"\b(?:tela|seppia)_add_test\s*\(\s*(\w+)\s+(\w+)\s+([^\s)]+)", cmake_text):
+    for m in re.finditer(r"\btela_add_test\s*\(\s*(\w+)\s+(\w+)\s+([^\s)]+)", cmake_text):
         label, name, rel_src = m.group(1), m.group(2), m.group(3).strip('"')
         src_path = base_dir / rel_src
         if not src_path.is_file():
@@ -901,7 +895,7 @@ def _strip_stmt_attributes(stmt: list[tuple[str, int, int]]) -> tuple[list[tuple
                     flags.add("exported")
                 i = end
                 continue
-        if t in ("TELA_API", "TELA_W4A4_API", "SEPPIA_API"):
+        if t in ("TELA_API", "TELA_W4A4_API"):
             flags.add("exported")
             i += 1
             continue
@@ -1897,7 +1891,7 @@ def scan_repo(
             elif style == 4:
                 four_space_files += 1
             hits = scan_cpp_file(rel, text, lines, sl, helper_defs, block_hashes, lut_hashes, body_hashes)
-            hits.extend(check_src_guardrails(rel, len(lines), pfx, check_stale_allowlists=check_stale))
+            hits.extend(check_src_guardrails(rel, pfx))
         else:
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):

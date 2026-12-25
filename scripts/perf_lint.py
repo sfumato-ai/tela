@@ -278,8 +278,6 @@ LAYER_INCLUDE_LEAK_BY_LAYER = {
     "plan": re.compile(r'#\s*include\s*["<](?:models/|engine/|tela/engine\.h|h3/engine\.h)'),
     "common": re.compile(r'#\s*include\s*["<](?:models/(?!common/)|engine/|tela/engine\.h|h3/engine\.h)'),
 }
-LAYER_INCLUDE_LEAK_RE = re.compile(r'#\s*include\s*["<](?:models/|engine/|tela/engine\.h|h3/engine\.h)')
-STATIC_MODEL_FAMILIES = ("ideogram", "relayvsr", "seedvr", "moss", "z_image", "magi", "qwen_image")
 MODEL_PRED_LEAK_RE = re.compile(
     r"\b(?:is|has)_(?:h3|qwen\w*|pih3|dit|vae|minimax|wan\w*|flux\w*|magi\w*|hunyuan\w*|ltx\w*|ideogram\w*|relayvsr\w*|seedvr\w*|moss\w*|z_image\w*)\s*(?:\(|=)",
     re.IGNORECASE,
@@ -1773,6 +1771,7 @@ def scan_file(
     masked: str | None = None,
     family_arena_names: frozenset[str] = frozenset(),
     model_name_re: re.Pattern[str] = MODEL_NAME_LEAK_RE,
+    apply_allowlist: bool = True,
 ) -> list[Finding]:
     rel = path.relative_to(root).as_posix()
     if lines is None or comment_free is None or masked is None:
@@ -1949,7 +1948,7 @@ def scan_file(
         if len(raw_mem_hits) > cap:
             out.extend(raw_mem_hits[cap:])
     if opt_data_hits:
-        cap = OPT_DATA_MEMCPY_LEGACY_ALLOWLIST.get(rel, 0)
+        cap = OPT_DATA_MEMCPY_LEGACY_ALLOWLIST.get(rel, 0) if apply_allowlist else 0
         if len(opt_data_hits) > cap:
             out.extend(opt_data_hits[cap:])
     out.extend(find_unchecked_cuda_calls(rel, masked, lines))
@@ -2309,23 +2308,19 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                     )
                 )
             else:
-                saved = OPT_DATA_MEMCPY_LEGACY_ALLOWLIST[allow_rel]
-                OPT_DATA_MEMCPY_LEGACY_ALLOWLIST[allow_rel] = 0
-                try:
-                    hits = sum(
-                        1
-                        for f in scan_file(
-                            root / allow_rel,
-                            root=root,
-                            lines=raw_lines_by_file[allow_rel],
-                            comment_free=cf_by_file[allow_rel],
-                            masked=masked_by_file[allow_rel],
-                            model_name_re=model_name_re,
-                        )
-                        if f.rule == "unguarded-optional-data" and "->data()/.value().data()" in f.message
+                hits = sum(
+                    1
+                    for f in scan_file(
+                        root / allow_rel,
+                        root=root,
+                        lines=raw_lines_by_file[allow_rel],
+                        comment_free=cf_by_file[allow_rel],
+                        masked=masked_by_file[allow_rel],
+                        model_name_re=model_name_re,
+                        apply_allowlist=False,
                     )
-                finally:
-                    OPT_DATA_MEMCPY_LEGACY_ALLOWLIST[allow_rel] = saved
+                    if f.rule == "unguarded-optional-data" and "->data()/.value().data()" in f.message
+                )
                 if hits < cap:
                     findings.append(
                         Finding(

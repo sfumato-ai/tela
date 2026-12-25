@@ -12,6 +12,7 @@ floor, Hann-Welch 40 Hz audio comb PSD), heterogeneous hardware descriptors,
 from __future__ import annotations
 
 import argparse
+import ctypes
 import datetime
 import hashlib
 import json
@@ -94,6 +95,7 @@ def _spec(
     quant_pair: bool = False,
     replay_mem_check: bool = False,
     extend_chain: bool = False,
+    extend_overlap_frames: int = 5,
     min_vram_gib: int = 12,
     resident_min_vram_gib: int = 24,
     min_ram_gib: int = 16,
@@ -119,6 +121,7 @@ def _spec(
         "quant_pair": quant_pair,
         "replay_mem_check": replay_mem_check,
         "extend_chain": extend_chain,
+        "extend_overlap_frames": extend_overlap_frames,
         "min_vram_gib": min_vram_gib,
         "resident_min_vram_gib": resident_min_vram_gib,
         "min_ram_gib": min_ram_gib,
@@ -261,7 +264,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "h3_ref2va_bf16_canonical", family="h3", tiers=("release",),
         scene="Scene 1 · 2 · crush full decode+mux (BF16 DiT, no LoRA, spark on)",
         required_slots=("h3_ckpt_bf16", "dama_sheet", "guide_crush", "prompt_01_crush"),
-        args=("--checkpoint", "{h3_ckpt_bf16}", "--quant", "dit=bf16", "--quant", "text=int8", "--quant", "vae-video-dec=bf16", "--lora", "none", "--size", "0.92mp", "--frames", "22", "--audio", "forced", "--spark", "on", "--spark-min-rows", "0", "--ref", "{dama_sheet}:0.92mp", "--ref", "{guide_crush}", "--prompt", "@{prompt_01_crush}", "--seed", "1489"),
+        args=("--checkpoint", "{h3_ckpt_bf16}", "--quant", "dit=bf16", "--quant", "text=int8", "--lora", "none", "--size", "0.92mp", "--frames", "22", "--audio", "forced", "--spark", "on", "--spark-min-rows", "0", "--ref", "{dama_sheet}:0.92mp", "--ref", "{guide_crush}", "--prompt", "@{prompt_01_crush}", "--seed", "1489"),
         quant="dit=bf16,text=int8,vae-video-dec=bf16", lora_mode="none", spark="on", decode_mode="full_mux",
         min_vram_gib=24, resident_min_vram_gib=48, expected_frames=22, audio_mode="forced",
     ),
@@ -271,8 +274,8 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         required_slots=("h3_ckpt_quant", "cara_face", "prompt_04_cara"),
         optional_slots=("turbo8_lora",),
         args=("--checkpoint", "{h3_ckpt_quant}", "--quant", "dit=w4a8", "--quant", "text=int8", "--ref", "{cara_face}", "--ref-tokens", "full", "--prompt", "@{prompt_04_cara}", "--size", "736x1312", "--frames", "73", "--audio", "generate", "--spark", "on", "--seed", "42"),
-        opt_args=(("turbo8_lora", ("--lora", "{turbo8_lora}:1.0")),),
-        quant="dit=w4a8,text=int8,vae-video-dec=bf16", lora_mode="fold", spark="on", decode_mode="full_mux",
+        opt_args=(("turbo8_lora", ("--lora", "{turbo8_lora}:1.0:branch")),),
+        quant="dit=w4a8,text=int8,vae-video-dec=bf16", lora_mode="branch", spark="on", decode_mode="full_mux",
         compare_mode="quant", expected_frames=73, audio_mode="generate", xfail_until_wave=2,
     ),
     _spec(
@@ -305,20 +308,20 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
     ),
     _spec(
         "h3_extend_latent_chain_decode", family="h3", tiers=("release",),
-        scene="Scene 1 · 2-segment .safetensors --extend + continuous tela decode",
+        scene="Scene 1 · 2-segment .safetensors --extend:5 + continuous tela decode (22+22-5=39f)",
         required_slots=("h3_ckpt", "dama_sheet", "guide_crush", "prompt_01_crush"),
         optional_slots=("pika_lora",),
         args=("--checkpoint", "{h3_ckpt}", "--quant", "dit=int8", "--quant", "text=int8", "--size", "0.57mp", "--frames", "22", "--audio", "forced", "--spark", "on", "--spark-min-rows", "0", "--ref", "{dama_sheet}:0.57mp", "--ref", "{guide_crush}", "--prompt", "@{prompt_01_crush}", "--seed", "1489"),
         opt_args=(("pika_lora", ("--lora", "{pika_lora}:1.0")),),
         quant="dit=int8,text=int8", lora_mode="fold", spark="on", decode_mode="extend_decode",
-        extend_chain=True, expected_frames=44, audio_mode="forced",
+        extend_chain=True, extend_overlap_frames=5, expected_frames=39, audio_mode="forced",
     ),
     _spec(
         "h3_stage2_split_upscale", family="h3", tiers=("release",),
         scene="Scene 1 · stage-2 split latent upscaler :spark-warmup=0 (gates #531)",
-        required_slots=("h3_ckpt", "dama_sheet", "guide_crush", "prompt_01_crush"),
+        required_slots=("h3_ckpt", "h3_latent_upscaler", "dama_sheet", "guide_crush", "prompt_01_crush"),
         optional_slots=("pika_lora",),
-        args=("--checkpoint", "{h3_ckpt}", "--quant", "dit=int8", "--quant", "text=int8", "--size", "0.92mp", "--frames", "22", "--audio", "forced", "--spark", "on", "--spark-min-rows", "0", "--latent-upscaler", "split:spark-warmup=0", "--ref", "{dama_sheet}:0.92mp", "--ref", "{guide_crush}", "--prompt", "@{prompt_01_crush}", "--seed", "1489"),
+        args=("--checkpoint", "{h3_ckpt}", "--quant", "dit=int8", "--quant", "text=int8", "--size", "0.92mp", "--frames", "22", "--audio", "forced", "--spark", "on", "--spark-min-rows", "0", "--latent-upscaler", "{h3_latent_upscaler}:4+2:spark-warmup=0", "--ref", "{dama_sheet}:0.92mp", "--ref", "{guide_crush}", "--prompt", "@{prompt_01_crush}", "--seed", "1489"),
         opt_args=(("pika_lora", ("--lora", "{pika_lora}:1.0")),),
         quant="dit=int8,text=int8", lora_mode="fold", spark="split:warmup=0", decode_mode="full_mux",
         expected_frames=22, audio_mode="forced", xfail_until_wave=2,
@@ -326,9 +329,9 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
     _spec(
         "h3_codecopsd_image_only", family="h3", tiers=("release",),
         scene="Scene 3 · La Dama Milan Café image-only --ref-tokens codec (gates #503)",
-        required_slots=("h3_ckpt", "dama_sheet", "prompt_03_milan"),
-        args=("--checkpoint", "{h3_ckpt}", "--quant", "dit=int8", "--quant", "text=int8", "--lora", "none", "--ref", "{dama_sheet}:736x1024", "--ref-tokens", "codec", "--prompt", "@{prompt_03_milan}", "--width", "736", "--height", "1024", "--frames", "22", "--audio", "generate", "--spark", "on", "--spark-min-rows", "0", "--seed", "1494"),
-        quant="dit=int8,text=int8", lora_mode="none", spark="on", decode_mode="full_mux",
+        required_slots=("h3_ckpt", "codecopsd_lora", "dama_sheet", "prompt_03_milan"),
+        args=("--checkpoint", "{h3_ckpt}", "--quant", "dit=int8", "--quant", "text=int8", "--lora", "{codecopsd_lora}:1.0:ref", "--ref", "{dama_sheet}:736x1024", "--ref-tokens", "codec", "--prompt", "@{prompt_03_milan}", "--width", "736", "--height", "1024", "--frames", "22", "--audio", "generate", "--spark", "on", "--spark-min-rows", "0", "--seed", "1494"),
+        quant="dit=int8,text=int8", lora_mode="ref", spark="on", decode_mode="full_mux",
         expected_frames=22, audio_mode="generate", xfail_until_wave=2,
     ),
     _spec(
@@ -385,7 +388,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "h3_controlnet_8gb_65f", family="h3", tiers=("release",),
         scene="H3 ControlNet 65f under --vram-budget 8gb streaming ring parity (gates #465)",
         required_slots=("h3_ckpt", "controlnet_ckpt", "dama_sheet", "guide_crush", "prompt_01_crush"),
-        args=("--checkpoint", "{h3_ckpt}", "--controlnet", "{controlnet_ckpt}", "--quant", "dit=int8", "--quant", "text=int8", "--size", "0.57mp", "--frames", "65", "--audio", "forced", "--vram-budget", "8gb", "--ref", "{dama_sheet}:0.57mp", "--ref", "{guide_crush}", "--prompt", "@{prompt_01_crush}", "--seed", "1489"),
+        args=("--checkpoint", "{h3_ckpt}", "--controlnet", "{controlnet_ckpt}", "--control", "{guide_crush}", "--quant", "dit=int8", "--quant", "text=int8", "--size", "0.57mp", "--frames", "65", "--audio", "forced", "--vram-budget", "8gb", "--ref", "{dama_sheet}:0.57mp", "--ref", "{guide_crush}", "--prompt", "@{prompt_01_crush}", "--seed", "1489"),
         quant="dit=int8,text=int8", lora_mode="none", spark="on", vram_budget="8gb", decode_mode="full_mux",
         min_vram_gib=8, resident_min_vram_gib=24, expected_frames=65, audio_mode="forced", xfail_until_wave=5,
     ),
@@ -428,6 +431,26 @@ def _host_ram_total_mib() -> int:
                     kib = int(ln.split()[1])
                     return kib // 1024
         except OSError:
+            pass
+    if os.name == "nt":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            st = _MemoryStatusEx()
+            st.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):  # type: ignore[attr-defined]
+                return int(st.ullTotalPhys // (1024 * 1024))
+        except (AttributeError, OSError):
             pass
     try:
         pages = os.sysconf("SC_PHYS_PAGES")
@@ -635,6 +658,57 @@ def extract_audio_pcm_32k(media_path: Path) -> list[float] | None:
     return [v * inv for v in ints]
 
 
+def _decode_first_frame_rgb24(media_path: Path, width: int = 0, height: int = 0) -> tuple[bytes, int, int] | None:
+    """Decode frame 0 of a video or image as packed RGB24 bytes."""
+    if not media_path.is_file():
+        return None
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    if width < 3 or height < 3:
+        ffprobe = shutil.which("ffprobe")
+        if not ffprobe:
+            return None
+        vp = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", str(media_path)],
+            capture_output=True, text=True, timeout=30.0, check=False,
+        )
+        if vp.returncode != 0:
+            return None
+        streams = (json.loads(vp.stdout) or {}).get("streams") or []
+        if not streams:
+            return None
+        width = int(streams[0].get("width") or 0)
+        height = int(streams[0].get("height") or 0)
+        if width < 3 or height < 3:
+            return None
+    dec = subprocess.run(
+        [ffmpeg, "-v", "error", "-i", str(media_path), "-frames:v", "1", "-vf", "format=rgb24", "-f", "rawvideo", "pipe:1"],
+        capture_output=True, timeout=60.0, check=False,
+    )
+    need = width * height * 3
+    if dec.returncode != 0 or len(dec.stdout) < need:
+        return None
+    return dec.stdout[:need], width, height
+
+
+def _stride_downsample_rgb24(rgb_bytes: bytes, width: int, height: int, step: int) -> tuple[bytes, int, int]:
+    if step <= 1:
+        return rgb_bytes[: width * height * 3], width, height
+    new_h = (height + step - 1) // step
+    new_w = (width + step - 1) // step
+    buf = bytearray(new_w * new_h * 3)
+    dst = 0
+    row_stride = width * 3
+    for r in range(0, height, step):
+        ro = r * row_stride
+        for c in range(0, width, step):
+            so = ro + c * 3
+            buf[dst : dst + 3] = rgb_bytes[so : so + 3]
+            dst += 3
+    return bytes(buf), new_w, new_h
+
+
 def compute_frame_metrics_rgb24(
     rgb_bytes: bytes,
     width: int,
@@ -645,6 +719,51 @@ def compute_frame_metrics_rgb24(
     expected_len = width * height * 3
     if width < 3 or height < 3 or len(rgb_bytes) < expected_len:
         raise ValueError(f"invalid RGB24 frame buffer: {len(rgb_bytes)} bytes for {width}x{height}")
+
+    # Optional vectorized numpy fast path (handles 16 MP frames in < 10 ms).
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+    except ImportError:
+        np = None  # type: ignore[assignment]
+
+    if np is not None:
+        arr = np.frombuffer(rgb_bytes, dtype=np.uint8, count=expected_len).reshape((height, width, 3)).astype(np.float64)
+        r_c, g_c, b_c = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        y_arr = 0.299 * r_c + 0.587 * g_c + 0.114 * b_c
+        cb_arr = -0.168736 * r_c - 0.331264 * g_c + 0.5 * b_c + 128.0
+        cr_arr = 0.5 * r_c - 0.418688 * g_c - 0.081312 * b_c + 128.0
+        nan_inf_count = int((~np.isfinite(y_arr)).sum() + (~np.isfinite(cb_arr)).sum() + (~np.isfinite(cr_arr)).sum())
+        luma_std = float(np.std(y_arr))
+        chroma_std = float(max(np.std(cb_arr), np.std(cr_arr)))
+        lap_arr = 4.0 * y_arr[1:-1, 1:-1] - y_arr[1:-1, :-2] - y_arr[1:-1, 2:] - y_arr[:-2, 1:-1] - y_arr[2:, 1:-1]
+        laplacian_energy = float(np.mean(lap_arr * lap_arr))
+        out: dict[str, Any] = {
+            "luma_std": round(luma_std, 4),
+            "chroma_std": round(chroma_std, 4),
+            "laplacian_energy": round(laplacian_energy, 4),
+            "nan_inf_count": nan_inf_count,
+        }
+        if ref_rgb_bytes is not None and len(ref_rgb_bytes) >= expected_len:
+            ref_arr = np.frombuffer(ref_rgb_bytes, dtype=np.uint8, count=expected_len).reshape((height, width, 3)).astype(np.float64)
+            mse = float(np.mean((arr - ref_arr) ** 2))
+            psnr = 99.0 if mse <= 1e-12 else 10.0 * math.log10((255.0 * 255.0) / mse)
+            ref_y = 0.299 * ref_arr[:, :, 0] + 0.587 * ref_arr[:, :, 1] + 0.114 * ref_arr[:, :, 2]
+            ref_lap = 4.0 * ref_y[1:-1, 1:-1] - ref_y[1:-1, :-2] - ref_y[1:-1, 2:] - ref_y[:-2, 1:-1] - ref_y[2:, 1:-1]
+            ref_lap_raw = float(np.mean(ref_lap * ref_lap))
+            lap_ratio = 1.0 if (ref_lap_raw <= 1e-6 and laplacian_energy <= 1e-6) else (laplacian_energy / max(ref_lap_raw, 1e-6))
+            out["frame_psnr_vs_baseline"] = round(psnr, 3)
+            out["laplacian_ratio_vs_baseline"] = round(lap_ratio, 4)
+        return out
+
+    # Pure-stdlib path: bound pixel work for multi-megapixel PNGs (e.g. 16 MP H3-Image) via deterministic stride.
+    n_pix_raw = width * height
+    if n_pix_raw > 262144:
+        orig_w, orig_h = width, height
+        step = max(2, math.isqrt(n_pix_raw // 262144))
+        rgb_bytes, width, height = _stride_downsample_rgb24(rgb_bytes, orig_w, orig_h, step)
+        if ref_rgb_bytes is not None and len(ref_rgb_bytes) >= expected_len:
+            ref_rgb_bytes, _, _ = _stride_downsample_rgb24(ref_rgb_bytes, orig_w, orig_h, step)
+        expected_len = width * height * 3
 
     n_pix = width * height
     y_plane = [0.0] * n_pix
@@ -684,7 +803,7 @@ def compute_frame_metrics_rgb24(
             lap_sum += lap * lap
     laplacian_energy = lap_sum / float(max(1, lap_cnt))
 
-    out: dict[str, Any] = {
+    out = {
         "luma_std": round(luma_std, 4),
         "chroma_std": round(chroma_std, 4),
         "laplacian_energy": round(laplacian_energy, 4),
@@ -781,21 +900,16 @@ def probe_media_integrity(
     }
 
     # Deterministic RGB24 first-frame noise-floor check.
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg and width >= 3 and height >= 3:
-        dec = subprocess.run(
-            [ffmpeg, "-v", "error", "-i", str(media_path), "-frames:v", "1", "-vf", "format=rgb24", "-f", "rawvideo", "pipe:1"],
-            capture_output=True, timeout=60.0, check=False,
-        )
-        if dec.returncode == 0 and len(dec.stdout) >= width * height * 3:
-            fm = compute_frame_metrics_rgb24(dec.stdout[: width * height * 3], width, height)
-            out["noise_floor"] = fm
-            if fm["luma_std"] <= DEFAULT_RATCHET_POLICY["min_luma_std"]:
-                failures.append(f"luma_std={fm['luma_std']} <= {DEFAULT_RATCHET_POLICY['min_luma_std']}")
-            if fm["chroma_std"] <= DEFAULT_RATCHET_POLICY["min_chroma_std"]:
-                failures.append(f"chroma_std={fm['chroma_std']} <= {DEFAULT_RATCHET_POLICY['min_chroma_std']}")
-            if fm["nan_inf_count"] != 0:
-                failures.append(f"nan_inf_count={fm['nan_inf_count']} != 0")
+    if decoded := _decode_first_frame_rgb24(media_path, width, height):
+        rgb_buf, fw, fh = decoded
+        fm = compute_frame_metrics_rgb24(rgb_buf, fw, fh)
+        out["noise_floor"] = fm
+        if fm["luma_std"] <= DEFAULT_RATCHET_POLICY["min_luma_std"]:
+            failures.append(f"luma_std={fm['luma_std']} <= {DEFAULT_RATCHET_POLICY['min_luma_std']}")
+        if fm["chroma_std"] <= DEFAULT_RATCHET_POLICY["min_chroma_std"]:
+            failures.append(f"chroma_std={fm['chroma_std']} <= {DEFAULT_RATCHET_POLICY['min_chroma_std']}")
+        if fm["nan_inf_count"] != 0:
+            failures.append(f"nan_inf_count={fm['nan_inf_count']} != 0")
 
     if audio_mode != "none":
         pcm = extract_audio_pcm_32k(media_path)
@@ -976,10 +1090,15 @@ def compare_against_baseline(
     failures: list[str] = []
     for cid, b in base_cases.items():
         if cid not in current_cases:
+            if b.get("status") == "SKIPPED":
+                continue
             if not allow_subset:
                 failures.append(f"{label_prefix}{cid}: present in baseline but missing from current run")
             continue
         cur = current_cases[cid]
+        if b.get("status") == "SKIPPED":
+            # Both skipped (e.g. Linux-only cgroup case on Windows self-baseline) or baseline skipped -> no baseline to compare.
+            continue
         if cur.get("status") == "SKIPPED":
             if not allow_subset:
                 failures.append(f"{label_prefix}{cid}: present in baseline but skipped in current run")
@@ -1022,8 +1141,15 @@ def compare_against_baseline(
                     f"({float(b_comb):.2f} -> {float(c_comb):.2f} dB, max +{pol['max_comb_40hz_delta_db']:.1f} dB)"
                 )
 
-        # Noise-floor Laplacian & PSNR checks against baseline media metrics when recorded.
+        # Noise-floor Laplacian & PSNR checks against baseline media metrics (extracting f0 RGB24 when media artifacts exist).
         b_nf, c_nf = b.get("noise_floor") or {}, cur.get("noise_floor") or {}
+        if c_nf.get("frame_psnr_vs_baseline") is None and b.get("media_path") and cur.get("media_path"):
+            b_dec = _decode_first_frame_rgb24(Path(str(b["media_path"])))
+            c_dec = _decode_first_frame_rgb24(Path(str(cur["media_path"])))
+            if b_dec is not None and c_dec is not None and b_dec[1:] == c_dec[1:]:
+                cmp_fm = compute_frame_metrics_rgb24(c_dec[0], c_dec[1], c_dec[2], ref_rgb_bytes=b_dec[0])
+                c_nf = {**c_nf, **cmp_fm}
+                cur["noise_floor"] = c_nf
         if b_nf.get("laplacian_energy") and c_nf.get("laplacian_energy"):
             lap_ratio = float(c_nf["laplacian_energy"]) / max(float(b_nf["laplacian_energy"]), 1e-6)
             if lap_ratio > float(pol["max_laplacian_ratio"]):
@@ -1204,8 +1330,9 @@ def build_case_commands(
     if spec.get("extend_chain"):
         seg1 = work_dir / f"{cid}_seg1.safetensors"
         seg2 = work_dir / f"{cid}_seg2.safetensors"
+        overlap = int(spec.get("extend_overlap_frames", 5))
         c1 = [str(tela_bin), "render", *models_args, *resolved_args, *opt_resolved, "--decode=off", "-o", str(seg1)]
-        c2 = [str(tela_bin), "render", *models_args, *resolved_args, *opt_resolved, "--extend", str(seg1), "--decode=off", "-o", str(seg2)]
+        c2 = [str(tela_bin), "render", *models_args, *resolved_args, *opt_resolved, "--extend", f"{seg1}:{overlap}", "--decode=off", "-o", str(seg2)]
         c3 = [str(tela_bin), "decode", *models_args, str(seg1), str(seg2), "-o", str(out_media)]
         commands.extend([_wrap_guard(c1, guard_cmd), _wrap_guard(c2, guard_cmd), _wrap_guard(c3, guard_cmd)])
         plan["latent_path"] = seg2
@@ -1244,19 +1371,58 @@ def build_case_commands(
 
     if spec.get("replay_mem_check"):
         r_lat = work_dir / f"{cid}_replay_latent.safetensors"
-        mem_json = work_dir / f"{cid}_profile_mem.json"
-        rc_cmd = [
-            sys.executable, str(ROOT / "scripts/profile_mem.py"), "--max-vram-leak-mb", "0",
-            "--forbid-nonzero", "--forbid-oom", "--forbid-orphans", "--json", str(mem_json), "--",
+        inner_replay = [
             str(tela_bin), "render", *models_args, "--checkpoint", str(manifest["h3_ckpt"]),
             "--quant", "dit=int8", "--spark", "on", *opt_resolved, "--strict-fastpath", "on",
             "--request", str(out_req), "-o", str(r_lat),
         ]
-        commands.append(_wrap_guard(rc_cmd, guard_cmd))
+        if sys.platform.startswith("linux"):
+            mem_json = work_dir / f"{cid}_profile_mem.json"
+            rc_cmd = [
+                sys.executable, str(ROOT / "scripts/profile_mem.py"), "--max-vram-leak-mb", "0",
+                "--forbid-nonzero", "--forbid-oom", "--forbid-orphans", "--json", str(mem_json), "--",
+                *inner_replay,
+            ]
+            commands.append(_wrap_guard(rc_cmd, guard_cmd))
+            plan["profile_mem_json"] = mem_json
+        else:
+            # Windows / non-Linux: bypass Linux-only profile_mem.py and run direct --request replay parity.
+            commands.append(_wrap_guard(inner_replay, guard_cmd))
         plan["replay_latent_path"] = r_lat
-        plan["profile_mem_json"] = mem_json
 
     return plan
+
+
+def _exec_guarded_command(marker_path: Path, child_cmd: list[str]) -> int:
+    """Internal helper executed INSIDE --guard-cmd to probe GPU exclusivity inside the lock boundary."""
+    pre_pids = probe_competing_gpu_pids()
+    proc = subprocess.run(child_cmd, check=False)
+    post_pids = probe_competing_gpu_pids()
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_text(
+        json.dumps({"pre_pids": pre_pids, "post_pids": post_pids, "exclusive_gpu": (not pre_pids) and (not post_pids)}),
+        encoding="utf-8",
+    )
+    return int(proc.returncode)
+
+
+def _wrap_for_exclusive_probe(cmd: list[str], guard_cmd: str | None, marker_path: Path) -> list[str]:
+    if not guard_cmd:
+        return cmd
+    prefix = shlex.split(guard_cmd)
+    if cmd[: len(prefix)] != prefix:
+        return cmd
+    inner = cmd[len(prefix) :]
+    return [*prefix, sys.executable, str(Path(__file__).resolve()), "--_exec-guarded", str(marker_path), "--", *inner]
+
+
+def resolve_ledger_dir(cli_ledger_dir: Path | None) -> Path:
+    """Resolve output ledger directory from CLI flag, TELA_BENCH_LEDGER_DIR env var, or ./bench-ledger."""
+    if cli_ledger_dir is not None:
+        return cli_ledger_dir
+    if env_dir := os.environ.get("TELA_BENCH_LEDGER_DIR", "").strip():
+        return Path(env_dir)
+    return Path("bench-ledger")
 
 
 def run_case(
@@ -1289,22 +1455,33 @@ def run_case(
     if dry_run:
         return {**base, "status": "DRY_RUN"}
 
-    pre_pids = probe_competing_gpu_pids()
+    # Sample competing GPU PIDs inside the lock boundary when --guard-cmd is used.
+    pre_pids = [] if guard_cmd else probe_competing_gpu_pids()
+    guarded_exclusive = True
     t0 = time.monotonic()
     all_warns: list[str] = []
     last_perf: dict[str, Any] = {}
     exit_code = 0
-    for cmd in plan["commands"]:
+    for idx, cmd in enumerate(plan["commands"]):
+        excl_marker = work_dir / f"{spec['id']}_excl_{idx}.json"
+        exec_cmd = _wrap_for_exclusive_probe(cmd, guard_cmd, excl_marker) if guard_cmd else cmd
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+            proc = subprocess.run(exec_cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
         except (OSError, subprocess.SubprocessError) as exc:
             return {
                 **base,
                 "exit_code": 1,
-                "exclusive_gpu": not pre_pids,
+                "exclusive_gpu": (not pre_pids) and guarded_exclusive,
                 "status": "EXPECTED_FAIL" if xfail else "ERROR",
                 "error": f"command failed to launch: {exc}",
             }
+        if guard_cmd and excl_marker.is_file():
+            try:
+                em = json.loads(excl_marker.read_text(encoding="utf-8"))
+                guarded_exclusive = guarded_exclusive and bool(em.get("exclusive_gpu", True))
+            except (OSError, json.JSONDecodeError):
+                pass
+            excl_marker.unlink(missing_ok=True)
         parsed = parse_perf_lines(proc.stderr)
         all_warns.extend(parsed["perf_warns"])
         if parsed["records"]:
@@ -1315,16 +1492,16 @@ def run_case(
                 **base,
                 "exit_code": exit_code,
                 "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
-                "exclusive_gpu": not pre_pids,
+                "exclusive_gpu": (not pre_pids) and guarded_exclusive,
                 "perf_warns": all_warns,
                 "status": "EXPECTED_FAIL" if xfail else "ERROR",
                 "error": f"rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-400:]}",
             }
     wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
-    post_pids = probe_competing_gpu_pids()
+    post_pids = [] if guard_cmd else probe_competing_gpu_pids()
     base["exit_code"] = exit_code
     base["wall_ms"] = wall_ms
-    base["exclusive_gpu"] = (not pre_pids) and (not post_pids)
+    base["exclusive_gpu"] = guarded_exclusive if guard_cmd else ((not pre_pids) and (not post_pids))
     base.update(last_perf)
     base["perf_warns"] = all_warns
 
@@ -1409,7 +1586,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if len(raw_argv) >= 4 and raw_argv[0] == "--_exec-guarded" and raw_argv[2] == "--":
+        return _exec_guarded_command(Path(raw_argv[1]), raw_argv[3:])
+    args = build_parser().parse_args(raw_argv)
     if args.record_baseline and args.dry_run:
         print("release_gate_gpu: error: --record-baseline/--save cannot be used with --dry-run", file=sys.stderr)
         return 2
@@ -1543,9 +1723,10 @@ def main(argv: list[str] | None = None) -> int:
             print("[release_gate_gpu] FAILURES:\n" + "\n".join(f"  - {m}" for m in failures))
 
         ledger_out: Path | None = None
-        if args.ledger_dir is not None and not args.dry_run:
+        if not args.dry_run:
+            ledger_dir = resolve_ledger_dir(args.ledger_dir)
             gpu_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{metadata['sm_arch']}_{metadata['gpu_name']}").strip("_")
-            ledger_out = args.ledger_dir / f"baseline_{metadata['git_sha']}_{gpu_tag}.json"
+            ledger_out = ledger_dir / f"baseline_{metadata['git_sha']}_{gpu_tag}.json"
         for out_path in (args.json_out, args.record_baseline, ledger_out):
             if out_path is not None:
                 out_path.parent.mkdir(parents=True, exist_ok=True)

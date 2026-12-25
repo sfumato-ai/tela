@@ -268,9 +268,9 @@ python3 scripts/profile_mem.py --repeat 2 --forbid-nonzero --forbid-oom --forbid
 
 # Tight host-RAM + VRAM stress profile (Linux cgroup v2 + vram_balloon)
 python3 scripts/profile_mem.py --ram-cap 24G --vram-leave-mib 12288 \
-  --vram-balloon ./build/vram_balloon --json <scratch>/mem.json -- \
+  --balloon-bin ./build/vram_balloon --json <scratch>/mem.json -- \
   ./build/tela render --prompt @<canonical_prompt.txt> --frames 22 -o <scratch>/out.mp4
 ```
 
-Key flags: `--ram-cap <size>`, `--vram-leave-mib <MiB|GiB>`, `--vram-balloon <path>` / `--balloon-bin <path>`, `--gpu-index <N>`, `--poll-ms <ms>`, `--repeat <N>`, `--timeout-s <s>`, `--json <path>`, `--quiet-cmd`, `--keep-orphans`, `--forbid-nonzero`, `--forbid-oom`, `--forbid-orphans`, plus numeric pass/fail gates `--max-{wall-s,rss-mb,pss-mb,swap-mb,major-faults,minor-faults,read-mb,write-mb,rchar-mb,wchar-mb,vram-mb,vram-delta-mb,vram-leak-mb,fds,vmas,threads,syscw}` and warm-run gates `--warm-max-{write-mb,wall-s,major-faults,read-mb,rss-mb}`.
+Key flags: `--ram-cap <size>`, `--vram-leave-mib <MiB|GiB>`, `--vram-balloon <size>` (explicit MiB/GiB balloon size to pin), `--balloon-bin <path>` (helper executable path, default `./build/vram_balloon`), `--gpu-index <N>`, `--poll-ms <ms>`, `--repeat <N>`, `--timeout-s <s>`, `--json <path>`, `--quiet-cmd`, `--keep-orphans`, `--forbid-nonzero`, `--forbid-oom`, `--forbid-orphans`, plus numeric pass/fail gates `--max-{wall-s,rss-mb,pss-mb,swap-mb,major-faults,minor-faults,read-mb,write-mb,rchar-mb,wchar-mb,vram-mb,vram-delta-mb,vram-leak-mb,fds,vmas,threads,syscw}` and warm-run gates `--warm-max-{write-mb,wall-s,major-faults,read-mb,rss-mb}`.
 
