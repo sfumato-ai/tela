@@ -266,7 +266,7 @@ void test_host_memory() {
   const std::size_t pg = os::page_size_bytes();
   require(pg >= 4096 && (pg & (pg - 1)) == 0, "page_size_bytes >= 4096 and power of two");
 
-  check::EnvGuard guard("H3_HOST_RAM_MB");
+  check::EnvGuard guard("TELA_RAM_BUDGET");
   const std::size_t total = os::host_mem_total_bytes();
   const std::size_t avail = os::host_mem_available_bytes();
   require(total > (std::size_t(64) << 20), "host_mem_total_bytes > 64 MiB");
@@ -278,35 +278,38 @@ void test_host_memory() {
           "host_mem_info().available_bytes within total");
   require(raw_info.commit_available_bytes > 0, "host_mem_info().commit_available_bytes > 0");
 
-  check::EnvGuard pin_guard("H3_HOST_PIN_LIMIT_MB");
-  os::set_env("H3_HOST_RAM_MB", "4096");
+  check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
+  os::set_env("TELA_RAM_BUDGET", "4096mb");
   constexpr std::size_t k_override = std::size_t(4096) << 20;
-  require(os::host_mem_total_bytes() == k_override, "H3_HOST_RAM_MB overrides total");
+  require(os::host_mem_total_bytes() == total, "TELA_RAM_BUDGET never mutates host_mem_total_bytes");
+  require(os::host_capacity().budget_cap_bytes == k_override, "TELA_RAM_BUDGET sets budget_cap_bytes");
   require(os::host_mem_available_bytes() > 0 && os::host_mem_available_bytes() <= k_override,
-          "H3_HOST_RAM_MB caps available");
+          "TELA_RAM_BUDGET caps available");
   const std::size_t capped_commit = os::host_mem_info().commit_available_bytes;
-  require(capped_commit > 0 && capped_commit <= k_override, "H3_HOST_RAM_MB caps commit_available");
+  require(capped_commit > 0 && capped_commit <= k_override, "TELA_RAM_BUDGET caps commit_available");
   require(os::host_pin_limit_bytes() > 0 && os::host_pin_limit_bytes() <= k_override,
-          "host_pin_limit_bytes bounded by total");
+          "host_pin_limit_bytes bounded by budget cap");
   require(os::host_pin_headroom_bytes() > 0 && os::host_pin_headroom_bytes() < k_override,
-          "host_pin_headroom_bytes positive and below total");
+          "host_pin_headroom_bytes positive and below budget cap");
 
-  os::set_env("H3_HOST_RAM_MB", "10");
-  constexpr std::size_t k_small_pin_limit = os::k_is_windows ? (std::size_t(5) << 20) : ((std::size_t(10) << 20) / 4) * 3;
+  os::set_env("TELA_RAM_BUDGET", "10mb");
+  const bool wddm_host = os::k_is_windows || os::is_wsl();
+  const std::size_t k_small_pin_limit = wddm_host ? (std::size_t(5) << 20) : ((std::size_t(10) << 20) / 4) * 3;
   require(os::host_pin_limit_bytes() == k_small_pin_limit, "small host pin limit scales continuously");
-  require(os::host_pin_headroom_bytes() == (std::size_t(10) << 20) / 4, "small host pin headroom scales to total / 4");
+  require(os::host_pin_headroom_bytes() == (std::size_t(10) << 20) / 4, "small host pin headroom scales to budget / 4");
 
-  os::set_env("H3_HOST_PIN_LIMIT_MB", "128");
-  require(os::host_pin_limit_bytes() == (std::size_t(128) << 20), "H3_HOST_PIN_LIMIT_MB overrides pin limit");
-  os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
-  require(os::host_pin_limit_bytes() == 0, "H3_HOST_PIN_LIMIT_MB=0 sets pin limit to 0");
-  os::set_env("H3_HOST_PIN_LIMIT_MB", "128abc");
-  require(os::host_pin_limit_bytes() == k_small_pin_limit, "trailing garbage in H3_HOST_PIN_LIMIT_MB ignored");
-  os::set_env("H3_HOST_PIN_LIMIT_MB", "99999999999999999999");
-  require(os::host_pin_limit_bytes() == std::numeric_limits<std::size_t>::max(), "H3_HOST_PIN_LIMIT_MB overflow clamps");
-  os::unset_env("H3_HOST_PIN_LIMIT_MB");
-  os::set_env("H3_HOST_RAM_MB", "4096xyz");
-  require(os::host_mem_total_bytes() == total, "trailing garbage in H3_HOST_RAM_MB ignored");
+  os::set_env("TELA_HOST_PIN_LIMIT_MB", "128");
+  require(os::host_pin_limit_bytes() == (std::size_t(128) << 20), "TELA_HOST_PIN_LIMIT_MB overrides pin limit");
+  os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
+  require(os::host_pin_limit_bytes() == 0, "TELA_HOST_PIN_LIMIT_MB=0 sets pin limit to 0");
+  os::set_env("TELA_HOST_PIN_LIMIT_MB", "128abc");
+  require(os::host_pin_limit_bytes() == k_small_pin_limit, "trailing garbage in TELA_HOST_PIN_LIMIT_MB ignored");
+  os::set_env("TELA_HOST_PIN_LIMIT_MB", "99999999999999999999");
+  require(os::host_pin_limit_bytes() == std::numeric_limits<std::size_t>::max(), "TELA_HOST_PIN_LIMIT_MB overflow clamps");
+  os::unset_env("TELA_HOST_PIN_LIMIT_MB");
+  os::set_env("TELA_RAM_BUDGET", "4096xyz");
+  require(os::host_capacity().budget_cap_bytes == 0 && os::host_mem_total_bytes() == total,
+          "trailing garbage in TELA_RAM_BUDGET ignored");
   os::trim_working_set(std::size_t(256) << 20);
 }
 
@@ -387,7 +390,7 @@ void test_read_cached_and_atomic_replace() {
     require(!mf.prefers_cached_read_cold(), "tight host disables prefers_cached_read_cold");
   }
   {
-    check::EnvGuard guard("H3_HOST_RAM_MB", "1");
+    check::EnvGuard guard("TELA_RAM_BUDGET", "1mb");
     os::MappedFile mf_tight(dst);
     require(!mf_tight.prefers_cached_read_cold(), "tight RAM disables prefers_cached_read_cold");
   }
@@ -708,8 +711,8 @@ void test_windows_pin_guardrails() {
   require(os::mul_div_floor(k_max, 2, 1) == k_max, "mul_div_floor saturates on >100% overflow");
 
   const os::HostMemInfo win16_ok{16 * k_g, 10 * k_g, 12 * k_g, 0};
-  require(os::host_pin_free_bytes(win16_ok, 0, std::nullopt, true) == os::mul_div_floor(10 * k_g, 35, 100),
-          "16 GiB Windows normal capped by 35% avail_phys (3.5 GiB)");
+  require(os::host_pin_free_bytes(win16_ok, 0, std::nullopt, true) == 12 * k_g - k_commit_guard,
+          "16 GiB Windows normal capped by commit guard (7936 MiB), 35% cliff purged");
   const os::HostMemInfo win16_tight_commit{16 * k_g, 10 * k_g, 6 * k_g, 0};
   require(os::host_pin_free_bytes(win16_tight_commit, 0, std::nullopt, true) == 6 * k_g - k_commit_guard,
           "16 GiB Windows with 6 GiB commit leaves 1792 MiB positive headroom");
@@ -721,29 +724,28 @@ void test_windows_pin_guardrails() {
           "Windows commit below 4352 MiB floor saturates to 0");
 
   const os::HostMemInfo win32_desk{32 * k_g, 22 * k_g, 28 * k_g, 0};
-  require(os::host_pin_free_bytes(win32_desk, 0, std::nullopt, true) == os::mul_div_floor(22 * k_g, 35, 100),
-          "32 GiB Windows desktop capped by 35% avail_phys instead of 50% total");
+  require(os::host_pin_free_bytes(win32_desk, 0, std::nullopt, true) == 16 * k_g,
+          "32 GiB Windows uses 50% total ceiling (<=48 GiB 35% cliff purged)");
   const os::HostMemInfo win32_tight_commit{32 * k_g, 22 * k_g, 8 * k_g, 0};
   require(os::host_pin_free_bytes(win32_tight_commit, 0, std::nullopt, true) == 8 * k_g - k_commit_guard,
           "32 GiB Windows tight commit capped by avail_pagefile - 4352 MiB");
 
   const os::HostMemInfo win48_high{48 * k_g, 47 * k_g, 50 * k_g, 0};
-  require(os::host_pin_free_bytes(win48_high, 0, std::nullopt, true) == 16 * k_g,
-          "48 GiB Windows high avail clamps <=48 GiB ratio guard at 16 GiB");
-  const os::HostMemInfo win48_mid{48 * k_g, 40 * k_g, 50 * k_g, 0};
-  require(os::host_pin_free_bytes(win48_mid, 0, std::nullopt, true) == 14 * k_g,
-          "48 GiB Windows 40 GiB avail uses 35% ratio guard (14 GiB)");
+  require(os::host_pin_free_bytes(win48_high, 0, std::nullopt, true) == 24 * k_g,
+          "48 GiB Windows uses continuous 50% total ceiling (24 GiB)");
+  require(os::host_pin_free_bytes(win48_high, 0, std::nullopt, true, false, 14 * k_g) == 14 * k_g,
+          "48 GiB Windows caps pin budget to DXGI non-local budget when provided");
 
   const os::HostMemInfo win64_roomy{64 * k_g, 54 * k_g, 60 * k_g, 0};
   require(os::host_pin_free_bytes(win64_roomy, 0, std::nullopt, true) == 32 * k_g,
-          "64 GiB Windows (>48 GiB) keeps total/2 = 32 GiB ceiling");
+          "64 GiB Windows keeps total/2 = 32 GiB ceiling");
   const os::HostMemInfo win64_tight_commit{64 * k_g, 54 * k_g, 12 * k_g, 0};
   require(os::host_pin_free_bytes(win64_tight_commit, 0, std::nullopt, true) == 12 * k_g - k_commit_guard,
           "64 GiB Windows still enforces commit-charge guard when pagefile is tight");
 
   const os::HostMemInfo win32_pinned{32 * k_g, 16 * k_g, 12 * k_g, 0};
-  require(os::host_pin_free_bytes(win32_pinned, 8 * k_g, std::nullopt, true) == os::mul_div_floor(16 * k_g, 35, 100),
-          "Windows 32 GiB never double-subtracts already_pinned from avail_phys or avail_pagefile");
+  require(os::host_pin_free_bytes(win32_pinned, 8 * k_g, std::nullopt, true) == 12 * k_g - k_commit_guard,
+          "Windows 32 GiB never double-subtracts already_pinned from avail_pagefile");
   const os::HostMemInfo win64_pinned{64 * k_g, 30 * k_g, 12 * k_g, 0};
   require(os::host_pin_free_bytes(win64_pinned, 10 * k_g, std::nullopt, true) == 12 * k_g - k_commit_guard,
           "Windows 64 GiB never double-subtracts already_pinned from avail_pagefile");
@@ -754,16 +756,16 @@ void test_windows_pin_guardrails() {
           "Windows already_pinned above static ceiling saturates cleanly to 0");
 
   require(os::host_pin_free_bytes(win16_exhausted, 2 * k_g, 12 * k_g, true) == 10 * k_g,
-          "explicit H3_HOST_PIN_LIMIT_MB override applies cleanly on Windows");
+          "explicit TELA_HOST_PIN_LIMIT_MB override applies cleanly on Windows");
   require(os::host_pin_free_bytes(win64_roomy, 0, 0, true) == 0,
-          "explicit H3_HOST_PIN_LIMIT_MB=0 disables pinning");
+          "explicit TELA_HOST_PIN_LIMIT_MB=0 disables pinning");
 
   const os::HostMemInfo win_max{k_max, k_max, k_max, 0};
   require(os::host_pin_free_bytes(win_max, 0, std::nullopt, true) == k_max / 2,
           "Windows SIZE_MAX total/avail/commit is overflow-safe");
   const os::HostMemInfo win48_max_avail{48 * k_g, k_max, k_max, 0};
-  require(os::host_pin_free_bytes(win48_max_avail, 0, std::nullopt, true) == 16 * k_g,
-          "Windows 48 GiB with SIZE_MAX avail clamps cleanly to 16 GiB");
+  require(os::host_pin_free_bytes(win48_max_avail, 0, std::nullopt, true) == 24 * k_g,
+          "Windows 48 GiB with SIZE_MAX avail clamps cleanly to 24 GiB");
   const os::HostMemInfo unknown_ram{};
   require(os::host_pin_free_bytes(unknown_ram, 1 * k_g, std::nullopt, true) == k_max - 1 * k_g,
           "unknown total_bytes=0 preserves unbounded fallback");
@@ -777,16 +779,16 @@ void test_windows_pin_guardrails() {
   require(os::host_pin_free_bytes(win_max, 0, std::nullopt, false) == (k_max / 4) * 3,
           "Linux SIZE_MAX is overflow-safe");
 
-  check::EnvGuard pin_guard("H3_HOST_PIN_LIMIT_MB");
-  os::unset_env("H3_HOST_PIN_LIMIT_MB");
-  const std::size_t expected_free = os::host_pin_free_bytes(win32_pinned, 8 * k_g, std::nullopt, os::k_is_windows);
+  check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
+  os::unset_env("TELA_HOST_PIN_LIMIT_MB");
+  const std::size_t expected_free = os::host_pin_free_bytes(win32_pinned, 8 * k_g, std::nullopt, os::k_is_windows, os::is_wsl());
   require(os::host_pin_ceiling_bytes(win32_pinned, 8 * k_g) == 8 * k_g + expected_free,
           "host_pin_ceiling_bytes adds already_pinned + host_pin_free_bytes without double-subtraction");
   require(os::host_pin_ceiling_bytes(win_max, k_max) == k_max,
           "host_pin_ceiling_bytes saturates cleanly at SIZE_MAX");
-  os::set_env("H3_HOST_PIN_LIMIT_MB", "4096");
+  os::set_env("TELA_HOST_PIN_LIMIT_MB", "4096");
   require(os::host_pin_ceiling_bytes(win16_exhausted, 1 * k_g) == 4 * k_g,
-          "host_pin_ceiling_bytes honors H3_HOST_PIN_LIMIT_MB override");
+          "host_pin_ceiling_bytes honors TELA_HOST_PIN_LIMIT_MB override");
 }
 
 void test_ring_pin_budget() {

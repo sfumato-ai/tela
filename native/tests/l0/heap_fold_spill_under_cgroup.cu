@@ -297,11 +297,11 @@ void test_unaligned_upload_streamed_both_modes(const fs::path& spill_root, tela:
   tela::SpillSession session(spill_root, k_file_bytes * 2);
   const tela::SpillRange r = session.write_host(payload.data(), payload.size());
 
-  check::EnvGuard pin_guard("H3_HOST_PIN_LIMIT_MB");
+  check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
 
   for (int mode = 0; mode < 2; ++mode) {
-    if (mode == 1) os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
-    else os::unset_env("H3_HOST_PIN_LIMIT_MB");
+    if (mode == 1) os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
+    else os::unset_env("TELA_HOST_PIN_LIMIT_MB");
 
     tela::PinnedUploader up("l0_unaligned", std::size_t(256) << 10, 2);
     for (std::size_t sub_off : {std::size_t(256), std::size_t(4608)}) {

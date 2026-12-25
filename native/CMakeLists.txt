@@ -737,6 +737,9 @@ if(TELA_TESTS)
   tela_add_test(cpu core_log tests/cpu/core/core_log.cpp tela_core)
   tela_add_test(cpu core_oom_report tests/cpu/core/core_oom_report.cpp tela_core)
   tela_add_test(cpu core_os tests/cpu/core/core_os.cpp tela_core)
+  tela_add_test(cpu nvml_fault tests/cpu/core/nvml_fault.cpp tela_core)
+  tela_add_test(cpu wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_gpu tela_vram)
+  tela_add_test(cpu host_budget_matrix tests/cpu/gpu/host_budget_matrix.cpp tela_core)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
   if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
     set_tests_properties(os_cgroup_mem_info PROPERTIES LABELS "cpu" TIMEOUT 180)
@@ -897,12 +900,14 @@ if(TELA_TESTS)
     lora_universal
     model_blob_store
     model_nvfp4_cache
+    nvml_fault
     regressions_v0518
     serve_auth
     stack_headroom
     streaming_video_io
     tokenizer_gemma
     upscaler_cli_and_policy
+    wsl2_wddm_matrix
     PROPERTIES LABELS "cpu;mt"
   )
 
@@ -935,8 +940,11 @@ if(TELA_TESTS)
   tela_add_test(l0 ideogram4_attn_d256 tests/l0/ideogram4_attn_d256.cpp tela_ideogram4)
   tela_add_test(l0 ideogram4_ops_and_vae tests/l0/ideogram4_ops_and_vae.cpp tela_ideogram4)
   tela_add_test(l0 ideogram4_dit_and_graph tests/l0/ideogram4_dit_and_graph.cpp tela_ideogram4)
-  tela_add_test(l0 core_heap tests/l0/core_heap.cu tela_core)
+  tela_add_test(l0 core_heap tests/l0/core_heap.cu tela_core tela_gpu)
   tela_add_test(l0 core_heap_alloc tests/l0/core_heap_alloc.cpp tela_core)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(test_core_heap_alloc PRIVATE -Wno-mismatched-new-delete)
+  endif()
   tela_add_test(l0 core_heap_lifecycle tests/l0/core_heap_lifecycle.cpp tela_engine)
   tela_add_test(l0 core_io tests/l0/core_io.cu tela_core)
   tela_add_test(l0 engine_switch_lifecycle tests/l0/engine_switch_lifecycle.cpp tela_engine_core)

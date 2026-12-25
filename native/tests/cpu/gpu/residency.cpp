@@ -25,22 +25,19 @@ constexpr std::size_t GiB = std::size_t(1) << 30;
 constexpr std::size_t gib_tenths(std::size_t tenths) noexcept { return (tenths * GiB) / 10; }
 
 struct RamBudgetGuard {
-  std::string prev_mb;
   std::string prev_tela;
   std::string prev_pin;
   RamBudgetGuard()
-      : prev_mb(os::env_var("H3_HOST_RAM_MB")),
-        prev_tela(os::env_var("TELA_RAM_BUDGET")),
-        prev_pin(os::env_var("H3_HOST_PIN_LIMIT_MB")) {}
+      : prev_tela(os::env_var("TELA_RAM_BUDGET")),
+        prev_pin(os::env_var("TELA_HOST_PIN_LIMIT_MB")) {}
   ~RamBudgetGuard() noexcept {
     os::clear_host_ram_budget_bytes();
     auto restore = [](const char* k, const std::string& v) {
       if (v.empty()) os::unset_env(k);
       else os::set_env(k, v.c_str());
     };
-    restore("H3_HOST_RAM_MB", prev_mb);
     restore("TELA_RAM_BUDGET", prev_tela);
-    restore("H3_HOST_PIN_LIMIT_MB", prev_pin);
+    restore("TELA_HOST_PIN_LIMIT_MB", prev_pin);
   }
 };
 
@@ -173,9 +170,9 @@ void test_cartesian_residency_matrix() {
 
 void test_small_host_monotonicity_and_zero_cliffs() {
   RamBudgetGuard guard;
-  os::unset_env("H3_HOST_PIN_LIMIT_MB");
+  os::unset_env("TELA_HOST_PIN_LIMIT_MB");
   os::unset_env("TELA_RAM_BUDGET");
-  os::unset_env("H3_HOST_RAM_MB");
+  const std::size_t real_total = os::host_mem_info().total_bytes;
 
   constexpr std::size_t samples[] = {
       1 * MiB, 10 * MiB, 128 * MiB, 512 * MiB, 513 * MiB, 1 * GiB, 2 * GiB, 2 * GiB + 1 * MiB,
@@ -192,16 +189,19 @@ void test_small_host_monotonicity_and_zero_cliffs() {
     os::set_host_ram_budget_bytes(total);
     const std::size_t lim = os::host_pin_limit_bytes();
     require(lim >= prev_pin_limit, "host_pin_limit_bytes monotonic non-decreasing");
-    require(os::host_pin_headroom_bytes() == r, "host_pin_headroom_bytes matches host_reserve_bytes");
+    const std::size_t expected_headroom =
+        os::host_reserve_bytes(real_total > 0 ? std::min(real_total, total) : total);
+    require(os::host_pin_headroom_bytes() == expected_headroom,
+            "host_pin_headroom_bytes matches host_reserve_bytes(min(physical_total, budget))");
     prev_pin_limit = lim;
   }
 
   os::set_host_ram_budget_bytes(64 * GiB);
-  os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
   const os::HostBudget b0 = os::probe_host_budget(true);
-  require(!b0.allow_pin && b0.pin_free_bytes == 0, "H3_HOST_PIN_LIMIT_MB=0 sets allow_pin=false");
+  require(!b0.allow_pin && b0.pin_free_bytes == 0, "TELA_HOST_PIN_LIMIT_MB=0 sets allow_pin=false");
   require(os::plan_host_tier(0, 0, b0) == os::HostTier::host_pageable,
-          "H3_HOST_PIN_LIMIT_MB=0 returns host_pageable even when extra_pin=0");
+          "TELA_HOST_PIN_LIMIT_MB=0 returns host_pageable even when extra_pin=0");
 }
 
 void test_warm_hysteresis_symmetry() {
@@ -227,7 +227,6 @@ void test_warm_hysteresis_symmetry() {
 
 void test_clean_mmap_non_double_count_under_ram_budget() {
   RamBudgetGuard guard;
-  os::unset_env("H3_HOST_RAM_MB");
   os::unset_env("TELA_RAM_BUDGET");
 
   const os::HostMemInfo real_mem = os::host_mem_info();

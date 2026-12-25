@@ -17,6 +17,8 @@
 #include "core/pinned_uploader.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "core/ring.h"
+#include "gpu/profile.h"
 
 namespace {
 
@@ -62,6 +64,9 @@ void require_pattern(const Buffer& buffer, const std::string& when) {
 }
 
 void dirty_free_pages() {
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  if (tela::gpu::read(dev).is_wddm) return;
   void* memory = nullptr;
   const std::size_t free = free_bytes();
   const std::size_t avail = free > 256 * MiB ? free - 256 * MiB : 0;
@@ -198,16 +203,16 @@ bool has_perf_note(const char* key, const char* reason = nullptr) {
 }
 
 void test_pageable_host_fallback(std::mt19937& random) {
-  EnvGuard pin_limit_guard("H3_HOST_PIN_LIMIT_MB");
-  EnvGuard ram_guard("H3_HOST_RAM_MB");
-  tela::os::unset_env("H3_HOST_RAM_MB");
-  tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  EnvGuard pin_limit_guard("TELA_HOST_PIN_LIMIT_MB");
+  EnvGuard ram_guard("TELA_RAM_BUDGET");
+  tela::os::unset_env("TELA_RAM_BUDGET");
+  tela::os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
 
   tela::perf::state().reset();
   tela::Pinned buf(4 * MiB);
-  require(buf.data() != nullptr && !buf.is_pinned(), "H3_HOST_PIN_LIMIT_MB=0 must fall back to pageable host memory");
+  require(buf.data() != nullptr && !buf.is_pinned(), "TELA_HOST_PIN_LIMIT_MB=0 must fall back to pageable host memory");
   require(has_perf_note("host_pin_pageable", "cudaHostRegister_fallback"),
-          "H3_HOST_PIN_LIMIT_MB=0 must record cudaHostRegister_fallback note");
+          "TELA_HOST_PIN_LIMIT_MB=0 must record cudaHostRegister_fallback note");
 
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
@@ -237,15 +242,15 @@ void test_pageable_host_fallback(std::mt19937& random) {
 }
 
 void test_host_pin_budgets() {
-  EnvGuard pin_limit_guard("H3_HOST_PIN_LIMIT_MB");
-  EnvGuard ram_guard("H3_HOST_RAM_MB");
-  tela::os::unset_env("H3_HOST_PIN_LIMIT_MB");
+  EnvGuard pin_limit_guard("TELA_HOST_PIN_LIMIT_MB");
+  EnvGuard ram_guard("TELA_RAM_BUDGET");
+  tela::os::unset_env("TELA_HOST_PIN_LIMIT_MB");
 
   {
     tela::perf::state().reset();
     const std::size_t priv_mb = (tela::os::process_private_rss_bytes() + MiB - 1) / MiB;
     const std::size_t target_mb = std::max<std::size_t>(10, ((priv_mb + 8) * 4 + 2) / 3);
-    tela::os::set_env("H3_HOST_RAM_MB", std::to_string(target_mb).c_str());
+    tela::os::set_env("TELA_RAM_BUDGET", (std::to_string(target_mb) + "mb").c_str());
     tela::Heap heap;
     heap.reserve_host(12 * MiB, 8 * MiB);
     require(heap.has_host() && heap.host_is_pinned() && heap.host_pinned_offset() == 8 * MiB &&
@@ -256,7 +261,7 @@ void test_host_pin_budgets() {
 
   {
     tela::perf::state().reset();
-    tela::os::set_env("H3_HOST_RAM_MB", "4");
+    tela::os::set_env("TELA_RAM_BUDGET", "4mb");
     tela::Pinned buf(6 * MiB, 0);
     require(buf.data() != nullptr && !buf.is_pinned(), "Pinned over host RAM budget must fall back to pageable");
     require(has_perf_note("host_pin_pageable", "low_host_ram"), "Pinned over host RAM budget must note low_host_ram");
@@ -269,8 +274,8 @@ void test_host_pin_budgets() {
 
   {
     tela::perf::state().reset();
-    tela::os::unset_env("H3_HOST_RAM_MB");
-    tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+    tela::os::unset_env("TELA_RAM_BUDGET");
+    tela::os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
     tela::Pinned buf(4 * MiB);
     require(buf.data() != nullptr && !buf.is_pinned(), "Pinned over pin limit must fall back to pageable");
     require(has_perf_note("host_pin_pageable", "cudaHostRegister_fallback"),
@@ -423,10 +428,10 @@ void test_tail_pin_idempotency_granularity(std::mt19937& random) {
 }
 
 void test_failed_pin_retry_latch() {
-  EnvGuard pin_limit_guard("H3_HOST_PIN_LIMIT_MB");
-  EnvGuard ram_guard("H3_HOST_RAM_MB");
-  tela::os::unset_env("H3_HOST_RAM_MB");
-  tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  EnvGuard pin_limit_guard("TELA_HOST_PIN_LIMIT_MB");
+  EnvGuard ram_guard("TELA_RAM_BUDGET");
+  tela::os::unset_env("TELA_RAM_BUDGET");
+  tela::os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
   tela::perf::state().reset();
 
   tela::Heap heap;
@@ -435,7 +440,7 @@ void test_failed_pin_retry_latch() {
   const std::size_t tail_off = heap.used();
   heap.reserve_host(tail_off + 50 * 256 * 1024, tail_off);
   for (int i = 0; i < 50; ++i) (void)heap.alloc_unmapped(256 * 1024);
-  require(!heap.host_is_pinned(), "H3_HOST_PIN_LIMIT_MB=0 keeps host tail pageable");
+  require(!heap.host_is_pinned(), "TELA_HOST_PIN_LIMIT_MB=0 keeps host tail pageable");
   require(perf_note_count("heap_host_pageable") == 1,
           "50x alloc_unmapped under failed pin must latch after 1 attempt, got " +
               std::to_string(perf_note_count("heap_host_pageable")));
@@ -476,10 +481,10 @@ void test_unpinned_evict_park_restore(std::mt19937& random) {
 }
 
 void test_deferred_reserve_align_and_restore(std::mt19937& random) {
-  EnvGuard pin_limit_guard("H3_HOST_PIN_LIMIT_MB");
-  EnvGuard ram_guard("H3_HOST_RAM_MB");
-  tela::os::unset_env("H3_HOST_RAM_MB");
-  tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  EnvGuard pin_limit_guard("TELA_HOST_PIN_LIMIT_MB");
+  EnvGuard ram_guard("TELA_RAM_BUDGET");
+  tela::os::unset_env("TELA_RAM_BUDGET");
+  tela::os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
 
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
@@ -577,9 +582,9 @@ void test_borrowed_tail() {
     for (const auto& copy : copies)
       require(std::memcmp(got.data() + copy.offset, copy.host, copy.bytes) == 0, "mixed tail bytes differ");
   };
-  EnvGuard pin_limit("H3_HOST_PIN_LIMIT_MB");
+  EnvGuard pin_limit("TELA_HOST_PIN_LIMIT_MB");
   const auto pins_before = tela::Pinned::total_pinned_bytes();
-  tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "256");
+  tela::os::set_env("TELA_HOST_PIN_LIMIT_MB", "256");
   auto replay = [&](int count) {
     tela::Ring ring(pieces, 1, static_cast<std::byte*>(slot.at(0)), stream, heap.stream_uploader());
     for (int piece = 0; piece < count; ++piece) {
@@ -600,11 +605,11 @@ void test_borrowed_tail() {
   require(tela::Pinned::total_pinned_bytes() == pins_before, "unmapped uploader pins survived park");
   heap.set_resident(offset, stream, tela::HostPin::unpinned);
   require(tela::Pinned::total_pinned_bytes() == pins_before, "partial restore retained staging under unpinned policy");
-  tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
+  tela::os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
   replay(3);
   require(tela::Pinned::total_pinned_bytes() == pins_before, "pageable replay unexpectedly pinned pages");
   heap.unpin_host();
-  tela::os::set_env("H3_HOST_PIN_LIMIT_MB", "256");
+  tela::os::set_env("TELA_HOST_PIN_LIMIT_MB", "256");
   replay(3);
   require(tela::Pinned::total_pinned_bytes() == pins_before + slot_pins,
           "released uploader did not restore its previous pin count");
@@ -682,6 +687,52 @@ void test_seppia_elastic_vmm(std::mt19937& random) {
   require(moved.reserved() == 0 && moved.mapped() == 0 && moved.used() == 0, "release frees VA and pages");
 }
 
+void test_wave_d4_fallback_heap_and_sliced_pinning(std::mt19937& random) {
+  auto stream = tela::gpu::Stream::create(false, true);
+  tela::Heap fb = tela::Heap::make_fallback();
+  fb.reserve(16 * MiB);
+  require(fb.is_fallback() && fb.reserved() == 16 * MiB && fb.mapped() == 0,
+          "Heap::make_fallback reserve establishes fallback backing with mapped == 0");
+  constexpr std::size_t words = (2 * MiB) / 4;
+  Buffer b0{static_cast<std::uint32_t*>(fb.alloc(words * 4)), words, std::uint32_t(random())};
+  require(fb.mapped() >= words * 4, "fallback heap alloc advances mapped()");
+  fill(stream, b0);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  require_pattern(b0, "fallback heap alloc pattern");
+  fb.reset();
+  require(fb.used() == 0 && fb.is_fallback(), "fallback heap reset preserves fallback mode");
+  fb.release();
+  require(fb.reserved() == 0 && fb.mapped() == 0, "fallback heap release frees cudaMalloc buffer");
+
+  const std::size_t pins_before = tela::Pinned::total_pinned_bytes();
+  {
+    const auto plan = tela::cuda::plan_pin_slices(6 * MiB, 4096, 2 * MiB);
+    require(plan.size() == 3 && plan[0].bytes == 2 * MiB && plan[2].offset_bytes == 4 * MiB,
+            "plan_pin_slices splits 6 MiB into 3x2 MiB slices");
+    std::optional<tela::cuda::SlicedPinnedHost> sliced = tela::cuda::SlicedPinnedHost::try_create(6 * MiB, 0, nullptr);
+    require(sliced.has_value() && sliced->is_pinned() && sliced->size() == 6 * MiB && sliced->slice_count() >= 1,
+            "SlicedPinnedHost::try_create pins host buffer");
+    for (std::size_t s = 0; s < sliced->slice_count(); ++s) {
+      require(sliced->slice_device_ptr(s) != nullptr, "each registered slice exposes a device pointer");
+    }
+    require(tela::Pinned::total_pinned_bytes() >= pins_before + 6 * MiB,
+            "SlicedPinnedHost accounts total pinned bytes");
+    sliced->reset();
+    require(!sliced->is_pinned() && tela::Pinned::total_pinned_bytes() == pins_before,
+            "SlicedPinnedHost::reset restores pinned accounting");
+  }
+
+  EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
+  tela::os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
+  tela::perf::state().reset();
+  auto probe = std::make_unique<tela::Pinned>(4 * MiB, 0, nullptr);
+  require(probe && !probe->is_pinned(), "Pinned(perf_key=nullptr) returns pageable under pin_limit=0");
+  require(tela::perf::state().snapshot().notes.empty(),
+          "Pinned(perf_key=nullptr) emits zero fallback perf notes");
+  probe.reset();
+  require(tela::Pinned::total_pinned_bytes() == pins_before, "probe.reset() restores pin accounting");
+}
+
 }
 
 int main() {
@@ -699,5 +750,6 @@ int main() {
     test_unpinned_evict_park_restore(random);
     test_deferred_reserve_align_and_restore(random);
     test_seppia_elastic_vmm(random);
+    test_wave_d4_fallback_heap_and_sliced_pinning(random);
   });
 }

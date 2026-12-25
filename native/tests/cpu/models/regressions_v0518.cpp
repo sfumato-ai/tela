@@ -358,10 +358,11 @@ void test_p1_2_direct_writer() {
 void test_p1_3_dit_spill_decision() {
   RamBudgetGuard ram_guard;
   os::set_host_ram_budget_bytes(std::size_t(32) << 30);
+  const os::HostCapacity cap = os::host_capacity();
   const os::HostMemInfo mem = os::host_mem_info();
   const std::size_t avail = mem.effective_available_bytes();
   constexpr std::size_t k_headroom = std::size_t(4) << 30;
-  require(mem.total_bytes == (std::size_t(32) << 30), "P1-3: simulated 32 GiB host total");
+  require(cap.budget_cap_bytes == (std::size_t(32) << 30), "P1-3: simulated 32 GiB RAM budget cap");
   if (avail > (std::size_t(6) << 30)) {
     const std::size_t non_res_bytes = (avail - k_headroom) / 4;
     const std::size_t total_logical = avail;

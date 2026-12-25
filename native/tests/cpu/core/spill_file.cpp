@@ -34,20 +34,14 @@ namespace fs = std::filesystem;
 namespace os = tela::os;
 
 struct RamBudgetGuard {
-  std::string prev_mb;
   std::string prev_tela;
-  bool had_mb = false;
   bool had_tela = false;
   RamBudgetGuard() {
-    prev_mb = os::env_var("H3_HOST_RAM_MB");
     prev_tela = os::env_var("TELA_RAM_BUDGET");
-    had_mb = !prev_mb.empty();
     had_tela = !prev_tela.empty();
   }
   ~RamBudgetGuard() noexcept {
     os::clear_host_ram_budget_bytes();
-    if (had_mb) os::set_env("H3_HOST_RAM_MB", prev_mb.c_str());
-    else os::unset_env("H3_HOST_RAM_MB");
     if (had_tela) os::set_env("TELA_RAM_BUDGET", prev_tela.c_str());
     else os::unset_env("TELA_RAM_BUDGET");
   }
@@ -561,7 +555,6 @@ void test_failfast_and_stale_sweep() {
 
 void test_ram_budget_tri_state_and_tela_env() {
   RamBudgetGuard guard;
-  os::unset_env("H3_HOST_RAM_MB");
   os::unset_env("TELA_RAM_BUDGET");
   os::clear_host_ram_budget_bytes();
   const os::HostMemInfo real_mem = os::host_mem_info();
@@ -569,21 +562,18 @@ void test_ram_budget_tri_state_and_tela_env() {
 
   os::set_env("TELA_RAM_BUDGET", "8gb");
   require(os::host_ram_env_bytes() == (std::size_t(8) << 30), "TELA_RAM_BUDGET parsed by host_ram_env_bytes");
-  require(os::host_mem_info().total_bytes <= (std::size_t(8) << 30), "TELA_RAM_BUDGET caps host_mem_info");
+  require(os::host_mem_info().total_bytes == real_mem.total_bytes, "TELA_RAM_BUDGET preserves physical total_bytes");
+  require(os::host_capacity().budget_cap_bytes == (std::size_t(8) << 30), "TELA_RAM_BUDGET sets budget_cap_bytes");
+  require(os::host_mem_info().available_bytes <= (std::size_t(8) << 30), "TELA_RAM_BUDGET caps available_bytes");
   require(os::prefers_nvme_spill(std::size_t(8) << 30), "TELA_RAM_BUDGET=8gb spills 8 GiB need");
 
-  os::set_env("H3_HOST_RAM_MB", "4096");
   os::set_env("TELA_RAM_BUDGET", "auto");
-  require(os::host_ram_env_bytes() == 0, "TELA_RAM_BUDGET=auto overrides H3_HOST_RAM_MB");
-  os::unset_env("TELA_RAM_BUDGET");
-
-  os::set_env("H3_HOST_RAM_MB", "8192");
-  require(os::host_mem_info().total_bytes <= (std::size_t(8) << 30), "env H3_HOST_RAM_MB caps host_mem_info");
-  require(os::prefers_nvme_spill(std::size_t(8) << 30), "8 GiB env cap spills 8 GiB need");
+  require(os::host_ram_env_bytes() == 0, "TELA_RAM_BUDGET=auto yields 0");
+  os::set_env("TELA_RAM_BUDGET", "8gb");
 
   os::set_host_ram_budget_bytes(0);
-  require(os::host_mem_info().total_bytes == real_mem.total_bytes,
-          "explicit --ram-budget auto (0) overrides H3_HOST_RAM_MB env");
+  require(os::host_capacity().budget_cap_bytes == 0 && os::host_mem_info().total_bytes == real_mem.total_bytes,
+          "explicit --ram-budget auto (0) overrides TELA_RAM_BUDGET env");
 
   if (real_mem.effective_available_bytes() > (std::size_t(12) << 30)) {
     os::set_host_ram_budget_bytes(std::size_t(64) << 30);
@@ -594,20 +584,20 @@ void test_ram_budget_tri_state_and_tela_env() {
 
   os::set_host_ram_budget_bytes(std::size_t(16) << 30);
   require(os::host_ram_budget_bytes() == (std::size_t(16) << 30), "set_host_ram_budget_bytes updates getter");
-  require(os::host_mem_info().total_bytes <= (std::size_t(16) << 30), "host_mem_info honors 16 GiB cap");
+  require(os::host_capacity().budget_cap_bytes == (std::size_t(16) << 30), "host_capacity honors 16 GiB cap");
   require(os::prefers_nvme_spill(std::size_t(15) << 30), "prefers_nvme_spill true for 15 GiB under 16 GiB cap");
   require(os::MappedFile::prefers_file_backed_tail(std::size_t(15) << 30),
           "prefers_file_backed_tail true for 15 GiB under 16 GiB cap");
 
-  os::unset_env("H3_HOST_RAM_MB");
+  os::unset_env("TELA_RAM_BUDGET");
   require(os::host_ram_env_bytes() == 0, "host_ram_env_bytes never reads runtime g_host_ram_budget_bytes");
 
-  os::set_env("H3_HOST_RAM_MB", "8192");
+  os::set_env("TELA_RAM_BUDGET", "8gb");
   os::clear_host_ram_budget_bytes();
-  require(os::host_mem_info().total_bytes <= (std::size_t(8) << 30),
-          "clear_host_ram_budget_bytes restores H3_HOST_RAM_MB fallback");
+  require(os::host_capacity().budget_cap_bytes == (std::size_t(8) << 30),
+          "clear_host_ram_budget_bytes restores TELA_RAM_BUDGET fallback");
 
-  os::unset_env("H3_HOST_RAM_MB");
+  os::unset_env("TELA_RAM_BUDGET");
   require(os::prefers_nvme_spill(real_mem.total_bytes),
           "prefers_nvme_spill(need_bytes) true when need exceeds available headroom");
 }
