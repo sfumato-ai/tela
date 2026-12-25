@@ -86,7 +86,7 @@ bool PinnedUploader::ensure_gpu() {
     const std::size_t headroom_bytes = os::host_pin_headroom_bytes();
     for (int i = 0; i < 2; ++i) {
       buf_[i] = try_pin(alloc_bytes, headroom_bytes);
-      if (!buf_[i]) return fail("pinned_alloc_failed", true);
+      if (!buf_[i] || !buf_[i]->is_pinned()) return fail("pinned_alloc_failed", true);
       done_[i] = gpu::Event::create(cudaEventDisableTiming);
     }
   } catch (const std::exception&) {

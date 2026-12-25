@@ -237,17 +237,19 @@ Ledger::Grant reserve_device_vram(int device, std::size_t bytes) {
 }
 Ledger::Grant reserve_host_ram(std::size_t bytes) {
   auto& ledger = memory_ledger();
+  sync_ram_budget(ledger);
   std::array<Amount, 3> reqs{{{k_ram, bytes}, {k_commit, bytes}}};
   const auto span = std::span(reqs).first(ledger.inspect(k_cgroup) ? (reqs[2] = {k_cgroup, bytes}, 3) : 2);
   return reserve_retry(ledger, span, [](const Exhausted& e) { return retry_host_exhausted(e, false); });
 }
 Ledger::Grant reserve_host_pin(std::size_t span_bytes, std::size_t headroom_bytes) {
   auto& ledger = memory_ledger();
-  const std::size_t floor = std::max(headroom_bytes, refresh_host_memory());
-  std::vector<Ledger::Ceiling> ceilings{{k_ram, floor, {}}, {k_commit, floor, {}}};
-  std::array<Amount, 4> reqs{{{k_pin, span_bytes}, {k_ram, 0}, {k_commit, 0}}};
+  const std::size_t floor = std::max(headroom_bytes, refresh_host_memory()), budget = os::host_ram_budget_bytes();
+  const std::optional<std::size_t> cap_eff = budget > 0 ? std::optional<std::size_t>(vram::sat_sub(budget, floor)) : std::nullopt;
+  std::vector<Ledger::Ceiling> ceilings{{k_ram, floor, cap_eff}, {k_commit, floor, cap_eff}};
+  std::array<Amount, 4> reqs{{{k_ram, 0}, {k_commit, 0}, {k_pin, span_bytes}}};
   std::size_t n = 3;
-  if (ledger.inspect(k_cgroup)) { ceilings.push_back({k_cgroup, floor, {}}); reqs[n++] = {k_cgroup, 0}; }
+  if (ledger.inspect(k_cgroup)) { ceilings.push_back({k_cgroup, floor, {}}); reqs[2] = {k_cgroup, 0}; reqs[3] = {k_pin, span_bytes}; n = 4; }
   const Ledger::Budget guard(ledger, std::move(ceilings));
   return reserve_retry(ledger, std::span(reqs).first(n), [](const Exhausted& e) { return retry_host_exhausted(e, true); });
 }

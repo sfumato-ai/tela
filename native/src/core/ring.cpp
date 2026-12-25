@@ -76,11 +76,9 @@ std::size_t subtract_range_inplace(std::vector<std::pair<std::size_t, std::size_
 Pinned::Pinned(std::size_t bytes, UnpinnedTag) {
   size_ = align_page_checked(bytes);
   committed_ranges_.reserve(1);
-  admission::Ledger::Grant grant = cuda::reserve_host_ram(size_);
-  grant.back([&] {
-    data_ = static_cast<std::byte*>(size_ >= k_huge_bytes ? os::alloc_host_huge(size_) : os::alloc_host(size_));
-  });
-  commit_grant_ = std::move(grant);
+  auto alloc = [&] { data_ = static_cast<std::byte*>(size_ >= k_huge_bytes ? os::alloc_host_huge(size_) : os::alloc_host(size_)); };
+  try { admission::Ledger::Grant g = cuda::reserve_host_ram(size_); g.back(alloc); commit_grant_ = std::move(g); }
+  catch (const admission::Exhausted&) { alloc(); }
   committed_ranges_.emplace_back(0, size_);
 }
 
@@ -166,6 +164,9 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
   unpin();
   if (is_reserved_) {
     try { commit(start, span); } catch (const admission::Exhausted& e) { note_pin_exhausted(perf_key, e); return false; }
+  } else if (!commit_grant_) {
+    if (perf_key) perf::state().note(perf_key, "low_host_ram");
+    return false;
   }
   admission::Ledger::Grant pin_grant;
   try { pin_grant = cuda::reserve_host_pin(span, headroom_bytes); }
