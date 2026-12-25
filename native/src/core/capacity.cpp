@@ -40,6 +40,7 @@ constexpr std::array k_host_scopes{k_ram, k_commit, k_pin, k_cgroup};
 
 int resolve_dev(int device, int fallback = -1) noexcept {
   if (device >= 0) return device;
+  if (!os::has_cuda_driver()) return fallback;
   int dev = fallback;
   if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return fallback; }
   return dev;
@@ -119,8 +120,8 @@ Ledger::Grant reserve_retry(Ledger& ledger, std::span<const Amount> req, OnExhau
 
 }  // namespace
 
-DeviceVramInfo device_vram_info(int device) { if (device == -1) CUDA_CHECK(cudaGetDevice(&device)); return query_vram_locked(device); }
-std::optional<DeviceVramInfo> try_device_vram_info(int device) noexcept { try { return device_vram_info(device); } catch (...) { (void)cudaGetLastError(); return {}; } }
+DeviceVramInfo device_vram_info(int device) { if (!os::has_cuda_driver()) throw std::runtime_error("no CUDA driver"); if (device == -1) CUDA_CHECK(cudaGetDevice(&device)); return query_vram_locked(device); }
+std::optional<DeviceVramInfo> try_device_vram_info(int device) noexcept { if (!os::has_cuda_driver()) return {}; try { return device_vram_info(device); } catch (...) { (void)cudaGetLastError(); return {}; } }
 std::optional<std::size_t> nvml_free_bytes(int device) {
   const os::NvmlClient& nvml = os::NvmlClient::instance();
   if (!nvml.has_memory_info()) return {};
@@ -213,6 +214,7 @@ void refresh_disk_memory(const std::filesystem::path& dir) {
 }
 std::size_t available_vram_bytes(int device, std::size_t floor_bytes, std::size_t cap_bytes,
                                  std::size_t owned_bytes, std::size_t fixed_bytes) {
+  if (!os::has_cuda_driver()) throw std::runtime_error("no CUDA driver");
   if (device == -1) CUDA_CHECK(cudaGetDevice(&device));
   auto& ledger = memory_ledger();
   const Resource target{ResourceKind::device, device}, proc{ResourceKind::process, device};
