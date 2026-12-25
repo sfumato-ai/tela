@@ -184,6 +184,7 @@ set(_tela_os_sources
 )
 
 add_library(tela_core STATIC
+  src/core/admission.cpp
   src/core/arena.cpp
   src/core/check.cpp
   src/core/fetch.cpp
