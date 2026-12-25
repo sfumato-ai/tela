@@ -51,6 +51,15 @@ Applies to every public README, HuggingFace model or dataset card, `docs/` page,
 - **Show exact reproducible commands and clean tables:** Put real verbatim CLI commands and before/after metric tables front and center so a reader can verify results in one scan.
 - **Consistent visual presentation:** Match banner dimensions, badge style, and repo layout across `sfumato-ai/` repositories.
 
+## Canonical Renders & HuggingFace Assets (Zero-Invention Gate)
+
+Every health check, regression gate, quantization A/B test, benchmark, and showcase render in `tela` **MUST use exact verbatim canonical assets, prompts, LoRAs, knots, resolutions, frame counts, and seeds** from **[docs/calibration/canonical_scenes.md](docs/calibration/canonical_scenes.md)** (mirrored at [`https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/canonical`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/canonical)):
+
+- **Zero invention, zero partial recipes:** Never invent a prompt, ref, seed, shortened `--frames` count (e.g., never shorten 73f canonical scenes to `--frames 22`), or omit a scene's required LoRA/knots.
+- **Ref2VA blurred-guide scenes require Pika LoRA + knots:** Scene 1 (`2 · crush`, `guide-crush-3s.mp4`, seed `1489`) and Scene 2 (`3 · Night Car`, `drive-car-night-3s.mp4`, seed `1490`) **MUST ALWAYS** include `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0 --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0 --frames 73`. Never run them with `--lora none` (base Ref2VA without the Pika LoRA leaks guide-video blur/dots onto the subject).
+- **Default showcase quant:** Always pass both `--quant dit=int8 --quant text=int8` unless explicitly testing 4-bit quantization (omitting `text=int8` auto-picks INT4 when present on disk).
+- **Mandatory speech & photorealism format:** Any H3 prompt must preserve verbatim `<d>[Language] ... </d>` with `(S1)`, the 6-section H3 structure (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`), and flat/overcast daylight with deep front-camera focus.
+
 ## Mandatory Visual Inspection Law (Zero-Lie Rule)
 
 Every agent touching a model, kernel, sampler, VAE, quantizer, or visual feature **MUST open and inspect the actual rendered frames itself** — never claim "clean", "works", or approve from metrics, subagent summaries, or zoomed-out contact sheets:

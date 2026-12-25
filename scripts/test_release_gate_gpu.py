@@ -510,5 +510,14 @@ class ReleaseGateGpuTest(unittest.TestCase):
             rg._probe_video_frame_count = orig_probe
 
 
+        # Guard against non-canonical Ref2VA blurred-guide runs without Pika LoRA + knots.
+        for cid in ("h3_ref2va_int8_spark_off", "h3_ref2va_int8_spark_on", "h3_ref2va_int8_vae_int8", "h3_ref2va_bf16_canonical", "h3_int8_mixed_scale_dtype"):
+            spec = by_id[cid]
+            self.assertNotIn("none", spec["args"], f"{cid}: Ref2VA guide_crush must never run with --lora none")
+            self.assertIn("--knots", spec["args"], f"{cid}: Ref2VA guide_crush must include canonical Pika --knots")
+            self.assertEqual(spec["expected_frames"], 73, f"{cid}: canonical Scene 1 must be 73 frames")
+            self.assertIn("pika_lora", spec.get("optional_slots", ()), f"{cid}: must wire pika_lora")
+
+
 if __name__ == "__main__":
     unittest.main()
