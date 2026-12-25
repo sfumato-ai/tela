@@ -209,6 +209,7 @@ set(_tela_os_sources
 
 add_library(tela_admission_host STATIC
   src/core/admission.cpp
+  src/core/capacity_host.cpp
 )
 tela_apply_warnings(tela_admission_host)
 target_include_directories(tela_admission_host PUBLIC src include)

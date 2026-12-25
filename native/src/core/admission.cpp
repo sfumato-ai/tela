@@ -63,9 +63,12 @@ class GateGuard {
   GateGuard(std::shared_ptr<Ledger::State> st, bool excl) : st_(std::move(st)), excl_(excl) {
     const auto self = std::this_thread::get_id();
     std::unique_lock lock(st_->mu_);
+    if (excl_ && std::ranges::find(st_->shared_, self) != st_->shared_.end()) {
+      throw std::logic_error("cannot upgrade shared ledger gate");
+    }
     st_->cv_.wait(lock, [&] {
       return (st_->excl_ == std::thread::id{} || st_->excl_ == self) &&
-             (!excl_ || std::ranges::none_of(st_->shared_, [self](auto id) { return id != self; }));
+             (!excl_ || st_->shared_.empty());
     });
     if (excl_) { st_->excl_ = self; ++st_->excl_depth_; }
     else st_->shared_.push_back(self);
@@ -103,15 +106,29 @@ void validate_batch(std::span<const Limit> ls, bool require_zero, const char* ms
   }
 }
 
-void require_account(const Limit& l, std::size_t extra) {
+void require_account(const Limit& l, std::size_t extra, std::size_t floor_override = 0,
+                     std::optional<std::size_t> cap_override = {}) {
   if (!l.is_resolved) throw std::runtime_error("required memory observation unavailable");
-  const Shortfall gap = l.account.check(extra, extra);
+  Account eff = l.account;
+  eff.floor_bytes = std::max(eff.floor_bytes, floor_override);
+  if (cap_override && (!eff.cap_bytes || *cap_override < *eff.cap_bytes)) eff.cap_bytes = cap_override;
+  const Shortfall gap = eff.check(extra, extra);
   if (gap.max_bytes() == 0) return;
-  const auto base = std::max(l.account.owned_bytes, l.account.observed_used_bytes);
-  const auto demand = checked::add(checked::add(base, l.account.pending_owned_bytes), extra);
+  const auto base = std::max(eff.owned_bytes, eff.observed_used_bytes);
+  const auto demand = checked::add(checked::add(base, eff.pending_owned_bytes), extra);
   const std::string msg = std::format("memory admission denied (kind={} id={} free={} floor={} owned={} shortfall={})",
-                                      int(l.resource.kind), l.resource.id, l.account.free_bytes, l.account.floor_bytes, base, gap.max_bytes());
+                                      int(l.resource.kind), l.resource.id, eff.free_bytes, eff.floor_bytes, base,
+                                      gap.max_bytes());
   throw Exhausted(l.resource, msg.c_str(), gap, demand);
+}
+
+void verify_indices_locked(const Ledger::State& st, std::span<const std::size_t> idx, bool all) {
+  st.check_healthy();
+  if (all) {
+    for (const auto& l : st.state_.limits) require_account(l, 0);
+    return;
+  }
+  for (const std::size_t i : idx) require_account(st.state_.limits[i], 0);
 }
 
 void cancel_pending(Account& a, std::size_t n) noexcept { a.pending_bytes -= n; a.pending_owned_bytes -= n; }
@@ -123,7 +140,7 @@ void sample_locked(Ledger::State& st, const Ledger::Probe& observe, bool inv, st
     for (std::size_t k = 0, n = all ? st.state_.limits.size() : idx.size(); k < n; ++k) {
       const std::size_t i = all ? k : idx[k];
       Limit c = st.state_.limits[i];
-      c.account.floor_bytes = st.defaults_[i].floor_bytes; c.account.cap_bytes = st.defaults_[i].cap_bytes;
+      c.account.floor_bytes = st.defaults_[i].floor_bytes; c.account.cap_bytes = st.state_.limits[i].account.cap_bytes;
       targets.emplace_back(i, c);
     }
   }
@@ -207,7 +224,23 @@ std::optional<Limit> Ledger::inspect(Resource r) const noexcept {
   return it == shared_->state_.limits.end() ? std::nullopt : std::optional<Limit>(*it);
 }
 Balance Ledger::snapshot() const { std::lock_guard lock(shared_->mu_); return shared_->state_; }
-void Ledger::verify() const { std::lock_guard lock(shared_->mu_); shared_->check_healthy(); for (const auto& l : shared_->state_.limits) require_account(l, 0); }
+void Ledger::verify(std::span<const Resource> resources) const {
+  std::lock_guard lock(shared_->mu_);
+  if (resources.empty()) {
+    verify_indices_locked(*shared_, {}, true);
+    return;
+  }
+  const auto& ls = shared_->state_.limits;
+  std::vector<std::size_t> idx;
+  idx.reserve(resources.size());
+  for (const Resource r : resources) {
+    const auto it = std::ranges::find(ls, r, &Limit::resource);
+    if (it == ls.end()) throw std::invalid_argument("unknown memory observation resource");
+    const auto i = static_cast<std::size_t>(it - ls.begin());
+    if (std::ranges::find(idx, i) == idx.end()) idx.push_back(i);
+  }
+  verify_indices_locked(*shared_, idx, false);
+}
 
 void Ledger::refresh(const Probe& observe, bool invalidate_pending, std::span<const Resource> resources) {
   std::vector<std::size_t> idx;
@@ -236,16 +269,21 @@ void Ledger::opaque(const Action& fence, const Probe& observe, const Action& op,
     for (std::size_t i = 0; i < ls.size(); ++i) if (applies(*src, ls[i].resource)) idx.push_back(i);
   }
   const GateGuard guard(shared_, true);
+  const bool all_scopes = !target.has_value();
   auto boundary = [&] {
-    try { fence(); sample_locked(*shared_, observe, false, idx, !target.has_value()); }
+    try { fence(); sample_locked(*shared_, observe, false, idx, all_scopes); }
     catch (...) { shared_->poison(); throw; }
   };
-  boundary(); verify();
+  auto verify_scope = [&] {
+    std::lock_guard lock(shared_->mu_);
+    verify_indices_locked(*shared_, idx, all_scopes);
+  };
+  boundary(); verify_scope();
   std::exception_ptr err;
   try { op(); } catch (...) { err = std::current_exception(); }
   boundary();
-  if (err) { try { std::rethrow_exception(err); } catch (const Exhausted&) { verify(); throw; } }
-  verify();
+  if (err) { try { std::rethrow_exception(err); } catch (const Exhausted&) { verify_scope(); throw; } }
+  verify_scope();
 }
 
 Ledger::Grant Ledger::reserve(std::span<const Amount> requests) {
@@ -255,20 +293,25 @@ Ledger::Grant Ledger::reserve(std::span<const Amount> requests) {
   std::lock_guard lock(shared_->mu_);
   shared_->check_healthy();
   const auto& ls = shared_->state_.limits;
-  std::vector<std::pair<std::size_t, std::size_t>> debits;
+  std::vector<Grant::Debit> debits;
   for (const auto& req : requests) {
     const auto src = std::ranges::find(ls, req.resource, &Limit::resource);
     for (std::size_t i = 0; i < ls.size(); ++i) {
       if (!applies(*src, ls[i].resource)) continue;
-      const auto it = std::ranges::find_if(debits, [i](const auto& e) { return e.first == i; });
-      if (it == debits.end()) debits.emplace_back(i, req.bytes);
-      else it->second = checked::add(it->second, req.bytes);
+      const auto it = std::ranges::find_if(debits, [i](const auto& e) { return e.index == i; });
+      if (it == debits.end()) {
+        debits.push_back({i, req.bytes, req.floor_bytes, req.cap_bytes});
+      } else {
+        it->bytes = checked::add(it->bytes, req.bytes);
+        it->floor_bytes = std::max(it->floor_bytes, req.floor_bytes);
+        if (req.cap_bytes && (!it->cap_bytes || *req.cap_bytes < *it->cap_bytes)) it->cap_bytes = req.cap_bytes;
+      }
     }
   }
-  for (const auto& [i, bytes] : debits) require_account(ls[i], bytes);
-  for (const auto& [i, bytes] : debits) {
-    shared_->state_.limits[i].account.pending_bytes += bytes;
-    shared_->state_.limits[i].account.pending_owned_bytes += bytes;
+  for (const auto& d : debits) require_account(ls[d.index], d.bytes, d.floor_bytes, d.cap_bytes);
+  for (const auto& d : debits) {
+    shared_->state_.limits[d.index].account.pending_bytes += d.bytes;
+    shared_->state_.limits[d.index].account.pending_owned_bytes += d.bytes;
   }
   Grant g;
   g.debits_ = std::move(debits); g.epoch_ = shared_->state_.epoch; g.owner_ = shared_;
@@ -285,7 +328,7 @@ void Ledger::Grant::withdraw() noexcept {
   auto owner = std::exchange(owner_, nullptr);
   std::lock_guard lock(owner->mu_);
   if (backed_) owner->state_.healthy = false;
-  else for (const auto& [i, bytes] : debits_) cancel_pending(owner->state_.limits[i].account, bytes);
+  else for (const auto& d : debits_) cancel_pending(owner->state_.limits[d.index].account, d.bytes);
 }
 
 void Ledger::Grant::back(const Action& acquire, const Action& undo) {
@@ -299,25 +342,25 @@ void Ledger::Grant::back(const Action& acquire, const Action& undo) {
       std::lock_guard lock(owner->mu_);
       owner->check_healthy();
       if (state.epoch != epoch_) throw std::logic_error("stale memory grant");
-      for (const auto& [i, b] : debits_) {
-        require_account(state.limits[i], 0);
-        const auto& a = state.limits[i].account;
-        (void)checked::add(a.charged_bytes, b); (void)checked::add(a.owned_bytes, b);
-        if (a.observed_used_bytes) (void)checked::add(a.observed_used_bytes, b);
+      for (const auto& d : debits_) {
+        require_account(state.limits[d.index], 0, d.floor_bytes, d.cap_bytes);
+        const auto& a = state.limits[d.index].account;
+        (void)checked::add(a.charged_bytes, d.bytes); (void)checked::add(a.owned_bytes, d.bytes);
+        if (a.observed_used_bytes) (void)checked::add(a.observed_used_bytes, d.bytes);
       }
     }
     started = true; acquire();
   } catch (...) {
     if (started && undo) { try { undo(); } catch (...) { owner->poison(); owner_.reset(); throw; } }
     std::lock_guard lock(owner->mu_);
-    for (const auto& [i, b] : debits_) cancel_pending(state.limits[i].account, b);
+    for (const auto& d : debits_) cancel_pending(state.limits[d.index].account, d.bytes);
     owner_.reset(); throw;
   }
   std::lock_guard lock(owner->mu_);
-  for (const auto& [i, b] : debits_) {
-    auto& a = state.limits[i].account;
-    cancel_pending(a, b); a.charged_bytes += b; a.owned_bytes += b;
-    if (a.observed_used_bytes) a.observed_used_bytes += b;
+  for (const auto& d : debits_) {
+    auto& a = state.limits[d.index].account;
+    cancel_pending(a, d.bytes); a.charged_bytes += d.bytes; a.owned_bytes += d.bytes;
+    if (a.observed_used_bytes) a.observed_used_bytes += d.bytes;
   }
   backed_ = true;
 }
@@ -326,10 +369,10 @@ void Ledger::Grant::absorb(Grant&& o) {
   if (!o.owner_) return;
   if (!owner_) { *this = std::move(o); return; }
   if (!backed_ || !o.backed_ || owner_ != o.owner_) throw std::logic_error("cannot absorb incompatible memory grant");
-  for (const auto& [idx, b] : o.debits_) {
-    const auto it = std::ranges::find_if(debits_, [idx](const auto& e) { return e.first == idx; });
-    if (it == debits_.end()) debits_.emplace_back(idx, b);
-    else it->second = checked::add(it->second, b);
+  for (const auto& d : o.debits_) {
+    const auto it = std::ranges::find_if(debits_, [idx = d.index](const auto& e) { return e.index == idx; });
+    if (it == debits_.end()) debits_.push_back(d);
+    else it->bytes = checked::add(it->bytes, d.bytes);
   }
   o.owner_.reset(); o.debits_.clear(); o.backed_ = false;
 }
@@ -344,21 +387,21 @@ void Ledger::Grant::release_impl(std::optional<std::size_t> partial, const Actio
   {
     std::lock_guard lock(owner->mu_);
     bool all_zero = true;
-    for (const auto& [i, b] : debits_) {
-      const std::size_t step = partial ? std::min(b, *partial) : b;
-      if (partial && b < *partial) throw std::logic_error("partial release exceeds grant");
-      if (ls[i].account.owned_bytes < step) throw std::logic_error("memory ownership lost");
-      (void)checked::add(ls[i].account.returned_bytes, step);
-      all_zero &= (b == step);
+    for (const auto& d : debits_) {
+      const std::size_t step = partial ? std::min(d.bytes, *partial) : d.bytes;
+      if (partial && d.bytes < *partial) throw std::logic_error("partial release exceeds grant");
+      if (ls[d.index].account.owned_bytes < step) throw std::logic_error("memory ownership lost");
+      (void)checked::add(ls[d.index].account.returned_bytes, step);
+      all_zero &= (d.bytes == step);
     }
     retiring |= all_zero;
   }
   try { fn(); } catch (...) { owner->poison(); owner_.reset(); throw; }
   std::lock_guard lock(owner->mu_);
-  for (auto& [i, b] : debits_) {
-    const std::size_t step = partial ? *partial : b;
-    auto& a = ls[i].account;
-    a.owned_bytes -= step; a.returned_bytes += step; b -= step;
+  for (auto& d : debits_) {
+    const std::size_t step = partial ? *partial : d.bytes;
+    auto& a = ls[d.index].account;
+    a.owned_bytes -= step; a.returned_bytes += step; d.bytes -= step;
     if (a.observed_used_bytes) a.observed_used_bytes = a.observed_used_bytes > step ? a.observed_used_bytes - step : 0;
   }
   if (retiring) { owner_.reset(); debits_.clear(); backed_ = false; }

@@ -2,6 +2,7 @@
 #include "core/admission.h"
 #include "core/bump.h"
 #include "core/capacity.h"
+#include "core/capacity_host.h"
 #include "core/checked.h"
 
 #include <algorithm>
@@ -319,6 +320,195 @@ void test_ledger_last_page_epoch_8_workers() {
   }
 }
 
+void test_scoped_verify_opaque_isolation_and_gate_upgrade() {
+  Ledger ledger({
+      {k_gpu0, Account{.free_bytes = 512}},
+      {k_proc0, Account{.free_bytes = 512, .cap_bytes = 256}},
+      {k_ram, Account{.free_bytes = 64, .floor_bytes = 128}},
+  });
+
+  bool global_failed_ram = false;
+  try {
+    ledger.verify();
+  } catch (const Exhausted& e) {
+    global_failed_ram = (e.resource == k_ram);
+  }
+  require(global_failed_ram, "global verify() detects exhausted ram");
+
+  ledger.verify(std::array{k_gpu0, k_proc0});
+
+  bool opaque_saw_gpu0 = false;
+  try {
+    ledger.opaque(
+        [] {},
+        [](const Limit& lim) -> std::optional<Reading> {
+          if (lim.resource == k_gpu0) return Reading{.free_bytes = 512};
+          return Reading{.free_bytes = 512, .used_bytes = 300};
+        },
+        [] { throw Exhausted(k_gpu0, "gpu oom", Shortfall{64, 0}, 64); }, k_gpu0);
+  } catch (const Exhausted& e) {
+    opaque_saw_gpu0 = (e.resource == k_proc0 || e.resource == k_gpu0);
+  }
+  require(opaque_saw_gpu0, "scoped opaque(k_gpu0) never masks device exhaustion with unrelated ram");
+
+  std::optional<std::size_t> observed_cap;
+  {
+    const Ledger::Budget b(ledger, {{k_proc0, 0, 192}});
+    ledger.refresh(
+        [&](const Limit& lim) -> std::optional<Reading> {
+          if (lim.resource == k_proc0) observed_cap = lim.account.cap_bytes;
+          return Reading{.free_bytes = lim.account.free_bytes, .used_bytes = lim.account.observed_used_bytes};
+        },
+        false, std::array{k_proc0});
+  }
+  require(observed_cap == std::optional<std::size_t>(192), "sample_locked preserves active Ledger::Budget cap_bytes");
+
+  auto g = ledger.reserve(std::array{Amount{k_gpu0, 32}});
+  bool upgrade_rejected = false;
+  try {
+    g.back([&] {
+      ledger.refresh([](const Limit& l) { return Reading{.free_bytes = l.account.free_bytes}; }, false,
+                     std::array{k_gpu0});
+    });
+  } catch (const std::logic_error& e) {
+    upgrade_rejected = std::string_view(e.what()).find("upgrade") != std::string_view::npos;
+  }
+  require(upgrade_rejected, "GateGuard rejects shared->exclusive upgrade instead of deadlocking");
+  require(ledger.inspect(k_gpu0)->account.pending_bytes == 0, "rejected upgrade rolls back pending bytes");
+}
+
+void test_per_op_floor_no_cross_thread_contamination() {
+  constexpr std::size_t k_mib = std::size_t(1) << 20;
+  Ledger ledger({
+      {k_ram, Account{.free_bytes = 1024 * k_mib}},
+      {k_commit, Account{.free_bytes = 1024 * k_mib}},
+      {k_pin, Account{.free_bytes = 512 * k_mib}},
+  });
+
+  constexpr int k_threads = 8;
+  std::barrier start_gate(k_threads);
+  std::atomic<int> peer_failures{0};
+  std::atomic<int> high_floor_denials{0};
+  std::vector<std::thread> workers;
+  workers.reserve(k_threads);
+
+  for (int tid = 0; tid < k_threads; ++tid) {
+    workers.emplace_back([&, tid] {
+      start_gate.arrive_and_wait();
+      for (int it = 0; it < 64; ++it) {
+        if (tid == 0) {
+          try {
+            auto g = ledger.reserve(std::array{
+                Amount{k_ram, 0, 960 * k_mib},
+                Amount{k_commit, 0, 960 * k_mib},
+                Amount{k_pin, 128 * k_mib},
+            });
+            g.back([] {});
+            g.release([] {});
+          } catch (const Exhausted&) {
+            high_floor_denials.fetch_add(1, std::memory_order_relaxed);
+          }
+        } else {
+          try {
+            auto g = ledger.reserve(std::array{Amount{k_ram, 16 * k_mib}, Amount{k_commit, 16 * k_mib}});
+            g.back([] {});
+            g.release([] {});
+          } catch (const Exhausted&) {
+            peer_failures.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      }
+    });
+  }
+  for (auto& t : workers) t.join();
+
+  require(peer_failures.load() == 0, "per-op Amount::floor_bytes never contaminates concurrent peer threads");
+  require(high_floor_denials.load() >= 0 && ledger.snapshot().healthy, "ledger stays healthy under per-op floor storm");
+  ledger.verify();
+}
+
+void test_observe_device_reading_and_classifiers() {
+  constexpr std::size_t k_gib = std::size_t(1) << 30;
+  constexpr std::size_t k_mib = std::size_t(1) << 20;
+
+  // WDDM 25.03 GiB sysmem spillover on 24 GiB GPU with fake 2 GiB cudaMemGetInfo free.
+  const Reading wddm_spill = cuda::observe_device_reading({
+      .reported_free_bytes = 2 * k_gib,
+      .total_bytes = 24 * k_gib,
+      .owned_bytes = 20 * k_gib,
+      .nvml_process_usage_bytes = 25 * k_gib + 30 * k_mib,
+  });
+  require(wddm_spill.free_bytes == 0 && wddm_spill.cap_bytes == std::optional<std::size_t>(24 * k_gib) &&
+              wddm_spill.used_bytes == 25 * k_gib + 30 * k_mib,
+          "WDDM 25.03 GiB spillover clamps fake free VRAM to 0");
+
+  // Graph pool + default mempool reserved bytes included when NVML returns nullopt (WDDM/WSL2).
+  const Reading pools = cuda::observe_device_reading({
+      .reported_free_bytes = 12 * k_gib,
+      .total_bytes = 24 * k_gib,
+      .owned_bytes = 10 * k_gib,
+      .nvml_process_usage_bytes = std::nullopt,
+      .graph_pool_reserved_bytes = 3 * k_gib,
+      .default_mempool_reserved_bytes = 1 * k_gib,
+  });
+  require(pools.used_bytes == 14 * k_gib && pools.free_bytes == 10 * k_gib,
+          "graph_pool + default_mempool reserved bytes clamp free_bytes when NVML is nullopt");
+
+  // UMA caps cap_bytes to min(total_bytes, host_total_ram_bytes).
+  const Reading uma = cuda::observe_device_reading({
+      .reported_free_bytes = 90 * k_gib,
+      .total_bytes = 128 * k_gib,
+      .owned_bytes = 16 * k_gib,
+      .nvml_process_usage_bytes = std::nullopt,
+      .is_unified_memory = true,
+      .host_total_ram_bytes = 64 * k_gib,
+  });
+  require(uma.cap_bytes == std::optional<std::size_t>(64 * k_gib) && uma.free_bytes == 48 * k_gib,
+          "UMA clamps cap_bytes and remaining free_bytes to host_total_ram_bytes");
+
+  // Peer process using VRAM lowers reported_free below remaining.
+  const Reading peer = cuda::observe_device_reading({
+      .reported_free_bytes = 8 * k_gib,
+      .total_bytes = 24 * k_gib,
+      .owned_bytes = 4 * k_gib,
+      .nvml_process_usage_bytes = 4 * k_gib,
+  });
+  require(peer.free_bytes == 8 * k_gib && peer.used_bytes == 4 * k_gib,
+          "peer GPU consumer lowers free_bytes via min(reported_free, remaining)");
+
+  static_assert(cuda::nvml_available_status(0));
+  static_assert(!cuda::nvml_available_status(1));
+  static_assert(!cuda::nvml_available_status(999));
+  static_assert(cuda::classify_vmm_error(0) == cuda::VmmErrorKind::ok);
+  static_assert(cuda::classify_vmm_error(2) == cuda::VmmErrorKind::exhausted);
+  static_assert(cuda::classify_vmm_error(304) == cuda::VmmErrorKind::exhausted);
+  static_assert(cuda::classify_vmm_error(801) == cuda::VmmErrorKind::unsupported);
+  static_assert(cuda::classify_vmm_error(700) == cuda::VmmErrorKind::error);
+  static_assert(cuda::is_fatal_cuda_error_code(702));
+  static_assert(cuda::is_fatal_cuda_error_code(700));
+  static_assert(!cuda::is_fatal_cuda_error_code(0));
+  static_assert(!cuda::is_fatal_cuda_error_code(2));
+  static_assert(!cuda::is_fatal_cuda_error_code(304));
+
+  const os::HostMemInfo mem{32 * k_gib, 20 * k_gib, 18 * k_gib, 0};
+  require(available_ram_above_floor(nullptr, mem, 4 * k_gib) == 14 * k_gib,
+          "null ledger available_ram_above_floor returns effective_avail - floor");
+
+  Ledger host_ledger({
+      {k_ram, Account{.free_bytes = 20 * k_gib, .floor_bytes = 2 * k_gib, .owned_bytes = 4 * k_gib, .cap_bytes = 12 * k_gib}},
+      {k_commit, Account{.free_bytes = 18 * k_gib, .floor_bytes = 2 * k_gib}},
+      {k_cgroup, Account{.free_bytes = 10 * k_gib, .floor_bytes = 1 * k_gib, .pending_bytes = 2 * k_gib}},
+  });
+  require(available_ram_above_floor(&host_ledger, mem, 4 * k_gib) == 4 * k_gib,
+          "available_ram_above_floor honors tightest cgroup pending + floor");
+
+  Ledger unresolved_ledger({
+      {k_ram, Account{.free_bytes = 20 * k_gib}, false, false},
+  });
+  require(available_ram_above_floor(&unresolved_ledger, mem, 0) == 0,
+          "unresolved host scope returns 0 headroom");
+}
+
 }  // namespace
 
 int main() {
@@ -329,5 +519,8 @@ int main() {
     test_wddm_unresolved_process_usage_fallback();
     test_grant_transactions_and_opaque();
     test_ledger_last_page_epoch_8_workers();
+    test_scoped_verify_opaque_isolation_and_gate_upgrade();
+    test_per_op_floor_no_cross_thread_contamination();
+    test_observe_device_reading_and_classifiers();
   });
 }

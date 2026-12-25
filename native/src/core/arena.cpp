@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include "core/capacity.h"
+#include "core/capacity_host.h"
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/cuda_raii.h"
@@ -88,7 +89,10 @@ bool Arena::try_resize(std::size_t bytes) {
     grant.back([&] {
       gpu::DeviceGuard guard(dev);
       const cudaError_t err = cudaMalloc(&memory, bytes);
-      if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); throw ArenaAllocOom{}; }
+      if (cuda::classify_vmm_error(static_cast<int>(err)) == cuda::VmmErrorKind::exhausted) {
+        (void)cudaGetLastError();
+        throw ArenaAllocOom{};
+      }
       CUDA_CHECK(err);
     });
   } catch (const ArenaAllocOom&) { return false; }

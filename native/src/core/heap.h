@@ -20,11 +20,13 @@
 namespace tela {
 
 inline constexpr std::size_t k_wddm_max_grow_chunk_bytes = std::size_t(2) << 20;
+inline constexpr std::size_t k_wddm_static_grow_chunk_bytes = std::size_t(32) << 20;
 inline constexpr std::size_t k_wddm_regrow_cushion_bytes = std::size_t(64) << 20;
 inline constexpr int k_wddm_unmap_settle_ms = 5;
 
 constexpr std::size_t choose_vmm_grow_step_bytes(std::size_t remain_bytes, std::size_t chunk_bytes,
-                                                 std::size_t granularity_bytes, bool is_wddm) noexcept {
+                                                 std::size_t granularity_bytes, bool is_wddm,
+                                                 bool is_elastic = true) noexcept {
   if (granularity_bytes == 0 || remain_bytes == 0) return 0;
   std::size_t step = granularity_bytes;
   if (chunk_bytes > 0) {
@@ -34,7 +36,9 @@ constexpr std::size_t choose_vmm_grow_step_bytes(std::size_t remain_bytes, std::
                                     ? remain_bytes : capped + (granularity_bytes - rem));
   }
   if (is_wddm) {
-    const std::size_t cap = std::max(granularity_bytes, k_wddm_max_grow_chunk_bytes);
+    const std::size_t raw_cap = is_elastic ? k_wddm_max_grow_chunk_bytes : k_wddm_static_grow_chunk_bytes;
+    const std::size_t cap =
+        raw_cap >= granularity_bytes ? (raw_cap / granularity_bytes) * granularity_bytes : granularity_bytes;
     if (step > cap) step = cap;
   }
   return step;
@@ -60,7 +64,7 @@ class Heap {
   Heap& operator=(Heap&& other) noexcept;
 
   void reserve(std::size_t bytes);
-  void grow(std::size_t target_bytes, std::size_t chunk_bytes = 0);
+  void grow(std::size_t target_bytes, std::size_t chunk_bytes = 0, bool is_elastic = true);
   void shrink(std::size_t target_bytes);
   void trim();
   void release() noexcept;
@@ -132,7 +136,7 @@ class Heap {
     unsigned long long handle = 0;
     admission::Ledger::Grant grant;
   };
-  void unmap_from(std::size_t keep_chunks, bool is_nothrow);
+  void unmap_from(std::size_t keep_chunks, bool is_nothrow, bool need_sync = true);
   void unmap_range(std::size_t from_chunk, std::size_t from_offset, bool need_sync = false,
                    bool is_nothrow = true);
   void clear_allocations() noexcept;

@@ -1023,12 +1023,14 @@ bool is_wsl() noexcept {
     if (const char* sim = std::getenv("TELA_SIMULATE_WSL2"); sim && sim[0] == '1' && sim[1] == '\0') return true;
 #if defined(__linux__)
     if (::access("/dev/dxg", F_OK) == 0) return true;
-    if (const int fd = ::open("/proc/sys/kernel/osrelease", O_RDONLY | O_CLOEXEC); fd >= 0) {
-      char buf[256]{};
-      ssize_t n = 0;
-      do { n = ::read(fd, buf, sizeof(buf)); } while (n < 0 && errno == EINTR);
-      ::close(fd);
-      if (n > 0) return detail::is_wsl_osrelease(std::string_view(buf, static_cast<std::size_t>(n)));
+    for (const char* path : {"/proc/sys/kernel/osrelease", "/proc/version"}) {
+      if (const int fd = ::open(path, O_RDONLY | O_CLOEXEC); fd >= 0) {
+        char buf[256]{};
+        ssize_t n = 0;
+        do { n = ::read(fd, buf, sizeof(buf)); } while (n < 0 && errno == EINTR);
+        ::close(fd);
+        if (n > 0 && detail::is_wsl_osrelease(std::string_view(buf, static_cast<std::size_t>(n)))) return true;
+      }
     }
 #endif
     return false;

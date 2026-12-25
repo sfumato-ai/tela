@@ -616,6 +616,7 @@ bool MappedFile::prefers_cached_read() const noexcept {
 
 bool MappedFile::prefers_cached_read_cold() const noexcept {
 #ifdef __linux__
+  if (is_wddm_host()) return false;
   if (!direct_ || size_ == 0 || path_.empty()) return false;
   std::call_once(direct_->cache_fit_once, [&] {
     direct_->cold_use_cached = plan_host_tier(size_, 0, probe_host_budget(false)) != HostTier::disk;

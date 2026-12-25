@@ -53,7 +53,12 @@ struct Exhausted : std::runtime_error {
       : std::runtime_error(op), resource(target), shortfall(gap), demand_bytes(demand) {}
 };
 
-struct Amount { Resource resource; std::size_t bytes = 0; };
+struct Amount {
+  Resource resource;
+  std::size_t bytes = 0;
+  std::size_t floor_bytes = 0;
+  std::optional<std::size_t> cap_bytes{};
+};
 struct Reading { std::size_t free_bytes = 0; std::optional<std::size_t> cap_bytes{}; std::size_t used_bytes = 0; };
 struct Balance { std::vector<Limit> limits; std::uint64_t epoch = 1; bool healthy = true; };
 
@@ -85,8 +90,14 @@ class Ledger {
     void withdraw() noexcept;
     void release_impl(std::optional<std::size_t> partial, const Action& fn);
     void teardown_impl(std::optional<std::size_t> partial, const Action& fn) noexcept;
+    struct Debit {
+      std::size_t index = 0;
+      std::size_t bytes = 0;
+      std::size_t floor_bytes = 0;
+      std::optional<std::size_t> cap_bytes{};
+    };
     std::shared_ptr<State> owner_;
-    std::vector<std::pair<std::size_t, std::size_t>> debits_;
+    std::vector<Debit> debits_;
     std::uint64_t epoch_ = 0;
     bool backed_ = false;
   };
@@ -116,7 +127,7 @@ class Ledger {
   Balance snapshot() const;
   void refresh(const Probe& observe, bool invalidate_pending = false, std::span<const Resource> resources = {});
   void opaque(const Action& fence, const Probe& observe, const Action& operation, std::optional<Resource> target = {});
-  void verify() const;
+  void verify(std::span<const Resource> resources = {}) const;
 
  private:
   std::shared_ptr<State> shared_;

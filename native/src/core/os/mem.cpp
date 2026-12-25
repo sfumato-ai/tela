@@ -260,7 +260,8 @@ std::size_t round_up_page_checked(std::size_t bytes) {
 }
 
 struct LinuxMemInfo {
-  std::size_t total = 0, available = 0, cma_free = 0;
+  std::size_t total = 0, available = 0, cma_total = 0, cma_free = 0;
+  bool has_cma_total = false;
   std::optional<std::size_t> commit_limit, committed;
 };
 
@@ -274,7 +275,10 @@ LinuxMemInfo read_proc_meminfo() noexcept {
       if (line.rfind("MemTotal:", 0) == 0) info.total = std::strtoull(line.c_str() + 9, nullptr, 10) * 1024ULL;
       else if (line.rfind("MemAvailable:", 0) == 0) { info.available = std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL; has_avail = true; }
       else if (line.rfind("MemFree:", 0) == 0) mem_free = std::strtoull(line.c_str() + 8, nullptr, 10) * 1024ULL;
-      else if (line.rfind("CmaFree:", 0) == 0) info.cma_free = detail::parse_proc_meminfo_cma_free_bytes(line);
+      else if (line.rfind("CmaTotal:", 0) == 0) {
+        const detail::CmaMemInfo cma = detail::parse_proc_meminfo_cma_bytes(line);
+        if (cma.has_total) { info.cma_total = cma.total_bytes; info.has_cma_total = true; }
+      } else if (line.rfind("CmaFree:", 0) == 0) info.cma_free = detail::parse_proc_meminfo_cma_bytes(line).free_bytes;
       else if (line.rfind("CommitLimit:", 0) == 0) info.commit_limit = std::strtoull(line.c_str() + 12, nullptr, 10) * 1024ULL;
       else if (line.rfind("Committed_AS:", 0) == 0) info.committed = std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
     }
@@ -644,15 +648,15 @@ std::size_t process_private_rss_bytes() noexcept {
 namespace {
 
 HostCapacity read_host_capacity(bool live) noexcept {
-  HostCapacity host{};
-  HostMemInfo& info = host.memory;
+  HostMemInfo info{};
   detail::CgroupMemCap cg;
+  std::size_t cma_total_bytes = 0;
 #ifdef _WIN32
   MEMORYSTATUSEX st{sizeof(st)};
   if (GlobalMemoryStatusEx(&st)) {
     info.total_bytes = std::size_t(st.ullTotalPhys);
-    info.commit_available_bytes = std::size_t(st.ullAvailPageFile);
-    if (!live) info.commit_available_bytes = vram::sat_add(info.commit_available_bytes, query_pagefile_growth_bytes());
+    info.commit_available_bytes = detail::windows_commit_available_bytes(
+        std::size_t(st.ullAvailPageFile), query_pagefile_growth_bytes());
     const std::size_t raw = std::size_t(st.ullAvailPhys);
     const std::size_t reclaim = live ? 0 : query_reclaimable_ws_bytes();
     info.reclaimable_ws_bytes = info.total_bytes > raw ? std::min(reclaim, info.total_bytes - raw) : 0;
@@ -660,7 +664,9 @@ HostCapacity read_host_capacity(bool live) noexcept {
   }
 #else
   const LinuxMemInfo lm = read_proc_meminfo();
-  const std::size_t avail_adj = detail::apply_linux_cma_free_adjustment(lm.available, lm.cma_free);
+  cma_total_bytes = lm.cma_total;
+  const std::size_t avail_adj = detail::apply_linux_cma_free_adjustment(
+      lm.available, detail::CmaMemInfo{lm.cma_total, lm.cma_free, lm.has_cma_total});
   info = {lm.total, avail_adj, avail_adj, 0};
 #ifdef __linux__
   if (live && read_cgroup_u64("/proc/sys/vm/overcommit_memory") == 2) {
@@ -673,29 +679,9 @@ HostCapacity read_host_capacity(bool live) noexcept {
                                        info.total_bytes > 0 ? info.total_bytes : std::numeric_limits<std::size_t>::max());
 #endif
 #endif
-  if (cg.limit < std::numeric_limits<std::size_t>::max()) {
-    host.cgroup_available_bytes = cg.available;
-    if (!live) {
-      info.total_bytes = info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit) : cg.limit;
-      const std::size_t max_avail = std::min(info.total_bytes, cg.available);
-      info.available_bytes = std::min(info.available_bytes, max_avail);
-      info.commit_available_bytes = std::min(info.commit_available_bytes, max_avail);
-      info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
-    }
-  }
-  if (const std::size_t over = host_ram_budget_bytes(); over > 0) {
-    host.budget_cap_bytes = over;
-    if (!live) {
-      detail::apply_ram_budget_cap(info, vram::sat_sub(over, process_private_rss_bytes()));
-    }
-  }
-  const std::size_t cg_tot = info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit)
-                                                  : (cg.limit < std::numeric_limits<std::size_t>::max() ? cg.limit : 0);
-  const std::size_t eff_tot = (host.budget_cap_bytes > 0 && cg_tot > 0) ? std::min(cg_tot, host.budget_cap_bytes) : cg_tot;
-  host.pin_limit_bytes = parse_env_mb_bytes("TELA_HOST_PIN_LIMIT_MB")
-                             .value_or(host_pin_limit_for_total(eff_tot, detail::pin_limit_is_wsl_or_windows(k_is_windows, is_wsl())));
-  host.pin_headroom_bytes = host_reserve_bytes(eff_tot);
-  return host;
+  return detail::finalize_host_capacity(info, cg, cma_total_bytes, host_ram_budget_bytes(),
+                                        process_private_rss_bytes(), parse_env_mb_bytes("TELA_HOST_PIN_LIMIT_MB"),
+                                        live, is_wddm_host());
 }
 
 }  // namespace
@@ -706,14 +692,17 @@ HostMemInfo host_mem_info() noexcept { return read_host_capacity(false).memory; 
 HostBudget probe_host_budget(bool allow_pin, std::optional<std::size_t> dxgi_non_local_budget_bytes) noexcept {
   const HostCapacity cap = read_host_capacity(false);
   const auto explicit_limit = parse_env_mb_bytes("TELA_HOST_PIN_LIMIT_MB");
+  const std::size_t pinned = currently_pinned_bytes();
   HostMemInfo pin_mem = cap.memory;
   if (cap.budget_cap_bytes > 0 && pin_mem.total_bytes > 0)
     pin_mem.total_bytes = std::min(pin_mem.total_bytes, cap.budget_cap_bytes);
+  std::size_t pin_free =
+      host_pin_free_bytes(pin_mem, pinned, explicit_limit, k_is_windows, is_wsl(), dxgi_non_local_budget_bytes);
+  if (!explicit_limit.has_value()) pin_free = std::min(pin_free, vram::sat_sub(cap.pin_limit_bytes, pinned));
   return {
       .total_bytes = cap.memory.total_bytes,
       .avail_bytes = cap.memory.effective_available_bytes(),
-      .pin_free_bytes = host_pin_free_bytes(pin_mem, currently_pinned_bytes(), explicit_limit, k_is_windows, is_wsl(),
-                                            dxgi_non_local_budget_bytes),
+      .pin_free_bytes = pin_free,
       .allow_pin = allow_pin && (explicit_limit.value_or(cap.pin_limit_bytes) > 0),
       .budget_cap_bytes = cap.budget_cap_bytes,
   };
@@ -801,22 +790,73 @@ bool has_translating_gpu_iommu() noexcept {
 
 namespace detail {
 
-std::size_t parse_proc_meminfo_cma_free_bytes(std::string_view meminfo) noexcept {
+HostCapacity finalize_host_capacity(HostMemInfo info, const CgroupMemCap& cg, std::size_t cma_total_bytes,
+                                    std::size_t budget_cap_bytes, std::size_t process_rss_bytes,
+                                    std::optional<std::size_t> pin_limit_override_bytes, bool live,
+                                    bool wddm_host) noexcept {
+  HostCapacity host{};
+  const std::size_t host_raw_total = info.total_bytes;
+  if (cg.limit < std::numeric_limits<std::size_t>::max()) {
+    host.cgroup_available_bytes = cg.available;
+    if (!live) {
+      info.total_bytes = info.total_bytes > 0 ? std::min(info.total_bytes, cg.limit) : cg.limit;
+      const std::size_t max_avail = std::min(info.total_bytes, cg.available);
+      info.available_bytes = std::min(info.available_bytes, max_avail);
+      info.commit_available_bytes = std::min(info.commit_available_bytes, max_avail);
+      info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
+    }
+  }
+  if (budget_cap_bytes > 0) {
+    host.budget_cap_bytes = budget_cap_bytes;
+    if (!live) apply_ram_budget_cap(info, vram::sat_sub(budget_cap_bytes, process_rss_bytes));
+  }
+  const std::size_t cg_tot = info.total_bytes > 0
+                                 ? std::min(info.total_bytes, cg.limit)
+                                 : (cg.limit < std::numeric_limits<std::size_t>::max() ? cg.limit : 0);
+  const std::size_t eff_tot =
+      (host.budget_cap_bytes > 0 && cg_tot > 0) ? std::min(cg_tot, host.budget_cap_bytes) : cg_tot;
+  const bool host_total_known = host_raw_total > 0 || cg_tot > 0;
+  const std::size_t non_cma_host = host_raw_total > 0 ? pin_limit_base_bytes(host_raw_total, cma_total_bytes) : eff_tot;
+  const std::size_t pin_base = host_total_known ? std::min(non_cma_host, eff_tot) : 0;
+  if (pin_limit_override_bytes.has_value()) {
+    host.pin_limit_bytes = *pin_limit_override_bytes;
+  } else if (!host_total_known) {
+    host.pin_limit_bytes = std::numeric_limits<std::size_t>::max();
+  } else {
+    host.pin_limit_bytes = pin_base == 0 ? 0 : host_pin_limit_for_total(pin_base, wddm_host);
+  }
+  host.pin_headroom_bytes = host_reserve_bytes(eff_tot);
+  host.memory = info;
+  return host;
+}
+
+CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept {
   constexpr std::size_t k_max_kib = std::numeric_limits<std::size_t>::max() / 1024u;
+  auto parse_kib = [&](std::string_view rest) noexcept -> std::optional<std::size_t> {
+    const std::string_view trimmed = parse::trim(rest);
+    const std::size_t sp = trimmed.find_first_of(" \t");
+    if (const auto kib = parse_u64(sp == std::string_view::npos ? trimmed : trimmed.substr(0, sp))) {
+      return *kib > k_max_kib ? std::numeric_limits<std::size_t>::max() : (*kib * 1024u);
+    }
+    return std::nullopt;
+  };
+  CmaMemInfo out{};
   for (std::size_t pos = 0; pos < meminfo.size();) {
     const std::size_t nl = meminfo.find('\n', pos);
     std::string_view line = meminfo.substr(pos, (nl == std::string_view::npos ? meminfo.size() : nl) - pos);
     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-    if (line.starts_with("CmaFree:")) {
-      const std::string_view rest = parse::trim(line.substr(8));
-      const std::size_t sp = rest.find_first_of(" \t");
-      const auto kib = parse_u64(sp == std::string_view::npos ? rest : rest.substr(0, sp));
-      return kib ? (*kib > k_max_kib ? std::numeric_limits<std::size_t>::max() : (*kib * 1024u)) : 0;
+    if (line.starts_with("CmaTotal:")) {
+      if (const auto bytes = parse_kib(line.substr(9))) {
+        out.total_bytes = *bytes;
+        out.has_total = true;
+      }
+    } else if (line.starts_with("CmaFree:")) {
+      if (const auto bytes = parse_kib(line.substr(8))) out.free_bytes = *bytes;
     }
     if (nl == std::string_view::npos) break;
     pos = nl + 1;
   }
-  return 0;
+  return out;
 }
 
 std::optional<wchar_t> pagefile_drive(std::wstring_view nt_path) noexcept {

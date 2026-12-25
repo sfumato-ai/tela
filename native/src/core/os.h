@@ -31,6 +31,7 @@ inline constexpr bool k_is_linux = false;
 #endif
 
 bool is_wsl() noexcept;
+inline bool is_wddm_host() noexcept { return k_is_windows || is_wsl(); }
 bool supports_vmm_ram_parking() noexcept;
 bool has_translating_gpu_iommu() noexcept;
 
@@ -201,17 +202,36 @@ constexpr bool resolve_is_wddm(bool is_windows, bool is_wsl_env, bool is_integra
 namespace detail {
 bool is_wsl_osrelease(std::string_view osrelease) noexcept;
 constexpr bool supports_vmm_ram_parking(bool is_linux, bool is_wsl_env) noexcept { return is_linux && !is_wsl_env; }
-constexpr bool pin_limit_is_wsl_or_windows(bool is_windows, bool is_wsl_env) noexcept { return is_windows || is_wsl_env; }
 constexpr void apply_ram_budget_cap(HostMemInfo& info, std::size_t cap_avail) noexcept {
   info.available_bytes = info.total_bytes > 0 ? std::min(info.available_bytes, cap_avail) : cap_avail;
   info.commit_available_bytes = info.total_bytes > 0 ? std::min(info.commit_available_bytes, cap_avail) : cap_avail;
   info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
 }
 inline constexpr std::size_t k_cma_free_adjust_threshold_bytes = std::size_t(256) << 20;
-std::size_t parse_proc_meminfo_cma_free_bytes(std::string_view meminfo) noexcept;
+struct CmaMemInfo {
+  std::size_t total_bytes = 0;
+  std::size_t free_bytes = 0;
+  bool has_total = false;
+};
+CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept;
+constexpr std::size_t effective_linux_cma_free_bytes(const CmaMemInfo& cma) noexcept {
+  return cma.has_total ? std::min(cma.free_bytes, cma.total_bytes) : cma.free_bytes;
+}
 constexpr std::size_t apply_linux_cma_free_adjustment(std::size_t avail_bytes, std::size_t cma_free_bytes) noexcept {
   return cma_free_bytes < k_cma_free_adjust_threshold_bytes ? avail_bytes
                                                             : (avail_bytes > cma_free_bytes ? avail_bytes - cma_free_bytes : 0);
+}
+constexpr std::size_t apply_linux_cma_free_adjustment(std::size_t avail_bytes, const CmaMemInfo& cma) noexcept {
+  return apply_linux_cma_free_adjustment(avail_bytes, effective_linux_cma_free_bytes(cma));
+}
+constexpr std::size_t pin_limit_base_bytes(std::size_t total_bytes, std::size_t cma_total_bytes) noexcept {
+  return total_bytes > cma_total_bytes ? total_bytes - cma_total_bytes : std::size_t{0};
+}
+constexpr std::size_t windows_commit_available_bytes(std::size_t avail_pagefile_bytes,
+                                                     std::size_t growth_bytes) noexcept {
+  return growth_bytes > std::numeric_limits<std::size_t>::max() - avail_pagefile_bytes
+             ? std::numeric_limits<std::size_t>::max()
+             : avail_pagefile_bytes + growth_bytes;
 }
 inline constexpr std::size_t k_pagefile_reserve_bytes = std::size_t(4) << 30;
 struct Pagefile { std::size_t size_bytes = 0, max_bytes = 0, drive_free_bytes = 0; wchar_t drive = 0; };
@@ -236,31 +256,41 @@ constexpr std::size_t host_alloc_headroom_bytes(const HostMemInfo& mem,
   return avail > reserve ? (avail - reserve) : 0;
 }
 
-constexpr std::size_t host_pin_limit_for_total(std::size_t total_bytes, bool is_windows_or_wsl = k_is_windows) noexcept {
+constexpr std::size_t host_pin_limit_for_total(std::size_t total_bytes, bool is_wddm_host_env = k_is_windows) noexcept {
   if (total_bytes == 0) return std::numeric_limits<std::size_t>::max();
   const std::size_t reserve = host_reserve_bytes(total_bytes);
-  if (is_windows_or_wsl) return std::min(total_bytes / 2, total_bytes - reserve);
+  if (is_wddm_host_env) {
+    constexpr std::size_t k_wddm_pool_ramp_start = std::size_t(6) << 30;
+    constexpr std::size_t k_wddm_pool_min_total = std::size_t(8) << 30;
+    if (total_bytes >= k_wddm_pool_min_total) {
+      const std::size_t pool_reserve = std::clamp(total_bytes / 16, std::size_t(1) << 30, std::size_t(2) << 30);
+      const std::size_t half = total_bytes / 2;
+      return half > pool_reserve ? half - pool_reserve : std::size_t{0};
+    }
+    if (total_bytes > k_wddm_pool_ramp_start) return k_wddm_pool_ramp_start / 2;
+    return std::min(total_bytes / 2, total_bytes - reserve);
+  }
   return std::min((total_bytes / 4) * 3, total_bytes - reserve);
 }
 
 constexpr std::size_t host_pin_free_bytes(
     const HostMemInfo& mem, std::size_t already_pinned_bytes,
     std::optional<std::size_t> explicit_pin_limit = std::nullopt, bool is_windows = k_is_windows,
-    bool is_wsl_env = false, std::optional<std::size_t> dxgi_non_local_budget_bytes = std::nullopt) noexcept {
+    bool is_wsl_env = false, std::optional<std::size_t> platform_pin_budget_bytes = std::nullopt) noexcept {
   const auto sat_sub = [](std::size_t a, std::size_t b) noexcept { return a > b ? a - b : 0; };
   if (explicit_pin_limit.has_value()) return sat_sub(*explicit_pin_limit, already_pinned_bytes);
-  const bool is_wddm_host = detail::pin_limit_is_wsl_or_windows(is_windows, is_wsl_env);
-  const std::size_t static_limit = host_pin_limit_for_total(mem.total_bytes, is_wddm_host);
+  const bool wddm_host = is_windows || is_wsl_env;
+  const std::size_t static_limit = host_pin_limit_for_total(mem.total_bytes, wddm_host);
   std::size_t free_pin = sat_sub(static_limit, already_pinned_bytes);
-  if (!is_windows || mem.total_bytes == 0) return free_pin;
-  if (mem.commit_available_bytes > 0) {
+  if (mem.total_bytes == 0) return free_pin;
+  if (is_windows) {
     const std::size_t commit_guard =
         mem.total_bytes >= k_win_commit_guard_min_total_bytes ? k_win_commit_guard_bytes
                                                               : host_reserve_bytes(mem.total_bytes);
     free_pin = std::min(free_pin, sat_sub(mem.commit_available_bytes, commit_guard));
   }
-  if (dxgi_non_local_budget_bytes.has_value()) {
-    free_pin = std::min(free_pin, *dxgi_non_local_budget_bytes);
+  if (platform_pin_budget_bytes.has_value()) {
+    free_pin = std::min(free_pin, *platform_pin_budget_bytes);
   }
   return free_pin;
 }
@@ -326,6 +356,10 @@ CgroupMemCap read_cgroup_v2_mem_at(const std::filesystem::path& proc_cgroup_path
 CgroupMemCap read_cgroup_v1_mem_at(const std::filesystem::path& proc_cgroup_path,
                                    const std::filesystem::path& cgroup_root,
                                    std::size_t host_total_bytes = std::numeric_limits<std::size_t>::max()) noexcept;
+HostCapacity finalize_host_capacity(HostMemInfo info, const CgroupMemCap& cg, std::size_t cma_total_bytes,
+                                    std::size_t budget_cap_bytes, std::size_t process_rss_bytes,
+                                    std::optional<std::size_t> pin_limit_override_bytes, bool live,
+                                    bool wddm_host) noexcept;
 int parse_cgroup_cpu_quota(std::string_view cpu_max_line) noexcept;
 int parse_cgroup_v1_cpu_quota(std::string_view quota_us_text, std::string_view period_us_text) noexcept;
 int read_cgroup_cpu_quota_at(const std::filesystem::path& proc_cgroup_path,

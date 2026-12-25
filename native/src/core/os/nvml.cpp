@@ -1,4 +1,5 @@
 #include "core/os/nvml.h"
+#include "core/capacity_host.h"
 #include "core/checked.h"
 #include "core/log.h"
 #include "core/os.h"
@@ -6,7 +7,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -55,6 +55,9 @@ NvmlOps NvmlClient::load_system_ops() noexcept {
   if (!lib) return ops;
   if (!load_sym(lib, ops.init, "nvmlInit_v2")) (void)load_sym(lib, ops.init, "nvmlInit");
   if (!ops.init) return {};
+  if (!load_sym(lib, ops.device_by_index, "nvmlDeviceGetHandleByIndex_v2"))
+    (void)load_sym(lib, ops.device_by_index, "nvmlDeviceGetHandleByIndex");
+  (void)load_sym(lib, ops.device_by_uuid, "nvmlDeviceGetHandleByUUID");
   if (!load_sym(lib, ops.device_by_pci, "nvmlDeviceGetHandleByPciBusId_v2"))
     (void)load_sym(lib, ops.device_by_pci, "nvmlDeviceGetHandleByPciBusId");
   (void)load_sym(lib, ops.memory_info, "nvmlDeviceGetMemoryInfo");
@@ -94,7 +97,44 @@ NvmlReturn NvmlClient::guard_call(Fn fn, Args... args) const noexcept {
   return rc;
 }
 
+void NvmlClient::note_unavailable(NvmlReturn status) const noexcept {
+  if (!notify_telemetry_ || is_nvml_tdr_fault(status)) return;
+  if (unavailable_noted_.exchange(true, std::memory_order_acq_rel)) return;
+  try {
+    const std::string detail = "NVML query unavailable (status " + std::to_string(int(status)) + ")";
+    perf::state().note("nvml_unavailable", detail.c_str());
+  } catch (...) {}
+}
+
+NvmlReturn NvmlClient::device_by_index(unsigned int index, NvmlDevice* out) const noexcept { return guard_call(ops_.device_by_index, index, out); }
+NvmlReturn NvmlClient::device_by_uuid(const char* uuid, NvmlDevice* out) const noexcept { return guard_call(ops_.device_by_uuid, uuid, out); }
 NvmlReturn NvmlClient::device_by_pci(const char* pci, NvmlDevice* out) const noexcept { return guard_call(ops_.device_by_pci, pci, out); }
+
+NvmlDevice NvmlClient::lookup_device(const char* pci, const char* uuid, unsigned int index) const noexcept {
+  if (!is_ready()) return nullptr;
+  NvmlReturn last_rc = k_nvml_err_not_supported;
+  if (pci != nullptr && *pci != '\0' && has_device_by_pci()) {
+    NvmlDevice dev = nullptr;
+    last_rc = device_by_pci(pci, &dev);
+    if (cuda::nvml_available_status(last_rc) && dev != nullptr) return dev;
+    if (is_faulted()) return nullptr;
+  }
+  if (uuid != nullptr && *uuid != '\0' && has_device_by_uuid()) {
+    NvmlDevice dev = nullptr;
+    last_rc = device_by_uuid(uuid, &dev);
+    if (cuda::nvml_available_status(last_rc) && dev != nullptr) return dev;
+    if (is_faulted()) return nullptr;
+  }
+  if (has_device_by_index()) {
+    NvmlDevice dev = nullptr;
+    last_rc = device_by_index(index, &dev);
+    if (cuda::nvml_available_status(last_rc) && dev != nullptr) return dev;
+    if (is_faulted()) return nullptr;
+  }
+  if (!cuda::nvml_available_status(last_rc)) note_unavailable(last_rc);
+  return nullptr;
+}
+
 NvmlReturn NvmlClient::memory_info(NvmlDevice dev, NvmlMemory* out) const noexcept { return guard_call(ops_.memory_info, dev, out); }
 NvmlReturn NvmlClient::compute_running_processes(NvmlDevice dev, unsigned int* n, NvmlProcessInfo* out) const noexcept { return guard_call(ops_.compute_running_processes, dev, n, out); }
 NvmlReturn NvmlClient::graphics_running_processes(NvmlDevice dev, unsigned int* n, NvmlProcessInfo* out) const noexcept { return guard_call(ops_.graphics_running_processes, dev, n, out); }
@@ -104,18 +144,28 @@ std::optional<std::size_t> NvmlClient::process_usage_bytes(NvmlDevice dev, std::
   constexpr unsigned long long k_na = std::numeric_limits<unsigned long long>::max();
   std::optional<std::size_t> max_usage;
   auto scan = [&](auto query_fn) {
+    constexpr int k_max_attempts = 8;
+    constexpr unsigned int k_max_process_entries = 65536u;
     std::vector<NvmlProcessInfo> entries;
-    for (;;) {
+    for (int attempt = 0; attempt < k_max_attempts; ++attempt) {
       unsigned int n = checked::narrow<unsigned int>(entries.size());
       const NvmlReturn st = query_fn(&n, entries.empty() ? nullptr : entries.data());
       if (st == k_nvml_err_insufficient_size) {
-        if (n <= entries.size()) throw std::runtime_error("invalid NVML process count");
+        if (n <= entries.size() || n > k_max_process_entries || attempt + 1 == k_max_attempts) {
+          note_unavailable(st);
+          return;
+        }
         entries.resize(n);
         continue;
       }
-      if (st == k_nvml_err_not_supported || st == k_nvml_err_no_permission || is_nvml_tdr_fault(st)) return;
-      if (st != k_nvml_success) throw std::runtime_error("NVML query failed with status " + std::to_string(int(st)));
-      if (n > entries.size()) throw std::runtime_error("incomplete NVML process list");
+      if (!cuda::nvml_available_status(st)) {
+        note_unavailable(st);
+        return;
+      }
+      if (n > entries.size()) {
+        note_unavailable(k_nvml_err_unknown);
+        return;
+      }
       entries.resize(n);
       break;
     }

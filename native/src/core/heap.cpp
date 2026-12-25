@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "core/capacity.h"
+#include "core/capacity_host.h"
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/math.h"
@@ -21,6 +22,12 @@
 #include "core/pinned_uploader.h"
 
 namespace tela {
+
+static_assert(static_cast<int>(CUDA_SUCCESS) == 0);
+static_assert(static_cast<int>(CUDA_ERROR_OUT_OF_MEMORY) == 2);
+static_assert(static_cast<int>(CUDA_ERROR_OPERATING_SYSTEM) == 304);
+static_assert(static_cast<int>(CUDA_ERROR_NOT_SUPPORTED) == 801);
+
 namespace {
 
 template <class T>
@@ -73,7 +80,7 @@ const Driver& driver() {
 
 void check_driver(CUresult result, const char* what, int device = -1) {
   if (result == CUDA_SUCCESS) return;
-  if (result == CUDA_ERROR_OUT_OF_MEMORY) {
+  if (cuda::classify_vmm_error(static_cast<int>(result)) == cuda::VmmErrorKind::exhausted) {
     int dev = device;
     if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
     throw std::runtime_error(oom_message(dev, std::string("Heap: ") + what));
@@ -172,7 +179,8 @@ Heap::VmmChunk Heap::map_chunk_with_settle(std::uintptr_t address, std::size_t s
   grant.back(
       [&] {
         CUresult rc = cu.mem_create(&handle, size, &prop, 0);
-        if (rc == CUDA_ERROR_OUT_OF_MEMORY && is_wddm_ && unmapped_since_grow_) {
+        if (cuda::classify_vmm_error(static_cast<int>(rc)) == cuda::VmmErrorKind::exhausted && is_wddm_ &&
+            unmapped_since_grow_) {
           unmapped_since_grow_ = false;
           std::this_thread::sleep_for(std::chrono::milliseconds(k_wddm_unmap_settle_ms));
           rc = cu.mem_create(&handle, size, &prop, 0);
@@ -219,11 +227,11 @@ void Heap::reset_nothrow() noexcept {
   clear_allocations();
 }
 
-void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
+void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow, bool need_sync) {
   if (is_fallback_ || keep_chunks >= chunks_.size()) return;
   std::size_t offset = 0;
   for (std::size_t i = 0; i < keep_chunks; ++i) offset += sizes_[i];
-  unmap_range(keep_chunks, offset, true, is_nothrow);
+  unmap_range(keep_chunks, offset, need_sync, is_nothrow);
   if (tail_start_ == k_no_tail) {
     sizes_.resize(keep_chunks);
     virtual_mapped_ = offset;
@@ -319,7 +327,7 @@ void Heap::ensure_reserved() {
   reserve(std::max<std::size_t>(vram.total_bytes + os::host_mem_info().total_bytes, std::size_t(128) << 30));
 }
 
-void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
+void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elastic) {
   if (target_bytes == 0) return;
   if (is_parked_ || chunks_.size() < sizes_.size() || tail_start_ != k_no_tail)
     throw std::logic_error("Heap::grow while parked or partially unmapped");
@@ -336,12 +344,13 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
   if (aligned_target <= mapped_) return;
   const std::size_t remain = aligned_target - mapped_;
   maybe_settle_wddm_regrow(remain);
-  const std::size_t step = choose_vmm_grow_step_bytes(remain, chunk_bytes, granularity_, is_wddm_);
+  const std::size_t step = choose_vmm_grow_step_bytes(remain, chunk_bytes, granularity_, is_wddm_, is_elastic);
   const std::size_t prev_chunks = chunks_.size();
   const std::size_t start_offset = mapped_;
   const std::size_t extra_chunks = checked::ceil_div(remain, step);
   chunks_.reserve(checked::add(prev_chunks, extra_chunks));
   sizes_.reserve(checked::add(prev_chunks, extra_chunks));
+  bool access_granted = false;
   try {
     while (mapped_ < aligned_target) {
       const std::size_t delta = std::min(step, aligned_target - mapped_);
@@ -351,10 +360,11 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
       virtual_mapped_ = mapped_;
     }
     set_access_range(device_, checked::add(base_, start_offset), mapped_ - start_offset);
-    if constexpr (os::k_is_windows) gpu::sync_setup(nullptr);
+    access_granted = true;
+    if (is_wddm_) gpu::sync_setup(nullptr);
     unmapped_since_grow_ = false;
   } catch (...) {
-    unmap_from(prev_chunks, true);
+    unmap_from(prev_chunks, true, access_granted);
     throw;
   }
 }
@@ -757,7 +767,11 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
       if (host_ != nullptr && host_->is_pinned()) gpu::sync_setup(stream);
       ensure_host(used_, k_no_tail);
       const std::size_t snap_bytes = snap_end - target_mapped;
-      if (os::prefers_nvme_spill(snap_bytes)) {
+      const std::size_t ram_floor = cuda::refresh_host_memory();
+      const bool spill_to_nvme =
+          os::prefers_nvme_spill(snap_bytes) ||
+          admission::available_ram_above_floor(&cuda::memory_ledger(), os::host_mem_info(), ram_floor) < snap_bytes;
+      if (spill_to_nvme) {
         spill_device_range(target_mapped, snap_bytes, reinterpret_cast<const void*>(base_ + target_mapped), stream);
       } else {
         const std::vector<Copy> copies = sources(target_mapped, snap_bytes);
@@ -813,7 +827,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
         at += sizes_[i];
       }
       set_access_range(device_, checked::add(base_, old_mapped), at - old_mapped);
-      if constexpr (os::k_is_windows) gpu::sync_setup(nullptr);
+      if (is_wddm_) gpu::sync_setup(nullptr);
       unmapped_since_grow_ = false;
       if (copy_bytes > 0) {
         if (uploader_) {
