@@ -244,6 +244,8 @@ def step_lint(base: str | None = None) -> None:
     cmds: list[list[str]] = [
         style_cmd,
         [py, "scripts/perf_lint.py", "--strict"],
+        [py, "scripts/verify_seppia_sync.py"],
+        [py, "scripts/test_verify_seppia_sync.py"],
         [py, "scripts/test_perf_lint.py"],
         [py, "scripts/test_check_nsys_budget.py"],
         [py, "scripts/test_style_scan.py"],

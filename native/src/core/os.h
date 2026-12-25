@@ -50,6 +50,14 @@ struct HostRangeResidency {
   std::size_t committed_bytes = 0;
 };
 
+struct CpuTopology {
+  int logical_cpus = 0;
+  int usable_physical_cores = 0;
+  int cgroup_cpu_quota = 0;
+};
+
+CpuTopology probe_cpu_topology() noexcept;  // dead-wiring-ok: wave-i2-encode-pool
+
 class MappedFile {
  public:
   MappedFile() noexcept;
@@ -332,6 +340,10 @@ CgroupMemCap read_cgroup_v2_mem_at(const std::filesystem::path& proc_cgroup_path
 CgroupMemCap read_cgroup_v1_mem_at(const std::filesystem::path& proc_cgroup_path,
                                    const std::filesystem::path& cgroup_root,
                                    std::size_t host_total_bytes = std::numeric_limits<std::size_t>::max()) noexcept;
+int parse_cgroup_cpu_quota(std::string_view cpu_max_line) noexcept;
+int parse_cgroup_v1_cpu_quota(std::string_view quota_us_text, std::string_view period_us_text) noexcept;
+int read_cgroup_cpu_quota_at(const std::filesystem::path& proc_cgroup_path,
+                             const std::filesystem::path& cgroup_root) noexcept;
 }
 std::size_t host_pin_limit_bytes() noexcept;
 std::size_t host_pin_ceiling_bytes(const HostMemInfo& mem, std::size_t already_pinned_bytes,

@@ -175,7 +175,31 @@ function(tela_library name)
   tela_apply_warnings(${name})
 endfunction()
 
+add_library(tela_utf8proc STATIC third_party/utf8proc/utf8proc.c)
+target_include_directories(tela_utf8proc SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party)
+target_compile_definitions(tela_utf8proc PUBLIC UTF8PROC_STATIC)
+if(MSVC)
+  target_compile_options(tela_utf8proc PRIVATE /w)
+else()
+  target_compile_options(tela_utf8proc PRIVATE -w)
+endif()
+set_target_properties(tela_utf8proc PROPERTIES C_VISIBILITY_PRESET hidden)
+
+add_library(tela_seppia_text STATIC
+  third_party/seppia_text/text/unicode.cpp
+  third_party/seppia_text/text/pretokenize.cpp
+  third_party/seppia_text/seppia_pretokenize_bridge.cpp
+)
+target_include_directories(tela_seppia_text
+  PUBLIC ${PROJECT_SOURCE_DIR}/third_party/seppia_text/include
+  PRIVATE ${PROJECT_SOURCE_DIR}/third_party/seppia_text
+)
+target_link_libraries(tela_seppia_text PRIVATE tela_utf8proc)
+set_target_properties(tela_seppia_text PROPERTIES CXX_VISIBILITY_PRESET hidden)
+tela_apply_warnings(tela_seppia_text)
+
 set(_tela_os_sources
+  src/core/os/cpu.cpp
   src/core/os/mem.cpp
   src/core/os/iommu.cpp
   src/core/os/proc.cpp
@@ -623,7 +647,7 @@ if(TARGET CUDA::nvml)
   target_link_libraries(tela-bench PRIVATE CUDA::nvml)
   file(GLOB_RECURSE tela_vendored CONFIGURE_DEPENDS RELATIVE ${PROJECT_SOURCE_DIR}
     third_party/*.cu third_party/*.cuh third_party/*.cpp third_party/*.cc third_party/*.h third_party/*.hpp third_party/*.inl)
-  list(FILTER tela_vendored EXCLUDE REGEX "^third_party/(nlohmann|cutlass)/")
+  list(FILTER tela_vendored EXCLUDE REGEX "^third_party/(nlohmann|cutlass|utf8proc|seppia_text)/")
   list(APPEND tela_vendored "third_party/cutlass/ (CUTLASS headers: the INT8 GEMM)")
   set(tela_vendored_lines "")
   foreach(path ${tela_vendored})
@@ -749,6 +773,7 @@ if(TELA_TESTS)
   tela_add_test(cpu core_log tests/cpu/core/core_log.cpp tela_core)
   tela_add_test(cpu core_oom_report tests/cpu/core/core_oom_report.cpp tela_core)
   tela_add_test(cpu core_os tests/cpu/core/core_os.cpp tela_core)
+  tela_add_test(cpu os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core)
   tela_add_test(cpu nvml_fault tests/cpu/core/nvml_fault.cpp tela_core)
   tela_add_test(cpu pinned_reserved_ledger tests/cpu/core/pinned_reserved_ledger.cpp tela_core tela_gpu)
   tela_add_test(cpu wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_gpu tela_memory_plan_host)
@@ -835,6 +860,16 @@ if(TELA_TESTS)
   tela_add_test(cpu spill_borrow_complement tests/cpu/gpu/spill_borrow_complement.cpp tela_h3_dit)
   tela_add_test(cpu safetensors_prefix_filter tests/cpu/core/safetensors_prefix_filter.cpp tela_core)
   tela_add_test(cpu tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_common)
+  add_executable(test_seppia_pretokenize_smoke tests/cpu/text/seppia_pretokenize_smoke.cpp)
+  target_link_libraries(test_seppia_pretokenize_smoke PRIVATE tela_seppia_text)
+  tela_apply_warnings(test_seppia_pretokenize_smoke)
+  add_dependencies(tela_cpu_tests test_seppia_pretokenize_smoke)
+  add_test(NAME seppia_pretokenize_smoke COMMAND test_seppia_pretokenize_smoke)
+  if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    set_tests_properties(seppia_pretokenize_smoke PROPERTIES LABELS "cpu" TIMEOUT 180)
+  else()
+    set_tests_properties(seppia_pretokenize_smoke PROPERTIES LABELS "cpu" TIMEOUT 60)
+  endif()
   tela_add_test(cpu regressions_v0518 tests/cpu/models/regressions_v0518.cpp tela_qwen3vl tela_cli_support)
   add_dependencies(test_regressions_v0518 tela-cli)
   tela_add_test(cpu convrot_quant_ssot tests/cpu/kernels/convrot_quant_ssot.cpp tela_common)
