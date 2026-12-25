@@ -1,4 +1,4 @@
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "core/check.h"
 #include "core/heap.h"
 #include "core/os.h"
@@ -297,14 +297,7 @@ void test_unaligned_upload_streamed_both_modes(const fs::path& spill_root, tela:
   tela::SpillSession session(spill_root, k_file_bytes * 2);
   const tela::SpillRange r = session.write_host(payload.data(), payload.size());
 
-  const std::string prev_pin = os::env_var("H3_HOST_PIN_LIMIT_MB");
-  struct PinEnvGuard {
-    std::string prev;
-    ~PinEnvGuard() noexcept {
-      if (prev.empty()) os::unset_env("H3_HOST_PIN_LIMIT_MB");
-      else os::set_env("H3_HOST_PIN_LIMIT_MB", prev.c_str());
-    }
-  } pin_guard{prev_pin};
+  check::EnvGuard pin_guard("H3_HOST_PIN_LIMIT_MB");
 
   for (int mode = 0; mode < 2; ++mode) {
     if (mode == 1) os::set_env("H3_HOST_PIN_LIMIT_MB", "0");

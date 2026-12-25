@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/bf16_support.h"
 #include "core/math.h"
 #include "core/safetensors.h"
 #include "models/h3/options.h"
@@ -23,19 +23,7 @@ using check::require;
 namespace te = tela::text_encoder;
 namespace fs = std::filesystem;
 
-struct TempDir {
-  fs::path path;
-  explicit TempDir(const char* name)
-      : path(fs::temp_directory_path() / (std::string(name) + "_" + std::to_string(os::process_id()))) {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-    fs::create_directories(path);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
-};
+using check::TempDir;
 
 enum class ProbeKind { int8, w4a8, nvfp4_native, nvfp4_comfy, dit };
 
@@ -134,11 +122,11 @@ void test_nvfp4_layout() {
 
 void test_checkpoint_detection() {
   TempDir dir("tela_test_qwen3vl_nvfp4_cpu");
-  const fs::path p_i8 = dir.path / "qwen3vl_i8.safetensors";
-  const fs::path p_w4 = dir.path / "qwen3vl_w4a8.safetensors";
-  const fs::path p_fp4 = dir.path / "qwen3vl_nvfp4.safetensors";
-  const fs::path p_comfy = dir.path / "qwen3vl_comfy_nvfp4.safetensors";
-  const fs::path p_dit = dir.path / "dit.safetensors";
+  const fs::path p_i8 = dir.dir / "qwen3vl_i8.safetensors";
+  const fs::path p_w4 = dir.dir / "qwen3vl_w4a8.safetensors";
+  const fs::path p_fp4 = dir.dir / "qwen3vl_nvfp4.safetensors";
+  const fs::path p_comfy = dir.dir / "qwen3vl_comfy_nvfp4.safetensors";
+  const fs::path p_dit = dir.dir / "dit.safetensors";
   write_probe_ckpt(p_i8, ProbeKind::int8);
   write_probe_ckpt(p_w4, ProbeKind::w4a8);
   write_probe_ckpt(p_fp4, ProbeKind::nvfp4_native);
@@ -197,12 +185,12 @@ void test_int8_embed_tokens() {
   }
 
   TempDir dir("tela_test_qwen3vl_embed_cpu");
-  const fs::path p_bf16 = dir.path / "embed_bf16.safetensors";
-  const fs::path p_i8_2d = dir.path / "embed_i8_2d.safetensors";
-  const fs::path p_i8_1d = dir.path / "embed_i8_1d.safetensors";
-  const fs::path p_i8_0d = dir.path / "embed_i8_0d.safetensors";
-  const fs::path p_i8_1s = dir.path / "embed_i8_1s.safetensors";
-  const fs::path p_bad = dir.path / "embed_bad.safetensors";
+  const fs::path p_bf16 = dir.dir / "embed_bf16.safetensors";
+  const fs::path p_i8_2d = dir.dir / "embed_i8_2d.safetensors";
+  const fs::path p_i8_1d = dir.dir / "embed_i8_1d.safetensors";
+  const fs::path p_i8_0d = dir.dir / "embed_i8_0d.safetensors";
+  const fs::path p_i8_1s = dir.dir / "embed_i8_1s.safetensors";
+  const fs::path p_bad = dir.dir / "embed_bad.safetensors";
   const float scalar_scale = 0.0075f;
 
   using TList = std::vector<std::pair<std::string, TensorView>>;
@@ -359,7 +347,7 @@ void test_nvfp4_profile_gate() {
 
 void test_auto_text_encoder_selection() {
   TempDir dir("tela_test_qwen3vl_auto_select");
-  const fs::path te_dir = dir.path / "text_encoders";
+  const fs::path te_dir = dir.dir / "text_encoders";
   fs::create_directories(te_dir);
   const fs::path p_bf16 = te_dir / model::k_text_bf16_file;
   const fs::path p_i8 = te_dir / model::k_text_int8_file;
@@ -367,40 +355,40 @@ void test_auto_text_encoder_selection() {
   const fs::path p_fp4 = te_dir / model::k_text_nvfp4_file;
   const fs::path p_awq = te_dir / model::k_text_nvfp4_awq_file;
 
-  require(model::find_default_text_encoder(dir.path, true) == model::k_text_int8_file,
+  require(model::find_default_text_encoder(dir.dir, true) == model::k_text_int8_file,
           "empty text_encoders dir falls back to int8 filename");
-  require(model::find_default_text_encoder(dir.path, false) == model::k_text_int8_file,
+  require(model::find_default_text_encoder(dir.dir, false) == model::k_text_int8_file,
           "empty text_encoders dir falls back to int8 filename on non-Blackwell");
 
   write_probe_ckpt(p_bf16, ProbeKind::int8);
-  require(model::find_default_text_encoder(dir.path, true) == p_bf16, "sm120 picks bf16 when only bf16 exists");
-  require(model::find_default_text_encoder(dir.path, false) == p_bf16, "non-sm120 picks bf16 when only bf16 exists");
+  require(model::find_default_text_encoder(dir.dir, true) == p_bf16, "sm120 picks bf16 when only bf16 exists");
+  require(model::find_default_text_encoder(dir.dir, false) == p_bf16, "non-sm120 picks bf16 when only bf16 exists");
 
   write_probe_ckpt(p_fp4, ProbeKind::nvfp4_native);
-  require(model::find_default_text_encoder(dir.path, true) == p_fp4, "sm120 prefers nvfp4 over bf16");
-  require(model::find_default_text_encoder(dir.path, false) == p_fp4, "non-sm120 falls back to nvfp4 over bf16");
+  require(model::find_default_text_encoder(dir.dir, true) == p_fp4, "sm120 prefers nvfp4 over bf16");
+  require(model::find_default_text_encoder(dir.dir, false) == p_fp4, "non-sm120 falls back to nvfp4 over bf16");
 
   write_probe_ckpt(p_awq, ProbeKind::nvfp4_comfy);
-  require(model::find_default_text_encoder(dir.path, true) == p_awq, "sm120 prefers nvfp4_awq over nvfp4");
-  require(model::find_default_text_encoder(dir.path, false) == p_awq, "non-sm120 prefers nvfp4_awq over nvfp4");
+  require(model::find_default_text_encoder(dir.dir, true) == p_awq, "sm120 prefers nvfp4_awq over nvfp4");
+  require(model::find_default_text_encoder(dir.dir, false) == p_awq, "non-sm120 prefers nvfp4_awq over nvfp4");
 
   write_probe_ckpt(p_i8, ProbeKind::int8);
-  require(model::find_default_text_encoder(dir.path, true) == p_awq, "sm120 prefers nvfp4_awq over int8");
-  require(model::find_default_text_encoder(dir.path, false) == p_i8, "non-sm120 prefers native int8 over nvfp4_awq");
+  require(model::find_default_text_encoder(dir.dir, true) == p_awq, "sm120 prefers nvfp4_awq over int8");
+  require(model::find_default_text_encoder(dir.dir, false) == p_i8, "non-sm120 prefers native int8 over nvfp4_awq");
 
   write_probe_ckpt(p_w4, ProbeKind::w4a8);
-  require(model::find_default_text_encoder(dir.path, true) == p_awq, "sm120 prefers nvfp4_awq over w4a8");
-  require(model::find_default_text_encoder(dir.path, false) == p_w4, "non-sm120 prefers w4a8 over int8 and nvfp4_awq");
+  require(model::find_default_text_encoder(dir.dir, true) == p_awq, "sm120 prefers nvfp4_awq over w4a8");
+  require(model::find_default_text_encoder(dir.dir, false) == p_w4, "non-sm120 prefers w4a8 over int8 and nvfp4_awq");
 
   TempDir awq_only("tela_test_qwen3vl_awq_only");
-  fs::create_directories(awq_only.path / "text_encoders");
-  const fs::path only_awq = awq_only.path / "text_encoders" / model::k_text_nvfp4_awq_file;
+  fs::create_directories(awq_only.dir / "text_encoders");
+  const fs::path only_awq = awq_only.dir / "text_encoders" / model::k_text_nvfp4_awq_file;
   write_probe_ckpt(only_awq, ProbeKind::nvfp4_comfy);
-  require(model::find_default_text_encoder(awq_only.path, false) == only_awq,
+  require(model::find_default_text_encoder(awq_only.dir, false) == only_awq,
           "non-sm120 selects nvfp4_awq when w4a8 and int8 are absent");
 
-  const fs::path root_tela = dir.path / "root_tela";
-  const fs::path root_comfy = dir.path / "root_comfy";
+  const fs::path root_tela = dir.dir / "root_tela";
+  const fs::path root_comfy = dir.dir / "root_comfy";
   fs::create_directories(root_tela / "text_encoders");
   fs::create_directories(root_comfy / "text_encoders");
   const parse::ModelRoot roots[2] = {{root_tela, "tela"}, {root_comfy, "comfyui"}};

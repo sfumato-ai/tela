@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/bf16_support.h"
 #include "core/safetensors.h"
 #include "lora/lora.h"
 #include "models/h3/dit.h"

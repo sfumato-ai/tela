@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "core/sha256.h"
@@ -37,25 +37,14 @@ void write_f32_shard(const fs::path& path, const std::vector<std::pair<std::stri
   write_safetensors(path, views);
 }
 
-struct TempDir {
-  fs::path path;
-  explicit TempDir(const char* name) : path(check::scratch(name)) {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-    fs::create_directories(path);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
-};
+using check::TempDir;
 
 
 void test_safetensors_sharded() {
   TempDir root("safetensors_sharded_test");
 
   {
-    const fs::path single_dir = root.path / "single";
+    const fs::path single_dir = root.dir / "single";
     const fs::path single_file = single_dir / "model.safetensors";
     write_f32_shard(single_file, {{"a", {1.f, 2.f, 3.f, 4.f}}});
 
@@ -78,7 +67,7 @@ void test_safetensors_sharded() {
   }
 
   {
-    const fs::path sharded_dir = root.path / "sharded";
+    const fs::path sharded_dir = root.dir / "sharded";
     const std::vector<float> v0 = {10.f, 20.f, 30.f};
     const std::vector<float> v1 = {40.f, 50.f};
     const std::vector<float> v2 = {60.f, 70.f, 80.f, 90.f};
@@ -133,7 +122,7 @@ void test_safetensors_sharded() {
   }
 
   {
-    const fs::path pipe_root = root.path / "hf_pipeline";
+    const fs::path pipe_root = root.dir / "hf_pipeline";
     const fs::path tx_dir = pipe_root / "transformer";
     write_f32_shard(tx_dir / "diffusion_pytorch_model-00001-of-00002.safetensors", {{"w0", {1.f}}});
     write_f32_shard(tx_dir / "diffusion_pytorch_model-00002-of-00002.safetensors", {{"w1", {2.f}}});
@@ -150,21 +139,21 @@ void test_safetensors_sharded() {
   }
 
   {
-    const fs::path neg = root.path / "neg_escape";
+    const fs::path neg = root.dir / "neg_escape";
     write_text_file(neg / "model.safetensors.index.json",
                     R"({"weight_map": {"a": "../escape.safetensors"}})");
     check::require(!check::error_of([&] { Safetensors s(neg); }).empty(), "path traversal throws");
   }
 
   {
-    const fs::path neg = root.path / "neg_missing";
+    const fs::path neg = root.dir / "neg_missing";
     write_text_file(neg / "model.safetensors.index.json",
                     R"({"weight_map": {"a": "missing.safetensors"}})");
     check::require(!check::error_of([&] { Safetensors s(neg); }).empty(), "missing shard throws");
   }
 
   {
-    const fs::path neg = root.path / "neg_dup";
+    const fs::path neg = root.dir / "neg_dup";
     write_f32_shard(neg / "s1.safetensors", {{"dup", {1.f}}});
     write_f32_shard(neg / "s2.safetensors", {{"dup", {2.f}}});
     write_text_file(neg / "model.safetensors.index.json",
@@ -173,7 +162,7 @@ void test_safetensors_sharded() {
   }
 
   {
-    const fs::path neg = root.path / "neg_mismatch";
+    const fs::path neg = root.dir / "neg_mismatch";
     write_f32_shard(neg / "s1.safetensors", {{"a", {1.f}}});
     write_f32_shard(neg / "s2.safetensors", {{"b", {2.f}}});
     write_text_file(neg / "model.safetensors.index.json",
@@ -187,7 +176,7 @@ void test_safetensors_errors() {
                  "a missing file throws");
 
   TempDir root("safetensors_errors_test");
-  const fs::path overflow = root.path / "overflow.safetensors";
+  const fs::path overflow = root.dir / "overflow.safetensors";
   const std::string hdr = R"({"bad":{"dtype":"I8","shape":[4294967296,4294967296],"data_offsets":[0,0]}})";
   const std::uint64_t n = hdr.size();
   std::FILE* fp = os::open_file_write(overflow);
@@ -196,7 +185,7 @@ void test_safetensors_errors() {
   std::fclose(fp);
   check::require(!check::error_of([&] { Safetensors bad(overflow); }).empty(), "shape overflow throws");
 
-  const fs::path synth = root.path / "synth_roundtrip.safetensors";
+  const fs::path synth = root.dir / "synth_roundtrip.safetensors";
   std::byte odd[3] = {std::byte{1}, std::byte{2}, std::byte{3}};
   std::uint16_t f16_vals[4] = {0x3c00, 0x4000, 0x4200, 0x4400};
   float f32_vals[3] = {1.5f, -2.25f, 3.75f};

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "synth_safetensors.h"
-#include "test_gpu_utils.h"
+#include "common/synth_safetensors.h"
+#include "common/gpu_support.h"
 
 #include <array>
 #include <cmath>

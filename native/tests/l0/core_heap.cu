@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "core/check.h"
 #include "core/heap.h"
 #include "core/pinned_uploader.h"
@@ -189,17 +189,7 @@ void test_partial_residency(std::mt19937& random) {
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
-struct EnvGuard {
-  const char* name;
-  std::string prev;
-  explicit EnvGuard(const char* key) : name(key), prev(tela::os::env_var(key)) {}
-  ~EnvGuard() noexcept {
-    if (prev.empty()) tela::os::unset_env(name);
-    else tela::os::set_env(name, prev.c_str());
-  }
-  EnvGuard(const EnvGuard&) = delete;
-  EnvGuard& operator=(const EnvGuard&) = delete;
-};
+using check::EnvGuard;
 
 bool has_perf_note(const char* key, const char* reason = nullptr) {
   const tela::perf::Snapshot snap = tela::perf::state().snapshot();

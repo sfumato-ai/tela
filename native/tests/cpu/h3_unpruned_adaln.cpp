@@ -1,5 +1,5 @@
-#include "check.h"
-#include "synth_safetensors.h"
+#include "common/bf16_support.h"
+#include "common/synth_safetensors.h"
 
 #include "lora/lora.h"
 #include "models/common/quantize.h"

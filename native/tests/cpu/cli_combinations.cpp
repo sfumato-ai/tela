@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "models/h3/options.h"
@@ -115,14 +115,7 @@ void write_stub_ckpt(const fs::path& path) {
 }
 
 std::pair<int, std::string> run_tela(const fs::path& bin, const std::vector<std::string>& args) {
-  std::vector<std::string> argv;
-  argv.reserve(args.size() + 1);
-  argv.push_back(bin.string());
-  argv.insert(argv.end(), args.begin(), args.end());
-  tela::os::Process proc(argv, false, true, true);
-  const std::vector<std::uint8_t> raw = proc.read_all();
-  const int code = proc.finish();
-  return {code, std::string(raw.begin(), raw.end())};
+  return check::run_cli_subprocess(bin, args);
 }
 
 void test_hybrid_keyframes_and_pins() {

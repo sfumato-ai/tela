@@ -1,15 +1,10 @@
-#include "check.h"
+#include "common/bf16_support.h"
 #include "engine/media.h"
 #include "models/h3/cache.h"
 #include "models/h3/request.h"
 #include "models/h3/stages.h"
 
 
-#ifdef _WIN32
-#include <io.h>
-#else
-#include <unistd.h>
-#endif
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -118,35 +113,7 @@ engine::Encoders stand_ins(Counts& counts) {
 }
 
 std::string logged(const std::function<void()>& call) {
-  const fs::path file = check::scratch("cache.log");
-#ifdef _WIN32
-  auto fd_dup = _dup;
-  auto fd_dup2 = _dup2;
-  auto fd_close = _close;
-  auto fd_fileno = _fileno;
-#else
-  auto fd_dup = ::dup;
-  auto fd_dup2 = ::dup2;
-  auto fd_close = ::close;
-  auto fd_fileno = ::fileno;
-#endif
-  const int saved = fd_dup(2);
-  std::FILE* out = std::fopen(file.string().c_str(), "w");
-  fd_dup2(fd_fileno(out), 2);
-  try {
-    call();
-  } catch (...) {
-    fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
-    throw;
-  }
-  fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
-  std::string text;
-  {
-    std::ifstream in(file);
-    text.assign((std::istreambuf_iterator<char>(in)), {});
-  }
-  fs::remove(file);
-  return text;
+  return check::capture_stderr(check::scratch("cache.log"), call);
 }
 
 std::string bytes_of(const model::Request& request) {

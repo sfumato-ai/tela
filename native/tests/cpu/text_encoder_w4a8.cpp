@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/bf16_support.h"
 #include "core/safetensors.h"
 #include "models/h3/options.h"
 #include "models/qwen3vl/qwen3vl.h"
@@ -243,16 +243,10 @@ void check_w4_tight_ram_spill_and_cache_mmap() {
   }
   write_safetensors(ckpt_path, tensors);
 
-  const std::string prev_cache = os::env_var("TELA_CACHE");
-  struct EnvGuard {
-    std::string prev_cache;
-    ~EnvGuard() noexcept {
-      os::clear_host_ram_budget_bytes();
-      if (prev_cache.empty()) os::unset_env("TELA_CACHE");
-      else os::set_env("TELA_CACHE", prev_cache.c_str());
-    }
-  } env_guard{prev_cache};
-  os::set_env("TELA_CACHE", cache_dir.string().c_str());
+  const check::EnvGuard env_guard("TELA_CACHE", cache_dir.string());
+  struct RamBudgetGuard {
+    ~RamBudgetGuard() noexcept { os::clear_host_ram_budget_bytes(); }
+  } ram_budget_guard;
 
   const Safetensors st(ckpt_path);
 

@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "models/h3/audio_vae.h"
 
 #include <cmath>

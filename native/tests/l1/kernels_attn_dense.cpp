@@ -1,10 +1,10 @@
-#include "attn_oracle.h"
+#include "common/attn_oracle.h"
 #include "core/check.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "gpu/profile.h"
 #include "kernels/attn/phases.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_bf16.h>
 

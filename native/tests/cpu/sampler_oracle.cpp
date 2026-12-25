@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/parse.h"
 #include "models/common/sampler.h"
 #include "models/h3/dit.h"

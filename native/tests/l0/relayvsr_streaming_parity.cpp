@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/bf16_support.h"
 
 #include "core/check.h"
 #include "core/cuda_raii.h"

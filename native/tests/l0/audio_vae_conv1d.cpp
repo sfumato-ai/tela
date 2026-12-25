@@ -1,9 +1,9 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "kernels/conv/conv1d.h"
 #include "models/h3/kernels/audio_vae_kernels.cuh"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_runtime.h>
 

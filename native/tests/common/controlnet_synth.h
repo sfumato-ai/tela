@@ -1,6 +1,6 @@
 #pragma once
 
-#include "synth_safetensors.h"
+#include "common/synth_safetensors.h"
 #include "models/h3/dit.h"
 
 #include <algorithm>

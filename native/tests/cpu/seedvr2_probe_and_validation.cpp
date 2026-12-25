@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 
 #include "core/parse.h"
 #include "core/safetensors.h"
@@ -26,21 +26,7 @@ using check::require;
 using namespace tela;
 using namespace tela::models::seedvr2;
 
-struct TempDir {
-  fs::path dir;
-  explicit TempDir(const char* name) {
-    dir = fs::temp_directory_path() /
-          (std::string("tela_test_") + name + "_" +
-           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
+using check::TempDir;
 
 struct TensorBuf {
   std::string name;

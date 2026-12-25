@@ -1,5 +1,5 @@
 #include "models/common/liteca.h"
-#include "check.h"
+#include "common/test_support.h"
 
 #include <cmath>
 #include <iostream>

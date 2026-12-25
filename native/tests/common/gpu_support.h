@@ -1,10 +1,10 @@
 #pragma once
 
-#include "check.h"
+#include "common/bf16_support.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/ring.h"
-#include "int8_oracle.h"
+#include "common/int8_oracle.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 

@@ -5,7 +5,7 @@
 #include "models/h3/dit_sampler.h"
 #include "models/h3/dit_sampler_internal.h"
 #include "plan/plan.h"
-#include "check.h"
+#include "common/test_support.h"
 
 #include <array>
 #include <iostream>

@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "models/h3/dit_spectral.h"
 #include "models/h3/layout.h"
 

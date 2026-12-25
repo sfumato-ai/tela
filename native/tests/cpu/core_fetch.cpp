@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/fetch.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -25,18 +25,7 @@ void write_stub_file(const fs::path& path, std::string_view bytes) {
   require(wrote == bytes.size() && closed == 0, "write stub file failed");
 }
 
-struct ScopedEnv {
-  std::string name;
-  std::string prev;
-  ScopedEnv(std::string key, const char* value) : name(std::move(key)), prev(tela::os::env_var(name.c_str())) {
-    if (value) tela::os::set_env(name.c_str(), value);
-    else tela::os::unset_env(name.c_str());
-  }
-  ~ScopedEnv() noexcept {
-    if (prev.empty()) tela::os::unset_env(name.c_str());
-    else tela::os::set_env(name.c_str(), prev.c_str());
-  }
-};
+using ScopedEnv = check::EnvGuard;
 
 void test_is_url_and_parse_hf() {
   require(fetch::is_url("https://huggingface.co/org/repo/resolve/main/m.safetensors"), "https is_url");

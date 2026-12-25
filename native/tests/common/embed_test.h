@@ -13,7 +13,7 @@
 
 #include "core/check.h"
 #include "core/safetensors.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 namespace embed_test {
 

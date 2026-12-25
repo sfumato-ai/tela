@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 
 #include "render_spec.h"
 #include "core/spill_file.h"
@@ -21,21 +21,7 @@ using check::error_of;
 using check::require;
 using namespace tela;
 
-struct TempDir {
-  fs::path dir;
-  explicit TempDir(const char* name) {
-    dir = fs::temp_directory_path() /
-          (std::string("tela_test_") + name + "_" +
-           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
+using check::TempDir;
 
 void test_parse_upscaler_spec_paths() {
   // Linux absolute paths in BOTH checkpoint and :vae=

@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/perf.h"
@@ -174,18 +174,7 @@ RawHttpReply http_raw_exchange(const std::string& host, int port, std::string_vi
   return out;
 }
 
-struct TempDir {
-  fs::path dir;
-  explicit TempDir(const std::string& tag)
-      : dir(fs::temp_directory_path() /
-            (tag + "_" + std::to_string(os::process_id()) + "_" + std::to_string(cli::random_seed()))) {
-    fs::create_directories(dir);
-  }
-  ~TempDir() noexcept {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
+using check::TempDir;
 
 void write_bytes_file(const fs::path& path, const std::vector<std::byte>& data) {
   std::FILE* fp = os::open_file_write(path);

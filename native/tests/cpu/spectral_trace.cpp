@@ -1,11 +1,11 @@
-#include "check.h"
+#include "common/bf16_support.h"
 #include "core/math.h"
 #include "kernels/attn/chunked.h"
 #include "kernels/attn/spark/reblock.h"
 #include "models/common/spectral.h"
 #include "models/h3/dit_spectral.h"
 #include "models/h3/pack.h"
-#include "spectral_oracle.h"
+#include "common/spectral_oracle.h"
 
 #include <algorithm>
 #include <array>

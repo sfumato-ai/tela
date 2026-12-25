@@ -1,9 +1,9 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "gpu/profile.h"
 #include "models/h3/prompt_format.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <algorithm>
 #include <chrono>

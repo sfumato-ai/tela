@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "tela/engine.h"
 #include "tela/w4a4_c.h"
 

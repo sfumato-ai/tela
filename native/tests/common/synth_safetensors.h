@@ -1,6 +1,6 @@
 #pragma once
 
-#include "check.h"
+#include "common/bf16_support.h"
 #include "core/os.h"
 #include "core/safetensors.h"
 

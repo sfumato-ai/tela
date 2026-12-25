@@ -1,4 +1,5 @@
-#include "check.h"
+#include "common/test_support.h"
+#include "core/check.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
@@ -3038,39 +3039,7 @@ int main(int argc, char** argv) {
 
         {
           auto capture_stderr = [&](const std::function<void()>& fn) {
-            const fs::path log_file = scratch / "stderr_capture.log";
-#ifdef _WIN32
-            auto fd_dup = _dup;
-            auto fd_dup2 = _dup2;
-            auto fd_close = _close;
-            auto fd_fileno = _fileno;
-#else
-            auto fd_dup = ::dup;
-            auto fd_dup2 = ::dup2;
-            auto fd_close = ::close;
-            auto fd_fileno = ::fileno;
-#endif
-            std::fflush(stderr);
-            const int saved = fd_dup(2);
-            std::FILE* out = std::fopen(log_file.string().c_str(), "w");
-            require(out != nullptr && saved >= 0, "stderr capture open");
-            fd_dup2(fd_fileno(out), 2);
-            try {
-              fn();
-            } catch (...) {
-              std::fflush(stderr);
-              fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
-              throw;
-            }
-            std::fflush(stderr);
-            fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
-            std::string text;
-            {
-              std::ifstream in(log_file);
-              text.assign((std::istreambuf_iterator<char>(in)), {});
-            }
-            fs::remove(log_file);
-            return text;
+            return check::capture_stderr(scratch / "stderr_capture.log", fn);
           };
 
           auto count_substr = [](std::string_view hay, std::string_view needle) {

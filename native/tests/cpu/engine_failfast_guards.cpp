@@ -1,5 +1,5 @@
-#include "check.h"
-#include "controlnet_synth.h"
+#include "common/test_support.h"
+#include "common/controlnet_synth.h"
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
@@ -25,19 +25,7 @@ using check::require;
 
 namespace {
 
-struct TempDir {
-  fs::path dir;
-  explicit TempDir(const char* tag)
-      : dir(fs::temp_directory_path() / (std::string(tag) + "_" + std::to_string(os::process_id()))) {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-  }
-  ~TempDir() noexcept {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
+using check::TempDir;
 
 std::string touch(const fs::path& p) {
   std::ofstream(p) << "x";

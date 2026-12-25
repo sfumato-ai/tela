@@ -1,4 +1,5 @@
-#include "check.h"
+#include "common/test_support.h"
+#include "core/check.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/safetensors.h"
@@ -56,18 +57,7 @@ bool has_ffmpeg() {
 
 namespace {
 
-struct TempDir {
-  fs::path dir;
-  explicit TempDir(const std::string& tag)
-      : dir(fs::temp_directory_path() /
-            (tag + "_" + std::to_string(os::process_id()) + "_" + std::to_string(cli::random_seed()))) {
-    fs::create_directories(dir);
-  }
-  ~TempDir() noexcept {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
+using check::TempDir;
 
 void write_bytes(const fs::path& p, std::string_view data) {
   if (p.has_parent_path()) fs::create_directories(p.parent_path());

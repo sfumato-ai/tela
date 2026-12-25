@@ -1,6 +1,6 @@
 #pragma once
 
-#include "check.h"
+#include "common/bf16_support.h"
 #include "core/safetensors.h"
 
 #include <nlohmann/json.hpp>

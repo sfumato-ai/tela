@@ -1,7 +1,7 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/os.h"
 #include "core/safetensors.h"
-#include "synth_safetensors.h"
+#include "common/synth_safetensors.h"
 
 #include <cstdint>
 #include <cstring>

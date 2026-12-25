@@ -1,4 +1,4 @@
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 #include "../text_encoder_test.h"
 #include "core/check.h"
 #include "core/ring.h"

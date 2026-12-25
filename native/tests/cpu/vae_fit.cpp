@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "models/common/vram.h"
 #include "models/h3/video_vae.h"
 

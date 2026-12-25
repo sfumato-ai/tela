@@ -2,7 +2,7 @@
 
 #include "core/cast.cuh"
 #include "core/safetensors.h"
-#include "synth_safetensors.h"
+#include "common/synth_safetensors.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

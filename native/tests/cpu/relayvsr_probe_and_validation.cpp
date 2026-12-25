@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 
 #include "core/os.h"
 #include "core/safetensors.h"
@@ -20,21 +20,7 @@ using check::require;
 using namespace tela;
 using namespace tela::models::relayvsr;
 
-struct TempDir {
-  fs::path dir;
-  explicit TempDir(const char* name) {
-    dir = fs::temp_directory_path() /
-          (std::string("tela_relayvsr_test_") + name + "_" +
-           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
+using check::TempDir;
 
 void write_synthetic_dit(const fs::path& path, const std::string& pfx, int upscale_factor, bool int8_mode,
                          const std::string& quant_json = R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})") {

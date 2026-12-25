@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "doctor.h"
 #include "engine/options.h"
 #include "models/h3/options.h"

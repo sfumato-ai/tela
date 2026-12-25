@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/os.h"
 #include "core/parse.h"

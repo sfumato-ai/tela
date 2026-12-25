@@ -5,7 +5,7 @@
 #include <regex>
 #include <string>
 
-#include "check.h"
+#include "common/test_support.h"
 #include "engine/banner.h"
 #include "tela/engine.h"
 

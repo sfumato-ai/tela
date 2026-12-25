@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "output_name.h"
 #include "serve.h"
 

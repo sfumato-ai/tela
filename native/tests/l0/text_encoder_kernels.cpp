@@ -1,11 +1,11 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "kernels/linear/linear.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/qwen3vl/tokens.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cmath>
 #include <cstdint>

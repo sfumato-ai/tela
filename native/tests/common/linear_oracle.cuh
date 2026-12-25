@@ -7,7 +7,7 @@
 #include <cstddef>
 
 #include "core/check.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 namespace oracle {
 

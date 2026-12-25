@@ -1,9 +1,9 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
-#include "int8_oracle.h"
+#include "common/int8_oracle.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <algorithm>
 #include <cmath>

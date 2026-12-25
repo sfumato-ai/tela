@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/bf16_support.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/safetensors.h"
@@ -32,17 +32,7 @@ namespace fs = std::filesystem;
 namespace te = tela::text_encoder;
 namespace nv = tela::linear::nvfp4;
 
-struct EnvGuard {
-  std::string name;
-  std::string prev;
-  explicit EnvGuard(const char* key) : name(key), prev(os::env_var(key)) {}
-  ~EnvGuard() noexcept {
-    if (prev.empty()) os::unset_env(name.c_str());
-    else os::set_env(name.c_str(), prev.c_str());
-  }
-  EnvGuard(const EnvGuard&) = delete;
-  EnvGuard& operator=(const EnvGuard&) = delete;
-};
+using check::EnvGuard;
 
 struct RamBudgetGuard {
   ~RamBudgetGuard() noexcept { os::clear_host_ram_budget_bytes(); }

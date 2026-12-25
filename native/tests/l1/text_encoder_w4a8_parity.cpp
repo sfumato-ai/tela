@@ -1,11 +1,11 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "models/common/hessian.h"
 #include "models/h3/prompt_format.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <algorithm>
 #include <chrono>
@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -148,20 +149,15 @@ std::vector<te::Clip> calib_clips() {
 }
 
 bool load_ppm_rgb(const fs::path& path, int& w, int& h, std::vector<std::uint8_t>& rgb) {
-  std::FILE* fp = std::fopen(path.string().c_str(), "rb");
-  if (!fp) return false;
-  char magic[3] = {};
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::string magic;
   int maxv = 0;
-  if (std::fscanf(fp, "%2s %d %d %d", magic, &w, &h, &maxv) != 4 || std::string(magic) != "P6" || maxv != 255 ||
-      w <= 0 || h <= 0) {
-    std::fclose(fp);
-    return false;
-  }
-  (void)std::fgetc(fp);
+  if (!(in >> magic >> w >> h >> maxv) || magic != "P6" || maxv != 255 || w <= 0 || h <= 0) return false;
+  (void)in.get();
   rgb.resize(std::size_t(w) * h * 3);
-  const bool ok = std::fread(rgb.data(), 1, rgb.size(), fp) == rgb.size();
-  std::fclose(fp);
-  return ok;
+  in.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+  return static_cast<std::size_t>(in.gcount()) == rgb.size();
 }
 
 struct CalibCaptureCtx {

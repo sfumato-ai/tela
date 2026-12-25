@@ -1,10 +1,10 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/os.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "nvfp4_oracle.h"
-#include "test_gpu_utils.h"
+#include "common/nvfp4_oracle.h"
+#include "common/gpu_support.h"
 
 #include <cmath>
 #include <cstdio>

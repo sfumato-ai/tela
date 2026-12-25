@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/heap.h"
 #include "core/os.h"
 #include "core/pinned_uploader.h"

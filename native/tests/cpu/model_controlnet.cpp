@@ -1,5 +1,5 @@
-#include "check.h"
-#include "controlnet_synth.h"
+#include "common/test_support.h"
+#include "common/controlnet_synth.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "engine/options.h"

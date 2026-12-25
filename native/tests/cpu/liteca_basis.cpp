@@ -1,5 +1,5 @@
 #include "models/common/liteca.h"
-#include "check.h"
+#include "common/bf16_support.h"
 
 #include <cuda_fp16.h>
 

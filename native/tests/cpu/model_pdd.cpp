@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/bf16_support.h"
 #include "core/safetensors.h"
 #include "engine/inpaint.h"
 #include "models/h3/options.h"
@@ -237,10 +237,7 @@ int main() {
     {
       const check::ScratchDir tmp("img_vae_pref");
       fs::create_directories(tmp.dir / "vae");
-      const auto touch = [](const fs::path& p) {
-        std::FILE* f = std::fopen(p.string().c_str(), "wb");
-        if (f) std::fclose(f);
-      };
+      const auto touch = [](const fs::path& p) { check::write_text(p, ""); };
       touch(tmp.dir / "vae" / model::k_minimax_image_vae_file);
       require(model::find_default_image_vae(tmp.dir).filename() == model::k_minimax_image_vae_file,
               "falls back to official minimax_h3_image_vae_fp16 when ostris is absent");

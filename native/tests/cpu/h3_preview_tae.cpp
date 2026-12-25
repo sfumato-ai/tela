@@ -1,11 +1,11 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "cli.h"
 #include "core/fetch.h"
 #include "core/os.h"
 #include "models/h3/options.h"
 #include "models/h3/tae.h"
 #include "render_spec.h"
-#include "synth_safetensors.h"
+#include "common/synth_safetensors.h"
 #include "tela/engine.h"
 
 #include <algorithm>

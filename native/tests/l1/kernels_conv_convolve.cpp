@@ -1,8 +1,8 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/check.h"
 #include "core/parse.h"
 #include "kernels/conv/conv.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <nlohmann/json.hpp>
 

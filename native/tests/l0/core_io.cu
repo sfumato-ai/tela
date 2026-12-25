@@ -1,11 +1,11 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/heap.h"
 #include "core/os.h"
 #include "core/pinned_uploader.h"
-#include "test_gpu_utils.h"
+#include "common/gpu_support.h"
 
 #include <cuda_runtime.h>
 
@@ -31,22 +31,7 @@ namespace os = tela::os;
 
 namespace {
 
-struct EnvRestore {
-  std::string key;
-  std::string prev;
-  bool had = false;
-  explicit EnvRestore(const char* k) : key(k) {
-    const std::string v = os::env_var(k);
-    if (!v.empty()) {
-      prev = v;
-      had = true;
-    }
-  }
-  ~EnvRestore() {
-    if (had) os::set_env(key.c_str(), prev.c_str());
-    else os::unset_env(key.c_str());
-  }
-};
+using EnvRestore = check::EnvGuard;
 
 fs::path io_scratch_dir() {
 #ifndef _WIN32

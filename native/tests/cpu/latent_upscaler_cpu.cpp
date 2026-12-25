@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/bf16_support.h"
 
 #include "core/parse.h"
 #include "core/safetensors.h"
@@ -42,21 +42,7 @@ using check::error_of;
 using check::require;
 using namespace tela;
 
-struct TempDir {
-  fs::path dir;
-  explicit TempDir(const char* name) {
-    dir = fs::temp_directory_path() /
-          (std::string("tela_lu_cpu_") + name + "_" +
-           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
+using check::TempDir;
 
 void write_synthetic_upscaler(const fs::path& path, Dtype dt, int c = 64, int emb = 16, int kt = 5,
                               bool corrupt_missing = false, bool with_spatial_residual = false,

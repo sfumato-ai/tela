@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/bf16_support.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/sha256.h"
@@ -27,18 +27,7 @@ namespace fs = std::filesystem;
 using namespace tela;
 using check::require;
 
-struct ScratchDir {
-  fs::path dir;
-  explicit ScratchDir(const char* name) : dir(check::scratch(name)) {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-  }
-  ~ScratchDir() noexcept {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
+using check::ScratchDir;
 
 void write_raw(const fs::path& p, const void* data, std::size_t bytes) {
   fs::create_directories(p.parent_path());

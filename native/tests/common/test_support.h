@@ -1,12 +1,7 @@
 #pragma once
 
-#include "core/check.h"
 #include "core/os.h"
 #include "core/parse.h"
-#include "core/safetensors.h"
-
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
 
 #ifdef _WIN32
 #include <io.h>
@@ -14,6 +9,9 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace check {
@@ -47,6 +46,27 @@ inline std::string error_of(auto&& call) {
   return "";
 }
 
+struct SplitMix64 {
+  std::uint64_t state = 0x9e3779b97f4a7c15ULL;
+
+  explicit constexpr SplitMix64(std::uint64_t seed = 0x9e3779b97f4a7c15ULL) noexcept : state(seed) {}
+
+  constexpr std::uint64_t next_u64() noexcept {
+    std::uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+  }
+
+  double uniform() noexcept { return static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0); }
+
+  double gaussian() noexcept {
+    const double u1 = std::max(uniform(), 1e-12);
+    const double u2 = uniform();
+    return std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2);
+  }
+};
+
 class EnvGuard {
  public:
   explicit EnvGuard(const char* name, std::string value = "") : name_(name) {
@@ -55,7 +75,8 @@ class EnvGuard {
     if (value.empty()) tela::os::unset_env(name);
     else tela::os::set_env(name, value.c_str());
   }
-  ~EnvGuard() {
+  EnvGuard(const char* name, const char* value) : EnvGuard(name, value ? std::string(value) : std::string{}) {}
+  ~EnvGuard() noexcept {
     if (had_prev_) tela::os::set_env(name_.c_str(), prev_.c_str());
     else tela::os::unset_env(name_.c_str());
   }
@@ -82,7 +103,11 @@ inline std::filesystem::path data(const std::filesystem::path& relative) {
 }
 
 inline std::filesystem::path repo(const std::filesystem::path& relative) {
-  return std::filesystem::weakly_canonical(std::filesystem::path(__FILE__)).parent_path().parent_path().parent_path() /
+  return std::filesystem::weakly_canonical(std::filesystem::path(__FILE__))
+             .parent_path()
+             .parent_path()
+             .parent_path()
+             .parent_path() /
          relative;
 }
 
@@ -94,47 +119,13 @@ inline std::filesystem::path models_dir() {
 
 inline std::filesystem::path model(const std::filesystem::path& relative) {
   const std::filesystem::path root = models_dir();
-  if (root.empty()) throw Skip{"models dir not found (set TELA_MODELS / H3_MODELS or populate ~/.tela/models; needed " + relative.string() + ")"};
+  if (root.empty()) {
+    throw Skip{"models dir not found (set TELA_MODELS / H3_MODELS or populate ~/.tela/models; needed " +
+               relative.string() + ")"};
+  }
   const std::filesystem::path path = root / relative;
   if (!std::filesystem::exists(path)) throw Skip{"missing " + path.string()};
   return path;
-}
-
-template <class T>
-inline double scalar_f64(const T& v) {
-  if constexpr (std::is_same_v<T, __nv_bfloat16>) return static_cast<double>(__bfloat162float(v));
-  else if constexpr (std::is_same_v<T, __half>) return static_cast<double>(__half2float(v));
-  else return static_cast<double>(v);
-}
-
-template <class A, class B>
-inline double rel_l2(const A* got, const B* want, std::size_t n) {
-  double diff = 0.0, norm = 0.0;
-  for (std::size_t i = 0; i < n; ++i) {
-    const double a = scalar_f64(got[i]), b = scalar_f64(want[i]), d = a - b;
-    diff += d * d;
-    norm += b * b;
-  }
-  return norm > 0.0 ? std::sqrt(diff / norm) : std::sqrt(diff);
-}
-
-template <class A, class B>
-inline double rel_l2(const std::vector<A>& got, const std::vector<B>& want) {
-  require(got.size() == want.size(), "rel_l2: size mismatch");
-  return rel_l2(got.data(), want.data(), want.size());
-}
-
-template <class T>
-std::vector<T> read(const tela::Safetensors& file, const std::string& name) {
-  using tela::Dtype;
-  constexpr Dtype dtype = std::is_same_v<T, float> ? Dtype::f32 : std::is_same_v<T, double> ? Dtype::f64
-                        : std::is_same_v<T, __nv_bfloat16> ? Dtype::bf16 : std::is_same_v<T, __half> ? Dtype::f16
-                        : std::is_same_v<T, std::int8_t> ? Dtype::i8 : std::is_same_v<T, std::int32_t> ? Dtype::i32 : std::is_same_v<T, std::int64_t> ? Dtype::i64 : Dtype::u8;
-  const tela::TensorView& view = file.at(name);
-  require(view.dtype == dtype, name + ": not the dtype the test reads it as");
-  std::vector<T> out(view.bytes / sizeof(T));
-  std::memcpy(out.data(), view.data, view.bytes);
-  return out;
 }
 
 inline void write_text(const std::filesystem::path& path, std::string_view content) {
@@ -146,8 +137,27 @@ inline void write_text(const std::filesystem::path& path, std::string_view conte
   require(std::fclose(fp) == 0, "fclose failed: " + path.string());
 }
 
+inline std::pair<int, std::string> run_cli_subprocess(const std::filesystem::path& bin,
+                                                      const std::vector<std::string>& args) {
+  std::vector<std::string> argv;
+  argv.reserve(args.size() + 1);
+  argv.push_back(tela::parse::utf8_from_path(bin));
+  argv.insert(argv.end(), args.begin(), args.end());
+  tela::os::Process proc(argv, false, true, true);
+  const std::vector<std::uint8_t> raw = proc.read_all();
+  const int code = proc.finish();
+  return {code, std::string(raw.begin(), raw.end())};
+}
+
 template <class Fn>
 inline std::string capture_stderr(const std::filesystem::path& log_file, Fn&& fn) {
+  auto defer = [](auto f) {
+    struct ScopeExit {
+      decltype(f) cleanup;
+      ~ScopeExit() noexcept { cleanup(); }
+    };
+    return ScopeExit{std::move(f)};
+  };
   if (!log_file.parent_path().empty()) std::filesystem::create_directories(log_file.parent_path());
 #ifdef _WIN32
   auto fd_dup = _dup;
@@ -160,23 +170,23 @@ inline std::string capture_stderr(const std::filesystem::path& log_file, Fn&& fn
   auto fd_close = ::close;
   auto fd_fileno = ::fileno;
 #endif
-  const tela::ScopeGuard remove_file{[&] {
+  const auto remove_file = defer([&] {
     std::error_code ec;
     std::filesystem::remove(log_file, ec);
-  }};
+  });
   {
     std::fflush(stderr);
     const int saved = fd_dup(2);
     require(saved >= 0, "stderr dup(2) failed");
-    const tela::ScopeGuard close_saved{[&] { fd_close(saved); }};
+    const auto close_saved = defer([&] { fd_close(saved); });
     std::FILE* out = tela::os::open_file_write(log_file);
     require(out != nullptr, "stderr capture open: " + log_file.string());
-    const tela::ScopeGuard close_out{[&] { std::fclose(out); }};
+    const auto close_out = defer([&] { std::fclose(out); });
     require(fd_dup2(fd_fileno(out), 2) >= 0, "stderr dup2 failed");
-    const tela::ScopeGuard restore_fd{[&] {
+    const auto restore_fd = defer([&] {
       std::fflush(stderr);
       fd_dup2(saved, 2);
-    }};
+    });
     fn();
   }
   std::ifstream in(log_file, std::ios::binary);
@@ -200,21 +210,51 @@ inline std::filesystem::path disk_scratch(const std::string& name) {
   return scratch(name);
 }
 
-class ScratchDir {
+class TempDir {
  public:
   std::filesystem::path dir;
 
-  explicit ScratchDir(const std::string& suffix) : dir(scratch(suffix)) {
+  explicit TempDir(std::string_view prefix = "tela_test", const std::filesystem::path& base_dir = {}) {
+    static std::atomic<std::uint64_t> seq{0};
+    const std::uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
+    const std::filesystem::path root = base_dir.empty() ? std::filesystem::temp_directory_path() : base_dir;
+    dir = root / (std::string(prefix) + "_" + std::to_string(tela::os::process_id()) + "_" + std::to_string(id));
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir);
   }
-  ~ScratchDir() {
+  ~TempDir() noexcept {
+    std::error_code ec;
+    if (!dir.empty()) std::filesystem::remove_all(dir, ec);
+  }
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+
+  const std::filesystem::path& path() const noexcept { return dir; }
+  std::filesystem::path child(std::string_view name) const { return dir / name; }
+};
+
+class ScratchDir {
+ public:
+  std::filesystem::path dir;
+
+  explicit ScratchDir(const std::string& suffix) {
+    static std::atomic<std::uint64_t> seq{0};
+    const std::uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
+    dir = scratch(suffix + "-" + std::to_string(id));
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+  }
+  ~ScratchDir() noexcept {
+    std::error_code ec;
+    if (!dir.empty()) std::filesystem::remove_all(dir, ec);
   }
   ScratchDir(const ScratchDir&) = delete;
   ScratchDir& operator=(const ScratchDir&) = delete;
+
+  const std::filesystem::path& path() const noexcept { return dir; }
+  std::filesystem::path child(std::string_view name) const { return dir / name; }
 };
 
 inline std::filesystem::path checkpoint() {

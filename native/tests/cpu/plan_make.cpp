@@ -1,4 +1,4 @@
-#include "check.h"
+#include "common/test_support.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "kernels/attn/attn.h"
@@ -6,7 +6,7 @@
 #include "kernels/attn/spark/reblock.h"
 #include "models/h3/stages.h"
 #include "plan/plan.h"
-#include "reblock_probe.h"
+#include "common/reblock_probe.h"
 
 #include <algorithm>
 #include <cmath>
