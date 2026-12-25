@@ -419,7 +419,8 @@ void test_canvas_audio_matrix() {
 
 void test_resident_codec_vram_guard() {
   constexpr std::size_t GiB = std::size_t(1) << 30;
-  const std::size_t wddm_16gb_budget = vram::usable_from_free(30 * GiB, 14 * GiB, true, 0, 0, 0);
+  const std::size_t wddm_16gb_budget =
+      vram::usable_with_floor(14 * GiB, vram::startup_floor_bytes(true, 14 * GiB, 16 * GiB), 0);
   require(wddm_16gb_budget < 14 * GiB, "WDDM NVML cap constrains GPU VRAM independently of host RAM");
 
   const os::HostBudget host_64g_linux{64 * GiB, 54 * GiB, 48 * GiB, true};
@@ -438,8 +439,16 @@ void test_resident_codec_vram_guard() {
   const std::size_t huge_4k_clip = os::checked_rgb_bytes(3898, 2160, 3840);
   for (const char* label : {"relayvsr materialized clip", "seedvr2 materialized clip", "h3 decoded video frames"}) {
     const std::string err = check::error_of([&] { os::require_host_ram(huge_4k_clip, label, &host32); });
-    require(err.find(label) != std::string::npos && err.find("--ram-budget") != std::string::npos,
-            std::string("host RAM guard fails fast on 3898x3840x2160 for ") + label + ": " + err);
+    require(err.find(label) != std::string::npos && err.find("headroom") != std::string::npos &&
+                err.find("raise --ram-budget") == std::string::npos,
+            std::string("physical host RAM shortfall fails fast without misleading --ram-budget advice for ") + label +
+                ": " + err);
+  }
+  {
+    const os::ScopedRamBudget cap_guard(std::size_t(1) << 20, true);
+    const std::string cap_err = check::error_of([&] { os::require_host_ram(std::size_t(64) << 20, "budgeted clip"); });
+    require(cap_err.find("budgeted clip") != std::string::npos && cap_err.find("--ram-budget") != std::string::npos,
+            "ownership shortfall under --ram-budget advises raising --ram-budget: " + cap_err);
   }
 }
 

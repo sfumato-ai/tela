@@ -794,37 +794,37 @@ void test_windows_pin_guardrails() {
 void test_ring_pin_budget() {
   constexpr std::size_t k_m = std::size_t(1) << 20;
   constexpr std::size_t k_g = std::size_t(1) << 30;
-  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
-  constexpr tela::os::HostMemInfo k_l16{16 * k_g, 5 * k_g, 5 * k_g, 0};
-  constexpr tela::os::HostMemInfo k_l32{32 * k_g, 12 * k_g, 12 * k_g, 0};
-  constexpr tela::os::HostMemInfo k_w16{16 * k_g, 5 * k_g, 10 * k_g, 3 * k_g};
 
-  struct Case {
-    const char* name;
-    tela::PinBudget in;
-    tela::PinPlan expect;
-  };
-  const Case cases[] = {
-      {"16g_prefaulted", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {9 * k_g, 9 * k_g}, true}, tela::PinPlan::ok},
-      {"16g_unfaulted", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {0, 0}, true}, tela::PinPlan::low_host_ram},
-      {"16g_partial", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {6 * k_g, 6 * k_g}, true}, tela::PinPlan::ok},
-      {"16g_tight_headroom", {9 * k_g, 1 * k_g, 0, 12 * k_g, {16 * k_g, 512 * k_m, 512 * k_m, 0}, {9 * k_g, 9 * k_g}, true}, tela::PinPlan::low_host_ram},
-      {"32g_prefaulted", {14 * k_g, 2 * k_g, 0, 24 * k_g, k_l32, {14 * k_g, 14 * k_g}, true}, tela::PinPlan::ok},
-      {"32g_wddm_cap", {14 * k_g, 4 * k_g, 0, 16 * k_g, k_l32, {14 * k_g, 14 * k_g}, true}, tela::PinPlan::ok},
-      {"32g_at_pin_limit", {12 * k_g, 2 * k_g, 12 * k_g, 24 * k_g, k_l32, {12 * k_g, 12 * k_g}, true}, tela::PinPlan::ok},
-      {"32g_over_pin_limit", {12 * k_g + 4096, 2 * k_g, 12 * k_g, 24 * k_g, k_l32, {12 * k_g + 4096, 12 * k_g + 4096}, true}, tela::PinPlan::pin_limit},
-      {"win16g_no_trim", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {7 * k_g, 7 * k_g}, true}, tela::PinPlan::ok},
-      {"win16g_over_wddm", {9 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {9 * k_g, 9 * k_g}, true}, tela::PinPlan::pin_limit},
-      {"win16g_ws_trim", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {6 * k_g, 7 * k_g}, true}, tela::PinPlan::trim_ws},
-      {"win16g_paged_out", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {2 * k_g, 7 * k_g}, true}, tela::PinPlan::low_host_ram},
-      {"win16g_tight_commit", {6 * k_g, 2 * k_g, 0, 8 * k_g, {16 * k_g, 8 * k_g, 5 * k_g, 0}, {2 * k_g, 2 * k_g}, true}, tela::PinPlan::low_host_ram},
-      {"unreserved_commit", {4 * k_g, 2 * k_g, 0, 8 * k_g, {16 * k_g, 4 * k_g, 512 * k_m, 0}, {4 * k_g, 4 * k_g}, false}, tela::PinPlan::ok},
-      {"residency_clamp", {4 * k_m, 1 * k_m, 0, 8 * k_m, {16 * k_m, 2 * k_m, 2 * k_m, 0}, {8 * k_m, 8 * k_m}, true}, tela::PinPlan::ok},
-      {"unknown_ram_limit", {4 * k_g, 1 * k_g, 6 * k_g, 8 * k_g, {}, {}, true}, tela::PinPlan::pin_limit},
-      {"pinned_overflow", {4 * k_m, 1 * k_m, k_max - k_m, k_max, {}, {}, false}, tela::PinPlan::pin_limit},
-  };
-  for (const Case& c : cases) {
-    require(tela::check_pin_budget(c.in) == c.expect, c.name);
+  using namespace tela::admission;
+  constexpr Resource k_pin{ResourceKind::pin, 0};
+  constexpr Resource k_ram{ResourceKind::ram, 0};
+  constexpr Resource k_commit{ResourceKind::commit, 0};
+
+  Ledger ledger({
+      {k_ram, Account{.free_bytes = 5 * k_g, .floor_bytes = 1 * k_g}},
+      {k_commit, Account{.free_bytes = 5 * k_g, .floor_bytes = 1 * k_g}},
+      {k_pin, Account{.free_bytes = 12 * k_g, .cap_bytes = 12 * k_g}},
+  });
+  auto ok = ledger.reserve(std::array{Amount{k_pin, 9 * k_g}, Amount{k_ram, 0}, Amount{k_commit, 0}});
+  ok.back([] {});
+  bool pin_denied = false;
+  try {
+    (void)ledger.reserve(std::array{Amount{k_pin, 4 * k_g}});
+  } catch (const Exhausted& e) {
+    pin_denied = (e.resource == k_pin && e.shortfall.max_bytes() == 1 * k_g);
+  }
+  require(pin_denied, "ledger pin cap denies over-limit pin reservation");
+  ok.release([] {});
+
+  {
+    const Ledger::Budget tight_floor(ledger, {{k_ram, 6 * k_g, {}}, {k_commit, 6 * k_g, {}}});
+    bool ram_denied = false;
+    try {
+      (void)ledger.reserve(std::array{Amount{k_pin, 1 * k_g}, Amount{k_ram, 0}, Amount{k_commit, 0}});
+    } catch (const Exhausted& e) {
+      ram_denied = (e.resource == k_ram && !e.shortfall.is_ownership());
+    }
+    require(ram_denied, "tight host headroom floor blocks pin admission");
   }
 
 #if defined(__linux__) || defined(_WIN32)

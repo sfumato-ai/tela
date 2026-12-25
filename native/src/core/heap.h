@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/admission.h"
 #include "core/arena.h"
 #include "core/checked.h"
 #include "core/pinned_uploader.h"
@@ -127,21 +128,27 @@ class Heap {
   void* bump_alloc(std::size_t bytes, std::size_t align, bool commit, const char* op);
   void ensure_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail,
                    std::size_t commit_from = 0, std::size_t commit_bytes = 0);
+  struct VmmChunk {
+    unsigned long long handle = 0;
+    std::size_t bytes = 0;
+    admission::Ledger::Grant grant;
+  };
   void unmap_from(std::size_t keep_chunks, bool is_nothrow);
-  void unmap_range(std::size_t from_chunk, std::size_t from_offset) noexcept;
+  void unmap_range(std::size_t from_chunk, std::size_t from_offset, bool need_sync = false,
+                   bool is_nothrow = true);
   void clear_allocations() noexcept;
   void unpin_shadow() noexcept;
   void apply_pin_tail(std::size_t from_bytes, std::size_t end);
   void enter_fallback();
   void maybe_settle_wddm_regrow(std::size_t need_bytes) noexcept;
-  unsigned long long map_chunk_with_settle(std::uintptr_t address, std::size_t size);
+  VmmChunk map_chunk_with_settle(std::uintptr_t address, std::size_t size);
 
   std::uintptr_t base_ = 0;
   std::size_t reserved_ = 0, mapped_ = 0, virtual_mapped_ = 0, used_ = 0, granularity_ = 0;
   std::size_t tail_start_ = k_no_tail, host_valid_from_ = k_no_tail, host_reserved_ = 0;
   std::size_t host_pin_from_ = k_no_tail, host_pin_end_ = 0, host_pin_failed_span_ = k_no_tail;
   int device_ = -1;
-  std::vector<unsigned long long> handles_;
+  std::vector<VmmChunk> chunks_;
   std::vector<std::size_t> sizes_;
   Arena fallback_buf_;
   std::unique_ptr<Pinned> host_;

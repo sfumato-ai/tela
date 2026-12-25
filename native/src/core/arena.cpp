@@ -7,14 +7,18 @@
 #include <numeric>
 #include <stdexcept>
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/checked.h"
+#include "core/cuda_raii.h"
 #include "core/math.h"
 
 namespace tela {
 namespace {
 
 bool is_overlapping(const Slot& a, const Slot& b) { return a.first <= b.last && b.first <= a.last; }
+
+struct ArenaAllocOom {};
 
 }
 
@@ -75,24 +79,32 @@ bool Arena::try_resize(std::size_t bytes) {
   if (bytes == capacity_) return true;
   release();
   if (bytes == 0) return true;
+  int dev = -1;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  admission::Ledger::Grant grant;
+  try { grant = cuda::reserve_device_vram(dev, bytes); } catch (const admission::Exhausted&) { return false; }
   void* memory = nullptr;
-  const cudaError_t err = cudaMalloc(&memory, bytes);
-  if (err != cudaSuccess) {
-    if (err == cudaErrorMemoryAllocation) {
-      (void)cudaGetLastError();
-      return false;
-    }
-    CUDA_CHECK(err);
-  }
+  try {
+    grant.back([&] {
+      gpu::DeviceGuard guard(dev);
+      const cudaError_t err = cudaMalloc(&memory, bytes);
+      if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); throw ArenaAllocOom{}; }
+      CUDA_CHECK(err);
+    });
+  } catch (const ArenaAllocOom&) { return false; }
   base_ = static_cast<std::byte*>(memory);
   capacity_ = bytes;
+  device_ = dev;
+  grant_ = std::move(grant);
   return true;
 }
 
 void Arena::release() noexcept {
-  if (base_ != nullptr) (void)cudaFree(base_);
-  base_ = nullptr;
+  std::byte* ptr = std::exchange(base_, nullptr);
+  const int dev = std::exchange(device_, -1);
   capacity_ = 0;
+  if (ptr) grant_.teardown([ptr, dev] { gpu::NothrowDeviceGuard guard(dev); (void)cudaFree(ptr); });
+  else grant_ = {};
 }
 
 }

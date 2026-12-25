@@ -253,7 +253,7 @@ void check_w4_tight_ram_spill_and_cache_mmap() {
   const fs::path blocked_cache = root / "blocked_cache_file";
   { std::ofstream(blocked_cache) << "x"; }
   os::set_env("TELA_CACHE", blocked_cache.string().c_str());
-  os::set_host_ram_budget_bytes(1);
+  os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
   te::Host spilled = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
   require(spilled.data() == nullptr && spilled.store.spilled(), "unwritable-cache tight-RAM load_w4 spills via LayerTable");
   require(spilled.pieces.copies.size() == static_cast<std::size_t>(cfg.layers), "tight-RAM load_w4 piece count");
@@ -275,7 +275,7 @@ void check_w4_tight_ram_spill_and_cache_mmap() {
     require(std::memcmp(c_sp.host, c_ram.host, c_sp.bytes) == 0, "spilled W4 layer bytes match RAM bit-for-bit");
   }
 
-  os::set_host_ram_budget_bytes(1);
+  os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
   te::Host cached = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
   require(!cached.store && cached.data() == nullptr && cached.mapped_files.size() == 1,
           "tight-RAM load_w4 hits W4CacheHeader mmap cache with zero spill session");

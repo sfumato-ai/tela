@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/admission.h"
 #include "core/cuda_raii.h"
 #include "core/os.h"
 
@@ -45,6 +46,7 @@ class SlicedPinnedHost {
       reset();
       data_ = std::exchange(o.data_, nullptr); size_ = std::exchange(o.size_, 0);
       slices_ = std::move(o.slices_); device_ptrs_ = std::move(o.device_ptrs_);
+      commit_grant_ = std::move(o.commit_grant_); pin_grant_ = std::move(o.pin_grant_);
     }
     return *this;
   }
@@ -64,23 +66,13 @@ class SlicedPinnedHost {
   std::size_t size_ = 0;
   std::vector<PinSlice> slices_;
   std::vector<void*> device_ptrs_;
+  admission::Ledger::Grant commit_grant_;
+  admission::Ledger::Grant pin_grant_;
 };
 
 }  // namespace cuda
 
 class PinnedUploader;
-
-struct PinBudget {
-  std::size_t span_bytes = 0, headroom_bytes = 0, pinned_bytes = 0, pin_limit_bytes = 0;
-  os::HostMemInfo mem{};
-  os::HostRangeResidency residency{};
-  bool is_reserved = false;
-};
-
-enum class PinPlan : std::uint8_t { ok, trim_ws, low_host_ram, pin_limit };
-PinPlan check_pin_budget(const PinBudget& b) noexcept;
-PinPlan reserve_pin_budget(std::atomic<std::size_t>& total_pinned, PinBudget b) noexcept;
-void release_pin_budget(std::atomic<std::size_t>& total_pinned, std::size_t span_bytes) noexcept;
 
 struct RingWindow {
   int count = 0;
@@ -267,6 +259,9 @@ class Pinned {
   std::byte* pinned_base_ = nullptr;
   std::size_t pinned_bytes_ = 0;
   std::vector<cuda::PinSlice> pinned_slices_;
+  std::vector<std::pair<std::size_t, std::size_t>> committed_ranges_;
+  admission::Ledger::Grant commit_grant_;
+  admission::Ledger::Grant pin_grant_;
   bool is_pinned_ = false;
   bool is_reserved_ = false;
 };

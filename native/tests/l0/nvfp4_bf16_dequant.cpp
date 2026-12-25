@@ -230,7 +230,7 @@ void test_safetensors_e2e() {
     struct BudgetReset {
       ~BudgetReset() noexcept { os::clear_host_ram_budget_bytes(); }
     } reset_budget;
-    os::set_host_ram_budget_bytes(1);
+    os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
     std::vector<__nv_bfloat16> spill_out;
     {
       auto enc = te::open(p_nv, tok, {.precision = prec, .allow_pin = false, .load_vision = false, .spill_dir = spill_dir});

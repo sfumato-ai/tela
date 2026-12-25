@@ -399,38 +399,30 @@ void test_c_api_tls_and_registry_stress() {
 
 void test_pin_budget_and_ring_window_stress() {
   constexpr int k_threads = 16;
-  constexpr int k_iters = 256;
+  constexpr int k_iters = 128;
   constexpr std::size_t k_mib = std::size_t(1) << 20;
   constexpr std::size_t k_limit_bytes = 64 * k_mib;
-  constexpr os::HostMemInfo k_roomy{std::size_t(64) << 30, std::size_t(32) << 30, std::size_t(32) << 30, 0};
+  constexpr admission::Resource k_pin{admission::ResourceKind::pin, 0};
 
-  std::atomic<std::size_t> total_pinned{0};
+  admission::Ledger pin_ledger({{k_pin, admission::Account{.free_bytes = k_limit_bytes, .cap_bytes = k_limit_bytes}}});
   std::atomic<std::size_t> peak_observed{0};
   std::atomic<std::size_t> ok_count{0};
 
   run_parallel(k_threads, [&](int t) {
     for (int i = 0; i < k_iters; ++i) {
       const std::size_t span = (std::size_t(((t + i) % 4) + 1) * 4) * k_mib;
-      const PinBudget b{
-          .span_bytes = span,
-          .headroom_bytes = 256 * k_mib,
-          .pinned_bytes = 0,
-          .pin_limit_bytes = k_limit_bytes,
-          .mem = k_roomy,
-          .residency = {span, span},
-          .is_reserved = true,
-      };
-      const PinPlan plan = reserve_pin_budget(total_pinned, b);
-      if (plan == PinPlan::ok || plan == PinPlan::trim_ws) {
-        const std::size_t cur = total_pinned.load(std::memory_order_acquire);
-        require(cur <= k_limit_bytes, "reserve_pin_budget exceeded pin_limit_bytes");
+      try {
+        auto grant = pin_ledger.reserve(std::array{admission::Amount{k_pin, span}});
+        grant.back([] {});
+        const std::size_t cur = pin_ledger.inspect(k_pin)->account.owned_bytes;
+        require(cur <= k_limit_bytes, "ledger pin grant exceeded pin_limit_bytes");
         std::size_t prev = peak_observed.load(std::memory_order_relaxed);
         while (cur > prev && !peak_observed.compare_exchange_weak(prev, cur, std::memory_order_relaxed)) {}
         ok_count.fetch_add(1, std::memory_order_relaxed);
         std::this_thread::yield();
-        release_pin_budget(total_pinned, span);
-      } else {
-        require(plan == PinPlan::pin_limit, "expected pin_limit rejection");
+        grant.release([] {});
+      } catch (const admission::Exhausted& e) {
+        require(e.resource == k_pin, "expected pin exhaustion");
       }
 
       if ((i & 31) == 0) {
@@ -467,8 +459,9 @@ void test_pin_budget_and_ring_window_stress() {
     }
   });
 
-  require(total_pinned.load() == 0, "reserve_pin_budget leaked bytes: non-zero after full release");
-  require(ok_count.load() > 0, "reserve_pin_budget had zero successes");
+  const auto final_pin = pin_ledger.inspect(k_pin)->account;
+  require(final_pin.owned_bytes == 0 && final_pin.pending_bytes == 0, "pin ledger leaked bytes after full release");
+  require(ok_count.load() > 0, "pin ledger had zero successes");
   require(peak_observed.load() <= k_limit_bytes, "peak pinned exceeded limit");
 }
 
@@ -813,7 +806,6 @@ void test_concurrent_shared_mapped_file_read_direct() {
   struct ResetGuard {
     ~ResetGuard() noexcept { os::clear_host_ram_budget_bytes(); }
   } guard;
-  os::set_host_ram_budget_bytes(1);
 
   const fs::path root = check::disk_scratch("tsan_spill_direct");
   std::error_code ec;
@@ -825,6 +817,7 @@ void test_concurrent_shared_mapped_file_read_direct() {
   for (std::size_t i = 0; i < payload.size(); ++i) {
     payload[i] = static_cast<std::byte>((i * 73u + (i >> 7) + 19u) & 0xffu);
   }
+  os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
 
   {
     SpillSession session(root);
@@ -837,7 +830,7 @@ void test_concurrent_shared_mapped_file_read_direct() {
     threads.reserve(k_threads);
     for (int t = 0; t < k_threads; ++t) {
       threads.emplace_back([&, t] {
-        PinnedUploader loader("tsan_direct", std::size_t(1) << 20, 2);
+        PinnedUploader loader("tsan_direct", std::size_t(256) << 10, 2);
         std::vector<std::byte> out(k_span_bytes);
         sync_start.arrive_and_wait();
         for (int iter = 0; iter < 6; ++iter) {

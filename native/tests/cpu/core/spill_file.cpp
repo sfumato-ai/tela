@@ -113,7 +113,7 @@ void test_alignment_and_lifecycle() {
 
 void test_o_direct_bypasses_page_cache() {
   RamBudgetGuard guard;
-  os::set_host_ram_budget_bytes(1);
+  os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
 
   const fs::path root = check::disk_scratch("spill_odirect_root");
   std::error_code ec;
@@ -214,7 +214,7 @@ std::uint64_t allocated_disk_bytes(const fs::path& path) {
 
 void test_shard_preallocation_is_sparse() {
   RamBudgetGuard guard;
-  os::set_host_ram_budget_bytes(1);
+  os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
 
   const fs::path root = check::disk_scratch("spill_sparse_root");
   std::error_code ec;
@@ -238,7 +238,7 @@ void test_shard_preallocation_is_sparse() {
 
 void test_lazy_zero_spill_when_all_borrowed() {
   RamBudgetGuard guard;
-  os::set_host_ram_budget_bytes(1);
+  os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
 
   const fs::path root = check::scratch("spill_lazy_zero_root");
   const fs::path src_path = check::scratch("spill_lazy_zero_src.bin");
@@ -366,7 +366,7 @@ void test_non_sparse_fallback_and_bounds() {
 
 void test_sparse_hole_write_read_integrity() {
   RamBudgetGuard guard;
-  os::set_host_ram_budget_bytes(1);
+  os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
 
   const fs::path root = check::disk_scratch("spill_holes_root");
   std::error_code ec;
@@ -611,7 +611,7 @@ void test_layer_table_uniform_and_variable() {
   tela::PinnedUploader loader("layer_table_test", std::size_t(1) << 20, 2);
 
   for (bool spill : {false, true}) {
-    os::set_host_ram_budget_bytes(spill ? std::size_t(1) : (std::size_t(64) << 30));
+    os::set_host_ram_budget_bytes(spill ? os::process_private_rss_bytes() : (std::size_t(64) << 30));
     constexpr std::size_t k_layer_bytes = 5120;
     constexpr int k_layers = 4;
     require(tela::LayerTable::ram_bytes(k_layer_bytes, k_layers) ==
@@ -701,7 +701,7 @@ void test_layer_table_uniform_and_variable() {
 
 void test_layer_table_unwind_boundaries_and_ring_guard() {
   RamBudgetGuard guard;
-  os::set_host_ram_budget_bytes(1);
+  os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
 
   const fs::path root = check::scratch("layer_table_unwind");
   std::error_code ec;
