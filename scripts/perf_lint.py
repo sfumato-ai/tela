@@ -140,6 +140,7 @@ NOTE_SHADOW_RE = re.compile(
     r'\bnote\s*\(\s*"(' + "|".join(re.escape(f) for f in PERF_SHADOW_FIELDS) + r')"'
 )
 RAW_PERF_LOG_RE = re.compile(r'\b(?:log|notice)\s*\(\s*"\[tela:perf(?::warn)?\]')
+FFMPEG_SHORTEST_RE = re.compile(r'"-shortest"')
 
 ALLOW_RE = re.compile(r"//\s*(?:perf-lint-ok:\s*(.+)|perf-lint:\s*allow\s*\(([^)]+)\))")
 DEVICE_SYNC_RE = re.compile(r"\bcudaDeviceSynchronize\s*\(")
@@ -1937,6 +1938,16 @@ def scan_file(
                     ln,
                     "raw-tela-perf-log",
                     "raw [tela:perf] log inside DiT/common/nn code; route through perf::state()",
+                )
+            )
+        if rel.startswith("native/src/engine/media") and FFMPEG_SHORTEST_RE.search(no_comment):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "ffmpeg-shortest-truncation",
+                    '"-shortest" in engine/media drops trailing video frames when audio is shorter than video; '
+                    "trim audio input with rational -t instead",
                 )
             )
     if model_leak_hits:

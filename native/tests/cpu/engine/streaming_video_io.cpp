@@ -576,6 +576,171 @@ void test_nvenc_auto_probe_and_cache(const fs::path& dir, const std::string& sel
   }
 }
 
+int probe_read_video_frames(const fs::path& file) {
+  const std::string ffprobe_bin = engine::require_media_tool("ffprobe", "streaming_video_io");
+  os::Process proc({ffprobe_bin, "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                    "stream=nb_read_frames", "-of", "default=nw=1:nk=1", parse::utf8_from_path(file)},
+                   false, true, false, true);
+  const std::vector<std::uint8_t> raw = proc.read_all();
+  const int rc = proc.finish();
+  require(rc == 0, "ffprobe nb_read_frames failed for " + parse::utf8_from_path(file));
+  const std::string text(parse::trim(std::string_view(reinterpret_cast<const char*>(raw.data()), raw.size())));
+  return std::stoi(text);
+}
+
+void test_audio_truncation_and_duration_matrix(const fs::path& dir) {
+  constexpr int k_w = 64;
+  constexpr int k_h = 48;
+  constexpr int k_rate = 48000;
+  constexpr int k_aac_frame_samples = 1024;
+  const engine::VideoEncodeOptions fast_enc{23, "yuv420p", "libx264", "ultrafast"};
+  const std::string ffmpeg_bin = engine::require_media_tool("ffmpeg", "streaming_video_io");
+
+  enum class AudioLen : std::uint8_t { half, minus_1_sample, minus_1_aac, exact, one_point_five };
+  enum class ExpectedMode : std::uint8_t { zero, exact, under_50_vs_73, over_100_vs_73 };
+
+  struct MatrixCase {
+    const char* name;
+    engine::AudioSourceKind mode;
+    AudioLen audio_len;
+    ExpectedMode expected;
+    int written_frames;
+    int fps_num;
+    int fps_den;
+    const char* out_ext;
+    const char* src_ext;
+  };
+
+  constexpr MatrixCase k_cases[24] = {
+      {"copy_half_exact_24_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::half, ExpectedMode::exact, 73, 24,
+       1, ".mp4", ".mp4"},
+      {"copy_m1samp_exact_24_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::minus_1_sample,
+       ExpectedMode::exact, 73, 24, 1, ".mp4", ".mp4"},
+      {"copy_m1aac_exact_24_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::minus_1_aac, ExpectedMode::exact,
+       73, 24, 1, ".mp4", ".mp4"},
+      {"copy_exact_exact_24_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::exact, ExpectedMode::exact, 73, 24,
+       1, ".mp4", ".mp4"},
+      {"copy_1p5_exact_24_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::one_point_five, ExpectedMode::exact,
+       73, 24, 1, ".mp4", ".mp4"},
+      {"copy_half_zero_25_mkv", engine::AudioSourceKind::copy_from_file, AudioLen::half, ExpectedMode::zero, 73, 25, 1,
+       ".mkv", ".mkv"},
+      {"copy_1p5_zero_25_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::one_point_five, ExpectedMode::zero,
+       73, 25, 1, ".mp4", ".mp4"},
+      {"copy_m1aac_zero_ntsc_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::minus_1_aac, ExpectedMode::zero,
+       73, 30000, 1001, ".mp4", ".mp4"},
+      {"copy_1p5_zero_ntsc_mkv", engine::AudioSourceKind::copy_from_file, AudioLen::one_point_five, ExpectedMode::zero,
+       73, 30000, 1001, ".mkv", ".mkv"},
+      {"copy_half_under_24_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::half, ExpectedMode::under_50_vs_73,
+       73, 24, 1, ".mp4", ".mp4"},
+      {"copy_1p5_under_24_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::one_point_five,
+       ExpectedMode::under_50_vs_73, 73, 24, 1, ".mp4", ".mp4"},
+      {"copy_half_over_24_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::half, ExpectedMode::over_100_vs_73,
+       73, 24, 1, ".mp4", ".mp4"},
+      {"copy_1p5_over_24_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::one_point_five,
+       ExpectedMode::over_100_vs_73, 73, 24, 1, ".mp4", ".mp4"},
+      {"copy_1p5_over_ntsc_mkv", engine::AudioSourceKind::copy_from_file, AudioLen::one_point_five,
+       ExpectedMode::over_100_vs_73, 73, 30000, 1001, ".mkv", ".mkv"},
+      {"copy_half_exact_60_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::half, ExpectedMode::exact, 73, 60,
+       1, ".mp4", ".mp4"},
+      {"copy_1p5_exact_60_mkv", engine::AudioSourceKind::copy_from_file, AudioLen::one_point_five, ExpectedMode::exact,
+       73, 60, 1, ".mkv", ".mkv"},
+      {"copy_webm_half_exact_24_mkv", engine::AudioSourceKind::copy_from_file, AudioLen::half, ExpectedMode::exact, 73,
+       24, 1, ".mkv", ".webm"},
+      {"copy_webm_1p5_over_24_mp4", engine::AudioSourceKind::copy_from_file, AudioLen::one_point_five,
+       ExpectedMode::over_100_vs_73, 73, 24, 1, ".mp4", ".webm"},
+      {"pcm_half_exact_24_mp4", engine::AudioSourceKind::pcm_f32, AudioLen::half, ExpectedMode::exact, 73, 24, 1,
+       ".mp4", ".mp4"},
+      {"pcm_m1samp_exact_ntsc_mp4", engine::AudioSourceKind::pcm_f32, AudioLen::minus_1_sample, ExpectedMode::exact, 73,
+       30000, 1001, ".mp4", ".mp4"},
+      {"pcm_1p5_exact_24_mp4", engine::AudioSourceKind::pcm_f32, AudioLen::one_point_five, ExpectedMode::exact, 73, 24,
+       1, ".mp4", ".mp4"},
+      {"pcm_1p5_zero_25_mkv", engine::AudioSourceKind::pcm_f32, AudioLen::one_point_five, ExpectedMode::zero, 73, 25, 1,
+       ".mkv", ".mkv"},
+      {"pcm_1p5_under_60_mp4", engine::AudioSourceKind::pcm_f32, AudioLen::one_point_five, ExpectedMode::under_50_vs_73,
+       73, 60, 1, ".mp4", ".mp4"},
+      {"pcm_1p5_over_ntsc_mp4", engine::AudioSourceKind::pcm_f32, AudioLen::one_point_five,
+       ExpectedMode::over_100_vs_73, 73, 30000, 1001, ".mp4", ".mp4"},
+  };
+
+  const std::vector<std::uint8_t> frames_73 = make_pattern_frames(73, k_w, k_h);
+  const std::size_t frame_bytes = os::checked_rgb_bytes(1, k_h, k_w);
+  const fs::path matrix_dir = dir / "audio_trunc_matrix";
+  fs::create_directories(matrix_dir);
+
+  for (const MatrixCase& c : k_cases) {
+    const double fps = double(c.fps_num) / double(c.fps_den);
+    const double video_dur_s = (double(c.written_frames) * double(c.fps_den)) / double(c.fps_num);
+    const int exact_samples = std::max(1, static_cast<int>(std::llround(video_dur_s * double(k_rate))));
+    int audio_samples = exact_samples;
+    switch (c.audio_len) {
+      case AudioLen::half: audio_samples = std::max(1, exact_samples / 2); break;
+      case AudioLen::minus_1_sample: audio_samples = std::max(1, exact_samples - 1); break;
+      case AudioLen::minus_1_aac: audio_samples = std::max(1, exact_samples - k_aac_frame_samples); break;
+      case AudioLen::exact: audio_samples = exact_samples; break;
+      case AudioLen::one_point_five: audio_samples = (exact_samples * 3) / 2; break;
+    }
+
+    int expected_frames = c.written_frames;
+    switch (c.expected) {
+      case ExpectedMode::zero: expected_frames = 0; break;
+      case ExpectedMode::exact: expected_frames = c.written_frames; break;
+      case ExpectedMode::under_50_vs_73: expected_frames = 50; break;
+      case ExpectedMode::over_100_vs_73: expected_frames = 100; break;
+    }
+
+    const std::vector<float> pcm = make_stereo_sine(audio_samples, k_rate);
+    engine::VideoAudioSource audio{};
+    if (c.mode == engine::AudioSourceKind::pcm_f32) {
+      audio.kind = engine::AudioSourceKind::pcm_f32;
+      audio.pcm = {pcm.data(), audio_samples, k_rate};
+    } else {
+      const fs::path raw_f32 = matrix_dir / (std::string(c.name) + "_src.f32");
+      {
+        std::FILE* fp = os::open_file_write(raw_f32);
+        const std::size_t nbytes = pcm.size() * sizeof(float);
+        require(fp != nullptr && std::fwrite(pcm.data(), 1, nbytes, fp) == nbytes && std::fclose(fp) == 0,
+                std::string(c.name) + ": write raw audio fixture");
+      }
+      const fs::path src_media = matrix_dir / (std::string(c.name) + "_src" + c.src_ext);
+      const std::string src_codec = (std::string_view(c.src_ext) == ".webm") ? "libopus" : "aac";
+      run_ffmpeg_ok({ffmpeg_bin, "-v", "error", "-y", "-f", "f32le", "-ar", std::to_string(k_rate), "-ac", "2", "-i",
+                     parse::utf8_from_path(raw_f32), "-c:a", src_codec, "-b:a", "192k",
+                     parse::utf8_from_path(src_media)});
+      std::error_code ec;
+      fs::remove(raw_f32, ec);
+      audio.kind = engine::AudioSourceKind::copy_from_file;
+      audio.src_file = src_media;
+      audio.src_codec = (std::string_view(c.src_ext) == ".webm") ? "opus" : "aac";
+    }
+
+    const fs::path out_file = matrix_dir / (std::string(c.name) + c.out_ext);
+    {
+      engine::VideoWriter writer(out_file, {fast_enc});
+      writer.open(k_w, k_h, expected_frames, fps, audio, c.fps_num, c.fps_den);
+      for (int f = 0; f < c.written_frames; ++f) {
+        writer.write_frame(frames_73.data() + std::size_t(f) * frame_bytes);
+      }
+      writer.finish();
+    }
+
+    const int got_frames = probe_read_video_frames(out_file);
+    require(got_frames == c.written_frames,
+            std::string(c.name) + ": video frame count mismatch (expected " + std::to_string(c.written_frames) +
+                ", got " + std::to_string(got_frames) + ")");
+
+    const engine::Pcm got_pcm = engine::read_pcm(out_file);
+    require(got_pcm.count > 0 && rms_audio(got_pcm.samples) > 0.05,
+            std::string(c.name) + ": output missing non-silent audio");
+    const double audio_dur_s = double(got_pcm.count) / double(got_pcm.rate);
+    const double max_audio_dur_s = video_dur_s + std::max(1.0 / fps, double(k_aac_frame_samples) / double(k_rate));
+    require(audio_dur_s <= max_audio_dur_s,
+            std::string(c.name) + ": audio duration exceeded video duration (audio=" + std::to_string(audio_dur_s) +
+                "s, video=" + std::to_string(video_dur_s) + "s, limit=" + std::to_string(max_audio_dur_s) + "s)");
+  }
+
+  check_no_leftover_temps(matrix_dir, "audio_trunc_matrix");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -584,6 +749,7 @@ int main(int argc, char** argv) {
   return check::run("streaming_video_io", [&] {
     check::ScratchDir scratch("streaming_video_io");
     test_reader_writer_parity_and_audio(scratch.dir);
+    test_audio_truncation_and_duration_matrix(scratch.dir);
     test_binary_pipe_control_bytes_and_truncation(scratch.dir, self_exe);
     test_abort_fd_leaks_and_stderr_deadlock_stress(scratch.dir, self_exe);
     test_nvenc_auto_probe_and_cache(scratch.dir, self_exe);

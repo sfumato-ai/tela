@@ -225,6 +225,15 @@ std::string format_fps_arg(double fps, int fps_num, int fps_den) {
   return std::format("{:.6g}", fps);
 }
 
+double rational_duration_s(int frames, double fps, int fps_num, int fps_den) noexcept {
+  if (fps_num > 0 && fps_den > 0) return (double(frames) * double(fps_den)) / double(fps_num);
+  return double(frames) / fps;
+}
+
+bool wants_faststart(std::string_view ext_lower) noexcept {
+  return ext_lower.empty() || ext_lower == ".mp4" || ext_lower == ".mov" || ext_lower == ".m4v";
+}
+
 }
 
 namespace media_detail {
@@ -347,13 +356,19 @@ VideoWriter::VideoWriter(VideoWriter&& other) noexcept
       opts_(std::move(other.opts_)),
       tmp_out_(std::move(other.tmp_out_)),
       tmp_audio_(std::move(other.tmp_audio_)),
+      ffmpeg_bin_(std::move(other.ffmpeg_bin_)),
       resolved_codec_(std::move(other.resolved_codec_)),
       width_(std::exchange(other.width_, 0)),
       height_(std::exchange(other.height_, 0)),
+      expected_frames_(std::exchange(other.expected_frames_, 0)),
+      fps_(std::exchange(other.fps_, 0.0)),
+      fps_num_(std::exchange(other.fps_num_, 0)),
+      fps_den_(std::exchange(other.fps_den_, 0)),
       frame_bytes_(std::exchange(other.frame_bytes_, 0)),
       frames_written_(std::exchange(other.frames_written_, 0)),
       proc_(std::move(other.proc_)),
       last_frame_rgb_(std::move(other.last_frame_rgb_)),
+      has_audio_(std::exchange(other.has_audio_, false)),
       has_last_frame_(std::exchange(other.has_last_frame_, false)),
       open_(std::exchange(other.open_, false)),
       finished_(std::exchange(other.finished_, false)) {}
@@ -365,13 +380,19 @@ VideoWriter& VideoWriter::operator=(VideoWriter&& other) noexcept {
     opts_ = std::move(other.opts_);
     tmp_out_ = std::move(other.tmp_out_);
     tmp_audio_ = std::move(other.tmp_audio_);
+    ffmpeg_bin_ = std::move(other.ffmpeg_bin_);
     resolved_codec_ = std::move(other.resolved_codec_);
     width_ = std::exchange(other.width_, 0);
     height_ = std::exchange(other.height_, 0);
+    expected_frames_ = std::exchange(other.expected_frames_, 0);
+    fps_ = std::exchange(other.fps_, 0.0);
+    fps_num_ = std::exchange(other.fps_num_, 0);
+    fps_den_ = std::exchange(other.fps_den_, 0);
     frame_bytes_ = std::exchange(other.frame_bytes_, 0);
     frames_written_ = std::exchange(other.frames_written_, 0);
     proc_ = std::move(other.proc_);
     last_frame_rgb_ = std::move(other.last_frame_rgb_);
+    has_audio_ = std::exchange(other.has_audio_, false);
     has_last_frame_ = std::exchange(other.has_last_frame_, false);
     open_ = std::exchange(other.open_, false);
     finished_ = std::exchange(other.finished_, false);
@@ -399,7 +420,6 @@ void VideoWriter::abort() noexcept {
 
 void VideoWriter::open(int width, int height, int expected_frames, double fps, const VideoAudioSource& audio,
                        int fps_num, int fps_den) {
-  (void)expected_frames;
   if (open_ || finished_) fail("VideoWriter::open: writer already opened");
   if (!std::isfinite(fps) || fps <= 0.0) fail("fps must be positive and finite");
   if (width <= 0 || height <= 0 || width % 2 || height % 2)
@@ -419,12 +439,17 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
   frame_bytes_ = os::checked_rgb_bytes(1, height, width);
   width_ = width;
   height_ = height;
+  expected_frames_ = expected_frames;
+  fps_ = fps;
+  fps_num_ = fps_num;
+  fps_den_ = fps_den;
   frames_written_ = 0;
+  has_audio_ = false;
   has_last_frame_ = false;
   if (!opts_.save_last_frame_png.empty()) last_frame_rgb_.resize(frame_bytes_);
 
-  const std::string ffmpeg_bin = require_media_tool("ffmpeg", "encoding " + parse::utf8_from_path(output_path_));
-  resolved_codec_ = resolve_video_codec(ffmpeg_bin, opts_.encode, width, height, opts_.cancel);
+  ffmpeg_bin_ = require_media_tool("ffmpeg", "encoding " + parse::utf8_from_path(output_path_));
+  resolved_codec_ = resolve_video_codec(ffmpeg_bin_, opts_.encode, width, height, opts_.cancel);
 
   const std::string tag = media_detail::unique_tmp_tag();
   const std::string ext_raw = parse::utf8_from_path(output_path_.extension());
@@ -436,12 +461,16 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
       (audio.kind != AudioSourceKind::none) ? audio : opts_.default_audio;
 
   const std::string fps_str = format_fps_arg(fps, fps_num, fps_den);
-  Args args = {ffmpeg_bin, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+  Args args = {ffmpeg_bin_, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
                std::to_string(width) + "x" + std::to_string(height), "-r", fps_str, "-i", "-"};
+
+  const bool has_expected_dur = expected_frames > 0;
+  const double expected_dur_s = has_expected_dur ? rational_duration_s(expected_frames, fps, fps_num, fps_den) : 0.0;
 
   try {
     if (eff_audio.kind == AudioSourceKind::pcm_f32 && eff_audio.pcm.pcm && eff_audio.pcm.samples > 0 &&
         eff_audio.pcm.rate > 0) {
+      has_audio_ = true;
       tmp_audio_ =
           parent.empty() ? parse::path_from_utf8(tag + ".f32") : (parent / parse::path_from_utf8(tag + ".f32"));
       const std::size_t audio_bytes = std::size_t(eff_audio.pcm.samples) * 2 * sizeof(float);
@@ -449,12 +478,19 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
       const bool ok = fp != nullptr && std::fwrite(eff_audio.pcm.pcm, 1, audio_bytes, fp) == audio_bytes;
       const bool closed = fp == nullptr || std::fclose(fp) == 0;
       if (!ok || !closed) fail("cannot write " + parse::utf8_from_path(tmp_audio_));
-      args.insert(args.end(), {"-f", "f32le", "-ar", std::to_string(eff_audio.pcm.rate), "-ac", "2", "-i",
-                               parse::utf8_from_path(tmp_audio_), "-map", "0:v:0", "-map", "1:a:0", "-c:a",
+      args.insert(args.end(), {"-f", "f32le", "-ar", std::to_string(eff_audio.pcm.rate), "-ac", "2"});
+      const double pcm_dur_s = double(eff_audio.pcm.samples) / double(eff_audio.pcm.rate);
+      if (has_expected_dur && pcm_dur_s > expected_dur_s) {
+        args.insert(args.end(), {"-t", std::format("{:.6f}", expected_dur_s)});
+      }
+      args.insert(args.end(), {"-i", parse::utf8_from_path(tmp_audio_), "-map", "0:v:0", "-map", "1:a:0", "-c:a",
                                ext_low == ".webm" ? "libopus" : "aac", "-b:a", "192k"});
     } else if (eff_audio.kind == AudioSourceKind::copy_from_file && !eff_audio.src_file.empty()) {
-      args.insert(args.end(), {"-i", parse::utf8_from_path(eff_audio.src_file), "-map", "0:v:0", "-map", "1:a:0",
-                               "-shortest"});
+      has_audio_ = true;
+      if (has_expected_dur) {
+        args.insert(args.end(), {"-t", std::format("{:.6f}", expected_dur_s)});
+      }
+      args.insert(args.end(), {"-i", parse::utf8_from_path(eff_audio.src_file), "-map", "0:v:0", "-map", "1:a:0"});
       if (audio_copy_compatible(ext_low, parse::ascii_lower(eff_audio.src_codec))) {
         args.insert(args.end(), {"-c:a", "copy"});
       } else {
@@ -462,8 +498,7 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
       }
     }
 
-    const bool faststart = (ext_low.empty() || ext_low == ".mp4" || ext_low == ".mov" || ext_low == ".m4v");
-    append_video_codec_args(args, opts_.encode, resolved_codec_, faststart);
+    append_video_codec_args(args, opts_.encode, resolved_codec_, wants_faststart(ext_low));
     if (!opts_.metadata_comment.empty())
       args.insert(args.end(), {"-metadata", "comment=" + opts_.metadata_comment});
     args.push_back(parse::utf8_from_path(tmp_out_));
@@ -516,6 +551,42 @@ void VideoWriter::finish() {
     const std::string tail = std::string(parse::trim(proc_.stderr_tail()));
     cleanup_temps();
     fail("ffmpeg failed (status " + std::to_string(rc) + ")" + (tail.empty() ? "" : (": " + tail)));
+  }
+  if (has_audio_ && (expected_frames_ <= 0 || frames_written_ != expected_frames_)) {
+    const double actual_dur_s = rational_duration_s(frames_written_, fps_, fps_num_, fps_den_);
+    const fs::path parent = output_path_.parent_path();
+    const std::string ext_raw = parse::utf8_from_path(output_path_.extension());
+    const std::string ext_low = parse::ascii_lower(ext_raw);
+    const std::string tmp_ext = ext_raw.empty() ? std::string(".mp4") : ext_raw;
+    const std::string tag = media_detail::unique_tmp_tag();
+    const fs::path tmp_trim =
+        parent.empty() ? parse::path_from_utf8(tag + tmp_ext) : (parent / parse::path_from_utf8(tag + tmp_ext));
+    Args trim_args = {ffmpeg_bin_, "-v", "error", "-y", "-i", parse::utf8_from_path(tmp_out_), "-map", "0", "-c",
+                      "copy", "-t", std::format("{:.6f}", actual_dur_s)};
+    if (wants_faststart(ext_low)) trim_args.insert(trim_args.end(), {"-movflags", "+faststart"});
+    trim_args.push_back(parse::utf8_from_path(tmp_trim));
+    int trim_rc = -1;
+    std::string trim_tail;
+    try {
+      os::Process trim_proc(trim_args, false, false, false, true);
+      trim_rc = trim_proc.finish(0, opts_.cancel);
+      trim_tail = std::string(parse::trim(trim_proc.stderr_tail()));
+    } catch (const std::exception& e) {
+      std::error_code ec;
+      fs::remove(tmp_trim, ec);
+      cleanup_temps();
+      fail(parse::utf8_from_path(output_path_) + ": " + e.what());
+    }
+    if (trim_rc != 0) {
+      std::error_code ec;
+      fs::remove(tmp_trim, ec);
+      cleanup_temps();
+      fail("ffmpeg trim failed (status " + std::to_string(trim_rc) + ")" +
+           (trim_tail.empty() ? "" : (": " + trim_tail)));
+    }
+    std::error_code ec;
+    fs::remove(tmp_out_, ec);
+    tmp_out_ = tmp_trim;
   }
   try {
     os::atomic_replace(tmp_out_, output_path_);

@@ -805,6 +805,39 @@ def test_raw_mem_get_info_silent_fallback_and_widened_layers() -> None:
         assert ("native/src/models/h3/bad_fb.cpp", "unguarded-optional-data") in rules, rules
 
 
+def test_ffmpeg_shortest_ban_in_engine_media() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_shortest_") as td:
+        root = Path(td)
+        bad_stream = write_case(
+            root,
+            "native/src/engine/media/stream.cpp",
+            "\n".join(
+                [
+                    'args.insert(args.end(), {"-i", src, "-shortest"});',
+                    '// "-shortest" in comment is ignored',
+                    'args.insert(args.end(), {"-t", dur, "-i", src});',
+                ]
+            )
+            + "\n",
+        )
+        bad_media = write_case(
+            root,
+            "native/src/engine/media.cpp",
+            'args.push_back("-shortest");\n',
+        )
+        ok_other = write_case(
+            root,
+            "native/apps/tela/other.cpp",
+            'const char* flag = "-shortest";\n',
+        )
+        h1 = [f for f in perf_lint.scan_file(bad_stream, root=root) if f.rule == "ffmpeg-shortest-truncation"]
+        h2 = [f for f in perf_lint.scan_file(bad_media, root=root) if f.rule == "ffmpeg-shortest-truncation"]
+        h3 = [f for f in perf_lint.scan_file(ok_other, root=root) if f.rule == "ffmpeg-shortest-truncation"]
+        assert [f.line for f in h1] == [1], f"expected line [1], got {h1}"
+        assert [f.line for f in h2] == [1], f"expected line [1], got {h2}"
+        assert not h3, f"expected 0 hits outside engine/media, got {h3}"
+
+
 def test_live_repo_clean_and_counts_all_families() -> None:
     findings, counts = perf_lint.scan_tree(perf_lint.ROOT)
     assert not findings, f"live repo has perf_lint findings: {findings}"
@@ -831,8 +864,9 @@ def main() -> int:
     test_static_gpu_buffer_and_ratchet()
     test_silent_skip_test_loop_and_unguarded_tok_gather()
     test_raw_mem_get_info_silent_fallback_and_widened_layers()
+    test_ffmpeg_shortest_ban_in_engine_media()
     test_live_repo_clean_and_counts_all_families()
-    print("PASS test_perf_lint (20/20)")
+    print("PASS test_perf_lint (21/21)")
     return 0
 
 
