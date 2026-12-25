@@ -177,6 +177,7 @@ endfunction()
 
 set(_tela_os_sources
   src/core/os/mem.cpp
+  src/core/os/iommu.cpp
   src/core/os/proc.cpp
   src/core/os/term.cpp
   src/core/os/fs.cpp
@@ -189,6 +190,7 @@ add_library(tela_core STATIC
   src/core/heap.cpp
   src/core/log.cpp
   ${_tela_os_sources}
+  src/core/os/nvml.cpp
   src/core/parse.cpp
   src/core/perf.cpp
   src/core/pinned_uploader.cpp

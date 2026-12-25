@@ -23,7 +23,13 @@ struct Facts {
   bool has_fp8 = false;
   bool has_fp4 = false;
   bool is_integrated = false;
+  bool is_wddm = false;
 };
+
+constexpr bool resolve_is_wddm(bool is_windows, bool is_wsl, bool is_integrated, int tcc_driver) noexcept {
+  if (is_integrated) return false;
+  return is_wsl || (is_windows && tcc_driver == 0);
+}
 
 enum class Support : std::uint8_t {
   tested,

@@ -60,6 +60,7 @@ Facts read(int device) {
   facts.has_fp8 = facts.cc >= 89;
   facts.has_fp4 = facts.cc == 120 || facts.cc == 121;
   facts.is_integrated = props.integrated != 0;
+  facts.is_wddm = resolve_is_wddm(os::k_is_windows, os::is_wsl(), facts.is_integrated, props.tccDriver);
   return facts;
 }
 

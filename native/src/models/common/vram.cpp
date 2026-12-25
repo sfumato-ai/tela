@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/os.h"
+#include "core/os/nvml.h"
 #include "core/perf.h"
 
 #include <cuda_runtime.h>
@@ -11,62 +12,16 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace tela::vram {
 namespace {
 
-struct NvmlMemory {
-  std::uint64_t total = 0;
-  std::uint64_t free = 0;
-  std::uint64_t used = 0;
-};
-
-struct NvmlProcessInfo {
-  unsigned int pid = 0;
-  unsigned long long used_gpu_memory = 0;
-  unsigned int gpu_instance_id = 0;
-  unsigned int compute_instance_id = 0;
-};
-
-struct NvmlApi {
-  int (*init_v2)() = nullptr;
-  int (*handle_by_pci)(const char*, void**) = nullptr;
-  int (*memory_info)(void*, NvmlMemory*) = nullptr;
-  int (*compute_procs)(void*, unsigned int*, NvmlProcessInfo*) = nullptr;
-  int (*graphics_procs)(void*, unsigned int*, NvmlProcessInfo*) = nullptr;
-  bool ready = false;
-};
-
-const NvmlApi& nvml_api() noexcept {
-  static const NvmlApi api = [] {
-    NvmlApi out;
-    void* lib = os::load_nvml_library();
-    if (!lib) return out;
-    auto load = [&](auto& fn, const char* sym) noexcept {
-      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(os::load_symbol(lib, sym));
-      return fn != nullptr;
-    };
-    if (!load(out.init_v2, "nvmlInit_v2") ||
-        !load(out.handle_by_pci, "nvmlDeviceGetHandleByPciBusId_v2") ||
-        !load(out.memory_info, "nvmlDeviceGetMemoryInfo"))
-      return out;
-    if (!load(out.compute_procs, "nvmlDeviceGetComputeRunningProcesses_v3"))
-      load(out.compute_procs, "nvmlDeviceGetComputeRunningProcesses_v2");
-    if (!load(out.graphics_procs, "nvmlDeviceGetGraphicsRunningProcesses_v3"))
-      load(out.graphics_procs, "nvmlDeviceGetGraphicsRunningProcesses_v2");
-    out.ready = (out.init_v2() == 0);
-    return out;
-  }();
-  return api;
-}
-
-void* nvml_handle_for_device(const NvmlApi& api, int device) noexcept {
+os::NvmlDevice nvml_handle_for_device(const os::NvmlClient& nvml, int device) noexcept {
+  if (!nvml.has_device_by_pci()) return nullptr;
   int dev = device;
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
@@ -77,67 +32,34 @@ void* nvml_handle_for_device(const NvmlApi& api, int device) noexcept {
     (void)cudaGetLastError();
     return nullptr;
   }
-  void* handle = nullptr;
-  if (api.handle_by_pci(pci_bus_id, &handle) != 0) return nullptr;
+  os::NvmlDevice handle = nullptr;
+  if (nvml.device_by_pci(pci_bus_id, &handle) != os::k_nvml_success) return nullptr;
   return handle;
 }
 
 bool query_nvml_free_bytes(int device, std::size_t& out_free_bytes) noexcept {
-  const NvmlApi& api = nvml_api();
-  if (!api.ready) return false;
-  void* handle = nvml_handle_for_device(api, device);
+  const os::NvmlClient& nvml = os::NvmlClient::instance();
+  if (!nvml.has_memory_info()) return false;
+  os::NvmlDevice handle = nvml_handle_for_device(nvml, device);
   if (!handle) return false;
-  NvmlMemory mem{};
-  if (api.memory_info(handle, &mem) != 0 || mem.total == 0) return false;
+  os::NvmlMemory mem{};
+  if (nvml.memory_info(handle, &mem) != os::k_nvml_success || mem.total == 0) return false;
   out_free_bytes = static_cast<std::size_t>(mem.free);
   return true;
 }
 
 bool query_nvml_self_used_bytes(int device, std::size_t total_vram, std::size_t& out_used_bytes) noexcept {
-  const NvmlApi& api = nvml_api();
-  if (!api.ready || (!api.compute_procs && !api.graphics_procs)) return false;
-  void* handle = nvml_handle_for_device(api, device);
+  const os::NvmlClient& nvml = os::NvmlClient::instance();
+  os::NvmlDevice handle = nvml_handle_for_device(nvml, device);
   if (!handle) return false;
-  constexpr int k_nvml_insufficient_size = 7;
-  constexpr unsigned long long k_nvml_not_available = ~0ULL;
-  const std::uint64_t self_pid = os::process_id();
-  bool found = false;
-  std::size_t best = 0;
-
-  auto scan_list = [&](int (*fn)(void*, unsigned int*, NvmlProcessInfo*)) noexcept {
-    if (!fn) return;
-    try {
-      unsigned int cap = 32;
-      std::vector<NvmlProcessInfo> buf;
-      for (int attempt = 0; attempt < 4; ++attempt) {
-        unsigned int count = cap;
-        buf.resize(count);
-        const int rc = fn(handle, &count, buf.data());
-        if (rc == 0) {
-          const unsigned int n = std::min(count, cap);
-          for (unsigned int i = 0; i < n; ++i) {
-            if (static_cast<std::uint64_t>(buf[i].pid) != self_pid) continue;
-            const unsigned long long mem = buf[i].used_gpu_memory;
-            if (mem == k_nvml_not_available || (total_vram > 0 && mem > total_vram)) continue;
-            best = std::max(best, static_cast<std::size_t>(mem));
-            found = true;
-          }
-          return;
-        }
-        if (rc == k_nvml_insufficient_size) {
-          cap = std::min<unsigned int>(std::max(count, cap * 2), 4096u);
-          continue;
-        }
-        return;
-      }
-    } catch (...) {}
-  };
-
-  scan_list(api.compute_procs);
-  scan_list(api.graphics_procs);
-  if (!found || best == 0) return false;
-  out_used_bytes = best;
-  return true;
+  try {
+    const auto used = nvml.process_usage_bytes(handle, os::process_id());
+    if (!used || *used == 0 || (total_vram > 0 && *used > total_vram)) return false;
+    out_used_bytes = *used;
+    return true;
+  } catch (...) {
+    return false;
+  }
 }
 
 std::pair<int, std::size_t> fit_prefix(std::size_t avail, std::span<const std::size_t> blocks,
@@ -164,7 +86,14 @@ std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_by
   CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
   std::size_t nvml_free_bytes = 0;
   const bool has_nvml_free = query_nvml_free_bytes(device, nvml_free_bytes);
-  return usable_from_free(free_bytes, nvml_free_bytes, has_nvml_free, owned_bytes, cap_bytes, fixed_bytes);
+  if (cap_bytes > 0) return usable_from_free(free_bytes, nvml_free_bytes, has_nvml_free, owned_bytes, cap_bytes, fixed_bytes);
+  int integrated = 0, tcc = 0;
+  if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) != cudaSuccess) (void)cudaGetLastError();
+  if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device) != cudaSuccess) (void)cudaGetLastError();
+  const bool is_wddm = integrated == 0 && (os::is_wsl() || (os::k_is_windows && tcc == 0));
+  const std::size_t clamped_free = has_nvml_free ? std::min(free_bytes, nvml_free_bytes) : free_bytes;
+  const std::size_t raw = sat_add(clamped_free, owned_bytes);
+  return usable_with_floor(raw, startup_floor_bytes(is_wddm, raw, total_bytes), 0, fixed_bytes, 0);
 }
 
 std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::size_t cap_bytes,
@@ -222,7 +151,23 @@ bool is_unified_memory(int device) noexcept {
 }
 
 os::HostBudget probe_host_budget(int device) noexcept {
-  return os::probe_host_budget(!is_unified_memory(device));
+  std::optional<std::size_t> dxgi_budget;
+  if (os::k_is_windows && os::has_cuda_driver()) {
+    int dev = device;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      dev = 0;
+    }
+    cudaDeviceProp prop{};
+    if (dev >= 0 && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.luidDeviceNodeMask != 0) {
+      std::array<char, 8> luid{};
+      std::memcpy(luid.data(), prop.luid, luid.size());
+      dxgi_budget = os::windows_dxgi_non_local_budget_bytes(luid, prop.luidDeviceNodeMask);
+    } else if (dev >= 0) {
+      (void)cudaGetLastError();
+    }
+  }
+  return os::probe_host_budget(!is_unified_memory(device), dxgi_budget);
 }
 
 int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,
@@ -251,7 +196,7 @@ Pick pick(std::size_t budget_bytes, std::span<const std::size_t> block_bytes, st
       std::size_t extra_sum = 0;
       for (std::size_t e : o.extra_block_bytes) extra_sum = sat_add(extra_sum, e);
       const std::size_t full_peak = sat_add(sat_add(o.fixed_bytes, total_blocks), sat_add(extra_sum, o.workspace_bytes));
-      if (full_peak <= budget_bytes) {
+      if (fits(budget_bytes, o.fixed_bytes, total_blocks, extra_sum, o.workspace_bytes)) {
         if (i == 0) return {0, n_blocks, full_peak};
         const double score = o.extra_ms - (o.allow_graph ? 2.0 : 0.0);
         if (score < best_score) { best_score = score; best = {i, n_blocks, full_peak}; }
