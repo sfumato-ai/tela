@@ -247,6 +247,110 @@ void test_int8_convrot_loader_roundtrip(const fs::path& dir, Rng& rng, cudaStrea
           "verify_convrot_256 must fail closed on convrot_groupsize=64");
 }
 
+void test_int8_scale_shapes_and_dtypes_roundtrip(const fs::path& dir, Rng& rng, cudaStream_t stream) {
+  const auto x_h = test_gpu::rand_bf16_g4(rng, sz(k_m, k_k), 0.7);
+  const auto w_raw = test_gpu::rand_f32_g4(rng, sz(k_n, k_k), 0.25);
+
+  float global_amax = 0.0f;
+  for (float v : w_raw) global_amax = std::max(global_amax, std::fabs(v));
+  const float scalar_sc = std::max(global_amax / 127.0f, 1e-4f);
+
+  std::vector<std::int8_t> q_mat(sz(k_n, k_k));
+  for (std::size_t i = 0; i < w_raw.size(); ++i) {
+    q_mat[i] = static_cast<std::int8_t>(std::clamp(static_cast<int>(std::lrint(w_raw[i] / scalar_sc)), -127, 127));
+  }
+
+  const DeviceBuf<__nv_bfloat16> x_dev(x_h);
+  DeviceBuf<std::uint8_t> cm(linear::coded_bytes(linear::Format::int8, linear::Input::plain, k_m, k_k, linear::Path::base));
+  const linear::Coded coded =
+      linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain, x_dev.ptr, k_m, k_k, cm.ptr, stream);
+
+  auto run_variant = [&](const std::string& tag, const TensorView& scale_view) -> std::vector<__nv_bfloat16> {
+    const fs::path st_path = dir / ("scale_mat_" + tag + ".safetensors");
+    write_safetensors(st_path,
+                      std::vector<std::pair<std::string, TensorView>>{
+                          {"blk.lin.weight", make_view(Dtype::i8, {k_n, k_k}, q_mat)},
+                          {"blk.lin.weight_scale", scale_view},
+                      });
+    const Safetensors st(st_path);
+    const std::size_t w_bytes = sz(k_n, k_k);
+    const std::size_t sc_off = round_up(w_bytes, std::size_t(256));
+    Arena dev_arena;
+    dev_arena.resize(sc_off + sz(k_n) * sizeof(float));
+    auto* dev_base = static_cast<std::byte*>(dev_arena.at(0));
+
+    quant::StagedSmall small;
+    std::vector<DevCopy> copies;
+    std::vector<quant::F16Range> f16_ranges;
+    quant::queue_matrix_resident(st, "blk.lin", k_n, k_k, linear::Format::int8, dev_base, 0, sc_off, small, copies,
+                                 f16_ranges, tag);
+    small.append_copies(copies);
+    PinnedUploader uploader;
+    uploader.upload_batch(copies, stream);
+    uploader.drain();
+
+    linear::Weight w_view{};
+    w_view.codes = dev_base;
+    w_view.scale = reinterpret_cast<float*>(dev_base + sc_off);
+    w_view.rows = k_n;
+    w_view.cols = k_k;
+
+    DeviceBuf<__nv_bfloat16> y_dev(sz(k_m, k_n));
+    linear::multiply(linear::Format::int8, linear::Path::base, coded, w_view, y_dev.ptr, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return y_dev.download();
+  };
+
+  const std::vector<float> ref_f32_rows(sz(k_n), scalar_sc);
+  const std::vector<float> ref_f16_rows(sz(k_n), __half2float(__float2half_rn(scalar_sc)));
+  const std::vector<float> ref_bf16_rows(sz(k_n), __bfloat162float(__float2bfloat16_rn(scalar_sc)));
+
+  const auto y_ref_f32 = run_variant("ref_f32_2d", make_view(Dtype::f32, {k_n, 1}, ref_f32_rows));
+  const auto y_ref_f16 = run_variant("ref_f16_2d", make_view(Dtype::f32, {k_n, 1}, ref_f16_rows));
+  const auto y_ref_bf16 = run_variant("ref_bf16_2d", make_view(Dtype::f32, {k_n, 1}, ref_bf16_rows));
+
+  auto require_exact = [&](const std::string& tag, const std::vector<__nv_bfloat16>& got,
+                           const std::vector<__nv_bfloat16>& expected) {
+    const auto expected_f64 = test_gpu::to_f64(expected.data(), expected.size());
+    const auto par = test_gpu::compare_parity(got.data(), expected_f64.data(), expected_f64.size(), true);
+    require(par.rel_l2 == 0.0 && par.max_abs == 0.0,
+            tag + ": expected exact match vs rowwise F32 oracle, rel_l2=" + std::to_string(par.rel_l2) +
+                " max_abs=" + std::to_string(par.max_abs));
+  };
+
+  struct ShapeSpec {
+    const char* name;
+    std::vector<std::int64_t> shape;
+    std::size_t elems;
+  };
+  const std::vector<ShapeSpec> shapes = {
+      {"2d_row", {k_n, 1}, sz(k_n)},
+      {"1d_row", {k_n}, sz(k_n)},
+      {"2d_scalar", {1, 1}, 1},
+      {"1d_scalar", {1}, 1},
+      {"0d_scalar", {}, 1},
+  };
+
+  for (const auto& sp : shapes) {
+    {
+      const std::vector<float> vals(sp.elems, scalar_sc);
+      const std::string tag = std::string("f32_") + sp.name;
+      require_exact(tag, run_variant(tag, make_view(Dtype::f32, sp.shape, vals)), y_ref_f32);
+    }
+    {
+      const std::vector<__half> vals(sp.elems, __float2half_rn(scalar_sc));
+      const std::string tag = std::string("f16_") + sp.name;
+      require_exact(tag, run_variant(tag, make_view(Dtype::f16, sp.shape, vals)), y_ref_f16);
+    }
+    {
+      const std::vector<__nv_bfloat16> vals(sp.elems, __float2bfloat16_rn(scalar_sc));
+      const std::string tag = std::string("bf16_") + sp.name;
+      require_exact(tag, run_variant(tag, make_view(Dtype::bf16, sp.shape, vals)), y_ref_bf16);
+    }
+  }
+  std::printf("[quant_loader_roundtrip] int8_scale_matrix 15/15 exact (rel_l2=0.0 max_abs=0.0)\n");
+}
+
 void test_w4a8_loader_roundtrip(const fs::path& dir, Rng& rng, cudaStream_t stream) {
   constexpr int k_rank = 32;
   constexpr int k_grp = 64;
@@ -400,6 +504,7 @@ int main() {
     Rng rng(20260420ull);
     test_bf16_loader_roundtrip(scratch.dir, rng, stream);
     test_int8_convrot_loader_roundtrip(scratch.dir, rng, stream);
+    test_int8_scale_shapes_and_dtypes_roundtrip(scratch.dir, rng, stream);
     test_w4a8_loader_roundtrip(scratch.dir, rng, stream);
     test_nvfp4_loader_roundtrip(scratch.dir, rng, stream);
   });

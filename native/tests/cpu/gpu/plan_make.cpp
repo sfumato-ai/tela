@@ -770,5 +770,31 @@ int main() {
       check::require(plan::effective_reuse_depth(adapt, step1, 0, false) == 0,
                      "cached_blocks=0 yields depth 0");
     }
+    {
+      plan::Settings s;
+      s.variant = plan::Variant::spark;
+      s.min_rows = 0;
+      plan::Layout layout;
+      layout.rows = 4096;
+      layout.segments = {{0, 4096, true}};
+      layout.engine_row.resize(4096);
+      std::iota(layout.engine_row.begin(), layout.engine_row.end(), 0);
+      layout.reusable_begin = 4096;
+
+      s.warmup = 0.0f;
+      check::require(plan::warmup_steps(s, 2) == 0 && !plan::is_dense_step(s, {0, 2, 0, k_blocks, &layout}),
+                     "stage2 warmup=0 makes step 0 sparse");
+      s.warmup = 0.2f;
+      check::require(plan::warmup_steps(s, 2) == 1 && plan::is_dense_step(s, {0, 2, 0, k_blocks, &layout}) &&
+                         !plan::is_dense_step(s, {1, 2, 0, k_blocks, &layout}),
+                     "stage2 warmup=0.2 makes step 0 dense and step 1 sparse");
+      s.warmup = 0.5f;
+      check::require(plan::warmup_steps(s, 2) == 1 && plan::is_dense_step(s, {0, 2, 0, k_blocks, &layout}) &&
+                         !plan::is_dense_step(s, {1, 2, 0, k_blocks, &layout}),
+                     "stage2 warmup=0.5 makes step 0 dense and step 1 sparse");
+      s.warmup = 1.0f;
+      check::require(plan::warmup_steps(s, 2) == 2 && plan::is_dense_step(s, {1, 2, 0, k_blocks, &layout}),
+                     "stage2 warmup=1.0 makes all steps dense");
+    }
   });
 }

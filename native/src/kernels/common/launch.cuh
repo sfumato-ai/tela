@@ -127,8 +127,10 @@ inline int device_cc(int dev = -1) {
 inline bool device_has_fp8(int dev = -1) { return device_cc(dev) >= 89; }
 
 inline bool device_has_fp4(int dev = -1) {
-  const int cc = device_cc(dev);
-  return cc == 120 || cc == 121;
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  const int major = device_attr<cudaDevAttrComputeCapabilityMajor>(dev);
+  const int minor = device_attr<cudaDevAttrComputeCapabilityMinor>(dev);
+  return major == 12 && (minor == 0 || minor == 1);
 }
 
 inline bool device_supports_pdl(int dev = -1) { return device_attr<cudaDevAttrComputeCapabilityMajor>(dev) >= 9; }

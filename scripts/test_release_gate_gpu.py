@@ -244,6 +244,8 @@ class ReleaseGateGpuTest(unittest.TestCase):
 
         # Check xfail_until_wave tags exist on known Wave 2/4/5 cases
         by_id = {s["id"]: s for s in rg.CASE_SPECS}
+        self.assertIn("{h3_latent_upscaler}:4+2:spark-warmup=0", by_id["h3_stage2_split_upscale"]["args"])
+        self.assertNotIn("--spark-warmup", by_id["h3_stage2_split_upscale"]["args"])
         self.assertEqual(by_id["h3_fl2va_w4a8_turbo8"]["xfail_until_wave"], 2)
         self.assertEqual(by_id["h3_ref2va_tight_ram_cgroup"]["xfail_until_wave"], 4)
         self.assertEqual(by_id["h3_controlnet_8gb_65f"]["xfail_until_wave"], 5)
@@ -365,7 +367,7 @@ class ReleaseGateGpuTest(unittest.TestCase):
                 if tok == "--ref-tokens" and idx + 1 < len(all_toks) and all_toks[idx + 1].startswith("codec"):
                     self.assertTrue(any(lv.endswith(":ref") for lv in lora_vals), f"{cid}: --ref-tokens codec requires :ref LoRA")
             # --latent-upscaler must include a real checkpoint path and only valid options.cpp modifiers.
-            valid_lu_keys = {"split", "denoise", "steps", "size", "sampler"}
+            valid_lu_keys = {"split", "denoise", "steps", "size", "sampler", "spark-warmup"}
             for idx, tok in enumerate(all_toks):
                 if tok == "--latent-upscaler" and idx + 1 < len(all_toks):
                     parts = all_toks[idx + 1].split(":")

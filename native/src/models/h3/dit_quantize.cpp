@@ -137,6 +137,7 @@ struct LayerPayload {
   std::span<const std::byte> weight, scale, scale2, smooth, lora_up, lora_down;
   int rank = 0;
   int group_size = 0;
+  std::vector<float> int8_scales;
 };
 
 struct StagingBufs {
@@ -247,9 +248,16 @@ std::optional<std::string_view> detect_h3_quant_prefix(const Safetensors& file, 
 
 LayerPayload inspect_int8_layer(const Safetensors& file, const std::string& pfx, const quant::LinearSpec& sp) {
   const TensorView& w = expect_tensor(file, pfx + ".weight", Dtype::i8, {sp.rows, sp.cols});
-  const TensorView& ws = expect_tensor(file, pfx + ".weight_scale", Dtype::f32, {sp.rows, 1});
+  const TensorView& ws = quant::check_int8_row_scales(file, pfx, sp.rows);
   quant::verify_convrot_256(file, pfx, sp.cols);
-  return {linear::Format::int8, view_bytes(w), view_bytes(ws), {}, {}, {}, {}, 0, 256};
+  const bool direct_row_f32 = ws.dtype == Dtype::f32 && ws.bytes == std::size_t(sp.rows) * sizeof(float);
+  LayerPayload out{linear::Format::int8, view_bytes(w), direct_row_f32 ? view_bytes(ws) : std::span<const std::byte>{},
+                   {}, {}, {}, {}, 0, 256};
+  if (!direct_row_f32) {
+    out.int8_scales.resize(static_cast<std::size_t>(sp.rows));
+    quant::read_int8_row_scales(file, pfx, sp.rows, out.int8_scales.data());
+  }
+  return out;
 }
 
 LayerPayload inspect_w4a4_layer(const Safetensors& file, const std::filesystem::path& path, const std::string& pfx,
@@ -380,7 +388,14 @@ linear::Weight upload_layer(detail::Load& l, const Safetensors* src_file, const 
   if (p.format == linear::Format::int8) {
     linear::Weight out = detail::wrap_weight(out_mem, linear::Format::int8, sp.rows, sp.cols);
     enqueue_codes(out.codes);
-    if (!borrow.scale) batch.push_back({out.scale, slice(p.scale)});
+    if (!borrow.scale) {
+      const ByteSource sc_src =
+          !p.int8_scales.empty()
+              ? ByteSource{reinterpret_cast<const std::byte*>(p.int8_scales.data()),
+                           p.int8_scales.size() * sizeof(float), nullptr, 0}
+              : slice(p.scale);
+      batch.push_back({out.scale, sc_src});
+    }
     detail::upload_batch(l, batch);
     return out;
   }

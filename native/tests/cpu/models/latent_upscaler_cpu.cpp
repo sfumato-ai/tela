@@ -1492,6 +1492,73 @@ void test_weighted_multistage_progress_bands_and_scope_guard() {
   }
 }
 
+void test_stage2_spark_warmup_cartesian_matrix() {
+  for (std::string_view bad : {
+           "up.safetensors:4+2:spark-warmup=-0.1",
+           "up.safetensors:4+2:spark-warmup=1.01",
+           "up.safetensors:4+2:spark-warmup=nan",
+           "up.safetensors:4+2:spark-warmup=inf",
+           "up.safetensors:4+2:spark-warmup=0:spark-warmup=0.5",
+           "up.safetensors:x2:spark-warmup=0",
+           "up.safetensors:x2:spark-warmup=0.2",
+           "up.safetensors:denoise=0.5:spark-warmup=2",
+       }) {
+    require(!error_of([&] { (void)model::parse_latent_upscaler_spec("latent-upscaler", bad); }).empty(),
+            std::string("rejected bad :spark-warmup spec: ") + std::string(bad));
+  }
+  require(!error_of([] {
+            const std::vector<std::string_view> v = {"spark-warmup-stage2=0"};
+            (void)model::parse(engine::parse(v));
+          }).empty(),
+          "top-level --spark-warmup-stage2 must NOT exist");
+
+  enum class ModeCase : std::uint8_t { none_same, split, refine, refvsr, upscale_only };
+  enum class WarmupCase : std::uint8_t { def, stage1_04, stage2_0, stage2_05, both_s1_04_s2_0 };
+
+  for (ModeCase mode : {ModeCase::none_same, ModeCase::split, ModeCase::refine, ModeCase::refvsr, ModeCase::upscale_only}) {
+    for (float denoise : {0.35f, 0.50f, 0.75f}) {
+      for (WarmupCase wc : {WarmupCase::def, WarmupCase::stage1_04, WarmupCase::stage2_0, WarmupCase::stage2_05,
+                            WarmupCase::both_s1_04_s2_0}) {
+        const bool has_s2_mod =
+            (wc == WarmupCase::stage2_0 || wc == WarmupCase::stage2_05 || wc == WarmupCase::both_s1_04_s2_0);
+        if (mode == ModeCase::upscale_only && has_s2_mod) continue;
+
+        std::string spec_str;
+        if (mode == ModeCase::none_same) spec_str = std::format("none:denoise={:.2f}", denoise);
+        else if (mode == ModeCase::split) spec_str = "up.safetensors:4+2";
+        else if (mode == ModeCase::refine) spec_str = std::format("up.safetensors:denoise={:.2f}", denoise);
+        else if (mode == ModeCase::refvsr) spec_str = std::format("refvsr.safetensors:denoise={:.2f}:steps=2", denoise);
+        else spec_str = "up.safetensors:x2";
+
+        if (wc == WarmupCase::stage2_0 || wc == WarmupCase::both_s1_04_s2_0) spec_str += ":spark-warmup=0";
+        else if (wc == WarmupCase::stage2_05) spec_str += ":spark-warmup=0.5";
+
+        std::vector<std::string> owned = {"spark=on", "latent-upscaler=" + spec_str};
+        if (mode == ModeCase::split) owned.push_back("steps=6");
+        if (wc == WarmupCase::stage1_04 || wc == WarmupCase::both_s1_04_s2_0) owned.push_back("spark-warmup=0.4");
+        std::vector<std::string_view> views(owned.begin(), owned.end());
+        model::Options opts = model::parse(engine::parse(views));
+        if (mode == ModeCase::refvsr) models::h3::resolve_latent_upscaler_mode(opts.latent_upscaler, true, false);
+
+        const float expect_s1 = (wc == WarmupCase::stage1_04 || wc == WarmupCase::both_s1_04_s2_0) ? 0.4f : 0.2f;
+        require(std::abs(opts.attention.warmup - expect_s1) < 1e-6f,
+                "stage-1 warmup invariance for " + spec_str);
+
+        const plan::Settings s2 = models::h3::stage2_attention(opts, opts.attention);
+        float expect_s2 = expect_s1;
+        if (wc == WarmupCase::stage2_0 || wc == WarmupCase::both_s1_04_s2_0) expect_s2 = 0.0f;
+        else if (wc == WarmupCase::stage2_05) expect_s2 = 0.5f;
+        else if (wc == WarmupCase::def &&
+                 (mode == ModeCase::split || (mode == ModeCase::refvsr && denoise <= 0.5f)))
+          expect_s2 = 0.0f;
+        require(std::abs(s2.warmup - expect_s2) < 1e-6f,
+                "stage-2 warmup mismatch for " + spec_str + " (got " + std::to_string(s2.warmup) + ", expected " +
+                    std::to_string(expect_s2) + ")");
+      }
+    }
+  }
+}
+
 }
 
 int main() {
@@ -1506,5 +1573,6 @@ int main() {
   test_partial_audio_lock_matrix();
   test_unified_refine_modifiers_same_size_and_sampler();
   test_weighted_multistage_progress_bands_and_scope_guard();
+  test_stage2_spark_warmup_cartesian_matrix();
   return 0;
 }

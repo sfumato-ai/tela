@@ -56,6 +56,7 @@ struct LatentUpscalerSpec {
   int width = 0, height = 0;
   bool same_size = false;
   std::optional<Sampler> stage2_sampler;
+  std::optional<float> stage2_spark_warmup;
   bool has_checkpoint() const noexcept { return !checkpoint.empty(); }
   bool active() const noexcept { return has_checkpoint() || same_size; }
   int refvsr_steps() const noexcept { return refine_steps > 0 ? refine_steps : 2; }

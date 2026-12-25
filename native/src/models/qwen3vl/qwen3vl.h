@@ -136,6 +136,7 @@ inline constexpr std::array<int, 2> resolve_saliency_layers(int layers,
 struct Host {
   LayerTable store;
   std::vector<std::shared_ptr<const os::MappedFile>> mapped_files;
+  std::vector<std::vector<float>> owned_scales;
   std::unique_ptr<Pinned> region;
   Pieces pieces;
   WeightPrecision precision = WeightPrecision::int8;

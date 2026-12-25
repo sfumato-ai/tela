@@ -318,10 +318,10 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
     ),
     _spec(
         "h3_stage2_split_upscale", family="h3", tiers=("release",),
-        scene="Scene 1 · stage-2 split latent upscaler warmup=0 (gates #531)",
+        scene="Scene 1 · stage-2 split latent upscaler :spark-warmup=0 (gates #531)",
         required_slots=("h3_ckpt", "h3_latent_upscaler", "dama_sheet", "guide_crush", "prompt_01_crush"),
         optional_slots=("pika_lora",),
-        args=("--checkpoint", "{h3_ckpt}", "--quant", "dit=int8", "--quant", "text=int8", "--size", "0.92mp", "--frames", "22", "--audio", "forced", "--spark", "on", "--spark-min-rows", "0", "--spark-warmup", "0", "--steps", "6", "--latent-upscaler", "{h3_latent_upscaler}:4+2", "--ref", "{dama_sheet}:0.92mp", "--ref", "{guide_crush}", "--prompt", "@{prompt_01_crush}", "--seed", "1489"),
+        args=("--checkpoint", "{h3_ckpt}", "--quant", "dit=int8", "--quant", "text=int8", "--size", "0.92mp", "--frames", "22", "--audio", "forced", "--spark", "on", "--spark-min-rows", "0", "--steps", "6", "--latent-upscaler", "{h3_latent_upscaler}:4+2:spark-warmup=0", "--ref", "{dama_sheet}:0.92mp", "--ref", "{guide_crush}", "--prompt", "@{prompt_01_crush}", "--seed", "1489"),
         opt_args=(("pika_lora", ("--lora", "{pika_lora}:1.0")),),
         quant="dit=int8,text=int8", lora_mode="fold", spark="split:warmup=0", decode_mode="full_mux",
         expected_frames=22, audio_mode="forced", xfail_until_wave=2,

@@ -216,10 +216,40 @@ class Placer {
     return bases_[slot] ? bases_[slot] + at : nullptr;
   }
 
+  std::byte* place_int8_scale(int slot, const std::string& prefix, int rows, bool cont) {
+    const std::size_t at = cont ? ends_[slot] : round_up(ends_[slot], k_align);
+    const std::size_t bytes = std::size_t(rows) * sizeof(float);
+    ends_[slot] = at + bytes;
+    std::byte* to = bases_[slot] ? bases_[slot] + at : nullptr;
+    if (checkpoint_) {
+      const TensorView& sc = quant::check_int8_row_scales(*checkpoint_, prefix, rows);
+      const std::byte* src_ptr = nullptr;
+      if (sc.dtype == Dtype::f32 && sc.bytes == bytes) {
+        src_ptr = sc.data;
+      } else {
+        owned_scales_.emplace_back(static_cast<std::size_t>(rows));
+        quant::read_int8_row_scales(*checkpoint_, prefix, rows, owned_scales_.back().data());
+        src_ptr = reinterpret_cast<const std::byte*>(owned_scales_.back().data());
+      }
+      if (to) {
+        jobs_.push_back({to, src_ptr, bytes});
+      } else {
+        auto& list = copies_[slot];
+        if (!list.empty() && list.back().host + list.back().bytes == src_ptr &&
+            list.back().offset + list.back().bytes == at)
+          list.back().bytes += bytes;
+        else
+          list.push_back({src_ptr, at, bytes});
+      }
+    }
+    return to;
+  }
+
   const Safetensors* checkpoint() const { return checkpoint_; }
   std::size_t end(int slot) const { return ends_[slot]; }
   const std::vector<Job>& jobs() const { return jobs_; }
   std::vector<std::vector<Copy>> take_copies() { return std::move(copies_); }
+  std::vector<std::vector<float>> take_owned_scales() { return std::move(owned_scales_); }
 
  private:
   std::byte* place_at(int slot, std::size_t at, const std::string& name, std::size_t bytes, Dtype dtype,
@@ -247,6 +277,7 @@ class Placer {
   const Safetensors* checkpoint_;
   std::vector<Job> jobs_;
   std::vector<std::vector<Copy>> copies_;
+  std::vector<std::vector<float>> owned_scales_;
 };
 
 const __nv_bfloat16* bf16s(Placer& at, int slot, const std::string& name, std::size_t count) {
@@ -281,9 +312,7 @@ void walk_layer_tail(Placer& at, int slot, const std::string& p, const Config& c
   const int q = cfg.q_dim(), kv = cfg.kv_dim();
   const std::string a = p + "self_attn.", m = p + "mlp.";
   const auto scales = [&](const std::string& name, int rows, bool cont) {
-    const std::size_t bytes = std::size_t(rows) * sizeof(float);
-    return reinterpret_cast<float*>(cont ? at.append(slot, name + ".weight_scale", bytes, Dtype::f32, {rows, 1})
-                                         : at(slot, name + ".weight_scale", bytes, Dtype::f32, {rows, 1}));
+    return reinterpret_cast<float*>(at.place_int8_scale(slot, name, rows, cont));
   };
   l.qkv.scale = scales(a + "q_proj", q, false);
   scales(a + "k_proj", kv, true);
@@ -1002,9 +1031,17 @@ void dequant_src_proj(const Safetensors& src, const std::string& name, int rows,
   if (wv.shape.size() != 2 || wv.shape[0] != rows || wv.shape[1] != cols)
     throw std::runtime_error(src.path().string() + ": unexpected shape for " + name + ".weight");
   if (wv.dtype == Dtype::i8) {
-    const TensorView& sv = expect_tensor(src, name + ".weight_scale", Dtype::f32, {rows, 1});
+    const TensorView& sv = quant::check_int8_row_scales(src, name, rows);
+    const std::size_t scale_bytes = std::size_t(rows) * sizeof(float);
     CUDA_CHECK(cudaMemcpyAsync(d_stage, wv.data, wv.bytes, cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_scale, sv.data, sv.bytes, cudaMemcpyHostToDevice, stream));
+    if (sv.dtype == Dtype::f32 && sv.bytes == scale_bytes) {
+      CUDA_CHECK(cudaMemcpyAsync(d_scale, sv.data, scale_bytes, cudaMemcpyHostToDevice, stream));
+    } else {
+      std::vector<float> scales(static_cast<std::size_t>(rows));
+      quant::read_int8_row_scales(src, name, rows, scales.data());
+      CUDA_CHECK(cudaMemcpyAsync(d_scale, scales.data(), scale_bytes, cudaMemcpyHostToDevice, stream));
+      gpu::sync_setup(stream);
+    }
     linear::int8::dequantize_weight({.codes = d_stage, .scale = d_scale, .rows = rows, .cols = cols}, dst_f32, stream);
     if (release_pages) {
       src.advise_dontneed(wv.data, wv.bytes);
@@ -1112,6 +1149,7 @@ AllocatedHost load_host_layers(const Safetensors& checkpoint, const Config& cfg,
     for (int layer = 0; layer < cfg.layers; ++layer)
       walk_load(view, v_pieces + layer, lm + "layers." + std::to_string(layer) + ".", false);
     alloc.host.pieces.copies = view.take_copies();
+    alloc.host.owned_scales = view.take_owned_scales();
     return alloc;
   }
   Placer loading(alloc.bases, &checkpoint);
@@ -1648,25 +1686,8 @@ EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
       quant::verify_convrot_256(checkpoint, base, out.hidden);
       out.convrot_256 = true;
     }
-    const TensorView& sv = checkpoint.at(base + ".weight_scale");
-    const bool is_scalar = sv.bytes == sizeof(float) &&
-                           (sv.shape.empty() || (sv.shape.size() == 1 && sv.shape[0] == 1) ||
-                            (sv.shape.size() == 2 && sv.shape[0] == 1 && sv.shape[1] == 1));
-    const bool is_per_row = (sv.shape.size() == 1 && static_cast<std::size_t>(sv.shape[0]) == out.vocab_rows) ||
-                            (sv.shape.size() == 2 && static_cast<std::size_t>(sv.shape[0]) == out.vocab_rows &&
-                             sv.shape[1] == 1);
-    if (sv.dtype != Dtype::f32 || (!is_scalar && !is_per_row)) {
-      throw std::runtime_error("text encoder: " + base + ".weight_scale must be scalar or per-row F32 [" +
-                               std::to_string(out.vocab_rows) + "] / [" + std::to_string(out.vocab_rows) + ", 1]");
-    }
-    if (is_scalar) {
-      float s = 0.0f;
-      std::memcpy(&s, sv.data, sizeof(s));
-      out.scales.assign(out.vocab_rows, s);
-    } else {
-      out.scales.resize(out.vocab_rows);
-      std::memcpy(out.scales.data(), sv.data, out.vocab_rows * sizeof(float));
-    }
+    out.scales.resize(out.vocab_rows);
+    quant::read_int8_row_scales(checkpoint, base, int(out.vocab_rows), out.scales.data());
   }
   return out;
 }

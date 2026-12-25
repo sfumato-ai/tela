@@ -45,9 +45,7 @@ RAW_SM_DISPATCH_ALLOWED_FILES = {
     "native/src/gpu/profile.cpp",
     "native/src/kernels/linear/blas.cpp",
 }
-RAW_SM_DISPATCH_LEGACY_ALLOWLIST: dict[str, int] = {
-    "native/src/kernels/common/launch.cuh": 1,
-}
+RAW_SM_DISPATCH_LEGACY_ALLOWLIST: dict[str, int] = {}
 RAW_MEM_GET_INFO_ALLOWED_PREFIXES = ("native/src/core/",)
 RAW_MEM_GET_INFO_LEGACY_ALLOWLIST: dict[str, int] = {
     "native/src/engine/engine.cpp": 2,

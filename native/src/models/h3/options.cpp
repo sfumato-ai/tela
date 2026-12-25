@@ -769,7 +769,7 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       }
       fail(key, value,
            "unknown modifier '" + std::string(tok) +
-               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, :steps=<n>, or :sampler=<name>)");
+               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, :steps=<n>, :sampler=<name>, or :spark-warmup=<0..1>)");
     }
     if (eq == 0 || eq + 1 == tok.size())
       fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
@@ -813,8 +813,13 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     } else if (mk == "sampler") {
       if (spec.stage2_sampler) fail(key, value, "duplicate sampler modifier");
       spec.stage2_sampler = named(key, value, sampler_names, ascii_lower(mv));
+    } else if (mk == "spark-warmup") {
+      if (spec.stage2_spark_warmup) fail(key, value, "duplicate spark-warmup modifier");
+      const float w = number<float>(key, value, mv);
+      if (!(w >= 0.f && w <= 1.f)) fail(key, value, "spark-warmup must be in [0, 1]");
+      spec.stage2_spark_warmup = w;
     } else {
-      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, size, or sampler)");
+      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, size, sampler, or spark-warmup)");
     }
   }
   if (has_split_steps && has_denoise) fail(key, value, "cannot combine :<S1>+<S2> with :denoise=<d>");
@@ -830,6 +835,9 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
   if (spec.stage2_sampler && spec.mode == LatentUpscaleMode::upscale_only)
     fail(key, value,
          ":sampler=<name> overrides the refine pass only; add :<S1>+<S2> or :denoise=<d> so a second pass exists");
+  if (spec.stage2_spark_warmup && spec.mode == LatentUpscaleMode::upscale_only)
+    fail(key, value,
+         ":spark-warmup=<0..1> overrides the stage-2 pass only; add :<S1>+<S2> or :denoise=<d> so a second pass exists");
   return spec;
 }
 

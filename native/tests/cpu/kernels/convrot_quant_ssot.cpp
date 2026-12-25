@@ -3,6 +3,9 @@
 #include "core/safetensors.h"
 #include "models/common/quantize.h"
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -187,6 +190,102 @@ void test_convrot_ssot() {
     require(!error_of([&] { quant::read_int8_row_scales(st, "bad_neg", k_d, tmp.data()); }).empty(), "<0 scale fails");
     require(!error_of([&] { quant::read_int8_row_scales(st, "bad_nan", k_d, tmp.data()); }).empty(), "NaN scale fails");
     require(!error_of([&] { quant::read_int8_row_scales(st, "bad_inf", k_d, tmp.data()); }).empty(), "Inf scale fails");
+  }
+
+  {
+    constexpr int k_rows = 8;
+    auto make_buf = [&](std::string name, Dtype dt, std::vector<std::int64_t> sh, const std::vector<float>& vals) {
+      std::vector<std::byte> raw;
+      if (dt == Dtype::f32) {
+        raw.resize(vals.size() * sizeof(float));
+        std::memcpy(raw.data(), vals.data(), raw.size());
+      } else if (dt == Dtype::f16) {
+        std::vector<__half> h(vals.size());
+        for (std::size_t i = 0; i < vals.size(); ++i) h[i] = __float2half_rn(vals[i]);
+        raw.resize(h.size() * sizeof(__half));
+        std::memcpy(raw.data(), h.data(), raw.size());
+      } else {
+        std::vector<__nv_bfloat16> b(vals.size());
+        for (std::size_t i = 0; i < vals.size(); ++i) b[i] = __float2bfloat16_rn(vals[i]);
+        raw.resize(b.size() * sizeof(__nv_bfloat16));
+        std::memcpy(raw.data(), b.data(), raw.size());
+      }
+      return TensorBuf{std::move(name), dt, std::move(sh), std::move(raw)};
+    };
+
+    const std::vector<float> row_vals = {0.125f, 0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
+    const std::vector<float> scalar_val = {0.375f};
+    const std::vector<std::pair<std::string, std::vector<std::int64_t>>> k_shapes = {
+        {"s0", {}},
+        {"s1", {1}},
+        {"s11", {1, 1}},
+        {"r1", {k_rows}},
+        {"r2", {k_rows, 1}},
+    };
+    const std::array<std::pair<std::string, Dtype>, 3> k_dtypes = {{
+        {"f32", Dtype::f32},
+        {"f16", Dtype::f16},
+        {"bf16", Dtype::bf16},
+    }};
+
+    std::vector<TensorBuf> valid_pack;
+    for (const auto& [sname, sh] : k_shapes) {
+      const bool is_row = !sh.empty() && sh[0] == k_rows;
+      for (const auto& [dname, dt] : k_dtypes) {
+        valid_pack.push_back(make_buf(sname + "_" + dname + ".weight_scale", dt, sh, is_row ? row_vals : scalar_val));
+      }
+    }
+    const fs::path valid_p = td.dir / "scales_15_matrix.safetensors";
+    write_pack(valid_p, valid_pack);
+    const Safetensors vst(valid_p);
+    for (const auto& [sname, sh] : k_shapes) {
+      const bool is_row = !sh.empty() && sh[0] == k_rows;
+      for (const auto& [dname, dt] : k_dtypes) {
+        const std::string pfx = sname + "_" + dname;
+        const TensorView& tv = quant::check_int8_row_scales(vst, pfx, k_rows);
+        require(tv.dtype == dt, pfx + ": check_int8_row_scales dtype match");
+        std::vector<float> got(k_rows, 0.0f);
+        quant::read_int8_row_scales(vst, pfx, k_rows, got.data());
+        for (int r = 0; r < k_rows; ++r) {
+          const float want = is_row ? row_vals[static_cast<std::size_t>(r)] : scalar_val[0];
+          require(std::fabs(got[static_cast<std::size_t>(r)] - want) < 1e-6f, pfx + ": scale value parity");
+        }
+      }
+    }
+
+    std::vector<std::int32_t> i32_vals(k_rows, 1);
+    std::vector<std::byte> i32_raw(i32_vals.size() * sizeof(std::int32_t));
+    std::memcpy(i32_raw.data(), i32_vals.data(), i32_raw.size());
+    std::vector<TensorBuf> invalid_pack = {
+        make_buf("inv_nan.weight_scale", Dtype::f16, {1}, {std::numeric_limits<float>::quiet_NaN()}),
+        make_buf("inv_pinf.weight_scale", Dtype::bf16, {1}, {std::numeric_limits<float>::infinity()}),
+        make_buf("inv_ninf.weight_scale", Dtype::f32, {1}, {-std::numeric_limits<float>::infinity()}),
+        make_buf("inv_zero.weight_scale", Dtype::bf16, {k_rows, 1}, {1.f, 0.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f}),
+        make_buf("inv_neg.weight_scale", Dtype::f16, {k_rows}, {1.f, 1.f, -1.f, 1.f, 1.f, 1.f, 1.f, 1.f}),
+        make_buf("inv_f16_underflow.weight_scale", Dtype::f16, {1}, {1e-9f}),
+        make_buf("inv_rows_plus1.weight_scale", Dtype::f32, {k_rows + 1}, std::vector<float>(k_rows + 1, 0.5f)),
+        make_buf("inv_rows_2.weight_scale", Dtype::f32, {k_rows, 2}, std::vector<float>(k_rows * 2, 0.5f)),
+        make_buf("inv_2_rows.weight_scale", Dtype::f32, {2, k_rows}, std::vector<float>(k_rows * 2, 0.5f)),
+        TensorBuf{"inv_i32.weight_scale", Dtype::i32, {k_rows}, std::move(i32_raw)},
+    };
+    const fs::path inv_p = td.dir / "scales_invalid_matrix.safetensors";
+    write_pack(inv_p, invalid_pack);
+    const Safetensors ist(inv_p);
+    std::vector<float> sink(k_rows, 0.0f);
+    for (const char* pfx : {"inv_nan", "inv_pinf", "inv_ninf", "inv_zero", "inv_neg", "inv_f16_underflow",
+                            "inv_rows_plus1", "inv_rows_2", "inv_2_rows", "inv_i32"}) {
+      require(!error_of([&] { quant::read_int8_row_scales(ist, pfx, k_rows, sink.data()); }).empty(),
+              std::string("invalid weight_scale must fail closed: ") + pfx);
+    }
+
+    const fs::path trunc_p = td.dir / "scales_truncated.safetensors";
+    write_pack(trunc_p, {f32_buf("tr.weight_scale", {k_rows, 1}, row_vals)});
+    fs::resize_file(trunc_p, fs::file_size(trunc_p) - 4);
+    require(!error_of([&] {
+              const Safetensors tst(trunc_p);
+              quant::read_int8_row_scales(tst, "tr", k_rows, sink.data());
+            }).empty(),
+            "truncated weight_scale file must fail closed");
   }
 
   {
