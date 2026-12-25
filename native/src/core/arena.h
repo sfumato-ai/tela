@@ -10,6 +10,7 @@ namespace tela {
 struct Slot {
   std::size_t bytes = 0;
   int first = 0, last = 0;
+  std::size_t align_bytes = 0;
 };
 
 struct Placement {
