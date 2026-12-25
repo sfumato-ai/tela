@@ -191,8 +191,7 @@ add_library(tela_core STATIC
   src/core/fetch.cpp
   src/core/heap.cpp
   src/core/log.cpp
-  src/core/os/proc.cpp
-  src/core/os/term.cpp
+  ${_tela_os_sources}
   src/core/os/nvml.cpp
   src/core/parse.cpp
   src/core/perf.cpp
@@ -548,7 +547,8 @@ endif()
 
 add_library(tela_w4a4 SHARED
   src/core/check.cpp
-  ${_tela_os_sources}
+  src/core/os/proc.cpp
+  src/core/os/term.cpp
   src/kernels/linear/int4_quant.cu
   src/kernels/linear/int4_gemm.cu
   src/kernels/linear/w4a8_gemm.cu
@@ -734,6 +734,7 @@ if(TELA_TESTS)
   tela_add_test(cpu cli_combinations tests/cpu/cli/cli_combinations.cpp tela_cli_support)
   add_dependencies(test_cli_combinations tela-cli)
   tela_add_test(cpu concurrency tests/cpu/core/concurrency.cpp tela_cli_support)
+  tela_add_test(cpu core_admission tests/cpu/core/admission.cpp tela_core)
   tela_add_test(cpu core_arena tests/cpu/core/core_arena.cpp tela_core)
   tela_add_test(cpu core_duty tests/cpu/core/core_duty.cpp tela_core)
   tela_add_test(cpu core_fetch tests/cpu/core/core_fetch.cpp tela_core)
@@ -741,6 +742,7 @@ if(TELA_TESTS)
   tela_add_test(cpu core_oom_report tests/cpu/core/core_oom_report.cpp tela_core)
   tela_add_test(cpu core_os tests/cpu/core/core_os.cpp tela_core)
   tela_add_test(cpu nvml_fault tests/cpu/core/nvml_fault.cpp tela_core)
+  tela_add_test(cpu pinned_reserved_ledger tests/cpu/core/pinned_reserved_ledger.cpp tela_core)
   tela_add_test(cpu wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_gpu tela_vram)
   tela_add_test(cpu host_budget_matrix tests/cpu/gpu/host_budget_matrix.cpp tela_core)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
@@ -884,10 +886,17 @@ if(TELA_TESTS)
   )
   set_tests_properties(abi_exports PROPERTIES LABELS "cpu" TIMEOUT 60)
 
+  add_custom_target(prove_memory_layout
+    COMMAND ${Python3_EXECUTABLE} "${PROJECT_SOURCE_DIR}/../scripts/prove_memory_layout.py"
+    DEPENDS tests/formal/memory_cost.cpp
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/.."
+  )
+
   set_tests_properties(
     c_abi_concurrency
     cli_combinations
     concurrency
+    core_admission
     core_duty
     core_log
     core_oom_report
@@ -904,6 +913,7 @@ if(TELA_TESTS)
     model_blob_store
     model_nvfp4_cache
     nvml_fault
+    pinned_reserved_ledger
     regressions_v0518
     serve_auth
     stack_headroom
@@ -917,6 +927,7 @@ if(TELA_TESTS)
   set_tests_properties(
     cli_combinations
     concurrency
+    core_admission
     core_duty
     core_oom_report
     engine_interactions
@@ -924,6 +935,7 @@ if(TELA_TESTS)
     fastpath_contracts
     h3_preview_tae
     health_residency
+    pinned_reserved_ledger
     regressions_v0518
     serve_auth
     streaming_video_io
