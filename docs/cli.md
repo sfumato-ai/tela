@@ -748,6 +748,10 @@ python3 tools/calibrate_plato_key.py \
 | `--reuse-anchor <k>` | `0` | First step that takes part in block-KV reuse; steps before `k` skip block-KV reuse |
 | `--reuse-schedule <adaptive\|flat>` | follows `--reuse` / `--reuse-blocks` | `flat` keeps `--reuse-blocks` constant; `adaptive` ramps 48% → 60% → 72% across reused steps; also enables `--step-cache reuse` when it was `off` |
 | `--vram-budget <tier>`, `--ram-budget <tier>`, `--spill-dir <dir>` | `auto`, `$TELA_RAM_BUDGET` (physical RAM), `$TELA_SPILL_DIR` → `$TELA_CACHE/spill` | Hard VRAM cap (`auto`, `<N>mb`/`mib`, `<N>gb`/`gib` up to `1024 GiB`), host-RAM ceiling, and NVMe spillover directory for `disk`-tier streaming |
+| `--residency <keep\|park>` | planner `auto` | Override DiT weight residency across render stages (`keep` retains DiT weights in VRAM; `park` parks DiT weights to host RAM between stages to free VRAM) |
+| `--one-shot [on\|off]` (`--oneshot`) | `on` (single CLI render), `off` (`tela serve` / multi-run) | Single-render lifecycle hint: releases stage weights immediately after use and bypasses `--preload-codecs` host retention; pass `--one-shot off` to keep codecs warm across batch runs |
+| `--reset` | off | Clear all previously parsed options (including earlier `--preset` defaults and repeatable flags) back to defaults before applying subsequent flags |
+| `--prompt-refs <none\|off\|csv>` | auto (from `--ref ...:prompt`) | Comma-separated 0-based `s<index>` (sheet/image) and `g<index>` (guide/video) indices routed to the prompt encoder only without VAE latent encoding (`none`/`off` clears; emitted automatically by `:prompt` on `--ref`) |
 | `--gpu-limit <10..100[%]\|off\|auto>` | `100` (`$TELA_GPU_LIMIT`) | Closed-loop GPU duty-cycle pacing |
 | `--swiglu-quant <on\|off>` | `on` | Fused SwiGLU + activation-quantize kernel in quantized DiT MLP (`off` splits BF16 SwiGLU + quantize on INT8) |
 | `--refiner-residency <auto\|host>` | `auto` | H3 only: `host` keeps text refiner in ~1.5 GiB system RAM to free VRAM |

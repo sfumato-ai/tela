@@ -377,6 +377,71 @@ void test_resolve_options_and_pack(const fs::path& dir) {
           "audio RefMod packed into cond_audio");
 }
 
+void test_unicode_path_matrix(const fs::path& dir) {
+  const std::array<std::pair<const char*, const char*>, 5> k_stems = {{
+      {"ascii", "cat_ascii"},
+      {"cjk_bmp", "\xE7\x99\xBD\xE7\x8C\xAB"},
+      {"accented", "caf\xC3\xA9_na\xC3\xAFve"},
+      {"non_bmp_surrogate", "\xE7\xBB\x84\xE5\x90\x88\xF0\xA0\xAE\xB7"},
+      {"spaces", "my ref 01"},
+  }};
+
+  const fs::path models_root = dir / parse::path_from_utf8("models_\xE7\x99\xBD\xE7\x8C\xAB");
+  fs::create_directories(models_root / "refmods");
+
+  for (const auto& [label, stem_u8] : k_stems) {
+    const fs::path sub = dir / parse::path_from_utf8(std::string("dir_") + stem_u8);
+    fs::create_directories(sub);
+
+    const fs::path v4_path = sub / parse::path_from_utf8(std::string(stem_u8) + ".safetensors");
+    const refmod::Item single = make_visual(refmod::Kind::image, 1, 16, 16, "", 0.35f);
+    refmod::save(v4_path, std::span(&single, 1));
+    const auto loaded_v4 = refmod::load(v4_path);
+    require(loaded_v4.size() == 1 && loaded_v4[0].name == stem_u8 && loaded_v4[0].latent == single.latent,
+            std::string(label) + ": v4 Unicode save/load stem preservation");
+
+    const fs::path v5_path = sub / parse::path_from_utf8(std::string(stem_u8) + "_bundle.safetensors");
+    const std::array<refmod::Item, 2> items = {
+        make_visual(refmod::Kind::image, 1, 16, 16, "", 0.2f),
+        make_audio(6, "", 0.15f),
+    };
+    refmod::save(v5_path, items);
+    const auto loaded_v5 = refmod::load(v5_path);
+    require(loaded_v5.size() == 2 && loaded_v5[0].latent == items[0].latent && loaded_v5[1].latent == items[1].latent,
+            std::string(label) + ": v5 bundle Unicode save/load");
+
+    const fs::path legacy_path = sub / parse::path_from_utf8(std::string(stem_u8) + "_legacy.safetensors");
+    const fs::path sidecar_path = sub / parse::path_from_utf8(std::string(stem_u8) + "_legacy.json");
+    {
+      const TensorView tv{Dtype::f32, {1, model::latent_channels, 1, 16, 16},
+                          reinterpret_cast<const std::byte*>(single.latent.data()),
+                          single.latent.size() * sizeof(float)};
+      const std::array<std::pair<std::string, TensorView>, 1> tensors = {{{"latent", tv}}};
+      write_safetensors(legacy_path, tensors);
+      check::write_text(sidecar_path,
+                        std::string("{\"name\":\"") + stem_u8 +
+                            "\",\"mode\":\"encode\",\"source\":\"image\",\"_format_version\":2}");
+    }
+    const auto loaded_legacy = refmod::load(legacy_path);
+    require(loaded_legacy.size() == 1 && loaded_legacy[0].name == stem_u8 &&
+                loaded_legacy[0].latent == single.latent,
+            std::string(label) + ": legacy .json sidecar Unicode load");
+
+    const std::string spec_str = parse::utf8_from_path(v5_path) + ":0.75:2";
+    const auto parsed = refmod::parse_spec(spec_str);
+    require(parse::utf8_from_path(parsed.path) == parse::utf8_from_path(v5_path) &&
+                std::abs(parsed.strength - 0.75f) < 1e-6f && parsed.copies == 2,
+            std::string(label) + ": parse_spec Unicode path with :strength:copies");
+
+    const fs::path bare_saved = refmod::resolve_save_path(stem_u8, models_root);
+    require(parse::utf8_from_path(bare_saved.stem()) == stem_u8,
+            std::string(label) + ": resolve_save_path bare Unicode stem");
+    refmod::save(bare_saved, std::span(&single, 1));
+    require(refmod::resolve_path(stem_u8, models_root) == bare_saved,
+            std::string(label) + ": resolve_path bare Unicode name");
+  }
+}
+
 }
 
 int main() {
@@ -387,5 +452,6 @@ int main() {
     test_legacy_v2_and_sidecar(scratch.dir);
     test_blur_curves_and_mask();
     test_resolve_options_and_pack(scratch.dir);
+    test_unicode_path_matrix(scratch.dir);
   });
 }

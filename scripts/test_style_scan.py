@@ -69,6 +69,9 @@ CASES = (
     Case("ctest-missing-mt-bad", "ctest_missing_mt_bad", ("--strict", "--include-tests", "--check-ctest-labels"), 1, ("ctest_missing_mt", "foo_mt")),
     Case("ctest-missing-sanfast-bad", "ctest_missing_sanfast_bad", ("--strict", "--include-tests", "--check-ctest-labels"), 1, ("ctest_missing_sanitizer_fast", "bar_l0")),
     Case("ctest-labels-ok", "ctest_labels_ok", ("--strict", "--include-tests"), 0, ("4_tests_build_docs", "0 /")),
+    Case("printf-path-cstr-bad", "printf_path_cstr_bad", ("--strict",), 1, ("printf_path_c_str",)),
+    Case("narrow-path-string-bad", "narrow_path_string_bad", ("--strict",), 1, ("narrow_path_string",)),
+    Case("utf8-path-loader-ok", "utf8_path_loader_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /   1 dirty files")),
     Case("per-file-hits-printed", "dirty", (), 0, ("--- 1_kernels", "src/kernels/bad.cu", "[marker]")),
 )
 
@@ -263,6 +266,45 @@ def make_repo(root: Path, layout: str) -> Path:
             'set_tests_properties(bar_l0 PROPERTIES LABELS "l0;sanitizer_fast")\n'
         )
         (root / "native" / "CMakeLists.txt").write_text(cmake, encoding="utf-8")
+        return root
+    if layout == "printf_path_cstr_bad":
+        core = root / "native" / "src" / "core"
+        core.mkdir(parents=True, exist_ok=True)
+        (core / "log_path.cpp").write_text(
+            "#include <cstdio>\n#include <filesystem>\n"
+            "namespace tela {\n"
+            "void show(const std::filesystem::path& p) {\n"
+            '    std::printf("%s\\n", p.c_str());\n'
+            "}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        return root
+    if layout == "narrow_path_string_bad":
+        core = root / "native" / "src" / "core"
+        core.mkdir(parents=True, exist_ok=True)
+        (core / "safetensors.cpp").write_text(
+            "#include <filesystem>\n#include <string>\n"
+            "namespace tela {\n"
+            "std::string leaf(const std::filesystem::path& p) {\n"
+            "    return p.filename().string();\n"
+            "}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        return root
+    if layout == "utf8_path_loader_ok":
+        core = root / "native" / "src" / "core"
+        core.mkdir(parents=True, exist_ok=True)
+        (core / "safetensors.cpp").write_text(
+            "#include <cstdio>\n#include <filesystem>\n#include <string>\n"
+            "namespace tela {\n"
+            "void show(const std::filesystem::path& p) {\n"
+            '    std::printf("%s\\n", parse::utf8_from_path(p).c_str());\n'
+            "}\n"
+            "}\n",
+            encoding="utf-8",
+        )
         return root
     raise AssertionError(f"unknown layout {layout}")
 

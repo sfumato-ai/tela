@@ -35,6 +35,28 @@ NARROW_PATH_CAST_RE = re.compile(
 NARROW_PATH_VAR_RE = re.compile(
     r"(?:^|\s)(?:const\s+)?(?:std::filesystem|fs)::path\s+[A-Za-z_]\w*\s*\(\s*(?!\)|\"\"|std::u8string)[^),;{}\n]+\)\s*;"
 )
+FS_PATH_DECL_RE = re.compile(
+    r"\b(?:std::filesystem|fs)::path\s*(?:const\s*)?[&*]?\s*([A-Za-z_]\w*)\b"
+)
+PRINTF_CALL_RE = re.compile(r"\b(?:std::)?(?:f?printf|snprintf)\s*\(")
+PATH_ACCESSOR_CSTR_RE = re.compile(
+    r"\.(?:filename|stem|extension|parent_path|root_path|lexically_normal)\s*\(\s*\)\s*\.c_str\s*\(\s*\)"
+)
+PATH_STRING_CALL_RE = re.compile(
+    r"(?:\.(?:filename|stem|extension|parent_path|root_path|path)\s*\(\s*\)|\b(?:path|file|file_|dir|out_path|tmp_path|src_path|dst_path|sidecar)\b)\.string\s*\(\s*\)"
+)
+LOADER_PATH_UTF8_FILES: frozenset[str] = frozenset({
+    "src/core/safetensors.cpp",
+    "src/core/parse.h",
+    "src/models/h3/refmod.cpp",
+    "src/models/h3/refmod_build.cpp",
+    "src/engine/media.cpp",
+    "src/engine/media/stream.cpp",
+    "src/engine/media/png.cpp",
+    "apps/tela/refmod.cpp",
+    "apps/tela/output_name.h",
+    "apps/tela/pull.cpp",
+})
 UNCHECKED_CUDA_RE = re.compile(r"^\s*(?:cuda(?:Malloc|Free|Memcpy|MemcpyAsync|Memset|MemsetAsync|StreamSynchronize|DeviceSynchronize|EventSynchronize|HostRegister|HostUnregister))\s*\(")
 BARE_CUDA_ARCH_RE = re.compile(r"^\s*#\s*(?:if|elif)\b[^\n]*\b__CUDA_ARCH__\b")
 DEFINED_CUDA_ARCH_RE = re.compile(r"\bdefined\s*(?:\(\s*__CUDA_ARCH__\s*\)|__CUDA_ARCH__\b)")
@@ -351,6 +373,9 @@ def scan_cpp_file(
     in_block_comment = False
     norm_lines: list[tuple[int, str]] = []
     prev_code = ""
+    path_vars = set(FS_PATH_DECL_RE.findall(text))
+    trimmed_rel = rel[len("native/"):] if rel.startswith("native/") else rel
+    enforce_utf8_path_string = trimmed_rel in LOADER_PATH_UTF8_FILES
 
     for idx, line in enumerate(lines, 1):
         stripped = line.strip()
@@ -412,6 +437,25 @@ def scan_cpp_file(
         if not is_test_or_tool and "/core/os/" not in norm_rel and Path(rel).name != "parse.h":
             if NARROW_PATH_CAST_RE.search(code_part) or (in_func_name is not None and NARROW_PATH_VAR_RE.search(code_part)):
                 hits.append({"line": idx, "rule": "narrow_path", "detail": stripped[:90]})
+
+        if not is_test_or_tool and "/core/os/" not in norm_rel and PRINTF_CALL_RE.search(code_part) and ".c_str()" in code_part:
+            if PATH_ACCESSOR_CSTR_RE.search(code_part):
+                hits.append({"line": idx, "rule": "printf_path_c_str", "detail": stripped[:90]})
+            else:
+                for cm in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z_]\w*)\s*\.c_str\s*\(\s*\)", code_part):
+                    if cm.group(1) in path_vars:
+                        hits.append({"line": idx, "rule": "printf_path_c_str", "detail": stripped[:90]})
+                        break
+
+        if not is_test_or_tool and enforce_utf8_path_string and ".string()" in code_part:
+            is_path_str = bool(PATH_STRING_CALL_RE.search(code_part))
+            if not is_path_str and path_vars:
+                for sm in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z_]\w*)\s*\.string\s*\(\s*\)", code_part):
+                    if sm.group(1) in path_vars:
+                        is_path_str = True
+                        break
+            if is_path_str:
+                hits.append({"line": idx, "rule": "narrow_path_string", "detail": stripped[:90]})
 
         if (
             not is_test_or_tool

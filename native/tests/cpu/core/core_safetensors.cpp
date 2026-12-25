@@ -1,5 +1,6 @@
 #include "common/test_support.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/safetensors.h"
 #include "core/sha256.h"
 
@@ -211,11 +212,63 @@ void test_safetensors_errors() {
   check::require(!check::error_of([&] { Safetensors truncated(synth); }).empty(), "truncated synthetic file throws");
 }
 
+void test_safetensors_unicode_path_matrix() {
+  TempDir root("safetensors_unicode_matrix");
+  const std::array<std::pair<const char*, const char*>, 5> k_stems = {{
+      {"ascii", "model_ascii"},
+      {"cjk_bmp", "\xE7\x99\xBD\xE7\x8C\xAB"},
+      {"accented", "caf\xC3\xA9_na\xC3\xAFve"},
+      {"non_bmp_surrogate", "\xE7\xBB\x84\xE5\x90\x88\xF0\xA0\xAE\xB7"},
+      {"spaces", "my lora 01"},
+  }};
+
+  for (const auto& [label, stem_u8] : k_stems) {
+    const fs::path sub = root.dir / parse::path_from_utf8(std::string("dir_") + stem_u8);
+    const fs::path single = sub / parse::path_from_utf8(std::string(stem_u8) + ".safetensors");
+    const std::vector<float> vals = {1.25f, -2.5f, 3.75f, 4.0f};
+    write_f32_shard(single, {{"lora_up.weight", vals}});
+
+    const auto resolved_file = Safetensors::try_resolve_checkpoint_path(single);
+    check::require(resolved_file.has_value() && *resolved_file == single,
+                   std::string(label) + ": try_resolve_checkpoint_path file");
+    const auto resolved_dir = Safetensors::try_resolve_checkpoint_path(sub);
+    check::require(resolved_dir.has_value() && *resolved_dir == single,
+                   std::string(label) + ": try_resolve_checkpoint_path dir");
+
+    Safetensors st(single);
+    std::vector<float> got(vals.size());
+    read_into(st, "lora_up.weight", got.data(), got.size());
+    check::require(got == vals, std::string(label) + ": single Unicode safetensors roundtrip");
+    const std::string miss_err = check::error_of([&] { (void)st.at("missing.weight"); });
+    check::require(miss_err.find(stem_u8) != std::string::npos,
+                   std::string(label) + ": error message preserves UTF-8 filename: " + miss_err);
+
+    const fs::path shard_dir = root.dir / parse::path_from_utf8(std::string("sharded_") + stem_u8);
+    const std::string s0 = std::string(stem_u8) + "-00001-of-00002.safetensors";
+    const std::string s1 = std::string(stem_u8) + "-00002-of-00002.safetensors";
+    write_f32_shard(shard_dir / parse::path_from_utf8(s0), {{"w0", {10.f, 20.f}}});
+    write_f32_shard(shard_dir / parse::path_from_utf8(s1), {{"w1", {30.f, 40.f}}});
+    const fs::path idx = shard_dir / parse::path_from_utf8(std::string(stem_u8) + ".safetensors.index.json");
+    write_text_file(idx, "{\"weight_map\":{\"w0\":\"" + s0 + "\",\"w1\":\"" + s1 + "\"}}");
+
+    const auto resolved_idx = Safetensors::try_resolve_checkpoint_path(shard_dir);
+    check::require(resolved_idx.has_value() && *resolved_idx == idx,
+                   std::string(label) + ": try_resolve_checkpoint_path sharded Unicode dir");
+    Safetensors sharded(shard_dir);
+    check::require(sharded.shard_count() == 2 && sharded.has("w0") && sharded.has("w1"),
+                   std::string(label) + ": sharded Unicode index load");
+    const std::string oob_err = check::error_of([&] { (void)sharded.shard(9); });
+    check::require(oob_err.find(stem_u8) != std::string::npos,
+                   std::string(label) + ": shard OOB error preserves UTF-8 path");
+  }
+}
+
 }
 
 int main() {
   return check::run("core_safetensors", [] {
     test_safetensors_sharded();
     test_safetensors_errors();
+    test_safetensors_unicode_path_matrix();
   });
 }
