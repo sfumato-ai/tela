@@ -22,27 +22,11 @@ namespace {
 
 struct RamBudgetState {
   struct Entry { std::uint64_t id = 0; std::optional<std::size_t> value; };
-  std::mutex mu, sync_mu;
+  std::mutex mu;
   std::uint64_t next_id = 0;
   std::vector<Entry> stack{Entry{}};
-  std::size_t active_cap = 0;
-  tela::admission::Ledger::Budget active_budget;
 };
 RamBudgetState& ram_budget_state() noexcept { static RamBudgetState state; return state; }
-
-void sync_ram_budget(tela::admission::Ledger& ledger) noexcept {
-  auto& st = ram_budget_state();
-  std::lock_guard sync_lock(st.sync_mu);
-  const std::size_t want = tela::os::host_ram_budget_bytes();
-  if (want == st.active_cap) return;
-  tela::admission::Ledger::Budget next;
-  if (want > 0) {
-    try { next = tela::admission::Ledger::Budget(ledger, {{{tela::admission::ResourceKind::ram, 0}, 0, want}, {{tela::admission::ResourceKind::commit, 0}, 0, want}}); }
-    catch (...) { return; }
-  }
-  st.active_cap = want;
-  std::swap(st.active_budget, next);
-}
 
 }  // namespace
 
@@ -185,8 +169,10 @@ std::optional<Reading> observe_memory(const Limit& lim) {
     return observe_process_reading(free_device_bytes(lim.resource.id), process_usage_bytes(lim.resource.id));
   return observe_host(lim, os::host_capacity());
 }
-Ledger& memory_ledger() {
-  static Ledger ledger([] {
+namespace {
+struct LedgerHolder { Ledger ledger; std::mutex sync_mu; std::size_t active_cap = 0; Ledger::Budget active_budget; };
+LedgerHolder& ledger_holder() {
+  static LedgerHolder holder{Ledger([] {
     const os::HostCapacity host = os::host_capacity();
     std::vector<Limit> limits;
     for (Resource s : k_host_scopes) {
@@ -198,18 +184,29 @@ Ledger& memory_ledger() {
     }
     limits.push_back(Limit{k_disk, Account{.free_bytes = query_disk_free_bytes({})}, true, false});
     return limits;
-  }(), discover_resource);
-  static const bool synced = (sync_ram_budget(ledger), true);
-  (void)synced;
-  return ledger;
+  }(), discover_resource), {}, 0, {}};
+  return holder;
 }
+void sync_ram_budget_locked(LedgerHolder& h) noexcept {
+  std::lock_guard sync_lock(h.sync_mu);
+  const std::size_t want = os::host_ram_budget_bytes();
+  if (want == h.active_cap) return;
+  Ledger::Budget next;
+  if (want > 0) { try { next = Ledger::Budget(h.ledger, {{k_ram, 0, want}, {k_commit, 0, want}}); } catch (...) { return; } }
+  h.active_cap = want;
+  std::swap(h.active_budget, next);
+}
+}  // namespace
+
+void sync_ram_budget_state() noexcept { sync_ram_budget_locked(ledger_holder()); }
+Ledger& memory_ledger() { auto& h = ledger_holder(); static const bool synced = (sync_ram_budget_locked(h), true); (void)synced; return h.ledger; }
 std::size_t refresh_host_memory() {
-  auto& ledger = memory_ledger();
-  const auto scopes = std::span(k_host_scopes).first(k_host_scopes.size() - !ledger.inspect(k_cgroup).has_value());
+  auto& h = ledger_holder();
+  const auto scopes = std::span(k_host_scopes).first(k_host_scopes.size() - !h.ledger.inspect(k_cgroup).has_value());
   std::optional<os::HostCapacity> host;
-  ledger.refresh([&](const Limit& l) { if (!host) host = os::host_capacity(); return observe_host(l, *host); }, false, scopes);
-  sync_ram_budget(ledger);
-  return host->pin_headroom_bytes;
+  h.ledger.refresh([&](const Limit& l) { if (!host) host = os::host_capacity(); return observe_host(l, *host); }, false, scopes);
+  sync_ram_budget_locked(h);
+  return host ? host->pin_headroom_bytes : os::host_capacity().pin_headroom_bytes;
 }
 void refresh_disk_memory(const std::filesystem::path& dir) {
   memory_ledger().refresh([b = query_disk_free_bytes(dir)](const Limit&) { return Reading{.free_bytes = b}; }, false, std::span(&k_disk, 1));
@@ -236,11 +233,11 @@ Ledger::Grant reserve_device_vram(int device, std::size_t bytes) {
   });
 }
 Ledger::Grant reserve_host_ram(std::size_t bytes) {
-  auto& ledger = memory_ledger();
-  sync_ram_budget(ledger);
+  auto& h = ledger_holder();
+  sync_ram_budget_locked(h);
   std::array<Amount, 3> reqs{{{k_ram, bytes}, {k_commit, bytes}}};
-  const auto span = std::span(reqs).first(ledger.inspect(k_cgroup) ? (reqs[2] = {k_cgroup, bytes}, 3) : 2);
-  return reserve_retry(ledger, span, [](const Exhausted& e) { return retry_host_exhausted(e, false); });
+  const auto span = std::span(reqs).first(h.ledger.inspect(k_cgroup) ? (reqs[2] = {k_cgroup, bytes}, 3) : 2);
+  return reserve_retry(h.ledger, span, [](const Exhausted& e) { return retry_host_exhausted(e, false); });
 }
 Ledger::Grant reserve_host_pin(std::size_t span_bytes, std::size_t headroom_bytes) {
   auto& ledger = memory_ledger();
@@ -273,7 +270,7 @@ void pop_scope(std::uint64_t& token, bool commit_scope) noexcept {
     }
   }
   token = 0;
-  sync_ram_budget(cuda::memory_ledger());
+  cuda::sync_ram_budget_state();
 }
 
 }  // namespace
@@ -288,16 +285,16 @@ std::optional<std::size_t> explicit_host_ram_budget_bytes() noexcept {
 std::size_t host_ram_budget_bytes() noexcept { return explicit_host_ram_budget_bytes().value_or(host_ram_env_bytes()); }
 void set_host_ram_budget_bytes(std::size_t bytes) noexcept {
   { auto& st = ram_budget_state(); std::lock_guard lock(st.mu); st.stack[0].value = bytes; }
-  sync_ram_budget(cuda::memory_ledger());
+  cuda::sync_ram_budget_state();
 }
 void clear_host_ram_budget_bytes() noexcept {
   { auto& st = ram_budget_state(); std::lock_guard lock(st.mu); st.stack[0].value.reset(); }
-  sync_ram_budget(cuda::memory_ledger());
+  cuda::sync_ram_budget_state();
 }
 ScopedRamBudget::ScopedRamBudget(std::optional<std::size_t> next_bytes, bool apply) noexcept {
   if (!apply) return;
   { auto& st = ram_budget_state(); std::lock_guard lock(st.mu); st.stack.push_back({token_ = ++st.next_id, next_bytes}); }
-  sync_ram_budget(cuda::memory_ledger());
+  cuda::sync_ram_budget_state();
 }
 void ScopedRamBudget::commit() noexcept { pop_scope(token_, true); }
 ScopedRamBudget::~ScopedRamBudget() noexcept { pop_scope(token_, false); }
