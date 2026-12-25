@@ -1,5 +1,5 @@
 #include "common/gpu_support.h"
-#include "../text_encoder_test.h"
+#include "common/text_encoder_test.h"
 #include "core/check.h"
 #include "core/ring.h"
 #include "kernels/norm/norm.h"
