@@ -95,7 +95,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
   engine::RenderMeta meta() const override {
     engine::RenderMeta m;
     m.family = "seedvr2";
-    m.model = ckpt_path_.empty() ? "seedvr2" : ckpt_path_.filename().string();
+    m.model = ckpt_path_.empty() ? "seedvr2" : parse::utf8_from_path(ckpt_path_.filename());
     m.quant = (target_format_ == linear::Format::int8) ? "int8" : "bf16";
     return m;
   }
@@ -127,13 +127,15 @@ class SeedVr2Pipeline final : public engine::Pipeline {
 
     auto dit_st = std::make_shared<const Safetensors>(plan.ckpt_path);
     const auto arch_opt = probe_arch(*dit_st);
-    if (!arch_opt) throw parse::ValidationError(plan.ckpt_path.string() + ": not a SeedVR2 checkpoint", "upscaler");
+    if (!arch_opt)
+      throw parse::ValidationError(parse::utf8_from_path(plan.ckpt_path) + ": not a SeedVR2 checkpoint", "upscaler");
     plan.arch = *arch_opt;
     plan.target_format = resolve_weight_format(plan.arch, plan.opts);
 
     const Safetensors vae_st(plan.vae_path);
     if (!vae_st.has("encoder.conv_in.weight") || !vae_st.has("decoder.conv_out.weight"))
-      throw parse::ValidationError(plan.vae_path.string() + ": not a valid SeedVR2 EMA VAE checkpoint", "upscaler");
+      throw parse::ValidationError(parse::utf8_from_path(plan.vae_path) + ": not a valid SeedVR2 EMA VAE checkpoint",
+                                   "upscaler");
 
     if (configured_ && plan.device == device_ && plan.ckpt_path == ckpt_path_ && plan.vae_path == vae_path_ &&
         plan.arch == arch_ && plan.target_format == target_format_) {

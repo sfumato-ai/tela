@@ -506,14 +506,28 @@ void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& d
           const std::size_t fbytes = std::size_t(vr.width) * std::size_t(vr.height) * 3;
           ev.decoded_rgb = vr.rgb + std::size_t(mid) * fbytes;
           ev.decoded_w = vr.width, ev.decoded_h = vr.height;
-          if (r->tae_view)
-            *r->tae_view = {.rgb = vr.rgb, .frame_count = vr.frame_count, .width = vr.width,
-                            .height = vr.height, .fps = vr.fps};
+          if (r->tae_view) {
+            if (r->tae_view_mu) {
+              std::lock_guard<std::mutex> lk(*r->tae_view_mu);
+              *r->tae_view = {.rgb = vr.rgb, .frame_count = vr.frame_count, .width = vr.width,
+                              .height = vr.height, .fps = vr.fps};
+            } else {
+              *r->tae_view = {.rgb = vr.rgb, .frame_count = vr.frame_count, .width = vr.width,
+                              .height = vr.height, .fps = vr.fps};
+            }
+          }
         }
       } catch (const std::exception& err) {
         log("preview", std::format("disabling TAE preview for this render: {}", err.what()));
         if (st) gpu::drain_teardown(st);
-        if (r->tae_view) *r->tae_view = {};
+        if (r->tae_view) {
+          if (r->tae_view_mu) {
+            std::lock_guard<std::mutex> lk(*r->tae_view_mu);
+            *r->tae_view = {};
+          } else {
+            *r->tae_view = {};
+          }
+        }
         r->tae->release_gpu();
         r->tae = nullptr;
       }
@@ -713,7 +727,7 @@ class H3Pipeline final : public engine::Pipeline {
       b.cc = model_.profile.facts.cc, b.gpu_name = gpu_name_.c_str(), b.quant = model::quant_label(model_.profile.precision);
       b.vram_budget = options_.vram_budget_bytes, b.encode_ms = b.dit_ms = b.decode_ms = -1.0, b.cuda_stream = stream;
       b.latent_channels = model::latent_channels;
-      preview_tae_view_ = {};
+      clear_preview_view();
       start_auto_preview_fetch(s.relay.fn != nullptr, s.eff_pack.is_lock_video);
     }
     ScopeGuard cancel_preview_fetch{[&] {
@@ -836,12 +850,15 @@ class H3Pipeline final : public engine::Pipeline {
     models::h3::reset_graph_cache(model_, stream, true);
     if (!dit_load_pending_) park_heaps(model_, stream);
     codecs_.reset();
-    preview_tae_view_ = {};
+    clear_preview_view();
     if (preview_tae_) preview_tae_->release_gpu();
     if (stream) gpu::sync_setup(stream);
   }
 
-  engine::PreviewFramesView preview_frames() const noexcept override { return preview_tae_view_; }
+  engine::PreviewFramesView preview_frames() const noexcept override {
+    std::lock_guard<std::mutex> lk(preview_mu_);
+    return preview_tae_view_;
+  }
 
   void release_vram(cudaStream_t stream) noexcept override { release_resources(stream); }
 
@@ -887,7 +904,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (stream) gpu::drain_teardown(stream);
     cache_ = engine::Cache{}, codecs_.reset();
     preview_fetch_.reset();
-    preview_tae_view_ = {};
+    clear_preview_view();
     preview_tae_.reset();
     preview_tae_failed_ = false;
     clear_model_state(model_, true);
@@ -1174,7 +1191,7 @@ class H3Pipeline final : public engine::Pipeline {
     else if (plan.codecs == CodecAction::reset) codecs_.reset();
     if (tae_changed) {
       preview_fetch_.reset();
-      preview_tae_view_ = {};
+      clear_preview_view();
       preview_tae_.reset();
       preview_tae_failed_ = false;
     }
@@ -1250,7 +1267,7 @@ class H3Pipeline final : public engine::Pipeline {
     s.relay.tae = nullptr;
     s.relay.try_upgrade_tae = nullptr;
     s.relay.upgrade_ctx = nullptr;
-    preview_tae_view_ = {};
+    clear_preview_view();
     if (s.relay.fn && options_.preview != engine::PreviewMode::off &&
         options_.preview_vae.mode != engine::PreviewVaeMode::off && !s.eff_pack.is_lock_video) {
       const std::size_t usable =
@@ -1258,6 +1275,7 @@ class H3Pipeline final : public engine::Pipeline {
       const std::size_t tae_headroom = vram::sat_sub(usable, mapped_vram_bytes(model_));
       if (tae_headroom > 0) {
         s.relay.tae_view = &preview_tae_view_;
+        s.relay.tae_view_mu = &preview_mu_;
         s.relay.tae_fps = options_.preview_vae.fps;
         s.relay.tae_allow_graph = options_.cuda_graph != plan::CudaGraph::off;
         s.relay.tae_vram_budget = tae_headroom;
@@ -1273,7 +1291,8 @@ class H3Pipeline final : public engine::Pipeline {
       s.relay.tae = nullptr;
       s.relay.try_upgrade_tae = nullptr;
       s.relay.upgrade_ctx = nullptr;
-      preview_tae_view_ = {};
+      s.relay.tae_view_mu = nullptr;
+      clear_preview_view();
       if (preview_tae_) {
         if (stream) gpu::drain_teardown(stream);
         preview_tae_->release_gpu();
@@ -1444,10 +1463,16 @@ class H3Pipeline final : public engine::Pipeline {
     }
   }
 
+  void clear_preview_view() noexcept {
+    std::lock_guard<std::mutex> lk(preview_mu_);
+    preview_tae_view_ = {};
+  }
+
   model::Options options_;
   model::Model model_;
   std::unique_ptr<engine::Codecs> codecs_;
   std::unique_ptr<tae::Decoder> preview_tae_;
+  mutable std::mutex preview_mu_;
   engine::PreviewFramesView preview_tae_view_{};
   bool preview_tae_failed_ = false;
   model::AsyncPreviewFetch preview_fetch_;

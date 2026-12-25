@@ -800,7 +800,16 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
 
   if (key == "prompt") { spec.prompt = res.resolve_prompt(param, value); return; }
   if (key == "prompt-neg") { spec.prompt_neg = res.resolve_prompt(param, value); return; }
-  if (key == "model") { if (policy == SpecPolicy::http_upload) validate_model_id(value); spec.model = std::string(value); return; }
+  if (key == "model") {
+    if (policy == SpecPolicy::http_upload) {
+      if (error_param == "options")
+        throw BadRequest("'model' must be passed as a top-level field, not inside 'options'", "options", 400,
+                         "invalid_value");
+      validate_model_id(value);
+    }
+    spec.model = std::string(value);
+    return;
+  }
   if (key == "size") {
     if (policy == SpecPolicy::http_upload && ascii_lower(value) == "auto") { spec.size.clear(); spec.width = spec.height = 0; return; }
     apply_size_spec(std::string(value), spec.width, spec.height, spec.options, "size");

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/os.h"
+#include "core/spill_file.h"
 #include "tela/engine.h"
 
 #include <algorithm>
@@ -119,7 +120,7 @@ class MemoryFrameSink final : public FrameSink {
   void open(int width, int height, int expected_frames, double fps,
             const VideoAudioSource& audio = {}, int fps_num = 0, int fps_den = 0) override;
   void write_frame(const std::uint8_t* rgb) override;
-  void finish() override { finished_ = true; }
+  void finish() override;
 
   int width() const noexcept { return width_; }
   int height() const noexcept { return height_; }
@@ -138,6 +139,67 @@ class MemoryFrameSink final : public FrameSink {
   double fps_ = 24.0;
   std::size_t frame_bytes_ = 0;
   bool open_ = false, finished_ = false;
+};
+
+class SpillFrameSource final : public FrameSource {
+ public:
+  SpillFrameSource(std::span<const SpillRange> ranges, int frames, int width, int height, double fps = 24.0);
+
+  int width() const noexcept override { return width_; }
+  int height() const noexcept override { return height_; }
+  int frame_count() const noexcept override { return frames_; }
+  double fps() const noexcept override { return fps_; }
+  bool read_frame(std::uint8_t* dst_rgb) override;
+  void reset() override { cursor_ = 0; }
+
+ private:
+  std::vector<SpillRange> ranges_;
+  int frames_ = 0, width_ = 0, height_ = 0, cursor_ = 0;
+  double fps_ = 24.0;
+  std::size_t frame_bytes_ = 0;
+};
+
+class SpillFrameSink final : public FrameSink {
+ public:
+  explicit SpillFrameSink(std::filesystem::path spill_root);
+  void open(int width, int height, int expected_frames, double fps,
+            const VideoAudioSource& audio = {}, int fps_num = 0, int fps_den = 0) override;
+  void write_frame(const std::uint8_t* rgb) override;
+  void finish() override;
+
+  bool is_finished() const noexcept { return finished_; }
+  int width() const noexcept { return width_; }
+  int height() const noexcept { return height_; }
+  int frame_count() const noexcept { return static_cast<int>(ranges_.size()); }
+  double fps() const noexcept { return fps_; }
+  std::shared_ptr<SpillSession> session() const noexcept { return session_; }
+  std::vector<SpillRange>& ranges() noexcept { return ranges_; }
+  std::vector<float>& audio() noexcept { return audio_; }
+  int audio_rate() const noexcept { return audio_rate_; }
+
+ private:
+  std::filesystem::path spill_root_;
+  std::shared_ptr<SpillSession> session_;
+  std::vector<SpillRange> ranges_;
+  std::vector<float> audio_;
+  int width_ = 0, height_ = 0, audio_rate_ = 0;
+  double fps_ = 24.0;
+  std::size_t frame_bytes_ = 0;
+  bool open_ = false, finished_ = false;
+};
+
+class AudioAttachSink final : public FrameSink {
+ public:
+  AudioAttachSink(FrameSink& inner, AudioSpan audio) noexcept : inner_(inner), audio_(audio) {}
+
+  void open(int width, int height, int expected_frames, double fps, const VideoAudioSource& audio,
+            int fps_num, int fps_den) override;
+  void write_frame(const std::uint8_t* rgb) override { inner_.write_frame(rgb); }
+  void finish() override { inner_.finish(); }
+
+ private:
+  FrameSink& inner_;
+  AudioSpan audio_{};
 };
 
 class VideoReader final : public FrameSource {

@@ -378,7 +378,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 
 serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int workers)
     : backend(std::move(b)), bind_host(std::move(h)), max_workers(std::max(2, workers)),
-      vram_loaded(!backend.start_free), last_idle_tp(Clock::now()), default_model(backend.default_model) {
+      vram_loaded(!backend.start_free), last_idle_tp(steady_now()), default_model(backend.default_model) {
   if (has_header_crlf(backend.cors_origin))
     throw BadRequest("cors_origin must not contain CR or LF characters", "cors_origin");
   if (has_header_crlf(backend.api_key))
@@ -455,6 +455,7 @@ bool HttpServer::is_ready() const noexcept {
   return impl_->ready.load(std::memory_order_acquire) && !impl_->draining.load(std::memory_order_acquire);
 }
 std::uint64_t HttpServer::renders() const noexcept { return impl_->renders.load(std::memory_order_relaxed); }
+void HttpServer::advance_clock_for_test() noexcept { impl_->notify_clock_advanced(); }
 
 void HttpServer::run(const std::atomic<bool>* external_stop) {
   start();

@@ -79,7 +79,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
   engine::RenderMeta meta() const override {
     engine::RenderMeta m;
     m.family = "relayvsr";
-    m.model = ckpt_path_.empty() ? "relayvsr" : ckpt_path_.filename().string();
+    m.model = ckpt_path_.empty() ? "relayvsr" : parse::utf8_from_path(ckpt_path_.filename());
     m.quant = (target_format_ == linear::Format::int8) ? "int8" : "bf16";
     return m;
   }
@@ -108,7 +108,8 @@ class RelayVsrPipeline final : public engine::Pipeline {
 
     auto dit_st = std::make_shared<const Safetensors>(plan.ckpt_path);
     const auto arch_opt = probe_arch(*dit_st);
-    if (!arch_opt) throw parse::ValidationError(plan.ckpt_path.string() + ": not a RelayVSR checkpoint", "upscaler");
+    if (!arch_opt)
+      throw parse::ValidationError(parse::utf8_from_path(plan.ckpt_path) + ": not a RelayVSR checkpoint", "upscaler");
     plan.arch = *arch_opt;
     plan.target_format = resolve_weight_format(plan.arch, plan.opts);
 

@@ -89,6 +89,12 @@ void test_pinned_reserved_lazy_commit_under_tight_budget() {
       require(owned_of(k_pin) == pin0 + 8 * MiB, "Pinned::pin debits exact +8 MiB on pin");
       require(Pinned::total_pinned_bytes() == pin0 + 8 * MiB && os::currently_pinned_bytes() == pin0 + 8 * MiB,
               "total_pinned_bytes and currently_pinned_bytes read directly from Ledger");
+      require(!buf->pin(0, 512 * MiB, 0, nullptr),
+              "overlapping re-pin past 256 MiB commit cap must fail without destroying existing pin");
+      require(buf->is_pinned() && buf->pinned_offset() == 0 && buf->pinned_bytes() == 8 * MiB,
+              "existing 8 MiB pin must survive failed commit-delta re-pin");
+      require(owned_of(k_pin) == pin0 + 8 * MiB && Pinned::total_pinned_bytes() == pin0 + 8 * MiB,
+              "pin ledger balance unchanged after failed re-pin");
       buf->unpin();
       require(owned_of(k_pin) == pin0 && Pinned::total_pinned_bytes() == pin0,
               "Pinned::unpin credits exact -8 MiB on pin");

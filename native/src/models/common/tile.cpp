@@ -51,29 +51,48 @@ Tiles split_tiles(int input_len, int tile_overlap_min, int tile_px, int spatial_
 }
 
 std::vector<Tile1D> split_1d(int total, int tile, int overlap, int align) {
+  if (total <= 0 || tile <= 0 || align <= 0 || overlap < 0 || overlap >= tile)
+    throw std::invalid_argument("split_1d: invalid total=" + std::to_string(total) + " tile=" + std::to_string(tile) +
+                                " overlap=" + std::to_string(overlap) + " align=" + std::to_string(align));
   if (total <= tile) return {{0, total}};
+  if (tile < align)
+    throw std::invalid_argument("split_1d: tile " + std::to_string(tile) + " must be >= align " +
+                                std::to_string(align));
+  const auto ceil_align = [align](int v) { return ((v + align - 1) / align) * align; };
+  const int min_step = ceil_align((tile + 1) / 2);
+  int step = std::max(align, ((tile - overlap) / align) * align);
+  if (overlap <= tile / 2) step = std::max(step, min_step);
+
   std::vector<Tile1D> out;
-  const int step = std::max(align, tile - overlap);
   for (int pos = 0; pos < total;) {
     const int end = std::min(total, pos + tile);
-    const int start = (end == total) ? std::max(0, ((total - tile) / align) * align) : pos;
-    out.push_back({start, end - start});
-    if (end >= total) break;
+    if (end == total) {
+      int start = ceil_align(total - tile);
+      if (out.size() >= 2) {
+        const Tile1D& prev2 = out[out.size() - 2];
+        start = std::max(start, std::min(pos, ceil_align(prev2.start + prev2.len)));
+      }
+      out.push_back({start, end - start});
+      break;
+    }
+    out.push_back({pos, end - pos});
     pos += step;
   }
   return out;
 }
 
-std::vector<float> ramp_weights(int len, bool fade_lo, bool fade_hi, int overlap) {
+std::vector<float> ramp_weights(int len, int overlap_lo, int overlap_hi) {
+  if (len <= 0 || overlap_lo < 0 || overlap_hi < 0)
+    throw std::invalid_argument("ramp_weights: invalid len=" + std::to_string(len) +
+                                " overlap_lo=" + std::to_string(overlap_lo) +
+                                " overlap_hi=" + std::to_string(overlap_hi));
   std::vector<float> w(static_cast<std::size_t>(len), 1.0f);
-  if (overlap <= 0) return w;
-  const int ov = std::min(overlap, len / 2);
-  if (fade_lo) {
-    for (int i = 0; i < ov; ++i) w[static_cast<std::size_t>(i)] = float(i + 1) / float(ov + 1);
-  }
-  if (fade_hi) {
-    for (int i = 0; i < ov; ++i) w[static_cast<std::size_t>(len - 1 - i)] = float(i + 1) / float(ov + 1);
-  }
+  const int lo = std::min(overlap_lo, len);
+  const int hi = std::min(overlap_hi, len);
+  for (int i = 0; i < lo; ++i)
+    w[static_cast<std::size_t>(i)] *= float(i + 1) / float(lo + 1);
+  for (int i = 0; i < hi; ++i)
+    w[static_cast<std::size_t>(len - 1 - i)] *= float(i + 1) / float(hi + 1);
   return w;
 }
 

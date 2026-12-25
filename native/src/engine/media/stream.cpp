@@ -1,6 +1,7 @@
 #include "engine/media.h"
 #include "engine/media/internal.h"
 #include "gpu/profile.h"
+#include "core/checked.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
@@ -293,11 +294,81 @@ void MemoryFrameSink::open(int width, int height, int expected_frames, double fp
   open_ = true, finished_ = false;
 }
 void MemoryFrameSink::write_frame(const std::uint8_t* rgb) {
+  if (finished_) fail("MemoryFrameSink::write_frame: sink is already finished");
   if (!open_) fail("MemoryFrameSink::write_frame: sink is not open");
   if (!rgb) fail("MemoryFrameSink::write_frame: null RGB frame");
   if (frames_.size() + frame_bytes_ > frames_.capacity()) gpu::require_host_memory(frames_.size() + frame_bytes_, "frame buffer");
   frames_.insert(frames_.end(), rgb, rgb + frame_bytes_);
   ++frames_written_;
+}
+
+void MemoryFrameSink::finish() {
+  if (finished_) return;
+  if (!open_) fail("MemoryFrameSink::finish: sink was never opened");
+  open_ = false;
+  finished_ = true;
+}
+
+SpillFrameSource::SpillFrameSource(std::span<const SpillRange> ranges, int frames, int width, int height, double fps)
+    : ranges_(ranges.begin(), ranges.end()),
+      frames_(frames),
+      width_(width),
+      height_(height),
+      fps_(fps),
+      frame_bytes_(os::checked_rgb_bytes(1, height, width)) {}
+
+bool SpillFrameSource::read_frame(std::uint8_t* dst_rgb) {
+  if (!dst_rgb) fail("SpillFrameSource::read_frame: null destination");
+  if (cursor_ >= frames_) return false;
+  const bool per_frame = ranges_.size() == static_cast<std::size_t>(frames_);
+  const SpillRange& r = per_frame ? ranges_[static_cast<std::size_t>(cursor_)] : ranges_[0];
+  r.file->read_cached(r.file_offset + (per_frame ? 0 : std::size_t(cursor_) * frame_bytes_), dst_rgb, frame_bytes_);
+  ++cursor_;
+  return true;
+}
+
+SpillFrameSink::SpillFrameSink(fs::path spill_root) : spill_root_(std::move(spill_root)) {}
+
+void SpillFrameSink::open(int width, int height, int expected_frames, double fps, const VideoAudioSource& audio, int,
+                          int) {
+  if (width <= 0 || height <= 0 || expected_frames < 0) fail("SpillFrameSink::open: invalid dimensions");
+  width_ = width, height_ = height, fps_ = fps > 0.0 ? fps : 24.0;
+  frame_bytes_ = os::checked_rgb_bytes(1, height, width);
+  const std::size_t est = expected_frames > 0 ? os::checked_rgb_bytes(expected_frames, height, width) : frame_bytes_;
+  session_ = SpillSession::open(spill_root_, vram::sat_add(est, std::size_t(64) << 20));
+  ranges_.clear();
+  if (expected_frames > 0) ranges_.reserve(static_cast<std::size_t>(expected_frames));
+  audio_.clear(), audio_rate_ = 0;
+  if (audio.kind == AudioSourceKind::pcm_f32 && audio.pcm.pcm && audio.pcm.samples > 0 && audio.pcm.rate > 0) {
+    audio_.assign(audio.pcm.pcm, audio.pcm.pcm + std::size_t(audio.pcm.samples) * 2u);
+    audio_rate_ = audio.pcm.rate;
+  }
+  open_ = true;
+  finished_ = false;
+}
+
+void SpillFrameSink::write_frame(const std::uint8_t* rgb) {
+  if (finished_) fail("SpillFrameSink::write_frame: sink is already finished");
+  if (!open_ || !session_) fail("SpillFrameSink::write_frame: sink is not open");
+  if (!rgb) fail("SpillFrameSink::write_frame: null RGB frame");
+  ranges_.push_back(session_->write_host(reinterpret_cast<const std::byte*>(rgb), frame_bytes_));
+}
+
+void SpillFrameSink::finish() {
+  if (finished_) return;
+  if (!open_) fail("SpillFrameSink::finish: sink was never opened");
+  open_ = false;
+  finished_ = true;
+}
+
+void AudioAttachSink::open(int width, int height, int expected_frames, double fps, const VideoAudioSource& audio,
+                           int fps_num, int fps_den) {
+  VideoAudioSource eff = audio;
+  if (eff.kind == AudioSourceKind::none && audio_.pcm && audio_.samples > 0 && audio_.rate > 0) {
+    eff.kind = AudioSourceKind::pcm_f32;
+    eff.pcm = audio_;
+  }
+  inner_.open(width, height, expected_frames, fps, eff, fps_num, fps_den);
 }
 
 VideoReader::VideoReader(fs::path path, const std::atomic<bool>* cancel)

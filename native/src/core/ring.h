@@ -339,9 +339,11 @@ class Ring {
   std::byte* device_;
   cudaStream_t compute_;
   std::vector<gpu::Event> copied_, freed_;
+  std::vector<std::uint8_t> pending_release_;
   gpu::Stream copy_;
   std::exception_ptr issue_error_;
   int dev_ = 0;
+  bool copy_dirty_ = false;
   std::unique_ptr<RingFeeder> feeder_;
   void upload_piece(int piece);
   void issue();

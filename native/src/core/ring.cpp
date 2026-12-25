@@ -32,6 +32,22 @@ void note_pin_exhausted(const char* perf_key, const admission::Exhausted& e) {
 
 struct PinRegisterFailed {};
 
+void register_host_range(std::byte* base, std::size_t span, std::vector<cuda::PinSlice>& slices) {
+  slices.clear();
+  if (cudaHostRegister(base, span, cudaHostRegisterPortable) == cudaSuccess) return;
+  (void)cudaGetLastError();
+  if (span > cuda::k_pin_slice_bytes &&
+      cuda::SlicedPinnedHost::register_slices(base, span,
+                                              cudaHostRegisterPortable | cudaHostRegisterMapped, slices))
+    return;
+  throw PinRegisterFailed{};
+}
+
+void note_pin_rollback_failed() noexcept {
+  static std::once_flag once;
+  std::call_once(once, [] { perf::state().note("host_pin_rollback_failed", "previous_pin_lost"); });
+}
+
 std::size_t uncovered_bytes(const std::vector<std::pair<std::size_t, std::size_t>>& ranges, std::size_t a, std::size_t b) noexcept {
   std::size_t total = b > a ? b - a : 0;
   for (const auto& [lo, hi] : ranges)
@@ -161,31 +177,75 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
   }
   if (is_pinned_ && pinned_base_ == data_ + start && pinned_bytes_ == span) return true;
 
-  unpin();
   if (is_reserved_) {
-    try { commit(start, span); } catch (const admission::Exhausted& e) { note_pin_exhausted(perf_key, e); return false; }
+    try { commit(start, span); }
+    catch (const admission::Exhausted& e) { note_pin_exhausted(perf_key, e); return false; }
   } else if (!commit_grant_) {
     if (perf_key) perf::state().note(perf_key, "low_host_ram");
     return false;
   }
+
+  const bool had_pin = is_pinned_ && pinned_base_ != nullptr;
+  std::byte* const old_base = had_pin ? pinned_base_ : nullptr;
+  const std::size_t old_bytes = had_pin ? pinned_bytes_ : 0;
+  const bool old_sliced = had_pin && !pinned_slices_.empty();
+  if (had_pin) {
+    const std::size_t delta = span > old_bytes ? span - old_bytes : 0;
+    try {
+      const admission::Ledger::Grant pre_check = cuda::reserve_host_pin(delta, headroom_bytes);
+      (void)pre_check;
+    } catch (const admission::Exhausted& e) {
+      note_pin_exhausted(perf_key, e);
+      return false;
+    }
+  }
+
+  auto rollback_old = [&]() noexcept {
+    if (!had_pin) return;
+    try {
+      admission::Ledger::Grant rb_grant = cuda::reserve_host_pin(old_bytes, 0);
+      std::vector<cuda::PinSlice> rb_slices;
+      rb_grant.back([&] {
+        if (old_sliced) {
+          if (!cuda::SlicedPinnedHost::register_slices(
+                  old_base, old_bytes, cudaHostRegisterPortable | cudaHostRegisterMapped, rb_slices))
+            throw PinRegisterFailed{};
+        } else {
+          register_host_range(old_base, old_bytes, rb_slices);
+        }
+      });
+      pin_grant_ = std::move(rb_grant);
+      pinned_base_ = old_base;
+      pinned_bytes_ = old_bytes;
+      pinned_slices_ = std::move(rb_slices);
+      is_pinned_ = true;
+    } catch (...) {
+      pinned_slices_.clear();
+      pinned_base_ = nullptr;
+      pinned_bytes_ = 0;
+      is_pinned_ = false;
+      note_pin_rollback_failed();
+    }
+  };
+
+  unpin();
   admission::Ledger::Grant pin_grant;
   try { pin_grant = cuda::reserve_host_pin(span, headroom_bytes); }
-  catch (const admission::Exhausted& e) { note_pin_exhausted(perf_key, e); return false; }
+  catch (const admission::Exhausted& e) {
+    note_pin_exhausted(perf_key, e);
+    rollback_old();
+    return false;
+  }
+  std::vector<cuda::PinSlice> new_slices;
   try {
-    pin_grant.back([&] {
-      if (cudaHostRegister(data_ + start, span, cudaHostRegisterPortable) == cudaSuccess) return;
-      (void)cudaGetLastError();
-      if (span > cuda::k_pin_slice_bytes &&
-          cuda::SlicedPinnedHost::register_slices(data_ + start, span,
-                                                  cudaHostRegisterPortable | cudaHostRegisterMapped, pinned_slices_))
-        return;
-      throw PinRegisterFailed{};
-    });
+    pin_grant.back([&] { register_host_range(data_ + start, span, new_slices); });
   } catch (const PinRegisterFailed&) {
     if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
+    rollback_old();
     return false;
   }
   pin_grant_ = std::move(pin_grant);
+  pinned_slices_ = std::move(new_slices);
   pinned_base_ = data_ + start; pinned_bytes_ = span; is_pinned_ = true;
   return true;
 }
@@ -267,7 +327,8 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
       uploader_(uploader),
       window_{static_cast<int>(pieces.copies.size()), slots, 0, 0},
       device_(device),
-      compute_(compute) {
+      compute_(compute),
+      pending_release_(pieces.copies.size(), 0) {
   if (slots < 1 || pieces.copies.empty() || pieces.slot_bytes == 0)
     throw std::invalid_argument("Ring: needs slots, pieces and a slot size");
   for (const auto& copies : pieces.copies)
@@ -307,19 +368,21 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
 Ring::~Ring() noexcept {
   if (feeder_) {
     feeder_->stop();
-    if (feeder_->had_activity()) {
+    if (feeder_->had_activity() || copy_dirty_) {
       int prev_dev = -1;
       const bool switched = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_);
       if (switched) (void)cudaSetDevice(dev_);
       gpu::drain_teardown(copy_);
+      copy_dirty_ = false;
       if (uploader_) uploader_->drain();
       if (switched) (void)cudaSetDevice(prev_dev);
     }
-  } else if (window_.issued > window_.released) {
+  } else if (window_.issued > window_.released || copy_dirty_) {
     int prev_dev = -1;
     const bool switched = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_);
     if (switched) (void)cudaSetDevice(dev_);
     gpu::drain_teardown(copy_);
+    copy_dirty_ = false;
     if (switched) (void)cudaSetDevice(prev_dev);
   }
 }
@@ -344,7 +407,10 @@ void Ring::upload_piece(int piece) {
   } else {
     for (const Copy& copy : copies) {
       if (copy.file) uploader_->upload_streamed(dst + copy.offset, copy, copy_);
-      else CUDA_CHECK(cudaMemcpyAsync(dst + copy.offset, copy.host, copy.bytes, cudaMemcpyHostToDevice, copy_));
+      else {
+        if (!copy.host && copy.bytes > 0) throw std::invalid_argument("Ring: null host copy pointer");
+        CUDA_CHECK(cudaMemcpyAsync(dst + copy.offset, copy.host, copy.bytes, cudaMemcpyHostToDevice, copy_));
+      }
     }
   }
   copied_[static_cast<std::size_t>(piece)].record(copy_);
@@ -361,12 +427,14 @@ void Ring::prefetch() {
 void Ring::issue() try {
   if (issue_error_) std::rethrow_exception(issue_error_);
   while (window_.can_issue()) {
+    copy_dirty_ = true;
     upload_piece(window_.issued);
     window_.next_issue();
   }
 } catch (...) {
   if (uploader_) {
     gpu::drain_teardown(copy_);
+    copy_dirty_ = false;
     uploader_->release_staging();
   }
   throw;
@@ -393,6 +461,10 @@ void Ring::release(int piece) {
   window_.check_release(piece);
   freed_[static_cast<std::size_t>(piece)].record(compute_);
   ++window_.released;
+  while (window_.released < window_.count && pending_release_[static_cast<std::size_t>(window_.released)]) {
+    pending_release_[static_cast<std::size_t>(window_.released)] = 0;
+    ++window_.released;
+  }
   if (!feeder_) {
     issue();
     return;
@@ -401,12 +473,21 @@ void Ring::release(int piece) {
 }
 
 void Ring::release_nothrow(int piece) noexcept {
-  if (piece != window_.released) return;
-  if (cudaEventRecord(freed_[static_cast<std::size_t>(piece)], compute_) != cudaSuccess) {
+  if (piece < window_.released || piece >= window_.count) return;
+  const auto idx = static_cast<std::size_t>(piece);
+  if (pending_release_[idx]) return;
+  if (cudaEventRecord(freed_[idx], compute_) != cudaSuccess) {
     (void)cudaGetLastError();
     return;
   }
-  ++window_.released;
+  pending_release_[idx] = 1;
+  bool advanced = false;
+  while (window_.released < window_.count && pending_release_[static_cast<std::size_t>(window_.released)]) {
+    pending_release_[static_cast<std::size_t>(window_.released)] = 0;
+    ++window_.released;
+    advanced = true;
+  }
+  if (!advanced) return;
   if (!feeder_) {
     try { issue(); } catch (...) { issue_error_ = std::current_exception(); }
     return;

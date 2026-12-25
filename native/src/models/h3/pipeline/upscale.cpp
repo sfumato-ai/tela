@@ -217,7 +217,7 @@ engine::PackSettings stage2_pack_settings(const model::Options& opts, const TwoS
     base.audio_aug = 1.0f;
   }
   if (opts.latent_upscaler.stage2_sampler) base.sampler = *opts.latent_upscaler.stage2_sampler;
-  if (!base.sheet_megapixels && base.sheet_short_edge <= 0) {
+  if (!base.sheet_megapixels && base.sheet_short_edge <= 0 && !base.is_image_model) {
     base.sheet_megapixels = double(stage1_geom.width) * double(stage1_geom.height) / (1024.0 * 1024.0);
   }
   base.audio_mode =

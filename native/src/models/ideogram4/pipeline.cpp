@@ -152,7 +152,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
   engine::RenderMeta meta() const override {
     engine::RenderMeta m;
     m.family = "ideogram4";
-    m.model = ckpt_path_.empty() ? "ideogram4" : ckpt_path_.filename().string();
+    m.model = ckpt_path_.empty() ? "ideogram4" : parse::utf8_from_path(ckpt_path_.filename());
     m.quant = (target_format_ == linear::Format::int8) ? "int8" : "bf16";
     return m;
   }
@@ -214,7 +214,8 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     auto dit_st = std::make_shared<const Safetensors>(plan.ckpt_path);
     const auto arch_opt = probe_arch(*dit_st);
     if (!arch_opt) {
-      throw parse::ValidationError(plan.ckpt_path.string() + ": not an Ideogram 4.6 checkpoint", "checkpoint");
+      throw parse::ValidationError(parse::utf8_from_path(plan.ckpt_path) + ": not an Ideogram 4.6 checkpoint",
+                                   "checkpoint");
     }
     plan.arch = *arch_opt;
     plan.target_format = resolve_weight_format(plan.arch, plan.opts);
@@ -227,7 +228,8 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     {
       const Safetensors te_st(plan.te_path);
       if (!text_encoder::is_qwen3vl_checkpoint(te_st)) {
-        throw parse::ValidationError(plan.te_path.string() + ": not a Qwen3-VL checkpoint", "text-encoder");
+        throw parse::ValidationError(parse::utf8_from_path(plan.te_path) + ": not a Qwen3-VL checkpoint",
+                                     "text-encoder");
       }
       const text_encoder::Config te_cfg = text_encoder::Config::load(te_st);
       plan.te_cfg = te_cfg;

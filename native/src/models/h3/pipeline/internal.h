@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,7 @@ struct ProgressRelay {
   tae::Decoder* (*try_upgrade_tae)(void*) = nullptr;
   void* upgrade_ctx = nullptr;
   engine::PreviewFramesView* tae_view = nullptr;
+  std::mutex* tae_view_mu = nullptr;
   float tae_fps = 0.f;
   bool tae_allow_graph = true;
   std::size_t tae_vram_budget = 0;

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <future>
 #include <limits>
 #include <sstream>
@@ -321,6 +322,22 @@ ClipProbe probe_clip_stream(const fs::path& file) {
   return p;
 }
 
+double probe_video_duration_s(const fs::path& file) {
+  auto parse_pos = [](const std::string& text) -> double {
+    double v = 0.0;
+    return (std::sscanf(text.c_str(), "%lf", &v) == 1 && std::isfinite(v) && v > 0.0) ? v : 0.0;
+  };
+  const std::string u8 = parse::utf8_from_path(file);
+  const std::string ffprobe = require_media_tool("ffprobe", "probing " + u8);
+  const auto stream_raw = capture({ffprobe, "-v", "error", "-select_streams", "v:0",
+                                   "-show_entries", "stream=duration", "-of", "csv=p=0", u8});
+  if (const double d = parse_pos(std::string(stream_raw.begin(), stream_raw.end())); d > 0.0) return d;
+  const auto fmt_raw = capture({ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", u8});
+  if (const double d = parse_pos(std::string(fmt_raw.begin(), fmt_raw.end())); d > 0.0) return d;
+  const ClipProbe p = probe_clip_stream(file);
+  return (p.nb_frames > 0 && p.fps > 0.0) ? (double(p.nb_frames) / p.fps) : 0.0;
+}
+
 }
 
 void check_file(const fs::path& file, const char* what) {
@@ -443,9 +460,15 @@ void remux_video_with_audio(const fs::path& src_video, const float* pcm, int sam
             parse::utf8_from_path(sound), parse::utf8_from_path(tmp_out)};
   } else {
     const bool is_webm = (ext == ".webm");
+    const double video_dur_s = probe_video_duration_s(src_video);
+    const double pcm_dur_s = double(samples) / double(rate);
     args = {ffmpeg, "-nostdin", "-v", "error", "-y", "-i", parse::utf8_from_path(src_video), "-f", "f32le", "-ar",
-            std::to_string(rate), "-ac", "2", "-i", parse::utf8_from_path(sound), "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "copy", "-c:a", is_webm ? "libopus" : "aac", "-b:a", "192k"};
+            std::to_string(rate), "-ac", "2"};
+    if (video_dur_s > 0.0 && pcm_dur_s > video_dur_s) {
+      args.insert(args.end(), {"-t", std::format("{:.6f}", video_dur_s)});
+    }
+    args.insert(args.end(), {"-i", parse::utf8_from_path(sound), "-map", "0:v:0", "-map", "1:a:0",
+                             "-c:v", "copy", "-c:a", is_webm ? "libopus" : "aac", "-b:a", "192k"});
     if (ext == ".mp4" || ext == ".mov" || ext == ".m4v") args.insert(args.end(), {"-movflags", "+faststart"});
     if (!metadata_comment.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
     else args.insert(args.end(), {"-metadata", "comment="});

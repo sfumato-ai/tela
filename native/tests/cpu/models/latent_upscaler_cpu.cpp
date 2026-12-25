@@ -1621,6 +1621,66 @@ void test_video_only_lora_audio_warning() {
           "non-word-boundary substring like multi2v must not false-positive");
 }
 
+void test_issue_549_image_model_ref_two_stage_geometry() {
+  std::vector<std::uint8_t> dummy_ref(std::size_t(1056) * 1920 * 3, 128u);
+  tela_inputs in1{};
+  in1.width = 544;
+  in1.height = 960;
+  in1.frames = 1;
+  in1.sheet = dummy_ref.data();
+  in1.sheet_width = 1056;
+  in1.sheet_height = 1920;
+
+  auto check_case = [&](std::string_view spec_str, int w2, int h2) {
+    model::Options opts{};
+    opts.latent_upscaler = model::parse_latent_upscaler_spec("latent-upscaler", spec_str);
+    opts.pack.is_image_model = true;
+    opts.pack.audio_mode = engine::AudioMode::none;
+    opts.pack.knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
+    const model::StepHead head{};
+    const models::h3::TwoStagePlan plan = models::h3::plan_two_stage_schedule(opts, head);
+
+    const engine::Geometry g1 = engine::geometry(in1, opts.pack);
+    require(g1.sheets.size() == 1, "stage1 must have 1 sheet");
+    require(g1.sheets[0].width == 1056 && g1.sheets[0].height == 1920,
+            "stage1 image-model sheet sizing must keep 1056x1920");
+
+    const engine::PackSettings pack2 =
+        models::h3::stage2_pack_settings(opts, plan, g1, opts.pack, false);
+    require(!pack2.sheet_megapixels.has_value(),
+            "stage2_pack_settings must not overwrite sheet_megapixels for image models");
+
+    tela_inputs in2 = in1;
+    in2.width = w2;
+    in2.height = h2;
+    const engine::Geometry g2 = engine::geometry(in2, pack2);
+    require(g2.sheets.size() == 1, "stage2 must have 1 sheet");
+    require(g2.sheets[0].width == g1.sheets[0].width && g2.sheets[0].height == g1.sheets[0].height &&
+                g2.sheets[0].vision_width == g1.sheets[0].vision_width &&
+                g2.sheets[0].vision_height == g1.sheets[0].vision_height,
+            "stage2 image-model sheet geometry must match stage1 bit-for-bit (" + std::string(spec_str) + ")");
+
+    engine::Encoded enc{};
+    enc.prompt.tags = {1, 1};
+    enc.prompt.states.assign(std::size_t(2) * model::text_dim, __float2bfloat16_rn(0.f));
+    const int sh = g1.sheets[0].height / model::latent_pixels;
+    const int sw = g1.sheets[0].width / model::latent_pixels;
+    enc.sheets.push_back({std::vector<float>(std::size_t(model::latent_channels) * sh * sw, 0.f), sh, sw, {}});
+    const int ch = g2.height / model::latent_pixels;
+    const int cw = g2.width / model::latent_pixels;
+    enc.canvas.t = g2.video_t;
+    enc.canvas.h = ch;
+    enc.canvas.w = cw;
+    enc.canvas.latent.assign(std::size_t(model::latent_channels) * g2.video_t * ch * cw, 0.f);
+    in2.seed = 42;
+    const model::Request req2 = engine::pack(enc, in2, pack2);
+    require(req2.video_h == ch && req2.video_w == cw, "stage2 pack succeeded through check_pieces()");
+  };
+
+  check_case("none:denoise=0.3", 544, 960);
+  check_case("up.safetensors:4+2:size=1056x1920", 1056, 1920);
+}
+
 }
 
 int main() {
@@ -1637,5 +1697,6 @@ int main() {
   test_weighted_multistage_progress_bands_and_scope_guard();
   test_stage2_spark_warmup_cartesian_matrix();
   test_video_only_lora_audio_warning();
+  test_issue_549_image_model_ref_two_stage_geometry();
   return 0;
 }

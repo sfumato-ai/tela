@@ -721,8 +721,14 @@ std::vector<float> AutoEncoder::encode(const std::uint8_t* rgb_u8, int height, i
   std::vector<float> wacc(std::size_t(lh) * lw, 0.0f);
   std::vector<std::uint8_t> crop;
 
-  for (const vae::Tile1D& ty : y_tiles) {
-    for (const vae::Tile1D& tx : x_tiles) {
+  for (std::size_t iy = 0; iy < y_tiles.size(); ++iy) {
+    const vae::Tile1D& ty = y_tiles[iy];
+    const int y_ov_lo = iy > 0 ? (y_tiles[iy - 1].start + y_tiles[iy - 1].len - ty.start) / 8 : 0;
+    const int y_ov_hi = iy + 1 < y_tiles.size() ? (ty.start + ty.len - y_tiles[iy + 1].start) / 8 : 0;
+    for (std::size_t ix = 0; ix < x_tiles.size(); ++ix) {
+      const vae::Tile1D& tx = x_tiles[ix];
+      const int x_ov_lo = ix > 0 ? (x_tiles[ix - 1].start + x_tiles[ix - 1].len - tx.start) / 8 : 0;
+      const int x_ov_hi = ix + 1 < x_tiles.size() ? (tx.start + tx.len - x_tiles[ix + 1].start) / 8 : 0;
       throw_if_cancelled(cancel_flag_);
       crop.resize(std::size_t(ty.len) * tx.len * 3);
       for (int y = 0; y < ty.len; ++y) {
@@ -731,8 +737,8 @@ std::vector<float> AutoEncoder::encode(const std::uint8_t* rgb_u8, int height, i
       }
       const std::vector<float> tlat = encode_tile(crop.data(), ty.len, tx.len, stream);
       const int tlh = ty.len / 8, tlw = tx.len / 8, ly0 = ty.start / 8, lx0 = tx.start / 8;
-      const auto wy = vae::ramp_weights(tlh, ty.start > 0, ty.start + ty.len < height, k_tile_overlap_px / 8);
-      const auto wx = vae::ramp_weights(tlw, tx.start > 0, tx.start + tx.len < width, k_tile_overlap_px / 8);
+      const auto wy = vae::ramp_weights(tlh, y_ov_lo, y_ov_hi);
+      const auto wx = vae::ramp_weights(tlw, x_ov_lo, x_ov_hi);
       for (int y = 0; y < tlh; ++y) {
         for (int x = 0; x < tlw; ++x) {
           const float w = wy[static_cast<std::size_t>(y)] * wx[static_cast<std::size_t>(x)];
@@ -777,8 +783,14 @@ std::vector<std::uint8_t> AutoEncoder::decode(const float* z_chw, int latent_h, 
   std::vector<float> wacc(std::size_t(height) * width, 0.0f);
   std::vector<float> z_crop;
 
-  for (const vae::Tile1D& ty : y_tiles) {
-    for (const vae::Tile1D& tx : x_tiles) {
+  for (std::size_t iy = 0; iy < y_tiles.size(); ++iy) {
+    const vae::Tile1D& ty = y_tiles[iy];
+    const int y_ov_lo = iy > 0 ? (y_tiles[iy - 1].start + y_tiles[iy - 1].len - ty.start) * 8 : 0;
+    const int y_ov_hi = iy + 1 < y_tiles.size() ? (ty.start + ty.len - y_tiles[iy + 1].start) * 8 : 0;
+    for (std::size_t ix = 0; ix < x_tiles.size(); ++ix) {
+      const vae::Tile1D& tx = x_tiles[ix];
+      const int x_ov_lo = ix > 0 ? (x_tiles[ix - 1].start + x_tiles[ix - 1].len - tx.start) * 8 : 0;
+      const int x_ov_hi = ix + 1 < x_tiles.size() ? (tx.start + tx.len - x_tiles[ix + 1].start) * 8 : 0;
       throw_if_cancelled(cancel_flag_);
       z_crop.resize(std::size_t(cfg_.z_channels) * ty.len * tx.len);
       for (int c = 0; c < cfg_.z_channels; ++c) {
@@ -790,8 +802,8 @@ std::vector<std::uint8_t> AutoEncoder::decode(const float* z_chw, int latent_h, 
       }
       const std::vector<std::uint8_t> trgb = decode_tile(z_crop.data(), false, ty.len, tx.len, stream);
       const int th = ty.len * 8, tw = tx.len * 8, y0 = ty.start * 8, x0 = tx.start * 8;
-      const auto wy = vae::ramp_weights(th, ty.start > 0, ty.start + ty.len < latent_h, k_tile_overlap_px);
-      const auto wx = vae::ramp_weights(tw, tx.start > 0, tx.start + tx.len < latent_w, k_tile_overlap_px);
+      const auto wy = vae::ramp_weights(th, y_ov_lo, y_ov_hi);
+      const auto wx = vae::ramp_weights(tw, x_ov_lo, x_ov_hi);
       for (int y = 0; y < th; ++y) {
         for (int x = 0; x < tw; ++x) {
           const float w = wy[static_cast<std::size_t>(y)] * wx[static_cast<std::size_t>(x)];
