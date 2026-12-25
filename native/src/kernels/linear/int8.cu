@@ -1968,7 +1968,7 @@ void launch_multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
 }
 
 template <bool IsGate>
-void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const Gate& gate, bool small_l2,
+void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const Gate& gate, bool use_swz4,
                         cudaStream_t stream) {
   const int m = x.rows, n = w.rows, k = w.cols;
   constexpr std::size_t smem_bytes = sizeof(DirectGemm::SharedStorage);
@@ -1981,25 +1981,26 @@ void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const
         w.bias, y, gate, swizzle.get_log_tile(grid_shape));
     CUDA_CHECK(cudaGetLastError());
   };
-  if (small_l2 && m >= 8192) run.template operator()<4>();
+  if (use_swz4) run.template operator()<4>();
   else run.template operator()<8>();
 }
 
-void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream, Swizzle swizzle) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
   if (kernels::device_cc() < 80) {
     int8_sm75::multiply(x, w, y, stream);
     return;
   }
-  const bool small_l2 = device_l2_bytes() < (32ull << 20);
+  const bool use_swz4 = (swizzle == Swizzle::s4) ||
+                        (swizzle == Swizzle::auto_select && device_l2_bytes() < (32ull << 20) && x.rows >= 8192);
   if (w.rows >= 1024 && (w.rows % 256 == 0) && (w.cols % 16 == 0) &&
       (reinterpret_cast<std::uintptr_t>(y) % 16 == 0)) {
-    launch_direct_gemm<false>(x, w, y, Gate{}, small_l2, stream);
+    launch_direct_gemm<false>(x, w, y, Gate{}, use_swz4, stream);
     return;
   }
   // GPUs with < 32 MiB L2 use Swizzle<4> for tall M >= 8192 to avoid L2 thrash; bit-identical to Swizzle<8>.
-  if (small_l2 && x.rows >= 8192) launch_multiply<4>(x, w, y, stream);
+  if (use_swz4) launch_multiply<4>(x, w, y, stream);
   else launch_multiply<8>(x, w, y, stream);
 }
 
@@ -2044,7 +2045,7 @@ void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream
     return;
   }
   if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_gate: weight cols must be a multiple of 16");
-  launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20), stream);
+  launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20) && x.rows >= 8192, stream);
 }
 
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {

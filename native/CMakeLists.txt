@@ -1030,6 +1030,7 @@ if(TELA_TESTS)
     kernels_norm
     kernels_spectral
     plan_cache_war
+    relayvsr_streaming_parity
     seedvr2_vae
     vae_dec_attn
     PROPERTIES LABELS "l0;sanitizer_fast"

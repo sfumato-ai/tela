@@ -143,12 +143,14 @@ struct QkvRopeD256 {
   float eps = 1e-5f;
   float q_scale = 1.0f;
 };
+enum class Swizzle : std::uint8_t { auto_select, s4, s8 };
 std::size_t coded_bytes(Input input, int rows, int cols);
 CodedBuf coded_at(void* memory, int rows, int cols);
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream);
 Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int cols, void* memory, cudaStream_t stream,
                     __nv_bfloat16* norm_out = nullptr);
-void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream,
+              Swizzle swizzle = Swizzle::auto_select);
 void multiply_qkv_rope_d256_f16(const Coded& x, const Weight& w, const QkvRopeD256& rope, __half* y_f16,
                                 cudaStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
