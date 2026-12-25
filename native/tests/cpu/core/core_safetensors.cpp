@@ -249,7 +249,7 @@ void test_safetensors_unicode_path_matrix() {
     write_f32_shard(shard_dir / parse::path_from_utf8(s0), {{"w0", {10.f, 20.f}}});
     write_f32_shard(shard_dir / parse::path_from_utf8(s1), {{"w1", {30.f, 40.f}}});
     const fs::path idx = shard_dir / parse::path_from_utf8(std::string(stem_u8) + ".safetensors.index.json");
-    write_text_file(idx, "{\"weight_map\":{\"w0\":\"" + s0 + "\",\"w1\":\"" + s1 + "\"}}");
+    check::write_text(idx, "{\"weight_map\":{\"w0\":\"" + s0 + "\",\"w1\":\"" + s1 + "\"}}");
 
     const auto resolved_idx = Safetensors::try_resolve_checkpoint_path(shard_dir);
     check::require(resolved_idx.has_value() && *resolved_idx == idx,
