@@ -54,13 +54,7 @@ refmod::Item make_audio(int t, std::string name, float offset) {
   return item;
 }
 
-void write_text_file(const fs::path& path, const std::string& content) {
-  std::FILE* fp = os::open_file_write(path);
-  require(fp != nullptr, "open_file_write failed for " + path.string());
-  const bool ok = std::fwrite(content.data(), 1, content.size(), fp) == content.size();
-  const bool closed = std::fclose(fp) == 0;
-  require(ok && closed, "write failed for " + path.string());
-}
+void write_text_file(const fs::path& path, const std::string& content) { check::write_text(path, content); }
 
 void test_v4_roundtrip(const fs::path& dir) {
   refmod::Item img = make_visual(refmod::Kind::image, 1, 16, 16, "hero_face", 0.25f);

@@ -109,11 +109,12 @@ inline std::filesystem::path model(const std::filesystem::path& relative) {
 
 inline void write_text(const std::filesystem::path& path, std::string_view content) {
   if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
+  const std::string path_u8 = tela::parse::utf8_from_path(path);
   std::FILE* fp = tela::os::open_file_write(path);
-  require(fp != nullptr, "open_file_write failed: " + path.string());
+  require(fp != nullptr, "open_file_write failed: " + path_u8);
   require(content.empty() || std::fwrite(content.data(), 1, content.size(), fp) == content.size(),
-          "fwrite failed: " + path.string());
-  require(std::fclose(fp) == 0, "fclose failed: " + path.string());
+          "fwrite failed: " + path_u8);
+  require(std::fclose(fp) == 0, "fclose failed: " + path_u8);
 }
 
 struct CliResult {
@@ -167,7 +168,7 @@ inline std::string capture_stderr(const std::filesystem::path& log_file, Fn&& fn
     require(saved >= 0, "stderr dup(2) failed");
     const auto close_saved = defer([&] { fd_close(saved); });
     std::FILE* out = tela::os::open_file_write(log_file);
-    require(out != nullptr, "stderr capture open: " + log_file.string());
+    require(out != nullptr, "stderr capture open: " + tela::parse::utf8_from_path(log_file));
     const auto close_out = defer([&] { std::fclose(out); });
     require(fd_dup2(fd_fileno(out), 2) >= 0, "stderr dup2 failed");
     const auto restore_fd = defer([&] {
