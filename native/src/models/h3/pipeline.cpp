@@ -511,8 +511,8 @@ void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& d
   model.progress = &dit_progress;
 }
 
-void emit_summary(const model::Model& model, const tela_inputs& in, RenderState& s, const engine::Decoded& decoded,
-                  const engine::RenderResult& out, double dit_ms, double total_ms) {
+void emit_summary(const model::Model& model, int resident_blocks, const tela_inputs& in, RenderState& s,
+                  const engine::Decoded& decoded, const engine::RenderResult& out, double dit_ms, double total_ms) {
   if (!in.request && !s.relay.fn) {
     const std::string up_str = s.upscale_ms > 0.0 ? std::format(" upscale_ms={:.1f}", s.upscale_ms) : std::string{};
     log("stages", std::format("prompt_ms={:.1f} sheet_ms={:.1f} keyframe_ms={:.1f} guide_ms={:.1f} sound_ms={:.1f} pack_ms={:.1f} "
@@ -528,7 +528,7 @@ void emit_summary(const model::Model& model, const tela_inputs& in, RenderState&
   if (!in.request) line.encode_s = out.encode_ms / 1000.0, line.decode_s = out.decode_ms / 1000.0, line.vae = decoded.vae_label;
   notice(engine::render_line(line));
   perf::state().emit({
-      .streamed_blocks = model::block_count - model.resident_blocks,
+      .streamed_blocks = model::block_count - resident_blocks,
       .total_blocks = model::block_count,
       .cc = model.profile.facts.cc,
       .enc_ms = in.request ? 0.0 : out.encode_ms,
@@ -663,9 +663,13 @@ class H3Pipeline final : public engine::Pipeline {
     } else if (plan.reloads_weights()) {
       dit_load_pending_ = false;
       banner_pending_ = false;
-      deferred_overlay_.clear();
-      deferred_eff_loras_.clear();
-      deferred_cn_bytes_ = 0;
+      deferred_overlay_ = next_overlay;
+      deferred_eff_loras_ = next_eff;
+      deferred_cn_bytes_ = cn_bytes;
+    } else {
+      deferred_overlay_ = next_overlay;
+      deferred_eff_loras_ = next_eff;
+      deferred_cn_bytes_ = cn_bytes;
     }
     committed = true;
     if (!plan.defer_dit_load && plan.first_configure && options_.preview != engine::PreviewMode::on && !fn)
@@ -778,6 +782,7 @@ class H3Pipeline final : public engine::Pipeline {
         dit_result.step_ms = std::move(s1_steps);
       }
     }
+    const int resident_blocks = model_.resident_blocks;
     engine::Decoded decoded;
     if (!in.request && !skip_decode) decoded = decode_outputs(s, dit_result, stream, out);
 
@@ -803,7 +808,7 @@ class H3Pipeline final : public engine::Pipeline {
     out.step_ms = std::move(dit_result.step_ms);
 
     const double dit_ms = dit_result.refiner_ms + std::accumulate(out.step_ms.begin(), out.step_ms.end(), 0.0);
-    emit_summary(model_, in, s, decoded, out, dit_ms, since_ms(start));
+    emit_summary(model_, resident_blocks, in, s, decoded, out, dit_ms, since_ms(start));
     return out;
   }
 
@@ -1222,23 +1227,23 @@ class H3Pipeline final : public engine::Pipeline {
             ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
                                           s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
             : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
-    if (options_.is_oneshot) model_.liteca_cache.reset();
-    if (decode_scratch > model_.arena.capacity()) {
-      const std::size_t budget = models::h3::effective_budget_bytes(model_, options_.device, options_.vram_budget_bytes);
-      const std::size_t mapped = model_.heap.mapped() + model_.branch_heap.mapped();
-      if (options_.is_oneshot && mapped + decode_scratch + (std::size_t(256) << 20) > budget) {
-        if (stream) gpu::sync_setup(stream);
-        model_.graph_cache.reset();
-        plan::release_caches(model_.plan);
-        model_.arena.release(), model_.branch_heap.release(), model_.heap.release();
-        model_.controlnet.reset();
-        is_ready_ = false;
-      } else {
+    auto evict_dit_for_decode = [&] {
+      if (stream) gpu::sync_setup(stream);
+      const bool had_audio = model_.weights.has_audio;
+      clear_model_state(model_, false);
+      model_.weights.has_audio = had_audio;
+      if (options_.is_oneshot) is_ready_ = false;
+      else dit_load_pending_ = true;
+    };
+    if (options_.is_oneshot) {
+      evict_dit_for_decode();
+    } else {
+      if (decode_scratch > model_.arena.capacity()) {
         models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, decode_scratch,
                                 std::size_t(256) << 20, "decode_vram");
       }
+      models::h3::release_dit_host_pins(model_, stream);
     }
-    models::h3::release_dit_host_pins(model_, stream);
     if (s.relay.fn) {
       s.relay.base.dit_ms = dit_res.refiner_ms + std::accumulate(dit_res.step_ms.begin(), dit_res.step_ms.end(), 0.0);
       s.relay.emit(TELA_STAGE_DECODE_START);
@@ -1248,8 +1253,12 @@ class H3Pipeline final : public engine::Pipeline {
       const int dec_frames = (s.request.video_t == 1 && !options_.image_vae.empty())
                                  ? 1
                                  : vae::Decoder::output_frames(s.request.video_t);
-      os::require_host_ram(os::checked_rgb_bytes(dec_frames, s.request.video_h * 16, s.request.video_w * 16),
-                           "h3 decoded video frames");
+      const std::size_t need_host =
+          os::checked_rgb_bytes(dec_frames, s.request.video_h * 16, s.request.video_w * 16);
+      if (!options_.is_oneshot && need_host > os::host_alloc_headroom_bytes(os::host_mem_info())) {
+        evict_dit_for_decode();
+      }
+      os::require_host_ram(need_host, "h3 decoded video frames");
     }
     const auto mark = Clock::now();
     engine::Decoded decoded;
