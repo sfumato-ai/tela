@@ -13,6 +13,7 @@
 #include "models/h3/latent_upscaler.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <format>
