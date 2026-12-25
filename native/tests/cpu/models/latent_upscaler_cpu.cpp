@@ -1559,6 +1559,55 @@ void test_stage2_spark_warmup_cartesian_matrix() {
   }
 }
 
+void test_video_only_lora_audio_warning() {
+  auto make_opts = [](const char* lora_name, float strength, engine::AudioMode amode, float cfg) {
+    model::Options o;
+    o.pack.audio_mode = amode;
+    o.cfg_scale = cfg;
+    if (lora_name) {
+      lora::File f;
+      f.path = lora_name;
+      f.strength = strength;
+      o.loras.push_back(std::move(f));
+    }
+    return o;
+  };
+  const std::string w_fl2v = model::video_only_lora_audio_warning(
+      make_opts("minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors", 1.0f, engine::AudioMode::generate,
+                1.0f),
+      true);
+  require(!w_fl2v.empty() && w_fl2v.find("fl2v") != std::string::npos,
+          "video-only fl2v LoRA + fl2va audio at cfg=1.0 must warn");
+  require(model::video_only_lora_audio_warning(
+              make_opts("pika_h3_flex_fl2va_v1_bf16.safetensors", 1.0f, engine::AudioMode::generate, 1.0f), true)
+              .empty(),
+          "fl2va audio-trained LoRA must not warn");
+  require(model::video_only_lora_audio_warning(
+              make_opts("minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors", 1.0f,
+                        engine::AudioMode::generate, 3.0f),
+              true)
+              .empty(),
+          "cfg > 1.0 must not trigger cfg=1.0 video-only warning");
+  require(model::video_only_lora_audio_warning(
+              make_opts("minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors", 1.0f, engine::AudioMode::none,
+                        1.0f),
+              true)
+              .empty(),
+          "audio=none must not warn");
+  require(model::video_only_lora_audio_warning(
+              make_opts("minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors", 1.0f,
+                        engine::AudioMode::generate, 1.0f),
+              false)
+              .empty(),
+          "image-only checkpoint (has_audio=false) must not warn");
+  require(model::video_only_lora_audio_warning(
+              make_opts("minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors", 0.0f,
+                        engine::AudioMode::generate, 1.0f),
+              true)
+              .empty(),
+          "zero-strength LoRA must not warn");
+}
+
 }
 
 int main() {
@@ -1574,5 +1623,6 @@ int main() {
   test_unified_refine_modifiers_same_size_and_sampler();
   test_weighted_multistage_progress_bands_and_scope_guard();
   test_stage2_spark_warmup_cartesian_matrix();
+  test_video_only_lora_audio_warning();
   return 0;
 }

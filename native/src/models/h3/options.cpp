@@ -1199,6 +1199,31 @@ std::string low_step_no_lora_warning(const Options& options, const StepHead& hea
       steps, ckpt);
 }
 
+std::string video_only_lora_audio_warning(const Options& options, bool has_audio) {
+  if (!has_audio || options.pack.audio_mode != engine::AudioMode::generate) return {};
+  if (options.pack.guidance.needs_cfg() || options.cfg_scale > 1.0f) return {};
+  static constexpr std::string_view k_video_only_tags[] = {"fl2v", "flf2v", "ref2v", "t2v", "i2v"};
+  for (const lora::File& f : options.loras) {
+    if (f.strength == 0.f) continue;
+    const std::string name = parse::utf8_from_path(f.path.filename());
+    const std::string low = ascii_lower(name);
+    for (std::string_view tag : k_video_only_tags) {
+      std::size_t pos = low.find(tag);
+      while (pos != std::string::npos) {
+        const std::size_t end = pos + tag.size();
+        const bool is_av = (end < low.size() && low[end] == 'a');
+        if (!is_av) {
+          return "video-only LoRA '" + name +
+                 "' paired with audio generation at cfg=1.0: audio latents are unguided and may degrade; "
+                 "use an fl2va/ref2va audio-trained LoRA, --cfg > 1.0, or --audio none";
+        }
+        pos = low.find(tag, end);
+      }
+    }
+  }
+  return {};
+}
+
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
   if (options.vae_decode_precision == vae::DecodePrecision::int4 &&
       !gpu::supported(linear::Format::int4, linear::Path::base, facts)) {

@@ -647,6 +647,9 @@ class H3Pipeline final : public engine::Pipeline {
     warn_multistage_sampler_compat(stage.next_options, model_.weights);
     if (const std::string msg = model::low_step_no_lora_warning(stage.next_options, model_.weights.head); !msg.empty())
       warn("", msg);
+    if (const std::string msg = model::video_only_lora_audio_warning(stage.next_options, model_.weights.has_audio);
+        !msg.empty())
+      warn("", msg);
     if (plan.reset_cache) stage.next_cache.emplace(identity_of(stage.next_options));
     stage_codecs(plan, stage, stream);
 

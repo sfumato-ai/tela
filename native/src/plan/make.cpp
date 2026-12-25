@@ -358,6 +358,10 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
     } else if (layout.rows >= settings.min_rows) {
       log_spark_fallback(layout);
       perf::state().note("spark_fallback", "dense");
+    } else {
+      log("plan", "spark_skipped=dense rows=" + std::to_string(layout.rows) +
+                      " min_rows=" + std::to_string(settings.min_rows));
+      perf::state().note("spark_fallback", "dense_min_rows");
     }
   }
   const int max_blocks = reuse_max_blocks(settings, layout, dims.blocks);
