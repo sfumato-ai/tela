@@ -335,6 +335,12 @@ struct TapBatch {
 };
 
 struct Encoder;
+struct MappedWeights {
+  Safetensors checkpoint;
+  Config cfg;
+  Host host;
+};
+
 struct Close {
   void operator()(Encoder* encoder) const;
 };
@@ -344,6 +350,11 @@ std::size_t checkpoint_store_bytes(const std::filesystem::path& path);
 std::size_t estimate_host_bytes(const std::filesystem::path& path, WeightPrecision precision);
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
                                      const OpenOptions& opts = {});
+std::unique_ptr<MappedWeights> try_map_weights(const std::filesystem::path& checkpoint, const OpenOptions& opts);
+std::unique_ptr<Encoder, Close> open_mapped(MappedWeights&& weights, const std::filesystem::path& tokenizer,
+                                           const OpenOptions& opts);
+std::size_t mapped_encode_host_bytes(const Config& cfg, std::size_t text_rows, std::size_t vision_rows,
+                                     std::size_t prefix_rows);
 const Config& config(const Encoder& encoder) noexcept;
 const text::Tokenizer& tokenizer(const Encoder& encoder) noexcept;
 
@@ -448,6 +459,8 @@ EmbedMeta read_embed_meta(const Safetensors& checkpoint);
 float quant_embed_int8(const __nv_bfloat16* src, std::int8_t* dst, int cols);
 void dequant_embed_int8(const std::int8_t* src, float scale, __nv_bfloat16* dst, int cols, bool convrot_256 = false);
 bool is_comfy_nvfp4_checkpoint(const Safetensors& checkpoint);
+std::optional<Host> try_map_packed(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision,
+                                   bool load_vision, std::size_t peer_host_need_bytes);
 void swap_fp4_nibbles(const std::uint8_t* src, std::uint8_t* dst, std::size_t bytes);
 void repack_swizzled_nvfp4_scales(const std::uint8_t* src_swizzled, std::uint32_t* dst_packed_k64n, int src_rows,
                                   int cols, int dst_row_offset, int dst_total_rows, float scale_ratio = 1.0f);

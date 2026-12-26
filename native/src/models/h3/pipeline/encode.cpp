@@ -199,7 +199,7 @@ void release_dit_pins_for_text(const model::Options& opts, model::Model& model, 
 }
 
 engine::Encoders make_encoders(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
-                               EncodeContext ctx) {
+                               const RenderState& s, EncodeContext ctx) {
   return {
       .try_prompt_cache = [&opts, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g)
           -> std::optional<engine::Prompt> {
@@ -210,9 +210,12 @@ engine::Encoders make_encoders(const model::Options& opts, model::Model& model, 
         return codecs.try_load_cached_prompt(in, pg, ctx.gazes, ctx.capture_saliency, ctx.picture_label,
                                              ctx.keyframes);
       },
-      .prepare = [&opts, &model, &codecs, ctx](const tela_inputs& in, const engine::Geometry& g, bool np, bool nsh,
-                                               bool ng, bool ns, bool nkf) {
-        if (np) release_dit_pins_for_text(opts, model, codecs, ctx.stream);
+      .prepare = [&opts, &model, &codecs, &s, ctx](const tela_inputs& in, const engine::Geometry& g, bool np, bool nsh,
+                                                  bool ng, bool ns, bool nkf) {
+        if (np) {
+          if (s.before_prompt) s.before_prompt(in, g);
+          release_dit_pins_for_text(opts, model, codecs, ctx.stream);
+        }
         int pf = 0;
         for (const engine::GuideGeometry& gg : g.guides)
           pf += (ctx.prompt_frames > 0) ? std::min(gg.frames, ctx.prompt_frames) : gg.frames;
@@ -259,6 +262,7 @@ engine::Prompt prompt_for_window(const model::Options& opts, model::Model& model
             codecs.try_load_cached_prompt(in, g, ctx.gazes, false, ctx.picture_label, ctx.keyframes, window_index))
       return *hit;
   }
+  if (s.before_prompt) s.before_prompt(in, g);
   release_dit_pins_for_text(opts, model, codecs, ctx.stream);
   ensure_vram(model, opts.device, opts.vram_budget_bytes, ctx.stream,
               codecs.encode_scratch_bytes(g, true, false, false, false, false), std::size_t(512) << 20);
@@ -291,7 +295,7 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
       .picture_label = model.weights.has_audio ? model::prompt_format::k_video_picture_label
                                                : model::prompt_format::k_image_picture_label,
   };
-  const engine::Encoders encoders = make_encoders(opts, model, codecs, ctx);
+  const engine::Encoders encoders = make_encoders(opts, model, codecs, s, ctx);
   const engine::Cache::Result encoded =
       cache.refresh(s.eff, s.geometry, !opts.is_cache, ctx.keyframes,
                     {ctx.prompt_frames, ctx.gazes != nullptr, ctx.capture_saliency}, &encoders);

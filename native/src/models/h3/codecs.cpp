@@ -2,6 +2,7 @@
 
 #include "core/capacity.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
 #include "core/log.h"
@@ -240,6 +241,8 @@ struct Codecs::Impl {
   mutable std::mutex state_mu;
   cudaStream_t prompt_stream = nullptr;
   std::unique_ptr<text_encoder::Encoder, text_encoder::Close> text;
+  // Not a warm encoder.
+  std::unique_ptr<text_encoder::MappedWeights> staged_text;
   mutable std::unique_ptr<vae::Encoder> video_enc;
   mutable std::unique_ptr<vae::Decoder> video_dec;
   mutable std::unique_ptr<vae::ImageDecoder> image_dec;
@@ -355,6 +358,11 @@ struct Codecs::Impl {
     return text != nullptr;
   }
 
+  std::unique_ptr<text_encoder::MappedWeights> take_staged_text() {
+    std::lock_guard<std::mutex> lock(state_mu);
+    return std::move(staged_text);
+  }
+
   cudaStream_t ensure_prompt_stream() {
     std::lock_guard<std::mutex> lock(state_mu);
     if (!prompt_stream) {
@@ -460,9 +468,8 @@ struct Codecs::Impl {
     return *slot;
   }
 
-  std::unique_ptr<text_encoder::Encoder, text_encoder::Close> open_text(std::size_t budget, std::size_t peer,
-                                                                        bool allow_pin) const {
-    const text_encoder::OpenOptions opts{
+  text_encoder::OpenOptions text_options(std::size_t budget, std::size_t peer, bool allow_pin) const {
+    return {
         .precision = paths.text_precision,
         .allow_pin = allow_pin,
         .load_vision = true,
@@ -474,7 +481,11 @@ struct Codecs::Impl {
         .target_hidden = model::text_dim,
         .peer_host_need_bytes = peer,
     };
-    return text_encoder::open(paths.text_encoder, tokenizer_dir, opts);
+  }
+
+  std::unique_ptr<text_encoder::Encoder, text_encoder::Close> open_text(std::size_t budget, std::size_t peer,
+                                                                        bool allow_pin) const {
+    return text_encoder::open(paths.text_encoder, tokenizer_dir, text_options(budget, peer, allow_pin));
   }
 
   std::unique_ptr<vae::Encoder> load_video_enc(std::size_t budget) const {
@@ -498,8 +509,11 @@ struct Codecs::Impl {
 
   text_encoder::Encoder& ensure_text() {
     return ensure_slot(text, [&] {
-      return open_text(vram_budget.load(std::memory_order_acquire), peer_host_need.load(std::memory_order_acquire),
-                       can_preload());
+      const auto budget = vram_budget.load(std::memory_order_acquire);
+      const auto peer = peer_host_need.load(std::memory_order_acquire);
+      if (auto mapped = take_staged_text())
+        return text_encoder::open_mapped(std::move(*mapped), tokenizer_dir, text_options(budget, peer, false));
+      return open_text(budget, peer, can_preload());
     });
   }
 
@@ -891,6 +905,53 @@ bool Codecs::host_fits_codecs(const CodecPaths& paths) noexcept {
 
 bool Codecs::has_resident_text() const noexcept { return impl_->has_resident_text(); }
 
+std::size_t Codecs::prepare_text_host_bytes(const tela_inputs& in, const Geometry& g, bool save_prefix) {
+  if (has_resident_text()) return 0;
+  const std::size_t full = impl_->text_est_bytes;
+  if (full == 0 || impl_->is_oneshot.load(std::memory_order_acquire) || !impl_->paths.plato_key.empty()) return full;
+  const auto peer = impl_->peer_host_need.load(std::memory_order_acquire);
+  if (os::plan_host_tier(vram::sat_add(full, peer), 0, cuda::probe_host_budget(impl_->device)) != os::HostTier::disk)
+    return full;
+  const auto opts = impl_->text_options(impl_->vram_budget.load(std::memory_order_acquire), peer, false);
+  auto mapped = impl_->take_staged_text();
+  if (!mapped) mapped = text_encoder::try_map_weights(impl_->paths.text_encoder, opts);
+  if (!mapped) return full;
+
+  const auto& cfg = mapped->cfg;
+  const std::size_t stride = checked::mul(cfg.patch_size, cfg.spatial_merge);
+  auto rows = [stride](int w, int h) {
+    return checked::mul(checked::ceil_div(w, stride), checked::ceil_div(h, stride));
+  };
+  const std::size_t keyframes = std::size_t(g.has_first_frame) + std::size_t(g.has_last_frame);
+  const std::size_t pictures = checked::add(g.sheets.size(), keyframes);
+  std::size_t sheet_rows = g.is_remake ? 0 : checked::mul(keyframes, rows(g.width, g.height));
+  if (!g.is_remake) {
+    for (const auto& sh : g.sheets)
+      sheet_rows = checked::add(sheet_rows, rows(sh.vision_width > 0 ? sh.vision_width : sh.width,
+                                                sh.vision_height > 0 ? sh.vision_height : sh.height));
+  }
+  std::size_t vision = sheet_rows, timestamps = 0;
+  for (const auto& gg : g.guides) {
+    const auto pairs = checked::ceil_div(gg.frames, 24);
+    timestamps = checked::add(timestamps, pairs);
+    if (!g.is_remake) vision = checked::add(vision, checked::mul(pairs, rows(gg.width, gg.height)));
+  }
+  // Labels and timestamps.
+  const auto labels = checked::mul(32, checked::add(pictures, g.visual_refmod_count));
+  const auto tags = checked::add(timestamps, checked::add(checked::mul(2, g.guides.size()), g.standalone_audios.size()));
+  const auto text = checked::add(in.prompt ? std::strlen(in.prompt) : 0,
+                                 checked::add(labels, checked::mul(32, tags)));
+  const auto prefix = save_prefix && sheet_rows ? checked::add(sheet_rows, labels) : 0;
+  const auto need = text_encoder::mapped_encode_host_bytes(cfg, text, vision, prefix);
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mu);
+    impl_->staged_text = std::move(mapped);
+  }
+  log("codecs", std::format("text_weights=cache_hit host=mmap encode_host_mib={:.1f} checkpoint_est_mib={:.1f}",
+                            double(need) / 1048576.0, double(full) / 1048576.0));
+  return need;
+}
+
 ResidencyStatus Codecs::residency_status() const noexcept {
   ResidencyStatus st{};
   st.has_aux_stages = true;
@@ -958,6 +1019,7 @@ void Codecs::clear_prep() {
 
 void Codecs::finish_encode() {
   clear_prep();
+  impl_->take_staged_text();
   impl_->release_text_scratch();
   const vram::CodecRetain retain = impl_->eval_retention();
   if (retain != vram::CodecRetain::keep) {
@@ -1353,6 +1415,7 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
     {
       std::lock_guard<std::mutex> lock(impl_->state_mu);
       if (impl_->text) te_cfg = text_encoder::config(*impl_->text);
+      else if (impl_->staged_text) te_cfg = impl_->staged_text->cfg;
     }
     if (g.is_remake) {
       text_need = text_encoder::estimate_vram_bytes(prec, 512, 0, 0,

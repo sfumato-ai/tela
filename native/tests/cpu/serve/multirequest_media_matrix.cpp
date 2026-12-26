@@ -1,8 +1,11 @@
 #include "common/test_support.h"
+#include "core/capacity.h"
+#include "core/check.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "render_spec.h"
 #include "serve.h"
+#include "serve/internal.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -102,6 +105,67 @@ struct InRenderReset {
     cv.notify_all();
   }
 };
+
+void test_request_ref_admission() {
+  engine::ClipProbe info{};
+  info.fps = 60;
+  require(engine::clip_read_bounds(info, 12, 24).expected == 32, "reserve both extra source frames");
+  info.nb_frames = 10;
+  require(engine::clip_read_bounds(info, 12, 24).expected == 10, "do not scale a known short clip twice");
+  require(engine::clip_read_bounds(info, 8, 0).expected == 8, "native FPS preserves the source limit");
+
+  const TempDir tmp("tela_request_refs");
+  const auto image = tmp.path() / "source.png";
+  const auto video = tmp.path() / "guide.mp4";
+  const auto broken = tmp.path() / "broken.png";
+  write_bytes(image, make_rgba_png(32, 32, 255));
+  write_bytes(broken, "invalid");
+  std::vector<std::uint8_t> rgb(os::checked_rgb_bytes(3, 64, 64), 42);
+  tela_outputs out{};
+  out.frames = rgb.data();
+  out.width = out.height = 64;
+  out.frame_count = 3;
+  engine::write_clip(out, video, {16, "yuv420p", "libx264", "ultrafast"}, 24.0);
+
+  auto load = [](const cli::RefBundle& refs) {
+    admission::Ledger::Grant grant;
+    cli::LoadedRefs media;
+    ScopeGuard release([&] { grant.teardown([&] { media = {}; }); });
+    media = cli::serve_detail::load_request_refs(refs, 3, 24.0, grant);
+    require(grant.is_backed(), "request owns the reservation while refs are live");
+    require(media.sheet_views.size() == refs.sheets.size() && media.guide_views.size() == refs.guides.size(),
+            "decoded all requested images and videos");
+    for (const auto& clip : media.clips) require(clip.count == 3, "decoded all guide frames");
+  };
+  const auto balance = [] {
+    cuda::refresh_host_memory();
+    auto& ledger = cuda::memory_ledger();
+    require(ledger.snapshot().healthy, "reference load must leave a healthy ledger");
+    return ledger.inspect({admission::ResourceKind::ram, 0})->account;
+  };
+  const auto before = balance();
+  cli::RefBundle refs;
+  refs.sheets.push_back({image});
+  load(refs);
+  refs.sheets.push_back({broken});
+  try {
+    load(refs);
+    require(false, "invalid second image must fail");
+  } catch (const cli::BadRequest& e) {
+    require(e.param == "refs" && std::string_view(e.what()).find("ledger") == std::string_view::npos,
+            "invalid image reported as media error");
+  }
+  refs.sheets.clear();
+  refs.guides.push_back({video});
+  load(refs);
+  refs.sheets.push_back({image});
+  load(refs);
+  refs.guides.push_back({video});
+  load(refs);
+  const auto after = balance();
+  require(before.owned_bytes == after.owned_bytes && before.pending_bytes == after.pending_bytes,
+          "successful and failed loads release their host reservations");
+}
 
 void test_multirequest_media_matrix_100x() {
   const TempDir tmp("tela_mr_media_matrix");
@@ -329,6 +393,7 @@ void test_multirequest_media_matrix_100x() {
 }  // namespace
 
 int main() {
+  test_request_ref_admission();
   test_multirequest_media_matrix_100x();
   return 0;
 }

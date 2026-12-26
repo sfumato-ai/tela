@@ -97,6 +97,6 @@ struct EvictionPlan {
 void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::HostMemInfo& mem,
                      std::size_t budget_cap_bytes = 0, const Snapshot* live_snapshot = nullptr,
                      std::optional<std::size_t> cgroup_avail_bytes = std::nullopt,
-                     std::size_t process_rss_bytes = 0);
+                     std::size_t process_rss_bytes = 0, std::size_t reserved_bytes = 0);
 
 }  // namespace tela::gpu

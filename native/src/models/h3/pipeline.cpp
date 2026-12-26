@@ -360,6 +360,20 @@ std::size_t mapped_vram_bytes(const model::Model& model) noexcept {
          model.arena.capacity() + (model.liteca_cache ? model.liteca_cache->vram_bytes() : 0);
 }
 
+// A WDDM working-set trim can leave the streamed DiT tail committed but
+// nonresident. The sampler will touch it again immediately after encoding.
+std::size_t tail_page_in_bytes(const Heap& heap) {
+  if (!os::k_is_windows || heap.mapped() >= heap.used() || heap.is_parked() ||
+      heap.host_pinned_bytes() >= heap.host_shadow_bytes()) return 0;
+  std::size_t need = 0;
+  for (const auto& src : heap.host_copies(heap.mapped(), heap.used() - heap.mapped())) {
+    if (src.file) continue;
+    const auto pages = os::host_range_residency(src.host, src.bytes);
+    need = vram::sat_add(need, vram::sat_sub(src.bytes, pages.resident_bytes));
+  }
+  return need;
+}
+
 void unpin_dit_hosts(model::Model& model) noexcept {
   model.heap.unpin_host(), model.branch_heap.unpin_host();
   if (model.controlnet) model.controlnet->heap.unpin_host();
@@ -751,10 +765,18 @@ class H3Pipeline final : public engine::Pipeline {
         }
         engine::Codecs& codecs = ensure_codecs(stream);
         stop_text_prefault();
-        plan_eviction_for_phase(gpu::Phase::encode, 0,
-                                codecs.has_resident_text() ? 0 : text_encoder::estimate_host_bytes(options_.text_encoder, options_.text_precision),
-                                stream, "encode_evict");
+        // Prompt misses only.
+        if (!dit_load_pending_ && !codecs.has_resident_text()) {
+          s.before_prompt = [this, &codecs, stream](const tela_inputs& input, const engine::Geometry& geometry) {
+            const auto bytes = codecs.prepare_text_host_bytes(input, geometry, options_.is_cache);
+            if (!bytes) return;
+            const auto restore = vram::sat_add(tail_page_in_bytes(model_.heap), tail_page_in_bytes(model_.branch_heap));
+            if (restore) log("codecs", std::format("dit_page_in_mib={:.1f}", double(restore) / 1048576.0));
+            plan_eviction_for_phase(gpu::Phase::encode, 0, vram::sat_add(bytes, restore), stream, "encode_evict");
+          };
+        }
         models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out);
+        s.before_prompt = {};
         if (!options_.save_request.empty()) {
           if (s.wplan.is_windowed())
             throw engine::ValidationError(
@@ -1058,6 +1080,7 @@ class H3Pipeline final : public engine::Pipeline {
     load_dit_and_controlnet(options_, stack, dit_reload_spec_.eff_loras, w4a4_opts, dit_reload_spec_.cn_bytes, true, stream);
     dit_load_pending_ = false;
     loaded = true;
+    if (!options_.is_oneshot) perf::state().set_field("dit_reload_ms", std::format("{:.1f}", since_ms(t0)));
     if (banner_pending_) {
       banner_pending_ = false;
       write_banner(since_ms(t0) / 1000.0);

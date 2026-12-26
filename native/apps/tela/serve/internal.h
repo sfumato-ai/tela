@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cli.h"
+#include "core/admission.h"
 #include "serve.h"
 #include "shots.h"
 
@@ -28,6 +29,8 @@ namespace tela::cli {
 namespace serve_detail {
 
 using Clock = std::chrono::steady_clock;
+
+LoadedRefs load_request_refs(const RefBundle& refs, int frames, double fps, admission::Ledger::Grant& ref_grant);
 
 struct ArtifactFile {
   std::filesystem::path path;

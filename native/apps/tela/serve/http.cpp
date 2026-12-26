@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <locale>
 #include <memory>
 #include <mutex>
@@ -166,24 +167,25 @@ struct ServerState {
   std::mutex render_mu;
 };
 
-std::size_t estimate_refs_host_bytes(const RefBundle& refs, int frames, double clip_target_fps) {
+std::size_t estimate_refs_host_bytes(const RefBundle& refs, int frames, double clip_target_fps,
+                                     std::vector<std::size_t>& reserved_rgb) {
   std::size_t total = 0;
   std::error_code ec;
   const int max_clip = frames > 0 ? frames + 32 : 0;
   for (const SheetRef& s : refs.sheets) {
     const auto sz = fs::file_size(s.path, ec);
-    total = vram::sat_add(total, (!ec && sz > 0) ? std::max<std::size_t>(std::size_t(sz) * 4u, std::size_t(4) << 20)
-                                                 : (std::size_t(4) << 20));
+    reserved_rgb.push_back((!ec && sz > 0) ? std::max<std::size_t>(std::size_t(sz) * 4u, std::size_t(4) << 20)
+                                           : (std::size_t(4) << 20));
+    total = vram::sat_add(total, reserved_rgb.back());
   }
   for (const GuideRef& g : refs.guides) {
+    reserved_rgb.push_back(0);
     try {
       const engine::ClipProbe p = engine::probe_clip(g.path);
-      const int exp_f = (max_clip > 0 && p.nb_frames > 0)
-                            ? int(std::min<std::int64_t>(p.nb_frames, max_clip))
-                            : (p.nb_frames > 0 ? int(std::min<std::int64_t>(p.nb_frames, 4096)) : std::max(1, max_clip));
-      const double scale =
-          (clip_target_fps > 0.0 && p.fps > 0.0) ? std::min(std::max(1.0, p.fps / clip_target_fps), 64.0) : 1.0;
-      total = vram::sat_add(total, os::checked_rgb_bytes(std::max(1, int(std::ceil(exp_f * scale))), p.height, p.width));
+      const auto bounds = engine::clip_read_bounds(p, max_clip, clip_target_fps);
+      if (bounds.expected <= 0 || bounds.expected > std::numeric_limits<int>::max()) continue;
+      reserved_rgb.back() = os::checked_rgb_bytes(static_cast<int>(bounds.expected), p.height, p.width);
+      total = vram::sat_add(total, reserved_rgb.back());
     } catch (...) {}
   }
   for (const fs::path& a : refs.audios) {
@@ -238,20 +240,14 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   RefBundle eager_refs = refs;
   if (pre_stream_source) eager_refs.guides.clear();
   const double ref_fps = standalone_http_upscale ? 0.0 : 24.0;
-  const std::size_t est_ref_bytes = estimate_refs_host_bytes(eager_refs, job.frames, ref_fps);
   admission::Ledger::Grant ref_grant;
   LoadedRefs media;
-  ScopeGuard release_refs_grant([&] { ref_grant.teardown([&] { media = {}; }); });
-  if (est_ref_bytes > 0) {
-    try {
-      ref_grant = cuda::reserve_host_ram(est_ref_bytes);
-    } catch (const admission::Exhausted& ex) {
-      throw BadRequest(std::string("host RAM budget exceeded while loading request refs: ") + ex.what(), "refs");
-    }
-    ref_grant.back([&] { media = load_render_refs(eager_refs, job.frames, ref_fps); });
-  } else {
-    media = load_render_refs(eager_refs, job.frames, ref_fps);
-  }
+  ScopeGuard release_refs_grant([&] {
+    const bool charged = ref_grant.is_backed();
+    ref_grant.teardown([&] { media = {}; });
+    if (charged) cuda::refresh_host_memory();
+  });
+  media = serve_detail::load_request_refs(eager_refs, job.frames, ref_fps, ref_grant);
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
@@ -374,6 +370,22 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
                       out.width, out.height, out.audio_samples, out.audio_rate};
 }
 
+}
+
+LoadedRefs serve_detail::load_request_refs(const RefBundle& refs, int frames, double fps,
+                                           admission::Ledger::Grant& ref_grant) {
+  std::vector<std::size_t> reserved_rgb;
+  const std::size_t est_ref_bytes = estimate_refs_host_bytes(refs, frames, fps, reserved_rgb);
+  if (est_ref_bytes > 0) {
+    try {
+      ref_grant = cuda::reserve_host_ram(est_ref_bytes);
+    } catch (const admission::Exhausted& ex) {
+      throw BadRequest(std::string("host RAM budget exceeded while loading request refs: ") + ex.what(), "refs");
+    }
+    // Release the shared gate before RGB readers acquire it exclusively to refresh host memory.
+    ref_grant.back([] {});
+  }
+  return load_render_refs(refs, frames, fps, reserved_rgb);
 }
 
 serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int workers)

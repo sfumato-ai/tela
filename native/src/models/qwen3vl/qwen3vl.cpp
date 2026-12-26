@@ -4,6 +4,7 @@
 #include "core/bump.h"
 #include "core/capacity.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/cuda_raii.h"
 #include "core/duty.h"
 #include "core/log.h"
@@ -69,7 +70,7 @@ struct Encoder {
   mutable std::unique_ptr<PinnedUploader> uploader;
 
   Encoder(const std::filesystem::path& checkpoint, const std::filesystem::path& dir, const OpenOptions& opts,
-          bool emulate = false, linear::Path proj_path = linear::Path::base,
+          MappedWeights* mapped = nullptr, bool emulate = false, linear::Path proj_path = linear::Path::base,
           linear::Path down_path = linear::Path::w4a8)
       : checkpoint_path(checkpoint),
         tokenizer(dir, opts.added_tokens),
@@ -90,9 +91,10 @@ struct Encoder {
             "W4A16 repacking");
       }
     }
-    file.emplace(checkpoint);
+    if (mapped) file.emplace(std::move(mapped->checkpoint));
+    else file.emplace(checkpoint);
     embed = detail::read_embed_meta(*file);
-    cfg = Config::load(*file);
+    cfg = mapped ? mapped->cfg : Config::load(*file);
     saliency_layers = resolve_saliency_layers(cfg.layers, opts.saliency_layers);
     if (!opts.plato_key.empty()) {
       plato_key = PlatoKey::load(opts.plato_key, cfg.hidden, opts.target_hidden);
@@ -107,25 +109,24 @@ struct Encoder {
                                " (pass --plato-key <path> to project into target space)");
     }
     const bool load_vis = opts.load_vision && cfg.has_vision();
-    const bool ckpt_is_w4a8 = is_w4a8_checkpoint(*file);
-    const bool ckpt_is_nvfp4 = is_nvfp4_checkpoint(*file);
-    const bool ckpt_is_bf16 = is_bf16_checkpoint(*file);
-    if (is_nvfp4_precision(opts.precision)) {
-      if (!emulate) {
-        int dev = 0;
-        CUDA_CHECK(cudaGetDevice(&dev));
-        const gpu::Facts facts = gpu::read(dev);
-        if (!facts.has_fp4) {
-          nvfp4_mode = Nvfp4Mode::bf16_dequant;
-          log("[tela:perf]", "event=text_nvfp4_bf16_fallback reason=non_blackwell_sm_" +
-                                 std::to_string(facts.cc) + " impact=dequant_nvfp4_to_bf16");
-        }
+    if (is_nvfp4_precision(opts.precision) && !emulate) {
+      int dev = 0;
+      CUDA_CHECK(cudaGetDevice(&dev));
+      const gpu::Facts facts = gpu::read(dev);
+      if (!facts.has_fp4) {
+        nvfp4_mode = Nvfp4Mode::bf16_dequant;
+        log("[tela:perf]", "event=text_nvfp4_bf16_fallback reason=non_blackwell_sm_" +
+                               std::to_string(facts.cc) + " impact=dequant_nvfp4_to_bf16");
       }
+    }
+    if (mapped) {
+      host = std::move(mapped->host);
+    } else if (is_nvfp4_precision(opts.precision)) {
       host = load_nvfp4(*file, cfg, opts.precision, load_vis, opts.allow_pin, opts.spill_dir, opts.peer_host_need_bytes);
-    } else if (ckpt_is_nvfp4) {
+    } else if (is_nvfp4_checkpoint(*file)) {
       throw std::runtime_error(checkpoint.string() +
                                ": checkpoint is NVFP4; pass --quant text=nvfp4 or --quant text=nvfp4a8");
-    } else if (ckpt_is_w4a8) {
+    } else if (is_w4a8_checkpoint(*file)) {
       host = load_w4a8(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
     } else if (opts.precision == WeightPrecision::w4a8) {
       throw std::runtime_error(checkpoint.string() +
@@ -133,7 +134,7 @@ struct Encoder {
                                "one via `tela quantize --format int4 --in <int8_ckpt> -o <out.safetensors>` or pass "
                                "`--quant text=w4a16` for on-the-fly CPU W4A16 repacking");
     } else if (opts.precision == WeightPrecision::bf16 ||
-               (ckpt_is_bf16 && opts.precision == WeightPrecision::int8)) {
+               (opts.precision == WeightPrecision::int8 && is_bf16_checkpoint(*file))) {
       host = load_bf16(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
     } else if (opts.precision == WeightPrecision::int4) {
       host = load_w4(*file, cfg, checkpoint, load_vis, opts.spill_dir, opts.peer_host_need_bytes);
@@ -1600,7 +1601,7 @@ std::unique_ptr<Encoder, Close> open_nvfp4_emulated(
     const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer, linear::Path proj_path,
     linear::Path down_path, std::span<const std::pair<std::string_view, std::int32_t>> added_tokens) {
   OpenOptions opts{.precision = WeightPrecision::nvfp4, .allow_pin = true, .added_tokens = added_tokens};
-  return std::unique_ptr<Encoder, Close>(new Encoder(checkpoint, tokenizer, opts, true, proj_path, down_path));
+  return std::unique_ptr<Encoder, Close>(new Encoder(checkpoint, tokenizer, opts, nullptr, true, proj_path, down_path));
 }
 
 void set_act_observer(Encoder& encoder, ActObserver observer) { encoder.act_observer = observer; }
@@ -1645,6 +1646,37 @@ void Close::operator()(Encoder* encoder) const { delete encoder; }
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
                                      const OpenOptions& opts) {
   return std::unique_ptr<Encoder, Close>(new Encoder(checkpoint, tokenizer, opts));
+}
+
+std::unique_ptr<MappedWeights> try_map_weights(const std::filesystem::path& checkpoint, const OpenOptions& opts) {
+  if (opts.precision != WeightPrecision::int4 && !is_nvfp4_precision(opts.precision)) return {};
+  Safetensors file(checkpoint);
+  const Config cfg = Config::load(file);
+  auto host = detail::try_map_packed(file, cfg, opts.precision, opts.load_vision && cfg.has_vision(),
+                                     opts.peer_host_need_bytes);
+  if (!host) return {};
+  return std::make_unique<MappedWeights>(MappedWeights{std::move(file), cfg, std::move(*host)});
+}
+
+std::unique_ptr<Encoder, Close> open_mapped(MappedWeights&& weights, const std::filesystem::path& tokenizer,
+                                           const OpenOptions& opts) {
+  // Keep the same mapping to avoid a race with cache replacement.
+  const auto path = weights.checkpoint.path();
+  return std::unique_ptr<Encoder, Close>(new Encoder(path, tokenizer, opts, &weights));
+}
+
+std::size_t mapped_encode_host_bytes(const Config& cfg, std::size_t text_rows, std::size_t vision_rows,
+                                     std::size_t prefix_rows) {
+  // Shared upload slots.
+  constexpr std::size_t upload = 2 * (PinnedUploader::k_default_slot_bytes + 2 * PinnedUploader::k_direct_align_bytes);
+  const std::size_t row = checked::mul(cfg.hidden, sizeof(__nv_bfloat16));
+  const std::size_t states = checked::mul(checked::add(text_rows, vision_rows), row);
+  const std::size_t kv = checked::mul(checked::mul(prefix_rows, cfg.layers),
+                                     checked::mul(checked::mul(cfg.kv_heads, cfg.head_dim), 2 * sizeof(__nv_bfloat16)));
+  const std::size_t deepstack = cfg.deepstack_count >= 3 ? checked::mul(vision_rows, 2 * row) : 0;
+  // Results plus readback.
+  return checked::add(checked::add(upload, checked::mul(text_rows, row)),
+                      checked::add(deepstack, checked::mul(2, checked::add(states, kv))));
 }
 
 const Config& config(const Encoder& encoder) noexcept { return encoder.cfg; }

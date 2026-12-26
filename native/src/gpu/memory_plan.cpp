@@ -253,7 +253,8 @@ Snapshot make_host_snapshot(const os::HostMemInfo& mem, std::size_t budget_cap_b
 
 void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::HostMemInfo& mem,
                      std::size_t budget_cap_bytes, const Snapshot* live_snapshot,
-                     std::optional<std::size_t> cgroup_avail_bytes, std::size_t process_rss_bytes) {
+                     std::optional<std::size_t> cgroup_avail_bytes, std::size_t process_rss_bytes,
+                     std::size_t reserved_bytes) {
   if (need_bytes == 0 || mem.total_bytes == 0) return;
   Snapshot snap = make_host_snapshot(mem, budget_cap_bytes, cgroup_avail_bytes, process_rss_bytes);
   const std::size_t eff_avail = mem.effective_available_bytes(), reserve = snap.limits.front().account.floor_bytes;
@@ -262,7 +263,8 @@ void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::H
       const auto it = std::ranges::find(live_snapshot->limits, lim.resource, &Limit::resource);
       if (it == live_snapshot->limits.end() || !it->is_resolved) continue;
       lim.account.floor_bytes = std::max(lim.account.floor_bytes, it->account.floor_bytes);
-      lim.account.owned_bytes = it->account.owned_bytes, lim.account.pending_bytes = it->account.pending_bytes;
+      lim.account.owned_bytes = vram::sat_sub(it->account.owned_bytes, std::min(need_bytes, reserved_bytes));
+      lim.account.pending_bytes = it->account.pending_bytes;
       lim.account.pending_owned_bytes = it->account.pending_owned_bytes;
       lim.account.charged_bytes = it->account.charged_bytes, lim.account.returned_bytes = it->account.returned_bytes;
       lim.account.observed_used_bytes = std::max(lim.account.observed_used_bytes, it->account.observed_used_bytes);

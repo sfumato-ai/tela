@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -92,6 +93,7 @@ struct RenderState {
   plan::Settings eff_attn;
   model::Request request;
   engine::Geometry geometry;
+  std::function<void(const tela_inputs&, const engine::Geometry&)> before_prompt;
   engine::WindowPlan wplan;
   engine::WindowSchedule window_schedule;
   engine::WindowPackContext wpacked;

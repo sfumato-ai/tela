@@ -325,10 +325,13 @@ int default_video_crf();
 std::string default_video_codec();
 std::string default_video_preset();
 
-Clip read_clip(const std::filesystem::path& video, int max_frames = 0, double target_fps = 24.0);
+struct ClipReadBounds { int limit = 0; std::int64_t expected = 0; };
+ClipReadBounds clip_read_bounds(const ClipProbe& info, int max_frames, double target_fps);
+Clip read_clip(const std::filesystem::path& video, int max_frames = 0, double target_fps = 24.0,
+               std::size_t reserved_bytes = 0);
 // ffprobe fields, no decode
 ClipProbe probe_clip(const std::filesystem::path& file);
-Picture read_picture(const std::filesystem::path& image);
+Picture read_picture(const std::filesystem::path& image, std::size_t reserved_bytes = 0);
 Pcm read_pcm(const std::filesystem::path& file);
 ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, int src_w, int src_h,
                                  int target_frames, int target_w, int target_h);

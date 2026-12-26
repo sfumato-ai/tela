@@ -1196,12 +1196,16 @@ void bind_packed_cache(Host& host, const PieceLayout& lay, std::shared_ptr<const
   host.mapped_files.push_back(std::move(mf));
 }
 
+bool packed_uses_disk(const PieceLayout& lay, std::size_t peer_host_need_bytes) {
+  return os::plan_host_tier(vram::sat_add(lay.total, peer_host_need_bytes), 0, cuda::probe_host_budget()) ==
+         os::HostTier::disk;
+}
+
 template <class PackLayerFn>
 bool load_packed_layers(const Safetensors& checkpoint, const Config& cfg, int v_pieces, const PieceLayout& lay,
                         const PackedCacheSpec& spec, const fs::path& spill_dir, bool allow_pin, const char* pack_tag,
                         Host& host, PackLayerFn&& pack_layer, std::size_t peer_host_need_bytes = 0) {
-  if (os::plan_host_tier(vram::sat_add(lay.total, peer_host_need_bytes), 0, cuda::probe_host_budget()) ==
-      os::HostTier::disk) {
+  if (packed_uses_disk(lay, peer_host_need_bytes)) {
     if (auto mf = PackedLayerCache::open_mapped(spec, lay.total)) {
       bind_packed_cache(host, lay, std::move(mf));
       return true;
@@ -1355,9 +1359,24 @@ void run_w4_pack_jobs(const Safetensors& checkpoint, PinnedUploader& loader, con
                [&](std::size_t i) { pack_w4_rows(*slices[i].job, slices[i].row_begin, slices[i].row_end); });
 }
 
-Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision, bool load_vision,
-                      bool allow_pin, const fs::path& spill_dir, std::size_t peer_host_need_bytes) {
-  const auto t0 = std::chrono::steady_clock::now();
+struct PackedPlan {
+  PieceLayout layout;
+  PackedCacheSpec spec;
+  Host host;
+};
+
+PackedPlan plan_w4(const Config& cfg, const fs::path& checkpoint_path, bool load_vision) {
+  PackedPlan plan;
+  const int v_pieces = pick_vision_pieces(cfg, load_vision, true);
+  plan.layout = measure_pieces(cfg, v_pieces, [&](Placer& p, int slot) { walk_layer_w4(p, slot, "", cfg); });
+  plan.spec = w4_cache_spec(checkpoint_path, load_vision);
+  plan.host.precision = WeightPrecision::int4;
+  plan.host.vision_piece_count = v_pieces;
+  return plan;
+}
+
+PackedPlan plan_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision,
+                            bool load_vision) {
   const std::string lm(cfg.lm_root());
   bool has_pre_scale = false;
   for (int layer = 0; layer < cfg.layers; ++layer) {
@@ -1373,16 +1392,27 @@ Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPr
   }
 
   const int v_pieces = pick_vision_pieces(cfg, load_vision, true);
-  const PieceLayout lay = measure_pieces(cfg, v_pieces, [&](Placer& p, int slot) {
+  PackedPlan plan;
+  plan.layout = measure_pieces(cfg, v_pieces, [&](Placer& p, int slot) {
     walk_layer_nvfp4(p, slot, "", cfg, 0, true, has_pre_scale);
   });
-  const PackedCacheSpec spec = comfy_nvfp4_cache_spec(checkpoint.path(), load_vision, has_pre_scale);
-  Host host;
-  host.precision = precision;
-  host.vision_piece_count = v_pieces;
-  host.nvfp4_hadamard = 0;
-  host.nvfp4_scales_packed = true;
-  host.nvfp4_has_pre_scale = has_pre_scale;
+  plan.spec = comfy_nvfp4_cache_spec(checkpoint.path(), load_vision, has_pre_scale);
+  plan.host.precision = precision;
+  plan.host.vision_piece_count = v_pieces;
+  plan.host.nvfp4_has_pre_scale = has_pre_scale;
+  return plan;
+}
+
+Host load_comfy_nvfp4(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision, bool load_vision,
+                      bool allow_pin, const fs::path& spill_dir, std::size_t peer_host_need_bytes) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string lm(cfg.lm_root());
+  auto plan = plan_comfy_nvfp4(checkpoint, cfg, precision, load_vision);
+  const auto& lay = plan.layout;
+  const auto& spec = plan.spec;
+  const int v_pieces = plan.host.vision_piece_count;
+  const bool has_pre_scale = plan.host.nvfp4_has_pre_scale;
+  Host host = std::move(plan.host);
   load_final_norm(checkpoint, cfg, host);
 
   std::vector<HostCopy> copies;
@@ -1666,6 +1696,24 @@ std::vector<VisionStage> vision_schedule(const Config& cfg, int v_pieces) {
 
 namespace detail {
 
+std::optional<Host> try_map_packed(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision,
+                                   bool load_vision, std::size_t peer_host_need_bytes) {
+  const bool nvfp4 = is_nvfp4_precision(precision);
+  if (nvfp4) {
+    if (!is_comfy_nvfp4_checkpoint(checkpoint)) return std::nullopt;
+  } else if (precision != WeightPrecision::int4 || is_w4a8_checkpoint(checkpoint) || is_nvfp4_checkpoint(checkpoint)) {
+    return std::nullopt;
+  }
+  auto plan = nvfp4 ? plan_comfy_nvfp4(checkpoint, cfg, precision, load_vision)
+                    : plan_w4(cfg, checkpoint.path(), load_vision);
+  if (!packed_uses_disk(plan.layout, peer_host_need_bytes)) return std::nullopt;
+  auto mapped = PackedLayerCache::open_mapped(plan.spec, plan.layout.total);
+  if (!mapped) return std::nullopt;
+  load_final_norm(checkpoint, cfg, plan.host);
+  bind_packed_cache(plan.host, plan.layout, std::move(mapped));
+  return std::move(plan.host);
+}
+
 EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
   const std::string base = checkpoint.has("model.language_model.embed_tokens.weight") ? "model.language_model.embed_tokens"
                                                                                       : "model.embed_tokens";
@@ -1906,13 +1954,12 @@ Host load_bf16(const Safetensors& checkpoint, const Config& cfg, bool load_visio
 Host load_w4(const Safetensors& checkpoint, const Config& cfg, const fs::path& checkpoint_path, bool load_vision,
              const fs::path& spill_dir, std::size_t peer_host_need_bytes) {
   const auto t0 = std::chrono::steady_clock::now();
-  const int v_pieces = pick_vision_pieces(cfg, load_vision, true);
+  auto plan = plan_w4(cfg, checkpoint_path, load_vision);
+  const auto& lay = plan.layout;
+  const auto& spec = plan.spec;
+  const int v_pieces = plan.host.vision_piece_count;
   const std::string lm(cfg.lm_root());
-  const PieceLayout lay = measure_pieces(cfg, v_pieces, [&](Placer& p, int slot) { walk_layer_w4(p, slot, "", cfg); });
-  const PackedCacheSpec spec = w4_cache_spec(checkpoint_path, load_vision);
-  Host host;
-  host.precision = WeightPrecision::int4;
-  host.vision_piece_count = v_pieces;
+  Host host = std::move(plan.host);
   load_final_norm(checkpoint, cfg, host);
 
   const bool hit = load_packed_layers(

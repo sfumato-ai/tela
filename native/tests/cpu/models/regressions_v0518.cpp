@@ -2,6 +2,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "gpu/memory_plan.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/h3/pipeline/internal.h"
 #include "models/qwen3vl/qwen3vl.h"
@@ -12,6 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -247,6 +249,9 @@ void test_p0_2_load_w4_streaming_cache() {
   const Safetensors st(ckpt_path);
   os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
 
+  require(!te::detail::try_map_packed(st, cfg, te::WeightPrecision::int4, false, 0),
+          "cold W4 admission must fall back without populating a cache");
+  require(!fs::exists(cache_dir / "text-w4a16"), "the read-only path must not start a pack");
   te::Host run1 = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
   require(!run1.store && run1.data() == nullptr && run1.mapped_files.size() == 1,
           "P0-2: Run 1 under 3 GiB must stream directly to PackedLayerCache and mmap it");
@@ -258,6 +263,9 @@ void test_p0_2_load_w4_streaming_cache() {
           "P0-2: Run 2 under 3 GiB must hit mmap cache with no LayerTable");
   require(count_files(spill_dir) == 0, "P0-2: Run 2 must write 0 ephemeral spill files");
   assert_hosts_bit_identical(run1, run2, "P0-2 run1 vs run2");
+  auto mapped = te::detail::try_map_packed(st, cfg, te::WeightPrecision::int4, false, 0);
+  require(mapped && mapped->mapped_files.size() == 1 && !mapped->store, "warm W4 must bind actual file pages");
+  assert_hosts_bit_identical(*mapped, run2, "W4 mapped admission");
 
   os::set_host_ram_budget_bytes(std::size_t(64) << 30);
   te::Host ram_ref = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
@@ -290,6 +298,8 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
   require(cfg.has_vision() && cfg.vision_blocks == 3, "P1-1: synthetic checkpoint must expose vision tower");
 
   os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
+  require(!te::detail::try_map_packed(st, cfg, te::WeightPrecision::nvfp4, false, 0),
+          "no reduced estimate for a missing packed cache");
   te::Host txt1 = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
   require(!txt1.store && txt1.data() == nullptr && txt1.mapped_files.size() == 1,
           "P1-1: Run 1 under 3 GiB must stream Comfy NVFP4 directly to PackedLayerCache and mmap it");
@@ -301,6 +311,10 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
           "P1-1: Run 2 under 3 GiB must hit Comfy NVFP4 mmap cache");
   require(count_files(spill_dir) == 0, "P1-1: Run 2 must write 0 ephemeral spill files");
   assert_hosts_bit_identical(txt1, txt2, "P1-1 txt1 vs txt2");
+  require(!te::detail::try_map_packed(st, cfg, te::WeightPrecision::nvfp4, true, 0),
+          "text-only weights must not qualify for vision admission");
+  require(!te::detail::try_map_packed(st, cfg, te::WeightPrecision::int4, false, 0),
+          "a different checkpoint format must not qualify");
 
   te::Host vis1 = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, true, false, spill_dir);
   require(!vis1.store && vis1.mapped_files.size() == 1 && vis1.vision_piece_count == 3,
@@ -309,10 +323,35 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
           "P1-1: toggling load_vision must produce distinct cache keys without collision");
   require(vis1.mapped_files[0]->path() != txt1.mapped_files[0]->path(),
           "P1-1: vision and text-only cache paths must differ");
+  for (const auto precision : {te::WeightPrecision::nvfp4, te::WeightPrecision::nvfp4a8}) {
+    te::OpenOptions opts;
+    opts.precision = precision;
+    auto mapped = te::try_map_weights(ckpt_path, opts);
+    require(mapped && mapped->host.precision == precision &&
+                mapped->host.vision_piece_count == vis1.vision_piece_count &&
+                mapped->host.nvfp4_has_pre_scale == vis1.nvfp4_has_pre_scale &&
+                mapped->host.mapped_files.size() == 1 && !mapped->host.store && !mapped->host.region,
+            "vision admission must bind the matching packed layout");
+    assert_hosts_bit_identical(mapped->host, vis1, "NVFP4 mapped admission");
+  }
 
   os::set_host_ram_budget_bytes(std::size_t(64) << 30);
   te::Host ram_ref = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
+  if (ram_ref.store && !ram_ref.store.spilled())
+    require(!te::detail::try_map_packed(st, cfg, te::WeightPrecision::nvfp4, false, 0),
+            "a RAM cache hit still requires full host admission");
   assert_hosts_bit_identical(txt2, ram_ref, "P1-1 mmap vs RAM");
+
+  const fs::path invalid_cache = tmp.dir / "invalid" / "text-nvfp4-comfy";
+  fs::create_directories(invalid_cache);
+  const auto& packed = txt1.mapped_files[0]->path();
+  const auto damaged = invalid_cache / packed.filename();
+  fs::copy_file(packed, damaged);
+  { std::fstream f(damaged, std::ios::in | std::ios::out | std::ios::binary); f.put('\0'); }
+  os::set_env("TELA_CACHE", (tmp.dir / "invalid").string().c_str());
+  os::set_host_ram_budget_bytes(os::process_private_rss_bytes());
+  require(!te::detail::try_map_packed(st, cfg, te::WeightPrecision::nvfp4, false, 0),
+          "a same-size cache with an invalid header must not qualify");
 
   const fs::path blocked_cache = tmp.dir / "blocked_cache";
   { std::ofstream(blocked_cache) << "x"; }
@@ -321,6 +360,35 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
   te::Host fallback = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
   require(fallback.store && fallback.store.spilled(), "P1-1: unwritable TELA_CACHE must fall back to LayerTable spill");
   assert_hosts_bit_identical(fallback, ram_ref, "P1-1 fallback vs RAM");
+}
+
+void test_mapped_encode_admission() {
+  const auto cfg = te::Config::qwen3vl_32b();
+  const auto text = te::mapped_encode_host_bytes(cfg, 256, 0, 0);
+  const auto vision = te::mapped_encode_host_bytes(cfg, 256, 1024, 0);
+  const auto prefix = te::mapped_encode_host_bytes(cfg, 256, 1024, 1024);
+  require(text > 0 && vision > text && prefix > vision, "stage uploads, vision and KV must be charged");
+  constexpr std::size_t gib = std::size_t(1) << 30;
+  const auto pick = [](std::size_t available, std::size_t need) {
+    const gpu::Snapshot snap{.limits = {
+        {{gpu::ResourceKind::ram, 0}, {.free_bytes = available, .owned_bytes = 8 * gib}, true, false},
+        {{gpu::ResourceKind::commit, 0}, {.free_bytes = available, .owned_bytes = 8 * gib}, true, false},
+    }};
+    const std::array<gpu::EvictableStage, 1> stages{{
+        {3u, gpu::StageRole::backbone_resident, 0, 8 * gib, 500.0, false},
+    }};
+    const std::array<gpu::PhaseCost, 2> costs{{
+        {gpu::Phase::encode, 0, {gpu::ResourceKind::ram, 0}, need, 0},
+        {gpu::Phase::encode, 1, {gpu::ResourceKind::commit, 0}, need, 0},
+    }};
+    return gpu::pick_evictions(snap, stages, costs);
+  };
+  const auto full = pick(7 * gib, 14 * gib);
+  const auto mapped = pick(7 * gib, prefix);
+  const auto tight = pick(prefix - 1, prefix);
+  require(full.fits && !full.stage_ids.empty(), "full checkpoint should require unloading the backbone");
+  require(mapped.fits && mapped.stage_ids.empty(), "mapped cache should fit alongside the backbone");
+  require(tight.fits && !tight.stage_ids.empty(), "real pressure must still evict the backbone");
 }
 
 void test_p1_2_direct_writer() {
@@ -595,6 +663,7 @@ int main() {
   return check::run("regressions_v0518", [] {
     test_p0_2_load_w4_streaming_cache();
     test_p1_1_comfy_nvfp4_streaming_cache();
+    test_mapped_encode_admission();
     test_p1_2_direct_writer();
     test_p1_3_dit_spill_decision();
     test_p1_4_cli_seconds();

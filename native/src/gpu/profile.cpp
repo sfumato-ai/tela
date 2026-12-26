@@ -130,13 +130,13 @@ bool supported(attn::Path path, const Facts& facts) {
   return true;
 }
 
-void require_host_memory(std::size_t need_bytes, std::string_view label) {
+void require_host_memory(std::size_t need_bytes, std::string_view label, std::size_t reserved_bytes) {
   if (need_bytes == 0) return;
   cuda::refresh_host_memory();
   const os::HostCapacity cap = os::host_capacity();
   const Snapshot live = snapshot_from_balance(cuda::memory_ledger().snapshot());
   verify_host_fit(need_bytes, label, cap.memory, cap.budget_cap_bytes, &live, cap.cgroup_available_bytes,
-                  os::process_private_rss_bytes());
+                  os::process_private_rss_bytes(), reserved_bytes);
 }
 
 }

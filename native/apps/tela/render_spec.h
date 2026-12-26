@@ -205,8 +205,10 @@ tela_inputs build_inputs(const std::vector<tela_video>& guides, const std::vecto
                        int frames, std::uint64_t seed, const std::string& prompt_neg = {}, float cfg_scale = 0.0f);
 RefBundle parse_refs(const std::vector<std::string>& refs);
 std::string prompt_refs_value(const RefBundle& refs);
-LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps = 24.0);
-LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps = 24.0);
+LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps = 24.0,
+                     std::span<const std::size_t> reserved_rgb = {});
+LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps = 24.0,
+                            std::span<const std::size_t> reserved_rgb = {});
 void check_audio_ref_mode(std::size_t audio_ref_count, std::span<const std::string> opts);
 void check_refs_exist(const RefBundle& refs, const std::string& prefix = {});
 

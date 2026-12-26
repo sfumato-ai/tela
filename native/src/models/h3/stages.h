@@ -377,6 +377,7 @@ class Codecs {
   void set_peer_host_need(std::size_t peer_host_need_bytes) noexcept;
   static bool host_fits_codecs(const CodecPaths& paths) noexcept;
   bool has_resident_text() const noexcept;
+  std::size_t prepare_text_host_bytes(const tela_inputs& in, const Geometry& geometry, bool save_prefix);
   ResidencyStatus residency_status() const noexcept;
   void check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const;
   bool should_overlap_encode() const;
