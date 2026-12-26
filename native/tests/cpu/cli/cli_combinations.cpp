@@ -191,7 +191,7 @@ void test_serve_default_preset_and_lora_order() {
       << "knots=1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0\n"
       << "spark=on\n";
 
-  cli::ServeOptionPolicy policy;
+  cli::ServeOptionConfig policy;
   cli::partition_startup_options({}, policy, def_preset);
   policy.startup_checkpoint = "/models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors";
   policy.startup_family = "h3";
@@ -209,7 +209,7 @@ void test_serve_default_preset_and_lora_order() {
 
   auto resolve_startup = [](const std::vector<std::string>& startup,
                             const std::vector<std::string>& job = {}) {
-    cli::ServeOptionPolicy pol;
+    cli::ServeOptionConfig pol;
     cli::partition_startup_options(startup, pol);
     pol.startup_checkpoint = "/models/a.safetensors";
     pol.startup_family = "h3";
@@ -314,7 +314,7 @@ void test_serve_videos_canvas_mask() {
 
   cli::RenderSpec rj;
   cli::parse_spec_json(nlohmann::json::parse(R"({"prompt":"inpaint","out":"/o.mp4","canvas":"/c.mp4"})"), rj,
-                       cli::SpecPolicy::local_fs);
+                       cli::SpecMode::local_fs);
   require(std::find(rj.options.begin(), rj.options.end(), "canvas=/c.mp4") != rj.options.end(),
           "P0-3: parse_spec_json forwards canvas");
   std::printf("P0-3 POST /v1/videos canvas+mask routing ok\n");
@@ -767,7 +767,7 @@ void test_serve_multishot_reset_matrix_540() {
       << "spark=on\n";
 
   const std::string startup_ckpt = "/models/minimax_h3_fl2va_pruned_int8_convrot.safetensors";
-  cli::ServeOptionPolicy pol;
+  cli::ServeOptionConfig pol;
   cli::partition_startup_options(
       std::vector<std::string>{"checkpoint=" + startup_ckpt, "quant=dit=int8", "quant=text=int8", "spark=on",
                                "video-vae=/models/custom_vvae.safetensors", "audio-vae=/models/custom_avae.safetensors",

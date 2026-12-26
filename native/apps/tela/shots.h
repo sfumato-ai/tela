@@ -87,10 +87,10 @@ std::string role_key(engine::OptionRole role, const engine::Family* family = nul
 std::string role_value(std::span<const std::string> opts, engine::OptionRole role,
                        const engine::Family* family = nullptr);
 
-std::vector<ShotEntry> parse_shots_array(const nlohmann::json& arr, SpecPolicy policy,
+std::vector<ShotEntry> parse_shots_array(const nlohmann::json& arr, SpecMode policy,
                                          const engine::Family* family = nullptr,
                                          const MediaResolver* resolver = nullptr);
-std::vector<ShotEntry> load_shots_json(const std::string& raw, SpecPolicy policy = SpecPolicy::local_fs,
+std::vector<ShotEntry> load_shots_json(const std::string& raw, SpecMode policy = SpecMode::local_fs,
                                        const engine::Family* family = nullptr,
                                        const MediaResolver* resolver = nullptr);
 
@@ -99,7 +99,7 @@ ShotFrames resolve_shot_frames(const ShotEntry& sh, std::string_view cli_ff, std
 
 void validate_shot_media_upfront(std::span<const ShotEntry> shots, const engine::Family* family = nullptr);
 void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, std::span<const ShotEntry> shots,
-                            SpecPolicy policy, const engine::Family* family = nullptr,
+                            SpecMode policy, const engine::Family* family = nullptr,
                             const engine::ModelSpec* model_spec = nullptr);
 
 ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, std::span<const ShotEntry> shots,

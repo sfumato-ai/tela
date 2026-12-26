@@ -173,7 +173,7 @@ void check_tucker_1x1(const std::string& where, const std::string& name, const T
                              ", expected [r_a, r_b] or 1x1 [r_a, r_b, 1, 1]");
 }
 
-bool is_overlay_tensor(std::string_view name, const KeyPolicy& policy,
+bool is_overlay_tensor(std::string_view name, const KeyOps& policy,
                        const std::unordered_map<std::string, const Linear*>& by_key) {
   if (policy.is_overlay && policy.is_overlay(policy.ctx, name)) return true;
   const std::string_view bare = strip_prefixes(name);
@@ -193,7 +193,7 @@ const Linear* lookup_linear(const std::unordered_map<std::string, const Linear*>
 }
 
 TargetMatch resolve_target(std::string_view raw_stem, const std::unordered_map<std::string, const Linear*>& by_key,
-                           const KeyPolicy& policy) {
+                           const KeyOps& policy) {
   const std::string_view canonical = strip_prefixes(raw_stem);
   if (const Linear* lin = lookup_linear(by_key, canonical)) return {lin, 0, false, false};
   if (canonical != raw_stem)
@@ -578,7 +578,7 @@ std::vector<Factors> emit_planned(const Stack& stack, const std::vector<PlannedI
 
 }
 
-Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy) {
+Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps policy) {
   Stack stack;
   stack.files.assign(files.begin(), files.end());
   stack.maps.reserve(files.size());

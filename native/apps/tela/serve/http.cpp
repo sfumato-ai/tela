@@ -160,7 +160,7 @@ struct ServerState {
   std::atomic<bool> vram_resident{false};
   int device = 0;
   engine::VideoEncodeOptions video_encode{};
-  ServeOptionPolicy policy;
+  ServeOptionConfig policy;
   std::vector<parse::ModelRoot> model_roots;
   std::vector<std::string> last_options;
   std::mutex render_mu;

@@ -141,7 +141,7 @@ void test_basis_math_oracle() {
 void test_policy_prefixes_and_guards() {
   const check::ScratchDir tmp("anyflow2_policy");
   const auto linears = model::linears();
-  const lora::KeyPolicy pol = model::lora_policy();
+  const lora::KeyOps pol = model::lora_policy();
   const int inner = model::heads * model::head_dim;
 
   for (auto [raw, dst, off, swap] : std::array<std::tuple<std::string_view, std::string_view, int, bool>, 4>{{

@@ -168,9 +168,9 @@ void test_option_schema_completeness() {
     require(!def.key.empty(), "engine OptionDef key non-empty");
     require(seen.insert(def.key).second, "duplicate engine OptionDef key: " + std::string(def.key));
     if (def.kind == engine::OptionKind::host_path)
-      require(def.http == engine::HttpPolicy::deny, "host_path must deny HTTP: " + std::string(def.key));
+      require(def.http == engine::HttpMode::deny, "host_path must deny HTTP: " + std::string(def.key));
     if (def.kind == engine::OptionKind::media_input)
-      require(def.http == engine::HttpPolicy::upload_only, "media_input must be upload_only: " + std::string(def.key));
+      require(def.http == engine::HttpMode::upload_only, "media_input must be upload_only: " + std::string(def.key));
   }
 
   for (const engine::Family& fam : engine::families()) {
@@ -180,9 +180,9 @@ void test_option_schema_completeness() {
       require(!def.key.empty(), "family OptionDef key non-empty");
       require(fam_seen.insert(def.key).second, "duplicate OptionDef key across engine/family: " + std::string(def.key));
       if (def.kind == engine::OptionKind::host_path)
-        require(def.http == engine::HttpPolicy::deny, "family host_path must deny HTTP: " + std::string(def.key));
+        require(def.http == engine::HttpMode::deny, "family host_path must deny HTTP: " + std::string(def.key));
       if (def.kind == engine::OptionKind::media_input)
-        require(def.http == engine::HttpPolicy::upload_only,
+        require(def.http == engine::HttpMode::upload_only,
                 "family media_input must be upload_only: " + std::string(def.key));
     }
     if (std::string_view(fam.name) == "h3") {
@@ -202,7 +202,7 @@ void test_option_schema_completeness() {
   check::write_text(presets_dir / "default.txt",
               "checkpoint=default_h3.safetensors\nlora=pika_default.safetensors:1\nspark=on\n");
 
-  cli::ServeOptionPolicy p1;
+  cli::ServeOptionConfig p1;
   cli::partition_startup_options({}, p1, presets_dir / "default.txt");
   p1.startup_checkpoint = "/m/default_h3.safetensors";
   p1.startup_family = "h3";
@@ -213,7 +213,7 @@ void test_option_schema_completeness() {
   require(has(eff1, "lora=pika_default.safetensors:1") && has(eff1, "spark=on"),
           "P0-1: partition_startup_options preserves default.txt lora and spark");
 
-  cli::ServeOptionPolicy p2;
+  cli::ServeOptionConfig p2;
   const std::vector<std::string> lora_override = {
       "checkpoint=/m/a.safetensors",
       "lora=none",
@@ -229,7 +229,7 @@ void test_option_schema_completeness() {
               parsed_eff2.loras[0].strength == 0.8f,
           "P0-2: --lora none --lora X preserves X after build_effective_options");
 
-  cli::ServeOptionPolicy p3;
+  cli::ServeOptionConfig p3;
   const std::vector<std::string> iso_opts = {
       "checkpoint=/models/a_h3.safetensors",
       "vram-budget=12gb",
@@ -250,7 +250,7 @@ void test_option_schema_completeness() {
 void test_canvas_upload_suffix() {
   const TempDir tmp("tela_canvas_suffix");
   cli::ScopedTempFiles temps;
-  const cli::MediaResolver resolver{cli::SpecPolicy::http_upload, tmp.dir, &temps};
+  const cli::MediaResolver resolver{cli::SpecMode::http_upload, tmp.dir, &temps};
   const std::string uri = "data:application/x-safetensors;base64,YQ==";
   for (const char* filename : {"clip.safetensors", "clip.SAFETENSORS"})
     require(fs::path(resolver.materialize_upload("canvas", "a", filename, "application/octet-stream")).extension() ==
@@ -1184,7 +1184,7 @@ void test_spectral_http_policy() {
     return false;
   };
   const engine::OptionDef* def = engine::find_option("spectral", nullptr);
-  require(def != nullptr && def->kind == engine::OptionKind::flag && def->http == engine::HttpPolicy::allow,
+  require(def != nullptr && def->kind == engine::OptionKind::flag && def->http == engine::HttpMode::allow,
           "spectral is a flag option allowed over HTTP");
   require(!in_family("spectral"), "spectral lives in the engine table, not the h3 family table");
   for (const std::string_view key : {"spectral-trace", "spectral-delta", "spectral-min-scale", "spectral-schedule", "spectral-calib"})
@@ -1198,7 +1198,7 @@ void test_spectral_http_policy() {
                                      nlohmann::json{{"prompt", "p"}, {"spectral", "speed"}},
                                      nlohmann::json{{"prompt", "p"}, {"spectral", "speed:0.65@0,1.0@2"}}}) {
     cli::RenderSpec sp;
-    cli::parse_spec_json(body, sp, cli::SpecPolicy::http_upload, h3_fam);
+    cli::parse_spec_json(body, sp, cli::SpecMode::http_upload, h3_fam);
     cli::preflight_validate_options(sp.options, h3_fam, &tela_video);
   }
   const std::vector<std::string> valid = {"spectral=on:30x54@0,38x68@1"};
@@ -1220,7 +1220,7 @@ void test_spectral_http_policy() {
 void test_extend_media_modifiers() {
   const TempDir tmp("tela_extend_modifiers");
   cli::ScopedTempFiles temps;
-  const cli::MediaResolver resolver{cli::SpecPolicy::http_upload, tmp.dir, &temps};
+  const cli::MediaResolver resolver{cli::SpecMode::http_upload, tmp.dir, &temps};
 
   const std::string bare = "prev.mp4";
   auto [base, suffix] = cli::split_media_option_modifiers(bare, "extend");
@@ -1254,7 +1254,7 @@ void test_extend_media_modifiers() {
   bool local_rejected = false;
   try {
     cli::RenderSpec local_spec;
-    cli::apply_spec_field(local_spec, "extend", "/etc/passwd:39:at=0:soft", cli::SpecPolicy::http_upload, nullptr,
+    cli::apply_spec_field(local_spec, "extend", "/etc/passwd:39:at=0:soft", cli::SpecMode::http_upload, nullptr,
                           &resolver);
   } catch (const cli::BadRequest& e) {
     local_rejected = std::string_view(e.what()).find("not allowed over HTTP") != std::string_view::npos;
@@ -1268,7 +1268,7 @@ void test_extend_media_modifiers() {
           "data URI base64 payload is kept intact when --extend modifiers are stripped");
 
   cli::RenderSpec spec;
-  cli::apply_spec_field(spec, "extend", uri, cli::SpecPolicy::http_upload, nullptr, &resolver);
+  cli::apply_spec_field(spec, "extend", uri, cli::SpecMode::http_upload, nullptr, &resolver);
   require(spec.options.size() == 1 && spec.options[0].starts_with("extend="),
           "HTTP --extend upload keeps one option");
   const std::string value = spec.options[0].substr(std::string("extend=").size());
@@ -1279,26 +1279,26 @@ void test_extend_media_modifiers() {
 
 void test_lora_http_option_policy() {
   const engine::OptionDef* def = engine::find_option("lora", nullptr);
-  require(def != nullptr && def->http == engine::HttpPolicy::bare_model_id && def->repeatable,
+  require(def != nullptr && def->http == engine::HttpMode::bare_model_id && def->repeatable,
           "lora is registered over HTTP as a repeatable bare model id, matching serve.md");
 
   const TempDir tmp("tela_lora_http");
   cli::ScopedTempFiles temps;
-  const cli::MediaResolver resolver{cli::SpecPolicy::http_upload, tmp.dir, &temps};
+  const cli::MediaResolver resolver{cli::SpecMode::http_upload, tmp.dir, &temps};
 
   for (const char* cleared : {"none", "off"}) {
     cli::RenderSpec spec;
-    cli::apply_spec_field(spec, "lora", cleared, cli::SpecPolicy::http_upload, nullptr, &resolver);
+    cli::apply_spec_field(spec, "lora", cleared, cli::SpecMode::http_upload, nullptr, &resolver);
     require(spec.options.size() == 1 && spec.options[0] == std::string("lora=") + cleared,
             std::string("HTTP lora=") + cleared + " clears the startup LoRA stack");
   }
 
   cli::RenderSpec spec;
-  cli::apply_spec_field(spec, "lora", "style_boost.safetensors:0.8:branch", cli::SpecPolicy::http_upload, nullptr,
+  cli::apply_spec_field(spec, "lora", "style_boost.safetensors:0.8:branch", cli::SpecMode::http_upload, nullptr,
                         &resolver);
   require(spec.options.size() == 1 && spec.options[0] == "lora=style_boost.safetensors:0.8:branch",
           "HTTP lora keeps a bare file name plus strength/branch suffixes");
-  cli::apply_spec_field(spec, "lora", "detail_pass.safetensors:0.5:fold", cli::SpecPolicy::http_upload, nullptr,
+  cli::apply_spec_field(spec, "lora", "detail_pass.safetensors:0.5:fold", cli::SpecMode::http_upload, nullptr,
                         &resolver);
   require(spec.options.size() == 2, "HTTP lora is repeatable, so a second entry appends instead of replacing");
 
@@ -1307,7 +1307,7 @@ void test_lora_http_option_policy() {
     bool threw = false;
     try {
       cli::RenderSpec bad_spec;
-      cli::apply_spec_field(bad_spec, "lora", bad, cli::SpecPolicy::http_upload, nullptr, &resolver);
+      cli::apply_spec_field(bad_spec, "lora", bad, cli::SpecMode::http_upload, nullptr, &resolver);
     } catch (const cli::BadRequest& e) {
       threw = e.status == 400 &&
               std::string_view(e.what()).find("bare model identifier") != std::string_view::npos;
@@ -2863,7 +2863,7 @@ void test_serve_multishot_and_cli_parity() {
   }
   require(count_shot_temp_dirs() == 0, "multi-shot RAII temp dir cleaned up on error/cancel");
 
-  const std::vector<cli::ShotEntry> cli_shots = cli::load_shots_json(valid_body, cli::SpecPolicy::local_fs);
+  const std::vector<cli::ShotEntry> cli_shots = cli::load_shots_json(valid_body, cli::SpecMode::local_fs);
   require(cli_shots.size() == 3 && cli_shots[0].spec.prompt == "shot one" && cli_shots[2].spec.seed == 777,
           "CLI load_shots_json parity with HTTP shots parser");
   const cli::ShotFrames sf1 = cli::resolve_shot_frames(cli_shots[1], "", "", "first-frame", "last-frame", 1, 3);
@@ -2874,15 +2874,15 @@ void test_serve_multishot_and_cli_parity() {
     cli::RenderSpec base_sr;
     base_sr.options.push_back("save-request=req.safetensors");
     require(!check::error_of([&] {
-               cli::validate_shots_upfront(base_sr, {}, cli_shots, cli::SpecPolicy::local_fs);
+               cli::validate_shots_upfront(base_sr, {}, cli_shots, cli::SpecMode::local_fs);
              }).empty(),
             "CLI validate_shots_upfront rejects top-level --save-request with --shots");
 
     const std::vector<cli::ShotEntry> cfg_bad =
-        cli::load_shots_json(R"([{"prompt":"a","cfg":3.0}])", cli::SpecPolicy::local_fs);
+        cli::load_shots_json(R"([{"prompt":"a","cfg":3.0}])", cli::SpecMode::local_fs);
     bool caught_cfg = false;
     try {
-      cli::validate_shots_upfront({}, {}, cfg_bad, cli::SpecPolicy::local_fs);
+      cli::validate_shots_upfront({}, {}, cfg_bad, cli::SpecMode::local_fs);
     } catch (const engine::ValidationError& e) {
       caught_cfg = (e.param == "prompt-neg");
     }
@@ -2890,7 +2890,7 @@ void test_serve_multishot_and_cli_parity() {
 
     cli::RenderSpec base_pneg;
     base_pneg.prompt_neg = "blurry";
-    cli::validate_shots_upfront(base_pneg, {}, cfg_bad, cli::SpecPolicy::local_fs);
+    cli::validate_shots_upfront(base_pneg, {}, cfg_bad, cli::SpecMode::local_fs);
   }
 
   server.stop();

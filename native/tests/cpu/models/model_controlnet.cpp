@@ -79,11 +79,11 @@ void test_engine_options_and_capability_gate() {
   const engine::OptionDef* cn_def = engine::find_option("controlnet");
   const engine::OptionDef* ctrl_def = engine::find_option("control");
   require(cn_def != nullptr && cn_def->kind == engine::OptionKind::model_asset &&
-              cn_def->http == engine::HttpPolicy::bare_model_id && cn_def->allow_colon_suffix &&
+              cn_def->http == engine::HttpMode::bare_model_id && cn_def->allow_colon_suffix &&
               cn_def->model_subdir != nullptr && std::string_view(cn_def->model_subdir) == "model_patches",
           "controlnet is registered in engine::option_defs with bare_model_id + allow_colon_suffix + model_patches");
   require(ctrl_def != nullptr && ctrl_def->kind == engine::OptionKind::media_input &&
-              ctrl_def->http == engine::HttpPolicy::upload_only,
+              ctrl_def->http == engine::HttpMode::upload_only,
           "control is registered in engine::option_defs as upload_only media_input");
 
   for (const std::string_view removed : {"control-video", "control-strength", "control-start", "control-end"}) {

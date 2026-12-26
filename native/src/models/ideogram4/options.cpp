@@ -53,18 +53,18 @@ bool is_tokenizer_dir(const fs::path& dir) noexcept {
 }
 
 std::span<const engine::OptionDef> option_defs() noexcept {
-  using engine::HttpPolicy;
+  using engine::HttpMode;
   using engine::OptionDef;
   using engine::OptionKind;
   using engine::OptionRole;
   static constexpr OptionDef k_defs[] = {
-      {.key = "vae", .kind = OptionKind::model_asset, .http = HttpPolicy::deny, .model_subdir = "vae"},
-      {.key = "snapback", .kind = OptionKind::flag, .http = HttpPolicy::allow},
-      {.key = "canvas", .kind = OptionKind::media_input, .http = HttpPolicy::upload_only, .role = OptionRole::edit_canvas},
-      {.key = "mask", .kind = OptionKind::media_input, .http = HttpPolicy::upload_only, .role = OptionRole::edit_mask},
-      {.key = "denoise", .kind = OptionKind::number, .http = HttpPolicy::allow},
-      {.key = "diff-diffusion", .kind = OptionKind::text, .http = HttpPolicy::allow},
-      {.key = "facefix", .kind = OptionKind::flag, .http = HttpPolicy::allow},
+      {.key = "vae", .kind = OptionKind::model_asset, .http = HttpMode::deny, .model_subdir = "vae"},
+      {.key = "snapback", .kind = OptionKind::flag, .http = HttpMode::allow},
+      {.key = "canvas", .kind = OptionKind::media_input, .http = HttpMode::upload_only, .role = OptionRole::edit_canvas},
+      {.key = "mask", .kind = OptionKind::media_input, .http = HttpMode::upload_only, .role = OptionRole::edit_mask},
+      {.key = "denoise", .kind = OptionKind::number, .http = HttpMode::allow},
+      {.key = "diff-diffusion", .kind = OptionKind::text, .http = HttpMode::allow},
+      {.key = "facefix", .kind = OptionKind::flag, .http = HttpMode::allow},
   };
   return k_defs;
 }

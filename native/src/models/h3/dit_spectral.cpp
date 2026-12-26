@@ -102,7 +102,7 @@ int compute_forced_full_step(const spectral::Config& config, Sampler sampler, st
   const int steps = int(sigmas.size()) - 1;
   if (steps <= 1) return 0;
   if (config.mode != Mode::online) return steps - 1;
-  const spectral::TailPolicy policy = spectral_tail_policy(sampler);
+  const spectral::TailConfig policy = spectral_tail_policy(sampler);
   int first_low_sigma = steps;
   for (int s = 0; s < steps; ++s) {
     if (double(sigmas[std::size_t(s)]) <= policy.min_full_sigma) {

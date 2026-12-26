@@ -185,10 +185,10 @@ void apply_multipart_upload_option(RenderSpec& spec, const MediaResolver& resolv
   const std::string key = option_key(raw_key);
   const engine::OptionDef* def = find_known_option(key, family);
   if (!def) throw BadRequest("unknown option '" + key + "'", std::string(raw_key), 400, "unknown_parameter");
-  if (def->http != engine::HttpPolicy::upload_only)
+  if (def->http != engine::HttpMode::upload_only)
     throw BadRequest("option '" + key + "' does not accept file uploads", std::string(raw_key), 400, "invalid_value");
   const std::string saved = resolver.materialize_upload(raw_key, bytes, filename, content_type, ".png");
-  apply_spec_field(spec, raw_key, saved, SpecPolicy::http_upload, family, &resolver, true);
+  apply_spec_field(spec, raw_key, saved, SpecMode::http_upload, family, &resolver, true);
 }
 
 std::optional<std::string_view> single_segment_suffix(std::string_view path, std::string_view prefix) noexcept {
@@ -361,15 +361,15 @@ void apply_http_geometry(RenderSpec& spec, const std::optional<std::string>& siz
                          const std::optional<std::string>& width_val,
                          const std::optional<std::string>& height_val, const engine::Family* family,
                          const MediaResolver& resolver) {
-  if (size_val) apply_spec_field(spec, "size", *size_val, SpecPolicy::http_upload, family, &resolver);
+  if (size_val) apply_spec_field(spec, "size", *size_val, SpecMode::http_upload, family, &resolver);
   if (width_val.has_value() != height_val.has_value()) {
     const char* param = width_val ? "width" : "height";
     const char* missing = width_val ? "height" : "width";
     throw BadRequest("'" + std::string(param) + "' requires '" + missing + "'", param);
   }
   if (width_val && height_val) {
-    apply_spec_field(spec, "width", *width_val, SpecPolicy::http_upload, family, &resolver);
-    apply_spec_field(spec, "height", *height_val, SpecPolicy::http_upload, family, &resolver);
+    apply_spec_field(spec, "width", *width_val, SpecMode::http_upload, family, &resolver);
+    apply_spec_field(spec, "height", *height_val, SpecMode::http_upload, family, &resolver);
     spec.size = std::to_string(spec.width) + "x" + std::to_string(spec.height);
     spec.options.erase(std::remove_if(spec.options.begin(), spec.options.end(), [](const std::string& o) {
                          return parse::split_pair(o, true).key == "megapixels";
@@ -395,7 +395,7 @@ void apply_multipart_options(RenderSpec& spec, std::string_view raw, const engin
   auto push_pair = [&](std::string_view pair) {
     const auto [k, v, has_eq] = parse::split_pair(pair, true);
     if (k.empty() || !has_eq) throw BadRequest("option entry must have key=value form", "options");
-    apply_spec_field(spec, k, v, SpecPolicy::http_upload, family, &resolver, false, "options");
+    apply_spec_field(spec, k, v, SpecMode::http_upload, family, &resolver, false, "options");
   };
   if (trimmed.starts_with("[")) {
     nlohmann::json arr;
@@ -432,7 +432,7 @@ void wire_mask(serve_detail::ServerCore& s, RenderSpec& spec, std::string mask_p
 }
 
 MediaResolver make_resolver(serve_detail::ServerCore& s, ScopedTempFiles& temps, bool force_local = false) {
-  return {force_local ? SpecPolicy::local_fs : SpecPolicy::http_upload, s.work_dir, &temps, &s.seq,
+  return {force_local ? SpecMode::local_fs : SpecMode::http_upload, s.work_dir, &temps, &s.seq,
           force_local || s.backend.allow_local_paths};
 }
 
@@ -761,7 +761,7 @@ void parse_image_multipart(serve_detail::ServerCore& s, const httplib::Request& 
     if (norm == "model" || is_openai_ignored_image_key(norm)) continue;
     if (try_parse_multipart_mask_mod(norm, field.content, mask_mods)) continue;
     if (norm == "prompt") {
-      apply_spec_field(out.spec, "prompt", field.content, SpecPolicy::http_upload, out.family, &resolver);
+      apply_spec_field(out.spec, "prompt", field.content, SpecMode::http_upload, out.family, &resolver);
       has_prompt = true;
     } else if (norm == "size") size_val = field.content;
     else if (norm == "width") width_val = field.content;
@@ -785,10 +785,10 @@ void parse_image_multipart(serve_detail::ServerCore& s, const httplib::Request& 
     } else if (norm == "options" || norm == "options[]") {
       apply_multipart_options(out.spec, field.content, out.family, resolver);
     } else if (const engine::OptionDef* def = find_known_option(option_key(k), out.family);
-               def && def->http == engine::HttpPolicy::upload_only && is_binary_field(field)) {
+               def && def->http == engine::HttpMode::upload_only && is_binary_field(field)) {
       apply_multipart_upload_option(out.spec, resolver, k, field.content, {}, field_content_type(field), out.family);
     } else {
-      apply_spec_field(out.spec, k, field.content, SpecPolicy::http_upload, out.family, &resolver);
+      apply_spec_field(out.spec, k, field.content, SpecMode::http_upload, out.family, &resolver);
     }
   }
   (void)validate_http_upscaler_and_prompt(s, out.spec, out.mspec, out.family, has_prompt, false, false);
@@ -845,7 +845,7 @@ void parse_image_json(serve_detail::ServerCore& s, const httplib::Request& req, 
   std::optional<std::string> size_val, width_val, height_val;
   extract_typed_refs_and_inpaint_mask(j, out.spec, resolver, out.mask_path, out.mask_suffix);
   extract_json_geometry(j, size_val, width_val, height_val);
-  parse_spec_json(j, out.spec, SpecPolicy::http_upload, out.family, &resolver, false);
+  parse_spec_json(j, out.spec, SpecMode::http_upload, out.family, &resolver, false);
   (void)validate_http_upscaler_and_prompt(s, out.spec, out.mspec, out.family, !out.spec.prompt.empty(), false, true);
   apply_http_geometry(out.spec, size_val, width_val, height_val, out.family, resolver);
 }
@@ -948,10 +948,10 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
     if (norm == "model") continue;
     if (try_parse_multipart_mask_mod(norm, field.content, mask_mods)) continue;
     if (norm == "prompt") {
-      apply_spec_field(spec, "prompt", field.content, SpecPolicy::http_upload, out.family, &resolver);
+      apply_spec_field(spec, "prompt", field.content, SpecMode::http_upload, out.family, &resolver);
       has_prompt = true;
     } else if (norm == "shots") {
-      out.shots = load_shots_json(field.content, SpecPolicy::http_upload, out.family, &resolver);
+      out.shots = load_shots_json(field.content, SpecMode::http_upload, out.family, &resolver);
     } else if (norm == "preview") {
       const std::string low = ascii_lower(parse::trim(field.content));
       if (low == "true" || low == "1") spec.preview = "on";
@@ -971,17 +971,17 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
     } else if (norm == "mask" || norm == "inpaint_mask") {
       if (norm == "mask" && field.content.size() <= 4 && !is_binary_field(field) &&
           (ascii_lower(field.content) == "off" || ascii_lower(field.content) == "none")) {
-        apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, out.family, &resolver);
+        apply_spec_field(spec, k, field.content, SpecMode::http_upload, out.family, &resolver);
       } else {
         assign_multipart_mask(out.mask_path, materialize_or_resolve_field(resolver, field, k, ".png"), k);
       }
     } else if (norm == "options" || norm == "options[]") {
       apply_multipart_options(spec, field.content, out.family, resolver);
     } else if (const engine::OptionDef* def = find_known_option(option_key(k), out.family);
-               def && def->http == engine::HttpPolicy::upload_only && is_binary_field(field)) {
+               def && def->http == engine::HttpMode::upload_only && is_binary_field(field)) {
       apply_multipart_upload_option(spec, resolver, k, field.content, {}, field_content_type(field), out.family);
     } else {
-      apply_spec_field(spec, k, field.content, SpecPolicy::http_upload, out.family, &resolver);
+      apply_spec_field(spec, k, field.content, SpecMode::http_upload, out.family, &resolver);
     }
   }
   out.standalone_up =
@@ -1021,7 +1021,7 @@ void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, 
     j.erase("input_reference");
   }
   if (j.contains("shots") && !j["shots"].is_null()) {
-    out.shots = parse_shots_array(j["shots"], SpecPolicy::http_upload, out.family, &resolver);
+    out.shots = parse_shots_array(j["shots"], SpecMode::http_upload, out.family, &resolver);
     j.erase("shots");
   }
   if (j.contains("preview") && !j["preview"].is_null()) {
@@ -1038,7 +1038,7 @@ void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, 
   }
   extract_typed_refs_and_inpaint_mask(j, spec, resolver, out.mask_path, out.mask_suffix);
   extract_json_geometry(j, out.size_val, out.width_val, out.height_val);
-  parse_spec_json(j, spec, SpecPolicy::http_upload, out.family, &resolver, false);
+  parse_spec_json(j, spec, SpecMode::http_upload, out.family, &resolver, false);
   out.standalone_up =
       validate_http_upscaler_and_prompt(s, spec, out.mspec, out.family, !spec.prompt.empty() || !out.shots.empty(),
                                         true, true);
@@ -1071,7 +1071,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     if (!parsed.size_val && !parsed.width_val && !parsed.height_val &&
         !has_option_key(rec->spec.options, "megapixels")) {
       if (!remix_src.size.empty())
-        apply_spec_field(rec->spec, "size", remix_src.size, SpecPolicy::http_upload, parsed.family, &resolver);
+        apply_spec_field(rec->spec, "size", remix_src.size, SpecMode::http_upload, parsed.family, &resolver);
       else
         rec->spec.width = remix_src.width, rec->spec.height = remix_src.height;
     }
@@ -1099,7 +1099,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
     engine::ModelSpec standalone_spec{};
     standalone_spec.is_upscaler = true;
     const engine::ModelSpec* eff_sp = parsed.mspec ? &*parsed.mspec : (parsed.standalone_up ? &standalone_spec : nullptr);
-    validate_shots_upfront(rec->spec, parse_refs(rec->spec.refs), parsed.shots, SpecPolicy::http_upload, parsed.family,
+    validate_shots_upfront(rec->spec, parse_refs(rec->spec.refs), parsed.shots, SpecMode::http_upload, parsed.family,
                            eff_sp);
     rec->shots = std::move(parsed.shots);
     rec->family = parsed.family;
@@ -1166,7 +1166,7 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
     RenderSpec spec;
     ScopedTempFiles temps;
     const MediaResolver resolver = make_resolver(s, temps, true);
-    parse_spec_json(parse_json_object(req.body), spec, SpecPolicy::local_fs, nullptr, &resolver, true);
+    parse_spec_json(parse_json_object(req.body), spec, SpecMode::local_fs, nullptr, &resolver, true);
     if (spec.out.empty()) throw BadRequest("missing required string field 'out'", "out");
     validate_spec_geometry(spec);
     if (!s.backend.render) throw std::runtime_error("render backend not configured");
