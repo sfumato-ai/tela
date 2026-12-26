@@ -246,7 +246,7 @@ struct RestoreReblock {
   }
 };
 
-struct QkvStatsBank {
+struct QkvStats {
   bool enabled = false;
   std::size_t slot_floats = 0;
   std::size_t slot_bytes = 0;
@@ -254,13 +254,13 @@ struct QkvStatsBank {
   std::vector<decltype(Buffers::qkv_stats_valid)> valid;
 };
 
-void copy_qkv_stats_branch0_d2h(const Buffers& b, QkvStatsBank& bank, std::size_t wi, cudaStream_t stream) {
+void copy_qkv_stats_branch0_d2h(const Buffers& b, QkvStats& bank, std::size_t wi, cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpy2DAsync(bank.stats[wi].data(), bank.slot_bytes, b.qkv_stats,
                                k_qkv_branches * bank.slot_bytes, bank.slot_bytes, block_count, cudaMemcpyDeviceToHost,
                                stream));
 }
 
-void copy_qkv_stats_branch0_h2d(const Buffers& b, const QkvStatsBank& bank, std::size_t wi, cudaStream_t stream) {
+void copy_qkv_stats_branch0_h2d(const Buffers& b, const QkvStats& bank, std::size_t wi, cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpy2DAsync(b.qkv_stats, k_qkv_branches * bank.slot_bytes, bank.stats[wi].data(), bank.slot_bytes,
                                bank.slot_bytes, block_count, cudaMemcpyHostToDevice, stream));
 }
@@ -773,7 +773,7 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
 }
 
 SeqState run_sequential_phase(Model& model, const Request& base, std::span<const ContextWindow> windows,
-                              WindowContext& ctx, RestoreReblock& restore_reblock, QkvStatsBank& qkv_bank,
+                              WindowContext& ctx, RestoreReblock& restore_reblock, QkvStats& qkv_bank,
                               WindowProgress& wp, Result& result, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   const bool need_step_noise = noise_count(base.sampler, base.sigmas) > 0;
@@ -1020,7 +1020,7 @@ void stage_joint_window(const Buffers& b, const Request& base, const WindowConte
 }
 
 void run_joint_phase(Model& model, const Request& base, std::span<const ContextWindow> windows, WindowContext& ctx,
-                     RestoreReblock& restore_reblock, QkvStatsBank& qkv_bank, WindowProgress& wp,
+                     RestoreReblock& restore_reblock, QkvStats& qkv_bank, WindowProgress& wp,
                      std::vector<float>& x_video, std::vector<float>& x_audio, Result& result, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   Latents phase2_latents = b.latents;
@@ -1239,7 +1239,7 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   WindowContext ctx = prepare_window_tables(model, base, windows, attention, restore_reblock, seq_steps, stream);
 
   const Buffers& b = model.buffers;
-  QkvStatsBank qkv_bank;
+  QkvStats qkv_bank;
   qkv_bank.enabled = seq_steps < ctx.steps && b.qkv_chunk > 0 && b.qkv_stats != nullptr &&
                      windows.size() > 1 && (ctx.seq_evals > 0 || (ctx.eval_count - ctx.seq_evals) > 1);
   if (qkv_bank.enabled) {

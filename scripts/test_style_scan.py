@@ -72,6 +72,8 @@ CASES = (
     Case("printf-path-cstr-bad", "printf_path_cstr_bad", ("--strict",), 1, ("printf_path_c_str",)),
     Case("narrow-path-string-bad", "narrow_path_string_bad", ("--strict",), 1, ("narrow_path_string",)),
     Case("utf8-path-loader-ok", "utf8_path_loader_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /   1 dirty files")),
+    Case("java-slop-name-bad", "java_slop_name_bad", ("--strict",), 1, ("java_slop_name", "CacheManager", "ServeOptionPolicy")),
+    Case("java-slop-name-ok", "java_slop_name_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /")),
     Case("per-file-hits-printed", "dirty", (), 0, ("--- 1_kernels", "src/kernels/bad.cu", "[marker]")),
 )
 
@@ -306,6 +308,76 @@ def make_repo(root: Path, layout: str) -> Path:
             encoding="utf-8",
         )
         return root
+    if layout == "java_slop_name_bad":
+        core = root / "native" / "src" / "core"
+        apps = root / "native" / "apps" / "tela"
+        core.mkdir(parents=True, exist_ok=True)
+        apps.mkdir(parents=True, exist_ok=True)
+        (root / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_core STATIC src/core/bad.cpp apps/tela/app.cpp)\n",
+            encoding="utf-8",
+        )
+        (core / "bad.cpp").write_text(
+            "namespace tela {\n"
+            "struct CacheManager { int x; };\n"
+            "struct Manager { int x; };\n"
+            "class L2Controller { int x; };\n"
+            "enum class HttpPolicy { deny, allow };\n"
+            "struct WindowDesc { int q; };\n"
+            "struct QkvStatsBank { int n; };\n"
+            "struct DiskTx { int fd; };\n"
+            "struct aTx { int fd; };\n"
+            "class SpecEngine { int y; };\n"
+            "class XEngine { int y; };\n"
+            "using AdapterFactory = int;\n"
+            "struct ProgressTracker { int p; };\n"
+            "}  // namespace tela\n",
+            encoding="utf-8",
+        )
+        (apps / "app.cpp").write_text(
+            "namespace tela::cli {\n"
+            "struct ServeOptionPolicy { int mode; };\n"
+            "}  // namespace tela::cli\n",
+            encoding="utf-8",
+        )
+        return root
+    if layout == "java_slop_name_ok":
+        core = root / "native" / "src" / "core"
+        apps = root / "native" / "apps" / "tela"
+        tests = root / "native" / "tests" / "cpu"
+        core.mkdir(parents=True, exist_ok=True)
+        apps.mkdir(parents=True, exist_ok=True)
+        tests.mkdir(parents=True, exist_ok=True)
+        (root / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_core STATIC src/core/good.cpp apps/tela/app.cpp)\n",
+            encoding="utf-8",
+        )
+        (core / "good.cpp").write_text(
+            "namespace std { struct CustomManager { int x; }; }\n"
+            "namespace tela {\n"
+            "struct Engine { int x; };\n"
+            "enum class HttpMode { deny, allow };\n"
+            "struct TailConfig { int steps; };\n"
+            "struct WindowSpec { int q; };\n"
+            "struct KeyOps { int k; };\n"
+            "struct ProgressBands { int b; };\n"
+            "struct QkvStats { int n; };\n"
+            'const char* msg = "struct FakeManager { int x; };";\n'
+            "}  // namespace tela\n",
+            encoding="utf-8",
+        )
+        (apps / "app.cpp").write_text(
+            "namespace tela::cli {\n"
+            "enum class SpecMode { local_fs, http_upload };\n"
+            "struct ServeOptionConfig { int mode; };\n"
+            "}  // namespace tela::cli\n",
+            encoding="utf-8",
+        )
+        (tests / "t.cpp").write_text(
+            "struct TestFakeManager { int x; };\n",
+            encoding="utf-8",
+        )
+        return root
     raise AssertionError(f"unknown layout {layout}")
 
 
@@ -339,6 +411,7 @@ def main() -> int:
         for cid, layout, rule, expected_hits in (
             ("slop-filename-bad-count", "slop_filename_bad", "slop_filename", 5),
             ("shared-family-bad-count", "shared_family_bad", "shared_family_filename", 6),
+            ("java-slop-name-bad-count", "java_slop_name_bad", "java_slop_name", 13),
         ):
             checks += 1
             repo = make_repo(base / cid, layout)
@@ -421,6 +494,148 @@ def main() -> int:
         if not ok:
             failures += 1
             print(f"  out={out[:400]}")
+
+        checks += 1
+        ren_repo = base / "dead-wiring-rename-repo"
+        ren_core = ren_repo / "native" / "src" / "core"
+        ren_core.mkdir(parents=True, exist_ok=True)
+        (ren_repo / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_core STATIC src/core/old_tier.cpp src/core/main.cpp)\n",
+            encoding="utf-8",
+        )
+        (ren_core / "old_tier.h").write_text(
+            "#pragma once\nnamespace tela {\nstruct OldTier {\n"
+            "    int pre_dead(int x) const;\n"
+            "    int live_fn(int x) const;\n"
+            "    int scale_a = 1;\n"
+            "    int scale_b = 2;\n"
+            "    int scale_c = 3;\n"
+            "};\n}\n",
+            encoding="utf-8",
+        )
+        (ren_core / "old_tier.cpp").write_text(
+            '#include "core/old_tier.h"\nnamespace tela {\n'
+            "int OldTier::pre_dead(int x) const {\n"
+            "    int v = x + scale_a;\n"
+            "    v += scale_b;\n"
+            "    v += scale_c;\n"
+            "    return v;\n"
+            "}\n"
+            "int OldTier::live_fn(int x) const {\n"
+            "    int v = x * scale_a;\n"
+            "    v += scale_b;\n"
+            "    v += scale_c;\n"
+            "    return v;\n"
+            "}\n}\n",
+            encoding="utf-8",
+        )
+        (ren_core / "main.cpp").write_text(
+            '#include "core/old_tier.h"\nint main() { tela::OldTier t; return t.live_fn(1); }\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(ren_repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(ren_repo), "config", "user.email", "t@t.invalid"], check=True)
+        subprocess.run(["git", "-C", str(ren_repo), "config", "user.name", "t"], check=True)
+        subprocess.run(["git", "-C", str(ren_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(ren_repo), "commit", "-q", "-m", "base"], check=True)
+        ren_base_sha = subprocess.check_output(
+            ["git", "-C", str(ren_repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+        subprocess.run(["git", "-C", str(ren_repo), "mv", "native/src/core/old_tier.h", "native/src/core/new_tier.h"], check=True)
+        subprocess.run(["git", "-C", str(ren_repo), "mv", "native/src/core/old_tier.cpp", "native/src/core/new_tier.cpp"], check=True)
+        (ren_repo / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_core STATIC src/core/new_tier.cpp src/core/main.cpp)\n",
+            encoding="utf-8",
+        )
+        (ren_core / "new_tier.h").write_text(
+            "#pragma once\nnamespace tela {\nstruct NewTier {\n"
+            "    int pre_dead(int x) const;\n"
+            "    int brand_new_dead(int x) const;\n"
+            "    int live_fn(int x) const;\n"
+            "    int scale_a = 1;\n"
+            "    int scale_b = 2;\n"
+            "    int scale_c = 3;\n"
+            "};\n}\n",
+            encoding="utf-8",
+        )
+        (ren_core / "new_tier.cpp").write_text(
+            '#include "core/new_tier.h"\nnamespace tela {\n'
+            "int NewTier::pre_dead(int x) const {\n"
+            "    int v = x + scale_a;\n"
+            "    v += scale_b;\n"
+            "    v += scale_c;\n"
+            "    return v;\n"
+            "}\n"
+            "int NewTier::brand_new_dead(int x) const { return x + 9; }\n"
+            "int NewTier::live_fn(int x) const {\n"
+            "    int v = x * scale_a;\n"
+            "    v += scale_b;\n"
+            "    v += scale_c;\n"
+            "    return v;\n"
+            "}\n}\n",
+            encoding="utf-8",
+        )
+        (ren_core / "main.cpp").write_text(
+            '#include "core/new_tier.h"\nint main() { tela::NewTier t; return t.live_fn(1); }\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(ren_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(ren_repo), "commit", "-q", "-m", "rename"], check=True)
+        ren_json = base / "dw-rename.json"
+        rc_ren, out_ren = run_gate(ren_repo, ("--strict", "--check-dead-wiring", ren_base_sha, "--json", "{json}"), ren_json)
+        ren_rep = json.loads(ren_json.read_text(encoding="utf-8")) if ren_json.is_file() else {}
+        ren_names = {item["qualified_name"] for item in ren_rep.get("dead_wiring", [])}
+        ok_ren = rc_ren == 1 and ren_names == {"NewTier::brand_new_dead"}
+        print(f"{'PASS' if ok_ren else 'FAIL'} dead-wiring-renamed-class: rc={rc_ren} dead={sorted(ren_names)}")
+        if not ok_ren:
+            failures += 1
+            print(f"  out={out_ren[:400]}")
+
+        checks += 1
+        ex_repo = base / "dead-wiring-existing-owner-repo"
+        ex_core = ex_repo / "native" / "src" / "core"
+        ex_core.mkdir(parents=True, exist_ok=True)
+        (ex_repo / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_core STATIC src/core/keep.cpp)\n",
+            encoding="utf-8",
+        )
+        (ex_core / "keep.cpp").write_text(
+            "namespace tela {\n"
+            "struct Removed { int reset() const { return 1; } };\n"
+            "struct Keep { int live() const { return 2; } };\n"
+            "int use_it() { Keep k; return k.live(); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(ex_repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(ex_repo), "config", "user.email", "t@t.invalid"], check=True)
+        subprocess.run(["git", "-C", str(ex_repo), "config", "user.name", "t"], check=True)
+        subprocess.run(["git", "-C", str(ex_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(ex_repo), "commit", "-q", "-m", "base"], check=True)
+        ex_base_sha = subprocess.check_output(
+            ["git", "-C", str(ex_repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+        (ex_core / "keep.cpp").write_text(
+            "namespace tela {\n"
+            "struct Keep {\n"
+            "    int live() const { return 2; }\n"
+            "    int reset() const { return 3; }\n"
+            "};\n"
+            "int use_it() { Keep k; return k.live(); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(ex_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(ex_repo), "commit", "-q", "-m", "del-removed-add-keep-reset"], check=True)
+        ex_json = base / "dw-existing-owner.json"
+        rc_ex, out_ex = run_gate(ex_repo, ("--strict", "--check-dead-wiring", ex_base_sha, "--json", "{json}"), ex_json)
+        ex_rep = json.loads(ex_json.read_text(encoding="utf-8")) if ex_json.is_file() else {}
+        ex_names = {item["qualified_name"] for item in ex_rep.get("dead_wiring", [])}
+        ok_ex = rc_ex == 1 and ex_names == {"Keep::reset"}
+        print(f"{'PASS' if ok_ex else 'FAIL'} dead-wiring-existing-owner-not-exempt: rc={rc_ex} dead={sorted(ex_names)}")
+        if not ok_ex:
+            failures += 1
+            print(f"  out={out_ex[:400]}")
 
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0

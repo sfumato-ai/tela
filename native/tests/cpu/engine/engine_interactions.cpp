@@ -227,7 +227,7 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
   std::ofstream(startup_preset) << "checkpoint=startup.safetensors\nquant=dit=w4a8\nlora=style.safetensors:0.8:branch\n"
                                    "steps=4\nsampler=euler\nvram-budget=12gb\npreload-codecs=off\nspark=on\n";
   {
-    cli::ServeOptionPolicy policy;
+    cli::ServeOptionConfig policy;
     cli::partition_startup_options(std::vector<std::string>{"preset=" + startup_preset.string(), "vram-budget=16gb"}, policy);
     policy.startup_checkpoint = (diff_dir / "startup.safetensors").string();
     policy.startup_family = "h3";
@@ -241,7 +241,7 @@ void test_serve_preset_model_mask_and_multipart_matrix() {
                 !parsed.is_preload_codecs && has_opt(parsed.extra, "spark=on"),
             "serve startup preset engine options preserved and CLI overrides win");
 
-    cli::ServeOptionPolicy reset_policy;
+    cli::ServeOptionConfig reset_policy;
     cli::partition_startup_options(
         std::vector<std::string>{"preset=" + startup_preset.string(), "reset=on", "vram-budget=8gb"}, reset_policy);
     const engine::Options rp = parse_strs(reset_policy.global_options);

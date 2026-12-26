@@ -242,7 +242,7 @@ void test_prefixes_and_custom_keymap(const fs::path& dir, int& cases) {
   struct GqaCtx { int q_dim; int kv_dim; };
   const GqaCtx gqa{32, 16};
   const std::vector<lora::Linear> custom_lins{{"transformer.layers.0.qkv_proj", 64, 16}};
-  const lora::KeyPolicy custom_pol{
+  const lora::KeyOps custom_pol{
       .ctx = &gqa,
       .alias = [](const void* ctx, std::string_view key) -> std::optional<lora::Alias> {
         const auto* c = static_cast<const GqaCtx*>(ctx);

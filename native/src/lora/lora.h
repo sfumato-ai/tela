@@ -49,7 +49,7 @@ struct Alias {
   bool swap_up_halves = false;
 };
 
-struct KeyPolicy {
+struct KeyOps {
   const void* ctx = nullptr;
   std::optional<Alias> (*alias)(const void* ctx, std::string_view raw_key) = nullptr;
   bool (*is_overlay)(const void* ctx, std::string_view tensor_name) = nullptr;
@@ -219,7 +219,7 @@ inline bool eq_sep(std::string_view input, std::string_view dotted, bool under) 
 float resolve_scale(const Safetensors& map, const std::filesystem::path& path, std::string_view stem,
                     std::string_view adapter_name, int rank, float strength);
 
-Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy = {});
+Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps policy = {});
 bool has_entries(const Stack& stack, Apply apply, std::string_view key) noexcept;
 bool has_bias_entries(const Stack& stack, Apply apply, std::string_view key) noexcept;
 std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key);

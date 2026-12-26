@@ -169,29 +169,29 @@ void test_probe_and_options() {
   for (const auto& d : defs) {
     if (d.key == "vae") {
       saw_vae = true;
-      require(d.http == engine::HttpPolicy::deny && d.kind == engine::OptionKind::model_asset, "vae policy");
+      require(d.http == engine::HttpMode::deny && d.kind == engine::OptionKind::model_asset, "vae policy");
     } else if (d.key == "snapback") {
       saw_snapback = true;
-      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::flag, "snapback policy");
+      require(d.http == engine::HttpMode::allow && d.kind == engine::OptionKind::flag, "snapback policy");
     } else if (d.key == "canvas") {
       saw_canvas = true;
-      require(d.http == engine::HttpPolicy::upload_only && d.kind == engine::OptionKind::media_input &&
+      require(d.http == engine::HttpMode::upload_only && d.kind == engine::OptionKind::media_input &&
                   d.role == engine::OptionRole::edit_canvas,
               "canvas policy and role");
     } else if (d.key == "mask") {
       saw_mask = true;
-      require(d.http == engine::HttpPolicy::upload_only && d.kind == engine::OptionKind::media_input &&
+      require(d.http == engine::HttpMode::upload_only && d.kind == engine::OptionKind::media_input &&
                   d.role == engine::OptionRole::edit_mask,
               "mask policy and role");
     } else if (d.key == "denoise") {
       saw_denoise = true;
-      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::number, "denoise policy");
+      require(d.http == engine::HttpMode::allow && d.kind == engine::OptionKind::number, "denoise policy");
     } else if (d.key == "diff-diffusion") {
       saw_diff = true;
-      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::text, "diff-diffusion policy");
+      require(d.http == engine::HttpMode::allow && d.kind == engine::OptionKind::text, "diff-diffusion policy");
     } else if (d.key == "facefix") {
       saw_facefix = true;
-      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::flag, "facefix policy");
+      require(d.http == engine::HttpMode::allow && d.kind == engine::OptionKind::flag, "facefix policy");
     }
   }
   require(saw_vae && saw_snapback && saw_canvas && saw_mask && saw_denoise && saw_diff && saw_facefix,
@@ -254,7 +254,7 @@ void test_lora_policy() {
   ArchConfig arch{};
   arch.emb_dim = 2048;
   arch.intermediate_size = 6144;
-  const lora::KeyPolicy pol = lora_policy(arch);
+  const lora::KeyOps pol = lora_policy(arch);
 
   const auto q = pol.alias(pol.ctx, "transformer.layers.5.attention.to_q");
   const auto k = pol.alias(pol.ctx, "lora_unet_layers_5_attention_to_k");

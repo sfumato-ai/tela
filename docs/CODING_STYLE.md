@@ -131,19 +131,47 @@ void launch_head(const StepHead& h, DeviceBuf& scratch, cudaStream_t s) {
 - **Avoid `std::` / C collisions.** Keep 1-word verbs as methods (`heap.trim()`, `ring.acquire()`) or sub-namespace-qualified calls (`lora::fold()`, `geometry::fit_mp()`). Never put bare `move`, `swap`, `copy`, `open`, `close`, or `free` in root namespace. `extern "C"` ABI symbols always keep the flat prefix (`tela_*`).
 - **Units last, descending significance (`TIGER_STYLE`).** Attach `_bytes`, `_ms`, `_rows`, `_elems`, `_mb` when units are non-obvious, qualifiers last (`vram_bytes_max`, `step_ms`, `slot_stride_bytes`, `workspace_bytes`).
 - **Signed dims, 64-bit byte math.** Use `int` for tensor dimensions and loop indices (`rows`, `cols`, `heads`, `step`); promote to `std::size_t` before multiplying for byte offsets (`std::size_t(rows) * cols * sizeof(T)`) to prevent 32-bit overflow.
-- **Casing:** `PascalCase` types/enums, `snake_case` functions/variables/enum values, `member_` trailing underscore for private fields, `k_...` for `constexpr` constants.
+- **Casing:** `PascalCase` types/enums/aliases, `snake_case` functions/variables/enum values, `member_` trailing underscore for private fields, `k_snake_case` for `constexpr` constants, `is_`/`has_` for booleans, `supports_*` for capability predicates.
+- **Single-Word Sibling Law:** Inside `native/src/models/<family>/`, the main entry carries the family/pipeline role (`<family>.{h,cpp}` or `pipeline.{h,cpp}`); every sibling file drops the folder prefix and stays a crisp single word (`load.cpp`, `forward.cpp`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, `vae.{h,cpp}`, `dit.{h,cpp}`). Compound `foo_bar.{h,cpp}` is permitted only for a hard CUDA-free `_host` CMake target boundary (`<slot>_host.{h,cpp}`), distinct sub-model prefixes within a multi-submodel family (`dit_weights.cpp`, `video_vae.{h,cpp}`, `audio_vae.{h,cpp}` per *Model Folder & File Layout* below), or until a subsystem reaches §1.2 4-file folder graduation into a zero-stutter subfolder.
 - **Cryptic-Abbreviation Ban (Review Rule):** Outside standard 1-letter loop/tensor indices (`i, j, k, m, n, r, c, h, l, b, t, d, q, v, s, p, x, y, w`), math constants (`pi`), and CUDA thread/warp coords (`tid, wid, bid, lane, cta, warp`), ban vowel-stripped or opaque host locals (`di`, `si`, `sid`, `cnt`, `p_cnts`, `src_t`, `dst_t`, `n_dec`, `rem_gen`, `rem_ctx`). Use crisp nouns with units (`slot_id`, `frame_count`, `active_slots`, `remaining_steps`).
+- **Java-Enterprise Suffix Ban (`java_slop_name` enforced by `scripts/style_scan.py --strict`):** Never name C++ types, enums, or `using` aliases with enterprise filler (`*Manager`, `*Controller`, `*Coercer`, `*Policy`, `*PolicyConfig`, `*Engine`, `*Base`, `*Desc`, `*Machine`, `*Tx`, `*Factory`, `*Service`, `*Provider`, `*Lease`, `*Registry`, `*Handler`, `*Strategy`, `*Tracker`, `*Subscriber`, `*Bank`, `*BankSnapshot`, `*Banks`; bare `Engine` is allowed by the prefix rule and `JAVA_SLOP_NAME_ALLOWLIST` stays empty). Put the subsystem in the namespace and enforce **1 Clean Postfix = 1 Exact C++20 Category**:
+
+| C++20 Category | Locked Postfix | Canonical Examples |
+| :--- | :--- | :--- |
+| Behavioral `enum class` | `*Mode` | `HttpMode`, `SpecMode`, `MetadataMode`, `CfgMode` |
+| Plain tuning / feature-flag struct | `*Config` (NEVER `*Cfg`) | `TailConfig`, `ServeOptionConfig`, `LaunchConfig` |
+| CUDA kernel-launch / device POD | `*Args` | `StepLaunchArgs`, `TileArgs` |
+| Static memory / plane layout POD | `*Spec` / `*Offsets` | `ModelSpec`, `TileSpec`, `WindowSpec` |
+| Callback / hook vtable struct | `*Ops` | `lora::KeyOps`, `SseStreamOps` |
+| `std::function` / fn-ptr alias | `*Fn` | `ModelLoaderFn`, `MakeRuntimeFn` |
+| RAII refcount / buffer pin | `*Pin` | `ModelPin`, `SlotPin` |
+| Stateful class / container | bare noun | `ProgressBands`, `QkvStats`, `Int8GemmCore`, `GraphCache` |
+| 0-byte static-method-only class | delete type, use free functions | `vram::pick()`, `lora::fold()` |
+
+| Avoid (Java-Enterprise Filler) | Prefer (Blunt `tela` C++20) |
+| :--- | :--- |
+| `HttpPolicy`, `SpecPolicy` | `engine::HttpMode`, `cli::SpecMode` |
+| `TailPolicy`, `ServeOptionPolicy` | `spectral::TailConfig`, `cli::ServeOptionConfig` |
+| `TileDesc`, `WindowDesc` | `moe::TileSpec`, `dwd::WindowSpec` |
+| `KeyPolicy` | `lora::KeyOps` |
+| `ProgressBandTracker`, `QkvStatsBank`, `GemmBase` | `engine::ProgressBands`, `h3::QkvStats`, `Int8GemmCore` |
+| `ResidencyManager`, `StreamChannelRouter`, `CacheRegistry` | `vram::pick()`, `text::Channels`, `serve::Caches` |
+| `DmaLease`, `DiskTx`, `FaultOutcome` | `cuda::DmaSlot`, `core::DiskWrite`, `fault::Kind` |
 
 ```cpp
 // BAD
 bool fast_lagged = false;
 Placement place(std::span<const Slot> slots);
 void ResidencyManagerEnsureVramBudget(size_t s);
+enum class HttpPolicy : std::uint8_t { deny, allow };
+struct WindowDesc { int q_off; int q_len; };
 
 // GOOD
 bool reuse_kv_stats = false;
 Placement arena::pack_slots(std::span<const Slot> slots, std::size_t align_bytes = 256);
 void text_encoder::set_vram_budget(Encoder& encoder, std::size_t bytes);
+enum class HttpMode : std::uint8_t { deny, allow };
+struct WindowSpec { int q_off; int q_len; };
 ```
 
 ### Model Pipeline Verbs
@@ -169,7 +197,7 @@ Every folder under `native/src/models/` follows one zero-stutter file layout:
 | --- | --- | --- |
 | **Public entry** | `config.h`, `options.{h,cpp}`, `pipeline.{h,cpp}` | `<component>.h`, `<component>.cpp` |
 | **Backbone & weights** | `dit.{h,cpp}`, `dit_weights.cpp` | `weights.cpp` |
-| **Optional sub-models & helpers** | `vae.{h,cpp}`, `vae_weights.cpp`, `lora_policy.{h,cpp}` | `tokens.{h,cpp}`, `encode.cpp` |
+| **Optional sub-models & helpers** | `vae.{h,cpp}`, `vae_weights.cpp`, `names.{h,cpp}` | `tokens.{h,cpp}`, `encode.cpp` |
 | **Family-local CUDA kernels** | `kernels/ops.{h,cu}` | `kernels/ops.{h,cu}` |
 
 **Creating a new model checklist:**
@@ -225,7 +253,7 @@ Every folder under `native/src/models/` follows one zero-stutter file layout:
      asm volatile("" : "+r"(br) : "r"(dep));
      ```
   2. **Irreducible raw barrier guards:** `// perf-lint-ok: <reason>` strictly for VMM unmap teardown or benchmark timing fences.
-- **Pre-merge unslop gates:** Run `python3 scripts/premerge_gate.py --build <build_dir> --mode cpu` (or `--mode gpu` on GPU edits — runs `style_scan.py --include-tests --strict` incl. header/source reachability, `perf_lint.py --strict`, 0-skip CPU + `5×` MT CTest, `abi_exports`, and on GPU: `check_spills.py --strict-hot`, L0, and CUDA sanitizers). Verify clean Git and HuggingFace file trees, and net `-LOC` where possible.
+- **Pre-merge unslop gates:** Run `python3 scripts/premerge_gate.py --build <build_dir> --mode cpu` (or `--mode gpu` on GPU edits — runs `style_scan.py --include-tests --strict` enforcing `java_slop_name`, `slop_filename`, `shared_family_filename`, `canonical_filename`, `stale_allowlist`, `dead_wiring`, and header/source reachability plus advisory `large_files`, `perf_lint.py --strict`, 0-skip CPU + `5×` MT CTest, `abi_exports`, and on GPU: `check_spills.py --strict-hot`, L0, and CUDA sanitizers). For multi-file moves/splits, run `scripts/check_refactor_parity.py snapshot` before and `compare [--rename-map old=new]` after. Verify clean Git and HuggingFace file trees, and net `-LOC` where possible.
 
 ---
 

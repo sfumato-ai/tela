@@ -657,7 +657,7 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
 
 std::span<const engine::OptionDef> option_defs() noexcept {
   using K = engine::OptionKind;
-  using H = engine::HttpPolicy;
+  using H = engine::HttpMode;
   using R = engine::OptionRole;
   static constexpr engine::OptionDef k_defs[] = {
       {"video-vae", K::model_asset, H::deny, R::none, "vae"},

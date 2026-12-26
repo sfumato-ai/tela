@@ -41,13 +41,13 @@ struct RenderIO {
 };
 
 enum class OptionKind : std::uint8_t { flag, integer, number, text, model_asset, media_input, host_path };
-enum class HttpPolicy : std::uint8_t { deny, allow, bare_model_id, upload_only };
+enum class HttpMode : std::uint8_t { deny, allow, bare_model_id, upload_only };
 enum class OptionRole : std::uint8_t { none, first_frame, last_frame, edit_canvas, edit_mask, prompt_source, latent_only };
 
 struct OptionDef {
   std::string_view key;
   OptionKind kind = OptionKind::text;
-  HttpPolicy http = HttpPolicy::deny;
+  HttpMode http = HttpMode::deny;
   OptionRole role = OptionRole::none;
   const char* model_subdir = nullptr;
   bool repeatable = false;
@@ -164,7 +164,7 @@ inline std::vector<ProgressBand> compute_progress_bands(std::span<const double> 
   return bands;
 }
 
-class ProgressBandTracker {
+class ProgressBands {
  public:
   ProgressBand current() const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
@@ -183,7 +183,7 @@ class ProgressBandTracker {
 
 class ScopedProgressBand {
  public:
-  ScopedProgressBand(ProgressBandTracker* tracker, ProgressBand sub) noexcept : tracker_(tracker) {
+  ScopedProgressBand(ProgressBands* tracker, ProgressBand sub) noexcept : tracker_(tracker) {
     if (!tracker_) return;
     prev_ = tracker_->current();
     const double span = std::max(0.0, prev_.end - prev_.start);
@@ -201,7 +201,7 @@ class ScopedProgressBand {
   ScopedProgressBand& operator=(const ScopedProgressBand&) = delete;
 
  private:
-  ProgressBandTracker* tracker_ = nullptr;
+  ProgressBands* tracker_ = nullptr;
   ProgressBand prev_{};
 };
 
@@ -226,7 +226,7 @@ struct Pipeline {
   virtual void free_vram(cudaStream_t stream) = 0;
   virtual void release_vram(cudaStream_t stream) noexcept = 0;
   virtual void set_cancel_flag(const std::atomic<bool>* flag) noexcept { (void)flag; }
-  virtual void set_progress_tracker(ProgressBandTracker* tracker) noexcept { (void)tracker; }
+  virtual void set_progress_tracker(ProgressBands* tracker) noexcept { (void)tracker; }
   virtual std::size_t vram_mapped_bytes() const noexcept { return 0; }
   virtual ResidencyStatus residency_status() const noexcept { return {}; }
   virtual PreviewFramesView preview_frames() const noexcept { return {}; }

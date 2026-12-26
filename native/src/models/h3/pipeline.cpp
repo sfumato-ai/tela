@@ -843,7 +843,7 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_flag_ = flag; }
-  void set_progress_tracker(engine::ProgressBandTracker* tracker) noexcept override { progress_tracker_ = tracker; }
+  void set_progress_tracker(engine::ProgressBands* tracker) noexcept override { progress_tracker_ = tracker; }
 
   void free_vram(cudaStream_t stream) override {
     if (stream) gpu::sync_setup(stream);
@@ -1486,7 +1486,7 @@ class H3Pipeline final : public engine::Pipeline {
   bool dit_load_pending_ = false;
   bool banner_pending_ = false;
   const std::atomic<bool>* cancel_flag_ = nullptr;
-  engine::ProgressBandTracker* progress_tracker_ = nullptr;
+  engine::ProgressBands* progress_tracker_ = nullptr;
 };
 
 void validate_options(const engine::Options& common) {

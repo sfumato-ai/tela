@@ -153,10 +153,10 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "shots") {
       cli.shots = cur.need(key, eq);
     } else if (norm == "prompt") {
-      apply_spec_field(cli.spec, "prompt", cur.need(key, eq), SpecPolicy::local_fs);
+      apply_spec_field(cli.spec, "prompt", cur.need(key, eq), SpecMode::local_fs);
       cli.has_prompt = true;
     } else if (norm == "prompt-neg") {
-      apply_spec_field(cli.spec, "prompt-neg", cur.need(key, eq), SpecPolicy::local_fs);
+      apply_spec_field(cli.spec, "prompt-neg", cur.need(key, eq), SpecMode::local_fs);
     } else if (norm == "guide") {
       begin_ref_override();
       const std::string val = cur.need(key, eq);
@@ -173,12 +173,12 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       try {
         const AudioSpec parsed = parse_audio_spec(cur.need(key, eq));
         if (parsed.is_mode) {
-          apply_spec_field(cli.spec, "audio", parsed.option_value, SpecPolicy::local_fs);
+          apply_spec_field(cli.spec, "audio", parsed.option_value, SpecMode::local_fs);
         } else {
           cli.spec.refs.push_back(parsed.path);
           cli.refs.audios.push_back(parsed.path);
           if (!parsed.option_value.empty())
-            apply_spec_field(cli.spec, "audio", parsed.option_value, SpecPolicy::local_fs);
+            apply_spec_field(cli.spec, "audio", parsed.option_value, SpecMode::local_fs);
         }
       } catch (const std::exception& e) {
         usage(e.what());
@@ -212,7 +212,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
         else if (norm == "seconds") { if (!cli_has_frames) cli.spec.frames = 0; cli_has_seconds = true; }
         else if (norm == "width" || norm == "height") { cli.spec.size.clear(); }
         else if (norm == "model") { cli_has_model = true; }
-        apply_spec_field(cli.spec, norm, cur.need(key, eq), SpecPolicy::local_fs);
+        apply_spec_field(cli.spec, norm, cur.need(key, eq), SpecMode::local_fs);
       } catch (const std::exception& e) {
         usage(e.what());
       }
@@ -221,7 +221,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       if (!def) usage("unknown option '" + norm + "'");
       const std::string val = (def->kind == engine::OptionKind::flag) ? cur.opt(eq) : cur.need(key, eq);
       try {
-        apply_spec_field(cli.spec, norm, val, SpecPolicy::local_fs);
+        apply_spec_field(cli.spec, norm, val, SpecMode::local_fs);
       } catch (const std::exception& e) {
         usage(e.what());
       }
@@ -895,7 +895,7 @@ void run_shots(const RenderCli& cli) {
   const engine::Family* pre_family = pre_target.probed ? pre_target.probed->family : nullptr;
   const engine::ModelSpec* pre_mspec =
       pre_target.probed ? &pre_target.probed->spec : (pre_target.standalone_upscaler ? &standalone_spec : nullptr);
-  validate_shots_upfront(cli.spec, cli.refs, shots, SpecPolicy::local_fs, pre_family, pre_mspec);
+  validate_shots_upfront(cli.spec, cli.refs, shots, SpecMode::local_fs, pre_family, pre_mspec);
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, false, output_name::overwrite_enabled()};

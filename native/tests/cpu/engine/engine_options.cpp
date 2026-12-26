@@ -116,16 +116,16 @@ void run() {
   const engine::Family* h3_fam = find_h3_family();
   require(h3_fam != nullptr && h3_fam->validate != nullptr, "h3 family registered with validate");
   const auto* residency = engine::find_option("refiner-residency", h3_fam);
-  require(residency && residency->kind == engine::OptionKind::text && residency->http == engine::HttpPolicy::deny,
+  require(residency && residency->kind == engine::OptionKind::text && residency->http == engine::HttpMode::deny,
           "H3 refiner placement is a local load option");
   const auto host = parse_eng({"refiner-residency=host"});
   require(model::parse(host).force_host_refiner && !model::parse(parse_eng({"reset=on"}, host)).force_host_refiner,
           "engine reset restores automatic refiner placement");
   const auto* av_lam_opt = engine::find_option("av-lambda", h3_fam);
-  require(av_lam_opt && av_lam_opt->kind == engine::OptionKind::number && av_lam_opt->http == engine::HttpPolicy::deny,
+  require(av_lam_opt && av_lam_opt->kind == engine::OptionKind::number && av_lam_opt->http == engine::HttpMode::deny,
           "H3 av-lambda is a local quant option");
   const auto* keep_i8_opt = engine::find_option("keep-int8-blocks", h3_fam);
-  require(keep_i8_opt && keep_i8_opt->kind == engine::OptionKind::text && keep_i8_opt->http == engine::HttpPolicy::deny,
+  require(keep_i8_opt && keep_i8_opt->kind == engine::OptionKind::text && keep_i8_opt->http == engine::HttpMode::deny,
           "H3 keep-int8-blocks is a local quant option");
   const auto qopts = parse_eng({"av-lambda=0.4", "keep-int8-blocks=0,1,48,49"});
   const auto qparsed = model::parse(qopts);
@@ -320,7 +320,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
   require(full_json.at("tela_version") == TELA_VERSION,
           "spec_to_json must embed TELA_VERSION: " + full_json.dump());
   cli::RenderSpec full_back;
-  cli::parse_spec_json(full_json, full_back, cli::SpecPolicy::local_fs);
+  cli::parse_spec_json(full_json, full_back, cli::SpecMode::local_fs);
   require(full_back.prompt == full.prompt && full_back.prompt_neg == full.prompt_neg &&
               full_back.model == full.model && full_back.size == full.size &&
               full_back.width == full.width && full_back.height == full.height &&
@@ -335,7 +335,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
 
   cli::RenderSpec mp_spec;
   mp_spec.prompt = "Megapixel spec";
-  cli::apply_spec_field(mp_spec, "size", "0.92mp", cli::SpecPolicy::local_fs);
+  cli::apply_spec_field(mp_spec, "size", "0.92mp", cli::SpecMode::local_fs);
   mp_spec.seconds = 3.5;
   mp_spec.seed = 7;
   const nlohmann::json mp_json = cli::spec_to_json(mp_spec);
@@ -344,7 +344,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
               mp_json.at("size") == "0.92mp" && mp_json.at("seconds") == 3.5,
           "megapixel RenderSpec JSON omits default video_encode and zero dims: " + mp_json.dump());
   cli::RenderSpec mp_back;
-  cli::parse_spec_json(mp_json, mp_back, cli::SpecPolicy::local_fs);
+  cli::parse_spec_json(mp_json, mp_back, cli::SpecMode::local_fs);
   require(mp_back.size == "0.92mp" && mp_back.width == 0 && mp_back.height == 0 &&
               mp_back.seconds.has_value() && std::abs(*mp_back.seconds - 3.5) < 1e-9 &&
               mp_back.options == std::vector<std::string>{"megapixels=0.92"},
@@ -357,7 +357,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
   require(!mixed_json.contains("size") && mixed_json.at("width") == 736 && mixed_json.at("height") == 1312,
           "conflicting megapixel size omitted when concrete width/height are set");
   cli::RenderSpec mixed_back;
-  cli::parse_spec_json(mixed_json, mixed_back, cli::SpecPolicy::local_fs);
+  cli::parse_spec_json(mixed_json, mixed_back, cli::SpecMode::local_fs);
   cli::validate_spec_geometry(mixed_back);
   require(mixed_back.width == 736 && mixed_back.height == 1312, "mixed spec round-trips valid geometry");
 
@@ -379,7 +379,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
     std::ifstream in(sidecar, std::ios::binary);
     const nlohmann::json loaded = nlohmann::json::parse(in);
     cli::RenderSpec sidecar_back;
-    cli::parse_spec_json(loaded, sidecar_back, cli::SpecPolicy::local_fs);
+    cli::parse_spec_json(loaded, sidecar_back, cli::SpecMode::local_fs);
     require(sidecar_back.prompt == full.prompt && sidecar_back.seed == full.seed &&
                 sidecar_back.width == full.width && sidecar_back.height == full.height &&
                 sidecar_back.frames == full.frames && sidecar_back.refs == full.refs &&
@@ -985,7 +985,7 @@ TEST_NOINLINE void test_ref_tokens_window_audio(const model::Options& base) {
     }
 
     cli::RenderSpec spec;
-    cli::apply_spec_field(spec, "audio", R"(D:\audio\voice.wav:0.4s-2.8s)", cli::SpecPolicy::local_fs);
+    cli::apply_spec_field(spec, "audio", R"(D:\audio\voice.wav:0.4s-2.8s)", cli::SpecMode::local_fs);
     require(spec.refs.size() == 1 && spec.refs[0] == R"(D:\audio\voice.wav)" &&
                 spec.options.size() == 1 && spec.options[0] == "audio=forced:0.4s-2.8s",
             "apply_spec_field splits local audio path and forced window");
@@ -1268,7 +1268,7 @@ TEST_NOINLINE void test_spectral_model_spec() {
           "spectral=off and no spectral flag pass on any model");
 
   const engine::OptionDef* def = engine::find_option("spectral");
-  require(def != nullptr && def->http == engine::HttpPolicy::allow, "spectral is a model-agnostic engine option allowed over HTTP");
+  require(def != nullptr && def->http == engine::HttpMode::allow, "spectral is a model-agnostic engine option allowed over HTTP");
   const engine::Options parsed = engine::parse(std::vector<std::string_view>{"spectral=on:0.02:0.5"});
   require(parsed.spectral.mode == tela::spectral::Mode::online && parsed.spectral.delta == 0.02f && parsed.spectral.min_scale == 0.5f &&
               parsed.extra.empty(),
@@ -1443,8 +1443,8 @@ void test_stop_preview_options() {
   }
   const engine::OptionDef* stop_preview = h3 ? engine::find_option("stop-preview", h3) : nullptr;
   require(stop_preview != nullptr && stop_preview->role == engine::OptionRole::latent_only &&
-              stop_preview->http == engine::HttpPolicy::deny,
-          "stop-preview is registered as a latent-only, HttpPolicy::deny option");
+              stop_preview->http == engine::HttpMode::deny,
+          "stop-preview is registered as a latent-only, HttpMode::deny option");
   const model::Options stopped_only = parse({"stop-after-step=2"});
   require(stopped_only.stop_after_step == 2 && !stopped_only.stop_preview && stopped_only.skips_decode(),
           "stop-after-step without stop-preview skips decode");
@@ -2038,38 +2038,38 @@ int main(int argc, char** argv) {
         require(!engine::parse(os_off).is_oneshot, "oneshot=off clears is_oneshot");
 
         cli::RenderSpec dub_spec{};
-        cli::apply_spec_field(dub_spec, "dub", "clip.mp4", cli::SpecPolicy::local_fs);
+        cli::apply_spec_field(dub_spec, "dub", "clip.mp4", cli::SpecMode::local_fs);
         require(dub_spec.options == std::vector<std::string>{"dub=clip.mp4"},
                 "--dub stores clean dub=<video> without synthetic canvas/lock-video/audio options");
         require(cli::dub_source_video(dub_spec.options) == fs::path("clip.mp4"),
                 "dub_source_video resolves active --dub path");
-        cli::apply_spec_field(dub_spec, "dub", "next.mp4", cli::SpecPolicy::local_fs);
+        cli::apply_spec_field(dub_spec, "dub", "next.mp4", cli::SpecMode::local_fs);
         require(cli::dub_source_video(dub_spec.options) == fs::path("next.mp4"),
                 "later --dub overrides earlier --dub");
-        cli::apply_spec_field(dub_spec, "dub", "off", cli::SpecPolicy::local_fs);
+        cli::apply_spec_field(dub_spec, "dub", "off", cli::SpecMode::local_fs);
         require(cli::dub_source_video(dub_spec.options).empty(), "dub=off clears active dub video");
         require(!check::error_of([&] {
                   cli::RenderSpec s{};
-                  cli::apply_spec_field(s, "v2a", "clip.mp4", cli::SpecPolicy::local_fs);
+                  cli::apply_spec_field(s, "v2a", "clip.mp4", cli::SpecMode::local_fs);
                 }).empty(),
                 "--v2a is removed and rejected as unknown");
         require(!check::error_of([&] {
                   cli::RenderSpec s{};
-                  cli::apply_spec_field(s, "lock-video", "on", cli::SpecPolicy::local_fs);
+                  cli::apply_spec_field(s, "lock-video", "on", cli::SpecMode::local_fs);
                 }).empty(),
                 "--lock-video is removed and rejected as unknown");
         require(!check::error_of([&] {
                   cli::RenderSpec s{};
-                  cli::apply_spec_field(s, "dub", "/etc/passwd", cli::SpecPolicy::http_upload);
+                  cli::apply_spec_field(s, "dub", "/etc/passwd", cli::SpecMode::http_upload);
                 }).empty(),
                 "HTTP upload policy rejects local path for --dub");
         const fs::path dub_real = scratch / "dub_real.mp4";
         std::ofstream(dub_real) << "stub";
         cli::RenderSpec dub_override_spec{};
-        cli::apply_spec_field(dub_override_spec, "dub", (scratch / "deleted_old.mp4").string(), cli::SpecPolicy::local_fs);
-        cli::apply_spec_field(dub_override_spec, "dub", dub_real.string(), cli::SpecPolicy::local_fs);
+        cli::apply_spec_field(dub_override_spec, "dub", (scratch / "deleted_old.mp4").string(), cli::SpecMode::local_fs);
+        cli::apply_spec_field(dub_override_spec, "dub", dub_real.string(), cli::SpecMode::local_fs);
         cli::validate_local_media_inputs(dub_override_spec);
-        cli::apply_spec_field(dub_override_spec, "dub", "off", cli::SpecPolicy::local_fs);
+        cli::apply_spec_field(dub_override_spec, "dub", "off", cli::SpecMode::local_fs);
         cli::validate_local_media_inputs(dub_override_spec);
         const std::vector<std::string> dub_plus_canvas = {"dub=" + dub_real.string(), "canvas=" + dub_real.string()};
         require(check::error_of([&] { cli::preflight_validate_options(dub_plus_canvas); }).find("--dub") !=

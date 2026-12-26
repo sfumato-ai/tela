@@ -82,8 +82,8 @@ constexpr bool supports_spectral_trace(Sampler sampler) noexcept {
   return stage_count(sampler) == 1 && (!needs_step_noise(sampler) || sampler == Sampler::lcm);
 }
 
-constexpr spectral::TailPolicy spectral_tail_policy(Sampler sampler) noexcept {
-  return sampler == Sampler::lcm ? spectral::TailPolicy{2, 0.5} : spectral::TailPolicy{1, 0.0};
+constexpr spectral::TailConfig spectral_tail_policy(Sampler sampler) noexcept {
+  return sampler == Sampler::lcm ? spectral::TailConfig{2, 0.5} : spectral::TailConfig{1, 0.0};
 }
 
 constexpr bool is_posterior_mean_sampler(Sampler sampler) noexcept {

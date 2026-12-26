@@ -60,7 +60,7 @@ void exercise_deep_cli_and_options_parsing() {
       {"spark", "on"},
       {"audio", "generate"},
   };
-  tela::cli::parse_spec_json(j, spec, tela::cli::SpecPolicy::local_fs);
+  tela::cli::parse_spec_json(j, spec, tela::cli::SpecMode::local_fs);
   tela::cli::validate_spec_geometry(spec);
   tela::cli::preflight_validate_options(spec.options);
   const nlohmann::json roundtrip = tela::cli::spec_to_json(spec);

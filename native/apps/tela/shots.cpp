@@ -114,7 +114,7 @@ ShotFrames resolve_shot_frames(const ShotEntry& sh, std::string_view cli_ff, std
   return out;
 }
 
-std::vector<ShotEntry> parse_shots_array(const nlohmann::json& arr, SpecPolicy policy, const engine::Family* family,
+std::vector<ShotEntry> parse_shots_array(const nlohmann::json& arr, SpecMode policy, const engine::Family* family,
                                          const MediaResolver* resolver) {
   if (!arr.is_array() || arr.empty())
     throw BadRequest("--shots: expected a non-empty JSON array of shots", "shots");
@@ -153,10 +153,10 @@ std::vector<ShotEntry> parse_shots_array(const nlohmann::json& arr, SpecPolicy p
   return shots;
 }
 
-std::vector<ShotEntry> load_shots_json(const std::string& raw, SpecPolicy policy, const engine::Family* family,
+std::vector<ShotEntry> load_shots_json(const std::string& raw, SpecMode policy, const engine::Family* family,
                                        const MediaResolver* resolver) {
   std::string text;
-  if (policy == SpecPolicy::http_upload) {
+  if (policy == SpecMode::http_upload) {
     text = raw;
   } else if (!raw.empty() && raw.front() == '@') {
     text = resolve_prompt_text(raw);
@@ -199,7 +199,7 @@ void validate_shot_media_upfront(std::span<const ShotEntry> shots, const engine:
 }
 
 void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, std::span<const ShotEntry> shots,
-                            SpecPolicy policy, const engine::Family* family, const engine::ModelSpec* model_spec) {
+                            SpecMode policy, const engine::Family* family, const engine::ModelSpec* model_spec) {
   if (shots.empty()) throw BadRequest("--shots: expected a non-empty JSON array of shots", "shots");
   if (shots.size() > k_max_shots)
     throw BadRequest("--shots: too many shots (max " + std::to_string(k_max_shots) + ")", "shots");
@@ -209,7 +209,7 @@ void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, 
   if (!is_off_token(find_option_value(base.options, "save-request")))
     throw BadRequest("--shots cannot be combined with --save-request", "shots");
   if (!dub_source_video(base.options).empty()) throw BadRequest("--shots cannot be combined with --dub", "shots");
-  if (policy == SpecPolicy::local_fs) {
+  if (policy == SpecMode::local_fs) {
     check_refs_exist(base_refs);
     validate_local_media_inputs(base, family);
   }
@@ -219,7 +219,7 @@ void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, 
   const std::string base_ff = role_value(base.options, engine::OptionRole::first_frame, family);
   const std::string base_lf = role_value(base.options, engine::OptionRole::last_frame, family);
   const bool target_is_h3 = !(model_spec && model_spec->is_upscaler) &&
-                            ((!family && policy == SpecPolicy::local_fs) ||
+                            ((!family && policy == SpecMode::local_fs) ||
                              (family && std::string_view(family->name) == "h3"));
 
   for (std::size_t i = 0; i < shots.size(); ++i) {
@@ -231,7 +231,7 @@ void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, 
     if (!is_off_token(find_option_value(sh.spec.options, "save-request")))
       throw BadRequest(tag + "cannot use --save-request in --shots", "shots");
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : base_refs;
-    if (policy == SpecPolicy::local_fs) check_refs_exist(eff_refs, tag);
+    if (policy == SpecMode::local_fs) check_refs_exist(eff_refs, tag);
     const ShotFrames sf = resolve_shot_frames(sh, base_ff, base_lf, ff_key, lf_key, i, shots.size());
     if (sf.first != "off" && !fs::exists(path_from_utf8(sf.first)))
       throw BadRequest(tag + "no such first frame " + sf.first, "shots");
@@ -259,10 +259,10 @@ void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, 
                                                                          : std::string_view(parsed_opts.prompt_neg));
       if (shot_cfg > 1.0f && parse::trim(shot_pneg).empty())
         throw engine::ValidationError(tag + "cfg: --cfg > 1.0 requires a non-empty --prompt-neg (negative prompt)",
-                                      policy == SpecPolicy::http_upload ? "prompt_neg" : "prompt-neg");
+                                      policy == SpecMode::http_upload ? "prompt_neg" : "prompt-neg");
     }
   }
-  if (policy == SpecPolicy::local_fs) validate_shot_media_upfront(shots, family);
+  if (policy == SpecMode::local_fs) validate_shot_media_upfront(shots, family);
 }
 
 ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, std::span<const ShotEntry> shots,

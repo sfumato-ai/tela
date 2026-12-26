@@ -24,15 +24,15 @@ constexpr std::uint32_t k_stage_tx_bytes = std::uint32_t(k_bytes + PvFp8::v_byte
 static_assert(Smem<PvFp8, k_tma_stages>::stage % 1024 == 0 && k_bytes % 512 == 0);
 
 struct SmemTmaFp8 {
-  using Base = Smem<PvFp8, k_tma_stages>;
-  static constexpr int mbar_off = Base::bytes;
+  using StageLayout = Smem<PvFp8, k_tma_stages>;
+  static constexpr int mbar_off = StageLayout::bytes;
   static constexpr int meta_off = mbar_off + k_tma_stages * int(sizeof(std::uint64_t));
   static constexpr int total_bytes = meta_off + 16;
 };
 
 __global__ void __launch_bounds__(k_tma_threads, 2)
-    attend_dense_fp8_tma_120a(TELA_GRID_CONSTANT tela::kernels::tma::Desc tma_k,
-                              TELA_GRID_CONSTANT tela::kernels::tma::Desc tma_v, TELA_GRID_CONSTANT DenseParams p) {
+    attend_dense_fp8_tma_120a(TELA_GRID_CONSTANT tela::kernels::tma::TensorMap tma_k,
+                              TELA_GRID_CONSTANT tela::kernels::tma::TensorMap tma_v, TELA_GRID_CONSTANT DenseParams p) {
   namespace tma = tela::kernels::tma;
   using S = Smem<PvFp8, k_tma_stages>;
   extern __shared__ __align__(128) unsigned char smem[];
@@ -147,7 +147,7 @@ bool try_launch_dense_fp8_tma_120a(DenseParams p, cudaStream_t stream) {
     return false;
   }
 
-  tela::kernels::tma::Desc tma_k{}, tma_v{};
+  tela::kernels::tma::TensorMap tma_k{}, tma_v{};
   if (!tela::kernels::tma::make_desc_2d(tma_k, p.ops.k, k_rows, head_dim, head_dim, tile, CU_TENSOR_MAP_SWIZZLE_128B)) {
     note_dense_fp8_tma_fallback("tma_desc_k");
     return false;
