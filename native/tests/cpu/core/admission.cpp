@@ -369,17 +369,16 @@ void test_scoped_verify_opaque_isolation_and_gate_upgrade() {
   require(observed_cap == std::optional<std::size_t>(192), "sample_locked preserves active Ledger::Budget cap_bytes");
 
   auto g = ledger.reserve(std::array{Amount{k_gpu0, 32}});
-  bool upgrade_rejected = false;
-  try {
-    g.back([&] {
-      ledger.refresh([](const Limit& l) { return Reading{.free_bytes = l.account.free_bytes}; }, false,
-                     std::array{k_gpu0});
-    });
-  } catch (const std::logic_error& e) {
-    upgrade_rejected = std::string_view(e.what()).find("upgrade") != std::string_view::npos;
-  }
-  require(upgrade_rejected, "GateGuard rejects shared->exclusive upgrade instead of deadlocking");
-  require(ledger.inspect(k_gpu0)->account.pending_bytes == 0, "rejected upgrade rolls back pending bytes");
+  bool upgraded = false;
+  g.back([&] {
+    ledger.refresh([](const Limit& l) { return Reading{.free_bytes = l.account.free_bytes}; }, false,
+                   std::array{k_gpu0});
+    upgraded = true;
+  });
+  require(upgraded, "same-thread shared->exclusive upgrade inside Grant::back is allowed and deadlock-free");
+  require(ledger.inspect(k_gpu0)->account.pending_bytes == 0 &&
+              ledger.inspect(k_gpu0)->account.owned_bytes == 32,
+          "upgraded back() commits the grant cleanly (pending cancelled, owned charged)");
 }
 
 void test_per_op_floor_no_cross_thread_contamination() {

@@ -63,8 +63,13 @@ class GateGuard {
   GateGuard(std::shared_ptr<Ledger::State> st, bool excl) : st_(std::move(st)), excl_(excl) {
     const auto self = std::this_thread::get_id();
     std::unique_lock lock(st_->mu_);
-    if (excl_ && std::ranges::find(st_->shared_, self) != st_->shared_.end()) {
-      throw std::logic_error("cannot upgrade shared ledger gate");
+    if (excl_) {
+      // 同线程 shared->exclusive 升级：先摘除自己的共享记录再等待排他门；
+      // 析构时临时恢复共享持有，外层调用者的共享保护语义保持不变。
+      if (const auto it = std::ranges::find(st_->shared_, self); it != st_->shared_.end()) {
+        st_->shared_.erase(it);
+        upgraded_ = true;
+      }
     }
     st_->cv_.wait(lock, [&] {
       return (st_->excl_ == std::thread::id{} || st_->excl_ == self) &&
@@ -79,14 +84,17 @@ class GateGuard {
     const auto self = std::this_thread::get_id();
     {
       std::lock_guard lock(st_->mu_);
-      if (excl_) { if (--st_->excl_depth_ == 0) st_->excl_ = {}; }
-      else if (const auto it = std::ranges::find(st_->shared_, self); it != st_->shared_.end()) st_->shared_.erase(it);
+      if (excl_) {
+        if (--st_->excl_depth_ == 0) st_->excl_ = {};
+        if (upgraded_) st_->shared_.push_back(self);
+      } else if (const auto it = std::ranges::find(st_->shared_, self); it != st_->shared_.end()) st_->shared_.erase(it);
     }
     st_->cv_.notify_all();
   }
  private:
   std::shared_ptr<Ledger::State> st_;
   bool excl_ = false;
+  bool upgraded_ = false;
 };
 
 void validate_batch(std::span<const Limit> ls, bool require_zero, const char* msg) {
