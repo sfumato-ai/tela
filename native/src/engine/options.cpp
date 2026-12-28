@@ -475,7 +475,6 @@ std::span<const OptionDef> option_defs() noexcept {
        false, true},
       {"control", OptionKind::media_input, HttpPolicy::upload_only},
       {"prompt-refs", OptionKind::text, HttpPolicy::deny},
-      // allow_latent_upload: canvas accepts a saved latent, mask never does (h3_av_latent asserts both)
       {"canvas", OptionKind::media_input, HttpPolicy::upload_only, OptionRole::edit_canvas, nullptr, false,
        false, false, true},
       {"mask", OptionKind::media_input, HttpPolicy::upload_only, OptionRole::edit_mask},

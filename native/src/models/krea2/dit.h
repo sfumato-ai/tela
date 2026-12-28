@@ -53,8 +53,8 @@ struct Boost {
 // refused.
 void forward(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout,
              const __nv_bfloat16* time_emb, const __nv_bfloat16* zero_emb,
-             nn::Tensor<const __nv_bfloat16> joint, const float2* rope, const kv::Cache& refs,
-             const Boost& boost, nn::Tensor<__nv_bfloat16> out);
+             nn::Tensor<const __nv_bfloat16> joint, const float2* rope, const norm::Range* mod_ranges,
+             const kv::Cache& refs, const Boost& boost, nn::Tensor<__nv_bfloat16> out);
 
 std::size_t pack_scratch_bytes(const Config& cfg, const Weights& w, const Layout& layout);
 std::size_t text_scratch_bytes(const Config& cfg, const Weights& w, int text_rows);

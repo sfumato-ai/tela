@@ -15,7 +15,7 @@ void patch(const lora::Stack& stack, const Ref& ref, Arena& values, Arena& facto
   const std::size_t bytes = lora::factor_bytes(stack, lora::Apply::fold, ref.key);
   if (bytes == 0) return;
   if (values.capacity() < fold_values_bytes(ref) || factors.capacity() < bytes)
-    throw std::runtime_error("qwenimage::fold::patch: arenas were not pre-sized by plan_fold_arenas");
+    throw std::runtime_error("fold::patch: arenas were not pre-sized by the caller");
   auto* widened = reinterpret_cast<float*>(values.at(0));
 
   linear::Weight w{};

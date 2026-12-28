@@ -36,6 +36,9 @@ struct Grid {
 // excluded as a key everywhere and its own lane is dropped at the output slice, so leaving those
 // rows out entirely is the same arithmetic. `scripts/krea2_parity_fixture.py` pins that down by
 // dumping both runs from the reference and asserting they agree.
+// Two modulation ranges: the text+image rows read row 0, the reference rows read row 1 (t = 0).
+inline constexpr int k_mod_ranges = 2;
+
 struct Layout {
   int text_rows = 0;
   Grid grid{};

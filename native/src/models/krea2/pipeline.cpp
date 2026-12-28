@@ -29,11 +29,13 @@
 #include "text/tokenizer.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tela::models::krea2 {
@@ -43,6 +45,8 @@ using namespace tela::krea2;
 namespace vae = tela::krea2::vae;
 
 namespace {
+constexpr std::string_view k_tokenizer_dir = "qwen2-tokenizer";
+
 
 constexpr int k_multiple = vae::k_spatial_ratio * k_patch_size;
 constexpr std::uint32_t k_noise_stream = 0;
@@ -114,14 +118,14 @@ struct Pipe final : engine::Pipeline {
     uploader.drain();
     gpu::sync_setup(stream);
 
-    std::size_t free_vram = 0, total_vram = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+    const std::size_t usable_bytes =
+        vram::usable_bytes(dev->heap.device(), dev->heap.mapped(), opts.vram_budget_bytes, k_render_headroom_bytes);
     const std::size_t encoder_bytes = std::filesystem::file_size(text_path);
-    keeps_encoder = free_vram > encoder_bytes + k_render_headroom_bytes;
+    keeps_encoder = usable_bytes > dev->heap.mapped() + encoder_bytes;
     if (!keeps_encoder)
-      log("model", "krea2: " + std::to_string(free_vram >> 20) +
-                       " MiB free after the transformer, so the " + std::to_string(encoder_bytes >> 20) +
-                       " MiB text encoder loads per render");
+      log("model", "krea2: " + std::to_string(usable_bytes >> 20) + " MiB usable for " +
+                       std::to_string((dev->heap.mapped() + encoder_bytes) >> 20) +
+                       " MiB of weights, so the text encoder loads per render");
 
     {
       const Safetensors st(text_path);
@@ -517,6 +521,7 @@ engine::RenderResult Pipe::render(const tela_inputs& in, cudaStream_t stream, te
          {latents, step_image_rows, cfg.patch_elems()}, {joint_dev, step_rows, cfg.hidden});
     nn::Ctx c = nn::Ctx::over(step_mem, step_bytes, stream);
     forward(c, cfg, dev->weights, plan, time_dev, step_zero, {joint_dev, step_rows, cfg.hidden}, rope_dev,
+            mod_ranges_dev,
             ref_cache, boost, {out_dev, image_rows, cfg.patch_elems()});
     cast::widen(out_dev, image_floats, velocity, stream);
     if (masked.mask != nullptr)
@@ -527,7 +532,7 @@ engine::RenderResult Pipe::render(const tela_inputs& in, cudaStream_t stream, te
     tela::model::steps::linear(state, velocity, nullptr, nullptr, nullptr, image_floats,
                              {.c_x = 1.f, .w0 = dt}, stream);
     step_end.record(stream);
-    step_end.sync();
+    gpu::sync_diagnostic(step_end);
     float step_ms = 0.f;
     CUDA_CHECK(cudaEventElapsedTime(&step_ms, step_begin, step_end));
     result.step_ms.push_back(double(step_ms));

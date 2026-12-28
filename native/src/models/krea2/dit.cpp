@@ -319,8 +319,8 @@ void project_latents(nn::Ctx& c, const Config& cfg, const Weights& w,
 
 void forward(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layout,
              const __nv_bfloat16* time_emb, const __nv_bfloat16* zero_emb,
-             nn::Tensor<const __nv_bfloat16> joint, const float2* rope, const kv::Cache& refs,
-             const Boost& boost, nn::Tensor<__nv_bfloat16> out) {
+             nn::Tensor<const __nv_bfloat16> joint, const float2* rope, const norm::Range* mod_ranges,
+             const kv::Cache& refs, const Boost& boost, nn::Tensor<__nv_bfloat16> out) {
   const bool cached = !refs.empty();
   const int want_rows = cached ? layout.split() : layout.rows();
   if (joint.rows != want_rows || joint.cols != cfg.hidden)
@@ -337,14 +337,8 @@ void forward(nn::Ctx& c, const Config& cfg, const Weights& w, const Layout& layo
                              "a sequence without one has nothing to condition at zero");
   const Mod mod = make_mod(c, cfg, w, time_emb, zero_emb, spans);
 
-  const std::array<norm::Range, 2> ranges{norm::Range{0, layout.split(), 0},
-                                          norm::Range{layout.split(), layout.rows(), 1}};
-  const int span_count = spans > 1 ? int(ranges.size()) : 0;
-  auto* ranges_dev =
-      span_count > 0 ? static_cast<norm::Range*>(c.alloc<norm::Range>(span_count, 1).data) : nullptr;
-  if (ranges_dev != nullptr && !c.is_measuring())
-    CUDA_CHECK(cudaMemcpyAsync(ranges_dev, ranges.data(), sizeof(norm::Range) * std::size_t(span_count),
-                               cudaMemcpyHostToDevice, c.stream));
+  const int span_count = spans > 1 ? k_mod_ranges : 0;
+  const norm::Range* ranges_dev = span_count > 0 ? mod_ranges : nullptr;
 
   auto h = c.alloc<__nv_bfloat16>(joint.rows, cfg.hidden);
   if (!c.is_measuring())
