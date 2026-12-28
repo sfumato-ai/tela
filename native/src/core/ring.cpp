@@ -398,7 +398,7 @@ void Ring::upload_piece(int piece) {
       if (copy.file) {
         const auto off = copy.file->offset_of(copy.host, copy.bytes);
         if (!off) throw std::invalid_argument("Ring: source outside mapped file");
-        batch.push_back(DevCopy{dst + copy.offset, {copy.host, copy.bytes, copy.file, *off}});
+        batch.push_back(DevCopy{dst + copy.offset, {copy.host, copy.bytes, copy.file, *off, copy.cache_policy}});
       } else {
         batch.push_back(DevCopy{dst + copy.offset, {copy.host, copy.bytes, nullptr, 0}});
       }

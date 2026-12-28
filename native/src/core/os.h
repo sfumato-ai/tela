@@ -18,6 +18,8 @@
 
 namespace tela::os {
 
+enum class CachePolicy : std::uint8_t { auto_, prefer_cached, bypass };
+
 #ifdef _WIN32
 inline constexpr bool k_is_windows = true;
 #else
@@ -370,6 +372,7 @@ int read_cgroup_cpu_quota_at(const std::filesystem::path& proc_cgroup_path,
                              const std::filesystem::path& cgroup_root) noexcept;
 }
 std::size_t host_pin_headroom_bytes() noexcept;
+std::size_t standby_cache_budget_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 
 std::FILE* open_file_write(const std::filesystem::path& path) noexcept;
@@ -438,6 +441,7 @@ struct ByteSource {
   std::size_t bytes = 0;
   const os::MappedFile* file = nullptr;
   std::size_t offset_bytes = 0;
+  os::CachePolicy cache_policy = os::CachePolicy::auto_;
 
   const std::byte* ptr() const noexcept {
     if (data) return data;

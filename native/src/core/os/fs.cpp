@@ -635,7 +635,7 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
 #ifdef _WIN32
   std::call_once(direct_->cached_open_once, [&] {
     HANDLE h = ReOpenFile(file_handle_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                          FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN);
+                          FILE_FLAG_OVERLAPPED);
     if (h != INVALID_HANDLE_VALUE) direct_->cached_handle = h;
   });
   HANDLE h = direct_->cached_handle ? direct_->cached_handle : file_handle_;

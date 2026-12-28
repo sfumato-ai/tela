@@ -91,7 +91,8 @@ class PinnedUploader {
     std::size_t align = 64;
   };
 
-  static FilePlan plan_read(const os::MappedFile* file, std::size_t file_off, std::size_t bytes) noexcept;
+  static FilePlan plan_read(const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
+                            os::CachePolicy policy = os::CachePolicy::auto_) noexcept;
   bool ensure_gpu();
   std::size_t host_bounce_limit() const noexcept;
   std::byte* ensure_host_bounce();
@@ -103,7 +104,8 @@ class PinnedUploader {
   void read_host_chunk(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
                        FilePlan plan);
   void upload_staged(void* dst_dev, const ByteSource& src, cudaStream_t stream);
-  void upload_bounce(void* dst_dev, const os::MappedFile* file, std::size_t file_offset, std::size_t bytes, cudaStream_t stream);
+  void upload_bounce(void* dst_dev, const os::MappedFile* file, std::size_t file_offset, std::size_t bytes,
+                     cudaStream_t stream, os::CachePolicy policy = os::CachePolicy::auto_);
   void run_copy(std::byte* dst, const std::byte* src, std::size_t bytes);
   void run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
                   std::size_t align);
