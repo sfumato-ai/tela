@@ -1125,10 +1125,11 @@ DitPlanChoice pick_dit_plan(const Model& model, const DitShape& shape, const Req
 }
 
 void prepare_dit_plan(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
-                      cudaStream_t stream) {
+                      cudaStream_t stream, std::size_t extra_batch_vram = 0, const DitShape* override_shape = nullptr,
+                      bool prefer_block_ring = false) {
   const Weights& w = model.weights;
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
-  const DitShape shape = make_dit_shape(request, evals);
+  const DitShape shape = override_shape ? *override_shape : make_dit_shape(request, evals);
   const bool use_liteca = attention.step_cache == plan::StepCache::liteca;
   const bool has_control = !request.control_latent.empty() && model.controlnet != nullptr;
   const int m_va = use_liteca ? (audio_segment_rows(request.layout) + video_segment_rows(request.layout)) : 0;
@@ -1136,11 +1137,33 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
       model, shape, &request, attention, m_va, shape.has_cfg, has_control, true, [&](const plan::Settings& ma) {
         return cfg_vram_bytes(request, ma, evals, shape.floats) +
                dwd_capture_bytes(request.layout, !request.dwd_adapter.empty()) +
-               guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg);
+               guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg) + extra_batch_vram;
       });
 
   int chosen_idx = plan.picked.index;
   int resident = plan.has_blocks ? plan.picked.resident_blocks : block_count;
+  if (prefer_block_ring && chosen_idx >= 0 && plan.modes[std::size_t(chosen_idx)].ring_mode == RingMode::linear_2slot) {
+    for (std::size_t i = 0; i < plan.modes.size(); ++i) {
+      if (plan.modes[i].ring_mode != RingMode::block) continue;
+      const std::size_t pk = plan.opts[i].fixed_bytes + plan.opts[i].workspace_bytes + plan.opts[i].ring_bytes;
+      if (pk <= plan.budget) {
+        chosen_idx = int(i);
+        const std::size_t avail_for_blocks = plan.budget - pk;
+        std::array<std::size_t, block_count> block_vmm{};
+        fill_vmm_spans(model.heap.used(), w.non_block_bytes, w.block_offset, block_vmm);
+        resident = 0;
+        std::size_t used_b = 0;
+        for (int blk = 0; blk < block_count; ++blk) {
+          const std::size_t need_b =
+              block_vmm[blk] + (plan.opts[i].extra_block_bytes.empty() ? 0 : plan.opts[i].extra_block_bytes[blk]);
+          if (used_b + need_b > avail_for_blocks) break;
+          used_b += need_b;
+          ++resident;
+        }
+        break;
+      }
+    }
+  }
   if (chosen_idx < 0) {
     chosen_idx = 0;
     std::size_t best_peak = std::numeric_limits<std::size_t>::max();
@@ -1595,11 +1618,234 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
   return {static_cast<bool>(gpu::plan_memory(snap, costs)), total_peak};
 }
 
+namespace {
+
+struct BatchShotPlan {
+  DitShape shape{};
+  std::size_t plan_state_bytes = 0;
+  int eval_count = 0;
+};
+
+BatchShotPlan measure_batch_shot(const Request& req, const plan::Settings& attention) {
+  const std::vector<EvalPoint> evals = eval_schedule(req.sampler, req.sigmas);
+  BatchShotPlan p;
+  p.shape = make_dit_shape(req, evals);
+  p.eval_count = int(evals.size());
+  p.plan_state_bytes =
+      max_over_layouts(req, false, [&](const layout::Layout& l) { return plan::state_bytes(attention, l.plan, k_plan_dims); });
+  return p;
+}
+
+void carve_batch_shot(Bump& arena, const BatchShotPlan& p, detail::BatchShotView& v) {
+  const DitShape& s = p.shape;
+  v.x = arena.alloc<float>(s.floats, 256);
+  v.x_in = arena.alloc<float>(s.floats, 256);
+  v.denoised = arena.alloc<float>(s.floats, 256);
+  v.res_prev = s.hist >= 1 ? arena.alloc<float>(s.floats, 256) : nullptr;
+  v.res_prev2 = s.hist >= 2 ? arena.alloc<float>(s.floats, 256) : nullptr;
+  v.latents.video_floats = s.video_floats;
+  v.latents.floats = s.floats;
+  v.latents.noise = arena.alloc<float>(s.floats, 256);
+  v.latents.clean = arena.alloc<float>(s.floats, 256);
+  v.latents.mask = s.has_mask ? arena.alloc<float>(s.floats, 256) : nullptr;
+  v.latents.step_noise = s.has_step_noise ? arena.alloc<float>(s.floats, 256) : nullptr;
+  v.h = arena.alloc<__nv_bfloat16>(std::size_t(s.rows) * hidden, 256);
+  v.text = arena.alloc<__nv_bfloat16>(std::size_t(s.text) * hidden, 256);
+  v.cond_video = s.cond_video > 0 ? arena.alloc<float>(s.cond_video, 256) : nullptr;
+  v.rope = arena.alloc<__nv_bfloat16>(std::size_t(s.rows) * 3 * rope_freqs * 4, 256);
+  v.plan_state = p.plan_state_bytes > 0 ? arena.alloc<std::byte>(p.plan_state_bytes, 256) : nullptr;
+  v.curve = arena.alloc<float>(std::size_t(p.eval_count) * s.timesteps * curve_dim, 256);
+  v.ranges = arena.alloc<norm::Range>(std::size_t(p.eval_count) * s.range_count, 256);
+  v.row_mod = s.use_row_mod ? arena.alloc<std::int32_t>(std::size_t(p.eval_count) * s.rows, 256) : nullptr;
+  v.video_head_t =
+      s.video_head_rows > 0 ? arena.alloc<std::int32_t>(std::size_t(p.eval_count) * s.video_head_rows, 256) : nullptr;
+  v.audio_head_t =
+      s.audio_head_rows > 0 ? arena.alloc<std::int32_t>(std::size_t(p.eval_count) * s.audio_head_rows, 256) : nullptr;
+  v.timesteps = s.timesteps;
+  v.range_count = s.range_count;
+  v.row_mod_stride = s.use_row_mod ? s.rows : 0;
+  v.video_head_stride = s.video_head_rows;
+  v.audio_head_stride = s.audio_head_rows;
+}
+
+std::size_t measure_batch_arena_bytes(std::span<const Request> requests, const plan::Settings& attention,
+                                      std::vector<BatchShotPlan>& plans) {
+  plans.clear();
+  plans.reserve(requests.size());
+  Bump m = Bump::measure();
+  for (const Request& req : requests) {
+    plans.push_back(measure_batch_shot(req, attention));
+    detail::BatchShotView dummy{};
+    carve_batch_shot(m, plans.back(), dummy);
+  }
+  return m.bytes(256);
+}
+
+void prepare_batch_arena(Arena& arena, std::size_t bytes) { arena.resize(bytes); }
+
+}  // namespace
+
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream) {
   const plan::Settings eff_attn = effective_step_attention(request, attention, false);
   controlnet::prepare(model, request, eff_attn, stream);
   prepare_dit_plan(model, request, eff_attn, stage_bytes, stream);
+}
+
+void prepare_batch(Model& model, std::span<const Request> requests, const plan::Settings& attention,
+                   std::size_t stage_bytes, cudaStream_t stream) {
+  if (requests.empty()) return;
+  if (requests.size() == 1) {
+    prepare(model, requests[0], attention, stage_bytes, stream);
+    return;
+  }
+  const plan::Settings eff_attn = effective_step_attention(requests[0], attention, false);
+  std::vector<BatchShotPlan> plans;
+  const std::size_t extra_batch_vram = measure_batch_arena_bytes(requests, eff_attn, plans);
+  DitShape max_shape = plans[0].shape;
+  std::size_t max_layout_idx = 0;
+  for (std::size_t i = 1; i < plans.size(); ++i) {
+    const DitShape& s = plans[i].shape;
+    if (s.rows > max_shape.rows) max_layout_idx = i;
+    max_shape.rows = std::max(max_shape.rows, s.rows);
+    max_shape.text = std::max(max_shape.text, s.text);
+    max_shape.ref_rows = std::max(max_shape.ref_rows, s.ref_rows);
+    max_shape.max_sparse_rows = std::max(max_shape.max_sparse_rows, s.max_sparse_rows);
+    max_shape.steps = std::max(max_shape.steps, s.steps);
+    max_shape.timesteps = std::max(max_shape.timesteps, s.timesteps);
+    max_shape.range_count = std::max(max_shape.range_count, s.range_count);
+    max_shape.step_ranges_cap = std::max(max_shape.step_ranges_cap, s.step_ranges_cap);
+    max_shape.video_head_rows = std::max(max_shape.video_head_rows, s.video_head_rows);
+    max_shape.audio_head_rows = std::max(max_shape.audio_head_rows, s.audio_head_rows);
+    max_shape.hist = std::max(max_shape.hist, s.hist);
+    max_shape.floats = std::max(max_shape.floats, s.floats);
+    max_shape.video_floats = std::max(max_shape.video_floats, s.video_floats);
+    max_shape.audio_floats = std::max(max_shape.audio_floats, s.audio_floats);
+    max_shape.cond_video = std::max(max_shape.cond_video, s.cond_video);
+    max_shape.cond_audio = std::max(max_shape.cond_audio, s.cond_audio);
+    max_shape.has_mask = max_shape.has_mask || s.has_mask;
+    max_shape.has_step_noise = max_shape.has_step_noise || s.has_step_noise;
+    max_shape.use_row_mod = max_shape.use_row_mod || s.use_row_mod;
+  }
+  prepare_dit_plan(model, requests[max_layout_idx], eff_attn, stage_bytes, stream, extra_batch_vram, &max_shape, true);
+}
+
+std::vector<Result> render_batch(Model& model, std::span<const Request> requests, const plan::Settings& attention,
+                                 cudaStream_t stream) {
+  const std::size_t n_shots = requests.size();
+  if (n_shots == 0) return {};
+  const bool compat =
+      n_shots >= 2 && model.buffers.ring_mode != RingMode::linear_2slot &&
+      std::all_of(requests.begin(), requests.end(), [&](const Request& r) {
+        return !r.has_cfg() && r.audio.empty() && r.dwd_adapter.empty() && r.control_latent.empty() &&
+               r.layout_no_kf.rows == 0 && r.guidance.is_default() && r.stop_after_step == 0 &&
+               r.spectral.mode == spectral::Mode::off && r.sampler == requests[0].sampler &&
+               r.sigmas == requests[0].sigmas && stage_count(r.sampler) == 1;
+      });
+  if (!compat) {
+    std::vector<Result> seq;
+    seq.reserve(n_shots);
+    for (const Request& req : requests) {
+      prepare(model, req, attention, 0, stream);
+      seq.push_back(render(model, req, attention, stream));
+    }
+    return seq;
+  }
+
+  const plan::Settings eff_attn = apply_skip_reuse(effective_step_attention(requests[0], attention, true),
+                                                   model.buffers.skip_reuse);
+  const std::vector<EvalPoint> evals = eval_schedule(requests[0].sampler, requests[0].sigmas);
+  const int steps = int(requests[0].sigmas.size()) - 1;
+  const int eval_count = int(evals.size());
+
+  std::vector<BatchShotPlan> plans;
+  const std::size_t batch_bytes = measure_batch_arena_bytes(requests, eff_attn, plans);
+  Arena batch_arena;
+  prepare_batch_arena(batch_arena, batch_bytes);
+  Bump ba = Bump::over(batch_arena.at(0), batch_arena.capacity());
+
+  std::vector<detail::BatchShotView> views(n_shots);
+  std::vector<detail::StepHistory> hists(n_shots);
+  std::vector<Result> results(n_shots);
+  Buffers& b = model.buffers;
+  b.qkv_stats_valid.fill(false);
+  b.qkv_cfg_branch = 0;
+  const Buffers saved = b;
+  struct RestoreGuard {
+    Buffers& dst;
+    const Buffers& src;
+    ~RestoreGuard() noexcept { dst = src; }
+  } restore{b, saved};
+
+  TimerEvents timer;
+  for (std::size_t s = 0; s < n_shots; ++s) {
+    views[s].request = &requests[s];
+    carve_batch_shot(ba, plans[s], views[s]);
+    hists[s] = {views[s].res_prev, views[s].res_prev2};
+
+    b.x = views[s].x;
+    b.x_in = views[s].x_in;
+    b.denoised = views[s].denoised;
+    b.latents = views[s].latents;
+    b.h = views[s].h;
+    b.text = views[s].text;
+    b.cond_video = views[s].cond_video;
+    b.rope = views[s].rope;
+    b.plan_state = views[s].plan_state;
+    b.curve = views[s].curve;
+    b.ranges = views[s].ranges;
+    b.row_mod = views[s].row_mod;
+    b.video_head_t = views[s].video_head_t;
+    b.audio_head_t = views[s].audio_head_t;
+    b.timesteps = views[s].timesteps;
+    b.range_count = views[s].range_count;
+    b.row_mod_stride = views[s].row_mod_stride;
+    b.video_head_stride = views[s].video_head_stride;
+    b.audio_head_stride = views[s].audio_head_stride;
+
+    upload_request_inputs(model, requests[s], stream);
+    detail::init_render_tables(model, requests[s], eff_attn, stream);
+    const int text = detail::text_rows(requests[s]);
+    results[s].refiner_ms = timer.elapsed_ms(stream, [&] {
+      run_refiner(model, b.text_states, text, views[s].text, stream);
+    });
+  }
+
+  log("dit_batch", std::format("shots={} steps={} resident={}/{} batch_arena_mib={:.1f}",
+                               n_shots, steps, model.resident_blocks, block_count,
+                               double(batch_arena.capacity()) / (1024.0 * 1024.0)));
+
+  for (int step = 0; step < steps; ++step) {
+    perf::Range nvtx_step("dit_step_batch");
+    const EvalPoint& ev = evals[std::size_t(step)];
+    const double step_ms = timer.elapsed_ms(stream, [&] {
+      for (std::size_t s = 0; s < n_shots; ++s)
+        detail::mask_input_at(requests[s], views[s].latents, ev, views[s].x, views[s].x_in, stream);
+      detail::evaluate_batch(model, views, step, eval_count, ev, eff_attn, stream);
+      for (std::size_t s = 0; s < n_shots; ++s) {
+        mask_output(requests[s], views[s].latents, step, views[s].denoised, stream);
+        step_sampler_staged(requests[s], views[s].latents, step, views[s].denoised, hists[s].d1(step),
+                            hists[s].d2(step), views[s].x, stream, nullptr);
+        if (step + 1 < steps && history_count(requests[s].sampler) > 0)
+          hists[s].push(views[s].denoised, views[s].latents.floats, stream);
+      }
+    });
+    for (std::size_t s = 0; s < n_shots; ++s) results[s].step_ms.push_back(step_ms / double(n_shots));
+  }
+
+  {
+    gpu::StreamSyncGuard d2h_guard{stream};
+    for (std::size_t s = 0; s < n_shots; ++s) {
+      results[s].video.resize(plans[s].shape.video_floats);
+      CUDA_CHECK(cudaMemcpyAsync(results[s].video.data(), views[s].x, plans[s].shape.video_floats * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream));
+    }
+    plan::sync(model.plan);
+    if (model.ref_lora) model.ref_lora->sync();
+    gpu::sync_download(stream);
+    d2h_guard.dismiss();
+  }
+  return results;
 }
 
 Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {

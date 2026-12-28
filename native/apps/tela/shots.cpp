@@ -137,6 +137,11 @@ std::vector<ShotEntry> parse_shots_array(const nlohmann::json& arr, SpecPolicy p
       entry.chain = spec_obj[ck].get<bool>();
       spec_obj.erase(ck);
     }
+    if (policy == SpecPolicy::local_fs && spec_obj.contains("output") && spec_obj["output"].is_string()) {
+      const std::string out_p = spec_obj["output"].get<std::string>();
+      if (!out_p.empty()) entry.output = out_p;
+      spec_obj.erase("output");
+    }
     const auto special_ff = take_special_frame_token(spec_obj, ff_key, true);
     const auto special_lf = take_special_frame_token(spec_obj, lf_key, false);
     entry.has_refs = spec_obj.contains("ref") || spec_obj.contains("refs");

@@ -404,6 +404,24 @@ bool render_stream(tela_engine* engine, const tela_inputs& inputs, const RenderI
   }
 }
 
+std::vector<tela_outputs> render_batch(tela_engine* engine, std::span<const tela_inputs> inputs) {
+  if (!engine) throw std::runtime_error("engine::render_batch: null engine");
+  std::lock_guard<std::mutex> api_lk(engine->api_mu);
+  {
+    std::lock_guard<std::mutex> meta_lk(engine->meta_mu);
+    engine->error.clear();
+  }
+  try {
+    std::vector<tela_outputs> outputs;
+    detail::render_batch(*engine, inputs, outputs);
+    return outputs;
+  } catch (const std::exception& failure) {
+    std::lock_guard<std::mutex> meta_lk(engine->meta_mu);
+    engine->error = failure.what();
+    throw;
+  }
+}
+
 const std::atomic<bool>* cancel_flag(const tela_engine* engine) noexcept {
   return engine ? &engine->cancelled : nullptr;
 }
@@ -583,6 +601,46 @@ void set(tela_engine& e, const char* const* options, int count) {
 
 void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
   render_stream(e, in, {}, out);
+}
+
+void render_batch(tela_engine& e, std::span<const tela_inputs> ins, std::vector<tela_outputs>& outs) {
+  ScopeGuard sync_status([&] { publish_residency_status(e); });
+  if (!e.is_ready || !e.pipeline)
+    throw std::runtime_error("the engine has no weights loaded: the last tela_set failed, set valid options again");
+  if (ins.empty()) {
+    outs.clear();
+    return;
+  }
+  if (e.upscaler_family) {
+    throw std::runtime_error("engine::render_batch: standalone upscaler chaining is not supported");
+  }
+  if (e.stream) CUDA_CHECK(cudaSetDevice(e.options.device));
+  const auto [prog_fn, prog_ctx] = snapshot_progress(e);
+  const CancelScope cancel_scope(e, e.pipeline.get());
+  e.progress_bands.reset();
+  e.pipeline->set_progress_tracker(&e.progress_bands);
+  ScopeGuard detach_progress_tracker([&] {
+    if (e.pipeline) e.pipeline->set_progress_tracker(nullptr);
+    e.progress_bands.reset();
+  });
+  if (e.needs_reconfigure) {
+    e.pipeline->configure(e.options, e.profile, e.stream, prog_fn, prog_ctx);
+    e.needs_reconfigure = false;
+  }
+  gpu::DutyScope duty_scope(e.options.gpu_limit);
+  perf::StrictFastpathScope strict_scope(e.options.is_strict_fastpath,
+                                         e.options.has_explicit_strict_fastpath || e.options.is_strict_fastpath);
+  perf::RunScope perf_run;
+  e.last_batch_results = e.pipeline->render_batch(ins, e.stream, prog_fn, prog_ctx);
+  const RenderMeta base_meta = e.pipeline->meta();
+  {
+    std::lock_guard<std::mutex> meta_lk(e.meta_mu);
+    e.last_meta = base_meta;
+  }
+  outs.resize(e.last_batch_results.size());
+  for (std::size_t i = 0; i < e.last_batch_results.size(); ++i) {
+    populate_outputs(e.last_batch_results[i], outs[i]);
+  }
 }
 
 void render_stream(tela_engine& e, const tela_inputs& in, const RenderIO& io, tela_outputs& out) {

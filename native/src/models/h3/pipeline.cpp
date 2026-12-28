@@ -842,6 +842,148 @@ class H3Pipeline final : public engine::Pipeline {
     return out;
   }
 
+  std::vector<engine::RenderResult> render_batch(std::span<const tela_inputs> ins, cudaStream_t stream,
+                                                 tela_progress_fn fn, void* ctx) override {
+    if (!is_ready_)
+      throw std::runtime_error("the engine has no weights loaded: the last tela_set failed, set valid options again");
+    const std::size_t count = ins.size();
+    const bool can_batch =
+        count >= 2 && options_.first_frame.empty() && options_.last_frame.empty() && options_.refmods.empty() &&
+        options_.dwd_adapter.empty() && options_.capture_hessians.empty() && options_.canvas.empty() &&
+        options_.controlnet.empty() && !options_.latent_upscaler.active() && options_.guide_clips.empty() &&
+        !options_.skips_decode() && options_.stop_after_step == 0 && options_.spectral.mode == spectral::Mode::off &&
+        options_.save_request.empty() &&
+        std::all_of(ins.begin(), ins.end(), [&](const tela_inputs& in) {
+          const int f = (in.frames == 0 && !model_.weights.has_audio) ? 1 : in.frames;
+          const float cfg = in.cfg_scale > 0.f ? in.cfg_scale : options_.cfg_scale;
+          return !in.request && f == 1 && cfg <= 1.0f && in.guide_count == 0 && !in.guide && !in.audio &&
+                 in.audio_ref_count == 0;
+        });
+    if (!can_batch) {
+      std::vector<engine::RenderResult> seq;
+      seq.reserve(count);
+      for (const tela_inputs& in : ins) seq.push_back(render(in, stream, fn, ctx));
+      return seq;
+    }
+
+    for (const tela_inputs& in : ins) models::h3::check_inputs(in);
+    const auto start = Clock::now();
+    std::vector<RenderState> states(count);
+    std::vector<engine::RenderResult> outs(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      RenderState& s = states[i];
+      s.eff = ins[i];
+      s.relay.cancel = cancel_flag_;
+      s.eff_pack = options_.pack;
+      s.eff_attn = effective_attention(options_);
+      if (s.eff.frames == 0 && !model_.weights.has_audio) s.eff.frames = 1;
+      if (s.eff.cfg_scale <= 0.f && options_.cfg_scale > 0.f) s.eff.cfg_scale = options_.cfg_scale;
+      if (!s.eff.prompt_neg && !options_.prompt_neg.empty()) s.eff.prompt_neg = options_.prompt_neg.c_str();
+      s.eff_pack.audio_mode = engine::AudioMode::none;
+    }
+
+    engine::Codecs& codecs = ensure_codecs(stream);
+    stop_text_prefault();
+    {
+      perf::Range nvtx_encode("encode");
+      for (std::size_t i = 0; i < count; ++i) {
+        if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
+        models::h3::resolve_inputs(options_, model_, states[i]);
+        models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, states[i], outs[i]);
+        states[i].dit_peak_bytes =
+            std::max(states[i].dit_peak_bytes, engine::current_vram_used_bytes(options_.device));
+      }
+    }
+
+    ensure_dit_loaded(stream, fn, ctx);
+
+    std::vector<model::Request> requests;
+    requests.reserve(count);
+    std::size_t max_stage_bytes = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+      requests.push_back(states[i].request);
+      max_stage_bytes = std::max(
+          max_stage_bytes,
+          codecs.decode_scratch_bytes(states[i].request.video_t, states[i].request.video_h,
+                                      states[i].request.video_w, states[i].request.audio_t,
+                                      states[i].eff_pack.audio_mode, states[i].eff_pack.audio_window,
+                                      states[i].eff_pack.is_lock_video));
+    }
+
+    auto mark = Clock::now();
+    model::prepare_batch(model_, requests, states[0].eff_attn, max_stage_bytes, stream);
+    gpu::sync_setup(stream);
+    const double restore_ms = since_ms(mark);
+
+    mark = Clock::now();
+    std::vector<model::Result> dit_results = model::render_batch(model_, requests, states[0].eff_attn, stream);
+    const double sample_ms = since_ms(mark);
+    const std::size_t dit_peak = std::max(mapped_vram_bytes(model_), engine::current_vram_used_bytes(options_.device));
+
+    if (options_.is_oneshot) {
+      if (stream) gpu::sync_setup(stream);
+      clear_model_state(model_, false);
+      is_ready_ = false;
+      log("decode", "released DiT heap/VRAM before batch decode (oneshot)");
+    } else if (max_stage_bytes > model_.arena.capacity()) {
+      models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, max_stage_bytes,
+                              std::size_t(256) << 20, "decode_vram");
+    }
+    models::h3::release_dit_host_pins(model_, stream);
+
+    {
+      ScopeGuard finish_decode{[&] { codecs.finish_decode(); }};
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto dec_mark = Clock::now();
+        engine::Decoded decoded;
+        {
+          perf::Range nvtx_vae("vae_decode");
+          engine::MemoryFrameSink mem_sink;
+          models::h3::CanvasCompositeSink comp_sink(mem_sink, states[i].canvas, options_.mask, nullptr);
+          decoded = codecs.decode(dit_results[i], states[i].request, states[i].eff, states[i].geometry, model_.arena,
+                                  stream, states[i].eff_pack.audio_mode, states[i].eff_pack.audio_window, false,
+                                  &comp_sink, cancel_flag_);
+          decoded.width = comp_sink.out_width();
+          decoded.height = comp_sink.out_height();
+          decoded.frame_count = comp_sink.out_frames();
+          decoded.frames = std::move(mem_sink.frames());
+        }
+        outs[i].decode_ms = since_ms(dec_mark);
+        outs[i].restore_ms = (i == 0) ? restore_ms : 0.0;
+        outs[i].sample_ms = sample_ms / double(count);
+        outs[i].peak_bytes =
+            std::max({dit_peak, mapped_vram_bytes(model_), engine::current_vram_used_bytes(options_.device)});
+        outs[i].frames = std::move(decoded.frames);
+        outs[i].frame_count = decoded.frame_count;
+        outs[i].width = decoded.width;
+        outs[i].height = decoded.height;
+        outs[i].fps = (outs[i].frame_count > 1 || model_.weights.has_audio) ? 24.f : 0.f;
+        outs[i].audio = std::move(decoded.audio);
+        outs[i].audio_rate = decoded.audio_rate;
+        outs[i].latent = std::move(dit_results[i].video);
+        outs[i].latent_c = model::latent_channels;
+        outs[i].latent_t = states[i].request.video_t;
+        outs[i].latent_h = states[i].request.video_h;
+        outs[i].latent_w = states[i].request.video_w;
+        outs[i].step_ms = std::move(dit_results[i].step_ms);
+      }
+    }
+    if (!options_.is_oneshot && model_.profile.residency == gpu::Residency::park) park_heaps(model_, stream);
+
+    double sum_prompt = 0.0, sum_sheet = 0.0, sum_pack = 0.0, sum_decode = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+      sum_prompt += states[i].prompt_ms;
+      sum_sheet += states[i].sheet_ms;
+      sum_pack += outs[i].pack_ms;
+      sum_decode += outs[i].decode_ms;
+    }
+    log("batch_stages",
+        std::format("count={} prompt_ms={:.1f} sheet_ms={:.1f} pack_ms={:.1f} restore_ms={:.1f} "
+                    "sample_ms={:.1f} decode_ms={:.1f} total_ms={:.1f}",
+                    count, sum_prompt, sum_sheet, sum_pack, restore_ms, sample_ms, sum_decode, since_ms(start)));
+    return outs;
+  }
+
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_flag_ = flag; }
   void set_progress_tracker(engine::ProgressBandTracker* tracker) noexcept override { progress_tracker_ = tracker; }
 

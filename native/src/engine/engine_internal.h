@@ -25,6 +25,7 @@ struct tela_engine {
   void* progress_ctx = nullptr;
   std::string error;
   tela::engine::RenderResult last_result;
+  std::vector<tela::engine::RenderResult> last_batch_results;
   tela::engine::RenderMeta last_meta;
   tela_output_spec last_spec{};
   tela::engine::PreviewMode cached_preview = tela::engine::PreviewMode::auto_;
@@ -70,6 +71,7 @@ tela_engine* open(const char* const* options, int count, tela_progress_fn fn, vo
 void set(tela_engine& e, const char* const* options, int count);
 void render(tela_engine& e, const tela_inputs& in, tela_outputs& out);
 void render_stream(tela_engine& e, const tela_inputs& in, const RenderIO& io, tela_outputs& out);
+void render_batch(tela_engine& e, std::span<const tela_inputs> ins, std::vector<tela_outputs>& outs);
 void free_vram(tela_engine& e);
 void quantize_checkpoint(const char* const* options, int count, const char* out_path, tela_progress_fn fn, void* ctx);
 

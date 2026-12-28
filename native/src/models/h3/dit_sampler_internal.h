@@ -109,4 +109,32 @@ void mask_input_at(const Request& request, const Latents& latents, const EvalPoi
 void init_text_tables(Model& model, int n_text, cudaStream_t stream);
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
 
+struct BatchShotView {
+  const Request* request = nullptr;
+  float* x = nullptr;
+  float* x_in = nullptr;
+  float* denoised = nullptr;
+  float* res_prev = nullptr;
+  float* res_prev2 = nullptr;
+  Latents latents{};
+  __nv_bfloat16* h = nullptr;
+  __nv_bfloat16* text = nullptr;
+  float* cond_video = nullptr;
+  __nv_bfloat16* rope = nullptr;
+  void* plan_state = nullptr;
+  float* curve = nullptr;
+  norm::Range* ranges = nullptr;
+  std::int32_t* row_mod = nullptr;
+  std::int32_t* video_head_t = nullptr;
+  std::int32_t* audio_head_t = nullptr;
+  int timesteps = 0;
+  int range_count = 0;
+  int row_mod_stride = 0;
+  int video_head_stride = 0;
+  int audio_head_stride = 0;
+};
+
+void evaluate_batch(Model& model, std::span<const BatchShotView> shots, int eval_idx, int eval_count,
+                    const EvalPoint& eval, const plan::Settings& attention, cudaStream_t stream);
+
 }

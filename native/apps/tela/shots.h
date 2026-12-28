@@ -27,6 +27,7 @@ struct ShotEntry {
   std::optional<bool> chain;
   bool has_seed = false;
   bool has_cfg = false;
+  std::optional<std::string> output;
 };
 
 struct ShotFrames {

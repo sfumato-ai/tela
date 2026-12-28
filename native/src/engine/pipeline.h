@@ -223,6 +223,13 @@ struct Pipeline {
     }
     return render(in, stream, fn, ctx);
   }
+  virtual std::vector<RenderResult> render_batch(std::span<const tela_inputs> ins, cudaStream_t stream,
+                                                 tela_progress_fn fn, void* ctx) {
+    std::vector<RenderResult> results;
+    results.reserve(ins.size());
+    for (const tela_inputs& in : ins) results.push_back(render(in, stream, fn, ctx));
+    return results;
+  }
   virtual void free_vram(cudaStream_t stream) = 0;
   virtual void release_vram(cudaStream_t stream) noexcept = 0;
   virtual void set_cancel_flag(const std::atomic<bool>* flag) noexcept { (void)flag; }

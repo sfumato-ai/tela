@@ -5,6 +5,8 @@
 #include "models/h3/pack.h"
 #include "models/h3/stages.h"
 #include "serve.h"
+#include "engine/options.h"
+#include "shots.h"
 #include <httplib.h>
 
 #include <algorithm>
@@ -904,6 +906,23 @@ void test_serve_multishot_reset_matrix_540() {
   std::printf("#540 serve multi-shot reset 100x matrix + live HTTP test ok\n");
 }
 
+void test_render_batch_guards_and_shot_output_policy() {
+  require_err("render_batch(nullptr)", check::error_of([] { (void)engine::render_batch(nullptr, {}); }), "null engine");
+
+  const nlohmann::json arr = nlohmann::json::array({
+      {{"prompt", "anchor A"}, {"frames", 1}, {"output", "anchor_a.png"}},
+      {{"prompt", "anchor B"}, {"frames", 1}, {"output", ""}},
+  });
+  const std::vector<cli::ShotEntry> local_shots = cli::parse_shots_array(arr, cli::SpecPolicy::local_fs);
+  require(local_shots.size() == 2, "local_fs parses 2 shots");
+  require(local_shots[0].output.has_value() && *local_shots[0].output == "anchor_a.png",
+          "local_fs captures explicit per-shot output path");
+  require(!local_shots[1].output.has_value(), "local_fs ignores empty per-shot output path");
+
+  const std::string http_err = check::error_of([&] { (void)cli::parse_shots_array(arr, cli::SpecPolicy::http_upload); });
+  require(!http_err.empty(), "http_upload rejects per-shot output field instead of exposing local_fs path");
+}
+
 }
 
 int main() {
@@ -919,5 +938,6 @@ int main() {
     test_chinese_shots_inline_and_ref_help();
     test_shots_option_isolation();
     test_serve_multishot_reset_matrix_540();
+    test_render_batch_guards_and_shot_output_policy();
   });
 }
