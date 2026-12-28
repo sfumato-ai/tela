@@ -2,6 +2,7 @@
 
 #include "core/parse.h"
 #include "engine/media.h"
+#include "engine/inpaint.h"
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
@@ -103,6 +104,9 @@ struct Options {
   bool is_preload_codecs = false;
   bool is_oneshot = false;
   bool is_decode = true;
+  std::filesystem::path canvas;
+  MaskSpec mask;
+  float denoise = 1.0f;
   int steps = 0;
   float cfg_scale = 0.0f;
   std::string prompt_neg;

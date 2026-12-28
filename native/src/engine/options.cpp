@@ -25,6 +25,7 @@ using parse::fail;
 using parse::named;
 using parse::number;
 using parse::positive;
+using parse::set_opt_path;
 using parse::set_path;
 using parse::split;
 using parse::split_pair;
@@ -421,6 +422,14 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     apply_prompt_refs(opts, norm, value);
     return true;
   }
+  if (norm == "canvas") { set_opt_path(opts.canvas, norm, value); return true; }
+  if (norm == "mask") { opts.mask = inpaint::parse_mask_spec(norm, value); return true; }
+  if (norm == "denoise") {
+    const float d = number<float>(norm, value, value);
+    if (!(d > 0.f && d <= 1.f)) fail(norm, value, "must be in (0, 1]");
+    opts.denoise = d;
+    return true;
+  }
   return false;
 }
 
@@ -466,6 +475,11 @@ std::span<const OptionDef> option_defs() noexcept {
        false, true},
       {"control", OptionKind::media_input, HttpPolicy::upload_only},
       {"prompt-refs", OptionKind::text, HttpPolicy::deny},
+      // allow_latent_upload: canvas accepts a saved latent, mask never does (h3_av_latent asserts both)
+      {"canvas", OptionKind::media_input, HttpPolicy::upload_only, OptionRole::edit_canvas, nullptr, false,
+       false, false, true},
+      {"mask", OptionKind::media_input, HttpPolicy::upload_only, OptionRole::edit_mask},
+      {"denoise", OptionKind::number, HttpPolicy::allow},
   };
   return k_defs;
 }

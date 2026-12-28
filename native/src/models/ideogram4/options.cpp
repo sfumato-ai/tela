@@ -60,9 +60,6 @@ std::span<const engine::OptionDef> option_defs() noexcept {
   static constexpr OptionDef k_defs[] = {
       {.key = "vae", .kind = OptionKind::model_asset, .http = HttpPolicy::deny, .model_subdir = "vae"},
       {.key = "snapback", .kind = OptionKind::flag, .http = HttpPolicy::allow},
-      {.key = "canvas", .kind = OptionKind::media_input, .http = HttpPolicy::upload_only, .role = OptionRole::edit_canvas},
-      {.key = "mask", .kind = OptionKind::media_input, .http = HttpPolicy::upload_only, .role = OptionRole::edit_mask},
-      {.key = "denoise", .kind = OptionKind::number, .http = HttpPolicy::allow},
       {.key = "diff-diffusion", .kind = OptionKind::text, .http = HttpPolicy::allow},
       {.key = "facefix", .kind = OptionKind::flag, .http = HttpPolicy::allow},
   };
@@ -191,6 +188,9 @@ Options parse(const engine::Options& base) {
   }
   opts.megapixels = base.megapixels;
   opts.has_explicit_megapixels = base.has_explicit_megapixels;
+  opts.canvas = base.canvas;
+  opts.mask = base.mask;
+  opts.denoise = base.denoise;
   for (const std::string& raw : base.extra) {
     const parse::OptionPair pair = split_pair(raw);
     const std::string_view key = pair.key;
@@ -200,20 +200,12 @@ Options parse(const engine::Options& base) {
       opts.vae = parse::path_from_utf8(value);
     } else if (key == "snapback") {
       opts.snapback = toggle("snapback", value);
-    } else if (key == "canvas") {
-      parse::set_opt_path(opts.canvas, key, value);
-    } else if (key == "mask") {
-      opts.mask = engine::inpaint::parse_mask_spec(key, value);
-    } else if (key == "denoise") {
-      const float d = parse::number<float>(key, value, value);
-      if (!(d > 0.f && d <= 1.f)) fail(key, value, "must be in (0, 1]");
-      opts.denoise = d;
     } else if (key == "diff-diffusion") {
       opts.diff_diffusion = engine::inpaint::parse_diff_diffusion(key, value);
     } else if (key == "facefix") {
       opts.is_facefix = toggle(key, value);
     } else {
-      fail(key, value, "unsupported Ideogram 4.6 option (allowed: vae, snapback, canvas, mask, denoise, diff-diffusion, facefix)");
+      fail(key, value, "unsupported Ideogram 4.6 option (allowed: vae, snapback, diff-diffusion, facefix)");
     }
   }
   return opts;

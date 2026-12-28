@@ -215,10 +215,13 @@ void run() {
       "quant=vae-video-dec=int8",
       "lora=r.safetensors:0.5:ref",
   });
+  // `--canvas`, `--mask` and `--denoise` are read by two families now, so they are parsed here
+  // rather than handed to one as an opaque string -- which is what keeps them out of `extra`.
+  require(with_h3.canvas == "a.png", "canvas parsed into opts.canvas");
+  require(with_h3.mask.path == "m.png", "mask parsed into opts.mask");
+  require(std::fabs(with_h3.denoise - 0.7f) < 1e-6f, "denoise parsed into opts.denoise");
+
   const std::vector<std::string> expected_extra = {
-      "canvas=a.png",
-      "mask=m.png",
-      "denoise=0.7",
       "knots=1,0.5,0",
       "spark=on",
       "quant=vae-video-dec=int8",

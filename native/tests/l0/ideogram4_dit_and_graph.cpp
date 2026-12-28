@@ -5,6 +5,7 @@
 #include "core/cuda_raii.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
+#include "engine/inpaint.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -814,12 +815,10 @@ void test_pipeline_inpaint_and_tight_budget_serve() {
   base.checkpoint = dit_p;
   base.text_encoder = te_p;
   base.tokenizer = check::repo("native/assets/qwen2-tokenizer");
-  base.extra = {
-      "vae=" + vae_p.string(),
-      "canvas=" + canvas_p.string(),
-      "mask=" + mask_p.string(),
-      "denoise=0.85",
-  };
+  base.extra = {"vae=" + vae_p.string()};
+  base.canvas = canvas_p;
+  base.mask = engine::inpaint::parse_mask_spec("mask", mask_p.string());
+  base.denoise = 0.85f;
   base.steps = 4;
   base.is_oneshot = false;
   base.vram_budget_bytes = std::size_t(1100) << 20;
@@ -856,13 +855,10 @@ void test_pipeline_inpaint_and_tight_budget_serve() {
   require(inside_changed > 0, "masked inpaint modifies masked interior pixels");
   const std::size_t vram_after_r1 = pipe->vram_mapped_bytes();
 
-  base.extra = {
-      "vae=" + vae_p.string(),
-      "canvas=" + canvas_p.string(),
-      "mask=" + mask_p.string() + ":feather=8",
-      "denoise=0.85",
-      "diff-diffusion=auto",
-  };
+  base.extra = {"vae=" + vae_p.string(), "diff-diffusion=auto"};
+  base.canvas = canvas_p;
+  base.mask = engine::inpaint::parse_mask_spec("mask", mask_p.string() + ":feather=8");
+  base.denoise = 0.85f;
   pipe->configure(base, profile, st.get(), nullptr, nullptr);
   const engine::RenderResult r2 = pipe->render(in, st.get(), nullptr, nullptr);
   require(r2.width == W && r2.height == H && r2.frames.size() == canvas_rgb.size(),
@@ -880,11 +876,10 @@ void test_pipeline_inpaint_and_tight_budget_serve() {
   require(pipe->vram_mapped_bytes() <= vram_after_r1 + (std::size_t(4) << 20),
           "consecutive tight-budget inpaint serve reqs do not leak VRAM");
 
-  base.extra = {
-      "vae=" + vae_p.string(),
-      "canvas=" + canvas_p.string(),
-      "denoise=0.7",
-  };
+  base.extra = {"vae=" + vae_p.string()};
+  base.canvas = canvas_p;
+  base.mask = {};
+  base.denoise = 0.7f;
   pipe->configure(base, profile, st.get(), nullptr, nullptr);
   const engine::RenderResult r3 = pipe->render(in, st.get(), nullptr, nullptr);
   require(r3.width == W && r3.height == H && r3.frames.size() == canvas_rgb.size(),
@@ -894,6 +889,9 @@ void test_pipeline_inpaint_and_tight_budget_serve() {
           "unmasked img2img req 3 does not leak VRAM");
 
   base.extra = {"vae=" + vae_p.string()};
+  base.canvas.clear();
+  base.mask = {};
+  base.denoise = 1.f;
   pipe->configure(base, profile, st.get(), nullptr, nullptr);
   tela_inputs t2i_in = in;
   t2i_in.width = W;
