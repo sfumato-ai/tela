@@ -378,6 +378,43 @@ void run_real_checkpoint_smoke(const fs::path& ckpt, const fs::path& tok_dir, co
     const double rms = check_finite_rms(states, t.ids.size() * std::size_t(cfg.hidden), label);
     std::printf("  [PASS] %-14s multimodal (vblocks=%d vhidden=%d vhd=%d) rows=%zu rms=%.3f\n", label,
                 cfg.vision_blocks, cfg.vision_hidden, cfg.vision_head_dim, t.ids.size(), rms);
+
+    // One tap on the last layer is the pass `encode` runs, so the two must agree on the rows a
+    // picture owns -- the only thing that catches a tap that quietly skipped the vision tower.
+    const int last_layer = cfg.layers - 1;
+    const auto tapped = te::encode_taps(*enc,
+                                        {.ids = t.ids,
+                                         .positions = t.positions,
+                                         .pictures = std::span(&pic, 1),
+                                         .grids = t.grids,
+                                         .vision_spans = std::span(&vspan, 1),
+                                         .tap_layers = std::span(&last_layer, 1),
+                                         .apply_final_norm_on_last = true},
+                                        stream);
+    require(tapped.size() == states.size(), std::string(label) + ": one tap returns one layer of rows");
+    double num = 0.0, den = 0.0, worst = 0.0;
+    for (std::size_t i = 0; i < states.size(); ++i) {
+      const double a = bf(states[i]), b = bf(tapped[i]);
+      num += (a - b) * (a - b);
+      den += a * a;
+      worst = std::max(worst, std::abs(a - b));
+    }
+    const double rel_l2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    require(rel_l2 < 1e-6, std::string(label) + ": encode_taps last layer matches encode (rel_l2=" +
+                               std::to_string(rel_l2) + ")");
+    std::size_t vision_rows = 0;
+    for (int r = vspan.first; r < vspan.second; ++r) {
+      double row_ss = 0.0;
+      for (int c = 0; c < cfg.hidden; ++c) {
+        const double v = bf(tapped[std::size_t(r) * cfg.hidden + c]);
+        row_ss += v * v;
+      }
+      if (row_ss > 0.0) ++vision_rows;
+    }
+    require(vision_rows == std::size_t(vspan.second - vspan.first),
+            std::string(label) + ": every tapped vision row carries a patch, not a zeroed embedding");
+    std::printf("  [PASS] %-14s taps vs encode rel_l2=%.3e worst=%.3e vision_rows=%zu\n", label, rel_l2, worst,
+                vision_rows);
   }
   require(Pinned::total_pinned_bytes() == pins_before,
           std::string(label) + ": pinned bytes leaked after multimodal Encoder close");
