@@ -178,6 +178,7 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .step_curve_ptr = reinterpret_cast<std::uintptr_t>(b.step_curve),
       .step_ranges_ptr = reinterpret_cast<std::uintptr_t>(b.step_ranges),
       .step_row_mod_ptr = reinterpret_cast<std::uintptr_t>(b.row_mod ? b.step_row_mod : nullptr),
+      .step_sigma_ptr = reinterpret_cast<std::uintptr_t>(b.step_sigma),
       .qkv_stats_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_stats),
       .qkv_v_peak_next_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_v_peak_next),
       .liteca_w_ptr = (liteca && liteca->cache) ? liteca->cache->w_ptr() : 0,
@@ -246,8 +247,9 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (model.ref_lora != nullptr && ref_end > ref_begin) return {false, k_off_ref_lora};
 
   const Buffers& b = model.buffers;
-  if (b.step_curve == nullptr || b.step_ranges == nullptr || b.timesteps <= 0 || b.range_count <= 0 ||
-      b.range_count > b.step_ranges_cap || (b.row_mod != nullptr && b.step_row_mod == nullptr)) {
+  if (b.step_curve == nullptr || b.step_ranges == nullptr || b.step_sigma == nullptr || b.timesteps <= 0 ||
+      b.range_count <= 0 || b.range_count > b.step_ranges_cap ||
+      (b.row_mod != nullptr && b.step_row_mod == nullptr)) {
     return {false, perf::k_off_no_staging};
   }
 

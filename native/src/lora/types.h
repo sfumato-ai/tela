@@ -3,6 +3,7 @@
 #include "core/safetensors.h"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -50,11 +51,7 @@ struct BlockMask {
   constexpr int highest() const noexcept {
     if (!active) return -1;
     for (int word = 3; word >= 0; --word) {
-      const std::uint64_t w = bits[std::size_t(word)];
-      if (w == 0) continue;
-      for (int bit = 63; bit >= 0; --bit) {
-        if ((w & (std::uint64_t{1} << bit)) != 0) return word * 64 + bit;
-      }
+      if (const std::uint64_t w = bits[std::size_t(word)]; w != 0) return word * 64 + 63 - std::countl_zero(w);
     }
     return -1;
   }

@@ -131,6 +131,34 @@ struct DownArgs {
   bool zero_inactive;
 };
 
+struct DownDest {
+  __nv_bfloat16* dst;
+  int ld;
+  int dc;
+  float scale;
+  int fi;
+};
+
+__device__ __forceinline__ DownDest resolve_down_dest(const DownArgs& args, int c) noexcept {
+  DownDest d{args.dst[0], args.packed_mid ? args.R_tot : args.rank[0], c, args.scale[0], 0};
+  if (args.count > 1 && c >= args.r_off[1]) {
+    if (args.count <= 2 || c < args.r_off[2]) {
+      d.fi = 1;
+      d.scale = args.scale[1];
+      if (!args.packed_mid) { d.dst = args.dst[1]; d.ld = args.rank[1]; d.dc = c - args.r_off[1]; }
+    } else if (args.count <= 3 || c < args.r_off[3]) {
+      d.fi = 2;
+      d.scale = args.scale[2];
+      if (!args.packed_mid) { d.dst = args.dst[2]; d.ld = args.rank[2]; d.dc = c - args.r_off[2]; }
+    } else {
+      d.fi = 3;
+      d.scale = args.scale[3];
+      if (!args.packed_mid) { d.dst = args.dst[3]; d.ld = args.rank[3]; d.dc = c - args.r_off[3]; }
+    }
+  }
+  return d;
+}
+
 template <linear::Input In, int MaxN>
 __global__ void __launch_bounds__(256, MaxN <= 64 ? 3 : 2)
 lora_down_multi_kernel(DownArgs args) {
@@ -155,28 +183,17 @@ lora_down_multi_kernel(DownArgs args) {
     }
   }
   if (tile_active == 0u) {
+    kernels::pdl_wait();
     if (args.zero_inactive) {
-      kernels::pdl_wait();
       const int r0 = bm + wm * 16 + gid, r1 = r0 + 8;
       const __nv_bfloat162 zero2 = __floats2bfloat162_rn(0.f, 0.f);
 #pragma unroll
       for (int ni = 0; ni < kN8; ++ni) {
         const int c = bn + wn * kNPerWarp + ni * 8 + t4 * 2;
         if (c >= args.R_tot) continue;
-        __nv_bfloat16* dst = args.dst[0];
-        int ld = args.packed_mid ? args.R_tot : args.rank[0];
-        int dc = c;
-        if (args.count > 1 && c >= args.r_off[1]) {
-          if (args.count <= 2 || c < args.r_off[2]) {
-            if (!args.packed_mid) { dst = args.dst[1]; ld = args.rank[1]; dc = c - args.r_off[1]; }
-          } else if (args.count <= 3 || c < args.r_off[3]) {
-            if (!args.packed_mid) { dst = args.dst[2]; ld = args.rank[2]; dc = c - args.r_off[2]; }
-          } else {
-            if (!args.packed_mid) { dst = args.dst[3]; ld = args.rank[3]; dc = c - args.r_off[3]; }
-          }
-        }
-        if (r0 < args.M) *reinterpret_cast<__nv_bfloat162*>(dst + std::size_t(r0) * ld + dc) = zero2;
-        if (r1 < args.M) *reinterpret_cast<__nv_bfloat162*>(dst + std::size_t(r1) * ld + dc) = zero2;
+        const DownDest d = resolve_down_dest(args, c);
+        if (r0 < args.M) *reinterpret_cast<__nv_bfloat162*>(d.dst + std::size_t(r0) * d.ld + d.dc) = zero2;
+        if (r1 < args.M) *reinterpret_cast<__nv_bfloat162*>(d.dst + std::size_t(r1) * d.ld + d.dc) = zero2;
       }
     }
     kernels::pdl_launch_dependents();
@@ -316,33 +333,14 @@ lora_down_multi_kernel(DownArgs args) {
   for (int ni = 0; ni < kN8; ++ni) {
     const int c = bn + wn * kNPerWarp + ni * 8 + t4 * 2;
     if (c >= args.R_tot) continue;
-    int fi = 0;
-    float sc = args.scale[0];
-    __nv_bfloat16* dst = args.dst[0];
-    int ld = args.packed_mid ? args.R_tot : args.rank[0];
-    int dc = c;
-    if (args.count > 1 && c >= args.r_off[1]) {
-      if (args.count <= 2 || c < args.r_off[2]) {
-        fi = 1;
-        sc = args.scale[1];
-        if (!args.packed_mid) { dst = args.dst[1]; ld = args.rank[1]; dc = c - args.r_off[1]; }
-      } else if (args.count <= 3 || c < args.r_off[3]) {
-        fi = 2;
-        sc = args.scale[2];
-        if (!args.packed_mid) { dst = args.dst[2]; ld = args.rank[2]; dc = c - args.r_off[2]; }
-      } else {
-        fi = 3;
-        sc = args.scale[3];
-        if (!args.packed_mid) { dst = args.dst[3]; ld = args.rank[3]; dc = c - args.r_off[3]; }
-      }
-    }
-    const bool fi_active = (active_mask & (1u << fi)) != 0u;
+    const DownDest d = resolve_down_dest(args, c);
+    const bool fi_active = (active_mask & (1u << d.fi)) != 0u;
     if (r0 < args.M)
-      *reinterpret_cast<__nv_bfloat162*>(dst + std::size_t(r0) * ld + dc) =
-          fi_active ? __floats2bfloat162_rn(acc[ni][0] * sc, acc[ni][1] * sc) : zero2;
+      *reinterpret_cast<__nv_bfloat162*>(d.dst + std::size_t(r0) * d.ld + d.dc) =
+          fi_active ? __floats2bfloat162_rn(acc[ni][0] * d.scale, acc[ni][1] * d.scale) : zero2;
     if (r1 < args.M)
-      *reinterpret_cast<__nv_bfloat162*>(dst + std::size_t(r1) * ld + dc) =
-          fi_active ? __floats2bfloat162_rn(acc[ni][2] * sc, acc[ni][3] * sc) : zero2;
+      *reinterpret_cast<__nv_bfloat162*>(d.dst + std::size_t(r1) * d.ld + d.dc) =
+          fi_active ? __floats2bfloat162_rn(acc[ni][2] * d.scale, acc[ni][3] * d.scale) : zero2;
   }
 }
 
@@ -394,7 +392,10 @@ lora_up_epilogue_kernel(UpArgs args) {
   if (bm >= args.M || bn >= args.N) return;
 
   const unsigned active_mask = compute_active_mask(args.sigma_dev, args.sigma_lo, args.sigma_hi, args.count);
-  if (active_mask == 0u) return;
+  if (active_mask == 0u) {
+    kernels::pdl_wait();
+    return;
+  }
 
   const int tid = int(threadIdx.x);
   const int warp = tid >> 5, lane = tid & 31;

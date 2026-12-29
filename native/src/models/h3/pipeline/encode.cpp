@@ -737,6 +737,9 @@ WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model&
       .has_slg = pack.guidance.has_slg(),
       .has_keyframe_until = pack.keyframe_until > 0.f && (g.has_keyframes() || has_cond_guides),
       .has_heterogeneous_mask = pack.has_audio_window() || has_mask_guides || !opts.mask.empty(),
+      .has_sigma_lora = std::any_of(opts.loras.begin(), opts.loras.end(), [](const lora::File& f) {
+        return f.apply == lora::Apply::branch && f.strength != 0.f && f.sigma.active();
+      }),
   };
   return plan_windows_for_attention(
       g.video_t, g.audio_t, g.total_ref_audio_t(), opts.window_frames, opts.window_overlap, cache_check, attn,

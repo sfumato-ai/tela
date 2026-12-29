@@ -152,18 +152,6 @@ bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, s
 
 void set_sigma(float* dst, float val, cudaStream_t stream);
 
-struct SigmaSlot {
-  float* dev = nullptr;
-  float value = 0.f;
-
-  void bind(float* slot) noexcept { dev = slot; }
-  void set(float sigma, cudaStream_t stream) {
-    value = sigma;
-    if (dev) set_sigma(dev, sigma, stream);
-  }
-  const float* device() const noexcept { return dev; }
-};
-
 void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaStream_t stream,
           void* scratch = nullptr, std::size_t scratch_bytes = 0);
 std::uint32_t seed_of(std::string_view key);
