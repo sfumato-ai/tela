@@ -60,6 +60,7 @@ using models::h3::ConfigureSnapshot;
 using models::h3::ProgressRelay;
 using models::h3::RenderState;
 using models::h3::WeightAction;
+using models::h3::effective_attention;
 using models::h3::since_ms;
 
 struct ConfigureStage {
@@ -109,15 +110,6 @@ bool same_codecs(const model::Options& a, const model::Options& b) {
          a.vae_decode_precision == b.vae_decode_precision && a.text_precision == b.text_precision &&
          a.vram_budget_bytes == b.vram_budget_bytes && a.ram_budget_bytes == b.ram_budget_bytes &&
          a.spill_dir == b.spill_dir;
-}
-
-plan::Settings effective_attention(const model::Options& options) {
-  plan::Settings s = options.attention;
-  if (options.codec_opsd.mode == engine::RefTokensMode::pcrg && s.reuse_blocks == 0 && !s.reuse_explicit &&
-      s.step_cache != plan::StepCache::liteca) {
-    s.step_cache = plan::StepCache::reuse, s.reuse_blocks = model::block_count, s.reuse_anchor = 0, s.reuse_adaptive = false;
-  }
-  return s;
 }
 
 std::string identity_of(const model::Options& o) {
@@ -1284,7 +1276,7 @@ class H3Pipeline final : public engine::Pipeline {
             ? 0
             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                    s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window,
-                                                   s.eff_pack.is_lock_video);
+                                                   s.eff_pack.is_lock_video, model_.arena.capacity());
     if (!s.wplan.is_windowed())
       model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
     else
@@ -1359,7 +1351,8 @@ class H3Pipeline final : public engine::Pipeline {
     const std::size_t decode_scratch =
         dit_res.dwd_frames.empty()
             ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
-                                          s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video)
+                                          s.eff_pack.audio_mode, s.eff_pack.audio_window, s.eff_pack.is_lock_video,
+                                          model_.arena.capacity())
             : ((s.eff_pack.needs_audio_decode() && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
     if (options_.is_oneshot) model_.liteca_cache.reset();
     std::size_t decode_host_need = 0;

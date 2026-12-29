@@ -681,9 +681,27 @@ void check_inputs(const tela_inputs& in) {
     throw std::runtime_error("inputs: cfg_scale must be finite and >= 0");
 }
 
-engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
-                                   std::span<const engine::RefModBlock> refmods, plan::Settings& attn, int steps,
-                                   float cfg_scale, bool has_dwd) {
+WindowPlanChoice plan_windows_for_attention(
+    int total_video_t, int total_audio_t, int total_ref_audio_t, int window_frames, int window_overlap,
+    const model::StepCacheCheck& cache_check, const plan::Settings& attn,
+    const std::function<engine::WindowFit(int, const plan::Settings&)>& fit_for) {
+  const plan::Settings fit_attn = model::effective_step_attention(cache_check, attn, false);
+  const plan::Settings bare_attn = model::windowed_attention(fit_attn);
+  engine::WindowFitFn bare_fn;
+  if (!(bare_attn == fit_attn)) {
+    bare_fn = [&](int win_t) { return fit_for(win_t, bare_attn); };
+  }
+  engine::WindowPlan plan = engine::plan_windows(
+      total_video_t, total_audio_t, total_ref_audio_t, window_frames, window_overlap,
+      [&](int win_t) { return fit_for(win_t, fit_attn); }, std::move(bare_fn));
+  const bool dropped = plan.dropped_step_cache;
+  return {std::move(plan), dropped ? model::windowed_attention(attn) : attn, dropped};
+}
+
+WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
+                                 const engine::PackSettings& pack, std::span<const engine::RefModBlock> refmods,
+                                 const plan::Settings& attn, int steps, float cfg_scale, bool has_dwd,
+                                 bool has_early_stop) {
   std::size_t deferred_dit_bytes = 0;
   if (model.heap.used() == 0) {
     constexpr std::size_t k_inner = std::size_t(model::heads) * model::head_dim;
@@ -704,34 +722,41 @@ engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Mode
           deferred_dit_bytes, model::controlnet::estimate_bytes(opts.controlnet.path, model.profile.precision.weights));
     }
   }
-  // The cache is only charged
-  // to a plan that will run it.
-  const auto plan_with = [&](const plan::Settings& a) {
-    return engine::plan_windows(
-        g.video_t, g.audio_t, g.total_ref_audio_t(), opts.window_frames, opts.window_overlap,
-        [&](int win_t) -> engine::WindowFit {
-          const engine::WindowTokenEstimate est =
-              engine::estimate_window_tokens(g, refmods, win_t, opts.guide_clips);
-          if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
-          const model::FitEstimate fe = model::estimate_fit(
-              model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
-              est.latent_floats, steps, a, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
-              model::guidance::workspace_bytes(opts.pack.guidance, est.latent_floats, cfg_scale > 1.0f) +
-                  deferred_dit_bytes);
-          return {fe.fits, fe.peak_bytes};
-        });
+  const bool has_cond_guides = std::any_of(opts.guide_clips.begin(), opts.guide_clips.end(),
+                                           [](const engine::GuideClipSpec& gc) { return gc.mode == engine::AnchorMode::cond; });
+  const bool has_mask_guides = std::any_of(opts.guide_clips.begin(), opts.guide_clips.end(),
+                                           [](const engine::GuideClipSpec& gc) { return gc.mode == engine::AnchorMode::mask; });
+  const model::StepCacheCheck cache_check{
+      .steps = steps,
+      .sampler = pack.sampler,
+      .has_dwd = has_dwd,
+      .has_early_stop = has_early_stop,
+      .has_control = !opts.controlnet.path.empty(),
+      .has_spectral = opts.spectral.active(),
+      .has_slg = pack.guidance.has_slg(),
+      .has_keyframe_until = pack.keyframe_until > 0.f && (g.has_keyframes() || has_cond_guides),
+      .has_heterogeneous_mask = pack.has_audio_window() || has_mask_guides || !opts.mask.empty(),
   };
-  engine::WindowPlan plan = plan_with(attn);
-  if (!plan.auto_windowed || attn.step_cache == plan::StepCache::off) return plan;
-  // Off when windowed anyway,
-  // so prefer fewer steps over it.
-  plan::Settings no_cache = attn;
-  no_cache.step_cache = plan::StepCache::off;
-  engine::WindowPlan without_cache = plan_with(no_cache);
-  if (without_cache.is_windowed()) return plan;
-  attn = no_cache;
-  log("[tela:perf]", "event=step_cache_drop reason=window_fit impact=step_cache_off");
-  return without_cache;
+  return plan_windows_for_attention(
+      g.video_t, g.audio_t, g.total_ref_audio_t(), opts.window_frames, opts.window_overlap, cache_check, attn,
+      [&](int win_t, const plan::Settings& probe_attn) -> engine::WindowFit {
+        const engine::WindowTokenEstimate est =
+            engine::estimate_window_tokens(g, refmods, win_t, opts.guide_clips);
+        if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
+        const model::FitEstimate fe = model::estimate_fit(
+            model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
+            est.latent_floats, steps, probe_attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
+            model::guidance::workspace_bytes(pack.guidance, est.latent_floats, cfg_scale > 1.0f) + deferred_dit_bytes);
+        return {fe.fits, fe.peak_bytes};
+      });
+}
+
+void commit_window_plan(RenderState& s, WindowPlanChoice choice) {
+  s.wplan = std::move(choice.plan);
+  if (choice.dropped_cache) {
+    s.eff_attn = choice.attn;
+    perf::state().note("step_cache_drop", "reason=window_fit impact=step_cache_off");
+  }
 }
 
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s) {
@@ -875,8 +900,9 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
   if (s.eff_pack.resume_step > 0 && s.eff_pack.resume_step >= steps)
     throw engine::ValidationError(
         std::format("resume-step={} must be < total steps ({})", s.eff_pack.resume_step, steps), "resume-step");
-  s.wplan = plan_h3_windows(opts, model, s.geometry, s.refmod_blocks, s.eff_attn, steps, s.eff.cfg_scale,
-                            !opts.dwd_adapter.empty() && !s.two_stage.active);
+  commit_window_plan(s, plan_h3_windows(opts, model, s.geometry, s.eff_pack, s.refmod_blocks, s.eff_attn, steps,
+                                        s.eff.cfg_scale, !opts.dwd_adapter.empty() && !s.two_stage.active,
+                                        stop_step > 0));
   if (opts.spectral.active()) {
     if (s.wplan.is_windowed()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
     model::coarse::check_shape(opts.spectral, s.geometry.video_t, s.geometry.height / model::latent_pixels,

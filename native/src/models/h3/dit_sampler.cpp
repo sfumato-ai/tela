@@ -1498,21 +1498,24 @@ bool has_heterogeneous_va_mask(const Request& request) noexcept {
 
 }
 
-plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable) {
+const char* liteca_disable_reason(const StepCacheCheck& check) noexcept {
+  if (check.steps < liteca::k_min_steps) return "too_few_steps";
+  if (check.has_spectral) return "spectral_trace";
+  if (check.has_keyframe_until) return "keyframe_until";
+  if (stage_count(check.sampler) > 1) return "multi_stage_sampler";
+  if (needs_step_noise(check.sampler)) return "stochastic_sampler";
+  if (check.has_slg) return "slg";
+  if (check.has_dwd || check.has_early_stop) return "dwd_or_early_stop";
+  if (check.has_control) return "controlnet";
+  if (check.has_heterogeneous_mask) return "heterogeneous_mask";
+  return nullptr;
+}
+
+plan::Settings effective_step_attention(const StepCacheCheck& check, const plan::Settings& attention,
+                                        bool log_disable) {
   plan::Settings out = attention;
   if (out.step_cache == plan::StepCache::liteca) {
-    const int steps = request.sigmas.size() >= 2 ? int(request.sigmas.size()) - 1 : 0;
-    const char* reason = nullptr;
-    if (steps < liteca::k_min_steps) reason = "too_few_steps";
-    else if (request.spectral.active()) reason = "spectral_trace";
-    else if (request.layout_no_kf.rows > 0) reason = "keyframe_until";
-    else if (stage_count(request.sampler) > 1) reason = "multi_stage_sampler";
-    else if (needs_step_noise(request.sampler)) reason = "stochastic_sampler";
-    else if (request.guidance.has_slg()) reason = "slg";
-    else if (!request.dwd_adapter.empty() || request.stop_after_step > 0) reason = "dwd_or_early_stop";
-    else if (!request.control_latent.empty()) reason = "controlnet";
-    else if (has_heterogeneous_va_mask(request)) reason = "heterogeneous_mask";
-
+    const char* reason = liteca_disable_reason(check);
     if (reason != nullptr) {
       out.step_cache = plan::StepCache::off;
       if (log_disable) perf::state().note("liteca_disable", reason);
@@ -1525,10 +1528,11 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
       if (log_disable && had_reuse) perf::state().note("liteca_reuse_off", "liteca disables ref_cache and reuse");
     }
   }
-  const bool spectral_on = request.spectral.active();
-  if (request.layout_no_kf.rows > 0 || spectral_on) {
-    const bool drop_step_cache = out.step_cache == plan::StepCache::reuse ||
-                                 (spectral_on && (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor));
+  if (check.has_keyframe_until || check.has_spectral) {
+    const bool drop_step_cache =
+        out.step_cache == plan::StepCache::reuse ||
+        (check.has_spectral &&
+         (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor));
     const bool dropped = out.ref_cache != plan::RefCache::off || out.reuse_blocks > 0 || drop_step_cache;
     out.ref_cache = plan::RefCache::off;
     out.ref_cache_mask = 0;
@@ -1536,9 +1540,11 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
     out.reuse_adaptive = false;
     if (drop_step_cache) out.step_cache = plan::StepCache::off;
     if (log_disable && dropped)
-      perf::state().note("dynamic_layout_cache_disable", spectral_on ? "spectral_trace disables ref_cache and reuse" : "keyframe_until disables ref_cache and reuse");
+      perf::state().note("dynamic_layout_cache_disable",
+                         check.has_spectral ? "spectral_trace disables ref_cache and reuse"
+                                            : "keyframe_until disables ref_cache and reuse");
   }
-  if (stage_count(request.sampler) > 1 &&
+  if (stage_count(check.sampler) > 1 &&
       (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor)) {
     out.step_cache = plan::StepCache::off;
     if (log_disable) {
@@ -1546,6 +1552,21 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
     }
   }
   return out;
+}
+
+plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention, bool log_disable) {
+  const StepCacheCheck check{
+      .steps = request.sigmas.size() >= 2 ? int(request.sigmas.size()) - 1 : 0,
+      .sampler = request.sampler,
+      .has_dwd = !request.dwd_adapter.empty(),
+      .has_early_stop = request.stop_after_step > 0,
+      .has_control = !request.control_latent.empty(),
+      .has_spectral = request.spectral.active(),
+      .has_slg = request.guidance.has_slg(),
+      .has_keyframe_until = request.layout_no_kf.rows > 0,
+      .has_heterogeneous_mask = has_heterogeneous_va_mask(request),
+  };
+  return effective_step_attention(check, attention, log_disable);
 }
 
 void mask_input(const Request& request, const Latents& latents, int step, const float* x, float* x_in,

@@ -419,7 +419,8 @@ class Codecs {
                                    bool need_sound, bool need_keyframes = false) const;
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
-                                   AudioWindow audio_window = {}, bool lock_video = false) const;
+                                   AudioWindow audio_window = {}, bool lock_video = false,
+                                   std::size_t arena_bytes = 0) const;
   Decoded decode_latent(std::span<const float> video, int t, int h, int w,
                         std::span<const float> audio, int audio_t, float audio_scale,
                         Arena& arena, cudaStream_t stream, FrameSink* sink = nullptr,

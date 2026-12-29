@@ -23,6 +23,22 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
                            std::uint64_t skip_block_mask = 0, const StepView* view_override = nullptr,
                            LiteCaPass* liteca = nullptr);
 
+struct StepCacheCheck {
+  int steps = 0;
+  Sampler sampler = Sampler::lcm;
+  bool has_dwd = false;
+  bool has_early_stop = false;
+  bool has_control = false;
+  bool has_spectral = false;
+  bool has_slg = false;
+  bool has_keyframe_until = false;
+  bool has_heterogeneous_mask = false;
+};
+
+const char* liteca_disable_reason(const StepCacheCheck& check) noexcept;
+
+plan::Settings effective_step_attention(const StepCacheCheck& check, const plan::Settings& attention,
+                                        bool log_disable = false);
 plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention,
                                         bool log_disable = false);
 

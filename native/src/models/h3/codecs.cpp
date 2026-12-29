@@ -805,7 +805,7 @@ struct Codecs::Impl {
       out.vae_label = std::format("{} (ViT3DDecoder {})", paths.video_vae_decode.filename().string(),
                                   vae_dec_label(paths.vae_decode_precision));
       log("decode", "video_vae: " + out.vae_label);
-      ensure_arena(arena, dec_vid.scratch_bytes(t, h, w));
+      ensure_arena(arena, dec_vid.scratch_bytes(t, h, w, arena.capacity()));
       active->open(out.width, out.height, out.frame_count, 24.0, audio_src);
       auto write_cb = [](void* raw, const std::uint8_t* rgb, int) { static_cast<FrameSink*>(raw)->write_frame(rgb); };
       dec_vid.decode(video.data(), t, h, w, arena.at(0), arena.capacity(), stream, +write_cb, active, cancel);
@@ -1528,7 +1528,8 @@ void splice_audio_window(std::vector<float>& decoded_stereo, int decoded_rate, c
 }
 
 std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode,
-                                         AudioWindow audio_window, bool lock_video) const {
+                                         AudioWindow audio_window, bool lock_video,
+                                         std::size_t arena_bytes) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   impl_->release_video_enc_gpu();
@@ -1546,7 +1547,7 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
                                                     impl_->vram_budget.load(std::memory_order_acquire));
     } else {
       need = vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision,
-                                         impl_->vram_budget.load(std::memory_order_acquire));
+                                         impl_->vram_budget.load(std::memory_order_acquire), arena_bytes);
     }
   }
   if (needs_audio_decode(audio_mode, audio_window) && audio_t > 0)
