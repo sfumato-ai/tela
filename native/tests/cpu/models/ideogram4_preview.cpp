@@ -33,7 +33,7 @@ void test_zero_latent_matches_bias() {
 }
 
 void test_3x3_projection_matches_fp64_reference() {
-  for (const auto [height, width] : std::initializer_list<std::pair<int, int>>{{1, 1}, {3, 4}}) {
+  for (const auto& [height, width] : std::initializer_list<std::pair<int, int>>{{1, 1}, {3, 4}}) {
     const int hw = height * width;
     constexpr int channels = ideogram4::k_preview_latent_channels;
     std::vector<float> latent(static_cast<std::size_t>(channels) * static_cast<std::size_t>(hw));
