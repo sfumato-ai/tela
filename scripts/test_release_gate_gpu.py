@@ -625,26 +625,37 @@ class ReleaseGateGpuTest(unittest.TestCase):
         self.assertIn("--_run-serve-soak", plan["commands"][0])
         self.assertIn("--start-free", plan["serve_soak_payload"]["serve_cmd"])
 
-        # Live localhost HTTP/SSE server mock exercising the entire run_serve_v2_soak lifecycle.
+        # Live localhost HTTP/SSE server mock exercising:
+        # - strict multipart validation (rejects top-level name="audio", requires name="options" with audio=forced)
+        # - HTTP/1.1 Transfer-Encoding: chunked SSE with a split-chunk event across 2 chunks
+        # - /content, DELETE + 404, POST /free, Prometheus /metrics, SIGTERM drain
         mock_server_script = self.tmp / "mock_tela_serve.py"
         mock_server_script.write_text(
-            "import http.server, json, signal, sys, threading\n"
+            "import http.server, json, re, signal, sys, threading\n"
             "args = sys.argv[1:]\n"
             "listen = args[args.index('--listen') + 1]\n"
             "api_key = args[args.index('--api-key') + 1]\n"
             "host, port_s = listen.rsplit(':', 1)\n"
             "state = {'renders': 0, 'jobs': {}, 'freed': 0}\n"
+            "def _write_chunk(w, b):\n"
+            "    w.write(f'{len(b):x}\\r\\n'.encode() + b + b'\\r\\n')\n"
+            "    w.flush()\n"
             "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    protocol_version = 'HTTP/1.1'\n"
             "    def log_message(self, *a): pass\n"
+            "    def _send(self, code, body, ctype='application/json'):\n"
+            "        self.send_response(code)\n"
+            "        self.send_header('Content-Type', ctype)\n"
+            "        self.send_header('Content-Length', str(len(body)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
             "    def _auth_ok(self):\n"
             "        if self.headers.get('Authorization') != f'Bearer {api_key}':\n"
-            "            self.send_response(401); self.end_headers(); return False\n"
+            "            self._send(401, b'{}'); return False\n"
             "        return True\n"
             "    def do_GET(self):\n"
-            "        if self.path == '/livez':\n"
-            "            self.send_response(200); self.end_headers(); self.wfile.write(b'{\"alive\":true}'); return\n"
-            "        if self.path == '/readyz':\n"
-            "            self.send_response(200); self.end_headers(); self.wfile.write(b'{\"ready\":true}'); return\n"
+            "        if self.path == '/livez': self._send(200, b'{\"alive\":true}'); return\n"
+            "        if self.path == '/readyz': self._send(200, b'{\"ready\":true}'); return\n"
             "        if self.path == '/metrics':\n"
             "            txt = (\n"
             "                'tela_ready 1\\n'\n"
@@ -655,39 +666,48 @@ class ReleaseGateGpuTest(unittest.TestCase):
             "                'tela_vram_total_bytes 25769803776\\n'\n"
             "                'tela_active_sse_streams 0\\n'\n"
             "            ).encode()\n"
-            "            self.send_response(200); self.end_headers(); self.wfile.write(txt); return\n"
+            "            self._send(200, txt, 'text/plain'); return\n"
             "        if not self._auth_ok(): return\n"
             "        if self.path.startswith('/v1/videos/') and self.path.endswith('/events'):\n"
             "            self.send_response(200)\n"
             "            self.send_header('Content-Type', 'text/event-stream')\n"
+            "            self.send_header('Transfer-Encoding', 'chunked')\n"
             "            self.end_headers()\n"
-            "            self.wfile.write(b'event: progress\\ndata: {\"step\":1}\\n\\nevent: completed\\ndata: {\"status\":\"completed\"}\\n\\n')\n"
+            "            _write_chunk(self.wfile, b'event: progress\\ndata: {\"step\":1}\\n\\n')\n"
+            "            _write_chunk(self.wfile, b'event: completed\\n')\n"
+            "            _write_chunk(self.wfile, b'data: {\"status\":\"completed\"}\\n\\n')\n"
+            "            self.wfile.write(b'0\\r\\n\\r\\n')\n"
+            "            self.wfile.flush()\n"
             "            return\n"
             "        if self.path.startswith('/v1/videos/') and self.path.endswith('/content'):\n"
             "            vid = self.path.split('/')[3]\n"
             "            if vid not in state['jobs']:\n"
-            "                self.send_response(404); self.end_headers(); return\n"
-            "            self.send_response(200); self.end_headers(); self.wfile.write(b'FAKE_MP4_BYTES'); return\n"
-            "        self.send_response(404); self.end_headers()\n"
+            "                self._send(404, b'{}'); return\n"
+            "            self._send(200, b'FAKE_MP4_BYTES', 'video/mp4'); return\n"
+            "        self._send(404, b'{}')\n"
             "    def do_POST(self):\n"
             "        ln = int(self.headers.get('Content-Length') or 0)\n"
-            "        if ln: self.rfile.read(ln)\n"
+            "        raw_body = self.rfile.read(ln) if ln else b''\n"
             "        if not self._auth_ok(): return\n"
             "        if self.path == '/v1/videos':\n"
+            "            body_text = raw_body.decode('latin1')\n"
+            "            if 'name=\"audio\"' in body_text:\n"
+            "                self._send(400, b'{\"error\":\"local file paths are not allowed over HTTP for audio\"}'); return\n"
+            "            if not re.search(r'name=\"options\"\\r\\n\\r\\naudio=forced\\r\\n', body_text):\n"
+            "                self._send(400, b'{\"error\":\"missing options audio=forced\"}'); return\n"
             "            state['renders'] += 1\n"
             "            vid = f'vid_{state[\"renders\"]}'\n"
             "            state['jobs'][vid] = True\n"
-            "            body = json.dumps({'id': vid, 'status': 'queued'}).encode()\n"
-            "            self.send_response(202); self.end_headers(); self.wfile.write(body); return\n"
+            "            self._send(202, json.dumps({'id': vid, 'status': 'queued'}).encode()); return\n"
             "        if self.path == '/free':\n"
             "            state['freed'] += 1\n"
-            "            self.send_response(200); self.end_headers(); self.wfile.write(b'{\"status\":\"freed\"}'); return\n"
-            "        self.send_response(404); self.end_headers()\n"
+            "            self._send(200, b'{\"status\":\"freed\"}'); return\n"
+            "        self._send(404, b'{}')\n"
             "    def do_DELETE(self):\n"
             "        if not self._auth_ok(): return\n"
             "        vid = self.path.split('/')[3]\n"
             "        state['jobs'].pop(vid, None)\n"
-            "        self.send_response(200); self.end_headers(); self.wfile.write(b'{\"deleted\":true}')\n"
+            "        self._send(200, b'{\"deleted\":true}')\n"
             "srv = http.server.ThreadingHTTPServer((host, int(port_s)), H)\n"
             "def _stop(*a): threading.Thread(target=srv.shutdown, daemon=True).start()\n"
             "signal.signal(signal.SIGTERM, _stop)\n"
@@ -741,6 +761,61 @@ class ReleaseGateGpuTest(unittest.TestCase):
         self.assertAlmostEqual(res_leak["vram_leak_mb"], 128.0)
         self.assertTrue(any("VRAM drift" in f for f in res_leak["media_failures"]), res_leak["media_failures"])
         self.assertTrue(rg.evaluate_case_floors("serve_v2_soak_gpu", res_leak))
+
+        # Per-PID VRAM probe isolates server PID from desktop compositor jitter.
+        fake_smi = subprocess.CompletedProcess(
+            ["nvidia-smi"], 0, stdout="111, 812\n222, 320\n", stderr=""
+        )
+        with mock.patch.object(rg.shutil, "which", return_value="/usr/bin/nvidia-smi"), mock.patch.object(
+            rg.subprocess, "run", return_value=fake_smi
+        ):
+            self.assertAlmostEqual(rg._probe_gpu_used_vram_mib(222), 320.0)
+            self.assertAlmostEqual(rg._probe_gpu_used_vram_mib(999), 0.0)
+
+        # Windows vs POSIX graceful shutdown dispatch (CREATE_NEW_PROCESS_GROUP + CTRL_BREAK_EVENT vs SIGTERM).
+        sent_sigs: list[int] = []
+
+        class _FakeProc:
+            def send_signal(self, sig: int) -> None:
+                sent_sigs.append(sig)
+
+        with mock.patch.object(rg.os, "name", "nt"):
+            kw_win = rg._serve_popen_kwargs()
+            self.assertIn("creationflags", kw_win)
+            rg._request_graceful_shutdown(_FakeProc())  # type: ignore[arg-type]
+            self.assertEqual(sent_sigs[-1], getattr(rg.signal, "CTRL_BREAK_EVENT", 1))
+        with mock.patch.object(rg.os, "name", "posix"):
+            self.assertEqual(rg._serve_popen_kwargs(), {})
+            rg._request_graceful_shutdown(_FakeProc())  # type: ignore[arg-type]
+            self.assertEqual(sent_sigs[-1], rg.signal.SIGTERM)
+
+        # Non-zero --_run-serve-soak preserves soak_out.json diagnostics in run_case().
+        fail_work = self.tmp / "soak_fail_case"
+        fail_work.mkdir()
+        expected_out = fail_work / "serve_v2_soak_gpu_soak_out.json"
+        expected_out.write_text(
+            json.dumps({
+                "cycles_completed": 2,
+                "sse_events_total": 4,
+                "metrics_ok": True,
+                "clean_shutdown": True,
+                "post_free_vram_mib": [320.0, 448.0],
+                "vram_leak_mb": 128.0,
+                "media_failures": ["multi-cycle POST /free VRAM drift=128.00 MiB"],
+                "perf_warns": [],
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch.object(
+            rg.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["cmd"], 1, stdout="", stderr=""),
+        ), mock.patch.object(rg, "probe_competing_gpu_pids", return_value=[]):
+            rc_res = rg.run_case(spec, manifest, Path("/fake/tela"), fail_work, dry_run=False)
+        self.assertEqual(rc_res["status"], "ERROR")
+        self.assertEqual(rc_res["vram_leak_mb"], 128.0)
+        self.assertIn("VRAM drift", rc_res["error"])
+        self.assertEqual(rc_res["serve_soak"]["post_free_vram_mib"], [320.0, 448.0])
 
 
 if __name__ == "__main__":

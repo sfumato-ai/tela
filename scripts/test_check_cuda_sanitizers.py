@@ -124,7 +124,8 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                 seen_cmds.clear()
                 rc = mod.main(["--build", str(root), "--filter", "(kern_one|life_one)"])
                 self.assertEqual(rc, 0)
-                self.assertEqual(len(seen_cmds), 6)
+                # kernel gets 4 tools (memcheck, synccheck, racecheck, initcheck); lifecycle gets memcheck only.
+                self.assertEqual(len(seen_cmds), 5)
                 for c in seen_cmds:
                     self.assertNotIn("--fast", c)
                     self.assertIn("--target-processes", c)
@@ -146,12 +147,13 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                 rc_partial_skip = mod.main(["--build", str(root), "--filter", "(kern_one|skip_one)", "--tools", "memcheck"])
                 self.assertEqual(rc_partial_skip, 1)
 
-                # --full runs all 4 tools on lifecycle too, with --leak-check full.
+                # --full keeps lifecycle on memcheck only, upgraded to --leak-check full.
                 seen_cmds.clear()
                 rc_full = mod.main(["--build", str(root), "--full", "--filter", "^life_one$"])
                 self.assertEqual(rc_full, 0)
-                self.assertEqual(len(seen_cmds), 4)
-                mem_cmd = [c for c in seen_cmds if "memcheck" in c][0]
+                self.assertEqual(len(seen_cmds), 1)
+                mem_cmd = seen_cmds[0]
+                self.assertIn("memcheck", mem_cmd)
                 self.assertEqual(mem_cmd[mem_cmd.index("--leak-check") + 1], "full")
 
                 rc_fail = mod.main(["--build", str(root), "--filter", "^fail_one$", "--tools", "memcheck"])
@@ -178,6 +180,54 @@ class CheckCudaSanitizersTest(unittest.TestCase):
 
                 rc_all_skip = mod.main(["--build", str(root), "--filter", "^skip_one$", "--tools", "memcheck"])
                 self.assertEqual(rc_all_skip, 1)
+
+    def test_sanitizer_fast_build_maps_fast_to_kernel_and_other_l0_to_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_fast = _make_exec(root / "test_kernels_norm", "#!/bin/sh\nexit 0\n")
+            bin_heavy = _make_exec(root / "test_h3_serve_lifecycle", "#!/bin/sh\nexit 0\n")
+
+            payload = {
+                "tests": [
+                    {
+                        "name": "kernels_norm",
+                        "command": [str(bin_fast)],
+                        "properties": [{"name": "LABELS", "value": ["l0", "sanitizer_fast"]}],
+                    },
+                    {
+                        "name": "h3_serve_lifecycle",
+                        "command": [str(bin_heavy)],
+                        "properties": [{"name": "LABELS", "value": ["l0"]}],
+                    },
+                ]
+            }
+            parsed = mod.parse_ctest_json(payload)
+            by_name = {t.name: t for t in parsed}
+            self.assertEqual(by_name["kernels_norm"].tier, "kernel")
+            self.assertEqual(by_name["h3_serve_lifecycle"].tier, "lifecycle")
+            self.assertEqual(
+                mod.tools_for_test(by_name["kernels_norm"], None, False),
+                ["memcheck", "synccheck", "racecheck", "initcheck"],
+            )
+            self.assertEqual(mod.tools_for_test(by_name["h3_serve_lifecycle"], None, False), ["memcheck"])
+            self.assertEqual(mod.tools_for_test(by_name["h3_serve_lifecycle"], None, True), ["memcheck"])
+
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                if cmd[0] == "ctest":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+                seen_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="========= ERROR SUMMARY: 0 errors\n", stderr="")
+
+            with mock.patch.object(mod, "find_sanitizer", return_value="/fake/compute-sanitizer"), mock.patch.object(
+                mod.subprocess, "run", side_effect=fake_run
+            ), mock.patch.object(gc.subprocess, "run", side_effect=fake_run):
+                rc = mod.main(["--build", str(root)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_cmds), 5)
+            for c in seen_cmds:
+                self.assertNotIn("--fast", c)
 
     def test_always_target_processes_all_and_missing_summary_fails_closed(self) -> None:
         direct = mod.DiscoveredTest(

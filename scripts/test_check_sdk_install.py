@@ -54,6 +54,9 @@ class CheckSdkInstallTest(unittest.TestCase):
         self.assertIn("nominmax_abi.cpp", cm)
         self.assertIn("/we4062", cm)
         self.assertIn("-Werror=switch", cm)
+        self.assertNotIn("find_package(Tela", cm)
+        cm_pkg = mod.consumer_cmake(use_find_package=True)
+        self.assertIn("find_package(Tela REQUIRED)", cm_pkg)
         nom = mod.build_nominmax_cpp(["engine.h", "w4a4_c.h"])
         self.assertIn("#undef NOMINMAX", nom)
         self.assertIn("#include <windows.h>", nom)
@@ -68,6 +71,8 @@ class CheckSdkInstallTest(unittest.TestCase):
             ok_reject = subprocess.CompletedProcess(["cmake"], 1, stdout="", stderr="FATAL_ERROR: LNK2038 CRT mismatch\n")
             with mock.patch.object(mod.subprocess, "run", return_value=ok_reject):
                 mod.check_windows_mt_rejection(root, root / "prefix", root / "src")
+            mt_cmake = (root / "consumer_mt_reject_src" / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn("find_package(Tela REQUIRED)", mt_cmake)
 
             bad_accept = subprocess.CompletedProcess(["cmake"], 0, stdout="Configuring done\n", stderr="")
             with mock.patch.object(mod.subprocess, "run", return_value=bad_accept):

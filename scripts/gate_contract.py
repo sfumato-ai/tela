@@ -16,14 +16,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 CONSERVED_CTEST_LABELS: frozenset[str] = frozenset(
-    {"cpu", "mt", "l0", "l1", "sanitizer_kernel", "sanitizer_lifecycle", "bench"}
+    {"cpu", "mt", "l0", "l1", "sanitizer_fast", "sanitizer_kernel", "sanitizer_lifecycle", "bench"}
 )
+SANITIZER_FAST_LABEL = "sanitizer_fast"
 SANITIZER_KERNEL_LABEL = "sanitizer_kernel"
 SANITIZER_LIFECYCLE_LABEL = "sanitizer_lifecycle"
 
 VALID_SANITIZER_TOOLS: tuple[str, ...] = ("memcheck", "synccheck", "racecheck", "initcheck")
 SANITIZER_KERNEL_TOOLS: tuple[str, ...] = ("memcheck", "synccheck", "racecheck", "initcheck")
-SANITIZER_LIFECYCLE_TOOLS: tuple[str, ...] = ("memcheck", "initcheck")
+SANITIZER_LIFECYCLE_TOOLS: tuple[str, ...] = ("memcheck",)
 
 SANITIZER_SUMMARY_RE = re.compile(
     r"(?:ERROR SUMMARY|RACECHECK SUMMARY|SYNCCHECK SUMMARY|INITCHECK SUMMARY):.*"

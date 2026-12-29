@@ -21,20 +21,12 @@ import gate_contract  # noqa: E402
 ROOT = gate_contract.ROOT
 
 
-def _fmt_cmd(cmd: list[str]) -> str:
-    return gate_contract.fmt_cmd(cmd)
-
-
 def _run(cmd: list[str], env: dict[str, str] | None = None) -> None:
-    print(f"\n==> {_fmt_cmd(cmd)}", flush=True)
+    print(f"\n==> {gate_contract.fmt_cmd(cmd)}", flush=True)
     rc = subprocess.run(cmd, cwd=ROOT, env=env).returncode
     if rc != 0:
-        print(f"\nPREMERGE GATE FAILED (exit {rc}): {_fmt_cmd(cmd)}", file=sys.stderr, flush=True)
+        print(f"\nPREMERGE GATE FAILED (exit {rc}): {gate_contract.fmt_cmd(cmd)}", file=sys.stderr, flush=True)
         raise SystemExit(rc)
-
-
-def _ctest_cfg_flags(build_dir: Path) -> list[str]:
-    return gate_contract.ctest_cfg_flags(build_dir)
 
 
 def _default_ctest_jobs() -> int:
@@ -182,14 +174,14 @@ def _run_parallel(cmds: list[list[str]]) -> None:
     failed: tuple[list[str], int] | None = None
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for cmd, rc, out in pool.map(_exec, cmds):
-            print(f"\n==> {_fmt_cmd(cmd)}", flush=True)
+            print(f"\n==> {gate_contract.fmt_cmd(cmd)}", flush=True)
             if out:
                 print(out, end="" if out.endswith("\n") else "\n", flush=True)
             if rc != 0 and failed is None:
                 failed = (cmd, rc)
     if failed is not None:
         cmd, rc = failed
-        print(f"\nPREMERGE GATE FAILED (exit {rc}): {_fmt_cmd(cmd)}", file=sys.stderr, flush=True)
+        print(f"\nPREMERGE GATE FAILED (exit {rc}): {gate_contract.fmt_cmd(cmd)}", file=sys.stderr, flush=True)
         raise SystemExit(rc)
 
 

@@ -20,8 +20,9 @@ import gate_contract  # noqa: E402
 ROOT = gate_contract.ROOT
 
 
-def consumer_cmake(*, include_nominmax_tu: bool = True) -> str:
+def consumer_cmake(*, include_nominmax_tu: bool = True, use_find_package: bool = False) -> str:
     cxx_sources = "main.cpp nominmax_abi.cpp" if include_nominmax_tu else "main.cpp"
+    find_pkg = "\nfind_package(Tela REQUIRED)\n" if use_find_package else "\n"
     return f"""\
 cmake_minimum_required(VERSION 3.24)
 project(tela_sdk_consumer LANGUAGES C CXX)
@@ -31,8 +32,7 @@ set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-
-find_library(TELA_LIB NAMES tela REQUIRED PATHS "${{TELA_PREFIX}}/lib" "${{TELA_PREFIX}}/bin" NO_DEFAULT_PATH)
+{find_pkg}find_library(TELA_LIB NAMES tela REQUIRED PATHS "${{TELA_PREFIX}}/lib" "${{TELA_PREFIX}}/bin" NO_DEFAULT_PATH)
 find_library(TELA_W4A4_LIB NAMES tela_w4a4 REQUIRED PATHS "${{TELA_PREFIX}}/lib" "${{TELA_PREFIX}}/bin" NO_DEFAULT_PATH)
 
 add_executable(consumer_c main.c)
@@ -155,6 +155,21 @@ def verify_build_cache_crt(build_dir: Path) -> list[str]:
 
 
 def check_windows_mt_rejection(work_root: Path, install_prefix: Path, consumer_src: Path) -> None:
+    mt_src = work_root / "consumer_mt_reject_src"
+    if mt_src.exists():
+        shutil.rmtree(mt_src)
+    mt_src.mkdir(parents=True, exist_ok=True)
+    (mt_src / "CMakeLists.txt").write_text(
+        consumer_cmake(include_nominmax_tu=False, use_find_package=True),
+        encoding="utf-8",
+    )
+    for fname in ("main.c", "main.cpp"):
+        src_f = consumer_src / fname
+        if src_f.is_file():
+            shutil.copy2(src_f, mt_src / fname)
+        else:
+            (mt_src / fname).write_text("int main(void) { return 0; }\n", encoding="utf-8")
+
     for label, extra_flag in (
         ("runtime_lib", "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"),
         ("cxx_flags", "-DCMAKE_CXX_FLAGS=/MT"),
@@ -166,7 +181,7 @@ def check_windows_mt_rejection(work_root: Path, install_prefix: Path, consumer_s
             [
                 "cmake",
                 "-S",
-                str(consumer_src),
+                str(mt_src),
                 "-B",
                 str(mt_bld),
                 f"-DCMAKE_PREFIX_PATH={install_prefix}",
@@ -258,7 +273,9 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  - {err}", file=sys.stderr)
                 return 1
 
-        (consumer_src / "CMakeLists.txt").write_text(consumer_cmake(), encoding="utf-8")
+        (consumer_src / "CMakeLists.txt").write_text(
+            consumer_cmake(use_find_package=(cfg_path is not None)), encoding="utf-8"
+        )
         (consumer_src / "main.c").write_text(build_consumer_c(installed_headers), encoding="utf-8")
         (consumer_src / "main.cpp").write_text(build_consumer_cpp(installed_headers), encoding="utf-8")
         (consumer_src / "nominmax_abi.cpp").write_text(build_nominmax_cpp(installed_headers), encoding="utf-8")

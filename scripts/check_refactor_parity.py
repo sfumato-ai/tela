@@ -215,26 +215,16 @@ def collect_compile_flags(repo_root: Path, build_dir: Path | None) -> dict[str, 
     return {k: sorted(v) for k, v in sorted(by_file.items())}
 
 
-def strip_cpp_comments(text: str) -> str:
+def strip_cpp_comments(text: str, *, keep_strings: bool = False) -> str:
     def _repl(m: re.Match[str]) -> str:
         s = m.group(0)
         if s.startswith("//"):
             return ""
         if s.startswith("/*"):
             return "\n" * s.count("\n")
+        if keep_strings:
+            return s
         return '""' if s.startswith('"') else "''"
-
-    return COMMENT_OR_STR_RE.sub(_repl, text)
-
-
-def strip_cpp_comments_keep_strings(text: str) -> str:
-    def _repl(m: re.Match[str]) -> str:
-        s = m.group(0)
-        if s.startswith("//"):
-            return ""
-        if s.startswith("/*"):
-            return "\n" * s.count("\n")
-        return s
 
     return COMMENT_OR_STR_RE.sub(_repl, text)
 
@@ -262,7 +252,7 @@ def collect_source_markers(repo_root: Path, scopes: list[str]) -> dict[str, obje
             counts["files_scanned"] = int(counts["files_scanned"]) + 1
             raw_text = path.read_text(encoding="utf-8", errors="replace")
             stripped = strip_cpp_comments(raw_text)
-            keep_str = strip_cpp_comments_keep_strings(raw_text)
+            keep_str = strip_cpp_comments(raw_text, keep_strings=True)
             counts["perf_note"] = int(counts["perf_note"]) + len(PERF_NOTE_RE.findall(stripped))
             counts["nvtx"] = int(counts["nvtx"]) + len(NVTX_RE.findall(stripped))
             counts["register_model"] = int(counts["register_model"]) + len(REG_MODEL_RE.findall(stripped))

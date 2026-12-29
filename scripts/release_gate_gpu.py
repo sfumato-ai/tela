@@ -1586,11 +1586,31 @@ def _parse_prometheus_metrics(text: str) -> dict[str, float]:
     return out
 
 
-def _probe_gpu_used_vram_mib() -> float | None:
+def _probe_gpu_used_vram_mib(pid: int | None = None) -> float | None:
     smi = shutil.which("nvidia-smi")
     if not smi:
         return None
     try:
+        if pid is not None:
+            r = subprocess.run(
+                [smi, "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            if r.returncode == 0:
+                matched = 0.0
+                found = False
+                for ln in r.stdout.splitlines():
+                    parts = [p.strip() for p in ln.split(",")]
+                    if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == pid:
+                        try:
+                            matched += float(parts[1])
+                            found = True
+                        except ValueError:
+                            pass
+                return matched if found else 0.0
         r = subprocess.run(
             [smi, "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
             capture_output=True,
@@ -1604,6 +1624,19 @@ def _probe_gpu_used_vram_mib() -> float | None:
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return None
+
+
+def _serve_popen_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {}
+
+
+def _request_graceful_shutdown(proc: subprocess.Popen[Any]) -> None:
+    if os.name == "nt":
+        proc.send_signal(getattr(signal, "CTRL_BREAK_EVENT", 1))
+    else:
+        proc.send_signal(signal.SIGTERM)
 
 
 def _http_request(
@@ -1648,7 +1681,7 @@ def _read_sse_until_terminal(
         cur_data: list[str] = []
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            raw_line = resp.fp.readline()
+            raw_line = resp.readline()
             if not raw_line:
                 break
             line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -1692,9 +1725,6 @@ def run_serve_v2_soak(cfg: dict[str, Any], out_path: Path | None = None) -> dict
     guide_bytes = Path(cfg["guide_crush"]).read_bytes()
 
     stderr_path = work_dir / "serve_v2_soak_stderr.log"
-    stderr_fh = stderr_path.open("wb")
-    proc = subprocess.Popen(serve_cmd, stdout=subprocess.DEVNULL, stderr=stderr_fh)
-
     post_free_vram_mib: list[float] = []
     sse_events_total = 0
     last_media_path: Path | None = None
@@ -1703,144 +1733,148 @@ def run_serve_v2_soak(cfg: dict[str, Any], out_path: Path | None = None) -> dict
     clean_shutdown = False
     failures: list[str] = []
 
-    try:
-        # 1. Wait for /livez and /readyz == 200 under --start-free.
-        deadline = time.monotonic() + startup_timeout_s
-        ready = False
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise RuntimeError(f"tela serve exited prematurely with rc={proc.returncode}")
+    with stderr_path.open("wb") as stderr_fh:
+        proc = subprocess.Popen(serve_cmd, stdout=subprocess.DEVNULL, stderr=stderr_fh, **_serve_popen_kwargs())
+        try:
+            # 1. Wait for /livez and /readyz == 200 under --start-free.
+            deadline = time.monotonic() + startup_timeout_s
+            ready = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"tela serve exited prematurely with rc={proc.returncode}")
+                try:
+                    st_l, _, _ = _http_request(host, port, "GET", "/livez", timeout_s=5.0)
+                    st_r, _, _ = _http_request(host, port, "GET", "/readyz", timeout_s=5.0)
+                    if st_l == 200 and st_r == 200:
+                        ready = True
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.25)
+            if not ready:
+                raise RuntimeError(f"tela serve did not become ready on {host}:{port} within {startup_timeout_s}s")
+
+            # 2. Multi-cycle Ref2VA -> SSE /events -> /content -> ffprobe -> DELETE -> POST /free -> /metrics.
+            for cycle in range(cycles):
+                audio_mode = str(cfg.get("audio_mode") or "forced")
+                mp_body, mp_ct = _encode_multipart_form(
+                    fields=[
+                        ("prompt", prompt_text),
+                        ("size", "0.92mp"),
+                        ("frames", str(int(cfg.get("expected_frames") or 73))),
+                        ("options", f"audio={audio_mode}"),
+                        ("spark", "on"),
+                        ("seed", "1489"),
+                        ("knots", "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0"),
+                    ],
+                    files=[
+                        ("image", Path(cfg["dama_sheet"]).name, "image/png", dama_bytes),
+                        ("video", Path(cfg["guide_crush"]).name, "video/mp4", guide_bytes),
+                    ],
+                )
+                st_c, _, body_c = _http_request(
+                    host,
+                    port,
+                    "POST",
+                    "/v1/videos",
+                    body=mp_body,
+                    headers={**auth_hdr, "Content-Type": mp_ct},
+                    timeout_s=60.0,
+                )
+                if st_c not in (200, 202):
+                    raise RuntimeError(f"cycle {cycle}: POST /v1/videos returned HTTP {st_c}: {body_c[:200]!r}")
+                created = json.loads(body_c.decode("utf-8"))
+                vid_id = str(created.get("id") or "")
+                if not vid_id:
+                    raise RuntimeError(f"cycle {cycle}: POST /v1/videos response missing 'id': {created!r}")
+
+                term_ev, evs = _read_sse_until_terminal(
+                    host, port, f"/v1/videos/{vid_id}/events", headers=auth_hdr, timeout_s=job_timeout_s
+                )
+                sse_events_total += len(evs)
+                if term_ev != "completed":
+                    raise RuntimeError(f"cycle {cycle}: SSE terminated with {term_ev!r} (events={evs[-2:]})")
+
+                st_dl, _, mp4_bytes = _http_request(
+                    host, port, "GET", f"/v1/videos/{vid_id}/content", headers=auth_hdr, timeout_s=120.0
+                )
+                if st_dl != 200 or not mp4_bytes:
+                    raise RuntimeError(
+                        f"cycle {cycle}: GET /v1/videos/{vid_id}/content returned HTTP {st_dl} ({len(mp4_bytes)} bytes)"
+                    )
+                out_mp4 = work_dir / f"serve_v2_soak_cycle_{cycle}.mp4"
+                out_mp4.write_bytes(mp4_bytes)
+                last_media_path = out_mp4
+
+                media_info = probe_media_integrity(
+                    out_mp4,
+                    expected_frames=int(cfg.get("expected_frames") or 73),
+                    fps=float(cfg.get("fps", 24.0)),
+                    audio_mode=audio_mode,
+                )
+                last_media_info = media_info
+                if media_info.get("failures"):
+                    failures.extend(f"cycle {cycle}: {m}" for m in media_info["failures"])
+
+                st_del, _, _ = _http_request(
+                    host, port, "DELETE", f"/v1/videos/{vid_id}", headers=auth_hdr, timeout_s=30.0
+                )
+                if st_del not in (200, 204):
+                    raise RuntimeError(f"cycle {cycle}: DELETE /v1/videos/{vid_id} returned HTTP {st_del}")
+                st_gone, _, _ = _http_request(
+                    host, port, "GET", f"/v1/videos/{vid_id}/content", headers=auth_hdr, timeout_s=15.0
+                )
+                if st_gone != 404:
+                    raise RuntimeError(f"cycle {cycle}: expected 404 after DELETE, got HTTP {st_gone}")
+
+                st_free, _, body_free = _http_request(host, port, "POST", "/free", headers=auth_hdr, timeout_s=60.0)
+                if st_free != 200:
+                    raise RuntimeError(f"cycle {cycle}: POST /free returned HTTP {st_free}: {body_free[:200]!r}")
+
+                st_m, _, body_m = _http_request(host, port, "GET", "/metrics", timeout_s=15.0)
+                if st_m != 200:
+                    raise RuntimeError(f"cycle {cycle}: GET /metrics returned HTTP {st_m}")
+                prom = _parse_prometheus_metrics(body_m.decode("utf-8", errors="replace"))
+                req_keys = (
+                    "tela_ready",
+                    "tela_draining",
+                    "tela_renders_total",
+                    "tela_requests_total",
+                    "tela_vram_free_bytes",
+                    "tela_vram_total_bytes",
+                    "tela_active_sse_streams",
+                )
+                missing_prom = [k for k in req_keys if k not in prom]
+                if missing_prom:
+                    raise RuntimeError(f"cycle {cycle}: /metrics missing Prometheus series {missing_prom}")
+                if prom["tela_renders_total"] < float(cycle + 1):
+                    raise RuntimeError(
+                        f"cycle {cycle}: tela_renders_total={prom['tela_renders_total']} < {cycle + 1}"
+                    )
+                if prom["tela_active_sse_streams"] != 0.0:
+                    raise RuntimeError(
+                        f"cycle {cycle}: leaked SSE stream count tela_active_sse_streams={prom['tela_active_sse_streams']}"
+                    )
+                metrics_ok = True
+
+                used_mib = _probe_gpu_used_vram_mib(proc.pid)
+                if used_mib is None:
+                    used_mib = max(0.0, (prom["tela_vram_total_bytes"] - prom["tela_vram_free_bytes"]) / (1024.0 * 1024.0))
+                post_free_vram_mib.append(round(used_mib, 2))
+
+            # 3. Clean graceful drain (CTRL_BREAK_EVENT on Windows, SIGTERM on POSIX) & exit 0.
+            _request_graceful_shutdown(proc)
             try:
-                st_l, _, _ = _http_request(host, port, "GET", "/livez", timeout_s=5.0)
-                st_r, _, _ = _http_request(host, port, "GET", "/readyz", timeout_s=5.0)
-                if st_l == 200 and st_r == 200:
-                    ready = True
-                    break
-            except OSError:
-                pass
-            time.sleep(0.25)
-        if not ready:
-            raise RuntimeError(f"tela serve did not become ready on {host}:{port} within {startup_timeout_s}s")
-
-        # 2. Multi-cycle Ref2VA -> SSE /events -> /content -> ffprobe -> DELETE -> POST /free -> /metrics.
-        for cycle in range(cycles):
-            mp_body, mp_ct = _encode_multipart_form(
-                fields=[
-                    ("prompt", prompt_text),
-                    ("size", "0.92mp"),
-                    ("frames", str(int(cfg.get("expected_frames") or 73))),
-                    ("audio", str(cfg.get("audio_mode") or "forced")),
-                    ("spark", "on"),
-                    ("seed", "1489"),
-                    ("knots", "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0"),
-                ],
-                files=[
-                    ("image", Path(cfg["dama_sheet"]).name, "image/png", dama_bytes),
-                    ("video", Path(cfg["guide_crush"]).name, "video/mp4", guide_bytes),
-                ],
-            )
-            st_c, _, body_c = _http_request(
-                host,
-                port,
-                "POST",
-                "/v1/videos",
-                body=mp_body,
-                headers={**auth_hdr, "Content-Type": mp_ct},
-                timeout_s=60.0,
-            )
-            if st_c not in (200, 202):
-                raise RuntimeError(f"cycle {cycle}: POST /v1/videos returned HTTP {st_c}: {body_c[:200]!r}")
-            created = json.loads(body_c.decode("utf-8"))
-            vid_id = str(created.get("id") or "")
-            if not vid_id:
-                raise RuntimeError(f"cycle {cycle}: POST /v1/videos response missing 'id': {created!r}")
-
-            term_ev, evs = _read_sse_until_terminal(
-                host, port, f"/v1/videos/{vid_id}/events", headers=auth_hdr, timeout_s=job_timeout_s
-            )
-            sse_events_total += len(evs)
-            if term_ev != "completed":
-                raise RuntimeError(f"cycle {cycle}: SSE terminated with {term_ev!r} (events={evs[-2:]})")
-
-            st_dl, _, mp4_bytes = _http_request(
-                host, port, "GET", f"/v1/videos/{vid_id}/content", headers=auth_hdr, timeout_s=120.0
-            )
-            if st_dl != 200 or not mp4_bytes:
-                raise RuntimeError(f"cycle {cycle}: GET /v1/videos/{vid_id}/content returned HTTP {st_dl} ({len(mp4_bytes)} bytes)")
-            out_mp4 = work_dir / f"serve_v2_soak_cycle_{cycle}.mp4"
-            out_mp4.write_bytes(mp4_bytes)
-            last_media_path = out_mp4
-
-            media_info = probe_media_integrity(
-                out_mp4,
-                expected_frames=int(cfg.get("expected_frames") or 73),
-                fps=float(cfg.get("fps", 24.0)),
-                audio_mode=str(cfg.get("audio_mode", "forced")),
-            )
-            last_media_info = media_info
-            if media_info.get("failures"):
-                failures.extend(f"cycle {cycle}: {m}" for m in media_info["failures"])
-
-            st_del, _, _ = _http_request(
-                host, port, "DELETE", f"/v1/videos/{vid_id}", headers=auth_hdr, timeout_s=30.0
-            )
-            if st_del not in (200, 204):
-                raise RuntimeError(f"cycle {cycle}: DELETE /v1/videos/{vid_id} returned HTTP {st_del}")
-            st_gone, _, _ = _http_request(
-                host, port, "GET", f"/v1/videos/{vid_id}/content", headers=auth_hdr, timeout_s=15.0
-            )
-            if st_gone != 404:
-                raise RuntimeError(f"cycle {cycle}: expected 404 after DELETE, got HTTP {st_gone}")
-
-            st_free, _, body_free = _http_request(host, port, "POST", "/free", headers=auth_hdr, timeout_s=60.0)
-            if st_free != 200:
-                raise RuntimeError(f"cycle {cycle}: POST /free returned HTTP {st_free}: {body_free[:200]!r}")
-
-            st_m, _, body_m = _http_request(host, port, "GET", "/metrics", timeout_s=15.0)
-            if st_m != 200:
-                raise RuntimeError(f"cycle {cycle}: GET /metrics returned HTTP {st_m}")
-            prom = _parse_prometheus_metrics(body_m.decode("utf-8", errors="replace"))
-            req_keys = (
-                "tela_ready",
-                "tela_draining",
-                "tela_renders_total",
-                "tela_requests_total",
-                "tela_vram_free_bytes",
-                "tela_vram_total_bytes",
-                "tela_active_sse_streams",
-            )
-            missing_prom = [k for k in req_keys if k not in prom]
-            if missing_prom:
-                raise RuntimeError(f"cycle {cycle}: /metrics missing Prometheus series {missing_prom}")
-            if prom["tela_renders_total"] < float(cycle + 1):
-                raise RuntimeError(
-                    f"cycle {cycle}: tela_renders_total={prom['tela_renders_total']} < {cycle + 1}"
-                )
-            if prom["tela_active_sse_streams"] != 0.0:
-                raise RuntimeError(
-                    f"cycle {cycle}: leaked SSE stream count tela_active_sse_streams={prom['tela_active_sse_streams']}"
-                )
-            metrics_ok = True
-
-            used_mib = _probe_gpu_used_vram_mib()
-            if used_mib is None:
-                used_mib = max(0.0, (prom["tela_vram_total_bytes"] - prom["tela_vram_free_bytes"]) / (1024.0 * 1024.0))
-            post_free_vram_mib.append(round(used_mib, 2))
-
-        # 3. Clean SIGTERM drain & exit 0.
-        if os.name == "nt":
-            proc.terminate()
-        else:
-            proc.send_signal(signal.SIGTERM)
-        rc = proc.wait(timeout=drain_timeout_s)
-        clean_shutdown = rc == 0
-        if not clean_shutdown:
-            failures.append(f"tela serve unclean SIGTERM shutdown rc={rc}")
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10.0)
-        stderr_fh.close()
+                rc = proc.wait(timeout=drain_timeout_s)
+                clean_shutdown = rc == 0
+                if not clean_shutdown:
+                    failures.append(f"tela serve unclean graceful shutdown rc={rc}")
+            except subprocess.TimeoutExpired:
+                failures.append(f"tela serve failed to drain within {drain_timeout_s}s")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10.0)
 
     stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
     parsed_perf = parse_perf_lines(stderr_text)
@@ -1877,6 +1911,35 @@ def run_serve_v2_soak(cfg: dict[str, Any], out_path: Path | None = None) -> dict
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     return result
+
+
+def _merge_serve_soak_doc(dst: dict[str, Any], soak_doc: dict[str, Any], all_warns: list[str]) -> None:
+    if soak_doc.get("last_perf"):
+        dst.update(soak_doc["last_perf"])
+    dst["perf_warns"] = [*all_warns, *(soak_doc.get("perf_warns") or [])]
+    for k in (
+        "media_path",
+        "actual_nb_read_frames",
+        "video_duration_s",
+        "audio_duration_s",
+        "resolved_codec",
+        "noise_floor",
+        "audio_comb_40hz_db",
+        "audio_rms_dbfs",
+        "media_failures",
+        "vram_leak_mb",
+        "orphan_count",
+        "oom_killed",
+    ):
+        if k in soak_doc:
+            dst[k] = soak_doc[k]
+    dst["serve_soak"] = {
+        "cycles_completed": soak_doc.get("cycles_completed"),
+        "sse_events_total": soak_doc.get("sse_events_total"),
+        "metrics_ok": soak_doc.get("metrics_ok"),
+        "clean_shutdown": soak_doc.get("clean_shutdown"),
+        "post_free_vram_mib": soak_doc.get("post_free_vram_mib"),
+    }
 
 
 def _exec_guarded_command(marker_path: Path, child_cmd: list[str]) -> int:
@@ -1979,15 +2042,25 @@ def run_case(
             last_perf = parsed["records"][-1]
         if proc.returncode != 0:
             exit_code = proc.returncode
-            return {
+            err_tail = (proc.stderr or proc.stdout).strip()[-400:]
+            err_out: dict[str, Any] = {
                 **base,
                 "exit_code": exit_code,
                 "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
                 "exclusive_gpu": (not pre_pids) and guarded_exclusive,
                 "perf_warns": all_warns,
                 "status": "EXPECTED_FAIL" if xfail else "ERROR",
-                "error": f"rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-400:]}",
+                "error": f"rc={proc.returncode}: {err_tail}",
             }
+            if (soak_out_p := plan.get("serve_soak_out")) and Path(soak_out_p).is_file():
+                try:
+                    soak_doc = json.loads(Path(soak_out_p).read_text(encoding="utf-8"))
+                    _merge_serve_soak_doc(err_out, soak_doc, all_warns)
+                    if not err_tail and soak_doc.get("media_failures"):
+                        err_out["error"] = f"rc={proc.returncode}: {'; '.join(str(x) for x in soak_doc['media_failures'])}"
+                except (OSError, json.JSONDecodeError):
+                    pass
+            return err_out
     wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
     post_pids = [] if guard_cmd else probe_competing_gpu_pids()
     base["exit_code"] = exit_code
@@ -2010,32 +2083,7 @@ def run_case(
 
     if soak_out_p := plan.get("serve_soak_out"):
         soak_doc = json.loads(Path(soak_out_p).read_text(encoding="utf-8"))
-        if soak_doc.get("last_perf"):
-            base.update(soak_doc["last_perf"])
-        base["perf_warns"] = [*all_warns, *(soak_doc.get("perf_warns") or [])]
-        for k in (
-            "media_path",
-            "actual_nb_read_frames",
-            "video_duration_s",
-            "audio_duration_s",
-            "resolved_codec",
-            "noise_floor",
-            "audio_comb_40hz_db",
-            "audio_rms_dbfs",
-            "media_failures",
-            "vram_leak_mb",
-            "orphan_count",
-            "oom_killed",
-        ):
-            if k in soak_doc:
-                base[k] = soak_doc[k]
-        base["serve_soak"] = {
-            "cycles_completed": soak_doc.get("cycles_completed"),
-            "sse_events_total": soak_doc.get("sse_events_total"),
-            "metrics_ok": soak_doc.get("metrics_ok"),
-            "clean_shutdown": soak_doc.get("clean_shutdown"),
-            "post_free_vram_mib": soak_doc.get("post_free_vram_mib"),
-        }
+        _merge_serve_soak_doc(base, soak_doc, all_warns)
         return {**base, "status": "PASS"}
 
     if pm_path := plan.get("profile_mem_json"):
@@ -2118,7 +2166,11 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"serve_v2_soak_gpu error: {exc}", file=sys.stderr)
             return 1
-        return 0 if not res.get("media_failures") else 1
+        if res.get("media_failures"):
+            for msg in res["media_failures"]:
+                print(f"serve_v2_soak_gpu failure: {msg}", file=sys.stderr)
+            return 1
+        return 0
     args = build_parser().parse_args(raw_argv)
     if args.record_baseline and args.dry_run:
         print("release_gate_gpu: error: --record-baseline/--save cannot be used with --dry-run", file=sys.stderr)

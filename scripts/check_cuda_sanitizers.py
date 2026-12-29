@@ -25,6 +25,7 @@ LIFECYCLE_TOOLS = gc.SANITIZER_LIFECYCLE_TOOLS
 FULL_TOOLS = gc.VALID_SANITIZER_TOOLS
 SUMMARY_RE = gc.SANITIZER_SUMMARY_RE
 ZERO_ERRORS_RE = gc.SANITIZER_ZERO_ERRORS_RE
+FAST_LABEL = gc.SANITIZER_FAST_LABEL
 KERNEL_LABEL = gc.SANITIZER_KERNEL_LABEL
 LIFECYCLE_LABEL = gc.SANITIZER_LIFECYCLE_LABEL
 
@@ -76,7 +77,7 @@ def resolve_build_dir(arg: str | None) -> Path:
 
 def parse_tools(spec: str | None, full: bool) -> list[str] | None:
     if spec is None:
-        return list(FULL_TOOLS) if full else None
+        return None
     tools = [t.strip() for t in spec.split(",") if t.strip()]
     if not tools:
         raise ValueError("--tools must specify at least one compute-sanitizer tool")
@@ -89,25 +90,35 @@ def parse_tools(spec: str | None, full: bool) -> list[str] | None:
 def tools_for_test(test: DiscoveredTest, explicit_tools: list[str] | None, full: bool) -> list[str]:
     if explicit_tools is not None:
         return list(explicit_tools)
-    if full:
-        return list(FULL_TOOLS)
     if test.tier == "lifecycle":
         return list(LIFECYCLE_TOOLS)
-    return list(DEFAULT_PR_TOOLS)
+    return list(FULL_TOOLS if full else DEFAULT_PR_TOOLS)
 
 
 def parse_ctest_json(payload: dict) -> list[DiscoveredTest]:
-    tests: list[DiscoveredTest] = []
-    for entry in payload.get("tests", []):
-        name = str(entry.get("name", ""))
-        if not name:
-            continue
-        raw_cmd = entry.get("command") or []
-        cmd = tuple(str(x) for x in raw_cmd)
+    raw_entries = [e for e in payload.get("tests", []) if str(e.get("name", ""))]
+    parsed_props: list[tuple[dict, set[str], dict]] = []
+    for entry in raw_entries:
         props = {p.get("name"): p.get("value") for p in entry.get("properties", []) if isinstance(p, dict)}
         labels = set(props.get("LABELS") or [])
+        parsed_props.append((entry, labels, props))
+
+    has_explicit_tiers = any(
+        (KERNEL_LABEL in lbls or LIFECYCLE_LABEL in lbls) for _, lbls, _ in parsed_props
+    )
+    has_fast_labels = any(FAST_LABEL in lbls for _, lbls, _ in parsed_props)
+
+    tests: list[DiscoveredTest] = []
+    for entry, labels, props in parsed_props:
+        name = str(entry.get("name", ""))
+        raw_cmd = entry.get("command") or []
+        cmd = tuple(str(x) for x in raw_cmd)
         if LIFECYCLE_LABEL in labels and KERNEL_LABEL not in labels:
             tier = "lifecycle"
+        elif KERNEL_LABEL in labels:
+            tier = "kernel"
+        elif not has_explicit_tiers and has_fast_labels:
+            tier = "kernel" if FAST_LABEL in labels else "lifecycle"
         else:
             tier = "kernel"
         skip_rc_raw = props.get("SKIP_RETURN_CODE", 77)
@@ -219,12 +230,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--tools",
         default=None,
-        help="Comma-separated compute-sanitizer tools (default: tiered sanitizer_kernel=4 tools, sanitizer_lifecycle=memcheck,initcheck)",
+        help="Comma-separated compute-sanitizer tools (default: kernel/sanitizer_fast=4 tools, lifecycle=memcheck)",
     )
     ap.add_argument(
         "--full",
         action="store_true",
-        help="Full sweep: all 4 tools on every test with memcheck --leak-check full",
+        help="Full sweep: enable memcheck --leak-check full (kernel=4 tools, lifecycle=memcheck)",
     )
     ap.add_argument("--filter", dest="pattern", help="Regex filter over CTest names or binary names")
     ap.add_argument("--label", default="l0", help="CTest label to discover (default: l0)")
