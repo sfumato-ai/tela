@@ -391,8 +391,12 @@ int main(int argc, char** argv) {
     require(m.weights.curve_dim == k_rank, "model.weights.curve_dim must be 12");
 
     const Request req = make_request(3, fast ? 2 : 4);
-    const plan::Settings attn_eager{.variant = plan::Variant::dense, .cuda_graph = plan::CudaGraph::off};
-    const plan::Settings attn_graph{.variant = plan::Variant::dense, .cuda_graph = plan::CudaGraph::on};
+    plan::Settings attn_eager{};
+    attn_eager.variant = plan::Variant::dense;
+    attn_eager.cuda_graph = plan::CudaGraph::off;
+    attn_eager.qkv_chunk = 0;
+    plan::Settings attn_graph = attn_eager;
+    attn_graph.cuda_graph = plan::CudaGraph::on;
 
     model::prepare(m, req, attn_graph, 0, stream);
     require(m.buffers.curve_dim == k_rank, "buffers.curve_dim must be synced to 12");
