@@ -289,9 +289,13 @@ target_link_libraries(tela_memory_plan_host PUBLIC tela_core_host tela_types_hos
 
 add_library(tela_serve_host STATIC
   src/serve/admin.cpp
+  src/serve/http.cpp
+  src/serve/images.cpp
   src/serve/jobs.cpp
   src/serve/multipart.cpp
   src/serve/protocol.cpp
+  src/serve/router.cpp
+  src/serve/videos.cpp
 )
 tela_apply_warnings(tela_serve_host)
 target_include_directories(tela_serve_host PUBLIC src include)
@@ -822,6 +826,8 @@ if(TELA_TESTS)
   tela_add_host_test(serve_multipart tests/cpu/serve/multipart.cpp tela_serve_host)
   target_compile_definitions(test_serve_multipart PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(serve_queue tests/cpu/serve/queue.cpp tela_serve_host)
+  tela_add_host_test(serve_route_contract tests/cpu/serve/route_contract.cpp tela_serve_host)
+  tela_add_host_test(serve_router tests/cpu/serve/router.cpp tela_serve_host)
   tela_add_host_test(wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_memory_plan_host)
   tela_add_host_test(tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_text)
   tela_add_host_test(tokenizer_encode_pool_threads_matrix tests/cpu/text/tokenizer_encode_pool_threads_matrix.cpp tela_text)
@@ -853,6 +859,8 @@ if(TELA_TESTS)
     serve_admin
     serve_async_sse
     serve_queue
+    serve_route_contract
+    serve_router
     tokenizer_cpu_topology_cgroup
     tokenizer_encode_pool_threads_matrix
     tokenizer_encode_pool_tsan_torture
@@ -867,6 +875,8 @@ if(TELA_TESTS)
     serve_admin
     serve_async_sse
     serve_queue
+    serve_route_contract
+    serve_router
     tokenizer_cpu_topology_cgroup
     PROPERTIES RUN_SERIAL TRUE
   )

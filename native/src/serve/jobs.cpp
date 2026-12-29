@@ -122,6 +122,13 @@ struct JobStoreCore {
     std::deque<std::string> queue;
     std::map<std::uint64_t, WatchEntry> watches;
 
+    struct ImageRecord {
+        std::shared_ptr<ArtifactFile> artifact;
+        std::string content_type;
+    };
+    std::unordered_map<std::string, ImageRecord> images;
+    std::deque<std::string> image_order;
+
     JobSnapshot make_snapshot_locked(const JobRecord& rec, Clock::SteadyPoint now_tp) const {
         JobSnapshot snap;
         snap.schema_version = k_job_schema_version;
@@ -213,6 +220,20 @@ struct JobStoreCore {
         return false;
     }
 
+    bool evict_one_image_locked(std::string_view skip_id, DeferredWork& deferred) {
+        for (auto it = image_order.begin(); it != image_order.end(); ++it) {
+            if (*it == skip_id) continue;
+            const auto im = images.find(*it);
+            if (im != images.end()) {
+                release_artifact_locked(im->second.artifact, deferred);
+                images.erase(im);
+            }
+            image_order.erase(it);
+            return true;
+        }
+        return false;
+    }
+
     std::size_t sweep_expired_locked(std::int64_t now_s, DeferredWork& deferred) {
         std::size_t swept = 0;
         const auto now_tp = clock->steady_now();
@@ -248,7 +269,8 @@ struct JobStoreCore {
             const std::uint64_t used = live_bytes + pinned_orphan_bytes;
             return strict_below ? (used >= cap_bytes) : (used > cap_bytes);
         };
-        while (over_cap() && evict_one_terminal_locked(skip_id, deferred)) {
+        while (over_cap() && (evict_one_terminal_locked(skip_id, deferred) ||
+                              evict_one_image_locked(skip_id, deferred))) {
         }
     }
 
@@ -344,10 +366,15 @@ JobStore::~JobStore() noexcept {
             core_->release_artifact_locked(rec.artifact, deferred);
             core_->detach_record_resources_locked(rec, deferred);
         }
+        for (auto& [_, img] : core_->images) {
+            core_->release_artifact_locked(img.artifact, deferred);
+        }
         core_->jobs.clear();
         core_->order.clear();
         core_->queue.clear();
         core_->watches.clear();
+        core_->images.clear();
+        core_->image_order.clear();
     }
     deferred.run();
 }
@@ -802,6 +829,54 @@ ArtifactPin JobStore::pin_artifact(std::string_view id) {
     }
     deferred.run();
     return pin;
+}
+
+void JobStore::store_image(std::string id, const fs::path& local_path, std::uint64_t bytes,
+                           std::string content_type) {
+    DeferredWork deferred;
+    {
+        std::lock_guard lk(core_->jobs_mu);
+        deferred.io_pool = core_->io_pool;
+        if (core_->stopped) {
+            if (!local_path.empty()) deferred.unlinks.push_back(local_path);
+        } else {
+            if (const auto prev = core_->images.find(id); prev != core_->images.end()) {
+                core_->release_artifact_locked(prev->second.artifact, deferred);
+                core_->images.erase(prev);
+                core_->image_order.erase(
+                    std::remove(core_->image_order.begin(), core_->image_order.end(), id),
+                    core_->image_order.end());
+            }
+            auto art = std::make_shared<ArtifactFile>();
+            art->local_path = local_path;
+            art->bytes = bytes;
+            art->tracked_live = true;
+            core_->live_bytes += bytes;
+            const std::string stored_id = id;
+            core_->images.emplace(stored_id,
+                                  JobStoreCore::ImageRecord{std::move(art), std::move(content_type)});
+            core_->image_order.push_back(stored_id);
+            const std::size_t cap = std::max<std::size_t>(1, core_->config.max_image_artifacts);
+            while (core_->image_order.size() > cap) {
+                (void)core_->evict_one_image_locked(stored_id, deferred);
+            }
+            core_->enforce_work_cap_locked(stored_id, deferred);
+        }
+    }
+    deferred.run();
+}
+
+ImagePin JobStore::pin_image(std::string_view id) {
+    ImagePin out;
+    std::lock_guard lk(core_->jobs_mu);
+    const auto it = core_->images.find(std::string(id));
+    if (it != core_->images.end() && it->second.artifact &&
+        !it->second.artifact->pending_unlink) {
+        ++it->second.artifact->pin_count;
+        out.pin = ArtifactPin(core_, it->second.artifact);
+        out.content_type = it->second.content_type;
+    }
+    return out;
 }
 
 JobListPage JobStore::list(std::size_t limit, std::string_view after_id, bool ascending) {

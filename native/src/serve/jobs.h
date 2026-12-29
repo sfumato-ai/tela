@@ -129,9 +129,17 @@ class ArtifactPin {
 
 struct JobStoreConfig {
     std::size_t max_jobs = 64;
+    std::size_t max_image_artifacts = 64;
     std::size_t max_work_mb = 0;
     std::int64_t job_ttl_s = 3600;
     bool allow_cancel_in_progress = true;
+};
+
+struct ImagePin {
+    ArtifactPin pin;
+    std::string content_type;
+
+    explicit operator bool() const noexcept { return static_cast<bool>(pin); }
 };
 
 struct JobSpec {
@@ -244,6 +252,9 @@ class JobStore {
 
     std::optional<JobSnapshot> get(std::string_view id);
     ArtifactPin pin_artifact(std::string_view id);  // dead-wiring-ok: serve S3 API
+    void store_image(std::string id, const std::filesystem::path& local_path,
+                     std::uint64_t bytes, std::string content_type);
+    ImagePin pin_image(std::string_view id);
     JobListPage list(std::size_t limit, std::string_view after_id = {}, bool ascending = false);  // dead-wiring-ok: serve S3 API
 
     SubscribeResult subscribe(std::string_view id, std::uint64_t after_version, WatchFn on_update);

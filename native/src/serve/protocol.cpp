@@ -35,6 +35,22 @@ nlohmann::json parse_json_object(std::string_view raw, std::size_t max_bytes, in
     return j;
 }
 
+bool parse_size_dims(std::string_view raw, int& width_out, int& height_out) noexcept {
+    const std::string_view trimmed = parse::trim(raw);
+    const std::size_t sep = trimmed.find_first_of("xX");
+    if (sep == std::string_view::npos || sep == 0 || sep + 1 >= trimmed.size()) return false;
+    try {
+        const int w = parse::number<int>("width", trimmed, trimmed.substr(0, sep));
+        const int h = parse::number<int>("height", trimmed, trimmed.substr(sep + 1));
+        if (w <= 0 || h <= 0) return false;
+        width_out = w;
+        height_out = h;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 nlohmann::json openai_error_json(int status, std::string_view message,
                                  std::optional<std::string_view> param,
                                  std::optional<std::string_view> code) {

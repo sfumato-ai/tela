@@ -23,9 +23,11 @@ namespace tela::serve {
 
 inline constexpr std::size_t k_stream_chunk_bytes = std::size_t{64} << 10;
 
-nlohmann::json parse_json_object(std::string_view raw,  // dead-wiring-ok: serve S3 API
+nlohmann::json parse_json_object(std::string_view raw,
                                  std::size_t max_bytes = parse::k_default_max_json_bytes,
                                  int max_depth = parse::k_default_max_json_depth);
+
+bool parse_size_dims(std::string_view raw, int& width_out, int& height_out) noexcept;
 
 nlohmann::json openai_error_json(int status, std::string_view message,
                                  std::optional<std::string_view> param = std::nullopt,
