@@ -2,6 +2,7 @@
 
 #include "core/os.h"
 #include "core/spill_file.h"
+#include "gpu/memory_plan.h"
 #include "tela/engine.h"
 
 #include <algorithm>
@@ -46,6 +47,18 @@ struct ClipProbe {
   bool has_audio = false;
   int audio_rate = 0;
   std::string audio_codec;
+};
+
+struct ClipReadBounds {
+  int source_frames = 0;
+  int target_frames = 0;
+  std::size_t source_rgb_bytes = 0;
+  std::size_t target_rgb_bytes = 0;
+
+  constexpr std::size_t peak_rgb_bytes() const noexcept {
+    return target_frames > source_frames ? vram::sat_add(source_rgb_bytes, target_rgb_bytes)
+                                         : std::max(source_rgb_bytes, target_rgb_bytes);
+  }
 };
 
 struct AudioSpan {
@@ -325,10 +338,11 @@ int default_video_crf();
 std::string default_video_codec();
 std::string default_video_preset();
 
-Clip read_clip(const std::filesystem::path& video, int max_frames = 0, double target_fps = 24.0);
-// ffprobe fields, no decode
+ClipReadBounds clip_read_bounds(const ClipProbe& info, int max_frames = 0, double target_fps = 24.0) noexcept;
+Clip read_clip(const std::filesystem::path& video, int max_frames = 0, double target_fps = 24.0,
+               gpu::HostFitCredit credit = {});
 ClipProbe probe_clip(const std::filesystem::path& file);
-Picture read_picture(const std::filesystem::path& image);
+Picture read_picture(const std::filesystem::path& image, gpu::HostFitCredit credit = {});
 Pcm read_pcm(const std::filesystem::path& file);
 ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, int src_w, int src_h,
                                  int target_frames, int target_w, int target_h);

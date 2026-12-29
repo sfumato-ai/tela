@@ -751,10 +751,21 @@ class H3Pipeline final : public engine::Pipeline {
         }
         engine::Codecs& codecs = ensure_codecs(stream);
         stop_text_prefault();
-        plan_eviction_for_phase(gpu::Phase::encode, 0,
-                                codecs.has_resident_text() ? 0 : text_encoder::estimate_host_bytes(options_.text_encoder, options_.text_precision),
-                                stream, "encode_evict");
-        models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out);
+        const std::function<void()> on_prompt_miss = [&] {
+          const std::size_t host_need = models::h3::encode_evict_host_need_bytes({
+              .has_resident_text = codecs.has_resident_text(),
+              .dit_load_pending = dit_load_pending_,
+              .can_preload_text = codecs.can_preload_text(),
+              .is_comfy_nvfp4 = codecs.is_comfy_nvfp4_text(),
+              .precision = codecs.text_precision(),
+              .config = codecs.text_config(),
+              .full_host_bytes = codecs.text_estimated_host_bytes(),
+              .peer_host_need_bytes = codecs.peer_host_need_bytes(),
+              .host_budget = cuda::probe_host_budget(options_.device),
+          });
+          if (host_need > 0) plan_eviction_for_phase(gpu::Phase::encode, 0, host_need, stream, "encode_evict");
+        };
+        models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out, &on_prompt_miss);
         if (!options_.save_request.empty()) {
           if (s.wplan.is_windowed())
             throw engine::ValidationError(
@@ -1058,9 +1069,11 @@ class H3Pipeline final : public engine::Pipeline {
     load_dit_and_controlnet(options_, stack, dit_reload_spec_.eff_loras, w4a4_opts, dit_reload_spec_.cn_bytes, true, stream);
     dit_load_pending_ = false;
     loaded = true;
+    const double reload_ms = since_ms(t0);
+    perf::state().set_field("dit_reload_ms", std::format("{:.1f}", reload_ms));
     if (banner_pending_) {
       banner_pending_ = false;
-      write_banner(since_ms(t0) / 1000.0);
+      write_banner(reload_ms / 1000.0);
     }
   }
 
@@ -1555,6 +1568,32 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
 }
 
 namespace models::h3 {
+
+std::size_t encode_evict_host_need_bytes(const EncodeEvictInputs& in) {
+  if (in.has_resident_text || in.dit_load_pending || in.full_host_bytes == 0) return 0;
+  const std::size_t total_need = vram::sat_add(in.full_host_bytes, in.peer_host_need_bytes);
+  bool uses_packed_loader = false;
+  switch (in.precision) {
+    case text_encoder::WeightPrecision::int4:
+      uses_packed_loader = true;
+      break;
+    case text_encoder::WeightPrecision::nvfp4:
+    case text_encoder::WeightPrecision::nvfp4a8:
+      uses_packed_loader = in.is_comfy_nvfp4;
+      break;
+    case text_encoder::WeightPrecision::int8:
+    case text_encoder::WeightPrecision::w4a8:
+    case text_encoder::WeightPrecision::bf16:
+      uses_packed_loader = false;
+      break;
+  }
+  const bool streams_from_disk =
+      uses_packed_loader
+          ? (os::plan_host_tier(total_need, 0, in.host_budget) == os::HostTier::disk)
+          : (!in.can_preload_text ||
+             os::plan_host_tier(total_need, in.full_host_bytes, in.host_budget) != os::HostTier::host_pinned);
+  return streams_from_disk ? text_encoder::streaming_working_set_bytes(in.config, in.precision) : in.full_host_bytes;
+}
 
 void reset_graph_cache(model::Model& model, cudaStream_t stream, bool trim) noexcept {
   if (model.graph_cache) {

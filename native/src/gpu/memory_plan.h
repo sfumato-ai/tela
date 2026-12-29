@@ -87,6 +87,11 @@ struct EvictionPlan {
   Fit fit{};
 };
 
+struct HostFitCredit {
+  std::size_t pending_bytes = 0;
+  bool skip_ledger_refresh = false;
+};
+
 [[nodiscard]] Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs);
 [[nodiscard]] EvictionPlan pick_evictions(const Snapshot& snapshot, std::span<const EvictableStage> stages,
                                           std::span<const PhaseCost> incoming_phase, int device_id = 0);
@@ -97,6 +102,6 @@ struct EvictionPlan {
 void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::HostMemInfo& mem,
                      std::size_t budget_cap_bytes = 0, const Snapshot* live_snapshot = nullptr,
                      std::optional<std::size_t> cgroup_avail_bytes = std::nullopt,
-                     std::size_t process_rss_bytes = 0);
+                     std::size_t process_rss_bytes = 0, HostFitCredit credit = {});
 
 }  // namespace tela::gpu

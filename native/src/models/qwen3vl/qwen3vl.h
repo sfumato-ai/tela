@@ -342,6 +342,7 @@ struct Close {
 WeightPrecision default_precision();
 std::size_t checkpoint_store_bytes(const std::filesystem::path& path);
 std::size_t estimate_host_bytes(const std::filesystem::path& path, WeightPrecision precision);
+std::size_t streaming_working_set_bytes(const Config& cfg, WeightPrecision precision);
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
                                      const OpenOptions& opts = {});
 const Config& config(const Encoder& encoder) noexcept;

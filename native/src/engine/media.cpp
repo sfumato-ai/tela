@@ -155,7 +155,8 @@ std::vector<int> pick_clip_frames(int source_frames, double src_fps, double targ
 }
 
 bool resample_clip_frames(std::vector<std::uint8_t>& source, int source_frames, std::size_t frame_bytes,
-                          std::span<const int> picked, std::vector<std::uint8_t>& out) {
+                          std::span<const int> picked, std::vector<std::uint8_t>& out,
+                          gpu::HostFitCredit credit) {
   if (picked.empty()) {
     out.clear();
     return true;
@@ -176,7 +177,7 @@ bool resample_clip_frames(std::vector<std::uint8_t>& source, int source_frames, 
     return true;
   }
   const std::size_t resampled_bytes = picked.size() * frame_bytes;
-  gpu::require_host_memory(resampled_bytes, "read_clip resampled frames");
+  gpu::require_host_memory(resampled_bytes, "read_clip resampled frames", credit);
   std::vector<std::uint8_t> alias_tmp;
   std::vector<std::uint8_t>& dst = (&out == &source) ? alias_tmp : out;
   dst.clear();
@@ -195,8 +196,28 @@ bool resample_clip_frames(std::vector<std::uint8_t>& source, int source_frames, 
 
 namespace {
 
+std::size_t sat_rgb_bytes(int frames, int height, int width) noexcept {
+  if (frames <= 0 || height <= 0 || width <= 0) return 0;
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  auto sat_mul = [](std::size_t a, std::size_t b) noexcept -> std::size_t {
+    return (b != 0 && a > k_max / b) ? k_max : a * b;
+  };
+  return sat_mul(sat_mul(sat_mul(static_cast<std::size_t>(frames), static_cast<std::size_t>(height)),
+                         static_cast<std::size_t>(width)),
+                 std::size_t{3});
+}
+
+int compute_source_frame_limit(const ClipProbe& info, int max_frames, double target_fps) noexcept {
+  if (max_frames <= 0) return 0;
+  if (target_fps == 0.0) return max_frames;
+  const double raw = std::ceil(double(max_frames) * info.fps / target_fps) + 2.0;
+  if (!std::isfinite(raw) || raw >= double(std::numeric_limits<int>::max())) return std::numeric_limits<int>::max();
+  return std::max(1, static_cast<int>(raw));
+}
+
 std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, int* count,
-                                   int max_source_frames = 0, std::int64_t expected_frames = 0) {
+                                   int max_source_frames = 0, std::int64_t expected_frames = 0,
+                                   gpu::HostFitCredit credit = {}) {
   const std::string u8 = parse::utf8_from_path(file);
   const std::size_t frame_bytes = os::checked_rgb_bytes(1, height, width);
   Args opts = {"-f", "rawvideo", "-pix_fmt", "rgb24"};
@@ -206,7 +227,7 @@ std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, 
   std::vector<std::uint8_t> rgb;
   if (expected_frames > 0 && expected_frames <= std::numeric_limits<int>::max()) {
     const std::size_t est_bytes = os::checked_rgb_bytes(static_cast<int>(expected_frames), height, width);
-    gpu::require_host_memory(est_bytes, "read_clip(" + parse::utf8_from_path(file.filename()) + ")");
+    gpu::require_host_memory(est_bytes, "read_clip(" + parse::utf8_from_path(file.filename()) + ")", credit);
     rgb.reserve(est_bytes);
   }
   std::vector<std::uint8_t> frame(frame_bytes);
@@ -216,7 +237,7 @@ std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, 
     const std::size_t next_size = rgb.size() + frame_bytes;
     if (next_size > checked_limit) {
       const std::size_t target_cap = std::max(next_size, rgb.capacity() + std::max(frame_bytes, rgb.capacity() / 2));
-      gpu::require_host_memory(target_cap, "read_clip(" + parse::utf8_from_path(file.filename()) + ")");
+      gpu::require_host_memory(target_cap, "read_clip(" + parse::utf8_from_path(file.filename()) + ")", credit);
       checked_limit = target_cap;
     }
     rgb.insert(rgb.end(), frame.begin(), frame.end());
@@ -344,18 +365,48 @@ void check_file(const fs::path& file, const char* what) {
   if (!fs::exists(file)) throw std::runtime_error(std::string(what) + " not found: " + parse::utf8_from_path(file));
 }
 
-Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
+ClipReadBounds clip_read_bounds(const ClipProbe& info, int max_frames, double target_fps) noexcept {
+  if (info.width <= 0 || info.height <= 0 || !std::isfinite(info.fps) || info.fps <= 0.0 ||
+      !std::isfinite(target_fps) || target_fps < 0.0)
+    return {};
+  const bool keep_native_fps = (target_fps == 0.0);
+  const double eff_fps = keep_native_fps ? info.fps : target_fps;
+  const int src_limit = compute_source_frame_limit(info, max_frames, target_fps);
+  std::int64_t expected_src = info.nb_frames > 0 ? info.nb_frames : 0;
+  if (src_limit > 0) expected_src = expected_src > 0 ? std::min<std::int64_t>(expected_src, src_limit) : src_limit;
+  const int source_frames =
+      expected_src <= 0 ? 0 : static_cast<int>(std::min<std::int64_t>(expected_src, std::numeric_limits<int>::max()));
+  int target_frames = 0;
+  if (source_frames > 0) {
+    if (keep_native_fps) {
+      target_frames = source_frames;
+    } else {
+      const double est = std::ceil(double(source_frames) * eff_fps / info.fps);
+      int raw_target = (!std::isfinite(est) || est >= double(std::numeric_limits<int>::max()))
+                           ? std::numeric_limits<int>::max()
+                           : std::max(1, static_cast<int>(est));
+      if (max_frames > 0) raw_target = std::min(raw_target, max_frames);
+      target_frames = raw_target;
+    }
+  }
+  return {
+      .source_frames = source_frames,
+      .target_frames = target_frames,
+      .source_rgb_bytes = sat_rgb_bytes(source_frames, info.height, info.width),
+      .target_rgb_bytes = sat_rgb_bytes(target_frames, info.height, info.width),
+  };
+}
+
+Clip read_clip(const fs::path& video, int max_frames, double target_fps, gpu::HostFitCredit credit) {
   if (!std::isfinite(target_fps) || target_fps < 0.0) fail("target_fps must be finite and non-negative");
   const ClipProbe info = probe_clip_stream(video);
   const bool keep_native_fps = (target_fps == 0.0);
   const double eff_fps = keep_native_fps ? info.fps : target_fps;
-  const int src_limit =
-      max_frames > 0 ? (keep_native_fps ? max_frames : int(std::ceil(max_frames * info.fps / eff_fps)) + 2) : 0;
-  std::int64_t expected_src = info.nb_frames;
-  if (src_limit > 0) expected_src = expected_src > 0 ? std::min<std::int64_t>(expected_src, src_limit) : src_limit;
-  if (expected_src > 0 && expected_src <= std::numeric_limits<int>::max()) {
-    gpu::require_host_memory(os::checked_rgb_bytes(static_cast<int>(expected_src), info.height, info.width),
-                         "read_clip(" + parse::utf8_from_path(video.filename()) + ")");
+  const int src_limit = compute_source_frame_limit(info, max_frames, target_fps);
+  const ClipReadBounds bounds = clip_read_bounds(info, max_frames, target_fps);
+  if (bounds.source_frames > 0) {
+    gpu::require_host_memory(os::checked_rgb_bytes(bounds.source_frames, info.height, info.width),
+                             "read_clip(" + parse::utf8_from_path(video.filename()) + ")", credit);
   }
 
   Clip clip;
@@ -370,7 +421,7 @@ Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
   int source_frames = 0;
   std::vector<std::uint8_t> source;
   try {
-    source = read_rgb(video, clip.width, clip.height, &source_frames, src_limit, expected_src);
+    source = read_rgb(video, clip.width, clip.height, &source_frames, src_limit, bounds.source_frames, credit);
   } catch (...) {
     if (audio_fut.valid()) {
       try {
@@ -387,7 +438,7 @@ Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
     std::vector<int> picked = media_detail::pick_clip_frames(source_frames, info.fps, eff_fps);
     if (max_frames > 0 && int(picked.size()) > max_frames) picked.resize(static_cast<std::size_t>(max_frames));
     const std::size_t frame_bytes = os::checked_rgb_bytes(1, clip.height, clip.width);
-    (void)media_detail::resample_clip_frames(source, source_frames, frame_bytes, picked, clip.frames);
+    (void)media_detail::resample_clip_frames(source, source_frames, frame_bytes, picked, clip.frames, credit);
     clip.count = int(picked.size());
   }
   if (info.has_audio) {
@@ -398,11 +449,11 @@ Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
   return clip;
 }
 
-Picture read_picture(const fs::path& image) {
+Picture read_picture(const fs::path& image, gpu::HostFitCredit credit) {
   Picture picture;
   std::tie(picture.width, picture.height) = probe_size(image);
   int count = 0;
-  picture.rgb = read_rgb(image, picture.width, picture.height, &count, 0, 1);
+  picture.rgb = read_rgb(image, picture.width, picture.height, &count, 0, 1, credit);
   if (count != 1) fail(parse::utf8_from_path(image) + " is not one picture");
   return picture;
 }

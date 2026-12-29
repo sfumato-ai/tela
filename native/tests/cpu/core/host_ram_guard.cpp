@@ -81,10 +81,139 @@ void test_headroom_and_synthetic_commit_cap() {
   });
   require(over.find("no_double_count_over") != std::string::npos && over.find("--ram-budget") != std::string::npos,
           "exceeding max(owned, rss) cap must fail cleanly: " + over);
-  // Headroom must NOT be double-subtracted (must exceed budget - reserve - rss - owned).
   const std::string over_double = std::format("{:.2f} GiB headroom", double(expected_headroom) / double(GiB));
   require(over.find(over_double) != std::string::npos,
           "formatted headroom must use max(owned, observed), expected '" + over_double + "' in: " + over);
+}
+
+void test_host_fit_credit_boundaries() {
+  constexpr std::size_t GiB = std::size_t(1) << 30;
+  const os::HostMemInfo host32{32 * GiB, 24 * GiB, 24 * GiB, 0};
+  const std::size_t budget = 16 * GiB;
+  const std::size_t reserve16 = os::host_reserve_bytes(budget);
+  const std::size_t rss = 6 * GiB;
+  const std::size_t owned = 5 * GiB;
+  const std::size_t self_pending = 3 * GiB;
+  const std::size_t sibling_pending = 1 * GiB;
+  const std::size_t total_pending = self_pending + sibling_pending;
+
+  const gpu::Snapshot live_pending{
+      .limits = {
+          {{gpu::ResourceKind::ram, 0},
+           {.free_bytes = 24 * GiB,
+            .floor_bytes = reserve16,
+            .owned_bytes = owned,
+            .pending_bytes = total_pending,
+            .pending_owned_bytes = total_pending},
+           true,
+           false},
+          {{gpu::ResourceKind::commit, 0},
+           {.free_bytes = 24 * GiB,
+            .floor_bytes = reserve16,
+            .owned_bytes = owned,
+            .pending_bytes = total_pending,
+            .pending_owned_bytes = total_pending},
+           true,
+           false},
+      },
+  };
+
+  const std::size_t expected_with_credit = budget - reserve16 - rss - sibling_pending;
+  const gpu::HostFitCredit self_credit{.pending_bytes = self_pending, .skip_ledger_refresh = true};
+  gpu::verify_host_fit(expected_with_credit, "credit_exact_fit", host32, budget, &live_pending, std::nullopt, rss,
+                       self_credit);
+  require(!error_of([&] {
+             gpu::verify_host_fit(expected_with_credit + 1, "credit_exceeds_sibling", host32, budget, &live_pending,
+                                  std::nullopt, rss, self_credit);
+           }).empty(),
+          "HostFitCredit must preserve sibling pending_bytes");
+  require(!error_of([&] {
+             gpu::verify_host_fit(expected_with_credit, "no_credit_double_counts", host32, budget, &live_pending,
+                                  std::nullopt, rss);
+           }).empty(),
+          "without credit, self pending_bytes reduces headroom");
+
+  const gpu::Snapshot owned_dominant{
+      .limits = {
+          {{gpu::ResourceKind::ram, 0},
+           {.free_bytes = 24 * GiB,
+            .floor_bytes = reserve16,
+            .owned_bytes = 7 * GiB,
+            .pending_bytes = 1 * GiB,
+            .pending_owned_bytes = 1 * GiB},
+           true,
+           false},
+          {{gpu::ResourceKind::commit, 0},
+           {.free_bytes = 24 * GiB,
+            .floor_bytes = reserve16,
+            .owned_bytes = 7 * GiB,
+            .pending_bytes = 1 * GiB,
+            .pending_owned_bytes = 1 * GiB},
+           true,
+           false},
+      },
+  };
+  const std::size_t owned_headroom = budget - reserve16 - 7 * GiB;
+  const gpu::HostFitCredit over_credit{.pending_bytes = 10 * GiB, .skip_ledger_refresh = true};
+  gpu::verify_host_fit(owned_headroom, "over_credit_clamps_pending_only", host32, budget, &owned_dominant,
+                       std::nullopt, rss, over_credit);
+  require(!error_of([&] {
+             gpu::verify_host_fit(owned_headroom + 1, "over_credit_must_not_touch_owned", host32, budget,
+                                  &owned_dominant, std::nullopt, rss, over_credit);
+           }).empty(),
+          "HostFitCredit must never credit owned_bytes even when credit > pending_bytes");
+
+  const os::HostMemInfo host16{16 * GiB, 6 * GiB, 6 * GiB, 0};
+  const std::size_t reserve_phys = os::host_reserve_bytes(16 * GiB);
+  const gpu::Snapshot phys_live{
+      .limits = {
+          {{gpu::ResourceKind::ram, 0},
+           {.free_bytes = 6 * GiB,
+            .floor_bytes = reserve_phys,
+            .owned_bytes = 1 * GiB,
+            .pending_bytes = 3 * GiB,
+            .pending_owned_bytes = 3 * GiB},
+           true,
+           false},
+          {{gpu::ResourceKind::commit, 0},
+           {.free_bytes = 6 * GiB,
+            .floor_bytes = reserve_phys,
+            .owned_bytes = 1 * GiB,
+            .pending_bytes = 3 * GiB,
+            .pending_owned_bytes = 3 * GiB},
+           true,
+           false},
+      },
+  };
+  const std::size_t phys_headroom = 6 * GiB - reserve_phys - 1 * GiB;
+  const gpu::HostFitCredit phys_credit{.pending_bytes = 2 * GiB, .skip_ledger_refresh = true};
+  gpu::verify_host_fit(phys_headroom, "phys_credit_exact_fit", host16, 0, &phys_live, std::nullopt, 0, phys_credit);
+  require(!error_of([&] {
+             gpu::verify_host_fit(phys_headroom + 1, "phys_credit_protects_peer", host16, 0, &phys_live, std::nullopt,
+                                  0, phys_credit);
+           }).empty(),
+          "physical-RAM HostFitCredit must protect concurrent pending_bytes when --ram-budget is unset");
+}
+
+void test_clip_read_bounds() {
+  const engine::ClipProbe p12{.width = 64, .height = 48, .fps = 12.0, .fps_num = 12, .fps_den = 1, .nb_frames = 12};
+  const engine::ClipReadBounds up = engine::clip_read_bounds(p12, 0, 24.0);
+  require(up.source_frames == 12 && up.target_frames == 24, "12->24fps bounds");
+  require(up.source_rgb_bytes == os::checked_rgb_bytes(12, 48, 64), "12fps source rgb bytes");
+  require(up.target_rgb_bytes == os::checked_rgb_bytes(24, 48, 64), "24fps target rgb bytes");
+  require(up.peak_rgb_bytes() == up.source_rgb_bytes + up.target_rgb_bytes,
+          "upsampling peak accounts for simultaneous source + target buffers");
+
+  const engine::ClipProbe p60{.width = 64, .height = 48, .fps = 60.0, .fps_num = 60, .fps_den = 1, .nb_frames = 120};
+  const engine::ClipReadBounds dn = engine::clip_read_bounds(p60, 24, 24.0);
+  require(dn.source_frames == 62 && dn.target_frames == 24, "60->24fps bounded by max_frames");
+  require(dn.peak_rgb_bytes() == dn.source_rgb_bytes, "downsampling peak equals source_rgb_bytes");
+
+  const engine::ClipReadBounds native = engine::clip_read_bounds(p60, 20, 0.0);
+  require(native.source_frames == 20 && native.target_frames == 20, "native fps keeps max_frames");
+
+  const engine::ClipReadBounds bad = engine::clip_read_bounds({}, 10, 24.0);
+  require(bad.source_frames == 0 && bad.target_frames == 0 && bad.peak_rgb_bytes() == 0, "empty probe yields 0 bounds");
 }
 
 void test_ram_budget_and_streaming_differential() {
@@ -131,6 +260,8 @@ int main() {
   return check::run("host_ram_guard", [] {
     test_checked_rgb_bytes_and_overflow();
     test_headroom_and_synthetic_commit_cap();
+    test_host_fit_credit_boundaries();
+    test_clip_read_bounds();
     test_ram_budget_and_streaming_differential();
   });
 }

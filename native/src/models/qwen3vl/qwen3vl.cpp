@@ -1640,6 +1640,24 @@ std::size_t estimate_host_bytes(const std::filesystem::path& path, WeightPrecisi
   return store;
 }
 
+std::size_t streaming_working_set_bytes(const Config& cfg, WeightPrecision precision) {
+  constexpr std::size_t k_base_working_set_bytes = std::size_t(256) << 20;
+  if (cfg.hidden <= 0 || cfg.ffn <= 0 || cfg.q_heads <= 0 || cfg.kv_heads <= 0 || cfg.head_dim <= 0)
+    return k_base_working_set_bytes;
+  std::size_t stage_bytes = 0;
+  switch (precision) {
+    case WeightPrecision::int8:
+    case WeightPrecision::int4:
+    case WeightPrecision::w4a8:
+    case WeightPrecision::nvfp4:
+    case WeightPrecision::nvfp4a8:
+    case WeightPrecision::bf16:
+      stage_bytes = layer_slot_bytes(precision, cfg);
+      break;
+  }
+  return vram::sat_add(stage_bytes, k_base_working_set_bytes);
+}
+
 void Close::operator()(Encoder* encoder) const { delete encoder; }
 
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,

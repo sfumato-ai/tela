@@ -818,6 +818,7 @@ if(TELA_TESTS)
   tela_add_test(cpu engine_inpaint tests/cpu/engine/engine_inpaint.cpp tela_engine)
   tela_add_test(cpu h3_av_latent tests/cpu/models/h3_av_latent.cpp tela_cli_support)
   add_dependencies(test_h3_av_latent tela-cli)
+  tela_add_test(cpu h3_encode_evict_deferral tests/cpu/models/h3_encode_evict_deferral.cpp tela_h3_pipeline tela_qwen3vl)
   tela_add_test(cpu engine_interactions tests/cpu/engine/engine_interactions.cpp tela_cli_support)
   tela_add_test(cpu engine_media tests/cpu/engine/engine_media.cpp tela_engine_util)
   tela_add_test(cpu remux_long_pcm_trim_and_sink_fsm tests/cpu/engine/remux_long_pcm_trim_and_sink_fsm.cpp tela_engine_util)
@@ -1046,8 +1047,10 @@ if(TELA_TESTS)
     engine_serve
     multirequest_media_matrix
     fastpath_contracts
+    h3_encode_evict_deferral
     h3_preview_tae
     health_residency
+    host_ram_guard
     pinned_reserved_ledger
     regressions_v0518
     serve_auth

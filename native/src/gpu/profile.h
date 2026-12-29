@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/os.h"
+#include "gpu/memory_plan.h"
 #include "kernels/attn/attn.h"
 #include "kernels/linear/linear.h"
 
@@ -74,6 +75,6 @@ bool supported(linear::Format format, const Facts& facts);
 bool supported(linear::Path path, const Facts& facts);
 bool supported(linear::Format format, linear::Path path, const Facts& facts);
 bool supported(attn::Path path, const Facts& facts);
-void require_host_memory(std::size_t need_bytes, std::string_view label);
+void require_host_memory(std::size_t need_bytes, std::string_view label, HostFitCredit credit = {});
 
 }

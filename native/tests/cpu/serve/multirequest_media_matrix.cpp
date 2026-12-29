@@ -1,8 +1,12 @@
 #include "common/test_support.h"
+#include "core/capacity.h"
+#include "core/checked.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "engine/media.h"
 #include "render_spec.h"
 #include "serve.h"
+#include "serve/internal.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -10,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -326,9 +331,258 @@ void test_multirequest_media_matrix_100x() {
       render_calls.load(), free_calls.load());
 }
 
+void write_test_png(const fs::path& p, int w, int h, std::uint8_t seed) {
+  std::vector<std::uint8_t> rgb(os::checked_rgb_bytes(1, h, w));
+  for (std::size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<std::uint8_t>((i * 13 + seed) & 0xFF);
+  engine::write_png(rgb.data(), w, h, p);
+}
+
+void write_test_clip(const fs::path& p, int w, int h, int frames, double fps, std::uint8_t seed) {
+  std::vector<std::uint8_t> rgb(os::checked_rgb_bytes(frames, h, w));
+  for (std::size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<std::uint8_t>((i * 29 + seed) & 0xFF);
+  tela_outputs out{};
+  out.frames = rgb.data();
+  out.frame_count = frames;
+  out.width = w;
+  out.height = h;
+  engine::write_clip(out, p, {16, "yuv420p", "libx264", "ultrafast"}, fps);
+}
+
+admission::Account ram_account() {
+  const auto lim = cuda::memory_ledger().inspect({admission::ResourceKind::ram, 0});
+  require(lim.has_value(), "ram ledger limit must exist");
+  return lim->account;
+}
+
+struct MediaFixtures {
+  fs::path img1, img2, img3, corrupt_png;
+  fs::path vid1, vid2, vid12, bad_mp4;
+  fs::path big1, big2;
+};
+
+MediaFixtures make_media_fixtures(const fs::path& dir) {
+  (void)engine::require_media_tool("ffmpeg", "multirequest_media_matrix fixtures");
+  (void)engine::require_media_tool("ffprobe", "multirequest_media_matrix fixtures");
+  MediaFixtures f{
+      .img1 = dir / "img1.png",
+      .img2 = dir / "img2.png",
+      .img3 = dir / "img3.png",
+      .corrupt_png = dir / "corrupt.png",
+      .vid1 = dir / "vid1.mp4",
+      .vid2 = dir / "vid2.mp4",
+      .vid12 = dir / "vid12.mp4",
+      .bad_mp4 = dir / "bad.mp4",
+      .big1 = dir / "big1.mp4",
+      .big2 = dir / "big2.mp4",
+  };
+  write_test_png(f.img1, 64, 64, 1);
+  write_test_png(f.img2, 96, 64, 2);
+  write_test_png(f.img3, 64, 96, 3);
+  write_bytes(f.corrupt_png, "not-a-valid-png");
+  write_test_clip(f.vid1, 64, 64, 8, 24.0, 10);
+  write_test_clip(f.vid2, 64, 64, 8, 24.0, 20);
+  write_test_clip(f.vid12, 64, 64, 12, 12.0, 30);
+  write_bytes(f.bad_mp4, "not-a-valid-mp4");
+  write_test_clip(f.big1, 256, 256, 24, 24.0, 40);
+  write_test_clip(f.big2, 256, 256, 24, 24.0, 50);
+  return f;
+}
+
+void test_serve_ref_ledger_gate_matrix(const MediaFixtures& f) {
+  auto verify_ok = [](const cli::RefBundle& refs, int frames, double fps, std::size_t want_sheets,
+                      std::size_t want_clips, int min_clip0_frames = 0) {
+    cuda::refresh_host_memory();
+    const admission::Account before = ram_account();
+    admission::Ledger::Grant grant;
+    cli::LoadedRefs loaded;
+    {
+      const ScopeGuard cleanup([&] { grant.teardown([&] { loaded = {}; }); });
+      loaded = cli::serve_detail::load_request_refs(refs, frames, fps, grant);
+      require(grant.is_backed(), "successful ref load must leave ref_grant backed");
+      require(loaded.sheets.size() == want_sheets, "sheet count mismatch");
+      require(loaded.clips.size() == want_clips, "clip count mismatch");
+      if (min_clip0_frames > 0)
+        require(!loaded.clips.empty() && loaded.clips[0].count >= min_clip0_frames, "clip0 frame count too small");
+    }
+    const admission::Account after = ram_account();
+    require(cuda::memory_ledger().snapshot().healthy, "ledger healthy after ref teardown");
+    require(after.owned_bytes == before.owned_bytes, "owned_bytes restored after ref teardown");
+    require(after.pending_bytes == 0, "pending_bytes == 0 after ref teardown");
+  };
+
+  auto verify_fail_rollback = [](const cli::RefBundle& refs, int frames, double fps, std::string_view label) {
+    cuda::refresh_host_memory();
+    const admission::Account before = ram_account();
+    require(before.returned_bytes == 0 && before.pending_bytes == 0, "clean baseline before failing ref load");
+    admission::Ledger::Grant grant;
+    bool threw_bad_request = false;
+    try {
+      (void)cli::serve_detail::load_request_refs(refs, frames, fps, grant);
+    } catch (const cli::BadRequest&) {
+      threw_bad_request = true;
+    }
+    require(threw_bad_request, std::string(label) + ": expected cli::BadRequest");
+    require(!grant.is_backed(), std::string(label) + ": failing load must not back ref_grant");
+    const admission::Account after = ram_account();
+    require(cuda::memory_ledger().snapshot().healthy, std::string(label) + ": ledger healthy after rollback");
+    require(after.owned_bytes == before.owned_bytes, std::string(label) + ": owned_bytes unchanged after rollback");
+    require(after.pending_bytes == 0, std::string(label) + ": pending_bytes == 0 after rollback");
+    require(after.returned_bytes == 0, std::string(label) + ": zero phantom returned_bytes after rollback");
+  };
+
+  verify_ok(cli::parse_refs({parse::utf8_from_path(f.img1)}), 0, 24.0, 1, 0);
+  verify_ok(cli::parse_refs({parse::utf8_from_path(f.vid1)}), 0, 24.0, 0, 1, 8);
+  verify_ok(cli::parse_refs({parse::utf8_from_path(f.vid1), parse::utf8_from_path(f.vid2)}), 0, 24.0, 0, 2, 8);
+  verify_ok(cli::parse_refs({parse::utf8_from_path(f.img1), parse::utf8_from_path(f.vid1)}), 0, 24.0, 1, 1, 8);
+  verify_ok(cli::parse_refs({parse::utf8_from_path(f.img1), parse::utf8_from_path(f.vid1),
+                             parse::utf8_from_path(f.vid2)}),
+            0, 24.0, 1, 2, 8);
+  verify_ok(cli::parse_refs({parse::utf8_from_path(f.vid12)}), 0, 24.0, 0, 1, 22);
+
+  verify_fail_rollback(cli::parse_refs({parse::utf8_from_path(f.img1), parse::utf8_from_path(f.bad_mp4)}), 0, 24.0,
+                       "png+failed_probe_mp4");
+  verify_fail_rollback(cli::parse_refs({parse::utf8_from_path(f.img1), parse::utf8_from_path(f.corrupt_png)}), 0, 24.0,
+                       "corrupt_second_png");
+
+  const cli::RefBundle two_big = cli::parse_refs({parse::utf8_from_path(f.big1), parse::utf8_from_path(f.big2)});
+  {
+    const os::ScopedRamBudget tight(std::size_t(1) << 20);
+    verify_fail_rollback(two_big, 0, 24.0, "tight_ram_budget_serve");
+    const std::string cli_err = check::error_of([&] { (void)cli::load_refs(two_big, 0, 24.0); });
+    require(cli_err.find("load_refs combined guide clips") != std::string::npos &&
+                cli_err.find("--ram-budget") != std::string::npos,
+            "tight --ram-budget must reject combined CLI multi-guide load upfront: " + cli_err);
+  }
+}
+
+void test_serve_ref_ledger_tsan_stress(const MediaFixtures& f) {
+  constexpr int k_threads = 8;
+  const os::ScopedRamBudget unset_budget(std::nullopt);
+  const std::string prev_env = os::env_var("TELA_RAM_BUDGET_MB");
+  if (!prev_env.empty()) os::unset_env("TELA_RAM_BUDGET_MB");
+  const ScopeGuard restore_env([&] {
+    if (!prev_env.empty()) os::set_env("TELA_RAM_BUDGET_MB", prev_env.c_str());
+  });
+  require(os::host_ram_budget_bytes() == 0, "stress test requires unset --ram-budget");
+
+  const cli::RefBundle two_mp4 = cli::parse_refs({parse::utf8_from_path(f.vid1), parse::utf8_from_path(f.vid2)});
+  const cli::RefBundle img_and_up = cli::parse_refs({parse::utf8_from_path(f.img1), parse::utf8_from_path(f.vid12)});
+  const cli::RefBundle bad_img = cli::parse_refs({parse::utf8_from_path(f.img1), parse::utf8_from_path(f.corrupt_png)});
+  const cli::RefBundle bad_vid = cli::parse_refs({parse::utf8_from_path(f.img1), parse::utf8_from_path(f.bad_mp4)});
+  const cli::RefBundle img_and_two =
+      cli::parse_refs({parse::utf8_from_path(f.img2), parse::utf8_from_path(f.vid1), parse::utf8_from_path(f.vid2)});
+  const cli::RefBundle three_png =
+      cli::parse_refs({parse::utf8_from_path(f.img1), parse::utf8_from_path(f.img2), parse::utf8_from_path(f.img3)});
+
+  cuda::refresh_host_memory();
+  const admission::Account base = ram_account();
+
+  std::barrier sync_round(k_threads);
+  std::atomic<bool> failed{false};
+  std::mutex err_mu;
+  std::string err_msg;
+  auto record_err = [&](const std::string& msg) {
+    failed.store(true, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(err_mu);
+    if (err_msg.empty()) err_msg = msg;
+  };
+
+  {
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+      workers.emplace_back([&, t] {
+        for (int round = 0; round < 3; ++round) {
+          sync_round.arrive_and_wait();
+          admission::Ledger::Grant grant;
+          cli::LoadedRefs loaded;
+          const ScopeGuard teardown([&] { grant.teardown([&] { loaded = {}; }); });
+          const bool expect_fail = (t == 4 || t == 5);
+          try {
+            if (t == 0 || t == 1) loaded = cli::serve_detail::load_request_refs(two_mp4, 0, 24.0, grant);
+            else if (t == 2 || t == 3) loaded = cli::serve_detail::load_request_refs(img_and_up, 0, 24.0, grant);
+            else if (t == 4) loaded = cli::serve_detail::load_request_refs(bad_img, 0, 24.0, grant);
+            else if (t == 5) loaded = cli::serve_detail::load_request_refs(bad_vid, 0, 24.0, grant);
+            else loaded = cli::serve_detail::load_request_refs(img_and_two, 0, 24.0, grant);
+            if (expect_fail) record_err("failing ref combo unexpectedly succeeded on thread " + std::to_string(t));
+            if (!grant.is_backed()) record_err("successful thread missing backed ref_grant");
+          } catch (const cli::BadRequest&) {
+            if (!expect_fail) record_err("unexpected BadRequest on thread " + std::to_string(t));
+            if (grant.is_backed()) record_err("failed ref load left backed ref_grant");
+          } catch (const std::exception& ex) {
+            record_err(std::string("unexpected exception on thread ") + std::to_string(t) + ": " + ex.what());
+          }
+          sync_round.arrive_and_wait();
+        }
+      });
+    }
+    for (std::thread& w : workers) w.join();
+  }
+  require(!failed.load(), "8-thread serve ref stress failed: " + err_msg);
+  const admission::Account after_mixed = ram_account();
+  require(cuda::memory_ledger().snapshot().healthy, "ledger healthy after mixed 8-thread stress");
+  require(after_mixed.owned_bytes == base.owned_bytes && after_mixed.pending_bytes == 0,
+          "ledger clean after mixed 8-thread stress");
+
+  cuda::refresh_host_memory();
+  const os::HostCapacity cap = os::host_capacity();
+  const auto cg_lim = cuda::memory_ledger().inspect({admission::ResourceKind::cgroup, 0});
+  const std::size_t strict_floor = cap.memory.total_bytes;
+  require(strict_floor > 0, "host total_bytes must be positive");
+
+  constexpr std::size_t k_balloon_bytes = std::size_t(1) << 20;
+  admission::Ledger::Grant balloon = cuda::reserve_host_ram(k_balloon_bytes);
+  std::vector<admission::Ledger::Ceiling> ceilings = {
+      {{admission::ResourceKind::ram, 0}, strict_floor, std::nullopt},
+      {{admission::ResourceKind::commit, 0}, strict_floor, std::nullopt},
+  };
+  if (cg_lim) ceilings.push_back({{admission::ResourceKind::cgroup, 0}, strict_floor, std::nullopt});
+  const admission::Ledger::Budget floor_guard(cuda::memory_ledger(), std::move(ceilings));
+
+  std::barrier phys_barrier(k_threads);
+  std::atomic<int> phys_ok{0}, phys_rejected{0};
+  {
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+      workers.emplace_back([&] {
+        phys_barrier.arrive_and_wait();
+        admission::Ledger::Grant grant;
+        try {
+          (void)cli::serve_detail::load_request_refs(three_png, 0, 24.0, grant);
+          phys_ok.fetch_add(1, std::memory_order_relaxed);
+          grant.teardown([] {});
+        } catch (const cli::BadRequest&) {
+          phys_rejected.fetch_add(1, std::memory_order_relaxed);
+        } catch (const std::exception& ex) {
+          record_err(std::string("tight physical RAM threw non-BadRequest: ") + ex.what());
+        }
+        phys_barrier.arrive_and_wait();
+      });
+    }
+    for (std::thread& w : workers) w.join();
+  }
+  require(!failed.load(), "tight physical RAM stress failed: " + err_msg);
+  require(phys_ok.load() == 0 && phys_rejected.load() == k_threads,
+          "all 8 concurrent ref loads must reject under exhausted physical headroom with --ram-budget unset");
+  const admission::Account during_balloon = ram_account();
+  require(during_balloon.owned_bytes == base.owned_bytes && during_balloon.pending_bytes == k_balloon_bytes &&
+              during_balloon.returned_bytes == 0,
+          "rejected tight physical RAM loads must leave zero phantom returned_bytes");
+  balloon = {};
+  const admission::Account final_acc = ram_account();
+  require(cuda::memory_ledger().snapshot().healthy && final_acc.owned_bytes == base.owned_bytes &&
+              final_acc.pending_bytes == 0,
+          "ledger completely clean after tight physical RAM stress");
+}
+
 }  // namespace
 
 int main() {
+  const TempDir fixtures_dir("tela_mr_media_fixtures");
+  const MediaFixtures fixtures = make_media_fixtures(fixtures_dir.path());
+  test_serve_ref_ledger_gate_matrix(fixtures);
+  test_serve_ref_ledger_tsan_stress(fixtures);
   test_multirequest_media_matrix_100x();
   return 0;
 }

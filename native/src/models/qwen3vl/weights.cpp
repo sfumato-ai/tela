@@ -1823,12 +1823,16 @@ bool is_bf16_checkpoint(const Safetensors& checkpoint) {
 std::size_t layer_slot_bytes(WeightPrecision precision, const Config& cfg, int w4a8_group_size, int w4a8_rank,
                              bool w4a8_has_smooth, bool nvfp4_has_pre_scale) {
   Placer sizing({nullptr});
-  if (precision == WeightPrecision::bf16) walk_dense_layer<Dtype::bf16>(sizing, 0, "", cfg);
-  else if (precision == WeightPrecision::int4) walk_layer_w4(sizing, 0, "", cfg);
-  else if (precision == WeightPrecision::w4a8)
-    walk_layer_w4a8(sizing, 0, "", cfg, w4a8_group_size, w4a8_rank, w4a8_has_smooth);
-  else if (is_nvfp4_precision(precision)) walk_layer_nvfp4(sizing, 0, "", cfg, 0, true, nvfp4_has_pre_scale);
-  else walk_dense_layer<Dtype::i8>(sizing, 0, "", cfg);
+  switch (precision) {
+    case WeightPrecision::bf16: walk_dense_layer<Dtype::bf16>(sizing, 0, "", cfg); break;
+    case WeightPrecision::int8: walk_dense_layer<Dtype::i8>(sizing, 0, "", cfg); break;
+    case WeightPrecision::int4: walk_layer_w4(sizing, 0, "", cfg); break;
+    case WeightPrecision::w4a8: walk_layer_w4a8(sizing, 0, "", cfg, w4a8_group_size, w4a8_rank, w4a8_has_smooth); break;
+    case WeightPrecision::nvfp4:
+    case WeightPrecision::nvfp4a8:
+      walk_layer_nvfp4(sizing, 0, "", cfg, 0, true, nvfp4_has_pre_scale);
+      break;
+  }
   return sizing.end(0);
 }
 
