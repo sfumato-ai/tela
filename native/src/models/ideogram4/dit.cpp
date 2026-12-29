@@ -699,20 +699,20 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
   }
 
   const GraphKey key{
-      warm,
-      weights_hash_,
-      lora_generation_,
-      reinterpret_cast<std::uintptr_t>(z_f32_dev),
-      reinterpret_cast<std::uintptr_t>(v_bf16_dev),
-      reinterpret_cast<std::uintptr_t>(cond_h_dev_),
-      reinterpret_cast<std::uintptr_t>(rope_cos_dev_),
-      reinterpret_cast<std::uintptr_t>(rope_sin_dev_),
-      reinterpret_cast<std::uintptr_t>(adaln_slot_dev_),
-      reinterpret_cast<std::uintptr_t>(final_silu_slot_dev_),
-      reinterpret_cast<std::uintptr_t>(sigma_slot_dev_),
-      reinterpret_cast<std::uintptr_t>(scratch_.at(0)),
-      scratch_.capacity(),
-      stream,
+      .shape = warm,
+      .weights_hash = weights_hash_,
+      .lora_generation = lora_generation_,
+      .z_ptr = reinterpret_cast<std::uintptr_t>(z_f32_dev),
+      .v_ptr = reinterpret_cast<std::uintptr_t>(v_bf16_dev),
+      .cond_h_ptr = reinterpret_cast<std::uintptr_t>(cond_h_dev_),
+      .rope_cos_ptr = reinterpret_cast<std::uintptr_t>(rope_cos_dev_),
+      .rope_sin_ptr = reinterpret_cast<std::uintptr_t>(rope_sin_dev_),
+      .adaln_slot_ptr = reinterpret_cast<std::uintptr_t>(adaln_slot_dev_),
+      .final_silu_slot_ptr = reinterpret_cast<std::uintptr_t>(final_silu_slot_dev_),
+      .sigma_slot_ptr = reinterpret_cast<std::uintptr_t>(sigma_slot_dev_),
+      .scratch_ptr = reinterpret_cast<std::uintptr_t>(scratch_.at(0)),
+      .scratch_bytes = scratch_.capacity(),
+      .stream = stream,
   };
   const model::GraphCaptureResult res = model::capture_or_replay(
       graph_cache_, key, stream, [&] { run_body(z_f32_dev, v_bf16_dev, true, stream, nullptr, nullptr); });
