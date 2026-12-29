@@ -3,7 +3,7 @@
 #include "core/safetensors.h"
 #include "models/h3/options.h"
 #include "models/h3/image_vae.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <filesystem>
 #include <fstream>

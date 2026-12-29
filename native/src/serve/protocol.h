@@ -3,6 +3,7 @@
 #include "core/json.h"
 #include "core/os.h"
 #include "serve/jobs.h"
+#include "serve/multipart.h"
 #include "serve/transport.h"
 
 #include <array>
@@ -36,10 +37,26 @@ nlohmann::json openai_error_json(int status, std::string_view message,
 HttpResponse json_response(int status, const nlohmann::json& body,
                            std::vector<std::pair<std::string, std::string>> headers = {});
 
-HttpResponse openai_error_response(int status, std::string_view message,  // dead-wiring-ok: serve S3 API
+HttpResponse openai_error_response(int status, std::string_view message,
                                    std::optional<std::string_view> param = std::nullopt,
                                    std::optional<std::string_view> code = std::nullopt,
                                    std::vector<std::pair<std::string, std::string>> headers = {});
+
+struct MaskModifiers {
+    bool invert = false;
+    int grow = 0;
+    int feather = 0;
+};
+
+std::string normalize_option_key(std::string_view key);
+bool try_parse_multipart_mask_mod(std::string_view norm, std::string_view value,
+                                  MaskModifiers& mods);
+std::string build_mask_suffix(const MaskModifiers& mods, bool has_mask);
+void assign_mask_once(std::string& dst, std::string value, std::string_view param);
+std::optional<std::string_view> find_multipart_value_ci(const MultipartForm& form,
+                                                        std::string_view key_lower) noexcept;
+std::string materialize_or_resolve_part(const cli::MediaResolver& resolver,
+                                        const MultipartPart& part, std::string_view fallback_ext);
 
 nlohmann::json format_video_job_json(const JobSnapshot& snap);
 std::string format_video_sse_event(const JobSnapshot& snap);
@@ -48,7 +65,7 @@ using VideoSseFormatFn = std::function<std::string(const JobSnapshot&)>;
 
 class VideoSse final : public SseStream {
   public:
-    static bool attach(JobStore& store, std::string_view job_id, AsyncResponseHandle handle,  // dead-wiring-ok: serve S3 API
+    static bool attach(JobStore& store, std::string_view job_id, AsyncResponseHandle handle,
                        std::vector<std::pair<std::string, std::string>> headers = {},
                        VideoSseFormatFn format_fn = {});
 

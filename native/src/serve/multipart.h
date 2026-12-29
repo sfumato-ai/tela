@@ -27,7 +27,7 @@ struct MultipartPart {
         return std::string_view(body->data() + offset, len);
     }
 
-    bool is_binary() const noexcept;  // dead-wiring-ok: serve S3 API
+    bool is_binary() const noexcept;
 };
 
 struct MultipartResult;
@@ -40,21 +40,21 @@ class MultipartForm {
         : body_(std::move(body_in)), parts_(std::move(parts_in)) {}
 
     static bool parse_boundary(std::string_view content_type, std::string& boundary_out,
-                               std::string& error_out);  // dead-wiring-ok: serve S3 API
+                               std::string& error_out);
     static MultipartResult parse(std::string_view content_type,
-                                 std::string body);  // dead-wiring-ok: serve S3 API
+                                 std::string body);
     static MultipartResult parse(std::string_view content_type,
-                                 std::shared_ptr<const std::string> body);  // dead-wiring-ok: serve S3 API
+                                 std::shared_ptr<const std::string> body);
 
-    const std::vector<MultipartPart>& parts() const noexcept { return parts_; }  // dead-wiring-ok: serve S3 API
-    std::size_t size() const noexcept { return parts_.size(); }  // dead-wiring-ok: serve S3 API
-    bool empty() const noexcept { return parts_.empty(); }  // dead-wiring-ok: serve S3 API
-    std::string_view raw_body() const noexcept {  // dead-wiring-ok: serve S3 API
+    const std::vector<MultipartPart>& parts() const noexcept { return parts_; }
+    std::size_t size() const noexcept { return parts_.size(); }
+    bool empty() const noexcept { return parts_.empty(); }
+    std::string_view raw_body() const noexcept {
         return body_ ? std::string_view(*body_) : std::string_view{};
     }
 
-    std::optional<std::string_view> field_ci(std::string_view name_lower) const noexcept;  // dead-wiring-ok: serve S3 API
-    std::vector<const MultipartPart*> find_all_ci(std::string_view name_lower) const;  // dead-wiring-ok: serve S3 API
+    std::optional<std::string_view> field_ci(std::string_view name_lower) const noexcept;
+    std::vector<const MultipartPart*> find_all_ci(std::string_view name_lower) const;
 
   private:
     std::shared_ptr<const std::string> body_;

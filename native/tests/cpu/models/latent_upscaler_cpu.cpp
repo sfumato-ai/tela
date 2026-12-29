@@ -18,7 +18,7 @@
 #include "models/h3/pipeline/internal.h"
 #include "models/h3/stages.h"
 #include "output_name.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

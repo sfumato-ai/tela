@@ -1,6 +1,6 @@
 #include "common/test_support.h"
 
-#include "render_spec.h"
+#include "spec/render_spec.h"
 #include "core/spill_file.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"

@@ -1,8 +1,8 @@
 #pragma once
 
 #include "engine/media.h"
-#include "engine/pipeline.h"
-#include "render_spec.h"
+#include "engine/pipeline_types.h"
+#include "spec/render_spec.h"
 
 #include <nlohmann/json.hpp>
 

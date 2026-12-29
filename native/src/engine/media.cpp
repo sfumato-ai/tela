@@ -3,8 +3,7 @@
 
 #include "core/os.h"
 #include "core/parse.h"
-#include "gpu/profile.h"
-#include "engine/inpaint.h"
+#include "gpu/memory_plan.h"
 #include "models/common/fit.h"
 
 #include <algorithm>
@@ -857,7 +856,9 @@ ControlFrames load_control_frames(const std::filesystem::path& path, int target_
                                   double target_fps) {
   check_file(path, "control");
   const ClipScale scale{ClipScaleMode::cover, target_w, target_h, 0.0, "lanczos"};
-  if (inpaint::is_image_path(path)) {
+  const std::string ext = parse::ascii_lower(parse::utf8_from_path(path.extension()));
+  const bool is_img = ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".webp";
+  if (is_img) {
     const Picture pic = read_picture(path, {}, scale);
     return fit_control_frames(pic.rgb.data(), 1, pic.width, pic.height, target_frames, target_w, target_h);
   }

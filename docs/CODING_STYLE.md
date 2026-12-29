@@ -56,8 +56,8 @@ Do not accept messy code merely because it works. Always prioritize structural s
 ```text
 core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> apps/tela/
   |         |                  ^               |                     |           ^
-  +-> text/ -------------------+               +-> serve/ -----------+-----------+
-  +-> plan/ -------------------+ (via models/common; serve/ is pure-host, zero CUDA)
+  +-> text/ -------------------+               +-> spec/ -> serve/ --+-----------+
+  +-> plan/ -------------------+ (via models/common; spec/ & serve/ are pure-host, zero CUDA)
   +-> gpu/ --------------------+
 ```
 

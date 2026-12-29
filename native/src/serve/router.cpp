@@ -1,6 +1,7 @@
 #include "serve/router.h"
 
 #include "core/fetch.h"
+#include "core/log.h"
 #include "core/parse.h"
 #include "core/scope_guard.h"
 #include "serve/protocol.h"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -99,7 +101,7 @@ std::string RenderRouter::default_model() const {
     return default_model_;
 }
 
-bool RenderRouter::start_drain() noexcept {  // dead-wiring-ok: serve S3b API
+bool RenderRouter::start_drain() noexcept {
     bool changed = false;
     {
         std::lock_guard lk(router_mu_);
@@ -129,7 +131,7 @@ bool RenderRouter::resume() noexcept {
     return changed;
 }
 
-bool RenderRouter::wait_drain(std::chrono::milliseconds timeout_ms) noexcept {  // dead-wiring-ok: serve S3b API
+bool RenderRouter::wait_drain(std::chrono::milliseconds timeout_ms) noexcept {
     std::unique_lock lk(router_mu_);
     auto is_drained = [&] { return !gpu_busy_ && !free_in_progress_; };
     if (timeout_ms.count() <= 0) return is_drained();
@@ -151,10 +153,18 @@ bool RenderRouter::is_parked() const noexcept {
     return phase_ == ModelPhase::unloaded || phase_ == ModelPhase::parked;
 }
 
+std::vector<parse::ModelRoot> RenderRouter::active_roots() const {
+    if (!backend_.model_roots.empty()) return backend_.model_roots;
+    if (backend_.models_dir.empty()) return {};
+    return {parse::ModelRoot{backend_.models_dir, "explicit"}};
+}
+
 nlohmann::json RenderRouter::list_models() const {
     const fetch::ScopedOffline no_remote_fetch;
     if (backend_.list_models) return backend_.list_models();
     const std::string def = default_model();
+    const auto roots = active_roots();
+    if (!roots.empty()) return cli::scan_diffusion_models(roots, def);
     return {
         {"object", "list"},
         {"data", nlohmann::json::array({{{"id", def}, {"object", "model"}, {"owned_by", "tela"}}})},
@@ -164,7 +174,42 @@ nlohmann::json RenderRouter::list_models() const {
 nlohmann::json RenderRouter::list_refmods() const {
     const fetch::ScopedOffline no_remote_fetch;
     if (backend_.list_refmods) return backend_.list_refmods();
-    return {{"object", "list"}, {"data", nlohmann::json::array()}};
+    struct RefmodEntry {
+        std::string id;
+        std::uint64_t bytes = 0;
+    };
+    std::vector<RefmodEntry> entries;
+    std::set<std::string> seen;
+    for (const parse::ModelRoot& root : active_roots()) {
+        if (root.dir.empty()) continue;
+        const fs::path dir = root.dir / "refmods";
+        std::error_code dir_ec;
+        if (!fs::is_directory(dir, dir_ec) || dir_ec) continue;
+        for (const auto& entry : fs::directory_iterator(dir, dir_ec)) {
+            if (dir_ec) break;
+            std::error_code f_ec;
+            if (entry.is_symlink(f_ec) || f_ec) continue;
+            if (!entry.is_regular_file(f_ec) || f_ec) continue;
+            if (parse::ascii_lower(parse::utf8_from_path(entry.path().extension())) != ".safetensors") {
+                continue;
+            }
+            const std::string id = parse::utf8_from_path(entry.path().stem());
+            if (id.empty() || id.find_first_of("/\\:") != std::string::npos || id == "." || id == "..") {
+                continue;
+            }
+            if (!seen.insert(id).second) continue;
+            std::error_code sz_ec;
+            const std::uint64_t bytes = entry.file_size(sz_ec);
+            entries.push_back({id, sz_ec ? 0 : bytes});
+        }
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const RefmodEntry& a, const RefmodEntry& b) { return a.id < b.id; });
+    nlohmann::json data = nlohmann::json::array();
+    for (const RefmodEntry& e : entries) {
+        data.push_back({{"id", e.id}, {"object", "refmod"}, {"bytes", e.bytes}});
+    }
+    return {{"object", "list"}, {"data", std::move(data)}};
 }
 
 VramInfo RenderRouter::vram_info() const {
@@ -222,14 +267,15 @@ VramInfo RenderRouter::free_vram_now() {
 }
 
 bool RenderRouter::is_idle_unload_due_locked() const noexcept {
-    if (config_.idle_unload_s <= 0 || !backend_.free_vram) return false;
+    const auto idle_dur = idle_unload_duration();
+    if (idle_dur.count() <= 0 || !backend_.free_vram) return false;
     if (phase_ != ModelPhase::ready || gpu_busy_ || free_in_progress_ || draining_ ||
         stop_requested_) {
         return false;
     }
     const JobStats js = jobs_.stats();
     if (js.queued > 0 || js.in_progress > 0) return false;
-    return clock_.steady_now() >= last_idle_tp_ + std::chrono::seconds(config_.idle_unload_s);
+    return clock_.steady_now() >= last_idle_tp_ + idle_dur;
 }
 
 bool RenderRouter::execute_idle_unload() {
@@ -269,7 +315,7 @@ bool RenderRouter::execute_idle_unload() {
     return freed;
 }
 
-bool RenderRouter::check_idle_unload() { return execute_idle_unload(); }  // dead-wiring-ok: serve S3b API
+bool RenderRouter::check_idle_unload() { return execute_idle_unload(); }  // dead-wiring-ok: test-hook
 
 void RenderRouter::notify_clock_advanced() noexcept {
     {
@@ -395,17 +441,32 @@ auto RenderRouter::run_sync_render(const std::shared_ptr<SyncCancelToken>& token
 
 ImageRenderResult RenderRouter::run_sync_image(const ImageRenderRequest& request,
                                                const std::shared_ptr<SyncCancelToken>& token) {
-    if (!backend_.render_image) throw ServeError(500, "render backend not configured");
+    if (backend_.render_image) {
+        return run_sync_render(token, [&](const RenderContext& ctx) {
+            return backend_.render_image(request, ctx);
+        });
+    }
+    if (!backend_.render) throw ServeError(500, "render backend not configured");
     return run_sync_render(token, [&](const RenderContext& ctx) {
-        return backend_.render_image(request, ctx);
+        const cli::RenderResult rr = backend_.render(request.spec, ctx);
+        return ImageRenderResult{
+            rr.width, rr.height,
+            rr.out.empty() ? request.output_path : parse::path_from_utf8(rr.out), rr.wall_ms};
     });
 }
 
 LegacyRenderResult RenderRouter::run_sync_legacy(const LegacyRenderRequest& request,
                                                  const std::shared_ptr<SyncCancelToken>& token) {
-    if (!backend_.render_legacy) throw ServeError(500, "render backend not configured");
+    if (backend_.render_legacy) {
+        return run_sync_render(token, [&](const RenderContext& ctx) {
+            return backend_.render_legacy(request, ctx);
+        });
+    }
+    if (!backend_.render) throw ServeError(500, "render backend not configured");
     return run_sync_render(token, [&](const RenderContext& ctx) {
-        return backend_.render_legacy(request, ctx);
+        const cli::RenderResult rr = backend_.render(request.spec, ctx);
+        return LegacyRenderResult{rr.out, rr.frames, rr.width, rr.height, rr.wall_ms, rr.dit_ms,
+                                  rr.encode_ms, rr.decode_ms, rr.io_ms, rr.cache_hit};
     });
 }
 
@@ -423,13 +484,20 @@ void RenderRouter::worker_loop() {
                 if (is_idle_unload_due_locked()) return true;
                 return false;
             };
-            const auto wake_pred = [&] { return clock_tick_ != seen_tick || has_work(); };
+            const auto idle_dur = idle_unload_duration();
+            const auto can_arm_idle = [&] {
+                return !config_.virtual_clock && idle_dur.count() > 0 &&
+                       static_cast<bool>(backend_.free_vram) && phase_ == ModelPhase::ready &&
+                       !draining_ && !gpu_busy_ && !free_in_progress_;
+            };
+            const bool armed_idle = can_arm_idle();
+            const auto wake_pred = [&] {
+                return clock_tick_ != seen_tick || has_work() || (!armed_idle && can_arm_idle());
+            };
 
             if (!has_work()) {
-                if (!config_.virtual_clock && config_.idle_unload_s > 0 && backend_.free_vram &&
-                    phase_ == ModelPhase::ready && !draining_ && !gpu_busy_ && !free_in_progress_) {
-                    const auto deadline =
-                        last_idle_tp_ + std::chrono::seconds(config_.idle_unload_s);
+                if (armed_idle) {
+                    const auto deadline = last_idle_tp_ + idle_dur;
                     const auto now = clock_.steady_now();
                     if (now < deadline) {
                         router_cv_.wait_until(lk, deadline, wake_pred);
@@ -536,6 +604,10 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
     req.remixed_from_video_id = claimed.snapshot.remixed_from_video_id;
     req.output_path = claimed.snapshot.output_path;
     req.payload_json = claimed.snapshot.payload_json;
+    req.spec = claimed.snapshot.render_spec;
+    req.shots = claimed.snapshot.shots;
+    req.family = claimed.snapshot.family;
+    req.has_render_spec = claimed.snapshot.has_render_spec;
 
     RenderContext ctx;
     ctx.cancel = &video_cancel_;
@@ -550,11 +622,82 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
         (void)jobs_.record_preview(id, epoch, std::move(frame));
     };
 
+    auto log_video_failure = [&](std::string_view err_msg) noexcept {
+        try {
+            const std::string line =
+                backend_.log_format == "json"
+                    ? (nlohmann::json{{"ts", clock_.unix_now()},
+                                      {"event", "video_job_failed"},
+                                      {"job_id", claimed.id},
+                                      {"error", err_msg}}
+                           .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
+                       "\n")
+                    : ("tela serve: video job " + claimed.id + " failed: " + std::string(err_msg) +
+                       "\n");
+            if (backend_.log_sink) {
+                backend_.log_sink(line);
+            } else {
+                write_stderr_locked(line);
+            }
+        } catch (...) {
+        }
+    };
+
     try {
-        if (!backend_.render_video) {
+        VideoRenderResult res;
+        if (req.has_render_spec && !req.shots.empty() && backend_.render) {
+            const cli::RefBundle base_refs = cli::parse_refs(req.spec.refs);
+            const cli::ShotConcatFn concat_cb =
+                backend_.concat_clips
+                    ? cli::ShotConcatFn(
+                          [this, dst = req.output_path](std::span<const fs::path> clips,
+                                                        const cli::ShotRunStats&) {
+                              backend_.concat_clips(clips, dst, {});
+                          })
+                    : cli::ShotConcatFn{};
+            const fs::path work_root = req.output_path.parent_path();
+            const cli::ShotRunStats st = cli::execute_shots(
+                req.spec, base_refs, req.shots, req.fps, req.output_path, {}, req.family,
+                ctx.on_progress,
+                [&](const cli::ShotRenderContext& sctx) -> cli::ShotRenderOutput {
+                    if (video_cancel_.check_cancelled(run_epoch)) {
+                        throw std::runtime_error("cancelled");
+                    }
+                    RenderContext shot_ctx = ctx;
+                    shot_ctx.on_progress = sctx.on_progress;
+                    const cli::RenderResult sr = backend_.render(sctx.spec, shot_ctx);
+                    cli::ShotRenderOutput out{};
+                    out.frames = sr.frames;
+                    out.width = sr.width;
+                    out.height = sr.height;
+                    out.encode_ms = sr.encode_ms;
+                    out.pack_ms = sr.pack_ms;
+                    out.restore_ms = sr.restore_ms;
+                    out.sample_ms = sr.sample_ms;
+                    out.decode_ms = sr.decode_ms;
+                    out.io_ms = sr.io_ms;
+                    out.cache_hit = sr.cache_hit;
+                    out.audio_samples = sr.audio_samples;
+                    out.audio_rate = sr.audio_rate;
+                    std::error_code lf_ec;
+                    out.wrote_last_frame =
+                        !sctx.last_frame_png.empty() && fs::exists(sctx.last_frame_png, lf_ec);
+                    return out;
+                },
+                work_root, concat_cb);
+            const double wall_ms =
+                std::chrono::duration<double, std::milli>(clock_.steady_now() - t0).count();
+            res = VideoRenderResult{st.frames,   st.width,     st.height,  wall_ms, st.sample_ms,
+                                    st.encode_ms, st.decode_ms, st.io_ms,  st.cache_hit, {}};
+        } else if (backend_.render_video) {
+            res = backend_.render_video(req, ctx);
+        } else if (backend_.render) {
+            const cli::RenderResult rr = backend_.render(req.spec, ctx);
+            res = VideoRenderResult{rr.frames, rr.width, rr.height, rr.wall_ms, rr.dit_ms,
+                                    rr.encode_ms, rr.decode_ms, rr.io_ms, rr.cache_hit, {}};
+        } else {
             throw std::runtime_error("render backend not configured");
         }
-        const VideoRenderResult res = backend_.render_video(req, ctx);
         if (video_cancel_.is_cancelled()) {
             metrics_.record_cancellation();
             (void)jobs_.fail(claimed.id, claimed.claim_epoch, "server_error", "cancelled");
@@ -587,10 +730,12 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
             metrics_.record_cancellation();
             (void)jobs_.fail(claimed.id, claimed.claim_epoch, "server_error", "cancelled");
         } else {
+            log_video_failure(e.what());
             (void)jobs_.fail(claimed.id, claimed.claim_epoch, "server_error", e.what());
         }
         remove_file_quiet(claimed.snapshot.output_path);
     } catch (...) {
+        log_video_failure("unknown render error");
         (void)jobs_.fail(claimed.id, claimed.claim_epoch, "server_error", "unknown render error");
         remove_file_quiet(claimed.snapshot.output_path);
     }

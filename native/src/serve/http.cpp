@@ -38,40 +38,24 @@ std::uint64_t next_random_tag() noexcept {
     return x ^ (x >> 31);
 }
 
-int resolve_reactor_shards(int configured) noexcept {
-    if (configured > 0) return configured;
-    const unsigned hw = std::thread::hardware_concurrency();
-    return static_cast<int>(std::max<unsigned>(1u, hw / 8u));
-}
-
-int resolve_parse_threads(int configured) noexcept {
-    if (configured > 0) return configured;
-    const unsigned hw = std::thread::hardware_concurrency();
-    return static_cast<int>(std::max<unsigned>(1u, hw / 2u));
-}
-
-int resolve_io_threads(int configured) noexcept {
-    if (configured > 0) return configured;
-    const unsigned hw = std::thread::hardware_concurrency();
-    return static_cast<int>(std::max<unsigned>(1u, hw / 4u));
-}
-
 AsyncServerOptions make_server_options(const ServerOptions& cfg) {
+    const ResolvedThreadCounts tc = resolve_thread_counts(cfg);
     AsyncServerOptions opts;
     opts.max_connections = std::max(1, cfg.max_connections);
     opts.max_body_bytes = std::max<std::size_t>(1, cfg.max_body_mb) << 20;
-    opts.reactor_shards = resolve_reactor_shards(cfg.reactor_shards);
-    opts.parse_threads = resolve_parse_threads(cfg.parse_threads);
+    opts.reactor_shards = tc.reactor_shards;
+    opts.parse_threads = tc.parse_threads;
     return opts;
 }
 
-JobStoreConfig make_job_store_config(const ServerOptions& cfg) {
+JobStoreConfig make_job_store_config(const ServerOptions& cfg, const RenderBackend& backend) {
     JobStoreConfig jc;
     jc.max_jobs = std::max<std::size_t>(1, cfg.max_video_jobs);
     jc.max_image_artifacts = std::max<std::size_t>(1, cfg.max_image_artifacts);
     jc.max_work_mb = cfg.max_work_mb;
     jc.job_ttl_s = cfg.job_ttl_s;
-    jc.allow_cancel_in_progress = cfg.allow_cancel_in_progress;
+    jc.allow_cancel_in_progress =
+        cfg.allow_cancel_in_progress && static_cast<bool>(backend.cancel_hook);
     return jc;
 }
 
@@ -80,24 +64,62 @@ RenderRouterConfig make_router_config(const ServerOptions& cfg) {
     rc.start_free = cfg.start_free;
     rc.initially_ready = cfg.initially_ready;
     rc.idle_unload_s = cfg.idle_unload_s;
+    rc.idle_unload_ms = cfg.idle_unload_ms;
     rc.drain_timeout_s = cfg.drain_timeout_s;
     rc.virtual_clock = cfg.virtual_clock;
     return rc;
 }
 
+RenderBackend configure_backend(RenderBackend backend, const ServerOptions& cfg) {
+    if (backend.log_format == "text" && cfg.log_format == "json") {
+        backend.log_format = cfg.log_format;
+    }
+    if (!backend.log_sink && cfg.log_sink) {
+        backend.log_sink = cfg.log_sink;
+    }
+    return backend;
+}
+
+bool has_forbidden_modifier_char(std::string_view text) noexcept {
+    for (unsigned char ch : text) {
+        if (ch < 0x20 || ch == 0x7F || ch == ':' || ch == '/' || ch == '\\') return true;
+    }
+    return false;
+}
+
+std::string take_json_geometry_dim(nlohmann::json& j, const char* key) {
+    const auto& v = j[key];
+    std::string out;
+    if (v.is_string()) {
+        out = v.get<std::string>();
+    } else if (v.is_number_integer() && !v.is_boolean()) {
+        if (v.is_number_unsigned()) {
+            const std::uint64_t u = v.get<std::uint64_t>();
+            if (u == 0 || u > 16384u) {
+                throw cli::BadRequest("'" + std::string(key) + "' must be in 1..16384", key);
+            }
+            out = std::to_string(u);
+        } else {
+            const std::int64_t iv = v.get<std::int64_t>();
+            if (iv <= 0 || iv > 16384) {
+                throw cli::BadRequest("'" + std::string(key) + "' must be in 1..16384", key);
+            }
+            out = std::to_string(iv);
+        }
+    } else {
+        throw cli::BadRequest("'" + std::string(key) + "' must be a positive integer", key);
+    }
+    j.erase(key);
+    return out;
+}
+
 std::optional<nlohmann::json> find_model_entry(const nlohmann::json& list,
                                                std::string_view model_id,
                                                std::string_view default_model) {
-    if (!list.is_object() || !list.contains("data") || !list["data"].is_array()) {
-        return std::nullopt;
-    }
+    if (auto found = cli::find_model_entry(list, model_id)) return found;
     const std::string low = parse::ascii_lower(model_id);
-    const std::string with_ext = std::string(model_id) + ".safetensors";
-    for (const auto& item : list["data"]) {
-        if (!item.is_object() || !item.contains("id") || !item["id"].is_string()) continue;
-        const std::string id = item["id"].get<std::string>();
-        if (id == model_id || id == with_ext) return item;
-        if ((low == "default" || low == "tela") && id == default_model) return item;
+    if ((low == "default" || low == "tela") && !default_model.empty()) {
+        return cli::find_model_entry(list, default_model);
     }
     return std::nullopt;
 }
@@ -131,29 +153,28 @@ std::string percent_decode(std::string_view raw) {
     return out;
 }
 
-std::string sanitize_ext(std::string_view ext) {
-    std::string out;
-    for (char c : ext) {
-        const unsigned char u = static_cast<unsigned char>(c);
-        if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') ||
-            c == '.') {
-            out.push_back(static_cast<char>(ascii_lower_byte(u)));
-        }
-    }
-    if (out.empty() || out.front() != '.') return {};
-    if (out.size() > 16) out.resize(16);
-    return out;
-}
-
 }  // namespace
+
+ResolvedThreadCounts resolve_thread_counts(const ServerOptions& cfg) noexcept {
+    const unsigned hw = std::thread::hardware_concurrency();
+    const auto resolve = [hw](int configured, unsigned divisor) noexcept {
+        return configured > 0 ? configured : static_cast<int>(std::max<unsigned>(1u, hw / divisor));
+    };
+    return ResolvedThreadCounts{
+        resolve(cfg.reactor_shards, 8u),
+        resolve(cfg.parse_threads, 2u),
+        resolve(cfg.io_threads, 4u),
+    };
+}
 
 Server::Server(RenderBackend backend_in, ServerOptions options_in, Clock* external_clock)
     : config_(std::move(options_in)),
       clock_(external_clock != nullptr ? *external_clock : owned_clock_),
       gate_(config_.initially_ready || config_.start_free),
-      io_pool_(resolve_io_threads(config_.io_threads), "serve_io"),
-      jobs_(clock_, make_job_store_config(config_), &io_pool_),
-      router_(clock_, jobs_, metrics_, std::move(backend_in), make_router_config(config_)),
+      io_pool_(resolve_thread_counts(config_).io_threads, "serve_io"),
+      jobs_(clock_, make_job_store_config(config_, backend_in), &io_pool_),
+      router_(clock_, jobs_, metrics_, configure_backend(std::move(backend_in), config_),
+              make_router_config(config_)),
       http_(make_server_options(config_), *this) {
     if (auth::has_crlf(config_.cors_origin)) {
         throw ServeError(400, "cors_origin must not contain CR or LF characters", "cors_origin");
@@ -233,11 +254,23 @@ void Server::set_ready(bool ready) noexcept {
 
 void Server::set_default_model(std::string model) { router_.set_default_model(std::move(model)); }
 
-bool Server::start_drain() noexcept {  // dead-wiring-ok: serve S3b API
+bool Server::start_drain() noexcept {
     const bool ok = gate_.start_drain();
     metrics_.set_draining(true);
     (void)router_.start_drain();
     return ok;
+}
+
+bool Server::wait_drain(std::chrono::milliseconds timeout_ms) noexcept {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::max(std::chrono::milliseconds(0), timeout_ms);
+    if (!gate_.wait_drain(timeout_ms)) return false;
+    const auto now = std::chrono::steady_clock::now();
+    const auto remaining =
+        now < deadline
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            : std::chrono::milliseconds(0);
+    return router_.wait_drain(remaining);
 }
 
 bool Server::resume() noexcept {
@@ -349,6 +382,10 @@ HttpResponse Server::on_fast(const HttpRequest& req) {
             res = fail(e.status, e.what(), e.headers,
                        e.code ? std::optional<std::string_view>(*e.code) : std::nullopt,
                        e.param ? std::optional<std::string_view>(*e.param) : std::nullopt);
+        } catch (const cli::BadRequest& e) {
+            res = fail(e.status, e.what(), {},
+                       e.code ? std::optional<std::string_view>(*e.code) : std::nullopt,
+                       e.param ? std::optional<std::string_view>(*e.param) : std::nullopt);
         } catch (const parse::ValidationError& e) {
             res = fail(400, e.what(), {}, std::nullopt,
                        e.param.empty() ? std::nullopt : std::optional<std::string_view>(e.param));
@@ -430,6 +467,12 @@ void Server::on_async(HttpRequest req, AsyncResponseHandle handle) {
                           e.code ? std::optional<std::string_view>(*e.code) : std::nullopt,
                           e.param ? std::optional<std::string_view>(*e.param) : std::nullopt),
                      req_id, t0);
+    } catch (const cli::BadRequest& e) {
+        finish_async(req, handle, route.id,
+                     fail(e.status, e.what(), {},
+                          e.code ? std::optional<std::string_view>(*e.code) : std::nullopt,
+                          e.param ? std::optional<std::string_view>(*e.param) : std::nullopt),
+                     req_id, t0);
     } catch (const parse::ValidationError& e) {
         finish_async(
             req, handle, route.id,
@@ -456,7 +499,8 @@ HealthSnapshot Server::health_snapshot() const {
     snap.vram_free_mb = vram.free_mb;
     snap.vram_total_mb = vram.total_mb;
     snap.vram_loaded = router_.is_vram_loaded();
-    snap.idle_unload_s = config_.idle_unload_s;
+    snap.idle_unload_s =
+        config_.idle_unload_s > 0 ? config_.idle_unload_s : (config_.idle_unload_ms / 1000);
     snap.preload_codecs = router_.backend().preload_codecs;
     snap.has_live_residency = router_.has_live_residency();
     snap.residency = router_.residency();
@@ -598,94 +642,412 @@ void Server::log_request(std::string_view req_id, std::string_view method, std::
     }
 }
 
-std::string Server::infer_extension(std::string_view filename, std::string_view content_type,
-                                    std::string_view fallback_ext) {
-    if (!filename.empty()) {
-        const std::string safe = sanitize_filename(filename);
-        const std::size_t dot = safe.rfind('.');
-        if (dot != std::string::npos && dot + 1 < safe.size()) {
-            const std::string ext = sanitize_ext(std::string_view(safe).substr(dot));
-            if (!ext.empty()) return ext;
+cli::MediaResolver Server::make_media_resolver(cli::ScopedTempFiles& temps,
+                                               bool force_local) noexcept {
+    return cli::MediaResolver{force_local ? cli::SpecMode::local_fs : cli::SpecMode::http_upload,
+                              work_dir_, &temps, &seq_,
+                              force_local || config_.allow_local_paths};
+}
+
+const engine::Family* Server::resolve_family_for(std::string_view model) const {
+    if (router_.backend().resolve_family) {
+        if (const engine::Family* f = router_.backend().resolve_family(model)) return f;
+    }
+    const auto roots = router_.active_roots();
+    if (const engine::Family* f = cli::probe_family_in_roots(model, roots)) return f;
+    const auto fams = engine::families();
+    return fams.empty() ? nullptr : &fams[0];
+}
+
+std::string Server::resolve_verified_model(std::string_view requested,
+                                           const engine::Family** out_family,
+                                           std::optional<engine::ModelSpec>* out_spec) const {
+    const auto roots = router_.active_roots();
+    const std::string def_model = router_.default_model();
+    if (requested.empty()) {
+        if (out_family) *out_family = resolve_family_for(def_model);
+        if (out_spec && router_.backend().resolve_spec) {
+            *out_spec = router_.backend().resolve_spec({});
+        }
+        return {};
+    }
+    cli::validate_model_id(requested);
+    const std::string low = parse::ascii_lower(requested);
+    if (low == "default" || low == "tela" || requested == def_model ||
+        (std::string(requested) + ".safetensors") == def_model) {
+        if (out_family) *out_family = resolve_family_for(def_model);
+        if (out_spec && router_.backend().resolve_spec) {
+            *out_spec = router_.backend().resolve_spec(def_model);
+        }
+        return def_model;
+    }
+    const nlohmann::json catalog = router_.list_models();
+    const auto hit = cli::find_model_entry(catalog, requested);
+    if (!hit) {
+        throw cli::BadRequest("model not found: " + std::string(requested), "model", 404,
+                              "model_not_found");
+    }
+    const std::string id = (*hit)["id"].get<std::string>();
+    const std::optional<engine::ModelSpec> sp =
+        router_.backend().resolve_spec ? router_.backend().resolve_spec(id)
+                                       : cli::probe_model_in_roots(id, roots);
+    if (sp && sp->is_upscaler) {
+        throw cli::BadRequest(
+            "'" + id + "' is an upscaler — pass it via 'upscaler' instead of 'model'", "model",
+            400, "invalid_value");
+    }
+    if (out_family) *out_family = resolve_family_for(id);
+    if (out_spec) *out_spec = sp;
+    return id;
+}
+
+void Server::resolve_model_or_default(std::optional<std::string_view> requested,
+                                      std::string_view fallback_model, std::string& dst_model,
+                                      const engine::Family*& family,
+                                      std::optional<engine::ModelSpec>& mspec) const {
+    if (requested && !requested->empty()) {
+        dst_model = resolve_verified_model(*requested, &family, &mspec);
+        return;
+    }
+    if (!fallback_model.empty()) {
+        dst_model = resolve_verified_model(fallback_model, &family, &mspec);
+        return;
+    }
+    family = resolve_family_for(router_.default_model());
+    if (router_.backend().resolve_spec) mspec = router_.backend().resolve_spec({});
+}
+
+void Server::resolve_json_model(nlohmann::json& j, std::string_view fallback_model,
+                                std::string& dst_model, const engine::Family*& family,
+                                std::optional<engine::ModelSpec>& mspec) const {
+    std::optional<std::string> req_model;
+    if (j.contains("model") && !j["model"].is_null()) {
+        if (!j["model"].is_string()) throw cli::BadRequest("'model' must be a string", "model");
+        req_model = j["model"].get<std::string>();
+        j.erase("model");
+    }
+    resolve_model_or_default(req_model ? std::optional<std::string_view>(*req_model) : std::nullopt,
+                             fallback_model, dst_model, family, mspec);
+}
+
+std::optional<engine::ModelSpec> Server::probe_upscaler_opt_spec(
+    std::span<const std::string> opts) const {
+    const std::string raw = cli::find_option_value(opts, "upscaler");
+    const std::string low = parse::ascii_lower(raw);
+    if (raw.empty() || low == "off" || low == "none") return std::nullopt;
+    try {
+        const engine::UpscalerSpec us = engine::parse_upscaler_spec("upscaler", raw);
+        const fs::path ckpt =
+            engine::resolve_upscaler_path(us.checkpoint, router_.active_roots(), false);
+        if (const auto p = cli::probe_cached(ckpt)) return p->spec;
+    } catch (...) {
+    }
+    return std::nullopt;
+}
+
+bool Server::validate_http_upscaler_and_prompt(const cli::RenderSpec& spec,
+                                               const std::optional<engine::ModelSpec>& mspec,
+                                               const engine::Family* family, bool has_prompt,
+                                               bool is_video, bool is_json) const {
+    const auto up_spec = probe_upscaler_opt_spec(spec.options);
+    const bool standalone_up = spec.model.empty() && up_spec.has_value();
+    const bool require_prompt =
+        standalone_up ? up_spec->requires_prompt : (mspec ? mspec->requires_prompt : true);
+    if (require_prompt && !has_prompt && !cli::has_prompt_source(spec.options, family)) {
+        throw cli::BadRequest(is_json ? "missing required string field 'prompt'"
+                                      : "missing required field 'prompt'",
+                              "prompt");
+    }
+    if (up_spec) {
+        if (is_video && !up_spec->supports_video) {
+            throw cli::BadRequest("upscaler does not support multi-frame video output", "upscaler");
+        }
+        if (!is_video && !up_spec->supports_image) {
+            throw cli::BadRequest("upscaler does not support single-frame image output",
+                                  "upscaler");
         }
     }
-    const std::string low_ct =
-        parse::ascii_lower(parse::trim(content_type.substr(0, content_type.find(';'))));
-    if (low_ct == "image/jpeg" || low_ct == "image/jpg") return ".jpg";
-    if (low_ct == "image/webp") return ".webp";
-    if (low_ct == "image/png") return ".png";
-    if (low_ct == "video/mp4") return ".mp4";
-    if (low_ct == "audio/wav" || low_ct == "audio/x-wav") return ".wav";
-    const std::string fb = sanitize_ext(fallback_ext);
-    return fb.empty() ? std::string(".bin") : fb;
+    return standalone_up;
 }
 
-fs::path Server::materialize_upload(std::string_view param, std::string_view bytes,
-                                    std::string_view filename, std::string_view content_type,
-                                    std::string_view fallback_ext, TempFiles& temps) {
-    if (bytes.empty()) {
-        throw ServeError(400, "uploaded file '" + std::string(param) + "' is empty",
-                         std::string(param));
+void Server::wire_mask(cli::RenderSpec& spec, std::string mask_path, cli::ScopedTempFiles& temps,
+                       const engine::Family* family, std::string_view mask_suffix,
+                       bool promote_first_ref) {
+    if (mask_path.empty()) return;
+    const fs::path converted =
+        work_dir_ /
+        parse::path_from_utf8("mask_alpha_" +
+                              std::to_string(seq_.fetch_add(1, std::memory_order_relaxed) + 1) +
+                              "_" + std::to_string(cli::random_seed()) + ".png");
+    if (engine::convert_openai_rgba_mask(parse::path_from_utf8(mask_path), converted)) {
+        temps.paths.push_back(converted);
+        mask_path = parse::utf8_from_path(converted);
     }
-    const std::string ext = infer_extension(filename, content_type, fallback_ext);
-    const fs::path dst = work_dir_ / parse::path_from_utf8(next_id("up") + ext);
-    std::FILE* fp = os::open_file_write(dst);
-    if (fp == nullptr) {
-        throw std::runtime_error("cannot write uploaded file: " + parse::utf8_from_path(dst));
+    const engine::OptionDef* canvas_def =
+        cli::find_known_role(engine::OptionRole::edit_canvas, family);
+    const engine::OptionDef* mask_def = cli::find_known_role(engine::OptionRole::edit_mask, family);
+    if (!mask_def || (promote_first_ref && !canvas_def)) {
+        if (family != nullptr) {
+            throw cli::BadRequest("edit mask unsupported by active model family", "mask");
+        }
+        return;
     }
-    const std::size_t wrote = std::fwrite(bytes.data(), 1, bytes.size(), fp);
-    const int closed = std::fclose(fp);
-    if (wrote != bytes.size() || closed != 0) {
-        std::error_code ec;
-        fs::remove(dst, ec);
-        throw std::runtime_error("failed to write uploaded file: " + parse::utf8_from_path(dst));
+    if (promote_first_ref && !cli::has_option_key(spec.options, canvas_def->key) &&
+        !spec.refs.empty()) {
+        spec.options.push_back(std::string(canvas_def->key) + "=" +
+                               parse::utf8_from_path(cli::parse_ref_entry(spec.refs.front()).path));
+        spec.refs.erase(spec.refs.begin());
     }
-    temps.push(dst);
-    return dst;
+    spec.options.push_back(std::string(mask_def->key) + "=" + mask_path + std::string(mask_suffix));
 }
 
-std::string Server::resolve_media_input(std::string_view param, std::string_view raw,
-                                        std::string_view fallback_ext, TempFiles& temps) {
+void Server::preflight_validate_spec(const cli::RenderSpec& spec, const engine::Family* family,
+                                     const std::optional<engine::ModelSpec>& mspec) {
+    const engine::ModelSpec* sp = mspec ? &*mspec : nullptr;
+    std::vector<std::string> check_opts = spec.options;
+    if (spec.cfg > 0.0f) check_opts.push_back("cfg=" + std::format("{:g}", spec.cfg));
+    if (!spec.prompt_neg.empty()) check_opts.push_back("prompt-neg=" + spec.prompt_neg);
+    if (const cli::RefBundle parsed_refs = cli::parse_refs(spec.refs);
+        parsed_refs.has_prompt_refs()) {
+        check_opts.push_back("prompt-refs=" + cli::prompt_refs_value(parsed_refs));
+    }
+    cli::preflight_validate_options(check_opts, family, sp);
+
+    if (family && std::string_view(family->name) == "h3" && !(sp && sp->is_upscaler)) {
+        std::vector<std::string_view> views(check_opts.begin(), check_opts.end());
+        const engine::Options parsed = engine::parse(views);
+        const float eff_cfg = spec.cfg > 0.0f ? spec.cfg : parsed.cfg_scale;
+        const std::string_view eff_prompt_neg = !spec.prompt_neg.empty()
+                                                    ? std::string_view(spec.prompt_neg)
+                                                    : std::string_view(parsed.prompt_neg);
+        if (eff_cfg > 1.0f && parse::trim(eff_prompt_neg).empty()) {
+            throw cli::BadRequest(
+                "cfg: --cfg > 1.0 requires a non-empty --prompt-neg (negative prompt)",
+                "prompt_neg", 400, "invalid_value");
+        }
+    }
+}
+
+void Server::apply_http_geometry(cli::RenderSpec& spec,
+                                 const std::optional<std::string>& size_val,
+                                 const std::optional<std::string>& width_val,
+                                 const std::optional<std::string>& height_val,
+                                 const engine::Family* family,
+                                 const cli::MediaResolver& resolver) {
+    if (size_val) {
+        cli::apply_spec_field(spec, "size", *size_val, cli::SpecMode::http_upload, family,
+                              &resolver);
+    }
+    if (width_val.has_value() != height_val.has_value()) {
+        const char* param = width_val ? "width" : "height";
+        const char* missing = width_val ? "height" : "width";
+        throw cli::BadRequest("'" + std::string(param) + "' requires '" + missing + "'", param);
+    }
+    if (width_val && height_val) {
+        cli::apply_spec_field(spec, "width", *width_val, cli::SpecMode::http_upload, family,
+                              &resolver);
+        cli::apply_spec_field(spec, "height", *height_val, cli::SpecMode::http_upload, family,
+                              &resolver);
+        spec.size = std::to_string(spec.width) + "x" + std::to_string(spec.height);
+        spec.options.erase(std::remove_if(spec.options.begin(), spec.options.end(),
+                                          [](const std::string& o) {
+                                              return parse::split_pair(o, true).key == "megapixels";
+                                          }),
+                           spec.options.end());
+    }
+}
+
+void Server::extract_json_geometry(nlohmann::json& j, std::optional<std::string>& size_val,
+                                   std::optional<std::string>& width_val,
+                                   std::optional<std::string>& height_val) {
+    if (j.contains("size") && !j["size"].is_null()) {
+        if (!j["size"].is_string()) throw cli::BadRequest("'size' must be a string", "size");
+        size_val = j["size"].get<std::string>();
+        j.erase("size");
+    }
+    if (j.contains("width") && !j["width"].is_null()) {
+        width_val = take_json_geometry_dim(j, "width");
+    }
+    if (j.contains("height") && !j["height"].is_null()) {
+        height_val = take_json_geometry_dim(j, "height");
+    }
+}
+
+void Server::apply_multipart_options(cli::RenderSpec& spec, std::string_view raw,
+                                     const engine::Family* family,
+                                     const cli::MediaResolver& resolver) {
     const std::string_view trimmed = parse::trim(raw);
-    if (trimmed.empty()) {
-        throw ServeError(400, "'" + std::string(param) + "' must not be empty", std::string(param));
-    }
-    if (ascii_istarts_with(trimmed, "data:")) {
-        const std::size_t comma = trimmed.find(',');
-        if (comma == std::string_view::npos) {
-            throw ServeError(400, "malformed data URI for '" + std::string(param) + "'",
-                             std::string(param));
+    auto push_pair = [&](std::string_view pair) {
+        const auto [k, v, has_eq] = parse::split_pair(pair, true);
+        if (k.empty() || !has_eq) {
+            throw cli::BadRequest("option entry must have key=value form", "options");
         }
-        const std::string_view meta = trimmed.substr(5, comma - 5);
-        const std::string_view payload = trimmed.substr(comma + 1);
-        const std::size_t semi = meta.find(';');
-        const std::string_view mime =
-            semi == std::string_view::npos ? meta : meta.substr(0, semi);
-        if (!ascii_ieq(meta.substr(meta.size() >= 7 ? meta.size() - 7 : 0), ";base64")) {
-            throw ServeError(400, "data URI must be base64-encoded", std::string(param));
-        }
-        std::string decoded;
+        cli::apply_spec_field(spec, k, v, cli::SpecMode::http_upload, family, &resolver, false,
+                              "options");
+    };
+    if (trimmed.starts_with("[")) {
+        nlohmann::json arr;
         try {
-            decoded = base64::decode_string(payload);
+            arr = parse::json_checked(trimmed);
         } catch (const std::exception& e) {
-            throw ServeError(400, std::string("invalid base64 data URI: ") + e.what(),
-                             std::string(param));
+            throw cli::BadRequest(std::string("invalid JSON in 'options': ") + e.what(), "options");
         }
-        return parse::utf8_from_path(
-            materialize_upload(param, decoded, {}, mime, fallback_ext, temps));
+        if (!arr.is_array()) {
+            throw cli::BadRequest("'options' must be an array of strings", "options");
+        }
+        for (const auto& item : arr) {
+            if (!item.is_string()) {
+                throw cli::BadRequest("'options' entries must be strings", "options");
+            }
+            push_pair(item.get<std::string>());
+        }
+        return;
     }
-    if (fetch::is_url(trimmed) || ascii_istarts_with(trimmed, "http://") ||
-        ascii_istarts_with(trimmed, "https://") || ascii_istarts_with(trimmed, "hf://") ||
-        ascii_istarts_with(trimmed, "file://")) {
-        throw ServeError(400,
-                         "remote URLs are disabled on HTTP endpoints; pass a data URI or multipart upload",
-                         std::string(param), "invalid_value");
+    push_pair(trimmed);
+}
+
+void Server::apply_multipart_upload_option(cli::RenderSpec& spec,
+                                           const cli::MediaResolver& resolver,
+                                           std::string_view raw_key, std::string_view bytes,
+                                           std::string_view filename,
+                                           std::string_view content_type,
+                                           const engine::Family* family) {
+    const std::string key = normalize_option_key(raw_key);
+    const engine::OptionDef* def = cli::find_known_option(key, family);
+    if (!def) {
+        throw cli::BadRequest("unknown option '" + key + "'", std::string(raw_key), 400,
+                              "unknown_parameter");
     }
-    if (!config_.allow_local_paths) {
-        throw ServeError(400,
-                         "local file paths are disabled on HTTP endpoints (pass --allow-local-paths)",
-                         std::string(param), "invalid_value");
+    if (def->http != engine::HttpMode::upload_only) {
+        throw cli::BadRequest("option '" + key + "' does not accept file uploads",
+                              std::string(raw_key), 400, "invalid_value");
     }
-    return std::string(trimmed);
+    const std::string saved =
+        resolver.materialize_upload(raw_key, bytes, filename, content_type, ".png");
+    cli::apply_spec_field(spec, raw_key, saved, cli::SpecMode::http_upload, family, &resolver,
+                          true);
+}
+
+std::string Server::resolve_ref_json_item(const nlohmann::json& item, const char* field,
+                                          const cli::MediaResolver& resolver,
+                                          const char* default_ext) {
+    if (item.is_string()) {
+        return resolver.resolve_media(field, item.get<std::string>(), default_ext);
+    }
+    if (!item.is_object()) {
+        throw cli::BadRequest("'" + std::string(field) + "' entries must be strings or objects",
+                              field);
+    }
+    if (!item.contains("data") || !item["data"].is_string()) {
+        throw cli::BadRequest("'" + std::string(field) + "' object requires string 'data'", field);
+    }
+    std::string out = resolver.resolve_media(field, item["data"].get<std::string>(), default_ext);
+    if (item.contains("size") && !item["size"].is_null()) {
+        if (!item["size"].is_string()) {
+            throw cli::BadRequest("'size' in ref object must be a string", field);
+        }
+        const std::string sz = std::string(parse::trim(item["size"].get<std::string>()));
+        if (!sz.empty()) {
+            if (has_forbidden_modifier_char(sz)) {
+                throw cli::BadRequest("invalid 'size' modifier in ref object", field);
+            }
+            const std::string low = parse::ascii_lower(sz);
+            if (low != "match" && low != "max" && !cli::parse_size(sz)) {
+                throw cli::BadRequest("invalid 'size' modifier '" + sz + "' in ref object", field);
+            }
+            out += ":" + sz;
+        }
+    }
+    if (item.contains("window") && !item["window"].is_null()) {
+        if (!item["window"].is_string()) {
+            throw cli::BadRequest("'window' in ref object must be a string", field);
+        }
+        std::string w = std::string(parse::trim(item["window"].get<std::string>()));
+        if (!w.empty()) {
+            if (has_forbidden_modifier_char(w)) {
+                throw cli::BadRequest("invalid 'window' modifier in ref object", field);
+            }
+            if (w.front() == 'w' || w.front() == 'W') w.erase(0, 1);
+            for (std::size_t pos = 0; (pos = w.find("..", pos)) != std::string::npos;) {
+                w.replace(pos, 2, "-");
+            }
+            if (w.empty() || w.find_first_not_of("0123456789,-") != std::string::npos) {
+                throw cli::BadRequest("invalid 'window' modifier in ref object", field);
+            }
+            out += ":w" + w;
+        }
+    }
+    if (item.contains("prompt_only") && !item["prompt_only"].is_null()) {
+        if (!item["prompt_only"].is_boolean()) {
+            throw cli::BadRequest("'prompt_only' in ref object must be boolean", field);
+        }
+        if (item["prompt_only"].get<bool>()) out += ":prompt";
+    }
+    return out;
+}
+
+void Server::extract_typed_refs_and_inpaint_mask(nlohmann::json& j, cli::RenderSpec& spec,
+                                                 const cli::MediaResolver& resolver,
+                                                 std::string& mask_path_out,
+                                                 std::string& mask_suffix_out) {
+    constexpr std::array<std::pair<const char*, const char*>, 4> k_ref_fields = {{
+        {"refs", ".png"},
+        {"images", ".png"},
+        {"videos", ".mp4"},
+        {"audios", ".wav"},
+    }};
+    for (const auto& [field, ext] : k_ref_fields) {
+        if (!j.contains(field) || j[field].is_null()) continue;
+        const auto& v = j[field];
+        if (v.is_array()) {
+            for (const auto& item : v) {
+                spec.refs.push_back(resolve_ref_json_item(item, field, resolver, ext));
+            }
+        } else if (v.is_string() || v.is_object()) {
+            spec.refs.push_back(resolve_ref_json_item(v, field, resolver, ext));
+        } else {
+            throw cli::BadRequest("'" + std::string(field) + "' must be a string, object, or array",
+                                  field);
+        }
+        j.erase(field);
+    }
+    if (j.contains("mask") && !j["mask"].is_null()) {
+        if (!j["mask"].is_string()) throw cli::BadRequest("'mask' must be a string", "mask");
+        mask_path_out = resolver.resolve_media("mask", j["mask"].get<std::string>(), ".png");
+        j.erase("mask");
+    }
+    MaskModifiers mods;
+    if (j.contains("mask_invert") && !j["mask_invert"].is_null()) {
+        if (!j["mask_invert"].is_boolean()) {
+            throw cli::BadRequest("'mask_invert' must be boolean", "mask_invert");
+        }
+        mods.invert = j["mask_invert"].get<bool>();
+        j.erase("mask_invert");
+    }
+    if (j.contains("mask_grow") && !j["mask_grow"].is_null()) {
+        mods.grow = parse_json_int_range(j["mask_grow"], "mask_grow", 0, 256);
+        j.erase("mask_grow");
+    }
+    if (j.contains("mask_feather") && !j["mask_feather"].is_null()) {
+        mods.feather = parse_json_int_range(j["mask_feather"], "mask_feather", 0, 256);
+        j.erase("mask_feather");
+    }
+
+    const bool has_inpaint_mask = j.contains("inpaint_mask") && !j["inpaint_mask"].is_null();
+    const bool has_existing_mask = !mask_path_out.empty();
+    if (has_inpaint_mask && has_existing_mask) {
+        throw cli::BadRequest("cannot pass both 'mask' and 'inpaint_mask'", "inpaint_mask");
+    }
+    std::string suffix = build_mask_suffix(mods, has_inpaint_mask || has_existing_mask);
+    if (has_inpaint_mask) {
+        if (!j["inpaint_mask"].is_string()) {
+            throw cli::BadRequest("'inpaint_mask' must be a string", "inpaint_mask");
+        }
+        mask_path_out =
+            resolver.resolve_media("inpaint_mask", j["inpaint_mask"].get<std::string>(), ".png");
+        j.erase("inpaint_mask");
+    }
+    if (!suffix.empty()) mask_suffix_out = std::move(suffix);
 }
 
 RequestPin Server::admit_or_reject_503(const HttpRequest& req, AsyncResponseHandle handle,
@@ -718,33 +1080,6 @@ std::shared_ptr<SyncCancelToken> Server::attach_sync_disconnect(AsyncResponseHan
     handle.set_disconnect(std::move(disc));
     if (handle.is_closed()) token->trigger_disconnect();
     return token;
-}
-
-void Server::collect_json_media_refs(nlohmann::json& j, std::string_view field,
-                                     std::string_view fallback_ext, TempFiles& temps,
-                                     std::vector<std::string>& out) {
-    const std::string key(field);
-    if (!j.contains(key) || j[key].is_null()) return;
-    const auto resolve_entry = [&](const nlohmann::json& item) {
-        if (item.is_string()) {
-            out.push_back(resolve_media_input(field, item.get<std::string>(), fallback_ext, temps));
-        } else if (item.is_object() && item.contains("data") && item["data"].is_string()) {
-            out.push_back(
-                resolve_media_input(field, item["data"].get<std::string>(), fallback_ext, temps));
-        } else {
-            throw ServeError(400, "'" + key + "' entries must be strings or objects with 'data'",
-                             key);
-        }
-    };
-    const auto& v = j[key];
-    if (v.is_string() || v.is_object()) {
-        resolve_entry(v);
-    } else if (v.is_array()) {
-        for (const auto& item : v) resolve_entry(item);
-    } else {
-        throw ServeError(400, "'" + key + "' must be a string, object, or array", key);
-    }
-    j.erase(key);
 }
 
 void Server::stream_pinned_file(const HttpRequest& req, AsyncResponseHandle handle,

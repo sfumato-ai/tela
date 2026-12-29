@@ -4,7 +4,7 @@
 #include "core/parse.h"
 #include "engine/media.h"
 #include "engine/options.h"
-#include "engine/pipeline.h"
+#include "engine/pipeline_types.h"
 #include "tela/engine.h"
 
 #include <nlohmann/json.hpp>
@@ -60,6 +60,26 @@ struct RenderSpec {
   VideoEncodeFlags video_flags{};
   int output_compression = -1;
 };
+
+struct RenderResult {
+  std::string out;
+  double wall_ms = 0.0;
+  double dit_ms = 0.0;
+  double encode_ms = 0.0;
+  double pack_ms = 0.0;
+  double restore_ms = 0.0;
+  double sample_ms = 0.0;
+  double decode_ms = 0.0;
+  double io_ms = 0.0;
+  bool cache_hit = false;
+  int frames = 0;
+  int width = 0;
+  int height = 0;
+  int audio_samples = 0;
+  int audio_rate = 0;
+};
+
+std::string validate_http_preview(std::string_view raw);
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
 // Ref short-edge cap.
@@ -179,11 +199,11 @@ struct AudioSpec {
 };
 
 bool is_audio_mode_word(std::string_view value);
-AudioSpec parse_audio_spec(std::string_view raw);
+AudioSpec parse_audio_entry(std::string_view raw);
 std::optional<SizeSpec> parse_size(std::string_view text);
 std::optional<RefKind> classify_media_ext(std::string_view ext) noexcept;
-ParsedRef parse_ref_spec(const std::string& spec);
-void apply_size_spec(const std::string& value, int& width, int& height, std::vector<std::string>& options,
+ParsedRef parse_ref_entry(const std::string& spec);
+void apply_size_dims(const std::string& value, int& width, int& height, std::vector<std::string>& options,
                      const char* label = "--size");
 std::string resolve_prompt_text(const std::string& value, std::string_view param = "prompt");
 bool is_image_output_ext(const std::filesystem::path& path);
@@ -236,7 +256,7 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
 void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecMode policy,
                      const engine::Family* family = nullptr, const MediaResolver* resolver = nullptr,
                      bool require_prompt = true);
-nlohmann::json spec_to_json(const RenderSpec& spec);
+nlohmann::json to_json(const RenderSpec& spec);
 RenderSpec load_spec_file(const std::filesystem::path& path);
 void validate_spec_geometry(const RenderSpec& spec);
 void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* family = nullptr);

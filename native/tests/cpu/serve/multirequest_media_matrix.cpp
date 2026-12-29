@@ -1,14 +1,15 @@
+#include "common/serve_fixture.h"
 #include "common/test_support.h"
 #include "core/capacity.h"
 #include "core/checked.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/scope_guard.h"
 #include "engine/media.h"
-#include "render_spec.h"
-#include "serve.h"
-#include "serve/internal.h"
+#include "serve/http.h"
+#include "serve_cuda.h"
+#include "spec/render_spec.h"
 
-#include <httplib.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -31,8 +32,11 @@ namespace {
 
 using namespace tela;
 namespace fs = std::filesystem;
+namespace serve = tela::serve;
 using check::require;
 using check::TempDir;
+using tela::serve_test::MultipartPart;
+using tela::serve_test::SseClient;
 
 void write_bytes(const fs::path& p, std::string_view data) {
   if (p.has_parent_path()) fs::create_directories(p.parent_path());
@@ -111,6 +115,7 @@ struct InRenderReset {
 void test_multirequest_media_matrix_100x() {
   const TempDir tmp("tela_mr_media_matrix");
   const fs::path work_dir = tmp.path() / "work";
+  serve::Clock vclock(1'700'000'000);
 
   std::mutex render_mu;
   std::mutex st_mu;
@@ -121,13 +126,10 @@ void test_multirequest_media_matrix_100x() {
   std::atomic<int> render_calls{0};
   std::atomic<int> free_calls{0};
 
-  cli::RenderBackend backend;
+  serve::RenderBackend backend;
   backend.default_model = "h3-matrix";
-  backend.work_dir = work_dir;
-  backend.start_free = true;
-  backend.idle_unload_ms = 40;
-  backend.vram_mb = [&] {
-    return std::pair<std::uint64_t, std::uint64_t>{free_calls.load() > 0 ? 14000 : 10000, 16384};
+  backend.vram_info = [&] {
+    return serve::VramInfo{free_calls.load() > 0 ? 14000u : 10000u, 16384u};
   };
   backend.free_vram = [&] {
     std::lock_guard<std::mutex> rlk(render_mu);
@@ -135,9 +137,9 @@ void test_multirequest_media_matrix_100x() {
     if (in_render) overlapped_free = true;
     free_calls.fetch_add(1, std::memory_order_relaxed);
     st_cv.notify_all();
-    return std::pair<std::uint64_t, std::uint64_t>{16384, 16384};
+    return serve::VramInfo{16384u, 16384u};
   };
-  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn& progress) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec& spec, const serve::RenderContext& ctx) -> cli::RenderResult {
     std::lock_guard<std::mutex> rlk(render_mu);
     {
       std::unique_lock<std::mutex> lk(st_mu);
@@ -150,16 +152,25 @@ void test_multirequest_media_matrix_100x() {
     InRenderReset reset_guard{st_mu, st_cv, in_render};
 
     render_calls.fetch_add(1, std::memory_order_relaxed);
-    if (progress) {
-      progress(25);
-      progress(75);
+    if (ctx.on_progress) {
+      ctx.on_progress(25);
+      ctx.on_progress(75);
     }
-    write_bytes(spec.out, spec.frames > 1 ? "MP4_PAYLOAD" : make_rgba_png(8, 8, 255));
+    write_bytes(parse::path_from_utf8(spec.out), spec.frames > 1 ? "MP4_PAYLOAD" : make_rgba_png(8, 8, 255));
     return cli::RenderResult{spec.out, 0.2, 0.1, 0.05, 0.0, 0.0, 0.05, 0.01, 0.0, false,
                              spec.frames > 0 ? spec.frames : 1, 64, 64, 0, 0};
   };
 
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 32);
+  serve::ServerOptions opts;
+  opts.work_dir = work_dir;
+  opts.start_free = true;
+  opts.idle_unload_s = 60;
+  opts.virtual_clock = true;
+  opts.reactor_shards = 2;
+  opts.parse_threads = 4;
+  opts.io_threads = 4;
+
+  serve::Server server(std::move(backend), std::move(opts), &vclock);
   server.start();
   const int port = server.port();
 
@@ -185,11 +196,8 @@ void test_multirequest_media_matrix_100x() {
   };
 
   {
-    httplib::Client warmup("127.0.0.1", port);
-    warmup.set_read_timeout(5, 0);
-    warmup.set_connection_timeout(5, 0);
-    const auto h = warmup.Get("/health");
-    require(h && h->status == 200, "warmup /health must return 200");
+    const auto h = tela::serve_test::get(port, "/health", {}, 5000);
+    require(h.status == 200, "warmup /health must return 200");
   }
 
   constexpr int k_threads = 4;
@@ -197,9 +205,6 @@ void test_multirequest_media_matrix_100x() {
   workers.reserve(k_threads);
   for (int t = 0; t < k_threads; ++t) {
     workers.emplace_back([&, t] {
-      httplib::Client cli("127.0.0.1", port);
-      cli.set_read_timeout(15, 0);
-      cli.set_connection_timeout(5, 0);
       for (int iter = t; iter < k_iterations && !failed.load(std::memory_order_relaxed); iter += k_threads) {
         const std::size_t idx = std::size_t(iter) % k_odd_dims.size();
         const int mode = iter % 5;
@@ -210,24 +215,24 @@ void test_multirequest_media_matrix_100x() {
               {"size", std::to_string(w) + "x" + std::to_string(h)},
               {"response_format", "b64_json"},
           }.dump();
-          const auto res = cli.Post("/v1/images/generations", body, "application/json");
-          if (!res || (res->status != 200 && res->status != 400)) {
+          const auto res = tela::serve_test::post(port, "/v1/images/generations", body, "application/json", {}, 15000);
+          if (res.status != 200 && res.status != 400) {
             record_fail("img gen unexpected status on iter " + std::to_string(iter));
             return;
           }
           ok_json.fetch_add(1, std::memory_order_relaxed);
         } else if (mode == 1) {
-          const httplib::UploadFormDataItems items = {
-              {"prompt", "matrix_edit_" + std::to_string(iter), "", ""},
-              {"size", "64x64", "", ""},
-              {"response_format", "b64_json", "", ""},
-              {"image", rgba_pngs[idx], "in.png", "image/png"},
-              {"mask", mask_pngs[idx], "mask.png", "image/png"},
-          };
-          const auto res = cli.Post("/v1/images/edits", items);
-          if (!res || res->status != 200) {
+          const std::array<MultipartPart, 5> items = {{
+              {"prompt", "", "", "matrix_edit_" + std::to_string(iter)},
+              {"size", "", "", "64x64"},
+              {"response_format", "", "", "b64_json"},
+              {"image", "in.png", "image/png", rgba_pngs[idx]},
+              {"mask", "mask.png", "image/png", mask_pngs[idx]},
+          }};
+          const auto res = tela::serve_test::post_multipart(port, "/v1/images/edits", items, {}, 15000);
+          if (res.status != 200) {
             record_fail("multipart RGBA+mask edit failed on iter " + std::to_string(iter) +
-                        " status=" + std::to_string(res ? res->status : -1));
+                        " status=" + std::to_string(res.status));
             return;
           }
           ok_multipart.fetch_add(1, std::memory_order_relaxed);
@@ -237,30 +242,31 @@ void test_multirequest_media_matrix_100x() {
               {"frames", 8},
               {"size", "64x64"},
           }.dump();
-          const auto post = cli.Post("/v1/videos", body, "application/json");
-          if (!post || post->status != 202) {
+          const auto post = tela::serve_test::post(port, "/v1/videos", body, "application/json", {}, 15000);
+          if (post.status != 202) {
             record_fail("video submit failed on iter " + std::to_string(iter));
             return;
           }
-          const std::string job_id = nlohmann::json::parse(post->body)["id"].get<std::string>();
+          const std::string job_id = nlohmann::json::parse(post.body)["id"].get<std::string>();
+          SseClient sse = SseClient::open(port, "/v1/videos/" + job_id + "/events", {}, 15000);
           std::string status;
-          for (int poll = 0; poll < 2500; ++poll) {
-            const auto st = cli.Get(("/v1/videos/" + job_id).c_str());
-            if (!st || st->status != 200) break;
-            status = nlohmann::json::parse(st->body)["status"].get<std::string>();
-            if (status == "completed" || status == "failed") break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          while (const auto frame = sse.next_frame(15000)) {
+            if (frame->event == "completed" || frame->event == "failed") {
+              status = frame->event;
+              break;
+            }
           }
+          sse.close();
           if (status != "completed") {
             record_fail("video job did not complete on iter " + std::to_string(iter) + " (status=" + status + ")");
             return;
           }
-          const auto content = cli.Get(("/v1/videos/" + job_id + "/content").c_str());
-          if (!content || content->status != 200 || content->body != "MP4_PAYLOAD") {
+          const auto content = tela::serve_test::get(port, "/v1/videos/" + job_id + "/content", {}, 15000);
+          if (content.status != 200 || content.body != "MP4_PAYLOAD") {
             record_fail("video content mismatch on iter " + std::to_string(iter));
             return;
           }
-          (void)cli.Delete(("/v1/videos/" + job_id).c_str());
+          (void)tela::serve_test::del(port, "/v1/videos/" + job_id, {}, 15000);
           ok_video.fetch_add(1, std::memory_order_relaxed);
         } else if (mode == 3) {
           {
@@ -272,16 +278,18 @@ void test_multirequest_media_matrix_100x() {
               {"frames", 8},
               {"size", "64x64"},
           }.dump();
-          const auto post = cli.Post("/v1/videos", body, "application/json");
-          if (post && post->status == 202) {
-            const std::string job_id = nlohmann::json::parse(post->body)["id"].get<std::string>();
+          const auto post = tela::serve_test::post(port, "/v1/videos", body, "application/json", {}, 15000);
+          if (post.status == 202) {
+            const std::string job_id = nlohmann::json::parse(post.body)["id"].get<std::string>();
             std::thread sse_reader([&, job_id] {
-              httplib::Client scli("127.0.0.1", port);
-              scli.set_read_timeout(2, 0);
-              (void)scli.Get(("/v1/videos/" + job_id + "/events").c_str(),
-                             [](const char*, std::size_t) { return false; });
+              try {
+                SseClient sse = SseClient::open(port, "/v1/videos/" + job_id + "/events", {}, 2000);
+                (void)sse.next_frame(100);
+                sse.close_rst();
+              } catch (...) {
+              }
             });
-            (void)cli.Delete(("/v1/videos/" + job_id).c_str());
+            (void)tela::serve_test::del(port, "/v1/videos/" + job_id, {}, 15000);
             if (sse_reader.joinable()) sse_reader.join();
             ok_cancel.fetch_add(1, std::memory_order_relaxed);
           }
@@ -291,8 +299,8 @@ void test_multirequest_media_matrix_100x() {
             st_cv.notify_all();
           }
         } else {
-          const auto fr = cli.Post("/free", "{}", "application/json");
-          if (!fr || fr->status != 200) {
+          const auto fr = tela::serve_test::post(port, "/free", "{}", "application/json", {}, 15000);
+          if (fr.status != 200) {
             record_fail("POST /free failed on iter " + std::to_string(iter));
             return;
           }
@@ -311,14 +319,16 @@ void test_multirequest_media_matrix_100x() {
 
   const int frees_before_idle = free_calls.load(std::memory_order_relaxed);
   {
-    httplib::Client cli("127.0.0.1", port);
-    const auto post = cli.Post("/v1/images/generations", R"({"prompt":"idle_probe","size":"64x64","response_format":"b64_json"})",
-                               "application/json");
-    require(post && post->status == 200, "post-matrix render reloads cleanly");
+    const auto post = tela::serve_test::post(
+        port, "/v1/images/generations", R"({"prompt":"idle_probe","size":"64x64","response_format":"b64_json"})",
+        "application/json", {}, 15000);
+    require(post.status == 200, "post-matrix render reloads cleanly");
   }
+  vclock.advance_clock_for_test(std::chrono::seconds(61));
+  server.notify_clock_advanced();
   {
     std::unique_lock<std::mutex> lk(st_mu);
-    const bool unloaded = st_cv.wait_for(lk, std::chrono::seconds(10), [&] {
+    const bool unloaded = st_cv.wait_for(lk, std::chrono::seconds(5), [&] {
       return free_calls.load(std::memory_order_relaxed) > frees_before_idle;
     });
     require(unloaded, "--idle-unload must fire cleanly after 100x burst");
@@ -393,16 +403,15 @@ void test_serve_ref_ledger_gate_matrix(const MediaFixtures& f) {
                       std::size_t want_clips, int min_clip0_frames = 0) {
     cuda::refresh_host_memory();
     const admission::Account before = ram_account();
-    admission::Ledger::Grant grant;
-    cli::LoadedRefs loaded;
     {
-      const ScopeGuard cleanup([&] { grant.teardown([&] { loaded = {}; }); });
-      loaded = cli::serve_detail::load_request_refs(refs, frames, fps, grant);
-      require(grant.is_backed(), "successful ref load must leave ref_grant backed");
-      require(loaded.sheets.size() == want_sheets, "sheet count mismatch");
-      require(loaded.clips.size() == want_clips, "clip count mismatch");
-      if (min_clip0_frames > 0)
-        require(!loaded.clips.empty() && loaded.clips[0].count >= min_clip0_frames, "clip0 frame count too small");
+      serve::DecodedRefs<cli::LoadedRefs> media = cli::load_request_refs(refs, frames, fps);
+      require(media.is_backed(), "successful ref load must leave ref_grant backed");
+      require(media.value().sheets.size() == want_sheets, "sheet count mismatch");
+      require(media.value().clips.size() == want_clips, "clip count mismatch");
+      if (min_clip0_frames > 0) {
+        require(!media.value().clips.empty() && media.value().clips[0].count >= min_clip0_frames,
+                "clip0 frame count too small");
+      }
     }
     const admission::Account after = ram_account();
     require(cuda::memory_ledger().snapshot().healthy, "ledger healthy after ref teardown");
@@ -414,15 +423,13 @@ void test_serve_ref_ledger_gate_matrix(const MediaFixtures& f) {
     cuda::refresh_host_memory();
     const admission::Account before = ram_account();
     require(before.returned_bytes == 0 && before.pending_bytes == 0, "clean baseline before failing ref load");
-    admission::Ledger::Grant grant;
     bool threw_bad_request = false;
     try {
-      (void)cli::serve_detail::load_request_refs(refs, frames, fps, grant);
+      (void)cli::load_request_refs(refs, frames, fps);
     } catch (const cli::BadRequest&) {
       threw_bad_request = true;
     }
     require(threw_bad_request, std::string(label) + ": expected cli::BadRequest");
-    require(!grant.is_backed(), std::string(label) + ": failing load must not back ref_grant");
     const admission::Account after = ram_account();
     require(cuda::memory_ledger().snapshot().healthy, std::string(label) + ": ledger healthy after rollback");
     require(after.owned_bytes == before.owned_bytes, std::string(label) + ": owned_bytes unchanged after rollback");
@@ -460,12 +467,9 @@ void test_serve_ref_ledger_gate_matrix(const MediaFixtures& f) {
                 up_scales.size() == 2 && up_scales[0].mode == engine::ClipScaleMode::none,
             "resolve_guide_scales routes through Family::guide_decode_scale cleanly");
     const std::vector<engine::ClipScale> tiny_scales(2, {engine::ClipScaleMode::cover, 64, 64, 0.0, "area"});
-    admission::Ledger::Grant scaled_grant;
-    cli::LoadedRefs scaled_loaded;
-    const ScopeGuard scaled_cleanup([&] { scaled_grant.teardown([&] { scaled_loaded = {}; }); });
-    scaled_loaded = cli::serve_detail::load_request_refs(two_big, 0, 24.0, scaled_grant, tiny_scales);
-    require(scaled_grant.is_backed() && scaled_loaded.clips.size() == 2 && scaled_loaded.clips[0].width == 64 &&
-                scaled_loaded.clips[0].height == 64,
+    serve::DecodedRefs<cli::LoadedRefs> scaled = cli::load_request_refs(two_big, 0, 24.0, tiny_scales);
+    require(scaled.is_backed() && scaled.value().clips.size() == 2 && scaled.value().clips[0].width == 64 &&
+                scaled.value().clips[0].height == 64,
             "load_request_refs applies guide_scales during ref_grant.back");
   }
   {
@@ -517,21 +521,18 @@ void test_serve_ref_ledger_tsan_stress(const MediaFixtures& f) {
       workers.emplace_back([&, t] {
         for (int round = 0; round < 3; ++round) {
           sync_round.arrive_and_wait();
-          admission::Ledger::Grant grant;
-          cli::LoadedRefs loaded;
-          const ScopeGuard teardown([&] { grant.teardown([&] { loaded = {}; }); });
           const bool expect_fail = (t == 4 || t == 5);
           try {
-            if (t == 0 || t == 1) loaded = cli::serve_detail::load_request_refs(two_mp4, 0, 24.0, grant);
-            else if (t == 2 || t == 3) loaded = cli::serve_detail::load_request_refs(img_and_up, 0, 24.0, grant);
-            else if (t == 4) loaded = cli::serve_detail::load_request_refs(bad_img, 0, 24.0, grant);
-            else if (t == 5) loaded = cli::serve_detail::load_request_refs(bad_vid, 0, 24.0, grant);
-            else loaded = cli::serve_detail::load_request_refs(img_and_two, 0, 24.0, grant);
+            serve::DecodedRefs<cli::LoadedRefs> loaded;
+            if (t == 0 || t == 1) loaded = cli::load_request_refs(two_mp4, 0, 24.0);
+            else if (t == 2 || t == 3) loaded = cli::load_request_refs(img_and_up, 0, 24.0);
+            else if (t == 4) loaded = cli::load_request_refs(bad_img, 0, 24.0);
+            else if (t == 5) loaded = cli::load_request_refs(bad_vid, 0, 24.0);
+            else loaded = cli::load_request_refs(img_and_two, 0, 24.0);
             if (expect_fail) record_err("failing ref combo unexpectedly succeeded on thread " + std::to_string(t));
-            if (!grant.is_backed()) record_err("successful thread missing backed ref_grant");
+            if (!loaded.is_backed()) record_err("successful thread missing backed ref_grant");
           } catch (const cli::BadRequest&) {
             if (!expect_fail) record_err("unexpected BadRequest on thread " + std::to_string(t));
-            if (grant.is_backed()) record_err("failed ref load left backed ref_grant");
           } catch (const std::exception& ex) {
             record_err(std::string("unexpected exception on thread ") + std::to_string(t) + ": " + ex.what());
           }
@@ -570,11 +571,9 @@ void test_serve_ref_ledger_tsan_stress(const MediaFixtures& f) {
     for (int t = 0; t < k_threads; ++t) {
       workers.emplace_back([&] {
         phys_barrier.arrive_and_wait();
-        admission::Ledger::Grant grant;
         try {
-          (void)cli::serve_detail::load_request_refs(three_png, 0, 24.0, grant);
+          serve::DecodedRefs<cli::LoadedRefs> loaded = cli::load_request_refs(three_png, 0, 24.0);
           phys_ok.fetch_add(1, std::memory_order_relaxed);
-          grant.teardown([] {});
         } catch (const cli::BadRequest&) {
           phys_rejected.fetch_add(1, std::memory_order_relaxed);
         } catch (const std::exception& ex) {

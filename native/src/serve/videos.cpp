@@ -1,6 +1,7 @@
 #include "serve/http.h"
 
 #include "core/fetch.h"
+#include "core/log.h"
 #include "core/parse.h"
 
 #include <algorithm>
@@ -33,17 +34,6 @@ std::optional<std::string_view> video_ref_fallback_ext(std::string_view norm) no
     return std::nullopt;
 }
 
-double parse_positive_double(std::string_view raw, std::string_view param) {
-    double v = 0.0;
-    try {
-        v = parse::positive<double>(param, raw, parse::trim(raw));
-    } catch (const std::exception&) {
-        throw ServeError(400, "'" + std::string(param) + "' must be a positive number",
-                         std::string(param));
-    }
-    return v;
-}
-
 struct SseCounterPin {
     std::atomic<int>* counter = nullptr;
 
@@ -57,6 +47,19 @@ struct SseCounterPin {
     SseCounterPin& operator=(const SseCounterPin&) = delete;
 };
 
+struct ParsedVideoBody {
+    const engine::Family* family = nullptr;
+    std::optional<engine::ModelSpec> mspec;
+    std::optional<std::string> size_val;
+    std::optional<std::string> width_val;
+    std::optional<std::string> height_val;
+    std::string mask_path;
+    std::string mask_suffix;
+    std::vector<cli::ShotEntry> shots;
+    bool has_preview = false;
+    bool standalone_up = false;
+};
+
 }  // namespace
 
 void Server::on_videos_create(const HttpRequest& req, std::string_view remix_from,
@@ -67,245 +70,283 @@ void Server::on_videos_create(const HttpRequest& req, std::string_view remix_fro
     RequestPin pin = admit_or_reject_503(req, handle, route_id, req_id, t0);
     if (!pin) return;
 
-    JobSpec spec;
-    std::string fallback_model;
-    std::string fallback_size;
-    int fallback_frames = 0;
-    double fallback_seconds = 0.0;
-    double fallback_fps = k_default_video_fps;
+    cli::ScopedTempFiles temps;
+    const cli::MediaResolver resolver = make_media_resolver(temps, false);
+    JobSpec job;
+    job.has_render_spec = true;
+
+    std::string remix_model;
+    std::string remix_size;
+    int remix_width = 0;
+    int remix_height = 0;
+    int remix_frames = 0;
+    std::optional<double> remix_seconds;
+    std::string remix_preview;
+    std::string remix_source_path;
 
     if (!remix_from.empty()) {
         ArtifactPin src_pin = jobs_.pin_artifact(remix_from);
         const std::optional<JobSnapshot> src_snap = jobs_.get(remix_from);
         if (!src_pin) {
             if (!src_snap.has_value()) {
-                throw ServeError(404, "video job not found: " + std::string(remix_from),
-                                 "video_id", "not_found");
+                throw cli::BadRequest("video job not found: " + std::string(remix_from),
+                                      "video_id", 404, "not_found");
             }
-            throw ServeError(400, "video job must be completed before remixing", "video_id",
-                             "invalid_value");
+            throw cli::BadRequest("video job must be completed before remixing", "video_id", 400,
+                                  "invalid_value");
         }
-        spec.remixed_from_video_id = std::string(remix_from);
-        spec.payload_json["remix_source_path"] = parse::utf8_from_path(src_pin.local_path());
-        spec.ref_pins.push_back(std::move(src_pin));
+        job.remixed_from_video_id = std::string(remix_from);
+        remix_source_path = parse::utf8_from_path(src_pin.local_path());
+        job.payload_json["remix_source_path"] = remix_source_path;
+        job.ref_pins.push_back(std::move(src_pin));
         if (src_snap.has_value()) {
-            fallback_model = src_snap->model;
-            fallback_size = src_snap->size_label;
-            fallback_frames = src_snap->frames;
-            fallback_seconds = src_snap->seconds;
-            if (src_snap->fps > 0.0) fallback_fps = src_snap->fps;
+            remix_model = src_snap->model;
+            if (src_snap->has_render_spec) {
+                remix_size = src_snap->render_spec.size;
+                remix_width = src_snap->render_spec.width;
+                remix_height = src_snap->render_spec.height;
+                remix_frames = src_snap->render_spec.frames;
+                remix_seconds = src_snap->render_spec.seconds;
+                remix_preview = src_snap->render_spec.preview;
+            } else {
+                remix_size = src_snap->size_label;
+                remix_frames = src_snap->frames;
+                if (src_snap->seconds > 0.0) remix_seconds = src_snap->seconds;
+            }
         }
     }
 
-    std::optional<std::string> size_val;
-    std::optional<int> width_val;
-    std::optional<int> height_val;
-    bool has_shots = false;
-    nlohmann::json refs_json = nlohmann::json::array();
-
+    ParsedVideoBody parsed;
     if (is_multipart_request(req)) {
         const MultipartResult mp = MultipartForm::parse(req.header("Content-Type"), req.body);
         if (!mp.ok) throw ServeError(mp.status, mp.error);
 
+        resolve_model_or_default(find_multipart_value_ci(mp.form, "model"), remix_model,
+                                 job.render_spec.model, parsed.family, parsed.mspec);
+        MaskModifiers mask_mods{};
+        bool has_prompt = false;
+
         for (const MultipartPart& part : mp.form.parts()) {
             const std::string norm = parse::ascii_lower(part.name);
-            if (norm == "model") {
-                spec.model = std::string(parse::trim(part.bytes()));
-            } else if (norm == "prompt") {
-                spec.prompt = std::string(part.bytes());
-            } else if (norm == "size") {
-                size_val = std::string(part.bytes());
-            } else if (norm == "width") {
-                width_val = parse_int_range(part.bytes(), "width", 1, 16384);
-            } else if (norm == "height") {
-                height_val = parse_int_range(part.bytes(), "height", 1, 16384);
-            } else if (norm == "frames") {
-                spec.frames = parse_int_range(part.bytes(), "frames", 1, 10000);
-            } else if (norm == "seconds") {
-                spec.seconds = parse_positive_double(part.bytes(), "seconds");
-            } else if (norm == "fps") {
-                spec.fps = parse_positive_double(part.bytes(), "fps");
+            if (norm == "model") continue;
+            if (try_parse_multipart_mask_mod(norm, part.bytes(), mask_mods)) continue;
+            if (norm == "prompt") {
+                cli::apply_spec_field(job.render_spec, "prompt", part.bytes(),
+                                      cli::SpecMode::http_upload, parsed.family, &resolver);
+                has_prompt = true;
             } else if (norm == "shots") {
-                nlohmann::json arr = parse::json_checked(part.bytes());
-                if (!arr.is_array() || arr.empty()) {
-                    throw ServeError(400, "'shots' must be a non-empty JSON array", "shots");
-                }
-                has_shots = true;
-                spec.payload_json["shots"] = std::move(arr);
-            } else if (norm == "input_reference[file_id]") {
-                throw ServeError(
-                    400,
-                    "Files API 'file_id' is not supported for 'input_reference'; pass a data URI or multipart upload",
-                    "input_reference", "invalid_value");
-            } else if (norm == "input_reference[image_url]") {
-                refs_json.push_back(
-                    resolve_media_input("input_reference", part.bytes(), ".png", spec.temp_files));
-            } else if (const auto ext = video_ref_fallback_ext(norm)) {
-                if (part.is_binary()) {
-                    const fs::path p =
-                        materialize_upload(part.name, part.bytes(), part.filename,
-                                           part.content_type, *ext, spec.temp_files);
-                    refs_json.push_back(parse::utf8_from_path(p));
+                parsed.shots = cli::load_shots_json(std::string(part.bytes()),
+                                                    cli::SpecMode::http_upload, parsed.family,
+                                                    &resolver);
+            } else if (norm == "preview") {
+                const std::string low = parse::ascii_lower(parse::trim(part.bytes()));
+                if (low == "true" || low == "1") {
+                    job.render_spec.preview = "on";
+                } else if (low == "false" || low == "0") {
+                    job.render_spec.preview = "off";
                 } else {
-                    refs_json.push_back(
-                        resolve_media_input(part.name, part.bytes(), *ext, spec.temp_files));
+                    job.render_spec.preview = cli::validate_http_preview(part.bytes());
                 }
+                parsed.has_preview = true;
+            } else if (norm == "size") {
+                parsed.size_val = std::string(part.bytes());
+            } else if (norm == "width") {
+                parsed.width_val = std::string(part.bytes());
+            } else if (norm == "height") {
+                parsed.height_val = std::string(part.bytes());
+            } else if (norm == "input_reference[image_url]") {
+                job.render_spec.refs.push_back(
+                    resolver.resolve_media("input_reference", part.bytes(), ".png"));
+            } else if (norm == "input_reference[file_id]") {
+                throw cli::BadRequest(
+                    "Files API 'file_id' is not supported for 'input_reference'; pass a data URI or multipart upload",
+                    "input_reference", 400, "invalid_value");
+            } else if (const auto ext = video_ref_fallback_ext(norm)) {
+                job.render_spec.refs.push_back(materialize_or_resolve_part(resolver, part, *ext));
+            } else if (norm == "mask" || norm == "inpaint_mask") {
+                const std::string low = parse::ascii_lower(parse::trim(part.bytes()));
+                if (norm == "mask" && !part.is_binary() && (low == "off" || low == "none")) {
+                    cli::apply_spec_field(job.render_spec, part.name, part.bytes(),
+                                          cli::SpecMode::http_upload, parsed.family, &resolver);
+                } else {
+                    assign_mask_once(parsed.mask_path,
+                                     materialize_or_resolve_part(resolver, part, ".png"),
+                                     part.name);
+                }
+            } else if (norm == "options" || norm == "options[]") {
+                apply_multipart_options(job.render_spec, part.bytes(), parsed.family, resolver);
+            } else if (!part.filename.empty()) {
+                apply_multipart_upload_option(job.render_spec, resolver, part.name, part.bytes(),
+                                              part.filename, part.content_type, parsed.family);
+            } else if (const engine::OptionDef* def =
+                           cli::find_known_option(normalize_option_key(part.name), parsed.family);
+                       def && def->http == engine::HttpMode::upload_only && part.is_binary()) {
+                apply_multipart_upload_option(job.render_spec, resolver, part.name, part.bytes(),
+                                              {}, part.content_type, parsed.family);
             } else {
-                spec.payload_json[part.name] = std::string(part.bytes());
+                cli::apply_spec_field(job.render_spec, part.name, part.bytes(),
+                                      cli::SpecMode::http_upload, parsed.family, &resolver);
             }
         }
+        parsed.standalone_up = validate_http_upscaler_and_prompt(
+            job.render_spec, parsed.mspec, parsed.family, has_prompt || !parsed.shots.empty(), true,
+            false);
+        apply_http_geometry(job.render_spec, parsed.size_val, parsed.width_val, parsed.height_val,
+                            parsed.family, resolver);
+        parsed.mask_suffix = build_mask_suffix(mask_mods, !parsed.mask_path.empty());
     } else {
         nlohmann::json j = parse_json_object(req.body);
-        if (j.contains("model") && !j["model"].is_null()) {
-            if (!j["model"].is_string()) throw ServeError(400, "'model' must be a string", "model");
-            spec.model = j["model"].get<std::string>();
-            j.erase("model");
-        }
-        if (j.contains("prompt") && !j["prompt"].is_null()) {
-            if (!j["prompt"].is_string()) {
-                throw ServeError(400, "'prompt' must be a string", "prompt");
-            }
-            spec.prompt = j["prompt"].get<std::string>();
-            j.erase("prompt");
-        }
-        if (j.contains("size") && !j["size"].is_null()) {
-            if (!j["size"].is_string()) throw ServeError(400, "'size' must be a string", "size");
-            size_val = j["size"].get<std::string>();
-            j.erase("size");
-        }
-        if (j.contains("width") && !j["width"].is_null()) {
-            width_val = parse_json_int_range(j["width"], "width", 1, 16384);
-            j.erase("width");
-        }
-        if (j.contains("height") && !j["height"].is_null()) {
-            height_val = parse_json_int_range(j["height"], "height", 1, 16384);
-            j.erase("height");
-        }
-        if (j.contains("frames") && !j["frames"].is_null()) {
-            spec.frames = parse_json_int_range(j["frames"], "frames", 1, 10000);
-            j.erase("frames");
-        }
-        if (j.contains("seconds") && !j["seconds"].is_null()) {
-            if (j["seconds"].is_string()) {
-                spec.seconds = parse_positive_double(j["seconds"].get<std::string>(), "seconds");
-            } else if (j["seconds"].is_number() && !j["seconds"].is_boolean()) {
-                spec.seconds = j["seconds"].get<double>();
-                if (!std::isfinite(spec.seconds) || spec.seconds <= 0.0) {
-                    throw ServeError(400, "'seconds' must be a positive number", "seconds");
-                }
-            } else {
-                throw ServeError(400, "'seconds' must be a positive number", "seconds");
-            }
-            j.erase("seconds");
-        }
-        if (j.contains("fps") && !j["fps"].is_null()) {
-            if (!j["fps"].is_number() || j["fps"].is_boolean()) {
-                throw ServeError(400, "'fps' must be a positive number", "fps");
-            }
-            spec.fps = j["fps"].get<double>();
-            if (!std::isfinite(spec.fps) || spec.fps <= 0.0) {
-                throw ServeError(400, "'fps' must be a positive number", "fps");
-            }
-            j.erase("fps");
-        }
-        if (j.contains("shots") && !j["shots"].is_null()) {
-            if (!j["shots"].is_array() || j["shots"].empty()) {
-                throw ServeError(400, "'shots' must be a non-empty array", "shots");
-            }
-            has_shots = true;
-            spec.payload_json["shots"] = std::move(j["shots"]);
-            j.erase("shots");
-        }
+        resolve_json_model(j, remix_model, job.render_spec.model, parsed.family, parsed.mspec);
         if (j.contains("input_reference") && !j["input_reference"].is_null()) {
             const auto& ir = j["input_reference"];
             if (ir.is_string()) {
-                refs_json.push_back(resolve_media_input(
-                    "input_reference", ir.get<std::string>(), ".png", spec.temp_files));
+                job.render_spec.refs.push_back(
+                    resolver.resolve_media("input_reference", ir.get<std::string>(), ".png"));
             } else if (ir.is_object()) {
                 if (ir.contains("file_id") && !ir["file_id"].is_null()) {
-                    throw ServeError(
-                        400,
+                    throw cli::BadRequest(
                         "Files API 'file_id' is not supported for 'input_reference'; pass 'image_url' or multipart upload",
-                        "input_reference", "invalid_value");
+                        "input_reference", 400, "invalid_value");
                 }
                 if (!ir.contains("image_url") || !ir["image_url"].is_string()) {
-                    throw ServeError(400, "'input_reference' object requires string 'image_url'",
-                                     "input_reference", "invalid_value");
+                    throw cli::BadRequest("'input_reference' object requires string 'image_url'",
+                                          "input_reference", 400, "invalid_value");
                 }
-                refs_json.push_back(resolve_media_input(
-                    "input_reference", ir["image_url"].get<std::string>(), ".png",
-                    spec.temp_files));
+                job.render_spec.refs.push_back(resolver.resolve_media(
+                    "input_reference", ir["image_url"].get<std::string>(), ".png"));
             } else {
-                throw ServeError(400, "'input_reference' must be a string or object",
-                                 "input_reference");
+                throw cli::BadRequest("'input_reference' must be a string or object",
+                                      "input_reference");
             }
             j.erase("input_reference");
         }
-        std::vector<std::string> collected_refs;
-        for (const auto& [field, ext] :
-             std::array<std::pair<const char*, const char*>, 4>{
-                 {{"refs", ".png"}, {"images", ".png"}, {"videos", ".mp4"}, {"audios", ".wav"}}}) {
-            collect_json_media_refs(j, field, ext, spec.temp_files, collected_refs);
+        if (j.contains("shots") && !j["shots"].is_null()) {
+            parsed.shots =
+                cli::parse_shots_array(j["shots"], cli::SpecMode::http_upload, parsed.family,
+                                       &resolver);
+            j.erase("shots");
         }
-        for (std::string& r : collected_refs) refs_json.push_back(std::move(r));
-        for (auto& [k, v] : j.items()) spec.payload_json[k] = std::move(v);
-    }
-
-    if (!refs_json.empty()) spec.payload_json["refs"] = std::move(refs_json);
-
-    if (has_shots && !remix_from.empty()) {
-        throw ServeError(400, "shots cannot be combined with remix", "shots");
-    }
-    if (has_shots && !parse::trim(spec.prompt).empty()) {
-        throw ServeError(400, "shots cannot be combined with prompt", "shots");
-    }
-    if (!has_shots && parse::trim(spec.prompt).empty()) {
-        throw ServeError(400,
-                         is_multipart_request(req) ? "missing required field 'prompt'"
-                                                   : "missing required string field 'prompt'",
-                         "prompt");
-    }
-    if (width_val.has_value() != height_val.has_value()) {
-        const char* param = width_val ? "width" : "height";
-        const char* missing = width_val ? "height" : "width";
-        throw ServeError(400, "'" + std::string(param) + "' requires '" + missing + "'", param);
-    }
-
-    if (width_val && height_val) {
-        spec.size_label = std::to_string(*width_val) + "x" + std::to_string(*height_val);
-    } else if (size_val && !size_val->empty()) {
-        int w = 0;
-        int h = 0;
-        if (!parse_size_dims(*size_val, w, h)) {
-            throw ServeError(400, "invalid 'size' format (expected WxH)", "size");
+        if (j.contains("preview") && !j["preview"].is_null()) {
+            const auto& pv = j["preview"];
+            if (pv.is_boolean()) {
+                job.render_spec.preview = pv.get<bool>() ? "on" : "off";
+            } else if (pv.is_string()) {
+                job.render_spec.preview = cli::validate_http_preview(pv.get<std::string>());
+            } else {
+                throw cli::BadRequest("'preview' must be a boolean or string", "preview");
+            }
+            parsed.has_preview = true;
+            j.erase("preview");
         }
-        spec.size_label = std::to_string(w) + "x" + std::to_string(h);
-    } else if (!fallback_size.empty()) {
-        spec.size_label = fallback_size;
+        extract_typed_refs_and_inpaint_mask(j, job.render_spec, resolver, parsed.mask_path,
+                                            parsed.mask_suffix);
+        extract_json_geometry(j, parsed.size_val, parsed.width_val, parsed.height_val);
+        cli::parse_spec_json(j, job.render_spec, cli::SpecMode::http_upload, parsed.family,
+                             &resolver, false);
+        parsed.standalone_up = validate_http_upscaler_and_prompt(
+            job.render_spec, parsed.mspec, parsed.family,
+            !job.render_spec.prompt.empty() || !parsed.shots.empty(), true, true);
+        apply_http_geometry(job.render_spec, parsed.size_val, parsed.width_val, parsed.height_val,
+                            parsed.family, resolver);
+    }
+
+    if (!remix_from.empty()) {
+        if (!parsed.size_val && !parsed.width_val && !parsed.height_val &&
+            !cli::has_option_key(job.render_spec.options, "megapixels")) {
+            if (!remix_size.empty()) {
+                cli::apply_spec_field(job.render_spec, "size", remix_size,
+                                      cli::SpecMode::http_upload, parsed.family, &resolver);
+            } else {
+                job.render_spec.width = remix_width;
+                job.render_spec.height = remix_height;
+            }
+        }
+        if (job.render_spec.frames == 0 && !job.render_spec.seconds) {
+            job.render_spec.frames = remix_frames;
+            job.render_spec.seconds = remix_seconds;
+        }
+        if (!parsed.has_preview && !remix_preview.empty()) {
+            job.render_spec.preview = remix_preview;
+        }
+    }
+
+    wire_mask(job.render_spec, parsed.mask_path, temps, parsed.family, parsed.mask_suffix, false);
+
+    const std::string def_model = router_.default_model();
+    if (!parsed.standalone_up && parsed.mspec && !parsed.mspec->supports_video) {
+        throw cli::BadRequest("model '" +
+                                  (job.render_spec.model.empty() ? def_model
+                                                                 : job.render_spec.model) +
+                                  "' does not support video",
+                              "model");
+    }
+
+    const double fps = (parsed.mspec && parsed.mspec->default_fps > 0.f)
+                           ? static_cast<double>(parsed.mspec->default_fps)
+                           : k_default_video_fps;
+    job.fps = fps;
+    if (job.render_spec.frames == 0 && job.render_spec.seconds) {
+        job.render_spec.frames =
+            std::max(1, static_cast<int>(std::nearbyint(*job.render_spec.seconds * fps)));
+    }
+    cli::validate_spec_geometry(job.render_spec);
+    preflight_validate_spec(job.render_spec, parsed.family, parsed.mspec);
+
+    if (!parsed.shots.empty()) {
+        if (!remix_from.empty()) {
+            throw cli::BadRequest("shots cannot be combined with remix", "shots");
+        }
+        if (!job.render_spec.prompt.empty()) {
+            throw cli::BadRequest("shots cannot be combined with prompt", "shots");
+        }
+        engine::ModelSpec standalone_spec{};
+        standalone_spec.is_upscaler = true;
+        const engine::ModelSpec* eff_sp =
+            parsed.mspec ? &*parsed.mspec : (parsed.standalone_up ? &standalone_spec : nullptr);
+        cli::validate_shots_upfront(job.render_spec, cli::parse_refs(job.render_spec.refs),
+                                    parsed.shots, cli::SpecMode::http_upload, parsed.family,
+                                    eff_sp);
+        job.shots = std::move(parsed.shots);
+        job.family = parsed.family;
+    }
+
+    if (!remix_from.empty()) {
+        job.render_spec.refs.insert(job.render_spec.refs.begin(), remix_source_path);
+    }
+
+    job.id = next_id("vid");
+    job.model = job.render_spec.model.empty() ? def_model : job.render_spec.model;
+    job.prompt =
+        (!job.shots.empty() && job.render_spec.prompt.empty()) ? job.shots[0].spec.prompt
+                                                               : job.render_spec.prompt;
+    job.size_label = !job.render_spec.size.empty()
+                         ? job.render_spec.size
+                         : (job.render_spec.width > 0
+                                ? std::to_string(job.render_spec.width) + "x" +
+                                      std::to_string(job.render_spec.height)
+                                : std::string(k_default_video_size));
+    if (!job.shots.empty()) {
+        int total_frames = 0;
+        for (const cli::ShotEntry& sh : job.shots) {
+            const int sf = cli::resolve_frames_for_fps(sh.spec, job.fps);
+            total_frames += sf > 0 ? sf : cli::resolve_frames_for_fps(job.render_spec, job.fps);
+        }
+        job.frames = total_frames;
+        job.seconds = total_frames > 0 ? (static_cast<double>(total_frames) / job.fps)
+                                       : k_default_video_seconds;
     } else {
-        spec.size_label = std::string(k_default_video_size);
+        job.frames = job.render_spec.frames;
+        job.seconds = job.render_spec.seconds
+                          ? *job.render_spec.seconds
+                          : (job.frames > 0 ? (static_cast<double>(job.frames) / job.fps)
+                                            : k_default_video_seconds);
     }
+    job.output_path = work_dir_ / parse::path_from_utf8(job.id + ".mp4");
+    job.render_spec.out = parse::utf8_from_path(job.output_path);
+    for (fs::path& p : temps.paths) job.temp_files.push(std::move(p));
+    temps.paths.clear();
 
-    if (spec.model.empty()) {
-        spec.model = !fallback_model.empty() ? fallback_model : router_.default_model();
-    }
-    if (spec.fps <= 0.0) spec.fps = fallback_fps;
-    if (spec.frames == 0 && spec.seconds <= 0.0) {
-        if (fallback_frames > 0) spec.frames = fallback_frames;
-        if (fallback_seconds > 0.0) spec.seconds = fallback_seconds;
-    }
-    if (spec.frames == 0 && spec.seconds > 0.0) {
-        spec.frames = std::max(1, static_cast<int>(std::nearbyint(spec.seconds * spec.fps)));
-    }
-    if (spec.seconds <= 0.0) {
-        spec.seconds =
-            spec.frames > 0 ? (static_cast<double>(spec.frames) / spec.fps) : k_default_video_seconds;
-    }
-
-    spec.id = next_id("vid");
-    spec.output_path = work_dir_ / parse::path_from_utf8(spec.id + ".mp4");
-
-    const std::optional<JobSnapshot> queued = router_.enqueue_video(std::move(spec));
+    const std::optional<JobSnapshot> queued = router_.enqueue_video(std::move(job));
     if (!queued.has_value()) {
         metrics_.record_rejection(RejectReason::queue_full);
         finish_async(req, handle, route_id,
@@ -327,7 +368,7 @@ HttpResponse Server::on_videos_list(const HttpRequest& req) {
     const std::string order =
         parse::ascii_lower(query_param(req.query, "order").value_or(std::string("desc")));
     if (order != "asc" && order != "desc") {
-        throw ServeError(400, "'order' must be asc or desc", "order");
+        throw cli::BadRequest("'order' must be asc or desc", "order");
     }
 
     const JobListPage page = jobs_.list(static_cast<std::size_t>(limit), after, order == "asc");
@@ -364,7 +405,7 @@ void Server::on_videos_content(const HttpRequest& req, std::string_view video_id
     if (const auto variant = query_param(req.query, "variant")) {
         const std::string low = parse::ascii_lower(*variant);
         if (!low.empty() && low != "video") {
-            throw ServeError(400, "unsupported variant '" + low + "'", "variant");
+            throw cli::BadRequest("unsupported variant '" + low + "'", "variant");
         }
     }
 
@@ -485,20 +526,28 @@ void Server::on_legacy_render(const HttpRequest& req, AsyncResponseHandle handle
     RequestPin pin = admit_or_reject_503(req, handle, RouteId::legacy_render, req_id, t0);
     if (!pin) return;
 
+    warn("serve", "POST /render is deprecated; use /v1/videos or /v1/images/generations");
+
     try {
         nlohmann::json body = parse_json_object(req.body);
-        if (!body.contains("out") || !body["out"].is_string() ||
-            parse::trim(body["out"].get<std::string>()).empty()) {
-            throw ServeError(400, "missing required string field 'out'", "out");
-        }
+        cli::ScopedTempFiles temps;
+        const cli::MediaResolver resolver = make_media_resolver(temps, true);
         LegacyRenderRequest legacy_req;
-        legacy_req.out = body["out"].get<std::string>();
+        const bool require_prompt = !static_cast<bool>(router_.backend().render_legacy);
+        cli::parse_spec_json(body, legacy_req.spec, cli::SpecMode::local_fs, nullptr, &resolver,
+                             require_prompt);
+        if (legacy_req.spec.out.empty()) {
+            throw cli::BadRequest("missing required string field 'out'", "out");
+        }
+        cli::validate_spec_geometry(legacy_req.spec);
+        legacy_req.out = legacy_req.spec.out;
         legacy_req.body_json = std::move(body);
 
         const std::shared_ptr<SyncCancelToken> sync_token = attach_sync_disconnect(handle);
         if (sync_token->is_cancelled()) return;
 
         const LegacyRenderResult rr = router_.run_sync_legacy(legacy_req, sync_token);
+        temps.clear();
         finish_async(req, handle, RouteId::legacy_render,
                      json_response(200,
                                    {{"ok", true},
@@ -516,6 +565,11 @@ void Server::on_legacy_render(const HttpRequest& req, AsyncResponseHandle handle
                      req_id, t0);
     } catch (const ServeError& e) {
         if (e.status == 499 && handle.is_closed()) return;
+        finish_async(req, handle, RouteId::legacy_render,
+                     json_response(e.status, {{"ok", false}, {"error", e.what()}},
+                                   {{"Deprecation", "true"}}),
+                     req_id, t0);
+    } catch (const cli::BadRequest& e) {
         finish_async(req, handle, RouteId::legacy_render,
                      json_response(e.status, {{"ok", false}, {"error", e.what()}},
                                    {{"Deprecation", "true"}}),

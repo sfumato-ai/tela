@@ -2,12 +2,13 @@
 
 #include "core/parse.h"
 #include "engine/media.h"
-#include "engine/pipeline.h"
-#include "gpu/profile.h"
-#include "lora/lora.h"
+#include "engine/pipeline_types.h"
+#include "gpu/memory_plan.h"
+#include "gpu/profile_types.h"
+#include "lora/types.h"
 #include "models/common/dial.h"
 #include "models/common/spectral.h"
-#include "plan/plan.h"
+#include "plan/types.h"
 
 #include <atomic>
 #include <cmath>

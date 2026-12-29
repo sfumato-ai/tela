@@ -6,7 +6,7 @@
 #include "models/h3/dit.h"
 #include "models/h3/lora_policy.h"
 #include "models/h3/options.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <array>
 #include <cmath>

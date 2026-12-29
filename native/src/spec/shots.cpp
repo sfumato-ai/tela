@@ -1,7 +1,7 @@
-#include "shots.h"
+#include "spec/shots.h"
 
-#include "core/check.h"
 #include "core/os.h"
+#include "core/scope_guard.h"
 #include "engine/options.h"
 
 #include <algorithm>

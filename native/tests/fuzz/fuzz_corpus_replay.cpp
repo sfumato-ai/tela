@@ -1,3 +1,4 @@
+#include "common/serve_fixture.h"
 #include "common/test_support.h"
 #include "core/os.h"
 #include "core/safetensors.h"
@@ -5,12 +6,12 @@
 #include "models/common/resample.h"
 #include "models/h3/audio_vae.h"
 #include "models/h3/refmod.h"
-#include "serve.h"
+#include "serve/http.h"
+#include "serve/multipart.h"
 #include "text/tokenizer.h"
 
-#include <httplib.h>
-
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@ namespace {
 
 using namespace tela;
 namespace fs = std::filesystem;
+namespace serve = tela::serve;
 using check::require;
 
 fs::path corpus_root() {
@@ -109,7 +111,7 @@ void fuzz_tokenizer_corpus(const fs::path& dir) {
           "",
           std::string("\x00\x01\x02\xFF\xFE\x80", 6),
           "   a  b  \xC3\xA9 \xF0\x9F\x98\x80",
-          "\xC3",  // truncated UTF-8 lead byte
+          "\xC3",
           "<bos>a<eos>",
           std::string(4096, ' '),
       };
@@ -128,51 +130,72 @@ void fuzz_tokenizer_corpus(const fs::path& dir) {
   std::printf("PASS fuzz_corpus tokenizer: %zu seeds replayed cleanly\n", seeds.size());
 }
 
-void raw_send_and_drain(int port, std::string_view raw) {
-  httplib::Error conn_err = httplib::Error::Success;
-  const auto fd = httplib::detail::create_client_socket(
-      "127.0.0.1", "", port, AF_INET, false, false, nullptr, 3, 0, 3, 0, 3, 0, "", conn_err);
-  require(fd != INVALID_SOCKET, "raw fuzz TCP connect failed");
-  struct CloseGuard {
-    socket_t s;
-    ~CloseGuard() noexcept { httplib::detail::close_socket(s); }
-  } guard{fd};
-  std::size_t off = 0;
-  while (off < raw.size()) {
-    const auto n = ::send(fd, raw.data() + off, static_cast<int>(raw.size() - off), 0);
-    if (n <= 0) break;
-    off += static_cast<std::size_t>(n);
-  }
-  char buf[1024];
-  while (::recv(fd, buf, static_cast<int>(sizeof(buf)), 0) > 0) {}
-}
-
-void fuzz_http_corpus(const fs::path& dir) {
-  const auto seeds = list_seeds(dir);
+void fuzz_http_and_multipart_corpus(const fs::path& http_dir, const fs::path& mp_dir) {
+  const auto http_seeds = list_seeds(http_dir);
+  const auto mp_seeds = list_seeds(mp_dir);
   const check::ScratchDir tmp("fuzz_http_serve");
-  cli::RenderBackend backend;
+  std::atomic<int> backend_calls{0};
+
+  serve::RenderBackend backend;
   backend.default_model = "h3-fuzz";
-  backend.work_dir = tmp.dir / "work";
-  backend.render = [](const cli::RenderSpec&, const cli::ProgressFn&) -> cli::RenderResult {
+  backend.render = [&](const cli::RenderSpec&, const serve::RenderContext&) -> cli::RenderResult {
+    backend_calls.fetch_add(1, std::memory_order_relaxed);
     throw std::runtime_error("fuzz seed must never trigger render");
   };
-  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 8);
+  serve::ServerOptions opts;
+  opts.work_dir = tmp.dir / "work";
+  serve::Server server(std::move(backend), std::move(opts));
   server.start();
-  httplib::Client client("127.0.0.1", server.port());
+  const int port = server.port();
 
-  for (const fs::path& seed : seeds) {
+  for (const fs::path& seed : http_seeds) {
     const std::string bytes = read_all_bytes(seed);
     if (seed.extension() == ".json") {
-      const auto r = client.Post("/v1/images/generations", bytes, "application/json");
-      require(r && r->status == 400, "malformed JSON seed must return 400: " + seed.filename().string());
+      const auto r = tela::serve_test::post(port, "/v1/images/generations", bytes);
+      require(r.status == 400, "malformed JSON seed must return 400: " + seed.filename().string());
     } else {
-      raw_send_and_drain(server.port(), bytes);
+      (void)seppia::serve::parse_http_request_head(bytes, 64u << 10, 1u << 20);
+      const std::string raw_resp = tela::serve_test::raw_exchange(port, bytes, true, 3000);
+      if (!raw_resp.empty()) {
+        const auto parsed = tela::serve_test::parse_response_head(raw_resp);
+        require(parsed.status == 400 || parsed.status == 411 || parsed.status == 413,
+                "HTTP fuzz seed returned unexpected status " + std::to_string(parsed.status) + ": " +
+                    seed.filename().string());
+      }
     }
   }
-  const auto health = client.Get("/health");
-  require(health && health->status == 200, "HTTP server must stay healthy after all malformed fuzz seeds");
+
+  for (const fs::path& seed : mp_seeds) {
+    const std::string bytes = read_all_bytes(seed);
+    const std::size_t sep = bytes.find("\r\n\r\n");
+    require(sep != std::string::npos, "multipart seed missing header/body split: " + seed.filename().string());
+    const std::string ct = bytes.substr(0, sep);
+    const std::string body = bytes.substr(sep + 4);
+    const bool expect_ok = seed.filename().string().starts_with("valid_");
+
+    const serve::MultipartResult pure = serve::MultipartForm::parse(ct, body);
+    require(pure.ok == expect_ok,
+            "pure-CPU multipart seed mismatch for " + seed.filename().string() + ": " + pure.error);
+
+    const std::string wire =
+        "POST /v1/images/edits HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: " + ct +
+        "\r\nContent-Length: " + std::to_string(body.size()) +
+        "\r\nConnection: close\r\n\r\n" + body;
+    const std::string raw_mp = tela::serve_test::raw_exchange(port, wire, true, 3000);
+    if (!expect_ok && !raw_mp.empty()) {
+      const auto parsed = tela::serve_test::parse_response_head(raw_mp);
+      require(parsed.status == 400 || parsed.status == 413,
+              "malformed multipart seed must fail closed on live socket: " + seed.filename().string());
+    }
+  }
+
+  require(backend_calls.load(std::memory_order_relaxed) == 0,
+          "HTTP & multipart fuzz seeds must never invoke render backend");
+  const auto health = tela::serve_test::get(port, "/health");
+  require(health.status == 200, "HTTP server must stay healthy after all malformed fuzz seeds");
   server.stop();
-  std::printf("PASS fuzz_corpus http: %zu seeds replayed cleanly\n", seeds.size());
+  std::printf("PASS fuzz_corpus http+multipart: %zu http + %zu multipart seeds replayed cleanly\n",
+              http_seeds.size(), mp_seeds.size());
 }
 
 void fuzz_refmod_and_blob_corpus(const fs::path& dir) {
@@ -204,7 +227,7 @@ int main() {
     fuzz_safetensors_corpus(root / "safetensors");
     fuzz_resample_corpus(root / "resample");
     fuzz_tokenizer_corpus(root / "tokenizer");
-    fuzz_http_corpus(root / "http");
+    fuzz_http_and_multipart_corpus(root / "http", root / "multipart");
     fuzz_refmod_and_blob_corpus(root / "refmod_blob");
   });
 }

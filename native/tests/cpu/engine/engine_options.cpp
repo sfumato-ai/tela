@@ -4,7 +4,7 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "doctor.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 #include "tela/engine.h"
 #include "models/common/quantize.h"
 #include "engine/options.h"
@@ -316,7 +316,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
   full.video_encode = {12, "yuv444p", "h264_nvenc", "p4"};
   full.video_flags = {.has_crf = true, .has_codec = true, .has_preset = true};
 
-  const nlohmann::json full_json = cli::spec_to_json(full);
+  const nlohmann::json full_json = cli::to_json(full);
   require(full_json.at("tela_version") == TELA_VERSION,
           "spec_to_json must embed TELA_VERSION: " + full_json.dump());
   cli::RenderSpec full_back;
@@ -338,7 +338,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
   cli::apply_spec_field(mp_spec, "size", "0.92mp", cli::SpecMode::local_fs);
   mp_spec.seconds = 3.5;
   mp_spec.seed = 7;
-  const nlohmann::json mp_json = cli::spec_to_json(mp_spec);
+  const nlohmann::json mp_json = cli::to_json(mp_spec);
   require(!mp_json.contains("crf") && !mp_json.contains("pix_fmt") && !mp_json.contains("video_codec") &&
               !mp_json.contains("video_preset") && !mp_json.contains("width") &&
               mp_json.at("size") == "0.92mp" && mp_json.at("seconds") == 3.5,
@@ -353,7 +353,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
   cli::RenderSpec mixed = mp_spec;
   mixed.width = 736;
   mixed.height = 1312;
-  const nlohmann::json mixed_json = cli::spec_to_json(mixed);
+  const nlohmann::json mixed_json = cli::to_json(mixed);
   require(!mixed_json.contains("size") && mixed_json.at("width") == 736 && mixed_json.at("height") == 1312,
           "conflicting megapixel size omitted when concrete width/height are set");
   cli::RenderSpec mixed_back;
@@ -466,7 +466,7 @@ TEST_NOINLINE void test_render_metadata(const fs::path& scratch, const fs::path&
     replay_spec.options = {"steps=6", "quant=dit=int8"};
     const fs::path replay_png = meta_dir / "replay_src.png";
     const fs::path replay_json = meta_dir / "replay_src.json";
-    cli::write_output_media(pout, replay_png, {}, 24.0, cli::spec_to_json(replay_spec).dump());
+    cli::write_output_media(pout, replay_png, {}, 24.0, cli::to_json(replay_spec).dump());
     cli::write_metadata_sidecar(replay_png, replay_spec);
 
     const CliResult from_png_dry =
@@ -948,28 +948,28 @@ TEST_NOINLINE void test_ref_tokens_window_audio(const model::Options& base) {
       expect_rejected(bad_aw, "audio");
     }
 
-    const cli::AudioSpec s1 = cli::parse_audio_spec("voice.wav:0.4s-2.8s");
+    const cli::AudioSpec s1 = cli::parse_audio_entry("voice.wav:0.4s-2.8s");
     require(!s1.is_mode && s1.path == "voice.wav" && s1.option_value == "forced:0.4s-2.8s",
             "parse_audio_spec splits voice.wav:0.4s-2.8s");
-    const cli::AudioSpec s2 = cli::parse_audio_spec(R"(D:\audio\voice.wav:400ms-2800ms)");
+    const cli::AudioSpec s2 = cli::parse_audio_entry(R"(D:\audio\voice.wav:400ms-2800ms)");
     require(!s2.is_mode && s2.path == R"(D:\audio\voice.wav)" && s2.option_value == "forced:400ms-2800ms",
             "parse_audio_spec handles Windows drive path with :START-END");
-    const cli::AudioSpec s3 = cli::parse_audio_spec(R"(C:\dir\voice.wav)");
+    const cli::AudioSpec s3 = cli::parse_audio_entry(R"(C:\dir\voice.wav)");
     require(!s3.is_mode && s3.path == R"(C:\dir\voice.wav)" && s3.option_value.empty(),
             "parse_audio_spec preserves Windows path without range");
-    const cli::AudioSpec s4 = cli::parse_audio_spec("C:voice.wav");
+    const cli::AudioSpec s4 = cli::parse_audio_entry("C:voice.wav");
     require(!s4.is_mode && s4.path == "C:voice.wav" && s4.option_value.empty(),
             "parse_audio_spec preserves Windows drive-relative path without range");
-    const cli::AudioSpec s5 = cli::parse_audio_spec("C:voice.wav:0.4s-2.8s");
+    const cli::AudioSpec s5 = cli::parse_audio_entry("C:voice.wav:0.4s-2.8s");
     require(!s5.is_mode && s5.path == "C:voice.wav" && s5.option_value == "forced:0.4s-2.8s",
             "parse_audio_spec splits Windows drive-relative path with range");
-    const cli::AudioSpec s6 = cli::parse_audio_spec("clip-1-2.wav");
+    const cli::AudioSpec s6 = cli::parse_audio_entry("clip-1-2.wav");
     require(!s6.is_mode && s6.path == "clip-1-2.wav" && s6.option_value.empty(),
             "parse_audio_spec preserves hyphenated filename without range");
-    const cli::AudioSpec s7 = cli::parse_audio_spec("my:clip.wav");
+    const cli::AudioSpec s7 = cli::parse_audio_entry("my:clip.wav");
     require(!s7.is_mode && s7.path == "my:clip.wav" && s7.option_value.empty(),
             "parse_audio_spec preserves colon filename when suffix is not a time window");
-    const cli::AudioSpec s8 = cli::parse_audio_spec("forced:0.4s-2.8s");
+    const cli::AudioSpec s8 = cli::parse_audio_entry("forced:0.4s-2.8s");
     require(s8.is_mode && s8.path.empty() && s8.option_value == "forced:0.4s-2.8s",
             "parse_audio_spec parses forced:0.4s-2.8s");
     for (const char* bad_spec : {"", "generate:0.4s-2.8s", "none:0.4s-2.8s", "voice.wav:300-800",
@@ -977,7 +977,7 @@ TEST_NOINLINE void test_ref_tokens_window_audio(const model::Options& base) {
                                  R"(C:\dir\voice.wav:300-800)"}) {
       bool threw = false;
       try {
-        (void)cli::parse_audio_spec(bad_spec);
+        (void)cli::parse_audio_entry(bad_spec);
       } catch (const std::exception&) {
         threw = true;
       }
@@ -1607,23 +1607,23 @@ int main(int argc, char** argv) {
     test_ref_tokens_window_audio(base);
 
     {
-      const cli::ParsedRef match_ref = cli::parse_ref_spec("face.png:match");
+      const cli::ParsedRef match_ref = cli::parse_ref_entry("face.png:match");
       require(match_ref.kind == cli::RefKind::image && match_ref.mp == 0.0 && match_ref.short_edge == 0,
               "parse_ref_spec maps face.png:match to the default generation area");
-      const cli::ParsedRef max_ref = cli::parse_ref_spec("face.png:max");
+      const cli::ParsedRef max_ref = cli::parse_ref_entry("face.png:max");
       require(max_ref.kind == cli::RefKind::image && max_ref.mp == 0.0 && max_ref.short_edge == cli::k_ref_max_short_edge,
               "parse_ref_spec maps face.png:max to the 2048 short-edge cap");
-      const cli::ParsedRef max_win = cli::parse_ref_spec("face.png:max:w1-2");
+      const cli::ParsedRef max_win = cli::parse_ref_entry("face.png:max:w1-2");
       require(max_win.short_edge == cli::k_ref_max_short_edge && max_win.window_mask != 0,
               "parse_ref_spec combines :max with a window scope");
-      const cli::ParsedRef win_max = cli::parse_ref_spec("face.png:w1-2:max");
-      const cli::ParsedRef win_match = cli::parse_ref_spec("face.png:w0,2:match");
+      const cli::ParsedRef win_max = cli::parse_ref_entry("face.png:w1-2:max");
+      const cli::ParsedRef win_match = cli::parse_ref_entry("face.png:w0,2:match");
       require(win_max.path == max_win.path && win_max.short_edge == max_win.short_edge &&
                   win_max.window_mask == max_win.window_mask && win_match.short_edge == 0 && win_match.window_mask == 5ull,
               "parse_ref_spec reads the size suffix on either side of :w");
-      const cli::ParsedRef area_ref = cli::parse_ref_spec("face.png:0.92mp");
+      const cli::ParsedRef area_ref = cli::parse_ref_entry("face.png:0.92mp");
       require(area_ref.mp == 0.92 && area_ref.short_edge == 0, "parse_ref_spec leaves an explicit area suffix alone");
-      const cli::ParsedRef drive_ref = cli::parse_ref_spec(R"(C:\refs\face.png:max)");
+      const cli::ParsedRef drive_ref = cli::parse_ref_entry(R"(C:\refs\face.png:max)");
       require(drive_ref.short_edge == cli::k_ref_max_short_edge && drive_ref.path == R"(C:\refs\face.png)",
               "parse_ref_spec reads :max after a Windows drive path");
       const cli::RefBundle bundle = cli::parse_refs({"face.png:w0:max", "tail.mp4:0.23mp:w0"});
@@ -1631,14 +1631,14 @@ int main(int argc, char** argv) {
                   bundle.sheets[0].window_mask == 1ull && bundle.guides.size() == 1,
               "parse_refs keeps :max on the image sheet only");
 
-      const cli::ParsedRef prompt_ref = cli::parse_ref_spec("mood.png:1mp:prompt");
-      const cli::ParsedRef prompt_first = cli::parse_ref_spec("mood.png:prompt:1mp");
-      const cli::ParsedRef prompt_max = cli::parse_ref_spec("mood.png:prompt:max");
+      const cli::ParsedRef prompt_ref = cli::parse_ref_entry("mood.png:1mp:prompt");
+      const cli::ParsedRef prompt_first = cli::parse_ref_entry("mood.png:prompt:1mp");
+      const cli::ParsedRef prompt_max = cli::parse_ref_entry("mood.png:prompt:max");
       require(prompt_ref.prompt_only && prompt_ref.mp == 1.0 && prompt_first.prompt_only && prompt_first.mp == 1.0 &&
                   prompt_max.prompt_only && prompt_max.short_edge == cli::k_ref_max_short_edge &&
                   prompt_ref.path == "mood.png",
               ":prompt parses in any suffix order alongside :size or :max");
-      const cli::ParsedRef prompt_clip = cli::parse_ref_spec("clip.mp4:0.23mp:prompt:w1");
+      const cli::ParsedRef prompt_clip = cli::parse_ref_entry("clip.mp4:0.23mp:prompt:w1");
       require(prompt_clip.prompt_only && prompt_clip.window_mask == 2ull && prompt_clip.mp == 0.23,
               ":prompt composes with a video size and window scope");
       const cli::RefBundle prompt_bundle = cli::parse_refs({"a.png", "b.png:prompt", "c.mp4:prompt"});
@@ -1657,7 +1657,7 @@ int main(int argc, char** argv) {
       const std::vector<tela_picture> matched = cli::make_sheet_views({pic}, {cli::SheetRef{}});
       require(matched.size() == 1 && matched[0].megapixels == 0.0,
               "make_sheet_views leaves a plain image ref at the generation area");
-      const cli::ParsedRef colon_name = cli::parse_ref_spec("2026-01-01_12:30.png:prompt");
+      const cli::ParsedRef colon_name = cli::parse_ref_entry("2026-01-01_12:30.png:prompt");
       require(colon_name.prompt_only && colon_name.path == "2026-01-01_12:30.png",
               "parse_ref_spec keeps colons before the extension while peeling :prompt");
       for (const char* bad_ref : {"face.png:max:max", "face.png:match:match", "face.png:max:match",
@@ -1666,7 +1666,7 @@ int main(int argc, char** argv) {
                                   "face.png:text-only", "face.png:vlm", R"(C:\refs\face.png:text-only)"}) {
         bool threw = false;
         try {
-          (void)cli::parse_ref_spec(bad_ref);
+          (void)cli::parse_ref_entry(bad_ref);
         } catch (const std::exception&) {
           threw = true;
         }

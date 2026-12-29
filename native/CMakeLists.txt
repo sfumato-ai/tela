@@ -287,6 +287,47 @@ tela_apply_warnings(tela_memory_plan_host)
 target_include_directories(tela_memory_plan_host PUBLIC src include)
 target_link_libraries(tela_memory_plan_host PUBLIC tela_core_host tela_types_host)
 
+add_library(tela_media_host STATIC
+  src/models/common/fit.cpp
+  src/engine/media.cpp
+  src/engine/media/png.cpp
+  src/engine/media/stream.cpp
+)
+tela_apply_warnings(tela_media_host)
+target_include_directories(tela_media_host PUBLIC src include)
+target_include_directories(tela_media_host SYSTEM PRIVATE third_party)
+target_compile_definitions(tela_media_host PRIVATE TELA_STATIC)
+target_link_libraries(tela_media_host PUBLIC tela_memory_plan_host)
+
+add_library(tela_options_host STATIC
+  src/models/common/dial.cpp
+  src/models/common/spectral.cpp
+  src/engine/options.cpp
+  src/engine/probe_host.cpp
+)
+tela_apply_warnings(tela_options_host)
+target_include_directories(tela_options_host PUBLIC src include)
+target_include_directories(tela_options_host SYSTEM PRIVATE third_party)
+target_compile_definitions(tela_options_host PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
+target_link_libraries(tela_options_host PUBLIC tela_media_host)
+
+add_library(tela_spec_host STATIC
+  src/spec/render_spec.cpp
+  src/spec/shots.cpp
+)
+tela_apply_warnings(tela_spec_host)
+target_include_directories(tela_spec_host PUBLIC src include)
+target_include_directories(tela_spec_host SYSTEM PUBLIC third_party)
+target_compile_definitions(tela_spec_host PRIVATE TELA_STATIC)
+target_link_libraries(tela_spec_host PUBLIC tela_options_host)
+
+add_library(tela_families_stub_host STATIC
+  src/engine/families_stub_host.cpp
+)
+tela_apply_warnings(tela_families_stub_host)
+target_include_directories(tela_families_stub_host PUBLIC src include)
+target_link_libraries(tela_families_stub_host PUBLIC tela_core_host)
+
 add_library(tela_serve_host STATIC
   src/serve/admin.cpp
   src/serve/http.cpp
@@ -300,7 +341,7 @@ add_library(tela_serve_host STATIC
 tela_apply_warnings(tela_serve_host)
 target_include_directories(tela_serve_host PUBLIC src include)
 target_include_directories(tela_serve_host SYSTEM PUBLIC third_party)
-target_link_libraries(tela_serve_host PUBLIC tela_core_host tela_seppia_serve)
+target_link_libraries(tela_serve_host PUBLIC tela_core_host tela_spec_host tela_seppia_serve)
 
 if(TELA_ENABLE_CUDA)
 add_library(tela_core STATIC
@@ -392,7 +433,6 @@ tela_apply_warnings(tela_nn)
 
 add_library(tela_common STATIC
   src/models/common/blob_store.cpp
-  src/models/common/dial.cpp
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
   src/models/common/liteca.cpp
@@ -400,28 +440,22 @@ add_library(tela_common STATIC
   src/models/common/plato_key.cpp
   src/models/common/sampler.cu
   src/models/common/guidance.cu
-  src/models/common/spectral.cpp
   src/models/common/spectral_kernels.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
-  src/models/common/fit.cpp
   src/models/common/tile.cpp
   src/models/common/resample.cpp
 )
-target_link_libraries(tela_common PUBLIC tela_nn tela_gpu tela_plan tela_text)
+target_link_libraries(tela_common PUBLIC tela_nn tela_gpu tela_plan tela_text tela_options_host)
 target_include_directories(tela_common SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_common PRIVATE TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_common)
 
 add_library(tela_engine_util STATIC
-  src/engine/options.cpp
   src/engine/banner.cpp
-  src/engine/media.cpp
-  src/engine/media/png.cpp
-  src/engine/media/stream.cpp
   src/engine/inpaint.cpp
 )
-target_link_libraries(tela_engine_util PUBLIC tela_common)
+target_link_libraries(tela_engine_util PUBLIC tela_common tela_options_host)
 target_include_directories(tela_engine_util SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_engine_util PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_engine_util)
@@ -693,19 +727,24 @@ endif()
 
 add_library(tela_cli_support STATIC
   apps/tela/decode.cpp
-  apps/tela/render_spec.cpp
-  apps/tela/shots.cpp
   apps/tela/pull.cpp
+  apps/tela/serve.cpp
+  apps/tela/serve_cuda.cpp
+  apps/tela/preview.cpp
+)
+target_include_directories(tela_cli_support PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/apps/tela)
+target_include_directories(tela_cli_support SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party)
+target_link_libraries(tela_cli_support PUBLIC tela_serve_host tela_spec_host tela_engine)
+tela_apply_warnings(tela_cli_support)
+
+add_library(tela_serve_legacy STATIC EXCLUDE_FROM_ALL
   apps/tela/serve/jobs.cpp
   apps/tela/serve/routes.cpp
   apps/tela/serve/http.cpp
   apps/tela/serve/preview.cpp
-  apps/tela/preview.cpp
 )
-target_include_directories(tela_cli_support PUBLIC ${PROJECT_SOURCE_DIR}/apps/tela)
-target_include_directories(tela_cli_support SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party)
-target_link_libraries(tela_cli_support PUBLIC tela_engine httplib::httplib)
-tela_apply_warnings(tela_cli_support)
+target_include_directories(tela_serve_legacy PRIVATE ${PROJECT_SOURCE_DIR}/apps/tela)
+target_link_libraries(tela_serve_legacy PRIVATE tela_engine httplib::httplib)
 
 add_executable(tela-cli
   apps/tela/main.cpp
@@ -798,7 +837,7 @@ if(TELA_TESTS)
       message(FATAL_ERROR "Missing test source: ${_full_src}")
     endif()
     add_executable(test_${name} "${_full_src}")
-    target_link_libraries(test_${name} PRIVATE tela_host_test_support ${ARGN})
+    target_link_libraries(test_${name} PRIVATE ${ARGN} tela_host_test_support)
     tela_apply_warnings(test_${name})
     add_dependencies(tela_cpu_tests test_${name})
     add_test(NAME ${name} COMMAND test_${name})
@@ -820,14 +859,14 @@ if(TELA_TESTS)
   tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host)
   tela_add_host_test(planner_properties tests/cpu/gpu/planner_properties.cpp tela_memory_plan_host)
   tela_add_host_test(residency tests/cpu/gpu/residency.cpp tela_memory_plan_host)
-  tela_add_host_test(serve_admin tests/cpu/serve/admin.cpp tela_serve_host)
-  tela_add_host_test(serve_async_sse tests/cpu/serve/async_sse.cpp tela_serve_host)
+  tela_add_host_test(serve_admin tests/cpu/serve/admin.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
+  tela_add_host_test(serve_async_sse tests/cpu/serve/async_sse.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
   target_compile_definitions(test_serve_async_sse PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
-  tela_add_host_test(serve_multipart tests/cpu/serve/multipart.cpp tela_serve_host)
+  tela_add_host_test(serve_multipart tests/cpu/serve/multipart.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
   target_compile_definitions(test_serve_multipart PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
-  tela_add_host_test(serve_queue tests/cpu/serve/queue.cpp tela_serve_host)
-  tela_add_host_test(serve_route_contract tests/cpu/serve/route_contract.cpp tela_serve_host)
-  tela_add_host_test(serve_router tests/cpu/serve/router.cpp tela_serve_host)
+  tela_add_host_test(serve_queue tests/cpu/serve/queue.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
+  tela_add_host_test(serve_route_contract tests/cpu/serve/route_contract.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
+  tela_add_host_test(serve_router tests/cpu/serve/router.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
   tela_add_host_test(wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_memory_plan_host)
   tela_add_host_test(tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_text)
   tela_add_host_test(tokenizer_encode_pool_threads_matrix tests/cpu/text/tokenizer_encode_pool_threads_matrix.cpp tela_text)
@@ -889,6 +928,7 @@ if(TELA_TESTS)
 
   add_library(tela_test_support INTERFACE)
   target_include_directories(tela_test_support INTERFACE
+    ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/tests
     ${PROJECT_SOURCE_DIR}/apps/tela
     ${PROJECT_SOURCE_DIR}/apps/bench
@@ -1039,7 +1079,7 @@ if(TELA_TESTS)
   tela_add_test(cpu h3_video_vae_decode_budget tests/cpu/models/h3_video_vae_decode_budget.cpp tela_h3_video_vae)
   tela_add_test(cpu tile_split1d_bounds_and_unity tests/cpu/models/tile_split1d_bounds_and_unity.cpp tela_common)
   tela_add_test(cpu vae_image tests/cpu/models/vae_image.cpp tela_h3_video_vae tela_cli_support)
-  tela_add_test(cpu h3_preview_tae tests/cpu/models/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline tela_engine tela_cli_support)
+  tela_add_test(cpu h3_preview_tae tests/cpu/models/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline tela_cli_support)
   tela_add_test(cpu vram_pick tests/cpu/gpu/vram_pick.cpp tela_memory_plan_host tela_core)
   tela_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/core/spill_file.cpp tela_core)
   tela_add_test(cpu spill_borrow_complement tests/cpu/gpu/spill_borrow_complement.cpp tela_h3_dit)
@@ -1147,6 +1187,7 @@ if(TELA_TESTS)
     engine_output_name
     engine_preview
     engine_serve
+    fuzz_corpus_replay
     multirequest_media_matrix
     fastpath_contracts
     h3_preview_tae
@@ -1173,6 +1214,7 @@ if(TELA_TESTS)
     engine_interactions
     engine_pack
     engine_serve
+    fuzz_corpus_replay
     multirequest_media_matrix
     fastpath_contracts
     h3_encode_evict_deferral

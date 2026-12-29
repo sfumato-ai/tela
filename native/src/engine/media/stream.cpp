@@ -1,6 +1,6 @@
 #include "engine/media.h"
 #include "engine/media/internal.h"
-#include "gpu/profile.h"
+#include "gpu/memory_plan.h"
 #include "core/checked.h"
 #include "core/os.h"
 #include "core/parse.h"

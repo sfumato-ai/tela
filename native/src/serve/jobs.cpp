@@ -68,6 +68,10 @@ struct JobRecord {
     std::uint64_t preview_seq = 0;
     nlohmann::json meta_json = nlohmann::json::object();
     nlohmann::json payload_json = nlohmann::json::object();
+    cli::RenderSpec render_spec;
+    std::vector<cli::ShotEntry> shots;
+    const engine::Family* family = nullptr;
+    bool has_render_spec = false;
     TempFiles temp_files;
     std::vector<ArtifactPin> ref_pins;
 };
@@ -163,6 +167,10 @@ struct JobStoreCore {
         snap.preview = rec.preview;
         snap.meta_json = rec.meta_json;
         snap.payload_json = rec.payload_json;
+        snap.render_spec = rec.render_spec;
+        snap.shots = rec.shots;
+        snap.family = rec.family;
+        snap.has_render_spec = rec.has_render_spec;
         return snap;
     }
 
@@ -427,6 +435,10 @@ std::optional<JobSnapshot> JobStore::enqueue(JobSpec spec) {
                 rec.remixed_from_video_id = std::move(spec.remixed_from_video_id);
                 rec.output_path = std::move(spec.output_path);
                 rec.payload_json = std::move(spec.payload_json);
+                rec.render_spec = std::move(spec.render_spec);
+                rec.shots = std::move(spec.shots);
+                rec.family = spec.family;
+                rec.has_render_spec = spec.has_render_spec;
                 rec.temp_files = std::move(spec.temp_files);
                 rec.ref_pins = std::move(spec.ref_pins);
 

@@ -98,6 +98,77 @@ HttpResponse openai_error_response(int status, std::string_view message,
                          std::move(headers));
 }
 
+std::string normalize_option_key(std::string_view key) {
+    std::string out = parse::ascii_lower(key);
+    std::replace(out.begin(), out.end(), '_', '-');
+    return out;
+}
+
+bool try_parse_multipart_mask_mod(std::string_view norm, std::string_view value,
+                                  MaskModifiers& mods) {
+    constexpr int k_max_mask_px = 256;
+    if (norm == "mask_invert") {
+        try {
+            mods.invert = parse::toggle("mask_invert", parse::ascii_lower(parse::trim(value)));
+        } catch (const std::exception&) {
+            throw cli::BadRequest("'mask_invert' must be boolean", "mask_invert");
+        }
+        return true;
+    }
+    if (norm == "mask_grow" || norm == "mask_feather") {
+        int px = 0;
+        if (!cli::read_integer(parse::trim(value), px) || px < 0 || px > k_max_mask_px) {
+            throw cli::BadRequest("'" + std::string(norm) + "' must be an integer in 0.." +
+                                      std::to_string(k_max_mask_px),
+                                  std::string(norm));
+        }
+        if (norm == "mask_grow") {
+            mods.grow = px;
+        } else {
+            mods.feather = px;
+        }
+        return true;
+    }
+    return false;
+}
+
+std::string build_mask_suffix(const MaskModifiers& mods, bool has_mask) {
+    std::string suffix;
+    if (mods.invert) suffix += ":invert";
+    if (mods.grow > 0) suffix += ":grow=" + std::to_string(mods.grow);
+    if (mods.feather > 0) suffix += ":feather=" + std::to_string(mods.feather);
+    if (!suffix.empty() && !has_mask) {
+        throw cli::BadRequest(
+            "mask_invert/mask_grow/mask_feather require 'mask' or 'inpaint_mask'", "inpaint_mask");
+    }
+    return suffix;
+}
+
+void assign_mask_once(std::string& dst, std::string value, std::string_view param) {
+    if (!dst.empty()) {
+        throw cli::BadRequest("cannot pass both 'mask' and 'inpaint_mask'", std::string(param));
+    }
+    dst = std::move(value);
+}
+
+std::optional<std::string_view> find_multipart_value_ci(const MultipartForm& form,
+                                                        std::string_view key_lower) noexcept {
+    std::optional<std::string_view> found;
+    for (const MultipartPart& part : form.parts()) {
+        if (parse::ascii_lower(part.name) == key_lower) found = part.bytes();
+    }
+    return found;
+}
+
+std::string materialize_or_resolve_part(const cli::MediaResolver& resolver,
+                                        const MultipartPart& part, std::string_view fallback_ext) {
+    if (part.is_binary()) {
+        return resolver.materialize_upload(part.name, part.bytes(), part.filename,
+                                           part.content_type, fallback_ext);
+    }
+    return resolver.resolve_media(part.name, part.bytes(), fallback_ext);
+}
+
 nlohmann::json format_video_job_json(const JobSnapshot& snap) {
     nlohmann::json err_json = nullptr;
     if (snap.error_message.has_value() || snap.status == JobStatus::cancelled) {
@@ -133,6 +204,7 @@ nlohmann::json format_video_job_json(const JobSnapshot& snap) {
         {"error", std::move(err_json)},
         {"preview_available", snap.preview.png != nullptr},
     };
+    if (!snap.shots.empty()) j["shots_count"] = snap.shots.size();
     if (snap.preview.png) j["preview_seq"] = snap.preview.seq;
     if (snap.meta_json.is_object()) {
         for (const auto& [k, v] : snap.meta_json.items()) j[k] = v;

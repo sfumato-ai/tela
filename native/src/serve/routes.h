@@ -92,7 +92,7 @@ constexpr std::string_view route_single_segment_between(std::string_view path,
 
 }  // namespace detail
 
-constexpr RouteMatch match_route(std::string_view method, std::string_view path) noexcept {  // dead-wiring-ok: serve S3 API
+constexpr RouteMatch match_route(std::string_view method, std::string_view path) noexcept {
     if (method == "OPTIONS") return {RouteId::options_any, {}};
     if (method == "GET") {
         if (path == "/livez") return {RouteId::livez, {}};
@@ -155,7 +155,7 @@ constexpr RouteMatch match_route(std::string_view method, std::string_view path)
     return {RouteId::unknown, {}};
 }
 
-constexpr bool is_fast_route(RouteId id) noexcept {  // dead-wiring-ok: serve S3 API
+constexpr bool is_fast_route(RouteId id) noexcept {
     switch (id) {
         case RouteId::options_any:
         case RouteId::livez:
@@ -185,7 +185,7 @@ constexpr bool is_fast_route(RouteId id) noexcept {  // dead-wiring-ok: serve S3
     return false;
 }
 
-constexpr bool requires_auth(RouteId id) noexcept {  // dead-wiring-ok: serve S3 API
+constexpr bool requires_auth(RouteId id) noexcept {
     switch (id) {
         case RouteId::models_list:
         case RouteId::models_get:
@@ -215,7 +215,7 @@ constexpr bool requires_auth(RouteId id) noexcept {  // dead-wiring-ok: serve S3
     return false;
 }
 
-constexpr std::size_t route_max_body_bytes(RouteId id, std::size_t max_upload_bytes) noexcept {  // dead-wiring-ok: serve S3 API
+constexpr std::size_t route_max_body_bytes(RouteId id, std::size_t max_upload_bytes) noexcept {
     switch (id) {
         case RouteId::images_generations:
         case RouteId::images_edits:
@@ -245,7 +245,7 @@ constexpr std::size_t route_max_body_bytes(RouteId id, std::size_t max_upload_by
     return k_control_max_body_bytes;
 }
 
-constexpr std::string_view allowed_methods_for_path(std::string_view path,  // dead-wiring-ok: serve S3 API
+constexpr std::string_view allowed_methods_for_path(std::string_view path,
                                                     bool allow_legacy_render = true) noexcept {
     if (path == "/livez" || path == "/readyz" || path == "/health" || path == "/metrics" ||
         path == "/v1/models" || path == "/v1/refmods" ||

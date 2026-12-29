@@ -479,6 +479,39 @@ inline ClientResponse request(int port, std::string_view method, std::string_vie
     return read_response(sock.get(), carry, timeout_ms);
 }
 
+inline ClientResponse get(int port, std::string_view target, std::span<const Header> headers = {},
+                          int timeout_ms = 5000) {
+    return request(port, "GET", target, headers, {}, timeout_ms);
+}
+
+inline ClientResponse del(int port, std::string_view target, std::span<const Header> headers = {},
+                          int timeout_ms = 5000) {
+    return request(port, "DELETE", target, headers, {}, timeout_ms);
+}
+
+inline ClientResponse options(int port, std::string_view target,
+                              std::span<const Header> headers = {}, int timeout_ms = 5000) {
+    return request(port, "OPTIONS", target, headers, {}, timeout_ms);
+}
+
+inline ClientResponse post(int port, std::string_view target, std::string_view body,
+                           std::string_view content_type = "application/json",
+                           std::span<const Header> extra_headers = {}, int timeout_ms = 5000) {
+    std::vector<Header> hdrs(extra_headers.begin(), extra_headers.end());
+    if (!content_type.empty()) {
+        hdrs.push_back(Header{"Content-Type", std::string(content_type)});
+    }
+    return request(port, "POST", target, hdrs, body, timeout_ms);
+}
+
+inline ClientResponse post_multipart(int port, std::string_view target,
+                                     std::span<const MultipartPart> parts,
+                                     std::span<const Header> extra_headers = {},
+                                     int timeout_ms = 5000) {
+    const auto [ct, body] = build_multipart(parts);
+    return post(port, target, body, ct, extra_headers, timeout_ms);
+}
+
 inline std::string raw_exchange(int port, std::string_view wire_bytes,
                                 bool shutdown_write_after_send = false, int timeout_ms = 3000) {
     OwnedSocket sock = OwnedSocket::connect(port, timeout_ms);

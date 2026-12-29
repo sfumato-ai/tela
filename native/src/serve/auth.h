@@ -48,13 +48,13 @@ inline bool route_needs_key(std::string_view path) noexcept {
     return path.starts_with("/v1/") || path == "/free" || path == "/render";
 }
 
-inline bool is_authorized(std::string_view expected_key, std::string_view path,  // dead-wiring-ok: serve S3 API
+inline bool is_authorized(std::string_view expected_key, std::string_view path,
                           std::string_view x_api_key, std::string_view authorization) noexcept {
     if (expected_key.empty() || !route_needs_key(path)) return true;
     return keys_match(presented_key(x_api_key, authorization), expected_key);
 }
 
-inline bool is_loopback_host(std::string_view host) noexcept {  // dead-wiring-ok: serve S3 API
+inline bool is_loopback_host(std::string_view host) noexcept {
     const std::string_view trimmed = parse::trim(host);
     if (trimmed.empty()) return false;
     if (trimmed == "::1" || trimmed == "[::1]" || ascii_ieq(trimmed, "localhost")) return true;
@@ -117,7 +117,7 @@ inline std::string read_key_file(const std::filesystem::path& path) {
     return raw;
 }
 
-inline std::string resolve_key(bool has_inline, std::string_view inline_key, bool has_file,  // dead-wiring-ok: serve S3 API
+inline std::string resolve_key(bool has_inline, std::string_view inline_key, bool has_file,
                                std::string_view file_path, std::string_view env_key) {
     if (has_inline && has_file) {
         throw std::runtime_error("pass --api-key or --api-key-file, not both");

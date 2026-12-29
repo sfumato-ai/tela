@@ -160,7 +160,7 @@ class DecodedRefs {
     void absorb(admission::Ledger::Grant&& extra_grant) { grant_.absorb(std::move(extra_grant)); }
 
     template <class AcquireFn>
-    void reserve_and_back(std::size_t bytes, AcquireFn&& acquire) {  // dead-wiring-ok: serve S3b API
+    void reserve_and_back(std::size_t bytes, AcquireFn&& acquire) {
         reset();
         if (bytes == 0) {
             payload_ = acquire();
@@ -172,7 +172,7 @@ class DecodedRefs {
     }
 
     template <class AcquireFn>
-    void absorb_decode(std::size_t bytes, AcquireFn&& acquire) {  // dead-wiring-ok: serve S3b API
+    void absorb_decode(std::size_t bytes, AcquireFn&& acquire) {
         if (bytes == 0) {
             acquire(payload_);
             return;
@@ -248,7 +248,7 @@ struct ImageRenderRequest {
     std::string mask_path;
     std::string mask_suffix;
     std::filesystem::path output_path;
-    nlohmann::json extra_json = nlohmann::json::object();
+    cli::RenderSpec spec;
 };
 
 struct ImageRenderResult {
@@ -271,6 +271,10 @@ struct VideoRenderRequest {
     std::optional<std::string> remixed_from_video_id;
     std::filesystem::path output_path;
     nlohmann::json payload_json = nlohmann::json::object();
+    cli::RenderSpec spec;
+    std::vector<cli::ShotEntry> shots;
+    const engine::Family* family = nullptr;
+    bool has_render_spec = false;
 };
 
 struct VideoRenderResult {
@@ -289,6 +293,7 @@ struct VideoRenderResult {
 struct LegacyRenderRequest {
     nlohmann::json body_json = nlohmann::json::object();
     std::string out;
+    cli::RenderSpec spec;
 };
 
 struct LegacyRenderResult {
@@ -321,15 +326,25 @@ struct RenderContext {
 struct RenderBackend {
     std::string gpu_name = "CPU";
     std::string default_model = "tela";
+    std::filesystem::path models_dir;
+    std::vector<parse::ModelRoot> model_roots;
+    std::string log_format = "text";
+    std::function<void(std::string_view)> log_sink;
     bool preload_codecs = false;
     bool strict_fastpath = false;
 
     std::function<nlohmann::json()> list_models;
     std::function<nlohmann::json()> list_refmods;
+    std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
+    std::function<const engine::Family*(std::string_view)> resolve_family;
+    std::function<void(std::span<const std::filesystem::path>, const std::filesystem::path&,
+                       std::string_view)>
+        concat_clips;
     std::function<ResidencyInfo()> residency;
     std::function<VramInfo()> vram_info;
     std::function<VramInfo()> free_vram;
     std::function<void()> cancel_hook;
+    std::function<cli::RenderResult(const cli::RenderSpec&, const RenderContext&)> render;
     std::function<ImageRenderResult(const ImageRenderRequest&, const RenderContext&)> render_image;
     std::function<VideoRenderResult(const VideoRenderRequest&, const RenderContext&)> render_video;
     std::function<LegacyRenderResult(const LegacyRenderRequest&, const RenderContext&)> render_legacy;
@@ -339,6 +354,7 @@ struct RenderRouterConfig {
     bool start_free = false;
     bool initially_ready = true;
     std::int64_t idle_unload_s = 0;
+    std::int64_t idle_unload_ms = 0;
     std::int64_t claim_lease_ttl_s = 3600;
     std::int64_t drain_timeout_s = 30;
     bool virtual_clock = false;
@@ -360,9 +376,9 @@ class RenderRouter {
     void set_default_model(std::string model);
     std::string default_model() const;
 
-    bool start_drain() noexcept;  // dead-wiring-ok: serve S3b API
+    bool start_drain() noexcept;
     bool resume() noexcept;
-    bool wait_drain(std::chrono::milliseconds timeout_ms) noexcept;  // dead-wiring-ok: serve S3b API
+    bool wait_drain(std::chrono::milliseconds timeout_ms) noexcept;
 
     ModelPhase phase() const noexcept;
     bool is_vram_loaded() const noexcept;
@@ -370,6 +386,12 @@ class RenderRouter {
 
     const RenderBackend& backend() const noexcept { return backend_; }
     const RenderRouterConfig& config() const noexcept { return config_; }
+    std::vector<parse::ModelRoot> active_roots() const;
+    std::chrono::milliseconds idle_unload_duration() const noexcept {
+        if (config_.idle_unload_ms > 0) return std::chrono::milliseconds(config_.idle_unload_ms);
+        if (config_.idle_unload_s > 0) return std::chrono::seconds(config_.idle_unload_s);
+        return std::chrono::milliseconds{0};
+    }
 
     nlohmann::json list_models() const;
     nlohmann::json list_refmods() const;
@@ -378,7 +400,7 @@ class RenderRouter {
     ResidencyInfo residency() const;
 
     VramInfo free_vram_now();
-    bool check_idle_unload();  // dead-wiring-ok: serve S3b API
+    bool check_idle_unload();  // dead-wiring-ok: test-hook
     void notify_clock_advanced() noexcept;
 
     std::optional<JobSnapshot> enqueue_video(JobSpec spec);

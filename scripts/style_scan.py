@@ -64,7 +64,11 @@ LOADER_PATH_UTF8_FILES: frozenset[str] = frozenset({
     "src/serve/protocol.cpp",
     "src/serve/router.cpp",
     "src/serve/videos.cpp",
+    "src/spec/render_spec.cpp",
+    "src/spec/shots.cpp",
     "apps/tela/render.cpp",
+    "apps/tela/serve.cpp",
+    "apps/tela/serve_cuda.cpp",
     "apps/tela/serve/routes.cpp",
     "apps/tela/refmod.cpp",
     "apps/tela/output_name.h",
@@ -257,7 +261,8 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
             "3_core_engine_cli",
             (
                 f"{pfx}src/core/", f"{pfx}src/text/", f"{pfx}src/gpu/",
-                f"{pfx}src/engine/", f"{pfx}src/serve/", f"{pfx}apps/", f"{pfx}include/",
+                f"{pfx}src/engine/", f"{pfx}src/spec/", f"{pfx}src/serve/",
+                f"{pfx}apps/", f"{pfx}include/",
             ),
         ),
         (
@@ -459,6 +464,12 @@ def scan_cpp_file(
                 (inc.startswith("models/") and not inc.startswith("models/common/")) or inc.startswith(("engine/", "serve/"))
             ):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"models/common includes {inc}"})
+            if "/src/spec/" in norm_rel and (
+                inc.startswith(("kernels/", "nn/", "serve/", "apps/", "cuda", "cublas", "curand", "nvtx3"))
+                or inc == "lora/lora.h"
+                or (inc.startswith("models/") and not inc.startswith("models/common/"))
+            ):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"spec includes {inc}"})
             if "/src/serve/" in norm_rel and (
                 inc.startswith(("kernels/", "lora/", "nn/", "apps/", "cuda", "cublas", "curand", "nvtx3"))
                 or (inc.startswith("models/") and not inc.startswith("models/common/"))
@@ -469,6 +480,8 @@ def scan_cpp_file(
             ang = ang_m.group(1)
             if "/src/text/" in norm_rel and ang.startswith(("cuda", "cublas", "curand", "nvtx3")):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"text includes <{ang}>"})
+            if "/src/spec/" in norm_rel and ang.startswith(("cuda", "cublas", "curand", "nvtx3")):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"spec includes <{ang}>"})
             if "/src/serve/" in norm_rel and ang.startswith(("cuda", "cublas", "curand", "nvtx3")):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"serve includes <{ang}>"})
 

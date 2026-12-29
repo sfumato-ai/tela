@@ -110,20 +110,20 @@ class ServerGate {
     ServerGate(const ServerGate&) = delete;
     ServerGate& operator=(const ServerGate&) = delete;
 
-    RequestPin try_admit() noexcept;  // dead-wiring-ok: serve S3 API
+    RequestPin try_admit() noexcept;
     void release_in_flight() noexcept;
 
-    void set_ready(bool ready) noexcept;  // dead-wiring-ok: serve S3 API
-    bool start_drain() noexcept;  // dead-wiring-ok: serve S3 API
-    bool resume() noexcept;  // dead-wiring-ok: serve S3 API
-    void start_stop() noexcept;  // dead-wiring-ok: serve S3 API
-    void set_stopped() noexcept;  // dead-wiring-ok: serve S3 API
+    void set_ready(bool ready) noexcept;
+    bool start_drain() noexcept;
+    bool resume() noexcept;
+    void start_stop() noexcept;
+    void set_stopped() noexcept;
 
-    bool wait_drain(std::chrono::milliseconds timeout_ms) noexcept;  // dead-wiring-ok: serve S3 API
-    bool wait_stopped(std::chrono::milliseconds timeout_ms) noexcept;  // dead-wiring-ok: serve S3 API
+    bool wait_drain(std::chrono::milliseconds timeout_ms) noexcept;
+    bool wait_stopped(std::chrono::milliseconds timeout_ms) noexcept;
 
-    ServerPhase phase() const noexcept { return phase_.load(std::memory_order_acquire); }  // dead-wiring-ok: serve S3 API
-    int in_flight() const noexcept { return in_flight_.load(std::memory_order_acquire); }  // dead-wiring-ok: serve S3 API
+    ServerPhase phase() const noexcept { return phase_.load(std::memory_order_acquire); }
+    int in_flight() const noexcept { return in_flight_.load(std::memory_order_acquire); }
 
   private:
     mutable std::mutex mu_;
@@ -141,8 +141,8 @@ class Histogram {
     Histogram(const Histogram&) = delete;
     Histogram& operator=(const Histogram&) = delete;
 
-    void observe(double value_s) noexcept;  // dead-wiring-ok: serve S3 API
-    double quantile(double q) const noexcept;  // dead-wiring-ok: serve S3 API
+    void observe(double value_s) noexcept;
+    double quantile(double q) const noexcept;
     std::uint64_t count() const noexcept { return count_.load(std::memory_order_acquire); }
     double sum_s() const noexcept;
     std::span<const double> bounds() const noexcept { return {bounds_.data(), bound_count_}; }
@@ -174,24 +174,24 @@ class Metrics {
     Metrics(const Metrics&) = delete;
     Metrics& operator=(const Metrics&) = delete;
 
-    void observe_queue_wait(double wait_s) noexcept { queue_wait_hist_.observe(wait_s); }  // dead-wiring-ok: serve S3 API
-    void observe_e2e(double duration_s) noexcept { e2e_hist_.observe(duration_s); }  // dead-wiring-ok: serve S3 API
-    void record_rejection(RejectReason reason) noexcept;  // dead-wiring-ok: serve S3 API
-    void record_request(RouteId route, int status) noexcept;  // dead-wiring-ok: serve S3 API
-    void record_cancellation() noexcept {  // dead-wiring-ok: serve S3 API
+    void observe_queue_wait(double wait_s) noexcept { queue_wait_hist_.observe(wait_s); }
+    void observe_e2e(double duration_s) noexcept { e2e_hist_.observe(duration_s); }
+    void record_rejection(RejectReason reason) noexcept;
+    void record_request(RouteId route, int status) noexcept;
+    void record_cancellation() noexcept {
         cancellations_total_.fetch_add(1, std::memory_order_relaxed);
     }
-    void record_render() noexcept { renders_total_.fetch_add(1, std::memory_order_relaxed); }  // dead-wiring-ok: serve S3 API
+    void record_render() noexcept { renders_total_.fetch_add(1, std::memory_order_relaxed); }
 
-    void set_draining(bool draining) noexcept {  // dead-wiring-ok: serve S3 API
+    void set_draining(bool draining) noexcept {
         draining_.store(draining, std::memory_order_release);
     }
     bool is_draining() const noexcept { return draining_.load(std::memory_order_acquire); }
 
-    const Histogram& queue_wait() const noexcept { return queue_wait_hist_; }  // dead-wiring-ok: serve S3 API
-    const Histogram& e2e() const noexcept { return e2e_hist_; }  // dead-wiring-ok: serve S3 API
-    std::uint64_t rejection_count(RejectReason reason) const noexcept;  // dead-wiring-ok: serve S3 API
-    std::uint64_t requests_total() const noexcept {  // dead-wiring-ok: serve S3 API
+    const Histogram& queue_wait() const noexcept { return queue_wait_hist_; }
+    const Histogram& e2e() const noexcept { return e2e_hist_; }
+    std::uint64_t rejection_count(RejectReason reason) const noexcept;
+    std::uint64_t requests_total() const noexcept {
         return requests_total_.load(std::memory_order_relaxed);
     }
     std::uint64_t cancellations_total() const noexcept {
@@ -254,9 +254,9 @@ struct HealthSnapshot {
 };
 
 bool is_ready_for_traffic(const ReadySnapshot& snap) noexcept;
-HttpResponse format_livez_response();  // dead-wiring-ok: serve S3 API
-HttpResponse format_readyz_response(const ReadySnapshot& snap);  // dead-wiring-ok: serve S3 API
-HttpResponse format_health_response(const HealthSnapshot& snap);  // dead-wiring-ok: serve S3 API
-HttpResponse format_metrics_response(const Metrics& metrics, const MetricsSnapshot& snap);  // dead-wiring-ok: serve S3 API
+HttpResponse format_livez_response();
+HttpResponse format_readyz_response(const ReadySnapshot& snap);
+HttpResponse format_health_response(const HealthSnapshot& snap);
+HttpResponse format_metrics_response(const Metrics& metrics, const MetricsSnapshot& snap);
 
 }  // namespace tela::serve

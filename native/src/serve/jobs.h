@@ -1,6 +1,8 @@
 #pragma once
 
 #include "serve/transport.h"
+#include "spec/render_spec.h"
+#include "spec/shots.h"
 
 #include <nlohmann/json.hpp>
 
@@ -88,8 +90,8 @@ struct TempFiles {
         return *this;
     }
 
-    void push(std::filesystem::path path) { paths.push_back(std::move(path)); }  // dead-wiring-ok: serve S3 API
-    void release_without_delete() noexcept { paths.clear(); }  // dead-wiring-ok: serve S3 API
+    void push(std::filesystem::path path) { paths.push_back(std::move(path)); }
+    void release_without_delete() noexcept { paths.clear(); }
     void clear() noexcept;
 };
 
@@ -117,10 +119,10 @@ class ArtifactPin {
 
     explicit operator bool() const noexcept { return file_ != nullptr; }
     void release() noexcept;
-    ArtifactPin clone() const noexcept;  // dead-wiring-ok: serve S3 API
+    ArtifactPin clone() const noexcept;
 
-    const std::filesystem::path& local_path() const noexcept;  // dead-wiring-ok: serve S3 API
-    std::uint64_t bytes() const noexcept { return file_ ? file_->bytes : 0; }  // dead-wiring-ok: serve S3 API
+    const std::filesystem::path& local_path() const noexcept;
+    std::uint64_t bytes() const noexcept { return file_ ? file_->bytes : 0; }
 
   private:
     std::shared_ptr<JobStoreCore> core_;
@@ -153,6 +155,10 @@ struct JobSpec {
     std::optional<std::string> remixed_from_video_id;
     std::filesystem::path output_path;
     nlohmann::json payload_json = nlohmann::json::object();
+    cli::RenderSpec render_spec;
+    std::vector<cli::ShotEntry> shots;
+    const engine::Family* family = nullptr;
+    bool has_render_spec = false;
     TempFiles temp_files;
     std::vector<ArtifactPin> ref_pins;
 };
@@ -184,6 +190,10 @@ struct JobSnapshot {
     PreviewFrame preview;
     nlohmann::json meta_json;
     nlohmann::json payload_json;
+    cli::RenderSpec render_spec;
+    std::vector<cli::ShotEntry> shots;
+    const engine::Family* family = nullptr;
+    bool has_render_spec = false;
 };
 
 struct ClaimedJob {
@@ -212,7 +222,7 @@ struct JobStats {
     std::uint64_t live_bytes = 0;
     std::uint64_t pinned_orphan_bytes = 0;
 
-    std::uint64_t total_work_bytes() const noexcept { return live_bytes + pinned_orphan_bytes; }  // dead-wiring-ok: serve S3 API
+    std::uint64_t total_work_bytes() const noexcept { return live_bytes + pinned_orphan_bytes; }
 };
 
 using WatchFn = std::function<void()>;
@@ -231,37 +241,37 @@ class JobStore {
     JobStore(const JobStore&) = delete;
     JobStore& operator=(const JobStore&) = delete;
 
-    std::optional<JobSnapshot> enqueue(JobSpec spec);  // dead-wiring-ok: serve S3 API
-    std::optional<ClaimedJob> try_claim(std::string_view worker_id, std::int64_t lease_ttl_s,  // dead-wiring-ok: serve S3 API
+    std::optional<JobSnapshot> enqueue(JobSpec spec);
+    std::optional<ClaimedJob> try_claim(std::string_view worker_id, std::int64_t lease_ttl_s,
                                         std::chrono::milliseconds wait_timeout_ms =
                                             std::chrono::milliseconds{0});
-    bool renew_claim(std::string_view id, std::uint64_t claim_epoch, std::int64_t lease_ttl_s);  // dead-wiring-ok: serve S3 API
-    bool record_progress(std::string_view id, std::uint64_t claim_epoch, int progress_pct);  // dead-wiring-ok: serve S3 API
-    bool record_preview(std::string_view id, std::uint64_t claim_epoch, PreviewFrame preview);  // dead-wiring-ok: serve S3 API
-    bool complete(std::string_view id, std::uint64_t claim_epoch,  // dead-wiring-ok: serve S3 API
+    bool renew_claim(std::string_view id, std::uint64_t claim_epoch, std::int64_t lease_ttl_s);
+    bool record_progress(std::string_view id, std::uint64_t claim_epoch, int progress_pct);
+    bool record_preview(std::string_view id, std::uint64_t claim_epoch, PreviewFrame preview);
+    bool complete(std::string_view id, std::uint64_t claim_epoch,
                   const std::filesystem::path& artifact_path, std::uint64_t artifact_bytes,
                   nlohmann::json meta_json = nlohmann::json::object());
-    bool fail(std::string_view id, std::uint64_t claim_epoch, std::string_view code,  // dead-wiring-ok: serve S3 API
+    bool fail(std::string_view id, std::uint64_t claim_epoch, std::string_view code,
               std::string_view message);
-    bool nack(std::string_view id, std::uint64_t claim_epoch, bool requeue);  // dead-wiring-ok: serve S3 API
-    std::size_t reclaim_expired(std::int64_t now_s);  // dead-wiring-ok: serve S3 API
-    std::size_t sweep_expired(std::int64_t now_s);  // dead-wiring-ok: serve S3 API
+    bool nack(std::string_view id, std::uint64_t claim_epoch, bool requeue);
+    std::size_t reclaim_expired(std::int64_t now_s);
+    std::size_t sweep_expired(std::int64_t now_s);
 
-    DeleteResult cancel(std::string_view id, JobSnapshot* out = nullptr);  // dead-wiring-ok: serve S3 API
-    DeleteResult erase(std::string_view id, JobSnapshot* out = nullptr);  // dead-wiring-ok: serve S3 API
+    DeleteResult cancel(std::string_view id, JobSnapshot* out = nullptr);
+    DeleteResult erase(std::string_view id, JobSnapshot* out = nullptr);
 
     std::optional<JobSnapshot> get(std::string_view id);
-    ArtifactPin pin_artifact(std::string_view id);  // dead-wiring-ok: serve S3 API
+    ArtifactPin pin_artifact(std::string_view id);
     void store_image(std::string id, const std::filesystem::path& local_path,
                      std::uint64_t bytes, std::string content_type);
     ImagePin pin_image(std::string_view id);
-    JobListPage list(std::size_t limit, std::string_view after_id = {}, bool ascending = false);  // dead-wiring-ok: serve S3 API
+    JobListPage list(std::size_t limit, std::string_view after_id = {}, bool ascending = false);
 
     SubscribeResult subscribe(std::string_view id, std::uint64_t after_version, WatchFn on_update);
     std::optional<JobSnapshot> poll_watch(std::uint64_t watch_id) const;
     void unsubscribe(std::uint64_t watch_id) noexcept;
 
-    JobStats stats() const noexcept;  // dead-wiring-ok: serve S3 API
+    JobStats stats() const noexcept;
     void stop() noexcept;
     bool is_stopped() const noexcept;
 

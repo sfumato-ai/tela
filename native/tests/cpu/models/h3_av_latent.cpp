@@ -13,7 +13,7 @@
 #include "models/h3/pipeline/internal.h"
 #include "models/h3/stages.h"
 #include "models/h3/video_vae.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 
 #include <algorithm>
 #include <cmath>

@@ -4,7 +4,7 @@
 #include "core/os.h"
 #include "models/h3/options.h"
 #include "models/h3/tae.h"
-#include "render_spec.h"
+#include "spec/render_spec.h"
 #include "common/synth_safetensors.h"
 #include "tela/engine.h"
 
