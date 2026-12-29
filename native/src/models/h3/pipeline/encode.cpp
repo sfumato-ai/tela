@@ -460,7 +460,8 @@ void encode_guide_clips(const model::Options& opts, model::Model& model, engine:
     }
 
     const bool from_tail = extend_uses_tail(spec, false);
-    const engine::Clip clip = engine::read_clip(spec.path, from_tail ? 0 : spec.max_frames, 24.0);
+    const engine::ClipScale extend_scale{engine::ClipScaleMode::cover, g.width, g.height, 0.0, "lanczos"};
+    const engine::Clip clip = engine::read_clip(spec.path, from_tail ? 0 : spec.max_frames, 24.0, {}, extend_scale);
     if (clip.count <= 0) throw std::runtime_error("extend: video has no frames");
     const int raw_frames = spec.max_frames > 0 ? std::min(clip.count, spec.max_frames) : clip.count;
     if (clip.width != g.width || clip.height != g.height) {

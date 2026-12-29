@@ -166,8 +166,16 @@ struct ServerState {
   std::mutex render_mu;
 };
 
+const engine::Family* find_family_by_name(std::string_view name) noexcept {
+  if (name.empty()) return nullptr;
+  for (const engine::Family& f : engine::families()) {
+    if (f.name && std::string_view(f.name) == name) return &f;
+  }
+  return nullptr;
+}
+
 std::size_t estimate_refs_host_bytes(const RefBundle& refs, int frames, double clip_target_fps,
-                                     RefFitCredits& credits) {
+                                     RefFitCredits& credits, std::span<const engine::ClipScale> guide_scales) {
   std::size_t total = 0;
   std::error_code ec;
   const int max_clip = frames > 0 ? frames + 32 : 0;
@@ -182,11 +190,13 @@ std::size_t estimate_refs_host_bytes(const RefBundle& refs, int frames, double c
   }
   credits.guide_pending_bytes.clear();
   credits.guide_pending_bytes.reserve(refs.guides.size());
-  for (const GuideRef& g : refs.guides) {
+  for (std::size_t i = 0; i < refs.guides.size(); ++i) {
+    const GuideRef& g = refs.guides[i];
+    const engine::ClipScale scale = i < guide_scales.size() ? guide_scales[i] : engine::ClipScale{};
     std::size_t est = 0;
     try {
       const engine::ClipProbe p = engine::probe_clip(g.path);
-      est = engine::clip_read_bounds(p, max_clip, clip_target_fps).peak_rgb_bytes();
+      est = engine::clip_read_bounds(p, max_clip, clip_target_fps, scale).peak_rgb_bytes();
     } catch (...) {}
     credits.guide_pending_bytes.push_back(est);
     total = vram::sat_add(total, est);
@@ -220,22 +230,37 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   std::string resolved_ckpt = standalone_http_upscale ? std::string{} : st.policy.startup_checkpoint;
   std::string target_family = standalone_http_upscale ? std::string{} : st.policy.startup_family;
   std::optional<engine::ModelSpec> pre_spec;
+  const engine::Family* pre_family = nullptr;
   if (!req_model.empty() && ascii_lower(req_model) != "default" && ascii_lower(req_model) != "tela") {
     const fs::path ckpt_path = parse::resolve_model(req_model, "diffusion_models", st.model_roots, "checkpoint", true, false);
     resolved_ckpt = ckpt_path.string();
     if (auto p = probe_cached(ckpt_path); p && p->family) {
       target_family = p->spec.family ? std::string(p->spec.family) : std::string(p->family->name);
       pre_spec = p->spec;
+      pre_family = p->family;
     }
   } else if (standalone_http_upscale && has_job_upscaler) {
     try {
       const engine::UpscalerSpec us = engine::parse_upscaler_spec("upscaler", job_up);
       const fs::path up_ckpt = engine::resolve_upscaler_path(us.checkpoint, st.model_roots, false);
-      if (auto p = probe_cached(up_ckpt)) pre_spec = p->spec;
+      if (auto p = probe_cached(up_ckpt)) {
+        pre_spec = p->spec;
+        pre_family = p->family;
+      }
     } catch (...) {}
   } else if (!st.policy.startup_checkpoint.empty()) {
-    if (auto p = probe_cached(parse::path_from_utf8(st.policy.startup_checkpoint))) pre_spec = p->spec;
+    if (auto p = probe_cached(parse::path_from_utf8(st.policy.startup_checkpoint))) {
+      pre_spec = p->spec;
+      pre_family = p->family;
+    }
   }
+  if (!pre_family) pre_family = find_family_by_name(target_family);
+
+  std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
+  if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
+  if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
+
+  const std::optional<engine::Options> parsed_eff = parse_guide_scale_options(refs, pre_family, eff);
 
   const bool has_single_video_guide = refs.guides.size() == 1 && refs.sheets.empty() && refs.audios.empty();
   const bool pre_stream_source =
@@ -243,13 +268,12 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   RefBundle eager_refs = refs;
   if (pre_stream_source) eager_refs.guides.clear();
   const double ref_fps = standalone_http_upscale ? 0.0 : 24.0;
+  const std::vector<engine::ClipScale> guide_scales =
+      resolve_guide_scales(eager_refs, pre_family, parsed_eff ? &*parsed_eff : nullptr, job.width, job.height);
   admission::Ledger::Grant ref_grant;
   LoadedRefs media;
   ScopeGuard release_refs_grant([&] { ref_grant.teardown([&] { media = {}; }); });
-  media = serve_detail::load_request_refs(eager_refs, job.frames, ref_fps, ref_grant);
-  std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
-  if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
-  if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
+  media = serve_detail::load_request_refs(eager_refs, job.frames, ref_fps, ref_grant, guide_scales);
   const std::string eff_preview_val = find_option_value(eff, "preview");
   const bool preview_enabled =
       on_preview && !eff_preview_val.empty() &&
@@ -301,8 +325,11 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     if (can_stream_source) {
       stream_reader = std::make_unique<engine::VideoReader>(refs.guides[0].path, cancel);
     } else if (pre_stream_source && !refs.guides.empty()) {
+      const engine::ClipScale fallback_scale =
+          parsed_eff ? engine::guide_decode_scale(pre_family, *parsed_eff, refs.guides[0].mp, job.width, job.height)
+                     : engine::ClipScale{};
       media.clips.push_back(engine::read_clip(refs.guides[0].path, job.frames > 0 ? job.frames + 32 : 0,
-                                              standalone_http_upscale ? 0.0 : 24.0));
+                                              standalone_http_upscale ? 0.0 : 24.0, {}, fallback_scale));
       media.guide_views = make_guide_views(media.clips, refs.guides);
     }
 
@@ -372,10 +399,11 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 }
 
 LoadedRefs serve_detail::load_request_refs(const RefBundle& refs, int frames, double clip_target_fps,
-                                           admission::Ledger::Grant& ref_grant) {
+                                           admission::Ledger::Grant& ref_grant,
+                                           std::span<const engine::ClipScale> guide_scales) {
   RefFitCredits credits;
   credits.skip_ledger_refresh = true;
-  const std::size_t est_ref_bytes = estimate_refs_host_bytes(refs, frames, clip_target_fps, credits);
+  const std::size_t est_ref_bytes = estimate_refs_host_bytes(refs, frames, clip_target_fps, credits, guide_scales);
   LoadedRefs media;
   if (est_ref_bytes > 0) {
     admission::Ledger::Grant grant;
@@ -384,10 +412,10 @@ LoadedRefs serve_detail::load_request_refs(const RefBundle& refs, int frames, do
     } catch (const admission::Exhausted& ex) {
       throw BadRequest(std::string("host RAM budget exceeded while loading request refs: ") + ex.what(), "refs");
     }
-    grant.back([&] { media = load_render_refs(refs, frames, clip_target_fps, &credits); });
+    grant.back([&] { media = load_render_refs(refs, frames, clip_target_fps, &credits, guide_scales); });
     ref_grant = std::move(grant);
   } else {
-    media = load_render_refs(refs, frames, clip_target_fps);
+    media = load_render_refs(refs, frames, clip_target_fps, nullptr, guide_scales);
   }
   return media;
 }

@@ -1510,19 +1510,22 @@ class H3Pipeline final : public engine::Pipeline {
   engine::ProgressBands* progress_tracker_ = nullptr;
 };
 
+bool resolve_latent_upscaler_checkpoint(model::Options& parsed) {
+  if (!parsed.latent_upscaler.has_checkpoint()) return false;
+  const auto roots = parse::model_search_roots(parsed.has_explicit_models ? parsed.models : fs::path{});
+  const fs::path resolved = parse::resolve_model(parsed.latent_upscaler.checkpoint, "latent_upscale_models", roots,
+                                                 "latent_upscaler", false, false);
+  std::error_code ec;
+  if (resolved.empty() || !fs::is_regular_file(resolved, ec) || ec) return false;
+  const Safetensors st(resolved);
+  models::h3::resolve_latent_upscaler_mode(parsed.latent_upscaler, model::LatentUpscaler::has_spatial_residual(st),
+                                           false);
+  return true;
+}
+
 void validate_options(const engine::Options& common) {
   model::Options parsed = model::parse(common, false);
-  if (parsed.latent_upscaler.has_checkpoint()) {
-    const auto roots = parse::model_search_roots(parsed.has_explicit_models ? parsed.models : fs::path{});
-    const fs::path resolved = parse::resolve_model(parsed.latent_upscaler.checkpoint, "latent_upscale_models", roots,
-                                                   "latent_upscaler", false, false);
-    std::error_code ec;
-    if (!resolved.empty() && fs::is_regular_file(resolved, ec) && !ec) {
-      const Safetensors st(resolved);
-      models::h3::resolve_latent_upscaler_mode(parsed.latent_upscaler, model::LatentUpscaler::has_spatial_residual(st),
-                                               false);
-    }
-  }
+  (void)resolve_latent_upscaler_checkpoint(parsed);
   models::h3::check_latent_upscaler_guards(parsed, common);
   if (parsed.checkpoint.empty()) {
     models::h3::check_canvas_options(parsed);
@@ -1567,6 +1570,42 @@ void quantize_model(const engine::Options& common, const fs::path& out_path, cud
     model::export_self_contained_nvfp4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
   else
     model::export_self_contained_w4a4(opts.checkpoint, stack, out_path, stream, w4a4_opts);
+}
+
+engine::ClipScale guide_decode_scale(const engine::Options& common, double ref_mp, int out_w, int out_h) {
+  model::Options opts = model::parse(common, false);
+  if (opts.latent_upscaler.has_checkpoint() && opts.canvas.empty()) {
+    bool probed = false;
+    try {
+      probed = resolve_latent_upscaler_checkpoint(opts);
+    } catch (...) {
+      probed = false;
+    }
+    if (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr ||
+        (!probed && opts.latent_upscaler.mode != model::LatentUpscaleMode::split))
+      return {};
+  }
+  const bool has_ref_mp = std::isfinite(ref_mp) && ref_mp > 0.0;
+  if (opts.pack.is_remake) {
+    if (!has_ref_mp && !opts.pack.has_explicit_guide_megapixels) {
+      if (out_w > 0 && out_h > 0) return {engine::ClipScaleMode::cover, out_w, out_h, 0.0, "area"};
+      const double mp = opts.pack.megapixels;
+      if (std::isfinite(mp) && mp > 0.0) return {engine::ClipScaleMode::max_megapixels, 0, 0, mp, "area"};
+      return {};
+    }
+    const double mp = has_ref_mp ? ref_mp : opts.pack.guide_megapixels;
+    if (!std::isfinite(mp) || mp <= 0.0) return {};
+    if (out_w > 0 && out_h > 0) {
+      const double scale = std::sqrt(mp * 1024.0 * 1024.0 / (double(out_w) * double(out_h)));
+      const int gw = std::max(32, static_cast<int>(std::nearbyint(double(out_w) * scale / 32.0)) * 32);
+      const int gh = std::max(32, static_cast<int>(std::nearbyint(double(out_h) * scale / 32.0)) * 32);
+      return {engine::ClipScaleMode::cover, gw, gh, 0.0, "area"};
+    }
+    return {engine::ClipScaleMode::max_megapixels, 0, 0, mp, "area"};
+  }
+  const double mp = has_ref_mp ? ref_mp : opts.pack.guide_megapixels;
+  if (!std::isfinite(mp) || mp <= 0.0) return {};
+  return {engine::ClipScaleMode::max_megapixels, 0, 0, mp, "area"};
 }
 
 }
@@ -1716,6 +1755,7 @@ const engine::Family& family() {
       .create = []() -> std::unique_ptr<engine::Pipeline> { return std::make_unique<H3Pipeline>(); },
       .quantize = &quantize_model,
       .decode_latents = &decode_latents,
+      .guide_decode_scale = &guide_decode_scale,
   };
   return k_h3_family;
 }

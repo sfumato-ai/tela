@@ -198,7 +198,7 @@ void test_host_fit_credit_boundaries() {
 void test_clip_read_bounds() {
   const engine::ClipProbe p12{.width = 64, .height = 48, .fps = 12.0, .fps_num = 12, .fps_den = 1, .nb_frames = 12};
   const engine::ClipReadBounds up = engine::clip_read_bounds(p12, 0, 24.0);
-  require(up.source_frames == 12 && up.target_frames == 24, "12->24fps bounds");
+  require(up.source_frames == 12 && up.target_frames == 24 && !up.compacts_on_read, "12->24fps bounds");
   require(up.source_rgb_bytes == os::checked_rgb_bytes(12, 48, 64), "12fps source rgb bytes");
   require(up.target_rgb_bytes == os::checked_rgb_bytes(24, 48, 64), "24fps target rgb bytes");
   require(up.peak_rgb_bytes() == up.source_rgb_bytes + up.target_rgb_bytes,
@@ -206,14 +206,93 @@ void test_clip_read_bounds() {
 
   const engine::ClipProbe p60{.width = 64, .height = 48, .fps = 60.0, .fps_num = 60, .fps_den = 1, .nb_frames = 120};
   const engine::ClipReadBounds dn = engine::clip_read_bounds(p60, 24, 24.0);
-  require(dn.source_frames == 62 && dn.target_frames == 24, "60->24fps bounded by max_frames");
-  require(dn.peak_rgb_bytes() == dn.source_rgb_bytes, "downsampling peak equals source_rgb_bytes");
+  require(dn.source_frames == 62 && dn.target_frames == 24 && dn.compacts_on_read, "60->24fps bounded by max_frames");
+  require(dn.source_rgb_bytes > dn.target_rgb_bytes && dn.peak_rgb_bytes() == dn.target_rgb_bytes,
+          "CFR downsampling peak equals compacted target_rgb_bytes");
 
   const engine::ClipReadBounds native = engine::clip_read_bounds(p60, 20, 0.0);
-  require(native.source_frames == 20 && native.target_frames == 20, "native fps keeps max_frames");
+  require(native.source_frames == 20 && native.target_frames == 20 && !native.compacts_on_read,
+          "native fps keeps max_frames");
+
+  const engine::ClipProbe p4k{.width = 3840, .height = 2160, .fps = 24.0, .fps_num = 24, .fps_den = 1, .nb_frames = 243};
+  const engine::ClipScale mp023{engine::ClipScaleMode::max_megapixels, 0, 0, 0.23, "area"};
+  const engine::ClipReadBounds b4k_full = engine::clip_read_bounds(p4k, 0, 24.0);
+  const engine::ClipReadBounds b4k_scaled = engine::clip_read_bounds(p4k, 0, 24.0, mp023);
+  require(b4k_scaled.target_rgb_bytes == os::checked_rgb_bytes(243, 368, 654) &&
+              b4k_full.target_rgb_bytes / b4k_scaled.target_rgb_bytes >= 30u,
+          "4K 0.23MP ClipScale cuts pre-sized RGB bytes >30x");
+
+  const engine::ClipProbe pvfr{.width = 1920,
+                               .height = 1080,
+                               .fps = 24.39,
+                               .fps_num = 1488,
+                               .fps_den = 61,
+                               .r_fps_num = 48,
+                               .r_fps_den = 1,
+                               .r_fps = 48.0,
+                               .duration_s = 3.8125,
+                               .has_avg_fps = true,
+                               .is_vfr = true,
+                               .nb_frames = 93};
+  const engine::ClipReadBounds bvfr = engine::clip_read_bounds(pvfr, 0, 24.0);
+  require(bvfr.source_frames == 92 && bvfr.target_frames == 92 &&
+              bvfr.peak_rgb_bytes() == os::checked_rgb_bytes(92, 1080, 1920),
+          "VFR clip_read_bounds sizes via ceil(duration_s * eff_fps)");
+  const engine::ClipReadBounds bvfr_cap = engine::clip_read_bounds(pvfr, 30, 24.0);
+  require(bvfr_cap.source_frames == 30 && bvfr_cap.target_frames == 30, "VFR clip_read_bounds caps at max_frames");
 
   const engine::ClipReadBounds bad = engine::clip_read_bounds({}, 10, 24.0);
   require(bad.source_frames == 0 && bad.target_frames == 0 && bad.peak_rgb_bytes() == 0, "empty probe yields 0 bounds");
+}
+
+void test_cfr_compaction_and_scale_under_tight_ram_budget() {
+  (void)engine::require_media_tool("ffmpeg", "host_ram_guard CFR compaction test");
+  (void)engine::require_media_tool("ffprobe", "host_ram_guard CFR compaction test");
+  check::ScratchDir scratch("host_ram_guard_compact");
+  constexpr int w = 640, h = 480, frames = 120;
+  const fs::path mp4 = scratch.dir / "cfr_60fps_640x480.mp4";
+  std::vector<std::uint8_t> rgb(os::checked_rgb_bytes(frames, h, w));
+  for (std::size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<std::uint8_t>((i * 17 + 3) & 0xFF);
+  tela_outputs out{};
+  out.frames = rgb.data();
+  out.frame_count = frames;
+  out.width = w;
+  out.height = h;
+  engine::write_clip(out, mp4, {28, "yuv420p", "libx264", "ultrafast"}, 60.0);
+  rgb.clear();
+  rgb.shrink_to_fit();
+
+  const engine::ClipProbe probe = engine::probe_clip(mp4);
+  const engine::ClipReadBounds bounds = engine::clip_read_bounds(probe, 0, 24.0);
+  require(bounds.compacts_on_read && bounds.source_rgb_bytes > bounds.target_rgb_bytes,
+          "60->24fps clip has source_rgb_bytes > target_rgb_bytes");
+
+  auto make_tight_budget = [](std::size_t desired_headroom) {
+    const std::size_t rss = os::process_private_rss_bytes();
+    std::size_t budget = rss + desired_headroom;
+    for (int iter = 0; iter < 6; ++iter) budget = rss + desired_headroom + os::host_reserve_bytes(budget);
+    return budget;
+  };
+  const std::size_t desired_headroom = (bounds.source_rgb_bytes + bounds.target_rgb_bytes) / 2u;
+
+  {
+    const os::ScopedRamBudget ram_guard(make_tight_budget(desired_headroom));
+    const std::string native_err = error_of([&] { (void)engine::read_clip(mp4, 0, 0.0); });
+    require(native_err.find("--ram-budget") != std::string::npos,
+            "native 60fps read exceeds tight budget (source_rgb_bytes > headroom): " + native_err);
+
+    const engine::Clip compacted = engine::read_clip(mp4, 0, 24.0);
+    require(compacted.count == 48 && compacted.width == w && compacted.height == h,
+            "60->24fps incremental compaction succeeds under source_rgb_bytes > headroom > target_rgb_bytes");
+  }
+
+  {
+    const engine::ClipScale down_scale{engine::ClipScaleMode::max_megapixels, 0, 0, 0.05, "area"};
+    const os::ScopedRamBudget ram_guard(make_tight_budget(desired_headroom));
+    const engine::Clip scaled = engine::read_clip(mp4, 0, 0.0, {}, down_scale);
+    require(scaled.count == frames && scaled.width < w && scaled.height < h,
+            "decode-time ClipScale lets native 60fps succeed under tight --ram-budget");
+  }
 }
 
 void test_ram_budget_and_streaming_differential() {
@@ -263,5 +342,6 @@ int main() {
     test_host_fit_credit_boundaries();
     test_clip_read_bounds();
     test_ram_budget_and_streaming_differential();
+    test_cfr_compaction_and_scale_under_tight_ram_budget();
   });
 }

@@ -221,12 +221,6 @@ bool audio_copy_compatible(std::string_view ext_lower, std::string_view audio_co
   return false;
 }
 
-std::string format_fps_arg(double fps, int fps_num, int fps_den) {
-  if (fps_num > 0 && fps_den > 0) return std::to_string(fps_num) + "/" + std::to_string(fps_den);
-  if (std::abs(fps - std::round(fps)) < 1e-6) return std::to_string(static_cast<long long>(std::llround(fps)));
-  return std::format("{:.6g}", fps);
-}
-
 double rational_duration_s(int frames, double fps, int fps_num, int fps_den) noexcept {
   if (fps_num > 0 && fps_den > 0) return (double(frames) * double(fps_den)) / double(fps_num);
   return double(frames) / fps;
@@ -414,8 +408,11 @@ int VideoReader::frame_count() const noexcept {
 }
 
 void VideoReader::spawn() {
-  const Args args = {ffmpeg_bin_, "-v", "error", "-nostdin", "-i", parse::utf8_from_path(path_),
-                     "-f", "rawvideo", "-pix_fmt", "rgb24", "-"};
+  Args args = {ffmpeg_bin_, "-v", "error", "-nostdin", "-i", parse::utf8_from_path(path_)};
+  if (probe_.is_vfr && probe_.has_avg_fps) {
+    args.insert(args.end(), {"-vf", "fps=" + media_detail::format_fps_arg(probe_.fps, probe_.fps_num, probe_.fps_den)});
+  }
+  args.insert(args.end(), {"-f", "rawvideo", "-pix_fmt", "rgb24", "-"});
   proc_ = os::Process(args, false, true, false, true);
   open_ = true;
   eof_ = false;
@@ -568,7 +565,7 @@ void VideoWriter::open(int width, int height, int expected_frames, double fps, c
   const VideoAudioSource& eff_audio =
       (audio.kind != AudioSourceKind::none) ? audio : opts_.default_audio;
 
-  const std::string fps_str = format_fps_arg(fps, fps_num, fps_den);
+  const std::string fps_str = media_detail::format_fps_arg(fps, fps_num, fps_den);
   Args args = {ffmpeg_bin_, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
                std::to_string(width) + "x" + std::to_string(height), "-r", fps_str, "-i", "-"};
 

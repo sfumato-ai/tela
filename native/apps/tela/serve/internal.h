@@ -100,7 +100,8 @@ nlohmann::json openai_error(int status, const std::string& message, std::optiona
                             std::optional<std::string> code = std::nullopt);
 void send_json(httplib::Response& res, int status, const nlohmann::json& body);
 LoadedRefs load_request_refs(const RefBundle& refs, int frames, double clip_target_fps,
-                             admission::Ledger::Grant& ref_grant);
+                             admission::Ledger::Grant& ref_grant,
+                             std::span<const engine::ClipScale> guide_scales = {});
 
 struct ServerCore {
   RenderBackend backend;

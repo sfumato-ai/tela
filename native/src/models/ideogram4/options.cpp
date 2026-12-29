@@ -469,7 +469,13 @@ std::vector<__nv_bfloat16> build_sinusoidal_embeddings(std::span<const float> t_
 CanvasState prepare_canvas(const Options& opts, int req_w, int req_h) {
   CanvasState c;
   if (opts.canvas.empty()) return c;
-  const engine::inpaint::CanvasMedia cm = engine::inpaint::load_canvas(opts.canvas, 1);
+  engine::ClipScale canvas_scale{};
+  if (req_w > 0 && req_h > 0) {
+    canvas_scale = {engine::ClipScaleMode::cover, req_w, req_h, 0.0, "lanczos"};
+  } else if (opts.has_explicit_megapixels && std::isfinite(opts.megapixels) && opts.megapixels > 0.0) {
+    canvas_scale = {engine::ClipScaleMode::max_megapixels, 0, 0, opts.megapixels, "lanczos"};
+  }
+  const engine::inpaint::CanvasMedia cm = engine::inpaint::load_canvas(opts.canvas, 1, 24.0, canvas_scale);
   if (cm.count < 1 || cm.width <= 0 || cm.height <= 0) {
     throw parse::ValidationError("ideogram4: --canvas image is empty or invalid", "canvas");
   }

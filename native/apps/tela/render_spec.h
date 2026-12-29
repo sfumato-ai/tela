@@ -211,10 +211,15 @@ tela_inputs build_inputs(const std::vector<tela_video>& guides, const std::vecto
                        int frames, std::uint64_t seed, const std::string& prompt_neg = {}, float cfg_scale = 0.0f);
 RefBundle parse_refs(const std::vector<std::string>& refs);
 std::string prompt_refs_value(const RefBundle& refs);
+std::optional<engine::Options> parse_guide_scale_options(const RefBundle& refs, const engine::Family* family,
+                                                         std::span<const std::string> options);
+std::vector<engine::ClipScale> resolve_guide_scales(const RefBundle& refs, const engine::Family* family,
+                                                    const engine::Options* opts, int out_w = 0, int out_h = 0);
 LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps = 24.0,
-                     const RefFitCredits* credits = nullptr);
+                     const RefFitCredits* credits = nullptr, std::span<const engine::ClipScale> guide_scales = {});
 LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps = 24.0,
-                            const RefFitCredits* credits = nullptr);
+                            const RefFitCredits* credits = nullptr,
+                            std::span<const engine::ClipScale> guide_scales = {});
 void check_audio_ref_mode(std::size_t audio_ref_count, std::span<const std::string> opts);
 void check_refs_exist(const RefBundle& refs, const std::string& prefix = {});
 

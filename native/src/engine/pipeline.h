@@ -30,6 +30,7 @@
 namespace tela::engine {
 
 struct Options;
+struct ClipScale;
 struct FrameSource;
 struct FrameSink;
 struct DecodeBuild;
@@ -243,6 +244,7 @@ struct Family {
                    tela_progress_fn fn, void* ctx) = nullptr;
   std::filesystem::path (*resolve_alias)(std::string_view alias, std::span<const parse::ModelRoot> roots) = nullptr;
   DecodeSummary (*decode_latents)(const DecodeBuild& req) = nullptr;
+  ClipScale (*guide_decode_scale)(const Options& opts, double ref_mp, int out_w, int out_h) = nullptr;
 };
 
 std::span<const Family> families();

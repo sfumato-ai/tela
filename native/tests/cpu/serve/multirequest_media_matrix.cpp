@@ -446,6 +446,29 @@ void test_serve_ref_ledger_gate_matrix(const MediaFixtures& f) {
 
   const cli::RefBundle two_big = cli::parse_refs({parse::utf8_from_path(f.big1), parse::utf8_from_path(f.big2)});
   {
+    const engine::Family* h3_fam = nullptr;
+    const engine::Family* up_fam = nullptr;
+    for (const engine::Family& fam : engine::families()) {
+      if (std::string_view(fam.name) == "h3") h3_fam = &fam;
+      else if (std::string_view(fam.name) == "seedvr2") up_fam = &fam;
+    }
+    require(h3_fam != nullptr && up_fam != nullptr, "h3 and seedvr2 families registered");
+    const engine::Options default_opts;
+    const auto h3_scales = cli::resolve_guide_scales(two_big, h3_fam, &default_opts);
+    const auto up_scales = cli::resolve_guide_scales(two_big, up_fam, &default_opts);
+    require(h3_scales.size() == 2 && h3_scales[0].mode == engine::ClipScaleMode::max_megapixels &&
+                up_scales.size() == 2 && up_scales[0].mode == engine::ClipScaleMode::none,
+            "resolve_guide_scales routes through Family::guide_decode_scale cleanly");
+    const std::vector<engine::ClipScale> tiny_scales(2, {engine::ClipScaleMode::cover, 64, 64, 0.0, "area"});
+    admission::Ledger::Grant scaled_grant;
+    cli::LoadedRefs scaled_loaded;
+    const ScopeGuard scaled_cleanup([&] { scaled_grant.teardown([&] { scaled_loaded = {}; }); });
+    scaled_loaded = cli::serve_detail::load_request_refs(two_big, 0, 24.0, scaled_grant, tiny_scales);
+    require(scaled_grant.is_backed() && scaled_loaded.clips.size() == 2 && scaled_loaded.clips[0].width == 64 &&
+                scaled_loaded.clips[0].height == 64,
+            "load_request_refs applies guide_scales during ref_grant.back");
+  }
+  {
     const os::ScopedRamBudget tight(std::size_t(1) << 20);
     verify_fail_rollback(two_big, 0, 24.0, "tight_ram_budget_serve");
     const std::string cli_err = check::error_of([&] { (void)cli::load_refs(two_big, 0, 24.0); });

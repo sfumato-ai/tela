@@ -166,6 +166,11 @@ void validate_prompt_refs(const Options& opts, const ModelSpec& spec);
 void validate_spectral_trace(const Options& opts, const ModelSpec& spec);
 using parse::ValidationError;
 
+inline ClipScale guide_decode_scale(const Family* family, const Options& opts, double ref_mp = 0.0, int out_w = 0,
+                                    int out_h = 0) {
+  return (family && family->guide_decode_scale) ? family->guide_decode_scale(opts, ref_mp, out_w, out_h) : ClipScale{};
+}
+
 std::span<const OptionDef> option_defs() noexcept;
 const OptionDef* find_option(std::string_view normalized_key, const Family* family = nullptr) noexcept;
 const OptionDef* find_option_by_role(OptionRole role, const Family* family = nullptr) noexcept;

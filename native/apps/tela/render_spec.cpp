@@ -697,8 +697,31 @@ std::string prompt_refs_value(const RefBundle& refs) {
   return out.empty() ? std::string("none") : out;
 }
 
+std::optional<engine::Options> parse_guide_scale_options(const RefBundle& refs, const engine::Family* family,
+                                                         std::span<const std::string> options) {
+  if (!family || !family->guide_decode_scale || refs.guides.empty()) return std::nullopt;
+  try {
+    std::vector<std::string_view> views;
+    views.reserve(options.size());
+    for (const std::string& o : options) views.emplace_back(o);
+    return engine::parse_with_auto_preset(views);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+std::vector<engine::ClipScale> resolve_guide_scales(const RefBundle& refs, const engine::Family* family,
+                                                    const engine::Options* opts, int out_w, int out_h) {
+  std::vector<engine::ClipScale> scales(refs.guides.size());
+  if (!family || !family->guide_decode_scale || !opts) return scales;
+  for (std::size_t i = 0; i < refs.guides.size(); ++i) {
+    scales[i] = engine::guide_decode_scale(family, *opts, refs.guides[i].mp, out_w, out_h);
+  }
+  return scales;
+}
+
 LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps,
-                     const RefFitCredits* credits) {
+                     const RefFitCredits* credits, std::span<const engine::ClipScale> guide_scales) {
   const bool skip_refresh = credits != nullptr && credits->skip_ledger_refresh;
   auto sheet_credit = [&](std::size_t i) noexcept -> gpu::HostFitCredit {
     return {
@@ -712,13 +735,17 @@ LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_tar
         .skip_ledger_refresh = skip_refresh,
     };
   };
+  auto guide_scale = [&](std::size_t i) noexcept -> engine::ClipScale {
+    return i < guide_scales.size() ? guide_scales[i] : engine::ClipScale{};
+  };
   LoadedRefs out;
   for (std::size_t i = 0; i < refs.sheets.size(); ++i)
     out.sheets.push_back(engine::read_picture(refs.sheets[i].path, sheet_credit(i)));
   out.sheet_views = make_sheet_views(out.sheets, refs.sheets);
   if (refs.guides.size() <= 1) {
     for (std::size_t i = 0; i < refs.guides.size(); ++i)
-      out.clips.push_back(engine::read_clip(refs.guides[i].path, max_clip_frames, clip_target_fps, guide_credit(i)));
+      out.clips.push_back(
+          engine::read_clip(refs.guides[i].path, max_clip_frames, clip_target_fps, guide_credit(i), guide_scale(i)));
   } else {
     std::size_t combined_rgb_bytes = 0;
     std::size_t combined_pending = 0;
@@ -728,7 +755,8 @@ LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_tar
       if (!all_probed) continue;
       try {
         const engine::ClipProbe info = engine::probe_clip(refs.guides[i].path);
-        const std::size_t peak = engine::clip_read_bounds(info, max_clip_frames, clip_target_fps).peak_rgb_bytes();
+        const std::size_t peak =
+            engine::clip_read_bounds(info, max_clip_frames, clip_target_fps, guide_scale(i)).peak_rgb_bytes();
         if (peak == 0) {
           all_probed = false;
           continue;
@@ -746,14 +774,16 @@ LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_tar
       for (std::size_t i = 0; i < refs.guides.size(); ++i) {
         futs.push_back(std::async(
             std::launch::async,
-            [p = refs.guides[i].path, max_clip_frames, clip_target_fps, credit = guide_credit(i)] {
-              return engine::read_clip(p, max_clip_frames, clip_target_fps, credit);
+            [p = refs.guides[i].path, max_clip_frames, clip_target_fps, credit = guide_credit(i),
+             scale = guide_scale(i)] {
+              return engine::read_clip(p, max_clip_frames, clip_target_fps, credit, scale);
             }));
       }
       for (auto& f : futs) out.clips.push_back(f.get());
     } else {
       for (std::size_t i = 0; i < refs.guides.size(); ++i)
-        out.clips.push_back(engine::read_clip(refs.guides[i].path, max_clip_frames, clip_target_fps, guide_credit(i)));
+        out.clips.push_back(
+            engine::read_clip(refs.guides[i].path, max_clip_frames, clip_target_fps, guide_credit(i), guide_scale(i)));
     }
   }
   out.guide_views = make_guide_views(out.clips, refs.guides);
@@ -762,8 +792,9 @@ LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_tar
   return out;
 }
 
-LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps, const RefFitCredits* credits) {
-  try { return load_refs(refs, frames > 0 ? frames + 32 : 0, clip_target_fps, credits); }
+LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps, const RefFitCredits* credits,
+                            std::span<const engine::ClipScale> guide_scales) {
+  try { return load_refs(refs, frames > 0 ? frames + 32 : 0, clip_target_fps, credits, guide_scales); }
   catch (const BadRequest&) { throw; }
   catch (const std::exception& e) { throw BadRequest(e.what(), "refs"); }
 }
