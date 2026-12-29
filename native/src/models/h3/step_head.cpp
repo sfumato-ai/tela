@@ -34,6 +34,14 @@ void fail_duplicate_basis(const std::filesystem::path& a, const std::filesystem:
                                        a.filename().string(), b.filename().string()));
 }
 
+void check_basis_lora_gates(const lora::File& file) {
+  if (file.sigma.active() || file.blocks.active) {
+    throw std::runtime_error(std::format(
+        "AnyFlow 2.0 basis-head LoRA ({}) does not support :sigma= or :blocks= gating",
+        file.path.filename().string()));
+  }
+}
+
 void check_head_conflicts(const std::filesystem::path& ckpt_path, int pdd_steps, bool ckpt_basis,
                           const std::filesystem::path& basis_lora, const std::filesystem::path& dwd_adapter = {},
                           const std::filesystem::path& overlay = {}) {
@@ -242,6 +250,7 @@ void validate_head_compat(const Safetensors& ckpt, const std::filesystem::path& 
     if (f.strength == 0.f) continue;
     const Safetensors st(f.path);
     if (!basis::has_any_stream(st, streams)) continue;
+    check_basis_lora_gates(f);
     (void)validate_basis(st, f.path, streams, f.strength);
     if (!basis_lora.empty()) fail_duplicate_basis(basis_lora, f.path);
     basis_lora = f.path;
@@ -264,6 +273,7 @@ std::optional<BasisSource> find_basis_source(const lora::Stack& stack, std::opti
     if (filter && f.apply != *filter) continue;
     if (!std::isfinite(f.strength)) throw std::runtime_error(f.path.string() + ": non-finite LoRA strength");
     if (f.strength == 0.f || !basis::has_any_stream(stack.maps[i], streams)) continue;
+    check_basis_lora_gates(f);
     if (found) fail_duplicate_basis(found->path, f.path);
     found = BasisSource{&stack.maps[i], f.path, f.strength};
   }

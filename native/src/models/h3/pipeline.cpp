@@ -97,10 +97,7 @@ std::vector<lora::File> loras_with(std::span<const lora::File> all, lora::Apply 
 }
 
 bool same_loras(const std::vector<lora::File>& a, const std::vector<lora::File>& b) {
-  if (a.size() != b.size()) return false;
-  for (std::size_t i = 0; i < a.size(); ++i)
-    if (a[i].path != b[i].path || a[i].strength != b[i].strength) return false;
-  return true;
+  return a == b;
 }
 
 bool same_codecs(const model::Options& a, const model::Options& b) {
@@ -1783,6 +1780,9 @@ std::filesystem::path resolve_adapter_overlay(const Options& options) {
     if (f.apply != lora::Apply::fold)
       throw std::runtime_error(f.path.filename().string() +
                                ": contains DiT adapter weight overrides (such as pi-H3) and requires :fold on an INT8/BF16 base checkpoint");
+    if (f.blocks.active)
+      throw std::runtime_error(f.path.filename().string() +
+                               ": DiT adapter weight overlay does not support :blocks= gating");
     if (!overlay.empty())
       throw std::runtime_error("conflicting DiT adapter overlays: " + overlay.filename().string() + " and " +
                                f.path.filename().string());

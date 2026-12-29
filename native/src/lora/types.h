@@ -2,6 +2,7 @@
 
 #include "core/safetensors.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -30,10 +31,51 @@ enum class BranchKind : std::uint8_t { kernel, shadow_fold };
 inline constexpr std::size_t k_branch_kind_count = static_cast<std::size_t>(BranchKind::shadow_fold) + 1;
 static_assert(k_branch_kind_count == 2 && static_cast<std::size_t>(BranchKind::kernel) == 0);
 
+struct BlockMask {
+  static constexpr int k_max_blocks = 256;
+  std::array<std::uint64_t, 4> bits{};
+  bool active = false;
+
+  constexpr bool contains(int block) const noexcept {
+    if (!active) return true;
+    if (block < 0 || block >= k_max_blocks) return false;
+    return (bits[std::size_t(block / 64)] & (std::uint64_t{1} << (block % 64))) != 0;
+  }
+  constexpr void set(int block) noexcept {
+    if (block >= 0 && block < k_max_blocks) {
+      bits[std::size_t(block / 64)] |= (std::uint64_t{1} << (block % 64));
+      active = true;
+    }
+  }
+  constexpr int highest() const noexcept {
+    if (!active) return -1;
+    for (int word = 3; word >= 0; --word) {
+      const std::uint64_t w = bits[std::size_t(word)];
+      if (w == 0) continue;
+      for (int bit = 63; bit >= 0; --bit) {
+        if ((w & (std::uint64_t{1} << bit)) != 0) return word * 64 + bit;
+      }
+    }
+    return -1;
+  }
+  bool operator==(const BlockMask&) const = default;
+};
+
+struct SigmaGate {
+  float lo = 0.f;
+  float hi = 1.f;
+  constexpr bool active() const noexcept { return lo > 0.f || hi < 1.f; }
+  constexpr bool contains(float sigma) const noexcept { return !active() || (sigma >= lo && sigma <= hi); }
+  bool operator==(const SigmaGate&) const = default;
+};
+
 struct File {
   std::filesystem::path path;
   float strength = 1.f;
   Apply apply = Apply::fold;
+  SigmaGate sigma{};
+  BlockMask blocks{};
+  bool operator==(const File&) const = default;
 };
 
 struct Linear {
@@ -44,6 +86,8 @@ struct Linear {
   BranchKind branch = BranchKind::kernel;
   bool has_bias = false;
   int skip_in_cols = 0;
+  bool step_invariant = false;
+  int block = -1;
 };
 
 struct Alias {
@@ -99,6 +143,8 @@ struct ParsedKey {
 
 std::optional<ParsedKey> parse_adapter_key(std::string_view name) noexcept;
 std::string_view strip_prefixes(std::string_view sv) noexcept;
+int infer_block_index(const Linear& lin) noexcept;
+std::string format_blocks(const BlockMask& mask);
 inline bool eq_sep(std::string_view input, std::string_view dotted, bool under) noexcept {
   if (!under) return input == dotted;
   if (input.size() != dotted.size()) return false;
@@ -128,6 +174,7 @@ struct RawFactorSlot {
   float scale = 0.f;
   float alpha_scale = 1.f;
   float strength = 1.f;
+  SigmaGate sigma{};
   bool dora_input_axis = false;
   int rank = 0;
   int r1 = 0, c1 = 0, r2 = 0, c2 = 0;

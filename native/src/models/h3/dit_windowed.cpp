@@ -726,8 +726,19 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
   detail::StepHistory hist{b.res_prev, b.res_prev2};
   const bool defer = !wp.has_step_x0();
   if (defer) marks[0].record(stream);
+  const bool has_sigma = lora::has_sigma_gate(model.weights.branch_factors);
+  std::uint64_t prev_regime =
+      (has_sigma && !ctx.evals.empty()) ? lora::sigma_regime_hash(model.weights.branch_factors, ctx.evals[0].sigma) : 0;
   auto eval_stage = [&](int eidx, const EvalPoint& ev, const float* x_src) {
     wp.active_unit = int(wi) * ctx.seq_evals + eidx;
+    if (has_sigma) {
+      const std::uint64_t cur_regime = lora::sigma_regime_hash(model.weights.branch_factors, ev.sigma);
+      if (cur_regime != prev_regime) {
+        model.buffers.qkv_stats_valid.fill(false);
+        if (model.plan.reblock_cache) model.plan.reblock_cache->invalidate(stream);
+        prev_regime = cur_regime;
+      }
+    }
     std::unique_ptr<plan::ReblockCache> detached;
     if (win_can_reblock && eidx == ctx.seq_evals - 1 && model.plan.reblock_cache &&
         !model.plan.reblock_cache->can_reuse(0, eidx, ctx.phase1_reblock_sparse, heads))
@@ -1045,8 +1056,24 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
     x_mid_audio.resize(ctx.total_a_floats);
   }
 
+  const bool has_sigma = lora::has_sigma_gate(model.weights.branch_factors);
+  const std::size_t init_eval_idx = (ctx.seq_evals > 0) ? std::size_t(ctx.seq_evals - 1) : std::size_t(0);
+  std::uint64_t prev_regime =
+      (has_sigma && init_eval_idx < ctx.evals.size())
+          ? lora::sigma_regime_hash(model.weights.branch_factors, ctx.evals[init_eval_idx].sigma)
+          : 0;
   auto eval_joint_stage = [&](int eidx, const EvalPoint& ev, const std::vector<float>& src_v,
                               const std::vector<float>& src_a, double& seam_sum, double& seam_max, int& seam_pairs) {
+    if (has_sigma) {
+      const std::uint64_t cur_regime = lora::sigma_regime_hash(model.weights.branch_factors, ev.sigma);
+      if (cur_regime != prev_regime) {
+        model.buffers.qkv_stats_valid.fill(false);
+        for (auto& valid : qkv_bank.valid) valid.fill(false);
+        for (auto& cache : restore_reblock.per_win)
+          if (cache) cache->invalidate(stream);
+        prev_regime = cur_regime;
+      }
+    }
     std::fill(acc_video.begin(), acc_video.end(), 0.f);
     std::fill(w_video.begin(), w_video.end(), 0.f);
     if (!ctx.audio_forced && ctx.total_a_floats > 0) {

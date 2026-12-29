@@ -79,7 +79,7 @@ text_encoder::WeightPrecision resolve_text_precision(const fs::path& te_path, co
 bool lora_files_equal(std::span<const lora::File> a, std::span<const lora::File> b) noexcept {
   if (a.size() != b.size()) return false;
   for (std::size_t i = 0; i < a.size(); ++i) {
-    if (a[i].path != b[i].path || a[i].strength != b[i].strength || a[i].apply != b[i].apply) return false;
+    if (a[i] != b[i]) return false;
   }
   return true;
 }

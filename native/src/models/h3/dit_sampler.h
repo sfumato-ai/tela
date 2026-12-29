@@ -33,6 +33,7 @@ struct StepCacheCheck {
   bool has_slg = false;
   bool has_keyframe_until = false;
   bool has_heterogeneous_mask = false;
+  bool has_sigma_lora = false;
 };
 
 const char* liteca_disable_reason(const StepCacheCheck& check) noexcept;
@@ -40,7 +41,7 @@ const char* liteca_disable_reason(const StepCacheCheck& check) noexcept;
 plan::Settings effective_step_attention(const StepCacheCheck& check, const plan::Settings& attention,
                                         bool log_disable = false);
 plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention,
-                                        bool log_disable = false);
+                                        bool log_disable = false, bool has_sigma_lora = false);
 
 struct PinSpan {
   int begin = 0;

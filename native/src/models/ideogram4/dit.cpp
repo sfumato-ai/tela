@@ -139,6 +139,8 @@ void Ideogram4Dit::release_scratch() noexcept {
   rope_sin_dev_ = nullptr;
   cond_l_text_ = cond_l_ref_ = cond_l_img_ = 0;
   adaln_all_dev_ = final_silu_all_dev_ = adaln_slot_dev_ = final_silu_slot_dev_ = nullptr;
+  sigma_slot_.bind(nullptr);
+  step_sigmas_.clear();
   prepared_steps_ = 0;
 }
 
@@ -288,6 +290,7 @@ void Ideogram4Dit::prepare_timesteps(std::span<const float> t_values, cudaStream
   (void)m.alloc<__nv_bfloat16>(std::size_t(steps) * std::size_t(arch_.adaln_dim));
   (void)m.alloc<__nv_bfloat16>(std::size_t(arch_.adaln_dim));
   (void)m.alloc<__nv_bfloat16>(std::size_t(arch_.adaln_dim));
+  (void)m.alloc<float>(1);
   const std::uintptr_t old_step_base = reinterpret_cast<std::uintptr_t>(step_arena_.at(0));
   step_arena_.resize(m.bytes());
   if (reinterpret_cast<std::uintptr_t>(step_arena_.at(0)) != old_step_base) clear_graph_cache();
@@ -297,6 +300,12 @@ void Ideogram4Dit::prepare_timesteps(std::span<const float> t_values, cudaStream
   final_silu_all_dev_ = b.alloc<__nv_bfloat16>(std::size_t(steps) * std::size_t(arch_.adaln_dim));
   adaln_slot_dev_ = b.alloc<__nv_bfloat16>(std::size_t(arch_.adaln_dim));
   final_silu_slot_dev_ = b.alloc<__nv_bfloat16>(std::size_t(arch_.adaln_dim));
+  sigma_slot_.bind(b.alloc<float>(1));
+  step_sigmas_.resize(static_cast<std::size_t>(steps));
+  for (int i = 0; i < steps; ++i) {
+    const float sigma = 1.f - t_values[static_cast<std::size_t>(i)];
+    step_sigmas_[static_cast<std::size_t>(i)] = (sigma == 0.f) ? 0.f : sigma;
+  }
   prepared_steps_ = steps;
 
   const std::vector<__nv_bfloat16> sin_host = build_sinusoidal_embeddings(t_values, arch_.emb_dim);
@@ -640,6 +649,7 @@ void Ideogram4Dit::run_body_impl(nn::Ctx& c, const float* z_f32_dev, __nv_bfloat
 void Ideogram4Dit::run_body(const float* z_f32_dev, __nv_bfloat16* v_bf16_dev, bool all_resident, cudaStream_t stream,
                             void (*on_block)(void* ctx, int block, int total), void* on_block_ctx) {
   nn::Ctx ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
+  ctx.sigma_dev = sigma_slot_.device();
   run_body_impl(ctx, z_f32_dev, v_bf16_dev, all_resident, on_block, on_block_ctx);
 }
 
@@ -658,6 +668,7 @@ void Ideogram4Dit::evaluate_step(int step_idx, const float* z_f32_dev, __nv_bflo
   CUDA_CHECK(cudaMemcpyAsync(final_silu_slot_dev_,
                              final_silu_all_dev_ + std::size_t(step_idx) * std::size_t(arch_.adaln_dim), adaln_bytes,
                              cudaMemcpyDeviceToDevice, stream));
+  sigma_slot_.set(step_sigmas_[static_cast<std::size_t>(step_idx)], stream);
 
   const bool all_resident = (resident_blocks_ == arch_.num_layers);
   nn::Ctx meas = nn::Ctx::measure();

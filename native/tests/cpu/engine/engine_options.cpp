@@ -202,6 +202,144 @@ void run() {
           "branch lora parsed into opts.loras");
   require(univ.extra.empty(), "universal flags do not spill into opts.extra");
 
+  {
+    const engine::Options gated = parse_eng({
+        "lora=k.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41",
+        "lora=k.safetensors:0.3:branch:sigma=0.0..0.75:blocks=0..41",
+        "lora=b.safetensors:0.6:blocks=0,5..12,40..49",
+        "lora=https://huggingface.co/org/repo/resolve/main/m.safetensors::branch:blocks=10..20:sigma=0.5..0.9",
+    });
+    require(gated.loras.size() == 4, "non-overlapping sigma LoRAs are not deduplicated");
+    require(std::fabs(gated.loras[0].strength - 0.8f) < 1e-6f && gated.loras[0].apply == lora::Apply::branch &&
+                std::fabs(gated.loras[0].sigma.lo - 0.76f) < 1e-6f &&
+                std::fabs(gated.loras[0].sigma.hi - 1.0f) < 1e-6f && gated.loras[0].blocks.active &&
+                gated.loras[0].blocks.contains(0) && gated.loras[0].blocks.contains(41) &&
+                !gated.loras[0].blocks.contains(42) && lora::format_blocks(gated.loras[0].blocks) == "0..41",
+            "sigma+blocks branch LoRA parsed accurately");
+    require(std::fabs(gated.loras[1].strength - 0.3f) < 1e-6f &&
+                std::fabs(gated.loras[1].sigma.lo - 0.0f) < 1e-6f &&
+                std::fabs(gated.loras[1].sigma.hi - 0.75f) < 1e-6f,
+            "second non-overlapping sigma regime of same file preserved");
+    require(gated.loras[2].apply == lora::Apply::fold && gated.loras[2].blocks.contains(0) &&
+                gated.loras[2].blocks.contains(12) && !gated.loras[2].blocks.contains(13) &&
+                lora::format_blocks(gated.loras[2].blocks) == "0,5..12,40..49",
+            "fold LoRA accepts :blocks= without :branch");
+    require(parse::utf8_from_path(gated.loras[3].path) ==
+                "https://huggingface.co/org/repo/resolve/main/m.safetensors" &&
+                std::fabs(gated.loras[3].strength - 1.f) < 1e-6f && gated.loras[3].apply == lora::Apply::branch &&
+                std::fabs(gated.loras[3].sigma.lo - 0.5f) < 1e-6f && gated.loras[3].blocks.contains(15),
+            "URL LoRA supports empty strength + swapped modifier order");
+
+    const engine::Options inclusive_seam = parse_eng({
+        "lora=k.safetensors:0.8:branch:sigma=0.75..1.0:blocks=0..41",
+        "lora=k.safetensors:0.3:branch:sigma=0.0..0.75:blocks=0..41",
+    });
+    require(inclusive_seam.loras.size() == 2 &&
+                std::fabs(inclusive_seam.loras[0].sigma.lo - 0.75f) < 1e-6f &&
+                std::fabs(inclusive_seam.loras[1].sigma.hi - 0.75f) < 1e-6f,
+            "distinct inclusive-seam sigma regimes of same file are both kept");
+
+    const engine::Options neg_zero = parse_eng({
+        "lora=k.safetensors:0.8:branch:sigma=-0.0..1.0",
+        "lora=j.safetensors:0.5:branch:sigma=-0.0..-0.0",
+    });
+    require(neg_zero.loras.size() == 2 && neg_zero.loras[0].sigma.lo == 0.f &&
+                !std::signbit(neg_zero.loras[0].sigma.lo) && neg_zero.loras[1].sigma.lo == 0.f &&
+                !std::signbit(neg_zero.loras[1].sigma.lo) && neg_zero.loras[1].sigma.hi == 0.f &&
+                !std::signbit(neg_zero.loras[1].sigma.hi),
+            "-0.0 sigma endpoints normalize to +0.0");
+
+    const engine::Options spaced = parse_eng({
+        "lora=foo.safetensors: branch",
+        "lora=bar.safetensors:blocks=0..3",
+        "lora=r.safetensors:ref",
+        "lora=r2.safetensors:1.0: ref ",
+        "lora=r3.safetensors: ref ",
+    });
+    require(spaced.loras.size() == 2 && spaced.loras[0].path == "foo.safetensors" &&
+                std::fabs(spaced.loras[0].strength - 1.f) < 1e-6f && spaced.loras[0].apply == lora::Apply::branch &&
+                spaced.loras[1].path == "bar.safetensors" && spaced.loras[1].blocks.active &&
+                lora::format_blocks(spaced.loras[1].blocks) == "0..3",
+            "trimmed strengthless : branch and :blocks= parse cleanly");
+    require(spaced.extra == std::vector<std::string>({"lora=r.safetensors:1.0:ref",
+                                                      "lora=r2.safetensors:1.0:ref",
+                                                      "lora=r3.safetensors:1.0:ref"}),
+            "strengthless and whitespace :ref normalize cleanly in opts.extra");
+    const model::Options ref_strengthless = model::parse(parse_eng({"lora=r.safetensors:ref"}));
+    require(ref_strengthless.codec_opsd.lora == "r.safetensors" &&
+                std::fabs(ref_strengthless.codec_opsd.lora_strength - 1.f) < 1e-6f,
+            "H3 model::parse accepts strengthless :ref LoRA");
+
+    const engine::Options dup = parse_eng({
+        "lora=k.safetensors:0.5:branch:sigma=0.75..1.0:blocks=0..41",
+        "lora=k.safetensors:0.9:branch:sigma=0.75..1.0:blocks=0..41",
+    });
+    require(dup.loras.size() == 1 && std::fabs(dup.loras[0].strength - 0.9f) < 1e-6f,
+            "identical path+sigma+blocks deduplicates with last-wins");
+
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:branch:sigma=0...1"}); }).find("sigma") !=
+                std::string::npos,
+            "triple-dot sigma=0...1 fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:fold:sigma=0.75..1.0"}); }).find(":branch") !=
+                std::string::npos,
+            ":fold + :sigma= fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:fold:sigma=0.0..1.0"}); }).find(":branch") !=
+                std::string::npos,
+            ":fold + :sigma=0.0..1.0 fails fast consistently");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:sigma=0.75..1.0"}); }).find(":branch") !=
+                std::string::npos,
+            "implicit :fold + :sigma= fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:sigma=0.0..1.0"}); }).find(":branch") !=
+                std::string::npos,
+            "implicit :fold + :sigma=0.0..1.0 fails fast consistently");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:ref:sigma=0.5..1.0"}); }).find(":ref") !=
+                std::string::npos,
+            ":ref + :sigma= fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:ref:blocks=0..5"}); }).find(":ref") !=
+                std::string::npos,
+            ":ref + :blocks= fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:branch:sigma=0.8..0.2"}); }).find("sigma") !=
+                std::string::npos,
+            "inverted sigma range fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:branch:blocks=5..2"}); }).find("blocks") !=
+                std::string::npos,
+            "inverted blocks range fails fast");
+    require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:branch:blocks=256"}); }).find("block index") !=
+                std::string::npos,
+            "out-of-range block index fails fast");
+    cli::RenderSpec http_spec;
+    cli::apply_spec_field(http_spec, "lora", "k.safetensors:0.8:branch:sigma=0.75..1.0:blocks=0..41",
+                          cli::SpecMode::http_upload);
+    cli::apply_spec_field(http_spec, "lora", "k.safetensors:0.8:branch:SIGMA=0.5..1.0: BLOCKS = 0..41 ",
+                          cli::SpecMode::http_upload);
+    require(http_spec.options.size() == 2 &&
+                http_spec.options[0] == "lora=k.safetensors:0.8:branch:sigma=0.75..1.0:blocks=0..41" &&
+                http_spec.options[1] == "lora=k.safetensors:0.8:branch:SIGMA=0.5..1.0: BLOCKS = 0..41 ",
+            "HTTP bare asset guard allows case-insensitive trimmed :sigma= and :blocks= numeric ranges");
+    require(!check::error_of([&] {
+              cli::RenderSpec bad;
+              cli::apply_spec_field(bad, "lora", "../k.safetensors:0.8:branch:sigma=0.75..1.0",
+                                    cli::SpecMode::http_upload);
+            }).empty() &&
+                !check::error_of([&] {
+                  cli::RenderSpec bad;
+                  cli::apply_spec_field(bad, "lora", "k.safetensors:vae=..foo", cli::SpecMode::http_upload);
+                }).empty() &&
+                !check::error_of([&] {
+                  cli::RenderSpec bad;
+                  cli::apply_spec_field(bad, "lora", "k.safetensors:..=1", cli::SpecMode::http_upload);
+                }).empty() &&
+                !check::error_of([&] {
+                  cli::RenderSpec bad;
+                  cli::apply_spec_field(bad, "lora", "k.safetensors:branch:sigma=..", cli::SpecMode::http_upload);
+                }).empty() &&
+                !check::error_of([&] {
+                  cli::RenderSpec bad;
+                  cli::apply_spec_field(bad, "lora", "k.safetensors:branch:sigma=0...1", cli::SpecMode::http_upload);
+                }).empty(),
+            "HTTP bare asset guard rejects path traversal, :..=1, bare .., and triple dots");
+  }
+
   const std::string bad_sampler = check::error_of([&] { h3_fam->validate(parse_eng({"sampler=flowmatch"})); });
   require(bad_sampler.find("sampler") != std::string::npos,
           "H3 validate rejects sampler=flowmatch: " + bad_sampler);
@@ -3208,6 +3346,32 @@ int main(int argc, char** argv) {
             require(m.loras.size() == 1 && m.loras[0].strength == 1.5f && m.loras[0].apply == lora::Apply::branch &&
                         count_substr(err, want_warn) == 1,
                     "duplicate explicit LoRA keeps last entry and emits exact warning once, got:\n" + err);
+          }
+
+          {
+            const std::vector<std::string_view> gated_args = {
+                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41",
+            };
+            const engine::Options eng_gated = engine::parse_with_auto_preset(gated_args, {}, true, def_preset);
+            model::Options m_gated = model::parse(eng_gated, false);
+            const std::string err_gated = capture_stderr([&] { engine::resolve_loras(m_gated, roots, true); });
+            require(m_gated.loras.size() == 1 && m_gated.auto_preset_lora_count == 0 &&
+                        std::fabs(m_gated.loras[0].strength - 0.8f) < 1e-6f &&
+                        std::fabs(m_gated.loras[0].sigma.lo - 0.76f) < 1e-6f &&
+                        m_gated.loras[0].blocks.active &&
+                        err_gated.find("warning: duplicate LoRA") == std::string::npos,
+                    "auto-preset Pika superseded by explicit sigma+blocks override without double-stacking");
+
+            const std::vector<std::string_view> split_args = {
+                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41",
+                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.3:branch:sigma=0.0..0.75:blocks=0..41",
+            };
+            const engine::Options eng_split = engine::parse_with_auto_preset(split_args, {}, true, def_preset);
+            model::Options m_split = model::parse(eng_split, false);
+            const std::string err_split = capture_stderr([&] { engine::resolve_loras(m_split, roots, true); });
+            require(m_split.loras.size() == 2 && m_split.auto_preset_lora_count == 0 &&
+                        err_split.find("warning: duplicate LoRA") == std::string::npos,
+                    "auto-preset Pika superseded cleanly by two explicit sigma regimes (not 3)");
           }
 
           if (!sym_ec) {

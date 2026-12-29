@@ -230,6 +230,22 @@ void test_cache_key_sensitivity(const fs::path& dir) {
   require(k_ab != k_ba, ":fold LoRA order must change nvfp4 cache key");
   require(k_ab != k_half, ":fold LoRA strength must change nvfp4 cache key");
   require(k_br == k_base, ":branch LoRA must NOT change nvfp4 cache key");
+
+  lora::BlockMask blocks_first, blocks_second;
+  blocks_first.set(0);
+  blocks_first.set(1);
+  blocks_second.set(0);
+  lora::Stack stack_blocks_first, stack_blocks_second;
+  stack_blocks_first.files = {{lora_a, 1.0f, lora::Apply::fold, {}, blocks_first},
+                              {lora_b, 0.8f, lora::Apply::fold}};
+  stack_blocks_second.files = {{lora_a, 1.0f, lora::Apply::fold, {}, blocks_second},
+                               {lora_b, 0.8f, lora::Apply::fold}};
+  const std::string key_blocks_first =
+      quant::build_nvfp4_cache_key(ckpt, stack_blocks_first, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
+  const std::string key_blocks_second =
+      quant::build_nvfp4_cache_key(ckpt, stack_blocks_second, scales_a, {}, 0, 0, 3, "smoothquant_awq_4over6");
+  require(key_blocks_first != k_ab && key_blocks_first != key_blocks_second,
+          ":fold LoRA :blocks= filter must produce distinct nvfp4 cache keys");
 }
 
 void test_corrupt_cache_auto_heal(const fs::path& dir) {

@@ -75,8 +75,11 @@ std::string banner(const Banner& b) {
   }
   const std::string weights = std::format("{}{}{} {}", b.model, sep, gib(b.weights_bytes), residency_text);
   const std::string loras = b.loras.empty() ? "none" : join(b.loras, sep, [](const lora::File& l) {
-    return std::format("{} {} {}", l.path.stem().string(), scale_text(l.strength),
-                       l.apply == lora::Apply::fold ? "fold" : "branch");
+    std::string out = std::format("{} {} {}", l.path.stem().string(), scale_text(l.strength),
+                                  l.apply == lora::Apply::fold ? "fold" : "branch");
+    if (l.sigma.active()) out += std::format(" sigma={}..{}", scale_text(l.sigma.lo), scale_text(l.sigma.hi));
+    if (l.blocks.active) out += " blocks=" + lora::format_blocks(l.blocks);
+    return out;
   });
   const plan::Settings& a = b.attention;
   const std::string attention =

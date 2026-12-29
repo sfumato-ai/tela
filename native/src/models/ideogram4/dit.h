@@ -217,6 +217,8 @@ class Ideogram4Dit {
   __nv_bfloat16* final_silu_all_dev_ = nullptr;
   __nv_bfloat16* adaln_slot_dev_ = nullptr;
   __nv_bfloat16* final_silu_slot_dev_ = nullptr;
+  lora::SigmaSlot sigma_slot_{};
+  std::vector<float> step_sigmas_;
   int prepared_steps_ = 0;
 
   Arena scratch_;

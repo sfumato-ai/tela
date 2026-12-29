@@ -109,24 +109,57 @@ std::string json_scalar_to_string(std::string_view param, const nlohmann::json& 
   throw BadRequest("'" + std::string(param) + "' must be a scalar value", std::string(param));
 }
 
+bool ascii_iequals(std::string_view left, std::string_view right) noexcept {
+  if (left.size() != right.size()) return false;
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    const auto to_lower = [](unsigned char c) noexcept {
+      return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+    };
+    if (to_lower(static_cast<unsigned char>(left[i])) != to_lower(static_cast<unsigned char>(right[i]))) return false;
+  }
+  return true;
+}
+
+bool is_numeric_range_value(std::string_view text) noexcept {
+  if (text.empty() || text.find("...") != std::string_view::npos) return false;
+  bool has_digit = false;
+  for (char ch : text) {
+    if (ch >= '0' && ch <= '9') {
+      has_digit = true;
+    } else if (ch != '.' && ch != ',') {
+      return false;
+    }
+  }
+  return has_digit;
+}
+
 bool is_bare_asset(std::string_view value, bool allow_colon_suffix) noexcept {
-  if (parse::has_drive_prefix(value) || value.find("..") != std::string_view::npos ||
-      value.find('/') != std::string_view::npos || value.find('\\') != std::string_view::npos)
+  if (parse::has_drive_prefix(value) || value.find('/') != std::string_view::npos ||
+      value.find('\\') != std::string_view::npos)
     return false;
   const std::size_t first_colon = value.find(':');
   const std::string_view base = allow_colon_suffix ? value.substr(0, first_colon) : value;
-  if (base.empty() || !parse::is_bare_filename(parse::path_from_utf8(base))) return false;
+  if (base.empty() || base.find("..") != std::string_view::npos ||
+      !parse::is_bare_filename(parse::path_from_utf8(base)))
+    return false;
   if (allow_colon_suffix && first_colon != std::string_view::npos) {
     std::size_t pos = first_colon + 1;
     while (pos <= value.size()) {
       const std::size_t next = value.find(':', pos);
-      const std::string_view tok = value.substr(pos, next == std::string_view::npos ? next : next - pos);
-      if (const std::size_t eq = tok.find('='); eq != std::string_view::npos) {
-        const std::string_view mv = tok.substr(eq + 1);
-        if (parse::has_drive_prefix(mv) || mv.find(':') != std::string_view::npos) return false;
-        if (next != std::string_view::npos && mv.size() == 1 &&
-            std::isalpha(static_cast<unsigned char>(mv[0])) != 0)
+      const std::string_view token = value.substr(pos, next == std::string_view::npos ? next : next - pos);
+      if (const std::size_t eq = token.find('='); eq != std::string_view::npos) {
+        const std::string_view mod_key = parse::trim(token.substr(0, eq));
+        const std::string_view mod_val = parse::trim(token.substr(eq + 1));
+        if (mod_key.find("..") != std::string_view::npos) return false;
+        const bool range_mod =
+            (ascii_iequals(mod_key, "sigma") || ascii_iequals(mod_key, "blocks")) && is_numeric_range_value(mod_val);
+        if (!range_mod && mod_val.find("..") != std::string_view::npos) return false;
+        if (parse::has_drive_prefix(mod_val) || mod_val.find(':') != std::string_view::npos) return false;
+        if (next != std::string_view::npos && mod_val.size() == 1 &&
+            std::isalpha(static_cast<unsigned char>(mod_val[0])) != 0)
           return false;
+      } else if (token.find("..") != std::string_view::npos) {
+        return false;
       }
       if (next == std::string_view::npos) break;
       pos = next + 1;
@@ -1292,7 +1325,10 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
       const std::string part = ascii_lower(v.substr(0, v.find('=')));
       if (part != "dit" && part != "attn" && part != "attn-dense" && part != "attn-sparse" && part != "text") continue;
     }
-    if (k == "lora" && has_eq && ascii_lower(v).ends_with(":ref")) continue;
+    if (k == "lora" && has_eq) {
+      const std::size_t colon = v.rfind(':');
+      if (colon != std::string_view::npos && ascii_iequals(parse::trim(v.substr(colon + 1)), "ref")) continue;
+    }
     policy.global_options.push_back(ev.text);
   }
   if (!parsed.has_explicit_preload_codecs) policy.global_options.insert(policy.global_options.begin(), "preload-codecs=on");

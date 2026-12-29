@@ -41,11 +41,11 @@ constexpr float k_audio_pin = 1.f;
 constexpr int k_mask_levels = 32;
 constexpr std::size_t k_row_mod_threshold = 16;
 
-void add_block_linears(std::vector<lora::Linear>& out, const std::string& prefix) {
-  out.push_back({prefix + "attn.qkv_proj", 3 * k_inner, hidden});
-  out.push_back({prefix + "attn.out_proj", hidden, k_inner});
-  out.push_back({prefix + "mlp.fc1", 2 * ffn, hidden});
-  out.push_back({prefix + "mlp.fc2", hidden, ffn});
+void add_block_linears(std::vector<lora::Linear>& out, const std::string& prefix, bool step_invariant = false) {
+  out.push_back({prefix + "attn.qkv_proj", 3 * k_inner, hidden, 0, lora::BranchKind::kernel, false, 0, step_invariant});
+  out.push_back({prefix + "attn.out_proj", hidden, k_inner, 0, lora::BranchKind::kernel, false, 0, step_invariant});
+  out.push_back({prefix + "mlp.fc1", 2 * ffn, hidden, 0, lora::BranchKind::kernel, false, 0, step_invariant});
+  out.push_back({prefix + "mlp.fc2", hidden, ffn, 0, lora::BranchKind::kernel, false, 0, step_invariant});
 }
 
 void require_audio_stream(bool available) {
@@ -301,7 +301,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
         hoisted_xq = qkv_lin.quantize_norm_into(ac, norm1, h, 0, n, xq_ws, qkv_hooks.tap_slot);
         if (n > 0)
           lora::branch_down_packed(qkv_lin.branch, hoisted_xq.plain.data, n, hidden,
-                                   static_cast<__nv_bfloat16*>(mid_ws.data), stream);
+                                   static_cast<__nv_bfloat16*>(mid_ws.data), stream, ac.sigma_dev);
         hoisted_xq.plain = {};
       }
       hoisted_mid = static_cast<const __nv_bfloat16*>(mid_ws.data);
@@ -840,11 +840,11 @@ H3Linears linears_for(bool has_audio, int pdd_steps, int pdd_audio_steps, int ad
 
   h.refiner_gemms_begin = h.all.size();
   for (int block = 0; block < refiner_block_count; ++block)
-    add_block_linears(h.all, "diffusion_model.token_refiner.blocks." + std::to_string(block) + ".");
+    add_block_linears(h.all, "diffusion_model.token_refiner.blocks." + std::to_string(block) + ".", true);
   h.refiner_gemms_count = h.all.size() - h.refiner_gemms_begin;
 
   h.condition_idx = h.all.size();
-  h.all.push_back({"diffusion_model.condition_proj", hidden, text_dim, 0, lora::BranchKind::kernel, true});
+  h.all.push_back({"diffusion_model.condition_proj", hidden, text_dim, 0, lora::BranchKind::kernel, true, 0, true});
 
   h.head_io_begin = h.all.size();
   h.all.push_back({"diffusion_model.video_patch_proj", hidden, video_in, 0, lora::BranchKind::shadow_fold, true});
@@ -1124,6 +1124,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                   .post_needs_input = false};
   {
     nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, block_tap, true);
+    ac.sigma_dev = b.step_sigma;
     if (b.qkv_chunk > 0 && fused_quant)
       run_qkv_chunked_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
     else
@@ -1149,6 +1150,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                     .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
     nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
+    oc.sigma_dev = b.step_sigma;
     if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
     else {
       out_lin.forward(oc, attn_t, y_t, out_hooks);
@@ -1177,6 +1179,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                  .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
+    mc.sigma_dev = b.step_sigma;
     if (fuse_gate) {
       mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
     } else {
@@ -1337,6 +1340,7 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
   const StepView view = view_override ? *view_override : step_view(request, eval);
   const Modulation mod =
       assign_modulation(request, view, diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion));
+  if (b.step_sigma != nullptr) lora::set_sigma(b.step_sigma, view.sigmas.video, stream);
   embed_layout_inputs(w, b, request, view, x_in, stream);
   LiteCaPass* active_liteca = (skip_block_mask == 0) ? liteca : nullptr;
   if (active_liteca != nullptr && active_liteca->skip) {

@@ -1,5 +1,6 @@
 #include "lora/types.h"
 
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -47,6 +48,48 @@ std::string_view strip_prefixes(std::string_view sv) noexcept {
     }
   }
   return sv;
+}
+
+int infer_block_index(const Linear& lin) noexcept {
+  if (lin.block >= 0) return lin.block;
+  if (lin.step_invariant || lin.branch == BranchKind::shadow_fold) return -1;
+  const std::string_view stripped = strip_prefixes(lin.key);
+  const std::size_t dot = stripped.find('.');
+  if (dot == std::string_view::npos) return -1;
+  const std::string_view head = stripped.substr(0, dot);
+  const bool is_block_group =
+      head == "blocks" || head == "layers" || head.ends_with("_blocks") || head.ends_with("_layers");
+  if (!is_block_group) return -1;
+  const std::string_view rest = stripped.substr(dot + 1);
+  std::size_t digits = 0;
+  while (digits < rest.size() && rest[digits] >= '0' && rest[digits] <= '9') ++digits;
+  if (digits == 0 || digits >= rest.size() || rest[digits] != '.') return -1;
+  int idx = -1;
+  const auto [ptr, ec] = std::from_chars(rest.data(), rest.data() + digits, idx);
+  if (ec == std::errc{} && ptr == rest.data() + digits && idx >= 0) return idx;
+  return -1;
+}
+
+std::string format_blocks(const BlockMask& mask) {
+  if (!mask.active) return {};
+  std::string out;
+  int idx = 0;
+  while (idx < BlockMask::k_max_blocks) {
+    if (!mask.contains(idx)) {
+      ++idx;
+      continue;
+    }
+    const int start = idx;
+    while (idx + 1 < BlockMask::k_max_blocks && mask.contains(idx + 1)) ++idx;
+    if (!out.empty()) out.push_back(',');
+    out += std::to_string(start);
+    if (idx > start) {
+      out += "..";
+      out += std::to_string(idx);
+    }
+    ++idx;
+  }
+  return out;
 }
 
 std::optional<ParsedKey> parse_adapter_key(std::string_view name) noexcept {

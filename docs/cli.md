@@ -511,6 +511,16 @@ tela render \
 
 > **On INT8, a `:branch` LoRA drops the fused `quant_norm` and `swiglu_quant` kernels** (`quant_norm=OFF(branch_lora)`, `swiglu_quant=OFF(branch_lora)`), while `:fold` keeps both `ON`. Activations are still quantized in the separate `linear::quantize()` pass; only `--quant dit=bf16` runs MLP activations unquantized. On INT4 (`g=256`, `r=32`), both stay `ON` with `:branch`.
 
+**Per-sigma & per-block LoRA gating:** `:sigma=<lo>..<hi>` gates a `:branch` LoRA on inclusive `[lo, hi]` denoising steps (`0 <= lo <= hi <= 1`; on Ideogram 4.6, `sigma = 1 - t`) inside a single CUDA Graph, and `:blocks=<spec>` filters transformer blocks only (excluding refiner, shadow-folded / top-level AdaLN, and head layers) on `:fold` or `:branch`:
+
+```bash
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --lora style.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41 \
+  --lora style.safetensors:0.3:branch:sigma=0.0..0.75:blocks=0..41 \
+  --prompt "..." -o out.mp4
+```
+
 ---
 
 ## Persistent Server · `tela serve`
@@ -737,7 +747,7 @@ python3 tools/calibrate_plato_key.py \
 | `--cuda-graph <auto\|on\|off>` | `auto` | Static-shape DiT CUDA Graph capture (bit-exact with eager). On H3, `auto` captures dense resident runs with `steps >= 2` and `>= 100 MiB` VRAM headroom, skipping only when `cc < 90 && tokens > 16,384 && steps < 8` |
 | `--strict-fastpath [on\|off]` | `off` (`$TELA_STRICT_FASTPATH`) | Fail fast instead of degrading if a fastpath kernel or graph cannot activate |
 | `--preload-codecs <on\|off>` | `off` on CLI (`$TELA_PRELOAD_CODECS`), `on` on `tela serve` | Keep text encoder and VAEs resident in host RAM when `plan_host_tier` confirms sufficient host RAM (automatically bypassed in `--one-shot` mode or degraded to disk if host RAM is tight) |
-| `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; `none` clears; duplicate files deduplicated (last wins) with a warning |
+| `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]][:sigma=<lo>..<hi>][:blocks=<spec>]`; `none` clears. `:sigma=<lo>..<hi>` (inclusive `[0, 1]`, Ideogram 4.6 `sigma = 1 - t`, `:branch` only) gates per denoising step; `:blocks=<spec>` (e.g. `0..41`, `0,5..12`) filters transformer blocks only on `:fold` or `:branch`; identical file+filters deduplicate (last wins) |
 | `--audio <mode\|path[:<start>-<end>]>` | `forced` (single guide/audio) else `generate` | `forced`, `generate`, `none`, or audio file; optional `:<start>-<end>` (`s`/`ms` units) locks `[start, end)` sample-exact while regenerating outside the window |
 | `--spark <on\|off>` | `on` (via `default.txt`), else `off` | Toggle Spark-H3 block-sparse attention (warmup steps run dense). Tune with `--spark-topk`, `--spark-warmup`, `--spark-min-rows` |
 | `--spark-min-rows <N>` | `12288` | Layouts with fewer than `N` total rows run dense (`0` removes this threshold; hardware still requires `17..65535` sparse tiles) |

@@ -1222,6 +1222,7 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_pdl_graph tests/l0/kernels_pdl_graph.cpp tela_kernels)
   tela_add_test(l0 lora_fold_universal tests/l0/lora_fold_universal.cu tela_lora tela_h3_dit)
   tela_add_test(l0 lora_branch_universal tests/l0/lora_branch_universal.cu tela_lora tela_h3_dit)
+  tela_add_test(l0 lora_sigma_gate tests/l0/lora_sigma_gate.cpp tela_lora tela_kernels)
   tela_add_test(l0 lora_h3_lifecycle tests/l0/lora_h3_lifecycle.cu tela_lora tela_h3_dit)
   tela_add_test(l0 model_branch_heap tests/l0/model_branch_heap.cpp tela_h3_dit)
   tela_add_test(l0 model_cuda_graph tests/l0/model_cuda_graph.cpp tela_h3_dit)
@@ -1295,6 +1296,7 @@ if(TELA_TESTS)
     kernels_linear_w4a8
     kernels_norm
     kernels_spectral
+    lora_sigma_gate
     plan_cache_war
     relayvsr_streaming_parity
     seedvr2_vae

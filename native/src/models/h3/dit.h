@@ -280,6 +280,7 @@ struct Buffers {
   std::array<bool, (block_count + max_control_blocks) * k_qkv_branches> qkv_stats_valid{};
   float* step_curve = nullptr;
   norm::Range* step_ranges = nullptr;
+  float* step_sigma = nullptr;
   int step_ranges_cap = 0;
   std::int32_t* row_mod = nullptr;
   std::int32_t* step_row_mod = nullptr;

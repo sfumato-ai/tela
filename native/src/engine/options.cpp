@@ -32,6 +32,42 @@ using parse::toggle;
 using parse::trim;
 using parse::budget_bytes;
 
+lora::SigmaGate parse_lora_sigma(std::string_view key, std::string_view value, std::string_view spec) {
+  const std::size_t sep = spec.find("..");
+  if (sep == std::string_view::npos || spec.find("..", sep + 2) != std::string_view::npos ||
+      spec.find("...") != std::string_view::npos)
+    fail(key, value, "sigma must be <lo>..<hi> in [0, 1]");
+  const float lo = number<float>(key, value, trim(spec.substr(0, sep)));
+  const float hi = number<float>(key, value, trim(spec.substr(sep + 2)));
+  if (!std::isfinite(lo) || !std::isfinite(hi) || lo < 0.f || hi > 1.f || lo > hi)
+    fail(key, value, "sigma must satisfy 0 <= lo <= hi <= 1");
+  return {lo == 0.f ? 0.f : lo, hi == 0.f ? 0.f : hi};
+}
+
+lora::BlockMask parse_lora_blocks(std::string_view key, std::string_view value, std::string_view spec) {
+  if (spec.empty()) fail(key, value, "blocks must not be empty (e.g. blocks=0..41 or blocks=0,5..12)");
+  lora::BlockMask mask;
+  for (const std::string_view raw_token : split(spec, ',')) {
+    const std::string_view token = trim(raw_token);
+    if (token.empty()) fail(key, value, "empty block index in blocks=");
+    const std::size_t dots = token.find("..");
+    int lo = 0, hi = 0;
+    if (dots == std::string_view::npos) {
+      lo = hi = number<int>(key, value, token);
+    } else {
+      if (token.find("..", dots + 2) != std::string_view::npos || token.find("...") != std::string_view::npos)
+        fail(key, value, "invalid block range in blocks=");
+      lo = number<int>(key, value, trim(token.substr(0, dots)));
+      hi = number<int>(key, value, trim(token.substr(dots + 2)));
+      if (lo > hi) fail(key, value, "blocks range must satisfy start <= end");
+    }
+    if (lo < 0 || hi >= lora::BlockMask::k_max_blocks)
+      fail(key, value, "block index must be in [0, " + std::to_string(lora::BlockMask::k_max_blocks - 1) + "]");
+    for (int block = lo; block <= hi; ++block) mask.set(block);
+  }
+  return mask;
+}
+
 void apply_lora(Options& opts, std::string_view key, std::string_view value, bool& has_loras) {
   const std::string low = ascii_lower(value);
   if (low == "none" || low == "off") {
@@ -43,21 +79,70 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
   }
   const std::size_t base_start = parse::path_modifier_start(value);
   const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
-  if (tail[0].empty() || tail.size() > 3) fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
-  const std::string_view path_sv = value.substr(0, base_start + tail[0].size());
-  const float strength = (tail.size() > 1 && !tail[1].empty()) ? number<float>(key, value, tail[1]) : 1.f;
-  if (tail.size() > 2 && ascii_lower(tail[2]) == "ref") {
-    opts.extra.push_back("lora=" + std::string(value));
+  if (tail[0].empty())
+    fail(key, value, "wanted file[:strength[:fold|branch|ref]][:sigma=<lo>..<hi>][:blocks=<spec>]");
+  const std::string_view path_text = value.substr(0, base_start + tail[0].size());
+
+  lora::File file{.path = parse::path_from_utf8(path_text)};
+  std::string_view strength_token;
+  bool seen_apply = false, seen_sigma = false, seen_blocks = false, is_ref = false;
+  std::size_t token_idx = 1;
+  if (token_idx < tail.size()) {
+    const std::string_view first_token = trim(tail[token_idx]);
+    const std::string first_lower = ascii_lower(first_token);
+    if (first_token.empty()) {
+      ++token_idx;
+    } else if (first_token.find('=') == std::string_view::npos && first_lower != "fold" && first_lower != "branch" &&
+               first_lower != "ref") {
+      file.strength = number<float>(key, value, first_token);
+      strength_token = first_token;
+      ++token_idx;
+    }
+  }
+  for (; token_idx < tail.size(); ++token_idx) {
+    const std::string_view token = trim(tail[token_idx]);
+    if (token.empty()) fail(key, value, "empty modifier after ':'");
+    const std::size_t eq = token.find('=');
+    if (eq == std::string_view::npos) {
+      if (seen_apply) fail(key, value, "duplicate apply mode (fold|branch|ref)");
+      const std::string token_lower = ascii_lower(token);
+      if (token_lower == "ref") {
+        is_ref = true;
+      } else {
+        file.apply = named(key, value, lora::apply_names, token_lower);
+      }
+      seen_apply = true;
+      continue;
+    }
+    const std::string mod_key = ascii_lower(trim(token.substr(0, eq)));
+    const std::string_view mod_val = trim(token.substr(eq + 1));
+    if (mod_key == "sigma") {
+      if (seen_sigma) fail(key, value, "duplicate 'sigma' modifier");
+      file.sigma = parse_lora_sigma(key, value, mod_val);
+      seen_sigma = true;
+    } else if (mod_key == "blocks") {
+      if (seen_blocks) fail(key, value, "duplicate 'blocks' modifier");
+      file.blocks = parse_lora_blocks(key, value, mod_val);
+      seen_blocks = true;
+    } else {
+      fail(key, value, "unknown modifier '" + mod_key + "' (wanted fold, branch, ref, sigma=<lo>..<hi>, blocks=<spec>)");
+    }
+  }
+  if (is_ref) {
+    if (seen_sigma || seen_blocks)
+      fail(key, value, ":ref cannot be combined with :sigma= or :blocks=");
+    const std::string_view norm_strength = strength_token.empty() ? std::string_view("1.0") : strength_token;
+    opts.extra.push_back("lora=" + std::string(path_text) + ":" + std::string(norm_strength) + ":ref");
     return;
   }
-  lora::File file{.path = parse::path_from_utf8(path_sv), .strength = strength};
-  if (tail.size() > 2) file.apply = named(key, value, lora::apply_names, tail[2]);
+  if (seen_sigma && file.apply == lora::Apply::fold)
+    fail(key, value, "sigma gating requires :branch (cannot combine :sigma=<lo>..<hi> with :fold)");
   if (!has_loras) {
     opts.loras.clear();
     opts.auto_preset_lora_count = 0;
   }
   has_loras = true;
-  opts.loras.push_back(file);
+  opts.loras.push_back(std::move(file));
 }
 
 void apply_dial(Options& opts, std::string_view key, std::string_view value, bool& has_dials) {
@@ -577,6 +662,9 @@ void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_
   for (std::size_t i = 0; i < loras.size(); ++i) {
     for (std::size_t j = i + 1; j < loras.size(); ++j) {
       if (!same_file(loras[i].path, loras[j].path)) continue;
+      const bool user_overrides_preset = (i < preset_n && j >= preset_n);
+      if (!user_overrides_preset && (loras[i].sigma != loras[j].sigma || loras[i].blocks != loras[j].blocks))
+        continue;
       keep[i] = 0;
       if (i >= preset_n) warn_dup[j] = 1;
       break;
