@@ -26,6 +26,8 @@ enum class Sampler : std::uint8_t {
   dpmpp_2m_sde,
   dpmpp_3m_sde,
 };
+inline constexpr std::size_t k_sampler_count = static_cast<std::size_t>(Sampler::dpmpp_3m_sde) + 1;
+static_assert(k_sampler_count == 10 && static_cast<std::size_t>(Sampler::lcm) == 0);
 
 inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
     {"lcm", Sampler::lcm},
@@ -39,6 +41,7 @@ inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
     {"dpmpp_2m_sde", Sampler::dpmpp_2m_sde},
     {"dpmpp_3m_sde", Sampler::dpmpp_3m_sde},
 };
+static_assert(std::size(sampler_names) == k_sampler_count);
 
 inline constexpr double k_res_2s_c2 = 0.5;
 

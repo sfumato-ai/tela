@@ -1,45 +1,14 @@
 #pragma once
 
+#include "kernels/attn/types.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
-#include <string_view>
-#include <utility>
 
 namespace tela::attn {
-
-inline constexpr int tile = 64;
-
-enum class Path : std::uint8_t {
-  mma_int8_f16,
-  mma_fp8,
-  mma_int8,
-  mma_fp4,
-};
-inline constexpr std::pair<std::string_view, Path> path_names[] = {
-    {"mma_int8_f16", Path::mma_int8_f16},
-    {"mma_fp8", Path::mma_fp8},
-    {"mma_int8", Path::mma_int8},
-    {"mma_fp4", Path::mma_fp4}};
-
-enum class Keys : std::uint8_t {
-  all,
-  routed,
-  listed,
-};
-
-enum class Reuse : std::uint8_t {
-  none,
-  store,
-  load,
-};
-
-struct Rows {
-  int active_rows = 0;
-  Reuse reuse = Reuse::none;
-};
 
 struct Plan {
   Keys keys = Keys::all;
@@ -52,12 +21,6 @@ struct Plan {
   std::int32_t* tile_offsets = nullptr;
   std::int32_t* tile_keys = nullptr;
   Rows rows;
-};
-
-struct Device {
-  int sms = 0;
-  std::size_t smem_per_sm = 0;
-  std::size_t l2 = 0;
 };
 
 struct Args {

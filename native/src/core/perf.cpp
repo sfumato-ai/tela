@@ -1,6 +1,6 @@
 #include "core/perf.h"
 
-#include "core/duty.h"
+#include "core/duty_state.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -55,7 +55,7 @@ std::string format_summary_from(const Snapshot& s, const EmitArgs& a) {
   if (s.text_evictions > 0) out += std::format(" text_evictions={}", s.text_evictions);
   if (s.heap_parks > 0) out += std::format(" heap_parks={}", s.heap_parks);
   if (a.total_blocks > 0) out += std::format(" streamed_blocks={}/{}", a.streamed_blocks, a.total_blocks);
-  if (const gpu::DutyPacer* p = gpu::active_pacer()) out += std::format(" gpu_limit={}%", p->duty());
+  if (const int duty = gpu::active_pacer_duty(); duty > 0) out += std::format(" gpu_limit={}%", duty);
   if (a.load_ms >= 5.0) out += std::format(" load={:.2f}s", a.load_ms / 1000.0);
   out += std::format(" enc={:.2f}s dit={:.2f}s vae={:.2f}s total={:.2f}s", a.enc_ms / 1000.0, a.dit_ms / 1000.0,
                      a.vae_ms / 1000.0, a.total_ms / 1000.0);

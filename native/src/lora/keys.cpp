@@ -1,8 +1,5 @@
-#include "lora/lora.h"
-#include "lora/lora_internal.cuh"
+#include "lora/types.h"
 
-#include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -10,14 +7,6 @@
 #include <string>
 
 namespace tela::lora {
-namespace {
-
-template <class T>
-const T* shift_ptr(const T* p, std::intptr_t d) noexcept {
-  return p ? reinterpret_cast<const T*>(reinterpret_cast<std::uintptr_t>(p) + d) : nullptr;
-}
-
-}
 
 namespace detail {
 
@@ -41,7 +30,7 @@ double read_alpha_checked(const Safetensors& map, const std::filesystem::path& p
   return v;
 }
 
-}
+}  // namespace detail
 
 std::string_view strip_prefixes(std::string_view sv) noexcept {
   static constexpr std::string_view k_prefixes[] = {
@@ -142,97 +131,4 @@ float resolve_scale(const Safetensors& map, const std::filesystem::path& path, s
   return float(double(strength) * (alpha / double(rank)));
 }
 
-Factors rebase(Factors f, std::uintptr_t old_base, std::uintptr_t new_base) noexcept {
-  const std::intptr_t d = std::intptr_t(new_base) - std::intptr_t(old_base);
-  f.dora_scale = shift_ptr(f.dora_scale, d);
-  switch (f.kind) {
-    case AdapterKind::lora:
-      f.lora.a = shift_ptr(f.lora.a, d);
-      f.lora.b = shift_ptr(f.lora.b, d);
-      break;
-    case AdapterKind::kron:
-      f.kron.w1 = shift_ptr(f.kron.w1, d);
-      f.kron.w2 = shift_ptr(f.kron.w2, d);
-      break;
-    case AdapterKind::loha:
-      f.loha.w1_a = shift_ptr(f.loha.w1_a, d);
-      f.loha.w1_b = shift_ptr(f.loha.w1_b, d);
-      f.loha.w2_a = shift_ptr(f.loha.w2_a, d);
-      f.loha.w2_b = shift_ptr(f.loha.w2_b, d);
-      break;
-    case AdapterKind::diff:
-      f.diff.delta = shift_ptr(f.diff.delta, d);
-      break;
-  }
-  return f;
-}
-
-std::uint64_t hash(const Factors& f) noexcept {
-  std::uint64_t h = 14695981039346656037ull;
-  auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
-  auto mix_ptr = [&](const void* p) { mix(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p))); };
-  mix(static_cast<std::uint64_t>(f.kind));
-  mix((std::uint64_t(std::uint32_t(f.out_rows)) << 32) | std::uint64_t(std::uint32_t(f.row_offset)));
-  mix((std::uint64_t(std::bit_cast<std::uint32_t>(f.scale)) << 32) |
-      std::uint64_t(std::bit_cast<std::uint32_t>(f.alpha_scale)));
-  mix((std::uint64_t(std::bit_cast<std::uint32_t>(f.strength)) << 1) | std::uint64_t(f.dora_input_axis));
-  mix_ptr(f.dora_scale);
-  switch (f.kind) {
-    case AdapterKind::lora:
-      mix_ptr(f.lora.a);
-      mix_ptr(f.lora.b);
-      mix(std::uint64_t(f.lora.rank));
-      break;
-    case AdapterKind::kron:
-      mix_ptr(f.kron.w1);
-      mix_ptr(f.kron.w2);
-      mix((std::uint64_t(f.kron.r1) << 32) | std::uint64_t(f.kron.c1));
-      mix((std::uint64_t(f.kron.r2) << 32) | std::uint64_t(f.kron.c2));
-      mix(std::uint64_t(f.kron.swap_halves));
-      break;
-    case AdapterKind::loha:
-      mix_ptr(f.loha.w1_a);
-      mix_ptr(f.loha.w1_b);
-      mix_ptr(f.loha.w2_a);
-      mix_ptr(f.loha.w2_b);
-      mix((std::uint64_t(f.loha.r1) << 32) | std::uint64_t(f.loha.r2));
-      break;
-    case AdapterKind::diff:
-      mix_ptr(f.diff.delta);
-      break;
-  }
-  return h;
-}
-
-bool try_slice_factors(std::span<const Factors> src, int row_begin, int count, std::vector<Factors>& dst) {
-  dst.clear();
-  if (count <= 0) return true;
-  for (const Factors& f : src) {
-    if (f.strength == 0.f || (f.dora_scale == nullptr && f.scale == 0.f)) continue;
-    if (f.dora_scale != nullptr || (f.kind != AdapterKind::lora && f.kind != AdapterKind::kron)) {
-      dst.clear();
-      return false;
-    }
-    const int lo = std::max(row_begin, f.row_offset), hi = std::min(row_begin + count, f.row_offset + f.out_rows);
-    if (lo >= hi) continue;
-    const int rel_lo = lo - f.row_offset, rel_len = hi - lo;
-    Factors sf = f;
-    sf.out_rows = rel_len;
-    sf.row_offset = lo - row_begin;
-    if (f.kind == AdapterKind::kron) {
-      if (f.kron.swap_halves || f.kron.r2 <= 0 || (rel_lo % f.kron.r2) != 0 || (rel_len % f.kron.r2) != 0) {
-        dst.clear();
-        return false;
-      }
-      sf.kron.w1 = f.kron.w1 + std::size_t(rel_lo / f.kron.r2) * std::size_t(f.kron.c1);
-      sf.kron.r1 = rel_len / f.kron.r2;
-    } else {
-      if (f.lora.rank <= 0 || !f.lora.a || !f.lora.b) continue;
-      sf.lora.b = f.lora.b + std::size_t(rel_lo) * std::size_t(f.lora.rank);
-    }
-    dst.push_back(sf);
-  }
-  return true;
-}
-
-}
+}  // namespace tela::lora

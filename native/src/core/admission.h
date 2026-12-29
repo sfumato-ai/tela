@@ -13,6 +13,8 @@
 namespace tela::admission {
 
 enum class ResourceKind : std::uint8_t { device, process, ram, commit, cgroup, pin, disk };
+inline constexpr std::size_t k_resource_kind_count = static_cast<std::size_t>(ResourceKind::disk) + 1;
+static_assert(k_resource_kind_count == 7 && static_cast<std::size_t>(ResourceKind::device) == 0);
 
 struct Resource {
   ResourceKind kind = ResourceKind::device;

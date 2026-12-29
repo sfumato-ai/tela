@@ -1,7 +1,7 @@
 #include "common/test_support.h"
 #include "core/admission.h"
 #include "core/bump.h"
-#include "core/capacity.h"
+#include "core/capacity_host.h"
 #include "core/capacity_host.h"
 #include "core/checked.h"
 

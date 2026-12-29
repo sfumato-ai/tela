@@ -1,7 +1,6 @@
-#include "lora/lora.h"
-#include "lora/lora_internal.cuh"
+#include "lora/types.h"
 
-#include "core/check.h"
+#include "core/bf16.h"
 #include "core/log.h"
 #include "core/math.h"
 
@@ -9,8 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <cstring>
-#include <deque>
+#include <cstdint>
 #include <format>
 #include <optional>
 #include <stdexcept>
@@ -23,7 +21,7 @@ namespace tela::lora {
 namespace {
 
 constexpr std::size_t k_align = 256;
-constexpr std::size_t k_role_count = static_cast<std::size_t>(KeyRole::dora_scale) + 1;
+constexpr std::size_t k_role_count = k_key_role_count;
 
 constexpr std::size_t role_idx(KeyRole r) noexcept { return static_cast<std::size_t>(r); }
 bool is_adapter_dtype(Dtype d) noexcept { return is_float_dtype(d) || d == Dtype::f8_e4m3; }
@@ -69,24 +67,24 @@ std::vector<float> matmul_f32(const float* a, int m, int k, const float* b, int 
   return out;
 }
 
-std::vector<__nv_bfloat16> to_bf16_padded(const std::vector<float>& src, int sr, int sc, int dr, int dc, bool swap_halves,
-                                          std::string_view name) {
-  std::vector<__nv_bfloat16> out(std::size_t(dr) * std::size_t(dc), __float2bfloat16_rn(0.f));
+std::vector<std::uint16_t> to_bf16_padded(const std::vector<float>& src, int sr, int sc, int dr, int dc,
+                                          bool swap_halves, std::string_view name) {
+  std::vector<std::uint16_t> out(std::size_t(dr) * std::size_t(dc), bf16::from_f32(0.f));
   for (int r = 0; r < sr; ++r)
-    for (int c = 0; c < sc; ++c) out[std::size_t(r) * dc + c] = __float2bfloat16_rn(src[std::size_t(r) * sc + c]);
+    for (int c = 0; c < sc; ++c) out[std::size_t(r) * dc + c] = bf16::from_f32(src[std::size_t(r) * sc + c]);
   if (swap_halves) swap_halves_vec(out, std::size_t(sr), std::size_t(dc), name);
   return out;
 }
 
-std::vector<__nv_bfloat16> read_bf16_2d(const Safetensors& map, const std::string& name, const TensorView& view,
+std::vector<std::uint16_t> read_bf16_2d(const Safetensors& map, const std::string& name, const TensorView& view,
                                         int dr, int dc, bool swap_halves) {
   const std::size_t sr = std::size_t(view.shape[0]), sc = std::size_t(view.shape[1]);
-  std::vector<__nv_bfloat16> out(std::size_t(dr) * std::size_t(dc), __float2bfloat16_rn(0.f));
+  std::vector<std::uint16_t> out(std::size_t(dr) * std::size_t(dc), bf16::from_f32(0.f));
   if (sc == std::size_t(dc)) {
-    read_into(map, name, out.data(), sr * sc);
+    read_bf16_bits_into(map, name, out.data(), sr * sc);
   } else {
-    std::vector<__nv_bfloat16> raw(sr * sc);
-    read_into(map, name, raw.data(), raw.size());
+    std::vector<std::uint16_t> raw(sr * sc);
+    read_bf16_bits_into(map, name, raw.data(), raw.size());
     for (std::size_t r = 0; r < sr; ++r) std::copy_n(raw.data() + r * sc, sc, out.data() + r * std::size_t(dc));
   }
   if (swap_halves) swap_halves_vec(out, sr, std::size_t(dc), name);
@@ -390,7 +388,7 @@ void parse_loha_entry(const std::string& where, const Safetensors& map, const St
   e.t2 = g.at(KeyRole::hada_w2_a); e.t3 = g.at(KeyRole::hada_w2_b);
 }
 
-std::vector<__nv_bfloat16> build_lora_a(const Safetensors& map, const Entry& e, int pad_rank) {
+std::vector<std::uint16_t> build_lora_a(const Safetensors& map, const Entry& e, int pad_rank) {
   if (e.t2.empty()) return read_bf16_2d(map, e.t0, map.at(e.t0), pad_rank, e.in_cols, false);
   const TensorView &va = map.at(e.t0), &vm = map.at(e.t2);
   const auto eff = matmul_f32(read_f32_flat(map, e.t2).data(), int(vm.shape[0]), int(va.shape[0]),
@@ -398,14 +396,14 @@ std::vector<__nv_bfloat16> build_lora_a(const Safetensors& map, const Entry& e, 
   return to_bf16_padded(eff, int(vm.shape[0]), e.in_cols, pad_rank, e.in_cols, false, e.t0);
 }
 
-std::vector<__nv_bfloat16> build_kron_w1(const Safetensors& map, const Entry& e, bool swap_now) {
+std::vector<std::uint16_t> build_kron_w1(const Safetensors& map, const Entry& e, bool swap_now) {
   if (!e.t0.empty()) return read_bf16_2d(map, e.t0, map.at(e.t0), e.r1, e.c1, swap_now);
   const auto prod = matmul_f32(read_f32_flat(map, e.t2).data(), e.r1, int(map.at(e.t2).shape[1]),
                                read_f32_flat(map, e.t3).data(), e.c1, false);
   return to_bf16_padded(prod, e.r1, e.c1, e.r1, e.c1, swap_now, e.t2);
 }
 
-std::vector<__nv_bfloat16> build_kron_w2(const Safetensors& map, const Entry& e) {
+std::vector<std::uint16_t> build_kron_w2(const Safetensors& map, const Entry& e) {
   if (!e.t1.empty()) return read_bf16_2d(map, e.t1, map.at(e.t1), e.r2, e.c2, false);
   const auto a = read_f32_flat(map, e.t4), b = read_f32_flat(map, e.t5);
   if (e.t6.empty()) {
@@ -418,7 +416,7 @@ std::vector<__nv_bfloat16> build_kron_w2(const Safetensors& map, const Entry& e)
   return to_bf16_padded(matmul_f32(at.data(), e.r2, rb, b.data(), e.c2, false), e.r2, e.c2, e.r2, e.c2, false, e.t6);
 }
 
-std::vector<__nv_bfloat16> build_loha_wa(const Safetensors& map, const std::string& wa_name, const std::string& t_name,
+std::vector<std::uint16_t> build_loha_wa(const Safetensors& map, const std::string& wa_name, const std::string& t_name,
                                          int out_rows, int rank, bool swap_halves) {
   if (t_name.empty()) return read_bf16_2d(map, wa_name, map.at(wa_name), out_rows, rank, swap_halves);
   const TensorView& vt = map.at(t_name);
@@ -434,10 +432,10 @@ std::vector<float> build_dora(const Safetensors& map, const Entry& e) {
 }
 
 std::size_t bf16_aligned(std::int64_t r, std::int64_t c) noexcept {
-  return round_up(std::size_t(r) * std::size_t(c) * sizeof(__nv_bfloat16), k_align);
+  return round_up(std::size_t(r) * std::size_t(c) * sizeof(std::uint16_t), k_align);
 }
 
-}
+}  // namespace
 
 struct Stack::Impl {
   std::vector<Linear> linears;
@@ -498,32 +496,51 @@ std::vector<PlannedItem> plan_target(const Stack& stack, Apply apply, std::strin
   return out;
 }
 
-template <class EmitBf16, class EmitRaw, class EmitF32>
-std::vector<Factors> emit_planned(const Stack& stack, const std::vector<PlannedItem>& items, EmitBf16&& emit_bf16,
-                                  EmitRaw&& emit_raw, EmitF32&& emit_f32) {
+}  // namespace
+
+namespace detail {
+
+std::vector<RawFactorSlot> emit_factor_slots(const Stack& stack, Apply apply, std::string_view key,
+                                             const EmitOps& ops) {
+  const std::vector<PlannedItem> items = plan_target(stack, apply, key);
+  if (items.empty()) return {};
+  auto emit_bf16 = [&](std::vector<std::uint16_t>&& vec) { return ops.emit_bf16(ops.ctx, std::move(vec)); };
+  auto emit_raw = [&](const Safetensors& map, const TensorView& view, std::size_t bytes) {
+    return ops.emit_raw(ops.ctx, map, view, bytes);
+  };
+  auto emit_f32 = [&](std::vector<float>&& vec) { return ops.emit_f32(ops.ctx, std::move(vec)); };
   auto emit_view = [&](const Safetensors& map, const std::string& name, int dr, int dc, bool swap_halves) {
     const TensorView& v = map.at(name);
-    const std::size_t bytes = std::size_t(dr) * std::size_t(dc) * sizeof(__nv_bfloat16);
+    const std::size_t bytes = std::size_t(dr) * std::size_t(dc) * sizeof(std::uint16_t);
     if (v.dtype == Dtype::bf16 && !swap_halves && v.shape[0] == dr && v.shape[1] == dc) return emit_raw(map, v, bytes);
     return emit_bf16(read_bf16_2d(map, name, v, dr, dc, swap_halves));
   };
-  std::vector<Factors> out;
+
+  std::vector<RawFactorSlot> out;
   out.reserve(items.size());
   for (const PlannedItem& p : items) {
     const Entry& e = *p.entries[0];
     const Safetensors& map = stack.maps[e.file_idx];
     const float* dora_ptr = p.dora_elems > 0 ? emit_f32(build_dora(map, e)) : nullptr;
+    RawFactorSlot slot{};
+    slot.kind = p.kind;
+    slot.out_rows = p.out_rows;
+    slot.row_offset = p.row_offset;
+    slot.scale = p.scale;
+    slot.alpha_scale = p.alpha_scale;
+    slot.strength = p.strength;
+    slot.dora_input_axis = p.dora_input_axis;
+    slot.dora = dora_ptr;
     switch (p.kind) {
       case AdapterKind::lora: {
+        slot.rank = p.pad_rank;
         if (p.entries.size() == 1) {
-          const __nv_bfloat16* a = e.t2.empty() ? emit_view(map, e.t0, p.pad_rank, p.in_cols, false)
-                                                : emit_bf16(build_lora_a(map, e, p.pad_rank));
-          const __nv_bfloat16* b = emit_view(map, e.t1, p.out_rows, p.pad_rank, e.swap_up_halves);
-          out.push_back(Factors::make_lora(a, b, p.pad_rank, p.out_rows, p.scale, p.alpha_scale, p.strength,
-                                           p.row_offset, dora_ptr, p.dora_input_axis));
+          slot.p0 = e.t2.empty() ? emit_view(map, e.t0, p.pad_rank, p.in_cols, false)
+                                 : emit_bf16(build_lora_a(map, e, p.pad_rank));
+          slot.p1 = emit_view(map, e.t1, p.out_rows, p.pad_rank, e.swap_up_halves);
         } else {
-          std::vector<__nv_bfloat16> a_buf(std::size_t(p.pad_rank) * p.in_cols, __float2bfloat16_rn(0.f));
-          std::vector<__nv_bfloat16> b_buf(std::size_t(p.out_rows) * p.pad_rank, __float2bfloat16_rn(0.f));
+          std::vector<std::uint16_t> a_buf(std::size_t(p.pad_rank) * p.in_cols, bf16::from_f32(0.f));
+          std::vector<std::uint16_t> b_buf(std::size_t(p.out_rows) * p.pad_rank, bf16::from_f32(0.f));
           int r_off = 0;
           for (const Entry* pe : p.entries) {
             const Safetensors& pmap = stack.maps[pe->file_idx];
@@ -531,52 +548,55 @@ std::vector<Factors> emit_planned(const Stack& stack, const std::vector<PlannedI
             std::copy_n(ap.data(), ap.size(), a_buf.data() + std::size_t(r_off) * p.in_cols);
             const auto bp = read_bf16_2d(pmap, pe->t1, pmap.at(pe->t1), p.out_rows, pe->rank, pe->swap_up_halves);
             for (int row = 0; row < p.out_rows; ++row) {
-              const __nv_bfloat16* src = bp.data() + std::size_t(row) * pe->rank;
-              __nv_bfloat16* dst = b_buf.data() + std::size_t(row) * p.pad_rank + r_off;
-              for (int k = 0; k < pe->rank; ++k) dst[k] = __float2bfloat16_rn(__bfloat162float(src[k]) * pe->scale);
+              const std::uint16_t* src = bp.data() + std::size_t(row) * pe->rank;
+              std::uint16_t* dst = b_buf.data() + std::size_t(row) * p.pad_rank + r_off;
+              for (int k = 0; k < pe->rank; ++k) dst[k] = bf16::from_f32(bf16::to_f32(src[k]) * pe->scale);
             }
             r_off += pe->rank;
           }
-          out.push_back(Factors::make_lora(emit_bf16(std::move(a_buf)), emit_bf16(std::move(b_buf)), p.pad_rank,
-                                           p.out_rows, 1.f, 1.f, 1.f, p.row_offset));
+          slot.p0 = emit_bf16(std::move(a_buf));
+          slot.p1 = emit_bf16(std::move(b_buf));
+          slot.scale = 1.f;
+          slot.alpha_scale = 1.f;
+          slot.strength = 1.f;
+          slot.dora = nullptr;
+          slot.dora_input_axis = false;
         }
         break;
       }
       case AdapterKind::kron: {
         const bool swap_w1 = e.swap_up_halves && (e.r1 % 2 == 0);
-        const __nv_bfloat16* w1 =
-            !e.t0.empty() ? emit_view(map, e.t0, e.r1, e.c1, swap_w1) : emit_bf16(build_kron_w1(map, e, swap_w1));
-        const __nv_bfloat16* w2 =
-            !e.t1.empty() ? emit_view(map, e.t1, e.r2, e.c2, false) : emit_bf16(build_kron_w2(map, e));
-        out.push_back(Factors::make_kron(w1, w2, e.r1, e.c1, e.r2, e.c2, p.swap_kron_halves, p.scale, p.alpha_scale,
-                                         p.strength, p.row_offset, dora_ptr, p.dora_input_axis));
+        slot.r1 = e.r1;
+        slot.c1 = e.c1;
+        slot.r2 = e.r2;
+        slot.c2 = e.c2;
+        slot.swap_halves = p.swap_kron_halves;
+        slot.p0 = !e.t0.empty() ? emit_view(map, e.t0, e.r1, e.c1, swap_w1) : emit_bf16(build_kron_w1(map, e, swap_w1));
+        slot.p1 = !e.t1.empty() ? emit_view(map, e.t1, e.r2, e.c2, false) : emit_bf16(build_kron_w2(map, e));
         break;
       }
       case AdapterKind::loha: {
-        const __nv_bfloat16* w1_a =
-            e.t4.empty() ? emit_view(map, e.t0, p.out_rows, p.loha_r1, e.swap_up_halves)
-                         : emit_bf16(build_loha_wa(map, e.t0, e.t4, p.out_rows, p.loha_r1, e.swap_up_halves));
-        const __nv_bfloat16* w1_b = emit_view(map, e.t1, p.loha_r1, p.in_cols, false);
-        const __nv_bfloat16* w2_a =
-            e.t5.empty() ? emit_view(map, e.t2, p.out_rows, p.loha_r2, e.swap_up_halves)
-                         : emit_bf16(build_loha_wa(map, e.t2, e.t5, p.out_rows, p.loha_r2, e.swap_up_halves));
-        const __nv_bfloat16* w2_b = emit_view(map, e.t3, p.loha_r2, p.in_cols, false);
-        out.push_back(Factors::make_loha(w1_a, w1_b, w2_a, w2_b, p.loha_r1, p.loha_r2, p.out_rows, p.scale,
-                                         p.alpha_scale, p.strength, p.row_offset, dora_ptr, p.dora_input_axis));
+        slot.loha_r1 = p.loha_r1;
+        slot.loha_r2 = p.loha_r2;
+        slot.p0 = e.t4.empty() ? emit_view(map, e.t0, p.out_rows, p.loha_r1, e.swap_up_halves)
+                               : emit_bf16(build_loha_wa(map, e.t0, e.t4, p.out_rows, p.loha_r1, e.swap_up_halves));
+        slot.p1 = emit_view(map, e.t1, p.loha_r1, p.in_cols, false);
+        slot.p2 = e.t5.empty() ? emit_view(map, e.t2, p.out_rows, p.loha_r2, e.swap_up_halves)
+                               : emit_bf16(build_loha_wa(map, e.t2, e.t5, p.out_rows, p.loha_r2, e.swap_up_halves));
+        slot.p3 = emit_view(map, e.t3, p.loha_r2, p.in_cols, false);
         break;
       }
       case AdapterKind::diff: {
-        const __nv_bfloat16* delta = emit_view(map, e.t0, p.out_rows, p.in_cols, e.swap_up_halves);
-        out.push_back(Factors::make_diff(delta, p.out_rows, p.scale, p.strength, p.row_offset, dora_ptr,
-                                         p.dora_input_axis));
+        slot.p0 = emit_view(map, e.t0, p.out_rows, p.in_cols, e.swap_up_halves);
         break;
       }
     }
+    out.push_back(slot);
   }
   return out;
 }
 
-}
+}  // namespace detail
 
 Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps policy) {
   Stack stack;
@@ -830,88 +850,6 @@ std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key) 
   return bytes;
 }
 
-std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key, void* memory,
-                                  cudaStream_t stream, PinnedUploader* uploader) {
-  const std::vector<PlannedItem> items = plan_target(stack, apply, key);
-  if (items.empty()) return {};
-  std::vector<DevCopy> batch;
-  std::deque<std::vector<__nv_bfloat16>> conv_bf16;
-  std::deque<std::vector<float>> conv_f32;
-  auto* at = static_cast<std::byte*>(memory);
-  auto push_ptr = [&](const void* src, std::size_t bytes) -> const void* {
-    void* dst = at;
-    at += round_up(bytes, k_align);
-    if (bytes > 0) {
-      if (uploader) batch.push_back({dst, ByteSource{static_cast<const std::byte*>(src), bytes, nullptr, 0}});
-      else CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream));
-    }
-    return dst;
-  };
-  auto factors = emit_planned(
-      stack, items,
-      [&](std::vector<__nv_bfloat16> vec) {
-        conv_bf16.push_back(std::move(vec));
-        return static_cast<const __nv_bfloat16*>(
-            push_ptr(conv_bf16.back().data(), conv_bf16.back().size() * sizeof(__nv_bfloat16)));
-      },
-      [&](const Safetensors& map, const TensorView& view, std::size_t bytes) {
-        void* dst = at;
-        at += round_up(bytes, k_align);
-        if (uploader) batch.push_back({dst, map.slice(view)});
-        else if (bytes > 0) CUDA_CHECK(cudaMemcpyAsync(dst, view.data, bytes, cudaMemcpyHostToDevice, stream));
-        return static_cast<const __nv_bfloat16*>(dst);
-      },
-      [&](std::vector<float> vec) {
-        conv_f32.push_back(std::move(vec));
-        return static_cast<const float*>(push_ptr(conv_f32.back().data(), conv_f32.back().size() * sizeof(float)));
-      });
-  if (uploader && !batch.empty()) uploader->upload_batch(batch, stream);
-  else if (!conv_bf16.empty() || !conv_f32.empty()) gpu::sync_setup(stream);
-  return factors;
-}
-
-std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::string_view key, std::byte* host_dst,
-                                       std::uintptr_t va_base, PinnedUploader* uploader) {
-  const std::vector<PlannedItem> items = plan_target(stack, apply, key);
-  if (items.empty()) return {};
-  std::vector<HostCopy> host_batch;
-  std::size_t off = 0;
-  auto step = [&](std::size_t bytes) {
-    const std::uintptr_t va = va_base + off;
-    off += round_up(bytes, k_align);
-    return va;
-  };
-  auto factors = emit_planned(
-      stack, items,
-      [&](const std::vector<__nv_bfloat16>& vec) {
-        const std::size_t bytes = vec.size() * sizeof(__nv_bfloat16);
-        if (bytes > 0) std::memcpy(host_dst + off, vec.data(), bytes);
-        return reinterpret_cast<const __nv_bfloat16*>(step(bytes));
-      },
-      [&](const Safetensors& map, const TensorView& view, std::size_t bytes) {
-        if (uploader) host_batch.push_back({host_dst + off, map.slice(view)});
-        else if (bytes > 0) std::memcpy(host_dst + off, view.data, bytes);
-        return reinterpret_cast<const __nv_bfloat16*>(step(bytes));
-      },
-      [&](const std::vector<float>& vec) {
-        const std::size_t bytes = vec.size() * sizeof(float);
-        if (bytes > 0) std::memcpy(host_dst + off, vec.data(), bytes);
-        return reinterpret_cast<const float*>(step(bytes));
-      });
-  if (uploader && !host_batch.empty()) uploader->read_host_batch(host_batch);
-  return factors;
-}
-
-HostFactors read_host(const Stack& stack, Apply apply, std::string_view key) {
-  HostFactors hf;
-  const std::size_t bytes = factor_bytes(stack, apply, key);
-  if (bytes == 0) return hf;
-  hf.storage.resize(bytes);
-  hf.items = read_factors_host(stack, apply, key, hf.storage.data(), reinterpret_cast<std::uintptr_t>(hf.storage.data()),
-                               nullptr);
-  return hf;
-}
-
 void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<float> host_bias) {
   if (!stack.impl) return;
   const auto it = stack.impl->bias_by_target.find(std::string(strip_prefixes(key)));
@@ -926,4 +864,4 @@ void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<
   }
 }
 
-}
+}  // namespace tela::lora

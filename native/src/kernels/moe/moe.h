@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/linear/w4a8_signmag.h"
+#include "kernels/moe/types.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -14,9 +15,6 @@
 namespace tela::kernels::moe {
 
 inline constexpr std::size_t k_workspace_align_bytes = 256;
-
-enum class Format : std::uint8_t { bf16, w4a8_signmag };
-enum class ActKind : std::uint8_t { gelu_exact };
 
 struct Shape {
   int hidden = 0;

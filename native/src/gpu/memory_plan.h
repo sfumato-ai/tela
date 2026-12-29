@@ -41,6 +41,8 @@ using admission::Resource;
 using admission::ResourceKind;
 
 enum class Phase : std::uint8_t { load, encode, sample, decode, upscale, release };
+inline constexpr std::size_t k_phase_count = static_cast<std::size_t>(Phase::release) + 1;
+static_assert(k_phase_count == 6 && static_cast<std::size_t>(Phase::load) == 0);
 
 struct Snapshot {
   std::vector<Limit> limits;
@@ -56,6 +58,8 @@ struct PhaseCost {
 };
 
 enum class FitStatus : std::uint8_t { fits, exhausted, unresolved, invalid, overflow };
+inline constexpr std::size_t k_fit_status_count = static_cast<std::size_t>(FitStatus::overflow) + 1;
+static_assert(k_fit_status_count == 5 && static_cast<std::size_t>(FitStatus::fits) == 0);
 
 struct Fit {
   FitStatus status = FitStatus::unresolved;
@@ -71,6 +75,8 @@ struct Fit {
 enum class StageRole : std::uint8_t {
   scratch, transient_codec, aux_encoder, control_adapter, backbone_shadow, backbone_resident,
 };
+inline constexpr std::size_t k_stage_role_count = static_cast<std::size_t>(StageRole::backbone_resident) + 1;
+static_assert(k_stage_role_count == 6 && static_cast<std::size_t>(StageRole::scratch) == 0);
 
 struct EvictableStage {
   std::uint32_t stage_id = 0;
@@ -103,5 +109,6 @@ void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::H
                      std::size_t budget_cap_bytes = 0, const Snapshot* live_snapshot = nullptr,
                      std::optional<std::size_t> cgroup_avail_bytes = std::nullopt,
                      std::size_t process_rss_bytes = 0, HostFitCredit credit = {});
+void require_host_memory(std::size_t need_bytes, std::string_view label, HostFitCredit credit = {});
 
 }  // namespace tela::gpu

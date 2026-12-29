@@ -1,10 +1,14 @@
 cmake_minimum_required(VERSION 3.28)
 
+option(TELA_ENABLE_CUDA "Enable CUDA targets" ON)
+
 if(UNIX AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
   find_program(TELA_CXX NAMES g++-15 g++-14 g++-13 g++)
   if(TELA_CXX)
     set(CMAKE_CXX_COMPILER ${TELA_CXX})
-    set(CMAKE_CUDA_HOST_COMPILER ${TELA_CXX})
+    if(TELA_ENABLE_CUDA)
+      set(CMAKE_CUDA_HOST_COMPILER ${TELA_CXX})
+    endif()
     if(NOT DEFINED CMAKE_C_COMPILER AND NOT DEFINED ENV{CC})
       string(REGEX REPLACE "(^|/)g\\+\\+(-[0-9]+)?$" "\\1gcc\\2" _tela_c_guess "${TELA_CXX}")
       if(NOT _tela_c_guess STREQUAL "${TELA_CXX}" AND EXISTS "${_tela_c_guess}")
@@ -13,15 +17,20 @@ if(UNIX AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
     endif()
   endif()
 endif()
-if(UNIX AND NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX} AND EXISTS /usr/local/cuda/bin/nvcc)
-  set(CMAKE_CUDA_COMPILER /usr/local/cuda/bin/nvcc)
+if(TELA_ENABLE_CUDA)
+  if(UNIX AND NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX} AND EXISTS /usr/local/cuda/bin/nvcc)
+    set(CMAKE_CUDA_COMPILER /usr/local/cuda/bin/nvcc)
+  endif()
+
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 86 89 120)
+  endif()
 endif()
 
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES 86 89 120)
+project(tela LANGUAGES C CXX)
+if(TELA_ENABLE_CUDA)
+  enable_language(CUDA)
 endif()
-
-project(tela LANGUAGES C CXX CUDA)
 
 option(TELA_TESTS "Build the tests" ON)
 option(TELA_ROOFLINE_BENCH "Build GPU roofline benchmark CLI" ON)
@@ -51,9 +60,11 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_CUDA_STANDARD 20)
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_EXTENSIONS OFF)
+if(TELA_ENABLE_CUDA)
+  set(CMAKE_CUDA_STANDARD 20)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  set(CMAKE_CUDA_EXTENSIONS OFF)
+endif()
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -66,8 +77,6 @@ if(MSVC)
   endif()
 endif()
 
-find_package(CUDAToolkit REQUIRED)
-
 find_package(Threads REQUIRED)
 
 add_library(tela_httplib INTERFACE)
@@ -79,40 +88,44 @@ endif()
 add_library(httplib::httplib ALIAS tela_httplib)
 
 set(TELA_HAS_SM120A_ENABLED OFF)
-set(_tela_120a_archs)
-set(_tela_archs)
-foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
-  if(NOT _arch MATCHES "^(native|all|all-major)$")
-    list(APPEND _tela_archs ${_arch})
-    continue()
-  endif()
-  foreach(_cc 120 121)
-    try_compile(_compiled SOURCE_FROM_CONTENT sm_${_cc}.cu
-                "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == ${_cc}0\n#error tela: sm_${_cc} is built\n#endif\nint main() { return 0; }\n"
-                NO_CACHE LOG_DESCRIPTION "Does ${_arch} build sm_${_cc}?"
-                CMAKE_FLAGS -DCMAKE_CUDA_ARCHITECTURES=${_arch} OUTPUT_VARIABLE _diagnostic)
-    if(_diagnostic MATCHES "tela: sm_${_cc} is built")
-      list(APPEND _tela_archs ${_cc})
+if(TELA_ENABLE_CUDA)
+  find_package(CUDAToolkit REQUIRED)
+
+  set(_tela_120a_archs)
+  set(_tela_archs)
+  foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+    if(NOT _arch MATCHES "^(native|all|all-major)$")
+      list(APPEND _tela_archs ${_arch})
+      continue()
+    endif()
+    foreach(_cc 120 121)
+      try_compile(_compiled SOURCE_FROM_CONTENT sm_${_cc}.cu
+                  "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == ${_cc}0\n#error tela: sm_${_cc} is built\n#endif\nint main() { return 0; }\n"
+                  NO_CACHE LOG_DESCRIPTION "Does ${_arch} build sm_${_cc}?"
+                  CMAKE_FLAGS -DCMAKE_CUDA_ARCHITECTURES=${_arch} OUTPUT_VARIABLE _diagnostic)
+      if(_diagnostic MATCHES "tela: sm_${_cc} is built")
+        list(APPEND _tela_archs ${_cc})
+      endif()
+    endforeach()
+  endforeach()
+  foreach(_arch IN LISTS _tela_archs)
+    if(_arch MATCHES "^(12[01])(a|f)?$")
+      list(APPEND _tela_120a_archs ${CMAKE_MATCH_1})
     endif()
   endforeach()
-endforeach()
-foreach(_arch IN LISTS _tela_archs)
-  if(_arch MATCHES "^(12[01])(a|f)?$")
-    list(APPEND _tela_120a_archs ${CMAKE_MATCH_1})
+  list(REMOVE_DUPLICATES _tela_120a_archs)
+  if(_tela_120a_archs AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
+    set(TELA_HAS_SM120A_ENABLED ON)
   endif()
-endforeach()
-list(REMOVE_DUPLICATES _tela_120a_archs)
-if(_tela_120a_archs AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
-  set(TELA_HAS_SM120A_ENABLED ON)
+  set(_tela_cuda_archs_list ${CMAKE_CUDA_ARCHITECTURES})
+  if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native" AND _tela_archs)
+    set(_tela_cuda_archs_list ${_tela_archs})
+  endif()
+  list(JOIN _tela_cuda_archs_list "," _tela_cuda_archs_str)
+  file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/tela_cuda_archs.h"
+       CONTENT "#pragma once\n#define TELA_CUDA_ARCHITECTURES_STR \"@_tela_cuda_archs_str@\"\n"
+       @ONLY)
 endif()
-set(_tela_cuda_archs_list ${CMAKE_CUDA_ARCHITECTURES})
-if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native" AND _tela_archs)
-  set(_tela_cuda_archs_list ${_tela_archs})
-endif()
-list(JOIN _tela_cuda_archs_list "," _tela_cuda_archs_str)
-file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/tela_cuda_archs.h"
-     CONTENT "#pragma once\n#define TELA_CUDA_ARCHITECTURES_STR \"@_tela_cuda_archs_str@\"\n"
-     @ONLY)
 
 function(tela_apply_warnings target)
   get_target_property(_type ${target} TYPE)
@@ -224,41 +237,55 @@ target_include_directories(tela_text PUBLIC src)
 target_include_directories(tela_text SYSTEM PRIVATE third_party)
 target_link_libraries(tela_text PUBLIC tela_os_host tela_seppia_text PRIVATE tela_utf8proc)
 
-add_library(tela_admission_host STATIC
+add_library(tela_core_host STATIC
   src/core/admission.cpp
   src/core/capacity_host.cpp
-)
-tela_apply_warnings(tela_admission_host)
-target_include_directories(tela_admission_host PUBLIC src include)
-
-add_library(tela_memory_plan_host STATIC
-  src/gpu/memory_plan.cpp
-)
-tela_apply_warnings(tela_memory_plan_host)
-target_include_directories(tela_memory_plan_host PUBLIC src include)
-target_link_libraries(tela_memory_plan_host PUBLIC tela_admission_host)
-
-add_library(tela_core STATIC
-  src/core/arena.cpp
-  src/core/capacity.cpp
-  src/core/check.cpp
   src/core/fetch.cpp
-  src/core/heap.cpp
   src/core/log.cpp
   src/core/os/fs.cpp
   src/core/os/iommu.cpp
   src/core/os/mem.cpp
   src/core/os/nvml.cpp
   src/core/perf.cpp
-  src/core/pinned_uploader.cpp
-  src/core/ring.cpp
   src/core/safetensors.cpp
   src/core/spill_file.cpp
+)
+tela_apply_warnings(tela_core_host)
+target_include_directories(tela_core_host PUBLIC src include)
+target_include_directories(tela_core_host SYSTEM PRIVATE third_party)
+target_link_libraries(tela_core_host PUBLIC tela_os_host)
+
+add_library(tela_types_host STATIC
+  src/lora/keys.cpp
+  src/lora/stack.cpp
+)
+tela_apply_warnings(tela_types_host)
+target_include_directories(tela_types_host PUBLIC src include)
+target_link_libraries(tela_types_host PUBLIC tela_core_host)
+
+add_library(tela_memory_plan_host STATIC
+  src/gpu/memory_plan.cpp
+  src/gpu/profile_host.cpp
+)
+tela_apply_warnings(tela_memory_plan_host)
+target_include_directories(tela_memory_plan_host PUBLIC src include)
+target_link_libraries(tela_memory_plan_host PUBLIC tela_core_host tela_types_host)
+
+if(TELA_ENABLE_CUDA)
+add_library(tela_core STATIC
+  src/core/arena.cpp
+  src/core/capacity.cpp
+  src/core/check.cpp
+  src/core/heap.cpp
+  src/core/pinned_uploader.cpp
+  src/core/ring.cpp
+  src/core/safetensors_cuda.cpp
+  src/core/spill_file_cuda.cpp
 )
 tela_apply_warnings(tela_core)
 target_include_directories(tela_core PUBLIC src include)
 target_include_directories(tela_core SYSTEM PRIVATE third_party)
-target_link_libraries(tela_core PUBLIC tela_os_host tela_admission_host CUDA::cudart)
+target_link_libraries(tela_core PUBLIC tela_core_host CUDA::cudart)
 if(UNIX AND NOT APPLE)
   target_link_libraries(tela_core PRIVATE ${CMAKE_DL_LIBS})
 elseif(WIN32)
@@ -315,8 +342,13 @@ target_link_libraries(tela_gpu PUBLIC tela_memory_plan_host tela_kernels)
 tela_library(tela_plan src/plan/*.cpp src/plan/*.cu)
 target_link_libraries(tela_plan PUBLIC tela_kernels)
 
-tela_library(tela_lora src/lora/*.cpp src/lora/*.cu)
-target_link_libraries(tela_lora PUBLIC tela_kernels)
+add_library(tela_lora STATIC
+  src/lora/upload.cpp
+  src/lora/branch.cu
+  src/lora/fold.cu
+)
+tela_apply_warnings(tela_lora)
+target_link_libraries(tela_lora PUBLIC tela_types_host tela_kernels)
 target_include_directories(tela_lora SYSTEM PRIVATE third_party)
 
 add_library(tela_nn STATIC
@@ -713,10 +745,91 @@ if(TELA_ROOFLINE_BENCH)
   target_link_libraries(test_kernels_roofline PRIVATE tela_gpu tela_kernels tela_h3_video_vae tela_h3_audio_vae tela_qwen3vl)
   tela_apply_warnings(test_kernels_roofline)
 endif()
+endif() # TELA_ENABLE_CUDA
 
 if(TELA_TESTS)
   enable_testing()
 
+  add_library(tela_host_test_support INTERFACE)
+  target_include_directories(tela_host_test_support INTERFACE
+    ${PROJECT_SOURCE_DIR}/tests
+  )
+  target_include_directories(tela_host_test_support SYSTEM INTERFACE
+    ${PROJECT_SOURCE_DIR}/third_party
+  )
+  target_link_libraries(tela_host_test_support INTERFACE tela_memory_plan_host)
+
+  add_custom_target(tela_cpu_tests)
+
+  function(tela_add_host_test name rel_src)
+    set(_full_src "${PROJECT_SOURCE_DIR}/${rel_src}")
+    if(NOT EXISTS "${_full_src}")
+      message(FATAL_ERROR "Missing test source: ${_full_src}")
+    endif()
+    add_executable(test_${name} "${_full_src}")
+    target_link_libraries(test_${name} PRIVATE tela_host_test_support ${ARGN})
+    tela_apply_warnings(test_${name})
+    add_dependencies(tela_cpu_tests test_${name})
+    add_test(NAME ${name} COMMAND test_${name})
+    set_tests_properties(${name} PROPERTIES LABELS "cpu")
+    if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+      set_tests_properties(${name} PROPERTIES TIMEOUT 180)
+    else()
+      set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+    endif()
+  endfunction()
+
+  tela_add_host_test(core_admission tests/cpu/core/admission.cpp tela_core_host)
+  tela_add_host_test(core_bf16 tests/cpu/core/core_bf16.cpp tela_core_host)
+  tela_add_host_test(core_fetch tests/cpu/core/core_fetch.cpp tela_core_host)
+  tela_add_host_test(core_file_reader_and_json tests/cpu/core/core_file_reader_and_json.cpp tela_memory_plan_host)
+  tela_add_host_test(core_log tests/cpu/core/core_log.cpp tela_core_host)
+  tela_add_host_test(os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core_host)
+  tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host)
+  tela_add_host_test(planner_properties tests/cpu/gpu/planner_properties.cpp tela_memory_plan_host)
+  tela_add_host_test(residency tests/cpu/gpu/residency.cpp tela_memory_plan_host)
+  tela_add_host_test(wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_memory_plan_host)
+  tela_add_host_test(tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_text)
+  tela_add_host_test(tokenizer_encode_pool_threads_matrix tests/cpu/text/tokenizer_encode_pool_threads_matrix.cpp tela_text)
+  tela_add_host_test(tokenizer_sp_parallel_oracle tests/cpu/text/tokenizer_sp_parallel_oracle.cpp tela_text)
+  tela_add_host_test(tokenizer_encode_pool_tsan_torture tests/cpu/text/tokenizer_encode_pool_tsan_torture.cpp tela_text)
+  tela_add_host_test(tokenizer_cpu_topology_cgroup tests/cpu/text/tokenizer_cpu_topology_cgroup.cpp tela_text tela_core_host)
+  if(WIN32 AND TELA_ENABLE_CUDA)
+    add_dependencies(test_tokenizer_cpu_topology_cgroup tela)
+    target_compile_definitions(test_tokenizer_cpu_topology_cgroup PRIVATE TELA_SHARED_LIB_PATH="$<TARGET_FILE:tela>")
+    set_tests_properties(tokenizer_cpu_topology_cgroup PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:tela>;PATH=path_list_prepend:$<TARGET_FILE_DIR:tela_w4a4>")
+  endif()
+  add_executable(test_seppia_pretokenize_smoke tests/cpu/text/seppia_pretokenize_smoke.cpp)
+  target_link_libraries(test_seppia_pretokenize_smoke PRIVATE tela_seppia_text)
+  tela_apply_warnings(test_seppia_pretokenize_smoke)
+  add_dependencies(tela_cpu_tests test_seppia_pretokenize_smoke)
+  add_test(NAME seppia_pretokenize_smoke COMMAND test_seppia_pretokenize_smoke)
+  if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    set_tests_properties(seppia_pretokenize_smoke PROPERTIES LABELS "cpu" TIMEOUT 180)
+  else()
+    set_tests_properties(seppia_pretokenize_smoke PROPERTIES LABELS "cpu" TIMEOUT 60)
+  endif()
+
+  set_tests_properties(
+    core_admission
+    core_log
+    nvml_fault
+    tokenizer_cpu_topology_cgroup
+    tokenizer_encode_pool_threads_matrix
+    tokenizer_encode_pool_tsan_torture
+    tokenizer_gemma
+    tokenizer_sp_parallel_oracle
+    wsl2_wddm_matrix
+    PROPERTIES LABELS "cpu;mt"
+  )
+  set_tests_properties(
+    core_admission
+    tokenizer_cpu_topology_cgroup
+    PROPERTIES RUN_SERIAL TRUE
+  )
+
+  if(TELA_ENABLE_CUDA)
   if(TELA_ROOFLINE_BENCH)
     add_test(NAME kernels_roofline COMMAND test_kernels_roofline)
     set_tests_properties(kernels_roofline PROPERTIES LABELS "bench" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu)
@@ -740,7 +853,6 @@ if(TELA_TESTS)
   target_link_libraries(test_common_kernels PUBLIC tela_gpu_test_support tela_core)
   tela_apply_warnings(test_common_kernels)
 
-  add_custom_target(tela_cpu_tests)
   add_custom_target(tela_l0_tests)
   add_custom_target(tela_l1_tests)
 
@@ -787,19 +899,12 @@ if(TELA_TESTS)
   tela_add_test(cpu cli_combinations tests/cpu/cli/cli_combinations.cpp tela_cli_support)
   add_dependencies(test_cli_combinations tela-cli)
   tela_add_test(cpu concurrency tests/cpu/core/concurrency.cpp tela_cli_support)
-  tela_add_test(cpu core_admission tests/cpu/core/admission.cpp tela_core)
   tela_add_test(cpu core_arena tests/cpu/core/core_arena.cpp tela_core)
-  tela_add_test(cpu core_bf16 tests/cpu/core/core_bf16.cpp tela_core)
   tela_add_test(cpu core_duty tests/cpu/core/core_duty.cpp tela_core)
-  tela_add_test(cpu core_fetch tests/cpu/core/core_fetch.cpp tela_core)
-  tela_add_test(cpu core_log tests/cpu/core/core_log.cpp tela_core)
   tela_add_test(cpu core_oom_report tests/cpu/core/core_oom_report.cpp tela_core)
   tela_add_test(cpu core_os tests/cpu/core/core_os.cpp tela_core)
-  tela_add_test(cpu os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core)
-  tela_add_test(cpu nvml_fault tests/cpu/core/nvml_fault.cpp tela_core)
   tela_add_test(cpu pinned_reserved_ledger tests/cpu/core/pinned_reserved_ledger.cpp tela_core tela_gpu)
   tela_add_test(cpu ring_host_range_split tests/cpu/core/ring_host_range_split.cpp tela_core)
-  tela_add_test(cpu wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_gpu tela_memory_plan_host)
   tela_add_test(cpu host_budget_matrix tests/cpu/gpu/host_budget_matrix.cpp tela_core)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
   if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
@@ -883,31 +988,9 @@ if(TELA_TESTS)
   tela_add_test(cpu vae_image tests/cpu/models/vae_image.cpp tela_h3_video_vae tela_cli_support)
   tela_add_test(cpu h3_preview_tae tests/cpu/models/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline tela_engine tela_cli_support)
   tela_add_test(cpu vram_pick tests/cpu/gpu/vram_pick.cpp tela_memory_plan_host tela_core)
-  tela_add_test(cpu planner_properties tests/cpu/gpu/planner_properties.cpp tela_memory_plan_host)
   tela_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/core/spill_file.cpp tela_core)
   tela_add_test(cpu spill_borrow_complement tests/cpu/gpu/spill_borrow_complement.cpp tela_h3_dit)
   tela_add_test(cpu safetensors_prefix_filter tests/cpu/core/safetensors_prefix_filter.cpp tela_core)
-  tela_add_test(cpu tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_text)
-  tela_add_test(cpu tokenizer_encode_pool_threads_matrix tests/cpu/text/tokenizer_encode_pool_threads_matrix.cpp tela_text)
-  tela_add_test(cpu tokenizer_sp_parallel_oracle tests/cpu/text/tokenizer_sp_parallel_oracle.cpp tela_text)
-  tela_add_test(cpu tokenizer_encode_pool_tsan_torture tests/cpu/text/tokenizer_encode_pool_tsan_torture.cpp tela_text)
-  tela_add_test(cpu tokenizer_cpu_topology_cgroup tests/cpu/text/tokenizer_cpu_topology_cgroup.cpp tela_text tela_core)
-  if(WIN32)
-    add_dependencies(test_tokenizer_cpu_topology_cgroup tela)
-    target_compile_definitions(test_tokenizer_cpu_topology_cgroup PRIVATE TELA_SHARED_LIB_PATH="$<TARGET_FILE:tela>")
-    set_tests_properties(tokenizer_cpu_topology_cgroup PROPERTIES
-      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:tela>;PATH=path_list_prepend:$<TARGET_FILE_DIR:tela_w4a4>")
-  endif()
-  add_executable(test_seppia_pretokenize_smoke tests/cpu/text/seppia_pretokenize_smoke.cpp)
-  target_link_libraries(test_seppia_pretokenize_smoke PRIVATE tela_seppia_text)
-  tela_apply_warnings(test_seppia_pretokenize_smoke)
-  add_dependencies(tela_cpu_tests test_seppia_pretokenize_smoke)
-  add_test(NAME seppia_pretokenize_smoke COMMAND test_seppia_pretokenize_smoke)
-  if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
-    set_tests_properties(seppia_pretokenize_smoke PROPERTIES LABELS "cpu" TIMEOUT 180)
-  else()
-    set_tests_properties(seppia_pretokenize_smoke PROPERTIES LABELS "cpu" TIMEOUT 60)
-  endif()
   tela_add_test(cpu regressions_v0518 tests/cpu/models/regressions_v0518.cpp tela_qwen3vl tela_cli_support)
   add_dependencies(test_regressions_v0518 tela-cli)
   tela_add_test(cpu convrot_quant_ssot tests/cpu/kernels/convrot_quant_ssot.cpp tela_common)
@@ -916,7 +999,6 @@ if(TELA_TESTS)
   tela_add_test(cpu relayvsr_probe_and_validation tests/cpu/models/relayvsr_probe_and_validation.cpp tela_relayvsr)
   tela_add_test(cpu relayvsr_schedule_and_rope tests/cpu/models/relayvsr_schedule_and_rope.cpp tela_relayvsr)
   tela_add_test(cpu upscaler_cli_and_policy tests/cpu/cli/upscaler_cli_and_policy.cpp tela_cli_support)
-  tela_add_test(cpu residency tests/cpu/gpu/residency.cpp tela_memory_plan_host tela_core)
   tela_add_test(cpu release_matrix tests/cpu/engine/release_matrix.cpp tela_engine tela_ideogram4 tela_seedvr2 tela_relayvsr tela_qwen3vl)
   tela_add_test(cpu health_residency tests/cpu/serve/health_residency.cpp tela_cli_support)
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/models/latent_upscaler_cpu.cpp tela_cli_support)
@@ -1005,9 +1087,7 @@ if(TELA_TESTS)
     c_abi_reentrant_preview_and_concurrent_tsan
     cli_combinations
     concurrency
-    core_admission
     core_duty
-    core_log
     core_oom_report
     core_os
     engine_interactions
@@ -1022,27 +1102,19 @@ if(TELA_TESTS)
     lora_universal
     model_blob_store
     model_nvfp4_cache
-    nvml_fault
     pinned_reserved_ledger
     regressions_v0518
     serve_auth
     serve_routes_model_and_virtual_clock
     stack_headroom
     streaming_video_io
-    tokenizer_cpu_topology_cgroup
-    tokenizer_encode_pool_threads_matrix
-    tokenizer_encode_pool_tsan_torture
-    tokenizer_gemma
-    tokenizer_sp_parallel_oracle
     upscaler_cli_and_policy
-    wsl2_wddm_matrix
     PROPERTIES LABELS "cpu;mt"
   )
 
   set_tests_properties(
     cli_combinations
     concurrency
-    core_admission
     core_duty
     core_oom_report
     engine_interactions
@@ -1058,7 +1130,6 @@ if(TELA_TESTS)
     serve_auth
     serve_routes_model_and_virtual_clock
     streaming_video_io
-    tokenizer_cpu_topology_cgroup
     PROPERTIES RUN_SERIAL TRUE
   )
 
@@ -1226,4 +1297,5 @@ if(TELA_TESTS)
   tela_add_test(l1 vae_blend_per_batch tests/l1/vae_blend_per_batch.cu tela_h3_video_vae)
   tela_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp tela_wan_vae)
   tela_add_test(l1 h3_latent_upscaler_parity tests/l1/latent_upscaler_parity.cpp tela_h3_latent_upscaler)
+  endif() # TELA_ENABLE_CUDA
 endif()

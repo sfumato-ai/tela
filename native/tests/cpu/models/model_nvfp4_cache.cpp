@@ -291,7 +291,7 @@ void test_dead_pid_tmp_sweep(const fs::path& dir) {
   write_bytes(good_file, {4});
   write_bytes(non_pid, {5});
 
-  const std::size_t swept = quant::sweep_stale_temps(cache_dir);
+  const std::size_t swept = os::sweep_stale_temps(cache_dir);
   require(swept == 2, "must sweep exactly 2 dead-PID .tmp files, got " + std::to_string(swept));
   require(!fs::exists(dead_seq) && !fs::exists(dead_legacy), "dead-PID .tmp orphans must be deleted");
   require(fs::exists(alive_tmp), "alive-PID .tmp file must NOT be deleted");

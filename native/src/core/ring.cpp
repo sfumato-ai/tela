@@ -25,9 +25,16 @@ std::size_t align_page_checked(std::size_t bytes) {
   return (bytes + page - 1) / page * page;
 }
 
+void emit_pin_note(const char* perf_key, const char* reason) {
+  if (!perf_key) return;
+  const std::string_view key(perf_key);
+  if (key == "heap_host_pageable") perf::state().note("heap_host_pageable", reason);
+  else if (key == "layer_table_pin") perf::state().note("layer_table_pin", reason);
+  else perf::state().note("host_pin_pageable", reason);
+}
+
 void note_pin_exhausted(const char* perf_key, const admission::Exhausted& e) {
-  if (perf_key)
-    perf::state().note(perf_key, e.resource.kind == admission::ResourceKind::pin ? "cudaHostRegister_fallback" : "low_host_ram");
+  emit_pin_note(perf_key, e.resource.kind == admission::ResourceKind::pin ? "cudaHostRegister_fallback" : "low_host_ram");
 }
 
 struct PinRegisterFailed {};
@@ -190,7 +197,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
     try { commit(start, span); }
     catch (const admission::Exhausted& e) { note_pin_exhausted(perf_key, e); return false; }
   } else if (!commit_grant_) {
-    if (perf_key) perf::state().note(perf_key, "low_host_ram");
+    emit_pin_note(perf_key, "low_host_ram");
     return false;
   }
 
@@ -250,7 +257,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
   try {
     pin_grant.back([&] { register_host_range(data_ + start, span, new_slices, slice_bytes); });
   } catch (const PinRegisterFailed&) {
-    if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
+    emit_pin_note(perf_key, "cudaHostRegister_fallback");
     rollback_old();
     return false;
   }

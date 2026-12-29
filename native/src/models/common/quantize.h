@@ -82,8 +82,6 @@ std::optional<Safetensors> try_open_nvfp4_cache(const std::filesystem::path& cac
                                                 std::string_view probe_layer,
                                                 std::span<const std::string_view> candidate_roots);
 
-std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::string_view log_tag = "nvfp4") noexcept;
-
 struct ComfyQuantSpec {
   std::string format;
   std::optional<bool> convrot;

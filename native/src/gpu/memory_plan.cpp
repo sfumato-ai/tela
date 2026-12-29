@@ -1,5 +1,6 @@
 #include "gpu/memory_plan.h"
 
+#include "core/capacity_host.h"
 #include "core/checked.h"
 
 #include <algorithm>
@@ -300,6 +301,15 @@ void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::H
       double(reserve) / k_gib, double(mem.total_bytes) / k_gib,
       budget_cap_bytes > 0 ? std::format(", --ram-budget={:.2f} GiB", double(budget_cap_bytes) / k_gib) : std::string{},
       fit.is_ownership ? "" : "or ", fit.is_ownership ? ", or raise --ram-budget" : ""));
+}
+
+void require_host_memory(std::size_t need_bytes, std::string_view label, HostFitCredit credit) {
+  if (need_bytes == 0) return;
+  if (!credit.skip_ledger_refresh) cuda::refresh_host_memory();
+  const os::HostCapacity cap = os::host_capacity();
+  const Snapshot live = snapshot_from_balance(cuda::memory_ledger().snapshot());
+  verify_host_fit(need_bytes, label, cap.memory, cap.budget_cap_bytes, &live, cap.cgroup_available_bytes,
+                  os::process_private_rss_bytes(), credit);
 }
 
 }  // namespace tela::gpu

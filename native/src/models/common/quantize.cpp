@@ -5,6 +5,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/safetensors_cuda.h"
 #include "core/sha256.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/nvfp4_format.h"
@@ -87,24 +88,6 @@ std::string read_interior_probes(const std::filesystem::path& path) {
     out.append(buf);
   }
   return out;
-}
-
-bool parse_u64(std::string_view sv, std::uint64_t& out) {
-  if (sv.empty()) return false;
-  const auto [end, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
-  return ec == std::errc{} && end == sv.data() + sv.size();
-}
-
-std::optional<std::uint64_t> parse_tmp_pid(std::string_view filename) {
-  constexpr std::string_view k_marker = ".tmp.";
-  const std::size_t pos = filename.rfind(k_marker);
-  if (pos == std::string_view::npos) return std::nullopt;
-  const std::string_view rest = filename.substr(pos + k_marker.size());
-  const std::size_t dot = rest.find('.');
-  std::uint64_t pid = 0, seq = 0;
-  if (dot != std::string_view::npos && !parse_u64(rest.substr(dot + 1), seq)) return std::nullopt;
-  if (!parse_u64(dot == std::string_view::npos ? rest : rest.substr(0, dot), pid) || pid == 0) return std::nullopt;
-  return pid;
 }
 
 bool matches_probe_layer(const Safetensors& file, Format format, std::string_view root, std::string_view probe_layer) {
@@ -279,22 +262,6 @@ std::optional<Safetensors> try_open_nvfp4_cache(const std::filesystem::path& cac
     detail::unlink_corrupt_cache("nvfp4", cache_path, err.what());
     return std::nullopt;
   }
-}
-
-std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::string_view log_tag) noexcept {
-  std::error_code ec;
-  if (cache_dir.empty() || !std::filesystem::is_directory(cache_dir, ec) || ec) return 0;
-  std::size_t removed = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(cache_dir, ec)) {
-    if (ec) break;
-    std::error_code file_ec;
-    if (!entry.is_regular_file(file_ec) || file_ec) continue;
-    const auto pid_opt = parse_tmp_pid(entry.path().filename().string());
-    if (!pid_opt || os::is_process_alive(*pid_opt)) continue;
-    if (std::filesystem::remove(entry.path(), file_ec) && !file_ec) ++removed;
-  }
-  if (removed > 0) log(log_tag, std::format("swept {} stale orphan .tmp file(s) from {}", removed, cache_dir.string()));
-  return removed;
 }
 
 namespace {

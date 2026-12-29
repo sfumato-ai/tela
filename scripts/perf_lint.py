@@ -44,6 +44,7 @@ LAYER_BOUNDARY_DIRS = (
 )
 RAW_SM_DISPATCH_ALLOWED_FILES = {
     "native/src/gpu/profile.cpp",
+    "native/src/gpu/profile_host.cpp",
     "native/src/kernels/linear/blas.cpp",
 }
 RAW_MEM_GET_INFO_ALLOWED_PREFIXES = ("native/src/core/",)

@@ -784,7 +784,7 @@ struct PackedLayerCache {
       const fs::path dir = spec.path.parent_path();
       fs::create_directories(dir, ec);
       if (ec || !fs::is_directory(dir, ec)) return std::nullopt;
-      quant::sweep_stale_temps(dir, spec.tag);
+      os::sweep_stale_temps(dir, spec.tag);
       const auto sp = fs::space(dir, ec);
       if (ec || sp.available < k_cache_free_headroom_bytes || sp.available - k_cache_free_headroom_bytes < total)
         return std::nullopt;
@@ -2136,13 +2136,13 @@ void export_w4a8(const fs::path& checkpoint, const fs::path& out_path, cudaStrea
         if (!has_smooth) out_w.smooth_scale = nullptr;
         const auto raw =
             calibrator.calibrate_layer(d_w_fp32, x_rms_ptr, sp.rows, sp.cols, layer * 4 + pi, out_w, stream);
-        writer.write_dev(raw.q_weight, std::size_t(sp.rows) * (sp.cols / 2), stream);
-        writer.write_dev(raw.w_scale_nk, std::size_t(sp.rows) * (sp.cols / opts.group_size) * sizeof(__half), stream);
+        write_dev(writer, raw.q_weight, std::size_t(sp.rows) * (sp.cols / 2), stream);
+        write_dev(writer, raw.w_scale_nk, std::size_t(sp.rows) * (sp.cols / opts.group_size) * sizeof(__half), stream);
         if (opts.rank > 0) {
-          writer.write_dev(raw.lora_up, std::size_t(sp.rows) * opts.rank * sizeof(__nv_bfloat16), stream);
-          writer.write_dev(raw.lora_down_raw, std::size_t(opts.rank) * sp.cols * sizeof(__nv_bfloat16), stream);
+          write_dev(writer, raw.lora_up, std::size_t(sp.rows) * opts.rank * sizeof(__nv_bfloat16), stream);
+          write_dev(writer, raw.lora_down_raw, std::size_t(opts.rank) * sp.cols * sizeof(__nv_bfloat16), stream);
         }
-        if (has_smooth) writer.write_dev(raw.smooth_scale, std::size_t(sp.cols) * sizeof(__nv_bfloat16), stream);
+        if (has_smooth) write_dev(writer, raw.smooth_scale, std::size_t(sp.cols) * sizeof(__nv_bfloat16), stream);
       }
     }
     log_export_progress("text_w4a8", layer, cfg.layers, t0);
@@ -2260,9 +2260,9 @@ void export_nvfp4(const fs::path& checkpoint, const fs::path& out_path, cudaStre
       const linear::Weight out_w = linear::nvfp4::place_weight(d_nvfp4, sp.rows, sp.cols, hadamard, false);
       linear::nvfp4::quantize_weight(d_f32, out_w, stream, search_4over6);
       linear::nvfp4::unpack_weight_scales(out_w.block_scale, d_scales_lin, sp.rows, sp.cols, stream);
-      writer.write_dev(out_w.codes, std::size_t(sp.rows) * (sp.cols / 2), stream);
-      writer.write_dev(d_scales_lin, std::size_t(sp.rows) * (sp.cols / linear::nvfp4::k_block_elems), stream);
-      writer.write_dev(out_w.scale, sizeof(float), stream);
+      write_dev(writer, out_w.codes, std::size_t(sp.rows) * (sp.cols / 2), stream);
+      write_dev(writer, d_scales_lin, std::size_t(sp.rows) * (sp.cols / linear::nvfp4::k_block_elems), stream);
+      write_dev(writer, out_w.scale, sizeof(float), stream);
     }
     log_export_progress("text_nvfp4", layer, cfg.layers, t0);
   }

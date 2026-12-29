@@ -6,7 +6,7 @@
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
-#include "core/spill_file.h"
+#include "core/spill_file_cuda.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"

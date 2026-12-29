@@ -20,6 +20,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
+#include "core/spill_file_cuda.h"
 
 namespace tela {
 
@@ -671,7 +672,7 @@ void Heap::spill_device_range(std::size_t offset, std::size_t bytes, const void*
   std::vector<StagedSpan> staged;
   staged.reserve(unborrowed.size());
   for (const auto& [rel_off, span_bytes] : unborrowed) {
-    SpillRange spilled = session.write_device(base_dev + rel_off, span_bytes, stream, *uploader_);
+    SpillRange spilled = write_device(session, base_dev + rel_off, span_bytes, stream, *uploader_);
     staged.push_back({offset + rel_off, std::move(spilled)});
   }
   borrowed_.reserve(borrowed_.size() + staged.size());
