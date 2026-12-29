@@ -469,8 +469,15 @@ jobs:
           PY=$(command -v python3 || command -v python)
           "$PY" scripts/premerge_gate.py --step ctest-cpu --build build
           cg_bin="$(cygpath -u "$RUNNER_TEMP")/codec_gazer/bin"
-          doctor_json="$(PATH="${cg_bin}:$PATH" ./build/tela.exe doctor --json 2>/dev/null || true)"
+          set +e
+          doctor_json="$(PATH="${cg_bin}:$PATH" ./build/tela.exe doctor --json)"
+          doctor_rc=$?
+          set -e
           echo "$doctor_json"
+          if [[ "$doctor_rc" -ne 0 && "$doctor_rc" -ne 1 ]]; then
+            echo "error: tela.exe doctor --json exited unexpectedly with code $doctor_rc" >&2
+            exit "$doctor_rc"
+          fi
           grep -q '"codec_gazer": true' <<< "$doctor_json"
           grep -q '"cuda_toolkit": "13.4"' <<< "$doctor_json"
           grep -q '"l2_hints": true' <<< "$doctor_json"
