@@ -1,0 +1,7 @@
+# Tela Permanent Regression Seed Bank (Pillar 6)
+# Format: <runner> <seed_hex> <ticks_or_case> <issue_or_bug_id>
+# Auto-replayed on every PR by regression_seeds, planner_properties, and fuzz_corpus_replay.
+# Every fuzzer, property test, or GitHub regression appends 1 minimized seed line here forever.
+
+planner_properties 0x00005EED20261225 1000 baseline-planner-splitmix
+fuzz_corpus 0x0000000000000604 1 issue-604-serve-v2-http-multipart

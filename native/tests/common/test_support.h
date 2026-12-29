@@ -2,6 +2,7 @@
 
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/perf.h"
 
 #ifdef _WIN32
 #include <io.h>
@@ -15,11 +16,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -27,7 +31,72 @@
 #include <utility>
 #include <vector>
 
+namespace tela::test {
+
+inline constexpr int k_skip_code = 77;
+
+struct Failure : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+struct Skip : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+[[noreturn]] inline void fail_at(const char* file, int line, const std::string& msg) {
+  std::fprintf(stderr, "%s:%d: FAIL: %s\n", file, line, msg.c_str());
+  throw Failure(msg);
+}
+
+[[noreturn]] inline void skip_at(const char* file, int line, const std::string& msg) {
+  std::fprintf(stderr, "%s:%d: SKIP: %s\n", file, line, msg.c_str());
+  throw Skip(msg);
+}
+
+template <class T>
+std::string format_value(const T& val) {
+  std::ostringstream oss;
+  if constexpr (std::is_enum_v<T>) {
+    oss << static_cast<long long>(static_cast<std::underlying_type_t<T>>(val));
+  } else if constexpr (std::is_same_v<std::decay_t<T>, bool>) {
+    oss << (val ? "true" : "false");
+  } else if constexpr (requires(std::ostringstream& s, const T& v) { s << v; }) {
+    oss << val;
+  } else {
+    oss << "<unprintable>";
+  }
+  return oss.str();
+}
+
+inline void check_true(bool ok, const char* expr, const char* file, int line) {
+  if (!ok) fail_at(file, line, expr);
+}
+
+template <class A, class B>
+void check_eq(const A& lhs, const B& rhs, const char* lhs_expr, const char* rhs_expr,
+              const char* file, int line) {
+  if (!(lhs == rhs)) {
+    fail_at(file, line,
+            std::string(lhs_expr) + " == " + rhs_expr + " (got " + format_value(lhs) +
+                " vs " + format_value(rhs) + ")");
+  }
+}
+
+struct Timer {
+  std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+
+  double elapsed_s() const noexcept {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  }
+
+  double elapsed_ms() const noexcept { return elapsed_s() * 1e3; }
+};
+
+}  // namespace tela::test
+
 namespace check {
+
+inline constexpr int k_skip_code = ::tela::test::k_skip_code;
 
 struct Skip {
   std::string reason;
@@ -258,7 +327,12 @@ int run(const char* name, Body&& body) {
     return 0;
   } catch (const Skip& skip) {
     std::printf("%s skipped: %s\n", name, skip.reason.c_str());
-    return 77;
+    return k_skip_code;
+  } catch (const ::tela::test::Skip& skip) {
+    std::printf("%s skipped: %s\n", name, skip.what());
+    return k_skip_code;
+  } catch (const ::tela::test::Failure&) {
+    return 1;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "%s FAILED: %s\n", name, error.what());
     return 1;
@@ -266,3 +340,154 @@ int run(const char* name, Body&& body) {
 }
 
 }  // namespace check
+
+namespace tela::test {
+
+using TempDir = ::check::TempDir;
+
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) {
+    const std::string prev = tela::os::env_var(name);
+    if (!prev.empty()) {
+      had_prev_ = true;
+      prev_ = prev;
+    }
+    if (value != nullptr) {
+      tela::os::set_env(name, value);
+    } else {
+      tela::os::unset_env(name);
+    }
+  }
+
+  ~ScopedEnv() noexcept {
+    if (had_prev_) {
+      tela::os::set_env(name_.c_str(), prev_.c_str());
+    } else {
+      tela::os::unset_env(name_.c_str());
+    }
+  }
+
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+ private:
+  std::string name_;
+  std::string prev_;
+  bool had_prev_ = false;
+};
+
+inline void write_text_file(const std::filesystem::path& path, std::string_view text) {
+  ::check::write_text(path, text);
+}
+
+inline std::size_t perf_note_count(std::string_view tag) {
+  return tela::perf::state().snapshot().note_count(tag);
+}
+
+inline std::string perf_note_reason(std::string_view tag) {
+  return tela::perf::state().snapshot().note_reason(tag);
+}
+
+inline std::string escape_json_str(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char ch : s) {
+    if (ch == '\\' || ch == '"') {
+      out.push_back('\\');
+      out.push_back(static_cast<char>(ch));
+    } else if (ch == '\n') {
+      out += "\\n";
+    } else if (ch == '\r') {
+      out += "\\r";
+    } else if (ch == '\t') {
+      out += "\\t";
+    } else if (ch < 0x20u) {
+      char buf[7];
+      std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+      out += buf;
+    } else {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  return out;
+}
+
+inline void emit_matrix_ledger(std::string_view test_name, std::string_view axis,
+                               std::string_view item, std::string_view cell,
+                               bool is_positive, std::string_view proof_kind,
+                               int assertions_passed = 1) {
+  const std::string dir = tela::os::env_var("TELA_MATRIX_LEDGER_DIR");
+  if (dir.empty()) return;
+  static std::mutex ledger_mu;
+  std::lock_guard lock(ledger_mu);
+  std::error_code ec;
+  const std::filesystem::path root = tela::parse::path_from_utf8(dir);
+  std::filesystem::create_directories(root, ec);
+  const std::string fname =
+      std::string(test_name) + "." + std::to_string(tela::os::process_id()) + ".jsonl";
+  std::ofstream out(root / fname, std::ios::binary | std::ios::app);
+  if (!out.good()) return;
+  out << "{\"assertions_passed\":" << (assertions_passed < 1 ? 1 : assertions_passed)
+      << ",\"axis\":\"" << escape_json_str(axis) << "\",\"cell\":\"" << escape_json_str(cell)
+      << "\",\"item\":\"" << escape_json_str(item) << "\",\"mode\":\""
+      << (is_positive ? "positive" : "negative") << "\",\""
+      << (is_positive ? "oracle_kind" : "rejection_kind") << "\":\""
+      << escape_json_str(proof_kind) << "\"}\n";
+}
+
+template <class Fn>
+int run(const char* suite_name, Fn&& fn) {
+  try {
+    const Timer t;
+    fn();
+    std::printf("%s: PASS (%.2f ms)\n", suite_name, t.elapsed_ms());
+    return EXIT_SUCCESS;
+  } catch (const Skip&) {
+    return k_skip_code;
+  } catch (const ::check::Skip& skip) {
+    std::printf("%s skipped: %s\n", suite_name, skip.reason.c_str());
+    return k_skip_code;
+  } catch (const Failure&) {
+    return EXIT_FAILURE;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "%s: UNCAUGHT EXCEPTION: %s\n", suite_name, e.what());
+    return EXIT_FAILURE;
+  }
+}
+
+}  // namespace tela::test
+
+#define TELA_TEST_SKIP(msg) ::tela::test::skip_at(__FILE__, __LINE__, (msg))
+
+#define TELA_TEST_CHECK(...) \
+  ::tela::test::check_true(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__)
+
+#define TELA_TEST_EQ(lhs, rhs) \
+  ::tela::test::check_eq((lhs), (rhs), #lhs, #rhs, __FILE__, __LINE__)
+
+#define TELA_TEST_NEAR(lhs, rhs, tol)                                                       \
+  do {                                                                                      \
+    const double _a = static_cast<double>(lhs);                                             \
+    const double _b = static_cast<double>(rhs);                                             \
+    const double _t = static_cast<double>(tol);                                             \
+    if (!(std::fabs(_a - _b) <= _t)) {                                                      \
+      std::ostringstream _oss;                                                              \
+      _oss << "|" << #lhs << " - " << #rhs << "| <= " << #tol                               \
+           << " (got " << _a << " vs " << _b << ", diff " << std::fabs(_a - _b) << ")";     \
+      ::tela::test::fail_at(__FILE__, __LINE__, _oss.str());                                \
+    }                                                                                       \
+  } while (false)
+
+#define TELA_TEST_THROWS(stmt, ExcType)                                                     \
+  do {                                                                                      \
+    bool _caught = false;                                                                   \
+    try {                                                                                   \
+      stmt;                                                                                 \
+    } catch (const ExcType&) {                                                              \
+      _caught = true;                                                                       \
+    }                                                                                       \
+    if (!_caught) {                                                                         \
+      ::tela::test::fail_at(__FILE__, __LINE__, "expected " #ExcType " from: " #stmt);      \
+    }                                                                                       \
+  } while (false)
