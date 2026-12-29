@@ -1279,6 +1279,50 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
   return out;
 }
 
+// The piece layout is the vision tower first and then one per language layer, so a ring over a
+// contiguous slice reaches both halves; `lm_piece_offset` is what a layer index has to skip.
+struct WeightFeed {
+  std::unique_ptr<Pieces> pieces;
+  std::unique_ptr<Ring> ring;
+  int lm_piece_offset = 0;
+};
+
+WeightFeed run_vision_stage(const Encoder& e, const Stack& s, const PassPlan& plan, const VisionOut& vout,
+                             std::byte* ring_device, void* vision_scratch, int lm_layers, cudaStream_t stream) {
+  const Config& cfg = e.cfg;
+  const int v_pieces = e.host.vision_piece_count;
+  const bool has_vision = !s.spans.empty();
+  const auto copies_begin = e.host.pieces.copies.begin();
+
+  WeightFeed out;
+  out.lm_piece_offset = has_vision ? v_pieces : 0;
+  if (!e.host.is_pinned()) {
+    out.lm_piece_offset = v_pieces;
+    if (!has_vision) return out;
+    if (!e.uploader) e.uploader = std::make_unique<PinnedUploader>("text_layer_unpinned");
+    PinnedUploader::DrainGuard v_drain(*e.uploader);
+    Pieces v_only{{copies_begin, copies_begin + v_pieces}, e.host.pieces.slot_bytes};
+    Ring v_ring(v_only, plan.ring_slots, ring_device, stream, e.uploader.get());
+    v_ring.prefetch();
+    run_vision_pieces(v_ring, cfg, v_pieces, s.spans, vision_scratch, vout, plan.max_vision_patches, stream);
+    return out;
+  }
+  if (plan.ring_slots == 0) {
+    out.lm_piece_offset = v_pieces;
+    return out;
+  }
+
+  const int first = has_vision ? 0 : v_pieces;
+  const int count = (has_vision ? v_pieces : 0) + lm_layers;
+  out.pieces = std::make_unique<Pieces>(
+      Pieces{{copies_begin + first, copies_begin + first + count}, e.host.pieces.slot_bytes});
+  out.ring = std::make_unique<Ring>(*out.pieces, plan.ring_slots, ring_device, stream);
+  out.ring->prefetch();
+  if (has_vision)
+    run_vision_pieces(*out.ring, cfg, v_pieces, s.spans, vision_scratch, vout, plan.max_vision_patches, stream);
+  return out;
+}
+
 PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows,
                  std::vector<__nv_bfloat16>& prefix_kv, bool need_kv, bool apply_final_norm, cudaStream_t stream) {
   const Config& cfg = e.cfg;
@@ -1316,37 +1360,8 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   }
 
   const VisionOut vout{bf(Layout::merged), {bf(Layout::ds0), bf(Layout::ds1), bf(Layout::ds2), nullptr}};
-  std::unique_ptr<Ring> pinned_ring;
-  std::unique_ptr<Pieces> lm_only_pieces;
-  int lm_piece_offset = e.host.vision_piece_count;
-  if (s.spans.empty()) {
-    if (e.host.is_pinned()) {
-      if (e.host.vision_piece_count > 0) {
-        lm_only_pieces = std::make_unique<Pieces>(
-            Pieces{{e.host.pieces.copies.begin() + e.host.vision_piece_count, e.host.pieces.copies.end()},
-                   e.host.pieces.slot_bytes});
-        pinned_ring = std::make_unique<Ring>(*lm_only_pieces, plan.ring_slots, at(Layout::ring), stream);
-      } else {
-        pinned_ring = std::make_unique<Ring>(e.host.pieces, plan.ring_slots, at(Layout::ring), stream);
-      }
-      pinned_ring->prefetch();
-      lm_piece_offset = 0;
-    }
-  } else if (e.host.is_pinned()) {
-    pinned_ring = std::make_unique<Ring>(e.host.pieces, plan.ring_slots, at(Layout::ring), stream);
-    pinned_ring->prefetch();
-    run_vision_pieces(*pinned_ring, cfg, e.host.vision_piece_count, s.spans, at(Layout::vision_scratch), vout,
-                      plan.max_vision_patches, stream);
-  } else {
-    if (!e.uploader) e.uploader = std::make_unique<PinnedUploader>("text_layer_unpinned");
-    PinnedUploader::DrainGuard v_drain(*e.uploader);
-    Pieces v_only{{e.host.pieces.copies.begin(), e.host.pieces.copies.begin() + e.host.vision_piece_count},
-                  e.host.pieces.slot_bytes};
-    Ring v_ring(v_only, plan.ring_slots, at(Layout::ring), stream, e.uploader.get());
-    v_ring.prefetch();
-    run_vision_pieces(v_ring, cfg, e.host.vision_piece_count, s.spans, at(Layout::vision_scratch), vout,
-                      plan.max_vision_patches, stream);
-  }
+  WeightFeed feed =
+      run_vision_stage(e, s, plan, vout, at(Layout::ring), at(Layout::vision_scratch), cfg.layers, stream);
 
   std::vector<__nv_bfloat16> ds1_host, ds2_host;
   if (plan.offload_ds12 && !s.vision.empty()) {
@@ -1376,7 +1391,7 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
     scatter(Scatter::copy, h_ptr, vout.merged, vision, int(s.vision.size()), cfg.hidden, stream);
 
   run_lm_layers(e, arena, l, s, cached_rows, plan, vout, segments, vision, s.capture_saliency ? &cap : nullptr,
-                ds1_host, ds2_host, pinned_ring, lm_piece_offset, cfg.layers, stream, [](int) {});
+                ds1_host, ds2_host, feed.ring, feed.lm_piece_offset, cfg.layers, stream, [](int) {});
   return readback_pass_outputs(e, arena, l, s, cached_rows, cap, prefix_kv, need_kv, apply_final_norm, stream);
 }
 
@@ -1729,19 +1744,52 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
          measure_pass_workspace(cfg, rows, vision_rows, patches, cached_rows, p, lm_work);
 }
 
-std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStream_t stream) {
-  if (batch.ids.empty()) return {};
-  if (e.nvfp4_mode == Nvfp4Mode::bf16_dequant)
-    perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
-  if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
+namespace {
+
+// The row layout gives a picture's rows its patches and never a token embedding, so both
+// single-segment entry points claim the vision rows before they read any embedding.
+Stack stack_for(Encoder& e, std::string_view who, std::span<const std::int32_t> ids,
+                std::span<const float> positions, std::span<const Picture> pictures, std::span<const Grid> grids,
+                std::span<const std::pair<int, int>> vision_spans, std::vector<std::uint8_t>& is_vision) {
   const Config& cfg = e.cfg;
-  const int rows = int(batch.ids.size());
-  if (batch.pictures.size() != batch.grids.size() || batch.pictures.size() != batch.vision_spans.size()) {
-    throw std::invalid_argument("text_encoder::encode: pictures, grids, and vision_spans sizes must match");
+  const auto fail = [&](std::string_view what) {
+    return std::invalid_argument(std::string("text_encoder::") + std::string(who) + ": " + std::string(what));
+  };
+  const int rows = int(ids.size());
+  if (pictures.size() != grids.size() || pictures.size() != vision_spans.size())
+    throw fail("pictures, grids, and vision_spans sizes must match");
+
+  Stack s;
+  s.rows = rows;
+  s.prefix_rows = 0;
+  s.segments = {0, rows};
+  is_vision.assign(std::size_t(rows), 0);
+  for (std::size_t i = 0; i < pictures.size(); ++i) {
+    const auto [begin, end] = vision_spans[i];
+    const Grid& g = grids[i];
+    if (begin < 0 || begin > end || end > rows) throw fail("vision span out of bounds");
+    if (g.h <= 0 || g.w <= 0 || (g.h % cfg.spatial_merge) != 0 || (g.w % cfg.spatial_merge) != 0)
+      throw fail("invalid vision grid");
+    const int expected = (g.h / cfg.spatial_merge) * (g.w / cfg.spatial_merge);
+    if (end - begin != expected) throw fail("vision span length != merged grid count");
+    s.spans.push_back({pictures[i], pictures[i], g});
+    for (int r = begin; r < end; ++r) {
+      if (is_vision[std::size_t(r)]) throw fail("overlapping vision spans");
+      is_vision[std::size_t(r)] = 1;
+      s.vision.push_back(r);
+    }
+  }
+
+  EmbedReader embeds(e);
+  s.text.reserve(std::size_t(rows) - s.vision.size());
+  for (int r = 0; r < rows; ++r) {
+    if (is_vision[std::size_t(r)]) continue;
+    s.text.push_back(r);
+    embeds.append_row(ids[std::size_t(r)], s.embeds);
   }
 
   std::vector<float> default_positions;
-  std::span<const float> pos_span = batch.positions;
+  std::span<const float> pos_span = positions;
   if (pos_span.empty()) {
     default_positions.resize(std::size_t(3) * rows);
     for (int axis = 0; axis < 3; ++axis) {
@@ -1749,41 +1797,23 @@ std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStrea
     }
     pos_span = default_positions;
   } else if (pos_span.size() != std::size_t(3) * rows) {
-    throw std::invalid_argument("text_encoder::encode: positions length must equal 3 * rows");
-  }
-
-  Stack s;
-  s.rows = rows;
-  s.prefix_rows = 0;
-  s.segments = {0, rows};
-  std::vector<std::uint8_t> is_vision(std::size_t(rows), 0);
-  for (std::size_t i = 0; i < batch.pictures.size(); ++i) {
-    const auto [begin, end] = batch.vision_spans[i];
-    const Grid& g = batch.grids[i];
-    if (begin < 0 || begin > end || end > rows)
-      throw std::invalid_argument("text_encoder::encode: vision span out of bounds");
-    if (g.h <= 0 || g.w <= 0 || (g.h % cfg.spatial_merge) != 0 || (g.w % cfg.spatial_merge) != 0)
-      throw std::invalid_argument("text_encoder::encode: invalid vision grid");
-    const int expected = (g.h / cfg.spatial_merge) * (g.w / cfg.spatial_merge);
-    if (end - begin != expected)
-      throw std::invalid_argument("text_encoder::encode: vision span length != merged grid count");
-    s.spans.push_back({batch.pictures[i], batch.pictures[i], g});
-    for (int r = begin; r < end; ++r) {
-      if (is_vision[std::size_t(r)])
-        throw std::invalid_argument("text_encoder::encode: overlapping vision spans");
-      is_vision[std::size_t(r)] = 1;
-      s.vision.push_back(r);
-    }
-  }
-
-  EmbedReader embeds(e);
-  for (int r = 0; r < rows; ++r) {
-    if (!is_vision[std::size_t(r)]) {
-      s.text.push_back(r);
-      embeds.append_row(batch.ids[std::size_t(r)], s.embeds);
-    }
+    throw fail("positions length must equal 3 * rows");
   }
   s.rope = rope(pos_span, rows, cfg);
+  return s;
+}
+
+}  // namespace
+
+std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStream_t stream) {
+  if (batch.ids.empty()) return {};
+  if (e.nvfp4_mode == Nvfp4Mode::bf16_dequant)
+    perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
+  if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
+  const int rows = int(batch.ids.size());
+  std::vector<std::uint8_t> is_vision;
+  const Stack s = stack_for(e, "encode", batch.ids, batch.positions, batch.pictures, batch.grids,
+                            batch.vision_spans, is_vision);
 
   std::vector<__nv_bfloat16> empty_kv;
   PassOut pass = run_pass(e, e.arena, s, 0, empty_kv, false, batch.apply_final_norm, stream);
@@ -1822,30 +1852,14 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
   if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
 
   const int rows = int(batch.ids.size());
-  std::vector<float> default_positions;
-  std::span<const float> pos_span = batch.positions;
-  if (pos_span.empty()) {
-    default_positions.resize(std::size_t(3) * rows);
-    for (int axis = 0; axis < 3; ++axis) {
-      for (int r = 0; r < rows; ++r) default_positions[std::size_t(axis) * rows + r] = float(r);
-    }
-    pos_span = default_positions;
-  } else if (pos_span.size() != std::size_t(3) * rows) {
-    throw std::invalid_argument("text_encoder::encode_taps: positions length must equal 3 * rows");
-  }
+  std::vector<std::uint8_t> is_vision;
+  const Stack s = stack_for(e, "encode_taps", batch.ids, batch.positions, batch.pictures, batch.grids,
+                            batch.vision_spans, is_vision);
+  if (!s.spans.empty() && e.host.vision_piece_count == 0)
+    throw std::runtime_error("text_encoder::encode_taps: vision inputs provided but vision tower is not loaded");
 
-  Stack s;
-  s.rows = rows;
-  s.prefix_rows = 0;
-  s.segments = {0, rows};
-  s.text.reserve(static_cast<std::size_t>(rows));
-  EmbedReader embeds(e);
-  for (int r = 0; r < rows; ++r) {
-    s.text.push_back(r);
-    embeds.append_row(batch.ids[static_cast<std::size_t>(r)], s.embeds);
-  }
-  s.rope = rope(pos_span, rows, cfg);
-
+  int total_patches = 0;
+  for (const Span& sp : s.spans) total_patches += sp.grid.h * sp.grid.w;
   const int layer_limit = batch.tap_layers.back() + 1;
   const std::size_t cap_bytes = resolve_vram_budget(e.vram_budget);
 
@@ -1912,10 +1926,10 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
     }
   };
 
-  const bool use_lm_vram = try_populate_lm_vram();
+  const bool use_lm_vram = s.spans.empty() && try_populate_lm_vram();
   const std::size_t usable = query_text_usable_bytes(e.arena.capacity(), cap_bytes);
-  PassPlan plan = make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, s.rows, 0, 0, 0, 1, false, usable,
-                                 e.nvfp4_mode);
+  PassPlan plan = make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, s.rows, int(s.vision.size()),
+                                 total_patches, 0, 1, false, usable, e.nvfp4_mode);
   if (use_lm_vram) plan.ring_slots = 0;
   const Layout l = lay_out(e, s, 0, plan, batch.apply_final_norm_on_last);
   if (e.arena.capacity() < l.placed.peak || (cap_bytes > 0 && e.arena.capacity() > l.placed.peak)) {
@@ -1923,26 +1937,35 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
   }
   const auto at = [&](int id) { return e.arena.at(l.placed.offsets[id]); };
 
+  const auto bf = [&](int id) { return reinterpret_cast<__nv_bfloat16*>(at(id)); };
+
   Bump idx = Bump::over(at(Layout::indices), l.slots[Layout::indices].bytes);
   const auto* segments = upload(s.segments, idx.alloc<std::int32_t>(s.segments.size()), stream);
   const auto* text = upload(s.text, idx.alloc<std::int32_t>(s.text.size()), stream);
+  const auto* vision = upload(s.vision, idx.alloc<std::int32_t>(s.vision.size()), stream);
 
-  std::unique_ptr<Ring> pinned_ring;
-  std::unique_ptr<Pieces> lm_only_pieces;
-  int lm_piece_offset = e.host.vision_piece_count;
-  if (!use_lm_vram && e.host.is_pinned()) {
-    const auto begin_it = e.host.pieces.copies.begin() + e.host.vision_piece_count;
-    lm_only_pieces = std::make_unique<Pieces>(
-        Pieces{{begin_it, begin_it + layer_limit}, e.host.pieces.slot_bytes});
-    pinned_ring = std::make_unique<Ring>(*lm_only_pieces, plan.ring_slots, at(Layout::ring), stream);
-    pinned_ring->prefetch();
-    lm_piece_offset = 0;
+  const VisionOut vout{bf(Layout::merged), {bf(Layout::ds0), bf(Layout::ds1), bf(Layout::ds2), nullptr}};
+  WeightFeed feed =
+      run_vision_stage(e, s, plan, vout, at(Layout::ring), at(Layout::vision_scratch), layer_limit, stream);
+
+  std::vector<__nv_bfloat16> ds1_host, ds2_host;
+  if (plan.offload_ds12 && !s.vision.empty()) {
+    const std::size_t elems = std::size_t(s.vision.size()) * cfg.hidden;
+    ds1_host.resize(elems);
+    ds2_host.resize(elems);
+    CUDA_CHECK(cudaMemcpyAsync(ds1_host.data(), vout.deepstack[1], elems * sizeof(__nv_bfloat16),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ds2_host.data(), vout.deepstack[2], elems * sizeof(__nv_bfloat16),
+                               cudaMemcpyDeviceToHost, stream));
+    gpu::sync_download(stream);
   }
 
   auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
   auto* const bf16_stage = reinterpret_cast<__nv_bfloat16*>(at(Layout::lm_work));
   scatter(Scatter::copy, h_ptr, upload(s.embeds, at(Layout::embeds), stream), text, int(s.text.size()), cfg.hidden,
           stream);
+  if (!s.vision.empty())
+    scatter(Scatter::copy, h_ptr, vout.merged, vision, int(s.vision.size()), cfg.hidden, stream);
 
   const bool use_final_norm = batch.apply_final_norm_on_last && cfg.has_final_norm && !e.host.final_norm.empty();
   __nv_bfloat16* d_final_norm = nullptr;
@@ -1996,10 +2019,8 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
 
   std::vector<__nv_bfloat16> out(batch.tap_layers.size() * layer_elems);
   std::size_t tap_cursor = 0;
-  const VisionOut empty_vout{};
-  const std::vector<__nv_bfloat16> empty_ds;
-  run_lm_layers(e, e.arena, l, s, 0, plan, empty_vout, segments, nullptr, nullptr, empty_ds, empty_ds, pinned_ring,
-                lm_piece_offset, layer_limit, stream, [&](int layer) {
+  run_lm_layers(e, e.arena, l, s, 0, plan, vout, segments, vision, nullptr, ds1_host, ds2_host, feed.ring,
+                feed.lm_piece_offset, layer_limit, stream, [&](int layer) {
                   if (tap_cursor >= batch.tap_layers.size() || batch.tap_layers[tap_cursor] != layer) return;
                   __nv_bfloat16* tap_dst =
                       stage_taps_on_dev

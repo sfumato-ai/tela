@@ -330,6 +330,9 @@ struct TokenBatch {
 struct TapBatch {
   std::span<const std::int32_t> ids;
   std::span<const float> positions = {};
+  std::span<const Picture> pictures = {};
+  std::span<const Grid> grids = {};
+  std::span<const std::pair<int, int>> vision_spans = {};
   std::span<const int> tap_layers;
   bool apply_final_norm_on_last = false;
 };

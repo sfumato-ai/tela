@@ -562,6 +562,8 @@ void set(tela_engine& e, const char* const* options, int count) {
     select_device(next.device);
   }
 
+  if (!target->create)
+    throw std::runtime_error(std::string(target->name ? target->name : "?") + ": family registers no pipeline");
   std::shared_ptr<Pipeline> next_pipe = target->create();
   try {
     const CancelScope cancel_scope(e, next_pipe.get());

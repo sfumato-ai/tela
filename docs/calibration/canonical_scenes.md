@@ -41,6 +41,8 @@ All canonical inputs (ref images, guide/canvas videos, and locked `.txt` prompts
 | **H3-Image Pure T2I (`16.82 MP` · `3552×4736`)** | `ig_03_golden_hallway_t2i` (no `--ref`) | `303` |
 | **Viggle Remake** | La Dama Brooklyn Bridge (`dama_bridge_source_90f.mp4`) or official Viggle clips | `1489` |
 | **Inpainting & `--facefix`** | La Dama Ermine→Kitten (`dama_cafe_1mp_base.mp4`) or `small_face_2` / `face_small` | `42` |
+| **Qwen-Image 2.1 Reference Edit (`1.05 MP` · `1024×1024`)** | `ig_01_diner_cara`, `ig_02_matcha_cafe_cara`, `ig_03_golden_hallway_cara`, `ig_04_boutique_flash_cara` (`cara-face.png`, no `:size` suffix -- this family fits every ref itself) | `101` / `202` / `303` / `404` |
+| **Qwen-Image 2.1 Pure T2I (`1.05 MP` · `1024×1024`)** | `ig_03_golden_hallway_t2i` (no `--ref`) | `303` |
 
 ---
 
@@ -249,3 +251,38 @@ retention_analysis:
 detailed_description:
 [Shot 1] Candid vertical 24mm f/1.8 smartphone photograph of <Subject 1> seated at a small round weathered Carrara marble sidewalk café table in Milan during warm late-afternoon golden hour. She wears her exact crimson velvet square-necked bodice with slate-blue silk and brocade Renaissance sleeves, long black beaded necklace, and thin black horizontal forehead headband from <Picture 1>. She holds a small white porcelain Italian espresso cup with rich crema delicately in one hand while a calm, alert small white ermine with sleek white fur and a black-tipped tail sits perched gracefully beside her on the marble tabletop next to a porcelain saucer. Behind her rises a sunlit historic Milanese travertine stone arcade with warm golden reflections, wrought-iron bistro chairs, and softly blurred passersby across the cobblestone piazza. Warm directional golden-hour sunlight illuminates her cheek, velvet fabric pile, and the ermine's fine fur. Natural handheld smartphone optical depth of field, authentic natural skin pores and subtle eye catchlights, true-to-life candid color grading, zero studio polish, zero CGI look.
 ```
+
+---
+
+## Qwen-Image 2.1 Canonical Scenes (`1.05 MP` · `1024×1024`)
+
+Qwen-Image 2.1 reuses the locked **ref, prompt text and seed** of the five Cara H3-Image scenes above verbatim -- nothing here is a new prompt. Only what belongs to the family changes:
+
+- **Shared Flags:** `--checkpoint qwen_image_2.1_bf16.safetensors --size 1.05mp --frames 1`, which is the checkpoint's own `output_resolution=1024`, its forty-step schedule, and `true_cfg_scale=1.0`. There is no `:size` suffix on the ref: this family fits every reference to the output's area itself.
+- **Refs:** `--ref cara-face.png` for the four edits, no `--ref` for the T2I one.
+- **Prompt Files:** `canonical/prompts/05_ig_01_diner_cara_h3image.txt`, `06_…`, `07_…`, `08_…` and `09_ig_03_golden_hallway_t2i_h3image.txt`, read with `--prompt @<file>`.
+- **Seeds:** `101`, `202`, `303`, `404`, and `303` for the T2I scene.
+
+Two things to know when reading a Qwen-Image render of these prompts:
+
+- The locked prompts name the reference `<Picture 1>`, which is H3's label. This family writes its own `<image1>` label and vision block ahead of the prompt, so `<Picture 1>` reaches the text encoder as ordinary words. It is left verbatim rather than rewritten, because a rewritten prompt is no longer the locked one.
+- A render here is comparable across `tela` revisions and against the diffusers reference at the same seed, but **not** against an H3-Image render of the same scene: different model, different noise ordering, different resolution.
+
+---
+
+## Krea 2 Canonical Scenes (`1.05 MP` · `1024×1024`)
+
+Krea 2 reuses the locked **ref, prompt text and seed** of the same five Cara H3-Image scenes verbatim, exactly as Qwen-Image 2.1 does above -- nothing here is a new prompt. Only what belongs to the family changes:
+
+- **Shared Flags:** `--checkpoint krea2_turbo_bf16.safetensors --size 1.05mp --frames 1`. The turbo checkpoint is distilled, so its own defaults are eight steps and no guidance; `--cfg` stays at one.
+- **Refs:** `--ref cara-face.png` for the four edits, no `--ref` for the T2I one.
+- **Prompt Files:** `canonical/prompts/05_ig_01_diner_cara_h3image.txt`, `06_…`, `07_…`, `08_…` and `09_ig_03_golden_hallway_t2i_h3image.txt`, read with `--prompt @<file>`.
+- **Seeds:** `101`, `202`, `303`, `404`, and `303` for the T2I scene.
+- **Adapters:** `--lora <name>.safetensors:<strength>`, resolved under `<model root>/loras/`.
+
+Two things to know when reading a Krea 2 render of these prompts:
+
+- Whether the sigma ramp's shift is fixed or read off the token count is the one thing separating the base weights from the distilled ones, and the checkpoint does not say which it is. `--distilled` defaults to the turbo weights `tela` resolves by default; pointing `--checkpoint` at `krea2_raw_bf16.safetensors` without `--distilled=off` runs eight steps on a schedule meant for far more and leaves the image half-denoised.
+- Reference handling is this family's own: `--ref-boost` weights a reference's keys above everything else the image attends to, and `--ref-place` says whether it shares the target's rotary positions. Both default to what the published adapters were trained under (`1.0` and `aligned`), so a comparison that changes them is no longer a comparison against the reference implementation.
+
+A render here is comparable across `tela` revisions and against the diffusers reference at the same seed, but **not** against an H3-Image or Qwen-Image render of the same scene.

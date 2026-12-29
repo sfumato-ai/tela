@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -163,39 +164,47 @@ void test_probe_and_options() {
     require(!probe_arch(st).has_value(), "non-ideogram must not probe");
   }
 
-  const auto defs = option_defs();
-  bool saw_vae = false, saw_snapback = false, saw_canvas = false, saw_mask = false, saw_denoise = false,
-       saw_diff = false, saw_facefix = false;
-  for (const auto& d : defs) {
-    if (d.key == "vae") {
-      saw_vae = true;
-      require(d.http == engine::HttpPolicy::deny && d.kind == engine::OptionKind::model_asset, "vae policy");
-    } else if (d.key == "snapback") {
-      saw_snapback = true;
-      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::flag, "snapback policy");
-    } else if (d.key == "canvas") {
-      saw_canvas = true;
-      require(d.http == engine::HttpPolicy::upload_only && d.kind == engine::OptionKind::media_input &&
-                  d.role == engine::OptionRole::edit_canvas,
-              "canvas policy and role");
-    } else if (d.key == "mask") {
-      saw_mask = true;
-      require(d.http == engine::HttpPolicy::upload_only && d.kind == engine::OptionKind::media_input &&
-                  d.role == engine::OptionRole::edit_mask,
-              "mask policy and role");
-    } else if (d.key == "denoise") {
-      saw_denoise = true;
-      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::number, "denoise policy");
-    } else if (d.key == "diff-diffusion") {
-      saw_diff = true;
-      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::text, "diff-diffusion policy");
-    } else if (d.key == "facefix") {
-      saw_facefix = true;
-      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::flag, "facefix policy");
-    }
+  const engine::Family fam = family();
+  const auto resolved = [&](std::string_view key) {
+    const engine::OptionDef* d = engine::find_option(key, &fam);
+    require(d != nullptr, std::string("ideogram4 resolves --") + std::string(key));
+    return d;
+  };
+  {
+    const engine::OptionDef* d = resolved("vae");
+    require(d->http == engine::HttpPolicy::deny && d->kind == engine::OptionKind::model_asset, "vae policy");
   }
-  require(saw_vae && saw_snapback && saw_canvas && saw_mask && saw_denoise && saw_diff && saw_facefix,
-          "all ideogram4 option defs present");
+  {
+    const engine::OptionDef* d = resolved("snapback");
+    require(d->http == engine::HttpPolicy::allow && d->kind == engine::OptionKind::flag, "snapback policy");
+  }
+  {
+    const engine::OptionDef* d = resolved("canvas");
+    require(d->http == engine::HttpPolicy::upload_only && d->kind == engine::OptionKind::media_input &&
+                d->role == engine::OptionRole::edit_canvas,
+            "canvas policy and role");
+  }
+  {
+    const engine::OptionDef* d = resolved("mask");
+    require(d->http == engine::HttpPolicy::upload_only && d->kind == engine::OptionKind::media_input &&
+                d->role == engine::OptionRole::edit_mask,
+            "mask policy and role");
+  }
+  {
+    const engine::OptionDef* d = resolved("denoise");
+    require(d->http == engine::HttpPolicy::allow && d->kind == engine::OptionKind::number, "denoise policy");
+  }
+  {
+    const engine::OptionDef* d = resolved("diff-diffusion");
+    require(d->http == engine::HttpPolicy::allow && d->kind == engine::OptionKind::text, "diff-diffusion policy");
+  }
+  {
+    const engine::OptionDef* d = resolved("facefix");
+    require(d->http == engine::HttpPolicy::allow && d->kind == engine::OptionKind::flag, "facefix policy");
+  }
+  for (const engine::OptionDef& d : option_defs())
+    require(engine::find_option(d.key, nullptr) == nullptr,
+            std::string("ideogram4 declares --") + std::string(d.key) + " once, not also in the engine table");
 
   {
     engine::Options o{};
@@ -483,10 +492,38 @@ void test_vram_accounting_and_estimates() {
 }
 
 void test_inpaint_options_and_patchify() {
-  auto expect_invalid = [](std::initializer_list<std::string> extra, std::string_view want_param, const char* msg) {
+  // `canvas`, `mask` and `denoise` are engine options, so the engine parser claims them before a
+  // family ever sees them; building the pairs by hand would test a path no caller takes.
+  const auto options_for = [](std::initializer_list<std::string> pairs) {
     engine::Options o{};
-    o.extra.assign(extra.begin(), extra.end());
+    engine::RepeatState seen;
+    for (const std::string& raw : pairs) {
+      const std::size_t eq = raw.find('=');
+      const std::string_view key = std::string_view(raw).substr(0, eq);
+      const std::string_view value = eq == std::string::npos ? std::string_view{} : std::string_view(raw).substr(eq + 1);
+      if (!engine::apply_option(o, key, value, seen)) o.extra.push_back(raw);
+    }
+    return o;
+  };
+
+  auto expect_invalid = [&](std::initializer_list<std::string> pairs, std::string_view want_param, const char* msg) {
     bool caught = false;
+    const auto build = [&]() -> std::optional<engine::Options> {
+      try {
+        return options_for(pairs);
+      } catch (const parse::ValidationError& e) {
+        caught = true;
+        require(want_param.empty() || e.param == want_param,
+                std::string(msg) + " (got param='" + e.param + "', want='" + std::string(want_param) + "')");
+        return std::nullopt;
+      }
+    };
+    const std::optional<engine::Options> built = build();
+    if (!built) {
+      require(caught, msg);
+      return;
+    }
+    const engine::Options o = *built;
     try {
       validate(o);
     } catch (const parse::ValidationError& e) {
@@ -511,8 +548,9 @@ void test_inpaint_options_and_patchify() {
                  "--diff-diffusion on with --canvas but without --mask must reject");
 
   {
-    engine::Options o{};
-    o.extra = {"canvas=c.png", "mask=m.png:invert:grow=4:feather=20", "denoise=0.9", "diff-diffusion=on", "facefix=on"};
+    const engine::Options o =
+        options_for({"canvas=c.png", "mask=m.png:invert:grow=4:feather=20", "denoise=0.9", "diff-diffusion=on",
+                     "facefix=on"});
     validate(o);
     const Options parsed = models::ideogram4::parse(o);
     require(parsed.canvas == "c.png" && parsed.mask.path == "m.png" && parsed.mask.invert &&
@@ -522,8 +560,7 @@ void test_inpaint_options_and_patchify() {
             "valid inpaint options parse accurately");
   }
   {
-    engine::Options o{};
-    o.extra = {"canvas=c.png", "canvas=off"};
+    const engine::Options o = options_for({"canvas=c.png", "canvas=off"});
     validate(o);
     require(models::ideogram4::parse(o).canvas.empty(), "canvas=off clears canvas");
   }
