@@ -726,6 +726,8 @@ ctest --test-dir build -L cpu --output-on-failure
 
 For portable release fatbins, replace `-DCMAKE_CUDA_ARCHITECTURES=native` with `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`. On Windows, run from an **x64 Native Tools Command Prompt for VS 2022**.
 
+For sm_75, if you got "no kernel image is available for execution on the device" when build, use build-tela-sm75-2080ti.ps1 for patch(bypassing some errors not affect the generation).
+
 </details>
 
 ### 2. Download Weights (INT8 Default Stack)
