@@ -223,8 +223,24 @@ target_link_libraries(tela_os_host PUBLIC Threads::Threads)
 if(UNIX AND NOT APPLE)
   target_link_libraries(tela_os_host PRIVATE ${CMAKE_DL_LIBS})
 elseif(WIN32)
-  target_link_libraries(tela_os_host PRIVATE shell32)
+  target_link_libraries(tela_os_host PRIVATE shell32 ws2_32)
 endif()
+
+add_library(tela_seppia_serve STATIC
+  third_party/seppia_serve/core/os/net.cpp
+  third_party/seppia_serve/serve/task_pool.cpp
+  third_party/seppia_serve/serve/reactor.cpp
+)
+target_include_directories(tela_seppia_serve
+  PUBLIC ${PROJECT_SOURCE_DIR}/third_party/seppia_serve
+)
+target_compile_definitions(tela_seppia_serve PRIVATE SEPPIA_ENABLE_FAULT_INJECTION=0)
+target_link_libraries(tela_seppia_serve PUBLIC tela_os_host Threads::Threads)
+if(WIN32)
+  target_link_libraries(tela_seppia_serve PUBLIC ws2_32)
+endif()
+set_target_properties(tela_seppia_serve PROPERTIES CXX_VISIBILITY_PRESET hidden)
+tela_apply_warnings(tela_seppia_serve)
 
 add_library(tela_text STATIC
   src/text/bpe.cpp
@@ -270,6 +286,13 @@ add_library(tela_memory_plan_host STATIC
 tela_apply_warnings(tela_memory_plan_host)
 target_include_directories(tela_memory_plan_host PUBLIC src include)
 target_link_libraries(tela_memory_plan_host PUBLIC tela_core_host tela_types_host)
+
+add_library(tela_serve_host STATIC
+  src/serve/protocol.cpp
+)
+tela_apply_warnings(tela_serve_host)
+target_include_directories(tela_serve_host PUBLIC src include)
+target_link_libraries(tela_serve_host PUBLIC tela_core_host tela_seppia_serve)
 
 if(TELA_ENABLE_CUDA)
 add_library(tela_core STATIC
@@ -696,7 +719,7 @@ if(TARGET CUDA::nvml)
   target_link_libraries(tela-bench PRIVATE CUDA::nvml)
   file(GLOB_RECURSE tela_vendored CONFIGURE_DEPENDS RELATIVE ${PROJECT_SOURCE_DIR}
     third_party/*.cu third_party/*.cuh third_party/*.cpp third_party/*.cc third_party/*.h third_party/*.hpp third_party/*.inl)
-  list(FILTER tela_vendored EXCLUDE REGEX "^third_party/(nlohmann|cutlass|utf8proc|seppia_text)/")
+  list(FILTER tela_vendored EXCLUDE REGEX "^third_party/(nlohmann|cutlass|utf8proc|seppia_text|seppia_serve)/")
   list(APPEND tela_vendored "third_party/cutlass/ (CUTLASS headers: the INT8 GEMM)")
   set(tela_vendored_lines "")
   foreach(path ${tela_vendored})
@@ -784,10 +807,13 @@ if(TELA_TESTS)
   tela_add_host_test(core_fetch tests/cpu/core/core_fetch.cpp tela_core_host)
   tela_add_host_test(core_file_reader_and_json tests/cpu/core/core_file_reader_and_json.cpp tela_memory_plan_host)
   tela_add_host_test(core_log tests/cpu/core/core_log.cpp tela_core_host)
+  tela_add_host_test(core_os_net tests/cpu/core/core_os_net.cpp tela_seppia_serve)
   tela_add_host_test(os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core_host)
   tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host)
   tela_add_host_test(planner_properties tests/cpu/gpu/planner_properties.cpp tela_memory_plan_host)
   tela_add_host_test(residency tests/cpu/gpu/residency.cpp tela_memory_plan_host)
+  tela_add_host_test(serve_async_sse tests/cpu/serve/async_sse.cpp tela_serve_host)
+  target_compile_definitions(test_serve_async_sse PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_memory_plan_host)
   tela_add_host_test(tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_text)
   tela_add_host_test(tokenizer_encode_pool_threads_matrix tests/cpu/text/tokenizer_encode_pool_threads_matrix.cpp tela_text)
@@ -814,7 +840,9 @@ if(TELA_TESTS)
   set_tests_properties(
     core_admission
     core_log
+    core_os_net
     nvml_fault
+    serve_async_sse
     tokenizer_cpu_topology_cgroup
     tokenizer_encode_pool_threads_matrix
     tokenizer_encode_pool_tsan_torture
@@ -825,6 +853,8 @@ if(TELA_TESTS)
   )
   set_tests_properties(
     core_admission
+    core_os_net
+    serve_async_sse
     tokenizer_cpu_topology_cgroup
     PROPERTIES RUN_SERIAL TRUE
   )

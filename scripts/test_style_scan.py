@@ -74,6 +74,8 @@ CASES = (
     Case("utf8-path-loader-ok", "utf8_path_loader_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /   1 dirty files")),
     Case("java-slop-name-bad", "java_slop_name_bad", ("--strict",), 1, ("java_slop_name", "CacheManager", "ServeOptionPolicy")),
     Case("java-slop-name-ok", "java_slop_name_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /")),
+    Case("serve-layer-bad", "serve_layer_bad", ("--strict",), 1, ("layer_violation", "serve includes")),
+    Case("serve-layer-ok", "serve_layer_ok", ("--strict",), 0, ("3_core_engine_cli", "0 /   1 dirty files")),
     Case("per-file-hits-printed", "dirty", (), 0, ("--- 1_kernels", "src/kernels/bad.cu", "[marker]")),
 )
 
@@ -375,6 +377,35 @@ def make_repo(root: Path, layout: str) -> Path:
         )
         (tests / "t.cpp").write_text(
             "struct TestFakeManager { int x; };\n",
+            encoding="utf-8",
+        )
+        return root
+    if layout == "serve_layer_bad":
+        srv = root / "native" / "src" / "serve"
+        srv.mkdir(parents=True, exist_ok=True)
+        (root / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_serve_host STATIC src/serve/bad.cpp)\n",
+            encoding="utf-8",
+        )
+        (srv / "bad.cpp").write_text(
+            '#include "kernels/linear/types.h"\n'
+            '#include "models/h3/config.h"\n'
+            "#include <cuda_runtime.h>\n"
+            + CLEAN_CU,
+            encoding="utf-8",
+        )
+        return root
+    if layout == "serve_layer_ok":
+        srv = root / "native" / "src" / "serve"
+        srv.mkdir(parents=True, exist_ok=True)
+        (root / "native" / "CMakeLists.txt").write_text(
+            "add_library(tela_serve_host STATIC src/serve/ok.cpp)\n",
+            encoding="utf-8",
+        )
+        (srv / "ok.cpp").write_text(
+            '#include "core/os.h"\n'
+            '#include "models/common/fit.h"\n'
+            + CLEAN_CU,
             encoding="utf-8",
         )
         return root

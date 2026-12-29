@@ -1,6 +1,6 @@
 # Tela C++20 / CUDA Coding Style
 
-**Single source of truth** for all code, architecture, and review standards across `tela` (`core/`, `kernels/`, `gpu/`, `plan/`, `lora/`, `nn/`, `models/`, `engine/`, `apps/tela/`). Every human contributor and House agent audits against this document first.
+**Single source of truth** for all code, architecture, and review standards across `tela` (`core/`, `text/`, `kernels/`, `gpu/`, `plan/`, `lora/`, `nn/`, `models/`, `engine/`, `serve/`, `apps/tela/`). Every human contributor and House agent audits against this document first.
 
 Distilled from **TigerBeetle `TIGER_STYLE`** (explicit bounds, assertions, units), **Go / Rust / Abseil** (zero-stutter naming), and **FlashInfer / llama.cpp / vLLM** (RAII GPU resources, zero hot-loop stalls).
 
@@ -51,13 +51,13 @@ Do not accept messy code merely because it works. Always prioritize structural s
 
 ## 2. Architecture & Layer Boundaries
 
-**Acyclic five-layer dependency graph (`native/src/`):**
+**Acyclic layer dependency graph (`native/src/`):**
 
 ```text
 core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> apps/tela/
-  |         |                  ^
-  +-> text/ -------------------+ (pure-host, zero CUDA; above core/os, below models/)
-  +-> plan/ -------------------+ (via models/common)
+  |         |                  ^               |                     |           ^
+  +-> text/ -------------------+               +-> serve/ -----------+-----------+
+  +-> plan/ -------------------+ (via models/common; serve/ is pure-host, zero CUDA)
   +-> gpu/ --------------------+
 ```
 
@@ -72,7 +72,8 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
      - `models/<encoder>/` — Shared encoders reused across families (e.g., `models/qwen3vl/` with `Config::load(const Safetensors&)` deriving layer counts, dims, and prefixes directly from the checkpoint).
      - `models/<family>/` — **One self-contained folder per model family, one file (or zero-stutter subfolder) per component** (`models/h3/{config,pipeline,options,prompt_format,layout,dit,dwd_head,video_vae,image_vae,audio_vae,refmod,refmod_build}`). Family-specific `.cu`/`.cuh` kernels live inside `models/<family>/kernels/`.
   7. `engine/` — Family-agnostic runtime facade: `pipeline.h` (`Family`, `Pipeline`, `ModelSpec`), `options.{h,cpp}` (`engine::Options` base + flat config structs), `c_api.cpp`, `media.{h,cpp}`, `inpaint.{h,cpp}`, `banner.{h,cpp}`. **Only `engine/registry.cpp` includes `models/<family>/` headers.** **Zero `argc`/`argv` parsing anywhere in `native/src/`.**
-  8. `apps/tela/` — Thin CLI & warm HTTP server, **one file (or zero-stutter subfolder) per subcommand** (`main.cpp`, `render.cpp`, `quantize.cpp`, `refmod.cpp`, `serve`, `doctor.h`, `preview.{h,cpp}`, `output_name.h`, `cli.h`). Zero `models/<family>/` includes; passes plain value structs or C ABI options into `engine/`.
+  8. `serve/` — Pure-host HTTP/SSE server library (`tela_serve_host` over byte-identical vendored `tela_seppia_serve`). Zero `<cuda*.h>`, zero `kernels/`, `lora/`, `nn/`, `models/<family>/`, or `apps/` includes; sits above `core/` / `models/common/` / `spec/` / `engine/` and below `apps/tela/`.
+  9. `apps/tela/` — Thin CLI & warm HTTP server, **one file (or zero-stutter subfolder) per subcommand** (`main.cpp`, `render.cpp`, `quantize.cpp`, `refmod.cpp`, `serve`, `doctor.h`, `preview.{h,cpp}`, `output_name.h`, `cli.h`). Zero `models/<family>/` includes; passes plain value structs or C ABI options into `engine/`.
 - **Single source of truth for model definitions — zero hardcoded dimensions:**
   - Every model family owns ONE config header (`models/<family>/config.h`) or `Config::load(const Safetensors&)` probe as its single source of truth for layer counts, dims, heads, channels, and defaults.
   - Family options live in `models/<family>/options.{h,cpp}` extending `engine::Options` via `extra`; prompt templates live in `models/<family>/prompt_format.{h,cpp}` calling `Tokenizer::special_id()`.

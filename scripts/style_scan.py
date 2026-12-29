@@ -58,6 +58,7 @@ LOADER_PATH_UTF8_FILES: frozenset[str] = frozenset({
     "src/engine/media.cpp",
     "src/engine/media/stream.cpp",
     "src/engine/media/png.cpp",
+    "src/serve/protocol.cpp",
     "apps/tela/render.cpp",
     "apps/tela/serve/routes.cpp",
     "apps/tela/refmod.cpp",
@@ -83,6 +84,7 @@ LEGACY_H3_RE = re.compile(
     r"|h3_get_audio_latent|h3_set_progress|h3_preview_mode)\b"
 )
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"')
+ANGLE_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*<([^>]+)>')
 CONSTEXPR_VAR_RE = re.compile(
     r"^\s*(?:(?:inline|static)\s+)*constexpr\s+(?:[A-Za-z_][\w:<>,\s\*&]*?)\s+([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)?(?:=|\{)"
 )
@@ -136,6 +138,7 @@ SHARED_FAMILY_STEM_RE = re.compile(
 )
 SHARED_FAMILY_DIRS: tuple[str, ...] = (
     "src/text/",
+    "src/serve/",
     "src/models/common/",
     "src/nn/",
     "src/kernels/",
@@ -249,7 +252,7 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
             "3_core_engine_cli",
             (
                 f"{pfx}src/core/", f"{pfx}src/text/", f"{pfx}src/gpu/",
-                f"{pfx}src/engine/", f"{pfx}apps/", f"{pfx}include/",
+                f"{pfx}src/engine/", f"{pfx}src/serve/", f"{pfx}apps/", f"{pfx}include/",
             ),
         ),
         (
@@ -433,24 +436,36 @@ def scan_cpp_file(
         inc_m = INCLUDE_RE.match(line)
         if inc_m and not is_test_or_tool:
             inc = inc_m.group(1)
-            if "/src/core/" in norm_rel and (inc.startswith(("text/", "kernels/", "lora/", "nn/", "models/", "engine/"))):
+            if "/src/core/" in norm_rel and (inc.startswith(("text/", "kernels/", "lora/", "nn/", "models/", "engine/", "serve/"))):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"core includes {inc}"})
             if "/src/text/" in norm_rel and (
-                inc.startswith(("gpu/", "kernels/", "lora/", "nn/", "plan/", "models/", "engine/", "cuda", "cublas", "curand", "nvtx3"))
+                inc.startswith(("gpu/", "kernels/", "lora/", "nn/", "plan/", "models/", "engine/", "serve/", "cuda", "cublas", "curand", "nvtx3"))
             ):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"text includes {inc}"})
-            if "/src/kernels/" in norm_rel and (inc.startswith(("lora/", "nn/", "models/", "engine/"))):
+            if "/src/kernels/" in norm_rel and (inc.startswith(("lora/", "nn/", "models/", "engine/", "serve/"))):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"kernels includes {inc}"})
-            if "/src/lora/" in norm_rel and (inc.startswith(("nn/", "models/", "engine/"))):
+            if "/src/lora/" in norm_rel and (inc.startswith(("nn/", "models/", "engine/", "serve/"))):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"lora includes {inc}"})
-            if "/src/nn/" in norm_rel and (inc.startswith(("models/", "engine/"))):
+            if "/src/nn/" in norm_rel and (inc.startswith(("models/", "engine/", "serve/"))):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"nn includes {inc}"})
-            if "/src/plan/" in norm_rel and (inc.startswith(("models/", "engine/"))):
+            if "/src/plan/" in norm_rel and (inc.startswith(("models/", "engine/", "serve/"))):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"plan includes {inc}"})
             if "/src/models/common/" in norm_rel and (
-                (inc.startswith("models/") and not inc.startswith("models/common/")) or inc.startswith("engine/")
+                (inc.startswith("models/") and not inc.startswith("models/common/")) or inc.startswith(("engine/", "serve/"))
             ):
                 hits.append({"line": idx, "rule": "layer_violation", "detail": f"models/common includes {inc}"})
+            if "/src/serve/" in norm_rel and (
+                inc.startswith(("kernels/", "lora/", "nn/", "apps/", "cuda", "cublas", "curand", "nvtx3"))
+                or (inc.startswith("models/") and not inc.startswith("models/common/"))
+            ):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"serve includes {inc}"})
+        ang_m = ANGLE_INCLUDE_RE.match(line)
+        if ang_m and not is_test_or_tool:
+            ang = ang_m.group(1)
+            if "/src/text/" in norm_rel and ang.startswith(("cuda", "cublas", "curand", "nvtx3")):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"text includes <{ang}>"})
+            if "/src/serve/" in norm_rel and ang.startswith(("cuda", "cublas", "curand", "nvtx3")):
+                hits.append({"line": idx, "rule": "layer_violation", "detail": f"serve includes <{ang}>"})
 
         if not is_test_or_tool and WIN32_RE.search(code_part) and not is_allowed_win32_file(rel):
             hits.append({"line": idx, "rule": "win32_leak", "detail": stripped[:90]})

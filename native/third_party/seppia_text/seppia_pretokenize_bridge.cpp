@@ -12,11 +12,11 @@ static_assert(k_stable_chunk_bytes == seppia::text::k_stable_chunk_bytes);
 constexpr seppia::text::Tokenizer::SplitRule to_seppia_rule(SplitRule rule) noexcept {
   switch (rule) {
     case SplitRule::gpt4_o200k: return seppia::text::Tokenizer::SplitRule::gpt4_o200k;
-    case SplitRule::qwen2: return seppia::text::Tokenizer::SplitRule::qwen2;
+    case SplitRule::qwen2: return seppia::text::Tokenizer::SplitRule::cl100k_digit1;
     case SplitRule::cjk_numeric_v1: return seppia::text::Tokenizer::SplitRule::cjk_numeric_v1;
     case SplitRule::tekken_v15: return seppia::text::Tokenizer::SplitRule::tekken_v15;
   }
-  return seppia::text::Tokenizer::SplitRule::qwen2;
+  return seppia::text::Tokenizer::SplitRule::cl100k_digit1;
 }
 
 }  // namespace
