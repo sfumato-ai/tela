@@ -68,9 +68,9 @@ for (RebudgetStepper stepper(request);;) {
 **How to unfuck it from zero:** Expose **one** pure host-callable `pick_*_path()` returning a granular `enum class` (one enumerator per distinct kernel/tile variant), implement `supports_*()` as `pick_*_path() != none`, switch exhaustively (`-Werror=switch`, no `default:`) inside `launch_*()`, and assert `hit_count > 0` per `(Path, SupportedFormat)` across real production shapes & GPU profiles in CPU dispatch tests.
 
 #### Pattern 4 — Scattered Memory Math (INSTANT BLOCK)
-**How it gets fucked up:** Computing one VRAM floor in `models/common/vram.cpp`, subtracting a private `2 GiB` slack in `models/h3/pipeline.cpp`, subtracting `512 MiB` in `models/seedvr2/pipeline.cpp`, and checking a separate pin cap in `core/pinned.cpp`. Fixing one place breaks three others.
+**How it gets fucked up:** Computing one VRAM floor in `core/capacity.cpp`, subtracting a private `2 GiB` slack in `models/h3/pipeline.cpp`, subtracting `512 MiB` in `models/seedvr2/pipeline.cpp`, and checking a separate pin cap in `core/pinned_uploader.cpp`. Fixing one place breaks three others.
 
-**How to unfuck it from zero:** ONE pure-CPU owner (`models/common/vram.{h,cpp}` + `core/admission.{h,cpp}` + `core/os.h`) defines VRAM headroom, pin-budget, and residency sizing. Every pipeline, stage handoff, and host uploader calls the exact same functions — zero private magic byte margins anywhere in `native/src/models/` or `native/src/engine/`.
+**How to unfuck it from zero:** ONE pure-CPU owner (`core/capacity.{h,cpp}` + `core/admission.{h,cpp}` + `core/os.h`) defines VRAM headroom, pin-budget, and residency sizing. Every pipeline, stage handoff, and host uploader calls the exact same functions — zero private magic byte margins anywhere in `native/src/models/` or `native/src/engine/`.
 
 #### Pattern 5 — Goodhart LOC Caps & Artificial File Fragmentation (FORBIDDEN)
 **How it gets fucked up:** Adding hard LOC caps (like `<= 120 LOC` per function or blindly splitting every `> 1,000`-LOC file) forces agents to shove real logic into `*_helpers.cpp`, fat `internal.h`, or callback-bag `*Ops` structs just to game the line counter.
@@ -127,13 +127,13 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
 ```
 
 - **Strict layer boundaries:**
-  1. `core/` — OS (`os.h` + `os/`), GPU RAII (`cuda_raii.h`, `PinnedUploader`), `Arena`, `Bump`, `Heap`, `Ring`, `Safetensors`, `Admission`/`Ledger`, `Perf`. Zero ML or tensor concepts.
+  1. `core/` — OS (`os.h` + `os/`), GPU RAII (`cuda_raii.h`, `pinned_uploader.{h,cpp}`), `Arena`, `Bump`, `Heap`, `Ring`, `Safetensors`, `capacity.{h,cpp}`, `admission.{h,cpp}` (`Ledger`), `Perf`. Zero ML or tensor concepts.
   2. `text/` — Layer 1 pure-host text subsystem (`tela_text`: `EncodePool`, ByteLevel BPE, SentencePiece BPE, JSON/legacy tokenizer loaders). Zero CUDA; links only `tela_os_host` + `tela_seppia_text` + `tela_utf8proc`, above `core/os`, below `models/`.
   3. `kernels/` — Hand-tuned CUDA/PTX primitives (`common/`, `linear/`, `flash/`, `attn/`, `norm/`, `conv/`, `moe/`, `rope/`). Never includes `nn/` or `models/`.
   4. `lora/` — LoRA factor math and `:branch` fusion kernels. Never hardcodes model dimensions.
   5. `nn/` — Model-agnostic PyTorch-style building blocks. **One primitive per file pair** (`tensor.h`, `ctx.h`, `norm.{h,cpp}`, `linear.{h,cpp}`, `mlp.{h,cpp}`, `flash.h`) — never dump primitives into a kitchen-sink `nn.cpp`. Keep headers NVCC-free and zero-`virtual`.
   6. `models/` (**Rule of Two:** code used by 1 model lives inside `models/<family>/`; once 2+ models need it, promote it to `models/common/` or a shared encoder folder `models/<encoder>/`):
-     - `models/common/` — Shared, 100% model-agnostic runtime (`graph`, `sampler`, `quantize`, `hessian`, `vram`, `fit`, `tile`, `resample`). **Never** includes `models/<family>/` and **never** uses `#ifdef TELA_HAS_CUDA` / `#ifdef SEPPIA_HAS_CUDA` dual-mode headers.
+     - `models/common/` — Shared, 100% model-agnostic runtime (`graph`, `sampler`, `quantize`, `hessian`, `fit`, `tile`, `resample`). **Never** includes `models/<family>/` and **never** uses `#ifdef TELA_HAS_CUDA` / `#ifdef SEPPIA_HAS_CUDA` dual-mode headers.
      - `models/<encoder>/` — Shared encoders reused across families (e.g., `models/qwen3vl/` with `Config::load(const Safetensors&)` deriving layer counts, dims, and prefixes directly from the checkpoint).
      - `models/<family>/` — **One self-contained folder per model family, one file (or zero-stutter subfolder) per component** (`models/h3/{config,pipeline,options,prompt_format,layout,dit,dwd_head,video_vae,image_vae,audio_vae,refmod,refmod_build}`). Family-specific `.cu`/`.cuh` kernels live inside `models/<family>/kernels/`.
   7. `spec/` & `serve/` — Pure-host render specification (`spec/`) and HTTP/SSE server library (`serve/`: `tela_serve_host` over byte-identical vendored `tela_seppia_serve`). Zero `<cuda*.h>`, zero `kernels/`, `lora/`, `nn/`, `models/<family>/`, or `apps/` includes; sits above `core/` / `models/common/` / `engine/` and below `apps/tela/`.
@@ -147,7 +147,7 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
 - **Move-only RAII, `nn::Ctx`, convergent mutators & single-source planning:**
   - Every GPU/host resource (`gpu::Stream`, `gpu::Event`, `gpu::DeviceGuard`, `Ring::Guard`, `Ring::DualGuard`, `Heap`, `Arena`, `Pinned`) is move-only (`= delete` copy) with `noexcept` teardown. Use `Ring::lease_pair(p0, p1)` (`DualGuard`) whenever two ring pieces are live simultaneously so teardown and partial-failure rollback stay FIFO.
   - Size every scratch arena through `nn::Ctx::measure()` and execute through `nn::Ctx::over(ptr, bytes, stream)` with scoped `c.scope()` lifetimes. Never pass a fake 0-byte `Ctx::over(ptr, 0, stream)` or keep legacy raw scratch structs alongside it.
-  - Route every stage's VRAM budget and residency selection through model-agnostic `models/common/vram.{h,cpp}` (`vram::usable_bytes()`, `vram::fit_resident()`, `vram::pick()`).
+  - Route every stage's VRAM budget and residency selection through model-agnostic `core/capacity.{h,cpp}` (`vram::usable_bytes()`, `vram::fit_resident()`, `vram::pick()`).
   - Every shape/topology/precision knob (`device`, `rows`, `qkv_chunk`, `head_groups`, `swiglu_chunk`, precision) MUST be a member of both `WarmShapeKey` and `GraphKey`; live binding addresses (`buffer pointers`, `stream`, `weights_hash`) MUST be members of `GraphKey`, and any residency/shape transition must clear `graph_cache`.
 
 ### Porting a New Model Family — Unified Memory & Multi-Request Contract
@@ -293,7 +293,7 @@ Every folder under `native/src/models/` follows one zero-stutter file layout:
 **Creating a new model checklist:**
 
 1. **Create the folder with canonical filenames:** Use `models/<family>/` for a generative pipeline or `models/<component>/` for a shared encoder or VAE, dropping folder-name prefixes on sibling files.
-2. **Reuse `models/common/` primitives:** Build on shared `graph`, `sampler`, `vram`, `fit`, `tile`, `hessian`, and `quantize` primitives instead of duplicating runtime code.
+2. **Reuse `core/capacity.{h,cpp}` and `models/common/` primitives:** Build on shared `core/capacity.{h,cpp}` (`vram::*`), `graph`, `sampler`, `fit`, `tile`, `hessian`, and `quantize` primitives instead of duplicating runtime code.
 3. **Register `engine::Family` cleanly:** Wire the new family only in `engine/registry.cpp`, with zero model-specific branches in `core/`, `engine/`, `lora/`, `serve/`, or `apps/tela/`.
 4. **Wire explicit CMake targets:** List NVCC-free `.cpp` files and CUDA `.cu` files explicitly in `native/CMakeLists.txt` with zero `GLOB_RECURSE`.
 5. **Add tests and run the gate:** Add CPU unit tests and L0 GPU oracle tests under `native/tests/`, then verify with `python3 scripts/premerge_gate.py --build build --mode gpu`.

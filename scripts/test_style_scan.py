@@ -691,15 +691,28 @@ def main() -> int:
         (w4_repo / "native" / "src" / "engine" / "bag.h").write_text(
             "#pragma once\n"
             "#include <functional>\n"
+            "#include <optional>\n"
+            "#include <vector>\n"
             "namespace tela::engine {\n"
             "struct BadOps {\n"
             "  std::function<void()> a;\n"
             "  std::function<int(int)> b;\n"
             "  std::function<bool()> c;\n"
             "};\n"
-            "struct TwoCallbacksOk {\n"
+            "struct WrappedNestedOps {\n"
+            "  void noop() { int v = 1; (void)v; }\n"
+            " public:\n"
+            "  std::function<std::optional<int>(int)> first;\n"
+            "  std::function<std::vector<int>(int,\n"
+            "                                 int)> second;\n"
+            "  std::function<void()> third{};\n"
+            "};\n"
+            "struct TwoCallbacksAndMethodsOk {\n"
             "  std::function<void()> a;\n"
             "  std::function<void()> b;\n"
+            "  std::function<int()> make_fn() const;\n"
+            "  std::function<int()> make_inline() const { return {}; }\n"
+            "  using CallbackAlias = std::function<void()>;\n"
             "};\n"
             "}\n",
             encoding="utf-8",
@@ -708,6 +721,18 @@ def main() -> int:
             "#pragma once\n"
             "#ifdef TELA_HAS_CUDA\n"
             "int x();\n"
+            "#elif defined(TELA_HAS_CUDA)\n"
+            "int x2();\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "native" / "src" / "spec" / "bad_ifndef.hpp").write_text(
+            "#pragma once\n"
+            "#ifndef TELA_HAS_CUDA\n"
+            "int z();\n"
+            "#endif\n"
+            "#if defined( TELA_HAS_CUDA )\n"
+            "int z2();\n"
             "#endif\n",
             encoding="utf-8",
         )
@@ -724,23 +749,45 @@ def main() -> int:
         w4_ok = (
             w4_rc.get("host_split_filename", 0) == 3
             and w4_rc.get("canonical_filename", 0) == 2
-            and w4_rc.get("callback_bag_struct", 0) == 1
-            and w4_rc.get("cuda_ifdef_in_shared_header", 0) == 2
+            and w4_rc.get("callback_bag_struct", 0) == 2
+            and w4_rc.get("cuda_ifdef_in_shared_header", 0) == 5
         )
         print(f"{'PASS' if w4_ok else 'FAIL'} wave4b-anti-slop-ratchets: rules={w4_rc}")
         if not w4_ok:
             failures += 1
 
-        # Verify stale_allowlist catches retired HOST_SPLIT_FILENAME_ALLOWLIST and CALLBACK_BAG_ALLOWLIST entries.
+        # Verify stale_allowlist catches retired HOST_SPLIT_FILENAME_ALLOWLIST and CALLBACK_BAG_ALLOWLIST entries
+        # and merges hits into existing dirty file entries without double-counting dirty_files.
         checks += 1
         stale_repo = base / "wave4b-stale"
         (stale_repo / "native" / "src" / "core").mkdir(parents=True, exist_ok=True)
+        (stale_repo / "native" / "src" / "serve").mkdir(parents=True, exist_ok=True)
         (stale_repo / "native" / "src" / "core" / "clean.h").write_text("#pragma once\n", encoding="utf-8")
+        (stale_repo / "native" / "src" / "serve" / "protocol.h").write_text(
+            "#pragma once\n"
+            "#ifdef TELA_HAS_CUDA\n"
+            "struct FileReadOps {};\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
         stale_rep = ss.scan_repo(stale_repo, include_tests=True, check_stale_allowlists=True)
         stale_rc = stale_rep.get("rule_counts", {})
         expected_stale = len(ss.HOST_SPLIT_FILENAME_ALLOWLIST) + len(ss.CALLBACK_BAG_ALLOWLIST)
-        stale_ok = stale_rc.get("stale_allowlist", 0) == expected_stale
-        print(f"{'PASS' if stale_ok else 'FAIL'} wave4b-stale-allowlist-ratchet: got={stale_rc.get('stale_allowlist', 0)} expected={expected_stale}")
+        proto_entries = [
+            e
+            for files in stale_rep.get("slices", {}).values()
+            for e in files
+            if e["file"] == "native/src/serve/protocol.h"
+        ]
+        stale_ok = (
+            stale_rc.get("stale_allowlist", 0) == expected_stale
+            and len(proto_entries) == 1
+            and {h["rule"] for h in proto_entries[0]["hits"]} == {"cuda_ifdef_in_shared_header", "stale_allowlist"}
+        )
+        print(
+            f"{'PASS' if stale_ok else 'FAIL'} wave4b-stale-allowlist-ratchet: "
+            f"got={stale_rc.get('stale_allowlist', 0)} expected={expected_stale} proto_entries={len(proto_entries)}"
+        )
         if not stale_ok:
             failures += 1
 

@@ -148,7 +148,7 @@ SLOP_FILENAME_RE = re.compile(r"_(?:helpers?|utils?|misc)\.(?:h|hpp|cuh|cpp|cc|c
 COMMON_STUTTER_RE = re.compile(r"_common\.[^.]+$", re.IGNORECASE)
 HOST_SPLIT_FILENAME_RE = re.compile(r"_(?:host|core|cuda)$", re.IGNORECASE)
 CUDA_IFDEF_HEADER_RE = re.compile(
-    r"^\s*#\s*(?:ifdef|if\b[^\n]*defined\s*\()\s*(?:TELA|SEPPIA)_HAS_CUDA\b"
+    r"^\s*#\s*(?:ifn?def|if|elif)\b[^\n]*\b(?:TELA|SEPPIA)_HAS_CUDA\b"
 )
 CUDA_IFDEF_BANNED_HEADER_PREFIXES: tuple[str, ...] = (
     "src/spec/",
@@ -158,7 +158,9 @@ CUDA_IFDEF_BANNED_HEADER_PREFIXES: tuple[str, ...] = (
     "src/plan/",
 )
 CALLBACK_BAG_TYPE_RE = re.compile(r"\b(?:struct|class)\s+([A-Za-z_]\w*)\b[^{;]*\{")
-CALLBACK_BAG_FIELD_RE = re.compile(r"^\s*std::function\s*<")
+CALLBACK_BAG_ACCESS_RE = re.compile(r"^(?:\s*(?:public|private|protected)\s*:\s*)+")
+CALLBACK_BAG_FIELD_RE = re.compile(r"^\s*(?:mutable\s+)?std::function\s*<")
+CALLBACK_BAG_DECL_NAME_RE = re.compile(r"^[A-Za-z_]\w*(?:\s*\[[^\]]*\])?$")
 SHARED_FAMILY_STEM_RE = re.compile(
     r"^(?:h3|ideogram4|seedvr2|relayvsr|qwen3vl|wan(?:[^a-z]|$))",
     re.IGNORECASE,
@@ -238,6 +240,61 @@ def check_canonical_filename(rel: str, pfx: str = "") -> dict | None:
     return None
 
 
+def _is_owned_std_function_field(stmt: str) -> bool:
+    s = CALLBACK_BAG_ACCESS_RE.sub("", stmt).strip()
+    m = CALLBACK_BAG_FIELD_RE.match(s)
+    if not m:
+        return False
+    lt = m.end() - 1
+    close_end = _skip_balanced(s, lt, "<", ">")
+    if close_end <= lt or close_end > len(s) or s[close_end - 1] != ">":
+        return False
+    tail = s[close_end:].strip()
+    if not tail or tail[0] in ("&", "*"):
+        return False
+    decl_head = re.split(r"[={]", tail, maxsplit=1)[0].strip()
+    return bool(CALLBACK_BAG_DECL_NAME_RE.match(decl_head))
+
+
+def _count_owned_std_function_fields(body: str) -> int:
+    owned = 0
+    buf: list[str] = []
+    depth_paren = 0
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "(":
+            depth_paren += 1
+            buf.append(ch)
+            i += 1
+        elif ch == ")":
+            if depth_paren > 0:
+                depth_paren -= 1
+            buf.append(ch)
+            i += 1
+        elif ch == "{":
+            end_brace = _skip_balanced(body, i, "{", "}")
+            if depth_paren == 0:
+                prefix = "".join(buf)
+                if _is_owned_std_function_field(prefix):
+                    buf.append("{}")
+                else:
+                    buf.clear()
+            else:
+                buf.append("{}")
+            i = end_brace if end_brace > i else i + 1
+        elif ch == ";" and depth_paren == 0:
+            if _is_owned_std_function_field("".join(buf)):
+                owned += 1
+            buf.clear()
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    return owned
+
+
 def check_wave4b_anti_slop(
     rel: str,
     text: str,
@@ -247,7 +304,7 @@ def check_wave4b_anti_slop(
 ) -> list[dict]:
     trimmed = _norm_rel(rel, pfx)
     hits: list[dict] = []
-    if trimmed.startswith(CUDA_IFDEF_BANNED_HEADER_PREFIXES) and trimmed.endswith(".h"):
+    if trimmed.startswith(CUDA_IFDEF_BANNED_HEADER_PREFIXES) and trimmed.endswith((".h", ".hpp")):
         for idx, line in enumerate(lines, 1):
             if CUDA_IFDEF_HEADER_RE.match(line):
                 hits.append({
@@ -262,16 +319,10 @@ def check_wave4b_anti_slop(
         for m in CALLBACK_BAG_TYPE_RE.finditer(stripped):
             brace = m.end() - 1
             end_brace = _skip_balanced(stripped, brace, "{", "}")
-            if end_brace > n:
+            if end_brace > n or end_brace <= brace or stripped[end_brace - 1] != "}":
                 continue
             body = stripped[brace + 1 : end_brace - 1]
-            depth = 0
-            owned_fn_fields = 0
-            for raw_line in body.splitlines():
-                s = raw_line.strip()
-                if depth == 0 and CALLBACK_BAG_FIELD_RE.match(s) and s.endswith(";") and "(" not in s.split(">", 1)[-1]:
-                    owned_fn_fields += 1
-                depth += raw_line.count("{") - raw_line.count("}")
+            owned_fn_fields = _count_owned_std_function_fields(body)
             if owned_fn_fields >= 3:
                 type_name = m.group(1)
                 if seen_callback_bags is not None:
@@ -2283,7 +2334,12 @@ def scan_repo(
                 })
         for full_rel, shs in sorted(stale_by_file.items()):
             sl_stale = classify_slice(full_rel, slices) or "2_models_nn"
-            slice_files[sl_stale].append({"file": full_rel, "loc": 0, "hit_count": len(shs), "hits": shs})
+            existing = next((e for e in slice_files[sl_stale] if e["file"] == full_rel), None)
+            if existing is not None:
+                existing["hits"].extend(shs)
+                existing["hit_count"] = len(existing["hits"])
+            else:
+                slice_files[sl_stale].append({"file": full_rel, "loc": 0, "hit_count": len(shs), "hits": shs})
 
     if enable_ctest_labels:
         for rel_file, hit in check_ctest_labels(root, pfx, changed):
