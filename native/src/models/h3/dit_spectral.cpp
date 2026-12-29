@@ -548,8 +548,9 @@ void Trace::upload_modulation(const Lane& lane, int step, bool is_main, cudaStre
   std::copy(mod.timesteps.begin(), mod.timesteps.end(), t.begin());
   float* t_dev = b.curve_t + std::size_t(step) * b.timesteps;
   upload(t_dev, t, stream);
+  const int adaln_rank = model_->weights.curve_dim;
   embed::sample_curve(model_->weights.curve_table, t_dev, b.timesteps,
-                      b.curve + std::size_t(step) * b.timesteps * curve_dim, stream);
+                      b.curve + std::size_t(step) * b.timesteps * adaln_rank, stream, adaln_rank);
   if (b.video_head_t) {
     std::vector<std::int32_t> head_t(std::size_t(b.video_head_stride), mod.video_t);
     if (!mod.video_head_t.empty()) std::copy(mod.video_head_t.begin(), mod.video_head_t.end(), head_t.begin());

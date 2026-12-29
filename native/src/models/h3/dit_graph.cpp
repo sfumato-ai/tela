@@ -71,6 +71,7 @@ std::uint64_t hash_weights(const Model& model) {
   const Weights& w = model.weights;
   h.mix(w.branch_generation);
   h.mix(static_cast<std::uint64_t>(w.adaln_unpruned));
+  h.mix(static_cast<std::uint64_t>(w.curve_dim));
   h.mix(static_cast<std::uint64_t>(w.has_audio));
   h.mix_ptr(w.head_norm);
   h.mix_ptr(w.curve_table);
@@ -187,8 +188,8 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
 }
 
 void stage_step_tables(const Buffers& b, int step, cudaStream_t stream) {
-  CUDA_CHECK(cudaMemcpyAsync(b.step_curve, b.curve + std::size_t(step) * b.timesteps * curve_dim,
-                             std::size_t(b.timesteps) * curve_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(b.step_curve, b.curve + std::size_t(step) * b.timesteps * b.curve_dim,
+                             std::size_t(b.timesteps) * b.curve_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   CUDA_CHECK(cudaMemcpyAsync(b.step_ranges, b.ranges + std::size_t(step) * b.range_count,
                              std::size_t(b.range_count) * sizeof(norm::Range), cudaMemcpyDeviceToDevice, stream));
   if (b.row_mod && b.step_row_mod && b.row_mod_stride > 0) {

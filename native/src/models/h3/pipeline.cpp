@@ -179,6 +179,25 @@ void check_control_options(const model::Options& opts, bool check_render_inputs)
   if (check_render_inputs) engine::check_file(opts.control, "control");
 }
 
+void check_controlnet_ckpt_compat(const Safetensors& ckpt_probe, const fs::path& ckpt_path,
+                                  const engine::ControlSpec& controlnet) {
+  if (controlnet.empty()) return;
+  if (model::is_unpruned_adaln_checkpoint(ckpt_probe))
+    throw engine::ValidationError(
+        "controlnet: --controlnet requires a pruned H3 checkpoint whose adaln_t_table matches the ControlNet's "
+        "adaln_basis; use a pruned checkpoint or convert via `tela quantize`",
+        "controlnet");
+  const int ckpt_curve_dim = model::probe_checkpoint_curve_dim(ckpt_probe, ckpt_path);
+  const model::ControlHeader cn_hdr = model::controlnet::probe(Safetensors(controlnet.path), controlnet.path);
+  if (cn_hdr.curve_dim != ckpt_curve_dim)
+    throw engine::ValidationError(
+        std::format("controlnet: {} expects AdaLN curve rank {} but DiT checkpoint {} has adaln_t_table rank {}; "
+                    "use a ControlNet matching the DiT's adaln_t_table rank",
+                    parse::utf8_from_path(controlnet.path.filename()), cn_hdr.curve_dim,
+                    parse::utf8_from_path(ckpt_path.filename()), ckpt_curve_dim),
+        "controlnet");
+}
+
 void check_files(const model::Options& opts, bool check_render_inputs = false) {
   engine::check_file(opts.checkpoint, "checkpoint");
   for (const lora::File& f : opts.loras) engine::check_file(f.path, "LoRA");
@@ -628,11 +647,7 @@ class H3Pipeline final : public engine::Pipeline {
     }
     const Safetensors ckpt_probe(next.checkpoint);
     model::validate_head_compat(ckpt_probe, next.checkpoint, next_eff, next.dwd_adapter, next_overlay);
-    if (!next.controlnet.empty() && model::is_unpruned_adaln_checkpoint(ckpt_probe))
-      throw engine::ValidationError(
-          "controlnet: --controlnet requires a pruned H3 checkpoint whose adaln_t_table matches the ControlNet's "
-          "adaln_basis; use a pruned checkpoint or convert via `tela quantize`",
-          "controlnet");
+    check_controlnet_ckpt_compat(ckpt_probe, next.checkpoint, next.controlnet);
 
     const ConfigurePlan plan = plan_configure(next, profile.precision, cur_eff, next_eff);
     next.image_vae = plan.effective_image_vae;
@@ -1516,11 +1531,7 @@ void validate_options(const engine::Options& common) {
     const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
     model::validate_head_compat(ckpt_probe, opts.checkpoint, eff_loras, opts.dwd_adapter,
                                 model::resolve_adapter_overlay(opts));
-    if (!opts.controlnet.empty() && model::is_unpruned_adaln_checkpoint(ckpt_probe))
-      throw engine::ValidationError(
-          "controlnet: --controlnet requires a pruned H3 checkpoint whose adaln_t_table matches the ControlNet's "
-          "adaln_basis; use a pruned checkpoint or convert via `tela quantize`",
-          "controlnet");
+    check_controlnet_ckpt_compat(ckpt_probe, opts.checkpoint, opts.controlnet);
   }
 }
 

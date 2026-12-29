@@ -528,7 +528,8 @@ void activate_window(Model& model, std::span<const ContextWindow> windows, Windo
       plan::begin(ctx.win_attn, win.layout.plan, k_plan_dims, model.plan, b.plan_state, stream, false);
   }
   upload(b.curve_t, ctx.win_curve_t[wi], stream);
-  embed::sample_curve(model.weights.curve_table, b.curve_t, int(ctx.win_curve_t[wi].size()), b.curve, stream);
+  embed::sample_curve(model.weights.curve_table, b.curve_t, int(ctx.win_curve_t[wi].size()), b.curve, stream,
+                      model.weights.curve_dim);
   upload(b.ranges, ctx.win_ranges[wi], stream);
   if (b.row_mod) upload(b.row_mod, ctx.win_row_mod[wi], stream);
   if (b.video_head_t) upload(b.video_head_t, ctx.win_video_head_t[wi], stream);

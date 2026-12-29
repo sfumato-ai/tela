@@ -5,6 +5,7 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "models/common/sampler.h"
+#include "models/h3/adaln_prune.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/options.h"
 
@@ -153,7 +154,8 @@ model::ControlHeader probe(const fs::path& path) { return model::controlnet::pro
 
 void test_probe(const fs::path& dir) {
   const model::ControlHeader v2 = probe(write_net(dir, "v2.safetensors", {}));
-  require(v2.blocks == 10 && v2.in_channels == 49 && v2.inpaint_post_norm, "v2: 10 blocks, 49 channels, post_norm");
+  require(v2.blocks == 10 && v2.in_channels == 49 && v2.curve_dim == model::curve_dim && v2.inpaint_post_norm,
+          "v2: 10 blocks, 49 channels, curve_dim=8, post_norm");
   require(v2.injection_layers == std::vector<int>{0, 5, 10, 15, 20, 25, 30, 35, 40, 45}, "v2: layers from metadata");
 
   FakeNet v1;
@@ -182,10 +184,15 @@ void test_probe(const fs::path& dir) {
     expect_error([&] { probe(path); }, part, "places " + places);
   }
 
+  FakeNet rank12;
+  rank12.adaln_cols = 12;
+  const model::ControlHeader h12 = probe(write_net(dir, "rank12_adaln.safetensors", rank12));
+  require(h12.curve_dim == 12, "pruned rank-12 adaln_basis probes curve_dim=12");
+
   FakeNet wide;
-  wide.adaln_cols = 16;
+  wide.adaln_cols = model::k_time_out_dim;
   const fs::path wide_path = write_net(dir, "wide_adaln.safetensors", wide);
-  expect_error([&] { probe(wide_path); }, "adaln_basis", "an AdaLN that is not the 8-wide curve basis");
+  expect_error([&] { probe(wide_path); }, "adaln_basis", "unpruned time_embedder AdaLN width rejected");
   FakeNet other_form;
   other_form.metadata = {{"minimax_h3_fun_controlnet", "time_embedder"}};
   const fs::path other_path = write_net(dir, "other_form.safetensors", other_form);

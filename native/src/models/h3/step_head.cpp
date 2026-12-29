@@ -4,7 +4,9 @@
 #include "models/common/sampler.h"
 #include "models/h3/adaln_prune.h"
 #include "models/h3/config.h"
+#include "models/h3/dit.h"
 #include "models/h3/kernels/dit_embed.h"
+#include "models/h3/kernels/dwd_kernels.h"
 #include "models/h3/lora_policy.h"
 
 #include <nlohmann/json.hpp>
@@ -215,10 +217,18 @@ PddConfig probe_checkpoint_pdd(const Safetensors& ckpt, bool& has_audio) {
 void validate_head_compat(const Safetensors& ckpt, const std::filesystem::path& checkpoint,
                           std::span<const lora::File> eff_loras, const std::filesystem::path& dwd_adapter,
                           const std::filesystem::path& overlay) {
-  if (!dwd_adapter.empty() && is_unpruned_adaln_checkpoint(ckpt)) {
-    throw std::runtime_error(std::format(
-        "{}: --dwd-adapter ({}) requires a pruned H3 checkpoint; use a pruned checkpoint or convert via `tela quantize`",
-        checkpoint.filename().string(), dwd_adapter.filename().string()));
+  if (!dwd_adapter.empty()) {
+    if (is_unpruned_adaln_checkpoint(ckpt)) {
+      throw std::runtime_error(std::format(
+          "{}: --dwd-adapter ({}) requires a pruned H3 checkpoint; use a pruned checkpoint or convert via `tela quantize`",
+          checkpoint.filename().string(), dwd_adapter.filename().string()));
+    }
+    const int ckpt_curve_dim = probe_checkpoint_curve_dim(ckpt, checkpoint);
+    if (ckpt_curve_dim != dwd::k_t_dim) {
+      throw std::runtime_error(std::format(
+          "{}: --dwd-adapter ({}) requires AdaLN curve rank {} but DiT checkpoint has adaln_t_table rank {}",
+          checkpoint.filename().string(), dwd_adapter.filename().string(), dwd::k_t_dim, ckpt_curve_dim));
+    }
   }
   bool has_audio = true;
   const PddConfig pdd = probe_checkpoint_pdd(ckpt, has_audio);

@@ -947,7 +947,7 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
   detail::Load l = detail::make_load(checkpoint, file, stack, dummy_heap, stream, opts.adapter_overlay, overlay_owner);
   const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);
-  const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
+  const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1, l.curve_dim);
   detail::ExportPrefix prefix = detail::prepare_export_prefix(l, h3_lin, true);
   const auto basis_src = resolve_folded_basis(file, checkpoint, stack, pdd.steps, has_audio);
   basis::ExportData basis_export;

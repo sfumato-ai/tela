@@ -20,6 +20,7 @@
 #include "models/h3/dit_spectral.h"
 #include "models/common/spectral_kernels.h"
 #include "models/h3/kernels/dit_embed.h"
+#include "models/h3/kernels/dwd_kernels.h"
 #include "plan/cache.h"
 
 #include <algorithm>
@@ -125,7 +126,7 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
     }
   }
   upload(b.curve_t, t, stream);
-  embed::sample_curve(model.weights.curve_table, b.curve_t, int(t.size()), b.curve, stream);
+  embed::sample_curve(model.weights.curve_table, b.curve_t, int(t.size()), b.curve, stream, model.weights.curve_dim);
   upload(b.ranges, ranges, stream);
   if (b.row_mod) upload(b.row_mod, row_mod, stream);
   if (b.video_head_t) upload(b.video_head_t, video_head_t, stream);
@@ -813,9 +814,11 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
 
   const int inner = heads * head_dim;
   const bool has_control = request != nullptr && !request->control_latent.empty();
+  const int adaln_rank = model.weights.curve_dim > 0 ? model.weights.curve_dim : model::curve_dim;
   b = {};
   b.timesteps = s.timesteps;
   b.range_count = s.range_count;
+  b.curve_dim = adaln_rank;
   b.step_ranges_cap = s.step_ranges_cap;
   b.swiglu_chunk = sc.swiglu_chunk;
   b.swiglu_quant = sc.swiglu_quant;
@@ -847,9 +850,9 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.res_prev2, s.hist >= 2 ? s.floats : 0, setup, head);
   slots.add(b.text, std::size_t(s.text) * hidden, setup, head);
   slots.add(b.rope, std::size_t(s.rows) * 3 * rope_freqs * 4, setup, head);
-  slots.add(b.curve, std::size_t(s.steps) * s.timesteps * curve_dim, setup, head);
+  slots.add(b.curve, std::size_t(s.steps) * s.timesteps * b.curve_dim, setup, head);
   slots.add(b.ranges, std::size_t(s.steps) * s.range_count, setup, head);
-  slots.add(b.step_curve, std::size_t(s.timesteps) * curve_dim, setup, head);
+  slots.add(b.step_curve, std::size_t(s.timesteps) * b.curve_dim, setup, head);
   slots.add(b.step_ranges, std::size_t(s.step_ranges_cap), setup, head);
   if (s.use_row_mod) {
     b.row_mod_stride = s.rows;
@@ -1276,6 +1279,10 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   if (has_dwd && model.weights.adaln_unpruned)
     throw std::runtime_error(
         "dwd_adapter: --dwd-adapter requires a pruned H3 checkpoint; use a pruned checkpoint or convert via `tela quantize`");
+  if (has_dwd && model.weights.curve_dim != dwd::k_t_dim)
+    throw std::runtime_error(std::format(
+        "dwd_adapter: --dwd-adapter requires AdaLN curve rank {} but DiT checkpoint has adaln_t_table rank {}",
+        dwd::k_t_dim, model.weights.curve_dim));
   Buffers& b = model.buffers;
   b.video_locked = detail::is_video_locked(request);
   const int steps = int(request.sigmas.size()) - 1;
