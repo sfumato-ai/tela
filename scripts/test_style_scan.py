@@ -474,11 +474,17 @@ def main() -> int:
         checks += 1
         repo = make_repo(base / "stale-missing-detail", "stale_allowlist_bad")
         orig_allow = ss.SLOP_FILENAME_ALLOWLIST
+        orig_host_allow = ss.HOST_SPLIT_FILENAME_ALLOWLIST
+        orig_cb_allow = ss.CALLBACK_BAG_ALLOWLIST
         try:
             ss.SLOP_FILENAME_ALLOWLIST = frozenset({"src/models/common/ghost_helpers.h"})
+            ss.HOST_SPLIT_FILENAME_ALLOWLIST = frozenset()
+            ss.CALLBACK_BAG_ALLOWLIST = frozenset()
             report = ss.scan_repo(repo, check_stale_allowlists=True)
         finally:
             ss.SLOP_FILENAME_ALLOWLIST = orig_allow
+            ss.HOST_SPLIT_FILENAME_ALLOWLIST = orig_host_allow
+            ss.CALLBACK_BAG_ALLOWLIST = orig_cb_allow
         has_missing = any(
             h["rule"] == "stale_allowlist" and "missing/deleted" in h["detail"]
             for files in report.get("slices", {}).values()
@@ -667,6 +673,76 @@ def main() -> int:
         if not ok_ex:
             failures += 1
             print(f"  out={out_ex[:400]}")
+
+        # Wave 4B anti-slop ratchets: cuda_ifdef_in_shared_header, CANONICAL_SERVE_FILENAME_DENYLIST,
+        # callback_bag_struct, host_split_filename (incl. ratcheted baseline allowlists).
+        checks += 1
+        w4_repo = base / "wave4b-ratchets"
+        (w4_repo / "native" / "src" / "engine").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "src" / "spec").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "src" / "serve").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "src" / "models" / "common").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "tests").mkdir(parents=True, exist_ok=True)
+        (w4_repo / "native" / "src" / "engine" / "foo_host.cpp").write_text("namespace tela::engine {}\n", encoding="utf-8")
+        (w4_repo / "native" / "src" / "engine" / "baz_cuda.cpp").write_text("namespace tela::engine {}\n", encoding="utf-8")
+        (w4_repo / "native" / "tests" / "bar_core.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
+        (w4_repo / "native" / "src" / "serve" / "async_server.h").write_text("#pragma once\n", encoding="utf-8")
+        (w4_repo / "native" / "src" / "serve" / "stats_history.cpp").write_text("namespace tela::serve {}\n", encoding="utf-8")
+        (w4_repo / "native" / "src" / "engine" / "bag.h").write_text(
+            "#pragma once\n"
+            "#include <functional>\n"
+            "namespace tela::engine {\n"
+            "struct BadOps {\n"
+            "  std::function<void()> a;\n"
+            "  std::function<int(int)> b;\n"
+            "  std::function<bool()> c;\n"
+            "};\n"
+            "struct TwoCallbacksOk {\n"
+            "  std::function<void()> a;\n"
+            "  std::function<void()> b;\n"
+            "};\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "native" / "src" / "spec" / "bad_ifdef.h").write_text(
+            "#pragma once\n"
+            "#ifdef TELA_HAS_CUDA\n"
+            "int x();\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "native" / "src" / "models" / "common" / "bad_seppia_ifdef.h").write_text(
+            "#pragma once\n"
+            "#if defined(SEPPIA_HAS_CUDA)\n"
+            "int y();\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (w4_repo / "native" / "src" / "serve" / "ok_clean.h").write_text("#pragma once\nint ok();\n", encoding="utf-8")
+        w4_rep = ss.scan_repo(w4_repo, include_tests=True, check_stale_allowlists=False)
+        w4_rc = w4_rep.get("rule_counts", {})
+        w4_ok = (
+            w4_rc.get("host_split_filename", 0) == 3
+            and w4_rc.get("canonical_filename", 0) == 2
+            and w4_rc.get("callback_bag_struct", 0) == 1
+            and w4_rc.get("cuda_ifdef_in_shared_header", 0) == 2
+        )
+        print(f"{'PASS' if w4_ok else 'FAIL'} wave4b-anti-slop-ratchets: rules={w4_rc}")
+        if not w4_ok:
+            failures += 1
+
+        # Verify stale_allowlist catches retired HOST_SPLIT_FILENAME_ALLOWLIST and CALLBACK_BAG_ALLOWLIST entries.
+        checks += 1
+        stale_repo = base / "wave4b-stale"
+        (stale_repo / "native" / "src" / "core").mkdir(parents=True, exist_ok=True)
+        (stale_repo / "native" / "src" / "core" / "clean.h").write_text("#pragma once\n", encoding="utf-8")
+        stale_rep = ss.scan_repo(stale_repo, include_tests=True, check_stale_allowlists=True)
+        stale_rc = stale_rep.get("rule_counts", {})
+        expected_stale = len(ss.HOST_SPLIT_FILENAME_ALLOWLIST) + len(ss.CALLBACK_BAG_ALLOWLIST)
+        stale_ok = stale_rc.get("stale_allowlist", 0) == expected_stale
+        print(f"{'PASS' if stale_ok else 'FAIL'} wave4b-stale-allowlist-ratchet: got={stale_rc.get('stale_allowlist', 0)} expected={expected_stale}")
+        if not stale_ok:
+            failures += 1
 
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0
