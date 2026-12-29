@@ -249,6 +249,9 @@ struct ProgressMeta {
   double encode_ms = -1.0;
   double dit_ms = -1.0;
   double decode_ms = -1.0;
+  const std::uint8_t* decoded_rgb = nullptr;
+  int decoded_w = 0;
+  int decoded_h = 0;
 };
 
 inline void emit_progress(tela_progress_fn fn, void* ctx, tela_stage stage, int step = 0, int steps = 0, int block = 0,
@@ -275,6 +278,11 @@ inline void emit_progress(tela_progress_fn fn, void* ctx, tela_stage stage, int 
   ev.dit_ms = meta.dit_ms;
   ev.decode_ms = meta.decode_ms;
   ev.cuda_stream = cuda_stream;
+  if (meta.decoded_rgb && meta.decoded_w > 0 && meta.decoded_h > 0) {
+    ev.decoded_rgb = meta.decoded_rgb;
+    ev.decoded_w = meta.decoded_w;
+    ev.decoded_h = meta.decoded_h;
+  }
   fn(ctx, &ev);
 }
 

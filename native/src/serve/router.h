@@ -409,7 +409,8 @@ class RenderRouter {
 
     std::shared_ptr<SyncCancelToken> make_sync_cancel_token();
     ImageRenderResult run_sync_image(const ImageRenderRequest& request,
-                                     const std::shared_ptr<SyncCancelToken>& token);
+                                     const std::shared_ptr<SyncCancelToken>& token,
+                                     const PreviewFn& on_preview = {});
     LegacyRenderResult run_sync_legacy(const LegacyRenderRequest& request,
                                        const std::shared_ptr<SyncCancelToken>& token);
 

@@ -340,6 +340,13 @@ target_include_directories(tela_serve_host PUBLIC src include)
 target_include_directories(tela_serve_host SYSTEM PUBLIC third_party)
 target_link_libraries(tela_serve_host PUBLIC tela_core_host tela_spec_host tela_seppia_serve)
 
+add_library(tela_ideogram4_preview STATIC
+  src/models/ideogram4/preview.cpp
+)
+tela_apply_warnings(tela_ideogram4_preview)
+target_include_directories(tela_ideogram4_preview PUBLIC src include)
+target_link_libraries(tela_ideogram4_preview PUBLIC tela_core_host)
+
 if(TELA_ENABLE_CUDA)
 add_library(tela_core STATIC
   src/core/arena.cpp
@@ -574,7 +581,7 @@ add_library(tela_ideogram4 STATIC
   src/models/ideogram4/kernels/ops.cu
   src/models/ideogram4/kernels/attn_d256.cu
 )
-target_link_libraries(tela_ideogram4 PUBLIC tela_qwen3vl tela_engine_util)
+target_link_libraries(tela_ideogram4 PUBLIC tela_qwen3vl tela_engine_util tela_ideogram4_preview)
 target_include_directories(tela_ideogram4 SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_ideogram4 PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 tela_apply_warnings(tela_ideogram4)
@@ -827,6 +834,7 @@ if(TELA_TESTS)
   tela_add_host_test(core_log tests/cpu/core/core_log.cpp tela_core_host)
   tela_add_host_test(core_os_net tests/cpu/core/core_os_net.cpp tela_seppia_serve)
   tela_add_host_test(os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core_host)
+  tela_add_host_test(ideogram4_preview tests/cpu/models/ideogram4_preview.cpp tela_ideogram4_preview)
   tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host)
   tela_add_host_test(regression_seeds tests/cpu/core/regression_seeds.cpp tela_core_host)
   target_compile_definitions(test_regression_seeds PRIVATE TELA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

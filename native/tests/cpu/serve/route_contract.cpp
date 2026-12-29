@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -707,11 +708,310 @@ void test_store_image_work_cap_evicts_and_never_starves_videos() {
             "store_image after stop() must not retain artifact");
 }
 
+void test_image_streaming_guards_disconnect_and_stalled_reader() {
+    auto parse_sse_events = [](const std::string& body) {
+        std::vector<nlohmann::json> out;
+        for (std::size_t pos = 0; (pos = body.find("data: ", pos)) != std::string::npos;) {
+            const std::size_t end = body.find('\n', pos);
+            const std::string line =
+                end == std::string::npos ? body.substr(pos + 6) : body.substr(pos + 6, end - pos - 6);
+            out.push_back(nlohmann::json::parse(line));
+            if (end == std::string::npos) break;
+            pos = end;
+        }
+        return out;
+    };
+
+    const Header ct_json{"Content-Type", "application/json"};
+
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool endless = false;
+        int stopped = 0;
+        std::atomic<int> render_calls{0};
+        const auto preview_png = std::make_shared<const std::string>("preview_png");
+
+        serve::RenderBackend backend;
+        backend.default_model = "image-test";
+        backend.render_image = [&](const serve::ImageRenderRequest& req,
+                                   const serve::RenderContext& ctx) {
+            render_calls.fetch_add(1, std::memory_order_acq_rel);
+            if (req.prompt == "invalid") {
+                throw tela::parse::ValidationError("bad \xff path", "size");
+            }
+            if (req.prompt == "zero_steps") {
+                if (ctx.on_preview) {
+                    ctx.on_preview(serve::PreviewFrame{preview_png, 0, 4, 8, 8, 1});
+                    ctx.on_preview(serve::PreviewFrame{preview_png, 0, 0, 8, 8, 2});
+                    ctx.on_preview(serve::PreviewFrame{preview_png, 0, -2, 8, 8, 3});
+                    ctx.on_preview(serve::PreviewFrame{preview_png, -1, 4, 8, 8, 4});
+                    ctx.on_preview(serve::PreviewFrame{preview_png, 4, 4, 8, 8, 5});
+                    ctx.on_preview(serve::PreviewFrame{preview_png, 3, 4, 8, 8, 6});
+                }
+                write_bytes_file(req.output_path, "final");
+                return serve::ImageRenderResult{64, 32, req.output_path, 1.0};
+            }
+            for (int step = 0;; ++step) {
+                if (ctx.on_preview) {
+                    ctx.on_preview(serve::PreviewFrame{preview_png, step % 4, 4, 8, 8,
+                                                       static_cast<std::uint64_t>(step)});
+                }
+                if (ctx.on_progress) ctx.on_progress(step);
+                if (ctx.check_cancelled()) {
+                    {
+                        std::lock_guard lk(mu);
+                        ++stopped;
+                    }
+                    cv.notify_all();
+                    throw std::runtime_error("cancelled");
+                }
+                bool keep_looping = false;
+                {
+                    std::unique_lock lk(mu);
+                    keep_looping = endless;
+                    if (keep_looping) {
+                        cv.wait_for(lk, std::chrono::milliseconds(5),
+                                    [&] { return !endless || ctx.check_cancelled(); });
+                    }
+                }
+                if (!keep_looping && step + 1 >= 4) break;
+            }
+            write_bytes_file(req.output_path, "final");
+            return serve::ImageRenderResult{64, 32, req.output_path, 1.0};
+        };
+
+        serve::ServerOptions cfg;
+        cfg.initially_ready = false;
+        serve::Server server(std::move(backend), cfg);
+        server.start();
+        const int port = server.port();
+
+        const ClientResponse loading_res = tela::serve_test::request(
+            port, "POST", "/v1/images/generations", std::span<const Header>(&ct_json, 1),
+            R"({"prompt":"x","stream":true,"partial_images":4})");
+        require(loading_res.status == 503 &&
+                    loading_res.header("Content-Type").find("application/json") != std::string::npos &&
+                    nlohmann::json::parse(loading_res.body)["error"]["code"] == "service_unavailable" &&
+                    render_calls.load() == 0,
+                "stream=true must return 503 JSON while server is loading");
+
+        server.set_ready(true);
+
+        const ClientResponse all = tela::serve_test::request(
+            port, "POST", "/v1/images/generations", std::span<const Header>(&ct_json, 1),
+            R"({"prompt":"x","stream":true,"partial_images":4})");
+        require(all.status == 200 &&
+                    all.header("Content-Type").starts_with("text/event-stream"),
+                "streamed image returns text/event-stream");
+        const auto all_events = parse_sse_events(all.body);
+        require(all_events.size() == 5, "expected 4 partial images + 1 completed");
+        for (int i = 0; i < 4; ++i) {
+            require(all_events[static_cast<std::size_t>(i)]["type"] == "image_generation.partial_image" &&
+                        all_events[static_cast<std::size_t>(i)]["partial_image_index"] == i &&
+                        all_events[static_cast<std::size_t>(i)]["step"] == i + 1 &&
+                        all_events[static_cast<std::size_t>(i)]["steps"] == 4 &&
+                        all_events[static_cast<std::size_t>(i)]["b64_json"] ==
+                            tela::base64::encode("preview_png"),
+                    "partial image event mismatch");
+        }
+        require(all_events[4]["type"] == "image_generation.completed" &&
+                    all_events[4]["b64_json"] == tela::base64::encode("final") &&
+                    all_events[4]["size"] == "64x32",
+                "completed event mismatch");
+
+        const ClientResponse zero_steps = tela::serve_test::request(
+            port, "POST", "/v1/images/generations", std::span<const Header>(&ct_json, 1),
+            R"({"prompt":"zero_steps","stream":true,"partial_images":4})");
+        require(zero_steps.status == 200, "f.steps == 0 must not crash");
+        const auto zero_events = parse_sse_events(zero_steps.body);
+        require(zero_events.size() == 3 &&
+                    zero_events[0]["partial_image_index"] == 0 && zero_events[0]["step"] == 1 &&
+                    zero_events[1]["partial_image_index"] == 1 && zero_events[1]["step"] == 4 &&
+                    zero_events[2]["type"] == "image_generation.completed",
+                "malformed step/steps frames must be ignored cleanly");
+
+        const ClientResponse two = tela::serve_test::request(
+            port, "POST", "/v1/images/generations", std::span<const Header>(&ct_json, 1),
+            R"({"prompt":"x","stream":true,"partial_images":2})");
+        require(two.status == 200 && parse_sse_events(two.body).size() == 3,
+                "partial_images=2 caps partial events");
+
+        const ClientResponse none = tela::serve_test::request(
+            port, "POST", "/v1/images/generations", std::span<const Header>(&ct_json, 1),
+            R"({"prompt":"x","stream":true})");
+        require(none.status == 200 && parse_sse_events(none.body).size() == 1,
+                "stream without partial_images sends only completed");
+
+        for (const auto& [body, param] : {
+                 std::pair{R"({"prompt":"x","stream":"yes"})", "stream"},
+                 std::pair{R"({"prompt":"x","stream":true,"n":2})", "n"},
+                 std::pair{R"({"prompt":"x","stream":true,"response_format":"url"})", "response_format"},
+                 std::pair{R"({"prompt":"x","stream":true,"partial_images":65})", "partial_images"},
+             }) {
+            const ClientResponse bad = tela::serve_test::request(
+                port, "POST", "/v1/images/generations", std::span<const Header>(&ct_json, 1), body);
+            require(bad.status == 400 &&
+                        nlohmann::json::parse(bad.body)["error"]["param"] == param,
+                    std::string("rejected bad streamed param: ") + param);
+        }
+
+        const std::vector<MultipartPart> edit_parts = {
+            {"prompt", "", "", "x"},
+            {"stream", "", "", "true"},
+            {"partial_images", "", "", "4"},
+            {"image", "ref.png", "image/png", "rgb"},
+        };
+        const ClientResponse edited =
+            tela::serve_test::post_multipart(port, "/v1/images/edits", edit_parts);
+        const auto edit_events = parse_sse_events(edited.body);
+        require(edited.status == 200 && edit_events.size() == 5 &&
+                    edit_events[0]["type"] == "image_edit.partial_image" &&
+                    edit_events[4]["type"] == "image_edit.completed",
+                "multipart edits stream with image_edit.* events");
+
+        const ClientResponse invalid = tela::serve_test::request(
+            port, "POST", "/v1/images/generations", std::span<const Header>(&ct_json, 1),
+            R"({"prompt":"invalid","stream":true})");
+        const auto err_events = parse_sse_events(invalid.body);
+        require(invalid.status == 200 && err_events.size() == 1 &&
+                    err_events[0]["type"] == "error" &&
+                    err_events[0]["error"]["param"] == "size" &&
+                    err_events[0]["error"]["type"] == "invalid_request_error",
+                "failed streamed render emits error event");
+
+        {
+            std::lock_guard lk(mu);
+            endless = true;
+        }
+        for (const bool abrupt : {false, true}) {
+            int prior_stopped = 0;
+            {
+                std::lock_guard lk(mu);
+                prior_stopped = stopped;
+            }
+            auto caller = tela::serve_test::OwnedSocket::connect(port, 5000);
+            const std::vector<Header> hdrs{ct_json};
+            require(tela::serve_test::send_all(
+                        caller.get(),
+                        tela::serve_test::format_request(
+                            "POST", "/v1/images/generations", hdrs,
+                            R"({"prompt":"x","stream":true,"partial_images":4})", true),
+                        5000),
+                    "raw streamed request sent");
+            require(tela::serve_test::recv_until(caller.get(), "event:", 5000).ends_with("event:"),
+                    "first preview arrived before disconnect");
+            if (abrupt) caller.close_rst();
+            else caller.close();
+            std::unique_lock lk(mu);
+            require(cv.wait_for(lk, std::chrono::seconds(10),
+                                [&] { return stopped == prior_stopped + 1; }),
+                    std::string("streamed render must cancel on ") + (abrupt ? "RST" : "FIN"));
+        }
+        {
+            std::lock_guard lk(mu);
+            endless = false;
+        }
+        cv.notify_all();
+
+        const int before_drain = render_calls.load(std::memory_order_acquire);
+        require(server.start_drain(), "start_drain succeeded");
+        const ClientResponse drain_res = tela::serve_test::request(
+            port, "POST", "/v1/images/generations", std::span<const Header>(&ct_json, 1),
+            R"({"prompt":"x","stream":true,"partial_images":4})");
+        require(drain_res.status == 503 &&
+                    drain_res.header("Content-Type").find("application/json") != std::string::npos &&
+                    nlohmann::json::parse(drain_res.body)["error"]["code"] == "service_unavailable" &&
+                    render_calls.load(std::memory_order_acquire) == before_drain,
+                "stream=true must return 503 JSON while server is draining");
+        server.stop();
+    }
+
+    for (const bool transition_to_loading : {false, true}) {
+        std::atomic<int> render_calls{0};
+        serve::Server* server_ptr = nullptr;
+        std::atomic<bool> trigger_transition{false};
+
+        serve::RenderBackend backend;
+        backend.default_model = "image-test";
+        backend.list_models = [&] {
+            if (trigger_transition.exchange(false, std::memory_order_acq_rel) && server_ptr) {
+                if (transition_to_loading) server_ptr->set_ready(false);
+                else (void)server_ptr->start_drain();
+            }
+            return nlohmann::json{
+                {"object", "list"},
+                {"data", nlohmann::json::array({{{"id", "alt-image"}, {"object", "model"}}})},
+            };
+        };
+        backend.render_image = [&](const serve::ImageRenderRequest& req, const serve::RenderContext&) {
+            render_calls.fetch_add(1, std::memory_order_acq_rel);
+            write_bytes_file(req.output_path, "final");
+            return serve::ImageRenderResult{64, 32, req.output_path, 1.0};
+        };
+
+        serve::ServerOptions cfg;
+        serve::Server server(std::move(backend), cfg);
+        server_ptr = &server;
+        server.start();
+        trigger_transition.store(true, std::memory_order_release);
+
+        const ClientResponse mid_res = tela::serve_test::request(
+            server.port(), "POST", "/v1/images/generations", std::span<const Header>(&ct_json, 1),
+            R"({"prompt":"x","model":"alt-image","stream":true,"partial_images":4})");
+        require(mid_res.status == 503 &&
+                    mid_res.header("Content-Type").find("application/json") != std::string::npos &&
+                    nlohmann::json::parse(mid_res.body)["error"]["code"] == "service_unavailable" &&
+                    render_calls.load(std::memory_order_acquire) == 0,
+                "mid-request phase transition before start_sse must return 503 JSON without opening SSE");
+        server.stop();
+    }
+
+    {
+        const auto big_png = std::make_shared<const std::string>(std::size_t{1} << 20, 'p');
+        std::promise<void> rendered;
+        serve::RenderBackend backend;
+        backend.default_model = "image-test";
+        backend.render_image = [&](const serve::ImageRenderRequest& req,
+                                   const serve::RenderContext& ctx) {
+            for (int step = 0; step < 32; ++step) {
+                ctx.on_preview(serve::PreviewFrame{big_png, step, 32, 8, 8,
+                                                   static_cast<std::uint64_t>(step)});
+            }
+            write_bytes_file(req.output_path, "final");
+            rendered.set_value();
+            return serve::ImageRenderResult{64, 32, req.output_path, 1.0};
+        };
+
+        serve::ServerOptions cfg;
+        serve::Server server(std::move(backend), cfg);
+        server.start();
+
+        auto reader = tela::serve_test::OwnedSocket::connect(server.port(), 5000);
+        const std::vector<Header> hdrs{ct_json};
+        require(tela::serve_test::send_all(
+                    reader.get(),
+                    tela::serve_test::format_request(
+                        "POST", "/v1/images/generations", hdrs,
+                        R"({"prompt":"x","stream":true,"partial_images":32})", false),
+                    5000),
+                "stalled reader request sent");
+        require(rendered.get_future().wait_for(std::chrono::seconds(20)) == std::future_status::ready,
+                "stalled reader must not block image render");
+        const std::string body = tela::serve_test::recv_all(reader.get(), 20000);
+        require(body.find("event: image_generation.completed") != std::string::npos &&
+                    body.size() > 32 * tela::base64::encode(*big_png).size(),
+                "stalled reader receives all queued events");
+        server.stop();
+    }
+}
+
 }  // namespace
 
 int main() {
     test_full_route_contract();
     test_legacy_render_enabled_delete_409_and_concurrent_idempotent_stop();
     test_store_image_work_cap_evicts_and_never_starves_videos();
+    test_image_streaming_guards_disconnect_and_stalled_reader();
     return 0;
 }

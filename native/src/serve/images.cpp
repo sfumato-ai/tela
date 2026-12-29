@@ -6,8 +6,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -19,10 +23,12 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::array<std::string_view, 9> k_ignored_image_keys = {
-    "quality", "background", "style", "user", "partial_images", "input_fidelity",
-    "moderation", "safety_identifier", "complexity",
+constexpr std::array<std::string_view, 8> k_ignored_image_keys = {
+    "quality", "background", "style", "user", "input_fidelity", "moderation",
+    "safety_identifier", "complexity",
 };
+
+constexpr int k_max_partial_images = 64;
 
 bool is_ignored_image_key(std::string_view key) noexcept {
     for (std::string_view k : k_ignored_image_keys) {
@@ -45,6 +51,75 @@ struct ParsedImageBody {
     const engine::Family* family = nullptr;
     std::optional<engine::ModelSpec> mspec;
     int count = 1;
+    bool stream = false;
+    int partial_images = 0;
+};
+
+nlohmann::json image_event(const ImageRenderRequest& item, std::string_view kind,
+                           std::string_view image, int width, int height, std::string_view format,
+                           std::int64_t created_at) {
+    return {{"type", std::string(item.is_edit ? "image_edit." : "image_generation.") + std::string(kind)},
+            {"b64_json", base64::encode(image)},
+            {"created_at", created_at},
+            {"size", std::to_string(width) + "x" + std::to_string(height)},
+            {"background", "opaque"},
+            {"output_format", format}};
+}
+
+class ImageSse final : public SseStream {
+  public:
+    ImageSse(AsyncResponseHandle handle_in, std::shared_ptr<SyncCancelToken> token_in,
+             std::atomic<int>& active_in) noexcept
+        : handle_(std::move(handle_in)), token_(std::move(token_in)), active_(active_in) {
+        active_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~ImageSse() noexcept override { active_.fetch_sub(1, std::memory_order_acq_rel); }
+
+    void push(const nlohmann::json& event) {
+        std::string text = "event: " + event.at("type").get<std::string>() + "\ndata: " +
+                           event.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
+                           "\n\n";
+        {
+            std::lock_guard lk(mu_);
+            if (gone_) return;
+            events_.push_back(std::move(text));
+        }
+        handle_.wake_sse();
+    }
+
+    void close() noexcept {
+        {
+            std::lock_guard lk(mu_);
+            closed_ = true;
+        }
+        handle_.wake_sse();
+    }
+
+    PumpStatus pump(std::string& out) override {
+        std::lock_guard lk(mu_);
+        if (events_.empty()) return closed_ ? PumpStatus::eof_clean : PumpStatus::wait;
+        out += events_.front();
+        events_.pop_front();
+        return PumpStatus::more;
+    }
+
+    void on_disconnect() override {
+        {
+            std::lock_guard lk(mu_);
+            gone_ = true;
+            events_.clear();
+        }
+        token_->trigger_disconnect();
+    }
+
+  private:
+    const AsyncResponseHandle handle_;
+    const std::shared_ptr<SyncCancelToken> token_;
+    std::atomic<int>& active_;
+    std::mutex mu_;
+    std::deque<std::string> events_;
+    bool closed_ = false;
+    bool gone_ = false;
 };
 
 }  // namespace
@@ -111,9 +186,11 @@ void Server::on_images_render(const HttpRequest& req, AsyncResponseHandle handle
                 parsed.spec.output_compression =
                     parse_int_range(part.bytes(), "output_compression", 0, 100);
             } else if (norm == "stream") {
-                if (parse::toggle("stream", parse::ascii_lower(parse::trim(part.bytes())))) {
-                    throw cli::BadRequest("stream=true is not supported", "stream");
-                }
+                parsed.stream =
+                    parse::toggle("stream", parse::ascii_lower(parse::trim(part.bytes())));
+            } else if (norm == "partial_images") {
+                parsed.partial_images =
+                    parse_int_range(part.bytes(), "partial_images", 0, k_max_partial_images);
             } else if (is_image_ref_field(norm)) {
                 parsed.spec.refs.push_back(materialize_or_resolve_part(resolver, part, ".png"));
             } else if (norm == "mask" || norm == "inpaint_mask") {
@@ -154,10 +231,18 @@ void Server::on_images_render(const HttpRequest& req, AsyncResponseHandle handle
             j.erase("n");
         }
         if (j.contains("stream") && !j["stream"].is_null()) {
-            if (!j["stream"].is_boolean() || j["stream"].get<bool>()) {
-                throw cli::BadRequest("stream=true is not supported", "stream");
+            if (!j["stream"].is_boolean()) {
+                throw cli::BadRequest("'stream' must be a boolean", "stream");
             }
+            parsed.stream = j["stream"].get<bool>();
             j.erase("stream");
+        }
+        if (j.contains("partial_images")) {
+            if (!j["partial_images"].is_null()) {
+                parsed.partial_images = parse_json_int_range(j["partial_images"], "partial_images",
+                                                             0, k_max_partial_images);
+            }
+            j.erase("partial_images");
         }
         if (j.contains("output_compression") && !j["output_compression"].is_null()) {
             parsed.spec.output_compression =
@@ -211,6 +296,13 @@ void Server::on_images_render(const HttpRequest& req, AsyncResponseHandle handle
     if (parsed.response_format != "b64_json" && parsed.response_format != "url") {
         throw cli::BadRequest("'response_format' must be b64_json or url", "response_format");
     }
+    if (parsed.stream && parsed.count != 1) {
+        throw cli::BadRequest("'n' must be 1 when stream is true", "n");
+    }
+    if (parsed.stream && parsed.response_format != "b64_json") {
+        throw cli::BadRequest("'response_format' must be b64_json when stream is true",
+                              "response_format");
+    }
     if (parsed.output_format == "jpg") parsed.output_format = "jpeg";
     if (parsed.output_format != "png" && parsed.output_format != "jpeg" &&
         parsed.output_format != "webp") {
@@ -236,6 +328,44 @@ void Server::on_images_render(const HttpRequest& req, AsyncResponseHandle handle
         parsed.response_format == "url" ? safe_url_base(req) : std::string{};
     const std::uint64_t base_seed = parsed.spec.seed;
 
+    const auto make_item = [&](std::uint64_t seed, const std::string& img_id) {
+        ImageRenderRequest item;
+        item.spec = parsed.spec;
+        item.spec.seed = seed;
+        item.output_path = work_dir_ / parse::path_from_utf8(img_id + ext);
+        item.spec.out = parse::utf8_from_path(item.output_path);
+        item.model = item.spec.model;
+        item.prompt = item.spec.prompt;
+        item.size = item.spec.size;
+        item.width = item.spec.width;
+        item.height = item.spec.height;
+        item.seed = item.spec.seed;
+        item.response_format = parsed.response_format;
+        item.output_format = parsed.output_format;
+        item.output_compression = item.spec.output_compression;
+        item.is_edit = is_edit;
+        item.refs = item.spec.refs;
+        item.mask_path = parsed.mask_path;
+        item.mask_suffix = parsed.mask_suffix;
+        return item;
+    };
+
+    if (parsed.stream) {
+        if (const ServerPhase phase = gate_.phase(); phase != ServerPhase::ready) {
+            throw ServeError(503,
+                             phase == ServerPhase::loading ? "server is still loading weights"
+                                                           : "server is shutting down",
+                             std::nullopt, "service_unavailable", {{"Retry-After", "2"}});
+        }
+        metrics_.record_request(route_id, 200);
+        stream_image(handle,
+                     make_item(base_seed == 0 ? cli::random_seed() : base_seed, next_id("img")),
+                     parsed.partial_images, req_id);
+        log_request(req_id, req.method, req.path, 200,
+                    std::chrono::duration<double, std::milli>(clock_.steady_now() - t0).count());
+        return;
+    }
+
     const std::shared_ptr<SyncCancelToken> sync_token = attach_sync_disconnect(handle);
     if (sync_token->is_cancelled()) return;
 
@@ -255,32 +385,14 @@ void Server::on_images_render(const HttpRequest& req, AsyncResponseHandle handle
         if (gate_.phase() != ServerPhase::ready) {
             throw ServeError(503, "server is shutting down", std::nullopt, "service_unavailable");
         }
-        ImageRenderRequest item;
-        item.spec = parsed.spec;
-        if (base_seed == 0) {
-            item.spec.seed = cli::random_seed();
-        } else {
-            std::uint64_t derived = base_seed + static_cast<std::uint64_t>(i);
-            if (derived < base_seed) ++derived;
-            item.spec.seed = derived;
+        std::uint64_t seed = cli::random_seed();
+        if (base_seed != 0) {
+            seed = base_seed + static_cast<std::uint64_t>(i);
+            if (seed < base_seed) ++seed;
         }
         const std::string img_id = next_id("img");
-        const fs::path out_path = work_dir_ / parse::path_from_utf8(img_id + ext);
-        item.spec.out = parse::utf8_from_path(out_path);
-        item.model = item.spec.model;
-        item.prompt = item.spec.prompt;
-        item.size = item.spec.size;
-        item.width = item.spec.width;
-        item.height = item.spec.height;
-        item.seed = item.spec.seed;
-        item.response_format = parsed.response_format;
-        item.output_format = parsed.output_format;
-        item.output_compression = item.spec.output_compression;
-        item.is_edit = is_edit;
-        item.refs = item.spec.refs;
-        item.mask_path = parsed.mask_path;
-        item.mask_suffix = parsed.mask_suffix;
-        item.output_path = out_path;
+        const ImageRenderRequest item = make_item(seed, img_id);
+        const fs::path& out_path = item.output_path;
         output_rollback.push(out_path);
 
         const ImageRenderResult rr = router_.run_sync_image(item, sync_token);
@@ -318,6 +430,63 @@ void Server::on_images_render(const HttpRequest& req, AsyncResponseHandle handle
     temps.clear();
     output_rollback.clear();
     finish_async(req, handle, route_id, json_response(200, body), req_id, t0);
+}
+
+void Server::stream_image(AsyncResponseHandle handle, ImageRenderRequest item, int partial_images,
+                          std::string_view req_id) {
+    const std::shared_ptr<SyncCancelToken> token = router_.make_sync_cancel_token();
+    const auto events = std::make_shared<ImageSse>(handle, token, active_sse_streams_);
+    handle.start_sse(events, base_headers(req_id));
+
+    TempFiles output_rollback;
+    output_rollback.push(item.output_path);
+    int sent = 0;
+    const PreviewFn on_preview = [&](const PreviewFrame& frame) {
+        if (!frame.png || frame.steps <= 0 || frame.step < 0 || frame.step >= frame.steps ||
+            partial_images <= 0) {
+            return;
+        }
+        const int limit = std::min(partial_images, frame.steps);
+        if (limit <= 0 || sent >= limit) return;
+        const std::int64_t current_bucket =
+            (static_cast<std::int64_t>(frame.step) + 1) * limit / frame.steps;
+        const std::int64_t prior_bucket =
+            static_cast<std::int64_t>(frame.step) * limit / frame.steps;
+        if (current_bucket == prior_bucket) return;
+        nlohmann::json event = image_event(item, "partial_image", *frame.png, frame.width,
+                                           frame.height, "png", clock_.unix_now());
+        event["partial_image_index"] = sent++;
+        event["step"] = frame.step + 1;
+        event["steps"] = frame.steps;
+        events->push(event);
+    };
+    const auto push_error = [&](int status, std::string_view message,
+                                const std::optional<std::string>& code,
+                                const std::optional<std::string>& param) {
+        nlohmann::json event = openai_error_json(status, message, param, code);
+        event["type"] = "error";
+        events->push(event);
+    };
+
+    try {
+        const ImageRenderResult result =
+            router_.run_sync_image(item, token, partial_images > 0 ? on_preview : PreviewFn{});
+        const fs::path& path = result.output_path.empty() ? item.output_path : result.output_path;
+        events->push(image_event(item, "completed", read_file_bytes(path),
+                                 result.width > 0 ? result.width : item.width,
+                                 result.height > 0 ? result.height : item.height,
+                                 item.output_format, clock_.unix_now()));
+    } catch (const ServeError& err) {
+        push_error(err.status, err.what(), err.code, err.param);
+    } catch (const cli::BadRequest& err) {
+        push_error(err.status, err.what(), err.code, err.param);
+    } catch (const parse::ValidationError& err) {
+        push_error(400, err.what(), std::nullopt,
+                   err.param.empty() ? std::nullopt : std::optional<std::string>(err.param));
+    } catch (const std::exception& err) {
+        push_error(500, err.what(), std::nullopt, std::nullopt);
+    }
+    events->close();
 }
 
 void Server::on_images_content(const HttpRequest& req, std::string_view image_id,

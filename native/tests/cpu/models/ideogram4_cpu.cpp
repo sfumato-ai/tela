@@ -10,6 +10,7 @@
 #include "models/ideogram4/dit.h"
 #include "models/ideogram4/lora_policy.h"
 #include "models/ideogram4/options.h"
+#include "models/ideogram4/preview.h"
 #include "models/ideogram4/pipeline.h"
 #include "models/ideogram4/snapback.h"
 #include "models/ideogram4/vae.h"
@@ -553,6 +554,19 @@ void test_inpaint_options_and_patchify() {
       }
     }
   }
+
+  std::vector<float> velocity(z_tok.size()), z_part(z_tok.size()), latent;
+  for (std::size_t i = 0; i < z_tok.size(); ++i) {
+    velocity[i] = std::sin(float(i)) * 0.5f;
+    z_part[i] = z_tok[i] - 0.25f * velocity[i];
+  }
+  denoised_latent_2x2(z_part, velocity, 0.25f, grid_h, grid_w, ae_ch, latent);
+  require(latent.size() == z_chw.size(), "denoised_latent_2x2 output size");
+  for (std::size_t i = 0; i < latent.size(); ++i)
+    require(std::abs(latent[i] - z_chw[i]) < 1e-4f, "denoised_latent_2x2 steps to t=1 and undoes norm_patchify_2x2");
+  std::vector<std::uint8_t> preview_rgb;
+  project_preview_rgb(latent, lh, lw, preview_rgb);
+  require(preview_rgb.size() == static_cast<std::size_t>(lh) * lw * 3u, "project_preview_rgb output size");
 
   std::vector<float> mask_ae(static_cast<std::size_t>(lh) * lw);
   for (int y = 0; y < lh; ++y)

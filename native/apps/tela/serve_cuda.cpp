@@ -746,6 +746,7 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
   std::vector<std::string> eff =
       build_effective_options(policy_, resolved_ckpt, target_family, job.options);
   if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
+  else if (is_image_out && ctx.on_preview) eff.push_back("preview=on");
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
 
   const std::optional<engine::Options> parsed_eff =

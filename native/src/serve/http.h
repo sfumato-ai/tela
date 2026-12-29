@@ -119,6 +119,8 @@ class Server final : public HttpRoutes {
                          std::string_view req_id, Clock::SteadyPoint t0);
     void on_images_render(const HttpRequest& req, AsyncResponseHandle handle, bool is_edit,
                           std::string_view req_id, RouteId route_id, Clock::SteadyPoint t0);
+    void stream_image(AsyncResponseHandle handle, ImageRenderRequest item, int partial_images,
+                      std::string_view req_id);
     void on_images_content(const HttpRequest& req, std::string_view image_id,
                            AsyncResponseHandle handle, std::string_view req_id,
                            Clock::SteadyPoint t0);
