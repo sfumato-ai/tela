@@ -16,7 +16,7 @@ Do not accept messy code merely because it works. Always prioritize structural s
    | Case | Decision | Why |
    | :--- | :--- | :--- |
    | `core/os.h` + `core/os/{mem,proc,term,fs}.cpp` | **Split** | 4 unrelated OS domains sharing near-zero state; each subfile implements pure functions from `core/os.h` with zero `internal.h`. |
-   | `apps/tela/serve.h` + `serve/{http,routes,jobs}.cpp` | **Split** | 3 independent concerns (socket server, HTTP route parsing, async job queue) with a narrow seam. |
+   | `src/serve/http.h` + `src/serve/{http,router,jobs,videos,images}.cpp` | **Split** | Independent concerns (HTTP server, routing, job queue, endpoints) with a narrow seam. |
    | `models/h3/pipeline.cpp` + `pipeline/{encode,inpaint}.cpp` | **Split (pure phases only)** | `encode.cpp` and `inpaint.cpp` are pure free functions (`EncodeContext`, `CanvasState`); keep `H3Pipeline` private in one `pipeline.cpp` (`< 1,000` L) with zero classes in `internal.h`. |
    | `models/h3/dit.cpp`, `models/h3/video_vae.cpp` | **Keep one file** | One cohesive neural architecture; reading the forward pass top-to-bottom beats tab-jumping through artificial `dit_block.cpp` / `dit_helpers.cpp`. |
    | `kernels/attn/dense.cu`, `kernels/linear/int8.cu` | **Keep one file** | Tightly coupled PTX/CUDA `__device__` helpers + kernels; cross-TU splits break inlining and risk register spills. |

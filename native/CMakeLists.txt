@@ -79,14 +79,6 @@ endif()
 
 find_package(Threads REQUIRED)
 
-add_library(tela_httplib INTERFACE)
-target_include_directories(tela_httplib SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
-target_link_libraries(tela_httplib INTERFACE Threads::Threads)
-if(WIN32)
-  target_link_libraries(tela_httplib INTERFACE ws2_32 crypt32)
-endif()
-add_library(httplib::httplib ALIAS tela_httplib)
-
 set(TELA_HAS_SM120A_ENABLED OFF)
 if(TELA_ENABLE_CUDA)
   find_package(CUDAToolkit REQUIRED)
@@ -736,15 +728,6 @@ target_include_directories(tela_cli_support PUBLIC ${PROJECT_SOURCE_DIR}/src ${P
 target_include_directories(tela_cli_support SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party)
 target_link_libraries(tela_cli_support PUBLIC tela_serve_host tela_spec_host tela_engine)
 tela_apply_warnings(tela_cli_support)
-
-add_library(tela_serve_legacy STATIC EXCLUDE_FROM_ALL
-  apps/tela/serve/jobs.cpp
-  apps/tela/serve/routes.cpp
-  apps/tela/serve/http.cpp
-  apps/tela/serve/preview.cpp
-)
-target_include_directories(tela_serve_legacy PRIVATE ${PROJECT_SOURCE_DIR}/apps/tela)
-target_link_libraries(tela_serve_legacy PRIVATE tela_engine httplib::httplib)
 
 add_executable(tela-cli
   apps/tela/main.cpp

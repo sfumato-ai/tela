@@ -69,7 +69,6 @@ LOADER_PATH_UTF8_FILES: frozenset[str] = frozenset({
     "apps/tela/render.cpp",
     "apps/tela/serve.cpp",
     "apps/tela/serve_cuda.cpp",
-    "apps/tela/serve/routes.cpp",
     "apps/tela/refmod.cpp",
     "apps/tela/output_name.h",
     "apps/tela/pull.cpp",
@@ -311,7 +310,7 @@ def is_allowed_win32_file(rel: str) -> bool:
     norm = f"/{rel}"
     return (
         is_public_c_header(rel)
-        or name in ("os.h", "check.cpp", "http.cpp")
+        or name in ("os.h", "check.cpp")
         or "/core/os/" in norm
         or "/cli/" in norm
         or "/apps/" in norm
