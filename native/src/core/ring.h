@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -30,13 +31,20 @@ inline constexpr std::size_t k_pin_max_slices = 16;
 
 struct PinSlice { std::size_t offset_bytes = 0, bytes = 0; };
 
+using HostRangeEmitFn = std::function<void(std::size_t offset_bytes, std::size_t bytes)>;
+
 std::vector<PinSlice> plan_pin_slices(std::size_t total_bytes, std::size_t page_bytes,
                                       std::size_t slice_bytes = k_pin_slice_bytes,
                                       std::size_t max_slices = k_pin_max_slices);
 
+void split_registered_host_range(std::size_t offset_bytes, std::size_t bytes, bool is_pinned,
+                                 std::size_t pin_offset_bytes, std::size_t pin_bytes,
+                                 std::span<const PinSlice> slices, const HostRangeEmitFn& emit);
+
 struct SlicedPinnedHost {
   static bool register_slices(std::byte* base, std::size_t span_bytes, unsigned flags,
-                              std::vector<PinSlice>& out_slices, std::vector<void*>* out_dev_ptrs = nullptr) noexcept;
+                              std::vector<PinSlice>& out_slices, std::vector<void*>* out_dev_ptrs = nullptr,
+                              std::size_t slice_bytes = k_pin_slice_bytes) noexcept;
   static void unregister_slices(std::byte* base, std::vector<PinSlice>& slices) noexcept;
 };
 
@@ -207,8 +215,11 @@ class Pinned {
   void commit(std::size_t offset_bytes, std::size_t bytes);
   void decommit(std::size_t offset_bytes, std::size_t bytes) noexcept;
   bool pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes = 0,
-           const char* perf_key = "host_pin_pageable");
+           const char* perf_key = "host_pin_pageable",
+           std::size_t slice_bytes = cuda::k_pin_slice_bytes);
   void unpin() noexcept;
+  void append_copies(std::size_t offset_bytes, std::size_t dst_offset_bytes, std::size_t bytes,
+                     std::vector<Copy>& out) const;
 
   std::byte* data() const noexcept { return data_; }
   std::size_t size() const noexcept { return size_; }
@@ -217,6 +228,7 @@ class Pinned {
   std::size_t pinned_offset() const noexcept {
     return pinned_base_ ? std::size_t(pinned_base_ - data_) : 0;
   }
+  std::span<const cuda::PinSlice> pinned_slices() const noexcept { return pinned_slices_; }
 
  private:
   struct UnpinnedTag {};

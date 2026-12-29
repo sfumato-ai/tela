@@ -979,7 +979,7 @@ AllocatedHost allocate_host(const Config& cfg, WeightPrecision precision, int v_
   out.host.pieces.copies.resize(lay.starts.size());
   for (std::size_t p = 0; p < lay.starts.size(); ++p) {
     out.bases[p] = base + lay.starts[p];
-    out.host.pieces.copies[p] = {{out.bases[p], 0, lay.ends[p]}};
+    out.host.region->append_copies(lay.starts[p], 0, lay.ends[p], out.host.pieces.copies[p]);
   }
   return out;
 }

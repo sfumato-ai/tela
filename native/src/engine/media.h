@@ -170,7 +170,7 @@ class SpillFrameSink final : public FrameSink {
   bool is_finished() const noexcept { return finished_; }
   int width() const noexcept { return width_; }
   int height() const noexcept { return height_; }
-  int frame_count() const noexcept { return static_cast<int>(ranges_.size()); }
+  int frame_count() const noexcept { return frames_written_; }
   double fps() const noexcept { return fps_; }
   std::shared_ptr<SpillSession> session() const noexcept { return session_; }
   std::vector<SpillRange>& ranges() noexcept { return ranges_; }
@@ -182,7 +182,7 @@ class SpillFrameSink final : public FrameSink {
   std::shared_ptr<SpillSession> session_;
   std::vector<SpillRange> ranges_;
   std::vector<float> audio_;
-  int width_ = 0, height_ = 0, audio_rate_ = 0;
+  int width_ = 0, height_ = 0, frames_written_ = 0, audio_rate_ = 0;
   double fps_ = 24.0;
   std::size_t frame_bytes_ = 0;
   bool open_ = false, finished_ = false;

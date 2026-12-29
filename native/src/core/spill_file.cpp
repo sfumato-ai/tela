@@ -376,7 +376,9 @@ Pieces LayerTable::pieces(int passes) const {
         if (!spilled_[i].file) throw std::logic_error("LayerTable::pieces: layer not committed");
         p.copies.push_back({spilled_[i].copy()});
       } else {
-        p.copies.push_back({Copy{ram_->data() + offsets_[i], 0, sizes_[i], nullptr}});
+        std::vector<Copy> layer_copies;
+        ram_->append_copies(offsets_[i], 0, sizes_[i], layer_copies);
+        p.copies.push_back(std::move(layer_copies));
       }
     }
   }

@@ -337,6 +337,7 @@ void SpillFrameSink::open(int width, int height, int expected_frames, double fps
   const std::size_t est = expected_frames > 0 ? os::checked_rgb_bytes(expected_frames, height, width) : frame_bytes_;
   session_ = SpillSession::open(spill_root_, vram::sat_add(est, std::size_t(64) << 20));
   ranges_.clear();
+  frames_written_ = 0;
   if (expected_frames > 0) ranges_.reserve(static_cast<std::size_t>(expected_frames));
   audio_.clear(), audio_rate_ = 0;
   if (audio.kind == AudioSourceKind::pcm_f32 && audio.pcm.pcm && audio.pcm.samples > 0 && audio.pcm.rate > 0) {
@@ -352,6 +353,7 @@ void SpillFrameSink::write_frame(const std::uint8_t* rgb) {
   if (!open_ || !session_) fail("SpillFrameSink::write_frame: sink is not open");
   if (!rgb) fail("SpillFrameSink::write_frame: null RGB frame");
   ranges_.push_back(session_->write_host(reinterpret_cast<const std::byte*>(rgb), frame_bytes_));
+  ++frames_written_;
 }
 
 void SpillFrameSink::finish() {
