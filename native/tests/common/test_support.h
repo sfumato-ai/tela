@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -79,6 +81,20 @@ void check_eq(const A& lhs, const B& rhs, const char* lhs_expr, const char* rhs_
     fail_at(file, line,
             std::string(lhs_expr) + " == " + rhs_expr + " (got " + format_value(lhs) +
                 " vs " + format_value(rhs) + ")");
+  }
+}
+
+template <class A, class B, class Tol>
+void check_near(const A& lhs, const B& rhs, const Tol& tol, const char* lhs_expr,
+                const char* rhs_expr, const char* tol_expr, const char* file, int line) {
+  const double a = static_cast<double>(lhs);
+  const double b = static_cast<double>(rhs);
+  const double t = static_cast<double>(tol);
+  if (!(std::fabs(a - b) <= t)) {
+    std::ostringstream oss;
+    oss << "|" << lhs_expr << " - " << rhs_expr << "| <= " << tol_expr
+        << " (got " << a << " vs " << b << ", diff " << std::fabs(a - b) << ")";
+    fail_at(file, line, oss.str());
   }
 }
 
@@ -389,28 +405,96 @@ inline std::string perf_note_reason(std::string_view tag) {
   return tela::perf::state().snapshot().note_reason(tag);
 }
 
-inline std::string escape_json_str(std::string_view s) {
+inline std::mutex& matrix_ledger_file_mutex() noexcept {
+  static std::mutex ledger_mu;
+  return ledger_mu;
+}
+
+inline std::string sanitize_ledger_name(std::string_view raw) {
   std::string out;
-  out.reserve(s.size() + 8);
-  for (unsigned char ch : s) {
-    if (ch == '\\' || ch == '"') {
-      out.push_back('\\');
-      out.push_back(static_cast<char>(ch));
-    } else if (ch == '\n') {
-      out += "\\n";
-    } else if (ch == '\r') {
-      out += "\\r";
-    } else if (ch == '\t') {
-      out += "\\t";
-    } else if (ch < 0x20u) {
-      char buf[7];
-      std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
-      out += buf;
-    } else {
-      out.push_back(static_cast<char>(ch));
+  out.reserve(raw.size());
+  for (char ch : raw) {
+    const unsigned char uc = static_cast<unsigned char>(ch);
+    const bool ok = std::isalnum(uc) != 0 || ch == '_' || ch == '.' || ch == '-';
+    out.push_back(ok ? ch : '_');
+  }
+  return out.empty() ? std::string("unknown_test") : out;
+}
+
+inline void append_json_str(std::string& out, std::string_view text) {
+  out.push_back('"');
+  for (unsigned char ch : text) {
+    switch (ch) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (ch < 0x20u) {
+          char buf[7];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+          out += buf;
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+        break;
     }
   }
-  return out;
+  out.push_back('"');
+}
+
+inline std::string escape_json_str(std::string_view text) {
+  std::string quoted;
+  quoted.reserve(text.size() + 10);
+  append_json_str(quoted, text);
+  return quoted.substr(1, quoted.size() - 2);
+}
+
+inline std::string format_matrix_ledger_line(std::string_view axis, std::string_view item,
+                                             std::string_view cell, bool is_positive,
+                                             std::string_view proof_kind, int assertions_passed) {
+  std::string line = "{\"assertions_passed\":";
+  line += std::to_string(assertions_passed < 1 ? 1 : assertions_passed);
+  line += ",\"axis\":";
+  append_json_str(line, axis);
+  line += ",\"cell\":";
+  append_json_str(line, cell);
+  line += ",\"item\":";
+  append_json_str(line, item);
+  line += ",\"mode\":";
+  append_json_str(line, is_positive ? "positive" : "negative");
+  line += ",";
+  append_json_str(line, is_positive ? "oracle_kind" : "rejection_kind");
+  line += ":";
+  append_json_str(line, proof_kind);
+  line += "}\n";
+  return line;
+}
+
+inline void append_matrix_ledger_lines(const std::filesystem::path& dir,
+                                       std::string_view sanitized_test_name,
+                                       std::span<const std::string> lines) {
+  if (lines.empty()) return;
+  std::lock_guard lock(matrix_ledger_file_mutex());
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  const std::string fname =
+      std::string(sanitized_test_name) + "." + std::to_string(tela::os::process_id()) + ".jsonl";
+  const std::filesystem::path out_path = dir / fname;
+  std::ofstream out(out_path, std::ios::binary | std::ios::app);
+  if (!out.good()) {
+    throw std::runtime_error("MatrixLedger: failed to open " + tela::parse::utf8_from_path(out_path));
+  }
+  for (const std::string& line : lines) {
+    out.write(line.data(), static_cast<std::streamsize>(line.size()));
+  }
+  out.flush();
+  if (!out.good()) {
+    throw std::runtime_error("MatrixLedger: write failed for " + tela::parse::utf8_from_path(out_path));
+  }
 }
 
 inline void emit_matrix_ledger(std::string_view test_name, std::string_view axis,
@@ -419,21 +503,13 @@ inline void emit_matrix_ledger(std::string_view test_name, std::string_view axis
                                int assertions_passed = 1) {
   const std::string dir = tela::os::env_var("TELA_MATRIX_LEDGER_DIR");
   if (dir.empty()) return;
-  static std::mutex ledger_mu;
-  std::lock_guard lock(ledger_mu);
-  std::error_code ec;
-  const std::filesystem::path root = tela::parse::path_from_utf8(dir);
-  std::filesystem::create_directories(root, ec);
-  const std::string fname =
-      std::string(test_name) + "." + std::to_string(tela::os::process_id()) + ".jsonl";
-  std::ofstream out(root / fname, std::ios::binary | std::ios::app);
-  if (!out.good()) return;
-  out << "{\"assertions_passed\":" << (assertions_passed < 1 ? 1 : assertions_passed)
-      << ",\"axis\":\"" << escape_json_str(axis) << "\",\"cell\":\"" << escape_json_str(cell)
-      << "\",\"item\":\"" << escape_json_str(item) << "\",\"mode\":\""
-      << (is_positive ? "positive" : "negative") << "\",\""
-      << (is_positive ? "oracle_kind" : "rejection_kind") << "\":\""
-      << escape_json_str(proof_kind) << "\"}\n";
+  const std::string line =
+      format_matrix_ledger_line(axis, item, cell, is_positive, proof_kind, assertions_passed);
+  const std::string lines[1] = {line};
+  try {
+    append_matrix_ledger_lines(tela::parse::path_from_utf8(dir), sanitize_ledger_name(test_name), lines);
+  } catch (...) {
+  }
 }
 
 template <class Fn>
@@ -466,28 +542,18 @@ int run(const char* suite_name, Fn&& fn) {
 #define TELA_TEST_EQ(lhs, rhs) \
   ::tela::test::check_eq((lhs), (rhs), #lhs, #rhs, __FILE__, __LINE__)
 
-#define TELA_TEST_NEAR(lhs, rhs, tol)                                                       \
-  do {                                                                                      \
-    const double _a = static_cast<double>(lhs);                                             \
-    const double _b = static_cast<double>(rhs);                                             \
-    const double _t = static_cast<double>(tol);                                             \
-    if (!(std::fabs(_a - _b) <= _t)) {                                                      \
-      std::ostringstream _oss;                                                              \
-      _oss << "|" << #lhs << " - " << #rhs << "| <= " << #tol                               \
-           << " (got " << _a << " vs " << _b << ", diff " << std::fabs(_a - _b) << ")";     \
-      ::tela::test::fail_at(__FILE__, __LINE__, _oss.str());                                \
-    }                                                                                       \
-  } while (false)
+#define TELA_TEST_NEAR(lhs, rhs, tol) \
+  ::tela::test::check_near((lhs), (rhs), (tol), #lhs, #rhs, #tol, __FILE__, __LINE__)
 
 #define TELA_TEST_THROWS(stmt, ExcType)                                                     \
   do {                                                                                      \
-    bool _caught = false;                                                                   \
+    bool tela_test_caught_ = false;                                                         \
     try {                                                                                   \
       stmt;                                                                                 \
     } catch (const ExcType&) {                                                              \
-      _caught = true;                                                                       \
+      tela_test_caught_ = true;                                                             \
     }                                                                                       \
-    if (!_caught) {                                                                         \
+    if (!tela_test_caught_) {                                                               \
       ::tela::test::fail_at(__FILE__, __LINE__, "expected " #ExcType " from: " #stmt);      \
     }                                                                                       \
   } while (false)

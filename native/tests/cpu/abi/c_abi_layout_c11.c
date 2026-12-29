@@ -24,6 +24,9 @@ _Static_assert(TELA_PREVIEW_AUTO == 0, "TELA_PREVIEW_AUTO enum value changed");
 _Static_assert(TELA_PREVIEW_ON == 1, "TELA_PREVIEW_ON enum value changed");
 _Static_assert(TELA_PREVIEW_OFF == 2, "TELA_PREVIEW_OFF enum value changed");
 
+_Static_assert(sizeof(tela_stage) == 4, "tela_stage ABI v5 enum width changed");
+_Static_assert(sizeof(tela_preview) == 4, "tela_preview ABI v5 enum width changed");
+
 #if INTPTR_MAX == INT64_MAX
 /* Lock C ABI v5 64-bit struct sizes, alignments, and member offsets across Linux LP64 and Windows LLP64. */
 _Static_assert(sizeof(tela_picture) == 32, "tela_picture ABI v5 size changed");

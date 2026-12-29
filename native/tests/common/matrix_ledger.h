@@ -1,13 +1,9 @@
 #pragma once
 
-#include "core/os.h"
-#include "core/parse.h"
+#include "common/test_support.h"
 
-#include <cctype>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -54,7 +50,7 @@ constexpr std::string_view name_of(RejectionKind kind) noexcept {
 
 class MatrixLedger {
  public:
-  explicit MatrixLedger(std::string_view test_name) : test_name_(sanitize_name(test_name)) {
+  explicit MatrixLedger(std::string_view test_name) : test_name_(sanitize_ledger_name(test_name)) {
     const std::string raw = tela::os::env_var("TELA_MATRIX_LEDGER_DIR");
     if (!raw.empty()) {
       dir_ = tela::parse::path_from_utf8(raw);
@@ -80,7 +76,7 @@ class MatrixLedger {
     if (assertions_passed < 1) {
       throw std::invalid_argument("MatrixLedger::record_positive: assertions_passed must be >= 1");
     }
-    record_line(axis, item, cell, "positive", "oracle_kind", oracle_kind, assertions_passed);
+    record_line(axis, item, cell, true, oracle_kind, assertions_passed);
   }
 
   void record_positive(std::string_view axis, std::string_view item, std::string_view cell,
@@ -93,7 +89,7 @@ class MatrixLedger {
     if (assertions_passed < 1) {
       throw std::invalid_argument("MatrixLedger::record_negative: assertions_passed must be >= 1");
     }
-    record_line(axis, item, cell, "negative", "rejection_kind", rejection_kind, assertions_passed);
+    record_line(axis, item, cell, false, rejection_kind, assertions_passed);
   }
 
   void record_negative(std::string_view axis, std::string_view item, std::string_view cell,
@@ -109,82 +105,16 @@ class MatrixLedger {
       if (lines_.empty()) return;
       pending.swap(lines_);
     }
-    std::error_code ec;
-    std::filesystem::create_directories(dir_, ec);
-    const std::string fname = test_name_ + "." + std::to_string(tela::os::process_id()) + ".jsonl";
-    const std::filesystem::path out_path = dir_ / fname;
-    std::ofstream out(out_path, std::ios::binary | std::ios::app);
-    if (!out.good()) {
-      throw std::runtime_error("MatrixLedger: failed to open " + tela::parse::utf8_from_path(out_path));
-    }
-    for (const std::string& line : pending) {
-      out.write(line.data(), static_cast<std::streamsize>(line.size()));
-    }
-    out.flush();
-    if (!out.good()) {
-      throw std::runtime_error("MatrixLedger: write failed for " + tela::parse::utf8_from_path(out_path));
-    }
+    append_matrix_ledger_lines(dir_, test_name_, pending);
   }
 
  private:
-  static std::string sanitize_name(std::string_view raw) {
-    std::string out;
-    out.reserve(raw.size());
-    for (char ch : raw) {
-      const unsigned char uc = static_cast<unsigned char>(ch);
-      const bool ok = std::isalnum(uc) != 0 || ch == '_' || ch == '.' || ch == '-';
-      out.push_back(ok ? ch : '_');
-    }
-    return out.empty() ? std::string("unknown_test") : out;
-  }
-
-  static void append_json_str(std::string& out, std::string_view text) {
-    out.push_back('"');
-    for (unsigned char ch : text) {
-      switch (ch) {
-        case '"': out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\b': out += "\\b"; break;
-        case '\f': out += "\\f"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default:
-          if (ch < 0x20u) {
-            char buf[7];
-            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
-            out += buf;
-          } else {
-            out.push_back(static_cast<char>(ch));
-          }
-          break;
-      }
-    }
-    out.push_back('"');
-  }
-
   void record_line(std::string_view axis, std::string_view item, std::string_view cell,
-                   std::string_view mode, std::string_view proof_key, std::string_view proof_val,
-                   int assertions_passed) {
+                   bool is_positive, std::string_view proof_val, int assertions_passed) {
     std::lock_guard lock(mu_);
     ++recorded_;
     if (!enabled_) return;
-    std::string line = "{\"assertions_passed\":";
-    line += std::to_string(assertions_passed);
-    line += ",\"axis\":";
-    append_json_str(line, axis);
-    line += ",\"cell\":";
-    append_json_str(line, cell);
-    line += ",\"item\":";
-    append_json_str(line, item);
-    line += ",\"mode\":";
-    append_json_str(line, mode);
-    line += ",";
-    append_json_str(line, proof_key);
-    line += ":";
-    append_json_str(line, proof_val);
-    line += "}\n";
-    lines_.push_back(std::move(line));
+    lines_.push_back(format_matrix_ledger_line(axis, item, cell, is_positive, proof_val, assertions_passed));
   }
 
   std::string test_name_;

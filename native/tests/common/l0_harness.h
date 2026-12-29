@@ -395,6 +395,55 @@ inline float event_elapsed_us(tela::gpu::Event& ev0, tela::gpu::Event& ev1, cuda
 }
 
 template <class T, class CaptureFn, class PoisonFn>
+inline void verify_graph_capture_parity(cudaStream_t stream, CaptureFn&& fn, DeviceArray<T>& out,
+                                        PoisonFn&& poison_scratch) {
+  TELA_TEST_CHECK(stream != nullptr);
+
+  out.poison_nan(stream);
+  poison_scratch();
+  fn();
+  tela::gpu::sync_download(stream);
+  if (out.is_guarded()) out.check_guards("verify_graph_capture_parity(eager)");
+  const std::vector<T> eager_ref = out.download();
+
+  if constexpr (std::is_floating_point_v<T> || std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>) {
+    for (std::size_t i = 0; i < eager_ref.size(); ++i) {
+      TELA_TEST_CHECK(std::isfinite(to_f64(eager_ref[i])));
+    }
+  }
+  if (!eager_ref.empty()) {
+    const auto raw_bytes = std::as_bytes(std::span<const T>(eager_ref));
+    TELA_TEST_CHECK(
+        std::any_of(raw_bytes.begin(), raw_bytes.end(), [](std::byte b) { return b != std::byte{0xFF}; }));
+  }
+
+  ::test_gpu::detail::GraphHandle graph;
+  CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  {
+    ::test_gpu::detail::GraphCaptureGuard cap_guard(stream);
+    fn();
+    cap_guard.disarm();
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph.graph));
+  }
+  TELA_TEST_CHECK(graph.graph != nullptr);
+
+  ::test_gpu::detail::GraphExecHandle exec;
+  CUDA_CHECK(cudaGraphInstantiate(&exec.exec, graph.graph, 0));
+
+  for (int replay = 0; replay < 2; ++replay) {
+    out.poison_nan(stream);
+    poison_scratch();
+    CUDA_CHECK(cudaGraphLaunch(exec.exec, stream));
+    tela::gpu::sync_download(stream);
+    if (out.is_guarded()) out.check_guards("verify_graph_capture_parity(replay)");
+    const std::vector<T> graph_out = out.download();
+    TELA_TEST_EQ(graph_out.size(), eager_ref.size());
+    TELA_TEST_CHECK(graph_out.empty() ||
+                    std::memcmp(graph_out.data(), eager_ref.data(), graph_out.size() * sizeof(T)) == 0);
+  }
+}
+
+template <class T, class CaptureFn, class PoisonFn>
 inline void verify_graph_capture_parity(cudaStream_t stream, CaptureFn&& fn, ::test_gpu::DeviceBuf<T>& out,
                                         PoisonFn&& poison_scratch) {
   ::test_gpu::verify_graph_capture_parity(stream, std::forward<CaptureFn>(fn), out,

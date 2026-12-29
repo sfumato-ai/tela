@@ -81,7 +81,7 @@ bool parse_seed_line(std::string_view raw_line, SeedEntry& out) {
 std::filesystem::path locate_seeds_file() {
 #ifdef TELA_SOURCE_DIR
   const std::filesystem::path from_src =
-      std::filesystem::path(TELA_SOURCE_DIR) / "tests" / "regressions" / "seeds.txt";
+      tela::parse::path_from_utf8(TELA_SOURCE_DIR) / "tests" / "regressions" / "seeds.txt";
   if (std::filesystem::is_regular_file(from_src)) return from_src;
 #endif
   return check::repo("native/tests/regressions/seeds.txt");
@@ -139,10 +139,10 @@ void test_harness_and_matrix_ledger() {
 
   tela::test::TempDir tmp("tela_matrix_ledger");
   const std::string dir_u8 = tela::parse::utf8_from_path(tmp.path());
-  check::EnvGuard env("TELA_MATRIX_LEDGER_DIR", dir_u8);
+  tela::test::ScopedEnv env("TELA_MATRIX_LEDGER_DIR", dir_u8.c_str());
 
   {
-    tela::test::MatrixLedger ledger("regression_seeds");
+    tela::test::MatrixLedger ledger("regression/seeds");
     TELA_TEST_CHECK(ledger.enabled());
     ledger.record_positive("seed_bank", "seeds.txt", "parse\"ok", tela::test::OracleKind::roundtrip, 2);
     ledger.record_negative("seed_bank", "malformed", "bad_hex", tela::test::RejectionKind::exception, 1);
@@ -154,7 +154,7 @@ void test_harness_and_matrix_ledger() {
     ledger.flush();
   }
 
-  tela::test::emit_matrix_ledger("regression_seeds", "seed_bank", "hook", "direct", true, "roundtrip", 1);
+  tela::test::emit_matrix_ledger("regression/seeds", "seed_bank", "hook", "direct", true, "roundtrip", 1);
 
   const std::filesystem::path ledger_file =
       tmp.child("regression_seeds." + std::to_string(tela::os::process_id()) + ".jsonl");
@@ -169,6 +169,14 @@ void test_harness_and_matrix_ledger() {
   TELA_TEST_CHECK(lines[0].find("parse\\\"ok") != std::string::npos);
   TELA_TEST_CHECK(lines[1].find("\"rejection_kind\":\"exception\"") != std::string::npos);
   TELA_TEST_CHECK(lines[2].find("\"item\":\"hook\"") != std::string::npos);
+
+  {
+    tela::test::ScopedEnv unset_env("TELA_MATRIX_LEDGER_DIR", nullptr);
+    TELA_TEST_EQ(tela::os::env_var("TELA_MATRIX_LEDGER_DIR"), std::string{});
+    tela::test::MatrixLedger disabled("regression_seeds");
+    TELA_TEST_CHECK(!disabled.enabled());
+  }
+  TELA_TEST_EQ(tela::os::env_var("TELA_MATRIX_LEDGER_DIR"), dir_u8);
 }
 
 }  // namespace
