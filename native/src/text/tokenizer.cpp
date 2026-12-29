@@ -1,6 +1,7 @@
 #include "text/detail.h"
 
 #include "core/os.h"
+#include "core/parse.h"
 
 #include <utf8proc/utf8proc.h>
 
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -729,5 +731,41 @@ std::int32_t Tokenizer::special_id(std::string_view token) const {
 
 const TokenizerConfig& Tokenizer::config() const noexcept { return impl_->config; }
 SplitRule Tokenizer::split_rule() const noexcept { return impl_->split_rule; }
+
+namespace {
+
+bool is_tokenizer_dir(const std::filesystem::path& dir) {
+  std::error_code ec;
+  namespace fs = std::filesystem;
+  return !dir.empty() && fs::is_directory(dir, ec) && fs::is_regular_file(dir / "vocab.json", ec);
+}
+
+}  // namespace
+
+std::filesystem::path find_tokenizer_dir(const std::filesystem::path& given,
+                                         const std::filesystem::path& models, bool has_explicit_models,
+                                         std::string_view dir_name) {
+  namespace fs = std::filesystem;
+  if (!given.empty()) {
+    if (!is_tokenizer_dir(given))
+      throw std::runtime_error("tokenizer not found (missing vocab.json): " + given.string());
+    return given;
+  }
+
+  std::vector<fs::path> candidates;
+  if (const fs::path dir = os::executable_dir(); !dir.empty()) {
+    for (const char* rel : {"assets", "../assets", "../../assets", "../../../assets"})
+      candidates.push_back(dir / rel / dir_name);
+  }
+  for (const parse::ModelRoot& rt : parse::model_search_roots(has_explicit_models ? models : fs::path{}))
+    candidates.push_back(rt.dir / "text_encoders" / dir_name);
+  if (!has_explicit_models && !models.empty()) candidates.push_back(models / "text_encoders" / dir_name);
+#ifdef TELA_ASSETS_DIR
+  candidates.push_back(parse::path_from_utf8(TELA_ASSETS_DIR) / dir_name);
+#endif
+  for (const fs::path& candidate : candidates)
+    if (is_tokenizer_dir(candidate)) return candidate;
+  throw std::runtime_error("tokenizer not found: pass --tokenizer <dir> pointing to " + std::string(dir_name));
+}
 
 }  // namespace tela::text
