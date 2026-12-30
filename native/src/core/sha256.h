@@ -15,9 +15,9 @@ class Sha256 {
  public:
   using Digest = std::array<std::uint8_t, 32>;
 
-  Sha256() { reset(); }
+  Sha256() noexcept { reset(); }
 
-  Sha256& update(const void* data, std::size_t len) {
+  Sha256& update(const void* data, std::size_t len) noexcept {
     if (len == 0) return *this;
     const auto* p = static_cast<const std::uint8_t*>(data);
     total_bits_ += std::uint64_t(len) * 8;
@@ -55,7 +55,7 @@ class Sha256 {
     return copy.digest();
   }
 
-  std::array<std::uint8_t, 32> digest() {
+  std::array<std::uint8_t, 32> digest() noexcept {
     buf_[buf_len_++] = 0x80;
     if (buf_len_ > 56) {
       std::memset(buf_ + buf_len_, 0, 64 - buf_len_);
@@ -105,15 +105,15 @@ class Sha256 {
   }
 
  private:
-  static std::uint32_t rotr(std::uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+  static std::uint32_t rotr(std::uint32_t x, int n) noexcept { return (x >> n) | (x << (32 - n)); }
 
-  void reset() {
+  void reset() noexcept {
     h_ = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
     buf_len_ = 0;
     total_bits_ = 0;
   }
 
-  void transform(const std::uint8_t block[64]) {
+  void transform(const std::uint8_t block[64]) noexcept {
     static constexpr std::uint32_t k[64] = {
         0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
         0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,

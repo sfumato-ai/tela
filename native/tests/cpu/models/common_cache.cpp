@@ -1,4 +1,6 @@
 #include "common/test_support.h"
+#include "core/admission.h"
+#include "core/capacity_host.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
@@ -25,6 +27,9 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -540,6 +545,66 @@ void test_blob_store_concurrent_tsan(const fs::path& root) {
           "fresh store after TOCTOU rounds must load bit-exact");
 }
 
+void test_chief_round1_regressions(const fs::path& root) {
+  const fs::path dir = root / "slash_dir";
+  fs::create_directories(dir);
+  write_text(dir / "config.json", R"({"ok":true})");
+  Sha256 d1, d2;
+  cache::hash_file_identity(d1, dir);
+  cache::hash_file_identity(d2, dir / "");
+  require(d1.digest() == d2.digest(), "hash_file_identity must normalize trailing slash on directories");
+
+#ifndef _WIN32
+  const fs::path no_read = root / "unreadable_dir";
+  fs::create_directories(no_read);
+  fs::permissions(no_read, fs::perms::none, fs::perm_options::replace);
+  bool threw_unreadable = false;
+  try {
+    Sha256 du;
+    cache::hash_file_identity(du, no_read);
+  } catch (const std::runtime_error&) {
+    threw_unreadable = true;
+  }
+  fs::permissions(no_read, fs::perms::owner_all, fs::perm_options::replace);
+  if (geteuid() != 0) {
+    require(threw_unreadable, "unreadable directory must fail closed instead of colliding with empty directory");
+  }
+#endif
+
+  require(BlobStore::is_transient_sharing_error("os::atomic_replace failed (win32 error 32)"),
+          "win32 error 32 must be transient");
+  require(BlobStore::is_transient_sharing_error("os::atomic_replace failed (win32 error 33)"),
+          "win32 error 33 must be transient");
+  require(!BlobStore::is_transient_sharing_error("os::atomic_replace failed (win32 error 320)"),
+          "win32 error 320 must NOT false-match win32 error 32");
+  require(!BlobStore::is_transient_sharing_error("os::atomic_replace failed (win32 error 331)"),
+          "win32 error 331 must NOT false-match win32 error 33");
+
+  const BlobStore store(root / "dirty_out_store", 1, std::size_t{4} << 20);
+  const std::string k_hit = Sha256::hex_of(Sha256::bytes("k_hit", 5));
+  const std::string k_miss = Sha256::hex_of(Sha256::bytes("k_miss", 6));
+  const std::vector<std::byte> payload = {std::byte{0x41}, std::byte{0x42}, std::byte{0x43}};
+  store.store(k_hit, payload);
+  std::vector<std::byte> out;
+  require(store.load(k_hit, out) && out == payload, "pre-condition load hit");
+  require(!store.load(k_miss, out) && out.empty(), "BlobStore::load miss must clear caller out vector");
+
+  {
+    const fs::path budget_dir = root / "disk_budget_store";
+    fs::create_directories(budget_dir);
+    const BlobStore bstore(budget_dir, 1, std::size_t{4} << 20);
+    const admission::Ledger::Budget tight(
+        cuda::memory_ledger(),
+        {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::disk, 0}, 0, std::size_t{16}}});
+    const std::string k_cap = Sha256::hex_of(Sha256::bytes("k_cap", 5));
+    bstore.store(k_cap, payload);
+    std::vector<std::byte> cap_out;
+    require(!bstore.load(k_cap, cap_out) && cap_out.empty(), "tight disk ledger cap must skip store cleanly");
+    cuda::memory_ledger().verify();
+    require(cuda::memory_ledger().snapshot().healthy, "disk ledger must stay healthy after tight-cap skip");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -553,5 +618,6 @@ int main() {
     test_blob_store_integrity_and_limits(tmp.dir);
     test_blob_fuzz_corpus_host(tmp.dir);
     test_blob_store_concurrent_tsan(tmp.dir);
+    test_chief_round1_regressions(tmp.dir);
   });
 }

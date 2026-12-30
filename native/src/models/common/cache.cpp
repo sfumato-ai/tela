@@ -1,5 +1,6 @@
 #include "models/common/cache.h"
 
+#include "core/checked.h"
 #include "core/os.h"
 #include "core/parse.h"
 
@@ -39,17 +40,18 @@ void hash_bulk(Sha256& out, const void* data, std::size_t bytes) {
   constexpr std::size_t k_threads = 8;
   const auto* base = static_cast<const std::uint8_t*>(data);
   std::array<Digest, k_threads> parts{};
-  const std::size_t stride = (bytes + k_threads - 1u) / k_threads;
+  const std::size_t stride = checked::ceil_div(bytes, k_threads);
   {
     std::vector<std::jthread> pool;
-    pool.reserve(k_threads);
-    for (std::size_t t = 0; t < k_threads; ++t) {
+    pool.reserve(k_threads - 1u);
+    for (std::size_t t = 1; t < k_threads; ++t) {
       const std::size_t offset = std::min(bytes, t * stride);
       const std::size_t length = std::min(stride, bytes - offset);
       pool.emplace_back([&, t, offset, length]() noexcept {
         parts[t] = Sha256::bytes(base + offset, length);
       });
     }
+    parts[0] = Sha256::bytes(base, std::min(stride, bytes));
   }
   out.update_val(static_cast<std::uint64_t>(bytes));
   for (const Digest& part : parts) out.update_val(part);
@@ -73,7 +75,9 @@ void hash_file_identity(Sha256& out, const fs::path& path) {  // dead-wiring-ok:
     out.update_val(std::uint8_t{'M'}).update_len_str("");
     return;
   }
-  const std::string label_name = parse::utf8_from_path(path.filename());
+  fs::path norm = path.lexically_normal();
+  if (norm.filename().empty() && norm.has_parent_path()) norm = norm.parent_path();
+  const std::string label_name = parse::utf8_from_path(norm.filename());
   std::error_code ec;
   const fs::file_status st = fs::status(path, ec);
   if (ec || !fs::exists(st)) {
@@ -114,22 +118,39 @@ void hash_file_identity(Sha256& out, const fs::path& path) {  // dead-wiring-ok:
 
     std::vector<DirEntry> entries;
     std::error_code dir_ec;
-    for (const auto& entry : fs::directory_iterator(path, dir_ec)) {
+    fs::directory_iterator it(path, dir_ec);
+    if (dir_ec) {
+      throw std::runtime_error("cache::hash_file_identity: cannot read directory '" + parse::utf8_from_path(path) +
+                               "': " + dir_ec.message());
+    }
+    for (const fs::directory_iterator end; it != end; it.increment(dir_ec)) {
       if (dir_ec) break;
+      const auto& entry = *it;
       std::error_code st_ec;
       const fs::file_status entry_st = entry.status(st_ec);
-      if (st_ec) continue;
+      if (st_ec) {
+        throw std::runtime_error("cache::hash_file_identity: cannot stat '" + parse::utf8_from_path(entry.path()) +
+                                 "': " + st_ec.message());
+      }
       DirEntry item{};
       item.name_utf8 = parse::utf8_from_path(entry.path().filename());
       item.path = entry.path();
       if (fs::is_regular_file(entry_st)) {
         item.kind = 'F';
         const auto sz = entry.file_size(st_ec);
-        item.size_bytes = st_ec ? std::uint64_t{0} : static_cast<std::uint64_t>(sz);
+        if (st_ec) {
+          throw std::runtime_error("cache::hash_file_identity: cannot stat size of '" +
+                                   parse::utf8_from_path(entry.path()) + "': " + st_ec.message());
+        }
+        item.size_bytes = static_cast<std::uint64_t>(sz);
       } else if (fs::is_directory(entry_st)) {
         item.kind = 'D';
       }
       entries.push_back(std::move(item));
+    }
+    if (dir_ec) {
+      throw std::runtime_error("cache::hash_file_identity: error iterating directory '" +
+                               parse::utf8_from_path(path) + "': " + dir_ec.message());
     }
 
     std::sort(entries.begin(), entries.end(),
@@ -142,8 +163,10 @@ void hash_file_identity(Sha256& out, const fs::path& path) {  // dead-wiring-ok:
       if (item.kind == 'F' && item.size_bytes <= k_dir_meta_content_max_bytes &&
           (lower.ends_with(".json") || lower.ends_with(".txt"))) {
         const os::MappedFile mapped(item.path);
-        out.update_val(static_cast<std::uint64_t>(mapped.size()));
-        if (mapped.size() > 0) hash_bulk(out, mapped.data(), mapped.size());
+        if (mapped.size() <= k_dir_meta_content_max_bytes) {
+          out.update_val(static_cast<std::uint64_t>(mapped.size()));
+          if (mapped.size() > 0) hash_bulk(out, mapped.data(), mapped.size());
+        }
       }
     }
     return;

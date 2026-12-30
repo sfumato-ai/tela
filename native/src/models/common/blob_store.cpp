@@ -1,6 +1,7 @@
 #include "models/common/blob_store.h"
 
 #include "core/capacity_host.h"
+#include "core/checked.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <format>
@@ -109,15 +111,33 @@ ReadStatus read_entry(const fs::path& path, const std::array<std::uint8_t, 32>& 
   return ReadStatus::ok;
 }
 
+bool has_win32_error_token(std::string_view message, std::string_view code) noexcept {
+  constexpr std::string_view k_prefix = "win32 error ";
+  std::size_t pos = 0;
+  while ((pos = message.find(k_prefix, pos)) != std::string_view::npos) {
+    pos += k_prefix.size();
+    if (message.substr(pos).starts_with(code)) {
+      const std::size_t after = pos + code.size();
+      if (after == message.size() || !std::isdigit(static_cast<unsigned char>(message[after]))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 bool BlobStore::is_transient_sharing_error(std::string_view message) noexcept {
-  if (message.find("win32 error 32") != std::string_view::npos ||
-      message.find("win32 error 33") != std::string_view::npos) {
+  if (has_win32_error_token(message, "32") || has_win32_error_token(message, "33")) {
     return true;
   }
-  const std::string busy = std::make_error_code(std::errc::device_or_resource_busy).message();
-  return !busy.empty() && message.find(busy) != std::string_view::npos;
+  try {
+    static const std::string k_busy = std::make_error_code(std::errc::device_or_resource_busy).message();
+    return !k_busy.empty() && message.find(k_busy) != std::string_view::npos;
+  } catch (...) {
+    return false;
+  }
 }
 
 void BlobStore::sweep_once() const noexcept {
@@ -129,6 +149,7 @@ void BlobStore::sweep_once() const noexcept {
 }
 
 bool BlobStore::load(std::string_view key_hex, std::vector<std::byte>& out) const noexcept {
+  out.clear();
   std::array<std::uint8_t, 32> key{};
   if (!enabled() || !decode_key(key_hex, key)) return false;
   sweep_once();
@@ -191,7 +212,7 @@ void BlobStore::store(std::string_view key_hex, std::span<const std::byte> paylo
   std::unique_lock exclusive(mu_);
   try {
     fs::create_directories(dir_);
-    const std::size_t total_bytes = k_header_bytes + payload.size();
+    const std::size_t total_bytes = checked::add(k_header_bytes, payload.size());
     admission::Ledger::Grant disk_grant = cuda::reserve_disk(dir_, total_bytes);
     (void)disk_grant;
 
@@ -244,7 +265,7 @@ void BlobStore::evict_over_cap_locked(const fs::path& keep) const noexcept {
       if (fec) continue;
       const auto mt = de.last_write_time(fec);
       if (fec) continue;
-      total += static_cast<std::size_t>(sz);
+      total = vram::sat_add(total, static_cast<std::size_t>(sz));
       items.push_back({de.path(), static_cast<std::size_t>(sz), mt});
     }
     if (total <= cap_bytes_) return;
