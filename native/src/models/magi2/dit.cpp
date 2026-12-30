@@ -1500,6 +1500,8 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   const std::size_t need_ring = checked::add(post_off, checked::round_up(post_b, k_align));
   TELA_CHECK(ring_arena_.capacity() >= need_ring, "magi2 dit: ring workspace undersized");
 
+  const RingPostUpload* post_upload = weights_.post_upload();
+
   RingKey rkey{};
   rkey.pieces_ptr = reinterpret_cast<std::uintptr_t>(&sp);
   rkey.arena_ptr = reinterpret_cast<std::uintptr_t>(ring_arena_.at(0));
@@ -1510,15 +1512,15 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   rkey.uploader_ptr = reinterpret_cast<std::uintptr_t>(weights_.uploader());
   rkey.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
   rkey.post_scratch_bytes = post_b;
-  rkey.has_post_upload = weights_.has_post_upload();
+  rkey.post_upload_ptr = reinterpret_cast<std::uintptr_t>(post_upload);
   try {
     if (ring_ && ring_key_.has_value() && *ring_key_ == rkey) {
       ring_->reset(stream);
     } else {
       clear_ring();
       std::byte* post_scratch = (post_b > 0) ? (ring_arena_.at(0) + post_off) : nullptr;
-      auto post_fn = weights_.make_post_upload_fn(post_scratch, post_b);
-      ring_ = std::make_unique<Ring>(sp, slots, ring_arena_.at(0), stream, weights_.uploader(), std::move(post_fn));
+      ring_ = std::make_unique<Ring>(sp, slots, ring_arena_.at(0), stream, weights_.uploader(), post_upload,
+                                     post_scratch, post_b);
       ring_key_ = rkey;
     }
     ring_->prefetch();

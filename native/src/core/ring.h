@@ -119,7 +119,11 @@ inline std::unique_ptr<Pinned> try_pin(std::size_t bytes, std::size_t headroom_b
   return bytes > 0 ? std::make_unique<Pinned>(bytes, headroom_bytes, perf_key) : nullptr;
 }
 
-using PostUploadFn = std::function<void(int piece, std::byte* slot_dev, std::size_t slot_bytes, cudaStream_t copy_stream)>;
+struct RingPostUpload {
+  virtual ~RingPostUpload() = default;
+  virtual void run(int piece, std::byte* slot_dev, std::size_t slot_bytes, std::byte* scratch_dev,
+                   std::size_t scratch_bytes, cudaStream_t copy_stream) const = 0;
+};
 
 struct Pieces {
   std::vector<std::vector<Copy>> copies;
@@ -198,7 +202,8 @@ class Ring {
   };
 
   Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader = nullptr,
-       PostUploadFn post_upload = {});
+       const RingPostUpload* post_upload = nullptr, std::byte* post_scratch = nullptr,
+       std::size_t post_scratch_bytes = 0);
   ~Ring() noexcept;
   Ring(const Ring&) = delete;
   Ring& operator=(const Ring&) = delete;
@@ -222,7 +227,9 @@ class Ring {
   cudaStream_t compute_;
   std::vector<gpu::Event> copied_, freed_;
   std::vector<std::uint8_t> pending_release_;
-  PostUploadFn post_upload_;
+  const RingPostUpload* post_upload_ = nullptr;
+  std::byte* post_scratch_ = nullptr;
+  std::size_t post_scratch_bytes_ = 0;
   gpu::Stream copy_;
   gpu::Event start_;
   std::exception_ptr issue_error_;

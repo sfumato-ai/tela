@@ -1043,6 +1043,34 @@ struct Tier2PostOp {
   int scale_cols = 0;
 };
 
+struct Tier2PostUpload final : RingPostUpload {
+  const std::vector<std::vector<Tier2PostOp>>* ops = nullptr;
+  std::size_t min_scratch_bytes = 0;
+
+  void run(int piece, std::byte* slot_dev, std::size_t slot_bytes, std::byte* scratch_dev, std::size_t scratch_bytes,
+           cudaStream_t copy_stream) const override {
+    TELA_CHECK(ops != nullptr && piece >= 0 && static_cast<std::size_t>(piece) < ops->size(),
+               "magi2 weights: post-upload piece index out of range");
+    TELA_CHECK(scratch_bytes >= min_scratch_bytes, "magi2 weights: Ring post-upload scratch buffer undersized");
+    TELA_CHECK(min_scratch_bytes == 0u || scratch_dev != nullptr,
+               "magi2 weights: null Ring post-upload scratch pointer");
+    for (const Tier2PostOp& op : (*ops)[static_cast<std::size_t>(piece)]) {
+      TELA_CHECK(op.dst_offset <= slot_bytes && op.bytes <= slot_bytes - op.dst_offset,
+                 "magi2 weights: post-upload op exceeds slot bounds");
+      auto* dst = reinterpret_cast<std::uint8_t*>(slot_dev + op.dst_offset);
+      if (op.kind == Tier2PostOp::Kind::swap_nibbles) {
+        tela::magi2::ops::nvfp4_swap_nibbles_inplace(dst, op.bytes, copy_stream);
+      } else {
+        TELA_CHECK(scratch_dev != nullptr && op.bytes <= scratch_bytes,
+                   "magi2 weights: NVFP4 unswizzle exceeds post-upload scratch");
+        CUDA_CHECK(cudaMemcpyAsync(scratch_dev, dst, op.bytes, cudaMemcpyDeviceToDevice, copy_stream));
+        tela::magi2::ops::nvfp4_unswizzle_128x4(reinterpret_cast<const std::uint8_t*>(scratch_dev), dst, op.planes,
+                                                op.rows, op.scale_cols, copy_stream);
+      }
+    }
+  }
+};
+
 }  // namespace
 
 struct DitWeights::Impl {
@@ -1053,6 +1081,7 @@ struct DitWeights::Impl {
   std::vector<LayerLayout> layer_layouts;
   std::vector<PiecePlan> pieces;
   std::vector<std::vector<Tier2PostOp>> stream_post_ops;
+  Tier2PostUpload post_upload{};
 };
 
 DitWeights::DitWeights() = default;
@@ -1437,6 +1466,8 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
     }
   }
   stream_pieces_.slot_bytes = max_stream_bytes;
+  impl_->post_upload.ops = &impl_->stream_post_ops;
+  impl_->post_upload.min_scratch_bytes = post_upload_scratch_bytes_;
 
   if (needs_uploader) {
     if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("magi2_tier2_stream");
@@ -1483,7 +1514,10 @@ void DitWeights::release_all() noexcept {
   tier1_slabs_.clear();
   tier2_converted_.clear();
   stream_pieces_ = {};
-  if (impl_) impl_->stream_post_ops.clear();
+  if (impl_) {
+    impl_->stream_post_ops.clear();
+    impl_->post_upload.min_scratch_bytes = 0;
+  }
   post_upload_scratch_bytes_ = 0;
   if (uploader_) {
     uploader_->drain();
@@ -1559,32 +1593,8 @@ std::size_t DitWeights::tier1_pinned_bytes() const noexcept {
   return total;
 }
 
-PostUploadFn DitWeights::make_post_upload_fn(std::byte* scratch_dev, std::size_t scratch_bytes) const {
-  if (!has_post_upload_) return {};
-  TELA_CHECK(scratch_bytes >= post_upload_scratch_bytes_,
-             "magi2 weights: Ring post-upload scratch buffer undersized");
-  TELA_CHECK(post_upload_scratch_bytes_ == 0u || scratch_dev != nullptr,
-             "magi2 weights: null Ring post-upload scratch pointer");
-  const auto all_ops = impl_->stream_post_ops;
-  return [all_ops = std::move(all_ops), scratch_dev, scratch_bytes](int piece, std::byte* slot_dev,
-                                                                    std::size_t slot_bytes, cudaStream_t copy_stream) {
-    TELA_CHECK(piece >= 0 && static_cast<std::size_t>(piece) < all_ops.size(),
-               "magi2 weights: post-upload piece index out of range");
-    for (const Tier2PostOp& op : all_ops[static_cast<std::size_t>(piece)]) {
-      TELA_CHECK(op.dst_offset <= slot_bytes && op.bytes <= slot_bytes - op.dst_offset,
-                 "magi2 weights: post-upload op exceeds slot bounds");
-      auto* dst = reinterpret_cast<std::uint8_t*>(slot_dev + op.dst_offset);
-      if (op.kind == Tier2PostOp::Kind::swap_nibbles) {
-        tela::magi2::ops::nvfp4_swap_nibbles_inplace(dst, op.bytes, copy_stream);
-      } else {
-        TELA_CHECK(scratch_dev != nullptr && op.bytes <= scratch_bytes,
-                   "magi2 weights: NVFP4 unswizzle exceeds post-upload scratch");
-        CUDA_CHECK(cudaMemcpyAsync(scratch_dev, dst, op.bytes, cudaMemcpyDeviceToDevice, copy_stream));
-        tela::magi2::ops::nvfp4_unswizzle_128x4(reinterpret_cast<const std::uint8_t*>(scratch_dev), dst, op.planes,
-                                                op.rows, op.scale_cols, copy_stream);
-      }
-    }
-  };
+const RingPostUpload* DitWeights::post_upload() const noexcept {
+  return (impl_ && has_post_upload_) ? &impl_->post_upload : nullptr;
 }
 
 // dead-wiring-ok: test-api

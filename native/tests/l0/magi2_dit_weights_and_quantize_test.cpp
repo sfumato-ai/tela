@@ -838,7 +838,7 @@ void test_tier2_zero_ram_nvfp4_streaming(const fs::path& comfy_ckpt, const fs::p
     DitWeights t2 = DitWeights::load(ckpt, lo_t2, stream);
 
     require(t2.summary().tier2_pieces == t2.piece_count(), std::string(label) + ": expected all pieces in Tier-2");
-    require(t2.has_post_upload() && t2.post_upload_scratch_bytes() > 0,
+    require(t2.post_upload() != nullptr && t2.post_upload_scratch_bytes() > 0,
             std::string(label) + ": expected GPU post-upload ops for Tier-2 NVFP4");
     require(t2.tier2_converted_bytes() < (std::size_t(1) << 20),
             std::string(label) + ": tier2_converted_bytes must stay < 1 MiB (zero-RAM NVFP4 streaming), got " +
@@ -850,8 +850,7 @@ void test_tier2_zero_ram_nvfp4_streaming(const fs::path& comfy_ckpt, const fs::p
     const std::size_t post_b = t2.post_upload_scratch_bytes();
     Arena ring_buf;
     ring_buf.resize(post_off + checked::round_up(post_b, 256u));
-    Ring ring(sp, 2, ring_buf.at(0), stream, t2.uploader(),
-              t2.make_post_upload_fn(ring_buf.at(0) + post_off, post_b));
+    Ring ring(sp, 2, ring_buf.at(0), stream, t2.uploader(), t2.post_upload(), ring_buf.at(0) + post_off, post_b);
 
     for (int pass = 0; pass < 2; ++pass) {
       if (pass > 0) ring.reset(stream);
