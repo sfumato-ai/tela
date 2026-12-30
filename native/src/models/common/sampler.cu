@@ -3,6 +3,8 @@
 #include "core/check.h"
 #include "core/math.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -39,8 +41,89 @@ __global__ void mask_output_kernel(const float* __restrict__ clean, const float*
   const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   if (i < floats) {
     const float m = effective_mask(mask[i], i, video_floats, diff_threshold);
-    denoised[i] = blend(denoised[i], m, clean[i], 1.f - m);
+    denoised[i] = (m == 0.f) ? clean[i] : blend(denoised[i], m, clean[i], 1.f - m);
   }
+}
+
+__device__ __forceinline__ float v_to_x0_elem(float x, float v, float sigma) {
+  return __fsub_rn(x, __fmul_rn(sigma, v));
+}
+
+template <bool HasMask>
+__global__ void velocity_to_x0_scalar_kernel(const float* __restrict__ x_t, float* __restrict__ pred_io,
+                                             const float* __restrict__ clean, const float* __restrict__ mask,
+                                             std::size_t elems, float sigma) {
+  const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
+  if (i >= elems) return;
+  if constexpr (HasMask) {
+    if (mask[i] == 0.f) {
+      pred_io[i] = clean[i];
+      return;
+    }
+  }
+  pred_io[i] = v_to_x0_elem(x_t[i], pred_io[i], sigma);
+}
+
+template <bool HasMask>
+__global__ void velocity_to_x0_vec4_kernel(const float* __restrict__ x_t, float* __restrict__ pred_io,
+                                           const float* __restrict__ clean, const float* __restrict__ mask,
+                                           std::size_t vec_count, std::size_t elems, float sigma) {
+  const std::size_t v = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
+  if (v < vec_count) {
+    const float4 xv = reinterpret_cast<const float4*>(x_t)[v];
+    if constexpr (HasMask) {
+      const float4 mv = reinterpret_cast<const float4*>(mask)[v];
+      const float4 cv = reinterpret_cast<const float4*>(clean)[v];
+      if (mv.x == 0.f && mv.y == 0.f && mv.z == 0.f && mv.w == 0.f) {
+        reinterpret_cast<float4*>(pred_io)[v] = cv;
+      } else {
+        const float4 pv = reinterpret_cast<const float4*>(pred_io)[v];
+        float4 out;
+        out.x = (mv.x == 0.f) ? cv.x : v_to_x0_elem(xv.x, pv.x, sigma);
+        out.y = (mv.y == 0.f) ? cv.y : v_to_x0_elem(xv.y, pv.y, sigma);
+        out.z = (mv.z == 0.f) ? cv.z : v_to_x0_elem(xv.z, pv.z, sigma);
+        out.w = (mv.w == 0.f) ? cv.w : v_to_x0_elem(xv.w, pv.w, sigma);
+        reinterpret_cast<float4*>(pred_io)[v] = out;
+      }
+    } else {
+      const float4 pv = reinterpret_cast<const float4*>(pred_io)[v];
+      float4 out;
+      out.x = v_to_x0_elem(xv.x, pv.x, sigma);
+      out.y = v_to_x0_elem(xv.y, pv.y, sigma);
+      out.z = v_to_x0_elem(xv.z, pv.z, sigma);
+      out.w = v_to_x0_elem(xv.w, pv.w, sigma);
+      reinterpret_cast<float4*>(pred_io)[v] = out;
+    }
+  }
+  const std::size_t tail_base = vec_count * 4u;
+  if (v < elems - tail_base) {
+    const std::size_t i = tail_base + v;
+    if constexpr (HasMask) {
+      if (mask[i] == 0.f) {
+        pred_io[i] = clean[i];
+        return;
+      }
+    }
+    pred_io[i] = v_to_x0_elem(x_t[i], pred_io[i], sigma);
+  }
+}
+
+bool is_aligned16(const void* p) noexcept { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u; }
+
+template <bool HasMask>
+void launch_velocity_to_x0(const float* x_t, float* pred_io, const float* clean_opt, const float* mask_opt,
+                           std::size_t elems, float sigma, cudaStream_t stream) {
+  const bool vec4_ok = elems >= 4u && is_aligned16(x_t) && is_aligned16(pred_io) &&
+                       (!HasMask || (is_aligned16(clean_opt) && is_aligned16(mask_opt)));
+  if (vec4_ok) {
+    const std::size_t vec_count = elems / 4u;
+    velocity_to_x0_vec4_kernel<HasMask><<<blocks_for(vec_count, k_threads), k_threads, 0, stream>>>(
+        x_t, pred_io, clean_opt, mask_opt, vec_count, elems, sigma);
+  } else {
+    velocity_to_x0_scalar_kernel<HasMask><<<blocks_for(elems, k_threads), k_threads, 0, stream>>>(
+        x_t, pred_io, clean_opt, mask_opt, elems, sigma);
+  }
+  CUDA_CHECK(cudaGetLastError());
 }
 
 __global__ void step_linear_kernel(float* __restrict__ x, const float* __restrict__ d0, const float* __restrict__ d1,
@@ -418,6 +501,20 @@ void mask_output(const float* clean, const float* mask, float* denoised, std::si
   mask_output_kernel<<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(
       clean, mask, denoised, video_floats, floats, diff_threshold);
   CUDA_CHECK(cudaGetLastError());
+}
+
+void velocity_to_x0(const float* x_t, float* pred_io, const float* clean_opt, const float* mask_opt,
+                    std::size_t elems, float sigma, cudaStream_t stream) {
+  TELA_CHECK(std::isfinite(sigma) && sigma >= 0.f && sigma <= 1.f,
+             "velocity_to_x0: sigma must be finite and in [0, 1]");
+  TELA_CHECK(mask_opt == nullptr || clean_opt != nullptr, "velocity_to_x0: mask requires non-null clean buffer");
+  if (elems == 0) return;
+  TELA_CHECK(x_t != nullptr && pred_io != nullptr, "velocity_to_x0: x_t and pred_io must be non-null");
+  if (mask_opt != nullptr) {
+    launch_velocity_to_x0<true>(x_t, pred_io, clean_opt, mask_opt, elems, sigma, stream);
+  } else {
+    launch_velocity_to_x0<false>(x_t, pred_io, nullptr, nullptr, elems, sigma, stream);
+  }
 }
 
 void linear(float* x, const float* d0, const float* d1, const float* d2, const float* eps, std::size_t floats,

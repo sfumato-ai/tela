@@ -866,13 +866,6 @@ scatter_moe_head_kernel(const ElemT* __restrict__ head_in, ElemT* __restrict__ o
   out[(r * std::size_t(num_heads) + std::size_t(head_idx)) * std::size_t(d_head) + c] = head_in[idx];
 }
 
-__global__ void __launch_bounds__(k_block)
-euler_step_f32_kernel(float* __restrict__ x, const float* __restrict__ v, float dt, std::size_t count) {
-  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  if (idx >= count) return;
-  x[idx] = fmaf(-dt, v[idx], x[idx]);
-}
-
 __device__ __forceinline__ std::uint32_t swap_nibbles_u32(std::uint32_t v) noexcept {
   return ((v & 0x0F0F0F0Fu) << 4) | ((v & 0xF0F0F0F0u) >> 4);
 }
@@ -1318,13 +1311,6 @@ void scatter_moe_head_bf16(const __nv_bfloat16* head_in, __nv_bfloat16* out, int
                                                                                                num_heads, d_head,
                                                                                                head_idx);
   }
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void euler_step_f32(float* x, const float* v, float dt, std::size_t count, cudaStream_t stream) {
-  if (count == 0) return;
-  TELA_CHECK(x != nullptr && v != nullptr, "magi2::ops::euler_step_f32: null pointer");
-  euler_step_f32_kernel<<<blocks_for(count, k_block), k_block, 0, stream>>>(x, v, dt, count);
   CUDA_CHECK(cudaGetLastError());
 }
 

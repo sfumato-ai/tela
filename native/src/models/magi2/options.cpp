@@ -7,6 +7,7 @@
 #include "engine/options.h"
 #include "models/magi2/schedule.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -15,9 +16,16 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace tela::models::magi2 {
 namespace {
+
+using parse::ascii_lower;
+using parse::fail;
+using parse::number;
+using parse::split;
+using parse::trim;
 
 struct SizeEntry {
   std::string_view res;
@@ -41,7 +49,406 @@ constexpr std::array<SizeEntry, 12> k_preset_sizes = {{
     {"720p", "21:9", 1472, 640},
 }};
 
+bool is_still_image_path(const std::filesystem::path& path) {
+  const std::string ext = ascii_lower(parse::utf8_from_path(path.extension()));
+  return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp";
+}
+
+std::vector<float> parse_knots_list(std::string_view key, std::string_view value) {
+  std::vector<float> out;
+  for (const std::string_view piece : split(value, ',')) {
+    const float v = number<float>(key, value, trim(piece));
+    if (!std::isfinite(v) || v < 0.0f || v > 1.0f) fail(key, value, "every knot must be finite and in [0, 1]");
+    out.push_back(v);
+  }
+  if (out.size() < 2u) fail(key, value, "needs at least 2 values");
+  for (std::size_t i = 1; i < out.size(); ++i) {
+    if (!(out[i] < out[i - 1])) fail(key, value, "knots must strictly decrease");
+  }
+  return out;
+}
+
+void parse_guidance_spec(model::GuidanceConfig& dst, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  if (low.empty()) {
+    fail(key, value,
+         "wanted off, linear, zero-star[:zero-init], apg[:eta[:norm_thresh[:momentum]]], tcfg, or norm=<f>[:pre|:post]");
+  }
+  model::GuidanceConfig parsed{};
+  const std::vector<std::string_view> tokens = split(low, ',');
+  bool has_mode = false, has_tcfg = false, has_norm = false;
+  for (const std::string_view raw_tok : tokens) {
+    const std::string_view tok = trim(raw_tok);
+    if (tok.empty()) fail(key, value, "empty stage token");
+    if (tok == "off" || tok == "none") {
+      if (tokens.size() > 1u) fail(key, value, "'off' cannot be combined with other stages");
+      break;
+    }
+    if (tok == "tcfg") {
+      if (has_tcfg) fail(key, value, "duplicate 'tcfg' stage");
+      parsed.tcfg = true;
+      has_tcfg = true;
+    } else if (tok.starts_with("norm=")) {
+      if (has_norm) fail(key, value, "duplicate 'norm' stage");
+      const std::vector<std::string_view> parts = split(tok.substr(5), ':');
+      if (parts.empty() || parts.size() > 2u || parts[0].empty()) {
+        fail(key, value, "wanted norm=<strength>[:pre|:post]");
+      }
+      const float s = number<float>(key, value, parts[0]);
+      if (!std::isfinite(s) || s < 0.0f) fail(key, value, "norm strength must be finite and >= 0");
+      if (parts.size() == 2u) {
+        if (parts[1] == "pre") parsed.cfg_norm_pre = true;
+        else if (parts[1] != "post") fail(key, value, "norm modifier must be :pre or :post");
+      }
+      parsed.cfg_norm_strength = s;
+      has_norm = true;
+    } else {
+      const std::vector<std::string_view> parts = split(tok, ':');
+      if (parts[0] == "linear") {
+        if (has_mode) fail(key, value, "duplicate CFG combine mode");
+        if (parts.size() > 1u) fail(key, value, "linear takes no modifiers");
+        parsed.mode = model::CfgMode::linear;
+        has_mode = true;
+      } else if (parts[0] == "zero-star" || parts[0] == "zero_star") {
+        if (has_mode) fail(key, value, "duplicate CFG combine mode");
+        if (parts.size() > 2u) fail(key, value, "too many modifiers for zero-star");
+        if (parts.size() == 2u && parts[1] != "zero-init" && parts[1] != "zero_init") {
+          fail(key, value, "unknown zero-star modifier (wanted :zero-init)");
+        }
+        parsed.mode = model::CfgMode::zero_star;
+        parsed.zero_star_init_zero = (parts.size() == 2u);
+        has_mode = true;
+      } else if (parts[0] == "apg") {
+        if (has_mode) fail(key, value, "duplicate CFG combine mode");
+        if (parts.size() > 4u) fail(key, value, "wanted apg[:eta[:norm_thresh[:momentum]]]");
+        parsed.mode = model::CfgMode::apg;
+        parsed.apg_eta = parts.size() >= 2u ? number<float>(key, value, parts[1]) : 1.0f;
+        parsed.apg_norm_threshold = parts.size() >= 3u ? number<float>(key, value, parts[2]) : 5.0f;
+        parsed.apg_momentum = parts.size() >= 4u ? number<float>(key, value, parts[3]) : 0.0f;
+        if (!std::isfinite(parsed.apg_eta) || !std::isfinite(parsed.apg_norm_threshold) ||
+            !std::isfinite(parsed.apg_momentum) || parsed.apg_norm_threshold < 0.0f) {
+          fail(key, value, "apg parameters must be finite and norm_threshold >= 0");
+        }
+        has_mode = true;
+      } else {
+        fail(key, value, "unknown stage '" + std::string(tok) + "'");
+      }
+    }
+  }
+  dst.mode = parsed.mode;
+  dst.zero_star_init_zero = parsed.zero_star_init_zero;
+  dst.apg_eta = parsed.apg_eta;
+  dst.apg_norm_threshold = parsed.apg_norm_threshold;
+  dst.apg_momentum = parsed.apg_momentum;
+  dst.tcfg = parsed.tcfg;
+  dst.cfg_norm_strength = parsed.cfg_norm_strength;
+  dst.cfg_norm_pre = parsed.cfg_norm_pre;
+}
+
+std::uint64_t parse_slg_blocks(std::string_view key, std::string_view value, std::string_view blocks_sv) {
+  if (blocks_sv.empty()) fail(key, value, "missing block indices before ':'");
+  if (blocks_sv == "off" || blocks_sv == "none") fail(key, value, "'off' takes no modifiers");
+  std::uint64_t mask = 0;
+  for (const std::string_view raw_tok : split(blocks_sv, ',')) {
+    const std::string_view tok = trim(raw_tok);
+    if (tok.empty()) fail(key, value, "empty block index");
+    const std::size_t dots = tok.find("..");
+    int lo = 0, hi = 0;
+    if (dots == std::string_view::npos) {
+      lo = hi = number<int>(key, value, tok);
+    } else {
+      if (tok.find("..", dots + 2u) != std::string_view::npos) fail(key, value, "invalid block range");
+      lo = number<int>(key, value, trim(tok.substr(0, dots)));
+      hi = number<int>(key, value, trim(tok.substr(dots + 2u)));
+      if (lo > hi) fail(key, value, "block range must satisfy start <= end");
+    }
+    if (lo < 0 || hi >= 64) fail(key, value, "block index must be in [0, 63]");
+    for (int b = lo; b <= hi; ++b) mask |= (std::uint64_t(1) << b);
+  }
+  return mask;
+}
+
+void parse_slg_spec(model::GuidanceConfig& dst, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  if (low.empty()) fail(key, value, "wanted off or <blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]");
+  model::GuidanceConfig parsed{};
+  if (low != "off" && low != "none") {
+    const std::vector<std::string_view> parts = split(low, ':');
+    parsed.slg_block_mask = parse_slg_blocks(key, value, trim(parts[0]));
+    parsed.slg_scale = 3.0f;
+    bool has_scale = false, has_range = false, has_rescale = false;
+    for (std::size_t i = 1; i < parts.size(); ++i) {
+      const std::string_view mod = trim(parts[i]);
+      const std::size_t eq = mod.find('=');
+      if (mod.empty() || eq == std::string_view::npos || eq == 0 || eq + 1u == mod.size()) {
+        fail(key, value, "wanted key=value modifier (scale, range, rescale)");
+      }
+      const std::string_view mk = trim(mod.substr(0, eq));
+      const std::string_view mv = trim(mod.substr(eq + 1u));
+      if (mk == "scale") {
+        if (has_scale) fail(key, value, "duplicate 'scale' modifier");
+        const float s = number<float>(key, value, mv);
+        if (!std::isfinite(s) || s < 0.0f) fail(key, value, "scale must be finite and >= 0");
+        parsed.slg_scale = s;
+        has_scale = true;
+      } else if (mk == "range") {
+        if (has_range) fail(key, value, "duplicate 'range' modifier");
+        const std::size_t sep = mv.find("..");
+        if (sep == std::string_view::npos || mv.find("..", sep + 2u) != std::string_view::npos) {
+          fail(key, value, "range must be <start>..<end> in [0, 1]");
+        }
+        const float a = number<float>(key, value, trim(mv.substr(0, sep)));
+        const float b = number<float>(key, value, trim(mv.substr(sep + 2u)));
+        if (!std::isfinite(a) || !std::isfinite(b) || !(a >= 0.0f && b <= 1.0f && a <= b)) {
+          fail(key, value, "range must satisfy 0 <= start <= end <= 1");
+        }
+        parsed.slg_start = a;
+        parsed.slg_end = b;
+        has_range = true;
+      } else if (mk == "rescale") {
+        if (has_rescale) fail(key, value, "duplicate 'rescale' modifier");
+        const float r = number<float>(key, value, mv);
+        if (!std::isfinite(r) || !(r >= 0.0f && r <= 1.0f)) fail(key, value, "rescale must be in [0, 1]");
+        parsed.slg_rescale = r;
+        has_rescale = true;
+      } else {
+        fail(key, value, "unknown slg modifier '" + std::string(mk) + "' (wanted scale, range, rescale)");
+      }
+    }
+  }
+  dst.slg_block_mask = parsed.slg_block_mask;
+  dst.slg_scale = parsed.slg_scale;
+  dst.slg_start = parsed.slg_start;
+  dst.slg_end = parsed.slg_end;
+  dst.slg_rescale = parsed.slg_rescale;
+}
+
+void parse_pins_list(std::vector<int>& dst, std::string_view key, std::string_view value) {
+  dst.clear();
+  std::string low = ascii_lower(trim(value));
+  if (low.empty() || low == "none" || low == "off") return;
+  std::replace(low.begin(), low.end(), ',', ' ');
+  for (const std::string_view raw_tok : split(low, ' ')) {
+    const std::string_view t = trim(raw_tok);
+    if (t.empty()) continue;
+    if (t == "none" || t == "off" || t == "-" || t == "x") {
+      dst.push_back(-1);
+      continue;
+    }
+    const int p = number<int>(key, value, t);
+    if (p < 0) fail(key, value, "pin frame indices must be >= 0 or 'none'");
+    if (std::find(dst.begin(), dst.end(), p) != dst.end()) {
+      fail(key, value, "duplicate pin frame index " + std::to_string(p));
+    }
+    dst.push_back(p);
+  }
+}
+
+void parse_audio_option(FamilyExtras& ex, std::string_view key, std::string_view value) {
+  const std::string_view trimmed = trim(value);
+  const std::string low = ascii_lower(trimmed);
+  if (low.empty()) fail(key, value, "wanted 'none', 'generate', 'forced', or an audio file path");
+  if (low == "none" || low == "off") {
+    ex.audio_mode = AudioInputMode::none;
+    ex.audio_path.clear();
+  } else if (low == "generate") {
+    ex.audio_mode = AudioInputMode::generate;
+    ex.audio_path.clear();
+  } else if (low == "forced") {
+    ex.audio_mode = AudioInputMode::forced;
+    ex.audio_path.clear();
+  } else {
+    ex.audio_mode = AudioInputMode::forced;
+    ex.audio_path = parse::path_from_utf8(trimmed);
+  }
+}
+
+constexpr double k_max_ref_megapixels = 64.0;
+constexpr double k_max_ref_dim = 16384.0;
+
+int snap_quantum_16(double px) {
+  if (!std::isfinite(px) || px <= 0.0 || px > k_max_ref_dim) {
+    throw parse::ValidationError("magi2: target dimension out of valid range (0, 16384]", "ref");
+  }
+  const long long q = std::llround(px / double(k_vae_spatial_stride));
+  const long long snapped = q * static_cast<long long>(k_vae_spatial_stride);
+  if (snapped > static_cast<long long>(k_max_ref_dim)) {
+    throw parse::ValidationError("magi2: snapped target dimension exceeds 16384", "ref");
+  }
+  return static_cast<int>(std::max<long long>(32, snapped));
+}
+
 }  // namespace
+
+model::Sampler parse_sampler_kind(std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  if (low == "euler") return model::Sampler::euler;
+  if (low == "res_2s" || low == "res-2s") return model::Sampler::res_2s;
+  if (low == "dpmpp_2m" || low == "dpmpp-2m") return model::Sampler::dpmpp_2m;
+  fail(key, value, "supported samplers for magi2: euler, res_2s, dpmpp_2m");
+}
+
+float resolve_effective_cfg(float req_cfg, float extras_cfg, const model::GuidanceConfig& guidance) {
+  if (!std::isfinite(req_cfg) || (req_cfg != 0.0f && req_cfg < 1.0f)) {
+    throw parse::ValidationError("magi2: cfg_scale must be finite and >= 1.0 (or 0 for default)", "cfg");
+  }
+  if (!std::isfinite(extras_cfg) || (extras_cfg != 0.0f && extras_cfg < 1.0f)) {
+    throw parse::ValidationError("magi2: cfg must be finite and >= 1.0 (or 0 to disable)", "cfg");
+  }
+  const float eff = (req_cfg > 0.0f) ? req_cfg : ((extras_cfg >= 1.0f) ? extras_cfg : 1.0f);
+  if (guidance.needs_cfg() && eff <= 1.0f) {
+    throw parse::ValidationError(
+        "magi2: --guidance stages (zero-star, apg, tcfg, norm) require --cfg > 1.0", "guidance");
+  }
+  return eff;
+}
+
+RefSpec parse_ref_spec(std::string_view raw) {
+  const std::string_view trimmed = trim(raw);
+  if (trimmed.empty()) fail("ref", raw, "wanted <path>[:match|:max|<mp>]");
+  const std::size_t base_start = parse::path_modifier_start(trimmed);
+  const std::size_t colon = trimmed.find(':', base_start);
+  RefSpec out{};
+  if (colon == std::string_view::npos) {
+    out.path = parse::path_from_utf8(trimmed);
+    return out;
+  }
+  const std::string_view path_sv = trim(trimmed.substr(0, colon));
+  const std::string_view mod_sv = trim(trimmed.substr(colon + 1u));
+  if (path_sv.empty() || mod_sv.empty()) fail("ref", raw, "wanted <path>[:match|:max|<mp>]");
+  out.path = parse::path_from_utf8(path_sv);
+  const std::string low_mod = ascii_lower(mod_sv);
+  if (low_mod == "match") {
+    out.fit_mode = RefFitMode::match;
+    return out;
+  }
+  if (low_mod == "max") {
+    out.fit_mode = RefFitMode::max;
+    return out;
+  }
+  std::string_view mp_sv = low_mod;
+  if (mp_sv.ends_with("mp")) mp_sv.remove_suffix(2);
+  const double mp = number<double>("ref", raw, mp_sv);
+  if (!std::isfinite(mp) || mp <= 0.0 || mp > k_max_ref_megapixels) {
+    fail("ref", raw, "megapixels must be finite and in (0, 64]");
+  }
+  out.fit_mode = RefFitMode::mp;
+  out.megapixels = mp;
+  return out;
+}
+
+std::pair<int, int> fit_ref_size(int src_w, int src_h, RefFitMode mode, double megapixels, int default_w,
+                                 int default_h) {
+  if (src_w <= 0 || src_h <= 0) {
+    throw parse::ValidationError("magi2: reference image dimensions must be positive", "ref");
+  }
+  if (default_w < 32 || default_h < 32 || double(default_w) > k_max_ref_dim || double(default_h) > k_max_ref_dim) {
+    throw parse::ValidationError("magi2: default target dimensions must be in [32, 16384]", "size");
+  }
+  const double aspect = double(src_w) / double(src_h);
+  switch (mode) {
+    case RefFitMode::none:
+      return {snap_quantum_16(default_w), snap_quantum_16(default_h)};
+    case RefFitMode::match: {
+      const double target_area = double(default_w) * double(default_h);
+      const double w = std::sqrt(target_area * aspect);
+      const double h = w / aspect;
+      return {snap_quantum_16(w), snap_quantum_16(h)};
+    }
+    case RefFitMode::max: {
+      constexpr double k_max_area = 1280.0 * 720.0;
+      const double src_area = double(src_w) * double(src_h);
+      const double scale = (src_area > k_max_area) ? std::sqrt(k_max_area / src_area) : 1.0;
+      return {snap_quantum_16(double(src_w) * scale), snap_quantum_16(double(src_h) * scale)};
+    }
+    case RefFitMode::mp: {
+      if (!std::isfinite(megapixels) || megapixels <= 0.0 || megapixels > k_max_ref_megapixels) {
+        throw parse::ValidationError("magi2: ref megapixels must be finite and in (0, 64]", "ref");
+      }
+      const double target_area = megapixels * 1024.0 * 1024.0;
+      const double w = std::sqrt(target_area * aspect);
+      const double h = w / aspect;
+      return {snap_quantum_16(w), snap_quantum_16(h)};
+    }
+  }
+  return {snap_quantum_16(default_w), snap_quantum_16(default_h)};
+}
+
+std::vector<std::uint8_t> resolve_pin_mask(std::span<const int> pins, int total_frames, int lat_t,
+                                           bool has_first_frame, bool has_last_frame) {
+  if (lat_t < 1 || total_frames < 1) {
+    throw parse::ValidationError("magi2: invalid frame or latent count for pins", "pins");
+  }
+  std::vector<std::uint8_t> mask(static_cast<std::size_t>(lat_t), 0u);
+  if (has_first_frame) mask[0] = 1u;
+  if (has_last_frame) mask[static_cast<std::size_t>(lat_t - 1)] = 1u;
+  for (int p : pins) {
+    if (p == -1) continue;
+    if (p < 0 || p >= total_frames) {
+      throw parse::ValidationError(
+          "magi2: pin frame " + std::to_string(p) + " out of range [0, " + std::to_string(total_frames - 1) + "]",
+          "pins");
+    }
+    const int lt = p / k_vae_temporal_stride;
+    if (lt < 0 || lt >= lat_t) {
+      throw parse::ValidationError("magi2: pin frame " + std::to_string(p) + " maps outside latent length", "pins");
+    }
+    if (mask[static_cast<std::size_t>(lt)] != 0u) {
+      throw parse::ValidationError("magi2: duplicate pin on latent frame " + std::to_string(lt), "pins");
+    }
+    mask[static_cast<std::size_t>(lt)] = 1u;
+  }
+  return mask;
+}
+
+void validate_pin_sources(std::span<const int> pins, std::size_t ref_count, bool has_first_frame) {
+  for (std::size_t pi = 0; pi < pins.size(); ++pi) {
+    const int p = pins[pi];
+    if (p < 0) continue;
+    if (pi >= ref_count && !has_first_frame) {
+      throw parse::ValidationError("magi2: --pins slot " + std::to_string(pi) + " (frame " + std::to_string(p) +
+                                       ") requires an explicit --ref image (or --first-frame)",
+                                   "pins");
+    }
+  }
+}
+
+void validate_conditioning(const FamilyExtras& ex, bool has_input_latent, int num_layers) {
+  if (!std::isfinite(ex.denoise) || ex.denoise <= 0.0f || ex.denoise > 1.0f) {
+    throw parse::ValidationError("magi2: denoise must be finite and in (0, 1]", "denoise");
+  }
+  if (ex.denoise < 1.0f && !has_input_latent) {
+    throw parse::ValidationError("magi2: --denoise < 1.0 requires an initial video/image latent (--canvas/--first-frame)",
+                                 "denoise");
+  }
+  if (!ex.dub_video.empty()) {
+    if (is_still_image_path(ex.dub_video)) {
+      throw parse::ValidationError("magi2: --dub requires a video file, not a still image", "dub");
+    }
+    if (ex.denoise < 1.0f) {
+      throw parse::ValidationError("magi2: --dub cannot be combined with --denoise < 1.0", "denoise");
+    }
+    if (!ex.canvas.empty()) {
+      throw parse::ValidationError("magi2: --dub cannot be combined with --canvas", "dub");
+    }
+    if (!ex.extend.empty()) {
+      throw parse::ValidationError("magi2: --dub cannot be combined with --extend", "dub");
+    }
+    if (ex.audio_mode == AudioInputMode::none) {
+      throw parse::ValidationError("magi2: --dub cannot be combined with --audio none", "dub");
+    }
+    if (ex.audio_mode == AudioInputMode::forced || !ex.audio_path.empty()) {
+      throw parse::ValidationError("magi2: --dub cannot be combined with forced --audio <path>", "dub");
+    }
+  }
+  if (num_layers > 0 && ex.guidance.slg_block_mask != 0u) {
+    const std::uint64_t valid_mask =
+        (num_layers >= 64) ? ~std::uint64_t(0) : ((std::uint64_t(1) << num_layers) - std::uint64_t(1));
+    if ((ex.guidance.slg_block_mask & ~valid_mask) != 0u) {
+      throw parse::ValidationError("magi2: --slg references block index >= " + std::to_string(num_layers), "slg");
+    }
+  }
+}
 
 void reject_pickle_or_zip(const std::filesystem::path& path, const char* label) {
   os::FileReader reader(path);
@@ -92,10 +499,10 @@ void validate_request(const RequestOptions& opts) {
 }
 
 void parse_optional_media_path(std::string_view key, std::string_view value, std::filesystem::path& dst) {
-  const std::string_view trimmed = parse::trim(value);
-  const std::string low = parse::ascii_lower(trimmed);
+  const std::string_view trimmed = trim(value);
+  const std::string low = ascii_lower(trimmed);
   if (low.empty()) {
-    parse::fail(key, value, "wanted a file path, 'off', or 'none'");
+    fail(key, value, "wanted a file path, 'off', or 'none'");
   }
   if (low == "off" || low == "none") {
     dst.clear();
@@ -132,10 +539,21 @@ AudioLatentStats validate_audio_latent_stats(const std::filesystem::path& path) 
 
 FamilyExtras parse_extras(const engine::Options& opts) {
   FamilyExtras ex{};
+  if (opts.has_explicit_sampler || !opts.sampler_name.empty()) {
+    ex.sampler = parse_sampler_kind("sampler", opts.sampler_name);
+  }
+  if (opts.has_explicit_cfg) {
+    if (!std::isfinite(opts.cfg_scale) || (opts.cfg_scale != 0.0f && opts.cfg_scale < 1.0f)) {
+      throw parse::ValidationError("magi2: cfg must be finite and >= 1.0 (or 0 to disable)", "cfg");
+    }
+    ex.cfg_scale = (opts.cfg_scale >= 1.0f) ? opts.cfg_scale : 1.0f;
+  }
+  ex.prompt_neg = opts.prompt_neg;
+
   for (const std::string& raw : opts.extra) {
     const parse::OptionPair pair = parse::split_pair(raw, true);
-    const std::string_view key = parse::trim(pair.key);
-    const std::string_view val = parse::trim(pair.value);
+    const std::string_view key = trim(pair.key);
+    const std::string_view val = trim(pair.value);
     if (key == "video-vae" || key == "vae") {
       ex.video_vae = parse::path_from_utf8(val);
     } else if (key == "turbo-vae" || key == "turbo-vaed") {
@@ -148,15 +566,47 @@ FamilyExtras parse_extras(const engine::Options& opts) {
       ex.dit_config = parse::path_from_utf8(val);
     } else if (key == "first-frame") {
       parse_optional_media_path(key, val, ex.first_frame);
+    } else if (key == "last-frame") {
+      parse_optional_media_path(key, val, ex.last_frame);
+    } else if (key == "dub") {
+      parse_optional_media_path(key, val, ex.dub_video);
+    } else if (key == "canvas") {
+      parse_optional_media_path(key, val, ex.canvas);
+    } else if (key == "extend") {
+      parse_optional_media_path(key, val, ex.extend);
+    } else if (key == "audio") {
+      parse_audio_option(ex, key, val);
+    } else if (key == "pins") {
+      parse_pins_list(ex.pins, key, val);
+    } else if (key == "ref") {
+      ex.refs.push_back(parse_ref_spec(val));
+    } else if (key == "knots") {
+      ex.knots = parse_knots_list(key, val);
+    } else if (key == "denoise") {
+      const float d = number<float>(key, val, val);
+      if (!std::isfinite(d) || d <= 0.0f || d > 1.0f) fail(key, val, "must be finite and in (0, 1]");
+      ex.denoise = d;
+    } else if (key == "guidance") {
+      parse_guidance_spec(ex.guidance, key, val);
+    } else if (key == "slg") {
+      parse_slg_spec(ex.guidance, key, val);
     } else if (key == "shift") {
-      ex.shift = parse::number<float>("shift", val, val);
+      const std::size_t slash = val.find('/');
+      if (slash != std::string_view::npos) {
+        const std::vector<std::string_view> parts = split(val, '/');
+        if (parts.size() != 2u) fail(key, val, "wanted <float> or <video>/<audio>");
+        ex.shift = number<float>("shift", val, trim(parts[0]));
+        ex.audio_shift = number<float>("audio-shift", val, trim(parts[1]));
+      } else {
+        ex.shift = number<float>("shift", val, val);
+      }
     } else if (key == "audio-shift") {
-      ex.audio_shift = parse::number<float>("audio-shift", val, val);
+      ex.audio_shift = number<float>("audio-shift", val, val);
     } else if (key == "fps") {
-      ex.fps = parse::number<float>("fps", val, val);
+      ex.fps = number<float>("fps", val, val);
       ex.has_explicit_fps = true;
     } else if (key == "seconds" || key == "duration") {
-      ex.seconds = parse::number<float>("seconds", val, val);
+      ex.seconds = number<float>("seconds", val, val);
       ex.has_explicit_seconds = true;
     } else if (key == "resolution") {
       ex.resolution = std::string(val);
@@ -167,7 +617,7 @@ FamilyExtras parse_extras(const engine::Options& opts) {
     } else if (key == "spark") {
       ex.spark = parse::toggle("spark", val);
     } else if (key == "spark-topk") {
-      ex.spark_topk = parse::number<float>("spark-topk", val, val);
+      ex.spark_topk = number<float>("spark-topk", val, val);
     } else {
       throw parse::ValidationError("magi2: unknown option '" + std::string(key) + "'", std::string(key));
     }
@@ -203,6 +653,8 @@ FamilyExtras parse_extras(const engine::Options& opts) {
         "magi2: --audio-vae and --audio-latent-stats must be provided together",
         ex.audio_vae.empty() ? "audio-vae" : "audio-latent-stats");
   }
+  const bool has_extra_init = !ex.canvas.empty() || !ex.first_frame.empty() || !ex.dub_video.empty();
+  validate_conditioning(ex, has_extra_init, 0);
   return ex;
 }
 
@@ -218,8 +670,8 @@ float resolve_decode_fps(std::optional<float> explicit_fps, const Safetensors& s
           try {
             const std::string raw_opt = item.get<std::string>();
             const parse::OptionPair p = parse::split_pair(raw_opt, true);
-            if (parse::trim(p.key) != "fps") continue;
-            const float v = parse::number<float>("fps", p.value, parse::trim(p.value));
+            if (trim(p.key) != "fps") continue;
+            const float v = number<float>("fps", p.value, trim(p.value));
             if (v == 12.5f || v == 25.0f) meta_fps = v;
           } catch (...) {
           }

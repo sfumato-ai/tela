@@ -673,6 +673,8 @@ tela_apply_warnings(tela_wan_vae)
 add_library(tela_magi2 STATIC
   src/models/magi2/dit_weights.cpp
   src/models/magi2/dit.cpp
+  src/models/magi2/sampling.cpp
+  src/models/magi2/cond_media.cpp
   src/models/magi2/quantize.cpp
   src/models/magi2/decode.cpp
   src/models/magi2/audio_vae.cpp
@@ -976,6 +978,7 @@ if(TELA_TESTS)
   tela_add_host_test(core_admission tests/cpu/core/admission.cpp tela_core_host)
   tela_add_host_test(core_bf16 tests/cpu/core/core_bf16.cpp tela_core_host)
   tela_add_host_test(core_fetch tests/cpu/core/core_fetch.cpp tela_core_host)
+  tela_add_host_test(core_function_ref tests/cpu/core/function_ref.cpp tela_core_host)
   tela_add_host_test(core_file_reader_and_json tests/cpu/core/core_file_reader_and_json.cpp tela_memory_plan_host)
   tela_add_host_test(core_log tests/cpu/core/core_log.cpp tela_core_host)
   tela_add_host_test(core_tier_plan tests/cpu/core/core_tier_plan.cpp tela_core_host)
@@ -993,6 +996,7 @@ if(TELA_TESTS)
   tela_add_host_test(magi2_host_spec tests/cpu/models/magi2_host_spec.cpp tela_magi2_spec)
   target_compile_definitions(test_magi2_host_spec PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(magi2_tier_stream_tsan tests/cpu/models/magi2_tier_stream_tsan.cpp tela_magi2_spec MT RUN_SERIAL)
+  tela_add_host_test(qwen35_prepack_feeder_tsan tests/cpu/models/qwen35_prepack_feeder_tsan.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(ring_reset_tsan tests/cpu/core/ring_reset_tsan.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host)
   tela_add_host_test(regression_seeds tests/cpu/core/regression_seeds.cpp tela_core_host)
@@ -1397,6 +1401,8 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_w4a8_moe tests/l0/kernels_w4a8_moe.cu tela_gpu)
   tela_add_test(l0 h3_latent_upscaler tests/l0/latent_upscaler_gpu.cu tela_h3_latent_upscaler)
   tela_add_test(l0 guidance_kernels tests/l0/guidance_kernels.cpp tela_common)
+  tela_add_test(l0 common_sampler_guidance tests/l0/common_sampler_guidance.cpp tela_common tela_gpu SANITIZER_KERNEL)
+  tela_add_test(l0 magi2_sampler_guidance tests/l0/magi2_sampler_guidance.cpp tela_magi2 tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 wan_vae_ops tests/l0/wan_vae_ops.cpp tela_wan_vae)
   tela_add_test(l0 magi2_attn_sinks_oracle tests/l0/magi2_attn_sinks_oracle.cpp tela_kernels tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 magi2_convrot_h256_oracle tests/l0/magi2_convrot_h256_oracle.cpp tela_kernels tela_gpu SANITIZER_KERNEL)
@@ -1406,7 +1412,9 @@ if(TELA_TESTS)
   tela_add_test(l0 magi2_spark_gqa_oracle tests/l0/magi2_spark_gqa_oracle.cpp tela_kernels tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 magi2_wave0_ops_oracle tests/l0/magi2_wave0_ops_oracle.cu tela_common tela_wan_vae SANITIZER_KERNEL)
   tela_add_test(l0 magi2_gdn_prefill_oracle tests/l0/magi2_gdn_prefill_oracle.cpp tela_qwen35 tela_gpu SANITIZER_KERNEL)
+  tela_add_test(l0 qwen35_async_ring_lifecycle tests/l0/qwen35_async_ring_lifecycle.cpp tela_qwen35 tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 magi2_dit_weights_and_quantize_test tests/l0/magi2_dit_weights_and_quantize_test.cpp tela_magi2 tela_gpu SANITIZER_LIFECYCLE)
+  tela_add_test(l0 magi2_interleaved_and_dense_scope tests/l0/magi2_interleaved_and_dense_scope.cpp tela_magi2 tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 magi2_mhc_patch_rope96_oracle tests/l0/magi2_mhc_patch_rope96_oracle.cpp tela_magi2 tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 magi2_perf_wave2a_kernels tests/l0/magi2_perf_wave2a_kernels.cpp tela_magi2 tela_kernels tela_gpu SANITIZER_KERNEL)
   set_tests_properties(magi2_perf_wave2a_kernels PROPERTIES LABELS "l0;sanitizer_kernel;sanitizer_fast")

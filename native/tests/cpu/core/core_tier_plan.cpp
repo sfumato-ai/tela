@@ -246,6 +246,102 @@ void test_interleaved_exact_ratio_and_tight_max_slabs() {
   }
 }
 
+void test_magi2_interleaved_vs_prefix_budgets() {
+  std::vector<core::PieceSpec> pieces;
+  pieces.reserve(1 + 4 * 3 + 36 * 9);
+  pieces.push_back({140 * MiB, 0});
+  for (int l = 0; l < 40; ++l) {
+    const bool is_moe = (l >= 2 && l <= 37);
+    if (!is_moe) {
+      pieces.push_back({360 * MiB, 0});
+      pieces.push_back({960 * MiB, 0});
+      pieces.push_back({480 * MiB, 0});
+    } else {
+      pieces.push_back({320 * MiB, 0});
+      for (int h = 0; h < 8; ++h) {
+        pieces.push_back({920 * MiB, 0});
+      }
+    }
+  }
+
+  const std::size_t budgets[] = {8 * GiB, 12 * GiB, 16 * GiB, 24 * GiB};
+  std::size_t prev_vram_bytes = 0;
+  for (const std::size_t vram_budget : budgets) {
+    const core::TierPlanInput in_inter{
+        .vram_budget_bytes = vram_budget,
+        .host_pin_budget_bytes = 48 * GiB,
+        .slab_max_bytes = 2 * GiB,
+        .max_slabs = 256,
+        .piece_align_bytes = 256,
+        .order = core::PlacementOrder::interleaved,
+    };
+    const core::TierPlanInput in_pref{
+        .vram_budget_bytes = vram_budget,
+        .host_pin_budget_bytes = 48 * GiB,
+        .slab_max_bytes = 2 * GiB,
+        .max_slabs = 256,
+        .piece_align_bytes = 256,
+        .order = core::PlacementOrder::prefix,
+    };
+    const core::TierPlan p_inter = core::plan_tiers(pieces, in_inter);
+    const core::TierPlan p_pref = core::plan_tiers(pieces, in_pref);
+    verify_plan_invariants(pieces, in_inter, p_inter);
+    verify_plan_invariants(pieces, in_pref, p_pref);
+
+    require(p_inter.pieces[0].tier == core::ResidencyTier::vram,
+            "MAGI-2 interleaved keeps piece 0 (adapter) VRAM-resident when budget allows");
+    require(p_inter.vram_bytes >= prev_vram_bytes, "MAGI-2 interleaved vram_bytes monotonic across 8/12/16/24 GiB");
+    prev_vram_bytes = p_inter.vram_bytes;
+
+    require(p_inter.vram_count > 0 && p_inter.host_pinned_count > 0 && p_inter.disk_count > 0,
+            "MAGI-2 482B budget sweep populates all three tiers");
+
+    std::size_t first_non_vram = pieces.size();
+    std::size_t last_vram = 0;
+    std::size_t first_disk = pieces.size();
+    std::size_t last_pin = 0;
+    int transitions = 0;
+    for (std::size_t i = 0; i < pieces.size(); ++i) {
+      const auto t = p_inter.pieces[i].tier;
+      if (t == core::ResidencyTier::vram) {
+        last_vram = i;
+      } else if (first_non_vram == pieces.size()) {
+        first_non_vram = i;
+      }
+      if (t == core::ResidencyTier::host_pinned) {
+        last_pin = i;
+      } else if (t == core::ResidencyTier::disk && first_disk == pieces.size()) {
+        first_disk = i;
+      }
+      if (i > 0 && p_inter.pieces[i - 1].tier != t) ++transitions;
+    }
+    require(last_vram > first_non_vram, "MAGI-2 interleaved spreads Tier-0 VRAM pieces past first streamed piece");
+    require(last_pin > first_disk, "MAGI-2 interleaved alternates Tier-1 pinned and Tier-2 disk pieces");
+    require(transitions >= 40, "MAGI-2 interleaved produces alternating tier transitions across layers");
+
+    std::size_t pref_last_vram = 0;
+    std::size_t pref_first_non_vram = pieces.size();
+    for (std::size_t i = 0; i < pieces.size(); ++i) {
+      if (p_pref.pieces[i].tier == core::ResidencyTier::vram) {
+        pref_last_vram = i;
+      } else if (pref_first_non_vram == pieces.size()) {
+        pref_first_non_vram = i;
+      }
+    }
+    require(pref_last_vram < pref_first_non_vram, "MAGI-2 prefix packs all VRAM pieces strictly at front");
+
+    if (p_inter.slabs.size() >= 3) {
+      core::TierPlan spilled = p_inter;
+      const std::size_t cut = p_inter.slabs.size() / 2;
+      require(core::spill_tier1_from_slab(spilled, cut), "spill_tier1_from_slab succeeds on interleaved MAGI-2 plan");
+      require(spilled.slabs.size() == cut, "interleaved spill truncates slab list at failed slab");
+      require(spilled.host_pinned_count < p_inter.host_pinned_count && spilled.disk_count > p_inter.disk_count,
+              "interleaved spill demotes tail slabs to Tier-2 disk");
+      verify_plan_invariants(pieces, in_inter, spilled);
+    }
+  }
+}
+
 void test_plan_io_threads_hardware_and_memory_guards() {
   constexpr std::size_t k_staging = 128 * MiB + 16384;
   const os::HostBudget ample{
@@ -313,6 +409,7 @@ int main() {
     test_interleaved_distribution_and_multi_slab();
     test_interleaved_heterogeneous_and_max_slabs_cap();
     test_interleaved_exact_ratio_and_tight_max_slabs();
+    test_magi2_interleaved_vs_prefix_budgets();
     test_plan_io_threads_hardware_and_memory_guards();
   });
 }

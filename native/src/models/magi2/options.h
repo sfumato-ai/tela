@@ -1,12 +1,19 @@
 #pragma once
 
+#include "models/common/guidance.h"
+#include "models/common/sampler.h"
+#include "models/magi2/schedule.h"
+
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace tela {
 class Safetensors;
@@ -17,6 +24,42 @@ struct Options;
 
 namespace tela::models::magi2 {
 
+enum class EvalPassKind : std::uint8_t {
+  cond_only,
+  cond_and_uncond,
+  cond_and_slg,
+  cond_uncond_slg,
+};
+inline constexpr std::size_t k_eval_pass_kind_count = 4;
+static_assert(static_cast<std::size_t>(EvalPassKind::cond_uncond_slg) + 1u == k_eval_pass_kind_count);
+
+constexpr EvalPassKind pick_eval_pass(float cfg_scale, bool slg_active) noexcept {
+  const bool has_cfg = cfg_scale > 1.0f;
+  if (has_cfg && slg_active) return EvalPassKind::cond_uncond_slg;
+  if (has_cfg) return EvalPassKind::cond_and_uncond;
+  if (slg_active) return EvalPassKind::cond_and_slg;
+  return EvalPassKind::cond_only;
+}
+
+enum class AudioInputMode : std::uint8_t {
+  generate,
+  none,
+  forced,
+};
+
+enum class RefFitMode : std::uint8_t {
+  none,
+  match,
+  max,
+  mp,
+};
+
+struct RefSpec {
+  std::filesystem::path path;
+  RefFitMode fit_mode = RefFitMode::none;
+  double megapixels = 0.0;
+};
+
 struct FamilyExtras {
   std::filesystem::path video_vae;
   std::filesystem::path turbo_vae;
@@ -24,6 +67,20 @@ struct FamilyExtras {
   std::filesystem::path audio_latent_stats;
   std::filesystem::path dit_config;
   std::filesystem::path first_frame;
+  std::filesystem::path last_frame;
+  std::filesystem::path dub_video;
+  std::filesystem::path canvas;
+  std::filesystem::path extend;
+  std::filesystem::path audio_path;
+  AudioInputMode audio_mode = AudioInputMode::generate;
+  model::Sampler sampler = model::Sampler::euler;
+  std::vector<float> knots;
+  std::vector<int> pins;
+  std::vector<RefSpec> refs;
+  float denoise = 1.0f;
+  float cfg_scale = 1.0f;
+  std::string prompt_neg;
+  model::GuidanceConfig guidance{};
   float shift = 7.0f;
   float audio_shift = 3.0f;
   float fps = 25.0f;
@@ -59,6 +116,16 @@ inline std::optional<std::size_t> resolve_optional_budget(std::size_t budget_byt
 
 FamilyExtras parse_extras(const engine::Options& opts);
 float resolve_decode_fps(std::optional<float> explicit_fps, const Safetensors& st, int lat_t, int n_audio);
+
+model::Sampler parse_sampler_kind(std::string_view key, std::string_view value);
+float resolve_effective_cfg(float req_cfg, float extras_cfg, const model::GuidanceConfig& guidance);
+RefSpec parse_ref_spec(std::string_view raw);
+std::pair<int, int> fit_ref_size(int src_w, int src_h, RefFitMode mode, double megapixels, int default_w,
+                                 int default_h);
+std::vector<std::uint8_t> resolve_pin_mask(std::span<const int> pins, int total_frames, int lat_t,
+                                           bool has_first_frame, bool has_last_frame);
+void validate_pin_sources(std::span<const int> pins, std::size_t ref_count, bool has_first_frame);
+void validate_conditioning(const FamilyExtras& ex, bool has_input_latent, int num_layers = 0);
 
 std::optional<std::pair<int, int>> lookup_preset_size(std::string_view resolution,
                                                       std::string_view aspect_ratio) noexcept;

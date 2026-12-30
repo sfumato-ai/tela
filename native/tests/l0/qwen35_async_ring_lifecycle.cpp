@@ -1,0 +1,371 @@
+#include "common/l0_harness.h"
+
+#include "core/admission.h"
+#include "core/capacity.h"
+#include "core/os.h"
+#include "core/safetensors.h"
+#include "models/qwen35/qwen35.h"
+#include "models/qwen35/weights.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace tela::test::l0;
+namespace fs = std::filesystem;
+
+constexpr std::size_t MiB = std::size_t(1) << 20;
+constexpr std::size_t GiB = std::size_t(1) << 30;
+
+std::size_t ledger_device_owned_bytes() {
+  std::size_t total = 0;
+  for (const auto& lim : tela::cuda::memory_ledger().snapshot().limits) {
+    if (lim.resource.kind == tela::admission::ResourceKind::device) total += lim.account.owned_bytes;
+  }
+  return total;
+}
+
+fs::path build_mini_8layer_multimodal_checkpoint(const fs::path& dir) {
+  Rng rng(0x35A57C01ULL);
+  constexpr int num_layers = 8;
+  constexpr int hidden = 256;
+  constexpr int inter = 512;
+  constexpr int vocab = 128;
+  constexpr int q_heads = 4;
+  constexpr int kv_heads = 2;
+  constexpr int head_dim = 256;
+  constexpr int gdn_k_heads = 2;
+  constexpr int gdn_v_heads = 4;
+  constexpr int gdn_head_dim = 128;
+  constexpr int gdn_conv_k = 4;
+  constexpr float eps = 1e-6f;
+  constexpr float rope_theta = 10000000.0f;
+
+  const int gdn_qkv_dim = (2 * gdn_k_heads + gdn_v_heads) * gdn_head_dim;
+  const int gdn_val_dim = gdn_v_heads * gdn_head_dim;
+  const int q_dim = q_heads * head_dim;
+  const int kv_dim = kv_heads * head_dim;
+
+  constexpr int v_depth = 2;
+  constexpr int v_hidden = 576;
+  constexpr int v_heads = 8;
+  constexpr int v_ffn = 576;
+  constexpr int v_patch = 16;
+  constexpr int v_tpatch = 2;
+  constexpr int v_merge = 2;
+  constexpr int v_pos_grid = 4;
+  constexpr int v_merged_cols = v_hidden * v_merge * v_merge;
+
+  struct T {
+    std::string name;
+    tela::Dtype dtype;
+    std::vector<std::int64_t> shape;
+    std::vector<std::byte> bytes;
+  };
+  std::vector<T> store;
+  auto push_bf16 = [&](std::string name, std::vector<std::int64_t> shape, double scale) {
+    std::size_t n = 1;
+    for (auto d : shape) n *= static_cast<std::size_t>(d);
+    const auto vals = randn_bf16(rng, n, scale);
+    std::vector<std::byte> raw(n * sizeof(__nv_bfloat16));
+    std::memcpy(raw.data(), vals.data(), raw.size());
+    store.push_back({std::move(name), tela::Dtype::bf16, std::move(shape), std::move(raw)});
+  };
+  auto push_f32 = [&](std::string name, std::vector<std::int64_t> shape, const std::vector<float>& vals) {
+    std::vector<std::byte> raw(vals.size() * sizeof(float));
+    std::memcpy(raw.data(), vals.data(), raw.size());
+    store.push_back({std::move(name), tela::Dtype::f32, std::move(shape), std::move(raw)});
+  };
+
+  const std::string pfx = "model.language_model.";
+  push_bf16(pfx + "embed_tokens.weight", {vocab, hidden}, 0.2);
+  push_f32(pfx + "norm.weight", {hidden}, std::vector<float>(static_cast<std::size_t>(hidden), 0.1f));
+
+  for (int l = 0; l < num_layers; ++l) {
+    const bool is_gdn = ((l + 1) % 4) != 0;
+    const std::string lp = pfx + "layers." + std::to_string(l) + ".";
+    push_f32(lp + "input_layernorm.weight", {hidden}, randn(rng, static_cast<std::size_t>(hidden), 0.05));
+    push_f32(lp + "post_attention_layernorm.weight", {hidden}, randn(rng, static_cast<std::size_t>(hidden), 0.05));
+    if (is_gdn) {
+      const std::string gp = lp + "linear_attn.";
+      push_bf16(gp + "in_proj_qkv.weight", {gdn_qkv_dim, hidden}, 0.04);
+      push_bf16(gp + "in_proj_z.weight", {gdn_val_dim, hidden}, 0.04);
+      push_bf16(gp + "in_proj_a.weight", {gdn_v_heads, hidden}, 0.04);
+      push_bf16(gp + "in_proj_b.weight", {gdn_v_heads, hidden}, 0.04);
+      push_bf16(gp + "out_proj.weight", {hidden, gdn_val_dim}, 0.04);
+      push_f32(gp + "conv1d.weight", {gdn_qkv_dim, 1, gdn_conv_k},
+               randn(rng, sz(gdn_qkv_dim, gdn_conv_k), 0.2));
+      push_f32(gp + "A_log", {gdn_v_heads}, rand_uniform_vec(rng, static_cast<std::size_t>(gdn_v_heads), -2.5, -0.5));
+      push_f32(gp + "dt_bias", {gdn_v_heads}, randn(rng, static_cast<std::size_t>(gdn_v_heads), 0.2));
+      push_f32(gp + "norm.weight", {gdn_head_dim},
+               rand_uniform_vec(rng, static_cast<std::size_t>(gdn_head_dim), 0.8, 1.2));
+    } else {
+      const std::string ap = lp + "self_attn.";
+      push_bf16(ap + "q_proj.weight", {2 * q_dim, hidden}, 0.04);
+      push_bf16(ap + "k_proj.weight", {kv_dim, hidden}, 0.04);
+      push_bf16(ap + "v_proj.weight", {kv_dim, hidden}, 0.04);
+      push_bf16(ap + "o_proj.weight", {hidden, q_dim}, 0.04);
+      push_f32(ap + "q_norm.weight", {head_dim}, randn(rng, static_cast<std::size_t>(head_dim), 0.05));
+      push_f32(ap + "k_norm.weight", {head_dim}, randn(rng, static_cast<std::size_t>(head_dim), 0.05));
+    }
+    const std::string mp = lp + "mlp.";
+    push_bf16(mp + "gate_proj.weight", {inter, hidden}, 0.04);
+    push_bf16(mp + "up_proj.weight", {inter, hidden}, 0.04);
+    push_bf16(mp + "down_proj.weight", {hidden, inter}, 0.04);
+  }
+
+  const std::string vp = "model.visual.";
+  push_bf16(vp + "patch_embed.proj.weight", {v_hidden, 3, v_tpatch, v_patch, v_patch}, 0.02);
+  push_bf16(vp + "patch_embed.proj.bias", {v_hidden}, 0.01);
+  push_bf16(vp + "pos_embed.weight", {v_pos_grid * v_pos_grid, v_hidden}, 0.05);
+  for (int b = 0; b < v_depth; ++b) {
+    const std::string bp = vp + "blocks." + std::to_string(b) + ".";
+    push_bf16(bp + "norm1.weight", {v_hidden}, 0.1);
+    push_bf16(bp + "norm1.bias", {v_hidden}, 0.01);
+    push_bf16(bp + "norm2.weight", {v_hidden}, 0.1);
+    push_bf16(bp + "norm2.bias", {v_hidden}, 0.01);
+    push_bf16(bp + "attn.qkv.weight", {3 * v_hidden, v_hidden}, 0.03);
+    push_bf16(bp + "attn.qkv.bias", {3 * v_hidden}, 0.01);
+    push_bf16(bp + "attn.proj.weight", {v_hidden, v_hidden}, 0.03);
+    push_bf16(bp + "attn.proj.bias", {v_hidden}, 0.01);
+    push_bf16(bp + "mlp.linear_fc1.weight", {v_ffn, v_hidden}, 0.03);
+    push_bf16(bp + "mlp.linear_fc1.bias", {v_ffn}, 0.01);
+    push_bf16(bp + "mlp.linear_fc2.weight", {v_hidden, v_ffn}, 0.03);
+    push_bf16(bp + "mlp.linear_fc2.bias", {v_hidden}, 0.01);
+  }
+  push_bf16(vp + "merger.norm.weight", {v_hidden}, 0.1);
+  push_bf16(vp + "merger.norm.bias", {v_hidden}, 0.01);
+  push_bf16(vp + "merger.linear_fc1.weight", {v_merged_cols, v_merged_cols}, 0.02);
+  push_bf16(vp + "merger.linear_fc1.bias", {v_merged_cols}, 0.01);
+  push_bf16(vp + "merger.linear_fc2.weight", {hidden, v_merged_cols}, 0.02);
+  push_bf16(vp + "merger.linear_fc2.bias", {hidden}, 0.01);
+
+  std::vector<std::pair<std::string, tela::TensorView>> views;
+  views.reserve(store.size());
+  for (const T& t : store) {
+    views.push_back({t.name, tela::TensorView{t.dtype, t.shape, t.bytes.data(), t.bytes.size(), 0}});
+  }
+  const fs::path ckpt_path = dir / "mini_8l.safetensors";
+  tela::write_safetensors(ckpt_path, views);
+
+  nlohmann::json cfg_json = {
+      {"text_config",
+       {{"num_hidden_layers", num_layers},
+        {"hidden_size", hidden},
+        {"intermediate_size", inter},
+        {"vocab_size", vocab},
+        {"num_attention_heads", q_heads},
+        {"num_key_value_heads", kv_heads},
+        {"head_dim", head_dim},
+        {"full_attention_interval", 4},
+        {"attn_output_gate", true},
+        {"rms_norm_eps", eps},
+        {"linear_num_key_heads", gdn_k_heads},
+        {"linear_num_value_heads", gdn_v_heads},
+        {"linear_key_head_dim", gdn_head_dim},
+        {"linear_conv_kernel_dim", gdn_conv_k},
+        {"rope_parameters", {{"rope_theta", rope_theta}, {"partial_rotary_factor", 0.25}}}}},
+      {"vision_config",
+       {{"depth", v_depth},
+        {"hidden_size", v_hidden},
+        {"num_heads", v_heads},
+        {"intermediate_size", v_ffn},
+        {"out_hidden_size", hidden},
+        {"patch_size", v_patch},
+        {"temporal_patch_size", v_tpatch},
+        {"spatial_merge_size", v_merge}}}};
+  std::ofstream cf(dir / "config.json");
+  cf << cfg_json.dump(2);
+  cf.flush();
+  TELA_TEST_CHECK(cf.good());
+  return ckpt_path;
+}
+
+std::size_t calibrate_double_buffer_budget(int dev, std::size_t min_usable, std::size_t max_usable) {
+  std::size_t lo = 0;
+  std::size_t hi = 4 * GiB;
+  while (tela::vram::usable_bytes(dev, 0, hi, 0) < min_usable && hi < 64 * GiB) hi *= 2;
+  for (int it = 0; it < 48; ++it) {
+    const std::size_t mid = lo + (hi - lo) / 2;
+    const std::size_t u = tela::vram::usable_bytes(dev, 0, mid, 0);
+    if (u < min_usable) lo = mid + 1;
+    else hi = mid;
+  }
+  const std::size_t u_found = tela::vram::usable_bytes(dev, 0, hi, 0);
+  TELA_TEST_CHECK(u_found >= min_usable && u_found < max_usable);
+  return hi;
+}
+
+void assert_bit_exact(const tela::qwen35::EncodeResult& a, const tela::qwen35::EncodeResult& b) {
+  TELA_TEST_EQ(a.tokens, b.tokens);
+  TELA_TEST_EQ(a.hidden, b.hidden);
+  TELA_TEST_EQ(a.taps.size(), b.taps.size());
+  for (std::size_t i = 0; i < a.taps.size(); ++i) {
+    TELA_TEST_EQ(a.taps[i].size(), b.taps[i].size());
+    TELA_TEST_CHECK(std::memcmp(a.taps[i].data(), b.taps[i].data(), a.taps[i].size() * sizeof(__nv_bfloat16)) == 0);
+  }
+}
+
+void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
+  const ::check::ScratchDir tmp("tela_qwen35_async_ring");
+  const fs::path ckpt_path = build_mini_8layer_multimodal_checkpoint(tmp.dir);
+
+  const tela::checkpoint::Meta meta = tela::checkpoint::probe(ckpt_path);
+  const tela::qwen35::Config cfg = tela::qwen35::Config::probe(meta);
+  const tela::qwen35::detail::ModelPlan plan = tela::qwen35::detail::build_model_plan(meta, cfg, cfg.num_layers);
+
+  const std::vector<std::int32_t> ids = {1, 2, 3, 3, 3, 3, 4, 5, 9, 17, 23, 31};
+  const std::vector<std::int32_t> pos_t = {0, 1, 2, 2, 2, 2, 4, 5, 6, 7, 8, 9};
+  const std::vector<std::int32_t> pos_h = {0, 1, 2, 2, 3, 3, 4, 5, 6, 7, 8, 9};
+  const std::vector<std::int32_t> pos_w = {0, 1, 2, 3, 2, 3, 4, 5, 6, 7, 8, 9};
+  const std::array<int, 4> tap_layers = {0, 2, 5, 7};
+  std::vector<std::uint8_t> img(64u * 64u * 3u, 117u);
+  const std::array<tela::qwen35::ImageRef, 1> imgs = {{{img.data(), 64, 64, 2, 4, 4}}};
+
+  const tela::qwen35::EncodeRequest req{ids, tap_layers, false, imgs, pos_t, pos_h, pos_w, nullptr};
+
+  auto enc = tela::qwen35::Encoder::open(ckpt_path);
+  TELA_TEST_CHECK(enc != nullptr && enc->has_vision());
+
+  const auto out_resident = enc->encode(req, ctx.stream.get());
+  TELA_TEST_CHECK(!enc->is_streamed() && !enc->is_double_buffered());
+  enc->evict();
+
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const std::size_t ledger_before = ledger_device_owned_bytes();
+  std::size_t free_before = 0, total_vram = 0;
+  CUDA_CHECK(cudaMemGetInfo(&free_before, &total_vram));
+  VramScope vram;
+
+  const std::size_t double_floor = 2 * plan.max_layer_bytes + 4 * MiB;
+  const std::size_t resident_ceil = plan.total_layer_bytes;
+  TELA_TEST_CHECK(double_floor < resident_ceil);
+  const std::size_t db_budget = calibrate_double_buffer_budget(dev, double_floor, resident_ceil);
+
+  enc->set_vram_budget(db_budget);
+  const auto out_async_db = enc->encode(req, ctx.stream.get());
+  TELA_TEST_CHECK(enc->is_streamed() && enc->is_double_buffered());
+  assert_bit_exact(out_resident, out_async_db);
+  std::printf("PASS qwen35 async_double_buffer bit-exact vs resident (budget=%zu MiB)\n", db_budget / MiB);
+
+  const auto out_default_stream = enc->encode(req, nullptr);
+  TELA_TEST_CHECK(enc->is_streamed() && enc->is_double_buffered());
+  assert_bit_exact(out_resident, out_default_stream);
+  std::printf("PASS qwen35 async_double_buffer default stream (nullptr) bit-exact\n");
+
+  {
+    const std::array<int, 1> tap0 = {0};
+    tela::qwen35::EncodeRequest tap0_req = req;
+    tap0_req.tap_layers = tap0;
+    enc->set_vram_budget(0u);
+    const auto out_tap0_resident = enc->encode(tap0_req, ctx.stream.get());
+    TELA_TEST_CHECK(!enc->is_streamed() && !enc->is_double_buffered());
+    enc->set_vram_budget(db_budget);
+    const auto out_tap0_db = enc->encode(tap0_req, ctx.stream.get());
+    TELA_TEST_CHECK(enc->is_streamed() && enc->is_double_buffered());
+    assert_bit_exact(out_tap0_resident, out_tap0_db);
+    std::printf("PASS qwen35 async_double_buffer tap_layers={0} (max_layer==0) bit-exact\n");
+  }
+
+  enc->set_vram_budget(1u);
+  const auto out_sync_vram = enc->encode(req, ctx.stream.get());
+  TELA_TEST_CHECK(enc->is_streamed() && !enc->is_double_buffered());
+  assert_bit_exact(out_resident, out_sync_vram);
+  std::printf("PASS qwen35 tight-VRAM fallback -> sync_single_slot bit-exact\n");
+
+  {
+    ::check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
+    tela::os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
+    enc->set_vram_budget(db_budget);
+    const auto out_sync_pin = enc->encode(req, ctx.stream.get());
+    TELA_TEST_CHECK(enc->is_streamed() && !enc->is_double_buffered());
+    assert_bit_exact(out_resident, out_sync_pin);
+    enc->evict();
+  }
+  std::printf("PASS qwen35 tight-pin fallback -> sync_single_slot bit-exact\n");
+
+  enc->set_vram_budget(db_budget);
+  {
+    std::atomic<bool> pre_cancel{true};
+    tela::qwen35::EncodeRequest creq = req;
+    creq.cancel = &pre_cancel;
+    TELA_TEST_CHECK(!::check::error_of([&] { (void)enc->encode(creq, ctx.stream.get()); }).empty());
+  }
+  {
+    std::vector<std::int32_t> long_ids(256);
+    for (std::size_t i = 0; i < long_ids.size(); ++i) long_ids[i] = static_cast<std::int32_t>((i % 120) + 1);
+    const tela::qwen35::EncodeRequest long_req{long_ids, tap_layers, false, {}, {}, {}, {}, nullptr};
+
+    auto run_midflight_cancel = [&](cudaStream_t target_stream) {
+      bool hit_midflight = false;
+      for (int attempt = 0; attempt < 64 && !hit_midflight; ++attempt) {
+        enc->evict();
+        TELA_TEST_CHECK(!enc->is_double_buffered());
+        std::atomic<bool> race_cancel{false};
+        std::atomic<bool> started{false};
+        tela::qwen35::EncodeRequest creq = long_req;
+        creq.cancel = &race_cancel;
+        const int spin_yields = 32 * (attempt + 1);
+        std::thread canceller([&] {
+          while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
+          for (int k = 0; k < spin_yields; ++k) std::this_thread::yield();
+          race_cancel.store(true, std::memory_order_release);
+        });
+        started.store(true, std::memory_order_release);
+        bool caught_cancel = false;
+        try {
+          (void)enc->encode(creq, target_stream);
+        } catch (const std::runtime_error& err) {
+          caught_cancel = std::string(err.what()).find("cancelled") != std::string::npos;
+          TELA_TEST_CHECK(caught_cancel);
+        }
+        canceller.join();
+        if (caught_cancel && enc->is_double_buffered()) hit_midflight = true;
+      }
+      TELA_TEST_CHECK(hit_midflight);
+    };
+
+    run_midflight_cancel(ctx.stream.get());
+    run_midflight_cancel(nullptr);
+  }
+
+  const auto out_recovered = enc->encode(req, ctx.stream.get());
+  TELA_TEST_CHECK(enc->is_streamed() && enc->is_double_buffered());
+  assert_bit_exact(out_resident, out_recovered);
+
+  enc->evict();
+  TELA_TEST_EQ(enc->vram_bytes(), 0u);
+  std::size_t free_after = 0;
+  CUDA_CHECK(cudaMemGetInfo(&free_after, &total_vram));
+  vram.check_clean("qwen35_async_ring_lifecycle");
+  TELA_TEST_EQ(free_after, free_before);
+  TELA_TEST_EQ(ledger_device_owned_bytes(), ledger_before);
+  tela::cuda::memory_ledger().verify();
+  TELA_TEST_CHECK(tela::cuda::memory_ledger().snapshot().healthy);
+  std::printf("PASS qwen35 async_double_buffer cancel unwind + eviction (delta_free_vram=%lld B)\n",
+              static_cast<long long>(free_after) - static_cast<long long>(free_before));
+}
+
+}  // namespace
+
+int main() {
+  return run_gpu("qwen35_async_ring_lifecycle", [] {
+    GpuContext ctx;
+    test_async_double_buffer_parity_fallback_and_unwind(ctx);
+  });
+}
