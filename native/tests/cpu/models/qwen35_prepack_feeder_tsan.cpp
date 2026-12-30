@@ -206,20 +206,34 @@ void test_prepack_feeder_cancel_and_exception_unwind() {
         std::vector<std::byte>(256, std::byte{0}),
     };
     std::atomic<bool> cancel{false};
-    std::barrier mid_flight(2);
+    std::barrier entered_layer1(2);
+    std::barrier resume_layer1(2);
     PrepackFeeder feeder(
         8, {bufs[0].data(), bufs[1].data()},
         [&](int layer, std::byte* dst) {
           std::memset(dst, layer + 1, 256);
           if (layer == 1) {
-            mid_flight.arrive_and_wait();
+            entered_layer1.arrive_and_wait();
+            resume_layer1.arrive_and_wait();
           }
         },
         &cancel);
     std::byte* p0 = feeder.acquire_packed(0);
     require(p0[0] == std::byte{1}, "layer 0 packed cleanly before mid-flight cancel");
+    entered_layer1.arrive_and_wait();
     cancel.store(true, std::memory_order_release);
-    mid_flight.arrive_and_wait();
+    resume_layer1.arrive_and_wait();
+    feeder.release_host_slot(0);
+    std::byte* p1 = feeder.acquire_packed(1);
+    require(p1[0] == std::byte{2}, "in-flight layer 1 completes cleanly after mid-flight cancel");
+    feeder.release_host_slot(1);
+    bool caught_cancel = false;
+    try {
+      (void)feeder.acquire_packed(2);
+    } catch (const std::runtime_error& e) {
+      caught_cancel = std::string(e.what()).find("cancelled") != std::string::npos;
+    }
+    require(caught_cancel, "acquire_packed(2) throws cancelled after mid-flight cancel");
     feeder.stop();
   }
 
