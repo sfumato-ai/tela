@@ -7,7 +7,7 @@
 #include "models/common/resample.h"
 #include "models/h3/audio_vae.h"
 #include "models/common/quant_meta.h"
-#include "models/h3/refmod.h"
+#include "models/common/refmod.h"
 #include "models/magi2/options.h"
 #include "serve/http.h"
 #include "serve/multipart.h"
@@ -213,6 +213,25 @@ void fuzz_refmod_and_blob_corpus(const fs::path& dir) {
   const auto seeds = list_seeds(dir);
   const check::ScratchDir tmp("fuzz_blob_store");
   BlobStore store(tmp.dir, 1u);
+  constexpr refmod::Schema k_h3_schema{
+      .family = "h3",
+      .visual_channels = 24,
+      .spatial_patch = 2,
+      .audio_channels = 32,
+      .audio_streams = 2,
+      .default_sample_rate = 32000,
+  };
+  constexpr refmod::Schema k_magi2_schema{
+      .family = "magi2",
+      .visual_channels = 48,
+      .spatial_patch = 2,
+      .audio_channels = 64,
+      .audio_streams = 1,
+      .default_sample_rate = 44100,
+      .requires_vision_tokens = true,
+      .vision_dim = 5120,
+      .vision_encoder_id = "qwen35_27b_vit_v1",
+  };
 
   for (const fs::path& seed : seeds) {
     if (seed.extension() == ".blob") {
@@ -223,8 +242,10 @@ void fuzz_refmod_and_blob_corpus(const fs::path& dir) {
       const bool ok = store.load(key, out);
       require(!ok && out.empty(), "corrupt blob seed must fail closed: " + seed.filename().string());
     } else {
-      const std::string err = check::error_of([&] { (void)refmod::load(seed); });
-      require(!err.empty(), "corrupt refmod seed must throw cleanly: " + seed.filename().string());
+      const std::string err_h3 = check::error_of([&] { (void)refmod::load(seed, k_h3_schema); });
+      require(!err_h3.empty(), "corrupt refmod seed must throw cleanly under h3 schema: " + seed.filename().string());
+      const std::string err_m2 = check::error_of([&] { (void)refmod::load(seed, k_magi2_schema); });
+      require(!err_m2.empty(), "corrupt refmod seed must throw cleanly under magi2 schema: " + seed.filename().string());
     }
   }
   std::printf("PASS fuzz_corpus refmod_blob: %zu seeds replayed cleanly\n", seeds.size());

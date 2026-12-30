@@ -146,6 +146,8 @@ struct AsymW4A8Expert {
   const std::uint8_t* w2_s_rel = nullptr;
   int group_size = 16;
   int convrot_groupsize = 256;
+  std::uint8_t w13_bits = 4;
+  std::uint8_t w2_bits = 4;
   bool codebook_per_expert = false;
   seppia::weights::GateUpLayout gate_up = seppia::weights::GateUpLayout::split;
 };

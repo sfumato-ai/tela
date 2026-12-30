@@ -1,11 +1,17 @@
 #include <algorithm>
+#include <array>
 #include <random>
 #include <string>
 
 #include "common/test_support.h"
+#include "core/admission.h"
 #include "core/arena.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/checked.h"
+#include "core/cuda_raii.h"
+
+#include <cuda_runtime.h>
 
 namespace {
 
@@ -161,5 +167,32 @@ int main() {
     require(tela::vram::fits(100, 40, 30, 20, 10) && !tela::vram::fits(99, 40, 30, 20, 10),
             "vram::fits exact boundary");
     require(!tela::vram::fits(k_max, k_max, 1, 0, 0), "vram::fits overflow-safe");
+
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+      int dev = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess) {
+        {
+          tela::Arena warm;
+          warm.resize(256u);
+        }
+        const tela::admission::Resource res{tela::admission::ResourceKind::device, dev};
+        const std::array<tela::admission::Resource, 1> res_span{res};
+        tela::cuda::memory_ledger().refresh(tela::cuda::observe_memory, false, res_span);
+        const auto cur = tela::cuda::memory_ledger().inspect(res);
+        const std::size_t used =
+            cur.has_value() ? std::max(cur->account.owned_bytes, cur->account.observed_used_bytes) : 0u;
+        const std::size_t cap = used + 65536u;
+        const tela::admission::Ledger::Budget tight_cap(
+            tela::cuda::memory_ledger(), {tela::admission::Ledger::Ceiling{res, 0, cap}});
+        tela::Arena a;
+        require(!a.try_resize(262144u), "Arena::try_resize must return false cleanly on admission::Exhausted");
+        require(a.capacity() == 0u && a.at(0) == nullptr,
+                "Arena::try_resize failure must leave capacity==0 and null base");
+        tela::cuda::memory_ledger().verify();
+        require(tela::cuda::memory_ledger().snapshot().healthy,
+                "ledger must remain healthy after Arena::try_resize Exhausted");
+      }
+    }
   });
 }

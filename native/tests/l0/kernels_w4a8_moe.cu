@@ -615,6 +615,167 @@ void test_moe_bf16_gelu(Rng& rng) {
   require(worst < 1e-3, "moe bf16 mismatch vs FP32 oracle");
 }
 
+void test_moe_topk_warp32_oracle(Rng& rng) {
+  namespace moe = tela::kernels::moe;
+  const int top_k = 8;
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  const float pinf = std::numeric_limits<float>::infinity();
+
+  for (int experts : {12, 13, 64, 128, 256}) {
+    for (int tokens : {1, 7, 33, 4097}) {
+      const moe::Shape shape{256, 256, experts, top_k, moe::Format::bf16, moe::ActKind::swiglu7};
+      const float scale = (experts == 128) ? 5.16f : 1.0f;
+      std::vector<float> h_logits = test_gpu::rand_f32_g4(rng, sz(tokens, experts), 3.0);
+      std::vector<float> h_bias = test_gpu::rand_f32_g4(rng, static_cast<std::size_t>(experts), 0.3);
+
+      // Token 0: exact bit-identical score ties on min(16, experts) experts (logit=0 -> sigmoid=0.5, bias=0.25) ->
+      // smallest expert indices [0..7] must win deterministically.
+      for (int e = 0; e < experts; ++e) h_logits[e] = -50.0f;
+      const int tie_n = std::min(16, experts);
+      for (int e = 0; e < tie_n; ++e) {
+        h_logits[e] = 0.0f;
+        h_bias[static_cast<std::size_t>(e)] = 0.25f;
+      }
+      if (tokens >= 7) {
+        // Extreme logits +-50 and +-inf.
+        float* row1 = h_logits.data() + sz(1, experts);
+        for (int e = 0; e < experts; ++e) row1[e] = (e % 2 == 0) ? -50.0f : 50.0f;
+        row1[experts - 1] = pinf;
+        row1[0] = -pinf;
+      }
+      if (tokens >= 33) {
+        // Exact duplicate logits & identical bias on token 32.
+        float* row32 = h_logits.data() + sz(32, experts);
+        for (int e = 0; e < experts; ++e) row32[e] = 0.0f;
+      }
+
+      const DeviceBuf<float> d_logits(h_logits), d_bias(h_bias);
+      DeviceBuf<std::int32_t> d_idx(sz(tokens, top_k)), d_counts(experts);
+      DeviceBuf<float> d_wts(sz(tokens, top_k));
+
+      const bool use_bias = (tokens != 33);
+      moe::topk(d_logits.ptr, use_bias ? d_bias.ptr : nullptr, tokens, d_idx.ptr, d_wts.ptr, d_counts.ptr, 0, shape,
+                scale);
+      CUDA_CHECK(cudaDeviceSynchronize());
+
+      std::vector<std::int32_t> ref_idx(sz(tokens, top_k));
+      std::vector<float> ref_wts(sz(tokens, top_k));
+      std::vector<std::int32_t> ref_counts(static_cast<std::size_t>(experts), 0);
+      for (int t = 0; t < tokens; ++t) {
+        std::vector<int> order(static_cast<std::size_t>(experts));
+        std::iota(order.begin(), order.end(), 0);
+        std::vector<float> sig(static_cast<std::size_t>(experts));
+        std::vector<float> sc(static_cast<std::size_t>(experts));
+        for (int e = 0; e < experts; ++e) {
+          const float raw_s = 1.0f / (1.0f + std::exp(-h_logits[sz(t, experts) + e]));
+          sig[static_cast<std::size_t>(e)] = std::isfinite(raw_s) ? raw_s : 0.0f;
+          const float b = use_bias ? h_bias[static_cast<std::size_t>(e)] : 0.0f;
+          sc[static_cast<std::size_t>(e)] = sig[static_cast<std::size_t>(e)] + b + 0.0f;
+        }
+        std::partial_sort(order.begin(), order.begin() + top_k, order.end(), [&](int a, int b) {
+          const float sa = sc[static_cast<std::size_t>(a)];
+          const float sb = sc[static_cast<std::size_t>(b)];
+          if (sa != sb) return sa > sb;
+          return a < b;
+        });
+        float sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) sum += sig[static_cast<std::size_t>(order[static_cast<std::size_t>(k)])];
+        const float sc_f = scale / (sum + 1e-12f);
+        for (int k = 0; k < top_k; ++k) {
+          const int e = order[static_cast<std::size_t>(k)];
+          ref_idx[sz(t, top_k) + k] = e;
+          ref_wts[sz(t, top_k) + k] = sig[static_cast<std::size_t>(e)] * sc_f;
+          ++ref_counts[static_cast<std::size_t>(e)];
+        }
+      }
+
+      const auto got_idx = d_idx.download();
+      const auto got_wts = d_wts.download();
+      const auto got_counts = d_counts.download();
+      if (!use_bias && tokens >= 33) {
+        for (int k = 0; k < top_k; ++k) {
+          require(got_idx[sz(32, top_k) + k] == k, "warp32 topk exact tie must pick smallest expert indices");
+        }
+      }
+      require(got_idx == ref_idx, "warp32 topk idx mismatch");
+      require(got_counts == ref_counts, "warp32 topk counts mismatch");
+      double w_err = 0.0;
+      for (std::size_t i = 0; i < ref_wts.size(); ++i) {
+        w_err = std::max(w_err, std::fabs(static_cast<double>(got_wts[i]) - static_cast<double>(ref_wts[i])));
+      }
+      require(w_err < 1e-5, "warp32 topk weights mismatch");
+    }
+
+    // NaN logits & NaN bias test on warp32 fast path (zero duplicates, finite weights).
+    const int nan_tokens = 9;
+    const moe::Shape nan_shape{256, 256, experts, top_k, moe::Format::bf16, moe::ActKind::swiglu7};
+    std::vector<float> h_logits(sz(nan_tokens, experts), 0.0f);
+    std::vector<float> h_bias(static_cast<std::size_t>(experts), 0.0f);
+    for (int e = 0; e < experts; ++e) h_logits[e] = qnan;
+    for (int e = 0; e < experts; ++e) h_logits[sz(1, experts) + e] = (e % 3 == 0) ? qnan : static_cast<float>(e) * 0.01f;
+    h_bias[experts - 1] = qnan;
+    h_bias[7] = qnan;
+
+    const DeviceBuf<float> d_logits(h_logits), d_bias(h_bias);
+    DeviceBuf<std::int32_t> d_idx(sz(nan_tokens, top_k)), d_counts(experts);
+    DeviceBuf<float> d_wts(sz(nan_tokens, top_k));
+    moe::topk(d_logits.ptr, d_bias.ptr, nan_tokens, d_idx.ptr, d_wts.ptr, d_counts.ptr, 0, nan_shape, 5.16f);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const auto got_idx = d_idx.download();
+    const auto got_wts = d_wts.download();
+    const auto got_counts = d_counts.download();
+    std::vector<std::int32_t> total_counts(static_cast<std::size_t>(experts), 0);
+    for (int t = 0; t < nan_tokens; ++t) {
+      std::vector<int> seen(static_cast<std::size_t>(experts), 0);
+      for (int k = 0; k < top_k; ++k) {
+        const int e = got_idx[sz(t, top_k) + k];
+        require(e >= 0 && e < experts, "warp32 NaN topk index out of range");
+        require(seen[static_cast<std::size_t>(e)] == 0, "warp32 NaN topk duplicate expert index");
+        require(std::isfinite(got_wts[sz(t, top_k) + k]), "warp32 NaN topk non-finite weight");
+        ++seen[static_cast<std::size_t>(e)];
+        ++total_counts[static_cast<std::size_t>(e)];
+      }
+    }
+    require(got_counts == total_counts, "warp32 NaN topk counts mismatch");
+    std::printf("  [PASS] moe topk warp32 oracle E=%d K=%d T={1,7,33,4097} + ties/extreme/NaN\n", experts, top_k);
+  }
+
+  // Exact-tie & NaN parity check on generic path (E=257 > 256, K=8) alongside warp32.
+  {
+    const int experts = 257;
+    const int tokens = 5;
+    const moe::Shape gshape{256, 256, experts, top_k, moe::Format::bf16, moe::ActKind::swiglu7};
+    std::vector<float> h_logits(sz(tokens, experts), -50.0f);
+    std::vector<float> h_bias(static_cast<std::size_t>(experts), 0.0f);
+    for (int e = 0; e < 16; ++e) h_logits[e] = 0.0f;
+    for (int e = 0; e < experts; ++e) h_logits[sz(1, experts) + e] = qnan;
+    for (int e = 0; e < experts; ++e) {
+      h_logits[sz(2, experts) + e] = (e % 5 == 0) ? qnan : static_cast<float>(e) * 0.005f;
+    }
+    const DeviceBuf<float> d_logits(h_logits), d_bias(h_bias);
+    DeviceBuf<std::int32_t> d_idx(sz(tokens, top_k)), d_counts(experts);
+    DeviceBuf<float> d_wts(sz(tokens, top_k));
+    moe::topk(d_logits.ptr, d_bias.ptr, tokens, d_idx.ptr, d_wts.ptr, d_counts.ptr, 0, gshape, 5.16f);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto got_idx = d_idx.download();
+    const auto got_wts = d_wts.download();
+    for (int k = 0; k < top_k; ++k) {
+      require(got_idx[static_cast<std::size_t>(k)] == k, "generic topk exact tie must pick smallest indices");
+    }
+    for (int t = 0; t < tokens; ++t) {
+      std::vector<int> seen(static_cast<std::size_t>(experts), 0);
+      for (int k = 0; k < top_k; ++k) {
+        const int e = got_idx[sz(t, top_k) + k];
+        require(e >= 0 && e < experts && seen[static_cast<std::size_t>(e)] == 0, "generic NaN topk invalid/dup");
+        require(std::isfinite(got_wts[sz(t, top_k) + k]), "generic NaN topk non-finite weight");
+        ++seen[static_cast<std::size_t>(e)];
+      }
+    }
+    std::printf("  [PASS] moe topk generic E=257 K=8 exact-tie + NaN parity\n");
+  }
+}
+
 void test_negative_guards() {
   linear::w4a8_signmag::Weight bad_w{};
   bad_w.rows = 128;
@@ -649,6 +810,7 @@ int main() {
     test_w4a8_dense_parity(rng);
     test_w4a8_tp4_sharded(rng);
     test_moe_topk_route_combine(rng);
+    test_moe_topk_warp32_oracle(rng);
     test_moe_generic_scatter_and_nan_topk(rng);
     run_moe_w4a8_case(rng, 576, 256, 512, 128, 4, {0, 17, 289, 575});
     run_moe_w4a8_case(rng, 35, 16, 4096, 512, 4, {0, 17, 34});

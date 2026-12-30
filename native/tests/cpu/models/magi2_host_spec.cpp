@@ -436,18 +436,111 @@ void test_lora_names_v3_v4_and_moe_rejection(const fs::path& dir) {
   check::require(m2::lora_aliases("block.layers.10.mlp.moe_mlp.router").empty(), "router must never match LoRA");
   check::require(m2::lora_aliases("block.layers.10.attention.sinks").empty(), "sinks must never match LoRA");
 
-  // 2D dense key normalization
+  // Attention dual alias (1 bare for 1-mod MoE layers + 3 slices for 3-mod MM layers, filtered by lora_linears).
   const auto qkv = m2::lora_aliases("block.layers.10.attention.linear_qkv");
-  check::require(qkv.size() == 1 && qkv[0].target_key == "layers.10.attention.linear_qkv" && qkv[0].slice_axis0 == -1,
-                 "v3 linear_qkv alias mismatch");
+  check::require(qkv.size() == 4 && qkv[0].target_key == "layers.10.attention.linear_qkv" && qkv[0].slice_axis0 == -1 &&
+                     qkv[1].target_key == "layers.10.attention.linear_qkv.m0" && qkv[1].slice_axis0 == 0 &&
+                     qkv[2].target_key == "layers.10.attention.linear_qkv.m1" && qkv[2].slice_axis0 == 1 &&
+                     qkv[3].target_key == "layers.10.attention.linear_qkv.m2" && qkv[3].slice_axis0 == 2,
+                 "linear_qkv dual alias mismatch");
 
-  // 3D modality fanout to 3 slices
+  const auto split_al = m2::lora_aliases("block.layers.10.mlp.split_linear");
+  const auto merge_al = m2::lora_aliases("block.layers.10.mlp.merge_linear");
+  check::require(split_al.size() == 1 && split_al[0].target_key == "layers.10.mlp.split_linear" &&
+                     split_al[0].slice_axis0 == -1 && merge_al.size() == 1 &&
+                     merge_al[0].target_key == "layers.10.mlp.merge_linear" && merge_al[0].slice_axis0 == -1,
+                 "MoE split/merge linear alias mismatch");
+
+  // 3D modality fanout to 3 slices (both MM gate_up/down and MoE modality_gate_up/down).
+  const auto mm_gu = m2::lora_aliases("block.layers.0.mlp.gate_up_proj");
+  check::require(mm_gu.size() == 3 && mm_gu[0].target_key == "layers.0.mlp.gate_up_proj.m0" &&
+                     mm_gu[0].slice_axis0 == 0 && mm_gu[2].target_key == "layers.0.mlp.gate_up_proj.m2" &&
+                     mm_gu[2].slice_axis0 == 2,
+                 "MM gate_up_proj 3-slice alias mismatch");
   const auto mod = m2::lora_aliases("block.layers.10.mlp.modality_gate_up_proj");
   check::require(mod.size() == 3 && mod[0].target_key == "layers.10.mlp.modality_gate_up_proj.m0" &&
                      mod[0].slice_axis0 == 0 && mod[1].target_key == "layers.10.mlp.modality_gate_up_proj.m1" &&
                      mod[1].slice_axis0 == 1 && mod[2].target_key == "layers.10.mlp.modality_gate_up_proj.m2" &&
                      mod[2].slice_axis0 == 2,
                  "v4 modality_gate_up_proj 3-slice alias mismatch");
+
+  // Synthetic all-40-layer MAGI-2 LoRA (MM 0,1,38,39 3D qkv/proj/gate_up/down + MoE 2..37 qkv/proj/split/merge/shared/modality).
+  {
+    const fs::path all40_a = dir / "mini_all40_a.safetensors";
+    const fs::path all40_b = dir / "mini_all40_b.safetensors";
+    const int r = 2;
+    std::vector<std::byte> zeros(std::size_t(3) * 32768 * r * 2, std::byte{0});
+    std::vector<std::pair<std::string, TensorView>> v40;
+    auto push_p = [&](const std::string& stem, int rows, int cols, int mods) {
+      if (mods == 0) {
+        v40.push_back({stem + ".lora_A", TensorView{Dtype::bf16, {r, cols}, zeros.data(), std::size_t(r) * cols * 2}});
+        v40.push_back({stem + ".lora_B", TensorView{Dtype::bf16, {rows, r}, zeros.data(), std::size_t(rows) * r * 2}});
+      } else {
+        v40.push_back({stem + ".lora_A",
+                       TensorView{Dtype::bf16, {mods, r, cols}, zeros.data(), std::size_t(mods) * r * cols * 2}});
+        v40.push_back({stem + ".lora_B",
+                       TensorView{Dtype::bf16, {mods, rows, r}, zeros.data(), std::size_t(mods) * rows * r * 2}});
+      }
+    };
+    for (int l = 0; l < cfg.num_layers; ++l) {
+      const std::string lp = "block.layers." + std::to_string(l) + ".";
+      if (cfg.attn_modalities(l) == 3) {
+        push_p(lp + "attention.linear_qkv", cfg.qkv_rows(), cfg.hidden, 3);
+        push_p(lp + "attention.linear_proj", cfg.hidden, cfg.q_dim(), 3);
+      } else {
+        push_p(lp + "attention.linear_qkv", cfg.qkv_rows(), cfg.hidden, 0);
+        push_p(lp + "attention.linear_proj", cfg.hidden, cfg.q_dim(), 0);
+      }
+      if (!cfg.is_moe_layer(l)) {
+        push_p(lp + "mlp.gate_up_proj", 2 * cfg.intermediate_size, cfg.hidden, 3);
+        push_p(lp + "mlp.down_proj", cfg.hidden, cfg.intermediate_size, 3);
+      } else {
+        push_p(lp + "mlp.split_linear", cfg.split_merge_intermediate, cfg.hidden, 0);
+        push_p(lp + "mlp.merge_linear", cfg.hidden, cfg.split_merge_intermediate, 0);
+        push_p(lp + "mlp.shared_gate_up_proj", 2 * cfg.shared_intermediate, cfg.hidden, 0);
+        push_p(lp + "mlp.shared_down_proj", cfg.hidden, cfg.shared_intermediate, 0);
+        push_p(lp + "mlp.modality_gate_up_proj", 2 * cfg.modality_intermediate, cfg.hidden, 3);
+        push_p(lp + "mlp.modality_down_proj", cfg.hidden, cfg.modality_intermediate, 3);
+      }
+    }
+    write_safetensors(all40_a, v40);
+    write_safetensors(all40_b, v40);
+
+    lora::File fa{};
+    fa.path = all40_a;
+    fa.strength = 0.7f;
+    fa.apply = lora::Apply::branch;
+    const std::array<lora::File, 1> single = {fa};
+    const lora::Stack st_all = lora::open(single, linears, ops);
+    check::require(st_all.stats[0].matched_adapters == 480 && st_all.stats[0].skipped_tensors == 0,
+                   "all-40-layer LoRA must match all 480 dense targets (4*12 MM + 36*12 MoE) with 0 skipped");
+    check::require(lora::has_entries(st_all, lora::Apply::branch, "layers.0.attention.linear_qkv.m2") &&
+                       lora::has_entries(st_all, lora::Apply::branch, "layers.0.mlp.gate_up_proj.m0") &&
+                       lora::has_entries(st_all, lora::Apply::branch, "layers.39.mlp.down_proj.m1") &&
+                       lora::has_entries(st_all, lora::Apply::branch, "layers.2.mlp.split_linear") &&
+                       lora::has_entries(st_all, lora::Apply::branch, "layers.37.mlp.merge_linear"),
+                   "expected MM 3D + MoE split/merge entries across all 40 layers");
+
+    // Multi-LoRA stacking + :sigma= + :blocks= filtering.
+    lora::File fb{};
+    fb.path = all40_b;
+    fb.strength = 0.4f;
+    fb.apply = lora::Apply::branch;
+    fb.sigma = lora::SigmaGate{0.2f, 0.8f};
+    fb.blocks.set(0);
+    fb.blocks.set(2);
+    fb.blocks.set(39);
+    const std::array<lora::File, 2> pair = {fa, fb};
+    const lora::Stack st_multi = lora::open(pair, linears, ops);
+    check::require(st_multi.stats[0].matched_adapters == 480 && st_multi.stats[1].matched_adapters == 36,
+                   "multi-LoRA stack + :blocks=0,2,39 (3*12=36 targets) count mismatch");
+    check::require(lora::factor_bytes(st_multi, lora::Apply::branch, "layers.0.mlp.gate_up_proj.m0") >
+                       lora::factor_bytes(st_all, lora::Apply::branch, "layers.0.mlp.gate_up_proj.m0"),
+                   "multi-LoRA stack must accumulate factors on layer 0");
+    check::require(lora::factor_bytes(st_multi, lora::Apply::branch, "layers.10.mlp.split_linear") ==
+                       lora::factor_bytes(st_all, lora::Apply::branch, "layers.10.mlp.split_linear"),
+                   ":blocks=0,2,39 must exclude second LoRA from layer 10");
+  }
 
   // Synthetic DMD2 v4 LoRA (2D dense + 3D modality + ignored MoE) opened through real lora::open() with :blocks= & :sigma=
   const fs::path lora_path = dir / "mini_dmd2_v4.safetensors";
@@ -574,7 +667,47 @@ void test_options_and_ear_vae_fuzz(const fs::path& dir) {
     ++seed_count;
   }
   check::require(seed_count >= 8, "expected >= 8 corrupt ear_vae_stats fuzz seeds");
-  std::printf("PASS magi2_host_spec: options + EAR_VAE stats validation (%zu corrupt fuzz seeds) ok\n", seed_count);
+
+  // resolve_decode_fps: explicit override, last-wins metadata, malformed-entry resilience, exact latent_lengths tie/distance.
+  {
+    auto write_meta_st = [&](const std::string& name, std::string tela_json) -> Safetensors {
+      const fs::path p = dir / name;
+      const float z = 0.0f;
+      const std::vector<std::pair<std::string, TensorView>> tv = {
+          {"x", TensorView{Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&z), sizeof(z)}},
+      };
+      std::vector<std::pair<std::string, std::string>> md;
+      if (!tela_json.empty()) md.emplace_back("tela", std::move(tela_json));
+      write_safetensors(p, tv, md);
+      return Safetensors(p);
+    };
+    const Safetensors st_empty = write_meta_st("fps_empty.safetensors", "");
+    const Safetensors st_last_12 = write_meta_st("fps_last12.safetensors", R"({"options":["fps=25","fps=12.5"]})");
+    const Safetensors st_last_25 = write_meta_st("fps_last25.safetensors", R"({"options":["fps=12.5","fps=25"]})");
+    const Safetensors st_resilient =
+        write_meta_st("fps_resilient.safetensors", R"({"options":["fps=bad","bare_token","fps=99","fps=12.5"]})");
+
+    check::require(m2::resolve_decode_fps(12.5f, st_last_25, 2, 11) == 12.5f, "explicit fps must override metadata");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_last_12, 2, 11) == 12.5f,
+                   "last valid fps in metadata options must win (25 -> 12.5)");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_last_25, 2, 18) == 25.0f,
+                   "last valid fps in metadata options must win (12.5 -> 25)");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_resilient, 2, 11) == 12.5f,
+                   "malformed earlier fps entry must not abort later valid fps");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 1, 4) == 25.0f,
+                   "lat_t=1 n_audio=4 tie must classify as 25fps, not 12.5fps");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 2, 11) == 25.0f,
+                   "lat_t=2 n_audio=11 must classify as 25fps");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 2, 18) == 12.5f,
+                   "lat_t=2 n_audio=18 must classify as 12.5fps");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 17, 224) == 12.5f,
+                   "lat_t=17 n_audio=224 must classify as 12.5fps");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 17, 114) == 25.0f,
+                   "lat_t=17 n_audio=114 must classify as 25fps");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 2, 0) == 25.0f,
+                   "no metadata and no audio must default to 25fps");
+  }
+  std::printf("PASS magi2_host_spec: options + EAR_VAE stats (%zu fuzz seeds) + resolve_decode_fps ok\n", seed_count);
 }
 
 void test_quant_policy_hessian_and_atomic_commit(const fs::path& dir) {
@@ -930,6 +1063,156 @@ void test_ref2v_prep_multimodal_prompt_and_perm() {
   std::printf("PASS magi2_host_spec: prepare_reference_image + smart_resize + multimodal prompt + perm ok\n");
 }
 
+void test_w3a8_config_and_stride_spec(const fs::path& dir) {
+  // Verify exact split-plane row stride and alignment invariants for 3-bit and 4-bit.
+  for (int k : {64, 512, 2048, 6144, 8192, 16384}) {
+    const std::size_t r3 = (static_cast<std::size_t>(k) * 3u) / 8u;
+    const std::size_t r4 = (static_cast<std::size_t>(k) * 4u) / 8u;
+    check::require((r3 % 8u) == 0u && r3 == static_cast<std::size_t>(k / 4 + k / 8),
+                   "3-bit row stride must be K/4 + K/8 and 8B aligned");
+    check::require((r4 % 16u) == 0u && r4 == static_cast<std::size_t>(k / 2), "4-bit row stride mismatch");
+  }
+
+  auto build_w3a8_ckpt = [&](const fs::path& out, std::int64_t packed_cols, std::int64_t cb_len,
+                             const std::string& cq_json) {
+    std::vector<std::vector<std::byte>> store;
+    std::vector<std::pair<std::string, TensorView>> views;
+    auto add_f32 = [&](std::string name, std::vector<std::int64_t> shape) {
+      std::size_t n = 1;
+      for (std::int64_t d : shape) n *= static_cast<std::size_t>(d);
+      std::vector<std::byte> buf(n * sizeof(float), std::byte{0});
+      const std::byte* p = buf.data();
+      const std::size_t b = buf.size();
+      store.push_back(std::move(buf));
+      views.emplace_back(std::move(name), TensorView{Dtype::f32, std::move(shape), p, b});
+    };
+    auto add_raw = [&](std::string name, Dtype dt, std::vector<std::int64_t> shape, std::size_t elem_b) {
+      std::size_t n = 1;
+      for (std::int64_t d : shape) n *= static_cast<std::size_t>(d);
+      std::vector<std::byte> buf(n * elem_b, std::byte{0});
+      const std::byte* p = buf.data();
+      const std::size_t b = buf.size();
+      store.push_back(std::move(buf));
+      views.emplace_back(std::move(name), TensorView{dt, std::move(shape), p, b});
+    };
+    auto add_cq = [&](const std::string& stem, const std::string& js) {
+      std::vector<std::byte> buf(js.size());
+      std::memcpy(buf.data(), js.data(), js.size());
+      const std::byte* p = buf.data();
+      const std::size_t b = buf.size();
+      store.push_back(std::move(buf));
+      views.emplace_back(stem + ".comfy_quant", TensorView{Dtype::u8, {static_cast<std::int64_t>(b)}, p, b});
+    };
+    auto add_w3_2d = [&](const std::string& stem, std::int64_t r, std::int64_t c, std::int64_t pc, std::int64_t cbl,
+                         const std::string& js) {
+      add_raw(stem + ".weight", Dtype::i8, {r, pc}, 1);
+      add_raw(stem + ".weight_s_rel", Dtype::f8_e4m3, {r, c / 16}, 1);
+      add_f32(stem + ".weight_s_channel", {r});
+      add_f32(stem + ".weight_codebook", {cbl});
+      add_cq(stem, js);
+    };
+    auto add_w3_3d = [&](const std::string& stem, std::int64_t e, std::int64_t r, std::int64_t c, std::int64_t pc,
+                         std::int64_t cbl, const std::string& js) {
+      add_raw(stem + ".weight", Dtype::i8, {e, r, pc}, 1);
+      add_raw(stem + ".weight_s_rel", Dtype::f8_e4m3, {e, r, c / 16}, 1);
+      add_f32(stem + ".weight_s_channel", {e, r});
+      add_f32(stem + ".weight_codebook", {cbl});
+      add_cq(stem, js);
+    };
+
+    // Tiny 2-layer config: layer 0 = MM, layer 1 = MoE; hidden=256, q_heads=4, kv_heads=2, head_dim=64.
+    const std::int64_t h = 256;
+    const std::int64_t qkv_r = (4 + 4) * 64;  // 512
+    const std::int64_t q_dim = 4 * 64;        // 256
+    const std::int64_t inter = 256;
+    const std::int64_t split_mid = 512;  // 2 heads * 256 d_head
+    const std::int64_t experts = 8;      // 2 heads * 4 experts
+
+    add_f32("pre_adapter.video_embedder.weight", {4 * h, 48});
+    add_f32("pre_adapter.audio_embedder.weight", {4 * h, 64});
+    add_f32("pre_adapter.text_embedder.weight", {4 * h, 5120});
+    add_f32("post_adapter.final_linear_video.weight", {48, 4 * h});
+    add_f32("post_adapter.final_linear_audio.weight", {64, 4 * h});
+
+    // Layer 0 (MM)
+    add_f32("block.layers.0.attention.sinks", {4});
+    add_f32("block.layers.0.attention.q_norm.weight", {3 * 64});
+    add_f32("block.layers.0.mhc_attn.proj.weight", {3 * 24, 4 * h});
+    add_w3_2d("block.layers.0.attention.linear_qkv", 3 * qkv_r, h, packed_cols, cb_len, cq_json);
+    add_w3_2d("block.layers.0.attention.linear_proj", 3 * h, q_dim, (q_dim * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.0.mlp.gate_up_proj", 3 * 2 * inter, h, (h * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.0.mlp.down_proj", 3 * h, inter, (inter * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+
+    // Layer 1 (MoE)
+    add_f32("block.layers.1.attention.sinks", {4});
+    add_f32("block.layers.1.mlp.moe_mlp.router.weight", {2, 4, 256});
+    add_w3_2d("block.layers.1.attention.linear_qkv", qkv_r, h, (h * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.attention.linear_proj", h, q_dim, (q_dim * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.mlp.split_linear", split_mid, h, (h * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.mlp.merge_linear", h, split_mid, (split_mid * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.mlp.shared_gate_up_proj", 2 * inter, h, (h * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.mlp.shared_down_proj", h, inter, (inter * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.mlp.modality_gate_up_proj", 3 * 2 * inter, h, (h * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.mlp.modality_down_proj", 3 * h, inter, (inter * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_3d("block.layers.1.mlp.moe_mlp.W_gate_up", experts, 2 * inter, 256, (256 * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256,"num_experts":8})");
+    add_w3_3d("block.layers.1.mlp.moe_mlp.W_down", experts, 256, inter, (inter * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256,"num_experts":8})");
+
+    write_safetensors(out, views);
+  };
+
+  const fs::path ok_path = dir / "w3a8_valid.safetensors";
+  build_w3a8_ckpt(ok_path, (256 * 3) / 8, 8, R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+  {
+    const Safetensors st(ok_path);
+    m2::QuantSummary qs{};
+    const m2::Config cfg = m2::Config::load(st, &qs);
+    check::require(cfg.num_layers == 2 && cfg.hidden == 256 && cfg.moe_experts == 4, "w3a8 inferred config mismatch");
+    check::require(qs.dense_format == m2::WeightFormat::w3a8_int8, "w3a8 dense_format mismatch");
+    check::require(qs.moe_w13_format == m2::WeightFormat::w3a8_int8, "w3a8 moe_w13_format mismatch");
+    check::require(qs.moe_w2_format == m2::WeightFormat::w3a8_int8, "w3a8 moe_w2_format mismatch");
+    check::require(qs.convrot_groupsize == 256, "w3a8 convrot_groupsize mismatch");
+  }
+
+  const fs::path bad_cb = dir / "w3a8_bad_cb.safetensors";
+  build_w3a8_ckpt(bad_cb, (256 * 3) / 8, 16, R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+  check::require(!check::error_of([&] {
+                   const Safetensors st(bad_cb);
+                   (void)m2::Config::load(st);
+                 }).empty(),
+                 "w3a8 with 16-entry codebook must fail closed");
+
+  const fs::path bad_cols = dir / "w3a8_bad_cols.safetensors";
+  build_w3a8_ckpt(bad_cols, 256 / 2, 8, R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+  check::require(!check::error_of([&] {
+                   const Safetensors st(bad_cols);
+                   (void)m2::Config::load(st);
+                 }).empty(),
+                 "w3a8 with 4-bit K/2 packed shape must fail closed");
+
+  const fs::path bad_cg = dir / "w3a8_bad_cg.safetensors";
+  build_w3a8_ckpt(bad_cg, (256 * 3) / 8, 8, R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":64})");
+  check::require(!check::error_of([&] {
+                   const Safetensors st(bad_cg);
+                   (void)m2::Config::load(st);
+                 }).empty(),
+                 "w3a8 with convrot_groupsize=64 must fail closed");
+
+  std::printf("PASS magi2_host_spec: w3a8_int8 config validation + stride invariants ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -943,5 +1226,6 @@ int main() {
     test_quant_policy_hessian_and_atomic_commit(tmp.dir);
     test_sidecarless_2d_router_and_override(tmp.dir);
     test_ref2v_prep_multimodal_prompt_and_perm();
+    test_w3a8_config_and_stride_spec(tmp.dir);
   });
 }

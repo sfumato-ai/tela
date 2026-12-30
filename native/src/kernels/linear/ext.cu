@@ -20,7 +20,7 @@ namespace {
 constexpr std::size_t k_ws_align = 256;
 
 bool valid_asym(const asym_w4a8::Weight& a) noexcept {
-  if (a.rows <= 0 || a.cols <= 0 || (a.cols % 32) != 0) return false;
+  if (a.rows <= 0 || !asym_w4a8::valid_bits_cols(a.bits, a.cols)) return false;
   if (a.group_size <= 0 || (a.group_size % 16) != 0 || (a.cols % a.group_size) != 0) return false;
   if (a.convrot_groupsize != 0 &&
       (a.convrot_groupsize != convrot::k_group_size || (a.cols % convrot::k_group_size) != 0)) {
@@ -115,6 +115,52 @@ std::size_t workspace_bytes(const seppia::gpu::Facts& facts, const Weight& w, in
   return 0;
 }
 
+Coded quantize_i8(const __nv_bfloat16* x, int m, int cols, int convrot_groupsize, void* workspace,
+                  std::size_t ws_bytes, cudaStream_t stream) {
+  TELA_CHECK(m >= 0 && cols > 0 && (cols % 16) == 0, "linear::ext::quantize_i8: invalid shape");
+  if (m == 0) return Coded{nullptr, nullptr, 0, cols};
+  const std::size_t need = int8::coded_bytes(Input::plain, m, cols);
+  TELA_CHECK(x != nullptr && workspace != nullptr && ws_bytes >= need,
+             "linear::ext::quantize_i8: null or undersized workspace");
+  TELA_CHECK(kernels::is_aligned16(x) && kernels::is_aligned16(workspace),
+             "linear::ext::quantize_i8: x and workspace must be 16-byte aligned");
+  const std::size_t x_bytes = static_cast<std::size_t>(m) * static_cast<std::size_t>(cols) * sizeof(__nv_bfloat16);
+  TELA_CHECK(!tela::overlaps(workspace, need, x, x_bytes), "linear::ext::quantize_i8: workspace overlaps x");
+  if (convrot_groupsize == convrot::k_group_size) {
+    TELA_CHECK((cols % convrot::k_group_size) == 0, "linear::ext::quantize_i8: cols must divide 256");
+    return int8::quantize(Input::plain, x, m, cols, workspace, stream);
+  }
+  TELA_CHECK(convrot_groupsize == 0, "linear::ext::quantize_i8: convrot_groupsize must be 0 or 256");
+  const int8::CodedBuf buf = int8::coded_at(workspace, m, cols);
+  seppia::kernels::moe::quantize_int8(reinterpret_cast<const std::uint16_t*>(x), m, cols, buf.codes, buf.scale, stream);
+  return buf.view();
+}
+
+void multiply_i8(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+  TELA_CHECK(x.rows >= 0, "linear::ext::multiply_i8: negative x.rows");
+  TELA_CHECK(!w.is_asym_w4a8 && w.dense.format == seppia::weights::QuantFormat::int8,
+             "linear::ext::multiply_i8: requires int8 dense weight");
+  TELA_CHECK(w.dense.rows > 0 && w.dense.cols > 0 && (w.dense.cols % 16) == 0,
+             "linear::ext::multiply_i8: invalid dense weight shape");
+  TELA_CHECK(w.dense.layout == seppia::weights::DenseLayout::row_major && w.dense.global_scale == 1.0f,
+             "linear::ext::multiply_i8: requires row_major int8 weight with global_scale == 1");
+  TELA_CHECK(w.dense.data != nullptr && w.dense.scales != nullptr,
+             "linear::ext::multiply_i8: null weight or scale");
+  TELA_CHECK(x.cols == w.dense.cols, "linear::ext::multiply_i8: cols mismatch");
+  if (x.rows == 0) return;
+  TELA_CHECK(x.codes != nullptr && x.scale != nullptr && y != nullptr,
+             "linear::ext::multiply_i8: null activation or output pointer");
+  const std::size_t y_bytes =
+      static_cast<std::size_t>(x.rows) * static_cast<std::size_t>(w.dense.rows) * sizeof(__nv_bfloat16);
+  const std::size_t x_codes_bytes = static_cast<std::size_t>(x.rows) * static_cast<std::size_t>(x.cols);
+  const std::size_t x_scale_bytes = static_cast<std::size_t>(x.rows) * sizeof(float);
+  TELA_CHECK(!tela::overlaps(y, y_bytes, x.codes, x_codes_bytes) &&
+                 !tela::overlaps(y, y_bytes, x.scale, x_scale_bytes),
+             "linear::ext::multiply_i8: y overlaps coded activation");
+  asym_w4a8::multiply_i8_bf16(x, static_cast<const std::int8_t*>(w.dense.data),
+                              static_cast<const float*>(w.dense.scales), w.dense.rows, y, stream);
+}
+
 void multiply(const seppia::gpu::Facts& facts, const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y,
               void* workspace, std::size_t ws_bytes, cudaStream_t stream) {
   const DensePath path = pick_dense_path(facts, w, m);
@@ -147,25 +193,10 @@ void multiply(const seppia::gpu::Facts& facts, const __nv_bfloat16* x, int m, co
       return;
     }
 
-    case DensePath::int8_convrot: {
-      TELA_CHECK(w.dense.data != nullptr && w.dense.scales != nullptr,
-                 "linear::ext::multiply(int8_convrot): null weight or scale");
-      TELA_CHECK(kernels::is_aligned16(x) && kernels::is_aligned16(workspace),
-                 "linear::ext::multiply(int8_convrot): x and workspace must be 16-byte aligned");
-      const Coded cx = int8::quantize(Input::plain, x, m, cols, workspace, stream);
-      asym_w4a8::multiply_i8_bf16(cx, static_cast<const std::int8_t*>(w.dense.data),
-                                  static_cast<const float*>(w.dense.scales), w.dense.rows, y, stream);
-      return;
-    }
-
+    case DensePath::int8_convrot:
     case DensePath::int8_plain: {
-      TELA_CHECK(w.dense.data != nullptr && w.dense.scales != nullptr,
-                 "linear::ext::multiply(int8_plain): null weight or scale");
-      const int8::CodedBuf buf = int8::coded_at(workspace, m, cols);
-      seppia::kernels::moe::quantize_int8(reinterpret_cast<const std::uint16_t*>(x), m, cols, buf.codes, buf.scale,
-                                          stream);
-      asym_w4a8::multiply_i8_bf16(buf.view(), static_cast<const std::int8_t*>(w.dense.data),
-                                  static_cast<const float*>(w.dense.scales), w.dense.rows, y, stream);
+      const Coded cx = quantize_i8(x, m, cols, w.convrot_groupsize, workspace, ws_bytes, stream);
+      multiply_i8(cx, w, y, stream);
       return;
     }
 
