@@ -168,6 +168,29 @@ std::vector<double> conv1d_f64(const std::vector<double>& x, const std::vector<d
   return y;
 }
 
+std::vector<double> conv1d_strided_f64(const std::vector<double>& x, const std::vector<double>& w,
+                                       const std::vector<float>* b, int len, int in_c, int out_c, int k, int stride,
+                                       int dil, int pad) {
+  const int eff_k = dil * (k - 1) + 1;
+  const int out_len = (len + 2 * pad - eff_k) / stride + 1;
+  std::vector<double> y(std::size_t(out_len) * std::size_t(out_c), 0.0);
+  for (int t = 0; t < out_len; ++t) {
+    for (int oc = 0; oc < out_c; ++oc) {
+      double acc = b ? static_cast<double>((*b)[static_cast<std::size_t>(oc)]) : 0.0;
+      for (int tap = 0; tap < k; ++tap) {
+        const int src_t = t * stride + tap * dil - pad;
+        if (src_t < 0 || src_t >= len) continue;
+        const double* xp = &x[std::size_t(src_t) * in_c];
+        for (int ic = 0; ic < in_c; ++ic) {
+          acc += xp[ic] * w[(std::size_t(oc) * in_c + static_cast<std::size_t>(ic)) * k + static_cast<std::size_t>(tap)];
+        }
+      }
+      y[std::size_t(t) * out_c + static_cast<std::size_t>(oc)] = acc;
+    }
+  }
+  return y;
+}
+
 std::vector<double> conv_transpose1d_f64(const std::vector<double>& x, const std::vector<double>& w,
                                          const std::vector<float>& b, int in_len, int in_c, int out_c, int k,
                                          int stride, int pad) {
@@ -636,12 +659,237 @@ void test_ear_ops_and_full_decoder(const GpuContext& ctx) {
   std::printf("ear_vae eviction: delta_free_vram=0 bytes, ledger verified & healthy!\n");
 }
 
+void test_ear_encoder_oracle(const GpuContext& ctx) {
+  TestRng rng(0xEA4E0C01ULL);
+  constexpr int dim = 64;
+  constexpr std::array<int, 6> widths = {4, 4, 8, 8, 16, 16};
+  constexpr std::array<int, 5> enc_strides = {2, 4, 4, 4, 8};
+  constexpr std::array<int, 3> dilations = {1, 3, 9};
+  constexpr int hop = 1024;
+
+  std::vector<StoredF32> tensors;
+  auto add_t = [&](const std::string& name, std::vector<std::int64_t> sh, std::vector<float> vals) {
+    tensors.push_back(StoredF32{name, std::move(sh), std::move(vals)});
+  };
+
+  struct RefConv {
+    std::vector<double> w;
+    std::vector<float> b;
+    int out_c = 0;
+    int in_c = 0;
+    int k = 0;
+  };
+  struct RefSnake {
+    std::vector<float> a;
+    std::vector<float> b;
+  };
+  struct RefUnit {
+    RefSnake act1;
+    RefConv c1;
+    RefSnake act2;
+    RefConv c2;
+    int dil = 1;
+  };
+  struct RefEncBlock {
+    std::array<RefUnit, 3> units;
+    RefSnake act_dn;
+    RefConv dn;
+    int stride = 1;
+    int pad = 0;
+  };
+
+  auto add_snake = [&](const std::string& pfx, int c) {
+    RefSnake s{randn_f32(rng, c, 0.2), randn_f32(rng, c, 0.2)};
+    add_t(pfx + ".alpha", {c}, s.a);
+    add_t(pfx + ".beta", {c}, s.b);
+    return s;
+  };
+  auto add_wn_conv = [&](const std::string& pfx, int out_c, int in_c, int k) {
+    auto g = randn_f32(rng, out_c, 0.15);
+    for (float& x : g) x = std::abs(x) + 0.08f;
+    auto v = randn_f32(rng, std::size_t(out_c) * in_c * k, 0.25);
+    auto b = randn_f32(rng, out_c, 0.05);
+    add_t(pfx + ".weight_g", {out_c, 1, 1}, g);
+    add_t(pfx + ".weight_v", {out_c, in_c, k}, v);
+    add_t(pfx + ".bias", {out_c}, b);
+    return RefConv{fold_wn_f64(g, v, out_c, in_c, k), std::move(b), out_c, in_c, k};
+  };
+
+  const RefConv enc_in = add_wn_conv("encoder.layers.0", widths[0], 2, 7);
+  std::array<RefEncBlock, 5> blocks{};
+  for (int b = 0; b < 5; ++b) {
+    const std::string bp = "encoder.layers." + std::to_string(b + 1) + ".layers.";
+    const int in_c = widths[static_cast<std::size_t>(b)];
+    const int out_c = widths[static_cast<std::size_t>(b + 1)];
+    const int st = enc_strides[static_cast<std::size_t>(b)];
+    blocks[static_cast<std::size_t>(b)].stride = st;
+    blocks[static_cast<std::size_t>(b)].pad = (st + 1) / 2;
+    for (int u = 0; u < 3; ++u) {
+      const std::string up = bp + std::to_string(u) + ".layers.";
+      auto& ru = blocks[static_cast<std::size_t>(b)].units[static_cast<std::size_t>(u)];
+      ru.dil = dilations[static_cast<std::size_t>(u)];
+      ru.act1 = add_snake(up + "0", in_c);
+      ru.c1 = add_wn_conv(up + "1", in_c, in_c, 7);
+      ru.act2 = add_snake(up + "2", in_c);
+      ru.c2 = add_wn_conv(up + "3", in_c, in_c, 1);
+    }
+    blocks[static_cast<std::size_t>(b)].act_dn = add_snake(bp + "3", in_c);
+    blocks[static_cast<std::size_t>(b)].dn = add_wn_conv(bp + "4", out_c, in_c, 2 * st);
+  }
+  const RefSnake enc_act = add_snake("encoder.layers.6", widths[5]);
+  const RefConv enc_out = add_wn_conv("encoder.layers.7", 2 * dim, widths[5], 3);
+
+  auto stats_mean = randn_f32(rng, dim, 0.4);
+  auto stats_std = randn_f32(rng, dim, 0.3);
+  for (float& s : stats_std) s = std::abs(s) + 0.5f;
+
+  TempDir tmp("tela_ear_enc_oracle");
+  const fs::path weights_path = tmp.dir / "ear_enc.safetensors";
+  const fs::path stats_path = tmp.dir / "stats.safetensors";
+  write_f32_safetensors(weights_path, tensors);
+  write_f32_safetensors(stats_path, {{"mean", {dim}, stats_mean}, {"std", {dim}, stats_std}});
+
+  auto run_full_ref = [&](const std::vector<float>& wav_s2, int sample_frames, bool skip_norm,
+                          bool take_logvar) -> std::vector<double> {
+    const int n = sample_frames / hop;
+    std::vector<double> x(std::size_t(sample_frames) * 2u);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = static_cast<double>(wav_s2[i]);
+    int cur_len = sample_frames;
+    x = conv1d_strided_f64(x, enc_in.w, &enc_in.b, cur_len, 2, widths[0], 7, 1, 1, 3);
+    for (int b = 0; b < 5; ++b) {
+      const auto& blk = blocks[static_cast<std::size_t>(b)];
+      const int in_c = widths[static_cast<std::size_t>(b)];
+      const int out_c = widths[static_cast<std::size_t>(b + 1)];
+      for (const auto& ru : blk.units) {
+        auto h = snake_beta_f64(x, ru.act1.a, ru.act1.b, cur_len, in_c);
+        h = conv1d_strided_f64(h, ru.c1.w, &ru.c1.b, cur_len, in_c, in_c, 7, 1, ru.dil, 3 * ru.dil);
+        h = snake_beta_f64(h, ru.act2.a, ru.act2.b, cur_len, in_c);
+        h = conv1d_strided_f64(h, ru.c2.w, &ru.c2.b, cur_len, in_c, in_c, 1, 1, 1, 0);
+        for (std::size_t i = 0; i < x.size(); ++i) x[i] += h[i];
+      }
+      x = snake_beta_f64(x, blk.act_dn.a, blk.act_dn.b, cur_len, in_c);
+      x = conv1d_strided_f64(x, blk.dn.w, &blk.dn.b, cur_len, in_c, out_c, 2 * blk.stride, blk.stride, 1, blk.pad);
+      cur_len = static_cast<int>(x.size() / std::size_t(out_c));
+    }
+    x = snake_beta_f64(x, enc_act.a, enc_act.b, cur_len, widths[5]);
+    x = conv1d_strided_f64(x, enc_out.w, &enc_out.b, cur_len, widths[5], 2 * dim, 3, 1, 1, 1);
+    std::vector<double> out(std::size_t(n) * dim, 0.0);
+    const int ch_off = take_logvar ? dim : 0;
+    for (int t = 0; t < n; ++t) {
+      for (int d = 0; d < dim; ++d) {
+        double v = x[std::size_t(t) * (2 * dim) + static_cast<std::size_t>(ch_off + d)];
+        if (!skip_norm) {
+          v = (v - static_cast<double>(stats_mean[static_cast<std::size_t>(d)])) /
+              static_cast<double>(stats_std[static_cast<std::size_t>(d)]);
+        }
+        out[std::size_t(t) * dim + static_cast<std::size_t>(d)] = v;
+      }
+    }
+    return out;
+  };
+
+  const std::size_t owned0 = ledger_device_owned_bytes();
+  {
+    auto enc = tela::magi2::AudioVae::load_encoder(weights_path, stats_path, ctx.stream.get());
+    TELA_TEST_CHECK(enc->is_loaded());
+    TELA_TEST_EQ(enc->config().latent_dim, dim);
+    TELA_TEST_EQ(enc->config().hop_length, hop);
+
+    for (const int sample_frames : {1024, 3 * 1024 + 333, 135 * 1024 + 511}) {
+      const int steps = enc->config().encode_steps(sample_frames);
+      const auto h_wav = randn_f32(rng, std::size_t(sample_frames) * 2u, 0.25);
+
+      tela::Arena scratch;
+      scratch.resize(enc->encode_scratch_bytes(sample_frames));
+      auto d_wav = DeviceArray<float>::guarded(h_wav.size(), 4096);
+      auto d_lat = DeviceArray<float>::guarded(std::size_t(steps) * dim, 4096);
+      d_wav.upload(h_wav);
+      d_lat.poison_nan();
+
+      auto c = tela::nn::Ctx::over(scratch.at(0), scratch.capacity(), ctx.stream.get());
+      enc->encode(c, d_wav.get(), sample_frames, d_lat.get(), ctx.stream.get());
+      ctx.sync();
+      d_wav.check_guards("ear_enc.wav");
+      d_lat.check_guards("ear_enc.lat");
+
+      const auto g_lat = d_lat.download();
+      const auto ref = run_full_ref(h_wav, sample_frames, false, false);
+      const double rl2 = rel_l2_f32(g_lat, ref);
+      std::printf("ear_vae encoder(samples=%6d -> A=%3d, vs unchunked): rel_l2=%.6f\n", sample_frames, steps, rl2);
+      TELA_TEST_CHECK(rl2 <= 5e-3);
+
+      if (steps == 3) {
+        const double m_norm = rel_l2_f32(g_lat, run_full_ref(h_wav, sample_frames, true, false));
+        const double m_logvar = rel_l2_f32(g_lat, run_full_ref(h_wav, sample_frames, false, true));
+        std::printf("encoder mutations: skip_norm=%.4f take_logvar=%.4f (expect > 0.1)\n", m_norm, m_logvar);
+        TELA_TEST_CHECK(m_norm > 0.1 && m_logvar > 0.1);
+      }
+    }
+    enc->free_vram(ctx.stream.get());
+    TELA_TEST_CHECK(!enc->is_loaded());
+    TELA_TEST_EQ(enc->vram_bytes(), 0u);
+  }
+  TELA_TEST_EQ(ledger_device_owned_bytes(), owned0);
+
+  VramScope vram;
+  {
+    auto enc = tela::magi2::AudioVae::load_encoder(weights_path, stats_path, ctx.stream.get());
+    tela::Arena scratch;
+    scratch.resize(enc->encode_scratch_bytes(2048));
+    auto d_wav = DeviceArray<float>::guarded(2048u * 2u, 4096);
+    auto d_lat = DeviceArray<float>::guarded(2u * dim, 4096);
+    d_wav.upload(std::vector<float>(2048u * 2u, 0.05f));
+    auto c = tela::nn::Ctx::over(scratch.at(0), scratch.capacity(), ctx.stream.get());
+    enc->encode(c, d_wav.get(), 2048, d_lat.get(), ctx.stream.get());
+    ctx.sync();
+    enc->free_vram(ctx.stream.get());
+  }
+  vram.check_clean("ear_vae_encoder_eviction");
+  TELA_TEST_EQ(ledger_device_owned_bytes(), owned0);
+  std::printf("ear_vae encoder eviction: 0 bytes leaked, ledger verified!\n");
+}
+
+void run_real_encode_parity(const fs::path& weights_path, const fs::path& stats_path, const fs::path& in_wav_path,
+                            const fs::path& out_lat_path) {
+  GpuContext ctx;
+  const tela::Safetensors wav_st(in_wav_path);
+  const tela::TensorView& wv = wav_st.at("waveform_s2");
+  TELA_TEST_CHECK(wv.dtype == tela::Dtype::f32 && wv.shape.size() == 2 && wv.shape[1] == 2);
+  const int sample_frames = static_cast<int>(wv.shape[0]);
+  std::vector<float> h_wav(static_cast<std::size_t>(sample_frames) * 2u);
+  tela::read_into(wav_st, "waveform_s2", h_wav.data(), h_wav.size());
+
+  auto enc = tela::magi2::AudioVae::load_encoder(weights_path, stats_path, ctx.stream.get());
+  const int steps = enc->config().encode_steps(sample_frames);
+  const int dim = enc->config().latent_dim;
+  tela::Arena scratch;
+  scratch.resize(enc->encode_scratch_bytes(sample_frames));
+  auto d_wav = DeviceArray<float>::guarded(h_wav.size(), 4096);
+  auto d_lat = DeviceArray<float>::guarded(std::size_t(steps) * dim, 4096);
+  d_wav.upload(h_wav);
+  auto c = tela::nn::Ctx::over(scratch.at(0), scratch.capacity(), ctx.stream.get());
+  enc->encode(c, d_wav.get(), sample_frames, d_lat.get(), ctx.stream.get());
+  ctx.sync();
+  const auto out = d_lat.download();
+  enc->free_vram(ctx.stream.get());
+
+  write_f32_safetensors(out_lat_path, {{"latent", {steps, dim}, out}});
+  std::printf("real_encode_parity: encoded %d samples -> [%d, %d] to %s\n", sample_frames, steps, dim,
+              out_lat_path.string().c_str());
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 6 && std::string_view(argv[1]) == "--real-encode-parity") {
+    return run_gpu("magi2_ear_vae_real_encode_parity", [&] {
+      run_real_encode_parity(fs::path(argv[2]), fs::path(argv[3]), fs::path(argv[4]), fs::path(argv[5]));
+    });
+  }
   return run_gpu("magi2_ear_vae_transformer_oracle", [] {
     GpuContext ctx;
     test_reject_pickle_and_bad_stats(ctx);
     test_ear_ops_and_full_decoder(ctx);
+    test_ear_encoder_oracle(ctx);
   });
 }

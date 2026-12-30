@@ -49,6 +49,9 @@ void scatter_rows_bf16(const __nv_bfloat16* src, const std::int32_t* perm, __nv_
 void ear_denorm_f32(const float* latents, const float* mean, const float* std_dev, float* out, int steps, int dim,
                     cudaStream_t stream);
 
+void ear_split_mean_norm_f32(const float* src_t2c, const float* mean, const float* std_dev, float* out_tc, int steps,
+                             int dim, cudaStream_t stream);
+
 void ear_rope32_attn_f32(const float* qkv, float* out, int steps, int heads, int head_dim, cudaStream_t stream);
 
 void ear_glu_silu_f32(const float* in, float* out, int rows, int dim, cudaStream_t stream);
@@ -75,5 +78,10 @@ void scatter_moe_head_bf16(const __nv_bfloat16* head_in, __nv_bfloat16* out, int
                            int head_idx, cudaStream_t stream);
 
 void euler_step_f32(float* x, const float* v, float dt, std::size_t count, cudaStream_t stream);
+
+void nvfp4_swap_nibbles_inplace(std::uint8_t* data, std::size_t bytes, cudaStream_t stream);
+
+void nvfp4_unswizzle_128x4(const std::uint8_t* src, std::uint8_t* dst, int planes, int rows, int scale_cols,
+                           cudaStream_t stream);
 
 }  // namespace tela::magi2::ops

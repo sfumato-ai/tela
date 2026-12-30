@@ -25,6 +25,9 @@ struct AudioVaeConfig {
   int hop_length = 1024;
 
   constexpr int output_samples(int steps) const noexcept { return steps > 0 ? steps * hop_length : 0; }
+  constexpr int encode_steps(int sample_frames) const noexcept {
+    return (sample_frames > 0 && hop_length > 0) ? (sample_frames / hop_length) : 0;
+  }
 };
 
 class AudioVae {
@@ -33,6 +36,8 @@ class AudioVae {
 
   static std::unique_ptr<AudioVae> load(const std::filesystem::path& weights_path,
                                         const std::filesystem::path& stats_path, cudaStream_t stream);
+  static std::unique_ptr<AudioVae> load_encoder(const std::filesystem::path& weights_path,
+                                                const std::filesystem::path& stats_path, cudaStream_t stream);
   ~AudioVae() noexcept;
   AudioVae(const AudioVae&) = delete;
   AudioVae& operator=(const AudioVae&) = delete;
@@ -43,8 +48,10 @@ class AudioVae {
   const AudioVaeConfig& config() const noexcept;
 
   std::size_t scratch_bytes(int steps) const;
+  std::size_t encode_scratch_bytes(int sample_frames) const;
 
   void decode(nn::Ctx& c, const float* latents_a64, int steps, float* stereo_2s_out, cudaStream_t stream) const;
+  void encode(nn::Ctx& c, const float* stereo_s2, int sample_frames, float* latents_a64_out, cudaStream_t stream) const;
 
  private:
   struct Impl;

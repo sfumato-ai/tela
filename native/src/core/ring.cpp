@@ -414,15 +414,21 @@ Pinned::~Pinned() noexcept {
   }
 }
 
-Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader)
+Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader,
+           const RingPostUpload* post_upload, std::byte* post_scratch, std::size_t post_scratch_bytes)
     : pieces_(pieces),
       uploader_(uploader),
       window_{static_cast<int>(pieces.copies.size()), slots, 0, 0},
       device_(device),
       compute_(compute),
-      pending_release_(pieces.copies.size(), 0) {
+      pending_release_(pieces.copies.size(), 0),
+      post_upload_(post_upload),
+      post_scratch_(post_scratch),
+      post_scratch_bytes_(post_scratch_bytes) {
   if (slots < 1 || pieces.copies.empty() || pieces.slot_bytes == 0)
     throw std::invalid_argument("Ring: needs slots, pieces and a slot size");
+  if (post_scratch_bytes_ > 0 && !post_scratch_)
+    throw std::invalid_argument("Ring: null post-upload scratch buffer");
   for (const auto& copies : pieces.copies)
     for (const Copy& copy : copies) {
       if (copy.file && !uploader_) throw std::invalid_argument("Ring: file-backed copy needs an uploader");
@@ -529,6 +535,9 @@ void Ring::upload_piece(int piece) {
       }
     }
   }
+  if (post_upload_) {
+    post_upload_->run(piece, dst, pieces_.slot_bytes, post_scratch_, post_scratch_bytes_, copy_);
+  }
   copied_[static_cast<std::size_t>(piece)].record(copy_);
 }
 
@@ -587,10 +596,10 @@ void Ring::issue() {
       window_.next_issue();
     }
   } catch (...) {
-    if (uploader_) {
+    if (uploader_ || post_upload_) {
       gpu::drain_teardown(copy_);
       copy_dirty_ = false;
-      uploader_->release_staging();
+      if (uploader_) uploader_->release_staging();
     }
     throw;
   }

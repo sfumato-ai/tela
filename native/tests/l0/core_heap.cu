@@ -1016,6 +1016,99 @@ void test_alloc_unmapped_defer_commit_padding(std::mt19937& random) {
                   "after defer_host_commit padding + restore");
 }
 
+void test_adaptive_vmm_chunk_sizes(std::mt19937& random) {
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const bool wddm = tela::cuda::is_wddm_device(dev);
+  const auto dev_res = tela::admission::Resource{tela::admission::ResourceKind::device, dev};
+  auto ledger_owned = [&]() -> std::size_t {
+    const auto lim = tela::cuda::memory_ledger().inspect(dev_res);
+    return lim ? lim->account.owned_bytes : 0;
+  };
+  const std::size_t owned_before = ledger_owned();
+  auto stream = tela::gpu::Stream::create(false, true);
+
+  {
+    tela::Heap small;
+    small.reserve(64 * MiB);
+    if (!small.is_fallback()) {
+      const std::size_t gran = small.granularity();
+      small.grow(64 * MiB, 0, false);
+      require(small.mapped_bytes() == 64 * MiB, "small heap exact mapped_bytes");
+      const std::size_t expect_step = tela::choose_vmm_grow_step_bytes(64 * MiB, 0, gran, wddm, false, 64 * MiB);
+      require(small.chunk_count() == (64 * MiB + expect_step - 1) / expect_step,
+              "small heap uses 2 MiB chunks");
+    }
+    small.release();
+  }
+
+  {
+    tela::Heap med;
+    med.reserve(300 * MiB);
+    if (!med.is_fallback()) {
+      const std::size_t gran = med.granularity();
+      void* ptr = med.alloc(300 * MiB, 256);
+      require(med.mapped_bytes() == ((300 * MiB + gran - 1) / gran) * gran, "medium heap exact mapped_bytes");
+      const std::size_t expect_step = tela::choose_vmm_grow_step_bytes(300 * MiB, 0, gran, wddm, true, 300 * MiB);
+      require(med.chunk_count() == (med.mapped_bytes() + expect_step - 1) / expect_step,
+              "medium heap scales continuously with 300 MiB / 64 chunks");
+      Buffer b{static_cast<std::uint32_t*>(ptr), (8 * MiB) / 4, std::uint32_t(random())};
+      fill(stream, b);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      med.park(stream, tela::HostPin::unpinned);
+      med.restore(stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      require_pattern(b, "medium adaptive heap park/restore");
+    }
+    med.release();
+  }
+
+  if (free_bytes() >= 2048 * MiB) {
+    tela::Heap large;
+    large.reserve(1024 * MiB);
+    if (!large.is_fallback()) {
+      const std::size_t gran = large.granularity();
+      large.grow(1024 * MiB, 0, false);
+      void* ptr = large.reserve_slice(1024 * MiB, 256);
+      require(large.mapped_bytes() == 1024 * MiB, "large heap exact mapped_bytes");
+      const std::size_t expect_step = tela::choose_vmm_grow_step_bytes(1024 * MiB, 0, gran, wddm, false, 1024 * MiB);
+      require(large.chunk_count() == (1024 * MiB + expect_step - 1) / expect_step,
+              "1 GiB heap uses 16 MiB chunks (8x fewer)");
+      require(tela::vram::usable_bytes(dev, large.mapped_bytes(), 0) > 0, "vram::usable_bytes consistent");
+      Buffer b{static_cast<std::uint32_t*>(ptr), (8 * MiB) / 4, std::uint32_t(random())};
+      fill(stream, b);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      large.park(stream, tela::HostPin::unpinned);
+      large.restore(stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      require_pattern(b, "1 GiB adaptive heap park/restore");
+    }
+    large.release();
+  }
+
+  {
+    tela::Heap xlarge;
+    xlarge.reserve(std::size_t(4) << 30);
+    if (!xlarge.is_fallback()) {
+      const std::size_t gran = xlarge.granularity();
+      xlarge.grow(256 * MiB, 0, false);
+      require(xlarge.mapped_bytes() == 256 * MiB, "4 GiB reserved heap commits exact 256 MiB");
+      const std::size_t expect_step =
+          tela::choose_vmm_grow_step_bytes(256 * MiB, 0, gran, wddm, false, std::size_t(4) << 30);
+      require(xlarge.chunk_count() == (256 * MiB + expect_step - 1) / expect_step,
+              "4 GiB reserved heap uses 32 MiB chunks (16x fewer)");
+      xlarge.grow(262 * MiB, 0, false);
+      require(xlarge.mapped_bytes() == ((262 * MiB + gran - 1) / gran) * gran,
+              "unaligned tail adds exact 6 MiB without rounding waste");
+    }
+    xlarge.release();
+  }
+
+  tela::cuda::memory_ledger().verify();
+  require(tela::cuda::memory_ledger().snapshot().healthy, "memory_ledger healthy after adaptive VMM tests");
+  require(ledger_owned() == owned_before, "0 B device VRAM leaked after adaptive VMM cycles");
+}
+
 }
 
 int main() {
@@ -1039,5 +1132,6 @@ int main() {
     test_ring_null_device_and_zero_byte_copies();
     test_ring_multi_gpu_device_guard();
     test_alloc_unmapped_defer_commit_padding(random);
+    test_adaptive_vmm_chunk_sizes(random);
   });
 }

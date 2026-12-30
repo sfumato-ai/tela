@@ -1,10 +1,10 @@
 #include "plan/plan.h"
 
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
-#include "core/parse.h"
 #include "core/perf.h"
 #include "core/ring.h"
 #include "kernels/attn/phases.h"
@@ -30,17 +30,31 @@ struct AdaptiveBoundary {
     bytes = 0;
   }
 
-  void prepare(std::size_t boundary_bytes, std::size_t copy_bytes) {
+  void prepare(std::size_t boundary_bytes, std::size_t copy_bytes, int device, cudaStream_t compute) {
     bytes = 0;
     if (boundary_bytes == 0) return;
     const std::size_t owned = (h_step1 ? h_step1->size() : 0) + (h_step2 ? h_step2->size() : 0);
-    if (2 * boundary_bytes > host_pin_budget_bytes(owned)) {
+    if (2 * boundary_bytes > host_pin_budget_bytes(owned, device)) {
+      if (compute && (h_step1 || h_step2)) {
+        const gpu::DeviceGuard dg(device);
+        gpu::sync_setup(compute);
+      }
       release();
       return;
     }
-    const std::size_t headroom = os::host_pin_headroom_bytes();
-    if (!h_step1 || h_step1->size() < boundary_bytes) h_step1 = try_pin(boundary_bytes, headroom);
-    if (!h_step2 || h_step2->size() < boundary_bytes) h_step2 = try_pin(boundary_bytes, headroom);
+    const bool need_h1 = !h_step1 || h_step1->size() < boundary_bytes;
+    const bool need_h2 = !h_step2 || h_step2->size() < boundary_bytes;
+    if (need_h1 || need_h2) {
+      if (compute && (h_step1 || h_step2)) {
+        const gpu::DeviceGuard dg(device);
+        gpu::sync_setup(compute);
+      }
+      if (need_h1) h_step1.reset();
+      if (need_h2) h_step2.reset();
+      const std::size_t headroom = os::host_pin_headroom_bytes();
+      if (need_h1) h_step1 = try_pin(boundary_bytes, headroom);
+      if (need_h2) h_step2 = try_pin(boundary_bytes, headroom);
+    }
     if (!h_step1 || !h_step2) {
       release();
       return;
@@ -50,9 +64,6 @@ struct AdaptiveBoundary {
 };
 
 namespace {
-
-using parse::fail;
-using parse::number;
 
 constexpr double k_ref_cache_auto_ratio = 0.35;
 
@@ -76,53 +87,10 @@ void log_spark_fallback(const plan::Layout& layout) {
                   " max_rows=" + std::to_string(attn::k_spark_max_rows));
 }
 
-int cached_reuse_blocks(const ReuseCache* cache, int reusable, int max_blocks) {
-  if (!cache || reusable <= 0 || cache->heads() <= 0 || cache->head_dim() <= 0 || cache->hidden() <= 0 ||
-      max_blocks <= 0)
+int cached_reuse_blocks(const ReuseCache* cache, int reusable, int max_blocks) noexcept {
+  if (!cache || reusable <= 0 || max_blocks <= 0 || cache->reusable_rows() != reusable || cache->blocks() <= 0)
     return 0;
-  const std::size_t host = cache->host_bytes(),
-                    b_bytes = ReuseCache::boundary_bytes(reusable, cache->hidden()),
-                    s_bytes = ReuseCache::slot_bytes(reusable, cache->heads(), cache->head_dim());
-  return (host >= b_bytes && s_bytes > 0) ? std::min(max_blocks, int((host - b_bytes) / s_bytes)) : 0;
-}
-
-bool parse_on_off(std::string_view key, std::string_view value) {
-  if (value.empty() || value == "on" || value == "1") return true;
-  if (value == "off" || value == "0") return false;
-  fail(key, value, "on or off");
-}
-
-void parse_ref_cache(Settings& settings, std::string_view key, std::string_view value) {
-  const std::string low = parse::ascii_lower(value);
-  settings.ref_cache_mask = 0;
-  if (low == "off" || low == "false") {
-    settings.ref_cache = RefCache::off;
-    return;
-  }
-  if (low.empty() || low == "dna" || low == "on" || low == "true") {
-    settings.ref_cache = RefCache::on;
-    return;
-  }
-  if (low == "auto") {
-    settings.ref_cache = RefCache::auto_;
-    return;
-  }
-  std::string_view steps_sv = low;
-  if (steps_sv.starts_with("dna:")) steps_sv.remove_prefix(4);
-  if (steps_sv.empty()) fail(key, value, "off, auto, dna, or dna:<steps> (e.g. dna:0,3)");
-  std::uint64_t mask = 1ULL;
-  for (std::size_t from = 0;;) {
-    const std::size_t comma = steps_sv.find(',', from);
-    const std::string_view part = steps_sv.substr(from, comma == std::string_view::npos ? comma : comma - from);
-    if (part.empty()) fail(key, value, "off, auto, dna, or dna:<steps> (e.g. dna:0,3)");
-    const int step = number<int>(key, value, part);
-    if (step < 0 || step >= 64) fail(key, value, "step index must be in [0, 63]");
-    mask |= (std::uint64_t(1) << step);
-    if (comma == std::string_view::npos) break;
-    from = comma + 1;
-  }
-  settings.ref_cache = RefCache::steps;
-  settings.ref_cache_mask = mask;
+  return std::min(max_blocks, cache->blocks());
 }
 
 bool ref_cache_is_full_step(const Settings& settings, int step, int steps) {
@@ -308,7 +276,7 @@ void release_caches(Resources& resources) {
 }
 
 void sync(const Resources& resources) {
-  if (resources.cache) gpu::sync_download(resources.cache->copy_stream());
+  if (resources.cache) resources.cache->sync();
   if (resources.reblock_cache) resources.reblock_cache->sync();
 }
 
@@ -317,7 +285,8 @@ std::size_t state_bytes(const Settings& settings, const plan::Layout& layout, co
   std::size_t bytes = dense_state_bytes(layout, dims.heads) + (use_spark ? spark::state_bytes(layout, dims.heads) : 0);
   if (reuse_max_blocks(settings, layout, dims.blocks) > 0) {
     const int reusable = layout.rows - reusable_begin(layout);
-    if (reusable > 0) bytes = round_up(bytes, 256) + ReuseCache::slot_bytes(reusable, dims.heads, dims.head_dim);
+    if (reusable > 0)
+      bytes = round_up(bytes, 256) + ReuseCache::slot_bytes(reusable, dims.effective_kv_heads(), dims.head_dim);
   }
   return bytes;
 }
@@ -341,6 +310,18 @@ bool check_spark_eligible(const Settings& settings, const plan::Layout& layout) 
 
 void begin(const Settings& settings, const plan::Layout& layout, const ModelDims& dims, Resources& resources,
            void* state, cudaStream_t stream, bool prepare_reblock) {
+  if (dims.heads <= 0 || dims.kv_heads < 0 || dims.boundary_dim < 0)
+    throw std::runtime_error("plan::begin: heads must be positive and kv_heads/boundary_dim non-negative");
+  const int eff_kv_heads = dims.effective_kv_heads();
+  const int eff_boundary_dim = dims.effective_boundary_dim();
+  if ((dims.heads % eff_kv_heads) != 0)
+    throw std::runtime_error("plan::begin: heads must be divisible by kv_heads");
+  if (eff_kv_heads != dims.heads && !is_identity_engine_row(layout))
+    throw std::runtime_error("plan::begin: GQA requires identity layout.engine_row");
+  const int max_blocks = reuse_max_blocks(settings, layout, dims.blocks);
+  const int reusable = max_blocks > 0 ? layout.rows - reusable_begin(layout) : 0;
+  if (reusable > 0 && dims.head_dim != attn::k_head_dim)
+    throw std::runtime_error("plan::begin: reuse requires head_dim == 128, got " + std::to_string(dims.head_dim));
   const std::vector<std::int32_t> tables = dense::order(layout, dims.heads);
   CUDA_CHECK(cudaMemcpyAsync(state, tables.data(), tables.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
   std::size_t used = dense_state_bytes(layout, dims.heads);
@@ -354,17 +335,17 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
     }
     used += spark::state_bytes(layout, dims.heads);
   }
-  const int max_blocks = reuse_max_blocks(settings, layout, dims.blocks);
-  const int reusable = max_blocks > 0 ? layout.rows - reusable_begin(layout) : 0;
   if (reusable <= 0) return;
   if (!resources.cache) throw std::runtime_error("plan::begin: reuse enabled without an open ReuseCache");
-  resources.cache->prepare(max_blocks, reusable, dims.heads, dims.head_dim, dims.hidden,
+  resources.cache->prepare(max_blocks, reusable, eff_kv_heads, dims.head_dim, eff_boundary_dim,
                            static_cast<char*>(state) + round_up(used, 256), stream);
   const int eff_max = cached_reuse_blocks(resources.cache.get(), reusable, max_blocks);
   if (!ref_active && settings.reuse_adaptive && eff_max > scaled_blocks(k_adaptive_step1_ratio, dims.blocks)) {
     if (!resources.adaptive_boundaries) resources.adaptive_boundaries = std::make_unique<AdaptiveBoundary>();
-    resources.adaptive_boundaries->prepare(ReuseCache::boundary_bytes(reusable, dims.hidden),
-                                           std::size_t(reusable) * std::size_t(dims.hidden) * sizeof(__nv_bfloat16));
+    resources.adaptive_boundaries->prepare(
+        ReuseCache::boundary_bytes(reusable, eff_boundary_dim),
+        std::size_t(reusable) * std::size_t(eff_boundary_dim) * sizeof(__nv_bfloat16), resources.cache->device(),
+        stream);
   } else if (resources.adaptive_boundaries) {
     resources.adaptive_boundaries->bytes = 0;
   }
@@ -386,17 +367,21 @@ attn::Rows begin_block(const Settings& settings, const Position& at, Resources& 
     return b == b_step1 ? ab->h_step1->data() : (b == b_step2 ? ab->h_step2->data() : nullptr);
   };
   if (p.is_store && h_tail) {
-    if (void* dst = boundary_buf(at.block))
+    if (void* dst = boundary_buf(at.block)) {
+      const gpu::DeviceGuard dg(resources.cache->device());
       CUDA_CHECK(cudaMemcpyAsync(dst, h_tail, ab->bytes, cudaMemcpyDeviceToHost, stream));
+    }
     if (at.block == p.eff_max) resources.cache->store_boundary(h_tail, stream);
   } else if (p.is_load) {
     if (at.block == 0) {
       resources.cache->begin_load_step(stream);
     } else if (at.block == p.depth && h_tail) {
-      if (void* src = boundary_buf(p.depth))
+      if (void* src = boundary_buf(p.depth)) {
+        const gpu::DeviceGuard dg(resources.cache->device());
         CUDA_CHECK(cudaMemcpyAsync(h_tail, src, ab->bytes, cudaMemcpyHostToDevice, stream));
-      else if (p.depth == p.eff_max)
+      } else if (p.depth == p.eff_max) {
         resources.cache->load_boundary(h_tail, stream);
+      }
     }
   }
   return rows;
@@ -404,18 +389,68 @@ attn::Rows begin_block(const Settings& settings, const Position& at, Resources& 
 
 attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
                 Resources& resources, void* state, void* scratch, cudaStream_t stream) {
-  if (rows.reuse == attn::Reuse::store) {
-    if (!resources.cache) throw std::runtime_error("plan::make: reuse store without an open ReuseCache");
-    __nv_bfloat16* slot = resources.cache->acquire_store(at.block, stream);
-    attn::extract_reuse_kv(attn::source(args, args.rows), reusable_begin(*at.layout), args.rows, args.heads, slot, stream);
-    resources.cache->commit_store(at.block, stream);
-  } else if (rows.reuse == attn::Reuse::load) {
-    if (!resources.cache) throw std::runtime_error("plan::make: reuse load without an open ReuseCache");
-    const int depth = resolve_reuse(settings, at, resources.cache.get(), resources.adaptive_boundaries.get()).depth;
-    const __nv_bfloat16* slot = resources.cache->acquire_load(at.block, stream);
-    attn::fill_reuse_qkv(attn::source(args, rows.active_rows), rows.active_rows, args.rows, args.heads, slot,
-                         const_cast<__nv_bfloat16*>(args.qkv), stream);
-    resources.cache->release_load(at.block, stream, at.block + 1 < depth);
+  if (!at.layout) throw std::runtime_error("plan::make: null layout");
+  if (args.rows != at.layout->rows)
+    throw std::runtime_error("plan::make: attention has " + std::to_string(args.rows) + " rows, the layout " +
+                             std::to_string(at.layout->rows));
+  if (args.kv_rows != 0 && args.kv_rows != args.rows)
+    throw std::runtime_error("plan::make: kv_rows (" + std::to_string(args.kv_rows) + ") must be 0 or equal to rows (" +
+                             std::to_string(args.rows) + ")");
+  if (args.heads <= 0 || args.kv_heads < 0)
+    throw std::runtime_error("plan::make: heads must be positive and kv_heads non-negative");
+  const int eff_kv_heads = args.kv_heads > 0 ? args.kv_heads : args.heads;
+  if ((args.heads % eff_kv_heads) != 0)
+    throw std::runtime_error("plan::make: heads must be divisible by kv_heads");
+  if (args.q_row_stride < 0 || args.kv_row_stride < 0)
+    throw std::runtime_error("plan::make: negative row stride");
+  const bool separate = (args.q != nullptr || args.k != nullptr || args.v != nullptr);
+  if (separate && (args.q == nullptr || args.k == nullptr || args.v == nullptr))
+    throw std::runtime_error("plan::make: separate q, k, v pointers must all be non-null");
+  if (rows.reuse != attn::Reuse::none) {
+    const int rbegin = reusable_begin(*at.layout);
+    const int reusable = args.rows - rbegin;
+    if (!resources.cache) throw std::runtime_error("plan::make: reuse without an open ReuseCache");
+    if (resources.cache->heads() != eff_kv_heads)
+      throw std::runtime_error("plan::make: reuse cache heads " + std::to_string(resources.cache->heads()) +
+                               " != effective kv_heads " + std::to_string(eff_kv_heads));
+    if (resources.cache->head_dim() != attn::k_head_dim)
+      throw std::runtime_error("plan::make: reuse cache head_dim " + std::to_string(resources.cache->head_dim()) +
+                               " != 128");
+    if (resources.cache->reusable_rows() != reusable)
+      throw std::runtime_error("plan::make: reuse cache reusable_rows " +
+                               std::to_string(resources.cache->reusable_rows()) + " != " + std::to_string(reusable));
+    if (!separate && args.qkv == nullptr) throw std::runtime_error("plan::make: qkv pointer must be non-null");
+    if (!separate && eff_kv_heads != args.heads)
+      throw std::runtime_error("plan::make: packed qkv reuse does not support GQA (pass split q/k/v)");
+    if (rows.reuse == attn::Reuse::store) {
+      __nv_bfloat16* slot = resources.cache->acquire_store(at.block, stream);
+      attn::extract_reuse_kv(attn::source(args, args.rows), rbegin, args.rows, eff_kv_heads, slot, stream);
+      resources.cache->commit_store(at.block, stream);
+    } else if (rows.reuse == attn::Reuse::load) {
+      if (rows.active_rows != rbegin)
+        throw std::runtime_error("plan::make: reuse load active_rows " + std::to_string(rows.active_rows) +
+                                 " != reusable_begin " + std::to_string(rbegin));
+      const int depth = resolve_reuse(settings, at, resources.cache.get(), resources.adaptive_boundaries.get()).depth;
+      const __nv_bfloat16* slot = resources.cache->acquire_load(at.block, stream);
+      if (separate) {
+        const attn::ReuseDst dst{
+            .layout = attn::ReuseLayout::split_kv,
+            .k = const_cast<__nv_bfloat16*>(args.k),
+            .v = const_cast<__nv_bfloat16*>(args.v),
+            .kv_row_stride = args.kv_row_stride,
+            .head_dim = resources.cache->head_dim(),
+        };
+        attn::fill_reuse_kv(dst, rows.active_rows, args.rows, eff_kv_heads, slot, stream);
+      } else {
+        const attn::ReuseDst dst{
+            .layout = attn::ReuseLayout::packed_qkv,
+            .qkv = const_cast<__nv_bfloat16*>(args.qkv),
+            .head_dim = resources.cache->head_dim(),
+        };
+        attn::fill_reuse_kv(dst, rows.active_rows, args.rows, eff_kv_heads, slot, stream);
+      }
+      resources.cache->release_load(at.block, stream, at.block + 1 < depth);
+    }
   }
   attn::Plan plan = is_dense_step(settings, at)
                         ? dense::make(at, args, state)
@@ -431,108 +466,4 @@ void finish(const Settings&, const Position&, const attn::Plan&, Resources& reso
   if (resources.reblock_cache) resources.reblock_cache->wait_d2h(stream);
 }
 
-bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks) {
-  std::string k(key);
-  std::replace(k.begin(), k.end(), '_', '-');
-  const int default_reuse = max_blocks > 0 ? scaled_blocks(k_default_reuse_ratio, max_blocks) : k_reuse_auto;
-  auto set_default_reuse = [&](bool enable_adaptive) {
-    if (settings.reuse_explicit) return;
-    settings.reuse_blocks = enable_adaptive ? default_reuse : 0;
-    settings.reuse_adaptive = enable_adaptive;
-  };
-  if (k == "spark") {
-    settings.variant = parse_on_off(key, value) ? Variant::spark : Variant::dense;
-  } else if (k == "spark-warmup") {
-    const float v = number<float>(key, value, value);
-    if (!(v >= 0.f && v <= 1.f)) fail(key, value, "must be in [0, 1]");
-    settings.warmup = v;
-    settings.warmup_explicit = true;
-  } else if (k == "spark-min-rows") {
-    const int v = number<int>(key, value, value);
-    if (v < 0) fail(key, value, "must be 0 or more");
-    settings.min_rows = v;
-  } else if (k == "spark-topk") {
-    const float v = number<float>(key, value, value);
-    if (!(v > 0.f && v < 1.f)) fail(key, value, "must be in (0, 1)");
-    settings.topk = v;
-  } else if (k == "spark-tau") {
-    const float v = number<float>(key, value, value);
-    if (!(v > 0.f && v < std::numeric_limits<float>::infinity())) fail(key, value, "must be positive and finite");
-    settings.tau = v;
-  } else if (k == "spark-reblock-reuse") {
-    settings.reblock_reuse = parse_on_off(key, value);
-  } else if (k == "step-cache") {
-    if (value == "off") {
-      settings.step_cache = StepCache::off;
-      settings.reuse_blocks = 0;
-      settings.reuse_adaptive = settings.reuse_explicit = false;
-    } else if (value == "reuse") {
-      settings.step_cache = StepCache::reuse;
-      set_default_reuse(true);
-    } else if (value == "tea" || value == "reuse+tea") {
-      settings.step_cache = StepCache::tea;
-      set_default_reuse(value == "reuse+tea");
-    } else if (value == "taylor" || value == "reuse+taylor") {
-      settings.step_cache = StepCache::taylor;
-      set_default_reuse(value == "reuse+taylor");
-    } else if (value == "liteca") {
-      settings.step_cache = StepCache::liteca;
-      settings.reuse_blocks = 0;
-      settings.reuse_adaptive = settings.reuse_explicit = false;
-    } else {
-      fail(key, value, "off, reuse, tea, taylor, reuse+tea, reuse+taylor or liteca");
-    }
-  } else if (k == "step-cache-thresh") {
-    const float v = number<float>(key, value, value);
-    if (!(v > 0.f && std::isfinite(v))) fail(key, value, "must be positive and finite");
-    settings.tea_threshold = v;
-  } else if (k == "step-cache-alpha") {
-    const float v = number<float>(key, value, value);
-    if (!(std::isfinite(v) && v >= -1.f && v <= 2.f)) fail(key, value, "must be finite and in [-1, 2]");
-    settings.taylor_alpha = v;
-  } else if (k == "qkv-chunk") {
-    if (value == "auto") settings.qkv_chunk = -1;
-    else if (value == "off" || value == "0" || value == "false") settings.qkv_chunk = 0;
-    else {
-      const int n = number<int>(key, value, value);
-      if (n < 64 || (n % 64) != 0) fail(key, value, "must be auto, off, or a positive multiple of 64");
-      settings.qkv_chunk = n;
-    }
-  } else if (k == "swiglu-quant") {
-    settings.swiglu_quant = parse_on_off(key, value);
-  } else if (k == "reuse-schedule") {
-    if (value != "adaptive" && value != "flat") fail(key, value, "adaptive or flat");
-    const bool adaptive = (value == "adaptive");
-    settings.reuse_adaptive = adaptive;
-    settings.reuse_explicit = !adaptive;
-    settings.reuse_blocks = (!adaptive && settings.reuse_blocks != 0) ? settings.reuse_blocks : default_reuse;
-    if (settings.step_cache == StepCache::off) settings.step_cache = StepCache::reuse;
-  } else if (k == "reuse") {
-    const bool on = parse_on_off(key, value);
-    settings.reuse_explicit = on;
-    settings.reuse_adaptive = false;
-    settings.reuse_blocks = on ? (settings.reuse_blocks != 0 ? settings.reuse_blocks : default_reuse) : 0;
-    if (on && settings.step_cache == StepCache::off) settings.step_cache = StepCache::reuse;
-    else if (!on && settings.step_cache == StepCache::reuse) settings.step_cache = StepCache::off;
-  } else if (k == "reuse-blocks") {
-    const int n = number<int>(key, value, value);
-    if (n < 0 || (max_blocks > 0 && n > max_blocks))
-      fail(key, value, max_blocks > 0 ? ("must be in [0, " + std::to_string(max_blocks) + "]") : "must be 0 or more");
-    settings.reuse_blocks = n;
-    settings.reuse_adaptive = false;
-    settings.reuse_explicit = n > 0;
-    if (n > 0 && settings.step_cache == StepCache::off) settings.step_cache = StepCache::reuse;
-    else if (n == 0 && settings.step_cache == StepCache::reuse) settings.step_cache = StepCache::off;
-  } else if (k == "reuse-anchor") {
-    const int n = number<int>(key, value, value);
-    if (n < 0) fail(key, value, "must be 0 or more");
-    settings.reuse_anchor = n;
-  } else if (k == "ref-cache") {
-    parse_ref_cache(settings, key, value);
-  } else {
-    return false;
-  }
-  return true;
-}
-
-}
+}  // namespace tela::plan

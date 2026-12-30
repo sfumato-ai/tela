@@ -183,12 +183,6 @@ function(tela_apply_warnings target)
   endif()
 endfunction()
 
-function(tela_library name)
-  file(GLOB_RECURSE _sources CONFIGURE_DEPENDS ${ARGN})
-  add_library(${name} STATIC ${_sources})
-  tela_apply_warnings(${name})
-endfunction()
-
 add_library(tela_utf8proc STATIC third_party/utf8proc/utf8proc.c)
 target_include_directories(tela_utf8proc SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party)
 target_compile_definitions(tela_utf8proc PUBLIC UTF8PROC_STATIC)
@@ -323,12 +317,15 @@ target_compile_definitions(tela_media_host PRIVATE TELA_STATIC)
 target_link_libraries(tela_media_host PUBLIC tela_memory_plan_host)
 
 add_library(tela_options_host STATIC
+  src/models/common/blob_store.cpp
+  src/models/common/cache.cpp
   src/models/common/checkpoint.cpp
   src/models/common/dial.cpp
   src/models/common/quant_meta.cpp
   src/models/common/refmod.cpp
   src/models/common/spectral.cpp
   src/models/common/tokenizer_io.cpp
+  src/plan/settings.cpp
   src/engine/options.cpp
   src/engine/probe_host.cpp
 )
@@ -383,11 +380,12 @@ add_library(tela_magi2_spec STATIC
   src/models/magi2/options.cpp
   src/models/magi2/prompt.cpp
   src/models/magi2/quant_policy.cpp
+  src/models/magi2/ref_media.cpp
 )
 tela_apply_warnings(tela_magi2_spec)
 target_include_directories(tela_magi2_spec PUBLIC src include)
 target_include_directories(tela_magi2_spec SYSTEM PRIVATE third_party)
-target_link_libraries(tela_magi2_spec PUBLIC tela_options_host tela_seppia_text)
+target_link_libraries(tela_magi2_spec PUBLIC tela_options_host tela_media_host tela_seppia_text)
 
 if(TELA_ENABLE_CUDA)
 add_library(tela_core STATIC
@@ -535,8 +533,14 @@ add_library(tela_gpu STATIC
 tela_apply_warnings(tela_gpu)
 target_link_libraries(tela_gpu PUBLIC tela_memory_plan_host tela_kernels)
 
-tela_library(tela_plan src/plan/*.cpp src/plan/*.cu)
-target_link_libraries(tela_plan PUBLIC tela_kernels)
+add_library(tela_plan STATIC
+  src/plan/cache.cu
+  src/plan/dense.cpp
+  src/plan/make.cpp
+  src/plan/spark.cpp
+)
+tela_apply_warnings(tela_plan)
+target_link_libraries(tela_plan PUBLIC tela_kernels tela_options_host)
 
 add_library(tela_lora STATIC
   src/lora/upload.cpp
@@ -556,7 +560,6 @@ target_link_libraries(tela_nn PUBLIC tela_kernels tela_lora)
 tela_apply_warnings(tela_nn)
 
 add_library(tela_common STATIC
-  src/models/common/blob_store.cpp
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
   src/models/common/liteca.cpp
@@ -973,8 +976,11 @@ if(TELA_TESTS)
   tela_add_host_test(core_fetch tests/cpu/core/core_fetch.cpp tela_core_host)
   tela_add_host_test(core_file_reader_and_json tests/cpu/core/core_file_reader_and_json.cpp tela_memory_plan_host)
   tela_add_host_test(core_log tests/cpu/core/core_log.cpp tela_core_host)
+  tela_add_host_test(core_tier_plan tests/cpu/core/core_tier_plan.cpp tela_core_host)
   tela_add_host_test(core_os_net tests/cpu/core/core_os_net.cpp tela_seppia_serve)
   tela_add_host_test(os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core_host)
+  tela_add_host_test(common_cache tests/cpu/models/common_cache.cpp tela_options_host MT RUN_SERIAL)
+  target_compile_definitions(test_common_cache PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(common_refmod tests/cpu/models/common_refmod.cpp tela_options_host)
   target_compile_definitions(test_common_refmod PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(ideogram4_preview tests/cpu/models/ideogram4_preview.cpp tela_ideogram4_preview)
@@ -989,6 +995,7 @@ if(TELA_TESTS)
   tela_add_host_test(regression_seeds tests/cpu/core/regression_seeds.cpp tela_core_host)
   target_compile_definitions(test_regression_seeds PRIVATE TELA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   tela_add_host_test(planner_properties tests/cpu/gpu/planner_properties.cpp tela_memory_plan_host)
+  tela_add_host_test(plan_settings tests/cpu/gpu/plan_settings.cpp tela_options_host)
   tela_add_host_test(residency tests/cpu/gpu/residency.cpp tela_memory_plan_host)
   tela_add_host_test(serve_admin tests/cpu/serve/admin.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
   tela_add_host_test(serve_async_sse tests/cpu/serve/async_sse.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
@@ -1078,6 +1085,7 @@ if(TELA_TESTS)
   tela_add_test(cpu core_oom_report tests/cpu/core/core_oom_report.cpp tela_core)
   tela_add_test(cpu core_os tests/cpu/core/core_os.cpp tela_core)
   tela_add_test(cpu pinned_reserved_ledger tests/cpu/core/pinned_reserved_ledger.cpp tela_core tela_gpu)
+  tela_add_test(cpu pinned_uploader_tsan tests/cpu/core/pinned_uploader_tsan.cpp tela_core)
   tela_add_test(cpu ring_host_range_split tests/cpu/core/ring_host_range_split.cpp tela_core)
   tela_add_test(cpu host_budget_matrix tests/cpu/gpu/host_budget_matrix.cpp tela_core)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
@@ -1272,6 +1280,7 @@ if(TELA_TESTS)
     model_blob_store
     model_nvfp4_cache
     pinned_reserved_ledger
+    pinned_uploader_tsan
     regressions_v0518
     serve_auth
     serve_routes_model_and_virtual_clock
@@ -1298,6 +1307,7 @@ if(TELA_TESTS)
     health_residency
     host_ram_guard
     pinned_reserved_ledger
+    pinned_uploader_tsan
     regressions_v0518
     serve_auth
     serve_routes_model_and_virtual_clock
@@ -1364,6 +1374,7 @@ if(TELA_TESTS)
   tela_add_test(l0 h3_tae_gpu tests/l0/h3_tae_gpu.cpp tela_h3_video_vae)
   tela_add_test(l0 preview_defer_sync tests/l0/preview_defer_sync.cpp tela_cli_support)
   tela_add_test(l0 plan_cache_war tests/l0/plan_cache_war.cu tela_plan)
+  tela_add_test(l0 plan_gqa_reuse_oracle tests/l0/plan_gqa_reuse_oracle.cpp tela_plan tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 model_weight_backing tests/l0/model_weight_backing.cpp tela_h3_dit)
   tela_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp tela_nn)
   tela_add_test(l0 nvfp4_bf16_dequant tests/l0/nvfp4_bf16_dequant.cpp tela_qwen3vl)

@@ -115,6 +115,35 @@ void test_vmm_grow_step_wddm_settle_and_pin_slices() {
   require(tela::choose_vmm_grow_step_bytes(huge, huge, k_2m, true) == k_2m, "WDDM SIZE_MAX safe");
   require(tela::choose_vmm_grow_step_bytes(huge, huge, k_2m, false) == huge, "Linux SIZE_MAX safe");
 
+  require(tela::adaptive_vmm_chunk_bytes(0, 0) == 0, "adaptive chunk 0 gran -> 0");
+  require(tela::adaptive_vmm_chunk_bytes(0, k_2m) == k_2m, "total_hint == 0 -> granularity_bytes");
+  require(tela::adaptive_vmm_chunk_bytes(0, 3 * MiB) == 3 * MiB, "total_hint == 0 -> non-2MiB granularity");
+  require(tela::adaptive_vmm_chunk_bytes(64 * MiB, k_2m) == 2 * MiB, "64 MiB -> 2 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(300 * MiB, k_2m) == 6 * MiB, "300 MiB / 64 -> 6 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(512 * MiB, k_2m) == 8 * MiB, "512 MiB / 64 -> 8 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(1 * GiB, k_2m) == 16 * MiB, "1 GiB / 64 -> 16 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(2 * GiB, k_2m) == 32 * MiB, "2 GiB / 64 -> 32 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(4 * GiB, k_2m) == 32 * MiB, "4 GiB clamped to 32 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(4 * GiB, 3 * MiB) == 30 * MiB,
+          "non-pow2 gran max_chunk aligns down to 30 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(64 * MiB, 64 * MiB) == 64 * MiB, "honors gran > 32 MiB");
+  {
+    std::size_t prev = 0;
+    for (std::size_t mb : {0u, 64u, 128u, 256u, 300u, 512u, 768u, 1024u, 1536u, 2048u, 4096u, 16384u}) {
+      const std::size_t cur = tela::adaptive_vmm_chunk_bytes(std::size_t(mb) * MiB, k_2m);
+      require(cur >= prev && cur % k_2m == 0, "continuous adaptive_vmm_chunk_bytes is monotonic multiple of gran");
+      prev = cur;
+    }
+  }
+  require(tela::choose_vmm_grow_step_bytes(k_64m, 0, k_2m, false, true, 4 * GiB) == 32 * MiB,
+          "Linux adaptive 4 GiB hint uses 32 MiB step");
+  require(tela::choose_vmm_grow_step_bytes(k_16m, 0, k_2m, false, true, 4 * GiB) == k_16m,
+          "adaptive step clamps to remain");
+  require(tela::choose_vmm_grow_step_bytes(k_64m, 0, k_2m, true, true, 4 * GiB) == k_2m,
+          "WDDM elastic still caps adaptive step to 2 MiB");
+  require(tela::choose_vmm_grow_step_bytes(k_64m, 0, k_2m, true, false, 4 * GiB) == 32 * MiB,
+          "WDDM static allows adaptive 32 MiB step");
+
   require(!tela::needs_wddm_regrow_settle(false, true, 10 * MiB, 100 * MiB), "non-WDDM never settles");
   require(!tela::needs_wddm_regrow_settle(true, false, 10 * MiB, 100 * MiB), "no prior unmap -> no settle");
   require(tela::needs_wddm_regrow_settle(true, true, 163 * MiB, 100 * MiB), "63 MiB cushion triggers WDDM settle");
