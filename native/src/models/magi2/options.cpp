@@ -130,7 +130,7 @@ AudioLatentStats validate_audio_latent_stats(const std::filesystem::path& path) 
   return out;
 }
 
-FamilyExtras parse_extras(const engine::Options& opts) {
+FamilyExtras parse_extras(const engine::Options& opts, int max_blocks) {
   FamilyExtras ex{};
   for (const std::string& raw : opts.extra) {
     const parse::OptionPair pair = parse::split_pair(raw, true);
@@ -164,16 +164,17 @@ FamilyExtras parse_extras(const engine::Options& opts) {
       ex.aspect_ratio = std::string(val);
     } else if (key == "tier1") {
       ex.enable_tier1 = parse::toggle("tier1", val);
-    } else if (key == "spark") {
-      ex.spark = parse::toggle("spark", val);
-    } else if (key == "spark-topk") {
-      ex.spark_topk = parse::number<float>("spark-topk", val, val);
+    } else if (plan::set(ex.attention, key, val, max_blocks)) {
+      continue;
     } else {
       throw parse::ValidationError("magi2: unknown option '" + std::string(key) + "'", std::string(key));
     }
   }
-  if (!std::isfinite(ex.spark_topk) || ex.spark_topk <= 0.0f || ex.spark_topk > 1.0f) {
-    throw parse::ValidationError("magi2: spark-topk must be in (0, 1]", "spark-topk");
+  if (ex.attention.step_cache == plan::StepCache::liteca) {
+    throw parse::ValidationError(
+        "magi2: --step-cache liteca is not supported on MAGI-2 (uses 4-stream mHC, not AdaLN); "
+        "use off, reuse, tea, taylor, reuse+tea, or reuse+taylor",
+        "step-cache");
   }
   if (!std::isfinite(ex.shift) || ex.shift <= 0.0f) {
     throw parse::ValidationError("magi2: shift must be positive and finite", "shift");

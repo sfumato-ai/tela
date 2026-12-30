@@ -2,10 +2,14 @@
 #include "core/json.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "engine/options.h"
 #include "lora/types.h"
+#include "models/common/blob_store.h"
+#include "models/common/cache.h"
 #include "models/common/fit.h"
 #include "models/common/quant_meta.h"
 #include "models/magi2/config.h"
+#include "models/magi2/encode_cache.h"
 #include "models/magi2/names.h"
 #include "models/magi2/options.h"
 #include "models/magi2/prompt.h"
@@ -1389,6 +1393,185 @@ void test_w3a8_config_and_stride_spec(const fs::path& dir) {
   std::printf("PASS magi2_host_spec: w3a8_int8 config validation + stride invariants ok\n");
 }
 
+void test_plan_options_and_encode_cache(const fs::path& dir) {
+  {
+    engine::Options o{};
+    o.extra = {
+        "spark=on",
+        "spark-warmup=0.25",
+        "spark-min-rows=1024",
+        "spark-topk=0.3",
+        "spark-tau=1.5",
+        "spark-reblock-reuse=off",
+        "step-cache=reuse+taylor",
+        "step-cache-thresh=0.18",
+        "step-cache-alpha=-0.2",
+        "qkv-chunk=512",
+        "swiglu-quant=off",
+        "reuse-anchor=1",
+        "ref-cache=dna:0,4",
+    };
+    const m2::FamilyExtras ex = m2::parse_extras(o, 40);
+    check::require(ex.attention.variant == plan::Variant::spark, "spark=on parsed");
+    check::require(std::abs(ex.attention.warmup - 0.25f) < 1e-6f, "spark-warmup parsed");
+    check::require(ex.attention.min_rows == 1024, "spark-min-rows parsed");
+    check::require(std::abs(ex.attention.topk - 0.3f) < 1e-6f, "spark-topk parsed");
+    check::require(std::abs(ex.attention.tau - 1.5f) < 1e-6f, "spark-tau parsed");
+    check::require(!ex.attention.reblock_reuse, "spark-reblock-reuse=off parsed");
+    check::require(ex.attention.step_cache == plan::StepCache::taylor, "step-cache=reuse+taylor parsed");
+    check::require(ex.attention.reuse_adaptive &&
+                       ex.attention.reuse_blocks == plan::scaled_blocks(plan::k_default_reuse_ratio, 40),
+                   "reuse+taylor scales default reuse blocks to 40-layer MAGI-2");
+    check::require(std::abs(ex.attention.tea_threshold - 0.18f) < 1e-6f, "step-cache-thresh parsed");
+    check::require(std::abs(ex.attention.taylor_alpha + 0.2f) < 1e-6f, "step-cache-alpha parsed");
+    check::require(ex.attention.qkv_chunk == 512, "qkv-chunk parsed");
+    check::require(!ex.attention.swiglu_quant, "swiglu-quant=off parsed");
+    check::require(ex.attention.reuse_anchor == 1, "reuse-anchor parsed");
+    check::require(ex.attention.ref_cache == plan::RefCache::steps && ex.attention.ref_cache_mask == ((1ULL << 0) | (1ULL << 4)),
+                   "ref-cache=dna:0,4 parsed");
+
+    check::require(!m2::spark_active_for_step(ex.attention, 0, 16, 2048), "step 0 < warmup=4 must be dense");
+    check::require(m2::spark_active_for_step(ex.attention, 4, 16, 2048), "step 4 >= warmup=4 && rows >= 1024 activates spark");
+    check::require(!m2::spark_active_for_step(ex.attention, 4, 16, 512), "rows < min_rows disables spark");
+
+    const plan::Settings ronly = m2::reuse_only_settings(ex.attention);
+    check::require(ronly.variant == plan::Variant::dense && ronly.ref_cache == plan::RefCache::steps,
+                   "reuse_only_settings forces dense variant while preserving reuse/ref-cache settings");
+
+    const plan::Layout lay = m2::make_plan_layout(64, 40);
+    check::require(lay.rows == 64 && lay.reusable_begin == 40 && plan::is_identity_engine_row(lay),
+                   "make_plan_layout builds identity engine_row and exact reusable_begin");
+  }
+
+  auto expect_bad_extra = [](std::string opt, int max_blocks, const char* msg) {
+    engine::Options o{};
+    o.extra = {std::move(opt)};
+    check::require(!check::error_of([&] { (void)m2::parse_extras(o, max_blocks); }).empty(), msg);
+  };
+  expect_bad_extra("step-cache=liteca", 40, "step-cache=liteca must fail fast on MAGI-2");
+  expect_bad_extra("reuse-blocks=41", 40, "reuse-blocks > 40 must fail fast");
+  expect_bad_extra("reuse-blocks=5", 4, "reuse-blocks > cfg.num_layers must fail fast");
+  expect_bad_extra("spark-topk=1.0", 40, "spark-topk=1.0 must fail fast");
+  expect_bad_extra("spark-topk=0.0", 40, "spark-topk=0.0 must fail fast");
+  expect_bad_extra("step-cache-thresh=0", 40, "step-cache-thresh=0 must fail fast");
+  expect_bad_extra("ref-cache=bogus", 40, "invalid ref-cache must fail fast");
+
+  const fs::path f_enc = dir / "text_enc.bin";
+  const fs::path f_tok = dir / "tokenizer.json";
+  const fs::path f_vae = dir / "video_vae.bin";
+  const fs::path f_ff = dir / "first_frame.png";
+  auto write_bytes = [](const fs::path& p, std::string_view s) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out.write(s.data(), static_cast<std::streamsize>(s.size()));
+    check::require(out.good(), "write test file");
+  };
+  write_bytes(f_enc, "encoder-weights-v1");
+  write_bytes(f_tok, R"({"vocab":1})");
+  write_bytes(f_vae, "vae-weights-v1");
+  write_bytes(f_ff, "png-bytes-v1");
+
+  std::vector<std::uint8_t> ref_rgb(std::size_t(8) * 8 * 3, 42u);
+  const std::array<m2::PictureView, 1> refs_view = {{{ref_rgb.data(), 8, 8}}};
+
+  const m2::PromptKeyInput pk_base{f_enc, f_tok, "a cat on a surfboard", 61, 5120, refs_view};
+  const cache::Digest d_p0 = m2::prompt_cache_digest(pk_base);
+  const cache::Digest d_p1 = m2::prompt_cache_digest(pk_base);
+  check::require(d_p0 == d_p1, "identical prompt inputs must produce identical digest");
+
+  m2::PromptKeyInput pk_diff = pk_base;
+  pk_diff.prompt = "a dog on a surfboard";
+  check::require(m2::prompt_cache_digest(pk_diff) != d_p0, "prompt text change must invalidate digest");
+
+  ref_rgb[0] = 99u;
+  check::require(m2::prompt_cache_digest(pk_base) != d_p0, "ref image pixel edit must invalidate prompt digest");
+  ref_rgb[0] = 42u;
+
+  write_bytes(f_enc, "encoder-weights-v2");
+  check::require(m2::prompt_cache_digest(pk_base) != d_p0, "in-place same-size encoder edit must invalidate digest");
+  write_bytes(f_enc, "encoder-weights-v1");
+  check::require(m2::prompt_cache_digest(pk_base) == d_p0, "restoring encoder bytes restores exact digest");
+
+  const m2::FirstFrameKeyInput ff_base{true, f_vae, f_ff, {}, 896, 512, 48};
+  const cache::Digest d_ff0 = m2::first_frame_cache_digest(ff_base);
+  m2::FirstFrameKeyInput ff_sz = ff_base;
+  ff_sz.width = 1280;
+  check::require(m2::first_frame_cache_digest(ff_sz) != d_ff0, "first-frame width change must invalidate digest");
+  write_bytes(f_ff, "png-bytes-v2");
+  check::require(m2::first_frame_cache_digest(ff_base) != d_ff0, "first-frame file edit must invalidate digest");
+
+  const m2::RefImagesKeyInput ri_base{f_vae, 48, refs_view};
+  const cache::Digest d_ri0 = m2::ref_images_cache_digest(ri_base);
+  ref_rgb[1] = 77u;
+  check::require(m2::ref_images_cache_digest(ri_base) != d_ri0, "ref image pixel edit must invalidate ref_images digest");
+  ref_rgb[1] = 42u;
+
+  m2::RefCoordSpecs rspecs{};
+  rspecs.image_hw = {{4, 4}};
+  const cache::Digest d_c25 = m2::coords_cache_digest({5, 32, 56, 25.0, 215, 24, &rspecs});
+  const cache::Digest d_c12 = m2::coords_cache_digest({5, 32, 56, 12.5, 215, 24, &rspecs});
+  check::require(d_c25 != d_c12, "coords digest must change when fps switches 25.0 vs 12.5");
+  const cache::Digest d_cz_pos = m2::coords_cache_digest({5, 32, 56, +0.0, 215, 24, &rspecs});
+  const cache::Digest d_cz_neg = m2::coords_cache_digest({5, 32, 56, -0.0, 215, 24, &rspecs});
+  check::require(d_cz_pos == d_cz_neg, "coords digest must canonicalize -0.0 == +0.0 via cache::hash_f64");
+
+  cache::PieceTrack<m2::k_encode_piece_count> track;
+  const std::array<cache::Digest, m2::k_encode_piece_count> wanted = {d_p0, d_ff0, d_ri0, d_c25};
+  check::require(!track.check(wanted, false).all_hit, "cold PieceTrack must miss");
+  for (std::size_t i = 0; i < m2::k_encode_piece_count; ++i) track.commit(i, wanted[i]);
+  check::require(track.check(wanted, false).all_hit, "committed PieceTrack must hit");
+  check::require(!track.check(wanted, true).all_hit, "bypass=true must force miss");
+  track.invalidate_all();
+  check::require(!track.check(wanted, false).all_hit, "invalidate_all after bypass must prevent stale hits");
+
+  const fs::path blob_dir = dir / "prompts_blob_test";
+  BlobStore store(blob_dir, m2::k_encode_blob_version);
+
+  const m2::PromptBlob pb_in{3, 8, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24}};
+  const std::string pkey = Sha256::hex_of(d_p0);
+  store.store(pkey, m2::pack_prompt_blob(pb_in));
+  std::vector<std::byte> raw_blob;
+  m2::PromptBlob pb_out{};
+  check::require(store.load(pkey, raw_blob) && m2::unpack_prompt_blob(raw_blob, 8, pb_out), "PromptBlob roundtrip");
+  check::require(pb_out.tokens == pb_in.tokens && pb_out.hidden == pb_in.hidden && pb_out.bf16_bits == pb_in.bf16_bits,
+                 "PromptBlob values bit-exact");
+  check::require(!m2::unpack_prompt_blob(raw_blob, 16, pb_out), "PromptBlob wrong expected_hidden rejected");
+
+  const m2::FirstFrameBlob ffb_in{4, 2, 2, std::vector<float>(16, 0.25f)};
+  const std::string ffkey = Sha256::hex_of(d_ff0);
+  store.store(ffkey, m2::pack_first_frame_blob(ffb_in));
+  m2::FirstFrameBlob ffb_out{};
+  check::require(store.load(ffkey, raw_blob) && m2::unpack_first_frame_blob(raw_blob, 4, 2, 2, ffb_out) &&
+                     ffb_out.latents == ffb_in.latents,
+                 "FirstFrameBlob roundtrip");
+  check::require(!m2::unpack_first_frame_blob(raw_blob, 4, 2, 3, ffb_out), "FirstFrameBlob wrong dims rejected");
+
+  const m2::RefImagesBlob rib_in{4, {{2, 2}}, std::vector<float>(16, -0.5f)};
+  const std::string rikey = Sha256::hex_of(d_ri0);
+  store.store(rikey, m2::pack_ref_images_blob(rib_in));
+  m2::RefImagesBlob rib_out{};
+  check::require(store.load(rikey, raw_blob) && m2::unpack_ref_images_blob(raw_blob, 4, 1, rib_out) &&
+                     rib_out.image_hw == rib_in.image_hw && rib_out.rows == rib_in.rows,
+                 "RefImagesBlob roundtrip");
+  check::require(!m2::unpack_ref_images_blob(raw_blob, 4, 2, rib_out), "RefImagesBlob wrong ref_count rejected");
+
+  {
+    const fs::path ppath = store.entry_path(pkey);
+    std::fstream f(ppath, std::ios::in | std::ios::out | std::ios::binary);
+    check::require(f.is_open(), "open stored prompt blob for bit-flip");
+    f.seekg(-1, std::ios::end);
+    char b = 0;
+    f.read(&b, 1);
+    b ^= 0x55;
+    f.seekp(-1, std::ios::end);
+    f.write(&b, 1);
+    f.close();
+    check::require(!store.load(pkey, raw_blob), "corrupt prompt blob must miss and auto-evict");
+    check::require(!fs::exists(ppath), "corrupt prompt blob must be unlinked on load");
+  }
+
+  std::printf("PASS magi2_host_spec: plan::set options + encode_cache keys + BlobStore roundtrip/corrupt ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1404,5 +1587,6 @@ int main() {
     test_ref2v_prep_multimodal_prompt_and_perm();
     test_rba_nvfp4_and_convrot_w4a4_config(tmp.dir);
     test_w3a8_config_and_stride_spec(tmp.dir);
+    test_plan_options_and_encode_cache(tmp.dir);
   });
 }

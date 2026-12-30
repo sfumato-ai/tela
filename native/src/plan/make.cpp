@@ -242,8 +242,11 @@ bool should_skip_step(const Settings& settings, int step, int steps, float last_
     return last_rel_l1 <= settings.tea_threshold && (!check_audio || last_audio_rel_l1 <= settings.tea_threshold);
   }
   if (step < 3 || step >= steps - 1 || consec_skips > 0) return false;
-  if (settings.step_cache == StepCache::tea) return have_metric && last_rel_l1 <= settings.tea_threshold;
-  if (settings.step_cache == StepCache::taylor) return have_prev2 && step == steps - 2;
+  if (settings.step_cache == StepCache::tea)
+    return have_metric && last_rel_l1 <= settings.tea_threshold &&
+           (!check_audio || last_audio_rel_l1 <= settings.tea_threshold);
+  if (settings.step_cache == StepCache::taylor)
+    return have_prev2 && step == steps - 2 && (!check_audio || last_audio_rel_l1 <= settings.tea_threshold);
   return false;
 }
 
@@ -352,14 +355,15 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
 }
 
 attn::Rows begin_block(const Settings& settings, const Position& at, Resources& resources, void*, __nv_bfloat16* h,
-                       cudaStream_t stream) {
+                       cudaStream_t stream, bool h_is_tail_only) {
   const ReusePlan p = resolve_reuse(settings, at, resources.cache.get(), resources.adaptive_boundaries.get());
   const attn::Rows rows = rows_for(*at.layout, at.block, p);
   if (!resources.cache || p.eff_max <= 0) return rows;
 
   const auto& ab = resources.adaptive_boundaries;
   __nv_bfloat16* h_tail =
-      h ? h + std::size_t(reusable_begin(*at.layout)) * std::size_t(resources.cache->hidden()) : nullptr;
+      h ? (h_is_tail_only ? h : h + std::size_t(reusable_begin(*at.layout)) * std::size_t(resources.cache->hidden()))
+        : nullptr;
   const int b_step1 = scaled_blocks(k_adaptive_step1_ratio, at.blocks);
   const int b_step2 = scaled_blocks(k_adaptive_step2_ratio, at.blocks);
   auto boundary_buf = [&](int b) -> void* {
