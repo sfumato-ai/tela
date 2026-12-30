@@ -62,7 +62,7 @@ engine::DecodeLatentInput parse_input_spec(std::string_view raw, std::size_t ind
 
 bool is_allowed_decode_option(std::string_view norm) noexcept {
   if (norm == "models" || norm == "device" || norm == "vram-budget" || norm == "ram-budget" ||
-      norm == "spill-dir" || norm == "quant")
+      norm == "spill-dir" || norm == "quant" || norm == "fps")
     return true;
   const engine::OptionDef* def = find_known_option(norm);
   return def && def->kind == engine::OptionKind::model_asset && def->model_subdir &&

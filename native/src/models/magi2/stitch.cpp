@@ -105,6 +105,11 @@ StitchedLatents stitch_segments(std::span<const LatentSegment> segments, std::sp
   std::int64_t total_v = segments[0].t;
   std::int64_t total_a = has_audio ? segments[0].audio_t : 0;
   for (std::size_t j = 0; j + 1u < n; ++j) {
+    if (!join_overlaps.empty() && join_overlaps[j] < -1) {
+      throw parse::ValidationError(
+          "magi2 decode: :overlap=" + std::to_string(join_overlaps[j]) + " must be >= 0 (or -1 for default)",
+          "overlap");
+    }
     const int req_ov = join_overlaps.empty() ? 0 : (join_overlaps[j] < 0 ? 0 : join_overlaps[j]);
     const int min_t = std::min(segments[j].t, segments[j + 1u].t);
     if (req_ov >= min_t) {
@@ -113,38 +118,38 @@ StitchedLatents stitch_segments(std::span<const LatentSegment> segments, std::sp
                                    "overlap");
     }
     ov_v[j] = req_ov;
-    const int prev_left_v = (j > 0u) ? ov_v[j - 1u] : 0;
-    if (prev_left_v + ov_v[j] > segments[j].t) {
+    const std::int64_t prev_left_v = (j > 0u) ? static_cast<std::int64_t>(ov_v[j - 1u]) : 0;
+    if (prev_left_v + static_cast<std::int64_t>(ov_v[j]) > static_cast<std::int64_t>(segments[j].t)) {
       throw parse::ValidationError("magi2 decode: adjacent video overlaps exceed segment " + std::to_string(j) +
                                        " length",
                                    "overlap");
     }
     v_begin[j + 1u] = static_cast<int>(total_v - ov_v[j]);
-    total_v += segments[j + 1u].t - ov_v[j];
+    total_v += static_cast<std::int64_t>(segments[j + 1u].t) - ov_v[j];
     if (total_v > std::numeric_limits<int>::max()) {
       throw parse::ValidationError("magi2 decode: stitched video length overflow", "inputs");
     }
 
     if (has_audio) {
-      int req_a = 0;
+      std::int64_t req_a_64 = 0;
       if (ov_v[j] > 0) {
-        req_a = std::max(1, static_cast<int>(std::llround(q.audio_origin(ov_v[j]))));
+        req_a_64 = std::max<std::int64_t>(1, static_cast<std::int64_t>(q.audio_ticks(ov_v[j])));
       }
-      const int min_a = std::min(segments[j].audio_t, segments[j + 1u].audio_t);
-      if (req_a >= min_a) {
-        throw parse::ValidationError("magi2 decode: audio overlap " + std::to_string(req_a) +
+      const std::int64_t min_a = std::min(segments[j].audio_t, segments[j + 1u].audio_t);
+      if (req_a_64 >= min_a) {
+        throw parse::ValidationError("magi2 decode: audio overlap " + std::to_string(req_a_64) +
                                          " >= min(A1, A2)=" + std::to_string(min_a),
                                      "overlap");
       }
-      ov_a[j] = req_a;
-      const int prev_left_a = (j > 0u) ? ov_a[j - 1u] : 0;
-      if (prev_left_a + ov_a[j] > segments[j].audio_t) {
+      ov_a[j] = static_cast<int>(req_a_64);
+      const std::int64_t prev_left_a = (j > 0u) ? static_cast<std::int64_t>(ov_a[j - 1u]) : 0;
+      if (prev_left_a + req_a_64 > static_cast<std::int64_t>(segments[j].audio_t)) {
         throw parse::ValidationError("magi2 decode: adjacent audio overlaps exceed segment " + std::to_string(j) +
                                          " length",
                                      "overlap");
       }
-      a_begin[j + 1u] = static_cast<int>(total_a - ov_a[j]);
-      total_a += segments[j + 1u].audio_t - ov_a[j];
+      a_begin[j + 1u] = static_cast<int>(total_a - req_a_64);
+      total_a += static_cast<std::int64_t>(segments[j + 1u].audio_t) - req_a_64;
       if (total_a > std::numeric_limits<int>::max()) {
         throw parse::ValidationError("magi2 decode: stitched audio length overflow", "inputs");
       }

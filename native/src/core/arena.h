@@ -49,6 +49,9 @@ class Arena {
   }
 
   void resize(std::size_t bytes);
+  void ensure(std::size_t bytes) {
+    if (capacity_ < bytes) resize(bytes);
+  }
   bool try_resize(std::size_t bytes);
   void release() noexcept;
   std::byte* at(std::size_t offset) const noexcept { return base_ + offset; }

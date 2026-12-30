@@ -118,6 +118,7 @@ Blend parse_blend(std::string_view key, std::string_view value, int min_carry_fr
 std::string format_blend(const Blend& blend);
 bool parse_rope_global(std::string_view key, std::string_view value);
 float parse_prefix_noise_aug(std::string_view key, std::string_view value);
+std::uint64_t parse_scope_mask(std::string_view key, std::string_view full_raw, std::string_view suffix);
 
 constexpr bool scope_includes(std::uint64_t mask, int wi) noexcept {
   if (wi < 0) return false;

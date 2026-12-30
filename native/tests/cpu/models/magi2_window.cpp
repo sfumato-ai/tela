@@ -109,6 +109,12 @@ void test_options_and_compat_matrix() {
                 ex.refs[2].window_mask == 0x9ULL,
             "ref[2] :w0,3:0.5mp");
   }
+  {
+    engine::Options opts{};
+    opts.extra = {"window-frames=auto", "window-overlap=off"};
+    const FamilyExtras ex = parse_extras(opts);
+    require(ex.window_frames == 0 && ex.window_overlap == 0, "window-frames=auto and window-overlap=off parse to 0");
+  }
 
   require(!window::scope_includes(0x1ULL, -1), "scope_includes wi=-1 false");
   require(window::scope_includes(0x1ULL, 0), "scope_includes wi=0 true");
@@ -146,9 +152,15 @@ void test_options_and_compat_matrix() {
   ex_dpm.sampler = model::Sampler::dpmpp_2m;
   FamilyExtras ex_res{};
   ex_res.sampler = model::Sampler::res_2s;
+  FamilyExtras ex_slg{};
+  ex_slg.sampler = model::Sampler::euler;
+  ex_slg.guidance.slg_block_mask = std::uint64_t{1} << 2;
+  ex_slg.guidance.slg_scale = 3.0f;
 
   validate_window_compat(ex_euler, 1.0f, multi, sched_avg, 4);
   validate_window_compat(ex_euler, 3.0f, multi, sched_pin, 4);
+  validate_window_compat(ex_slg, 1.0f, multi, sched_pin, 4);
+  validate_window_compat(ex_slg, 1.0f, single, sched_avg, 4);
   validate_window_compat(ex_dpm, 3.0f, multi, sched_pin, 4);
   validate_window_compat(ex_res, 3.0f, multi, sched_pin, 4);
   validate_window_compat(ex_dpm, 3.0f, single, sched_avg, 4);
@@ -157,6 +169,10 @@ void test_options_and_compat_matrix() {
                           "CFG > 1 rejected on average");
   expect_validation_error([&] { validate_window_compat(ex_euler, 2.5f, multi, sched_warm, 4); },
                           "CFG > 1 rejected on warmup");
+  expect_validation_error([&] { validate_window_compat(ex_slg, 1.0f, multi, sched_avg, 4); },
+                          "--slg rejected on average");
+  expect_validation_error([&] { validate_window_compat(ex_slg, 1.0f, multi, sched_warm, 4); },
+                          "--slg rejected on warmup");
   expect_validation_error([&] { validate_window_compat(ex_dpm, 1.0f, multi, sched_avg, 4); },
                           "dpmpp_2m rejected on average");
   expect_validation_error([&] { validate_window_compat(ex_res, 1.0f, multi, sched_warm, 4); },
@@ -197,6 +213,25 @@ void test_split_json_timeline() {
   const auto w2_global = parse::json_checked(global_b.texts[2]);
   require(w2_global["dynamic_layer"]["timeline_segments"][0]["start"].get<double>() >= 1.0,
           "global rope preserves global timestamps");
+
+  const std::string single_line_pipe_json =
+      R"({"static_layer":{"scene":"city | neon"},"dynamic_layer":{"timeline_segments":[{"start":0.0,"end":0.96,"desc":"A | B"},{"start":0.96,"end":4.0,"desc":"C | D"}]}})";
+  const window::PromptBeats pipe_safe = split_json_timeline(single_line_pipe_json, p, q, 25.0, false);
+  require(pipe_safe.split_active && pipe_safe.beat_count == 2 && pipe_safe.texts.size() == 3u,
+          "single-line JSON with ' | ' is parsed as JSON timeline, not split on pipe");
+  const auto w1_boundary = parse::json_checked(pipe_safe.texts[1]);
+  require(w1_boundary["dynamic_layer"]["timeline_segments"].size() == 1u &&
+              w1_boundary["dynamic_layer"]["timeline_segments"][0]["desc"] == "C | D",
+          "exact end == win1 t_begin_s (0.96) is excluded by strict end > t_begin_s");
+
+  const std::string early_only_json =
+      R"({"dynamic_layer":{"timeline_segments":[{"start":0.0,"end":0.4,"desc":"early1"},{"start":0.4,"end":0.8,"desc":"early2"}]}})";
+  const window::PromptBeats fb_local = split_json_timeline(early_only_json, p, q, 25.0, false);
+  require(fb_local.split_active && fb_local.texts.size() == 3u, "fallback local split active");
+  const auto w2_fb = parse::json_checked(fb_local.texts[2]);
+  const auto& fb_seg = w2_fb["dynamic_layer"]["timeline_segments"][0];
+  require(std::abs(fb_seg["start"].get<double>() - 0.0) < 1e-6 && fb_seg["end"].get<double>() > 0.3,
+          "local fallback preserves non-zero duration instead of collapsing to [0, 0]");
 
   const std::string single_seg = R"({"dynamic_layer":{"timeline_segments":[{"start":0.0,"end":5.0}]}})";
   require(!split_json_timeline(single_seg, p, q, 25.0, false).split_active, "single segment falls back cleanly");
@@ -319,6 +354,20 @@ void test_stitch_segments_oracle() {
   {
     const std::array<int, 1> ov_bad = {10};
     expect_validation_error([&] { (void)stitch_segments(pair, ov_bad, 25.0); }, "overlap >= min(T1,T2) rejected");
+  }
+  {
+    const std::array<int, 1> ov_neg = {-2};
+    expect_validation_error([&] { (void)stitch_segments(pair, ov_neg, 25.0); }, "overlap < -1 rejected");
+  }
+  {
+    const int a10 = expected_audio_tokens(10, 25.0);
+    const LatentSegment e0 = make_seg(10, 2, 2, a10, 1.0f, 0.5f);
+    const LatentSegment e1 = make_seg(10, 2, 2, a10, 2.0f, 1.5f);
+    const std::array<LatentSegment, 2> epair = {e0, e1};
+    const std::array<int, 1> ov4 = {4};
+    const StitchedLatents r = stitch_segments(epair, ov4, 25.0);
+    require(r.data.t == 16 && r.data.audio_t == expected_audio_tokens(16, 25.0),
+            "stitched audio length aligns with expected_audio_tokens(16, 25.0)");
   }
   {
     LatentSegment bad_hw = make_seg(10, 3, 2, 80, 1.0f, 0.5f);

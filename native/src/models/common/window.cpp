@@ -216,6 +216,35 @@ float parse_prefix_noise_aug(std::string_view key, std::string_view value) {
   return aug;
 }
 
+std::uint64_t parse_scope_mask(std::string_view key, std::string_view full_raw, std::string_view suffix) {
+  if (suffix.size() < 2u || (suffix[0] != 'w' && suffix[0] != 'W')) {
+    parse::fail(key, full_raw, "expected :w<n>, :w<a>-<b>, or :w<a>,<b>");
+  }
+  std::uint64_t mask = 0;
+  for (std::string_view rest = suffix.substr(1);;) {
+    const std::size_t comma = rest.find(',');
+    const std::string_view item = rest.substr(0, comma);
+    const std::size_t dash = item.find('-');
+    int lo = -1;
+    int hi = -1;
+    if (dash == std::string_view::npos) {
+      lo = hi = parse::number<int>(key, full_raw, item);
+    } else {
+      if (item.find('-', dash + 1u) != std::string_view::npos) {
+        parse::fail(key, full_raw, "invalid window range");
+      }
+      lo = parse::number<int>(key, full_raw, item.substr(0, dash));
+      hi = parse::number<int>(key, full_raw, item.substr(dash + 1u));
+    }
+    if (lo < 0 || hi < lo || hi >= 64) {
+      parse::fail(key, full_raw, "window indices must satisfy 0 <= start <= end <= 63");
+    }
+    for (int i = lo; i <= hi; ++i) mask |= (std::uint64_t{1} << static_cast<unsigned>(i));
+    if (comma == std::string_view::npos) return mask;
+    rest.remove_prefix(comma + 1u);
+  }
+}
+
 Schedule resolve_schedule(const Blend& blend, const Quantum& quantum, int steps, bool has_guide) {
   quantum.validate();
   const int safe_steps = std::max(0, steps);

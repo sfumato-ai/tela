@@ -13,11 +13,25 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
 
 namespace tela::models::magi2 {
+
+struct WindowRefSlice {
+  std::vector<std::size_t> pic_indices;
+  std::vector<std::size_t> vid_indices;
+  std::vector<float> ref_vid_rows;
+  std::vector<float> ref_aud_rows;
+  RefCoordSpecs ref_specs;
+};
+
+std::vector<WindowRefSlice> slice_window_refs(std::size_t num_windows, std::span<const std::uint64_t> pic_masks,
+                                              std::span<const std::uint64_t> vid_masks, const RefCoordSpecs& ref_specs,
+                                              std::span<const float> ref_vid_rows, std::span<const float> ref_aud_rows,
+                                              int video_channels, int audio_channels);
 
 struct WindowInputs {
   std::vector<__nv_bfloat16> text_feats;

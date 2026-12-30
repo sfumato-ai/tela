@@ -364,7 +364,7 @@ inline std::vector<RopeCoord> build_multimodal_coords(std::array<int, 3> video_g
   std::vector<SlotLoc> image_locs(refs.image_hw.size());
   std::vector<SlotLoc> video_locs(refs.video_thw.size());
 
-  double start = std::max(target_time_offset_sec + seconds + 1.0, seconds + 1.0) * time_pos_fps;
+  double start = (target_time_offset_sec + seconds + 1.0) * time_pos_fps;
   for (std::size_t k = 0; k < refs.audio_lengths.size(); ++k) {
     if (refs.audio_parents[k] != -1) continue;
     audio_locs[k] = {cursor++, start};

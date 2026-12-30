@@ -2,6 +2,7 @@
 
 #include "core/checked.h"
 #include "core/cuda_raii.h"
+#include "core/json.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -32,8 +33,46 @@ namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
-void ensure_capacity(Arena& arena, std::size_t bytes) {
-  if (arena.capacity() < bytes) arena.resize(bytes);
+std::optional<float> validate_segment_metadata(const Safetensors& st, std::size_t idx) {
+  if (const auto fam_it = st.metadata().find("family"); fam_it != st.metadata().end() && !fam_it->second.empty()) {
+    if (parse::ascii_lower(parse::trim(fam_it->second)) != "magi2") {
+      throw parse::ValidationError(
+          "magi2 decode: segment " + std::to_string(idx) + " has incompatible family '" + fam_it->second + "'",
+          "inputs");
+    }
+  }
+  std::optional<float> meta_fps;
+  if (const auto it = st.metadata().find("tela"); it != st.metadata().end() && !it->second.empty()) {
+    try {
+      const nlohmann::json j = parse::json_checked(it->second, std::size_t(4) << 20);
+      if (j.is_object()) {
+        if (const auto fi = j.find("family"); fi != j.end() && fi->is_string()) {
+          const std::string f = fi->get<std::string>();
+          if (!f.empty() && parse::ascii_lower(parse::trim(f)) != "magi2") {
+            throw parse::ValidationError(
+                "magi2 decode: segment " + std::to_string(idx) + " has incompatible family '" + f + "'", "inputs");
+          }
+        }
+        if (const auto oi = j.find("options"); oi != j.end() && oi->is_array()) {
+          for (const auto& item : *oi) {
+            if (!item.is_string()) continue;
+            try {
+              const std::string raw_opt = item.get<std::string>();
+              const parse::OptionPair p = parse::split_pair(raw_opt, true);
+              if (parse::trim(p.key) != "fps") continue;
+              const float v = parse::number<float>("fps", p.value, parse::trim(p.value));
+              if (v == 12.5f || v == 25.0f) meta_fps = v;
+            } catch (...) {
+            }
+          }
+        }
+      }
+    } catch (const parse::ValidationError&) {
+      throw;
+    } catch (...) {
+    }
+  }
+  return meta_fps;
 }
 
 }  // namespace
@@ -63,7 +102,7 @@ VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, in
   const std::size_t out_bytes = checked::mul(out_floats, sizeof(float));
   const std::size_t ws_bytes = vae.scratch_bytes(lat_t, lat_h, lat_w);
   const std::size_t o_ws = checked::round_up(out_bytes, 256u);
-  ensure_capacity(codec_arena, checked::add(o_ws, checked::round_up(ws_bytes, 256u)));
+  codec_arena.ensure(checked::add(o_ws, checked::round_up(ws_bytes, 256u)));
 
   auto* d_rgb_tchw = reinterpret_cast<float*>(codec_arena.at(0));
   void* d_ws = codec_arena.at(o_ws);
@@ -105,7 +144,7 @@ std::vector<float> audio_latent(tela::magi2::AudioVae& vae, const float* d_aud_l
   const std::size_t out_bytes = checked::mul(out_floats, sizeof(float));
   const std::size_t ws_bytes = vae.scratch_bytes(n_audio);
   const std::size_t o_ws = checked::round_up(out_bytes, 256u);
-  ensure_capacity(codec_arena, checked::add(o_ws, checked::round_up(ws_bytes, 256u)));
+  codec_arena.ensure(checked::add(o_ws, checked::round_up(ws_bytes, 256u)));
 
   auto* d_stereo = reinterpret_cast<float*>(codec_arena.at(0));
   void* d_ws = codec_arena.at(o_ws);
@@ -228,8 +267,27 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
   for (std::size_t i = 0; i < req.inputs.size(); ++i) {
     engine::check_file(req.inputs[i].path, "decode");
     const Safetensors st(req.inputs[i].path);
+    const std::optional<float> meta_fps = validate_segment_metadata(st, i);
     LatentSegment seg = read_segment(st, i);
-    if (i == 0u) fps = resolve_decode_fps(explicit_fps, st, seg.t, seg.audio_t);
+    if (i == 0u) {
+      fps = resolve_decode_fps(explicit_fps, st, seg.t, seg.audio_t);
+    } else {
+      if (meta_fps.has_value() && *meta_fps != fps) {
+        throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " fps (" +
+                                         std::to_string(*meta_fps) + ") disagrees with segment 0 fps (" +
+                                         std::to_string(fps) + ")",
+                                     "fps");
+      }
+      if (!explicit_fps.has_value() && !meta_fps.has_value() && seg.audio_t > 0) {
+        const float inferred = resolve_decode_fps(std::nullopt, st, seg.t, seg.audio_t);
+        if (inferred != fps) {
+          throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " audio rate implies fps " +
+                                           std::to_string(inferred) + ", mismatching segment 0 fps " +
+                                           std::to_string(fps),
+                                       "fps");
+        }
+      }
+    }
     segments.push_back(std::move(seg));
     if (i > 0u) join_overlaps.push_back(req.inputs[i].overlap_frames);
   }
@@ -264,7 +322,11 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
                               reinterpret_cast<const std::byte*>(stitched.data.audio.data()),
                               stitched.data.audio.size() * sizeof(float)});
     }
-    const std::array<std::pair<std::string, std::string>, 1> meta = {{{"family", "magi2"}}};
+    const std::string tela_meta =
+        nlohmann::json{{"family", "magi2"},
+                       {"options", nlohmann::json::array({fps == 12.5f ? "fps=12.5" : "fps=25"})}}
+            .dump();
+    const std::array<std::pair<std::string, std::string>, 2> meta = {{{"family", "magi2"}, {"tela", tela_meta}}};
     write_safetensors(req.output, views, meta);
     const int out_frames = tela::magi2::TurboVAED::output_frames(lat_t) + (lat_t > 1 ? tail_frames(fps) : 0);
     const double elapsed = engine::elapsed_ms(t0);
@@ -322,7 +384,7 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
 
     PinnedUploader stage("magi2_decode_stage");
     const std::size_t o_aud = checked::round_up(vid_bytes, 256u);
-    ensure_capacity(lat_arena, checked::add(o_aud, checked::round_up(aud_bytes, 256u)));
+    lat_arena.ensure(checked::add(o_aud, checked::round_up(aud_bytes, 256u)));
     auto* d_vid_lat = reinterpret_cast<float*>(lat_arena.at(0));
     auto* d_aud_lat = decode_audio ? reinterpret_cast<float*>(lat_arena.at(o_aud)) : nullptr;
 

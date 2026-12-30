@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -534,10 +535,11 @@ window::PromptBeats split_json_timeline(std::string_view json_prompt, const wind
   q.validate();
   if (!p.is_windowed() || json_prompt.empty()) return {};
 
-  const window::PromptBeats explicit_beats = window::split_prompt(json_prompt, p, true);
+  const std::string_view trimmed = parse::trim(json_prompt);
+  const bool allow_single_pipe = !trimmed.starts_with('{');
+  const window::PromptBeats explicit_beats = window::split_prompt(json_prompt, p, allow_single_pipe);
   if (explicit_beats.split_active && !explicit_beats.texts.empty()) return explicit_beats;
 
-  const std::string_view trimmed = parse::trim(json_prompt);
   if (!trimmed.starts_with('{')) return {};
 
   nlohmann::ordered_json doc;
@@ -597,7 +599,8 @@ window::PromptBeats split_json_timeline(std::string_view json_prompt, const wind
     for (std::size_t i = 0; i < parsed.size(); ++i) {
       if (parsed[i].start < t_end_s && parsed[i].end > t_begin_s) picked.push_back(i);
     }
-    if (picked.empty()) {
+    const bool used_fallback = picked.empty();
+    if (used_fallback) {
       std::size_t best_i = 0;
       double best_dist = std::numeric_limits<double>::infinity();
       for (std::size_t i = 0; i < parsed.size(); ++i) {
@@ -615,8 +618,15 @@ window::PromptBeats split_json_timeline(std::string_view json_prompt, const wind
     for (const std::size_t idx : picked) {
       nlohmann::ordered_json seg_copy = (*segs_it)[idx];
       if (!is_rope_global) {
-        const double rebased_s = std::max(0.0, parsed[idx].start - t_begin_s);
-        const double rebased_e = std::max(rebased_s, parsed[idx].end - t_begin_s);
+        double rebased_s = 0.0;
+        double rebased_e = 0.0;
+        if (used_fallback) {
+          rebased_s = 0.0;
+          rebased_e = std::min(t_dur_s, parsed[idx].end - parsed[idx].start);
+        } else {
+          rebased_s = std::max(0.0, parsed[idx].start - t_begin_s);
+          rebased_e = std::min(t_dur_s, parsed[idx].end - t_begin_s);
+        }
         seg_copy[parsed[idx].start_key] = rebased_s;
         seg_copy[parsed[idx].end_key] = rebased_e;
       }

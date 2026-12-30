@@ -4,6 +4,7 @@
 #include "core/checked.h"
 #include "core/safetensors.h"
 #include "gpu/memory_plan.h"
+#include "models/common/window.h"
 #include "tela/version.h"
 
 #include <algorithm>
@@ -70,23 +71,10 @@ void write_bytes_atomic(const fs::path& path, std::string_view data) {
 }
 
 std::uint64_t parse_window_scope(std::string_view text, const std::string& full_spec) {
-  auto bad = [&](std::string_view reason) -> std::uint64_t {
-    throw BadRequest("--ref window scope ':" + std::string(text) + "' in '" + full_spec + "': " + std::string(reason), "refs");
-  };
-  if (text.size() < 2 || (text[0] != 'w' && text[0] != 'W')) return bad("expected :w<n>, :w<a>-<b>, or :w<a>,<b>");
-  std::uint64_t mask = 0;
-  for (std::string_view rest = text.substr(1);;) {
-    const std::size_t comma = rest.find(',');
-    const std::string_view item = rest.substr(0, comma);
-    const std::size_t dash = item.find('-');
-    int lo = -1, hi = -1;
-    const bool ok = dash == std::string_view::npos
-                        ? (read_integer(item, lo) && (hi = lo, true))
-                        : (read_integer(item.substr(0, dash), lo) && read_integer(item.substr(dash + 1), hi));
-    if (!ok || lo < 0 || hi < lo || hi >= 64) return bad("indices must satisfy 0 <= start <= end <= 63");
-    for (int i = lo; i <= hi; ++i) mask |= std::uint64_t(1) << i;
-    if (comma == std::string_view::npos) return mask;
-    rest.remove_prefix(comma + 1);
+  try {
+    return window::parse_scope_mask("refs", full_spec, text);
+  } catch (const parse::ValidationError& e) {
+    throw BadRequest(e.what(), "refs");
   }
 }
 

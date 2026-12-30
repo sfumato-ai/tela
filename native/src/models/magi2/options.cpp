@@ -303,35 +303,6 @@ float resolve_effective_cfg(float req_cfg, float extras_cfg, const model::Guidan
   return eff;
 }
 
-std::uint64_t parse_ref_window_mask(std::string_view suffix, std::string_view full_raw) {
-  if (suffix.size() < 2u || (suffix[0] != 'w' && suffix[0] != 'W')) {
-    fail("ref", full_raw, "expected :w<n>, :w<a>-<b>, or :w<a>,<b>");
-  }
-  std::uint64_t mask = 0;
-  for (std::string_view rest = suffix.substr(1);;) {
-    const std::size_t comma = rest.find(',');
-    const std::string_view item = rest.substr(0, comma);
-    const std::size_t dash = item.find('-');
-    int lo = -1;
-    int hi = -1;
-    if (dash == std::string_view::npos) {
-      lo = hi = number<int>("ref", full_raw, item);
-    } else {
-      if (item.find('-', dash + 1u) != std::string_view::npos) {
-        fail("ref", full_raw, "invalid window range");
-      }
-      lo = number<int>("ref", full_raw, item.substr(0, dash));
-      hi = number<int>("ref", full_raw, item.substr(dash + 1u));
-    }
-    if (lo < 0 || hi < lo || hi >= 64) {
-      fail("ref", full_raw, "window indices must satisfy 0 <= start <= end <= 63");
-    }
-    for (int i = lo; i <= hi; ++i) mask |= (std::uint64_t(1) << static_cast<unsigned>(i));
-    if (comma == std::string_view::npos) return mask;
-    rest.remove_prefix(comma + 1u);
-  }
-}
-
 RefSpec parse_ref_spec(std::string_view raw) {
   const std::string_view trimmed = trim(raw);
   if (trimmed.empty()) fail("ref", raw, "wanted <path>[:match|:max|<mp>][:w<spec>]");
@@ -351,7 +322,7 @@ RefSpec parse_ref_spec(std::string_view raw) {
     const std::string low_mod = ascii_lower(mod_sv);
     if (!mod_sv.empty() && (mod_sv[0] == 'w' || mod_sv[0] == 'W') && mod_sv.find('.') == std::string_view::npos) {
       if (has_window) fail("ref", raw, "duplicate window scope modifier");
-      out.window_mask = parse_ref_window_mask(mod_sv, raw);
+      out.window_mask = window::parse_scope_mask("ref", raw, mod_sv);
       has_window = true;
       path_sv = head_sv;
       continue;
@@ -629,6 +600,16 @@ void validate_window_compat(const FamilyExtras& ex, float eff_cfg_scale, const w
         "magi2: --cfg > 1.0 is not supported on blended MultiDiffusion windows (use --window-blend pin or --cfg 1.0)",
         "cfg");
   }
+  if (ex.guidance.has_slg()) {
+    throw parse::ValidationError(
+        "magi2: --slg is not supported on blended MultiDiffusion windows (use --window-blend pin or --slg off)",
+        "slg");
+  }
+  if (!ex.guidance.is_default()) {
+    throw parse::ValidationError(
+        "magi2: --guidance is not supported on blended MultiDiffusion windows (use --window-blend pin or --guidance off)",
+        "guidance");
+  }
   if (model::history_count(ex.sampler) > 0 || model::stage_count(ex.sampler) > 1) {
     throw parse::ValidationError(
         "magi2: stateful/multistage samplers (dpmpp_2m/res_2s) are not supported on blended MultiDiffusion windows "
@@ -719,11 +700,21 @@ FamilyExtras parse_extras(const engine::Options& opts) {
     } else if (key == "spark-topk") {
       ex.spark_topk = number<float>("spark-topk", val, val);
     } else if (key == "window-frames") {
-      ex.window_frames = number<int>("window-frames", val, val);
-      if (ex.window_frames < 0) fail(key, val, "must be >= 0");
+      const std::string low = ascii_lower(val);
+      if (low == "auto" || low == "off") {
+        ex.window_frames = 0;
+      } else {
+        ex.window_frames = number<int>("window-frames", val, val);
+        if (ex.window_frames < 0) fail(key, val, "must be >= 0");
+      }
     } else if (key == "window-overlap") {
-      ex.window_overlap = number<int>("window-overlap", val, val);
-      if (ex.window_overlap < 0) fail(key, val, "must be >= 0");
+      const std::string low = ascii_lower(val);
+      if (low == "auto" || low == "off") {
+        ex.window_overlap = 0;
+      } else {
+        ex.window_overlap = number<int>("window-overlap", val, val);
+        if (ex.window_overlap < 0) fail(key, val, "must be >= 0");
+      }
     } else if (key == "window-rope") {
       ex.is_window_rope_global = window::parse_rope_global(key, val);
     } else if (key == "window-blend") {

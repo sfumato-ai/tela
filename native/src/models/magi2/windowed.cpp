@@ -5,7 +5,6 @@
 #include "core/cuda_raii.h"
 #include "core/log.h"
 #include "core/pinned_uploader.h"
-#include "core/scope_guard.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/sampling.h"
 
@@ -16,17 +15,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
-#include <numeric>
 #include <vector>
 
 namespace tela::models::magi2 {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-
-void ensure_arena(Arena& arena, std::size_t bytes) {
-  if (arena.capacity() < bytes) arena.resize(bytes);
-}
 
 void apply_host_mask(std::span<const float> clean, std::span<const float> mask, std::vector<float>& dst) {
   if (clean.empty() || mask.empty()) return;
@@ -54,17 +48,45 @@ void zero_audio_mask_span(float* mask_a, int channels, window::PinSpan pin) {
   std::fill_n(mask_a + off, cnt, 0.0f);
 }
 
-void blend_prefix_noise_video(const float* carry_v, const float* noise_v, float* dst_v, int win_t, int hw, int channels,
-                              window::PinSpan pin, float sigma_pin) {
+void build_carry_only_video_mask(float* carry_mask, const float* base_mask, std::span<const std::uint8_t> pinned_frames,
+                                 int video_begin, int win_t, int hw, int channels, window::PinSpan pin) {
+  std::fill_n(carry_mask, static_cast<std::size_t>(channels) * static_cast<std::size_t>(win_t) * static_cast<std::size_t>(hw),
+              1.0f);
   if (pin.empty()) return;
-  const float keep = 1.0f - sigma_pin;
-  const std::size_t span_hw = static_cast<std::size_t>(pin.len()) * static_cast<std::size_t>(hw);
+  for (int t = pin.begin; t < pin.end; ++t) {
+    if (!pinned_frames.empty() && pinned_frames[static_cast<std::size_t>(video_begin + t)] != 0u) continue;
+    for (int c = 0; c < channels; ++c) {
+      const std::size_t off =
+          (static_cast<std::size_t>(c) * static_cast<std::size_t>(win_t) + static_cast<std::size_t>(t)) *
+          static_cast<std::size_t>(hw);
+      for (int p = 0; p < hw; ++p) {
+        const std::size_t idx = off + static_cast<std::size_t>(p);
+        if (base_mask == nullptr || base_mask[idx] > 0.0f) carry_mask[idx] = 0.0f;
+      }
+    }
+  }
+}
+
+void copy_carry_preserving_base(const float* carry_global, int total_t, int src_begin, float* clean_w,
+                                const float* base_mask, int win_t, int dst_begin, int len, int channels, int hw) {
+  if (len <= 0) return;
+  if (base_mask == nullptr) {
+    window::copy_span(carry_global, total_t, src_begin, clean_w, win_t, dst_begin, len, channels, hw,
+                      window::LatentLayout::c_t_hw);
+    return;
+  }
+  const std::size_t hw_sz = static_cast<std::size_t>(hw);
   for (int c = 0; c < channels; ++c) {
-    const std::size_t off =
-        (static_cast<std::size_t>(c) * static_cast<std::size_t>(win_t) + static_cast<std::size_t>(pin.begin)) *
-        static_cast<std::size_t>(hw);
-    for (std::size_t i = 0; i < span_hw; ++i) {
-      dst_v[off + i] = keep * carry_v[off + i] + sigma_pin * noise_v[off + i];
+    for (int k = 0; k < len; ++k) {
+      const std::size_t src_off =
+          (static_cast<std::size_t>(c) * static_cast<std::size_t>(total_t) + static_cast<std::size_t>(src_begin + k)) *
+          hw_sz;
+      const std::size_t dst_off =
+          (static_cast<std::size_t>(c) * static_cast<std::size_t>(win_t) + static_cast<std::size_t>(dst_begin + k)) *
+          hw_sz;
+      for (std::size_t p = 0; p < hw_sz; ++p) {
+        if (base_mask[dst_off + p] > 0.0f) clean_w[dst_off + p] = carry_global[src_off + p];
+      }
     }
   }
 }
@@ -80,6 +102,88 @@ struct PreparedWindow {
 
 }  // namespace
 
+std::vector<WindowRefSlice> slice_window_refs(std::size_t num_windows, std::span<const std::uint64_t> pic_masks,
+                                              std::span<const std::uint64_t> vid_masks, const RefCoordSpecs& ref_specs,
+                                              std::span<const float> ref_vid_rows, std::span<const float> ref_aud_rows,
+                                              int video_channels, int audio_channels) {
+  TELA_CHECK(pic_masks.size() == ref_specs.image_hw.size(), "magi2 windowed: pic mask count mismatch");
+  TELA_CHECK(vid_masks.size() == ref_specs.video_thw.size(), "magi2 windowed: vid mask count mismatch");
+  TELA_CHECK(ref_specs.audio_lengths.size() == ref_specs.audio_parents.size(),
+             "magi2 windowed: ref audio spec count mismatch");
+
+  std::vector<std::size_t> pic_offsets(pic_masks.size(), 0u);
+  std::vector<std::size_t> pic_sizes(pic_masks.size(), 0u);
+  std::size_t cur_v_off = 0u;
+  for (std::size_t i = 0; i < pic_masks.size(); ++i) {
+    pic_offsets[i] = cur_v_off;
+    const std::size_t sz = checked::mul(
+        checked::mul(static_cast<std::size_t>(ref_specs.image_hw[i][0]),
+                     static_cast<std::size_t>(ref_specs.image_hw[i][1])),
+        static_cast<std::size_t>(video_channels));
+    pic_sizes[i] = sz;
+    cur_v_off = checked::add(cur_v_off, sz);
+  }
+  std::vector<std::size_t> vid_offsets(vid_masks.size(), 0u);
+  std::vector<std::size_t> vid_sizes(vid_masks.size(), 0u);
+  for (std::size_t i = 0; i < vid_masks.size(); ++i) {
+    vid_offsets[i] = cur_v_off;
+    const std::size_t sz = checked::mul(
+        checked::mul(static_cast<std::size_t>(ref_specs.video_thw[i][0]),
+                     checked::mul(static_cast<std::size_t>(ref_specs.video_thw[i][1]),
+                                  static_cast<std::size_t>(ref_specs.video_thw[i][2]))),
+        static_cast<std::size_t>(video_channels));
+    vid_sizes[i] = sz;
+    cur_v_off = checked::add(cur_v_off, sz);
+  }
+  TELA_CHECK(cur_v_off == ref_vid_rows.size(), "magi2 windowed: ref_vid_rows size mismatch");
+
+  std::vector<std::size_t> aud_offsets(ref_specs.audio_lengths.size(), 0u);
+  std::vector<std::size_t> aud_sizes(ref_specs.audio_lengths.size(), 0u);
+  std::size_t cur_a_off = 0u;
+  for (std::size_t i = 0; i < ref_specs.audio_lengths.size(); ++i) {
+    aud_offsets[i] = cur_a_off;
+    const std::size_t sz = checked::mul(static_cast<std::size_t>(ref_specs.audio_lengths[i]),
+                                        static_cast<std::size_t>(audio_channels));
+    aud_sizes[i] = sz;
+    cur_a_off = checked::add(cur_a_off, sz);
+  }
+  TELA_CHECK(cur_a_off == ref_aud_rows.size(), "magi2 windowed: ref_aud_rows size mismatch");
+
+  std::vector<WindowRefSlice> slices(num_windows);
+  for (std::size_t wi = 0; wi < num_windows; ++wi) {
+    const int wi_i = static_cast<int>(wi);
+    WindowRefSlice& dst = slices[wi];
+    std::vector<int> vid_remap(vid_masks.size(), -1);
+    for (std::size_t i = 0; i < pic_masks.size(); ++i) {
+      if (!window::scope_includes(pic_masks[i], wi_i)) continue;
+      dst.pic_indices.push_back(i);
+      dst.ref_specs.image_hw.push_back(ref_specs.image_hw[i]);
+      dst.ref_vid_rows.insert(dst.ref_vid_rows.end(),
+                              ref_vid_rows.begin() + static_cast<std::ptrdiff_t>(pic_offsets[i]),
+                              ref_vid_rows.begin() + static_cast<std::ptrdiff_t>(pic_offsets[i] + pic_sizes[i]));
+    }
+    for (std::size_t i = 0; i < vid_masks.size(); ++i) {
+      if (!window::scope_includes(vid_masks[i], wi_i)) continue;
+      vid_remap[i] = static_cast<int>(dst.vid_indices.size());
+      dst.vid_indices.push_back(i);
+      dst.ref_specs.video_thw.push_back(ref_specs.video_thw[i]);
+      dst.ref_vid_rows.insert(dst.ref_vid_rows.end(),
+                              ref_vid_rows.begin() + static_cast<std::ptrdiff_t>(vid_offsets[i]),
+                              ref_vid_rows.begin() + static_cast<std::ptrdiff_t>(vid_offsets[i] + vid_sizes[i]));
+    }
+    for (std::size_t i = 0; i < ref_specs.audio_lengths.size(); ++i) {
+      const int parent = ref_specs.audio_parents[i];
+      if (parent >= 0 && vid_remap[static_cast<std::size_t>(parent)] < 0) continue;
+      dst.ref_specs.audio_lengths.push_back(ref_specs.audio_lengths[i]);
+      dst.ref_specs.audio_parents.push_back(parent >= 0 ? vid_remap[static_cast<std::size_t>(parent)] : -1);
+      dst.ref_aud_rows.insert(dst.ref_aud_rows.end(),
+                              ref_aud_rows.begin() + static_cast<std::ptrdiff_t>(aud_offsets[i]),
+                              ref_aud_rows.begin() + static_cast<std::ptrdiff_t>(aud_offsets[i] + aud_sizes[i]));
+    }
+  }
+  return slices;
+}
+
 WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req, Arena& step_arena,
                                              Arena& sampler_arena,
                                              FunctionRef<void(int step, int steps, double step_ms)> on_step,
@@ -90,6 +194,8 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
   TELA_CHECK(req.windows.size() == req.plan->windows.size(), "magi2 windowed: window input count mismatch");
   TELA_CHECK(req.sched.video_ts.size() >= 2u && req.sched.audio_ts.size() == req.sched.video_ts.size(),
              "magi2 windowed: invalid dual-shift schedule");
+  TELA_CHECK(std::isfinite(req.prefix_noise_aug) && req.prefix_noise_aug >= 0.0f && req.prefix_noise_aug <= 0.5f,
+             "magi2 windowed: prefix_noise_aug must be finite and in [0, 0.5]");
 
   const Config& cfg = *req.cfg;
   const int v_ch = cfg.video_in_channels;
@@ -113,6 +219,12 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
   const int eff_steps = static_cast<int>(req.sched.video_ts.size()) - 1;
   const int seq_steps = std::clamp(req.win_sched.seq_steps, 0, eff_steps);
   const bool need_uncond = req.cfg_scale > 1.0f;
+  const bool has_base_v_mask = !req.clean_vid.empty() && !req.mask_vid.empty();
+  const bool has_base_a_mask = !req.clean_aud.empty() && !req.mask_aud.empty();
+  const bool need_prefix_aug = (seq_steps > 0 && req.prefix_noise_aug > 0.0f);
+  const bool need_v_mask_buf = (seq_steps > 0 || has_base_v_mask);
+  const bool need_a_mask_buf = (req.n_audio > 0) && (seq_steps > 0 || has_base_a_mask);
+
   const std::size_t num_windows = req.plan->windows.size();
   const int win_t = req.plan->windows[0].video_len;
   const int win_a = req.plan->windows[0].audio_len;
@@ -122,7 +234,6 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
 
   std::vector<PreparedWindow> prep(num_windows);
   int max_total_rows = 0;
-  std::array<int, 3> max_ws_sizes{};
   std::size_t max_vid_all_elems = win_v_elems;
   std::size_t max_aud_all_elems = win_a_elems;
   std::size_t max_text_elems = 0;
@@ -141,10 +252,7 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
     TELA_CHECK(static_cast<int>(pw.coords.size()) == pw.mperm.total_rows,
                "magi2 windowed: multimodal coords count mismatch");
 
-    if (pw.mperm.total_rows > max_total_rows) {
-      max_total_rows = pw.mperm.total_rows;
-      max_ws_sizes = pw.mperm.sizes;
-    }
+    max_total_rows = std::max(max_total_rows, pw.mperm.total_rows);
     max_vid_all_elems = std::max(
         max_vid_all_elems,
         checked::mul(static_cast<std::size_t>(v_ch), static_cast<std::size_t>(win_n_video + pw.n_ref_video)));
@@ -158,10 +266,7 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
       pw.coords_uncond =
           build_multimodal_coords({win_t, req.lat_h, req.lat_w}, req.fps, win_a, wi_in.l_text_uncond, {}, 0,
                                   k_vae_temporal_stride, k_audio_latent_fps_rope, k_time_pos_fps, t_off_sec);
-      if (pw.mperm_uncond.total_rows > max_total_rows) {
-        max_total_rows = pw.mperm_uncond.total_rows;
-        max_ws_sizes = pw.mperm_uncond.sizes;
-      }
+      max_total_rows = std::max(max_total_rows, pw.mperm_uncond.total_rows);
       max_uncond_text_elems = std::max(max_uncond_text_elems, wi_in.uncond_text_feats.size());
     }
   }
@@ -174,7 +279,9 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
     return cur;
   };
   const std::size_t o_vid_lat = take(win_v_elems * sizeof(float));
-  const std::size_t o_vid_eval = take(win_v_elems * sizeof(float));
+  const std::size_t o_vid_eval = need_prefix_aug ? take(win_v_elems * sizeof(float)) : 0u;
+  const std::size_t o_noise_vid = need_prefix_aug ? take(win_v_elems * sizeof(float)) : 0u;
+  const std::size_t o_carry_mask_vid = need_prefix_aug ? take(win_v_elems * sizeof(float)) : 0u;
   const std::size_t o_vid_rows = take(max_vid_all_elems * sizeof(float));
   const std::size_t o_v_vid_rows = take(max_vid_all_elems * sizeof(float));
   const std::size_t o_v_vid_lat = take(win_v_elems * sizeof(float));
@@ -194,14 +301,16 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
       need_uncond ? take(static_cast<std::size_t>(max_total_rows) * sizeof(std::int32_t)) : 0u;
   const std::size_t o_uncond_inv_perm =
       need_uncond ? take(static_cast<std::size_t>(max_total_rows) * sizeof(std::int32_t)) : 0u;
-  const std::size_t o_clean_vid = take(win_v_elems * sizeof(float));
-  const std::size_t o_mask_vid = take(win_v_elems * sizeof(float));
-  const std::size_t o_clean_aud = take(win_a_elems * sizeof(float));
-  const std::size_t o_mask_aud = take(win_a_elems * sizeof(float));
-  ensure_arena(step_arena, checked::round_up(off, 256u));
+  const std::size_t o_clean_vid = need_v_mask_buf ? take(win_v_elems * sizeof(float)) : 0u;
+  const std::size_t o_mask_vid = need_v_mask_buf ? take(win_v_elems * sizeof(float)) : 0u;
+  const std::size_t o_clean_aud = need_a_mask_buf ? take(win_a_elems * sizeof(float)) : 0u;
+  const std::size_t o_mask_aud = need_a_mask_buf ? take(win_a_elems * sizeof(float)) : 0u;
+  step_arena.ensure(checked::round_up(off, 256u));
 
   auto* d_vid_lat = reinterpret_cast<float*>(step_arena.at(o_vid_lat));
-  auto* d_vid_eval = reinterpret_cast<float*>(step_arena.at(o_vid_eval));
+  auto* d_vid_eval = need_prefix_aug ? reinterpret_cast<float*>(step_arena.at(o_vid_eval)) : nullptr;
+  auto* d_noise_vid = need_prefix_aug ? reinterpret_cast<float*>(step_arena.at(o_noise_vid)) : nullptr;
+  auto* d_carry_mask_vid = need_prefix_aug ? reinterpret_cast<float*>(step_arena.at(o_carry_mask_vid)) : nullptr;
   auto* d_vid_rows = reinterpret_cast<float*>(step_arena.at(o_vid_rows));
   auto* d_v_vid_rows = reinterpret_cast<float*>(step_arena.at(o_v_vid_rows));
   auto* d_v_vid_lat = reinterpret_cast<float*>(step_arena.at(o_v_vid_lat));
@@ -219,13 +328,26 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
   auto* d_uncond_coords = need_uncond ? reinterpret_cast<float*>(step_arena.at(o_uncond_coords)) : nullptr;
   auto* d_uncond_perm = need_uncond ? reinterpret_cast<std::int32_t*>(step_arena.at(o_uncond_perm)) : nullptr;
   auto* d_uncond_inv_perm = need_uncond ? reinterpret_cast<std::int32_t*>(step_arena.at(o_uncond_inv_perm)) : nullptr;
-  auto* d_clean_vid = reinterpret_cast<float*>(step_arena.at(o_clean_vid));
-  auto* d_mask_vid = reinterpret_cast<float*>(step_arena.at(o_mask_vid));
-  auto* d_clean_aud = win_a_elems > 0u ? reinterpret_cast<float*>(step_arena.at(o_clean_aud)) : nullptr;
-  auto* d_mask_aud = win_a_elems > 0u ? reinterpret_cast<float*>(step_arena.at(o_mask_aud)) : nullptr;
+  auto* d_clean_vid = need_v_mask_buf ? reinterpret_cast<float*>(step_arena.at(o_clean_vid)) : nullptr;
+  auto* d_mask_vid = need_v_mask_buf ? reinterpret_cast<float*>(step_arena.at(o_mask_vid)) : nullptr;
+  auto* d_clean_aud = need_a_mask_buf ? reinterpret_cast<float*>(step_arena.at(o_clean_aud)) : nullptr;
+  auto* d_mask_aud = need_a_mask_buf ? reinterpret_cast<float*>(step_arena.at(o_mask_aud)) : nullptr;
 
   const bool want_spark = req.spark && req.spark_topk > 0.0f && req.spark_topk < 1.0f;
-  req.dit->prepare_workspace(max_total_rows, max_total_rows, max_ws_sizes, want_spark);
+  std::vector<std::pair<int, std::array<int, 3>>> ws_shapes;
+  auto add_ws_shape = [&](int rows, std::array<int, 3> sz) {
+    for (const auto& s : ws_shapes) {
+      if (s.first == rows && s.second == sz) return;
+    }
+    ws_shapes.emplace_back(rows, sz);
+  };
+  for (const PreparedWindow& pw : prep) {
+    add_ws_shape(pw.mperm.total_rows, pw.mperm.sizes);
+    if (need_uncond) add_ws_shape(pw.mperm_uncond.total_rows, pw.mperm_uncond.sizes);
+  }
+  for (const auto& [rows, sz] : ws_shapes) {
+    req.dit->prepare_workspace(rows, rows, sz, want_spark);
+  }
 
   PinnedUploader stage("magi2_window_stage");
   std::vector<float> raw_t_h(static_cast<std::size_t>(max_total_rows), 0.0f);
@@ -260,6 +382,51 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
     }
   };
 
+  auto run_dit_step = [&](const PreparedWindow& pw, const window::Span& sp, window::PinSpan pin_v,
+                          window::PinSpan pin_a, bool is_uncond, const float* x_vid_src, const float* x_aud_src,
+                          float* v_vid_out, float* v_aud_out, float sigma_v, std::uint64_t skip_layer_mask) {
+    const int cur_total_rows = is_uncond ? pw.mperm_uncond.total_rows : pw.mperm.total_rows;
+    const std::array<int, 3> cur_sizes = is_uncond ? pw.mperm_uncond.sizes : pw.mperm.sizes;
+    tela::magi2::ops::patchify_video(x_vid_src, d_vid_rows, v_ch, win_t, req.lat_h, req.lat_w, v_ch, stream);
+    const bool use_ref_aud = !is_uncond && pw.n_ref_audio > 0;
+    if (use_ref_aud && win_a_elems > 0u) {
+      CUDA_CHECK(cudaMemcpyAsync(d_aud_rows, x_aud_src, win_a_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    }
+
+    ForwardInput fwd{};
+    fwd.video_rows_f32 = d_vid_rows;
+    fwd.audio_rows_f32 = use_ref_aud ? d_aud_rows : x_aud_src;
+    fwd.text_rows_bf16 = is_uncond ? d_uncond_text : d_text;
+    fwd.coords_f32 = is_uncond ? d_uncond_coords : d_coords;
+    fwd.raw_t_f32 = d_raw_t;
+    fwd.perm = is_uncond ? d_uncond_perm : d_perm;
+    fwd.inv_perm = is_uncond ? d_uncond_inv_perm : d_inv_perm;
+    fwd.video_out_f32 = d_v_vid_rows;
+    fwd.audio_out_f32 = use_ref_aud ? d_v_aud_rows : v_aud_out;
+    fwd.total_rows = cur_total_rows;
+    fwd.valid_rows = cur_total_rows;
+    fwd.main_video_rows = win_n_video;
+    fwd.sizes = cur_sizes;
+    fwd.fps_mode = (req.fps == 25.0f) ? 25 : 12;
+    fwd.sigma = sigma_v;
+    fwd.spark_enabled = req.spark;
+    fwd.spark_topk = req.spark_topk;
+    fwd.skip_layer_mask = skip_layer_mask;
+    fwd.is_window_rope_global = req.is_window_rope_global;
+    fwd.window_rope_origin = req.is_window_rope_global ? sp.rope_origin : 0.0;
+    fwd.pin_video_begin = pin_v.begin;
+    fwd.pin_video_end = pin_v.end;
+    fwd.pin_audio_begin = pin_a.begin;
+    fwd.pin_audio_end = pin_a.end;
+    req.dit->forward(fwd, stream);
+
+    tela::magi2::ops::unpatchify_video(d_v_vid_rows, v_vid_out, v_ch, win_t, req.lat_h, req.lat_w, v_ch, stream);
+    if (use_ref_aud && win_a_elems > 0u) {
+      CUDA_CHECK(cudaMemcpyAsync(v_aud_out, d_v_aud_rows, win_a_elems * sizeof(float), cudaMemcpyDeviceToDevice,
+                                 stream));
+    }
+  };
+
   std::vector<float> init_v_global(req.init_vid_noise.begin(), req.init_vid_noise.end());
   std::vector<float> init_a_global(req.init_aud_noise.begin(), req.init_aud_noise.end());
   if (req.denoise < 1.0f && !req.init_clean_vid.empty() && !req.has_dub) {
@@ -279,9 +446,6 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
       (req.has_forced_audio && !req.clean_aud.empty()) ? std::vector<float>(req.clean_aud.begin(), req.clean_aud.end())
                                                        : std::vector<float>(total_a_elems, 0.0f);
 
-  const bool has_base_v_mask = !req.clean_vid.empty() && !req.mask_vid.empty();
-  const bool has_base_a_mask = !req.clean_aud.empty() && !req.mask_aud.empty();
-
   WindowedSamplingResult result{};
   result.step_ms.reserve(static_cast<std::size_t>(eff_steps));
 
@@ -292,15 +456,18 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
 
     std::vector<float> x_v_w(win_v_elems, 0.0f);
     std::vector<float> x_a_w(win_a_elems, 0.0f);
-    std::vector<float> noise_v_w(win_v_elems, 0.0f);
+    std::vector<float> noise_v_w(need_prefix_aug ? win_v_elems : 0u, 0.0f);
+    std::vector<float> carry_mask_v_w(need_prefix_aug ? win_v_elems : 0u, 1.0f);
     std::vector<float> clean_v_w(win_v_elems, 0.0f);
     std::vector<float> mask_v_w(win_v_elems, 1.0f);
     std::vector<float> clean_a_w(win_a_elems, 0.0f);
     std::vector<float> mask_a_w(win_a_elems, 1.0f);
-    std::vector<float> eval_v_h(win_v_elems, 0.0f);
     std::vector<float> last_x0_v_w(win_v_elems, 0.0f);
     std::vector<float> last_x0_a_w(win_a_elems, 0.0f);
 
+    std::vector<double> phase1_step_ms(static_cast<std::size_t>(seq_steps), 0.0);
+    int completed_phase1_work = 0;
+    const int total_phase1_work = static_cast<int>(num_windows) * seq_steps;
     int owned_v = 0;
     int owned_a = 0;
 
@@ -315,8 +482,6 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
 
       window::copy_span(init_v_global.data(), req.lat_t, sp.video_begin, x_v_w.data(), win_t, 0, win_t, v_ch, hw,
                         window::LatentLayout::c_t_hw);
-      window::copy_span(req.init_vid_noise.data(), req.lat_t, sp.video_begin, noise_v_w.data(), win_t, 0, win_t, v_ch,
-                        hw, window::LatentLayout::c_t_hw);
       if (win_a > 0) {
         window::copy_span(init_a_global.data(), req.n_audio, sp.audio_begin, x_a_w.data(), win_a, 0, win_a, a_ch, 1,
                           window::LatentLayout::t_c);
@@ -331,9 +496,20 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
         std::fill(clean_v_w.begin(), clean_v_w.end(), 0.0f);
         std::fill(mask_v_w.begin(), mask_v_w.end(), 1.0f);
       }
+
+      if (need_prefix_aug && !pin_v.empty()) {
+        window::copy_span(req.init_vid_noise.data(), req.lat_t, sp.video_begin, noise_v_w.data(), win_t, 0, win_t, v_ch,
+                          hw, window::LatentLayout::c_t_hw);
+        build_carry_only_video_mask(carry_mask_v_w.data(), has_base_v_mask ? mask_v_w.data() : nullptr,
+                                    req.pinned_lat_frames, sp.video_begin, win_t, hw, v_ch, pin_v);
+        stage.upload(d_noise_vid, noise_v_w.data(), win_v_elems * sizeof(float), stream);
+        stage.upload(d_carry_mask_vid, carry_mask_v_w.data(), win_v_elems * sizeof(float), stream);
+      }
+
       if (!pin_v.empty()) {
-        window::copy_span(carry_v_global.data(), req.lat_t, sp.video_begin + pin_v.begin, clean_v_w.data(), win_t,
-                          pin_v.begin, pin_v.len(), v_ch, hw, window::LatentLayout::c_t_hw);
+        copy_carry_preserving_base(carry_v_global.data(), req.lat_t, sp.video_begin + pin_v.begin, clean_v_w.data(),
+                                   has_base_v_mask ? mask_v_w.data() : nullptr, win_t, pin_v.begin, pin_v.len(), v_ch,
+                                   hw);
         zero_video_mask_span(mask_v_w.data(), win_t, hw, v_ch, pin_v);
       }
 
@@ -372,9 +548,8 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
       auto eval_velocity = [&](const VelocityEval& ev) {
         const bool is_uncond = (ev.branch == EvalBranch::uncond);
         const int cur_total_rows = is_uncond ? pw.mperm_uncond.total_rows : pw.mperm.total_rows;
-        const std::array<int, 3> cur_sizes = is_uncond ? pw.mperm_uncond.sizes : pw.mperm.sizes;
         const float sigma_pin =
-            (!pin_v.empty() && req.prefix_noise_aug > 0.0f) ? std::min(req.prefix_noise_aug, ev.sigma_v) : 0.0f;
+            (need_prefix_aug && !pin_v.empty()) ? std::min(req.prefix_noise_aug, ev.sigma_v) : 0.0f;
 
         for (int t = 0; t < win_t; ++t) {
           float rt = ev.sigma_v;
@@ -395,53 +570,14 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
         stage.upload(d_raw_t, raw_t_h.data(), static_cast<std::size_t>(cur_total_rows) * sizeof(float), stream);
 
         const float* x_vid_src = ev.x_vid;
-        if (!pin_v.empty() && sigma_pin > 0.0f) {
-          stage.download(eval_v_h.data(), ev.x_vid, win_v_elems * sizeof(float), stream);
-          blend_prefix_noise_video(clean_v_w.data(), noise_v_w.data(), eval_v_h.data(), win_t, hw, v_ch, pin_v,
-                                   sigma_pin);
-          stage.upload(d_vid_eval, eval_v_h.data(), win_v_elems * sizeof(float), stream);
+        if (need_prefix_aug && !pin_v.empty() && sigma_pin > 0.0f) {
+          model::steps::mask_input(ev.x_vid, d_noise_vid, d_clean_vid, d_carry_mask_vid, d_vid_eval, win_v_elems,
+                                   win_v_elems, 1.0f - sigma_pin, 1.0f, stream);
           x_vid_src = d_vid_eval;
         }
 
-        tela::magi2::ops::patchify_video(x_vid_src, d_vid_rows, v_ch, win_t, req.lat_h, req.lat_w, v_ch, stream);
-        const bool use_ref_aud = !is_uncond && pw.n_ref_audio > 0;
-        if (use_ref_aud && win_a_elems > 0u) {
-          CUDA_CHECK(cudaMemcpyAsync(d_aud_rows, ev.x_aud, win_a_elems * sizeof(float), cudaMemcpyDeviceToDevice,
-                                     stream));
-        }
-
-        ForwardInput fwd{};
-        fwd.video_rows_f32 = d_vid_rows;
-        fwd.audio_rows_f32 = use_ref_aud ? d_aud_rows : ev.x_aud;
-        fwd.text_rows_bf16 = is_uncond ? d_uncond_text : d_text;
-        fwd.coords_f32 = is_uncond ? d_uncond_coords : d_coords;
-        fwd.raw_t_f32 = d_raw_t;
-        fwd.perm = is_uncond ? d_uncond_perm : d_perm;
-        fwd.inv_perm = is_uncond ? d_uncond_inv_perm : d_inv_perm;
-        fwd.video_out_f32 = d_v_vid_rows;
-        fwd.audio_out_f32 = use_ref_aud ? d_v_aud_rows : ev.v_aud_out;
-        fwd.total_rows = cur_total_rows;
-        fwd.valid_rows = cur_total_rows;
-        fwd.main_video_rows = win_n_video;
-        fwd.sizes = cur_sizes;
-        fwd.fps_mode = (req.fps == 25.0f) ? 25 : 12;
-        fwd.sigma = ev.sigma_v;
-        fwd.spark_enabled = req.spark;
-        fwd.spark_topk = req.spark_topk;
-        fwd.skip_layer_mask = ev.skip_layer_mask;
-        fwd.is_window_rope_global = req.is_window_rope_global;
-        fwd.window_rope_origin = sp.rope_origin;
-        fwd.pin_video_begin = pin_v.begin;
-        fwd.pin_video_end = pin_v.end;
-        fwd.pin_audio_begin = pin_a.begin;
-        fwd.pin_audio_end = pin_a.end;
-        req.dit->forward(fwd, stream);
-
-        tela::magi2::ops::unpatchify_video(d_v_vid_rows, ev.v_vid_out, v_ch, win_t, req.lat_h, req.lat_w, v_ch, stream);
-        if (use_ref_aud && win_a_elems > 0u) {
-          CUDA_CHECK(cudaMemcpyAsync(ev.v_aud_out, d_v_aud_rows, win_a_elems * sizeof(float), cudaMemcpyDeviceToDevice,
-                                     stream));
-        }
+        run_dit_step(pw, sp, pin_v, pin_a, is_uncond, x_vid_src, ev.x_aud, ev.v_vid_out, ev.v_aud_out, ev.sigma_v,
+                     ev.skip_layer_mask);
 
         if (seq_steps < eff_steps && cur_step == seq_steps - 1 && ev.branch == EvalBranch::cond) {
           CUDA_CHECK(cudaMemcpyAsync(d_v_vid_lat, ev.v_vid_out, win_v_elems * sizeof(float), cudaMemcpyDeviceToDevice,
@@ -461,9 +597,12 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
 
       auto on_win_step = [&](int step, int, double ms) {
         cur_step = step + 1;
-        if (wi + 1u == num_windows) {
-          result.step_ms.push_back(ms);
-          if (on_step) on_step(step, eff_steps, ms);
+        if (step >= 0 && step < seq_steps) phase1_step_ms[static_cast<std::size_t>(step)] += ms;
+        ++completed_phase1_work;
+        if (on_step) {
+          const int reported_step =
+              std::min(seq_steps - 1, (completed_phase1_work * seq_steps - 1) / total_phase1_work);
+          on_step(reported_step, eff_steps, ms);
         }
       };
 
@@ -518,6 +657,8 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
       owned_v = std::max(owned_v, sp.video_begin + win_t);
       owned_a = std::max(owned_a, sp.audio_begin + win_a);
     }
+
+    result.step_ms.insert(result.step_ms.end(), phase1_step_ms.begin(), phase1_step_ms.end());
   }
 
   if (seq_steps < eff_steps) {
@@ -539,10 +680,10 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
     std::vector<float> x0_v_w(win_v_elems, 0.0f);
     std::vector<float> x0_a_w(win_a_elems, 0.0f);
     std::vector<float> prev_x0_v_w(win_v_elems, 0.0f);
-    std::vector<float> clean_v_w(win_v_elems, 0.0f);
-    std::vector<float> mask_v_w(win_v_elems, 1.0f);
-    std::vector<float> clean_a_w(win_a_elems, 0.0f);
-    std::vector<float> mask_a_w(win_a_elems, 1.0f);
+    std::vector<float> clean_v_w(has_base_v_mask ? win_v_elems : 0u, 0.0f);
+    std::vector<float> mask_v_w(has_base_v_mask ? win_v_elems : 0u, 1.0f);
+    std::vector<float> clean_a_w(has_base_a_mask ? win_a_elems : 0u, 0.0f);
+    std::vector<float> mask_a_w(has_base_a_mask ? win_a_elems : 0u, 1.0f);
 
     for (int step = seq_steps; step < eff_steps; ++step) {
       throw_if_cancelled(req.cancel_flag);
@@ -597,45 +738,13 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
         std::fill_n(raw_t_h.data() + win_n_video + win_a, pw.mperm.total_rows - win_n_video - win_a, 0.0f);
         stage.upload(d_raw_t, raw_t_h.data(), static_cast<std::size_t>(pw.mperm.total_rows) * sizeof(float), stream);
 
-        tela::magi2::ops::patchify_video(d_vid_lat, d_vid_rows, v_ch, win_t, req.lat_h, req.lat_w, v_ch, stream);
-        const bool use_ref_aud = pw.n_ref_audio > 0;
-        if (use_ref_aud && win_a_elems > 0u) {
-          CUDA_CHECK(cudaMemcpyAsync(d_aud_rows, d_aud_lat, win_a_elems * sizeof(float), cudaMemcpyDeviceToDevice,
-                                     stream));
-        }
+        run_dit_step(pw, sp, {}, {}, false, d_vid_lat, d_aud_lat, d_v_vid_lat, d_v_aud_lat, sv, 0u);
 
-        ForwardInput fwd{};
-        fwd.video_rows_f32 = d_vid_rows;
-        fwd.audio_rows_f32 = use_ref_aud ? d_aud_rows : d_aud_lat;
-        fwd.text_rows_bf16 = d_text;
-        fwd.coords_f32 = d_coords;
-        fwd.raw_t_f32 = d_raw_t;
-        fwd.perm = d_perm;
-        fwd.inv_perm = d_inv_perm;
-        fwd.video_out_f32 = d_v_vid_rows;
-        fwd.audio_out_f32 = use_ref_aud ? d_v_aud_rows : d_v_aud_lat;
-        fwd.total_rows = pw.mperm.total_rows;
-        fwd.valid_rows = pw.mperm.total_rows;
-        fwd.main_video_rows = win_n_video;
-        fwd.sizes = pw.mperm.sizes;
-        fwd.fps_mode = (req.fps == 25.0f) ? 25 : 12;
-        fwd.sigma = sv;
-        fwd.spark_enabled = req.spark;
-        fwd.spark_topk = req.spark_topk;
-        fwd.is_window_rope_global = req.is_window_rope_global;
-        fwd.window_rope_origin = sp.rope_origin;
-        req.dit->forward(fwd, stream);
-
-        tela::magi2::ops::unpatchify_video(d_v_vid_rows, d_v_vid_lat, v_ch, win_t, req.lat_h, req.lat_w, v_ch, stream);
         model::steps::velocity_to_x0(d_vid_lat, d_v_vid_lat, has_base_v_mask ? d_clean_vid : nullptr,
                                      has_base_v_mask ? d_mask_vid : nullptr, win_v_elems, sv, stream);
         stage.download(x0_v_w.data(), d_v_vid_lat, win_v_elems * sizeof(float), stream);
 
         if (win_a_elems > 0u) {
-          if (use_ref_aud) {
-            CUDA_CHECK(cudaMemcpyAsync(d_v_aud_lat, d_v_aud_rows, win_a_elems * sizeof(float), cudaMemcpyDeviceToDevice,
-                                       stream));
-          }
           model::steps::velocity_to_x0(d_aud_lat, d_v_aud_lat, has_base_a_mask ? d_clean_aud : nullptr,
                                        has_base_a_mask ? d_mask_aud : nullptr, win_a_elems, sa, stream);
           stage.download(x0_a_w.data(), d_v_aud_lat, win_a_elems * sizeof(float), stream);
