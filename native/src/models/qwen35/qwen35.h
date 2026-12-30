@@ -7,6 +7,7 @@
 #include <cuda_runtime_api.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -106,6 +107,7 @@ struct EncodeRequest {
   std::span<const std::int32_t> pos_t = {};
   std::span<const std::int32_t> pos_h = {};
   std::span<const std::int32_t> pos_w = {};
+  const std::atomic<bool>* cancel = nullptr;
 };
 
 struct EncodeResult {
@@ -130,6 +132,7 @@ class Encoder {
   int loaded_layers() const noexcept;  // dead-wiring-ok: Wave M1 public encoder API
   int default_feature_layer() const noexcept;  // dead-wiring-ok: Wave M1 public encoder API
   bool is_streamed() const noexcept;  // dead-wiring-ok: Wave M1 public encoder API
+  bool is_double_buffered() const noexcept;
   bool has_vision() const noexcept;  // dead-wiring-ok: public encoder capability check
   const seppia::text::Tokenizer* tokenizer() const noexcept;  // dead-wiring-ok: Wave M1 public encoder API
 
