@@ -1,6 +1,9 @@
 #include "common/gpu_support.h"
 #include "core/device_mesh.h"
 
+#include <barrier>
+#include <thread>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
@@ -135,6 +138,49 @@ void test_gather_in_place(const std::vector<int>& devices, int group) {
   require_gathered(recvs, n, "in place gather over " + std::to_string(n) + " in groups of " + std::to_string(mesh.group_size()));
 }
 
+void test_gather_threaded(const std::vector<int>& devices, int group) {
+  const DeviceMesh mesh = DeviceMesh::create(devices, group);
+  const int n = mesh.size();
+  std::vector<DeviceBuffer> sends, recvs;
+  sends.reserve(static_cast<std::size_t>(n));
+  recvs.reserve(static_cast<std::size_t>(n));
+  std::vector<const void*> send_ptrs;
+  std::vector<void*> recv_ptrs;
+  for (int rank = 0; rank < n; ++rank) {
+    sends.emplace_back(mesh.device_of(rank), k_shard_bytes);
+    recvs.emplace_back(mesh.device_of(rank), k_shard_bytes * static_cast<std::size_t>(n));
+    write_words(sends.back(), 0, k_words, pattern_of(rank));
+    send_ptrs.push_back(sends.back().get());
+    recv_ptrs.push_back(recvs.back().get());
+  }
+
+  std::barrier staged(n);
+  std::vector<std::string> failures(static_cast<std::size_t>(n));
+  std::vector<std::thread> drivers;
+  drivers.reserve(static_cast<std::size_t>(n));
+  for (int rank = 0; rank < n; ++rank) {
+    drivers.emplace_back([&, rank] {
+      try {
+        tela::gpu::gather_within_group(mesh, rank, send_ptrs, recv_ptrs, k_shard_bytes);
+        mesh.sync_rank(rank);
+        staged.arrive_and_wait();
+        tela::gpu::gather_between_groups(mesh, rank, recv_ptrs, k_shard_bytes);
+        mesh.sync_rank(rank);
+      } catch (const std::exception& e) {
+        failures[static_cast<std::size_t>(rank)] = e.what();
+        staged.arrive_and_drop();
+      }
+    });
+  }
+  for (std::thread& driver : drivers) driver.join();
+  for (int rank = 0; rank < n; ++rank) {
+    check::require(failures[static_cast<std::size_t>(rank)].empty(),
+                   "rank " + std::to_string(rank) + " threw: " + failures[static_cast<std::size_t>(rank)]);
+  }
+  require_gathered(recvs, n,
+                   "threaded gather over " + std::to_string(n) + " in groups of " + std::to_string(mesh.group_size()));
+}
+
 void test_gather_guards() {
   const DeviceMesh mesh = DeviceMesh::single(0);
   const DeviceBuffer send(0, k_shard_bytes);
@@ -180,6 +226,7 @@ int main() {
         if (n % group != 0) continue;
         test_gather(devices, group);
         test_gather_in_place(devices, group);
+        test_gather_threaded(devices, group);
       }
     }
     std::printf("core_device_mesh: gathered across meshes of 1..%d of %d visible devices\n", widest, visible);

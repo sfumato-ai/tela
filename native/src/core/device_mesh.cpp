@@ -35,6 +35,17 @@ bool enable_peer(int dst_device, int src_device) {
   return true;
 }
 
+template <typename Send>
+void check_gather(const DeviceMesh& mesh, int rank, std::span<Send> send, std::span<void* const> recv) {
+  const int n = mesh.size();
+  TELA_CHECK(n > 0, "gpu::gather: a mesh needs at least one device");
+  TELA_CHECK(rank >= 0 && rank < n, std::format("gpu::gather: rank {} is outside a mesh of {}", rank, n));
+  TELA_CHECK(static_cast<int>(send.size()) == n,
+             std::format("gpu::gather: send holds {} pointers for a mesh of {}", send.size(), n));
+  TELA_CHECK(static_cast<int>(recv.size()) == n,
+             std::format("gpu::gather: recv holds {} pointers for a mesh of {}", recv.size(), n));
+}
+
 }
 
 DeviceMesh DeviceMesh::create(std::span<const int> devices, int group_size) {
@@ -104,45 +115,51 @@ void DeviceMesh::sync() const {
   for (int rank = 0; rank < size(); ++rank) CUDA_CHECK(cudaStreamSynchronize(stream_of(rank)));
 }
 
+void DeviceMesh::sync_rank(int rank) const { CUDA_CHECK(cudaStreamSynchronize(stream_of(rank))); }
+
+void gather_within_group(const DeviceMesh& mesh, int rank, std::span<const void* const> send,
+                         std::span<void* const> recv, std::size_t shard_bytes) {
+  check_gather(mesh, rank, send, recv);
+  if (shard_bytes == 0) return;
+  const int k = mesh.group_size();
+  auto* out = static_cast<std::byte*>(recv[static_cast<std::size_t>(rank)]);
+  TELA_CHECK(out != nullptr, std::format("gpu::gather: rank {} has no receive buffer", rank));
+  for (int offset = 0; offset < k; ++offset) {
+    const int src = (rank / k) * k + offset;
+    const void* in = send[static_cast<std::size_t>(src)];
+    TELA_CHECK(in != nullptr, std::format("gpu::gather: rank {} has no send buffer", src));
+    std::byte* slot = out + static_cast<std::size_t>(src) * shard_bytes;
+    if (src == rank && static_cast<const void*>(slot) == in) continue;
+    CUDA_CHECK(cudaMemcpyPeerAsync(slot, mesh.device_of(rank), in, mesh.device_of(src), shard_bytes,
+                                   mesh.stream_of(rank)));
+  }
+}
+
+void gather_between_groups(const DeviceMesh& mesh, int rank, std::span<void* const> recv, std::size_t shard_bytes) {
+  check_gather(mesh, rank, recv, recv);
+  if (shard_bytes == 0 || mesh.group_count() == 1) return;
+  const int k = mesh.group_size();
+  const std::size_t span_bytes = static_cast<std::size_t>(k) * shard_bytes;
+  auto* out = static_cast<std::byte*>(recv[static_cast<std::size_t>(rank)]);
+  TELA_CHECK(out != nullptr, std::format("gpu::gather: rank {} has no receive buffer", rank));
+  for (int group = 0; group < mesh.group_count(); ++group) {
+    if (group == rank / k) continue;
+    const int src = group * k + rank % k;
+    void* peer = recv[static_cast<std::size_t>(src)];
+    TELA_CHECK(peer != nullptr, std::format("gpu::gather: rank {} has no receive buffer", src));
+    const std::size_t offset = static_cast<std::size_t>(group) * span_bytes;
+    CUDA_CHECK(cudaMemcpyPeerAsync(out + offset, mesh.device_of(rank), static_cast<std::byte*>(peer) + offset,
+                                   mesh.device_of(src), span_bytes, mesh.stream_of(rank)));
+  }
+}
+
 void all_gather(const DeviceMesh& mesh, std::span<const void* const> send, std::span<void* const> recv,
                 std::size_t shard_bytes) {
   const int n = mesh.size();
-  TELA_CHECK(n > 0, "gpu::all_gather: a mesh needs at least one device");
-  TELA_CHECK(static_cast<int>(send.size()) == n,
-             std::format("gpu::all_gather: send holds {} pointers for a mesh of {}", send.size(), n));
-  TELA_CHECK(static_cast<int>(recv.size()) == n,
-             std::format("gpu::all_gather: recv holds {} pointers for a mesh of {}", recv.size(), n));
-  if (shard_bytes == 0) return;
-
-  const int k = mesh.group_size();
-  for (int dst = 0; dst < n; ++dst) {
-    auto* out = static_cast<std::byte*>(recv[static_cast<std::size_t>(dst)]);
-    TELA_CHECK(out != nullptr, std::format("gpu::all_gather: rank {} has no receive buffer", dst));
-    for (int offset = 0; offset < k; ++offset) {
-      const int src = (dst / k) * k + offset;
-      const void* in = send[static_cast<std::size_t>(src)];
-      TELA_CHECK(in != nullptr, std::format("gpu::all_gather: rank {} has no send buffer", src));
-      std::byte* slot = out + static_cast<std::size_t>(src) * shard_bytes;
-      if (src == dst && static_cast<const void*>(slot) == in) continue;
-      CUDA_CHECK(cudaMemcpyPeerAsync(slot, mesh.device_of(dst), in, mesh.device_of(src), shard_bytes,
-                                     mesh.stream_of(dst)));
-    }
-  }
+  for (int rank = 0; rank < n; ++rank) gather_within_group(mesh, rank, send, recv, shard_bytes);
   mesh.sync();
   if (mesh.group_count() == 1) return;
-
-  const std::size_t span_bytes = static_cast<std::size_t>(k) * shard_bytes;
-  for (int dst = 0; dst < n; ++dst) {
-    auto* out = static_cast<std::byte*>(recv[static_cast<std::size_t>(dst)]);
-    for (int group = 0; group < mesh.group_count(); ++group) {
-      if (group == dst / k) continue;
-      const int src = group * k + dst % k;
-      const std::size_t offset = static_cast<std::size_t>(group) * span_bytes;
-      CUDA_CHECK(cudaMemcpyPeerAsync(out + offset, mesh.device_of(dst),
-                                     static_cast<std::byte*>(recv[static_cast<std::size_t>(src)]) + offset,
-                                     mesh.device_of(src), span_bytes, mesh.stream_of(dst)));
-    }
-  }
+  for (int rank = 0; rank < n; ++rank) gather_between_groups(mesh, rank, recv, shard_bytes);
   mesh.sync();
 }
 

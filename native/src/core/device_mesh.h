@@ -30,6 +30,7 @@ class DeviceMesh {
   bool fully_connected() const noexcept { return fully_connected_; }
 
   void sync() const;
+  void sync_rank(int rank) const;
 
  private:
   std::vector<int> devices_;
@@ -43,5 +44,11 @@ class DeviceMesh {
 // shards in rank order. A grouped mesh gathers inside a group first, then swaps whole group spans.
 void all_gather(const DeviceMesh& mesh, std::span<const void* const> send, std::span<void* const> recv,
                 std::size_t shard_bytes);
+
+// One rank's share of the same gather, for a caller that drives each rank from its own thread. A
+// barrier over every rank has to sit between the two calls, since the second reads the first's writes.
+void gather_within_group(const DeviceMesh& mesh, int rank, std::span<const void* const> send,
+                         std::span<void* const> recv, std::size_t shard_bytes);
+void gather_between_groups(const DeviceMesh& mesh, int rank, std::span<void* const> recv, std::size_t shard_bytes);
 
 }
