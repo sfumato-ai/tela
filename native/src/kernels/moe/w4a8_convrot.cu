@@ -1,4 +1,5 @@
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/launch.cuh"
@@ -18,6 +19,7 @@ namespace tela::kernels::moe {
 namespace {
 
 using linear::asym_w4a8::store_bf16_pair;
+using linear::asym_w4a8::store_bf16_pair_aligned;
 using linear::asym_w4a8::swizzle64_chunk;
 
 constexpr int k_bk = 64;
@@ -333,14 +335,12 @@ wgemm_down_asym_i8_kernel(const std::int8_t* __restrict__ act_i8, const float* _
       if (ks + 1 < k_steps) __syncthreads();
     }
 
-  const bool down_aligned4 = ((hidden & 1) == 0) && ((reinterpret_cast<std::uintptr_t>(down_out) & 3u) == 0u);
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       const int gn0 = n0 + wn * 32 + nt * 8 + c2;
       if (gn0 >= hidden) continue;
-      const bool has_second = (gn0 + 1 < hidden);
       const float sc0 = __ldg(sc_exp + gn0);
-      const float sc1 = has_second ? __ldg(sc_exp + gn0 + 1) : 0.0f;
+      const float sc1 = __ldg(sc_exp + gn0 + 1);
 #pragma unroll
       for (int mt = 0; mt < k_mt; ++mt) {
         const int r0 = wm * (k_mt * 16) + mt * 16 + grp;
@@ -349,15 +349,15 @@ wgemm_down_asym_i8_kernel(const std::int8_t* __restrict__ act_i8, const float* _
           const float as = __ldg(act_scale + pb + r0);
           const int dst_row = work.pair_dst[pb + r0];
           __nv_bfloat16* dst = down_out + static_cast<std::size_t>(dst_row) * hidden + gn0;
-          store_bf16_pair(dst, static_cast<float>(acc[mt][nt][0]) * as * sc0,
-                          static_cast<float>(acc[mt][nt][1]) * as * sc1, has_second, down_aligned4);
+          store_bf16_pair_aligned(dst, static_cast<float>(acc[mt][nt][0]) * as * sc0,
+                                  static_cast<float>(acc[mt][nt][1]) * as * sc1);
         }
         if (r1 < n_rows) {
           const float as = __ldg(act_scale + pb + r1);
           const int dst_row = work.pair_dst[pb + r1];
           __nv_bfloat16* dst = down_out + static_cast<std::size_t>(dst_row) * hidden + gn0;
-          store_bf16_pair(dst, static_cast<float>(acc[mt][nt][2]) * as * sc0,
-                          static_cast<float>(acc[mt][nt][3]) * as * sc1, has_second, down_aligned4);
+          store_bf16_pair_aligned(dst, static_cast<float>(acc[mt][nt][2]) * as * sc0,
+                                  static_cast<float>(acc[mt][nt][3]) * as * sc1);
         }
       }
     }
@@ -390,7 +390,8 @@ void validate_asym_up_shape(const AsymW4A8Expert& expert, const seppia::weights:
 }
 
 void validate_asym_down_shape(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& s, const char* tag) {
-  TELA_CHECK(s.hidden > 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0, std::string(tag) + ": invalid shape");
+  TELA_CHECK(s.hidden > 0 && (s.hidden % 2) == 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0,
+             std::string(tag) + ": invalid shape");
   TELA_CHECK((s.inter % 32) == 0 && expert.group_size > 0 && (expert.group_size % 16) == 0 &&
                  (s.inter % expert.group_size) == 0,
              std::string(tag) + ": invalid inter/group_size alignment");
@@ -403,7 +404,7 @@ void validate_asym_down_shape(const AsymW4A8Expert& expert, const seppia::weight
 
 std::size_t asym_w4a8_up_unpacked_bytes(const seppia::weights::MoeShape& shape) noexcept {
   if (shape.experts <= 0 || shape.inter <= 0 || shape.hidden <= 0) return 0u;
-  return tela::round_up(static_cast<std::size_t>(shape.experts) * static_cast<std::size_t>(2 * shape.inter) *
+  return tela::round_up(static_cast<std::size_t>(shape.experts) * (std::size_t{2} * static_cast<std::size_t>(shape.inter)) *
                             static_cast<std::size_t>(shape.hidden),
                         std::size_t{256});
 }
@@ -422,7 +423,9 @@ std::size_t asym_w4a8_up_act_workspace_bytes(const seppia::weights::MoeShape& sh
 
 std::size_t asym_w4a8_down_act_workspace_bytes(const seppia::weights::MoeShape& shape, int tokens) noexcept {
   if (tokens <= 0 || shape.top_k <= 0 || shape.inter <= 0) return 0u;
-  return tela::round_up(linear::int8::coded_bytes(linear::Input::plain, tokens * shape.top_k, shape.inter),
+  const std::size_t pairs = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.top_k);
+  if (pairs > static_cast<std::size_t>(std::numeric_limits<int>::max())) return 0u;
+  return tela::round_up(linear::int8::coded_bytes(linear::Input::plain, static_cast<int>(pairs), shape.inter),
                         std::size_t{256});
 }
 
@@ -474,11 +477,13 @@ void wgemm_up_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::int
   TELA_CHECK(!tela::overlaps(x, x_bytes, act, act_bytes), "moe::wgemm_up_asym_w4a8_preunpacked: x overlaps act");
 
   const std::size_t q_bytes = asym_w4a8_up_act_workspace_bytes(s, tokens);
+  const std::size_t w_bytes = asym_w4a8_up_unpacked_bytes(s);
   TELA_CHECK(act_ws != nullptr && act_ws_bytes >= q_bytes,
              "moe::wgemm_up_asym_w4a8_preunpacked: insufficient activation workspace");
   TELA_CHECK(is_aligned16(act_ws), "moe::wgemm_up_asym_w4a8_preunpacked: act_ws must be 16-byte aligned");
-  TELA_CHECK(!tela::overlaps(act_ws, q_bytes, x, x_bytes) && !tela::overlaps(act_ws, q_bytes, act, act_bytes),
-             "moe::wgemm_up_asym_w4a8_preunpacked: act_ws overlaps x or act");
+  TELA_CHECK(!tela::overlaps(act_ws, q_bytes, x, x_bytes) && !tela::overlaps(act_ws, q_bytes, act, act_bytes) &&
+                 !tela::overlaps(act_ws, q_bytes, w13_i8, w_bytes) && !tela::overlaps(act, act_bytes, w13_i8, w_bytes),
+             "moe::wgemm_up_asym_w4a8_preunpacked: buffer overlap detected");
 
   const bool use_rot = (expert.convrot_groupsize == linear::convrot::k_group_size);
   std::int8_t* x_i8 = nullptr;
@@ -521,10 +526,10 @@ void wgemm_down_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::i
              "moe::wgemm_down_asym_w4a8_preunpacked: null pointer");
   TELA_CHECK(work.tiles_n != nullptr && work.tiles != nullptr && work.pair_dst != nullptr,
              "moe::wgemm_down_asym_w4a8_preunpacked: null RouteWork pointer");
-  TELA_CHECK(is_aligned16(act) && is_aligned16(w2_i8),
-             "moe::wgemm_down_asym_w4a8_preunpacked: act and w2_i8 must be 16-byte aligned");
+  TELA_CHECK(is_aligned16(act) && is_aligned16(w2_i8) && (reinterpret_cast<std::uintptr_t>(down) & 3u) == 0u,
+             "moe::wgemm_down_asym_w4a8_preunpacked: act/w2_i8 must be 16B aligned and down 4B aligned");
 
-  const int pairs = tokens * s.top_k;
+  const int pairs = checked::narrow<int>(checked::mul(tokens, s.top_k));
   const std::size_t act_bytes =
       static_cast<std::size_t>(pairs) * static_cast<std::size_t>(s.inter) * sizeof(__nv_bfloat16);
   const std::size_t down_bytes =
@@ -533,11 +538,13 @@ void wgemm_down_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::i
              "moe::wgemm_down_asym_w4a8_preunpacked: act overlaps down");
 
   const std::size_t q_bytes = asym_w4a8_down_act_workspace_bytes(s, tokens);
+  const std::size_t w_bytes = asym_w4a8_down_unpacked_bytes(s);
   TELA_CHECK(act_ws != nullptr && act_ws_bytes >= q_bytes,
              "moe::wgemm_down_asym_w4a8_preunpacked: insufficient activation workspace");
   TELA_CHECK(is_aligned16(act_ws), "moe::wgemm_down_asym_w4a8_preunpacked: act_ws must be 16-byte aligned");
-  TELA_CHECK(!tela::overlaps(act_ws, q_bytes, act, act_bytes) && !tela::overlaps(act_ws, q_bytes, down, down_bytes),
-             "moe::wgemm_down_asym_w4a8_preunpacked: act_ws overlaps act or down");
+  TELA_CHECK(!tela::overlaps(act_ws, q_bytes, act, act_bytes) && !tela::overlaps(act_ws, q_bytes, down, down_bytes) &&
+                 !tela::overlaps(act_ws, q_bytes, w2_i8, w_bytes) && !tela::overlaps(down, down_bytes, w2_i8, w_bytes),
+             "moe::wgemm_down_asym_w4a8_preunpacked: buffer overlap detected");
 
   const bool use_rot = (expert.convrot_groupsize == linear::convrot::k_group_size);
   std::int8_t* act_i8 = nullptr;
@@ -599,7 +606,7 @@ void wgemm_down_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* act
   TELA_CHECK(workspace != nullptr && ws_bytes >= need, "moe::wgemm_down_asym_w4a8: insufficient workspace");
   TELA_CHECK(is_aligned16(workspace), "moe::wgemm_down_asym_w4a8: workspace must be 16-byte aligned");
 
-  const int pairs = tokens * s.top_k;
+  const int pairs = checked::narrow<int>(checked::mul(tokens, s.top_k));
   const std::size_t act_bytes =
       static_cast<std::size_t>(pairs) * static_cast<std::size_t>(s.inter) * sizeof(__nv_bfloat16);
   const std::size_t down_bytes =

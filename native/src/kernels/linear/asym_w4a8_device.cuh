@@ -32,11 +32,14 @@ __device__ __forceinline__ std::uint32_t swizzle64_chunk(int r, int c) {
   return static_cast<std::uint32_t>((r << 2) | (c ^ ((r >> 1) & 3)));
 }
 
+__device__ __forceinline__ void store_bf16_pair_aligned(__nv_bfloat16* dst, float v0, float v1) {
+  *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0, v1);
+}
+
 __device__ __forceinline__ void store_bf16_pair(__nv_bfloat16* dst, float v0, float v1, bool has_second,
                                                 bool aligned4) {
   if (has_second && aligned4) {
-    const __nv_bfloat162 packed = __floats2bfloat162_rn(v0, v1);
-    *reinterpret_cast<std::uint32_t*>(dst) = *reinterpret_cast<const std::uint32_t*>(&packed);
+    store_bf16_pair_aligned(dst, v0, v1);
   } else {
     dst[0] = __float2bfloat16_rn(v0);
     if (has_second) dst[1] = __float2bfloat16_rn(v1);

@@ -59,6 +59,7 @@ std::size_t quant_act_bytes(MoePath path, int rows, int cols, bool shared_exl3_s
   switch (path) {
     case MoePath::none:
     case MoePath::bf16_tc:
+    case MoePath::asym_w4a8:
       return 0;
     case MoePath::exl3_v2:
       return shared_exl3_suh ? tela::round_up(r * c * sizeof(std::uint16_t), k_align) : 0;
@@ -71,7 +72,6 @@ std::size_t quant_act_bytes(MoePath path, int rows, int cols, bool shared_exl3_s
       return tela::round_up(r * c, k_align) + tela::round_up(r * (c / 32u), k_align);
     case MoePath::fp8:
     case MoePath::int8:
-    case MoePath::asym_w4a8:
       return tela::round_up(r * c, k_align) + tela::round_up(r * sizeof(float), k_align);
     case MoePath::q8:
       return tela::round_up(r * c, k_align) + tela::round_up(r * (c / 32u) * 2u * sizeof(float), k_align);

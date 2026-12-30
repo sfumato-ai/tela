@@ -786,7 +786,7 @@ void run_measure_scratch(const fs::path& ckpt) {
               double(s25_d) / double(1u << 20), double(s25_d) / double(1u << 30),
               double(s25_s) / double(1u << 20), double(s25_s) / double(1u << 30),
               double(rb) / double(1u << 20));
-  require(s12_d <= std::size_t(4915) << 20, "482B scratch_bytes(30680) must be <= 4.8 GiB");
+  require(s12_d <= std::size_t(4608) << 20, "482B scratch_bytes(30680) must be <= 4.5 GiB");
   require(s25_d <= std::size_t(8704) << 20, "482B scratch_bytes(61360) must be <= 8.5 GiB");
   dit.release_all();
 }
