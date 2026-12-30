@@ -130,13 +130,25 @@ class Dit {
     std::array<std::vector<lora::Factors>, 3> mod_dn;
   };
 
+  struct RingKey {
+    std::uintptr_t pieces_ptr = 0;
+    std::uintptr_t arena_ptr = 0;
+    int slots = 0;
+    std::size_t slot_bytes = 0;
+    std::size_t piece_count = 0;
+    std::uint64_t tier_layout_hash = 0;
+    std::uintptr_t uploader_ptr = 0;
+
+    bool operator==(const RingKey&) const noexcept = default;
+  };
+
   void clear_graph() noexcept;
+  void clear_ring() noexcept;
   void release_arenas() noexcept;
   void ensure_sigma_slot();
   void ensure_spark_perm(int sparse_rows, cudaStream_t stream);
   GraphKey make_graph_key(const ForwardInput& in, cudaStream_t stream) const noexcept;
-  void execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ring>* ring_owner,
-                       cudaStream_t stream) const;
+  void execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream) const;
 
   DitWeights weights_;
   bool loaded_ = false;
@@ -155,6 +167,9 @@ class Dit {
   Arena sigma_arena_;
   Arena spark_perm_arena_;
   int spark_perm_rows_ = 0;
+  int ring_slots_ = 0;
+  std::unique_ptr<Ring> ring_;
+  std::optional<RingKey> ring_key_;
   std::vector<LayerLoras> layer_loras_;
   std::uint64_t lora_generation_ = 0;
 
