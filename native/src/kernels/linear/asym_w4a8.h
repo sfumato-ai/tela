@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kernels/linear/linear.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -58,6 +60,12 @@ struct Weight {
 static_assert(std::is_trivially_copyable_v<Weight>);
 
 std::size_t workspace_bytes(int m, const Weight& w) noexcept;
+
+void unpack_to_i8(const std::uint8_t* codes, const float* codebook, const std::uint8_t* s_rel, std::int8_t* out_i8,
+                  int total_rows, int cols, int group_size, int rows_per_expert, cudaStream_t stream);
+
+void multiply_i8_bf16(const Coded& x, const std::int8_t* w_i8, const float* w_scale, int rows, __nv_bfloat16* y,
+                      cudaStream_t stream);
 
 void multiply(const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y, void* workspace,
               std::size_t workspace_bytes, cudaStream_t stream);

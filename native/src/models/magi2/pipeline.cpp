@@ -533,7 +533,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       if (extras_.video_vae.empty()) {
         throw parse::ValidationError("magi2: I2V requires --video-vae for first-frame encoding", "video-vae");
       }
-      const std::vector<std::uint8_t> fitted = vae::fit_sheet(in.sheet, in.sheet_width, in.sheet_height, req.width, req.height);
+      const std::vector<std::uint8_t> fitted = vae::fit_cover(in.sheet, in.sheet_width, in.sheet_height, req.width, req.height);
       const std::size_t hw = static_cast<std::size_t>(req.width) * static_cast<std::size_t>(req.height);
       std::vector<float> rgb_chw(3u * hw);
       for (std::size_t i = 0; i < hw; ++i) {

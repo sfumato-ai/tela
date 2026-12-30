@@ -216,7 +216,7 @@ void run_dense_case(const seppia::gpu::Facts& sf, Rng& rng, DenseCaseKind kind, 
             std::string("expected supported: ") + case_name(kind));
 
     std::vector<__nv_bfloat16> x_h(sz(m, k));
-    if (kind == DenseCaseKind::int8_convrot) {
+    if (kind == DenseCaseKind::int8_convrot || kind == DenseCaseKind::asym_convrot) {
       // Pre-rotate uniform U(-1.5, 1.5) so post-ConvRot activations are bounded uniform (avoiding CLT crest-factor floor).
       std::vector<double> u(sz(m, k)), xr(sz(m, k));
       for (double& v : u) v = rng.uniform(-1.5, 1.5);

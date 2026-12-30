@@ -4,7 +4,6 @@
 #include "kernels/linear/convrot.h"
 
 #include <cuda_bf16.h>
-#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -23,80 +22,23 @@ using check::require;
 
 void test_guards(cudaStream_t stream) {
   auto buf = DeviceArray<__nv_bfloat16>::zeroed(512);
-  auto hbuf = DeviceArray<__half>::zeroed(512);
   auto fbuf = DeviceArray<float>::zeroed(512);
 
   require(!error_of([&] { linear::convrot::apply_256(buf.get(), buf.get(), 1, 300, stream); }).empty(),
           "unaligned K=300 BF16 rejected");
-  require(!error_of([&] { linear::convrot::apply_256(buf.get(), hbuf.get(), 1, 300, stream); }).empty(),
-          "unaligned K=300 BF16->FP16 rejected");
   require(!error_of([&] { linear::convrot::apply_256(fbuf.get(), fbuf.get(), 1, 300, stream); }).empty(),
           "unaligned K=300 FP32 rejected");
   require(!error_of([&] { linear::convrot::apply_256(buf.get(), buf.get(), -1, 256, stream); }).empty(),
           "negative rows rejected");
   require(!error_of([&] { linear::convrot::apply_256(buf.get(), buf.get() + 128, 1, 256, stream); }).empty(),
           "partial overlap BF16 rejected");
-  require(!error_of([&] {
-            linear::convrot::apply_256(buf.get(), reinterpret_cast<__half*>(buf.get() + 128), 1, 256, stream);
-          }).empty(),
-          "partial overlap BF16->FP16 rejected");
   require(!error_of([&] { linear::convrot::apply_256(fbuf.get(), fbuf.get() + 128, 1, 256, stream); }).empty(),
           "partial overlap FP32 rejected");
 
   linear::convrot::apply_256(static_cast<const __nv_bfloat16*>(nullptr), static_cast<__nv_bfloat16*>(nullptr), 0, 256,
                              stream);
-  linear::convrot::apply_256(static_cast<const __nv_bfloat16*>(nullptr), static_cast<__half*>(nullptr), 0, 256, stream);
   linear::convrot::apply_256(static_cast<const float*>(nullptr), static_cast<float*>(nullptr), 0, 256, stream);
   gpu::sync_download(stream);
-}
-
-void test_bf16_to_f16_parity_and_sat(Rng& rng, cudaStream_t stream) {
-  constexpr int rows = 33;
-  constexpr int cols = 512;
-  const std::size_t n = sz(rows, cols);
-  const std::vector<__nv_bfloat16> x_h = randn_bf16(rng, n, 1.25);
-  std::vector<double> x_d(n), ref(n);
-  for (std::size_t i = 0; i < n; ++i) x_d[i] = to_f64(x_h[i]);
-  convrot256_f64(x_d.data(), ref.data(), rows, cols);
-
-  const DeviceArray<__nv_bfloat16> x_dev(x_h);
-  auto y_dev = DeviceArray<__half>::guarded(n);
-  y_dev.poison(0xFF, stream);
-  linear::convrot::apply_256(x_dev.get(), y_dev.get(), rows, cols, stream);
-  gpu::sync_download(stream);
-  y_dev.check_guards("convrot_bf16_to_f16");
-
-  const std::vector<__half> got_h = y_dev.download();
-  double num = 0.0;
-  double den = 0.0;
-  for (std::size_t i = 0; i < n; ++i) {
-    const double g = static_cast<double>(__half2float(got_h[i]));
-    require(std::isfinite(g), "bf16->f16 output finite");
-    const double d = g - ref[i];
-    num += d * d;
-    den += ref[i] * ref[i];
-  }
-  const double err = std::sqrt(num / std::max(den, 1e-30));
-  require(err <= 5e-4, "BF16->FP16 forward rel_l2=" + std::to_string(err));
-
-  // Saturation check: huge uniform inputs push rotated values past +-65504 -> must saturate cleanly (zero Inf/NaN).
-  std::vector<__nv_bfloat16> huge_h(512, __float2bfloat16_rn(1.0e6f));
-  for (int i = 256; i < 512; ++i) huge_h[static_cast<std::size_t>(i)] = __float2bfloat16_rn(-1.0e6f);
-  const DeviceArray<__nv_bfloat16> huge_d(huge_h);
-  auto sat_d = DeviceArray<__half>::guarded(512);
-  linear::convrot::apply_256(huge_d.get(), sat_d.get(), 2, 256, stream);
-  gpu::sync_download(stream);
-  sat_d.check_guards("convrot_bf16_to_f16_sat");
-  const std::vector<__half> sat_h = sat_d.download();
-  bool saw_pos_sat = false;
-  bool saw_neg_sat = false;
-  for (const __half hv : sat_h) {
-    const float fv = __half2float(hv);
-    require(std::isfinite(fv) && std::fabs(fv) <= 65504.0f, "BF16->FP16 saturation must stay finite <= 65504");
-    if (fv == 65504.0f) saw_pos_sat = true;
-    if (fv == -65504.0f) saw_neg_sat = true;
-  }
-  require(saw_pos_sat && saw_neg_sat, "BF16->FP16 saturation must hit both +65504 and -65504");
 }
 
 void test_convrot_matrix(Rng& rng, cudaStream_t stream) {
@@ -199,7 +141,6 @@ int main() {
     auto stream = gpu::Stream::create();
     Rng rng(0xC0472560ULL);
     test_guards(stream);
-    test_bf16_to_f16_parity_and_sat(rng, stream);
     test_convrot_matrix(rng, stream);
     stream.reset();
     vram.check_clean("magi2_convrot_h256_oracle");

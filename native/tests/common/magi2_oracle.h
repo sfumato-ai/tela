@@ -165,18 +165,32 @@ inline TopkOracle fp64_moe_topk(const std::vector<float>& logits, const std::vec
   return out;
 }
 
+inline void quantize_row_i8_f64(double* row, int cols) noexcept {
+  double amax = 0.0;
+  for (int c = 0; c < cols; ++c) amax = std::max(amax, std::fabs(row[c]));
+  if (amax <= 0.0) return;
+  const double sc = amax / 127.0;
+  const double inv = 127.0 / amax;
+  for (int c = 0; c < cols; ++c) {
+    row[c] = std::clamp(std::nearbyint(row[c] * inv), -127.0, 127.0) * sc;
+  }
+}
+
 inline std::vector<double> fp64_moe_oracle(
     const std::vector<__nv_bfloat16>& x, const std::vector<std::int32_t>& idx,
     const std::vector<float>& wts, int tokens, int hidden, int inter, int top_k,
     const std::vector<std::vector<double>>& w13_by_expert,
     const std::vector<std::vector<double>>& w2_by_expert, seppia::weights::GateUpLayout layout,
     int convrot_groupsize = 0, bool mutate_swap_gate_up = false, bool mutate_drop_u_plus_1 = false,
-    bool mutate_drop_clamp = false) {
+    bool mutate_drop_clamp = false, bool quantize_act_i8 = false) {
   std::vector<double> x_in(sz(tokens, hidden));
   for (std::size_t i = 0; i < x.size(); ++i) x_in[i] = to_f64(x[i]);
   std::vector<double> x_use = x_in;
   if (convrot_groupsize == 256) {
     convrot256_f64(x_in.data(), x_use.data(), tokens, hidden);
+  }
+  if (quantize_act_i8) {
+    for (int t = 0; t < tokens; ++t) quantize_row_i8_f64(x_use.data() + sz(t, hidden), hidden);
   }
 
   std::vector<double> out(sz(tokens, hidden), 0.0);
@@ -205,10 +219,13 @@ inline std::vector<double> fp64_moe_oracle(
         act[static_cast<std::size_t>(i)] =
             static_cast<double>(__bfloat162float(__float2bfloat16_rn(static_cast<float>(av))));
       }
-      const double* act_ptr = act.data();
+      double* act_ptr = act.data();
       if (convrot_groupsize == 256) {
         convrot256_f64(act.data(), act_rot.data(), 1, inter);
         act_ptr = act_rot.data();
+      }
+      if (quantize_act_i8) {
+        quantize_row_i8_f64(act_ptr, inter);
       }
       for (int h = 0; h < hidden; ++h) {
         const double* w2r = w2.data() + sz(h, inter);

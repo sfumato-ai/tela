@@ -52,7 +52,7 @@ bool bf16_tc_format_supported(sw::QuantFormat fmt, sw::GateUpLayout layout, bool
   return true;
 }
 
-std::size_t quant_act_bytes(MoePath path, int rows, int cols, int convrot_groupsize, bool shared_exl3_suh) noexcept {
+std::size_t quant_act_bytes(MoePath path, int rows, int cols, bool shared_exl3_suh) noexcept {
   if (rows <= 0 || cols <= 0) return 0;
   const std::size_t r = static_cast<std::size_t>(rows);
   const std::size_t c = static_cast<std::size_t>(cols);
@@ -71,12 +71,10 @@ std::size_t quant_act_bytes(MoePath path, int rows, int cols, int convrot_groups
       return tela::round_up(r * c, k_align) + tela::round_up(r * (c / 32u), k_align);
     case MoePath::fp8:
     case MoePath::int8:
+    case MoePath::asym_w4a8:
       return tela::round_up(r * c, k_align) + tela::round_up(r * sizeof(float), k_align);
     case MoePath::q8:
       return tela::round_up(r * c, k_align) + tela::round_up(r * (c / 32u) * 2u * sizeof(float), k_align);
-    case MoePath::asym_w4a8:
-      return convrot_groupsize == linear::convrot::k_group_size ? tela::round_up(r * c * sizeof(__nv_bfloat16), k_align)
-                                                                : 0;
   }
   return 0;
 }
@@ -197,14 +195,26 @@ std::size_t all_quant_up_workspace_bytes(const smoe::LaunchConfig& config, const
                                          const sw::MoeShape& shape, int tokens) noexcept {
   const MoePath path = pick_up_path(config, expert, shape);
   const bool shared_suh = (expert.seppia.exl3_flags & sw::k_exl3_flag_shared_w13_suh) != 0u;
-  return quant_act_bytes(path, tokens, shape.hidden, expert.asym.convrot_groupsize, shared_suh);
+  std::size_t bytes = quant_act_bytes(path, tokens, shape.hidden, shared_suh);
+  if (path == MoePath::asym_w4a8 && tokens > 0) {
+    bytes += tela::round_up(static_cast<std::size_t>(shape.experts) * static_cast<std::size_t>(2 * shape.inter) *
+                                static_cast<std::size_t>(shape.hidden),
+                            k_align);
+  }
+  return bytes;
 }
 
 std::size_t all_quant_down_workspace_bytes(const smoe::LaunchConfig& config, const AllQuantExpert& expert,
                                            const sw::MoeShape& shape, int tokens) noexcept {
   const MoePath path = pick_down_path(config, expert, shape);
   const int pairs = (tokens > 0 && shape.top_k > 0) ? (tokens * shape.top_k) : 0;
-  return quant_act_bytes(path, pairs, shape.inter, expert.asym.convrot_groupsize, false);
+  std::size_t bytes = quant_act_bytes(path, pairs, shape.inter, false);
+  if (path == MoePath::asym_w4a8 && pairs > 0) {
+    bytes += tela::round_up(static_cast<std::size_t>(shape.experts) * static_cast<std::size_t>(shape.hidden) *
+                                static_cast<std::size_t>(shape.inter),
+                            k_align);
+  }
+  return bytes;
 }
 
 void wgemm_up_all_quant(const smoe::LaunchConfig& config, const AllQuantExpert& expert, const __nv_bfloat16* x,

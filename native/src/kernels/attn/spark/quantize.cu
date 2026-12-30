@@ -37,15 +37,19 @@ __global__ void __launch_bounds__(gather_threads)
     __shared__ float v_peak[4][head_dim];
     const int warp = tid >> 5, lane = tid & 31;
     float top[4] = {0.f, 0.f, 0.f, 0.f};
-    for (int i = warp; i < len; i += gather_warps) {
-      const int e = map_row(t0 + i, key_permutation, order, rows, video_tokens, h);
-      float x[4];
-      load_head_row(src.k, src.k_norm, src, e, h, lane, x);
-      *reinterpret_cast<uint2*>(staged_k + i * head_dim + 4 * lane) = pack_bf16x4(x);
-      float v[4];
-      unpack_bf16x4(l2::load_u32x2_cs(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane), v);
+    for (int i = warp; i < tile; i += gather_warps) {
+      if (i < len) {
+        const int e = map_row(t0 + i, key_permutation, order, rows, video_tokens, h);
+        float x[4];
+        load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+        *reinterpret_cast<uint2*>(staged_k + i * head_dim + 4 * lane) = pack_bf16x4(x);
+        float v[4];
+        unpack_bf16x4(l2::load_u32x2_cs(src.v + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane), v);
 #pragma unroll
-      for (int c = 0; c < 4; ++c) top[c] = fmaxf(top[c], fabsf(v[c]));
+        for (int c = 0; c < 4; ++c) top[c] = fmaxf(top[c], fabsf(v[c]));
+      } else {
+        *reinterpret_cast<uint2*>(staged_k + i * head_dim + 4 * lane) = make_uint2(0u, 0u);
+      }
     }
     if (warp < 4) {
 #pragma unroll
@@ -79,31 +83,35 @@ __global__ void __launch_bounds__(gather_threads)
   const int h = blockIdx.x, qb = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int t0 = qb * tile, len = min(tile, rows - t0);
-  for (int t = warp; t < len; t += gather_warps) {
-    const int e = map_row(t0 + t, query_permutation, order, rows, video_tokens, h);
-    uint2 packed;
-    float x[4] = {0.f, 0.f, 0.f, 0.f};
-    if constexpr (is_qkv) {
-      if (e < queries) load_head_row(src.q, src.q_norm, src, e, h, lane, x);
-      packed = pack_bf16x4(x);
-      unpack_bf16x4(packed, x);
-    } else {
-      if (e < queries) {
-        packed = l2::load_u32x2_cs(src.q + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
+  for (int t = warp; t < tile; t += gather_warps) {
+    if (t < len) {
+      const int e = map_row(t0 + t, query_permutation, order, rows, video_tokens, h);
+      uint2 packed;
+      float x[4] = {0.f, 0.f, 0.f, 0.f};
+      if constexpr (is_qkv) {
+        if (e < queries) load_head_row(src.q, src.q_norm, src, e, h, lane, x);
+        packed = pack_bf16x4(x);
         unpack_bf16x4(packed, x);
       } else {
-        packed = make_uint2(0u, 0u);
+        if (e < queries) {
+          packed = l2::load_u32x2_cs(src.q + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane);
+          unpack_bf16x4(packed, x);
+        } else {
+          packed = make_uint2(0u, 0u);
+        }
       }
-    }
-    *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = packed;
-    float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+      *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = packed;
+      float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
 #pragma unroll
-    for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    const float scale = fmaxf(a / 127.0f, 1e-8f);
-    if (lane == 0) b.q_scale[std::size_t(h) * rows + (t0 + t)] = scale;
-    const float inv = 1.f / scale;
-    l2::store_u32_cs(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + permute_dim(4 * lane),
-                     pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv));
+      for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+      const float scale = fmaxf(a / 127.0f, 1e-8f);
+      if (lane == 0) b.q_scale[std::size_t(h) * rows + (t0 + t)] = scale;
+      const float inv = 1.f / scale;
+      l2::store_u32_cs(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + permute_dim(4 * lane),
+                       pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv));
+    } else {
+      *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = make_uint2(0u, 0u);
+    }
   }
   __syncthreads();
   store_tile_centroid(staged, scratch, len, tid, h, qb, gridDim.y, padded, b);
@@ -153,49 +161,53 @@ __global__ void __launch_bounds__(gather_threads)
 
   float top[4] = {0.f, 0.f, 0.f, 0.f};
   float ksum[4] = {0.f, 0.f, 0.f, 0.f};
-  for (int t = warp; t < len; t += gather_warps) {
-    const int e = map_row(t0 + t, query_permutation, order, rows, video_tokens, h);
-    float x[4] = {0.f, 0.f, 0.f, 0.f};
-    uint2 packed;
-    if constexpr (is_qkv) {
-      if (e < queries) load_head_row(src.q, src.q_norm, src, e, h, lane, x);
-      packed = pack_bf16x4(x);
-      unpack_bf16x4(packed, x);
-    } else {
-      packed = (e < queries)
-                   ? l2::load_u32x2_cs(src.q + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane)
-                   : make_uint2(0u, 0u);
-      unpack_bf16x4(packed, x);
-    }
-    *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = packed;
-
-    float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
-#pragma unroll
-    for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    const float scale = fmaxf(a / 127.0f, 1e-8f);
-    if (lane == 0) b.q_scale[std::size_t(h) * rows + (t0 + t)] = scale;
-    const float inv = 1.f / scale;
-    l2::store_u32_cs(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + permute_dim(4 * lane),
-                     pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv));
-
-    float v[4];
-    unpack_bf16x4(
-        l2::load_u32x2_cs(src.v + std::size_t(t0 + t) * src.row_stride + h * src.head_stride + 4 * lane), v);
-#pragma unroll
-    for (int c = 0; c < 4; ++c) top[c] = fmaxf(top[c], fabsf(v[c]));
-
-    if (do_k) {
-      float kx[4];
+  for (int t = warp; t < tile; t += gather_warps) {
+    if (t < len) {
+      const int e = map_row(t0 + t, query_permutation, order, rows, video_tokens, h);
+      float x[4] = {0.f, 0.f, 0.f, 0.f};
+      uint2 packed;
       if constexpr (is_qkv) {
-        load_head_row(src.k, src.k_norm, src, e, h, lane, kx);
-        unpack_bf16x4(pack_bf16x4(kx), kx);
+        if (e < queries) load_head_row(src.q, src.q_norm, src, e, h, lane, x);
+        packed = pack_bf16x4(x);
+        unpack_bf16x4(packed, x);
       } else {
-        unpack_bf16x4(
-            l2::load_u32x2_cs(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane),
-            kx);
+        packed = (e < queries)
+                     ? l2::load_u32x2_cs(src.q + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane)
+                     : make_uint2(0u, 0u);
+        unpack_bf16x4(packed, x);
       }
+      *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = packed;
+
+      float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
 #pragma unroll
-      for (int c = 0; c < 4; ++c) ksum[c] += kx[c];
+      for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+      const float scale = fmaxf(a / 127.0f, 1e-8f);
+      if (lane == 0) b.q_scale[std::size_t(h) * rows + (t0 + t)] = scale;
+      const float inv = 1.f / scale;
+      l2::store_u32_cs(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + permute_dim(4 * lane),
+                       pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv));
+
+      float v[4];
+      unpack_bf16x4(
+          l2::load_u32x2_cs(src.v + std::size_t(t0 + t) * src.row_stride + h * src.head_stride + 4 * lane), v);
+#pragma unroll
+      for (int c = 0; c < 4; ++c) top[c] = fmaxf(top[c], fabsf(v[c]));
+
+      if (do_k) {
+        float kx[4];
+        if constexpr (is_qkv) {
+          load_head_row(src.k, src.k_norm, src, e, h, lane, kx);
+          unpack_bf16x4(pack_bf16x4(kx), kx);
+        } else {
+          unpack_bf16x4(
+              l2::load_u32x2_cs(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane),
+              kx);
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) ksum[c] += kx[c];
+      }
+    } else {
+      *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = make_uint2(0u, 0u);
     }
   }
 

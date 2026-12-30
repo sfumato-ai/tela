@@ -657,7 +657,7 @@ double check_sampled_moe_rel_l2(const std::vector<__nv_bfloat16>& got, const std
                                 const std::vector<std::vector<double>>& w2_tmpl, sw::GateUpLayout layout,
                                 int convrot_gs, const std::vector<int>& sample_toks,
                                 bool mutate_swap_gate_up = false, bool mutate_drop_u_plus_1 = false,
-                                bool mutate_drop_clamp = false) {
+                                bool mutate_drop_clamp = false, bool quantize_act_i8 = false) {
   const int m_s = static_cast<int>(sample_toks.size());
   std::vector<__nv_bfloat16> x_sub(sz(m_s, k_hidden));
   std::vector<std::int32_t> idx_sub(sz(m_s, k_topk));
@@ -677,7 +677,7 @@ double check_sampled_moe_rel_l2(const std::vector<__nv_bfloat16>& got, const std
   }
   const std::vector<double> ref =
       fp64_moe_oracle(x_sub, idx_sub, wts_sub, m_s, k_hidden, k_inter, k_topk, w13_tmpl, w2_tmpl, layout,
-                      convrot_gs, mutate_swap_gate_up, mutate_drop_u_plus_1, mutate_drop_clamp);
+                      convrot_gs, mutate_swap_gate_up, mutate_drop_u_plus_1, mutate_drop_clamp, quantize_act_i8);
   return rel_l2(got_sub, ref);
 }
 
@@ -780,13 +780,21 @@ void run_moe_cell(const tela::gpu::Facts& facts, const smoe::LaunchConfig& cfg, 
       }
     }
 
+    const bool is_w4a8 = (cell.w13 == MoeFmt::w4a8_convrot && cell.w2 == MoeFmt::w4a8_convrot);
     const double err = check_sampled_moe_rel_l2(got, x_h, rt.idx, rt.wts, w13.dequant_templates,
-                                                w2.dequant_templates, cell.layout, convrot_gs, sample_toks);
+                                                w2.dequant_templates, cell.layout, convrot_gs, sample_toks,
+                                                false, false, false, is_w4a8);
     std::printf("  [%s] moe (%-12s, %-12s) layout=%d up=%d dn=%d S=%3d (%s) rel_l2=%.6f (tol=%.4f)\n",
                 err <= tol ? "PASS" : "FAIL", fmt_name(cell.w13), fmt_name(cell.w2), int(cell.layout), int(up_path),
                 int(dn_path), tokens, uniform_256 ? "all256" : "hot8  ", err, tol);
     require(err <= tol, std::string("MoE oracle failed (") + fmt_name(cell.w13) + ", " + fmt_name(cell.w2) +
                             ") S=" + std::to_string(tokens) + " rel_l2=" + std::to_string(err));
+    if (is_w4a8) {
+      const double err_fp64 = check_sampled_moe_rel_l2(got, x_h, rt.idx, rt.wts, w13.dequant_templates,
+                                                       w2.dequant_templates, cell.layout, convrot_gs, sample_toks);
+      require(err_fp64 <= 1.5e-2,
+              "W4A8 unquantized-act drift S=" + std::to_string(tokens) + " rel_l2=" + std::to_string(err_fp64));
+    }
 
     if (cell.test_graph && tokens == 17) {
       verify_graph_capture_parity(stream, run_moe, out_d, [&] {

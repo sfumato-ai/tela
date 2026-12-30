@@ -2,11 +2,13 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "kernels/common/convert.cuh"
 #include "kernels/common/launch.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/linear/asym_w4a8_device.cuh"
 #include "kernels/linear/convrot.h"
+#include "kernels/linear/linear.h"
+
+#include <seppia_shim/moe.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -15,87 +17,53 @@
 namespace tela::linear::asym_w4a8 {
 namespace {
 
-constexpr int k_tn = 64;
-constexpr int k_bk = 32;
-constexpr int k_warps = 4;
-constexpr int k_threads = k_warps * 32;
+constexpr int k_unpack_threads = 256;
+constexpr int k_s8_tm = 32;
+constexpr int k_s8_tn = 64;
+constexpr int k_s8_bk = 64;
+constexpr int k_s8_threads = 128;
 
-template <int kTm>
-__global__ void __launch_bounds__(k_threads, 2)
-asym_w4a8_gemm_kernel(const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
-                      const float* __restrict__ codebook, const float* __restrict__ s_channel,
-                      const std::uint8_t* __restrict__ s_rel, __nv_bfloat16* __restrict__ y, int m, int n, int k,
-                      int group_size) {
-  static_assert(kTm == 16 || kTm == 64);
-  constexpr int k_warps_m = (kTm == 16) ? 1 : 2;
-  constexpr int k_warps_n = k_warps / k_warps_m;
-  constexpr int k_mt = (kTm / k_warps_m) / 16;
-  constexpr int k_nt = (k_tn / k_warps_n) / 8;
+__global__ void __launch_bounds__(k_s8_threads, 2)
+int8_s8_gemm_kernel(const std::int8_t* __restrict__ a, const float* __restrict__ a_scale,
+                    const std::int8_t* __restrict__ w, const float* __restrict__ w_scale, int m, int n, int k,
+                    __nv_bfloat16* __restrict__ y) {
+  __shared__ __align__(128) uint4 sA[2][k_s8_tm * 4];
+  __shared__ __align__(128) uint4 sB[2][k_s8_tn * 4];
 
-  __shared__ __align__(128) uint4 sA[2][kTm * 4];
-  __shared__ __align__(128) uint4 sB[2][k_tn * 4];
-  __shared__ float sh_cb[k_codebook_size];
-
+  const int m0 = static_cast<int>(blockIdx.y) * k_s8_tm;
+  const int n0 = static_cast<int>(blockIdx.x) * k_s8_tn;
   const int tid = static_cast<int>(threadIdx.x);
-  if (tid < k_codebook_size) sh_cb[tid] = codebook[tid];
-  __syncthreads();
-
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int wm = warp / k_warps_n;
-  const int wn = warp % k_warps_n;
-  const int m0 = static_cast<int>(blockIdx.y) * kTm;
-  const int n0 = static_cast<int>(blockIdx.x) * k_tn;
-  if (m0 >= m || n0 >= n) return;
-
-  const int k_steps = k / k_bk;
-  const int half_k = k >> 1;
-  const int s_rel_cols = k / group_size;
-
-  const int a_chunks = kTm * 4;
-  const int b_row = tid >> 1;
-  const int b_half = tid & 1;
-  const int gn_load = n0 + b_row;
-  const bool b_valid = gn_load < n;
-  const std::uint8_t* w_row_ptr = b_valid ? (codes + static_cast<std::size_t>(gn_load) * half_k) : nullptr;
-  const std::uint8_t* s_row_ptr = b_valid ? (s_rel + static_cast<std::size_t>(gn_load) * s_rel_cols) : nullptr;
+  const int r_ld = tid >> 2;
+  const int c_ld = tid & 3;
+  const int k_steps = (k + k_s8_bk - 1) / k_s8_bk;
 
   auto load_stage = [&](int stage, int ks) {
-    const int k0 = ks * k_bk;
-#pragma unroll
-    for (int idx = tid; idx < a_chunks; idx += k_threads) {
-      const int ar = idx >> 2;
-      const int ac = idx & 3;
-      const int gm = m0 + ar;
-      uint4 v = make_uint4(0u, 0u, 0u, 0u);
-      if (gm < m) {
-        v = *reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(gm) * k + k0 + (ac << 3));
-      }
-      sA[stage][swizzle64_chunk(ar, ac)] = v;
+    const int k0 = ks * k_s8_bk + c_ld * 16;
+    const bool k_ok = k0 < k;
+    uint4 av = make_uint4(0u, 0u, 0u, 0u);
+    if (k_ok && m0 + r_ld < m) {
+      av = *reinterpret_cast<const uint4*>(a + static_cast<std::size_t>(m0 + r_ld) * k + k0);
     }
+    sA[stage][swizzle64_chunk(r_ld, c_ld)] = av;
 
-    uint4 q0 = make_uint4(0u, 0u, 0u, 0u);
-    uint4 q1 = make_uint4(0u, 0u, 0u, 0u);
-    if (b_valid) {
-      const int kb = k0 + (b_half << 4);
-      const float sr = decode_e4m3fn_f32(s_row_ptr[kb / group_size]);
-      const uint2 raw = *reinterpret_cast<const uint2*>(w_row_ptr + (kb >> 1));
-      unpack_group16_pack<false>(raw, sh_cb, sr, q0, q1);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int br = r_ld + i * 32;
+      uint4 bv = make_uint4(0u, 0u, 0u, 0u);
+      if (k_ok && n0 + br < n) {
+        bv = *reinterpret_cast<const uint4*>(w + static_cast<std::size_t>(n0 + br) * k + k0);
+      }
+      sB[stage][swizzle64_chunk(br, c_ld)] = bv;
     }
-    sB[stage][swizzle64_chunk(b_row, b_half * 2 + 0)] = q0;
-    sB[stage][swizzle64_chunk(b_row, b_half * 2 + 1)] = q1;
   };
 
-  float acc[k_mt][k_nt][4];
+  std::int32_t acc[2][2][4];
 #pragma unroll
-  for (int mt = 0; mt < k_mt; ++mt) {
+  for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
-    for (int nt = 0; nt < k_nt; ++nt) {
-      acc[mt][nt][0] = 0.0f;
-      acc[mt][nt][1] = 0.0f;
-      acc[mt][nt][2] = 0.0f;
-      acc[mt][nt][3] = 0.0f;
-    }
+    for (int nt = 0; nt < 2; ++nt) acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0;
   }
 
   load_stage(0, 0);
@@ -110,25 +78,20 @@ asym_w4a8_gemm_kernel(const __nv_bfloat16* __restrict__ x, const std::uint8_t* _
 #pragma unroll
     for (int kk = 0; kk < 2; ++kk) {
       const int k_chunk = kk * 2;
-      std::uint32_t a_frag[k_mt][4];
-#pragma unroll
-      for (int mt = 0; mt < k_mt; ++mt) {
-        const int r = wm * (k_mt * 16) + mt * 16 + (lane & 15);
-        const int c = k_chunk + (lane >> 4);
-        kernels::ldmatrix_x4(a_frag[mt], a_base + swizzle64_chunk(r, c) * 16u);
-      }
-#pragma unroll
-      for (int np = 0; np < k_nt / 2; ++np) {
-        const int br = wn * (k_nt * 8) + np * 16 + ((lane >> 4) * 8) + (lane & 7);
-        const int bc = k_chunk + ((lane >> 3) & 1);
-        std::uint32_t b_frag[4];
-        kernels::ldmatrix_x4(b_frag, b_base + swizzle64_chunk(br, bc) * 16u);
-#pragma unroll
-        for (int mt = 0; mt < k_mt; ++mt) {
-          kernels::mma_m16n8k16_bf16(acc[mt][2 * np + 0], a_frag[mt], b_frag[0], b_frag[1]);
-          kernels::mma_m16n8k16_bf16(acc[mt][2 * np + 1], a_frag[mt], b_frag[2], b_frag[3]);
-        }
-      }
+      std::uint32_t a0[4];
+      std::uint32_t a1[4];
+      kernels::ldmatrix_x4(a0, a_base + swizzle64_chunk(lane & 15, k_chunk + (lane >> 4)) * 16u);
+      kernels::ldmatrix_x4(a1, a_base + swizzle64_chunk(16 + (lane & 15), k_chunk + (lane >> 4)) * 16u);
+
+      const int br = warp * 16 + ((lane >> 4) * 8) + (lane & 7);
+      const int bc = k_chunk + ((lane >> 3) & 1);
+      std::uint32_t b_frag[4];
+      kernels::ldmatrix_x4(b_frag, b_base + swizzle64_chunk(br, bc) * 16u);
+
+      kernels::mma_m16n8k32_s8(acc[0][0], a0, b_frag[0], b_frag[1]);
+      kernels::mma_m16n8k32_s8(acc[0][1], a0, b_frag[2], b_frag[3]);
+      kernels::mma_m16n8k32_s8(acc[1][0], a1, b_frag[0], b_frag[1]);
+      kernels::mma_m16n8k32_s8(acc[1][1], a1, b_frag[2], b_frag[3]);
     }
 
     if (ks + 1 < k_steps) {
@@ -140,34 +103,61 @@ asym_w4a8_gemm_kernel(const __nv_bfloat16* __restrict__ x, const std::uint8_t* _
   const int grp = lane >> 2;
   const int c2 = (lane & 3) * 2;
 #pragma unroll
-  for (int nt = 0; nt < k_nt; ++nt) {
-    const int gn0 = n0 + wn * (k_nt * 8) + nt * 8 + c2;
+  for (int nt = 0; nt < 2; ++nt) {
+    const int gn0 = n0 + warp * 16 + nt * 8 + c2;
     if (gn0 >= n) continue;
-    const float sc0 = s_channel[gn0];
-    const float sc1 = (gn0 + 1 < n) ? s_channel[gn0 + 1] : 0.0f;
+    const float ws0 = w_scale[gn0];
+    const float ws1 = (gn0 + 1 < n) ? w_scale[gn0 + 1] : 0.0f;
 #pragma unroll
-    for (int mt = 0; mt < k_mt; ++mt) {
-      const int gm0 = m0 + wm * (k_mt * 16) + mt * 16 + grp;
-      const int gm1 = gm0 + 8;
-      if (gm0 < m) {
-        y[static_cast<std::size_t>(gm0) * n + gn0] = __float2bfloat16_rn(acc[mt][nt][0] * sc0);
-        if (gn0 + 1 < n) {
-          y[static_cast<std::size_t>(gm0) * n + gn0 + 1] = __float2bfloat16_rn(acc[mt][nt][1] * sc1);
-        }
+    for (int mt = 0; mt < 2; ++mt) {
+      const int r0 = m0 + mt * 16 + grp;
+      const int r1 = r0 + 8;
+      if (r0 < m) {
+        const float xs = a_scale[r0];
+        __nv_bfloat16* dst = y + static_cast<std::size_t>(r0) * n + gn0;
+        dst[0] = __float2bfloat16_rn(static_cast<float>(acc[mt][nt][0]) * xs * ws0);
+        if (gn0 + 1 < n) dst[1] = __float2bfloat16_rn(static_cast<float>(acc[mt][nt][1]) * xs * ws1);
       }
-      if (gm1 < m) {
-        y[static_cast<std::size_t>(gm1) * n + gn0] = __float2bfloat16_rn(acc[mt][nt][2] * sc0);
-        if (gn0 + 1 < n) {
-          y[static_cast<std::size_t>(gm1) * n + gn0 + 1] = __float2bfloat16_rn(acc[mt][nt][3] * sc1);
-        }
+      if (r1 < m) {
+        const float xs = a_scale[r1];
+        __nv_bfloat16* dst = y + static_cast<std::size_t>(r1) * n + gn0;
+        dst[0] = __float2bfloat16_rn(static_cast<float>(acc[mt][nt][2]) * xs * ws0);
+        if (gn0 + 1 < n) dst[1] = __float2bfloat16_rn(static_cast<float>(acc[mt][nt][3]) * xs * ws1);
       }
     }
   }
 }
 
+template <bool kPerExpert>
+__global__ void __launch_bounds__(k_unpack_threads, 4)
+unpack_asym_w4a8_to_i8_kernel(const std::uint8_t* __restrict__ codes, const float* __restrict__ codebook,
+                              const std::uint8_t* __restrict__ s_rel, std::int8_t* __restrict__ out_i8,
+                              std::int64_t total_groups, int g16_per_row, int half_k, int s_rel_cols, int group_size,
+                              int rows_per_expert) {
+  __shared__ float sh_cb[k_codebook_size];
+  if constexpr (!kPerExpert) {
+    if (threadIdx.x < k_codebook_size) sh_cb[threadIdx.x] = codebook[threadIdx.x];
+    __syncthreads();
+  }
+
+  const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * k_unpack_threads + threadIdx.x;
+  if (idx >= total_groups) return;
+
+  const std::int64_t row = idx / g16_per_row;
+  const int g16 = static_cast<int>(idx - row * g16_per_row);
+  const float* cb =
+      kPerExpert ? (codebook + static_cast<std::size_t>(row / rows_per_expert) * k_codebook_size) : sh_cb;
+
+  const int sr_idx = (group_size == 16) ? g16 : ((g16 << 4) / group_size);
+  const float sr = decode_e4m3fn_f32(s_rel[static_cast<std::size_t>(row) * s_rel_cols + sr_idx]);
+  const uint2 raw = *reinterpret_cast<const uint2*>(codes + static_cast<std::size_t>(row) * half_k + (g16 << 3));
+  *reinterpret_cast<uint4*>(out_i8 + static_cast<std::size_t>(row) * (g16_per_row << 4) + (g16 << 4)) =
+      unpack_group16_to_i8x16(raw, cb, sr);
+}
+
 void validate_weight(const Weight& w, const char* tag) {
   TELA_CHECK(w.rows > 0 && w.cols > 0 && (w.cols % 32) == 0,
-             std::string(tag) + ": rows must be > 0 and cols a positive multiple of 32");
+             std::string(tag) + ": rows must be positive and cols a positive multiple of 32");
   TELA_CHECK(w.group_size > 0 && (w.group_size % 16) == 0 && (w.cols % w.group_size) == 0,
              std::string(tag) + ": group_size must be a positive multiple of 16 dividing cols");
   TELA_CHECK(w.convrot_groupsize == 0 ||
@@ -182,9 +172,59 @@ void validate_weight(const Weight& w, const char* tag) {
 }  // namespace
 
 std::size_t workspace_bytes(int m, const Weight& w) noexcept {
-  if (m <= 0 || w.cols <= 0 || w.convrot_groupsize == 0) return 0;
-  return tela::round_up(static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols) * sizeof(__nv_bfloat16),
-                        std::size_t{256});
+  if (m <= 0 || w.rows <= 0 || w.cols <= 0) return 0;
+  const std::size_t act_b = tela::round_up(int8::coded_bytes(Input::plain, m, w.cols), std::size_t{256});
+  const std::size_t w_b =
+      tela::round_up(static_cast<std::size_t>(w.rows) * static_cast<std::size_t>(w.cols), std::size_t{256});
+  return act_b + w_b;
+}
+
+void unpack_to_i8(const std::uint8_t* codes, const float* codebook, const std::uint8_t* s_rel, std::int8_t* out_i8,
+                  int total_rows, int cols, int group_size, int rows_per_expert, cudaStream_t stream) {
+  TELA_CHECK(total_rows >= 0 && cols > 0 && (cols % 32) == 0, "asym_w4a8::unpack_to_i8: invalid shape");
+  TELA_CHECK(group_size > 0 && (group_size % 16) == 0 && (cols % group_size) == 0,
+             "asym_w4a8::unpack_to_i8: invalid group_size");
+  if (total_rows == 0) return;
+  TELA_CHECK(codes != nullptr && codebook != nullptr && s_rel != nullptr && out_i8 != nullptr,
+             "asym_w4a8::unpack_to_i8: null pointer");
+  TELA_CHECK((reinterpret_cast<std::uintptr_t>(codes) & 7u) == 0u && kernels::is_aligned16(out_i8),
+             "asym_w4a8::unpack_to_i8: codes must be 8B aligned and out_i8 16B aligned");
+  const int g16_per_row = cols >> 4;
+  const std::int64_t total_groups = static_cast<std::int64_t>(total_rows) * g16_per_row;
+  const unsigned grid = static_cast<unsigned>(tela::div_up(total_groups, static_cast<std::int64_t>(k_unpack_threads)));
+  const int half_k = cols >> 1;
+  const int s_rel_cols = cols / group_size;
+  if (rows_per_expert > 0) {
+    unpack_asym_w4a8_to_i8_kernel<true><<<grid, k_unpack_threads, 0, stream>>>(
+        codes, codebook, s_rel, out_i8, total_groups, g16_per_row, half_k, s_rel_cols, group_size, rows_per_expert);
+  } else {
+    unpack_asym_w4a8_to_i8_kernel<false><<<grid, k_unpack_threads, 0, stream>>>(
+        codes, codebook, s_rel, out_i8, total_groups, g16_per_row, half_k, s_rel_cols, group_size, 0);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void multiply_i8_bf16(const Coded& x, const std::int8_t* w_i8, const float* w_scale, int rows, __nv_bfloat16* y,
+                      cudaStream_t stream) {
+  if (x.rows == 0) return;
+  TELA_CHECK(x.codes != nullptr && x.scale != nullptr && w_i8 != nullptr && w_scale != nullptr && y != nullptr,
+             "asym_w4a8::multiply_i8_bf16: null pointer");
+  TELA_CHECK(kernels::is_aligned16(x.codes) && kernels::is_aligned16(w_i8),
+             "asym_w4a8::multiply_i8_bf16: activation and weight buffers must be 16-byte aligned");
+  if (x.rows >= 128 && rows >= 1024 && (rows % 256) == 0 && (x.cols % 16) == 0 && kernels::is_aligned16(y)) {
+    linear::Weight lw{};
+    lw.codes = const_cast<std::int8_t*>(w_i8);
+    lw.scale = const_cast<float*>(w_scale);
+    lw.rows = rows;
+    lw.cols = x.cols;
+    int8::multiply(x, lw, y, stream);
+    return;
+  }
+  const dim3 grid(static_cast<unsigned>(tela::div_up(rows, k_s8_tn)),
+                  static_cast<unsigned>(tela::div_up(x.rows, k_s8_tm)));
+  int8_s8_gemm_kernel<<<grid, k_s8_threads, 0, stream>>>(
+      static_cast<const std::int8_t*>(x.codes), x.scale, w_i8, w_scale, x.rows, rows, x.cols, y);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void multiply(const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y, void* workspace,
@@ -193,34 +233,31 @@ void multiply(const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y, 
   validate_weight(w, "asym_w4a8::multiply");
   if (m == 0) return;
   TELA_CHECK(x != nullptr && y != nullptr, "asym_w4a8::multiply: null x or y");
-  TELA_CHECK(kernels::is_aligned16(x), "asym_w4a8::multiply: x must be 16-byte aligned");
+  TELA_CHECK(kernels::is_aligned16(x), "asym_w4a8::multiply: x must be 16B aligned");
   const std::size_t x_bytes = static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols) * sizeof(__nv_bfloat16);
   const std::size_t y_bytes = static_cast<std::size_t>(m) * static_cast<std::size_t>(w.rows) * sizeof(__nv_bfloat16);
   TELA_CHECK(!tela::overlaps(x, x_bytes, y, y_bytes), "asym_w4a8::multiply: x overlaps y");
 
-  const __nv_bfloat16* x_in = x;
+  const std::size_t act_bytes = tela::round_up(int8::coded_bytes(Input::plain, m, w.cols), std::size_t{256});
+  const std::size_t need = workspace_bytes(m, w);
+  TELA_CHECK(workspace != nullptr && ws_bytes >= need, "asym_w4a8::multiply: insufficient workspace");
+  TELA_CHECK(kernels::is_aligned16(workspace), "asym_w4a8::multiply: workspace must be 16-byte aligned");
+  TELA_CHECK(!tela::overlaps(workspace, need, x, x_bytes) && !tela::overlaps(workspace, need, y, y_bytes),
+             "asym_w4a8::multiply: workspace overlaps x or y");
+
+  Coded x_coded{};
   if (w.convrot_groupsize == convrot::k_group_size) {
-    const std::size_t need = workspace_bytes(m, w);
-    TELA_CHECK(workspace != nullptr && ws_bytes >= need, "asym_w4a8::multiply: insufficient workspace");
-    TELA_CHECK(kernels::is_aligned16(workspace), "asym_w4a8::multiply: workspace must be 16-byte aligned");
-    TELA_CHECK(!tela::overlaps(workspace, need, x, x_bytes) && !tela::overlaps(workspace, need, y, y_bytes),
-               "asym_w4a8::multiply: workspace overlaps x or y");
-    auto* x_rot = static_cast<__nv_bfloat16*>(workspace);
-    convrot::apply_256(x, x_rot, m, w.cols, stream);
-    x_in = x_rot;
+    x_coded = int8::quantize(Input::plain, x, m, w.cols, workspace, stream);
+  } else {
+    const int8::CodedBuf cb = int8::coded_at(workspace, m, w.cols);
+    seppia::kernels::moe::quantize_int8(reinterpret_cast<const std::uint16_t*>(x), m, w.cols, cb.codes, cb.scale,
+                                        stream);
+    x_coded = cb.view();
   }
 
-  const int grid_x = tela::div_up(w.rows, k_tn);
-  if (m <= 16) {
-    const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(tela::div_up(m, 16)));
-    asym_w4a8_gemm_kernel<16><<<grid, k_threads, 0, stream>>>(x_in, w.codes, w.codebook, w.s_channel, w.s_rel, y, m,
-                                                              w.rows, w.cols, w.group_size);
-  } else {
-    const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(tela::div_up(m, 64)));
-    asym_w4a8_gemm_kernel<64><<<grid, k_threads, 0, stream>>>(x_in, w.codes, w.codebook, w.s_channel, w.s_rel, y, m,
-                                                              w.rows, w.cols, w.group_size);
-  }
-  CUDA_CHECK(cudaGetLastError());
+  auto* w_i8 = reinterpret_cast<std::int8_t*>(static_cast<std::uint8_t*>(workspace) + act_bytes);
+  unpack_to_i8(w.codes, w.codebook, w.s_rel, w_i8, w.rows, w.cols, w.group_size, 0, stream);
+  multiply_i8_bf16(x_coded, w_i8, w.s_channel, w.rows, y, stream);
 }
 
 }  // namespace tela::linear::asym_w4a8
