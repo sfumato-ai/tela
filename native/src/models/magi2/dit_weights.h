@@ -127,6 +127,7 @@ class DitWeights {
   void release_all() noexcept;
 
   const Config& config() const noexcept { return cfg_; }
+  const WeightLoadOptions& options() const noexcept { return opts_; }
   const QuantSummary& quant_summary() const noexcept { return quant_; }
   const core::TierPlan& tier_plan() const noexcept { return plan_; }  // dead-wiring-ok: L0 tier-residency test inspection accessor
   PieceSummary summary() const noexcept;
