@@ -97,9 +97,13 @@ void test_pick_dense_kernel_router_and_guards(cudaStream_t stream) {
               attn::DenseKernel::fp4_120a,
           "Blackwell fp4 without sinks uses fp4_120a");
 
-  const std::size_t ws_mha = attn::workspace_bytes(attn::Path::mma_int8, 256, 64, 256, 64);
-  const std::size_t ws_gqa = attn::workspace_bytes(attn::Path::mma_int8, 256, 64, 256, 8);
-  require(ws_gqa * 4u < ws_mha, "workspace_bytes sizes K/V by kv_heads (no 8x bloat)");
+  const std::size_t ws_mha_dense = attn::workspace_bytes(attn::Path::mma_int8_f16, 256, 64, 256, 64);
+  const std::size_t ws_gqa_dense = attn::workspace_bytes(attn::Path::mma_int8_f16, 256, 64, 256, 8);
+  require(ws_gqa_dense * 4u < ws_mha_dense, "dense workspace_bytes sizes K/V by kv_heads (no 8x bloat)");
+  const std::size_t ws_mha_spark = attn::workspace_bytes(attn::Path::mma_int8, 256, 64, 256, 64);
+  const std::size_t ws_gqa_spark = attn::workspace_bytes(attn::Path::mma_int8, 256, 64, 256, 8);
+  require(ws_gqa_spark < ws_mha_spark && ws_gqa_spark >= attn::spark_bytes(256, 64, 8),
+          "GQA spark workspace_bytes shrinks K/V vs MHA while covering spark_bytes");
 
   auto dummy = DeviceArray<__nv_bfloat16>::zeroed(128);
   attn::Args bad_s0{.rows = 0, .heads = 8, .path = attn::Path::mma_int8, .workspace = dummy.get(),

@@ -319,19 +319,6 @@ void test_ear_ops_and_full_decoder(const GpuContext& ctx) {
     push(lp + "ff.ff.2.bias", {dim}, r.ff2_b);
   }
 
-  auto make_wn = [&](const std::string& pfx, int d0, int d1, int k, bool has_bias, double scale,
-                     std::vector<double>& folded_out, std::vector<float>& bias_out) {
-    std::vector<float> g(static_cast<std::size_t>(d0));
-    for (float& x : g) x = static_cast<float>(rng.uniform(0.3, 0.8)) * static_cast<float>(scale);
-    auto v = randn_f32(rng, std::size_t(d0) * d1 * k, 1.0);
-    folded_out = fold_wn_f64(g, v, d0, d1, k);
-    push(pfx + ".weight_g", {d0, 1, 1}, std::move(g));
-    push(pfx + ".weight_v", {d0, d1, k}, std::move(v));
-    if (has_bias) {
-      bias_out = randn_f32(rng, static_cast<std::size_t>(d0 == d1 ? d0 : (pfx.find("layers.1") != std::string::npos ? d1 : d0)), 0.02);
-    }
-  };
-
   struct ConvRef {
     std::vector<double> w;
     std::vector<float> b;
@@ -370,7 +357,6 @@ void test_ear_ops_and_full_decoder(const GpuContext& ctx) {
     push("decoder.layers.0.weight_v", {widths[5], dim, 7}, std::move(v));
     push("decoder.layers.0.bias", {widths[5]}, dec_in.b);
   }
-  (void)make_wn;
 
   std::array<BlkRef, 5> blk_refs{};
   for (int b = 0; b < 5; ++b) {

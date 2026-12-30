@@ -126,10 +126,12 @@ class Dit {
   };
 
   void clear_graph() noexcept;
+  void release_arenas() noexcept;
   void ensure_sigma_slot();
   void ensure_spark_perm(int sparse_rows, cudaStream_t stream);
   GraphKey make_graph_key(const ForwardInput& in, cudaStream_t stream) const noexcept;
-  void execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream) const;
+  void execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ring>* ring_owner,
+                       cudaStream_t stream) const;
 
   DitWeights weights_;
   bool loaded_ = false;

@@ -22,17 +22,6 @@ namespace {
 
 namespace fs = std::filesystem;
 
-int parse_layer_index(std::string_view tensor_name) noexcept {
-  constexpr std::string_view k_pfx = "block.layers.";
-  if (!tensor_name.starts_with(k_pfx)) return -1;
-  const std::string_view rest = tensor_name.substr(k_pfx.size());
-  const std::size_t dot = rest.find('.');
-  if (dot == std::string_view::npos || dot == 0) return -1;
-  int idx = -1;
-  const auto [ptr, ec] = std::from_chars(rest.data(), rest.data() + dot, idx);
-  return (ec == std::errc{} && ptr == rest.data() + dot && idx >= 0) ? idx : -1;
-}
-
 double bpw_of(TensorPrecision prec) noexcept {
   switch (prec) {
     case TensorPrecision::bf16: return 16.0;
@@ -93,6 +82,17 @@ std::string_view quant_profile_name(QuantProfile profile) noexcept {
     case QuantProfile::ud_exl3_2_0: return "ud-exl3-2.0";
   }
   return "int8-convrot";
+}
+
+int parse_layer_index(std::string_view tensor_name) noexcept {
+  constexpr std::string_view k_pfx = "block.layers.";
+  if (!tensor_name.starts_with(k_pfx)) return -1;
+  const std::string_view rest = tensor_name.substr(k_pfx.size());
+  const std::size_t dot = rest.find('.');
+  if (dot == std::string_view::npos || dot == 0) return -1;
+  int idx = -1;
+  const auto [ptr, ec] = std::from_chars(rest.data(), rest.data() + dot, idx);
+  return (ec == std::errc{} && ptr == rest.data() + dot && idx >= 0) ? idx : -1;
 }
 
 bool is_outer_moe_layer(int layer) noexcept { return (layer >= 2 && layer <= 5) || (layer >= 34 && layer <= 37); }

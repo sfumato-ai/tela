@@ -44,7 +44,7 @@ Always refer to subjects/assets inside your prompt using `ref_1` / `figure_1` (o
    - Frame rates: **`25.0` fps** (`tail_frames = 1`) or **`12.5` fps** (`tail_frames = 0`).
    - Official `540p` presets: `16:9` (`896×512`), `9:16` (`512×896`), `4:3` (`832×624`), `3:4` (`624×832`), `1:1` (`720×720`), `21:9` (`1120×480`).
    - Official `720p` presets: `16:9` (`1280×720`), `9:16` (`720×1280`), `4:3` (`1120×832`), `3:4` (`832×1120`), `1:1` (`960×960`), `21:9` (`1472×640`).
-   - Sampling defaults: `steps = 16` (or `4–6` with DMD2 LoRA), Pure Euler dual-shift `shift = 7.0` (video) / `audio_shift = 3.0` (audio), zero CFG.
+   - Sampling defaults: `--steps 16` (or `4–6` with DMD2 LoRA), Pure Euler dual-shift `--shift 7.0` (video) / `--audio-shift 3.0` (audio), `--resolution 540p --aspect-ratio 9:16`, `--turbo-vae`, `--video-vae`, `--audio-vae`, `--audio-latent-stats`, `--dit-config`, zero CFG.
 
 ---
 
@@ -169,7 +169,7 @@ Always refer to subjects/assets inside your prompt using `ref_1` / `figure_1` (o
 ## 5. Canonical Scene — Cara Bed Whisper (*"You know... I do not exist."*)
 
 - **Reference:** `cara-face.png` (`ref_1 / figure_1`)
-- **Geometry & Sampling:** `540p` `9:16` (`512×896`), `fps = 12.5` or `25.0`, `seconds = 5.0`, `seed = 42`, `shift = 7.0`, `audio_shift = 3.0`
+- **Geometry & Sampling:** `--resolution 540p --aspect-ratio 9:16` (`512×896`), `--fps 12.5` or `--fps 25.0`, `--seconds 5.0`, `--seed 42`, `--shift 7.0`, `--audio-shift 3.0`
 
 **Plain-Text Variant (Passed Direct to `User Prompt:\n`):**
 

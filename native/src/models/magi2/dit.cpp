@@ -109,6 +109,44 @@ void run_f32_gemm(const float* w, const float* x, float* y, int m, int n, int k,
   linear::dense_gemm(g, stream);
 }
 
+template <class Fn>
+void for_each_modality(std::array<int, 3> sizes, Fn&& fn) {
+  int ro = 0;
+  for (int m = 0; m < 3; ++m) {
+    const int nm = sizes[static_cast<std::size_t>(m)];
+    if (nm > 0) fn(m, ro, nm);
+    ro += nm;
+  }
+}
+
+void run_mhc_pre(const __nv_bfloat16* s_cur, const float* proj_w, const float* bias, int m_attn,
+                 std::array<int, 3> sizes, int s, int hidden, int mhc_dim, float* s_norm_f32, float* h_logits,
+                 __nv_bfloat16* h_post, __nv_bfloat16* h_res, __nv_bfloat16* inp, const nn::Workspace& blas_ws,
+                 cudaStream_t stream) {
+  tela::magi2::ops::rms_norm_f32_out(s_cur, nullptr, s, mhc_dim, k_rms_eps, s_norm_f32, stream);
+  if (m_attn == 1) {
+    run_f32_gemm(proj_w, s_norm_f32, h_logits, s, 24, mhc_dim, blas_ws.data, blas_ws.bytes, stream);
+  } else {
+    for_each_modality(sizes, [&](int m, int ro, int nm) {
+      run_f32_gemm(proj_w + std::size_t(m) * 24u * mhc_dim, s_norm_f32 + std::size_t(ro) * mhc_dim,
+                   h_logits + std::size_t(ro) * 24u, nm, 24, mhc_dim, blas_ws.data, blas_ws.bytes, stream);
+    });
+  }
+  tela::magi2::ops::add_bias_f32_inplace(h_logits, bias, s, 24, stream);
+  tela::magi2::ops::mhc_pre(s_cur, h_logits, h_post, h_res, inp, s, hidden, stream);
+}
+
+int compute_ring_slots(const DitWeights& weights) noexcept {
+  const Pieces& sp = weights.stream_pieces();
+  int slots = 2;
+  for (int l = 0; l < weights.config().num_layers; ++l) {
+    if (weights.config().is_moe_layer(l)) {
+      slots = std::max(slots, 1 + weights.layer_pieces(l).moe_pieces_per_head);
+    }
+  }
+  return std::min(slots, static_cast<int>(sp.copies.size()));
+}
+
 void run_grouped_linear(nn::Ctx& c, const seppia::gpu::Facts& facts, const linear::ext::Weight& w,
                         const std::array<std::vector<lora::Factors>, 3>* loras, int num_mod,
                         const __nv_bfloat16* x, std::array<int, 3> sizes, int total_rows, int out_cols,
@@ -359,9 +397,7 @@ bool Dit::rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_
   return changed;
 }
 
-void Dit::free_vram(cudaStream_t stream) {
-  const gpu::DeviceGuard dg(device_);
-  if (stream) gpu::drain_teardown(stream);
+void Dit::release_arenas() noexcept {
   clear_graph();
   scratch_arena_.release();
   ring_arena_.release();
@@ -369,6 +405,12 @@ void Dit::free_vram(cudaStream_t stream) {
   sigma_arena_.release();
   spark_perm_arena_.release();
   spark_perm_rows_ = 0;
+}
+
+void Dit::free_vram(cudaStream_t stream) {
+  const gpu::DeviceGuard dg(device_);
+  if (stream) gpu::drain_teardown(stream);
+  release_arenas();
   layer_loras_.assign(loaded_ ? static_cast<std::size_t>(weights_.config().num_layers) : 0u, LayerLoras{});
   weights_.release_vram();
 }
@@ -376,13 +418,7 @@ void Dit::free_vram(cudaStream_t stream) {
 void Dit::release_vram(cudaStream_t stream) noexcept {
   const gpu::NothrowDeviceGuard dg(device_);
   if (stream) gpu::drain_teardown(stream);
-  clear_graph();
-  scratch_arena_.release();
-  ring_arena_.release();
-  lora_arena_.release();
-  sigma_arena_.release();
-  spark_perm_arena_.release();
-  spark_perm_rows_ = 0;
+  release_arenas();
   weights_.release_all();
   layer_loras_.clear();
   loaded_ = false;
@@ -458,13 +494,7 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
   }
   const Pieces& sp = weights_.stream_pieces();
   if (!sp.copies.empty()) {
-    int slots = 2;
-    for (int l = 0; l < weights_.config().num_layers; ++l) {
-      if (weights_.config().is_moe_layer(l)) {
-        slots = std::max(slots, 1 + weights_.layer_pieces(l).moe_pieces_per_head);
-      }
-    }
-    slots = std::min(slots, static_cast<int>(sp.copies.size()));
+    const int slots = compute_ring_slots(weights_);
     const std::size_t ring_need = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
     if (ring_arena_.capacity() < ring_need) {
       ring_arena_.resize(ring_need);
@@ -472,7 +502,9 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
   }
 }
 
-void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream) const {
+void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ring>* ring_owner,
+                          cudaStream_t stream) const {
+  Ring* ring = (ring_owner && *ring_owner) ? ring_owner->get() : nullptr;
   const Config& cfg = weights_.config();
   const int s = in.total_rows;
   const int valid = in.valid_rows;
@@ -573,24 +605,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
       auto inp = c.alloc<__nv_bfloat16>(s, hidden);
 
       if (!measuring) {
-        tela::magi2::ops::rms_norm_f32_out(s_cur, nullptr, s, mhc_dim, k_rms_eps, s_norm_f32.data, stream);
-        if (m_attn == 1) {
-          run_f32_gemm(aw.mhc_attn_proj, s_norm_f32.data, h_logits.data, s, 24, mhc_dim, blas_ws.data, blas_ws.bytes,
-                       stream);
-        } else {
-          int ro = 0;
-          for (int m = 0; m < 3; ++m) {
-            const int nm = in.sizes[static_cast<std::size_t>(m)];
-            if (nm > 0) {
-              run_f32_gemm(aw.mhc_attn_proj + std::size_t(m) * 24u * mhc_dim,
-                           s_norm_f32.data + std::size_t(ro) * mhc_dim, h_logits.data + std::size_t(ro) * 24u, nm, 24,
-                           mhc_dim, blas_ws.data, blas_ws.bytes, stream);
-            }
-            ro += nm;
-          }
-        }
-        tela::magi2::ops::add_bias_f32_inplace(h_logits.data, aw.mhc_attn_bias, s, 24, stream);
-        tela::magi2::ops::mhc_pre(s_cur, h_logits.data, h_post.data, h_res.data, inp.data, s, hidden, stream);
+        run_mhc_pre(s_cur, aw.mhc_attn_proj, aw.mhc_attn_bias, m_attn, in.sizes, s, hidden, mhc_dim, s_norm_f32.data,
+                    h_logits.data, h_post.data, h_res.data, inp.data, blas_ws, stream);
       }
 
       auto x_norm = c.alloc<__nv_bfloat16>(s, hidden);
@@ -604,32 +620,21 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           if (m_attn == 1) {
             norm::rms_norm(inp.data, aw.pre_norm, s, hidden, k_rms_eps, x_norm.data, stream);
           } else {
-            int ro = 0;
-            for (int m = 0; m < 3; ++m) {
-              const int nm = in.sizes[static_cast<std::size_t>(m)];
-              if (nm > 0) {
-                norm::rms_norm(inp.data + std::size_t(ro) * hidden, aw.pre_norm + std::size_t(m) * hidden, nm, hidden,
-                               k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
-              }
-              ro += nm;
-            }
+            for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+              norm::rms_norm(inp.data + std::size_t(ro) * hidden, aw.pre_norm + std::size_t(m) * hidden, nm, hidden,
+                             k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
+            });
           }
           norm::bf16_to_f32(x_norm.data, x_norm_f32.data, static_cast<std::size_t>(s) * hidden, stream);
           if (m_attn == 1) {
             run_f32_gemm(aw.linear_g, x_norm_f32.data, g_logits.data, s, cfg.q_heads, hidden, blas_ws.data,
                          blas_ws.bytes, stream);
           } else {
-            int ro = 0;
-            for (int m = 0; m < 3; ++m) {
-              const int nm = in.sizes[static_cast<std::size_t>(m)];
-              if (nm > 0) {
-                run_f32_gemm(aw.linear_g + std::size_t(m) * cfg.q_heads * hidden,
-                             x_norm_f32.data + std::size_t(ro) * hidden,
-                             g_logits.data + std::size_t(ro) * cfg.q_heads, nm, cfg.q_heads, hidden, blas_ws.data,
-                             blas_ws.bytes, stream);
-              }
-              ro += nm;
-            }
+            for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+              run_f32_gemm(aw.linear_g + std::size_t(m) * cfg.q_heads * hidden,
+                           x_norm_f32.data + std::size_t(ro) * hidden, g_logits.data + std::size_t(ro) * cfg.q_heads,
+                           nm, cfg.q_heads, hidden, blas_ws.data, blas_ws.bytes, stream);
+            });
           }
         }
       }
@@ -673,21 +678,16 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             tela::magi2::ops::rms_norm_f32_out(k_mod.data, aw.k_norm, s * cfg.kv_heads, cfg.head_dim, k_rms_eps,
                                                k_norm_f32.data, stream);
           } else {
-            int ro = 0;
-            for (int m = 0; m < 3; ++m) {
-              const int nm = in.sizes[static_cast<std::size_t>(m)];
-              if (nm > 0) {
-                tela::magi2::ops::rms_norm_f32_out(q_mod.data + std::size_t(ro) * q_dim,
-                                                   aw.q_norm + std::size_t(m) * cfg.head_dim, nm * cfg.q_heads,
-                                                   cfg.head_dim, k_rms_eps, q_norm_f32.data + std::size_t(ro) * q_dim,
-                                                   stream);
-                tela::magi2::ops::rms_norm_f32_out(k_mod.data + std::size_t(ro) * kv_dim,
-                                                   aw.k_norm + std::size_t(m) * cfg.head_dim, nm * cfg.kv_heads,
-                                                   cfg.head_dim, k_rms_eps, k_norm_f32.data + std::size_t(ro) * kv_dim,
-                                                   stream);
-              }
-              ro += nm;
-            }
+            for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+              tela::magi2::ops::rms_norm_f32_out(q_mod.data + std::size_t(ro) * q_dim,
+                                                 aw.q_norm + std::size_t(m) * cfg.head_dim, nm * cfg.q_heads,
+                                                 cfg.head_dim, k_rms_eps, q_norm_f32.data + std::size_t(ro) * q_dim,
+                                                 stream);
+              tela::magi2::ops::rms_norm_f32_out(k_mod.data + std::size_t(ro) * kv_dim,
+                                                 aw.k_norm + std::size_t(m) * cfg.head_dim, nm * cfg.kv_heads,
+                                                 cfg.head_dim, k_rms_eps, k_norm_f32.data + std::size_t(ro) * kv_dim,
+                                                 stream);
+            });
           }
           tela::magi2::ops::modality_unpermute_f32(q_norm_f32.data, in.inv_perm, q_seq_f32.data, s, s, q_dim, stream);
           tela::magi2::ops::modality_unpermute_f32(k_norm_f32.data, in.inv_perm, k_seq_f32.data, s, s, kv_dim, stream);
@@ -754,24 +754,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
       auto inp = c.alloc<__nv_bfloat16>(s, hidden);
 
       if (!measuring) {
-        tela::magi2::ops::rms_norm_f32_out(s_cur, nullptr, s, mhc_dim, k_rms_eps, s_norm_f32.data, stream);
-        if (m_attn == 1) {
-          run_f32_gemm(aw.mhc_mlp_proj, s_norm_f32.data, h_logits.data, s, 24, mhc_dim, blas_ws.data, blas_ws.bytes,
-                       stream);
-        } else {
-          int ro = 0;
-          for (int m = 0; m < 3; ++m) {
-            const int nm = in.sizes[static_cast<std::size_t>(m)];
-            if (nm > 0) {
-              run_f32_gemm(aw.mhc_mlp_proj + std::size_t(m) * 24u * mhc_dim,
-                           s_norm_f32.data + std::size_t(ro) * mhc_dim, h_logits.data + std::size_t(ro) * 24u, nm, 24,
-                           mhc_dim, blas_ws.data, blas_ws.bytes, stream);
-            }
-            ro += nm;
-          }
-        }
-        tela::magi2::ops::add_bias_f32_inplace(h_logits.data, aw.mhc_mlp_bias, s, 24, stream);
-        tela::magi2::ops::mhc_pre(s_cur, h_logits.data, h_post.data, h_res.data, inp.data, s, hidden, stream);
+        run_mhc_pre(s_cur, aw.mhc_mlp_proj, aw.mhc_mlp_bias, m_attn, in.sizes, s, hidden, mhc_dim, s_norm_f32.data,
+                    h_logits.data, h_post.data, h_res.data, inp.data, blas_ws, stream);
       }
 
       if (split_mlp) attn_lease.release();
@@ -788,15 +772,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr,
             measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr);
         if (!measuring) {
-          int ro = 0;
-          for (int m = 0; m < 3; ++m) {
-            const int nm = in.sizes[static_cast<std::size_t>(m)];
-            if (nm > 0) {
-              norm::rms_norm(inp.data + std::size_t(ro) * hidden, mw_gu.pre_norm + std::size_t(m) * hidden, nm, hidden,
-                             k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
-            }
-            ro += nm;
-          }
+          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+            norm::rms_norm(inp.data + std::size_t(ro) * hidden, mw_gu.pre_norm + std::size_t(m) * hidden, nm, hidden,
+                           k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
+          });
         }
         auto gu = c.alloc<__nv_bfloat16>(s, 2 * cfg.intermediate_size);
         auto act = c.alloc<__nv_bfloat16>(s, cfg.intermediate_size);
@@ -824,15 +803,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr,
             measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr);
         if (!measuring) {
-          int ro = 0;
-          for (int m = 0; m < 3; ++m) {
-            const int nm = in.sizes[static_cast<std::size_t>(m)];
-            if (nm > 0) {
-              norm::rms_norm(inp.data + std::size_t(ro) * hidden, mw.pre_norm + std::size_t(m) * hidden, nm, hidden,
-                             k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
-            }
-            ro += nm;
-          }
+          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+            norm::rms_norm(inp.data + std::size_t(ro) * hidden, mw.pre_norm + std::size_t(m) * hidden, nm, hidden,
+                           k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
+          });
         }
 
         const int mid = cfg.split_merge_intermediate;
@@ -1012,6 +986,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
     attn_lease.release();
   }
 
+  if (!measuring && ring_owner && *ring_owner) {
+    ring_owner->reset();
+  }
+
   {
     const auto post_scope = c.scope();
     const bool adapter_resident = (weights_.resident_ptr(weights_.adapter_piece()) != nullptr);
@@ -1020,25 +998,26 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
 
     const AdapterWeights* paw = &aw;
     AdapterWeights streamed_aw{};
-    if (!measuring && !adapter_resident) {
+    if (!adapter_resident) {
       const Pieces& sp = weights_.stream_pieces();
-      const int sidx = weights_.stream_index(weights_.adapter_piece());
-      TELA_CHECK(sidx >= 0, "magi2 dit: missing adapter stream index");
-      auto post_buf = c.alloc<std::byte>(1, static_cast<int>(sp.slot_bytes));
-      const auto& copies = sp.copies[static_cast<std::size_t>(sidx)];
-      for (const Copy& cp : copies) {
-        if (cp.bytes == 0) continue;
-        if (cp.file) {
-          TELA_CHECK(weights_.uploader() != nullptr, "magi2 dit: missing uploader for Tier-2 PostAdapter");
-          weights_.uploader()->upload_streamed(post_buf.data + cp.offset, cp, stream);
-        } else {
-          CUDA_CHECK(cudaMemcpyAsync(post_buf.data + cp.offset, cp.host, cp.bytes, cudaMemcpyHostToDevice, stream));
+      const nn::Workspace post_buf = c.alloc_ws(sp.slot_bytes);
+      if (!measuring) {
+        const int sidx = weights_.stream_index(weights_.adapter_piece());
+        TELA_CHECK(sidx >= 0, "magi2 dit: missing adapter stream index");
+        auto* post_dst = static_cast<std::byte*>(post_buf.data);
+        const auto& copies = sp.copies[static_cast<std::size_t>(sidx)];
+        for (const Copy& cp : copies) {
+          if (cp.bytes == 0) continue;
+          if (cp.file) {
+            TELA_CHECK(weights_.uploader() != nullptr, "magi2 dit: missing uploader for Tier-2 PostAdapter");
+            weights_.uploader()->upload_streamed(post_dst + cp.offset, cp, stream);
+          } else {
+            CUDA_CHECK(cudaMemcpyAsync(post_dst + cp.offset, cp.host, cp.bytes, cudaMemcpyHostToDevice, stream));
+          }
         }
+        streamed_aw = weights_.bind_adapters(post_dst);
+        paw = &streamed_aw;
       }
-      streamed_aw = weights_.bind_adapters(post_buf.data);
-      paw = &streamed_aw;
-    } else if (measuring && !adapter_resident) {
-      (void)c.alloc_ws(weights_.stream_pieces().slot_bytes);
     }
 
     if (in.sizes[0] > 0) {
@@ -1121,13 +1100,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   }
 
   const Pieces& sp = weights_.stream_pieces();
-  int slots = 2;
-  for (int l = 0; l < weights_.config().num_layers; ++l) {
-    if (weights_.config().is_moe_layer(l)) {
-      slots = std::max(slots, 1 + weights_.layer_pieces(l).moe_pieces_per_head);
-    }
-  }
-  slots = std::min(slots, static_cast<int>(sp.copies.size()));
+  const int slots = compute_ring_slots(weights_);
   const std::size_t need_ring = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
   TELA_CHECK(ring_arena_.capacity() >= need_ring, "magi2 dit: ring workspace undersized");
 
@@ -1136,7 +1109,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
     ring = std::make_unique<Ring>(sp, slots, ring_arena_.at(0), stream, weights_.uploader());
     ring->prefetch();
     nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
-    execute_forward(ctx, in, ring.get(), stream);
+    execute_forward(ctx, in, &ring, stream);
     ring.reset();
   } catch (...) {
     ring.reset();

@@ -376,8 +376,6 @@ void test_turbo_vaed_oracle(const GpuContext& ctx) {
   constexpr int z_dim = wv::k_default_z_dim;
   constexpr int first_chunk = 2;
   constexpr int step_size = 2;
-  const std::array<int, 4> up_c = {16, 16, 16, 16};
-  const std::array<bool, 4> has_cin = {false, false, false, false};
   const std::array<bool, 4> has_up = {true, true, true, false};
   const std::array<bool, 4> has_t = {true, true, false, false};
 
@@ -428,8 +426,6 @@ void test_turbo_vaed_oracle(const GpuContext& ctx) {
   // Exercise conv_shortcut too by using 32 -> 16 on stage 1!
   const std::array<int, 4> stage_out = {32, 16, 16, 16};
   const std::array<bool, 4> stage_cin = {false, true, false, false};
-  (void)up_c;
-  (void)has_cin;
 
   const ConvRef conv_in = make_conv("decoder.conv_in.conv", stage_out[0], z_dim, 3, 3, 3, true, 0.025, 0.6);
   const ResRef mid0 = make_res("decoder.mid_block.resnets.0", stage_out[0], stage_out[0], false);

@@ -53,22 +53,6 @@ std::string format_shard_name(std::size_t idx_1based, std::size_t total) {
   return oss.str();
 }
 
-std::string read_small_text(const fs::path& path) {
-  os::FileReader reader(path);
-  const std::size_t sz = reader.size_bytes();
-  TELA_CHECK(sz <= (std::size_t(32) << 20), "magi2 quantize: config file exceeds 32 MiB");
-  std::string out(sz, '\0');
-  std::size_t off = 0;
-  while (off < sz) {
-    const std::size_t n =
-        reader.read_some(std::span<std::byte>(reinterpret_cast<std::byte*>(out.data() + off), sz - off));
-    if (n == 0) break;
-    off += n;
-  }
-  out.resize(off);
-  return out;
-}
-
 const char* static_dtype_code(Dtype dt) {
   switch (dt) {
     case Dtype::f32: return "F32";
@@ -150,20 +134,6 @@ std::size_t dtype_elem_bytes(Dtype dt) {
   throw std::runtime_error("magi2 quantize: unsupported dtype size");
 }
 
-int layer_group_of(std::string_view name) noexcept {
-  constexpr std::string_view k_pfx = "block.layers.";
-  if (!name.starts_with(k_pfx)) return -1;
-  const std::size_t dot = name.find('.', k_pfx.size());
-  if (dot == std::string_view::npos) return -1;
-  int v = 0;
-  for (std::size_t i = k_pfx.size(); i < dot; ++i) {
-    const char c = name[i];
-    if (c < '0' || c > '9') return -1;
-    v = v * 10 + (c - '0');
-  }
-  return v;
-}
-
 struct PlannedTensor {
   std::string src_name;
   std::string stem;
@@ -176,6 +146,48 @@ struct PlannedTensor {
   std::size_t estimated_bytes = 0;
   int layer_group = -1;
 };
+
+struct Int8WsLayout {
+  std::size_t chunk_cap = 0;
+  std::size_t f32_bytes = 0;
+  std::size_t bf16_bytes = 0;
+  std::size_t q_bytes = 0;
+  std::size_t sc_bytes = 0;
+  std::size_t total_bytes = 0;
+};
+
+Int8WsLayout int8_ws_layout(const PlannedTensor& pt) {
+  const std::size_t total_rows = checked::mul(std::size_t(pt.experts), std::size_t(pt.rows));
+  const std::size_t cols = std::size_t(pt.cols);
+  const std::size_t max_chunk_rows =
+      std::max<std::size_t>(1, (std::size_t(64) << 20) / std::max<std::size_t>(1, cols * 4u));
+  Int8WsLayout l{};
+  l.chunk_cap = std::min(total_rows, max_chunk_rows);
+  l.f32_bytes = checked::round_up(checked::mul(l.chunk_cap, cols * sizeof(float)), k_align);
+  l.bf16_bytes = checked::round_up(checked::mul(l.chunk_cap, cols * sizeof(std::uint16_t)), k_align);
+  l.q_bytes = checked::round_up(checked::mul(l.chunk_cap, cols), k_align);
+  l.sc_bytes = checked::round_up(checked::mul(l.chunk_cap, sizeof(float)), k_align);
+  l.total_bytes = checked::add(checked::add(l.f32_bytes, l.bf16_bytes), checked::add(l.q_bytes, l.sc_bytes));
+  return l;
+}
+
+struct Nvfp4WsLayout {
+  std::size_t f32_bytes = 0;
+  std::size_t nv_bytes = 0;
+  std::size_t lin_sc_bytes = 0;
+  std::size_t total_bytes = 0;
+};
+
+Nvfp4WsLayout nvfp4_ws_layout(const PlannedTensor& pt) {
+  const std::size_t plane_elems = checked::mul(std::size_t(pt.rows), std::size_t(pt.cols));
+  const std::size_t plane_scales = checked::mul(std::size_t(pt.rows), std::size_t(pt.cols / 16));
+  Nvfp4WsLayout l{};
+  l.f32_bytes = checked::round_up(checked::mul(plane_elems, sizeof(float)), k_align);
+  l.nv_bytes = checked::round_up(linear::nvfp4::weight_bytes(pt.rows, pt.cols, false), k_align);
+  l.lin_sc_bytes = checked::round_up(plane_scales, k_align);
+  l.total_bytes = checked::add(checked::add(l.f32_bytes, l.nv_bytes), l.lin_sc_bytes);
+  return l;
+}
 
 struct MaterializedTensor {
   TensorSpec spec;
@@ -209,23 +221,16 @@ std::vector<MaterializedTensor> quantize_tensor_int8_convrot(const Safetensors& 
   s_out.spec.bytes = checked::mul(total_rows, sizeof(float));
   s_out.bytes.resize(s_out.spec.bytes);
 
-  const std::size_t target_chunk_bytes = std::size_t(64) << 20;
-  const std::size_t max_chunk_rows = std::max<std::size_t>(1, target_chunk_bytes / std::max<std::size_t>(1, cols * 4u));
-  const std::size_t chunk_cap = std::min(total_rows, max_chunk_rows);
-
-  const std::size_t f32_bytes = checked::round_up(checked::mul(chunk_cap, cols * sizeof(float)), k_align);
-  const std::size_t bf16_bytes = checked::round_up(checked::mul(chunk_cap, cols * sizeof(std::uint16_t)), k_align);
-  const std::size_t q_bytes = checked::round_up(checked::mul(chunk_cap, cols), k_align);
-  const std::size_t sc_bytes = checked::round_up(checked::mul(chunk_cap, sizeof(float)), k_align);
-  const std::size_t need_dev = checked::add(checked::add(f32_bytes, bf16_bytes), checked::add(q_bytes, sc_bytes));
-  TELA_CHECK(dev_ws.capacity() >= need_dev, "magi2 quantize: pre-sized workspace too small for INT8-ConvRot");
+  const Int8WsLayout ws = int8_ws_layout(pt);
+  const std::size_t chunk_cap = ws.chunk_cap;
+  TELA_CHECK(dev_ws.capacity() >= ws.total_bytes, "magi2 quantize: pre-sized workspace too small for INT8-ConvRot");
 
   std::byte* d_base = dev_ws.at(0);
   auto* d_in_f32 = reinterpret_cast<float*>(d_base);
   auto* d_in_bf16 = reinterpret_cast<__nv_bfloat16*>(d_base);
-  auto* d_rot = reinterpret_cast<__nv_bfloat16*>(d_base + f32_bytes);
-  auto* d_q = d_base + f32_bytes + bf16_bytes;
-  auto* d_s = reinterpret_cast<float*>(d_base + f32_bytes + bf16_bytes + q_bytes);
+  auto* d_rot = reinterpret_cast<__nv_bfloat16*>(d_base + ws.f32_bytes);
+  auto* d_q = d_base + ws.f32_bytes + ws.bf16_bytes;
+  auto* d_s = reinterpret_cast<float*>(d_base + ws.f32_bytes + ws.bf16_bytes + ws.q_bytes);
 
   std::vector<std::byte> raw_buf(checked::mul(chunk_cap, cols * src_elem));
   std::vector<std::uint16_t> bf16_buf(tv.dtype == Dtype::f32 ? 0u : checked::mul(chunk_cap, cols));
@@ -312,16 +317,13 @@ std::vector<MaterializedTensor> quantize_tensor_nvfp4(const Safetensors& st, con
   sc2_out.spec.bytes = checked::mul(experts, sizeof(float));
   sc2_out.bytes.resize(sc2_out.spec.bytes);
 
-  const std::size_t f32_bytes = checked::round_up(checked::mul(plane_elems, sizeof(float)), k_align);
-  const std::size_t nv_bytes = checked::round_up(linear::nvfp4::weight_bytes(pt.rows, pt.cols, false), k_align);
-  const std::size_t lin_sc_bytes = checked::round_up(plane_scales, k_align);
-  const std::size_t need_dev = checked::add(checked::add(f32_bytes, nv_bytes), lin_sc_bytes);
-  TELA_CHECK(dev_ws.capacity() >= need_dev, "magi2 quantize: pre-sized workspace too small for NVFP4");
+  const Nvfp4WsLayout ws = nvfp4_ws_layout(pt);
+  TELA_CHECK(dev_ws.capacity() >= ws.total_bytes, "magi2 quantize: pre-sized workspace too small for NVFP4");
 
   std::byte* d_base = dev_ws.at(0);
   auto* d_f32 = reinterpret_cast<float*>(d_base);
-  void* d_nv_mem = d_base + f32_bytes;
-  auto* d_lin_scales = reinterpret_cast<std::uint8_t*>(d_base + f32_bytes + nv_bytes);
+  void* d_nv_mem = d_base + ws.f32_bytes;
+  auto* d_lin_scales = reinterpret_cast<std::uint8_t*>(d_base + ws.f32_bytes + ws.nv_bytes);
   const linear::Weight w_nv = linear::nvfp4::place_weight(d_nv_mem, pt.rows, pt.cols, 0, false);
 
   std::vector<std::byte> raw_buf(checked::mul(plane_elems, src_elem));
@@ -374,22 +376,9 @@ Arena prepare_quant_workspace(std::span<const PlannedTensor> plan) {
   std::size_t max_dev_ws = 0;
   for (const PlannedTensor& pt : plan) {
     if (pt.prec == TensorPrecision::int8_convrot) {
-      const std::size_t total_rows = checked::mul(std::size_t(pt.experts), std::size_t(pt.rows));
-      const std::size_t cols = std::size_t(pt.cols);
-      const std::size_t max_chunk_rows =
-          std::max<std::size_t>(1, (std::size_t(64) << 20) / std::max<std::size_t>(1, cols * 4u));
-      const std::size_t chunk_cap = std::min(total_rows, max_chunk_rows);
-      const std::size_t f32_b = checked::round_up(checked::mul(chunk_cap, cols * sizeof(float)), k_align);
-      const std::size_t bf16_b = checked::round_up(checked::mul(chunk_cap, cols * sizeof(std::uint16_t)), k_align);
-      const std::size_t q_b = checked::round_up(checked::mul(chunk_cap, cols), k_align);
-      const std::size_t sc_b = checked::round_up(checked::mul(chunk_cap, sizeof(float)), k_align);
-      max_dev_ws = std::max(max_dev_ws, checked::add(checked::add(f32_b, bf16_b), checked::add(q_b, sc_b)));
+      max_dev_ws = std::max(max_dev_ws, int8_ws_layout(pt).total_bytes);
     } else if (pt.prec == TensorPrecision::nvfp4) {
-      const std::size_t plane_elems = checked::mul(std::size_t(pt.rows), std::size_t(pt.cols));
-      const std::size_t f32_b = checked::round_up(checked::mul(plane_elems, sizeof(float)), k_align);
-      const std::size_t nv_b = checked::round_up(linear::nvfp4::weight_bytes(pt.rows, pt.cols, false), k_align);
-      const std::size_t lin_b = checked::round_up(checked::mul(std::size_t(pt.rows), std::size_t(pt.cols / 16)), k_align);
-      max_dev_ws = std::max(max_dev_ws, checked::add(checked::add(f32_b, nv_b), lin_b));
+      max_dev_ws = std::max(max_dev_ws, nvfp4_ws_layout(pt).total_bytes);
     }
   }
   Arena ws;
@@ -411,7 +400,7 @@ QuantizeReport quantize_checkpoint(const fs::path& src_checkpoint, const fs::pat
   const gpu::DeviceGuard dg(opts.device);
   const Safetensors st(src_checkpoint);
   QuantSummary src_quant{};
-  const Config cfg = opts.config_json.empty() ? Config::load(st, &src_quant) : Config::load_json(opts.config_json);
+  const Config cfg = Config::load(st, &src_quant, opts.config_json);
   validate(cfg);
 
   std::vector<PlannedTensor> plan;
@@ -424,17 +413,20 @@ QuantizeReport quantize_checkpoint(const fs::path& src_checkpoint, const fs::pat
     pt.src_name = name;
     pt.stem = strip_weight_suffix(name);
     pt.prec = classify_tensor(name, opts.profile);
-    pt.layer_group = layer_group_of(name);
+    pt.layer_group = parse_layer_index(name);
 
     if (pt.prec == TensorPrecision::bf16) {
       pt.estimated_bytes = tv.bytes;
     } else if (pt.prec == TensorPrecision::int8_convrot) {
       TELA_CHECK(tv.shape.size() == 2 || tv.shape.size() == 3,
                  "magi2 quantize: expected 2D/3D weight for INT8-ConvRot: " + name);
+      TELA_CHECK(is_float_dtype(tv.dtype), "magi2 quantize: INT8-ConvRot source must be float: " + name);
       pt.is_3d = (tv.shape.size() == 3);
       pt.experts = pt.is_3d ? static_cast<int>(tv.shape[0]) : 1;
       pt.rows = static_cast<int>(tv.shape[pt.is_3d ? 1 : 0]);
       pt.cols = static_cast<int>(tv.shape[pt.is_3d ? 2 : 1]);
+      TELA_CHECK(pt.experts > 0 && pt.rows > 0 && pt.cols > 0 && (pt.cols % linear::convrot::k_group_size) == 0,
+                 "magi2 quantize: INT8-ConvRot requires positive dims and cols % 256 == 0 for " + name);
       nlohmann::json cq = {
           {"format", "int8_tensorwise"},
           {"convrot", true},
@@ -448,10 +440,13 @@ QuantizeReport quantize_checkpoint(const fs::path& src_checkpoint, const fs::pat
     } else if (pt.prec == TensorPrecision::nvfp4) {
       TELA_CHECK(tv.shape.size() == 2 || tv.shape.size() == 3,
                  "magi2 quantize: expected 2D/3D weight for NVFP4: " + name);
+      TELA_CHECK(is_float_dtype(tv.dtype), "magi2 quantize: NVFP4 source must be float: " + name);
       pt.is_3d = (tv.shape.size() == 3);
       pt.experts = pt.is_3d ? static_cast<int>(tv.shape[0]) : 1;
       pt.rows = static_cast<int>(tv.shape[pt.is_3d ? 1 : 0]);
       pt.cols = static_cast<int>(tv.shape[pt.is_3d ? 2 : 1]);
+      TELA_CHECK(pt.experts > 0 && pt.rows > 0 && pt.cols > 0 && (pt.cols % 16) == 0,
+                 "magi2 quantize: NVFP4 requires positive dims and cols % 16 == 0 for " + name);
       nlohmann::json cq = {
           {"format", "nvfp4"},
           {"group_size", 16},
@@ -514,42 +509,56 @@ QuantizeReport quantize_checkpoint(const fs::path& src_checkpoint, const fs::pat
       {"tela_nvfp4_layout", "row_major_low_even"},
   };
 
-  for (std::size_t s = 0; s < shard_groups.size(); ++s) {
-    const std::string shard_name = format_shard_name(s + 1, shard_groups.size());
-    const fs::path shard_path = out_dir / parse::path_from_utf8(shard_name);
+  std::vector<std::pair<fs::path, fs::path>> staged_shards;
+  staged_shards.reserve(shard_groups.size());
+  try {
+    for (std::size_t s = 0; s < shard_groups.size(); ++s) {
+      const std::string shard_name = format_shard_name(s + 1, shard_groups.size());
+      const fs::path final_path = out_dir / parse::path_from_utf8(shard_name);
+      const fs::path stage_path = out_dir / parse::path_from_utf8(shard_name + ".stage");
 
-    std::vector<MaterializedTensor> shard_tensors;
-    for (std::size_t idx : shard_groups[s]) {
-      const PlannedTensor& pt = plan[idx];
-      if (pt.prec == TensorPrecision::bf16) {
-        MaterializedTensor m = copy_tensor_passthrough(st, pt);
-        ++report.bf16_passthrough_tensors;
-        shard_tensors.push_back(std::move(m));
-      } else if (pt.prec == TensorPrecision::int8_convrot) {
-        auto mats = quantize_tensor_int8_convrot(st, pt, dev_ws, uploader, stream);
-        ++report.int8_convrot_tensors;
-        for (auto& m : mats) shard_tensors.push_back(std::move(m));
-      } else {
-        auto mats = quantize_tensor_nvfp4(st, pt, opts.search_4over6, dev_ws, uploader, stream);
-        ++report.nvfp4_tensors;
-        for (auto& m : mats) shard_tensors.push_back(std::move(m));
+      std::vector<MaterializedTensor> shard_tensors;
+      for (std::size_t idx : shard_groups[s]) {
+        const PlannedTensor& pt = plan[idx];
+        if (pt.prec == TensorPrecision::bf16) {
+          MaterializedTensor m = copy_tensor_passthrough(st, pt);
+          ++report.bf16_passthrough_tensors;
+          shard_tensors.push_back(std::move(m));
+        } else if (pt.prec == TensorPrecision::int8_convrot) {
+          auto mats = quantize_tensor_int8_convrot(st, pt, dev_ws, uploader, stream);
+          ++report.int8_convrot_tensors;
+          for (auto& m : mats) shard_tensors.push_back(std::move(m));
+        } else {
+          auto mats = quantize_tensor_nvfp4(st, pt, opts.search_4over6, dev_ws, uploader, stream);
+          ++report.nvfp4_tensors;
+          for (auto& m : mats) shard_tensors.push_back(std::move(m));
+        }
       }
+
+      std::vector<TensorSpec> specs;
+      specs.reserve(shard_tensors.size());
+      for (const MaterializedTensor& m : shard_tensors) {
+        specs.push_back(m.spec);
+        weight_map[m.spec.name] = shard_name;
+        report.total_output_bytes = checked::add(report.total_output_bytes, static_cast<std::size_t>(m.spec.bytes));
+        ++report.total_tensors;
+      }
+
+      SafetensorsStreamWriter writer(stage_path, specs, shard_meta);
+      for (const MaterializedTensor& m : shard_tensors) {
+        writer.write_host(m.bytes.data(), m.bytes.size());
+      }
+      writer.finish();
+      staged_shards.emplace_back(stage_path, final_path);
     }
 
-    std::vector<TensorSpec> specs;
-    specs.reserve(shard_tensors.size());
-    for (const MaterializedTensor& m : shard_tensors) {
-      specs.push_back(m.spec);
-      weight_map[m.spec.name] = shard_name;
-      report.total_output_bytes = checked::add(report.total_output_bytes, static_cast<std::size_t>(m.spec.bytes));
-      ++report.total_tensors;
+    for (const auto& [stage_path, final_path] : staged_shards) {
+      os::atomic_replace(stage_path, final_path, true);
     }
-
-    SafetensorsStreamWriter writer(shard_path, specs, shard_meta);
-    for (const MaterializedTensor& m : shard_tensors) {
-      writer.write_host(m.bytes.data(), m.bytes.size());
-    }
-    writer.finish();
+  } catch (...) {
+    std::error_code ec;
+    for (const auto& [stage_path, _] : staged_shards) fs::remove(stage_path, ec);
+    throw;
   }
 
   fs::path src_cfg = opts.config_json;
@@ -559,7 +568,8 @@ QuantizeReport quantize_checkpoint(const fs::path& src_checkpoint, const fs::pat
     if (fs::is_regular_file(sidecar, ec)) src_cfg = sidecar;
   }
   if (!src_cfg.empty()) {
-    write_bytes_atomic(out_dir / "config.json", read_small_text(src_cfg));
+    write_bytes_atomic(out_dir / "config.json",
+                       os::read_file_bounded(src_cfg, std::size_t(32) << 20, "magi2 quantize config.json"));
   }
 
   nlohmann::json index_json;
@@ -756,7 +766,7 @@ void MoeHessianCapture::save_atomic(const fs::path& out_path) const {
     }
   }
 
-  fs::create_directories(out_path.parent_path());
+  if (!out_path.parent_path().empty()) fs::create_directories(out_path.parent_path());
   SafetensorsStreamWriter writer(out_path, specs);
   for (std::size_t i = 0; i < specs.size(); ++i) {
     writer.write_host(ptrs[i], static_cast<std::size_t>(specs[i].bytes));

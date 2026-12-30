@@ -92,7 +92,7 @@ std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows, int kv_
   const std::size_t dense = dense_bytes(path, eff_kv, eff_kv_heads);
   if (kv_rows > 0 && kv_rows != rows) return dense;
   if (eff_kv_heads != heads) {
-    if (rows < k_spark_min_sparse_rows || rows > k_spark_max_rows) return dense;
+    if (rows > k_spark_max_rows) return dense;
     if (path != Path::mma_int8 && path != Path::mma_fp8) return dense;
     return std::max(dense, spark_bytes(rows, heads, eff_kv_heads));
   }

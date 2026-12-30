@@ -50,6 +50,7 @@ struct ShardWriteSpec {
 
 std::optional<QuantProfile> parse_quant_profile(std::string_view name) noexcept;
 std::string_view quant_profile_name(QuantProfile profile) noexcept;
+int parse_layer_index(std::string_view tensor_name) noexcept;
 bool is_outer_moe_layer(int layer) noexcept;
 int exl3_bits_of(TensorPrecision prec) noexcept;
 TensorPrecision classify_tensor(std::string_view tensor_name, QuantProfile profile);

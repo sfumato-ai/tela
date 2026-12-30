@@ -5,14 +5,15 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/json.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "kernels/conv/conv3d_bf16.h"
 #include "models/wan_vae/kernels/ops.h"
 #include "models/wan_vae/wan_vae.h"
 
 #include <cuda_bf16.h>
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -50,9 +51,7 @@ void apply_turbo_sidecar_json(const fs::path& ckpt_path, TurboVAEDConfig& cfg) {
     }
   }
   if (json_path.empty()) return;
-  const os::MappedFile map(json_path);
-  const std::string_view text(reinterpret_cast<const char*>(map.data()), map.size());
-  const nlohmann::json j = nlohmann::json::parse(text.begin(), text.end());
+  const nlohmann::json j = parse::json_checked(os::read_file_bounded(json_path, std::size_t(4) << 20, "TurboVAED config"));
   if (!j.is_object()) return;
   if (j.contains("first_chunk_size") && j["first_chunk_size"].is_number_integer()) {
     cfg.first_chunk_size = j["first_chunk_size"].get<int>();

@@ -37,24 +37,24 @@ constexpr std::array<SizeEntry, 12> k_preset_sizes = {{
     {"720p", "21:9", 1472, 640},
 }};
 
-bool has_pickle_or_zip_magic(const std::filesystem::path& path) {
+}  // namespace
+
+void reject_pickle_or_zip(const std::filesystem::path& path, const char* label) {
   os::FileReader reader(path);
-  if (reader.size_bytes() < 2) return false;
+  const std::size_t file_size = reader.size_bytes();
+  if (file_size < 2u) return;
   std::array<std::byte, 4> hdr{};
   const std::size_t n = reader.read_some(hdr);
-  if (n >= 4 && hdr[0] == std::byte{'P'} && hdr[1] == std::byte{'K'} && hdr[2] == std::byte{0x03} &&
-      hdr[3] == std::byte{0x04}) {
-    return true;
+  const bool is_zip = (n >= 4 && hdr[0] == std::byte{'P'} && hdr[1] == std::byte{'K'} &&
+                       hdr[2] == std::byte{0x03} && hdr[3] == std::byte{0x04});
+  const bool is_pickle = (n >= 2 && hdr[0] == std::byte{0x80} &&
+                          (hdr[1] == std::byte{0x02} || hdr[1] == std::byte{0x03} || hdr[1] == std::byte{0x04} ||
+                           hdr[1] == std::byte{0x05}));
+  if (is_zip || is_pickle) {
+    throw std::runtime_error(std::string(label) + ": pickle/.pyt archive rejected at runtime (convert to safetensors): " +
+                             parse::utf8_from_path(path));
   }
-  if (n >= 2 && hdr[0] == std::byte{0x80} &&
-      (hdr[1] == std::byte{0x02} || hdr[1] == std::byte{0x03} || hdr[1] == std::byte{0x04} ||
-       hdr[1] == std::byte{0x05})) {
-    return true;
-  }
-  return false;
 }
-
-}  // namespace
 
 std::optional<std::pair<int, int>> lookup_preset_size(std::string_view resolution,
                                                       std::string_view aspect_ratio) noexcept {
@@ -91,10 +91,7 @@ AudioLatentStats validate_audio_latent_stats(const std::filesystem::path& path) 
   if (path.empty()) {
     throw std::runtime_error("ear_vae stats: path is empty");
   }
-  if (has_pickle_or_zip_magic(path)) {
-    throw std::runtime_error("ear_vae stats: pickle/.pyt archive rejected at runtime (convert to safetensors): " +
-                             parse::utf8_from_path(path));
-  }
+  reject_pickle_or_zip(path, "ear_vae stats");
   const Safetensors st(path);
   if (!st.has("mean") || !st.has("std")) {
     throw std::runtime_error("ear_vae stats: missing required 'mean' and/or 'std' tensors in " +

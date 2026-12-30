@@ -77,17 +77,17 @@ struct FamilyExtras {
 };
 
 constexpr std::array<engine::OptionDef, 14> k_family_options = {{
-    {"video_vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
-    {"turbo_vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
-    {"audio_vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
-    {"audio_latent_stats", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
-    {"dit_config", engine::OptionKind::host_path, engine::HttpMode::deny},
+    {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
+    {"turbo-vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
+    {"audio-vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
+    {"audio-latent-stats", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
+    {"dit-config", engine::OptionKind::host_path, engine::HttpMode::deny},
     {"shift", engine::OptionKind::number, engine::HttpMode::allow},
-    {"audio_shift", engine::OptionKind::number, engine::HttpMode::allow},
+    {"audio-shift", engine::OptionKind::number, engine::HttpMode::allow},
     {"fps", engine::OptionKind::number, engine::HttpMode::allow},
     {"seconds", engine::OptionKind::number, engine::HttpMode::allow},
     {"resolution", engine::OptionKind::text, engine::HttpMode::allow},
-    {"aspect_ratio", engine::OptionKind::text, engine::HttpMode::allow},
+    {"aspect-ratio", engine::OptionKind::text, engine::HttpMode::allow},
     {"tier1", engine::OptionKind::flag, engine::HttpMode::allow},
     {"spark", engine::OptionKind::flag, engine::HttpMode::allow},
     {"spark-topk", engine::OptionKind::number, engine::HttpMode::allow},
@@ -96,24 +96,23 @@ constexpr std::array<engine::OptionDef, 14> k_family_options = {{
 FamilyExtras parse_extras(const engine::Options& opts) {
   FamilyExtras ex{};
   for (const std::string& raw : opts.extra) {
-    const auto eq = raw.find('=');
-    const std::string key = parse::ascii_lower(parse::trim(eq == std::string::npos ? std::string_view(raw)
-                                                                                   : std::string_view(raw).substr(0, eq)));
-    const std::string_view val = (eq == std::string::npos) ? std::string_view{} : parse::trim(std::string_view(raw).substr(eq + 1));
-    if (key == "video_vae" || key == "vae") {
+    const parse::OptionPair pair = parse::split_pair(raw, true);
+    const std::string_view key = parse::trim(pair.key);
+    const std::string_view val = parse::trim(pair.value);
+    if (key == "video-vae" || key == "vae") {
       ex.video_vae = parse::path_from_utf8(val);
-    } else if (key == "turbo_vae" || key == "turbo_vaed") {
+    } else if (key == "turbo-vae" || key == "turbo-vaed") {
       ex.turbo_vae = parse::path_from_utf8(val);
-    } else if (key == "audio_vae" || key == "ear_vae") {
+    } else if (key == "audio-vae" || key == "ear-vae") {
       ex.audio_vae = parse::path_from_utf8(val);
-    } else if (key == "audio_latent_stats" || key == "audio_stats") {
+    } else if (key == "audio-latent-stats" || key == "audio-stats") {
       ex.audio_latent_stats = parse::path_from_utf8(val);
-    } else if (key == "dit_config") {
+    } else if (key == "dit-config") {
       ex.dit_config = parse::path_from_utf8(val);
     } else if (key == "shift") {
       ex.shift = parse::number<float>("shift", val, val);
-    } else if (key == "audio_shift") {
-      ex.audio_shift = parse::number<float>("audio_shift", val, val);
+    } else if (key == "audio-shift") {
+      ex.audio_shift = parse::number<float>("audio-shift", val, val);
     } else if (key == "fps") {
       ex.fps = parse::number<float>("fps", val, val);
       ex.has_explicit_fps = true;
@@ -122,16 +121,16 @@ FamilyExtras parse_extras(const engine::Options& opts) {
       ex.has_explicit_seconds = true;
     } else if (key == "resolution") {
       ex.resolution = std::string(val);
-    } else if (key == "aspect_ratio") {
+    } else if (key == "aspect-ratio") {
       ex.aspect_ratio = std::string(val);
     } else if (key == "tier1") {
       ex.enable_tier1 = parse::toggle("tier1", val);
     } else if (key == "spark") {
       ex.spark = parse::toggle("spark", val);
-    } else if (key == "spark-topk" || key == "spark_topk") {
+    } else if (key == "spark-topk") {
       ex.spark_topk = parse::number<float>("spark-topk", val, val);
     } else {
-      throw parse::ValidationError("magi2: unknown option '" + key + "'", key);
+      throw parse::ValidationError("magi2: unknown option '" + std::string(key) + "'", std::string(key));
     }
   }
   if (!std::isfinite(ex.spark_topk) || ex.spark_topk <= 0.0f || ex.spark_topk > 1.0f) {
@@ -141,7 +140,7 @@ FamilyExtras parse_extras(const engine::Options& opts) {
     throw parse::ValidationError("magi2: shift must be positive and finite", "shift");
   }
   if (!std::isfinite(ex.audio_shift) || ex.audio_shift <= 0.0f) {
-    throw parse::ValidationError("magi2: audio_shift must be positive and finite", "audio_shift");
+    throw parse::ValidationError("magi2: audio-shift must be positive and finite", "audio-shift");
   }
   if (ex.fps != 12.5f && ex.fps != 25.0f) {
     throw parse::ValidationError("magi2: fps must be 12.5 or 25.0", "fps");
@@ -153,7 +152,7 @@ FamilyExtras parse_extras(const engine::Options& opts) {
     const std::string res = ex.resolution.empty() ? "540p" : ex.resolution;
     const std::string asp = ex.aspect_ratio.empty() ? "16:9" : ex.aspect_ratio;
     if (!lookup_preset_size(res, asp).has_value()) {
-      throw parse::ValidationError("magi2: unsupported resolution/aspect_ratio preset (" + res + ", " + asp + ")",
+      throw parse::ValidationError("magi2: unsupported resolution/aspect-ratio preset (" + res + ", " + asp + ")",
                                    "resolution");
     }
   }
@@ -274,7 +273,11 @@ class Magi2Pipeline final : public engine::Pipeline {
   Magi2Pipeline() = default;
   ~Magi2Pipeline() noexcept override { release_vram_impl(nullptr); }
 
-  engine::ModelSpec spec() const override { return make_model_spec(cfg_); }
+  engine::ModelSpec spec() const override {
+    engine::ModelSpec s = make_model_spec(cfg_);
+    if (is_ready_) s.default_fps = extras_.fps;
+    return s;
+  }
 
   engine::RenderMeta meta() const override {
     engine::RenderMeta m;
@@ -345,12 +348,7 @@ class Magi2Pipeline final : public engine::Pipeline {
 
     const checkpoint::Meta probed = checkpoint::probe(plan.ckpt_path);
     if (const Safetensors* st = checkpoint::as_safetensors(probed)) {
-      if (!plan.extras.dit_config.empty()) {
-        plan.cfg = Config::load_json(plan.extras.dit_config);
-        (void)Config::load(*st);
-      } else {
-        plan.cfg = Config::load(*st);
-      }
+      plan.cfg = Config::load(*st, nullptr, plan.extras.dit_config);
     } else {
       plan.cfg = plan.extras.dit_config.empty() ? Config::magi2_482b() : Config::load_json(plan.extras.dit_config);
       validate(plan.cfg);
@@ -402,14 +400,26 @@ class Magi2Pipeline final : public engine::Pipeline {
         throw;
       }
     } else {
-      if (loras_changed) {
-        dit_.set_loras(plan.loras, stream);
-      }
-      if (plan.action == WeightAction::rebudget) {
+      const bool did_rebudget = (plan.action == WeightAction::rebudget);
+      if (did_rebudget) {
         (void)dit_.rebudget(plan.vram_budget, stream);
         if (plan.strict_fastpath && dit_.weights().summary().tier1_partial_pin) {
+          (void)dit_.rebudget(vram_budget_, stream);
           throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
         }
+      }
+      if (loras_changed) {
+        try {
+          dit_.set_loras(plan.loras, stream);
+        } catch (...) {
+          if (did_rebudget) (void)dit_.rebudget(vram_budget_, stream);
+          throw;
+        }
+      }
+      if (plan.text_encoder_path != text_encoder_path_ || plan.tokenizer_path != tokenizer_path_ ||
+          plan.device != device_ || plan.vram_budget != vram_budget_) {
+        if (text_enc_) text_enc_->evict();
+        text_enc_.reset();
       }
       dit_.set_cuda_graph(plan.cuda_graph);
       dit_.set_cancel_flag(cancel_flag_);

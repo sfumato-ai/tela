@@ -562,8 +562,15 @@ void test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(const fs::path&
     good.device = 0;
     good.has_explicit_vram_budget = true;
     good.vram_budget_bytes = std::size_t(1024) << 20;
+    good.extra = {"fps=12.5", "aspect-ratio=9:16", "resolution=540p", "audio-shift=3.0"};
+    fam.validate(good);
     pipe->configure(good, prof, stream, nullptr, nullptr);
+    require(pipe->spec().default_fps == 12.5f, "spec().default_fps must reflect configured --fps 12.5");
     const engine::RenderMeta meta_ok = pipe->meta();
+
+    engine::Options kebab_and_under = good;
+    kebab_and_under.extra = {"fps=25", "aspect_ratio=16:9", "audio_shift=3.0"};
+    fam.validate(kebab_and_under);
 
     engine::Options bad_lora = good;
     lora::File missing{};
@@ -583,9 +590,9 @@ void test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(const fs::path&
       write_safetensors(bad_stats, tv);
     }
     engine::Options bad_s = good;
-    bad_s.extra = {"audio_latent_stats=" + parse::utf8_from_path(bad_stats)};
+    bad_s.extra = {"audio-latent-stats=" + parse::utf8_from_path(bad_stats)};
     require(!check::error_of([&] { pipe->configure(bad_s, prof, stream, nullptr, nullptr); }).empty(),
-            "NaN audio_latent_stats must throw");
+            "NaN audio-latent-stats must throw");
 
     engine::Options bad_dev = good;
     bad_dev.device = 99;

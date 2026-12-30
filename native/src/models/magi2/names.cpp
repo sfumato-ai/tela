@@ -53,15 +53,11 @@ std::vector<lora::Alias> lora_aliases(std::string_view raw_key) {
     return {};
   }
 
-  static constexpr std::array<std::string_view, 8> k_dense_2d_tails = {{
+  static constexpr std::array<std::string_view, 4> k_dense_2d_tails = {{
       ".attention.linear_qkv",
       ".attention.linear_proj",
       ".mlp.shared_gate_up_proj",
       ".mlp.shared_down_proj",
-      ".mlp.split_linear",
-      ".mlp.merge_linear",
-      ".mlp.gate_up_proj",
-      ".mlp.down_proj",
   }};
   for (std::string_view target_tail : k_dense_2d_tails) {
     if (!lora::eq_sep(tail, target_tail, under)) continue;
@@ -99,16 +95,13 @@ std::vector<lora::Linear> lora_linears(const Config& cfg) {
   std::vector<lora::Linear> out;
   for (int l = 0; l < cfg.num_layers; ++l) {
     const std::string pfx = "layers." + std::to_string(l) + ".";
-    const int attn_mods = cfg.attn_modalities(l);
-    out.push_back({pfx + "attention.linear_qkv", attn_mods * cfg.qkv_rows(), cfg.hidden, attn_mods * cfg.qkv_rows(),
-                   lora::BranchKind::kernel, false, 0, false, l});
-    out.push_back({pfx + "attention.linear_proj", attn_mods * cfg.hidden, cfg.q_dim(), attn_mods * cfg.hidden,
-                   lora::BranchKind::kernel, false, 0, false, l});
+    if (cfg.attn_modalities(l) == 1) {
+      out.push_back({pfx + "attention.linear_qkv", cfg.qkv_rows(), cfg.hidden, cfg.qkv_rows(),
+                     lora::BranchKind::kernel, false, 0, false, l});
+      out.push_back({pfx + "attention.linear_proj", cfg.hidden, cfg.q_dim(), cfg.hidden,
+                     lora::BranchKind::kernel, false, 0, false, l});
+    }
     if (cfg.is_moe_layer(l)) {
-      out.push_back({pfx + "mlp.split_linear", cfg.split_merge_intermediate, cfg.hidden, cfg.split_merge_intermediate,
-                     lora::BranchKind::kernel, false, 0, false, l});
-      out.push_back({pfx + "mlp.merge_linear", cfg.hidden, cfg.split_merge_intermediate, cfg.hidden,
-                     lora::BranchKind::kernel, false, 0, false, l});
       out.push_back({pfx + "mlp.shared_gate_up_proj", 2 * cfg.shared_intermediate, cfg.hidden,
                      2 * cfg.shared_intermediate, lora::BranchKind::kernel, false, 0, false, l});
       out.push_back({pfx + "mlp.shared_down_proj", cfg.hidden, cfg.shared_intermediate, cfg.hidden,
@@ -120,11 +113,6 @@ std::vector<lora::Linear> lora_linears(const Config& cfg) {
         out.push_back({pfx + "mlp.modality_down_proj" + ms, cfg.hidden, cfg.modality_intermediate, cfg.hidden,
                        lora::BranchKind::kernel, false, 0, false, l});
       }
-    } else {
-      out.push_back({pfx + "mlp.gate_up_proj", 3 * 2 * cfg.intermediate_size, cfg.hidden,
-                     3 * 2 * cfg.intermediate_size, lora::BranchKind::kernel, false, 0, false, l});
-      out.push_back({pfx + "mlp.down_proj", 3 * cfg.hidden, cfg.intermediate_size, 3 * cfg.hidden,
-                     lora::BranchKind::kernel, false, 0, false, l});
     }
   }
   return out;

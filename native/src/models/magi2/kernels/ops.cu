@@ -261,14 +261,14 @@ compute_fourier_rope96_kernel(const float* __restrict__ coords, float* __restric
       const int a = axis - 1;
       const float size = cr[4 + a];
       const float ref = cr[7 + a];
-      const float scale = (ref == 1.0f && size == 1.0f) ? 1.0f : ((ref - 1.0f) / (size - 1.0f));
+      const float scale = (size == 1.0f) ? 1.0f : ((ref - 1.0f) / (size - 1.0f));
       const float center = (a == 0) ? 0.0f : ((size - 1.0f) * 0.5f);
       pos = (cr[1 + a] - center) * scale;
     }
   } else {
     const float size = cr[3 + axis];
     const float ref = cr[6 + axis];
-    const float scale = (ref == 1.0f && size == 1.0f) ? 1.0f : ((ref - 1.0f) / (size - 1.0f));
+    const float scale = (size == 1.0f) ? 1.0f : ((ref - 1.0f) / (size - 1.0f));
     const float center = (axis == 0) ? 0.0f : ((size - 1.0f) * 0.5f);
     pos = (cr[axis] - center) * scale;
   }
@@ -404,6 +404,8 @@ gather_rows_kernel(const ElemT* __restrict__ src, const std::int32_t* __restrict
   const int sr = perm[r];
   if (sr >= 0 && sr < src_rows) {
     dst[idx] = src[std::size_t(sr) * std::size_t(cols) + c];
+  } else {
+    dst[idx] = ElemT{};
   }
 }
 
@@ -561,9 +563,7 @@ swiglu7_bf16_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __
   const std::size_t r = idx / std::size_t(inter);
   const std::size_t c = idx - r * std::size_t(inter);
   const __nv_bfloat16* row = gate_up + r * std::size_t(2 * inter);
-  const float g = fminf(to_f32(row[c]), 7.0f);
-  const float u = fminf(fmaxf(to_f32(row[std::size_t(inter) + c]), -7.0f), 7.0f);
-  out[idx] = from_f32<__nv_bfloat16>(g * kernels::sigmoid_f32(1.702f * g) * (u + 1.0f));
+  out[idx] = from_f32<__nv_bfloat16>(kernels::swiglu7_f32(to_f32(row[c]), to_f32(row[std::size_t(inter) + c])));
 }
 
 __global__ void __launch_bounds__(k_block)

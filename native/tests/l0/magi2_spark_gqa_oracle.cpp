@@ -731,6 +731,14 @@ int main() {
     // Warm up allocator/context before VramScope check.
     test_router_guards_and_kv_sizing(ctx.stream.get());
 
+    for (const attn::Path p : {attn::Path::mma_int8, attn::Path::mma_fp8}) {
+      for (const int rows : {65, 257, 1025}) {
+        const std::size_t ws = attn::workspace_bytes(p, rows, 64, rows, 8);
+        const std::size_t sb = attn::spark_bytes(rows, 64, 8);
+        require(ws >= sb, "GQA workspace_bytes must cover spark_bytes for rows=" + std::to_string(rows));
+      }
+    }
+
     {
       VramScope vram;
       test_gqa_spark_oracles(rng, ctx.stream.get());

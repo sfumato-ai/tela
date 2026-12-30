@@ -356,40 +356,43 @@ DenseSlot add_dense_st(const Safetensors& st, std::string_view stem, int rows, i
   }
 
   const auto spec = quant::parse_comfy_quant(st, stem);
+  const bool is_asym = st.has(base + ".weight_codebook") || (spec && spec->format == "asym_w4a8_int8");
+
+  if (is_asym) {
+    TELA_CHECK(w.dtype == Dtype::i8 || w.dtype == Dtype::u8,
+               "magi2 weights: asym_w4a8 expected I8/U8 codes for " + wkey);
+    TELA_CHECK(w.shape[0] == rows && w.shape[1] * 2 == cols, "magi2 weights: asym_w4a8 shape mismatch for " + wkey);
+    const int gs = (spec && spec->group_size > 0) ? spec->group_size : linear::asym_w4a8::k_default_group_size;
+    const int cg = (spec && spec->convrot.value_or(spec->convrot_groupsize > 0)) ? spec->convrot_groupsize : 0;
+    const TensorView& cb = st.at(base + ".weight_codebook");
+    const TensorView& sch = st.at(base + ".weight_s_channel");
+    const TensorView& srel = st.at(base + ".weight_s_rel");
+    TELA_CHECK(cb.shape.size() == 1 && cb.shape[0] == linear::asym_w4a8::k_codebook_size,
+               "magi2 weights: asym_w4a8 codebook must be [16] for " + base);
+    TELA_CHECK(srel.dtype == Dtype::f8_e4m3 && srel.shape.size() == 2 && srel.shape[0] == rows &&
+                   srel.shape[1] == cols / gs,
+               "magi2 weights: asym_w4a8 s_rel shape mismatch for " + base);
+    slot.is_asym_w4a8 = true;
+    slot.group_size = gs;
+    slot.convrot_groupsize = cg;
+    slot.data_offset = bump_align(piece.bytes, w.bytes);
+    piece.slices.push_back(make_st_slice(st, w, 0, w.bytes, CopyOp::raw, slot.data_offset, w.bytes));
+    const std::size_t cb_bytes = std::size_t(linear::asym_w4a8::k_codebook_size) * sizeof(float);
+    slot.codebook_offset = bump_align(piece.bytes, cb_bytes);
+    piece.slices.push_back(
+        make_st_slice(st, cb, 0, cb.bytes, cb.dtype == Dtype::f32 ? CopyOp::raw : CopyOp::cast_to_f32,
+                      slot.codebook_offset, cb_bytes));
+    const std::size_t sch_bytes = checked::mul(std::size_t(rows), sizeof(float));
+    slot.s_channel_offset = bump_align(piece.bytes, sch_bytes);
+    piece.slices.push_back(
+        make_st_slice(st, sch, 0, sch.bytes, sch.dtype == Dtype::f32 ? CopyOp::raw : CopyOp::cast_to_f32,
+                      slot.s_channel_offset, sch_bytes));
+    slot.s_rel_offset = bump_align(piece.bytes, srel.bytes);
+    piece.slices.push_back(make_st_slice(st, srel, 0, srel.bytes, CopyOp::raw, slot.s_rel_offset, srel.bytes));
+    return slot;
+  }
 
   if (w.dtype == Dtype::i8) {
-    const bool is_asym = st.has(base + ".weight_codebook") || (spec && spec->format == "asym_w4a8_int8");
-    if (is_asym) {
-      TELA_CHECK(w.shape[0] == rows && w.shape[1] * 2 == cols, "magi2 weights: asym_w4a8 shape mismatch for " + wkey);
-      const int gs = (spec && spec->group_size > 0) ? spec->group_size : linear::asym_w4a8::k_default_group_size;
-      const int cg = (spec && spec->convrot.value_or(spec->convrot_groupsize > 0)) ? spec->convrot_groupsize : 0;
-      const TensorView& cb = st.at(base + ".weight_codebook");
-      const TensorView& sch = st.at(base + ".weight_s_channel");
-      const TensorView& srel = st.at(base + ".weight_s_rel");
-      TELA_CHECK(cb.shape.size() == 1 && cb.shape[0] == linear::asym_w4a8::k_codebook_size,
-                 "magi2 weights: asym_w4a8 codebook must be [16] for " + base);
-      TELA_CHECK(srel.dtype == Dtype::f8_e4m3 && srel.shape.size() == 2 && srel.shape[0] == rows &&
-                     srel.shape[1] == cols / gs,
-                 "magi2 weights: asym_w4a8 s_rel shape mismatch for " + base);
-      slot.is_asym_w4a8 = true;
-      slot.group_size = gs;
-      slot.convrot_groupsize = cg;
-      slot.data_offset = bump_align(piece.bytes, w.bytes);
-      piece.slices.push_back(make_st_slice(st, w, 0, w.bytes, CopyOp::raw, slot.data_offset, w.bytes));
-      const std::size_t cb_bytes = std::size_t(linear::asym_w4a8::k_codebook_size) * sizeof(float);
-      slot.codebook_offset = bump_align(piece.bytes, cb_bytes);
-      piece.slices.push_back(
-          make_st_slice(st, cb, 0, cb.bytes, cb.dtype == Dtype::f32 ? CopyOp::raw : CopyOp::cast_to_f32,
-                        slot.codebook_offset, cb_bytes));
-      const std::size_t sch_bytes = checked::mul(std::size_t(rows), sizeof(float));
-      slot.s_channel_offset = bump_align(piece.bytes, sch_bytes);
-      piece.slices.push_back(
-          make_st_slice(st, sch, 0, sch.bytes, sch.dtype == Dtype::f32 ? CopyOp::raw : CopyOp::cast_to_f32,
-                        slot.s_channel_offset, sch_bytes));
-      slot.s_rel_offset = bump_align(piece.bytes, srel.bytes);
-      piece.slices.push_back(make_st_slice(st, srel, 0, srel.bytes, CopyOp::raw, slot.s_rel_offset, srel.bytes));
-      return slot;
-    }
 
     TELA_CHECK(w.shape[0] == rows && w.shape[1] == cols, "magi2 weights: INT8 shape mismatch for " + wkey);
     slot.format = sw::QuantFormat::int8;
@@ -540,6 +543,8 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
   const TensorView& w = st.at(wkey);
   TELA_CHECK(w.shape.size() == 3 && w.shape[0] == total_experts,
              "magi2 weights: MoE weight must be 3D [H*E, N, K*] for " + wkey);
+  TELA_CHECK(total_heads > 0 && (w.bytes % static_cast<std::size_t>(total_heads)) == 0,
+             "magi2 weights: MoE weight byte size not divisible by moe_heads for " + wkey);
   const std::size_t w_head_bytes = w.bytes / static_cast<std::size_t>(total_heads);
   const std::size_t w_head_off = static_cast<std::size_t>(head_idx) * w_head_bytes;
 
@@ -556,50 +561,53 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
   }
 
   const auto spec = quant::parse_comfy_quant(st, stem);
+  const bool is_asym = st.has(base + ".weight_codebook") || (spec && spec->format == "asym_w4a8_int8");
+
+  if (is_asym) {
+    TELA_CHECK(w.dtype == Dtype::i8 || w.dtype == Dtype::u8,
+               "magi2 weights: MoE asym_w4a8 expected I8/U8 codes for " + wkey);
+    TELA_CHECK(w.shape[1] == rows && w.shape[2] * 2 == cols, "magi2 weights: MoE asym_w4a8 shape mismatch for " + wkey);
+    const int gs = (spec && spec->group_size > 0) ? spec->group_size : linear::asym_w4a8::k_default_group_size;
+    const int cg = (spec && spec->convrot.value_or(spec->convrot_groupsize > 0)) ? spec->convrot_groupsize : 0;
+    const TensorView& cb = st.at(base + ".weight_codebook");
+    const TensorView& sch = st.at(base + ".weight_s_channel");
+    const TensorView& srel = st.at(base + ".weight_s_rel");
+    TELA_CHECK(cb.shape.size() == 1 && cb.shape[0] == linear::asym_w4a8::k_codebook_size,
+               "magi2 weights: MoE asym_w4a8 codebook must be [16] for " + base);
+    TELA_CHECK(sch.shape.size() == 2 && sch.shape[0] == total_experts && sch.shape[1] == rows,
+               "magi2 weights: MoE asym_w4a8 s_channel shape mismatch for " + base);
+    TELA_CHECK(srel.dtype == Dtype::f8_e4m3 && srel.shape.size() == 3 && srel.shape[0] == total_experts &&
+                   srel.shape[1] == rows && srel.shape[2] == cols / gs,
+               "magi2 weights: MoE asym_w4a8 s_rel shape mismatch for " + base);
+    slot.is_asym_w4a8 = true;
+    slot.group_size = gs;
+    slot.convrot_groupsize = cg;
+    slot.data_offset = bump_align(piece.bytes, w_head_bytes);
+    piece.slices.push_back(make_st_slice(st, w, w_head_off, w_head_bytes, CopyOp::raw, slot.data_offset, w_head_bytes));
+
+    const std::size_t cb_bytes = std::size_t(linear::asym_w4a8::k_codebook_size) * sizeof(float);
+    slot.codebook_offset = bump_align(piece.bytes, cb_bytes);
+    piece.slices.push_back(
+        make_st_slice(st, cb, 0, cb.bytes, cb.dtype == Dtype::f32 ? CopyOp::raw : CopyOp::cast_to_f32,
+                      slot.codebook_offset, cb_bytes));
+
+    const std::size_t sch_head_src = sch.bytes / static_cast<std::size_t>(total_heads);
+    const std::size_t sch_head_off = static_cast<std::size_t>(head_idx) * sch_head_src;
+    const std::size_t sch_head_dst = checked::mul(checked::mul(std::size_t(experts_per_head), std::size_t(rows)), sizeof(float));
+    slot.s_channel_offset = bump_align(piece.bytes, sch_head_dst);
+    piece.slices.push_back(
+        make_st_slice(st, sch, sch_head_off, sch_head_src, sch.dtype == Dtype::f32 ? CopyOp::raw : CopyOp::cast_to_f32,
+                      slot.s_channel_offset, sch_head_dst));
+
+    const std::size_t srel_head_bytes = srel.bytes / static_cast<std::size_t>(total_heads);
+    const std::size_t srel_head_off = static_cast<std::size_t>(head_idx) * srel_head_bytes;
+    slot.s_rel_offset = bump_align(piece.bytes, srel_head_bytes);
+    piece.slices.push_back(
+        make_st_slice(st, srel, srel_head_off, srel_head_bytes, CopyOp::raw, slot.s_rel_offset, srel_head_bytes));
+    return slot;
+  }
 
   if (w.dtype == Dtype::i8) {
-    const bool is_asym = st.has(base + ".weight_codebook") || (spec && spec->format == "asym_w4a8_int8");
-    if (is_asym) {
-      TELA_CHECK(w.shape[1] == rows && w.shape[2] * 2 == cols, "magi2 weights: MoE asym_w4a8 shape mismatch for " + wkey);
-      const int gs = (spec && spec->group_size > 0) ? spec->group_size : linear::asym_w4a8::k_default_group_size;
-      const int cg = (spec && spec->convrot.value_or(spec->convrot_groupsize > 0)) ? spec->convrot_groupsize : 0;
-      const TensorView& cb = st.at(base + ".weight_codebook");
-      const TensorView& sch = st.at(base + ".weight_s_channel");
-      const TensorView& srel = st.at(base + ".weight_s_rel");
-      TELA_CHECK(cb.shape.size() == 1 && cb.shape[0] == linear::asym_w4a8::k_codebook_size,
-                 "magi2 weights: MoE asym_w4a8 codebook must be [16] for " + base);
-      TELA_CHECK(sch.shape.size() == 2 && sch.shape[0] == total_experts && sch.shape[1] == rows,
-                 "magi2 weights: MoE asym_w4a8 s_channel shape mismatch for " + base);
-      TELA_CHECK(srel.dtype == Dtype::f8_e4m3 && srel.shape.size() == 3 && srel.shape[0] == total_experts &&
-                     srel.shape[1] == rows && srel.shape[2] == cols / gs,
-                 "magi2 weights: MoE asym_w4a8 s_rel shape mismatch for " + base);
-      slot.is_asym_w4a8 = true;
-      slot.group_size = gs;
-      slot.convrot_groupsize = cg;
-      slot.data_offset = bump_align(piece.bytes, w_head_bytes);
-      piece.slices.push_back(make_st_slice(st, w, w_head_off, w_head_bytes, CopyOp::raw, slot.data_offset, w_head_bytes));
-
-      const std::size_t cb_bytes = std::size_t(linear::asym_w4a8::k_codebook_size) * sizeof(float);
-      slot.codebook_offset = bump_align(piece.bytes, cb_bytes);
-      piece.slices.push_back(
-          make_st_slice(st, cb, 0, cb.bytes, cb.dtype == Dtype::f32 ? CopyOp::raw : CopyOp::cast_to_f32,
-                        slot.codebook_offset, cb_bytes));
-
-      const std::size_t sch_head_src = sch.bytes / static_cast<std::size_t>(total_heads);
-      const std::size_t sch_head_off = static_cast<std::size_t>(head_idx) * sch_head_src;
-      const std::size_t sch_head_dst = checked::mul(checked::mul(std::size_t(experts_per_head), std::size_t(rows)), sizeof(float));
-      slot.s_channel_offset = bump_align(piece.bytes, sch_head_dst);
-      piece.slices.push_back(
-          make_st_slice(st, sch, sch_head_off, sch_head_src, sch.dtype == Dtype::f32 ? CopyOp::raw : CopyOp::cast_to_f32,
-                        slot.s_channel_offset, sch_head_dst));
-
-      const std::size_t srel_head_bytes = srel.bytes / static_cast<std::size_t>(total_heads);
-      const std::size_t srel_head_off = static_cast<std::size_t>(head_idx) * srel_head_bytes;
-      slot.s_rel_offset = bump_align(piece.bytes, srel_head_bytes);
-      piece.slices.push_back(
-          make_st_slice(st, srel, srel_head_off, srel_head_bytes, CopyOp::raw, slot.s_rel_offset, srel_head_bytes));
-      return slot;
-    }
 
     TELA_CHECK(w.shape[1] == rows && w.shape[2] == cols, "magi2 weights: MoE INT8 shape mismatch for " + wkey);
     slot.format = sw::QuantFormat::int8;
@@ -639,6 +647,10 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
     TELA_CHECK(w.shape[1] == rows && w.shape[2] * 2 == cols && (cols % 16) == 0,
                "magi2 weights: MoE NVFP4 shape mismatch for " + wkey);
     const TensorView& sc = st.at(base + ".weight_scale");
+    const std::size_t expected_sc_bytes =
+        checked::mul(std::size_t(total_experts), checked::mul(std::size_t(rows), std::size_t(cols / 16)));
+    TELA_CHECK(sc.bytes == expected_sc_bytes && (sc.bytes % static_cast<std::size_t>(total_heads)) == 0,
+               "magi2 weights: MoE NVFP4 scale byte size mismatch for " + base);
     const bool native_layout = is_native_row_major_nvfp4(st);
     const bool comfy_tiled = !native_layout && (rows % 128) == 0 && ((cols / 16) % 4) == 0;
     slot.format = sw::QuantFormat::nvfp4;
@@ -939,12 +951,7 @@ DitWeights DitWeights::load(const fs::path& checkpoint_path, const WeightLoadOpt
   w.impl_ = std::make_unique<Impl>(checkpoint_path, checkpoint::probe(checkpoint_path));
 
   if (const auto* st = checkpoint::as_safetensors(w.impl_->meta)) {
-    if (!opts.config_json.empty()) {
-      w.cfg_ = Config::load_json(opts.config_json);
-      (void)Config::load(*st, &w.quant_);
-    } else {
-      w.cfg_ = Config::load(*st, &w.quant_);
-    }
+    w.cfg_ = Config::load(*st, &w.quant_, opts.config_json);
   } else {
     fs::path cfg_path = opts.config_json;
     if (cfg_path.empty()) cfg_path = checkpoint_path.parent_path() / "config.json";

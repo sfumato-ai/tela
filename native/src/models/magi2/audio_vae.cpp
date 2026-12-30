@@ -12,6 +12,7 @@
 #include "kernels/linear/blas.h"
 #include "kernels/norm/norm.h"
 #include "models/magi2/kernels/ops.h"
+#include "models/magi2/options.h"
 #include "nn/linear.h"
 
 #include <algorithm>
@@ -35,25 +36,6 @@ constexpr std::size_t k_blas_ws_bytes = std::size_t(16) << 20;
 constexpr std::size_t k_align_bytes = 256u;
 constexpr std::uint32_t k_gemm_align_bytes = 16u;
 constexpr std::array<int, 3> k_res_dilations = {1, 3, 9};
-
-void reject_non_safetensors_file(const std::filesystem::path& path, const char* label) {
-  os::FileReader reader(path);
-  const std::size_t file_size = reader.size_bytes();
-  TELA_CHECK(file_size >= 8u, std::string(label) + ": file too small to be safetensors");
-  std::uint8_t hdr[8]{};
-  std::size_t got = 0;
-  while (got < sizeof(hdr)) {
-    const std::size_t n = reader.read_some(std::as_writable_bytes(std::span(hdr)).subspan(got));
-    if (n == 0) break;
-    got += n;
-  }
-  TELA_CHECK(got == sizeof(hdr), std::string(label) + ": failed to read header");
-
-  const bool is_zip = (hdr[0] == 'P' && hdr[1] == 'K' && hdr[2] == 0x03 && hdr[3] == 0x04);
-  const bool is_pickle = (hdr[0] == 0x80 && hdr[1] >= 0x02 && hdr[1] <= 0x05);
-  TELA_CHECK(!is_zip && !is_pickle,
-             std::string(label) + ": pickle/PyTorch checkpoint (.pyt/.pt) rejected at runtime; convert to .safetensors");
-}
 
 struct LinearW {
   const float* weight = nullptr;
@@ -516,8 +498,8 @@ AudioVae::~AudioVae() noexcept = default;
 
 std::unique_ptr<AudioVae> AudioVae::load(const std::filesystem::path& weights_path,
                                          const std::filesystem::path& stats_path, cudaStream_t stream) {
-  reject_non_safetensors_file(weights_path, "EAR_VAE weights");
-  reject_non_safetensors_file(stats_path, "EAR_VAE stats");
+  models::magi2::reject_pickle_or_zip(weights_path, "EAR_VAE weights");
+  models::magi2::reject_pickle_or_zip(stats_path, "EAR_VAE stats");
 
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
@@ -526,12 +508,18 @@ std::unique_ptr<AudioVae> AudioVae::load(const std::filesystem::path& weights_pa
   impl->device = dev;
 
   const Safetensors st(weights_path);
-  const Safetensors stats_st(stats_path);
   impl->cfg = probe_audio_config(st);
 
   std::vector<float> mean_host;
   std::vector<float> std_host;
-  validate_stats(stats_st, impl->cfg.latent_dim, mean_host, std_host);
+  if (impl->cfg.latent_dim == 64) {
+    const models::magi2::AudioLatentStats stats = models::magi2::validate_audio_latent_stats(stats_path);
+    mean_host.assign(stats.mean.begin(), stats.mean.end());
+    std_host.assign(stats.std.begin(), stats.std.end());
+  } else {
+    const Safetensors stats_st(stats_path);
+    validate_stats(stats_st, impl->cfg.latent_dim, mean_host, std_host);
+  }
 
   AudioPacker meas{.st = &st, .mean_host = mean_host, .std_host = std_host, .bump = Bump::measure()};
   meas.walk(impl->cfg, impl->w);
@@ -549,7 +537,6 @@ std::unique_ptr<AudioVae> AudioVae::load(const std::filesystem::path& weights_pa
   CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), staging.data(), total_bytes, cudaMemcpyHostToDevice, stream));
   gpu::sync_setup(stream);
   st.advise_dontneed();
-  stats_st.advise_dontneed();
   os::trim_working_set();
 
   impl->loaded = true;

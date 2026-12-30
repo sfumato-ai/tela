@@ -694,6 +694,71 @@ void test_quant_policy_hessian_and_atomic_commit(const fs::path& dir) {
   std::printf("PASS magi2_host_spec: 856-tensor quant policy + bounded Hessian + atomic shard commit ok\n");
 }
 
+void test_sidecarless_2d_router_and_override(const fs::path& dir) {
+  const fs::path sub = dir / "sidecarless_2d";
+  fs::create_directories(sub);
+  std::vector<std::byte> buf(std::size_t(32) << 20, std::byte{0});
+  const std::byte* z = buf.data();
+
+  constexpr int hidden = 256;
+  constexpr int q_heads = 4;
+  constexpr int kv_heads = 2;
+  constexpr int head_dim = 64;
+  constexpr int qkv_rows = (q_heads + 2 * kv_heads) * head_dim;
+  constexpr int moe_heads = 4;
+  constexpr int moe_experts = 8;
+  constexpr int d_head = 64;
+  constexpr int split_mid = moe_heads * d_head;
+  constexpr int e_inter = 128;
+
+  const std::vector<std::pair<std::string, TensorView>> views = {
+      {"pre_adapter.video_embedder.weight", TensorView{Dtype::f32, {4 * hidden, 48}, z, std::size_t(4 * hidden) * 48 * 4}},
+      {"pre_adapter.audio_embedder.weight", TensorView{Dtype::f32, {4 * hidden, 64}, z, std::size_t(4 * hidden) * 64 * 4}},
+      {"pre_adapter.text_embedder.weight", TensorView{Dtype::f32, {4 * hidden, 5120}, z, std::size_t(4 * hidden) * 5120 * 4}},
+      {"post_adapter.final_linear_audio.weight", TensorView{Dtype::f32, {64, 4 * hidden}, z, std::size_t(64) * 4 * hidden * 4}},
+      {"block.layers.0.mhc_attn.proj.weight", TensorView{Dtype::f32, {72, 4 * hidden}, z, std::size_t(72) * 4 * hidden * 4}},
+      {"block.layers.0.attention.sinks", TensorView{Dtype::f32, {q_heads}, z, std::size_t(q_heads) * 4}},
+      {"block.layers.0.attention.q_norm.weight", TensorView{Dtype::f32, {3 * head_dim}, z, std::size_t(3 * head_dim) * 4}},
+      {"block.layers.0.attention.linear_qkv.weight",
+       TensorView{Dtype::bf16, {3 * qkv_rows, hidden}, z, std::size_t(3 * qkv_rows) * hidden * 2}},
+      {"block.layers.1.attention.sinks", TensorView{Dtype::f32, {q_heads}, z, std::size_t(q_heads) * 4}},
+      {"block.layers.1.mlp.split_linear.weight", TensorView{Dtype::bf16, {split_mid, hidden}, z, std::size_t(split_mid) * hidden * 2}},
+      {"block.layers.1.mlp.moe_mlp.router.weight",
+       TensorView{Dtype::f32, {moe_heads * moe_experts, d_head}, z, std::size_t(moe_heads * moe_experts) * d_head * 4}},
+      {"block.layers.1.mlp.moe_mlp.W_gate_up",
+       TensorView{Dtype::bf16, {moe_heads * moe_experts, 2 * e_inter, d_head}, z,
+                  std::size_t(moe_heads * moe_experts) * 2 * e_inter * d_head * 2}},
+      {"block.layers.1.mlp.moe_mlp.W_down",
+       TensorView{Dtype::bf16, {moe_heads * moe_experts, d_head, e_inter}, z,
+                  std::size_t(moe_heads * moe_experts) * d_head * e_inter * 2}},
+  };
+  const fs::path st_path = sub / "model.safetensors";
+  write_safetensors(st_path, views);
+
+  const Safetensors st(st_path);
+  m2::QuantSummary qsum{};
+  const m2::Config inferred = m2::Config::load(st, &qsum);
+  check::require(inferred.num_layers == 2 && inferred.moe_heads == moe_heads && inferred.moe_experts == moe_experts &&
+                     inferred.split_merge_intermediate == split_mid && inferred.kv_heads == kv_heads &&
+                     inferred.head_dim == head_dim && inferred.expert_intermediate == e_inter,
+                 "sidecar-less 2D router.weight Config::load inference mismatch");
+
+  const fs::path override_json = dir / "override_cfg.json";
+  m2::write_bytes_atomic(override_json,
+                         R"({"num_layers":2,"hidden_size":256,"head_dim":64,"num_heads_q":4,"num_heads_kv":2,
+                             "video_in_channels":48,"audio_in_channels":64,"text_in_channels":5120,
+                             "intermediate_size":256,"mm_layers":[0],"use_multimodal_rope":true,
+                             "mhc_config":{"num_stream":4},
+                             "moe_config":{"num_experts":8,"top_k":4,"route_scale":5.16,"num_heads":4,
+                                           "moe_layers":[1],"expert_intermediate_size":128,
+                                           "shared_expert_intermediate_size":128,
+                                           "modality_specific_expert_intermediate_size":128,
+                                           "split_merge_intermediate_size":256}})");
+  const m2::Config over = m2::Config::load(st, &qsum, override_json);
+  check::require(over.moe_top_k == 4 && over.moe_experts == 8, "explicit config_json override must be honored");
+  std::printf("PASS magi2_host_spec: sidecar-less 2D router + config_json override ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -705,5 +770,6 @@ int main() {
     test_lora_names_v3_v4_and_moe_rejection(tmp.dir);
     test_options_and_ear_vae_fuzz(tmp.dir);
     test_quant_policy_hessian_and_atomic_commit(tmp.dir);
+    test_sidecarless_2d_router_and_override(tmp.dir);
   });
 }

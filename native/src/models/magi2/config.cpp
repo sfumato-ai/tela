@@ -22,26 +22,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-std::string read_small_file(const fs::path& path, std::size_t max_bytes = std::size_t(32) << 20) {
-  os::FileReader reader(path);
-  const std::size_t size = reader.size_bytes();
-  if (size == 0) {
-    throw std::runtime_error("magi2: empty file: " + parse::utf8_from_path(path));
-  }
-  if (size > max_bytes) {
-    throw std::runtime_error("magi2: file exceeds size limit: " + parse::utf8_from_path(path));
-  }
-  std::string out(size, '\0');
-  std::size_t off = 0;
-  while (off < size) {
-    const std::size_t n =
-        reader.read_some(std::span<std::byte>(reinterpret_cast<std::byte*>(out.data() + off), size - off));
-    if (n == 0) break;
-    off += n;
-  }
-  out.resize(off);
-  return out;
-}
+constexpr std::size_t k_max_config_bytes = std::size_t(32) << 20;
 
 int json_int(const nlohmann::json& obj, const char* key, int fallback) {
   const auto it = obj.find(key);
@@ -260,7 +241,11 @@ void validate(const Config& cfg) {
 }
 
 Config Config::load_json(const fs::path& config_json) {
-  const nlohmann::json root = parse::json_checked(read_small_file(config_json));
+  const std::string text = os::read_file_bounded(config_json, k_max_config_bytes, "magi2 config.json");
+  if (text.empty()) {
+    throw std::runtime_error("magi2: empty file: " + parse::utf8_from_path(config_json));
+  }
+  const nlohmann::json root = parse::json_checked(text);
   if (!root.is_object()) {
     throw std::runtime_error("magi2 config.json: root must be a JSON object");
   }
@@ -334,67 +319,7 @@ bool is_magi2_checkpoint(const Safetensors& st) noexcept {
          st.has("pre_adapter.video_embedder.weight") && st.has("post_adapter.final_linear_audio.weight");
 }
 
-Config Config::load(const Safetensors& st, QuantSummary* quant_out) {
-  if (!is_magi2_checkpoint(st)) {
-    throw std::runtime_error("magi2: checkpoint is missing required MAGI-2 tensors");
-  }
-
-  Config cfg = Config::magi2_482b();
-  const fs::path sidecar = st.config_dir() / "config.json";
-  std::error_code ec;
-  if (fs::is_regular_file(sidecar, ec)) {
-    cfg = Config::load_json(sidecar);
-  } else {
-    const TensorView& pre_v = st.at("pre_adapter.video_embedder.weight");
-    const TensorView& pre_a = st.at("pre_adapter.audio_embedder.weight");
-    const TensorView& pre_t = st.at("pre_adapter.text_embedder.weight");
-    if (pre_v.shape.size() != 2 || pre_a.shape.size() != 2 || pre_t.shape.size() != 2) {
-      throw std::runtime_error("magi2: pre_adapter embedder weights must be 2D");
-    }
-    cfg.video_in_channels = static_cast<int>(pre_v.shape[1]);
-    cfg.audio_in_channels = static_cast<int>(pre_a.shape[1]);
-    cfg.text_in_channels = static_cast<int>(pre_t.shape[1]);
-    cfg.hidden = static_cast<int>(pre_v.shape[0] / cfg.mhc_streams);
-
-    const TensorView& sinks = st.at("block.layers.0.attention.sinks");
-    if (sinks.shape.size() != 1) throw std::runtime_error("magi2: attention.sinks must be 1D");
-    cfg.q_heads = static_cast<int>(sinks.shape[0]);
-
-    int max_layer = -1;
-    std::vector<int> mm_found;
-    int moe_lo = -1;
-    int moe_hi = -1;
-    for (int l = 0; l < 256; ++l) {
-      const std::string pfx = "block.layers." + std::to_string(l) + ".";
-      if (!st.has(pfx + "attention.sinks")) break;
-      max_layer = l;
-      if (st.has(pfx + "mlp.moe_mlp.router.weight")) {
-        if (moe_lo < 0) moe_lo = l;
-        moe_hi = l;
-      } else {
-        mm_found.push_back(l);
-      }
-    }
-    if (max_layer < 0) throw std::runtime_error("magi2: no transformer layers found");
-    cfg.num_layers = max_layer + 1;
-    if (mm_found.size() > cfg.mm_layers.size()) {
-      throw std::runtime_error("magi2: more than 4 dense MM layers found");
-    }
-    cfg.mm_layer_count = static_cast<int>(mm_found.size());
-    for (std::size_t i = 0; i < mm_found.size(); ++i) cfg.mm_layers[i] = mm_found[i];
-    if (moe_lo >= 0) {
-      cfg.moe_first_layer = moe_lo;
-      cfg.moe_last_layer = moe_hi;
-      const TensorView& rw = st.at("block.layers." + std::to_string(moe_lo) + ".mlp.moe_mlp.router.weight");
-      if (rw.shape.size() != 3) throw std::runtime_error("magi2: moe router.weight must be 3D [H, E, d_head]");
-      cfg.moe_heads = static_cast<int>(rw.shape[0]);
-      cfg.moe_experts = static_cast<int>(rw.shape[1]);
-      cfg.split_merge_intermediate = cfg.moe_heads * static_cast<int>(rw.shape[2]);
-    } else {
-      cfg.moe_experts = 0;
-    }
-  }
-
+void validate_quant_metadata(const Safetensors& st, const Config& cfg, QuantSummary* quant_out) {
   validate(cfg);
 
   QuantSummary qsum{};
@@ -441,11 +366,137 @@ Config Config::load(const Safetensors& st, QuantSummary* quant_out) {
 
   qsum.convrot_groupsize = convrot_gs;
   if (quant_out) *quant_out = qsum;
+}
+
+Config Config::load(const Safetensors& st, QuantSummary* quant_out, const fs::path& config_json_override) {
+  if (!is_magi2_checkpoint(st)) {
+    throw std::runtime_error("magi2: checkpoint is missing required MAGI-2 tensors");
+  }
+
+  Config cfg = Config::magi2_482b();
+  const fs::path sidecar = st.config_dir() / "config.json";
+  std::error_code ec;
+  if (!config_json_override.empty()) {
+    cfg = Config::load_json(config_json_override);
+  } else if (fs::is_regular_file(sidecar, ec)) {
+    cfg = Config::load_json(sidecar);
+  } else {
+    const TensorView& pre_v = st.at("pre_adapter.video_embedder.weight");
+    const TensorView& pre_a = st.at("pre_adapter.audio_embedder.weight");
+    const TensorView& pre_t = st.at("pre_adapter.text_embedder.weight");
+    if (pre_v.shape.size() != 2 || pre_a.shape.size() != 2 || pre_t.shape.size() != 2) {
+      throw std::runtime_error("magi2: pre_adapter embedder weights must be 2D");
+    }
+    cfg.video_in_channels = static_cast<int>(pre_v.shape[1]);
+    cfg.audio_in_channels = static_cast<int>(pre_a.shape[1]);
+    cfg.text_in_channels = static_cast<int>(pre_t.shape[1]);
+    cfg.hidden = static_cast<int>(pre_v.shape[0] / cfg.mhc_streams);
+
+    const TensorView& sinks = st.at("block.layers.0.attention.sinks");
+    if (sinks.shape.size() != 1) throw std::runtime_error("magi2: attention.sinks must be 1D");
+    cfg.q_heads = static_cast<int>(sinks.shape[0]);
+
+    int max_layer = -1;
+    std::vector<int> mm_found;
+    int moe_lo = -1;
+    int moe_hi = -1;
+    for (int l = 0; l < 256; ++l) {
+      const std::string pfx = "block.layers." + std::to_string(l) + ".";
+      if (!st.has(pfx + "attention.sinks")) break;
+      max_layer = l;
+      if (st.has(pfx + "mlp.moe_mlp.router.weight")) {
+        if (moe_lo < 0) moe_lo = l;
+        moe_hi = l;
+      } else {
+        mm_found.push_back(l);
+      }
+    }
+    if (max_layer < 0) throw std::runtime_error("magi2: no transformer layers found");
+    cfg.num_layers = max_layer + 1;
+    if (mm_found.size() > cfg.mm_layers.size()) {
+      throw std::runtime_error("magi2: more than 4 dense MM layers found");
+    }
+    cfg.mm_layer_count = static_cast<int>(mm_found.size());
+    for (std::size_t i = 0; i < mm_found.size(); ++i) cfg.mm_layers[i] = mm_found[i];
+
+    const int l0_mods = cfg.attn_modalities(0);
+    if (st.has("block.layers.0.attention.q_norm.weight")) {
+      const TensorView& qn = st.at("block.layers.0.attention.q_norm.weight");
+      if (qn.shape.size() == 1 && qn.shape[0] > 0 && (qn.shape[0] % l0_mods) == 0) {
+        cfg.head_dim = static_cast<int>(qn.shape[0] / l0_mods);
+      }
+    }
+    if (st.has("block.layers.0.attention.linear_qkv.weight")) {
+      const TensorView& qkv = st.at("block.layers.0.attention.linear_qkv.weight");
+      if (qkv.shape.size() == 2 && (qkv.shape[0] % (l0_mods * cfg.head_dim)) == 0) {
+        const int total_heads = static_cast<int>(qkv.shape[0] / (std::int64_t(l0_mods) * cfg.head_dim));
+        const int rem = total_heads - cfg.q_heads;
+        if (rem > 0 && (rem % 2) == 0) cfg.kv_heads = rem / 2;
+      }
+    }
+    if (st.has("block.layers.0.mlp.gate_up_proj.weight")) {
+      const TensorView& gu = st.at("block.layers.0.mlp.gate_up_proj.weight");
+      if (gu.shape.size() == 2 && (gu.shape[0] % 6) == 0) cfg.intermediate_size = static_cast<int>(gu.shape[0] / 6);
+    }
+
+    if (moe_lo >= 0) {
+      cfg.moe_first_layer = moe_lo;
+      cfg.moe_last_layer = moe_hi;
+      const std::string mpfx = "block.layers." + std::to_string(moe_lo) + ".";
+      const TensorView& rw = st.at(mpfx + "mlp.moe_mlp.router.weight");
+      if (rw.shape.size() == 3) {
+        cfg.moe_heads = static_cast<int>(rw.shape[0]);
+        cfg.moe_experts = static_cast<int>(rw.shape[1]);
+        cfg.split_merge_intermediate = cfg.moe_heads * static_cast<int>(rw.shape[2]);
+      } else if (rw.shape.size() == 2) {
+        const int d_head = static_cast<int>(rw.shape[1]);
+        if (d_head <= 0) throw std::runtime_error("magi2: invalid moe router.weight d_head");
+        int heads = cfg.moe_heads;
+        if (st.has(mpfx + "mlp.split_linear.weight")) {
+          const TensorView& sp = st.at(mpfx + "mlp.split_linear.weight");
+          if (sp.shape.size() == 2 && sp.shape[0] > 0 && (sp.shape[0] % d_head) == 0) {
+            heads = static_cast<int>(sp.shape[0] / d_head);
+          }
+        }
+        if (heads <= 0 || rw.shape[0] <= 0 || (rw.shape[0] % heads) != 0) {
+          throw std::runtime_error("magi2: 2D moe router.weight rows must be divisible by moe_heads");
+        }
+        cfg.moe_heads = heads;
+        cfg.moe_experts = static_cast<int>(rw.shape[0] / heads);
+        cfg.split_merge_intermediate = heads * d_head;
+      } else {
+        throw std::runtime_error("magi2: moe router.weight must be 2D [H*E, d_head] or 3D [H, E, d_head]");
+      }
+      if (cfg.moe_top_k > cfg.moe_experts) cfg.moe_top_k = cfg.moe_experts;
+      if (st.has(mpfx + "mlp.shared_gate_up_proj.weight")) {
+        const TensorView& sh = st.at(mpfx + "mlp.shared_gate_up_proj.weight");
+        if (sh.shape.size() == 2 && (sh.shape[0] % 2) == 0) cfg.shared_intermediate = static_cast<int>(sh.shape[0] / 2);
+      }
+      if (st.has(mpfx + "mlp.modality_gate_up_proj.weight")) {
+        const TensorView& md = st.at(mpfx + "mlp.modality_gate_up_proj.weight");
+        if (md.shape.size() == 2 && (md.shape[0] % 6) == 0) cfg.modality_intermediate = static_cast<int>(md.shape[0] / 6);
+      }
+      const std::string w13 = mpfx + "mlp.moe_mlp.W_gate_up";
+      const std::string w13_key = st.has(w13 + ".weight") ? (w13 + ".weight") : w13;
+      if (st.has(w13_key)) {
+        const TensorView& ew = st.at(w13_key);
+        if (ew.shape.size() == 3 && (ew.shape[1] % 2) == 0) cfg.expert_intermediate = static_cast<int>(ew.shape[1] / 2);
+      }
+    } else {
+      cfg.moe_experts = 0;
+    }
+  }
+
+  validate_quant_metadata(st, cfg, quant_out);
   return cfg;
 }
 
 void validate_index_shards(const fs::path& index_json) {
-  const nlohmann::json root = parse::json_checked(read_small_file(index_json));
+  const std::string text = os::read_file_bounded(index_json, k_max_config_bytes, "magi2 index.json");
+  if (text.empty()) {
+    throw std::runtime_error("magi2: empty file: " + parse::utf8_from_path(index_json));
+  }
+  const nlohmann::json root = parse::json_checked(text);
   if (!root.is_object() || !root.contains("weight_map") || !root["weight_map"].is_object()) {
     throw std::runtime_error("magi2: invalid safetensors index (missing weight_map): " +
                              parse::utf8_from_path(index_json));

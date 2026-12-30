@@ -291,10 +291,10 @@ void test_rope96_oracle(const GpuContext& ctx) {
     c[4] = 5.0f;
     c[5] = 7.0f;
     c[6] = 9.0f;
-    c[7] = (r == 0) ? 1.0f : 5.0f;
-    c[8] = (r == 0) ? 1.0f : 7.0f;
-    c[9] = (r == 0) ? 1.0f : 9.0f;
-    if (r == 0) {
+    c[7] = (r == 0) ? 1.0f : ((r == 1) ? 4.0f : 5.0f);
+    c[8] = (r == 0) ? 1.0f : ((r == 1) ? 4.0f : 7.0f);
+    c[9] = (r == 0) ? 1.0f : ((r == 1) ? 4.0f : 9.0f);
+    if (r == 0 || r == 1) {
       c[4] = 1.0f;
       c[5] = 1.0f;
       c[6] = 1.0f;
@@ -309,7 +309,7 @@ void test_rope96_oracle(const GpuContext& ctx) {
     for (int a = 0; a < 3; ++a) {
       const double sz = static_cast<double>(c[4 + a]);
       const double rf = static_cast<double>(c[7 + a]);
-      const double sc = (sz == 1.0 && rf == 1.0) ? 1.0 : ((rf - 1.0) / (sz - 1.0));
+      const double sc = (sz == 1.0) ? 1.0 : ((rf - 1.0) / (sz - 1.0));
       const double ctr = (a == 0) ? 0.0 : ((sz - 1.0) * 0.5);
       pos[1 + a] = (static_cast<double>(c[1 + a]) - ctr) * sc;
     }

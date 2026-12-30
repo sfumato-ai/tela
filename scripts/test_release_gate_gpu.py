@@ -63,7 +63,7 @@ class ReleaseGateGpuTest(unittest.TestCase):
             "magi2_turbo_vae": self.tmp / "turbovaed.safetensors",
             "magi2_video_vae": self.tmp / "wan_vae.safetensors",
             "magi2_audio_vae": self.tmp / "ear_vae.safetensors",
-            "magi2_audio_stats": self.tmp / "audio_latent_stats.json",
+            "magi2_audio_stats": self.tmp / "audio_latent_stats.safetensors",
             "magi2_dmd2_lora": self.tmp / "magi2_dmd2_v4.safetensors",
             "prompt_magi2_cara": self.tmp / "10_magi2_cara.txt",
         }

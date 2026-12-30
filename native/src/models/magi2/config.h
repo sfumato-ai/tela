@@ -82,11 +82,13 @@ struct Config {
   }
 
   static Config load_json(const std::filesystem::path& config_json);
-  static Config load(const Safetensors& st, QuantSummary* quant_out = nullptr);
+  static Config load(const Safetensors& st, QuantSummary* quant_out = nullptr,
+                     const std::filesystem::path& config_json_override = {});
 };
 
 bool is_magi2_checkpoint(const Safetensors& st) noexcept;
 void validate(const Config& cfg);
+void validate_quant_metadata(const Safetensors& st, const Config& cfg, QuantSummary* quant_out = nullptr);
 void validate_index_shards(const std::filesystem::path& index_json);
 
 }  // namespace tela::models::magi2
