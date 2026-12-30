@@ -45,6 +45,8 @@ double bpw_of(TensorPrecision prec) noexcept {
   return 16.0;
 }
 
+}  // namespace
+
 void write_bytes_atomic(const fs::path& final_path, std::string_view bytes) {
   const fs::path tmp = parse::path_from_utf8(parse::utf8_from_path(final_path) + ".tmp");
   std::FILE* fp = os::open_file_write(tmp);
@@ -71,8 +73,6 @@ void write_bytes_atomic(const fs::path& final_path, std::string_view bytes) {
   }
   os::atomic_replace(tmp, final_path);
 }
-
-}  // namespace
 
 std::optional<QuantProfile> parse_quant_profile(std::string_view name) noexcept {
   const std::string low = parse::ascii_lower(parse::trim(name));
@@ -116,6 +116,7 @@ TensorPrecision classify_tensor(std::string_view tensor_name, QuantProfile profi
   if (tensor_name.find(".mhc_attn.") != std::string_view::npos ||
       tensor_name.find(".mhc_mlp.") != std::string_view::npos ||
       tensor_name.find(".router.") != std::string_view::npos || tensor_name.ends_with(".sinks") ||
+      tensor_name.find(".attention.linear_g.") != std::string_view::npos ||
       tensor_name.find("_norm.") != std::string_view::npos) {
     return TensorPrecision::bf16;
   }

@@ -584,8 +584,8 @@ void test_quant_policy_hessian_and_atomic_commit(const fs::path& dir) {
                                 m2::QuantProfile::ud_exl3_3_0, m2::QuantProfile::ud_exl3_2_5,
                                 m2::QuantProfile::ud_exl3_2_0}) {
     const m2::ProfileAudit a = m2::audit_profile(names, prof);
-    check::require(a.total_tensors == 856 && a.moe_w13 == 36 && a.moe_w2 == 36 && a.critical_bf16 == 440 &&
-                       a.dense_int8_convrot == 344,
+    check::require(a.total_tensors == 856 && a.moe_w13 == 36 && a.moe_w2 == 36 && a.critical_bf16 == 480 &&
+                       a.dense_int8_convrot == 304,
                    "856-tensor partition count mismatch");
     // Assert 0 routers/sinks/mhc_*/_norm/_adapter < BF16
     for (const std::string& k : names) {

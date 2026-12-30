@@ -59,6 +59,7 @@ ProfileAudit audit_profile(std::span<const std::string> tensor_names, QuantProfi
 std::size_t estimate_hessian_bytes(const Config& cfg) noexcept;
 bool damp_and_cholesky_f64(std::span<double> h_row_major, int dim, double delta = 0.01, double min_diag_floor = 1e-6);
 
+void write_bytes_atomic(const std::filesystem::path& final_path, std::string_view bytes);
 void write_sharded_checkpoint_atomic(const std::filesystem::path& out_dir, std::span<const ShardWriteSpec> shards,
                                      std::string_view profile_tag, int fail_after_shard = -1);
 
