@@ -76,6 +76,9 @@ struct Item {
   std::vector<float> vision_tokens;
   int vision_rows = 0;
   int vision_dim = 0;
+  int vision_grid_h = 0;
+  int vision_grid_w = 0;
+  std::vector<float> vision_timestamps;
   std::string vision_encoder_id;
   std::string family;
   std::string name;

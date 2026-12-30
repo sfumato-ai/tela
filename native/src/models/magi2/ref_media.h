@@ -1,7 +1,10 @@
 #pragma once
 
+#include "models/common/refmod.h"
+
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <span>
 #include <utility>
 #include <vector>
@@ -57,6 +60,34 @@ struct PreparedRefAudio {
   int sample_rate = k_ref_audio_sample_rate;
 };
 
+struct LoadedRefModVisual {
+  refmod::Kind kind = refmod::Kind::image;
+  int t = 1;
+  int h = 0;
+  int w = 0;
+  std::vector<float> rows;
+  int vision_rows = 0;
+  int vision_dim = 0;
+  int vision_grid_h = 0;
+  int vision_grid_w = 0;
+  std::vector<float> vision_timestamps;
+  std::vector<std::uint16_t> vision_tokens_bf16;
+};
+
+struct LoadedRefModAudio {
+  int t = 0;
+  std::vector<float> rows;
+};
+
+struct LoadedRefMods {
+  std::vector<LoadedRefModVisual> images;
+  std::vector<LoadedRefModVisual> videos;
+  std::vector<LoadedRefModAudio> audios;
+
+  bool has_visual() const noexcept { return !images.empty() || !videos.empty(); }
+  bool has_audio() const noexcept { return !audios.empty(); }
+};
+
 void validate_ref_limits(const RefLimitsInput& in);
 
 std::pair<int, int> area_resize(int width, int height, int max_pixels = k_ref_video_max_pixels, int multiple = 16);
@@ -70,7 +101,7 @@ std::pair<int, int> smart_resize_video_pixels(int num_frames, int height, int wi
                                               double max_pixels = k_qwen_video_max_pixels);
 
 PreparedRefVideo prepare_reference_video(const std::uint8_t* frames_rgb, int num_frames, int width, int height,
-                                         double src_fps);
+                                         double src_fps, int spatial_multiple = 16);
 
 PreparedQwenVideo prepare_qwen_video(const std::uint8_t* frames_rgb, int num_frames, int width, int height,
                                      double src_fps, int patch_size = 16, int temporal_patch = 2,
@@ -78,5 +109,8 @@ PreparedQwenVideo prepare_qwen_video(const std::uint8_t* frames_rgb, int num_fra
 
 PreparedRefAudio prepare_reference_audio(const float* pcm_interleaved, int sample_frames, int channels,
                                          int sample_rate);
+
+LoadedRefMods load_refmods(std::span<const refmod::Spec> specs, const refmod::Schema& schema,
+                           const std::filesystem::path& models_dir = {}, int spatial_merge = 2);
 
 }  // namespace tela::models::magi2
