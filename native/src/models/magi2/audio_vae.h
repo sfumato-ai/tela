@@ -32,7 +32,8 @@ class AudioVae {
   static constexpr int k_sample_rate = AudioVaeConfig::k_sample_rate;
 
   static std::unique_ptr<AudioVae> load(const std::filesystem::path& weights_path,
-                                        const std::filesystem::path& stats_path, cudaStream_t stream);
+                                        const std::filesystem::path& stats_path, cudaStream_t stream,
+                                        bool load_encoder = false);
   ~AudioVae() noexcept;
   AudioVae(const AudioVae&) = delete;
   AudioVae& operator=(const AudioVae&) = delete;

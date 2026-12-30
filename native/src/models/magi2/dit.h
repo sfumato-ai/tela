@@ -2,14 +2,11 @@
 
 #include "core/arena.h"
 #include "core/cuda_raii.h"
-#include "core/function_ref.h"
 #include "gpu/profile.h"
 #include "kernels/attn/attn.h"
 #include "lora/lora.h"
 #include "models/magi2/config.h"
 #include "models/magi2/dit_weights.h"
-#include "models/magi2/options.h"
-#include "models/magi2/schedule.h"
 #include "nn/ctx.h"
 #include "plan/types.h"
 
@@ -51,52 +48,6 @@ struct ForwardInput {
   float spark_topk = 0.25f;
   std::uint64_t skip_layer_mask = 0;
 };
-
-enum class EvalBranch : std::uint8_t {
-  cond,
-  uncond,
-  slg,
-};
-
-struct VelocityEval {
-  const float* x_vid = nullptr;
-  const float* x_aud = nullptr;
-  float* v_vid_out = nullptr;
-  float* v_aud_out = nullptr;
-  float sigma_v = 0.0f;
-  float sigma_a = 0.0f;
-  EvalBranch branch = EvalBranch::cond;
-  std::uint64_t skip_layer_mask = 0;
-};
-
-struct SamplingRequest {
-  float* d_vid = nullptr;
-  float* d_aud = nullptr;
-  const float* d_clean_vid = nullptr;
-  const float* d_mask_vid = nullptr;
-  const float* d_clean_aud = nullptr;
-  const float* d_mask_aud = nullptr;
-  const float* d_init_vid = nullptr;
-  const float* d_init_aud = nullptr;
-  int vid_channels = 48;
-  std::size_t vid_spatial = 0;
-  int aud_channels = 64;
-  std::size_t aud_spatial = 0;
-  bool video_all_locked = false;
-  bool audio_all_locked = false;
-  bool mix_initial_latent = false;
-  Schedule sched{};
-  SamplerKind sampler = SamplerKind::euler;
-  float cfg_scale = 1.0f;
-  GuidanceSpec guidance{};
-  float video_shift = 7.0f;
-  float audio_shift = 3.0f;
-  const std::atomic<bool>* cancel_flag = nullptr;
-};
-
-void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
-                       FunctionRef<void(const VelocityEval&)> eval_velocity,
-                       FunctionRef<void(int step, int steps, double step_ms)> on_step, cudaStream_t stream);
 
 struct GraphKey {
   int device = -1;

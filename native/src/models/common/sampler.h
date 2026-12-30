@@ -2,8 +2,6 @@
 
 #include "models/common/spectral.h"
 
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +10,11 @@
 #include <utility>
 #include <vector>
 
+struct CUstream_st;
+
 namespace tela::model {
+
+using CudaStream = ::CUstream_st*;
 
 enum class Sampler : std::uint8_t {
   lcm,
@@ -138,15 +140,15 @@ std::vector<float> shifted_schedule(int steps, float shift, float max_raw_t = 1.
 namespace steps {
 
 void mask_input(const float* x, const float* noise, const float* clean, const float* mask, float* x_in,
-                std::size_t video_floats, std::size_t floats, float aug, float audio_factor, cudaStream_t stream,
+                std::size_t video_floats, std::size_t floats, float aug, float audio_factor, CudaStream stream,
                 float diff_threshold = -1.f);
-void mask_output(const float* clean, const float* mask, float* denoised, std::size_t floats, cudaStream_t stream,
+void mask_output(const float* clean, const float* mask, float* denoised, std::size_t floats, CudaStream stream,
                  float diff_threshold = -1.f, std::size_t video_floats = 0);
 void velocity_to_x0(const float* x_t, float* pred_io, const float* clean_opt, const float* mask_opt,
-                    std::size_t elems, float sigma, cudaStream_t stream);
+                    std::size_t elems, float sigma, CudaStream stream);
 void linear(float* x, const float* d0, const float* d1, const float* d2, const float* eps, std::size_t floats,
-            StepCoeffs coeffs, cudaStream_t stream);
-void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::size_t floats, cudaStream_t stream);
+            StepCoeffs coeffs, CudaStream stream);
+void cfg_combine(float* cond_in_out, const float* uncond, float cfg_scale, std::size_t floats, CudaStream stream);
 
 }
 

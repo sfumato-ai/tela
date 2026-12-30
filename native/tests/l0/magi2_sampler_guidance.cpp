@@ -7,10 +7,14 @@
 #include "core/safetensors.h"
 #include "gpu/profile.h"
 #include "models/common/sampler.h"
+#include "models/magi2/audio_vae.h"
 #include "models/magi2/config.h"
 #include "models/magi2/dit.h"
+#include "models/magi2/kernels/ops.h"
 #include "models/magi2/options.h"
+#include "models/magi2/sampling.h"
 #include "models/magi2/schedule.h"
+#include "nn/ctx.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -76,7 +80,7 @@ void test_euler_parity_and_dual_shift_convergence() {
 
   const m2::Schedule sched = m2::build_schedule(4, {}, 7.0f, 3.0f, 1.0f);
 
-  auto run_analytical = [&](m2::SamplerKind sk, std::vector<float>& out_v, std::vector<float>& out_a) {
+  auto run_analytical = [&](model::Sampler sk, std::vector<float>& out_v, std::vector<float>& out_a) {
     auto d_v = DeviceArray<float>::guarded(k_vn);
     auto d_a = DeviceArray<float>::guarded(k_an);
     auto d_x0v = DeviceArray<float>::guarded(k_vn);
@@ -120,7 +124,7 @@ void test_euler_parity_and_dual_shift_convergence() {
 
   {
     std::vector<float> got_v, got_a;
-    run_analytical(m2::SamplerKind::euler, got_v, got_a);
+    run_analytical(model::Sampler::euler, got_v, got_a);
 
     std::vector<float> leg_v = eps_v, leg_a = eps_a;
     for (std::size_t s = 0; s + 1u < sched.video_ts.size(); ++s) {
@@ -140,7 +144,7 @@ void test_euler_parity_and_dual_shift_convergence() {
     require(rel_l2(got_v, x0_v_star) < 1e-4 && rel_l2(got_a, x0_a_star) < 1e-4, "euler convergence");
   }
 
-  for (m2::SamplerKind sk : {m2::SamplerKind::res_2s, m2::SamplerKind::dpmpp_2m}) {
+  for (model::Sampler sk : {model::Sampler::res_2s, model::Sampler::dpmpp_2m}) {
     std::vector<float> got_v, got_a;
     run_analytical(sk, got_v, got_a);
     require(rel_l2(got_v, x0_v_star) < 1e-4 && rel_l2(got_a, x0_a_star) < 1e-4,
@@ -212,9 +216,9 @@ void test_conditioning_locks_denoise_dub_audio() {
     req.aud_spatial = k_as;
     req.video_all_locked = true;
     req.sched = m2::build_schedule(4, {}, 7.0f, 3.0f, 1.0f);
-    req.sampler = m2::SamplerKind::dpmpp_2m;
+    req.sampler = model::Sampler::dpmpp_2m;
     req.cfg_scale = 2.0f;
-    req.guidance.mode = m2::GuidanceMode::zero_star;
+    req.guidance.mode = model::CfgMode::zero_star;
     auto ev = make_eval(true);
     m2::run_sampling_loop(req, scratch, ev, nullptr, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -247,7 +251,7 @@ void test_conditioning_locks_denoise_dub_audio() {
     req.aud_spatial = k_as;
     req.audio_all_locked = true;
     req.sched = m2::build_schedule(4, {}, 7.0f, 3.0f, 1.0f);
-    req.sampler = m2::SamplerKind::res_2s;
+    req.sampler = model::Sampler::res_2s;
     req.cfg_scale = 2.0f;
     req.guidance.tcfg = true;
     auto ev = make_eval(true);
@@ -288,7 +292,7 @@ void test_conditioning_locks_denoise_dub_audio() {
     req.sched = m2::build_schedule(6, {}, 7.0f, 3.0f, 0.6f);
     req.d_init_vid = d_x0v.get();
     req.mix_initial_latent = true;
-    req.sampler = m2::SamplerKind::euler;
+    req.sampler = model::Sampler::euler;
     auto ev = make_eval(false);
     m2::run_sampling_loop(req, scratch, ev, nullptr, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -374,12 +378,18 @@ void test_dit_slg_skip_layer_mask_killproof() {
   const m2::ModalityPerm mp = m2::build_modality_perm(k_nv, k_na, k_nt);
   const auto coords = m2::build_multimodal_coords({1, 2, 2}, 25.0, k_na, k_nt, {});
 
-  auto run_once = [&](double* out_rel) {
+  auto run_once = [&](std::optional<std::size_t> budget, bool use_graph, std::vector<float>& out_full,
+                      std::vector<float>& out_slg, double* out_rel) {
     m2::Dit dit;
     m2::WeightLoadOptions lo{};
     lo.device = 0;
+    lo.vram_budget_bytes = budget;
+    lo.enable_tier1 = true;
     dit.load(ckpt, lo, prof, stream);
-    dit.set_cuda_graph(plan::CudaGraph::on);
+    dit.set_cuda_graph(use_graph ? plan::CudaGraph::on : plan::CudaGraph::off);
+    if (budget.has_value() && *budget == 0u) {
+      require(!dit.weights().stream_pieces().copies.empty(), "budget=0 must exercise streamed ring pieces");
+    }
 
     auto d_vid = DeviceArray<float>::guarded(std::size_t(k_nv) * 48u);
     auto d_aud = DeviceArray<float>::guarded(std::size_t(k_na) * 64u);
@@ -422,38 +432,337 @@ void test_dit_slg_skip_layer_mask_killproof() {
     fwd.skip_layer_mask = 0u;
     dit.forward(fwd, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    const auto full_v = d_vout.download();
+    out_full = d_vout.download();
 
-    dit.forward(fwd, stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    const auto full_v2 = d_vout.download();
-    require(max_abs(full_v, full_v2) == 0.0, "cfg=1 + slg=0 graph replay must be bit-exact (max_abs == 0.0)");
-    require(dit.graph_replays() == 1, "identical skip_layer_mask must hit CUDA graph cache");
+    if (use_graph) {
+      dit.forward(fwd, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const auto full_v2 = d_vout.download();
+      require(max_abs(out_full, full_v2) == 0.0, "cfg=1 + slg=0 graph replay must be bit-exact (max_abs == 0.0)");
+      require(dit.graph_replays() == 1, "identical skip_layer_mask must hit CUDA graph cache");
+    }
 
     fwd.skip_layer_mask = std::uint64_t(1) << 1;
     dit.forward(fwd, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    const auto slg_v = d_vout.download();
-    require(dit.graph_captures() == 2, "skip_layer_mask change must miss graph cache and recapture");
-    const double slg_rel = rel_l2(full_v, slg_v);
+    out_slg = d_vout.download();
+    if (use_graph) {
+      require(dit.graph_captures() == 2, "skip_layer_mask change must miss graph cache and recapture");
+    }
+    const double slg_rel = rel_l2(out_full, out_slg);
     require(slg_rel > 1e-3, "SLG skipping layer 1 must alter output (rel_l2=" + std::to_string(slg_rel) + ")");
+
+    if (!use_graph) {
+      fwd.skip_layer_mask = std::uint64_t(1) << 0;
+      dit.forward(fwd, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const auto slg0 = d_vout.download();
+      require(rel_l2(out_full, slg0) > 1e-3, "streamed ring SLG skipping layer 0 must drain FIFO and alter output");
+    }
     if (out_rel != nullptr) *out_rel = slg_rel;
 
     dit.release_all();
     CUDA_CHECK(cudaStreamSynchronize(stream));
   };
 
-  run_once(nullptr);
+  std::vector<float> warm_f, warm_s;
+  run_once(std::nullopt, true, warm_f, warm_s, nullptr);
+  run_once(std::size_t(0), false, warm_f, warm_s, nullptr);
   CUDA_CHECK(cudaDeviceGraphMemTrim(0));
   VramScope vram;
+  std::vector<float> res_full, res_slg, ring_full, ring_slg;
   double slg_rel = 0.0;
-  run_once(&slg_rel);
+  run_once(std::nullopt, true, res_full, res_slg, &slg_rel);
+  run_once(std::size_t(0), false, ring_full, ring_slg, nullptr);
+  require(rel_l2(res_full, ring_full) < 1e-5, "streamed ring full forward must match resident");
+  require(rel_l2(res_slg, ring_slg) < 1e-5, "streamed ring SLG skip-drain must match resident SLG");
   CUDA_CHECK(cudaDeviceGraphMemTrim(0));
   vram.check_clean("dit_slg_skip_layer_mask_killproof");
   cuda::memory_ledger().verify();
   require(cuda::memory_ledger().snapshot().healthy, "ledger healthy");
-  std::printf("  [PASS] mini Dit SLG skip_layer_mask kill-proof (rel_l2=%.4f) + GraphKey parity + 0 B VRAM leak\n",
-              slg_rel);
+  std::printf(
+      "  [PASS] mini Dit SLG skip_layer_mask kill-proof (rel_l2=%.4f) + GraphKey + streamed-ring FIFO drain + 0 B leak\n",
+      slg_rel);
+}
+
+void test_ear_vae_encoder_and_ops_oracle() {
+  auto stream = gpu::Stream::create(true);
+  VramScope vram;
+
+  {
+    constexpr int k_samples = 131;
+    constexpr int k_ch = 2;
+    const auto h_planar = make_pattern(std::size_t(k_ch) * k_samples, 0.07f, 0.3f, 0.9f);
+    std::vector<float> ref_inter(std::size_t(k_samples) * k_ch);
+    for (int t = 0; t < k_samples; ++t) {
+      for (int c = 0; c < k_ch; ++c) {
+        ref_inter[std::size_t(t) * k_ch + std::size_t(c)] = h_planar[std::size_t(c) * k_samples + std::size_t(t)];
+      }
+    }
+    auto d_in = DeviceArray<float>::guarded(h_planar.size());
+    auto d_out = DeviceArray<float>::guarded(ref_inter.size());
+    d_in.upload(h_planar);
+    d_out.poison_nan();
+    tela::magi2::ops::ear_planar_to_interleaved_f32(d_in.get(), d_out.get(), k_samples, k_ch, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto got = d_out.download();
+    require(max_abs(got, ref_inter) == 0.0, "ear_planar_to_interleaved_f32 bit-exact parity");
+  }
+
+  {
+    constexpr int k_steps = 19;
+    constexpr int k_dim = 64;
+    const auto h_raw = make_pattern(std::size_t(k_steps) * 2u * k_dim, 0.11f, -0.4f, 1.5f);
+    const auto h_mean = make_pattern(k_dim, 0.17f, 0.1f, 0.3f);
+    std::vector<float> h_std(k_dim);
+    for (int c = 0; c < k_dim; ++c) h_std[std::size_t(c)] = 0.5f + 0.25f * std::cos(float(c) * 0.2f);
+    std::vector<float> ref_norm(std::size_t(k_steps) * k_dim);
+    for (int t = 0; t < k_steps; ++t) {
+      for (int c = 0; c < k_dim; ++c) {
+        const double v = static_cast<double>(h_raw[std::size_t(t) * 2u * k_dim + std::size_t(c)]);
+        const double m = static_cast<double>(h_mean[std::size_t(c)]);
+        const double s = static_cast<double>(h_std[std::size_t(c)]);
+        ref_norm[std::size_t(t) * k_dim + std::size_t(c)] = static_cast<float>((v - m) / s);
+      }
+    }
+    auto d_raw = DeviceArray<float>::guarded(h_raw.size());
+    auto d_mean = DeviceArray<float>::guarded(k_dim);
+    auto d_std = DeviceArray<float>::guarded(k_dim);
+    auto d_out = DeviceArray<float>::guarded(ref_norm.size());
+    d_raw.upload(h_raw);
+    d_mean.upload(h_mean);
+    d_std.upload(h_std);
+    d_out.poison_nan();
+    tela::magi2::ops::ear_norm_first_half_f32(d_raw.get(), d_mean.get(), d_std.get(), d_out.get(), k_steps, k_dim,
+                                              stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto got = d_out.download();
+    require(max_abs(got, ref_norm) < 1e-6, "ear_norm_first_half_f32 FP64 oracle parity");
+  }
+
+  {
+    const check::ScratchDir tmp("magi2_ear_enc");
+    const fs::path ckpt = tmp.dir / "mini_ear_enc.safetensors";
+    const fs::path stats_path = tmp.dir / "mini_ear_stats.safetensors";
+
+    constexpr int k_dim = 64;
+    constexpr int k_ff = 64;
+    constexpr std::array<int, 6> k_widths = {4, 4, 6, 8, 10, 12};
+    constexpr std::array<int, 5> k_strides = {2, 2, 2, 2, 2};
+    constexpr std::array<int, 3> k_dils = {1, 3, 9};
+
+    std::vector<std::vector<std::byte>> bufs;
+    std::vector<std::pair<std::string, TensorView>> views;
+    std::vector<std::pair<std::string, std::vector<float>>> weight_map;
+    auto add_f32 = [&](const std::string& name, std::vector<std::int64_t> sh, float scale, float phase) {
+      std::size_t n = 1;
+      for (auto d : sh) n *= static_cast<std::size_t>(d);
+      bufs.emplace_back(n * sizeof(float));
+      auto* p = reinterpret_cast<float*>(bufs.back().data());
+      std::vector<float> vals(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        const float v = scale * std::sin(float((i + 1u) % 101u) * 0.13f + phase);
+        p[i] = v;
+        vals[i] = v;
+      }
+      views.push_back({name, TensorView{Dtype::f32, std::move(sh), bufs.back().data(), bufs.back().size()}});
+      weight_map.push_back({name, std::move(vals)});
+    };
+    auto get_w = [&](const std::string& name) -> const std::vector<float>& {
+      for (const auto& [k, v] : weight_map) {
+        if (k == name) return v;
+      }
+      throw std::runtime_error("missing weight " + name);
+    };
+    auto add_snake = [&](const std::string& prefix, int ch, float ph) {
+      add_f32(prefix + ".alpha", {ch}, 0.2f, ph);
+      add_f32(prefix + ".beta", {ch}, 0.2f, ph + 0.5f);
+    };
+    auto add_conv = [&](const std::string& prefix, int d0, int d1, int taps, bool has_bias, float ph) {
+      add_f32(prefix + ".weight", {d0, d1, taps}, 0.05f, ph);
+      if (has_bias) add_f32(prefix + ".bias", {d0}, 0.01f, ph + 0.3f);
+    };
+    auto add_conv_t = [&](const std::string& prefix, int in_c, int out_c, int taps, float ph) {
+      add_f32(prefix + ".weight", {in_c, out_c, taps}, 0.05f, ph);
+      add_f32(prefix + ".bias", {out_c}, 0.01f, ph + 0.3f);
+    };
+
+    for (int l = 0; l < 1; ++l) {
+      const std::string lp = "transformers.layers." + std::to_string(l) + ".";
+      add_f32(lp + "pre_norm.gamma", {k_dim}, 1.0f, 0.1f);
+      add_f32(lp + "self_attn.to_qkv.weight", {3 * k_dim, k_dim}, 0.04f, 0.2f);
+      add_f32(lp + "self_attn.to_out.weight", {k_dim, k_dim}, 0.04f, 0.3f);
+      add_f32(lp + "ff_norm.gamma", {k_dim}, 1.0f, 0.4f);
+      add_f32(lp + "ff.ff.0.proj.weight", {2 * k_ff, k_dim}, 0.04f, 0.5f);
+      add_f32(lp + "ff.ff.0.proj.bias", {2 * k_ff}, 0.01f, 0.6f);
+      add_f32(lp + "ff.ff.2.weight", {k_dim, k_ff}, 0.04f, 0.7f);
+      add_f32(lp + "ff.ff.2.bias", {k_dim}, 0.01f, 0.8f);
+    }
+    add_conv("decoder.layers.0", k_widths[5], k_dim, 7, true, 1.0f);
+    for (int b = 0; b < 5; ++b) {
+      const std::string bp = "decoder.layers." + std::to_string(b + 1) + ".layers.";
+      const int in_c = k_widths[static_cast<std::size_t>(5 - b)];
+      const int out_c = k_widths[static_cast<std::size_t>(4 - b)];
+      const int st = k_strides[static_cast<std::size_t>(b)];
+      add_snake(bp + "0", in_c, 2.0f + float(b));
+      add_conv_t(bp + "1", in_c, out_c, 2 * st, 2.5f + float(b));
+      for (int u = 0; u < 3; ++u) {
+        const std::string up = bp + std::to_string(2 + u) + ".layers.";
+        add_snake(up + "0", out_c, 3.0f + float(b * 3 + u));
+        add_conv(up + "1", out_c, out_c, 7, true, 3.3f + float(b * 3 + u));
+        add_conv(up + "3", out_c, out_c, 1, true, 3.6f + float(b * 3 + u));
+      }
+    }
+    add_snake("decoder.layers.6", k_widths[0], 4.0f);
+    add_conv("decoder.layers.7", 2, k_widths[0], 7, false, 4.5f);
+
+    add_conv("encoder.layers.0", k_widths[0], 2, 7, true, 5.0f);
+    for (int b = 0; b < 5; ++b) {
+      const std::string bp = "encoder.layers." + std::to_string(b + 1) + ".layers.";
+      const int in_c = k_widths[static_cast<std::size_t>(b)];
+      const int out_c = k_widths[static_cast<std::size_t>(b + 1)];
+      const int st = k_strides[static_cast<std::size_t>(4 - b)];
+      for (int u = 0; u < 3; ++u) {
+        const std::string up = bp + std::to_string(u) + ".layers.";
+        add_snake(up + "0", in_c, 6.0f + float(b * 3 + u));
+        add_conv(up + "1", in_c, in_c, 7, true, 6.3f + float(b * 3 + u));
+        add_conv(up + "3", in_c, in_c, 1, true, 6.6f + float(b * 3 + u));
+      }
+      add_snake(bp + "3", in_c, 7.0f + float(b));
+      add_conv(bp + "4", out_c, in_c, 2 * st, true, 7.5f + float(b));
+    }
+    add_snake("encoder.layers.6", k_widths[5], 8.0f);
+    add_conv("encoder.layers.7", 2 * k_dim, k_widths[5], 3, true, 8.5f);
+    write_safetensors(ckpt, views);
+
+    std::vector<float> h_mean(k_dim), h_std(k_dim);
+    for (int c = 0; c < k_dim; ++c) {
+      h_mean[std::size_t(c)] = 0.05f * std::sin(float(c) * 0.3f);
+      h_std[std::size_t(c)] = 0.8f + 0.1f * std::cos(float(c) * 0.2f);
+    }
+    const std::array<std::pair<std::string, TensorView>, 2> sviews = {{
+        {"mean", TensorView{Dtype::f32, {k_dim}, reinterpret_cast<const std::byte*>(h_mean.data()),
+                            h_mean.size() * sizeof(float)}},
+        {"std", TensorView{Dtype::f32, {k_dim}, reinterpret_cast<const std::byte*>(h_std.data()),
+                           h_std.size() * sizeof(float)}},
+    }};
+    write_safetensors(stats_path, sviews);
+
+    auto dec_only = tela::magi2::AudioVae::load(ckpt, stats_path, stream, false);
+    require(!dec_only->has_encoder(), "load_encoder=false must not map encoder weights");
+    const std::size_t dec_bytes = dec_only->vram_bytes();
+    dec_only->free_vram(stream);
+    dec_only.reset();
+
+    auto full_vae = tela::magi2::AudioVae::load(ckpt, stats_path, stream, true);
+    require(full_vae->has_encoder(), "load_encoder=true must map encoder weights");
+    require(full_vae->vram_bytes() > dec_bytes, "load_encoder=true VRAM must exceed decode-only VRAM");
+
+    constexpr int k_steps = 3;
+    const int total_samples = full_vae->config().output_samples(k_steps);
+    require(total_samples == k_steps * 32, "mini hop length 32");
+    const auto h_pcm_planar = make_pattern(std::size_t(2) * total_samples, 0.09f, 0.15f, 0.4f);
+
+    auto d_pcm = DeviceArray<float>::guarded(h_pcm_planar.size());
+    auto d_lat = DeviceArray<float>::guarded(std::size_t(k_steps) * k_dim);
+    d_pcm.upload(h_pcm_planar);
+    d_lat.poison_nan();
+
+    const std::size_t ws_bytes = full_vae->encode_scratch_bytes(k_steps);
+    Arena ws_arena;
+    ws_arena.resize(ws_bytes);
+    nn::Ctx actx = nn::Ctx::over(ws_arena.at(0), ws_bytes, stream);
+    full_vae->encode(actx, d_pcm.get(), k_steps, d_lat.get(), stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto got_lat = d_lat.download();
+    ws_arena.release();
+    full_vae->free_vram(stream);
+    full_vae.reset();
+
+    auto snake_f64 = [](const std::vector<double>& x, const std::vector<float>& a, const std::vector<float>& b,
+                        int len, int ch) {
+      std::vector<double> y(x.size());
+      for (int t = 0; t < len; ++t) {
+        for (int c = 0; c < ch; ++c) {
+          const double v = x[std::size_t(t) * ch + std::size_t(c)];
+          const double s = std::sin(v * std::exp(static_cast<double>(a[std::size_t(c)])));
+          const double inv_b = 1.0 / (std::exp(static_cast<double>(b[std::size_t(c)])) + 1e-9);
+          y[std::size_t(t) * ch + std::size_t(c)] = v + inv_b * s * s;
+        }
+      }
+      return y;
+    };
+    auto conv1d_f64 = [](const std::vector<double>& x, const std::vector<float>& w, const std::vector<float>& b,
+                         int in_len, int in_c, int out_c, int k, int stride, int dil, int pad) {
+      const int out_len = (in_len + 2 * pad - dil * (k - 1) - 1) / stride + 1;
+      std::vector<double> y(std::size_t(out_len) * out_c, 0.0);
+      for (int ot = 0; ot < out_len; ++ot) {
+        for (int oc = 0; oc < out_c; ++oc) {
+          double acc = static_cast<double>(b[std::size_t(oc)]);
+          for (int tap = 0; tap < k; ++tap) {
+            const int it = ot * stride + tap * dil - pad;
+            if (it < 0 || it >= in_len) continue;
+            for (int ic = 0; ic < in_c; ++ic) {
+              acc += x[std::size_t(it) * in_c + std::size_t(ic)] *
+                     static_cast<double>(w[(std::size_t(oc) * in_c + std::size_t(ic)) * k + std::size_t(tap)]);
+            }
+          }
+          y[std::size_t(ot) * out_c + std::size_t(oc)] = acc;
+        }
+      }
+      return y;
+    };
+
+    std::vector<double> x(std::size_t(total_samples) * 2u);
+    for (int t = 0; t < total_samples; ++t) {
+      x[std::size_t(t) * 2u + 0u] = h_pcm_planar[std::size_t(t)];
+      x[std::size_t(t) * 2u + 1u] = h_pcm_planar[std::size_t(total_samples) + std::size_t(t)];
+    }
+    int cur_len = total_samples;
+    x = conv1d_f64(x, get_w("encoder.layers.0.weight"), get_w("encoder.layers.0.bias"), cur_len, 2, k_widths[0], 7, 1,
+                   1, 3);
+    for (int b = 0; b < 5; ++b) {
+      const std::string bp = "encoder.layers." + std::to_string(b + 1) + ".layers.";
+      const int in_c = k_widths[static_cast<std::size_t>(b)];
+      const int out_c = k_widths[static_cast<std::size_t>(b + 1)];
+      const int st = k_strides[static_cast<std::size_t>(4 - b)];
+      const int pad = (st + 1) / 2;
+      for (int u = 0; u < 3; ++u) {
+        const std::string up = bp + std::to_string(u) + ".layers.";
+        const int dil = k_dils[static_cast<std::size_t>(u)];
+        auto h = snake_f64(x, get_w(up + "0.alpha"), get_w(up + "0.beta"), cur_len, in_c);
+        h = conv1d_f64(h, get_w(up + "1.weight"), get_w(up + "1.bias"), cur_len, in_c, in_c, 7, 1, dil, 3 * dil);
+        h = snake_f64(h, get_w(up + "0.alpha"), get_w(up + "0.beta"), cur_len, in_c);
+        h = conv1d_f64(h, get_w(up + "3.weight"), get_w(up + "3.bias"), cur_len, in_c, in_c, 1, 1, 1, 0);
+        for (std::size_t i = 0; i < x.size(); ++i) x[i] += h[i];
+      }
+      x = snake_f64(x, get_w(bp + "3.alpha"), get_w(bp + "3.beta"), cur_len, in_c);
+      x = conv1d_f64(x, get_w(bp + "4.weight"), get_w(bp + "4.bias"), cur_len, in_c, out_c, 2 * st, st, 1, pad);
+      cur_len /= st;
+    }
+    x = snake_f64(x, get_w("encoder.layers.6.alpha"), get_w("encoder.layers.6.beta"), cur_len, k_widths[5]);
+    x = conv1d_f64(x, get_w("encoder.layers.7.weight"), get_w("encoder.layers.7.bias"), cur_len, k_widths[5],
+                   2 * k_dim, 3, 1, 1, 1);
+    std::vector<float> ref_lat(std::size_t(k_steps) * k_dim);
+    for (int t = 0; t < k_steps; ++t) {
+      for (int c = 0; c < k_dim; ++c) {
+        ref_lat[std::size_t(t) * k_dim + std::size_t(c)] = static_cast<float>(
+            (x[std::size_t(t) * 2u * k_dim + std::size_t(c)] - static_cast<double>(h_mean[std::size_t(c)])) /
+            static_cast<double>(h_std[std::size_t(c)]));
+      }
+    }
+    for (float v : got_lat) require(std::isfinite(v), "AudioVae::encode output must be finite");
+    const double r = rel_l2(got_lat, ref_lat);
+    const double m = max_abs(got_lat, ref_lat);
+    require(r < 5e-3 && m < 1e-2, "AudioVae::encode FP64 oracle parity (rel_l2=" + std::to_string(r) +
+                                      " max_abs=" + std::to_string(m) + ")");
+  }
+
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  vram.check_clean("ear_vae_encoder_and_ops_oracle");
+  cuda::memory_ledger().verify();
+  require(cuda::memory_ledger().snapshot().healthy, "ledger healthy");
+  std::printf("  [PASS] AudioVae::encode + load_encoder gate + ear_planar_to_interleaved/ear_norm_first_half FP64 oracle\n");
 }
 
 }  // namespace
@@ -463,5 +772,6 @@ int main() {
     test_euler_parity_and_dual_shift_convergence();
     test_conditioning_locks_denoise_dub_audio();
     test_dit_slg_skip_layer_mask_killproof();
+    test_ear_vae_encoder_and_ops_oracle();
   });
 }

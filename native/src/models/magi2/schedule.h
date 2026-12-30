@@ -159,10 +159,10 @@ inline Schedule build_schedule(int steps, std::span<const float> knots, float vi
   }
 
   std::vector<float> eff_u;
-  if (denoise >= 1.0f - 1e-6f) {
+  constexpr float k_snap_eps = 1e-4f;
+  if (denoise >= base_u[0] - k_snap_eps) {
     eff_u = std::move(base_u);
   } else {
-    constexpr float k_snap_eps = 1e-4f;
     const std::size_t last = base_u.size() - 1u;
     std::size_t nearest = 0;
     float best_dist = std::fabs(base_u[0] - denoise);

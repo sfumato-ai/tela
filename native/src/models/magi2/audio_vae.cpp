@@ -289,7 +289,7 @@ struct AudioPacker {
     return cv;
   }
 
-  void walk(const AudioVaeConfig& cfg, AudioWeights& w) {
+  void walk(const AudioVaeConfig& cfg, AudioWeights& w, bool load_encoder) {
     w.mean = alloc_f32(static_cast<std::size_t>(cfg.latent_dim));
     w.std_dev = alloc_f32(static_cast<std::size_t>(cfg.latent_dim));
     w.zero_ln_beta = alloc_f32(static_cast<std::size_t>(cfg.latent_dim));
@@ -341,7 +341,7 @@ struct AudioPacker {
     w.dec_act = load_snake("decoder.layers.6", cfg.widths[0]);
     w.dec_out = load_conv("decoder.layers.7", AudioVaeConfig::k_out_channels, cfg.widths[0], 7, false, false);
 
-    w.has_encoder = st->has("encoder.layers.0.weight_v") || st->has("encoder.layers.0.weight");
+    w.has_encoder = load_encoder && (st->has("encoder.layers.0.weight_v") || st->has("encoder.layers.0.weight"));
     if (w.has_encoder) {
       w.enc_in = load_conv("encoder.layers.0", cfg.widths[0], AudioVaeConfig::k_out_channels, 7, false, true);
       for (int b = 0; b < AudioVaeConfig::k_num_blocks; ++b) {
@@ -612,7 +612,8 @@ AudioVae::AudioVae(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl))
 AudioVae::~AudioVae() noexcept = default;
 
 std::unique_ptr<AudioVae> AudioVae::load(const std::filesystem::path& weights_path,
-                                         const std::filesystem::path& stats_path, cudaStream_t stream) {
+                                         const std::filesystem::path& stats_path, cudaStream_t stream,
+                                         bool load_encoder) {
   models::magi2::reject_pickle_or_zip(weights_path, "EAR_VAE weights");
   models::magi2::reject_pickle_or_zip(stats_path, "EAR_VAE stats");
 
@@ -637,7 +638,7 @@ std::unique_ptr<AudioVae> AudioVae::load(const std::filesystem::path& weights_pa
   }
 
   AudioPacker meas{.st = &st, .mean_host = mean_host, .std_host = std_host, .bump = Bump::measure()};
-  meas.walk(impl->cfg, impl->w);
+  meas.walk(impl->cfg, impl->w, load_encoder);
   const std::size_t total_bytes = meas.bump.bytes();
 
   impl->weights_arena.resize(total_bytes);
@@ -647,7 +648,7 @@ std::unique_ptr<AudioVae> AudioVae::load(const std::filesystem::path& weights_pa
                    .std_host = std_host,
                    .bump = Bump::over(impl->weights_arena.at(0), total_bytes),
                    .host_base = staging.data()};
-  pack.walk(impl->cfg, impl->w);
+  pack.walk(impl->cfg, impl->w, load_encoder);
 
   CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), staging.data(), total_bytes, cudaMemcpyHostToDevice, stream));
   gpu::sync_setup(stream);

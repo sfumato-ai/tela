@@ -4,6 +4,8 @@
 #include "core/checked.h"
 #include "core/math.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>

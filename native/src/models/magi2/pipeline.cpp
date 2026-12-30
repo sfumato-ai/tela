@@ -1,7 +1,6 @@
 #include "models/magi2/pipeline.h"
 
 #include "core/arena.h"
-#include "core/bf16.h"
 #include "core/capacity.h"
 #include "core/check.h"
 #include "core/checked.h"
@@ -17,6 +16,7 @@
 #include "models/common/checkpoint.h"
 #include "models/common/fit.h"
 #include "models/magi2/audio_vae.h"
+#include "models/magi2/cond_media.h"
 #include "models/magi2/config.h"
 #include "models/magi2/decode.h"
 #include "models/magi2/dit.h"
@@ -26,10 +26,10 @@
 #include "models/magi2/prompt.h"
 #include "models/magi2/quant_policy.h"
 #include "models/magi2/quantize.h"
+#include "models/magi2/sampling.h"
 #include "models/magi2/schedule.h"
 #include "models/magi2/turbo_vaed.h"
 #include "models/qwen35/qwen35.h"
-#include "models/wan_vae/wan_vae.h"
 #include "nn/ctx.h"
 
 #include <algorithm>
@@ -542,12 +542,13 @@ class Magi2Pipeline final : public engine::Pipeline {
     const bool has_refs = !ref_pics.empty();
     const bool has_init_latent = has_i2v || has_canvas || has_dub;
     validate_conditioning(extras_, has_init_latent, cfg_.num_layers);
+    if (!has_dub) {
+      validate_pin_sources(extras_.pins, ref_pics.size(), has_i2v);
+    }
 
     std::vector<std::uint8_t> pinned_lat_frames =
         has_dub ? std::vector<std::uint8_t>(static_cast<std::size_t>(lat_t), 1u)
                 : resolve_pin_mask(extras_.pins, total_video_frames, lat_t, has_i2v, has_last_frame);
-    const bool any_video_pinned =
-        std::any_of(pinned_lat_frames.begin(), pinned_lat_frames.end(), [](std::uint8_t v) { return v != 0u; });
 
     if (has_i2v || has_last_frame || has_refs || has_dub || has_canvas) {
       if (extras_.video_vae.empty()) {
@@ -567,7 +568,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       engine::check_file(extras_.audio_latent_stats, "audio-latent-stats");
     }
 
-    const float eff_cfg_scale = (in.cfg_scale > 1.0f) ? in.cfg_scale : extras_.cfg_scale;
+    const float eff_cfg_scale = resolve_effective_cfg(in.cfg_scale, extras_.cfg_scale, extras_.guidance);
     const std::string eff_prompt_neg =
         (in.prompt_neg != nullptr && *in.prompt_neg != '\0') ? std::string(in.prompt_neg) : extras_.prompt_neg;
     const bool need_uncond = eff_cfg_scale > 1.0f;
@@ -645,275 +646,41 @@ class Magi2Pipeline final : public engine::Pipeline {
 
     const std::size_t vid_elems = static_cast<std::size_t>(cfg_.video_in_channels) * static_cast<std::size_t>(n_video);
     const std::size_t aud_elems = static_cast<std::size_t>(n_audio) * static_cast<std::size_t>(cfg_.audio_in_channels);
-    std::vector<float> clean_vid_h;
-    std::vector<float> mask_vid_h;
-    std::vector<float> init_clean_vid_h;
-    std::vector<float> ref_vid_rows_h;
-    RefCoordSpecs ref_specs{};
+    CondVideoResult cond_vid{};
     if (has_i2v || has_last_frame || has_refs || has_dub || has_canvas) {
-      auto enc_vae = wan_vae::Encoder::load(extras_.video_vae, stream);
-      struct VaeEncCleanup {
-        wan_vae::Encoder* vae = nullptr;
-        Arena* arena = nullptr;
-        cudaStream_t stream = nullptr;
-        ~VaeEncCleanup() noexcept {
-          if (stream != nullptr) gpu::drain_teardown(stream);
-          if (vae != nullptr) {
-            try { vae->free_vram(stream); } catch (...) {}
-          }
-          if (arena != nullptr) arena->release();
-        }
-      } vae_cleanup{enc_vae.get(), &codec_arena_, stream};
-      PinnedUploader stage("magi2_vae_enc_stage");
-
-      auto encode_one_frame = [&](const std::vector<float>& rgb_chw, int h, int w) -> std::vector<float> {
-        const int enc_tile = std::max(h, w);
-        const std::size_t rgb_bytes = rgb_chw.size() * sizeof(float);
-        const std::size_t lh = static_cast<std::size_t>(h / k_vae_spatial_stride);
-        const std::size_t lw = static_cast<std::size_t>(w / k_vae_spatial_stride);
-        const std::size_t lat1_elems = static_cast<std::size_t>(cfg_.video_in_channels) * lh * lw;
-        const std::size_t lat1_bytes = lat1_elems * sizeof(float);
-        const std::size_t vae_ws = enc_vae->frame_scratch_bytes(h, w, enc_tile);
-        const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
-        const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat1_bytes, 256u));
-        prepare_arena(codec_arena_, checked::add(o_ws, checked::round_up(vae_ws, 256u)));
-        auto* d_rgb = reinterpret_cast<float*>(codec_arena_.at(0));
-        auto* d_lat1 = reinterpret_cast<float*>(codec_arena_.at(o_lat));
-        void* d_ws = codec_arena_.at(o_ws);
-        stage.upload(d_rgb, rgb_chw.data(), rgb_bytes, stream);
-        nn::Ctx vctx = nn::Ctx::over(d_ws, vae_ws, stream);
-        enc_vae->encode_frame(vctx, d_rgb, h, w, d_lat1, stream, enc_tile);
-        std::vector<float> out(lat1_elems);
-        stage.download(out.data(), d_lat1, lat1_bytes, stream);
-        return out;
-      };
-
-      auto encode_rgb_clip = [&](const std::uint8_t* rgb_frames, int n_frames, int h, int w) -> std::vector<float> {
-        const int enc_tile = std::max(h, w);
-        const std::size_t hw = static_cast<std::size_t>(h) * static_cast<std::size_t>(w);
-        const std::size_t rgb_elems = static_cast<std::size_t>(n_frames) * 3u * hw;
-        std::vector<float> rgb_tchw(rgb_elems);
-        for (int f = 0; f < n_frames; ++f) {
-          const std::uint8_t* src_f = rgb_frames + static_cast<std::size_t>(f) * hw * 3u;
-          float* dst_f = rgb_tchw.data() + static_cast<std::size_t>(f) * 3u * hw;
-          for (std::size_t i = 0; i < hw; ++i) {
-            for (int ch = 0; ch < 3; ++ch) {
-              const float v = 2.0f * (static_cast<float>(src_f[i * 3u + static_cast<std::size_t>(ch)]) / 255.0f) - 1.0f;
-              dst_f[static_cast<std::size_t>(ch) * hw + i] = bf16::to_f32(bf16::from_f32(v));
-            }
-          }
-        }
-        const std::size_t rgb_bytes = rgb_elems * sizeof(float);
-        const std::size_t lat_bytes = vid_elems * sizeof(float);
-        const std::size_t vae_ws = enc_vae->scratch_bytes(n_frames, h, w, false, enc_tile);
-        const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
-        const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-        prepare_arena(codec_arena_, checked::add(o_ws, checked::round_up(vae_ws, 256u)));
-        auto* d_rgb = reinterpret_cast<float*>(codec_arena_.at(0));
-        auto* d_lat = reinterpret_cast<float*>(codec_arena_.at(o_lat));
-        void* d_ws = codec_arena_.at(o_ws);
-        stage.upload(d_rgb, rgb_tchw.data(), rgb_bytes, stream);
-        nn::Ctx vctx = nn::Ctx::over(d_ws, vae_ws, stream);
-        enc_vae->encode(vctx, d_rgb, n_frames, h, w, d_lat, nullptr, stream, enc_tile);
-        std::vector<float> out(vid_elems);
-        stage.download(out.data(), d_lat, lat_bytes, stream);
-        return out;
-      };
-
-      auto encode_fitted_frame = [&](const std::uint8_t* rgb, int w, int h) -> std::vector<float> {
-        const std::vector<std::uint8_t> fitted = vae::fit_cover(rgb, w, h, req.width, req.height);
-        const std::size_t hw = static_cast<std::size_t>(req.width) * static_cast<std::size_t>(req.height);
-        std::vector<float> rgb_chw(3u * hw);
-        for (std::size_t i = 0; i < hw; ++i) {
-          for (int ch = 0; ch < 3; ++ch) {
-            const float norm_v =
-                2.0f * (static_cast<float>(fitted[i * 3u + static_cast<std::size_t>(ch)]) / 255.0f) - 1.0f;
-            rgb_chw[static_cast<std::size_t>(ch) * hw + i] = bf16::to_f32(bf16::from_f32(norm_v));
-          }
-        }
-        return encode_one_frame(rgb_chw, req.height, req.width);
-      };
-
-      auto write_lat_slice = [&](std::vector<float>& dst_cthw, int t_idx, const std::vector<float>& lat1_chw) {
-        const std::size_t hw = static_cast<std::size_t>(lat_h) * static_cast<std::size_t>(lat_w);
-        const std::size_t ch_stride = static_cast<std::size_t>(lat_t) * hw;
-        for (int c = 0; c < cfg_.video_in_channels; ++c) {
-          std::copy_n(lat1_chw.data() + static_cast<std::size_t>(c) * hw, hw,
-                      dst_cthw.data() + static_cast<std::size_t>(c) * ch_stride + static_cast<std::size_t>(t_idx) * hw);
-        }
-      };
-
-      if (any_video_pinned) {
-        clean_vid_h.assign(vid_elems, 0.0f);
-        mask_vid_h.assign(vid_elems, 1.0f);
-        const std::size_t hw = static_cast<std::size_t>(lat_h) * static_cast<std::size_t>(lat_w);
-        const std::size_t ch_stride = static_cast<std::size_t>(lat_t) * hw;
-        for (int t = 0; t < lat_t; ++t) {
-          if (pinned_lat_frames[static_cast<std::size_t>(t)] == 0u) continue;
-          for (int c = 0; c < cfg_.video_in_channels; ++c) {
-            std::fill_n(mask_vid_h.data() + static_cast<std::size_t>(c) * ch_stride + static_cast<std::size_t>(t) * hw,
-                        hw, 0.0f);
-          }
-        }
-      }
-
-      if (has_dub) {
-        engine::check_file(extras_.dub_video, "dub");
-        const int target_f = 1 + k_vae_temporal_stride * (lat_t - 1);
-        const engine::ClipScale sc{.mode = engine::ClipScaleMode::cover, .width = req.width, .height = req.height};
-        const engine::Clip clip = engine::read_clip(extras_.dub_video, target_f, req.fps, {}, sc);
-        const engine::ControlFrames cf =
-            engine::fit_control_frames(clip.frames.data(), clip.count, clip.width, clip.height, target_f, req.width,
-                                       req.height);
-        clean_vid_h = encode_rgb_clip(cf.rgb.data(), target_f, req.height, req.width);
-      } else {
-        if (has_canvas) {
-          engine::check_file(extras_.canvas, "canvas");
-          const std::string ext = parse::ascii_lower(parse::utf8_from_path(extras_.canvas.extension()));
-          const bool is_img = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp");
-          if (is_img) {
-            const engine::Picture pic = engine::read_picture(extras_.canvas);
-            const std::vector<float> lat1 = encode_fitted_frame(pic.rgb.data(), pic.width, pic.height);
-            init_clean_vid_h.assign(vid_elems, 0.0f);
-            for (int t = 0; t < lat_t; ++t) write_lat_slice(init_clean_vid_h, t, lat1);
-          } else {
-            const int target_f = 1 + k_vae_temporal_stride * (lat_t - 1);
-            const engine::ClipScale sc{.mode = engine::ClipScaleMode::cover, .width = req.width, .height = req.height};
-            const engine::Clip clip = engine::read_clip(extras_.canvas, target_f, req.fps, {}, sc);
-            const engine::ControlFrames cf =
-                engine::fit_control_frames(clip.frames.data(), clip.count, clip.width, clip.height, target_f,
-                                           req.width, req.height);
-            init_clean_vid_h = encode_rgb_clip(cf.rgb.data(), target_f, req.height, req.width);
-          }
-        }
-        if (has_i2v) {
-          const std::vector<float> lat0 = encode_fitted_frame(i2v_rgb, i2v_w, i2v_h);
-          write_lat_slice(clean_vid_h, 0, lat0);
-          if (init_clean_vid_h.empty() && extras_.denoise < 1.0f) {
-            init_clean_vid_h.assign(vid_elems, 0.0f);
-            for (int t = 0; t < lat_t; ++t) write_lat_slice(init_clean_vid_h, t, lat0);
-          }
-        }
-        if (has_last_frame) {
-          const std::vector<float> lat_last =
-              encode_fitted_frame(last_frame_pic.rgb.data(), last_frame_pic.width, last_frame_pic.height);
-          write_lat_slice(clean_vid_h, lat_t - 1, lat_last);
-        }
-        for (std::size_t pi = 0; pi < extras_.pins.size(); ++pi) {
-          const int p = extras_.pins[pi];
-          if (p < 0) continue;
-          const int lt = p / k_vae_temporal_stride;
-          if (pi < ref_pics.size()) {
-            const tela_picture& rp = ref_pics[pi];
-            write_lat_slice(clean_vid_h, lt, encode_fitted_frame(rp.rgb, rp.width, rp.height));
-          } else if (has_i2v) {
-            write_lat_slice(clean_vid_h, lt, encode_fitted_frame(i2v_rgb, i2v_w, i2v_h));
-          }
-        }
-      }
-
-      if (has_refs) {
-        ref_specs.image_hw.reserve(ref_pics.size());
-        for (const tela_picture& pic : ref_pics) {
-          const vae::PreparedRefImage prep = vae::prepare_reference_image(pic.rgb, pic.width, pic.height);
-          const std::size_t hw = static_cast<std::size_t>(prep.width) * static_cast<std::size_t>(prep.height);
-          std::vector<float> rgb_chw(3u * hw);
-          for (std::size_t i = 0; i < hw; ++i) {
-            for (int ch = 0; ch < 3; ++ch) {
-              rgb_chw[static_cast<std::size_t>(ch) * hw + i] =
-                  static_cast<float>(prep.rgb[i * 3u + static_cast<std::size_t>(ch)]) / 127.5f - 1.0f;
-            }
-          }
-          const std::vector<float> lat_chw = encode_one_frame(rgb_chw, prep.height, prep.width);
-          const int ref_h = prep.height / k_vae_spatial_stride;
-          const int ref_w = prep.width / k_vae_spatial_stride;
-          const std::size_t ref_hw = static_cast<std::size_t>(ref_h) * static_cast<std::size_t>(ref_w);
-          const int c_dim = cfg_.video_in_channels;
-          const std::size_t base_row = ref_vid_rows_h.size();
-          ref_vid_rows_h.resize(base_row + ref_hw * static_cast<std::size_t>(c_dim));
-          for (std::size_t p = 0; p < ref_hw; ++p) {
-            float* dst_row = ref_vid_rows_h.data() + base_row + p * static_cast<std::size_t>(c_dim);
-            for (int ch = 0; ch < c_dim; ++ch) {
-              dst_row[ch] = lat_chw[static_cast<std::size_t>(ch) * ref_hw + p];
-            }
-          }
-          ref_specs.image_hw.push_back({ref_h, ref_w});
-        }
-      }
+      CondVideoRequest cvr{};
+      cvr.extras = &extras_;
+      cvr.cfg = &cfg_;
+      cvr.width = req.width;
+      cvr.height = req.height;
+      cvr.fps = req.fps;
+      cvr.lat_t = lat_t;
+      cvr.lat_h = lat_h;
+      cvr.lat_w = lat_w;
+      cvr.i2v_rgb = i2v_rgb;
+      cvr.i2v_w = i2v_w;
+      cvr.i2v_h = i2v_h;
+      cvr.last_frame_pic = has_last_frame ? &last_frame_pic : nullptr;
+      cvr.ref_pics = ref_pics;
+      cvr.pinned_lat_frames = pinned_lat_frames;
+      cvr.has_dub = has_dub;
+      cvr.has_canvas = has_canvas;
+      cond_vid = encode_conditioning_video(cvr, codec_arena_, stream);
     }
+    const std::vector<float>& clean_vid_h = cond_vid.clean_vid;
+    const std::vector<float>& mask_vid_h = cond_vid.mask_vid;
+    const std::vector<float>& init_clean_vid_h = cond_vid.init_clean_vid;
+    const std::vector<float>& ref_vid_rows_h = cond_vid.ref_vid_rows;
+    const RefCoordSpecs& ref_specs = cond_vid.ref_specs;
 
-    std::vector<float> clean_aud_h;
-    std::vector<float> mask_aud_h;
-    std::vector<float> passthrough_audio_pcm;
-    int passthrough_audio_rate = 0;
+    ForcedAudioResult forced_aud{};
     if (has_forced_audio && n_audio > 0) {
-      std::vector<float> stereo_interleaved;
-      int src_samples = 0;
-      int src_rate = tela::magi2::AudioVae::k_sample_rate;
-      if (!extras_.audio_path.empty()) {
-        engine::check_file(extras_.audio_path, "audio");
-        const engine::Pcm pcm = engine::read_pcm(extras_.audio_path);
-        stereo_interleaved = pcm.samples;
-        src_samples = pcm.count;
-        src_rate = pcm.rate > 0 ? pcm.rate : tela::magi2::AudioVae::k_sample_rate;
-      } else {
-        TELA_CHECK(in.audio != nullptr && in.audio_samples > 0, "magi2: forced audio requires PCM input");
-        src_samples = in.audio_samples;
-        src_rate = in.audio_rate > 0 ? in.audio_rate : tela::magi2::AudioVae::k_sample_rate;
-        stereo_interleaved.resize(static_cast<std::size_t>(src_samples) * 2u);
-        if (in.audio_channels == 1) {
-          for (int i = 0; i < src_samples; ++i) {
-            stereo_interleaved[static_cast<std::size_t>(i) * 2u] = in.audio[i];
-            stereo_interleaved[static_cast<std::size_t>(i) * 2u + 1u] = in.audio[i];
-          }
-        } else {
-          std::copy_n(in.audio, static_cast<std::size_t>(src_samples) * 2u, stereo_interleaved.data());
-        }
-      }
-      const int target_samples = n_audio * tela::magi2::AudioVaeConfig{}.hop_length;
-      std::vector<float> planar(static_cast<std::size_t>(target_samples) * 2u, 0.0f);
-      passthrough_audio_pcm.assign(static_cast<std::size_t>(target_samples) * 2u, 0.0f);
-      const int copy_samples = std::min(src_samples, target_samples);
-      for (int i = 0; i < copy_samples; ++i) {
-        const float l = stereo_interleaved[static_cast<std::size_t>(i) * 2u];
-        const float r = stereo_interleaved[static_cast<std::size_t>(i) * 2u + 1u];
-        planar[static_cast<std::size_t>(i)] = l;
-        planar[static_cast<std::size_t>(target_samples) + static_cast<std::size_t>(i)] = r;
-        passthrough_audio_pcm[static_cast<std::size_t>(i) * 2u] = l;
-        passthrough_audio_pcm[static_cast<std::size_t>(i) * 2u + 1u] = r;
-      }
-      passthrough_audio_rate = src_rate;
-
-      auto enc_avae = tela::magi2::AudioVae::load(extras_.audio_vae, extras_.audio_latent_stats, stream);
-      struct AudioEncCleanup {
-        tela::magi2::AudioVae* vae = nullptr;
-        Arena* arena = nullptr;
-        cudaStream_t stream = nullptr;
-        ~AudioEncCleanup() noexcept {
-          if (stream != nullptr) gpu::drain_teardown(stream);
-          if (vae != nullptr) {
-            try { vae->free_vram(stream); } catch (...) {}
-          }
-          if (arena != nullptr) arena->release();
-        }
-      } aud_cleanup{enc_avae.get(), &codec_arena_, stream};
-      PinnedUploader stage("magi2_audio_enc_stage");
-      const std::size_t pcm_bytes = planar.size() * sizeof(float);
-      const std::size_t lat_bytes = aud_elems * sizeof(float);
-      const std::size_t ws_bytes = enc_avae->encode_scratch_bytes(n_audio);
-      const std::size_t o_lat = checked::round_up(pcm_bytes, 256u);
-      const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-      prepare_arena(codec_arena_, checked::add(o_ws, checked::round_up(ws_bytes, 256u)));
-      auto* d_pcm = reinterpret_cast<float*>(codec_arena_.at(0));
-      auto* d_lat = reinterpret_cast<float*>(codec_arena_.at(o_lat));
-      void* d_ws = codec_arena_.at(o_ws);
-      stage.upload(d_pcm, planar.data(), pcm_bytes, stream);
-      nn::Ctx actx = nn::Ctx::over(d_ws, ws_bytes, stream);
-      enc_avae->encode(actx, d_pcm, n_audio, d_lat, stream);
-      clean_aud_h.resize(aud_elems);
-      stage.download(clean_aud_h.data(), d_lat, lat_bytes, stream);
-      mask_aud_h.assign(aud_elems, 0.0f);
+      forced_aud = encode_forced_audio(extras_, in, n_audio, cfg_.audio_in_channels, codec_arena_, stream);
     }
+    const std::vector<float>& clean_aud_h = forced_aud.clean_aud;
+    const std::vector<float>& mask_aud_h = forced_aud.mask_aud;
+    std::vector<float>& passthrough_audio_pcm = forced_aud.passthrough_pcm;
+    const int passthrough_audio_rate = forced_aud.passthrough_rate;
 
     const double encode_ms = elapsed_ms(t_enc0);
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 1, 1);
@@ -1022,9 +789,15 @@ class Magi2Pipeline final : public engine::Pipeline {
     if (d_mask_aud != nullptr) stage.upload(d_mask_aud, mask_aud_h.data(), aud_elems * sizeof(float), stream);
 
     const bool want_spark = extras_.spark && extras_.spark_topk > 0.0f && extras_.spark_topk < 1.0f;
+    const std::array<int, 3> max_ws_sizes =
+        (need_uncond && mperm_uncond.total_rows > total_rows) ? mperm_uncond.sizes : sizes;
     constexpr std::size_t k_work_headroom = std::size_t(512) << 20;
     for (int attempt = 0; attempt < 2; ++attempt) {
-      const std::size_t delta_need = dit_.workspace_growth_bytes(total_rows, total_rows, sizes, want_spark);
+      std::size_t delta_need = dit_.workspace_growth_bytes(total_rows, total_rows, sizes, want_spark);
+      if (need_uncond) {
+        delta_need = std::max(delta_need, dit_.workspace_growth_bytes(mperm_uncond.total_rows, mperm_uncond.total_rows,
+                                                                      mperm_uncond.sizes, want_spark));
+      }
       if (delta_need == 0u) break;
       const auto vinfo = cuda::try_device_vram_info(device_);
       const std::size_t cur_w = dit_.weights().summary().vram_bytes;
@@ -1041,9 +814,12 @@ class Magi2Pipeline final : public engine::Pipeline {
       }
     }
 
-    dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark);
-    if (need_uncond && mperm_uncond.total_rows > total_rows) {
+    dit_.prepare_workspace(max_total_rows, max_total_rows, max_ws_sizes, want_spark);
+    if (need_uncond && mperm_uncond.total_rows != max_total_rows) {
       dit_.prepare_workspace(mperm_uncond.total_rows, mperm_uncond.total_rows, mperm_uncond.sizes, want_spark);
+    }
+    if (total_rows != max_total_rows) {
+      dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark);
     }
 
     const Schedule sched = build_schedule(req.steps, extras_.knots, req.shift, req.audio_shift, extras_.denoise);

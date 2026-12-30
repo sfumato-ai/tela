@@ -68,13 +68,13 @@ std::vector<float> parse_knots_list(std::string_view key, std::string_view value
   return out;
 }
 
-void parse_guidance_spec(GuidanceSpec& dst, std::string_view key, std::string_view value) {
+void parse_guidance_spec(model::GuidanceConfig& dst, std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(trim(value));
   if (low.empty()) {
     fail(key, value,
          "wanted off, linear, zero-star[:zero-init], apg[:eta[:norm_thresh[:momentum]]], tcfg, or norm=<f>[:pre|:post]");
   }
-  GuidanceSpec parsed{};
+  model::GuidanceConfig parsed{};
   const std::vector<std::string_view> tokens = split(low, ',');
   bool has_mode = false, has_tcfg = false, has_norm = false;
   for (const std::string_view raw_tok : tokens) {
@@ -107,7 +107,7 @@ void parse_guidance_spec(GuidanceSpec& dst, std::string_view key, std::string_vi
       if (parts[0] == "linear") {
         if (has_mode) fail(key, value, "duplicate CFG combine mode");
         if (parts.size() > 1u) fail(key, value, "linear takes no modifiers");
-        parsed.mode = GuidanceMode::linear;
+        parsed.mode = model::CfgMode::linear;
         has_mode = true;
       } else if (parts[0] == "zero-star" || parts[0] == "zero_star") {
         if (has_mode) fail(key, value, "duplicate CFG combine mode");
@@ -115,13 +115,13 @@ void parse_guidance_spec(GuidanceSpec& dst, std::string_view key, std::string_vi
         if (parts.size() == 2u && parts[1] != "zero-init" && parts[1] != "zero_init") {
           fail(key, value, "unknown zero-star modifier (wanted :zero-init)");
         }
-        parsed.mode = GuidanceMode::zero_star;
+        parsed.mode = model::CfgMode::zero_star;
         parsed.zero_star_init_zero = (parts.size() == 2u);
         has_mode = true;
       } else if (parts[0] == "apg") {
         if (has_mode) fail(key, value, "duplicate CFG combine mode");
         if (parts.size() > 4u) fail(key, value, "wanted apg[:eta[:norm_thresh[:momentum]]]");
-        parsed.mode = GuidanceMode::apg;
+        parsed.mode = model::CfgMode::apg;
         parsed.apg_eta = parts.size() >= 2u ? number<float>(key, value, parts[1]) : 1.0f;
         parsed.apg_norm_threshold = parts.size() >= 3u ? number<float>(key, value, parts[2]) : 5.0f;
         parsed.apg_momentum = parts.size() >= 4u ? number<float>(key, value, parts[3]) : 0.0f;
@@ -168,10 +168,10 @@ std::uint64_t parse_slg_blocks(std::string_view key, std::string_view value, std
   return mask;
 }
 
-void parse_slg_spec(GuidanceSpec& dst, std::string_view key, std::string_view value) {
+void parse_slg_spec(model::GuidanceConfig& dst, std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(trim(value));
   if (low.empty()) fail(key, value, "wanted off or <blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]");
-  GuidanceSpec parsed{};
+  model::GuidanceConfig parsed{};
   if (low != "off" && low != "none") {
     const std::vector<std::string_view> parts = split(low, ':');
     parsed.slg_block_mask = parse_slg_blocks(key, value, trim(parts[0]));
@@ -263,19 +263,44 @@ void parse_audio_option(FamilyExtras& ex, std::string_view key, std::string_view
   }
 }
 
-int snap_quantum_16(double px) noexcept {
-  const int snapped = static_cast<int>(std::lround(px / double(k_vae_spatial_stride))) * k_vae_spatial_stride;
-  return std::max(32, snapped);
+constexpr double k_max_ref_megapixels = 64.0;
+constexpr double k_max_ref_dim = 16384.0;
+
+int snap_quantum_16(double px) {
+  if (!std::isfinite(px) || px <= 0.0 || px > k_max_ref_dim) {
+    throw parse::ValidationError("magi2: target dimension out of valid range (0, 16384]", "ref");
+  }
+  const long long q = std::llround(px / double(k_vae_spatial_stride));
+  const long long snapped = q * static_cast<long long>(k_vae_spatial_stride);
+  if (snapped > static_cast<long long>(k_max_ref_dim)) {
+    throw parse::ValidationError("magi2: snapped target dimension exceeds 16384", "ref");
+  }
+  return static_cast<int>(std::max<long long>(32, snapped));
 }
 
 }  // namespace
 
-SamplerKind parse_sampler_kind(std::string_view key, std::string_view value) {
+model::Sampler parse_sampler_kind(std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(trim(value));
-  if (low == "euler") return SamplerKind::euler;
-  if (low == "res_2s" || low == "res-2s") return SamplerKind::res_2s;
-  if (low == "dpmpp_2m" || low == "dpmpp-2m") return SamplerKind::dpmpp_2m;
+  if (low == "euler") return model::Sampler::euler;
+  if (low == "res_2s" || low == "res-2s") return model::Sampler::res_2s;
+  if (low == "dpmpp_2m" || low == "dpmpp-2m") return model::Sampler::dpmpp_2m;
   fail(key, value, "supported samplers for magi2: euler, res_2s, dpmpp_2m");
+}
+
+float resolve_effective_cfg(float req_cfg, float extras_cfg, const model::GuidanceConfig& guidance) {
+  if (!std::isfinite(req_cfg) || (req_cfg != 0.0f && req_cfg < 1.0f)) {
+    throw parse::ValidationError("magi2: cfg_scale must be finite and >= 1.0 (or 0 for default)", "cfg");
+  }
+  if (!std::isfinite(extras_cfg) || (extras_cfg != 0.0f && extras_cfg < 1.0f)) {
+    throw parse::ValidationError("magi2: cfg must be finite and >= 1.0 (or 0 to disable)", "cfg");
+  }
+  const float eff = (req_cfg > 0.0f) ? req_cfg : ((extras_cfg >= 1.0f) ? extras_cfg : 1.0f);
+  if (guidance.needs_cfg() && eff <= 1.0f) {
+    throw parse::ValidationError(
+        "magi2: --guidance stages (zero-star, apg, tcfg, norm) require --cfg > 1.0", "guidance");
+  }
+  return eff;
 }
 
 RefSpec parse_ref_spec(std::string_view raw) {
@@ -304,7 +329,9 @@ RefSpec parse_ref_spec(std::string_view raw) {
   std::string_view mp_sv = low_mod;
   if (mp_sv.ends_with("mp")) mp_sv.remove_suffix(2);
   const double mp = number<double>("ref", raw, mp_sv);
-  if (!std::isfinite(mp) || mp <= 0.0) fail("ref", raw, "megapixels must be positive and finite");
+  if (!std::isfinite(mp) || mp <= 0.0 || mp > k_max_ref_megapixels) {
+    fail("ref", raw, "megapixels must be finite and in (0, 64]");
+  }
   out.fit_mode = RefFitMode::mp;
   out.megapixels = mp;
   return out;
@@ -315,8 +342,8 @@ std::pair<int, int> fit_ref_size(int src_w, int src_h, RefFitMode mode, double m
   if (src_w <= 0 || src_h <= 0) {
     throw parse::ValidationError("magi2: reference image dimensions must be positive", "ref");
   }
-  if (default_w < 32 || default_h < 32) {
-    throw parse::ValidationError("magi2: default target dimensions must be >= 32", "size");
+  if (default_w < 32 || default_h < 32 || double(default_w) > k_max_ref_dim || double(default_h) > k_max_ref_dim) {
+    throw parse::ValidationError("magi2: default target dimensions must be in [32, 16384]", "size");
   }
   const double aspect = double(src_w) / double(src_h);
   switch (mode) {
@@ -335,8 +362,8 @@ std::pair<int, int> fit_ref_size(int src_w, int src_h, RefFitMode mode, double m
       return {snap_quantum_16(double(src_w) * scale), snap_quantum_16(double(src_h) * scale)};
     }
     case RefFitMode::mp: {
-      if (!std::isfinite(megapixels) || megapixels <= 0.0) {
-        throw parse::ValidationError("magi2: ref megapixels must be positive and finite", "ref");
+      if (!std::isfinite(megapixels) || megapixels <= 0.0 || megapixels > k_max_ref_megapixels) {
+        throw parse::ValidationError("magi2: ref megapixels must be finite and in (0, 64]", "ref");
       }
       const double target_area = megapixels * 1024.0 * 1024.0;
       const double w = std::sqrt(target_area * aspect);
@@ -374,6 +401,18 @@ std::vector<std::uint8_t> resolve_pin_mask(std::span<const int> pins, int total_
   return mask;
 }
 
+void validate_pin_sources(std::span<const int> pins, std::size_t ref_count, bool has_first_frame) {
+  for (std::size_t pi = 0; pi < pins.size(); ++pi) {
+    const int p = pins[pi];
+    if (p < 0) continue;
+    if (pi >= ref_count && !has_first_frame) {
+      throw parse::ValidationError("magi2: --pins slot " + std::to_string(pi) + " (frame " + std::to_string(p) +
+                                       ") requires an explicit --ref image (or --first-frame)",
+                                   "pins");
+    }
+  }
+}
+
 void validate_conditioning(const FamilyExtras& ex, bool has_input_latent, int num_layers) {
   if (!std::isfinite(ex.denoise) || ex.denoise <= 0.0f || ex.denoise > 1.0f) {
     throw parse::ValidationError("magi2: denoise must be finite and in (0, 1]", "denoise");
@@ -385,6 +424,9 @@ void validate_conditioning(const FamilyExtras& ex, bool has_input_latent, int nu
   if (!ex.dub_video.empty()) {
     if (is_still_image_path(ex.dub_video)) {
       throw parse::ValidationError("magi2: --dub requires a video file, not a still image", "dub");
+    }
+    if (ex.denoise < 1.0f) {
+      throw parse::ValidationError("magi2: --dub cannot be combined with --denoise < 1.0", "denoise");
     }
     if (!ex.canvas.empty()) {
       throw parse::ValidationError("magi2: --dub cannot be combined with --canvas", "dub");
@@ -501,10 +543,10 @@ FamilyExtras parse_extras(const engine::Options& opts) {
     ex.sampler = parse_sampler_kind("sampler", opts.sampler_name);
   }
   if (opts.has_explicit_cfg) {
-    if (!std::isfinite(opts.cfg_scale) || opts.cfg_scale < 0.0f) {
-      throw parse::ValidationError("magi2: cfg must be finite and >= 0", "cfg");
+    if (!std::isfinite(opts.cfg_scale) || (opts.cfg_scale != 0.0f && opts.cfg_scale < 1.0f)) {
+      throw parse::ValidationError("magi2: cfg must be finite and >= 1.0 (or 0 to disable)", "cfg");
     }
-    ex.cfg_scale = (opts.cfg_scale > 1.0f) ? opts.cfg_scale : 1.0f;
+    ex.cfg_scale = (opts.cfg_scale >= 1.0f) ? opts.cfg_scale : 1.0f;
   }
   ex.prompt_neg = opts.prompt_neg;
 

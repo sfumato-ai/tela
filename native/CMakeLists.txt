@@ -669,6 +669,8 @@ tela_apply_warnings(tela_wan_vae)
 add_library(tela_magi2 STATIC
   src/models/magi2/dit_weights.cpp
   src/models/magi2/dit.cpp
+  src/models/magi2/sampling.cpp
+  src/models/magi2/cond_media.cpp
   src/models/magi2/quantize.cpp
   src/models/magi2/decode.cpp
   src/models/magi2/audio_vae.cpp

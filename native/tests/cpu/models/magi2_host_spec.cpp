@@ -1241,9 +1241,9 @@ void test_spec8_sampler_guidance_and_conditioning() {
     o.sampler_name = ok_s;
     o.has_explicit_sampler = true;
     const m2::FamilyExtras ex = m2::parse_extras(o);
-    check::require((std::string_view(ok_s) == "euler" && ex.sampler == m2::SamplerKind::euler) ||
-                       (std::string_view(ok_s) == "res_2s" && ex.sampler == m2::SamplerKind::res_2s) ||
-                       (std::string_view(ok_s) == "dpmpp_2m" && ex.sampler == m2::SamplerKind::dpmpp_2m),
+    check::require((std::string_view(ok_s) == "euler" && ex.sampler == tela::model::Sampler::euler) ||
+                       (std::string_view(ok_s) == "res_2s" && ex.sampler == tela::model::Sampler::res_2s) ||
+                       (std::string_view(ok_s) == "dpmpp_2m" && ex.sampler == tela::model::Sampler::dpmpp_2m),
                    "sampler enum mismatch");
   }
   for (const char* bad_s : {"lcm", "er_sde", "bogus"}) {
@@ -1262,6 +1262,13 @@ void test_spec8_sampler_guidance_and_conditioning() {
     const m2::Schedule sc = m2::build_schedule(0, ex.knots, 7.0f, 3.0f, 1.0f);
     check::require(sc.video_ts.size() == 4u && sc.audio_ts.size() == 4u, "dual-shifted knots size");
     check::require(sc.video_ts[1] > sc.audio_ts[1], "shift_v=7 > shift_a=3 at interior knot");
+
+    const std::vector<float> low_knots = {0.8f, 0.4f, 0.0f};
+    const m2::Schedule sc_clamp = m2::build_schedule(0, low_knots, 7.0f, 3.0f, 0.9f);
+    const m2::Schedule sc_base = m2::build_schedule(0, low_knots, 7.0f, 3.0f, 1.0f);
+    check::require(sc_clamp.video_ts.size() == 3u && sc_clamp.audio_ts.size() == 3u &&
+                       sc_clamp.video_ts[0] == sc_base.video_ts[0] && sc_clamp.audio_ts[0] == sc_base.audio_ts[0],
+                   "denoise > knots[0] must not prepend a higher knot");
   }
   for (const char* bad_k : {"knots=1.0", "knots=0.5,0.8,0.0", "knots=1.2,0.5,0.0", "knots=1.0,nan,0.0",
                             "knots=1.0,0.5,-0.1"}) {
@@ -1299,7 +1306,7 @@ void test_spec8_sampler_guidance_and_conditioning() {
     o.has_explicit_cfg = true;
     o.extra = {"guidance=tcfg,zero-star:zero-init,norm=0.75:pre", "slg=1,3..5:scale=2.5:range=0.05..0.35:rescale=0.5"};
     const m2::FamilyExtras ex = m2::parse_extras(o);
-    check::require(ex.cfg_scale == 4.0f && ex.guidance.tcfg && ex.guidance.mode == m2::GuidanceMode::zero_star &&
+    check::require(ex.cfg_scale == 4.0f && ex.guidance.tcfg && ex.guidance.mode == tela::model::CfgMode::zero_star &&
                        ex.guidance.zero_star_init_zero && ex.guidance.cfg_norm_pre &&
                        std::fabs(ex.guidance.cfg_norm_strength - 0.75f) < 1e-6f,
                    "guidance stages parsed");
@@ -1315,10 +1322,31 @@ void test_spec8_sampler_guidance_and_conditioning() {
     engine::Options o{};
     o.extra = {"guidance=apg:0.5:4.0:0.25,norm=0.5:post"};
     const m2::FamilyExtras ex = m2::parse_extras(o);
-    check::require(ex.guidance.mode == m2::GuidanceMode::apg && std::fabs(ex.guidance.apg_eta - 0.5f) < 1e-6f &&
+    check::require(ex.guidance.mode == tela::model::CfgMode::apg && std::fabs(ex.guidance.apg_eta - 0.5f) < 1e-6f &&
                        std::fabs(ex.guidance.apg_norm_threshold - 4.0f) < 1e-6f &&
                        std::fabs(ex.guidance.apg_momentum - 0.25f) < 1e-6f && !ex.guidance.cfg_norm_pre,
                    "apg + post norm parsed");
+
+    const tela::model::GuidanceConfig default_g{};
+    check::require(m2::resolve_effective_cfg(0.0f, 4.0f, default_g) == 4.0f, "req cfg=0 inherits extras cfg");
+    check::require(m2::resolve_effective_cfg(1.0f, 4.0f, default_g) == 1.0f, "req cfg=1 overrides extras cfg");
+    check::require(m2::resolve_effective_cfg(2.5f, 4.0f, default_g) == 2.5f, "req cfg=2.5 overrides extras cfg");
+    check::require(m2::resolve_effective_cfg(3.0f, 1.0f, ex.guidance) == 3.0f, "guidance + cfg>1 accepted");
+    check::require(!check::error_of([&] { (void)m2::resolve_effective_cfg(0.0f, 1.0f, ex.guidance); }).empty(),
+                   "guidance.needs_cfg() with cfg<=1 must fail");
+    check::require(!check::error_of([&] { (void)m2::resolve_effective_cfg(1.0f, 4.0f, ex.guidance); }).empty(),
+                   "guidance.needs_cfg() with explicit req cfg=1 must fail");
+    check::require(!check::error_of([&] { (void)m2::resolve_effective_cfg(0.5f, 1.0f, default_g); }).empty(),
+                   "req cfg in (0, 1) must fail");
+    check::require(!check::error_of([&] {
+                     (void)m2::resolve_effective_cfg(std::numeric_limits<float>::quiet_NaN(), 1.0f, default_g);
+                   }).empty(),
+                   "NaN req cfg must fail");
+    engine::Options bad_cfg{};
+    bad_cfg.cfg_scale = 0.5f;
+    bad_cfg.has_explicit_cfg = true;
+    check::require(!check::error_of([&] { (void)m2::parse_extras(bad_cfg); }).empty(),
+                   "explicit cfg in (0, 1) must fail");
   }
 
   {
@@ -1334,6 +1362,16 @@ void test_spec8_sampler_guidance_and_conditioning() {
     engine::Options dup_opt{};
     dup_opt.extra = {"pins=4,4"};
     check::require(!check::error_of([&] { (void)m2::parse_extras(dup_opt); }).empty(), "duplicate pin index fails");
+
+    const std::vector<int> single_pin = {16};
+    check::require(!check::error_of([&] { m2::validate_pin_sources(single_pin, 0u, false); }).empty(),
+                   "active pin without ref or first-frame must fail");
+    check::require(!check::error_of([&] { m2::validate_pin_sources(ok_pins, 1u, false); }).empty(),
+                   "second active pin without second ref or first-frame must fail");
+    m2::validate_pin_sources(ok_pins, 2u, false);
+    m2::validate_pin_sources(single_pin, 0u, true);
+    const std::vector<int> skipped_pin = {-1, 16};
+    m2::validate_pin_sources(skipped_pin, 2u, false);
   }
 
   {
@@ -1345,6 +1383,7 @@ void test_spec8_sampler_guidance_and_conditioning() {
     for (const std::vector<std::string>& conflict : std::vector<std::vector<std::string>>{
              {"dub=still.png"},
              {"dub=still.jpg"},
+             {"dub=clip.mp4", "denoise=0.6"},
              {"dub=clip.mp4", "audio=none"},
              {"dub=clip.mp4", "audio=voice.wav"},
              {"dub=clip.mp4", "audio=forced"},
@@ -1373,6 +1412,15 @@ void test_spec8_sampler_guidance_and_conditioning() {
     check::require(r_mp.fit_mode == m2::RefFitMode::mp && std::fabs(r_mp.megapixels - 0.5) < 1e-6, "ref :0.5mp parsed");
     const auto [pw, ph] = m2::fit_ref_size(1600, 900, r_mp.fit_mode, r_mp.megapixels, 896, 512);
     check::require((pw % 16) == 0 && (ph % 16) == 0 && pw > ph, "ref :0.5mp 16-px quantized");
+
+    check::require(!check::error_of([&] { (void)m2::parse_ref_spec("hero.png:1e20mp"); }).empty(),
+                   "huge ref megapixels must fail before float-to-int cast");
+    check::require(
+        !check::error_of([&] { (void)m2::fit_ref_size(1920, 1080, m2::RefFitMode::mp, 1e20, 1280, 720); }).empty(),
+        "fit_ref_size rejects 1e20 megapixels");
+    check::require(
+        !check::error_of([&] { (void)m2::fit_ref_size(1000000, 1, m2::RefFitMode::mp, 1.0, 1280, 720); }).empty(),
+        "fit_ref_size rejects extreme aspect ratio overflowing max dim");
   }
 
   std::printf("PASS magi2_host_spec: spec8 sampler/guidance/conditioning + pick_eval_pass ok\n");
