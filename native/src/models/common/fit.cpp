@@ -282,7 +282,7 @@ PreparedRefImage prepare_reference_image(const std::uint8_t* rgb, int width, int
   int bw = k_buckets[0].first;
   int bh = k_buckets[0].second;
   double best_dist = std::numeric_limits<double>::infinity();
-  for (const auto [cw, ch] : k_buckets) {
+  for (const auto& [cw, ch] : k_buckets) {
     const double d = std::abs(src_log_aspect - std::log(static_cast<double>(cw) / static_cast<double>(ch)));
     if (d < best_dist) {
       best_dist = d;
