@@ -72,6 +72,7 @@ struct Weight {
   int cols = 0;
   int group_size = k_default_group_size;
   int convrot_groupsize = 256;
+  bool is_sym_int4 = false;
   std::uint8_t bits = 4;
 };
 static_assert(std::is_trivially_copyable_v<Weight>);
@@ -80,6 +81,8 @@ std::size_t workspace_bytes(int m, const Weight& w) noexcept;
 
 void unpack_to_i8(const std::uint8_t* codes, const float* codebook, const std::uint8_t* s_rel, std::int8_t* out_i8,
                   int total_rows, int cols, int group_size, int rows_per_expert, cudaStream_t stream, int bits = 4);
+
+void unpack_sym_i4_to_i8(const std::uint8_t* codes, std::int8_t* out_i8, int total_rows, int cols, cudaStream_t stream);
 
 void multiply_i8_bf16(const Coded& x, const std::int8_t* w_i8, const float* w_scale, int rows, __nv_bfloat16* y,
                       cudaStream_t stream);

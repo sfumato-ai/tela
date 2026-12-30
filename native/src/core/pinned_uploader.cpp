@@ -56,11 +56,19 @@ std::size_t coalesce_span(std::span<const CopyT> copies, const std::vector<std::
 
 }
 
+int PinnedUploader::default_io_threads(std::size_t slot_bytes) noexcept {
+  const std::size_t aligned_slot =
+      ((slot_bytes > 0 ? slot_bytes : k_default_slot_bytes) + k_direct_align_bytes - 1) &
+      ~(k_direct_align_bytes - 1);
+  const std::size_t staging_bytes = 2 * (aligned_slot + 2 * k_direct_align_bytes);
+  return os::plan_io_threads(os::effective_cpu_count(), os::probe_host_budget(), staging_bytes);
+}
+
 PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int threads)
     : note_tag_(note_tag ? note_tag : "uploader_unpinned"),
       slot_bytes_(((slot_bytes > 0 ? slot_bytes : k_default_slot_bytes) + k_direct_align_bytes - 1) &
                   ~(k_direct_align_bytes - 1)),
-      threads_(threads > 0 ? threads : 1) {
+      threads_(threads > 0 ? threads : default_io_threads(slot_bytes_)) {
   try {
     for (int t = 1; t < threads_; ++t) workers_.emplace_back([this, t] { worker_loop(t); });
   } catch (const std::exception&) {

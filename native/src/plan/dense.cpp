@@ -25,8 +25,22 @@ std::vector<std::int32_t> order(const plan::Layout& layout, int heads) {
 }
 
 attn::Plan make(const Position& at, const attn::Args& args, void* state) {
-  if (args.rows != at.layout->rows) throw std::runtime_error("dense plan: attention has " + std::to_string(args.rows) + " rows, the layout " + std::to_string(at.layout->rows));
+  if (args.rows != at.layout->rows)
+    throw std::runtime_error("dense plan: attention has " + std::to_string(args.rows) + " rows, the layout " +
+                             std::to_string(at.layout->rows));
+  if (args.heads <= 0 || args.kv_heads < 0)
+    throw std::runtime_error("dense plan: heads must be positive and kv_heads non-negative");
+  const int eff_kv_heads = args.kv_heads > 0 ? args.kv_heads : args.heads;
+  if ((args.heads % eff_kv_heads) != 0)
+    throw std::runtime_error("dense plan: heads must be divisible by kv_heads");
   attn::Plan plan;
+  if (eff_kv_heads != args.heads) {
+    if (!is_identity_engine_row(*at.layout))
+      throw std::runtime_error("dense plan: GQA requires identity layout.engine_row");
+    plan.order = nullptr;
+    plan.inverse = nullptr;
+    return plan;
+  }
   plan.order = static_cast<const std::int32_t*>(state);
   plan.inverse = plan.order + std::size_t(args.heads) * args.rows;
   return plan;
