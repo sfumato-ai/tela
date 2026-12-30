@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -12,9 +13,12 @@ namespace tela {
 
 class Sha256 {
  public:
+  using Digest = std::array<std::uint8_t, 32>;
+
   Sha256() { reset(); }
 
   Sha256& update(const void* data, std::size_t len) {
+    if (len == 0) return *this;
     const auto* p = static_cast<const std::uint8_t*>(data);
     total_bits_ += std::uint64_t(len) * 8;
     while (len > 0) {
@@ -41,6 +45,16 @@ class Sha256 {
     return update_val(n).update(s.data(), n);
   }
 
+  Sha256& update_len_bytes(std::span<const std::byte> data) {  // dead-wiring-ok: spec3-foundation-api
+    const std::uint64_t len = data.size();
+    return update_val(len).update(data.data(), data.size());
+  }
+
+  Digest snapshot_digest() const noexcept {  // dead-wiring-ok: spec3-foundation-api
+    Sha256 copy = *this;
+    return copy.digest();
+  }
+
   std::array<std::uint8_t, 32> digest() {
     buf_[buf_len_++] = 0x80;
     if (buf_len_ > 56) {
@@ -62,15 +76,7 @@ class Sha256 {
   }
 
   std::string hex(std::size_t byte_count = 32) {
-    const auto d = digest();
-    const std::size_t n = std::min<std::size_t>(byte_count, d.size());
-    static constexpr char k_hex[] = "0123456789abcdef";
-    std::string out(n * 2, 0);
-    for (std::size_t i = 0; i < n; ++i) {
-      out[2 * i] = k_hex[d[i] >> 4];
-      out[2 * i + 1] = k_hex[d[i] & 0xFu];
-    }
-    return out;
+    return hex_of(digest(), byte_count);
   }
 
   std::string hex16() { return hex(8); }
@@ -79,6 +85,17 @@ class Sha256 {
     Sha256 h;
     h.update(data, len);
     return h.digest();
+  }
+
+  static std::string hex_of(const Digest& d, std::size_t byte_count = 32) {
+    const std::size_t n = std::min<std::size_t>(byte_count, d.size());
+    static constexpr char k_hex[] = "0123456789abcdef";
+    std::string out(n * 2, '\0');
+    for (std::size_t i = 0; i < n; ++i) {
+      out[2 * i] = k_hex[d[i] >> 4];
+      out[2 * i + 1] = k_hex[d[i] & 0xFu];
+    }
+    return out;
   }
 
   static std::string hex_of(const void* data, std::size_t len) {
