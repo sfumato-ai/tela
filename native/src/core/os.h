@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace tela::os {
@@ -45,19 +46,40 @@ struct HostMemInfo {
     return total_bytes > 0 ? std::min(available_bytes, commit_available_bytes) : 0;
   }
 };
+static_assert(std::is_trivially_copyable_v<HostMemInfo>);
 
 struct HostRangeResidency {
   std::size_t resident_bytes = 0;
   std::size_t committed_bytes = 0;
 };
+static_assert(std::is_trivially_copyable_v<HostRangeResidency>);
 
 struct CpuTopology {
   int logical_cpus = 0;
   int usable_physical_cores = 0;
   int cgroup_cpu_quota = 0;
 };
+static_assert(std::is_trivially_copyable_v<CpuTopology>);
 
 CpuTopology probe_cpu_topology() noexcept;
+
+inline int effective_cpu_count() noexcept {
+  const CpuTopology topo = probe_cpu_topology();
+  return std::max(1, topo.usable_physical_cores > 0 ? topo.usable_physical_cores : topo.logical_cpus);
+}
+
+constexpr int choose_io_threads(int effective_cpus, std::size_t host_avail_bytes,
+                                std::size_t host_pin_headroom_bytes) noexcept {
+  int threads = std::clamp(effective_cpus / 2, 2, 8);
+  if ((host_avail_bytes > 0 && host_avail_bytes < (std::size_t(1) << 30)) ||
+      host_pin_headroom_bytes < (std::size_t(256) << 20)) {
+    threads = std::min(threads, 2);
+  } else if ((host_avail_bytes > 0 && host_avail_bytes < (std::size_t(4) << 30)) ||
+             host_pin_headroom_bytes < (std::size_t(1) << 30)) {
+    threads = std::min(threads, 4);
+  }
+  return threads;
+}
 
 using PerfNoteSink = void (*)(const char* tag, const char* reason);
 void set_perf_note_sink(PerfNoteSink sink) noexcept;

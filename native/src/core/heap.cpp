@@ -131,6 +131,7 @@ Heap& Heap::operator=(Heap&& o) noexcept {
     spill_dir_ = std::move(o.spill_dir_); spill_session_ = std::move(o.spill_session_);
     borrowed_ = std::move(o.borrowed_); uploader_ = std::move(o.uploader_);
     base_ = std::exchange(o.base_, 0); reserved_ = std::exchange(o.reserved_, 0);
+    reserve_hint_bytes_ = std::exchange(o.reserve_hint_bytes_, 0);
     mapped_ = std::exchange(o.mapped_, 0); virtual_mapped_ = std::exchange(o.virtual_mapped_, 0);
     used_ = std::exchange(o.used_, 0); granularity_ = std::exchange(o.granularity_, 0);
     tail_start_ = std::exchange(o.tail_start_, k_no_tail); host_valid_from_ = std::exchange(o.host_valid_from_, k_no_tail);
@@ -213,7 +214,7 @@ void Heap::release() noexcept {
   } else if (base_ != 0) {
     (void)driver().mem_address_free(CUdeviceptr(base_), reserved_);
   }
-  base_ = 0; reserved_ = granularity_ = 0; device_ = -1; is_wddm_ = false;
+  base_ = 0; reserved_ = reserve_hint_bytes_ = granularity_ = 0; device_ = -1; is_wddm_ = false;
 }
 
 void Heap::reset_nothrow() noexcept {
@@ -265,7 +266,9 @@ void Heap::unmap_range(std::size_t from_chunk, std::size_t from_offset, bool nee
   unmapped_since_grow_ = true;
 }
 
-void Heap::reserve(std::size_t bytes) {
+void Heap::reserve(std::size_t bytes) { reserve_impl(bytes, true); }
+
+void Heap::reserve_impl(std::size_t bytes, bool is_explicit_hint) {
   if (bytes == 0) throw std::invalid_argument("Heap::reserve: bytes must be nonzero");
   if (base_ != 0) {
     if (used_ == 0 && chunks_.empty()) {
@@ -274,7 +277,10 @@ void Heap::reserve(std::size_t bytes) {
       else if (cur != device_) release();
     }
     if (base_ != 0) {
-      if (bytes <= reserved_) return;
+      if (bytes <= reserved_) {
+        if (is_explicit_hint) reserve_hint_bytes_ = std::max(reserve_hint_bytes_, bytes);
+        return;
+      }
       throw std::logic_error("Heap::reserve: already reserved with smaller VA range");
     }
   }
@@ -286,6 +292,7 @@ void Heap::reserve(std::size_t bytes) {
     is_wddm_ = cuda::is_wddm_device(dev);
     base_ = reinterpret_cast<std::uintptr_t>(fallback_buf_.at(0));
     reserved_ = bytes;
+    reserve_hint_bytes_ = is_explicit_hint ? bytes : 0;
     mapped_ = 0;
     enter_fallback();
     return;
@@ -301,6 +308,7 @@ void Heap::reserve(std::size_t bytes) {
   is_wddm_ = cuda::is_wddm_device(dev);
   granularity_ = gran;
   reserved_ = res;
+  reserve_hint_bytes_ = is_explicit_hint ? bytes : 0;
   base_ = std::uintptr_t(address);
 }
 
@@ -322,17 +330,20 @@ void Heap::ensure_reserved() {
   CUDA_CHECK(cudaGetDevice(&dev));
   const cuda::DeviceVramInfo vram = cuda::device_vram_info(dev);
   if (!device_supports_vmm(dev)) {
-    reserve(std::min<std::size_t>(std::max<std::size_t>(vram.free_bytes / 2, std::size_t(16) << 20), std::size_t(64) << 20));
+    reserve_impl(
+        std::min<std::size_t>(std::max<std::size_t>(vram.free_bytes / 2, std::size_t(16) << 20), std::size_t(64) << 20),
+        false);
     return;
   }
-  reserve(std::max<std::size_t>(vram.total_bytes + os::host_mem_info().total_bytes, std::size_t(128) << 30));
+  reserve_impl(std::max<std::size_t>(vram.total_bytes + os::host_mem_info().total_bytes, std::size_t(128) << 30),
+               false);
 }
 
 void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elastic) {
   if (target_bytes == 0) return;
   if (is_parked_ || chunks_.size() < sizes_.size() || tail_start_ != k_no_tail)
     throw std::logic_error("Heap::grow while parked or partially unmapped");
-  if (is_fallback_ && base_ == 0) reserve(target_bytes);
+  if (is_fallback_ && base_ == 0) reserve_impl(target_bytes, false);
   else ensure_reserved();
   if (is_fallback_) {
     if (target_bytes > reserved_) throw std::bad_alloc();
@@ -345,8 +356,10 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elast
   if (aligned_target <= mapped_) return;
   const std::size_t remain = aligned_target - mapped_;
   maybe_settle_wddm_regrow(remain);
-  const std::size_t step = choose_vmm_grow_step_bytes(remain, chunk_bytes, granularity_, is_wddm_, is_elastic);
-  const std::size_t prev_chunks = chunks_.size();
+  const std::size_t total_hint = std::max(reserve_hint_bytes_, aligned_target);
+  const std::size_t step =
+      choose_vmm_grow_step_bytes(remain, chunk_bytes, granularity_, is_wddm_, is_elastic, total_hint);
+  const std::size_t prev_chunks = chunk_count();
   const std::size_t start_offset = mapped_;
   const std::size_t extra_chunks = checked::ceil_div(remain, step);
   chunks_.reserve(checked::add(prev_chunks, extra_chunks));
