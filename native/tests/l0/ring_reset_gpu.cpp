@@ -110,8 +110,8 @@ void test_ring_reset_with_pinned_uploader_and_error(cudaStream_t stream) {
   bad_pieces.slot_bytes = k_slot_bytes;
   bad_pieces.copies = {
       {Copy{host->data(), 0, k_slot_bytes, nullptr}},
+      {Copy{host->data() + k_slot_bytes, 0, k_slot_bytes, nullptr}},
       {Copy{nullptr, 0, k_slot_bytes, nullptr}},
-      {Copy{host->data() + 2 * k_slot_bytes, 0, k_slot_bytes, nullptr}},
   };
   {
     Ring ring(bad_pieces, k_slots, dev.get(), stream, &uploader);
@@ -120,7 +120,7 @@ void test_ring_reset_with_pinned_uploader_and_error(cudaStream_t stream) {
       auto g0 = ring.lease(0);
       g0.release();
     }
-    const std::string err_acq = error_of([&] { (void)ring.acquire(1); });
+    const std::string err_acq = error_of([&] { (void)ring.acquire(2); });
     require(err_acq.find("null host copy pointer") != std::string::npos,
             "acquire surfaced feeder upload exception");
     const std::string err_reset = error_of([&] { ring.reset(stream); });

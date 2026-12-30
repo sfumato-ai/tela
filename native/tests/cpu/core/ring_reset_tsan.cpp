@@ -70,7 +70,7 @@ void test_ring_feeder_error_surfaces_on_reset() {
   std::atomic<bool> fail_pass{true};
   std::atomic<int> pass2_count{0};
   RingFeeder feeder(4, 2, [&](int piece) {
-    if (fail_pass.load(std::memory_order_acquire) && piece == 1) {
+    if (fail_pass.load(std::memory_order_acquire) && piece == 2) {
       throw std::runtime_error("injected_feeder_io_error");
     }
     if (!fail_pass.load(std::memory_order_acquire)) {
@@ -82,7 +82,7 @@ void test_ring_feeder_error_surfaces_on_reset() {
   feeder.notify_released(1, false);
   bool caught_wait = false;
   try {
-    feeder.wait_issued(1);
+    feeder.wait_issued(2);
   } catch (const std::runtime_error& e) {
     caught_wait = std::string(e.what()).find("injected_feeder_io_error") != std::string::npos;
   }
