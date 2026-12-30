@@ -7,6 +7,7 @@
 #include "engine/pipeline.h"
 #include "tela/engine.h"
 #include "models/common/refmod.h"
+#include "models/common/window.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/config.h"
 #include "models/h3/dit.h"
@@ -32,7 +33,7 @@ inline constexpr int k_max_guides = 16;
 inline constexpr int k_max_audio_refs = 16;
 
 inline constexpr bool window_scope_includes(std::uint64_t mask, int wi) noexcept {
-  return mask == 0 || wi < 0 || (wi < 64 && ((mask >> wi) & std::uint64_t(1)) != 0);
+  return wi < 0 || window::scope_includes(mask, wi);
 }
 
 struct Prompt {
@@ -130,14 +131,8 @@ struct Encoded {
 };
 
 enum class AudioMode : std::uint8_t { forced, generate, none, locked_latent };
-enum class WindowBlendMode : std::uint8_t { auto_, average, pin, warmup };
-
-struct WindowBlend {
-  WindowBlendMode mode = WindowBlendMode::auto_;
-  int seq_steps = -1;
-  int carry_frames = 0;
-  bool operator==(const WindowBlend&) const = default;
-};
+using WindowBlendMode = window::BlendMode;
+using WindowBlend = window::Blend;
 
 struct AudioWindow {
   int start_ms = -1;

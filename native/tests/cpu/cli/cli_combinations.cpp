@@ -405,7 +405,7 @@ void test_remake_windowed_rope_and_token_estimator() {
                     first_time_of(wctx.windows[1].layout, layout::Kind::ref_img, 0);
   const double g0 = first_time_of(wctx.windows[0].layout, layout::Kind::ref_img, 0);
   const double g1 = first_time_of(wctx.windows[1].layout, layout::Kind::ref_img, 0);
-  require(std::fabs(d1 - d0) < 1e-6 && std::fabs((g1 - g0) - wp.windows[1].time_origin) < 1e-6,
+  require(std::fabs(d1 - d0) < 1e-6 && std::fabs((g1 - g0) - wp.windows[1].rope_origin) < 1e-6,
           "P0-8: remake global RoPE shifts guide and target identically");
 
   engine::Geometry g_long;

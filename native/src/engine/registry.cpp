@@ -3,7 +3,6 @@
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "kernels/linear/nvfp4_format.h"
-#include "models/h3/codecopsd.h"
 #include "models/h3/pipeline.h"
 #include "models/ideogram4/pipeline.h"
 #include "models/magi2/pipeline.h"
@@ -17,10 +16,6 @@
 #include <string_view>
 
 namespace tela::engine {
-
-bool codec_gazer_available() {
-  return has_codec_gazer();
-}
 
 DecodeSummary decode_latents(const DecodeBuild& req) {
   if (req.inputs.empty())

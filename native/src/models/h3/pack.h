@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/window.h"
 #include "models/h3/stages.h"
 #include "models/h3/dit_sampler.h"
 
@@ -11,29 +12,8 @@
 
 namespace tela::engine {
 
-struct Window {
-  int video_begin = 0;
-  int video_len = 0;
-  int audio_begin = 0;
-  int audio_len = 0;
-  int ref_audio_begin = 0;
-  int ref_audio_len = 0;
-  double time_origin = 0.0;
-  std::vector<float> video_weights;
-  std::vector<float> audio_weights;
-};
-
-struct WindowPlan {
-  int window_t = 0;
-  int stride_t = 0;
-  int overlap_t = 0;
-  bool auto_windowed = false;
-  bool dropped_step_cache = false;
-  std::size_t est_single_pass_bytes = 0;
-  std::vector<Window> windows;
-
-  bool is_windowed() const { return windows.size() > 1; }
-};
+using Window = window::Span;
+using WindowPlan = window::Plan;
 
 struct PackedWindow {
   layout::Layout layout;
@@ -47,10 +27,7 @@ struct WindowPackContext {
   std::vector<PackedWindow> windows;
 };
 
-struct WindowSchedule {
-  int seq_steps = 0;
-  int carry_tokens = 0;
-};
+using WindowSchedule = window::Schedule;
 
 int snap_window_tokens(int frames);
 int snap_carry_tokens(int frames);
@@ -61,10 +38,7 @@ int window_audio_ticks(int latent_t);
 
 std::vector<float> pyramid_weights(int len, bool is_first, bool is_last);
 
-struct WindowFit {
-  bool fits = true;
-  std::size_t peak_bytes = 0;
-};
+using WindowFit = window::Fit;
 using WindowFitFn = std::function<WindowFit(int win_t)>;
 
 struct WindowTokenEstimate {
@@ -88,16 +62,8 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
                         int window_frames, int window_overlap, WindowFitFn fit_fn = {},
                         WindowFitFn bare_fit_fn = {});
 
-struct WindowPins {
-  model::PinSpan video;
-  model::PinSpan audio;
-};
-
-struct PromptBeats {
-  std::vector<std::string> texts;
-  int beat_count = 0;
-  bool had_separator = false;
-};
+using WindowPins = window::Pins;
+using PromptBeats = window::PromptBeats;
 
 std::vector<WindowPins> plan_window_pins(const WindowPlan& plan, const WindowSchedule& schedule);
 PromptBeats split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan, bool allow_single_pipe = true);

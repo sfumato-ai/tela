@@ -337,11 +337,9 @@ void test_rope96_oracle(const GpuContext& ctx) {
   TELA_TEST_CHECK(rope_err <= 1e-5);
 
   std::vector<__nv_bfloat16> h_x(std::size_t(rows) * heads * head_dim);
-  std::vector<float> h_xf(h_x.size());
   for (std::size_t i = 0; i < h_x.size(); ++i) {
     const float v = static_cast<float>(rng.normal());
     h_x[i] = tela::bf16::from_f32<__nv_bfloat16>(v);
-    h_xf[i] = tela::bf16::to_f32(h_x[i]);
   }
   // Inject explicit -0.0 (0x8000) and distinct bit patterns into [96:128] to prove bit-exact preservation!
   for (int slot = 0; slot < rows * heads; ++slot) {
@@ -394,44 +392,60 @@ void test_rope96_oracle(const GpuContext& ctx) {
   TELA_TEST_CHECK(rot_err <= 3e-3);
   TELA_TEST_CHECK(mut_err > 0.5);
 
-  // Also test F32->BF16 overload and graph capture parity.
-  auto d_xf = DeviceArray<float>::guarded(h_xf.size(), 4096);
-  auto d_outf = DeviceArray<__nv_bfloat16>::guarded(h_x.size(), 4096);
-  d_xf.upload(h_xf);
-  d_outf.poison_nan();
-  tela::magi2::ops::apply_rope96_f32_to_bf16(d_xf.get(), d_rope.get(), d_outf.get(), rows, heads, head_dim,
-                                             ctx.stream.get());
-  ctx.sync();
-  const auto g_outf = d_outf.download();
-  std::vector<__nv_bfloat16> g_rotf(g_rot.size());
-  for (int slot = 0; slot < rows * heads; ++slot) {
-    std::memcpy(g_rotf.data() + std::size_t(slot) * 96u, g_outf.data() + std::size_t(slot) * head_dim,
-                96u * sizeof(__nv_bfloat16));
-  }
-  TELA_TEST_CHECK(rel_l2_bf16(g_rotf, x_rot_ref) <= 3e-3);
-
-  // apply_rope96_scatter_f32_to_bf16 with non-identity bijection perm MUST be bit-exact with out-of-place.
+  // rms_norm_rope96_scatter_bf16 with non-identity bijection perm vs FP64 oracle.
   std::vector<std::int32_t> h_rperm(rows);
   for (int i = 0; i < rows; ++i) h_rperm[static_cast<std::size_t>(i)] = (i * 17) % rows;
-  std::vector<float> h_xf_mod(h_xf.size());
+  std::vector<__nv_bfloat16> h_x_mod(h_x.size());
   for (int m = 0; m < rows; ++m) {
     const int seq = h_rperm[static_cast<std::size_t>(m)];
-    std::memcpy(h_xf_mod.data() + std::size_t(m) * heads * head_dim,
-                h_xf.data() + std::size_t(seq) * heads * head_dim,
-                std::size_t(heads) * head_dim * sizeof(float));
+    std::memcpy(h_x_mod.data() + std::size_t(m) * heads * head_dim,
+                h_x.data() + std::size_t(seq) * heads * head_dim,
+                std::size_t(heads) * head_dim * sizeof(__nv_bfloat16));
   }
+  std::vector<float> h_nw(head_dim);
+  for (int d = 0; d < head_dim; ++d) h_nw[static_cast<std::size_t>(d)] = static_cast<float>(0.5 + rng.uniform());
+
+  std::vector<double> scat_ref(h_x.size(), 0.0);
+  for (int r = 0; r < rows; ++r) {
+    for (int h = 0; h < heads; ++h) {
+      const std::size_t base = (std::size_t(r) * heads + static_cast<std::size_t>(h)) * head_dim;
+      double sum_sq = 0.0;
+      for (int d = 0; d < head_dim; ++d) {
+        const double v = to_f64(h_x[base + static_cast<std::size_t>(d)]);
+        sum_sq += v * v;
+      }
+      const double inv = 1.0 / std::sqrt(sum_sq / static_cast<double>(head_dim) + 1e-6);
+      for (int d = 0; d < 48; ++d) {
+        const double s = rope_ref[std::size_t(r) * 96u + static_cast<std::size_t>(d)];
+        const double c = rope_ref[std::size_t(r) * 96u + 48u + static_cast<std::size_t>(d)];
+        const double x1 = to_f64(h_x[base + static_cast<std::size_t>(d)]) * inv * h_nw[static_cast<std::size_t>(d)];
+        const double x2 =
+            to_f64(h_x[base + 48u + static_cast<std::size_t>(d)]) * inv * h_nw[48u + static_cast<std::size_t>(d)];
+        scat_ref[base + static_cast<std::size_t>(d)] = x1 * c - x2 * s;
+        scat_ref[base + 48u + static_cast<std::size_t>(d)] = x2 * c + x1 * s;
+      }
+      for (int d = 96; d < head_dim; ++d) {
+        scat_ref[base + static_cast<std::size_t>(d)] =
+            to_f64(h_x[base + static_cast<std::size_t>(d)]) * inv * h_nw[static_cast<std::size_t>(d)];
+      }
+    }
+  }
+
   auto d_rperm = DeviceArray<std::int32_t>::guarded(rows, 4096);
-  auto d_xf_mod = DeviceArray<float>::guarded(h_xf_mod.size(), 4096);
-  auto d_out_scat = DeviceArray<__nv_bfloat16>::guarded(h_xf.size(), 4096);
+  auto d_nw = DeviceArray<float>::guarded(head_dim, 4096);
+  auto d_x_mod = DeviceArray<__nv_bfloat16>::guarded(h_x_mod.size(), 4096);
+  auto d_out_scat = DeviceArray<__nv_bfloat16>::guarded(h_x.size(), 4096);
   d_rperm.upload(h_rperm);
-  d_xf_mod.upload(h_xf_mod);
+  d_nw.upload(h_nw);
+  d_x_mod.upload(h_x_mod);
   d_out_scat.poison_nan();
-  tela::magi2::ops::apply_rope96_scatter_f32_to_bf16(d_xf_mod.get(), d_rope.get(), d_rperm.get(), d_out_scat.get(),
-                                                     rows, rows, heads, head_dim, ctx.stream.get());
+  tela::magi2::ops::rms_norm_rope96_scatter_bf16(d_x_mod.get(), d_nw.get(), d_rope.get(), d_rperm.get(),
+                                                 d_out_scat.get(), rows, rows, heads, head_dim, 1e-6f,
+                                                 ctx.stream.get());
   ctx.sync();
   d_out_scat.check_guards("rope.out_scat");
   const auto g_out_scat = d_out_scat.download();
-  TELA_TEST_CHECK(std::memcmp(g_out_scat.data(), g_outf.data(), g_outf.size() * sizeof(__nv_bfloat16)) == 0);
+  TELA_TEST_CHECK(rel_l2_bf16(g_out_scat, scat_ref) <= 3e-3);
 
   verify_graph_capture_parity(
       ctx.stream.get(),

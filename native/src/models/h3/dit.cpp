@@ -543,9 +543,14 @@ void run_dit_blocks_eager(Model& model, const Request& request, const StepView& 
     if (control)
       controlnet::inject(model, request, block, at, mod, layout, stream, control_ring ? &*control_ring : nullptr);
     gpu::pace(stream);
-    if (allow_block_progress && model.progress && model.progress->on_block &&
+    if (allow_block_progress && model.observer &&
         (((block + 1) % 5 == 0) || block + 1 == block_count)) {
-      model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, stream);
+      if (model.observer->should_cancel()) throw std::runtime_error("render cancelled");
+      model.observer->on_block({.step = eval_idx,
+                                .total_steps = eval_count,
+                                .block = block + 1,
+                                .total_blocks = block_count,
+                                .cuda_stream = stream});
     }
   }
 }

@@ -2,6 +2,7 @@
 
 #include "core/safetensors.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -95,6 +96,39 @@ struct Config {
   static Config load(const Safetensors& st, QuantSummary* quant_out = nullptr,
                      const std::filesystem::path& config_json_override = {});
 };
+
+inline constexpr int k_min_moe_token_chunk = 8192;
+inline constexpr int k_max_moe_token_chunk = 32768;
+inline constexpr int k_moe_token_chunk_align = 4096;
+inline constexpr std::size_t k_moe_tile_args_bytes = 16u;
+
+constexpr std::size_t moe_scratch_bytes_per_token(const Config& cfg, bool has_non_asym_convrot) noexcept {
+  const std::size_t d_head = static_cast<std::size_t>(cfg.moe_d_head());
+  const std::size_t e_inter = static_cast<std::size_t>(cfg.expert_intermediate);
+  const std::size_t top_k = static_cast<std::size_t>(cfg.moe_top_k);
+  constexpr std::size_t k_bf16_bytes = 2u;
+  const std::size_t persistent =
+      2u * top_k * sizeof(std::int32_t) + d_head * k_bf16_bytes + top_k * e_inter * k_bf16_bytes;
+  const std::size_t down_peak =
+      top_k * d_head * k_bf16_bytes + d_head * k_bf16_bytes + top_k * (e_inter + sizeof(float)) +
+      (has_non_asym_convrot ? (top_k * e_inter * k_bf16_bytes) : 0u);
+  const std::size_t tile_overhead = std::max<std::size_t>(1u, top_k / 32u) * k_moe_tile_args_bytes;
+  return persistent + down_peak + tile_overhead;
+}
+
+constexpr int pick_moe_token_chunk(int total_rows, const Config& cfg, std::size_t usable_vram_bytes,
+                                   bool has_non_asym_convrot) noexcept {
+  if (total_rows <= k_min_moe_token_chunk) return k_min_moe_token_chunk;
+  const std::size_t per_tok = moe_scratch_bytes_per_token(cfg, has_non_asym_convrot);
+  if (per_tok == 0u) return k_min_moe_token_chunk;
+  const std::size_t budget = usable_vram_bytes / 4u;
+  const std::size_t raw = budget / per_tok;
+  const std::size_t aligned = (raw / static_cast<std::size_t>(k_moe_token_chunk_align)) *
+                              static_cast<std::size_t>(k_moe_token_chunk_align);
+  const int capped = static_cast<int>(std::clamp<std::size_t>(
+      aligned, static_cast<std::size_t>(k_min_moe_token_chunk), static_cast<std::size_t>(k_max_moe_token_chunk)));
+  return std::max(k_min_moe_token_chunk, std::min(total_rows, capped));
+}
 
 bool is_magi2_checkpoint(const Safetensors& st) noexcept;
 std::optional<PartitionedNvfp4Info> probe_partitioned_nvfp4_moe(const Safetensors& st, std::string_view prefix,
