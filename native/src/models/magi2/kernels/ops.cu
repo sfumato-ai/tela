@@ -729,6 +729,19 @@ ear_glu_silu_f32_kernel(const float* __restrict__ in, float* __restrict__ out, i
 }
 
 __global__ void __launch_bounds__(k_block)
+ear_split_mean_norm_f32_kernel(const float* __restrict__ src_t2c, const float* __restrict__ mean,
+                               const float* __restrict__ std_dev, float* __restrict__ out_tc, int steps, int dim) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(steps) * std::size_t(dim);
+  if (idx >= total) return;
+
+  const std::size_t t = idx / std::size_t(dim);
+  const std::size_t d = idx - t * std::size_t(dim);
+  const float x = src_t2c[t * (std::size_t(2) * std::size_t(dim)) + d];
+  out_tc[idx] = (x - mean[d]) / std_dev[d];
+}
+
+__global__ void __launch_bounds__(k_block)
 ear_interleaved_to_planar_f32_kernel(const float* __restrict__ src_tc, float* __restrict__ dst_ct, int frames,
                                      int channels) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
@@ -1161,6 +1174,25 @@ void ear_denorm_f32(const float* latents, const float* mean, const float* std_de
   TELA_CHECK(steps > 0 && dim > 0, "magi2::ops::ear_denorm_f32: invalid dimensions");
   const std::size_t total = std::size_t(steps) * std::size_t(dim);
   ear_denorm_f32_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(latents, mean, std_dev, out, steps, dim);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void ear_split_mean_norm_f32(const float* src_t2c, const float* mean, const float* std_dev, float* out_tc, int steps,
+                             int dim, cudaStream_t stream) {
+  if (steps == 0) return;
+  TELA_CHECK(src_t2c != nullptr && mean != nullptr && std_dev != nullptr && out_tc != nullptr,
+             "magi2::ops::ear_split_mean_norm_f32: null pointer");
+  TELA_CHECK(steps > 0 && dim > 0, "magi2::ops::ear_split_mean_norm_f32: invalid dimensions");
+  const std::size_t src_bytes = std::size_t(steps) * (std::size_t(2) * std::size_t(dim)) * sizeof(float);
+  const std::size_t out_bytes = std::size_t(steps) * std::size_t(dim) * sizeof(float);
+  const std::size_t stats_bytes = std::size_t(dim) * sizeof(float);
+  TELA_CHECK(!overlaps(out_tc, out_bytes, src_t2c, src_bytes),
+             "magi2::ops::ear_split_mean_norm_f32: src and out overlap");
+  TELA_CHECK(!overlaps(out_tc, out_bytes, mean, stats_bytes) && !overlaps(out_tc, out_bytes, std_dev, stats_bytes),
+             "magi2::ops::ear_split_mean_norm_f32: stats and out overlap");
+  const std::size_t total = std::size_t(steps) * std::size_t(dim);
+  ear_split_mean_norm_f32_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(src_t2c, mean, std_dev, out_tc,
+                                                                                     steps, dim);
   CUDA_CHECK(cudaGetLastError());
 }
 

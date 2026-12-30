@@ -35,6 +35,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <nlohmann/json.hpp>
 
 namespace {
 
@@ -607,27 +608,32 @@ void test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(const fs::path&
             "half-specified --audio-vae without --audio-latent-stats must throw");
 
     {
+      std::vector<std::uint8_t> dummy_vid(48u * 3u, 0u);
       tela_inputs bad_vid{};
-      std::uint8_t dummy_px[3] = {0, 0, 0};
-      bad_vid.guide = dummy_px;
-      bad_vid.guide_frames = 1;
+      bad_vid.guide = dummy_vid.data();
+      bad_vid.guide_frames = 48;
       bad_vid.guide_width = 1;
       bad_vid.guide_height = 1;
       bad_vid.prompt = "hi";
-      const std::string verr = check::error_of([&] { (void)pipe->render(bad_vid, stream, nullptr, nullptr); });
-      require(verr.find("video references") != std::string::npos,
-              "unsupported video ref must fail fast before encode/sample, got: " + verr);
+      const std::string verr_fps = check::error_of([&] { (void)pipe->render(bad_vid, stream, nullptr, nullptr); });
+      require(verr_fps.find("invalid reference video dimensions or fps") != std::string::npos,
+              "zero-fps video ref must fail fast before encode/sample, got: " + verr_fps);
 
+      bad_vid.guide_fps = 24.0f;
+      const std::string verr_vae = check::error_of([&] { (void)pipe->render(bad_vid, stream, nullptr, nullptr); });
+      require(verr_vae.find("--video-vae") != std::string::npos,
+              "video ref without --video-vae must fail fast before encode/sample, got: " + verr_vae);
+
+      std::vector<float> dummy_pcm(88200u * 2u, 0.0f);
       tela_inputs bad_aud{};
-      float dummy_pcm[2] = {0.0f, 0.0f};
-      bad_aud.audio = dummy_pcm;
-      bad_aud.audio_samples = 1;
+      bad_aud.audio = dummy_pcm.data();
+      bad_aud.audio_samples = 88200;
       bad_aud.audio_rate = 44100;
       bad_aud.audio_channels = 2;
       bad_aud.prompt = "hi";
       const std::string aerr = check::error_of([&] { (void)pipe->render(bad_aud, stream, nullptr, nullptr); });
-      require(aerr.find("audio references") != std::string::npos,
-              "unsupported audio ref must fail fast before encode/sample, got: " + aerr);
+      require(aerr.find("audio references") != std::string::npos && aerr.find("--audio-vae") != std::string::npos,
+              "audio ref without --audio-vae must fail fast before encode/sample, got: " + aerr);
     }
 
     engine::Options bad_dev = good;
@@ -1233,6 +1239,415 @@ void test_scenario10_decode_latents_end_to_end(const fs::path& scratch) {
               has_ffmpeg ? "verified" : "skipped-no-ffmpeg");
 }
 
+fs::path build_mini_qwen35_with_vision(const fs::path& dir, int hidden) {
+  fs::create_directories(dir);
+  auto utf8_cp = [](std::int32_t cp) {
+    std::string out;
+    if (cp < 0x80) {
+      out.push_back(static_cast<char>(cp));
+    } else {
+      out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return out;
+  };
+  std::array<std::string, 256> b2s;
+  std::int32_t next_cp = 256;
+  for (int b = 0; b < 256; ++b) {
+    const bool vis = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    b2s[static_cast<std::size_t>(b)] = utf8_cp(vis ? b : next_cp++);
+  }
+  nlohmann::json vocab = nlohmann::json::object();
+  for (int b = 0; b < 256; ++b) vocab[b2s[static_cast<std::size_t>(b)]] = b;
+  nlohmann::json tok_doc = {
+      {"version", "1.0"},
+      {"added_tokens",
+       nlohmann::json::array({
+           {{"id", 256}, {"content", "<|im_start|>"}, {"special", true}},
+           {{"id", 257}, {"content", "<|im_end|>"}, {"special", true}},
+           {{"id", 258}, {"content", "<|vision_start|>"}, {"special", true}},
+           {{"id", 259}, {"content", "<|vision_end|>"}, {"special", true}},
+           {{"id", 260}, {"content", "<|image_pad|>"}, {"special", true}},
+           {{"id", 261}, {"content", "<|video_pad|>"}, {"special", true}},
+       })},
+      {"normalizer", nullptr},
+      {"pre_tokenizer",
+       {{"type", "Sequence"},
+        {"pretokenizers",
+         nlohmann::json::array({
+             {{"type", "Split"},
+              {"pattern",
+               {{"Regex",
+                 "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}|"
+                 " ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}},
+              {"behavior", "Isolated"},
+              {"invert", false}},
+             {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"trim_offsets", true}, {"use_regex", false}},
+         })}}},
+      {"decoder", {{"type", "ByteLevel"}, {"add_prefix_space", true}, {"trim_offsets", true}, {"use_regex", true}}},
+      {"model", {{"type", "BPE"}, {"byte_fallback", false}, {"ignore_merges", false}, {"vocab", std::move(vocab)}, {"merges", nlohmann::json::array()}}},
+  };
+  {
+    std::FILE* fp = os::open_file_write(dir / "tokenizer.json");
+    require(fp != nullptr, "write mini qwen35 tokenizer.json");
+    const std::string s = tok_doc.dump();
+    require(std::fwrite(s.data(), 1, s.size(), fp) == s.size(), "fwrite tokenizer.json");
+    require(std::fclose(fp) == 0, "fclose tokenizer.json");
+  }
+
+  constexpr int vocab_sz = 264;
+  constexpr int inter = 256;
+  constexpr int q_heads = 2;
+  constexpr int kv_heads = 2;
+  constexpr int head_dim = 64;
+  constexpr int v_hidden = 144;
+  constexpr int v_heads = 2;
+  constexpr int v_ffn = 288;
+  constexpr int v_patch = 16;
+  constexpr int v_tpatch = 2;
+  constexpr int v_merge = 2;
+  constexpr int v_pos_grid = 4;
+  constexpr int v_merged_cols = v_hidden * v_merge * v_merge;
+
+  nlohmann::json cfg_doc = {
+      {"text_config",
+       {{"model_type", "qwen3_5_text"},
+        {"num_hidden_layers", 1},
+        {"hidden_size", hidden},
+        {"intermediate_size", inter},
+        {"vocab_size", vocab_sz},
+        {"num_attention_heads", q_heads},
+        {"num_key_value_heads", kv_heads},
+        {"head_dim", head_dim},
+        {"full_attention_interval", 1},
+        {"layer_types", nlohmann::json::array({"full_attention"})},
+        {"rms_norm_eps", 1e-6},
+        {"rope_parameters",
+         {{"rope_theta", 10000000.0},
+          {"partial_rotary_factor", 1.0},
+          {"mrope_interleaved", true},
+          {"mrope_section", nlohmann::json::array({11, 11, 10})}}}}},
+      {"vision_config",
+       {{"depth", 1},
+        {"hidden_size", v_hidden},
+        {"num_heads", v_heads},
+        {"intermediate_size", v_ffn},
+        {"out_hidden_size", hidden},
+        {"patch_size", v_patch},
+        {"temporal_patch_size", v_tpatch},
+        {"spatial_merge_size", v_merge},
+        {"num_position_embeddings", v_pos_grid * v_pos_grid}}},
+  };
+  {
+    std::FILE* fp = os::open_file_write(dir / "config.json");
+    require(fp != nullptr, "write mini qwen35 config.json");
+    const std::string s = cfg_doc.dump(2);
+    require(std::fwrite(s.data(), 1, s.size(), fp) == s.size(), "fwrite config.json");
+    require(std::fclose(fp) == 0, "fclose config.json");
+  }
+
+  struct T {
+    std::string name;
+    Dtype dtype;
+    std::vector<std::int64_t> shape;
+    std::vector<std::byte> bytes;
+  };
+  std::vector<T> store;
+  std::uint64_t rng_s = 0x517EB501ULL;
+  auto next_f = [&](float sc) {
+    rng_s = rng_s * 6364136223846793005ULL + 1442695040888963407ULL;
+    const double u = static_cast<double>((rng_s >> 11) & 0x1FFFFFULL) / static_cast<double>(0x1FFFFFULL) - 0.5;
+    return static_cast<float>(u * 2.0 * sc);
+  };
+  auto push_bf16 = [&](const std::string& name, std::vector<std::int64_t> shape, float sc) {
+    std::size_t n = 1;
+    for (std::int64_t d : shape) n *= static_cast<std::size_t>(d);
+    std::vector<std::byte> b(n * 2u);
+    auto* p = reinterpret_cast<std::uint16_t*>(b.data());
+    for (std::size_t i = 0; i < n; ++i) p[i] = bf16::from_f32(next_f(sc));
+    store.push_back(T{name, Dtype::bf16, std::move(shape), std::move(b)});
+  };
+
+  const std::string lp = "model.language_model.";
+  push_bf16(lp + "embed_tokens.weight", {vocab_sz, hidden}, 0.05f);
+  const std::string l0 = lp + "layers.0.";
+  push_bf16(l0 + "input_layernorm.weight", {hidden}, 0.1f);
+  push_bf16(l0 + "post_attention_layernorm.weight", {hidden}, 0.1f);
+  push_bf16(l0 + "self_attn.q_proj.weight", {2 * q_heads * head_dim, hidden}, 0.03f);
+  push_bf16(l0 + "self_attn.k_proj.weight", {kv_heads * head_dim, hidden}, 0.03f);
+  push_bf16(l0 + "self_attn.v_proj.weight", {kv_heads * head_dim, hidden}, 0.03f);
+  push_bf16(l0 + "self_attn.o_proj.weight", {hidden, q_heads * head_dim}, 0.03f);
+  push_bf16(l0 + "self_attn.q_norm.weight", {head_dim}, 0.1f);
+  push_bf16(l0 + "self_attn.k_norm.weight", {head_dim}, 0.1f);
+  push_bf16(l0 + "mlp.gate_proj.weight", {inter, hidden}, 0.03f);
+  push_bf16(l0 + "mlp.up_proj.weight", {inter, hidden}, 0.03f);
+  push_bf16(l0 + "mlp.down_proj.weight", {hidden, inter}, 0.03f);
+  push_bf16(lp + "norm.weight", {hidden}, 0.1f);
+
+  const std::string vp = "model.visual.";
+  push_bf16(vp + "patch_embed.proj.weight", {v_hidden, 3, v_tpatch, v_patch, v_patch}, 0.02f);
+  push_bf16(vp + "patch_embed.proj.bias", {v_hidden}, 0.01f);
+  push_bf16(vp + "pos_embed.weight", {v_pos_grid * v_pos_grid, v_hidden}, 0.03f);
+  const std::string vb = vp + "blocks.0.";
+  push_bf16(vb + "norm1.weight", {v_hidden}, 0.1f);
+  push_bf16(vb + "norm1.bias", {v_hidden}, 0.01f);
+  push_bf16(vb + "norm2.weight", {v_hidden}, 0.1f);
+  push_bf16(vb + "norm2.bias", {v_hidden}, 0.01f);
+  push_bf16(vb + "attn.qkv.weight", {3 * v_hidden, v_hidden}, 0.02f);
+  push_bf16(vb + "attn.qkv.bias", {3 * v_hidden}, 0.01f);
+  push_bf16(vb + "attn.proj.weight", {v_hidden, v_hidden}, 0.02f);
+  push_bf16(vb + "attn.proj.bias", {v_hidden}, 0.01f);
+  push_bf16(vb + "mlp.linear_fc1.weight", {v_ffn, v_hidden}, 0.02f);
+  push_bf16(vb + "mlp.linear_fc1.bias", {v_ffn}, 0.01f);
+  push_bf16(vb + "mlp.linear_fc2.weight", {v_hidden, v_ffn}, 0.02f);
+  push_bf16(vb + "mlp.linear_fc2.bias", {v_hidden}, 0.01f);
+  push_bf16(vp + "merger.norm.weight", {v_hidden}, 0.1f);
+  push_bf16(vp + "merger.norm.bias", {v_hidden}, 0.01f);
+  push_bf16(vp + "merger.linear_fc1.weight", {v_merged_cols, v_merged_cols}, 0.02f);
+  push_bf16(vp + "merger.linear_fc1.bias", {v_merged_cols}, 0.01f);
+  push_bf16(vp + "merger.linear_fc2.weight", {hidden, v_merged_cols}, 0.02f);
+  push_bf16(vp + "merger.linear_fc2.bias", {hidden}, 0.01f);
+
+  const fs::path ckpt = dir / "model.safetensors";
+  std::vector<std::pair<std::string, TensorView>> tv;
+  for (const T& t : store) tv.push_back({t.name, TensorView{t.dtype, t.shape, t.bytes.data(), t.bytes.size()}});
+  write_safetensors(ckpt, tv);
+  return ckpt;
+}
+
+fs::path build_mini_wan_vae_encoder(const fs::path& path, int z_dim) {
+  constexpr int enc_dim = 8;
+  constexpr std::array<int, 4> mult = {1, 2, 2, 2};
+  constexpr std::array<bool, 3> tdown = {false, true, true};
+  struct T {
+    std::string name;
+    std::vector<std::int64_t> shape;
+    std::vector<float> vals;
+  };
+  std::vector<T> store;
+  auto push_f = [&](const std::string& name, std::vector<std::int64_t> shape, float val) {
+    std::size_t n = 1;
+    for (std::int64_t d : shape) n *= static_cast<std::size_t>(d);
+    store.push_back(T{name, std::move(shape), std::vector<float>(n, val)});
+  };
+  auto push_conv = [&](const std::string& pfx, int co, int ci, int kt, int kh, int kw, bool is_3d) {
+    if (is_3d) push_f(pfx + ".weight", {co, ci, kt, kh, kw}, 0.01f);
+    else push_f(pfx + ".weight", {co, ci, kh, kw}, 0.01f);
+    push_f(pfx + ".bias", {co}, 0.0f);
+  };
+  auto push_res = [&](const std::string& pfx, int ci, int co) {
+    push_f(pfx + ".residual.0.gamma", {ci, 1, 1, 1}, 1.0f);
+    push_conv(pfx + ".residual.2", co, ci, 3, 3, 3, true);
+    push_f(pfx + ".residual.3.gamma", {co, 1, 1, 1}, 1.0f);
+    push_conv(pfx + ".residual.6", co, co, 3, 3, 3, true);
+    if (ci != co) push_conv(pfx + ".shortcut", co, ci, 1, 1, 1, true);
+  };
+  push_conv("encoder.conv1", enc_dim, 12, 3, 3, 3, true);
+  int in_c = enc_dim;
+  for (int s = 0; s < 4; ++s) {
+    const int out_c = enc_dim * mult[static_cast<std::size_t>(s)];
+    const std::string sp = "encoder.downsamples." + std::to_string(s) + ".downsamples.";
+    push_res(sp + "0", in_c, out_c);
+    if (s < 3) {
+      push_conv(sp + "1.resample.1", out_c, out_c, 1, 3, 3, false);
+      if (tdown[static_cast<std::size_t>(s)]) push_conv(sp + "1.time_conv", out_c, out_c, 3, 1, 1, true);
+    }
+    in_c = out_c;
+  }
+  const int mid_c = enc_dim * mult[3];
+  push_res("encoder.middle.0", mid_c, mid_c);
+  push_f("encoder.middle.1.norm.gamma", {mid_c, 1, 1}, 1.0f);
+  push_conv("encoder.middle.1.to_qkv", mid_c * 3, mid_c, 1, 1, 1, false);
+  push_conv("encoder.middle.1.proj", mid_c, mid_c, 1, 1, 1, false);
+  push_res("encoder.middle.2", mid_c, mid_c);
+  push_f("encoder.head.0.gamma", {mid_c, 1, 1, 1}, 1.0f);
+  push_conv("encoder.head.2", z_dim * 2, mid_c, 3, 3, 3, true);
+  push_conv("conv1", z_dim * 2, z_dim * 2, 1, 1, 1, true);
+
+  std::vector<std::pair<std::string, TensorView>> tv;
+  for (const T& t : store) {
+    tv.push_back({t.name, TensorView{Dtype::f32, t.shape, reinterpret_cast<const std::byte*>(t.vals.data()),
+                                     t.vals.size() * sizeof(float)}});
+  }
+  write_safetensors(path, tv);
+  return path;
+}
+
+std::pair<fs::path, fs::path> build_mini_ear_vae_encoder(const fs::path& dir) {
+  fs::create_directories(dir);
+  constexpr int dim = 64;
+  constexpr std::array<int, 6> widths = {4, 4, 8, 8, 16, 16};
+  constexpr std::array<int, 5> strides = {2, 4, 4, 4, 8};
+  struct T {
+    std::string name;
+    std::vector<std::int64_t> shape;
+    std::vector<float> vals;
+  };
+  std::vector<T> store;
+  auto push_f = [&](const std::string& name, std::vector<std::int64_t> shape, float val) {
+    std::size_t n = 1;
+    for (std::int64_t d : shape) n *= static_cast<std::size_t>(d);
+    store.push_back(T{name, std::move(shape), std::vector<float>(n, val)});
+  };
+  auto push_snake = [&](const std::string& pfx, int c) {
+    push_f(pfx + ".alpha", {c}, 0.0f);
+    push_f(pfx + ".beta", {c}, 0.0f);
+  };
+  auto push_wn = [&](const std::string& pfx, int co, int ci, int k) {
+    push_f(pfx + ".weight_g", {co, 1, 1}, 0.1f);
+    push_f(pfx + ".weight_v", {co, ci, k}, 0.05f);
+    push_f(pfx + ".bias", {co}, 0.0f);
+  };
+  push_wn("encoder.layers.0", widths[0], 2, 7);
+  for (int b = 0; b < 5; ++b) {
+    const std::string bp = "encoder.layers." + std::to_string(b + 1) + ".layers.";
+    const int ci = widths[static_cast<std::size_t>(b)];
+    const int co = widths[static_cast<std::size_t>(b + 1)];
+    const int st = strides[static_cast<std::size_t>(b)];
+    for (int u = 0; u < 3; ++u) {
+      const std::string up = bp + std::to_string(u) + ".layers.";
+      push_snake(up + "0", ci);
+      push_wn(up + "1", ci, ci, 7);
+      push_snake(up + "2", ci);
+      push_wn(up + "3", ci, ci, 1);
+    }
+    push_snake(bp + "3", ci);
+    push_wn(bp + "4", co, ci, 2 * st);
+  }
+  push_snake("encoder.layers.6", widths[5]);
+  push_wn("encoder.layers.7", 2 * dim, widths[5], 3);
+
+  const fs::path wpath = dir / "ear_vae.safetensors";
+  std::vector<std::pair<std::string, TensorView>> tv;
+  for (const T& t : store) {
+    tv.push_back({t.name, TensorView{Dtype::f32, t.shape, reinterpret_cast<const std::byte*>(t.vals.data()),
+                                     t.vals.size() * sizeof(float)}});
+  }
+  write_safetensors(wpath, tv);
+
+  const fs::path spath = dir / "audio_latent_stats.safetensors";
+  const std::vector<float> mean(dim, 0.0f);
+  const std::vector<float> std_v(dim, 1.0f);
+  const std::vector<std::pair<std::string, TensorView>> stv = {
+      {"mean", TensorView{Dtype::f32, {dim}, reinterpret_cast<const std::byte*>(mean.data()),
+                          mean.size() * sizeof(float)}},
+      {"std", TensorView{Dtype::f32, {dim}, reinterpret_cast<const std::byte*>(std_v.data()),
+                         std_v.size() * sizeof(float)}},
+  };
+  write_safetensors(spath, stv);
+  return {wpath, spath};
+}
+
+void test_scenario11_audio_and_video_ref2v(const fs::path& scratch, const gpu::Profile& prof, cudaStream_t stream) {
+  const Config cfg = make_mini_dit_config();
+  const fs::path dit_ckpt = build_mini_dit_checkpoint(scratch / "ref2v_dit", cfg, nullptr);
+  const fs::path qwen_ckpt = build_mini_qwen35_with_vision(scratch / "ref2v_qwen", cfg.text_in_channels);
+  const fs::path wan_ckpt = build_mini_wan_vae_encoder(scratch / "ref2v_wan.safetensors", cfg.video_in_channels);
+  const auto [ear_ckpt, ear_stats] = build_mini_ear_vae_encoder(scratch / "ref2v_ear");
+
+  const engine::Family fam = models::magi2::family();
+  auto pipe = fam.create();
+  engine::Options opts{};
+  opts.checkpoint = dit_ckpt;
+  opts.text_encoder = qwen_ckpt;
+  opts.device = 0;
+  opts.steps = 2;
+  opts.is_decode = false;
+  opts.has_explicit_vram_budget = true;
+  opts.vram_budget_bytes = std::size_t(1024) << 20;
+  opts.extra = {
+      "fps=12.5",
+      "seconds=0.5",
+      "video-vae=" + parse::utf8_from_path(wan_ckpt),
+      "audio-vae=" + parse::utf8_from_path(ear_ckpt),
+      "audio-latent-stats=" + parse::utf8_from_path(ear_stats),
+  };
+  pipe->configure(opts, prof, stream, nullptr, nullptr);
+
+  // 2.2 s mono @ 48 kHz audio + 2.2 s video @ 12.5 fps (28 frames, 64x64) + 64x64 image.
+  const int aud_n = 48000 * 2 + 9600;
+  std::vector<float> aud_mono(static_cast<std::size_t>(aud_n));
+  for (int i = 0; i < aud_n; ++i) aud_mono[static_cast<std::size_t>(i)] = 0.2f * std::sin(0.05f * float(i));
+  std::vector<float> aud_stereo(static_cast<std::size_t>(aud_n) * 2u, 0.1f);
+  std::vector<std::uint8_t> img_rgb(64u * 64u * 3u, 110u);
+  const int vid_f = 28;
+  std::vector<std::uint8_t> vid_rgb(static_cast<std::size_t>(vid_f) * 64u * 64u * 3u);
+  for (int f = 0; f < vid_f; ++f) {
+    std::fill_n(vid_rgb.data() + static_cast<std::size_t>(f) * 64u * 64u * 3u, 64u * 64u * 3u,
+                static_cast<std::uint8_t>(40 + f * 5));
+  }
+
+  // Case 1: Standalone Audio Ref2V.
+  {
+    tela_inputs in{};
+    in.prompt = "Match @Audio1 voice";
+    in.width = 64;
+    in.height = 64;
+    in.seed = 42;
+    in.audio = aud_mono.data();
+    in.audio_samples = aud_n;
+    in.audio_rate = 48000;
+    in.audio_channels = 1;
+    const engine::RenderResult r = pipe->render(in, stream, nullptr, nullptr);
+    require(!r.latent.empty() && !r.audio_latent.empty(), "audio Ref2V produced empty latents");
+    for (float v : r.latent) require(std::isfinite(v), "audio Ref2V non-finite video latent");
+    for (float v : r.audio_latent) require(std::isfinite(v), "audio Ref2V non-finite audio latent");
+  }
+
+  // Case 2: Image + Video + Paired Audio + Aliased in.audio == in.guides[0].audio dedup check.
+  const tela_picture pic{img_rgb.data(), 64, 64, 0.0, 0};
+  const tela_video vid_paired{vid_rgb.data(), vid_f, 64, 64, 12.5f, 0.0, aud_stereo.data(), aud_n, 48000, 2, 0};
+  engine::RenderResult r_clean{};
+  engine::RenderResult r_aliased{};
+  {
+    tela_inputs in{};
+    in.prompt = "Keep @Image1 face and @Video1 motion";
+    in.width = 64;
+    in.height = 64;
+    in.seed = 77;
+    in.sheets = &pic;
+    in.sheet_count = 1;
+    in.guides = &vid_paired;
+    in.guide_count = 1;
+    r_clean = pipe->render(in, stream, nullptr, nullptr);
+
+    in.audio = vid_paired.audio;
+    in.audio_samples = vid_paired.audio_samples;
+    in.audio_rate = vid_paired.audio_rate;
+    in.audio_channels = vid_paired.audio_channels;
+    r_aliased = pipe->render(in, stream, nullptr, nullptr);
+  }
+  require(r_clean.latent == r_aliased.latent && r_clean.audio_latent == r_aliased.audio_latent,
+          "aliased in.audio == in.guides[0].audio must deduplicate bit-identically");
+
+  // Case 3: Mixed Image + Video (paired audio) + Standalone audio_refs[1].
+  const tela_audio_ref sa_ref{aud_mono.data(), aud_n, 48000, 1};
+  {
+    tela_inputs in{};
+    in.prompt = "Combine @Image1, @Video1, and @Audio1";
+    in.width = 64;
+    in.height = 64;
+    in.seed = 99;
+    in.sheets = &pic;
+    in.sheet_count = 1;
+    in.guides = &vid_paired;
+    in.guide_count = 1;
+    in.audio_refs = &sa_ref;
+    in.audio_ref_count = 1;
+    const engine::RenderResult r = pipe->render(in, stream, nullptr, nullptr);
+    require(!r.latent.empty() && !r.audio_latent.empty(), "mixed Ref2V produced empty latents");
+    for (float v : r.latent) require(std::isfinite(v), "mixed Ref2V non-finite video latent");
+    for (float v : r.audio_latent) require(std::isfinite(v), "mixed Ref2V non-finite audio latent");
+  }
+
+  pipe->free_vram(stream);
+  require(pipe->vram_mapped_bytes() == 0u, "Ref2V pipeline free_vram must leave 0 mapped VRAM");
+  pipe->release_vram(stream);
+  cuda::memory_ledger().verify();
+  require(cuda::memory_ledger().snapshot().healthy, "memory ledger unhealthy after Ref2V scenario");
+  std::printf("PASS scenario 11: Audio + Video + Paired Audio Ref2V + alias dedup + 0 leak\n");
+}
+
 void run_measure_scratch(const fs::path& ckpt) {
   CUDA_CHECK(cudaSetDevice(0));
   gpu::Stream stream(true);
@@ -1393,5 +1808,6 @@ int main(int argc, char** argv) {
     test_scenario8_spark_gqa_in_dit(base_ckpt, cfg, prof, stream);
     test_scenario9_all_layer_mm_and_split_merge_lora(base_ckpt, cfg, tmp.dir, prof_int8, stream);
     test_scenario10_decode_latents_end_to_end(tmp.dir);
+    test_scenario11_audio_and_video_ref2v(tmp.dir, prof, stream);
   });
 }

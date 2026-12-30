@@ -235,7 +235,7 @@ void fuzz_refmod_and_blob_corpus(const fs::path& dir) {
 
   for (const fs::path& seed : seeds) {
     if (seed.extension() == ".blob") {
-      const std::string key = "deadbeef00000001";
+      const std::string key = "000000000000000000000000000000000000000000000000deadbeef00000001";
       const fs::path dst = store.entry_path(key);
       fs::copy_file(seed, dst, fs::copy_options::overwrite_existing);
       std::vector<std::byte> out;

@@ -57,6 +57,9 @@ void scatter_rows_bf16(const __nv_bfloat16* src, const std::int32_t* perm, __nv_
 void ear_denorm_f32(const float* latents, const float* mean, const float* std_dev, float* out, int steps, int dim,
                     cudaStream_t stream);
 
+void ear_split_mean_norm_f32(const float* src_t2c, const float* mean, const float* std_dev, float* out_tc, int steps,
+                             int dim, cudaStream_t stream);
+
 void ear_rope32_attn_f32(const float* qkv, float* out, int steps, int heads, int head_dim, cudaStream_t stream);
 
 void ear_glu_silu_f32(const float* in, float* out, int rows, int dim, cudaStream_t stream);
