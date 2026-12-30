@@ -106,24 +106,32 @@ void fuzz_resample_corpus(const fs::path& dir) {
 void fuzz_tokenizer_corpus(const fs::path& dir) {
   const auto seeds = list_seeds(dir);
   for (const fs::path& seed : seeds) {
+    const std::string raw = read_all_bytes(seed);
     if (seed.filename().string().starts_with("valid_")) {
-      const text::Tokenizer tok(seed);
-      const std::vector<std::string> adversarial = {
+      const seppia::text::Tokenizer tok = seppia::text::Tokenizer::from_json(raw);
+      const std::vector<std::string> valid_adversarial = {
           "",
-          std::string("\x00\x01\x02\xFF\xFE\x80", 6),
+          std::string("\x00\x01\x02", 3),
           "   a  b  \xC3\xA9 \xF0\x9F\x98\x80",
-          "\xC3",
           "<bos>a<eos>",
           std::string(4096, ' '),
       };
-      for (const std::string& input : adversarial) {
-        const auto ids = tok.encode(input, 256);
-        require(ids.size() <= 256, "tokenizer exceeded max_tokens");
+      for (const std::string& input : valid_adversarial) {
+        const auto ids = tok.encode(input, true);
+        require(ids.size() <= input.size() + 8, "tokenizer output blew up unexpectedly");
+      }
+      const std::vector<std::string> invalid_utf8 = {
+          std::string("\x00\x01\x02\xFF\xFE\x80", 6),
+          "\xC3",
+      };
+      for (const std::string& bad : invalid_utf8) {
+        const std::string err = check::error_of([&] { (void)tok.encode(bad, true); });
+        require(!err.empty(), "tokenizer must reject invalid UTF-8 cleanly");
       }
     } else {
       const std::string err = check::error_of([&] {
-        const text::Tokenizer tok(seed);
-        (void)tok.encode("hello");
+        const seppia::text::Tokenizer tok = seppia::text::Tokenizer::from_json(raw);
+        (void)tok.encode("hello", true);
       });
       require(!err.empty(), "corrupt tokenizer seed must throw cleanly: " + seed.filename().string());
     }

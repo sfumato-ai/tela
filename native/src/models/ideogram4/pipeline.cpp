@@ -464,7 +464,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       }
 
       const std::string formatted = format_prompt(raw_prompt, !refs.empty());
-      const std::vector<std::int32_t> token_ids = text_encoder::tokenizer(*text_enc_).encode(formatted);
+      const std::vector<std::int32_t> token_ids = text_encoder::tokenizer(*text_enc_).encode(formatted, true);
       if (token_ids.empty()) {
         throw parse::ValidationError("ideogram4: formatted prompt produced zero tokens");
       }

@@ -26,7 +26,7 @@ namespace tela::nn {
 struct Ctx;
 }
 
-namespace tela::text {
+namespace seppia::text {
 class Tokenizer;
 }
 
@@ -346,7 +346,7 @@ std::size_t streaming_working_set_bytes(const Config& cfg, WeightPrecision preci
 std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, const std::filesystem::path& tokenizer,
                                      const OpenOptions& opts = {});
 const Config& config(const Encoder& encoder) noexcept;
-const text::Tokenizer& tokenizer(const Encoder& encoder) noexcept;
+const seppia::text::Tokenizer& tokenizer(const Encoder& encoder) noexcept;
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes);
 void set_vram_cache(Encoder& encoder, bool enable);
