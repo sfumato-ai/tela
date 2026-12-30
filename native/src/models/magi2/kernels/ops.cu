@@ -146,9 +146,22 @@ mhc_mix_pre_scalar_kernel(const __nv_bfloat16* __restrict__ s, const float* __re
   inp[idx] = from_f32<__nv_bfloat16>(acc);
 }
 
+__device__ __forceinline__ std::uint32_t mhc_post_pair(std::uint32_t b_pair, std::uint32_t r0_pair,
+                                                       std::uint32_t r1_pair, std::uint32_t r2_pair,
+                                                       std::uint32_t r3_pair, float p, float m0, float m1, float m2,
+                                                       float m3) {
+  const float y0 = fmaf(p, kernels::bf16_lo_to_f32(b_pair),
+                        m0 * kernels::bf16_lo_to_f32(r0_pair) + m1 * kernels::bf16_lo_to_f32(r1_pair) +
+                            m2 * kernels::bf16_lo_to_f32(r2_pair) + m3 * kernels::bf16_lo_to_f32(r3_pair));
+  const float y1 = fmaf(p, kernels::bf16_hi_to_f32(b_pair),
+                        m0 * kernels::bf16_hi_to_f32(r0_pair) + m1 * kernels::bf16_hi_to_f32(r1_pair) +
+                            m2 * kernels::bf16_hi_to_f32(r2_pair) + m3 * kernels::bf16_hi_to_f32(r3_pair));
+  return kernels::pack_bf16x2(y0, y1);
+}
+
 __global__ void __launch_bounds__(k_block)
-mhc_post_vec4_kernel(const uint2* s_in, const uint2* __restrict__ branch_out, const __nv_bfloat16* __restrict__ h_post,
-                     const __nv_bfloat16* __restrict__ h_res, uint2* s_out, int tokens, int vec_cols) {
+mhc_post_vec8_kernel(const uint4* s_in, const uint4* __restrict__ branch_out, const __nv_bfloat16* __restrict__ h_post,
+                     const __nv_bfloat16* __restrict__ h_res, uint4* s_out, int tokens, int vec_cols) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   const std::size_t total = std::size_t(tokens) * std::size_t(vec_cols);
   if (idx >= total) return;
@@ -157,36 +170,11 @@ mhc_post_vec4_kernel(const uint2* s_in, const uint2* __restrict__ branch_out, co
   const std::size_t vc = idx - t * std::size_t(vec_cols);
   const std::size_t s_base = t * 4u * std::size_t(vec_cols) + vc;
 
-  const uint2 b_raw = branch_out[idx];
-  const float b0 = kernels::bf16_lo_to_f32(b_raw.x);
-  const float b1 = kernels::bf16_hi_to_f32(b_raw.x);
-  const float b2 = kernels::bf16_lo_to_f32(b_raw.y);
-  const float b3 = kernels::bf16_hi_to_f32(b_raw.y);
-
-  const uint2 r0 = s_in[s_base];
-  const uint2 r1 = s_in[s_base + std::size_t(vec_cols)];
-  const uint2 r2 = s_in[s_base + 2u * std::size_t(vec_cols)];
-  const uint2 r3 = s_in[s_base + 3u * std::size_t(vec_cols)];
-
-  const float s00 = kernels::bf16_lo_to_f32(r0.x);
-  const float s01 = kernels::bf16_hi_to_f32(r0.x);
-  const float s02 = kernels::bf16_lo_to_f32(r0.y);
-  const float s03 = kernels::bf16_hi_to_f32(r0.y);
-
-  const float s10 = kernels::bf16_lo_to_f32(r1.x);
-  const float s11 = kernels::bf16_hi_to_f32(r1.x);
-  const float s12 = kernels::bf16_lo_to_f32(r1.y);
-  const float s13 = kernels::bf16_hi_to_f32(r1.y);
-
-  const float s20 = kernels::bf16_lo_to_f32(r2.x);
-  const float s21 = kernels::bf16_hi_to_f32(r2.x);
-  const float s22 = kernels::bf16_lo_to_f32(r2.y);
-  const float s23 = kernels::bf16_hi_to_f32(r2.y);
-
-  const float s30 = kernels::bf16_lo_to_f32(r3.x);
-  const float s31 = kernels::bf16_hi_to_f32(r3.x);
-  const float s32 = kernels::bf16_lo_to_f32(r3.y);
-  const float s33 = kernels::bf16_hi_to_f32(r3.y);
+  const uint4 b_raw = branch_out[idx];
+  const uint4 r0 = s_in[s_base];
+  const uint4 r1 = s_in[s_base + std::size_t(vec_cols)];
+  const uint4 r2 = s_in[s_base + 2u * std::size_t(vec_cols)];
+  const uint4 r3 = s_in[s_base + 3u * std::size_t(vec_cols)];
 
   const __nv_bfloat16* hp = h_post + t * 4u;
   const __nv_bfloat16* hr = h_res + t * 16u;
@@ -198,12 +186,11 @@ mhc_post_vec4_kernel(const uint2* s_in, const uint2* __restrict__ branch_out, co
     const float m1 = to_f32(hr[i * 4 + 1]);
     const float m2 = to_f32(hr[i * 4 + 2]);
     const float m3 = to_f32(hr[i * 4 + 3]);
-    const float y0 = fmaf(p, b0, m0 * s00 + m1 * s10 + m2 * s20 + m3 * s30);
-    const float y1 = fmaf(p, b1, m0 * s01 + m1 * s11 + m2 * s21 + m3 * s31);
-    const float y2 = fmaf(p, b2, m0 * s02 + m1 * s12 + m2 * s22 + m3 * s32);
-    const float y3 = fmaf(p, b3, m0 * s03 + m1 * s13 + m2 * s23 + m3 * s33);
-    s_out[s_base + std::size_t(i) * std::size_t(vec_cols)] =
-        make_uint2(kernels::pack_bf16x2(y0, y1), kernels::pack_bf16x2(y2, y3));
+    s_out[s_base + std::size_t(i) * std::size_t(vec_cols)] = make_uint4(
+        mhc_post_pair(b_raw.x, r0.x, r1.x, r2.x, r3.x, p, m0, m1, m2, m3),
+        mhc_post_pair(b_raw.y, r0.y, r1.y, r2.y, r3.y, p, m0, m1, m2, m3),
+        mhc_post_pair(b_raw.z, r0.z, r1.z, r2.z, r3.z, p, m0, m1, m2, m3),
+        mhc_post_pair(b_raw.w, r0.w, r1.w, r2.w, r3.w, p, m0, m1, m2, m3));
   }
 }
 
@@ -586,33 +573,57 @@ rms_norm_f32_out_kernel(const __nv_bfloat16* __restrict__ x, const float* __rest
   }
 }
 
-__global__ void __launch_bounds__(k_block)
-swiglu7_bf16_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __restrict__ out, int rows, int inter) {
-  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  const std::size_t total = std::size_t(rows) * std::size_t(inter);
-  if (idx >= total) return;
-  const std::size_t r = idx / std::size_t(inter);
-  const std::size_t c = idx - r * std::size_t(inter);
-  const __nv_bfloat16* row = gate_up + r * std::size_t(2 * inter);
-  out[idx] = from_f32<__nv_bfloat16>(kernels::swiglu7_f32(to_f32(row[c]), to_f32(row[std::size_t(inter) + c])));
+__device__ __forceinline__ std::uint32_t swiglu7_pair(std::uint32_t g_pair, std::uint32_t u_pair) {
+  const float y0 = kernels::swiglu7_f32(kernels::bf16_lo_to_f32(g_pair), kernels::bf16_lo_to_f32(u_pair));
+  const float y1 = kernels::swiglu7_f32(kernels::bf16_hi_to_f32(g_pair), kernels::bf16_hi_to_f32(u_pair));
+  return kernels::pack_bf16x2(y0, y1);
 }
 
 __global__ void __launch_bounds__(k_block)
-split_qkv_bf16_kernel(const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ q,
-                      __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, int rows, int q_dim, int kv_dim) {
-  const int stride = q_dim + 2 * kv_dim;
+swiglu7_bf16_vec8_kernel(const uint4* __restrict__ gate_up, uint4* __restrict__ out, int rows, int vec_inter) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  const std::size_t total = std::size_t(rows) * std::size_t(stride);
+  const std::size_t vi = std::size_t(vec_inter);
+  const std::size_t total = std::size_t(rows) * vi;
   if (idx >= total) return;
-  const std::size_t r = idx / std::size_t(stride);
-  const int c = static_cast<int>(idx - r * std::size_t(stride));
-  const __nv_bfloat16 val = qkv[idx];
-  if (c < q_dim) {
-    q[r * std::size_t(q_dim) + std::size_t(c)] = val;
-  } else if (c < q_dim + kv_dim) {
-    k[r * std::size_t(kv_dim) + std::size_t(c - q_dim)] = val;
+  const std::size_t r = idx / vi;
+  const std::size_t c = idx - r * vi;
+  const uint4* row = gate_up + r * (std::size_t{2} * vi);
+  const uint4 g = row[c];
+  const uint4 u = row[vi + c];
+  out[idx] = make_uint4(swiglu7_pair(g.x, u.x), swiglu7_pair(g.y, u.y), swiglu7_pair(g.z, u.z), swiglu7_pair(g.w, u.w));
+}
+
+__global__ void __launch_bounds__(k_block)
+swiglu7_bf16_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __restrict__ out, int rows, int inter) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t iv = std::size_t(inter);
+  const std::size_t total = std::size_t(rows) * iv;
+  if (idx >= total) return;
+  const std::size_t r = idx / iv;
+  const std::size_t c = idx - r * iv;
+  const __nv_bfloat16* row = gate_up + r * (std::size_t{2} * iv);
+  out[idx] = from_f32<__nv_bfloat16>(kernels::swiglu7_f32(to_f32(row[c]), to_f32(row[iv + c])));
+}
+
+template <class ElemT>
+__global__ void __launch_bounds__(k_block)
+split_qkv_kernel(const ElemT* __restrict__ qkv, ElemT* __restrict__ q, ElemT* __restrict__ k, ElemT* __restrict__ v,
+                 int rows, int q_dim, int kv_dim) {
+  const std::size_t qd = std::size_t(q_dim);
+  const std::size_t kvd = std::size_t(kv_dim);
+  const std::size_t stride = qd + std::size_t{2} * kvd;
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * stride;
+  if (idx >= total) return;
+  const std::size_t r = idx / stride;
+  const std::size_t c = idx - r * stride;
+  const ElemT val = qkv[idx];
+  if (c < qd) {
+    q[r * qd + c] = val;
+  } else if (c < qd + kvd) {
+    k[r * kvd + (c - qd)] = val;
   } else {
-    v[r * std::size_t(kv_dim) + std::size_t(c - q_dim - kv_dim)] = val;
+    v[r * kvd + (c - qd - kvd)] = val;
   }
 }
 
@@ -636,9 +647,10 @@ add_bias_f32_inplace_kernel(float* __restrict__ dst, const float* __restrict__ b
   dst[idx] += bias[c];
 }
 
+template <class ElemT>
 __global__ void __launch_bounds__(k_block)
-extract_moe_head_bf16_kernel(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ head_out, int rows,
-                             int num_heads, int d_head, int head_idx) {
+extract_moe_head_kernel(const ElemT* __restrict__ x, ElemT* __restrict__ head_out, int rows, int num_heads, int d_head,
+                        int head_idx) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   const std::size_t total = std::size_t(rows) * std::size_t(d_head);
   if (idx >= total) return;
@@ -647,9 +659,10 @@ extract_moe_head_bf16_kernel(const __nv_bfloat16* __restrict__ x, __nv_bfloat16*
   head_out[idx] = x[(r * std::size_t(num_heads) + std::size_t(head_idx)) * std::size_t(d_head) + c];
 }
 
+template <class ElemT>
 __global__ void __launch_bounds__(k_block)
-scatter_moe_head_bf16_kernel(const __nv_bfloat16* __restrict__ head_in, __nv_bfloat16* __restrict__ out, int rows,
-                             int num_heads, int d_head, int head_idx) {
+scatter_moe_head_kernel(const ElemT* __restrict__ head_in, ElemT* __restrict__ out, int rows, int num_heads, int d_head,
+                        int head_idx) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   const std::size_t total = std::size_t(rows) * std::size_t(d_head);
   if (idx >= total) return;
@@ -721,12 +734,12 @@ void mhc_post(const __nv_bfloat16* s_in, const __nv_bfloat16* branch_out, const 
              "magi2::ops::mhc_post: partial overlap between s_in and s_out");
   TELA_CHECK(!overlaps(s_out, s_bytes, branch_out, b_bytes), "magi2::ops::mhc_post: s_out overlaps branch_out");
 
-  if ((width & 3) == 0 && is_aligned8(s_in) && is_aligned8(branch_out) && is_aligned8(s_out)) {
-    const int vec_cols = width >> 2;
+  if ((width & 7) == 0 && is_aligned16(s_in) && is_aligned16(branch_out) && is_aligned16(s_out)) {
+    const int vec_cols = width >> 3;
     const std::size_t total = std::size_t(tokens) * std::size_t(vec_cols);
-    mhc_post_vec4_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(
-        reinterpret_cast<const uint2*>(s_in), reinterpret_cast<const uint2*>(branch_out), h_post, h_res,
-        reinterpret_cast<uint2*>(s_out), tokens, vec_cols);
+    mhc_post_vec8_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(s_in), reinterpret_cast<const uint4*>(branch_out), h_post, h_res,
+        reinterpret_cast<uint4*>(s_out), tokens, vec_cols);
   } else {
     const std::size_t total = std::size_t(tokens) * std::size_t(width);
     mhc_post_scalar_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(s_in, branch_out, h_post, h_res, s_out,
@@ -934,8 +947,15 @@ void swiglu7_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, in
   if (rows == 0) return;
   TELA_CHECK(gate_up != nullptr && out != nullptr, "magi2::ops::swiglu7_bf16: null pointer");
   TELA_CHECK(rows > 0 && inter > 0, "magi2::ops::swiglu7_bf16: invalid dims");
-  const std::size_t total = std::size_t(rows) * std::size_t(inter);
-  swiglu7_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(gate_up, out, rows, inter);
+  if ((inter & 7) == 0 && is_aligned16(gate_up) && is_aligned16(out)) {
+    const int vec_inter = inter >> 3;
+    const std::size_t total = std::size_t(rows) * std::size_t(vec_inter);
+    swiglu7_bf16_vec8_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(gate_up), reinterpret_cast<uint4*>(out), rows, vec_inter);
+  } else {
+    const std::size_t total = std::size_t(rows) * std::size_t(inter);
+    swiglu7_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(gate_up, out, rows, inter);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -944,8 +964,19 @@ void split_qkv_bf16(const __nv_bfloat16* qkv, __nv_bfloat16* q, __nv_bfloat16* k
   if (rows == 0) return;
   TELA_CHECK(qkv != nullptr && q != nullptr && k != nullptr && v != nullptr, "magi2::ops::split_qkv_bf16: null pointer");
   TELA_CHECK(rows > 0 && q_dim > 0 && kv_dim > 0, "magi2::ops::split_qkv_bf16: invalid dims");
-  const std::size_t total = std::size_t(rows) * std::size_t(q_dim + 2 * kv_dim);
-  split_qkv_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(qkv, q, k, v, rows, q_dim, kv_dim);
+  if ((q_dim & 7) == 0 && (kv_dim & 7) == 0 && is_aligned16(qkv) && is_aligned16(q) && is_aligned16(k) &&
+      is_aligned16(v)) {
+    const int q_v = q_dim >> 3;
+    const int kv_v = kv_dim >> 3;
+    const std::size_t total = std::size_t(rows) * (std::size_t(q_v) + std::size_t{2} * std::size_t(kv_v));
+    split_qkv_kernel<uint4><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(qkv), reinterpret_cast<uint4*>(q), reinterpret_cast<uint4*>(k),
+        reinterpret_cast<uint4*>(v), rows, q_v, kv_v);
+  } else {
+    const std::size_t total = std::size_t(rows) * (std::size_t(q_dim) + std::size_t{2} * std::size_t(kv_dim));
+    split_qkv_kernel<__nv_bfloat16><<<blocks_for(total, k_block), k_block, 0, stream>>>(qkv, q, k, v, rows, q_dim,
+                                                                                        kv_dim);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -974,9 +1005,17 @@ void extract_moe_head_bf16(const __nv_bfloat16* x, __nv_bfloat16* head_out, int 
   TELA_CHECK(x != nullptr && head_out != nullptr, "magi2::ops::extract_moe_head_bf16: null pointer");
   TELA_CHECK(rows > 0 && num_heads > 0 && d_head > 0 && head_idx >= 0 && head_idx < num_heads,
              "magi2::ops::extract_moe_head_bf16: invalid dims");
-  const std::size_t total = std::size_t(rows) * std::size_t(d_head);
-  extract_moe_head_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(x, head_out, rows, num_heads, d_head,
-                                                                                   head_idx);
+  if ((d_head & 7) == 0 && is_aligned16(x) && is_aligned16(head_out)) {
+    const int vec_d = d_head >> 3;
+    const std::size_t total = std::size_t(rows) * std::size_t(vec_d);
+    extract_moe_head_kernel<uint4><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(x), reinterpret_cast<uint4*>(head_out), rows, num_heads, vec_d, head_idx);
+  } else {
+    const std::size_t total = std::size_t(rows) * std::size_t(d_head);
+    extract_moe_head_kernel<__nv_bfloat16><<<blocks_for(total, k_block), k_block, 0, stream>>>(x, head_out, rows,
+                                                                                               num_heads, d_head,
+                                                                                               head_idx);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -986,9 +1025,17 @@ void scatter_moe_head_bf16(const __nv_bfloat16* head_in, __nv_bfloat16* out, int
   TELA_CHECK(head_in != nullptr && out != nullptr, "magi2::ops::scatter_moe_head_bf16: null pointer");
   TELA_CHECK(rows > 0 && num_heads > 0 && d_head > 0 && head_idx >= 0 && head_idx < num_heads,
              "magi2::ops::scatter_moe_head_bf16: invalid dims");
-  const std::size_t total = std::size_t(rows) * std::size_t(d_head);
-  scatter_moe_head_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(head_in, out, rows, num_heads,
-                                                                                   d_head, head_idx);
+  if ((d_head & 7) == 0 && is_aligned16(head_in) && is_aligned16(out)) {
+    const int vec_d = d_head >> 3;
+    const std::size_t total = std::size_t(rows) * std::size_t(vec_d);
+    scatter_moe_head_kernel<uint4><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(head_in), reinterpret_cast<uint4*>(out), rows, num_heads, vec_d, head_idx);
+  } else {
+    const std::size_t total = std::size_t(rows) * std::size_t(d_head);
+    scatter_moe_head_kernel<__nv_bfloat16><<<blocks_for(total, k_block), k_block, 0, stream>>>(head_in, out, rows,
+                                                                                               num_heads, d_head,
+                                                                                               head_idx);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

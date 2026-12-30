@@ -629,6 +629,114 @@ void test_time_patch_gate_permute_oracle(const GpuContext& ctx) {
       d_back, [] {});
 }
 
+void test_vec8_bf16_ops_parity(const GpuContext& ctx) {
+  TestRng rng(0x56454338ULL);
+  const __nv_bfloat16 zero_bf16 = tela::bf16::from_f32<__nv_bfloat16>(0.0f);
+
+  // 1. swiglu7_bf16: aligned vec8 vs unaligned (+1 elem offset) scalar must be bit-exact.
+  {
+    const int rows = 37;
+    const int inter = 256;
+    std::vector<__nv_bfloat16> h_in(std::size_t(rows) * std::size_t(2 * inter));
+    for (auto& v : h_in) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.uniform(-9.0, 9.0)));
+    std::vector<__nv_bfloat16> h_in_off(h_in.size() + 1u, zero_bf16);
+    std::memcpy(h_in_off.data() + 1, h_in.data(), h_in.size() * sizeof(__nv_bfloat16));
+
+    auto d_in = DeviceArray<__nv_bfloat16>::guarded(h_in.size(), 4096);
+    auto d_in_off = DeviceArray<__nv_bfloat16>::guarded(h_in_off.size(), 4096);
+    auto d_out_vec = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * inter, 4096);
+    auto d_out_off = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * inter + 1u, 4096);
+    d_in.upload(h_in);
+    d_in_off.upload(h_in_off);
+    d_out_vec.poison_nan();
+    d_out_off.poison_nan();
+
+    tela::magi2::ops::swiglu7_bf16(d_in.get(), d_out_vec.get(), rows, inter, ctx.stream.get());
+    tela::magi2::ops::swiglu7_bf16(d_in_off.get() + 1, d_out_off.get() + 1, rows, inter, ctx.stream.get());
+    ctx.sync();
+    d_out_vec.check_guards("swiglu_vec");
+    d_out_off.check_guards("swiglu_off");
+    const auto g_vec = d_out_vec.download();
+    const auto g_off = d_out_off.download();
+    TELA_TEST_CHECK(std::memcmp(g_vec.data(), g_off.data() + 1, g_vec.size() * sizeof(__nv_bfloat16)) == 0);
+  }
+
+  // 2. split_qkv_bf16: aligned vec8 vs unaligned scalar bit-exact.
+  {
+    const int rows = 29;
+    const int q_dim = 128;
+    const int kv_dim = 32;
+    const int stride = q_dim + 2 * kv_dim;
+    std::vector<__nv_bfloat16> h_qkv(std::size_t(rows) * stride);
+    for (auto& v : h_qkv) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.uniform(-9.0, 9.0)));
+    std::vector<__nv_bfloat16> h_qkv_off(h_qkv.size() + 1u, zero_bf16);
+    std::memcpy(h_qkv_off.data() + 1, h_qkv.data(), h_qkv.size() * sizeof(__nv_bfloat16));
+
+    auto d_qkv = DeviceArray<__nv_bfloat16>::guarded(h_qkv.size(), 4096);
+    auto d_qkv_off = DeviceArray<__nv_bfloat16>::guarded(h_qkv_off.size(), 4096);
+    auto d_q = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * q_dim, 4096);
+    auto d_k = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * kv_dim, 4096);
+    auto d_v = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * kv_dim, 4096);
+    auto d_qo = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * q_dim + 1u, 4096);
+    auto d_ko = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * kv_dim + 1u, 4096);
+    auto d_vo = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * kv_dim + 1u, 4096);
+    d_qkv.upload(h_qkv);
+    d_qkv_off.upload(h_qkv_off);
+
+    tela::magi2::ops::split_qkv_bf16(d_qkv.get(), d_q.get(), d_k.get(), d_v.get(), rows, q_dim, kv_dim, ctx.stream.get());
+    tela::magi2::ops::split_qkv_bf16(d_qkv_off.get() + 1, d_qo.get() + 1, d_ko.get() + 1, d_vo.get() + 1, rows, q_dim,
+                                     kv_dim, ctx.stream.get());
+    ctx.sync();
+    const auto gq = d_q.download();
+    const auto gk = d_k.download();
+    const auto gv = d_v.download();
+    const auto gqo = d_qo.download();
+    const auto gko = d_ko.download();
+    const auto gvo = d_vo.download();
+    TELA_TEST_CHECK(std::memcmp(gq.data(), gqo.data() + 1, gq.size() * sizeof(__nv_bfloat16)) == 0);
+    TELA_TEST_CHECK(std::memcmp(gk.data(), gko.data() + 1, gk.size() * sizeof(__nv_bfloat16)) == 0);
+    TELA_TEST_CHECK(std::memcmp(gv.data(), gvo.data() + 1, gv.size() * sizeof(__nv_bfloat16)) == 0);
+  }
+
+  // 3. extract_moe_head_bf16 & scatter_moe_head_bf16: aligned vec8 roundtrip + unaligned scalar parity.
+  {
+    const int rows = 31;
+    const int num_heads = 4;
+    const int d_head = 64;
+    const std::size_t full_n = std::size_t(rows) * num_heads * d_head;
+    std::vector<__nv_bfloat16> h_x(full_n);
+    for (auto& v : h_x) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.uniform(-9.0, 9.0)));
+    std::vector<__nv_bfloat16> h_x_off(full_n + 1u, zero_bf16);
+    std::memcpy(h_x_off.data() + 1, h_x.data(), full_n * sizeof(__nv_bfloat16));
+
+    auto d_x = DeviceArray<__nv_bfloat16>::guarded(full_n, 4096);
+    auto d_x_off = DeviceArray<__nv_bfloat16>::guarded(full_n + 1u, 4096);
+    auto d_h = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * d_head, 4096);
+    auto d_ho = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * d_head + 1u, 4096);
+    auto d_out = DeviceArray<__nv_bfloat16>::guarded(full_n, 4096);
+    auto d_out_off = DeviceArray<__nv_bfloat16>::guarded(full_n + 1u, 4096);
+    d_x.upload(h_x);
+    d_x_off.upload(h_x_off);
+
+    for (int h = 0; h < num_heads; ++h) {
+      tela::magi2::ops::extract_moe_head_bf16(d_x.get(), d_h.get(), rows, num_heads, d_head, h, ctx.stream.get());
+      tela::magi2::ops::scatter_moe_head_bf16(d_h.get(), d_out.get(), rows, num_heads, d_head, h, ctx.stream.get());
+      tela::magi2::ops::extract_moe_head_bf16(d_x_off.get() + 1, d_ho.get() + 1, rows, num_heads, d_head, h,
+                                              ctx.stream.get());
+      tela::magi2::ops::scatter_moe_head_bf16(d_ho.get() + 1, d_out_off.get() + 1, rows, num_heads, d_head, h,
+                                              ctx.stream.get());
+    }
+    ctx.sync();
+    d_out.check_guards("moe_out");
+    d_out_off.check_guards("moe_out_off");
+    const auto go = d_out.download();
+    const auto goo = d_out_off.download();
+    TELA_TEST_CHECK(std::memcmp(go.data(), h_x.data(), full_n * sizeof(__nv_bfloat16)) == 0);
+    TELA_TEST_CHECK(std::memcmp(goo.data() + 1, h_x.data(), full_n * sizeof(__nv_bfloat16)) == 0);
+  }
+  std::printf("vec8 bf16 ops (swiglu7, split_qkv, extract/scatter_moe_head): PASS (bit-exact vec8==scalar)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -639,6 +747,7 @@ int main() {
     test_mhc_oracle(ctx);
     test_rope96_oracle(ctx);
     test_time_patch_gate_permute_oracle(ctx);
+    test_vec8_bf16_ops_parity(ctx);
     vram.check_clean("magi2_mhc_patch_rope96_oracle");
     TELA_TEST_EQ(ledger_device_owned_bytes(), owned0);
     tela::cuda::memory_ledger().verify();

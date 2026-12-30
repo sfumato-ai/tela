@@ -1,5 +1,6 @@
 #include "models/magi2/dit.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/math.h"
@@ -35,6 +36,8 @@ namespace sw = seppia::weights;
 
 constexpr std::size_t k_align = 256u;
 constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
+constexpr std::size_t k_ring_headroom_bytes = std::size_t(1536) << 20;
+constexpr int k_max_ring_slots = 10;
 constexpr int k_token_chunk = 4096;
 constexpr int k_moe_token_chunk = 8192;
 constexpr float k_rms_eps = 1e-6f;
@@ -72,9 +75,11 @@ linear::ext::Weight slice_ext_weight(const linear::ext::Weight& w, int row_off, 
   linear::ext::Weight out = w;
   if (w.is_asym_w4a8) {
     TELA_CHECK(row_off >= 0 && rows > 0 && row_off + rows <= w.asym.rows, "magi2 dit: asym_w4a8 row slice out of range");
+    TELA_CHECK(linear::asym_w4a8::valid_bits_cols(w.asym.bits, w.asym.cols), "magi2 dit: invalid asym bits/cols");
     out.asym.rows = rows;
     if (w.asym.codes != nullptr) {
-      out.asym.codes = w.asym.codes + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.asym.cols / 2);
+      out.asym.codes =
+          w.asym.codes + static_cast<std::size_t>(row_off) * linear::asym_w4a8::packed_row_bytes(w.asym.cols, w.asym.bits);
       out.asym.s_rel =
           w.asym.s_rel + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.asym.cols / w.asym.group_size);
       out.asym.s_channel = w.asym.s_channel + static_cast<std::size_t>(row_off);
@@ -152,8 +157,9 @@ void run_mhc_pre_chunked(nn::Ctx& c, const __nv_bfloat16* s_cur, const float* pr
   }
 }
 
-int compute_ring_slots(const DitWeights& weights) noexcept {
+int min_ring_slots(const DitWeights& weights) noexcept {
   const Pieces& sp = weights.stream_pieces();
+  if (sp.copies.empty() || sp.slot_bytes == 0u) return 0;
   int slots = 2;
   for (int l = 0; l < weights.config().num_layers; ++l) {
     if (weights.config().is_moe_layer(l)) {
@@ -161,6 +167,73 @@ int compute_ring_slots(const DitWeights& weights) noexcept {
     }
   }
   return std::min(slots, static_cast<int>(sp.copies.size()));
+}
+
+int compute_ring_slots(const DitWeights& weights, int device, std::size_t scratch_growth,
+                       std::size_t ring_cap) noexcept {
+  const int min_slots = min_ring_slots(weights);
+  if (min_slots <= 0) return 0;
+  const Pieces& sp = weights.stream_pieces();
+  const int max_slots = std::min(k_max_ring_slots, static_cast<int>(sp.copies.size()));
+  if (max_slots <= min_slots) return min_slots;
+
+  const auto vinfo = cuda::try_device_vram_info(device);
+  if (!vinfo.has_value()) return min_slots;
+  std::size_t free_bytes = vinfo->free_bytes;
+  if (const auto dev_acct = cuda::memory_ledger().inspect({admission::ResourceKind::device, device});
+      dev_acct.has_value() && dev_acct->account.cap_bytes.has_value()) {
+    const std::size_t ledger_used = std::max(dev_acct->account.owned_bytes, dev_acct->account.observed_used_bytes);
+    const std::size_t ledger_avail = vram::sat_sub(*dev_acct->account.cap_bytes, ledger_used);
+    free_bytes = std::min(free_bytes, ledger_avail);
+  }
+  const std::size_t avail = vram::sat_add(free_bytes, ring_cap);
+  const std::size_t reserve = vram::sat_add(scratch_growth, k_ring_headroom_bytes);
+  std::size_t usable_for_ring = vram::sat_sub(avail, reserve);
+  if (const auto& explicit_budget = weights.options().vram_budget_bytes;
+      explicit_budget.has_value() && *explicit_budget > 0u) {
+    const std::size_t budget_rem = vram::sat_sub(*explicit_budget, weights.summary().vram_bytes);
+    usable_for_ring = std::min(usable_for_ring, budget_rem);
+  }
+  const std::size_t by_vram = usable_for_ring / sp.slot_bytes;
+  return static_cast<int>(
+      std::clamp<std::size_t>(by_vram, static_cast<std::size_t>(min_slots), static_cast<std::size_t>(max_slots)));
+}
+
+linear::ext::Weight prepare_dense_weight(nn::Ctx& c, const linear::ext::Weight& w, int total_rows, bool force_hoist,
+                                         cudaStream_t stream) {
+  if (!w.is_asym_w4a8 || (!force_hoist && total_rows <= k_token_chunk)) return w;
+  const std::size_t w_bytes =
+      checked::mul(static_cast<std::size_t>(w.asym.rows), static_cast<std::size_t>(w.asym.cols));
+  const nn::Workspace w_buf = c.alloc_ws(w_bytes);
+  if (!c.is_measuring()) {
+    linear::asym_w4a8::unpack_to_i8(w.asym.codes, w.asym.codebook, w.asym.s_rel,
+                                    static_cast<std::int8_t*>(w_buf.data), w.asym.rows, w.asym.cols, w.asym.group_size,
+                                    0, stream, w.asym.bits);
+  }
+  linear::ext::Weight hoisted{};
+  hoisted.is_asym_w4a8 = false;
+  hoisted.convrot_groupsize = w.asym.convrot_groupsize;
+  hoisted.dense.data = c.is_measuring() ? reinterpret_cast<const void*>(std::uintptr_t{0x1000}) : w_buf.data;
+  hoisted.dense.scales = w.asym.s_channel;
+  hoisted.dense.rows = w.asym.rows;
+  hoisted.dense.cols = w.asym.cols;
+  hoisted.dense.format = sw::QuantFormat::int8;
+  hoisted.dense.layout = sw::DenseLayout::row_major;
+  hoisted.dense.global_scale = 1.0f;
+  return hoisted;
+}
+
+int i8_quant_mode(const seppia::gpu::Facts& facts, const linear::ext::Weight& w, int m) noexcept {
+  const linear::ext::DensePath p = linear::ext::pick_dense_path(facts, w, m);
+  if (p == linear::ext::DensePath::int8_convrot) return linear::convrot::k_group_size;
+  if (p == linear::ext::DensePath::int8_plain) return 0;
+  return -1;
+}
+
+int pick_shared_i8_mode(int q0, int q1, int q2) noexcept {
+  if (q0 >= 0 && (q0 == q1 || q0 == q2)) return q0;
+  if (q1 >= 0 && q1 == q2) return q1;
+  return -1;
 }
 
 void run_single_lora(nn::Ctx& c, const std::vector<lora::Factors>& lf, const __nv_bfloat16* x, int rows, int cols,
@@ -177,17 +250,19 @@ void run_single_lora(nn::Ctx& c, const std::vector<lora::Factors>& lf, const __n
 void run_linear_chunked(nn::Ctx& c, const seppia::gpu::Facts& facts, const linear::ext::Weight& w,
                         const std::vector<lora::Factors>* lf, const __nv_bfloat16* x, int rows, int out_cols,
                         __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream) {
-  const int cols = w.is_asym_w4a8 ? w.asym.cols : w.dense.cols;
+  const auto hoist_scope = c.scope();
+  const linear::ext::Weight eff_w = prepare_dense_weight(c, w, rows, false, stream);
+  const int cols = eff_w.is_asym_w4a8 ? eff_w.asym.cols : eff_w.dense.cols;
   for (int r0 = 0; r0 < rows; r0 += k_token_chunk) {
     const int cnt = std::min(k_token_chunk, rows - r0);
     const __nv_bfloat16* xc = x ? (x + static_cast<std::size_t>(r0) * static_cast<std::size_t>(cols)) : nullptr;
     __nv_bfloat16* yc = y ? (y + static_cast<std::size_t>(r0) * static_cast<std::size_t>(out_cols)) : nullptr;
     {
       const auto scope = c.scope();
-      const std::size_t ws_b = linear::ext::workspace_bytes(facts, w, cnt);
+      const std::size_t ws_b = linear::ext::workspace_bytes(facts, eff_w, cnt);
       const nn::Workspace ws = c.alloc_ws(ws_b);
       if (!c.is_measuring()) {
-        linear::ext::multiply(facts, xc, cnt, w, yc, ws.data, ws.bytes, stream);
+        linear::ext::multiply(facts, xc, cnt, eff_w, yc, ws.data, ws.bytes, stream);
       }
     }
     if (lf && !lf->empty()) {
@@ -258,8 +333,43 @@ Arena prepare_lora_arena(std::size_t bytes) {
 }  // namespace
 
 Dit::~Dit() noexcept { release_all(); }
-Dit::Dit(Dit&&) noexcept = default;
-Dit& Dit::operator=(Dit&&) noexcept = default;
+
+Dit::Dit(Dit&& other) noexcept {
+  other.clear_ring();
+  *this = std::move(other);
+}
+
+Dit& Dit::operator=(Dit&& other) noexcept {
+  if (this == &other) return *this;
+  release_all();
+  other.clear_ring();
+  weights_ = std::move(other.weights_);
+  loaded_ = std::exchange(other.loaded_, false);
+  device_ = other.device_;
+  profile_ = other.profile_;
+  seppia_facts_ = other.seppia_facts_;
+  moe_cfg_ = other.moe_cfg_;
+  attn_dev_ = other.attn_dev_;
+  attn_path_ = other.attn_path_;
+  spark_path_ = other.spark_path_;
+  cuda_graph_mode_ = other.cuda_graph_mode_;
+  scratch_arena_ = std::move(other.scratch_arena_);
+  ring_arena_ = std::move(other.ring_arena_);
+  lora_arena_ = std::move(other.lora_arena_);
+  sigma_arena_ = std::move(other.sigma_arena_);
+  spark_perm_arena_ = std::move(other.spark_perm_arena_);
+  spark_perm_rows_ = std::exchange(other.spark_perm_rows_, 0);
+  ring_slots_ = std::exchange(other.ring_slots_, 0);
+  layer_loras_ = std::move(other.layer_loras_);
+  lora_generation_ = other.lora_generation_;
+  graph_ = std::exchange(other.graph_, nullptr);
+  graph_exec_ = std::exchange(other.graph_exec_, nullptr);
+  graph_key_ = std::move(other.graph_key_);
+  graph_captures_ = other.graph_captures_;
+  graph_replays_ = other.graph_replays_;
+  cancel_flag_ = other.cancel_flag_;
+  return *this;
+}
 
 void Dit::clear_graph() noexcept {
   if (graph_exec_) {
@@ -271,6 +381,11 @@ void Dit::clear_graph() noexcept {
     graph_ = nullptr;
   }
   graph_key_.reset();
+}
+
+void Dit::clear_ring() noexcept {
+  ring_.reset();
+  ring_key_.reset();
 }
 
 void Dit::ensure_sigma_slot() {
@@ -402,7 +517,11 @@ void Dit::set_cuda_graph(plan::CudaGraph mode) noexcept {
 
 bool Dit::rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_t stream) {
   TELA_CHECK(loaded_, "magi2 dit: rebudget called before load");
+  const gpu::DeviceGuard dg(device_);
+  if (stream) gpu::drain_teardown(stream);
   clear_graph();
+  clear_ring();
+  ring_slots_ = 0;
   ring_arena_.release();
   const bool changed = weights_.rebudget(new_vram_budget_bytes, stream);
   ensure_sigma_slot();
@@ -411,6 +530,8 @@ bool Dit::rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_
 
 void Dit::release_arenas() noexcept {
   clear_graph();
+  clear_ring();
+  ring_slots_ = 0;
   scratch_arena_.release();
   ring_arena_.release();
   lora_arena_.release();
@@ -499,16 +620,21 @@ std::size_t Dit::scratch_bytes(int total_rows, int valid_rows, std::array<int, 3
 std::size_t Dit::ring_bytes() const noexcept {
   if (!loaded_) return 0u;
   const Pieces& sp = weights_.stream_pieces();
-  if (sp.copies.empty()) return 0u;
-  const int slots = compute_ring_slots(weights_);
+  if (sp.copies.empty() || sp.slot_bytes == 0u) return 0u;
+  const int slots =
+      (ring_slots_ > 0) ? ring_slots_ : compute_ring_slots(weights_, device_, 0u, ring_arena_.capacity());
   return checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
 }
 
 std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
                                         bool spark_enabled) const {
   const std::size_t need_s = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled);
-  const std::size_t need_r = ring_bytes();
   const std::size_t ds = (need_s > scratch_arena_.capacity()) ? (need_s - scratch_arena_.capacity()) : 0u;
+  const Pieces& sp = weights_.stream_pieces();
+  if (sp.copies.empty() || sp.slot_bytes == 0u) return ds;
+  const int slots =
+      (ring_slots_ > 0) ? ring_slots_ : compute_ring_slots(weights_, device_, ds, ring_arena_.capacity());
+  const std::size_t need_r = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
   const std::size_t dr = (need_r > ring_arena_.capacity()) ? (need_r - ring_arena_.capacity()) : 0u;
   return checked::add(ds, dr);
 }
@@ -522,15 +648,34 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
     clear_graph();
     scratch_arena_.resize(need);
   }
-  const std::size_t ring_need = ring_bytes();
-  if (ring_need > 0 && ring_arena_.capacity() < ring_need) {
-    ring_arena_.resize(ring_need);
+  const Pieces& sp = weights_.stream_pieces();
+  if (sp.copies.empty() || sp.slot_bytes == 0u) {
+    clear_ring();
+    ring_slots_ = 0;
+    return;
   }
+  const int min_slots = min_ring_slots(weights_);
+  if (ring_slots_ >= min_slots &&
+      ring_arena_.capacity() >= checked::mul(sp.slot_bytes, static_cast<std::size_t>(ring_slots_))) {
+    return;
+  }
+  int slots = compute_ring_slots(weights_, device_, 0u, ring_arena_.capacity());
+  const std::size_t ring_need = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+  if (ring_arena_.capacity() < ring_need) {
+    clear_ring();
+    while (slots > min_slots &&
+           !ring_arena_.try_resize(checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots)))) {
+      --slots;
+    }
+    const std::size_t final_need = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+    if (ring_arena_.capacity() < final_need) {
+      ring_arena_.resize(final_need);
+    }
+  }
+  ring_slots_ = slots;
 }
 
-void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ring>* ring_owner,
-                          cudaStream_t stream) const {
-  Ring* ring = (ring_owner && *ring_owner) ? ring_owner->get() : nullptr;
+void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream) const {
   const Config& cfg = weights_.config();
   const int s = in.total_rows;
   const int valid = in.valid_rows;
@@ -688,8 +833,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
         {
           const auto prep_qkv_scope = c.scope();
           auto run_qkv_mod = [&](int m, int ro, int nm) {
-            const linear::ext::Weight wm =
+            const auto qkv_hoist_scope = c.scope();
+            const linear::ext::Weight wm_raw =
                 (m_attn == 1) ? aw.linear_qkv : slice_ext_weight(aw.linear_qkv, m * qkv_rows, qkv_rows, measuring);
+            const linear::ext::Weight wm = prepare_dense_weight(c, wm_raw, nm, false, stream);
             const std::vector<lora::Factors>& lf = ll.qkv[static_cast<std::size_t>(m)];
             for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
               const int cnt = std::min(k_token_chunk, nm - r0);
@@ -817,9 +964,15 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
         }
         if (!split_down) {
           for_each_modality(in.sizes, [&](int m, int ro, int nm) {
-            const linear::ext::Weight gu_w =
-                slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size, measuring);
-            const linear::ext::Weight dn_w = slice_ext_weight(mw_gu.down_proj, m * hidden, hidden, measuring);
+            const auto dense_hoist_scope = c.scope();
+            const linear::ext::Weight gu_w = prepare_dense_weight(
+                c,
+                slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size,
+                                 measuring),
+                nm, false, stream);
+            const linear::ext::Weight dn_w =
+                prepare_dense_weight(c, slice_ext_weight(mw_gu.down_proj, m * hidden, hidden, measuring), nm, false,
+                                     stream);
             const std::vector<lora::Factors>& gu_lf = ll.mm_gu[static_cast<std::size_t>(m)];
             const std::vector<lora::Factors>& dn_lf = ll.mm_dn[static_cast<std::size_t>(m)];
             for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
@@ -842,8 +995,12 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
         } else {
           auto act = c.alloc<__nv_bfloat16>(s, cfg.intermediate_size);
           for_each_modality(in.sizes, [&](int m, int ro, int nm) {
-            const linear::ext::Weight gu_w =
-                slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size, measuring);
+            const auto dense_hoist_scope = c.scope();
+            const linear::ext::Weight gu_w = prepare_dense_weight(
+                c,
+                slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size,
+                                 measuring),
+                nm, false, stream);
             const std::vector<lora::Factors>& gu_lf = ll.mm_gu[static_cast<std::size_t>(m)];
             for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
               const int cnt = std::min(k_token_chunk, nm - r0);
@@ -899,47 +1056,83 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
             });
           }
 
-          run_linear_chunked(c, seppia_facts_, mw.split_linear, &ll.split, x_norm.data, s, mid, split_out.data,
-                             sigma_dev, stream);
-
-          for (int r0 = 0; r0 < s; r0 += k_token_chunk) {
-            const int cnt = std::min(k_token_chunk, s - r0);
-            const auto sh_scope = c.scope();
-            auto sh_gu = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.shared_intermediate);
-            auto sh_act = c.alloc<__nv_bfloat16>(cnt, cfg.shared_intermediate);
-            const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r0) * hidden) : nullptr;
-            __nv_bfloat16* yc = branch_out.data ? (branch_out.data + std::size_t(r0) * hidden) : nullptr;
-            run_linear_chunked(c, seppia_facts_, mw.shared_gate_up_proj, &ll.shared_gu, xc, cnt,
-                               2 * cfg.shared_intermediate, sh_gu.data, sigma_dev, stream);
-            if (!measuring) tela::magi2::ops::swiglu7_bf16(sh_gu.data, sh_act.data, cnt, cfg.shared_intermediate, stream);
-            run_linear_chunked(c, seppia_facts_, mw.shared_down_proj, &ll.shared_dn, sh_act.data, cnt, hidden, yc,
-                               sigma_dev, stream);
-          }
+          const int active_modalities =
+              (in.sizes[0] > 0 ? 1 : 0) + (in.sizes[1] > 0 ? 1 : 0) + (in.sizes[2] > 0 ? 1 : 0);
+          const linear::ext::Weight split_w = prepare_dense_weight(c, mw.split_linear, s, true, stream);
+          const linear::ext::Weight sh_gu_w = prepare_dense_weight(c, mw.shared_gate_up_proj, s, true, stream);
+          const linear::ext::Weight sh_dn_w =
+              prepare_dense_weight(c, mw.shared_down_proj, s, active_modalities > 1, stream);
 
           for_each_modality(in.sizes, [&](int m, int ro, int nm) {
-            const linear::ext::Weight gu_w = slice_ext_weight(mw.modality_gate_up_proj, m * 2 * cfg.modality_intermediate,
-                                                              2 * cfg.modality_intermediate, measuring);
-            const linear::ext::Weight dn_w = slice_ext_weight(mw.modality_down_proj, m * hidden, hidden, measuring);
+            const auto mod_hoist_scope = c.scope();
+            const linear::ext::Weight md_gu_w = prepare_dense_weight(
+                c,
+                slice_ext_weight(mw.modality_gate_up_proj, m * 2 * cfg.modality_intermediate,
+                                 2 * cfg.modality_intermediate, measuring),
+                nm, true, stream);
+            const linear::ext::Weight md_dn_w =
+                prepare_dense_weight(c, slice_ext_weight(mw.modality_down_proj, m * hidden, hidden, measuring), nm,
+                                     false, stream);
             const std::vector<lora::Factors>& gu_lf = ll.mod_gu[static_cast<std::size_t>(m)];
             const std::vector<lora::Factors>& dn_lf = ll.mod_dn[static_cast<std::size_t>(m)];
+
             for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
               const int cnt = std::min(k_token_chunk, nm - r0);
               const int r = ro + r0;
-              const auto mod_scope = c.scope();
-              auto md_gu = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.modality_intermediate);
-              auto md_act = c.alloc<__nv_bfloat16>(cnt, cfg.modality_intermediate);
-              auto md_out = c.alloc<__nv_bfloat16>(cnt, hidden);
+              const auto chunk_scope = c.scope();
               const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
-              run_linear_chunked(c, seppia_facts_, gu_w, &gu_lf, xc, cnt, 2 * cfg.modality_intermediate, md_gu.data,
-                                 sigma_dev, stream);
-              if (!measuring) {
-                tela::magi2::ops::swiglu7_bf16(md_gu.data, md_act.data, cnt, cfg.modality_intermediate, stream);
+              __nv_bfloat16* yc = branch_out.data ? (branch_out.data + std::size_t(r) * hidden) : nullptr;
+              __nv_bfloat16* sc = split_out.data ? (split_out.data + std::size_t(r) * mid) : nullptr;
+
+              const int q_split = i8_quant_mode(seppia_facts_, split_w, cnt);
+              const int q_sh = i8_quant_mode(seppia_facts_, sh_gu_w, cnt);
+              const int q_md = i8_quant_mode(seppia_facts_, md_gu_w, cnt);
+              const int shared_q = pick_shared_i8_mode(q_split, q_sh, q_md);
+              const nn::Workspace xq_ws =
+                  c.alloc_ws(shared_q >= 0 ? linear::int8::coded_bytes(linear::Input::plain, cnt, hidden) : 0u);
+              linear::Coded x_coded{};
+              if (!measuring && shared_q >= 0) {
+                x_coded = linear::ext::quantize_i8(xc, cnt, hidden, shared_q, xq_ws.data, xq_ws.bytes, stream);
               }
-              run_linear_chunked(c, seppia_facts_, dn_w, &dn_lf, md_act.data, cnt, hidden, md_out.data, sigma_dev,
-                                 stream);
-              if (!measuring) {
-                norm::add_inplace(branch_out.data + std::size_t(r) * hidden, md_out.data,
-                                  static_cast<std::size_t>(cnt) * hidden, stream);
+
+              auto run_x_proj = [&](const linear::ext::Weight& w_eff, int q_mode,
+                                    const std::vector<lora::Factors>* lf, int out_cols, __nv_bfloat16* dst) {
+                if (shared_q >= 0 && q_mode == shared_q) {
+                  if (!measuring) linear::ext::multiply_i8(x_coded, w_eff, dst, stream);
+                  if (lf && !lf->empty()) run_single_lora(c, *lf, xc, cnt, hidden, out_cols, dst, sigma_dev, stream);
+                } else {
+                  run_linear_chunked(c, seppia_facts_, w_eff, lf, xc, cnt, out_cols, dst, sigma_dev, stream);
+                }
+              };
+
+              run_x_proj(split_w, q_split, &ll.split, mid, sc);
+
+              {
+                const auto sh_scope = c.scope();
+                auto sh_gu = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.shared_intermediate);
+                auto sh_act = c.alloc<__nv_bfloat16>(cnt, cfg.shared_intermediate);
+                run_x_proj(sh_gu_w, q_sh, &ll.shared_gu, 2 * cfg.shared_intermediate, sh_gu.data);
+                if (!measuring) {
+                  tela::magi2::ops::swiglu7_bf16(sh_gu.data, sh_act.data, cnt, cfg.shared_intermediate, stream);
+                }
+                run_linear_chunked(c, seppia_facts_, sh_dn_w, &ll.shared_dn, sh_act.data, cnt, hidden, yc, sigma_dev,
+                                   stream);
+              }
+
+              {
+                const auto mod_scope = c.scope();
+                auto md_gu = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.modality_intermediate);
+                auto md_act = c.alloc<__nv_bfloat16>(cnt, cfg.modality_intermediate);
+                auto md_out = c.alloc<__nv_bfloat16>(cnt, hidden);
+                run_x_proj(md_gu_w, q_md, &gu_lf, 2 * cfg.modality_intermediate, md_gu.data);
+                if (!measuring) {
+                  tela::magi2::ops::swiglu7_bf16(md_gu.data, md_act.data, cnt, cfg.modality_intermediate, stream);
+                }
+                run_linear_chunked(c, seppia_facts_, md_dn_w, &dn_lf, md_act.data, cnt, hidden, md_out.data, sigma_dev,
+                                   stream);
+                if (!measuring) {
+                  norm::add_inplace(yc, md_out.data, static_cast<std::size_t>(cnt) * hidden, stream);
+                }
               }
             }
           });
@@ -1129,16 +1322,19 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
           }
         }
 
-        for (int r0 = 0; r0 < s; r0 += k_token_chunk) {
-          const int cnt = std::min(k_token_chunk, s - r0);
-          const auto merge_scope = c.scope();
-          auto merge_c = c.alloc<__nv_bfloat16>(cnt, hidden);
-          const __nv_bfloat16* rc = routed_heads.data ? (routed_heads.data + std::size_t(r0) * mid) : nullptr;
-          run_linear_chunked(c, seppia_facts_, mw_merge.merge_linear, &ll.merge, rc, cnt, hidden, merge_c.data,
-                             sigma_dev, stream);
-          if (!measuring) {
-            norm::add_inplace(branch_out.data + std::size_t(r0) * hidden, merge_c.data,
-                              static_cast<std::size_t>(cnt) * hidden, stream);
+        {
+          const auto merge_hoist_scope = c.scope();
+          const linear::ext::Weight merge_w = prepare_dense_weight(c, mw_merge.merge_linear, s, false, stream);
+          for (int r0 = 0; r0 < s; r0 += k_token_chunk) {
+            const int cnt = std::min(k_token_chunk, s - r0);
+            const auto merge_scope = c.scope();
+            auto merge_c = c.alloc<__nv_bfloat16>(cnt, hidden);
+            const __nv_bfloat16* rc = routed_heads.data ? (routed_heads.data + std::size_t(r0) * mid) : nullptr;
+            run_linear_chunked(c, seppia_facts_, merge_w, &ll.merge, rc, cnt, hidden, merge_c.data, sigma_dev, stream);
+            if (!measuring) {
+              norm::add_inplace(branch_out.data + std::size_t(r0) * hidden, merge_c.data,
+                                static_cast<std::size_t>(cnt) * hidden, stream);
+            }
           }
         }
         if (split_mlp) mlp_lease.release();
@@ -1150,10 +1346,6 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
     }
 
     attn_lease.release();
-  }
-
-  if (!measuring && ring_owner && *ring_owner) {
-    ring_owner->reset();
   }
 
   {
@@ -1277,19 +1469,32 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   }
 
   const Pieces& sp = weights_.stream_pieces();
-  const int slots = compute_ring_slots(weights_);
+  const int slots = (ring_slots_ > 0) ? ring_slots_ : min_ring_slots(weights_);
   const std::size_t need_ring = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
   TELA_CHECK(ring_arena_.capacity() >= need_ring, "magi2 dit: ring workspace undersized");
 
-  std::unique_ptr<Ring> ring;
+  RingKey rkey{};
+  rkey.pieces_ptr = reinterpret_cast<std::uintptr_t>(&sp);
+  rkey.arena_ptr = reinterpret_cast<std::uintptr_t>(ring_arena_.at(0));
+  rkey.slots = slots;
+  rkey.slot_bytes = sp.slot_bytes;
+  rkey.piece_count = sp.copies.size();
+  rkey.tier_layout_hash = weights_.tier_layout_hash();
+  rkey.uploader_ptr = reinterpret_cast<std::uintptr_t>(weights_.uploader());
+  rkey.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
   try {
-    ring = std::make_unique<Ring>(sp, slots, ring_arena_.at(0), stream, weights_.uploader());
-    ring->prefetch();
+    if (ring_ && ring_key_.has_value() && *ring_key_ == rkey) {
+      ring_->reset(stream);
+    } else {
+      clear_ring();
+      ring_ = std::make_unique<Ring>(sp, slots, ring_arena_.at(0), stream, weights_.uploader());
+      ring_key_ = rkey;
+    }
+    ring_->prefetch();
     nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
-    execute_forward(ctx, in, &ring, stream);
-    ring.reset();
+    execute_forward(ctx, in, ring_.get(), stream);
   } catch (...) {
-    ring.reset();
+    clear_ring();
     gpu::drain_teardown(stream);
     throw;
   }

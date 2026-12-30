@@ -615,9 +615,14 @@ void test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(const fs::path&
       bad_vid.guide_width = 1;
       bad_vid.guide_height = 1;
       bad_vid.prompt = "hi";
-      const std::string verr = check::error_of([&] { (void)pipe->render(bad_vid, stream, nullptr, nullptr); });
-      require(verr.find("video references") != std::string::npos,
-              "unsupported video ref must fail fast before encode/sample, got: " + verr);
+      const std::string verr_fps = check::error_of([&] { (void)pipe->render(bad_vid, stream, nullptr, nullptr); });
+      require(verr_fps.find("invalid reference video dimensions or fps") != std::string::npos,
+              "zero-fps video ref must fail fast before encode/sample, got: " + verr_fps);
+
+      bad_vid.guide_fps = 24.0f;
+      const std::string verr_vae = check::error_of([&] { (void)pipe->render(bad_vid, stream, nullptr, nullptr); });
+      require(verr_vae.find("--video-vae") != std::string::npos,
+              "video ref without --video-vae must fail fast before encode/sample, got: " + verr_vae);
 
       tela_inputs bad_aud{};
       float dummy_pcm[2] = {0.0f, 0.0f};
@@ -627,8 +632,8 @@ void test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(const fs::path&
       bad_aud.audio_channels = 2;
       bad_aud.prompt = "hi";
       const std::string aerr = check::error_of([&] { (void)pipe->render(bad_aud, stream, nullptr, nullptr); });
-      require(aerr.find("audio references") != std::string::npos,
-              "unsupported audio ref must fail fast before encode/sample, got: " + aerr);
+      require(aerr.find("audio references") != std::string::npos && aerr.find("--audio-vae") != std::string::npos,
+              "audio ref without --audio-vae must fail fast before encode/sample, got: " + aerr);
     }
 
     engine::Options bad_dev = good;
@@ -712,6 +717,61 @@ void test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(const fs::path&
     const auto [s2_v, s2_a] = download_outputs(in, cfg, stream);
     require(rel_l2(s2_v, ref_v) <= 1e-4 && rel_l2(s2_a, ref_a) <= 1e-4,
             "consecutive streamed pass must match Tier-0 resident");
+
+    // Stream switch & destroy regression: RingKey must include stream_ptr so destroying s1
+    // before forwarding on s2 rebuilds Ring cleanly instead of recording on destroyed s1.
+    {
+      {
+        gpu::Stream s1(true);
+        stream_dit.forward(in.view(0.6f), s1);
+        CUDA_CHECK(cudaStreamSynchronize(s1));
+      }
+      gpu::Stream s2(true);
+      stream_dit.forward(in.view(0.6f), s2);
+      const auto [sw_v, sw_a] = download_outputs(in, cfg, s2);
+      require(rel_l2(sw_v, ref_v) <= 1e-4 && rel_l2(sw_a, ref_a) <= 1e-4,
+              "stream switch after destroying prior stream must match Tier-0 resident");
+    }
+
+    // Tight admission::Ledger::Budget VRAM ceiling step-down + explicit vram_budget_bytes clamp.
+    {
+      Dit capped_dit;
+      WeightLoadOptions lo_cap{};
+      lo_cap.vram_budget_bytes = std::size_t(0);
+      lo_cap.host_pin_budget_bytes = std::size_t(512) << 20;
+      capped_dit.load(base_ckpt, lo_cap, prof, stream);
+      const std::size_t slot_b = capped_dit.weights().stream_pieces().slot_bytes;
+      require(slot_b > 0u && capped_dit.weights().stream_pieces().copies.size() > 2u,
+              "tight-budget test requires > 2 streamed pieces");
+
+      const std::size_t scratch_need = capped_dit.scratch_bytes(in.total_rows, in.valid_rows, in.sizes, false);
+      const std::array<admission::Resource, 1> dev0_res{admission::Resource{admission::ResourceKind::device, 0}};
+      cuda::memory_ledger().refresh(cuda::observe_memory, false, dev0_res);
+      const auto dev_acct = cuda::memory_ledger().inspect(dev0_res[0]);
+      const std::size_t owned =
+          dev_acct.has_value() ? std::max(dev_acct->account.owned_bytes, dev_acct->account.observed_used_bytes) : 0u;
+      const std::size_t margin = std::min<std::size_t>(slot_b / 2u, std::size_t(4) << 20);
+      const std::size_t tight_cap = owned + scratch_need + 2u * slot_b + margin;
+      {
+        const admission::Ledger::Budget tight_vram(
+            cuda::memory_ledger(),
+            {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::device, 0}, 0, tight_cap}});
+        capped_dit.prepare_workspace(in.total_rows, in.valid_rows, in.sizes, false);
+        require(capped_dit.ring_bytes() == 2u * slot_b,
+                "prepare_workspace must step down ring_slots to min_slots=2 under tight Ledger VRAM cap");
+        capped_dit.forward(in.view(0.6f), stream);
+        const auto [cv, ca] = download_outputs(in, cfg, stream);
+        require(rel_l2(cv, ref_v) <= 1e-4 && rel_l2(ca, ref_a) <= 1e-4,
+                "tight Ledger VRAM cap forward must match Tier-0 resident");
+      }
+
+      // Explicit positive vram_budget_bytes must clamp ring slots to min_slots when budget is tight.
+      require(capped_dit.rebudget(slot_b, stream), "rebudget to explicit tight positive budget");
+      const std::size_t slot_b2 = capped_dit.weights().stream_pieces().slot_bytes;
+      require(slot_b2 > 0u && capped_dit.ring_bytes() == 2u * slot_b2,
+              "explicit positive vram_budget_bytes must clamp ring_bytes to min_slots=2");
+      capped_dit.release_all();
+    }
 
     stream_dit.free_vram(stream);
     (void)stream_dit.rebudget(std::size_t(1024) << 20, stream);

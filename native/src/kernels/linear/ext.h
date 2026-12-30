@@ -42,6 +42,11 @@ inline bool supports_dense(const seppia::gpu::Facts& facts, const Weight& w, int
 
 std::size_t workspace_bytes(const seppia::gpu::Facts& facts, const Weight& w, int m) noexcept;
 
+Coded quantize_i8(const __nv_bfloat16* x, int m, int cols, int convrot_groupsize, void* workspace,
+                  std::size_t workspace_bytes, cudaStream_t stream);
+
+void multiply_i8(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
+
 void multiply(const seppia::gpu::Facts& facts, const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y,
               void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
 
