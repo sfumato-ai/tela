@@ -1273,10 +1273,12 @@ void test_mini_qwen35_vision_and_mrope(GpuContext& ctx) {
     TELA_TEST_EQ(enc->config().vision.head_dim, 72);
     TELA_TEST_EQ(enc->config().vision.pos_grid, v_pos_grid);
 
-    const std::array<tela::qwen35::ImageRef, 1> imgs_a = {{{img_a.data(), 64, 64, 2, 4, 4}}};
-    const std::array<tela::qwen35::ImageRef, 1> imgs_b = {{{img_b.data(), 64, 64, 2, 4, 4}}};
+    const std::array<tela::qwen35::ImageRef, 1> imgs_a = {{{img_a.data(), 64, 64, 2, 4, 4, nullptr}}};
+    const std::array<tela::qwen35::ImageRef, 1> imgs_b = {{{img_b.data(), 64, 64, 2, 4, 4, nullptr}}};
+    const std::array<tela::qwen35::ImageRef, 1> imgs_ab = {{{img_a.data(), 64, 64, 2, 4, 4, img_b.data()}}};
     tela::qwen35::EncodeRequest er_a{ids, tap0, false, imgs_a, pos_t, pos_h, pos_w};
     tela::qwen35::EncodeRequest er_b{ids, tap0, false, imgs_b, pos_t, pos_h, pos_w};
+    tela::qwen35::EncodeRequest er_ab{ids, tap0, false, imgs_ab, pos_t, pos_h, pos_w};
 
     // Warm up once, then measure steady-state zero-leak eviction.
     const auto out_a = enc->encode(er_a, ctx.stream.get());
@@ -1284,18 +1286,29 @@ void test_mini_qwen35_vision_and_mrope(GpuContext& ctx) {
     VramScope vram;
     const auto out_b = enc->encode(er_b, ctx.stream.get());
     enc->evict();
+    const auto out_ab = enc->encode(er_ab, ctx.stream.get());
+    enc->evict();
     TELA_TEST_EQ(enc->vram_bytes(), 0u);
     vram.check_clean("mini_qwen35_vision_eviction");
 
     TELA_TEST_EQ(out_a.tokens, static_cast<int>(ids.size()));
     TELA_TEST_EQ(out_b.tokens, static_cast<int>(ids.size()));
+    TELA_TEST_EQ(out_ab.tokens, static_cast<int>(ids.size()));
     for (__nv_bfloat16 v : out_a.taps[0]) TELA_TEST_CHECK(std::isfinite(__bfloat162float(v)));
     for (__nv_bfloat16 v : out_b.taps[0]) TELA_TEST_CHECK(std::isfinite(__bfloat162float(v)));
+    for (__nv_bfloat16 v : out_ab.taps[0]) TELA_TEST_CHECK(std::isfinite(__bfloat162float(v)));
     std::vector<double> ref_a(out_a.taps[0].size());
-    for (std::size_t i = 0; i < ref_a.size(); ++i) ref_a[i] = to_f64(out_a.taps[0][i]);
+    std::vector<double> ref_b(out_b.taps[0].size());
+    for (std::size_t i = 0; i < ref_a.size(); ++i) {
+      ref_a[i] = to_f64(out_a.taps[0][i]);
+      ref_b[i] = to_f64(out_b.taps[0][i]);
+    }
     const double diff_ab = rel_l2(out_b.taps[0], ref_a);
-    std::printf("mini_qwen35 vision + 3D M-RoPE: img_a vs img_b rel_l2=%.4f\n", diff_ab);
-    TELA_TEST_CHECK(diff_ab > 0.01);
+    const double diff_pair_a = rel_l2(out_ab.taps[0], ref_a);
+    const double diff_pair_b = rel_l2(out_ab.taps[0], ref_b);
+    std::printf("mini_qwen35 vision + 3D M-RoPE: img_a vs img_b=%.4f, pair(a,b) vs a=%.4f, vs b=%.4f\n", diff_ab,
+                diff_pair_a, diff_pair_b);
+    TELA_TEST_CHECK(diff_ab > 0.01 && diff_pair_a > 0.01 && diff_pair_b > 0.01);
   }
 }
 

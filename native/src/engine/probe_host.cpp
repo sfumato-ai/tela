@@ -121,6 +121,13 @@ fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::Mode
   return parse::resolve_model(spec, "diffusion_models", roots, "upscaler", true, emit_log);
 }
 
+bool codec_gazer_available() {
+  for (const Family& f : families()) {
+    if (f.gazer_available && f.gazer_available()) return true;
+  }
+  return false;
+}
+
 RefModSummary build_refmod(const RefModBuild& req) {
   fs::path checkpoint;
   fs::path models_dir;

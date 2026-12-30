@@ -20,6 +20,7 @@
 #include "gpu/memory_plan.h"
 #include "gpu/profile.h"
 #include "models/h3/adaln_prune.h"
+#include "models/h3/codecopsd.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit_spectral.h"
@@ -475,7 +476,96 @@ bool has_any_key(const Safetensors& st, std::initializer_list<std::string_view> 
   return std::any_of(keys.begin(), keys.end(), [&](std::string_view k) { return st.has(k); });
 }
 
-void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& dit_progress, int packed_rows, int steps) {
+class PipelineObserver final : public model::StepObserver {
+ public:
+  explicit PipelineObserver(ProgressRelay& relay) noexcept : relay_(relay) {}
+
+  bool should_cancel() const noexcept override {
+    return relay_.cancel != nullptr && relay_.cancel->load(std::memory_order_acquire);
+  }
+
+  void on_block(const model::BlockEvent& event) override {
+    if (should_cancel()) throw std::runtime_error("render cancelled");
+    if (!relay_.fn) return;
+    tela_progress_event progress = relay_.base;
+    progress.stage = TELA_STAGE_BLOCK;
+    progress.step = event.step;
+    progress.steps = event.total_steps;
+    progress.block = event.block;
+    progress.blocks = event.total_blocks;
+    progress.cuda_stream = event.cuda_stream;
+    relay_.fn(relay_.ctx, &progress);
+  }
+
+  model::StepAction on_step_x0(const model::StepEvent& event) override {
+    if (should_cancel()) return model::StepAction::abort;
+    if (!relay_.fn) return model::StepAction::continue_;
+    relay_.base.dit_ms = (relay_.base.dit_ms < 0.0 ? 0.0 : relay_.base.dit_ms) + event.step_ms;
+    tela_progress_event progress = relay_.base;
+    progress.stage = TELA_STAGE_STEP_X0;
+    progress.step = event.step;
+    progress.steps = event.total_steps;
+    progress.video_t = event.video_t;
+    progress.video_h = event.video_h;
+    progress.video_w = event.video_w;
+    progress.stage_ms = event.step_ms;
+    progress.denoised = event.video_x0;
+    progress.is_device = event.is_device ? 1 : 0;
+    progress.cuda_stream = event.cuda_stream;
+    auto* stream = static_cast<cudaStream_t>(event.cuda_stream);
+    if (!relay_.tae && relay_.try_upgrade_tae) {
+      relay_.tae = relay_.try_upgrade_tae(relay_.upgrade_ctx);
+      if (relay_.tae) relay_.try_upgrade_tae = nullptr;
+    }
+    if (relay_.tae && event.video_x0 && event.video_t > 0 && event.video_h > 0 && event.video_w > 0) {
+      try {
+        const tae::DecodeOptions opts{.allow_cuda_graph = relay_.tae_allow_graph,
+                                      .max_vram_bytes = relay_.tae_vram_budget};
+        const tae::VideoResult vr = relay_.tae->decode_video(event.video_x0, event.is_device, event.video_t,
+                                                             event.video_h, event.video_w, relay_.tae_fps, stream,
+                                                             opts);
+        if (vr.rgb && vr.frame_count > 0 && vr.width > 0 && vr.height > 0) {
+          const int mid = vr.frame_count / 2;
+          const std::size_t fbytes = std::size_t(vr.width) * std::size_t(vr.height) * 3;
+          progress.decoded_rgb = vr.rgb + std::size_t(mid) * fbytes;
+          progress.decoded_w = vr.width;
+          progress.decoded_h = vr.height;
+          if (relay_.tae_view) {
+            if (relay_.tae_view_mu) {
+              std::lock_guard<std::mutex> lk(*relay_.tae_view_mu);
+              *relay_.tae_view = {.rgb = vr.rgb, .frame_count = vr.frame_count, .width = vr.width,
+                                  .height = vr.height, .fps = vr.fps};
+            } else {
+              *relay_.tae_view = {.rgb = vr.rgb, .frame_count = vr.frame_count, .width = vr.width,
+                                  .height = vr.height, .fps = vr.fps};
+            }
+          }
+        }
+      } catch (const std::exception& err) {
+        log("preview", std::format("disabling TAE preview for this render: {}", err.what()));
+        if (stream) gpu::drain_teardown(stream);
+        if (relay_.tae_view) {
+          if (relay_.tae_view_mu) {
+            std::lock_guard<std::mutex> lk(*relay_.tae_view_mu);
+            *relay_.tae_view = {};
+          } else {
+            *relay_.tae_view = {};
+          }
+        }
+        relay_.tae->release_gpu();
+        relay_.tae = nullptr;
+      }
+    }
+    relay_.fn(relay_.ctx, &progress);
+    return model::StepAction::continue_;
+  }
+
+ private:
+  ProgressRelay& relay_;
+};
+
+void attach_dit_observer(model::Model& model, RenderState& s, PipelineObserver& dit_observer, int packed_rows,
+                         int steps) {
   if (!s.relay.fn && !s.relay.cancel) return;
   auto& b = s.relay.base;
   b.steps = steps, b.frames = vae::Decoder::output_frames(s.request.video_t);
@@ -483,66 +573,7 @@ void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& d
   b.video_t = s.request.video_t, b.video_h = s.request.video_h, b.video_w = s.request.video_w;
   b.packed_rows = packed_rows, b.resident_blocks = model.resident_blocks, b.stream_bytes = streamed_bytes(model);
   s.relay.emit(TELA_STAGE_SAMPLE_START);
-  dit_progress.ctx = &s.relay;
-  dit_progress.on_block = [](void* ctx, int step, int steps_, int block, int blocks, cudaStream_t st) {
-    auto* r = static_cast<ProgressRelay*>(ctx);
-    if (r->cancel && r->cancel->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
-    if (!r->fn) return;
-    tela_progress_event ev = r->base;
-    ev.stage = TELA_STAGE_BLOCK, ev.step = step, ev.steps = steps_, ev.block = block, ev.blocks = blocks, ev.cuda_stream = st;
-    r->fn(r->ctx, &ev);
-  };
-  dit_progress.on_step_x0 = [](void* ctx, int step, int steps_, const float* denoised, bool is_device,
-                               int vt, int vh, int vw, double step_ms, cudaStream_t st) {
-    auto* r = static_cast<ProgressRelay*>(ctx);
-    if (r->cancel && r->cancel->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
-    if (!r->fn) return;
-    r->base.dit_ms = (r->base.dit_ms < 0.0 ? 0.0 : r->base.dit_ms) + step_ms;
-    tela_progress_event ev = r->base;
-    ev.stage = TELA_STAGE_STEP_X0, ev.step = step, ev.steps = steps_, ev.video_t = vt, ev.video_h = vh, ev.video_w = vw;
-    ev.stage_ms = step_ms, ev.denoised = denoised, ev.is_device = is_device ? 1 : 0, ev.cuda_stream = st;
-    if (!r->tae && r->try_upgrade_tae) {
-      r->tae = r->try_upgrade_tae(r->upgrade_ctx);
-      if (r->tae) r->try_upgrade_tae = nullptr;
-    }
-    if (r->tae && denoised && vt > 0 && vh > 0 && vw > 0) {
-      try {
-        const tae::DecodeOptions opts{.allow_cuda_graph = r->tae_allow_graph, .max_vram_bytes = r->tae_vram_budget};
-        const tae::VideoResult vr = r->tae->decode_video(denoised, is_device, vt, vh, vw, r->tae_fps, st, opts);
-        if (vr.rgb && vr.frame_count > 0 && vr.width > 0 && vr.height > 0) {
-          const int mid = vr.frame_count / 2;
-          const std::size_t fbytes = std::size_t(vr.width) * std::size_t(vr.height) * 3;
-          ev.decoded_rgb = vr.rgb + std::size_t(mid) * fbytes;
-          ev.decoded_w = vr.width, ev.decoded_h = vr.height;
-          if (r->tae_view) {
-            if (r->tae_view_mu) {
-              std::lock_guard<std::mutex> lk(*r->tae_view_mu);
-              *r->tae_view = {.rgb = vr.rgb, .frame_count = vr.frame_count, .width = vr.width,
-                              .height = vr.height, .fps = vr.fps};
-            } else {
-              *r->tae_view = {.rgb = vr.rgb, .frame_count = vr.frame_count, .width = vr.width,
-                              .height = vr.height, .fps = vr.fps};
-            }
-          }
-        }
-      } catch (const std::exception& err) {
-        log("preview", std::format("disabling TAE preview for this render: {}", err.what()));
-        if (st) gpu::drain_teardown(st);
-        if (r->tae_view) {
-          if (r->tae_view_mu) {
-            std::lock_guard<std::mutex> lk(*r->tae_view_mu);
-            *r->tae_view = {};
-          } else {
-            *r->tae_view = {};
-          }
-        }
-        r->tae->release_gpu();
-        r->tae = nullptr;
-      }
-    }
-    r->fn(r->ctx, &ev);
-  };
-  model.progress = &dit_progress;
+  model.observer = &dit_observer;
 }
 
 void emit_summary(const model::Model& model, const tela_inputs& in, RenderState& s, const engine::Decoded& decoded,
@@ -1246,8 +1277,8 @@ class H3Pipeline final : public engine::Pipeline {
 
   model::Result run_dit(RenderState& s, const tela_inputs& in, cudaStream_t stream, engine::RenderResult& out) {
     auto mark = Clock::now();
-    model::Progress dit_progress{};
-    ScopeGuard detach_progress{[&] { model_.progress = nullptr; }};
+    PipelineObserver dit_observer(s.relay);
+    ScopeGuard detach_observer{[&] { model_.observer = nullptr; }};
     std::unique_ptr<model::hessian::Capture> hessian_cap;
     if (!options_.capture_hessians.empty()) {
       model::hessian::CaptureConfig hcfg{
@@ -1321,7 +1352,8 @@ class H3Pipeline final : public engine::Pipeline {
         base_req.stop_after_step + 1 < int(prog_sigmas.size()))
       prog_sigmas = prog_sigmas.first(std::size_t(base_req.stop_after_step + 1));
     const int base_nfes = prog_sigmas.size() >= 2 ? model::nfe_count(base_req.sampler, prog_sigmas) : 1;
-    attach_dit_progress(model_, s, dit_progress, s.wplan.is_windowed() ? s.ctx_windows[0].layout.rows : s.request.layout.rows,
+    attach_dit_observer(model_, s, dit_observer,
+                        s.wplan.is_windowed() ? s.ctx_windows[0].layout.rows : s.request.layout.rows,
                         s.wplan.is_windowed() ? int(s.ctx_windows.size()) * base_nfes : base_nfes);
     mark = Clock::now();
     model::Result dit_res =
@@ -1754,6 +1786,7 @@ const engine::Family& family() {
       .decode_latents = &decode_latents,
       .build_refmod = &build_refmod,
       .guide_decode_scale = &guide_decode_scale,
+      .gazer_available = &engine::has_codec_gazer,
   };
   return k_h3_family;
 }

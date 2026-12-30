@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/cuda_raii.h"
 #include "core/ring.h"
+#include "plan/types.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -13,7 +14,7 @@
 
 namespace tela::plan {
 
-std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes) noexcept;
+std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes, int device = -1) noexcept;
 void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream);
 void forecast_x0_gpu(const float* prev, const float* prev2, float* out, std::size_t count, float alpha,
                      cudaStream_t stream);
@@ -30,6 +31,7 @@ class ReuseCache {
 
   void prepare(int blocks, int reusable_rows, int heads, int head_dim, int hidden, void* slot_device,
                cudaStream_t compute);
+  void sync() const;
   void release() noexcept;
 
   __nv_bfloat16* acquire_store(int block, cudaStream_t compute);
@@ -45,11 +47,15 @@ class ReuseCache {
   std::size_t host_bytes() const { return pinned_ ? pinned_->size() : 0; }
   cudaStream_t copy_stream() const { return copy_.get(); }
   std::size_t copy_bytes() const { return copy_bytes_; }
+  int device() const noexcept { return device_; }
+  int blocks() const noexcept { return blocks_; }
+  int reusable_rows() const noexcept { return reusable_rows_; }
   int heads() const noexcept { return heads_; }
   int head_dim() const noexcept { return head_dim_; }
   int hidden() const noexcept { return hidden_; }
 
  private:
+  int device_ = 0;
   std::unique_ptr<Pinned> pinned_;
   gpu::Stream copy_;
   gpu::Event ready_;
@@ -57,6 +63,7 @@ class ReuseCache {
   gpu::Event step_sync_;
   std::byte* slot_ = nullptr;
   int blocks_ = 0;
+  int reusable_rows_ = 0;
   int heads_ = 0;
   int head_dim_ = 0;
   int hidden_ = 0;
@@ -81,6 +88,7 @@ class ReblockCache {
   void store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute);
   void load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute);
   std::size_t host_bytes() const noexcept { return pinned_ ? pinned_->size() : 0; }
+  int device() const noexcept { return device_; }
   void sync() const;
   void release() noexcept;
 
@@ -88,6 +96,7 @@ class ReblockCache {
   void* slot(int block) const { return pinned_->data() + std::size_t(block) * slot_stride_; }
   void issue_prefetch_unlocked(int block);
 
+  int device_ = 0;
   std::unique_ptr<Pinned> pinned_;
   std::vector<int> cached_step_;
   Arena dev_stage_;
@@ -101,4 +110,4 @@ class ReblockCache {
   bool d2h_pending_ = false;
 };
 
-}
+}  // namespace tela::plan

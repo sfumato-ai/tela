@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/window.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/dit.h"
 
@@ -43,19 +44,9 @@ plan::Settings effective_step_attention(const StepCacheCheck& check, const plan:
 plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention,
                                         bool log_disable = false, bool has_sigma_lora = false);
 
-struct PinSpan {
-  int begin = 0;
-  int end = 0;
+using PinSpan = window::PinSpan;
 
-  bool empty() const noexcept { return end <= begin; }
-  int len() const noexcept { return end - begin; }
-  bool operator==(const PinSpan&) const noexcept = default;
-};
-
-inline PinSpan carry_span(int held, int carry) noexcept {
-  const int n = std::clamp(carry, 0, held);
-  return {held - n, held};
-}
+inline PinSpan carry_span(int held, int carry) noexcept { return window::carry_span(held, carry); }
 
 struct ContextWindow {
   layout::Layout layout;

@@ -226,6 +226,7 @@ struct Family {
   DecodeSummary (*decode_latents)(const DecodeBuild& req) = nullptr;
   RefModSummary (*build_refmod)(const RefModBuild& req) = nullptr;
   ClipScale (*guide_decode_scale)(const Options& opts, double ref_mp, int out_w, int out_h) = nullptr;
+  bool (*gazer_available)() = nullptr;
 };
 
 std::span<const Family> families();

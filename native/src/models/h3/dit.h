@@ -12,7 +12,9 @@
 #include "lora/lora.h"
 #include "models/h3/ref_lora.h"
 #include "models/common/guidance.h"
+#include "models/common/observer.h"
 #include "models/common/sampler.h"
+#include "models/common/window.h"
 #include "models/h3/config.h"
 #include "models/common/spectral.h"
 #include "models/h3/step_head.h"
@@ -49,11 +51,7 @@ inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidde
 inline constexpr float k_visual_pin = 0.999f;
 
 inline float pinned_video_timestep(float prefix_noise_aug, float sigma_v, float default_pin = k_visual_pin) noexcept {
-  const float sv = std::max(sigma_v, 1e-6f);
-  const float t_v = 1.f - sv;
-  if (!(prefix_noise_aug > 0.f)) return std::max(t_v, default_pin);
-  const float sigma_pin = std::min(prefix_noise_aug, sv);
-  return std::max(t_v, std::min(default_pin, 1.f - sigma_pin));
+  return window::pinned_video_timestep(prefix_noise_aug, sigma_v, default_pin);
 }
 
 struct DitGraphCache;
@@ -300,13 +298,6 @@ struct Buffers {
   __nv_bfloat16* control_c = nullptr;
 };
 
-struct Progress {
-  void* ctx = nullptr;
-  void (*on_block)(void* ctx, int step, int steps, int block, int blocks, cudaStream_t stream) = nullptr;
-  void (*on_step_x0)(void* ctx, int step, int steps, const float* denoised, bool is_device,
-                     int video_t, int video_h, int video_w, double step_ms, cudaStream_t stream) = nullptr;
-};
-
 struct Model {
   gpu::Profile profile;
   Heap heap;
@@ -320,7 +311,7 @@ struct Model {
   int resident_blocks = block_count;
   int branch_resident_blocks = block_count;
   std::vector<lora::Factors> branch_rebase_buf;
-  Progress* progress = nullptr;
+  StepObserver* observer = nullptr;
   hessian::Capture* hessian_capture = nullptr;
   Pieces stream_pieces;
   std::unique_ptr<Pinned> refiner_pinned;

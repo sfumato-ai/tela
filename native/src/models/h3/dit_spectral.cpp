@@ -682,7 +682,7 @@ void Trace::grow_lcm(int step, std::pair<int, int> next, const float* step_noise
   run.hist_reset = step + 1;
 }
 
-void Trace::advance(int step, detail::StepHistory& hist, const float* step_noise, cudaStream_t stream) {
+void Trace::advance(int step, const detail::StepHistory& hist, const float* step_noise, cudaStream_t stream) {
   Run& run = *run_;
   const int steps = int(request_->sigmas.size()) - 1;
   std::pair<int, int> next{run.h, run.w};
@@ -701,8 +701,6 @@ void Trace::advance(int step, detail::StepHistory& hist, const float* step_noise
     return;
   }
   step_video(step, hist, step_noise, stream);
-  if (step + 1 < steps && history_count(request_->sampler) > 0)
-    hist.push(model_->buffers.denoised, model_->buffers.latents.floats, stream);
   if (grows) {
     grow(step, next, stream);
     bind_size(stream);

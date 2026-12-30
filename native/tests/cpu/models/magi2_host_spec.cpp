@@ -2,6 +2,7 @@
 #include "core/json.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "kernels/moe/types.h"
 #include "lora/types.h"
 #include "models/common/fit.h"
 #include "models/common/quant_meta.h"
@@ -10,6 +11,7 @@
 #include "models/magi2/options.h"
 #include "models/magi2/prompt.h"
 #include "models/magi2/quant_policy.h"
+#include "models/magi2/ref_media.h"
 #include "models/magi2/schedule.h"
 #include "text/tokenizer.h"
 
@@ -68,6 +70,7 @@ std::string build_qwen35_bpe_json() {
            {{"id", 260}, {"content", "<|vision_start|>"}, {"special", true}},
            {{"id", 261}, {"content", "<|vision_end|>"}, {"special", true}},
            {{"id", 262}, {"content", "<|image_pad|>"}, {"special", true}},
+           {{"id", 263}, {"content", "<|video_pad|>"}, {"special", true}},
        })},
       {"normalizer", nullptr},
       {"pre_tokenizer",
@@ -1063,6 +1066,203 @@ void test_ref2v_prep_multimodal_prompt_and_perm() {
   std::printf("PASS magi2_host_spec: prepare_reference_image + smart_resize + multimodal prompt + perm ok\n");
 }
 
+void test_ref_media_and_video_audio_prompt() {
+  // 1. area_resize & sample_frame_indices & smart_resize_video_pixels.
+  {
+    const auto [w1, h1] = m2::area_resize(1920, 1080);
+    check::require((w1 % 16) == 0 && (h1 % 16) == 0 && w1 * h1 <= m2::k_ref_video_max_pixels,
+                   "area_resize(1920, 1080) must fit 896x512 on 16px grid");
+    check::require(w1 == 896 && h1 == 512, "area_resize(1920, 1080) expected 896x512");
+    const auto [w2, h2] = m2::area_resize(512, 896);
+    check::require(w2 == 512 && h2 == 896, "area_resize(512, 896) should preserve exact grid");
+    check::require(!check::error_of([] { (void)m2::area_resize(8, 8); }).empty(),
+                   "area_resize smaller than one 16x16 cell must throw");
+
+    const std::vector<int> idx25 = m2::sample_frame_indices(50, 25.0, 12.5);
+    check::require(idx25.size() == 25 && idx25.front() == 0 && idx25.back() == 48,
+                   "sample_frame_indices(50 @ 25fps -> 12.5fps) mismatch");
+    const std::vector<int> idx_cap = m2::sample_frame_indices(1000, 25.0, 12.5, 30.0);
+    check::require(idx_cap.size() == 375, "sample_frame_indices must cap at 30 s (375 frames @ 12.5 fps)");
+    const std::vector<int> idx_mf = m2::sample_frame_indices(100, 25.0, 12.5, 30.0, 5);
+    check::require(idx_mf.size() == 5, "sample_frame_indices max_frames cap mismatch");
+
+    const auto [vh, vw] = m2::smart_resize_video_pixels(20, 1080, 1920);
+    check::require((vh % 32) == 0 && (vw % 32) == 0 && double(20) * double(vh) * double(vw) <= m2::k_qwen_video_max_pixels,
+                   "smart_resize_video_pixels must cap t_bar*h_bar*w_bar <= max_pixels");
+    const auto [sh, sw] = m2::smart_resize_video_pixels(2, 32, 32);
+    check::require(double(2) * double(sh) * double(sw) >= m2::k_qwen_video_min_pixels,
+                   "smart_resize_video_pixels must upscale tiny clips >= min_pixels");
+  }
+
+  // 2. prepare_reference_video & prepare_qwen_video.
+  {
+    const int src_f = 60, src_w = 64, src_h = 48;
+    std::vector<std::uint8_t> rgb(static_cast<std::size_t>(src_f) * src_w * src_h * 3u);
+    for (int f = 0; f < src_f; ++f) {
+      std::fill_n(rgb.data() + static_cast<std::size_t>(f) * src_w * src_h * 3u,
+                  static_cast<std::size_t>(src_w) * src_h * 3u, static_cast<std::uint8_t>(10 + f * 3));
+    }
+    const m2::PreparedRefVideo pv = m2::prepare_reference_video(rgb.data(), src_f, src_w, src_h, 25.0);
+    check::require((pv.frames - 1) % 4 == 0 && pv.frames == 33, "prepare_reference_video must pad 30 frames to 33 (4k+1)");
+    check::require(pv.width == 64 && pv.height == 48, "prepare_reference_video small 16px-aligned dims preserved");
+    const std::size_t fbytes = static_cast<std::size_t>(pv.width) * pv.height * 3u;
+    check::require(std::memcmp(pv.rgb.data() + 29u * fbytes, pv.rgb.data() + 32u * fbytes, fbytes) == 0,
+                   "prepare_reference_video padding must repeat last sampled frame");
+
+    const m2::PreparedQwenVideo qv = m2::prepare_qwen_video(rgb.data(), src_f, src_w, src_h, 25.0);
+    check::require(qv.frames == 5 && qv.grid_t == 3 && qv.pair_timestamps.size() == 3,
+                   "prepare_qwen_video 2.4s @ 2fps -> 5 frames, 3 pairs (odd tail duplicated)");
+    check::require(std::abs(qv.pair_timestamps[0] - 0.25f) < 1e-4f &&
+                       std::abs(qv.pair_timestamps[1] - 1.25f) < 1e-4f &&
+                       std::abs(qv.pair_timestamps[2] - 2.0f) < 1e-4f,
+                   "prepare_qwen_video pair timestamps mismatch");
+  }
+
+  // 3. prepare_reference_audio: mono->stereo, 48k->44.1k resample, -31 dB RMS attenuation, NaN/short reject.
+  {
+    const int n48 = 48000 * 3;
+    std::vector<float> loud_mono(static_cast<std::size_t>(n48));
+    for (int i = 0; i < n48; ++i) {
+      loud_mono[static_cast<std::size_t>(i)] = std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 48000.0);
+    }
+    const m2::PreparedRefAudio pa = m2::prepare_reference_audio(loud_mono.data(), n48, 1, 48000);
+    check::require(pa.sample_rate == 44100 && std::abs(pa.sample_frames - 44100 * 3) <= 4,
+                   "prepare_reference_audio 48k->44.1k frame count mismatch");
+    check::require(pa.stereo_s2.size() == static_cast<std::size_t>(pa.sample_frames) * 2u, "stereo size mismatch");
+    double ss = 0.0;
+    for (int i = 0; i < pa.sample_frames; ++i) {
+      const float l = pa.stereo_s2[static_cast<std::size_t>(i) * 2u + 0u];
+      const float r = pa.stereo_s2[static_cast<std::size_t>(i) * 2u + 1u];
+      check::require(std::abs(l - r) < 1e-6f, "mono duplicate must yield identical L/R channels");
+      ss += double(l) * double(l) + double(r) * double(r);
+    }
+    const double rms_db = 20.0 * std::log10(std::sqrt(ss / double(pa.stereo_s2.size())));
+    check::require(std::abs(rms_db - m2::k_ref_audio_max_db) < 0.05,
+                   "loud audio must be attenuated to -31.0 dB RMS (got " + std::to_string(rms_db) + ")");
+
+    std::vector<float> quiet_stereo(4096u * 2u, 0.005f);
+    const m2::PreparedRefAudio pq = m2::prepare_reference_audio(quiet_stereo.data(), 4096, 2, 44100);
+    check::require(std::abs(pq.stereo_s2[0] - 0.005f) < 1e-6f, "quiet audio below -31 dB must not be boosted");
+
+    std::vector<float> tiny(512, 0.1f);
+    check::require(!check::error_of([&] { (void)m2::prepare_reference_audio(tiny.data(), 512, 1, 44100); }).empty(),
+                   "audio < 1024 samples must throw");
+    std::vector<float> bad(2048, 0.1f);
+    bad[100] = std::numeric_limits<float>::quiet_NaN();
+    check::require(!check::error_of([&] { (void)m2::prepare_reference_audio(bad.data(), 2048, 1, 44100); }).empty(),
+                   "NaN audio must throw");
+  }
+
+  // 4. validate_ref_limits.
+  {
+    const std::array<double, 1> ok_v = {5.0};
+    const std::array<double, 1> ok_a = {3.0};
+    m2::validate_ref_limits(m2::RefLimitsInput{2, ok_v, ok_a, ok_a});
+    const std::array<double, 1> short_v = {1.5};
+    check::require(!check::error_of([&] { m2::validate_ref_limits(m2::RefLimitsInput{0, short_v, {}, {}}); }).empty(),
+                   "video < 2s must fail limits");
+    const std::array<double, 1> long_a = {31.0};
+    check::require(!check::error_of([&] { m2::validate_ref_limits(m2::RefLimitsInput{0, {}, long_a, long_a}); }).empty(),
+                   "audio > 30s must fail limits");
+    const std::array<double, 3> sum_v = {25.0, 25.0, 15.0};
+    check::require(!check::error_of([&] { m2::validate_ref_limits(m2::RefLimitsInput{0, sum_v, {}, {}}); }).empty(),
+                   "total videos > 60s must fail limits");
+    const std::array<double, 1> tiny_paired = {0.01};
+    check::require(!check::error_of([&] { m2::validate_ref_limits(m2::RefLimitsInput{0, ok_v, {}, tiny_paired}); }).empty(),
+                   "paired audio < 1024/44100s must fail limits");
+  }
+
+  // 5. Multimodal video + image + audio tokenization (<t seconds> + <|video_pad|> + 3D M-RoPE) + paired coords.
+  {
+    const seppia::text::Tokenizer tok = seppia::text::Tokenizer::from_json(build_qwen35_bpe_json());
+    const std::array<m2::RefSlot, 3> slots = {{
+        {m2::RefKind::image, 4, 4, {}},
+        {m2::RefKind::video, 6, 4, {0.25f, 1.25f}},
+        {m2::RefKind::audio, 0, 0, {}},
+    }};
+    const m2::TokenizedPrompt tp = m2::tokenize_multimodal_prompt(tok, "\nab", slots, 2);
+    check::require(tp.vision_spans.size() == 3, "expected 1 image + 2 video pair spans");
+    check::require(tp.vision_spans[0].kind == m2::RefKind::image && tp.vision_spans[0].image_index == 0,
+                   "span 0 must be image 0");
+    check::require(tp.vision_spans[1].kind == m2::RefKind::video && tp.vision_spans[1].image_index == 0 &&
+                       tp.vision_spans[1].pair_index == 0,
+                   "span 1 must be video 0 pair 0");
+    check::require(tp.vision_spans[2].kind == m2::RefKind::video && tp.vision_spans[2].image_index == 0 &&
+                       tp.vision_spans[2].pair_index == 1,
+                   "span 2 must be video 0 pair 1");
+    for (int s = 1; s <= 2; ++s) {
+      const m2::VisionSpan& sp = tp.vision_spans[static_cast<std::size_t>(s)];
+      check::require(tp.ids[static_cast<std::size_t>(sp.token_offset - 1)] == 260, "video pair missing <|vision_start|>");
+      check::require(tp.ids[static_cast<std::size_t>(sp.token_offset + 6)] == 261, "video pair missing <|vision_end|>");
+      const std::int32_t p0 = tp.pos_t[static_cast<std::size_t>(sp.token_offset - 1)] + 1;
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 2; ++c) {
+          const std::size_t idx = static_cast<std::size_t>(sp.token_offset + r * 2 + c);
+          check::require(tp.ids[idx] == 263, "video pair token must be <|video_pad|>");
+          check::require(tp.pos_t[idx] == p0 && tp.pos_h[idx] == p0 + r && tp.pos_w[idx] == p0 + c,
+                         "video pair 3D M-RoPE mismatch");
+        }
+      }
+      const std::size_t after = static_cast<std::size_t>(sp.token_offset + 6);
+      check::require(tp.pos_t[after] == p0 + 3 && tp.pos_h[after] == p0 + 3 && tp.pos_w[after] == p0 + 3,
+                     "video pair end must advance cur_pos by max(1, mh, mw) = 3");
+    }
+    const std::string decoded = tok.decode(tp.ids);
+    check::require(decoded.find("<0.2 seconds>") != std::string::npos || decoded.find("<0.3 seconds>") != std::string::npos,
+                   "video pair 0 timestamp missing in prompt");
+    check::require(decoded.find("<1.2 seconds>") != std::string::npos || decoded.find("<1.3 seconds>") != std::string::npos,
+                   "video pair 1 timestamp missing in prompt");
+    check::require(decoded.find("ref_3 / audio_1: ") != std::string::npos, "audio ref slot label missing");
+    check::require(decoded.find(m2::audio_placeholder()) != std::string::npos, "audio placeholder missing");
+
+    // Paired video+audio coords must share identical text_pos group and start clock t0.
+    m2::RefCoordSpecs specs{};
+    specs.audio_lengths = {10, 12};
+    specs.audio_parents = {-1, 0};
+    specs.video_thw = {{3, 2, 2}};
+    const std::vector<m2::RopeCoord> coords = m2::build_multimodal_coords({2, 2, 2}, 12.5, 8, 4, specs);
+    const std::size_t off_a_standalone = 8 + 8 + 4;
+    const std::size_t off_a_paired = off_a_standalone + 10;
+    const std::size_t off_vid = off_a_paired + 12;
+    check::require(coords[off_a_paired].text_pos == coords[off_vid].text_pos,
+                   "paired audio and video ref must share text_pos group");
+    check::require(coords[off_a_standalone].text_pos != coords[off_vid].text_pos,
+                   "standalone audio must have its own text_pos group");
+    check::require(coords[off_a_paired].t > coords[off_vid].t &&
+                       std::abs((coords[off_a_paired].t - coords[off_vid].t) -
+                                float(0.5 / m2::k_audio_latent_fps_rope * m2::k_time_pos_fps)) < 1e-4f,
+                   "paired audio t[0] must align to video t0 + 0.5*step");
+
+    // 6. Overflow, aspect-ratio, and non-finite timestamp edge-case regressions (BUG #2/#3/#4).
+    const std::vector<int> clamped_idx = m2::sample_frame_indices(10, 1e-9, 1e12, 30.0, 4);
+    check::require(clamped_idx.size() == 4u && clamped_idx.front() >= 0 && clamped_idx.back() < 10,
+                   "sample_frame_indices must clamp huge target_fps safely to max_frames");
+    check::require(!check::error_of([&] { (void)m2::smart_resize_video_pixels(4, 1, 300, 16, 2, 2); }).empty(),
+                   "smart_resize_video_pixels must reject 1x300 aspect ratio > 200 before upscaling");
+    check::require(
+        !check::error_of([&] { (void)m2::smart_resize_video_pixels(4, 32, 32, 1 << 20, 2, 1 << 12); }).empty(),
+        "smart_resize_video_pixels must reject factor overflow");
+
+    const std::vector<float> tiny_hi_sr(4096u, 0.05f);
+    check::require(
+        !check::error_of([&] { (void)m2::prepare_reference_audio(tiny_hi_sr.data(), 4096, 1, 200000000); }).empty(),
+        "huge sample_rate must not overflow max_src and must fail cleanly on too-short resampled audio");
+
+    const std::vector<std::uint8_t> one_frame(64u * 64u * 3u, 80u);
+    const m2::PreparedQwenVideo q1 = m2::prepare_qwen_video(one_frame.data(), 1, 64, 64, 24.0, 16, 2, 2);
+    check::require(q1.frames == 2 && q1.grid_t == 1 && q1.pair_timestamps.size() == 1u,
+                   "single-frame Qwen video must duplicate cleanly after sampling");
+
+    const std::array<m2::RefSlot, 1> nan_ts = {{{m2::RefKind::video, 4, 4, {std::numeric_limits<float>::quiet_NaN()}}}};
+    check::require(!check::error_of([&] { (void)m2::tokenize_multimodal_prompt(tok, "\nab", nan_ts, 2); }).empty(),
+                   "NaN video timestamp must be rejected");
+    const std::array<m2::RefSlot, 1> neg_ts = {{{m2::RefKind::video, 4, 4, {-0.5f}}}};
+    check::require(!check::error_of([&] { (void)m2::tokenize_multimodal_prompt(tok, "\nab", neg_ts, 2); }).empty(),
+                   "negative video timestamp must be rejected");
+  }
+  std::printf("PASS magi2_host_spec: ref_media + video/audio multimodal prompt + paired coords ok\n");
+}
+
 void test_rba_nvfp4_and_convrot_w4a4_config(const fs::path& dir) {
   auto write_min_magi2_st = [](const fs::path& path, const std::vector<std::pair<std::string, TensorView>>& extra,
                                std::span<const std::pair<std::string, std::string>> meta = {}) {
@@ -1389,6 +1589,106 @@ void test_w3a8_config_and_stride_spec(const fs::path& dir) {
   std::printf("PASS magi2_host_spec: w3a8_int8 config validation + stride invariants ok\n");
 }
 
+void test_w4a8_tile_path_dispatch_matrix() {
+  using tela::kernels::moe::k_w4a8_m128_3stage_smem_bytes;
+  using tela::kernels::moe::k_w4a8_m128_min_k;
+  using tela::kernels::moe::k_w4a8_m128_tile_rows;
+  using tela::kernels::moe::k_w4a8_tile_path_count;
+  using tela::kernels::moe::pick_w4a8_tile_path;
+  using tela::kernels::moe::W4A8TilePath;
+
+  std::array<int, k_w4a8_tile_path_count> hit_count{};
+  const std::array<int, 4> ccs = {80, 86, 89, 120};
+  const std::array<std::size_t, 3> smems = {49152u, k_w4a8_m128_3stage_smem_bytes, 101376u};
+  const std::array<int, 4> k_dims = {256, 512, k_w4a8_m128_min_k, 2048};
+  const std::array<int, 3> tile_rows_set = {32, 64, 128};
+  const std::array<int, 7> avg_targets = {0, 32, 63, 64, 96, 128, 512};
+  constexpr int k_top_k = 8;
+  constexpr int k_experts = 256;
+
+  for (int cc : ccs) {
+    for (std::size_t smem : smems) {
+      for (int k_dim : k_dims) {
+        for (int tr : tile_rows_set) {
+          for (int avg : avg_targets) {
+            const int tokens = (avg * k_experts) / k_top_k;
+            const W4A8TilePath got = pick_w4a8_tile_path(tokens, k_top_k, k_experts, k_dim, cc, smem, tr);
+            const bool want_m128 = (cc >= 86 && smem >= k_w4a8_m128_3stage_smem_bytes && k_dim >= k_w4a8_m128_min_k &&
+                                    tr >= k_w4a8_m128_tile_rows / 2 && avg >= k_w4a8_m128_tile_rows / 2);
+            const W4A8TilePath expected = want_m128 ? W4A8TilePath::m128_3stage : W4A8TilePath::m64_2stage;
+            check::require(got == expected, "pick_w4a8_tile_path mismatch");
+            ++hit_count[static_cast<std::size_t>(got)];
+          }
+        }
+      }
+    }
+  }
+
+  // MAGI-2 production shapes: up (K=512) -> m64_2stage; down (K=2048) -> m128_3stage; small route_tile_rows -> m64.
+  check::require(pick_w4a8_tile_path(8192, 8, 256, 512, 89, 101376u, 128) == W4A8TilePath::m64_2stage,
+                 "K=512 up must pick m64_2stage");
+  check::require(pick_w4a8_tile_path(8192, 8, 256, 2048, 89, 101376u, 128) == W4A8TilePath::m128_3stage,
+                 "K=2048 down must pick m128_3stage");
+  check::require(pick_w4a8_tile_path(128, 8, 4, 2048, 89, 101376u, 32) == W4A8TilePath::m64_2stage,
+                 "route_tile_rows=32 must pick m64_2stage");
+
+  // Degenerate / invalid counts must always fall back cleanly to m64_2stage without division by zero.
+  check::require(pick_w4a8_tile_path(0, 8, 256, 2048, 89, 101376u) == W4A8TilePath::m64_2stage, "tokens=0");
+  check::require(pick_w4a8_tile_path(-16, 8, 256, 2048, 89, 101376u) == W4A8TilePath::m64_2stage, "tokens<0");
+  check::require(pick_w4a8_tile_path(8192, 0, 256, 2048, 89, 101376u) == W4A8TilePath::m64_2stage, "top_k=0");
+  check::require(pick_w4a8_tile_path(8192, 8, 0, 2048, 89, 101376u) == W4A8TilePath::m64_2stage, "experts=0");
+  check::require(pick_w4a8_tile_path(8192, 8, 256, 0, 89, 101376u) == W4A8TilePath::m64_2stage, "k_dim=0");
+  check::require(pick_w4a8_tile_path(8192, 8, 256, 2048, 89, k_w4a8_m128_3stage_smem_bytes - 1u) ==
+                     W4A8TilePath::m64_2stage,
+                 "smem below threshold");
+
+  for (std::size_t i = 0; i < k_w4a8_tile_path_count; ++i) {
+    check::require(hit_count[i] > 0, "every W4A8TilePath enumerator must be exercised");
+  }
+  std::printf("PASS magi2_host_spec: pick_w4a8_tile_path matrix ok (m64=%d, m128=%d)\n", hit_count[0], hit_count[1]);
+}
+
+void test_pick_moe_token_chunk() {
+  const m2::Config cfg = m2::Config::magi2_482b();
+  const std::size_t per_asym = m2::moe_scratch_bytes_per_token(cfg, false);
+  const std::size_t per_rot = m2::moe_scratch_bytes_per_token(cfg, true);
+  check::require(per_asym > 0u && per_rot > per_asym, "non-asym convrot scratch per token must exceed asym");
+
+  // Small / zero sequence lengths clamp to k_min_moe_token_chunk.
+  check::require(m2::pick_moe_token_chunk(0, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
+                 "total_rows=0");
+  check::require(m2::pick_moe_token_chunk(4096, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
+                 "total_rows<min");
+  check::require(m2::pick_moe_token_chunk(60000, cfg, 0u, false) == m2::k_min_moe_token_chunk, "usable=0");
+
+  // Monotonicity with usable VRAM and clamping to [min, min(total_rows, max)].
+  const std::array<std::size_t, 6> budgets = {
+      0u, std::size_t(1) << 30, std::size_t(4) << 30, std::size_t(8) << 30, std::size_t(16) << 30,
+      std::size_t(32) << 30,
+  };
+  int prev = 0;
+  for (std::size_t b : budgets) {
+    const int c = m2::pick_moe_token_chunk(60000, cfg, b, false);
+    check::require(c >= m2::k_min_moe_token_chunk && c <= m2::k_max_moe_token_chunk, "chunk range");
+    check::require(c % m2::k_moe_token_chunk_align == 0, "chunk alignment");
+    check::require(c >= prev, "chunk must be monotonic in usable VRAM");
+    prev = c;
+  }
+  check::require(prev == m2::k_max_moe_token_chunk, "32 GiB usable must reach max chunk");
+
+  // Exact total_rows cap when total_rows lies in (min, max).
+  check::require(m2::pick_moe_token_chunk(13579, cfg, std::size_t(32) << 30, false) == 13579,
+                 "chunk must not exceed total_rows");
+
+  // Extra non-asym convrot scratch reduces chunk under an intermediate budget.
+  const std::size_t mid_budget = per_asym * 16384u * 4u;
+  const int c_asym = m2::pick_moe_token_chunk(60000, cfg, mid_budget, false);
+  const int c_rot = m2::pick_moe_token_chunk(60000, cfg, mid_budget, true);
+  check::require(c_asym == 16384 && c_rot < c_asym, "non-asym convrot extra scratch must shrink chunk");
+
+  std::printf("PASS magi2_host_spec: pick_moe_token_chunk ok (per_asym=%zuB, per_rot=%zuB)\n", per_asym, per_rot);
+}
+
 }  // namespace
 
 int main() {
@@ -1402,7 +1702,10 @@ int main() {
     test_quant_policy_hessian_and_atomic_commit(tmp.dir);
     test_sidecarless_2d_router_and_override(tmp.dir);
     test_ref2v_prep_multimodal_prompt_and_perm();
+    test_ref_media_and_video_audio_prompt();
     test_rba_nvfp4_and_convrot_w4a4_config(tmp.dir);
     test_w3a8_config_and_stride_spec(tmp.dir);
+    test_w4a8_tile_path_dispatch_matrix();
+    test_pick_moe_token_chunk();
   });
 }

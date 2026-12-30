@@ -8,6 +8,12 @@
 
 namespace tela::magi2::ops {
 
+void rms_norm_skinny_proj_bf16_to_f32(const __nv_bfloat16* x, const float* weight, const float* bias, float* out,
+                                      int rows, int cols, int out_cols, float eps, cudaStream_t stream);
+
+void bf16_skinny_proj_to_f32(const __nv_bfloat16* x, const float* weight, const float* bias, float* out, int rows,
+                             int cols, int out_cols, cudaStream_t stream);
+
 void mhc_pre(const __nv_bfloat16* s, const float* h_logits, __nv_bfloat16* h_post, __nv_bfloat16* h_res,
              __nv_bfloat16* inp, int tokens, int width, cudaStream_t stream);
 
@@ -19,11 +25,9 @@ void compute_fourier_rope96(const float* coords, float* rope, int rows, bool mul
 void apply_rope96(const __nv_bfloat16* x, const float* rope, __nv_bfloat16* out, int rows, int heads, int head_dim,
                   cudaStream_t stream);
 
-void apply_rope96_f32_to_bf16(const float* x, const float* rope, __nv_bfloat16* out, int rows, int heads, int head_dim,
-                              cudaStream_t stream);
-
-void apply_rope96_scatter_f32_to_bf16(const float* x, const float* rope, const std::int32_t* perm, __nv_bfloat16* out,
-                                      int rows, int total_rows, int heads, int head_dim, cudaStream_t stream);
+void rms_norm_rope96_scatter_bf16(const __nv_bfloat16* x, const float* norm_weight, const float* rope,
+                                  const std::int32_t* perm, __nv_bfloat16* out, int rows, int total_rows, int heads,
+                                  int head_dim, float eps, cudaStream_t stream);
 
 void overwrite_time_embed(__nv_bfloat16* hidden, const float* raw_t, int total_rows, int valid_rows, int width,
                           cudaStream_t stream, const std::int32_t* perm = nullptr);
@@ -37,6 +41,10 @@ void unpatchify_video(const float* src_rows, float* latent_cthw, int channels, i
 void mul_attn_gate(const __nv_bfloat16* attn_out, const float* gate_logits, __nv_bfloat16* out, int rows, int heads,
                    int head_dim, cudaStream_t stream);
 
+void modality_permute_mul_attn_gate_bf16(const __nv_bfloat16* attn_out, const std::int32_t* perm,
+                                         const float* gate_logits, __nv_bfloat16* out, int rows, int src_rows,
+                                         int heads, int head_dim, cudaStream_t stream);
+
 void modality_permute_bf16(const __nv_bfloat16* src, const std::int32_t* perm, __nv_bfloat16* dst, int rows,
                            int src_rows, int cols, cudaStream_t stream);
 
@@ -49,14 +57,14 @@ void scatter_rows_bf16(const __nv_bfloat16* src, const std::int32_t* perm, __nv_
 void ear_denorm_f32(const float* latents, const float* mean, const float* std_dev, float* out, int steps, int dim,
                     cudaStream_t stream);
 
+void ear_split_mean_norm_f32(const float* src_t2c, const float* mean, const float* std_dev, float* out_tc, int steps,
+                             int dim, cudaStream_t stream);
+
 void ear_rope32_attn_f32(const float* qkv, float* out, int steps, int heads, int head_dim, cudaStream_t stream);
 
 void ear_glu_silu_f32(const float* in, float* out, int rows, int dim, cudaStream_t stream);
 
 void ear_interleaved_to_planar_f32(const float* src_tc, float* dst_ct, int frames, int channels, cudaStream_t stream);
-
-void rms_norm_f32_out(const __nv_bfloat16* x, const float* weight, int rows, int cols, float eps, float* out,
-                      cudaStream_t stream);
 
 void swiglu7_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, int inter, cudaStream_t stream);
 
@@ -65,8 +73,6 @@ void split_qkv_bf16(const __nv_bfloat16* qkv, __nv_bfloat16* q, __nv_bfloat16* k
 
 void add_bias_f32_to_bf16(const float* src, const float* bias, __nv_bfloat16* dst, int rows, int cols,
                           cudaStream_t stream);
-
-void add_bias_f32_inplace(float* dst, const float* bias, int rows, int cols, cudaStream_t stream);
 
 void extract_moe_head_bf16(const __nv_bfloat16* x, __nv_bfloat16* head_out, int rows, int num_heads, int d_head,
                            int head_idx, cudaStream_t stream);
