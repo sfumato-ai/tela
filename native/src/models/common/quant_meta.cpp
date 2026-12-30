@@ -213,7 +213,8 @@ int require_convrot_groupsize(const Safetensors& st, std::string_view prefix, in
                                "' (expected '" + std::string(expected_format) + "')");
     }
   }
-  if (!spec->convrot.value_or(false)) return 0;
+  const bool use_convrot = spec->convrot.value_or(spec->convrot_groupsize > 0);
+  if (!use_convrot) return 0;
   if (spec->convrot_groupsize <= 0) {
     throw std::runtime_error(path_str + ": " + spec->source + " requires integer 'convrot_groupsize'");
   }

@@ -19,9 +19,9 @@
 
 namespace tela {
 
-enum class Dtype : std::uint8_t { f32, f16, bf16, i8, u8, i32, i64, f64, f8_e4m3 };
+enum class Dtype : std::uint8_t { f32, f16, bf16, i8, u8, i16, u16, i32, i64, f64, f8_e4m3 };
 inline constexpr std::size_t k_dtype_count = static_cast<std::size_t>(Dtype::f8_e4m3) + 1;
-static_assert(k_dtype_count == 9 && static_cast<std::size_t>(Dtype::f32) == 0);
+static_assert(k_dtype_count == 11 && static_cast<std::size_t>(Dtype::f32) == 0);
 
 const char* dtype_name(Dtype dtype);
 inline bool is_float_dtype(Dtype dtype) noexcept {

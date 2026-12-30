@@ -410,6 +410,8 @@ class FileReader {
   std::size_t size_bytes_ = 0;
 };
 
+std::string read_file_bounded(const std::filesystem::path& path, std::size_t max_bytes, std::string_view label);
+
 class DirectWriter {
  public:
   static constexpr std::size_t k_align_bytes = 4096;

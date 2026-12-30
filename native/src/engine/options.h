@@ -9,6 +9,7 @@
 #include "models/common/dial.h"
 #include "models/common/spectral.h"
 #include "plan/types.h"
+#include "seppia/weights.h"
 
 #include <atomic>
 #include <cmath>
@@ -110,6 +111,8 @@ struct Options {
   std::string sampler_name;
   double megapixels = 0.0;
   linear::Format quantize_format = linear::Format::int4;
+  std::optional<seppia::weights::QuantFormat> dit_quant_ext;
+  std::string quantize_profile;
   bool is_nvfp4_hadamard = false;
   std::optional<plan::CudaGraph> cuda_graph;
   gpu::Overrides overrides;

@@ -270,14 +270,14 @@ void populate_outputs(const RenderResult& r, tela_outputs& out) noexcept {
 
 const Family* probe_family_or_throw(const fs::path& path) {
   if (path.empty()) return nullptr;
-  std::optional<Safetensors> st;
+  std::optional<checkpoint::Meta> meta;
   try {
-    st.emplace(path);
+    meta.emplace(checkpoint::probe(path));
   } catch (...) {
     return nullptr;
   }
   std::exception_ptr err;
-  if (const auto probed = detail::probe_all_families(*st, &err)) return probed->family;
+  if (const auto probed = detail::probe_all_families(*meta, &err)) return probed->family;
   if (err) std::rethrow_exception(err);
   return nullptr;
 }

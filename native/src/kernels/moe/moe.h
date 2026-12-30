@@ -5,6 +5,8 @@
 #include "kernels/linear/w4a8_signmag.h"
 #include "kernels/moe/types.h"
 
+#include <seppia_shim/moe.h>
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -132,5 +134,81 @@ void wgemm_down(const ExpertWeight& weight, const __nv_bfloat16* act, int tokens
 
 void combine(const __nv_bfloat16* down, const float* wts, int tokens, __nv_bfloat16* out,
              cudaStream_t stream, const Shape& shape);
+
+struct AsymW4A8Expert {
+  const std::uint8_t* w13_codes = nullptr;
+  const float* w13_codebook = nullptr;
+  const float* w13_s_channel = nullptr;
+  const std::uint8_t* w13_s_rel = nullptr;
+  const std::uint8_t* w2_codes = nullptr;
+  const float* w2_codebook = nullptr;
+  const float* w2_s_channel = nullptr;
+  const std::uint8_t* w2_s_rel = nullptr;
+  int group_size = 16;
+  int convrot_groupsize = 256;
+  bool codebook_per_expert = false;
+  seppia::weights::GateUpLayout gate_up = seppia::weights::GateUpLayout::split;
+};
+static_assert(std::is_trivially_copyable_v<AsymW4A8Expert>);
+
+struct AllQuantExpert {
+  seppia::weights::Expert seppia{};
+  AsymW4A8Expert asym{};
+  bool w13_is_asym_w4a8 = false;
+  bool w2_is_asym_w4a8 = false;
+};
+static_assert(std::is_trivially_copyable_v<AllQuantExpert>);
+
+enum class MoePath : std::uint8_t {
+  none = 0,
+  exl3_v2,
+  nvfp4_120a,
+  mxfp4_120a,
+  mxfp8_120a,
+  fp8,
+  int8,
+  q8,
+  bf16_tc,
+  asym_w4a8,
+};
+
+MoePath pick_up_path(const seppia::kernels::moe::LaunchConfig& config, const AllQuantExpert& expert,
+                     const seppia::weights::MoeShape& shape) noexcept;
+
+MoePath pick_down_path(const seppia::kernels::moe::LaunchConfig& config, const AllQuantExpert& expert,
+                       const seppia::weights::MoeShape& shape) noexcept;
+
+inline bool supports_all_quant(const seppia::kernels::moe::LaunchConfig& config, const AllQuantExpert& expert,
+                               const seppia::weights::MoeShape& shape) noexcept {
+  return pick_up_path(config, expert, shape) != MoePath::none &&
+         pick_down_path(config, expert, shape) != MoePath::none;
+}
+
+void validate(const seppia::kernels::moe::LaunchConfig& config, const AllQuantExpert& expert,
+              const seppia::weights::MoeShape& shape);
+
+std::size_t all_quant_up_workspace_bytes(const seppia::kernels::moe::LaunchConfig& config,
+                                         const AllQuantExpert& expert, const seppia::weights::MoeShape& shape,
+                                         int tokens) noexcept;
+
+std::size_t all_quant_down_workspace_bytes(const seppia::kernels::moe::LaunchConfig& config,
+                                           const AllQuantExpert& expert, const seppia::weights::MoeShape& shape,
+                                           int tokens) noexcept;
+
+void wgemm_up_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* x, int tokens,
+                        const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* act, void* workspace,
+                        std::size_t workspace_bytes, cudaStream_t stream);
+
+void wgemm_down_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* act, int tokens,
+                          const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* down, void* workspace,
+                          std::size_t workspace_bytes, cudaStream_t stream);
+
+void wgemm_up_all_quant(const seppia::kernels::moe::LaunchConfig& config, const AllQuantExpert& expert,
+                        const __nv_bfloat16* x, int tokens, const seppia::kernels::moe::RouteWork& work,
+                        __nv_bfloat16* act, void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
+
+void wgemm_down_all_quant(const seppia::kernels::moe::LaunchConfig& config, const AllQuantExpert& expert,
+                          const __nv_bfloat16* act, int tokens, const seppia::kernels::moe::RouteWork& work,
+                          __nv_bfloat16* down, void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
 
 }

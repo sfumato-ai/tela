@@ -85,10 +85,21 @@ std::span<const Family> builtin_families() {
   return k_families;
 }
 
-bool try_quantize_encoder(const Options& opts, const std::filesystem::path& out_path,
-                          cudaStream_t stream, tela_progress_fn, void*) {
-  const Safetensors probe(opts.checkpoint);
-  if (!text_encoder::is_qwen3vl_checkpoint(probe)) return false;
+namespace {
+
+struct EncoderQuantizer {
+  bool (*matches)(const checkpoint::Meta& meta) = nullptr;
+  void (*run)(const Options& opts, const std::filesystem::path& out_path, cudaStream_t stream,
+              tela_progress_fn fn, void* ctx) = nullptr;
+};
+
+bool matches_qwen3vl(const checkpoint::Meta& meta) {
+  const Safetensors* st = checkpoint::as_safetensors(meta);
+  return st != nullptr && text_encoder::is_qwen3vl_checkpoint(*st);
+}
+
+void quantize_qwen3vl(const Options& opts, const std::filesystem::path& out_path, cudaStream_t stream,
+                      tela_progress_fn, void*) {
   if (opts.quantize_format != linear::Format::int4 && opts.quantize_format != linear::Format::nvfp4)
     throw std::runtime_error("tela quantize: Qwen-VL text encoder supports --format int4 or --format nvfp4");
   if (!opts.loras.empty())
@@ -102,7 +113,23 @@ bool try_quantize_encoder(const Options& opts, const std::filesystem::path& out_
     w4a8_opts.hessians_dir = opts.hessians;
     text_encoder::export_w4a8(opts.checkpoint, out_path, stream, w4a8_opts);
   }
-  return true;
+}
+
+}  // namespace
+
+bool try_quantize_encoder(const Options& opts, const std::filesystem::path& out_path,
+                          cudaStream_t stream, tela_progress_fn fn, void* ctx) {
+  static constexpr EncoderQuantizer k_encoders[] = {
+      {&matches_qwen3vl, &quantize_qwen3vl},
+  };
+  const checkpoint::Meta meta = checkpoint::probe(opts.checkpoint);
+  for (const EncoderQuantizer& eq : k_encoders) {
+    if (eq.matches && eq.matches(meta)) {
+      eq.run(opts, out_path, stream, fn, ctx);
+      return true;
+    }
+  }
+  return false;
 }
 
 }

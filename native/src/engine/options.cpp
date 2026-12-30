@@ -207,8 +207,25 @@ void apply_quant(Options& opts, std::string_view value) {
   };
 
   if (part == "dit") {
-    const auto [fmt, path] = named("quant", value, k_dit, type);
-    opts.overrides.weights = fmt, opts.overrides.linear = path;
+    bool matched = false;
+    for (const auto& [k, v] : k_dit) {
+      if (k == type) {
+        opts.overrides.weights = v.first;
+        opts.overrides.linear = v.second;
+        opts.dit_quant_ext.reset();
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      if (const auto ext = seppia::weights::parse_quant_format(type)) {
+        opts.overrides.weights.reset();
+        opts.overrides.linear.reset();
+        opts.dit_quant_ext = *ext;
+      } else {
+        (void)named("quant", value, k_dit, type);
+      }
+    }
   } else if (part == "attn") {
     opts.overrides.dense = opts.overrides.sparse = named("quant", value, k_attn, type);
   } else if (part == "attn-dense") {
@@ -399,6 +416,12 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     opts.quantize_format = named(norm, value, k_formats, ascii_lower(value));
     return true;
   }
+  if (norm == "quantize-profile") {
+    const std::string_view trimmed = trim(value);
+    if (trimmed.empty()) fail(norm, value, "is empty");
+    opts.quantize_profile = ascii_lower(trimmed);
+    return true;
+  }
   if (norm == "hadamard") {
     static constexpr std::pair<std::string_view, bool> k_hadamard[] = {
         {"", true}, {"16", true}, {"on", true}, {"1", true}, {"true", true},
@@ -524,6 +547,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"dial", OptionKind::model_asset, HttpMode::bare_model_id, OptionRole::none, "dials", true, false, true},
       {"spectral", OptionKind::flag, HttpMode::allow},
       {"format", OptionKind::text, HttpMode::deny},
+      {"quantize-profile", OptionKind::text, HttpMode::deny},
       {"hadamard", OptionKind::flag, HttpMode::deny},
       {"device", OptionKind::integer, HttpMode::deny},
       {"encode-cache", OptionKind::flag, HttpMode::deny},

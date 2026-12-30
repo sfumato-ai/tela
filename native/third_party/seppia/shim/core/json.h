@@ -5,12 +5,21 @@
 #include <cstddef>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace seppia::parse {
 
 inline constexpr int k_default_json_max_depth = 64;
 inline constexpr std::size_t k_default_json_max_bytes = std::size_t{64} << 20;
+
+inline std::string ascii_lower(std::string_view sv) {
+  std::string out(sv);
+  for (char& ch : out) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  return out;
+}
 
 template <class JsonT = nlohmann::json>
 [[nodiscard]] JsonT json_checked(std::string_view raw, int max_depth = k_default_json_max_depth,

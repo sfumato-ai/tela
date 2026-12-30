@@ -116,8 +116,8 @@ void test_qwen35_from_json_and_encode_parts() {
   const seppia::text::Tokenizer tok = seppia::text::Tokenizer::from_json(json_str, k_extra);
   check::require(tok.split_rule() == seppia::text::Tokenizer::SplitRule::cl100k_digit1,
                  "Qwen3.5 from_json must detect cl100k_digit1 split rule");
-  check::require(tela::text_encoder::require_token_id(tok, "<|im_start|>") == 261, "im_start id mismatch");
-  check::require(tela::text_encoder::require_token_id(tok, "<|custom_tag|>") == 265, "extra_added id mismatch");
+  check::require(tela::tokenizer_io::require_token_id(tok, "<|im_start|>") == 261, "im_start id mismatch");
+  check::require(tela::tokenizer_io::require_token_id(tok, "<|custom_tag|>") == 265, "extra_added id mismatch");
 
   const std::vector<std::int32_t> tagged = tok.encode("<|im_start|>User Prompt:\na<|im_end|>", true);
   check::require(!tagged.empty() && tagged.front() == 261 && tagged.back() == 262,
@@ -149,10 +149,10 @@ void test_qwen35_from_json_and_encode_parts() {
     std::ofstream out(tok_json_path, std::ios::binary);
     out << json_str;
   }
-  const seppia::text::Tokenizer from_dir = tela::text_encoder::load_tokenizer_dir(scratch.dir, k_extra);
+  const seppia::text::Tokenizer from_dir = tela::tokenizer_io::load(scratch.dir, k_extra);
   check::require(from_dir.encode("<|im_start|>User Prompt:\na<|im_end|>", true) == tagged,
                  "load_tokenizer_dir(tokenizer.json) must match Tokenizer::from_json");
-  const seppia::text::Tokenizer from_file = tela::text_encoder::load_tokenizer_dir(tok_json_path, k_extra);
+  const seppia::text::Tokenizer from_file = tela::tokenizer_io::load(tok_json_path, k_extra);
   check::require(from_file.encode("<|im_start|>User Prompt:\na<|im_end|>", true) == tagged,
                  "load_tokenizer_dir(file) must match Tokenizer::from_json");
 }
@@ -163,7 +163,7 @@ void test_from_vocab_merges_and_mt(const std::filesystem::path& asset_dir) {
   const std::string cfg = read_text_file(asset_dir / "tokenizer_config.json");
   const auto h3_tokens = tela::model::prompt_format::added_tokens();
   const seppia::text::Tokenizer tok = seppia::text::Tokenizer::from_vocab_merges(vocab, merges, cfg, h3_tokens);
-  const seppia::text::Tokenizer via_dir = tela::text_encoder::load_tokenizer_dir(asset_dir, h3_tokens);
+  const seppia::text::Tokenizer via_dir = tela::tokenizer_io::load(asset_dir, h3_tokens);
 
   const std::string prompt_header = "User Prompt:\n";
   const std::string body = "<d>[English] Twelve threads racing on a shared BPE tokenizer 1234567890!</d> ";
@@ -219,30 +219,30 @@ int main() {
     test_from_vocab_merges_and_mt(asset_dir);
 
     {
-      const seppia::text::Tokenizer base_tok = tela::text_encoder::load_tokenizer_dir(asset_dir);
+      const seppia::text::Tokenizer base_tok = tela::tokenizer_io::load(asset_dir);
       const auto h3_tokens = tela::model::prompt_format::added_tokens();
       check::require(h3_tokens.size() == 7, "H3 prompt_format::added_tokens must return 7 tokens");
-      const seppia::text::Tokenizer h3_tok = tela::text_encoder::load_tokenizer_dir(asset_dir, h3_tokens);
+      const seppia::text::Tokenizer h3_tok = tela::tokenizer_io::load(asset_dir, h3_tokens);
 
-      check::require(tela::text_encoder::require_token_id(base_tok, "<|vision_start|>") == 151652,
+      check::require(tela::tokenizer_io::require_token_id(base_tok, "<|vision_start|>") == 151652,
                      "special_id <|vision_start|> mismatch");
-      check::require(tela::text_encoder::require_token_id(base_tok, "<|vision_end|>") == 151653,
+      check::require(tela::tokenizer_io::require_token_id(base_tok, "<|vision_end|>") == 151653,
                      "special_id <|vision_end|> mismatch");
-      check::require(tela::text_encoder::require_token_id(base_tok, "<|image_pad|>") == 151655,
+      check::require(tela::tokenizer_io::require_token_id(base_tok, "<|image_pad|>") == 151655,
                      "special_id <|image_pad|> mismatch");
-      check::require(tela::text_encoder::require_token_id(base_tok, "<|im_start|>") == 151644,
+      check::require(tela::tokenizer_io::require_token_id(base_tok, "<|im_start|>") == 151644,
                      "special_id <|im_start|> mismatch");
       check::require(!base_tok.token_id("<|does_not_exist|>").has_value(),
                      "missing special token must return nullopt");
       check::require(!check::error_of([&] {
-                       (void)tela::text_encoder::require_token_id(base_tok, "<|does_not_exist|>");
+                       (void)tela::tokenizer_io::require_token_id(base_tok, "<|does_not_exist|>");
                      }).empty(),
                      "missing require_token_id must throw");
       check::require(!base_tok.token_id("<d>").has_value(), "base Tokenizer must not define H3 <d>");
       check::require(base_tok.encode("<d>", true) != std::vector<std::int32_t>{151669},
                      "base Tokenizer must not hardcode H3 added tokens");
       for (const auto& [text, id] : h3_tokens) {
-        check::require(tela::text_encoder::require_token_id(h3_tok, text) == id,
+        check::require(tela::tokenizer_io::require_token_id(h3_tok, text) == id,
                        "special_id mismatch for " + std::string(text));
         check::require(h3_tok.encode(text, true) == std::vector<std::int32_t>{id},
                        "added_tokens encode mismatch for " + std::string(text));
@@ -253,8 +253,8 @@ int main() {
       check::require(hello.size() >= 3 && hello == h3_tok.encode("Hello, world!", true),
                      "BPE encoding must be non-empty and deterministic");
       const auto dialog = h3_tok.encode("<d>[English] Hello world!</d>", true);
-      const std::int32_t d_open = tela::text_encoder::require_token_id(h3_tok, "<d>");
-      const std::int32_t d_close = tela::text_encoder::require_token_id(h3_tok, "</d>");
+      const std::int32_t d_open = tela::tokenizer_io::require_token_id(h3_tok, "<d>");
+      const std::int32_t d_close = tela::tokenizer_io::require_token_id(h3_tok, "</d>");
       check::require(dialog.size() >= 4 && dialog.front() == d_open && dialog.back() == d_close,
                      "H3 dialog special tokens must delimit BPE content");
       const auto fffd_ids = h3_tok.encode("\xef\xbf\xbd", true);
@@ -306,7 +306,7 @@ int main() {
                          utf8_ids == base_tok.encode("Caff\xc3\xa8 \xe4\xb8\x96\xe7\x95\x8c \xf0\x9f\x8e\xac", true),
                      "UTF-8 multibyte text encodes consistently");
       const std::string err = check::error_of(
-          [&] { (void)tela::text_encoder::load_tokenizer_dir(check::repo("native/assets/does-not-exist")); });
+          [&] { (void)tela::tokenizer_io::load(check::repo("native/assets/does-not-exist")); });
       check::require(!err.empty(), "missing tokenizer directory did not throw");
     }
 
@@ -322,7 +322,7 @@ int main() {
 
       const auto t0 = std::chrono::steady_clock::now();
       const seppia::text::Tokenizer tok =
-          tela::text_encoder::load_tokenizer_dir(asset_dir, tela::model::prompt_format::added_tokens());
+          tela::tokenizer_io::load(asset_dir, tela::model::prompt_format::added_tokens());
       const auto t1 = std::chrono::steady_clock::now();
       const std::vector<std::int32_t> crush_got = tok.encode(crush_text, true);
       const auto t2 = std::chrono::steady_clock::now();

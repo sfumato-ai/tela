@@ -1,12 +1,12 @@
 #pragma once
 
 #include "models/qwen3vl/qwen3vl.h"
+#include "models/common/tokenizer_io.h"
 #include "text/tokenizer.h"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <filesystem>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -22,11 +22,6 @@ struct Tokens {
   std::vector<float> positions;
   float next = 0;
 };
-
-seppia::text::Tokenizer load_tokenizer_dir(
-    const std::filesystem::path& path,
-    std::span<const std::pair<std::string_view, std::int32_t>> extra_added = {});
-std::int32_t require_token_id(const seppia::text::Tokenizer& tokenizer, std::string_view token);
 
 std::pair<int, int> smart_resize(int height, int width, int patch, int merge);
 void append_text(Tokens& out, const seppia::text::Tokenizer& tokenizer, std::string_view text);

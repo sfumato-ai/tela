@@ -5,6 +5,7 @@
 #include "core/safetensors.h"
 #include "gpu/memory_plan.h"
 #include "gpu/profile_types.h"
+#include "models/common/checkpoint.h"
 #include "tela/engine.h"
 
 #include <algorithm>
@@ -212,6 +213,7 @@ class ScopedProgressBand {
 struct Family {
   const char* name = "";
   std::optional<ModelSpec> (*probe)(const Safetensors& ckpt) = nullptr;
+  std::optional<ModelSpec> (*probe_any)(const checkpoint::Meta& ckpt) = nullptr;
   std::span<const OptionDef> (*options)() noexcept = nullptr;
   void (*validate)(const Options& opts) = nullptr;
   std::filesystem::path (*find_default_ckpt)(std::span<const parse::ModelRoot> roots, bool prefer_nvfp4) = nullptr;
@@ -232,6 +234,7 @@ bool codec_gazer_available();
 
 namespace detail {
 std::optional<ProbedModel> probe_all_families(const Safetensors& st, std::exception_ptr* captured_err) noexcept;
+std::optional<ProbedModel> probe_all_families(const checkpoint::Meta& meta, std::exception_ptr* captured_err) noexcept;
 }
 
 inline double elapsed_ms(std::chrono::steady_clock::time_point t0) noexcept {

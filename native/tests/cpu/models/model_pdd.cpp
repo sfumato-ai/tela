@@ -224,8 +224,7 @@ int main() {
     {
       const auto cfg = text_encoder::Config::qwen3vl_32b();
       const seppia::text::Tokenizer tok =
-          text_encoder::load_tokenizer_dir(check::repo("native/assets/qwen2-tokenizer"),
-                                           model::prompt_format::added_tokens());
+          tokenizer_io::load(check::repo("native/assets/qwen2-tokenizer"), model::prompt_format::added_tokens());
       const text_encoder::Picture pic{nullptr, 512, 512, {}};
       const text_encoder::Tokens t_video = model::prompt_format::format_sheets(tok, pic, cfg);
       const text_encoder::Tokens t_image = model::prompt_format::format_sheets(tok, pic, cfg, "Picture %d: ");

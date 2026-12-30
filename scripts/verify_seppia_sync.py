@@ -12,6 +12,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MANIFEST = Path("native/third_party/seppia.sha256")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]')
+FORBIDDEN_INCLUDE_PREFIXES = ("mem/",)
+FORBIDDEN_INCLUDES = {
+    "cuda/buffer.h",
+    "weights/io/safetensors.h",
+    "weights/io/checkpoint.h",
+    "weights/bundle.h",
+}
+NO_LOADER_GUARDED_INCLUDES = {
+    ("native/third_party/seppia/text/tokenizer.cpp", "weights/io/checkpoint.h"),
+}
 
 
 def sha256_file(path: Path) -> str:
@@ -54,20 +65,69 @@ def parse_manifest(manifest_path: Path) -> list[tuple[str, str, str | None]]:
     return entries
 
 
+def check_includes_and_untracked(
+    root: Path,
+    entries: list[tuple[str, str, str | None]],
+) -> list[str]:
+    errors: list[str] = []
+    tracked_seppia = {tela_rel for _, tela_rel, _ in entries if tela_rel.startswith("native/third_party/seppia/")}
+    seppia_root = root / "native/third_party/seppia"
+    if seppia_root.is_dir():
+        for path in sorted(seppia_root.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if rel.startswith("native/third_party/seppia/shim/"):
+                continue
+            if rel not in tracked_seppia:
+                errors.append(f"UNTRACKED file under native/third_party/seppia/ outside shim/: {rel}")
+
+    for _, tela_rel, _ in entries:
+        if not tela_rel.startswith("native/third_party/seppia/"):
+            continue
+        tela_file = root / tela_rel
+        if not tela_file.is_file():
+            continue
+        no_loader_depth = 0
+        for lineno, line in enumerate(tela_file.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
+            stripped = line.strip()
+            if no_loader_depth == 0:
+                if re.match(r"^#\s*ifndef\s+SEPPIA_TEXT_NO_LOADER\b", stripped) or re.match(
+                    r"^#\s*if\s+!\s*defined\s*\(\s*SEPPIA_TEXT_NO_LOADER\s*\)", stripped
+                ):
+                    no_loader_depth = 1
+            else:
+                if re.match(r"^#\s*if(?:def|ndef)?\b", stripped):
+                    no_loader_depth += 1
+                elif re.match(r"^#\s*endif\b", stripped):
+                    no_loader_depth -= 1
+            m = INCLUDE_RE.match(line)
+            if not m:
+                continue
+            inc = m.group(1)
+            if no_loader_depth > 0 and (tela_rel, inc) in NO_LOADER_GUARDED_INCLUDES:
+                continue
+            if inc in FORBIDDEN_INCLUDES or any(inc.startswith(p) for p in FORBIDDEN_INCLUDE_PREFIXES):
+                errors.append(f"FORBIDDEN include in {tela_rel}:{lineno}: \"{inc}\"")
+    return errors
+
+
 def verify(
     root: Path,
     manifest_path: Path,
     seppia_dir: Path | None = None,
     prefixes: list[str] | None = None,
+    check_includes: bool = False,
 ) -> tuple[int, list[str]]:
     errors: list[str] = []
     try:
-        entries = parse_manifest(manifest_path)
+        all_entries = parse_manifest(manifest_path)
     except ValueError as exc:
         return 0, [str(exc)]
 
+    entries = all_entries
     if prefixes:
-        entries = [e for e in entries if any(e[1].startswith(p) for p in prefixes)]
+        entries = [e for e in all_entries if any(e[1].startswith(p) for p in prefixes)]
         if not entries:
             return 0, [f"{manifest_path}: no entries match prefixes {prefixes}"]
 
@@ -94,6 +154,9 @@ def verify(
                     f"UPSTREAM DRIFT for {tela_rel} vs {seppia_rel}: manifest {expected}, seppia {upstream}"
                 )
 
+    if check_includes:
+        errors.extend(check_includes_and_untracked(root, all_entries))
+
     return len(entries), errors
 
 
@@ -118,6 +181,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional tela-path prefix filter (repeatable), e.g. native/third_party/seppia/",
     )
+    ap.add_argument(
+        "--check-includes",
+        action="store_true",
+        help="Forbid mem/, cuda/buffer.h, weights/io/{safetensors,checkpoint}.h, weights/bundle.h and untracked seppia files",
+    )
     args = ap.parse_args(argv)
     root = args.root.resolve()
     manifest = args.manifest if args.manifest is not None else (root / DEFAULT_MANIFEST)
@@ -125,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest = (root / manifest).resolve()
     seppia_dir = args.seppia_dir.resolve() if args.seppia_dir is not None else None
 
-    count, errors = verify(root, manifest, seppia_dir, args.prefix)
+    count, errors = verify(root, manifest, seppia_dir, args.prefix, args.check_includes)
     if errors:
         for err in errors:
             print(f"FAIL: {err}", file=sys.stderr)

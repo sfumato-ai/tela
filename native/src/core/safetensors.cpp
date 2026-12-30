@@ -28,6 +28,8 @@ constexpr std::array<DtypeInfo, k_dtype_count> k_dtypes = {{
     {Dtype::bf16, "BF16", 2},
     {Dtype::i8, "I8", 1},
     {Dtype::u8, "U8", 1},
+    {Dtype::i16, "I16", 2},
+    {Dtype::u16, "U16", 2},
     {Dtype::i32, "I32", 4},
     {Dtype::i64, "I64", 8},
     {Dtype::f64, "F64", 8},
@@ -612,6 +614,8 @@ double read_scalar_f64(const Safetensors& file, std::string_view name) {
     case Dtype::f16: check_bytes(name, v, 1, 2); return double(f16_bits_to_f32(load_unaligned<std::uint16_t>(v.data)));
     case Dtype::bf16: check_bytes(name, v, 1, 2); return double(bf16::to_f32(load_unaligned<std::uint16_t>(v.data)));
     case Dtype::f64: check_bytes(name, v, 1, 8); return load_unaligned<double>(v.data);
+    case Dtype::i16: check_bytes(name, v, 1, 2); return double(load_unaligned<std::int16_t>(v.data));
+    case Dtype::u16: check_bytes(name, v, 1, 2); return double(load_unaligned<std::uint16_t>(v.data));
     case Dtype::i32: check_bytes(name, v, 1, 4); return double(load_unaligned<std::int32_t>(v.data));
     case Dtype::i64: check_bytes(name, v, 1, 8); return double(load_unaligned<std::int64_t>(v.data));
     default:

@@ -36,13 +36,37 @@ std::optional<ProbedModel> probe_all_families(const Safetensors& st, std::except
   return std::nullopt;
 }
 
+std::optional<ProbedModel> probe_all_families(const checkpoint::Meta& meta, std::exception_ptr* captured_err) noexcept {
+  const Safetensors* st = checkpoint::as_safetensors(meta);
+  const std::uint64_t bytes = checkpoint::total_bytes(meta);
+  for (const Family& f : families()) {
+    try {
+      std::optional<ModelSpec> spec;
+      if (f.probe_any) {
+        spec = f.probe_any(meta);
+      } else if (f.probe && st) {
+        spec = f.probe(*st);
+      } else {
+        continue;
+      }
+      if (spec) {
+        if (!spec->family || !*spec->family) spec->family = f.name;
+        return ProbedModel{&f, *spec, bytes};
+      }
+    } catch (const parse::ValidationError&) {
+      if (captured_err && !*captured_err) *captured_err = std::current_exception();
+    } catch (...) {}
+  }
+  return std::nullopt;
+}
+
 }  // namespace detail
 
 std::optional<ProbedModel> probe_model(const fs::path& path) {
   if (path.empty()) return std::nullopt;
   try {
-    const Safetensors st(path);
-    return detail::probe_all_families(st, nullptr);
+    const checkpoint::Meta meta = checkpoint::probe(path);
+    return detail::probe_all_families(meta, nullptr);
   } catch (...) {
     return std::nullopt;
   }

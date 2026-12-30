@@ -72,7 +72,7 @@ struct Encoder {
           bool emulate = false, linear::Path proj_path = linear::Path::base,
           linear::Path down_path = linear::Path::w4a8)
       : checkpoint_path(checkpoint),
-        tokenizer(load_tokenizer_dir(dir, opts.added_tokens)),
+        tokenizer(tokenizer_io::load(dir, opts.added_tokens)),
         nvfp4_proj_path(opts.precision == WeightPrecision::nvfp4a8 ? linear::Path::w4a8 : proj_path),
         nvfp4_down_path(opts.precision == WeightPrecision::nvfp4a8 ? linear::Path::w4a8 : down_path),
         nvfp4_mode(emulate ? Nvfp4Mode::emulate : Nvfp4Mode::native),
@@ -2052,7 +2052,7 @@ Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
   if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
 
   const Config& cfg = e.cfg;
-  const std::int32_t vision_end_id = require_token_id(e.tokenizer, "<|vision_end|>");
+  const std::int32_t vision_end_id = tokenizer_io::require_token_id(e.tokenizer, "<|vision_end|>");
   const std::vector<std::uint8_t> prefix_vkeep =
       sheets.empty() ? std::vector<std::uint8_t>{} : build_prefix_vkeep(sheets, head, cfg.spatial_merge);
   const KeptRows prefix_kept = filter_rows(head, prefix_vkeep);

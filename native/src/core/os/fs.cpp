@@ -1122,4 +1122,23 @@ void FileReader::close() noexcept {
   path_.clear();
 }
 
+std::string read_file_bounded(const std::filesystem::path& path, std::size_t max_bytes, std::string_view label) {
+  FileReader reader(path);
+  const std::size_t size = reader.size_bytes();
+  if (size > max_bytes) {
+    throw std::runtime_error(std::string(label) + ": file exceeds " + std::to_string(max_bytes) + " byte limit: " +
+                             parse::utf8_from_path(path));
+  }
+  std::string out(size, '\0');
+  std::size_t off = 0;
+  while (off < size) {
+    const std::size_t n =
+        reader.read_some(std::span<std::byte>(reinterpret_cast<std::byte*>(out.data() + off), size - off));
+    if (n == 0) break;
+    off += n;
+  }
+  out.resize(off);
+  return out;
+}
+
 }

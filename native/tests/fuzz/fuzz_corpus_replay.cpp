@@ -3,6 +3,7 @@
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "models/common/blob_store.h"
+#include "models/common/checkpoint.h"
 #include "models/common/resample.h"
 #include "models/h3/audio_vae.h"
 #include "models/common/quant_meta.h"
@@ -247,6 +248,24 @@ void fuzz_comfy_quant_corpus(const fs::path& dir) {
   std::printf("PASS fuzz_corpus comfy_quant: %zu seeds replayed cleanly\n", seeds.size());
 }
 
+void fuzz_gguf_corpus(const fs::path& dir) {
+  const auto seeds = list_seeds(dir);
+  for (const fs::path& seed : seeds) {
+    const std::string err = check::error_of([&] { (void)checkpoint::probe(seed); });
+    require(!err.empty(), "corrupt gguf seed must fail closed: " + seed.filename().string());
+  }
+  std::printf("PASS fuzz_corpus gguf: %zu seeds replayed cleanly\n", seeds.size());
+}
+
+void fuzz_exl3_corpus(const fs::path& dir) {
+  const auto seeds = list_seeds(dir);
+  for (const fs::path& seed : seeds) {
+    const std::string err = check::error_of([&] { (void)checkpoint::probe(seed); });
+    require(!err.empty(), "corrupt exl3 seed must fail closed: " + seed.filename().string());
+  }
+  std::printf("PASS fuzz_corpus exl3: %zu seeds replayed cleanly\n", seeds.size());
+}
+
 }  // namespace
 
 int main() {
@@ -258,5 +277,7 @@ int main() {
     fuzz_http_and_multipart_corpus(root / "http", root / "multipart");
     fuzz_refmod_and_blob_corpus(root / "refmod_blob");
     fuzz_comfy_quant_corpus(root / "comfy_quant");
+    fuzz_gguf_corpus(root / "gguf");
+    fuzz_exl3_corpus(root / "exl3");
   });
 }

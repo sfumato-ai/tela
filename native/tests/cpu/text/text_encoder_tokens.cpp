@@ -410,9 +410,9 @@ int main() {
     check_config_load_and_mrope();
 
     const Config cfg = Config::qwen3vl_32b();
-    const seppia::text::Tokenizer tok = load_tokenizer_dir(check::repo("native/assets/qwen2-tokenizer"), pf::added_tokens());
-    const std::int32_t vis_start = require_token_id(tok, "<|vision_start|>");
-    const std::int32_t vis_end = require_token_id(tok, "<|vision_end|>");
+    const seppia::text::Tokenizer tok = tokenizer_io::load(check::repo("native/assets/qwen2-tokenizer"), pf::added_tokens());
+    const std::int32_t vis_start = tokenizer_io::require_token_id(tok, "<|vision_start|>");
+    const std::int32_t vis_end = tokenizer_io::require_token_id(tok, "<|vision_end|>");
     check::require(vis_start == 151652 && vis_end == 151653, "vision special_id roundtrip mismatch");
 
     {

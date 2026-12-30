@@ -248,7 +248,7 @@ sigmoid_topk_kernel(const float* __restrict__ logits, const float* __restrict__ 
   if (tid == 0) {
     float sum = 0.0f;
     for (int r = 0; r < top_k; ++r) sum += picked_s[r];
-    const float scale = weight_scale / (sum + 1e-20f);
+    const float scale = weight_scale / (sum + 1e-12f);
     for (int r = 0; r < top_k; ++r) {
       irow[r] = picked[r];
       wrow[r] = picked_s[r] * scale;

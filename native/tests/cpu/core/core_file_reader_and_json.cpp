@@ -46,7 +46,7 @@ static_assert(tela::attn::k_reuse_count == 3);
 static_assert(tela::conv::k_path_count == 2);
 static_assert(tela::conv::k_format_count == 3);
 static_assert(tela::kernels::moe::k_format_count == 2);
-static_assert(tela::kernels::moe::k_act_kind_count == 1);
+static_assert(tela::kernels::moe::k_act_kind_count == 2);
 static_assert(tela::plan::k_variant_count == 2);
 static_assert(tela::plan::k_step_cache_count == 5);
 static_assert(tela::plan::k_cuda_graph_count == 3);
@@ -62,7 +62,7 @@ static_assert(tela::gpu::k_fit_status_count == 5);
 static_assert(tela::gpu::k_stage_role_count == 6);
 static_assert(tela::os::k_host_tier_count == 4);
 static_assert(tela::admission::k_resource_kind_count == 7);
-static_assert(tela::k_dtype_count == 9);
+static_assert(tela::k_dtype_count == 11);
 
 std::vector<std::byte> read_all_chunks(tela::os::FileReader& reader, std::size_t chunk_bytes) {
   std::vector<std::byte> out;

@@ -199,26 +199,6 @@ else()
 endif()
 set_target_properties(tela_utf8proc PROPERTIES C_VISIBILITY_PRESET hidden)
 
-add_library(tela_seppia_text STATIC
-  third_party/seppia/text/unicode.cpp
-  third_party/seppia/text/pretokenize.cpp
-  third_party/seppia/text/tokenizer.cpp
-)
-target_compile_definitions(tela_seppia_text PRIVATE SEPPIA_TEXT_NO_LOADER SEPPIA_TEXT_NO_GGUF)
-target_include_directories(tela_seppia_text BEFORE PRIVATE ${PROJECT_SOURCE_DIR}/third_party/seppia/shim)
-target_include_directories(tela_seppia_text SYSTEM
-  PUBLIC ${PROJECT_SOURCE_DIR}/third_party/seppia
-  PRIVATE ${PROJECT_SOURCE_DIR}/third_party
-)
-target_link_libraries(tela_seppia_text PUBLIC tela_os_host PRIVATE tela_utf8proc)
-set_target_properties(tela_seppia_text PROPERTIES CXX_VISIBILITY_PRESET hidden)
-tela_apply_warnings(tela_seppia_text)
-if(MSVC)
-  target_compile_options(tela_seppia_text PRIVATE /wd4505)
-else()
-  target_compile_options(tela_seppia_text PRIVATE -Wno-unused-function -Wno-unused-const-variable)
-endif()
-
 add_library(tela_os_host STATIC
   src/core/os/cpu.cpp
   src/core/os/proc.cpp
@@ -269,6 +249,50 @@ target_include_directories(tela_core_host PUBLIC src include)
 target_include_directories(tela_core_host SYSTEM PRIVATE third_party)
 target_link_libraries(tela_core_host PUBLIC tela_os_host)
 
+add_library(seppia_weights_cpu STATIC
+  third_party/seppia/weights/format.cpp
+  third_party/seppia/weights/repack_moe.cpp
+  third_party/seppia/weights/repack_mxfp4.cpp
+  third_party/seppia/weights/nvfp4_reorder.cpp
+  third_party/seppia/weights/io/gguf.cpp
+)
+target_include_directories(seppia_weights_cpu BEFORE PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/seppia/shim
+  ${PROJECT_SOURCE_DIR}/third_party/seppia
+  ${PROJECT_SOURCE_DIR}/third_party/seppia/include
+)
+target_include_directories(seppia_weights_cpu SYSTEM
+  INTERFACE
+    ${PROJECT_SOURCE_DIR}/third_party/seppia/include
+    ${PROJECT_SOURCE_DIR}/third_party/seppia/shim/public
+    $<IF:$<BOOL:$<TARGET_PROPERTY:SEPPIA_INTERNAL_TARGET>>,${PROJECT_SOURCE_DIR}/third_party/seppia/include,${PROJECT_SOURCE_DIR}/third_party/seppia>
+  PRIVATE ${PROJECT_SOURCE_DIR}/third_party
+)
+target_link_libraries(seppia_weights_cpu PUBLIC tela_core_host)
+set_target_properties(seppia_weights_cpu PROPERTIES CXX_VISIBILITY_PRESET hidden SEPPIA_INTERNAL_TARGET TRUE)
+tela_apply_warnings(seppia_weights_cpu)
+
+add_library(tela_seppia_text STATIC
+  third_party/seppia/text/unicode.cpp
+  third_party/seppia/text/pretokenize.cpp
+  third_party/seppia/text/tokenizer.cpp
+)
+target_compile_definitions(tela_seppia_text PRIVATE SEPPIA_TEXT_NO_LOADER)
+target_include_directories(tela_seppia_text BEFORE PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/seppia/shim
+  ${PROJECT_SOURCE_DIR}/third_party/seppia
+  ${PROJECT_SOURCE_DIR}/third_party/seppia/include
+)
+target_include_directories(tela_seppia_text SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
+target_link_libraries(tela_seppia_text PUBLIC seppia_weights_cpu PRIVATE tela_utf8proc)
+set_target_properties(tela_seppia_text PROPERTIES CXX_VISIBILITY_PRESET hidden SEPPIA_INTERNAL_TARGET TRUE)
+tela_apply_warnings(tela_seppia_text)
+if(MSVC)
+  target_compile_options(tela_seppia_text PRIVATE /wd4505)
+else()
+  target_compile_options(tela_seppia_text PRIVATE -Wno-unused-function -Wno-unused-const-variable)
+endif()
+
 add_library(tela_types_host STATIC
   src/lora/keys.cpp
   src/lora/stack.cpp
@@ -299,9 +323,11 @@ target_compile_definitions(tela_media_host PRIVATE TELA_STATIC)
 target_link_libraries(tela_media_host PUBLIC tela_memory_plan_host)
 
 add_library(tela_options_host STATIC
+  src/models/common/checkpoint.cpp
   src/models/common/dial.cpp
   src/models/common/quant_meta.cpp
   src/models/common/spectral.cpp
+  src/models/common/tokenizer_io.cpp
   src/engine/options.cpp
   src/engine/probe_host.cpp
 )
@@ -309,7 +335,7 @@ tela_apply_warnings(tela_options_host)
 target_include_directories(tela_options_host PUBLIC src include)
 target_include_directories(tela_options_host SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_options_host PRIVATE TELA_STATIC TELA_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
-target_link_libraries(tela_options_host PUBLIC tela_media_host)
+target_link_libraries(tela_options_host PUBLIC tela_media_host seppia_weights_cpu tela_seppia_text)
 
 add_library(tela_spec_host STATIC
   src/spec/render_spec.cpp
@@ -326,7 +352,7 @@ add_library(tela_families_stub_host STATIC
 )
 tela_apply_warnings(tela_families_stub_host)
 target_include_directories(tela_families_stub_host PUBLIC src include)
-target_link_libraries(tela_families_stub_host PUBLIC tela_core_host)
+target_link_libraries(tela_families_stub_host PUBLIC tela_core_host seppia_weights_cpu)
 
 add_library(tela_serve_host STATIC
   src/serve/admin.cpp
@@ -371,13 +397,93 @@ elseif(WIN32)
   target_link_libraries(tela_core PRIVATE shell32)
 endif()
 
+add_library(tela_seppia_kernels STATIC
+  third_party/seppia/kernels/moe/route.cu
+  third_party/seppia/kernels/moe/repack.cu
+  third_party/seppia/kernels/moe/wgemm.cu
+  third_party/seppia/kernels/moe/wgemm_fp8.cu
+  third_party/seppia/kernels/moe/wgemm_int8.cu
+  third_party/seppia/kernels/moe/wgemm_q8.cu
+  third_party/seppia/kernels/moe/exl3_prefill.cu
+  third_party/seppia/kernels/dense/dequant.cu
+  third_party/seppia/kernels/dense/q8_tc_gemm.cu
+  third_party/seppia/kernels/dense/exl3_dense.cu
+  src/kernels/linear/ext_seppia.cpp
+  third_party/seppia/kernels/gdn/conv1d.cu
+  third_party/seppia/kernels/gdn/gates_strided.cu
+  third_party/seppia/kernels/gdn/norm_gated.cu
+  third_party/seppia/kernels/gdn/prefill.cu
+)
+target_compile_definitions(tela_seppia_kernels PRIVATE SEPPIA_GDN_PREFILL_ONLY=1)
+target_include_directories(tela_seppia_kernels BEFORE PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/seppia/shim
+  ${PROJECT_SOURCE_DIR}/third_party/seppia
+  ${PROJECT_SOURCE_DIR}/third_party/seppia/include
+)
+target_include_directories(tela_seppia_kernels SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
+target_link_libraries(tela_seppia_kernels PUBLIC seppia_weights_cpu tela_core)
+set_target_properties(tela_seppia_kernels PROPERTIES
+  CXX_VISIBILITY_PRESET hidden
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  SEPPIA_INTERNAL_TARGET TRUE
+)
+tela_apply_warnings(tela_seppia_kernels)
+if(TELA_HAS_SM120A_ENABLED)
+  set(_seppia_120_defs SEPPIA_HAS_SM120A=1)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9")
+    list(APPEND _seppia_120_defs SEPPIA_HAS_SM120F=1)
+  else()
+    foreach(_a IN LISTS _tela_120a_archs)
+      list(APPEND _seppia_120_defs SEPPIA_HAS_SM${_a}A_ARCH=1)
+    endforeach()
+  endif()
+  add_library(tela_seppia_120a OBJECT
+    third_party/seppia/kernels/common/nvfp4_quant_120a.cu
+    third_party/seppia/kernels/moe/wgemm_120a.cu
+    third_party/seppia/kernels/moe/wgemm_mxfp4_120a.cu
+    third_party/seppia/kernels/moe/wgemm_mxfp8_120a.cu
+  )
+  target_compile_definitions(tela_seppia_120a PRIVATE ${_seppia_120_defs})
+  target_include_directories(tela_seppia_120a BEFORE PRIVATE
+    ${PROJECT_SOURCE_DIR}/third_party/seppia/shim
+    ${PROJECT_SOURCE_DIR}/third_party/seppia
+    ${PROJECT_SOURCE_DIR}/third_party/seppia/include
+  )
+  target_include_directories(tela_seppia_120a SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
+  set_target_properties(tela_seppia_120a PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    CUDA_SEPARABLE_COMPILATION OFF
+    SEPPIA_INTERNAL_TARGET TRUE
+  )
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9" AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.31")
+    set_target_properties(tela_seppia_120a PROPERTIES CUDA_ARCHITECTURES "120f-real")
+  elseif(CMAKE_VERSION VERSION_LESS "3.31")
+    set_target_properties(tela_seppia_120a PROPERTIES CUDA_ARCHITECTURES OFF)
+    foreach(_a IN LISTS _tela_120a_archs)
+      target_compile_options(tela_seppia_120a PRIVATE
+        "$<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_${_a}a,code=sm_${_a}a>"
+      )
+    endforeach()
+  else()
+    set(_seppia_120_real_archs)
+    foreach(_a IN LISTS _tela_120a_archs)
+      list(APPEND _seppia_120_real_archs "${_a}a-real")
+    endforeach()
+    set_target_properties(tela_seppia_120a PROPERTIES CUDA_ARCHITECTURES "${_seppia_120_real_archs}")
+  endif()
+  target_link_libraries(tela_seppia_120a PRIVATE seppia_weights_cpu tela_core)
+  tela_apply_warnings(tela_seppia_120a)
+  target_compile_definitions(tela_seppia_kernels PRIVATE ${_seppia_120_defs})
+  target_sources(tela_seppia_kernels PRIVATE $<TARGET_OBJECTS:tela_seppia_120a>)
+endif()
+
 file(GLOB_RECURSE _tela_kernel_sources CONFIGURE_DEPENDS src/kernels/*.cpp src/kernels/*.cu)
-list(FILTER _tela_kernel_sources EXCLUDE REGEX "(^|/)w4a4_c\\.cu$")
+list(FILTER _tela_kernel_sources EXCLUDE REGEX "(^|/)(w4a4_c\\.cu|ext_seppia\\.cpp)$")
 set(_tela_kernel_120a_sources ${_tela_kernel_sources})
 list(FILTER _tela_kernel_sources EXCLUDE REGEX "_120a\\.cu$")
 list(FILTER _tela_kernel_120a_sources INCLUDE REGEX "_120a\\.cu$")
 add_library(tela_kernels STATIC ${_tela_kernel_sources})
-target_link_libraries(tela_kernels PUBLIC tela_core CUDA::cublasLt)
+target_link_libraries(tela_kernels PUBLIC tela_core tela_seppia_kernels CUDA::cublasLt)
 target_include_directories(tela_kernels PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(tela_kernels SYSTEM PRIVATE third_party/cutlass/include)
 tela_apply_warnings(tela_kernels)
@@ -532,6 +638,15 @@ target_link_libraries(tela_qwen3vl PUBLIC tela_common)
 target_include_directories(tela_qwen3vl SYSTEM PRIVATE third_party)
 tela_apply_warnings(tela_qwen3vl)
 
+add_library(tela_qwen35 STATIC
+  src/models/qwen35/weights.cpp
+  src/models/qwen35/qwen35.cpp
+  src/models/qwen35/kernels/ops.cu
+)
+target_link_libraries(tela_qwen35 PUBLIC tela_seppia_text tela_seppia_kernels seppia_weights_cpu tela_common tela_kernels)
+target_include_directories(tela_qwen35 SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_qwen35)
+
 add_library(tela_wan_vae STATIC
   src/models/wan_vae/weights.cpp
   src/models/wan_vae/encode.cpp
@@ -679,7 +794,7 @@ target_compile_definitions(tela_engine_core PUBLIC TELA_STATIC)
 tela_apply_warnings(tela_engine_core)
 
 add_library(tela_engine_deps INTERFACE)
-target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_seedvr2 tela_relayvsr tela_ideogram4 tela_engine_util)
+target_link_libraries(tela_engine_deps INTERFACE tela_h3_pipeline tela_qwen35 tela_seedvr2 tela_relayvsr tela_ideogram4 tela_engine_util)
 
 add_library(tela_engine STATIC $<TARGET_OBJECTS:tela_engine_core_obj> src/engine/registry.cpp src/engine/c_api.cpp)
 target_link_libraries(tela_engine PUBLIC tela_engine_deps)
@@ -838,6 +953,7 @@ if(TELA_TESTS)
   tela_add_host_test(os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core_host)
   tela_add_host_test(ideogram4_preview tests/cpu/models/ideogram4_preview.cpp tela_ideogram4_preview)
   tela_add_host_test(magi2_wave0_spec tests/cpu/models/magi2_wave0_spec.cpp tela_options_host)
+  tela_add_host_test(magi2_wave1_spec tests/cpu/models/magi2_wave1_spec.cpp tela_options_host tela_families_stub_host)
   tela_add_host_test(ring_reset_tsan tests/cpu/core/ring_reset_tsan.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host)
   tela_add_host_test(regression_seeds tests/cpu/core/regression_seeds.cpp tela_core_host)
@@ -1239,7 +1355,11 @@ if(TELA_TESTS)
   tela_add_test(l0 guidance_kernels tests/l0/guidance_kernels.cpp tela_common)
   tela_add_test(l0 wan_vae_ops tests/l0/wan_vae_ops.cpp tela_wan_vae)
   tela_add_test(l0 magi2_attn_sinks_oracle tests/l0/magi2_attn_sinks_oracle.cpp tela_kernels tela_gpu SANITIZER_KERNEL)
+  tela_add_test(l0 magi2_convrot_h256_oracle tests/l0/magi2_convrot_h256_oracle.cpp tela_kernels tela_gpu SANITIZER_KERNEL)
+  tela_add_test(l0 magi2_dense_allquant_oracle tests/l0/magi2_dense_allquant_oracle.cpp tela_kernels tela_gpu SANITIZER_KERNEL)
+  tela_add_test(l0 magi2_moe_swiglu7_allquant_oracle tests/l0/magi2_moe_swiglu7_allquant_oracle.cpp tela_kernels tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 magi2_wave0_ops_oracle tests/l0/magi2_wave0_ops_oracle.cu tela_common tela_wan_vae SANITIZER_KERNEL)
+  tela_add_test(l0 magi2_gdn_prefill_oracle tests/l0/magi2_gdn_prefill_oracle.cpp tela_qwen35 tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
   tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)
   tela_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp tela_seedvr2 tela_core)
