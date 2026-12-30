@@ -380,8 +380,9 @@ skinny_proj_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, const float*
       const float sum = kernels::warp_reduce_sum(acc[j][r]);
       const int gm = m0 + r;
       if (lane == 0 && gm < rows) {
-        const float scale = kRmsNorm ? s_inv_rms[r] : 1.0f;
-        out[std::size_t(gm) * std::size_t(out_cols) + std::size_t(gn)] = fmaf(sum, scale, b);
+        float val = sum;
+        if constexpr (kRmsNorm) val *= s_inv_rms[r];
+        out[std::size_t(gm) * std::size_t(out_cols) + std::size_t(gn)] = val + b;
       }
     }
   }
@@ -967,24 +968,6 @@ void launch_mul_attn_gate(const __nv_bfloat16* attn_out, const std::int32_t* per
   CUDA_CHECK(cudaGetLastError());
 }
 
-template <bool Scatter>
-void launch_apply_rope96_f32(const float* x, const float* rope, const std::int32_t* perm, __nv_bfloat16* out, int rows,
-                             int total_rows, int heads, int head_dim, const char* name, cudaStream_t stream) {
-  if (rows == 0) return;
-  TELA_CHECK(x != nullptr && rope != nullptr && out != nullptr && (!Scatter || perm != nullptr),
-             std::string(name) + ": null pointer");
-  TELA_CHECK(rows > 0 && total_rows > 0 && heads > 0 && head_dim >= k_rope_dim,
-             std::string(name) + ": invalid dimensions");
-  const std::size_t in_bytes = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(float);
-  const std::size_t out_bytes =
-      std::size_t(total_rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
-  TELA_CHECK(!overlaps(out, out_bytes, x, in_bytes), std::string(name) + ": x and out overlap");
-  const std::size_t total = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim - k_rope_half);
-  apply_rope96_kernel<float, Scatter, false><<<blocks_for(total, k_block), k_block, 0, stream>>>(
-      x, nullptr, rope, perm, out, rows, total_rows, heads, head_dim, 0.0f);
-  CUDA_CHECK(cudaGetLastError());
-}
-
 }  // namespace
 
 void rms_norm_skinny_proj_bf16_to_f32(const __nv_bfloat16* x, const float* weight, const float* bias, float* out,
@@ -1011,6 +994,7 @@ void mhc_pre(const __nv_bfloat16* s, const float* h_logits, __nv_bfloat16* h_pos
 
   mhc_sinkhorn_kernel<<<blocks_for(std::size_t(tokens), k_block), k_block, 0, stream>>>(h_logits, h_post, h_res,
                                                                                         tokens);
+  CUDA_CHECK(cudaGetLastError());
   if ((width & 7) == 0 && is_aligned16(s) && is_aligned16(inp)) {
     const int vec_cols = width >> 3;
     const std::size_t total = std::size_t(tokens) * std::size_t(vec_cols);
@@ -1075,18 +1059,6 @@ void apply_rope96(const __nv_bfloat16* x, const float* rope, __nv_bfloat16* out,
   apply_rope96_kernel<__nv_bfloat16, false, false><<<blocks_for(total, k_block), k_block, 0, stream>>>(
       x, nullptr, rope, nullptr, out, rows, rows, heads, head_dim, 0.0f);
   CUDA_CHECK(cudaGetLastError());
-}
-
-void apply_rope96_f32_to_bf16(const float* x, const float* rope, __nv_bfloat16* out, int rows, int heads, int head_dim,
-                              cudaStream_t stream) {
-  launch_apply_rope96_f32<false>(x, rope, nullptr, out, rows, rows, heads, head_dim,
-                                 "magi2::ops::apply_rope96_f32_to_bf16", stream);
-}
-
-void apply_rope96_scatter_f32_to_bf16(const float* x, const float* rope, const std::int32_t* perm, __nv_bfloat16* out,
-                                      int rows, int total_rows, int heads, int head_dim, cudaStream_t stream) {
-  launch_apply_rope96_f32<true>(x, rope, perm, out, rows, total_rows, heads, head_dim,
-                                "magi2::ops::apply_rope96_scatter_f32_to_bf16", stream);
 }
 
 void rms_norm_rope96_scatter_bf16(const __nv_bfloat16* x, const float* norm_weight, const float* rope,

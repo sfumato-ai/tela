@@ -37,16 +37,7 @@ namespace sw = seppia::weights;
 
 constexpr float k_rms_eps = 1e-6f;
 
-double bf16_to_f64(__nv_bfloat16 v) noexcept { return static_cast<double>(tela::bf16::to_f32(v)); }
-
 double sigmoid_f64(double x) noexcept { return 1.0 / (1.0 + std::exp(-x)); }
-
-double swiglu7_f64(double gate, double up) noexcept {
-  const double xg = std::min(gate, 7.0);
-  const double xu = std::clamp(up, -7.0, 7.0);
-  const double swish = (xg < -50.0) ? 0.0 : (xg / (1.0 + std::exp(-1.702 * xg)));
-  return swish * (xu + 1.0);
-}
 
 struct Metrics {
   double max_abs = 0.0;
@@ -65,7 +56,7 @@ Metrics compute_metrics(const std::vector<GotT>& got, const std::vector<double>&
   for (std::size_t i = 0; i < got.size(); ++i) {
     double g = 0.0;
     if constexpr (std::is_same_v<GotT, __nv_bfloat16>) {
-      g = bf16_to_f64(got[i]);
+      g = to_f64(got[i]);
     } else {
       g = static_cast<double>(got[i]);
     }
@@ -93,25 +84,16 @@ std::size_t ledger_device_owned_bytes() {
   return total;
 }
 
-bool expect_supported(const tela::gpu::Facts& facts, kmoe::W4A8TilePath path) noexcept {
-  switch (path) {
-    case kmoe::W4A8TilePath::m64_2stage:
-      return facts.cc >= 80;
-    case kmoe::W4A8TilePath::m128_3stage:
-      return facts.cc >= 86 && facts.smem >= kmoe::k_w4a8_m128_3stage_smem_bytes;
-  }
-  return false;
-}
-
 void test_w4a8_convrot_m128_vs_m64_and_oracle(const GpuContext& ctx, bool fast_mode) {
   const tela::gpu::Facts facts = tela::gpu::read(0);
-  const bool want_m64 = expect_supported(facts, kmoe::W4A8TilePath::m64_2stage);
-  const bool want_m128 = expect_supported(facts, kmoe::W4A8TilePath::m128_3stage);
-  TELA_TEST_CHECK(want_m64);
+  TELA_TEST_CHECK(facts.cc >= 80);
+  const bool want_m128 =
+      kmoe::pick_w4a8_tile_path(kmoe::k_w4a8_m128_tile_rows, 1, 1, kmoe::k_w4a8_m128_min_k, facts.cc, facts.smem) ==
+      kmoe::W4A8TilePath::m128_3stage;
 
   constexpr int k_hidden = 512;
   constexpr int k_inter = 2048;
-  constexpr int k_experts = 4;  // Experts 0 & 2 active; experts 1 & 3 are 0-token experts!
+  constexpr int k_experts = 4;
   constexpr int k_top_k = 1;
   const sw::MoeShape sshape{.hidden = k_hidden,
                             .inter = k_inter,
@@ -121,9 +103,6 @@ void test_w4a8_convrot_m128_vs_m64_and_oracle(const GpuContext& ctx, bool fast_m
 
   TestRng rng(0x57344138ULL);
 
-  // Build preunpacked int8 weights + channel scales for 4 experts.
-  // Small channel scale (~0.002 / sqrt(K)) keeps BF16 outputs in [-0.15, 0.15] so BF16 ULP <= 4e-4
-  // while still exercising wide int32 accumulation and swiglu7 math cleanly.
   const std::size_t up_exp_rows = static_cast<std::size_t>(2 * k_inter);
   const std::size_t up_exp_elems = up_exp_rows * static_cast<std::size_t>(k_hidden);
   std::vector<std::int8_t> h_w13_i8(static_cast<std::size_t>(k_experts) * up_exp_elems);
@@ -322,11 +301,9 @@ void test_w4a8_convrot_m128_vs_m64_and_oracle(const GpuContext& ctx, bool fast_m
               acc_g += static_cast<std::int64_t>(x_row[k]) * wg[k];
               acc_u += static_cast<std::int64_t>(x_row[k]) * wu[k];
             }
-            const double g_val = bf16_to_f64(tela::bf16::from_f32<__nv_bfloat16>(
-                static_cast<float>(static_cast<double>(acc_g) * xs * static_cast<double>(sc13_e[n]))));
-            const double u_val = bf16_to_f64(tela::bf16::from_f32<__nv_bfloat16>(
-                static_cast<float>(static_cast<double>(acc_u) * xs * static_cast<double>(sc13_e[k_inter + n]))));
-            ref_up_sub.push_back(swiglu7_f64(g_val, u_val));
+            const double g_val = static_cast<double>(acc_g) * xs * static_cast<double>(sc13_e[n]);
+            const double u_val = static_cast<double>(acc_u) * xs * static_cast<double>(sc13_e[k_inter + n]);
+            ref_up_sub.push_back(tela::test::magi2::fp64_swiglu7(g_val, u_val));
             got_up_sub.push_back(g_act_64[static_cast<std::size_t>(p) * k_inter + static_cast<std::size_t>(n)]);
           }
 
@@ -372,6 +349,134 @@ void test_w4a8_convrot_m128_vs_m64_and_oracle(const GpuContext& ctx, bool fast_m
             d_dn_128, [] {});
       }
     }
+  }
+
+  // ConvRot-256 live rotation parity: m128_3stage == m64_2stage + FP64 convrot256_f64 oracle.
+  {
+    kmoe::AsymW4A8Expert rot_expert{};
+    rot_expert.w13_s_channel = d_w13_sc.get();
+    rot_expert.w2_s_channel = d_w2_sc.get();
+    rot_expert.group_size = 16;
+    rot_expert.convrot_groupsize = 256;
+    rot_expert.w13_bits = 4;
+    rot_expert.w2_bits = 4;
+    rot_expert.gate_up = sw::GateUpLayout::split;
+
+    const int m_e0 = 129;
+    const int m_e2 = 65;
+    const int tokens = m_e0 + m_e2;
+    std::vector<__nv_bfloat16> h_x(static_cast<std::size_t>(tokens) * k_hidden);
+    for (auto& v : h_x) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal() * 1.2));
+    std::vector<std::int32_t> h_idx(static_cast<std::size_t>(tokens));
+    for (int t = 0; t < m_e0; ++t) h_idx[static_cast<std::size_t>(t)] = 0;
+    for (int t = 0; t < m_e2; ++t) h_idx[static_cast<std::size_t>(m_e0 + t)] = 2;
+
+    auto d_x = DeviceArray<__nv_bfloat16>::guarded(h_x.size(), 4096);
+    auto d_idx = DeviceArray<std::int32_t>::guarded(h_idx.size(), 4096);
+    d_x.upload(h_x);
+    d_idx.upload(h_idx);
+
+    const int tile_rows = 128;
+    const int max_t = (tokens + tile_rows - 1) / tile_rows + k_experts;
+    auto d_counts = DeviceArray<std::int32_t>::zeroed(k_experts);
+    auto d_tiles_n = DeviceArray<std::int32_t>::zeroed(1);
+    auto d_tiles = DeviceArray<smoe::TileArgs>::guarded(static_cast<std::size_t>(max_t), 4096);
+    auto d_pair_tok = DeviceArray<std::int32_t>::guarded(static_cast<std::size_t>(tokens), 4096);
+    auto d_pair_dst = DeviceArray<std::int32_t>::guarded(static_cast<std::size_t>(tokens), 4096);
+    smoe::RouteWork work{d_counts.get(), d_tiles_n.get(), d_tiles.get(), d_pair_tok.get(),
+                         d_pair_dst.get(), max_t, tile_rows, sshape};
+    smoe::route(d_idx.get(), tokens, work, ctx.stream.get());
+
+    const std::size_t up_ws_b = kmoe::asym_w4a8_up_act_workspace_bytes(sshape, tokens);
+    const std::size_t dn_ws_b = kmoe::asym_w4a8_down_act_workspace_bytes(sshape, tokens);
+    auto d_up_ws = DeviceArray<std::byte>::uninit(std::max<std::size_t>(up_ws_b, 256u));
+    auto d_dn_ws = DeviceArray<std::byte>::uninit(std::max<std::size_t>(dn_ws_b, 256u));
+
+    auto d_act_64 = DeviceArray<__nv_bfloat16>::guarded(static_cast<std::size_t>(tokens) * k_inter, 4096);
+    auto d_act_128 = DeviceArray<__nv_bfloat16>::guarded(static_cast<std::size_t>(tokens) * k_inter, 4096);
+    auto d_dn_64 = DeviceArray<__nv_bfloat16>::guarded(static_cast<std::size_t>(tokens) * k_hidden, 4096);
+    auto d_dn_128 = DeviceArray<__nv_bfloat16>::guarded(static_cast<std::size_t>(tokens) * k_hidden, 4096);
+    d_act_64.poison_nan();
+    d_act_128.poison_nan();
+    d_dn_64.poison_nan();
+    d_dn_128.poison_nan();
+
+    kmoe::wgemm_up_asym_w4a8_preunpacked(rot_expert, d_w13_i8.get(), d_x.get(), tokens, work, d_act_64.get(),
+                                        d_up_ws.get(), up_ws_b, ctx.stream.get(), kmoe::W4A8TilePath::m64_2stage);
+    kmoe::wgemm_down_asym_w4a8_preunpacked(rot_expert, d_w2_i8.get(), d_act_64.get(), tokens, work, d_dn_64.get(),
+                                          d_dn_ws.get(), dn_ws_b, ctx.stream.get(), kmoe::W4A8TilePath::m64_2stage);
+    if (want_m128) {
+      kmoe::wgemm_up_asym_w4a8_preunpacked(rot_expert, d_w13_i8.get(), d_x.get(), tokens, work, d_act_128.get(),
+                                          d_up_ws.get(), up_ws_b, ctx.stream.get(), kmoe::W4A8TilePath::m128_3stage);
+      kmoe::wgemm_down_asym_w4a8_preunpacked(rot_expert, d_w2_i8.get(), d_act_128.get(), tokens, work, d_dn_128.get(),
+                                            d_dn_ws.get(), dn_ws_b, ctx.stream.get(),
+                                            kmoe::W4A8TilePath::m128_3stage);
+    }
+    ctx.sync();
+    d_act_64.check_guards("w4a8_rot_act_64");
+    d_dn_64.check_guards("w4a8_rot_dn_64");
+    const auto g_act_64 = d_act_64.download();
+    const auto g_dn_64 = d_dn_64.download();
+    if (want_m128) {
+      d_act_128.check_guards("w4a8_rot_act_128");
+      d_dn_128.check_guards("w4a8_rot_dn_128");
+      const auto g_act_128 = d_act_128.download();
+      const auto g_dn_128 = d_dn_128.download();
+      TELA_TEST_CHECK(std::memcmp(g_act_64.data(), g_act_128.data(), g_act_64.size() * sizeof(__nv_bfloat16)) == 0);
+      TELA_TEST_CHECK(std::memcmp(g_dn_64.data(), g_dn_128.data(), g_dn_64.size() * sizeof(__nv_bfloat16)) == 0);
+    }
+
+    // Verify ConvRot-256 activation rotation + i8 GEMM against FP64 convrot256_f64 oracle on sampled rows.
+    const auto h_pair_tok = d_pair_tok.download();
+    const auto h_pair_dst = d_pair_dst.download();
+    std::vector<double> x_f64(h_x.size());
+    for (std::size_t i = 0; i < h_x.size(); ++i) x_f64[i] = to_f64(h_x[i]);
+    std::vector<double> x_rot_f64(x_f64.size());
+    tela::test::magi2::convrot256_f64(x_f64.data(), x_rot_f64.data(), tokens, k_hidden);
+    for (int t = 0; t < tokens; ++t) {
+      tela::test::magi2::quantize_row_i8_f64(x_rot_f64.data() + static_cast<std::size_t>(t) * k_hidden, k_hidden);
+    }
+    const std::array<int, 6> sample_pairs = {0, 1, 64, 128, m_e0, tokens - 1};
+    std::vector<__nv_bfloat16> got_dn_sub;
+    std::vector<double> ref_dn_sub;
+    for (int p : sample_pairs) {
+      const int tok = h_pair_tok[static_cast<std::size_t>(p)];
+      const int dst_r = h_pair_dst[static_cast<std::size_t>(p)];
+      const int exp_id = h_idx[static_cast<std::size_t>(tok)];
+      const double* x_row = x_rot_f64.data() + static_cast<std::size_t>(tok) * k_hidden;
+      const std::int8_t* w13_e = h_w13_i8.data() + static_cast<std::size_t>(exp_id) * up_exp_elems;
+      const float* sc13_e = h_w13_sc.data() + static_cast<std::size_t>(exp_id) * up_exp_rows;
+      std::vector<double> act_row(static_cast<std::size_t>(k_inter));
+      for (int n = 0; n < k_inter; ++n) {
+        double g_acc = 0.0;
+        double u_acc = 0.0;
+        const std::int8_t* wg = w13_e + static_cast<std::size_t>(n) * k_hidden;
+        const std::int8_t* wu = w13_e + static_cast<std::size_t>(k_inter + n) * k_hidden;
+        for (int k = 0; k < k_hidden; ++k) {
+          g_acc += x_row[k] * static_cast<double>(wg[k]);
+          u_acc += x_row[k] * static_cast<double>(wu[k]);
+        }
+        const double av = tela::test::magi2::fp64_swiglu7(g_acc * sc13_e[n], u_acc * sc13_e[k_inter + n]);
+        act_row[static_cast<std::size_t>(n)] = to_f64(tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(av)));
+      }
+      std::vector<double> act_rot(static_cast<std::size_t>(k_inter));
+      tela::test::magi2::convrot256_f64(act_row.data(), act_rot.data(), 1, k_inter);
+      tela::test::magi2::quantize_row_i8_f64(act_rot.data(), k_inter);
+      const std::int8_t* w2_e = h_w2_i8.data() + static_cast<std::size_t>(exp_id) * dn_exp_elems;
+      const float* sc2_e = h_w2_sc.data() + static_cast<std::size_t>(exp_id) * k_hidden;
+      for (int n = 0; n < k_hidden; ++n) {
+        double acc = 0.0;
+        const std::int8_t* wn = w2_e + static_cast<std::size_t>(n) * k_inter;
+        for (int k = 0; k < k_inter; ++k) acc += act_rot[static_cast<std::size_t>(k)] * static_cast<double>(wn[k]);
+        ref_dn_sub.push_back(acc * static_cast<double>(sc2_e[n]));
+        got_dn_sub.push_back(g_dn_64[static_cast<std::size_t>(dst_r) * k_hidden + static_cast<std::size_t>(n)]);
+      }
+    }
+    const Metrics m_rot = compute_metrics(got_dn_sub, ref_dn_sub);
+    std::printf("  [PASS] w4a8_convrot256 M=%d (e2=%d) m128==m64:BITEXACT | fp64_oracle(max=%.6f cos=%.7f)\n", m_e0,
+                m_e2, m_rot.max_abs, m_rot.cos);
+    TELA_TEST_CHECK(m_rot.max_abs <= 1e-3);
+    TELA_TEST_CHECK(m_rot.cos >= 0.99999);
   }
 }
 
@@ -481,7 +586,7 @@ void test_skinny_proj_fusions(const GpuContext& ctx, bool fast_mode) {
         if (tc.rms_norm) {
           double sum_sq = 0.0;
           for (int k = 0; k < tc.k; ++k) {
-            const double v = bf16_to_f64(xr[k]);
+            const double v = to_f64(xr[k]);
             sum_sq += v * v;
           }
           inv_rms = 1.0 / std::sqrt(sum_sq / static_cast<double>(tc.k) + static_cast<double>(k_rms_eps));
@@ -490,7 +595,7 @@ void test_skinny_proj_fusions(const GpuContext& ctx, bool fast_mode) {
           const float* wr = h_w.data() + static_cast<std::size_t>(n) * static_cast<std::size_t>(tc.k);
           double dot = 0.0;
           for (int k = 0; k < tc.k; ++k) {
-            dot += (bf16_to_f64(xr[k]) * inv_rms) * static_cast<double>(wr[k]);
+            dot += (to_f64(xr[k]) * inv_rms) * static_cast<double>(wr[k]);
           }
           if (tc.has_bias) dot += static_cast<double>(h_b[static_cast<std::size_t>(n)]);
           ref_sub.push_back(dot);
@@ -569,6 +674,7 @@ void test_rms_norm_rope96_scatter_fusion(const GpuContext& ctx, bool fast_mode) 
       auto d_rope = DeviceArray<float>::guarded(static_cast<std::size_t>(s) * 96u, 4096);
       d_coords.upload(h_coords);
       tela::magi2::ops::compute_fourier_rope96(d_coords.get(), d_rope.get(), s, true, ctx.stream.get());
+      ctx.sync();
 
       const std::size_t elems = static_cast<std::size_t>(s) * static_cast<std::size_t>(tc.heads) *
                                 static_cast<std::size_t>(tc.head_dim);
@@ -582,54 +688,73 @@ void test_rms_norm_rope96_scatter_fusion(const GpuContext& ctx, bool fast_mode) 
       std::vector<std::int32_t> h_perm(static_cast<std::size_t>(s));
       for (int i = 0; i < s; ++i) h_perm[static_cast<std::size_t>(i)] = (s - 1) - i;
 
-      // Build unfused FP32 rms_norm on host, then call existing apply_rope96_scatter_f32_to_bf16 as GPU baseline.
-      std::vector<float> h_x_norm(elems);
-      for (int slot = 0; slot < s * tc.heads; ++slot) {
-        const std::size_t base = static_cast<std::size_t>(slot) * static_cast<std::size_t>(tc.head_dim);
-        double sum_sq = 0.0;
-        for (int d = 0; d < tc.head_dim; ++d) {
-          const double v = bf16_to_f64(h_x[base + static_cast<std::size_t>(d)]);
-          sum_sq += v * v;
-        }
-        const double inv = 1.0 / std::sqrt(sum_sq / static_cast<double>(tc.head_dim) + static_cast<double>(k_rms_eps));
-        for (int d = 0; d < tc.head_dim; ++d) {
-          const double w = tc.has_weight ? static_cast<double>(h_nw[static_cast<std::size_t>(d)]) : 1.0;
-          h_x_norm[base + static_cast<std::size_t>(d)] =
-              static_cast<float>(bf16_to_f64(h_x[base + static_cast<std::size_t>(d)]) * inv * w);
+      // FP64 RMSNorm + RoPE96 + permute scatter oracle.
+      const auto h_rope = d_rope.download();
+      std::vector<double> ref_f64(elems, 0.0);
+      for (int r = 0; r < s; ++r) {
+        const int dst_r = h_perm[static_cast<std::size_t>(r)];
+        const float* rr = h_rope.data() + static_cast<std::size_t>(dst_r) * 96u;
+        for (int h = 0; h < tc.heads; ++h) {
+          const std::size_t src_base =
+              (static_cast<std::size_t>(r) * static_cast<std::size_t>(tc.heads) + static_cast<std::size_t>(h)) *
+              static_cast<std::size_t>(tc.head_dim);
+          const std::size_t dst_base =
+              (static_cast<std::size_t>(dst_r) * static_cast<std::size_t>(tc.heads) + static_cast<std::size_t>(h)) *
+              static_cast<std::size_t>(tc.head_dim);
+          double sum_sq = 0.0;
+          for (int d = 0; d < tc.head_dim; ++d) {
+            const double v = to_f64(h_x[src_base + static_cast<std::size_t>(d)]);
+            sum_sq += v * v;
+          }
+          const double inv = 1.0 / std::sqrt(sum_sq / static_cast<double>(tc.head_dim) + static_cast<double>(k_rms_eps));
+          auto normed = [&](int d) {
+            const double w = tc.has_weight ? static_cast<double>(h_nw[static_cast<std::size_t>(d)]) : 1.0;
+            return to_f64(h_x[src_base + static_cast<std::size_t>(d)]) * inv * w;
+          };
+          for (int lane = 0; lane < 48; ++lane) {
+            const double x1 = normed(lane);
+            const double x2 = normed(48 + lane);
+            const double si = static_cast<double>(rr[lane]);
+            const double c = static_cast<double>(rr[48 + lane]);
+            ref_f64[dst_base + static_cast<std::size_t>(lane)] = x1 * c - x2 * si;
+            ref_f64[dst_base + static_cast<std::size_t>(48 + lane)] = x2 * c + x1 * si;
+          }
+          for (int d = 96; d < tc.head_dim; ++d) {
+            ref_f64[dst_base + static_cast<std::size_t>(d)] = normed(d);
+          }
         }
       }
 
       auto d_x = DeviceArray<__nv_bfloat16>::guarded(elems, 4096);
-      auto d_x_norm = DeviceArray<float>::guarded(elems, 4096);
       auto d_nw = DeviceArray<float>::guarded(h_nw.size(), 4096);
       auto d_perm = DeviceArray<std::int32_t>::guarded(h_perm.size(), 4096);
-      auto d_out_ref = DeviceArray<__nv_bfloat16>::guarded(elems, 4096);
       auto d_out_fused = DeviceArray<__nv_bfloat16>::guarded(elems, 4096);
       d_x.upload(h_x);
-      d_x_norm.upload(h_x_norm);
       d_nw.upload(h_nw);
       d_perm.upload(h_perm);
-      d_out_ref.poison_nan();
       d_out_fused.poison_nan();
 
-      tela::magi2::ops::apply_rope96_scatter_f32_to_bf16(d_x_norm.get(), d_rope.get(), d_perm.get(), d_out_ref.get(), s,
-                                                         s, tc.heads, tc.head_dim, ctx.stream.get());
       tela::magi2::ops::rms_norm_rope96_scatter_bf16(d_x.get(), tc.has_weight ? d_nw.get() : nullptr, d_rope.get(),
                                                      d_perm.get(), d_out_fused.get(), s, s, tc.heads, tc.head_dim,
                                                      k_rms_eps, ctx.stream.get());
       ctx.sync();
       d_out_fused.check_guards(tc.name);
 
-      const auto g_ref = d_out_ref.download();
       const auto g_fused = d_out_fused.download();
-      std::vector<double> ref_f64(g_ref.size());
-      for (std::size_t i = 0; i < g_ref.size(); ++i) ref_f64[i] = bf16_to_f64(g_ref[i]);
-      const Metrics m = compute_metrics(g_fused, ref_f64);
+      const Metrics m_raw = compute_metrics(g_fused, ref_f64);
+      std::vector<double> ref_bf16_f64(ref_f64.size());
+      for (std::size_t i = 0; i < ref_f64.size(); ++i) {
+        ref_bf16_f64[i] = to_f64(tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(ref_f64[i])));
+      }
+      const Metrics m = compute_metrics(g_fused, ref_bf16_f64);
+      TELA_TEST_CHECK(m_raw.rel_l2 <= 2.5e-3);
+      TELA_TEST_CHECK(m_raw.cos >= 0.99999);
       TELA_TEST_CHECK(m.rel_l2 <= 5e-4);
       TELA_TEST_CHECK(m.cos >= 0.99999);
 
       if (s == 65 || (fast_mode && s == 33)) {
-        std::printf("  [PASS] %-28s S=%3d rel_l2=%.7f cos=%.8f\n", tc.name, s, m.rel_l2, m.cos);
+        std::printf("  [PASS] %-28s S=%3d rel_l2=%.7f (fp64=%.6f) cos=%.8f\n", tc.name, s, m.rel_l2, m_raw.rel_l2,
+                    m.cos);
         verify_graph_capture_parity(
             ctx.stream.get(),
             [&] {
@@ -695,10 +820,10 @@ void test_mhc_pre_vec8_and_permute_gate_fusions(const GpuContext& ctx, bool fast
       const auto g_hr = d_hr.download();
       const auto g_vec = d_inp_vec.download();
       const auto g_off = d_inp_off.download();
-      for (__nv_bfloat16 v : g_hp) TELA_TEST_CHECK(std::isfinite(bf16_to_f64(v)));
-      for (__nv_bfloat16 v : g_hr) TELA_TEST_CHECK(std::isfinite(bf16_to_f64(v)));
+      for (__nv_bfloat16 v : g_hp) TELA_TEST_CHECK(std::isfinite(to_f64(v)));
+      for (__nv_bfloat16 v : g_hr) TELA_TEST_CHECK(std::isfinite(to_f64(v)));
       std::vector<double> off_f64(inp_elems);
-      for (std::size_t i = 0; i < inp_elems; ++i) off_f64[i] = bf16_to_f64(g_off[i + 1u]);
+      for (std::size_t i = 0; i < inp_elems; ++i) off_f64[i] = to_f64(g_off[i + 1u]);
       const Metrics m = compute_metrics(g_vec, off_f64);
       TELA_TEST_CHECK(m.rel_l2 <= 5e-4);
       TELA_TEST_CHECK(m.cos >= 0.99999);
@@ -778,7 +903,7 @@ void test_mhc_pre_vec8_and_permute_gate_fusions(const GpuContext& ctx, bool fast
             const std::size_t src_i = (static_cast<std::size_t>(src_r) * heads + static_cast<std::size_t>(h)) *
                                           static_cast<std::size_t>(head_dim) +
                                       static_cast<std::size_t>(d);
-            ref_f64[dst_i] = bf16_to_f64(h_attn[src_i]) * g;
+            ref_f64[dst_i] = to_f64(h_attn[src_i]) * g;
           }
         }
       }
@@ -803,6 +928,124 @@ void test_mhc_pre_vec8_and_permute_gate_fusions(const GpuContext& ctx, bool fast
   }
 }
 
+void test_ops_negative_guards(const GpuContext& ctx) {
+  auto d_bf16 = DeviceArray<__nv_bfloat16>::zeroed(4096);
+  auto d_bf16_b = DeviceArray<__nv_bfloat16>::zeroed(4096);
+  auto d_f32 = DeviceArray<float>::zeroed(4096);
+  auto d_f32_b = DeviceArray<float>::zeroed(4096);
+  auto d_perm = DeviceArray<std::int32_t>::zeroed(64);
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+  auto require_throws = [](auto&& fn, const char* what) {
+    TELA_TEST_CHECK(!::check::error_of(fn).empty());
+    (void)what;
+  };
+
+  // rms_norm_skinny_proj_bf16_to_f32 guards.
+  require_throws(
+      [&] {
+        tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_bf16.get(), d_f32.get(), nullptr, d_f32_b.get(), 4, 64, 16,
+                                                           0.0f, ctx.stream.get());
+      },
+      "rms_skinny eps=0");
+  require_throws(
+      [&] {
+        tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_bf16.get(), d_f32.get(), nullptr, d_f32_b.get(), 4, 64, 16,
+                                                           nan_f, ctx.stream.get());
+      },
+      "rms_skinny eps=NaN");
+  require_throws(
+      [&] {
+        tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_bf16.get(), d_f32.get(), nullptr, d_f32.get(), 4, 64, 16,
+                                                           k_rms_eps, ctx.stream.get());
+      },
+      "rms_skinny out overlaps w");
+  require_throws(
+      [&] {
+        tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_bf16.get(), d_f32.get(), nullptr, d_f32_b.get(), 4, 0, 16,
+                                                           k_rms_eps, ctx.stream.get());
+      },
+      "rms_skinny k=0");
+
+  // bf16_skinny_proj_to_f32 guards.
+  require_throws(
+      [&] {
+        tela::magi2::ops::bf16_skinny_proj_to_f32(nullptr, d_f32.get(), nullptr, d_f32_b.get(), 4, 64, 16,
+                                                  ctx.stream.get());
+      },
+      "bf16_skinny null x");
+  require_throws(
+      [&] {
+        tela::magi2::ops::bf16_skinny_proj_to_f32(d_bf16.get(), d_f32.get(), d_f32_b.get(), d_f32_b.get(), 4, 64, 16,
+                                                  ctx.stream.get());
+      },
+      "bf16_skinny out overlaps bias");
+  require_throws(
+      [&] {
+        tela::magi2::ops::bf16_skinny_proj_to_f32(d_bf16.get(), d_f32.get(), nullptr, d_f32_b.get(), 4, 64, 0,
+                                                  ctx.stream.get());
+      },
+      "bf16_skinny n=0");
+
+  // rms_norm_rope96_scatter_bf16 guards.
+  require_throws(
+      [&] {
+        tela::magi2::ops::rms_norm_rope96_scatter_bf16(d_bf16.get(), d_f32.get(), d_f32_b.get(), d_perm.get(),
+                                                       d_bf16_b.get(), 4, 4, 2, 64, k_rms_eps, ctx.stream.get());
+      },
+      "rope96 head_dim<96");
+  require_throws(
+      [&] {
+        tela::magi2::ops::rms_norm_rope96_scatter_bf16(d_bf16.get(), d_f32.get(), d_f32_b.get(), nullptr,
+                                                       d_bf16_b.get(), 4, 4, 2, 128, k_rms_eps, ctx.stream.get());
+      },
+      "rope96 null perm");
+  require_throws(
+      [&] {
+        tela::magi2::ops::rms_norm_rope96_scatter_bf16(d_bf16.get(), d_f32.get(), d_f32_b.get(), d_perm.get(),
+                                                       d_bf16_b.get(), 4, 4, 2, 128, -1e-6f, ctx.stream.get());
+      },
+      "rope96 eps<0");
+  require_throws(
+      [&] {
+        tela::magi2::ops::rms_norm_rope96_scatter_bf16(d_bf16.get(), d_f32.get(), d_f32_b.get(), d_perm.get(),
+                                                       d_bf16_b.get(), 4, 4, 2, 128, nan_f, ctx.stream.get());
+      },
+      "rope96 eps=NaN");
+  require_throws(
+      [&] {
+        tela::magi2::ops::rms_norm_rope96_scatter_bf16(d_bf16.get(), d_f32.get(), d_f32_b.get(), d_perm.get(),
+                                                       d_bf16.get(), 4, 4, 2, 128, k_rms_eps, ctx.stream.get());
+      },
+      "rope96 out overlaps x");
+
+  // modality_permute_mul_attn_gate_bf16 guards.
+  require_throws(
+      [&] {
+        tela::magi2::ops::modality_permute_mul_attn_gate_bf16(d_bf16.get(), nullptr, d_f32.get(), d_bf16_b.get(), 4, 4,
+                                                              2, 128, ctx.stream.get());
+      },
+      "perm_gate null perm");
+  require_throws(
+      [&] {
+        tela::magi2::ops::modality_permute_mul_attn_gate_bf16(d_bf16.get(), d_perm.get(), nullptr, d_bf16_b.get(), 4, 4,
+                                                              2, 128, ctx.stream.get());
+      },
+      "perm_gate null gate");
+  require_throws(
+      [&] {
+        tela::magi2::ops::modality_permute_mul_attn_gate_bf16(d_bf16.get(), d_perm.get(), d_f32.get(), d_bf16.get(), 4,
+                                                              4, 2, 128, ctx.stream.get());
+      },
+      "perm_gate out overlaps src");
+  require_throws(
+      [&] {
+        tela::magi2::ops::modality_permute_mul_attn_gate_bf16(d_bf16.get(), d_perm.get(), d_f32.get(), d_bf16_b.get(),
+                                                              4, 4, 2, 0, ctx.stream.get());
+      },
+      "perm_gate head_dim=0");
+  std::printf("  [PASS] ops negative fail-fast guards ok\n");
+}
+
 void run_microbench(const GpuContext& ctx) {
   constexpr int k_warmup = 5;
   constexpr int k_iters = 20;
@@ -822,8 +1065,9 @@ void run_microbench(const GpuContext& ctx) {
     CUDA_CHECK(cudaEventDestroy(e1));
     return ms / static_cast<float>(k_iters);
   };
+  auto safe_div = [](float num, float den) noexcept { return (den > 0.0f) ? (num / den) : 0.0f; };
 
-  // 1. W4A8-ConvRot MoE GEMM: m64_2stage vs m128_3stage on real 256-expert MAGI-2 HBM shapes (512 MiB w13, 256 MiB w2).
+  const tela::gpu::Facts facts = tela::gpu::read(0);
   constexpr int k_hidden = 512;
   constexpr int k_inter = 2048;
   constexpr int k_experts = 256;
@@ -873,27 +1117,36 @@ void run_microbench(const GpuContext& ctx) {
     auto d_up_ws = DeviceArray<std::byte>::uninit(up_ws_b);
     auto d_dn_ws = DeviceArray<std::byte>::uninit(dn_ws_b);
 
+    const kmoe::W4A8TilePath up_pick =
+        kmoe::pick_w4a8_tile_path(tokens, k_top_k, k_experts, k_hidden, facts.cc, facts.smem, work.tile_rows);
+    const kmoe::W4A8TilePath dn_pick =
+        kmoe::pick_w4a8_tile_path(tokens, k_top_k, k_experts, k_inter, facts.cc, facts.smem, work.tile_rows);
+
     const float up64 = time_ms([&] {
       kmoe::wgemm_up_asym_w4a8_preunpacked(expert, d_w13.get(), d_x.get(), tokens, work, d_act.get(), d_up_ws.get(),
                                           up_ws_b, ctx.stream.get(), kmoe::W4A8TilePath::m64_2stage);
     });
-    const float up128 = time_ms([&] {
+    const float up_auto = time_ms([&] {
       kmoe::wgemm_up_asym_w4a8_preunpacked(expert, d_w13.get(), d_x.get(), tokens, work, d_act.get(), d_up_ws.get(),
-                                          up_ws_b, ctx.stream.get(), kmoe::W4A8TilePath::m128_3stage);
+                                          up_ws_b, ctx.stream.get(), up_pick);
     });
     const float dn64 = time_ms([&] {
       kmoe::wgemm_down_asym_w4a8_preunpacked(expert, d_w2.get(), d_act.get(), tokens, work, d_dn.get(), d_dn_ws.get(),
                                             dn_ws_b, ctx.stream.get(), kmoe::W4A8TilePath::m64_2stage);
     });
-    const float dn128 = time_ms([&] {
+    const float dn_auto = time_ms([&] {
       kmoe::wgemm_down_asym_w4a8_preunpacked(expert, d_w2.get(), d_act.get(), tokens, work, d_dn.get(), d_dn_ws.get(),
-                                            dn_ws_b, ctx.stream.get(), kmoe::W4A8TilePath::m128_3stage);
+                                            dn_ws_b, ctx.stream.get(), dn_pick);
     });
-    std::printf("  w4a8_convrot (256 exp, tok=%5d, M/exp=%3d): up %.3fms -> %.3fms (%.2fx) | dn %.3fms -> %.3fms (%.2fx)\n",
-                tokens, avg_m, up64, up128, up64 / up128, dn64, dn128, dn64 / dn128);
+    const float base_tot = up64 + dn64;
+    const float pick_tot = up_auto + dn_auto;
+    std::printf("  w4a8_convrot (256 exp, tok=%5d, M/exp=%3d): up[m%d]=%.3fms | dn[m%d] %.3fms -> %.3fms (%.2fx) | "
+                "combined %.3fms -> %.3fms (%.2fx)\n",
+                tokens, avg_m, up_pick == kmoe::W4A8TilePath::m128_3stage ? 128 : 64, up_auto,
+                dn_pick == kmoe::W4A8TilePath::m128_3stage ? 128 : 64, dn64, dn_auto, safe_div(dn64, dn_auto), base_tot,
+                pick_tot, safe_div(base_tot, pick_tot));
   }
 
-  // 2. Production ops.cu kernels at S=4096.
   constexpr int s = 4096;
   auto d_s24k = DeviceArray<__nv_bfloat16>::zeroed(std::size_t(s) * 24576u);
   auto d_w24 = DeviceArray<float>::zeroed(24u * 24576u);
@@ -931,8 +1184,8 @@ void run_microbench(const GpuContext& ctx) {
   });
   std::printf("  ops(S=4096): mhc_rms_proj=%.3fms (%.0f GB/s eff) | linear_g=%.3fms (%.0f GB/s eff) | "
               "q_rms_rope=%.3fms | perm_gate %.3fms -> %.3fms (%.2fx)\n",
-              ms_mhc_proj, (201.3 / ms_mhc_proj), ms_lg, (50.3 / ms_lg), ms_q_rope, ms_pg_unfused, ms_pg_fused,
-              ms_pg_unfused / ms_pg_fused);
+              ms_mhc_proj, safe_div(201.3f, ms_mhc_proj), ms_lg, safe_div(50.3f, ms_lg), ms_q_rope, ms_pg_unfused,
+              ms_pg_fused, safe_div(ms_pg_unfused, ms_pg_fused));
 }
 
 }  // namespace
@@ -952,6 +1205,7 @@ int main(int argc, char** argv) {
     test_skinny_proj_fusions(ctx, fast_mode);
     test_rms_norm_rope96_scatter_fusion(ctx, fast_mode);
     test_mhc_pre_vec8_and_permute_gate_fusions(ctx, fast_mode);
+    test_ops_negative_guards(ctx);
     if (bench_mode) run_microbench(ctx);
     vram.check_clean("magi2_perf_wave2a_kernels");
     TELA_TEST_EQ(ledger_device_owned_bytes(), owned0);

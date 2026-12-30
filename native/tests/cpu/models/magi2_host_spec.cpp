@@ -1392,6 +1392,7 @@ void test_w3a8_config_and_stride_spec(const fs::path& dir) {
 
 void test_w4a8_tile_path_dispatch_matrix() {
   using tela::kernels::moe::k_w4a8_m128_3stage_smem_bytes;
+  using tela::kernels::moe::k_w4a8_m128_min_k;
   using tela::kernels::moe::k_w4a8_m128_tile_rows;
   using tela::kernels::moe::k_w4a8_tile_path_count;
   using tela::kernels::moe::pick_w4a8_tile_path;
@@ -1400,36 +1401,93 @@ void test_w4a8_tile_path_dispatch_matrix() {
   std::array<int, k_w4a8_tile_path_count> hit_count{};
   const std::array<int, 4> ccs = {80, 86, 89, 120};
   const std::array<std::size_t, 3> smems = {49152u, k_w4a8_m128_3stage_smem_bytes, 101376u};
+  const std::array<int, 4> k_dims = {256, 512, k_w4a8_m128_min_k, 2048};
+  const std::array<int, 3> tile_rows_set = {32, 64, 128};
   const std::array<int, 7> avg_targets = {0, 32, 63, 64, 96, 128, 512};
   constexpr int k_top_k = 8;
   constexpr int k_experts = 256;
 
   for (int cc : ccs) {
     for (std::size_t smem : smems) {
-      for (int avg : avg_targets) {
-        const int tokens = (avg * k_experts) / k_top_k;
-        const W4A8TilePath got = pick_w4a8_tile_path(tokens, k_top_k, k_experts, cc, smem);
-        const bool want_m128 =
-            (cc >= 86 && smem >= k_w4a8_m128_3stage_smem_bytes && avg >= k_w4a8_m128_tile_rows / 2);
-        const W4A8TilePath expected = want_m128 ? W4A8TilePath::m128_3stage : W4A8TilePath::m64_2stage;
-        check::require(got == expected, "pick_w4a8_tile_path mismatch");
-        ++hit_count[static_cast<std::size_t>(got)];
+      for (int k_dim : k_dims) {
+        for (int tr : tile_rows_set) {
+          for (int avg : avg_targets) {
+            const int tokens = (avg * k_experts) / k_top_k;
+            const W4A8TilePath got = pick_w4a8_tile_path(tokens, k_top_k, k_experts, k_dim, cc, smem, tr);
+            const bool want_m128 = (cc >= 86 && smem >= k_w4a8_m128_3stage_smem_bytes && k_dim >= k_w4a8_m128_min_k &&
+                                    tr >= k_w4a8_m128_tile_rows / 2 && avg >= k_w4a8_m128_tile_rows / 2);
+            const W4A8TilePath expected = want_m128 ? W4A8TilePath::m128_3stage : W4A8TilePath::m64_2stage;
+            check::require(got == expected, "pick_w4a8_tile_path mismatch");
+            ++hit_count[static_cast<std::size_t>(got)];
+          }
+        }
       }
     }
   }
 
+  // MAGI-2 production shapes: up (K=512) -> m64_2stage; down (K=2048) -> m128_3stage; small route_tile_rows -> m64.
+  check::require(pick_w4a8_tile_path(8192, 8, 256, 512, 89, 101376u, 128) == W4A8TilePath::m64_2stage,
+                 "K=512 up must pick m64_2stage");
+  check::require(pick_w4a8_tile_path(8192, 8, 256, 2048, 89, 101376u, 128) == W4A8TilePath::m128_3stage,
+                 "K=2048 down must pick m128_3stage");
+  check::require(pick_w4a8_tile_path(128, 8, 4, 2048, 89, 101376u, 32) == W4A8TilePath::m64_2stage,
+                 "route_tile_rows=32 must pick m64_2stage");
+
   // Degenerate / invalid counts must always fall back cleanly to m64_2stage without division by zero.
-  check::require(pick_w4a8_tile_path(0, 8, 256, 89, 101376u) == W4A8TilePath::m64_2stage, "tokens=0");
-  check::require(pick_w4a8_tile_path(-16, 8, 256, 89, 101376u) == W4A8TilePath::m64_2stage, "tokens<0");
-  check::require(pick_w4a8_tile_path(8192, 0, 256, 89, 101376u) == W4A8TilePath::m64_2stage, "top_k=0");
-  check::require(pick_w4a8_tile_path(8192, 8, 0, 89, 101376u) == W4A8TilePath::m64_2stage, "experts=0");
-  check::require(pick_w4a8_tile_path(8192, 8, 256, 89, k_w4a8_m128_3stage_smem_bytes - 1u) == W4A8TilePath::m64_2stage,
+  check::require(pick_w4a8_tile_path(0, 8, 256, 2048, 89, 101376u) == W4A8TilePath::m64_2stage, "tokens=0");
+  check::require(pick_w4a8_tile_path(-16, 8, 256, 2048, 89, 101376u) == W4A8TilePath::m64_2stage, "tokens<0");
+  check::require(pick_w4a8_tile_path(8192, 0, 256, 2048, 89, 101376u) == W4A8TilePath::m64_2stage, "top_k=0");
+  check::require(pick_w4a8_tile_path(8192, 8, 0, 2048, 89, 101376u) == W4A8TilePath::m64_2stage, "experts=0");
+  check::require(pick_w4a8_tile_path(8192, 8, 256, 0, 89, 101376u) == W4A8TilePath::m64_2stage, "k_dim=0");
+  check::require(pick_w4a8_tile_path(8192, 8, 256, 2048, 89, k_w4a8_m128_3stage_smem_bytes - 1u) ==
+                     W4A8TilePath::m64_2stage,
                  "smem below threshold");
 
   for (std::size_t i = 0; i < k_w4a8_tile_path_count; ++i) {
     check::require(hit_count[i] > 0, "every W4A8TilePath enumerator must be exercised");
   }
   std::printf("PASS magi2_host_spec: pick_w4a8_tile_path matrix ok (m64=%d, m128=%d)\n", hit_count[0], hit_count[1]);
+}
+
+void test_pick_moe_token_chunk() {
+  const m2::Config cfg = m2::Config::magi2_482b();
+  const std::size_t per_asym = m2::moe_scratch_bytes_per_token(cfg, false);
+  const std::size_t per_rot = m2::moe_scratch_bytes_per_token(cfg, true);
+  check::require(per_asym > 0u && per_rot > per_asym, "non-asym convrot scratch per token must exceed asym");
+
+  // Small / zero sequence lengths clamp to k_min_moe_token_chunk.
+  check::require(m2::pick_moe_token_chunk(0, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
+                 "total_rows=0");
+  check::require(m2::pick_moe_token_chunk(4096, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
+                 "total_rows<min");
+  check::require(m2::pick_moe_token_chunk(60000, cfg, 0u, false) == m2::k_min_moe_token_chunk, "usable=0");
+
+  // Monotonicity with usable VRAM and clamping to [min, min(total_rows, max)].
+  const std::array<std::size_t, 6> budgets = {
+      0u, std::size_t(1) << 30, std::size_t(4) << 30, std::size_t(8) << 30, std::size_t(16) << 30,
+      std::size_t(32) << 30,
+  };
+  int prev = 0;
+  for (std::size_t b : budgets) {
+    const int c = m2::pick_moe_token_chunk(60000, cfg, b, false);
+    check::require(c >= m2::k_min_moe_token_chunk && c <= m2::k_max_moe_token_chunk, "chunk range");
+    check::require(c % m2::k_moe_token_chunk_align == 0, "chunk alignment");
+    check::require(c >= prev, "chunk must be monotonic in usable VRAM");
+    prev = c;
+  }
+  check::require(prev == m2::k_max_moe_token_chunk, "32 GiB usable must reach max chunk");
+
+  // Exact total_rows cap when total_rows lies in (min, max).
+  check::require(m2::pick_moe_token_chunk(13579, cfg, std::size_t(32) << 30, false) == 13579,
+                 "chunk must not exceed total_rows");
+
+  // Extra non-asym convrot scratch reduces chunk under an intermediate budget.
+  const std::size_t mid_budget = per_asym * 16384u * 4u;
+  const int c_asym = m2::pick_moe_token_chunk(60000, cfg, mid_budget, false);
+  const int c_rot = m2::pick_moe_token_chunk(60000, cfg, mid_budget, true);
+  check::require(c_asym == 16384 && c_rot < c_asym, "non-asym convrot extra scratch must shrink chunk");
+
+  std::printf("PASS magi2_host_spec: pick_moe_token_chunk ok (per_asym=%zuB, per_rot=%zuB)\n", per_asym, per_rot);
 }
 
 }  // namespace
@@ -1448,5 +1506,6 @@ int main() {
     test_rba_nvfp4_and_convrot_w4a4_config(tmp.dir);
     test_w3a8_config_and_stride_spec(tmp.dir);
     test_w4a8_tile_path_dispatch_matrix();
+    test_pick_moe_token_chunk();
   });
 }

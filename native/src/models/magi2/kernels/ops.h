@@ -25,12 +25,6 @@ void compute_fourier_rope96(const float* coords, float* rope, int rows, bool mul
 void apply_rope96(const __nv_bfloat16* x, const float* rope, __nv_bfloat16* out, int rows, int heads, int head_dim,
                   cudaStream_t stream);
 
-void apply_rope96_f32_to_bf16(const float* x, const float* rope, __nv_bfloat16* out, int rows, int heads, int head_dim,
-                              cudaStream_t stream);
-
-void apply_rope96_scatter_f32_to_bf16(const float* x, const float* rope, const std::int32_t* perm, __nv_bfloat16* out,
-                                      int rows, int total_rows, int heads, int head_dim, cudaStream_t stream);
-
 void rms_norm_rope96_scatter_bf16(const __nv_bfloat16* x, const float* norm_weight, const float* rope,
                                   const std::int32_t* perm, __nv_bfloat16* out, int rows, int total_rows, int heads,
                                   int head_dim, float eps, cudaStream_t stream);

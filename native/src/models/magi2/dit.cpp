@@ -39,37 +39,8 @@ constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 constexpr std::size_t k_ring_headroom_bytes = std::size_t(1536) << 20;
 constexpr int k_max_ring_slots = 10;
 constexpr int k_token_chunk = 4096;
-constexpr int k_min_moe_token_chunk = 8192;
-constexpr int k_max_moe_token_chunk = 32768;
-constexpr int k_moe_token_chunk_align = 4096;
 constexpr float k_rms_eps = 1e-6f;
-
-std::size_t moe_scratch_bytes_per_token(const Config& cfg, bool has_non_asym_convrot) noexcept {
-  const std::size_t d_head = static_cast<std::size_t>(cfg.moe_d_head());
-  const std::size_t e_inter = static_cast<std::size_t>(cfg.expert_intermediate);
-  const std::size_t top_k = static_cast<std::size_t>(cfg.moe_top_k);
-  const std::size_t persistent =
-      2u * top_k * sizeof(std::int32_t) + d_head * sizeof(__nv_bfloat16) + top_k * e_inter * sizeof(__nv_bfloat16);
-  const std::size_t down_peak =
-      top_k * d_head * sizeof(__nv_bfloat16) + d_head * sizeof(__nv_bfloat16) + top_k * (e_inter + sizeof(float)) +
-      (has_non_asym_convrot ? (top_k * e_inter * sizeof(__nv_bfloat16)) : 0u);
-  const std::size_t tile_overhead = std::max<std::size_t>(1u, top_k / 32u) * sizeof(smoe::TileArgs);
-  return persistent + down_peak + tile_overhead;
-}
-
-int pick_moe_token_chunk(int total_rows, const Config& cfg, std::size_t usable_vram_bytes,
-                         bool has_non_asym_convrot) noexcept {
-  if (total_rows <= 0) return k_min_moe_token_chunk;
-  const std::size_t per_tok = moe_scratch_bytes_per_token(cfg, has_non_asym_convrot);
-  if (per_tok == 0u) return k_min_moe_token_chunk;
-  const std::size_t budget = usable_vram_bytes / 4u;
-  const std::size_t raw = budget / per_tok;
-  const std::size_t aligned = (raw / static_cast<std::size_t>(k_moe_token_chunk_align)) *
-                              static_cast<std::size_t>(k_moe_token_chunk_align);
-  const int capped = static_cast<int>(std::clamp<std::size_t>(
-      aligned, static_cast<std::size_t>(k_min_moe_token_chunk), static_cast<std::size_t>(k_max_moe_token_chunk)));
-  return std::max(k_min_moe_token_chunk, std::min(total_rows, capped));
-}
+static_assert(sizeof(smoe::TileArgs) == k_moe_tile_args_bytes, "TileArgs size mismatch");
 
 attn::Device to_attn_device(const gpu::Facts& f) noexcept { return gpu::device(f); }
 
@@ -662,8 +633,8 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   return k;
 }
 
-std::size_t Dit::scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
-                               bool spark_enabled) const {
+std::size_t Dit::scratch_bytes_for_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes,
+                                         bool spark_enabled, int moe_chunk) const {
   TELA_CHECK(loaded_, "magi2 dit: scratch_bytes called before load");
   ForwardInput dummy{};
   dummy.total_rows = total_rows;
@@ -671,8 +642,13 @@ std::size_t Dit::scratch_bytes(int total_rows, int valid_rows, std::array<int, 3
   dummy.sizes = sizes;
   dummy.spark_enabled = spark_enabled;
   nn::Ctx m = nn::Ctx::measure();
-  execute_forward(m, dummy, nullptr, nullptr);
+  execute_forward(m, dummy, nullptr, nullptr, moe_chunk);
   return m.total_bytes(k_align);
+}
+
+std::size_t Dit::scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
+                               bool spark_enabled) const {
+  return scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, moe_token_chunk_);
 }
 
 std::size_t Dit::ring_bytes() const noexcept {
@@ -686,14 +662,15 @@ std::size_t Dit::ring_bytes() const noexcept {
 
 std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
                                         bool spark_enabled) const {
-  const std::size_t need_s = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled);
-  const std::size_t ds = (need_s > scratch_arena_.capacity()) ? (need_s - scratch_arena_.capacity()) : 0u;
+  const int chosen_chunk = compute_moe_token_chunk(total_rows);
+  const std::size_t need_s = scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, chosen_chunk);
+  const std::size_t ds = vram::sat_sub(need_s, scratch_arena_.capacity());
   const Pieces& sp = weights_.stream_pieces();
   if (sp.copies.empty() || sp.slot_bytes == 0u) return ds;
   const int slots =
       (ring_slots_ > 0) ? ring_slots_ : compute_ring_slots(weights_, device_, ds, ring_arena_.capacity());
   const std::size_t need_r = ring_arena_bytes(sp.slot_bytes, slots, weights_.post_upload_scratch_bytes());
-  const std::size_t dr = (need_r > ring_arena_.capacity()) ? (need_r - ring_arena_.capacity()) : 0u;
+  const std::size_t dr = vram::sat_sub(need_r, ring_arena_.capacity());
   return checked::add(ds, dr);
 }
 
@@ -715,10 +692,15 @@ int Dit::compute_moe_token_chunk(int total_rows) const noexcept {
   const bool has_non_asym_convrot = (!w2_asym && qs.convrot_groupsize == linear::convrot::k_group_size);
   try {
     const std::size_t explicit_cap = weights_.options().vram_budget_bytes.value_or(0u);
+    const std::size_t ring_growth = vram::sat_sub(ring_bytes(), ring_arena_.capacity());
     const std::size_t usable =
-        vram::usable_bytes(device_, scratch_arena_.capacity(), explicit_cap, ring_bytes());
+        vram::usable_bytes(device_, scratch_arena_.capacity(), explicit_cap, ring_growth);
     return pick_moe_token_chunk(total_rows, cfg, usable, has_non_asym_convrot);
   } catch (...) {
+    try {
+      perf::state().note("magi2_moe_chunk_fallback", "vram_probe_failed");
+    } catch (...) {
+    }
     return k_min_moe_token_chunk;
   }
 }
@@ -736,6 +718,7 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
   if (scratch_arena_.capacity() < need) {
     clear_graph();
     if (moe_token_chunk_ > k_min_moe_token_chunk && !scratch_arena_.try_resize(need)) {
+      perf::state().note("magi2_moe_chunk_fallback", "scratch_resize_oom");
       moe_token_chunk_ = k_min_moe_token_chunk;
       need = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled);
     }
@@ -769,7 +752,8 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
   ring_slots_ = slots;
 }
 
-void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream) const {
+void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream,
+                          int moe_chunk_limit) const {
   const Config& cfg = weights_.config();
   const int s = in.total_rows;
   const int valid = in.valid_rows;
@@ -1275,7 +1259,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           sshape.act = seppia::Activation::swiglu7;
           sshape.swiglu_limit = 7.0f;
 
-          const int moe_chunk = std::min(s, moe_token_chunk_);
+          const int moe_chunk = std::min(s, moe_chunk_limit);
           const int max_t = smoe::tiles_capacity(moe_chunk, sshape);
           auto counts_d = c.alloc<std::int32_t>(1, n_exp);
           auto tiles_n_d = c.alloc<std::int32_t>(1, 1);
@@ -1356,8 +1340,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 const nn::Workspace up_ws = c.alloc_ws(up_ws_b);
                 if (!measuring) {
                   if (hoist_w13) {
-                    const kmoe::W4A8TilePath tile_path =
-                        kmoe::pick_w4a8_tile_path(cnt, top_k, n_exp, profile_.facts.cc, profile_.facts.smem);
+                    const kmoe::W4A8TilePath tile_path = kmoe::pick_w4a8_tile_path(
+                        cnt, top_k, n_exp, d_head, profile_.facts.cc, profile_.facts.smem, swork.tile_rows);
                     kmoe::wgemm_up_asym_w4a8_preunpacked(mh.expert.asym, w13_i8, x_up, cnt, swork, act_d.data,
                                                         up_ws.data, up_ws.bytes, stream, tile_path);
                   } else {
@@ -1385,8 +1369,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 const nn::Workspace dn_ws = c.alloc_ws(dn_ws_b);
                 if (!measuring) {
                   if (hoist_w2) {
-                    const kmoe::W4A8TilePath tile_path =
-                        kmoe::pick_w4a8_tile_path(cnt, top_k, n_exp, profile_.facts.cc, profile_.facts.smem);
+                    const kmoe::W4A8TilePath tile_path = kmoe::pick_w4a8_tile_path(
+                        cnt, top_k, n_exp, e_inter, profile_.facts.cc, profile_.facts.smem, swork.tile_rows);
                     kmoe::wgemm_down_asym_w4a8_preunpacked(mh.expert.asym, w2_i8, act_dn, cnt, swork, down_d.data,
                                                           dn_ws.data, dn_ws.bytes, stream, tile_path);
                   } else {
@@ -1508,7 +1492,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
     CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
     try {
       nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
-      execute_forward(ctx, in, nullptr, stream);
+      execute_forward(ctx, in, nullptr, stream, moe_token_chunk_);
     } catch (...) {
       cancel_flag_ = saved_cancel;
       cudaGraph_t tmp = nullptr;
@@ -1527,7 +1511,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
 
   if (!streamed) {
     nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
-    execute_forward(ctx, in, nullptr, stream);
+    execute_forward(ctx, in, nullptr, stream, moe_token_chunk_);
     return;
   }
 
@@ -1564,7 +1548,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
     }
     ring_->prefetch();
     nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
-    execute_forward(ctx, in, ring_.get(), stream);
+    execute_forward(ctx, in, ring_.get(), stream, moe_token_chunk_);
   } catch (...) {
     clear_ring();
     gpu::drain_teardown(stream);
