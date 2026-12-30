@@ -54,10 +54,10 @@ tela quantize \
 
 **Hard rule — calibrate every checkpoint on its own weights:** Never reuse a `--capture-hessians <dir>` captured on one checkpoint or fine-tune (e.g., a community fine-tune) when quantizing a different checkpoint (e.g., Official Base H3). Cross-checkpoint Hessian transfer causes `+2.5–3.0 dB` audio loudness drift.
 
-**Step A** — Capture per-block Hessians on the **exact target checkpoint** across the full public calibration suite ([`sfumato-ai/tela-calibration-suite`](https://huggingface.co/datasets/sfumato-ai/tela-calibration-suite): **64 AV clips** for audio-video DiTs yielding `>= 100k` audio tokens, or **32 stills** for image DiTs). Each `tela render` run uses `< 1 GB` extra VRAM and accumulates into `<dir>/block_*.bin` + `manifest.json` + `h3-act-scales.safetensors`. No special capture flag is needed even if you plan to use `--hadamard 16` in Step B:
+**Step A** — Capture per-block Hessians on the **exact target checkpoint** across the full family folder from [`sfumato-ai/tela-calibration-suite`](https://huggingface.co/datasets/sfumato-ai/tela-calibration-suite) (`families/minimax-h3/` **64 AV clips** yielding `>= 100k` audio tokens, `families/minimax-h3-image/` **32 stills**, or `families/magi2/` **24 stratified SandAI JSON clips**; shared media live in `assets/`). Each `tela render` run uses `< 1 GB` extra VRAM and accumulates into `<dir>/block_*.bin` + `manifest.json` + `h3-act-scales.safetensors`. No special capture flag is needed even if you plan to use `--hadamard 16` in Step B:
 
 ```bash
-# Repeat across all 64 clips of sfumato-ai/tela-calibration-suite into one fresh dir per checkpoint
+# Repeat across the full family manifest (e.g. families/minimax-h3/manifest.jsonl or families/magi2/manifest.jsonl) into one fresh dir per checkpoint
 tela render \
   --checkpoint <target_base_int8.safetensors> \
   --quant dit=int8 --quant text=int8 --spark on \
