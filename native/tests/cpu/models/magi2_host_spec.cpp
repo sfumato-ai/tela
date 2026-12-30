@@ -436,18 +436,111 @@ void test_lora_names_v3_v4_and_moe_rejection(const fs::path& dir) {
   check::require(m2::lora_aliases("block.layers.10.mlp.moe_mlp.router").empty(), "router must never match LoRA");
   check::require(m2::lora_aliases("block.layers.10.attention.sinks").empty(), "sinks must never match LoRA");
 
-  // 2D dense key normalization
+  // Attention dual alias (1 bare for 1-mod MoE layers + 3 slices for 3-mod MM layers, filtered by lora_linears).
   const auto qkv = m2::lora_aliases("block.layers.10.attention.linear_qkv");
-  check::require(qkv.size() == 1 && qkv[0].target_key == "layers.10.attention.linear_qkv" && qkv[0].slice_axis0 == -1,
-                 "v3 linear_qkv alias mismatch");
+  check::require(qkv.size() == 4 && qkv[0].target_key == "layers.10.attention.linear_qkv" && qkv[0].slice_axis0 == -1 &&
+                     qkv[1].target_key == "layers.10.attention.linear_qkv.m0" && qkv[1].slice_axis0 == 0 &&
+                     qkv[2].target_key == "layers.10.attention.linear_qkv.m1" && qkv[2].slice_axis0 == 1 &&
+                     qkv[3].target_key == "layers.10.attention.linear_qkv.m2" && qkv[3].slice_axis0 == 2,
+                 "linear_qkv dual alias mismatch");
 
-  // 3D modality fanout to 3 slices
+  const auto split_al = m2::lora_aliases("block.layers.10.mlp.split_linear");
+  const auto merge_al = m2::lora_aliases("block.layers.10.mlp.merge_linear");
+  check::require(split_al.size() == 1 && split_al[0].target_key == "layers.10.mlp.split_linear" &&
+                     split_al[0].slice_axis0 == -1 && merge_al.size() == 1 &&
+                     merge_al[0].target_key == "layers.10.mlp.merge_linear" && merge_al[0].slice_axis0 == -1,
+                 "MoE split/merge linear alias mismatch");
+
+  // 3D modality fanout to 3 slices (both MM gate_up/down and MoE modality_gate_up/down).
+  const auto mm_gu = m2::lora_aliases("block.layers.0.mlp.gate_up_proj");
+  check::require(mm_gu.size() == 3 && mm_gu[0].target_key == "layers.0.mlp.gate_up_proj.m0" &&
+                     mm_gu[0].slice_axis0 == 0 && mm_gu[2].target_key == "layers.0.mlp.gate_up_proj.m2" &&
+                     mm_gu[2].slice_axis0 == 2,
+                 "MM gate_up_proj 3-slice alias mismatch");
   const auto mod = m2::lora_aliases("block.layers.10.mlp.modality_gate_up_proj");
   check::require(mod.size() == 3 && mod[0].target_key == "layers.10.mlp.modality_gate_up_proj.m0" &&
                      mod[0].slice_axis0 == 0 && mod[1].target_key == "layers.10.mlp.modality_gate_up_proj.m1" &&
                      mod[1].slice_axis0 == 1 && mod[2].target_key == "layers.10.mlp.modality_gate_up_proj.m2" &&
                      mod[2].slice_axis0 == 2,
                  "v4 modality_gate_up_proj 3-slice alias mismatch");
+
+  // Synthetic all-40-layer MAGI-2 LoRA (MM 0,1,38,39 3D qkv/proj/gate_up/down + MoE 2..37 qkv/proj/split/merge/shared/modality).
+  {
+    const fs::path all40_a = dir / "mini_all40_a.safetensors";
+    const fs::path all40_b = dir / "mini_all40_b.safetensors";
+    const int r = 2;
+    std::vector<std::byte> zeros(std::size_t(3) * 32768 * r * 2, std::byte{0});
+    std::vector<std::pair<std::string, TensorView>> v40;
+    auto push_p = [&](const std::string& stem, int rows, int cols, int mods) {
+      if (mods == 0) {
+        v40.push_back({stem + ".lora_A", TensorView{Dtype::bf16, {r, cols}, zeros.data(), std::size_t(r) * cols * 2}});
+        v40.push_back({stem + ".lora_B", TensorView{Dtype::bf16, {rows, r}, zeros.data(), std::size_t(rows) * r * 2}});
+      } else {
+        v40.push_back({stem + ".lora_A",
+                       TensorView{Dtype::bf16, {mods, r, cols}, zeros.data(), std::size_t(mods) * r * cols * 2}});
+        v40.push_back({stem + ".lora_B",
+                       TensorView{Dtype::bf16, {mods, rows, r}, zeros.data(), std::size_t(mods) * rows * r * 2}});
+      }
+    };
+    for (int l = 0; l < cfg.num_layers; ++l) {
+      const std::string lp = "block.layers." + std::to_string(l) + ".";
+      if (cfg.attn_modalities(l) == 3) {
+        push_p(lp + "attention.linear_qkv", cfg.qkv_rows(), cfg.hidden, 3);
+        push_p(lp + "attention.linear_proj", cfg.hidden, cfg.q_dim(), 3);
+      } else {
+        push_p(lp + "attention.linear_qkv", cfg.qkv_rows(), cfg.hidden, 0);
+        push_p(lp + "attention.linear_proj", cfg.hidden, cfg.q_dim(), 0);
+      }
+      if (!cfg.is_moe_layer(l)) {
+        push_p(lp + "mlp.gate_up_proj", 2 * cfg.intermediate_size, cfg.hidden, 3);
+        push_p(lp + "mlp.down_proj", cfg.hidden, cfg.intermediate_size, 3);
+      } else {
+        push_p(lp + "mlp.split_linear", cfg.split_merge_intermediate, cfg.hidden, 0);
+        push_p(lp + "mlp.merge_linear", cfg.hidden, cfg.split_merge_intermediate, 0);
+        push_p(lp + "mlp.shared_gate_up_proj", 2 * cfg.shared_intermediate, cfg.hidden, 0);
+        push_p(lp + "mlp.shared_down_proj", cfg.hidden, cfg.shared_intermediate, 0);
+        push_p(lp + "mlp.modality_gate_up_proj", 2 * cfg.modality_intermediate, cfg.hidden, 3);
+        push_p(lp + "mlp.modality_down_proj", cfg.hidden, cfg.modality_intermediate, 3);
+      }
+    }
+    write_safetensors(all40_a, v40);
+    write_safetensors(all40_b, v40);
+
+    lora::File fa{};
+    fa.path = all40_a;
+    fa.strength = 0.7f;
+    fa.apply = lora::Apply::branch;
+    const std::array<lora::File, 1> single = {fa};
+    const lora::Stack st_all = lora::open(single, linears, ops);
+    check::require(st_all.stats[0].matched_adapters == 480 && st_all.stats[0].skipped_tensors == 0,
+                   "all-40-layer LoRA must match all 480 dense targets (4*12 MM + 36*12 MoE) with 0 skipped");
+    check::require(lora::has_entries(st_all, lora::Apply::branch, "layers.0.attention.linear_qkv.m2") &&
+                       lora::has_entries(st_all, lora::Apply::branch, "layers.0.mlp.gate_up_proj.m0") &&
+                       lora::has_entries(st_all, lora::Apply::branch, "layers.39.mlp.down_proj.m1") &&
+                       lora::has_entries(st_all, lora::Apply::branch, "layers.2.mlp.split_linear") &&
+                       lora::has_entries(st_all, lora::Apply::branch, "layers.37.mlp.merge_linear"),
+                   "expected MM 3D + MoE split/merge entries across all 40 layers");
+
+    // Multi-LoRA stacking + :sigma= + :blocks= filtering.
+    lora::File fb{};
+    fb.path = all40_b;
+    fb.strength = 0.4f;
+    fb.apply = lora::Apply::branch;
+    fb.sigma = lora::SigmaGate{0.2f, 0.8f};
+    fb.blocks.set(0);
+    fb.blocks.set(2);
+    fb.blocks.set(39);
+    const std::array<lora::File, 2> pair = {fa, fb};
+    const lora::Stack st_multi = lora::open(pair, linears, ops);
+    check::require(st_multi.stats[0].matched_adapters == 480 && st_multi.stats[1].matched_adapters == 36,
+                   "multi-LoRA stack + :blocks=0,2,39 (3*12=36 targets) count mismatch");
+    check::require(lora::factor_bytes(st_multi, lora::Apply::branch, "layers.0.mlp.gate_up_proj.m0") >
+                       lora::factor_bytes(st_all, lora::Apply::branch, "layers.0.mlp.gate_up_proj.m0"),
+                   "multi-LoRA stack must accumulate factors on layer 0");
+    check::require(lora::factor_bytes(st_multi, lora::Apply::branch, "layers.10.mlp.split_linear") ==
+                       lora::factor_bytes(st_all, lora::Apply::branch, "layers.10.mlp.split_linear"),
+                   ":blocks=0,2,39 must exclude second LoRA from layer 10");
+  }
 
   // Synthetic DMD2 v4 LoRA (2D dense + 3D modality + ignored MoE) opened through real lora::open() with :blocks= & :sigma=
   const fs::path lora_path = dir / "mini_dmd2_v4.safetensors";
