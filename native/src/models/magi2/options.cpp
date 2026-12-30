@@ -216,7 +216,8 @@ float resolve_decode_fps(std::optional<float> explicit_fps, const Safetensors& s
         for (const auto& item : j["options"]) {
           if (!item.is_string()) continue;
           try {
-            const parse::OptionPair p = parse::split_pair(item.get<std::string>(), true);
+            const std::string raw_opt = item.get<std::string>();
+            const parse::OptionPair p = parse::split_pair(raw_opt, true);
             if (parse::trim(p.key) != "fps") continue;
             const float v = parse::number<float>("fps", p.value, parse::trim(p.value));
             if (v == 12.5f || v == 25.0f) meta_fps = v;
