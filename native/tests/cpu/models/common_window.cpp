@@ -88,10 +88,10 @@ void test_h3_golden_parity() {
   require(q.audio_ticks(12) == 65, "H3 audio_ticks(12) == 65");
   require(q.audio_ticks(22) == 122, "H3 audio_ticks(22) == 122");
 
-  require(q.choose_stride(12, 0) == 5, "H3 default stride for 12 tok");
-  require(q.choose_stride(22, 0) == 15, "H3 default stride for 22 tok");
-  require(q.choose_stride(27, 0) == 15, "H3 default stride for 27 tok");
-  require(q.choose_stride(42, 0) == 30, "H3 default stride for 42 tok");
+  require(q.plan_stride(12, 0) == 5, "H3 default stride for 12 tok");
+  require(q.plan_stride(22, 0) == 15, "H3 default stride for 22 tok");
+  require(q.plan_stride(27, 0) == 15, "H3 default stride for 27 tok");
+  require(q.plan_stride(42, 0) == 30, "H3 default stride for 42 tok");
 
   const auto w_first = win::pyramid_weights(5, true, false);
   const auto w_mid = win::pyramid_weights(5, false, false);
@@ -405,11 +405,74 @@ void test_unhappy_path_guards() {
     require(throws([&] { bad.validate(); }), "unaligned min_window_tokens rejected");
     bad = q;
     bad.default_stride = [](int) noexcept { return 0; };
-    require(throws([&] { (void)bad.choose_stride(22, 0); }), "default_stride <= 0 rejected");
+    require(throws([&] { (void)bad.plan_stride(22, 0); }), "default_stride <= 0 rejected");
+    bad = q;
+    bad.default_stride = [](int) noexcept { return 7; };
+    require(throws([&] { (void)bad.plan_stride(22, 0); }), "unaligned default_stride rejected");
+    static constexpr std::array<int, 2> k_bad_cands = {22, 13};
+    bad = q;
+    bad.auto_candidates = k_bad_cands;
+    require(throws([&] { bad.validate(); }), "unaligned auto_candidates rejected");
   }
 
-  require(throws([&] { (void)q.choose_stride(0, 0); }), "choose_stride win_t <= 0 rejected");
-  require(throws([&] { (void)q.choose_stride(5, 0); }), "choose_stride win_t <= stride_tokens rejected");
+  {
+    win::Quantum custom{
+        .base_tokens = 4,
+        .stride_tokens = 5,
+        .base_frames = 5,
+        .stride_frames = 17,
+        .tail_frames = 0,
+        .min_window_tokens = 14,
+        .audio_ticks_per_frame = 5.0 / 3.0,
+        .rope_origin_per_frame = 5.0 / 3.0,
+    };
+    const int s_def = custom.plan_stride(14, 0);
+    const int s_max = custom.plan_stride(14, std::numeric_limits<int>::max());
+    require(s_def == 5 && (s_def % 5) == 0, "plan_stride keeps base=4,stride=5,win=14 phase-aligned");
+    require(s_max == 5 && (s_max % 5) == 0, "plan_stride with INT_MAX overlap clamps without UB");
+
+    win::Quantum huge_stride{
+        .base_tokens = 1,
+        .stride_tokens = 1 << 29,
+        .base_frames = 1,
+        .stride_frames = 4,
+        .tail_frames = 0,
+        .min_window_tokens = (1 << 30) + 1,
+        .audio_ticks_per_frame = 0.0,
+        .rope_origin_per_frame = 0.0,
+    };
+    require(huge_stride.plan_stride((1 << 30) + 1, 0) == (1 << 29),
+            "plan_stride handles stride_tokens > INT_MAX / 4 without signed overflow");
+    require(huge_stride.plan_stride((1 << 30) + 1, std::numeric_limits<int>::max()) == (1 << 29),
+            "plan_stride overlap_frames > 0 handles huge stride_tokens without signed overflow");
+
+    win::Quantum min_eq_stride{
+        .base_tokens = 1,
+        .stride_tokens = 1,
+        .base_frames = 1,
+        .stride_frames = 4,
+        .min_window_tokens = 1,
+    };
+    require(throws([&] { min_eq_stride.validate(); }), "Quantum min_window_tokens <= stride_tokens rejected");
+    win::Quantum min_lt_two_strides{
+        .base_tokens = 2,
+        .stride_tokens = 5,
+        .base_frames = 5,
+        .stride_frames = 17,
+        .min_window_tokens = 7,
+    };
+    require(throws([&] { min_lt_two_strides.validate(); }), "Quantum min_window_tokens < 2 * stride_tokens rejected");
+
+    require(win::slice_begin(100, 20, nan_d, false) == 0, "slice_begin guards NaN origin");
+    require(win::slice_begin(100, 20, -inf_d, false) == 0, "slice_begin guards -Inf origin");
+    require(win::slice_begin(100, 20, inf_d, false) == 0, "slice_begin guards +Inf origin");
+    require(win::slice_begin(100, 20, 1e30, false) == 80, "slice_begin clamps huge finite origin without UB");
+    require(win::slice_begin(-5, 20, 10.0, false) == 0, "slice_begin guards negative total_t without underflow");
+    require(win::slice_begin(100, 20, nan_d, true) == 80, "slice_begin is_last returns max_begin");
+  }
+
+  require(throws([&] { (void)q.plan_stride(0, 0); }), "plan_stride win_t <= 0 rejected");
+  require(throws([&] { (void)q.plan_stride(5, 0); }), "plan_stride win_t <= stride_tokens rejected");
   require(throws([&] { (void)win::plan(q, 0, 0, 0, 73, 22); }), "total_video_t <= 0 rejected");
   require(throws([&] { (void)win::plan(q, 42, -1, 0, 73, 22); }), "negative total_audio_t rejected");
   require(throws([&] { (void)win::plan(q, 42, 200, 0, 73, 73); }), "overlap >= window_frames rejected");
@@ -449,6 +512,35 @@ void test_unhappy_path_guards() {
   require(throws([&] { win::normalize_accum(buf.data(), 2, inf_w, 4, 4); }), "Inf weight_sum rejected");
   require(throws([&] { win::accum_span(buf.data(), 2, 0, zero_w, buf.data(), 2, 4, 4); }),
           "overlapping accum_span buffers rejected");
+  require(throws([&] { win::copy_span(buf.data(), 2, 0, buf.data(), 1, 0, 1, 4, 4, win::LatentLayout::c_t_hw); }),
+          "overlapping c_t_hw copy_span with src_t != dst_t rejected");
+  require(throws([&] { win::copy_span(buf.data(), 2, 0, buf.data() + 1, 2, 0, 1, 2, 2, win::LatentLayout::c_t_hw); }),
+          "overlapping c_t_hw copy_span with shifted base pointer rejected");
+
+  const auto bad_layout = static_cast<win::LatentLayout>(99);
+  std::vector<float> dst_buf(32, 0.f);
+  std::vector<float> ok_w = {1.f, 1.f};
+  auto throws_invalid_arg = [](auto&& fn) -> bool {
+    try {
+      fn();
+      return false;
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+  };
+  require(throws_invalid_arg([&] { win::copy_span(buf.data(), 2, 0, dst_buf.data(), 2, 0, 1, 4, 4, bad_layout); }),
+          "copy_span rejects unknown LatentLayout with invalid_argument");
+  require(throws_invalid_arg([&] { win::accum_span(buf.data(), 2, 0, ok_w, dst_buf.data(), 2, 4, 4, bad_layout); }),
+          "accum_span rejects unknown LatentLayout with invalid_argument");
+  require(throws_invalid_arg([&] { win::normalize_accum(dst_buf.data(), 2, ok_w, 4, 4, bad_layout); }),
+          "normalize_accum rejects unknown LatentLayout with invalid_argument");
+  require(throws_invalid_arg([&] {
+            (void)win::overlap_rel_l1(buf.data(), 0, 2, dst_buf.data(), 0, 2, 4, 4, bad_layout);
+          }),
+          "overlap_rel_l1 rejects unknown LatentLayout with invalid_argument");
+  require(win::overlap_rel_l1(buf.data(), std::numeric_limits<int>::max() - 10, 5, dst_buf.data(),
+                              std::numeric_limits<int>::max() - 3, 5, 1, 1) == 0.0,
+          "overlap_rel_l1 avoids signed int overflow near INT_MAX");
 
   const std::vector<float> ones10(10, 1.f);
   std::vector<win::Span> gap_spans = {
@@ -474,6 +566,26 @@ void test_unhappy_path_guards() {
 
   std::vector<win::PinSpan> bad_pin_end = {{0, 0}, {0, 10}};
   require(throws([&] { win::validate_spans(valid_spans, 16, 0, bad_pin_end); }), "pin end >= len rejected");
+
+  const win::PinSpan inverted{5, 3};
+  require(inverted.empty() && inverted.len() == 0, "inverted PinSpan reports empty and len() == 0");
+  require(!win::is_valid_pin(inverted, 0) && !win::is_valid_pin(inverted, 10),
+          "is_valid_pin rejects inverted PinSpan{5, 3} for both len == 0 and len > 0");
+  std::vector<win::PinSpan> inverted_zero_len = {{0, 0}, {5, 3}};
+  require(throws([&] { win::validate_spans(valid_spans, 16, 0, {}, inverted_zero_len); }),
+          "validate_spans rejects inverted PinSpan{5, 3} with audio_len == 0");
+  std::vector<win::PinSpan> nonzero_empty_w0 = {{1, 1}, {0, 2}};
+  require(throws([&] { win::validate_spans(valid_spans, 16, 0, nonzero_empty_w0); }),
+          "validate_spans rejects non-zero empty pin {1, 1} on windows[0]");
+
+  require(throws([&] { win::validate_pin_ranges(valid_spans, w0_pin, {}); }),
+          "seq_steps == 0 range validation rejects non-empty windows[0] video pin");
+  require(throws([&] { win::validate_pin_ranges(valid_spans, bad_pin_end, {}); }),
+          "seq_steps == 0 range validation rejects out-of-range video pin");
+  require(throws([&] { win::validate_pin_ranges(valid_spans, {}, inverted_zero_len); }),
+          "seq_steps == 0 / audio_forced range validation rejects inverted audio pin on len == 0");
+  win::validate_pin_ranges(valid_spans, non_causal, {});
+  win::validate_spans(valid_spans, 16, 0);
 }
 
 }  // namespace

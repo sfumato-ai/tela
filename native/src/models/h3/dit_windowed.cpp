@@ -332,10 +332,8 @@ void validate_windows(const Model& model, const Request& base, std::span<const C
   std::vector<window::PinSpan> v_pins;
   std::vector<window::PinSpan> a_pins;
   spans.reserve(windows.size());
-  if (seq_steps > 0) {
-    v_pins.reserve(windows.size());
-    if (!ctx.audio_forced) a_pins.reserve(windows.size());
-  }
+  v_pins.reserve(windows.size());
+  a_pins.reserve(windows.size());
   for (std::size_t wi = 0; wi < windows.size(); ++wi) {
     const ContextWindow& w = windows[wi];
     spans.push_back(window::Span{
@@ -346,16 +344,20 @@ void validate_windows(const Model& model, const Request& base, std::span<const C
         .video_weights = w.video_weights,
         .audio_weights = w.audio_weights,
     });
-    if (seq_steps > 0) {
-      v_pins.push_back(w.pin_video);
-      if (!ctx.audio_forced) a_pins.push_back(w.pin_audio);
-    }
+    v_pins.push_back(w.pin_video);
+    a_pins.push_back(w.pin_audio);
     if (!w.text.empty()) ctx.has_per_win_text = true;
     if (seq_steps > 0 && (!w.pin_video.empty() || !w.pin_audio.empty())) ctx.has_any_pin = true;
     if (wi > 0 && (!same_layout_plan(w.layout, w0.layout) || w.layout.positions != w0.layout.positions))
       ctx.is_shared_rope = false;
   }
-  window::validate_spans(spans, base.video_t, base.audio_t, v_pins, a_pins);
+  window::validate_pin_ranges(spans, v_pins, a_pins);
+  const std::span<const window::PinSpan> causal_v =
+      seq_steps > 0 ? std::span<const window::PinSpan>(v_pins) : std::span<const window::PinSpan>{};
+  const std::span<const window::PinSpan> causal_a =
+      (seq_steps > 0 && !ctx.audio_forced) ? std::span<const window::PinSpan>(a_pins)
+                                           : std::span<const window::PinSpan>{};
+  window::validate_spans(spans, base.video_t, base.audio_t, causal_v, causal_a);
   if ((ctx.audio_forced || ctx.has_audio_mask) && ctx.win_a_floats > 0 && base.clean_audio.size() < ctx.total_a_floats)
     throw std::runtime_error("sampler: render_windowed audio lock requires populated clean_audio");
   if (seq_steps > 0 && base.noise_video.size() < ctx.total_v_floats)

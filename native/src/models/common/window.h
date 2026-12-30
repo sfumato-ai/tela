@@ -33,7 +33,7 @@ struct Quantum {
   int audio_ticks(int latent_t) const;
   double audio_origin(int start_t) const;
   double rope_origin(int start_t) const;
-  int choose_stride(int win_t, int overlap_frames) const;
+  int plan_stride(int win_t, int overlap_frames) const;
 };
 
 enum class BlendMode : std::uint8_t { auto_, average, pin, warmup };
@@ -42,13 +42,13 @@ struct Blend {
   BlendMode mode = BlendMode::auto_;
   int seq_steps = -1;
   int carry_frames = 0;
-  bool operator==(const Blend&) const = default;
+  constexpr bool operator==(const Blend&) const noexcept = default;
 };
 
 struct Schedule {
   int seq_steps = 0;
   int carry_tokens = 0;
-  bool operator==(const Schedule&) const = default;
+  constexpr bool operator==(const Schedule&) const noexcept = default;
 };
 
 struct PinSpan {
@@ -56,14 +56,14 @@ struct PinSpan {
   int end = 0;
 
   constexpr bool empty() const noexcept { return end <= begin; }
-  constexpr int len() const noexcept { return end - begin; }
-  bool operator==(const PinSpan&) const noexcept = default;
+  constexpr int len() const noexcept { return end > begin ? end - begin : 0; }
+  constexpr bool operator==(const PinSpan&) const noexcept = default;
 };
 
 struct Pins {
   PinSpan video;
   PinSpan audio;
-  bool operator==(const Pins&) const noexcept = default;
+  constexpr bool operator==(const Pins&) const noexcept = default;
 };
 
 struct Span {
@@ -82,7 +82,15 @@ struct Span {
 struct Fit {
   bool fits = true;
   std::size_t peak_bytes = 0;
+  constexpr bool operator==(const Fit&) const noexcept = default;
 };
+
+static_assert(std::is_trivially_copyable_v<Quantum>);
+static_assert(std::is_trivially_copyable_v<Blend>);
+static_assert(std::is_trivially_copyable_v<Schedule>);
+static_assert(std::is_trivially_copyable_v<PinSpan>);
+static_assert(std::is_trivially_copyable_v<Pins>);
+static_assert(std::is_trivially_copyable_v<Fit>);
 
 struct NoFit {};
 
@@ -125,13 +133,21 @@ constexpr PinSpan carry_span(int held, int carry) noexcept {
   return {safe_held - clamped, safe_held};
 }
 
+constexpr bool is_valid_pin(PinSpan pin, int len) noexcept {
+  return len > 0 ? (pin.begin >= 0 && pin.begin <= pin.end && pin.end < len) : (pin == PinSpan{});
+}
+
 inline float pinned_video_timestep(float prefix_noise_aug, float sigma_v, float default_pin) noexcept {
-  if (!std::isfinite(sigma_v)) return default_pin;
-  const float safe_sigma = std::max(sigma_v, 1e-6f);
-  const float t_v = 1.f - safe_sigma;
-  if (!(std::isfinite(prefix_noise_aug) && prefix_noise_aug > 0.f)) return std::max(t_v, default_pin);
-  const float sigma_pin = std::min(prefix_noise_aug, safe_sigma);
-  return std::max(t_v, std::min(default_pin, 1.f - sigma_pin));
+  if (std::isfinite(sigma_v)) {
+    const float safe_sigma = std::max(sigma_v, 1e-6f);
+    const float t_v = 1.f - safe_sigma;
+    if (std::isfinite(prefix_noise_aug) && prefix_noise_aug > 0.f) {
+      const float sigma_pin = std::min(prefix_noise_aug, safe_sigma);
+      return std::max(t_v, std::min(default_pin, 1.f - sigma_pin));
+    }
+    return std::max(t_v, default_pin);
+  }
+  return default_pin;
 }
 
 std::vector<float> pyramid_weights(int len, bool is_first, bool is_last);
@@ -216,6 +232,9 @@ Plan plan(const Quantum& quantum, int total_video_t, int total_audio_t, int tota
 std::vector<Pins> plan_pins(const Plan& plan, const Quantum& quantum, const Schedule& schedule);
 
 PromptBeats split_prompt(std::string_view prompt, const Plan& plan, bool allow_single_pipe = true);
+
+void validate_pin_ranges(std::span<const Span> windows, std::span<const PinSpan> video_pins = {},
+                         std::span<const PinSpan> audio_pins = {});
 
 void validate_spans(std::span<const Span> windows, int total_video_t, int total_audio_t,
                     std::span<const PinSpan> video_pins = {}, std::span<const PinSpan> audio_pins = {});

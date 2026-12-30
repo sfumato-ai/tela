@@ -1,6 +1,7 @@
 #include "models/common/window.h"
 
 #include "core/checked.h"
+#include "core/math.h"
 #include "core/parse.h"
 
 #include <algorithm>
@@ -54,15 +55,6 @@ Span build_span(const Quantum& q, int start_t, int win_t, int win_audio, int win
   };
 }
 
-bool ranges_overlap(const void* a, std::size_t a_bytes, const void* b, std::size_t b_bytes) noexcept {
-  if (a_bytes == 0 || b_bytes == 0) return false;
-  const auto a0 = reinterpret_cast<std::uintptr_t>(a);
-  const auto b0 = reinterpret_cast<std::uintptr_t>(b);
-  const auto a1 = a0 + a_bytes;
-  const auto b1 = b0 + b_bytes;
-  return a0 < b1 && b0 < a1;
-}
-
 }  // namespace
 
 void Quantum::validate() const {
@@ -73,10 +65,16 @@ void Quantum::validate() const {
   if (tail_frames < 0) throw std::runtime_error("window: Quantum tail_frames must be >= 0");
   if (min_window_tokens < base_tokens || (min_window_tokens - base_tokens) % stride_tokens != 0)
     throw std::runtime_error("window: Quantum min_window_tokens must align with base_tokens + k * stride_tokens");
+  if (static_cast<std::int64_t>(min_window_tokens) < std::int64_t{2} * stride_tokens)
+    throw std::runtime_error("window: Quantum min_window_tokens must be at least 2 * stride_tokens");
   if (!(std::isfinite(audio_ticks_per_frame) && audio_ticks_per_frame >= 0.0))
     throw std::runtime_error("window: Quantum audio_ticks_per_frame must be finite and >= 0");
   if (!(std::isfinite(rope_origin_per_frame) && rope_origin_per_frame >= 0.0))
     throw std::runtime_error("window: Quantum rope_origin_per_frame must be finite and >= 0");
+  for (const int candidate : auto_candidates) {
+    if (candidate < base_tokens || (candidate - base_tokens) % stride_tokens != 0)
+      throw std::runtime_error("window: Quantum auto_candidates must align with base_tokens + k * stride_tokens");
+  }
 }
 
 int Quantum::snap_window_tokens(int frames) const {
@@ -125,27 +123,36 @@ double Quantum::rope_origin(int start_t) const {
   return static_cast<double>(frames) * rope_origin_per_frame;
 }
 
-int Quantum::choose_stride(int win_t, int overlap_frames) const {
+int Quantum::plan_stride(int win_t, int overlap_frames) const {
   validate();
   if (win_t <= stride_tokens) throw std::runtime_error("window: win_t must exceed stride_tokens");
   if (overlap_frames < 0) throw std::runtime_error("window: overlap_frames must be non-negative");
-  const int max_stride = win_t - stride_tokens;
+  const int max_stride = ((win_t - stride_tokens) / stride_tokens) * stride_tokens;
+  if (max_stride < stride_tokens) throw std::runtime_error("window: win_t has no phase-aligned stride");
   if (overlap_frames > 0) {
     const double want_f =
         static_cast<double>(overlap_frames) * static_cast<double>(stride_tokens) / static_cast<double>(stride_frames);
-    const int want_o = std::clamp(static_cast<int>(std::nearbyint(want_f)), stride_tokens, max_stride);
-    const int raw_stride = ((win_t - want_o + stride_tokens / 2) / stride_tokens) * stride_tokens;
-    return std::clamp(raw_stride, stride_tokens, max_stride);
+    const double lo_ov = static_cast<double>(stride_tokens);
+    const double hi_ov = static_cast<double>(win_t - stride_tokens);
+    const std::int64_t want_o = static_cast<std::int64_t>(std::nearbyint(std::clamp(want_f, lo_ov, hi_ov)));
+    const std::int64_t raw_stride =
+        ((static_cast<std::int64_t>(win_t) - want_o + stride_tokens / 2) / stride_tokens) * stride_tokens;
+    return static_cast<int>(
+        std::clamp(raw_stride, static_cast<std::int64_t>(stride_tokens), static_cast<std::int64_t>(max_stride)));
   }
   if (default_stride != nullptr) {
     const int stride = default_stride(win_t);
-    if (stride < stride_tokens || stride > max_stride)
-      throw std::runtime_error("window: default_stride returned out-of-range stride");
+    if (stride < stride_tokens || stride > max_stride || (stride % stride_tokens) != 0)
+      throw std::runtime_error("window: default_stride returned out-of-range or unaligned stride");
     return stride;
   }
-  const int raw_ov = std::clamp(std::max(4 * stride_tokens, win_t / 4), stride_tokens, max_stride);
-  const int raw_stride = ((win_t - raw_ov + stride_tokens / 2) / stride_tokens) * stride_tokens;
-  return std::clamp(raw_stride, stride_tokens, max_stride);
+  const std::int64_t hi_ov = static_cast<std::int64_t>(win_t) - stride_tokens;
+  const std::int64_t target_ov = std::max(std::int64_t{4} * stride_tokens, static_cast<std::int64_t>(win_t) / 4);
+  const std::int64_t raw_ov = std::clamp(target_ov, static_cast<std::int64_t>(stride_tokens), hi_ov);
+  const std::int64_t raw_stride =
+      ((static_cast<std::int64_t>(win_t) - raw_ov + stride_tokens / 2) / stride_tokens) * stride_tokens;
+  return static_cast<int>(
+      std::clamp(raw_stride, static_cast<std::int64_t>(stride_tokens), static_cast<std::int64_t>(max_stride)));
 }
 
 Blend parse_blend(std::string_view key, std::string_view value, int min_carry_frames) {
@@ -240,8 +247,13 @@ std::vector<float> pyramid_weights(int len, bool is_first, bool is_last) {
 
 int slice_begin(int total_t, int span_t, double origin, bool is_last) noexcept {
   if (span_t <= 0) return 0;
-  const int max_begin = std::max(0, total_t - span_t);
-  return is_last ? max_begin : std::clamp(static_cast<int>(std::nearbyint(origin)), 0, max_begin);
+  const int max_begin = total_t > span_t ? total_t - span_t : 0;
+  if (is_last) return max_begin;
+  if (std::isfinite(origin) && origin > 0.0) {
+    const double clamped = std::min(origin, static_cast<double>(max_begin));
+    return std::clamp(static_cast<int>(std::nearbyint(clamped)), 0, max_begin);
+  }
+  return 0;
 }
 
 Plan plan_fixed(const Quantum& quantum, int total_video_t, int total_audio_t, int total_ref_audio_t, int win_t,
@@ -267,11 +279,11 @@ Plan plan_fixed(const Quantum& quantum, int total_video_t, int total_audio_t, in
     };
   }
 
-  const int stride_t = quantum.choose_stride(win_t, window_overlap);
+  const int stride_t = quantum.plan_stride(win_t, window_overlap);
   std::vector<int> starts;
-  for (int start = 0; start + win_t < total_video_t; start += stride_t) starts.push_back(start);
-  const int last_start = total_video_t - win_t;
-  if (starts.empty() || starts.back() != last_start) starts.push_back(last_start);
+  const std::int64_t last_start = static_cast<std::int64_t>(total_video_t) - win_t;
+  for (std::int64_t start = 0; start < last_start; start += stride_t) starts.push_back(static_cast<int>(start));
+  if (starts.empty() || starts.back() != static_cast<int>(last_start)) starts.push_back(static_cast<int>(last_start));
 
   const int win_audio_ticks = quantum.audio_ticks(win_t);
   const int win_audio = total_audio_t > 0 ? std::min(total_audio_t, win_audio_ticks) : 0;
@@ -357,19 +369,31 @@ PromptBeats split_prompt(std::string_view prompt, const Plan& plan, bool allow_s
   return out;
 }
 
+void validate_pin_ranges(std::span<const Span> windows, std::span<const PinSpan> video_pins,
+                         std::span<const PinSpan> audio_pins) {
+  if (windows.empty()) throw std::runtime_error("window: spans must not be empty");
+  if (!video_pins.empty() && video_pins.size() != windows.size())
+    throw std::runtime_error("window: video_pins size must match windows size");
+  if (!audio_pins.empty() && audio_pins.size() != windows.size())
+    throw std::runtime_error("window: audio_pins size must match windows size");
+  if (!video_pins.empty() && video_pins[0] != PinSpan{})
+    throw std::runtime_error("window: windows[0] must not have video carry pins");
+  if (!audio_pins.empty() && audio_pins[0] != PinSpan{})
+    throw std::runtime_error("window: windows[0] must not have audio carry pins");
+  for (std::size_t wi = 0; wi < windows.size(); ++wi) {
+    if (!video_pins.empty() && !is_valid_pin(video_pins[wi], windows[wi].video_len))
+      throw std::runtime_error("window: invalid video carry pin range");
+    if (!audio_pins.empty() && !is_valid_pin(audio_pins[wi], windows[wi].audio_len))
+      throw std::runtime_error("window: invalid audio carry pin range");
+  }
+}
+
 void validate_spans(std::span<const Span> windows, int total_video_t, int total_audio_t,
                     std::span<const PinSpan> video_pins, std::span<const PinSpan> audio_pins) {
   if (windows.empty()) throw std::runtime_error("window: spans must not be empty");
   if (total_video_t <= 0) throw std::runtime_error("window: total_video_t must be positive");
   if (total_audio_t < 0) throw std::runtime_error("window: total_audio_t must be non-negative");
-  if (!video_pins.empty() && video_pins.size() != windows.size())
-    throw std::runtime_error("window: video_pins size must match windows size");
-  if (!audio_pins.empty() && audio_pins.size() != windows.size())
-    throw std::runtime_error("window: audio_pins size must match windows size");
-  if (!video_pins.empty() && !video_pins[0].empty())
-    throw std::runtime_error("window: windows[0] must not have video carry pins");
-  if (!audio_pins.empty() && !audio_pins[0].empty())
-    throw std::runtime_error("window: windows[0] must not have audio carry pins");
+  validate_pin_ranges(windows, video_pins, audio_pins);
 
   const int win_v = windows[0].video_len;
   const int win_a = windows[0].audio_len;
@@ -379,9 +403,6 @@ void validate_spans(std::span<const Span> windows, int total_video_t, int total_
   if (total_audio_t > 0 && win_a > 0 && windows[0].audio_begin != 0)
     throw std::runtime_error("window: first audio span must begin at 0");
 
-  auto valid_pin = [](PinSpan pin, int len) noexcept {
-    return len > 0 ? (pin.begin >= 0 && pin.begin <= pin.end && pin.end < len) : pin.empty();
-  };
   auto prev_valid_begin = [](int prev_begin, int prev_len, PinSpan prev_pin, int prev_owned) noexcept {
     const int commit = std::clamp(prev_owned - prev_begin, 0, prev_len);
     return !prev_pin.empty() ? (prev_begin + prev_pin.begin) : (prev_begin + commit);
@@ -411,10 +432,6 @@ void validate_spans(std::span<const Span> windows, int total_video_t, int total_
       throw std::runtime_error("window: temporal coverage gap in video spans");
     if (wi > 0 && win_a > 0 && span.audio_begin > covered_a)
       throw std::runtime_error("window: temporal coverage gap in audio spans");
-    if (!video_pins.empty() && !valid_pin(video_pins[wi], span.video_len))
-      throw std::runtime_error("window: invalid video carry pin range");
-    if (!audio_pins.empty() && !valid_pin(audio_pins[wi], span.audio_len))
-      throw std::runtime_error("window: invalid audio carry pin range");
 
     if (wi > 0) {
       const Span& prev = windows[wi - 1];
@@ -455,11 +472,15 @@ void copy_span(const float* src, int src_t, int src_off, float* dst, int dst_t, 
   const std::size_t ch = static_cast<std::size_t>(channels);
   const std::size_t hw = static_cast<std::size_t>(spatial_hw);
   const std::size_t n = static_cast<std::size_t>(count);
-  (void)checked::mul(checked::mul(ch, static_cast<std::size_t>(src_t)), hw);
-  (void)checked::mul(checked::mul(ch, static_cast<std::size_t>(dst_t)), hw);
+  const std::size_t src_bytes =
+      checked::mul(checked::mul(checked::mul(ch, static_cast<std::size_t>(src_t)), hw), sizeof(float));
+  const std::size_t dst_bytes =
+      checked::mul(checked::mul(checked::mul(ch, static_cast<std::size_t>(dst_t)), hw), sizeof(float));
 
   switch (layout) {
     case LatentLayout::c_t_hw: {
+      if (tela::overlaps(src, src_bytes, dst, dst_bytes) && (src != dst || src_t != dst_t))
+        throw std::runtime_error("window: copy_span c_t_hw overlapping buffers must share base pointer and time stride");
       const std::size_t bytes = checked::mul(checked::mul(n, hw), sizeof(float));
       for (std::size_t c = 0; c < ch; ++c) {
         const std::size_t src_idx = checked::mul(c * static_cast<std::size_t>(src_t) + static_cast<std::size_t>(src_off), hw);
@@ -476,6 +497,7 @@ void copy_span(const float* src, int src_t, int src_off, float* dst, int dst_t, 
       std::memmove(dst + dst_idx, src + src_idx, bytes);
       return;
     }
+    default: throw std::invalid_argument("window: unknown LatentLayout");
   }
 }
 
@@ -500,7 +522,7 @@ void accum_span(const float* win, int win_t, int begin_t, std::span<const float>
   const std::size_t tot_u = static_cast<std::size_t>(total_t);
   const std::size_t win_bytes = checked::mul(checked::mul(checked::mul(ch, wt_u), hw), sizeof(float));
   const std::size_t acc_bytes = checked::mul(checked::mul(checked::mul(ch, tot_u), hw), sizeof(float));
-  if (ranges_overlap(win, win_bytes, acc, acc_bytes))
+  if (tela::overlaps(win, win_bytes, acc, acc_bytes))
     throw std::runtime_error("window: accum_span win and acc buffers must not overlap");
 
   switch (layout) {
@@ -527,6 +549,7 @@ void accum_span(const float* win, int win_t, int begin_t, std::span<const float>
       }
       return;
     }
+    default: throw std::invalid_argument("window: unknown LatentLayout");
   }
 }
 
@@ -570,6 +593,7 @@ void normalize_accum(float* acc, int total_t, std::span<const float> weight_sum,
       }
       return;
     }
+    default: throw std::invalid_argument("window: unknown LatentLayout");
   }
 }
 
@@ -577,8 +601,9 @@ double overlap_rel_l1(const float* a, int a_beg, int a_len, const float* b, int 
                       int spatial_hw, LatentLayout layout) {
   if (a_len < 0 || b_len < 0) throw std::runtime_error("window: overlap_rel_l1 lengths must be non-negative");
   if (channels <= 0 || spatial_hw <= 0) throw std::runtime_error("window: overlap_rel_l1 dims must be positive");
-  const int lo = std::max(a_beg, b_beg);
-  const int hi = std::min(a_beg + a_len, b_beg + b_len);
+  const std::int64_t lo = std::max(static_cast<std::int64_t>(a_beg), static_cast<std::int64_t>(b_beg));
+  const std::int64_t hi =
+      std::min(static_cast<std::int64_t>(a_beg) + a_len, static_cast<std::int64_t>(b_beg) + b_len);
   if (hi <= lo) return 0.0;
   if (a == nullptr || b == nullptr) throw std::runtime_error("window: overlap_rel_l1 requires non-null buffers");
 
@@ -622,6 +647,7 @@ double overlap_rel_l1(const float* a, int a_beg, int a_len, const float* b, int 
       }
       break;
     }
+    default: throw std::invalid_argument("window: unknown LatentLayout");
   }
   return mag > 1e-12 ? diff / mag : 0.0;
 }
