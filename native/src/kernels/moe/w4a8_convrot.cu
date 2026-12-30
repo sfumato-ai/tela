@@ -17,6 +17,7 @@
 namespace tela::kernels::moe {
 namespace {
 
+using linear::asym_w4a8::store_bf16_pair;
 using linear::asym_w4a8::swizzle64_chunk;
 
 constexpr int k_bk = 64;
@@ -165,18 +166,20 @@ wgemm_up_asym_i8_kernel(const std::int8_t* __restrict__ x_i8, const float* __res
       if (ks + 1 < k_steps) __syncthreads();
     }
 
+  const bool act_aligned4 = ((inter & 1) == 0) && ((reinterpret_cast<std::uintptr_t>(act_out) & 3u) == 0u);
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
       const int gn0 = n0 + wn * 16 + nt * 8 + c2;
       if (gn0 >= inter) continue;
+      const bool has_second = (gn0 + 1 < inter);
       const int gate_r0 = kSplit ? gn0 : (2 * gn0);
       const int gate_r1 = kSplit ? (gn0 + 1) : (2 * (gn0 + 1));
       const int up_r0 = kSplit ? (inter + gn0) : (2 * gn0 + 1);
       const int up_r1 = kSplit ? (inter + gn0 + 1) : (2 * (gn0 + 1) + 1);
       const float sc_g0 = __ldg(sc_exp + gate_r0);
-      const float sc_g1 = (gn0 + 1 < inter) ? __ldg(sc_exp + gate_r1) : 0.0f;
+      const float sc_g1 = has_second ? __ldg(sc_exp + gate_r1) : 0.0f;
       const float sc_u0 = __ldg(sc_exp + up_r0);
-      const float sc_u1 = (gn0 + 1 < inter) ? __ldg(sc_exp + up_r1) : 0.0f;
+      const float sc_u1 = has_second ? __ldg(sc_exp + up_r1) : 0.0f;
 #pragma unroll
       for (int mt = 0; mt < k_mt; ++mt) {
         const int r0 = wm * (k_mt * 16) + mt * 16 + grp;
@@ -184,26 +187,24 @@ wgemm_up_asym_i8_kernel(const std::int8_t* __restrict__ x_i8, const float* __res
         if (r0 < n_rows) {
           const float xs = __ldg(x_scale + work.pair_token[pb + r0]);
           __nv_bfloat16* dst = act_out + static_cast<std::size_t>(pb + r0) * inter + gn0;
-          dst[0] = __float2bfloat16_rn(
-              eval_gated_act(static_cast<float>(acc_g[mt][nt][0]) * xs * sc_g0,
-                             static_cast<float>(acc_u[mt][nt][0]) * xs * sc_u0, work.shape.act));
-          if (gn0 + 1 < inter) {
-            dst[1] = __float2bfloat16_rn(
-                eval_gated_act(static_cast<float>(acc_g[mt][nt][1]) * xs * sc_g1,
-                               static_cast<float>(acc_u[mt][nt][1]) * xs * sc_u1, work.shape.act));
-          }
+          const float v0 = eval_gated_act(static_cast<float>(acc_g[mt][nt][0]) * xs * sc_g0,
+                                          static_cast<float>(acc_u[mt][nt][0]) * xs * sc_u0, work.shape.act);
+          const float v1 = has_second
+                               ? eval_gated_act(static_cast<float>(acc_g[mt][nt][1]) * xs * sc_g1,
+                                                static_cast<float>(acc_u[mt][nt][1]) * xs * sc_u1, work.shape.act)
+                               : 0.0f;
+          store_bf16_pair(dst, v0, v1, has_second, act_aligned4);
         }
         if (r1 < n_rows) {
           const float xs = __ldg(x_scale + work.pair_token[pb + r1]);
           __nv_bfloat16* dst = act_out + static_cast<std::size_t>(pb + r1) * inter + gn0;
-          dst[0] = __float2bfloat16_rn(
-              eval_gated_act(static_cast<float>(acc_g[mt][nt][2]) * xs * sc_g0,
-                             static_cast<float>(acc_u[mt][nt][2]) * xs * sc_u0, work.shape.act));
-          if (gn0 + 1 < inter) {
-            dst[1] = __float2bfloat16_rn(
-                eval_gated_act(static_cast<float>(acc_g[mt][nt][3]) * xs * sc_g1,
-                               static_cast<float>(acc_u[mt][nt][3]) * xs * sc_u1, work.shape.act));
-          }
+          const float v0 = eval_gated_act(static_cast<float>(acc_g[mt][nt][2]) * xs * sc_g0,
+                                          static_cast<float>(acc_u[mt][nt][2]) * xs * sc_u0, work.shape.act);
+          const float v1 = has_second
+                               ? eval_gated_act(static_cast<float>(acc_g[mt][nt][3]) * xs * sc_g1,
+                                                static_cast<float>(acc_u[mt][nt][3]) * xs * sc_u1, work.shape.act)
+                               : 0.0f;
+          store_bf16_pair(dst, v0, v1, has_second, act_aligned4);
         }
       }
     }
@@ -332,12 +333,14 @@ wgemm_down_asym_i8_kernel(const std::int8_t* __restrict__ act_i8, const float* _
       if (ks + 1 < k_steps) __syncthreads();
     }
 
+  const bool down_aligned4 = ((hidden & 1) == 0) && ((reinterpret_cast<std::uintptr_t>(down_out) & 3u) == 0u);
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       const int gn0 = n0 + wn * 32 + nt * 8 + c2;
       if (gn0 >= hidden) continue;
+      const bool has_second = (gn0 + 1 < hidden);
       const float sc0 = __ldg(sc_exp + gn0);
-      const float sc1 = (gn0 + 1 < hidden) ? __ldg(sc_exp + gn0 + 1) : 0.0f;
+      const float sc1 = has_second ? __ldg(sc_exp + gn0 + 1) : 0.0f;
 #pragma unroll
       for (int mt = 0; mt < k_mt; ++mt) {
         const int r0 = wm * (k_mt * 16) + mt * 16 + grp;
@@ -346,15 +349,15 @@ wgemm_down_asym_i8_kernel(const std::int8_t* __restrict__ act_i8, const float* _
           const float as = __ldg(act_scale + pb + r0);
           const int dst_row = work.pair_dst[pb + r0];
           __nv_bfloat16* dst = down_out + static_cast<std::size_t>(dst_row) * hidden + gn0;
-          dst[0] = __float2bfloat16_rn(static_cast<float>(acc[mt][nt][0]) * as * sc0);
-          if (gn0 + 1 < hidden) dst[1] = __float2bfloat16_rn(static_cast<float>(acc[mt][nt][1]) * as * sc1);
+          store_bf16_pair(dst, static_cast<float>(acc[mt][nt][0]) * as * sc0,
+                          static_cast<float>(acc[mt][nt][1]) * as * sc1, has_second, down_aligned4);
         }
         if (r1 < n_rows) {
           const float as = __ldg(act_scale + pb + r1);
           const int dst_row = work.pair_dst[pb + r1];
           __nv_bfloat16* dst = down_out + static_cast<std::size_t>(dst_row) * hidden + gn0;
-          dst[0] = __float2bfloat16_rn(static_cast<float>(acc[mt][nt][2]) * as * sc0);
-          if (gn0 + 1 < hidden) dst[1] = __float2bfloat16_rn(static_cast<float>(acc[mt][nt][3]) * as * sc1);
+          store_bf16_pair(dst, static_cast<float>(acc[mt][nt][2]) * as * sc0,
+                          static_cast<float>(acc[mt][nt][3]) * as * sc1, has_second, down_aligned4);
         }
       }
     }
@@ -374,65 +377,119 @@ void quantize_asym_act(const __nv_bfloat16* x, int rows, int cols, bool use_rot,
   }
 }
 
-}  // namespace
-
-void wgemm_up_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* x, int tokens,
-                        const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* act, void* workspace,
-                        std::size_t ws_bytes, cudaStream_t stream) {
-  TELA_CHECK(tokens >= 0, "moe::wgemm_up_asym_w4a8: negative tokens");
-  const seppia::weights::MoeShape& s = work.shape;
-  TELA_CHECK(s.hidden > 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0, "moe::wgemm_up_asym_w4a8: invalid shape");
+void validate_asym_up_shape(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& s, const char* tag) {
+  TELA_CHECK(s.hidden > 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0, std::string(tag) + ": invalid shape");
   TELA_CHECK((s.hidden % 32) == 0 && expert.group_size > 0 && (expert.group_size % 16) == 0 &&
                  (s.hidden % expert.group_size) == 0,
-             "moe::wgemm_up_asym_w4a8: invalid hidden/group_size alignment");
+             std::string(tag) + ": invalid hidden/group_size alignment");
   TELA_CHECK(expert.convrot_groupsize == 0 ||
                  (expert.convrot_groupsize == linear::convrot::k_group_size && (s.hidden % 256) == 0),
-             "moe::wgemm_up_asym_w4a8: invalid convrot_groupsize");
+             std::string(tag) + ": invalid convrot_groupsize");
   TELA_CHECK(expert.gate_up != seppia::weights::GateUpLayout::nongated && seppia::weights::is_gated_moe_act(s.act),
-             "moe::wgemm_up_asym_w4a8: requires gated swiglu/swiglu7");
+             std::string(tag) + ": requires gated swiglu/swiglu7");
+}
+
+void validate_asym_down_shape(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& s, const char* tag) {
+  TELA_CHECK(s.hidden > 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0, std::string(tag) + ": invalid shape");
+  TELA_CHECK((s.inter % 32) == 0 && expert.group_size > 0 && (expert.group_size % 16) == 0 &&
+                 (s.inter % expert.group_size) == 0,
+             std::string(tag) + ": invalid inter/group_size alignment");
+  TELA_CHECK(expert.convrot_groupsize == 0 ||
+                 (expert.convrot_groupsize == linear::convrot::k_group_size && (s.inter % 256) == 0),
+             std::string(tag) + ": invalid convrot_groupsize");
+}
+
+}  // namespace
+
+std::size_t asym_w4a8_up_unpacked_bytes(const seppia::weights::MoeShape& shape) noexcept {
+  if (shape.experts <= 0 || shape.inter <= 0 || shape.hidden <= 0) return 0u;
+  return tela::round_up(static_cast<std::size_t>(shape.experts) * static_cast<std::size_t>(2 * shape.inter) *
+                            static_cast<std::size_t>(shape.hidden),
+                        std::size_t{256});
+}
+
+std::size_t asym_w4a8_down_unpacked_bytes(const seppia::weights::MoeShape& shape) noexcept {
+  if (shape.experts <= 0 || shape.hidden <= 0 || shape.inter <= 0) return 0u;
+  return tela::round_up(static_cast<std::size_t>(shape.experts) * static_cast<std::size_t>(shape.hidden) *
+                            static_cast<std::size_t>(shape.inter),
+                        std::size_t{256});
+}
+
+std::size_t asym_w4a8_up_act_workspace_bytes(const seppia::weights::MoeShape& shape, int tokens) noexcept {
+  if (tokens <= 0 || shape.hidden <= 0) return 0u;
+  return tela::round_up(linear::int8::coded_bytes(linear::Input::plain, tokens, shape.hidden), std::size_t{256});
+}
+
+std::size_t asym_w4a8_down_act_workspace_bytes(const seppia::weights::MoeShape& shape, int tokens) noexcept {
+  if (tokens <= 0 || shape.top_k <= 0 || shape.inter <= 0) return 0u;
+  return tela::round_up(linear::int8::coded_bytes(linear::Input::plain, tokens * shape.top_k, shape.inter),
+                        std::size_t{256});
+}
+
+void unpack_up_asym_w4a8(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& shape, std::int8_t* w13_i8,
+                         cudaStream_t stream) {
+  validate_asym_up_shape(expert, shape, "moe::unpack_up_asym_w4a8");
+  TELA_CHECK(expert.w13_codes != nullptr && expert.w13_codebook != nullptr && expert.w13_s_rel != nullptr &&
+                 w13_i8 != nullptr,
+             "moe::unpack_up_asym_w4a8: null pointer");
+  TELA_CHECK((reinterpret_cast<std::uintptr_t>(expert.w13_codes) & 7u) == 0u && is_aligned16(w13_i8),
+             "moe::unpack_up_asym_w4a8: w13_codes must be 8B aligned and w13_i8 16B aligned");
+  linear::asym_w4a8::unpack_to_i8(expert.w13_codes, expert.w13_codebook, expert.w13_s_rel, w13_i8,
+                                  shape.experts * 2 * shape.inter, shape.hidden, expert.group_size,
+                                  expert.codebook_per_expert ? (2 * shape.inter) : 0, stream);
+}
+
+void unpack_down_asym_w4a8(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& shape, std::int8_t* w2_i8,
+                           cudaStream_t stream) {
+  validate_asym_down_shape(expert, shape, "moe::unpack_down_asym_w4a8");
+  TELA_CHECK(expert.w2_codes != nullptr && expert.w2_codebook != nullptr && expert.w2_s_rel != nullptr &&
+                 w2_i8 != nullptr,
+             "moe::unpack_down_asym_w4a8: null pointer");
+  TELA_CHECK((reinterpret_cast<std::uintptr_t>(expert.w2_codes) & 7u) == 0u && is_aligned16(w2_i8),
+             "moe::unpack_down_asym_w4a8: w2_codes must be 8B aligned and w2_i8 16B aligned");
+  linear::asym_w4a8::unpack_to_i8(expert.w2_codes, expert.w2_codebook, expert.w2_s_rel, w2_i8,
+                                  shape.experts * shape.hidden, shape.inter, expert.group_size,
+                                  expert.codebook_per_expert ? shape.hidden : 0, stream);
+}
+
+void wgemm_up_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::int8_t* w13_i8, const __nv_bfloat16* x,
+                                    int tokens, const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* act,
+                                    void* act_ws, std::size_t act_ws_bytes, cudaStream_t stream) {
+  TELA_CHECK(tokens >= 0, "moe::wgemm_up_asym_w4a8_preunpacked: negative tokens");
+  const seppia::weights::MoeShape& s = work.shape;
+  validate_asym_up_shape(expert, s, "moe::wgemm_up_asym_w4a8_preunpacked");
   if (tokens == 0) return;
 
-  TELA_CHECK(x != nullptr && act != nullptr && expert.w13_codes != nullptr && expert.w13_codebook != nullptr &&
-                 expert.w13_s_channel != nullptr && expert.w13_s_rel != nullptr,
-             "moe::wgemm_up_asym_w4a8: null pointer");
+  TELA_CHECK(x != nullptr && act != nullptr && w13_i8 != nullptr && expert.w13_s_channel != nullptr,
+             "moe::wgemm_up_asym_w4a8_preunpacked: null pointer");
   TELA_CHECK(work.tiles_n != nullptr && work.tiles != nullptr && work.pair_token != nullptr,
-             "moe::wgemm_up_asym_w4a8: null RouteWork pointer");
-  TELA_CHECK(is_aligned16(x), "moe::wgemm_up_asym_w4a8: x must be 16-byte aligned");
-  TELA_CHECK((reinterpret_cast<std::uintptr_t>(expert.w13_codes) & 7u) == 0u,
-             "moe::wgemm_up_asym_w4a8: w13_codes must be 8-byte aligned");
+             "moe::wgemm_up_asym_w4a8_preunpacked: null RouteWork pointer");
+  TELA_CHECK(is_aligned16(x) && is_aligned16(w13_i8),
+             "moe::wgemm_up_asym_w4a8_preunpacked: x and w13_i8 must be 16-byte aligned");
 
   const std::size_t x_bytes =
       static_cast<std::size_t>(tokens) * static_cast<std::size_t>(s.hidden) * sizeof(__nv_bfloat16);
   const std::size_t act_bytes = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(s.top_k) *
                                 static_cast<std::size_t>(s.inter) * sizeof(__nv_bfloat16);
-  TELA_CHECK(!tela::overlaps(x, x_bytes, act, act_bytes), "moe::wgemm_up_asym_w4a8: x overlaps act");
+  TELA_CHECK(!tela::overlaps(x, x_bytes, act, act_bytes), "moe::wgemm_up_asym_w4a8_preunpacked: x overlaps act");
 
-  const std::size_t q_bytes = tela::round_up(linear::int8::coded_bytes(linear::Input::plain, tokens, s.hidden),
-                                             std::size_t{256});
-  const std::size_t w_bytes = tela::round_up(
-      static_cast<std::size_t>(s.experts) * static_cast<std::size_t>(2 * s.inter) * static_cast<std::size_t>(s.hidden),
-      std::size_t{256});
-  const std::size_t need = q_bytes + w_bytes;
-  TELA_CHECK(workspace != nullptr && ws_bytes >= need, "moe::wgemm_up_asym_w4a8: insufficient workspace");
-  TELA_CHECK(is_aligned16(workspace), "moe::wgemm_up_asym_w4a8: workspace must be 16-byte aligned");
-  TELA_CHECK(!tela::overlaps(workspace, need, x, x_bytes) && !tela::overlaps(workspace, need, act, act_bytes),
-             "moe::wgemm_up_asym_w4a8: workspace overlaps x or act");
+  const std::size_t q_bytes = asym_w4a8_up_act_workspace_bytes(s, tokens);
+  TELA_CHECK(act_ws != nullptr && act_ws_bytes >= q_bytes,
+             "moe::wgemm_up_asym_w4a8_preunpacked: insufficient activation workspace");
+  TELA_CHECK(is_aligned16(act_ws), "moe::wgemm_up_asym_w4a8_preunpacked: act_ws must be 16-byte aligned");
+  TELA_CHECK(!tela::overlaps(act_ws, q_bytes, x, x_bytes) && !tela::overlaps(act_ws, q_bytes, act, act_bytes),
+             "moe::wgemm_up_asym_w4a8_preunpacked: act_ws overlaps x or act");
 
   const bool use_rot = (expert.convrot_groupsize == linear::convrot::k_group_size);
   std::int8_t* x_i8 = nullptr;
   float* x_scale = nullptr;
-  quantize_asym_act(x, tokens, s.hidden, use_rot, workspace, x_i8, x_scale, stream);
-
-  auto* w13_i8 = reinterpret_cast<std::int8_t*>(static_cast<std::uint8_t*>(workspace) + q_bytes);
-  linear::asym_w4a8::unpack_to_i8(expert.w13_codes, expert.w13_codebook, expert.w13_s_rel, w13_i8,
-                                  s.experts * 2 * s.inter, s.hidden, expert.group_size,
-                                  expert.codebook_per_expert ? (2 * s.inter) : 0, stream);
+  quantize_asym_act(x, tokens, s.hidden, use_rot, act_ws, x_i8, x_scale, stream);
 
   const int tr = work.tile_rows > 0 ? work.tile_rows : seppia::kernels::moe::tile_rows(tokens);
   const std::int64_t pairs = static_cast<std::int64_t>(tokens) * s.top_k;
   const std::int64_t row_tiles = (pairs + tr - 1) / tr + s.experts;
   const std::int64_t grid_x = static_cast<std::int64_t>(tela::div_up(s.inter, k_tn_up_out)) * row_tiles;
-  TELA_CHECK(grid_x <= std::numeric_limits<int>::max(), "moe::wgemm_up_asym_w4a8: grid overflow");
+  TELA_CHECK(grid_x <= std::numeric_limits<int>::max(), "moe::wgemm_up_asym_w4a8_preunpacked: grid overflow");
 
   const bool is_split = (expert.gate_up == seppia::weights::GateUpLayout::split);
   const bool small_tm = (tr <= 32);
@@ -452,60 +509,45 @@ void wgemm_up_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* x, in
   CUDA_CHECK(cudaGetLastError());
 }
 
-void wgemm_down_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* act, int tokens,
-                          const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* down, void* workspace,
-                          std::size_t ws_bytes, cudaStream_t stream) {
-  TELA_CHECK(tokens >= 0, "moe::wgemm_down_asym_w4a8: negative tokens");
+void wgemm_down_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::int8_t* w2_i8, const __nv_bfloat16* act,
+                                      int tokens, const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* down,
+                                      void* act_ws, std::size_t act_ws_bytes, cudaStream_t stream) {
+  TELA_CHECK(tokens >= 0, "moe::wgemm_down_asym_w4a8_preunpacked: negative tokens");
   const seppia::weights::MoeShape& s = work.shape;
-  TELA_CHECK(s.hidden > 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0, "moe::wgemm_down_asym_w4a8: invalid shape");
-  TELA_CHECK((s.inter % 32) == 0 && expert.group_size > 0 && (expert.group_size % 16) == 0 &&
-                 (s.inter % expert.group_size) == 0,
-             "moe::wgemm_down_asym_w4a8: invalid inter/group_size alignment");
-  TELA_CHECK(expert.convrot_groupsize == 0 ||
-                 (expert.convrot_groupsize == linear::convrot::k_group_size && (s.inter % 256) == 0),
-             "moe::wgemm_down_asym_w4a8: invalid convrot_groupsize");
+  validate_asym_down_shape(expert, s, "moe::wgemm_down_asym_w4a8_preunpacked");
   if (tokens == 0) return;
 
-  TELA_CHECK(act != nullptr && down != nullptr && expert.w2_codes != nullptr && expert.w2_codebook != nullptr &&
-                 expert.w2_s_channel != nullptr && expert.w2_s_rel != nullptr,
-             "moe::wgemm_down_asym_w4a8: null pointer");
+  TELA_CHECK(act != nullptr && down != nullptr && w2_i8 != nullptr && expert.w2_s_channel != nullptr,
+             "moe::wgemm_down_asym_w4a8_preunpacked: null pointer");
   TELA_CHECK(work.tiles_n != nullptr && work.tiles != nullptr && work.pair_dst != nullptr,
-             "moe::wgemm_down_asym_w4a8: null RouteWork pointer");
-  TELA_CHECK(is_aligned16(act), "moe::wgemm_down_asym_w4a8: act must be 16-byte aligned");
-  TELA_CHECK((reinterpret_cast<std::uintptr_t>(expert.w2_codes) & 7u) == 0u,
-             "moe::wgemm_down_asym_w4a8: w2_codes must be 8-byte aligned");
+             "moe::wgemm_down_asym_w4a8_preunpacked: null RouteWork pointer");
+  TELA_CHECK(is_aligned16(act) && is_aligned16(w2_i8),
+             "moe::wgemm_down_asym_w4a8_preunpacked: act and w2_i8 must be 16-byte aligned");
 
   const int pairs = tokens * s.top_k;
   const std::size_t act_bytes =
       static_cast<std::size_t>(pairs) * static_cast<std::size_t>(s.inter) * sizeof(__nv_bfloat16);
   const std::size_t down_bytes =
       static_cast<std::size_t>(pairs) * static_cast<std::size_t>(s.hidden) * sizeof(__nv_bfloat16);
-  TELA_CHECK(!tela::overlaps(act, act_bytes, down, down_bytes), "moe::wgemm_down_asym_w4a8: act overlaps down");
+  TELA_CHECK(!tela::overlaps(act, act_bytes, down, down_bytes),
+             "moe::wgemm_down_asym_w4a8_preunpacked: act overlaps down");
 
-  const std::size_t q_bytes = tela::round_up(linear::int8::coded_bytes(linear::Input::plain, pairs, s.inter),
-                                             std::size_t{256});
-  const std::size_t w_bytes = tela::round_up(
-      static_cast<std::size_t>(s.experts) * static_cast<std::size_t>(s.hidden) * static_cast<std::size_t>(s.inter),
-      std::size_t{256});
-  const std::size_t need = q_bytes + w_bytes;
-  TELA_CHECK(workspace != nullptr && ws_bytes >= need, "moe::wgemm_down_asym_w4a8: insufficient workspace");
-  TELA_CHECK(is_aligned16(workspace), "moe::wgemm_down_asym_w4a8: workspace must be 16-byte aligned");
-  TELA_CHECK(!tela::overlaps(workspace, need, act, act_bytes) && !tela::overlaps(workspace, need, down, down_bytes),
-             "moe::wgemm_down_asym_w4a8: workspace overlaps act or down");
+  const std::size_t q_bytes = asym_w4a8_down_act_workspace_bytes(s, tokens);
+  TELA_CHECK(act_ws != nullptr && act_ws_bytes >= q_bytes,
+             "moe::wgemm_down_asym_w4a8_preunpacked: insufficient activation workspace");
+  TELA_CHECK(is_aligned16(act_ws), "moe::wgemm_down_asym_w4a8_preunpacked: act_ws must be 16-byte aligned");
+  TELA_CHECK(!tela::overlaps(act_ws, q_bytes, act, act_bytes) && !tela::overlaps(act_ws, q_bytes, down, down_bytes),
+             "moe::wgemm_down_asym_w4a8_preunpacked: act_ws overlaps act or down");
 
   const bool use_rot = (expert.convrot_groupsize == linear::convrot::k_group_size);
   std::int8_t* act_i8 = nullptr;
   float* act_scale = nullptr;
-  quantize_asym_act(act, pairs, s.inter, use_rot, workspace, act_i8, act_scale, stream);
-
-  auto* w2_i8 = reinterpret_cast<std::int8_t*>(static_cast<std::uint8_t*>(workspace) + q_bytes);
-  linear::asym_w4a8::unpack_to_i8(expert.w2_codes, expert.w2_codebook, expert.w2_s_rel, w2_i8, s.experts * s.hidden,
-                                  s.inter, expert.group_size, expert.codebook_per_expert ? s.hidden : 0, stream);
+  quantize_asym_act(act, pairs, s.inter, use_rot, act_ws, act_i8, act_scale, stream);
 
   const int tr = work.tile_rows > 0 ? work.tile_rows : seppia::kernels::moe::tile_rows(tokens);
   const std::int64_t row_tiles = (static_cast<std::int64_t>(pairs) + tr - 1) / tr + s.experts;
   const std::int64_t grid_x = static_cast<std::int64_t>(tela::div_up(s.hidden, k_tn_down)) * row_tiles;
-  TELA_CHECK(grid_x <= std::numeric_limits<int>::max(), "moe::wgemm_down_asym_w4a8: grid overflow");
+  TELA_CHECK(grid_x <= std::numeric_limits<int>::max(), "moe::wgemm_down_asym_w4a8_preunpacked: grid overflow");
 
   if (tr <= 32) {
     wgemm_down_asym_i8_kernel<32><<<static_cast<unsigned>(grid_x), k_threads, 0, stream>>>(
@@ -515,6 +557,59 @@ void wgemm_down_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* act
         act_i8, act_scale, w2_i8, expert.w2_s_channel, work, down);
   }
   CUDA_CHECK(cudaGetLastError());
+}
+
+void wgemm_up_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* x, int tokens,
+                        const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* act, void* workspace,
+                        std::size_t ws_bytes, cudaStream_t stream) {
+  TELA_CHECK(tokens >= 0, "moe::wgemm_up_asym_w4a8: negative tokens");
+  const seppia::weights::MoeShape& s = work.shape;
+  validate_asym_up_shape(expert, s, "moe::wgemm_up_asym_w4a8");
+  if (tokens == 0) return;
+
+  const std::size_t q_bytes = asym_w4a8_up_act_workspace_bytes(s, tokens);
+  const std::size_t w_bytes = asym_w4a8_up_unpacked_bytes(s);
+  const std::size_t need = q_bytes + w_bytes;
+  TELA_CHECK(workspace != nullptr && ws_bytes >= need, "moe::wgemm_up_asym_w4a8: insufficient workspace");
+  TELA_CHECK(is_aligned16(workspace), "moe::wgemm_up_asym_w4a8: workspace must be 16-byte aligned");
+
+  const std::size_t x_bytes =
+      static_cast<std::size_t>(tokens) * static_cast<std::size_t>(s.hidden) * sizeof(__nv_bfloat16);
+  const std::size_t act_bytes = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(s.top_k) *
+                                static_cast<std::size_t>(s.inter) * sizeof(__nv_bfloat16);
+  TELA_CHECK(!tela::overlaps(workspace, need, x, x_bytes) && !tela::overlaps(workspace, need, act, act_bytes),
+             "moe::wgemm_up_asym_w4a8: workspace overlaps x or act");
+
+  auto* w13_i8 = reinterpret_cast<std::int8_t*>(static_cast<std::uint8_t*>(workspace) + q_bytes);
+  unpack_up_asym_w4a8(expert, s, w13_i8, stream);
+  wgemm_up_asym_w4a8_preunpacked(expert, w13_i8, x, tokens, work, act, workspace, q_bytes, stream);
+}
+
+void wgemm_down_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* act, int tokens,
+                          const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* down, void* workspace,
+                          std::size_t ws_bytes, cudaStream_t stream) {
+  TELA_CHECK(tokens >= 0, "moe::wgemm_down_asym_w4a8: negative tokens");
+  const seppia::weights::MoeShape& s = work.shape;
+  validate_asym_down_shape(expert, s, "moe::wgemm_down_asym_w4a8");
+  if (tokens == 0) return;
+
+  const std::size_t q_bytes = asym_w4a8_down_act_workspace_bytes(s, tokens);
+  const std::size_t w_bytes = asym_w4a8_down_unpacked_bytes(s);
+  const std::size_t need = q_bytes + w_bytes;
+  TELA_CHECK(workspace != nullptr && ws_bytes >= need, "moe::wgemm_down_asym_w4a8: insufficient workspace");
+  TELA_CHECK(is_aligned16(workspace), "moe::wgemm_down_asym_w4a8: workspace must be 16-byte aligned");
+
+  const int pairs = tokens * s.top_k;
+  const std::size_t act_bytes =
+      static_cast<std::size_t>(pairs) * static_cast<std::size_t>(s.inter) * sizeof(__nv_bfloat16);
+  const std::size_t down_bytes =
+      static_cast<std::size_t>(pairs) * static_cast<std::size_t>(s.hidden) * sizeof(__nv_bfloat16);
+  TELA_CHECK(!tela::overlaps(workspace, need, act, act_bytes) && !tela::overlaps(workspace, need, down, down_bytes),
+             "moe::wgemm_down_asym_w4a8: workspace overlaps act or down");
+
+  auto* w2_i8 = reinterpret_cast<std::int8_t*>(static_cast<std::uint8_t*>(workspace) + q_bytes);
+  unpack_down_asym_w4a8(expert, s, w2_i8, stream);
+  wgemm_down_asym_w4a8_preunpacked(expert, w2_i8, act, tokens, work, down, workspace, q_bytes, stream);
 }
 
 }  // namespace tela::kernels::moe

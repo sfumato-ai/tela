@@ -1010,8 +1010,6 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
           auto pair_dst_d = c.alloc<std::int32_t>(1, moe_chunk * top_k);
           auto x_head = c.alloc<__nv_bfloat16>(moe_chunk, d_head);
           auto act_d = c.alloc<__nv_bfloat16>(moe_chunk * top_k, e_inter);
-          auto down_d = c.alloc<__nv_bfloat16>(moe_chunk * top_k, d_head);
-          auto head_out = c.alloc<__nv_bfloat16>(moe_chunk, d_head);
 
           smoe::RouteWork swork{};
           swork.counts = counts_d.data;
@@ -1038,6 +1036,22 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
             const bool need_w2_rot =
                 (!mh.expert.w2_is_asym_w4a8 && mh.w2_convrot_groupsize == linear::convrot::k_group_size);
 
+            const auto head_scope = c.scope();
+            const bool hoist_w13 = (s > moe_chunk) && mh.expert.w13_is_asym_w4a8;
+            const bool hoist_w2 = (s > moe_chunk) && mh.expert.w2_is_asym_w4a8;
+            const nn::Workspace w13_hoist = c.alloc_ws(hoist_w13 ? kmoe::asym_w4a8_up_unpacked_bytes(sshape) : 0u);
+            const nn::Workspace w2_hoist = c.alloc_ws(hoist_w2 ? kmoe::asym_w4a8_down_unpacked_bytes(sshape) : 0u);
+            const auto* w13_i8 = static_cast<const std::int8_t*>(w13_hoist.data);
+            const auto* w2_i8 = static_cast<const std::int8_t*>(w2_hoist.data);
+            if (!measuring) {
+              if (hoist_w13) {
+                kmoe::unpack_up_asym_w4a8(mh.expert.asym, sshape, static_cast<std::int8_t*>(w13_hoist.data), stream);
+              }
+              if (hoist_w2) {
+                kmoe::unpack_down_asym_w4a8(mh.expert.asym, sshape, static_cast<std::int8_t*>(w2_hoist.data), stream);
+              }
+            }
+
             for (int r0 = 0; r0 < s; r0 += moe_chunk) {
               const int cnt = std::min(moe_chunk, s - r0);
               swork.tile_rows = smoe::tile_rows(cnt);
@@ -1062,16 +1076,25 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
                   }
                   x_up = x_rot.data;
                 }
-                const std::size_t up_ws_b = kmoe::all_quant_up_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
+                const std::size_t up_ws_b =
+                    hoist_w13 ? kmoe::asym_w4a8_up_act_workspace_bytes(sshape, cnt)
+                              : kmoe::all_quant_up_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
                 const nn::Workspace up_ws = c.alloc_ws(up_ws_b);
                 if (!measuring) {
-                  kmoe::wgemm_up_all_quant(moe_cfg_, mh.expert, x_up, cnt, swork, act_d.data, up_ws.data, up_ws.bytes,
-                                           stream);
+                  if (hoist_w13) {
+                    kmoe::wgemm_up_asym_w4a8_preunpacked(mh.expert.asym, w13_i8, x_up, cnt, swork, act_d.data,
+                                                        up_ws.data, up_ws.bytes, stream);
+                  } else {
+                    kmoe::wgemm_up_all_quant(moe_cfg_, mh.expert, x_up, cnt, swork, act_d.data, up_ws.data,
+                                             up_ws.bytes, stream);
+                  }
                 }
               }
 
               {
                 const auto dn_scope = c.scope();
+                auto down_d = c.alloc<__nv_bfloat16>(cnt * top_k, d_head);
+                auto head_out = c.alloc<__nv_bfloat16>(cnt, d_head);
                 const __nv_bfloat16* act_dn = act_d.data;
                 if (need_w2_rot) {
                   auto act_rot = c.alloc<__nv_bfloat16>(cnt * top_k, e_inter);
@@ -1080,19 +1103,23 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
                   }
                   act_dn = act_rot.data;
                 }
-                const std::size_t dn_ws_b = kmoe::all_quant_down_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
+                const std::size_t dn_ws_b =
+                    hoist_w2 ? kmoe::asym_w4a8_down_act_workspace_bytes(sshape, cnt)
+                             : kmoe::all_quant_down_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
                 const nn::Workspace dn_ws = c.alloc_ws(dn_ws_b);
                 if (!measuring) {
-                  kmoe::wgemm_down_all_quant(moe_cfg_, mh.expert, act_dn, cnt, swork, down_d.data, dn_ws.data,
-                                             dn_ws.bytes, stream);
+                  if (hoist_w2) {
+                    kmoe::wgemm_down_asym_w4a8_preunpacked(mh.expert.asym, w2_i8, act_dn, cnt, swork, down_d.data,
+                                                          dn_ws.data, dn_ws.bytes, stream);
+                  } else {
+                    kmoe::wgemm_down_all_quant(moe_cfg_, mh.expert, act_dn, cnt, swork, down_d.data, dn_ws.data,
+                                               dn_ws.bytes, stream);
+                  }
+                  smoe::combine(reinterpret_cast<const std::uint16_t*>(down_d.data), h_wts, cnt,
+                                reinterpret_cast<std::uint16_t*>(head_out.data), stream, sshape);
+                  tela::magi2::ops::scatter_moe_head_bf16(head_out.data, routed_heads.data + std::size_t(r0) * mid, cnt,
+                                                          cfg.moe_heads, d_head, h, stream);
                 }
-              }
-
-              if (!measuring) {
-                smoe::combine(reinterpret_cast<const std::uint16_t*>(down_d.data), h_wts, cnt,
-                              reinterpret_cast<std::uint16_t*>(head_out.data), stream, sshape);
-                tela::magi2::ops::scatter_moe_head_bf16(head_out.data, routed_heads.data + std::size_t(r0) * mid, cnt,
-                                                        cfg.moe_heads, d_head, h, stream);
               }
             }
             if (p2 != p13) l2.release();

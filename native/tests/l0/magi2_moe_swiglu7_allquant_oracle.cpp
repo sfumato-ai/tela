@@ -706,10 +706,12 @@ void run_moe_cell(const tela::gpu::Facts& facts, const smoe::LaunchConfig& cfg, 
   kmoe::validate(cfg, expert, sshape);
 
   const std::vector<int> s_list =
-      (cell.s_tier == 2)
-          ? std::vector<int>{1, 17, 31, 65, 129}
-          : ((cell.s_tier == 1) ? std::vector<int>{1, 17, 33}
-                                : ((cell.s_tier == 3) ? std::vector<int>{17, 33} : std::vector<int>{17}));
+      (cell.s_tier == 4)
+          ? std::vector<int>{1, 17, 31, 65, 129, 513}
+          : ((cell.s_tier == 2)
+                 ? std::vector<int>{1, 17, 31, 65, 129}
+                 : ((cell.s_tier == 1) ? std::vector<int>{1, 17, 33}
+                                       : ((cell.s_tier == 3) ? std::vector<int>{17, 33} : std::vector<int>{17})));
   const double tol = std::max(fmt_tol(cell.w13), fmt_tol(cell.w2));
   const int convrot_gs = (cell.w13 == MoeFmt::w4a8_convrot) ? 256 : 0;
 
@@ -794,6 +796,34 @@ void run_moe_cell(const tela::gpu::Facts& facts, const smoe::LaunchConfig& cfg, 
                                                        w2.dequant_templates, cell.layout, convrot_gs, sample_toks);
       require(err_fp64 <= 1.5e-2,
               "W4A8 unquantized-act drift S=" + std::to_string(tokens) + " rel_l2=" + std::to_string(err_fp64));
+      if (tokens == 513) {
+        require(work.tile_rows == 128, "S=513 must exercise tr=128 (kTm=64 fast path)");
+        const std::size_t q_up_b = kmoe::asym_w4a8_up_act_workspace_bytes(sshape, tokens);
+        const std::size_t q_dn_b = kmoe::asym_w4a8_down_act_workspace_bytes(sshape, tokens);
+        auto* w13_u = reinterpret_cast<std::int8_t*>(up_ws.get() + q_up_b);
+        auto* w2_u = reinterpret_cast<std::int8_t*>(dn_ws.get() + q_dn_b);
+        auto out_pre = DeviceArray<__nv_bfloat16>::guarded(sz(tokens, k_hidden));
+        act_d.poison_nan(stream);
+        down_d.poison_nan(stream);
+        out_pre.poison_nan(stream);
+        up_ws.poison(0xCD, stream);
+        dn_ws.poison(0xCD, stream);
+        kmoe::unpack_up_asym_w4a8(expert.asym, sshape, w13_u, stream);
+        kmoe::unpack_down_asym_w4a8(expert.asym, sshape, w2_u, stream);
+        smoe::route(idx_d.get(), tokens, work, stream);
+        kmoe::wgemm_up_asym_w4a8_preunpacked(expert.asym, w13_u, x_d.get(), tokens, work, act_d.get(), up_ws.get(),
+                                            q_up_b, stream);
+        kmoe::wgemm_down_asym_w4a8_preunpacked(expert.asym, w2_u, act_d.get(), tokens, work, down_d.get(), dn_ws.get(),
+                                              q_dn_b, stream);
+        smoe::combine(reinterpret_cast<const std::uint16_t*>(down_d.get()), wts_d.get(), tokens,
+                      reinterpret_cast<std::uint16_t*>(out_pre.get()), stream, sshape);
+        gpu::sync_download(stream);
+        out_pre.check_guards("moe_out_preunpacked");
+        const std::vector<__nv_bfloat16> got_pre = out_pre.download();
+        require(got_pre.size() == got.size() &&
+                    std::memcmp(got_pre.data(), got.data(), got.size() * sizeof(__nv_bfloat16)) == 0,
+                "W4A8 preunpacked hoisted path must be bit-exact with all_quant path");
+      }
     }
 
     if (cell.test_graph && tokens == 17) {
@@ -879,7 +909,7 @@ void test_all_quant_moe_matrix(const tela::gpu::Facts& facts, const smoe::Launch
       {MoeFmt::q4_k, MoeFmt::q4_k, sw::GateUpLayout::split, 3, false, false},
       {MoeFmt::q2_k, MoeFmt::q2_k, sw::GateUpLayout::split, 0, false, false},
       {MoeFmt::iq2_s, MoeFmt::iq2_s, sw::GateUpLayout::split, 0, false, false},
-      {MoeFmt::w4a8_convrot, MoeFmt::w4a8_convrot, sw::GateUpLayout::split, 2, true, true},
+      {MoeFmt::w4a8_convrot, MoeFmt::w4a8_convrot, sw::GateUpLayout::split, 4, true, true},
       // Asymmetric (w13_format, w2_format) cells
       {MoeFmt::exl3_2b, MoeFmt::exl3_3b, sw::GateUpLayout::split, 1, true, false},
       {MoeFmt::exl3_2b, MoeFmt::exl3_4b, sw::GateUpLayout::split, 0, false, false},

@@ -296,8 +296,10 @@ void test_dense_matrix(const seppia::gpu::Facts& sf, Rng& rng, cudaStream_t stre
     run_dense_case(sf, rng, DenseCaseKind::q8_0, 512, 512, k_q8_m, 16, false, stream);
   }
 
-  // Rectangular & production 2048/6144 shapes.
-  run_dense_case(sf, rng, DenseCaseKind::asym_convrot, 2048, 512, k_two_m, 16, false, stream);
+  // Rectangular & production 2048/6144 shapes (M=128, N=2048 hits asym_w4a8 int8::multiply fast path).
+  constexpr int k_fast_m[] = {1, 31, 128};
+  run_dense_case(sf, rng, DenseCaseKind::asym_convrot, 2048, 512, k_fast_m, 16, false, stream);
+  run_dense_case(sf, rng, DenseCaseKind::asym_plain, 2048, 512, k_fast_m, 16, false, stream);
   run_dense_case(sf, rng, DenseCaseKind::int8_convrot, 512, 2048, k_two_m, 16, false, stream);
   run_dense_case(sf, rng, DenseCaseKind::exl3_3b, 2048, 2048, k_mid_m, 6, false, stream);
   run_dense_case(sf, rng, DenseCaseKind::q4_k, 2048, 2048, k_mid_m, 6, false, stream);

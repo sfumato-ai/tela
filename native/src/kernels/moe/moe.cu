@@ -194,27 +194,23 @@ void validate(const smoe::LaunchConfig& config, const AllQuantExpert& expert, co
 std::size_t all_quant_up_workspace_bytes(const smoe::LaunchConfig& config, const AllQuantExpert& expert,
                                          const sw::MoeShape& shape, int tokens) noexcept {
   const MoePath path = pick_up_path(config, expert, shape);
-  const bool shared_suh = (expert.seppia.exl3_flags & sw::k_exl3_flag_shared_w13_suh) != 0u;
-  std::size_t bytes = quant_act_bytes(path, tokens, shape.hidden, shared_suh);
-  if (path == MoePath::asym_w4a8 && tokens > 0) {
-    bytes += tela::round_up(static_cast<std::size_t>(shape.experts) * static_cast<std::size_t>(2 * shape.inter) *
-                                static_cast<std::size_t>(shape.hidden),
-                            k_align);
+  if (path == MoePath::asym_w4a8) {
+    return (tokens > 0) ? (asym_w4a8_up_act_workspace_bytes(shape, tokens) + asym_w4a8_up_unpacked_bytes(shape)) : 0u;
   }
-  return bytes;
+  const bool shared_suh = (expert.seppia.exl3_flags & sw::k_exl3_flag_shared_w13_suh) != 0u;
+  return quant_act_bytes(path, tokens, shape.hidden, shared_suh);
 }
 
 std::size_t all_quant_down_workspace_bytes(const smoe::LaunchConfig& config, const AllQuantExpert& expert,
                                            const sw::MoeShape& shape, int tokens) noexcept {
   const MoePath path = pick_down_path(config, expert, shape);
-  const int pairs = (tokens > 0 && shape.top_k > 0) ? (tokens * shape.top_k) : 0;
-  std::size_t bytes = quant_act_bytes(path, pairs, shape.inter, false);
-  if (path == MoePath::asym_w4a8 && pairs > 0) {
-    bytes += tela::round_up(static_cast<std::size_t>(shape.experts) * static_cast<std::size_t>(shape.hidden) *
-                                static_cast<std::size_t>(shape.inter),
-                            k_align);
+  if (path == MoePath::asym_w4a8) {
+    return (tokens > 0 && shape.top_k > 0)
+               ? (asym_w4a8_down_act_workspace_bytes(shape, tokens) + asym_w4a8_down_unpacked_bytes(shape))
+               : 0u;
   }
-  return bytes;
+  const int pairs = (tokens > 0 && shape.top_k > 0) ? (tokens * shape.top_k) : 0;
+  return quant_act_bytes(path, pairs, shape.inter, false);
 }
 
 void wgemm_up_all_quant(const smoe::LaunchConfig& config, const AllQuantExpert& expert, const __nv_bfloat16* x,

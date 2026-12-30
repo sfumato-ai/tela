@@ -102,12 +102,14 @@ int8_s8_gemm_kernel(const std::int8_t* __restrict__ a, const float* __restrict__
 
   const int grp = lane >> 2;
   const int c2 = (lane & 3) * 2;
+  const bool y_aligned4 = ((n & 1) == 0) && ((reinterpret_cast<std::uintptr_t>(y) & 3u) == 0u);
 #pragma unroll
   for (int nt = 0; nt < 2; ++nt) {
     const int gn0 = n0 + warp * 16 + nt * 8 + c2;
     if (gn0 >= n) continue;
+    const bool has_second = (gn0 + 1 < n);
     const float ws0 = w_scale[gn0];
-    const float ws1 = (gn0 + 1 < n) ? w_scale[gn0 + 1] : 0.0f;
+    const float ws1 = has_second ? w_scale[gn0 + 1] : 0.0f;
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
       const int r0 = m0 + mt * 16 + grp;
@@ -115,14 +117,14 @@ int8_s8_gemm_kernel(const std::int8_t* __restrict__ a, const float* __restrict__
       if (r0 < m) {
         const float xs = a_scale[r0];
         __nv_bfloat16* dst = y + static_cast<std::size_t>(r0) * n + gn0;
-        dst[0] = __float2bfloat16_rn(static_cast<float>(acc[mt][nt][0]) * xs * ws0);
-        if (gn0 + 1 < n) dst[1] = __float2bfloat16_rn(static_cast<float>(acc[mt][nt][1]) * xs * ws1);
+        store_bf16_pair(dst, static_cast<float>(acc[mt][nt][0]) * xs * ws0,
+                        static_cast<float>(acc[mt][nt][1]) * xs * ws1, has_second, y_aligned4);
       }
       if (r1 < m) {
         const float xs = a_scale[r1];
         __nv_bfloat16* dst = y + static_cast<std::size_t>(r1) * n + gn0;
-        dst[0] = __float2bfloat16_rn(static_cast<float>(acc[mt][nt][2]) * xs * ws0);
-        if (gn0 + 1 < n) dst[1] = __float2bfloat16_rn(static_cast<float>(acc[mt][nt][3]) * xs * ws1);
+        store_bf16_pair(dst, static_cast<float>(acc[mt][nt][2]) * xs * ws0,
+                        static_cast<float>(acc[mt][nt][3]) * xs * ws1, has_second, y_aligned4);
       }
     }
   }
