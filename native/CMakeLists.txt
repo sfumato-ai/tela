@@ -212,7 +212,7 @@ tela_apply_warnings(tela_seppia_text)
 if(MSVC)
   target_compile_options(tela_seppia_text PRIVATE /wd4505)
 else()
-  target_compile_options(tela_seppia_text PRIVATE -Wno-unused-function)
+  target_compile_options(tela_seppia_text PRIVATE -Wno-unused-function -Wno-unused-const-variable)
 endif()
 
 add_library(tela_os_host STATIC
