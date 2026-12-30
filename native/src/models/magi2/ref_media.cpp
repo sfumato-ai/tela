@@ -57,7 +57,7 @@ std::pair<int, int> factor_vision_grid(int rows, int lat_h, int lat_w, int spati
   for (int d = 1; static_cast<std::int64_t>(d) * static_cast<std::int64_t>(d) <= rows; ++d) {
     if ((rows % d) != 0) continue;
     const int q = rows / d;
-    for (const auto [mh, mw] : {std::pair<int, int>{d, q}, std::pair<int, int>{q, d}}) {
+    for (const auto& [mh, mw] : {std::pair<int, int>{d, q}, std::pair<int, int>{q, d}}) {
       const double err = std::abs(std::log((static_cast<double>(mh) / static_cast<double>(mw)) / target_aspect));
       if (err < best_err) {
         best_err = err;
