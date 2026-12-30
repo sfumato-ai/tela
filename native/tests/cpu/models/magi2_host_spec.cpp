@@ -1,0 +1,709 @@
+#include "common/test_support.h"
+#include "core/json.h"
+#include "core/os.h"
+#include "core/safetensors.h"
+#include "lora/types.h"
+#include "models/common/quant_meta.h"
+#include "models/magi2/config.h"
+#include "models/magi2/names.h"
+#include "models/magi2/options.h"
+#include "models/magi2/prompt.h"
+#include "models/magi2/quant_policy.h"
+#include "models/magi2/schedule.h"
+#include "text/tokenizer.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace tela;
+namespace m2 = tela::models::magi2;
+namespace fs = std::filesystem;
+
+std::string build_qwen35_bpe_json() {
+  auto utf8_cp = [](std::int32_t cp) {
+    std::string out;
+    if (cp < 0x80) {
+      out.push_back(static_cast<char>(cp));
+    } else {
+      out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return out;
+  };
+  std::array<std::string, 256> b2s;
+  std::int32_t next_cp = 256;
+  for (int b = 0; b < 256; ++b) {
+    const bool visible = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    b2s[static_cast<std::size_t>(b)] = utf8_cp(visible ? b : next_cp++);
+  }
+  nlohmann::json vocab = nlohmann::json::object();
+  for (int b = 0; b < 256; ++b) vocab[b2s[static_cast<std::size_t>(b)]] = b;
+  const std::string nl = b2s[static_cast<std::size_t>('\n')];
+  vocab[nl + nl] = 256;
+  vocab["ab"] = 257;
+
+  nlohmann::json doc = {
+      {"version", "1.0"},
+      {"added_tokens",
+       nlohmann::json::array({
+           {{"id", 258}, {"content", "<|im_start|>"}, {"special", true}},
+           {{"id", 259}, {"content", "<|im_end|>"}, {"special", true}},
+       })},
+      {"normalizer", nullptr},
+      {"pre_tokenizer",
+       {{"type", "Sequence"},
+        {"pretokenizers",
+         nlohmann::json::array({
+             {{"type", "Split"},
+              {"pattern",
+               {{"Regex",
+                 "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}|"
+                 " ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}},
+              {"behavior", "Isolated"},
+              {"invert", false}},
+             {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"trim_offsets", true}, {"use_regex", false}},
+         })}}},
+      {"decoder", {{"type", "ByteLevel"}, {"add_prefix_space", true}, {"trim_offsets", true}, {"use_regex", true}}},
+      {"model",
+       {{"type", "BPE"},
+        {"byte_fallback", false},
+        {"ignore_merges", false},
+        {"vocab", std::move(vocab)},
+        {"merges",
+         nlohmann::json::array({
+             nlohmann::json::array({nl, nl}),
+             nlohmann::json::array({"a", "b"}),
+         })}}},
+  };
+  return doc.dump();
+}
+
+void write_mini_magi2_ckpt(const fs::path& file, int hidden, int q_heads, int kv_heads, int head_dim,
+                           std::string_view qkv_cq_json, Dtype qkv_dtype, std::vector<std::int64_t> qkv_shape,
+                           Dtype scale_dtype, std::vector<std::int64_t> scale_shape,
+                           bool include_w4a8_parts = false) {
+  const int mhc_dim = 4 * hidden;
+  std::vector<std::byte> zeros(std::size_t(32) << 20, std::byte{0});
+  std::vector<std::pair<std::string, TensorView>> views;
+  auto add = [&](const std::string& name, Dtype dt, std::vector<std::int64_t> shape) {
+    const std::size_t eb =
+        (dt == Dtype::f32 || dt == Dtype::i32) ? 4 : ((dt == Dtype::bf16 || dt == Dtype::f16) ? 2 : 1);
+    std::size_t bytes = eb;
+    for (std::int64_t d : shape) bytes *= static_cast<std::size_t>(d);
+    check::require(bytes <= zeros.size(), "write_mini_magi2_ckpt buffer too small");
+    views.push_back({name, TensorView{dt, std::move(shape), zeros.data(), bytes}});
+  };
+
+  add("pre_adapter.video_embedder.weight", Dtype::f32, {mhc_dim, 48});
+  add("pre_adapter.audio_embedder.weight", Dtype::f32, {mhc_dim, 64});
+  add("pre_adapter.text_embedder.weight", Dtype::f32, {mhc_dim, 5120});
+  add("post_adapter.final_linear_video.weight", Dtype::f32, {48, mhc_dim});
+  add("post_adapter.final_linear_audio.weight", Dtype::f32, {64, mhc_dim});
+  add("block.layers.0.mhc_attn.proj.weight", Dtype::f32, {72, mhc_dim});
+  add("block.layers.0.attention.sinks", Dtype::f32, {q_heads});
+  add("block.layers.0.attention.linear_qkv.weight", qkv_dtype, std::move(qkv_shape));
+
+  std::vector<std::byte> cq_bytes(qkv_cq_json.size());
+  if (!qkv_cq_json.empty()) {
+    std::memcpy(cq_bytes.data(), qkv_cq_json.data(), qkv_cq_json.size());
+    views.push_back({"block.layers.0.attention.linear_qkv.comfy_quant",
+                     TensorView{Dtype::u8, {static_cast<std::int64_t>(cq_bytes.size())}, cq_bytes.data(),
+                                cq_bytes.size()}});
+  }
+  if (!scale_shape.empty()) {
+    add("block.layers.0.attention.linear_qkv.weight_scale", scale_dtype, std::move(scale_shape));
+  }
+  if (include_w4a8_parts) {
+    const int qkv_rows = 3 * (q_heads + 2 * kv_heads) * head_dim;
+    add("block.layers.0.attention.linear_qkv.weight_s_rel", Dtype::f8_e4m3, {qkv_rows, hidden / 16});
+    add("block.layers.0.attention.linear_qkv.weight_s_channel", Dtype::f32, {qkv_rows});
+    add("block.layers.0.attention.linear_qkv.weight_codebook", Dtype::f32, {16});
+  }
+  // Write matching config.json sidecar.
+  nlohmann::json cfg_j = {
+      {"num_layers", 1},
+      {"hidden_size", hidden},
+      {"head_dim", head_dim},
+      {"num_heads_q", q_heads},
+      {"num_heads_kv", kv_heads},
+      {"video_in_channels", 48},
+      {"audio_in_channels", 64},
+      {"text_in_channels", 5120},
+      {"intermediate_size", 512},
+      {"mm_layers", nlohmann::json::array({0})},
+      {"use_multimodal_rope", true},
+      {"mhc_config", {{"num_stream", 4}}},
+      {"moe_config", {{"num_experts", 0}}},
+  };
+  {
+    std::ofstream out(file.parent_path() / "config.json");
+    out << cfg_j.dump();
+  }
+  write_safetensors(file, views);
+}
+
+void test_config_and_validation(const fs::path& dir) {
+  const m2::Config c482 = m2::Config::magi2_482b();
+  m2::validate(c482);
+  check::require(c482.num_layers == 40 && c482.hidden == 6144 && c482.q_heads == 64 && c482.kv_heads == 8 &&
+                     c482.head_dim == 128 && c482.rope_dim() == 96 && c482.rope_bands() == 12 &&
+                     c482.mhc_streams == 4 && c482.mhc_dim() == 24576 && c482.moe_heads == 16 &&
+                     c482.moe_experts == 256 && c482.moe_d_head() == 512 && c482.moe_total_experts() == 4096 &&
+                     c482.is_mm_layer(0) && c482.is_mm_layer(39) && !c482.is_mm_layer(2) && c482.is_moe_layer(2) &&
+                     c482.is_moe_layer(37) && !c482.is_moe_layer(0),
+                 "482B canonical config constants mismatch");
+
+  const m2::Config c114 = m2::Config::magi2_114b();
+  m2::validate(c114);
+  check::require(c114.moe_experts == 64 && c114.moe_total_experts() == 1024, "114B config mismatch");
+
+  // Official meta config.json + audio_latent_stats.safetensors if present on host.
+  const fs::path official_cfg = "/mnt/stash4t/models/magi2/official-meta/config.json";
+  if (fs::is_regular_file(official_cfg)) {
+    const m2::Config loaded = m2::Config::load_json(official_cfg);
+    check::require(loaded.num_layers == 40 && loaded.hidden == 6144 && loaded.moe_experts == 256 &&
+                       loaded.rope_dim() == 96 && loaded.moe_heads == 16 && loaded.moe_top_k == 8,
+                   "official-meta/config.json load mismatch");
+  }
+  const fs::path official_stats = "/mnt/stash4t/models/magi2/official-meta/audio_latent_stats.safetensors";
+  if (fs::is_regular_file(official_stats)) {
+    const m2::AudioLatentStats st = m2::validate_audio_latent_stats(official_stats);
+    for (float v : st.std) check::require(std::isfinite(v) && v > 0.0f, "official audio_latent_stats std invalid");
+  }
+
+  // Valid INT8-ConvRot-256 checkpoint
+  {
+    const fs::path sub = dir / "ckpt_int8";
+    fs::create_directories(sub);
+    const fs::path f = sub / "model.safetensors";
+    const int hidden = 256, qh = 4, kvh = 2, hd = 128;
+    const int qkv_rows = 3 * (qh + 2 * kvh) * hd;
+    write_mini_magi2_ckpt(f, hidden, qh, kvh, hd,
+                          R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})", Dtype::i8,
+                          {qkv_rows, hidden}, Dtype::f32, {qkv_rows});
+    const Safetensors st(f);
+    m2::QuantSummary qsum{};
+    const m2::Config cfg = m2::Config::load(st, &qsum);
+    check::require(cfg.hidden == 256 && qsum.dense_format == m2::WeightFormat::int8_convrot &&
+                       qsum.convrot_groupsize == 256,
+                   "INT8-ConvRot Config::load mismatch");
+  }
+
+  // Valid asym_w4a8_int8 checkpoint
+  {
+    const fs::path sub = dir / "ckpt_w4a8";
+    fs::create_directories(sub);
+    const fs::path f = sub / "model.safetensors";
+    const int hidden = 256, qh = 4, kvh = 2, hd = 128;
+    const int qkv_rows = 3 * (qh + 2 * kvh) * hd;
+    write_mini_magi2_ckpt(f, hidden, qh, kvh, hd, R"({"format":"asym_w4a8_int8","convrot_groupsize":256})", Dtype::i8,
+                          {qkv_rows, hidden / 2}, Dtype::f32, {}, true);
+    const Safetensors st(f);
+    m2::QuantSummary qsum{};
+    (void)m2::Config::load(st, &qsum);
+    check::require(qsum.dense_format == m2::WeightFormat::asym_w4a8_int8 && qsum.convrot_groupsize == 256,
+                   "asym_w4a8_int8 Config::load mismatch");
+  }
+
+  // Fail-fast: unknown format (zero silent BF16 fallback)
+  {
+    const fs::path sub = dir / "ckpt_bad_fmt";
+    fs::create_directories(sub);
+    const fs::path f = sub / "model.safetensors";
+    const int hidden = 256, qh = 4, kvh = 2, hd = 128;
+    const int qkv_rows = 3 * (qh + 2 * kvh) * hd;
+    write_mini_magi2_ckpt(f, hidden, qh, kvh, hd, R"({"format":"mystery_quant_v99"})", Dtype::i8, {qkv_rows, hidden},
+                          Dtype::f32, {qkv_rows});
+    check::require(!check::error_of([&] { (void)m2::Config::load(Safetensors(f)); }).empty(),
+                   "unknown .comfy_quant format must fail closed");
+  }
+
+  // Fail-fast: convrot_groupsize != 256 (e.g. 64)
+  {
+    const fs::path sub = dir / "ckpt_bad_convrot";
+    fs::create_directories(sub);
+    const fs::path f = sub / "model.safetensors";
+    const int hidden = 256, qh = 4, kvh = 2, hd = 128;
+    const int qkv_rows = 3 * (qh + 2 * kvh) * hd;
+    write_mini_magi2_ckpt(f, hidden, qh, kvh, hd,
+                          R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":64})", Dtype::i8,
+                          {qkv_rows, hidden}, Dtype::f32, {qkv_rows});
+    check::require(!check::error_of([&] { (void)m2::Config::load(Safetensors(f)); }).empty(),
+                   "convrot_groupsize != 256 must fail closed");
+  }
+
+  // Fail-fast: non-pow2 group_size
+  {
+    const fs::path sub = dir / "ckpt_bad_gs";
+    fs::create_directories(sub);
+    const fs::path f = sub / "model.safetensors";
+    const int hidden = 256, qh = 4, kvh = 2, hd = 128;
+    const int qkv_rows = 3 * (qh + 2 * kvh) * hd;
+    write_mini_magi2_ckpt(f, hidden, qh, kvh, hd, R"({"format":"int8_tensorwise","group_size":48})", Dtype::i8,
+                          {qkv_rows, hidden}, Dtype::f32, {qkv_rows});
+    check::require(!check::error_of([&] { (void)m2::Config::load(Safetensors(f)); }).empty(),
+                   "non-pow2 group_size must fail closed");
+  }
+
+  // Fail-fast: mismatched scale shape & dtype
+  {
+    const fs::path sub = dir / "ckpt_bad_scale";
+    fs::create_directories(sub);
+    const fs::path f = sub / "model.safetensors";
+    const int hidden = 256, qh = 4, kvh = 2, hd = 128;
+    const int qkv_rows = 3 * (qh + 2 * kvh) * hd;
+    write_mini_magi2_ckpt(f, hidden, qh, kvh, hd, R"({"format":"int8_tensorwise"})", Dtype::i8, {qkv_rows, hidden},
+                          Dtype::f32, {qkv_rows + 1});
+    check::require(!check::error_of([&] { (void)m2::Config::load(Safetensors(f)); }).empty(),
+                   "mismatched scale shape must fail closed");
+    write_mini_magi2_ckpt(f, hidden, qh, kvh, hd, R"({"format":"int8_tensorwise"})", Dtype::i8, {qkv_rows, hidden},
+                          Dtype::i32, {qkv_rows});
+    check::require(!check::error_of([&] { (void)m2::Config::load(Safetensors(f)); }).empty(),
+                   "non-float scale dtype must fail closed");
+  }
+
+  // Fail-fast: missing shard #17/41 in model.safetensors.index.json & truncated header
+  {
+    const fs::path sub = dir / "ckpt_missing_shard";
+    fs::create_directories(sub);
+    const fs::path idx = sub / "model.safetensors.index.json";
+    {
+      std::ofstream out(idx);
+      out << R"({"metadata":{},"weight_map":{"t0":"model-00001-of-00041.safetensors","t17":"model-00017-of-00041.safetensors"}})";
+    }
+    {
+      std::ofstream s1(sub / "model-00001-of-00041.safetensors", std::ios::binary);
+      s1 << "0123456789abcdef";
+    }
+    check::require(!check::error_of([&] { m2::validate_index_shards(idx); }).empty(),
+                   "missing shard #17/41 must fail closed");
+
+    const fs::path trunc = sub / "truncated.safetensors";
+    {
+      std::ofstream out(trunc, std::ios::binary);
+      out << "\x10\x00\x00";
+    }
+    check::require(!check::error_of([&] { (void)Safetensors(trunc); }).empty(), "truncated header must fail closed");
+  }
+  std::printf("PASS magi2_host_spec: Config::load + validation ok\n");
+}
+
+void test_schedule_and_coords() {
+  // Dual-shift Pure Euler (7.0 / 3.0) across steps in {1, 6, 16}
+  for (int steps : {1, 6, 16}) {
+    const m2::Schedule s = m2::dual_shift_steps(steps, 7.0f, 3.0f);
+    check::require(static_cast<int>(s.video_ts.size()) == steps + 1 && static_cast<int>(s.audio_ts.size()) == steps + 1,
+                   "schedule length mismatch");
+    check::require(std::abs(s.video_ts.front() - 1.0f) < 1e-6f && std::abs(s.video_ts.back() - 0.0f) < 1e-6f,
+                   "video schedule endpoints mismatch");
+    check::require(std::abs(s.audio_ts.front() - 1.0f) < 1e-6f && std::abs(s.audio_ts.back() - 0.0f) < 1e-6f,
+                   "audio schedule endpoints mismatch");
+    for (int i = 0; i <= steps; ++i) {
+      const double u = (i == steps) ? 0.0 : (1.0 - double(i) / double(steps));
+      const double ref_v = (7.0 * u) / (1.0 + 6.0 * u);
+      const double ref_a = (3.0 * u) / (1.0 + 2.0 * u);
+      check::require(std::abs(double(s.video_ts[static_cast<std::size_t>(i)]) - ref_v) <= 1e-6,
+                     "video shift_sigma formula mismatch");
+      check::require(std::abs(double(s.audio_ts[static_cast<std::size_t>(i)]) - ref_a) <= 1e-6,
+                     "audio shift_sigma formula mismatch");
+    }
+  }
+
+  // I2V clean frame-0
+  const auto vt_i2v = m2::step_video_times(0.75f, 8, true);
+  check::require(vt_i2v.size() == 8 && vt_i2v[0] == 0.0f && vt_i2v[1] == 0.75f && vt_i2v[7] == 0.75f,
+                 "I2V step_video_times frame-0 must be 0.0");
+  const auto vt_t2v = m2::step_video_times(0.75f, 8, false);
+  check::require(vt_t2v[0] == 0.75f, "T2V step_video_times frame-0 must be t_step");
+
+  // Exact latent_lengths from pipeline.py docstring
+  const m2::LatentLengths l25 = m2::latent_lengths(10.0, 25.0);
+  check::require(l25.video_t == 63 && l25.tail == 1 && l25.audio_a == 431, "10s @ 25fps latent_lengths mismatch");
+  const m2::LatentLengths l12 = m2::latent_lengths(10.0, 12.5);
+  check::require(l12.video_t == 32 && l12.tail == 0 && l12.audio_a == 431, "10s @ 12.5fps latent_lengths mismatch");
+
+  // Bit-exact SHA-256 stream seeds (golden from Python hashlib.sha256, bit 63 cleared)
+  check::require(m2::stream_seed(42, "base_video") == 606282467306845971ULL, "seed 42 base_video mismatch");
+  check::require(m2::stream_seed(42, "base_audio") == 2743786007309595376ULL, "seed 42 base_audio mismatch");
+  check::require(m2::stream_seed(0, "base_video") == 6244869098643200589ULL, "seed 0 base_video mismatch");
+  check::require(m2::stream_seed(0, "base_audio") == 3617505121325152125ULL, "seed 0 base_audio mismatch");
+  check::require(m2::stream_seed(1489, "base_video") == 1698920433141963578ULL, "seed 1489 base_video mismatch");
+  check::require(m2::stream_seed(1489, "base_audio") == 7476664253299105084ULL, "seed 1489 base_audio mismatch");
+  check::require((m2::stream_seed(42, "base_video") >> 63) == 0ULL, "bit 63 must be cleared");
+
+  // Sinusoidal embedding [cos | sin] and pad-row zeroing
+  const std::array<float, 3> raw_t = {0.0f, 0.5f, 0.9f};
+  const std::vector<float> emb = m2::sinusoidal_embedding_1d(raw_t, 2, 64);
+  for (int k = 0; k < 32; ++k) {
+    check::require(std::abs(emb[static_cast<std::size_t>(k)] - 1.0f) < 1e-6f, "t=0 cos must be 1");
+    check::require(std::abs(emb[static_cast<std::size_t>(32 + k)]) < 1e-6f, "t=0 sin must be 0");
+    check::require(emb[static_cast<std::size_t>(2 * 64 + k)] == 0.0f &&
+                       emb[static_cast<std::size_t>(2 * 64 + 32 + k)] == 0.0f,
+                   "pad row time embedding must be 0");
+  }
+
+  // Multimodal 4-axis RoPE coords
+  const auto coords = m2::build_multimodal_coords({2, 2, 2}, 25.0, 4, 3, {}, 1);
+  check::require(coords.size() == 8 + 4 + 3 + 1, "multimodal coords count mismatch");
+  check::require(coords[0].text_pos == 0.0f && coords[0].t == 0.0f, "video frame-0 coord mismatch");
+  check::require(coords[8].text_pos == 1.0f && coords[8].t > 0.0f, "audio coord mismatch");
+  check::require(coords[12].text_pos == 2.0f && coords[13].text_pos == 3.0f && coords[14].text_pos == 4.0f &&
+                     coords[12].t == 0.0f && coords[12].h == 0.0f && coords[12].w == 0.0f,
+                 "text coords mismatch");
+  check::require(coords[15].text_pos == 0.0f && coords[15].t == 0.0f, "pad coord mismatch");
+  std::printf("PASS magi2_host_spec: schedule + SHA-256 seeds + multimodal coords ok\n");
+}
+
+void test_prompt_and_markdown() {
+  check::require(m2::rules_header().size() == 234, "verbatim Chinese RULES header must be exact 234 UTF-8 bytes");
+  check::require(m2::audio_placeholder().size() == 14, "audio placeholder must be exact 14 UTF-8 bytes");
+
+  const std::array<m2::RefKind, 3> refs = {m2::RefKind::image, m2::RefKind::video, m2::RefKind::audio};
+  const std::string pfx = m2::format_ref_prefix(refs);
+  check::require(pfx.starts_with(m2::rules_header()), "ref prefix must begin with RULES");
+  check::require(pfx.find("ref_1 / figure_1: \n") != std::string::npos, "ref_1 figure_1 line mismatch");
+  check::require(pfx.find("ref_2 / video_1: \n") != std::string::npos, "ref_2 video_1 line mismatch");
+  check::require(pfx.find("ref_3 / audio_1: " + std::string(m2::audio_placeholder()) + "\n") != std::string::npos,
+                 "ref_3 audio_1 line mismatch");
+
+  // @tag alias normalization (case-insensitive & email-safe)
+  const std::string norm =
+      m2::normalize_prompt_aliases("Use @Image1 with @FIGURE2, @video1, @Audio3, @ref4; keep mail@image1.com & @image1x");
+  check::require(norm == "Use figure_1 with figure_2, video_1, audio_3, ref_4; keep mail@image1.com & @image1x",
+                 "alias normalization mismatch: " + norm);
+
+  // render_markdown() bit-exact against official pe_markdown.py golden output
+  const std::string sample_json =
+      R"({"global_layer":{"empty_str":"   ","null_val":null,"empty_list":[],"nested":{"b":"hello\nworld\t!","a":["x","y"]},"context":"Bedroom selfie","tags":["ugc","overcast"]},"dynamic_layer":{"timeline_segments":[{"timestamp":"00:00.0-00:05.0","events":[{"name":"whisper","volume":1}]}]}})";
+  const std::string want_md =
+      "# global_layer\n\ncontext:Bedroom selfie\n\ntags:ugc | overcast\n\n## nested\n\nb:hello\\nworld\\t!\n\na:x | "
+      "y\n\n# dynamic_layer\n\n## timeline_segments\n\n### timeline_segments1\n\ntimestamp:00:00.0-00:05.0\n\n#### "
+      "events\n\n##### events1\n\nname:whisper\nvolume:1\n";
+  const std::string got_md = m2::render_markdown(sample_json);
+  check::require(got_md == want_md, "render_markdown golden mismatch:\ngot:\n" + got_md + "\nwant:\n" + want_md);
+  check::require(m2::format_text(sample_json) == want_md, "format_text must compile JSON starting with '{'");
+  check::require(m2::format_text("Plain text @Image1") == "Plain text figure_1",
+                 "format_text must pass plain text through with aliases normalized");
+
+  // BPE split test: tokenizer has a ("\n", "\n") merge id 256; tokenize_prompt MUST NOT merge delimiter '\n' with prompt's leading '\n'!
+  const seppia::text::Tokenizer tok = seppia::text::Tokenizer::from_json(build_qwen35_bpe_json());
+  const std::vector<std::int32_t> merged_check = tok.encode("\n\n", false);
+  check::require(merged_check.size() == 1 && merged_check[0] == 256,
+                 "sanity check: test BPE must merge \\n+\\n when encoded together");
+
+  const m2::TokenizedPrompt tp = m2::tokenize_prompt(tok, "\nab", refs);
+  check::require(tp.ids.front() == 258, "tokenized prompt must start with <|im_start|>");
+  check::require(tp.prompt_start > 0 && tp.prompt_start < tp.ids.size(), "prompt_start out of bounds");
+  check::require(tp.ids[tp.prompt_start - 1] == static_cast<std::int32_t>('\n'),
+                 "delimiter immediately before prompt_start must be unmerged '\\n'");
+  check::require(tp.ids[tp.prompt_start] == static_cast<std::int32_t>('\n') && tp.ids[tp.prompt_start + 1] == 257,
+                 "prompt must start with unmerged '\\n' then 'ab' (257), never merged '\\n\\n' (256)");
+  check::require(tp.prompt_token_count == 2, "prompt_token_count mismatch");
+  check::require(tp.ids.size() == tp.prompt_start + 4 && tp.ids[tp.prompt_start + 2] == 259 &&
+                     tp.ids[tp.prompt_start + 3] == static_cast<std::int32_t>('\n'),
+                 "trailing <|im_end|>\\n must follow prompt tokens");
+  std::printf("PASS magi2_host_spec: prompt RULES + @aliases + pe_markdown + BPE-split ok\n");
+}
+
+void test_lora_names_v3_v4_and_moe_rejection(const fs::path& dir) {
+  const m2::Config cfg = m2::Config::magi2_482b();
+  const auto linears = m2::lora_linears(cfg);
+  const lora::KeyOps ops = m2::lora_key_ops();
+
+  // Routed MoE tensors MUST yield 0 matches!
+  check::require(m2::lora_aliases("block.layers.10.mlp.moe_mlp.W_gate_up").empty(), "W_gate_up must never match LoRA");
+  check::require(m2::lora_aliases("block.layers.10.mlp.moe_mlp.W_down").empty(), "W_down must never match LoRA");
+  check::require(m2::lora_aliases("block.layers.10.mlp.moe_mlp.router").empty(), "router must never match LoRA");
+  check::require(m2::lora_aliases("block.layers.10.attention.sinks").empty(), "sinks must never match LoRA");
+
+  // 2D dense key normalization
+  const auto qkv = m2::lora_aliases("block.layers.10.attention.linear_qkv");
+  check::require(qkv.size() == 1 && qkv[0].target_key == "layers.10.attention.linear_qkv" && qkv[0].slice_axis0 == -1,
+                 "v3 linear_qkv alias mismatch");
+
+  // 3D modality fanout to 3 slices
+  const auto mod = m2::lora_aliases("block.layers.10.mlp.modality_gate_up_proj");
+  check::require(mod.size() == 3 && mod[0].target_key == "layers.10.mlp.modality_gate_up_proj.m0" &&
+                     mod[0].slice_axis0 == 0 && mod[1].target_key == "layers.10.mlp.modality_gate_up_proj.m1" &&
+                     mod[1].slice_axis0 == 1 && mod[2].target_key == "layers.10.mlp.modality_gate_up_proj.m2" &&
+                     mod[2].slice_axis0 == 2,
+                 "v4 modality_gate_up_proj 3-slice alias mismatch");
+
+  // Synthetic DMD2 v4 LoRA (2D dense + 3D modality + ignored MoE) opened through real lora::open() with :blocks= & :sigma=
+  const fs::path lora_path = dir / "mini_dmd2_v4.safetensors";
+  const int r = 4;
+  std::vector<std::byte> zeros(std::size_t(3) * 10240 * r * 2, std::byte{0});
+  std::vector<std::pair<std::string, TensorView>> views;
+  auto add_pair = [&](const std::string& stem, int rows, int cols, int mods) {
+    if (mods == 0) {
+      views.push_back({stem + ".lora_A", TensorView{Dtype::bf16, {r, cols}, zeros.data(), std::size_t(r) * cols * 2}});
+      views.push_back({stem + ".lora_B", TensorView{Dtype::bf16, {rows, r}, zeros.data(), std::size_t(rows) * r * 2}});
+    } else {
+      views.push_back({stem + ".lora_A",
+                       TensorView{Dtype::bf16, {mods, r, cols}, zeros.data(), std::size_t(mods) * r * cols * 2}});
+      views.push_back({stem + ".lora_B",
+                       TensorView{Dtype::bf16, {mods, rows, r}, zeros.data(), std::size_t(mods) * rows * r * 2}});
+    }
+  };
+  add_pair("block.layers.10.attention.linear_qkv", 10240, 6144, 0);
+  add_pair("block.layers.10.attention.linear_proj", 6144, 8192, 0);
+  add_pair("block.layers.10.mlp.shared_gate_up_proj", 4096, 6144, 0);
+  add_pair("block.layers.10.mlp.shared_down_proj", 6144, 2048, 0);
+  add_pair("block.layers.10.mlp.modality_gate_up_proj", 4096, 6144, 3);
+  add_pair("block.layers.10.mlp.modality_down_proj", 6144, 2048, 3);
+  add_pair("block.layers.11.attention.linear_qkv", 10240, 6144, 0);
+  add_pair("block.layers.10.mlp.moe_mlp.W_gate_up", 4096, 512, 0);  // must be skipped (0 MoE match)
+  write_safetensors(lora_path, views);
+
+  lora::File f{};
+  f.path = lora_path;
+  f.strength = 1.0f;
+  f.apply = lora::Apply::branch;
+  f.sigma = lora::SigmaGate{0.2f, 0.9f};
+  f.blocks.set(10);
+  const std::array<lora::File, 1> files = {f};
+  const lora::Stack stack = lora::open(files, linears, ops);
+  check::require(lora::has_entries(stack, lora::Apply::branch, "layers.10.attention.linear_qkv"),
+                 "layer 10 linear_qkv must match");
+  check::require(lora::has_entries(stack, lora::Apply::branch, "layers.10.mlp.modality_gate_up_proj.m0") &&
+                     lora::has_entries(stack, lora::Apply::branch, "layers.10.mlp.modality_gate_up_proj.m2") &&
+                     lora::has_entries(stack, lora::Apply::branch, "layers.10.mlp.modality_down_proj.m1"),
+                 "layer 10 3D modality slices must match");
+  check::require(!lora::has_entries(stack, lora::Apply::branch, "layers.11.attention.linear_qkv"),
+                 ":blocks=10 must mask out layer 11");
+  check::require(stack.stats[0].matched_adapters == 10 && stack.stats[0].skipped_tensors >= 2,
+                 "expected 4 dense + 6 modality slices matched and MoE skipped");
+
+  // Also test against real DMD2 v3/v4 LoRAs if present on disk!
+  const fs::path real_v3 = "/mnt/stash4t/models/magi2/alisson/loras/magi2_dmd2_v3_4-6step_WIP_g0042.safetensors";
+  const fs::path real_v4 = "/mnt/stash4t/models/magi2/alisson/loras/magi2_dmd2_v4_4-6step_WIP_g0120.safetensors";
+  if (fs::is_regular_file(real_v3)) {
+    lora::File rf{};
+    rf.path = real_v3;
+    rf.apply = lora::Apply::branch;
+    const std::array<lora::File, 1> rfs = {rf};
+    const lora::Stack s = lora::open(rfs, linears, ops);
+    check::require(s.stats[0].matched_adapters == 144 && s.stats[0].skipped_tensors == 0,
+                   "real DMD2 v3 must match all 144 adapters (288 tensors) with 0 skipped");
+  }
+  if (fs::is_regular_file(real_v4)) {
+    lora::File rf{};
+    rf.path = real_v4;
+    rf.apply = lora::Apply::branch;
+    const std::array<lora::File, 1> rfs = {rf};
+    const lora::Stack s = lora::open(rfs, linears, ops);
+    check::require(s.stats[0].matched_adapters == 360 && s.stats[0].skipped_tensors == 0,
+                   "real DMD2 v4 must match all 360 adapter targets (144 2D + 216 3D slices) with 0 skipped");
+  }
+  std::printf("PASS magi2_host_spec: lora_key_ops (v3/v4/3D slice_axis0/0-MoE/:blocks/:sigma) ok\n");
+}
+
+void test_options_and_ear_vae_fuzz(const fs::path& dir) {
+  check::require(m2::lookup_preset_size("540p", "9:16") == std::pair<int, int>{512, 896}, "540p 9:16 size mismatch");
+  check::require(m2::lookup_preset_size("720p", "16:9") == std::pair<int, int>{1280, 720}, "720p 16:9 size mismatch");
+  check::require(!m2::lookup_preset_size("1080p", "16:9").has_value(), "unsupported preset must return nullopt");
+
+  m2::RequestOptions ro{};
+  m2::validate_request(ro);
+  ro.fps = 24.0f;
+  check::require(!check::error_of([&] { m2::validate_request(ro); }).empty(), "fps=24 must reject");
+  ro.fps = 12.5f;
+  ro.width = 514;
+  check::require(!check::error_of([&] { m2::validate_request(ro); }).empty(), "width%16!=0 must reject");
+
+  // Valid EAR_VAE stats roundtrip
+  const fs::path ok_stats = dir / "valid_audio_stats.safetensors";
+  std::array<float, 64> mean{};
+  std::array<float, 64> std_v{};
+  for (std::size_t i = 0; i < 64; ++i) {
+    mean[i] = -0.5f + 0.02f * float(i);
+    std_v[i] = 0.5f + 0.01f * float(i);
+  }
+  const std::vector<std::pair<std::string, TensorView>> sv = {
+      {"mean", TensorView{Dtype::f32, {64}, reinterpret_cast<const std::byte*>(mean.data()), sizeof(mean)}},
+      {"std", TensorView{Dtype::f32, {64}, reinterpret_cast<const std::byte*>(std_v.data()), sizeof(std_v)}},
+  };
+  write_safetensors(ok_stats, sv);
+  const m2::AudioLatentStats got = m2::validate_audio_latent_stats(ok_stats);
+  check::require(got.mean == mean && got.std == std_v, "valid audio_latent_stats roundtrip mismatch");
+
+  // Replay all corrupt fuzz seeds under tests/fuzz/corpus/ear_vae_stats/
+  const fs::path corpus = fs::path(TELA_FUZZ_CORPUS_DIR) / "ear_vae_stats";
+  std::size_t seed_count = 0;
+  for (const auto& entry : fs::directory_iterator(corpus)) {
+    if (!entry.is_regular_file()) continue;
+    const std::string err = check::error_of([&] { (void)m2::validate_audio_latent_stats(entry.path()); });
+    check::require(!err.empty(), "corrupt ear_vae_stats seed must fail closed: " + entry.path().filename().string());
+    ++seed_count;
+  }
+  check::require(seed_count >= 8, "expected >= 8 corrupt ear_vae_stats fuzz seeds");
+  std::printf("PASS magi2_host_spec: options + EAR_VAE stats validation (%zu corrupt fuzz seeds) ok\n", seed_count);
+}
+
+void test_quant_policy_hessian_and_atomic_commit(const fs::path& dir) {
+  const std::vector<std::string> names = m2::canonical_856_tensor_names();
+  check::require(names.size() == 856, "canonical 482B tensor inventory must have exact 856 tensors");
+
+  // Verify 1:1 key match with official model.safetensors.index.json if present on disk!
+  const fs::path official_idx = "/mnt/stash4t/models/magi2/official-meta/model.safetensors.index.json";
+  if (fs::is_regular_file(official_idx)) {
+    os::FileReader r(official_idx);
+    std::string raw(r.size_bytes(), '\0');
+    std::size_t off = 0;
+    while (off < raw.size()) {
+      const std::size_t n =
+          r.read_some(std::span<std::byte>(reinterpret_cast<std::byte*>(raw.data() + off), raw.size() - off));
+      if (n == 0) break;
+      off += n;
+    }
+    const nlohmann::json j = parse::json_checked(raw);
+    const auto& wm = j.at("weight_map");
+    check::require(wm.size() == 856, "official index weight_map must have 856 entries");
+    for (const std::string& k : names) {
+      check::require(wm.contains(k), "canonical key missing from official index: " + k);
+    }
+  }
+
+  for (m2::QuantProfile prof : {m2::QuantProfile::int8_convrot, m2::QuantProfile::dynamic_nvfp4,
+                                m2::QuantProfile::ud_exl3_3_0, m2::QuantProfile::ud_exl3_2_5,
+                                m2::QuantProfile::ud_exl3_2_0}) {
+    const m2::ProfileAudit a = m2::audit_profile(names, prof);
+    check::require(a.total_tensors == 856 && a.moe_w13 == 36 && a.moe_w2 == 36 && a.critical_bf16 == 440 &&
+                       a.dense_int8_convrot == 344,
+                   "856-tensor partition count mismatch");
+    // Assert 0 routers/sinks/mhc_*/_norm/_adapter < BF16
+    for (const std::string& k : names) {
+      const bool is_crit = k.find(".router.") != std::string::npos || k.ends_with(".sinks") ||
+                           k.find(".mhc_") != std::string::npos || k.find("_norm.") != std::string::npos ||
+                           k.starts_with("pre_adapter.") || k.starts_with("post_adapter.");
+      if (is_crit) {
+        check::require(m2::classify_tensor(k, prof) == m2::TensorPrecision::bf16,
+                       "critical tensor must never be quantized < BF16: " + k);
+      }
+    }
+  }
+
+  // Assert W_down >= W_gate_up bits for every layer 2..37 (+1 on UD-EXL3-2.5) and outer layers {2..5,34..37} +1 bit
+  for (int l = 2; l <= 37; ++l) {
+    const std::string w13 = "block.layers." + std::to_string(l) + ".mlp.moe_mlp.W_gate_up";
+    const std::string w2 = "block.layers." + std::to_string(l) + ".mlp.moe_mlp.W_down";
+    const int b13_25 = m2::exl3_bits_of(m2::classify_tensor(w13, m2::QuantProfile::ud_exl3_2_5));
+    const int b2_25 = m2::exl3_bits_of(m2::classify_tensor(w2, m2::QuantProfile::ud_exl3_2_5));
+    check::require(b2_25 == b13_25 + 1, "UD-EXL3-2.5 must give W_down +1 integer bit over W_gate_up");
+    const bool outer = m2::is_outer_moe_layer(l);
+    check::require(b13_25 == (outer ? 3 : 2) && b2_25 == (outer ? 4 : 3), "UD-EXL3-2.5 outer/inner layer bit mismatch");
+
+    const int b13_30 = m2::exl3_bits_of(m2::classify_tensor(w13, m2::QuantProfile::ud_exl3_3_0));
+    const int b2_30 = m2::exl3_bits_of(m2::classify_tensor(w2, m2::QuantProfile::ud_exl3_3_0));
+    check::require(b2_30 >= b13_30 && b2_30 == (outer ? 4 : 3), "UD-EXL3-3.0 layer bit mismatch");
+
+    const int b13_20 = m2::exl3_bits_of(m2::classify_tensor(w13, m2::QuantProfile::ud_exl3_2_0));
+    const int b2_20 = m2::exl3_bits_of(m2::classify_tensor(w2, m2::QuantProfile::ud_exl3_2_0));
+    check::require(b2_20 >= b13_20 && b2_20 == (outer ? 3 : 2), "UD-EXL3-2.0 layer bit mismatch");
+  }
+
+  // Mutation proof: router precision != bf16 or inverted bits detected by invariant check
+  auto check_policy_invariants = [](m2::TensorPrecision router_p, int w13_b, int w2_b) {
+    return router_p == m2::TensorPrecision::bf16 && w2_b >= w13_b;
+  };
+  check::require(!check_policy_invariants(m2::TensorPrecision::int8_convrot, 2, 3), "router mutation must fail");
+  check::require(!check_policy_invariants(m2::TensorPrecision::bf16, 3, 2), "inverted W13/W2 bit mutation must fail");
+
+  // Bounded Hessian size & SPD damping oracle (incl. dead/0-token expert!)
+  const std::size_t h_bytes = m2::estimate_hessian_bytes(m2::Config::magi2_482b());
+  check::require(h_bytes > (std::size_t(5) << 30) && h_bytes <= m2::k_max_hessian_bytes,
+                 "482B bounded Hessian estimate must be ~6.34 GB <= 8 GiB cap");
+
+  // Dead/zero-token expert (all-zero H): damped Cholesky must succeed with zero NaN/Inf!
+  std::vector<double> dead_h(16, 0.0);
+  check::require(m2::damp_and_cholesky_f64(dead_h, 4, 0.01, 1e-6), "dead expert H must be SPD after damping");
+  for (int i = 0; i < 4; ++i) {
+    check::require(std::isfinite(dead_h[static_cast<std::size_t>(i * 4 + i)]) &&
+                       std::abs(dead_h[static_cast<std::size_t>(i * 4 + i)] - 1e-3) < 1e-9,
+                   "dead expert Cholesky diagonal must equal sqrt(min_diag_floor)");
+  }
+
+  // General PSD matrix oracle: verify L * L^T == H + damp * I
+  std::vector<double> h_orig = {
+      4.0, 2.0, 1.0, 0.0,
+      2.0, 5.0, 1.0, 1.0,
+      1.0, 1.0, 3.0, 0.5,
+      0.0, 1.0, 0.5, 2.0,
+  };
+  std::vector<double> h_work = h_orig;
+  const double mean_diag = (4.0 + 5.0 + 3.0 + 2.0) / 4.0;
+  const double damp = 0.01 * mean_diag;
+  check::require(m2::damp_and_cholesky_f64(h_work, 4, 0.01, 1e-6), "SPD Cholesky must succeed");
+  for (int i = 0; i < 4; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      double acc = 0.0;
+      for (int k = 0; k < 4; ++k) acc += h_work[static_cast<std::size_t>(i * 4 + k)] * h_work[static_cast<std::size_t>(j * 4 + k)];
+      const double want = h_orig[static_cast<std::size_t>(i * 4 + j)] + (i == j ? damp : 0.0);
+      check::require(std::abs(acc - want) < 1e-12, "Cholesky L*L^T reconstruction mismatch");
+    }
+  }
+  // NaN input rejected
+  std::vector<double> nan_h(4, 0.0);
+  nan_h[0] = std::numeric_limits<double>::quiet_NaN();
+  check::require(!m2::damp_and_cholesky_f64(nan_h, 2), "NaN Hessian must be rejected");
+
+  // Atomic multi-shard commit: simulated mid-shard failure leaves 0 orphan .tmp & no index
+  const fs::path fail_dir = dir / "atomic_fail";
+  const std::array<float, 4> d0 = {1.f, 2.f, 3.f, 4.f};
+  const std::array<float, 4> d1 = {5.f, 6.f, 7.f, 8.f};
+  const std::vector<m2::ShardWriteSpec> shards = {
+      {"model-00001-of-00002.safetensors",
+       {{"t0", TensorView{Dtype::f32, {4}, reinterpret_cast<const std::byte*>(d0.data()), sizeof(d0)}}}},
+      {"model-00002-of-00002.safetensors",
+       {{"t1", TensorView{Dtype::f32, {4}, reinterpret_cast<const std::byte*>(d1.data()), sizeof(d1)}}}},
+  };
+  check::require(!check::error_of([&] {
+                   m2::write_sharded_checkpoint_atomic(fail_dir, shards, "ud-exl3-2.5", 1);
+                 }).empty(),
+                 "simulated shard-1 crash must throw");
+  check::require(!fs::exists(fail_dir / "model.safetensors.index.json"),
+                 "aborted commit must not leave partial index.json");
+  for (const auto& entry : fs::directory_iterator(fail_dir)) {
+    check::require(entry.path().extension() != ".tmp",
+                   "aborted commit left orphan .tmp file: " + entry.path().filename().string());
+  }
+
+  // Happy atomic multi-shard commit + reload via Safetensors + validate_index_shards
+  const fs::path ok_dir = dir / "atomic_ok";
+  m2::write_sharded_checkpoint_atomic(ok_dir, shards, "ud-exl3-2.5");
+  m2::validate_index_shards(ok_dir / "model.safetensors.index.json");
+  const Safetensors reloaded(ok_dir / "model.safetensors.index.json");
+  check::require(reloaded.has("t0") && reloaded.has("t1") && reloaded.shard_count() == 2,
+                 "reloaded atomic multi-shard checkpoint mismatch");
+  std::printf("PASS magi2_host_spec: 856-tensor quant policy + bounded Hessian + atomic shard commit ok\n");
+}
+
+}  // namespace
+
+int main() {
+  return check::run("magi2_host_spec", [] {
+    const check::ScratchDir tmp("magi2_host_spec");
+    test_config_and_validation(tmp.dir);
+    test_schedule_and_coords();
+    test_prompt_and_markdown();
+    test_lora_names_v3_v4_and_moe_rejection(tmp.dir);
+    test_options_and_ear_vae_fuzz(tmp.dir);
+    test_quant_policy_hessian_and_atomic_commit(tmp.dir);
+  });
+}

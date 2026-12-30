@@ -8,6 +8,7 @@
 #include "models/h3/audio_vae.h"
 #include "models/common/quant_meta.h"
 #include "models/h3/refmod.h"
+#include "models/magi2/options.h"
 #include "serve/http.h"
 #include "serve/multipart.h"
 #include "text/tokenizer.h"
@@ -266,6 +267,15 @@ void fuzz_exl3_corpus(const fs::path& dir) {
   std::printf("PASS fuzz_corpus exl3: %zu seeds replayed cleanly\n", seeds.size());
 }
 
+void fuzz_ear_vae_stats_corpus(const fs::path& dir) {
+  const auto seeds = list_seeds(dir);
+  for (const fs::path& seed : seeds) {
+    const std::string err = check::error_of([&] { (void)models::magi2::validate_audio_latent_stats(seed); });
+    require(!err.empty(), "corrupt ear_vae_stats seed must fail closed: " + seed.filename().string());
+  }
+  std::printf("PASS fuzz_corpus ear_vae_stats: %zu seeds replayed cleanly\n", seeds.size());
+}
+
 }  // namespace
 
 int main() {
@@ -279,5 +289,6 @@ int main() {
     fuzz_comfy_quant_corpus(root / "comfy_quant");
     fuzz_gguf_corpus(root / "gguf");
     fuzz_exl3_corpus(root / "exl3");
+    fuzz_ear_vae_stats_corpus(root / "ear_vae_stats");
   });
 }

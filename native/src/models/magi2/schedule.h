@@ -1,0 +1,302 @@
+#pragma once
+
+#include "core/sha256.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace tela::models::magi2 {
+
+inline constexpr double k_audio_sample_rate = 44100.0;
+inline constexpr double k_audio_hop = 1024.0;
+inline constexpr double k_audio_latent_fps_rope = 43.066;
+inline constexpr double k_time_pos_fps = 5.0;
+inline constexpr double k_ref_video_fps = 12.5;
+inline constexpr int k_vae_temporal_stride = 4;
+inline constexpr int k_vae_spatial_stride = 16;
+
+struct LatentLengths {
+  int video_t = 0;
+  int audio_a = 0;
+  int tail = 0;
+  double clip_seconds = 0.0;
+};
+
+struct Schedule {
+  std::vector<float> video_ts;
+  std::vector<float> audio_ts;
+};
+
+struct RopeCoord {
+  float text_pos = 0.0f;
+  float t = 0.0f;
+  float h = 0.0f;
+  float w = 0.0f;
+  float grid_t = 0.0f;
+  float grid_h = 0.0f;
+  float grid_w = 0.0f;
+  float ref_t = 0.0f;
+  float ref_h = 0.0f;
+  float ref_w = 0.0f;
+};
+
+struct RefCoordSpecs {
+  std::vector<int> audio_lengths;
+  std::vector<int> audio_parents;
+  std::vector<std::array<int, 2>> image_hw;
+  std::vector<std::array<int, 3>> video_thw;
+};
+
+inline double snap_frames(double frames) noexcept {
+  const double rounded = std::round(frames);
+  return std::abs(frames - rounded) <= 1e-6 ? rounded : frames;
+}
+
+inline constexpr int tail_frames(double fps) noexcept { return (fps == 25.0) ? 1 : 0; }
+
+inline LatentLengths latent_lengths(double seconds, double fps, int stride = k_vae_temporal_stride) {
+  if (!std::isfinite(seconds) || seconds <= 0.0) {
+    throw std::invalid_argument("magi2 schedule: duration must be positive and finite");
+  }
+  if (fps != 12.5 && fps != 25.0) {
+    throw std::invalid_argument("magi2 schedule: fps must be 12.5 or 25.0");
+  }
+  if (stride <= 0) {
+    throw std::invalid_argument("magi2 schedule: stride must be positive");
+  }
+  const int tail = tail_frames(fps);
+  const double snapped = snap_frames(seconds * fps);
+  const int video_t = std::max(1, static_cast<int>(std::ceil((snapped - 1.0 - double(tail)) / double(stride))) + 1);
+  const double clip_sec = (1.0 + double(stride) * double(video_t - 1) + double(tail)) / fps;
+  const int audio_a = std::max(1, static_cast<int>(std::ceil(clip_sec * k_audio_sample_rate / k_audio_hop)));
+  return {video_t, audio_a, tail, clip_sec};
+}
+
+inline float shift_sigma(float u, float shift) noexcept {
+  return (shift * u) / (1.0f + (shift - 1.0f) * u);
+}
+
+inline Schedule dual_shift_steps(int steps, float video_shift = 7.0f, float audio_shift = 3.0f) {
+  if (steps < 1) {
+    throw std::invalid_argument("magi2 schedule: steps must be >= 1");
+  }
+  if (!std::isfinite(video_shift) || video_shift <= 0.0f || !std::isfinite(audio_shift) || audio_shift <= 0.0f) {
+    throw std::invalid_argument("magi2 schedule: shifts must be positive and finite");
+  }
+  Schedule out;
+  out.video_ts.resize(static_cast<std::size_t>(steps) + 1);
+  out.audio_ts.resize(static_cast<std::size_t>(steps) + 1);
+  for (int i = 0; i <= steps; ++i) {
+    const float u = (i == steps) ? 0.0f : (1.0f - static_cast<float>(i) / static_cast<float>(steps));
+    out.video_ts[static_cast<std::size_t>(i)] = shift_sigma(u, video_shift);
+    out.audio_ts[static_cast<std::size_t>(i)] = shift_sigma(u, audio_shift);
+  }
+  return out;
+}
+
+inline std::vector<float> step_video_times(float t_step, int video_t, bool has_first_frame) {
+  if (video_t < 1) {
+    throw std::invalid_argument("magi2 schedule: video_t must be >= 1");
+  }
+  std::vector<float> out(static_cast<std::size_t>(video_t), t_step);
+  if (has_first_frame) out[0] = 0.0f;
+  return out;
+}
+
+inline std::uint64_t stream_seed(std::int64_t seed, std::string_view stream) {
+  const std::string payload = std::to_string(seed) + ":" + std::string(stream);
+  const std::array<std::uint8_t, 32> digest = Sha256::bytes(payload.data(), payload.size());
+  std::uint64_t raw = 0;
+  for (int i = 0; i < 8; ++i) {
+    raw |= static_cast<std::uint64_t>(digest[static_cast<std::size_t>(i)]) << (8 * i);
+  }
+  return raw & ((std::uint64_t{1} << 63) - 1ULL);
+}
+
+inline std::vector<float> sinusoidal_embedding_1d(std::span<const float> raw_t, int valid_rows, int dim = 64) {
+  if (dim <= 0 || (dim % 2) != 0) {
+    throw std::invalid_argument("magi2 schedule: sinusoidal_embedding_1d dim must be a positive even integer");
+  }
+  const int half = dim / 2;
+  const int total = static_cast<int>(raw_t.size());
+  const int clamped_valid = std::clamp(valid_rows, 0, total);
+  std::vector<float> freqs(static_cast<std::size_t>(half));
+  const double log_10000 = std::log(10000.0);
+  for (int k = 0; k < half; ++k) {
+    freqs[static_cast<std::size_t>(k)] = static_cast<float>(std::exp(-log_10000 * double(k) / double(half)));
+  }
+  std::vector<float> out(static_cast<std::size_t>(total) * static_cast<std::size_t>(dim), 0.0f);
+  for (int r = 0; r < clamped_valid; ++r) {
+    const float pos = raw_t[static_cast<std::size_t>(r)] * 1000.0f;
+    float* row = out.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(dim);
+    for (int k = 0; k < half; ++k) {
+      const float arg = pos * freqs[static_cast<std::size_t>(k)];
+      row[k] = std::cos(arg);
+      row[half + k] = std::sin(arg);
+    }
+  }
+  return out;
+}
+
+inline double clock_video_seconds(int latent_t, double fps, int stride = k_vae_temporal_stride) noexcept {
+  if (latent_t <= 0) return 0.0;
+  return (1.0 + double(latent_t - 1) * double(stride)) / fps;
+}
+
+inline double clock_audio_seconds(int audio_len, double audio_latent_fps = k_audio_latent_fps_rope) noexcept {
+  return (audio_len > 0) ? (double(audio_len) / audio_latent_fps) : 0.0;
+}
+
+inline std::vector<float> clock_video_positions(int latent_t, double fps, double seconds,
+                                                double time_pos_fps = k_time_pos_fps) {
+  std::vector<float> out(static_cast<std::size_t>(latent_t), 0.0f);
+  if (latent_t <= 1) return out;
+  const double chunk = (seconds - 1.0 / fps) / double(latent_t - 1);
+  for (int i = 0; i < latent_t - 1; ++i) {
+    out[static_cast<std::size_t>(i + 1)] = static_cast<float>((1.0 / fps + chunk * (double(i) + 0.5)) * time_pos_fps);
+  }
+  return out;
+}
+
+inline std::vector<float> clock_audio_positions(int audio_len, double start, double seconds_opt,
+                                                double audio_latent_fps = k_audio_latent_fps_rope,
+                                                double time_pos_fps = k_time_pos_fps) {
+  std::vector<float> out(static_cast<std::size_t>(audio_len), 0.0f);
+  if (audio_len <= 0) return out;
+  const double step = (seconds_opt > 0.0) ? (seconds_opt / double(audio_len)) : (1.0 / audio_latent_fps);
+  for (int i = 0; i < audio_len; ++i) {
+    out[static_cast<std::size_t>(i)] = static_cast<float>(start + (double(i) + 0.5) * step * time_pos_fps);
+  }
+  return out;
+}
+
+inline std::vector<RopeCoord> build_multimodal_coords(std::array<int, 3> video_grid, double fps, int audio_len,
+                                                      int text_len, const RefCoordSpecs& refs = {}, int pad_rows = 0,
+                                                      int stride = k_vae_temporal_stride,
+                                                      double audio_latent_fps = k_audio_latent_fps_rope,
+                                                      double time_pos_fps = k_time_pos_fps) {
+  const int T = video_grid[0];
+  const int H = video_grid[1];
+  const int W = video_grid[2];
+  if (T < 1 || H < 1 || W < 1 || audio_len < 0 || text_len < 0 || pad_rows < 0) {
+    throw std::invalid_argument("magi2 coords: invalid grid or sequence lengths");
+  }
+  if (refs.audio_lengths.size() != refs.audio_parents.size()) {
+    throw std::invalid_argument("magi2 coords: audio_lengths/audio_parents mismatch");
+  }
+
+  std::vector<RopeCoord> out;
+  const double seconds = std::max(clock_video_seconds(T, fps, stride), clock_audio_seconds(audio_len, audio_latent_fps));
+  int cursor = 0;
+
+  auto append_grid = [&](int gt, int gh, int gw, int rt, int rh, int rw, std::span<const float> t_pos, int group,
+                         bool is_text) {
+    int idx = 0;
+    for (int ti = 0; ti < gt; ++ti) {
+      for (int hi = 0; hi < gh; ++hi) {
+        for (int wi = 0; wi < gw; ++wi) {
+          RopeCoord c{};
+          c.text_pos = static_cast<float>(is_text ? (group + idx) : group);
+          if (!is_text) {
+            c.t = t_pos.empty() ? static_cast<float>(ti) : t_pos[static_cast<std::size_t>(ti)];
+            c.h = static_cast<float>(hi);
+            c.w = static_cast<float>(wi);
+          }
+          c.grid_t = static_cast<float>(gt);
+          c.grid_h = static_cast<float>(gh);
+          c.grid_w = static_cast<float>(gw);
+          c.ref_t = static_cast<float>(rt);
+          c.ref_h = static_cast<float>(rh);
+          c.ref_w = static_cast<float>(rw);
+          out.push_back(c);
+          ++idx;
+        }
+      }
+    }
+  };
+
+  const std::vector<float> vid_t = clock_video_positions(T, fps, seconds, time_pos_fps);
+  append_grid(T, H, W, T, H, W, vid_t, cursor++, false);
+
+  if (audio_len > 0) {
+    const std::vector<float> aud_t = clock_audio_positions(audio_len, 0.0, seconds, audio_latent_fps, time_pos_fps);
+    append_grid(audio_len, 1, 1, audio_len, 1, 1, aud_t, cursor++, false);
+  }
+  if (text_len > 0) {
+    append_grid(text_len, 1, 1, 1, 1, 1, {}, cursor, true);
+    cursor += text_len + 1;
+  }
+
+  struct SlotLoc {
+    int group = 0;
+    double t0 = 0.0;
+  };
+  std::vector<SlotLoc> audio_locs(refs.audio_lengths.size());
+  std::vector<SlotLoc> image_locs(refs.image_hw.size());
+  std::vector<SlotLoc> video_locs(refs.video_thw.size());
+
+  double start = (seconds + 1.0) * time_pos_fps;
+  for (std::size_t k = 0; k < refs.audio_lengths.size(); ++k) {
+    if (refs.audio_parents[k] != -1) continue;
+    audio_locs[k] = {cursor++, start};
+    start += (clock_audio_seconds(refs.audio_lengths[k], audio_latent_fps) + 1.0) * time_pos_fps;
+  }
+  for (std::size_t k = 0; k < refs.image_hw.size(); ++k) {
+    image_locs[k] = {cursor++, start};
+    start += 1.0 * time_pos_fps;
+  }
+  for (std::size_t k = 0; k < refs.video_thw.size(); ++k) {
+    double span = clock_video_seconds(refs.video_thw[k][0], k_ref_video_fps, stride);
+    for (std::size_t a = 0; a < refs.audio_parents.size(); ++a) {
+      if (refs.audio_parents[a] == static_cast<int>(k)) {
+        span = std::max(span, clock_audio_seconds(refs.audio_lengths[a], audio_latent_fps));
+      }
+    }
+    video_locs[k] = {cursor++, start};
+    start += (span + 1.0) * time_pos_fps;
+  }
+
+  for (std::size_t k = 0; k < refs.audio_lengths.size(); ++k) {
+    const int parent = refs.audio_parents[k];
+    const SlotLoc loc = (parent == -1) ? audio_locs[k] : video_locs[static_cast<std::size_t>(parent)];
+    const int n = refs.audio_lengths[k];
+    const std::vector<float> at = clock_audio_positions(n, loc.t0, 0.0, audio_latent_fps, time_pos_fps);
+    append_grid(n, 1, 1, n, 1, 1, at, loc.group, false);
+  }
+  for (std::size_t k = 0; k < refs.image_hw.size(); ++k) {
+    const float t0 = static_cast<float>(image_locs[k].t0);
+    const std::array<float, 1> single = {t0};
+    append_grid(1, refs.image_hw[k][0], refs.image_hw[k][1], 1, refs.image_hw[k][0], refs.image_hw[k][1], single,
+                image_locs[k].group, false);
+  }
+  for (std::size_t k = 0; k < refs.video_thw.size(); ++k) {
+    const int rt = refs.video_thw[k][0];
+    const int rh = refs.video_thw[k][1];
+    const int rw = refs.video_thw[k][2];
+    const double span = clock_video_seconds(rt, k_ref_video_fps, stride);
+    std::vector<float> vt = clock_video_positions(rt, k_ref_video_fps, span, time_pos_fps);
+    for (float& v : vt) v += static_cast<float>(video_locs[k].t0);
+    append_grid(rt, rh, rw, rt, rh, rw, vt, video_locs[k].group, false);
+  }
+  for (int i = 0; i < pad_rows; ++i) {
+    RopeCoord c{};
+    c.grid_t = static_cast<float>(pad_rows);
+    c.grid_h = 1.0f;
+    c.grid_w = 1.0f;
+    c.ref_t = static_cast<float>(pad_rows);
+    c.ref_h = 1.0f;
+    c.ref_w = 1.0f;
+    out.push_back(c);
+  }
+  return out;
+}
+
+}  // namespace tela::models::magi2

@@ -376,6 +376,18 @@ tela_apply_warnings(tela_ideogram4_preview)
 target_include_directories(tela_ideogram4_preview PUBLIC src include)
 target_link_libraries(tela_ideogram4_preview PUBLIC tela_core_host)
 
+add_library(tela_magi2_spec STATIC
+  src/models/magi2/config.cpp
+  src/models/magi2/names.cpp
+  src/models/magi2/options.cpp
+  src/models/magi2/prompt.cpp
+  src/models/magi2/quant_policy.cpp
+)
+tela_apply_warnings(tela_magi2_spec)
+target_include_directories(tela_magi2_spec PUBLIC src include)
+target_include_directories(tela_magi2_spec SYSTEM PRIVATE third_party)
+target_link_libraries(tela_magi2_spec PUBLIC tela_options_host tela_seppia_text)
+
 if(TELA_ENABLE_CUDA)
 add_library(tela_core STATIC
   src/core/arena.cpp
@@ -954,6 +966,9 @@ if(TELA_TESTS)
   tela_add_host_test(ideogram4_preview tests/cpu/models/ideogram4_preview.cpp tela_ideogram4_preview)
   tela_add_host_test(magi2_wave0_spec tests/cpu/models/magi2_wave0_spec.cpp tela_options_host)
   tela_add_host_test(magi2_wave1_spec tests/cpu/models/magi2_wave1_spec.cpp tela_options_host tela_families_stub_host)
+  tela_add_host_test(magi2_host_spec tests/cpu/models/magi2_host_spec.cpp tela_magi2_spec)
+  target_compile_definitions(test_magi2_host_spec PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
+  tela_add_host_test(magi2_tier_stream_tsan tests/cpu/models/magi2_tier_stream_tsan.cpp tela_magi2_spec MT RUN_SERIAL)
   tela_add_host_test(ring_reset_tsan tests/cpu/core/ring_reset_tsan.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host)
   tela_add_host_test(regression_seeds tests/cpu/core/regression_seeds.cpp tela_core_host)
@@ -1149,7 +1164,7 @@ if(TELA_TESTS)
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/models/latent_upscaler_cpu.cpp tela_cli_support)
   tela_add_test(cpu ideogram4_cpu tests/cpu/models/ideogram4_cpu.cpp tela_ideogram4)
   tela_add_test(cpu stack_headroom tests/cpu/cli/stack_headroom.cpp tela_cli_support)
-  tela_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp tela_cli_support tela_h3_audio_vae)
+  tela_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp tela_cli_support tela_h3_audio_vae tela_magi2_spec)
   target_compile_definitions(test_fuzz_corpus_replay PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_test(cpu c_abi_concurrency tests/cpu/abi/c_abi_concurrency.cpp tela tela_w4a4)
   tela_add_test(cpu c_abi_reentrant_preview_and_concurrent_tsan tests/cpu/abi/c_abi_reentrant_preview_and_concurrent_tsan.cpp tela_engine)

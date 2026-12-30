@@ -1,0 +1,372 @@
+#include "models/magi2/prompt.h"
+
+#include "core/json.h"
+#include "core/parse.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace tela::models::magi2 {
+namespace {
+
+constexpr std::string_view k_rules_utf8 =
+    "\xe4\xbb\xa5\xe4\xb8\x8b\xe6\x98\xaf\xe6\x9c\xac\xe6\xac\xa1\xe8\xaf\xb7\xe6\xb1\x82\xe7\x9a\x84\xe5\x8f\x82"
+    "\xe8\x80\x83\xe7\xb4\xa0\xe6\x9d\x90\xe3\x80\x82"
+    "ref_N "
+    "\xe6\x98\xaf\xe5\x85\xa8\xe5\xb1\x80\xe6\xa7\xbd\xe4\xbd\x8d\xe7\xbc\x96\xe5\x8f\xb7\xef\xbc\x9b"
+    "figure_N"
+    "\xe3\x80\x81"
+    "video_N"
+    "\xe3\x80\x81\n"
+    "audio_N "
+    "\xe6\x98\xaf\xe5\x90\x84\xe6\xa8\xa1\xe6\x80\x81\xe5\x86\x85\xe7\x9a\x84\xe6\xa7\xbd\xe4\xbd\x8d\xe7\xbc\x96"
+    "\xe5\x8f\xb7\xe3\x80\x82\xe5\x90\x8c\xe4\xb8\x80\xe8\xa1\x8c\xe4\xb8\xa4\xe4\xb8\xaa\xe7\xbc\x96\xe5\x8f\xb7"
+    "\xe6\x8c\x87\xe5\x90\x8c\xe4\xb8\x80\xe4\xb8\xaa\xe5\x8f\x82\xe8\x80\x83\xe6\xa7\xbd\xe4\xbd\x8d\xe3\x80\x82\n"
+    "\xe8\xaf\xb7\xe7\xbb\x93\xe5\x90\x88\xe5\x8f\x82\xe8\x80\x83\xe7\xb4\xa0\xe6\x9d\x90\xe7\x90\x86\xe8\xa7\xa3"
+    "\xe5\x90\x8e\xe9\x9d\xa2\xe7\x9a\x84 User Prompt"
+    "\xe3\x80\x82\n\n";
+
+constexpr std::string_view k_audio_placeholder_utf8 = "[\xe9\x9f\xb3\xe9\xa2\x91\xe7\xb4\xa0\xe6\x9d\x90]";
+
+constexpr int k_max_heading_level = 6;
+
+bool is_word_char(unsigned char ch) noexcept {
+  return std::isalnum(ch) != 0 || ch == '_' || ch >= 0x80;
+}
+
+bool is_email_guard_prev(unsigned char ch) noexcept {
+  return is_word_char(ch) || ch == '.' || ch == '@';
+}
+
+bool is_blank_str(std::string_view sv) noexcept {
+  for (unsigned char ch : sv) {
+    if (!std::isspace(ch)) return false;
+  }
+  return true;
+}
+
+std::string rstrip_ascii(std::string_view sv) {
+  std::size_t end = sv.size();
+  while (end > 0 && (sv[end - 1] == ' ' || sv[end - 1] == '\t' || sv[end - 1] == '\r' || sv[end - 1] == '\n' ||
+                     sv[end - 1] == '\v' || sv[end - 1] == '\f')) {
+    --end;
+  }
+  return std::string(sv.substr(0, end));
+}
+
+using OrderedJson = nlohmann::ordered_json;
+
+std::optional<OrderedJson> drop_empty(const OrderedJson& value) {
+  if (value.is_null()) return std::nullopt;
+  if (value.is_string()) {
+    const auto& s = value.get_ref<const std::string&>();
+    return is_blank_str(s) ? std::nullopt : std::optional<OrderedJson>(value);
+  }
+  if (value.is_object()) {
+    OrderedJson kept = OrderedJson::object();
+    for (const auto& [k, v] : value.items()) {
+      if (auto cleaned = drop_empty(v)) kept[k] = std::move(*cleaned);
+    }
+    return kept.empty() ? std::nullopt : std::optional<OrderedJson>(std::move(kept));
+  }
+  if (value.is_array()) {
+    OrderedJson kept = OrderedJson::array();
+    for (const auto& item : value) {
+      if (auto cleaned = drop_empty(item)) kept.push_back(std::move(*cleaned));
+    }
+    return kept.empty() ? std::nullopt : std::optional<OrderedJson>(std::move(kept));
+  }
+  return value;
+}
+
+bool is_plain(const OrderedJson& value) noexcept { return !value.is_object() && !value.is_array(); }
+
+bool is_one_line(const OrderedJson& value) noexcept {
+  if (is_plain(value)) return true;
+  if (!value.is_array()) return false;
+  for (const auto& elem : value) {
+    if (!is_plain(elem)) return false;
+  }
+  return true;
+}
+
+std::string format_scalar(const OrderedJson& value) {
+  if (value.is_string()) {
+    const auto& s = value.get_ref<const std::string&>();
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+      if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') {
+        out += "\\n";
+        ++i;
+      } else if (s[i] == '\n') {
+        out += "\\n";
+      } else if (s[i] == '\r') {
+        out += "\\r";
+      } else if (s[i] == '\t') {
+        out += "\\t";
+      } else {
+        out.push_back(s[i]);
+      }
+    }
+    return out;
+  }
+  return value.dump(-1, ' ', false);
+}
+
+std::string heading(int level, std::string_view title) {
+  if (level <= k_max_heading_level) {
+    std::string out(static_cast<std::size_t>(level), '#');
+    out.push_back(' ');
+    out.append(title);
+    return out;
+  }
+  std::string out;
+  out.reserve(title.size() + 2);
+  out.push_back('*');
+  out.append(title);
+  out.push_back('*');
+  return out;
+}
+
+void render_fields(const OrderedJson& obj, int level, std::vector<std::string>& lines);
+
+void render_node(std::optional<std::string_view> key, const OrderedJson& value, int level,
+                 std::vector<std::string>& lines) {
+  if (is_plain(value)) {
+    const std::string txt = format_scalar(value);
+    lines.push_back(key.has_value() ? (std::string(*key) + ":" + txt) : txt);
+    return;
+  }
+  if (value.is_array()) {
+    if (key.has_value()) {
+      if (is_one_line(value)) {
+        std::string line = std::string(*key) + ":";
+        for (std::size_t i = 0; i < value.size(); ++i) {
+          if (i > 0) line += " | ";
+          line += format_scalar(value[i]);
+        }
+        lines.push_back(std::move(line));
+        return;
+      }
+      lines.push_back(heading(level, *key));
+      lines.emplace_back();
+    }
+    for (std::size_t i = 0; i < value.size(); ++i) {
+      const std::string title = (key.has_value() ? std::string(*key) : std::string("item")) + std::to_string(i + 1);
+      const OrderedJson& item = value[i];
+      if (is_plain(item)) {
+        lines.push_back(title + ":" + format_scalar(item));
+      } else if (item.is_array()) {
+        lines.push_back(heading(level + 1, title));
+        lines.emplace_back();
+        render_node(std::nullopt, item, level + 2, lines);
+      } else {
+        lines.push_back(heading(level + 1, title));
+        lines.emplace_back();
+        render_fields(item, level + 2, lines);
+        lines.emplace_back();
+      }
+    }
+    return;
+  }
+  if (key.has_value()) {
+    lines.push_back(heading(level, *key));
+    lines.emplace_back();
+  }
+  render_fields(value, level + (key.has_value() ? 1 : 0), lines);
+}
+
+void render_fields(const OrderedJson& obj, int level, std::vector<std::string>& lines) {
+  std::vector<std::pair<std::string_view, const OrderedJson*>> pairs;
+  pairs.reserve(obj.size());
+  for (const auto& [k, v] : obj.items()) {
+    pairs.emplace_back(k, &v);
+  }
+  std::stable_sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) {
+    return is_one_line(*a.second) && !is_one_line(*b.second);
+  });
+  for (std::size_t idx = 0; idx < pairs.size(); ++idx) {
+    const auto [key, child] = pairs[idx];
+    if (idx > 0 && !is_plain(*child) && !lines.empty() && !lines.back().empty()) {
+      lines.emplace_back();
+    }
+    render_node(key, *child, level, lines);
+  }
+}
+
+std::int32_t require_special(const seppia::text::Tokenizer& tok, std::string_view token) {
+  if (const auto id = tok.token_id(token)) return *id;
+  throw std::runtime_error("magi2 prompt: tokenizer missing required special token " + std::string(token));
+}
+
+}  // namespace
+
+std::string_view rules_header() noexcept { return k_rules_utf8; }
+
+std::string_view audio_placeholder() noexcept { return k_audio_placeholder_utf8; }
+
+std::string normalize_prompt_aliases(std::string_view prompt) {
+  struct AliasRule {
+    std::string_view tag;
+    std::string_view repl;
+  };
+  static constexpr std::array<AliasRule, 5> k_rules = {{
+      {"image", "figure_"},
+      {"figure", "figure_"},
+      {"video", "video_"},
+      {"audio", "audio_"},
+      {"ref", "ref_"},
+  }};
+
+  std::string out;
+  out.reserve(prompt.size());
+  std::size_t i = 0;
+  while (i < prompt.size()) {
+    if (prompt[i] == '@' && (i == 0 || !is_email_guard_prev(static_cast<unsigned char>(prompt[i - 1])))) {
+      bool replaced = false;
+      for (const AliasRule& r : k_rules) {
+        const std::size_t tag_start = i + 1;
+        if (tag_start + r.tag.size() >= prompt.size()) continue;
+        bool tag_eq = true;
+        for (std::size_t k = 0; k < r.tag.size(); ++k) {
+          if (std::tolower(static_cast<unsigned char>(prompt[tag_start + k])) !=
+              static_cast<unsigned char>(r.tag[k])) {
+            tag_eq = false;
+            break;
+          }
+        }
+        if (!tag_eq) continue;
+        const std::size_t dig_start = tag_start + r.tag.size();
+        std::size_t dig_end = dig_start;
+        while (dig_end < prompt.size() && std::isdigit(static_cast<unsigned char>(prompt[dig_end])) != 0) {
+          ++dig_end;
+        }
+        if (dig_end == dig_start) continue;
+        if (dig_end < prompt.size() && is_word_char(static_cast<unsigned char>(prompt[dig_end]))) continue;
+        out.append(r.repl);
+        out.append(prompt.substr(dig_start, dig_end - dig_start));
+        i = dig_end;
+        replaced = true;
+        break;
+      }
+      if (replaced) continue;
+    }
+    out.push_back(prompt[i++]);
+  }
+  return out;
+}
+
+std::string render_markdown(std::string_view json_text) {
+  const std::string_view trimmed = parse::trim(json_text);
+  const OrderedJson parsed = parse::ordered_json_checked(trimmed);
+  const auto cleaned = drop_empty(parsed);
+  if (!cleaned.has_value()) return {};
+
+  std::vector<std::string> lines;
+  if (cleaned->is_object()) {
+    std::size_t idx = 0;
+    for (const auto& [k, v] : cleaned->items()) {
+      if (idx++ > 0) lines.emplace_back();
+      render_node(k, v, 1, lines);
+    }
+  } else {
+    render_node(std::nullopt, *cleaned, 1, lines);
+  }
+
+  std::vector<std::string> compact;
+  compact.reserve(lines.size());
+  int blanks = 0;
+  for (const std::string& line : lines) {
+    blanks = line.empty() ? (blanks + 1) : 0;
+    if (blanks <= 1) compact.push_back(rstrip_ascii(line));
+  }
+  while (!compact.empty() && compact.back().empty()) compact.pop_back();
+  if (compact.empty()) return {};
+
+  std::string out;
+  for (const std::string& line : compact) {
+    out += line;
+    out.push_back('\n');
+  }
+  return out;
+}
+
+std::string format_text(std::string_view raw_prompt) {
+  const std::string normalized = normalize_prompt_aliases(raw_prompt);
+  const std::string_view trimmed = parse::trim(normalized);
+  if (!trimmed.empty() && trimmed.front() == '{') {
+    return render_markdown(trimmed);
+  }
+  return normalized;
+}
+
+std::string format_ref_prefix(std::span<const RefKind> refs) {
+  std::string out(k_rules_utf8);
+  int img_n = 0;
+  int vid_n = 0;
+  int aud_n = 0;
+  for (std::size_t i = 0; i < refs.size(); ++i) {
+    out += "ref_";
+    out += std::to_string(i + 1);
+    out += " / ";
+    switch (refs[i]) {
+      case RefKind::image:
+        out += "figure_";
+        out += std::to_string(++img_n);
+        out += ": \n";
+        break;
+      case RefKind::video:
+        out += "video_";
+        out += std::to_string(++vid_n);
+        out += ": \n";
+        break;
+      case RefKind::audio:
+        out += "audio_";
+        out += std::to_string(++aud_n);
+        out += ": ";
+        out += k_audio_placeholder_utf8;
+        out += "\n";
+        break;
+    }
+  }
+  return out;
+}
+
+TokenizedPrompt tokenize_prompt(const seppia::text::Tokenizer& tokenizer, std::string_view prompt,
+                                std::span<const RefKind> refs) {
+  const std::int32_t im_start = require_special(tokenizer, "<|im_start|>");
+  const std::int32_t im_end = require_special(tokenizer, "<|im_end|>");
+
+  const std::string prefix = "user\n" + format_ref_prefix(refs) + "User Prompt:";
+  const std::vector<std::int32_t> prefix_ids = tokenizer.encode(prefix, true);
+  const std::vector<std::int32_t> delim_ids = tokenizer.encode("\n", false);
+  const std::vector<std::int32_t> prompt_ids = tokenizer.encode(prompt, false);
+  if (prompt_ids.size() > k_max_prompt_tokens) {
+    throw std::invalid_argument("magi2 prompt: at most " + std::to_string(k_max_prompt_tokens) +
+                                " prompt tokens supported, got " + std::to_string(prompt_ids.size()));
+  }
+
+  TokenizedPrompt out;
+  out.ids.reserve(1 + prefix_ids.size() + delim_ids.size() + prompt_ids.size() + 1 + delim_ids.size());
+  out.ids.push_back(im_start);
+  out.ids.insert(out.ids.end(), prefix_ids.begin(), prefix_ids.end());
+  out.ids.insert(out.ids.end(), delim_ids.begin(), delim_ids.end());
+  out.prompt_start = out.ids.size();
+  out.prompt_token_count = prompt_ids.size();
+  out.ids.insert(out.ids.end(), prompt_ids.begin(), prompt_ids.end());
+  out.ids.push_back(im_end);
+  out.ids.insert(out.ids.end(), delim_ids.begin(), delim_ids.end());
+  return out;
+}
+
+}  // namespace tela::models::magi2
