@@ -970,25 +970,30 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
       auto branch_out = c.alloc<__nv_bfloat16>(s, hidden);
 
       if (!cfg.is_moe_layer(l)) {
-        auto x_norm = c.alloc<__nv_bfloat16>(s, hidden);
-        run_mhc_pre_chunked(c, s_cur, aw.mhc_mlp_proj, aw.mhc_mlp_bias, m_attn, in.sizes, s, hidden, mhc_dim,
-                            h_post.data, h_res.data, x_norm.data, blas_ws, stream);
+        auto prep_dense_x = [&](PiecePin& mlp_lease, __nv_bfloat16* x_norm_ptr) -> LayerDenseMlpWeights {
+          run_mhc_pre_chunked(c, s_cur, aw.mhc_mlp_proj, aw.mhc_mlp_bias, m_attn, in.sizes, s, hidden, mhc_dim,
+                              h_post.data, h_res.data, x_norm_ptr, blas_ws, stream);
 
-        if (split_mlp) attn_lease.release();
-        PiecePin mlp_lease;
-        if (split_mlp) mlp_lease = acquire_piece(weights_, ring, lp.mlp_piece, measuring);
-        const std::byte* mlp_ptr = split_mlp ? mlp_lease.ptr : attn_lease.ptr;
+          if (split_mlp) attn_lease.release();
+          if (split_mlp) mlp_lease = acquire_piece(weights_, ring, lp.mlp_piece, measuring);
+          const std::byte* mlp_ptr = split_mlp ? mlp_lease.ptr : attn_lease.ptr;
 
-        const LayerDenseMlpWeights mw_gu = weights_.bind_layer_mlp(
-            l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr,
-            measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr);
-        if (!measuring) {
-          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
-            norm::rms_norm(x_norm.data + std::size_t(ro) * hidden, mw_gu.pre_norm + std::size_t(m) * hidden, nm, hidden,
-                           k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
-          });
-        }
+          const LayerDenseMlpWeights mw_gu = weights_.bind_layer_mlp(
+              l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr,
+              measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr);
+          if (!measuring) {
+            for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+              norm::rms_norm(x_norm_ptr + std::size_t(ro) * hidden, mw_gu.pre_norm + std::size_t(m) * hidden, nm,
+                             hidden, k_rms_eps, x_norm_ptr + std::size_t(ro) * hidden, stream);
+            });
+          }
+          return mw_gu;
+        };
+
         if (!split_down) {
+          auto x_norm = c.alloc<__nv_bfloat16>(s, hidden);
+          PiecePin mlp_lease;
+          const LayerDenseMlpWeights mw_gu = prep_dense_x(mlp_lease, x_norm.data);
           for_each_modality(in.sizes, [&](int m, int ro, int nm) {
             const auto dense_hoist_scope = c.scope();
             const linear::ext::Weight gu_w = prepare_dense_weight(
@@ -1020,29 +1025,35 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           if (split_mlp) mlp_lease.release();
         } else {
           auto act = c.alloc<__nv_bfloat16>(s, cfg.intermediate_size);
-          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
-            const auto dense_hoist_scope = c.scope();
-            const linear::ext::Weight gu_w = prepare_dense_weight(
-                c,
-                slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size,
-                                 measuring),
-                nm, false, stream);
-            const std::vector<lora::Factors>& gu_lf = ll.mm_gu[static_cast<std::size_t>(m)];
-            for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
-              const int cnt = std::min(k_token_chunk, nm - r0);
-              const int r = ro + r0;
-              const auto chunk_scope = c.scope();
-              auto gu_c = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.intermediate_size);
-              const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
-              run_linear_chunked(c, seppia_facts_, gu_w, &gu_lf, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
-                                 sigma_dev, stream);
-              if (!measuring) {
-                tela::magi2::ops::swiglu7_bf16(gu_c.data, act.data + std::size_t(r) * cfg.intermediate_size, cnt,
-                                               cfg.intermediate_size, stream);
+          {
+            const auto prep_dense_scope = c.scope();
+            auto x_norm = c.alloc<__nv_bfloat16>(s, hidden);
+            PiecePin mlp_lease;
+            const LayerDenseMlpWeights mw_gu = prep_dense_x(mlp_lease, x_norm.data);
+            for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+              const auto dense_hoist_scope = c.scope();
+              const linear::ext::Weight gu_w = prepare_dense_weight(
+                  c,
+                  slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size,
+                                   measuring),
+                  nm, false, stream);
+              const std::vector<lora::Factors>& gu_lf = ll.mm_gu[static_cast<std::size_t>(m)];
+              for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
+                const int cnt = std::min(k_token_chunk, nm - r0);
+                const int r = ro + r0;
+                const auto chunk_scope = c.scope();
+                auto gu_c = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.intermediate_size);
+                const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
+                run_linear_chunked(c, seppia_facts_, gu_w, &gu_lf, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
+                                   sigma_dev, stream);
+                if (!measuring) {
+                  tela::magi2::ops::swiglu7_bf16(gu_c.data, act.data + std::size_t(r) * cfg.intermediate_size, cnt,
+                                                 cfg.intermediate_size, stream);
+                }
               }
-            }
-          });
-          if (split_mlp) mlp_lease.release();
+            });
+            if (split_mlp) mlp_lease.release();
+          }
           PiecePin dn_lease = acquire_piece(weights_, ring, lp.mlp_down_piece, measuring);
           const LayerDenseMlpWeights mw_dn = weights_.bind_layer_mlp(
               l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : dn_lease.ptr,
@@ -1343,8 +1354,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 }
               }
             }
-            if (p2 != p13) l2.release();
             l13.release();
+            if (p2 != p13) l2.release();
           }
         }
 

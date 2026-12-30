@@ -106,6 +106,7 @@ struct WeightLoadOptions {
   std::size_t pin_headroom_bytes = 0;
   std::size_t piece_soft_cap_bytes = std::size_t(1536) << 20;
   bool enable_tier1 = true;
+  core::PlacementOrder placement_order = core::PlacementOrder::interleaved;
   std::filesystem::path config_json;
 };
 
