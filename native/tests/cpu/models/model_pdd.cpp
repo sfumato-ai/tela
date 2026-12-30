@@ -223,12 +223,14 @@ int main() {
 
     {
       const auto cfg = text_encoder::Config::qwen3vl_32b();
-      const text::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), model::prompt_format::added_tokens());
+      const seppia::text::Tokenizer tok =
+          text_encoder::load_tokenizer_dir(check::repo("native/assets/qwen2-tokenizer"),
+                                           model::prompt_format::added_tokens());
       const text_encoder::Picture pic{nullptr, 512, 512, {}};
       const text_encoder::Tokens t_video = model::prompt_format::format_sheets(tok, pic, cfg);
       const text_encoder::Tokens t_image = model::prompt_format::format_sheets(tok, pic, cfg, "Picture %d: ");
-      const std::vector<std::int32_t> want_video = tok.encode("<Picture 1>: ");
-      const std::vector<std::int32_t> want_image = tok.encode("Picture 1: ");
+      const std::vector<std::int32_t> want_video = tok.encode("<Picture 1>: ", true);
+      const std::vector<std::int32_t> want_image = tok.encode("Picture 1: ", true);
       require(want_video != want_image, "video and image picture prefixes must tokenize differently");
       require(std::equal(want_video.begin(), want_video.end(), t_video.ids.begin()), "default prefix is <Picture 1>: ");
       require(std::equal(want_image.begin(), want_image.end(), t_image.ids.begin()), "H3-Image prefix is Picture 1: ");
