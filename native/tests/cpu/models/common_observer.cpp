@@ -138,7 +138,7 @@ void test_window_observer_remapping_and_raii() {
   {
     model::WindowObserver window(&slot, 24);
     require(slot == &window, "RAII slot constructor installs WindowObserver");
-    require(window.has_inner() && window.total_units() == 24, "WindowObserver tracks inner");
+    require(window.has_inner(), "WindowObserver tracks inner");
 
     window.set_active_unit(11);
     slot->on_block({.step = 1, .total_steps = 6, .block = 15, .total_blocks = 50, .cuda_stream = &stream_token});
@@ -230,7 +230,9 @@ void test_engine_gazer_dispatch_and_registry_hygiene() {
   buf << in.rdbuf();
   const std::string content = buf.str();
   require(content.find("codecopsd") == std::string::npos,
-          "engine/registry.cpp must not include models/h3/codecopsd.h or call has_codec_gazer()");
+          "engine/registry.cpp must not include models/h3/codecopsd.h");
+  require(content.find("has_codec_gazer") == std::string::npos,
+          "engine/registry.cpp must not call has_codec_gazer() directly");
 #endif
 }
 
@@ -241,7 +243,8 @@ void test_tsan_concurrent_cancel_and_window_forwarding() {
 
   for (int round = 0; round < k_rounds; ++round) {
     RecordingObserver root;
-    model::WindowObserver window(&root, 32);
+    model::StepObserver* slot = &root;
+    model::WindowObserver window(&slot, 32);
 
     std::barrier phase_start(k_total_threads);
     std::atomic<int> active_pollers{0};
@@ -258,6 +261,7 @@ void test_tsan_concurrent_cancel_and_window_forwarding() {
         for (;;) {
           const bool cancelled = (i % 2 == 0) ? window.should_cancel() : root.should_cancel();
           if (cancelled) break;
+          std::this_thread::yield();
         }
         observed_cancel.fetch_add(1, std::memory_order_relaxed);
       });
@@ -272,12 +276,14 @@ void test_tsan_concurrent_cancel_and_window_forwarding() {
         if (action != model::StepAction::continue_) failures.fetch_add(1, std::memory_order_relaxed);
       }
       while (!window.should_cancel()) {
+        std::this_thread::yield();
       }
     });
 
     threads.emplace_back([&] {
       phase_start.arrive_and_wait();
       while (active_pollers.load(std::memory_order_acquire) < k_poll_threads) {
+        std::this_thread::yield();
       }
       root.cancelled.store(true, std::memory_order_release);
     });

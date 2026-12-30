@@ -784,13 +784,15 @@ def _quantize_nvfp4_gpu(weight: Any, device: Any, torch: Any) -> dict[str, Any]:
     }
 
 
-def _unpack_head_hessians(tensors: dict[str, Any], torch: Any) -> Any | None:
+def _unpack_head_hessians(tensors: dict[str, Any], torch: Any) -> Any:
     """Load canonical packed upper-tri 'H_tri' [H, D*(D+1)/2] or legacy full 'H' [H, D, D]."""
     if "H_tri" in tensors:
         tri = tensors["H_tri"]
         if tri.ndim != 2:
             raise ValueError(f"expected 2D H_tri [H, D*(D+1)/2], got shape {tuple(tri.shape)}")
         num_heads, packed = int(tri.shape[0]), int(tri.shape[1])
+        if num_heads <= 0:
+            raise ValueError(f"expected positive num_heads in H_tri, got shape {tuple(tri.shape)}")
         dim = int((math.isqrt(1 + 8 * packed) - 1) // 2)
         if dim <= 0 or dim * (dim + 1) // 2 != packed:
             raise ValueError(f"invalid H_tri packed length {packed} (not triangular D*(D+1)/2)")
@@ -801,10 +803,10 @@ def _unpack_head_hessians(tensors: dict[str, Any], torch: Any) -> Any | None:
         return full
     if "H" in tensors:
         full = tensors["H"]
-        if full.ndim != 3 or int(full.shape[1]) != int(full.shape[2]):
-            raise ValueError(f"expected 3D square H [H, D, D], got shape {tuple(full.shape)}")
+        if full.ndim != 3 or int(full.shape[0]) <= 0 or int(full.shape[1]) <= 0 or int(full.shape[1]) != int(full.shape[2]):
+            raise ValueError(f"expected 3D non-empty square H [H, D, D], got shape {tuple(full.shape)}")
         return full
-    return None
+    raise ValueError(f"Hessian file missing canonical 'H_tri' or legacy 'H' (got keys: {sorted(tensors)})")
 
 
 def _damp_hessian_f64(h_mat: Any, delta: float, min_diag_floor: float, torch: Any) -> Any:
@@ -869,6 +871,11 @@ def _quantize_exl3_moe_gpu(
     experts_per_head = experts // num_heads
     # Default 3INST codebook (mcg=False, mul1=False) matching tela/seppia EXL3 kernels.
     quant_args = {"K": bits, "seed": 0, "apply_out_scales": False}
+
+    if head_hessians is not None and tuple(int(s) for s in head_hessians.shape) != (num_heads, cols, cols):
+        raise ValueError(
+            f"head_hessians shape {tuple(head_hessians.shape)} != expected {(num_heads, cols, cols)}"
+        )
 
     for h_idx in range(num_heads):
         if head_hessians is not None:

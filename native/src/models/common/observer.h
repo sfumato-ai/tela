@@ -57,23 +57,19 @@ class StepObserver {
 
 class WindowObserver final : public StepObserver {
  public:
-  WindowObserver(StepObserver* inner, int total_units) noexcept
-      : inner_(inner), total_units_(total_units) {}
-
   WindowObserver(StepObserver** slot, int total_units) noexcept
       : slot_(slot), inner_(slot ? *slot : nullptr), total_units_(total_units) {
     if (slot_ && inner_) *slot_ = this;
   }
 
   ~WindowObserver() noexcept override {
-    if (slot_) *slot_ = inner_;
+    if (slot_ && inner_) *slot_ = inner_;
   }
 
   WindowObserver(const WindowObserver&) = delete;
   WindowObserver& operator=(const WindowObserver&) = delete;
 
   void set_active_unit(int unit) noexcept { active_unit_ = unit; }
-  int total_units() const noexcept { return total_units_; }
   bool has_inner() const noexcept { return inner_ != nullptr; }
 
   void on_block(const BlockEvent& event) override {

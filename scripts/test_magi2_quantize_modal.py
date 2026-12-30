@@ -333,12 +333,22 @@ class Magi2QuantizeModalTest(unittest.TestCase):
         self.assertIsNotNone(pref)
         assert pref is not None
         self.assertEqual(pref.shape, (2, 3, 3))
-        self.assertIsNone(mq._unpack_head_hessians({}, fake_torch))
-
+        with self.assertRaises(ValueError):
+            mq._unpack_head_hessians({}, fake_torch)
+        with self.assertRaises(ValueError):
+            mq._unpack_head_hessians({"unexpected": packed}, fake_torch)
+        with self.assertRaises(ValueError):
+            mq._unpack_head_hessians({"H_tri": _FakeTensor([], (0, 6))}, fake_torch)
+        with self.assertRaises(ValueError):
+            mq._unpack_head_hessians({"H_tri": _FakeTensor([], (2, 0))}, fake_torch)
         with self.assertRaises(ValueError):
             mq._unpack_head_hessians({"H_tri": _FakeTensor([], (2, 3, 3))}, fake_torch)
         with self.assertRaises(ValueError):
             mq._unpack_head_hessians({"H_tri": _FakeTensor([], (2, 7))}, fake_torch)
+        with self.assertRaises(ValueError):
+            mq._unpack_head_hessians({"H": _FakeTensor([], (0, 3, 3))}, fake_torch)
+        with self.assertRaises(ValueError):
+            mq._unpack_head_hessians({"H": _FakeTensor([], (2, 0, 0))}, fake_torch)
         with self.assertRaises(ValueError):
             mq._unpack_head_hessians({"H": _FakeTensor([], (2, 3, 4))}, fake_torch)
 
@@ -444,12 +454,22 @@ class Magi2QuantizeModalTest(unittest.TestCase):
         self.assertTrue(torch.equal(unpacked_legacy, sym_ref))
         unpacked_pref = mq._unpack_head_hessians({"H_tri": packed_tri, "H": torch.zeros_like(sym_ref)}, torch)
         self.assertTrue(torch.equal(unpacked_pref, sym_ref))
-        self.assertIsNone(mq._unpack_head_hessians({}, torch))
-
+        with self.assertRaises(ValueError):
+            mq._unpack_head_hessians({}, torch)
+        with self.assertRaises(ValueError):
+            mq._unpack_head_hessians({"bogus": packed_tri}, torch)
+        with self.assertRaises(ValueError):
+            mq._unpack_head_hessians({"H_tri": torch.zeros((0, 6))}, torch)
+        with self.assertRaises(ValueError):
+            mq._unpack_head_hessians({"H_tri": torch.zeros((4, 0))}, torch)
         with self.assertRaises(ValueError):
             mq._unpack_head_hessians({"H_tri": torch.zeros((4, 10, 10))}, torch)
         with self.assertRaises(ValueError):
             mq._unpack_head_hessians({"H_tri": torch.zeros((4, 7))}, torch)
+        with self.assertRaises(ValueError):
+            mq._unpack_head_hessians({"H": torch.zeros((0, 8, 8))}, torch)
+        with self.assertRaises(ValueError):
+            mq._unpack_head_hessians({"H": torch.zeros((4, 0, 0))}, torch)
         with self.assertRaises(ValueError):
             mq._unpack_head_hessians({"H": torch.zeros((4, 8, 9))}, torch)
 
@@ -498,6 +518,17 @@ class Magi2QuantizeModalTest(unittest.TestCase):
         self.assertEqual(q_exl3["trellis"].dtype, torch.int16)
         self.assertEqual(tuple(q_exl3["suh"].shape), (4, 128))
         self.assertEqual(tuple(q_exl3["svh"].shape), (4, 128))
+
+        with self.assertRaises(ValueError):
+            mq._quantize_exl3_moe_gpu(
+                w_exl3,
+                bits=3,
+                head_hessians=torch.eye(64, dtype=torch.float32).unsqueeze(0).repeat(2, 1, 1),
+                device=cpu,
+                torch=torch,
+                quantize_fn=fake_quantize_exl3,
+                num_heads=2,
+            )
 
         # 7. End-to-end streaming shard quant verifies safetensors __metadata__ tela_nvfp4_layout + atomic index.
         if st_save_file is not None:

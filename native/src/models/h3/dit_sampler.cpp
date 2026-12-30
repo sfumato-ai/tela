@@ -541,8 +541,8 @@ struct StepCacheRunner {
                                             consec_skips, last_audio_rel_l1, cache_audio);
   }
 
-  void run_cached_step(const plan::Settings& attention, const Request& request, Buffers& b, detail::StepHistory& hist,
-                       int step, int steps, StepNoiseStage* noise_stage, cudaStream_t stream) {
+  void run_cached_step(const plan::Settings& attention, const Request& request, Buffers& b,
+                       const detail::StepHistory& hist, int step, StepNoiseStage* noise_stage, cudaStream_t stream) {
     if (use_tea) {
       CUDA_CHECK(cudaMemcpyAsync(b.denoised, prev_dev, active_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
     } else {
@@ -550,7 +550,6 @@ struct StepCacheRunner {
     }
     mask_output(request, b.latents, step, b.denoised, stream);
     step_sampler_staged(request, b.latents, step, b.denoised, hist.d1(step), hist.d2(step), b.x, stream, noise_stage);
-    if (step + 1 < steps) hist.push(b.denoised, b.latents.floats, stream);
     ++consec_skips;
   }
 
@@ -1421,7 +1420,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
 
   auto run_one_step = [&](int step, int eval_idx, bool sub, bool skip) {
     if (skip) {
-      cache.run_cached_step(attention, request, b, hist, step, steps, &noise_stage, stream);
+      cache.run_cached_step(attention, request, b, hist, step, &noise_stage, stream);
       return;
     }
     const bool stop_here = early_stop && (step == run_steps - 1);
@@ -1442,7 +1441,6 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     } else {
       if (!stop_here && step + 1 < run_steps) cache.snapshot(b, stream);
       step_sampler_staged(request, b.latents, step, b.denoised, hist.d1(step), hist.d2(step), b.x, stream, &noise_stage);
-      if (!stop_here && step + 1 < run_steps && history_count(request.sampler) > 0) hist.push(b.denoised, floats, stream);
     }
     cache.consec_skips = 0;
   };
@@ -1452,7 +1450,10 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     if (model.observer->should_cancel()) return StepAction::abort;
     const std::size_t video_floats = b.latents.video_floats;
     const bool has_audio = request.audio_t > 0 && floats > video_floats;
-    const float* prev_x0 = history_count(request.sampler) > 0 ? hist.d1(step + 1) : nullptr;
+    const bool has_history = history_count(request.sampler) > 0;
+    const int video_hist_step = trace.active() ? (step - trace.hist_reset()) : step;
+    const float* prev_x0_v = has_history ? hist.d1(video_hist_step) : nullptr;
+    const float* prev_x0_a = (has_audio && has_history) ? hist.d1(step) : nullptr;
     const float sigma_v = request.sigmas[std::size_t(step)];
     const float sigma_a = shift_sigma(sigma_v, request.shift_video, request.shift_audio);
     return model.observer->on_step_x0({
@@ -1462,8 +1463,8 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
         .audio_x0 = has_audio ? (b.denoised + video_floats) : nullptr,
         .video_xt = b.x,
         .audio_xt = has_audio ? (b.x + video_floats) : nullptr,
-        .prev_x0_video = prev_x0,
-        .prev_x0_audio = (has_audio && prev_x0) ? (prev_x0 + video_floats) : nullptr,
+        .prev_x0_video = prev_x0_v,
+        .prev_x0_audio = prev_x0_a ? (prev_x0_a + video_floats) : nullptr,
         .channels = latent_channels,
         .video_t = request.video_t,
         .video_h = eval_h,
@@ -1477,6 +1478,10 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
         .audio_channels_last = false,
         .cuda_stream = stream,
     });
+  };
+
+  auto push_history = [&](int step) {
+    if (step + 1 < run_steps && history_count(request.sampler) > 0) hist.push(b.denoised, floats, stream);
   };
 
   const bool defer_sync = run_steps > 1 && !cache.active && !liteca.active() && !trace.active() &&
@@ -1506,6 +1511,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
         CUDA_CHECK(cudaMemcpyAsync(b.x, b.denoised, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         break;
       }
+      push_history(step);
     }
     if (completed_steps > 0) {
       gpu::sync_diagnostic(step_end[std::size_t(completed_steps - 1)]);
@@ -1535,6 +1541,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       CUDA_CHECK(cudaMemcpyAsync(b.x, b.denoised, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
       break;
     }
+    push_history(step);
     cache.log_step(attention, step, steps, skip, result.step_ms.back());
     liteca.log_step(step, result.step_ms.back());
   }

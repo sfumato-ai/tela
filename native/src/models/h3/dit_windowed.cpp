@@ -689,14 +689,12 @@ void stage_phase1_step_noise(const Buffers& b, const Request& base, const Window
   st.step_busy[slot] = true;
 }
 
-void run_phase1_steps(Model& model, const Request& base, const WindowContext& ctx, const ContextWindow& win,
-                      std::size_t wi, std::size_t win_count, bool win_can_reblock, SeqStaging& st,
-                      WindowObserver& window_observer, std::vector<gpu::Event>& marks, Result& result,
-                      cudaStream_t stream) {
+int run_phase1_steps(Model& model, const Request& base, const WindowContext& ctx, const ContextWindow& win,
+                     std::size_t wi, bool win_can_reblock, SeqStaging& st, WindowObserver& window_observer,
+                     std::vector<gpu::Event>& marks, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   detail::StepHistory hist{b.res_prev, b.res_prev2};
-  const bool defer = !window_observer.has_inner();
-  if (defer) marks[0].record(stream);
+  marks[0].record(stream);
   const bool has_sigma = lora::has_sigma_gate(model.weights.branch_factors);
   std::uint64_t prev_regime =
       (has_sigma && !ctx.evals.empty()) ? lora::sigma_regime_hash(model.weights.branch_factors, ctx.evals[0].sigma) : 0;
@@ -721,11 +719,11 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
     mask_output(ctx.win_reqs[wi], b.latents, ev.step, b.denoised, stream);
   };
   int eval_idx = 0;
+  int completed_steps = 0;
   for (int step = 0; step < ctx.seq_steps; ++step) {
     perf::Range nvtx_step("dit_step");
     const bool sub = has_substep(base.sampler, base.sigmas, step);
     const StepCoeffs coeffs = step_coeffs(base.sampler, base.sigmas, step, base.shift_video);
-    if (!defer) marks[0].record(stream);
     eval_stage(eval_idx, ctx.evals[std::size_t(eval_idx)], b.x);
     if (sub) {
       CUDA_CHECK(cudaMemcpyAsync(b.res_prev, b.denoised, ctx.win_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
@@ -737,28 +735,22 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
       if (coeffs.c_eps != 0.f) stage_phase1_step_noise(b, base, ctx, win, step, st, stream);
       steps::linear(b.x, b.denoised, hist.d1(step), hist.d2(step), coeffs.c_eps != 0.f ? b.latents.step_noise : nullptr,
                     ctx.win_floats, coeffs, stream);
-      if (step + 1 < ctx.seq_steps && history_count(base.sampler) > 0) hist.push(b.denoised, ctx.win_floats, stream);
     }
+    marks[std::size_t(step + 1)].record(stream);
+    completed_steps = step + 1;
     eval_idx += sub ? 2 : 1;
-    if (defer) {
-      marks[std::size_t(step + 1)].record(stream);
-    } else {
-      marks[1].record(stream);
-      gpu::sync_diagnostic(marks[1]);
-      float ms_f = 0.f;
-      CUDA_CHECK(cudaEventElapsedTime(&ms_f, marks[0], marks[1]));
-      result.step_ms.push_back(double(ms_f));
-      const int done_unit = int(wi) * ctx.seq_evals + eval_idx - 1;
-      window_observer.set_active_unit(done_unit);
+    if (window_observer.has_inner()) {
+      window_observer.set_active_unit(int(wi) * ctx.seq_evals + eval_idx - 1);
       if (window_observer.should_cancel()) throw std::runtime_error("render cancelled");
+      const float* prev_x0 = history_count(base.sampler) > 0 ? hist.d1(step) : nullptr;
       const float sigma_v = base.sigmas[std::size_t(step)];
       const StepAction action = window_observer.on_step_x0({
-          .step = done_unit,
-          .total_steps = window_observer.total_units(),
           .video_x0 = b.denoised,
           .audio_x0 = ctx.win_a_floats > 0 ? (b.denoised + ctx.win_v_floats) : nullptr,
           .video_xt = b.x,
           .audio_xt = ctx.win_a_floats > 0 ? (b.x + ctx.win_v_floats) : nullptr,
+          .prev_x0_video = prev_x0,
+          .prev_x0_audio = (ctx.win_a_floats > 0 && prev_x0) ? (prev_x0 + ctx.win_v_floats) : nullptr,
           .channels = latent_channels,
           .video_t = ctx.win_t,
           .video_h = base.video_h,
@@ -767,19 +759,20 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
           .audio_channels = ctx.win_a_floats > 0 ? (audio_in * audio_streams) : 0,
           .sigma = sigma_v,
           .sigma_audio = shift_sigma(sigma_v, base.shift_video, base.shift_audio),
-          .step_ms = double(ms_f),
+          .step_ms = 0.0,
           .is_device = true,
           .audio_channels_last = false,
           .cuda_stream = stream,
       });
       if (action == StepAction::abort) throw std::runtime_error("render cancelled");
-      log("window_step", std::format("phase=seq window={}/{} step={}/{} ms={:.1f}", wi + 1, win_count, step + 1, ctx.steps, double(ms_f)));
-      if (action == StepAction::early_stop) {
+      if (action == StepAction::early_stop && ctx.seq_steps == ctx.steps) {
         CUDA_CHECK(cudaMemcpyAsync(b.x, b.denoised, ctx.win_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         break;
       }
     }
+    if (!sub && step + 1 < ctx.seq_steps && history_count(base.sampler) > 0) hist.push(b.denoised, ctx.win_floats, stream);
   }
+  return completed_steps;
 }
 
 SeqState run_sequential_phase(Model& model, const Request& base, std::span<const ContextWindow> windows,
@@ -793,10 +786,9 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
 
   SeqState out{std::vector<float>(ctx.total_v_floats, 0.f),
                ctx.audio_forced ? base.clean_audio : std::vector<float>(ctx.total_a_floats, 0.f)};
-  const bool defer = !window_observer.has_inner();
   std::vector<gpu::Event> marks;
-  marks.reserve(std::size_t(defer ? ctx.seq_steps + 1 : 2));
-  for (int i = 0; i < (defer ? ctx.seq_steps + 1 : 2); ++i) marks.push_back(gpu::Event::create(0));
+  marks.reserve(std::size_t(ctx.seq_steps + 1));
+  for (int i = 0; i < ctx.seq_steps + 1; ++i) marks.push_back(gpu::Event::create(0));
 
   const int spark_warmup = plan::warmup_steps(ctx.win_attn, ctx.eval_count);
   const bool use_p1_reblock = ctx.win_attn.variant == plan::Variant::spark && restore_reblock.phase1 != nullptr &&
@@ -812,8 +804,8 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
 
     const bool win_can_reblock = use_p1_reblock && plan::spark::sparse_rows(win.layout.plan) == ctx.phase1_reblock_sparse;
     if (win_can_reblock) model.plan.reblock_cache = std::move(restore_reblock.phase1);
-    run_phase1_steps(model, base, ctx, win, wi, windows.size(), win_can_reblock, st, window_observer, marks, result,
-                     stream);
+    const int completed_steps =
+        run_phase1_steps(model, base, ctx, win, wi, win_can_reblock, st, window_observer, marks, stream);
     if (win_can_reblock) {
       model.plan.reblock_cache->invalidate(stream);
       restore_reblock.phase1 = std::move(model.plan.reblock_cache);
@@ -843,13 +835,12 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
     }
     gpu::sync_download(stream);
     st.step_busy = {false, false};
-    if (defer) {
-      for (int step = 0; step < ctx.seq_steps; ++step) {
-        float ms_f = 0.f;
-        CUDA_CHECK(cudaEventElapsedTime(&ms_f, marks[std::size_t(step)], marks[std::size_t(step + 1)]));
-        result.step_ms.push_back(double(ms_f));
-        log("window_step", std::format("phase=seq window={}/{} step={}/{} ms={:.1f}", wi + 1, windows.size(), step + 1, ctx.steps, double(ms_f)));
-      }
+    for (int step = 0; step < completed_steps; ++step) {
+      float ms_f = 0.f;
+      CUDA_CHECK(cudaEventElapsedTime(&ms_f, marks[std::size_t(step)], marks[std::size_t(step + 1)]));
+      result.step_ms.push_back(double(ms_f));
+      log("window_step", std::format("phase=seq window={}/{} step={}/{} ms={:.1f}", wi + 1, windows.size(), step + 1,
+                                     ctx.steps, double(ms_f)));
     }
     if (own_v > 0) copy_video(st.x_v, own_v, 0, out.video.data(), base.video_t, win.video_begin + commit_v, own_v, ctx.hw);
     if (!ctx.audio_forced && ctx.win_a_floats > 0 && own_a > 0)
@@ -1168,8 +1159,6 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
     if (window_observer.should_cancel()) throw std::runtime_error("render cancelled");
     const float sigma_v = base.sigmas[std::size_t(step)];
     const StepAction action = window_observer.on_step_x0({
-        .step = done_unit,
-        .total_steps = window_observer.total_units(),
         .video_x0 = acc_video.data(),
         .audio_x0 = acc_audio.empty() ? nullptr : acc_audio.data(),
         .video_xt = x_video.data(),
