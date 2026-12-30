@@ -1,6 +1,7 @@
 #include "core/safetensors.h"
 
 #include "core/bf16.h"
+#include "core/f16.h"
 #include "core/json.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -67,66 +68,6 @@ Src load_unaligned(const std::byte* p) noexcept {
   return val;
 }
 
-float f16_bits_to_f32(std::uint16_t h) noexcept {
-  const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
-  const std::uint32_t exp = (h >> 10) & 0x1Fu;
-  const std::uint32_t mant = h & 0x03FFu;
-  if (exp == 0u) {
-    if (mant == 0u) return std::bit_cast<float>(sign);
-    std::uint32_t m = mant;
-    std::uint32_t e = 127u - 14u;
-    while ((m & 0x0400u) == 0u) {
-      m <<= 1;
-      --e;
-    }
-    m &= 0x03FFu;
-    return std::bit_cast<float>(sign | (e << 23) | (m << 13));
-  }
-  if (exp == 0x1Fu) {
-    const std::uint32_t f_mant = mant != 0u ? ((mant << 13) | 0x00400000u) : 0u;
-    return std::bit_cast<float>(sign | 0x7F800000u | f_mant);
-  }
-  return std::bit_cast<float>(sign | ((exp + (127u - 15u)) << 23) | (mant << 13));
-}
-
-std::uint16_t f32_to_f16_bits(float x) noexcept {
-  const std::uint32_t bits = std::bit_cast<std::uint32_t>(x);
-  const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16) & 0x8000u);
-  const std::uint32_t exp = (bits >> 23) & 0xFFu;
-  const std::uint32_t mant = bits & 0x007FFFFFu;
-  if (exp == 0xFFu) {
-    if (mant == 0u) return static_cast<std::uint16_t>(sign | 0x7C00u);
-    const std::uint16_t nan_m = static_cast<std::uint16_t>((mant >> 13) | 0x0200u);
-    return static_cast<std::uint16_t>(sign | 0x7C00u | nan_m);
-  }
-  const int unbiased = static_cast<int>(exp) - 127;
-  if (unbiased > 15) return static_cast<std::uint16_t>(sign | 0x7C00u);
-  if (unbiased >= -14) {
-    const std::uint32_t h_exp = static_cast<std::uint32_t>(unbiased + 15);
-    const std::uint32_t round_bit = 0x00001000u;
-    const std::uint32_t sticky = mant & 0x00001FFFu;
-    std::uint32_t h_mant = mant >> 13;
-    if (sticky > round_bit || (sticky == round_bit && (h_mant & 1u) != 0u)) {
-      ++h_mant;
-      if (h_mant == 0x0400u) {
-        h_mant = 0u;
-        if (h_exp + 1u >= 0x1Fu) return static_cast<std::uint16_t>(sign | 0x7C00u);
-        return static_cast<std::uint16_t>(sign | ((h_exp + 1u) << 10));
-      }
-    }
-    return static_cast<std::uint16_t>(sign | (h_exp << 10) | h_mant);
-  }
-  if (unbiased < -25) return sign;
-  const std::uint32_t full_mant = mant | 0x00800000u;
-  const unsigned shift = static_cast<unsigned>(-14 - unbiased) + 13u;
-  std::uint32_t h_mant = full_mant >> shift;
-  const std::uint32_t rem_mask = (std::uint32_t{1} << shift) - 1u;
-  const std::uint32_t half = std::uint32_t{1} << (shift - 1u);
-  const std::uint32_t rem = full_mant & rem_mask;
-  if (rem > half || (rem == half && (h_mant & 1u) != 0u)) ++h_mant;
-  return static_cast<std::uint16_t>(sign | h_mant);
-}
-
 float decode_e4m3_host(std::uint8_t code) noexcept {
   const std::uint32_t sign = (static_cast<std::uint32_t>(code) & 0x80u) << 24;
   const std::uint8_t c = static_cast<std::uint8_t>(code & 0x7Fu);
@@ -152,7 +93,7 @@ void read_float_host_into(const Safetensors& file, std::string_view name, Dtype 
   } else if (v.dtype == Dtype::f16) {
     check_bytes(name, v, count, 2);
     for (std::size_t i = 0; i < count; ++i)
-      dst[i] = encode(f16_bits_to_f32(load_unaligned<std::uint16_t>(v.data + i * 2)));
+      dst[i] = encode(f16::to_f32(load_unaligned<std::uint16_t>(v.data + i * 2)));
   } else if (v.dtype == Dtype::bf16) {
     check_bytes(name, v, count, 2);
     for (std::size_t i = 0; i < count; ++i)
@@ -600,7 +541,7 @@ void read_bf16_bits_into(const Safetensors& file, std::string_view name, std::ui
 }
 
 void read_f16_bits_into(const Safetensors& file, std::string_view name, std::uint16_t* dst, std::size_t count) {
-  read_float_host_into(file, name, Dtype::f16, dst, count, [](float x) noexcept { return f32_to_f16_bits(x); });
+  read_float_host_into(file, name, Dtype::f16, dst, count, [](float x) noexcept { return f16::from_f32(x); });
 }
 
 double read_scalar_f64(const Safetensors& file, std::string_view name) {
@@ -611,7 +552,7 @@ double read_scalar_f64(const Safetensors& file, std::string_view name) {
                              format_shape(v.shape) + ", expected scalar [] or [1]");
   switch (v.dtype) {
     case Dtype::f32: check_bytes(name, v, 1, 4); return double(load_unaligned<float>(v.data));
-    case Dtype::f16: check_bytes(name, v, 1, 2); return double(f16_bits_to_f32(load_unaligned<std::uint16_t>(v.data)));
+    case Dtype::f16: check_bytes(name, v, 1, 2); return double(f16::to_f32(load_unaligned<std::uint16_t>(v.data)));
     case Dtype::bf16: check_bytes(name, v, 1, 2); return double(bf16::to_f32(load_unaligned<std::uint16_t>(v.data)));
     case Dtype::f64: check_bytes(name, v, 1, 8); return load_unaligned<double>(v.data);
     case Dtype::i16: check_bytes(name, v, 1, 2); return double(load_unaligned<std::int16_t>(v.data));
