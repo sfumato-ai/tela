@@ -124,6 +124,10 @@ class Dit {
   struct LayerLoras {
     std::array<std::vector<lora::Factors>, 3> qkv;
     std::array<std::vector<lora::Factors>, 3> proj;
+    std::array<std::vector<lora::Factors>, 3> mm_gu;
+    std::array<std::vector<lora::Factors>, 3> mm_dn;
+    std::vector<lora::Factors> split;
+    std::vector<lora::Factors> merge;
     std::vector<lora::Factors> shared_gu;
     std::vector<lora::Factors> shared_dn;
     std::array<std::vector<lora::Factors>, 3> mod_gu;
