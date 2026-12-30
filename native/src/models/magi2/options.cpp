@@ -618,6 +618,16 @@ FamilyExtras parse_extras(const engine::Options& opts) {
       ex.spark = parse::toggle("spark", val);
     } else if (key == "spark-topk") {
       ex.spark_topk = number<float>("spark-topk", val, val);
+    } else if (key == "stop-after-step") {
+      const int k = number<int>(key, val, val);
+      if (k < 0) fail(key, val, "must be >= 0");
+      ex.stop_after_step = k;
+    } else if (key == "stop-preview") {
+      ex.stop_preview = parse::toggle("stop-preview", val);
+    } else if (key == "resume") {
+      parse_optional_media_path(key, val, ex.resume_path);
+    } else if (key == "resume-dir") {
+      parse_optional_media_path(key, val, ex.resume_dir);
     } else {
       throw parse::ValidationError("magi2: unknown option '" + std::string(key) + "'", std::string(key));
     }
@@ -652,6 +662,12 @@ FamilyExtras parse_extras(const engine::Options& opts) {
     throw parse::ValidationError(
         "magi2: --audio-vae and --audio-latent-stats must be provided together",
         ex.audio_vae.empty() ? "audio-vae" : "audio-latent-stats");
+  }
+  if (ex.stop_preview && ex.stop_after_step <= 0) {
+    throw parse::ValidationError("magi2: --stop-preview requires --stop-after-step <k>", "stop-preview");
+  }
+  if (ex.stop_after_step > 0 && !ex.dub_video.empty()) {
+    throw parse::ValidationError("magi2: --stop-after-step cannot be combined with --dub", "stop-after-step");
   }
   const bool has_extra_init = !ex.canvas.empty() || !ex.first_frame.empty() || !ex.dub_video.empty();
   validate_conditioning(ex, has_extra_init, 0);

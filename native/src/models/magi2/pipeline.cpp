@@ -9,24 +9,28 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
+#include "core/scope_guard.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "lora/lora.h"
 #include "models/common/checkpoint.h"
 #include "models/common/fit.h"
+#include "models/common/observer.h"
 #include "models/magi2/audio_vae.h"
 #include "models/magi2/cond_media.h"
 #include "models/magi2/config.h"
 #include "models/magi2/decode.h"
 #include "models/magi2/dit.h"
+#include "models/magi2/hessian_capture.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/names.h"
 #include "models/magi2/options.h"
 #include "models/magi2/prompt.h"
-#include "models/magi2/quant_policy.h"
+#include "models/magi2/quant_plan.h"
 #include "models/magi2/quantize.h"
 #include "models/magi2/ref_media.h"
+#include "models/magi2/resume.h"
 #include "models/magi2/sampling.h"
 #include "models/magi2/schedule.h"
 #include "models/magi2/turbo_vaed.h"
@@ -41,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <numbers>
 #include <numeric>
@@ -61,7 +66,7 @@ using Clock = std::chrono::steady_clock;
 using engine::elapsed_ms;
 using engine::emit_progress;
 
-constexpr std::array<engine::OptionDef, 26> k_family_options = {{
+constexpr std::array<engine::OptionDef, 30> k_family_options = {{
     {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"turbo-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"audio-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
@@ -88,6 +93,10 @@ constexpr std::array<engine::OptionDef, 26> k_family_options = {{
     {"tier1", engine::OptionKind::flag, engine::HttpMode::allow},
     {"spark", engine::OptionKind::flag, engine::HttpMode::allow},
     {"spark-topk", engine::OptionKind::number, engine::HttpMode::allow},
+    {"stop-after-step", engine::OptionKind::integer, engine::HttpMode::deny, engine::OptionRole::latent_only},
+    {"stop-preview", engine::OptionKind::flag, engine::HttpMode::deny, engine::OptionRole::latent_only},
+    {"resume", engine::OptionKind::host_path, engine::HttpMode::deny},
+    {"resume-dir", engine::OptionKind::host_path, engine::HttpMode::deny},
 }};
 
 engine::ModelSpec make_model_spec(const Config& cfg) noexcept {
@@ -183,6 +192,8 @@ struct ConfigurePlan {
   fs::path ckpt_path;
   fs::path text_encoder_path;
   fs::path tokenizer_path;
+  fs::path capture_hessians;
+  engine::PreviewMode preview_mode = engine::PreviewMode::auto_;
   FamilyExtras extras{};
   std::vector<lora::File> loras;
   std::optional<std::size_t> vram_budget;
@@ -193,6 +204,110 @@ struct ConfigurePlan {
   int default_steps = 16;
   gpu::Profile profile{};
   Config cfg{};
+};
+
+class Magi2StepObserver final : public model::StepObserver {
+ public:
+  struct Params {
+    const std::atomic<bool>* cancel = nullptr;
+    tela_progress_fn fn = nullptr;
+    void* ctx = nullptr;
+    PinnedUploader* stage = nullptr;
+    std::vector<double>* step_ms = nullptr;
+    fs::path resume_dir;
+    ResumeMetadata base_meta{};
+    std::array<std::int64_t, 4> video_shape{};
+    std::array<std::int64_t, 2> audio_shape{};
+    std::size_t vid_elems = 0;
+    std::size_t aud_elems = 0;
+    int width = 0;
+    int height = 0;
+    int num_layers = 0;
+    int stop_after_step = 0;
+    engine::PreviewMode preview_mode = engine::PreviewMode::auto_;
+  };
+
+  explicit Magi2StepObserver(Params p) : p_(std::move(p)) {}
+
+  bool should_cancel() const noexcept override {
+    return p_.cancel != nullptr && p_.cancel->load(std::memory_order_acquire);
+  }
+
+  void on_block(const model::BlockEvent& ev) override {
+    if (should_cancel()) throw model::CancelledError("render cancelled");
+    if (!p_.fn) return;
+    tela_progress_event progress{};
+    progress.stage = TELA_STAGE_BLOCK;
+    progress.step = ev.step;
+    progress.steps = ev.total_steps;
+    progress.block = ev.block;
+    progress.blocks = ev.total_blocks;
+    progress.width = p_.width;
+    progress.height = p_.height;
+    progress.cuda_stream = ev.cuda_stream;
+    p_.fn(p_.ctx, &progress);
+  }
+
+  model::StepAction on_step_x0(const model::StepEvent& ev) override {
+    if (should_cancel()) return model::StepAction::abort;
+    if (p_.step_ms != nullptr) p_.step_ms->push_back(ev.step_ms);
+
+    auto* stream = static_cast<cudaStream_t>(ev.cuda_stream);
+    if (!p_.resume_dir.empty() && ev.step < ev.total_steps && p_.stage != nullptr && ev.video_xt != nullptr) {
+      std::vector<float> h_vid_xt(p_.vid_elems);
+      p_.stage->download(h_vid_xt.data(), ev.video_xt, p_.vid_elems * sizeof(float), stream);
+      std::vector<float> h_aud_xt;
+      if (p_.aud_elems > 0u && ev.audio_xt != nullptr) {
+        h_aud_xt.resize(p_.aud_elems);
+        p_.stage->download(h_aud_xt.data(), ev.audio_xt, p_.aud_elems * sizeof(float), stream);
+      }
+      std::vector<float> h_prev_v;
+      if (ev.prev_x0_video != nullptr) {
+        h_prev_v.resize(p_.vid_elems);
+        p_.stage->download(h_prev_v.data(), ev.prev_x0_video, p_.vid_elems * sizeof(float), stream);
+      }
+      std::vector<float> h_prev_a;
+      if (p_.aud_elems > 0u && ev.prev_x0_audio != nullptr) {
+        h_prev_a.resize(p_.aud_elems);
+        p_.stage->download(h_prev_a.data(), ev.prev_x0_audio, p_.aud_elems * sizeof(float), stream);
+      }
+      ResumeMetadata md = p_.base_meta;
+      md.step = ev.step;
+      md.total_steps = ev.total_steps;
+      md.sigma_v = ev.sigma;
+      md.sigma_a = ev.sigma_audio;
+      const fs::path dst = p_.resume_dir / std::format("step_{:02d}.safetensors", ev.step);
+      save_step_checkpoint(dst, md, h_vid_xt, p_.video_shape, h_aud_xt, p_.audio_shape, h_prev_v, h_prev_a);
+    }
+
+    if (p_.fn) {
+      tela_progress_event progress{};
+      progress.stage = TELA_STAGE_STEP_X0;
+      progress.step = ev.step;
+      progress.steps = ev.total_steps;
+      progress.block = p_.num_layers;
+      progress.blocks = p_.num_layers;
+      progress.width = p_.width;
+      progress.height = p_.height;
+      progress.video_t = ev.video_t;
+      progress.video_h = ev.video_h;
+      progress.video_w = ev.video_w;
+      progress.latent_channels = ev.channels;
+      progress.denoised = (p_.preview_mode != engine::PreviewMode::off) ? ev.video_x0 : nullptr;
+      progress.is_device = ev.is_device ? 1 : 0;
+      progress.stage_ms = ev.step_ms;
+      progress.cuda_stream = ev.cuda_stream;
+      p_.fn(p_.ctx, &progress);
+    }
+
+    if (p_.stop_after_step > 0 && ev.step >= p_.stop_after_step) {
+      return model::StepAction::early_stop;
+    }
+    return model::StepAction::continue_;
+  }
+
+ private:
+  Params p_;
 };
 
 template <class Codec>
@@ -478,6 +593,8 @@ class Magi2Pipeline final : public engine::Pipeline {
     plan.ckpt_path = opts.checkpoint;
     plan.text_encoder_path = opts.text_encoder;
     plan.tokenizer_path = opts.tokenizer;
+    plan.capture_hessians = opts.capture_hessians;
+    plan.preview_mode = opts.preview;
     plan.extras = parse_extras(opts);
     plan.loras = opts.loras;
     plan.vram_budget = resolve_optional_budget(opts.vram_budget_bytes);
@@ -589,8 +706,11 @@ class Magi2Pipeline final : public engine::Pipeline {
 
     device_ = plan.device;
     ckpt_path_ = std::move(plan.ckpt_path);
+    checkpoint_hash_ = compute_checkpoint_hash(ckpt_path_);
     text_encoder_path_ = std::move(plan.text_encoder_path);
     tokenizer_path_ = std::move(plan.tokenizer_path);
+    capture_hessians_ = std::move(plan.capture_hessians);
+    preview_mode_ = plan.preview_mode;
     extras_ = std::move(plan.extras);
     loras_ = std::move(plan.loras);
     vram_budget_ = plan.vram_budget;
@@ -791,13 +911,52 @@ class Magi2Pipeline final : public engine::Pipeline {
       coords_uncond_h = build_multimodal_coords({lat_t, lat_h, lat_w}, req.fps, n_audio, l_text_uncond, {});
     }
 
+    const Schedule sched = build_schedule(req.steps, extras_.knots, req.shift, req.audio_shift, extras_.denoise);
+    const int eff_steps = static_cast<int>(sched.video_ts.size()) - 1;
+    if (extras_.stop_after_step > 0 && extras_.stop_after_step >= eff_steps) {
+      throw parse::ValidationError(
+          std::format("magi2: stop-after-step={} must be < total steps ({})", extras_.stop_after_step, eff_steps),
+          "stop-after-step");
+    }
+
+    std::optional<ResumeState> resumed;
+    if (!extras_.resume_path.empty()) {
+      ResumeExpectation rexp{};
+      rexp.checkpoint_hash = checkpoint_hash_;
+      rexp.total_steps = eff_steps;
+      rexp.sampler = extras_.sampler;
+      rexp.shift_v = req.shift;
+      rexp.shift_a = req.audio_shift;
+      rexp.fps = req.fps;
+      rexp.width = req.width;
+      rexp.height = req.height;
+      rexp.vid_channels = cfg_.video_in_channels;
+      rexp.lat_t = lat_t;
+      rexp.lat_h = lat_h;
+      rexp.lat_w = lat_w;
+      rexp.n_audio = n_audio;
+      rexp.aud_channels = cfg_.audio_in_channels;
+      resumed = load_step_checkpoint(extras_.resume_path, rexp);
+      if (extras_.stop_after_step > 0 && extras_.stop_after_step <= resumed->meta.step) {
+        throw parse::ValidationError(
+            std::format("magi2: stop-after-step={} must be > resumed step ({})", extras_.stop_after_step,
+                        resumed->meta.step),
+            "stop-after-step");
+      }
+    }
+
+    const bool has_resumed_prev = resumed.has_value() && !resumed->prev_x0_video.empty();
     const std::size_t vid_all_elems =
         static_cast<std::size_t>(cfg_.video_in_channels) * static_cast<std::size_t>(n_video + n_ref_video);
     const std::size_t aud_all_elems =
         static_cast<std::size_t>(n_audio + n_ref_audio) * static_cast<std::size_t>(cfg_.audio_in_channels);
-    const std::vector<float> init_vid_h = sample_standard_normal(vid_elems, stream_seed(req.seed, "base_video"));
+    const std::vector<float> init_vid_h =
+        resumed.has_value() ? resumed->video_xt : sample_standard_normal(vid_elems, stream_seed(req.seed, "base_video"));
     const std::vector<float> init_aud_h =
-        (aud_elems > 0u) ? sample_standard_normal(aud_elems, stream_seed(req.seed, "base_audio")) : std::vector<float>{};
+        (aud_elems > 0u)
+            ? (resumed.has_value() ? resumed->audio_xt
+                                   : sample_standard_normal(aud_elems, stream_seed(req.seed, "base_audio")))
+            : std::vector<float>{};
 
     const int max_total_rows = need_uncond ? std::max(total_rows, mperm_uncond.total_rows) : total_rows;
     std::size_t off = 0;
@@ -813,6 +972,9 @@ class Magi2Pipeline final : public engine::Pipeline {
     const std::size_t o_aud_lat = take(aud_elems * sizeof(float));
     const std::size_t o_aud_rows = (n_ref_audio > 0) ? take(aud_all_elems * sizeof(float)) : 0u;
     const std::size_t o_v_aud_rows = (n_ref_audio > 0) ? take(aud_all_elems * sizeof(float)) : 0u;
+    const std::size_t o_init_prev_vid = has_resumed_prev ? take(vid_elems * sizeof(float)) : 0u;
+    const std::size_t o_init_prev_aud =
+        (has_resumed_prev && aud_elems > 0u && !resumed->prev_x0_audio.empty()) ? take(aud_elems * sizeof(float)) : 0u;
     const std::size_t o_text = take(text_feats_h.size() * sizeof(__nv_bfloat16));
     const std::size_t o_coords = take(coords_h.size() * sizeof(RopeCoord));
     const std::size_t o_raw_t = take(static_cast<std::size_t>(max_total_rows) * sizeof(float));
@@ -835,6 +997,10 @@ class Magi2Pipeline final : public engine::Pipeline {
     auto* d_aud_lat = aud_elems > 0u ? reinterpret_cast<float*>(step_arena_.at(o_aud_lat)) : nullptr;
     auto* d_aud_rows = (n_ref_audio > 0) ? reinterpret_cast<float*>(step_arena_.at(o_aud_rows)) : nullptr;
     auto* d_v_aud_rows = (n_ref_audio > 0) ? reinterpret_cast<float*>(step_arena_.at(o_v_aud_rows)) : nullptr;
+    auto* d_init_prev_vid = has_resumed_prev ? reinterpret_cast<float*>(step_arena_.at(o_init_prev_vid)) : nullptr;
+    auto* d_init_prev_aud = (has_resumed_prev && aud_elems > 0u && !resumed->prev_x0_audio.empty())
+                                ? reinterpret_cast<float*>(step_arena_.at(o_init_prev_aud))
+                                : nullptr;
     auto* d_text = reinterpret_cast<__nv_bfloat16*>(step_arena_.at(o_text));
     auto* d_coords = reinterpret_cast<float*>(step_arena_.at(o_coords));
     auto* d_raw_t = reinterpret_cast<float*>(step_arena_.at(o_raw_t));
@@ -855,6 +1021,12 @@ class Magi2Pipeline final : public engine::Pipeline {
     PinnedUploader stage("magi2_step_stage");
     stage.upload(d_vid_lat, init_vid_h.data(), vid_elems * sizeof(float), stream);
     if (aud_elems > 0u) stage.upload(d_aud_lat, init_aud_h.data(), aud_elems * sizeof(float), stream);
+    if (d_init_prev_vid != nullptr) {
+      stage.upload(d_init_prev_vid, resumed->prev_x0_video.data(), vid_elems * sizeof(float), stream);
+    }
+    if (d_init_prev_aud != nullptr) {
+      stage.upload(d_init_prev_aud, resumed->prev_x0_audio.data(), aud_elems * sizeof(float), stream);
+    }
     if (!ref_aud_rows_h.empty()) {
       stage.upload(d_aud_rows + aud_elems, ref_aud_rows_h.data(), ref_aud_rows_h.size() * sizeof(float), stream);
     }
@@ -919,13 +1091,66 @@ class Magi2Pipeline final : public engine::Pipeline {
       dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark);
     }
 
-    const Schedule sched = build_schedule(req.steps, extras_.knots, req.shift, req.audio_shift, extras_.denoise);
-    const int eff_steps = static_cast<int>(sched.video_ts.size()) - 1;
     std::vector<float> raw_t_h(static_cast<std::size_t>(max_total_rows), 0.0f);
     std::vector<double> step_ms;
     step_ms.reserve(static_cast<std::size_t>(eff_steps));
 
+    std::unique_ptr<HessianCapture> hessian_cap;
+    if (!capture_hessians_.empty()) {
+      HessianCaptureConfig hcfg{};
+      hcfg.out_dir = capture_hessians_;
+      hcfg.model_cfg = cfg_;
+      hcfg.checkpoint_hash = checkpoint_hash_;
+      hcfg.capture_steps = select_stratified_steps(eff_steps, 6);
+      hcfg.provenance.dataset_repo = "sfumato-ai/tela-calibration-suite";
+      hcfg.provenance.family_path = "families/magi2";
+      hcfg.provenance.dataset_rev = "4e813d19c7c54674d7aa37dc80933f427682aae0";
+      hessian_cap = std::make_unique<HessianCapture>(hcfg);
+      dit_.set_hessian_capture(hessian_cap.get());
+      log("hessian", std::format("capturing MAGI-2 Hessians -> {} (vram={:.1f} MiB)",
+                                 parse::utf8_from_path(capture_hessians_),
+                                 double(hessian_cap->vram_bytes()) / (1024.0 * 1024.0)));
+    }
+    ScopeGuard detach_hessian{[&] { dit_.set_hessian_capture(nullptr); }};
+
+    Magi2StepObserver::Params obs_params{};
+    obs_params.cancel = cancel_flag_;
+    obs_params.fn = fn;
+    obs_params.ctx = ctx;
+    obs_params.stage = &stage;
+    obs_params.step_ms = &step_ms;
+    obs_params.resume_dir = extras_.resume_dir;
+    obs_params.base_meta = ResumeMetadata{
+        .family = "magi2",
+        .checkpoint_hash = checkpoint_hash_,
+        .step = 0,
+        .total_steps = eff_steps,
+        .sampler = std::string(sampler_tag(extras_.sampler)),
+        .seed = req.seed,
+        .shift_v = req.shift,
+        .shift_a = req.audio_shift,
+        .fps = req.fps,
+        .width = req.width,
+        .height = req.height,
+        .sigma_v = 0.0f,
+        .sigma_a = 0.0f,
+    };
+    obs_params.video_shape = {cfg_.video_in_channels, lat_t, lat_h, lat_w};
+    obs_params.audio_shape = {n_audio, cfg_.audio_in_channels};
+    obs_params.vid_elems = vid_elems;
+    obs_params.aud_elems = aud_elems;
+    obs_params.width = req.width;
+    obs_params.height = req.height;
+    obs_params.num_layers = cfg_.num_layers;
+    obs_params.stop_after_step = extras_.stop_after_step;
+    obs_params.preview_mode = preview_mode_;
+    Magi2StepObserver step_observer(std::move(obs_params));
+    dit_.set_observer(&step_observer);
+    ScopeGuard detach_observer{[&] { dit_.set_observer(nullptr); }};
+
     auto eval_velocity = [&](const VelocityEval& ev) {
+      dit_.set_step_context(ev.step + 1, ev.total_steps);
+      if (hessian_cap) hessian_cap->begin_step(ev.branch == EvalBranch::cond ? ev.step : -1);
       const bool is_uncond = (ev.branch == EvalBranch::uncond);
       const int cur_total_rows = is_uncond ? mperm_uncond.total_rows : total_rows;
       const std::array<int, 3> cur_sizes = is_uncond ? mperm_uncond.sizes : sizes;
@@ -974,13 +1199,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       }
     };
 
-    auto on_step = [&](int step, int total_steps, double) {
-      gpu::sync_setup(stream);
-      step_ms.push_back(elapsed_ms(t_sample0) -
-                        std::accumulate(step_ms.begin(), step_ms.end(), 0.0));
-      emit_progress(fn, ctx, TELA_STAGE_STEP_X0, step + 1, total_steps, cfg_.num_layers, cfg_.num_layers, req.width,
-                    req.height, lat_t);
-    };
+    auto on_step = [&](int, int, double) { gpu::sync_setup(stream); };
 
     SamplingRequest sreq{};
     sreq.d_vid = d_vid_lat;
@@ -990,13 +1209,19 @@ class Magi2Pipeline final : public engine::Pipeline {
     sreq.d_clean_aud = d_clean_aud;
     sreq.d_mask_aud = d_mask_aud;
     sreq.d_init_vid = d_init_clean_vid;
+    sreq.d_init_prev_vid = d_init_prev_vid;
+    sreq.d_init_prev_aud = d_init_prev_aud;
     sreq.vid_channels = cfg_.video_in_channels;
     sreq.vid_spatial = static_cast<std::size_t>(n_video);
+    sreq.video_t = lat_t;
+    sreq.video_h = lat_h;
+    sreq.video_w = lat_w;
     sreq.aud_channels = cfg_.audio_in_channels;
     sreq.aud_spatial = static_cast<std::size_t>(n_audio);
+    sreq.start_step = resumed.has_value() ? resumed->meta.step : 0;
     sreq.video_all_locked = has_dub;
     sreq.audio_all_locked = has_forced_audio;
-    sreq.mix_initial_latent = (extras_.denoise < 1.0f && d_init_clean_vid != nullptr);
+    sreq.mix_initial_latent = (!resumed.has_value() && extras_.denoise < 1.0f && d_init_clean_vid != nullptr);
     sreq.sched = sched;
     sreq.sampler = extras_.sampler;
     sreq.cfg_scale = eff_cfg_scale;
@@ -1004,8 +1229,14 @@ class Magi2Pipeline final : public engine::Pipeline {
     sreq.video_shift = req.shift;
     sreq.audio_shift = req.audio_shift;
     sreq.cancel_flag = cancel_flag_;
+    sreq.observer = &step_observer;
 
     run_sampling_loop(sreq, sampler_arena_, eval_velocity, on_step, stream);
+    if (hessian_cap) {
+      gpu::sync_download(stream);
+      hessian_cap->finalize(stream);
+      log("hessian", std::format("finalized MAGI-2 Hessians in {}", parse::utf8_from_path(capture_hessians_)));
+    }
     const double sample_ms = elapsed_ms(t_sample0);
 
     engine::RenderResult res{};
@@ -1026,7 +1257,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
 
     const auto t_dec0 = Clock::now();
-    if (is_decode_) {
+    if (is_decode_ || extras_.stop_preview) {
       emit_progress(fn, ctx, TELA_STAGE_DECODE_START, 0, 1);
       decode_outputs(req, len, n_audio, has_dub, audio_disabled, has_forced_audio, passthrough_audio_pcm,
                      passthrough_audio_rate, stage, d_vid_lat, d_aud_lat, res, stream);
@@ -1243,8 +1474,11 @@ class Magi2Pipeline final : public engine::Pipeline {
 
   int device_ = 0;
   fs::path ckpt_path_;
+  std::string checkpoint_hash_;
   fs::path text_encoder_path_;
   fs::path tokenizer_path_;
+  fs::path capture_hessians_;
+  engine::PreviewMode preview_mode_ = engine::PreviewMode::auto_;
   FamilyExtras extras_{};
   std::vector<lora::File> loras_;
   std::optional<std::size_t> vram_budget_;

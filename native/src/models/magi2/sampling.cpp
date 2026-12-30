@@ -35,6 +35,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   const model::Sampler sampler = req.sampler;
   const model::GuidanceConfig& gcfg = req.guidance;
   const int steps = static_cast<int>(req.sched.video_ts.size()) - 1;
+  TELA_CHECK(req.start_step >= 0 && req.start_step < steps, "magi2 sampler: start_step out of range");
   const bool need_cfg = req.cfg_scale > 1.0f;
   const bool need_slg = gcfg.has_slg();
   const bool need_uncond = need_cfg;
@@ -130,7 +131,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
     }
   };
 
-  if (req.mix_initial_latent) {
+  if (req.mix_initial_latent && req.start_step == 0) {
     if (req.d_init_vid != nullptr && !req.video_all_locked) {
       const float s0_v = req.sched.video_ts[0];
       model::steps::linear(req.d_vid, req.d_init_vid, nullptr, nullptr, nullptr, vid_elems,
@@ -144,6 +145,14 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   }
   rehold_locked(req.d_vid, req.d_aud);
 
+  int cur_step = req.start_step;
+  auto check_cancel = [&] {
+    if ((req.cancel_flag != nullptr && req.cancel_flag->load(std::memory_order_acquire)) ||
+        (req.observer != nullptr && req.observer->should_cancel())) {
+      throw model::CancelledError("cancelled");
+    }
+  };
+
   auto eval_branch_x0 = [&](const float* x_v, const float* x_a, float sigma_v, float sigma_a, EvalBranch branch,
                             std::uint64_t skip_mask, float* out_v, float* out_a) {
     const VelocityEval ev{
@@ -153,6 +162,8 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
         .v_aud_out = out_a,
         .sigma_v = sigma_v,
         .sigma_a = sigma_a,
+        .step = cur_step,
+        .total_steps = steps,
         .branch = branch,
         .skip_layer_mask = skip_mask,
     };
@@ -232,9 +243,20 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   };
 
   bool has_hist = false;
-  bool first_eval = true;
-  for (int step = 0; step < steps; ++step) {
-    throw_if_cancelled(req.cancel_flag);
+  bool first_eval = (req.start_step == 0);
+  if (req.start_step > 0 && need_hist) {
+    TELA_CHECK(req.d_init_prev_vid != nullptr, "magi2 sampler: dpmpp_2m resume requires prev_x0_video");
+    CUDA_CHECK(cudaMemcpyAsync(d_prev_v, req.d_init_prev_vid, vb, cudaMemcpyDeviceToDevice, stream));
+    if (aud_elems > 0u) {
+      TELA_CHECK(req.d_init_prev_aud != nullptr, "magi2 sampler: dpmpp_2m resume requires prev_x0_audio");
+      CUDA_CHECK(cudaMemcpyAsync(d_prev_a, req.d_init_prev_aud, ab, cudaMemcpyDeviceToDevice, stream));
+    }
+    has_hist = true;
+  }
+
+  for (int step = req.start_step; step < steps; ++step) {
+    cur_step = step;
+    check_cancel();
     const auto ts0 = std::chrono::steady_clock::now();
 
     const float sv = req.sched.video_ts[static_cast<std::size_t>(step)];
@@ -290,9 +312,45 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
       has_hist = true;
     }
 
-    if (on_step) {
-      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-      on_step(step, steps, ms);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+    if (on_step) on_step(step, steps, ms);
+
+    if (req.observer != nullptr) {
+      const model::StepEvent ev{
+          .step = step + 1,
+          .total_steps = steps,
+          .video_x0 = d_x0_v,
+          .audio_x0 = (aud_elems > 0u) ? d_x0_a : nullptr,
+          .video_xt = req.d_vid,
+          .audio_xt = (aud_elems > 0u) ? req.d_aud : nullptr,
+          .prev_x0_video = (need_hist && has_hist) ? d_prev_v : nullptr,
+          .prev_x0_audio = (need_hist && has_hist && aud_elems > 0u) ? d_prev_a : nullptr,
+          .channels = req.vid_channels,
+          .video_t = req.video_t,
+          .video_h = req.video_h,
+          .video_w = req.video_w,
+          .audio_t = static_cast<int>(req.aud_spatial),
+          .audio_channels = req.aud_channels,
+          .sigma = sv,
+          .sigma_audio = sa,
+          .step_ms = ms,
+          .is_device = true,
+          .audio_channels_last = true,
+          .cuda_stream = stream,
+      };
+      switch (req.observer->on_step_x0(ev)) {
+        case model::StepAction::continue_:
+          break;
+        case model::StepAction::early_stop:
+          CUDA_CHECK(cudaMemcpyAsync(req.d_vid, d_x0_v, vb, cudaMemcpyDeviceToDevice, stream));
+          if (aud_elems > 0u) {
+            CUDA_CHECK(cudaMemcpyAsync(req.d_aud, d_x0_a, ab, cudaMemcpyDeviceToDevice, stream));
+          }
+          rehold_locked(req.d_vid, req.d_aud);
+          return;
+        case model::StepAction::abort:
+          throw model::CancelledError("render aborted by observer");
+      }
     }
   }
 }

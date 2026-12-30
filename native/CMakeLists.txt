@@ -380,8 +380,9 @@ add_library(tela_magi2_spec STATIC
   src/models/magi2/names.cpp
   src/models/magi2/options.cpp
   src/models/magi2/prompt.cpp
-  src/models/magi2/quant_policy.cpp
+  src/models/magi2/quant_plan.cpp
   src/models/magi2/ref_media.cpp
+  src/models/magi2/resume.cpp
 )
 tela_apply_warnings(tela_magi2_spec)
 target_include_directories(tela_magi2_spec PUBLIC src include)
@@ -673,6 +674,7 @@ tela_apply_warnings(tela_wan_vae)
 add_library(tela_magi2 STATIC
   src/models/magi2/dit_weights.cpp
   src/models/magi2/dit.cpp
+  src/models/magi2/hessian_capture.cpp
   src/models/magi2/sampling.cpp
   src/models/magi2/cond_media.cpp
   src/models/magi2/quantize.cpp
@@ -1421,6 +1423,7 @@ if(TELA_TESTS)
   tela_add_test(l0 magi2_ear_vae_transformer_oracle tests/l0/magi2_ear_vae_transformer_oracle.cpp tela_magi2 tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 magi2_turbo_vaed_oracle tests/l0/magi2_turbo_vaed_oracle.cpp tela_magi2 tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 magi2_lifecycle_and_lora tests/l0/magi2_lifecycle_and_lora.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
+  tela_add_test(l0 magi2_observer_resume_hessian tests/l0/magi2_observer_resume_hessian.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
   tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)
   tela_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp tela_seedvr2 tela_core)

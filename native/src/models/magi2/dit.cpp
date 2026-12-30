@@ -1,4 +1,5 @@
 #include "models/magi2/dit.h"
+#include "models/magi2/hessian_capture.h"
 
 #include "core/capacity.h"
 #include "core/check.h"
@@ -846,7 +847,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
   __nv_bfloat16* s_cur = hidden_a.data;
 
   for (int l = 0; l < cfg.num_layers; ++l) {
-    if (!measuring) throw_if_cancelled(cancel_flag_);
+    if (!measuring && is_cancelled()) throw model::CancelledError();
+    const bool cap_active = !measuring && hessian_capture_ != nullptr && hessian_capture_->is_recording_active();
     const LayerPieces& lp = weights_.layer_pieces(l);
     const LayerLoras& ll = layer_loras_[static_cast<std::size_t>(l)];
     const int m_attn = cfg.attn_modalities(l);
@@ -894,6 +896,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                            k_rms_eps, x_buf.data + std::size_t(ro) * hidden, stream);
           });
         }
+        if (cap_active) hessian_capture_->record_qkv(l, x_buf.data, s, 0, in.sizes, stream);
       }
 
       if (!measuring) {
@@ -1008,6 +1011,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         if (!measuring) {
           tela::magi2::ops::modality_permute_mul_attn_gate_bf16(attn_seq.data, in.perm, g_logits.data, q_seq.data, s, s,
                                                                 cfg.q_heads, cfg.head_dim, stream);
+          if (cap_active) hessian_capture_->record_proj(l, q_seq.data, s, 0, in.sizes, stream);
         }
 
         run_grouped_linear(c, seppia_facts_, aw.linear_proj, &ll.proj, m_attn, q_seq.data, in.sizes, s, hidden,
@@ -1042,6 +1046,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               norm::rms_norm(x_norm_ptr + std::size_t(ro) * hidden, mw_gu.pre_norm + std::size_t(m) * hidden, nm,
                              hidden, k_rms_eps, x_norm_ptr + std::size_t(ro) * hidden, stream);
             });
+            if (cap_active) hessian_capture_->record_mm_gate_up(l, x_norm_ptr, s, 0, in.sizes, stream);
           }
           return mw_gu;
         };
@@ -1074,6 +1079,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                                  sigma_dev, stream);
               if (!measuring) {
                 tela::magi2::ops::swiglu7_bf16(gu_c.data, act_c.data, cnt, cfg.intermediate_size, stream);
+                if (cap_active) hessian_capture_->record_mm_down(l, act_c.data, cnt, r, in.sizes, stream);
               }
               run_linear_chunked(c, seppia_facts_, dn_w, &dn_lf, act_c.data, cnt, hidden, yc, sigma_dev, stream);
             }
@@ -1110,6 +1116,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             });
             if (split_mlp) mlp_lease.release();
           }
+          if (cap_active) hessian_capture_->record_mm_down(l, act.data, s, 0, in.sizes, stream);
           PiecePin dn_lease = acquire_piece(weights_, ring, lp.mlp_down_piece, measuring);
           const LayerDenseMlpWeights mw_dn = weights_.bind_layer_mlp(
               l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : dn_lease.ptr,
@@ -1147,6 +1154,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               norm::rms_norm(x_norm.data + std::size_t(ro) * hidden, mw.pre_norm + std::size_t(m) * hidden, nm, hidden,
                              k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
             });
+            if (cap_active) {
+              hessian_capture_->record_split(l, x_norm.data, s, 0, in.sizes, stream);
+              hessian_capture_->record_shared_gate_up(l, x_norm.data, s, 0, in.sizes, stream);
+            }
           }
 
           const int active_modalities =
@@ -1207,6 +1218,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 run_x_proj(sh_gu_w, q_sh, &ll.shared_gu, 2 * cfg.shared_intermediate, sh_gu.data);
                 if (!measuring) {
                   tela::magi2::ops::swiglu7_bf16(sh_gu.data, sh_act.data, cnt, cfg.shared_intermediate, stream);
+                  if (cap_active) hessian_capture_->record_shared_down(l, sh_act.data, cnt, r, in.sizes, stream);
                 }
                 run_linear_chunked(c, seppia_facts_, sh_dn_w, &ll.shared_dn, sh_act.data, cnt, hidden, yc, sigma_dev,
                                    stream);
@@ -1309,7 +1321,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           swork.shape = sshape;
 
           for (int h = 0; h < cfg.moe_heads; ++h) {
-            if (!measuring) throw_if_cancelled(cancel_flag_);
+            if (!measuring && is_cancelled()) throw model::CancelledError();
             const int p13 = lp.moe_w13_piece(h);
             const int p2 = lp.moe_w2_piece(h);
             PiecePin l13 = acquire_piece(weights_, ring, p13, measuring);
@@ -1369,6 +1381,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                               : kmoe::all_quant_up_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
                 const nn::Workspace up_ws = c.alloc_ws(up_ws_b);
                 if (!measuring) {
+                  if (cap_active) hessian_capture_->record_moe_w13(l, h, x_head.data, cnt, stream);
                   if (hoist_w13) {
                     const kmoe::W4A8TilePath tile_path = kmoe::pick_w4a8_tile_path(
                         cnt, top_k, n_exp, d_head, profile_.facts.cc, profile_.facts.smem, swork.tile_rows);
@@ -1398,6 +1411,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                              : kmoe::all_quant_down_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
                 const nn::Workspace dn_ws = c.alloc_ws(dn_ws_b);
                 if (!measuring) {
+                  if (cap_active) hessian_capture_->record_moe_w2(l, h, act_d.data, cnt * top_k, stream);
                   if (hoist_w2) {
                     const kmoe::W4A8TilePath tile_path = kmoe::pick_w4a8_tile_path(
                         cnt, top_k, n_exp, e_inter, profile_.facts.cc, profile_.facts.smem, swork.tile_rows);
@@ -1421,6 +1435,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
 
         {
           const auto merge_hoist_scope = c.scope();
+          if (cap_active) hessian_capture_->record_merge(l, routed_heads.data, s, 0, in.sizes, stream);
           const linear::ext::Weight merge_w = prepare_dense_weight(c, mw_merge.merge_linear, s, false, stream);
           for (int r0 = 0; r0 < s; r0 += k_token_chunk) {
             const int cnt = std::min(k_token_chunk, s - r0);
@@ -1443,6 +1458,16 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
     }
 
     attn_lease.release();
+    if (cap_active) hessian_capture_->flush_layer(stream);
+    if (!measuring && observer_ != nullptr) {
+      observer_->on_block(model::BlockEvent{
+          .step = cur_step_,
+          .total_steps = total_steps_,
+          .block = l + 1,
+          .total_blocks = cfg.num_layers,
+          .cuda_stream = stream,
+      });
+    }
   }
 
   {
@@ -1495,7 +1520,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   TELA_CHECK(in.sizes[0] + in.sizes[1] + in.sizes[2] == in.total_rows,
              "magi2 dit: modality sizes must sum to total_rows");
 
-  throw_if_cancelled(cancel_flag_);
+  if (is_cancelled()) throw model::CancelledError();
   const gpu::DeviceGuard dg(device_);
   const Config& cfg = weights_.config();
   const bool use_spark =
@@ -1508,7 +1533,9 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   lora::set_sigma(reinterpret_cast<float*>(sigma_arena_.at(0)), in.sigma, stream);
 
   const bool streamed = !weights_.stream_pieces().copies.empty();
-  const bool want_graph = (!streamed && stream != nullptr && cuda_graph_mode_ != plan::CudaGraph::off);
+  const bool capturing_hessian = (hessian_capture_ != nullptr && hessian_capture_->is_recording_active());
+  const bool want_graph =
+      (!streamed && !capturing_hessian && stream != nullptr && cuda_graph_mode_ != plan::CudaGraph::off);
 
   if (want_graph) {
     const GraphKey key = make_graph_key(in, stream);
@@ -1519,18 +1546,21 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
     }
     clear_graph();
     const std::atomic<bool>* saved_cancel = std::exchange(cancel_flag_, nullptr);
+    model::StepObserver* saved_observer = std::exchange(observer_, nullptr);
     CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
     try {
       nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
       execute_forward(ctx, in, nullptr, stream, moe_token_chunk_);
     } catch (...) {
       cancel_flag_ = saved_cancel;
+      observer_ = saved_observer;
       cudaGraph_t tmp = nullptr;
       (void)cudaStreamEndCapture(stream, &tmp);
       if (tmp) (void)cudaGraphDestroy(tmp);
       throw;
     }
     cancel_flag_ = saved_cancel;
+    observer_ = saved_observer;
     CUDA_CHECK(cudaStreamEndCapture(stream, &graph_));
     CUDA_CHECK(cudaGraphInstantiate(&graph_exec_, graph_, nullptr, nullptr, 0));
     graph_key_ = key;

@@ -57,7 +57,18 @@ TensorPrecision classify_tensor(std::string_view tensor_name, QuantProfile profi
 std::vector<std::string> canonical_856_tensor_names(const Config& cfg = Config::magi2_482b());
 ProfileAudit audit_profile(std::span<const std::string> tensor_names, QuantProfile profile);
 
+struct HessianProvenance {
+  std::string dataset_repo;
+  std::string family_path;
+  std::string manifest_sha256;
+  std::string dataset_rev;
+};
+
 std::size_t estimate_hessian_bytes(const Config& cfg) noexcept;
+std::size_t packed_upper_tri_elems(int dim) noexcept;
+std::vector<float> unpack_upper_tri_f32(std::span<const float> packed, int dim);
+std::vector<int> select_stratified_steps(int total_steps, int max_capture_steps = 6);
+void validate_hessian_output_dir(const std::filesystem::path& out_dir, std::string_view checkpoint_hash);
 bool damp_and_cholesky_f64(std::span<double> h_row_major, int dim, double delta = 0.01, double min_diag_floor = 1e-6);
 
 void write_bytes_atomic(const std::filesystem::path& final_path, std::string_view bytes);

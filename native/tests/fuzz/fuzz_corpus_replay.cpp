@@ -9,6 +9,7 @@
 #include "models/common/quant_meta.h"
 #include "models/common/refmod.h"
 #include "models/magi2/options.h"
+#include "models/magi2/resume.h"
 #include "serve/http.h"
 #include "serve/multipart.h"
 #include "text/tokenizer.h"
@@ -297,6 +298,35 @@ void fuzz_ear_vae_stats_corpus(const fs::path& dir) {
   std::printf("PASS fuzz_corpus ear_vae_stats: %zu seeds replayed cleanly\n", seeds.size());
 }
 
+void fuzz_resume_ckpt_corpus(const fs::path& dir) {
+  const auto seeds = list_seeds(dir);
+  models::magi2::ResumeExpectation exp_euler{};
+  exp_euler.checkpoint_hash = "abc";
+  exp_euler.total_steps = 4;
+  exp_euler.sampler = model::Sampler::euler;
+  exp_euler.shift_v = 7.0f;
+  exp_euler.shift_a = 3.0f;
+  exp_euler.fps = 25.0f;
+  exp_euler.width = 128;
+  exp_euler.height = 128;
+  exp_euler.vid_channels = 48;
+  exp_euler.lat_t = 1;
+  exp_euler.lat_h = 1;
+  exp_euler.lat_w = 1;
+  exp_euler.n_audio = 0;
+
+  models::magi2::ResumeExpectation exp_dpm = exp_euler;
+  exp_dpm.sampler = model::Sampler::dpmpp_2m;
+
+  for (const fs::path& seed : seeds) {
+    const std::string err1 = check::error_of([&] { (void)models::magi2::load_step_checkpoint(seed, exp_euler); });
+    require(!err1.empty(), "corrupt resume_ckpt seed must fail closed (euler): " + seed.filename().string());
+    const std::string err2 = check::error_of([&] { (void)models::magi2::load_step_checkpoint(seed, exp_dpm); });
+    require(!err2.empty(), "corrupt resume_ckpt seed must fail closed (dpmpp_2m): " + seed.filename().string());
+  }
+  std::printf("PASS fuzz_corpus resume_ckpt: %zu seeds replayed cleanly\n", seeds.size());
+}
+
 }  // namespace
 
 int main() {
@@ -311,5 +341,6 @@ int main() {
     fuzz_gguf_corpus(root / "gguf");
     fuzz_exl3_corpus(root / "exl3");
     fuzz_ear_vae_stats_corpus(root / "ear_vae_stats");
+    fuzz_resume_ckpt_corpus(root / "resume_ckpt");
   });
 }

@@ -32,7 +32,7 @@ import magi2_quantize_modal as mq  # noqa: E402
 
 
 def _parse_cpp_moe_rules(cpp_src: str) -> dict[str, dict[str, tuple[str, str]]]:
-    """Parse W_gate_up / W_down switch cases from native/src/models/magi2/quant_policy.cpp."""
+    """Parse W_gate_up / W_down switch cases from native/src/models/magi2/quant_plan.cpp."""
     profile_map = {
         "int8_convrot": "int8-convrot",
         "dynamic_nvfp4": "dynamic-nvfp4",
@@ -43,7 +43,7 @@ def _parse_cpp_moe_rules(cpp_src: str) -> dict[str, dict[str, tuple[str, str]]]:
     parsed: dict[str, dict[str, tuple[str, str]]] = {}
     for mat in ("W_gate_up", "W_down"):
         m = re.search(rf'ends_with\("\.mlp\.moe_mlp\.{mat}"\)\)\s*\{{(.*?)\n  \}}', cpp_src, re.S)
-        assert m is not None, f"failed to locate {mat} block in quant_policy.cpp"
+        assert m is not None, f"failed to locate {mat} block in quant_plan.cpp"
         block = m.group(1)
         mat_rules: dict[str, tuple[str, str]] = {}
         for cm in re.finditer(r"case\s+QuantProfile::([a-z0-9_]+):\s*return\s+([^;]+);", block):
@@ -57,7 +57,7 @@ def _parse_cpp_moe_rules(cpp_src: str) -> dict[str, dict[str, tuple[str, str]]]:
                 mat_rules[prof] = (tm.group(1), tm.group(2))
             else:
                 sm = re.match(r"TensorPrecision::([a-z0-9_]+)", expr)
-                assert sm is not None, f"unparsed expression in quant_policy.cpp: {expr}"
+                assert sm is not None, f"unparsed expression in quant_plan.cpp: {expr}"
                 mat_rules[prof] = (sm.group(1), sm.group(1))
         parsed[mat] = mat_rules
     return parsed
@@ -71,17 +71,17 @@ class Magi2QuantizeModalTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_profile_bitmaps_match_cpp_quant_policy_1to1(self) -> None:
-        cpp_path = ROOT / "native/src/models/magi2/quant_policy.cpp"
+    def test_profile_bitmaps_match_cpp_quant_plan_1to1(self) -> None:
+        cpp_path = ROOT / "native/src/models/magi2/quant_plan.cpp"
         cpp_src = cpp_path.read_text(encoding="utf-8")
 
-        # 1. Verify outer MoE layer bounds match quant_policy.cpp exactly.
+        # 1. Verify outer MoE layer bounds match quant_plan.cpp exactly.
         self.assertIn("(layer >= 2 && layer <= 5) || (layer >= 34 && layer <= 37)", cpp_src)
         for layer in range(mq.NUM_LAYERS):
             expected_outer = (2 <= layer <= 5) or (34 <= layer <= 37)
             self.assertEqual(mq.is_outer_moe_layer(layer), expected_outer)
 
-        # 2. Verify every profile's W_gate_up and W_down outer/inner classifications match quant_policy.cpp 1:1.
+        # 2. Verify every profile's W_gate_up and W_down outer/inner classifications match quant_plan.cpp 1:1.
         cpp_rules = _parse_cpp_moe_rules(cpp_src)
         self.assertEqual(set(cpp_rules["W_gate_up"].keys()), set(mq.PROFILES))
         self.assertEqual(set(cpp_rules["W_down"].keys()), set(mq.PROFILES))

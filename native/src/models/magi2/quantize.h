@@ -2,7 +2,7 @@
 
 #include "core/arena.h"
 #include "models/magi2/config.h"
-#include "models/magi2/quant_policy.h"
+#include "models/magi2/quant_plan.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

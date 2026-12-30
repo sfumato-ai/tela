@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/function_ref.h"
 #include "models/common/guidance.h"
+#include "models/common/observer.h"
 #include "models/common/sampler.h"
 #include "models/magi2/schedule.h"
 
@@ -27,6 +28,8 @@ struct VelocityEval {
   float* v_aud_out = nullptr;
   float sigma_v = 0.0f;
   float sigma_a = 0.0f;
+  int step = 0;
+  int total_steps = 0;
   EvalBranch branch = EvalBranch::cond;
   std::uint64_t skip_layer_mask = 0;
 };
@@ -40,10 +43,16 @@ struct SamplingRequest {
   const float* d_mask_aud = nullptr;
   const float* d_init_vid = nullptr;
   const float* d_init_aud = nullptr;
+  const float* d_init_prev_vid = nullptr;
+  const float* d_init_prev_aud = nullptr;
   int vid_channels = 48;
   std::size_t vid_spatial = 0;
+  int video_t = 0;
+  int video_h = 0;
+  int video_w = 0;
   int aud_channels = 64;
   std::size_t aud_spatial = 0;
+  int start_step = 0;
   bool video_all_locked = false;
   bool audio_all_locked = false;
   bool mix_initial_latent = false;
@@ -54,6 +63,7 @@ struct SamplingRequest {
   float video_shift = 7.0f;
   float audio_shift = 3.0f;
   const std::atomic<bool>* cancel_flag = nullptr;
+  model::StepObserver* observer = nullptr;
 };
 
 void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Modal streaming calibration + mixed-precision EXL3 / Dynamic-NVFP4 quantizer for 482B MAGI-2.
 
-1:1 synchronized with `native/src/models/magi2/quant_policy.cpp`,
+1:1 synchronized with `native/src/models/magi2/quant_plan.cpp`,
 `native/src/models/common/checkpoint.cpp:validate_exl3_module()`, and
 `native/src/models/magi2/dit_weights.cpp`.
 
@@ -60,7 +60,7 @@ VIDEO_CH = 48
 AUDIO_CH = 64
 TEXT_DIM = 5120
 SHARD_COUNT = 41
-MAX_HESSIAN_BYTES = 8 * (1 << 30)  # 8 GiB cap matching quant_policy.h::k_max_hessian_bytes
+MAX_HESSIAN_BYTES = 8 * (1 << 30)  # 8 GiB cap matching quant_plan.h::k_max_hessian_bytes
 
 DEFAULT_HF_SRC_REPO = "sand-ai/MAGI-2"
 DEFAULT_MODAL_HF_SECRET = "huggingface-secret"
@@ -228,7 +228,7 @@ def exl3_bits_of(precision: str) -> int:
 
 
 def classify_tensor(tensor_name: str, profile: str) -> str:
-    """1:1 mirror of tela::models::magi2::classify_tensor() in quant_policy.cpp."""
+    """1:1 mirror of tela::models::magi2::classify_tensor() in quant_plan.cpp."""
     prof = parse_quant_profile(profile)
     if tensor_name.startswith(("pre_adapter.", "post_adapter.")):
         return "bf16"
@@ -280,7 +280,7 @@ def classify_tensor(tensor_name: str, profile: str) -> str:
     ):
         return "int8_convrot"
 
-    raise ValueError(f"magi2 quant_policy: unrecognized tensor name: {tensor_name}")
+    raise ValueError(f"magi2 quant_plan: unrecognized tensor name: {tensor_name}")
 
 
 def canonical_856_tensors() -> list[tuple[str, str, tuple[int, ...]]]:
@@ -348,12 +348,30 @@ def canonical_856_tensors() -> list[tuple[str, str, tuple[int, ...]]]:
 
 
 def estimate_hessian_bytes() -> int:
-    """1:1 mirror of tela::models::magi2::estimate_hessian_bytes() in quant_policy.cpp."""
+    """1:1 mirror of tela::models::magi2::estimate_hessian_bytes() in quant_plan.cpp."""
+    convrot_group = 256
+    av_groups = 2
+
+    def convrot_tri_bytes(dim: int) -> int:
+        blk = min(dim, convrot_group)
+        nblk = (dim + blk - 1) // blk
+        return nblk * ((blk * (blk + 1)) // 2) * 4
+
+    q_dim = NUM_HEADS_Q * HEAD_DIM
+    split_merge = MOE_HEADS * MOE_D_HEAD
     moe_layers = MOE_LAST_LAYER - MOE_FIRST_LAYER + 1
     gram_elems = (MOE_D_HEAD * (MOE_D_HEAD + 1)) // 2 + (EXPERT_INTERMEDIATE * (EXPERT_INTERMEDIATE + 1)) // 2
     gram_bytes = moe_layers * MOE_HEADS * gram_elems * 4
     diag_bytes = moe_layers * MOE_HEADS * MOE_EXPERTS * (MOE_D_HEAD + EXPERT_INTERMEDIATE) * 4
-    return gram_bytes + diag_bytes
+    attn_dense_bytes = NUM_LAYERS * av_groups * (convrot_tri_bytes(HIDDEN_SIZE) + convrot_tri_bytes(q_dim))
+    mm_dense_bytes = len(MM_LAYERS) * av_groups * (convrot_tri_bytes(HIDDEN_SIZE) + convrot_tri_bytes(MM_INTERMEDIATE))
+    moe_dense_bytes = moe_layers * av_groups * (
+        convrot_tri_bytes(HIDDEN_SIZE)
+        + convrot_tri_bytes(split_merge)
+        + convrot_tri_bytes(HIDDEN_SIZE)
+        + convrot_tri_bytes(SHARED_INTERMEDIATE)
+    )
+    return gram_bytes + diag_bytes + attn_dense_bytes + mm_dense_bytes + moe_dense_bytes
 
 
 def _comfy_quant_payload(precision: str, shape: tuple[int, ...]) -> dict[str, Any]:
@@ -810,7 +828,7 @@ def _unpack_head_hessians(tensors: dict[str, Any], torch: Any) -> Any:
 
 
 def _damp_hessian_f64(h_mat: Any, delta: float, min_diag_floor: float, torch: Any) -> Any:
-    """Bounded Hessian shrinkage matching quant_policy.cpp::damp_and_cholesky_f64()."""
+    """Bounded Hessian shrinkage matching quant_plan.cpp::damp_and_cholesky_f64()."""
     h64 = h_mat.to(torch.float64)
     if not bool(torch.isfinite(h64).all()):
         raise ValueError("non-finite entry in calibration Hessian")
