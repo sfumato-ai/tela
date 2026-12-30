@@ -1251,9 +1251,38 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
         model.stream_pieces.copies.push_back(std::move(pb));
       }
     }
+    int cached_blks = 0, direct_blks = 0;
+    if (const std::size_t avail_standby = os::standby_cache_budget_bytes(); avail_standby > 0) {
+      const int pieces_per_block = (chosen.ring_mode == RingMode::linear_2slot) ? 4 : 1;
+      const int n_blocks_p = int(model.stream_pieces.copies.size()) / pieces_per_block;
+      std::size_t cached_used = 0;
+      for (int blk_i = 0; blk_i < n_blocks_p; ++blk_i) {
+        std::size_t file_bytes = 0;
+        for (int j = 0; j < pieces_per_block; ++j) {
+          for (const Copy& c : model.stream_pieces.copies[std::size_t(blk_i * pieces_per_block + j)]) {
+            if (c.file) file_bytes += c.bytes;
+          }
+        }
+        if (file_bytes == 0) continue;
+        const bool keep_cached = cached_used + file_bytes <= avail_standby;
+        const os::CachePolicy policy = keep_cached ? os::CachePolicy::prefer_cached : os::CachePolicy::bypass;
+        if (keep_cached) {
+          cached_used += file_bytes;
+          ++cached_blks;
+        } else {
+          ++direct_blks;
+        }
+        for (int j = 0; j < pieces_per_block; ++j) {
+          for (Copy& c : model.stream_pieces.copies[std::size_t(blk_i * pieces_per_block + j)]) {
+            if (c.file) c.cache_policy = policy;
+          }
+        }
+      }
+    }
     log("dit_stream",
-        std::format("resident={}/{} streamed={} ring={} ring_mib={:.1f} arena_mib={:.1f} heap_mib={:.1f} branch_mib={:.1f}",
+        std::format("resident={}/{} streamed={} ring={} standby_cached={}/{} ring_mib={:.1f} arena_mib={:.1f} heap_mib={:.1f} branch_mib={:.1f}",
                     resident, block_count, n_streamed, k_ring_names[int(chosen.ring_mode)],
+                    cached_blks, cached_blks + direct_blks,
                     double(2 * slot_bytes) / (1024.0 * 1024.0), double(model.arena.capacity()) / (1024.0 * 1024.0),
                     double(model.heap.mapped()) / (1024.0 * 1024.0),
                     double(model.branch_heap.mapped()) / (1024.0 * 1024.0)));

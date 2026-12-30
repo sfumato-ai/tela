@@ -945,6 +945,16 @@ CgroupMemCap read_cgroup_v1_mem_at(const fs::path& proc_cgroup_path, const fs::p
 
 std::size_t host_pin_headroom_bytes() noexcept { return host_capacity().pin_headroom_bytes; }
 
+std::size_t standby_cache_budget_bytes() noexcept {
+#ifdef _WIN32
+  const HostCapacity cap = host_capacity();
+  constexpr std::size_t k_headroom = std::size_t(4) << 30;
+  return cap.memory.available_bytes > k_headroom ? (cap.memory.available_bytes - k_headroom) : 0;
+#else
+  return 0;
+#endif
+}
+
 std::optional<std::size_t> windows_dxgi_non_local_budget_bytes(const std::array<char, 8>& luid,
                                                                std::uint32_t node_mask) noexcept {
 #ifdef _WIN32

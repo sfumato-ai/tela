@@ -1,10 +1,12 @@
 #include "common/test_support.h"
 #include "core/os.h"
 #include "core/ring.h"
+#include "core/pinned_uploader.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -838,6 +840,56 @@ void test_ring_pin_budget() {
 #endif
 }
 
+void test_standby_cache_and_cache_policy() {
+  const std::size_t budget = os::standby_cache_budget_bytes();
+  const os::HostCapacity cap = os::host_capacity();
+#ifdef _WIN32
+  require(budget <= cap.memory.available_bytes, "standby cache budget bounded by available RAM");
+  if (cap.memory.available_bytes > (std::size_t(4) << 30)) {
+    require(budget == cap.memory.available_bytes - (std::size_t(4) << 30),
+            "standby cache budget reserves 4 GiB headroom on Windows");
+  } else {
+    require(budget == 0, "standby cache budget clamps to 0 under 4 GiB available RAM");
+  }
+#else
+  (void)cap;
+  require(budget == 0, "standby cache budget is 0 on non-Windows");
+#endif
+
+  const tela::ByteSource default_src{};
+  const tela::Copy default_copy{};
+  require(default_src.cache_policy == os::CachePolicy::auto_, "ByteSource defaults to CachePolicy::auto_");
+  require(default_copy.cache_policy == os::CachePolicy::auto_, "Copy defaults to CachePolicy::auto_");
+
+  const fs::path file = check::scratch("core_os_cache_policy.bin");
+  constexpr std::size_t k_chunk = 8192;
+  std::vector<std::byte> payload(k_chunk * 3);
+  for (std::size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<std::byte>((i * 73 + 29) & 0xff);
+  }
+  {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    require(static_cast<bool>(out), "write cache policy test file");
+  }
+
+  os::MappedFile mf(file);
+  tela::PinnedUploader uploader("cache_policy_test", std::size_t(1) << 20, 2);
+  std::vector<std::byte> out_cached(k_chunk), out_bypass(k_chunk), out_auto(k_chunk);
+  const std::array<tela::HostCopy, 3> batch = {{
+      {out_cached.data(), {mf.data(), k_chunk, &mf, 0, os::CachePolicy::prefer_cached}},
+      {out_bypass.data(), {mf.data() + k_chunk, k_chunk, &mf, k_chunk, os::CachePolicy::bypass}},
+      {out_auto.data(), {mf.data() + 2 * k_chunk, k_chunk, &mf, 2 * k_chunk, os::CachePolicy::auto_}},
+  }};
+  uploader.read_host_batch(batch);
+  require(std::memcmp(out_cached.data(), payload.data(), k_chunk) == 0, "prefer_cached readback matches");
+  require(std::memcmp(out_bypass.data(), payload.data() + k_chunk, k_chunk) == 0, "bypass readback matches");
+  require(std::memcmp(out_auto.data(), payload.data() + 2 * k_chunk, k_chunk) == 0, "auto_ readback matches");
+
+  std::error_code ec;
+  fs::remove(file, ec);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -862,5 +914,6 @@ int main(int argc, char** argv) {
     test_paths_env_tty(argc, argv);
     test_subprocess();
     test_async_prefaulter();
+    test_standby_cache_and_cache_policy();
   });
 }

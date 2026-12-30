@@ -53,6 +53,7 @@ struct Copy {
   const std::byte* host = nullptr;
   std::size_t offset = 0, bytes = 0;
   const os::MappedFile* file = nullptr;
+  os::CachePolicy cache_policy = os::CachePolicy::auto_;
 };
 
 class Pinned {
