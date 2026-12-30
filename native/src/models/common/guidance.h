@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 namespace tela::model {
 
@@ -66,7 +67,9 @@ struct StreamLayout {
   std::size_t count = 0;
   int channels = 0;
   std::size_t spatial = 0;
+  bool channels_last = false;
 };
+static_assert(std::is_trivially_copyable_v<StreamLayout>);
 
 struct Workspace {
   double* scratch = nullptr;
@@ -85,7 +88,7 @@ void apg_combine(float* cond_io, const float* uncond, float cfg_scale, float eta
                  cudaStream_t stream);
 
 void cfg_norm(const float* cond, float* out_io, float strength, bool pre_cfg, std::size_t offset, int channels,
-              std::size_t spatial, cudaStream_t stream);
+              std::size_t spatial, cudaStream_t stream, bool channels_last = false);
 
 void slg_combine(const float* cond, const float* slg, float* out_io, float slg_scale, float slg_rescale,
                  std::size_t offset, std::size_t count, double* scratch, cudaStream_t stream);

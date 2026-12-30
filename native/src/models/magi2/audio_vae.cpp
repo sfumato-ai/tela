@@ -82,6 +82,14 @@ struct DecBlockW {
   std::array<ResUnitW, 3> units{};
 };
 
+struct EncBlockW {
+  std::array<ResUnitW, 3> units{};
+  SnakeW act{};
+  ConvW down{};
+  int stride = 1;
+  int pad = 0;
+};
+
 struct AudioWeights {
   const float* mean = nullptr;
   const float* std_dev = nullptr;
@@ -91,6 +99,11 @@ struct AudioWeights {
   std::array<DecBlockW, AudioVaeConfig::k_num_blocks> blocks{};
   SnakeW dec_act{};
   ConvW dec_out{};
+  bool has_encoder = false;
+  ConvW enc_in{};
+  std::array<EncBlockW, AudioVaeConfig::k_num_blocks> enc_blocks{};
+  SnakeW enc_act{};
+  ConvW enc_out{};
 };
 
 std::string conv_weight_key(const Safetensors& st, const std::string& prefix) {
@@ -327,6 +340,32 @@ struct AudioPacker {
 
     w.dec_act = load_snake("decoder.layers.6", cfg.widths[0]);
     w.dec_out = load_conv("decoder.layers.7", AudioVaeConfig::k_out_channels, cfg.widths[0], 7, false, false);
+
+    w.has_encoder = st->has("encoder.layers.0.weight_v") || st->has("encoder.layers.0.weight");
+    if (w.has_encoder) {
+      w.enc_in = load_conv("encoder.layers.0", cfg.widths[0], AudioVaeConfig::k_out_channels, 7, false, true);
+      for (int b = 0; b < AudioVaeConfig::k_num_blocks; ++b) {
+        const std::string bp = "encoder.layers." + std::to_string(b + 1) + ".layers.";
+        const int in_c = cfg.widths[static_cast<std::size_t>(b)];
+        const int out_c = cfg.widths[static_cast<std::size_t>(b + 1)];
+        const int stride = cfg.strides[static_cast<std::size_t>(AudioVaeConfig::k_num_blocks - 1 - b)];
+        EncBlockW& blk = w.enc_blocks[static_cast<std::size_t>(b)];
+        blk.stride = stride;
+        blk.pad = (stride + 1) / 2;
+        for (int u = 0; u < 3; ++u) {
+          const std::string up = bp + std::to_string(u) + ".layers.";
+          ResUnitW& ru = blk.units[static_cast<std::size_t>(u)];
+          ru.dilation = k_res_dilations[static_cast<std::size_t>(u)];
+          ru.act = load_snake(up + "0", in_c);
+          ru.conv1 = load_conv(up + "1", in_c, in_c, 7, false, true);
+          ru.conv2 = load_conv(up + "3", in_c, in_c, 1, false, true);
+        }
+        blk.act = load_snake(bp + "3", in_c);
+        blk.down = load_conv(bp + "4", out_c, in_c, 2 * stride, false, true);
+      }
+      w.enc_act = load_snake("encoder.layers.6", top_c);
+      w.enc_out = load_conv("encoder.layers.7", 2 * cfg.latent_dim, top_c, 3, false, true);
+    }
   }
 };
 
@@ -478,6 +517,82 @@ void decode_impl(nn::Ctx& c, const AudioVaeConfig& cfg, const AudioWeights& w, c
   }
 }
 
+void encode_impl(nn::Ctx& c, const AudioVaeConfig& cfg, const AudioWeights& w, const float* stereo_2s_in, int steps,
+                 float* latents_a64_out, cudaStream_t stream) {
+  TELA_CHECK(w.has_encoder, "AudioVae::encode: checkpoint does not contain encoder weights");
+  TELA_CHECK(steps > 0, "AudioVae::encode: steps must be > 0");
+  if (!c.is_measuring()) {
+    TELA_CHECK(stereo_2s_in != nullptr && latents_a64_out != nullptr, "AudioVae::encode: null I/O buffer");
+  }
+
+  auto outer = c.scope();
+  const nn::Workspace blas_ws = c.alloc_ws(k_blas_ws_bytes);
+  const std::size_t stage_floats = max_stage_floats(cfg, steps);
+  auto* buf_a = static_cast<float*>(c.alloc_ws(stage_floats * sizeof(float)).data);
+  auto* buf_b = static_cast<float*>(c.alloc_ws(stage_floats * sizeof(float)).data);
+  auto* buf_c = static_cast<float*>(c.alloc_ws(stage_floats * sizeof(float)).data);
+
+  const int total_samples = cfg.output_samples(steps);
+  kernels::Seq1d in_seq{buf_b, total_samples, AudioVaeConfig::k_out_channels, k_halo, 1};
+  if (!c.is_measuring()) {
+    kernels::zero_seq1d_halos(in_seq, stream);
+    ops::ear_planar_to_interleaved_f32(stereo_2s_in, in_seq.at(0), total_samples, AudioVaeConfig::k_out_channels,
+                                       stream);
+  }
+
+  float* p_x = buf_a;
+  float* p_h = buf_b;
+  float* p_g = buf_c;
+
+  int cur_len = total_samples;
+  int cur_c = cfg.widths[0];
+  if (!c.is_measuring()) {
+    kernels::Seq1d y0{p_x, cur_len, cur_c, 0, 1};
+    const kernels::Conv1dParams p0{w.enc_in.in, w.enc_in.out, w.enc_in.taps, 1, 1, 3, 1, false, false};
+    kernels::conv1d(in_seq, w.enc_in.weight, w.enc_in.bias, p0, y0, blas_ws.data, blas_ws.bytes, stream);
+  }
+
+  for (int b = 0; b < AudioVaeConfig::k_num_blocks; ++b) {
+    const EncBlockW& blk = w.enc_blocks[static_cast<std::size_t>(b)];
+    const int next_len = cur_len / blk.stride;
+    const int next_c = blk.down.out;
+    if (!c.is_measuring()) {
+      kernels::Seq1d cur_x{p_x, cur_len, cur_c, 0, 1};
+      kernels::Seq1d cur_h{p_h, cur_len, cur_c, k_halo, 1};
+      kernels::Seq1d cur_g{p_g, cur_len, cur_c, 0, 1};
+      kernels::zero_seq1d_halos(cur_h, stream);
+      for (const ResUnitW& ru : blk.units) {
+        kernels::snake1d(cur_x, ru.act.alpha, cur_h, stream, ru.act.inv_beta);
+        const kernels::Conv1dParams p1{ru.conv1.in, ru.conv1.out, ru.conv1.taps, 1, ru.dilation, 3 * ru.dilation, 1,
+                                       false, false};
+        kernels::conv1d(cur_h, ru.conv1.weight, ru.conv1.bias, p1, cur_g, blas_ws.data, blas_ws.bytes, stream);
+        kernels::snake1d(cur_g, ru.act.alpha, cur_h, stream, ru.act.inv_beta);
+        const kernels::Conv1dParams p2{ru.conv2.in, ru.conv2.out, ru.conv2.taps, 1, 1, 0, 1, true, false};
+        kernels::conv1d(cur_h, ru.conv2.weight, ru.conv2.bias, p2, cur_x, blas_ws.data, blas_ws.bytes, stream);
+      }
+      kernels::snake1d(cur_x, blk.act.alpha, cur_h, stream, blk.act.inv_beta);
+      kernels::Seq1d next_x{p_g, next_len, next_c, 0, 1};
+      const kernels::Conv1dParams pd{blk.down.in, blk.down.out, blk.down.taps, blk.stride, 1, blk.pad, 1, false, false};
+      kernels::conv1d(cur_h, blk.down.weight, blk.down.bias, pd, next_x, blas_ws.data, blas_ws.bytes, stream);
+    }
+    std::swap(p_x, p_g);
+    cur_len = next_len;
+    cur_c = next_c;
+  }
+
+  auto raw_lat = c.alloc<float>(steps, 2 * cfg.latent_dim);
+  if (!c.is_measuring()) {
+    kernels::Seq1d cur_x{p_x, cur_len, cur_c, 0, 1};
+    kernels::Seq1d cur_h{p_h, cur_len, cur_c, k_halo, 1};
+    kernels::zero_seq1d_halos(cur_h, stream);
+    kernels::snake1d(cur_x, w.enc_act.alpha, cur_h, stream, w.enc_act.inv_beta);
+    kernels::Seq1d y_out{raw_lat.data, steps, 2 * cfg.latent_dim, 0, 1};
+    const kernels::Conv1dParams pf{w.enc_out.in, w.enc_out.out, w.enc_out.taps, 1, 1, 1, 1, false, false};
+    kernels::conv1d(cur_h, w.enc_out.weight, w.enc_out.bias, pf, y_out, blas_ws.data, blas_ws.bytes, stream);
+    ops::ear_norm_first_half_f32(raw_lat.data, w.mean, w.std_dev, latents_a64_out, steps, cfg.latent_dim, stream);
+  }
+}
+
 }  // namespace
 
 struct AudioVae::Impl {
@@ -552,6 +667,7 @@ void AudioVae::free_vram(cudaStream_t stream) {
 }
 
 bool AudioVae::is_loaded() const noexcept { return impl_ && impl_->loaded; }
+bool AudioVae::has_encoder() const noexcept { return impl_ && impl_->loaded && impl_->w.has_encoder; }
 std::size_t AudioVae::vram_bytes() const noexcept { return impl_ ? impl_->weights_arena.capacity() : 0u; }
 const AudioVaeConfig& AudioVae::config() const noexcept { return impl_->cfg; }
 
@@ -562,12 +678,27 @@ std::size_t AudioVae::scratch_bytes(int steps) const {
   return m.total_bytes();
 }
 
+std::size_t AudioVae::encode_scratch_bytes(int steps) const {
+  TELA_CHECK(is_loaded(), "AudioVae: weights not loaded");
+  nn::Ctx m = nn::Ctx::measure();
+  encode_impl(m, impl_->cfg, impl_->w, nullptr, steps, nullptr, nullptr);
+  return m.total_bytes();
+}
+
 void AudioVae::decode(nn::Ctx& c, const float* latents_a64, int steps, float* stereo_2s_out,
                       cudaStream_t stream) const {
   TELA_CHECK(is_loaded(), "AudioVae: weights not loaded");
   gpu::DeviceGuard dg(impl_->device);
   const cudaStream_t s = stream ? stream : c.stream;
   decode_impl(c, impl_->cfg, impl_->w, latents_a64, steps, stereo_2s_out, s);
+}
+
+void AudioVae::encode(nn::Ctx& c, const float* stereo_2s_in, int steps, float* latents_a64_out,
+                      cudaStream_t stream) const {
+  TELA_CHECK(is_loaded(), "AudioVae: weights not loaded");
+  gpu::DeviceGuard dg(impl_->device);
+  const cudaStream_t s = stream ? stream : c.stream;
+  encode_impl(c, impl_->cfg, impl_->w, stereo_2s_in, steps, latents_a64_out, s);
 }
 
 }  // namespace tela::magi2

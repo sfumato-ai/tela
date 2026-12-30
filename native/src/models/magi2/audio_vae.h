@@ -39,12 +39,15 @@ class AudioVae {
 
   void free_vram(cudaStream_t stream);
   bool is_loaded() const noexcept;
+  bool has_encoder() const noexcept;
   std::size_t vram_bytes() const noexcept;
   const AudioVaeConfig& config() const noexcept;
 
   std::size_t scratch_bytes(int steps) const;
+  std::size_t encode_scratch_bytes(int steps) const;
 
   void decode(nn::Ctx& c, const float* latents_a64, int steps, float* stereo_2s_out, cudaStream_t stream) const;
+  void encode(nn::Ctx& c, const float* stereo_2s_in, int steps, float* latents_a64_out, cudaStream_t stream) const;
 
  private:
   struct Impl;

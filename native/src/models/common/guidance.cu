@@ -1,6 +1,7 @@
 #include "models/common/guidance.h"
 
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/math.h"
 
 #include <algorithm>
@@ -153,13 +154,15 @@ __global__ void apg_apply_kernel(float* __restrict__ cond, const float* __restri
   cond[i] = float(c + (double(cfg_scale) - 1.0) * (double(eta) * p_par + p_orth));
 }
 
+template <bool ChannelsLast>
 __global__ void cfg_norm_kernel(const float* __restrict__ cond, float* __restrict__ out, float strength, bool pre_cfg,
                                 int channels, std::size_t spatial) {
   const std::size_t pos = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   if (pos >= spatial) return;
   double nc2 = 0.0, no2 = 0.0;
   for (int c = 0; c < channels; ++c) {
-    const std::size_t idx = std::size_t(c) * spatial + pos;
+    const std::size_t idx =
+        ChannelsLast ? (pos * std::size_t(channels) + std::size_t(c)) : (std::size_t(c) * spatial + pos);
     const double vc = double(cond[idx]);
     const double vo = double(out[idx]);
     nc2 += vc * vc;
@@ -176,7 +179,8 @@ __global__ void cfg_norm_kernel(const float* __restrict__ cond, float* __restric
     mult = ratio * double(strength);
   }
   for (int c = 0; c < channels; ++c) {
-    const std::size_t idx = std::size_t(c) * spatial + pos;
+    const std::size_t idx =
+        ChannelsLast ? (pos * std::size_t(channels) + std::size_t(c)) : (std::size_t(c) * spatial + pos);
     out[idx] = float(double(out[idx]) * mult);
   }
 }
@@ -271,11 +275,17 @@ void apg_combine(float* cond_io, const float* uncond, float cfg_scale, float eta
 }
 
 void cfg_norm(const float* cond, float* out_io, float strength, bool pre_cfg, std::size_t offset, int channels,
-              std::size_t spatial, cudaStream_t stream) {
+              std::size_t spatial, cudaStream_t stream, bool channels_last) {
   if (channels <= 0 || spatial == 0 || strength <= 0.f) return;
+  (void)checked::mul(static_cast<std::size_t>(channels), spatial);
   if (!cond || !out_io) throw std::runtime_error("guidance::cfg_norm: null buffer");
-  cfg_norm_kernel<<<blocks_for(spatial, k_threads), k_threads, 0, stream>>>(
-      cond + offset, out_io + offset, strength, pre_cfg, channels, spatial);
+  if (channels_last) {
+    cfg_norm_kernel<true><<<blocks_for(spatial, k_threads), k_threads, 0, stream>>>(
+        cond + offset, out_io + offset, strength, pre_cfg, channels, spatial);
+  } else {
+    cfg_norm_kernel<false><<<blocks_for(spatial, k_threads), k_threads, 0, stream>>>(
+        cond + offset, out_io + offset, strength, pre_cfg, channels, spatial);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -298,17 +308,31 @@ void slg_combine(const float* cond, const float* slg, float* out_io, float slg_s
 void apply_cfg_pipeline(const GuidanceConfig& cfg, const float* x, float* cond_io, float* uncond_io,
                         float* saved_cond_out, float cfg_scale, bool first_eval, std::span<const StreamLayout> streams,
                         Workspace& ws, cudaStream_t stream) {
-  std::size_t total_floats = 0;
-  for (const StreamLayout& s : streams) total_floats = std::max(total_floats, s.offset + s.count);
-  if (total_floats == 0) return;
+  bool any_active = false;
+  for (const StreamLayout& s : streams) {
+    if (s.count == 0) continue;
+    if (s.channels < 0) throw std::runtime_error("guidance::apply_cfg_pipeline: negative channel count");
+    if (s.channels > 0 || s.spatial > 0) {
+      const std::size_t expected = checked::mul(static_cast<std::size_t>(s.channels), s.spatial);
+      if (s.count != expected)
+        throw std::runtime_error("guidance::apply_cfg_pipeline: stream count != channels * spatial");
+    }
+    any_active = true;
+  }
+  if (!any_active) return;
   if (!cond_io || !uncond_io) throw std::runtime_error("guidance::apply_cfg_pipeline: null buffer");
   if (saved_cond_out == cond_io) throw std::runtime_error("guidance::apply_cfg_pipeline: saved_cond_out aliases cond_io");
 
   const bool needs_saved = cfg.cfg_norm_strength > 0.f;
   if (needs_saved && saved_cond_out == nullptr)
     throw std::runtime_error("guidance::apply_cfg_pipeline: cfg_norm needs a saved cond buffer");
-  if (saved_cond_out != nullptr)
-    CUDA_CHECK(cudaMemcpyAsync(saved_cond_out, cond_io, total_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+  if (saved_cond_out != nullptr) {
+    for (const StreamLayout& s : streams) {
+      if (s.count == 0) continue;
+      CUDA_CHECK(cudaMemcpyAsync(saved_cond_out + s.offset, cond_io + s.offset, s.count * sizeof(float),
+                                 cudaMemcpyDeviceToDevice, stream));
+    }
+  }
 
   if (cfg.tcfg) {
     for (const StreamLayout& s : streams)
@@ -317,12 +341,13 @@ void apply_cfg_pipeline(const GuidanceConfig& cfg, const float* x, float* cond_i
 
   switch (cfg.mode) {
     case CfgMode::linear:
-      steps::cfg_combine(cond_io, uncond_io, cfg_scale, total_floats, stream);
+      for (const StreamLayout& s : streams)
+        steps::cfg_combine(cond_io + s.offset, uncond_io + s.offset, cfg_scale, s.count, stream);
       break;
     case CfgMode::zero_star:
       for (const StreamLayout& s : streams)
-        cfg_zero_star(x, cond_io, uncond_io, cfg_scale, cfg.zero_star_init_zero, first_eval, s.offset, s.count, ws.scratch,
-                      stream);
+        cfg_zero_star(x, cond_io, uncond_io, cfg_scale, cfg.zero_star_init_zero, first_eval, s.offset, s.count,
+                      ws.scratch, stream);
       break;
     case CfgMode::apg:
       for (const StreamLayout& s : streams)
@@ -335,7 +360,7 @@ void apply_cfg_pipeline(const GuidanceConfig& cfg, const float* x, float* cond_i
   if (needs_saved) {
     for (const StreamLayout& s : streams)
       cfg_norm(saved_cond_out, cond_io, cfg.cfg_norm_strength, cfg.cfg_norm_pre, s.offset, s.channels, s.spatial,
-               stream);
+               stream, s.channels_last);
   }
 }
 

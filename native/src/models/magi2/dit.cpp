@@ -13,8 +13,12 @@
 #include "kernels/linear/ext.h"
 #include "kernels/moe/moe.h"
 #include "kernels/norm/norm.h"
+#include "models/common/guidance.h"
+#include "models/common/sampler.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/names.h"
+
+#include <chrono>
 #include "nn/ctx.h"
 
 #include <algorithm>
@@ -601,6 +605,7 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   k.scratch_ptr = reinterpret_cast<std::uintptr_t>(scratch_arena_.at(0));
   k.scratch_bytes = scratch_arena_.capacity();
   k.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
+  k.skip_layer_mask = in.skip_layer_mask;
   return k;
 }
 
@@ -773,6 +778,24 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
     const int m_attn = cfg.attn_modalities(l);
     const bool split_mlp = (lp.mlp_piece != lp.attn_piece);
     const bool split_down = (lp.mlp_down_piece != lp.mlp_piece);
+
+    const bool skip_layer = !measuring && l < 64 && (((in.skip_layer_mask >> l) & std::uint64_t{1}) != 0u);
+    if (skip_layer) {
+      if (ring != nullptr) {
+        acquire_piece(weights_, ring, lp.attn_piece, false).release();
+        if (split_mlp) acquire_piece(weights_, ring, lp.mlp_piece, false).release();
+        if (!cfg.is_moe_layer(l) && split_down) acquire_piece(weights_, ring, lp.mlp_down_piece, false).release();
+        if (cfg.is_moe_layer(l)) {
+          for (int h = 0; h < cfg.moe_heads; ++h) {
+            const int p13 = lp.moe_w13_piece(h);
+            const int p2 = lp.moe_w2_piece(h);
+            acquire_piece(weights_, ring, p13, false).release();
+            if (p2 != p13) acquire_piece(weights_, ring, p2, false).release();
+          }
+        }
+      }
+      continue;
+    }
 
     PiecePin attn_lease = acquire_piece(weights_, ring, lp.attn_piece, measuring);
     const LayerAttnWeights aw =
@@ -1497,6 +1520,322 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
     clear_ring();
     gpu::drain_teardown(stream);
     throw;
+  }
+}
+
+namespace {
+
+model::Sampler to_common_sampler(SamplerKind k) noexcept {
+  switch (k) {
+    case SamplerKind::euler: return model::Sampler::euler;
+    case SamplerKind::res_2s: return model::Sampler::res_2s;
+    case SamplerKind::dpmpp_2m: return model::Sampler::dpmpp_2m;
+  }
+  return model::Sampler::euler;
+}
+
+model::GuidanceConfig to_common_guidance(const GuidanceSpec& g) noexcept {
+  model::GuidanceConfig out{};
+  switch (g.mode) {
+    case GuidanceMode::linear: out.mode = model::CfgMode::linear; break;
+    case GuidanceMode::zero_star: out.mode = model::CfgMode::zero_star; break;
+    case GuidanceMode::apg: out.mode = model::CfgMode::apg; break;
+  }
+  out.zero_star_init_zero = g.zero_star_init_zero;
+  out.apg_eta = g.apg_eta;
+  out.apg_norm_threshold = g.apg_norm_threshold;
+  out.apg_momentum = g.apg_momentum;
+  out.tcfg = g.tcfg;
+  out.cfg_norm_strength = g.cfg_norm_strength;
+  out.cfg_norm_pre = g.cfg_norm_pre;
+  out.slg_block_mask = g.slg_block_mask;
+  out.slg_scale = g.slg_scale;
+  out.slg_start = g.slg_start;
+  out.slg_end = g.slg_end;
+  out.slg_rescale = g.slg_rescale;
+  return out;
+}
+
+}  // namespace
+
+void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
+                       FunctionRef<void(const VelocityEval&)> eval_velocity,
+                       FunctionRef<void(int step, int steps, double step_ms)> on_step, cudaStream_t stream) {
+  TELA_CHECK(static_cast<bool>(eval_velocity), "magi2 sampler: eval_velocity callback is null");
+  TELA_CHECK(req.sched.video_ts.size() >= 2u && req.sched.audio_ts.size() == req.sched.video_ts.size(),
+             "magi2 sampler: invalid dual-shift schedule");
+  const std::size_t vid_elems =
+      (req.vid_channels > 0 && req.vid_spatial > 0)
+          ? checked::mul(static_cast<std::size_t>(req.vid_channels), req.vid_spatial)
+          : 0u;
+  const std::size_t aud_elems =
+      (req.aud_channels > 0 && req.aud_spatial > 0)
+          ? checked::mul(static_cast<std::size_t>(req.aud_channels), req.aud_spatial)
+          : 0u;
+  TELA_CHECK(vid_elems > 0u && req.d_vid != nullptr, "magi2 sampler: video latent buffer required");
+  if (aud_elems > 0u) TELA_CHECK(req.d_aud != nullptr, "magi2 sampler: audio latent buffer required");
+  if (req.d_mask_vid != nullptr) TELA_CHECK(req.d_clean_vid != nullptr, "magi2 sampler: video mask requires clean");
+  if (req.d_mask_aud != nullptr) TELA_CHECK(req.d_clean_aud != nullptr, "magi2 sampler: audio mask requires clean");
+
+  const model::Sampler sampler = to_common_sampler(req.sampler);
+  const model::GuidanceConfig gcfg = to_common_guidance(req.guidance);
+  const int steps = static_cast<int>(req.sched.video_ts.size()) - 1;
+  const bool need_cfg = req.cfg_scale > 1.0f;
+  const bool need_slg = req.guidance.has_slg();
+  const bool need_uncond = need_cfg;
+  const bool need_saved = (need_cfg && gcfg.cfg_norm_strength > 0.0f) || need_slg;
+  const bool need_apg_mom = need_cfg && gcfg.mode == model::CfgMode::apg && gcfg.apg_momentum != 0.0f;
+  const bool need_hist = model::history_count(sampler) > 0;
+  const bool need_sub = model::stage_count(sampler) > 1;
+  const bool need_g_scratch = need_cfg || need_slg;
+
+  std::size_t off = 0;
+  auto take = [&](std::size_t bytes) -> std::size_t {
+    off = checked::round_up(off, 256u);
+    const std::size_t cur = off;
+    off = checked::add(off, bytes);
+    return cur;
+  };
+  const std::size_t vb = vid_elems * sizeof(float);
+  const std::size_t ab = aud_elems * sizeof(float);
+  const std::size_t o_x0_v = take(vb);
+  const std::size_t o_x0_a = take(ab);
+  const std::size_t o_uncond_v = need_uncond ? take(vb) : 0u;
+  const std::size_t o_uncond_a = need_uncond ? take(ab) : 0u;
+  const std::size_t o_slg_v = need_slg ? take(vb) : 0u;
+  const std::size_t o_slg_a = need_slg ? take(ab) : 0u;
+  const std::size_t o_saved_v = need_saved ? take(vb) : 0u;
+  const std::size_t o_saved_a = need_saved ? take(ab) : 0u;
+  const std::size_t o_mom_v = need_apg_mom ? take(vb) : 0u;
+  const std::size_t o_mom_a = need_apg_mom ? take(ab) : 0u;
+  const std::size_t o_prev_v = need_hist ? take(vb) : 0u;
+  const std::size_t o_prev_a = need_hist ? take(ab) : 0u;
+  const std::size_t o_mid_x_v = need_sub ? take(vb) : 0u;
+  const std::size_t o_mid_x_a = need_sub ? take(ab) : 0u;
+  const std::size_t o_mid_d_v = need_sub ? take(vb) : 0u;
+  const std::size_t o_mid_d_a = need_sub ? take(ab) : 0u;
+  const std::size_t o_g_scratch_v = need_g_scratch ? take(model::guidance::k_scratch_bytes) : 0u;
+  const std::size_t o_g_scratch_a = need_g_scratch ? take(model::guidance::k_scratch_bytes) : 0u;
+
+  const std::size_t total_scratch = checked::round_up(off, 256u);
+  if (scratch_arena.capacity() < total_scratch) scratch_arena.resize(total_scratch);
+
+  auto ptr_f32 = [&](std::size_t at, std::size_t bytes) -> float* {
+    return bytes > 0u ? reinterpret_cast<float*>(scratch_arena.at(at)) : nullptr;
+  };
+  auto* d_x0_v = ptr_f32(o_x0_v, vb);
+  auto* d_x0_a = ptr_f32(o_x0_a, ab);
+  auto* d_uncond_v = need_uncond ? ptr_f32(o_uncond_v, vb) : nullptr;
+  auto* d_uncond_a = need_uncond ? ptr_f32(o_uncond_a, ab) : nullptr;
+  auto* d_slg_v = need_slg ? ptr_f32(o_slg_v, vb) : nullptr;
+  auto* d_slg_a = need_slg ? ptr_f32(o_slg_a, ab) : nullptr;
+  auto* d_saved_v = need_saved ? ptr_f32(o_saved_v, vb) : nullptr;
+  auto* d_saved_a = need_saved ? ptr_f32(o_saved_a, ab) : nullptr;
+  auto* d_prev_v = need_hist ? ptr_f32(o_prev_v, vb) : nullptr;
+  auto* d_prev_a = need_hist ? ptr_f32(o_prev_a, ab) : nullptr;
+  auto* d_mid_x_v = need_sub ? ptr_f32(o_mid_x_v, vb) : nullptr;
+  auto* d_mid_x_a = need_sub ? ptr_f32(o_mid_x_a, ab) : nullptr;
+  auto* d_mid_d_v = need_sub ? ptr_f32(o_mid_d_v, vb) : nullptr;
+  auto* d_mid_d_a = need_sub ? ptr_f32(o_mid_d_a, ab) : nullptr;
+
+  model::guidance::Workspace ws_v{};
+  model::guidance::Workspace ws_a{};
+  if (need_g_scratch) {
+    ws_v.scratch = reinterpret_cast<double*>(scratch_arena.at(o_g_scratch_v));
+    ws_a.scratch = reinterpret_cast<double*>(scratch_arena.at(o_g_scratch_a));
+  }
+  if (need_apg_mom) {
+    ws_v.apg_momentum = ptr_f32(o_mom_v, vb);
+    ws_a.apg_momentum = ptr_f32(o_mom_a, ab);
+  }
+
+  const bool video_active_for_guidance = !req.video_all_locked && vid_elems > 0u;
+  const bool audio_active_for_guidance = !req.audio_all_locked && aud_elems > 0u;
+  const std::array<model::guidance::StreamLayout, 1> vid_stream = {{
+      {.offset = 0u,
+       .count = vid_elems,
+       .channels = req.vid_channels,
+       .spatial = req.vid_spatial,
+       .channels_last = false},
+  }};
+  const std::array<model::guidance::StreamLayout, 1> aud_stream = {{
+      {.offset = 0u,
+       .count = aud_elems,
+       .channels = req.aud_channels,
+       .spatial = req.aud_spatial,
+       .channels_last = true},
+  }};
+
+  auto rehold_locked = [&](float* v_buf, float* a_buf) {
+    if (req.d_mask_vid != nullptr && v_buf != nullptr) {
+      model::steps::mask_output(req.d_clean_vid, req.d_mask_vid, v_buf, vid_elems, stream);
+    }
+    if (req.d_mask_aud != nullptr && a_buf != nullptr && aud_elems > 0u) {
+      model::steps::mask_output(req.d_clean_aud, req.d_mask_aud, a_buf, aud_elems, stream);
+    }
+  };
+
+  if (req.mix_initial_latent) {
+    if (req.d_init_vid != nullptr && !req.video_all_locked) {
+      const float s0_v = req.sched.video_ts[0];
+      model::steps::linear(req.d_vid, req.d_init_vid, nullptr, nullptr, nullptr, vid_elems,
+                           {.c_x = s0_v, .w0 = 1.0f - s0_v}, stream);
+    }
+    if (req.d_init_aud != nullptr && aud_elems > 0u && !req.audio_all_locked) {
+      const float s0_a = req.sched.audio_ts[0];
+      model::steps::linear(req.d_aud, req.d_init_aud, nullptr, nullptr, nullptr, aud_elems,
+                           {.c_x = s0_a, .w0 = 1.0f - s0_a}, stream);
+    }
+  }
+  rehold_locked(req.d_vid, req.d_aud);
+
+  auto eval_branch_x0 = [&](const float* x_v, const float* x_a, float sigma_v, float sigma_a, EvalBranch branch,
+                            std::uint64_t skip_mask, float* out_v, float* out_a) {
+    const VelocityEval ev{
+        .x_vid = x_v,
+        .x_aud = x_a,
+        .v_vid_out = out_v,
+        .v_aud_out = out_a,
+        .sigma_v = sigma_v,
+        .sigma_a = sigma_a,
+        .branch = branch,
+        .skip_layer_mask = skip_mask,
+    };
+    eval_velocity(ev);
+    model::steps::velocity_to_x0(x_v, out_v, req.d_clean_vid, req.d_mask_vid, vid_elems, sigma_v, stream);
+    if (aud_elems > 0u) {
+      model::steps::velocity_to_x0(x_a, out_a, req.d_clean_aud, req.d_mask_aud, aud_elems, sigma_a, stream);
+    }
+  };
+
+  auto eval_x0 = [&](const float* x_v, const float* x_a, float sigma_v, float sigma_a, bool first_eval,
+                     float* out_v, float* out_a) {
+    const bool slg_on = req.guidance.slg_active(sigma_v, req.video_shift);
+    const EvalPassKind pass = pick_eval_pass(req.cfg_scale, slg_on);
+    switch (pass) {
+      case EvalPassKind::cond_only:
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::cond, 0u, out_v, out_a);
+        break;
+      case EvalPassKind::cond_and_uncond:
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::cond, 0u, out_v, out_a);
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::uncond, 0u, d_uncond_v, d_uncond_a);
+        if (video_active_for_guidance) {
+          model::guidance::apply_cfg_pipeline(gcfg, x_v, out_v, d_uncond_v, d_saved_v, req.cfg_scale, first_eval,
+                                              vid_stream, ws_v, stream);
+        }
+        if (audio_active_for_guidance) {
+          model::guidance::apply_cfg_pipeline(gcfg, x_a, out_a, d_uncond_a, d_saved_a, req.cfg_scale, first_eval,
+                                              aud_stream, ws_a, stream);
+        }
+        rehold_locked(out_v, out_a);
+        break;
+      case EvalPassKind::cond_and_slg:
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::cond, 0u, out_v, out_a);
+        if (video_active_for_guidance) {
+          CUDA_CHECK(cudaMemcpyAsync(d_saved_v, out_v, vb, cudaMemcpyDeviceToDevice, stream));
+        }
+        if (audio_active_for_guidance) {
+          CUDA_CHECK(cudaMemcpyAsync(d_saved_a, out_a, ab, cudaMemcpyDeviceToDevice, stream));
+        }
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::slg, req.guidance.slg_block_mask, d_slg_v, d_slg_a);
+        if (video_active_for_guidance) {
+          model::guidance::slg_combine(d_saved_v, d_slg_v, out_v, gcfg.slg_scale, gcfg.slg_rescale, 0u, vid_elems,
+                                       ws_v.scratch, stream);
+        }
+        if (audio_active_for_guidance) {
+          model::guidance::slg_combine(d_saved_a, d_slg_a, out_a, gcfg.slg_scale, gcfg.slg_rescale, 0u, aud_elems,
+                                       ws_a.scratch, stream);
+        }
+        rehold_locked(out_v, out_a);
+        break;
+      case EvalPassKind::cond_uncond_slg:
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::cond, 0u, out_v, out_a);
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::uncond, 0u, d_uncond_v, d_uncond_a);
+        if (video_active_for_guidance) {
+          model::guidance::apply_cfg_pipeline(gcfg, x_v, out_v, d_uncond_v, d_saved_v, req.cfg_scale, first_eval,
+                                              vid_stream, ws_v, stream);
+        }
+        if (audio_active_for_guidance) {
+          model::guidance::apply_cfg_pipeline(gcfg, x_a, out_a, d_uncond_a, d_saved_a, req.cfg_scale, first_eval,
+                                              aud_stream, ws_a, stream);
+        }
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::slg, req.guidance.slg_block_mask, d_slg_v, d_slg_a);
+        if (video_active_for_guidance) {
+          model::guidance::slg_combine(d_saved_v, d_slg_v, out_v, gcfg.slg_scale, gcfg.slg_rescale, 0u, vid_elems,
+                                       ws_v.scratch, stream);
+        }
+        if (audio_active_for_guidance) {
+          model::guidance::slg_combine(d_saved_a, d_slg_a, out_a, gcfg.slg_scale, gcfg.slg_rescale, 0u, aud_elems,
+                                       ws_a.scratch, stream);
+        }
+        rehold_locked(out_v, out_a);
+        break;
+    }
+  };
+
+  bool has_hist = false;
+  bool first_eval = true;
+  for (int step = 0; step < steps; ++step) {
+    throw_if_cancelled(req.cancel_flag);
+    const auto ts0 = std::chrono::steady_clock::now();
+
+    const float sv = req.sched.video_ts[static_cast<std::size_t>(step)];
+    const float sa = req.sched.audio_ts[static_cast<std::size_t>(step)];
+    eval_x0(req.d_vid, req.d_aud, sv, sa, first_eval, d_x0_v, d_x0_a);
+    first_eval = false;
+
+    const bool sub_v = model::has_substep(sampler, req.sched.video_ts, step);
+    const bool sub_a = (aud_elems > 0u) && model::has_substep(sampler, req.sched.audio_ts, step);
+    if (sub_v || sub_a) {
+      const float sm_v = sub_v ? model::substep_sigma(sampler, req.sched.video_ts, step) : sv;
+      const float sm_a = sub_a ? model::substep_sigma(sampler, req.sched.audio_ts, step) : sa;
+      CUDA_CHECK(cudaMemcpyAsync(d_mid_x_v, req.d_vid, vb, cudaMemcpyDeviceToDevice, stream));
+      if (sub_v) {
+        const model::StepCoeffs sc_v = model::substep_coeffs(sampler, req.sched.video_ts, step);
+        model::steps::linear(d_mid_x_v, d_x0_v, nullptr, nullptr, nullptr, vid_elems, sc_v, stream);
+      }
+      if (aud_elems > 0u) {
+        CUDA_CHECK(cudaMemcpyAsync(d_mid_x_a, req.d_aud, ab, cudaMemcpyDeviceToDevice, stream));
+        if (sub_a) {
+          const model::StepCoeffs sc_a = model::substep_coeffs(sampler, req.sched.audio_ts, step);
+          model::steps::linear(d_mid_x_a, d_x0_a, nullptr, nullptr, nullptr, aud_elems, sc_a, stream);
+        }
+      }
+      rehold_locked(d_mid_x_v, d_mid_x_a);
+
+      eval_x0(d_mid_x_v, d_mid_x_a, sm_v, sm_a, false, d_mid_d_v, d_mid_d_a);
+
+      const model::StepCoeffs cv = model::step_coeffs(sampler, req.sched.video_ts, step, req.video_shift);
+      model::steps::linear(req.d_vid, sub_v ? d_mid_d_v : d_x0_v, sub_v ? d_x0_v : nullptr, nullptr, nullptr,
+                           vid_elems, cv, stream);
+      if (aud_elems > 0u) {
+        const model::StepCoeffs ca = model::step_coeffs(sampler, req.sched.audio_ts, step, req.audio_shift);
+        model::steps::linear(req.d_aud, sub_a ? d_mid_d_a : d_x0_a, sub_a ? d_x0_a : nullptr, nullptr, nullptr,
+                             aud_elems, ca, stream);
+      }
+    } else {
+      const model::StepCoeffs cv = model::step_coeffs(sampler, req.sched.video_ts, step, req.video_shift);
+      model::steps::linear(req.d_vid, d_x0_v, has_hist ? d_prev_v : nullptr, nullptr, nullptr, vid_elems, cv, stream);
+      if (aud_elems > 0u) {
+        const model::StepCoeffs ca = model::step_coeffs(sampler, req.sched.audio_ts, step, req.audio_shift);
+        model::steps::linear(req.d_aud, d_x0_a, has_hist ? d_prev_a : nullptr, nullptr, nullptr, aud_elems, ca, stream);
+      }
+    }
+
+    rehold_locked(req.d_vid, req.d_aud);
+
+    if (need_hist && step + 1 < steps) {
+      CUDA_CHECK(cudaMemcpyAsync(d_prev_v, d_x0_v, vb, cudaMemcpyDeviceToDevice, stream));
+      if (aud_elems > 0u) {
+        CUDA_CHECK(cudaMemcpyAsync(d_prev_a, d_x0_a, ab, cudaMemcpyDeviceToDevice, stream));
+      }
+      has_hist = true;
+    }
+
+    if (on_step) {
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+      on_step(step, steps, ms);
+    }
   }
 }
 

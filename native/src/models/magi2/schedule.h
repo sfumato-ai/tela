@@ -127,31 +127,99 @@ inline float shift_sigma(float u, float shift) noexcept {
   return (shift * u) / (1.0f + (shift - 1.0f) * u);
 }
 
-inline Schedule dual_shift_steps(int steps, float video_shift = 7.0f, float audio_shift = 3.0f) {
-  if (steps < 1) {
-    throw std::invalid_argument("magi2 schedule: steps must be >= 1");
-  }
+inline Schedule build_schedule(int steps, std::span<const float> knots, float video_shift = 7.0f,
+                               float audio_shift = 3.0f, float denoise = 1.0f) {
   if (!std::isfinite(video_shift) || video_shift <= 0.0f || !std::isfinite(audio_shift) || audio_shift <= 0.0f) {
     throw std::invalid_argument("magi2 schedule: shifts must be positive and finite");
   }
+  if (!std::isfinite(denoise) || denoise <= 0.0f || denoise > 1.0f) {
+    throw std::invalid_argument("magi2 schedule: denoise must be finite and in (0, 1]");
+  }
+  std::vector<float> base_u;
+  if (!knots.empty()) {
+    if (knots.size() < 2u) throw std::invalid_argument("magi2 schedule: knots needs at least 2 entries");
+    base_u.assign(knots.begin(), knots.end());
+    for (float u : base_u) {
+      if (!std::isfinite(u) || u < 0.0f || u > 1.0f) {
+        throw std::invalid_argument("magi2 schedule: knots must be finite and in [0, 1]");
+      }
+    }
+    for (std::size_t i = 1; i < base_u.size(); ++i) {
+      if (!(base_u[i] < base_u[i - 1])) {
+        throw std::invalid_argument("magi2 schedule: knots must strictly decrease");
+      }
+    }
+  } else {
+    if (steps < 1) throw std::invalid_argument("magi2 schedule: steps must be >= 1");
+    base_u.resize(static_cast<std::size_t>(steps) + 1u);
+    for (int i = 0; i <= steps; ++i) {
+      base_u[static_cast<std::size_t>(i)] =
+          (i == steps) ? 0.0f : (1.0f - static_cast<float>(i) / static_cast<float>(steps));
+    }
+  }
+
+  std::vector<float> eff_u;
+  if (denoise >= 1.0f - 1e-6f) {
+    eff_u = std::move(base_u);
+  } else {
+    constexpr float k_snap_eps = 1e-4f;
+    const std::size_t last = base_u.size() - 1u;
+    std::size_t nearest = 0;
+    float best_dist = std::fabs(base_u[0] - denoise);
+    for (std::size_t i = 1; i < last; ++i) {
+      const float d = std::fabs(base_u[i] - denoise);
+      if (d < best_dist) {
+        best_dist = d;
+        nearest = i;
+      }
+    }
+    if (best_dist <= k_snap_eps) {
+      eff_u.assign(base_u.begin() + static_cast<std::ptrdiff_t>(nearest), base_u.end());
+    } else {
+      eff_u.reserve(base_u.size() + 1u);
+      eff_u.push_back(denoise);
+      for (float u : base_u) {
+        if (u < denoise) eff_u.push_back(u);
+      }
+      if (eff_u.size() < 2u) eff_u.push_back(0.0f);
+    }
+  }
+
   Schedule out;
-  out.video_ts.resize(static_cast<std::size_t>(steps) + 1);
-  out.audio_ts.resize(static_cast<std::size_t>(steps) + 1);
-  for (int i = 0; i <= steps; ++i) {
-    const float u = (i == steps) ? 0.0f : (1.0f - static_cast<float>(i) / static_cast<float>(steps));
-    out.video_ts[static_cast<std::size_t>(i)] = shift_sigma(u, video_shift);
-    out.audio_ts[static_cast<std::size_t>(i)] = shift_sigma(u, audio_shift);
+  out.video_ts.resize(eff_u.size());
+  out.audio_ts.resize(eff_u.size());
+  for (std::size_t i = 0; i < eff_u.size(); ++i) {
+    out.video_ts[i] = shift_sigma(eff_u[i], video_shift);
+    out.audio_ts[i] = shift_sigma(eff_u[i], audio_shift);
+  }
+  for (std::size_t i = 1; i < eff_u.size(); ++i) {
+    if (!(out.video_ts[i] < out.video_ts[i - 1]) || !(out.audio_ts[i] < out.audio_ts[i - 1])) {
+      throw std::invalid_argument("magi2 schedule: shifted schedule is not strictly decreasing");
+    }
+  }
+  return out;
+}
+
+inline Schedule dual_shift_steps(int steps, float video_shift = 7.0f, float audio_shift = 3.0f) {
+  return build_schedule(steps, {}, video_shift, audio_shift, 1.0f);
+}
+
+inline std::vector<float> step_video_times_masked(float t_step, int video_t,
+                                                  std::span<const std::uint8_t> pinned_lat_frames) {
+  if (video_t < 1) {
+    throw std::invalid_argument("magi2 schedule: video_t must be >= 1");
+  }
+  std::vector<float> out(static_cast<std::size_t>(video_t), t_step);
+  const std::size_t lim = std::min<std::size_t>(out.size(), pinned_lat_frames.size());
+  for (std::size_t t = 0; t < lim; ++t) {
+    if (pinned_lat_frames[t] != 0u) out[t] = 0.0f;
   }
   return out;
 }
 
 inline std::vector<float> step_video_times(float t_step, int video_t, bool has_first_frame) {
-  if (video_t < 1) {
-    throw std::invalid_argument("magi2 schedule: video_t must be >= 1");
-  }
-  std::vector<float> out(static_cast<std::size_t>(video_t), t_step);
-  if (has_first_frame) out[0] = 0.0f;
-  return out;
+  std::array<std::uint8_t, 1> pin0 = {static_cast<std::uint8_t>(has_first_frame ? 1u : 0u)};
+  return step_video_times_masked(t_step, video_t, pin0);
 }
 
 inline std::uint64_t stream_seed(std::int64_t seed, std::string_view stream) {

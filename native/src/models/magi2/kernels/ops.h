@@ -55,6 +55,11 @@ void ear_glu_silu_f32(const float* in, float* out, int rows, int dim, cudaStream
 
 void ear_interleaved_to_planar_f32(const float* src_tc, float* dst_ct, int frames, int channels, cudaStream_t stream);
 
+void ear_planar_to_interleaved_f32(const float* src_ct, float* dst_tc, int frames, int channels, cudaStream_t stream);
+
+void ear_norm_first_half_f32(const float* src_t2c, const float* mean, const float* std_dev, float* dst_tc, int steps,
+                             int dim, cudaStream_t stream);
+
 void rms_norm_f32_out(const __nv_bfloat16* x, const float* weight, int rows, int cols, float eps, float* out,
                       cudaStream_t stream);
 
@@ -73,7 +78,5 @@ void extract_moe_head_bf16(const __nv_bfloat16* x, __nv_bfloat16* head_out, int 
 
 void scatter_moe_head_bf16(const __nv_bfloat16* head_in, __nv_bfloat16* out, int rows, int num_heads, int d_head,
                            int head_idx, cudaStream_t stream);
-
-void euler_step_f32(float* x, const float* v, float dt, std::size_t count, cudaStream_t stream);
 
 }  // namespace tela::magi2::ops

@@ -659,10 +659,26 @@ scatter_moe_head_kernel(const ElemT* __restrict__ head_in, ElemT* __restrict__ o
 }
 
 __global__ void __launch_bounds__(k_block)
-euler_step_f32_kernel(float* __restrict__ x, const float* __restrict__ v, float dt, std::size_t count) {
+ear_planar_to_interleaved_kernel(const float* __restrict__ src_ct, float* __restrict__ dst_tc, int frames,
+                                 int channels) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  if (idx >= count) return;
-  x[idx] = fmaf(-dt, v[idx], x[idx]);
+  const std::size_t total = std::size_t(frames) * std::size_t(channels);
+  if (idx >= total) return;
+  const std::size_t f = idx / std::size_t(channels);
+  const std::size_t c = idx - f * std::size_t(channels);
+  dst_tc[idx] = src_ct[c * std::size_t(frames) + f];
+}
+
+__global__ void __launch_bounds__(k_block)
+ear_norm_first_half_kernel(const float* __restrict__ src_t2c, const float* __restrict__ mean,
+                           const float* __restrict__ std_dev, float* __restrict__ dst_tc, int steps, int dim) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(steps) * std::size_t(dim);
+  if (idx >= total) return;
+  const std::size_t t = idx / std::size_t(dim);
+  const std::size_t c = idx - t * std::size_t(dim);
+  const float x = src_t2c[t * (std::size_t(dim) * 2u) + c];
+  dst_tc[idx] = (x - mean[c]) / std_dev[c];
 }
 
 template <bool Scatter>
@@ -1007,10 +1023,29 @@ void scatter_moe_head_bf16(const __nv_bfloat16* head_in, __nv_bfloat16* out, int
   CUDA_CHECK(cudaGetLastError());
 }
 
-void euler_step_f32(float* x, const float* v, float dt, std::size_t count, cudaStream_t stream) {
-  if (count == 0) return;
-  TELA_CHECK(x != nullptr && v != nullptr, "magi2::ops::euler_step_f32: null pointer");
-  euler_step_f32_kernel<<<blocks_for(count, k_block), k_block, 0, stream>>>(x, v, dt, count);
+void ear_planar_to_interleaved_f32(const float* src_ct, float* dst_tc, int frames, int channels, cudaStream_t stream) {
+  if (frames == 0 || channels == 0) return;
+  TELA_CHECK(src_ct != nullptr && dst_tc != nullptr, "magi2::ops::ear_planar_to_interleaved_f32: null pointer");
+  TELA_CHECK(frames > 0 && channels > 0, "magi2::ops::ear_planar_to_interleaved_f32: invalid dims");
+  const std::size_t total = std::size_t(frames) * std::size_t(channels);
+  TELA_CHECK(!overlaps(src_ct, total * sizeof(float), dst_tc, total * sizeof(float)),
+             "magi2::ops::ear_planar_to_interleaved_f32: src and dst overlap");
+  ear_planar_to_interleaved_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(src_ct, dst_tc, frames,
+                                                                                       channels);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void ear_norm_first_half_f32(const float* src_t2c, const float* mean, const float* std_dev, float* dst_tc, int steps,
+                             int dim, cudaStream_t stream) {
+  if (steps == 0 || dim == 0) return;
+  TELA_CHECK(src_t2c != nullptr && mean != nullptr && std_dev != nullptr && dst_tc != nullptr,
+             "magi2::ops::ear_norm_first_half_f32: null pointer");
+  TELA_CHECK(steps > 0 && dim > 0, "magi2::ops::ear_norm_first_half_f32: invalid dims");
+  const std::size_t total = std::size_t(steps) * std::size_t(dim);
+  TELA_CHECK(!overlaps(src_t2c, total * 2u * sizeof(float), dst_tc, total * sizeof(float)),
+             "magi2::ops::ear_norm_first_half_f32: src and dst overlap");
+  ear_norm_first_half_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(src_t2c, mean, std_dev, dst_tc, steps,
+                                                                                 dim);
   CUDA_CHECK(cudaGetLastError());
 }
 

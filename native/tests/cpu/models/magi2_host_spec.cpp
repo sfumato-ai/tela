@@ -2,6 +2,7 @@
 #include "core/json.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "engine/options.h"
 #include "lora/types.h"
 #include "models/common/fit.h"
 #include "models/common/quant_meta.h"
@@ -1213,6 +1214,170 @@ void test_w3a8_config_and_stride_spec(const fs::path& dir) {
   std::printf("PASS magi2_host_spec: w3a8_int8 config validation + stride invariants ok\n");
 }
 
+void test_spec8_sampler_guidance_and_conditioning() {
+  std::array<int, m2::k_eval_pass_kind_count> hits{};
+  auto bump = [&](m2::EvalPassKind k) { ++hits[static_cast<std::size_t>(k)]; };
+  {
+    const m2::EvalPassKind p0 = m2::pick_eval_pass(1.0f, false);
+    const m2::EvalPassKind p1 = m2::pick_eval_pass(4.5f, false);
+    const m2::EvalPassKind p2 = m2::pick_eval_pass(1.0f, true);
+    const m2::EvalPassKind p3 = m2::pick_eval_pass(4.5f, true);
+    check::require(p0 == m2::EvalPassKind::cond_only, "cfg=1,slg=0 -> cond_only");
+    check::require(p1 == m2::EvalPassKind::cond_and_uncond, "cfg>1,slg=0 -> cond_and_uncond");
+    check::require(p2 == m2::EvalPassKind::cond_and_slg, "cfg=1,slg=1 -> cond_and_slg");
+    check::require(p3 == m2::EvalPassKind::cond_uncond_slg, "cfg>1,slg=1 -> cond_uncond_slg");
+    check::require(m2::pick_eval_pass(0.0f, false) == m2::EvalPassKind::cond_only, "cfg=0 -> cond_only");
+    bump(p0);
+    bump(p1);
+    bump(p2);
+    bump(p3);
+    for (std::size_t i = 0; i < m2::k_eval_pass_kind_count; ++i) {
+      check::require(hits[i] > 0, "every EvalPassKind must be covered");
+    }
+  }
+
+  for (const char* ok_s : {"euler", "res_2s", "dpmpp_2m"}) {
+    engine::Options o{};
+    o.sampler_name = ok_s;
+    o.has_explicit_sampler = true;
+    const m2::FamilyExtras ex = m2::parse_extras(o);
+    check::require((std::string_view(ok_s) == "euler" && ex.sampler == m2::SamplerKind::euler) ||
+                       (std::string_view(ok_s) == "res_2s" && ex.sampler == m2::SamplerKind::res_2s) ||
+                       (std::string_view(ok_s) == "dpmpp_2m" && ex.sampler == m2::SamplerKind::dpmpp_2m),
+                   "sampler enum mismatch");
+  }
+  for (const char* bad_s : {"lcm", "er_sde", "bogus"}) {
+    engine::Options o{};
+    o.sampler_name = bad_s;
+    o.has_explicit_sampler = true;
+    check::require(!check::error_of([&] { (void)m2::parse_extras(o); }).empty(),
+                   std::string("unsupported sampler must fail: ") + bad_s);
+  }
+
+  {
+    engine::Options o{};
+    o.extra = {"knots=1.0,0.6,0.2,0.0"};
+    const m2::FamilyExtras ex = m2::parse_extras(o);
+    check::require(ex.knots.size() == 4u, "4 knots parsed");
+    const m2::Schedule sc = m2::build_schedule(0, ex.knots, 7.0f, 3.0f, 1.0f);
+    check::require(sc.video_ts.size() == 4u && sc.audio_ts.size() == 4u, "dual-shifted knots size");
+    check::require(sc.video_ts[1] > sc.audio_ts[1], "shift_v=7 > shift_a=3 at interior knot");
+  }
+  for (const char* bad_k : {"knots=1.0", "knots=0.5,0.8,0.0", "knots=1.2,0.5,0.0", "knots=1.0,nan,0.0",
+                            "knots=1.0,0.5,-0.1"}) {
+    engine::Options o{};
+    o.extra = {bad_k};
+    check::require(!check::error_of([&] { (void)m2::parse_extras(o); }).empty(),
+                   std::string("bad knots must fail: ") + bad_k);
+  }
+
+  {
+    engine::Options o{};
+    o.extra = {"canvas=in.mp4", "denoise=0.6"};
+    const m2::FamilyExtras ex = m2::parse_extras(o);
+    check::require(std::fabs(ex.denoise - 0.6f) < 1e-6f, "denoise=0.6 with canvas");
+    const m2::Schedule sc = m2::build_schedule(10, {}, 7.0f, 3.0f, ex.denoise);
+    check::require(sc.video_ts.size() == 7u && sc.video_ts[0] < 1.0f && sc.audio_ts[0] < 1.0f,
+                   "denoise=0.6 truncates schedule prefix");
+  }
+  for (const char* bad_d : {"denoise=0", "denoise=-0.1", "denoise=1.1", "denoise=nan", "denoise=inf"}) {
+    engine::Options o{};
+    o.extra = {"canvas=in.mp4", bad_d};
+    check::require(!check::error_of([&] { (void)m2::parse_extras(o); }).empty(),
+                   std::string("bad denoise must fail: ") + bad_d);
+  }
+  {
+    engine::Options o{};
+    o.extra = {"denoise=0.6"};
+    check::require(!check::error_of([&] { (void)m2::parse_extras(o); }).empty(),
+                   "denoise < 1.0 without init latent must fail");
+  }
+
+  {
+    engine::Options o{};
+    o.cfg_scale = 4.0f;
+    o.has_explicit_cfg = true;
+    o.extra = {"guidance=tcfg,zero-star:zero-init,norm=0.75:pre", "slg=1,3..5:scale=2.5:range=0.05..0.35:rescale=0.5"};
+    const m2::FamilyExtras ex = m2::parse_extras(o);
+    check::require(ex.cfg_scale == 4.0f && ex.guidance.tcfg && ex.guidance.mode == m2::GuidanceMode::zero_star &&
+                       ex.guidance.zero_star_init_zero && ex.guidance.cfg_norm_pre &&
+                       std::fabs(ex.guidance.cfg_norm_strength - 0.75f) < 1e-6f,
+                   "guidance stages parsed");
+    const std::uint64_t want_mask = (1ULL << 1) | (1ULL << 3) | (1ULL << 4) | (1ULL << 5);
+    check::require(ex.guidance.slg_block_mask == want_mask && std::fabs(ex.guidance.slg_scale - 2.5f) < 1e-6f &&
+                       std::fabs(ex.guidance.slg_rescale - 0.5f) < 1e-6f,
+                   "slg parsed");
+    check::require(!check::error_of([&] { m2::validate_conditioning(ex, false, 4); }).empty(),
+                   "slg referencing layer >= num_layers must fail");
+    m2::validate_conditioning(ex, false, 6);
+  }
+  {
+    engine::Options o{};
+    o.extra = {"guidance=apg:0.5:4.0:0.25,norm=0.5:post"};
+    const m2::FamilyExtras ex = m2::parse_extras(o);
+    check::require(ex.guidance.mode == m2::GuidanceMode::apg && std::fabs(ex.guidance.apg_eta - 0.5f) < 1e-6f &&
+                       std::fabs(ex.guidance.apg_norm_threshold - 4.0f) < 1e-6f &&
+                       std::fabs(ex.guidance.apg_momentum - 0.25f) < 1e-6f && !ex.guidance.cfg_norm_pre,
+                   "apg + post norm parsed");
+  }
+
+  {
+    const std::vector<int> ok_pins = {4, 12};
+    const auto mask = m2::resolve_pin_mask(ok_pins, 21, 6, true, true);
+    check::require(mask[0] == 1 && mask[1] == 1 && mask[2] == 0 && mask[3] == 1 && mask[5] == 1, "pin mask layout");
+    const std::vector<int> oob_pins = {25};
+    check::require(!check::error_of([&] { (void)m2::resolve_pin_mask(oob_pins, 21, 6, false, false); }).empty(),
+                   "out-of-bounds pin must fail");
+    const std::vector<int> dup_lat_pins = {4, 5};
+    check::require(!check::error_of([&] { (void)m2::resolve_pin_mask(dup_lat_pins, 21, 6, false, false); }).empty(),
+                   "duplicate latent-frame pin must fail");
+    engine::Options dup_opt{};
+    dup_opt.extra = {"pins=4,4"};
+    check::require(!check::error_of([&] { (void)m2::parse_extras(dup_opt); }).empty(), "duplicate pin index fails");
+  }
+
+  {
+    engine::Options dub_ok{};
+    dub_ok.extra = {"dub=clip.mp4"};
+    const m2::FamilyExtras ex = m2::parse_extras(dub_ok);
+    check::require(ex.dub_video == fs::path("clip.mp4"), "dub video accepted");
+
+    for (const std::vector<std::string>& conflict : std::vector<std::vector<std::string>>{
+             {"dub=still.png"},
+             {"dub=still.jpg"},
+             {"dub=clip.mp4", "audio=none"},
+             {"dub=clip.mp4", "audio=voice.wav"},
+             {"dub=clip.mp4", "audio=forced"},
+             {"dub=clip.mp4", "canvas=other.mp4"},
+             {"dub=clip.mp4", "extend=other.mp4"},
+         }) {
+      engine::Options bad{};
+      bad.extra = conflict;
+      check::require(!check::error_of([&] { (void)m2::parse_extras(bad); }).empty(), "dub conflict must fail");
+    }
+  }
+
+  {
+    const m2::RefSpec r_match = m2::parse_ref_spec("hero.png:match");
+    check::require(r_match.fit_mode == m2::RefFitMode::match, "ref :match parsed");
+    const auto [mw, mh] = m2::fit_ref_size(1000, 1500, r_match.fit_mode, r_match.megapixels, 896, 512);
+    check::require(mw >= 32 && mh >= 32 && (mw % 16) == 0 && (mh % 16) == 0 && mh > mw,
+                   "ref :match portrait 16-px quantized");
+
+    const m2::RefSpec r_max = m2::parse_ref_spec("hero.png:max");
+    check::require(r_max.fit_mode == m2::RefFitMode::max, "ref :max parsed");
+    const auto [xw, xh] = m2::fit_ref_size(3840, 2160, r_max.fit_mode, r_max.megapixels, 896, 512);
+    check::require((xw % 16) == 0 && (xh % 16) == 0 && xw == 1280 && xh == 720, "ref :max 4K -> 1280x720");
+
+    const m2::RefSpec r_mp = m2::parse_ref_spec("hero.png:0.5mp");
+    check::require(r_mp.fit_mode == m2::RefFitMode::mp && std::fabs(r_mp.megapixels - 0.5) < 1e-6, "ref :0.5mp parsed");
+    const auto [pw, ph] = m2::fit_ref_size(1600, 900, r_mp.fit_mode, r_mp.megapixels, 896, 512);
+    check::require((pw % 16) == 0 && (ph % 16) == 0 && pw > ph, "ref :0.5mp 16-px quantized");
+  }
+
+  std::printf("PASS magi2_host_spec: spec8 sampler/guidance/conditioning + pick_eval_pass ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1227,5 +1392,6 @@ int main() {
     test_sidecarless_2d_router_and_override(tmp.dir);
     test_ref2v_prep_multimodal_prompt_and_perm();
     test_w3a8_config_and_stride_spec(tmp.dir);
+    test_spec8_sampler_guidance_and_conditioning();
   });
 }
