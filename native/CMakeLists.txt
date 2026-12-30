@@ -670,6 +670,7 @@ add_library(tela_magi2 STATIC
   src/models/magi2/dit_weights.cpp
   src/models/magi2/dit.cpp
   src/models/magi2/quantize.cpp
+  src/models/magi2/decode.cpp
   src/models/magi2/audio_vae.cpp
   src/models/magi2/turbo_vaed.cpp
   src/models/magi2/pipeline.cpp

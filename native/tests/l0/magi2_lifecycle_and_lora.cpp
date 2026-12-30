@@ -8,6 +8,8 @@
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
+#include "engine/engine_internal.h"
+#include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
@@ -710,6 +712,61 @@ void test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(const fs::path&
     require(rel_l2(s2_v, ref_v) <= 1e-4 && rel_l2(s2_a, ref_a) <= 1e-4,
             "consecutive streamed pass must match Tier-0 resident");
 
+    // Stream switch & destroy regression: RingKey must include stream_ptr so destroying s1
+    // before forwarding on s2 rebuilds Ring cleanly instead of recording on destroyed s1.
+    {
+      {
+        gpu::Stream s1(true);
+        stream_dit.forward(in.view(0.6f), s1);
+        CUDA_CHECK(cudaStreamSynchronize(s1));
+      }
+      gpu::Stream s2(true);
+      stream_dit.forward(in.view(0.6f), s2);
+      const auto [sw_v, sw_a] = download_outputs(in, cfg, s2);
+      require(rel_l2(sw_v, ref_v) <= 1e-4 && rel_l2(sw_a, ref_a) <= 1e-4,
+              "stream switch after destroying prior stream must match Tier-0 resident");
+    }
+
+    // Tight admission::Ledger::Budget VRAM ceiling step-down + explicit vram_budget_bytes clamp.
+    {
+      Dit capped_dit;
+      WeightLoadOptions lo_cap{};
+      lo_cap.vram_budget_bytes = std::size_t(0);
+      lo_cap.host_pin_budget_bytes = std::size_t(512) << 20;
+      capped_dit.load(base_ckpt, lo_cap, prof, stream);
+      const std::size_t slot_b = capped_dit.weights().stream_pieces().slot_bytes;
+      require(slot_b > 0u && capped_dit.weights().stream_pieces().copies.size() > 2u,
+              "tight-budget test requires > 2 streamed pieces");
+
+      const std::size_t scratch_need = capped_dit.scratch_bytes(in.total_rows, in.valid_rows, in.sizes, false);
+      const std::array<admission::Resource, 1> dev0_res{admission::Resource{admission::ResourceKind::device, 0}};
+      cuda::memory_ledger().refresh(cuda::observe_memory, false, dev0_res);
+      const auto dev_acct = cuda::memory_ledger().inspect(dev0_res[0]);
+      const std::size_t owned =
+          dev_acct.has_value() ? std::max(dev_acct->account.owned_bytes, dev_acct->account.observed_used_bytes) : 0u;
+      const std::size_t margin = std::min<std::size_t>(slot_b / 2u, std::size_t(4) << 20);
+      const std::size_t tight_cap = owned + scratch_need + 2u * slot_b + margin;
+      {
+        const admission::Ledger::Budget tight_vram(
+            cuda::memory_ledger(),
+            {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::device, 0}, 0, tight_cap}});
+        capped_dit.prepare_workspace(in.total_rows, in.valid_rows, in.sizes, false);
+        require(capped_dit.ring_bytes() == 2u * slot_b,
+                "prepare_workspace must step down ring_slots to min_slots=2 under tight Ledger VRAM cap");
+        capped_dit.forward(in.view(0.6f), stream);
+        const auto [cv, ca] = download_outputs(in, cfg, stream);
+        require(rel_l2(cv, ref_v) <= 1e-4 && rel_l2(ca, ref_a) <= 1e-4,
+                "tight Ledger VRAM cap forward must match Tier-0 resident");
+      }
+
+      // Explicit positive vram_budget_bytes must clamp ring slots to min_slots when budget is tight.
+      require(capped_dit.rebudget(slot_b, stream), "rebudget to explicit tight positive budget");
+      const std::size_t slot_b2 = capped_dit.weights().stream_pieces().slot_bytes;
+      require(slot_b2 > 0u && capped_dit.ring_bytes() == 2u * slot_b2,
+              "explicit positive vram_budget_bytes must clamp ring_bytes to min_slots=2");
+      capped_dit.release_all();
+    }
+
     stream_dit.free_vram(stream);
     (void)stream_dit.rebudget(std::size_t(1024) << 20, stream);
     stream_dit.forward(in.view(0.6f), stream);
@@ -802,6 +859,343 @@ void test_scenario8_spark_gqa_in_dit(const fs::path& base_ckpt, const Config& cf
   dit.release_all();
   std::printf("PASS scenario 8: Spark GQA inside Dit (v_rel_l2=%.4f, a_rel_l2=%.4f, mini scratch_30k=%.1f MiB, 0 leak)\n",
               v_err, a_err, double(sb_30k) / double(1u << 20));
+}
+
+void test_scenario9_all_layer_mm_and_split_merge_lora(const fs::path& base_ckpt, const Config& cfg,
+                                                      const fs::path& scratch, const gpu::Profile& prof,
+                                                      cudaStream_t stream) {
+  const std::vector<LoraDeltaSpec> full_loras = {
+      make_lora_spec("block.layers.0.attention.linear_qkv", 3, cfg.qkv_rows(), cfg.hidden, 8, 951),
+      make_lora_spec("block.layers.0.attention.linear_proj", 3, cfg.hidden, cfg.q_dim(), 8, 952),
+      make_lora_spec("block.layers.0.mlp.gate_up_proj", 3, 2 * cfg.intermediate_size, cfg.hidden, 8, 953),
+      make_lora_spec("block.layers.0.mlp.down_proj", 3, cfg.hidden, cfg.intermediate_size, 8, 954),
+      make_lora_spec("block.layers.1.mlp.split_linear", 1, cfg.split_merge_intermediate, cfg.hidden, 8, 955),
+      make_lora_spec("block.layers.1.mlp.merge_linear", 1, cfg.hidden, cfg.split_merge_intermediate, 8, 956),
+  };
+  const fs::path fused_ckpt = build_mini_dit_checkpoint(scratch / "fused_all_layers", cfg, &full_loras);
+  const fs::path lora_path = write_lora_file(scratch / "mini_all_layers.safetensors", full_loras, cfg);
+
+  DevInputs in = make_dev_inputs(cfg, 2, 2, 2, 4, 4, 0, stream);
+  WeightLoadOptions lo{};
+  lo.vram_budget_bytes = std::size_t(1024) << 20;
+
+  Dit base_dit;
+  base_dit.load(base_ckpt, lo, prof, stream);
+  base_dit.set_cuda_graph(plan::CudaGraph::on);
+  base_dit.forward(in.view(0.6f), stream);
+  const auto [base_v, base_a] = download_outputs(in, cfg, stream);
+
+  Dit fused_dit;
+  fused_dit.load(fused_ckpt, lo, prof, stream);
+  fused_dit.set_cuda_graph(plan::CudaGraph::off);
+  fused_dit.forward(in.view(0.6f), stream);
+  const auto [fused_v, fused_a] = download_outputs(in, cfg, stream);
+  const double base_dv = rel_l2(fused_v, base_v);
+  const double base_da = rel_l2(fused_a, base_a);
+  require(base_dv > 1e-3 && base_da > 1e-3,
+          "MM 3D + MoE split/merge LoRA must perturb both video and audio outputs");
+  fused_dit.release_all();
+
+  lora::File lf{};
+  lf.path = lora_path;
+  lf.strength = 1.0f;
+  lf.apply = lora::Apply::branch;
+  lf.sigma = lora::SigmaGate{0.3f, 0.9f};
+  lf.blocks.set(0);
+  lf.blocks.set(1);
+  base_dit.set_loras(std::span<const lora::File>(&lf, 1), stream);
+
+  base_dit.forward(in.view(0.6f), stream);
+  const auto [br_v, br_a] = download_outputs(in, cfg, stream);
+  const double ev = rel_l2(br_v, fused_v);
+  const double ea = rel_l2(br_a, fused_a);
+  require(ev <= 6e-3 && ea <= 6e-3 && ev < base_dv * 0.2 && ea < base_da * 0.2,
+          "MM 3D + split/merge LoRA branch parity mismatch: ev=" + std::to_string(ev) + " ea=" + std::to_string(ea) +
+              " (base_dv=" + std::to_string(base_dv) + " base_da=" + std::to_string(base_da) + ")");
+
+  const int caps_after = base_dit.graph_captures();
+  base_dit.forward(in.view(0.1f), stream);
+  const auto [off_v, off_a] = download_outputs(in, cfg, stream);
+  require(base_dit.graph_captures() == caps_after, "sigma gate off must replay without recapture");
+  require(rel_l2(off_v, base_v) <= 1e-4 && rel_l2(off_a, base_a) <= 1e-4, "out-of-window sigma must match base");
+
+  lf.blocks = lora::BlockMask{};
+  lf.blocks.set(0);
+  base_dit.set_loras(std::span<const lora::File>(&lf, 1), stream);
+  base_dit.forward(in.view(0.6f), stream);
+  const auto [mm_only_v, mm_only_a] = download_outputs(in, cfg, stream);
+  (void)mm_only_a;
+  require(rel_l2(mm_only_v, base_v) > 1e-3, "MM-only layer 0 LoRA must perturb output");
+  require(rel_l2(mm_only_v, br_v) > 1e-4, "layer 1 split/merge LoRA must contribute non-zero delta");
+  base_dit.release_all();
+
+  {
+    auto pipe = models::magi2::family().create();
+    engine::Options fo{};
+    fo.checkpoint = base_ckpt;
+    fo.device = 0;
+    lora::File fold_f{};
+    fold_f.path = lora_path;
+    fold_f.strength = 1.0f;
+    fold_f.apply = lora::Apply::fold;
+    fo.loras = {fold_f};
+    pipe->configure(fo, prof, stream, nullptr, nullptr);
+    pipe->release_vram(stream);
+  }
+  std::printf("PASS scenario 9: MM 3D (qkv/proj/gate_up/down) + MoE split/merge LoRA (ev=%.5f, ea=%.5f) + :fold note\n",
+              ev, ea);
+}
+
+void write_mini_turbo_vaed_ckpt(const fs::path& dir) {
+  fs::create_directories(dir);
+  struct St {
+    std::string name;
+    std::vector<std::int64_t> shape;
+    std::vector<float> vals;
+  };
+  std::vector<St> store;
+  std::uint64_t seq = 500;
+  auto add_conv = [&](const std::string& pfx, int co, int ci, int kt, int kh, int kw, bool is_3d) {
+    const std::size_t n = std::size_t(co) * ci * kt * kh * kw;
+    std::vector<float> w(n);
+    const std::uint64_t s = seq++;
+    for (std::size_t i = 0; i < n; ++i) w[i] = det_val(s, i, 0.02f);
+    std::vector<float> b(static_cast<std::size_t>(co), 0.0f);
+    const std::vector<std::int64_t> sh =
+        is_3d ? std::vector<std::int64_t>{co, ci, kt, kh, kw} : std::vector<std::int64_t>{co, ci, kh, kw};
+    store.push_back({pfx + ".weight", sh, std::move(w)});
+    store.push_back({pfx + ".bias", {co}, std::move(b)});
+  };
+  auto add_res = [&](const std::string& pfx, int ic, int oc) {
+    add_conv(pfx + ".conv1.conv", oc, ic, 3, 3, 3, true);
+    add_conv(pfx + ".conv2.conv", oc, oc, 3, 3, 3, true);
+    if (ic != oc) add_conv(pfx + ".conv_shortcut.conv", oc, ic, 1, 1, 1, true);
+  };
+
+  constexpr int c = 16;
+  add_conv("decoder.conv_in.conv", c, 48, 3, 3, 3, true);
+  add_res("decoder.mid_block.resnets.0", c, c);
+  const std::array<bool, 4> has_up = {true, true, true, false};
+  const std::array<bool, 4> has_t = {true, true, false, false};
+  for (int s = 0; s < 4; ++s) {
+    const std::string sp = "decoder.up_blocks." + std::to_string(s) + ".";
+    if (has_up[static_cast<std::size_t>(s)]) {
+      add_conv(sp + "upsamplers.0.resample.1", c, c, 1, 3, 3, false);
+      if (has_t[static_cast<std::size_t>(s)]) add_conv(sp + "upsamplers.0.time_conv.conv", c * 2, c, 3, 1, 1, true);
+    }
+    add_res(sp + "resnets.0", c, c);
+  }
+  add_conv("decoder.conv_out.conv", 12, c, 3, 3, 3, true);
+
+  std::vector<std::pair<std::string, TensorView>> views;
+  for (const St& t : store) {
+    views.push_back({t.name, TensorView{Dtype::f32, t.shape, reinterpret_cast<const std::byte*>(t.vals.data()),
+                                        t.vals.size() * sizeof(float)}});
+  }
+  write_safetensors(dir / "model.safetensors", views);
+  nlohmann::json cfg_j = {
+      {"decoder_causal", false},
+      {"first_chunk_size", 2},
+      {"step_size", 2},
+      {"resnet_norm_eps", 1e-6},
+      {"use_unpatchify", true},
+  };
+  const std::string text = cfg_j.dump(2) + "\n";
+  std::FILE* fp = os::open_file_write(dir / "config.json");
+  require(fp != nullptr && std::fwrite(text.data(), 1, text.size(), fp) == text.size() && std::fclose(fp) == 0,
+          "write mini TurboVAED config.json");
+}
+
+void write_mini_audio_vae_ckpt(const fs::path& ckpt_path, const fs::path& stats_path) {
+  struct St {
+    std::string name;
+    std::vector<std::int64_t> shape;
+    std::vector<float> vals;
+  };
+  std::vector<St> store;
+  std::uint64_t seq = 800;
+  auto push = [&](std::string name, std::vector<std::int64_t> shape, float fill_or_scale, bool constant = false) {
+    std::size_t n = 1;
+    for (std::int64_t d : shape) n *= static_cast<std::size_t>(d);
+    std::vector<float> v(n);
+    const std::uint64_t s = seq++;
+    for (std::size_t i = 0; i < n; ++i) v[i] = constant ? fill_or_scale : det_val(s, i, fill_or_scale);
+    store.push_back({std::move(name), std::move(shape), std::move(v)});
+  };
+  constexpr int dim = 64;
+  constexpr int ff_dim = 128;
+  const std::array<int, 6> widths = {4, 4, 4, 8, 8, 8};
+  const std::array<int, 5> strides = {8, 4, 4, 4, 2};
+
+  push("transformers.layers.0.pre_norm.gamma", {dim}, 1.0f, true);
+  push("transformers.layers.0.pre_norm.beta", {dim}, 0.0f, true);
+  push("transformers.layers.0.self_attn.to_qkv.weight", {3 * dim, dim}, 0.05f);
+  push("transformers.layers.0.self_attn.to_out.weight", {dim, dim}, 0.05f);
+  push("transformers.layers.0.ff_norm.gamma", {dim}, 1.0f, true);
+  push("transformers.layers.0.ff_norm.beta", {dim}, 0.0f, true);
+  push("transformers.layers.0.ff.ff.0.proj.weight", {2 * ff_dim, dim}, 0.05f);
+  push("transformers.layers.0.ff.ff.0.proj.bias", {2 * ff_dim}, 0.0f, true);
+  push("transformers.layers.0.ff.ff.2.weight", {dim, ff_dim}, 0.05f);
+  push("transformers.layers.0.ff.ff.2.bias", {dim}, 0.0f, true);
+
+  push("decoder.layers.0.weight_g", {widths[5], 1, 1}, 0.5f, true);
+  push("decoder.layers.0.weight_v", {widths[5], dim, 7}, 0.1f);
+  push("decoder.layers.0.bias", {widths[5]}, 0.0f, true);
+  for (int b = 0; b < 5; ++b) {
+    const std::string bp = "decoder.layers." + std::to_string(b + 1) + ".layers.";
+    const int ic = widths[static_cast<std::size_t>(5 - b)];
+    const int oc = widths[static_cast<std::size_t>(4 - b)];
+    const int st_val = strides[static_cast<std::size_t>(b)];
+    push(bp + "0.alpha", {ic}, 0.0f, true);
+    push(bp + "0.beta", {ic}, 0.0f, true);
+    push(bp + "1.weight_g", {ic, 1, 1}, 0.5f, true);
+    push(bp + "1.weight_v", {ic, oc, 2 * st_val}, 0.1f);
+    push(bp + "1.bias", {oc}, 0.0f, true);
+    for (int u = 0; u < 3; ++u) {
+      const std::string up = bp + std::to_string(2 + u) + ".layers.";
+      push(up + "0.alpha", {oc}, 0.0f, true);
+      push(up + "0.beta", {oc}, 0.0f, true);
+      push(up + "1.weight_g", {oc, 1, 1}, 0.3f, true);
+      push(up + "1.weight_v", {oc, oc, 7}, 0.1f);
+      push(up + "1.bias", {oc}, 0.0f, true);
+      push(up + "3.weight_g", {oc, 1, 1}, 0.3f, true);
+      push(up + "3.weight_v", {oc, oc, 1}, 0.1f);
+      push(up + "3.bias", {oc}, 0.0f, true);
+    }
+  }
+  push("decoder.layers.6.alpha", {widths[0]}, 0.0f, true);
+  push("decoder.layers.6.beta", {widths[0]}, 0.0f, true);
+  push("decoder.layers.7.weight_g", {2, 1, 1}, 0.3f, true);
+  push("decoder.layers.7.weight_v", {2, widths[0], 7}, 0.1f);
+
+  std::vector<std::pair<std::string, TensorView>> views;
+  for (const St& t : store) {
+    views.push_back({t.name, TensorView{Dtype::f32, t.shape, reinterpret_cast<const std::byte*>(t.vals.data()),
+                                        t.vals.size() * sizeof(float)}});
+  }
+  write_safetensors(ckpt_path, views);
+
+  std::vector<float> mean(dim, 0.0f);
+  std::vector<float> std_v(dim, 1.0f);
+  const std::vector<std::pair<std::string, TensorView>> sv = {
+      {"mean", TensorView{Dtype::f32, {dim}, reinterpret_cast<const std::byte*>(mean.data()), dim * sizeof(float)}},
+      {"std", TensorView{Dtype::f32, {dim}, reinterpret_cast<const std::byte*>(std_v.data()), dim * sizeof(float)}},
+  };
+  write_safetensors(stats_path, sv);
+}
+
+void test_scenario10_decode_latents_end_to_end(const fs::path& scratch) {
+  const fs::path tvae_dir = scratch / "mini_tvae";
+  write_mini_turbo_vaed_ckpt(tvae_dir);
+  const fs::path avae_path = scratch / "mini_avae.safetensors";
+  const fs::path astats_path = scratch / "mini_astats.safetensors";
+  write_mini_audio_vae_ckpt(avae_path, astats_path);
+
+  const fs::path lat_vid_path = scratch / "magi2_latent_2f.safetensors";
+  {
+    std::vector<float> vid(48u * 2u * 4u * 4u);
+    for (std::size_t i = 0; i < vid.size(); ++i) vid[i] = det_val(901, i, 0.5f);
+    std::vector<float> aud(1u * 8u * 64u);
+    for (std::size_t i = 0; i < aud.size(); ++i) aud[i] = det_val(902, i, 0.3f);
+    const std::vector<std::pair<std::string, TensorView>> tv = {
+        {"video", TensorView{Dtype::f32, {48, 2, 4, 4}, reinterpret_cast<const std::byte*>(vid.data()),
+                             vid.size() * sizeof(float)}},
+        {"audio", TensorView{Dtype::f32, {1, 8, 64}, reinterpret_cast<const std::byte*>(aud.data()),
+                             aud.size() * sizeof(float)}},
+    };
+    const std::vector<std::pair<std::string, std::string>> md = {
+        {"format", "tela_av_latent_v1"},
+        {"family", "magi2"},
+        {"tela", R"({"options":["fps=25"]})"},
+    };
+    write_safetensors(lat_vid_path, tv, md);
+  }
+
+  const fs::path lat_still_path = scratch / "magi2_latent_1f.safetensors";
+  {
+    std::vector<float> vid(48u * 1u * 4u * 4u);
+    for (std::size_t i = 0; i < vid.size(); ++i) vid[i] = det_val(903, i, 0.5f);
+    std::vector<float> aud(1u * 4u * 64u);
+    for (std::size_t i = 0; i < aud.size(); ++i) aud[i] = det_val(904, i, 0.3f);
+    const std::vector<std::pair<std::string, TensorView>> tv = {
+        {"video", TensorView{Dtype::f32, {48, 1, 4, 4}, reinterpret_cast<const std::byte*>(vid.data()),
+                             vid.size() * sizeof(float)}},
+        {"audio", TensorView{Dtype::f32, {1, 4, 64}, reinterpret_cast<const std::byte*>(aud.data()),
+                             aud.size() * sizeof(float)}},
+    };
+    const std::vector<std::pair<std::string, std::string>> md = {{"format", "tela_av_latent_v1"}, {"family", "magi2"}};
+    write_safetensors(lat_still_path, tv, md);
+  }
+
+  {
+    const fs::path bad_dir = scratch / "never_created_bad_device";
+    engine::DecodeBuild bad_dev{};
+    bad_dev.inputs = {{lat_still_path, -1}};
+    bad_dev.output = bad_dir / "out.png";
+    bad_dev.options = {"device=999", "turbo-vae=" + parse::utf8_from_path(tvae_dir / "model.safetensors")};
+    bool threw_device = false;
+    try {
+      (void)engine::decode_latents(bad_dev);
+    } catch (const parse::ValidationError& e) {
+      threw_device = (e.param == "device");
+    }
+    require(threw_device, "out-of-range device must throw ValidationError naming 'device'");
+    require(!fs::exists(bad_dir), "invalid device must fail before creating output directory");
+  }
+
+  const fs::path out_png = scratch / "decoded_still.png";
+  {
+    engine::DecodeBuild req{};
+    req.inputs = {{lat_still_path, -1}};
+    req.output = out_png;
+    req.options = {
+        "turbo-vae=" + parse::utf8_from_path(tvae_dir / "model.safetensors"),
+        "audio-vae=" + parse::utf8_from_path(avae_path),
+        "audio-latent-stats=" + parse::utf8_from_path(astats_path),
+    };
+    const engine::DecodeSummary sum = engine::decode_latents(req);
+    require(sum.family == "magi2" && sum.width == 64 && sum.height == 64 && sum.frames == 1 && !sum.has_audio,
+            "still .png decode with audio tensor present must skip AudioVae and report has_audio=false");
+    require(fs::is_regular_file(out_png) && fs::file_size(out_png) > 0u, "decoded .png must exist");
+  }
+
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const std::size_t vram_before = cuda::device_vram_info(0).free_bytes;
+
+  const bool has_ffmpeg = engine::find_media_tool("ffmpeg").has_value();
+  if (has_ffmpeg) {
+    const fs::path out_mp4 = scratch / "decoded_av.mp4";
+    engine::DecodeBuild req{};
+    req.inputs = {{lat_vid_path, -1}};
+    req.output = out_mp4;
+    req.options = {
+        "turbo-vae=" + parse::utf8_from_path(tvae_dir / "model.safetensors"),
+        "audio-vae=" + parse::utf8_from_path(avae_path),
+        "audio-latent-stats=" + parse::utf8_from_path(astats_path),
+    };
+    const engine::DecodeSummary sum = engine::decode_latents(req);
+    require(sum.family == "magi2" && sum.width == 64 && sum.height == 64 && sum.frames == 6 && sum.has_audio,
+            "25fps T=2 video+audio decode summary mismatch");
+    require(fs::is_regular_file(out_mp4) && fs::file_size(out_mp4) > 0u, "decoded .mp4 must exist");
+    const engine::ClipProbe pr = engine::probe_clip(out_mp4);
+    require(pr.width == 64 && pr.height == 64 && pr.has_audio && pr.audio_rate == 44100,
+            "probed decoded .mp4 geometry/audio mismatch");
+  } else {
+    engine::DecodeBuild req{};
+    req.inputs = {{lat_still_path, -1}};
+    req.output = scratch / "decoded_still_2.png";
+    req.options = {"turbo-vae=" + parse::utf8_from_path(tvae_dir / "model.safetensors")};
+    (void)engine::decode_latents(req);
+  }
+
+  CUDA_CHECK(cudaDeviceSynchronize());
+  cuda::memory_ledger().verify();
+  require(cuda::memory_ledger().snapshot().healthy, "memory ledger must stay healthy after decode_latents");
+  const std::size_t vram_after = cuda::device_vram_info(0).free_bytes;
+  const std::size_t vram_delta = (vram_before >= vram_after) ? (vram_before - vram_after) : (vram_after - vram_before);
+  require(vram_delta == 0u, "decode_latents must leak 0 B VRAM");
+  std::printf("PASS scenario 10: magi2 decode_latents end-to-end (png + mp4=%s, 64x64, 44.1kHz, 0 B leak)\n",
+              has_ffmpeg ? "verified" : "skipped-no-ffmpeg");
 }
 
 void run_measure_scratch(const fs::path& ckpt) {
@@ -962,5 +1356,7 @@ int main(int argc, char** argv) {
     test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(base_ckpt, tmp.dir, prof, stream);
     test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(base_ckpt, cfg, prof, stream);
     test_scenario8_spark_gqa_in_dit(base_ckpt, cfg, prof, stream);
+    test_scenario9_all_layer_mm_and_split_merge_lora(base_ckpt, cfg, tmp.dir, prof_int8, stream);
+    test_scenario10_decode_latents_end_to_end(tmp.dir);
   });
 }

@@ -99,6 +99,12 @@ inline double snap_frames(double frames) noexcept {
 
 inline constexpr int tail_frames(double fps) noexcept { return (fps == 25.0) ? 1 : 0; }
 
+inline int expected_audio_tokens(int video_t, double fps, int stride = k_vae_temporal_stride) noexcept {
+  const int tail = tail_frames(fps);
+  const double clip_sec = (1.0 + double(stride) * double(video_t - 1) + double(tail)) / fps;
+  return std::max(1, static_cast<int>(std::ceil(clip_sec * k_audio_sample_rate / k_audio_hop)));
+}
+
 inline LatentLengths latent_lengths(double seconds, double fps, int stride = k_vae_temporal_stride) {
   if (!std::isfinite(seconds) || seconds <= 0.0) {
     throw std::invalid_argument("magi2 schedule: duration must be positive and finite");
@@ -113,7 +119,7 @@ inline LatentLengths latent_lengths(double seconds, double fps, int stride = k_v
   const double snapped = snap_frames(seconds * fps);
   const int video_t = std::max(1, static_cast<int>(std::ceil((snapped - 1.0 - double(tail)) / double(stride))) + 1);
   const double clip_sec = (1.0 + double(stride) * double(video_t - 1) + double(tail)) / fps;
-  const int audio_a = std::max(1, static_cast<int>(std::ceil(clip_sec * k_audio_sample_rate / k_audio_hop)));
+  const int audio_a = expected_audio_tokens(video_t, fps, stride);
   return {video_t, audio_a, tail, clip_sec};
 }
 

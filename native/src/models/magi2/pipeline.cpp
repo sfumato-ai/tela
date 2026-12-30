@@ -18,6 +18,7 @@
 #include "models/common/fit.h"
 #include "models/magi2/audio_vae.h"
 #include "models/magi2/config.h"
+#include "models/magi2/decode.h"
 #include "models/magi2/dit.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/names.h"
@@ -58,26 +59,6 @@ using Clock = std::chrono::steady_clock;
 using engine::elapsed_ms;
 using engine::emit_progress;
 
-struct FamilyExtras {
-  fs::path video_vae;
-  fs::path turbo_vae;
-  fs::path audio_vae;
-  fs::path audio_latent_stats;
-  fs::path dit_config;
-  fs::path first_frame;
-  float shift = 7.0f;
-  float audio_shift = 3.0f;
-  float fps = 25.0f;
-  float seconds = 5.0f;
-  std::string resolution;
-  std::string aspect_ratio;
-  bool has_explicit_fps = false;
-  bool has_explicit_seconds = false;
-  bool enable_tier1 = true;
-  bool spark = false;
-  float spark_topk = 0.25f;
-};
-
 constexpr std::array<engine::OptionDef, 15> k_family_options = {{
     {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"turbo-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
@@ -95,82 +76,6 @@ constexpr std::array<engine::OptionDef, 15> k_family_options = {{
     {"spark", engine::OptionKind::flag, engine::HttpMode::allow},
     {"spark-topk", engine::OptionKind::number, engine::HttpMode::allow},
 }};
-
-FamilyExtras parse_extras(const engine::Options& opts) {
-  FamilyExtras ex{};
-  for (const std::string& raw : opts.extra) {
-    const parse::OptionPair pair = parse::split_pair(raw, true);
-    const std::string_view key = parse::trim(pair.key);
-    const std::string_view val = parse::trim(pair.value);
-    if (key == "video-vae" || key == "vae") {
-      ex.video_vae = parse::path_from_utf8(val);
-    } else if (key == "turbo-vae" || key == "turbo-vaed") {
-      ex.turbo_vae = parse::path_from_utf8(val);
-    } else if (key == "audio-vae" || key == "ear-vae") {
-      ex.audio_vae = parse::path_from_utf8(val);
-    } else if (key == "audio-latent-stats" || key == "audio-stats") {
-      ex.audio_latent_stats = parse::path_from_utf8(val);
-    } else if (key == "dit-config") {
-      ex.dit_config = parse::path_from_utf8(val);
-    } else if (key == "first-frame") {
-      parse_optional_media_path(key, val, ex.first_frame);
-    } else if (key == "shift") {
-      ex.shift = parse::number<float>("shift", val, val);
-    } else if (key == "audio-shift") {
-      ex.audio_shift = parse::number<float>("audio-shift", val, val);
-    } else if (key == "fps") {
-      ex.fps = parse::number<float>("fps", val, val);
-      ex.has_explicit_fps = true;
-    } else if (key == "seconds" || key == "duration") {
-      ex.seconds = parse::number<float>("seconds", val, val);
-      ex.has_explicit_seconds = true;
-    } else if (key == "resolution") {
-      ex.resolution = std::string(val);
-    } else if (key == "aspect-ratio") {
-      ex.aspect_ratio = std::string(val);
-    } else if (key == "tier1") {
-      ex.enable_tier1 = parse::toggle("tier1", val);
-    } else if (key == "spark") {
-      ex.spark = parse::toggle("spark", val);
-    } else if (key == "spark-topk") {
-      ex.spark_topk = parse::number<float>("spark-topk", val, val);
-    } else {
-      throw parse::ValidationError("magi2: unknown option '" + std::string(key) + "'", std::string(key));
-    }
-  }
-  if (!std::isfinite(ex.spark_topk) || ex.spark_topk <= 0.0f || ex.spark_topk > 1.0f) {
-    throw parse::ValidationError("magi2: spark-topk must be in (0, 1]", "spark-topk");
-  }
-  if (!std::isfinite(ex.shift) || ex.shift <= 0.0f) {
-    throw parse::ValidationError("magi2: shift must be positive and finite", "shift");
-  }
-  if (!std::isfinite(ex.audio_shift) || ex.audio_shift <= 0.0f) {
-    throw parse::ValidationError("magi2: audio-shift must be positive and finite", "audio-shift");
-  }
-  if (ex.fps != 12.5f && ex.fps != 25.0f) {
-    throw parse::ValidationError("magi2: fps must be 12.5 or 25.0", "fps");
-  }
-  if (!std::isfinite(ex.seconds) || ex.seconds <= 0.0f) {
-    throw parse::ValidationError("magi2: seconds must be positive and finite", "seconds");
-  }
-  if (!ex.resolution.empty() || !ex.aspect_ratio.empty()) {
-    const std::string res = ex.resolution.empty() ? "540p" : ex.resolution;
-    const std::string asp = ex.aspect_ratio.empty() ? "16:9" : ex.aspect_ratio;
-    if (!lookup_preset_size(res, asp).has_value()) {
-      throw parse::ValidationError("magi2: unsupported resolution/aspect-ratio preset (" + res + ", " + asp + ")",
-                                   "resolution");
-    }
-  }
-  if (!ex.audio_latent_stats.empty()) {
-    (void)validate_audio_latent_stats(ex.audio_latent_stats);
-  }
-  if (ex.audio_vae.empty() != ex.audio_latent_stats.empty()) {
-    throw parse::ValidationError(
-        "magi2: --audio-vae and --audio-latent-stats must be provided together",
-        ex.audio_vae.empty() ? "audio-vae" : "audio-latent-stats");
-  }
-  return ex;
-}
 
 engine::ModelSpec make_model_spec(const Config& cfg) noexcept {
   engine::ModelSpec s{};
@@ -221,6 +126,9 @@ void validate_options(const engine::Options& opts) {
 
 void run_quantize(const engine::Options& opts, const fs::path& out, engine::StreamHandle stream,
                   tela_progress_fn, void*) {
+  if (!opts.loras.empty()) {
+    throw parse::ValidationError("magi2 quantize: --lora baking is not yet supported", "lora");
+  }
   const FamilyExtras ex = parse_extras(opts);
   QuantizeOptions qopts{};
   qopts.device = opts.device;
@@ -373,8 +281,13 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
 
     if (!plan.loras.empty()) {
+      bool any_fold = false;
       std::vector<lora::File> check_loras = plan.loras;
-      for (lora::File& f : check_loras) f.apply = lora::Apply::branch;
+      for (lora::File& f : check_loras) {
+        if (f.apply == lora::Apply::fold) any_fold = true;
+        f.apply = lora::Apply::branch;
+      }
+      if (any_fold) log("magi2", "LoRA :fold requested; running as runtime :branch on MAGI-2");
       (void)lora::open(check_loras, lora_linears(plan.cfg), lora_key_ops());
     }
 
@@ -642,12 +555,6 @@ class Magi2Pipeline final : public engine::Pipeline {
     std::vector<float> ref_vid_rows_h;
     RefCoordSpecs ref_specs{};
     if (has_i2v || has_refs) {
-      if (extras_.video_vae.empty()) {
-        throw parse::ValidationError(
-            has_refs ? "magi2: R2V --ref requires --video-vae for reference image encoding"
-                     : "magi2: I2V requires --video-vae for first-frame encoding",
-            "video-vae");
-      }
       auto enc_vae = wan_vae::Encoder::load(extras_.video_vae, stream);
       struct VaeEncCleanup {
         wan_vae::Encoder* vae = nullptr;
@@ -928,41 +835,14 @@ class Magi2Pipeline final : public engine::Pipeline {
         }
       }
 
+      decode::VaeCleanup decode_guard{stream, &turbo_vae_, &audio_vae_, &codec_arena_, nullptr};
+
       if (need_video_dec) {
         if (!turbo_vae_) turbo_vae_ = tela::magi2::TurboVAED::load(extras_.turbo_vae, stream);
-        const int dec_frames = tela::magi2::TurboVAED::output_frames(lat_t);
-        const std::size_t out_floats = static_cast<std::size_t>(dec_frames) * 3u * req.height * req.width;
-        const std::size_t out_bytes = out_floats * sizeof(float);
-        const std::size_t ws_bytes = turbo_vae_->scratch_bytes(lat_t, lat_h, lat_w);
-        prepare_arena(codec_arena_, checked::round_up(out_bytes, 256u) + checked::round_up(ws_bytes, 256u));
-        auto* d_rgb_tchw = reinterpret_cast<float*>(codec_arena_.at(0));
-        void* d_ws = codec_arena_.at(checked::round_up(out_bytes, 256u));
-        nn::Ctx dctx = nn::Ctx::over(d_ws, ws_bytes, stream);
-        turbo_vae_->decode(dctx, d_vid_lat, lat_t, lat_h, lat_w, d_rgb_tchw, stream);
-        std::vector<float> rgb_tchw(out_floats);
-        stage.download(rgb_tchw.data(), d_rgb_tchw, out_bytes, stream);
-
-        const int total_frames = dec_frames + len.tail;
-        const std::size_t hw = static_cast<std::size_t>(req.height) * static_cast<std::size_t>(req.width);
-        res.frame_count = total_frames;
-        res.frames.resize(static_cast<std::size_t>(total_frames) * hw * 3u);
-        for (int f = 0; f < dec_frames; ++f) {
-          const float* src_f = rgb_tchw.data() + static_cast<std::size_t>(f) * 3u * hw;
-          std::uint8_t* dst_f = res.frames.data() + static_cast<std::size_t>(f) * hw * 3u;
-          for (std::size_t i = 0; i < hw; ++i) {
-            for (int c = 0; c < 3; ++c) {
-              const float v = std::clamp(src_f[static_cast<std::size_t>(c) * hw + i] * 0.5f + 0.5f, 0.0f, 1.0f);
-              dst_f[i * 3u + static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(std::lround(v * 255.0f));
-            }
-          }
-        }
-        for (int extra = 0; extra < len.tail; ++extra) {
-          const std::byte* last = reinterpret_cast<const std::byte*>(res.frames.data() +
-                                                                     static_cast<std::size_t>(dec_frames - 1) * hw * 3u);
-          std::byte* dst = reinterpret_cast<std::byte*>(res.frames.data() +
-                                                        static_cast<std::size_t>(dec_frames + extra) * hw * 3u);
-          std::memcpy(dst, last, hw * 3u);
-        }
+        decode::VideoFrames vid =
+            decode::video_latent(*turbo_vae_, d_vid_lat, lat_t, lat_h, lat_w, len.tail, codec_arena_, stage, stream);
+        res.frame_count = vid.frame_count;
+        res.frames = std::move(vid.frames);
         turbo_vae_->free_vram(stream);
         turbo_vae_.reset();
         codec_arena_.release();
@@ -972,26 +852,13 @@ class Magi2Pipeline final : public engine::Pipeline {
         if (!audio_vae_) {
           audio_vae_ = tela::magi2::AudioVae::load(extras_.audio_vae, extras_.audio_latent_stats, stream);
         }
-        const int samples = audio_vae_->config().output_samples(n_audio);
-        const std::size_t out_bytes = static_cast<std::size_t>(2) * samples * sizeof(float);
-        const std::size_t ws_bytes = audio_vae_->scratch_bytes(n_audio);
-        prepare_arena(codec_arena_, checked::round_up(out_bytes, 256u) + checked::round_up(ws_bytes, 256u));
-        auto* d_stereo = reinterpret_cast<float*>(codec_arena_.at(0));
-        void* d_ws = codec_arena_.at(checked::round_up(out_bytes, 256u));
-        nn::Ctx actx = nn::Ctx::over(d_ws, ws_bytes, stream);
-        audio_vae_->decode(actx, d_aud_lat, n_audio, d_stereo, stream);
-        std::vector<float> planar(static_cast<std::size_t>(2) * samples);
-        stage.download(planar.data(), d_stereo, out_bytes, stream);
         res.audio_rate = tela::magi2::AudioVae::k_sample_rate;
-        res.audio.resize(static_cast<std::size_t>(2) * samples);
-        for (int i = 0; i < samples; ++i) {
-          res.audio[static_cast<std::size_t>(i) * 2u + 0u] = planar[static_cast<std::size_t>(i)];
-          res.audio[static_cast<std::size_t>(i) * 2u + 1u] = planar[static_cast<std::size_t>(samples + i)];
-        }
+        res.audio = decode::audio_latent(*audio_vae_, d_aud_lat, n_audio, codec_arena_, stage, stream);
         audio_vae_->free_vram(stream);
         audio_vae_.reset();
         codec_arena_.release();
       }
+      decode_guard.dismiss();
       emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, 1, 1);
     }
 
@@ -1086,6 +953,7 @@ engine::Family family() {
   f.validate = &validate_options;
   f.create = +[]() -> std::unique_ptr<engine::Pipeline> { return std::make_unique<Magi2Pipeline>(); };
   f.quantize = &run_quantize;
+  f.decode_latents = &decode::latents;
   return f;
 }
 
