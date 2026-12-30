@@ -964,6 +964,21 @@ serve::RenderBackend CudaServeRuntime::make_backend() {
     return probe_model_in_roots(model, model_roots_);
   };
 
+  backend.resolve_family = [this](std::string_view model) -> const engine::Family* {
+    std::string def_m;
+    std::string def_fam;
+    {
+      std::lock_guard lk(meta_mu_);
+      def_m = active_model_;
+      if (startup_spec_.family && startup_spec_.family[0] != '\0') def_fam = startup_spec_.family;
+    }
+    const std::string low = ascii_lower(model);
+    if (model.empty() || low == "default" || low == "tela" || model == def_m) {
+      if (const engine::Family* f = find_family_by_name(def_fam)) return f;
+    }
+    return probe_family_in_roots(model, model_roots_);
+  };
+
   backend.vram_info = [this] { return query_vram_info(cfg_.device); };
   const bool want_preload = backend.preload_codecs;
   backend.residency = [this, want_preload]() -> serve::ResidencyInfo {
