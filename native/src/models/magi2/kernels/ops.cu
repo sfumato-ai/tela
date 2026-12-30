@@ -652,6 +652,24 @@ euler_step_f32_kernel(float* __restrict__ x, const float* __restrict__ v, float 
   x[idx] = fmaf(-dt, v[idx], x[idx]);
 }
 
+template <bool Scatter>
+void launch_apply_rope96_f32(const float* x, const float* rope, const std::int32_t* perm, __nv_bfloat16* out, int rows,
+                             int total_rows, int heads, int head_dim, const char* name, cudaStream_t stream) {
+  if (rows == 0) return;
+  TELA_CHECK(x != nullptr && rope != nullptr && out != nullptr && (!Scatter || perm != nullptr),
+             std::string(name) + ": null pointer");
+  TELA_CHECK(rows > 0 && total_rows > 0 && heads > 0 && head_dim >= k_rope_dim,
+             std::string(name) + ": invalid dimensions");
+  const std::size_t in_bytes = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(float);
+  const std::size_t out_bytes =
+      std::size_t(total_rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
+  TELA_CHECK(!overlaps(out, out_bytes, x, in_bytes), std::string(name) + ": x and out overlap");
+  const std::size_t total = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim - k_rope_half);
+  apply_rope96_kernel<float, Scatter><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+      x, rope, perm, out, rows, total_rows, heads, head_dim);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace
 
 void mhc_pre(const __nv_bfloat16* s, const float* h_logits, __nv_bfloat16* h_post, __nv_bfloat16* h_res,
@@ -734,33 +752,14 @@ void apply_rope96(const __nv_bfloat16* x, const float* rope, __nv_bfloat16* out,
 
 void apply_rope96_f32_to_bf16(const float* x, const float* rope, __nv_bfloat16* out, int rows, int heads, int head_dim,
                               cudaStream_t stream) {
-  if (rows == 0) return;
-  TELA_CHECK(x != nullptr && rope != nullptr && out != nullptr, "magi2::ops::apply_rope96_f32_to_bf16: null pointer");
-  TELA_CHECK(rows > 0 && heads > 0 && head_dim >= k_rope_dim,
-             "magi2::ops::apply_rope96_f32_to_bf16: invalid dimensions");
-  const std::size_t in_bytes = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(float);
-  const std::size_t out_bytes = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
-  TELA_CHECK(!overlaps(out, out_bytes, x, in_bytes), "magi2::ops::apply_rope96_f32_to_bf16: x and out overlap");
-  const std::size_t total = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim - k_rope_half);
-  apply_rope96_kernel<float, false><<<blocks_for(total, k_block), k_block, 0, stream>>>(
-      x, rope, nullptr, out, rows, rows, heads, head_dim);
-  CUDA_CHECK(cudaGetLastError());
+  launch_apply_rope96_f32<false>(x, rope, nullptr, out, rows, rows, heads, head_dim,
+                                 "magi2::ops::apply_rope96_f32_to_bf16", stream);
 }
 
 void apply_rope96_scatter_f32_to_bf16(const float* x, const float* rope, const std::int32_t* perm, __nv_bfloat16* out,
                                       int rows, int total_rows, int heads, int head_dim, cudaStream_t stream) {
-  if (rows == 0) return;
-  TELA_CHECK(x != nullptr && rope != nullptr && perm != nullptr && out != nullptr,
-             "magi2::ops::apply_rope96_scatter_f32_to_bf16: null pointer");
-  TELA_CHECK(rows > 0 && total_rows > 0 && heads > 0 && head_dim >= k_rope_dim,
-             "magi2::ops::apply_rope96_scatter_f32_to_bf16: invalid dimensions");
-  const std::size_t in_bytes = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(float);
-  const std::size_t out_bytes = std::size_t(total_rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
-  TELA_CHECK(!overlaps(out, out_bytes, x, in_bytes), "magi2::ops::apply_rope96_scatter_f32_to_bf16: x and out overlap");
-  const std::size_t total = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim - k_rope_half);
-  apply_rope96_kernel<float, true><<<blocks_for(total, k_block), k_block, 0, stream>>>(
-      x, rope, perm, out, rows, total_rows, heads, head_dim);
-  CUDA_CHECK(cudaGetLastError());
+  launch_apply_rope96_f32<true>(x, rope, perm, out, rows, total_rows, heads, head_dim,
+                                "magi2::ops::apply_rope96_scatter_f32_to_bf16", stream);
 }
 
 void overwrite_time_embed(__nv_bfloat16* hidden, const float* raw_t, int total_rows, int valid_rows, int width,

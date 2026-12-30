@@ -634,23 +634,27 @@ class Magi2Pipeline final : public engine::Pipeline {
       }
     };
 
+    const bool want_spark = extras_.spark && extras_.spark_topk > 0.0f && extras_.spark_topk < 1.0f;
     constexpr std::size_t k_work_headroom = std::size_t(512) << 20;
     for (int attempt = 0; attempt < 2; ++attempt) {
-      const std::size_t need_ws = dit_.workspace_bytes(total_rows, total_rows, sizes, extras_.spark);
-      const std::size_t have_ws = dit_.workspace_allocated_bytes();
-      const std::size_t delta_need = (need_ws > have_ws) ? (need_ws - have_ws) : 0u;
+      const std::size_t delta_need = dit_.workspace_growth_bytes(total_rows, total_rows, sizes, want_spark);
       if (delta_need == 0u) break;
       const auto vinfo = cuda::try_device_vram_info(device_);
-      const std::size_t cur_w = dit_.weights().vram_mapped_bytes();
+      const std::size_t cur_w = dit_.weights().summary().vram_bytes;
       if (!vinfo.has_value() || cur_w == 0u) break;
       const std::size_t required_free = checked::add(delta_need, k_work_headroom);
       if (vinfo->free_bytes >= required_free) break;
       const std::size_t deficit = required_free - vinfo->free_bytes;
       const std::size_t target = (cur_w > deficit) ? (cur_w - deficit) : 0u;
       if (!dit_.rebudget(target, stream)) break;
+      if (strict_fastpath_ && dit_.weights().summary().tier1_partial_pin) {
+        (void)dit_.rebudget(vram_budget_, stream);
+        throw std::runtime_error(
+            "magi2: --strict-fastpath rejected Tier-1 partial-pin spillover during workspace auto-rebudget");
+      }
     }
 
-    dit_.prepare_workspace(total_rows, total_rows, sizes, extras_.spark);
+    dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark);
     const Schedule sched = dual_shift_steps(req.steps, req.shift, req.audio_shift);
     std::vector<float> raw_t_h(static_cast<std::size_t>(total_rows), 0.0f);
     std::vector<double> step_ms;
@@ -728,9 +732,22 @@ class Magi2Pipeline final : public engine::Pipeline {
       emit_progress(fn, ctx, TELA_STAGE_DECODE_START, 0, 1);
       const bool need_video_dec = !extras_.turbo_vae.empty();
       const bool need_audio_dec = !extras_.audio_vae.empty() && !extras_.audio_latent_stats.empty();
-      if ((need_video_dec || need_audio_dec) && vram_budget_.has_value()) {
-        dit_.free_vram(stream);
-        is_parked_ = true;
+      if (need_video_dec || need_audio_dec) {
+        constexpr std::size_t k_decode_headroom_bytes = std::size_t(5) << 30;
+        std::size_t decode_need = k_decode_headroom_bytes;
+        if (need_video_dec) {
+          const int dec_frames = tela::magi2::TurboVAED::output_frames(lat_t);
+          const std::size_t est_out_bytes =
+              checked::mul(checked::mul(static_cast<std::size_t>(dec_frames) * 3u,
+                                        static_cast<std::size_t>(req.height) * static_cast<std::size_t>(req.width)),
+                           sizeof(float));
+          decode_need = std::max(decode_need, checked::mul(est_out_bytes, std::size_t(4)));
+        }
+        const auto vinfo = cuda::try_device_vram_info(device_);
+        if (vram_budget_.has_value() || !vinfo.has_value() || vinfo->free_bytes < decode_need) {
+          dit_.free_vram(stream);
+          is_parked_ = true;
+        }
       }
 
       if (need_video_dec) {

@@ -505,9 +505,13 @@ std::size_t Dit::ring_bytes() const noexcept {
   return checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
 }
 
-std::size_t Dit::workspace_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
-                                 bool spark_enabled) const {
-  return checked::add(scratch_bytes(total_rows, valid_rows, sizes, spark_enabled), ring_bytes());
+std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
+                                        bool spark_enabled) const {
+  const std::size_t need_s = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled);
+  const std::size_t need_r = ring_bytes();
+  const std::size_t ds = (need_s > scratch_arena_.capacity()) ? (need_s - scratch_arena_.capacity()) : 0u;
+  const std::size_t dr = (need_r > ring_arena_.capacity()) ? (need_r - ring_arena_.capacity()) : 0u;
+  return checked::add(ds, dr);
 }
 
 void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled) {

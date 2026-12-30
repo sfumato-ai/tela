@@ -604,6 +604,20 @@ void test_time_patch_gate_permute_oracle(const GpuContext& ctx) {
   d_sbuf.check_guards("scatter.sbuf");
   const auto g_sbuf = d_sbuf.download();
   TELA_TEST_CHECK(std::memcmp(g_sbuf.data(), h_attn.data(), h_attn.size() * sizeof(__nv_bfloat16)) == 0);
+
+  // Two-chunk partial-slice scatter (rows < dst_rows) MUST reproduce the full scatter bit-identically.
+  const int part1 = rows / 2;
+  const int part2 = rows - part1;
+  auto d_sbuf_chunked = DeviceArray<__nv_bfloat16>::guarded(h_attn.size(), 4096);
+  d_sbuf_chunked.poison_nan();
+  tela::magi2::ops::scatter_rows_bf16(d_pbuf.get(), d_perm.get(), d_sbuf_chunked.get(), part1, rows, heads * hd,
+                                      ctx.stream.get());
+  tela::magi2::ops::scatter_rows_bf16(d_pbuf.get() + std::size_t(part1) * heads * hd, d_perm.get() + part1,
+                                      d_sbuf_chunked.get(), part2, rows, heads * hd, ctx.stream.get());
+  ctx.sync();
+  d_sbuf_chunked.check_guards("scatter.sbuf_chunked");
+  const auto g_sbuf_chunked = d_sbuf_chunked.download();
+  TELA_TEST_CHECK(std::memcmp(g_sbuf_chunked.data(), h_attn.data(), h_attn.size() * sizeof(__nv_bfloat16)) == 0);
   std::printf("mul_attn_gate & modality_permute/unpermute/scatter: PASS (roundtrip memcmp==0)\n");
 
   verify_graph_capture_parity(

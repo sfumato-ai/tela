@@ -747,6 +747,18 @@ void test_scenario8_spark_gqa_in_dit(const fs::path& base_ckpt, const Config& cf
   require(sb_30k_spark > 0u && sb_30k_spark <= (std::size_t(512) << 20),
           "mini Dit Spark scratch_bytes(30680) must stay tightly bounded");
 
+  // Regression check: oversized scratch_arena_ must NOT mask ring_arena_ growth in workspace_growth_bytes().
+  dit.prepare_workspace(8192, 8192, {8000, 96, 96}, false);
+  const std::size_t oversized_scratch = dit.scratch_bytes(8192, 8192, {8000, 96, 96}, false);
+  require(dit.rebudget(std::size_t{0}, stream), "rebudget(0) must switch mini Dit to streamed ring");
+  const std::size_t small_streamed_scratch = dit.scratch_bytes(224, 224, {192, 16, 16}, false);
+  require(oversized_scratch >= small_streamed_scratch, "test setup requires scratch_arena_ >= small streamed scratch");
+  const std::size_t expected_ring = dit.ring_bytes();
+  require(expected_ring > 0u, "streamed mini Dit must require non-zero ring_bytes()");
+  const std::size_t growth_small = dit.workspace_growth_bytes(224, 224, {192, 16, 16}, false);
+  require(growth_small == expected_ring,
+          "workspace_growth_bytes must report full ring_bytes() even when scratch_arena_ is oversized");
+
   dit.free_vram(stream);
   require(dit.vram_bytes() == 0u, "Spark Dit free_vram must release spark_perm_arena_ and all VRAM");
   dit.release_all();
