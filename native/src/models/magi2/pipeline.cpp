@@ -6,9 +6,7 @@
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/cuda_raii.h"
-#include "core/json.h"
 #include "core/log.h"
-#include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
@@ -20,6 +18,7 @@
 #include "models/common/fit.h"
 #include "models/magi2/audio_vae.h"
 #include "models/magi2/config.h"
+#include "models/magi2/decode.h"
 #include "models/magi2/dit.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/names.h"
@@ -60,26 +59,6 @@ using Clock = std::chrono::steady_clock;
 using engine::elapsed_ms;
 using engine::emit_progress;
 
-struct FamilyExtras {
-  fs::path video_vae;
-  fs::path turbo_vae;
-  fs::path audio_vae;
-  fs::path audio_latent_stats;
-  fs::path dit_config;
-  fs::path first_frame;
-  float shift = 7.0f;
-  float audio_shift = 3.0f;
-  float fps = 25.0f;
-  float seconds = 5.0f;
-  std::string resolution;
-  std::string aspect_ratio;
-  bool has_explicit_fps = false;
-  bool has_explicit_seconds = false;
-  bool enable_tier1 = true;
-  bool spark = false;
-  float spark_topk = 0.25f;
-};
-
 constexpr std::array<engine::OptionDef, 15> k_family_options = {{
     {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"turbo-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
@@ -97,82 +76,6 @@ constexpr std::array<engine::OptionDef, 15> k_family_options = {{
     {"spark", engine::OptionKind::flag, engine::HttpMode::allow},
     {"spark-topk", engine::OptionKind::number, engine::HttpMode::allow},
 }};
-
-FamilyExtras parse_extras(const engine::Options& opts) {
-  FamilyExtras ex{};
-  for (const std::string& raw : opts.extra) {
-    const parse::OptionPair pair = parse::split_pair(raw, true);
-    const std::string_view key = parse::trim(pair.key);
-    const std::string_view val = parse::trim(pair.value);
-    if (key == "video-vae" || key == "vae") {
-      ex.video_vae = parse::path_from_utf8(val);
-    } else if (key == "turbo-vae" || key == "turbo-vaed") {
-      ex.turbo_vae = parse::path_from_utf8(val);
-    } else if (key == "audio-vae" || key == "ear-vae") {
-      ex.audio_vae = parse::path_from_utf8(val);
-    } else if (key == "audio-latent-stats" || key == "audio-stats") {
-      ex.audio_latent_stats = parse::path_from_utf8(val);
-    } else if (key == "dit-config") {
-      ex.dit_config = parse::path_from_utf8(val);
-    } else if (key == "first-frame") {
-      parse_optional_media_path(key, val, ex.first_frame);
-    } else if (key == "shift") {
-      ex.shift = parse::number<float>("shift", val, val);
-    } else if (key == "audio-shift") {
-      ex.audio_shift = parse::number<float>("audio-shift", val, val);
-    } else if (key == "fps") {
-      ex.fps = parse::number<float>("fps", val, val);
-      ex.has_explicit_fps = true;
-    } else if (key == "seconds" || key == "duration") {
-      ex.seconds = parse::number<float>("seconds", val, val);
-      ex.has_explicit_seconds = true;
-    } else if (key == "resolution") {
-      ex.resolution = std::string(val);
-    } else if (key == "aspect-ratio") {
-      ex.aspect_ratio = std::string(val);
-    } else if (key == "tier1") {
-      ex.enable_tier1 = parse::toggle("tier1", val);
-    } else if (key == "spark") {
-      ex.spark = parse::toggle("spark", val);
-    } else if (key == "spark-topk") {
-      ex.spark_topk = parse::number<float>("spark-topk", val, val);
-    } else {
-      throw parse::ValidationError("magi2: unknown option '" + std::string(key) + "'", std::string(key));
-    }
-  }
-  if (!std::isfinite(ex.spark_topk) || ex.spark_topk <= 0.0f || ex.spark_topk > 1.0f) {
-    throw parse::ValidationError("magi2: spark-topk must be in (0, 1]", "spark-topk");
-  }
-  if (!std::isfinite(ex.shift) || ex.shift <= 0.0f) {
-    throw parse::ValidationError("magi2: shift must be positive and finite", "shift");
-  }
-  if (!std::isfinite(ex.audio_shift) || ex.audio_shift <= 0.0f) {
-    throw parse::ValidationError("magi2: audio-shift must be positive and finite", "audio-shift");
-  }
-  if (ex.fps != 12.5f && ex.fps != 25.0f) {
-    throw parse::ValidationError("magi2: fps must be 12.5 or 25.0", "fps");
-  }
-  if (!std::isfinite(ex.seconds) || ex.seconds <= 0.0f) {
-    throw parse::ValidationError("magi2: seconds must be positive and finite", "seconds");
-  }
-  if (!ex.resolution.empty() || !ex.aspect_ratio.empty()) {
-    const std::string res = ex.resolution.empty() ? "540p" : ex.resolution;
-    const std::string asp = ex.aspect_ratio.empty() ? "16:9" : ex.aspect_ratio;
-    if (!lookup_preset_size(res, asp).has_value()) {
-      throw parse::ValidationError("magi2: unsupported resolution/aspect-ratio preset (" + res + ", " + asp + ")",
-                                   "resolution");
-    }
-  }
-  if (!ex.audio_latent_stats.empty()) {
-    (void)validate_audio_latent_stats(ex.audio_latent_stats);
-  }
-  if (ex.audio_vae.empty() != ex.audio_latent_stats.empty()) {
-    throw parse::ValidationError(
-        "magi2: --audio-vae and --audio-latent-stats must be provided together",
-        ex.audio_vae.empty() ? "audio-vae" : "audio-latent-stats");
-  }
-  return ex;
-}
 
 engine::ModelSpec make_model_spec(const Config& cfg) noexcept {
   engine::ModelSpec s{};
@@ -281,306 +184,6 @@ struct ConfigurePlan {
 
 void prepare_arena(Arena& arena, std::size_t bytes) {
   if (arena.capacity() < bytes) arena.resize(bytes);
-}
-
-struct DecodedVideo {
-  std::vector<std::uint8_t> frames;
-  int frame_count = 0;
-  int width = 0;
-  int height = 0;
-};
-
-DecodedVideo decode_video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, int lat_t, int lat_h, int lat_w,
-                                 int tail, Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream) {
-  const int height = lat_h * k_vae_spatial_stride;
-  const int width = lat_w * k_vae_spatial_stride;
-  const int dec_frames = tela::magi2::TurboVAED::output_frames(lat_t);
-  const std::size_t hw = checked::mul(std::size_t(height), std::size_t(width));
-  const std::size_t out_floats = checked::mul(checked::mul(std::size_t(dec_frames), std::size_t(3)), hw);
-  const std::size_t out_bytes = checked::mul(out_floats, sizeof(float));
-  const std::size_t ws_bytes = vae.scratch_bytes(lat_t, lat_h, lat_w);
-  const std::size_t o_ws = checked::round_up(out_bytes, 256u);
-  prepare_arena(codec_arena, checked::add(o_ws, checked::round_up(ws_bytes, 256u)));
-
-  auto* d_rgb_tchw = reinterpret_cast<float*>(codec_arena.at(0));
-  void* d_ws = codec_arena.at(o_ws);
-  nn::Ctx dctx = nn::Ctx::over(d_ws, ws_bytes, stream);
-  vae.decode(dctx, d_vid_lat, lat_t, lat_h, lat_w, d_rgb_tchw, stream);
-  std::vector<float> rgb_tchw(out_floats);
-  stage.download(rgb_tchw.data(), d_rgb_tchw, out_bytes, stream);
-
-  const int total_frames = dec_frames + tail;
-  DecodedVideo out{};
-  out.frame_count = total_frames;
-  out.width = width;
-  out.height = height;
-  out.frames.resize(checked::mul(checked::mul(std::size_t(total_frames), hw), std::size_t(3)));
-  for (int f = 0; f < dec_frames; ++f) {
-    const float* src_f = rgb_tchw.data() + static_cast<std::size_t>(f) * 3u * hw;
-    std::uint8_t* dst_f = out.frames.data() + static_cast<std::size_t>(f) * hw * 3u;
-    for (std::size_t i = 0; i < hw; ++i) {
-      for (int c = 0; c < 3; ++c) {
-        const float v = std::clamp(src_f[static_cast<std::size_t>(c) * hw + i] * 0.5f + 0.5f, 0.0f, 1.0f);
-        dst_f[i * 3u + static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(std::lround(v * 255.0f));
-      }
-    }
-  }
-  for (int extra = 0; extra < tail; ++extra) {
-    const std::byte* last = reinterpret_cast<const std::byte*>(out.frames.data() +
-                                                               static_cast<std::size_t>(dec_frames - 1) * hw * 3u);
-    std::byte* dst = reinterpret_cast<std::byte*>(out.frames.data() +
-                                                  static_cast<std::size_t>(dec_frames + extra) * hw * 3u);
-    std::memcpy(dst, last, hw * 3u);
-  }
-  return out;
-}
-
-std::vector<float> decode_audio_latent(tela::magi2::AudioVae& vae, const float* d_aud_lat, int n_audio,
-                                       Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream) {
-  const int samples = vae.config().output_samples(n_audio);
-  const std::size_t out_floats = checked::mul(std::size_t(2), std::size_t(samples));
-  const std::size_t out_bytes = checked::mul(out_floats, sizeof(float));
-  const std::size_t ws_bytes = vae.scratch_bytes(n_audio);
-  const std::size_t o_ws = checked::round_up(out_bytes, 256u);
-  prepare_arena(codec_arena, checked::add(o_ws, checked::round_up(ws_bytes, 256u)));
-
-  auto* d_stereo = reinterpret_cast<float*>(codec_arena.at(0));
-  void* d_ws = codec_arena.at(o_ws);
-  nn::Ctx actx = nn::Ctx::over(d_ws, ws_bytes, stream);
-  vae.decode(actx, d_aud_lat, n_audio, d_stereo, stream);
-  std::vector<float> planar(out_floats);
-  stage.download(planar.data(), d_stereo, out_bytes, stream);
-
-  std::vector<float> interleaved(out_floats);
-  for (int i = 0; i < samples; ++i) {
-    interleaved[static_cast<std::size_t>(i) * 2u + 0u] = planar[static_cast<std::size_t>(i)];
-    interleaved[static_cast<std::size_t>(i) * 2u + 1u] = planar[static_cast<std::size_t>(samples + i)];
-  }
-  return interleaved;
-}
-
-enum class DecodeOutKind : std::uint8_t { image, video };
-
-DecodeOutKind classify_decode_output(const fs::path& output) {
-  const std::string ext = parse::ascii_lower(parse::utf8_from_path(output.extension()));
-  if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp") return DecodeOutKind::image;
-  if (ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm" || ext == ".avi") return DecodeOutKind::video;
-  throw parse::ValidationError(
-      "magi2 decode: unsupported output extension '" + ext +
-          "' (expected .mp4/.mov/.mkv/.webm/.avi or .png/.jpg/.webp)",
-      "output");
-}
-
-float resolve_decode_fps(const FamilyExtras& extras, const Safetensors& st, int lat_t, int n_audio) {
-  if (extras.has_explicit_fps) return extras.fps;
-  if (const auto it = st.metadata().find("tela"); it != st.metadata().end() && !it->second.empty()) {
-    try {
-      const nlohmann::json j = parse::json_checked(it->second, std::size_t(4) << 20);
-      if (j.is_object() && j.contains("options") && j["options"].is_array()) {
-        for (const auto& item : j["options"]) {
-          if (!item.is_string()) continue;
-          const parse::OptionPair p = parse::split_pair(item.get<std::string>(), true);
-          if (parse::trim(p.key) != "fps") continue;
-          const float v = parse::number<float>("fps", p.value, parse::trim(p.value));
-          if (v == 12.5f || v == 25.0f) return v;
-        }
-      }
-    } catch (...) {
-    }
-  }
-  if (n_audio > 0) {
-    const double frames = static_cast<double>(1 + k_vae_temporal_stride * (lat_t - 1));
-    return (static_cast<double>(n_audio) / frames > 2.5) ? 12.5f : 25.0f;
-  }
-  return 25.0f;
-}
-
-engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
-  const auto t0 = Clock::now();
-  if (req.inputs.empty()) {
-    throw parse::ValidationError("magi2 decode: at least one latent .safetensors input is required", "inputs");
-  }
-  if (req.inputs.size() != 1u) {
-    throw parse::ValidationError("magi2 decode: multi-segment latent stitching is not yet supported", "inputs");
-  }
-  if (req.output.empty()) {
-    throw parse::ValidationError("magi2 decode: -o <output> is required", "output");
-  }
-  if (req.inputs[0].overlap_frames >= 0) {
-    throw parse::ValidationError("magi2 decode: :overlap= is not supported", "overlap");
-  }
-
-  const DecodeOutKind out_kind = classify_decode_output(req.output);
-  if (out_kind == DecodeOutKind::video) engine::validate_video_encode(req.video_encode);
-
-  std::vector<std::string_view> opt_views(req.options.begin(), req.options.end());
-  const engine::Options opts = engine::parse_with_auto_preset(opt_views, {}, false);
-  const FamilyExtras extras = parse_extras(opts);
-  if (extras.turbo_vae.empty()) {
-    throw parse::ValidationError("magi2 decode: --turbo-vae is required", "turbo-vae");
-  }
-  engine::check_file(extras.turbo_vae, "turbo-vae");
-  if (!extras.audio_vae.empty()) {
-    engine::check_file(extras.audio_vae, "audio-vae");
-    engine::check_file(extras.audio_latent_stats, "audio-latent-stats");
-  }
-
-  engine::check_file(req.inputs[0].path, "decode");
-  const Safetensors st(req.inputs[0].path);
-  if (!st.has("video")) {
-    throw parse::ValidationError("magi2 decode: latent file is missing required 'video' tensor", "inputs");
-  }
-  const TensorView& vtv = st.at("video");
-  if (vtv.dtype != Dtype::f32 || vtv.shape.size() != 4u || vtv.shape[0] != 48 || vtv.shape[1] < 1 ||
-      vtv.shape[2] < 1 || vtv.shape[3] < 1) {
-    throw parse::ValidationError("magi2 decode: 'video' tensor must be F32 [48, T, H, W] with T,H,W >= 1", "inputs");
-  }
-  const int lat_t = static_cast<int>(vtv.shape[1]);
-  const int lat_h = static_cast<int>(vtv.shape[2]);
-  const int lat_w = static_cast<int>(vtv.shape[3]);
-  const std::size_t vid_elems =
-      checked::mul(checked::mul(std::size_t(48), std::size_t(lat_t)), checked::mul(std::size_t(lat_h), std::size_t(lat_w)));
-  const std::size_t vid_bytes = checked::mul(vid_elems, sizeof(float));
-  if (vtv.bytes != vid_bytes) {
-    throw parse::ValidationError("magi2 decode: 'video' tensor byte size mismatch", "inputs");
-  }
-
-  int n_audio = 0;
-  const TensorView* atv = nullptr;
-  if (st.has("audio")) {
-    atv = &st.at("audio");
-    const bool ok_3d = (atv->shape.size() == 3u && atv->shape[0] == 1 && atv->shape[1] >= 1 && atv->shape[2] == 64);
-    const bool ok_2d = (atv->shape.size() == 2u && atv->shape[0] >= 1 && atv->shape[1] == 64);
-    if (atv->dtype != Dtype::f32 || (!ok_3d && !ok_2d)) {
-      throw parse::ValidationError("magi2 decode: 'audio' tensor must be F32 [1, A, 64] or [A, 64] with A >= 1",
-                                   "inputs");
-    }
-    n_audio = static_cast<int>(ok_3d ? atv->shape[1] : atv->shape[0]);
-    const std::size_t aud_bytes = checked::mul(checked::mul(std::size_t(n_audio), std::size_t(64)), sizeof(float));
-    if (atv->bytes != aud_bytes) {
-      throw parse::ValidationError("magi2 decode: 'audio' tensor byte size mismatch", "inputs");
-    }
-  }
-
-  if (out_kind == DecodeOutKind::image && lat_t != 1) {
-    throw parse::ValidationError(
-        "magi2 decode: multi-frame latent (T > 1) requires a video output (.mp4/.mov/.mkv/.webm/.avi)", "output");
-  }
-  if (out_kind == DecodeOutKind::video) {
-    engine::require_media_tool("ffmpeg", "decode -o " + parse::utf8_from_path(req.output));
-  }
-
-  const float fps = resolve_decode_fps(extras, st, lat_t, n_audio);
-  const bool decode_audio = (atv != nullptr && !extras.audio_vae.empty());
-
-  if (!os::has_cuda_driver()) {
-    throw std::runtime_error("magi2 decode: no CUDA driver found");
-  }
-  const os::ScopedRamBudget ram_guard(opts.ram_budget_bytes, opts.has_explicit_ram_budget);
-
-  if (!req.output.parent_path().empty()) fs::create_directories(req.output.parent_path());
-
-  DecodedVideo video{};
-  std::vector<float> audio_pcm;
-  double decode_ms = 0.0;
-  {
-    const gpu::DeviceGuard dg(opts.device);
-    gpu::Stream stream = gpu::Stream::create(false);
-    Arena lat_arena;
-    Arena codec_arena;
-    std::unique_ptr<tela::magi2::TurboVAED> tvae;
-    std::unique_ptr<tela::magi2::AudioVae> avae;
-    struct DecodeCleanup {
-      cudaStream_t s = nullptr;
-      std::unique_ptr<tela::magi2::TurboVAED>* tv = nullptr;
-      std::unique_ptr<tela::magi2::AudioVae>* av = nullptr;
-      Arena* ca = nullptr;
-      Arena* la = nullptr;
-      ~DecodeCleanup() noexcept {
-        if (s != nullptr) gpu::drain_teardown(s);
-        if (tv && *tv) {
-          try { (*tv)->free_vram(s); } catch (...) {}
-          tv->reset();
-        }
-        if (av && *av) {
-          try { (*av)->free_vram(s); } catch (...) {}
-          av->reset();
-        }
-        if (ca) ca->release();
-        if (la) la->release();
-      }
-    } cleanup{stream, &tvae, &avae, &codec_arena, &lat_arena};
-
-    PinnedUploader stage("magi2_decode_stage");
-    const std::size_t aud_bytes = decode_audio ? atv->bytes : 0u;
-    const std::size_t o_aud = checked::round_up(vid_bytes, 256u);
-    prepare_arena(lat_arena, checked::add(o_aud, checked::round_up(aud_bytes, 256u)));
-    auto* d_vid_lat = reinterpret_cast<float*>(lat_arena.at(0));
-    auto* d_aud_lat = decode_audio ? reinterpret_cast<float*>(lat_arena.at(o_aud)) : nullptr;
-
-    stage.upload(d_vid_lat, vtv.data, vid_bytes, stream);
-    if (decode_audio) stage.upload(d_aud_lat, atv->data, aud_bytes, stream);
-
-    const auto d0 = Clock::now();
-    tvae = tela::magi2::TurboVAED::load(extras.turbo_vae, stream);
-    const int tail = (out_kind == DecodeOutKind::image) ? 0 : tail_frames(fps);
-    video = decode_video_latent(*tvae, d_vid_lat, lat_t, lat_h, lat_w, tail, codec_arena, stage, stream);
-    tvae->free_vram(stream);
-    tvae.reset();
-    codec_arena.release();
-
-    if (decode_audio) {
-      avae = tela::magi2::AudioVae::load(extras.audio_vae, extras.audio_latent_stats, stream);
-      audio_pcm = decode_audio_latent(*avae, d_aud_lat, n_audio, codec_arena, stage, stream);
-      avae->free_vram(stream);
-      avae.reset();
-      codec_arena.release();
-    }
-    decode_ms = engine::elapsed_ms(d0);
-  }
-
-  if (out_kind == DecodeOutKind::image) {
-    tela_outputs out{};
-    out.frames = video.frames.data();
-    out.frame_count = video.frame_count;
-    out.width = video.width;
-    out.height = video.height;
-    engine::write_image(out, req.output);
-  } else {
-    engine::VideoWriter writer(req.output, engine::VideoWriterOptions{.encode = req.video_encode});
-    engine::VideoAudioSource audio_src{};
-    if (!audio_pcm.empty()) {
-      audio_src.kind = engine::AudioSourceKind::pcm_f32;
-      audio_src.pcm = engine::AudioSpan{audio_pcm.data(), static_cast<int>(audio_pcm.size() / 2u),
-                                        tela::magi2::AudioVae::k_sample_rate};
-    }
-    writer.open(video.width, video.height, video.frame_count, static_cast<double>(fps), audio_src);
-    const std::size_t frame_bytes =
-        checked::mul(checked::mul(std::size_t(video.width), std::size_t(video.height)), std::size_t(3));
-    for (int f = 0; f < video.frame_count; ++f) {
-      writer.write_frame(video.frames.data() + static_cast<std::size_t>(f) * frame_bytes);
-    }
-    writer.finish();
-  }
-
-  const bool wrote_audio = !audio_pcm.empty();
-  const double elapsed = engine::elapsed_ms(t0);
-  log("decode", "saved " + parse::utf8_from_path(req.output) + " size=" + std::to_string(video.width) + "x" +
-                    std::to_string(video.height) + " frames=" + std::to_string(video.frame_count) +
-                    " audio=" + (wrote_audio ? "yes" : "no"));
-  return engine::DecodeSummary{
-      .path = req.output,
-      .family = "magi2",
-      .width = video.width,
-      .height = video.height,
-      .frames = video.frame_count,
-      .segments = 1,
-      .overlap_frames = {},
-      .has_audio = wrote_audio,
-      .latent_only = false,
-      .decode_ms = decode_ms,
-      .elapsed_ms = elapsed,
-  };
 }
 
 class Magi2Pipeline final : public engine::Pipeline {
@@ -951,12 +554,6 @@ class Magi2Pipeline final : public engine::Pipeline {
     std::vector<float> ref_vid_rows_h;
     RefCoordSpecs ref_specs{};
     if (has_i2v || has_refs) {
-      if (extras_.video_vae.empty()) {
-        throw parse::ValidationError(
-            has_refs ? "magi2: R2V --ref requires --video-vae for reference image encoding"
-                     : "magi2: I2V requires --video-vae for first-frame encoding",
-            "video-vae");
-      }
       auto enc_vae = wan_vae::Encoder::load(extras_.video_vae, stream);
       struct VaeEncCleanup {
         wan_vae::Encoder* vae = nullptr;
@@ -1237,10 +834,12 @@ class Magi2Pipeline final : public engine::Pipeline {
         }
       }
 
+      decode::VaeCleanup decode_guard{stream, &turbo_vae_, &audio_vae_, &codec_arena_, nullptr};
+
       if (need_video_dec) {
         if (!turbo_vae_) turbo_vae_ = tela::magi2::TurboVAED::load(extras_.turbo_vae, stream);
-        DecodedVideo vid =
-            decode_video_latent(*turbo_vae_, d_vid_lat, lat_t, lat_h, lat_w, len.tail, codec_arena_, stage, stream);
+        decode::VideoFrames vid =
+            decode::video_latent(*turbo_vae_, d_vid_lat, lat_t, lat_h, lat_w, len.tail, codec_arena_, stage, stream);
         res.frame_count = vid.frame_count;
         res.frames = std::move(vid.frames);
         turbo_vae_->free_vram(stream);
@@ -1253,11 +852,12 @@ class Magi2Pipeline final : public engine::Pipeline {
           audio_vae_ = tela::magi2::AudioVae::load(extras_.audio_vae, extras_.audio_latent_stats, stream);
         }
         res.audio_rate = tela::magi2::AudioVae::k_sample_rate;
-        res.audio = decode_audio_latent(*audio_vae_, d_aud_lat, n_audio, codec_arena_, stage, stream);
+        res.audio = decode::audio_latent(*audio_vae_, d_aud_lat, n_audio, codec_arena_, stage, stream);
         audio_vae_->free_vram(stream);
         audio_vae_.reset();
         codec_arena_.release();
       }
+      decode_guard.dismiss();
       emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, 1, 1);
     }
 
@@ -1352,7 +952,7 @@ engine::Family family() {
   f.validate = &validate_options;
   f.create = +[]() -> std::unique_ptr<engine::Pipeline> { return std::make_unique<Magi2Pipeline>(); };
   f.quantize = &run_quantize;
-  f.decode_latents = &decode_latents;
+  f.decode_latents = &decode::latents;
   return f;
 }
 

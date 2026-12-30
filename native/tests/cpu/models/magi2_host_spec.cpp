@@ -667,7 +667,47 @@ void test_options_and_ear_vae_fuzz(const fs::path& dir) {
     ++seed_count;
   }
   check::require(seed_count >= 8, "expected >= 8 corrupt ear_vae_stats fuzz seeds");
-  std::printf("PASS magi2_host_spec: options + EAR_VAE stats validation (%zu corrupt fuzz seeds) ok\n", seed_count);
+
+  // resolve_decode_fps: explicit override, last-wins metadata, malformed-entry resilience, exact latent_lengths tie/distance.
+  {
+    auto write_meta_st = [&](const std::string& name, std::string tela_json) -> Safetensors {
+      const fs::path p = dir / name;
+      const float z = 0.0f;
+      const std::vector<std::pair<std::string, TensorView>> tv = {
+          {"x", TensorView{Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&z), sizeof(z)}},
+      };
+      std::vector<std::pair<std::string, std::string>> md;
+      if (!tela_json.empty()) md.emplace_back("tela", std::move(tela_json));
+      write_safetensors(p, tv, md);
+      return Safetensors(p);
+    };
+    const Safetensors st_empty = write_meta_st("fps_empty.safetensors", "");
+    const Safetensors st_last_12 = write_meta_st("fps_last12.safetensors", R"({"options":["fps=25","fps=12.5"]})");
+    const Safetensors st_last_25 = write_meta_st("fps_last25.safetensors", R"({"options":["fps=12.5","fps=25"]})");
+    const Safetensors st_resilient =
+        write_meta_st("fps_resilient.safetensors", R"({"options":["fps=bad","bare_token","fps=99","fps=12.5"]})");
+
+    check::require(m2::resolve_decode_fps(12.5f, st_last_25, 2, 11) == 12.5f, "explicit fps must override metadata");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_last_12, 2, 11) == 12.5f,
+                   "last valid fps in metadata options must win (25 -> 12.5)");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_last_25, 2, 18) == 25.0f,
+                   "last valid fps in metadata options must win (12.5 -> 25)");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_resilient, 2, 11) == 12.5f,
+                   "malformed earlier fps entry must not abort later valid fps");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 1, 4) == 25.0f,
+                   "lat_t=1 n_audio=4 tie must classify as 25fps, not 12.5fps");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 2, 11) == 25.0f,
+                   "lat_t=2 n_audio=11 must classify as 25fps");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 2, 18) == 12.5f,
+                   "lat_t=2 n_audio=18 must classify as 12.5fps");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 17, 224) == 12.5f,
+                   "lat_t=17 n_audio=224 must classify as 12.5fps");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 17, 114) == 25.0f,
+                   "lat_t=17 n_audio=114 must classify as 25fps");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 2, 0) == 25.0f,
+                   "no metadata and no audio must default to 25fps");
+  }
+  std::printf("PASS magi2_host_spec: options + EAR_VAE stats (%zu fuzz seeds) + resolve_decode_fps ok\n", seed_count);
 }
 
 void test_quant_policy_hessian_and_atomic_commit(const fs::path& dir) {

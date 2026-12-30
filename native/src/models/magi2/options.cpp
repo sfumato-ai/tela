@@ -1,13 +1,17 @@
 #include "models/magi2/options.h"
 
+#include "core/json.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
+#include "engine/options.h"
+#include "models/magi2/schedule.h"
 
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -124,6 +128,112 @@ AudioLatentStats validate_audio_latent_stats(const std::filesystem::path& path) 
     }
   }
   return out;
+}
+
+FamilyExtras parse_extras(const engine::Options& opts) {
+  FamilyExtras ex{};
+  for (const std::string& raw : opts.extra) {
+    const parse::OptionPair pair = parse::split_pair(raw, true);
+    const std::string_view key = parse::trim(pair.key);
+    const std::string_view val = parse::trim(pair.value);
+    if (key == "video-vae" || key == "vae") {
+      ex.video_vae = parse::path_from_utf8(val);
+    } else if (key == "turbo-vae" || key == "turbo-vaed") {
+      ex.turbo_vae = parse::path_from_utf8(val);
+    } else if (key == "audio-vae" || key == "ear-vae") {
+      ex.audio_vae = parse::path_from_utf8(val);
+    } else if (key == "audio-latent-stats" || key == "audio-stats") {
+      ex.audio_latent_stats = parse::path_from_utf8(val);
+    } else if (key == "dit-config") {
+      ex.dit_config = parse::path_from_utf8(val);
+    } else if (key == "first-frame") {
+      parse_optional_media_path(key, val, ex.first_frame);
+    } else if (key == "shift") {
+      ex.shift = parse::number<float>("shift", val, val);
+    } else if (key == "audio-shift") {
+      ex.audio_shift = parse::number<float>("audio-shift", val, val);
+    } else if (key == "fps") {
+      ex.fps = parse::number<float>("fps", val, val);
+      ex.has_explicit_fps = true;
+    } else if (key == "seconds" || key == "duration") {
+      ex.seconds = parse::number<float>("seconds", val, val);
+      ex.has_explicit_seconds = true;
+    } else if (key == "resolution") {
+      ex.resolution = std::string(val);
+    } else if (key == "aspect-ratio") {
+      ex.aspect_ratio = std::string(val);
+    } else if (key == "tier1") {
+      ex.enable_tier1 = parse::toggle("tier1", val);
+    } else if (key == "spark") {
+      ex.spark = parse::toggle("spark", val);
+    } else if (key == "spark-topk") {
+      ex.spark_topk = parse::number<float>("spark-topk", val, val);
+    } else {
+      throw parse::ValidationError("magi2: unknown option '" + std::string(key) + "'", std::string(key));
+    }
+  }
+  if (!std::isfinite(ex.spark_topk) || ex.spark_topk <= 0.0f || ex.spark_topk > 1.0f) {
+    throw parse::ValidationError("magi2: spark-topk must be in (0, 1]", "spark-topk");
+  }
+  if (!std::isfinite(ex.shift) || ex.shift <= 0.0f) {
+    throw parse::ValidationError("magi2: shift must be positive and finite", "shift");
+  }
+  if (!std::isfinite(ex.audio_shift) || ex.audio_shift <= 0.0f) {
+    throw parse::ValidationError("magi2: audio-shift must be positive and finite", "audio-shift");
+  }
+  if (ex.fps != 12.5f && ex.fps != 25.0f) {
+    throw parse::ValidationError("magi2: fps must be 12.5 or 25.0", "fps");
+  }
+  if (!std::isfinite(ex.seconds) || ex.seconds <= 0.0f) {
+    throw parse::ValidationError("magi2: seconds must be positive and finite", "seconds");
+  }
+  if (!ex.resolution.empty() || !ex.aspect_ratio.empty()) {
+    const std::string res = ex.resolution.empty() ? "540p" : ex.resolution;
+    const std::string asp = ex.aspect_ratio.empty() ? "16:9" : ex.aspect_ratio;
+    if (!lookup_preset_size(res, asp).has_value()) {
+      throw parse::ValidationError("magi2: unsupported resolution/aspect-ratio preset (" + res + ", " + asp + ")",
+                                   "resolution");
+    }
+  }
+  if (!ex.audio_latent_stats.empty()) {
+    (void)validate_audio_latent_stats(ex.audio_latent_stats);
+  }
+  if (ex.audio_vae.empty() != ex.audio_latent_stats.empty()) {
+    throw parse::ValidationError(
+        "magi2: --audio-vae and --audio-latent-stats must be provided together",
+        ex.audio_vae.empty() ? "audio-vae" : "audio-latent-stats");
+  }
+  return ex;
+}
+
+float resolve_decode_fps(std::optional<float> explicit_fps, const Safetensors& st, int lat_t, int n_audio) {
+  if (explicit_fps.has_value()) return *explicit_fps;
+  if (const auto it = st.metadata().find("tela"); it != st.metadata().end() && !it->second.empty()) {
+    try {
+      const nlohmann::json j = parse::json_checked(it->second, std::size_t(4) << 20);
+      if (j.is_object() && j.contains("options") && j["options"].is_array()) {
+        std::optional<float> meta_fps;
+        for (const auto& item : j["options"]) {
+          if (!item.is_string()) continue;
+          try {
+            const parse::OptionPair p = parse::split_pair(item.get<std::string>(), true);
+            if (parse::trim(p.key) != "fps") continue;
+            const float v = parse::number<float>("fps", p.value, parse::trim(p.value));
+            if (v == 12.5f || v == 25.0f) meta_fps = v;
+          } catch (...) {
+          }
+        }
+        if (meta_fps.has_value()) return *meta_fps;
+      }
+    } catch (...) {
+    }
+  }
+  if (n_audio > 0) {
+    const int exp_12 = expected_audio_tokens(lat_t, 12.5);
+    const int exp_25 = expected_audio_tokens(lat_t, 25.0);
+    return (std::abs(n_audio - exp_12) < std::abs(n_audio - exp_25)) ? 12.5f : 25.0f;
+  }
+  return 25.0f;
 }
 
 }  // namespace tela::models::magi2

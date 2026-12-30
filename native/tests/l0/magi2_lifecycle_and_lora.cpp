@@ -1060,12 +1060,32 @@ void test_scenario10_decode_latents_end_to_end(const fs::path& scratch) {
   {
     std::vector<float> vid(48u * 1u * 4u * 4u);
     for (std::size_t i = 0; i < vid.size(); ++i) vid[i] = det_val(903, i, 0.5f);
+    std::vector<float> aud(1u * 4u * 64u);
+    for (std::size_t i = 0; i < aud.size(); ++i) aud[i] = det_val(904, i, 0.3f);
     const std::vector<std::pair<std::string, TensorView>> tv = {
         {"video", TensorView{Dtype::f32, {48, 1, 4, 4}, reinterpret_cast<const std::byte*>(vid.data()),
                              vid.size() * sizeof(float)}},
+        {"audio", TensorView{Dtype::f32, {1, 4, 64}, reinterpret_cast<const std::byte*>(aud.data()),
+                             aud.size() * sizeof(float)}},
     };
     const std::vector<std::pair<std::string, std::string>> md = {{"format", "tela_av_latent_v1"}, {"family", "magi2"}};
     write_safetensors(lat_still_path, tv, md);
+  }
+
+  {
+    const fs::path bad_dir = scratch / "never_created_bad_device";
+    engine::DecodeBuild bad_dev{};
+    bad_dev.inputs = {{lat_still_path, -1}};
+    bad_dev.output = bad_dir / "out.png";
+    bad_dev.options = {"device=999", "turbo-vae=" + parse::utf8_from_path(tvae_dir / "model.safetensors")};
+    bool threw_device = false;
+    try {
+      (void)engine::decode_latents(bad_dev);
+    } catch (const parse::ValidationError& e) {
+      threw_device = (e.param == "device");
+    }
+    require(threw_device, "out-of-range device must throw ValidationError naming 'device'");
+    require(!fs::exists(bad_dir), "invalid device must fail before creating output directory");
   }
 
   const fs::path out_png = scratch / "decoded_still.png";
@@ -1073,10 +1093,14 @@ void test_scenario10_decode_latents_end_to_end(const fs::path& scratch) {
     engine::DecodeBuild req{};
     req.inputs = {{lat_still_path, -1}};
     req.output = out_png;
-    req.options = {"turbo-vae=" + parse::utf8_from_path(tvae_dir / "model.safetensors")};
+    req.options = {
+        "turbo-vae=" + parse::utf8_from_path(tvae_dir / "model.safetensors"),
+        "audio-vae=" + parse::utf8_from_path(avae_path),
+        "audio-latent-stats=" + parse::utf8_from_path(astats_path),
+    };
     const engine::DecodeSummary sum = engine::decode_latents(req);
     require(sum.family == "magi2" && sum.width == 64 && sum.height == 64 && sum.frames == 1 && !sum.has_audio,
-            "still .png decode summary mismatch");
+            "still .png decode with audio tensor present must skip AudioVae and report has_audio=false");
     require(fs::is_regular_file(out_png) && fs::file_size(out_png) > 0u, "decoded .png must exist");
   }
 

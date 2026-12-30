@@ -335,88 +335,57 @@ void Dit::set_loras(std::span<const lora::File> files, cudaStream_t stream) {
   const std::vector<lora::Linear> linears = lora_linears(cfg);
   const lora::Stack stack = lora::open(branch_files, linears, lora_key_ops());
 
-  std::vector<std::string> keys;
-  keys.reserve(static_cast<std::size_t>(cfg.num_layers) * 12u);
-  for (int l = 0; l < cfg.num_layers; ++l) {
-    const std::string p = "layers." + std::to_string(l) + ".";
-    if (cfg.attn_modalities(l) == 1) {
-      keys.push_back(p + "attention.linear_qkv");
-      keys.push_back(p + "attention.linear_proj");
-    } else {
-      for (int m = 0; m < 3; ++m) {
-        const std::string ms = ".m" + std::to_string(m);
-        keys.push_back(p + "attention.linear_qkv" + ms);
-        keys.push_back(p + "attention.linear_proj" + ms);
+  std::vector<LayerLoras> new_loras(static_cast<std::size_t>(cfg.num_layers));
+  auto for_each_lora_slot = [&](auto&& fn) {
+    for (int l = 0; l < cfg.num_layers; ++l) {
+      const std::string p = "layers." + std::to_string(l) + ".";
+      LayerLoras& ll = new_loras[static_cast<std::size_t>(l)];
+      if (cfg.attn_modalities(l) == 1) {
+        fn(p + "attention.linear_qkv", ll.qkv[0]);
+        fn(p + "attention.linear_proj", ll.proj[0]);
+      } else {
+        for (int m = 0; m < 3; ++m) {
+          const std::string ms = ".m" + std::to_string(m);
+          fn(p + "attention.linear_qkv" + ms, ll.qkv[static_cast<std::size_t>(m)]);
+          fn(p + "attention.linear_proj" + ms, ll.proj[static_cast<std::size_t>(m)]);
+        }
+      }
+      if (!cfg.is_moe_layer(l)) {
+        for (int m = 0; m < 3; ++m) {
+          const std::string ms = ".m" + std::to_string(m);
+          fn(p + "mlp.gate_up_proj" + ms, ll.mm_gu[static_cast<std::size_t>(m)]);
+          fn(p + "mlp.down_proj" + ms, ll.mm_dn[static_cast<std::size_t>(m)]);
+        }
+      } else {
+        fn(p + "mlp.split_linear", ll.split);
+        fn(p + "mlp.merge_linear", ll.merge);
+        fn(p + "mlp.shared_gate_up_proj", ll.shared_gu);
+        fn(p + "mlp.shared_down_proj", ll.shared_dn);
+        for (int m = 0; m < 3; ++m) {
+          const std::string ms = ".m" + std::to_string(m);
+          fn(p + "mlp.modality_gate_up_proj" + ms, ll.mod_gu[static_cast<std::size_t>(m)]);
+          fn(p + "mlp.modality_down_proj" + ms, ll.mod_dn[static_cast<std::size_t>(m)]);
+        }
       }
     }
-    if (!cfg.is_moe_layer(l)) {
-      for (int m = 0; m < 3; ++m) {
-        const std::string ms = ".m" + std::to_string(m);
-        keys.push_back(p + "mlp.gate_up_proj" + ms);
-        keys.push_back(p + "mlp.down_proj" + ms);
-      }
-    } else {
-      keys.push_back(p + "mlp.split_linear");
-      keys.push_back(p + "mlp.merge_linear");
-      keys.push_back(p + "mlp.shared_gate_up_proj");
-      keys.push_back(p + "mlp.shared_down_proj");
-      for (int m = 0; m < 3; ++m) {
-        const std::string ms = ".m" + std::to_string(m);
-        keys.push_back(p + "mlp.modality_gate_up_proj" + ms);
-        keys.push_back(p + "mlp.modality_down_proj" + ms);
-      }
-    }
-  }
+  };
+
   std::size_t bytes = 0;
-  for (const std::string& key : keys) {
+  for_each_lora_slot([&](const std::string& key, std::vector<lora::Factors>&) {
     const std::size_t need = lora::factor_bytes(stack, lora::Apply::branch, key);
     if (need > 0) bytes = checked::add(checked::round_up(bytes, k_align), need);
-  }
+  });
 
   const gpu::DeviceGuard dg(device_);
   Arena new_arena = prepare_lora_arena(bytes);
-  std::vector<LayerLoras> new_loras(static_cast<std::size_t>(cfg.num_layers));
   std::size_t off = 0;
-
-  auto load_key = [&](const std::string& key, std::vector<lora::Factors>& dst) {
+  for_each_lora_slot([&](const std::string& key, std::vector<lora::Factors>& dst) {
     const std::size_t need = lora::factor_bytes(stack, lora::Apply::branch, key);
     if (need == 0) return;
     off = checked::round_up(off, k_align);
     dst = lora::read_factors(stack, lora::Apply::branch, key, new_arena.at(off), stream);
     off = checked::add(off, need);
-  };
-
-  for (int l = 0; l < cfg.num_layers; ++l) {
-    const std::string p = "layers." + std::to_string(l) + ".";
-    LayerLoras& ll = new_loras[static_cast<std::size_t>(l)];
-    if (cfg.attn_modalities(l) == 1) {
-      load_key(p + "attention.linear_qkv", ll.qkv[0]);
-      load_key(p + "attention.linear_proj", ll.proj[0]);
-    } else {
-      for (int m = 0; m < 3; ++m) {
-        const std::string ms = ".m" + std::to_string(m);
-        load_key(p + "attention.linear_qkv" + ms, ll.qkv[static_cast<std::size_t>(m)]);
-        load_key(p + "attention.linear_proj" + ms, ll.proj[static_cast<std::size_t>(m)]);
-      }
-    }
-    if (!cfg.is_moe_layer(l)) {
-      for (int m = 0; m < 3; ++m) {
-        const std::string ms = ".m" + std::to_string(m);
-        load_key(p + "mlp.gate_up_proj" + ms, ll.mm_gu[static_cast<std::size_t>(m)]);
-        load_key(p + "mlp.down_proj" + ms, ll.mm_dn[static_cast<std::size_t>(m)]);
-      }
-    } else {
-      load_key(p + "mlp.split_linear", ll.split);
-      load_key(p + "mlp.merge_linear", ll.merge);
-      load_key(p + "mlp.shared_gate_up_proj", ll.shared_gu);
-      load_key(p + "mlp.shared_down_proj", ll.shared_dn);
-      for (int m = 0; m < 3; ++m) {
-        const std::string ms = ".m" + std::to_string(m);
-        load_key(p + "mlp.modality_gate_up_proj" + ms, ll.mod_gu[static_cast<std::size_t>(m)]);
-        load_key(p + "mlp.modality_down_proj" + ms, ll.mod_dn[static_cast<std::size_t>(m)]);
-      }
-    }
-  }
+  });
   gpu::sync_setup(stream);
 
   lora_arena_ = std::move(new_arena);
