@@ -1600,13 +1600,10 @@ void test_plan_options_and_encode_cache(const fs::path& dir) {
         "spark-warmup=0.25",
         "spark-min-rows=1024",
         "spark-topk=0.3",
-        "spark-tau=1.5",
-        "spark-reblock-reuse=off",
         "step-cache=reuse+taylor",
         "step-cache-thresh=0.18",
         "step-cache-alpha=-0.2",
         "qkv-chunk=512",
-        "swiglu-quant=off",
         "reuse-anchor=1",
         "ref-cache=dna:0,4",
     };
@@ -1615,8 +1612,6 @@ void test_plan_options_and_encode_cache(const fs::path& dir) {
     check::require(std::abs(ex.attention.warmup - 0.25f) < 1e-6f, "spark-warmup parsed");
     check::require(ex.attention.min_rows == 1024, "spark-min-rows parsed");
     check::require(std::abs(ex.attention.topk - 0.3f) < 1e-6f, "spark-topk parsed");
-    check::require(std::abs(ex.attention.tau - 1.5f) < 1e-6f, "spark-tau parsed");
-    check::require(!ex.attention.reblock_reuse, "spark-reblock-reuse=off parsed");
     check::require(ex.attention.step_cache == plan::StepCache::taylor, "step-cache=reuse+taylor parsed");
     check::require(ex.attention.reuse_adaptive &&
                        ex.attention.reuse_blocks == plan::scaled_blocks(plan::k_default_reuse_ratio, 40),
@@ -1624,7 +1619,6 @@ void test_plan_options_and_encode_cache(const fs::path& dir) {
     check::require(std::abs(ex.attention.tea_threshold - 0.18f) < 1e-6f, "step-cache-thresh parsed");
     check::require(std::abs(ex.attention.taylor_alpha + 0.2f) < 1e-6f, "step-cache-alpha parsed");
     check::require(ex.attention.qkv_chunk == 512, "qkv-chunk parsed");
-    check::require(!ex.attention.swiglu_quant, "swiglu-quant=off parsed");
     check::require(ex.attention.reuse_anchor == 1, "reuse-anchor parsed");
     check::require(ex.attention.ref_cache == plan::RefCache::steps && ex.attention.ref_cache_mask == ((1ULL << 0) | (1ULL << 4)),
                    "ref-cache=dna:0,4 parsed");
@@ -1648,6 +1642,9 @@ void test_plan_options_and_encode_cache(const fs::path& dir) {
     check::require(!check::error_of([&] { (void)m2::parse_extras(o, max_blocks); }).empty(), msg);
   };
   expect_bad_extra("step-cache=liteca", 40, "step-cache=liteca must fail fast on MAGI-2");
+  expect_bad_extra("spark-tau=1.5", 40, "spark-tau must fail fast on MAGI-2");
+  expect_bad_extra("spark-reblock-reuse=off", 40, "spark-reblock-reuse must fail fast on MAGI-2");
+  expect_bad_extra("swiglu-quant=off", 40, "swiglu-quant must fail fast on MAGI-2");
   expect_bad_extra("reuse-blocks=41", 40, "reuse-blocks > 40 must fail fast");
   expect_bad_extra("reuse-blocks=5", 4, "reuse-blocks > cfg.num_layers must fail fast");
   {

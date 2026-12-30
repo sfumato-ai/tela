@@ -7,12 +7,14 @@
 #include "engine/options.h"
 #include "models/magi2/schedule.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -164,6 +166,8 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool vali
       ex.aspect_ratio = std::string(val);
     } else if (key == "tier1") {
       ex.enable_tier1 = parse::toggle("tier1", val);
+    } else if (key == "spark-tau" || key == "spark-reblock-reuse" || key == "swiglu-quant") {
+      throw parse::ValidationError("magi2: --" + std::string(key) + " is not supported on MAGI-2", std::string(key));
     } else if (plan::set(ex.attention, key, val, max_blocks)) {
       continue;
     } else {
@@ -205,6 +209,25 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool vali
         ex.audio_vae.empty() ? "audio-vae" : "audio-latent-stats");
   }
   return ex;
+}
+
+plan::Layout make_plan_layout(int total_rows, int active_rows) {
+  plan::Layout lay{};
+  if (total_rows <= 0) return lay;
+  const int clamped_active = std::clamp(active_rows, 0, total_rows);
+  lay.rows = total_rows;
+  lay.reusable_begin = clamped_active;
+  if (clamped_active > 0 && clamped_active < total_rows) {
+    lay.segments.resize(2);
+    lay.segments[0] = {0, clamped_active, false};
+    lay.segments[1] = {clamped_active, total_rows, false};
+  } else {
+    lay.segments.resize(1);
+    lay.segments[0] = {0, total_rows, false};
+  }
+  lay.engine_row.resize(static_cast<std::size_t>(total_rows));
+  std::iota(lay.engine_row.begin(), lay.engine_row.end(), 0);
+  return lay;
 }
 
 float resolve_decode_fps(std::optional<float> explicit_fps, const Safetensors& st, int lat_t, int n_audio) {

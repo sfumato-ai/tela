@@ -246,7 +246,8 @@ bool should_skip_step(const Settings& settings, int step, int steps, float last_
     return have_metric && last_rel_l1 <= settings.tea_threshold &&
            (!check_audio || last_audio_rel_l1 <= settings.tea_threshold);
   if (settings.step_cache == StepCache::taylor)
-    return have_prev2 && step == steps - 2 && (!check_audio || last_audio_rel_l1 <= settings.tea_threshold);
+    return have_prev2 && step == steps - 2 &&
+           (!check_audio || (have_metric && last_audio_rel_l1 <= settings.tea_threshold));
   return false;
 }
 

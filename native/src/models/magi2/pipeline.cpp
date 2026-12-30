@@ -67,7 +67,7 @@ using Clock = std::chrono::steady_clock;
 using engine::elapsed_ms;
 using engine::emit_progress;
 
-constexpr std::array<engine::OptionDef, 29> k_family_options = {{
+constexpr std::array<engine::OptionDef, 26> k_family_options = {{
     {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"turbo-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"audio-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
@@ -85,13 +85,10 @@ constexpr std::array<engine::OptionDef, 29> k_family_options = {{
     {"spark-warmup", engine::OptionKind::number, engine::HttpMode::allow},
     {"spark-min-rows", engine::OptionKind::integer, engine::HttpMode::allow},
     {"spark-topk", engine::OptionKind::number, engine::HttpMode::allow},
-    {"spark-tau", engine::OptionKind::number, engine::HttpMode::allow},
-    {"spark-reblock-reuse", engine::OptionKind::flag, engine::HttpMode::allow},
     {"step-cache", engine::OptionKind::text, engine::HttpMode::allow},
     {"step-cache-thresh", engine::OptionKind::number, engine::HttpMode::allow},
     {"step-cache-alpha", engine::OptionKind::number, engine::HttpMode::allow},
     {"qkv-chunk", engine::OptionKind::text, engine::HttpMode::deny},
-    {"swiglu-quant", engine::OptionKind::flag, engine::HttpMode::allow},
     {"reuse-schedule", engine::OptionKind::text, engine::HttpMode::allow},
     {"reuse", engine::OptionKind::flag, engine::HttpMode::allow},
     {"reuse-blocks", engine::OptionKind::integer, engine::HttpMode::allow},
@@ -706,19 +703,32 @@ class Magi2Pipeline final : public engine::Pipeline {
       dit_.set_cancel_flag(cancel_flag_);
     }
 
-    if (plan.action == WeightAction::reload || plan.action == WeightAction::rebudget ||
-        plan.text_encoder_path != text_encoder_path_ || plan.tokenizer_path != tokenizer_path_ ||
-        plan.extras.video_vae != extras_.video_vae) {
-      clear_encode_cache();
-    }
-    if (plan.action == WeightAction::reload || plan.extras.attention != extras_.attention) {
-      plan::release_caches(plan_resources_);
-      plan::close(plan_resources_);
-      plan_resources_ = plan::open(reuse_only_settings(plan.extras.attention));
+    const bool need_clear_encode_cache =
+        (plan.action == WeightAction::reload || plan.action == WeightAction::rebudget ||
+         plan.text_encoder_path != text_encoder_path_ || plan.tokenizer_path != tokenizer_path_ ||
+         plan.extras.video_vae != extras_.video_vae);
+    const bool need_reopen_plan =
+        (plan.action == WeightAction::reload || plan.device != device_ || plan.extras.attention != extras_.attention);
+    plan::Resources next_plan_resources;
+    if (need_reopen_plan) {
+      const gpu::DeviceGuard dg(plan.device);
+      next_plan_resources = plan::open(reuse_only_settings(plan.extras.attention));
     }
     const fs::path next_store_dir = parse::default_cache_dir() / "prompts";
+    std::unique_ptr<BlobStore> next_store;
     if (!encode_store_ || encode_store_dir_ != next_store_dir) {
-      encode_store_ = std::make_unique<BlobStore>(next_store_dir, k_encode_blob_version);
+      next_store = std::make_unique<BlobStore>(next_store_dir, k_encode_blob_version);
+    }
+
+    if (need_clear_encode_cache) clear_encode_cache();
+    if (need_reopen_plan) {
+      const gpu::DeviceGuard old_dg(device_);
+      plan::release_caches(plan_resources_);
+      plan::close(plan_resources_);
+      plan_resources_ = std::move(next_plan_resources);
+    }
+    if (next_store) {
+      encode_store_ = std::move(next_store);
       encode_store_dir_ = next_store_dir;
     }
 
@@ -1050,6 +1060,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     const std::size_t o_prev2_vid = take(use_taylor ? (vid_elems * sizeof(float)) : 0u);
     const std::size_t o_prev2_aud = take(use_taylor ? (aud_elems * sizeof(float)) : 0u);
     const std::size_t o_sums = take(step_cache_active ? (4u * sizeof(double)) : 0u);
+    if (plan_resources_.cache) plan::sync(plan_resources_);
     prepare_arena(step_arena_, checked::round_up(off, 256u));
 
     auto* d_vid_lat = reinterpret_cast<float*>(step_arena_.at(o_vid_lat));
@@ -1091,6 +1102,18 @@ class Magi2Pipeline final : public engine::Pipeline {
       stage.upload(d_first, first_frame_lat_h.data(), first_frame_lat_h.size() * sizeof(float), stream);
     }
 
+    struct PlanSyncGuard {
+      const plan::Resources* resources = nullptr;
+      ~PlanSyncGuard() noexcept {
+        if (resources && resources->cache) {
+          try {
+            plan::sync(*resources);
+          } catch (...) {
+          }
+        }
+      }
+    };
+    PlanSyncGuard plan_sync_guard{want_reuse ? &plan_resources_ : nullptr};
     if (want_reuse) {
       if (!plan_resources_.cache) plan_resources_ = plan::open(reuse_cfg);
       plan::begin(reuse_cfg, plan_layout, plan_dims, plan_resources_, d_plan_state, stream, false);
@@ -1277,6 +1300,10 @@ class Magi2Pipeline final : public engine::Pipeline {
       step_ms.push_back(this_step_ms);
       emit_progress(fn, ctx, TELA_STAGE_STEP_X0, step + 1, req.steps, cfg_.num_layers, cfg_.num_layers, req.width,
                     req.height, lat_t);
+    }
+    if (want_reuse && plan_resources_.cache) {
+      plan::sync(plan_resources_);
+      plan_sync_guard.resources = nullptr;
     }
 
     const double sample_ms = elapsed_ms(t_sample0);

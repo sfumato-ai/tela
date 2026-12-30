@@ -255,11 +255,12 @@ struct MiniBatch {
   int n_video = 0;
   int n_ref_video = 0;
   int n_audio = 0;
+  int n_ref_audio = 0;
   int l_text = 0;
   int total_rows = 0;
   std::array<int, 3> sizes{};
 
-  ForwardInput view(float sigma = 0.6f) noexcept {
+  ForwardInput view(float sigma = 0.6f, bool spark_enabled = false, float spark_topk = 0.5f) noexcept {
     ForwardInput f{};
     f.video_rows_f32 = d_video_in.get();
     f.audio_rows_f32 = d_audio_in.get();
@@ -277,6 +278,8 @@ struct MiniBatch {
     f.sizes = sizes;
     f.fps_mode = 25;
     f.sigma = sigma;
+    f.spark_enabled = spark_enabled;
+    f.spark_topk = spark_topk;
     return f;
   }
 
@@ -294,16 +297,21 @@ struct MiniBatch {
 };
 
 MiniBatch make_mini_batch(const Config& c, int lat_t, int lat_h, int lat_w, int n_audio, int l_text, int ref_h,
-                          int ref_w, std::uint64_t seed) {
+                          int ref_w, std::uint64_t seed, int n_ref_audio = 0) {
   MiniBatch b{};
   b.n_video = lat_t * lat_h * lat_w;
   b.n_ref_video = (ref_h > 0 && ref_w > 0) ? (ref_h * ref_w) : 0;
   b.n_audio = n_audio;
+  b.n_ref_audio = n_ref_audio;
   b.l_text = l_text;
   RefCoordSpecs rspecs{};
   if (b.n_ref_video > 0) rspecs.image_hw = {{ref_h, ref_w}};
+  if (b.n_ref_audio > 0) {
+    rspecs.audio_lengths = {b.n_ref_audio};
+    rspecs.audio_parents = {-1};
+  }
 
-  const ModalityPerm mp = build_modality_perm(b.n_video, n_audio, l_text, 0, b.n_ref_video);
+  const ModalityPerm mp = build_modality_perm(b.n_video, n_audio, l_text, b.n_ref_audio, b.n_ref_video);
   b.total_rows = mp.total_rows;
   b.sizes = mp.sizes;
   const std::vector<RopeCoord> coords =
@@ -364,22 +372,35 @@ void test_reuse_and_ref_cache_resident_and_ring(const fs::path& ckpt, const Conf
 
   struct Case {
     const char* name;
+    int lat_t;
+    int lat_h;
+    int lat_w;
+    int n_audio;
+    int l_text;
     int ref_h;
     int ref_w;
+    int n_ref_audio;
     bool streamed_ring;
+    bool spark_enabled;
     const char* cache_key;
     const char* cache_val;
   };
-  const std::array<Case, 5> cases = {{
-      {"t2v_resident_reuse2", 0, 0, false, "reuse-blocks", "2"},
-      {"r2v_resident_reuse2", 2, 4, false, "reuse-blocks", "2"},
-      {"r2v_resident_adaptive_reuse", 2, 4, false, "step-cache", "reuse"},
-      {"r2v_ring_streamed_reuse2", 2, 4, true, "reuse-blocks", "2"},
-      {"r2v_ring_streamed_ref_cache_dna", 2, 4, true, "ref-cache", "dna"},
+  const std::array<Case, 7> cases = {{
+      {"t2v_resident_reuse2", 2, 2, 4, 8, 8, 0, 0, 0, false, false, "reuse-blocks", "2"},
+      {"r2v_resident_reuse2", 2, 2, 4, 8, 8, 2, 4, 0, false, false, "reuse-blocks", "2"},
+      {"r2v_ref_audio_reuse2", 2, 2, 4, 8, 8, 2, 4, 4, false, false, "reuse-blocks", "2"},
+      {"r2v_ref_audio_reuse2_plus_spark", 4, 8, 8, 16, 16, 4, 4, 8, false, true, "reuse-blocks", "2"},
+      {"r2v_resident_adaptive_reuse", 2, 2, 4, 8, 8, 2, 4, 0, false, false, "step-cache", "reuse"},
+      {"r2v_ring_streamed_reuse2", 2, 2, 4, 8, 8, 2, 4, 0, true, false, "reuse-blocks", "2"},
+      {"r2v_ring_streamed_ref_cache_dna", 2, 2, 4, 8, 8, 2, 4, 0, true, false, "ref-cache", "dna"},
   }};
 
   for (const Case& tc : cases) {
-    MiniBatch b = make_mini_batch(cfg, 2, 2, 4, 8, 8, tc.ref_h, tc.ref_w, 9001u);
+    MiniBatch b = make_mini_batch(cfg, tc.lat_t, tc.lat_h, tc.lat_w, tc.n_audio, tc.l_text, tc.ref_h, tc.ref_w, 9001u,
+                                  tc.n_ref_audio);
+    if (tc.n_ref_audio > 0) {
+      require(b.n_audio < b.sizes[1], std::string(tc.name) + ": must exercise eff_main_audio < sizes[1] ref audio gap");
+    }
 
     Dit dit;
     WeightLoadOptions lo{};
@@ -391,7 +412,7 @@ void test_reuse_and_ref_cache_resident_and_ring(const fs::path& ckpt, const Conf
               std::string(tc.name) + ": streamed ring must have non-empty stream_pieces");
     }
 
-    const ForwardInput base_in = b.view(0.6f);
+    const ForwardInput base_in = b.view(0.6f, tc.spark_enabled, 0.5f);
     b.d_video_out.poison_nan(stream);
     b.d_audio_out.poison_nan(stream);
     dit.forward(base_in, stream);
@@ -426,7 +447,7 @@ void test_reuse_and_ref_cache_resident_and_ring(const fs::path& ckpt, const Conf
               std::string(tc.name) + ": adaptive reuse must prepare AdaptiveBoundary");
     }
 
-    ForwardInput f0 = b.view(0.6f);
+    ForwardInput f0 = b.view(0.6f, tc.spark_enabled, 0.5f);
     f0.plan_settings = &ps;
     f0.plan_layout = &lay;
     f0.plan_resources = &res;
@@ -559,69 +580,80 @@ void test_reuse_and_ref_cache_resident_and_ring(const fs::path& ckpt, const Conf
 
 void test_step_cache_tea_taylor_and_audio_guard(const fs::path& ckpt, const Config& cfg, const gpu::Profile& prof,
                                                 cudaStream_t stream) {
+  {
+    constexpr std::size_t k_vid = 48u * 32u;
+    constexpr std::size_t k_aud = 64u * 16u;
+    std::vector<float> h_v_prev(k_vid), h_v_prev2(k_vid), h_v_curr(k_vid);
+    std::vector<float> h_a_prev(k_aud), h_a_prev2(k_aud), h_a_curr(k_aud);
+    for (std::size_t i = 0; i < k_vid; ++i) {
+      h_v_prev2[i] = det_val(11u, i, 1.0f);
+      h_v_prev[i] = h_v_prev2[i] + det_val(12u, i, 0.05f);
+      h_v_curr[i] = h_v_prev[i] + det_val(13u, i, 0.05f);
+    }
+    for (std::size_t i = 0; i < k_aud; ++i) {
+      h_a_prev2[i] = det_val(21u, i, 1.0f);
+      h_a_prev[i] = h_a_prev2[i] + det_val(22u, i, 0.5f);
+      h_a_curr[i] = h_a_prev[i] + det_val(23u, i, 0.5f);
+    }
+
+    auto d_v_prev = DeviceArray<float>::guarded(k_vid);
+    auto d_v_prev2 = DeviceArray<float>::guarded(k_vid);
+    auto d_v_curr = DeviceArray<float>::guarded(k_vid);
+    auto d_v_fc = DeviceArray<float>::guarded(k_vid);
+    auto d_a_prev = DeviceArray<float>::guarded(k_aud);
+    auto d_a_curr = DeviceArray<float>::guarded(k_aud);
+    auto d_sums_oracle = DeviceArray<double>::guarded(4u);
+
+    d_v_prev.upload(h_v_prev);
+    d_v_prev2.upload(h_v_prev2);
+    d_v_curr.upload(h_v_curr);
+    d_a_prev.upload(h_a_prev);
+    d_a_curr.upload(h_a_curr);
+
+    plan::rel_l1_accum_gpu(d_v_curr.get(), d_v_prev.get(), k_vid, d_sums_oracle.get(), stream);
+    plan::rel_l1_accum_gpu(d_a_curr.get(), d_a_prev.get(), k_aud, d_sums_oracle.get() + 2, stream);
+    constexpr float k_alpha = -0.15f;
+    plan::forecast_x0_gpu(d_v_prev.get(), d_v_prev2.get(), d_v_fc.get(), k_vid, k_alpha, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const std::vector<double> got_sums = d_sums_oracle.download();
+    double v_diff = 0.0, v_ref = 0.0, a_diff = 0.0, a_ref = 0.0;
+    for (std::size_t i = 0; i < k_vid; ++i) {
+      v_diff += std::abs(double(h_v_curr[i]) - double(h_v_prev[i]));
+      v_ref += std::abs(double(h_v_prev[i]));
+    }
+    for (std::size_t i = 0; i < k_aud; ++i) {
+      a_diff += std::abs(double(h_a_curr[i]) - double(h_a_prev[i]));
+      a_ref += std::abs(double(h_a_prev[i]));
+    }
+    require(std::abs(got_sums[0] - v_diff) <= 1e-3 && std::abs(got_sums[1] - v_ref) <= 1e-3 &&
+                std::abs(got_sums[2] - a_diff) <= 1e-3 && std::abs(got_sums[3] - a_ref) <= 1e-3,
+            "rel_l1_accum_gpu FP64 oracle mismatch");
+    const double v_rel = got_sums[0] / (got_sums[1] + 1e-8);
+    const double a_rel = got_sums[2] / (got_sums[3] + 1e-8);
+    const double ref_v_rel = v_diff / (v_ref + 1e-8);
+    const double ref_a_rel = a_diff / (a_ref + 1e-8);
+    require(std::abs(v_rel - ref_v_rel) <= 1e-5 && std::abs(a_rel - ref_a_rel) <= 1e-5,
+            "rel_l1 ratio must match FP64 oracle within 1e-5");
+
+    const std::vector<float> got_fc = d_v_fc.download();
+    std::vector<float> ref_fc(k_vid);
+    for (std::size_t i = 0; i < k_vid; ++i) {
+      ref_fc[i] =
+          static_cast<float>(double(h_v_prev[i]) + double(k_alpha) * (double(h_v_prev[i]) - double(h_v_prev2[i])));
+    }
+    require(rel_l2(got_fc, ref_fc) <= 1e-5, "forecast_x0_gpu FP64 oracle mismatch");
+    d_v_prev.check_guards("step_cache");
+    d_v_prev2.check_guards("step_cache");
+    d_v_curr.check_guards("step_cache");
+    d_v_fc.check_guards("step_cache");
+    d_a_prev.check_guards("step_cache");
+    d_a_curr.check_guards("step_cache");
+    d_sums_oracle.check_guards("step_cache");
+  }
+
   VramScope vram;
-
-  constexpr std::size_t k_vid = 48u * 32u;
-  constexpr std::size_t k_aud = 64u * 16u;
-  std::vector<float> h_v_prev(k_vid), h_v_prev2(k_vid), h_v_curr(k_vid);
-  std::vector<float> h_a_prev(k_aud), h_a_prev2(k_aud), h_a_curr(k_aud);
-  for (std::size_t i = 0; i < k_vid; ++i) {
-    h_v_prev2[i] = det_val(11u, i, 1.0f);
-    h_v_prev[i] = h_v_prev2[i] + det_val(12u, i, 0.05f);
-    h_v_curr[i] = h_v_prev[i] + det_val(13u, i, 0.05f);
-  }
-  for (std::size_t i = 0; i < k_aud; ++i) {
-    h_a_prev2[i] = det_val(21u, i, 1.0f);
-    h_a_prev[i] = h_a_prev2[i] + det_val(22u, i, 0.5f);
-    h_a_curr[i] = h_a_prev[i] + det_val(23u, i, 0.5f);
-  }
-
-  auto d_v_prev = DeviceArray<float>::guarded(k_vid);
-  auto d_v_prev2 = DeviceArray<float>::guarded(k_vid);
-  auto d_v_curr = DeviceArray<float>::guarded(k_vid);
-  auto d_v_fc = DeviceArray<float>::guarded(k_vid);
-  auto d_a_prev = DeviceArray<float>::guarded(k_aud);
-  auto d_a_curr = DeviceArray<float>::guarded(k_aud);
   auto d_sums = DeviceArray<double>::guarded(4u);
-
-  d_v_prev.upload(h_v_prev);
-  d_v_prev2.upload(h_v_prev2);
-  d_v_curr.upload(h_v_curr);
-  d_a_prev.upload(h_a_prev);
-  d_a_curr.upload(h_a_curr);
-
-  plan::rel_l1_accum_gpu(d_v_curr.get(), d_v_prev.get(), k_vid, d_sums.get(), stream);
-  plan::rel_l1_accum_gpu(d_a_curr.get(), d_a_prev.get(), k_aud, d_sums.get() + 2, stream);
-  constexpr float k_alpha = -0.15f;
-  plan::forecast_x0_gpu(d_v_prev.get(), d_v_prev2.get(), d_v_fc.get(), k_vid, k_alpha, stream);
-  CUDA_CHECK(cudaStreamSynchronize(stream));
-
-  const std::vector<double> got_sums = d_sums.download();
-  double v_diff = 0.0, v_ref = 0.0, a_diff = 0.0, a_ref = 0.0;
-  for (std::size_t i = 0; i < k_vid; ++i) {
-    v_diff += std::abs(double(h_v_curr[i]) - double(h_v_prev[i]));
-    v_ref += std::abs(double(h_v_prev[i]));
-  }
-  for (std::size_t i = 0; i < k_aud; ++i) {
-    a_diff += std::abs(double(h_a_curr[i]) - double(h_a_prev[i]));
-    a_ref += std::abs(double(h_a_prev[i]));
-  }
-  require(std::abs(got_sums[0] - v_diff) <= 1e-3 && std::abs(got_sums[1] - v_ref) <= 1e-3 &&
-              std::abs(got_sums[2] - a_diff) <= 1e-3 && std::abs(got_sums[3] - a_ref) <= 1e-3,
-          "rel_l1_accum_gpu FP64 oracle mismatch");
-  const double v_rel = got_sums[0] / (got_sums[1] + 1e-8);
-  const double a_rel = got_sums[2] / (got_sums[3] + 1e-8);
-  const double ref_v_rel = v_diff / (v_ref + 1e-8);
-  const double ref_a_rel = a_diff / (a_ref + 1e-8);
-  require(std::abs(v_rel - ref_v_rel) <= 1e-5 && std::abs(a_rel - ref_a_rel) <= 1e-5,
-          "rel_l1 ratio must match FP64 oracle within 1e-5");
-
-  const std::vector<float> got_fc = d_v_fc.download();
-  std::vector<float> ref_fc(k_vid);
-  for (std::size_t i = 0; i < k_vid; ++i) {
-    ref_fc[i] = static_cast<float>(double(h_v_prev[i]) + double(k_alpha) * (double(h_v_prev[i]) - double(h_v_prev2[i])));
-  }
-  require(rel_l2(got_fc, ref_fc) <= 1e-5, "forecast_x0_gpu FP64 oracle mismatch");
 
   plan::Settings tea_s{};
   require(plan::set(tea_s, "step-cache", "tea", cfg.num_layers), "tea setup");
@@ -642,6 +674,10 @@ void test_step_cache_tea_taylor_and_audio_guard(const fs::path& ckpt, const Conf
   plan::Settings tay_s{};
   require(plan::set(tay_s, "step-cache", "taylor", cfg.num_layers), "taylor setup");
   require(plan::set(tay_s, "step-cache-thresh", "10.0", cfg.num_layers), "high thresh to exercise forecast skip");
+  require(!plan::should_skip_step(tay_s, 4, 6, 0.01f, false, true, 0, 0.01f, true),
+          "steps<12 taylor with check_audio must require have_metric");
+  require(plan::should_skip_step(tay_s, 4, 6, 0.01f, true, true, 0, 0.01f, true),
+          "steps<12 taylor with have_metric && audio <= thresh must allow forecast");
 
   const std::size_t vid_elems = std::size_t(b.n_video) * std::size_t(cfg.video_in_channels);
   const std::size_t aud_elems = std::size_t(b.n_audio) * std::size_t(cfg.audio_in_channels);
@@ -711,12 +747,6 @@ void test_step_cache_tea_taylor_and_audio_guard(const fs::path& ckpt, const Conf
   CUDA_CHECK(cudaStreamSynchronize(stream));
   require(dit.graph_captures() == caps_256 + 1, "mutating qkv_chunk must trigger distinct GraphKey recapture");
 
-  d_v_prev.check_guards("step_cache");
-  d_v_prev2.check_guards("step_cache");
-  d_v_curr.check_guards("step_cache");
-  d_v_fc.check_guards("step_cache");
-  d_a_prev.check_guards("step_cache");
-  d_a_curr.check_guards("step_cache");
   d_sums.check_guards("step_cache");
   d_p1_v.check_guards("step_cache");
   d_p2_v.check_guards("step_cache");
@@ -725,12 +755,6 @@ void test_step_cache_tea_taylor_and_audio_guard(const fs::path& ckpt, const Conf
   b.check_guards("step_cache_batch");
 
   dit.release_all();
-  d_v_prev = {};
-  d_v_prev2 = {};
-  d_v_curr = {};
-  d_v_fc = {};
-  d_a_prev = {};
-  d_a_curr = {};
   d_sums = {};
   d_p1_v = {};
   d_p2_v = {};

@@ -813,7 +813,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
 
   if (measuring && reuse_tail_rows > 0) {
     const auto reuse_measure_scope = c.scope();
-    (void)c.alloc<__nv_bfloat16>(reuse_tail_rows, mhc_dim);
+    const int aud_rows = (in.sizes[1] > 0 && reuse_tail_rows > 1) ? std::min(reuse_tail_rows - 1, in.sizes[1]) : 0;
+    const int tail_rows = reuse_tail_rows - aud_rows;
+    (void)c.alloc<__nv_bfloat16>(tail_rows, mhc_dim);
+    if (aud_rows > 0) (void)c.alloc<__nv_bfloat16>(aud_rows, mhc_dim);
   }
 
   if (!measuring) {

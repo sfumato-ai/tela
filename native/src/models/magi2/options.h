@@ -7,7 +7,6 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
-#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -79,18 +78,7 @@ inline int resolve_qkv_chunk_rows(const plan::Settings& s, int default_chunk) no
   return default_chunk;
 }
 
-inline plan::Layout make_plan_layout(int total_rows, int active_rows) {
-  plan::Layout lay{};
-  if (total_rows <= 0) return lay;
-  const int clamped_active = std::clamp(active_rows, 0, total_rows);
-  lay.rows = total_rows;
-  lay.reusable_begin = clamped_active;
-  if (clamped_active > 0) lay.segments.push_back({0, clamped_active, false});
-  if (clamped_active < total_rows) lay.segments.push_back({clamped_active, total_rows, false});
-  lay.engine_row.resize(static_cast<std::size_t>(total_rows));
-  std::iota(lay.engine_row.begin(), lay.engine_row.end(), 0);
-  return lay;
-}
+plan::Layout make_plan_layout(int total_rows, int active_rows);
 
 FamilyExtras parse_extras(const engine::Options& opts, int max_blocks = 0, bool validate_files = true);
 float resolve_decode_fps(std::optional<float> explicit_fps, const Safetensors& st, int lat_t, int n_audio);
