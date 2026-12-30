@@ -786,7 +786,7 @@ void test_ref2v_prep_multimodal_prompt_and_perm() {
       {1024, 1024}, {1200, 896}, {896, 1200}, {1248, 832}, {832, 1248}, {1360, 768}, {768, 1360},
       {1440, 720},  {720, 1440}, {1568, 672}, {1776, 592}, {592, 1776}, {2048, 512}, {512, 2048},
   }};
-  for (const auto [bw, bh] : k_buckets) {
+  for (const auto& [bw, bh] : k_buckets) {
     // Feed a smaller image with exact bucket aspect ratio (1/8 scale) and verify exact bucket selection.
     const int sw = bw / 8;
     const int sh = bh / 8;
