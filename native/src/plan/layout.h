@@ -18,4 +18,11 @@ struct Layout {
   int reusable_begin = 0;
 };
 
+inline bool is_identity_engine_row(const Layout& layout) noexcept {
+  if (layout.rows < 0 || layout.engine_row.size() != static_cast<std::size_t>(layout.rows)) return false;
+  for (int r = 0; r < layout.rows; ++r)
+    if (layout.engine_row[static_cast<std::size_t>(r)] != r) return false;
+  return true;
+}
+
 }

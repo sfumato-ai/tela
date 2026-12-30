@@ -16,10 +16,6 @@
 namespace tela::attn {
 namespace {
 
-std::size_t strided_span_bytes(int rows, long long stride, int heads) {
-  return (std::size_t(rows - 1) * std::size_t(stride) + std::size_t(heads) * head_dim) * sizeof(__nv_bfloat16);
-}
-
 void note_attn_sinks_fp8_fallback(const char* reason) {
   static std::atomic<std::uint64_t> seen_epoch{0};
   perf::state().note_once(seen_epoch, "attn_sinks_fp8_fallback", reason);
@@ -46,8 +42,8 @@ void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaSt
       throw std::runtime_error("attend: routed workspace, out, and sinks must be disjoint");
   }
   if (args.q != nullptr) {
-    const std::size_t q_bytes = strided_span_bytes(args.rows, src.row_stride, args.heads);
-    const std::size_t kv_bytes = strided_span_bytes(args.rows, src.kv_row_stride, eff_kv_heads);
+    const std::size_t q_bytes = strided_bf16_span_bytes(args.rows, src.row_stride, args.heads);
+    const std::size_t kv_bytes = strided_bf16_span_bytes(args.rows, src.kv_row_stride, eff_kv_heads);
     if (overlaps(args.workspace, need, src.q, q_bytes) || overlaps(args.workspace, need, src.k, kv_bytes) ||
         overlaps(args.workspace, need, src.v, kv_bytes) || overlaps(args.out, out_bytes, src.q, q_bytes) ||
         overlaps(args.out, out_bytes, src.k, kv_bytes) || overlaps(args.out, out_bytes, src.v, kv_bytes))
@@ -193,8 +189,8 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
       throw std::runtime_error("attend: dense workspace, out, and sinks must be disjoint");
   }
   if (separate) {
-    const std::size_t q_bytes = strided_span_bytes(args.rows, src.row_stride, args.heads);
-    const std::size_t kv_bytes = strided_span_bytes(eff_kv, src.kv_row_stride, eff_kv_heads);
+    const std::size_t q_bytes = strided_bf16_span_bytes(args.rows, src.row_stride, args.heads);
+    const std::size_t kv_bytes = strided_bf16_span_bytes(eff_kv, src.kv_row_stride, eff_kv_heads);
     if (overlaps(args.workspace, need, src.q, q_bytes) || overlaps(args.workspace, need, src.k, kv_bytes) ||
         overlaps(args.workspace, need, src.v, kv_bytes) || overlaps(args.out, out_bytes, src.q, q_bytes) ||
         overlaps(args.out, out_bytes, src.k, kv_bytes) || overlaps(args.out, out_bytes, src.v, kv_bytes))

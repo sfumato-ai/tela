@@ -9,6 +9,7 @@
 #include "models/common/fit.h"
 #include "models/common/resample.h"
 #include "models/magi2/audio_vae.h"
+#include "models/magi2/ref_media.h"
 #include "models/wan_vae/wan_vae.h"
 #include "nn/ctx.h"
 
@@ -34,6 +35,7 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
   const bool has_i2v = (req.i2v_rgb != nullptr && req.i2v_w > 0 && req.i2v_h > 0);
   const bool has_last_frame = (req.last_frame_pic != nullptr && !req.last_frame_pic->rgb.empty());
   const bool has_refs = !req.ref_pics.empty();
+  const bool has_vid_refs = !req.ref_vids.empty();
   const bool any_video_pinned =
       std::any_of(req.pinned_lat_frames.begin(), req.pinned_lat_frames.end(), [](std::uint8_t v) { return v != 0u; });
 
@@ -208,6 +210,19 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
     }
   }
 
+  auto append_ref_tokens = [&](const std::vector<float>& lat_cthw, int rt, int rh, int rw) {
+    const std::size_t thw = checked::mul(checked::mul(std::size_t(rt), std::size_t(rh)), std::size_t(rw));
+    const int c_dim = cfg.video_in_channels;
+    const std::size_t base_row = res.ref_vid_rows.size();
+    res.ref_vid_rows.resize(base_row + thw * static_cast<std::size_t>(c_dim));
+    for (std::size_t p = 0; p < thw; ++p) {
+      float* dst_row = res.ref_vid_rows.data() + base_row + p * static_cast<std::size_t>(c_dim);
+      for (int ch = 0; ch < c_dim; ++ch) {
+        dst_row[ch] = lat_cthw[static_cast<std::size_t>(ch) * thw + p];
+      }
+    }
+  };
+
   if (has_refs) {
     res.ref_specs.image_hw.reserve(req.ref_pics.size());
     for (const tela_picture& pic : req.ref_pics) {
@@ -223,17 +238,51 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
       const std::vector<float> lat_chw = encode_one_frame(rgb_chw, prep.height, prep.width);
       const int ref_h = prep.height / k_vae_spatial_stride;
       const int ref_w = prep.width / k_vae_spatial_stride;
-      const std::size_t ref_hw = static_cast<std::size_t>(ref_h) * static_cast<std::size_t>(ref_w);
-      const int c_dim = cfg.video_in_channels;
-      const std::size_t base_row = res.ref_vid_rows.size();
-      res.ref_vid_rows.resize(base_row + ref_hw * static_cast<std::size_t>(c_dim));
-      for (std::size_t p = 0; p < ref_hw; ++p) {
-        float* dst_row = res.ref_vid_rows.data() + base_row + p * static_cast<std::size_t>(c_dim);
-        for (int ch = 0; ch < c_dim; ++ch) {
-          dst_row[ch] = lat_chw[static_cast<std::size_t>(ch) * ref_hw + p];
+      append_ref_tokens(lat_chw, 1, ref_h, ref_w);
+      res.ref_specs.image_hw.push_back({ref_h, ref_w});
+    }
+  }
+
+  if (has_vid_refs) {
+    res.ref_specs.video_thw.reserve(req.ref_vids.size());
+    for (const tela_video& vid : req.ref_vids) {
+      const PreparedRefVideo pv =
+          prepare_reference_video(vid.rgb, vid.frames, vid.width, vid.height, static_cast<double>(vid.fps));
+      const std::size_t px = checked::mul(std::size_t(pv.width), std::size_t(pv.height));
+      std::vector<float> rgb_tchw(checked::mul(std::size_t(pv.frames), checked::mul(std::size_t(3), px)));
+      for (int f = 0; f < pv.frames; ++f) {
+        const std::uint8_t* src_f = pv.rgb.data() + static_cast<std::size_t>(f) * px * 3u;
+        float* dst_f = rgb_tchw.data() + static_cast<std::size_t>(f) * 3u * px;
+        for (std::size_t i = 0; i < px; ++i) {
+          for (int ch = 0; ch < 3; ++ch) {
+            dst_f[static_cast<std::size_t>(ch) * px + i] =
+                static_cast<float>(src_f[i * 3u + static_cast<std::size_t>(ch)]) / 127.5f - 1.0f;
+          }
         }
       }
-      res.ref_specs.image_hw.push_back({ref_h, ref_w});
+      const int ref_t = 1 + (pv.frames - 1) / k_vae_temporal_stride;
+      const int ref_h = pv.height / k_vae_spatial_stride;
+      const int ref_w = pv.width / k_vae_spatial_stride;
+      const int enc_tile = std::max(pv.height, pv.width);
+      const std::size_t rgb_bytes = rgb_tchw.size() * sizeof(float);
+      const std::size_t lat_elems =
+          checked::mul(std::size_t(cfg.video_in_channels),
+                       checked::mul(std::size_t(ref_t), checked::mul(std::size_t(ref_h), std::size_t(ref_w))));
+      const std::size_t lat_bytes = lat_elems * sizeof(float);
+      const std::size_t vae_ws = enc_vae->scratch_bytes(pv.frames, pv.height, pv.width, false, enc_tile);
+      const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
+      const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
+      ensure_arena(codec_arena, checked::add(o_ws, checked::round_up(vae_ws, 256u)));
+      auto* d_rgb = reinterpret_cast<float*>(codec_arena.at(0));
+      auto* d_lat = reinterpret_cast<float*>(codec_arena.at(o_lat));
+      void* d_ws = codec_arena.at(o_ws);
+      stage.upload(d_rgb, rgb_tchw.data(), rgb_bytes, stream);
+      nn::Ctx vctx = nn::Ctx::over(d_ws, vae_ws, stream);
+      enc_vae->encode(vctx, d_rgb, pv.frames, pv.height, pv.width, d_lat, nullptr, stream, enc_tile);
+      std::vector<float> lat_cthw(lat_elems);
+      stage.download(lat_cthw.data(), d_lat, lat_bytes, stream);
+      append_ref_tokens(lat_cthw, ref_t, ref_h, ref_w);
+      res.ref_specs.video_thw.push_back({ref_t, ref_h, ref_w});
     }
   }
 
@@ -291,22 +340,18 @@ ForcedAudioResult encode_forced_audio(const FamilyExtras& extras, const tela_inp
 
   const int target_samples = n_audio * tela::magi2::AudioVaeConfig{}.hop_length;
   const std::size_t aud_elems = static_cast<std::size_t>(n_audio) * static_cast<std::size_t>(audio_channels_dim);
-  std::vector<float> planar(static_cast<std::size_t>(target_samples) * 2u, 0.0f);
 
   ForcedAudioResult res{};
   res.passthrough_pcm.assign(static_cast<std::size_t>(target_samples) * 2u, 0.0f);
   res.passthrough_rate = k_target_rate;
   const int copy_samples = std::min(src_samples, target_samples);
   for (int i = 0; i < copy_samples; ++i) {
-    const float l = planar_44k[static_cast<std::size_t>(i)];
-    const float r = planar_44k[static_cast<std::size_t>(src_samples) + static_cast<std::size_t>(i)];
-    planar[static_cast<std::size_t>(i)] = l;
-    planar[static_cast<std::size_t>(target_samples) + static_cast<std::size_t>(i)] = r;
-    res.passthrough_pcm[static_cast<std::size_t>(i) * 2u] = l;
-    res.passthrough_pcm[static_cast<std::size_t>(i) * 2u + 1u] = r;
+    res.passthrough_pcm[static_cast<std::size_t>(i) * 2u] = planar_44k[static_cast<std::size_t>(i)];
+    res.passthrough_pcm[static_cast<std::size_t>(i) * 2u + 1u] =
+        planar_44k[static_cast<std::size_t>(src_samples) + static_cast<std::size_t>(i)];
   }
 
-  auto enc_avae = tela::magi2::AudioVae::load(extras.audio_vae, extras.audio_latent_stats, stream, true);
+  auto enc_avae = tela::magi2::AudioVae::load_encoder(extras.audio_vae, extras.audio_latent_stats, stream);
   struct AudioEncCleanup {
     tela::magi2::AudioVae* vae = nullptr;
     Arena* arena = nullptr;
@@ -320,18 +365,18 @@ ForcedAudioResult encode_forced_audio(const FamilyExtras& extras, const tela_inp
     }
   } aud_cleanup{enc_avae.get(), &codec_arena, stream};
   PinnedUploader stage("magi2_audio_enc_stage");
-  const std::size_t pcm_bytes = planar.size() * sizeof(float);
+  const std::size_t pcm_bytes = res.passthrough_pcm.size() * sizeof(float);
   const std::size_t lat_bytes = aud_elems * sizeof(float);
-  const std::size_t ws_bytes = enc_avae->encode_scratch_bytes(n_audio);
+  const std::size_t ws_bytes = enc_avae->encode_scratch_bytes(target_samples);
   const std::size_t o_lat = checked::round_up(pcm_bytes, 256u);
   const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
   ensure_arena(codec_arena, checked::add(o_ws, checked::round_up(ws_bytes, 256u)));
   auto* d_pcm = reinterpret_cast<float*>(codec_arena.at(0));
   auto* d_lat = reinterpret_cast<float*>(codec_arena.at(o_lat));
   void* d_ws = codec_arena.at(o_ws);
-  stage.upload(d_pcm, planar.data(), pcm_bytes, stream);
+  stage.upload(d_pcm, res.passthrough_pcm.data(), pcm_bytes, stream);
   nn::Ctx actx = nn::Ctx::over(d_ws, ws_bytes, stream);
-  enc_avae->encode(actx, d_pcm, n_audio, d_lat, stream);
+  enc_avae->encode(actx, d_pcm, target_samples, d_lat, stream);
   res.clean_aud.resize(aud_elems);
   stage.download(res.clean_aud.data(), d_lat, lat_bytes, stream);
   res.mask_aud.assign(aud_elems, 0.0f);

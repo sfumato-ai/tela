@@ -497,6 +497,19 @@ ear_glu_silu_f32_kernel(const float* __restrict__ in, float* __restrict__ out, i
 }
 
 __global__ void __launch_bounds__(k_block)
+ear_split_mean_norm_f32_kernel(const float* __restrict__ src_t2c, const float* __restrict__ mean,
+                               const float* __restrict__ std_dev, float* __restrict__ out_tc, int steps, int dim) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(steps) * std::size_t(dim);
+  if (idx >= total) return;
+
+  const std::size_t t = idx / std::size_t(dim);
+  const std::size_t d = idx - t * std::size_t(dim);
+  const float x = src_t2c[t * (std::size_t(2) * std::size_t(dim)) + d];
+  out_tc[idx] = (x - mean[d]) / std_dev[d];
+}
+
+__global__ void __launch_bounds__(k_block)
 ear_interleaved_to_planar_f32_kernel(const float* __restrict__ src_tc, float* __restrict__ dst_ct, int frames,
                                      int channels) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
@@ -658,27 +671,48 @@ scatter_moe_head_kernel(const ElemT* __restrict__ head_in, ElemT* __restrict__ o
   out[(r * std::size_t(num_heads) + std::size_t(head_idx)) * std::size_t(d_head) + c] = head_in[idx];
 }
 
-__global__ void __launch_bounds__(k_block)
-ear_planar_to_interleaved_kernel(const float* __restrict__ src_ct, float* __restrict__ dst_tc, int frames,
-                                 int channels) {
-  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  const std::size_t total = std::size_t(frames) * std::size_t(channels);
-  if (idx >= total) return;
-  const std::size_t f = idx / std::size_t(channels);
-  const std::size_t c = idx - f * std::size_t(channels);
-  dst_tc[idx] = src_ct[c * std::size_t(frames) + f];
+__device__ __forceinline__ std::uint32_t swap_nibbles_u32(std::uint32_t v) noexcept {
+  return ((v & 0x0F0F0F0Fu) << 4) | ((v & 0xF0F0F0F0u) >> 4);
 }
 
 __global__ void __launch_bounds__(k_block)
-ear_norm_first_half_kernel(const float* __restrict__ src_t2c, const float* __restrict__ mean,
-                           const float* __restrict__ std_dev, float* __restrict__ dst_tc, int steps, int dim) {
+nvfp4_swap_nibbles_u4_kernel(uint4* __restrict__ data, std::size_t vec_count) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  const std::size_t total = std::size_t(steps) * std::size_t(dim);
-  if (idx >= total) return;
-  const std::size_t t = idx / std::size_t(dim);
-  const std::size_t c = idx - t * std::size_t(dim);
-  const float x = src_t2c[t * (std::size_t(dim) * 2u) + c];
-  dst_tc[idx] = (x - mean[c]) / std_dev[c];
+  if (idx >= vec_count) return;
+  uint4 v = data[idx];
+  v.x = swap_nibbles_u32(v.x);
+  v.y = swap_nibbles_u32(v.y);
+  v.z = swap_nibbles_u32(v.z);
+  v.w = swap_nibbles_u32(v.w);
+  data[idx] = v;
+}
+
+__global__ void __launch_bounds__(k_block)
+nvfp4_swap_nibbles_u8_kernel(std::uint8_t* __restrict__ data, std::size_t bytes) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (idx >= bytes) return;
+  const std::uint8_t b = data[idx];
+  data[idx] = static_cast<std::uint8_t>((b >> 4) | (b << 4));
+}
+
+__global__ void __launch_bounds__(k_block)
+nvfp4_unswizzle_128x4_kernel(const std::uint32_t* __restrict__ src32, std::uint32_t* __restrict__ dst32, int planes,
+                             int r_tiles, int c_tiles) {
+  const std::size_t groups_per_plane = std::size_t(r_tiles) * std::size_t(c_tiles) * 128u;
+  const std::size_t total_groups = std::size_t(planes) * groups_per_plane;
+  const std::size_t g = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (g >= total_groups) return;
+
+  const std::size_t p = g / groups_per_plane;
+  const std::size_t rem = g - p * groups_per_plane;
+  const int r4 = static_cast<int>(rem & 3u);
+  const int r32 = static_cast<int>((rem >> 2) & 31u);
+  const std::size_t tile = rem >> 7;
+  const int rt = static_cast<int>(tile / std::size_t(c_tiles));
+  const int ct = static_cast<int>(tile - std::size_t(rt) * std::size_t(c_tiles));
+  const int row = rt * 128 + r4 * 32 + r32;
+  const std::size_t dst_idx = p * groups_per_plane + std::size_t(row) * std::size_t(c_tiles) + std::size_t(ct);
+  dst32[dst_idx] = src32[g];
 }
 
 template <bool Scatter>
@@ -880,6 +914,25 @@ void ear_denorm_f32(const float* latents, const float* mean, const float* std_de
   CUDA_CHECK(cudaGetLastError());
 }
 
+void ear_split_mean_norm_f32(const float* src_t2c, const float* mean, const float* std_dev, float* out_tc, int steps,
+                             int dim, cudaStream_t stream) {
+  if (steps == 0) return;
+  TELA_CHECK(src_t2c != nullptr && mean != nullptr && std_dev != nullptr && out_tc != nullptr,
+             "magi2::ops::ear_split_mean_norm_f32: null pointer");
+  TELA_CHECK(steps > 0 && dim > 0, "magi2::ops::ear_split_mean_norm_f32: invalid dimensions");
+  const std::size_t src_bytes = std::size_t(steps) * (std::size_t(2) * std::size_t(dim)) * sizeof(float);
+  const std::size_t out_bytes = std::size_t(steps) * std::size_t(dim) * sizeof(float);
+  const std::size_t stats_bytes = std::size_t(dim) * sizeof(float);
+  TELA_CHECK(!overlaps(out_tc, out_bytes, src_t2c, src_bytes),
+             "magi2::ops::ear_split_mean_norm_f32: src and out overlap");
+  TELA_CHECK(!overlaps(out_tc, out_bytes, mean, stats_bytes) && !overlaps(out_tc, out_bytes, std_dev, stats_bytes),
+             "magi2::ops::ear_split_mean_norm_f32: stats and out overlap");
+  const std::size_t total = std::size_t(steps) * std::size_t(dim);
+  ear_split_mean_norm_f32_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(src_t2c, mean, std_dev, out_tc,
+                                                                                     steps, dim);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void ear_rope32_attn_f32(const float* qkv, float* out, int steps, int heads, int head_dim, cudaStream_t stream) {
   if (steps == 0) return;
   TELA_CHECK(qkv != nullptr && out != nullptr, "magi2::ops::ear_rope32_attn_f32: null pointer");
@@ -1023,29 +1076,34 @@ void scatter_moe_head_bf16(const __nv_bfloat16* head_in, __nv_bfloat16* out, int
   CUDA_CHECK(cudaGetLastError());
 }
 
-void ear_planar_to_interleaved_f32(const float* src_ct, float* dst_tc, int frames, int channels, cudaStream_t stream) {
-  if (frames == 0 || channels == 0) return;
-  TELA_CHECK(src_ct != nullptr && dst_tc != nullptr, "magi2::ops::ear_planar_to_interleaved_f32: null pointer");
-  TELA_CHECK(frames > 0 && channels > 0, "magi2::ops::ear_planar_to_interleaved_f32: invalid dims");
-  const std::size_t total = std::size_t(frames) * std::size_t(channels);
-  TELA_CHECK(!overlaps(src_ct, total * sizeof(float), dst_tc, total * sizeof(float)),
-             "magi2::ops::ear_planar_to_interleaved_f32: src and dst overlap");
-  ear_planar_to_interleaved_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(src_ct, dst_tc, frames,
-                                                                                       channels);
+void nvfp4_swap_nibbles_inplace(std::uint8_t* data, std::size_t bytes, cudaStream_t stream) {
+  if (bytes == 0) return;
+  TELA_CHECK(data != nullptr, "magi2::ops::nvfp4_swap_nibbles_inplace: null pointer");
+  if (is_aligned16(data) && (bytes & 15u) == 0u) {
+    const std::size_t vecs = bytes >> 4;
+    nvfp4_swap_nibbles_u4_kernel<<<blocks_for(vecs, k_block), k_block, 0, stream>>>(reinterpret_cast<uint4*>(data),
+                                                                                    vecs);
+  } else {
+    nvfp4_swap_nibbles_u8_kernel<<<blocks_for(bytes, k_block), k_block, 0, stream>>>(data, bytes);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
-void ear_norm_first_half_f32(const float* src_t2c, const float* mean, const float* std_dev, float* dst_tc, int steps,
-                             int dim, cudaStream_t stream) {
-  if (steps == 0 || dim == 0) return;
-  TELA_CHECK(src_t2c != nullptr && mean != nullptr && std_dev != nullptr && dst_tc != nullptr,
-             "magi2::ops::ear_norm_first_half_f32: null pointer");
-  TELA_CHECK(steps > 0 && dim > 0, "magi2::ops::ear_norm_first_half_f32: invalid dims");
-  const std::size_t total = std::size_t(steps) * std::size_t(dim);
-  TELA_CHECK(!overlaps(src_t2c, total * 2u * sizeof(float), dst_tc, total * sizeof(float)),
-             "magi2::ops::ear_norm_first_half_f32: src and dst overlap");
-  ear_norm_first_half_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(src_t2c, mean, std_dev, dst_tc, steps,
-                                                                                 dim);
+void nvfp4_unswizzle_128x4(const std::uint8_t* src, std::uint8_t* dst, int planes, int rows, int scale_cols,
+                           cudaStream_t stream) {
+  if (planes == 0) return;
+  TELA_CHECK(src != nullptr && dst != nullptr, "magi2::ops::nvfp4_unswizzle_128x4: null pointer");
+  TELA_CHECK(planes > 0 && rows > 0 && (rows % 128) == 0 && scale_cols > 0 && (scale_cols % 4) == 0,
+             "magi2::ops::nvfp4_unswizzle_128x4: invalid dims (require rows % 128 == 0 and scale_cols % 4 == 0)");
+  TELA_CHECK((reinterpret_cast<std::uintptr_t>(src) & 3u) == 0u && (reinterpret_cast<std::uintptr_t>(dst) & 3u) == 0u,
+             "magi2::ops::nvfp4_unswizzle_128x4: src and dst must be 4-byte aligned");
+  const std::size_t total_bytes = std::size_t(planes) * std::size_t(rows) * std::size_t(scale_cols);
+  TELA_CHECK(!overlaps(src, total_bytes, dst, total_bytes), "magi2::ops::nvfp4_unswizzle_128x4: src overlaps dst");
+  const int r_tiles = rows / 128;
+  const int c_tiles = scale_cols / 4;
+  const std::size_t total_groups = std::size_t(planes) * std::size_t(r_tiles) * std::size_t(c_tiles) * 128u;
+  nvfp4_unswizzle_128x4_kernel<<<blocks_for(total_groups, k_block), k_block, 0, stream>>>(
+      reinterpret_cast<const std::uint32_t*>(src), reinterpret_cast<std::uint32_t*>(dst), planes, r_tiles, c_tiles);
   CUDA_CHECK(cudaGetLastError());
 }
 

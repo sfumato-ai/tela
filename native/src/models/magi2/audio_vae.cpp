@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -31,6 +32,8 @@ namespace tela::magi2 {
 namespace {
 
 constexpr int k_halo = 32;
+constexpr int k_enc_chunk = 128;
+constexpr int k_enc_halo = 16;
 constexpr float k_ln_eps = 1e-5f;
 constexpr std::size_t k_blas_ws_bytes = std::size_t(16) << 20;
 constexpr std::size_t k_align_bytes = 256u;
@@ -69,6 +72,7 @@ struct TransformerLayerW {
 
 struct ResUnitW {
   SnakeW act{};
+  SnakeW act2{};
   ConvW conv1{};
   ConvW conv2{};
   int dilation = 1;
@@ -84,7 +88,7 @@ struct DecBlockW {
 
 struct EncBlockW {
   std::array<ResUnitW, 3> units{};
-  SnakeW act{};
+  SnakeW act_down{};
   ConvW down{};
   int stride = 1;
   int pad = 0;
@@ -99,9 +103,13 @@ struct AudioWeights {
   std::array<DecBlockW, AudioVaeConfig::k_num_blocks> blocks{};
   SnakeW dec_act{};
   ConvW dec_out{};
-  bool has_encoder = false;
+};
+
+struct AudioEncoderWeights {
+  const float* mean = nullptr;
+  const float* std_dev = nullptr;
   ConvW enc_in{};
-  std::array<EncBlockW, AudioVaeConfig::k_num_blocks> enc_blocks{};
+  std::array<EncBlockW, AudioVaeConfig::k_num_blocks> blocks{};
   SnakeW enc_act{};
   ConvW enc_out{};
 };
@@ -109,6 +117,38 @@ struct AudioWeights {
 std::string conv_weight_key(const Safetensors& st, const std::string& prefix) {
   if (st.has(prefix + ".weight_v")) return prefix + ".weight_v";
   return prefix + ".weight";
+}
+
+AudioVaeConfig probe_audio_encoder_config(const Safetensors& st) {
+  AudioVaeConfig cfg{};
+  const auto& ein = st.at(conv_weight_key(st, "encoder.layers.0")).shape;
+  TELA_CHECK(ein.size() == 3 && ein[0] > 0 && ein[1] == AudioVaeConfig::k_out_channels && ein[2] == 7,
+             "EAR_VAE encoder: invalid encoder.layers.0 shape");
+  cfg.widths[0] = static_cast<int>(ein[0]);
+
+  std::size_t hop = 1;
+  for (int b = 0; b < AudioVaeConfig::k_num_blocks; ++b) {
+    const std::string bp = "encoder.layers." + std::to_string(b + 1) + ".layers.4";
+    const auto& dn_sh = st.at(conv_weight_key(st, bp)).shape;
+    TELA_CHECK(dn_sh.size() == 3 && dn_sh[0] > 0 && dn_sh[1] == cfg.widths[static_cast<std::size_t>(b)],
+               "EAR_VAE encoder: block channel mismatch at " + bp);
+    TELA_CHECK(dn_sh[2] >= 2 && (dn_sh[2] % 2) == 0, "EAR_VAE encoder: invalid downsample kernel size at " + bp);
+    const int out_c = static_cast<int>(dn_sh[0]);
+    const int stride = static_cast<int>(dn_sh[2] / 2);
+    cfg.widths[static_cast<std::size_t>(b + 1)] = out_c;
+    cfg.strides[static_cast<std::size_t>(AudioVaeConfig::k_num_blocks - 1 - b)] = stride;
+    hop = checked::mul(hop, static_cast<std::size_t>(stride));
+    TELA_CHECK(hop <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
+               "EAR_VAE encoder: hop_length overflow");
+  }
+  cfg.hop_length = static_cast<int>(hop);
+
+  const auto& eout = st.at(conv_weight_key(st, "encoder.layers.7")).shape;
+  TELA_CHECK(eout.size() == 3 && eout[0] > 0 && (eout[0] % 2) == 0 &&
+                 eout[1] == cfg.widths[AudioVaeConfig::k_num_blocks] && eout[2] == 3,
+             "EAR_VAE encoder: invalid encoder.layers.7 shape");
+  cfg.latent_dim = static_cast<int>(eout[0] / 2);
+  return cfg;
 }
 
 AudioVaeConfig probe_audio_config(const Safetensors& st) {
@@ -289,7 +329,7 @@ struct AudioPacker {
     return cv;
   }
 
-  void walk(const AudioVaeConfig& cfg, AudioWeights& w, bool load_encoder) {
+  void walk(const AudioVaeConfig& cfg, AudioWeights& w) {
     w.mean = alloc_f32(static_cast<std::size_t>(cfg.latent_dim));
     w.std_dev = alloc_f32(static_cast<std::size_t>(cfg.latent_dim));
     w.zero_ln_beta = alloc_f32(static_cast<std::size_t>(cfg.latent_dim));
@@ -340,32 +380,46 @@ struct AudioPacker {
 
     w.dec_act = load_snake("decoder.layers.6", cfg.widths[0]);
     w.dec_out = load_conv("decoder.layers.7", AudioVaeConfig::k_out_channels, cfg.widths[0], 7, false, false);
+  }
 
-    w.has_encoder = load_encoder && (st->has("encoder.layers.0.weight_v") || st->has("encoder.layers.0.weight"));
-    if (w.has_encoder) {
-      w.enc_in = load_conv("encoder.layers.0", cfg.widths[0], AudioVaeConfig::k_out_channels, 7, false, true);
-      for (int b = 0; b < AudioVaeConfig::k_num_blocks; ++b) {
-        const std::string bp = "encoder.layers." + std::to_string(b + 1) + ".layers.";
-        const int in_c = cfg.widths[static_cast<std::size_t>(b)];
-        const int out_c = cfg.widths[static_cast<std::size_t>(b + 1)];
-        const int stride = cfg.strides[static_cast<std::size_t>(AudioVaeConfig::k_num_blocks - 1 - b)];
-        EncBlockW& blk = w.enc_blocks[static_cast<std::size_t>(b)];
-        blk.stride = stride;
-        blk.pad = (stride + 1) / 2;
-        for (int u = 0; u < 3; ++u) {
-          const std::string up = bp + std::to_string(u) + ".layers.";
-          ResUnitW& ru = blk.units[static_cast<std::size_t>(u)];
-          ru.dilation = k_res_dilations[static_cast<std::size_t>(u)];
-          ru.act = load_snake(up + "0", in_c);
-          ru.conv1 = load_conv(up + "1", in_c, in_c, 7, false, true);
-          ru.conv2 = load_conv(up + "3", in_c, in_c, 1, false, true);
-        }
-        blk.act = load_snake(bp + "3", in_c);
-        blk.down = load_conv(bp + "4", out_c, in_c, 2 * stride, false, true);
-      }
-      w.enc_act = load_snake("encoder.layers.6", top_c);
-      w.enc_out = load_conv("encoder.layers.7", 2 * cfg.latent_dim, top_c, 3, false, true);
+  void walk_encoder(const AudioVaeConfig& cfg, AudioEncoderWeights& w) {
+    w.mean = alloc_f32(static_cast<std::size_t>(cfg.latent_dim));
+    w.std_dev = alloc_f32(static_cast<std::size_t>(cfg.latent_dim));
+    if (host_base) {
+      TELA_CHECK(mean_host.size() == static_cast<std::size_t>(cfg.latent_dim) &&
+                     std_host.size() == static_cast<std::size_t>(cfg.latent_dim),
+                 "EAR_VAE encoder: stats length mismatch");
+      std::memcpy(host_ptr(w.mean), mean_host.data(), mean_host.size() * sizeof(float));
+      std::memcpy(host_ptr(w.std_dev), std_host.data(), std_host.size() * sizeof(float));
     }
+
+    w.enc_in = load_conv("encoder.layers.0", cfg.widths[0], AudioVaeConfig::k_out_channels, 7, false, true);
+
+    for (int b = 0; b < AudioVaeConfig::k_num_blocks; ++b) {
+      const std::string bp = "encoder.layers." + std::to_string(b + 1) + ".layers.";
+      const int in_c = cfg.widths[static_cast<std::size_t>(b)];
+      const int out_c = cfg.widths[static_cast<std::size_t>(b + 1)];
+      const int stride = cfg.strides[static_cast<std::size_t>(AudioVaeConfig::k_num_blocks - 1 - b)];
+      EncBlockW& blk = w.blocks[static_cast<std::size_t>(b)];
+      blk.stride = stride;
+      blk.pad = (stride + 1) / 2;
+
+      for (int u = 0; u < 3; ++u) {
+        const std::string up = bp + std::to_string(u) + ".layers.";
+        ResUnitW& ru = blk.units[static_cast<std::size_t>(u)];
+        ru.dilation = k_res_dilations[static_cast<std::size_t>(u)];
+        ru.act = load_snake(up + "0", in_c);
+        ru.conv1 = load_conv(up + "1", in_c, in_c, 7, false, true);
+        ru.act2 = st->has(up + "2.alpha") ? load_snake(up + "2", in_c) : ru.act;
+        ru.conv2 = load_conv(up + "3", in_c, in_c, 1, false, true);
+      }
+      blk.act_down = load_snake(bp + "3", in_c);
+      blk.down = load_conv(bp + "4", out_c, in_c, 2 * stride, false, true);
+    }
+
+    const int top_c = cfg.widths[AudioVaeConfig::k_num_blocks];
+    w.enc_act = load_snake("encoder.layers.6", top_c);
+    w.enc_out = load_conv("encoder.layers.7", 2 * cfg.latent_dim, top_c, 3, false, true);
   }
 };
 
@@ -517,79 +571,127 @@ void decode_impl(nn::Ctx& c, const AudioVaeConfig& cfg, const AudioWeights& w, c
   }
 }
 
-void encode_impl(nn::Ctx& c, const AudioVaeConfig& cfg, const AudioWeights& w, const float* stereo_2s_in, int steps,
-                 float* latents_a64_out, cudaStream_t stream) {
-  TELA_CHECK(w.has_encoder, "AudioVae::encode: checkpoint does not contain encoder weights");
-  TELA_CHECK(steps > 0, "AudioVae::encode: steps must be > 0");
+std::size_t max_enc_stage_floats(const AudioVaeConfig& cfg, int max_piece_samples) {
+  std::size_t best = kernels::Seq1d{nullptr, max_piece_samples, AudioVaeConfig::k_out_channels, k_halo, 1}.floats();
+  int len = max_piece_samples;
+  best = std::max(best, kernels::Seq1d{nullptr, len, cfg.widths[0], k_halo, 1}.floats());
+  for (int b = 0; b < AudioVaeConfig::k_num_blocks; ++b) {
+    const int stride = cfg.strides[static_cast<std::size_t>(AudioVaeConfig::k_num_blocks - 1 - b)];
+    const int pad = (stride + 1) / 2;
+    const kernels::Conv1dParams dp{cfg.widths[static_cast<std::size_t>(b)],
+                                   cfg.widths[static_cast<std::size_t>(b + 1)], 2 * stride, stride, 1, pad, 1, false,
+                                   false};
+    len = dp.out_rows(len);
+    best = std::max(best, kernels::Seq1d{nullptr, std::max(1, len), cfg.widths[static_cast<std::size_t>(b + 1)], k_halo,
+                                         1}
+                              .floats());
+  }
+  best = std::max(best, kernels::Seq1d{nullptr, std::max(1, len), 2 * cfg.latent_dim, k_halo, 1}.floats());
+  return best;
+}
+
+void encode_impl(nn::Ctx& c, const AudioVaeConfig& cfg, const AudioEncoderWeights& w, const float* stereo_s2,
+                 int sample_frames, float* latents_a64_out, cudaStream_t stream) {
+  const int total_steps = cfg.encode_steps(sample_frames);
+  TELA_CHECK(total_steps > 0, "AudioVae::encode: sample_frames must be >= hop_length");
   if (!c.is_measuring()) {
-    TELA_CHECK(stereo_2s_in != nullptr && latents_a64_out != nullptr, "AudioVae::encode: null I/O buffer");
+    TELA_CHECK(stereo_s2 != nullptr && latents_a64_out != nullptr, "AudioVae::encode: null I/O buffer");
+  }
+
+  int max_piece_samples = 0;
+  for (int start = 0; start < total_steps; start += k_enc_chunk) {
+    const int end = std::min(start + k_enc_chunk, total_steps);
+    const int left = std::max(0, start - k_enc_halo);
+    const int right_samples = (end + k_enc_halo < total_steps) ? (end + k_enc_halo) * cfg.hop_length : sample_frames;
+    max_piece_samples = std::max(max_piece_samples, right_samples - left * cfg.hop_length);
   }
 
   auto outer = c.scope();
   const nn::Workspace blas_ws = c.alloc_ws(k_blas_ws_bytes);
-  const std::size_t stage_floats = max_stage_floats(cfg, steps);
+  const std::size_t stage_floats = max_enc_stage_floats(cfg, max_piece_samples);
   auto* buf_a = static_cast<float*>(c.alloc_ws(stage_floats * sizeof(float)).data);
   auto* buf_b = static_cast<float*>(c.alloc_ws(stage_floats * sizeof(float)).data);
   auto* buf_c = static_cast<float*>(c.alloc_ws(stage_floats * sizeof(float)).data);
+  if (c.is_measuring()) return;
 
-  const int total_samples = cfg.output_samples(steps);
-  kernels::Seq1d in_seq{buf_b, total_samples, AudioVaeConfig::k_out_channels, k_halo, 1};
-  if (!c.is_measuring()) {
+  for (int start = 0; start < total_steps; start += k_enc_chunk) {
+    const int end = std::min(start + k_enc_chunk, total_steps);
+    const int left = std::max(0, start - k_enc_halo);
+    const int right_samples = (end + k_enc_halo < total_steps) ? (end + k_enc_halo) * cfg.hop_length : sample_frames;
+    const int piece_samples = right_samples - left * cfg.hop_length;
+
+    float* p_x = buf_a;
+    float* p_h = buf_b;
+    float* p_g = buf_c;
+
+    kernels::Seq1d in_seq{p_h, piece_samples, AudioVaeConfig::k_out_channels, k_halo, 1};
     kernels::zero_seq1d_halos(in_seq, stream);
-    ops::ear_planar_to_interleaved_f32(stereo_2s_in, in_seq.at(0), total_samples, AudioVaeConfig::k_out_channels,
-                                       stream);
-  }
+    CUDA_CHECK(cudaMemcpyAsync(in_seq.at(0),
+                               stereo_s2 + static_cast<std::size_t>(left) * static_cast<std::size_t>(cfg.hop_length) *
+                                               AudioVaeConfig::k_out_channels,
+                               static_cast<std::size_t>(piece_samples) * AudioVaeConfig::k_out_channels * sizeof(float),
+                               cudaMemcpyDeviceToDevice, stream));
 
-  float* p_x = buf_a;
-  float* p_h = buf_b;
-  float* p_g = buf_c;
-
-  int cur_len = total_samples;
-  int cur_c = cfg.widths[0];
-  if (!c.is_measuring()) {
+    int cur_len = piece_samples;
+    int cur_c = cfg.widths[0];
     kernels::Seq1d y0{p_x, cur_len, cur_c, 0, 1};
     const kernels::Conv1dParams p0{w.enc_in.in, w.enc_in.out, w.enc_in.taps, 1, 1, 3, 1, false, false};
     kernels::conv1d(in_seq, w.enc_in.weight, w.enc_in.bias, p0, y0, blas_ws.data, blas_ws.bytes, stream);
-  }
 
-  for (int b = 0; b < AudioVaeConfig::k_num_blocks; ++b) {
-    const EncBlockW& blk = w.enc_blocks[static_cast<std::size_t>(b)];
-    const int next_len = cur_len / blk.stride;
-    const int next_c = blk.down.out;
-    if (!c.is_measuring()) {
+    for (int b = 0; b < AudioVaeConfig::k_num_blocks; ++b) {
+      const EncBlockW& blk = w.blocks[static_cast<std::size_t>(b)];
       kernels::Seq1d cur_x{p_x, cur_len, cur_c, 0, 1};
       kernels::Seq1d cur_h{p_h, cur_len, cur_c, k_halo, 1};
       kernels::Seq1d cur_g{p_g, cur_len, cur_c, 0, 1};
       kernels::zero_seq1d_halos(cur_h, stream);
+
       for (const ResUnitW& ru : blk.units) {
         kernels::snake1d(cur_x, ru.act.alpha, cur_h, stream, ru.act.inv_beta);
         const kernels::Conv1dParams p1{ru.conv1.in, ru.conv1.out, ru.conv1.taps, 1, ru.dilation, 3 * ru.dilation, 1,
                                        false, false};
         kernels::conv1d(cur_h, ru.conv1.weight, ru.conv1.bias, p1, cur_g, blas_ws.data, blas_ws.bytes, stream);
-        kernels::snake1d(cur_g, ru.act.alpha, cur_h, stream, ru.act.inv_beta);
+        kernels::snake1d(cur_g, ru.act2.alpha, cur_h, stream, ru.act2.inv_beta);
         const kernels::Conv1dParams p2{ru.conv2.in, ru.conv2.out, ru.conv2.taps, 1, 1, 0, 1, true, false};
         kernels::conv1d(cur_h, ru.conv2.weight, ru.conv2.bias, p2, cur_x, blas_ws.data, blas_ws.bytes, stream);
       }
-      kernels::snake1d(cur_x, blk.act.alpha, cur_h, stream, blk.act.inv_beta);
-      kernels::Seq1d next_x{p_g, next_len, next_c, 0, 1};
-      const kernels::Conv1dParams pd{blk.down.in, blk.down.out, blk.down.taps, blk.stride, 1, blk.pad, 1, false, false};
-      kernels::conv1d(cur_h, blk.down.weight, blk.down.bias, pd, next_x, blas_ws.data, blas_ws.bytes, stream);
-    }
-    std::swap(p_x, p_g);
-    cur_len = next_len;
-    cur_c = next_c;
-  }
 
-  auto raw_lat = c.alloc<float>(steps, 2 * cfg.latent_dim);
-  if (!c.is_measuring()) {
+      kernels::snake1d(cur_x, blk.act_down.alpha, cur_h, stream, blk.act_down.inv_beta);
+      const kernels::Conv1dParams dp{blk.down.in, blk.down.out, blk.down.taps, blk.stride, 1, blk.pad, 1, false, false};
+      const int next_len = dp.out_rows(cur_len);
+      TELA_CHECK(next_len > 0, "AudioVae::encode: downsampled length underflow");
+      kernels::Seq1d next_x{p_g, next_len, blk.down.out, 0, 1};
+      kernels::conv1d(cur_h, blk.down.weight, blk.down.bias, dp, next_x, blas_ws.data, blas_ws.bytes, stream);
+      std::swap(p_x, p_g);
+      cur_len = next_len;
+      cur_c = blk.down.out;
+    }
+
     kernels::Seq1d cur_x{p_x, cur_len, cur_c, 0, 1};
     kernels::Seq1d cur_h{p_h, cur_len, cur_c, k_halo, 1};
     kernels::zero_seq1d_halos(cur_h, stream);
     kernels::snake1d(cur_x, w.enc_act.alpha, cur_h, stream, w.enc_act.inv_beta);
-    kernels::Seq1d y_out{raw_lat.data, steps, 2 * cfg.latent_dim, 0, 1};
+
+    kernels::Seq1d out_seq{p_g, cur_len, 2 * cfg.latent_dim, 0, 1};
     const kernels::Conv1dParams pf{w.enc_out.in, w.enc_out.out, w.enc_out.taps, 1, 1, 1, 1, false, false};
-    kernels::conv1d(cur_h, w.enc_out.weight, w.enc_out.bias, pf, y_out, blas_ws.data, blas_ws.bytes, stream);
-    ops::ear_norm_first_half_f32(raw_lat.data, w.mean, w.std_dev, latents_a64_out, steps, cfg.latent_dim, stream);
+    kernels::conv1d(cur_h, w.enc_out.weight, w.enc_out.bias, pf, out_seq, blas_ws.data, blas_ws.bytes, stream);
+
+    const int valid_steps = end - start;
+    TELA_CHECK(cur_len >= (start - left) + valid_steps, "AudioVae::encode: chunk latent length shorter than expected");
+    ops::ear_split_mean_norm_f32(out_seq.at(0, start - left), w.mean, w.std_dev,
+                                 latents_a64_out + static_cast<std::size_t>(start) * static_cast<std::size_t>(cfg.latent_dim),
+                                 valid_steps, cfg.latent_dim, stream);
+  }
+}
+
+void load_stats_host(const std::filesystem::path& stats_path, int latent_dim, std::vector<float>& mean_host,
+                     std::vector<float>& std_host) {
+  if (latent_dim == 64) {
+    const models::magi2::AudioLatentStats stats = models::magi2::validate_audio_latent_stats(stats_path);
+    mean_host.assign(stats.mean.begin(), stats.mean.end());
+    std_host.assign(stats.std.begin(), stats.std.end());
+  } else {
+    const Safetensors stats_st(stats_path);
+    validate_stats(stats_st, latent_dim, mean_host, std_host);
   }
 }
 
@@ -600,11 +702,61 @@ struct AudioVae::Impl {
   int device = -1;
   Arena weights_arena;
   AudioWeights w{};
+  AudioEncoderWeights ew{};
+  bool has_decoder = false;
+  bool has_encoder = false;
   bool loaded = false;
 
   ~Impl() noexcept {
     gpu::NothrowDeviceGuard dg(device);
     weights_arena.release();
+  }
+
+  static std::unique_ptr<Impl> create(const std::filesystem::path& weights_path,
+                                      const std::filesystem::path& stats_path, bool is_encoder, cudaStream_t stream) {
+    models::magi2::reject_pickle_or_zip(weights_path, "EAR_VAE weights");
+    models::magi2::reject_pickle_or_zip(stats_path, "EAR_VAE stats");
+
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    gpu::DeviceGuard dg(dev);
+    auto impl = std::make_unique<Impl>();
+    impl->device = dev;
+
+    const Safetensors st(weights_path);
+    impl->cfg = is_encoder ? probe_audio_encoder_config(st) : probe_audio_config(st);
+
+    std::vector<float> mean_host;
+    std::vector<float> std_host;
+    load_stats_host(stats_path, impl->cfg.latent_dim, mean_host, std_host);
+
+    auto walk_target = [&](AudioPacker& p) {
+      if (is_encoder) p.walk_encoder(impl->cfg, impl->ew);
+      else p.walk(impl->cfg, impl->w);
+    };
+
+    AudioPacker meas{.st = &st, .mean_host = mean_host, .std_host = std_host, .bump = Bump::measure()};
+    walk_target(meas);
+    const std::size_t total_bytes = meas.bump.bytes();
+
+    impl->weights_arena.resize(total_bytes);
+    std::vector<std::byte> staging(total_bytes, std::byte{0});
+    AudioPacker pack{.st = &st,
+                     .mean_host = mean_host,
+                     .std_host = std_host,
+                     .bump = Bump::over(impl->weights_arena.at(0), total_bytes),
+                     .host_base = staging.data()};
+    walk_target(pack);
+
+    CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), staging.data(), total_bytes, cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
+    st.advise_dontneed();
+    os::trim_working_set();
+
+    impl->has_encoder = is_encoder;
+    impl->has_decoder = !is_encoder;
+    impl->loaded = true;
+    return impl;
   }
 };
 
@@ -612,51 +764,13 @@ AudioVae::AudioVae(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl))
 AudioVae::~AudioVae() noexcept = default;
 
 std::unique_ptr<AudioVae> AudioVae::load(const std::filesystem::path& weights_path,
-                                         const std::filesystem::path& stats_path, cudaStream_t stream,
-                                         bool load_encoder) {
-  models::magi2::reject_pickle_or_zip(weights_path, "EAR_VAE weights");
-  models::magi2::reject_pickle_or_zip(stats_path, "EAR_VAE stats");
+                                         const std::filesystem::path& stats_path, cudaStream_t stream) {
+  return std::unique_ptr<AudioVae>(new AudioVae(Impl::create(weights_path, stats_path, false, stream)));
+}
 
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  gpu::DeviceGuard dg(dev);
-  auto impl = std::make_unique<Impl>();
-  impl->device = dev;
-
-  const Safetensors st(weights_path);
-  impl->cfg = probe_audio_config(st);
-
-  std::vector<float> mean_host;
-  std::vector<float> std_host;
-  if (impl->cfg.latent_dim == 64) {
-    const models::magi2::AudioLatentStats stats = models::magi2::validate_audio_latent_stats(stats_path);
-    mean_host.assign(stats.mean.begin(), stats.mean.end());
-    std_host.assign(stats.std.begin(), stats.std.end());
-  } else {
-    const Safetensors stats_st(stats_path);
-    validate_stats(stats_st, impl->cfg.latent_dim, mean_host, std_host);
-  }
-
-  AudioPacker meas{.st = &st, .mean_host = mean_host, .std_host = std_host, .bump = Bump::measure()};
-  meas.walk(impl->cfg, impl->w, load_encoder);
-  const std::size_t total_bytes = meas.bump.bytes();
-
-  impl->weights_arena.resize(total_bytes);
-  std::vector<std::byte> staging(total_bytes, std::byte{0});
-  AudioPacker pack{.st = &st,
-                   .mean_host = mean_host,
-                   .std_host = std_host,
-                   .bump = Bump::over(impl->weights_arena.at(0), total_bytes),
-                   .host_base = staging.data()};
-  pack.walk(impl->cfg, impl->w, load_encoder);
-
-  CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), staging.data(), total_bytes, cudaMemcpyHostToDevice, stream));
-  gpu::sync_setup(stream);
-  st.advise_dontneed();
-  os::trim_working_set();
-
-  impl->loaded = true;
-  return std::unique_ptr<AudioVae>(new AudioVae(std::move(impl)));
+std::unique_ptr<AudioVae> AudioVae::load_encoder(const std::filesystem::path& weights_path,
+                                                 const std::filesystem::path& stats_path, cudaStream_t stream) {
+  return std::unique_ptr<AudioVae>(new AudioVae(Impl::create(weights_path, stats_path, true, stream)));
 }
 
 void AudioVae::free_vram(cudaStream_t stream) {
@@ -664,42 +778,44 @@ void AudioVae::free_vram(cudaStream_t stream) {
   gpu::DeviceGuard dg(impl_->device);
   gpu::drain_teardown(stream);
   impl_->weights_arena.release();
+  impl_->has_decoder = false;
+  impl_->has_encoder = false;
   impl_->loaded = false;
 }
 
 bool AudioVae::is_loaded() const noexcept { return impl_ && impl_->loaded; }
-bool AudioVae::has_encoder() const noexcept { return impl_ && impl_->loaded && impl_->w.has_encoder; }
+bool AudioVae::has_encoder() const noexcept { return impl_ && impl_->loaded && impl_->has_encoder; }
 std::size_t AudioVae::vram_bytes() const noexcept { return impl_ ? impl_->weights_arena.capacity() : 0u; }
 const AudioVaeConfig& AudioVae::config() const noexcept { return impl_->cfg; }
 
 std::size_t AudioVae::scratch_bytes(int steps) const {
-  TELA_CHECK(is_loaded(), "AudioVae: weights not loaded");
+  TELA_CHECK(is_loaded() && impl_->has_decoder, "AudioVae: decoder weights not loaded");
   nn::Ctx m = nn::Ctx::measure();
   decode_impl(m, impl_->cfg, impl_->w, nullptr, steps, nullptr, nullptr);
   return m.total_bytes();
 }
 
-std::size_t AudioVae::encode_scratch_bytes(int steps) const {
-  TELA_CHECK(is_loaded(), "AudioVae: weights not loaded");
+std::size_t AudioVae::encode_scratch_bytes(int sample_frames) const {
+  TELA_CHECK(is_loaded() && impl_->has_encoder, "AudioVae: encoder weights not loaded");
   nn::Ctx m = nn::Ctx::measure();
-  encode_impl(m, impl_->cfg, impl_->w, nullptr, steps, nullptr, nullptr);
+  encode_impl(m, impl_->cfg, impl_->ew, nullptr, sample_frames, nullptr, nullptr);
   return m.total_bytes();
 }
 
 void AudioVae::decode(nn::Ctx& c, const float* latents_a64, int steps, float* stereo_2s_out,
                       cudaStream_t stream) const {
-  TELA_CHECK(is_loaded(), "AudioVae: weights not loaded");
+  TELA_CHECK(is_loaded() && impl_->has_decoder, "AudioVae: decoder weights not loaded");
   gpu::DeviceGuard dg(impl_->device);
   const cudaStream_t s = stream ? stream : c.stream;
   decode_impl(c, impl_->cfg, impl_->w, latents_a64, steps, stereo_2s_out, s);
 }
 
-void AudioVae::encode(nn::Ctx& c, const float* stereo_2s_in, int steps, float* latents_a64_out,
+void AudioVae::encode(nn::Ctx& c, const float* stereo_s2, int sample_frames, float* latents_a64_out,
                       cudaStream_t stream) const {
-  TELA_CHECK(is_loaded(), "AudioVae: weights not loaded");
+  TELA_CHECK(is_loaded() && impl_->has_encoder, "AudioVae: encoder weights not loaded");
   gpu::DeviceGuard dg(impl_->device);
   const cudaStream_t s = stream ? stream : c.stream;
-  encode_impl(c, impl_->cfg, impl_->w, stereo_2s_in, steps, latents_a64_out, s);
+  encode_impl(c, impl_->cfg, impl_->ew, stereo_s2, sample_frames, latents_a64_out, s);
 }
 
 }  // namespace tela::magi2

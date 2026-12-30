@@ -96,6 +96,7 @@ struct ImageRef {
   int token_offset = 0;
   int grid_h = 0;
   int grid_w = 0;
+  const std::uint8_t* rgb1 = nullptr;
 };
 
 struct EncodeRequest {

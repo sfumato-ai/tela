@@ -21,6 +21,7 @@ struct RefSlot {
   RefKind kind = RefKind::image;
   int grid_h = 0;
   int grid_w = 0;
+  std::vector<float> video_timestamps;
 };
 
 struct VisionSpan {
@@ -28,6 +29,8 @@ struct VisionSpan {
   int grid_h = 0;
   int grid_w = 0;
   int image_index = 0;
+  RefKind kind = RefKind::image;
+  int pair_index = 0;
 };
 
 struct TokenizedPrompt {

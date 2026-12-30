@@ -105,7 +105,7 @@ void test_corrupt_self_heal(const fs::path& root) {
 
   store.store(key, payload);
   const std::vector<std::byte> good = read_raw(entry);
-  require(good.size() == 52 + payload.size(), "envelope size must be 52 + payload");
+  require(good.size() == BlobStore::k_header_bytes + payload.size(), "envelope size must be header + payload");
 
   write_raw(entry, good.data(), 10);
   expect_healed("truncated header");
@@ -178,7 +178,7 @@ void test_unreadable_never_unlinks(const fs::path& root) {
 void test_lru_eviction(const fs::path& root) {
   const fs::path dir = root / "lru";
   const std::vector<std::byte> payload = make_bytes(200, 3);
-  const std::size_t entry_bytes = 52 + payload.size();
+  const std::size_t entry_bytes = BlobStore::k_header_bytes + payload.size();
   const BlobStore store(dir, 1, entry_bytes * 2 + 16);
 
   const std::string ka = key_for("lru_a");
@@ -236,7 +236,7 @@ void test_concurrent_rw_tsan(const fs::path& root) {
   const fs::path dir = root / "concurrent";
   const std::array<std::string, 4> keys = {key_for("c0"), key_for("c1"), key_for("c2"), key_for("c3")};
   const std::array<std::vector<std::byte>, 2> variants = {make_bytes(1024, 13), make_bytes(1024, 29)};
-  const BlobStore store(dir, 4, (52 + 1024) * 3);
+  const BlobStore store(dir, 4, (BlobStore::k_header_bytes + 1024) * 3);
 
   constexpr int k_threads = 8;
   constexpr int k_iters = 40;

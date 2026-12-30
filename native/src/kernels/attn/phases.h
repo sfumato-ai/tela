@@ -12,6 +12,11 @@ namespace tela::attn {
 
 inline constexpr int k_head_dim = 128;
 inline constexpr int head_dim = k_head_dim;
+
+inline constexpr std::size_t strided_bf16_span_bytes(int rows, long long stride, int heads) noexcept {
+  if (rows <= 0) return 0;
+  return (std::size_t(rows - 1) * std::size_t(stride) + std::size_t(heads) * k_head_dim) * sizeof(__nv_bfloat16);
+}
 inline constexpr int k_spark_min_sparse_rows = 17 * tile;
 inline constexpr int k_spark_max_tiles = 65535;
 inline constexpr int k_spark_max_rows = k_spark_max_tiles * tile;

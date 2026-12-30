@@ -490,26 +490,6 @@ void test_ear_vae_encoder_and_ops_oracle() {
   VramScope vram;
 
   {
-    constexpr int k_samples = 131;
-    constexpr int k_ch = 2;
-    const auto h_planar = make_pattern(std::size_t(k_ch) * k_samples, 0.07f, 0.3f, 0.9f);
-    std::vector<float> ref_inter(std::size_t(k_samples) * k_ch);
-    for (int t = 0; t < k_samples; ++t) {
-      for (int c = 0; c < k_ch; ++c) {
-        ref_inter[std::size_t(t) * k_ch + std::size_t(c)] = h_planar[std::size_t(c) * k_samples + std::size_t(t)];
-      }
-    }
-    auto d_in = DeviceArray<float>::guarded(h_planar.size());
-    auto d_out = DeviceArray<float>::guarded(ref_inter.size());
-    d_in.upload(h_planar);
-    d_out.poison_nan();
-    tela::magi2::ops::ear_planar_to_interleaved_f32(d_in.get(), d_out.get(), k_samples, k_ch, stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    const auto got = d_out.download();
-    require(max_abs(got, ref_inter) == 0.0, "ear_planar_to_interleaved_f32 bit-exact parity");
-  }
-
-  {
     constexpr int k_steps = 19;
     constexpr int k_dim = 64;
     const auto h_raw = make_pattern(std::size_t(k_steps) * 2u * k_dim, 0.11f, -0.4f, 1.5f);
@@ -533,11 +513,11 @@ void test_ear_vae_encoder_and_ops_oracle() {
     d_mean.upload(h_mean);
     d_std.upload(h_std);
     d_out.poison_nan();
-    tela::magi2::ops::ear_norm_first_half_f32(d_raw.get(), d_mean.get(), d_std.get(), d_out.get(), k_steps, k_dim,
+    tela::magi2::ops::ear_split_mean_norm_f32(d_raw.get(), d_mean.get(), d_std.get(), d_out.get(), k_steps, k_dim,
                                               stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto got = d_out.download();
-    require(max_abs(got, ref_norm) < 1e-6, "ear_norm_first_half_f32 FP64 oracle parity");
+    require(max_abs(got, ref_norm) < 1e-6, "ear_split_mean_norm_f32 FP64 oracle parity");
   }
 
   {
@@ -648,36 +628,34 @@ void test_ear_vae_encoder_and_ops_oracle() {
     }};
     write_safetensors(stats_path, sviews);
 
-    auto dec_only = tela::magi2::AudioVae::load(ckpt, stats_path, stream, false);
-    require(!dec_only->has_encoder(), "load_encoder=false must not map encoder weights");
-    const std::size_t dec_bytes = dec_only->vram_bytes();
+    auto dec_only = tela::magi2::AudioVae::load(ckpt, stats_path, stream);
+    require(!dec_only->has_encoder(), "AudioVae::load must not map encoder weights");
     dec_only->free_vram(stream);
     dec_only.reset();
 
-    auto full_vae = tela::magi2::AudioVae::load(ckpt, stats_path, stream, true);
-    require(full_vae->has_encoder(), "load_encoder=true must map encoder weights");
-    require(full_vae->vram_bytes() > dec_bytes, "load_encoder=true VRAM must exceed decode-only VRAM");
+    auto enc_vae = tela::magi2::AudioVae::load_encoder(ckpt, stats_path, stream);
+    require(enc_vae->has_encoder(), "AudioVae::load_encoder must map encoder weights");
 
     constexpr int k_steps = 3;
-    const int total_samples = full_vae->config().output_samples(k_steps);
+    const int total_samples = enc_vae->config().output_samples(k_steps);
     require(total_samples == k_steps * 32, "mini hop length 32");
-    const auto h_pcm_planar = make_pattern(std::size_t(2) * total_samples, 0.09f, 0.15f, 0.4f);
+    const auto h_pcm_s2 = make_pattern(std::size_t(total_samples) * 2u, 0.09f, 0.15f, 0.4f);
 
-    auto d_pcm = DeviceArray<float>::guarded(h_pcm_planar.size());
+    auto d_pcm = DeviceArray<float>::guarded(h_pcm_s2.size());
     auto d_lat = DeviceArray<float>::guarded(std::size_t(k_steps) * k_dim);
-    d_pcm.upload(h_pcm_planar);
+    d_pcm.upload(h_pcm_s2);
     d_lat.poison_nan();
 
-    const std::size_t ws_bytes = full_vae->encode_scratch_bytes(k_steps);
+    const std::size_t ws_bytes = enc_vae->encode_scratch_bytes(total_samples);
     Arena ws_arena;
     ws_arena.resize(ws_bytes);
     nn::Ctx actx = nn::Ctx::over(ws_arena.at(0), ws_bytes, stream);
-    full_vae->encode(actx, d_pcm.get(), k_steps, d_lat.get(), stream);
+    enc_vae->encode(actx, d_pcm.get(), total_samples, d_lat.get(), stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto got_lat = d_lat.download();
     ws_arena.release();
-    full_vae->free_vram(stream);
-    full_vae.reset();
+    enc_vae->free_vram(stream);
+    enc_vae.reset();
 
     auto snake_f64 = [](const std::vector<double>& x, const std::vector<float>& a, const std::vector<float>& b,
                         int len, int ch) {
@@ -713,11 +691,7 @@ void test_ear_vae_encoder_and_ops_oracle() {
       return y;
     };
 
-    std::vector<double> x(std::size_t(total_samples) * 2u);
-    for (int t = 0; t < total_samples; ++t) {
-      x[std::size_t(t) * 2u + 0u] = h_pcm_planar[std::size_t(t)];
-      x[std::size_t(t) * 2u + 1u] = h_pcm_planar[std::size_t(total_samples) + std::size_t(t)];
-    }
+    std::vector<double> x(h_pcm_s2.begin(), h_pcm_s2.end());
     int cur_len = total_samples;
     x = conv1d_f64(x, get_w("encoder.layers.0.weight"), get_w("encoder.layers.0.bias"), cur_len, 2, k_widths[0], 7, 1,
                    1, 3);
@@ -762,7 +736,7 @@ void test_ear_vae_encoder_and_ops_oracle() {
   vram.check_clean("ear_vae_encoder_and_ops_oracle");
   cuda::memory_ledger().verify();
   require(cuda::memory_ledger().snapshot().healthy, "ledger healthy");
-  std::printf("  [PASS] AudioVae::encode + load_encoder gate + ear_planar_to_interleaved/ear_norm_first_half FP64 oracle\n");
+  std::printf("  [PASS] AudioVae::load_encoder + ear_split_mean_norm_f32 FP64 oracle\n");
 }
 
 }  // namespace

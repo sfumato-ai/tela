@@ -29,6 +29,7 @@ struct CondVideoRequest {
   int i2v_h = 0;
   const engine::Picture* last_frame_pic = nullptr;
   std::span<const tela_picture> ref_pics{};
+  std::span<const tela_video> ref_vids{};
   std::span<const std::uint8_t> pinned_lat_frames{};
   bool has_dub = false;
   bool has_canvas = false;
