@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string_view>
 
 namespace tela::models::magi2 {
@@ -15,9 +16,16 @@ enum class WeightFormat : std::uint8_t {
   int8_convrot,
   asym_w4a8_int8,
   w3a8_int8,
+  convrot_w4a4,
   nvfp4,
   fp8_e4m3,
   exl3,
+};
+
+struct PartitionedNvfp4Info {
+  int num_parts = 0;
+  int heads_per_part = 0;
+  float global_gain = 1024.0f;
 };
 
 struct QuantSummary {
@@ -89,6 +97,9 @@ struct Config {
 };
 
 bool is_magi2_checkpoint(const Safetensors& st) noexcept;
+std::optional<PartitionedNvfp4Info> probe_partitioned_nvfp4_moe(const Safetensors& st, std::string_view prefix,
+                                                                int total_heads, int experts_per_head,
+                                                                int expected_rows, int expected_cols);
 void validate(const Config& cfg);
 void validate_quant_metadata(const Safetensors& st, const Config& cfg, QuantSummary* quant_out = nullptr);
 void validate_index_shards(const std::filesystem::path& index_json);

@@ -206,6 +206,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       case WeightFormat::int8_convrot: m.quant = "int8"; break;
       case WeightFormat::asym_w4a8_int8: m.quant = "w4a8"; break;
       case WeightFormat::w3a8_int8: m.quant = "w3a8"; break;
+      case WeightFormat::convrot_w4a4: m.quant = "w4a4"; break;
       case WeightFormat::nvfp4: m.quant = "nvfp4"; break;
       case WeightFormat::fp8_e4m3: m.quant = "fp8"; break;
       case WeightFormat::exl3: m.quant = "exl3"; break;

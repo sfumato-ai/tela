@@ -326,6 +326,7 @@ add_library(tela_options_host STATIC
   src/models/common/checkpoint.cpp
   src/models/common/dial.cpp
   src/models/common/quant_meta.cpp
+  src/models/common/refmod.cpp
   src/models/common/spectral.cpp
   src/models/common/tokenizer_io.cpp
   src/engine/options.cpp
@@ -599,7 +600,6 @@ add_library(tela_h3_dit STATIC
   src/models/h3/dit_spectral.cpp
   src/models/h3/dit_windowed.cpp
   src/models/h3/dwd_head.cpp
-  src/models/h3/refmod.cpp
   src/models/h3/kernels/dit_embed.cu
   src/models/h3/kernels/liteca_gate.cu
   src/models/h3/kernels/dwd_kernels.cu
@@ -973,8 +973,11 @@ if(TELA_TESTS)
   tela_add_host_test(core_fetch tests/cpu/core/core_fetch.cpp tela_core_host)
   tela_add_host_test(core_file_reader_and_json tests/cpu/core/core_file_reader_and_json.cpp tela_memory_plan_host)
   tela_add_host_test(core_log tests/cpu/core/core_log.cpp tela_core_host)
+  tela_add_host_test(core_tier_plan tests/cpu/core/core_tier_plan.cpp tela_core_host)
   tela_add_host_test(core_os_net tests/cpu/core/core_os_net.cpp tela_seppia_serve)
   tela_add_host_test(os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core_host)
+  tela_add_host_test(common_refmod tests/cpu/models/common_refmod.cpp tela_options_host)
+  target_compile_definitions(test_common_refmod PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(ideogram4_preview tests/cpu/models/ideogram4_preview.cpp tela_ideogram4_preview)
   tela_add_host_test(magi2_wave0_spec tests/cpu/models/magi2_wave0_spec.cpp tela_options_host)
   tela_add_host_test(magi2_wave1_spec tests/cpu/models/magi2_wave1_spec.cpp tela_options_host tela_families_stub_host)
@@ -1075,6 +1078,7 @@ if(TELA_TESTS)
   tela_add_test(cpu core_oom_report tests/cpu/core/core_oom_report.cpp tela_core)
   tela_add_test(cpu core_os tests/cpu/core/core_os.cpp tela_core)
   tela_add_test(cpu pinned_reserved_ledger tests/cpu/core/pinned_reserved_ledger.cpp tela_core tela_gpu)
+  tela_add_test(cpu pinned_uploader_tsan tests/cpu/core/pinned_uploader_tsan.cpp tela_core)
   tela_add_test(cpu ring_host_range_split tests/cpu/core/ring_host_range_split.cpp tela_core)
   tela_add_test(cpu host_budget_matrix tests/cpu/gpu/host_budget_matrix.cpp tela_core)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
@@ -1269,6 +1273,7 @@ if(TELA_TESTS)
     model_blob_store
     model_nvfp4_cache
     pinned_reserved_ledger
+    pinned_uploader_tsan
     regressions_v0518
     serve_auth
     serve_routes_model_and_virtual_clock
@@ -1295,6 +1300,7 @@ if(TELA_TESTS)
     health_residency
     host_ram_guard
     pinned_reserved_ledger
+    pinned_uploader_tsan
     regressions_v0518
     serve_auth
     serve_routes_model_and_virtual_clock

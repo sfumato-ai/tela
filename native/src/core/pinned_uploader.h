@@ -33,7 +33,8 @@ class PinnedUploader {
   static constexpr std::size_t k_direct_align_bytes = 4096;
   static constexpr std::size_t k_coalesce_gap_bytes = std::size_t(64) << 10;
   static constexpr std::size_t k_host_bounce_bytes = std::size_t(16) << 20;
-  static constexpr int k_default_threads = 4;
+  static constexpr int k_default_threads = 0;
+  static int default_io_threads(std::size_t slot_bytes = k_default_slot_bytes) noexcept;
 
   class DrainGuard {
    public:
@@ -74,6 +75,7 @@ class PinnedUploader {
   void release_gpu() noexcept;
   void release_staging() noexcept;
   bool ready() const noexcept { return ready_.load(std::memory_order_acquire); }
+  int threads() const noexcept { return threads_; }
 
  private:
   enum class JobKind : std::uint8_t { copy_warm, read_direct, read_cached };
@@ -120,7 +122,7 @@ class PinnedUploader {
 
   std::string note_tag_;
   std::size_t slot_bytes_ = k_default_slot_bytes;
-  int threads_ = k_default_threads;
+  int threads_ = 1;
   std::unique_ptr<Pinned> buf_[2];
   gpu::Event done_[2];
   bool in_flight_[2] = {false, false};

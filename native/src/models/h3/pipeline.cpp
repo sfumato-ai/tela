@@ -15,6 +15,7 @@
 #include "kernels/common/l2.h"
 #include "lora/lora.h"
 #include "models/common/liteca.h"
+#include "models/common/refmod.h"
 #include "models/common/sampler.h"
 #include "gpu/memory_plan.h"
 #include "gpu/profile.h"
@@ -27,7 +28,6 @@
 #include "models/h3/latent_upscaler.h"
 #include "models/h3/lora_policy.h"
 #include "models/h3/ref_lora.h"
-#include "models/h3/refmod.h"
 #include "models/h3/request.h"
 #include "models/h3/video_vae.h"
 
@@ -298,7 +298,7 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
       if (emit_log) log("anyflow2", "replaced implicit default preset LoRA with AnyFlow 2.0 adapter");
     }
   }
-  for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(rm.path.string(), roots, emit_log);
+  for (refmod::Spec& rm : options.refmods) rm.path = refmod::resolve_path(parse::utf8_from_path(rm.path), roots, emit_log);
   dial::Result dials = dial::build(options.dials, roots, model::k_h3_dial_schema, emit_log);
   options.pack.dial_shift = std::move(dials.shift);
   options.dial_condition_bias = std::move(dials.condition_bias);
@@ -1752,6 +1752,7 @@ const engine::Family& family() {
       .create = []() -> std::unique_ptr<engine::Pipeline> { return std::make_unique<H3Pipeline>(); },
       .quantize = &quantize_model,
       .decode_latents = &decode_latents,
+      .build_refmod = &build_refmod,
       .guide_decode_scale = &guide_decode_scale,
   };
   return k_h3_family;

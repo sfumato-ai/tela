@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace tela::os {
@@ -45,19 +46,27 @@ struct HostMemInfo {
     return total_bytes > 0 ? std::min(available_bytes, commit_available_bytes) : 0;
   }
 };
+static_assert(std::is_trivially_copyable_v<HostMemInfo>);
 
 struct HostRangeResidency {
   std::size_t resident_bytes = 0;
   std::size_t committed_bytes = 0;
 };
+static_assert(std::is_trivially_copyable_v<HostRangeResidency>);
 
 struct CpuTopology {
   int logical_cpus = 0;
   int usable_physical_cores = 0;
   int cgroup_cpu_quota = 0;
 };
+static_assert(std::is_trivially_copyable_v<CpuTopology>);
 
 CpuTopology probe_cpu_topology() noexcept;
+
+inline int effective_cpu_count() noexcept {
+  const CpuTopology topo = probe_cpu_topology();
+  return std::max(1, topo.usable_physical_cores > 0 ? topo.usable_physical_cores : topo.logical_cpus);
+}
 
 using PerfNoteSink = void (*)(const char* tag, const char* reason);
 void set_perf_note_sink(PerfNoteSink sink) noexcept;
@@ -309,6 +318,14 @@ inline HostTier plan_host_tier(std::size_t extra_ram_bytes, std::size_t extra_pi
   if (headroom == 0 || extra_ram_bytes > headroom) return HostTier::disk;
   if (b.allow_pin && extra_pin_bytes <= b.pin_free_bytes) return HostTier::host_pinned;
   return HostTier::host_pageable;
+}
+
+inline int plan_io_threads(int effective_cpus, const HostBudget& budget, std::size_t staging_bytes) noexcept {
+  const int base = std::clamp(effective_cpus / 2, 2, 8);
+  if (budget.total_bytes > 0 && plan_host_tier(staging_bytes, staging_bytes, budget) != HostTier::host_pinned) {
+    return 2;
+  }
+  return base;
 }
 
 inline const char* tier_name(HostTier t) noexcept {

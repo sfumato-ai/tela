@@ -109,8 +109,10 @@ linear::ext::Weight slice_ext_weight(const linear::ext::Weight& w, int row_off, 
     if (w.asym.codes != nullptr) {
       out.asym.codes =
           w.asym.codes + static_cast<std::size_t>(row_off) * linear::asym_w4a8::packed_row_bytes(w.asym.cols, w.asym.bits);
-      out.asym.s_rel =
-          w.asym.s_rel + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.asym.cols / w.asym.group_size);
+      if (w.asym.s_rel != nullptr) {
+        out.asym.s_rel =
+            w.asym.s_rel + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.asym.cols / w.asym.group_size);
+      }
       out.asym.s_channel = w.asym.s_channel + static_cast<std::size_t>(row_off);
     }
     return out;
@@ -196,6 +198,24 @@ int min_ring_slots(const DitWeights& weights) noexcept {
   return std::min(slots, static_cast<int>(sp.copies.size()));
 }
 
+constexpr std::size_t sat_round_up(std::size_t bytes, std::size_t align) noexcept {
+  const std::size_t rem = bytes % align;
+  return rem == 0u ? bytes : vram::sat_add(bytes, align - rem);
+}
+
+std::size_t ring_arena_bytes_sat(std::size_t slot_bytes, int slots, std::size_t post_scratch_bytes) noexcept {
+  const std::size_t s = slots > 0 ? static_cast<std::size_t>(slots) : 0u;
+  const std::size_t slot_total = (s > 0u && slot_bytes > std::numeric_limits<std::size_t>::max() / s)
+                                     ? std::numeric_limits<std::size_t>::max()
+                                     : (slot_bytes * s);
+  return vram::sat_add(sat_round_up(slot_total, k_align), sat_round_up(post_scratch_bytes, k_align));
+}
+
+std::size_t ring_arena_bytes(std::size_t slot_bytes, int slots, std::size_t post_scratch_bytes) {
+  const std::size_t slot_total = checked::mul(slot_bytes, static_cast<std::size_t>(slots));
+  return checked::add(checked::round_up(slot_total, k_align), checked::round_up(post_scratch_bytes, k_align));
+}
+
 int compute_ring_slots(const DitWeights& weights, int device, std::size_t scratch_growth,
                        std::size_t ring_cap) noexcept {
   const int min_slots = min_ring_slots(weights);
@@ -213,12 +233,14 @@ int compute_ring_slots(const DitWeights& weights, int device, std::size_t scratc
     const std::size_t ledger_avail = vram::sat_sub(*dev_acct->account.cap_bytes, ledger_used);
     free_bytes = std::min(free_bytes, ledger_avail);
   }
+  const std::size_t post_b = sat_round_up(weights.post_upload_scratch_bytes(), k_align);
   const std::size_t avail = vram::sat_add(free_bytes, ring_cap);
-  const std::size_t reserve = vram::sat_add(scratch_growth, k_ring_headroom_bytes);
+  const std::size_t reserve = vram::sat_add(vram::sat_add(scratch_growth, k_ring_headroom_bytes), post_b);
   std::size_t usable_for_ring = vram::sat_sub(avail, reserve);
   if (const auto& explicit_budget = weights.options().vram_budget_bytes;
       explicit_budget.has_value() && *explicit_budget > 0u) {
-    const std::size_t budget_rem = vram::sat_sub(*explicit_budget, weights.summary().vram_bytes);
+    const std::size_t budget_rem =
+        vram::sat_sub(vram::sat_sub(*explicit_budget, weights.summary().vram_bytes), post_b);
     usable_for_ring = std::min(usable_for_ring, budget_rem);
   }
   const std::size_t by_vram = usable_for_ring / sp.slot_bytes;
@@ -233,9 +255,14 @@ linear::ext::Weight prepare_dense_weight(nn::Ctx& c, const linear::ext::Weight& 
       checked::mul(static_cast<std::size_t>(w.asym.rows), static_cast<std::size_t>(w.asym.cols));
   const nn::Workspace w_buf = c.alloc_ws(w_bytes);
   if (!c.is_measuring()) {
-    linear::asym_w4a8::unpack_to_i8(w.asym.codes, w.asym.codebook, w.asym.s_rel,
-                                    static_cast<std::int8_t*>(w_buf.data), w.asym.rows, w.asym.cols, w.asym.group_size,
-                                    0, stream, w.asym.bits);
+    if (w.asym.is_sym_int4) {
+      linear::asym_w4a8::unpack_sym_i4_to_i8(w.asym.codes, static_cast<std::int8_t*>(w_buf.data), w.asym.rows,
+                                             w.asym.cols, stream);
+    } else {
+      linear::asym_w4a8::unpack_to_i8(w.asym.codes, w.asym.codebook, w.asym.s_rel,
+                                      static_cast<std::int8_t*>(w_buf.data), w.asym.rows, w.asym.cols,
+                                      w.asym.group_size, 0, stream, w.asym.bits);
+    }
   }
   linear::ext::Weight hoisted{};
   hoisted.is_asym_w4a8 = false;
@@ -654,7 +681,7 @@ std::size_t Dit::ring_bytes() const noexcept {
   if (sp.copies.empty() || sp.slot_bytes == 0u) return 0u;
   const int slots =
       (ring_slots_ > 0) ? ring_slots_ : compute_ring_slots(weights_, device_, 0u, ring_arena_.capacity());
-  return checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+  return ring_arena_bytes_sat(sp.slot_bytes, slots, weights_.post_upload_scratch_bytes());
 }
 
 std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
@@ -665,7 +692,7 @@ std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::arr
   if (sp.copies.empty() || sp.slot_bytes == 0u) return ds;
   const int slots =
       (ring_slots_ > 0) ? ring_slots_ : compute_ring_slots(weights_, device_, ds, ring_arena_.capacity());
-  const std::size_t need_r = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+  const std::size_t need_r = ring_arena_bytes(sp.slot_bytes, slots, weights_.post_upload_scratch_bytes());
   const std::size_t dr = (need_r > ring_arena_.capacity()) ? (need_r - ring_arena_.capacity()) : 0u;
   return checked::add(ds, dr);
 }
@@ -722,20 +749,19 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
     ring_slots_ = 0;
     return;
   }
+  const std::size_t post_b = weights_.post_upload_scratch_bytes();
   const int min_slots = min_ring_slots(weights_);
-  if (ring_slots_ >= min_slots &&
-      ring_arena_.capacity() >= checked::mul(sp.slot_bytes, static_cast<std::size_t>(ring_slots_))) {
+  if (ring_slots_ >= min_slots && ring_arena_.capacity() >= ring_arena_bytes(sp.slot_bytes, ring_slots_, post_b)) {
     return;
   }
   int slots = compute_ring_slots(weights_, device_, 0u, ring_arena_.capacity());
-  const std::size_t ring_need = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+  const std::size_t ring_need = ring_arena_bytes(sp.slot_bytes, slots, post_b);
   if (ring_arena_.capacity() < ring_need) {
     clear_ring();
-    while (slots > min_slots &&
-           !ring_arena_.try_resize(checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots)))) {
+    while (slots > min_slots && !ring_arena_.try_resize(ring_arena_bytes(sp.slot_bytes, slots, post_b))) {
       --slots;
     }
-    const std::size_t final_need = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+    const std::size_t final_need = ring_arena_bytes(sp.slot_bytes, slots, post_b);
     if (ring_arena_.capacity() < final_need) {
       ring_arena_.resize(final_need);
     }
@@ -1507,8 +1533,13 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
 
   const Pieces& sp = weights_.stream_pieces();
   const int slots = (ring_slots_ > 0) ? ring_slots_ : min_ring_slots(weights_);
-  const std::size_t need_ring = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+  const std::size_t slot_total = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+  const std::size_t post_off = checked::round_up(slot_total, k_align);
+  const std::size_t post_b = weights_.post_upload_scratch_bytes();
+  const std::size_t need_ring = checked::add(post_off, checked::round_up(post_b, k_align));
   TELA_CHECK(ring_arena_.capacity() >= need_ring, "magi2 dit: ring workspace undersized");
+
+  const RingPostUpload* post_upload = weights_.post_upload();
 
   RingKey rkey{};
   rkey.pieces_ptr = reinterpret_cast<std::uintptr_t>(&sp);
@@ -1519,12 +1550,16 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   rkey.tier_layout_hash = weights_.tier_layout_hash();
   rkey.uploader_ptr = reinterpret_cast<std::uintptr_t>(weights_.uploader());
   rkey.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
+  rkey.post_scratch_bytes = post_b;
+  rkey.post_upload_ptr = reinterpret_cast<std::uintptr_t>(post_upload);
   try {
     if (ring_ && ring_key_.has_value() && *ring_key_ == rkey) {
       ring_->reset(stream);
     } else {
       clear_ring();
-      ring_ = std::make_unique<Ring>(sp, slots, ring_arena_.at(0), stream, weights_.uploader());
+      std::byte* post_scratch = (post_b > 0) ? (ring_arena_.at(0) + post_off) : nullptr;
+      ring_ = std::make_unique<Ring>(sp, slots, ring_arena_.at(0), stream, weights_.uploader(), post_upload,
+                                     post_scratch, post_b);
       ring_key_ = rkey;
     }
     ring_->prefetch();

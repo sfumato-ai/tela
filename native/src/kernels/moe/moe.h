@@ -150,6 +150,8 @@ struct AsymW4A8Expert {
   std::uint8_t w13_bits = 4;
   std::uint8_t w2_bits = 4;
   bool codebook_per_expert = false;
+  bool w13_is_sym_int4 = false;
+  bool w2_is_sym_int4 = false;
   seppia::weights::GateUpLayout gate_up = seppia::weights::GateUpLayout::split;
 };
 static_assert(std::is_trivially_copyable_v<AsymW4A8Expert>);
