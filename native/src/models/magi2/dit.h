@@ -80,7 +80,6 @@ struct GraphKey {
   int active_rows = 0;
   attn::Reuse reuse_mode = attn::Reuse::none;
   int reuse_depth = 0;
-  bool reblock_cache_active = false;
   std::uint64_t tier_layout_hash = 0;
   std::uintptr_t video_in_ptr = 0;
   std::uintptr_t audio_in_ptr = 0;

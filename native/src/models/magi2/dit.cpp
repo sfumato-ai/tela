@@ -45,6 +45,39 @@ constexpr int k_token_chunk = 4096;
 constexpr int k_moe_token_chunk = 8192;
 constexpr float k_rms_eps = 1e-6f;
 
+struct ReuseStepInfo {
+  int eff_main_video = 0;
+  int eff_main_audio = 0;
+  int rbegin = 0;
+  int reusable = 0;
+  bool has_ref_gap = false;
+  bool reuse_bound = false;
+  plan::Settings reuse_cfg{};
+  int reuse_eff_max = 0;
+  bool reuse_step_active = false;
+};
+
+ReuseStepInfo resolve_reuse_step(const ForwardInput& in, const Config& cfg) noexcept {
+  ReuseStepInfo r{};
+  r.eff_main_video = (in.main_video_rows > 0) ? std::min(in.main_video_rows, in.sizes[0]) : in.sizes[0];
+  r.eff_main_audio = (in.main_audio_rows > 0) ? std::min(in.main_audio_rows, in.sizes[1]) : in.sizes[1];
+  r.rbegin = r.eff_main_video + r.eff_main_audio;
+  r.reusable = in.valid_rows - r.rbegin;
+  r.has_ref_gap = (r.eff_main_video < in.sizes[0]) || (r.eff_main_audio < in.sizes[1]);
+  r.reuse_bound =
+      (in.plan_settings != nullptr && in.plan_layout != nullptr && in.plan_resources != nullptr &&
+       in.plan_resources->cache != nullptr && in.plan_state != nullptr && in.valid_rows == in.total_rows &&
+       r.rbegin > 0 && r.reusable > 0 && in.plan_layout->rows == in.total_rows &&
+       in.plan_layout->reusable_begin == r.rbegin);
+  if (r.reuse_bound) {
+    r.reuse_cfg = reuse_only_settings(*in.plan_settings);
+    r.reuse_eff_max = std::min(plan::reuse_max_blocks(r.reuse_cfg, *in.plan_layout, cfg.num_layers),
+                               in.plan_resources->cache->blocks());
+    r.reuse_step_active = (r.reuse_eff_max > 0);
+  }
+  return r;
+}
+
 void note_magi2_graph_bypass(const char* reason) {
   static std::atomic<std::uint64_t> seen_epoch{0};
   perf::state().note_once(seen_epoch, "magi2_graph_bypass", reason);
@@ -649,16 +682,15 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   k.active_rows = in.valid_rows;
   k.reuse_mode = attn::Reuse::none;
   k.reuse_depth = 0;
-  k.reblock_cache_active =
-      (in.plan_resources != nullptr && in.plan_resources->reblock_cache != nullptr &&
-       in.plan_resources->reblock_cache->host_bytes() > 0u);
-  if (in.plan_settings != nullptr && in.plan_layout != nullptr && in.plan_layout->rows == in.valid_rows) {
-    const plan::Settings rcfg = reuse_only_settings(*in.plan_settings);
-    const plan::Position at0{in.step, in.steps, 0, weights_.config().num_layers, in.plan_layout};
-    const attn::Rows r0 = plan::decide_rows(rcfg, at0);
-    k.active_rows = r0.active_rows;
-    k.reuse_mode = r0.reuse;
-    k.reuse_depth = plan::reuse_blocks_for_step(rcfg, at0);
+  if (loaded_) {
+    const ReuseStepInfo ri = resolve_reuse_step(in, weights_.config());
+    if (ri.reuse_step_active) {
+      const plan::Position at0{in.step, in.steps, 0, weights_.config().num_layers, in.plan_layout};
+      const attn::Rows r0 = plan::decide_rows(ri.reuse_cfg, at0);
+      k.active_rows = r0.active_rows;
+      k.reuse_mode = r0.reuse;
+      k.reuse_depth = std::min(plan::reuse_blocks_for_step(ri.reuse_cfg, at0), ri.reuse_eff_max);
+    }
   }
   k.tier_layout_hash = weights_.tier_layout_hash();
   k.video_in_ptr = reinterpret_cast<std::uintptr_t>(in.video_rows_f32);
@@ -763,20 +795,15 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
   const bool measuring = c.is_measuring();
   const float* sigma_dev = measuring ? nullptr : reinterpret_cast<const float*>(sigma_arena_.at(0));
 
-  const int eff_main_video = (in.main_video_rows > 0) ? std::min(in.main_video_rows, in.sizes[0]) : in.sizes[0];
-  const int eff_main_audio = (in.main_audio_rows > 0) ? std::min(in.main_audio_rows, in.sizes[1]) : in.sizes[1];
-  const int rbegin = eff_main_video + eff_main_audio;
-  const int reusable = valid - rbegin;
-  const bool has_ref_gap = (eff_main_video < in.sizes[0]) || (eff_main_audio < in.sizes[1]);
-  const bool reuse_bound =
-      (!measuring && in.plan_settings != nullptr && in.plan_layout != nullptr && in.plan_resources != nullptr &&
-       in.plan_resources->cache != nullptr && in.plan_state != nullptr && valid == s && rbegin > 0 && reusable > 0 &&
-       in.plan_layout->rows == s && in.plan_layout->reusable_begin == rbegin);
-  const plan::Settings reuse_cfg = reuse_bound ? reuse_only_settings(*in.plan_settings) : plan::Settings{};
-  const int reuse_eff_max =
-      reuse_bound ? std::min(plan::reuse_max_blocks(reuse_cfg, *in.plan_layout, cfg.num_layers),
-                             in.plan_resources->cache->blocks())
-                  : 0;
+  const ReuseStepInfo ri = measuring ? ReuseStepInfo{} : resolve_reuse_step(in, cfg);
+  const int eff_main_video = ri.eff_main_video;
+  const int eff_main_audio = ri.eff_main_audio;
+  const int rbegin = ri.rbegin;
+  const int reusable = ri.reusable;
+  const bool has_ref_gap = ri.has_ref_gap;
+  const bool reuse_bound = ri.reuse_bound;
+  const plan::Settings reuse_cfg = ri.reuse_cfg;
+  const int reuse_eff_max = ri.reuse_eff_max;
   const int reuse_b_step1 = plan::scaled_blocks(plan::k_adaptive_step1_ratio, cfg.num_layers);
   const int reuse_b_step2 = plan::scaled_blocks(plan::k_adaptive_step2_ratio, cfg.num_layers);
 
@@ -1622,22 +1649,9 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   throw_if_cancelled(cancel_flag_);
   const gpu::DeviceGuard dg(device_);
   const Config& cfg = weights_.config();
-  const int eff_main_video = (in.main_video_rows > 0) ? std::min(in.main_video_rows, in.sizes[0]) : in.sizes[0];
-  const int eff_main_audio = (in.main_audio_rows > 0) ? std::min(in.main_audio_rows, in.sizes[1]) : in.sizes[1];
-  const int rbegin = eff_main_video + eff_main_audio;
-  const int reusable = in.valid_rows - rbegin;
-  const bool has_ref_gap = (eff_main_video < in.sizes[0]) || (eff_main_audio < in.sizes[1]);
-  const bool reuse_bound =
-      (in.plan_settings != nullptr && in.plan_layout != nullptr && in.plan_resources != nullptr &&
-       in.plan_resources->cache != nullptr && in.plan_state != nullptr && in.valid_rows == in.total_rows &&
-       rbegin > 0 && reusable > 0 && in.plan_layout->rows == in.total_rows && in.plan_layout->reusable_begin == rbegin);
-  const int reuse_eff_max =
-      reuse_bound ? std::min(plan::reuse_max_blocks(reuse_only_settings(*in.plan_settings), *in.plan_layout,
-                                                    cfg.num_layers),
-                             in.plan_resources->cache->blocks())
-                  : 0;
-  const bool reuse_step_active = reuse_bound && reuse_eff_max > 0;
-  const int reuse_tail_rows = (reuse_step_active && has_ref_gap) ? (reusable + eff_main_audio) : 0;
+  const ReuseStepInfo ri = resolve_reuse_step(in, cfg);
+  const bool reuse_step_active = ri.reuse_step_active;
+  const int reuse_tail_rows = (reuse_step_active && ri.has_ref_gap) ? (ri.reusable + ri.eff_main_audio) : 0;
 
   const bool use_spark =
       in.spark_enabled && in.spark_topk > 0.0f && in.spark_topk < 1.0f &&
@@ -1645,8 +1659,8 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   if (use_spark) {
     ensure_spark_perm(spark_sparse_rows(in.valid_rows, in.sizes, in.main_video_rows), stream);
   }
-  if (reuse_step_active && has_ref_gap) {
-    ensure_active_perm(rbegin, stream);
+  if (reuse_step_active && ri.has_ref_gap) {
+    ensure_active_perm(ri.rbegin, stream);
   }
   prepare_workspace(in.total_rows, in.valid_rows, in.sizes, use_spark, reuse_tail_rows, in.qkv_chunk);
   lora::set_sigma(reinterpret_cast<float*>(sigma_arena_.at(0)), in.sigma, stream);

@@ -92,7 +92,7 @@ inline plan::Layout make_plan_layout(int total_rows, int active_rows) {
   return lay;
 }
 
-FamilyExtras parse_extras(const engine::Options& opts, int max_blocks = 40);
+FamilyExtras parse_extras(const engine::Options& opts, int max_blocks = 0, bool validate_files = true);
 float resolve_decode_fps(std::optional<float> explicit_fps, const Safetensors& st, int lat_t, int n_audio);
 
 std::optional<std::pair<int, int>> lookup_preset_size(std::string_view resolution,

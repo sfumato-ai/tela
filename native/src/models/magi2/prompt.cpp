@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -359,14 +361,18 @@ TokenizedPrompt tokenize_prompt_impl(const seppia::text::Tokenizer& tokenizer, s
   }
 
   bool has_image = false;
+  bool has_video = false;
   if (emit_vision_tokens) {
     for (const RefSlot& slot : refs) {
       if (slot.kind == RefKind::image) has_image = true;
+      else if (slot.kind == RefKind::video) has_video = true;
     }
   }
-  const std::int32_t vision_start = has_image ? require_special(tokenizer, "<|vision_start|>") : 0;
-  const std::int32_t vision_end = has_image ? require_special(tokenizer, "<|vision_end|>") : 0;
+  const bool has_visual = has_image || has_video;
+  const std::int32_t vision_start = has_visual ? require_special(tokenizer, "<|vision_start|>") : 0;
+  const std::int32_t vision_end = has_visual ? require_special(tokenizer, "<|vision_end|>") : 0;
   const std::int32_t image_pad = has_image ? require_special(tokenizer, "<|image_pad|>") : 0;
+  const std::int32_t video_pad = has_video ? require_special(tokenizer, "<|video_pad|>") : 0;
 
   TokenizedPrompt out;
   out.ids.push_back(im_start);
@@ -406,17 +412,46 @@ TokenizedPrompt tokenize_prompt_impl(const seppia::text::Tokenizer& tokenizer, s
         out.ids.push_back(vision_start);
         const int mh = slot.grid_h / spatial_merge;
         const int mw = slot.grid_w / spatial_merge;
-        out.vision_spans.push_back(VisionSpan{static_cast<int>(out.ids.size()), slot.grid_h, slot.grid_w, img_idx});
+        out.vision_spans.push_back(
+            VisionSpan{static_cast<int>(out.ids.size()), slot.grid_h, slot.grid_w, img_idx, RefKind::image, 0});
         out.ids.insert(out.ids.end(), static_cast<std::size_t>(mh) * static_cast<std::size_t>(mw), image_pad);
         out.ids.push_back(vision_end);
         pending.push_back('\n');
         break;
       }
-      case RefKind::video:
+      case RefKind::video: {
+        const int vid_idx = vid_n++;
         pending += "video_";
-        pending += std::to_string(++vid_n);
-        pending += ": \n";
+        pending += std::to_string(vid_n);
+        if (!emit_vision_tokens) {
+          pending += ": \n";
+          break;
+        }
+        if (slot.grid_h <= 0 || slot.grid_w <= 0 || (slot.grid_h % spatial_merge) != 0 ||
+            (slot.grid_w % spatial_merge) != 0 || slot.video_timestamps.empty()) {
+          throw std::invalid_argument(
+              "magi2 prompt: video RefSlot requires positive grid_h/grid_w multiples of merge and timestamps");
+        }
+        pending += ": ";
+        const int mh = slot.grid_h / spatial_merge;
+        const int mw = slot.grid_w / spatial_merge;
+        const std::size_t frame_tokens = static_cast<std::size_t>(mh) * static_cast<std::size_t>(mw);
+        for (std::size_t p = 0; p < slot.video_timestamps.size(); ++p) {
+          const float ts = slot.video_timestamps[p];
+          if (!std::isfinite(ts) || ts < 0.0f) {
+            throw std::invalid_argument("magi2 prompt: video timestamp must be finite and >= 0");
+          }
+          pending += std::format("<{:.1f} seconds>", static_cast<double>(ts));
+          flush_pending();
+          out.ids.push_back(vision_start);
+          out.vision_spans.push_back(VisionSpan{static_cast<int>(out.ids.size()), slot.grid_h, slot.grid_w, vid_idx,
+                                                RefKind::video, static_cast<int>(p)});
+          out.ids.insert(out.ids.end(), frame_tokens, video_pad);
+          out.ids.push_back(vision_end);
+        }
+        pending.push_back('\n');
         break;
+      }
       case RefKind::audio:
         pending += "audio_";
         pending += std::to_string(++aud_n);
@@ -482,7 +517,7 @@ TokenizedPrompt tokenize_prompt(const seppia::text::Tokenizer& tokenizer, std::s
                                 std::span<const RefKind> refs) {
   std::vector<RefSlot> slots;
   slots.reserve(refs.size());
-  for (RefKind k : refs) slots.push_back(RefSlot{k, 0, 0});
+  for (RefKind k : refs) slots.push_back(RefSlot{k, 0, 0, {}});
   return tokenize_prompt_impl(tokenizer, prompt, slots, 1, false);
 }
 

@@ -370,9 +370,10 @@ void test_reuse_and_ref_cache_resident_and_ring(const fs::path& ckpt, const Conf
     const char* cache_key;
     const char* cache_val;
   };
-  const std::array<Case, 4> cases = {{
+  const std::array<Case, 5> cases = {{
       {"t2v_resident_reuse2", 0, 0, false, "reuse-blocks", "2"},
       {"r2v_resident_reuse2", 2, 4, false, "reuse-blocks", "2"},
+      {"r2v_resident_adaptive_reuse", 2, 4, false, "step-cache", "reuse"},
       {"r2v_ring_streamed_reuse2", 2, 4, true, "reuse-blocks", "2"},
       {"r2v_ring_streamed_ref_cache_dna", 2, 4, true, "ref-cache", "dna"},
   }};
@@ -420,6 +421,10 @@ void test_reuse_and_ref_cache_resident_and_ring(const fs::path& ckpt, const Conf
     plan::begin(rcfg, lay, dims, res, d_plan_state.get(), stream, false);
     require(res.cache && res.cache->heads() == cfg.kv_heads && res.cache->hidden() == cfg.mhc_dim(),
             std::string(tc.name) + ": ReuseCache must use GQA kv_heads and 4-stream mHC boundary_dim");
+    if (ps.reuse_adaptive) {
+      require(res.adaptive_boundaries != nullptr,
+              std::string(tc.name) + ": adaptive reuse must prepare AdaptiveBoundary");
+    }
 
     ForwardInput f0 = b.view(0.6f);
     f0.plan_settings = &ps;
@@ -469,6 +474,24 @@ void test_reuse_and_ref_cache_resident_and_ring(const fs::path& ckpt, const Conf
     require(s2_v == s1_v && s2_a == s1_a,
             std::string(tc.name) + ": step 2 load replay must be bit-exact vs step 1");
 
+    if (ps.reuse_adaptive) {
+      ForwardInput f3 = f0;
+      f3.step = 3;
+      b.d_video_out.poison_nan(stream);
+      b.d_audio_out.poison_nan(stream);
+      dit.forward(f3, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const std::vector<float> s3_v = b.d_video_out.download();
+      const std::vector<float> s3_a = b.d_audio_out.download();
+      const double v3_err = rel_l2(std::span<const float>(s3_v.data(), act_vid_elems),
+                                   std::span<const float>(ref_v.data(), act_vid_elems));
+      const double a3_err = rel_l2(std::span<const float>(s3_a.data(), act_aud_elems),
+                                   std::span<const float>(ref_a.data(), act_aud_elems));
+      require(v3_err < 5e-3 && a3_err < 5e-3,
+              std::string(tc.name) + ": adaptive step 3 (eff_max) rel_l2 too high: v=" + std::to_string(v3_err) +
+                  " a=" + std::to_string(a3_err));
+    }
+
     b.check_guards(tc.name);
     d_plan_state.check_guards(tc.name);
     plan::release_caches(res);
@@ -484,6 +507,54 @@ void test_reuse_and_ref_cache_resident_and_ring(const fs::path& ckpt, const Conf
   vram.check_clean("test_reuse_and_ref_cache_resident_and_ring");
   cuda::memory_ledger().verify();
   require(cuda::memory_ledger().snapshot().healthy, "memory ledger must stay healthy after reuse/ring tests");
+
+  {
+    VramScope vram_cap;
+    MiniBatch b = make_mini_batch(cfg, 1, 2, 4, 8, 8, 2, 4, 31415u);
+    Dit dit;
+    WeightLoadOptions lo{};
+    lo.device = 0;
+    dit.load(ckpt, lo, prof, stream);
+
+    plan::Settings ps{};
+    require(plan::set(ps, "reuse-blocks", "2", cfg.num_layers), "reuse-blocks=2 for disabled-cache test");
+    const plan::Settings rcfg = reuse_only_settings(ps);
+    const plan::Layout lay = make_plan_layout(b.total_rows, b.n_video + b.n_audio);
+    const plan::ModelDims dims{cfg.num_layers, cfg.q_heads, cfg.head_dim, cfg.hidden, cfg.kv_heads, cfg.mhc_dim()};
+    plan::Resources res = plan::open(rcfg);
+    auto d_plan_state = DeviceArray<std::byte>::guarded(plan::state_bytes(rcfg, lay, dims));
+    res.cache->prepare(0, b.total_rows - (b.n_video + b.n_audio), cfg.kv_heads, cfg.head_dim, cfg.mhc_dim(),
+                       d_plan_state.get(), stream);
+    require(res.cache->blocks() == 0, "simulated pin-cap disabled ReuseCache must have blocks()==0");
+
+    ForwardInput f = b.view(0.6f);
+    f.plan_settings = &ps;
+    f.plan_layout = &lay;
+    f.plan_resources = &res;
+    f.plan_state = d_plan_state.get();
+    f.steps = 4;
+    for (int step = 0; step < 4; ++step) {
+      f.step = step;
+      dit.forward(f, stream);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    require(dit.graph_captures() == 1 && dit.graph_replays() == 3,
+            "cache->blocks()==0 must capture once and replay 3 times without GraphKey recapture thrash");
+    require(dit.last_graph_key().has_value() && dit.last_graph_key()->reuse_mode == attn::Reuse::none &&
+                dit.last_graph_key()->reuse_depth == 0,
+            "cache->blocks()==0 GraphKey must canonicalize reuse_mode=none and reuse_depth=0");
+
+    b.check_guards("disabled_cache_graph_key");
+    d_plan_state.check_guards("disabled_cache_graph_key");
+    plan::release_caches(res);
+    plan::close(res);
+    dit.release_all();
+    d_plan_state = {};
+    b = {};
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    vram_cap.check_clean("disabled_cache_graph_key");
+    std::printf("  [PASS] disabled_cache_graph_key_stability (blocks=0 -> 1 capture, 3 replays, 0 thrash)\n");
+  }
 }
 
 void test_step_cache_tea_taylor_and_audio_guard(const fs::path& ckpt, const Config& cfg, const gpu::Profile& prof,

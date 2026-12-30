@@ -130,7 +130,7 @@ AudioLatentStats validate_audio_latent_stats(const std::filesystem::path& path) 
   return out;
 }
 
-FamilyExtras parse_extras(const engine::Options& opts, int max_blocks) {
+FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool validate_files) {
   FamilyExtras ex{};
   for (const std::string& raw : opts.extra) {
     const parse::OptionPair pair = parse::split_pair(raw, true);
@@ -196,7 +196,7 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks) {
                                    "resolution");
     }
   }
-  if (!ex.audio_latent_stats.empty()) {
+  if (validate_files && !ex.audio_latent_stats.empty()) {
     (void)validate_audio_latent_stats(ex.audio_latent_stats);
   }
   if (ex.audio_vae.empty() != ex.audio_latent_stats.empty()) {

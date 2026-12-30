@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 
@@ -16,7 +17,6 @@ namespace {
 constexpr std::array<std::uint8_t, 4> k_magic_prompt = {'M', 'G', '2', 'P'};
 constexpr std::array<std::uint8_t, 4> k_magic_first = {'M', 'G', '2', 'V'};
 constexpr std::array<std::uint8_t, 4> k_magic_refs = {'M', 'G', '2', 'R'};
-constexpr std::uint32_t k_blob_payload_ver = 1;
 constexpr std::size_t k_max_blob_payload_bytes = std::size_t{256} << 20;
 
 void hash_picture_view(Sha256& out, const PictureView& pic) {
@@ -132,9 +132,9 @@ std::vector<std::byte> pack_prompt_blob(const PromptBlob& in) {
   }
   const std::size_t data_bytes = checked::mul(elems, sizeof(std::uint16_t));
   std::vector<std::byte> out;
-  out.reserve(16u + data_bytes);
+  out.reserve(checked::add(std::size_t{16}, data_bytes));
   append_pod(out, k_magic_prompt);
-  append_pod(out, k_blob_payload_ver);
+  append_pod(out, k_encode_blob_version);
   append_pod(out, static_cast<std::int32_t>(in.tokens));
   append_pod(out, static_cast<std::int32_t>(in.hidden));
   if (data_bytes > 0) {
@@ -153,11 +153,14 @@ bool unpack_prompt_blob(std::span<const std::byte> blob, int expected_hidden, Pr
   std::int32_t tokens = 0;
   std::int32_t hidden = 0;
   if (!read_pod(blob, off, magic) || magic != k_magic_prompt) return false;
-  if (!read_pod(blob, off, ver) || ver != k_blob_payload_ver) return false;
+  if (!read_pod(blob, off, ver) || ver != k_encode_blob_version) return false;
   if (!read_pod(blob, off, tokens) || !read_pod(blob, off, hidden)) return false;
   if (tokens < 0 || hidden != expected_hidden) return false;
-  const std::uint64_t elems_u64 = static_cast<std::uint64_t>(tokens) * static_cast<std::uint64_t>(hidden);
-  if (elems_u64 > (k_max_blob_payload_bytes / sizeof(std::uint16_t))) return false;
+  constexpr std::uint64_t k_max_u16 = k_max_blob_payload_bytes / sizeof(std::uint16_t);
+  const std::uint64_t utok = static_cast<std::uint64_t>(tokens);
+  const std::uint64_t uhid = static_cast<std::uint64_t>(hidden);
+  if (uhid > k_max_u16 || utok > k_max_u16 / uhid) return false;
+  const std::uint64_t elems_u64 = utok * uhid;
   const std::size_t data_bytes = static_cast<std::size_t>(elems_u64) * sizeof(std::uint16_t);
   if (blob.size() - off != data_bytes) return false;
 
@@ -182,9 +185,9 @@ std::vector<std::byte> pack_first_frame_blob(const FirstFrameBlob& in) {
   }
   const std::size_t data_bytes = checked::mul(elems, sizeof(float));
   std::vector<std::byte> out;
-  out.reserve(20u + data_bytes);
+  out.reserve(checked::add(std::size_t{20}, data_bytes));
   append_pod(out, k_magic_first);
-  append_pod(out, k_blob_payload_ver);
+  append_pod(out, k_encode_blob_version);
   append_pod(out, static_cast<std::int32_t>(in.channels));
   append_pod(out, static_cast<std::int32_t>(in.lat_h));
   append_pod(out, static_cast<std::int32_t>(in.lat_w));
@@ -202,12 +205,17 @@ bool unpack_first_frame_blob(std::span<const std::byte> blob, int expected_chann
   std::uint32_t ver = 0;
   std::int32_t ch = 0, lh = 0, lw = 0;
   if (!read_pod(blob, off, magic) || magic != k_magic_first) return false;
-  if (!read_pod(blob, off, ver) || ver != k_blob_payload_ver) return false;
+  if (!read_pod(blob, off, ver) || ver != k_encode_blob_version) return false;
   if (!read_pod(blob, off, ch) || !read_pod(blob, off, lh) || !read_pod(blob, off, lw)) return false;
   if (ch != expected_channels || lh != expected_lat_h || lw != expected_lat_w) return false;
-  const std::uint64_t elems_u64 =
-      static_cast<std::uint64_t>(ch) * static_cast<std::uint64_t>(lh) * static_cast<std::uint64_t>(lw);
-  if (elems_u64 > (k_max_blob_payload_bytes / sizeof(float))) return false;
+  constexpr std::uint64_t k_max_floats = k_max_blob_payload_bytes / sizeof(float);
+  const std::uint64_t uch = static_cast<std::uint64_t>(ch);
+  const std::uint64_t ulh = static_cast<std::uint64_t>(lh);
+  const std::uint64_t ulw = static_cast<std::uint64_t>(lw);
+  if (uch > k_max_floats || ulh > k_max_floats / uch) return false;
+  const std::uint64_t ch_lh = uch * ulh;
+  if (ulw > k_max_floats / ch_lh) return false;
+  const std::uint64_t elems_u64 = ch_lh * ulw;
   const std::size_t data_bytes = static_cast<std::size_t>(elems_u64) * sizeof(float);
   if (blob.size() - off != data_bytes) return false;
 
@@ -223,6 +231,9 @@ bool unpack_first_frame_blob(std::span<const std::byte> blob, int expected_chann
 
 std::vector<std::byte> pack_ref_images_blob(const RefImagesBlob& in) {
   if (in.channels <= 0) throw std::invalid_argument("magi2 encode_cache: invalid ref-images channels");
+  if (in.image_hw.size() > std::numeric_limits<std::uint32_t>::max()) {
+    throw std::invalid_argument("magi2 encode_cache: too many reference images");
+  }
   std::size_t total_rows = 0;
   for (const auto& hw : in.image_hw) {
     if (hw[0] <= 0 || hw[1] <= 0) {
@@ -235,10 +246,11 @@ std::vector<std::byte> pack_ref_images_blob(const RefImagesBlob& in) {
     throw std::invalid_argument("magi2 encode_cache: ref-images blob size mismatch");
   }
   const std::size_t data_bytes = checked::mul(elems, sizeof(float));
+  const std::size_t hw_bytes = checked::mul(in.image_hw.size(), std::size_t{8});
   std::vector<std::byte> out;
-  out.reserve(16u + in.image_hw.size() * 8u + data_bytes);
+  out.reserve(checked::add(checked::add(std::size_t{16}, hw_bytes), data_bytes));
   append_pod(out, k_magic_refs);
-  append_pod(out, k_blob_payload_ver);
+  append_pod(out, k_encode_blob_version);
   append_pod(out, static_cast<std::int32_t>(in.channels));
   append_pod(out, static_cast<std::uint32_t>(in.image_hw.size()));
   for (const auto& hw : in.image_hw) {
@@ -262,27 +274,31 @@ bool unpack_ref_images_blob(std::span<const std::byte> blob, int expected_channe
   std::int32_t ch = 0;
   std::uint32_t count = 0;
   if (!read_pod(blob, off, magic) || magic != k_magic_refs) return false;
-  if (!read_pod(blob, off, ver) || ver != k_blob_payload_ver) return false;
+  if (!read_pod(blob, off, ver) || ver != k_encode_blob_version) return false;
   if (!read_pod(blob, off, ch) || !read_pod(blob, off, count)) return false;
   if (ch != expected_channels || static_cast<std::size_t>(count) != expected_ref_count) return false;
+  if (static_cast<std::uint64_t>(count) > (blob.size() - off) / 8u) return false;
 
   RefImagesBlob staged{};
   staged.channels = ch;
   staged.image_hw.resize(count);
+  constexpr std::uint64_t k_max_floats = k_max_blob_payload_bytes / sizeof(float);
+  const std::uint64_t uch = static_cast<std::uint64_t>(ch);
+  if (uch > k_max_floats) return false;
+  const std::uint64_t max_rows = k_max_floats / uch;
   std::uint64_t total_rows = 0;
   for (std::uint32_t i = 0; i < count; ++i) {
     std::int32_t rh = 0, rw = 0;
     if (!read_pod(blob, off, rh) || !read_pod(blob, off, rw) || rh <= 0 || rw <= 0) return false;
     staged.image_hw[i] = {rh, rw};
-    const std::uint64_t hw = static_cast<std::uint64_t>(rh) * static_cast<std::uint64_t>(rw);
-    if (hw > (k_max_blob_payload_bytes / sizeof(float)) || total_rows > (k_max_blob_payload_bytes / sizeof(float)) - hw) {
-      return false;
-    }
+    const std::uint64_t urh = static_cast<std::uint64_t>(rh);
+    const std::uint64_t urw = static_cast<std::uint64_t>(rw);
+    if (urh > max_rows || urw > max_rows / urh) return false;
+    const std::uint64_t hw = urh * urw;
+    if (total_rows > max_rows - hw) return false;
     total_rows += hw;
   }
-  const std::uint64_t elems_u64 = total_rows * static_cast<std::uint64_t>(ch);
-  if (total_rows > 0 && elems_u64 / total_rows != static_cast<std::uint64_t>(ch)) return false;
-  if (elems_u64 > (k_max_blob_payload_bytes / sizeof(float))) return false;
+  const std::uint64_t elems_u64 = total_rows * uch;
   const std::size_t data_bytes = static_cast<std::size_t>(elems_u64) * sizeof(float);
   if (blob.size() - off != data_bytes) return false;
 
