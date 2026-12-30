@@ -452,15 +452,17 @@ struct Encoder::Impl {
   }
 
   void run_vision_image_pass(nn::Ctx& c, const detail::VisionDevice& vd, PinnedUploader* up,
-                             const std::uint8_t* rgb_h, int dst_h, int dst_w, int grid_h, int grid_w,
-                             __nv_bfloat16* out_h) const {
+                             const std::uint8_t* rgb0_h, const std::uint8_t* rgb1_h, int dst_h, int dst_w, int grid_h,
+                             int grid_w, __nv_bfloat16* out_h) const {
     const VisionConfig& vc = cfg.vision;
     const int patches = grid_h * grid_w;
     const int m2 = vc.spatial_merge * vc.spatial_merge;
     const int merged_tokens = patches / m2;
     const std::size_t rgb_bytes = checked::mul(checked::mul(std::size_t(dst_h), std::size_t(dst_w)), std::size_t(3));
+    const bool dual_frame = (rgb1_h != nullptr && rgb1_h != rgb0_h);
 
-    auto rgb_ws = c.alloc_ws(rgb_bytes);
+    auto rgb0_ws = c.alloc_ws(rgb_bytes);
+    auto rgb1_ws = dual_frame ? c.alloc_ws(rgb_bytes) : nn::Workspace{};
     auto segs_dev = c.alloc<std::int32_t>(1, 2);
     auto grids_dev = c.alloc<int2>(1, 1);
     auto rope_dev = c.alloc<float2>(patches, vc.head_dim / 2);
@@ -471,7 +473,8 @@ struct Encoder::Impl {
       TELA_CHECK(up != nullptr, "qwen35: null vision uploader");
       const std::array<std::int32_t, 2> segs_h = {0, patches};
       const int2 grid_h2 = make_int2(grid_h, grid_w);
-      up->upload(rgb_ws.data, rgb_h, rgb_bytes, c.stream);
+      up->upload(rgb0_ws.data, rgb0_h, rgb_bytes, c.stream);
+      if (dual_frame) up->upload(rgb1_ws.data, rgb1_h, rgb_bytes, c.stream);
       up->upload(segs_dev.data, segs_h.data(), sizeof(segs_h), c.stream);
       up->upload(grids_dev.data, &grid_h2, sizeof(grid_h2), c.stream);
       text_encoder::vision_ops::build_rope(segs_dev.data, grids_dev.data, 1, patches, vc.head_dim, vc.spatial_merge,
@@ -485,8 +488,9 @@ struct Encoder::Impl {
       auto patch_bf16 = c.alloc<__nv_bfloat16>(patches, vc.hidden);
       auto patch_f32 = c.alloc<float>(patches, vc.hidden);
       if (!c.is_measuring()) {
-        const auto* rgb_dev = static_cast<const std::uint8_t*>(rgb_ws.data);
-        text_encoder::vision_ops::patchify_span(rgb_dev, dst_h, dst_w, rgb_dev, dst_h, dst_w, grid_h, grid_w,
+        const auto* rgb0_dev = static_cast<const std::uint8_t*>(rgb0_ws.data);
+        const auto* rgb1_dev = dual_frame ? static_cast<const std::uint8_t*>(rgb1_ws.data) : rgb0_dev;
+        text_encoder::vision_ops::patchify_span(rgb0_dev, dst_h, dst_w, rgb1_dev, dst_h, dst_w, grid_h, grid_w,
                                                 vc.patch_size, vc.temporal_patch, vc.spatial_merge, patches_f32.data,
                                                 c.stream);
         norm::f32_to_bf16(patches_f32.data, patches_bf16.data, patches_f32.numel(), c.stream);
@@ -578,12 +582,20 @@ struct Encoder::Impl {
     const int m2 = vc.spatial_merge * vc.spatial_merge;
     struct PreparedImg {
       std::vector<std::uint8_t> rgb;
+      std::vector<std::uint8_t> rgb1;
       int dst_h = 0;
       int dst_w = 0;
       int grid_h = 0;
       int grid_w = 0;
       int token_offset = 0;
       int merged_tokens = 0;
+    };
+    auto prep_frame = [](const std::uint8_t* src, int sw, int sh, int dw, int dh) -> std::vector<std::uint8_t> {
+      if (sw == dw && sh == dh) {
+        const std::size_t nbytes = checked::mul(checked::mul(std::size_t(dh), std::size_t(dw)), std::size_t(3));
+        return std::vector<std::uint8_t>(src, src + nbytes);
+      }
+      return vae::fit_sheet(src, sw, sh, dw, dh);
     };
     std::vector<PreparedImg> prepped;
     prepped.reserve(images.size());
@@ -617,11 +629,9 @@ struct Encoder::Impl {
       pi.grid_w = gw;
       pi.token_offset = img.token_offset;
       pi.merged_tokens = mt;
-      if (img.width == dw && img.height == dh) {
-        const std::size_t nbytes = checked::mul(checked::mul(std::size_t(dh), std::size_t(dw)), std::size_t(3));
-        pi.rgb.assign(img.rgb, img.rgb + nbytes);
-      } else {
-        pi.rgb = vae::fit_sheet(img.rgb, img.width, img.height, dw, dh);
+      pi.rgb = prep_frame(img.rgb, img.width, img.height, dw, dh);
+      if (img.rgb1 != nullptr && img.rgb1 != img.rgb) {
+        pi.rgb1 = prep_frame(img.rgb1, img.width, img.height, dw, dh);
       }
       prepped.push_back(std::move(pi));
     }
@@ -642,7 +652,9 @@ struct Encoder::Impl {
     std::size_t max_v_scratch = 0;
     for (const PreparedImg& pi : prepped) {
       nn::Ctx mc = nn::Ctx::measure();
-      run_vision_image_pass(mc, vd, nullptr, nullptr, pi.dst_h, pi.dst_w, pi.grid_h, pi.grid_w, nullptr);
+      const auto* fake_rgb0 = reinterpret_cast<const std::uint8_t*>(std::uintptr_t{0x1000});
+      const auto* fake_rgb1 = pi.rgb1.empty() ? nullptr : reinterpret_cast<const std::uint8_t*>(std::uintptr_t{0x2000});
+      run_vision_image_pass(mc, vd, nullptr, fake_rgb0, fake_rgb1, pi.dst_h, pi.dst_w, pi.grid_h, pi.grid_w, nullptr);
       max_v_scratch = std::max(max_v_scratch, mc.total_bytes(256u));
     }
     ensure_arena(v_scratch, max_v_scratch);
@@ -655,8 +667,8 @@ struct Encoder::Impl {
       chunk.token_offset = pi.token_offset;
       chunk.data.resize(checked::mul(std::size_t(pi.merged_tokens), std::size_t(vc.out_hidden)));
       nn::Ctx vc_ctx = nn::Ctx::over(v_scratch.at(0), v_scratch.capacity(), stream);
-      run_vision_image_pass(vc_ctx, vd, &v_up, pi.rgb.data(), pi.dst_h, pi.dst_w, pi.grid_h, pi.grid_w,
-                            chunk.data.data());
+      run_vision_image_pass(vc_ctx, vd, &v_up, pi.rgb.data(), pi.rgb1.empty() ? nullptr : pi.rgb1.data(), pi.dst_h,
+                            pi.dst_w, pi.grid_h, pi.grid_w, chunk.data.data());
       results.push_back(std::move(chunk));
     }
     gpu::sync_download(stream);

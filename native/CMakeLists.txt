@@ -382,11 +382,12 @@ add_library(tela_magi2_spec STATIC
   src/models/magi2/options.cpp
   src/models/magi2/prompt.cpp
   src/models/magi2/quant_policy.cpp
+  src/models/magi2/ref_media.cpp
 )
 tela_apply_warnings(tela_magi2_spec)
 target_include_directories(tela_magi2_spec PUBLIC src include)
 target_include_directories(tela_magi2_spec SYSTEM PRIVATE third_party)
-target_link_libraries(tela_magi2_spec PUBLIC tela_options_host tela_seppia_text)
+target_link_libraries(tela_magi2_spec PUBLIC tela_options_host tela_media_host tela_seppia_text)
 
 if(TELA_ENABLE_CUDA)
 add_library(tela_core STATIC
