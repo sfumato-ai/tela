@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <optional>
 #include <stdexcept>
@@ -77,10 +78,46 @@ std::vector<std::uint16_t> to_bf16_padded(const std::vector<float>& src, int sr,
 }
 
 std::vector<std::uint16_t> read_bf16_2d(const Safetensors& map, const std::string& name, const TensorView& view,
-                                        int dr, int dc, bool swap_halves) {
-  const std::size_t sr = std::size_t(view.shape[0]), sc = std::size_t(view.shape[1]);
+                                        int dr, int dc, bool swap_halves, int slice_axis0 = -1) {
+  const std::size_t sr = static_cast<std::size_t>(slice_axis0 >= 0 ? view.shape[1] : view.shape[0]);
+  const std::size_t sc = static_cast<std::size_t>(slice_axis0 >= 0 ? view.shape[2] : view.shape[1]);
   std::vector<std::uint16_t> out(std::size_t(dr) * std::size_t(dc), bf16::from_f32(0.f));
-  if (sc == std::size_t(dc)) {
+  if (slice_axis0 >= 0) {
+    const std::size_t plane_elems = sr * sc;
+    const std::size_t plane_off = static_cast<std::size_t>(slice_axis0) * plane_elems;
+    if (view.dtype == Dtype::bf16) {
+      const std::size_t plane_bytes = plane_elems * sizeof(std::uint16_t);
+      const std::byte* plane_ptr = view.data + plane_off * sizeof(std::uint16_t);
+      const ByteSource src = map.slice(plane_ptr, plane_bytes);
+      if (sc == std::size_t(dc)) {
+        if (plane_bytes > 0) {
+          if (src.file) src.file->read_cached(src.offset_bytes, out.data(), src.bytes);
+          else std::memcpy(out.data(), src.ptr(), src.bytes);
+        }
+      } else {
+        std::vector<std::uint16_t> raw(plane_elems);
+        if (plane_bytes > 0) {
+          if (src.file) src.file->read_cached(src.offset_bytes, raw.data(), src.bytes);
+          else std::memcpy(raw.data(), src.ptr(), src.bytes);
+        }
+        for (std::size_t r = 0; r < sr; ++r) {
+          std::copy_n(raw.data() + r * sc, sc, out.data() + r * std::size_t(dc));
+        }
+      }
+    } else {
+      const std::size_t total_elems = static_cast<std::size_t>(view.shape[0]) * plane_elems;
+      std::vector<std::uint16_t> all(total_elems);
+      read_bf16_bits_into(map, name, all.data(), total_elems);
+      const std::uint16_t* plane_ptr = all.data() + plane_off;
+      if (sc == std::size_t(dc)) {
+        std::copy_n(plane_ptr, plane_elems, out.data());
+      } else {
+        for (std::size_t r = 0; r < sr; ++r) {
+          std::copy_n(plane_ptr + r * sc, sc, out.data() + r * std::size_t(dc));
+        }
+      }
+    }
+  } else if (sc == std::size_t(dc)) {
     read_bf16_bits_into(map, name, out.data(), sr * sc);
   } else {
     std::vector<std::uint16_t> raw(sr * sc);
@@ -96,9 +133,11 @@ struct TargetMatch {
   int row_offset = 0;
   bool swap_up_halves = false;
   bool from_alias = false;
+  int slice_axis0 = -1;
 };
 
 struct StemGroup {
+  std::string stem;
   TargetMatch target{};
   std::string adapter_name;
   std::array<std::string, k_role_count> tensors{};
@@ -112,6 +151,7 @@ struct Entry {
   AdapterKind kind = AdapterKind::lora;
   int row_offset = 0, out_rows = 0, in_cols = 0;
   bool swap_up_halves = false;
+  int slice_axis0 = -1;
   float alpha_scale = 1.f, strength = 1.f, scale = 0.f;
   SigmaGate sigma{};
   std::string dora_name;
@@ -127,6 +167,7 @@ struct BiasEntry {
   int row_offset = 0, rows = 0;
   bool swap_halves = false;
   float strength = 1.f;
+  int slice_axis0 = -1;
 };
 
 struct PlannedItem {
@@ -163,6 +204,26 @@ void check_2d_dtype(const std::string& where, const std::string& name, const Ten
     throw std::runtime_error(where + "tensor '" + name + "' has shape " + format_shape(v.shape) + ", expected 2-D");
 }
 
+void check_matrix_dtype(const std::string& where, const std::string& name, const TensorView& v, int slice_axis0,
+                        int& out_rows, int& out_cols) {
+  if (slice_axis0 < 0) {
+    check_2d_dtype(where, name, v);
+    out_rows = int(v.shape[0]);
+    out_cols = int(v.shape[1]);
+    return;
+  }
+  if (!is_adapter_dtype(v.dtype))
+    throw std::runtime_error(where + "tensor '" + name + "' has unsupported dtype " + dtype_name(v.dtype));
+  if (v.shape.size() != 3 || v.shape[0] < 1 || v.shape[1] < 1 || v.shape[2] < 1)
+    throw std::runtime_error(where + "tensor '" + name + "' has shape " + format_shape(v.shape) +
+                             ", expected 3-D for slice_axis0=" + std::to_string(slice_axis0));
+  if (slice_axis0 >= v.shape[0])
+    throw std::runtime_error(where + "slice_axis0 " + std::to_string(slice_axis0) + " out of range for tensor '" +
+                             name + "' with shape " + format_shape(v.shape));
+  out_rows = int(v.shape[1]);
+  out_cols = int(v.shape[2]);
+}
+
 void check_tucker_1x1(const std::string& where, const std::string& name, const TensorView& v) {
   if (!is_adapter_dtype(v.dtype))
     throw std::runtime_error(where + "tensor '" + name + "' has unsupported dtype " + dtype_name(v.dtype));
@@ -192,18 +253,32 @@ const Linear* lookup_linear(const std::unordered_map<std::string, const Linear*>
   return nullptr;
 }
 
-TargetMatch resolve_target(std::string_view raw_stem, const std::unordered_map<std::string, const Linear*>& by_key,
-                           const KeyOps& policy) {
+std::vector<TargetMatch> resolve_targets(std::string_view raw_stem,
+                                         const std::unordered_map<std::string, const Linear*>& by_key,
+                                         const KeyOps& policy) {
   const std::string_view canonical = strip_prefixes(raw_stem);
-  if (const Linear* lin = lookup_linear(by_key, canonical)) return {lin, 0, false, false};
+  if (const Linear* lin = lookup_linear(by_key, canonical)) return {{lin, 0, false, false, -1}};
   if (canonical != raw_stem)
-    if (const Linear* lin = lookup_linear(by_key, raw_stem)) return {lin, 0, false, false};
+    if (const Linear* lin = lookup_linear(by_key, raw_stem)) return {{lin, 0, false, false, -1}};
+  if (policy.aliases) {
+    std::vector<Alias> hits = policy.aliases(policy.ctx, canonical);
+    if (hits.empty() && canonical != raw_stem) hits = policy.aliases(policy.ctx, raw_stem);
+    if (!hits.empty()) {
+      std::vector<TargetMatch> out;
+      out.reserve(hits.size());
+      for (const Alias& hit : hits) {
+        if (const Linear* lin = lookup_linear(by_key, hit.target_key))
+          out.push_back({lin, hit.row_offset, hit.swap_up_halves, true, hit.slice_axis0});
+      }
+      if (!out.empty()) return out;
+    }
+  }
   if (policy.alias) {
     std::optional<Alias> alias = policy.alias(policy.ctx, canonical);
     if (!alias && canonical != raw_stem) alias = policy.alias(policy.ctx, raw_stem);
     if (alias)
       if (const Linear* lin = lookup_linear(by_key, alias->target_key))
-        return {lin, alias->row_offset, alias->swap_up_halves, true};
+        return {{lin, alias->row_offset, alias->swap_up_halves, true, alias->slice_axis0}};
   }
   return {};
 }
@@ -219,6 +294,11 @@ bool matches_skip_in_cols(const Safetensors& map, const StemGroup& g, int skip_i
   auto dim1 = [&](KeyRole r) -> std::int64_t {
     if (!g.has(r)) return 0;
     const TensorView& v = map.at(g.at(r));
+    if (g.target.slice_axis0 >= 0) {
+      return (v.shape.size() == 3 && g.target.slice_axis0 < v.shape[0] && v.shape[1] >= 1 && v.shape[2] >= 1)
+                 ? v.shape[2]
+                 : 0;
+    }
     return (v.shape.size() == 2 && v.shape[0] >= 1 && v.shape[1] >= 1) ? v.shape[1] : 0;
   };
   if (g.has(KeyRole::lora_down) && g.has(KeyRole::lora_up)) return dim1(KeyRole::lora_down) == skip_in_cols;
@@ -270,14 +350,20 @@ void parse_lora_entry(const std::string& where, const Safetensors& map, const St
   if (!g.has(KeyRole::lora_down) || !g.has(KeyRole::lora_up))
     throw std::runtime_error(where + "incomplete LoRA pair (missing down or up weight)");
   const TensorView &va = map.at(g.at(KeyRole::lora_down)), &vb = map.at(g.at(KeyRole::lora_up));
-  check_2d_dtype(where, g.at(KeyRole::lora_down), va);
-  check_2d_dtype(where, g.at(KeyRole::lora_up), vb);
-  if (va.shape[1] != lin.cols)
+  int va_rows = 0, va_cols = 0, vb_rows = 0, vb_cols = 0;
+  check_matrix_dtype(where, g.at(KeyRole::lora_down), va, g.target.slice_axis0, va_rows, va_cols);
+  check_matrix_dtype(where, g.at(KeyRole::lora_up), vb, g.target.slice_axis0, vb_rows, vb_cols);
+  if (g.target.slice_axis0 >= 0 && va.shape[0] != vb.shape[0])
+    throw std::runtime_error(where + "3-D lora_down axis-0 " + std::to_string(va.shape[0]) +
+                             " != lora_up axis-0 " + std::to_string(vb.shape[0]));
+  if (va_cols != lin.cols)
     throw std::runtime_error(where + "lora_A is " + format_shape(va.shape) + ", expected [rank, " +
                              std::to_string(lin.cols) + "]");
-  const int rank_in = int(va.shape[0]), rank_out = int(vb.shape[1]);
-  check_out_rows(where, int(vb.shape[0]), lin, g.target.row_offset, g.target.from_alias);
+  const int rank_in = va_rows, rank_out = vb_cols;
+  check_out_rows(where, vb_rows, lin, g.target.row_offset, g.target.from_alias);
   if (g.has(KeyRole::lora_mid)) {
+    if (g.target.slice_axis0 >= 0)
+      throw std::runtime_error(where + "slice_axis0 is not supported with Tucker lora_mid");
     const TensorView& vm = map.at(g.at(KeyRole::lora_mid));
     check_tucker_1x1(where, g.at(KeyRole::lora_mid), vm);
     if (vm.shape[0] != rank_out || vm.shape[1] != rank_in)
@@ -289,7 +375,7 @@ void parse_lora_entry(const std::string& where, const Safetensors& map, const St
   }
   const double alpha = tensor_alpha.value_or(meta_alpha.value_or(double(rank_in)));
   e.kind = AdapterKind::lora;
-  e.out_rows = int(vb.shape[0]);
+  e.out_rows = vb_rows;
   e.rank = rank_out;
   e.alpha_scale = float(alpha / double(rank_in));
   e.scale = float(double(strength) * (alpha / double(rank_in)));
@@ -299,6 +385,8 @@ void parse_lora_entry(const std::string& where, const Safetensors& map, const St
 
 void parse_kron_entry(const std::string& where, const Safetensors& map, const StemGroup& g, const Linear& lin,
                       std::optional<double> tensor_alpha, float strength, Entry& e) {
+  if (g.target.slice_axis0 >= 0)
+    throw std::runtime_error(where + "slice_axis0 is not supported for LoKr adapters");
   const bool w1_dir = g.has(KeyRole::lokr_w1), w1_dec = g.has(KeyRole::lokr_w1_a) || g.has(KeyRole::lokr_w1_b);
   const bool w2_dir = g.has(KeyRole::lokr_w2),
              w2_dec = g.has(KeyRole::lokr_w2_a) || g.has(KeyRole::lokr_w2_b) || g.has(KeyRole::lokr_t2);
@@ -354,6 +442,8 @@ void parse_kron_entry(const std::string& where, const Safetensors& map, const St
 
 void parse_loha_entry(const std::string& where, const Safetensors& map, const StemGroup& g, const Linear& lin,
                       std::optional<double> tensor_alpha, float strength, Entry& e) {
+  if (g.target.slice_axis0 >= 0)
+    throw std::runtime_error(where + "slice_axis0 is not supported for LoHa adapters");
   if (!g.has(KeyRole::hada_w1_a) || !g.has(KeyRole::hada_w1_b) || !g.has(KeyRole::hada_w2_a) ||
       !g.has(KeyRole::hada_w2_b) || (g.has(KeyRole::hada_t1) != g.has(KeyRole::hada_t2)))
     throw std::runtime_error(where + "incomplete LoHa tensors");
@@ -391,7 +481,7 @@ void parse_loha_entry(const std::string& where, const Safetensors& map, const St
 }
 
 std::vector<std::uint16_t> build_lora_a(const Safetensors& map, const Entry& e, int pad_rank) {
-  if (e.t2.empty()) return read_bf16_2d(map, e.t0, map.at(e.t0), pad_rank, e.in_cols, false);
+  if (e.t2.empty()) return read_bf16_2d(map, e.t0, map.at(e.t0), pad_rank, e.in_cols, false, e.slice_axis0);
   const TensorView &va = map.at(e.t0), &vm = map.at(e.t2);
   const auto eff = matmul_f32(read_f32_flat(map, e.t2).data(), int(vm.shape[0]), int(va.shape[0]),
                               read_f32_flat(map, e.t0).data(), e.in_cols, false);
@@ -513,11 +603,22 @@ std::vector<RawFactorSlot> emit_factor_slots(const Stack& stack, Apply apply, st
     return ops.emit_raw(ops.ctx, map, view, bytes);
   };
   auto emit_f32 = [&](std::vector<float>&& vec) { return ops.emit_f32(ops.ctx, std::move(vec)); };
-  auto emit_view = [&](const Safetensors& map, const std::string& name, int dr, int dc, bool swap_halves) {
+  auto emit_view = [&](const Safetensors& map, const std::string& name, int dr, int dc, bool swap_halves,
+                       int slice_axis0 = -1) {
     const TensorView& v = map.at(name);
     const std::size_t bytes = std::size_t(dr) * std::size_t(dc) * sizeof(std::uint16_t);
-    if (v.dtype == Dtype::bf16 && !swap_halves && v.shape[0] == dr && v.shape[1] == dc) return emit_raw(map, v, bytes);
-    return emit_bf16(read_bf16_2d(map, name, v, dr, dc, swap_halves));
+    if (v.dtype == Dtype::bf16 && !swap_halves) {
+      if (slice_axis0 < 0 && v.shape[0] == dr && v.shape[1] == dc) return emit_raw(map, v, bytes);
+      if (slice_axis0 >= 0 && v.shape[1] == dr && v.shape[2] == dc) {
+        TensorView sub{.dtype = v.dtype,
+                       .shape = {v.shape[1], v.shape[2]},
+                       .data = v.data + std::size_t(slice_axis0) * bytes,
+                       .bytes = bytes,
+                       .shard = v.shard};
+        return emit_raw(map, sub, bytes);
+      }
+    }
+    return emit_bf16(read_bf16_2d(map, name, v, dr, dc, swap_halves, slice_axis0));
   };
 
   std::vector<RawFactorSlot> out;
@@ -540,9 +641,9 @@ std::vector<RawFactorSlot> emit_factor_slots(const Stack& stack, Apply apply, st
       case AdapterKind::lora: {
         slot.rank = p.pad_rank;
         if (p.entries.size() == 1) {
-          slot.p0 = e.t2.empty() ? emit_view(map, e.t0, p.pad_rank, p.in_cols, false)
+          slot.p0 = e.t2.empty() ? emit_view(map, e.t0, p.pad_rank, p.in_cols, false, e.slice_axis0)
                                  : emit_bf16(build_lora_a(map, e, p.pad_rank));
-          slot.p1 = emit_view(map, e.t1, p.out_rows, p.pad_rank, e.swap_up_halves);
+          slot.p1 = emit_view(map, e.t1, p.out_rows, p.pad_rank, e.swap_up_halves, e.slice_axis0);
         } else {
           std::vector<std::uint16_t> a_buf(std::size_t(p.pad_rank) * p.in_cols, bf16::from_f32(0.f));
           std::vector<std::uint16_t> b_buf(std::size_t(p.out_rows) * p.pad_rank, bf16::from_f32(0.f));
@@ -551,7 +652,8 @@ std::vector<RawFactorSlot> emit_factor_slots(const Stack& stack, Apply apply, st
             const Safetensors& pmap = stack.maps[pe->file_idx];
             const auto ap = build_lora_a(pmap, *pe, pe->rank);
             std::copy_n(ap.data(), ap.size(), a_buf.data() + std::size_t(r_off) * p.in_cols);
-            const auto bp = read_bf16_2d(pmap, pe->t1, pmap.at(pe->t1), p.out_rows, pe->rank, pe->swap_up_halves);
+            const auto bp =
+                read_bf16_2d(pmap, pe->t1, pmap.at(pe->t1), p.out_rows, pe->rank, pe->swap_up_halves, pe->slice_axis0);
             for (int row = 0; row < p.out_rows; ++row) {
               const std::uint16_t* src = bp.data() + std::size_t(row) * pe->rank;
               std::uint16_t* dst = b_buf.data() + std::size_t(row) * p.pad_rank + r_off;
@@ -592,7 +694,7 @@ std::vector<RawFactorSlot> emit_factor_slots(const Stack& stack, Apply apply, st
         break;
       }
       case AdapterKind::diff: {
-        slot.p0 = emit_view(map, e.t0, p.out_rows, p.in_cols, e.swap_up_halves);
+        slot.p0 = emit_view(map, e.t0, p.out_rows, p.in_cols, e.swap_up_halves, e.slice_axis0);
         break;
       }
     }
@@ -647,8 +749,8 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps 
     bool claimed_by_policy = false;
     std::size_t filtered_by_blocks = 0;
 
-    std::unordered_map<std::string, StemGroup> groups;
-    std::vector<std::string> stem_order;
+    std::vector<StemGroup> stem_groups;
+    std::unordered_map<std::string, std::vector<std::size_t>> group_indices_by_stem;
     std::vector<std::pair<std::string, ParsedKey>> alphas;
 
     for (const std::string& name : map.names()) {
@@ -663,47 +765,67 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps 
         continue;
       }
       if (pk->role == KeyRole::alpha) { alphas.emplace_back(name, *pk); continue; }
-      const TargetMatch match = resolve_target(pk->stem, by_key, policy);
-      if (!match.linear) {
-        if ((policy.is_overlay && policy.is_overlay(policy.ctx, name)) ||
-            (policy.is_external_adapter && policy.is_external_adapter(policy.ctx, name))) {
-          claimed_by_policy = true;
+      const std::string stem_key(pk->stem);
+      auto git = group_indices_by_stem.find(stem_key);
+      if (git == group_indices_by_stem.end()) {
+        const std::vector<TargetMatch> matches = resolve_targets(pk->stem, by_key, policy);
+        if (matches.empty()) {
+          if ((policy.is_overlay && policy.is_overlay(policy.ctx, name)) ||
+              (policy.is_external_adapter && policy.is_external_adapter(policy.ctx, name))) {
+            claimed_by_policy = true;
+            continue;
+          }
+          record_skip(st, name, map.at(name));
           continue;
         }
-        record_skip(st, name, map.at(name));
-        continue;
+        std::vector<std::size_t> indices;
+        indices.reserve(matches.size());
+        for (const TargetMatch& match : matches) {
+          indices.push_back(stem_groups.size());
+          StemGroup group{};
+          group.stem = stem_key;
+          group.target = match;
+          stem_groups.push_back(std::move(group));
+        }
+        git = group_indices_by_stem.emplace(stem_key, std::move(indices)).first;
       }
-      const std::string stem_key(pk->stem);
-      auto [git, inserted] = groups.try_emplace(stem_key);
-      if (inserted) { git->second.target = match; stem_order.push_back(stem_key); }
-      StemGroup& g = git->second;
-      if (!pk->adapter_name.empty()) {
-        if (g.adapter_name.empty()) g.adapter_name = std::string(pk->adapter_name);
-        else if (g.adapter_name != pk->adapter_name)
-          throw std::runtime_error(file.path.string() + ": stem '" + stem_key +
-                                   "' has conflicting PEFT adapters '" + g.adapter_name + "' and '" +
-                                   std::string(pk->adapter_name) + "'");
+      for (const std::size_t gi : git->second) {
+        StemGroup& g = stem_groups[gi];
+        if (!pk->adapter_name.empty()) {
+          if (g.adapter_name.empty()) g.adapter_name = std::string(pk->adapter_name);
+          else if (g.adapter_name != pk->adapter_name)
+            throw std::runtime_error(file.path.string() + ": stem '" + stem_key +
+                                     "' has conflicting PEFT adapters '" + g.adapter_name + "' and '" +
+                                     std::string(pk->adapter_name) + "'");
+        }
+        std::string& slot = g.tensors[role_idx(pk->role)];
+        if (!slot.empty())
+          throw std::runtime_error(file.path.string() + ": duplicate tensor '" + name + "' (conflicts with '" + slot +
+                                   "')");
+        slot = name;
       }
-      std::string& slot = g.tensors[role_idx(pk->role)];
-      if (!slot.empty())
-        throw std::runtime_error(file.path.string() + ": duplicate tensor '" + name + "' (conflicts with '" + slot + "')");
-      slot = name;
     }
 
     for (const auto& [name, pk] : alphas) {
-      if (const auto git = groups.find(std::string(pk.stem)); git != groups.end()) {
-        git->second.tensors[role_idx(KeyRole::alpha)] = name;
+      if (const auto git = group_indices_by_stem.find(std::string(pk.stem)); git != group_indices_by_stem.end()) {
+        for (const std::size_t gi : git->second) stem_groups[gi].tensors[role_idx(KeyRole::alpha)] = name;
         continue;
       }
       if (const std::size_t dot = pk.stem.rfind('.'); dot != std::string_view::npos) {
         const std::string base(pk.stem.substr(0, dot));
-        if (const auto git = groups.find(base); git != groups.end() && !git->second.adapter_name.empty() &&
-            git->second.adapter_name == pk.stem.substr(dot + 1)) {
-          git->second.peft_alpha = name;
-          continue;
+        if (const auto git = group_indices_by_stem.find(base); git != group_indices_by_stem.end()) {
+          bool attached = false;
+          for (const std::size_t gi : git->second) {
+            StemGroup& g = stem_groups[gi];
+            if (!g.adapter_name.empty() && g.adapter_name == pk.stem.substr(dot + 1)) {
+              g.peft_alpha = name;
+              attached = true;
+            }
+          }
+          if (attached) continue;
         }
       }
-      if (resolve_target(pk.stem, by_key, policy).linear != nullptr)
+      if (!resolve_targets(pk.stem, by_key, policy).empty())
         throw std::runtime_error(file.path.string() + ": orphaned .alpha tensor '" + name + "' on matched linear");
       if (policy.is_external_adapter && policy.is_external_adapter(policy.ctx, name)) {
         claimed_by_policy = true;
@@ -712,8 +834,8 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps 
       record_skip(st, name, map.at(name));
     }
 
-    for (const std::string& stem : stem_order) {
-      const StemGroup& g = groups.at(stem);
+    for (const StemGroup& g : stem_groups) {
+      const std::string& stem = g.stem;
       const Linear& lin = *g.target.linear;
       const std::string bare_target(strip_prefixes(lin.key));
       const std::string where = file.path.string() + ": key '" + stem + "': ";
@@ -769,14 +891,27 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps 
         }
       };
 
+      auto entry_numel = [&](const TensorView& v) -> std::uint64_t {
+        const std::uint64_t total = tensor_numel(v);
+        if (g.target.slice_axis0 >= 0 && v.shape.size() >= 2 && v.shape[0] > 0) {
+          return total / static_cast<std::uint64_t>(v.shape[0]);
+        }
+        return total;
+      };
+
       std::uint64_t params = 0;
       for (const std::string& tn : g.tensors)
-        if (!tn.empty()) params += tensor_numel(map.at(tn));
+        if (!tn.empty()) params += entry_numel(map.at(tn));
       if (!g.peft_alpha.empty()) params += tensor_numel(map.at(g.peft_alpha));
 
       if (family_count == 1) {
-        Entry e{.file_idx = file_idx, .row_offset = g.target.row_offset, .in_cols = lin.cols,
-                .swap_up_halves = g.target.swap_up_halves, .strength = file.strength, .sigma = file.sigma};
+        Entry e{.file_idx = file_idx,
+                .row_offset = g.target.row_offset,
+                .in_cols = lin.cols,
+                .swap_up_halves = g.target.swap_up_halves,
+                .slice_axis0 = g.target.slice_axis0,
+                .strength = file.strength,
+                .sigma = file.sigma};
         if (has_lora) parse_lora_entry(where, map, g, lin, tensor_alpha, meta_alpha, file.strength, e);
         else if (has_kron) parse_kron_entry(where, map, g, lin, tensor_alpha, file.strength, e);
         else if (has_loha) {
@@ -785,12 +920,18 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps 
         } else {
           reject_branch_kernel("full-rank .diff");
           const TensorView& vd = map.at(g.at(KeyRole::diff));
-          check_2d_dtype(where, g.at(KeyRole::diff), vd);
-          if (vd.shape[1] != lin.cols) throw std::runtime_error(where + "diff cols mismatch");
-          check_out_rows(where, int(vd.shape[0]), lin, g.target.row_offset, g.target.from_alias);
-          e.kind = AdapterKind::diff; e.out_rows = int(vd.shape[0]); e.scale = file.strength; e.t0 = g.at(KeyRole::diff);
+          int diff_rows = 0, diff_cols = 0;
+          check_matrix_dtype(where, g.at(KeyRole::diff), vd, g.target.slice_axis0, diff_rows, diff_cols);
+          if (diff_cols != lin.cols) throw std::runtime_error(where + "diff cols mismatch");
+          check_out_rows(where, diff_rows, lin, g.target.row_offset, g.target.from_alias);
+          e.kind = AdapterKind::diff;
+          e.out_rows = diff_rows;
+          e.scale = file.strength;
+          e.t0 = g.at(KeyRole::diff);
         }
         if (g.has(KeyRole::dora_scale)) {
+          if (g.target.slice_axis0 >= 0)
+            throw std::runtime_error(where + "slice_axis0 is not supported with DoRA");
           reject_branch_kernel("DoRA");
           e.dora_name = g.at(KeyRole::dora_scale);
           validate_dora(where, map, e.dora_name, e.out_rows, lin.cols, e.dora_input_axis, e.dora_elems);
@@ -804,17 +945,28 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps 
         const TensorView& vb = map.at(bn);
         if (!lin.has_bias) {
           if (file.apply == Apply::branch && lin.branch == BranchKind::kernel) reject_branch_kernel("bias .diff_b");
-          params -= tensor_numel(vb);
+          params -= entry_numel(vb);
           record_skip(st, bn, vb);
         } else {
           reject_branch_kernel("bias .diff_b");
-          if (!is_adapter_dtype(vb.dtype) || vb.shape.size() != 1 || vb.shape[0] < 1)
-            throw std::runtime_error(where + "diff_b '" + bn + "' must be 1-D float/FP8");
-          check_out_rows(where, int(vb.shape[0]), lin, g.target.row_offset, g.target.from_alias);
-          if (g.target.swap_up_halves && (vb.shape[0] % 2 != 0))
+          int bias_rows = 0;
+          if (g.target.slice_axis0 < 0) {
+            if (!is_adapter_dtype(vb.dtype) || vb.shape.size() != 1 || vb.shape[0] < 1)
+              throw std::runtime_error(where + "diff_b '" + bn + "' must be 1-D float/FP8");
+            bias_rows = int(vb.shape[0]);
+          } else {
+            if (!is_adapter_dtype(vb.dtype) || vb.shape.size() != 2 || vb.shape[0] < 1 ||
+                g.target.slice_axis0 >= vb.shape[0] || vb.shape[1] < 1)
+              throw std::runtime_error(where + "diff_b '" + bn + "' must be 2-D float/FP8 covering slice_axis0=" +
+                                       std::to_string(g.target.slice_axis0));
+            bias_rows = int(vb.shape[1]);
+          }
+          check_out_rows(where, bias_rows, lin, g.target.row_offset, g.target.from_alias);
+          if (g.target.swap_up_halves && (bias_rows % 2 != 0))
             throw std::runtime_error(where + "diff_b swap_up_halves requires even length");
           stack.impl->bias_by_target[bare_target].push_back(
-              {file_idx, bn, g.target.row_offset, int(vb.shape[0]), g.target.swap_up_halves, file.strength});
+              {file_idx, bn, g.target.row_offset, bias_rows, g.target.swap_up_halves, file.strength,
+               g.target.slice_axis0});
           bias_matched = true;
         }
       }
@@ -900,8 +1052,16 @@ void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<
     if (b.row_offset < 0 || std::size_t(b.row_offset) + std::size_t(b.rows) > host_bias.size())
       throw std::out_of_range("lora fold_bias: diff_b slice exceeds host_bias");
     auto vals = read_f32_flat(stack.maps[b.file_idx], b.name);
-    if (b.swap_halves) swap_halves_vec(vals, std::size_t(b.rows), 1, b.name);
-    for (int i = 0; i < b.rows; ++i) host_bias[std::size_t(b.row_offset + i)] += b.strength * vals[std::size_t(i)];
+    if (b.slice_axis0 >= 0) {
+      const std::size_t off = std::size_t(b.slice_axis0) * std::size_t(b.rows);
+      std::vector<float> slice(vals.begin() + static_cast<std::ptrdiff_t>(off),
+                               vals.begin() + static_cast<std::ptrdiff_t>(off + std::size_t(b.rows)));
+      if (b.swap_halves) swap_halves_vec(slice, std::size_t(b.rows), 1, b.name);
+      for (int i = 0; i < b.rows; ++i) host_bias[std::size_t(b.row_offset + i)] += b.strength * slice[std::size_t(i)];
+    } else {
+      if (b.swap_halves) swap_halves_vec(vals, std::size_t(b.rows), 1, b.name);
+      for (int i = 0; i < b.rows; ++i) host_bias[std::size_t(b.row_offset + i)] += b.strength * vals[std::size_t(i)];
+    }
   }
 }
 

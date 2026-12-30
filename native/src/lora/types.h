@@ -91,6 +91,7 @@ struct Alias {
   std::string target_key;
   int row_offset = 0;
   bool swap_up_halves = false;
+  int slice_axis0 = -1;
 };
 
 struct KeyOps {
@@ -99,6 +100,7 @@ struct KeyOps {
   bool (*is_overlay)(const void* ctx, std::string_view tensor_name) = nullptr;
   bool (*is_external_adapter)(const void* ctx, std::string_view tensor_name) = nullptr;
   std::string_view (*unmatched_hint)(const void* ctx, std::string_view tensor_name) = nullptr;
+  std::vector<Alias> (*aliases)(const void* ctx, std::string_view raw_key) = nullptr;
 };
 
 struct FileStats {

@@ -46,10 +46,21 @@ struct Rows {
   Reuse reuse = Reuse::none;
 };
 
+enum class DenseKernel : std::uint8_t {
+  none,
+  int8_f16,
+  fp8,
+  fp8_tma_120a,
+  int8,
+  fp4_120a,
+};
+
 struct Device {
   int sms = 0;
   std::size_t smem_per_sm = 0;
   std::size_t l2 = 0;
+  bool has_fp8 = true;
+  bool has_fp4 = false;
 };
 
 }  // namespace tela::attn

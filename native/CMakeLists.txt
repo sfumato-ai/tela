@@ -262,6 +262,7 @@ add_library(tela_core_host STATIC
   src/core/perf.cpp
   src/core/safetensors.cpp
   src/core/spill_file.cpp
+  src/core/tier_plan.cpp
 )
 tela_apply_warnings(tela_core_host)
 target_include_directories(tela_core_host PUBLIC src include)
@@ -286,6 +287,7 @@ target_link_libraries(tela_memory_plan_host PUBLIC tela_core_host tela_types_hos
 
 add_library(tela_media_host STATIC
   src/models/common/fit.cpp
+  src/models/common/resample.cpp
   src/engine/media.cpp
   src/engine/media/png.cpp
   src/engine/media/stream.cpp
@@ -298,6 +300,7 @@ target_link_libraries(tela_media_host PUBLIC tela_memory_plan_host)
 
 add_library(tela_options_host STATIC
   src/models/common/dial.cpp
+  src/models/common/quant_meta.cpp
   src/models/common/spectral.cpp
   src/engine/options.cpp
   src/engine/probe_host.cpp
@@ -448,7 +451,6 @@ add_library(tela_common STATIC
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
   src/models/common/tile.cpp
-  src/models/common/resample.cpp
 )
 target_link_libraries(tela_common PUBLIC tela_nn tela_gpu tela_plan tela_text tela_options_host)
 target_include_directories(tela_common SYSTEM PRIVATE third_party)
@@ -835,6 +837,8 @@ if(TELA_TESTS)
   tela_add_host_test(core_os_net tests/cpu/core/core_os_net.cpp tela_seppia_serve)
   tela_add_host_test(os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core_host)
   tela_add_host_test(ideogram4_preview tests/cpu/models/ideogram4_preview.cpp tela_ideogram4_preview)
+  tela_add_host_test(magi2_wave0_spec tests/cpu/models/magi2_wave0_spec.cpp tela_options_host)
+  tela_add_host_test(ring_reset_tsan tests/cpu/core/ring_reset_tsan.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host)
   tela_add_host_test(regression_seeds tests/cpu/core/regression_seeds.cpp tela_core_host)
   target_compile_definitions(test_regression_seeds PRIVATE TELA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -1245,6 +1249,7 @@ if(TELA_TESTS)
   tela_add_test(l0 nvfp4_bf16_dequant tests/l0/nvfp4_bf16_dequant.cpp tela_qwen3vl)
   tela_add_test(l0 plato_key_gpu tests/l0/plato_key_gpu.cpp tela_common)
   tela_add_test(l0 ring_dual_lease tests/l0/ring_dual_lease.cu tela_core)
+  tela_add_test(l0 ring_reset_gpu tests/l0/ring_reset_gpu.cpp tela_core SANITIZER_LIFECYCLE)
   tela_add_test(l0 ring_mid_piece0_unwind_and_fifo tests/l0/ring_mid_piece0_unwind_and_fifo.cpp tela_core)
   tela_add_test(l0 pinned_overlap_repin_and_rollback tests/l0/pinned_overlap_repin_and_rollback.cpp tela_core)
   tela_add_test(l0 text_encoder_kernels tests/l0/text_encoder_kernels.cpp tela_qwen3vl test_common_kernels)
@@ -1259,6 +1264,8 @@ if(TELA_TESTS)
   tela_add_test(l0 h3_latent_upscaler tests/l0/latent_upscaler_gpu.cu tela_h3_latent_upscaler)
   tela_add_test(l0 guidance_kernels tests/l0/guidance_kernels.cpp tela_common)
   tela_add_test(l0 wan_vae_ops tests/l0/wan_vae_ops.cpp tela_wan_vae)
+  tela_add_test(l0 magi2_attn_sinks_oracle tests/l0/magi2_attn_sinks_oracle.cpp tela_kernels tela_gpu SANITIZER_KERNEL)
+  tela_add_test(l0 magi2_wave0_ops_oracle tests/l0/magi2_wave0_ops_oracle.cu tela_common tela_wan_vae SANITIZER_KERNEL)
   tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
   tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)
   tela_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp tela_seedvr2 tela_core)

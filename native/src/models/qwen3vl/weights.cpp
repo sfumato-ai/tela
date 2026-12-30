@@ -1684,7 +1684,7 @@ EmbedMeta read_embed_meta(const Safetensors& checkpoint) {
   out.vocab_rows = static_cast<std::size_t>(tv.shape[0]);
   out.hidden = int(tv.shape[1]);
   if (tv.dtype == Dtype::i8) {
-    if (const auto spec = quant::read_comfy_quant_spec(checkpoint, base); spec && spec->convrot.value_or(false)) {
+    if (const auto spec = quant::parse_comfy_quant(checkpoint, base); spec && spec->convrot.value_or(false)) {
       quant::verify_convrot_256(checkpoint, base, out.hidden);
       out.convrot_256 = true;
     }
@@ -1794,6 +1794,10 @@ bool is_qwen3vl_checkpoint(const Safetensors& checkpoint) {
   if (!prefix) return false;
   const std::string lm(lm_root_of(*prefix));
   if (!checkpoint.has(lm + "embed_tokens.weight")) return false;
+  if (checkpoint.has(lm + "layers.0.linear_attn.A_log") ||
+      checkpoint.has(lm + "layers.0.linear_attn.in_proj_qkv.weight") ||
+      checkpoint.has(lm + "layers.0.linear_attn.in_proj_qkv.packed"))
+    return false;
   return checkpoint.has("visual.patch_embed.proj.weight") ||
          checkpoint.has("model.visual.patch_embed.proj.weight") ||
          checkpoint.has(lm + "layers.0.self_attn.q_proj.weight") ||

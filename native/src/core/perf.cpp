@@ -136,6 +136,7 @@ void State::reset() noexcept {
   pdl.reset();
   std::lock_guard<std::mutex> lk(mu_);
   data_ = {};
+  epoch_.fetch_add(1, std::memory_order_release);
 }
 
 Snapshot State::snapshot() const {
@@ -222,6 +223,18 @@ void State::note(const char* tag, const char* reason) {
   if (it == data_.notes.end()) it = data_.notes.emplace(data_.notes.end(), std::string(key), std::pair<std::size_t, std::string>{0, {}});
   ++it->second.first;
   if (it->second.second.empty() && reason && *reason) it->second.second = reason;
+}
+
+void State::note_once(std::atomic<std::uint64_t>& seen_epoch, const char* tag, const char* reason) {
+  const std::uint64_t current = epoch_.load(std::memory_order_acquire);
+  if (seen_epoch.load(std::memory_order_acquire) == current) return;
+  std::uint64_t expected = seen_epoch.load(std::memory_order_relaxed);
+  while (expected != current) {
+    if (seen_epoch.compare_exchange_weak(expected, current, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      note(tag, reason);
+      return;
+    }
+  }
 }
 
 std::string State::cuda_graph_summary() const { return format_graph(snapshot().graph); }

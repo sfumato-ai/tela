@@ -65,7 +65,8 @@ __global__ void __launch_bounds__(k_tma_threads, 2)
 
     std::uint32_t qa[4][4];
     float qs[2];
-    if (!load_q_stage<k_tma_warps, true>(p, smem, h_init, row0_init, warp_init, lane, lane >> 2, qa, qs)) {
+    if (!load_q_stage<k_tma_warps, true, false>(p, smem, h_init, h_init, row0_init, warp_init, lane, lane >> 2, qa,
+                                                qs)) {
       const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
       if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
       continue;
@@ -135,6 +136,7 @@ void note_dense_fp8_tma_fallback(const char* reason) {
 
 bool try_launch_dense_fp8_tma_120a(DenseParams p, cudaStream_t stream) {
   if (p.tiles <= 0 || p.heads <= 0) return false;
+  if (p.sinks != nullptr || p.kv_heads != p.heads) return false;
   if (!p.ops.k_scale || (reinterpret_cast<std::uintptr_t>(p.ops.k_scale) & 15u) != 0u) {
     note_dense_fp8_tma_fallback("k_scale_align");
     return false;

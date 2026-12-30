@@ -5,6 +5,7 @@
 #include "models/common/blob_store.h"
 #include "models/common/resample.h"
 #include "models/h3/audio_vae.h"
+#include "models/common/quant_meta.h"
 #include "models/h3/refmod.h"
 #include "serve/http.h"
 #include "serve/multipart.h"
@@ -219,6 +220,25 @@ void fuzz_refmod_and_blob_corpus(const fs::path& dir) {
   std::printf("PASS fuzz_corpus refmod_blob: %zu seeds replayed cleanly\n", seeds.size());
 }
 
+void fuzz_comfy_quant_corpus(const fs::path& dir) {
+  const auto seeds = list_seeds(dir);
+  const check::ScratchDir tmp("fuzz_comfy_quant");
+  for (const fs::path& seed : seeds) {
+    const std::string raw = read_all_bytes(seed);
+    std::vector<std::byte> bytes(raw.size());
+    std::memcpy(bytes.data(), raw.data(), raw.size());
+    const fs::path st_path = tmp.dir / (seed.stem().string() + ".safetensors");
+    const std::vector<std::pair<std::string, TensorView>> views = {
+        {"layer.comfy_quant", TensorView{Dtype::u8, {static_cast<std::int64_t>(bytes.size())}, bytes.data(), bytes.size()}},
+    };
+    write_safetensors(st_path, views);
+    const Safetensors st(st_path);
+    const std::string err = check::error_of([&] { (void)quant::parse_comfy_quant(st, "layer"); });
+    require(!err.empty(), "corrupt comfy_quant seed must fail closed: " + seed.filename().string());
+  }
+  std::printf("PASS fuzz_corpus comfy_quant: %zu seeds replayed cleanly\n", seeds.size());
+}
+
 }  // namespace
 
 int main() {
@@ -229,5 +249,6 @@ int main() {
     fuzz_tokenizer_corpus(root / "tokenizer");
     fuzz_http_and_multipart_corpus(root / "http", root / "multipart");
     fuzz_refmod_and_blob_corpus(root / "refmod_blob");
+    fuzz_comfy_quant_corpus(root / "comfy_quant");
   });
 }

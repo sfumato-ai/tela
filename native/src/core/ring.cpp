@@ -447,10 +447,12 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
       copied_.push_back(gpu::Event::create());
       freed_.push_back(gpu::Event::create());
     }
-    const gpu::Event start = gpu::Event::create();
-    start.record(compute_);
-    start.wait_on(copy_);
+    start_ = gpu::Event::create();
+    start_.record(compute_);
+    start_.wait_on(copy_);
+    copy_dirty_ = true;
     if (uploader_) {
+      uploader_used_ = true;
       feeder_ = std::make_unique<RingFeeder>(
           window_.count, window_.slots,
           [this, dev_set = false](int piece) mutable {
@@ -468,6 +470,7 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
     }
   } catch (...) {
     feeder_.reset();
+    start_.reset();
     copy_.reset();
     copied_.clear();
     freed_.clear();
@@ -487,8 +490,9 @@ Ring::~Ring() noexcept {
   if (need_drain) {
     gpu::drain_teardown(copy_);
     copy_dirty_ = false;
-    if (feeder_ && uploader_) uploader_->drain();
+    if (uploader_used_ && uploader_) uploader_->drain();
   }
+  start_.reset();
   copy_.reset();
   copied_.clear();
   freed_.clear();
@@ -534,6 +538,43 @@ void Ring::prefetch() {
     return;
   }
   feeder_->prefetch();
+}
+
+void Ring::reset(cudaStream_t compute) {
+  std::exception_ptr deferred_error;
+  if (issue_error_) deferred_error = std::exchange(issue_error_, nullptr);
+  const bool feeder_errored = feeder_ && feeder_->has_error();
+  if (!feeder_errored && (window_.issued > 0 || (feeder_ && feeder_->had_activity())) &&
+      window_.released != window_.count) {
+    if (deferred_error) std::rethrow_exception(deferred_error);
+    throw std::logic_error("Ring::reset: previous pass not fully released");
+  }
+  if (feeder_) {
+    try {
+      feeder_->reset();
+    } catch (...) {
+      if (!deferred_error) deferred_error = std::current_exception();
+    }
+  }
+  {
+    const gpu::DeviceGuard dg(dev_);
+    if (feeder_errored) {
+      gpu::drain_teardown(copy_);
+      if (uploader_) uploader_->drain();
+    }
+    if (compute_ != compute) {
+      start_.record(compute_);
+      start_.wait_on(copy_);
+    }
+    start_.record(compute);
+    start_.wait_on(copy_);
+  }
+  copy_dirty_ = true;
+  compute_ = compute;
+  window_.issued = 0;
+  window_.released = 0;
+  std::fill(pending_release_.begin(), pending_release_.end(), std::uint8_t{0});
+  if (deferred_error) std::rethrow_exception(deferred_error);
 }
 
 void Ring::issue() {

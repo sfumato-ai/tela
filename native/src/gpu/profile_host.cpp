@@ -52,7 +52,11 @@ double dram_peak_gbps(int mem_clock_khz, int bus_bits, bool is_integrated) noexc
 }
 
 attn::Device device(const Facts& facts) {
-  return {.sms = facts.sms, .smem_per_sm = facts.smem_per_sm, .l2 = facts.l2};
+  return {.sms = facts.sms,
+          .smem_per_sm = facts.smem_per_sm,
+          .l2 = facts.l2,
+          .has_fp8 = facts.has_fp8,
+          .has_fp4 = facts.has_fp4};
 }
 
 Profile pick(const Facts& facts, const Overrides& overrides) {
