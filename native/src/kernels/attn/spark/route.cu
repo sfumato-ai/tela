@@ -16,12 +16,13 @@ constexpr int cached_codes_max = 2048;
 
 __global__ void __launch_bounds__(score_threads)
     score_keys(const std::int8_t* centroid, const float* centroid_scale, const std::int8_t* pool_k, const float* pool_scale,
-               std::uint16_t* keys, int tiles, int padded) {
+               std::uint16_t* keys, int tiles, int padded, int group) {
   __shared__ __align__(16) std::int8_t pooled[tile * head_dim];
   tela::kernels::pdl_wait();
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int g = lane >> 2, qd = lane & 3;
   const int h = blockIdx.y;
+  const int kv_h = group > 1 ? (h / group) : h;
   const int q0 = blockIdx.x * tile + warp * 16 + g;
   const int qr[2] = {q0, q0 + 8};
   const bool is_live[2] = {qr[0] < tiles, qr[1] < tiles};
@@ -49,7 +50,7 @@ __global__ void __launch_bounds__(score_threads)
     for (int idx = tid; idx < tile * (head_dim / 16); idx += score_threads) {
       const int p = idx / (head_dim / 16), c16 = idx % (head_dim / 16);
       copy_async16_cached(pooled + p * k_row + ((c16 ^ swizzle_k(p)) << 4),
-                          pool_k + (std::size_t(h) * padded + gs + p) * head_dim + c16 * 16);
+                          pool_k + (std::size_t(kv_h) * padded + gs + p) * head_dim + c16 * 16);
     }
     commit_copies();
     wait_copies<0>();
@@ -62,7 +63,7 @@ __global__ void __launch_bounds__(score_threads)
 #pragma unroll
     for (int nt = 0; nt < k_score_tiles; ++nt) {
       const int c0 = nt * 8 + qd * 2;
-      const float2 ks = *reinterpret_cast<const float2*>(pool_scale + std::size_t(h) * padded + gs + c0);
+      const float2 ks = *reinterpret_cast<const float2*>(pool_scale + std::size_t(kv_h) * padded + gs + c0);
 #pragma unroll
       for (int rr = 0; rr < 2; ++rr) {
         const __half2 h2 = __floats2half2_rn(static_cast<float>(s_acc[nt][rr * 2]) * qsc[rr] * ks.x,
@@ -124,7 +125,7 @@ __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::u
   const std::size_t qs = std::size_t(h) * tiles + qb;
   const int words = (tiles + 31) >> 5;
   std::uint16_t* out = keys + qs * tiles;
-  const bool is_dense = qb >= sink_first;
+  const bool is_dense = (qb >= sink_first) || (topk >= sink_first);
 
   if (is_dense) {
     for (int kb = tid; kb < tiles; kb += select_threads) out[kb] = std::uint16_t(kb);
@@ -241,8 +242,9 @@ __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::u
 }
 
 void route(const Dims& dims, const Buffers& b, cudaStream_t stream) {
+  const int group = dims.heads / dims.eff_kv_heads();
   score_keys<<<dim3(div_up(dims.tiles, tile), dims.heads), score_threads, 0, stream>>>(
-      b.centroid, b.centroid_scale, b.pool_k, b.pool_scale, b.keys, dims.tiles, dims.padded);
+      b.centroid, b.centroid_scale, b.pool_k, b.pool_scale, b.keys, dims.tiles, dims.padded, group);
   CUDA_CHECK(cudaGetLastError());
   select_keys<<<dim3(dims.tiles, dims.heads), select_threads, 0, stream>>>(b.keys, b.key_count, b.unrouted, dims.tiles, dims.topk,
                                                                            dims.sink_first);

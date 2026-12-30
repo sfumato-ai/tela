@@ -18,6 +18,7 @@ __global__ void __launch_bounds__(gather_threads)
     reduce_kv(const Source src, float* pool_mean, float* v_scale, int rows, int padded,
               const std::int32_t* key_permutation, const std::int32_t* order, int video_tokens) {
   const int h = blockIdx.x, n = blockIdx.y, tid = threadIdx.x;
+  const long long kv_stride = src.kv_row_stride > 0 ? src.kv_row_stride : src.row_stride;
   tela::kernels::pdl_wait();
   const int t0 = n * tile, len = min(tile, rows - t0);
   if constexpr (!is_qkv) {
@@ -25,8 +26,8 @@ __global__ void __launch_bounds__(gather_threads)
     float sum = 0.f, peak = 0.f;
     for (int i = 0; i < len; ++i) {
       const long long e = map_row(t0 + i, key_permutation, order, rows, video_tokens, h);
-      sum += __bfloat162float(src.k[e * src.row_stride + h * src.head_stride + tid]);
-      peak = fmaxf(peak, fabsf(__bfloat162float(src.v[e * src.row_stride + h * src.head_stride + tid])));
+      sum += __bfloat162float(src.k[e * kv_stride + h * src.head_stride + tid]);
+      peak = fmaxf(peak, fabsf(__bfloat162float(src.v[e * kv_stride + h * src.head_stride + tid])));
     }
     pool_mean[(std::size_t(h) * padded + n) * head_dim + tid] = sum / static_cast<float>(len);
     if (peak > v_scale[h * head_dim + tid])
@@ -110,14 +111,14 @@ __global__ void __launch_bounds__(gather_threads)
 }
 
 __global__ void reduce_pool_and_anchor(const float* pool_mean, const float* centroid_mean, float* k_mean, float* v_scale,
-                                       float* anchor, int tiles, int video_tokens, int padded) {
+                                       float* anchor, int tiles, int video_tokens, int padded, int group) {
   tela::kernels::pdl_wait();
   const int h = blockIdx.x, d = threadIdx.x;
   float ksum = 0.f;
   for (int n = 0; n < tiles; ++n) ksum += pool_mean[(std::size_t(h) * padded + n) * head_dim + d];
   k_mean[h * head_dim + d] = ksum / static_cast<float>(tiles);
   v_scale[h * head_dim + d] = fmaxf(v_scale[h * head_dim + d] / 127.0f, 1e-8f);
-  reduce_anchor(centroid_mean, anchor, h, d, video_tokens, padded);
+  reduce_anchor(centroid_mean, anchor, h, d, video_tokens, padded, group);
   tela::kernels::pdl_launch_dependents();
 }
 
@@ -232,32 +233,73 @@ __global__ void reduce_anchor_kmean_vscale(Buffers b, int tiles, int video_token
   tela::kernels::pdl_launch_dependents();
 }
 
+__global__ void __launch_bounds__(128)
+    compute_q_sink_kernel(const std::int8_t* __restrict__ q, const float* __restrict__ q_scale,
+                          const float* __restrict__ k_mean, const float* __restrict__ sinks,
+                          float* __restrict__ q_sink, int rows, int group) {
+  tela::kernels::pdl_wait();
+  const int h = int(blockIdx.y);
+  const int kv_h = group > 1 ? (h / group) : h;
+  const int warp = int(threadIdx.x) >> 5;
+  const int lane = int(threadIdx.x) & 31;
+  const int r = int(blockIdx.x) * 4 + warp;
+  if (r >= rows) {
+    tela::kernels::pdl_launch_dependents();
+    return;
+  }
+  const std::size_t q_off = std::size_t(h) * rows + r;
+  const uint32_t qw = *reinterpret_cast<const uint32_t*>(q + q_off * head_dim + permute_dim(4 * lane));
+  const float4 km = *reinterpret_cast<const float4*>(k_mean + std::size_t(kv_h) * head_dim + 4 * lane);
+  float dot = float(static_cast<std::int8_t>(qw & 0xffu)) * km.x +
+              float(static_cast<std::int8_t>((qw >> 8) & 0xffu)) * km.y +
+              float(static_cast<std::int8_t>((qw >> 16) & 0xffu)) * km.z +
+              float(static_cast<std::int8_t>(qw >> 24)) * km.w;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+  if (lane == 0) {
+    constexpr float k_log2e = 1.4426950408889634f;
+    q_sink[q_off] = sinks[h] * k_log2e - dot * q_scale[q_off] * k_scale_log2;
+  }
+  tela::kernels::pdl_launch_dependents();
+}
+
 }
 
 void quantize(const Source& src, const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* key_permutation,
               const std::int32_t* order, const Buffers& b, cudaStream_t stream) {
-  const dim3 per_tile(dims.heads, dims.tiles);
-  CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));
+  const int kv_heads = dims.eff_kv_heads();
+  const int group = dims.heads / kv_heads;
+  const dim3 kv_tile(kv_heads, dims.tiles);
+  const dim3 q_tile(dims.heads, dims.tiles);
+  CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(kv_heads) * head_dim * sizeof(float), stream));
   if (src.input == Input::qkv) {
-    reduce_kv<true><<<per_tile, gather_threads, 0, stream>>>(src, b.pool_mean, b.v_scale, dims.rows, dims.padded,
-                                                             key_permutation, order, dims.video_tokens);
+    reduce_kv<true><<<kv_tile, gather_threads, 0, stream>>>(src, b.pool_mean, b.v_scale, dims.rows, dims.padded,
+                                                            key_permutation, order, dims.video_tokens);
     CUDA_CHECK(cudaGetLastError());
-    quantize_q<true><<<per_tile, gather_threads, 0, stream>>>(src, b, query_permutation, order, dims.rows, dims.queries,
-                                                              dims.padded, dims.video_tokens);
+    quantize_q<true><<<q_tile, gather_threads, 0, stream>>>(src, b, query_permutation, order, dims.rows, dims.queries,
+                                                            dims.padded, dims.video_tokens);
     CUDA_CHECK(cudaGetLastError());
   } else {
-    reduce_kv<false><<<per_tile, threads, 0, stream>>>(src, b.pool_mean, b.v_scale, dims.rows, dims.padded,
-                                                       key_permutation, order, dims.video_tokens);
+    reduce_kv<false><<<kv_tile, threads, 0, stream>>>(src, b.pool_mean, b.v_scale, dims.rows, dims.padded,
+                                                      key_permutation, order, dims.video_tokens);
     CUDA_CHECK(cudaGetLastError());
-    quantize_q<false><<<per_tile, gather_threads, 0, stream>>>(src, b, query_permutation, order, dims.rows, dims.queries,
-                                                               dims.padded, dims.video_tokens);
+    quantize_q<false><<<q_tile, gather_threads, 0, stream>>>(src, b, query_permutation, order, dims.rows, dims.queries,
+                                                             dims.padded, dims.video_tokens);
     CUDA_CHECK(cudaGetLastError());
   }
-  reduce_pool_and_anchor<<<dims.heads, threads, 0, stream>>>(b.pool_mean, b.centroid_mean, b.k_mean, b.v_scale, b.anchor,
-                                                             dims.tiles, dims.video_tokens, dims.padded);
+  reduce_pool_and_anchor<<<kv_heads, threads, 0, stream>>>(b.pool_mean, b.centroid_mean, b.k_mean, b.v_scale, b.anchor,
+                                                           dims.tiles, dims.video_tokens, dims.padded, group);
   CUDA_CHECK(cudaGetLastError());
-  quantize_pool<<<dim3(dims.padded, dims.heads), threads, 0, stream>>>(b.pool_mean, b.k_mean, b.pool_k, b.pool_scale,
-                                                                       dims.tiles, dims.padded);
+  quantize_pool<<<dim3(dims.padded, kv_heads), threads, 0, stream>>>(b.pool_mean, b.k_mean, b.pool_k, b.pool_scale,
+                                                                     dims.tiles, dims.padded);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void compute_q_sink(const Dims& dims, const Buffers& b, const float* sinks, cudaStream_t stream) {
+  TELA_CHECK(sinks != nullptr && b.q_sink != nullptr, "spark::compute_q_sink: null pointer");
+  const int group = dims.heads / dims.eff_kv_heads();
+  compute_q_sink_kernel<<<dim3(div_up(dims.rows, 4), dims.heads), 128, 0, stream>>>(b.q, b.q_scale, b.k_mean, sinks,
+                                                                                    b.q_sink, dims.rows, group);
   CUDA_CHECK(cudaGetLastError());
 }
 

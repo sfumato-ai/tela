@@ -72,6 +72,26 @@ inline constexpr DenseKernel pick_dense_kernel(const Device& device, const Args&
   return DenseKernel::none;
 }
 
+inline constexpr SparkKernel pick_spark_kernel(const Device& device, const Args& args) noexcept {
+  if (args.rows <= 0 || args.heads <= 0 || args.kv_rows < 0 || args.kv_heads < 0) return SparkKernel::none;
+  const int eff_kv_rows = args.kv_rows > 0 ? args.kv_rows : args.rows;
+  if (eff_kv_rows != args.rows) return SparkKernel::none;
+  const int eff_kv_heads = args.kv_heads > 0 ? args.kv_heads : args.heads;
+  if (args.heads % eff_kv_heads != 0) return SparkKernel::none;
+  const bool needs_general = (eff_kv_heads != args.heads) || (args.sinks != nullptr);
+  switch (args.path) {
+    case Path::mma_int8:
+      return SparkKernel::int8;
+    case Path::mma_fp8:
+      return device.has_fp8 ? SparkKernel::fp8 : SparkKernel::none;
+    case Path::mma_fp4:
+      return (device.has_fp4 && !needs_general) ? SparkKernel::fp4_120a : SparkKernel::none;
+    case Path::mma_int8_f16:
+      return SparkKernel::none;
+  }
+  return SparkKernel::none;
+}
+
 std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows = 0, int kv_heads = 0);
 
 void attend(const Args& args, const Plan& plan, cudaStream_t stream);

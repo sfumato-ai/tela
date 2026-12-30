@@ -27,6 +27,7 @@ using ptx::s32_to_f32_biased;
 struct ExactParams {
   const std::int8_t* q;
   const float* q_scale;
+  const float* q_sink;
   const std::int8_t* k;
   const float2* k_scale;
   const std::int8_t* v_t;
@@ -42,7 +43,7 @@ struct ExactParams {
   __nv_bfloat16* out;
   __half* split_o;
   float2* split_ml;
-  int video_tokens, queries, rows, heads, out_heads, tiles, padded, sink_first, dense_rows, splits;
+  int video_tokens, queries, rows, heads, kv_heads, group, out_heads, tiles, padded, sink_first, dense_rows, splits;
   float pv_tau;
 };
 
@@ -365,9 +366,17 @@ __device__ __forceinline__ void load_q_frags(const ExactParams& pm, int h, int q
   qsc[1] = pm.q_scale[std::size_t(h) * pm.rows + r1] * k_scale_log2;
 }
 
+__device__ __forceinline__ float sink_sigmoid_log2(float lse_log2, float eff_sink_log2) {
+  const float diff = lse_log2 - eff_sink_log2;
+  if (diff >= 0.f) return 1.0f / (1.0f + exp2f(-diff));
+  const float e = exp2f(diff);
+  return e / (1.0f + e);
+}
+
 template <bool use_fp8>
-__device__ __forceinline__ void store_epilogue(const ExactParams& pm, int h, int q_row0, int lane,
-                                               float (&l_r)[2], const float (&o_acc)[out_tiles][4]) {
+__device__ __forceinline__ void store_epilogue(const ExactParams& pm, int h, int kv_h, int q_row0, int lane,
+                                               const float (&ref_m)[2], float (&l_r)[2],
+                                               const float (&o_acc)[out_tiles][4]) {
   if constexpr (use_fp8) {
 #pragma unroll
     for (int off = 1; off <= 2; off <<= 1) {
@@ -377,13 +386,25 @@ __device__ __forceinline__ void store_epilogue(const ExactParams& pm, int h, int
   }
   const int qd = lane & 3;
   constexpr float v_rescale = use_fp8 ? (127.0f / k_fp8_v_max) : 1.0f;
-  const float inv0 = v_rescale / fmaxf(l_r[0], 1e-30f), inv1 = v_rescale / fmaxf(l_r[1], 1e-30f);
+  float inv0 = v_rescale / fmaxf(l_r[0], 1e-30f);
+  float inv1 = v_rescale / fmaxf(l_r[1], 1e-30f);
+  if (pm.q_sink != nullptr) {
+    constexpr float lse_bias = use_fp8 ? 8.0f : 7.99435344f;
+    if (q_row0 < pm.rows) {
+      const float lse0 = ref_m[0] + log2f(fmaxf(l_r[0], 1e-30f)) - lse_bias;
+      inv0 *= sink_sigmoid_log2(lse0, pm.q_sink[std::size_t(h) * pm.rows + q_row0]);
+    }
+    if (q_row0 + 8 < pm.rows) {
+      const float lse1 = ref_m[1] + log2f(fmaxf(l_r[1], 1e-30f)) - lse_bias;
+      inv1 *= sink_sigmoid_log2(lse1, pm.q_sink[std::size_t(h) * pm.rows + (q_row0 + 8)]);
+    }
+  }
   const int r0_e = q_row0 < pm.rows ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
   const int r1_e =
       q_row0 + 8 < pm.rows ? map_row(q_row0 + 8, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
   __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.out_heads + h) * head_dim : nullptr;
   __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.out_heads + h) * head_dim : nullptr;
-  const float* vs_h = pm.v_scale + h * head_dim;
+  const float* vs_h = pm.v_scale + kv_h * head_dim;
 #pragma unroll
   for (int nt = 0; nt < out_tiles; ++nt) {
     const int c = nt * 8 + qd * 2;
@@ -459,8 +480,14 @@ __global__ void __launch_bounds__(128) split_kv_reduce_kernel(const ExactParams 
     acc[3] = fmaf(w, hi.y, acc[3]);
   }
   constexpr float v_rescale = use_fp8 ? (127.0f / k_fp8_v_max) : 1.0f;
-  const float inv = v_rescale / fmaxf(w_sum, 1e-30f);
-  const float4 vs = *reinterpret_cast<const float4*>(pm.v_scale + h * head_dim + 4 * lane);
+  float inv = v_rescale / fmaxf(w_sum, 1e-30f);
+  if (pm.q_sink != nullptr) {
+    constexpr float lse_bias = use_fp8 ? 8.0f : 7.99435344f;
+    const float lse = m_max + log2f(fmaxf(w_sum, 1e-30f)) - lse_bias;
+    inv *= sink_sigmoid_log2(lse, pm.q_sink[std::size_t(h) * pm.rows + q_row]);
+  }
+  const int kv_h = pm.group > 1 ? (h / pm.group) : h;
+  const float4 vs = *reinterpret_cast<const float4*>(pm.v_scale + kv_h * head_dim + 4 * lane);
   __nv_bfloat16* dst = pm.out + (std::size_t(r_e) * pm.out_heads + h) * head_dim + 4 * lane;
   const __nv_bfloat162 o0 = __floats2bfloat162_rn(acc[0] * inv * vs.x, acc[1] * inv * vs.y);
   const __nv_bfloat162 o1 = __floats2bfloat162_rn(acc[2] * inv * vs.z, acc[3] * inv * vs.w);
@@ -515,8 +542,9 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
   constexpr int ss_off = 2 * stage_kv;
   const uint32_t k_off = ptx::swizzle_xor8(tid >> 3, tid & 7, k_row);
   const uint32_t v_off = tile_bytes + ptx::swizzle64(tid >> 2, tid & 3);
+  const int kv_h = pm.group > 1 ? (h / pm.group) : h;
   auto stage_tile = [&](int kb, int buf) {
-    const std::size_t b = std::size_t(h) * pm.tiles + kb;
+    const std::size_t b = std::size_t(kv_h) * pm.tiles + kb;
     const uint32_t sbase = base + (buf << 14);
     const std::int8_t* ks = pm.k + b * tile_bytes + tid * 16;
     const std::int8_t* vs = pm.v_t + b * tile_bytes + tid * 16;
@@ -555,10 +583,12 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
   int t_ep, bx_ep;
   asm volatile("mov.u32 %0, %%tid.x; mov.u32 %1, %%ctaid.x;" : "=r"(t_ep), "=r"(bx_ep));
   const int local_row0 = bx_ep * (d_warps * 16) + (t_ep >> 5) * 16 + ((t_ep & 31) >> 2);
+  const int h_ep = int(blockIdx.y);
+  const int kv_h_ep = pm.group > 1 ? (h_ep / pm.group) : h_ep;
   if constexpr (IsSplit)
-    store_split_part_f32<true>(pm, int(blockIdx.z), h, local_row0, t_ep & 31, m_r, l_r, o_acc);
+    store_split_part_f32<true>(pm, int(blockIdx.z), h_ep, local_row0, t_ep & 31, m_r, l_r, o_acc);
   else
-    store_epilogue<true>(pm, h, pm.sink_first * tile + local_row0, t_ep & 31, l_r, o_acc);
+    store_epilogue<true>(pm, h_ep, kv_h_ep, pm.sink_first * tile + local_row0, t_ep & 31, m_r, l_r, o_acc);
 }
 
 template <int d_warps, bool IsSplit>
@@ -600,7 +630,8 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_int8_kernel(const
 
   const uint32_t k_off = ptx::swizzle_xor8(tid >> 3, tid & 7, k_row);
   const uint32_t v_off = tile_bytes + ptx::swizzle64(tid >> 2, tid & 3);
-  const std::size_t h_tiles = std::size_t(h) * pm.tiles;
+  const int kv_h = pm.group > 1 ? (h / pm.group) : h;
+  const std::size_t h_tiles = std::size_t(kv_h) * pm.tiles;
   auto stage_tile = [&](int kb, int buf) {
     const std::size_t b = h_tiles + kb;
     const uint32_t sbase = base + (buf << 14);
@@ -640,7 +671,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_int8_kernel(const
   if constexpr (IsSplit)
     store_split_part_f32(pm, int(blockIdx.z), h, q_row0 - pm.sink_first * tile, lane, c_r, l_r, o_acc);
   else
-    store_epilogue<false>(pm, h, q_row0, lane, l_r, o_acc);
+    store_epilogue<false>(pm, h, kv_h, q_row0, lane, c_r, l_r, o_acc);
 }
 
 __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const ExactParams pm) {
@@ -694,7 +725,8 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
     const std::size_t tile_of_head = std::size_t(h) * pm.tiles + q_block;
     const int n_blocks = pm.key_count[tile_of_head];
     const std::uint16_t* my_keys = pm.keys + tile_of_head * pm.tiles;
-    const std::size_t h_tiles = std::size_t(h) * pm.tiles;
+    const int kv_h = pm.group > 1 ? (h / pm.group) : h;
+    const std::size_t h_tiles = std::size_t(kv_h) * pm.tiles;
 
     if (n_blocks > 0) {
       const std::size_t bk = h_tiles + int(my_keys[0]);
@@ -727,12 +759,13 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
 
   {
     const int hb = int(blockIdx.y), qb = int(blockIdx.x);
+    const int kv_hb = pm.group > 1 ? (hb / pm.group) : hb;
     const int words = (pm.tiles + 31) >> 5;
     const std::uint32_t* my_bits = pm.unrouted + (std::size_t(hb) * pm.tiles + qb) * words;
     const int groups = (pm.tiles + tile - 1) / tile;
     auto copy_summary = [&](int g, int buf) {
-      const std::size_t g_off = std::size_t(hb) * pm.padded + std::size_t(g) * tile;
-      const std::size_t sv_off = (std::size_t(hb) * (pm.padded / tile) + g) * tile_bytes;
+      const std::size_t g_off = std::size_t(kv_hb) * pm.padded + std::size_t(g) * tile;
+      const std::size_t sv_off = (std::size_t(kv_hb) * (pm.padded / tile) + g) * tile_bytes;
       copy_kv(pm.summary_k + g_off * head_dim, pm.summary_v + sv_off, pm.summary_scale + g_off, buf);
     };
     int group = next_summary_group(my_bits, 0, groups, pm.tiles, lane);
@@ -769,8 +802,10 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
     // Fresh %ctaid.x/%tid.x reads prevent ptxas spilling prologue q_block*tile across both loops on sm_120 (0 spills).
     int t_ep, qb_ep;
     asm volatile("mov.u32 %0, %%tid.x; mov.u32 %1, %%ctaid.x;" : "=r"(t_ep), "=r"(qb_ep));
-    store_epilogue<true>(pm, int(blockIdx.y), qb_ep * tile + (t_ep >> 5) * 16 + ((t_ep & 31) >> 2),
-                         t_ep & 31, l_r, o_acc);
+    const int h_ep = int(blockIdx.y);
+    const int kv_h_ep = pm.group > 1 ? (h_ep / pm.group) : h_ep;
+    store_epilogue<true>(pm, h_ep, kv_h_ep, qb_ep * tile + (t_ep >> 5) * 16 + ((t_ep & 31) >> 2), t_ep & 31, m_r, l_r,
+                         o_acc);
   }
 }
 
@@ -819,7 +854,8 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
   const std::size_t tile_of_head = std::size_t(h) * pm.tiles + q_block;
   const int n_blocks = pm.key_count[tile_of_head];
   const std::uint16_t* my_keys = pm.keys + tile_of_head * pm.tiles;
-  const std::size_t h_tiles = std::size_t(h) * pm.tiles;
+  const int kv_h = pm.group > 1 ? (h / pm.group) : h;
+  const std::size_t h_tiles = std::size_t(kv_h) * pm.tiles;
 
   if (n_blocks > 0) {
     const std::size_t b0 = h_tiles + my_keys[0];
@@ -850,10 +886,10 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
   const int words = (pm.tiles + 31) >> 5;
   const std::uint32_t* my_bits = pm.unrouted + tile_of_head * words;
   const int groups = (pm.tiles + tile - 1) / tile;
-  const std::size_t h_groups = std::size_t(h) * (pm.padded / tile);
+  const std::size_t h_groups = std::size_t(kv_h) * (pm.padded / tile);
   int group = next_summary_group(my_bits, 0, groups, pm.tiles, lane);
   if (group < groups) {
-    const std::size_t g_off = std::size_t(h) * pm.padded + group * tile;
+    const std::size_t g_off = std::size_t(kv_h) * pm.padded + group * tile;
     copy_tile(pm.summary_k + g_off * head_dim, pm.summary_v + (h_groups + group) * tile_bytes,
               pm.summary_scale + g_off, 0);
   }
@@ -865,7 +901,7 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
     __syncthreads();
     const int n_group = next_summary_group(my_bits, group + 1, groups, pm.tiles, lane);
     if (n_group < groups) {
-      const std::size_t g_off = std::size_t(h) * pm.padded + n_group * tile;
+      const std::size_t g_off = std::size_t(kv_h) * pm.padded + n_group * tile;
       copy_tile(pm.summary_k + g_off * head_dim, pm.summary_v + (h_groups + n_group) * tile_bytes,
                 pm.summary_scale + g_off, cur ^ 1);
     }
@@ -886,15 +922,16 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
   }
   wait_copies<0>();
   tela::kernels::pdl_launch_dependents();
-  store_epilogue<false>(pm, h, q_row0, lane, l_r, o_acc);
+  store_epilogue<false>(pm, h, kv_h, q_row0, lane, c_r, l_r, o_acc);
 }
 
 template <bool use_fp8>
 void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, cudaStream_t stream) {
   if constexpr (use_fp8) {
     if (!v_already_fp8) {
-      const std::size_t v_u4 = std::size_t(dims.heads) * dims.tiles * tile_bytes / 16;
-      const std::size_t sv_u4 = std::size_t(dims.heads) * (dims.padded / tile) * tile_bytes / 16;
+      const int kv_heads = dims.eff_kv_heads();
+      const std::size_t v_u4 = std::size_t(kv_heads) * dims.tiles * tile_bytes / 16;
+      const std::size_t sv_u4 = std::size_t(kv_heads) * (dims.padded / tile) * tile_bytes / 16;
       const int grid_v = int(std::min<std::size_t>((v_u4 + 255) / 256, 65535));
       const int grid_sv = int(std::min<std::size_t>((sv_u4 + 255) / 256, 65535));
       if (v_u4 > 0) {
@@ -995,18 +1032,22 @@ void run_exact_fp4_from_int8_120a(const Dims&, const std::int32_t*, const std::i
 #endif
 
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
-               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads) {
+               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads, bool has_sinks) {
   const int eff_out_heads = out_heads > 0 ? out_heads : dims.heads;
+  const int kv_heads = dims.eff_kv_heads();
+  TELA_CHECK(dims.heads > 0 && kv_heads > 0 && (dims.heads % kv_heads == 0),
+             "spark::run_exact: heads must be divisible by kv_heads");
   if (path == Path::mma_fp4) {
+    TELA_CHECK(kv_heads == dims.heads && !has_sinks, "spark::run_exact: mma_fp4 does not support GQA or sinks");
     run_exact_fp4_from_int8_120a(dims, query_permutation, order, b, out, k_default_fp4_pv_mode, stream, v_already_fp8,
                                  eff_out_heads);
     return;
   }
   const bool use_fp8 = (path == Path::mma_fp8) && ptx::device_has_fp8();
-  const ExactParams pm{b.q, b.q_scale, b.k, b.k_scale, b.v_t, b.v_scale, b.keys, b.key_count,
-                       b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
-                       out, nullptr, nullptr, dims.video_tokens, dims.queries, dims.rows, dims.heads, eff_out_heads,
-                       dims.tiles, dims.padded, dims.sink_first, 0, 1, k_pv_tau};
+  const ExactParams pm{b.q, b.q_scale, has_sinks ? b.q_sink : nullptr, b.k, b.k_scale, b.v_t, b.v_scale, b.keys,
+                       b.key_count, b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
+                       out, nullptr, nullptr, dims.video_tokens, dims.queries, dims.rows, dims.heads, kv_heads,
+                       dims.heads / kv_heads, eff_out_heads, dims.tiles, dims.padded, dims.sink_first, 0, 1, k_pv_tau};
   if (use_fp8) dispatch<true>(dims, b, pm, v_already_fp8, stream);
   else dispatch<false>(dims, b, pm, false, stream);
 }

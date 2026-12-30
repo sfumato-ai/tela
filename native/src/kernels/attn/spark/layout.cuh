@@ -64,7 +64,7 @@ __device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
 
 __device__ __forceinline__ int map_row(int t, const std::int32_t* permutation, const std::int32_t* order, int rows,
                                        int video_tokens, int head) {
-  const int s = t < video_tokens ? permutation[std::size_t(head) * video_tokens + t] : t;
+  const int s = (permutation && t < video_tokens) ? permutation[std::size_t(head) * video_tokens + t] : t;
   return order ? order[std::size_t(head) * rows + s] : s;
 }
 
@@ -275,15 +275,19 @@ __device__ __forceinline__ int next_summary_group(const std::uint32_t* my_bits, 
   return groups;
 }
 
-__device__ __forceinline__ void reduce_anchor(const float* centroid_mean, float* anchor, int h, int d,
-                                              int video_tokens, int padded) {
+__device__ __forceinline__ void reduce_anchor(const float* centroid_mean, float* anchor, int kv_h, int d,
+                                              int video_tokens, int padded, int group = 1) {
   float qsum = 0.f;
   const int vtiles = (video_tokens + tile - 1) / tile;
-  for (int qb = 0; qb < vtiles; ++qb) {
-    const int len = min(tile, video_tokens - qb * tile);
-    qsum = fmaf(centroid_mean[(std::size_t(h) * padded + qb) * head_dim + d], static_cast<float>(len), qsum);
+  const int qh0 = kv_h * group;
+  for (int g = 0; g < group; ++g) {
+    const int qh = qh0 + g;
+    for (int qb = 0; qb < vtiles; ++qb) {
+      const int len = min(tile, video_tokens - qb * tile);
+      qsum = fmaf(centroid_mean[(std::size_t(qh) * padded + qb) * head_dim + d], static_cast<float>(len), qsum);
+    }
   }
-  anchor[h * head_dim + d] = qsum / static_cast<float>(video_tokens);
+  anchor[kv_h * head_dim + d] = qsum / static_cast<float>(std::size_t(video_tokens) * std::size_t(group));
 }
 
 __device__ __forceinline__ void zero_pool_pad(const Buffers& b, int h, int d, int tiles, int padded) {

@@ -96,9 +96,11 @@ struct SparkArgs {
   float topk = 0;
   const std::int32_t* query_permutation = nullptr;
   const std::int32_t* key_permutation = nullptr;
+  int kv_heads = 0;
+  const float* sinks = nullptr;
 };
 
-std::size_t spark_bytes(int rows, int heads);
+std::size_t spark_bytes(int rows, int heads, int kv_heads = 0);
 namespace spark {
 void attend(const Source& src, const SparkArgs& a, void* workspace, __nv_bfloat16* out, cudaStream_t stream);
 }

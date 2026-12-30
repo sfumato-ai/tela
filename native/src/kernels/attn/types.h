@@ -55,6 +55,13 @@ enum class DenseKernel : std::uint8_t {
   fp4_120a,
 };
 
+enum class SparkKernel : std::uint8_t {
+  none,
+  int8,
+  fp8,
+  fp4_120a,
+};
+
 struct Device {
   int sms = 0;
   std::size_t smem_per_sm = 0;
