@@ -40,6 +40,7 @@ struct ForwardInput {
   float* audio_out_f32 = nullptr;
   int total_rows = 0;
   int valid_rows = 0;
+  int main_video_rows = 0;
   std::array<int, 3> sizes{};
   int fps_mode = 0;
   float sigma = 1.0f;
@@ -51,6 +52,7 @@ struct GraphKey {
   int device = -1;
   int s = 0;
   int valid = 0;
+  int main_video_rows = 0;
   int l_video = 0;
   int l_audio = 0;
   int l_text = 0;

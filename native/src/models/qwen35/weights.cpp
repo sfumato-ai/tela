@@ -209,9 +209,36 @@ Config probe_safetensors_config(const Safetensors& st, const fs::path& config_js
         const float factor = rp["partial_rotary_factor"].get<float>();
         cfg.rotary_dim = static_cast<int>(std::lround(double(cfg.head_dim) * double(factor)));
       }
+      if (rp.contains("mrope_interleaved") && rp["mrope_interleaved"].is_boolean()) {
+        cfg.mrope_interleaved = rp["mrope_interleaved"].get<bool>();
+      }
+      if (rp.contains("mrope_section") && rp["mrope_section"].is_array() && rp["mrope_section"].size() == 3) {
+        for (int k = 0; k < 3; ++k) {
+          if (rp["mrope_section"][k].is_number_integer()) cfg.mrope_section[k] = rp["mrope_section"][k].get<int>();
+        }
+      }
     } else if (tc.contains("partial_rotary_factor") && tc["partial_rotary_factor"].is_number()) {
       const float factor = tc["partial_rotary_factor"].get<float>();
       cfg.rotary_dim = static_cast<int>(std::lround(double(cfg.head_dim) * double(factor)));
+    }
+    if (root.is_object() && root.contains("vision_config") && root["vision_config"].is_object()) {
+      const auto& vc = root["vision_config"];
+      auto read_vi = [&](const char* k, int& dst) {
+        if (vc.contains(k) && vc[k].is_number_integer()) dst = vc[k].get<int>();
+      };
+      read_vi("depth", cfg.vision.depth);
+      read_vi("hidden_size", cfg.vision.hidden);
+      read_vi("num_heads", cfg.vision.heads);
+      read_vi("intermediate_size", cfg.vision.ffn);
+      read_vi("out_hidden_size", cfg.vision.out_hidden);
+      read_vi("patch_size", cfg.vision.patch_size);
+      read_vi("temporal_patch_size", cfg.vision.temporal_patch);
+      read_vi("spatial_merge_size", cfg.vision.spatial_merge);
+      if (vc.contains("num_position_embeddings") && vc["num_position_embeddings"].is_number_integer()) {
+        const int npos = vc["num_position_embeddings"].get<int>();
+        const int side = static_cast<int>(std::lround(std::sqrt(double(npos))));
+        if (side > 0 && side * side == npos) cfg.vision.pos_grid = side;
+      }
     }
   }
 
@@ -274,6 +301,49 @@ Config probe_safetensors_config(const Safetensors& st, const fs::path& config_js
       cfg.has_attn_gate = (q_rows == 2 * cfg.q_heads * cfg.head_dim);
     }
   }
+  std::string vis_prefix;
+  if (st.has("model.visual.patch_embed.proj.weight") && st.has("model.visual.pos_embed.weight")) {
+    vis_prefix = "model.visual.";
+  } else if (st.has("visual.patch_embed.proj.weight") && st.has("visual.pos_embed.weight")) {
+    vis_prefix = "visual.";
+  }
+  if (!vis_prefix.empty()) {
+    VisionConfig& vc = cfg.vision;
+    vc.prefix = vis_prefix;
+    const TensorView& pe = st.at(vis_prefix + "patch_embed.proj.weight");
+    vc.hidden = static_cast<int>(pe.shape[0]);
+    if (pe.shape.size() == 5) {
+      vc.temporal_patch = static_cast<int>(pe.shape[2]);
+      vc.patch_size = static_cast<int>(pe.shape[3]);
+    }
+    const TensorView& pos = st.at(vis_prefix + "pos_embed.weight");
+    TELA_CHECK(pos.shape.size() == 2 && pos.shape[1] == vc.hidden, "qwen35: vision pos_embed shape mismatch");
+    const int npos = static_cast<int>(pos.shape[0]);
+    const int side = static_cast<int>(std::lround(std::sqrt(double(npos))));
+    TELA_CHECK(side > 0 && side * side == npos, "qwen35: vision pos_embed must be a square grid");
+    vc.pos_grid = side;
+    int vblocks = 0;
+    while (st.has(vis_prefix + "blocks." + std::to_string(vblocks) + ".norm1.weight")) ++vblocks;
+    TELA_CHECK(vblocks > 0, "qwen35: vision tower has no blocks");
+    vc.depth = vblocks;
+    if (st_has_linear(st, vis_prefix + "blocks.0.mlp.linear_fc1")) {
+      vc.ffn = st_linear_shape(st, vis_prefix + "blocks.0.mlp.linear_fc1").first;
+    }
+    if (st_has_linear(st, vis_prefix + "merger.linear_fc2")) {
+      const auto [out_h, mcols] = st_linear_shape(st, vis_prefix + "merger.linear_fc2");
+      vc.out_hidden = out_h;
+      const int m2 = mcols / vc.hidden;
+      const int ms = static_cast<int>(std::lround(std::sqrt(double(m2))));
+      if (ms > 0 && ms * ms == m2) vc.spatial_merge = ms;
+    } else {
+      vc.out_hidden = cfg.hidden;
+    }
+    if (vc.heads <= 0) vc.heads = (vc.hidden == 1152) ? 16 : std::max(1, vc.hidden / 72);
+    TELA_CHECK(vc.heads > 0 && (vc.hidden % vc.heads) == 0, "qwen35: invalid vision num_heads");
+    vc.head_dim = vc.hidden / vc.heads;
+    TELA_CHECK(vc.out_hidden == cfg.hidden, "qwen35: vision out_hidden must match text hidden");
+  }
+
   validate_config(cfg);
   return cfg;
 }
@@ -521,6 +591,104 @@ detail::VecPlan plan_vec(std::string name, std::size_t count, bool add_one, Bump
   v.add_one = add_one;
   v.offset = bump_align(bump, checked::mul(count, sizeof(float)));
   return v;
+}
+
+detail::Bf16VecPlan plan_bf16_vec(std::string name, std::size_t count, Bump& bump) {
+  detail::Bf16VecPlan v{};
+  v.name = std::move(name);
+  v.count = count;
+  v.offset = bump_align(bump, checked::mul(count, sizeof(std::uint16_t)));
+  return v;
+}
+
+detail::MatrixPlan plan_st_patch_matrix(const Safetensors& st, const std::string& stem, int expected_rows,
+                                        int expected_cols, Bump& bump) {
+  const std::string wname = stem + ".weight";
+  const TensorView& tv = st.at(wname);
+  if (tv.shape.size() == 2) return plan_st_matrix(st, stem, expected_rows, expected_cols, bump);
+  std::size_t total_elems = 1;
+  for (std::int64_t d : tv.shape) total_elems = checked::mul(total_elems, static_cast<std::size_t>(d));
+  TELA_CHECK(tv.shape[0] == expected_rows &&
+                 total_elems == checked::mul(static_cast<std::size_t>(expected_rows), static_cast<std::size_t>(expected_cols)),
+             "qwen35: vision patch_embed weight shape mismatch for " + wname);
+  detail::MatrixPlan p{};
+  p.name = wname;
+  p.rows = expected_rows;
+  p.cols = expected_cols;
+  p.format = sw::QuantFormat::bf16;
+  if (tv.dtype == Dtype::bf16) {
+    p.src_storage = sw::Storage::bf16;
+    p.data_bytes = tv.bytes;
+  } else if (tv.dtype == Dtype::f32 || tv.dtype == Dtype::f16) {
+    p.src_storage = (tv.dtype == Dtype::f32) ? sw::Storage::f32 : sw::Storage::f16;
+    p.convert_to_bf16 = true;
+    p.data_bytes = checked::mul(total_elems, sizeof(std::uint16_t));
+  } else {
+    throw std::runtime_error("qwen35: unsupported vision patch_embed dtype " + std::string(dtype_name(tv.dtype)));
+  }
+  p.data_offset = bump_align(bump, p.data_bytes);
+  return p;
+}
+
+detail::VisionLinearPlan plan_vision_linear(const Safetensors& st, const std::string& stem, int expected_rows,
+                                            int expected_cols, bool is_patch, Bump& bump) {
+  detail::VisionLinearPlan vl{};
+  vl.weight = is_patch ? plan_st_patch_matrix(st, stem, expected_rows, expected_cols, bump)
+                       : plan_st_matrix(st, stem, expected_rows, expected_cols, bump);
+  const std::string bname = stem + ".bias";
+  if (st.has(bname)) {
+    vl.bias = plan_bf16_vec(bname, static_cast<std::size_t>(expected_rows), bump);
+  }
+  return vl;
+}
+
+void stage_bf16_vec_st(const Safetensors& st, const detail::Bf16VecPlan& v, std::byte* host_dst) {
+  if (v.count == 0) return;
+  const TensorView& tv = st.at(v.name);
+  auto* dst = reinterpret_cast<std::uint16_t*>(host_dst + v.offset);
+  if (tv.dtype == Dtype::bf16) {
+    TELA_CHECK(tv.bytes == checked::mul(v.count, sizeof(std::uint16_t)),
+               "qwen35: BF16 vector byte mismatch for " + v.name);
+    std::memcpy(dst, tv.data, tv.bytes);
+  } else {
+    read_bf16_bits_into(st, v.name, dst, v.count);
+  }
+}
+
+detail::VisionPlan build_vision_plan(const Safetensors& st, const VisionConfig& vc) {
+  detail::VisionPlan vp{};
+  if (!vc.valid()) return vp;
+  Bump b = Bump::measure();
+  const std::string& p = vc.prefix;
+
+  vp.patch_proj = plan_vision_linear(st, p + "patch_embed.proj", vc.hidden, vc.patch_cols(), true, b);
+  vp.pos_embed = plan_bf16_vec(
+      p + "pos_embed.weight", checked::mul(static_cast<std::size_t>(vc.pos_grid * vc.pos_grid), std::size_t(vc.hidden)),
+      b);
+
+  vp.blocks.resize(static_cast<std::size_t>(vc.depth));
+  for (int i = 0; i < vc.depth; ++i) {
+    const std::string bp = p + "blocks." + std::to_string(i) + ".";
+    detail::VisionBlockPlan& blk = vp.blocks[static_cast<std::size_t>(i)];
+    blk.norm1_w = plan_bf16_vec(bp + "norm1.weight", static_cast<std::size_t>(vc.hidden), b);
+    blk.norm1_b = plan_bf16_vec(bp + "norm1.bias", static_cast<std::size_t>(vc.hidden), b);
+    blk.norm2_w = plan_bf16_vec(bp + "norm2.weight", static_cast<std::size_t>(vc.hidden), b);
+    blk.norm2_b = plan_bf16_vec(bp + "norm2.bias", static_cast<std::size_t>(vc.hidden), b);
+    blk.qkv = plan_vision_linear(st, bp + "attn.qkv", 3 * vc.hidden, vc.hidden, false, b);
+    blk.proj = plan_vision_linear(st, bp + "attn.proj", vc.hidden, vc.hidden, false, b);
+    blk.fc1 = plan_vision_linear(st, bp + "mlp.linear_fc1", vc.ffn, vc.hidden, false, b);
+    blk.fc2 = plan_vision_linear(st, bp + "mlp.linear_fc2", vc.hidden, vc.ffn, false, b);
+  }
+
+  const std::string mp = p + "merger.";
+  vp.merger_norm_w = plan_bf16_vec(mp + "norm.weight", static_cast<std::size_t>(vc.hidden), b);
+  vp.merger_norm_b = plan_bf16_vec(mp + "norm.bias", static_cast<std::size_t>(vc.hidden), b);
+  vp.merger_fc1 = plan_vision_linear(st, mp + "linear_fc1", vc.merged_cols(), vc.merged_cols(), false, b);
+  vp.merger_fc2 = plan_vision_linear(st, mp + "linear_fc2", vc.out_hidden, vc.merged_cols(), false, b);
+
+  vp.total_bytes = round_up(b.offset, k_align);
+  vp.present = true;
+  return vp;
 }
 
 void stage_matrix_gguf(const sw::gguf::File& gguf, const detail::MatrixPlan& p, std::byte* host_dst) {
@@ -803,6 +971,9 @@ ModelPlan build_model_plan(const checkpoint::Meta& meta, const Config& cfg, int 
     mp.total_layer_bytes = checked::add(mp.total_layer_bytes, lp.total_bytes);
     mp.max_layer_bytes = std::max(mp.max_layer_bytes, lp.total_bytes);
   }
+  if (cfg.vision.valid()) {
+    mp.vision = build_vision_plan(st, cfg.vision);
+  }
   return mp;
 }
 
@@ -893,6 +1064,63 @@ LayerDevice bind_layer_device(const LayerPlan& plan, const std::byte* dev_base) 
   d.mlp_gate = bind_matrix(plan.mlp_gate, dev_base);
   d.mlp_up = bind_matrix(plan.mlp_up, dev_base);
   d.mlp_down = bind_matrix(plan.mlp_down, dev_base);
+  return d;
+}
+
+void stage_vision_host(const checkpoint::Meta& meta, const VisionPlan& plan, std::byte* host_dst) {
+  TELA_CHECK(plan.present, "qwen35: vision plan is not present");
+  const Safetensors* st_ptr = checkpoint::as_safetensors(meta);
+  TELA_CHECK(st_ptr != nullptr, "qwen35: vision staging requires Safetensors checkpoint");
+  const Safetensors& st = *st_ptr;
+  auto stage_lin = [&](const VisionLinearPlan& vl) {
+    stage_matrix_st(st, vl.weight, host_dst);
+    stage_bf16_vec_st(st, vl.bias, host_dst);
+  };
+  stage_lin(plan.patch_proj);
+  stage_bf16_vec_st(st, plan.pos_embed, host_dst);
+  for (const VisionBlockPlan& blk : plan.blocks) {
+    stage_bf16_vec_st(st, blk.norm1_w, host_dst);
+    stage_bf16_vec_st(st, blk.norm1_b, host_dst);
+    stage_bf16_vec_st(st, blk.norm2_w, host_dst);
+    stage_bf16_vec_st(st, blk.norm2_b, host_dst);
+    stage_lin(blk.qkv);
+    stage_lin(blk.proj);
+    stage_lin(blk.fc1);
+    stage_lin(blk.fc2);
+  }
+  stage_bf16_vec_st(st, plan.merger_norm_w, host_dst);
+  stage_bf16_vec_st(st, plan.merger_norm_b, host_dst);
+  stage_lin(plan.merger_fc1);
+  stage_lin(plan.merger_fc2);
+}
+
+VisionDevice bind_vision_device(const VisionPlan& plan, const std::byte* dev_base) {
+  VisionDevice d{};
+  auto bptr = [&](const Bf16VecPlan& v) -> const __nv_bfloat16* {
+    return v.count > 0 ? reinterpret_cast<const __nv_bfloat16*>(dev_base + v.offset) : nullptr;
+  };
+  auto blin = [&](const VisionLinearPlan& vl) -> VisionLinearDevice {
+    return {bind_matrix(vl.weight, dev_base), bptr(vl.bias)};
+  };
+  d.patch_proj = blin(plan.patch_proj);
+  d.pos_embed = bptr(plan.pos_embed);
+  d.blocks.resize(plan.blocks.size());
+  for (std::size_t i = 0; i < plan.blocks.size(); ++i) {
+    const VisionBlockPlan& bp = plan.blocks[i];
+    VisionBlockDevice& bd = d.blocks[i];
+    bd.norm1_w = bptr(bp.norm1_w);
+    bd.norm1_b = bptr(bp.norm1_b);
+    bd.norm2_w = bptr(bp.norm2_w);
+    bd.norm2_b = bptr(bp.norm2_b);
+    bd.qkv = blin(bp.qkv);
+    bd.proj = blin(bp.proj);
+    bd.fc1 = blin(bp.fc1);
+    bd.fc2 = blin(bp.fc2);
+  }
+  d.merger_norm_w = bptr(plan.merger_norm_w);
+  d.merger_norm_b = bptr(plan.merger_norm_b);
+  d.merger_fc1 = blin(plan.merger_fc1);
+  d.merger_fc2 = blin(plan.merger_fc2);
   return d;
 }
 

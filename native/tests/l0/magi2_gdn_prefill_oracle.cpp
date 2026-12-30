@@ -445,6 +445,80 @@ void test_qwen35_ops_oracle(const GpuContext& ctx) {
                               ctx.stream.get());
     };
     verify_graph_capture_parity(ctx.stream.get(), run_rope_graph, d_dst, []() {});
+
+    // 5. qk_norm_rope_neox 3D interleaved M-RoPE (section=[11,11,10], head_dim=256, rotary_dim=64).
+    std::vector<std::int32_t> pos_t(static_cast<std::size_t>(tokens));
+    std::vector<std::int32_t> pos_h(static_cast<std::size_t>(tokens));
+    std::vector<std::int32_t> pos_w(static_cast<std::size_t>(tokens));
+    for (int t = 0; t < tokens; ++t) {
+      pos_t[static_cast<std::size_t>(t)] = (t < 4) ? t : 4;
+      pos_h[static_cast<std::size_t>(t)] = (t < 4) ? t : (4 + (t - 4) / 3);
+      pos_w[static_cast<std::size_t>(t)] = (t < 4) ? t : (4 + (t - 4) % 3);
+    }
+    std::vector<double> ref3d(h_x.size(), 0.0);
+    for (int t = 0; t < tokens; ++t) {
+      for (int h = 0; h < heads; ++h) {
+        const std::size_t base = (std::size_t(t) * heads + h) * head_dim;
+        double ss = 0.0;
+        for (int d = 0; d < head_dim; ++d) {
+          const double v = to_f64(h_x[base + static_cast<std::size_t>(d)]);
+          ss += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(ss / double(head_dim) + double(eps));
+        std::vector<double> normed(head_dim);
+        for (int d = 0; d < head_dim; ++d) {
+          const float nf = static_cast<float>(to_f64(h_x[base + static_cast<std::size_t>(d)]) * inv *
+                                              double(h_w[static_cast<std::size_t>(d)]));
+          normed[static_cast<std::size_t>(d)] = to_f64(__float2bfloat16_rn(nf));
+        }
+        const int half = rotary_dim / 2;
+        for (int j = 0; j < half; ++j) {
+          const int p = (j < 33 && (j % 3) == 1) ? pos_h[static_cast<std::size_t>(t)]
+                      : (j < 30 && (j % 3) == 2) ? pos_w[static_cast<std::size_t>(t)]
+                                                 : pos_t[static_cast<std::size_t>(t)];
+          const double inv_f = std::pow(double(theta), -2.0 * double(j) / double(rotary_dim));
+          const double ang = double(p) * inv_f;
+          const double c = std::cos(ang);
+          const double s = std::sin(ang);
+          const double x0 = normed[static_cast<std::size_t>(j)];
+          const double x1 = normed[static_cast<std::size_t>(j + half)];
+          ref3d[base + static_cast<std::size_t>(j)] = x0 * c - x1 * s;
+          ref3d[base + static_cast<std::size_t>(j + half)] = x0 * s + x1 * c;
+        }
+        for (int d = rotary_dim; d < head_dim; ++d) {
+          ref3d[base + static_cast<std::size_t>(d)] = normed[static_cast<std::size_t>(d)];
+        }
+      }
+    }
+    DeviceArray<std::int32_t> d_pt(pos_t), d_ph(pos_h), d_pw(pos_w);
+    d_x.upload(h_x);
+    qops::qk_norm_rope_neox(d_x.get(), d_w.get(), tokens, heads, head_dim, rotary_dim, eps, theta, 0,
+                            ctx.stream.get(), d_pt.get(), d_ph.get(), d_pw.get(), {11, 11, 10});
+    ctx.sync();
+    d_x.check_guards("qk_norm_rope_neox_3d");
+    const double rl2_3d = rel_l2(d_x.download(), ref3d);
+    std::printf("qk_norm_rope_neox_3d: rel_l2=%.6f\n", rl2_3d);
+    TELA_TEST_CHECK(rl2_3d <= 2e-3);
+
+    // 6. add_bias_inplace (vec8 aligned + unaligned scalar tail).
+    for (int cols : {72, 75}) {
+      const auto bx_h = randn_bf16(rng, sz(tokens, cols), 1.0);
+      const auto bb_h = randn_bf16(rng, static_cast<std::size_t>(cols), 0.5);
+      std::vector<double> bref(bx_h.size());
+      for (int r = 0; r < tokens; ++r) {
+        for (int c = 0; c < cols; ++c) {
+          bref[sz(r, cols) + static_cast<std::size_t>(c)] =
+              to_f64(bx_h[sz(r, cols) + static_cast<std::size_t>(c)]) + to_f64(bb_h[static_cast<std::size_t>(c)]);
+        }
+      }
+      auto d_bx = DeviceArray<__nv_bfloat16>::guarded(bx_h.size());
+      DeviceArray<__nv_bfloat16> d_bb(bb_h);
+      d_bx.upload(bx_h);
+      qops::add_bias_inplace(d_bx.get(), d_bb.get(), tokens, cols, ctx.stream.get());
+      ctx.sync();
+      d_bx.check_guards("add_bias_inplace");
+      TELA_TEST_CHECK(rel_l2(d_bx.download(), bref) <= 5e-3);
+    }
   }
 }
 
@@ -1024,6 +1098,179 @@ void test_qwen35_nonsquare_exl3_and_scalar_int8_plan() {
   std::printf("qwen35 non-square EXL3 + scalar-INT8 plan & stage verified!\n");
 }
 
+void test_mini_qwen35_vision_and_mrope(GpuContext& ctx) {
+  const ::check::ScratchDir tmp("tela_qwen35_vision_test");
+  Rng rng(0x5151042ULL);
+  constexpr int vocab = 64;
+  constexpr int hidden = 256;
+  constexpr int inter = 512;
+  constexpr int q_heads = 2;
+  constexpr int kv_heads = 1;
+  constexpr int head_dim = 128;
+  constexpr int q_dim = q_heads * head_dim;
+  constexpr int kv_dim = kv_heads * head_dim;
+
+  constexpr int v_depth = 2;
+  constexpr int v_hidden = 144;
+  constexpr int v_heads = 2;
+  constexpr int v_ffn = 288;
+  constexpr int v_patch = 16;
+  constexpr int v_tpatch = 2;
+  constexpr int v_merge = 2;
+  constexpr int v_pos_grid = 4;
+  constexpr int v_merged_cols = v_hidden * v_merge * v_merge;
+
+  struct T {
+    std::string name;
+    tela::Dtype dtype;
+    std::vector<std::int64_t> shape;
+    std::vector<std::byte> bytes;
+  };
+  std::vector<T> store;
+  auto push_bf16 = [&](std::string name, std::vector<std::int64_t> shape, double scale) {
+    std::size_t n = 1;
+    for (auto d : shape) n *= static_cast<std::size_t>(d);
+    const auto vals = randn_bf16(rng, n, scale);
+    std::vector<std::byte> raw(n * sizeof(__nv_bfloat16));
+    std::memcpy(raw.data(), vals.data(), raw.size());
+    store.push_back({std::move(name), tela::Dtype::bf16, std::move(shape), std::move(raw)});
+  };
+  auto push_f32 = [&](std::string name, std::vector<std::int64_t> shape, float fill) {
+    std::size_t n = 1;
+    for (auto d : shape) n *= static_cast<std::size_t>(d);
+    std::vector<float> vals(n, fill);
+    std::vector<std::byte> raw(n * sizeof(float));
+    std::memcpy(raw.data(), vals.data(), raw.size());
+    store.push_back({std::move(name), tela::Dtype::f32, std::move(shape), std::move(raw)});
+  };
+  auto push_i8_linear = [&](const std::string& stem, int rows, int cols, float sc) {
+    std::vector<std::byte> w(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
+    for (std::byte& b : w) b = static_cast<std::byte>(static_cast<std::int8_t>((rng.next() % 11) - 5));
+    store.push_back({stem + ".weight", tela::Dtype::i8, {rows, cols}, std::move(w)});
+    push_f32(stem + ".weight_scale", {rows, 1}, sc);
+    push_bf16(stem + ".bias", {rows}, 0.02);
+    const std::string cq = R"({"format":"int8_tensorwise","convrot":false})";
+    std::vector<std::byte> cqb(cq.size());
+    std::memcpy(cqb.data(), cq.data(), cq.size());
+    store.push_back({stem + ".comfy_quant", tela::Dtype::u8, {static_cast<std::int64_t>(cq.size())}, std::move(cqb)});
+  };
+
+  push_bf16("model.language_model.embed_tokens.weight", {vocab, hidden}, 0.15);
+  push_f32("model.language_model.norm.weight", {hidden}, 0.0f);
+  const std::string lp = "model.language_model.layers.0.";
+  push_f32(lp + "input_layernorm.weight", {hidden}, 0.0f);
+  push_f32(lp + "post_attention_layernorm.weight", {hidden}, 0.0f);
+  push_f32(lp + "self_attn.q_norm.weight", {head_dim}, 0.0f);
+  push_f32(lp + "self_attn.k_norm.weight", {head_dim}, 0.0f);
+  push_bf16(lp + "self_attn.q_proj.weight", {2 * q_dim, hidden}, 0.05);
+  push_bf16(lp + "self_attn.k_proj.weight", {kv_dim, hidden}, 0.05);
+  push_bf16(lp + "self_attn.v_proj.weight", {kv_dim, hidden}, 0.05);
+  push_bf16(lp + "self_attn.o_proj.weight", {hidden, q_dim}, 0.05);
+  push_bf16(lp + "mlp.gate_proj.weight", {inter, hidden}, 0.05);
+  push_bf16(lp + "mlp.up_proj.weight", {inter, hidden}, 0.05);
+  push_bf16(lp + "mlp.down_proj.weight", {hidden, inter}, 0.05);
+
+  const fs::path tok_path = tmp.dir / "tokenizer.json";
+  {
+    std::ofstream tf(tok_path);
+    tf << make_minimal_tokenizer_json();
+  }
+  const fs::path text_only_p = tmp.dir / "text_only.safetensors";
+  {
+    std::vector<std::pair<std::string, tela::TensorView>> tv;
+    for (const T& t : store) tv.push_back({t.name, tela::TensorView{t.dtype, t.shape, t.bytes.data(), t.bytes.size()}});
+    tela::write_safetensors(text_only_p, tv);
+  }
+
+  // Append model.visual.* tensors for multimodal checkpoint.
+  const std::string vp = "model.visual.";
+  push_bf16(vp + "patch_embed.proj.weight", {v_hidden, 3, v_tpatch, v_patch, v_patch}, 0.02);
+  push_bf16(vp + "patch_embed.proj.bias", {v_hidden}, 0.01);
+  push_bf16(vp + "pos_embed.weight", {v_pos_grid * v_pos_grid, v_hidden}, 0.05);
+  for (int b = 0; b < v_depth; ++b) {
+    const std::string bp = vp + "blocks." + std::to_string(b) + ".";
+    push_bf16(bp + "norm1.weight", {v_hidden}, 0.1);
+    push_bf16(bp + "norm1.bias", {v_hidden}, 0.01);
+    push_bf16(bp + "norm2.weight", {v_hidden}, 0.1);
+    push_bf16(bp + "norm2.bias", {v_hidden}, 0.01);
+    push_i8_linear(bp + "attn.qkv", 3 * v_hidden, v_hidden, 0.005f);
+    push_i8_linear(bp + "attn.proj", v_hidden, v_hidden, 0.005f);
+    push_i8_linear(bp + "mlp.linear_fc1", v_ffn, v_hidden, 0.005f);
+    push_i8_linear(bp + "mlp.linear_fc2", v_hidden, v_ffn, 0.005f);
+  }
+  push_bf16(vp + "merger.norm.weight", {v_hidden}, 0.1);
+  push_bf16(vp + "merger.norm.bias", {v_hidden}, 0.01);
+  push_bf16(vp + "merger.linear_fc1.weight", {v_merged_cols, v_merged_cols}, 0.02);
+  push_bf16(vp + "merger.linear_fc1.bias", {v_merged_cols}, 0.01);
+  push_bf16(vp + "merger.linear_fc2.weight", {hidden, v_merged_cols}, 0.02);
+  push_bf16(vp + "merger.linear_fc2.bias", {hidden}, 0.01);
+
+  const fs::path vis_p = tmp.dir / "with_vision.safetensors";
+  {
+    std::vector<std::pair<std::string, tela::TensorView>> tv;
+    for (const T& t : store) tv.push_back({t.name, tela::TensorView{t.dtype, t.shape, t.bytes.data(), t.bytes.size()}});
+    tela::write_safetensors(vis_p, tv);
+  }
+
+  const std::vector<std::int32_t> ids = {1, 2, 3, 3, 3, 3, 4, 5};
+  const std::vector<std::int32_t> pos_t = {0, 1, 2, 2, 2, 2, 4, 5};
+  const std::vector<std::int32_t> pos_h = {0, 1, 2, 2, 3, 3, 4, 5};
+  const std::vector<std::int32_t> pos_w = {0, 1, 2, 3, 2, 3, 4, 5};
+  const std::array<int, 1> tap0 = {0};
+  std::vector<std::uint8_t> img_a(64u * 64u * 3u, 40u);
+  std::vector<std::uint8_t> img_b(64u * 64u * 3u, 220u);
+
+  // Fail-fast on text-only checkpoint when image refs are provided.
+  {
+    auto enc_txt = tela::qwen35::Encoder::open(text_only_p, tok_path);
+    TELA_TEST_CHECK(!enc_txt->has_vision());
+    const std::array<tela::qwen35::ImageRef, 1> imgs = {{{img_a.data(), 64, 64, 2, 4, 4}}};
+    tela::qwen35::EncodeRequest er{};
+    er.ids = ids;
+    er.tap_layers = tap0;
+    er.images = imgs;
+    er.pos_t = pos_t;
+    er.pos_h = pos_h;
+    er.pos_w = pos_w;
+    const std::string err = ::check::error_of([&] { (void)enc_txt->encode(er, ctx.stream.get()); });
+    TELA_TEST_CHECK(err.find("model.visual") != std::string::npos);
+  }
+
+  // Vision + 3D M-RoPE encode & zero-leak eviction check.
+  {
+    auto enc = tela::qwen35::Encoder::open(vis_p, tok_path);
+    TELA_TEST_CHECK(enc->has_vision());
+    TELA_TEST_EQ(enc->config().vision.depth, v_depth);
+    TELA_TEST_EQ(enc->config().vision.heads, v_heads);
+    TELA_TEST_EQ(enc->config().vision.head_dim, 72);
+    TELA_TEST_EQ(enc->config().vision.pos_grid, v_pos_grid);
+
+    const std::array<tela::qwen35::ImageRef, 1> imgs_a = {{{img_a.data(), 64, 64, 2, 4, 4}}};
+    const std::array<tela::qwen35::ImageRef, 1> imgs_b = {{{img_b.data(), 64, 64, 2, 4, 4}}};
+    tela::qwen35::EncodeRequest er_a{ids, tap0, false, imgs_a, pos_t, pos_h, pos_w};
+    tela::qwen35::EncodeRequest er_b{ids, tap0, false, imgs_b, pos_t, pos_h, pos_w};
+
+    // Warm up once, then measure steady-state zero-leak eviction.
+    const auto out_a = enc->encode(er_a, ctx.stream.get());
+    enc->evict();
+    VramScope vram;
+    const auto out_b = enc->encode(er_b, ctx.stream.get());
+    enc->evict();
+    TELA_TEST_EQ(enc->vram_bytes(), 0u);
+    vram.check_clean("mini_qwen35_vision_eviction");
+
+    TELA_TEST_EQ(out_a.tokens, static_cast<int>(ids.size()));
+    TELA_TEST_EQ(out_b.tokens, static_cast<int>(ids.size()));
+    for (__nv_bfloat16 v : out_a.taps[0]) TELA_TEST_CHECK(std::isfinite(__bfloat162float(v)));
+    for (__nv_bfloat16 v : out_b.taps[0]) TELA_TEST_CHECK(std::isfinite(__bfloat162float(v)));
+    std::vector<double> ref_a(out_a.taps[0].size());
+    for (std::size_t i = 0; i < ref_a.size(); ++i) ref_a[i] = to_f64(out_a.taps[0][i]);
+    const double diff_ab = rel_l2(out_b.taps[0], ref_a);
+    std::printf("mini_qwen35 vision + 3D M-RoPE: img_a vs img_b rel_l2=%.4f\n", diff_ab);
+    TELA_TEST_CHECK(diff_ab > 0.01);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1033,5 +1280,6 @@ int main() {
     test_qwen35_ops_oracle(ctx);
     test_mini_qwen35_encoder_and_eviction(ctx);
     test_qwen35_nonsquare_exl3_and_scalar_int8_plan();
+    test_mini_qwen35_vision_and_mrope(ctx);
   });
 }

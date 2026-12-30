@@ -3,6 +3,7 @@
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "lora/types.h"
+#include "models/common/fit.h"
 #include "models/common/quant_meta.h"
 #include "models/magi2/config.h"
 #include "models/magi2/names.h"
@@ -64,6 +65,9 @@ std::string build_qwen35_bpe_json() {
        nlohmann::json::array({
            {{"id", 258}, {"content", "<|im_start|>"}, {"special", true}},
            {{"id", 259}, {"content", "<|im_end|>"}, {"special", true}},
+           {{"id", 260}, {"content", "<|vision_start|>"}, {"special", true}},
+           {{"id", 261}, {"content", "<|vision_end|>"}, {"special", true}},
+           {{"id", 262}, {"content", "<|image_pad|>"}, {"special", true}},
        })},
       {"normalizer", nullptr},
       {"pre_tokenizer",
@@ -759,6 +763,148 @@ void test_sidecarless_2d_router_and_override(const fs::path& dir) {
   std::printf("PASS magi2_host_spec: sidecar-less 2D router + config_json override ok\n");
 }
 
+void test_ref2v_prep_multimodal_prompt_and_perm() {
+  // 1. prepare_reference_image: all 14 exact aspect buckets + cell-aligned black pad + error guards.
+  static constexpr std::array<std::pair<int, int>, 14> k_buckets = {{
+      {1024, 1024}, {1200, 896}, {896, 1200}, {1248, 832}, {832, 1248}, {1360, 768}, {768, 1360},
+      {1440, 720},  {720, 1440}, {1568, 672}, {1776, 592}, {592, 1776}, {2048, 512}, {512, 2048},
+  }};
+  for (const auto [bw, bh] : k_buckets) {
+    // Feed a smaller image with exact bucket aspect ratio (1/8 scale) and verify exact bucket selection.
+    const int sw = bw / 8;
+    const int sh = bh / 8;
+    const std::vector<std::uint8_t> solid(static_cast<std::size_t>(sw) * static_cast<std::size_t>(sh) * 3u, 180u);
+    const vae::PreparedRefImage prep = vae::prepare_reference_image(solid.data(), sw, sh);
+    check::require(prep.width == bw && prep.height == bh, "bucket mismatch for exact aspect ratio");
+    check::require(prep.left == 0 && prep.top == 0 && prep.content_width == bw && prep.content_height == bh,
+                   "exact aspect ratio must fill full bucket without pad");
+    check::require(prep.rgb.size() == static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh) * 3u,
+                   "prepared RGB byte size mismatch");
+    check::require(prep.rgb[0] == 180u && prep.rgb.back() == 180u, "solid fill color mismatch");
+  }
+
+  // Off-aspect portrait 1122x1402 (4:5 = 0.800) -> nearest bucket (896, 1200) (0.747), padded vertically to 16px cells.
+  {
+    const int sw = 112;
+    const int sh = 140;
+    const std::vector<std::uint8_t> solid(static_cast<std::size_t>(sw) * static_cast<std::size_t>(sh) * 3u, 200u);
+    const vae::PreparedRefImage prep = vae::prepare_reference_image(solid.data(), sw, sh);
+    // fit_w = 896, fit_h = round(140/112 * 896) = 1120 -> pad_h = 80 -> top = cell_pad(40)=48, bottom=48 -> dst_h = 1104.
+    check::require(prep.width == 896 && prep.height == 1200, "4:5 must pick 896x1200 bucket");
+    check::require(prep.left == 0 && prep.top == 48 && prep.content_width == 896 && prep.content_height == 1104,
+                   "16px cell-aligned vertical pad mismatch");
+    check::require((prep.left % 16) == 0 && (prep.top % 16) == 0 && (prep.content_width % 16) == 0 &&
+                       (prep.content_height % 16) == 0,
+                   "cell-aligned pad/content must sit on 16px grid");
+    // Top border (row 0) and bottom border (row 1199) must be exact RGB (0,0,0); center must be ~200.
+    check::require(prep.rgb[0] == 0u && prep.rgb[1] == 0u && prep.rgb[2] == 0u, "top pad must be black");
+    const std::size_t bot_off = (std::size_t(1199) * 896u + 448u) * 3u;
+    check::require(prep.rgb[bot_off] == 0u && prep.rgb[bot_off + 1] == 0u && prep.rgb[bot_off + 2] == 0u,
+                   "bottom pad must be black");
+    const std::size_t mid_off = (std::size_t(600) * 896u + 448u) * 3u;
+    check::require(prep.rgb[mid_off] == 200u && prep.rgb[mid_off + 1] == 200u && prep.rgb[mid_off + 2] == 200u,
+                   "center content must preserve pixels");
+  }
+  check::require(!check::error_of([] { (void)vae::prepare_reference_image(nullptr, 64, 64); }).empty(),
+                 "null rgb must throw");
+
+  // 2. smart_resize_pixels (Qwen3.5 limits: 65536 .. 16777216, factor 32).
+  {
+    const auto [hb1, wb1] = vae::smart_resize_pixels(1402, 1122);
+    check::require(hb1 == 1408 && wb1 == 1120 && (hb1 % 32) == 0 && (wb1 % 32) == 0,
+                   "smart_resize_pixels(1402, 1122) mismatch");
+    const auto [hb2, wb2] = vae::smart_resize_pixels(64, 64);
+    check::require(hb2 * wb2 >= 65536 && (hb2 % 32) == 0 && (wb2 % 32) == 0,
+                   "smart_resize_pixels tiny image must upscale to >= 65536 px");
+    const auto [hb3, wb3] = vae::smart_resize_pixels(8000, 8000);
+    check::require(double(hb3) * double(wb3) <= 16777216.0 && (hb3 % 32) == 0 && (wb3 % 32) == 0,
+                   "smart_resize_pixels huge image must downscale to <= 16777216 px");
+  }
+
+  // 3. tokenize_multimodal_prompt: <|vision_start|> + mh*mw <|image_pad|> + <|vision_end|> + 3D M-RoPE positions.
+  {
+    const seppia::text::Tokenizer tok = seppia::text::Tokenizer::from_json(build_qwen35_bpe_json());
+    const std::array<m2::RefSlot, 3> slots = {{
+        {m2::RefKind::image, 6, 4},   // mh=3, mw=2 -> 6 image_pad tokens, max(1,3,2)=3
+        {m2::RefKind::audio, 0, 0},   // audio placeholder text
+        {m2::RefKind::image, 4, 8},   // mh=2, mw=4 -> 8 image_pad tokens, max(1,2,4)=4
+    }};
+    const m2::TokenizedPrompt tp = m2::tokenize_multimodal_prompt(tok, "\nab", slots, 2);
+    check::require(tp.vision_spans.size() == 2, "expected 2 vision spans");
+    check::require(tp.pos_t.size() == tp.ids.size() && tp.pos_h.size() == tp.ids.size() &&
+                       tp.pos_w.size() == tp.ids.size(),
+                   "3D M-RoPE position vector lengths must match ids");
+
+    // Verify BPE split preserved on User Prompt:\n + prompt ("\nab")
+    check::require(tp.ids[tp.prompt_start - 1] == static_cast<std::int32_t>('\n'), "unmerged delim before prompt");
+    check::require(tp.ids[tp.prompt_start] == static_cast<std::int32_t>('\n') && tp.ids[tp.prompt_start + 1] == 257,
+                   "unmerged prompt tokens after User Prompt:\\n");
+
+    // Span 0: grid=(6,4) -> mh=3, mw=2 -> 6 tokens of id 262 surrounded by 260 / 261.
+    const m2::VisionSpan& s0 = tp.vision_spans[0];
+    check::require(s0.image_index == 0 && s0.grid_h == 6 && s0.grid_w == 4, "span 0 metadata mismatch");
+    check::require(tp.ids[static_cast<std::size_t>(s0.token_offset - 1)] == 260, "span 0 missing <|vision_start|>");
+    check::require(tp.ids[static_cast<std::size_t>(s0.token_offset + 6)] == 261, "span 0 missing <|vision_end|>");
+    const std::int32_t p0 = tp.pos_t[static_cast<std::size_t>(s0.token_offset - 1)] + 1;
+    check::require(tp.pos_h[static_cast<std::size_t>(s0.token_offset - 1)] == p0 - 1 &&
+                       tp.pos_w[static_cast<std::size_t>(s0.token_offset - 1)] == p0 - 1,
+                   "<|vision_start|> must have 1D text position p0-1");
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 2; ++c) {
+        const std::size_t idx = static_cast<std::size_t>(s0.token_offset + r * 2 + c);
+        check::require(tp.ids[idx] == 262, "span 0 token must be <|image_pad|>");
+        check::require(tp.pos_t[idx] == p0 && tp.pos_h[idx] == p0 + r && tp.pos_w[idx] == p0 + c,
+                       "span 0 3D M-RoPE position mismatch");
+      }
+    }
+    const std::size_t after0 = static_cast<std::size_t>(s0.token_offset + 6);
+    check::require(tp.pos_t[after0] == p0 + 3 && tp.pos_h[after0] == p0 + 3 && tp.pos_w[after0] == p0 + 3,
+                   "<|vision_end|> after span 0 must advance by max(1, mh, mw) = 3");
+
+    // Span 1: grid=(4,8) -> mh=2, mw=4 -> 8 tokens, advances by max(1, 2, 4) = 4.
+    const m2::VisionSpan& s1 = tp.vision_spans[1];
+    check::require(s1.image_index == 1 && s1.grid_h == 4 && s1.grid_w == 8, "span 1 metadata mismatch");
+    const std::int32_t p1 = tp.pos_t[static_cast<std::size_t>(s1.token_offset - 1)] + 1;
+    for (int r = 0; r < 2; ++r) {
+      for (int c = 0; c < 4; ++c) {
+        const std::size_t idx = static_cast<std::size_t>(s1.token_offset + r * 4 + c);
+        check::require(tp.ids[idx] == 262, "span 1 token must be <|image_pad|>");
+        check::require(tp.pos_t[idx] == p1 && tp.pos_h[idx] == p1 + r && tp.pos_w[idx] == p1 + c,
+                       "span 1 3D M-RoPE position mismatch");
+      }
+    }
+    const std::size_t after1 = static_cast<std::size_t>(s1.token_offset + 8);
+    check::require(tp.pos_t[after1] == p1 + 4 && tp.pos_h[after1] == p1 + 4 && tp.pos_w[after1] == p1 + 4,
+                   "<|vision_end|> after span 1 must advance by max(1, mh, mw) = 4");
+  }
+
+  // 4. build_modality_perm: exact bijection + R2V modality-sort mapping.
+  {
+    const int V = 12, A = 5, L = 7, RA = 3, R = 9;
+    const m2::ModalityPerm mp = m2::build_modality_perm(V, A, L, RA, R);
+    check::require(mp.total_rows == V + A + L + RA + R, "total_rows mismatch");
+    check::require(mp.sizes == std::array<int, 3>{V + R, A + RA, L}, "modality sizes mismatch");
+    for (int i = 0; i < mp.total_rows; ++i) {
+      const int s = mp.perm[static_cast<std::size_t>(i)];
+      check::require(s >= 0 && s < mp.total_rows, "perm out of range");
+      check::require(mp.inv_perm[static_cast<std::size_t>(s)] == i, "inv_perm(perm(i)) != i");
+      const int m = mp.inv_perm[static_cast<std::size_t>(i)];
+      check::require(mp.perm[static_cast<std::size_t>(m)] == i, "perm(inv_perm(i)) != i");
+    }
+    // Check exact block boundaries:
+    for (int i = 0; i < V; ++i) check::require(mp.perm[static_cast<std::size_t>(i)] == i, "mod0 main video");
+    for (int i = 0; i < R; ++i)
+      check::require(mp.perm[static_cast<std::size_t>(V + i)] == V + A + L + RA + i, "mod0 ref visual");
+    for (int i = 0; i < A; ++i)
+      check::require(mp.perm[static_cast<std::size_t>(V + R + i)] == V + i, "mod1 main audio");
+    for (int i = 0; i < RA; ++i)
+      check::require(mp.perm[static_cast<std::size_t>(V + R + A + i)] == V + A + L + i, "mod1 ref audio");
+    for (int i = 0; i < L; ++i)
+      check::require(mp.perm[static_cast<std::size_t>(V + R + A + RA + i)] == V + A + i, "mod2 text");
+  }
+  std::printf("PASS magi2_host_spec: prepare_reference_image + smart_resize + multimodal prompt + perm ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -771,5 +917,6 @@ int main() {
     test_options_and_ear_vae_fuzz(tmp.dir);
     test_quant_policy_hessian_and_atomic_commit(tmp.dir);
     test_sidecarless_2d_router_and_override(tmp.dir);
+    test_ref2v_prep_multimodal_prompt_and_perm();
   });
 }

@@ -10,6 +10,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
+#include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "lora/lora.h"
@@ -63,6 +64,7 @@ struct FamilyExtras {
   fs::path audio_vae;
   fs::path audio_latent_stats;
   fs::path dit_config;
+  fs::path first_frame;
   float shift = 7.0f;
   float audio_shift = 3.0f;
   float fps = 25.0f;
@@ -76,12 +78,13 @@ struct FamilyExtras {
   float spark_topk = 0.25f;
 };
 
-constexpr std::array<engine::OptionDef, 14> k_family_options = {{
+constexpr std::array<engine::OptionDef, 15> k_family_options = {{
     {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
     {"turbo-vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
     {"audio-vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
     {"audio-latent-stats", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
     {"dit-config", engine::OptionKind::host_path, engine::HttpMode::deny},
+    {"first-frame", engine::OptionKind::media_input, engine::HttpMode::upload_only, engine::OptionRole::first_frame},
     {"shift", engine::OptionKind::number, engine::HttpMode::allow},
     {"audio-shift", engine::OptionKind::number, engine::HttpMode::allow},
     {"fps", engine::OptionKind::number, engine::HttpMode::allow},
@@ -109,6 +112,8 @@ FamilyExtras parse_extras(const engine::Options& opts) {
       ex.audio_latent_stats = parse::path_from_utf8(val);
     } else if (key == "dit-config") {
       ex.dit_config = parse::path_from_utf8(val);
+    } else if (key == "first-frame") {
+      ex.first_frame = parse::path_from_utf8(val);
     } else if (key == "shift") {
       ex.shift = parse::number<float>("shift", val, val);
     } else if (key == "audio-shift") {
@@ -498,6 +503,42 @@ class Magi2Pipeline final : public engine::Pipeline {
     const auto t_enc0 = Clock::now();
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_START, 0, 1);
 
+    constexpr int k_max_ref_images = 50;
+    std::vector<tela_picture> ref_pics;
+    if (in.sheets != nullptr && in.sheet_count > 0) {
+      if (in.sheet_count > k_max_ref_images) {
+        throw parse::ValidationError(
+            "magi2: supports at most " + std::to_string(k_max_ref_images) + " reference images, got " +
+                std::to_string(in.sheet_count),
+            "ref");
+      }
+      ref_pics.reserve(static_cast<std::size_t>(in.sheet_count));
+      for (int i = 0; i < in.sheet_count; ++i) {
+        const tela_picture& pic = in.sheets[i];
+        TELA_CHECK(pic.rgb != nullptr && pic.width > 0 && pic.height > 0,
+                   "magi2: invalid reference image at slot " + std::to_string(i));
+        ref_pics.push_back(pic);
+      }
+    }
+
+    engine::Picture first_frame_file_pic{};
+    const std::uint8_t* i2v_rgb = nullptr;
+    int i2v_w = 0;
+    int i2v_h = 0;
+    if (!extras_.first_frame.empty()) {
+      engine::check_file(extras_.first_frame, "first_frame");
+      first_frame_file_pic = engine::read_picture(extras_.first_frame);
+      i2v_rgb = first_frame_file_pic.rgb.data();
+      i2v_w = first_frame_file_pic.width;
+      i2v_h = first_frame_file_pic.height;
+    } else if (in.sheet_count == 0 && in.sheet != nullptr && in.sheet_width > 0 && in.sheet_height > 0) {
+      i2v_rgb = in.sheet;
+      i2v_w = in.sheet_width;
+      i2v_h = in.sheet_height;
+    }
+    const bool has_i2v = (i2v_rgb != nullptr && i2v_w > 0 && i2v_h > 0);
+    const bool has_refs = !ref_pics.empty();
+
     std::vector<__nv_bfloat16> text_feats_h;
     int l_text = 0;
     {
@@ -510,13 +551,44 @@ class Magi2Pipeline final : public engine::Pipeline {
       TELA_CHECK(text_enc_->tokenizer() != nullptr, "magi2: Qwen3.5 encoder has no tokenizer");
       const std::string raw_prompt = in.prompt ? std::string(in.prompt) : std::string{};
       const std::string formatted = format_text(raw_prompt);
-      const TokenizedPrompt tok = tokenize_prompt(*text_enc_->tokenizer(), formatted);
       const int tap_layer = std::min(k_qwen35_feature_layer, text_enc_->default_feature_layer());
       const std::array<int, 1> taps = {tap_layer};
       qwen35::EncodeRequest er{};
-      er.ids = tok.ids;
       er.tap_layers = taps;
       er.apply_final_norm = false;
+
+      TokenizedPrompt tok{};
+      std::vector<qwen35::ImageRef> qimgs;
+      if (has_refs) {
+        if (!text_enc_->has_vision()) {
+          throw parse::ValidationError(
+              "magi2: --ref image references require a Qwen3.5 safetensors checkpoint containing model.visual.* "
+              "weights (e.g. qwen3.5_27b_w4a8_int.safetensors); the loaded text encoder has no vision tower",
+              "text_encoder");
+        }
+        const qwen35::VisionConfig& vc = text_enc_->config().vision;
+        std::vector<RefSlot> ref_slots;
+        ref_slots.reserve(ref_pics.size());
+        for (const tela_picture& pic : ref_pics) {
+          const auto [hb, wb] = vae::smart_resize_pixels(pic.height, pic.width, vc.patch_size, vc.spatial_merge);
+          ref_slots.push_back(RefSlot{RefKind::image, hb / vc.patch_size, wb / vc.patch_size});
+        }
+        tok = tokenize_multimodal_prompt(*text_enc_->tokenizer(), formatted, ref_slots, vc.spatial_merge);
+        qimgs.reserve(tok.vision_spans.size());
+        for (const VisionSpan& sp : tok.vision_spans) {
+          const tela_picture& pic = ref_pics[static_cast<std::size_t>(sp.image_index)];
+          qimgs.push_back(qwen35::ImageRef{pic.rgb, pic.width, pic.height, sp.token_offset, sp.grid_h, sp.grid_w});
+        }
+        er.ids = tok.ids;
+        er.images = qimgs;
+        er.pos_t = tok.pos_t;
+        er.pos_h = tok.pos_h;
+        er.pos_w = tok.pos_w;
+      } else {
+        tok = tokenize_prompt(*text_enc_->tokenizer(), formatted);
+        er.ids = tok.ids;
+      }
+
       const qwen35::EncodeResult enc_res = text_enc_->encode(er, stream);
       TELA_CHECK(!enc_res.taps.empty() && enc_res.hidden == cfg_.text_in_channels,
                  "magi2: unexpected Qwen3.5 feature hidden dimension");
@@ -527,37 +599,83 @@ class Magi2Pipeline final : public engine::Pipeline {
       text_enc_->evict();
     }
 
-    const bool has_i2v = (in.sheet != nullptr && in.sheet_width > 0 && in.sheet_height > 0);
     std::vector<float> first_frame_lat_h;
-    if (has_i2v) {
+    std::vector<float> ref_vid_rows_h;
+    RefCoordSpecs ref_specs{};
+    if (has_i2v || has_refs) {
       if (extras_.video_vae.empty()) {
-        throw parse::ValidationError("magi2: I2V requires --video-vae for first-frame encoding", "video-vae");
-      }
-      const std::vector<std::uint8_t> fitted = vae::fit_cover(in.sheet, in.sheet_width, in.sheet_height, req.width, req.height);
-      const std::size_t hw = static_cast<std::size_t>(req.width) * static_cast<std::size_t>(req.height);
-      std::vector<float> rgb_chw(3u * hw);
-      for (std::size_t i = 0; i < hw; ++i) {
-        for (int ch = 0; ch < 3; ++ch) {
-          const float norm_v = 2.0f * (static_cast<float>(fitted[i * 3u + static_cast<std::size_t>(ch)]) / 255.0f) - 1.0f;
-          rgb_chw[static_cast<std::size_t>(ch) * hw + i] = bf16::to_f32(bf16::from_f32(norm_v));
-        }
+        throw parse::ValidationError(
+            has_refs ? "magi2: R2V --ref requires --video-vae for reference image encoding"
+                     : "magi2: I2V requires --video-vae for first-frame encoding",
+            "video-vae");
       }
       auto enc_vae = wan_vae::Encoder::load(extras_.video_vae, stream);
-      const std::size_t rgb_bytes = rgb_chw.size() * sizeof(float);
-      const std::size_t lat1_elems = static_cast<std::size_t>(cfg_.video_in_channels) * lat_h * lat_w;
-      const std::size_t lat1_bytes = lat1_elems * sizeof(float);
-      const std::size_t vae_ws = enc_vae->frame_scratch_bytes(req.height, req.width);
-      prepare_arena(codec_arena_, checked::round_up(rgb_bytes, 256u) + checked::round_up(lat1_bytes, 256u) +
-                                      checked::round_up(vae_ws, 256u));
-      auto* d_rgb = reinterpret_cast<float*>(codec_arena_.at(0));
-      auto* d_lat1 = reinterpret_cast<float*>(codec_arena_.at(checked::round_up(rgb_bytes, 256u)));
-      void* d_ws = codec_arena_.at(checked::round_up(rgb_bytes, 256u) + checked::round_up(lat1_bytes, 256u));
-      PinnedUploader stage("magi2_i2v_stage");
-      stage.upload(d_rgb, rgb_chw.data(), rgb_bytes, stream);
-      nn::Ctx vctx = nn::Ctx::over(d_ws, vae_ws, stream);
-      enc_vae->encode_frame(vctx, d_rgb, req.height, req.width, d_lat1, stream);
-      first_frame_lat_h.resize(lat1_elems);
-      stage.download(first_frame_lat_h.data(), d_lat1, lat1_bytes, stream);
+      PinnedUploader stage("magi2_vae_enc_stage");
+
+      auto encode_one_frame = [&](const std::vector<float>& rgb_chw, int h, int w) -> std::vector<float> {
+        const int enc_tile = std::max(h, w);
+        const std::size_t rgb_bytes = rgb_chw.size() * sizeof(float);
+        const std::size_t lh = static_cast<std::size_t>(h / k_vae_spatial_stride);
+        const std::size_t lw = static_cast<std::size_t>(w / k_vae_spatial_stride);
+        const std::size_t lat1_elems = static_cast<std::size_t>(cfg_.video_in_channels) * lh * lw;
+        const std::size_t lat1_bytes = lat1_elems * sizeof(float);
+        const std::size_t vae_ws = enc_vae->frame_scratch_bytes(h, w, enc_tile);
+        const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
+        const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat1_bytes, 256u));
+        prepare_arena(codec_arena_, checked::add(o_ws, checked::round_up(vae_ws, 256u)));
+        auto* d_rgb = reinterpret_cast<float*>(codec_arena_.at(0));
+        auto* d_lat1 = reinterpret_cast<float*>(codec_arena_.at(o_lat));
+        void* d_ws = codec_arena_.at(o_ws);
+        stage.upload(d_rgb, rgb_chw.data(), rgb_bytes, stream);
+        nn::Ctx vctx = nn::Ctx::over(d_ws, vae_ws, stream);
+        enc_vae->encode_frame(vctx, d_rgb, h, w, d_lat1, stream, enc_tile);
+        std::vector<float> out(lat1_elems);
+        stage.download(out.data(), d_lat1, lat1_bytes, stream);
+        return out;
+      };
+
+      if (has_i2v) {
+        const std::vector<std::uint8_t> fitted = vae::fit_cover(i2v_rgb, i2v_w, i2v_h, req.width, req.height);
+        const std::size_t hw = static_cast<std::size_t>(req.width) * static_cast<std::size_t>(req.height);
+        std::vector<float> rgb_chw(3u * hw);
+        for (std::size_t i = 0; i < hw; ++i) {
+          for (int ch = 0; ch < 3; ++ch) {
+            const float norm_v =
+                2.0f * (static_cast<float>(fitted[i * 3u + static_cast<std::size_t>(ch)]) / 255.0f) - 1.0f;
+            rgb_chw[static_cast<std::size_t>(ch) * hw + i] = bf16::to_f32(bf16::from_f32(norm_v));
+          }
+        }
+        first_frame_lat_h = encode_one_frame(rgb_chw, req.height, req.width);
+      }
+
+      if (has_refs) {
+        ref_specs.image_hw.reserve(ref_pics.size());
+        for (const tela_picture& pic : ref_pics) {
+          const vae::PreparedRefImage prep = vae::prepare_reference_image(pic.rgb, pic.width, pic.height);
+          const std::size_t hw = static_cast<std::size_t>(prep.width) * static_cast<std::size_t>(prep.height);
+          std::vector<float> rgb_chw(3u * hw);
+          for (std::size_t i = 0; i < hw; ++i) {
+            for (int ch = 0; ch < 3; ++ch) {
+              rgb_chw[static_cast<std::size_t>(ch) * hw + i] =
+                  static_cast<float>(prep.rgb[i * 3u + static_cast<std::size_t>(ch)]) / 127.5f - 1.0f;
+            }
+          }
+          const std::vector<float> lat_chw = encode_one_frame(rgb_chw, prep.height, prep.width);
+          const int ref_h = prep.height / k_vae_spatial_stride;
+          const int ref_w = prep.width / k_vae_spatial_stride;
+          const std::size_t ref_hw = static_cast<std::size_t>(ref_h) * static_cast<std::size_t>(ref_w);
+          const int c_dim = cfg_.video_in_channels;
+          const std::size_t base_row = ref_vid_rows_h.size();
+          ref_vid_rows_h.resize(base_row + ref_hw * static_cast<std::size_t>(c_dim));
+          for (std::size_t p = 0; p < ref_hw; ++p) {
+            float* dst_row = ref_vid_rows_h.data() + base_row + p * static_cast<std::size_t>(c_dim);
+            for (int ch = 0; ch < c_dim; ++ch) {
+              dst_row[ch] = lat_chw[static_cast<std::size_t>(ch) * ref_hw + p];
+            }
+          }
+          ref_specs.image_hw.push_back({ref_h, ref_w});
+        }
+      }
       enc_vae->free_vram(stream);
       codec_arena_.release();
     }
@@ -566,15 +684,19 @@ class Magi2Pipeline final : public engine::Pipeline {
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 1, 1);
 
     const auto t_sample0 = Clock::now();
-    const int total_rows = n_video + n_audio + l_text;
-    const std::array<int, 3> sizes = {n_video, n_audio, l_text};
+    const int n_ref_video =
+        static_cast<int>(ref_vid_rows_h.size() / static_cast<std::size_t>(cfg_.video_in_channels));
+    const ModalityPerm mperm = build_modality_perm(n_video, n_audio, l_text, 0, n_ref_video);
+    const int total_rows = mperm.total_rows;
+    const std::array<int, 3> sizes = mperm.sizes;
 
     const std::vector<RopeCoord> coords_h =
-        build_multimodal_coords({lat_t, lat_h, lat_w}, req.fps, n_audio, l_text);
-    std::vector<std::int32_t> perm_h(static_cast<std::size_t>(total_rows));
-    for (int i = 0; i < total_rows; ++i) perm_h[static_cast<std::size_t>(i)] = i;
+        build_multimodal_coords({lat_t, lat_h, lat_w}, req.fps, n_audio, l_text, ref_specs);
+    TELA_CHECK(static_cast<int>(coords_h.size()) == total_rows, "magi2: multimodal coords row count mismatch");
 
     const std::size_t vid_elems = static_cast<std::size_t>(cfg_.video_in_channels) * static_cast<std::size_t>(n_video);
+    const std::size_t vid_all_elems =
+        static_cast<std::size_t>(cfg_.video_in_channels) * static_cast<std::size_t>(n_video + n_ref_video);
     const std::size_t aud_elems = static_cast<std::size_t>(n_audio) * static_cast<std::size_t>(cfg_.audio_in_channels);
     const std::vector<float> init_vid_h = sample_standard_normal(vid_elems, stream_seed(req.seed, "base_video"));
     const std::vector<float> init_aud_h = sample_standard_normal(aud_elems, stream_seed(req.seed, "base_audio"));
@@ -587,15 +709,16 @@ class Magi2Pipeline final : public engine::Pipeline {
       return cur;
     };
     const std::size_t o_vid_lat = take(vid_elems * sizeof(float));
-    const std::size_t o_vid_rows = take(vid_elems * sizeof(float));
-    const std::size_t o_v_vid_rows = take(vid_elems * sizeof(float));
+    const std::size_t o_vid_rows = take(vid_all_elems * sizeof(float));
+    const std::size_t o_v_vid_rows = take(vid_all_elems * sizeof(float));
     const std::size_t o_v_vid_lat = take(vid_elems * sizeof(float));
     const std::size_t o_aud_lat = take(aud_elems * sizeof(float));
     const std::size_t o_v_aud = take(aud_elems * sizeof(float));
     const std::size_t o_text = take(text_feats_h.size() * sizeof(__nv_bfloat16));
     const std::size_t o_coords = take(coords_h.size() * sizeof(RopeCoord));
     const std::size_t o_raw_t = take(static_cast<std::size_t>(total_rows) * sizeof(float));
-    const std::size_t o_perm = take(perm_h.size() * sizeof(std::int32_t));
+    const std::size_t o_perm = take(mperm.perm.size() * sizeof(std::int32_t));
+    const std::size_t o_inv_perm = take(mperm.inv_perm.size() * sizeof(std::int32_t));
     const std::size_t o_first = take(has_i2v ? (first_frame_lat_h.size() * sizeof(float)) : 0u);
     prepare_arena(step_arena_, checked::round_up(off, 256u));
 
@@ -609,16 +732,21 @@ class Magi2Pipeline final : public engine::Pipeline {
     auto* d_coords = reinterpret_cast<float*>(step_arena_.at(o_coords));
     auto* d_raw_t = reinterpret_cast<float*>(step_arena_.at(o_raw_t));
     auto* d_perm = reinterpret_cast<std::int32_t*>(step_arena_.at(o_perm));
+    auto* d_inv_perm = reinterpret_cast<std::int32_t*>(step_arena_.at(o_inv_perm));
     auto* d_first = has_i2v ? reinterpret_cast<float*>(step_arena_.at(o_first)) : nullptr;
 
     PinnedUploader stage("magi2_step_stage");
     stage.upload(d_vid_lat, init_vid_h.data(), vid_elems * sizeof(float), stream);
     stage.upload(d_aud_lat, init_aud_h.data(), aud_elems * sizeof(float), stream);
+    if (!ref_vid_rows_h.empty()) {
+      stage.upload(d_vid_rows + vid_elems, ref_vid_rows_h.data(), ref_vid_rows_h.size() * sizeof(float), stream);
+    }
     if (!text_feats_h.empty()) {
       stage.upload(d_text, text_feats_h.data(), text_feats_h.size() * sizeof(__nv_bfloat16), stream);
     }
     stage.upload(d_coords, coords_h.data(), coords_h.size() * sizeof(RopeCoord), stream);
-    stage.upload(d_perm, perm_h.data(), perm_h.size() * sizeof(std::int32_t), stream);
+    stage.upload(d_perm, mperm.perm.data(), mperm.perm.size() * sizeof(std::int32_t), stream);
+    stage.upload(d_inv_perm, mperm.inv_perm.data(), mperm.inv_perm.size() * sizeof(std::int32_t), stream);
     if (has_i2v) {
       stage.upload(d_first, first_frame_lat_h.data(), first_frame_lat_h.size() * sizeof(float), stream);
     }
@@ -667,11 +795,12 @@ class Magi2Pipeline final : public engine::Pipeline {
     fwd.coords_f32 = d_coords;
     fwd.raw_t_f32 = d_raw_t;
     fwd.perm = d_perm;
-    fwd.inv_perm = d_perm;
+    fwd.inv_perm = d_inv_perm;
     fwd.video_out_f32 = d_v_vid_rows;
     fwd.audio_out_f32 = d_v_aud;
     fwd.total_rows = total_rows;
     fwd.valid_rows = total_rows;
+    fwd.main_video_rows = n_video;
     fwd.sizes = sizes;
     fwd.fps_mode = (req.fps == 25.0f) ? 25 : 12;
     fwd.spark_enabled = extras_.spark;
@@ -688,7 +817,7 @@ class Magi2Pipeline final : public engine::Pipeline {
         std::fill_n(raw_t_h.data() + static_cast<std::size_t>(t) * hw, hw, vt[static_cast<std::size_t>(t)]);
       }
       std::fill_n(raw_t_h.data() + n_video, n_audio, sched.audio_ts[static_cast<std::size_t>(step)]);
-      std::fill_n(raw_t_h.data() + n_video + n_audio, l_text, 0.0f);
+      std::fill_n(raw_t_h.data() + n_video + n_audio, total_rows - n_video - n_audio, 0.0f);
       stage.upload(d_raw_t, raw_t_h.data(), raw_t_h.size() * sizeof(float), stream);
 
       tela::magi2::ops::patchify_video(d_vid_lat, d_vid_rows, cfg_.video_in_channels, lat_t, lat_h, lat_w,

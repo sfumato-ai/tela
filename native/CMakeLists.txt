@@ -653,7 +653,7 @@ add_library(tela_qwen35 STATIC
   src/models/qwen35/qwen35.cpp
   src/models/qwen35/kernels/ops.cu
 )
-target_link_libraries(tela_qwen35 PUBLIC tela_seppia_text tela_seppia_kernels seppia_weights_cpu tela_common tela_kernels)
+target_link_libraries(tela_qwen35 PUBLIC tela_seppia_text tela_seppia_kernels seppia_weights_cpu tela_qwen3vl tela_common tela_kernels)
 target_include_directories(tela_qwen35 SYSTEM PRIVATE third_party)
 tela_apply_warnings(tela_qwen35)
 

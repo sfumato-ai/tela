@@ -55,6 +55,43 @@ struct RefCoordSpecs {
   std::vector<std::array<int, 3>> video_thw;
 };
 
+struct ModalityPerm {
+  std::vector<std::int32_t> perm;      // modality-sorted index -> sequence index
+  std::vector<std::int32_t> inv_perm;  // sequence index -> modality-sorted index
+  std::array<int, 3> sizes{};
+  int total_rows = 0;
+};
+
+inline ModalityPerm build_modality_perm(int n_video, int n_audio, int n_text, int n_ref_audio = 0,
+                                        int n_ref_visual = 0) {
+  if (n_video < 0 || n_audio < 0 || n_text < 0 || n_ref_audio < 0 || n_ref_visual < 0) {
+    throw std::invalid_argument("magi2 perm: negative modality token counts");
+  }
+  const int total = n_video + n_audio + n_text + n_ref_audio + n_ref_visual;
+  ModalityPerm out{};
+  out.total_rows = total;
+  out.sizes = {n_video + n_ref_visual, n_audio + n_ref_audio, n_text};
+  out.perm.resize(static_cast<std::size_t>(total));
+  out.inv_perm.resize(static_cast<std::size_t>(total));
+
+  const int seq_audio = n_video;
+  const int seq_text = seq_audio + n_audio;
+  const int seq_ref_audio = seq_text + n_text;
+  const int seq_ref_visual = seq_ref_audio + n_ref_audio;
+
+  int m = 0;
+  for (int i = 0; i < n_video; ++i) out.perm[static_cast<std::size_t>(m++)] = i;
+  for (int i = 0; i < n_ref_visual; ++i) out.perm[static_cast<std::size_t>(m++)] = seq_ref_visual + i;
+  for (int i = 0; i < n_audio; ++i) out.perm[static_cast<std::size_t>(m++)] = seq_audio + i;
+  for (int i = 0; i < n_ref_audio; ++i) out.perm[static_cast<std::size_t>(m++)] = seq_ref_audio + i;
+  for (int i = 0; i < n_text; ++i) out.perm[static_cast<std::size_t>(m++)] = seq_text + i;
+
+  for (int i = 0; i < total; ++i) {
+    out.inv_perm[static_cast<std::size_t>(out.perm[static_cast<std::size_t>(i)])] = i;
+  }
+  return out;
+}
+
 inline double snap_frames(double frames) noexcept {
   const double rounded = std::round(frames);
   return std::abs(frames - rounded) <= 1e-6 ? rounded : frames;

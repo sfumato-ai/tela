@@ -17,10 +17,27 @@ inline constexpr int k_qwen35_feature_dim = 5120;
 
 enum class RefKind : std::uint8_t { image, video, audio };
 
+struct RefSlot {
+  RefKind kind = RefKind::image;
+  int grid_h = 0;
+  int grid_w = 0;
+};
+
+struct VisionSpan {
+  int token_offset = 0;
+  int grid_h = 0;
+  int grid_w = 0;
+  int image_index = 0;
+};
+
 struct TokenizedPrompt {
   std::vector<std::int32_t> ids;
   std::size_t prompt_start = 0;
   std::size_t prompt_token_count = 0;
+  std::vector<VisionSpan> vision_spans;
+  std::vector<std::int32_t> pos_t;
+  std::vector<std::int32_t> pos_h;
+  std::vector<std::int32_t> pos_w;
 };
 
 std::string_view rules_header() noexcept;
@@ -31,5 +48,7 @@ std::string format_text(std::string_view raw_prompt);
 std::string format_ref_prefix(std::span<const RefKind> refs);
 TokenizedPrompt tokenize_prompt(const seppia::text::Tokenizer& tokenizer, std::string_view prompt,
                                 std::span<const RefKind> refs = {});
+TokenizedPrompt tokenize_multimodal_prompt(const seppia::text::Tokenizer& tokenizer, std::string_view prompt,
+                                           std::span<const RefSlot> refs, int spatial_merge = 2);
 
 }  // namespace tela::models::magi2

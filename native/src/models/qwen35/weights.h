@@ -57,6 +57,66 @@ struct VecPlan {
   std::size_t offset = 0;
 };
 
+struct Bf16VecPlan {
+  std::string name;
+  std::size_t count = 0;
+  std::size_t offset = 0;
+};
+
+struct VisionLinearPlan {
+  MatrixPlan weight;
+  Bf16VecPlan bias;
+};
+
+struct VisionBlockPlan {
+  Bf16VecPlan norm1_w;
+  Bf16VecPlan norm1_b;
+  Bf16VecPlan norm2_w;
+  Bf16VecPlan norm2_b;
+  VisionLinearPlan qkv;
+  VisionLinearPlan proj;
+  VisionLinearPlan fc1;
+  VisionLinearPlan fc2;
+};
+
+struct VisionPlan {
+  bool present = false;
+  std::size_t total_bytes = 0;
+  VisionLinearPlan patch_proj;
+  Bf16VecPlan pos_embed;
+  std::vector<VisionBlockPlan> blocks;
+  Bf16VecPlan merger_norm_w;
+  Bf16VecPlan merger_norm_b;
+  VisionLinearPlan merger_fc1;
+  VisionLinearPlan merger_fc2;
+};
+
+struct VisionLinearDevice {
+  linear::ext::Weight weight{};
+  const __nv_bfloat16* bias = nullptr;
+};
+
+struct VisionBlockDevice {
+  const __nv_bfloat16* norm1_w = nullptr;
+  const __nv_bfloat16* norm1_b = nullptr;
+  const __nv_bfloat16* norm2_w = nullptr;
+  const __nv_bfloat16* norm2_b = nullptr;
+  VisionLinearDevice qkv{};
+  VisionLinearDevice proj{};
+  VisionLinearDevice fc1{};
+  VisionLinearDevice fc2{};
+};
+
+struct VisionDevice {
+  VisionLinearDevice patch_proj{};
+  const __nv_bfloat16* pos_embed = nullptr;
+  std::vector<VisionBlockDevice> blocks;
+  const __nv_bfloat16* merger_norm_w = nullptr;
+  const __nv_bfloat16* merger_norm_b = nullptr;
+  VisionLinearDevice merger_fc1{};
+  VisionLinearDevice merger_fc2{};
+};
+
 struct LayerPlan {
   int index = 0;
   LayerKind kind = LayerKind::gdn;
@@ -140,6 +200,7 @@ struct ModelPlan {
   std::vector<LayerPlan> layers;
   std::size_t total_layer_bytes = 0;
   std::size_t max_layer_bytes = 0;
+  VisionPlan vision;
 };
 
 ModelPlan build_model_plan(const checkpoint::Meta& meta, const Config& cfg, int loaded_layers);
@@ -149,6 +210,10 @@ void stage_layer_host(const checkpoint::Meta& meta, const LayerPlan& plan, std::
 void stage_vec_host(const checkpoint::Meta& meta, const VecPlan& plan, float* dst);
 
 LayerDevice bind_layer_device(const LayerPlan& plan, const std::byte* dev_base) noexcept;
+
+void stage_vision_host(const checkpoint::Meta& meta, const VisionPlan& plan, std::byte* host_dst);
+
+VisionDevice bind_vision_device(const VisionPlan& plan, const std::byte* dev_base);
 
 void stage_embed_rows_host(const checkpoint::Meta& meta, const EmbedPlan& plan, std::span<const std::int32_t> ids,
                            std::byte* data_dst, float* scale_dst);

@@ -9,6 +9,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "gpu/profile.h"
 #include "gpu/seppia.h"
@@ -16,10 +17,14 @@
 #include "kernels/flash/flash.h"
 #include "kernels/linear/ext.h"
 #include "kernels/norm/norm.h"
+#include "models/common/fit.h"
 #include "models/common/tokenizer_io.h"
 #include "models/qwen35/kernels/ops.h"
 #include "models/qwen35/weights.h"
+#include "models/qwen3vl/kernels/ops.h"
 #include "nn/ctx.h"
+#include "nn/flash.h"
+#include "nn/norm.h"
 #include "seppia_shim/dense.h"
 #include "seppia_shim/gdn.h"
 
@@ -59,6 +64,14 @@ void run_dense(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const linear::ext:
   auto ws = ws_bytes > 0 ? c.alloc_ws(ws_bytes) : nn::Workspace{};
   if (!c.is_measuring()) {
     linear::ext::multiply(facts, x.data, m, w, out.data, ws.data, ws.bytes, c.stream);
+  }
+}
+
+void run_vision_linear(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const detail::VisionLinearDevice& w,
+                       nn::Tensor<__nv_bfloat16> out, const seppia::gpu::Facts& facts) {
+  run_dense(c, x, w.weight, out, facts);
+  if (!c.is_measuring() && w.bias != nullptr) {
+    ops::add_bias_inplace(out.data, w.bias, out.rows, out.cols, c.stream);
   }
 }
 
@@ -301,7 +314,8 @@ struct Encoder::Impl {
   }
 
   void run_full_attn_block(nn::Ctx& c, const detail::LayerDevice& lw, nn::Tensor<const __nv_bfloat16> x_norm,
-                           nn::Tensor<__nv_bfloat16> h) const {
+                           nn::Tensor<__nv_bfloat16> h, const std::int32_t* pos_t, const std::int32_t* pos_h,
+                           const std::int32_t* pos_w) const {
     auto sc = c.scope();
     const int tokens = x_norm.rows;
     const int q_dim = cfg.q_dim();
@@ -328,9 +342,11 @@ struct Encoder::Impl {
     auto attn_out = c.alloc<__nv_bfloat16>(tokens, q_dim);
     if (!c.is_measuring()) {
       ops::qk_norm_rope_neox(q_buf.data, cfg.has_qk_norm ? lw.q_norm : nullptr, tokens, cfg.q_heads, cfg.head_dim,
-                             cfg.rotary_dim, cfg.rms_eps, cfg.rope_theta, 0, c.stream);
+                             cfg.rotary_dim, cfg.rms_eps, cfg.rope_theta, 0, c.stream, pos_t, pos_h, pos_w,
+                             cfg.mrope_section);
       ops::qk_norm_rope_neox(k_buf.data, cfg.has_qk_norm ? lw.k_norm : nullptr, tokens, cfg.kv_heads, cfg.head_dim,
-                             cfg.rotary_dim, cfg.rms_eps, cfg.rope_theta, 0, c.stream);
+                             cfg.rotary_dim, cfg.rms_eps, cfg.rope_theta, 0, c.stream, pos_t, pos_h, pos_w,
+                             cfg.mrope_section);
       if (cfg.head_dim == 256) {
         kernels::GqaPrefill ga{};
         ga.q = q_buf.data;
@@ -431,11 +447,224 @@ struct Encoder::Impl {
     }
   }
 
-  std::size_t measure_scratch(int tokens, int max_layer, int num_taps) {
+  static void ensure_arena(Arena& a, std::size_t bytes) {
+    if (a.capacity() < bytes) a.resize(bytes);
+  }
+
+  void run_vision_image_pass(nn::Ctx& c, const detail::VisionDevice& vd, PinnedUploader* up,
+                             const std::uint8_t* rgb_h, int dst_h, int dst_w, int grid_h, int grid_w,
+                             __nv_bfloat16* out_h) const {
+    const VisionConfig& vc = cfg.vision;
+    const int patches = grid_h * grid_w;
+    const int m2 = vc.spatial_merge * vc.spatial_merge;
+    const int merged_tokens = patches / m2;
+    const std::size_t rgb_bytes = checked::mul(checked::mul(std::size_t(dst_h), std::size_t(dst_w)), std::size_t(3));
+
+    auto rgb_ws = c.alloc_ws(rgb_bytes);
+    auto segs_dev = c.alloc<std::int32_t>(1, 2);
+    auto grids_dev = c.alloc<int2>(1, 1);
+    auto rope_dev = c.alloc<float2>(patches, vc.head_dim / 2);
+    auto x = c.alloc<float>(patches, vc.hidden);
+    auto out_dev = c.alloc<__nv_bfloat16>(merged_tokens, vc.out_hidden);
+
+    if (!c.is_measuring()) {
+      TELA_CHECK(up != nullptr, "qwen35: null vision uploader");
+      const std::array<std::int32_t, 2> segs_h = {0, patches};
+      const int2 grid_h2 = make_int2(grid_h, grid_w);
+      up->upload(rgb_ws.data, rgb_h, rgb_bytes, c.stream);
+      up->upload(segs_dev.data, segs_h.data(), sizeof(segs_h), c.stream);
+      up->upload(grids_dev.data, &grid_h2, sizeof(grid_h2), c.stream);
+      text_encoder::vision_ops::build_rope(segs_dev.data, grids_dev.data, 1, patches, vc.head_dim, vc.spatial_merge,
+                                           rope_dev.data, c.stream);
+    }
+
+    {
+      auto p_sc = c.scope();
+      auto patches_f32 = c.alloc<float>(patches, vc.patch_cols());
+      auto patches_bf16 = c.alloc<__nv_bfloat16>(patches, vc.patch_cols());
+      auto patch_bf16 = c.alloc<__nv_bfloat16>(patches, vc.hidden);
+      auto patch_f32 = c.alloc<float>(patches, vc.hidden);
+      if (!c.is_measuring()) {
+        const auto* rgb_dev = static_cast<const std::uint8_t*>(rgb_ws.data);
+        text_encoder::vision_ops::patchify_span(rgb_dev, dst_h, dst_w, rgb_dev, dst_h, dst_w, grid_h, grid_w,
+                                                vc.patch_size, vc.temporal_patch, vc.spatial_merge, patches_f32.data,
+                                                c.stream);
+        norm::f32_to_bf16(patches_f32.data, patches_bf16.data, patches_f32.numel(), c.stream);
+      }
+      run_vision_linear(c, patches_bf16, vd.patch_proj, patch_bf16, seppia_facts);
+      if (!c.is_measuring()) {
+        text_encoder::vision_ops::widen_bf16(patch_bf16.data, patch_f32.data, patch_bf16.numel(), c.stream);
+        text_encoder::vision_ops::add_pos_embed(patch_f32.data, vd.pos_embed, segs_dev.data, grids_dev.data, 1, patches,
+                                                vc.hidden, vc.pos_grid, vc.spatial_merge, x.data, c.stream);
+      }
+    }
+
+    for (int b = 0; b < vc.depth; ++b) {
+      const detail::VisionBlockDevice& blk = vd.blocks[static_cast<std::size_t>(b)];
+      {
+        auto sc = c.scope();
+        auto qkv_bf16 = c.alloc<__nv_bfloat16>(patches, 3 * vc.hidden);
+        auto attn_bf16 = c.alloc<__nv_bfloat16>(patches, vc.hidden);
+        {
+          auto q_sc = c.scope();
+          auto normed = nn::LayerNorm<float, __nv_bfloat16>{blk.norm1_w, blk.norm1_b, vc.eps}(c, x);
+          auto normed_bf16 = c.alloc<__nv_bfloat16>(patches, vc.hidden);
+          if (!c.is_measuring()) norm::f32_to_bf16(normed.data, normed_bf16.data, normed.numel(), c.stream);
+          run_vision_linear(c, normed_bf16, blk.qkv, qkv_bf16, seppia_facts);
+        }
+        nn::attend(c, nn::packed_qkv(qkv_bf16, attn_bf16, vc.heads, vc.heads, vc.head_dim, rope_dev.data,
+                                     vc.head_dim / 2)
+                          .full()
+                          .with_segments(segs_dev.data, 1));
+        {
+          auto o_sc = c.scope();
+          auto proj_bf16 = c.alloc<__nv_bfloat16>(patches, vc.hidden);
+          auto proj_f32 = c.alloc<float>(patches, vc.hidden);
+          run_vision_linear(c, attn_bf16, blk.proj, proj_bf16, seppia_facts);
+          if (!c.is_measuring()) {
+            text_encoder::vision_ops::widen_bf16(proj_bf16.data, proj_f32.data, proj_bf16.numel(), c.stream);
+            text_encoder::vision_ops::add_residual(x.data, proj_f32.data, x.numel(), c.stream);
+          }
+        }
+      }
+      {
+        auto sc = c.scope();
+        auto normed = nn::LayerNorm<float, __nv_bfloat16>{blk.norm2_w, blk.norm2_b, vc.eps}(c, x);
+        auto normed_bf16 = c.alloc<__nv_bfloat16>(patches, vc.hidden);
+        auto ffn_bf16 = c.alloc<__nv_bfloat16>(patches, vc.ffn);
+        if (!c.is_measuring()) norm::f32_to_bf16(normed.data, normed_bf16.data, normed.numel(), c.stream);
+        run_vision_linear(c, normed_bf16, blk.fc1, ffn_bf16, seppia_facts);
+        if (!c.is_measuring()) norm::gelu_tanh(ffn_bf16.data, ffn_bf16.numel(), c.stream);
+        run_vision_linear(c, ffn_bf16, blk.fc2, normed_bf16, seppia_facts);
+        if (!c.is_measuring()) {
+          text_encoder::vision_ops::widen_bf16(normed_bf16.data, normed.data, normed_bf16.numel(), c.stream);
+          text_encoder::vision_ops::add_residual(x.data, normed.data, x.numel(), c.stream);
+        }
+      }
+    }
+
+    {
+      auto m_sc = c.scope();
+      auto normed = nn::LayerNorm<float, __nv_bfloat16>{vd.merger_norm_w, vd.merger_norm_b, vc.eps}(c, x);
+      auto merged_bf16 = c.alloc<__nv_bfloat16>(merged_tokens, vc.merged_cols());
+      auto fc1_bf16 = c.alloc<__nv_bfloat16>(merged_tokens, vc.merged_cols());
+      if (!c.is_measuring()) norm::f32_to_bf16(normed.data, merged_bf16.data, normed.numel(), c.stream);
+      run_vision_linear(c, merged_bf16, vd.merger_fc1, fc1_bf16, seppia_facts);
+      if (!c.is_measuring()) norm::gelu_exact(fc1_bf16.data, fc1_bf16.numel(), c.stream);
+      run_vision_linear(c, fc1_bf16, vd.merger_fc2, out_dev, seppia_facts);
+    }
+
+    if (!c.is_measuring()) {
+      const std::size_t out_bytes =
+          checked::mul(checked::mul(std::size_t(merged_tokens), std::size_t(vc.out_hidden)), sizeof(__nv_bfloat16));
+      CUDA_CHECK(cudaMemcpyAsync(out_h, out_dev.data, out_bytes, cudaMemcpyDeviceToHost, c.stream));
+      gpu::sync_download(c.stream);
+    }
+  }
+
+  struct VisionEmbedChunk {
+    int token_offset = 0;
+    std::vector<__nv_bfloat16> data;
+  };
+
+  std::vector<VisionEmbedChunk> encode_vision_images(std::span<const ImageRef> images, int total_tokens,
+                                                     cudaStream_t stream) {
+    if (images.empty()) return {};
+    TELA_CHECK(plan.vision.present && cfg.vision.valid(),
+               "qwen35: image references require a Qwen3.5 safetensors checkpoint containing model.visual.* weights "
+               "(e.g. qwen3.5_27b_w4a8_int.safetensors); the loaded checkpoint has no vision tower");
+
+    const VisionConfig& vc = cfg.vision;
+    const int m2 = vc.spatial_merge * vc.spatial_merge;
+    struct PreparedImg {
+      std::vector<std::uint8_t> rgb;
+      int dst_h = 0;
+      int dst_w = 0;
+      int grid_h = 0;
+      int grid_w = 0;
+      int token_offset = 0;
+      int merged_tokens = 0;
+    };
+    std::vector<PreparedImg> prepped;
+    prepped.reserve(images.size());
+    for (const ImageRef& img : images) {
+      TELA_CHECK(img.rgb != nullptr && img.width > 0 && img.height > 0, "qwen35: invalid ImageRef dimensions/rgb");
+      int gh = img.grid_h;
+      int gw = img.grid_w;
+      if (gh <= 0 || gw <= 0) {
+        const auto [hb, wb] = vae::smart_resize_pixels(img.height, img.width, vc.patch_size, vc.spatial_merge);
+        gh = hb / vc.patch_size;
+        gw = wb / vc.patch_size;
+      }
+      TELA_CHECK(gh > 0 && gw > 0 && (gh % vc.spatial_merge) == 0 && (gw % vc.spatial_merge) == 0,
+                 "qwen35: ImageRef grid_h/grid_w must be positive multiples of spatial_merge");
+      const int mt = (gh * gw) / m2;
+      TELA_CHECK(img.token_offset >= 0 && img.token_offset + mt <= total_tokens,
+                 "qwen35: ImageRef token_offset out of range");
+      const int dh = gh * vc.patch_size;
+      const int dw = gw * vc.patch_size;
+      PreparedImg pi{};
+      pi.dst_h = dh;
+      pi.dst_w = dw;
+      pi.grid_h = gh;
+      pi.grid_w = gw;
+      pi.token_offset = img.token_offset;
+      pi.merged_tokens = mt;
+      if (img.width == dw && img.height == dh) {
+        const std::size_t nbytes = checked::mul(checked::mul(std::size_t(dh), std::size_t(dw)), std::size_t(3));
+        pi.rgb.assign(img.rgb, img.rgb + nbytes);
+      } else {
+        pi.rgb = vae::fit_sheet(img.rgb, img.width, img.height, dw, dh);
+      }
+      prepped.push_back(std::move(pi));
+    }
+
+    // Load vision weights on demand and release immediately after embedding all images.
+    Heap v_heap;
+    Arena v_scratch;
+    v_heap.reserve(plan.vision.total_bytes);
+    auto* v_dev = static_cast<std::byte*>(v_heap.alloc(plan.vision.total_bytes, 256u));
+    {
+      auto v_stage = try_pin(plan.vision.total_bytes, os::host_pin_headroom_bytes(), "qwen35_vision_pin_pageable");
+      TELA_CHECK(v_stage && v_stage->data() != nullptr, "qwen35: failed to allocate vision host stage");
+      detail::stage_vision_host(meta, plan.vision, v_stage->data());
+      CUDA_CHECK(cudaMemcpyAsync(v_dev, v_stage->data(), plan.vision.total_bytes, cudaMemcpyHostToDevice, stream));
+      gpu::sync_setup(stream);
+    }
+    const detail::VisionDevice vd = detail::bind_vision_device(plan.vision, v_dev);
+    std::size_t max_v_scratch = 0;
+    for (const PreparedImg& pi : prepped) {
+      nn::Ctx mc = nn::Ctx::measure();
+      run_vision_image_pass(mc, vd, nullptr, nullptr, pi.dst_h, pi.dst_w, pi.grid_h, pi.grid_w, nullptr);
+      max_v_scratch = std::max(max_v_scratch, mc.total_bytes(256u));
+    }
+    ensure_arena(v_scratch, max_v_scratch);
+
+    PinnedUploader v_up("qwen35_vision_stage");
+    std::vector<VisionEmbedChunk> results;
+    results.reserve(prepped.size());
+    for (const PreparedImg& pi : prepped) {
+      VisionEmbedChunk chunk{};
+      chunk.token_offset = pi.token_offset;
+      chunk.data.resize(checked::mul(std::size_t(pi.merged_tokens), std::size_t(vc.out_hidden)));
+      nn::Ctx vc_ctx = nn::Ctx::over(v_scratch.at(0), v_scratch.capacity(), stream);
+      run_vision_image_pass(vc_ctx, vd, &v_up, pi.rgb.data(), pi.dst_h, pi.dst_w, pi.grid_h, pi.grid_w,
+                            chunk.data.data());
+      results.push_back(std::move(chunk));
+    }
+    v_scratch.release();
+    v_heap.release();
+    return results;
+  }
+
+  std::size_t measure_scratch(int tokens, int max_layer, int num_taps, bool has_3d_pos) {
     nn::Ctx mc = nn::Ctx::measure();
     auto h = mc.alloc<__nv_bfloat16>(tokens, cfg.hidden);
     auto x_norm = mc.alloc<__nv_bfloat16>(tokens, cfg.hidden);
     (void)mc.alloc<__nv_bfloat16>(tokens * std::max(1, num_taps), cfg.hidden);
+    if (has_3d_pos) {
+      (void)mc.alloc<std::int32_t>(3, tokens);
+    }
 
     std::vector<std::int32_t> dummy_ids(static_cast<std::size_t>(tokens), 0);
     run_embed(mc, dummy_ids, h);
@@ -445,7 +674,7 @@ struct Encoder::Impl {
       const detail::LayerPlan& lp = plan.layers[static_cast<std::size_t>(l)];
       const detail::LayerDevice lw = detail::bind_layer_device(lp, fake_base);
       if (lp.kind == LayerKind::gdn) run_gdn_block(mc, lw, x_norm, h);
-      else run_full_attn_block(mc, lw, x_norm, h);
+      else run_full_attn_block(mc, lw, x_norm, h, nullptr, nullptr, nullptr);
       run_mlp_block(mc, lw, x_norm, h);
     }
     return mc.total_bytes(256u);
@@ -483,6 +712,7 @@ const Config& Encoder::config() const noexcept {
 int Encoder::loaded_layers() const noexcept { return impl_ ? impl_->loaded_layers : 0; }
 int Encoder::default_feature_layer() const noexcept { return impl_ ? impl_->cfg.default_feature_layer() : 0; }
 bool Encoder::is_streamed() const noexcept { return impl_ && impl_->streamed; }
+bool Encoder::has_vision() const noexcept { return impl_ && impl_->plan.vision.present; }
 const seppia::text::Tokenizer* Encoder::tokenizer() const noexcept {
   return (impl_ && impl_->tokenizer) ? &(*impl_->tokenizer) : nullptr;
 }
@@ -524,8 +754,18 @@ EncodeResult Encoder::encode(const EncodeRequest& req, cudaStream_t stream) {
     TELA_CHECK(impl_->plan.has_final_norm, "qwen35::Encoder::encode: apply_final_norm requested without final norm");
   }
 
-  const std::size_t scratch_bytes = impl_->measure_scratch(tokens, max_layer, static_cast<int>(taps.size()));
+  const bool has_3d_pos = !req.pos_t.empty() || !req.pos_h.empty() || !req.pos_w.empty();
+  if (has_3d_pos) {
+    TELA_CHECK(static_cast<int>(req.pos_t.size()) == tokens && static_cast<int>(req.pos_h.size()) == tokens &&
+                   static_cast<int>(req.pos_w.size()) == tokens,
+               "qwen35::Encoder::encode: pos_t/pos_h/pos_w sizes must match ids.size()");
+  }
+
   gpu::StreamSyncGuard sync_guard(stream);
+  const auto vision_chunks = impl_->encode_vision_images(req.images, tokens, stream);
+
+  const std::size_t scratch_bytes =
+      impl_->measure_scratch(tokens, max_layer, static_cast<int>(taps.size()), has_3d_pos);
   impl_->ensure_weights_loaded(scratch_bytes, stream);
   impl_->ensure_scratch(scratch_bytes);
 
@@ -533,8 +773,26 @@ EncodeResult Encoder::encode(const EncodeRequest& req, cudaStream_t stream) {
   auto h = c.alloc<__nv_bfloat16>(tokens, hidden);
   auto x_norm = c.alloc<__nv_bfloat16>(tokens, hidden);
   auto tap_buf = c.alloc<__nv_bfloat16>(tokens * static_cast<int>(taps.size()), hidden);
+  auto pos_dev = has_3d_pos ? c.alloc<std::int32_t>(3, tokens) : nn::Tensor<std::int32_t>{};
 
   impl_->run_embed(c, req.ids, h);
+  for (const auto& chunk : vision_chunks) {
+    const std::size_t dst_off = checked::mul(std::size_t(chunk.token_offset), std::size_t(hidden));
+    const std::size_t bytes = checked::mul(chunk.data.size(), sizeof(__nv_bfloat16));
+    CUDA_CHECK(cudaMemcpyAsync(h.data + dst_off, chunk.data.data(), bytes, cudaMemcpyHostToDevice, stream));
+  }
+  const std::int32_t* d_pos_t = nullptr;
+  const std::int32_t* d_pos_h = nullptr;
+  const std::int32_t* d_pos_w = nullptr;
+  if (has_3d_pos) {
+    const std::size_t pbytes = checked::mul(std::size_t(tokens), sizeof(std::int32_t));
+    d_pos_t = pos_dev.data;
+    d_pos_h = pos_dev.data + tokens;
+    d_pos_w = pos_dev.data + 2 * tokens;
+    CUDA_CHECK(cudaMemcpyAsync(pos_dev.data, req.pos_t.data(), pbytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(pos_dev.data + tokens, req.pos_h.data(), pbytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(pos_dev.data + 2 * tokens, req.pos_w.data(), pbytes, cudaMemcpyHostToDevice, stream));
+  }
 
   const std::size_t tap_elems = std::size_t(tokens) * std::size_t(hidden);
   const std::size_t tap_bytes = tap_elems * sizeof(__nv_bfloat16);
@@ -545,7 +803,7 @@ EncodeResult Encoder::encode(const EncodeRequest& req, cudaStream_t stream) {
 
     norm::rms_norm(h.data, lw.input_norm, tokens, hidden, impl_->cfg.rms_eps, x_norm.data, stream);
     if (lp.kind == LayerKind::gdn) impl_->run_gdn_block(c, lw, x_norm, h);
-    else impl_->run_full_attn_block(c, lw, x_norm, h);
+    else impl_->run_full_attn_block(c, lw, x_norm, h, d_pos_t, d_pos_h, d_pos_w);
 
     norm::rms_norm(h.data, lw.post_norm, tokens, hidden, impl_->cfg.rms_eps, x_norm.data, stream);
     impl_->run_mlp_block(c, lw, x_norm, h);

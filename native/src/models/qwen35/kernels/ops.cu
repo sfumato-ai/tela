@@ -86,8 +86,33 @@ silu_mul_scalar_kernel(const __nv_bfloat16* __restrict__ gate, const __nv_bfloat
 }
 
 __global__ void __launch_bounds__(k_block)
+add_bias_vec8_kernel(uint4* __restrict__ x, const uint4* __restrict__ bias, std::size_t total_vecs, int col_vecs) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (idx >= total_vecs) return;
+  const int cv = static_cast<int>(idx % std::size_t(col_vecs));
+  float xv[8];
+  float bv[8];
+  kernels::unpack_bf16x8(x[idx], xv);
+  kernels::unpack_bf16x8(bias[cv], bv);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) xv[k] += bv[k];
+  x[idx] = kernels::pack_bf16x8(xv);
+}
+
+__global__ void __launch_bounds__(k_block)
+add_bias_scalar_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ bias, std::size_t total,
+                       int cols) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (idx >= total) return;
+  const int c = static_cast<int>(idx % std::size_t(cols));
+  x[idx] = from_f32<__nv_bfloat16>(to_f32(x[idx]) + to_f32(bias[c]));
+}
+
+__global__ void __launch_bounds__(k_block)
 qk_norm_rope_neox_kernel(__nv_bfloat16* __restrict__ x, const float* __restrict__ norm_w, int heads, int head_dim,
-                         int rotary_dim, float eps, float neg_2_log2_theta_over_d, int pos0) {
+                         int rotary_dim, float eps, float neg_2_log2_theta_over_d, int pos0,
+                         const std::int32_t* __restrict__ pos_t, const std::int32_t* __restrict__ pos_h,
+                         const std::int32_t* __restrict__ pos_w, int h_lim, int w_lim) {
   __shared__ float smem[k_warps];
   __shared__ float s_rot[k_block];
 
@@ -115,7 +140,13 @@ qk_norm_rope_neox_kernel(__nv_bfloat16* __restrict__ x, const float* __restrict_
   const int half_dim = rotary_dim >> 1;
   if (tid < half_dim) {
     const float inv_freq = exp2f(float(tid) * neg_2_log2_theta_over_d);
-    const float angle = float(pos0 + token) * inv_freq;
+    int pos = pos0 + token;
+    if (pos_t != nullptr) {
+      if (tid < h_lim && (tid % 3) == 1) pos = pos_h[token];
+      else if (tid < w_lim && (tid % 3) == 2) pos = pos_w[token];
+      else pos = pos_t[token];
+    }
+    const float angle = float(pos) * inv_freq;
     float s = 0.0f;
     float c = 1.0f;
     kernels::sincos_cody_waite(angle, s, c);
@@ -185,8 +216,25 @@ void silu_mul(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16*
   CUDA_CHECK(cudaGetLastError());
 }
 
+void add_bias_inplace(__nv_bfloat16* x, const __nv_bfloat16* bias, int rows, int cols, cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0 || bias == nullptr) return;
+  TELA_CHECK(x != nullptr, "qwen35::ops::add_bias_inplace: null x");
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  TELA_CHECK(!overlaps(x, total * sizeof(__nv_bfloat16), bias, std::size_t(cols) * sizeof(__nv_bfloat16)),
+             "qwen35::ops::add_bias_inplace: x overlaps bias");
+  if ((cols & 7) == 0 && is_aligned16(x) && is_aligned16(bias)) {
+    const std::size_t total_vecs = total >> 3;
+    add_bias_vec8_kernel<<<blocks_for(total_vecs, k_block), k_block, 0, stream>>>(
+        reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(bias), total_vecs, cols >> 3);
+  } else {
+    add_bias_scalar_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(x, bias, total, cols);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void qk_norm_rope_neox(__nv_bfloat16* x, const float* norm_w, int tokens, int heads, int head_dim, int rotary_dim,
-                       float eps, float rope_theta, int pos0, cudaStream_t stream) {
+                       float eps, float rope_theta, int pos0, cudaStream_t stream, const std::int32_t* pos_t,
+                       const std::int32_t* pos_h, const std::int32_t* pos_w, std::array<int, 3> mrope_section) {
   TELA_CHECK(x != nullptr, "qwen35::ops::qk_norm_rope_neox: null x");
   TELA_CHECK(tokens > 0 && heads > 0 && head_dim > 0 && head_dim <= k_block,
              "qwen35::ops::qk_norm_rope_neox: invalid dimensions");
@@ -194,6 +242,11 @@ void qk_norm_rope_neox(__nv_bfloat16* x, const float* norm_w, int tokens, int he
              "qwen35::ops::qk_norm_rope_neox: invalid rotary_dim");
   TELA_CHECK(eps > 0.0f && std::isfinite(eps) && rope_theta > 0.0f && std::isfinite(rope_theta),
              "qwen35::ops::qk_norm_rope_neox: invalid eps or rope_theta");
+  const bool has_3d = (pos_t != nullptr || pos_h != nullptr || pos_w != nullptr);
+  if (has_3d) {
+    TELA_CHECK(pos_t != nullptr && pos_h != nullptr && pos_w != nullptr,
+               "qwen35::ops::qk_norm_rope_neox: pos_t/pos_h/pos_w must all be non-null for 3D M-RoPE");
+  }
   if (norm_w != nullptr) {
     const std::size_t x_bytes = std::size_t(tokens) * std::size_t(heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
     TELA_CHECK(!overlaps(x, x_bytes, norm_w, std::size_t(head_dim) * sizeof(float)),
@@ -203,8 +256,10 @@ void qk_norm_rope_neox(__nv_bfloat16* x, const float* norm_w, int tokens, int he
       rotary_dim > 0 ? static_cast<float>(-2.0 * std::log2(double(rope_theta)) / double(rotary_dim)) : 0.0f;
   const std::size_t slots = std::size_t(tokens) * std::size_t(heads);
   TELA_CHECK(slots <= 0xffffffffu, "qwen35::ops::qk_norm_rope_neox: grid exceeds UINT_MAX");
+  const int h_lim = mrope_section[1] * 3;
+  const int w_lim = mrope_section[2] * 3;
   qk_norm_rope_neox_kernel<<<static_cast<unsigned>(slots), k_block, 0, stream>>>(
-      x, norm_w, heads, head_dim, rotary_dim, eps, neg_2_log2_theta_over_d, pos0);
+      x, norm_w, heads, head_dim, rotary_dim, eps, neg_2_log2_theta_over_d, pos0, pos_t, pos_h, pos_w, h_lim, w_lim);
   CUDA_CHECK(cudaGetLastError());
 }
 

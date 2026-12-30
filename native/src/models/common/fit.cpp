@@ -1,12 +1,16 @@
 #include "models/common/fit.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace tela::vae {
 namespace {
@@ -259,6 +263,78 @@ std::vector<std::uint8_t> fit_cover(const std::uint8_t* frames, int count, int w
 
 std::vector<std::uint8_t> fit_cover(const std::uint8_t* rgb, int width, int height, int w, int h) {
   return fit_cover(rgb, 1, width, height, w, h);
+}
+
+PreparedRefImage prepare_reference_image(const std::uint8_t* rgb, int width, int height) {
+  if (!rgb) throw std::invalid_argument("vae fit: null rgb buffer for reference image");
+  if (width <= 0 || height <= 0) {
+    throw std::invalid_argument("vae fit: reference image dimensions must be positive");
+  }
+
+  static constexpr std::array<std::pair<int, int>, 14> k_buckets = {{
+      {1024, 1024}, {1200, 896}, {896, 1200}, {1248, 832}, {832, 1248}, {1360, 768}, {768, 1360},
+      {1440, 720},  {720, 1440}, {1568, 672}, {1776, 592}, {592, 1776}, {2048, 512}, {512, 2048},
+  }};
+  constexpr int k_pad_cell = 16;
+  const auto cell_pad = [](int p) noexcept -> int { return ((p + k_pad_cell / 2) / k_pad_cell) * k_pad_cell; };
+
+  const double src_log_aspect = std::log(static_cast<double>(width) / static_cast<double>(height));
+  int bw = k_buckets[0].first;
+  int bh = k_buckets[0].second;
+  double best_dist = std::numeric_limits<double>::infinity();
+  for (const auto [cw, ch] : k_buckets) {
+    const double d = std::abs(src_log_aspect - std::log(static_cast<double>(cw) / static_cast<double>(ch)));
+    if (d < best_dist) {
+      best_dist = d;
+      bw = cw;
+      bh = ch;
+    }
+  }
+
+  const std::int64_t lhs = static_cast<std::int64_t>(width) * static_cast<std::int64_t>(bh);
+  const std::int64_t rhs = static_cast<std::int64_t>(bw) * static_cast<std::int64_t>(height);
+  int fit_w = bw;
+  int fit_h = bh;
+  if (lhs > rhs) {
+    fit_w = bw;
+    fit_h = static_cast<int>(std::nearbyint(static_cast<double>(height) / static_cast<double>(width) * double(bw)));
+  } else if (lhs < rhs) {
+    fit_w = static_cast<int>(std::nearbyint(static_cast<double>(width) / static_cast<double>(height) * double(bh)));
+    fit_h = bh;
+  }
+
+  const int pad_w = bw - fit_w;
+  const int pad_h = bh - fit_h;
+  int left = cell_pad(pad_w / 2);
+  const int right = cell_pad(pad_w - pad_w / 2);
+  int top = cell_pad(pad_h / 2);
+  const int bottom = cell_pad(pad_h - pad_h / 2);
+  int dst_w = bw - left - right;
+  int dst_h = bh - top - bottom;
+  if (dst_w < 1 || dst_h < 1) {
+    left = pad_w / 2;
+    top = pad_h / 2;
+    dst_w = std::max(1, fit_w);
+    dst_h = std::max(1, fit_h);
+  }
+
+  const std::vector<std::uint8_t> resized = fit_sheet(rgb, width, height, dst_w, dst_h);
+  PreparedRefImage out{};
+  out.width = bw;
+  out.height = bh;
+  out.left = left;
+  out.top = top;
+  out.content_width = dst_w;
+  out.content_height = dst_h;
+  out.rgb.assign(static_cast<std::size_t>(bh) * static_cast<std::size_t>(bw) * k_rgb_channels, std::uint8_t{0});
+  const std::size_t src_stride = static_cast<std::size_t>(dst_w) * k_rgb_channels;
+  const std::size_t dst_stride = static_cast<std::size_t>(bw) * k_rgb_channels;
+  for (int row = 0; row < dst_h; ++row) {
+    std::copy_n(resized.data() + static_cast<std::size_t>(row) * src_stride, src_stride,
+                out.rgb.data() + static_cast<std::size_t>(top + row) * dst_stride +
+                    static_cast<std::size_t>(left) * k_rgb_channels);
+  }
+  return out;
 }
 
 }

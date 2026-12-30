@@ -41,8 +41,9 @@ constexpr float k_rms_eps = 1e-6f;
 
 attn::Device to_attn_device(const gpu::Facts& f) noexcept { return gpu::device(f); }
 
-int spark_sparse_rows(int valid, std::array<int, 3> sizes) noexcept {
-  return (sizes[0] >= 2 * attn::tile && sizes[0] <= valid) ? sizes[0] : valid;
+int spark_sparse_rows(int valid, std::array<int, 3> sizes, int main_video_rows = 0) noexcept {
+  const int v = (main_video_rows > 0) ? std::min(main_video_rows, sizes[0]) : sizes[0];
+  return (v >= 2 * attn::tile && v <= valid) ? v : valid;
 }
 
 std::optional<attn::Path> resolve_spark_path(const attn::Device& dev, attn::Path preferred, int valid, int q_heads,
@@ -450,6 +451,7 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   k.device = device_;
   k.s = in.total_rows;
   k.valid = in.valid_rows;
+  k.main_video_rows = in.main_video_rows;
   k.l_video = in.sizes[0];
   k.l_audio = in.sizes[1];
   k.l_text = in.sizes[2];
@@ -763,7 +765,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
               if (active_spark.has_value()) {
                 const auto* perm_ptr = reinterpret_cast<const std::int32_t*>(spark_perm_arena_.at(0));
                 aplan.keys = attn::Keys::routed;
-                aplan.sparse_rows = spark_sparse_rows(valid, in.sizes);
+                aplan.sparse_rows = spark_sparse_rows(valid, in.sizes, in.main_video_rows);
                 aplan.topk = in.spark_topk;
                 aplan.query_permutation = perm_ptr;
                 aplan.key_permutation = perm_ptr;
@@ -1204,7 +1206,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
       in.spark_enabled && in.spark_topk > 0.0f && in.spark_topk < 1.0f &&
       resolve_spark_path(attn_dev_, spark_path_, in.valid_rows, cfg.q_heads, cfg.kv_heads, true).has_value();
   if (use_spark) {
-    ensure_spark_perm(spark_sparse_rows(in.valid_rows, in.sizes), stream);
+    ensure_spark_perm(spark_sparse_rows(in.valid_rows, in.sizes, in.main_video_rows), stream);
   }
   prepare_workspace(in.total_rows, in.valid_rows, in.sizes, use_spark);
   lora::set_sigma(reinterpret_cast<float*>(sigma_arena_.at(0)), in.sigma, stream);
