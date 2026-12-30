@@ -198,33 +198,6 @@ struct ConfigurePlan {
   Config cfg{};
 };
 
-template <class Codec>
-struct CodecEncCleanup {
-  Codec* codec = nullptr;
-  Arena* arena = nullptr;
-  cudaStream_t stream = nullptr;
-  ~CodecEncCleanup() noexcept {
-    if (stream != nullptr) gpu::drain_teardown(stream);
-    if (codec != nullptr) {
-      try { codec->free_vram(stream); } catch (...) {}
-    }
-    if (arena != nullptr) arena->release();
-  }
-};
-
-void prepare_arena(Arena& arena, std::size_t bytes) {
-  if (arena.capacity() < bytes) arena.resize(bytes);
-}
-
-struct TextEvictGuard {
-  qwen35::Encoder* enc = nullptr;
-  ~TextEvictGuard() noexcept {
-    if (enc != nullptr) {
-      try { enc->evict(); } catch (...) {}
-    }
-  }
-};
-
 struct ExtractedRefs {
   std::vector<tela_picture> pics;
   std::vector<tela_video> vids;
@@ -382,7 +355,7 @@ void encode_audio_refs(const ExtractedRefs& refs, const Config& cfg, const fs::p
                        const fs::path& audio_stats_path, Arena& codec_arena, std::vector<float>& ref_aud_rows_h,
                        RefCoordSpecs& ref_specs, cudaStream_t stream) {
   auto enc_audio = tela::magi2::AudioVae::load_encoder(audio_vae_path, audio_stats_path, stream);
-  CodecEncCleanup<tela::magi2::AudioVae> audio_cleanup{enc_audio.get(), &codec_arena, stream};
+  CodecCleanup<tela::magi2::AudioVae> audio_cleanup{enc_audio.get(), &codec_arena, stream};
   PinnedUploader stage("magi2_audio_enc_stage");
 
   ref_specs.audio_lengths.reserve(refs.prepared_audios.size());
@@ -399,7 +372,7 @@ void encode_audio_refs(const ExtractedRefs& refs, const Config& cfg, const fs::p
     const std::size_t enc_ws = enc_audio->encode_scratch_bytes(pa.sample_frames);
     const std::size_t o_lat = checked::round_up(pcm_bytes, 256u);
     const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-    prepare_arena(codec_arena, checked::add(o_ws, checked::round_up(enc_ws, 256u)));
+    ensure_arena(codec_arena, checked::add(o_ws, checked::round_up(enc_ws, 256u)));
     auto* d_pcm = reinterpret_cast<float*>(codec_arena.at(0));
     auto* d_lat = reinterpret_cast<float*>(codec_arena.at(o_lat));
     void* d_ws = codec_arena.at(o_ws);
@@ -888,7 +861,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     const std::size_t o_init_clean_vid = !init_clean_vid_h.empty() ? take(vid_elems * sizeof(float)) : 0u;
     const std::size_t o_clean_aud = !clean_aud_h.empty() ? take(aud_elems * sizeof(float)) : 0u;
     const std::size_t o_mask_aud = !mask_aud_h.empty() ? take(aud_elems * sizeof(float)) : 0u;
-    prepare_arena(step_arena_, checked::round_up(off, 256u));
+    ensure_arena(step_arena_, checked::round_up(off, 256u));
 
     auto* d_vid_lat = reinterpret_cast<float*>(step_arena_.at(o_vid_lat));
     auto* d_vid_rows = reinterpret_cast<float*>(step_arena_.at(o_vid_rows));
@@ -1162,6 +1135,12 @@ class Magi2Pipeline final : public engine::Pipeline {
               "text_encoder");
         }
         const int spatial_merge = text_enc_->has_vision() ? text_enc_->config().vision.spatial_merge : 2;
+        if (refmods.has_visual() && spatial_merge != 2) {
+          throw parse::ValidationError("magi2 refmod: loaded vision encoder spatial_merge " +
+                                           std::to_string(spatial_merge) + " != 2 required by " +
+                                           std::string(k_magi2_vision_encoder_id),
+                                       "refmod");
+        }
         const qwen35::VisionConfig& vc = text_enc_->config().vision;
         std::vector<RefSlot> ref_slots;
         ref_slots.reserve(refs.pics.size() + refmods.images.size() + refs.vids.size() + refmods.videos.size() +
@@ -1201,6 +1180,11 @@ class Magi2Pipeline final : public engine::Pipeline {
                   qwen35::ImageRef{pic.rgb, pic.width, pic.height, sp.token_offset, sp.grid_h, sp.grid_w, nullptr});
             } else {
               const LoadedRefModVisual& rm = refmods.images[static_cast<std::size_t>(sp.image_index - live_img_count)];
+              TELA_CHECK((sp.grid_h % spatial_merge) == 0 && (sp.grid_w % spatial_merge) == 0,
+                         "magi2 refmod: image vision grid must be divisible by spatial_merge");
+              const int span_rows = (sp.grid_h / spatial_merge) * (sp.grid_w / spatial_merge);
+              TELA_CHECK(span_rows == rm.vision_rows,
+                         "magi2 refmod: image vision span rows mismatch (span_rows != rm.vision_rows)");
               static_assert(sizeof(__nv_bfloat16) == sizeof(std::uint16_t));
               const auto* ptr = reinterpret_cast<const __nv_bfloat16*>(rm.vision_tokens_bf16.data());
               pre_vtokens.push_back(
@@ -1218,6 +1202,8 @@ class Magi2Pipeline final : public engine::Pipeline {
                                                qv.rgb.data() + static_cast<std::size_t>(f1) * fb});
             } else {
               const LoadedRefModVisual& rm = refmods.videos[static_cast<std::size_t>(sp.image_index - live_vid_count)];
+              TELA_CHECK((sp.grid_h % spatial_merge) == 0 && (sp.grid_w % spatial_merge) == 0,
+                         "magi2 refmod: video vision grid must be divisible by spatial_merge");
               const int rows_per_pair = (sp.grid_h / spatial_merge) * (sp.grid_w / spatial_merge);
               const std::size_t pair_elems =
                   checked::mul(static_cast<std::size_t>(rows_per_pair), static_cast<std::size_t>(rm.vision_dim));

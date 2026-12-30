@@ -98,7 +98,7 @@ refmod::Item make_magi2_image_item(int h, int w, int grid_h, int grid_w, float s
   item.family = "magi2";
   item.channels = 48;
   item.audio_streams = 1;
-  item.spatial_patch = 2;
+  item.spatial_patch = 1;
   item.t = 1;
   item.h = h;
   item.w = w;
@@ -129,7 +129,7 @@ refmod::Item make_magi2_video_item(int t, int h, int w, int grid_h, int grid_w,
   item.family = "magi2";
   item.channels = 48;
   item.audio_streams = 1;
-  item.spatial_patch = 2;
+  item.spatial_patch = 1;
   item.t = t;
   item.h = h;
   item.w = w;
@@ -161,7 +161,7 @@ refmod::Item make_magi2_audio_item(int t) {
   item.family = "magi2";
   item.channels = 64;
   item.audio_streams = 1;
-  item.spatial_patch = 2;
+  item.spatial_patch = 1;
   item.t = t;
   item.sample_rate = 44100;
   item.name = "hero_voice";
@@ -193,7 +193,7 @@ void write_raw_st(const fs::path& path, const nlohmann::json& meta,
 void test_schema_constants() {
   require(k_magi2_refmod_schema.family == "magi2", "schema family");
   require(k_magi2_refmod_schema.visual_channels == 48, "schema visual_channels");
-  require(k_magi2_refmod_schema.spatial_patch == 2, "schema spatial_patch");
+  require(k_magi2_refmod_schema.spatial_patch == 1, "schema spatial_patch");
   require(k_magi2_refmod_schema.audio_channels == 64, "schema audio_channels");
   require(k_magi2_refmod_schema.audio_streams == 1, "schema audio_streams");
   require(k_magi2_refmod_schema.default_sample_rate == 44100, "schema default_sample_rate");
@@ -205,6 +205,13 @@ void test_schema_constants() {
 void test_roundtrip_and_filters(const fs::path& dir) {
   const refmod::Item img = make_magi2_image_item(4, 4, 4, 4);
   const refmod::Item vid = make_magi2_video_item(2, 4, 4, 4, 4, {0.25f, 1.25f});
+  const refmod::Item odd_img = make_magi2_image_item(48, 85, 4, 4, 0.15f);
+  const fs::path odd_path = dir / "magi2_odd_16x9.safetensors";
+  refmod::save(odd_path, std::span<const refmod::Item>(&odd_img, 1), k_magi2_refmod_schema, "odd_16x9", Dtype::f32);
+  const auto loaded_odd = refmod::load(odd_path, k_magi2_refmod_schema);
+  require(loaded_odd.size() == 1 && loaded_odd[0].h == 48 && loaded_odd[0].w == 85 && loaded_odd[0].spatial_patch == 1,
+          "odd 16:9 latent (48x85) roundtrips cleanly with spatial_patch=1");
+
   const refmod::Item aud = make_magi2_audio_item(12);
 
   const fs::path img_path = dir / "magi2_img.safetensors";
@@ -338,6 +345,33 @@ void test_vision_tokens_fail_fast(const fs::path& dir) {
         "save with negative vision_timestamps");
   }
   {
+    refmod::Item img_ts = make_magi2_image_item(4, 4, 4, 4);
+    img_ts.vision_timestamps = {0.5f};
+    (void)expect_validation_error(
+        [&] { refmod::save(dir / "img_ts.safetensors", std::span<const refmod::Item>(&img_ts, 1), k_magi2_refmod_schema); },
+        "save image with non-empty vision_timestamps");
+  }
+  {
+    refmod::Item vid_ts_many = make_magi2_video_item(2, 4, 4, 4, 4, {0.5f});
+    vid_ts_many.vision_timestamps = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f};
+    (void)expect_validation_error(
+        [&] {
+          refmod::save(dir / "vid_ts_many.safetensors", std::span<const refmod::Item>(&vid_ts_many, 1),
+                       k_magi2_refmod_schema);
+        },
+        "save video with vision_timestamps.size() > vision_rows");
+  }
+  {
+    refmod::Item vid_ts_indiv = make_magi2_video_item(2, 4, 4, 4, 4, {0.5f});
+    vid_ts_indiv.vision_timestamps = {0.1f, 0.2f, 0.3f};
+    (void)expect_validation_error(
+        [&] {
+          refmod::save(dir / "vid_ts_indiv.safetensors", std::span<const refmod::Item>(&vid_ts_indiv, 1),
+                       k_magi2_refmod_schema);
+        },
+        "save video with vision_rows not divisible by vision_timestamps.size()");
+  }
+  {
     refmod::Item aud_with_vt = make_magi2_audio_item(8);
     aud_with_vt.vision_grid_h = 4;
     (void)expect_validation_error(
@@ -394,6 +428,59 @@ void test_vision_tokens_fail_fast(const fs::path& dir) {
     const std::array<refmod::Spec, 1> specs = {{refmod::Spec{p, 1.0f, 1, refmod::ComponentFilter::all}}};
     (void)expect_validation_error([&] { (void)load_refmods(specs, k_magi2_refmod_schema); },
                                   "load_refmods rejects mismatched vision_grid vs vision_rows");
+  }
+  {
+    const TensorView tv_vt{Dtype::f32, {4, 5120}, reinterpret_cast<const std::byte*>(vt.data()),
+                           vt.size() * sizeof(float)};
+    const nlohmann::json meta = {
+        {"family", "magi2"},
+        {"kind", "image"},
+        {"_format_version", 4},
+        {"vision_encoder_id", "qwen35_27b_vit_v1"},
+        {"vision_rows", 4},
+        {"vision_dim", 5120},
+        {"vision_timestamps", {0.25f}},
+    };
+    const fs::path p = dir / "load_img_with_ts.safetensors";
+    const std::array<std::pair<std::string, TensorView>, 2> tvs = {{{"latent", tv_lat}, {"vision_tokens_0", tv_vt}}};
+    write_raw_st(p, meta, tvs);
+    (void)expect_validation_error([&] { (void)refmod::load(p, k_magi2_refmod_schema); },
+                                  "load rejects image with non-empty vision_timestamps");
+  }
+  {
+    const std::vector<float> vlat(48u * 2u * 4u * 4u, 0.1f);
+    const TensorView tv_vlat{Dtype::f32, {1, 48, 2, 4, 4}, reinterpret_cast<const std::byte*>(vlat.data()),
+                             vlat.size() * sizeof(float)};
+    const TensorView tv_vt{Dtype::f32, {4, 5120}, reinterpret_cast<const std::byte*>(vt.data()),
+                           vt.size() * sizeof(float)};
+    const nlohmann::json meta_many = {
+        {"family", "magi2"},
+        {"kind", "video"},
+        {"_format_version", 4},
+        {"vision_encoder_id", "qwen35_27b_vit_v1"},
+        {"vision_rows", 4},
+        {"vision_dim", 5120},
+        {"vision_timestamps", {0.1f, 0.2f, 0.3f, 0.4f, 0.5f}},
+    };
+    const fs::path p_many = dir / "load_vid_ts_many.safetensors";
+    const std::array<std::pair<std::string, TensorView>, 2> tvs = {{{"latent", tv_vlat}, {"vision_tokens_0", tv_vt}}};
+    write_raw_st(p_many, meta_many, tvs);
+    (void)expect_validation_error([&] { (void)refmod::load(p_many, k_magi2_refmod_schema); },
+                                  "load rejects video with vision_timestamps.size() > vision_rows");
+
+    const nlohmann::json meta_indiv = {
+        {"family", "magi2"},
+        {"kind", "video"},
+        {"_format_version", 4},
+        {"vision_encoder_id", "qwen35_27b_vit_v1"},
+        {"vision_rows", 4},
+        {"vision_dim", 5120},
+        {"vision_timestamps", {0.1f, 0.2f, 0.3f}},
+    };
+    const fs::path p_indiv = dir / "load_vid_ts_indiv.safetensors";
+    write_raw_st(p_indiv, meta_indiv, tvs);
+    (void)expect_validation_error([&] { (void)refmod::load(p_indiv, k_magi2_refmod_schema); },
+                                  "load rejects video with vision_rows not divisible by vision_timestamps.size()");
   }
 }
 

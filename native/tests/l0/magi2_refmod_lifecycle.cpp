@@ -1,3 +1,4 @@
+#include "common/gpu_support.h"
 #include "common/l0_harness.h"
 #include "common/test_support.h"
 #include "core/check.h"
@@ -250,7 +251,7 @@ fs::path build_mini_dit_checkpoint(const fs::path& dir, const Config& c) {
   return dir / "model.safetensors";
 }
 
-fs::path build_mini_qwen35_with_vision(const fs::path& dir, int hidden) {
+fs::path build_mini_qwen35_checkpoint(const fs::path& dir, int hidden, bool with_vision = true) {
   fs::create_directories(dir);
   auto utf8_cp = [](std::int32_t cp) {
     std::string out;
@@ -320,7 +321,7 @@ fs::path build_mini_qwen35_with_vision(const fs::path& dir, int hidden) {
   constexpr int v_pos_grid = 4;
   constexpr int v_merged_cols = v_hidden * v_merge * v_merge;
 
-  const nlohmann::json cfg_doc = {
+  nlohmann::json cfg_doc = {
       {"text_config",
        {{"model_type", "qwen3_5_text"},
         {"num_hidden_layers", 1},
@@ -338,8 +339,10 @@ fs::path build_mini_qwen35_with_vision(const fs::path& dir, int hidden) {
           {"partial_rotary_factor", 1.0},
           {"mrope_interleaved", true},
           {"mrope_section", nlohmann::json::array({11, 11, 10})}}}}},
-      {"vision_config",
-       {{"depth", 1},
+  };
+  if (with_vision) {
+    cfg_doc["vision_config"] = {
+        {"depth", 1},
         {"hidden_size", v_hidden},
         {"num_heads", v_heads},
         {"intermediate_size", v_ffn},
@@ -347,8 +350,9 @@ fs::path build_mini_qwen35_with_vision(const fs::path& dir, int hidden) {
         {"patch_size", v_patch},
         {"temporal_patch_size", v_tpatch},
         {"spatial_merge_size", v_merge},
-        {"num_position_embeddings", v_pos_grid * v_pos_grid}}},
-  };
+        {"num_position_embeddings", v_pos_grid * v_pos_grid},
+    };
+  }
   const std::string cfg_s = cfg_doc.dump(2);
   write_file_bytes(dir / "config.json", cfg_s.data(), cfg_s.size());
 
@@ -390,29 +394,31 @@ fs::path build_mini_qwen35_with_vision(const fs::path& dir, int hidden) {
   push_bf16(l0 + "mlp.down_proj.weight", {hidden, inter}, 0.03f);
   push_bf16(lp + "norm.weight", {hidden}, 0.1f);
 
-  const std::string vp = "model.visual.";
-  push_bf16(vp + "patch_embed.proj.weight", {v_hidden, 3, v_tpatch, v_patch, v_patch}, 0.02f);
-  push_bf16(vp + "patch_embed.proj.bias", {v_hidden}, 0.01f);
-  push_bf16(vp + "pos_embed.weight", {v_pos_grid * v_pos_grid, v_hidden}, 0.03f);
-  const std::string vb = vp + "blocks.0.";
-  push_bf16(vb + "norm1.weight", {v_hidden}, 0.1f);
-  push_bf16(vb + "norm1.bias", {v_hidden}, 0.01f);
-  push_bf16(vb + "norm2.weight", {v_hidden}, 0.1f);
-  push_bf16(vb + "norm2.bias", {v_hidden}, 0.01f);
-  push_bf16(vb + "attn.qkv.weight", {3 * v_hidden, v_hidden}, 0.02f);
-  push_bf16(vb + "attn.qkv.bias", {3 * v_hidden}, 0.01f);
-  push_bf16(vb + "attn.proj.weight", {v_hidden, v_hidden}, 0.02f);
-  push_bf16(vb + "attn.proj.bias", {v_hidden}, 0.01f);
-  push_bf16(vb + "mlp.linear_fc1.weight", {v_ffn, v_hidden}, 0.02f);
-  push_bf16(vb + "mlp.linear_fc1.bias", {v_ffn}, 0.01f);
-  push_bf16(vb + "mlp.linear_fc2.weight", {v_hidden, v_ffn}, 0.02f);
-  push_bf16(vb + "mlp.linear_fc2.bias", {v_hidden}, 0.01f);
-  push_bf16(vp + "merger.norm.weight", {v_hidden}, 0.1f);
-  push_bf16(vp + "merger.norm.bias", {v_hidden}, 0.01f);
-  push_bf16(vp + "merger.linear_fc1.weight", {v_merged_cols, v_merged_cols}, 0.02f);
-  push_bf16(vp + "merger.linear_fc1.bias", {v_merged_cols}, 0.01f);
-  push_bf16(vp + "merger.linear_fc2.weight", {hidden, v_merged_cols}, 0.02f);
-  push_bf16(vp + "merger.linear_fc2.bias", {hidden}, 0.01f);
+  if (with_vision) {
+    const std::string vp = "model.visual.";
+    push_bf16(vp + "patch_embed.proj.weight", {v_hidden, 3, v_tpatch, v_patch, v_patch}, 0.02f);
+    push_bf16(vp + "patch_embed.proj.bias", {v_hidden}, 0.01f);
+    push_bf16(vp + "pos_embed.weight", {v_pos_grid * v_pos_grid, v_hidden}, 0.03f);
+    const std::string vb = vp + "blocks.0.";
+    push_bf16(vb + "norm1.weight", {v_hidden}, 0.1f);
+    push_bf16(vb + "norm1.bias", {v_hidden}, 0.01f);
+    push_bf16(vb + "norm2.weight", {v_hidden}, 0.1f);
+    push_bf16(vb + "norm2.bias", {v_hidden}, 0.01f);
+    push_bf16(vb + "attn.qkv.weight", {3 * v_hidden, v_hidden}, 0.02f);
+    push_bf16(vb + "attn.qkv.bias", {3 * v_hidden}, 0.01f);
+    push_bf16(vb + "attn.proj.weight", {v_hidden, v_hidden}, 0.02f);
+    push_bf16(vb + "attn.proj.bias", {v_hidden}, 0.01f);
+    push_bf16(vb + "mlp.linear_fc1.weight", {v_ffn, v_hidden}, 0.02f);
+    push_bf16(vb + "mlp.linear_fc1.bias", {v_ffn}, 0.01f);
+    push_bf16(vb + "mlp.linear_fc2.weight", {v_hidden, v_ffn}, 0.02f);
+    push_bf16(vb + "mlp.linear_fc2.bias", {v_hidden}, 0.01f);
+    push_bf16(vp + "merger.norm.weight", {v_hidden}, 0.1f);
+    push_bf16(vp + "merger.norm.bias", {v_hidden}, 0.01f);
+    push_bf16(vp + "merger.linear_fc1.weight", {v_merged_cols, v_merged_cols}, 0.02f);
+    push_bf16(vp + "merger.linear_fc1.bias", {v_merged_cols}, 0.01f);
+    push_bf16(vp + "merger.linear_fc2.weight", {hidden, v_merged_cols}, 0.02f);
+    push_bf16(vp + "merger.linear_fc2.bias", {hidden}, 0.01f);
+  }
 
   const fs::path ckpt = dir / "model.safetensors";
   std::vector<std::pair<std::string, TensorView>> tv;
@@ -576,317 +582,526 @@ ParityStats check_parity(const std::vector<float>& got, const std::vector<float>
 }  // namespace
 
 int main() {
-  int dev_count = 0;
-  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count < 1) {
-    std::printf("SKIP magi2_refmod_lifecycle: no CUDA device\n");
-    return 0;
-  }
-  CUDA_CHECK(cudaSetDevice(0));
+  return test_gpu::run("magi2_refmod_lifecycle", [] {
+    CUDA_CHECK(cudaSetDevice(0));
 
-  bool found_magi2_hook = false;
-  for (const engine::Family& f : engine::families()) {
-    if (f.name != nullptr && std::string_view(f.name) == "magi2") {
-      found_magi2_hook = (f.build_refmod != nullptr);
+    bool found_magi2_hook = false;
+    for (const engine::Family& f : engine::families()) {
+      if (f.name != nullptr && std::string_view(f.name) == "magi2") {
+        found_magi2_hook = (f.build_refmod != nullptr);
+      }
     }
-  }
-  require(found_magi2_hook, "magi2 family registered with non-null build_refmod hook");
+    require(found_magi2_hook, "magi2 family registered with non-null build_refmod hook");
 
-  const check::ScratchDir tmp("magi2_refmod_lifecycle");
-  const fs::path scratch = tmp.dir;
+    const check::ScratchDir tmp("magi2_refmod_lifecycle");
+    const fs::path scratch = tmp.dir;
 
-  const Config cfg = make_mini_dit_config();
-  const fs::path dit_ckpt = build_mini_dit_checkpoint(scratch / "dit", cfg);
-  const fs::path qwen_ckpt = build_mini_qwen35_with_vision(scratch / "qwen", cfg.text_in_channels);
-  const fs::path wan_ckpt = build_mini_wan_vae_encoder(scratch / "wan_vae.safetensors", cfg.video_in_channels);
-  const auto [ear_ckpt, ear_stats] = build_mini_ear_vae_encoder(scratch / "ear_vae");
+    const Config cfg = make_mini_dit_config();
+    const fs::path dit_ckpt = build_mini_dit_checkpoint(scratch / "dit", cfg);
+    const fs::path qwen_ckpt = build_mini_qwen35_checkpoint(scratch / "qwen", cfg.text_in_channels, true);
+    const fs::path qwen_text_only_ckpt =
+        build_mini_qwen35_checkpoint(scratch / "qwen_text_only", cfg.text_in_channels, false);
+    const fs::path wan_ckpt = build_mini_wan_vae_encoder(scratch / "wan_vae.safetensors", cfg.video_in_channels);
+    const auto [ear_ckpt, ear_stats] = build_mini_ear_vae_encoder(scratch / "ear_vae");
 
-  std::vector<std::uint8_t> img_rgb(64u * 64u * 3u);
-  for (int y = 0; y < 64; ++y) {
-    for (int x = 0; x < 64; ++x) {
-      const bool hi = ((x / 8) ^ (y / 8)) & 1;
-      const std::size_t off = (static_cast<std::size_t>(y) * 64u + static_cast<std::size_t>(x)) * 3u;
-      img_rgb[off + 0] = hi ? 240u : 20u;
-      img_rgb[off + 1] = static_cast<std::uint8_t>(y * 4);
-      img_rgb[off + 2] = static_cast<std::uint8_t>(x * 4);
+    std::vector<std::uint8_t> img_rgb(64u * 64u * 3u);
+    for (int y = 0; y < 64; ++y) {
+      for (int x = 0; x < 64; ++x) {
+        const bool hi = ((x / 8) ^ (y / 8)) & 1;
+        const std::size_t off = (static_cast<std::size_t>(y) * 64u + static_cast<std::size_t>(x)) * 3u;
+        img_rgb[off + 0] = hi ? 240u : 20u;
+        img_rgb[off + 1] = static_cast<std::uint8_t>(y * 4);
+        img_rgb[off + 2] = static_cast<std::uint8_t>(x * 4);
+      }
     }
-  }
-  const fs::path img_png = scratch / "ref_img.png";
-  engine::write_png(img_rgb.data(), 64, 64, img_png);
+    const fs::path img_png = scratch / "ref_img.png";
+    engine::write_png(img_rgb.data(), 64, 64, img_png);
 
-  std::vector<std::uint8_t> mask_rgb(64u * 64u * 3u, 0u);
-  for (int y = 16; y < 48; ++y) {
-    for (int x = 16; x < 48; ++x) {
-      const std::size_t off = (static_cast<std::size_t>(y) * 64u + static_cast<std::size_t>(x)) * 3u;
-      mask_rgb[off + 0] = mask_rgb[off + 1] = mask_rgb[off + 2] = 255u;
+    std::vector<std::uint8_t> img_16x9_rgb(128u * 72u * 3u);
+    for (int y = 0; y < 72; ++y) {
+      for (int x = 0; x < 128; ++x) {
+        const bool stripe = ((x / 16) + (y / 9)) & 1;
+        const std::size_t off = (static_cast<std::size_t>(y) * 128u + static_cast<std::size_t>(x)) * 3u;
+        img_16x9_rgb[off + 0] = stripe ? 210u : 40u;
+        img_16x9_rgb[off + 1] = static_cast<std::uint8_t>(x * 2);
+        img_16x9_rgb[off + 2] = static_cast<std::uint8_t>(y * 3);
+      }
     }
-  }
-  const fs::path mask_png = scratch / "ref_mask.png";
-  engine::write_png(mask_rgb.data(), 64, 64, mask_png);
+    const fs::path img_16x9_png = scratch / "ref_img_16x9.png";
+    engine::write_png(img_16x9_rgb.data(), 128, 72, img_16x9_png);
 
-  const int aud_samples = 44100 * 2 + 8820;
-  std::vector<float> aud_stereo(static_cast<std::size_t>(aud_samples) * 2u);
-  for (int i = 0; i < aud_samples; ++i) {
-    const double t = static_cast<double>(i) / 44100.0;
-    const float l = static_cast<float>(0.35 * std::sin(2.0 * std::numbers::pi * 330.0 * t) +
-                                       0.2 * std::sin(2.0 * std::numbers::pi * 780.0 * t));
-    const float r = static_cast<float>(0.35 * std::sin(2.0 * std::numbers::pi * 440.0 * t) +
-                                       0.2 * std::cos(2.0 * std::numbers::pi * 660.0 * t));
-    aud_stereo[static_cast<std::size_t>(i) * 2u + 0u] = l;
-    aud_stereo[static_cast<std::size_t>(i) * 2u + 1u] = r;
-  }
-  const fs::path aud_wav = scratch / "ref_aud.wav";
-  write_wav_stereo_s16(aud_wav, aud_stereo, 44100);
+    std::vector<std::uint8_t> mask_rgb(64u * 64u * 3u, 0u);
+    for (int y = 16; y < 48; ++y) {
+      for (int x = 16; x < 48; ++x) {
+        const std::size_t off = (static_cast<std::size_t>(y) * 64u + static_cast<std::size_t>(x)) * 3u;
+        mask_rgb[off + 0] = mask_rgb[off + 1] = mask_rgb[off + 2] = 255u;
+      }
+    }
+    const fs::path mask_png = scratch / "ref_mask.png";
+    engine::write_png(mask_rgb.data(), 64, 64, mask_png);
 
-  const fs::path img_rm_path = scratch / "magi2_img.safetensors";
-  const fs::path img_masked_path = scratch / "magi2_img_masked.safetensors";
-  const fs::path aud_rm_path = scratch / "magi2_aud.safetensors";
+    const int aud_samples = 44100 * 2 + 8820;
+    std::vector<float> aud_stereo(static_cast<std::size_t>(aud_samples) * 2u);
+    for (int i = 0; i < aud_samples; ++i) {
+      const double t = static_cast<double>(i) / 44100.0;
+      const float l = static_cast<float>(0.35 * std::sin(2.0 * std::numbers::pi * 330.0 * t) +
+                                         0.2 * std::sin(2.0 * std::numbers::pi * 780.0 * t));
+      const float r = static_cast<float>(0.35 * std::sin(2.0 * std::numbers::pi * 440.0 * t) +
+                                         0.2 * std::cos(2.0 * std::numbers::pi * 660.0 * t));
+      aud_stereo[static_cast<std::size_t>(i) * 2u + 0u] = l;
+      aud_stereo[static_cast<std::size_t>(i) * 2u + 1u] = r;
+    }
+    const fs::path aud_wav = scratch / "ref_aud.wav";
+    write_wav_stereo_s16(aud_wav, aud_stereo, 44100);
 
-  {
-    engine::RefModBuild img_req{};
-    img_req.sources = {{engine::RefModKind::image, img_png, 0.0, 0}};
-    img_req.output = parse::utf8_from_path(img_rm_path);
-    img_req.name = "hero_face";
-    img_req.dtype = Dtype::f32;
-    img_req.options = {
-        "family=magi2",
-        "device=0",
-        "video-vae=" + parse::utf8_from_path(wan_ckpt),
-        "text-encoder=" + parse::utf8_from_path(qwen_ckpt),
-    };
-    const engine::RefModSummary s_img = engine::build_refmod(img_req);
-    require(s_img.item_count == 1 && s_img.format_version == 4, "build_refmod image summary");
+    const fs::path img_rm_path = scratch / "magi2_img.safetensors";
+    const fs::path img_16x9_rm_path = scratch / "magi2_img_16x9.safetensors";
+    const fs::path img_masked_path = scratch / "magi2_img_masked.safetensors";
+    const fs::path aud_rm_path = scratch / "magi2_aud.safetensors";
 
-    VramScope vram;
-    img_req.output = parse::utf8_from_path(img_masked_path);
-    img_req.mask = mask_png;
-    const engine::RefModSummary s_masked = engine::build_refmod(img_req);
-    require(s_masked.item_count == 1, "build_refmod masked image summary");
-
-    engine::RefModBuild aud_req{};
-    aud_req.sources = {{engine::RefModKind::audio, aud_wav, 0.0, 0}};
-    aud_req.output = parse::utf8_from_path(aud_rm_path);
-    aud_req.name = "hero_voice";
-    aud_req.dtype = Dtype::f32;
-    aud_req.options = {
-        "checkpoint=" + parse::utf8_from_path(dit_ckpt),
-        "device=0",
-        "audio-vae=" + parse::utf8_from_path(ear_ckpt),
-        "audio-latent-stats=" + parse::utf8_from_path(ear_stats),
-    };
-    const engine::RefModSummary s_aud = engine::build_refmod(aud_req);
-    require(s_aud.item_count == 1 && s_aud.format_version == 4, "build_refmod audio summary");
-
-    vram.check_clean("build_refmod");
-    cuda::memory_ledger().verify();
-    require(cuda::memory_ledger().snapshot().healthy, "memory_ledger healthy after build_refmod");
-  }
-
-  const auto loaded_img = refmod::load(img_rm_path, k_magi2_refmod_schema);
-  require(loaded_img.size() == 1 && loaded_img[0].kind == refmod::Kind::image, "saved img loads");
-  require(loaded_img[0].channels == 48 && loaded_img[0].vision_dim == 5120 && loaded_img[0].vision_rows > 0,
-          "saved img has 48ch + 5120d vision_tokens");
-  const auto loaded_aud = refmod::load(aud_rm_path, k_magi2_refmod_schema);
-  require(loaded_aud.size() == 1 && loaded_aud[0].kind == refmod::Kind::audio && loaded_aud[0].channels == 64 &&
-              loaded_aud[0].audio_streams == 1 && loaded_aud[0].sample_rate == 44100,
-          "saved aud has 64ch 1-stream 44.1kHz");
-
-  const gpu::Profile prof = gpu::pick(gpu::read(0), {});
-  gpu::Stream stream = gpu::Stream::create(true);
-  const engine::Family fam = models::magi2::family();
-
-  ParityStats img_vid_stats{};
-  ParityStats img_aud_stats{};
-  ParityStats aud_vid_stats{};
-  ParityStats aud_aud_stats{};
-  double ret_mut_rl2 = 0.0;
-  double curve_mut_rl2 = 0.0;
-
-  {
-    auto pipe = fam.create();
-
-    engine::Options base_opts{};
-    base_opts.checkpoint = dit_ckpt;
-    base_opts.text_encoder = qwen_ckpt;
-    base_opts.device = 0;
-    base_opts.steps = 2;
-    base_opts.is_decode = false;
-    base_opts.has_explicit_vram_budget = true;
-    base_opts.vram_budget_bytes = std::size_t(1024) << 20;
-
-    engine::RenderResult r_live_img{};
     {
-      engine::Options opts = base_opts;
-      opts.extra = {"fps=12.5", "seconds=0.5", "video-vae=" + parse::utf8_from_path(wan_ckpt)};
-      pipe->configure(opts, prof, stream, nullptr, nullptr);
-      const tela_picture pic{img_rgb.data(), 64, 64, 0.0, 0};
-      tela_inputs in{};
-      in.prompt = "Keep @Image1 identity";
-      in.width = 64;
-      in.height = 64;
-      in.seed = 101;
-      in.sheets = &pic;
-      in.sheet_count = 1;
-      r_live_img = pipe->render(in, stream, nullptr, nullptr);
-      pipe->release_vram(stream);
-      gpu::sync_download(stream);
-    }
+      engine::RefModBuild img_req{};
+      img_req.sources = {{engine::RefModKind::image, img_png, 0.0, 0}};
+      img_req.output = parse::utf8_from_path(img_rm_path);
+      img_req.name = "hero_face";
+      img_req.dtype = Dtype::f32;
+      img_req.options = {
+          "family=magi2",
+          "device=0",
+          "video-vae=" + parse::utf8_from_path(wan_ckpt),
+          "text-encoder=" + parse::utf8_from_path(qwen_ckpt),
+      };
+      const engine::RefModSummary s_img = engine::build_refmod(img_req);
+      require(s_img.item_count == 1 && s_img.format_version == 4, "build_refmod image summary");
 
-    VramScope vram;
+      VramScope vram;
+      engine::RefModBuild img_16x9_req = img_req;
+      img_16x9_req.sources = {{engine::RefModKind::image, img_16x9_png, 0.0, 0}};
+      img_16x9_req.output = parse::utf8_from_path(img_16x9_rm_path);
+      img_16x9_req.name = "hero_16x9";
+      const engine::RefModSummary s_16x9 = engine::build_refmod(img_16x9_req);
+      require(s_16x9.item_count == 1 && s_16x9.format_version == 4, "build_refmod 16:9 image summary");
 
-    engine::RenderResult r_rm_img{};
-    {
-      engine::Options opts = base_opts;
-      opts.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(img_rm_path)};
-      pipe->configure(opts, prof, stream, nullptr, nullptr);
-      tela_inputs in{};
-      in.prompt = "Keep @Image1 identity";
-      in.width = 64;
-      in.height = 64;
-      in.seed = 101;
-      r_rm_img = pipe->render(in, stream, nullptr, nullptr);
-    }
-    img_vid_stats = check_parity(r_rm_img.latent, r_live_img.latent, "image refmod vs live --ref (video latent)");
-    img_aud_stats =
-        check_parity(r_rm_img.audio_latent, r_live_img.audio_latent, "image refmod vs live --ref (audio latent)");
+      img_req.output = parse::utf8_from_path(img_masked_path);
+      img_req.mask = mask_png;
+      const engine::RefModSummary s_masked = engine::build_refmod(img_req);
+      require(s_masked.item_count == 1, "build_refmod masked image summary");
 
-    engine::RenderResult r_live_aud{};
-    {
-      engine::Options opts = base_opts;
-      opts.extra = {
-          "fps=12.5",
-          "seconds=0.5",
+      engine::RefModBuild aud_req{};
+      aud_req.sources = {{engine::RefModKind::audio, aud_wav, 0.0, 0}};
+      aud_req.output = parse::utf8_from_path(aud_rm_path);
+      aud_req.name = "hero_voice";
+      aud_req.dtype = Dtype::f32;
+      aud_req.max_seconds = 1e12;
+      aud_req.options = {
+          "checkpoint=" + parse::utf8_from_path(dit_ckpt),
+          "device=0",
           "audio-vae=" + parse::utf8_from_path(ear_ckpt),
           "audio-latent-stats=" + parse::utf8_from_path(ear_stats),
       };
-      pipe->configure(opts, prof, stream, nullptr, nullptr);
-      const engine::Pcm pcm = engine::read_pcm(aud_wav);
-      tela_inputs in{};
-      in.prompt = "Match @Audio1 voice";
-      in.width = 64;
-      in.height = 64;
-      in.seed = 202;
-      in.audio = pcm.samples.data();
-      in.audio_samples = pcm.count;
-      in.audio_rate = pcm.rate;
-      in.audio_channels = 2;
-      r_live_aud = pipe->render(in, stream, nullptr, nullptr);
-    }
+      const engine::RefModSummary s_aud = engine::build_refmod(aud_req);
+      require(s_aud.item_count == 1 && s_aud.format_version == 4, "build_refmod audio summary");
 
-    engine::RenderResult r_rm_aud{};
-    {
-      engine::Options opts = base_opts;
-      opts.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(aud_rm_path)};
-      pipe->configure(opts, prof, stream, nullptr, nullptr);
-      tela_inputs in{};
-      in.prompt = "Match @Audio1 voice";
-      in.width = 64;
-      in.height = 64;
-      in.seed = 202;
-      r_rm_aud = pipe->render(in, stream, nullptr, nullptr);
-    }
-    aud_vid_stats = check_parity(r_rm_aud.latent, r_live_aud.latent, "audio refmod vs live --audio (video latent)");
-    aud_aud_stats =
-        check_parity(r_rm_aud.audio_latent, r_live_aud.audio_latent, "audio refmod vs live --audio (audio latent)");
-
-    {
-      refmod::Item mut = loaded_img[0];
-      for (std::size_t i = 0; i < mut.latent.size(); ++i) {
-        mut.latent[i] = ((i % 2u) == 0u) ? 4.0f : -4.0f;
+      engine::RefModBuild bad_aud_mask = aud_req;
+      bad_aud_mask.mask = mask_png;
+      bad_aud_mask.output = parse::utf8_from_path(scratch / "bad_aud_mask.safetensors");
+      bool threw_mask_err = false;
+      try {
+        (void)engine::build_refmod(bad_aud_mask);
+      } catch (const parse::ValidationError&) {
+        threw_mask_err = true;
       }
-      const fs::path base_mut_path = scratch / "mut_img_base.safetensors";
-      refmod::save(base_mut_path, std::span<const refmod::Item>(&mut, 1), k_magi2_refmod_schema, "mut_base",
-                   Dtype::f32);
-      mut.retention = 0.2f;
-      const fs::path weak_mut_path = scratch / "mut_img_weak.safetensors";
-      refmod::save(weak_mut_path, std::span<const refmod::Item>(&mut, 1), k_magi2_refmod_schema, "mut_weak",
-                   Dtype::f32);
+      require(threw_mask_err, "audio-only build_refmod with --mask must throw parse::ValidationError");
 
-      engine::Options o1 = base_opts;
-      o1.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(base_mut_path)};
-      pipe->configure(o1, prof, stream, nullptr, nullptr);
-      tela_inputs in{};
-      in.prompt = "Keep @Image1 identity";
-      in.width = 64;
-      in.height = 64;
-      in.seed = 303;
-      const engine::RenderResult r_base = pipe->render(in, stream, nullptr, nullptr);
+      const fs::path models_root = scratch / "models_root";
+      fs::create_directories(models_root / "vae");
+      fs::create_directories(models_root / "text_encoders");
+      fs::copy_file(wan_ckpt, models_root / "vae" / "wan_bare.safetensors");
+      fs::copy_file(ear_ckpt, models_root / "vae" / "ear_bare.safetensors");
+      fs::copy_file(ear_stats, models_root / "vae" / "ear_stats_bare.safetensors");
+      fs::copy_file(qwen_ckpt, models_root / "text_encoders" / "qwen_bare.safetensors");
+      fs::copy_file(qwen_ckpt.parent_path() / "config.json", models_root / "text_encoders" / "config.json");
+      fs::copy_file(qwen_ckpt.parent_path() / "tokenizer.json",
+                    models_root / "text_encoders" / "custom_qwen_tok.json");
 
-      engine::Options o2 = base_opts;
-      o2.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(weak_mut_path)};
-      pipe->configure(o2, prof, stream, nullptr, nullptr);
-      const engine::RenderResult r_weak = pipe->render(in, stream, nullptr, nullptr);
-      ret_mut_rl2 = rel_l2(r_weak.latent, to_f64(r_base.latent));
-      require(ret_mut_rl2 > 1e-3,
-              "retention mutation must measurably alter output (got rel_l2=" + std::to_string(ret_mut_rl2) + ")");
+      engine::RefModBuild bare_img_req{};
+      bare_img_req.sources = {{engine::RefModKind::image, img_png, 0.0, 0}};
+      bare_img_req.output = "bare_img_out";
+      bare_img_req.dtype = Dtype::f32;
+      bare_img_req.options = {
+          "family=magi2",
+          "device=0",
+          "models=" + parse::utf8_from_path(models_root),
+          "video-vae=wan_bare.safetensors",
+          "text-encoder=qwen_bare.safetensors",
+          "tokenizer=custom_qwen_tok.json",
+      };
+      const engine::RefModSummary s_bare_img = engine::build_refmod(bare_img_req);
+      require(s_bare_img.path == models_root / "refmods" / "bare_img_out.safetensors",
+              "bare image build_refmod resolves --models vae/text_encoders/tokenizer and refmods output");
+      require(refmod::load(s_bare_img.path, k_magi2_refmod_schema).size() == 1,
+              "bare image refmod loads cleanly");
+
+      engine::RefModBuild bare_aud_req{};
+      bare_aud_req.sources = {{engine::RefModKind::audio, aud_wav, 0.0, 0}};
+      bare_aud_req.output = "bare_aud_out";
+      bare_aud_req.dtype = Dtype::f32;
+      bare_aud_req.options = {
+          "family=magi2",
+          "device=0",
+          "models=" + parse::utf8_from_path(models_root),
+          "audio-vae=ear_bare.safetensors",
+          "audio-latent-stats=ear_stats_bare.safetensors",
+      };
+      const engine::RefModSummary s_bare_aud = engine::build_refmod(bare_aud_req);
+      require(s_bare_aud.path == models_root / "refmods" / "bare_aud_out.safetensors",
+              "bare audio build_refmod resolves --models audio-vae and audio-latent-stats before validation");
+      require(refmod::load(s_bare_aud.path, k_magi2_refmod_schema).size() == 1,
+              "bare audio refmod loads cleanly");
+
+      vram.check_clean("build_refmod");
+      cuda::memory_ledger().verify();
+      require(cuda::memory_ledger().snapshot().healthy, "memory_ledger healthy after build_refmod");
     }
+
+    const auto loaded_img = refmod::load(img_rm_path, k_magi2_refmod_schema);
+    require(loaded_img.size() == 1 && loaded_img[0].kind == refmod::Kind::image, "saved img loads");
+    require(loaded_img[0].channels == 48 && loaded_img[0].vision_dim == 5120 && loaded_img[0].vision_rows > 0,
+            "saved img has 48ch + 5120d vision_tokens");
+    const auto loaded_16x9 = refmod::load(img_16x9_rm_path, k_magi2_refmod_schema);
+    require(loaded_16x9.size() == 1 && loaded_16x9[0].h == 48 && loaded_16x9[0].w == 85 &&
+                loaded_16x9[0].spatial_patch == 1,
+            "saved 16:9 img has odd canonical bucket latent 48x85 with spatial_patch=1");
+    const auto loaded_aud = refmod::load(aud_rm_path, k_magi2_refmod_schema);
+    require(loaded_aud.size() == 1 && loaded_aud[0].kind == refmod::Kind::audio && loaded_aud[0].channels == 64 &&
+                loaded_aud[0].audio_streams == 1 && loaded_aud[0].sample_rate == 44100,
+            "saved aud has 64ch 1-stream 44.1kHz");
+
+    const gpu::Profile prof = gpu::pick(gpu::read(0), {});
+    gpu::Stream stream = gpu::Stream::create(true);
+    const engine::Family fam = models::magi2::family();
+
+    ParityStats img_vid_stats{};
+    ParityStats img_aud_stats{};
+    ParityStats img_16x9_vid_stats{};
+    ParityStats img_16x9_aud_stats{};
+    ParityStats mixed_vid_stats{};
+    ParityStats mixed_aud_stats{};
+    ParityStats text_only_vid_stats{};
+    ParityStats text_only_aud_stats{};
+    ParityStats aud_vid_stats{};
+    ParityStats aud_aud_stats{};
+    double ret_mut_rl2 = 0.0;
+    double curve_mut_rl2 = 0.0;
 
     {
-      refmod::Item vid{};
-      vid.kind = refmod::Kind::video;
-      vid.family = "magi2";
-      vid.channels = 48;
-      vid.audio_streams = 1;
-      vid.spatial_patch = 2;
-      vid.t = 2;
-      vid.h = 4;
-      vid.w = 4;
-      vid.sample_rate = 44100;
-      vid.name = "curve_vid";
-      vid.source = "video";
-      vid.latent.resize(48u * 2u * 4u * 4u);
-      for (std::size_t i = 0; i < vid.latent.size(); ++i) {
-        vid.latent[i] = ((i % 2u) == 0u) ? 5.0f : -5.0f;
+      auto pipe = fam.create();
+
+      engine::Options base_opts{};
+      base_opts.checkpoint = dit_ckpt;
+      base_opts.text_encoder = qwen_ckpt;
+      base_opts.device = 0;
+      base_opts.steps = 2;
+      base_opts.is_decode = false;
+      base_opts.has_explicit_vram_budget = true;
+      base_opts.vram_budget_bytes = std::size_t(1024) << 20;
+
+      engine::RenderResult r_live_img{};
+      {
+        engine::Options opts = base_opts;
+        opts.extra = {"fps=12.5", "seconds=0.5", "video-vae=" + parse::utf8_from_path(wan_ckpt)};
+        pipe->configure(opts, prof, stream, nullptr, nullptr);
+        const tela_picture pic{img_rgb.data(), 64, 64, 0.0, 0};
+        tela_inputs in{};
+        in.prompt = "Keep @Image1 identity";
+        in.width = 64;
+        in.height = 64;
+        in.seed = 101;
+        in.sheets = &pic;
+        in.sheet_count = 1;
+        r_live_img = pipe->render(in, stream, nullptr, nullptr);
+        pipe->release_vram(stream);
+        gpu::sync_download(stream);
       }
-      vid.vision_rows = 4;
-      vid.vision_dim = k_qwen35_feature_dim;
-      vid.vision_grid_h = 4;
-      vid.vision_grid_w = 4;
-      vid.vision_timestamps = {0.5f};
-      vid.vision_encoder_id = std::string(k_magi2_vision_encoder_id);
-      vid.vision_tokens.assign(4u * 5120u, 0.05f);
 
-      const fs::path v_base_path = scratch / "mut_vid_base.safetensors";
-      refmod::save(v_base_path, std::span<const refmod::Item>(&vid, 1), k_magi2_refmod_schema, "vbase", Dtype::f32);
-      vid.frame_curve = refmod::CurveSpec{refmod::CurveDirection::concept_at_start, refmod::CurveShape::linear, 0.1f,
-                                          true};
-      const fs::path v_curve_path = scratch / "mut_vid_curve.safetensors";
-      refmod::save(v_curve_path, std::span<const refmod::Item>(&vid, 1), k_magi2_refmod_schema, "vcurve", Dtype::f32);
+      VramScope vram;
 
-      engine::Options o1 = base_opts;
-      o1.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(v_base_path)};
-      pipe->configure(o1, prof, stream, nullptr, nullptr);
-      tela_inputs in{};
-      in.prompt = "Follow @Video1 motion";
-      in.width = 64;
-      in.height = 64;
-      in.seed = 404;
-      const engine::RenderResult r_vbase = pipe->render(in, stream, nullptr, nullptr);
+      engine::RenderResult r_rm_img{};
+      {
+        engine::Options opts = base_opts;
+        opts.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(img_rm_path)};
+        pipe->configure(opts, prof, stream, nullptr, nullptr);
+        tela_inputs in{};
+        in.prompt = "Keep @Image1 identity";
+        in.width = 64;
+        in.height = 64;
+        in.seed = 101;
+        r_rm_img = pipe->render(in, stream, nullptr, nullptr);
+      }
+      img_vid_stats = check_parity(r_rm_img.latent, r_live_img.latent, "image refmod vs live --ref (video latent)");
+      img_aud_stats =
+          check_parity(r_rm_img.audio_latent, r_live_img.audio_latent, "image refmod vs live --ref (audio latent)");
 
-      engine::Options o2 = base_opts;
-      o2.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(v_curve_path)};
-      pipe->configure(o2, prof, stream, nullptr, nullptr);
-      const engine::RenderResult r_vcurve = pipe->render(in, stream, nullptr, nullptr);
-      curve_mut_rl2 = rel_l2(r_vcurve.latent, to_f64(r_vbase.latent));
-      require(curve_mut_rl2 > 1e-3,
-              "frame_curve mutation must measurably alter output (got rel_l2=" + std::to_string(curve_mut_rl2) + ")");
+      {
+        engine::RenderResult r_live_16x9{};
+        {
+          engine::Options opts = base_opts;
+          opts.extra = {"fps=12.5", "seconds=0.5", "video-vae=" + parse::utf8_from_path(wan_ckpt)};
+          pipe->configure(opts, prof, stream, nullptr, nullptr);
+          const tela_picture pic16x9{img_16x9_rgb.data(), 128, 72, 0.0, 0};
+          tela_inputs in{};
+          in.prompt = "Keep @Image1 framing";
+          in.width = 64;
+          in.height = 64;
+          in.seed = 151;
+          in.sheets = &pic16x9;
+          in.sheet_count = 1;
+          r_live_16x9 = pipe->render(in, stream, nullptr, nullptr);
+        }
+        engine::RenderResult r_rm_16x9{};
+        {
+          engine::Options opts = base_opts;
+          opts.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(img_16x9_rm_path)};
+          pipe->configure(opts, prof, stream, nullptr, nullptr);
+          tela_inputs in{};
+          in.prompt = "Keep @Image1 framing";
+          in.width = 64;
+          in.height = 64;
+          in.seed = 151;
+          r_rm_16x9 = pipe->render(in, stream, nullptr, nullptr);
+        }
+        img_16x9_vid_stats =
+            check_parity(r_rm_16x9.latent, r_live_16x9.latent, "16:9 odd-latent refmod vs live --ref (video)");
+        img_16x9_aud_stats =
+            check_parity(r_rm_16x9.audio_latent, r_live_16x9.audio_latent, "16:9 odd-latent refmod vs live --ref (audio)");
+      }
+
+      {
+        const std::array<tela_picture, 2> both_pics = {{
+            tela_picture{img_rgb.data(), 64, 64, 0.0, 0},
+            tela_picture{img_16x9_rgb.data(), 128, 72, 0.0, 0},
+        }};
+        engine::RenderResult r_both_live{};
+        {
+          engine::Options opts = base_opts;
+          opts.extra = {"fps=12.5", "seconds=0.5", "video-vae=" + parse::utf8_from_path(wan_ckpt)};
+          pipe->configure(opts, prof, stream, nullptr, nullptr);
+          tela_inputs in{};
+          in.prompt = "Combine @Image1 and @Image2";
+          in.width = 64;
+          in.height = 64;
+          in.seed = 161;
+          in.sheets = both_pics.data();
+          in.sheet_count = 2;
+          r_both_live = pipe->render(in, stream, nullptr, nullptr);
+        }
+        engine::RenderResult r_mixed{};
+        {
+          engine::Options opts = base_opts;
+          opts.extra = {
+              "fps=12.5",
+              "seconds=0.5",
+              "video-vae=" + parse::utf8_from_path(wan_ckpt),
+              "refmod=" + parse::utf8_from_path(img_16x9_rm_path),
+          };
+          pipe->configure(opts, prof, stream, nullptr, nullptr);
+          tela_inputs in{};
+          in.prompt = "Combine @Image1 and @Image2";
+          in.width = 64;
+          in.height = 64;
+          in.seed = 161;
+          in.sheets = &both_pics[0];
+          in.sheet_count = 1;
+          r_mixed = pipe->render(in, stream, nullptr, nullptr);
+        }
+        mixed_vid_stats =
+            check_parity(r_mixed.latent, r_both_live.latent, "mixed live --ref + --refmod vs all-live (video)");
+        mixed_aud_stats =
+            check_parity(r_mixed.audio_latent, r_both_live.audio_latent, "mixed live --ref + --refmod vs all-live (audio)");
+      }
+
+      {
+        engine::Options opts = base_opts;
+        opts.text_encoder = qwen_text_only_ckpt;
+        opts.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(img_rm_path)};
+        pipe->configure(opts, prof, stream, nullptr, nullptr);
+        tela_inputs in{};
+        in.prompt = "Keep @Image1 identity";
+        in.width = 64;
+        in.height = 64;
+        in.seed = 101;
+        const engine::RenderResult r_text_only = pipe->render(in, stream, nullptr, nullptr);
+        text_only_vid_stats =
+            check_parity(r_text_only.latent, r_rm_img.latent, "text-only Qwen3.5 --refmod vs vision Qwen3.5 (video)");
+        text_only_aud_stats = check_parity(r_text_only.audio_latent, r_rm_img.audio_latent,
+                                           "text-only Qwen3.5 --refmod vs vision Qwen3.5 (audio)");
+
+        engine::Options live_no_vis = base_opts;
+        live_no_vis.text_encoder = qwen_text_only_ckpt;
+        live_no_vis.extra = {"fps=12.5", "seconds=0.5", "video-vae=" + parse::utf8_from_path(wan_ckpt)};
+        pipe->configure(live_no_vis, prof, stream, nullptr, nullptr);
+        const tela_picture pic{img_rgb.data(), 64, 64, 0.0, 0};
+        tela_inputs in_live{};
+        in_live.prompt = "Keep @Image1 identity";
+        in_live.width = 64;
+        in_live.height = 64;
+        in_live.seed = 101;
+        in_live.sheets = &pic;
+        in_live.sheet_count = 1;
+        bool threw_no_vision = false;
+        try {
+          (void)pipe->render(in_live, stream, nullptr, nullptr);
+        } catch (const parse::ValidationError&) {
+          threw_no_vision = true;
+        }
+        require(threw_no_vision, "live --ref on text-only Qwen3.5 checkpoint must throw parse::ValidationError");
+      }
+
+      engine::RenderResult r_live_aud{};
+      {
+        engine::Options opts = base_opts;
+        opts.extra = {
+            "fps=12.5",
+            "seconds=0.5",
+            "audio-vae=" + parse::utf8_from_path(ear_ckpt),
+            "audio-latent-stats=" + parse::utf8_from_path(ear_stats),
+        };
+        pipe->configure(opts, prof, stream, nullptr, nullptr);
+        const engine::Pcm pcm = engine::read_pcm(aud_wav);
+        tela_inputs in{};
+        in.prompt = "Match @Audio1 voice";
+        in.width = 64;
+        in.height = 64;
+        in.seed = 202;
+        in.audio = pcm.samples.data();
+        in.audio_samples = pcm.count;
+        in.audio_rate = pcm.rate;
+        in.audio_channels = 2;
+        r_live_aud = pipe->render(in, stream, nullptr, nullptr);
+      }
+
+      engine::RenderResult r_rm_aud{};
+      {
+        engine::Options opts = base_opts;
+        opts.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(aud_rm_path)};
+        pipe->configure(opts, prof, stream, nullptr, nullptr);
+        tela_inputs in{};
+        in.prompt = "Match @Audio1 voice";
+        in.width = 64;
+        in.height = 64;
+        in.seed = 202;
+        r_rm_aud = pipe->render(in, stream, nullptr, nullptr);
+      }
+      aud_vid_stats = check_parity(r_rm_aud.latent, r_live_aud.latent, "audio refmod vs live --audio (video latent)");
+      aud_aud_stats =
+          check_parity(r_rm_aud.audio_latent, r_live_aud.audio_latent, "audio refmod vs live --audio (audio latent)");
+
+      {
+        refmod::Item mut = loaded_img[0];
+        for (std::size_t i = 0; i < mut.latent.size(); ++i) {
+          mut.latent[i] = ((i % 2u) == 0u) ? 4.0f : -4.0f;
+        }
+        const fs::path base_mut_path = scratch / "mut_img_base.safetensors";
+        refmod::save(base_mut_path, std::span<const refmod::Item>(&mut, 1), k_magi2_refmod_schema, "mut_base",
+                     Dtype::f32);
+        mut.retention = 0.2f;
+        const fs::path weak_mut_path = scratch / "mut_img_weak.safetensors";
+        refmod::save(weak_mut_path, std::span<const refmod::Item>(&mut, 1), k_magi2_refmod_schema, "mut_weak",
+                     Dtype::f32);
+
+        engine::Options o1 = base_opts;
+        o1.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(base_mut_path)};
+        pipe->configure(o1, prof, stream, nullptr, nullptr);
+        tela_inputs in{};
+        in.prompt = "Keep @Image1 identity";
+        in.width = 64;
+        in.height = 64;
+        in.seed = 303;
+        const engine::RenderResult r_base = pipe->render(in, stream, nullptr, nullptr);
+
+        engine::Options o2 = base_opts;
+        o2.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(weak_mut_path)};
+        pipe->configure(o2, prof, stream, nullptr, nullptr);
+        const engine::RenderResult r_weak = pipe->render(in, stream, nullptr, nullptr);
+        ret_mut_rl2 = rel_l2(r_weak.latent, to_f64(r_base.latent));
+        require(ret_mut_rl2 > 1e-3,
+                "retention mutation must measurably alter output (got rel_l2=" + std::to_string(ret_mut_rl2) + ")");
+      }
+
+      {
+        refmod::Item vid{};
+        vid.kind = refmod::Kind::video;
+        vid.family = "magi2";
+        vid.channels = 48;
+        vid.audio_streams = 1;
+        vid.spatial_patch = 1;
+        vid.t = 2;
+        vid.h = 4;
+        vid.w = 4;
+        vid.sample_rate = 44100;
+        vid.name = "curve_vid";
+        vid.source = "video";
+        vid.latent.resize(48u * 2u * 4u * 4u);
+        for (std::size_t i = 0; i < vid.latent.size(); ++i) {
+          vid.latent[i] = ((i % 2u) == 0u) ? 5.0f : -5.0f;
+        }
+        vid.vision_rows = 4;
+        vid.vision_dim = k_qwen35_feature_dim;
+        vid.vision_grid_h = 4;
+        vid.vision_grid_w = 4;
+        vid.vision_timestamps = {0.5f};
+        vid.vision_encoder_id = std::string(k_magi2_vision_encoder_id);
+        vid.vision_tokens.assign(4u * 5120u, 0.05f);
+
+        const fs::path v_base_path = scratch / "mut_vid_base.safetensors";
+        refmod::save(v_base_path, std::span<const refmod::Item>(&vid, 1), k_magi2_refmod_schema, "vbase", Dtype::f32);
+        vid.frame_curve = refmod::CurveSpec{refmod::CurveDirection::concept_at_start, refmod::CurveShape::linear, 0.1f,
+                                            true};
+        const fs::path v_curve_path = scratch / "mut_vid_curve.safetensors";
+        refmod::save(v_curve_path, std::span<const refmod::Item>(&vid, 1), k_magi2_refmod_schema, "vcurve", Dtype::f32);
+
+        engine::Options o1 = base_opts;
+        o1.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(v_base_path)};
+        pipe->configure(o1, prof, stream, nullptr, nullptr);
+        tela_inputs in{};
+        in.prompt = "Follow @Video1 motion";
+        in.width = 64;
+        in.height = 64;
+        in.seed = 404;
+        const engine::RenderResult r_vbase = pipe->render(in, stream, nullptr, nullptr);
+
+        engine::Options o2 = base_opts;
+        o2.extra = {"fps=12.5", "seconds=0.5", "refmod=" + parse::utf8_from_path(v_curve_path)};
+        pipe->configure(o2, prof, stream, nullptr, nullptr);
+        const engine::RenderResult r_vcurve = pipe->render(in, stream, nullptr, nullptr);
+        curve_mut_rl2 = rel_l2(r_vcurve.latent, to_f64(r_vbase.latent));
+        require(curve_mut_rl2 > 1e-3,
+                "frame_curve mutation must measurably alter output (got rel_l2=" + std::to_string(curve_mut_rl2) + ")");
+      }
+
+      pipe->release_vram(stream);
+      require(pipe->vram_mapped_bytes() == 0u, "release_vram must leave 0 mapped VRAM");
+      pipe.reset();
+      gpu::sync_download(stream);
+      vram.check_clean("magi2_refmod_lifecycle");
+      cuda::memory_ledger().verify();
+      require(cuda::memory_ledger().snapshot().healthy, "memory_ledger healthy after magi2_refmod_lifecycle");
     }
 
-    pipe->release_vram(stream);
-    require(pipe->vram_mapped_bytes() == 0u, "release_vram must leave 0 mapped VRAM");
-    pipe.reset();
-    gpu::sync_download(stream);
-    vram.check_clean("magi2_refmod_lifecycle");
-    cuda::memory_ledger().verify();
-    require(cuda::memory_ledger().snapshot().healthy, "memory_ledger healthy after magi2_refmod_lifecycle");
-  }
-
-  std::printf(
-      "PASS magi2_refmod_lifecycle:\n"
-      "  image parity: vid(rel_l2=%.3e, max_abs=%.3e, cos=%.7f) aud(rel_l2=%.3e, max_abs=%.3e, cos=%.7f)\n"
-      "  audio parity: vid(rel_l2=%.3e, max_abs=%.3e, cos=%.7f) aud(rel_l2=%.3e, max_abs=%.3e, cos=%.7f)\n"
-      "  mutations: retention rel_l2=%.3e, frame_curve rel_l2=%.3e (0 B VRAM leak)\n",
-      img_vid_stats.rl2, img_vid_stats.mabs, img_vid_stats.cos, img_aud_stats.rl2, img_aud_stats.mabs,
-      img_aud_stats.cos, aud_vid_stats.rl2, aud_vid_stats.mabs, aud_vid_stats.cos, aud_aud_stats.rl2,
-      aud_aud_stats.mabs, aud_aud_stats.cos, ret_mut_rl2, curve_mut_rl2);
-  return 0;
+    std::printf(
+        "PASS magi2_refmod_lifecycle:\n"
+        "  image parity: vid(rel_l2=%.3e, max_abs=%.3e, cos=%.7f) aud(rel_l2=%.3e, max_abs=%.3e, cos=%.7f)\n"
+        "  16:9 odd-latent parity: vid(rel_l2=%.3e, max_abs=%.3e, cos=%.7f) aud(rel_l2=%.3e, max_abs=%.3e, cos=%.7f)\n"
+        "  mixed ref+refmod parity: vid(rel_l2=%.3e, max_abs=%.3e, cos=%.7f) aud(rel_l2=%.3e, max_abs=%.3e, cos=%.7f)\n"
+        "  text-only qwen parity: vid(rel_l2=%.3e, max_abs=%.3e, cos=%.7f) aud(rel_l2=%.3e, max_abs=%.3e, cos=%.7f)\n"
+        "  audio parity: vid(rel_l2=%.3e, max_abs=%.3e, cos=%.7f) aud(rel_l2=%.3e, max_abs=%.3e, cos=%.7f)\n"
+        "  mutations: retention rel_l2=%.3e, frame_curve rel_l2=%.3e (0 B VRAM leak)\n",
+        img_vid_stats.rl2, img_vid_stats.mabs, img_vid_stats.cos, img_aud_stats.rl2, img_aud_stats.mabs,
+        img_aud_stats.cos, img_16x9_vid_stats.rl2, img_16x9_vid_stats.mabs, img_16x9_vid_stats.cos,
+        img_16x9_aud_stats.rl2, img_16x9_aud_stats.mabs, img_16x9_aud_stats.cos, mixed_vid_stats.rl2,
+        mixed_vid_stats.mabs, mixed_vid_stats.cos, mixed_aud_stats.rl2, mixed_aud_stats.mabs, mixed_aud_stats.cos,
+        text_only_vid_stats.rl2, text_only_vid_stats.mabs, text_only_vid_stats.cos, text_only_aud_stats.rl2,
+        text_only_aud_stats.mabs, text_only_aud_stats.cos, aud_vid_stats.rl2, aud_vid_stats.mabs, aud_vid_stats.cos,
+        aud_aud_stats.rl2, aud_aud_stats.mabs, aud_aud_stats.cos, ret_mut_rl2, curve_mut_rl2);
+  });
 }

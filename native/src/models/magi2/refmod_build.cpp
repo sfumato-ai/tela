@@ -13,6 +13,7 @@
 #include "models/common/fit.h"
 #include "models/common/refmod.h"
 #include "models/magi2/audio_vae.h"
+#include "models/magi2/cond_media.h"
 #include "models/magi2/options.h"
 #include "models/magi2/ref_media.h"
 #include "models/magi2/schedule.h"
@@ -44,37 +45,27 @@ namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
-template <class Codec>
-struct CodecGuard {
-  Codec* codec = nullptr;
-  Arena* arena = nullptr;
-  cudaStream_t stream = nullptr;
-  ~CodecGuard() noexcept {
-    if (stream != nullptr) gpu::drain_teardown(stream);
-    if (codec != nullptr) {
-      try { codec->free_vram(stream); } catch (...) {}
-    }
-    if (arena != nullptr) arena->release();
-  }
-};
-
-struct QwenGuard {
-  qwen35::Encoder* enc = nullptr;
-  ~QwenGuard() noexcept {
-    if (enc != nullptr) {
-      try { enc->evict(); } catch (...) {}
-    }
-  }
-};
-
-void ensure_arena(Arena& arena, std::size_t bytes) {
-  if (arena.capacity() < bytes) arena.resize(bytes);
-}
-
 fs::path resolve_asset(const fs::path& path, const char* folder, std::span<const parse::ModelRoot> roots,
                        const char* label) {
   if (path.empty()) return {};
   return parse::resolve_model(path, folder, roots, label, true, false);
+}
+
+void resolve_extra_vae_assets(engine::Options& opts, std::span<const parse::ModelRoot> roots) {
+  for (std::string& entry : opts.extra) {
+    const parse::OptionPair pair = parse::split_pair(entry, true);
+    const std::string_view key = parse::trim(pair.key);
+    const std::string_view val = parse::trim(pair.value);
+    if (val.empty()) continue;
+    const char* label = nullptr;
+    if (key == "video-vae" || key == "vae") label = "video-vae";
+    else if (key == "audio-vae" || key == "ear-vae") label = "audio-vae";
+    else if (key == "audio-latent-stats" || key == "audio-stats") label = "audio-latent-stats";
+    if (label != nullptr) {
+      const fs::path resolved = resolve_asset(parse::path_from_utf8(val), "vae", roots, label);
+      entry = std::string(key) + "=" + parse::utf8_from_path(resolved);
+    }
+  }
 }
 
 std::vector<float> rgb_u8_to_chw_f32(const std::uint8_t* rgb, int frames, int h, int w) {
@@ -121,15 +112,7 @@ refmod::Item encode_image_item(const engine::RefModSource& src, const engine::Re
   item.audio_streams = 1;
 
   const engine::Picture pic = engine::read_picture(src.path);
-  vae::PreparedRefImage prep = vae::prepare_reference_image(pic.rgb.data(), pic.width, pic.height);
-  const int align = k_vae_spatial_stride * schema.spatial_patch;
-  if ((prep.width % align) != 0 || (prep.height % align) != 0) {
-    const int dst_w = std::max(align, (prep.width / align) * align);
-    const int dst_h = std::max(align, (prep.height / align) * align);
-    prep.rgb = vae::fit_sheet(prep.rgb.data(), prep.width, prep.height, dst_w, dst_h);
-    prep.width = dst_w;
-    prep.height = dst_h;
-  }
+  const vae::PreparedRefImage prep = vae::prepare_reference_image(pic.rgb.data(), pic.width, pic.height);
 
   const std::vector<float> rgb_chw = rgb_u8_to_chw_f32(prep.rgb.data(), 1, prep.height, prep.width);
   const int ref_h = prep.height / k_vae_spatial_stride;
@@ -186,8 +169,7 @@ refmod::Item encode_video_item(const engine::RefModSource& src, const engine::Re
 
   const engine::Clip clip = engine::read_clip(src.path, req.max_frames <= 0 ? 0 : req.max_frames, k_ref_video_fps);
   const double src_fps = (std::isfinite(clip.fps) && clip.fps > 0.0) ? clip.fps : k_ref_video_fps;
-  const PreparedRefVideo pv = prepare_reference_video(clip.frames.data(), clip.count, clip.width, clip.height, src_fps,
-                                                      k_vae_spatial_stride * schema.spatial_patch);
+  const PreparedRefVideo pv = prepare_reference_video(clip.frames.data(), clip.count, clip.width, clip.height, src_fps);
   const std::vector<float> rgb_tchw = rgb_u8_to_chw_f32(pv.rgb.data(), pv.frames, pv.height, pv.width);
   const int ref_t = 1 + (pv.frames - 1) / k_vae_temporal_stride;
   const int ref_h = pv.height / k_vae_spatial_stride;
@@ -253,10 +235,15 @@ refmod::Item encode_audio_item(const engine::RefModSource& src, const engine::Re
   item.audio_streams = schema.audio_streams;
 
   const engine::Pcm pcm = engine::read_pcm(src.path);
-  const double max_s = (std::isfinite(req.max_seconds) && req.max_seconds > 0.0) ? req.max_seconds
-                                                                                 : k_max_ref_clip_seconds;
+  const double max_s = (std::isfinite(req.max_seconds) && req.max_seconds > 0.0)
+                           ? std::min(req.max_seconds, k_max_ref_clip_seconds)
+                           : k_max_ref_clip_seconds;
+  const double max_samples_d = std::round(max_s * static_cast<double>(pcm.rate));
   const int use_samples =
-      std::min(pcm.count, std::max(1, static_cast<int>(std::llround(max_s * static_cast<double>(pcm.rate)))));
+      (!std::isfinite(max_samples_d) || max_samples_d >= static_cast<double>(pcm.count))
+          ? pcm.count
+          : static_cast<int>(std::min<std::int64_t>(
+                pcm.count, std::max<std::int64_t>(1, static_cast<std::int64_t>(max_samples_d))));
   const PreparedRefAudio pa = prepare_reference_audio(pcm.samples.data(), use_samples, 2, pcm.rate);
 
   const int a_steps = audio_vae.config().encode_steps(pa.sample_frames);
@@ -314,11 +301,13 @@ engine::RefModSummary build_refmod(const engine::RefModBuild& req) {
     if (key == "family") continue;
     option_views.push_back(entry);
   }
-  const engine::Options opts = engine::parse(option_views);
-  const FamilyExtras extras = parse_extras(opts);
+  engine::Options opts = engine::parse(option_views);
+  engine::apply_env_defaults(opts);
 
   const fs::path explicit_models = opts.has_explicit_models ? opts.models : fs::path{};
   const auto roots = parse::model_search_roots(explicit_models);
+  resolve_extra_vae_assets(opts, roots);
+  const FamilyExtras extras = parse_extras(opts);
   const fs::path out_path = refmod::resolve_save_path(req.output, explicit_models);
 
   bool need_visual = false;
@@ -331,12 +320,16 @@ engine::RefModSummary build_refmod(const engine::RefModBuild& req) {
 
   std::optional<engine::Picture> mask_pic;
   if (!req.mask.empty()) {
+    if (!need_visual) {
+      throw parse::ValidationError("magi2 refmod: --mask is only supported for image/video refmod inputs", "mask");
+    }
     engine::check_file(req.mask, "mask");
     mask_pic = engine::read_picture(req.mask);
   }
 
   fs::path video_vae_path;
   fs::path text_enc_path;
+  fs::path tokenizer_path;
   if (need_visual) {
     if (extras.video_vae.empty()) {
       throw parse::ValidationError("magi2 refmod: --video-vae is required for image/video refmod encoding",
@@ -347,8 +340,9 @@ engine::RefModSummary build_refmod(const engine::RefModBuild& req) {
           "magi2 refmod: --text-encoder (Qwen3.5 with vision weights) is required for image/video refmod encoding",
           "text_encoder");
     }
-    video_vae_path = resolve_asset(extras.video_vae, "vae", roots, "video-vae");
+    video_vae_path = extras.video_vae;
     text_enc_path = resolve_asset(opts.text_encoder, "text_encoders", roots, "text-encoder");
+    tokenizer_path = resolve_asset(opts.tokenizer, "text_encoders", roots, "tokenizer");
   }
 
   fs::path audio_vae_path;
@@ -359,8 +353,8 @@ engine::RefModSummary build_refmod(const engine::RefModBuild& req) {
           "magi2 refmod: --audio-vae and --audio-latent-stats are required for audio refmod encoding",
           extras.audio_vae.empty() ? "audio-vae" : "audio-latent-stats");
     }
-    audio_vae_path = resolve_asset(extras.audio_vae, "vae", roots, "audio-vae");
-    audio_stats_path = resolve_asset(extras.audio_latent_stats, "vae", roots, "audio-latent-stats");
+    audio_vae_path = extras.audio_vae;
+    audio_stats_path = extras.audio_latent_stats;
   }
 
   int dev_count = 0;
@@ -376,9 +370,9 @@ engine::RefModSummary build_refmod(const engine::RefModBuild& req) {
   std::unique_ptr<tela::magi2::AudioVae> audio_enc;
   Arena arena;
 
-  CodecGuard<wan_vae::Encoder> wan_guard{nullptr, &arena, stream};
-  CodecGuard<tela::magi2::AudioVae> audio_guard{nullptr, &arena, stream};
-  QwenGuard qwen_guard{nullptr};
+  CodecCleanup<wan_vae::Encoder> wan_guard{nullptr, &arena, stream};
+  CodecCleanup<tela::magi2::AudioVae> audio_guard{nullptr, &arena, stream};
+  TextEvictGuard qwen_guard{nullptr};
 
   if (need_visual) {
     wan_enc = wan_vae::Encoder::load(video_vae_path, stream);
@@ -389,7 +383,7 @@ engine::RefModSummary build_refmod(const engine::RefModBuild& req) {
     qwen35::OpenOptions qopts{};
     qopts.device = opts.device;
     if (opts.vram_budget_bytes > 0u) qopts.vram_budget_bytes = opts.vram_budget_bytes;
-    qwen_enc = qwen35::Encoder::open(text_enc_path, opts.tokenizer, qopts);
+    qwen_enc = qwen35::Encoder::open(text_enc_path, tokenizer_path, qopts);
     qwen_guard.enc = qwen_enc.get();
     if (!qwen_enc->has_vision()) {
       throw parse::ValidationError(

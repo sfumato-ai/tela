@@ -259,12 +259,12 @@ std::pair<int, int> smart_resize_video_pixels(int num_frames, int height, int wi
 }
 
 PreparedRefVideo prepare_reference_video(const std::uint8_t* frames_rgb, int num_frames, int width, int height,
-                                         double src_fps, int spatial_multiple) {
+                                         double src_fps) {
   if (frames_rgb == nullptr || num_frames < 1 || width <= 0 || height <= 0 || !std::isfinite(src_fps) ||
-      src_fps <= 0.0 || spatial_multiple <= 0) {
+      src_fps <= 0.0) {
     throw std::invalid_argument("magi2::prepare_reference_video: invalid video input");
   }
-  const auto [dst_w, dst_h] = area_resize(width, height, k_ref_video_max_pixels, spatial_multiple);
+  const auto [dst_w, dst_h] = area_resize(width, height, k_ref_video_max_pixels, 16);
   const std::vector<int> indices = sample_frame_indices(num_frames, src_fps, k_ref_video_fps, k_max_ref_clip_seconds);
   const int sampled = static_cast<int>(indices.size());
   const int padding = (1 - (sampled % 4) + 4) % 4;
@@ -459,18 +459,6 @@ LoadedRefMods load_refmods(std::span<const refmod::Spec> specs, const refmod::Sc
         continue;
       }
 
-      if (item.vision_tokens.empty() || item.vision_rows <= 0 || item.vision_dim <= 0 ||
-          (schema.vision_dim > 0 && item.vision_dim != schema.vision_dim) ||
-          (!schema.vision_encoder_id.empty() && item.vision_encoder_id != schema.vision_encoder_id)) {
-        throw parse::ValidationError("magi2 refmod: visual item is missing valid mandatory vision_tokens",
-                                     "vision_tokens");
-      }
-      const std::size_t want_vt =
-          checked::mul(static_cast<std::size_t>(item.vision_rows), static_cast<std::size_t>(item.vision_dim));
-      if (item.vision_tokens.size() != want_vt) {
-        throw parse::ValidationError("magi2 refmod: vision_tokens element count mismatch", "vision_tokens");
-      }
-
       int gh = item.vision_grid_h;
       int gw = item.vision_grid_w;
       std::vector<float> timestamps = item.vision_timestamps;
@@ -532,8 +520,9 @@ LoadedRefMods load_refmods(std::span<const refmod::Spec> specs, const refmod::Sc
       vis.vision_grid_h = gh;
       vis.vision_grid_w = gw;
       vis.vision_timestamps = std::move(timestamps);
-      vis.vision_tokens_bf16.resize(want_vt);
-      for (std::size_t i = 0; i < want_vt; ++i) {
+      const std::size_t vt_count = item.vision_tokens.size();
+      vis.vision_tokens_bf16.resize(vt_count);
+      for (std::size_t i = 0; i < vt_count; ++i) {
         vis.vision_tokens_bf16[i] = bf16::from_f32(item.vision_tokens[i]);
       }
 

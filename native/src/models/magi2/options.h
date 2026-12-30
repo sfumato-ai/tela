@@ -61,7 +61,7 @@ inline constexpr std::string_view k_magi2_vision_encoder_id = "qwen35_27b_vit_v1
 inline constexpr refmod::Schema k_magi2_refmod_schema{
     .family = "magi2",
     .visual_channels = 48,
-    .spatial_patch = 2,
+    .spatial_patch = 1,
     .audio_channels = 64,
     .audio_streams = 1,
     .default_sample_rate = 44100,

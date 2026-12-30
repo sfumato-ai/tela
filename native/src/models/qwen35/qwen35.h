@@ -117,11 +117,11 @@ struct EncodeRequest {
   std::span<const int> tap_layers = {};
   bool apply_final_norm = false;
   std::span<const ImageRef> images = {};
-  std::span<const VisionTokenSpan> vision_tokens = {};
   std::span<const std::int32_t> pos_t = {};
   std::span<const std::int32_t> pos_h = {};
   std::span<const std::int32_t> pos_w = {};
   const std::atomic<bool>* cancel = nullptr;
+  std::span<const VisionTokenSpan> vision_tokens = {};
 };
 
 struct EncodeResult {

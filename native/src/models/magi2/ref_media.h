@@ -101,7 +101,7 @@ std::pair<int, int> smart_resize_video_pixels(int num_frames, int height, int wi
                                               double max_pixels = k_qwen_video_max_pixels);
 
 PreparedRefVideo prepare_reference_video(const std::uint8_t* frames_rgb, int num_frames, int width, int height,
-                                         double src_fps, int spatial_multiple = 16);
+                                         double src_fps);
 
 PreparedQwenVideo prepare_qwen_video(const std::uint8_t* frames_rgb, int num_frames, int width, int height,
                                      double src_fps, int patch_size = 16, int temporal_patch = 2,
