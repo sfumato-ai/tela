@@ -146,6 +146,8 @@ struct AsymW4A8Expert {
   const std::uint8_t* w2_s_rel = nullptr;
   int group_size = 16;
   int convrot_groupsize = 256;
+  std::uint8_t w13_bits = 4;
+  std::uint8_t w2_bits = 4;
   bool codebook_per_expert = false;
   bool w13_is_sym_int4 = false;
   bool w2_is_sym_int4 = false;

@@ -15,6 +15,7 @@ enum class WeightFormat : std::uint8_t {
   bf16,
   int8_convrot,
   asym_w4a8_int8,
+  w3a8_int8,
   convrot_w4a4,
   nvfp4,
   fp8_e4m3,

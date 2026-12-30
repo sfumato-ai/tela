@@ -152,35 +152,42 @@ WeightFormat validate_quant_tensor(const Safetensors& st, std::string_view prefi
     return WeightFormat::int8_convrot;
   }
 
-  if (spec->format == "asym_w4a8_int8") {
+  if (spec->format == "asym_w4a8_int8" || spec->format == "w3a8_int8") {
+    const bool is_w3 = (spec->format == "w3a8_int8");
+    const int bits = is_w3 ? 3 : 4;
+    const int expected_cb = is_w3 ? 8 : 16;
+    const std::string& fmt = spec->format;
     if (w.dtype != Dtype::i8 && w.dtype != Dtype::u8) {
-      throw std::runtime_error("magi2: " + raw_key + " expected I8/U8 packed weights for asym_w4a8_int8");
+      throw std::runtime_error("magi2: " + raw_key + " expected I8/U8 packed weights for " + fmt);
     }
     if ((expected_cols % 256) != 0) {
-      throw std::runtime_error("magi2: asym_w4a8_int8 requires cols % 256 == 0 for " + base);
+      throw std::runtime_error("magi2: " + fmt + " requires cols % 256 == 0 for " + base);
     }
     if (spec->convrot.has_value() && !*spec->convrot) {
       throw std::runtime_error("magi2: asym_w4a8_int8 requires convrot=true for " + base);
     }
     if (spec->convrot_groupsize != 256) {
-      throw std::runtime_error("magi2: asym_w4a8_int8 requires convrot_groupsize=256 for " + base + ", got " +
+      throw std::runtime_error("magi2: " + fmt + " requires convrot_groupsize=256 for " + base + ", got " +
                                std::to_string(spec->convrot_groupsize));
     }
+    const int gs = (spec->group_size > 0) ? spec->group_size : 16;
+    if ((gs % 16) != 0 || (expected_cols % gs) != 0) {
+      throw std::runtime_error("magi2: " + fmt + " invalid group_size=" + std::to_string(gs) + " for " + base);
+    }
     convrot_gs_out = 256;
-    expect_dims(w, raw_key, expected_rows, expected_cols / 2);
+    expect_dims(w, raw_key, expected_rows, (static_cast<std::int64_t>(expected_cols) * bits) / 8);
 
     const std::string srel_key = base + ".weight_s_rel";
     const std::string sch_key = base + ".weight_s_channel";
     const std::string cb_key = base + ".weight_codebook";
     if (!st.has(srel_key) || !st.has(sch_key) || !st.has(cb_key)) {
-      throw std::runtime_error("magi2: asym_w4a8_int8 missing weight_s_rel/weight_s_channel/weight_codebook for " +
-                               base);
+      throw std::runtime_error("magi2: " + fmt + " missing weight_s_rel/weight_s_channel/weight_codebook for " + base);
     }
     const TensorView& srel = st.at(srel_key);
     if (srel.dtype != Dtype::f8_e4m3) {
       throw std::runtime_error("magi2: " + srel_key + " must be F8_E4M3, got " + dtype_name(srel.dtype));
     }
-    expect_dims(srel, srel_key, expected_rows, expected_cols / 16);
+    expect_dims(srel, srel_key, expected_rows, expected_cols / gs);
 
     const TensorView& sch = st.at(sch_key);
     if (sch.dtype != Dtype::f32) {
@@ -194,10 +201,10 @@ WeightFormat validate_quant_tensor(const Safetensors& st, std::string_view prefi
     }
 
     const TensorView& cb = st.at(cb_key);
-    if (cb.dtype != Dtype::f32 || cb.shape.size() != 1 || cb.shape[0] != 16) {
-      throw std::runtime_error("magi2: " + cb_key + " must be F32 [16]");
+    if (cb.dtype != Dtype::f32 || cb.shape.size() != 1 || cb.shape[0] != expected_cb) {
+      throw std::runtime_error("magi2: " + cb_key + " must be F32 [" + std::to_string(expected_cb) + "]");
     }
-    return WeightFormat::asym_w4a8_int8;
+    return is_w3 ? WeightFormat::w3a8_int8 : WeightFormat::asym_w4a8_int8;
   }
 
   if (spec->format == "convrot_w4a4") {
@@ -484,11 +491,11 @@ void validate_quant_metadata(const Safetensors& st, const Config& cfg, QuantSumm
       throw std::runtime_error("magi2: failed to parse " + name);
     }
     if (spec->format != "int8_tensorwise" && spec->format != "int8_rowwise" && spec->format != "asym_w4a8_int8" &&
-        spec->format != "convrot_w4a4" && spec->format != "nvfp4" && spec->format != "float8_e4m3fn" &&
-        spec->format != "fp8_e4m3") {
+        spec->format != "w3a8_int8" && spec->format != "convrot_w4a4" && spec->format != "nvfp4" &&
+        spec->format != "float8_e4m3fn" && spec->format != "fp8_e4m3") {
       throw std::runtime_error("magi2: unknown .comfy_quant format '" + spec->format + "' in " + name);
     }
-    if (spec->format == "convrot_w4a4" || spec->format == "asym_w4a8_int8") {
+    if (spec->format == "convrot_w4a4" || spec->format == "asym_w4a8_int8" || spec->format == "w3a8_int8") {
       if (!spec->convrot.value_or(true) || spec->convrot_groupsize != 256) {
         throw std::runtime_error("magi2: " + spec->format + " requires convrot=true and convrot_groupsize=256 in " +
                                  name);

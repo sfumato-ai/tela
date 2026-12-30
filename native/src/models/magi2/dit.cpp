@@ -75,9 +75,11 @@ linear::ext::Weight slice_ext_weight(const linear::ext::Weight& w, int row_off, 
   linear::ext::Weight out = w;
   if (w.is_asym_w4a8) {
     TELA_CHECK(row_off >= 0 && rows > 0 && row_off + rows <= w.asym.rows, "magi2 dit: asym_w4a8 row slice out of range");
+    TELA_CHECK(linear::asym_w4a8::valid_bits_cols(w.asym.bits, w.asym.cols), "magi2 dit: invalid asym bits/cols");
     out.asym.rows = rows;
     if (w.asym.codes != nullptr) {
-      out.asym.codes = w.asym.codes + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.asym.cols / 2);
+      out.asym.codes =
+          w.asym.codes + static_cast<std::size_t>(row_off) * linear::asym_w4a8::packed_row_bytes(w.asym.cols, w.asym.bits);
       if (w.asym.s_rel != nullptr) {
         out.asym.s_rel =
             w.asym.s_rel + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.asym.cols / w.asym.group_size);
@@ -232,7 +234,7 @@ linear::ext::Weight prepare_dense_weight(nn::Ctx& c, const linear::ext::Weight& 
     } else {
       linear::asym_w4a8::unpack_to_i8(w.asym.codes, w.asym.codebook, w.asym.s_rel,
                                       static_cast<std::int8_t*>(w_buf.data), w.asym.rows, w.asym.cols,
-                                      w.asym.group_size, 0, stream);
+                                      w.asym.group_size, 0, stream, w.asym.bits);
     }
   }
   linear::ext::Weight hoisted{};
