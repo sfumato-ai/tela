@@ -60,6 +60,20 @@ struct Settings {
   bool operator==(const Settings&) const = default;
 };
 
+struct ModelDims {
+  int blocks = 0;
+  int heads = 0;
+  int head_dim = 0;
+  int hidden = 0;
+  int kv_heads = 0;
+  int boundary_dim = 0;
+
+  constexpr int effective_kv_heads() const noexcept { return kv_heads > 0 ? kv_heads : heads; }
+  constexpr int effective_boundary_dim() const noexcept { return boundary_dim > 0 ? boundary_dim : hidden; }
+};
+
+bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks);
+
 namespace detail {
 
 inline std::string format_step_mask(std::uint64_t mask, int limit) {

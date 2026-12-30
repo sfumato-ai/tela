@@ -328,6 +328,7 @@ add_library(tela_options_host STATIC
   src/models/common/quant_meta.cpp
   src/models/common/spectral.cpp
   src/models/common/tokenizer_io.cpp
+  src/plan/settings.cpp
   src/engine/options.cpp
   src/engine/probe_host.cpp
 )
@@ -534,8 +535,13 @@ add_library(tela_gpu STATIC
 tela_apply_warnings(tela_gpu)
 target_link_libraries(tela_gpu PUBLIC tela_memory_plan_host tela_kernels)
 
-tela_library(tela_plan src/plan/*.cpp src/plan/*.cu)
-target_link_libraries(tela_plan PUBLIC tela_kernels)
+tela_library(tela_plan
+  src/plan/cache.cu
+  src/plan/dense.cpp
+  src/plan/make.cpp
+  src/plan/spark.cpp
+)
+target_link_libraries(tela_plan PUBLIC tela_kernels tela_options_host)
 
 add_library(tela_lora STATIC
   src/lora/upload.cpp
@@ -986,6 +992,7 @@ if(TELA_TESTS)
   tela_add_host_test(regression_seeds tests/cpu/core/regression_seeds.cpp tela_core_host)
   target_compile_definitions(test_regression_seeds PRIVATE TELA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   tela_add_host_test(planner_properties tests/cpu/gpu/planner_properties.cpp tela_memory_plan_host)
+  tela_add_host_test(plan_settings tests/cpu/gpu/plan_settings.cpp tela_options_host)
   tela_add_host_test(residency tests/cpu/gpu/residency.cpp tela_memory_plan_host)
   tela_add_host_test(serve_admin tests/cpu/serve/admin.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
   tela_add_host_test(serve_async_sse tests/cpu/serve/async_sse.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
@@ -1361,6 +1368,7 @@ if(TELA_TESTS)
   tela_add_test(l0 h3_tae_gpu tests/l0/h3_tae_gpu.cpp tela_h3_video_vae)
   tela_add_test(l0 preview_defer_sync tests/l0/preview_defer_sync.cpp tela_cli_support)
   tela_add_test(l0 plan_cache_war tests/l0/plan_cache_war.cu tela_plan)
+  tela_add_test(l0 plan_gqa_reuse_oracle tests/l0/plan_gqa_reuse_oracle.cpp tela_plan tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 model_weight_backing tests/l0/model_weight_backing.cpp tela_h3_dit)
   tela_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp tela_nn)
   tela_add_test(l0 nvfp4_bf16_dequant tests/l0/nvfp4_bf16_dequant.cpp tela_qwen3vl)
