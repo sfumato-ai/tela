@@ -78,6 +78,7 @@ struct ShotRunStats {
 
 using ShotConcatFn = std::function<void(std::span<const std::filesystem::path>, const ShotRunStats&)>;
 
+double effective_video_fps(const RenderSpec& spec, double fallback_fps);
 int resolve_frames_for_fps(const RenderSpec& spec, double fps);
 bool is_off_token(std::string_view s);
 bool is_inactive_latent_only_val(std::string_view v);

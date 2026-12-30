@@ -14,7 +14,6 @@
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.h"
 #include "kernels/linear/linear.h"
-#include "kernels/norm/norm.h"
 #include "models/common/hessian.h"
 #include "seppia/core/convert.h"
 
@@ -149,8 +148,7 @@ struct PlannedTensor {
 
 struct Int8WsLayout {
   std::size_t chunk_cap = 0;
-  std::size_t f32_bytes = 0;
-  std::size_t bf16_bytes = 0;
+  std::size_t in_bytes = 0;
   std::size_t q_bytes = 0;
   std::size_t sc_bytes = 0;
   std::size_t total_bytes = 0;
@@ -163,11 +161,10 @@ Int8WsLayout int8_ws_layout(const PlannedTensor& pt) {
       std::max<std::size_t>(1, (std::size_t(64) << 20) / std::max<std::size_t>(1, cols * 4u));
   Int8WsLayout l{};
   l.chunk_cap = std::min(total_rows, max_chunk_rows);
-  l.f32_bytes = checked::round_up(checked::mul(l.chunk_cap, cols * sizeof(float)), k_align);
-  l.bf16_bytes = checked::round_up(checked::mul(l.chunk_cap, cols * sizeof(std::uint16_t)), k_align);
+  l.in_bytes = checked::round_up(checked::mul(l.chunk_cap, cols * sizeof(float)), k_align);
   l.q_bytes = checked::round_up(checked::mul(l.chunk_cap, cols), k_align);
   l.sc_bytes = checked::round_up(checked::mul(l.chunk_cap, sizeof(float)), k_align);
-  l.total_bytes = checked::add(checked::add(l.f32_bytes, l.bf16_bytes), checked::add(l.q_bytes, l.sc_bytes));
+  l.total_bytes = checked::add(l.in_bytes, checked::add(l.q_bytes, l.sc_bytes));
   return l;
 }
 
@@ -228,9 +225,8 @@ std::vector<MaterializedTensor> quantize_tensor_int8_convrot(const Safetensors& 
   std::byte* d_base = dev_ws.at(0);
   auto* d_in_f32 = reinterpret_cast<float*>(d_base);
   auto* d_in_bf16 = reinterpret_cast<__nv_bfloat16*>(d_base);
-  auto* d_rot = reinterpret_cast<__nv_bfloat16*>(d_base + ws.f32_bytes);
-  auto* d_q = d_base + ws.f32_bytes + ws.bf16_bytes;
-  auto* d_s = reinterpret_cast<float*>(d_base + ws.f32_bytes + ws.bf16_bytes + ws.q_bytes);
+  auto* d_q = d_base + ws.in_bytes;
+  auto* d_s = reinterpret_cast<float*>(d_base + ws.in_bytes + ws.q_bytes);
 
   std::vector<std::byte> raw_buf(checked::mul(chunk_cap, cols * src_elem));
   std::vector<std::uint16_t> bf16_buf(tv.dtype == Dtype::f32 ? 0u : checked::mul(chunk_cap, cols));
@@ -242,21 +238,19 @@ std::vector<MaterializedTensor> quantize_tensor_int8_convrot(const Safetensors& 
     const std::size_t raw_n = checked::mul(elems, src_elem);
     read_tensor_slice_bytes(st, tv, raw_off, raw_buf.data(), raw_n);
 
-    if (tv.dtype == Dtype::f32) {
-      uploader.upload(d_in_f32, raw_buf.data(), raw_n, stream);
-      linear::convrot::apply_256(d_in_f32, d_in_f32, static_cast<int>(nr), pt.cols, stream);
-      norm::f32_to_bf16(d_in_f32, d_rot, elems, stream);
-    } else {
-      convert_bytes_to_bf16(raw_buf.data(), tv.dtype, elems, bf16_buf.data());
-      uploader.upload(d_in_bf16, bf16_buf.data(), elems * sizeof(std::uint16_t), stream);
-      linear::convrot::apply_256(d_in_bf16, d_rot, static_cast<int>(nr), pt.cols, stream);
-    }
     linear::Weight lw{};
     lw.codes = d_q;
     lw.scale = d_s;
     lw.rows = static_cast<int>(nr);
     lw.cols = pt.cols;
-    linear::int8::quantize_weight_bf16(d_rot, std::nullopt, lw, stream);
+    if (tv.dtype == Dtype::f32) {
+      uploader.upload(d_in_f32, raw_buf.data(), raw_n, stream);
+      linear::int8::quantize_weight(d_in_f32, std::nullopt, lw, stream);
+    } else {
+      convert_bytes_to_bf16(raw_buf.data(), tv.dtype, elems, bf16_buf.data());
+      uploader.upload(d_in_bf16, bf16_buf.data(), elems * sizeof(std::uint16_t), stream);
+      linear::int8::quantize_weight_bf16(d_in_bf16, std::nullopt, lw, stream);
+    }
 
     uploader.download(w_out.bytes.data() + checked::mul(r0, cols), d_q, elems, stream);
     uploader.download(s_out.bytes.data() + checked::mul(r0, sizeof(float)), d_s, nr * sizeof(float), stream);

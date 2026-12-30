@@ -401,6 +401,9 @@ void test_option_schema_completeness() {
       require(fam_seen.insert(def.key).second, "duplicate OptionDef key across engine/family: " + std::string(def.key));
       if (def.kind == engine::OptionKind::host_path)
         require(def.http == engine::HttpMode::deny, "family host_path must deny HTTP: " + std::string(def.key));
+      if (def.kind == engine::OptionKind::model_asset)
+        require(def.http != engine::HttpMode::allow,
+                "family model_asset must not allow raw HTTP paths: " + std::string(def.key));
       if (def.kind == engine::OptionKind::media_input)
         require(def.http == engine::HttpMode::upload_only,
                 "family media_input must be upload_only: " + std::string(def.key));
@@ -3791,6 +3794,100 @@ void test_utf8_work_dir_media_roundtrip() {
   }
 }
 
+void test_magi2_http_security_and_fps_seconds() {
+  const engine::Family* magi2_fam = nullptr;
+  for (const engine::Family& f : engine::families()) {
+    if (std::string_view(f.name) == "magi2") {
+      magi2_fam = &f;
+      break;
+    }
+  }
+  if (!magi2_fam) return;
+
+  // Verify half-specified audio flags throw ValidationError upfront via family.validate().
+  {
+    engine::Options only_vae{};
+    only_vae.extra = {"audio-vae=/tmp/fake_ear_vae.safetensors"};
+    const std::string err = check::error_of([&] { magi2_fam->validate(only_vae); });
+    require(err.find("audio-vae") != std::string::npos && err.find("audio-latent-stats") != std::string::npos,
+            "half-specified --audio-vae must throw naming both flags, got: " + err);
+  }
+  {
+    TempDir tmp_stats("tela_magi2_half_audio");
+    const fs::path ok_stats = tmp_stats.dir / "stats.safetensors";
+    std::array<float, 64> mean{};
+    std::array<float, 64> std_v{};
+    std_v.fill(1.0f);
+    const std::vector<std::pair<std::string, TensorView>> tv = {
+        {"mean", TensorView{Dtype::f32, {64}, reinterpret_cast<const std::byte*>(mean.data()), sizeof(mean)}},
+        {"std", TensorView{Dtype::f32, {64}, reinterpret_cast<const std::byte*>(std_v.data()), sizeof(std_v)}},
+    };
+    write_safetensors(ok_stats, tv);
+    engine::Options only_stats{};
+    only_stats.extra = {"audio-latent-stats=" + parse::utf8_from_path(ok_stats)};
+    const std::string err = check::error_of([&] { magi2_fam->validate(only_stats); });
+    require(err.find("audio-vae") != std::string::npos && err.find("audio-latent-stats") != std::string::npos,
+            "half-specified --audio-latent-stats must throw naming both flags, got: " + err);
+  }
+
+  TempDir tmp("tela_magi2_http_sec");
+  const fs::path diff_dir = tmp.dir / "models" / "diffusion_models";
+  fs::create_directories(diff_dir);
+  write_stub_safetensors(diff_dir / "magi2-test.safetensors",
+                         {"pre_adapter.video_embedder.weight", "block.layers.0.mhc_attn.proj.weight"});
+  const std::string fake_mp4("\x00\x00\x00\x18" "ftypmp42\x00\x00\x00\x00mp42", 20);
+
+  std::mutex mu;
+  std::vector<cli::RenderSpec> captured;
+  TestBackendConfig backend;
+  backend.models_dir = tmp.dir / "models";
+  backend.default_model = "magi2-test.safetensors";
+  backend.work_dir = tmp.dir / "work";
+  backend.job_ttl_s = 1800;
+  backend.resolve_family = [magi2_fam](std::string_view) -> const engine::Family* { return magi2_fam; };
+  backend.resolve_spec = [](std::string_view) -> std::optional<engine::ModelSpec> {
+    return engine::ModelSpec{.family = "magi2", .default_fps = 25.0f, .supports_video = true, .supports_image = true};
+  };
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      captured.push_back(spec);
+    }
+    check::write_text(spec.out, fake_mp4);
+    return cli::RenderResult{spec.out, 2.0, 1.0, 0.1, 0.0, 0.0, 0.5, 0.2, 0.1, false, spec.frames, 512, 896, 0, 0};
+  };
+
+  TestServer server(std::move(backend), "127.0.0.1", 0, 8);
+  server.start();
+  TestClient c("127.0.0.1", server.port());
+
+  for (const char* key : {"video-vae", "turbo-vae", "audio-vae", "audio-latent-stats"}) {
+    const std::string body = std::string(R"({"model":"magi2-test","prompt":"hi",")") + key + R"(":"/etc/passwd"})";
+    const auto r = c.Post("/v1/videos", body, "application/json");
+    require(r && r->status == 400, std::string("HTTP must reject magi2 ") + key + " with 400");
+  }
+
+  const auto r_fps =
+      c.Post("/v1/videos", R"({"model":"magi2-test","prompt":"magi2-12fps","seconds":5,"fps":12.5})", "application/json");
+  require(r_fps && r_fps->status == 202,
+          "magi2 seconds=5 + fps=12.5 returns 202: " + (r_fps ? r_fps->body : "null"));
+  const auto j = nlohmann::json::parse(r_fps->body);
+  require(j["seconds"] == "5", "seconds=5 with fps=12.5 must report seconds='5', got: " + j.dump());
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto g = c.Get("/v1/videos/" + j["id"].get<std::string>());
+    if (g && g->status == 200 && nlohmann::json::parse(g->body)["status"] == "completed") break;
+    std::this_thread::yield();
+  }
+  server.stop();
+
+  std::lock_guard<std::mutex> lk(mu);
+  require(captured.size() == 1, "expected 1 captured magi2 render");
+  require(captured[0].frames == 63,
+          "seconds=5 with fps=12.5 must resolve to 63 frames (not 125), got " + std::to_string(captured[0].frames));
+}
+
 }
 
 int main() {
@@ -3825,5 +3922,6 @@ int main() {
     test_serve_live_preview_lifecycle_and_backpressure();
     test_serve_audit_regressions();
     test_utf8_work_dir_media_roundtrip();
+    test_magi2_http_security_and_fps_seconds();
   });
 }

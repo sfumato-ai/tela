@@ -8,6 +8,8 @@
 #include "core/perf.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
+#include "gpu/profile.h"
+#include "gpu/seppia.h"
 #include "kernels/linear/ext.h"
 #include "models/common/quant_meta.h"
 #include "models/magi2/config.h"
@@ -457,8 +459,86 @@ void test_real_w4a8_shards_metadata() {
   std::printf("PASS real w4a8-convrot shard4 schema verification\n");
 }
 
+double verify_int8_convrot_gemm_cosine(const Safetensors& orig_st, const std::string& orig_tensor_name,
+                                       std::size_t orig_row_offset, const linear::ext::Weight& qw,
+                                       const seppia::gpu::Facts& facts, cudaStream_t stream, const char* label) {
+  require(!qw.is_asym_w4a8 && qw.dense.format == seppia::weights::QuantFormat::int8 && qw.convrot_groupsize == 256,
+          std::string(label) + ": expected INT8-ConvRot-256 dense weight");
+  const int n = qw.dense.rows;
+  const int k = qw.dense.cols;
+  constexpr int m = 16;
+
+  const TensorView& tv = orig_st.at(orig_tensor_name);
+  require(tv.dtype == Dtype::bf16, std::string(label) + ": expected BF16 original tensor");
+  const std::size_t off_elems = orig_row_offset * static_cast<std::size_t>(k);
+  const auto* w_orig_u16 = reinterpret_cast<const std::uint16_t*>(tv.data) + off_elems;
+
+  std::vector<std::uint16_t> h_x_u16(static_cast<std::size_t>(m) * static_cast<std::size_t>(k));
+  std::vector<double> h_x_f64(h_x_u16.size());
+  for (int r = 0; r < m; ++r) {
+    for (int c = 0; c < k; ++c) {
+      const float v = std::sin(static_cast<float>(r * 13 + c) * 0.17f) +
+                      0.5f * std::cos(static_cast<float>(r * 7 - c * 3) * 0.09f);
+      const std::uint16_t b = bf16::from_f32(v);
+      h_x_u16[static_cast<std::size_t>(r) * k + c] = b;
+      h_x_f64[static_cast<std::size_t>(r) * k + c] = static_cast<double>(bf16::to_f32(b));
+    }
+  }
+
+  std::vector<double> y_ref(static_cast<std::size_t>(m) * static_cast<std::size_t>(n), 0.0);
+  for (int r = 0; r < m; ++r) {
+    for (int o = 0; o < n; ++o) {
+      double acc = 0.0;
+      for (int c = 0; c < k; ++c) {
+        acc += h_x_f64[static_cast<std::size_t>(r) * k + c] *
+               static_cast<double>(bf16::to_f32(w_orig_u16[static_cast<std::size_t>(o) * k + c]));
+      }
+      y_ref[static_cast<std::size_t>(r) * n + o] = acc;
+    }
+  }
+
+  const std::size_t x_bytes = h_x_u16.size() * sizeof(std::uint16_t);
+  const std::size_t y_bytes = static_cast<std::size_t>(m) * static_cast<std::size_t>(n) * sizeof(std::uint16_t);
+  const std::size_t ws_bytes = linear::ext::workspace_bytes(facts, qw, m);
+  Arena dev_buf;
+  const std::size_t o_y = (x_bytes + 255u) & ~std::size_t(255u);
+  const std::size_t o_ws = o_y + ((y_bytes + 255u) & ~std::size_t(255u));
+  dev_buf.resize(o_ws + ((ws_bytes + 255u) & ~std::size_t(255u)) + 256u);
+
+  auto* d_x = reinterpret_cast<__nv_bfloat16*>(dev_buf.at(0));
+  auto* d_y = reinterpret_cast<__nv_bfloat16*>(dev_buf.at(o_y));
+  void* d_ws = dev_buf.at(o_ws);
+  CUDA_CHECK(cudaMemcpyAsync(d_x, h_x_u16.data(), x_bytes, cudaMemcpyHostToDevice, stream));
+  linear::ext::multiply(facts, d_x, m, qw, d_y, d_ws, ws_bytes, stream);
+
+  std::vector<std::uint16_t> h_y_u16(static_cast<std::size_t>(m) * static_cast<std::size_t>(n));
+  CUDA_CHECK(cudaMemcpyAsync(h_y_u16.data(), d_y, y_bytes, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  double dot = 0.0;
+  double norm_got = 0.0;
+  double norm_ref = 0.0;
+  for (std::size_t i = 0; i < y_ref.size(); ++i) {
+    const float gf = bf16::to_f32(h_y_u16[i]);
+    require(std::isfinite(gf), std::string(label) + ": non-finite GEMM output");
+    const double g = static_cast<double>(gf);
+    const double r = y_ref[i];
+    dot += g * r;
+    norm_got += g * g;
+    norm_ref += r * r;
+  }
+  require(norm_got > 1e-2 && norm_ref > 1e-2, std::string(label) + ": degenerate GEMM output norm");
+  const double cos_sim = dot / std::sqrt(norm_got * norm_ref);
+  std::printf("  %s: INT8-ConvRot GEMM vs FP64 ref cos=%.6f\n", label, cos_sim);
+  require(cos_sim > 0.995,
+          std::string(label) + ": INT8-ConvRot cosine too low (" + std::to_string(cos_sim) + "; double rotation?)");
+  return cos_sim;
+}
+
 void test_quantize_roundtrip_and_hessian(const fs::path& bf16_ckpt, const Config& cfg, const fs::path& scratch,
                                          cudaStream_t stream) {
+  const Safetensors orig_st(bf16_ckpt);
+  const seppia::gpu::Facts facts = gpu::to_seppia_facts(gpu::read(0));
   {
     QuantizeOptions exl3_opts{};
     exl3_opts.profile = QuantProfile::ud_exl3_2_5;
@@ -498,6 +578,22 @@ void test_quantize_roundtrip_and_hessian(const fs::path& bf16_ckpt, const Config
     require(!a0.linear_qkv.is_asym_w4a8 && a0.linear_qkv.dense.format == seppia::weights::QuantFormat::int8 &&
                 a0.linear_qkv.convrot_groupsize == 256,
             "INT8-ConvRot DitWeights binding mismatch");
+    (void)verify_int8_convrot_gemm_cosine(orig_st, "block.layers.0.attention.linear_qkv.weight", 0u, a0.linear_qkv,
+                                          facts, stream, "int8_convrot.layer0.linear_qkv");
+
+    const LayerPieces& lp1 = qw.layer_pieces(1);
+    const MoeHeadWeights mh1 =
+        qw.bind_moe_head(1, 0, qw.resident_ptr(lp1.moe_w13_piece(0)), qw.resident_ptr(lp1.moe_w2_piece(0)));
+    linear::ext::Weight moe_e0{};
+    moe_e0.dense.format = seppia::weights::QuantFormat::int8;
+    moe_e0.dense.layout = seppia::weights::DenseLayout::row_major;
+    moe_e0.dense.rows = 2 * cfg.expert_intermediate;
+    moe_e0.dense.cols = cfg.moe_d_head();
+    moe_e0.dense.data = mh1.expert.seppia.w13;
+    moe_e0.dense.scales = mh1.expert.seppia.w13_scale;
+    moe_e0.convrot_groupsize = mh1.w13_convrot_groupsize;
+    (void)verify_int8_convrot_gemm_cosine(orig_st, "block.layers.1.mlp.moe_mlp.W_gate_up", 0u, moe_e0, facts, stream,
+                                          "int8_convrot.layer1.moe_W_gate_up.e0");
     qw.release_all();
   }
 
@@ -524,6 +620,10 @@ void test_quantize_roundtrip_and_hessian(const fs::path& bf16_ckpt, const Config
     WeightLoadOptions lo{};
     lo.vram_budget_bytes = std::size_t(512) << 20;
     DitWeights qw = DitWeights::load(rep.index_path, lo, stream);
+    const LayerPieces& lp0 = qw.layer_pieces(0);
+    const LayerAttnWeights a0 = qw.bind_layer_attn(0, qw.resident_ptr(lp0.attn_piece));
+    (void)verify_int8_convrot_gemm_cosine(orig_st, "block.layers.0.attention.linear_qkv.weight", 0u, a0.linear_qkv,
+                                          facts, stream, "dynamic_nvfp4.layer0.linear_qkv");
     const LayerPieces& lp1 = qw.layer_pieces(1);
     const MoeHeadWeights mh =
         qw.bind_moe_head(1, 0, qw.resident_ptr(lp1.moe_w13_piece(0)), qw.resident_ptr(lp1.moe_w2_piece(0)));

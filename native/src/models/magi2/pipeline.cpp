@@ -79,10 +79,10 @@ struct FamilyExtras {
 };
 
 constexpr std::array<engine::OptionDef, 15> k_family_options = {{
-    {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
-    {"turbo-vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
-    {"audio-vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
-    {"audio-latent-stats", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
+    {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
+    {"turbo-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
+    {"audio-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
+    {"audio-latent-stats", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"dit-config", engine::OptionKind::host_path, engine::HttpMode::deny},
     {"first-frame", engine::OptionKind::media_input, engine::HttpMode::upload_only, engine::OptionRole::first_frame},
     {"shift", engine::OptionKind::number, engine::HttpMode::allow},
@@ -163,6 +163,11 @@ FamilyExtras parse_extras(const engine::Options& opts) {
   }
   if (!ex.audio_latent_stats.empty()) {
     (void)validate_audio_latent_stats(ex.audio_latent_stats);
+  }
+  if (ex.audio_vae.empty() != ex.audio_latent_stats.empty()) {
+    throw parse::ValidationError(
+        "magi2: --audio-vae and --audio-latent-stats must be provided together",
+        ex.audio_vae.empty() ? "audio-vae" : "audio-latent-stats");
   }
   return ex;
 }
@@ -339,8 +344,8 @@ class Magi2Pipeline final : public engine::Pipeline {
     plan.tokenizer_path = opts.tokenizer;
     plan.extras = parse_extras(opts);
     plan.loras = opts.loras;
-    if (opts.has_explicit_vram_budget) plan.vram_budget = opts.vram_budget_bytes;
-    if (opts.has_explicit_ram_budget) plan.host_pin_budget = opts.ram_budget_bytes;
+    plan.vram_budget = resolve_optional_budget(opts.vram_budget_bytes);
+    plan.host_pin_budget = resolve_optional_budget(opts.ram_budget_bytes);
     plan.cuda_graph = opts.cuda_graph.value_or(plan::CudaGraph::auto_);
     plan.strict_fastpath = opts.is_strict_fastpath || perf::strict_fastpath();
     plan.is_decode = opts.is_decode;
@@ -349,6 +354,13 @@ class Magi2Pipeline final : public engine::Pipeline {
 
     if (plan.ckpt_path.empty()) {
       throw parse::ValidationError("magi2: checkpoint path is required", "checkpoint");
+    }
+    if (plan.is_decode) {
+      if (!plan.extras.turbo_vae.empty()) engine::check_file(plan.extras.turbo_vae, "turbo-vae");
+      if (!plan.extras.audio_vae.empty()) engine::check_file(plan.extras.audio_vae, "audio-vae");
+      if (!plan.extras.audio_latent_stats.empty()) {
+        engine::check_file(plan.extras.audio_latent_stats, "audio-latent-stats");
+      }
     }
 
     const checkpoint::Meta probed = checkpoint::probe(plan.ckpt_path);
@@ -452,6 +464,15 @@ class Magi2Pipeline final : public engine::Pipeline {
   engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
     TELA_CHECK(is_ready_ && dit_.is_loaded(), "magi2: render called before configure");
     throw_if_cancelled(cancel_flag_);
+    if ((in.guides != nullptr && in.guide_count > 0) || (in.guide != nullptr && in.guide_frames > 0)) {
+      throw parse::ValidationError(
+          "magi2: video references (--guide / video --ref) are not yet supported; use --ref <image> for R2V or "
+          "--first-frame <image> for I2V",
+          "ref");
+    }
+    if ((in.audio_refs != nullptr && in.audio_ref_count > 0) || (in.audio != nullptr && in.audio_samples > 0)) {
+      throw parse::ValidationError("magi2: audio references (--audio <file>) are not yet supported", "audio");
+    }
     const gpu::DeviceGuard dg(device_);
 
     const auto t_restore0 = Clock::now();
@@ -499,6 +520,14 @@ class Magi2Pipeline final : public engine::Pipeline {
     if (text_encoder_path_.empty()) {
       throw parse::ValidationError("magi2: --text-encoder is required for render", "text_encoder");
     }
+    engine::check_file(text_encoder_path_, "text-encoder");
+    if (is_decode_) {
+      if (!extras_.turbo_vae.empty()) engine::check_file(extras_.turbo_vae, "turbo-vae");
+      if (!extras_.audio_vae.empty()) engine::check_file(extras_.audio_vae, "audio-vae");
+      if (!extras_.audio_latent_stats.empty()) {
+        engine::check_file(extras_.audio_latent_stats, "audio-latent-stats");
+      }
+    }
 
     const auto t_enc0 = Clock::now();
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_START, 0, 1);
@@ -538,6 +567,15 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
     const bool has_i2v = (i2v_rgb != nullptr && i2v_w > 0 && i2v_h > 0);
     const bool has_refs = !ref_pics.empty();
+    if (has_i2v || has_refs) {
+      if (extras_.video_vae.empty()) {
+        throw parse::ValidationError(
+            has_refs ? "magi2: R2V --ref requires --video-vae for reference image encoding"
+                     : "magi2: I2V requires --video-vae for first-frame encoding",
+            "video-vae");
+      }
+      engine::check_file(extras_.video_vae, "video-vae");
+    }
 
     std::vector<__nv_bfloat16> text_feats_h;
     int l_text = 0;

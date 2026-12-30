@@ -5,6 +5,7 @@
 #include "engine/options.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
@@ -45,9 +46,22 @@ std::optional<std::string> take_special_frame_token(nlohmann::json& obj, std::st
 
 }
 
+double effective_video_fps(const RenderSpec& spec, double fallback_fps) {
+  const std::string opt = find_option_value(spec.options, "fps");
+  if (!opt.empty()) {
+    const std::string_view trimmed = parse::trim(opt);
+    double parsed = 0.0;
+    const auto [ptr, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), parsed);
+    if (ec == std::errc{} && ptr == trimmed.data() + trimmed.size() && std::isfinite(parsed) && parsed > 0.0) {
+      return parsed;
+    }
+  }
+  return fallback_fps > 0.0 ? fallback_fps : 24.0;
+}
+
 int resolve_frames_for_fps(const RenderSpec& spec, double fps) {
   if (spec.frames > 0) return spec.frames;
-  if (spec.seconds) return std::max(1, int(std::nearbyint(*spec.seconds * (fps > 0.0 ? fps : 24.0))));
+  if (spec.seconds) return std::max(1, static_cast<int>(std::lround(*spec.seconds * (fps > 0.0 ? fps : 24.0))));
   return 0;
 }
 

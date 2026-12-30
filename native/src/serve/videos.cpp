@@ -281,13 +281,13 @@ void Server::on_videos_create(const HttpRequest& req, std::string_view remix_fro
                               "model");
     }
 
-    const double fps = (parsed.mspec && parsed.mspec->default_fps > 0.f)
-                           ? static_cast<double>(parsed.mspec->default_fps)
-                           : k_default_video_fps;
+    const double default_fps = (parsed.mspec && parsed.mspec->default_fps > 0.f)
+                                   ? static_cast<double>(parsed.mspec->default_fps)
+                                   : k_default_video_fps;
+    const double fps = cli::effective_video_fps(job.render_spec, default_fps);
     job.fps = fps;
     if (job.render_spec.frames == 0 && job.render_spec.seconds) {
-        job.render_spec.frames =
-            std::max(1, static_cast<int>(std::nearbyint(*job.render_spec.seconds * fps)));
+        job.render_spec.frames = cli::resolve_frames_for_fps(job.render_spec, fps);
     }
     cli::validate_spec_geometry(job.render_spec);
     preflight_validate_spec(job.render_spec, parsed.family, parsed.mspec);

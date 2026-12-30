@@ -25,6 +25,10 @@ struct AudioLatentStats {
   std::array<float, 64> std{};
 };
 
+inline std::optional<std::size_t> resolve_optional_budget(std::size_t budget_bytes) noexcept {
+  return budget_bytes > 0u ? std::optional<std::size_t>(budget_bytes) : std::nullopt;
+}
+
 std::optional<std::pair<int, int>> lookup_preset_size(std::string_view resolution,
                                                       std::string_view aspect_ratio) noexcept;
 void validate_request(const RequestOptions& opts);

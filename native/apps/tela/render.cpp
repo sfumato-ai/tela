@@ -365,7 +365,9 @@ void run_dry_run(const RenderCli& cli) {
     }
   }
 
-  const double dry_fps = (probed && probed->spec.default_fps > 0.f) ? double(probed->spec.default_fps) : 24.0;
+  const double dry_default_fps =
+      (probed && probed->spec.default_fps > 0.f) ? double(probed->spec.default_fps) : 24.0;
+  const double dry_fps = effective_video_fps(cli.spec, dry_default_fps);
   nlohmann::json plan = {
       {"dry_run", true},
       {"version", TELA_VERSION},

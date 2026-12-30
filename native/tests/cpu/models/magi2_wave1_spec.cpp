@@ -4,6 +4,7 @@
 #include "models/common/checkpoint.h"
 #include "models/common/quant_meta.h"
 #include "models/common/tokenizer_io.h"
+#include "models/magi2/options.h"
 #include "seppia/weights.h"
 #include "text/tokenizer.h"
 
@@ -336,6 +337,58 @@ void test_comfy_quant_omitted_convrot(const fs::path& dir) {
   std::printf("PASS magi2_wave1_spec: comfy_quant omitted convrot ok\n");
 }
 
+void test_magi2_vram_and_ram_budget_resolution() {
+  namespace m2 = tela::models::magi2;
+  {
+    const test::ScopedEnv clr_v("TELA_VRAM_BUDGET", nullptr);
+    const test::ScopedEnv clr_r("TELA_RAM_BUDGET", nullptr);
+    const std::array<std::string_view, 0> empty{};
+    const engine::Options opts_def = engine::parse_with_auto_preset(empty, {}, false);
+    check::require(!m2::resolve_optional_budget(opts_def.vram_budget_bytes).has_value(),
+                   "default vram budget must resolve to auto (nullopt)");
+    check::require(!m2::resolve_optional_budget(opts_def.ram_budget_bytes).has_value(),
+                   "default ram budget must resolve to auto (nullopt)");
+
+    const std::array<std::string_view, 2> auto_args = {"vram-budget=auto", "ram-budget=auto"};
+    const engine::Options opts_auto = engine::parse_with_auto_preset(auto_args, {}, false);
+    check::require(opts_auto.has_explicit_vram_budget && opts_auto.vram_budget_bytes == 0u,
+                   "--vram-budget auto must set explicit flag with 0 bytes");
+    check::require(opts_auto.has_explicit_ram_budget && opts_auto.ram_budget_bytes == 0u,
+                   "--ram-budget auto must set explicit flag with 0 bytes");
+    check::require(!m2::resolve_optional_budget(opts_auto.vram_budget_bytes).has_value(),
+                   "--vram-budget auto must map to nullopt, NOT 0 bytes");
+    check::require(!m2::resolve_optional_budget(opts_auto.ram_budget_bytes).has_value(),
+                   "--ram-budget auto must map to nullopt, NOT 0 bytes");
+
+    const std::array<std::string_view, 2> cap_args = {"vram-budget=12gb", "ram-budget=64gb"};
+    const engine::Options opts_cap = engine::parse_with_auto_preset(cap_args, {}, false);
+    check::require(m2::resolve_optional_budget(opts_cap.vram_budget_bytes) == (std::size_t(12) << 30),
+                   "--vram-budget 12gb mismatch");
+    check::require(m2::resolve_optional_budget(opts_cap.ram_budget_bytes) == (std::size_t(64) << 30),
+                   "--ram-budget 64gb mismatch");
+  }
+  {
+    const test::ScopedEnv env_v("TELA_VRAM_BUDGET", "10gb");
+    const test::ScopedEnv env_r("TELA_RAM_BUDGET", "32gb");
+    const std::array<std::string_view, 0> empty{};
+    const engine::Options opts_env = engine::parse_with_auto_preset(empty, {}, false);
+    check::require(!opts_env.has_explicit_vram_budget && !opts_env.has_explicit_ram_budget,
+                   "env defaults leave explicit flags false");
+    check::require(m2::resolve_optional_budget(opts_env.vram_budget_bytes) == (std::size_t(10) << 30),
+                   "TELA_VRAM_BUDGET must be honored by magi2");
+    check::require(m2::resolve_optional_budget(opts_env.ram_budget_bytes) == (std::size_t(32) << 30),
+                   "TELA_RAM_BUDGET must be honored by magi2");
+
+    const std::array<std::string_view, 2> override_args = {"vram-budget=auto", "ram-budget=auto"};
+    const engine::Options opts_ov = engine::parse_with_auto_preset(override_args, {}, false);
+    check::require(!m2::resolve_optional_budget(opts_ov.vram_budget_bytes).has_value(),
+                   "CLI --vram-budget auto must override TELA_VRAM_BUDGET to auto (nullopt)");
+    check::require(!m2::resolve_optional_budget(opts_ov.ram_budget_bytes).has_value(),
+                   "CLI --ram-budget auto must override TELA_RAM_BUDGET to auto (nullopt)");
+  }
+  std::printf("PASS magi2_wave1_spec: VRAM/RAM budget auto + explicit + env defaults ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -345,5 +398,6 @@ int main() {
     test_checkpoint_probe_and_gguf_tokenizer(tmp.dir);
     test_options_dit_quant_ext_and_profile();
     test_comfy_quant_omitted_convrot(tmp.dir);
+    test_magi2_vram_and_ram_budget_resolution();
   });
 }

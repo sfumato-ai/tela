@@ -594,6 +594,40 @@ void test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(const fs::path&
     require(!check::error_of([&] { pipe->configure(bad_s, prof, stream, nullptr, nullptr); }).empty(),
             "NaN audio-latent-stats must throw");
 
+    engine::Options bad_turbo = good;
+    bad_turbo.extra = {"turbo-vae=" + parse::utf8_from_path(scratch / "nonexistent_turbo.safetensors")};
+    require(!check::error_of([&] { pipe->configure(bad_turbo, prof, stream, nullptr, nullptr); }).empty(),
+            "missing --turbo-vae must fail fast in configure() before sampling");
+
+    engine::Options half_audio = good;
+    half_audio.extra = {"audio-vae=" + parse::utf8_from_path(scratch / "fake_ear_vae.safetensors")};
+    require(!check::error_of([&] { pipe->configure(half_audio, prof, stream, nullptr, nullptr); }).empty(),
+            "half-specified --audio-vae without --audio-latent-stats must throw");
+
+    {
+      tela_inputs bad_vid{};
+      std::uint8_t dummy_px[3] = {0, 0, 0};
+      bad_vid.guide = dummy_px;
+      bad_vid.guide_frames = 1;
+      bad_vid.guide_width = 1;
+      bad_vid.guide_height = 1;
+      bad_vid.prompt = "hi";
+      const std::string verr = check::error_of([&] { (void)pipe->render(bad_vid, stream, nullptr, nullptr); });
+      require(verr.find("video references") != std::string::npos,
+              "unsupported video ref must fail fast before encode/sample, got: " + verr);
+
+      tela_inputs bad_aud{};
+      float dummy_pcm[2] = {0.0f, 0.0f};
+      bad_aud.audio = dummy_pcm;
+      bad_aud.audio_samples = 1;
+      bad_aud.audio_rate = 44100;
+      bad_aud.audio_channels = 2;
+      bad_aud.prompt = "hi";
+      const std::string aerr = check::error_of([&] { (void)pipe->render(bad_aud, stream, nullptr, nullptr); });
+      require(aerr.find("audio references") != std::string::npos,
+              "unsupported audio ref must fail fast before encode/sample, got: " + aerr);
+    }
+
     engine::Options bad_dev = good;
     bad_dev.device = 99;
     require(!check::error_of([&] { pipe->configure(bad_dev, prof, stream, nullptr, nullptr); }).empty(),
@@ -689,7 +723,7 @@ void test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(const fs::path&
     strict_o.checkpoint = base_ckpt;
     strict_o.device = 0;
     strict_o.has_explicit_vram_budget = true;
-    strict_o.vram_budget_bytes = 0;
+    strict_o.vram_budget_bytes = std::size_t(1) << 20;
     strict_o.has_explicit_ram_budget = true;
     strict_o.ram_budget_bytes = std::size_t(512) << 20;
     strict_o.is_strict_fastpath = true;
@@ -698,6 +732,10 @@ void test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(const fs::path&
         {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::pin, 0}, 0, std::size_t(1) << 20}});
     require(!check::error_of([&] { strict_pipe->configure(strict_o, prof, stream, nullptr, nullptr); }).empty(),
             "--strict-fastpath must reject Tier-1 partial-pin spillover fail-closed");
+    strict_o.vram_budget_bytes = 0;
+    strict_pipe->configure(strict_o, prof, stream, nullptr, nullptr);
+    require(strict_pipe->vram_mapped_bytes() > 0u,
+            "--vram-budget auto (0 bytes) must map resident weights in VRAM, not 0 bytes");
     strict_pipe->release_vram(stream);
   }
 

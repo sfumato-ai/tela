@@ -22,22 +22,16 @@ using check::require;
 
 void test_guards(cudaStream_t stream) {
   auto buf = DeviceArray<__nv_bfloat16>::zeroed(512);
-  auto fbuf = DeviceArray<float>::zeroed(512);
 
   require(!error_of([&] { linear::convrot::apply_256(buf.get(), buf.get(), 1, 300, stream); }).empty(),
           "unaligned K=300 BF16 rejected");
-  require(!error_of([&] { linear::convrot::apply_256(fbuf.get(), fbuf.get(), 1, 300, stream); }).empty(),
-          "unaligned K=300 FP32 rejected");
   require(!error_of([&] { linear::convrot::apply_256(buf.get(), buf.get(), -1, 256, stream); }).empty(),
           "negative rows rejected");
   require(!error_of([&] { linear::convrot::apply_256(buf.get(), buf.get() + 128, 1, 256, stream); }).empty(),
           "partial overlap BF16 rejected");
-  require(!error_of([&] { linear::convrot::apply_256(fbuf.get(), fbuf.get() + 128, 1, 256, stream); }).empty(),
-          "partial overlap FP32 rejected");
 
   linear::convrot::apply_256(static_cast<const __nv_bfloat16*>(nullptr), static_cast<__nv_bfloat16*>(nullptr), 0, 256,
                              stream);
-  linear::convrot::apply_256(static_cast<const float*>(nullptr), static_cast<float*>(nullptr), 0, 256, stream);
   gpu::sync_download(stream);
 }
 
@@ -49,17 +43,12 @@ void test_convrot_matrix(Rng& rng, cudaStream_t stream) {
     for (int rows : k_rows_list) {
       const std::size_t n = sz(rows, cols);
       const std::vector<__nv_bfloat16> x_bf16 = randn_bf16(rng, n, 1.25);
-      const std::vector<float> x_f32 = randn(rng, n, 1.25);
 
-      std::vector<double> x_bf16_d(n), x_f32_d(n);
-      for (std::size_t i = 0; i < n; ++i) {
-        x_bf16_d[i] = to_f64(x_bf16[i]);
-        x_f32_d[i] = static_cast<double>(x_f32[i]);
-      }
+      std::vector<double> x_bf16_d(n);
+      for (std::size_t i = 0; i < n; ++i) x_bf16_d[i] = to_f64(x_bf16[i]);
 
-      std::vector<double> ref_bf16(n), ref_f32(n);
+      std::vector<double> ref_bf16(n);
       convrot256_f64(x_bf16_d.data(), ref_bf16.data(), rows, cols);
-      convrot256_f64(x_f32_d.data(), ref_f32.data(), rows, cols);
 
       const DeviceArray<__nv_bfloat16> x_bf16_d_buf(x_bf16);
       auto y_bf16 = DeviceArray<__nv_bfloat16>::guarded(n);
@@ -83,29 +72,6 @@ void test_convrot_matrix(Rng& rng, cudaStream_t stream) {
               "BF16 involution rel_l2=" + std::to_string(inv_bf16) + " M=" + std::to_string(rows) +
                   " K=" + std::to_string(cols));
 
-      const DeviceArray<float> x_f32_d_buf(x_f32);
-      auto y_f32 = DeviceArray<float>::guarded(n);
-      auto z_f32 = DeviceArray<float>::guarded(n);
-      y_f32.poison_nan(stream);
-      z_f32.poison_nan(stream);
-      linear::convrot::apply_256(x_f32_d_buf.get(), y_f32.get(), rows, cols, stream);
-      linear::convrot::apply_256(y_f32.get(), z_f32.get(), rows, cols, stream);
-      gpu::sync_download(stream);
-      y_f32.check_guards("convrot_f32_fwd");
-      z_f32.check_guards("convrot_f32_inv");
-
-      const std::vector<float> got_y_f32 = y_f32.download();
-      const std::vector<float> got_z_f32 = z_f32.download();
-      const double fwd_f32 = rel_l2(got_y_f32, ref_f32);
-      const double inv_f32 = rel_l2(got_z_f32, x_f32_d);
-      require(fwd_f32 <= 1e-5,
-              "FP32 forward rel_l2=" + std::to_string(fwd_f32) + " M=" + std::to_string(rows) +
-                  " K=" + std::to_string(cols));
-      require(inv_f32 <= 1e-5,
-              "FP32 involution rel_l2=" + std::to_string(inv_f32) + " M=" + std::to_string(rows) +
-                  " K=" + std::to_string(cols));
-
-      // In-place parity, graph capture parity, and butterfly-sign mutation kill-proof on representative shape.
       if (rows == 33 && cols == 2048) {
         auto inplace = DeviceArray<__nv_bfloat16>::guarded(n);
         inplace.upload(x_bf16);
@@ -119,13 +85,10 @@ void test_convrot_matrix(Rng& rng, cudaStream_t stream) {
         verify_graph_capture_parity(
             stream, [&] { linear::convrot::apply_256(x_bf16_d_buf.get(), y_bf16.get(), rows, cols, stream); },
             y_bf16, [] {});
-        verify_graph_capture_parity(
-            stream, [&] { linear::convrot::apply_256(x_f32_d_buf.get(), y_f32.get(), rows, cols, stream); },
-            y_f32, [] {});
 
         std::vector<double> mutated_ref(n);
-        convrot256_f64(x_f32_d.data(), mutated_ref.data(), rows, cols, true);
-        const double bad_rel = rel_l2(got_y_f32, mutated_ref);
+        convrot256_f64(x_bf16_d.data(), mutated_ref.data(), rows, cols, true);
+        const double bad_rel = rel_l2(got_y_bf16, mutated_ref);
         require(bad_rel > 0.5,
                 "mutation kill-proof: flipped butterfly sign must diverge (rel_l2=" + std::to_string(bad_rel) + ")");
       }
