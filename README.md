@@ -726,6 +726,8 @@ ctest --test-dir build -L cpu --output-on-failure
 
 For portable release fatbins, replace `-DCMAKE_CUDA_ARCHITECTURES=native` with `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`. On Windows, run from an **x64 Native Tools Command Prompt for VS 2022**.
 
+> **NVIDIA Thor-U (SM110/SM110a, experimental):** Thor is not a supported or shipped release target yet. The native architecture probe can identify compute capability 110 for build diagnostics without marking it tested or enabling the SM120/SM121-specific FP4 paths. An explicit `-DCMAKE_CUDA_ARCHITECTURES=110a` requires a compatible CUDA toolkit and CMake; it does not establish that upstream kernels build or run. Thor-specific kernels, capability gates and DRIVE reserved-pool/host-memory accounting need separate validation before advertising support.
+
 </details>
 
 ### 2. Download Weights (INT8 Default Stack)
