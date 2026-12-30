@@ -335,60 +335,57 @@ void Dit::set_loras(std::span<const lora::File> files, cudaStream_t stream) {
   const std::vector<lora::Linear> linears = lora_linears(cfg);
   const lora::Stack stack = lora::open(branch_files, linears, lora_key_ops());
 
-  std::vector<std::string> keys;
-  keys.reserve(static_cast<std::size_t>(cfg.num_layers) * 10u);
-  for (int l = 0; l < cfg.num_layers; ++l) {
-    const std::string p = "layers." + std::to_string(l) + ".";
-    if (cfg.attn_modalities(l) == 1) {
-      keys.push_back(p + "attention.linear_qkv");
-      keys.push_back(p + "attention.linear_proj");
-    }
-    if (cfg.is_moe_layer(l)) {
-      keys.push_back(p + "mlp.shared_gate_up_proj");
-      keys.push_back(p + "mlp.shared_down_proj");
-      for (int m = 0; m < 3; ++m) {
-        const std::string ms = ".m" + std::to_string(m);
-        keys.push_back(p + "mlp.modality_gate_up_proj" + ms);
-        keys.push_back(p + "mlp.modality_down_proj" + ms);
+  std::vector<LayerLoras> new_loras(static_cast<std::size_t>(cfg.num_layers));
+  auto for_each_lora_slot = [&](auto&& fn) {
+    for (int l = 0; l < cfg.num_layers; ++l) {
+      const std::string p = "layers." + std::to_string(l) + ".";
+      LayerLoras& ll = new_loras[static_cast<std::size_t>(l)];
+      if (cfg.attn_modalities(l) == 1) {
+        fn(p + "attention.linear_qkv", ll.qkv[0]);
+        fn(p + "attention.linear_proj", ll.proj[0]);
+      } else {
+        for (int m = 0; m < 3; ++m) {
+          const std::string ms = ".m" + std::to_string(m);
+          fn(p + "attention.linear_qkv" + ms, ll.qkv[static_cast<std::size_t>(m)]);
+          fn(p + "attention.linear_proj" + ms, ll.proj[static_cast<std::size_t>(m)]);
+        }
+      }
+      if (!cfg.is_moe_layer(l)) {
+        for (int m = 0; m < 3; ++m) {
+          const std::string ms = ".m" + std::to_string(m);
+          fn(p + "mlp.gate_up_proj" + ms, ll.mm_gu[static_cast<std::size_t>(m)]);
+          fn(p + "mlp.down_proj" + ms, ll.mm_dn[static_cast<std::size_t>(m)]);
+        }
+      } else {
+        fn(p + "mlp.split_linear", ll.split);
+        fn(p + "mlp.merge_linear", ll.merge);
+        fn(p + "mlp.shared_gate_up_proj", ll.shared_gu);
+        fn(p + "mlp.shared_down_proj", ll.shared_dn);
+        for (int m = 0; m < 3; ++m) {
+          const std::string ms = ".m" + std::to_string(m);
+          fn(p + "mlp.modality_gate_up_proj" + ms, ll.mod_gu[static_cast<std::size_t>(m)]);
+          fn(p + "mlp.modality_down_proj" + ms, ll.mod_dn[static_cast<std::size_t>(m)]);
+        }
       }
     }
-  }
+  };
+
   std::size_t bytes = 0;
-  for (const std::string& key : keys) {
+  for_each_lora_slot([&](const std::string& key, std::vector<lora::Factors>&) {
     const std::size_t need = lora::factor_bytes(stack, lora::Apply::branch, key);
     if (need > 0) bytes = checked::add(checked::round_up(bytes, k_align), need);
-  }
+  });
 
   const gpu::DeviceGuard dg(device_);
   Arena new_arena = prepare_lora_arena(bytes);
-  std::vector<LayerLoras> new_loras(static_cast<std::size_t>(cfg.num_layers));
   std::size_t off = 0;
-
-  auto load_key = [&](const std::string& key, std::vector<lora::Factors>& dst) {
+  for_each_lora_slot([&](const std::string& key, std::vector<lora::Factors>& dst) {
     const std::size_t need = lora::factor_bytes(stack, lora::Apply::branch, key);
     if (need == 0) return;
     off = checked::round_up(off, k_align);
     dst = lora::read_factors(stack, lora::Apply::branch, key, new_arena.at(off), stream);
     off = checked::add(off, need);
-  };
-
-  for (int l = 0; l < cfg.num_layers; ++l) {
-    const std::string p = "layers." + std::to_string(l) + ".";
-    LayerLoras& ll = new_loras[static_cast<std::size_t>(l)];
-    if (cfg.attn_modalities(l) == 1) {
-      load_key(p + "attention.linear_qkv", ll.qkv[0]);
-      load_key(p + "attention.linear_proj", ll.proj[0]);
-    }
-    if (cfg.is_moe_layer(l)) {
-      load_key(p + "mlp.shared_gate_up_proj", ll.shared_gu);
-      load_key(p + "mlp.shared_down_proj", ll.shared_dn);
-      for (int m = 0; m < 3; ++m) {
-        const std::string ms = ".m" + std::to_string(m);
-        load_key(p + "mlp.modality_gate_up_proj" + ms, ll.mod_gu[static_cast<std::size_t>(m)]);
-        load_key(p + "mlp.modality_down_proj" + ms, ll.mod_dn[static_cast<std::size_t>(m)]);
-      }
-    }
-  }
+  });
   gpu::sync_setup(stream);
 
   lora_arena_ = std::move(new_arena);
@@ -823,6 +820,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
             const linear::ext::Weight gu_w =
                 slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size, measuring);
             const linear::ext::Weight dn_w = slice_ext_weight(mw_gu.down_proj, m * hidden, hidden, measuring);
+            const std::vector<lora::Factors>& gu_lf = ll.mm_gu[static_cast<std::size_t>(m)];
+            const std::vector<lora::Factors>& dn_lf = ll.mm_dn[static_cast<std::size_t>(m)];
             for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
               const int cnt = std::min(k_token_chunk, nm - r0);
               const int r = ro + r0;
@@ -831,12 +830,12 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
               auto act_c = c.alloc<__nv_bfloat16>(cnt, cfg.intermediate_size);
               const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
               __nv_bfloat16* yc = branch_out.data ? (branch_out.data + std::size_t(r) * hidden) : nullptr;
-              run_linear_chunked(c, seppia_facts_, gu_w, nullptr, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
+              run_linear_chunked(c, seppia_facts_, gu_w, &gu_lf, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
                                  sigma_dev, stream);
               if (!measuring) {
                 tela::magi2::ops::swiglu7_bf16(gu_c.data, act_c.data, cnt, cfg.intermediate_size, stream);
               }
-              run_linear_chunked(c, seppia_facts_, dn_w, nullptr, act_c.data, cnt, hidden, yc, sigma_dev, stream);
+              run_linear_chunked(c, seppia_facts_, dn_w, &dn_lf, act_c.data, cnt, hidden, yc, sigma_dev, stream);
             }
           });
           if (split_mlp) mlp_lease.release();
@@ -845,13 +844,14 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
           for_each_modality(in.sizes, [&](int m, int ro, int nm) {
             const linear::ext::Weight gu_w =
                 slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size, measuring);
+            const std::vector<lora::Factors>& gu_lf = ll.mm_gu[static_cast<std::size_t>(m)];
             for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
               const int cnt = std::min(k_token_chunk, nm - r0);
               const int r = ro + r0;
               const auto chunk_scope = c.scope();
               auto gu_c = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.intermediate_size);
               const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
-              run_linear_chunked(c, seppia_facts_, gu_w, nullptr, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
+              run_linear_chunked(c, seppia_facts_, gu_w, &gu_lf, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
                                  sigma_dev, stream);
               if (!measuring) {
                 tela::magi2::ops::swiglu7_bf16(gu_c.data, act.data + std::size_t(r) * cfg.intermediate_size, cnt,
@@ -864,7 +864,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
           const LayerDenseMlpWeights mw_dn = weights_.bind_layer_mlp(
               l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : dn_lease.ptr,
               measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : dn_lease.ptr);
-          run_grouped_linear(c, seppia_facts_, mw_dn.down_proj, nullptr, 3, act.data, in.sizes, s, hidden,
+          run_grouped_linear(c, seppia_facts_, mw_dn.down_proj, &ll.mm_dn, 3, act.data, in.sizes, s, hidden,
                              branch_out.data, sigma_dev, stream);
           dn_lease.release();
         }
@@ -899,8 +899,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
             });
           }
 
-          run_grouped_linear(c, seppia_facts_, mw.split_linear, nullptr, 1, x_norm.data, in.sizes, s, mid,
-                             split_out.data, sigma_dev, stream);
+          run_linear_chunked(c, seppia_facts_, mw.split_linear, &ll.split, x_norm.data, s, mid, split_out.data,
+                             sigma_dev, stream);
 
           for (int r0 = 0; r0 < s; r0 += k_token_chunk) {
             const int cnt = std::min(k_token_chunk, s - r0);
@@ -1134,8 +1134,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
           const auto merge_scope = c.scope();
           auto merge_c = c.alloc<__nv_bfloat16>(cnt, hidden);
           const __nv_bfloat16* rc = routed_heads.data ? (routed_heads.data + std::size_t(r0) * mid) : nullptr;
-          run_linear_chunked(c, seppia_facts_, mw_merge.merge_linear, nullptr, rc, cnt, hidden, merge_c.data, sigma_dev,
-                             stream);
+          run_linear_chunked(c, seppia_facts_, mw_merge.merge_linear, &ll.merge, rc, cnt, hidden, merge_c.data,
+                             sigma_dev, stream);
           if (!measuring) {
             norm::add_inplace(branch_out.data + std::size_t(r0) * hidden, merge_c.data,
                               static_cast<std::size_t>(cnt) * hidden, stream);

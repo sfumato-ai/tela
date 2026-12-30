@@ -3886,6 +3886,93 @@ void test_magi2_http_security_and_fps_seconds() {
   require(captured.size() == 1, "expected 1 captured magi2 render");
   require(captured[0].frames == 63,
           "seconds=5 with fps=12.5 must resolve to 63 frames (not 125), got " + std::to_string(captured[0].frames));
+
+  // Verify magi2 quantize fails fast on --lora and decode_latents validates inputs/options upfront on CPU.
+  {
+    engine::Options qopts{};
+    lora::File lf{};
+    lf.path = tmp.dir / "dummy_lora.safetensors";
+    qopts.loras.push_back(lf);
+    const std::string qerr = check::error_of([&] { magi2_fam->quantize(qopts, tmp.dir / "qout", nullptr, nullptr, nullptr); });
+    require(qerr.find("--lora") != std::string::npos, "magi2 quantize --lora must fail fast, got: " + qerr);
+
+    require(magi2_fam->decode_latents != nullptr, "magi2 family must register decode_latents");
+    const fs::path dummy_tvae = tmp.dir / "dummy_tvae.safetensors";
+    write_stub_safetensors(dummy_tvae, {"stub"});
+
+    const fs::path lat_bad_ch = tmp.dir / "lat_bad_ch.safetensors";
+    {
+      std::vector<float> v(24u * 2u * 4u * 4u, 0.0f);
+      const std::vector<std::pair<std::string, TensorView>> tv = {
+          {"video", TensorView{Dtype::f32, {24, 2, 4, 4}, reinterpret_cast<const std::byte*>(v.data()), v.size() * 4}},
+      };
+      const std::vector<std::pair<std::string, std::string>> md = {{"family", "magi2"}, {"format", "tela_av_latent_v1"}};
+      write_safetensors(lat_bad_ch, tv, md);
+    }
+    const fs::path lat_ok = tmp.dir / "lat_ok.safetensors";
+    {
+      std::vector<float> v(48u * 2u * 4u * 4u, 0.0f);
+      const std::vector<std::pair<std::string, TensorView>> tv = {
+          {"video", TensorView{Dtype::f32, {48, 2, 4, 4}, reinterpret_cast<const std::byte*>(v.data()), v.size() * 4}},
+      };
+      const std::vector<std::pair<std::string, std::string>> md = {{"family", "magi2"}, {"format", "tela_av_latent_v1"}};
+      write_safetensors(lat_ok, tv, md);
+    }
+
+    // Multi-segment rejected.
+    {
+      engine::DecodeBuild db{};
+      db.inputs = {{lat_ok, -1}, {lat_ok, -1}};
+      db.output = tmp.dir / "out.mp4";
+      db.options = {"turbo-vae=" + parse::utf8_from_path(dummy_tvae)};
+      const std::string err = check::error_of([&] { (void)engine::decode_latents(db); });
+      require(err.find("multi-segment") != std::string::npos, "multi-segment decode must fail fast, got: " + err);
+    }
+    // Missing --turbo-vae rejected.
+    {
+      engine::DecodeBuild db{};
+      db.inputs = {{lat_ok, -1}};
+      db.output = tmp.dir / "out.mp4";
+      const std::string err = check::error_of([&] { (void)engine::decode_latents(db); });
+      require(err.find("turbo-vae") != std::string::npos, "missing --turbo-vae must fail fast, got: " + err);
+    }
+    // Half-specified --audio-vae rejected.
+    {
+      engine::DecodeBuild db{};
+      db.inputs = {{lat_ok, -1}};
+      db.output = tmp.dir / "out.mp4";
+      db.options = {"turbo-vae=" + parse::utf8_from_path(dummy_tvae), "audio-vae=" + parse::utf8_from_path(dummy_tvae)};
+      const std::string err = check::error_of([&] { (void)engine::decode_latents(db); });
+      require(err.find("audio-latent-stats") != std::string::npos, "half audio decode must fail fast, got: " + err);
+    }
+    // Bad output extension rejected.
+    {
+      engine::DecodeBuild db{};
+      db.inputs = {{lat_ok, -1}};
+      db.output = tmp.dir / "out.gif";
+      db.options = {"turbo-vae=" + parse::utf8_from_path(dummy_tvae)};
+      const std::string err = check::error_of([&] { (void)engine::decode_latents(db); });
+      require(err.find("unsupported output extension") != std::string::npos, "bad ext must fail fast, got: " + err);
+    }
+    // Bad video tensor channels ([24,...] instead of [48,...]) rejected.
+    {
+      engine::DecodeBuild db{};
+      db.inputs = {{lat_bad_ch, -1}};
+      db.output = tmp.dir / "out.mp4";
+      db.options = {"turbo-vae=" + parse::utf8_from_path(dummy_tvae)};
+      const std::string err = check::error_of([&] { (void)engine::decode_latents(db); });
+      require(err.find("[48, T, H, W]") != std::string::npos, "bad video shape must fail fast, got: " + err);
+    }
+    // Multi-frame T=2 with .png rejected.
+    {
+      engine::DecodeBuild db{};
+      db.inputs = {{lat_ok, -1}};
+      db.output = tmp.dir / "out.png";
+      db.options = {"turbo-vae=" + parse::utf8_from_path(dummy_tvae)};
+      const std::string err = check::error_of([&] { (void)engine::decode_latents(db); });
+      require(err.find("multi-frame") != std::string::npos, "T>1 .png must fail fast, got: " + err);
+    }
+  }
 }
 
 }
