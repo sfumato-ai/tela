@@ -282,10 +282,10 @@ compute_fourier_rope96_kernel(const float* __restrict__ coords, float* __restric
   out_row[k_half + local] = c;
 }
 
-template <class InT>
+template <class InT, bool Scatter = false>
 __global__ void __launch_bounds__(k_block)
-apply_rope96_kernel(const InT* x, const float* __restrict__ rope, __nv_bfloat16* out, int rows, int heads,
-                    int head_dim) {
+apply_rope96_kernel(const InT* x, const float* __restrict__ rope, const std::int32_t* __restrict__ perm,
+                    __nv_bfloat16* out, int rows, int total_rows, int heads, int head_dim) {
   const int work_per_head = head_dim - k_rope_half;
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   const std::size_t total = std::size_t(rows) * std::size_t(heads) * std::size_t(work_per_head);
@@ -293,46 +293,57 @@ apply_rope96_kernel(const InT* x, const float* __restrict__ rope, __nv_bfloat16*
 
   const std::size_t slot = idx / std::size_t(work_per_head);
   const int lane = int(idx - slot * std::size_t(work_per_head));
-  const std::size_t row = slot / std::size_t(heads);
-  const std::size_t base = slot * std::size_t(head_dim);
+  const std::size_t src_row = slot / std::size_t(heads);
+  const std::size_t src_base = slot * std::size_t(head_dim);
+
+  std::size_t dst_row = src_row;
+  std::size_t dst_base = src_base;
+  if constexpr (Scatter) {
+    const int mapped = perm[src_row];
+    if (mapped < 0 || mapped >= total_rows) return;
+    const std::size_t head = slot - src_row * std::size_t(heads);
+    dst_row = std::size_t(mapped);
+    dst_base = (dst_row * std::size_t(heads) + head) * std::size_t(head_dim);
+  }
 
   if (lane < k_rope_half) {
-    const float* r = rope + row * std::size_t(k_rope_dim);
+    const float* r = rope + dst_row * std::size_t(k_rope_dim);
     const float s = r[lane];
     const float c = r[k_rope_half + lane];
-    const float x1 = to_f32(x[base + std::size_t(lane)]);
-    const float x2 = to_f32(x[base + std::size_t(k_rope_half + lane)]);
-    out[base + std::size_t(lane)] = from_f32<__nv_bfloat16>(fmaf(x1, c, -x2 * s));
-    out[base + std::size_t(k_rope_half + lane)] = from_f32<__nv_bfloat16>(fmaf(x2, c, x1 * s));
+    const float x1 = to_f32(x[src_base + std::size_t(lane)]);
+    const float x2 = to_f32(x[src_base + std::size_t(k_rope_half + lane)]);
+    out[dst_base + std::size_t(lane)] = from_f32<__nv_bfloat16>(fmaf(x1, c, -x2 * s));
+    out[dst_base + std::size_t(k_rope_half + lane)] = from_f32<__nv_bfloat16>(fmaf(x2, c, x1 * s));
   } else {
     const std::size_t d = std::size_t(k_rope_half + lane);
-    if constexpr (std::is_same_v<InT, __nv_bfloat16>) {
+    if constexpr (std::is_same_v<InT, __nv_bfloat16> && !Scatter) {
       if (out != x) {
-        reinterpret_cast<std::uint16_t*>(out)[base + d] = reinterpret_cast<const std::uint16_t*>(x)[base + d];
+        reinterpret_cast<std::uint16_t*>(out)[dst_base + d] = reinterpret_cast<const std::uint16_t*>(x)[src_base + d];
       }
     } else {
-      out[base + d] = from_f32<__nv_bfloat16>(x[base + d]);
+      out[dst_base + d] = from_f32<__nv_bfloat16>(x[src_base + d]);
     }
   }
 }
 
 __global__ void __launch_bounds__(k_block)
-overwrite_time_embed_kernel(__nv_bfloat16* __restrict__ hidden, const float* __restrict__ raw_t, int total_rows,
-                            int valid_rows, int width) {
+overwrite_time_embed_kernel(__nv_bfloat16* __restrict__ hidden, const float* __restrict__ raw_t,
+                            const std::int32_t* __restrict__ perm, int total_rows, int valid_rows, int width) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   const std::size_t total = std::size_t(total_rows) * std::size_t(k_time_half);
   if (idx >= total) return;
 
   const int row = int(idx / std::size_t(k_time_half));
   const int k = int(idx - std::size_t(row) * std::size_t(k_time_half));
+  const int seq = perm ? perm[row] : row;
   __nv_bfloat16* dst = hidden + std::size_t(row) * std::size_t(width);
-  if (row >= valid_rows) {
+  if (seq < 0 || seq >= valid_rows) {
     const __nv_bfloat16 z = from_f32<__nv_bfloat16>(0.0f);
     dst[k] = z;
     dst[k_time_half + k] = z;
     return;
   }
-  const float pos = raw_t[row] * 1000.0f;
+  const float pos = raw_t[seq] * 1000.0f;
   const float freq = expf(k_neg_ln_10000 * (float(k) / float(k_time_half)));
   float s = 0.0f;
   float c = 1.0f;
@@ -391,21 +402,27 @@ mul_attn_gate_scalar_kernel(const __nv_bfloat16* attn_out, const float* __restri
   out[idx] = from_f32<__nv_bfloat16>(to_f32(attn_out[idx]) * g);
 }
 
-template <class ElemT>
+template <class ElemT, bool Scatter = false>
 __global__ void __launch_bounds__(k_block)
 gather_rows_kernel(const ElemT* __restrict__ src, const std::int32_t* __restrict__ perm, ElemT* __restrict__ dst,
-                   int rows, int src_rows, int cols) {
+                   int rows, int bound_rows, int cols) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   const std::size_t total = std::size_t(rows) * std::size_t(cols);
   if (idx >= total) return;
 
   const std::size_t r = idx / std::size_t(cols);
   const std::size_t c = idx - r * std::size_t(cols);
-  const int sr = perm[r];
-  if (sr >= 0 && sr < src_rows) {
-    dst[idx] = src[std::size_t(sr) * std::size_t(cols) + c];
+  const int mapped = perm[r];
+  if constexpr (Scatter) {
+    if (mapped >= 0 && mapped < bound_rows) {
+      dst[std::size_t(mapped) * std::size_t(cols) + c] = src[idx];
+    }
   } else {
-    dst[idx] = ElemT{};
+    if (mapped >= 0 && mapped < bound_rows) {
+      dst[idx] = src[std::size_t(mapped) * std::size_t(cols) + c];
+    } else {
+      dst[idx] = ElemT{};
+    }
   }
 }
 
@@ -504,25 +521,26 @@ ear_interleaved_to_planar_f32_kernel(const float* __restrict__ src_tc, float* __
   dst_ct[c * std::size_t(frames) + f] = src_tc[idx];
 }
 
-template <class ElemT>
-void launch_gather_rows(const ElemT* src, const std::int32_t* perm, ElemT* dst, int rows, int src_rows, int cols,
+template <bool Scatter = false, class ElemT>
+void launch_gather_rows(const ElemT* src, const std::int32_t* perm, ElemT* dst, int rows, int bound_rows, int cols,
                         const char* name, cudaStream_t stream) {
   if (rows == 0 || cols == 0) return;
   TELA_CHECK(src != nullptr && perm != nullptr && dst != nullptr, std::string(name) + ": null pointer");
-  TELA_CHECK(rows > 0 && src_rows > 0 && cols > 0, std::string(name) + ": invalid dimensions");
-  const std::size_t dst_bytes = std::size_t(rows) * std::size_t(cols) * sizeof(ElemT);
-  const std::size_t src_bytes = std::size_t(src_rows) * std::size_t(cols) * sizeof(ElemT);
+  TELA_CHECK(rows > 0 && bound_rows > 0 && cols > 0, std::string(name) + ": invalid dimensions");
+  const std::size_t src_bytes = std::size_t(Scatter ? rows : bound_rows) * std::size_t(cols) * sizeof(ElemT);
+  const std::size_t dst_bytes = std::size_t(Scatter ? bound_rows : rows) * std::size_t(cols) * sizeof(ElemT);
   TELA_CHECK(!overlaps(dst, dst_bytes, src, src_bytes), std::string(name) + ": src and dst overlap");
 
   constexpr int k_vec = 16 / int(sizeof(ElemT));
   if ((cols % k_vec) == 0 && is_aligned16(src) && is_aligned16(dst)) {
     const int vec_cols = cols / k_vec;
     const std::size_t total = std::size_t(rows) * std::size_t(vec_cols);
-    gather_rows_kernel<uint4><<<blocks_for(total, k_block), k_block, 0, stream>>>(
-        reinterpret_cast<const uint4*>(src), perm, reinterpret_cast<uint4*>(dst), rows, src_rows, vec_cols);
+    gather_rows_kernel<uint4, Scatter><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(src), perm, reinterpret_cast<uint4*>(dst), rows, bound_rows, vec_cols);
   } else {
     const std::size_t total = std::size_t(rows) * std::size_t(cols);
-    gather_rows_kernel<ElemT><<<blocks_for(total, k_block), k_block, 0, stream>>>(src, perm, dst, rows, src_rows, cols);
+    gather_rows_kernel<ElemT, Scatter><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        src, perm, dst, rows, bound_rows, cols);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -709,8 +727,8 @@ void apply_rope96(const __nv_bfloat16* x, const float* rope, __nv_bfloat16* out,
   const std::size_t bytes = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
   TELA_CHECK(out == x || !overlaps(out, bytes, x, bytes), "magi2::ops::apply_rope96: partial overlap");
   const std::size_t total = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim - k_rope_half);
-  apply_rope96_kernel<__nv_bfloat16><<<blocks_for(total, k_block), k_block, 0, stream>>>(x, rope, out, rows, heads,
-                                                                                         head_dim);
+  apply_rope96_kernel<__nv_bfloat16, false><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+      x, rope, nullptr, out, rows, rows, heads, head_dim);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -724,19 +742,36 @@ void apply_rope96_f32_to_bf16(const float* x, const float* rope, __nv_bfloat16* 
   const std::size_t out_bytes = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
   TELA_CHECK(!overlaps(out, out_bytes, x, in_bytes), "magi2::ops::apply_rope96_f32_to_bf16: x and out overlap");
   const std::size_t total = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim - k_rope_half);
-  apply_rope96_kernel<float><<<blocks_for(total, k_block), k_block, 0, stream>>>(x, rope, out, rows, heads, head_dim);
+  apply_rope96_kernel<float, false><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+      x, rope, nullptr, out, rows, rows, heads, head_dim);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void apply_rope96_scatter_f32_to_bf16(const float* x, const float* rope, const std::int32_t* perm, __nv_bfloat16* out,
+                                      int rows, int total_rows, int heads, int head_dim, cudaStream_t stream) {
+  if (rows == 0) return;
+  TELA_CHECK(x != nullptr && rope != nullptr && perm != nullptr && out != nullptr,
+             "magi2::ops::apply_rope96_scatter_f32_to_bf16: null pointer");
+  TELA_CHECK(rows > 0 && total_rows > 0 && heads > 0 && head_dim >= k_rope_dim,
+             "magi2::ops::apply_rope96_scatter_f32_to_bf16: invalid dimensions");
+  const std::size_t in_bytes = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(float);
+  const std::size_t out_bytes = std::size_t(total_rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
+  TELA_CHECK(!overlaps(out, out_bytes, x, in_bytes), "magi2::ops::apply_rope96_scatter_f32_to_bf16: x and out overlap");
+  const std::size_t total = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim - k_rope_half);
+  apply_rope96_kernel<float, true><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+      x, rope, perm, out, rows, total_rows, heads, head_dim);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void overwrite_time_embed(__nv_bfloat16* hidden, const float* raw_t, int total_rows, int valid_rows, int width,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, const std::int32_t* perm) {
   if (total_rows == 0) return;
   TELA_CHECK(hidden != nullptr && raw_t != nullptr, "magi2::ops::overwrite_time_embed: null pointer");
   TELA_CHECK(total_rows > 0 && valid_rows >= 0 && valid_rows <= total_rows && width >= k_time_dim,
              "magi2::ops::overwrite_time_embed: invalid dimensions");
   const std::size_t total = std::size_t(total_rows) * std::size_t(k_time_half);
-  overwrite_time_embed_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(hidden, raw_t, total_rows, valid_rows,
-                                                                                  width);
+  overwrite_time_embed_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(hidden, raw_t, perm, total_rows,
+                                                                                  valid_rows, width);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -798,12 +833,12 @@ void modality_permute_bf16(const __nv_bfloat16* src, const std::int32_t* perm, _
 
 void modality_unpermute_bf16(const __nv_bfloat16* src, const std::int32_t* inv_perm, __nv_bfloat16* dst, int rows,
                              int src_rows, int cols, cudaStream_t stream) {
-  launch_gather_rows(src, inv_perm, dst, rows, src_rows, cols, "magi2::ops::modality_unpermute_bf16", stream);
+  launch_gather_rows<false>(src, inv_perm, dst, rows, src_rows, cols, "magi2::ops::modality_unpermute_bf16", stream);
 }
 
-void modality_unpermute_f32(const float* src, const std::int32_t* inv_perm, float* dst, int rows, int src_rows,
-                            int cols, cudaStream_t stream) {
-  launch_gather_rows(src, inv_perm, dst, rows, src_rows, cols, "magi2::ops::modality_unpermute_f32", stream);
+void scatter_rows_bf16(const __nv_bfloat16* src, const std::int32_t* perm, __nv_bfloat16* dst, int rows, int dst_rows,
+                       int cols, cudaStream_t stream) {
+  launch_gather_rows<true>(src, perm, dst, rows, dst_rows, cols, "magi2::ops::scatter_rows_bf16", stream);
 }
 
 void ear_denorm_f32(const float* latents, const float* mean, const float* std_dev, float* out, int steps, int dim,

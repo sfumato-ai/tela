@@ -384,6 +384,7 @@ class Magi2Pipeline final : public engine::Pipeline {
         WeightLoadOptions lo{};
         lo.device = plan.device;
         lo.vram_budget_bytes = plan.vram_budget;
+        lo.vram_work_reserve_bytes = std::size_t(6) << 30;
         lo.host_pin_budget_bytes = plan.host_pin_budget;
         lo.enable_tier1 = plan.extras.enable_tier1;
         lo.config_json = plan.extras.dit_config;
@@ -632,6 +633,22 @@ class Magi2Pipeline final : public engine::Pipeline {
                                    cudaMemcpyDeviceToDevice, stream));
       }
     };
+
+    constexpr std::size_t k_work_headroom = std::size_t(512) << 20;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      const std::size_t need_ws = dit_.workspace_bytes(total_rows, total_rows, sizes, extras_.spark);
+      const std::size_t have_ws = dit_.workspace_allocated_bytes();
+      const std::size_t delta_need = (need_ws > have_ws) ? (need_ws - have_ws) : 0u;
+      if (delta_need == 0u) break;
+      const auto vinfo = cuda::try_device_vram_info(device_);
+      const std::size_t cur_w = dit_.weights().vram_mapped_bytes();
+      if (!vinfo.has_value() || cur_w == 0u) break;
+      const std::size_t required_free = checked::add(delta_need, k_work_headroom);
+      if (vinfo->free_bytes >= required_free) break;
+      const std::size_t deficit = required_free - vinfo->free_bytes;
+      const std::size_t target = (cur_w > deficit) ? (cur_w - deficit) : 0u;
+      if (!dit_.rebudget(target, stream)) break;
+    }
 
     dit_.prepare_workspace(total_rows, total_rows, sizes, extras_.spark);
     const Schedule sched = dual_shift_steps(req.steps, req.shift, req.audio_shift);

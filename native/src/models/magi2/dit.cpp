@@ -35,6 +35,8 @@ namespace sw = seppia::weights;
 
 constexpr std::size_t k_align = 256u;
 constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
+constexpr int k_token_chunk = 4096;
+constexpr int k_moe_token_chunk = 8192;
 constexpr float k_rms_eps = 1e-6f;
 
 attn::Device to_attn_device(const gpu::Facts& f) noexcept { return gpu::device(f); }
@@ -119,21 +121,34 @@ void for_each_modality(std::array<int, 3> sizes, Fn&& fn) {
   }
 }
 
-void run_mhc_pre(const __nv_bfloat16* s_cur, const float* proj_w, const float* bias, int m_attn,
-                 std::array<int, 3> sizes, int s, int hidden, int mhc_dim, float* s_norm_f32, float* h_logits,
-                 __nv_bfloat16* h_post, __nv_bfloat16* h_res, __nv_bfloat16* inp, const nn::Workspace& blas_ws,
-                 cudaStream_t stream) {
-  tela::magi2::ops::rms_norm_f32_out(s_cur, nullptr, s, mhc_dim, k_rms_eps, s_norm_f32, stream);
+void run_mhc_pre_chunked(nn::Ctx& c, const __nv_bfloat16* s_cur, const float* proj_w, const float* bias, int m_attn,
+                         std::array<int, 3> sizes, int s, int hidden, int mhc_dim, __nv_bfloat16* h_post,
+                         __nv_bfloat16* h_res, __nv_bfloat16* inp, const nn::Workspace& blas_ws, cudaStream_t stream) {
+  const auto scope = c.scope();
+  const int chunk = std::min(s, k_token_chunk);
+  auto s_norm_f32 = c.alloc<float>(chunk, mhc_dim);
+  auto h_logits = c.alloc<float>(chunk, 24);
+  if (c.is_measuring()) return;
+
+  auto run_strip = [&](const float* pw, int ro, int nm) {
+    for (int r0 = 0; r0 < nm; r0 += chunk) {
+      const int cnt = std::min(chunk, nm - r0);
+      const int r = ro + r0;
+      const __nv_bfloat16* sc = s_cur + std::size_t(r) * mhc_dim;
+      tela::magi2::ops::rms_norm_f32_out(sc, nullptr, cnt, mhc_dim, k_rms_eps, s_norm_f32.data, stream);
+      run_f32_gemm(pw, s_norm_f32.data, h_logits.data, cnt, 24, mhc_dim, blas_ws.data, blas_ws.bytes, stream);
+      tela::magi2::ops::add_bias_f32_inplace(h_logits.data, bias, cnt, 24, stream);
+      tela::magi2::ops::mhc_pre(sc, h_logits.data, h_post + std::size_t(r) * 4u, h_res + std::size_t(r) * 16u,
+                                inp + std::size_t(r) * hidden, cnt, hidden, stream);
+    }
+  };
   if (m_attn == 1) {
-    run_f32_gemm(proj_w, s_norm_f32, h_logits, s, 24, mhc_dim, blas_ws.data, blas_ws.bytes, stream);
+    run_strip(proj_w, 0, s);
   } else {
     for_each_modality(sizes, [&](int m, int ro, int nm) {
-      run_f32_gemm(proj_w + std::size_t(m) * 24u * mhc_dim, s_norm_f32 + std::size_t(ro) * mhc_dim,
-                   h_logits + std::size_t(ro) * 24u, nm, 24, mhc_dim, blas_ws.data, blas_ws.bytes, stream);
+      run_strip(proj_w + std::size_t(m) * 24u * mhc_dim, ro, nm);
     });
   }
-  tela::magi2::ops::add_bias_f32_inplace(h_logits, bias, s, 24, stream);
-  tela::magi2::ops::mhc_pre(s_cur, h_logits, h_post, h_res, inp, s, hidden, stream);
 }
 
 int compute_ring_slots(const DitWeights& weights) noexcept {
@@ -147,54 +162,6 @@ int compute_ring_slots(const DitWeights& weights) noexcept {
   return std::min(slots, static_cast<int>(sp.copies.size()));
 }
 
-void run_grouped_linear(nn::Ctx& c, const seppia::gpu::Facts& facts, const linear::ext::Weight& w,
-                        const std::array<std::vector<lora::Factors>, 3>* loras, int num_mod,
-                        const __nv_bfloat16* x, std::array<int, 3> sizes, int total_rows, int out_cols,
-                        __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream) {
-  const auto scope = c.scope();
-  const int cols = w.is_asym_w4a8 ? w.asym.cols : w.dense.cols;
-  if (num_mod == 1) {
-    const std::size_t ws_b = linear::ext::workspace_bytes(facts, w, total_rows);
-    const nn::Workspace ws = c.alloc_ws(ws_b);
-    if (!c.is_measuring()) {
-      linear::ext::multiply(facts, x, total_rows, w, y, ws.data, ws.bytes, stream);
-    }
-    if (loras && !(*loras)[0].empty()) {
-      const std::size_t lws_b = lora::branch_scratch_bytes((*loras)[0], total_rows, cols, linear::Input::plain, false, out_cols);
-      const nn::Workspace lws = c.alloc_ws(lws_b);
-      if (!c.is_measuring()) {
-        lora::branch((*loras)[0], linear::Input::plain, x, total_rows, cols, y, lws.data, stream, out_cols, sigma_dev);
-      }
-    }
-    return;
-  }
-
-  int row_off = 0;
-  for (int m = 0; m < 3; ++m) {
-    const int nm = sizes[static_cast<std::size_t>(m)];
-    if (nm > 0) {
-      const auto sub_scope = c.scope();
-      const linear::ext::Weight wm = slice_ext_weight(w, m * out_cols, out_cols, c.is_measuring());
-      const std::size_t ws_b = linear::ext::workspace_bytes(facts, wm, nm);
-      const nn::Workspace ws = c.alloc_ws(ws_b);
-      const __nv_bfloat16* xm = x ? (x + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(cols)) : nullptr;
-      __nv_bfloat16* ym = y ? (y + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(out_cols)) : nullptr;
-      if (!c.is_measuring()) {
-        linear::ext::multiply(facts, xm, nm, wm, ym, ws.data, ws.bytes, stream);
-      }
-      if (loras && !(*loras)[static_cast<std::size_t>(m)].empty()) {
-        const auto& lf = (*loras)[static_cast<std::size_t>(m)];
-        const std::size_t lws_b = lora::branch_scratch_bytes(lf, nm, cols, linear::Input::plain, false, out_cols);
-        const nn::Workspace lws = c.alloc_ws(lws_b);
-        if (!c.is_measuring()) {
-          lora::branch(lf, linear::Input::plain, xm, nm, cols, ym, lws.data, stream, out_cols, sigma_dev);
-        }
-      }
-    }
-    row_off += nm;
-  }
-}
-
 void run_single_lora(nn::Ctx& c, const std::vector<lora::Factors>& lf, const __nv_bfloat16* x, int rows, int cols,
                      int out_cols, __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream) {
   if (lf.empty() || rows <= 0) return;
@@ -203,6 +170,53 @@ void run_single_lora(nn::Ctx& c, const std::vector<lora::Factors>& lf, const __n
   const nn::Workspace lws = c.alloc_ws(lws_b);
   if (!c.is_measuring()) {
     lora::branch(lf, linear::Input::plain, x, rows, cols, y, lws.data, stream, out_cols, sigma_dev);
+  }
+}
+
+void run_linear_chunked(nn::Ctx& c, const seppia::gpu::Facts& facts, const linear::ext::Weight& w,
+                        const std::vector<lora::Factors>* lf, const __nv_bfloat16* x, int rows, int out_cols,
+                        __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream) {
+  const int cols = w.is_asym_w4a8 ? w.asym.cols : w.dense.cols;
+  for (int r0 = 0; r0 < rows; r0 += k_token_chunk) {
+    const int cnt = std::min(k_token_chunk, rows - r0);
+    const __nv_bfloat16* xc = x ? (x + static_cast<std::size_t>(r0) * static_cast<std::size_t>(cols)) : nullptr;
+    __nv_bfloat16* yc = y ? (y + static_cast<std::size_t>(r0) * static_cast<std::size_t>(out_cols)) : nullptr;
+    {
+      const auto scope = c.scope();
+      const std::size_t ws_b = linear::ext::workspace_bytes(facts, w, cnt);
+      const nn::Workspace ws = c.alloc_ws(ws_b);
+      if (!c.is_measuring()) {
+        linear::ext::multiply(facts, xc, cnt, w, yc, ws.data, ws.bytes, stream);
+      }
+    }
+    if (lf && !lf->empty()) {
+      run_single_lora(c, *lf, xc, cnt, cols, out_cols, yc, sigma_dev, stream);
+    }
+  }
+}
+
+void run_grouped_linear(nn::Ctx& c, const seppia::gpu::Facts& facts, const linear::ext::Weight& w,
+                        const std::array<std::vector<lora::Factors>, 3>* loras, int num_mod,
+                        const __nv_bfloat16* x, std::array<int, 3> sizes, int total_rows, int out_cols,
+                        __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream) {
+  const int cols = w.is_asym_w4a8 ? w.asym.cols : w.dense.cols;
+  if (num_mod == 1) {
+    const std::vector<lora::Factors>* lf = loras ? &(*loras)[0] : nullptr;
+    run_linear_chunked(c, facts, w, lf, x, total_rows, out_cols, y, sigma_dev, stream);
+    return;
+  }
+
+  int row_off = 0;
+  for (int m = 0; m < 3; ++m) {
+    const int nm = sizes[static_cast<std::size_t>(m)];
+    if (nm > 0) {
+      const linear::ext::Weight wm = slice_ext_weight(w, m * out_cols, out_cols, c.is_measuring());
+      const std::vector<lora::Factors>* lf = loras ? &(*loras)[static_cast<std::size_t>(m)] : nullptr;
+      const __nv_bfloat16* xm = x ? (x + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(cols)) : nullptr;
+      __nv_bfloat16* ym = y ? (y + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(out_cols)) : nullptr;
+      run_linear_chunked(c, facts, wm, lf, xm, nm, out_cols, ym, sigma_dev, stream);
+    }
+    row_off += nm;
   }
 }
 
@@ -483,6 +497,19 @@ std::size_t Dit::scratch_bytes(int total_rows, int valid_rows, std::array<int, 3
   return m.total_bytes(k_align);
 }
 
+std::size_t Dit::ring_bytes() const noexcept {
+  if (!loaded_) return 0u;
+  const Pieces& sp = weights_.stream_pieces();
+  if (sp.copies.empty()) return 0u;
+  const int slots = compute_ring_slots(weights_);
+  return checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+}
+
+std::size_t Dit::workspace_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
+                                 bool spark_enabled) const {
+  return checked::add(scratch_bytes(total_rows, valid_rows, sizes, spark_enabled), ring_bytes());
+}
+
 void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled) {
   TELA_CHECK(loaded_, "magi2 dit: prepare_workspace called before load");
   const gpu::DeviceGuard dg(device_);
@@ -492,13 +519,9 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
     clear_graph();
     scratch_arena_.resize(need);
   }
-  const Pieces& sp = weights_.stream_pieces();
-  if (!sp.copies.empty()) {
-    const int slots = compute_ring_slots(weights_);
-    const std::size_t ring_need = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
-    if (ring_arena_.capacity() < ring_need) {
-      ring_arena_.resize(ring_need);
-    }
+  const std::size_t ring_need = ring_bytes();
+  if (ring_need > 0 && ring_arena_.capacity() < ring_need) {
+    ring_arena_.resize(ring_need);
   }
 }
 
@@ -520,7 +543,6 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
   auto blas_ws = c.alloc_ws(k_blas_ws_bytes);
   auto rope = c.alloc<float>(s, rope_cols);
   auto hidden_a = c.alloc<__nv_bfloat16>(s, mhc_dim);
-  auto hidden_b = c.alloc<__nv_bfloat16>(s, mhc_dim);
 
   if (!measuring) {
     tela::magi2::ops::compute_fourier_rope96(in.coords_f32, rope.data, s, cfg.use_multimodal_rope, stream);
@@ -538,51 +560,63 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
     int mod_off = 0;
     if (in.sizes[0] > 0) {
       const auto sub = c.scope();
-      auto tmp_f32 = c.alloc<float>(in.sizes[0], mhc_dim);
+      const int chunk = std::min(in.sizes[0], k_token_chunk);
+      auto tmp_f32 = c.alloc<float>(chunk, mhc_dim);
       if (!measuring) {
-        run_f32_gemm(aw.video_w, in.video_rows_f32, tmp_f32.data, in.sizes[0], mhc_dim, cfg.video_in_channels,
-                     blas_ws.data, blas_ws.bytes, stream);
-        tela::magi2::ops::add_bias_f32_to_bf16(
-            tmp_f32.data, aw.video_b, hidden_a.data + std::size_t(mod_off) * mhc_dim, in.sizes[0], mhc_dim, stream);
+        for (int r0 = 0; r0 < in.sizes[0]; r0 += chunk) {
+          const int cnt = std::min(chunk, in.sizes[0] - r0);
+          run_f32_gemm(aw.video_w, in.video_rows_f32 + std::size_t(r0) * cfg.video_in_channels, tmp_f32.data, cnt,
+                       mhc_dim, cfg.video_in_channels, blas_ws.data, blas_ws.bytes, stream);
+          tela::magi2::ops::add_bias_f32_to_bf16(tmp_f32.data, aw.video_b,
+                                                 hidden_a.data + std::size_t(mod_off + r0) * mhc_dim, cnt, mhc_dim,
+                                                 stream);
+        }
       }
     }
     mod_off += in.sizes[0];
 
     if (in.sizes[1] > 0) {
       const auto sub = c.scope();
-      auto tmp_f32 = c.alloc<float>(in.sizes[1], mhc_dim);
+      const int chunk = std::min(in.sizes[1], k_token_chunk);
+      auto tmp_f32 = c.alloc<float>(chunk, mhc_dim);
       if (!measuring) {
-        run_f32_gemm(aw.audio_w, in.audio_rows_f32, tmp_f32.data, in.sizes[1], mhc_dim, cfg.audio_in_channels,
-                     blas_ws.data, blas_ws.bytes, stream);
-        tela::magi2::ops::add_bias_f32_to_bf16(
-            tmp_f32.data, aw.audio_b, hidden_a.data + std::size_t(mod_off) * mhc_dim, in.sizes[1], mhc_dim, stream);
+        for (int r0 = 0; r0 < in.sizes[1]; r0 += chunk) {
+          const int cnt = std::min(chunk, in.sizes[1] - r0);
+          run_f32_gemm(aw.audio_w, in.audio_rows_f32 + std::size_t(r0) * cfg.audio_in_channels, tmp_f32.data, cnt,
+                       mhc_dim, cfg.audio_in_channels, blas_ws.data, blas_ws.bytes, stream);
+          tela::magi2::ops::add_bias_f32_to_bf16(tmp_f32.data, aw.audio_b,
+                                                 hidden_a.data + std::size_t(mod_off + r0) * mhc_dim, cnt, mhc_dim,
+                                                 stream);
+        }
       }
     }
     mod_off += in.sizes[1];
 
     if (in.sizes[2] > 0) {
       const auto sub = c.scope();
-      auto text_f32 = c.alloc<float>(in.sizes[2], cfg.text_in_channels);
-      auto tmp_f32 = c.alloc<float>(in.sizes[2], mhc_dim);
+      const int chunk = std::min(in.sizes[2], k_token_chunk);
+      auto text_f32 = c.alloc<float>(chunk, cfg.text_in_channels);
+      auto tmp_f32 = c.alloc<float>(chunk, mhc_dim);
       if (!measuring) {
-        norm::bf16_to_f32(in.text_rows_bf16, text_f32.data,
-                          static_cast<std::size_t>(in.sizes[2]) * cfg.text_in_channels, stream);
-        run_f32_gemm(aw.text_w, text_f32.data, tmp_f32.data, in.sizes[2], mhc_dim, cfg.text_in_channels,
-                     blas_ws.data, blas_ws.bytes, stream);
-        tela::magi2::ops::add_bias_f32_to_bf16(
-            tmp_f32.data, aw.text_b, hidden_a.data + std::size_t(mod_off) * mhc_dim, in.sizes[2], mhc_dim, stream);
+        for (int r0 = 0; r0 < in.sizes[2]; r0 += chunk) {
+          const int cnt = std::min(chunk, in.sizes[2] - r0);
+          norm::bf16_to_f32(in.text_rows_bf16 + std::size_t(r0) * cfg.text_in_channels, text_f32.data,
+                            static_cast<std::size_t>(cnt) * cfg.text_in_channels, stream);
+          run_f32_gemm(aw.text_w, text_f32.data, tmp_f32.data, cnt, mhc_dim, cfg.text_in_channels, blas_ws.data,
+                       blas_ws.bytes, stream);
+          tela::magi2::ops::add_bias_f32_to_bf16(tmp_f32.data, aw.text_b,
+                                                 hidden_a.data + std::size_t(mod_off + r0) * mhc_dim, cnt, mhc_dim,
+                                                 stream);
+        }
       }
     }
     if (!measuring) {
-      tela::magi2::ops::modality_unpermute_bf16(hidden_a.data, in.inv_perm, hidden_b.data, s, s, mhc_dim, stream);
-      tela::magi2::ops::overwrite_time_embed(hidden_b.data, in.raw_t_f32, s, valid, mhc_dim, stream);
-      tela::magi2::ops::modality_permute_bf16(hidden_b.data, in.perm, hidden_a.data, s, s, mhc_dim, stream);
+      tela::magi2::ops::overwrite_time_embed(hidden_a.data, in.raw_t_f32, s, valid, mhc_dim, stream, in.perm);
     }
     ap.release();
   }
 
   __nv_bfloat16* s_cur = hidden_a.data;
-  __nv_bfloat16* s_nxt = hidden_b.data;
 
   for (int l = 0; l < cfg.num_layers; ++l) {
     if (!measuring) throw_if_cancelled(cancel_flag_);
@@ -598,42 +632,45 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
 
     {
       const auto attn_scope = c.scope();
-      auto s_norm_f32 = c.alloc<float>(s, mhc_dim);
-      auto h_logits = c.alloc<float>(s, 24);
       auto h_post = c.alloc<__nv_bfloat16>(s, 4);
       auto h_res = c.alloc<__nv_bfloat16>(s, 16);
-      auto inp = c.alloc<__nv_bfloat16>(s, hidden);
+      auto x_buf = c.alloc<__nv_bfloat16>(s, hidden);
+      auto g_logits = c.alloc<float>(s, cfg.q_heads);
+
+      run_mhc_pre_chunked(c, s_cur, aw.mhc_attn_proj, aw.mhc_attn_bias, m_attn, in.sizes, s, hidden, mhc_dim,
+                          h_post.data, h_res.data, x_buf.data, blas_ws, stream);
 
       if (!measuring) {
-        run_mhc_pre(s_cur, aw.mhc_attn_proj, aw.mhc_attn_bias, m_attn, in.sizes, s, hidden, mhc_dim, s_norm_f32.data,
-                    h_logits.data, h_post.data, h_res.data, inp.data, blas_ws, stream);
+        if (m_attn == 1) {
+          norm::rms_norm(x_buf.data, aw.pre_norm, s, hidden, k_rms_eps, x_buf.data, stream);
+        } else {
+          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+            norm::rms_norm(x_buf.data + std::size_t(ro) * hidden, aw.pre_norm + std::size_t(m) * hidden, nm, hidden,
+                           k_rms_eps, x_buf.data + std::size_t(ro) * hidden, stream);
+          });
+        }
       }
 
-      auto x_norm = c.alloc<__nv_bfloat16>(s, hidden);
-      auto g_logits = c.alloc<float>(s, cfg.q_heads);
-      auto branch_out = c.alloc<__nv_bfloat16>(s, hidden);
-
       {
-        const auto norm_scope = c.scope();
-        auto x_norm_f32 = c.alloc<float>(s, hidden);
+        const auto norm_g_scope = c.scope();
+        const int chunk = std::min(s, k_token_chunk);
+        auto x_norm_f32 = c.alloc<float>(chunk, hidden);
         if (!measuring) {
+          auto run_g_strip = [&](const float* gw, int ro, int nm) {
+            for (int r0 = 0; r0 < nm; r0 += chunk) {
+              const int cnt = std::min(chunk, nm - r0);
+              const int r = ro + r0;
+              norm::bf16_to_f32(x_buf.data + std::size_t(r) * hidden, x_norm_f32.data,
+                                static_cast<std::size_t>(cnt) * hidden, stream);
+              run_f32_gemm(gw, x_norm_f32.data, g_logits.data + std::size_t(r) * cfg.q_heads, cnt, cfg.q_heads, hidden,
+                           blas_ws.data, blas_ws.bytes, stream);
+            }
+          };
           if (m_attn == 1) {
-            norm::rms_norm(inp.data, aw.pre_norm, s, hidden, k_rms_eps, x_norm.data, stream);
+            run_g_strip(aw.linear_g, 0, s);
           } else {
             for_each_modality(in.sizes, [&](int m, int ro, int nm) {
-              norm::rms_norm(inp.data + std::size_t(ro) * hidden, aw.pre_norm + std::size_t(m) * hidden, nm, hidden,
-                             k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
-            });
-          }
-          norm::bf16_to_f32(x_norm.data, x_norm_f32.data, static_cast<std::size_t>(s) * hidden, stream);
-          if (m_attn == 1) {
-            run_f32_gemm(aw.linear_g, x_norm_f32.data, g_logits.data, s, cfg.q_heads, hidden, blas_ws.data,
-                         blas_ws.bytes, stream);
-          } else {
-            for_each_modality(in.sizes, [&](int m, int ro, int nm) {
-              run_f32_gemm(aw.linear_g + std::size_t(m) * cfg.q_heads * hidden,
-                           x_norm_f32.data + std::size_t(ro) * hidden, g_logits.data + std::size_t(ro) * cfg.q_heads,
-                           nm, cfg.q_heads, hidden, blas_ws.data, blas_ws.bytes, stream);
+              run_g_strip(aw.linear_g + std::size_t(m) * cfg.q_heads * hidden, ro, nm);
             });
           }
         }
@@ -641,150 +678,181 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
 
       {
         const auto qkv_scope = c.scope();
-        auto qkv = c.alloc<__nv_bfloat16>(s, qkv_rows);
-        run_grouped_linear(c, seppia_facts_, aw.linear_qkv, &ll.qkv, m_attn, x_norm.data, in.sizes, s, qkv_rows,
-                           qkv.data, sigma_dev, stream);
-
-        auto q_mod = c.alloc<__nv_bfloat16>(s, q_dim);
-        auto k_mod = c.alloc<__nv_bfloat16>(s, kv_dim);
-        auto v_mod = c.alloc<__nv_bfloat16>(s, kv_dim);
-        auto q_norm_f32 = c.alloc<float>(s, q_dim);
-        auto k_norm_f32 = c.alloc<float>(s, kv_dim);
-        auto q_seq_f32 = c.alloc<float>(s, q_dim);
-        auto k_seq_f32 = c.alloc<float>(s, kv_dim);
         auto q_seq = c.alloc<__nv_bfloat16>(s, q_dim);
         auto k_seq = c.alloc<__nv_bfloat16>(s, kv_dim);
         auto v_seq = c.alloc<__nv_bfloat16>(s, kv_dim);
-        auto attn_seq = c.alloc<__nv_bfloat16>(s, q_dim);
-        auto attn_mod = c.alloc<__nv_bfloat16>(s, q_dim);
-        auto attn_gated = c.alloc<__nv_bfloat16>(s, q_dim);
 
-        const std::optional<attn::Path> active_spark =
-            (in.spark_enabled && in.spark_topk > 0.0f && in.spark_topk < 1.0f)
-                ? resolve_spark_path(attn_dev_, spark_path_, valid, cfg.q_heads, cfg.kv_heads, true)
-                : std::nullopt;
-        const std::size_t aws_b =
-            (valid <= 0) ? 0u
-                         : (active_spark.has_value()
-                                ? attn::spark_bytes(valid, cfg.q_heads, cfg.kv_heads)
-                                : attn::workspace_bytes(attn_path_, valid, cfg.q_heads, valid, cfg.kv_heads));
-        const nn::Workspace aws = c.alloc_ws(aws_b);
-
-        if (!measuring) {
-          tela::magi2::ops::split_qkv_bf16(qkv.data, q_mod.data, k_mod.data, v_mod.data, s, q_dim, kv_dim, stream);
-          if (m_attn == 1) {
-            tela::magi2::ops::rms_norm_f32_out(q_mod.data, aw.q_norm, s * cfg.q_heads, cfg.head_dim, k_rms_eps,
-                                               q_norm_f32.data, stream);
-            tela::magi2::ops::rms_norm_f32_out(k_mod.data, aw.k_norm, s * cfg.kv_heads, cfg.head_dim, k_rms_eps,
-                                               k_norm_f32.data, stream);
-          } else {
-            for_each_modality(in.sizes, [&](int m, int ro, int nm) {
-              tela::magi2::ops::rms_norm_f32_out(q_mod.data + std::size_t(ro) * q_dim,
-                                                 aw.q_norm + std::size_t(m) * cfg.head_dim, nm * cfg.q_heads,
-                                                 cfg.head_dim, k_rms_eps, q_norm_f32.data + std::size_t(ro) * q_dim,
-                                                 stream);
-              tela::magi2::ops::rms_norm_f32_out(k_mod.data + std::size_t(ro) * kv_dim,
-                                                 aw.k_norm + std::size_t(m) * cfg.head_dim, nm * cfg.kv_heads,
-                                                 cfg.head_dim, k_rms_eps, k_norm_f32.data + std::size_t(ro) * kv_dim,
-                                                 stream);
-            });
-          }
-          tela::magi2::ops::modality_unpermute_f32(q_norm_f32.data, in.inv_perm, q_seq_f32.data, s, s, q_dim, stream);
-          tela::magi2::ops::modality_unpermute_f32(k_norm_f32.data, in.inv_perm, k_seq_f32.data, s, s, kv_dim, stream);
-          tela::magi2::ops::modality_unpermute_bf16(v_mod.data, in.inv_perm, v_seq.data, s, s, kv_dim, stream);
-          tela::magi2::ops::apply_rope96_f32_to_bf16(q_seq_f32.data, rope.data, q_seq.data, s, cfg.q_heads,
-                                                     cfg.head_dim, stream);
-          tela::magi2::ops::apply_rope96_f32_to_bf16(k_seq_f32.data, rope.data, k_seq.data, s, cfg.kv_heads,
-                                                     cfg.head_dim, stream);
-          if (valid > 0) {
-            attn::Args aa{};
-            aa.q = q_seq.data;
-            aa.k = k_seq.data;
-            aa.v = v_seq.data;
-            aa.out = attn_seq.data;
-            aa.rows = valid;
-            aa.kv_rows = valid;
-            aa.heads = cfg.q_heads;
-            aa.kv_heads = cfg.kv_heads;
-            aa.q_row_stride = q_dim;
-            aa.kv_row_stride = kv_dim;
-            aa.sinks = aw.sinks;
-            aa.center_v = false;
-            aa.device = attn_dev_;
-            aa.path = active_spark.value_or(attn_path_);
-            aa.workspace = aws.data;
-            aa.workspace_bytes = aws.bytes;
-            attn::Plan aplan{};
-            aplan.rows.active_rows = valid;
-            if (active_spark.has_value()) {
-              const auto* perm_ptr = reinterpret_cast<const std::int32_t*>(spark_perm_arena_.at(0));
-              aplan.keys = attn::Keys::routed;
-              aplan.sparse_rows = spark_sparse_rows(valid, in.sizes);
-              aplan.topk = in.spark_topk;
-              aplan.query_permutation = perm_ptr;
-              aplan.key_permutation = perm_ptr;
+        {
+          const auto prep_qkv_scope = c.scope();
+          auto run_qkv_mod = [&](int m, int ro, int nm) {
+            const linear::ext::Weight wm =
+                (m_attn == 1) ? aw.linear_qkv : slice_ext_weight(aw.linear_qkv, m * qkv_rows, qkv_rows, measuring);
+            const std::vector<lora::Factors>& lf = ll.qkv[static_cast<std::size_t>(m)];
+            for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
+              const int cnt = std::min(k_token_chunk, nm - r0);
+              const int r = ro + r0;
+              const auto chunk_scope = c.scope();
+              auto qkv_c = c.alloc<__nv_bfloat16>(cnt, qkv_rows);
+              const __nv_bfloat16* xc = x_buf.data ? (x_buf.data + std::size_t(r) * hidden) : nullptr;
+              run_linear_chunked(c, seppia_facts_, wm, &lf, xc, cnt, qkv_rows, qkv_c.data, sigma_dev, stream);
+              auto q_mod_c = c.alloc<__nv_bfloat16>(cnt, q_dim);
+              auto k_mod_c = c.alloc<__nv_bfloat16>(cnt, kv_dim);
+              auto v_mod_c = c.alloc<__nv_bfloat16>(cnt, kv_dim);
+              auto q_norm_c = c.alloc<float>(cnt, q_dim);
+              auto k_norm_c = c.alloc<float>(cnt, kv_dim);
+              if (!measuring) {
+                tela::magi2::ops::split_qkv_bf16(qkv_c.data, q_mod_c.data, k_mod_c.data, v_mod_c.data, cnt, q_dim,
+                                                 kv_dim, stream);
+                tela::magi2::ops::rms_norm_f32_out(q_mod_c.data, aw.q_norm + std::size_t(m) * cfg.head_dim,
+                                                   cnt * cfg.q_heads, cfg.head_dim, k_rms_eps, q_norm_c.data, stream);
+                tela::magi2::ops::rms_norm_f32_out(k_mod_c.data, aw.k_norm + std::size_t(m) * cfg.head_dim,
+                                                   cnt * cfg.kv_heads, cfg.head_dim, k_rms_eps, k_norm_c.data, stream);
+                tela::magi2::ops::apply_rope96_scatter_f32_to_bf16(q_norm_c.data, rope.data, in.perm + r, q_seq.data,
+                                                                   cnt, s, cfg.q_heads, cfg.head_dim, stream);
+                tela::magi2::ops::apply_rope96_scatter_f32_to_bf16(k_norm_c.data, rope.data, in.perm + r, k_seq.data,
+                                                                   cnt, s, cfg.kv_heads, cfg.head_dim, stream);
+                tela::magi2::ops::scatter_rows_bf16(v_mod_c.data, in.perm + r, v_seq.data, cnt, s, kv_dim, stream);
+              }
             }
-            attn::attend(aa, aplan, stream);
+          };
+          if (m_attn == 1) {
+            run_qkv_mod(0, 0, s);
+          } else {
+            for_each_modality(in.sizes, run_qkv_mod);
           }
-          if (valid < s) {
-            CUDA_CHECK(cudaMemsetAsync(attn_seq.data + std::size_t(valid) * q_dim, 0,
-                                       static_cast<std::size_t>(s - valid) * q_dim * sizeof(__nv_bfloat16), stream));
-          }
-          tela::magi2::ops::modality_permute_bf16(attn_seq.data, in.perm, attn_mod.data, s, s, q_dim, stream);
-          tela::magi2::ops::mul_attn_gate(attn_mod.data, g_logits.data, attn_gated.data, s, cfg.q_heads, cfg.head_dim,
-                                          stream);
         }
 
-        run_grouped_linear(c, seppia_facts_, aw.linear_proj, &ll.proj, m_attn, attn_gated.data, in.sizes, s, hidden,
-                           branch_out.data, sigma_dev, stream);
+        auto attn_seq = c.alloc<__nv_bfloat16>(s, q_dim);
+        {
+          const auto attend_scope = c.scope();
+          const std::optional<attn::Path> active_spark =
+              (in.spark_enabled && in.spark_topk > 0.0f && in.spark_topk < 1.0f)
+                  ? resolve_spark_path(attn_dev_, spark_path_, valid, cfg.q_heads, cfg.kv_heads, true)
+                  : std::nullopt;
+          const std::size_t aws_b =
+              (valid <= 0) ? 0u
+                           : (active_spark.has_value()
+                                  ? attn::spark_bytes(valid, cfg.q_heads, cfg.kv_heads)
+                                  : attn::workspace_bytes(attn_path_, valid, cfg.q_heads, valid, cfg.kv_heads));
+          const nn::Workspace aws = c.alloc_ws(aws_b);
+          if (!measuring) {
+            if (valid > 0) {
+              attn::Args aa{};
+              aa.q = q_seq.data;
+              aa.k = k_seq.data;
+              aa.v = v_seq.data;
+              aa.out = attn_seq.data;
+              aa.rows = valid;
+              aa.kv_rows = valid;
+              aa.heads = cfg.q_heads;
+              aa.kv_heads = cfg.kv_heads;
+              aa.q_row_stride = q_dim;
+              aa.kv_row_stride = kv_dim;
+              aa.sinks = aw.sinks;
+              aa.center_v = false;
+              aa.device = attn_dev_;
+              aa.path = active_spark.value_or(attn_path_);
+              aa.workspace = aws.data;
+              aa.workspace_bytes = aws.bytes;
+              attn::Plan aplan{};
+              aplan.rows.active_rows = valid;
+              if (active_spark.has_value()) {
+                const auto* perm_ptr = reinterpret_cast<const std::int32_t*>(spark_perm_arena_.at(0));
+                aplan.keys = attn::Keys::routed;
+                aplan.sparse_rows = spark_sparse_rows(valid, in.sizes);
+                aplan.topk = in.spark_topk;
+                aplan.query_permutation = perm_ptr;
+                aplan.key_permutation = perm_ptr;
+              }
+              attn::attend(aa, aplan, stream);
+            }
+            if (valid < s) {
+              CUDA_CHECK(cudaMemsetAsync(attn_seq.data + std::size_t(valid) * q_dim, 0,
+                                         static_cast<std::size_t>(s - valid) * q_dim * sizeof(__nv_bfloat16), stream));
+            }
+          }
+        }
+
+        if (!measuring) {
+          tela::magi2::ops::modality_permute_bf16(attn_seq.data, in.perm, q_seq.data, s, s, q_dim, stream);
+          tela::magi2::ops::mul_attn_gate(q_seq.data, g_logits.data, q_seq.data, s, cfg.q_heads, cfg.head_dim, stream);
+        }
+
+        run_grouped_linear(c, seppia_facts_, aw.linear_proj, &ll.proj, m_attn, q_seq.data, in.sizes, s, hidden,
+                           x_buf.data, sigma_dev, stream);
       }
 
       if (!measuring) {
-        tela::magi2::ops::mhc_post(s_cur, branch_out.data, h_post.data, h_res.data, s_nxt, s, hidden, stream);
+        tela::magi2::ops::mhc_post(s_cur, x_buf.data, h_post.data, h_res.data, s_cur, s, hidden, stream);
       }
-      std::swap(s_cur, s_nxt);
     }
 
     {
       const auto mlp_scope = c.scope();
-      auto s_norm_f32 = c.alloc<float>(s, mhc_dim);
-      auto h_logits = c.alloc<float>(s, 24);
       auto h_post = c.alloc<__nv_bfloat16>(s, 4);
       auto h_res = c.alloc<__nv_bfloat16>(s, 16);
-      auto inp = c.alloc<__nv_bfloat16>(s, hidden);
-
-      if (!measuring) {
-        run_mhc_pre(s_cur, aw.mhc_mlp_proj, aw.mhc_mlp_bias, m_attn, in.sizes, s, hidden, mhc_dim, s_norm_f32.data,
-                    h_logits.data, h_post.data, h_res.data, inp.data, blas_ws, stream);
-      }
-
-      if (split_mlp) attn_lease.release();
-
-      PiecePin mlp_lease;
-      if (split_mlp) mlp_lease = acquire_piece(weights_, ring, lp.mlp_piece, measuring);
-      const std::byte* mlp_ptr = split_mlp ? mlp_lease.ptr : attn_lease.ptr;
-
-      auto x_norm = c.alloc<__nv_bfloat16>(s, hidden);
       auto branch_out = c.alloc<__nv_bfloat16>(s, hidden);
 
       if (!cfg.is_moe_layer(l)) {
+        auto x_norm = c.alloc<__nv_bfloat16>(s, hidden);
+        run_mhc_pre_chunked(c, s_cur, aw.mhc_mlp_proj, aw.mhc_mlp_bias, m_attn, in.sizes, s, hidden, mhc_dim,
+                            h_post.data, h_res.data, x_norm.data, blas_ws, stream);
+
+        if (split_mlp) attn_lease.release();
+        PiecePin mlp_lease;
+        if (split_mlp) mlp_lease = acquire_piece(weights_, ring, lp.mlp_piece, measuring);
+        const std::byte* mlp_ptr = split_mlp ? mlp_lease.ptr : attn_lease.ptr;
+
         const LayerDenseMlpWeights mw_gu = weights_.bind_layer_mlp(
             l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr,
             measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr);
         if (!measuring) {
           for_each_modality(in.sizes, [&](int m, int ro, int nm) {
-            norm::rms_norm(inp.data + std::size_t(ro) * hidden, mw_gu.pre_norm + std::size_t(m) * hidden, nm, hidden,
+            norm::rms_norm(x_norm.data + std::size_t(ro) * hidden, mw_gu.pre_norm + std::size_t(m) * hidden, nm, hidden,
                            k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
           });
         }
-        auto gu = c.alloc<__nv_bfloat16>(s, 2 * cfg.intermediate_size);
-        auto act = c.alloc<__nv_bfloat16>(s, cfg.intermediate_size);
-        run_grouped_linear(c, seppia_facts_, mw_gu.gate_up_proj, nullptr, 3, x_norm.data, in.sizes, s,
-                           2 * cfg.intermediate_size, gu.data, sigma_dev, stream);
-        if (!measuring) {
-          tela::magi2::ops::swiglu7_bf16(gu.data, act.data, s, cfg.intermediate_size, stream);
-        }
-        if (split_down) {
+        if (!split_down) {
+          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+            const linear::ext::Weight gu_w =
+                slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size, measuring);
+            const linear::ext::Weight dn_w = slice_ext_weight(mw_gu.down_proj, m * hidden, hidden, measuring);
+            for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
+              const int cnt = std::min(k_token_chunk, nm - r0);
+              const int r = ro + r0;
+              const auto chunk_scope = c.scope();
+              auto gu_c = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.intermediate_size);
+              auto act_c = c.alloc<__nv_bfloat16>(cnt, cfg.intermediate_size);
+              const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
+              __nv_bfloat16* yc = branch_out.data ? (branch_out.data + std::size_t(r) * hidden) : nullptr;
+              run_linear_chunked(c, seppia_facts_, gu_w, nullptr, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
+                                 sigma_dev, stream);
+              if (!measuring) {
+                tela::magi2::ops::swiglu7_bf16(gu_c.data, act_c.data, cnt, cfg.intermediate_size, stream);
+              }
+              run_linear_chunked(c, seppia_facts_, dn_w, nullptr, act_c.data, cnt, hidden, yc, sigma_dev, stream);
+            }
+          });
+          if (split_mlp) mlp_lease.release();
+        } else {
+          auto act = c.alloc<__nv_bfloat16>(s, cfg.intermediate_size);
+          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+            const linear::ext::Weight gu_w =
+                slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size, measuring);
+            for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
+              const int cnt = std::min(k_token_chunk, nm - r0);
+              const int r = ro + r0;
+              const auto chunk_scope = c.scope();
+              auto gu_c = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.intermediate_size);
+              const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
+              run_linear_chunked(c, seppia_facts_, gu_w, nullptr, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
+                                 sigma_dev, stream);
+              if (!measuring) {
+                tela::magi2::ops::swiglu7_bf16(gu_c.data, act.data + std::size_t(r) * cfg.intermediate_size, cnt,
+                                               cfg.intermediate_size, stream);
+              }
+            }
+          });
           if (split_mlp) mlp_lease.release();
           PiecePin dn_lease = acquire_piece(weights_, ring, lp.mlp_down_piece, measuring);
           const LayerDenseMlpWeights mw_dn = weights_.bind_layer_mlp(
@@ -793,22 +861,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
           run_grouped_linear(c, seppia_facts_, mw_dn.down_proj, nullptr, 3, act.data, in.sizes, s, hidden,
                              branch_out.data, sigma_dev, stream);
           dn_lease.release();
-        } else {
-          run_grouped_linear(c, seppia_facts_, mw_gu.down_proj, nullptr, 3, act.data, in.sizes, s, hidden,
-                             branch_out.data, sigma_dev, stream);
-          if (split_mlp) mlp_lease.release();
         }
       } else {
-        const LayerDenseMlpWeights mw = weights_.bind_layer_mlp(
-            l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr,
-            measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr);
-        if (!measuring) {
-          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
-            norm::rms_norm(inp.data + std::size_t(ro) * hidden, mw.pre_norm + std::size_t(m) * hidden, nm, hidden,
-                           k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
-          });
-        }
-
         const int mid = cfg.split_merge_intermediate;
         const int d_head = cfg.moe_d_head();
         const int n_exp = cfg.moe_experts;
@@ -816,46 +870,84 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
         const int e_inter = cfg.expert_intermediate;
 
         auto split_out = c.alloc<__nv_bfloat16>(s, mid);
+        PiecePin mlp_lease;
+        LayerDenseMlpWeights mw{};
+
+        {
+          const auto prep_mlp_scope = c.scope();
+          auto x_norm = c.alloc<__nv_bfloat16>(s, hidden);
+          run_mhc_pre_chunked(c, s_cur, aw.mhc_mlp_proj, aw.mhc_mlp_bias, m_attn, in.sizes, s, hidden, mhc_dim,
+                              h_post.data, h_res.data, x_norm.data, blas_ws, stream);
+
+          if (split_mlp) attn_lease.release();
+          if (split_mlp) mlp_lease = acquire_piece(weights_, ring, lp.mlp_piece, measuring);
+          const std::byte* mlp_ptr = split_mlp ? mlp_lease.ptr : attn_lease.ptr;
+          mw = weights_.bind_layer_mlp(
+              l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr,
+              measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr);
+
+          if (!measuring) {
+            for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+              norm::rms_norm(x_norm.data + std::size_t(ro) * hidden, mw.pre_norm + std::size_t(m) * hidden, nm, hidden,
+                             k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
+            });
+          }
+
+          run_grouped_linear(c, seppia_facts_, mw.split_linear, nullptr, 1, x_norm.data, in.sizes, s, mid,
+                             split_out.data, sigma_dev, stream);
+
+          for (int r0 = 0; r0 < s; r0 += k_token_chunk) {
+            const int cnt = std::min(k_token_chunk, s - r0);
+            const auto sh_scope = c.scope();
+            auto sh_gu = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.shared_intermediate);
+            auto sh_act = c.alloc<__nv_bfloat16>(cnt, cfg.shared_intermediate);
+            const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r0) * hidden) : nullptr;
+            __nv_bfloat16* yc = branch_out.data ? (branch_out.data + std::size_t(r0) * hidden) : nullptr;
+            run_linear_chunked(c, seppia_facts_, mw.shared_gate_up_proj, &ll.shared_gu, xc, cnt,
+                               2 * cfg.shared_intermediate, sh_gu.data, sigma_dev, stream);
+            if (!measuring) tela::magi2::ops::swiglu7_bf16(sh_gu.data, sh_act.data, cnt, cfg.shared_intermediate, stream);
+            run_linear_chunked(c, seppia_facts_, mw.shared_down_proj, &ll.shared_dn, sh_act.data, cnt, hidden, yc,
+                               sigma_dev, stream);
+          }
+
+          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+            const linear::ext::Weight gu_w = slice_ext_weight(mw.modality_gate_up_proj, m * 2 * cfg.modality_intermediate,
+                                                              2 * cfg.modality_intermediate, measuring);
+            const linear::ext::Weight dn_w = slice_ext_weight(mw.modality_down_proj, m * hidden, hidden, measuring);
+            const std::vector<lora::Factors>& gu_lf = ll.mod_gu[static_cast<std::size_t>(m)];
+            const std::vector<lora::Factors>& dn_lf = ll.mod_dn[static_cast<std::size_t>(m)];
+            for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
+              const int cnt = std::min(k_token_chunk, nm - r0);
+              const int r = ro + r0;
+              const auto mod_scope = c.scope();
+              auto md_gu = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.modality_intermediate);
+              auto md_act = c.alloc<__nv_bfloat16>(cnt, cfg.modality_intermediate);
+              auto md_out = c.alloc<__nv_bfloat16>(cnt, hidden);
+              const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
+              run_linear_chunked(c, seppia_facts_, gu_w, &gu_lf, xc, cnt, 2 * cfg.modality_intermediate, md_gu.data,
+                                 sigma_dev, stream);
+              if (!measuring) {
+                tela::magi2::ops::swiglu7_bf16(md_gu.data, md_act.data, cnt, cfg.modality_intermediate, stream);
+              }
+              run_linear_chunked(c, seppia_facts_, dn_w, &dn_lf, md_act.data, cnt, hidden, md_out.data, sigma_dev,
+                                 stream);
+              if (!measuring) {
+                norm::add_inplace(branch_out.data + std::size_t(r) * hidden, md_out.data,
+                                  static_cast<std::size_t>(cnt) * hidden, stream);
+              }
+            }
+          });
+        }
+
         auto routed_heads = c.alloc<__nv_bfloat16>(s, mid);
-        auto shared_out = c.alloc<__nv_bfloat16>(s, hidden);
-        auto mod_out = c.alloc<__nv_bfloat16>(s, hidden);
-
-        run_grouped_linear(c, seppia_facts_, mw.split_linear, nullptr, 1, x_norm.data, in.sizes, s, mid, split_out.data,
-                           sigma_dev, stream);
-
-        {
-          const auto sh_scope = c.scope();
-          auto sh_gu = c.alloc<__nv_bfloat16>(s, 2 * cfg.shared_intermediate);
-          auto sh_act = c.alloc<__nv_bfloat16>(s, cfg.shared_intermediate);
-          run_grouped_linear(c, seppia_facts_, mw.shared_gate_up_proj, nullptr, 1, x_norm.data, in.sizes, s,
-                             2 * cfg.shared_intermediate, sh_gu.data, sigma_dev, stream);
-          run_single_lora(c, ll.shared_gu, x_norm.data, s, hidden, 2 * cfg.shared_intermediate, sh_gu.data, sigma_dev,
-                          stream);
-          if (!measuring) tela::magi2::ops::swiglu7_bf16(sh_gu.data, sh_act.data, s, cfg.shared_intermediate, stream);
-          run_grouped_linear(c, seppia_facts_, mw.shared_down_proj, nullptr, 1, sh_act.data, in.sizes, s, hidden,
-                             shared_out.data, sigma_dev, stream);
-          run_single_lora(c, ll.shared_dn, sh_act.data, s, cfg.shared_intermediate, hidden, shared_out.data, sigma_dev,
-                          stream);
-        }
-
-        {
-          const auto mod_scope = c.scope();
-          auto md_gu = c.alloc<__nv_bfloat16>(s, 2 * cfg.modality_intermediate);
-          auto md_act = c.alloc<__nv_bfloat16>(s, cfg.modality_intermediate);
-          run_grouped_linear(c, seppia_facts_, mw.modality_gate_up_proj, &ll.mod_gu, 3, x_norm.data, in.sizes, s,
-                             2 * cfg.modality_intermediate, md_gu.data, sigma_dev, stream);
-          if (!measuring) tela::magi2::ops::swiglu7_bf16(md_gu.data, md_act.data, s, cfg.modality_intermediate, stream);
-          run_grouped_linear(c, seppia_facts_, mw.modality_down_proj, &ll.mod_dn, 3, md_act.data, in.sizes, s, hidden,
-                             mod_out.data, sigma_dev, stream);
-        }
-
         auto router_idx_all = c.alloc<std::int32_t>(cfg.moe_heads, s * top_k);
         auto router_wts_all = c.alloc<float>(cfg.moe_heads, s * top_k);
         {
           const auto rt_scope = c.scope();
-          auto x_head = c.alloc<__nv_bfloat16>(s, d_head);
-          auto x_head_f32 = c.alloc<float>(s, d_head);
-          auto logits = c.alloc<float>(s, n_exp);
+          const int rt_chunk = std::min(s, k_moe_token_chunk);
+          auto x_head = c.alloc<__nv_bfloat16>(rt_chunk, d_head);
+          auto x_head_f32 = c.alloc<float>(rt_chunk, d_head);
+          auto logits = c.alloc<float>(rt_chunk, n_exp);
           kmoe::Shape kshape{};
           kshape.hidden = d_head;
           kshape.inter = e_inter;
@@ -865,28 +957,34 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
 
           if (!measuring) {
             for (int h = 0; h < cfg.moe_heads; ++h) {
-              tela::magi2::ops::extract_moe_head_bf16(split_out.data, x_head.data, s, cfg.moe_heads, d_head, h, stream);
-              norm::bf16_to_f32(x_head.data, x_head_f32.data, static_cast<std::size_t>(s) * d_head, stream);
-              run_f32_gemm(mw.router_weight + std::size_t(h) * n_exp * d_head, x_head_f32.data, logits.data, s, n_exp,
-                           d_head, blas_ws.data, blas_ws.bytes, stream);
-              kmoe::topk(logits.data, mw.router_expert_bias + std::size_t(h) * n_exp, s,
-                         router_idx_all.data + std::size_t(h) * s * top_k,
-                         router_wts_all.data + std::size_t(h) * s * top_k, nullptr, stream, kshape,
-                         cfg.moe_route_scale);
+              for (int r0 = 0; r0 < s; r0 += rt_chunk) {
+                const int cnt = std::min(rt_chunk, s - r0);
+                tela::magi2::ops::extract_moe_head_bf16(split_out.data + std::size_t(r0) * mid, x_head.data, cnt,
+                                                        cfg.moe_heads, d_head, h, stream);
+                norm::bf16_to_f32(x_head.data, x_head_f32.data, static_cast<std::size_t>(cnt) * d_head, stream);
+                run_f32_gemm(mw.router_weight + std::size_t(h) * n_exp * d_head, x_head_f32.data, logits.data, cnt,
+                             n_exp, d_head, blas_ws.data, blas_ws.bytes, stream);
+                kmoe::topk(logits.data, mw.router_expert_bias + std::size_t(h) * n_exp, cnt,
+                           router_idx_all.data + (std::size_t(h) * s + std::size_t(r0)) * top_k,
+                           router_wts_all.data + (std::size_t(h) * s + std::size_t(r0)) * top_k, nullptr, stream,
+                           kshape, cfg.moe_route_scale);
+              }
             }
           }
         }
 
-        const bool skel_streamed = (weights_.resident_ptr(lp.attn_piece) == nullptr);
-        const std::size_t skel_bytes = skel_streamed ? weights_.piece_bytes(lp.attn_piece) : 0u;
+        const int merge_piece = split_mlp ? lp.mlp_piece : lp.attn_piece;
+        PiecePin& merge_lease = split_mlp ? mlp_lease : attn_lease;
+        const bool skel_streamed = (weights_.resident_ptr(merge_piece) == nullptr);
+        const std::size_t skel_bytes = skel_streamed ? weights_.piece_bytes(merge_piece) : 0u;
         const nn::Workspace skel_hold = c.alloc_ws(skel_bytes);
         if (!measuring && skel_streamed) {
-          CUDA_CHECK(cudaMemcpyAsync(skel_hold.data, attn_lease.ptr, skel_bytes, cudaMemcpyDeviceToDevice, stream));
-          attn_lease.release();
+          CUDA_CHECK(cudaMemcpyAsync(skel_hold.data, merge_lease.ptr, skel_bytes, cudaMemcpyDeviceToDevice, stream));
+          merge_lease.release();
         }
         const std::byte* merge_base =
             measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000})
-                      : (skel_streamed ? static_cast<const std::byte*>(skel_hold.data) : attn_lease.ptr);
+                      : (skel_streamed ? static_cast<const std::byte*>(skel_hold.data) : merge_lease.ptr);
         const LayerDenseMlpWeights mw_merge = weights_.bind_layer_mlp(l, merge_base, merge_base);
 
         {
@@ -899,18 +997,17 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
           sshape.act = seppia::Activation::swiglu7;
           sshape.swiglu_limit = 7.0f;
 
-          const int max_t = smoe::tiles_capacity(s, sshape);
+          const int moe_chunk = std::min(s, k_moe_token_chunk);
+          const int max_t = smoe::tiles_capacity(moe_chunk, sshape);
           auto counts_d = c.alloc<std::int32_t>(1, n_exp);
           auto tiles_n_d = c.alloc<std::int32_t>(1, 1);
           auto tiles_d = c.alloc<smoe::TileArgs>(1, max_t);
-          auto pair_tok_d = c.alloc<std::int32_t>(1, s * top_k);
-          auto pair_dst_d = c.alloc<std::int32_t>(1, s * top_k);
-          auto x_head = c.alloc<__nv_bfloat16>(s, d_head);
-          auto x_rot = c.alloc<__nv_bfloat16>(s, d_head);
-          auto act_d = c.alloc<__nv_bfloat16>(s * top_k, e_inter);
-          auto act_rot = c.alloc<__nv_bfloat16>(s * top_k, e_inter);
-          auto down_d = c.alloc<__nv_bfloat16>(s * top_k, d_head);
-          auto head_out = c.alloc<__nv_bfloat16>(s, d_head);
+          auto pair_tok_d = c.alloc<std::int32_t>(1, moe_chunk * top_k);
+          auto pair_dst_d = c.alloc<std::int32_t>(1, moe_chunk * top_k);
+          auto x_head = c.alloc<__nv_bfloat16>(moe_chunk, d_head);
+          auto act_d = c.alloc<__nv_bfloat16>(moe_chunk * top_k, e_inter);
+          auto down_d = c.alloc<__nv_bfloat16>(moe_chunk * top_k, d_head);
+          auto head_out = c.alloc<__nv_bfloat16>(moe_chunk, d_head);
 
           smoe::RouteWork swork{};
           swork.counts = counts_d.data;
@@ -919,12 +1016,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
           swork.pair_token = pair_tok_d.data;
           swork.pair_dst = pair_dst_d.data;
           swork.max_tiles = max_t;
-          swork.tile_rows = smoe::tile_rows(s);
           swork.shape = sshape;
 
           for (int h = 0; h < cfg.moe_heads; ++h) {
             if (!measuring) throw_if_cancelled(cancel_flag_);
-            const auto head_scope = c.scope();
             const int p13 = lp.moe_w13_piece(h);
             const int p2 = lp.moe_w2_piece(h);
             PiecePin l13 = acquire_piece(weights_, ring, p13, measuring);
@@ -934,53 +1029,91 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
                 l, h, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : l13.ptr,
                 measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : (p2 != p13 ? l2.ptr : l13.ptr));
 
-            const std::size_t up_ws_b = kmoe::all_quant_up_workspace_bytes(moe_cfg_, mh.expert, sshape, s);
-            const std::size_t dn_ws_b = kmoe::all_quant_down_workspace_bytes(moe_cfg_, mh.expert, sshape, s);
-            const nn::Workspace up_ws = c.alloc_ws(up_ws_b);
-            const nn::Workspace dn_ws = c.alloc_ws(dn_ws_b);
+            const bool need_w13_rot =
+                (!mh.expert.w13_is_asym_w4a8 && mh.w13_convrot_groupsize == linear::convrot::k_group_size);
+            const bool need_w2_rot =
+                (!mh.expert.w2_is_asym_w4a8 && mh.w2_convrot_groupsize == linear::convrot::k_group_size);
 
-            if (!measuring) {
-              const std::int32_t* h_idx = router_idx_all.data + std::size_t(h) * s * top_k;
-              const float* h_wts = router_wts_all.data + std::size_t(h) * s * top_k;
-              tela::magi2::ops::extract_moe_head_bf16(split_out.data, x_head.data, s, cfg.moe_heads, d_head, h, stream);
-              smoe::route(h_idx, s, swork, stream);
+            for (int r0 = 0; r0 < s; r0 += moe_chunk) {
+              const int cnt = std::min(moe_chunk, s - r0);
+              swork.tile_rows = smoe::tile_rows(cnt);
+              const std::int32_t* h_idx =
+                  measuring ? nullptr : (router_idx_all.data + (std::size_t(h) * s + std::size_t(r0)) * top_k);
+              const float* h_wts =
+                  measuring ? nullptr : (router_wts_all.data + (std::size_t(h) * s + std::size_t(r0)) * top_k);
 
-              const __nv_bfloat16* x_up = x_head.data;
-              if (!mh.expert.w13_is_asym_w4a8 && mh.w13_convrot_groupsize == linear::convrot::k_group_size) {
-                linear::convrot::apply_256(x_head.data, x_rot.data, s, d_head, stream);
-                x_up = x_rot.data;
+              if (!measuring) {
+                tela::magi2::ops::extract_moe_head_bf16(split_out.data + std::size_t(r0) * mid, x_head.data, cnt,
+                                                        cfg.moe_heads, d_head, h, stream);
+                smoe::route(h_idx, cnt, swork, stream);
               }
-              kmoe::wgemm_up_all_quant(moe_cfg_, mh.expert, x_up, s, swork, act_d.data, up_ws.data, up_ws.bytes, stream);
 
-              const __nv_bfloat16* act_dn = act_d.data;
-              if (!mh.expert.w2_is_asym_w4a8 && mh.w2_convrot_groupsize == linear::convrot::k_group_size) {
-                linear::convrot::apply_256(act_d.data, act_rot.data, s * top_k, e_inter, stream);
-                act_dn = act_rot.data;
+              {
+                const auto up_scope = c.scope();
+                const __nv_bfloat16* x_up = x_head.data;
+                if (need_w13_rot) {
+                  auto x_rot = c.alloc<__nv_bfloat16>(cnt, d_head);
+                  if (!measuring) {
+                    linear::convrot::apply_256(x_head.data, x_rot.data, cnt, d_head, stream);
+                  }
+                  x_up = x_rot.data;
+                }
+                const std::size_t up_ws_b = kmoe::all_quant_up_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
+                const nn::Workspace up_ws = c.alloc_ws(up_ws_b);
+                if (!measuring) {
+                  kmoe::wgemm_up_all_quant(moe_cfg_, mh.expert, x_up, cnt, swork, act_d.data, up_ws.data, up_ws.bytes,
+                                           stream);
+                }
               }
-              kmoe::wgemm_down_all_quant(moe_cfg_, mh.expert, act_dn, s, swork, down_d.data, dn_ws.data, dn_ws.bytes,
-                                         stream);
-              smoe::combine(reinterpret_cast<const std::uint16_t*>(down_d.data), h_wts, s,
-                            reinterpret_cast<std::uint16_t*>(head_out.data), stream, sshape);
-              tela::magi2::ops::scatter_moe_head_bf16(head_out.data, routed_heads.data, s, cfg.moe_heads, d_head, h,
-                                                      stream);
+
+              {
+                const auto dn_scope = c.scope();
+                const __nv_bfloat16* act_dn = act_d.data;
+                if (need_w2_rot) {
+                  auto act_rot = c.alloc<__nv_bfloat16>(cnt * top_k, e_inter);
+                  if (!measuring) {
+                    linear::convrot::apply_256(act_d.data, act_rot.data, cnt * top_k, e_inter, stream);
+                  }
+                  act_dn = act_rot.data;
+                }
+                const std::size_t dn_ws_b = kmoe::all_quant_down_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
+                const nn::Workspace dn_ws = c.alloc_ws(dn_ws_b);
+                if (!measuring) {
+                  kmoe::wgemm_down_all_quant(moe_cfg_, mh.expert, act_dn, cnt, swork, down_d.data, dn_ws.data,
+                                             dn_ws.bytes, stream);
+                }
+              }
+
+              if (!measuring) {
+                smoe::combine(reinterpret_cast<const std::uint16_t*>(down_d.data), h_wts, cnt,
+                              reinterpret_cast<std::uint16_t*>(head_out.data), stream, sshape);
+                tela::magi2::ops::scatter_moe_head_bf16(head_out.data, routed_heads.data + std::size_t(r0) * mid, cnt,
+                                                        cfg.moe_heads, d_head, h, stream);
+              }
             }
             if (p2 != p13) l2.release();
             l13.release();
           }
         }
 
-        run_grouped_linear(c, seppia_facts_, mw_merge.merge_linear, nullptr, 1, routed_heads.data, in.sizes, s, hidden,
-                           branch_out.data, sigma_dev, stream);
-        if (!measuring) {
-          norm::add_inplace(shared_out.data, mod_out.data, static_cast<std::size_t>(s) * hidden, stream);
-          norm::add_inplace(branch_out.data, shared_out.data, static_cast<std::size_t>(s) * hidden, stream);
+        for (int r0 = 0; r0 < s; r0 += k_token_chunk) {
+          const int cnt = std::min(k_token_chunk, s - r0);
+          const auto merge_scope = c.scope();
+          auto merge_c = c.alloc<__nv_bfloat16>(cnt, hidden);
+          const __nv_bfloat16* rc = routed_heads.data ? (routed_heads.data + std::size_t(r0) * mid) : nullptr;
+          run_linear_chunked(c, seppia_facts_, mw_merge.merge_linear, nullptr, rc, cnt, hidden, merge_c.data, sigma_dev,
+                             stream);
+          if (!measuring) {
+            norm::add_inplace(branch_out.data + std::size_t(r0) * hidden, merge_c.data,
+                              static_cast<std::size_t>(cnt) * hidden, stream);
+          }
         }
+        if (split_mlp) mlp_lease.release();
       }
 
       if (!measuring) {
-        tela::magi2::ops::mhc_post(s_cur, branch_out.data, h_post.data, h_res.data, s_nxt, s, hidden, stream);
+        tela::magi2::ops::mhc_post(s_cur, branch_out.data, h_post.data, h_res.data, s_cur, s, hidden, stream);
       }
-      std::swap(s_cur, s_nxt);
     }
 
     attn_lease.release();
@@ -1022,21 +1155,32 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, std::unique_ptr<Ri
 
     if (in.sizes[0] > 0) {
       const auto sub = c.scope();
-      auto norm_f32 = c.alloc<float>(in.sizes[0], mhc_dim);
+      const int chunk = std::min(in.sizes[0], k_token_chunk);
+      auto norm_f32 = c.alloc<float>(chunk, mhc_dim);
       if (!measuring) {
-        tela::magi2::ops::rms_norm_f32_out(s_cur, nullptr, in.sizes[0], mhc_dim, k_rms_eps, norm_f32.data, stream);
-        run_f32_gemm(paw->final_video_w, norm_f32.data, in.video_out_f32, in.sizes[0], cfg.video_in_channels, mhc_dim,
-                     blas_ws.data, blas_ws.bytes, stream);
+        for (int r0 = 0; r0 < in.sizes[0]; r0 += chunk) {
+          const int cnt = std::min(chunk, in.sizes[0] - r0);
+          tela::magi2::ops::rms_norm_f32_out(s_cur + std::size_t(r0) * mhc_dim, nullptr, cnt, mhc_dim, k_rms_eps,
+                                             norm_f32.data, stream);
+          run_f32_gemm(paw->final_video_w, norm_f32.data,
+                       in.video_out_f32 + std::size_t(r0) * cfg.video_in_channels, cnt, cfg.video_in_channels, mhc_dim,
+                       blas_ws.data, blas_ws.bytes, stream);
+        }
       }
     }
     if (in.sizes[1] > 0) {
       const auto sub = c.scope();
-      auto norm_f32 = c.alloc<float>(in.sizes[1], mhc_dim);
+      const int chunk = std::min(in.sizes[1], k_token_chunk);
+      auto norm_f32 = c.alloc<float>(chunk, mhc_dim);
       if (!measuring) {
-        tela::magi2::ops::rms_norm_f32_out(s_cur + std::size_t(in.sizes[0]) * mhc_dim, nullptr, in.sizes[1], mhc_dim,
-                                           k_rms_eps, norm_f32.data, stream);
-        run_f32_gemm(paw->final_audio_w, norm_f32.data, in.audio_out_f32, in.sizes[1], cfg.audio_in_channels, mhc_dim,
-                     blas_ws.data, blas_ws.bytes, stream);
+        for (int r0 = 0; r0 < in.sizes[1]; r0 += chunk) {
+          const int cnt = std::min(chunk, in.sizes[1] - r0);
+          tela::magi2::ops::rms_norm_f32_out(s_cur + std::size_t(in.sizes[0] + r0) * mhc_dim, nullptr, cnt, mhc_dim,
+                                             k_rms_eps, norm_f32.data, stream);
+          run_f32_gemm(paw->final_audio_w, norm_f32.data,
+                       in.audio_out_f32 + std::size_t(r0) * cfg.audio_in_channels, cnt, cfg.audio_in_channels, mhc_dim,
+                       blas_ws.data, blas_ws.bytes, stream);
+        }
       }
     }
   }

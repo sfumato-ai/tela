@@ -22,8 +22,11 @@ void apply_rope96(const __nv_bfloat16* x, const float* rope, __nv_bfloat16* out,
 void apply_rope96_f32_to_bf16(const float* x, const float* rope, __nv_bfloat16* out, int rows, int heads, int head_dim,
                               cudaStream_t stream);
 
+void apply_rope96_scatter_f32_to_bf16(const float* x, const float* rope, const std::int32_t* perm, __nv_bfloat16* out,
+                                      int rows, int total_rows, int heads, int head_dim, cudaStream_t stream);
+
 void overwrite_time_embed(__nv_bfloat16* hidden, const float* raw_t, int total_rows, int valid_rows, int width,
-                          cudaStream_t stream);
+                          cudaStream_t stream, const std::int32_t* perm = nullptr);
 
 void patchify_video(const float* latent_cthw, float* dst_rows, int channels, int t, int h, int w, int dst_cols,
                     cudaStream_t stream);
@@ -40,8 +43,8 @@ void modality_permute_bf16(const __nv_bfloat16* src, const std::int32_t* perm, _
 void modality_unpermute_bf16(const __nv_bfloat16* src, const std::int32_t* inv_perm, __nv_bfloat16* dst, int rows,
                              int src_rows, int cols, cudaStream_t stream);
 
-void modality_unpermute_f32(const float* src, const std::int32_t* inv_perm, float* dst, int rows, int src_rows,
-                            int cols, cudaStream_t stream);
+void scatter_rows_bf16(const __nv_bfloat16* src, const std::int32_t* perm, __nv_bfloat16* dst, int rows, int dst_rows,
+                       int cols, cudaStream_t stream);
 
 void ear_denorm_f32(const float* latents, const float* mean, const float* std_dev, float* out, int steps, int dim,
                     cudaStream_t stream);

@@ -410,6 +410,29 @@ void test_rope96_oracle(const GpuContext& ctx) {
   }
   TELA_TEST_CHECK(rel_l2_bf16(g_rotf, x_rot_ref) <= 3e-3);
 
+  // apply_rope96_scatter_f32_to_bf16 with non-identity bijection perm MUST be bit-exact with out-of-place.
+  std::vector<std::int32_t> h_rperm(rows);
+  for (int i = 0; i < rows; ++i) h_rperm[static_cast<std::size_t>(i)] = (i * 17) % rows;
+  std::vector<float> h_xf_mod(h_xf.size());
+  for (int m = 0; m < rows; ++m) {
+    const int seq = h_rperm[static_cast<std::size_t>(m)];
+    std::memcpy(h_xf_mod.data() + std::size_t(m) * heads * head_dim,
+                h_xf.data() + std::size_t(seq) * heads * head_dim,
+                std::size_t(heads) * head_dim * sizeof(float));
+  }
+  auto d_rperm = DeviceArray<std::int32_t>::guarded(rows, 4096);
+  auto d_xf_mod = DeviceArray<float>::guarded(h_xf_mod.size(), 4096);
+  auto d_out_scat = DeviceArray<__nv_bfloat16>::guarded(h_xf.size(), 4096);
+  d_rperm.upload(h_rperm);
+  d_xf_mod.upload(h_xf_mod);
+  d_out_scat.poison_nan();
+  tela::magi2::ops::apply_rope96_scatter_f32_to_bf16(d_xf_mod.get(), d_rope.get(), d_rperm.get(), d_out_scat.get(),
+                                                     rows, rows, heads, head_dim, ctx.stream.get());
+  ctx.sync();
+  d_out_scat.check_guards("rope.out_scat");
+  const auto g_out_scat = d_out_scat.download();
+  TELA_TEST_CHECK(std::memcmp(g_out_scat.data(), g_outf.data(), g_outf.size() * sizeof(__nv_bfloat16)) == 0);
+
   verify_graph_capture_parity(
       ctx.stream.get(),
       [&] {
@@ -481,6 +504,32 @@ void test_time_patch_gate_permute_oracle(const GpuContext& ctx) {
   TELA_TEST_CHECK(t_err <= 2e-3);
   TELA_TEST_CHECK(t_mut > 0.5);
 
+  // Permuted in-place overwrite_time_embed MUST be bit-exact with unpermute -> overwrite -> permute.
+  std::vector<std::int32_t> h_tperm(total_rows), h_tinv(total_rows);
+  for (int i = 0; i < total_rows; ++i) h_tperm[static_cast<std::size_t>(i)] = (i * 13) % total_rows;
+  for (int i = 0; i < total_rows; ++i) h_tinv[static_cast<std::size_t>(h_tperm[static_cast<std::size_t>(i)])] = i;
+  auto d_tperm = DeviceArray<std::int32_t>::guarded(total_rows, 4096);
+  auto d_tinv = DeviceArray<std::int32_t>::guarded(total_rows, 4096);
+  auto d_h_ref_a = DeviceArray<__nv_bfloat16>::guarded(h_hidden.size(), 4096);
+  auto d_h_ref_b = DeviceArray<__nv_bfloat16>::guarded(h_hidden.size(), 4096);
+  auto d_h_dir = DeviceArray<__nv_bfloat16>::guarded(h_hidden.size(), 4096);
+  d_tperm.upload(h_tperm);
+  d_tinv.upload(h_tinv);
+  d_h_ref_a.upload(h_hidden);
+  d_h_dir.upload(h_hidden);
+  tela::magi2::ops::modality_unpermute_bf16(d_h_ref_a.get(), d_tinv.get(), d_h_ref_b.get(), total_rows, total_rows,
+                                            width, ctx.stream.get());
+  tela::magi2::ops::overwrite_time_embed(d_h_ref_b.get(), d_t.get(), total_rows, valid_rows, width, ctx.stream.get());
+  tela::magi2::ops::modality_permute_bf16(d_h_ref_b.get(), d_tperm.get(), d_h_ref_a.get(), total_rows, total_rows,
+                                          width, ctx.stream.get());
+  tela::magi2::ops::overwrite_time_embed(d_h_dir.get(), d_t.get(), total_rows, valid_rows, width, ctx.stream.get(),
+                                         d_tperm.get());
+  ctx.sync();
+  d_h_dir.check_guards("time.hidden_permuted");
+  const auto g_h_ref_a = d_h_ref_a.download();
+  const auto g_h_dir = d_h_dir.download();
+  TELA_TEST_CHECK(std::memcmp(g_h_ref_a.data(), g_h_dir.data(), g_h_dir.size() * sizeof(__nv_bfloat16)) == 0);
+
   // 2. Patchify / unpatchify exact bit-for-bit roundtrip (including padded dst_cols = 64 > C = 48).
   constexpr int C = 48, T = 3, H = 5, W = 7;
   const std::size_t thw = std::size_t(T) * H * W;
@@ -546,7 +595,16 @@ void test_time_patch_gate_permute_oracle(const GpuContext& ctx) {
   ctx.sync();
   const auto g_ubuf = d_ubuf.download();
   TELA_TEST_CHECK(std::memcmp(g_ubuf.data(), h_attn.data(), h_attn.size() * sizeof(__nv_bfloat16)) == 0);
-  std::printf("mul_attn_gate & modality_permute/unpermute: PASS (roundtrip memcmp==0)\n");
+
+  auto d_sbuf = DeviceArray<__nv_bfloat16>::guarded(h_attn.size(), 4096);
+  d_sbuf.poison_nan();
+  tela::magi2::ops::scatter_rows_bf16(d_pbuf.get(), d_perm.get(), d_sbuf.get(), rows, rows, heads * hd,
+                                      ctx.stream.get());
+  ctx.sync();
+  d_sbuf.check_guards("scatter.sbuf");
+  const auto g_sbuf = d_sbuf.download();
+  TELA_TEST_CHECK(std::memcmp(g_sbuf.data(), h_attn.data(), h_attn.size() * sizeof(__nv_bfloat16)) == 0);
+  std::printf("mul_attn_gate & modality_permute/unpermute/scatter: PASS (roundtrip memcmp==0)\n");
 
   verify_graph_capture_parity(
       ctx.stream.get(),

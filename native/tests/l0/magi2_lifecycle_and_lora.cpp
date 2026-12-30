@@ -740,11 +740,43 @@ void test_scenario8_spark_gqa_in_dit(const fs::path& base_ckpt, const Config& cf
           "Spark GQA in Dit must track dense GQA closely (v_err=" + std::to_string(v_err) +
               ", a_err=" + std::to_string(a_err) + ")");
 
+  const std::size_t sb_30k = dit.scratch_bytes(30680, 30680, {30000, 215, 465}, false);
+  const std::size_t sb_30k_spark = dit.scratch_bytes(30680, 30680, {30000, 215, 465}, true);
+  require(sb_30k > 0u && sb_30k <= (std::size_t(512) << 20),
+          "mini Dit scratch_bytes(30680) must stay tightly bounded (got " + std::to_string(sb_30k) + ")");
+  require(sb_30k_spark > 0u && sb_30k_spark <= (std::size_t(512) << 20),
+          "mini Dit Spark scratch_bytes(30680) must stay tightly bounded");
+
   dit.free_vram(stream);
   require(dit.vram_bytes() == 0u, "Spark Dit free_vram must release spark_perm_arena_ and all VRAM");
   dit.release_all();
-  std::printf("PASS scenario 8: Spark GQA inside Dit (v_rel_l2=%.4f, a_rel_l2=%.4f, graph capture+replay, 0 leak)\n",
-              v_err, a_err);
+  std::printf("PASS scenario 8: Spark GQA inside Dit (v_rel_l2=%.4f, a_rel_l2=%.4f, mini scratch_30k=%.1f MiB, 0 leak)\n",
+              v_err, a_err, double(sb_30k) / double(1u << 20));
+}
+
+void run_measure_scratch(const fs::path& ckpt) {
+  CUDA_CHECK(cudaSetDevice(0));
+  gpu::Stream stream(true);
+  const gpu::Profile prof = gpu::pick(gpu::read(0), {});
+  Dit dit;
+  WeightLoadOptions lo{};
+  lo.vram_budget_bytes = std::size_t(2048) << 20;
+  dit.load(ckpt, lo, prof, stream);
+  const std::size_t s12_d = dit.scratch_bytes(30680, 30680, {30000, 215, 465}, false);
+  const std::size_t s12_s = dit.scratch_bytes(30680, 30680, {30000, 215, 465}, true);
+  const std::size_t s25_d = dit.scratch_bytes(61360, 61360, {60680, 215, 465}, false);
+  const std::size_t s25_s = dit.scratch_bytes(61360, 61360, {60680, 215, 465}, true);
+  const std::size_t rb = dit.ring_bytes();
+  std::printf("SCRATCH_482B 30680 dense=%.1f MiB (%.2f GiB) spark=%.1f MiB (%.2f GiB) | "
+              "61360 dense=%.1f MiB (%.2f GiB) spark=%.1f MiB (%.2f GiB) | ring=%.1f MiB\n",
+              double(s12_d) / double(1u << 20), double(s12_d) / double(1u << 30),
+              double(s12_s) / double(1u << 20), double(s12_s) / double(1u << 30),
+              double(s25_d) / double(1u << 20), double(s25_d) / double(1u << 30),
+              double(s25_s) / double(1u << 20), double(s25_s) / double(1u << 30),
+              double(rb) / double(1u << 20));
+  require(s12_d <= std::size_t(4915) << 20, "482B scratch_bytes(30680) must be <= 4.8 GiB");
+  require(s25_d <= std::size_t(8704) << 20, "482B scratch_bytes(61360) must be <= 8.5 GiB");
+  dit.release_all();
 }
 
 void run_parity_dump(const fs::path& dir) {
@@ -844,6 +876,9 @@ void run_parity_dump(const fs::path& dir) {
 int main(int argc, char** argv) {
   if (argc == 3 && std::string_view(argv[1]) == "--dump-parity") {
     return check::run("magi2_parity_dump", [&] { run_parity_dump(fs::path(argv[2])); });
+  }
+  if (argc == 3 && std::string_view(argv[1]) == "--measure-scratch") {
+    return check::run("magi2_measure_scratch", [&] { run_measure_scratch(fs::path(argv[2])); });
   }
   return check::run("magi2_lifecycle_and_lora", [] {
     int ndev = 0;
