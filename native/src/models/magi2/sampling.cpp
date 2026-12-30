@@ -41,6 +41,8 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   const bool need_uncond = need_cfg;
   const bool need_saved = (need_cfg && gcfg.cfg_norm_strength > 0.0f) || need_slg;
   const bool need_apg_mom = need_cfg && gcfg.mode == model::CfgMode::apg && gcfg.apg_momentum != 0.0f;
+  TELA_CHECK(!(req.start_step > 0 && need_apg_mom),
+             "magi2 sampler: resume is unsupported when stateful APG momentum (apg_momentum != 0) is active");
   const bool need_hist = model::history_count(sampler) > 0;
   const bool need_sub = model::stage_count(sampler) > 1;
   const bool need_g_scratch = need_cfg || need_slg;
@@ -154,7 +156,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   };
 
   auto eval_branch_x0 = [&](const float* x_v, const float* x_a, float sigma_v, float sigma_a, EvalBranch branch,
-                            std::uint64_t skip_mask, float* out_v, float* out_a) {
+                            std::uint64_t skip_mask, bool is_substep, float* out_v, float* out_a) {
     const VelocityEval ev{
         .x_vid = x_v,
         .x_aud = x_a,
@@ -164,6 +166,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
         .sigma_a = sigma_a,
         .step = cur_step,
         .total_steps = steps,
+        .is_substep = is_substep,
         .branch = branch,
         .skip_layer_mask = skip_mask,
     };
@@ -175,16 +178,16 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   };
 
   auto eval_x0 = [&](const float* x_v, const float* x_a, float sigma_v, float sigma_a, bool first_eval,
-                     float* out_v, float* out_a) {
+                     bool is_substep, float* out_v, float* out_a) {
     const bool slg_on = gcfg.slg_active(sigma_v, req.video_shift);
     const EvalPassKind pass = pick_eval_pass(req.cfg_scale, slg_on);
     switch (pass) {
       case EvalPassKind::cond_only:
-        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::cond, 0u, out_v, out_a);
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::cond, 0u, is_substep, out_v, out_a);
         break;
       case EvalPassKind::cond_and_uncond: {
-        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::cond, 0u, out_v, out_a);
-        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::uncond, 0u, d_uncond_v, d_uncond_a);
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::cond, 0u, is_substep, out_v, out_a);
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::uncond, 0u, is_substep, d_uncond_v, d_uncond_a);
         float* const save_v = (gcfg.cfg_norm_strength > 0.0f) ? d_saved_v : nullptr;
         float* const save_a = (gcfg.cfg_norm_strength > 0.0f) ? d_saved_a : nullptr;
         if (video_active_for_guidance) {
@@ -199,14 +202,14 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
         break;
       }
       case EvalPassKind::cond_and_slg:
-        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::cond, 0u, out_v, out_a);
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::cond, 0u, is_substep, out_v, out_a);
         if (video_active_for_guidance) {
           CUDA_CHECK(cudaMemcpyAsync(d_saved_v, out_v, vb, cudaMemcpyDeviceToDevice, stream));
         }
         if (audio_active_for_guidance) {
           CUDA_CHECK(cudaMemcpyAsync(d_saved_a, out_a, ab, cudaMemcpyDeviceToDevice, stream));
         }
-        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::slg, gcfg.slg_block_mask, d_slg_v, d_slg_a);
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::slg, gcfg.slg_block_mask, is_substep, d_slg_v, d_slg_a);
         if (video_active_for_guidance) {
           model::guidance::slg_combine(d_saved_v, d_slg_v, out_v, gcfg.slg_scale, gcfg.slg_rescale, 0u, vid_elems,
                                        ws_v.scratch, stream);
@@ -218,8 +221,8 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
         rehold_locked(out_v, out_a);
         break;
       case EvalPassKind::cond_uncond_slg:
-        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::cond, 0u, out_v, out_a);
-        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::uncond, 0u, d_uncond_v, d_uncond_a);
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::cond, 0u, is_substep, out_v, out_a);
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::uncond, 0u, is_substep, d_uncond_v, d_uncond_a);
         if (video_active_for_guidance) {
           model::guidance::apply_cfg_pipeline(gcfg, x_v, out_v, d_uncond_v, d_saved_v, req.cfg_scale, first_eval,
                                               vid_stream, ws_v, stream);
@@ -228,7 +231,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
           model::guidance::apply_cfg_pipeline(gcfg, x_a, out_a, d_uncond_a, d_saved_a, req.cfg_scale, first_eval,
                                               aud_stream, ws_a, stream);
         }
-        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::slg, gcfg.slg_block_mask, d_slg_v, d_slg_a);
+        eval_branch_x0(x_v, x_a, sigma_v, sigma_a, EvalBranch::slg, gcfg.slg_block_mask, is_substep, d_slg_v, d_slg_a);
         if (video_active_for_guidance) {
           model::guidance::slg_combine(d_saved_v, d_slg_v, out_v, gcfg.slg_scale, gcfg.slg_rescale, 0u, vid_elems,
                                        ws_v.scratch, stream);
@@ -261,7 +264,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
 
     const float sv = req.sched.video_ts[static_cast<std::size_t>(step)];
     const float sa = req.sched.audio_ts[static_cast<std::size_t>(step)];
-    eval_x0(req.d_vid, req.d_aud, sv, sa, first_eval, d_x0_v, d_x0_a);
+    eval_x0(req.d_vid, req.d_aud, sv, sa, first_eval, false, d_x0_v, d_x0_a);
     first_eval = false;
 
     const bool sub_v = model::has_substep(sampler, req.sched.video_ts, step);
@@ -283,7 +286,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
       }
       rehold_locked(d_mid_x_v, d_mid_x_a);
 
-      eval_x0(d_mid_x_v, d_mid_x_a, sm_v, sm_a, false, d_mid_d_v, d_mid_d_a);
+      eval_x0(d_mid_x_v, d_mid_x_a, sm_v, sm_a, false, true, d_mid_d_v, d_mid_d_a);
 
       const model::StepCoeffs cv = model::step_coeffs(sampler, req.sched.video_ts, step, req.video_shift);
       model::steps::linear(req.d_vid, sub_v ? d_mid_d_v : d_x0_v, sub_v ? d_x0_v : nullptr, nullptr, nullptr,
@@ -312,6 +315,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
       has_hist = true;
     }
 
+    if (on_step || req.observer != nullptr) gpu::sync_setup(stream);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
     if (on_step) on_step(step, steps, ms);
 

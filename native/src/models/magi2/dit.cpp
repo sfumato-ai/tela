@@ -1157,6 +1157,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             if (cap_active) {
               hessian_capture_->record_split(l, x_norm.data, s, 0, in.sizes, stream);
               hessian_capture_->record_shared_gate_up(l, x_norm.data, s, 0, in.sizes, stream);
+              hessian_capture_->record_modality_gate_up(l, x_norm.data, s, 0, in.sizes, stream);
             }
           }
 
@@ -1232,6 +1233,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 run_x_proj(md_gu_w, q_md, &gu_lf, 2 * cfg.modality_intermediate, md_gu.data);
                 if (!measuring) {
                   tela::magi2::ops::swiglu7_bf16(md_gu.data, md_act.data, cnt, cfg.modality_intermediate, stream);
+                  if (cap_active) hessian_capture_->record_modality_down(l, md_act.data, cnt, r, in.sizes, stream);
                 }
                 run_linear_chunked(c, seppia_facts_, md_dn_w, &dn_lf, md_act.data, cnt, hidden, md_out.data, sigma_dev,
                                    stream);
@@ -1458,7 +1460,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
     }
 
     attn_lease.release();
-    if (cap_active) hessian_capture_->flush_layer(stream);
+    if (cap_active) hessian_capture_->flush_layer(l, stream);
     if (!measuring && observer_ != nullptr) {
       observer_->on_block(model::BlockEvent{
           .step = cur_step_,

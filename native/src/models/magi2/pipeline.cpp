@@ -608,7 +608,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     if (plan.ckpt_path.empty()) {
       throw parse::ValidationError("magi2: checkpoint path is required", "checkpoint");
     }
-    if (plan.is_decode) {
+    if (plan.is_decode || plan.extras.stop_preview) {
       if (!plan.extras.turbo_vae.empty()) engine::check_file(plan.extras.turbo_vae, "turbo-vae");
       if (!plan.extras.audio_vae.empty()) engine::check_file(plan.extras.audio_vae, "audio-vae");
       if (!plan.extras.audio_latent_stats.empty()) {
@@ -825,7 +825,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       throw parse::ValidationError("magi2: --text-encoder is required for render", "text_encoder");
     }
     engine::check_file(text_encoder_path_, "text-encoder");
-    if (is_decode_) {
+    if (is_decode_ || extras_.stop_preview) {
       if (!extras_.turbo_vae.empty()) engine::check_file(extras_.turbo_vae, "turbo-vae");
       if (!extras_.audio_vae.empty()) engine::check_file(extras_.audio_vae, "audio-vae");
       if (!extras_.audio_latent_stats.empty()) {
@@ -921,10 +921,18 @@ class Magi2Pipeline final : public engine::Pipeline {
 
     std::optional<ResumeState> resumed;
     if (!extras_.resume_path.empty()) {
+      if (eff_cfg_scale > 1.0f && extras_.guidance.mode == model::CfgMode::apg &&
+          extras_.guidance.apg_momentum != 0.0f) {
+        throw parse::ValidationError(
+            "magi2: --resume is unsupported with stateful APG momentum (apg_momentum != 0); "
+            "pass apg_momentum=0 or render without --resume",
+            "resume");
+      }
       ResumeExpectation rexp{};
       rexp.checkpoint_hash = checkpoint_hash_;
       rexp.total_steps = eff_steps;
       rexp.sampler = extras_.sampler;
+      rexp.seed = req.seed;
       rexp.shift_v = req.shift;
       rexp.shift_a = req.audio_shift;
       rexp.fps = req.fps;
@@ -936,6 +944,8 @@ class Magi2Pipeline final : public engine::Pipeline {
       rexp.lat_w = lat_w;
       rexp.n_audio = n_audio;
       rexp.aud_channels = cfg_.audio_in_channels;
+      rexp.expected_video_ts = sched.video_ts;
+      rexp.expected_audio_ts = sched.audio_ts;
       resumed = load_step_checkpoint(extras_.resume_path, rexp);
       if (extras_.stop_after_step > 0 && extras_.stop_after_step <= resumed->meta.step) {
         throw parse::ValidationError(
@@ -1060,18 +1070,19 @@ class Magi2Pipeline final : public engine::Pipeline {
     const bool want_spark = extras_.spark && extras_.spark_topk > 0.0f && extras_.spark_topk < 1.0f;
     const std::array<int, 3> max_ws_sizes =
         (need_uncond && mperm_uncond.total_rows > total_rows) ? mperm_uncond.sizes : sizes;
-    constexpr std::size_t k_work_headroom = std::size_t(512) << 20;
+    const std::size_t work_headroom =
+        (std::size_t(512) << 20) + (capture_hessians_.empty() ? 0u : (std::size_t(160) << 20));
     for (int attempt = 0; attempt < 2; ++attempt) {
       std::size_t delta_need = dit_.workspace_growth_bytes(total_rows, total_rows, sizes, want_spark);
       if (need_uncond) {
         delta_need = std::max(delta_need, dit_.workspace_growth_bytes(mperm_uncond.total_rows, mperm_uncond.total_rows,
                                                                       mperm_uncond.sizes, want_spark));
       }
-      if (delta_need == 0u) break;
+      if (delta_need == 0u && capture_hessians_.empty()) break;
       const auto vinfo = cuda::try_device_vram_info(device_);
       const std::size_t cur_w = dit_.weights().summary().vram_bytes;
       if (!vinfo.has_value() || cur_w == 0u) break;
-      const std::size_t required_free = checked::add(delta_need, k_work_headroom);
+      const std::size_t required_free = checked::add(delta_need, work_headroom);
       if (vinfo->free_bytes >= required_free) break;
       const std::size_t deficit = required_free - vinfo->free_bytes;
       const std::size_t target = (cur_w > deficit) ? (cur_w - deficit) : 0u;
@@ -1098,13 +1109,14 @@ class Magi2Pipeline final : public engine::Pipeline {
     std::unique_ptr<HessianCapture> hessian_cap;
     if (!capture_hessians_.empty()) {
       HessianCaptureConfig hcfg{};
+      hcfg.device = device_;
       hcfg.out_dir = capture_hessians_;
       hcfg.model_cfg = cfg_;
       hcfg.checkpoint_hash = checkpoint_hash_;
       hcfg.capture_steps = select_stratified_steps(eff_steps, 6);
-      hcfg.provenance.dataset_repo = "sfumato-ai/tela-calibration-suite";
-      hcfg.provenance.family_path = "families/magi2";
-      hcfg.provenance.dataset_rev = "4e813d19c7c54674d7aa37dc80933f427682aae0";
+      hcfg.provenance.dataset_repo = std::string(k_calib_dataset_repo);
+      hcfg.provenance.family_path = std::string(k_calib_family_path);
+      hcfg.provenance.dataset_rev = std::string(k_calib_dataset_rev);
       hessian_cap = std::make_unique<HessianCapture>(hcfg);
       dit_.set_hessian_capture(hessian_cap.get());
       log("hessian", std::format("capturing MAGI-2 Hessians -> {} (vram={:.1f} MiB)",
@@ -1150,7 +1162,9 @@ class Magi2Pipeline final : public engine::Pipeline {
 
     auto eval_velocity = [&](const VelocityEval& ev) {
       dit_.set_step_context(ev.step + 1, ev.total_steps);
-      if (hessian_cap) hessian_cap->begin_step(ev.branch == EvalBranch::cond ? ev.step : -1);
+      if (hessian_cap) {
+        hessian_cap->begin_step((ev.branch == EvalBranch::cond && !ev.is_substep) ? ev.step : -1);
+      }
       const bool is_uncond = (ev.branch == EvalBranch::uncond);
       const int cur_total_rows = is_uncond ? mperm_uncond.total_rows : total_rows;
       const std::array<int, 3> cur_sizes = is_uncond ? mperm_uncond.sizes : sizes;
@@ -1199,7 +1213,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       }
     };
 
-    auto on_step = [&](int, int, double) { gpu::sync_setup(stream); };
+    auto on_step = [](int, int, double) {};
 
     SamplingRequest sreq{};
     sreq.d_vid = d_vid_lat;

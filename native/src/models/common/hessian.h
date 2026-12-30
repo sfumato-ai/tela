@@ -60,6 +60,9 @@ std::size_t upper_tri_elems(int dim);
 std::vector<LoadedEntry> read_manifest(const std::filesystem::path& dir);
 std::vector<float> load_upper_tri(const std::filesystem::path& dir, const LoadedEntry& entry);
 void unpack_upper_tri_f64_dev(const float* tri_dev, double* full_dev, int dim, cudaStream_t stream);
+void block_diag_gram_upper_tri(const __nv_bfloat16* x_dev, int rows, int dim, int block_size, float* gram_ws_dev,
+                               float* tri_out_dev, void* blas_ws, std::size_t blas_ws_bytes, bool accumulate,
+                               cudaStream_t stream);
 
 void blend_audio_video_hessian(std::span<const float> h_v, std::span<const float> h_a, int dim, float lambda,
                                std::vector<float>& out, bool packed_upper = false);

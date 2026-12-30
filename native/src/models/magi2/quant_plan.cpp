@@ -268,29 +268,11 @@ std::size_t estimate_hessian_bytes(const Config& cfg) noexcept {
     const std::size_t moe_dense_bytes =
         moe_layers * k_av_groups *
         (convrot_tri_bytes(cfg.hidden) + convrot_tri_bytes(cfg.split_merge_intermediate) +
-         convrot_tri_bytes(cfg.hidden) + convrot_tri_bytes(cfg.shared_intermediate));
+         convrot_tri_bytes(cfg.hidden) + convrot_tri_bytes(cfg.shared_intermediate) +
+         convrot_tri_bytes(cfg.hidden) + convrot_tri_bytes(cfg.modality_intermediate));
     total += gram_bytes + diag_bytes + moe_dense_bytes;
   }
   return total;
-}
-
-std::vector<float> unpack_upper_tri_f32(std::span<const float> packed, int dim) {
-  if (dim <= 0) throw std::invalid_argument("magi2 quant_plan: unpack_upper_tri_f32 requires dim > 0");
-  const std::size_t expected = packed_upper_tri_elems(dim);
-  if (packed.size() != expected) {
-    throw std::invalid_argument("magi2 quant_plan: packed upper-tri length mismatch");
-  }
-  const auto n = static_cast<std::size_t>(dim);
-  std::vector<float> full(n * n, 0.0f);
-  std::size_t off = 0u;
-  for (std::size_t r = 0u; r < n; ++r) {
-    for (std::size_t c = r; c < n; ++c) {
-      const float v = packed[off++];
-      full[r * n + c] = v;
-      full[c * n + r] = v;
-    }
-  }
-  return full;
 }
 
 std::vector<int> select_stratified_steps(int total_steps, int max_capture_steps) {
@@ -346,15 +328,7 @@ void validate_hessian_output_dir(const fs::path& out_dir, std::string_view check
   }
   std::string raw;
   try {
-    os::FileReader reader(manifest_path);
-    raw.resize(reader.size_bytes());
-    std::size_t off = 0u;
-    while (off < raw.size()) {
-      const std::size_t n =
-          reader.read_some(std::span<std::byte>(reinterpret_cast<std::byte*>(raw.data() + off), raw.size() - off));
-      if (n == 0u) break;
-      off += n;
-    }
+    raw = os::read_file_bounded(manifest_path, std::size_t(4) << 20, "magi2 hessian manifest.json");
   } catch (const std::exception& e) {
     throw parse::ValidationError(std::string("capture-hessians: cannot read manifest.json: ") + e.what(),
                                  "capture-hessians");

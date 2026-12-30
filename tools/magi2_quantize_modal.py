@@ -370,6 +370,8 @@ def estimate_hessian_bytes() -> int:
         + convrot_tri_bytes(split_merge)
         + convrot_tri_bytes(HIDDEN_SIZE)
         + convrot_tri_bytes(SHARED_INTERMEDIATE)
+        + convrot_tri_bytes(HIDDEN_SIZE)
+        + convrot_tri_bytes(SHARED_INTERMEDIATE)
     )
     return gram_bytes + diag_bytes + attn_dense_bytes + mm_dense_bytes + moe_dense_bytes
 

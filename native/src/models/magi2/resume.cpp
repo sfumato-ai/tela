@@ -1,9 +1,12 @@
 #include "models/magi2/resume.h"
 
+#include "core/json.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "core/sha256.h"
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -12,7 +15,9 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <limits>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,6 +30,71 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::size_t k_max_hash_header_bytes = std::size_t(64) << 20;
+constexpr std::uint64_t k_payload_sample_bytes = std::uint64_t(64) << 10;
+
+void hash_file_header_and_samples(Sha256& h, const fs::path& file_path) {
+  std::error_code ec;
+  if (!fs::is_regular_file(file_path, ec) || ec) {
+    throw parse::ValidationError("resume: checkpoint file not found: " + parse::utf8_from_path(file_path),
+                                 "checkpoint");
+  }
+  const std::uint64_t fsize = fs::file_size(file_path, ec);
+  if (ec) {
+    throw parse::ValidationError("resume: cannot stat checkpoint file: " + ec.message(), "checkpoint");
+  }
+  h.update_len_str(parse::utf8_from_path(file_path.filename()));
+  h.update_val(fsize);
+
+  std::ifstream in(file_path, std::ios::binary);
+  if (!in) {
+    throw parse::ValidationError("resume: cannot open checkpoint file: " + parse::utf8_from_path(file_path),
+                                 "checkpoint");
+  }
+
+  auto hash_range = [&](std::uint64_t offset, std::uint64_t len) {
+    if (len == 0u || offset >= fsize) return;
+    const std::uint64_t clamped = std::min(len, fsize - offset);
+    in.clear();
+    in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    std::vector<char> buf(static_cast<std::size_t>(std::min<std::uint64_t>(clamped, std::uint64_t(1) << 20)));
+    std::uint64_t rem = clamped;
+    while (rem > 0u) {
+      const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(rem, buf.size()));
+      in.read(buf.data(), static_cast<std::streamsize>(chunk));
+      const std::streamsize got = in.gcount();
+      if (got <= 0) break;
+      h.update(buf.data(), static_cast<std::size_t>(got));
+      rem -= static_cast<std::uint64_t>(got);
+    }
+  };
+
+  std::uint64_t payload_begin = 0u;
+  const std::string ext = parse::ascii_lower(parse::utf8_from_path(file_path.extension()));
+  if (ext == ".safetensors" && fsize >= 8u) {
+    std::uint64_t hdr_len = 0u;
+    in.read(reinterpret_cast<char*>(&hdr_len), 8);
+    h.update_val(hdr_len);
+    const std::uint64_t hdr_read = std::min<std::uint64_t>(hdr_len, std::min<std::uint64_t>(k_max_hash_header_bytes,
+                                                                                             fsize - 8u));
+    hash_range(8u, hdr_read);
+    payload_begin = (hdr_len >= fsize - 8u) ? fsize : (8u + hdr_len);
+  } else {
+    const std::uint64_t head_read = std::min<std::uint64_t>(fsize, k_max_hash_header_bytes);
+    hash_range(0u, head_read);
+    payload_begin = head_read;
+  }
+
+  if (payload_begin < fsize) {
+    const std::uint64_t payload_len = fsize - payload_begin;
+    const std::uint64_t s0 = payload_begin;
+    const std::uint64_t s1 = payload_begin + (payload_len / 2u);
+    const std::uint64_t s2 =
+        (payload_len > k_payload_sample_bytes) ? (fsize - k_payload_sample_bytes) : payload_begin;
+    hash_range(s0, k_payload_sample_bytes);
+    hash_range(s1, k_payload_sample_bytes);
+    hash_range(s2, k_payload_sample_bytes);
+  }
+}
 
 std::string to_hex(const Sha256::Digest& d) {
   static constexpr char k_hex[] = "0123456789abcdef";
@@ -139,48 +209,26 @@ std::string compute_checkpoint_hash(const fs::path& ckpt_path) {
     throw parse::ValidationError("resume: checkpoint path is empty", "checkpoint");
   }
   const fs::path resolved = Safetensors::try_resolve_checkpoint_path(ckpt_path).value_or(ckpt_path);
-  std::error_code ec;
-  if (!fs::is_regular_file(resolved, ec) || ec) {
-    throw parse::ValidationError("resume: checkpoint file not found: " + parse::utf8_from_path(resolved),
-                                 "checkpoint");
-  }
-  os::FileReader reader(resolved);
-  const std::uint64_t fsize = reader.size_bytes();
   Sha256 h;
-  h.update_str("magi2-ckpt-v1:");
-  h.update_val(fsize);
+  h.update_str("magi2-ckpt-v2:");
+  hash_file_header_and_samples(h, resolved);
 
   const std::string ext = parse::ascii_lower(parse::utf8_from_path(resolved.extension()));
-  if (ext == ".safetensors") {
-    std::uint64_t hdr_len = 0;
-    if (fsize >= 8u) {
-      std::array<std::byte, 8> len_buf{};
-      const std::size_t got = reader.read_some(len_buf);
-      if (got == 8u) std::memcpy(&hdr_len, len_buf.data(), 8u);
-    }
-    const std::size_t to_read =
-        static_cast<std::size_t>(std::min<std::uint64_t>(hdr_len, std::min<std::uint64_t>(k_max_hash_header_bytes,
-                                                                                           fsize > 8u ? fsize - 8u : 0u)));
-    h.update_val(hdr_len);
-    std::vector<std::byte> buf(std::min<std::size_t>(to_read, std::size_t(1) << 20));
-    std::size_t rem = to_read;
-    while (rem > 0u) {
-      const std::size_t chunk = std::min(rem, buf.size());
-      const std::size_t n = reader.read_some(std::span<std::byte>(buf.data(), chunk));
-      if (n == 0u) break;
-      h.update(buf.data(), n);
-      rem -= n;
-    }
-  } else {
-    const std::size_t to_read = static_cast<std::size_t>(std::min<std::uint64_t>(fsize, k_max_hash_header_bytes));
-    std::vector<std::byte> buf(std::min<std::size_t>(to_read, std::size_t(1) << 20));
-    std::size_t rem = to_read;
-    while (rem > 0u) {
-      const std::size_t chunk = std::min(rem, buf.size());
-      const std::size_t n = reader.read_some(std::span<std::byte>(buf.data(), chunk));
-      if (n == 0u) break;
-      h.update(buf.data(), n);
-      rem -= n;
+  if (ext == ".json") {
+    const std::string raw = os::read_file_bounded(resolved, std::size_t(64) << 20, "checkpoint index");
+    const nlohmann::json j = parse::json_checked(raw);
+    if (j.is_object() && j.contains("weight_map") && j.at("weight_map").is_object()) {
+      std::set<std::string> shards;
+      for (const auto& [k, v] : j.at("weight_map").items()) {
+        (void)k;
+        if (v.is_string()) shards.insert(v.get<std::string>());
+      }
+      const fs::path base_dir = resolved.parent_path();
+      for (const std::string& shard_name : shards) {
+        const fs::path sp = base_dir / parse::path_from_utf8(shard_name);
+        std::error_code ec;
+        if (fs::is_regular_file(sp, ec) && !ec) hash_file_header_and_samples(h, sp);
+      }
     }
   }
   return to_hex(h.digest());
@@ -192,6 +240,9 @@ void save_step_checkpoint(const fs::path& path, const ResumeMetadata& meta, std:
                           std::span<const float> prev_x0_audio) {
   if (path.empty()) {
     throw parse::ValidationError("resume: save path must not be empty", "resume");
+  }
+  if (!path.parent_path().empty()) {
+    fs::create_directories(path.parent_path());
   }
   if (meta.family != "magi2") {
     throw parse::ValidationError("resume: family must be 'magi2'", "resume");
@@ -305,6 +356,11 @@ ResumeState load_step_checkpoint(const fs::path& path, const ResumeExpectation& 
   }
 
   out.meta.seed = parse_meta_i64(md, "seed");
+  if (out.meta.seed != expected.seed) {
+    throw parse::ValidationError("resume: seed mismatch (checkpoint=" + std::to_string(out.meta.seed) +
+                                     ", current=" + std::to_string(expected.seed) + ")",
+                                 "resume");
+  }
   out.meta.shift_v = parse_meta_float(md, "shift_v");
   out.meta.shift_a = parse_meta_float(md, "shift_a");
   out.meta.fps = parse_meta_float(md, "fps");
@@ -331,11 +387,41 @@ ResumeState load_step_checkpoint(const fs::path& path, const ResumeExpectation& 
   if (out.meta.sigma_v < 0.0f || out.meta.sigma_v > 1.0f || out.meta.sigma_a < 0.0f || out.meta.sigma_a > 1.0f) {
     throw parse::ValidationError("resume: sigma_v and sigma_a must be finite in [0, 1]", "resume");
   }
+  if (out.meta.step > 0 && !expected.expected_video_ts.empty()) {
+    const auto idx = static_cast<std::size_t>(out.meta.step - 1);
+    if (idx >= expected.expected_video_ts.size() ||
+        std::abs(out.meta.sigma_v - expected.expected_video_ts[idx]) > 1e-4f) {
+      throw parse::ValidationError("resume: sigma_v disagrees with active schedule at step " +
+                                       std::to_string(out.meta.step),
+                                   "resume");
+    }
+  }
+  if (out.meta.step > 0 && !expected.expected_audio_ts.empty()) {
+    const auto idx = static_cast<std::size_t>(out.meta.step - 1);
+    if (idx >= expected.expected_audio_ts.size() ||
+        std::abs(out.meta.sigma_a - expected.expected_audio_ts[idx]) > 1e-4f) {
+      throw parse::ValidationError("resume: sigma_a disagrees with active schedule at step " +
+                                       std::to_string(out.meta.step),
+                                   "resume");
+    }
+  }
 
   out.video_shape = {expected.vid_channels, expected.lat_t, expected.lat_h, expected.lat_w};
   out.video_xt = read_exact_f32_tensor(*st, "video_xt", out.video_shape);
 
-  if (expected.n_audio > 0) {
+  const bool expect_audio = expected.n_audio > 0;
+  const bool has_audio_tensor = st->has("audio_xt");
+  if (expect_audio != has_audio_tensor) {
+    throw parse::ValidationError(
+        expect_audio ? "resume: audio expected (n_audio > 0) but checkpoint has no 'audio_xt'"
+                     : "resume: checkpoint contains 'audio_xt' but current render has audio disabled (n_audio == 0)",
+        "resume");
+  }
+  if (!expect_audio && st->has("prev_x0_audio")) {
+    throw parse::ValidationError("resume: checkpoint contains 'prev_x0_audio' but current render has n_audio == 0",
+                                 "resume");
+  }
+  if (expect_audio) {
     out.audio_shape = {expected.n_audio, expected.aud_channels};
     out.audio_xt = read_exact_f32_tensor(*st, "audio_xt", out.audio_shape);
   }

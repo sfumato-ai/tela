@@ -1937,6 +1937,7 @@ void test_resume_validation_and_hessian_dir_guard(const fs::path& dir) {
   exp.checkpoint_hash = base.checkpoint_hash;
   exp.total_steps = 4;
   exp.sampler = model::Sampler::dpmpp_2m;
+  exp.seed = 42;
   exp.shift_v = 7.0f;
   exp.shift_a = 3.0f;
   exp.fps = 25.0f;
@@ -1948,14 +1949,17 @@ void test_resume_validation_and_hessian_dir_guard(const fs::path& dir) {
   exp.lat_w = 2;
   exp.n_audio = 4;
   exp.aud_channels = 64;
+  exp.expected_video_ts = {1.0f, 0.5f, 0.25f, 0.1f, 0.0f};
+  exp.expected_audio_ts = {1.0f, 0.35f, 0.15f, 0.05f, 0.0f};
 
-  const fs::path ok_dpm = rdir / "step_02_dpm.safetensors";
+  // Auto-create non-existent parent directory in save_step_checkpoint!
+  const fs::path ok_dpm = rdir / "auto_created_sub" / "step_02_dpm.safetensors";
   m2::save_step_checkpoint(ok_dpm, base, vxt, vshape, axt, ashape, pv, pa);
   const m2::ResumeState loaded = m2::load_step_checkpoint(ok_dpm, exp);
   check::require(loaded.meta.step == 2 && loaded.meta.total_steps == 4, "resume step/total_steps mismatch");
   check::require(loaded.video_xt == vxt && loaded.audio_xt == axt, "resume xt round-trip mismatch");
   check::require(loaded.prev_x0_video == pv && loaded.prev_x0_audio == pa, "resume prev_x0 round-trip mismatch");
-  for (const auto& entry : fs::directory_iterator(rdir)) {
+  for (const auto& entry : fs::directory_iterator(ok_dpm.parent_path())) {
     check::require(entry.path().filename().string().find(".tmp") == std::string::npos,
                    "save_step_checkpoint must leave 0 orphan .tmp files");
   }
@@ -2025,6 +2029,47 @@ void test_resume_validation_and_hessian_dir_guard(const fs::path& dir) {
     check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
                    "mismatched video tensor shape must fail");
   }
+  {
+    m2::ResumeExpectation e = exp;
+    e.seed = 999;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched seed must fail");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.n_audio = 0;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "checkpoint with audio_xt must fail when n_audio == 0");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.expected_video_ts[1] = 0.8f;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched sigma_v vs active schedule must fail");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.expected_audio_ts[1] = 0.8f;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched sigma_a vs active schedule must fail");
+  }
+
+  // Checkpoint hash must distinguish identical schemas with different payload bytes!
+  {
+    std::vector<float> p1(64, 1.0f), p2(64, 2.0f);
+    const fs::path f1 = rdir / "ckpt_payload_1.safetensors";
+    const fs::path f2 = rdir / "ckpt_payload_2.safetensors";
+    const std::vector<std::pair<std::string, TensorView>> v1 = {
+        {"w", TensorView{Dtype::f32, {64}, reinterpret_cast<const std::byte*>(p1.data()), p1.size() * sizeof(float)}},
+    };
+    const std::vector<std::pair<std::string, TensorView>> v2 = {
+        {"w", TensorView{Dtype::f32, {64}, reinterpret_cast<const std::byte*>(p2.data()), p2.size() * sizeof(float)}},
+    };
+    write_safetensors(f1, v1);
+    write_safetensors(f2, v2);
+    check::require(m2::compute_checkpoint_hash(f1) != m2::compute_checkpoint_hash(f2),
+                   "compute_checkpoint_hash must distinguish identical headers with different payload bytes");
+  }
 
   // Raw malformed metadata cases: wrong family, step >= total_steps, non-finite sigma_v
   auto write_raw_resume = [&](const fs::path& p, std::string fam, std::string step_s, std::string sig_v) {
@@ -2086,14 +2131,9 @@ void test_resume_validation_and_hessian_dir_guard(const fs::path& dir) {
   check::require(!check::error_of([&] { m2::validate_hessian_output_dir(hdir, base.checkpoint_hash); }).empty(),
                  "reusing hessian dir with family != magi2 must fail");
 
-  // Stratified step selection & upper-tri unpacker
+  // Stratified step selection
   const std::vector<int> strat = m2::select_stratified_steps(16, 6);
   check::require(strat.size() == 6 && strat.front() == 0 && strat.back() == 15, "stratified steps 16/6 mismatch");
-  const std::array<float, 6> tri3 = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
-  const std::vector<float> full3 = m2::unpack_upper_tri_f32(tri3, 3);
-  check::require(full3.size() == 9 && full3[1] == 2.f && full3[3] == 2.f && full3[2] == 3.f && full3[6] == 3.f &&
-                     full3[5] == 5.f && full3[7] == 5.f,
-                 "unpack_upper_tri_f32 symmetry mismatch");
 
   // CLI option validation for stop-after-step / stop-preview / resume / resume-dir
   {

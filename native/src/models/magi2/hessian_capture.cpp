@@ -1,8 +1,10 @@
 #include "models/magi2/hessian_capture.h"
 
+#include "core/bump.h"
 #include "core/capacity_host.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/json.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
@@ -28,59 +30,138 @@ namespace {
 namespace fs = std::filesystem;
 namespace mh = tela::model::hessian;
 
-constexpr int k_max_dense_gram_dim = 8192;
+constexpr std::size_t k_blas_ws_bytes = std::size_t(16) << 20;
 constexpr std::size_t k_max_capture_vram_bytes = std::size_t(512) << 20;
+constexpr std::array<const char*, 2> k_av_group_names = {"video", "audio"};
 
-std::array<mh::GroupSpan, 2> make_av_spans(const std::array<int, 3>& sizes) noexcept {
-  return {
-      mh::GroupSpan{.begin = 0, .end = sizes[0], .group = 0},
-      mh::GroupSpan{.begin = sizes[0], .end = sizes[0] + sizes[1], .group = 1},
+void merge_and_write_htri(const fs::path& dst, int count, std::size_t tri_len,
+                          std::span<const float> new_sum_or_norm, bool new_is_normalized,
+                          std::span<const std::int64_t> new_tokens,
+                          std::span<const std::pair<std::string, std::string>> md) {
+  const std::size_t total_elems = static_cast<std::size_t>(count) * tri_len;
+  TELA_CHECK(new_sum_or_norm.size() == total_elems && new_tokens.size() == static_cast<std::size_t>(count),
+             "magi2 hessian: H_tri merge shape mismatch");
+
+  std::vector<float> merged(total_elems, 0.0f);
+  std::vector<std::int64_t> merged_tokens(static_cast<std::size_t>(count), 0);
+
+  std::error_code ec;
+  if (fs::is_regular_file(dst, ec) && !ec) {
+    const Safetensors prev(dst);
+    const TensorView& pv = prev.at("H_tri");
+    const TensorView& pt = prev.at("tokens");
+    TELA_CHECK(pv.dtype == Dtype::f32 && pv.shape.size() == 2 && pv.shape[0] == count &&
+                   pv.shape[1] == static_cast<std::int64_t>(tri_len),
+               "magi2 hessian: existing H_tri shape mismatch during multi-clip merge");
+    TELA_CHECK(pt.dtype == Dtype::i64 && pt.shape.size() == 1 && pt.shape[0] == count,
+               "magi2 hessian: existing tokens shape mismatch during multi-clip merge");
+    std::memcpy(merged.data(), pv.data, pv.bytes);
+    std::memcpy(merged_tokens.data(), pt.data, pt.bytes);
+  }
+
+  for (int i = 0; i < count; ++i) {
+    const std::int64_t n_old = merged_tokens[static_cast<std::size_t>(i)];
+    const std::int64_t n_new = new_tokens[static_cast<std::size_t>(i)];
+    const std::size_t base = static_cast<std::size_t>(i) * tri_len;
+    if (n_new <= 0) continue;
+    const std::int64_t n_tot = n_old + n_new;
+    const double inv_tot = 1.0 / static_cast<double>(n_tot);
+    const double w_old = static_cast<double>(n_old);
+    const double w_new = new_is_normalized ? static_cast<double>(n_new) : 1.0;
+    for (std::size_t j = 0; j < tri_len; ++j) {
+      const double sum = static_cast<double>(merged[base + j]) * w_old +
+                         static_cast<double>(new_sum_or_norm[base + j]) * w_new;
+      merged[base + j] = static_cast<float>(sum * inv_tot);
+    }
+    merged_tokens[static_cast<std::size_t>(i)] = n_tot;
+  }
+
+  const std::vector<std::pair<std::string, TensorView>> views = {
+      {"H_tri",
+       TensorView{
+           .dtype = Dtype::f32,
+           .shape = {static_cast<std::int64_t>(count), static_cast<std::int64_t>(tri_len)},
+           .data = reinterpret_cast<const std::byte*>(merged.data()),
+           .bytes = merged.size() * sizeof(float),
+       }},
+      {"tokens",
+       TensorView{
+           .dtype = Dtype::i64,
+           .shape = {static_cast<std::int64_t>(count)},
+           .data = reinterpret_cast<const std::byte*>(merged_tokens.data()),
+           .bytes = merged_tokens.size() * sizeof(std::int64_t),
+       }},
   };
+  write_safetensors(dst, views, md);
 }
 
 }  // namespace
 
 HessianCapture::HessianCapture(const HessianCaptureConfig& cfg) : cfg_(cfg) {
+  const gpu::DeviceGuard dg(cfg_.device);
   validate(cfg_.model_cfg);
   validate_hessian_output_dir(cfg_.out_dir, cfg_.checkpoint_hash);
 
   const Config& mc = cfg_.model_cfg;
-  std::vector<mh::LayerSpec> dense_layers;
-  dense_idx_.assign(static_cast<std::size_t>(mc.num_layers), DenseLayerIndices{});
-
-  auto add_dense = [&](int l, std::string suffix, int dim) -> int {
-    if (dim <= 0 || dim > k_max_dense_gram_dim) return -1;
-    const int idx = static_cast<int>(dense_layers.size());
-    dense_layers.push_back(mh::LayerSpec{
-        .name = std::format("block.layers.{}.{}", l, suffix),
-        .block = l,
-        .dim = dim,
-    });
-    return idx;
-  };
+  layer_dense_.resize(static_cast<std::size_t>(mc.num_layers));
+  std::size_t dense_disk_bytes = 0u;
+  std::size_t max_layer_floats = 0u;
 
   for (int l = 0; l < mc.num_layers; ++l) {
-    DenseLayerIndices& di = dense_idx_[static_cast<std::size_t>(l)];
-    di.qkv = add_dense(l, "attention.linear_qkv", mc.hidden);
-    di.proj = add_dense(l, "attention.linear_proj", mc.q_dim());
+    LayerDenseSlots& ld = layer_dense_[static_cast<std::size_t>(l)];
+    std::size_t cur_floats = 0u;
+    auto add_slot = [&](std::string tag, int dim) -> int {
+      if (dim <= 0) return -1;
+      const int blk = std::min(dim, k_convrot_hessian_block);
+      TELA_CHECK((dim % blk) == 0, "magi2 hessian: dense dim must be divisible by ConvRot block size");
+      const int nblk = dim / blk;
+      const std::size_t tri_len = mh::upper_tri_elems(blk);
+      const std::size_t group_floats = static_cast<std::size_t>(nblk) * tri_len;
+      DenseSlot ds{};
+      ds.tag = std::move(tag);
+      ds.dim = dim;
+      ds.blk = blk;
+      ds.nblk = nblk;
+      ds.tri_len = tri_len;
+      ds.dev_off_floats[0] = cur_floats;
+      cur_floats += group_floats;
+      ds.dev_off_floats[1] = cur_floats;
+      cur_floats += group_floats;
+      dense_disk_bytes += 2u * group_floats * sizeof(float);
+      const int idx = static_cast<int>(ld.slots.size());
+      ld.slots.push_back(std::move(ds));
+      return idx;
+    };
+
+    ld.qkv = add_slot("qkv", mc.hidden);
+    ld.proj = add_slot("proj", mc.q_dim());
     if (!mc.is_moe_layer(l)) {
-      di.mm_gu = add_dense(l, "mlp.gate_up_proj", mc.hidden);
-      di.mm_dn = add_dense(l, "mlp.down_proj", mc.intermediate_size);
+      ld.mm_gu = add_slot("mm_gate_up", mc.hidden);
+      ld.mm_dn = add_slot("mm_down", mc.intermediate_size);
     } else {
-      di.split = add_dense(l, "mlp.split_linear", mc.hidden);
-      di.shared_gu = add_dense(l, "mlp.shared_gate_up_proj", mc.hidden);
-      di.shared_dn = add_dense(l, "mlp.shared_down_proj", mc.shared_intermediate);
-      di.merge = add_dense(l, "mlp.merge_linear", mc.split_merge_intermediate);
+      ld.split = add_slot("split", mc.hidden);
+      ld.shared_gu = add_slot("shared_gate_up", mc.hidden);
+      ld.shared_dn = add_slot("shared_down", mc.shared_intermediate);
+      ld.modality_gu = add_slot("modality_gate_up", mc.hidden);
+      ld.modality_dn = add_slot("modality_down", mc.modality_intermediate);
+      ld.merge = add_slot("merge", mc.split_merge_intermediate);
     }
+    max_layer_floats = std::max(max_layer_floats, cur_floats);
   }
 
   std::vector<mh::LayerSpec> moe_layers;
+  std::size_t moe_disk_bytes = 0u;
+  std::size_t max_moe_layer_bytes = 0u;
   if (mc.moe_experts > 0 && mc.moe_last_layer >= mc.moe_first_layer) {
     const int n_moe_layers = mc.moe_last_layer - mc.moe_first_layer + 1;
     const std::size_t slots = static_cast<std::size_t>(n_moe_layers) * static_cast<std::size_t>(mc.moe_heads);
     moe_w13_idx_.assign(slots, -1);
     moe_w2_idx_.assign(slots, -1);
     const int d_head = mc.moe_d_head();
+    const std::size_t per_layer_b = static_cast<std::size_t>(mc.moe_heads) *
+                                    (mh::upper_tri_elems(d_head) + mh::upper_tri_elems(mc.expert_intermediate)) *
+                                    sizeof(float);
+    max_moe_layer_bytes = per_layer_b;
     for (int l = mc.moe_first_layer; l <= mc.moe_last_layer; ++l) {
       for (int h = 0; h < mc.moe_heads; ++h) {
         const std::size_t slot =
@@ -99,34 +180,32 @@ HessianCapture::HessianCapture(const HessianCaptureConfig& cfg) : cfg_(cfg) {
             .dim = mc.expert_intermediate,
         });
       }
+      moe_disk_bytes += per_layer_b;
     }
   }
 
-  std::size_t disk_need = 0u;
-  for (const mh::LayerSpec& ls : dense_layers) {
-    disk_need += 2u * mh::upper_tri_elems(ls.dim) * sizeof(float);
-  }
-  for (const mh::LayerSpec& ls : moe_layers) {
-    disk_need += 2u * mh::upper_tri_elems(ls.dim) * sizeof(float);
-  }
-  disk_need += std::size_t(4) << 20;
-
+  const std::size_t disk_need = dense_disk_bytes + moe_disk_bytes + max_moe_layer_bytes + (std::size_t(4) << 20);
   fs::create_directories(cfg_.out_dir);
+  fs::create_directories(cfg_.out_dir / "dense" / k_av_group_names[0]);
+  fs::create_directories(cfg_.out_dir / "dense" / k_av_group_names[1]);
   disk_grant_ = cuda::reserve_disk(cfg_.out_dir, disk_need);
 
-  flag_arena_.resize(256u);
-  d_bad_flag_ = reinterpret_cast<std::int32_t*>(flag_arena_.at(0));
-
-  if (!dense_layers.empty()) {
-    mh::CaptureConfig dcfg{};
-    dcfg.out_dir = cfg_.out_dir / "dense";
-    dcfg.layers = std::move(dense_layers);
-    dcfg.reservoir_tokens = 0;
-    dcfg.save_safetensors = false;
-    dcfg.group_names = {"video", "audio"};
-    dcfg.scales_filename = "magi2-act-scales.safetensors";
-    dense_cap_ = std::make_unique<mh::Capture>(dcfg);
+  layer_tri_floats_ = max_layer_floats;
+  auto layout_work = [&](Bump& b) {
+    d_bad_flag_ = b.alloc<std::int32_t>(1u);
+    d_gram_ws_ = b.alloc<float>(static_cast<std::size_t>(k_convrot_hessian_block) * k_convrot_hessian_block);
+    d_blas_ws_ = b.alloc<std::byte>(k_blas_ws_bytes);
+    d_layer_tri_ = (layer_tri_floats_ > 0u) ? b.alloc<float>(layer_tri_floats_) : nullptr;
+  };
+  Bump measure = Bump::measure();
+  layout_work(measure);
+  work_arena_.resize(measure.bytes());
+  Bump bump = Bump::over(work_arena_.at(0), work_arena_.capacity());
+  layout_work(bump);
+  if (layer_tri_floats_ > 0u) {
+    h_layer_tri_.resize(layer_tri_floats_);
   }
+
   if (!moe_layers.empty()) {
     mh::CaptureConfig mcfg{};
     mcfg.out_dir = cfg_.out_dir / ".moe_stage";
@@ -138,11 +217,24 @@ HessianCapture::HessianCapture(const HessianCaptureConfig& cfg) : cfg_(cfg) {
     moe_cap_ = std::make_unique<mh::Capture>(mcfg);
   }
 
+  recorded_steps_.reserve(std::max<std::size_t>(cfg_.capture_steps.size(), 16u));
+
   TELA_CHECK(vram_bytes() < k_max_capture_vram_bytes,
              "magi2 hessian: capture VRAM overhead must remain strictly < 512 MiB");
 }
 
-void HessianCapture::begin_step(int step) noexcept {
+HessianCapture::~HessianCapture() noexcept {
+  if (!finalized_ && !cfg_.out_dir.empty()) {
+    std::error_code ec;
+    fs::remove_all(cfg_.out_dir / ".moe_stage", ec);
+  }
+}
+
+void HessianCapture::begin_step(int step) {
+  if (step < 0) {
+    active_ = false;
+    return;
+  }
   if (cfg_.capture_steps.empty()) {
     active_ = true;
   } else {
@@ -156,85 +248,109 @@ void HessianCapture::begin_step(int step) noexcept {
 }
 
 std::size_t HessianCapture::vram_bytes() const noexcept {
-  std::size_t total = flag_arena_.capacity();
-  if (dense_cap_) total += dense_cap_->vram_bytes();
+  std::size_t total = work_arena_.capacity();
   if (moe_cap_) total += moe_cap_->vram_bytes();
   return total;
 }
 
-void HessianCapture::check_finite(const __nv_bfloat16* x_dev, std::size_t elems, const char* label,
-                                  cudaStream_t stream) {
+void HessianCapture::check_finite_async(const __nv_bfloat16* x_dev, std::size_t elems, cudaStream_t stream) {
   if (elems == 0u || x_dev == nullptr) return;
-  CUDA_CHECK(cudaMemsetAsync(d_bad_flag_, 0, sizeof(std::int32_t), stream));
+  if (!any_finite_checked_) {
+    CUDA_CHECK(cudaMemsetAsync(d_bad_flag_, 0, sizeof(std::int32_t), stream));
+    any_finite_checked_ = true;
+  }
   tela::magi2::ops::check_all_finite_bf16(x_dev, elems, d_bad_flag_, stream);
+}
+
+void HessianCapture::verify_and_reset_finite(cudaStream_t stream) {
+  if (!any_finite_checked_) return;
   std::int32_t bad = 0;
   CUDA_CHECK(cudaMemcpyAsync(&bad, d_bad_flag_, sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
   gpu::sync_download(stream);
-  TELA_CHECK(bad == 0, std::string("magi2 hessian: non-finite (NaN/Inf) activation rejected before Gram at ") + label);
+  any_finite_checked_ = false;
+  TELA_CHECK(bad == 0, "magi2 hessian: non-finite (NaN/Inf) activation rejected before Gram flush");
 }
 
-void HessianCapture::record_dense(int idx, int dim, const __nv_bfloat16* x_dev, int rows, int row_offset,
-                                  const std::array<int, 3>& sizes, const char* label, cudaStream_t stream) {
-  if (!active_ || !dense_cap_ || idx < 0 || rows <= 0 || x_dev == nullptr) return;
-  const auto spans = make_av_spans(sizes);
-  bool any_av = false;
-  for (const mh::GroupSpan& sp : spans) {
-    if (std::min(sp.end, row_offset + rows) > std::max(sp.begin, row_offset)) {
-      any_av = true;
-      break;
+void HessianCapture::record_dense(int layer, int slot_idx, const __nv_bfloat16* x_dev, int rows, int row_offset,
+                                  const std::array<int, 3>& sizes, cudaStream_t stream) {
+  if (!active_ || slot_idx < 0 || rows <= 0 || x_dev == nullptr) return;
+  const gpu::DeviceGuard dg(cfg_.device);
+  DenseSlot& ds = layer_dense_.at(static_cast<std::size_t>(layer)).slots.at(static_cast<std::size_t>(slot_idx));
+  const std::array<std::pair<int, int>, 2> group_ranges = {{
+      {0, sizes[0]},
+      {sizes[0], sizes[0] + sizes[1]},
+  }};
+  bool checked = false;
+  for (int g = 0; g < 2; ++g) {
+    const int b = std::max(group_ranges[static_cast<std::size_t>(g)].first, row_offset);
+    const int e = std::min(group_ranges[static_cast<std::size_t>(g)].second, row_offset + rows);
+    if (e <= b) continue;
+    const int len = e - b;
+    const __nv_bfloat16* sub_x = x_dev + std::size_t(b - row_offset) * static_cast<std::size_t>(ds.dim);
+    if (!checked) {
+      check_finite_async(x_dev, static_cast<std::size_t>(rows) * static_cast<std::size_t>(ds.dim), stream);
+      checked = true;
     }
+    const bool accum = (ds.tokens[static_cast<std::size_t>(g)] > 0u);
+    float* dst = d_layer_tri_ + ds.dev_off_floats[static_cast<std::size_t>(g)];
+    mh::block_diag_gram_upper_tri(sub_x, len, ds.dim, k_convrot_hessian_block, d_gram_ws_, dst, d_blas_ws_,
+                                  k_blas_ws_bytes, accum, stream);
+    ds.tokens[static_cast<std::size_t>(g)] += static_cast<std::uint64_t>(len);
   }
-  if (!any_av) return;
-  check_finite(x_dev, static_cast<std::size_t>(rows) * static_cast<std::size_t>(dim), label, stream);
-  dense_cap_->record_spans(idx, x_dev, rows, row_offset, spans, stream);
 }
 
 void HessianCapture::record_qkv(int layer, const __nv_bfloat16* x_dev, int rows, int row_offset,
                                 const std::array<int, 3>& sizes, cudaStream_t stream) {
-  record_dense(dense_idx_.at(static_cast<std::size_t>(layer)).qkv, cfg_.model_cfg.hidden, x_dev, rows, row_offset,
-               sizes, "attention.linear_qkv", stream);
+  record_dense(layer, layer_dense_.at(static_cast<std::size_t>(layer)).qkv, x_dev, rows, row_offset, sizes, stream);
 }
 
 void HessianCapture::record_proj(int layer, const __nv_bfloat16* x_dev, int rows, int row_offset,
                                  const std::array<int, 3>& sizes, cudaStream_t stream) {
-  record_dense(dense_idx_.at(static_cast<std::size_t>(layer)).proj, cfg_.model_cfg.q_dim(), x_dev, rows, row_offset,
-               sizes, "attention.linear_proj", stream);
+  record_dense(layer, layer_dense_.at(static_cast<std::size_t>(layer)).proj, x_dev, rows, row_offset, sizes, stream);
 }
 
 void HessianCapture::record_mm_gate_up(int layer, const __nv_bfloat16* x_dev, int rows, int row_offset,
                                        const std::array<int, 3>& sizes, cudaStream_t stream) {
-  record_dense(dense_idx_.at(static_cast<std::size_t>(layer)).mm_gu, cfg_.model_cfg.hidden, x_dev, rows, row_offset,
-               sizes, "mlp.gate_up_proj", stream);
+  record_dense(layer, layer_dense_.at(static_cast<std::size_t>(layer)).mm_gu, x_dev, rows, row_offset, sizes, stream);
 }
 
 void HessianCapture::record_mm_down(int layer, const __nv_bfloat16* x_dev, int rows, int row_offset,
                                     const std::array<int, 3>& sizes, cudaStream_t stream) {
-  record_dense(dense_idx_.at(static_cast<std::size_t>(layer)).mm_dn, cfg_.model_cfg.intermediate_size, x_dev, rows,
-               row_offset, sizes, "mlp.down_proj", stream);
+  record_dense(layer, layer_dense_.at(static_cast<std::size_t>(layer)).mm_dn, x_dev, rows, row_offset, sizes, stream);
 }
 
 void HessianCapture::record_split(int layer, const __nv_bfloat16* x_dev, int rows, int row_offset,
                                   const std::array<int, 3>& sizes, cudaStream_t stream) {
-  record_dense(dense_idx_.at(static_cast<std::size_t>(layer)).split, cfg_.model_cfg.hidden, x_dev, rows, row_offset,
-               sizes, "mlp.split_linear", stream);
+  record_dense(layer, layer_dense_.at(static_cast<std::size_t>(layer)).split, x_dev, rows, row_offset, sizes, stream);
 }
 
 void HessianCapture::record_shared_gate_up(int layer, const __nv_bfloat16* x_dev, int rows, int row_offset,
                                            const std::array<int, 3>& sizes, cudaStream_t stream) {
-  record_dense(dense_idx_.at(static_cast<std::size_t>(layer)).shared_gu, cfg_.model_cfg.hidden, x_dev, rows, row_offset,
-               sizes, "mlp.shared_gate_up_proj", stream);
+  record_dense(layer, layer_dense_.at(static_cast<std::size_t>(layer)).shared_gu, x_dev, rows, row_offset, sizes,
+               stream);
 }
 
 void HessianCapture::record_shared_down(int layer, const __nv_bfloat16* x_dev, int rows, int row_offset,
                                         const std::array<int, 3>& sizes, cudaStream_t stream) {
-  record_dense(dense_idx_.at(static_cast<std::size_t>(layer)).shared_dn, cfg_.model_cfg.shared_intermediate, x_dev,
-               rows, row_offset, sizes, "mlp.shared_down_proj", stream);
+  record_dense(layer, layer_dense_.at(static_cast<std::size_t>(layer)).shared_dn, x_dev, rows, row_offset, sizes,
+               stream);
+}
+
+void HessianCapture::record_modality_gate_up(int layer, const __nv_bfloat16* x_dev, int rows, int row_offset,
+                                             const std::array<int, 3>& sizes, cudaStream_t stream) {
+  record_dense(layer, layer_dense_.at(static_cast<std::size_t>(layer)).modality_gu, x_dev, rows, row_offset, sizes,
+               stream);
+}
+
+void HessianCapture::record_modality_down(int layer, const __nv_bfloat16* x_dev, int rows, int row_offset,
+                                          const std::array<int, 3>& sizes, cudaStream_t stream) {
+  record_dense(layer, layer_dense_.at(static_cast<std::size_t>(layer)).modality_dn, x_dev, rows, row_offset, sizes,
+               stream);
 }
 
 void HessianCapture::record_merge(int layer, const __nv_bfloat16* x_dev, int rows, int row_offset,
                                   const std::array<int, 3>& sizes, cudaStream_t stream) {
-  record_dense(dense_idx_.at(static_cast<std::size_t>(layer)).merge, cfg_.model_cfg.split_merge_intermediate, x_dev,
-               rows, row_offset, sizes, "mlp.merge_linear", stream);
+  record_dense(layer, layer_dense_.at(static_cast<std::size_t>(layer)).merge, x_dev, rows, row_offset, sizes, stream);
 }
 
 int HessianCapture::moe_w13_index(int layer, int head) const noexcept {
@@ -257,26 +373,75 @@ int HessianCapture::moe_w2_index(int layer, int head) const noexcept {
 
 void HessianCapture::record_moe_w13(int layer, int head, const __nv_bfloat16* x_dev, int rows, cudaStream_t stream) {
   if (!active_ || !moe_cap_ || rows <= 0 || x_dev == nullptr) return;
+  const gpu::DeviceGuard dg(cfg_.device);
   const int idx = moe_w13_index(layer, head);
   if (idx < 0) return;
   const int dim = cfg_.model_cfg.moe_d_head();
-  check_finite(x_dev, static_cast<std::size_t>(rows) * static_cast<std::size_t>(dim), "moe.W_gate_up", stream);
+  check_finite_async(x_dev, static_cast<std::size_t>(rows) * static_cast<std::size_t>(dim), stream);
   const std::array<mh::GroupSpan, 1> span = {mh::GroupSpan{.begin = 0, .end = rows, .group = 0}};
   moe_cap_->record_spans(idx, x_dev, rows, 0, span, stream);
 }
 
 void HessianCapture::record_moe_w2(int layer, int head, const __nv_bfloat16* x_dev, int rows, cudaStream_t stream) {
   if (!active_ || !moe_cap_ || rows <= 0 || x_dev == nullptr) return;
+  const gpu::DeviceGuard dg(cfg_.device);
   const int idx = moe_w2_index(layer, head);
   if (idx < 0) return;
   const int dim = cfg_.model_cfg.expert_intermediate;
-  check_finite(x_dev, static_cast<std::size_t>(rows) * static_cast<std::size_t>(dim), "moe.W_down", stream);
+  check_finite_async(x_dev, static_cast<std::size_t>(rows) * static_cast<std::size_t>(dim), stream);
   const std::array<mh::GroupSpan, 1> span = {mh::GroupSpan{.begin = 0, .end = rows, .group = 0}};
   moe_cap_->record_spans(idx, x_dev, rows, 0, span, stream);
 }
 
-void HessianCapture::flush_layer(cudaStream_t stream) {
-  if (dense_cap_) dense_cap_->flush_pending(stream);
+void HessianCapture::flush_dense_layer(int layer, cudaStream_t stream) {
+  LayerDenseSlots& ld = layer_dense_.at(static_cast<std::size_t>(layer));
+  std::size_t active_floats = 0u;
+  bool any_recorded = false;
+  for (const DenseSlot& ds : ld.slots) {
+    if (ds.tokens[0] > 0u || ds.tokens[1] > 0u) any_recorded = true;
+    active_floats = std::max(active_floats, ds.dev_off_floats[1] + static_cast<std::size_t>(ds.nblk) * ds.tri_len);
+  }
+  if (!any_recorded || active_floats == 0u) return;
+
+  CUDA_CHECK(cudaMemcpyAsync(h_layer_tri_.data(), d_layer_tri_, active_floats * sizeof(float), cudaMemcpyDeviceToHost,
+                             stream));
+  gpu::sync_download(stream);
+
+  for (DenseSlot& ds : ld.slots) {
+    const std::size_t group_floats = static_cast<std::size_t>(ds.nblk) * ds.tri_len;
+    for (int g = 0; g < 2; ++g) {
+      const std::uint64_t tok = ds.tokens[static_cast<std::size_t>(g)];
+      if (tok == 0u) continue;
+      const fs::path dst =
+          cfg_.out_dir / "dense" / k_av_group_names[static_cast<std::size_t>(g)] /
+          std::format("layer_{:02d}_{}.safetensors", layer, ds.tag);
+      const std::vector<std::int64_t> block_tokens(static_cast<std::size_t>(ds.nblk), static_cast<std::int64_t>(tok));
+      const std::vector<std::pair<std::string, std::string>> md = {
+          {"family", "magi2"},
+          {"schema", "H_tri"},
+          {"layout", "convrot_block_diag"},
+          {"layer", std::to_string(layer)},
+          {"projection", ds.tag},
+          {"group", k_av_group_names[static_cast<std::size_t>(g)]},
+          {"dim", std::to_string(ds.dim)},
+          {"block_size", std::to_string(ds.blk)},
+          {"checkpoint_hash", cfg_.checkpoint_hash},
+      };
+      merge_and_write_htri(
+          dst, ds.nblk, ds.tri_len,
+          std::span<const float>(h_layer_tri_.data() + ds.dev_off_floats[static_cast<std::size_t>(g)], group_floats),
+          false, block_tokens, md);
+      ds.tokens[static_cast<std::size_t>(g)] = 0u;
+    }
+  }
+}
+
+void HessianCapture::flush_layer(int layer, cudaStream_t stream) {
+  const gpu::DeviceGuard dg(cfg_.device);
+  verify_and_reset_finite(stream);
+  if (layer >= 0 && layer < cfg_.model_cfg.num_layers) {
+    flush_dense_layer(layer, stream);
+  }
   if (moe_cap_) moe_cap_->flush_pending(stream);
 }
 
@@ -311,22 +476,6 @@ void HessianCapture::export_moe_htri() {
       tokens[static_cast<std::size_t>(h)] = static_cast<std::int64_t>(it->second.tokens);
     }
 
-    const std::vector<std::pair<std::string, TensorView>> views = {
-        {"H_tri",
-         TensorView{
-             .dtype = Dtype::f32,
-             .shape = {static_cast<std::int64_t>(heads), static_cast<std::int64_t>(tri_len)},
-             .data = reinterpret_cast<const std::byte*>(stacked.data()),
-             .bytes = stacked.size() * sizeof(float),
-         }},
-        {"tokens",
-         TensorView{
-             .dtype = Dtype::i64,
-             .shape = {static_cast<std::int64_t>(heads)},
-             .data = reinterpret_cast<const std::byte*>(tokens.data()),
-             .bytes = tokens.size() * sizeof(std::int64_t),
-         }},
-    };
     const std::vector<std::pair<std::string, std::string>> md = {
         {"family", "magi2"},
         {"schema", "H_tri"},
@@ -336,18 +485,27 @@ void HessianCapture::export_moe_htri() {
         {"checkpoint_hash", cfg_.checkpoint_hash},
     };
     const fs::path dst = cfg_.out_dir / std::format("layer_{:02d}_{}.safetensors", l, tag);
-    write_safetensors(dst, views, md);
+    merge_and_write_htri(dst, heads, tri_len, stacked, true, tokens, md);
   };
 
   for (int l = mc.moe_first_layer; l <= mc.moe_last_layer; ++l) {
     write_layer_mat(l, "w13", d_head, tri_w13);
     write_layer_mat(l, "w2", d_exp, tri_w2);
+    fs::remove(moe_group_dir / std::format("block_{:02d}.bin", l), ec);
   }
   fs::remove_all(cfg_.out_dir / ".moe_stage", ec);
 }
 
 void HessianCapture::write_manifest() {
   const Config& mc = cfg_.model_cfg;
+  int prior_clips = 0;
+  std::error_code ec;
+  const fs::path mpath = cfg_.out_dir / "manifest.json";
+  if (fs::is_regular_file(mpath, ec) && !ec) {
+    const nlohmann::json prev = parse::json_checked(os::read_file_bounded(mpath, std::size_t(4) << 20, "manifest.json"));
+    prior_clips = prev.value("clips", 0);
+  }
+
   nlohmann::ordered_json moe_files = nlohmann::ordered_json::array();
   if (mc.moe_experts > 0 && mc.moe_last_layer >= mc.moe_first_layer) {
     for (int l = mc.moe_first_layer; l <= mc.moe_last_layer; ++l) {
@@ -355,10 +513,25 @@ void HessianCapture::write_manifest() {
       moe_files.push_back(std::format("layer_{:02d}_w2.safetensors", l));
     }
   }
+  nlohmann::ordered_json dense_files = nlohmann::ordered_json::array();
+  for (int l = 0; l < mc.num_layers; ++l) {
+    for (const DenseSlot& ds : layer_dense_[static_cast<std::size_t>(l)].slots) {
+      for (const char* gname : k_av_group_names) {
+        const fs::path rel = fs::path("dense") / gname / std::format("layer_{:02d}_{}.safetensors", l, ds.tag);
+        if (fs::is_regular_file(cfg_.out_dir / rel, ec) && !ec) {
+          dense_files.push_back(parse::utf8_from_path(rel));
+        }
+      }
+    }
+  }
+
   nlohmann::ordered_json j = {
       {"family", "magi2"},
       {"schema", "H_tri"},
+      {"dense_layout", "convrot_block_diag"},
+      {"convrot_block_size", k_convrot_hessian_block},
       {"checkpoint_hash", cfg_.checkpoint_hash},
+      {"clips", prior_clips + 1},
       {"num_layers", mc.num_layers},
       {"moe_first_layer", mc.moe_first_layer},
       {"moe_last_layer", mc.moe_last_layer},
@@ -367,6 +540,7 @@ void HessianCapture::write_manifest() {
       {"expert_intermediate", mc.expert_intermediate},
       {"captured_steps", recorded_steps_},
       {"dense_dir", "dense"},
+      {"dense_files", std::move(dense_files)},
       {"moe_files", std::move(moe_files)},
       {"provenance",
        {
@@ -376,12 +550,16 @@ void HessianCapture::write_manifest() {
            {"dataset_rev", cfg_.provenance.dataset_rev},
        }},
   };
-  write_bytes_atomic(cfg_.out_dir / "manifest.json", j.dump(2) + "\n");
+  write_bytes_atomic(mpath, j.dump(2) + "\n");
 }
 
 void HessianCapture::finalize(cudaStream_t stream) {
   if (finalized_) return;
-  if (dense_cap_) dense_cap_->finalize(stream);
+  const gpu::DeviceGuard dg(cfg_.device);
+  verify_and_reset_finite(stream);
+  for (int l = 0; l < cfg_.model_cfg.num_layers; ++l) {
+    flush_dense_layer(l, stream);
+  }
   if (moe_cap_) moe_cap_->finalize(stream);
   export_moe_htri();
   write_manifest();

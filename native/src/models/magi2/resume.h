@@ -32,6 +32,7 @@ struct ResumeExpectation {
   std::string checkpoint_hash;
   int total_steps = 0;
   model::Sampler sampler = model::Sampler::euler;
+  std::int64_t seed = 0;
   float shift_v = 7.0f;
   float shift_a = 3.0f;
   float fps = 25.0f;
@@ -43,6 +44,8 @@ struct ResumeExpectation {
   int lat_w = 0;
   int n_audio = 0;
   int aud_channels = 64;
+  std::vector<float> expected_video_ts;
+  std::vector<float> expected_audio_ts;
 };
 
 struct ResumeState {

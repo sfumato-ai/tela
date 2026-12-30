@@ -30,6 +30,7 @@ struct VelocityEval {
   float sigma_a = 0.0f;
   int step = 0;
   int total_steps = 0;
+  bool is_substep = false;
   EvalBranch branch = EvalBranch::cond;
   std::uint64_t skip_layer_mask = 0;
 };

@@ -64,6 +64,7 @@ __global__ void accum_sum_sq_f64_kernel(const __nv_bfloat16* __restrict__ x, dou
   sum_sq[col] += acc;
 }
 
+template <bool Accum = false>
 __global__ void pack_upper_tri_chunk_kernel(const float* __restrict__ gram, float* __restrict__ dst, int dim,
                                             int row_begin, int row_end, std::size_t base_offset) {
   const int r = row_begin + blockIdx.x;
@@ -74,7 +75,11 @@ __global__ void pack_upper_tri_chunk_kernel(const float* __restrict__ gram, floa
     const int col = r + c;
     const float v = (r == col) ? gram[std::size_t(r) * dim + col]
                                : 0.5f * (gram[std::size_t(r) * dim + col] + gram[std::size_t(col) * dim + r]);
-    dst[row_off + c] = v;
+    if constexpr (Accum) {
+      dst[row_off + c] += v;
+    } else {
+      dst[row_off + c] = v;
+    }
   }
 }
 
@@ -148,7 +153,8 @@ TriChunk next_upper_tri_chunk(int r, int dim, std::size_t max_elems) {
 }
 
 void launch_gram_gemm(const __nv_bfloat16* x_dev, float* gram_dev, int dim, int rows, float beta, void* ws,
-                      std::size_t ws_bytes, cudaStream_t stream) {
+                      std::size_t ws_bytes, cudaStream_t stream, int ld_in = 0) {
+  const int ld = (ld_in > 0) ? ld_in : dim;
   linear::dense_gemm(linear::DenseGemm{.w = x_dev,
                                        .x = x_dev,
                                        .y = gram_dev,
@@ -158,13 +164,13 @@ void launch_gram_gemm(const __nv_bfloat16* x_dev, float* gram_dev, int dim, int 
                                        .ab_type = CUDA_R_16BF,
                                        .cd_type = CUDA_R_32F,
                                        .compute = CUBLAS_COMPUTE_32F,
-                                       .ldx = dim,
+                                       .ldx = ld,
                                        .ldy = dim,
                                        .alpha = 1.0f,
                                        .beta = beta,
                                        .workspace = ws,
                                        .workspace_bytes = ws_bytes,
-                                       .ldw = dim,
+                                       .ldw = ld,
                                        .trans_w = false,
                                        .trans_x = true},
                      stream);
@@ -210,6 +216,30 @@ std::vector<float> load_upper_tri(const std::filesystem::path& dir, const Loaded
 void unpack_upper_tri_f64_dev(const float* tri_dev, double* full_dev, int dim, cudaStream_t stream) {
   if (!tri_dev || !full_dev || dim <= 0) throw std::invalid_argument("unpack_upper_tri_f64_dev: invalid args");
   unpack_upper_tri_kernel<double><<<dim, k_threads, 0, stream>>>(tri_dev, full_dev, dim);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void block_diag_gram_upper_tri(const __nv_bfloat16* x_dev, int rows, int dim, int block_size, float* gram_ws_dev,
+                               float* tri_out_dev, void* blas_ws, std::size_t blas_ws_bytes, bool accumulate,
+                               cudaStream_t stream) {
+  if (rows <= 0) return;
+  TELA_CHECK(x_dev != nullptr && gram_ws_dev != nullptr && tri_out_dev != nullptr,
+             "hessian::block_diag_gram_upper_tri: null pointer");
+  TELA_CHECK(dim > 0 && block_size > 0, "hessian::block_diag_gram_upper_tri: invalid dims");
+  const int blk = std::min(dim, block_size);
+  TELA_CHECK((dim % blk) == 0, "hessian::block_diag_gram_upper_tri: dim must be divisible by block size");
+  const int nblk = dim / blk;
+  const std::size_t tri_len = upper_tri_elems(blk);
+  for (int b = 0; b < nblk; ++b) {
+    launch_gram_gemm(x_dev + std::size_t(b) * std::size_t(blk), gram_ws_dev, blk, rows, 0.0f, blas_ws, blas_ws_bytes,
+                     stream, dim);
+    float* dst = tri_out_dev + std::size_t(b) * tri_len;
+    if (accumulate) {
+      pack_upper_tri_chunk_kernel<true><<<blk, k_threads, 0, stream>>>(gram_ws_dev, dst, blk, 0, blk, 0u);
+    } else {
+      pack_upper_tri_chunk_kernel<false><<<blk, k_threads, 0, stream>>>(gram_ws_dev, dst, blk, 0, blk, 0u);
+    }
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

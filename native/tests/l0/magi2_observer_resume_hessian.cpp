@@ -48,6 +48,21 @@ using namespace tela::models::magi2;
 namespace fs = std::filesystem;
 using check::require;
 
+std::vector<float> unpack_upper_tri_f32_test(std::span<const float> packed, int dim) {
+  const auto n = static_cast<std::size_t>(dim);
+  require(dim > 0 && packed.size() == packed_upper_tri_elems(dim), "unpack_upper_tri_f32_test: size mismatch");
+  std::vector<float> full(n * n, 0.0f);
+  std::size_t off = 0u;
+  for (std::size_t r = 0u; r < n; ++r) {
+    for (std::size_t c = r; c < n; ++c) {
+      const float v = packed[off++];
+      full[r * n + c] = v;
+      full[c * n + r] = v;
+    }
+  }
+  return full;
+}
+
 Config make_mini_dit_config() {
   Config c{};
   c.num_layers = 4;
@@ -510,6 +525,40 @@ void test_observer_lifecycle_early_stop_abort_and_throw(const fs::path& dir, con
               "throw in on_step_x0 must leave 0 orphan .tmp files");
     }
 
+    // 5. CUDA Graph replay + StepObserver (early_stop & abort) safety!
+    h.dit.set_cuda_graph(plan::CudaGraph::on);
+    {
+      EarlyStopObs graph_obs{};
+      graph_obs.stage = &h.stage;
+      graph_obs.vid_elems = h.vid_elems;
+      graph_obs.aud_elems = h.aud_elems;
+      h.stage.upload(h.d_vid, h.init_vid_h.data(), h.vid_elems * sizeof(float), stream);
+      h.stage.upload(h.d_aud, h.init_aud_h.data(), h.aud_elems * sizeof(float), stream);
+      h.dit.set_observer(&graph_obs);
+      run_sampling_loop(h.make_req(model::Sampler::euler, 4, &graph_obs), h.sampler_arena, eval_fn, noop_step, stream);
+      h.dit.set_observer(nullptr);
+      require(graph_obs.steps_seen == 2, "CUDA Graph early_stop at step 2 must execute 2 steps");
+      require(h.dit.graph_captures() >= 1 && h.dit.graph_replays() >= 1,
+              "CUDA Graph must capture and replay safely with StepObserver attached");
+      std::vector<float> gv(h.vid_elems), ga(h.aud_elems);
+      h.stage.download(gv.data(), h.d_vid, h.vid_elems * sizeof(float), stream);
+      h.stage.download(ga.data(), h.d_aud, h.aud_elems * sizeof(float), stream);
+      require(gv == graph_obs.captured_x0_v && ga == graph_obs.captured_x0_a,
+              "CUDA Graph early_stop must commit step-2 x0 bit-exact");
+
+      h.dit.set_observer(&abort_obs);
+      bool graph_aborted = false;
+      try {
+        run_sampling_loop(h.make_req(model::Sampler::euler, 4, &abort_obs), h.sampler_arena, eval_fn, noop_step,
+                          stream);
+      } catch (const model::CancelledError&) {
+        graph_aborted = true;
+      }
+      h.dit.set_observer(nullptr);
+      require(graph_aborted, "CUDA Graph StepAction::abort must throw CancelledError");
+    }
+    h.dit.set_cuda_graph(plan::CudaGraph::off);
+
     h.release(stream);
   }
   vram_scope.check_clean("observer_lifecycle");
@@ -537,8 +586,8 @@ void test_bit_exact_resume_roundtrip(const fs::path& dir, const gpu::Profile& pr
       h.stage.download(ref_v.data(), h.d_vid, h.vid_elems * sizeof(float), stream);
       h.stage.download(ref_a.data(), h.d_aud, h.aud_elems * sizeof(float), stream);
 
-      // Pause after step 2 -> save atomic resume checkpoint -> abort
-      const fs::path ckpt_file = dir / ("resume_" + sname + "_step02.safetensors");
+      // Pause after step 2 -> save atomic resume checkpoint into a non-existent nested dir -> abort
+      const fs::path ckpt_file = dir / ("auto_resume_dir_" + sname) / "step_02.safetensors";
       struct SaveAt2Obs final : public model::StepObserver {
         fs::path path;
         std::string ckpt_hash;
@@ -599,10 +648,12 @@ void test_bit_exact_resume_roundtrip(const fs::path& dir, const gpu::Profile& pr
       require(paused && fs::is_regular_file(ckpt_file), "pause-at-step-2 checkpoint must be saved cleanly");
 
       // Load, validate, and resume steps 2..4!
+      const Schedule sched4 = build_schedule(4, {}, 7.0f, 3.0f, 1.0f);
       ResumeExpectation rexp{};
       rexp.checkpoint_hash = h.ckpt_hash;
       rexp.total_steps = 4;
       rexp.sampler = sampler;
+      rexp.seed = 42;
       rexp.shift_v = 7.0f;
       rexp.shift_a = 3.0f;
       rexp.fps = 25.0f;
@@ -614,6 +665,8 @@ void test_bit_exact_resume_roundtrip(const fs::path& dir, const gpu::Profile& pr
       rexp.lat_w = h.lat_w;
       rexp.n_audio = h.n_audio;
       rexp.aud_channels = h.cfg.audio_in_channels;
+      rexp.expected_video_ts = sched4.video_ts;
+      rexp.expected_audio_ts = sched4.audio_ts;
       const ResumeState rs = load_step_checkpoint(ckpt_file, rexp);
       require(rs.meta.step == 2, "resumed step must equal 2");
 
@@ -694,8 +747,30 @@ void test_hessian_fp64_oracle_and_kill_proofs(const fs::path& dir, const gpu::Pr
       return g;
     };
 
+    auto gram_block_f64_ref = [](const std::vector<__nv_bfloat16>& x, int row_begin, int row_end, int dim,
+                                 int blk_idx, int blk_dim) {
+      const int rows = row_end - row_begin;
+      std::vector<double> g(static_cast<std::size_t>(blk_dim) * static_cast<std::size_t>(blk_dim), 0.0);
+      if (rows <= 0) return g;
+      const int col_off = blk_idx * blk_dim;
+      for (int r = row_begin; r < row_end; ++r) {
+        for (int i = 0; i < blk_dim; ++i) {
+          const double xi = static_cast<double>(__bfloat162float(x[static_cast<std::size_t>(r) * dim + col_off + i]));
+          for (int j = 0; j < blk_dim; ++j) {
+            const double xj = static_cast<double>(__bfloat162float(x[static_cast<std::size_t>(r) * dim + col_off + j]));
+            g[static_cast<std::size_t>(i) * blk_dim + j] += xi * xj;
+          }
+        }
+      }
+      const double inv_n = 1.0 / static_cast<double>(rows);
+      for (double& v : g) v *= inv_n;
+      return g;
+    };
+
     std::vector<__nv_bfloat16> x_qkv_base = make_bf16_vec(std::size_t(s_tot) * d_qkv, 1001, 0.8f);
+    std::vector<__nv_bfloat16> x_qkv_clip2 = make_bf16_vec(std::size_t(s_tot) * d_qkv, 1501, 0.8f);
     std::vector<__nv_bfloat16> x_moe_h0 = make_bf16_vec(std::size_t(8) * d_head, 2001, 0.7f);
+    std::vector<__nv_bfloat16> x_moe_h0_clip2 = make_bf16_vec(std::size_t(8) * d_head, 2501, 0.7f);
     std::vector<__nv_bfloat16> x_moe_w2_h0 = make_bf16_vec(std::size_t(12) * d_exp, 3001, 0.6f);
 
     Arena dev;
@@ -712,14 +787,15 @@ void test_hessian_fp64_oracle_and_kill_proofs(const fs::path& dir, const gpu::Pr
     auto run_direct_capture = [&](const fs::path& out_dir, const std::vector<__nv_bfloat16>& x_qkv,
                                   const std::vector<__nv_bfloat16>& x_h0, const std::vector<__nv_bfloat16>& x_w2_h0) {
       HessianCaptureConfig hcfg{};
+      hcfg.device = 0;
       hcfg.out_dir = out_dir;
       hcfg.model_cfg = cfg;
       hcfg.checkpoint_hash = fake_hash;
       hcfg.capture_steps = {0};
-      hcfg.provenance = {.dataset_repo = "sfumato-ai/tela-calibration-suite",
-                         .family_path = "families/magi2",
+      hcfg.provenance = {.dataset_repo = std::string(k_calib_dataset_repo),
+                         .family_path = std::string(k_calib_family_path),
                          .manifest_sha256 = "deadbeef",
-                         .dataset_rev = "4e813d19c7c54674d7aa37dc80933f427682aae0"};
+                         .dataset_rev = std::string(k_calib_dataset_rev)};
       HessianCapture cap(hcfg);
       require(cap.vram_bytes() < (std::size_t(512) << 20), "HessianCapture VRAM must stay strictly < 512 MiB");
       cap.begin_step(0);
@@ -729,31 +805,35 @@ void test_hessian_fp64_oracle_and_kill_proofs(const fs::path& dir, const gpu::Pr
       stage.upload(d_w2_buf, x_w2_h0.data(), w2_b, stream);
 
       cap.record_qkv(0, d_qkv_buf, s_tot, 0, sizes, stream);
-      cap.flush_layer(stream);
+      cap.flush_layer(0, stream);
       cap.record_moe_w13(1, 0, d_h0_buf, 8, stream);
       cap.record_moe_w2(1, 0, d_w2_buf, 12, stream);
       // Head 1 intentionally receives 0 tokens -> must remain exact 0.0f with zero NaN!
       cap.record_moe_w13(1, 1, d_h0_buf, 0, stream);
       cap.record_moe_w2(1, 1, d_w2_buf, 0, stream);
-      cap.flush_layer(stream);
+      cap.flush_layer(1, stream);
       cap.finalize(stream);
     };
 
     const fs::path base_dir = dir / "hess_direct_base";
     run_direct_capture(base_dir, x_qkv_base, x_moe_h0, x_moe_w2_h0);
 
-    // Check FP64 Gram parity, symmetry, PSD on video QKV, audio QKV, MoE w13 head 0, MoE w2 head 0, and 0-token head 1!
-    const auto load_dense_tri = [](const fs::path& gdir, std::string_view layer_name) {
-      const auto entries = model::hessian::read_manifest(gdir);
-      for (const auto& e : entries) {
-        if (e.name == layer_name) return model::hessian::load_upper_tri(gdir, e);
-      }
-      throw std::runtime_error("missing layer in dense manifest: " + std::string(layer_name));
+    auto load_htri = [](const fs::path& st_path) -> std::pair<std::vector<float>, std::vector<std::int64_t>> {
+      const Safetensors st(st_path);
+      const TensorView& tv = st.at("H_tri");
+      const TensorView& tk = st.at("tokens");
+      require(tv.dtype == Dtype::f32 && tv.shape.size() == 2, "H_tri must be 2D F32");
+      require(tk.dtype == Dtype::i64 && tk.shape.size() == 1 && tk.shape[0] == tv.shape[0], "tokens must match H_tri");
+      std::vector<float> h(tv.bytes / sizeof(float));
+      std::vector<std::int64_t> t(tk.bytes / sizeof(std::int64_t));
+      std::memcpy(h.data(), tv.data, tv.bytes);
+      std::memcpy(t.data(), tk.data, tk.bytes);
+      return {std::move(h), std::move(t)};
     };
 
-    auto verify_gram_oracle = [](const std::vector<float>& tri, const std::vector<double>& ref, int dim,
+    auto verify_gram_oracle = [](std::span<const float> tri, const std::vector<double>& ref, int dim,
                                  const char* label) {
-      const std::vector<float> full = unpack_upper_tri_f32(tri, dim);
+      const std::vector<float> full = unpack_upper_tri_f32_test(tri, dim);
       double diff2 = 0.0, ref2 = 0.0;
       for (int r = 0; r < dim; ++r) {
         for (int c = 0; c < dim; ++c) {
@@ -771,36 +851,67 @@ void test_hessian_fp64_oracle_and_kill_proofs(const fs::path& dir, const gpu::Pr
       require(damp_and_cholesky_f64(psd_copy, dim, 0.0, 1e-6), std::string(label) + ": Hessian failed PSD Cholesky");
     };
 
-    const std::vector<float> vid_tri_base = load_dense_tri(base_dir / "dense" / "video", "block.layers.0.attention.linear_qkv");
-    const std::vector<float> aud_tri_base = load_dense_tri(base_dir / "dense" / "audio", "block.layers.0.attention.linear_qkv");
-    verify_gram_oracle(vid_tri_base, gram_f64_ref(x_qkv_base, 0, n_vid, d_qkv), d_qkv, "qkv.video");
-    verify_gram_oracle(aud_tri_base, gram_f64_ref(x_qkv_base, n_vid, n_vid + n_aud, d_qkv), d_qkv, "qkv.audio");
+    const int qkv_blk = std::min(d_qkv, k_convrot_hessian_block);
+    const int qkv_nblk = d_qkv / qkv_blk;
+    const std::size_t qkv_tri_len = packed_upper_tri_elems(qkv_blk);
+    const auto [vid_tri_base, vid_tok_base] = load_htri(base_dir / "dense" / "video" / "layer_00_qkv.safetensors");
+    const auto [aud_tri_base, aud_tok_base] = load_htri(base_dir / "dense" / "audio" / "layer_00_qkv.safetensors");
+    require(vid_tok_base.size() == static_cast<std::size_t>(qkv_nblk) && vid_tok_base[0] == n_vid, "qkv.video tokens");
+    require(aud_tok_base.size() == static_cast<std::size_t>(qkv_nblk) && aud_tok_base[0] == n_aud, "qkv.audio tokens");
+    for (int b = 0; b < qkv_nblk; ++b) {
+      verify_gram_oracle(std::span<const float>(vid_tri_base.data() + std::size_t(b) * qkv_tri_len, qkv_tri_len),
+                         gram_block_f64_ref(x_qkv_base, 0, n_vid, d_qkv, b, qkv_blk), qkv_blk, "qkv.video.blk");
+      verify_gram_oracle(std::span<const float>(aud_tri_base.data() + std::size_t(b) * qkv_tri_len, qkv_tri_len),
+                         gram_block_f64_ref(x_qkv_base, n_vid, n_vid + n_aud, d_qkv, b, qkv_blk), qkv_blk,
+                         "qkv.audio.blk");
+    }
 
     {
-      const Safetensors st_w13(base_dir / "layer_01_w13.safetensors");
-      const TensorView& tv = st_w13.at("H_tri");
+      const auto [w13_tri, w13_tok] = load_htri(base_dir / "layer_01_w13.safetensors");
       const std::size_t tri_len = packed_upper_tri_elems(d_head);
-      require(tv.dtype == Dtype::f32 && tv.shape.size() == 2 && tv.shape[0] == cfg.moe_heads &&
-                  tv.shape[1] == static_cast<std::int64_t>(tri_len),
-              "layer_01_w13 H_tri shape mismatch");
-      const auto* ptr = reinterpret_cast<const float*>(tv.data);
-      const std::vector<float> h0_tri(ptr, ptr + tri_len);
-      const std::vector<float> h1_tri(ptr + tri_len, ptr + 2 * tri_len);
-      verify_gram_oracle(h0_tri, gram_f64_ref(x_moe_h0, 0, 8, d_head), d_head, "moe.layer1.w13.h0");
-      for (float v : h1_tri) require(v == 0.0f, "0-token MoE head must be exact zero without NaN");
+      require(w13_tok[0] == 8 && w13_tok[1] == 0, "layer_01_w13 token counts mismatch");
+      verify_gram_oracle(std::span<const float>(w13_tri.data(), tri_len), gram_f64_ref(x_moe_h0, 0, 8, d_head), d_head,
+                         "moe.layer1.w13.h0");
+      for (std::size_t i = 0; i < tri_len; ++i) {
+        require(w13_tri[tri_len + i] == 0.0f, "0-token MoE head must be exact zero without NaN");
+      }
     }
     {
-      const Safetensors st_w2(base_dir / "layer_01_w2.safetensors");
-      const TensorView& tv = st_w2.at("H_tri");
+      const auto [w2_tri, w2_tok] = load_htri(base_dir / "layer_01_w2.safetensors");
       const std::size_t tri_len = packed_upper_tri_elems(d_exp);
-      require(tv.dtype == Dtype::f32 && tv.shape.size() == 2 && tv.shape[0] == cfg.moe_heads &&
-                  tv.shape[1] == static_cast<std::int64_t>(tri_len),
-              "layer_01_w2 H_tri shape mismatch");
-      const auto* ptr = reinterpret_cast<const float*>(tv.data);
-      const std::vector<float> h0_tri(ptr, ptr + tri_len);
-      const std::vector<float> h1_tri(ptr + tri_len, ptr + 2 * tri_len);
-      verify_gram_oracle(h0_tri, gram_f64_ref(x_moe_w2_h0, 0, 12, d_exp), d_exp, "moe.layer1.w2.h0");
-      for (float v : h1_tri) require(v == 0.0f, "0-token MoE w2 head must be exact zero without NaN");
+      require(w2_tok[0] == 12 && w2_tok[1] == 0, "layer_01_w2 token counts mismatch");
+      verify_gram_oracle(std::span<const float>(w2_tri.data(), tri_len), gram_f64_ref(x_moe_w2_h0, 0, 12, d_exp), d_exp,
+                         "moe.layer1.w2.h0");
+      for (std::size_t i = 0; i < tri_len; ++i) {
+        require(w2_tri[tri_len + i] == 0.0f, "0-token MoE w2 head must be exact zero without NaN");
+      }
+    }
+
+    // Multi-clip accumulation oracle (Clip 1 + Clip 2 into same validated dir -> exact weighted sum on BOTH dense & MoE!)
+    const fs::path multi_dir = dir / "hess_multi_clip";
+    run_direct_capture(multi_dir, x_qkv_base, x_moe_h0, x_moe_w2_h0);
+    run_direct_capture(multi_dir, x_qkv_clip2, x_moe_h0_clip2, x_moe_w2_h0);
+    {
+      std::vector<__nv_bfloat16> x_qkv_both;
+      x_qkv_both.insert(x_qkv_both.end(), x_qkv_base.begin(), x_qkv_base.begin() + std::ptrdiff_t(n_vid) * d_qkv);
+      x_qkv_both.insert(x_qkv_both.end(), x_qkv_clip2.begin(), x_qkv_clip2.begin() + std::ptrdiff_t(n_vid) * d_qkv);
+      const auto [vid_multi, vid_tok_m] = load_htri(multi_dir / "dense" / "video" / "layer_00_qkv.safetensors");
+      require(vid_tok_m[0] == 2 * n_vid, "multi-clip dense video token count must sum across clips");
+      for (int b = 0; b < qkv_nblk; ++b) {
+        verify_gram_oracle(std::span<const float>(vid_multi.data() + std::size_t(b) * qkv_tri_len, qkv_tri_len),
+                           gram_block_f64_ref(x_qkv_both, 0, 2 * n_vid, d_qkv, b, qkv_blk), qkv_blk,
+                           "multi_clip.qkv.video");
+      }
+      std::vector<__nv_bfloat16> x_h0_both = x_moe_h0;
+      x_h0_both.insert(x_h0_both.end(), x_moe_h0_clip2.begin(), x_moe_h0_clip2.end());
+      const auto [w13_multi, w13_tok_m] = load_htri(multi_dir / "layer_01_w13.safetensors");
+      const std::size_t tri_len = packed_upper_tri_elems(d_head);
+      require(w13_tok_m[0] == 16 && w13_tok_m[1] == 0, "multi-clip MoE w13 token count must sum across clips");
+      verify_gram_oracle(std::span<const float>(w13_multi.data(), tri_len), gram_f64_ref(x_h0_both, 0, 16, d_head),
+                         d_head, "multi_clip.moe.w13.h0");
+      std::ifstream mmf(multi_dir / "manifest.json");
+      const nlohmann::json mmj = nlohmann::json::parse(mmf);
+      require(mmj.at("clips") == 2, "multi-clip manifest clips count must equal 2");
     }
 
     // Video/audio non-contamination kill-proof: mutate audio rows 10x -> video max_abs == 0.0!
@@ -811,60 +922,91 @@ void test_hessian_fp64_oracle_and_kill_proofs(const fs::path& dir, const gpu::Pr
         x_qkv_mut_aud[static_cast<std::size_t>(r) * d_qkv + c] = __float2bfloat16_rn(v * 10.0f + 1.5f);
       }
     }
-    // Also mutate MoE head 0 -> head 1 must remain exact 0.0!
     std::vector<__nv_bfloat16> x_h0_mut = x_moe_h0;
     for (auto& v : x_h0_mut) v = __float2bfloat16_rn(__bfloat162float(v) * 5.0f - 0.3f);
 
     const fs::path mut_dir = dir / "hess_direct_mut_aud";
     run_direct_capture(mut_dir, x_qkv_mut_aud, x_h0_mut, x_moe_w2_h0);
-    const std::vector<float> vid_tri_mut = load_dense_tri(mut_dir / "dense" / "video", "block.layers.0.attention.linear_qkv");
-    const std::vector<float> aud_tri_mut = load_dense_tri(mut_dir / "dense" / "audio", "block.layers.0.attention.linear_qkv");
+    const auto [vid_tri_mut, vid_tok_mut] = load_htri(mut_dir / "dense" / "video" / "layer_00_qkv.safetensors");
+    const auto [aud_tri_mut, aud_tok_mut] = load_htri(mut_dir / "dense" / "audio" / "layer_00_qkv.safetensors");
+    (void)vid_tok_mut;
+    (void)aud_tok_mut;
     require(vid_tri_mut == vid_tri_base, "video Gram must have max_abs==0.0 when audio tokens are mutated");
     double aud_diff = 0.0;
-    for (std::size_t i = 0; i < aud_tri_base.size(); ++i) aud_diff = std::max(aud_diff, std::abs(double(aud_tri_mut[i]) - double(aud_tri_base[i])));
+    for (std::size_t i = 0; i < aud_tri_base.size(); ++i) {
+      aud_diff = std::max(aud_diff, std::abs(double(aud_tri_mut[i]) - double(aud_tri_base[i])));
+    }
     require(aud_diff > 1.0, "mutating audio tokens must change audio Gram");
     {
-      const Safetensors st_mut(mut_dir / "layer_01_w13.safetensors");
-      const TensorView& tv = st_mut.at("H_tri");
+      const auto [w13_mut, _] = load_htri(mut_dir / "layer_01_w13.safetensors");
       const std::size_t tri_len = packed_upper_tri_elems(d_head);
-      const auto* ptr = reinterpret_cast<const float*>(tv.data);
       for (std::size_t i = 0; i < tri_len; ++i) {
-        require(ptr[tri_len + i] == 0.0f, "mutating MoE head 0 must not contaminate head 1 (max_abs==0.0)");
+        require(w13_mut[tri_len + i] == 0.0f, "mutating MoE head 0 must not contaminate head 1 (max_abs==0.0)");
       }
     }
 
-    // NaN & Inf fail-fast kill-proof
+    // begin_step(-1) with empty capture_steps must stay inactive (uncond/SLG/substep guard!)
+    {
+      HessianCaptureConfig icfg{};
+      icfg.device = 0;
+      icfg.out_dir = dir / "hess_inactive_step";
+      icfg.model_cfg = cfg;
+      icfg.checkpoint_hash = fake_hash;
+      icfg.capture_steps = {};
+      HessianCapture icap(icfg);
+      icap.begin_step(-1);
+      require(!icap.is_recording_active(), "begin_step(-1) must deactivate recording even when capture_steps is empty");
+      icap.record_qkv(0, d_qkv_buf, s_tot, 0, sizes, stream);
+      icap.flush_layer(0, stream);
+      icap.finalize(stream);
+      require(!fs::exists(icfg.out_dir / "dense" / "video" / "layer_00_qkv.safetensors"),
+              "begin_step(-1) must record 0 dense tokens");
+    }
+
+    // NaN & Inf fail-fast kill-proof + RAII .moe_stage cleanup on throw!
     for (float bad_val : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
       std::vector<__nv_bfloat16> x_bad = x_moe_h0;
       x_bad[7] = __float2bfloat16_rn(bad_val);
       stage.upload(d_h0_buf, x_bad.data(), h0_b, stream);
-      HessianCaptureConfig bcfg{};
-      bcfg.out_dir = dir / (std::isnan(bad_val) ? "hess_nan_fail" : "hess_inf_fail");
-      bcfg.model_cfg = cfg;
-      bcfg.checkpoint_hash = fake_hash;
-      bcfg.capture_steps = {0};
-      HessianCapture bcap(bcfg);
-      bcap.begin_step(0);
-      const std::string err = check::error_of([&] { bcap.record_moe_w13(1, 0, d_h0_buf, 8, stream); });
-      require(!err.empty(), "NaN/Inf activation must throw fail-fast before Gram accumulation");
+      const fs::path bdir = dir / (std::isnan(bad_val) ? "hess_nan_fail" : "hess_inf_fail");
+      {
+        HessianCaptureConfig bcfg{};
+        bcfg.device = 0;
+        bcfg.out_dir = bdir;
+        bcfg.model_cfg = cfg;
+        bcfg.checkpoint_hash = fake_hash;
+        bcfg.capture_steps = {0};
+        HessianCapture bcap(bcfg);
+        bcap.begin_step(0);
+        const std::string err = check::error_of([&] {
+          bcap.record_moe_w13(1, 0, d_h0_buf, 8, stream);
+          bcap.flush_layer(1, stream);
+        });
+        require(!err.empty(), "NaN/Inf activation must throw fail-fast before Gram flush");
+      }
+      require(!fs::exists(bdir / ".moe_stage"),
+              "non-finalized HessianCapture destructor must clean up .moe_stage/ with 0 orphans");
+      require(!fs::exists(bdir / "layer_01_w13.safetensors"),
+              "NaN/Inf fail-fast must not commit corrupt H_tri files");
     }
 
     dev.release();
 
-    // 2. Full 2-step Dit::forward Hessian capture on mini 4-layer model (2 MM + 2 MoE) + manifest provenance check
+    // 2. Full 2-step Dit::forward Hessian capture on mini 4-layer model (2 MM + 2 MoE) + mm_down & modality_* coverage
     MiniHarness h;
     h.init(dir / "e2e_hess", profile, stream);
     const fs::path e2e_hdir = dir / "hess_e2e_4layer";
     {
       HessianCaptureConfig ecfg{};
+      ecfg.device = 0;
       ecfg.out_dir = e2e_hdir;
       ecfg.model_cfg = h.cfg;
       ecfg.checkpoint_hash = h.ckpt_hash;
       ecfg.capture_steps = {0, 1};
-      ecfg.provenance = {.dataset_repo = "sfumato-ai/tela-calibration-suite",
-                         .family_path = "families/magi2",
+      ecfg.provenance = {.dataset_repo = std::string(k_calib_dataset_repo),
+                         .family_path = std::string(k_calib_family_path),
                          .manifest_sha256 = "0123456789abcdef",
-                         .dataset_rev = "4e813d19c7c54674d7aa37dc80933f427682aae0"};
+                         .dataset_rev = std::string(k_calib_dataset_rev)};
       HessianCapture hcap(ecfg);
       require(hcap.vram_bytes() < (std::size_t(512) << 20), "E2E Hessian capture VRAM must be < 512 MiB");
       h.dit.set_hessian_capture(&hcap);
@@ -879,7 +1021,7 @@ void test_hessian_fp64_oracle_and_kill_proofs(const fs::path& dir, const gpu::Pr
     }
     h.release(stream);
 
-    // Verify all 4 MoE H_tri files + manifest provenance + dense video/audio dirs exist and are valid!
+    // Verify all 4 MoE H_tri files + dense mm_down & modality_{gate_up,down} files + manifest provenance!
     for (int l : {1, 2}) {
       for (const char* tag : {"w13", "w2"}) {
         const fs::path p = e2e_hdir / (std::string("layer_0") + std::to_string(l) + "_" + tag + ".safetensors");
@@ -893,35 +1035,45 @@ void test_hessian_fp64_oracle_and_kill_proofs(const fs::path& dir, const gpu::Pr
                 "E2E H_tri shape mismatch for " + p.filename().string());
         const auto* ptr = reinterpret_cast<const float*>(tv.data);
         for (int hd = 0; hd < h.cfg.moe_heads; ++hd) {
-          const std::vector<float> full = unpack_upper_tri_f32(std::span<const float>(ptr + hd * tri_len, tri_len), dim);
+          const std::vector<float> full =
+              unpack_upper_tri_f32_test(std::span<const float>(ptr + hd * tri_len, tri_len), dim);
           std::vector<double> psd(full.begin(), full.end());
           require(damp_and_cholesky_f64(psd, dim, 0.0, 1e-6), "E2E MoE H_tri failed PSD check");
         }
       }
     }
+    for (const char* grp : {"video", "audio"}) {
+      require(fs::is_regular_file(e2e_hdir / "dense" / grp / "layer_00_mm_down.safetensors"),
+              "missing dense mm_down ConvRot H_tri");
+      require(fs::is_regular_file(e2e_hdir / "dense" / grp / "layer_03_mm_down.safetensors"),
+              "missing dense layer_03 mm_down ConvRot H_tri");
+      require(fs::is_regular_file(e2e_hdir / "dense" / grp / "layer_01_modality_gate_up.safetensors"),
+              "missing dense modality_gate_up ConvRot H_tri");
+      require(fs::is_regular_file(e2e_hdir / "dense" / grp / "layer_01_modality_down.safetensors"),
+              "missing dense modality_down ConvRot H_tri");
+    }
     {
       std::ifstream mf(e2e_hdir / "manifest.json");
       require(bool(mf), "missing top-level manifest.json");
       const nlohmann::json mj = nlohmann::json::parse(mf);
-      require(mj.at("family") == "magi2" && mj.at("schema") == "H_tri" && mj.at("checkpoint_hash") == h.ckpt_hash,
+      require(mj.at("family") == "magi2" && mj.at("schema") == "H_tri" &&
+                  mj.at("dense_layout") == "convrot_block_diag" && mj.at("checkpoint_hash") == h.ckpt_hash,
               "top-level manifest.json header mismatch");
-      require(mj.at("provenance").at("dataset_repo") == "sfumato-ai/tela-calibration-suite" &&
-                  mj.at("provenance").at("family_path") == "families/magi2" &&
+      require(mj.at("provenance").at("dataset_repo") == k_calib_dataset_repo &&
+                  mj.at("provenance").at("family_path") == k_calib_family_path &&
                   mj.at("provenance").at("manifest_sha256") == "0123456789abcdef",
               "manifest provenance fields mismatch");
-      // Guard accepts matching hash and rejects different hash!
       validate_hessian_output_dir(e2e_hdir, h.ckpt_hash);
       require(!check::error_of([&] { validate_hessian_output_dir(e2e_hdir, "different_hash"); }).empty(),
               "reusing captured Hessian dir with different checkpoint_hash must fail");
     }
-    require(fs::is_regular_file(e2e_hdir / "dense" / "video" / "manifest.json") &&
-                fs::is_regular_file(e2e_hdir / "dense" / "audio" / "manifest.json"),
-            "missing dense video/audio Hessian manifests");
   }
   vram_scope.check_clean("hessian_oracle");
   cuda::memory_ledger().verify();
   require(cuda::memory_ledger().snapshot().healthy, "hessian_oracle: memory ledger unhealthy");
-  std::printf("PASS magi2_observer_resume_hessian: FP64 Gram oracle + AV/head isolation + NaN fail-fast + E2E 4-layer capture ok\n");
+  std::printf(
+      "PASS magi2_observer_resume_hessian: FP64 ConvRot-256 + MoE Gram oracle + multi-clip + AV/head isolation + "
+      "NaN fail-fast + E2E 4-layer ok\n");
 }
 
 }  // namespace
@@ -930,8 +1082,7 @@ int main(int argc, char** argv) {
   return check::run("magi2_observer_resume_hessian", [&] {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
-      std::printf("SKIP magi2_observer_resume_hessian: no CUDA device\n");
-      std::exit(77);
+      throw check::Skip{"no CUDA device"};
     }
     CUDA_CHECK(cudaSetDevice(0));
     const check::ScratchDir tmp("magi2_observer_resume_hessian");

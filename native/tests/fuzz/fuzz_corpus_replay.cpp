@@ -304,6 +304,7 @@ void fuzz_resume_ckpt_corpus(const fs::path& dir) {
   exp_euler.checkpoint_hash = "abc";
   exp_euler.total_steps = 4;
   exp_euler.sampler = model::Sampler::euler;
+  exp_euler.seed = 42;
   exp_euler.shift_v = 7.0f;
   exp_euler.shift_a = 3.0f;
   exp_euler.fps = 25.0f;
