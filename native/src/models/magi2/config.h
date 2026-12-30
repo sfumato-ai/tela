@@ -75,6 +75,7 @@ struct Config {
 
   static constexpr Config magi2_482b() noexcept { return Config{}; }
 
+  // dead-wiring-ok: 114b
   static constexpr Config magi2_114b() noexcept {
     Config c{};
     c.moe_experts = 64;

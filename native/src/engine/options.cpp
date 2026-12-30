@@ -218,7 +218,8 @@ void apply_quant(Options& opts, std::string_view value) {
       }
     }
     if (!matched) {
-      if (const auto ext = seppia::weights::parse_quant_format(type)) {
+      if (const auto ext = seppia::weights::parse_quant_format(type);
+          ext && type != "int4" && type != "fp8") {
         opts.overrides.weights.reset();
         opts.overrides.linear.reset();
         opts.dit_quant_ext = *ext;

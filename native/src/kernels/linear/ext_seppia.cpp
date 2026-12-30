@@ -8,6 +8,7 @@
 
 namespace seppia::kernels::dense {
 
+// dead-wiring-ok: seppia
 void quantize_act_int8(const void* x_bf16, int slots, int slot_rows, int slot_stride, int cols,
                        int8_t* out_i8, float* out_scales, Stream stream) {
   SEPPIA_CHECK(slots >= 0 && slot_rows >= 0 && slot_stride >= slot_rows && cols > 0,
@@ -31,14 +32,17 @@ void quantize_act_int8(const void* x_bf16, int slots, int slot_rows, int slot_st
 
 namespace detail {
 
+// dead-wiring-ok: seppia
 void s8tc_dequant_rows(const weights::Dense&, void*, Stream) {
   SEPPIA_CHECK(false, "dense::s8tc_dequant_rows: s8tc_16x32 layout is not enabled in tela");
 }
 
+// dead-wiring-ok: seppia
 void s8tc_dequant_fp8_rows(const weights::Dense&, void*, float*, Stream) {
   SEPPIA_CHECK(false, "dense::s8tc_dequant_fp8_rows: s8tc_16x32 layout is not enabled in tela");
 }
 
+// dead-wiring-ok: seppia
 void s8tc_dequant_int8_rows(const weights::Dense&, int8_t*, float*, Stream) {
   SEPPIA_CHECK(false, "dense::s8tc_dequant_int8_rows: s8tc_16x32 layout is not enabled in tela");
 }

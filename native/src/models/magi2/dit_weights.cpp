@@ -1379,6 +1379,7 @@ std::size_t DitWeights::piece_bytes(int piece) const {
   return impl_->pieces[static_cast<std::size_t>(piece)].bytes;
 }
 
+// dead-wiring-ok: test-api
 core::ResidencyTier DitWeights::piece_tier(int piece) const {
   TELA_CHECK(piece >= 0 && static_cast<std::size_t>(piece) < plan_.pieces.size(),
              "magi2 weights: piece index out of range");
@@ -1397,6 +1398,7 @@ int DitWeights::stream_index(int piece) const noexcept {
   return stream_indices_[static_cast<std::size_t>(piece)];
 }
 
+// dead-wiring-ok: test-api
 std::size_t DitWeights::tier1_pinned_bytes() const noexcept {
   std::size_t total = 0;
   for (const auto& slab : tier1_slabs_) {

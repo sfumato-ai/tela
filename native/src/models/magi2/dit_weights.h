@@ -128,7 +128,7 @@ class DitWeights {
 
   const Config& config() const noexcept { return cfg_; }
   const QuantSummary& quant_summary() const noexcept { return quant_; }
-  const core::TierPlan& tier_plan() const noexcept { return plan_; }
+  const core::TierPlan& tier_plan() const noexcept { return plan_; }  // dead-wiring-ok: L0 tier-residency test inspection accessor
   PieceSummary summary() const noexcept;
   std::uint64_t weights_hash() const noexcept { return weights_hash_; }
   std::uint64_t tier_layout_hash() const noexcept { return tier_layout_hash_; }

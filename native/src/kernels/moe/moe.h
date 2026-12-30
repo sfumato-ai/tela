@@ -178,6 +178,7 @@ MoePath pick_up_path(const seppia::kernels::moe::LaunchConfig& config, const All
 MoePath pick_down_path(const seppia::kernels::moe::LaunchConfig& config, const AllQuantExpert& expert,
                        const seppia::weights::MoeShape& shape) noexcept;
 
+// dead-wiring-ok: test-api
 inline bool supports_all_quant(const seppia::kernels::moe::LaunchConfig& config, const AllQuantExpert& expert,
                                const seppia::weights::MoeShape& shape) noexcept {
   return pick_up_path(config, expert, shape) != MoePath::none &&

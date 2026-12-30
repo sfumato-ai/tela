@@ -22,6 +22,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
+// dead-wiring-ok: calib
 double bpw_of(TensorPrecision prec) noexcept {
   switch (prec) {
     case TensorPrecision::bf16: return 16.0;
@@ -97,6 +98,7 @@ int parse_layer_index(std::string_view tensor_name) noexcept {
 
 bool is_outer_moe_layer(int layer) noexcept { return (layer >= 2 && layer <= 5) || (layer >= 34 && layer <= 37); }
 
+// dead-wiring-ok: calib
 int exl3_bits_of(TensorPrecision prec) noexcept {
   switch (prec) {
     case TensorPrecision::exl3_2b: return 2;
@@ -156,6 +158,7 @@ TensorPrecision classify_tensor(std::string_view tensor_name, QuantProfile profi
   throw std::invalid_argument("magi2 quant_policy: unrecognized tensor name: " + std::string(tensor_name));
 }
 
+// dead-wiring-ok: calib
 std::vector<std::string> canonical_856_tensor_names(const Config& cfg) {
   std::vector<std::string> names;
   names.reserve(856);
@@ -201,6 +204,7 @@ std::vector<std::string> canonical_856_tensor_names(const Config& cfg) {
   return names;
 }
 
+// dead-wiring-ok: calib
 ProfileAudit audit_profile(std::span<const std::string> tensor_names, QuantProfile profile) {
   ProfileAudit out{};
   double weighted_bits = 0.0;
@@ -239,6 +243,7 @@ std::size_t estimate_hessian_bytes(const Config& cfg) noexcept {
   return gram_bytes + diag_bytes;
 }
 
+// dead-wiring-ok: calib
 bool damp_and_cholesky_f64(std::span<double> h_row_major, int dim, double delta, double min_diag_floor) {
   if (dim <= 0 || h_row_major.size() != static_cast<std::size_t>(dim) * static_cast<std::size_t>(dim)) return false;
   if (!std::isfinite(delta) || delta < 0.0 || !std::isfinite(min_diag_floor) || min_diag_floor <= 0.0) return false;
@@ -281,6 +286,7 @@ bool damp_and_cholesky_f64(std::span<double> h_row_major, int dim, double delta,
   return true;
 }
 
+// dead-wiring-ok: calib
 void write_sharded_checkpoint_atomic(const fs::path& out_dir, std::span<const ShardWriteSpec> shards,
                                      std::string_view profile_tag, int fail_after_shard) {
   if (shards.empty()) {

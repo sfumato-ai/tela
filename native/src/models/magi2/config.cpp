@@ -214,7 +214,7 @@ void validate(const Config& cfg) {
   if (cfg.head_dim <= 0 || cfg.q_heads <= 0 || cfg.kv_heads <= 0 || (cfg.q_heads % cfg.kv_heads) != 0) {
     throw std::runtime_error("magi2: invalid attention head configuration");
   }
-  if (cfg.rope_dim() <= 0 || (cfg.rope_dim() % 8) != 0 || cfg.rope_dim() > cfg.head_dim) {
+  if (cfg.rope_dim() <= 0 || (cfg.rope_dim() % 8) != 0 || cfg.rope_bands() <= 0 || cfg.rope_dim() > cfg.head_dim) {
     throw std::runtime_error("magi2: hidden / q_heads must be a positive multiple of 8 and <= head_dim");
   }
   if (cfg.mhc_streams != 4) {

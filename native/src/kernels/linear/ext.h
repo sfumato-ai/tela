@@ -35,6 +35,7 @@ static_assert(std::is_trivially_copyable_v<Weight>);
 
 DensePath pick_dense_path(const seppia::gpu::Facts& facts, const Weight& w, int m) noexcept;
 
+// dead-wiring-ok: test-api
 inline bool supports_dense(const seppia::gpu::Facts& facts, const Weight& w, int m) noexcept {
   return pick_dense_path(facts, w, m) != DensePath::none;
 }

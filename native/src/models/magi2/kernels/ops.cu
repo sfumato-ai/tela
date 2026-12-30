@@ -700,6 +700,7 @@ void compute_fourier_rope96(const float* coords, float* rope, int rows, bool mul
   CUDA_CHECK(cudaGetLastError());
 }
 
+// dead-wiring-ok: test-api
 void apply_rope96(const __nv_bfloat16* x, const float* rope, __nv_bfloat16* out, int rows, int heads, int head_dim,
                   cudaStream_t stream) {
   if (rows == 0) return;
@@ -798,11 +799,6 @@ void modality_permute_bf16(const __nv_bfloat16* src, const std::int32_t* perm, _
 void modality_unpermute_bf16(const __nv_bfloat16* src, const std::int32_t* inv_perm, __nv_bfloat16* dst, int rows,
                              int src_rows, int cols, cudaStream_t stream) {
   launch_gather_rows(src, inv_perm, dst, rows, src_rows, cols, "magi2::ops::modality_unpermute_bf16", stream);
-}
-
-void modality_permute_f32(const float* src, const std::int32_t* perm, float* dst, int rows, int src_rows, int cols,
-                          cudaStream_t stream) {
-  launch_gather_rows(src, perm, dst, rows, src_rows, cols, "magi2::ops::modality_permute_f32", stream);
 }
 
 void modality_unpermute_f32(const float* src, const std::int32_t* inv_perm, float* dst, int rows, int src_rows,

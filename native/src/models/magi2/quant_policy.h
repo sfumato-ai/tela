@@ -36,11 +36,11 @@ enum class TensorPrecision : std::uint8_t {
 
 struct ProfileAudit {
   int total_tensors = 0;
-  int critical_bf16 = 0;
-  int dense_int8_convrot = 0;
+  int critical_bf16 = 0;  // dead-wiring-ok: Wave M4 quant profile audit report field
+  int dense_int8_convrot = 0;  // dead-wiring-ok: Wave M4 quant profile audit report field
   int moe_w13 = 0;
   int moe_w2 = 0;
-  double avg_moe_bpw = 0.0;
+  double avg_moe_bpw = 0.0;  // dead-wiring-ok: Wave M4 quant profile audit report field
 };
 
 struct ShardWriteSpec {

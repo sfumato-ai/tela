@@ -111,9 +111,9 @@ class Dit {
   const DitWeights& weights() const noexcept { return weights_; }
   std::size_t vram_bytes() const noexcept;
   std::uint64_t lora_generation() const noexcept { return lora_generation_; }
-  int graph_captures() const noexcept { return graph_captures_; }
-  int graph_replays() const noexcept { return graph_replays_; }
-  const std::optional<GraphKey>& last_graph_key() const noexcept { return graph_key_; }
+  int graph_captures() const noexcept { return graph_captures_; }  // dead-wiring-ok: L0 graph test inspection accessor
+  int graph_replays() const noexcept { return graph_replays_; }  // dead-wiring-ok: L0 graph test inspection accessor
+  const std::optional<GraphKey>& last_graph_key() const noexcept { return graph_key_; }  // dead-wiring-ok: L0 graph test inspection accessor
 
  private:
   struct LayerLoras {

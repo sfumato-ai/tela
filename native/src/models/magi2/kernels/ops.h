@@ -40,9 +40,6 @@ void modality_permute_bf16(const __nv_bfloat16* src, const std::int32_t* perm, _
 void modality_unpermute_bf16(const __nv_bfloat16* src, const std::int32_t* inv_perm, __nv_bfloat16* dst, int rows,
                              int src_rows, int cols, cudaStream_t stream);
 
-void modality_permute_f32(const float* src, const std::int32_t* perm, float* dst, int rows, int src_rows, int cols,
-                          cudaStream_t stream);
-
 void modality_unpermute_f32(const float* src, const std::int32_t* inv_perm, float* dst, int rows, int src_rows,
                             int cols, cudaStream_t stream);
 

@@ -27,7 +27,7 @@ struct LatentLengths {
   int video_t = 0;
   int audio_a = 0;
   int tail = 0;
-  double clip_seconds = 0.0;
+  double clip_seconds = 0.0;  // dead-wiring-ok: exact snapped clip duration verified by host spec tests
 };
 
 struct Schedule {
@@ -121,6 +121,7 @@ inline std::uint64_t stream_seed(std::int64_t seed, std::string_view stream) {
   return raw & ((std::uint64_t{1} << 63) - 1ULL);
 }
 
+// dead-wiring-ok: test-api
 inline std::vector<float> sinusoidal_embedding_1d(std::span<const float> raw_t, int valid_rows, int dim = 64) {
   if (dim <= 0 || (dim % 2) != 0) {
     throw std::invalid_argument("magi2 schedule: sinusoidal_embedding_1d dim must be a positive even integer");

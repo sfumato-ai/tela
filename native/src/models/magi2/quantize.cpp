@@ -584,6 +584,7 @@ QuantizeReport quantize_checkpoint(const fs::path& src_checkpoint, const fs::pat
 
   report.index_path = out_dir / "model.safetensors.index.json";
   write_bytes_atomic(report.index_path, index_json.dump(2) + "\n");
+  validate_index_shards(report.index_path);
   (void)disk_grant;
   return report;
 }
@@ -627,11 +628,13 @@ std::size_t MoeHessianCapture::head_slot(int layer, int head) const {
          static_cast<std::size_t>(head);
 }
 
+// dead-wiring-ok: calib
 std::size_t MoeHessianCapture::expert_slot(int layer, int head, int expert) const {
   TELA_CHECK(expert >= 0 && expert < cfg_.moe_experts, "magi2 hessian: expert out of range");
   return head_slot(layer, head) * static_cast<std::size_t>(cfg_.moe_experts) + static_cast<std::size_t>(expert);
 }
 
+// dead-wiring-ok: calib
 void MoeHessianCapture::record_head(int layer, int head, bool is_down, const __nv_bfloat16* x_dev, int rows,
                                     cudaStream_t stream) {
   if (rows <= 0) return;
@@ -688,6 +691,7 @@ void MoeHessianCapture::record_head(int layer, int head, bool is_down, const __n
   hg.tokens += static_cast<std::uint64_t>(rows);
 }
 
+// dead-wiring-ok: calib
 void MoeHessianCapture::record_expert_rms(int layer, int head, int expert, bool is_down, std::span<const float> sum_sq,
                                           std::uint64_t tokens) {
   const std::size_t slot = expert_slot(layer, head, expert);
@@ -706,6 +710,7 @@ std::uint64_t MoeHessianCapture::head_tokens(int layer, int head, bool is_down) 
   return (is_down ? gram_down_[slot] : gram_up_[slot]).tokens;
 }
 
+// dead-wiring-ok: calib
 std::vector<double> MoeHessianCapture::solve_cholesky_f64(int layer, int head, bool is_down, double delta,
                                                           double min_diag_floor) const {
   const std::size_t slot = head_slot(layer, head);
@@ -731,6 +736,7 @@ std::vector<double> MoeHessianCapture::solve_cholesky_f64(int layer, int head, b
   return full;
 }
 
+// dead-wiring-ok: calib
 std::vector<float> MoeHessianCapture::expert_rms(int layer, int head, int expert, bool is_down) const {
   const std::size_t slot = expert_slot(layer, head, expert);
   const ExpertDiag& ed = is_down ? diag_down_[slot] : diag_up_[slot];
@@ -743,6 +749,7 @@ std::vector<float> MoeHessianCapture::expert_rms(int layer, int head, int expert
   return out;
 }
 
+// dead-wiring-ok: calib
 void MoeHessianCapture::save_atomic(const fs::path& out_path) const {
   std::vector<TensorSpec> specs;
   std::vector<const void*> ptrs;

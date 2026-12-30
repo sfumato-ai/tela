@@ -311,7 +311,7 @@ std::string format_text(std::string_view raw_prompt) {
 }
 
 std::string format_ref_prefix(std::span<const RefKind> refs) {
-  std::string out(k_rules_utf8);
+  std::string out(rules_header());
   int img_n = 0;
   int vid_n = 0;
   int aud_n = 0;
@@ -334,7 +334,7 @@ std::string format_ref_prefix(std::span<const RefKind> refs) {
         out += "audio_";
         out += std::to_string(++aud_n);
         out += ": ";
-        out += k_audio_placeholder_utf8;
+        out += audio_placeholder();
         out += "\n";
         break;
     }

@@ -43,7 +43,7 @@ class MoeHessianCapture {
   explicit MoeHessianCapture(const Config& cfg, int device = 0);
 
   std::size_t estimated_bytes() const noexcept { return estimated_bytes_; }
-  int moe_layer_count() const noexcept { return moe_layers_; }
+  int moe_layer_count() const noexcept { return moe_layers_; }  // dead-wiring-ok: Wave M4 Hessian capture inspection API
 
   void record_head(int layer, int head, bool is_down, const __nv_bfloat16* x_dev, int rows, cudaStream_t stream);
   void record_expert_rms(int layer, int head, int expert, bool is_down, std::span<const float> sum_sq,

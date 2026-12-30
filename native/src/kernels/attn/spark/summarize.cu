@@ -93,21 +93,6 @@ __global__ void __launch_bounds__(threads)
       __bfloat162float(sk_bf) - km_d, sc.reduce, tid, 1e-8f,
       b.summary_k + (std::size_t(h) * padded + physical) * head_dim);
   if (tid == 0) b.summary_scale[std::size_t(h) * padded + physical] = make_float2(k_scale, sc.slm);
-  if (kb == tiles - 1) {
-    const int rem = tiles % tile;
-    if (rem != 0) {
-      const int g_base = (kb / tile) * tile;
-      const std::uint64_t pol = l2::policy<l2::Evict::first>();
-      for (int col = rem; col < tile; ++col) {
-        const int pad_phys = g_base + slot_of(col);
-        if (tid < head_dim / 16) {
-          l2::st16<l2::Evict::first>(b.summary_k + (std::size_t(h) * padded + pad_phys) * head_dim + tid * 16,
-                                     make_uint4(0u, 0u, 0u, 0u), pol);
-        }
-        if (tid == 0) b.summary_scale[std::size_t(h) * padded + pad_phys] = make_float2(0.f, k_neg);
-      }
-    }
-  }
   __syncthreads();
 
   for (int i = warp; i < len; i += warps) {
@@ -166,6 +151,20 @@ __global__ void __launch_bounds__(threads)
     const int c_out = rep * 64 + c_sub;
     const uint32_t* p = smem.vt + c_out * vt_stride + q4 * 4;
     l2::st16<l2::Evict::first>(v_dst + c_out * tile + q4 * 16, make_uint4(p[0], p[1], p[2], p[3]), pol);
+  }
+  if (kb == tiles - 1) {
+    const int rem = tiles % tile;
+    if (rem != 0) {
+      const int g_base = (kb / tile) * tile;
+      for (int col = rem; col < tile; ++col) {
+        const int pad_phys = g_base + slot_of(col);
+        if (tid < head_dim / 16) {
+          *reinterpret_cast<uint4*>(b.summary_k + (std::size_t(h) * padded + pad_phys) * head_dim + tid * 16) =
+              make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (tid == 0) b.summary_scale[std::size_t(h) * padded + pad_phys] = make_float2(0.f, k_neg);
+      }
+    }
   }
   tela::kernels::pdl_launch_dependents();
 }

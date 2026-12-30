@@ -631,6 +631,7 @@ std::unique_ptr<TurboVAED> TurboVAED::load(const std::filesystem::path& path, cu
   impl->device = dev;
 
   const Safetensors st(path);
+  TELA_CHECK(is_turbo_vaed_checkpoint(st), "TurboVAED: not a TurboVAED checkpoint: " + path.string());
   impl->cfg = probe_config(st, path);
   load_turbo_weights(st, impl->cfg, impl->weights_arena, impl->w, stream);
 
