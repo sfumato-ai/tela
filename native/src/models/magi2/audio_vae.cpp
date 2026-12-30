@@ -784,6 +784,7 @@ void AudioVae::free_vram(cudaStream_t stream) {
 }
 
 bool AudioVae::is_loaded() const noexcept { return impl_ && impl_->loaded; }
+bool AudioVae::has_encoder() const noexcept { return impl_ && impl_->loaded && impl_->has_encoder; }
 std::size_t AudioVae::vram_bytes() const noexcept { return impl_ ? impl_->weights_arena.capacity() : 0u; }
 const AudioVaeConfig& AudioVae::config() const noexcept { return impl_->cfg; }
 

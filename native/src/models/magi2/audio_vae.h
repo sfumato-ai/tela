@@ -44,6 +44,7 @@ class AudioVae {
 
   void free_vram(cudaStream_t stream);
   bool is_loaded() const noexcept;
+  bool has_encoder() const noexcept;
   std::size_t vram_bytes() const noexcept;
   const AudioVaeConfig& config() const noexcept;
 

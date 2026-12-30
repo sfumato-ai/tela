@@ -2,11 +2,10 @@
 
 #include "models/common/sampler.h"
 
-#include <cuda_runtime.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 namespace tela::model {
 
@@ -66,7 +65,9 @@ struct StreamLayout {
   std::size_t count = 0;
   int channels = 0;
   std::size_t spatial = 0;
+  bool channels_last = false;
 };
+static_assert(std::is_trivially_copyable_v<StreamLayout>);
 
 struct Workspace {
   double* scratch = nullptr;
@@ -75,24 +76,24 @@ struct Workspace {
 };
 
 void tcfg_pre(const float* x, const float* cond, float* uncond_io, std::size_t offset, std::size_t count,
-              double* scratch, cudaStream_t stream);
+              double* scratch, CudaStream stream);
 
 void cfg_zero_star(const float* x, float* cond_io, const float* uncond, float cfg_scale, bool init_zero,
-                   bool first_eval, std::size_t offset, std::size_t count, double* scratch, cudaStream_t stream);
+                   bool first_eval, std::size_t offset, std::size_t count, double* scratch, CudaStream stream);
 
 void apg_combine(float* cond_io, const float* uncond, float cfg_scale, float eta, float norm_threshold, float momentum,
                  float* momentum_buf, bool has_momentum, std::size_t offset, std::size_t count, double* scratch,
-                 cudaStream_t stream);
+                 CudaStream stream);
 
 void cfg_norm(const float* cond, float* out_io, float strength, bool pre_cfg, std::size_t offset, int channels,
-              std::size_t spatial, cudaStream_t stream);
+              std::size_t spatial, CudaStream stream, bool channels_last = false);
 
 void slg_combine(const float* cond, const float* slg, float* out_io, float slg_scale, float slg_rescale,
-                 std::size_t offset, std::size_t count, double* scratch, cudaStream_t stream);
+                 std::size_t offset, std::size_t count, double* scratch, CudaStream stream);
 
 void apply_cfg_pipeline(const GuidanceConfig& cfg, const float* x, float* cond_io, float* uncond_io,
                         float* saved_cond_out, float cfg_scale, bool first_eval, std::span<const StreamLayout> streams,
-                        Workspace& ws, cudaStream_t stream);
+                        Workspace& ws, CudaStream stream);
 
 }
 

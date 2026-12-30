@@ -1421,6 +1421,7 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
   tin.slab_max_bytes = opts_.slab_max_bytes;
   tin.max_slabs = opts_.max_slabs;
   tin.piece_align_bytes = k_align;
+  tin.order = opts_.placement_order;
   plan_ = core::plan_tiers(specs, tin);
 
   vram_offsets_.assign(pieces.size(), std::numeric_limits<std::size_t>::max());

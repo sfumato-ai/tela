@@ -14,6 +14,7 @@
 #include "gpu/profile.h"
 #include "models/common/blob_store.h"
 #include "models/common/cache.h"
+#include "models/common/sampler.h"
 #include "models/magi2/config.h"
 #include "models/magi2/dit.h"
 #include "models/magi2/encode_cache.h"
@@ -643,6 +644,9 @@ void test_step_cache_tea_taylor_and_audio_guard(const fs::path& ckpt, const Conf
           static_cast<float>(double(h_v_prev[i]) + double(k_alpha) * (double(h_v_prev[i]) - double(h_v_prev2[i])));
     }
     require(rel_l2(got_fc, ref_fc) <= 1e-5, "forecast_x0_gpu FP64 oracle mismatch");
+    tela::model::steps::linear(d_v_fc.get(), d_v_prev.get(), nullptr, nullptr, nullptr, k_vid,
+                               {.c_x = 1.0f, .w0 = -0.1f}, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
     d_v_prev.check_guards("step_cache");
     d_v_prev2.check_guards("step_cache");
     d_v_curr.check_guards("step_cache");
@@ -727,8 +731,10 @@ void test_step_cache_tea_taylor_and_audio_guard(const fs::path& ckpt, const Conf
     }
     const float dt_v = sched.video_ts[static_cast<std::size_t>(step)] - sched.video_ts[static_cast<std::size_t>(step + 1)];
     const float dt_a = sched.audio_ts[static_cast<std::size_t>(step)] - sched.audio_ts[static_cast<std::size_t>(step + 1)];
-    tela::magi2::ops::euler_step_f32(b.d_video_in.get(), b.d_video_out.get(), dt_v, vid_elems, stream);
-    tela::magi2::ops::euler_step_f32(b.d_audio_in.get(), b.d_audio_out.get(), dt_a, aud_elems, stream);
+    tela::model::steps::linear(b.d_video_in.get(), b.d_video_out.get(), nullptr, nullptr, nullptr, vid_elems,
+                               {.c_x = 1.0f, .w0 = -dt_v}, stream);
+    tela::model::steps::linear(b.d_audio_in.get(), b.d_audio_out.get(), nullptr, nullptr, nullptr, aud_elems,
+                               {.c_x = 1.0f, .w0 = -dt_a}, stream);
   }
   CUDA_CHECK(cudaStreamSynchronize(stream));
   require(skipped >= 4 && computed + skipped == 16,

@@ -55,6 +55,7 @@ struct ForwardInput {
   void* plan_state = nullptr;
   int step = 0;
   int steps = 1;
+  std::uint64_t skip_layer_mask = 0;
 };
 
 struct GraphKey {
@@ -94,6 +95,7 @@ struct GraphKey {
   std::size_t scratch_bytes = 0;
   int moe_token_chunk = 0;
   std::uintptr_t stream_ptr = 0;
+  std::uint64_t skip_layer_mask = 0;
 
   bool operator==(const GraphKey&) const noexcept = default;
 };
