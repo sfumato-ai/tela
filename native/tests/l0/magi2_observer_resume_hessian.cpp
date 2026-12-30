@@ -1059,9 +1059,9 @@ void test_hessian_fp64_oracle_and_kill_proofs(const fs::path& dir, const gpu::Pr
       require(mj.at("family") == "magi2" && mj.at("schema") == "H_tri" &&
                   mj.at("dense_layout") == "convrot_block_diag" && mj.at("checkpoint_hash") == h.ckpt_hash,
               "top-level manifest.json header mismatch");
-      require(mj.at("provenance").at("dataset_repo") == k_calib_dataset_repo &&
-                  mj.at("provenance").at("family_path") == k_calib_family_path &&
-                  mj.at("provenance").at("manifest_sha256") == "0123456789abcdef",
+      require(mj.at("provenance").at("dataset_repo").get<std::string>() == k_calib_dataset_repo &&
+                  mj.at("provenance").at("family_path").get<std::string>() == k_calib_family_path &&
+                  mj.at("provenance").at("manifest_sha256").get<std::string>() == "0123456789abcdef",
               "manifest provenance fields mismatch");
       validate_hessian_output_dir(e2e_hdir, h.ckpt_hash);
       require(!check::error_of([&] { validate_hessian_output_dir(e2e_hdir, "different_hash"); }).empty(),
