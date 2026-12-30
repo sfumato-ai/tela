@@ -250,9 +250,7 @@ linear::ext::Weight prepare_dense_weight(nn::Ctx& c, const linear::ext::Weight& 
 
 int i8_quant_mode(const seppia::gpu::Facts& facts, const linear::ext::Weight& w, int m) noexcept {
   const linear::ext::DensePath p = linear::ext::pick_dense_path(facts, w, m);
-  if (p == linear::ext::DensePath::int8_convrot) return linear::convrot::k_group_size;
-  if (p == linear::ext::DensePath::int8_plain) return 0;
-  return -1;
+  return (p == linear::ext::DensePath::int8_convrot) ? linear::convrot::k_group_size : -1;
 }
 
 int pick_shared_i8_mode(int q0, int q1, int q2) noexcept {

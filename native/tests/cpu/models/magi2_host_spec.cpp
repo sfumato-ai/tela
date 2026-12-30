@@ -1116,6 +1116,24 @@ void test_ref_media_and_video_audio_prompt() {
                        std::abs(qv.pair_timestamps[1] - 1.25f) < 1e-4f &&
                        std::abs(qv.pair_timestamps[2] - 2.0f) < 1e-4f,
                    "prepare_qwen_video pair timestamps mismatch");
+
+    // 38f @ 12.5fps -> 3.04s -> ceil(3.04 * 2.0) = 7 frames passed to smart_resize_video_pixels
+    // (while sample_frame_indices still samples 6 frames).
+    {
+      const m2::PreparedQwenVideo qv38 = m2::prepare_qwen_video(rgb.data(), 38, src_w, src_h, 12.5);
+      check::require(qv38.frames == 6 && qv38.grid_t == 3 && std::abs(qv38.fps - 2.0) < 1e-9,
+                     "prepare_qwen_video 38f @ 12.5fps samples 6 frames / 3 pairs at 2fps");
+      // Verify ceil(3.04 * 2.0)=7 vs floor(6.08+0.5)=6 changes smart_resize output on a 1600x2560 frame:
+      // 6 * 1600 * 2560 = 24,576,000 <= max_pixels (stays 1600x2560), whereas ceil=7 -> t_bar=8 shrinks to 1472x2368.
+      const auto [h6, w6] = m2::smart_resize_video_pixels(6, 1600, 2560);
+      const auto [h7, w7] = m2::smart_resize_video_pixels(7, 1600, 2560);
+      check::require(h6 == 1600 && w6 == 2560 && h7 == 1472 && w7 == 2368,
+                     "smart_resize_video_pixels distinguishes num_frames=6 vs 7 at 1600x2560");
+      std::vector<std::uint8_t> hires(static_cast<std::size_t>(8) * 2560u * 1600u * 3u, 128u);
+      const m2::PreparedQwenVideo qv_ceil = m2::prepare_qwen_video(hires.data(), 8, 2560, 1600, 8.0 / 3.04);
+      check::require(qv_ceil.frames == 6 && qv_ceil.height == h7 && qv_ceil.width == w7,
+                     "prepare_qwen_video must pass ceil(seconds*fps)=7 to smart_resize_video_pixels");
+    }
   }
 
   // 3. prepare_reference_audio: mono->stereo, 48k->44.1k resample, -31 dB RMS attenuation, NaN/short reject.
