@@ -916,85 +916,51 @@ model::Request pack(const Encoded& e, const tela_inputs& inputs, const PackSetti
   return r;
 }
 
-int snap_window_tokens(int frames) {
-  const int j = std::max(2, (frames - 5 + 8) / 17);
-  return 5 * j + 2;
-}
-
-int snap_carry_tokens(int frames) {
-  const int j = std::max(0, (frames - 5 + 8) / 17);
-  return 5 * j + 2;
-}
-
-WindowSchedule resolve_window_schedule(const WindowBlend& blend, int steps, bool has_guide) {
-  const int n = std::max(0, steps);
-  switch (blend.mode) {
-    case WindowBlendMode::average:
-      return {0, 0};
-    case WindowBlendMode::pin:
-      return {n, blend.carry_frames > 0 ? snap_carry_tokens(blend.carry_frames) : 0};
-    case WindowBlendMode::warmup: {
-      const int auto_k = n <= 1 ? n : (n - std::max(1, n / 3));
-      const int k = blend.seq_steps > 0 ? std::min(blend.seq_steps, n) : auto_k;
-      return {k, snap_carry_tokens(blend.carry_frames > 0 ? blend.carry_frames : 5)};
-    }
-    case WindowBlendMode::auto_:
-      return has_guide ? WindowSchedule{0, 0} : WindowSchedule{n, 0};
-  }
-  return {0, 0};
-}
-
-int window_pixel_frames(int latent_t) {
-  if (latent_t <= 0) return 0;
-  if (latent_t <= 2) return 5;
-  return (latent_t - 2) / 5 * 17 + 5;
-}
-
-int window_audio_ticks(int latent_t) {
-  return int(std::nearbyint(double(window_pixel_frames(latent_t)) * k_frame_rescale));
-}
-
-std::vector<float> pyramid_weights(int len, bool is_first, bool is_last) {
-  std::vector<float> w(std::max(0, len), 1.f);
-  if (len <= 1) return w;
-  const float mid = 0.5f * float(len + 1);
-  for (int j = 0; j < len; ++j) {
-    const float left = is_first ? mid : float(j + 1);
-    const float right = is_last ? mid : float(len - j);
-    w[j] = std::min({left, right, mid}) / mid;
-  }
-  return w;
-}
-
 namespace {
 
-int choose_window_stride(int win_t, int window_overlap) {
-  if (window_overlap > 0) {
-    const int want_o = std::clamp(int(std::nearbyint(double(window_overlap) * 5.0 / 17.0)), 5, win_t - 5);
-    return std::clamp(((win_t - want_o + 2) / 5) * 5, 5, win_t - 5);
-  }
+int h3_default_stride(int win_t) noexcept {
   if (win_t >= 27) return win_t - 12;
   if (win_t == 22) return 15;
   return std::max(5, ((win_t - 7) / 5) * 5);
 }
 
-int audio_slice_begin(int total_t, int span_t, double origin, bool is_last) {
-  if (span_t <= 0) return 0;
-  return is_last ? (total_t - span_t) : std::clamp(int(std::nearbyint(origin)), 0, total_t - span_t);
+const window::Quantum& h3_quantum() noexcept {
+  static constexpr std::array<int, 7> k_candidates = {42, 37, 32, 27, 22, 17, 12};
+  static const window::Quantum k_quantum{
+      .base_tokens = 2,
+      .stride_tokens = 5,
+      .base_frames = 5,
+      .stride_frames = 17,
+      .tail_frames = 0,
+      .min_window_tokens = 12,
+      .audio_ticks_per_frame = k_frame_rescale,
+      .rope_origin_per_frame = k_frame_rescale,
+      .ceil_audio_ticks = false,
+      .auto_candidates = k_candidates,
+      .default_stride = &h3_default_stride,
+  };
+  return k_quantum;
 }
 
-Window build_window_span(int start_t, int win_t, int win_audio, int win_ref_audio,
-                         int total_audio_t, int total_ref_audio_t, bool is_first, bool is_last) {
-  const double origin = time_span(start_t);
-  return Window{
-      .video_begin = start_t, .video_len = win_t,
-      .audio_begin = audio_slice_begin(total_audio_t, win_audio, origin, is_last), .audio_len = win_audio,
-      .ref_audio_begin = audio_slice_begin(total_ref_audio_t, win_ref_audio, origin, is_last), .ref_audio_len = win_ref_audio,
-      .time_origin = origin,
-      .video_weights = pyramid_weights(win_t, is_first, is_last),
-      .audio_weights = pyramid_weights(win_audio, is_first, is_last),
-  };
+}  // namespace
+
+int snap_window_tokens(int frames) { return h3_quantum().snap_window_tokens(frames); }
+
+int snap_carry_tokens(int frames) { return h3_quantum().snap_carry_tokens(frames); }
+
+WindowSchedule resolve_window_schedule(const WindowBlend& blend, int steps, bool has_guide) {
+  return window::resolve_schedule(blend, h3_quantum(), steps, has_guide);
 }
+
+int window_pixel_frames(int latent_t) { return h3_quantum().pixel_frames(latent_t); }
+
+int window_audio_ticks(int latent_t) { return h3_quantum().audio_ticks(latent_t); }
+
+std::vector<float> pyramid_weights(int len, bool is_first, bool is_last) {
+  return window::pyramid_weights(len, is_first, is_last);
+}
+
+namespace {
 
 PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::span<const PackedRefMod> refmods,
                                 const WindowPlan& plan, std::size_t wi, std::span<const Prompt> window_prompts,
@@ -1012,7 +978,7 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
   auto slice_ref_audio = [&](int total_t, std::span<const float> full_rows) -> std::pair<int, std::vector<float>> {
     if (total_t <= 0) return {0, {}};
     const int len = is_windowed ? std::min(total_t, window_audio_ticks(win.video_len)) : total_t;
-    return {len, slice_audio_rows(full_rows, total_t, audio_slice_begin(total_t, len, win.time_origin, is_last), len)};
+    return {len, slice_audio_rows(full_rows, total_t, window::slice_begin(total_t, len, win.audio_origin, is_last), len)};
   };
 
   const std::vector<PackedSheet> win_sheets = sheet_views(p, int(wi));
@@ -1111,7 +1077,7 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
       .prompt = win_prompt, .keyframes = win_keyframes, .sheets = win_sheets,
       .target = p.target, .video_t = win.video_len, .audio_t = win.audio_len,
       .guides = win_guides, .standalone_audios = win_sa,
-      .refmods = refmods, .rope_shift = is_window_rope_global ? win.time_origin : 0.0, .is_remake = p.g.is_remake,
+      .refmods = refmods, .rope_shift = is_window_rope_global ? win.rope_origin : 0.0, .is_remake = p.g.is_remake,
   });
   return {std::move(packed.layout), std::move(packed.cond_video), std::move(packed.cond_audio),
           window_prompts.empty() ? std::vector<__nv_bfloat16>{} : win_prompt.states};
@@ -1182,129 +1148,16 @@ WindowTokenEstimate estimate_window_tokens(const Geometry& g, std::span<const Re
 
 WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audio_t,
                         int window_frames, int window_overlap, WindowFitFn fit_fn, WindowFitFn bare_fit_fn) {
-  auto single = [&](bool dropped = false, std::size_t est_bytes = 0) {
-    Window w = build_window_span(0, total_video_t, total_audio_t, total_ref_audio_t,
-                                 total_audio_t, total_ref_audio_t, true, true);
-    return WindowPlan{.window_t = total_video_t,
-                      .stride_t = total_video_t,
-                      .overlap_t = 0,
-                      .auto_windowed = false,
-                      .dropped_step_cache = dropped,
-                      .est_single_pass_bytes = est_bytes,
-                      .windows = {std::move(w)}};
-  };
-  if (total_video_t < 12 || (total_video_t - 2) % 5 != 0) return single();
-
-  int win_t = 0;
-  bool auto_windowed = false;
-  std::size_t est_single_pass_bytes = 0;
-  if (window_frames > 0) {
-    win_t = snap_window_tokens(window_frames);
-  } else if (fit_fn) {
-    const WindowFit single_fit = fit_fn(total_video_t);
-    est_single_pass_bytes = single_fit.peak_bytes;
-    if (single_fit.fits) return single(false, est_single_pass_bytes);
-    if (bare_fit_fn) {
-      const WindowFit bare_fit = bare_fit_fn(total_video_t);
-      est_single_pass_bytes = bare_fit.peak_bytes;
-      if (bare_fit.fits) return single(true, est_single_pass_bytes);
-    }
-    auto_windowed = true;
-    const WindowFitFn& window_fit = bare_fit_fn ? bare_fit_fn : fit_fn;
-    win_t = 12;
-    for (int cand : {42, 37, 32, 27, 22, 17, 12}) {
-      if (cand >= total_video_t) continue;
-      if (window_fit(cand).fits) {
-        win_t = cand;
-        break;
-      }
-    }
-  } else {
-    return single();
-  }
-  if (total_video_t <= win_t) return single(false, est_single_pass_bytes);
-
-  const int stride_t = choose_window_stride(win_t, window_overlap);
-  std::vector<int> starts;
-  for (int s = 0; s + win_t < total_video_t; s += stride_t) starts.push_back(s);
-  const int last_s = total_video_t - win_t;
-  if (starts.empty() || starts.back() != last_s) starts.push_back(last_s);
-
-  const int win_audio = total_audio_t > 0 ? std::min(total_audio_t, window_audio_ticks(win_t)) : 0;
-  const int win_ref_audio = total_ref_audio_t > 0 ? std::min(total_ref_audio_t, window_audio_ticks(win_t)) : 0;
-
-  WindowPlan plan{.window_t = win_t,
-                  .stride_t = stride_t,
-                  .overlap_t = win_t - stride_t,
-                  .auto_windowed = auto_windowed,
-                  .dropped_step_cache = false,
-                  .est_single_pass_bytes = est_single_pass_bytes};
-  plan.windows.reserve(starts.size());
-  for (std::size_t i = 0; i < starts.size(); ++i) {
-    plan.windows.push_back(build_window_span(starts[i], win_t, win_audio, win_ref_audio,
-                                             total_audio_t, total_ref_audio_t, i == 0, i + 1 == starts.size()));
-  }
-  return plan;
+  return window::plan(h3_quantum(), total_video_t, total_audio_t, total_ref_audio_t, window_frames, window_overlap,
+                      fit_fn, bare_fit_fn);
 }
 
 std::vector<WindowPins> plan_window_pins(const WindowPlan& plan, const WindowSchedule& schedule) {
-  std::vector<WindowPins> pins(plan.windows.size());
-  int owned_v = 0, owned_a = 0;
-  for (std::size_t wi = 0; wi < plan.windows.size(); ++wi) {
-    const Window& w = plan.windows[wi];
-    if (schedule.seq_steps > 0 && wi > 0) {
-      const int held_v = std::clamp(owned_v - w.video_begin, 0, w.video_len - 1);
-      pins[wi].video = model::carry_span(held_v, schedule.carry_tokens > 0 ? schedule.carry_tokens : held_v);
-      if (w.audio_len > 0) {
-        const int held_a = std::clamp(owned_a - w.audio_begin, 0, w.audio_len - 1);
-        const int carry_a = schedule.carry_tokens > 0 ? window_audio_ticks(pins[wi].video.len()) : held_a;
-        pins[wi].audio = model::carry_span(held_a, carry_a);
-      }
-    }
-    owned_v = std::max(owned_v, w.video_begin + w.video_len);
-    owned_a = std::max(owned_a, w.audio_begin + w.audio_len);
-  }
-  return pins;
+  return window::plan_pins(plan, h3_quantum(), schedule);
 }
 
 PromptBeats split_prompt_for_windows(std::string_view prompt, const WindowPlan& plan, bool allow_single_pipe) {
-  const std::size_t n_win = plan.windows.size();
-  if (n_win <= 1 || prompt.empty()) return {};
-
-  auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
-  auto next_sep = [&](std::size_t from, bool single_pipe) -> std::pair<std::size_t, std::size_t> {
-    if (single_pipe) {
-      const std::size_t p = prompt.find(" | ", from);
-      return p == std::string_view::npos ? std::pair{p, std::size_t(0)} : std::pair{p, std::size_t(3)};
-    }
-    for (std::size_t i = std::max(from, std::size_t(1)); i + 2 < prompt.size(); ++i)
-      if (prompt[i] == '|' && prompt[i + 1] == '|' && is_ws(prompt[i - 1]) && is_ws(prompt[i + 2]))
-        return {i, std::size_t(2)};
-    return {std::string_view::npos, std::size_t(0)};
-  };
-
-  bool single_pipe = false;
-  if (next_sep(0, false).first == std::string_view::npos) {
-    if (!allow_single_pipe || prompt.find('\n') != std::string_view::npos ||
-        prompt.find('\r') != std::string_view::npos || next_sep(0, true).first == std::string_view::npos)
-      return {};
-    single_pipe = true;
-  }
-
-  std::vector<std::string> parts;
-  for (std::size_t pos = 0; pos <= prompt.size();) {
-    const auto [at, len] = next_sep(pos, single_pipe);
-    const std::string_view seg =
-        parse::trim(at == std::string_view::npos ? prompt.substr(pos) : prompt.substr(pos, at - pos));
-    if (!seg.empty()) parts.push_back(std::string(seg));
-    if (at == std::string_view::npos) break;
-    pos = at + len;
-  }
-  PromptBeats out{{}, int(parts.size()), true};
-  if (parts.size() < 2) return out;
-  out.texts.resize(n_win);
-  for (std::size_t wi = 0; wi < n_win; ++wi) out.texts[wi] = parts[std::min(wi, parts.size() - 1)];
-  return out;
+  return window::split_prompt(prompt, plan, allow_single_pipe);
 }
 
 void check_render_compat(const Geometry& g, const WindowPlan& wplan, const RenderCompat& c) {

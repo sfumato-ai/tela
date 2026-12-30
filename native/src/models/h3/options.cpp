@@ -5,6 +5,7 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/inpaint.h"
+#include "models/common/window.h"
 #include "models/h3/dit.h"
 
 #include <algorithm>
@@ -298,40 +299,8 @@ void apply_ref_tokens(Options& options, std::string_view key, std::string_view v
   }
 }
 
-int parse_carry_frames(std::string_view key, std::string_view value, std::string_view part, bool allow_full) {
-  const std::string low = ascii_lower(part);
-  if (low == "auto" || (allow_full && low == "full")) return 0;
-  const int carry = number<int>(key, value, part);
-  if (carry < 5) fail(key, value, "carry_frames must be >= 5");
-  return carry;
-}
-
 void apply_window_blend(Options& options, std::string_view key, std::string_view value) {
-  if (value.empty()) fail(key, value, "wanted auto, average, pin[:carry_frames], or warmup[:steps[:carry_frames]]");
-  const std::vector<std::string_view> parts = split(value, ':');
-  const std::string mode = ascii_lower(parts[0]);
-  engine::WindowBlend wb{};
-  if (mode == "auto" || mode == "average") {
-    if (parts.size() > 1) fail(key, value, mode + " takes no parameters");
-    wb.mode = mode == "auto" ? engine::WindowBlendMode::auto_ : engine::WindowBlendMode::average;
-  } else if (mode == "pin") {
-    if (parts.size() > 2) fail(key, value, "wanted pin[:carry_frames]");
-    wb.mode = engine::WindowBlendMode::pin;
-    if (parts.size() == 2 && !parts[1].empty()) wb.carry_frames = parse_carry_frames(key, value, parts[1], true);
-  } else if (mode == "warmup") {
-    if (parts.size() > 3) fail(key, value, "wanted warmup[:steps[:carry_frames]]");
-    wb.mode = engine::WindowBlendMode::warmup;
-    if (parts.size() >= 2 && !parts[1].empty() && ascii_lower(parts[1]) != "auto") {
-      const int st = number<int>(key, value, parts[1]);
-      if (st == 0) fail(key, value, "use --window-blend average for 0 sequential steps");
-      if (st < 0) fail(key, value, "steps must be >= 1");
-      wb.seq_steps = st;
-    }
-    if (parts.size() == 3 && !parts[2].empty()) wb.carry_frames = parse_carry_frames(key, value, parts[2], false);
-  } else {
-    fail(key, value, "wanted auto, average, pin[:carry_frames], or warmup[:steps[:carry_frames]]");
-  }
-  options.window_blend = wb;
+  options.window_blend = window::parse_blend(key, value, 5);
 }
 
 void apply_ref_lora(Options& options, std::string_view key, std::string_view value) {
@@ -439,16 +408,11 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "window-overlap") {
     options.window_overlap = parse_nonneg_int(key, value);
   } else if (key == "window-rope") {
-    const std::string mode = ascii_lower(value);
-    if (mode == "local" || mode == "global") options.is_window_rope_global = (mode == "global");
-    else fail(key, value, "wanted local or global");
+    options.is_window_rope_global = window::parse_rope_global(key, value);
   } else if (key == "window-blend") {
     apply_window_blend(options, key, value);
   } else if (key == "prefix-noise-aug") {
-    const float aug = number<float>(key, value, value);
-    if (!(std::isfinite(aug) && aug >= 0.f && aug <= 0.5f))
-      fail(key, value, "must be a finite number in [0, 0.5]");
-    options.pack.prefix_noise_aug = aug;
+    options.pack.prefix_noise_aug = window::parse_prefix_noise_aug(key, value);
   } else if (key == "audio") {
     apply_audio(options, key, value);
   } else if (key == "knots") {

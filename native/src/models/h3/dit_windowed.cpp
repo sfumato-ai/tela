@@ -8,6 +8,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "kernels/attn/chunked.h"
+#include "models/common/window.h"
 #include "models/h3/kernels/dit_embed.h"
 #include "plan/cache.h"
 
@@ -27,54 +28,25 @@ namespace tela::model {
 namespace {
 
 void copy_video(const float* src, int src_t, int src_off, float* dst, int dst_t, int dst_off, int count, int hw) {
-  if (count <= 0) return;
-  const std::size_t f = std::size_t(hw), bytes = std::size_t(count) * f * sizeof(float);
-  for (int c = 0; c < latent_channels; ++c)
-    std::memcpy(dst + (std::size_t(c) * dst_t + dst_off) * f, src + (std::size_t(c) * src_t + src_off) * f, bytes);
+  window::copy_span(src, src_t, src_off, dst, dst_t, dst_off, count, latent_channels, hw, window::LatentLayout::c_t_hw);
 }
 
 void copy_audio(const float* src, int src_t, int src_off, float* dst, int dst_t, int dst_off, int count) {
-  if (count <= 0) return;
-  for (int lane = 0; lane < audio_in * audio_streams; ++lane)
-    std::memcpy(dst + std::size_t(lane) * dst_t + dst_off, src + std::size_t(lane) * src_t + src_off,
-                std::size_t(count) * sizeof(float));
+  window::copy_span(src, src_t, src_off, dst, dst_t, dst_off, count, audio_in * audio_streams, 1,
+                    window::LatentLayout::c_t_hw);
 }
 
 void accum_video(const float* win, int win_t, int hw, int begin_t, std::span<const float> weights, float* acc, int total_t) {
-  const std::size_t f = std::size_t(hw);
-  for (int c = 0; c < latent_channels; ++c) {
-    const float* sc = win + std::size_t(c) * win_t * f;
-    float* dc = acc + std::size_t(c) * total_t * f;
-    for (int j = 0; j < win_t; ++j) {
-      const float wt = weights[j], *sf = sc + std::size_t(j) * f;
-      float* df = dc + std::size_t(begin_t + j) * f;
-      for (std::size_t i = 0; i < f; ++i) df[i] += wt * sf[i];
-    }
-  }
+  window::accum_span(win, win_t, begin_t, weights, acc, total_t, latent_channels, hw, window::LatentLayout::c_t_hw);
 }
 
 void accum_audio(const float* win, int win_t, int begin_t, std::span<const float> weights, float* acc, int total_t) {
-  if (win_t <= 0) return;
-  for (int lane = 0; lane < audio_in * audio_streams; ++lane) {
-    const float* s = win + std::size_t(lane) * win_t;
-    float* d = acc + std::size_t(lane) * total_t + begin_t;
-    for (int j = 0; j < win_t; ++j) d[j] += weights[j] * s[j];
-  }
+  window::accum_span(win, win_t, begin_t, weights, acc, total_t, audio_in * audio_streams, 1,
+                     window::LatentLayout::c_t_hw);
 }
 
 double overlap_rel_l1(const float* a, int a_beg, int a_len, const float* b, int b_beg, int b_len, int hw) {
-  const int lo = std::max(a_beg, b_beg), hi = std::min(a_beg + a_len, b_beg + b_len);
-  if (hi <= lo) return 0.0;
-  const std::size_t f = std::size_t(hw), n = std::size_t(hi - lo) * f;
-  double diff = 0.0, mag = 0.0;
-  for (int c = 0; c < latent_channels; ++c) {
-    const float *ac = a + (std::size_t(c) * a_len + (lo - a_beg)) * f, *bc = b + (std::size_t(c) * b_len + (lo - b_beg)) * f;
-    for (std::size_t i = 0; i < n; ++i) {
-      diff += std::abs(double(ac[i]) - double(bc[i]));
-      mag += 0.5 * (std::abs(double(ac[i])) + std::abs(double(bc[i])));
-    }
-  }
-  return mag > 1e-12 ? diff / mag : 0.0;
+  return window::overlap_rel_l1(a, a_beg, a_len, b, b_beg, b_len, latent_channels, hw, window::LatentLayout::c_t_hw);
 }
 
 float blend_f32(float a, float p, float b, float q) {
@@ -356,48 +328,34 @@ void validate_windows(const Model& model, const Request& base, std::span<const C
   if (b.latents.video_floats != ctx.win_v_floats || b.latents.floats != ctx.win_floats)
     throw std::runtime_error("sampler: arena was not prepared for this window shape");
   const ContextWindow& w0 = windows[0];
-  if (w0.pin_video != PinSpan{} || w0.pin_audio != PinSpan{})
-    throw std::runtime_error("sampler: windows[0] must not have carry pins");
-
-  auto valid_pin = [](PinSpan p, int len) {
-    return len > 0 ? (p.begin >= 0 && p.begin <= p.end && p.end < len) : (p == PinSpan{});
-  };
-  auto prev_valid_begin = [](int prev_begin, int prev_len, PinSpan prev_pin, int prev_owned) {
-    const int commit = std::clamp(prev_owned - prev_begin, 0, prev_len);
-    return !prev_pin.empty() ? (prev_begin + prev_pin.begin) : (prev_begin + commit);
-  };
-  int prev_owned_v = 0, prev_owned_a = 0;
+  std::vector<window::Span> spans;
+  std::vector<window::PinSpan> v_pins;
+  std::vector<window::PinSpan> a_pins;
+  spans.reserve(windows.size());
+  if (seq_steps > 0) {
+    v_pins.reserve(windows.size());
+    if (!ctx.audio_forced) a_pins.reserve(windows.size());
+  }
   for (std::size_t wi = 0; wi < windows.size(); ++wi) {
     const ContextWindow& w = windows[wi];
-    if (w.video_len != ctx.win_t || w.audio_len != ctx.win_audio_t)
-      throw std::runtime_error("sampler: all context windows must have identical video/audio dimensions");
-    if (int(w.video_weights.size()) != ctx.win_t || int(w.audio_weights.size()) != ctx.win_audio_t)
-      throw std::runtime_error("sampler: context window weight length mismatch");
-    if (w.video_begin < 0 || w.video_begin + w.video_len > base.video_t ||
-        w.audio_begin < 0 || w.audio_begin + w.audio_len > base.audio_t)
-      throw std::runtime_error("sampler: context window span out of bounds");
-    if (!valid_pin(w.pin_video, w.video_len))
-      throw std::runtime_error("sampler: invalid video carry pin range");
-    if (!valid_pin(w.pin_audio, w.audio_len))
-      throw std::runtime_error("sampler: invalid audio carry pin range");
-    if (seq_steps > 0 && wi > 0) {
-      const ContextWindow& prev = windows[wi - 1];
-      if (!w.pin_video.empty() &&
-          (w.video_begin + w.pin_video.begin < prev_valid_begin(prev.video_begin, prev.video_len, prev.pin_video, prev_owned_v) ||
-           w.video_begin + w.pin_video.end > prev.video_begin + prev.video_len))
-        throw std::runtime_error("sampler: video carry pin exceeds previous window valid span");
-      if (w.audio_len > 0 && !ctx.audio_forced && !w.pin_audio.empty() &&
-          (w.audio_begin + w.pin_audio.begin < prev_valid_begin(prev.audio_begin, prev.audio_len, prev.pin_audio, prev_owned_a) ||
-           w.audio_begin + w.pin_audio.end > prev.audio_begin + prev.audio_len))
-        throw std::runtime_error("sampler: audio carry pin exceeds previous window valid span");
-      prev_owned_v = std::max(prev_owned_v, prev.video_begin + prev.video_len);
-      prev_owned_a = std::max(prev_owned_a, prev.audio_begin + prev.audio_len);
+    spans.push_back(window::Span{
+        .video_begin = w.video_begin,
+        .video_len = w.video_len,
+        .audio_begin = w.audio_begin,
+        .audio_len = w.audio_len,
+        .video_weights = w.video_weights,
+        .audio_weights = w.audio_weights,
+    });
+    if (seq_steps > 0) {
+      v_pins.push_back(w.pin_video);
+      if (!ctx.audio_forced) a_pins.push_back(w.pin_audio);
     }
     if (!w.text.empty()) ctx.has_per_win_text = true;
     if (seq_steps > 0 && (!w.pin_video.empty() || !w.pin_audio.empty())) ctx.has_any_pin = true;
     if (wi > 0 && (!same_layout_plan(w.layout, w0.layout) || w.layout.positions != w0.layout.positions))
       ctx.is_shared_rope = false;
   }
+  window::validate_spans(spans, base.video_t, base.audio_t, v_pins, a_pins);
   if ((ctx.audio_forced || ctx.has_audio_mask) && ctx.win_a_floats > 0 && base.clean_audio.size() < ctx.total_a_floats)
     throw std::runtime_error("sampler: render_windowed audio lock requires populated clean_audio");
   if (seq_steps > 0 && base.noise_video.size() < ctx.total_v_floats)
@@ -931,22 +889,13 @@ void prepare_phase2_state(Model& model, const Request& base, std::span<const Con
 void normalize_windowed_output(const Request& base, const WindowContext& ctx, int step,
                                std::vector<float>& acc_video, std::vector<float>& acc_audio,
                                const std::vector<float>& w_video, const std::vector<float>& w_audio) {
-  const std::size_t f = std::size_t(ctx.hw);
-  for (int c = 0; c < latent_channels; ++c) {
-    float* ch = acc_video.data() + std::size_t(c) * base.video_t * f;
-    for (int t = 0; t < base.video_t; ++t) {
-      const float inv = 1.f / w_video[t];
-      float* row = ch + std::size_t(t) * f;
-      for (std::size_t i = 0; i < f; ++i) row[i] *= inv;
-    }
-  }
+  window::normalize_accum(acc_video.data(), base.video_t, w_video, latent_channels, ctx.hw,
+                          window::LatentLayout::c_t_hw);
   if (ctx.audio_forced) {
     acc_audio = base.clean_audio;
   } else if (ctx.total_a_floats > 0) {
-    for (int lane = 0; lane < audio_in * audio_streams; ++lane) {
-      float* row = acc_audio.data() + std::size_t(lane) * base.audio_t;
-      for (int t = 0; t < base.audio_t; ++t) row[t] /= w_audio[t];
-    }
+    window::normalize_accum(acc_audio.data(), base.audio_t, w_audio, audio_in * audio_streams, 1,
+                            window::LatentLayout::c_t_hw);
   }
   if (ctx.has_video_mask && base.clean_video.size() >= ctx.total_v_floats) {
     const float diff_t = diff_threshold_for_step(base.sigmas, step, base.diff_diffusion, true);

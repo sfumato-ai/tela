@@ -13,6 +13,7 @@
 #include "models/h3/ref_lora.h"
 #include "models/common/guidance.h"
 #include "models/common/sampler.h"
+#include "models/common/window.h"
 #include "models/h3/config.h"
 #include "models/common/spectral.h"
 #include "models/h3/step_head.h"
@@ -49,11 +50,7 @@ inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidde
 inline constexpr float k_visual_pin = 0.999f;
 
 inline float pinned_video_timestep(float prefix_noise_aug, float sigma_v, float default_pin = k_visual_pin) noexcept {
-  const float sv = std::max(sigma_v, 1e-6f);
-  const float t_v = 1.f - sv;
-  if (!(prefix_noise_aug > 0.f)) return std::max(t_v, default_pin);
-  const float sigma_pin = std::min(prefix_noise_aug, sv);
-  return std::max(t_v, std::min(default_pin, 1.f - sigma_pin));
+  return window::pinned_video_timestep(prefix_noise_aug, sigma_v, default_pin);
 }
 
 struct DitGraphCache;

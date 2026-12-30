@@ -328,6 +328,7 @@ add_library(tela_options_host STATIC
   src/models/common/quant_meta.cpp
   src/models/common/spectral.cpp
   src/models/common/tokenizer_io.cpp
+  src/models/common/window.cpp
   src/engine/options.cpp
   src/engine/probe_host.cpp
 )
@@ -968,6 +969,7 @@ if(TELA_TESTS)
   add_custom_target(tela_cpu_tests)
   include("${CMAKE_CURRENT_LIST_DIR}/cmake/TelaTargets.cmake")
 
+  tela_add_host_test(common_window tests/cpu/models/common_window.cpp tela_options_host)
   tela_add_host_test(core_admission tests/cpu/core/admission.cpp tela_core_host)
   tela_add_host_test(core_bf16 tests/cpu/core/core_bf16.cpp tela_core_host)
   tela_add_host_test(core_fetch tests/cpu/core/core_fetch.cpp tela_core_host)

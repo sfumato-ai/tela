@@ -972,45 +972,45 @@ int main() {
       const engine::WindowPlan p3 = engine::plan_windows(57, 320, 0, 90, 0);
       check::require(p2.windows.size() == 2 && p3.windows.size() == 3, "2-window and 3-window plans");
       const auto plain_split = engine::split_prompt_for_windows("Plain unsplit prompt without delimiters", p2);
-      check::require(plain_split.texts.empty() && plain_split.beat_count == 0 && !plain_split.had_separator,
+      check::require(plain_split.texts.empty() && plain_split.beat_count == 0 && !plain_split.split_active,
                      "plain prompt returns empty (shared prompt fast path)");
       const auto pipe_split = engine::split_prompt_for_windows("Window one action | Window two action", p2);
-      check::require(pipe_split.had_separator && pipe_split.beat_count == 2 && pipe_split.texts.size() == 2 &&
+      check::require(pipe_split.split_active && pipe_split.beat_count == 2 && pipe_split.texts.size() == 2 &&
                          pipe_split.texts[0] == "Window one action" && pipe_split.texts[1] == "Window two action",
                      "single-line pipe-delimited prompt splits 1:1 across windows");
-      check::require(!engine::split_prompt_for_windows("Window one action | Window two action", p2, false).had_separator,
+      check::require(!engine::split_prompt_for_windows("Window one action | Window two action", p2, false).split_active,
                      "single-line pipe is disabled when allow_single_pipe=false");
       const auto dbl_split = engine::split_prompt_for_windows("Line1\nWin one || Line2\nWin two", p2, false);
-      check::require(dbl_split.had_separator && dbl_split.beat_count == 2 && dbl_split.texts.size() == 2 &&
+      check::require(dbl_split.split_active && dbl_split.beat_count == 2 && dbl_split.texts.size() == 2 &&
                          dbl_split.texts[0] == "Line1\nWin one" && dbl_split.texts[1] == "Line2\nWin two",
                      "space-padded double-pipe splits multiline prompts cleanly");
       const auto nl_split = engine::split_prompt_for_windows("Line1\nWin one\n\n||\n\nLine2\nWin two", p2, false);
-      check::require(nl_split.had_separator && nl_split.beat_count == 2 && nl_split.texts.size() == 2 &&
+      check::require(nl_split.split_active && nl_split.beat_count == 2 && nl_split.texts.size() == 2 &&
                          nl_split.texts[0] == "Line1\nWin one" && nl_split.texts[1] == "Line2\nWin two",
                      "newline-surrounded || splits multiline prompts cleanly");
       const auto crlf_split = engine::split_prompt_for_windows("Win one\r\n||\r\nWin two", p2, false);
-      check::require(crlf_split.had_separator && crlf_split.beat_count == 2 && crlf_split.texts.size() == 2 &&
+      check::require(crlf_split.split_active && crlf_split.beat_count == 2 && crlf_split.texts.size() == 2 &&
                          crlf_split.texts[0] == "Win one" && crlf_split.texts[1] == "Win two",
                      "CRLF-surrounded || splits cleanly");
       const auto bracket_split =
           engine::split_prompt_for_windows("[ref | beat 1]\nLine 1\n\n||\n\n[ref | beat 3]\nLine 2", p2);
-      check::require(bracket_split.had_separator && bracket_split.beat_count == 2 && bracket_split.texts.size() == 2 &&
+      check::require(bracket_split.split_active && bracket_split.beat_count == 2 && bracket_split.texts.size() == 2 &&
                          bracket_split.texts[0] == "[ref | beat 1]\nLine 1" &&
                          bracket_split.texts[1] == "[ref | beat 3]\nLine 2",
                      "multiline prompt with [ref | beat 3] splits on || only, never single |");
       const auto too_many = engine::split_prompt_for_windows("Beat A\n\n||\n\nBeat B\n\n||\n\nBeat C", p2);
-      check::require(too_many.had_separator && too_many.beat_count == 3 && too_many.texts.size() == 2 &&
+      check::require(too_many.split_active && too_many.beat_count == 3 && too_many.texts.size() == 2 &&
                          too_many.texts[0] == "Beat A" && too_many.texts[1] == "Beat B",
                      "excess beats report beat_count > windows and drop trailing beat");
       const auto too_few = engine::split_prompt_for_windows("Beat A\n\n||\n\nBeat B", p3);
-      check::require(too_few.had_separator && too_few.beat_count == 2 && too_few.texts.size() == 3 &&
+      check::require(too_few.split_active && too_few.beat_count == 2 && too_few.texts.size() == 3 &&
                          too_few.texts[0] == "Beat A" && too_few.texts[1] == "Beat B" && too_few.texts[2] == "Beat B",
                      "fewer beats report beat_count < windows and repeat last beat");
       const auto bare_dbl = engine::split_prompt_for_windows("Beat A||Beat B", p2);
-      check::require(!bare_dbl.had_separator && bare_dbl.texts.empty(),
+      check::require(!bare_dbl.split_active && bare_dbl.texts.empty(),
                      "bare || without whitespace does not split");
       const auto one_beat = engine::split_prompt_for_windows("Beat A\n||\n   ", p2);
-      check::require(one_beat.had_separator && one_beat.beat_count == 1 && one_beat.texts.empty(),
+      check::require(one_beat.split_active && one_beat.beat_count == 1 && one_beat.texts.empty(),
                      "separator with only 1 non-empty beat reports had_separator and empty texts");
       check::require(engine::split_prompt_for_windows("Line1\n(at 0.5 s) A | B\n(at 4.0 s) C", p2).texts.empty(),
                      "multiline prompt without || is never silently rewritten");
