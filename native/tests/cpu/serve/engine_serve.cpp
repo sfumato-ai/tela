@@ -3919,14 +3919,27 @@ void test_magi2_http_security_and_fps_seconds() {
       write_safetensors(lat_ok, tv, md);
     }
 
-    // Multi-segment rejected.
+    // Multi-segment latent-only stitch succeeds on CPU without requiring CUDA.
     {
       engine::DecodeBuild db{};
-      db.inputs = {{lat_ok, -1}, {lat_ok, -1}};
+      db.inputs = {{lat_ok, -1}, {lat_ok, 1}};
+      db.output = tmp.dir / "stitched.safetensors";
+      const engine::DecodeSummary summary = engine::decode_latents(db);
+      require(summary.family == "magi2" && summary.segments == 2 && summary.latent_only,
+              "multi-segment latent stitch summary mismatch");
+      require(summary.overlap_frames == std::vector<int>{1}, "multi-segment overlap mismatch");
+      const Safetensors stitched_st(db.output);
+      require(stitched_st.at("video").shape == std::vector<std::int64_t>({48, 3, 4, 4}),
+              "stitched video tensor shape must be [48, 3, 4, 4]");
+    }
+    // Invalid multi-segment overlap (overlap >= segment T) rejected fail-fast.
+    {
+      engine::DecodeBuild db{};
+      db.inputs = {{lat_ok, -1}, {lat_ok, 2}};
       db.output = tmp.dir / "out.mp4";
       db.options = {"turbo-vae=" + parse::utf8_from_path(dummy_tvae)};
       const std::string err = check::error_of([&] { (void)engine::decode_latents(db); });
-      require(err.find("multi-segment") != std::string::npos, "multi-segment decode must fail fast, got: " + err);
+      require(err.find("overlap") != std::string::npos, "invalid multi-segment overlap must fail fast, got: " + err);
     }
     // Missing --turbo-vae rejected.
     {
