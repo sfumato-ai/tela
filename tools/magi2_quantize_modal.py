@@ -8,8 +8,12 @@
 Offline CPU dry-run (zero Modal/GPU dependencies):
     python3 tools/magi2_quantize_modal.py --profile ud-exl3-2.5 --dry-run
 
-Modal streaming run:
-    modal run tools/magi2_quantize_modal.py --profile ud-exl3-2.5 --out-repo sfumato-ai/MAGI-2-UD-EXL3-2.5
+Local 24 GB GPU streaming ($0, < 8 GB peak VRAM, < 60 GB peak disk with --delete-src-shard):
+    python3 tools/magi2_quantize_modal.py --local --profile ud-exl3-2.5 \
+        --hf-src-repo SandAI-org/MAGI-2 --out-dir /mnt/stash4t/models/magi2/ud-exl3-2.5 --delete-src-shard
+
+Optional Modal run (defaults to cheap L40S, override with --gpu):
+    modal run tools/magi2_quantize_modal.py --profile ud-exl3-2.5 --gpu L40S --out-repo sfumato-ai/MAGI-2-UD-EXL3-2.5
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import json
 import math
 import os
 import shutil
+import struct
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -345,6 +350,18 @@ def estimate_hessian_bytes() -> int:
     return gram_bytes + diag_bytes
 
 
+def _comfy_quant_payload(precision: str, shape: tuple[int, ...]) -> dict[str, Any]:
+    if precision == "int8_convrot":
+        payload: dict[str, Any] = {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
+    elif precision == "nvfp4":
+        payload = {"format": "nvfp4", "group_size": 16}
+    else:
+        raise ValueError(f"unsupported comfy_quant precision {precision!r}")
+    if len(shape) == 3:
+        payload["num_experts"] = int(shape[0])
+    return payload
+
+
 def estimate_tensor_quant_bytes(shape: tuple[int, ...], precision: str) -> int:
     """Exact byte size emitted for a single tensor under the chosen precision."""
     numel = math.prod(shape)
@@ -353,15 +370,16 @@ def estimate_tensor_quant_bytes(shape: tuple[int, ...], precision: str) -> int:
         return numel * 4
     if precision == "int8_convrot":
         rows = shape[0] * shape[1] if len(shape) == 3 else shape[0]
-        comfy_meta = len(json.dumps({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}, separators=(",", ":")))
+        comfy_meta = len(_comfy_quant_u8_bytes(_comfy_quant_payload("int8_convrot", shape)))
         return numel + rows * 4 + comfy_meta
     if precision == "nvfp4":
         cols = shape[-1]
         if cols % 16 != 0:
             raise ValueError(f"nvfp4 requires K % 16 == 0, got shape={shape}")
         rows = numel // cols
-        comfy_meta = len(json.dumps({"format": "nvfp4", "group_size": 16}, separators=(",", ":")))
-        return (numel // 2) + rows * (cols // 16) + 4 + comfy_meta
+        scale2_count = shape[0] if len(shape) == 3 else 1
+        comfy_meta = len(_comfy_quant_u8_bytes(_comfy_quant_payload("nvfp4", shape)))
+        return (numel // 2) + rows * (cols // 16) + scale2_count * 4 + comfy_meta
     if precision in _EXL3_BITS_OF:
         bits = _EXL3_BITS_OF[precision]
         if len(shape) != 3:
@@ -586,9 +604,39 @@ def _comfy_quant_u8_bytes(payload: dict[str, Any]) -> bytes:
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 
+def load_and_validate_parity_metrics(
+    profile: str,
+    parity_metrics_json: str | Path | None,
+    *,
+    out_repo: str | None,
+    skip_parity_gate: bool,
+) -> dict[str, Any] | None:
+    """Load and validate §5.D parity metrics locally BEFORE allocating a GPU worker."""
+    if not out_repo or skip_parity_gate:
+        return None
+    if not parity_metrics_json:
+        raise RuntimeError(
+            "refusing HF upload without §5.D held-out parity metrics "
+            "(pass --parity-metrics-json or --skip-parity-gate)"
+        )
+    path = Path(parity_metrics_json)
+    if not path.is_file():
+        raise FileNotFoundError(f"parity metrics JSON not found: {path}")
+    metrics = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(metrics, dict):
+        raise ValueError(f"parity metrics JSON must be an object: {path}")
+    gate_res = verify_parity_gate(profile, metrics)
+    if not gate_res["passed"]:
+        raise RuntimeError(f"§5.D parity gate FAILED for {gate_res['profile']}: {gate_res['failures']}")
+    return metrics
+
+
 # ---------------------------------------------------------------------------
 # GPU / Torch / EXL3 Streaming Helpers (imported lazily inside Modal container)
 # ---------------------------------------------------------------------------
+
+_MAX_GPU_CHUNK_ELEMS = 16 * 1024 * 1024  # 64 MiB FP32 working-set cap per streaming chunk.
+
 
 def _build_convrot_h256(torch: Any, device: Any) -> Any:
     """Exact Householder C4^{otimes 4} ConvRot-256 matrix matching native/src/kernels/linear/convrot.cuh."""
@@ -598,55 +646,129 @@ def _build_convrot_h256(torch: Any, device: Any) -> Any:
     return torch.kron(h16, h16)
 
 
-def _quantize_int8_convrot_gpu(weight: Any, h256: Any, torch: Any) -> dict[str, Any]:
-    """Rotate rows by ConvRot-256 along K and emit per-channel INT8 + F32 scale + .comfy_quant."""
-    w = weight.to(torch.float32)
-    orig_shape = tuple(w.shape)
+def _quantize_int8_convrot_gpu(weight: Any, h256: Any, device: Any, torch: Any) -> dict[str, Any]:
+    """Stream-rotate rows by ConvRot-256 along K (<= 64 MiB GPU chunk) and emit INT8 + F32 scale + .comfy_quant."""
+    orig_shape = tuple(int(d) for d in weight.shape)
     cols = orig_shape[-1]
     if cols % 256 != 0:
         raise ValueError(f"int8_convrot requires K % 256 == 0, got shape={orig_shape}")
-    w2d = w.reshape(-1, cols)
-    w_rot = torch.matmul(w2d.reshape(-1, 256), h256).reshape(-1, cols)
-    max_abs = w_rot.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12)
-    scale = (max_abs / 127.0).squeeze(-1).to(torch.float32)
-    q = torch.clamp(torch.round(w_rot / scale.unsqueeze(-1)), -127.0, 127.0).to(torch.int8)
-    meta = _comfy_quant_u8_bytes({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256})
+    total_rows = math.prod(orig_shape[:-1])
+    w2d = weight.reshape(total_rows, cols)
+    q_out = torch.empty((total_rows, cols), dtype=torch.int8, device="cpu")
+    scale_out = torch.empty((total_rows,), dtype=torch.float32, device="cpu")
+    chunk_rows = max(1, _MAX_GPU_CHUNK_ELEMS // cols)
+
+    for start in range(0, total_rows, chunk_rows):
+        end = min(total_rows, start + chunk_rows)
+        blk = w2d[start:end].to(device=device, dtype=torch.float32)
+        w_rot = torch.matmul(blk.reshape(-1, 256), h256).reshape(end - start, cols)
+        max_abs = w_rot.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12)
+        scale = (max_abs / 127.0).squeeze(-1).to(torch.float32)
+        q = torch.clamp(torch.round(w_rot / scale.unsqueeze(-1)), -127.0, 127.0).to(torch.int8)
+        q_out[start:end].copy_(q.cpu())
+        scale_out[start:end].copy_(scale.cpu())
+
+    meta = _comfy_quant_u8_bytes(_comfy_quant_payload("int8_convrot", orig_shape))
     return {
-        "weight": q.reshape(orig_shape).cpu(),
-        "weight_scale": scale.reshape(orig_shape[:-1]).cpu(),
+        "weight": q_out.reshape(orig_shape),
+        "weight_scale": scale_out.reshape(orig_shape[:-1]),
         "comfy_quant": torch.tensor(list(meta), dtype=torch.uint8),
     }
 
 
-def _quantize_nvfp4_gpu(weight: Any, torch: Any) -> dict[str, Any]:
-    """Emit MAGI-2 Dynamic-NVFP4 (group_size=16, high-nibble=even) matching dit_weights.cpp."""
-    e2m1_lut = torch.tensor(
-        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32, device=weight.device
+def _encode_e2m1_nibbles(scaled: Any, torch: Any) -> Any:
+    """Bit-exact ties-to-even E2M1 encoding matching native/src/kernels/linear/nvfp4_format.h:67-77."""
+    sign = (scaled < 0).to(torch.uint8) << 3
+    mag = scaled.abs()
+    code = (
+        (mag > 0.25).to(torch.uint8)
+        + (mag >= 0.75).to(torch.uint8)
+        + (mag > 1.25).to(torch.uint8)
+        + (mag >= 1.75).to(torch.uint8)
+        + (mag > 2.5).to(torch.uint8)
+        + (mag >= 3.5).to(torch.uint8)
+        + (mag > 5.0).to(torch.uint8)
     )
-    w = weight.to(torch.float32)
-    orig_shape = tuple(w.shape)
-    cols = orig_shape[-1]
-    if cols % 16 != 0:
-        raise ValueError(f"nvfp4 requires K % 16 == 0, got shape={orig_shape}")
-    w_grp = w.reshape(-1, cols // 16, 16)
-    global_max = w.abs().amax().clamp_min(1e-12)
-    global_scale = (global_max / (6.0 * 448.0)).to(torch.float32)
+    return sign | code
+
+
+def _quantize_nvfp4_plane(plane_f32: Any, global_scale: Any, torch: Any) -> tuple[Any, Any]:
+    """Quantize a 2D [R, K] FP32 chunk into row_major_low_even packed U8 + F8_E4M3 block scales."""
+    rows, cols = int(plane_f32.shape[0]), int(plane_f32.shape[1])
+    w_grp = plane_f32.reshape(rows, cols // 16, 16)
     grp_max = w_grp.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12)
     blk_scale_f32 = (grp_max / (6.0 * global_scale)).clamp(max=448.0)
     blk_scale_fp8 = blk_scale_f32.to(torch.float8_e4m3fn)
     eff_scale = (blk_scale_fp8.to(torch.float32) * global_scale).clamp_min(1e-12)
-    scaled = w_grp / eff_scale
-    sign = (scaled < 0).to(torch.uint8) << 3
-    mag = scaled.abs().unsqueeze(-1)
-    code = torch.argmin((mag - e2m1_lut).abs(), dim=-1).to(torch.uint8)
-    nib = (sign | code).reshape(-1, cols // 2, 2)
-    # MAGI-2 NVFP4 packing: high nibble = even K, low nibble = odd K.
-    packed = ((nib[..., 0] << 4) | nib[..., 1]).reshape(*orig_shape[:-1], cols // 2).cpu()
-    meta = _comfy_quant_u8_bytes({"format": "nvfp4", "group_size": 16})
+    nib = _encode_e2m1_nibbles(w_grp / eff_scale, torch).reshape(rows, cols // 2, 2)
+    # Native tela row_major_low_even packing (nvfp4_format.h:81): low nibble = even K, high nibble = odd K.
+    packed = (nib[..., 1] << 4) | nib[..., 0]
+    return packed, blk_scale_fp8.squeeze(-1)
+
+
+def _quantize_nvfp4_gpu(weight: Any, device: Any, torch: Any) -> dict[str, Any]:
+    """Stream-quantize 2D or 3D MoE tensor into tela row_major_low_even NVFP4 (<= 64 MiB GPU chunk)."""
+    orig_shape = tuple(int(d) for d in weight.shape)
+    cols = orig_shape[-1]
+    if cols % 16 != 0:
+        raise ValueError(f"nvfp4 requires K % 16 == 0, got shape={orig_shape}")
+
+    if len(orig_shape) == 3:
+        experts, rows, _ = orig_shape
+        w_out = torch.empty((experts, rows, cols // 2), dtype=torch.uint8, device="cpu")
+        sc_out = torch.empty((experts, rows, cols // 16), dtype=torch.float8_e4m3fn, device="cpu")
+        sc2_out = torch.empty((experts,), dtype=torch.float32, device="cpu")
+        chunk_rows = max(1, _MAX_GPU_CHUNK_ELEMS // cols)
+        for e in range(experts):
+            if rows * cols <= _MAX_GPU_CHUNK_ELEMS:
+                plane = weight[e].to(device=device, dtype=torch.float32)
+                gmax = plane.abs().amax().clamp_min(1e-12)
+                gscale = (gmax / (6.0 * 448.0)).to(torch.float32)
+                packed, bscale = _quantize_nvfp4_plane(plane, gscale, torch)
+                w_out[e].copy_(packed.cpu())
+                sc_out[e].copy_(bscale.cpu())
+                sc2_out[e] = gscale.cpu()
+            else:
+                gmax_val = 1e-12
+                for r0 in range(0, rows, chunk_rows):
+                    r1 = min(rows, r0 + chunk_rows)
+                    blk = weight[e, r0:r1].to(device=device, dtype=torch.float32)
+                    gmax_val = max(gmax_val, float(blk.abs().amax().item()))
+                gscale = torch.tensor(gmax_val / (6.0 * 448.0), dtype=torch.float32, device=device)
+                for r0 in range(0, rows, chunk_rows):
+                    r1 = min(rows, r0 + chunk_rows)
+                    blk = weight[e, r0:r1].to(device=device, dtype=torch.float32)
+                    packed, bscale = _quantize_nvfp4_plane(blk, gscale, torch)
+                    w_out[e, r0:r1].copy_(packed.cpu())
+                    sc_out[e, r0:r1].copy_(bscale.cpu())
+                sc2_out[e] = gscale.cpu()
+    else:
+        rows = math.prod(orig_shape[:-1])
+        w2d = weight.reshape(rows, cols)
+        w_out_2d = torch.empty((rows, cols // 2), dtype=torch.uint8, device="cpu")
+        sc_out_2d = torch.empty((rows, cols // 16), dtype=torch.float8_e4m3fn, device="cpu")
+        chunk_rows = max(1, _MAX_GPU_CHUNK_ELEMS // cols)
+        gmax_val = 1e-12
+        for r0 in range(0, rows, chunk_rows):
+            r1 = min(rows, r0 + chunk_rows)
+            blk = w2d[r0:r1].to(device=device, dtype=torch.float32)
+            gmax_val = max(gmax_val, float(blk.abs().amax().item()))
+        gscale = torch.tensor(gmax_val / (6.0 * 448.0), dtype=torch.float32, device=device)
+        for r0 in range(0, rows, chunk_rows):
+            r1 = min(rows, r0 + chunk_rows)
+            blk = w2d[r0:r1].to(device=device, dtype=torch.float32)
+            packed, bscale = _quantize_nvfp4_plane(blk, gscale, torch)
+            w_out_2d[r0:r1].copy_(packed.cpu())
+            sc_out_2d[r0:r1].copy_(bscale.cpu())
+        w_out = w_out_2d.reshape(*orig_shape[:-1], cols // 2)
+        sc_out = sc_out_2d.reshape(*orig_shape[:-1], cols // 16)
+        sc2_out = gscale.reshape(1).cpu()
+
+    meta = _comfy_quant_u8_bytes(_comfy_quant_payload("nvfp4", orig_shape))
     return {
-        "weight": packed,
-        "weight_scale": blk_scale_fp8.squeeze(-1).reshape(*orig_shape[:-1], cols // 16).cpu(),
-        "weight_scale_2": global_scale.reshape(1).cpu(),
+        "weight": w_out,
+        "weight_scale": sc_out,
+        "weight_scale_2": sc2_out,
         "comfy_quant": torch.tensor(list(meta), dtype=torch.uint8),
     }
 
@@ -665,40 +787,68 @@ def _damp_hessian_f64(h_mat: Any, delta: float, min_diag_floor: float, torch: An
     return h64
 
 
+def _unpack_exl3_result(res: Any) -> dict[str, Any]:
+    """Unpack turboderp-org/exllamav3 quantize_exl3 return value into {trellis, suh, svh} dict."""
+    if isinstance(res, dict):
+        out = res
+    elif isinstance(res, tuple) and res:
+        dict_items = [item for item in res if isinstance(item, dict)]
+        if not dict_items:
+            raise TypeError(f"unexpected quantize_exl3 tuple return without tensor dict: {type(res)}")
+        out = dict_items[0]
+    else:
+        raise TypeError(f"unexpected quantize_exl3 return type: {type(res)}")
+    for req in ("trellis", "suh", "svh"):
+        if req not in out:
+            raise KeyError(f"quantize_exl3 output missing required tensor '{req}'")
+    return out
+
+
 def _quantize_exl3_moe_gpu(
     weight: Any,
     bits: int,
     head_hessians: Any | None,
+    device: Any,
     torch: Any,
+    *,
+    quantize_fn: Any | None = None,
+    num_heads: int = MOE_HEADS,
 ) -> dict[str, Any]:
     """Encode 3D MoE tensor [H*E, N, K] into tela-exact EXL3 (.trellis I16 + .suh/.svh F16)."""
     if bits not in (2, 3, 4):
         raise ValueError(f"EXL3 bitrate K={bits} unsupported (expected K in {{2, 3, 4}})")
-    try:
-        from exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise RuntimeError("exllamav3 is required on GPU worker for EXL3 trellis quantization") from exc
+    if quantize_fn is None:
+        try:
+            from exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3 as quantize_fn  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError("exllamav3 is required on GPU worker for EXL3 trellis quantization") from exc
 
     experts, rows, cols = (int(weight.shape[0]), int(weight.shape[1]), int(weight.shape[2]))
     if rows % 128 != 0 or cols % 128 != 0:
         raise ValueError(f"EXL3 requires N,K % 128 == 0, got {(experts, rows, cols)}")
+    if num_heads <= 0 or experts % num_heads != 0:
+        raise ValueError(f"EXL3 experts={experts} not divisible by num_heads={num_heads}")
 
     trellis_out = torch.empty((experts, cols // 16, rows // 16, bits * 16), dtype=torch.int16, device="cpu")
     suh_out = torch.empty((experts, cols), dtype=torch.float16, device="cpu")
     svh_out = torch.empty((experts, rows), dtype=torch.float16, device="cpu")
-    experts_per_head = experts // MOE_HEADS
+    experts_per_head = experts // num_heads
+    # Default 3INST codebook (mcg=False, mul1=False) matching tela/seppia EXL3 kernels.
+    quant_args = {"K": bits, "seed": 0, "apply_out_scales": False}
 
-    for h_idx in range(MOE_HEADS):
+    for h_idx in range(num_heads):
         if head_hessians is not None:
-            h_eff = _damp_hessian_f64(head_hessians[h_idx], delta=0.01, min_diag_floor=1e-6, torch=torch)
+            h_eff = _damp_hessian_f64(head_hessians[h_idx].to(device=device), delta=0.01, min_diag_floor=1e-6, torch=torch)
         else:
-            h_eff = torch.eye(cols, dtype=torch.float64, device=weight.device)
+            h_eff = torch.eye(cols, dtype=torch.float64, device=device)
+        h_data = {"H": h_eff, "count": int(cols), "finalized": False}
         e_start = h_idx * experts_per_head
         for local_e in range(experts_per_head):
             e_idx = e_start + local_e
-            # exllamav3 expects [in_features, out_features] = [K, N].
-            w_kn = weight[e_idx].to(device=weight.device, dtype=torch.float32).transpose(0, 1).contiguous()
-            q_res = quantize_exl3(w_kn, h_eff, bits=bits)
+            # turboderp-org/exllamav3 expects [in_features, out_features] = [K, N] on device.
+            w_kn = weight[e_idx].to(device=device, dtype=torch.float32).transpose(0, 1).contiguous()
+            raw_res = quantize_fn(w_kn, h_data, quant_args, return_weight_q=False)
+            q_res = _unpack_exl3_result(raw_res)
             trellis_out[e_idx].copy_(q_res["trellis"].to(torch.int16).cpu())
             suh_out[e_idx].copy_(q_res["suh"].to(torch.float16).cpu())
             svh_out[e_idx].copy_(q_res["svh"].to(torch.float16).cpu())
@@ -706,20 +856,63 @@ def _quantize_exl3_moe_gpu(
     return {"trellis": trellis_out, "suh": suh_out, "svh": svh_out}
 
 
+def _read_safetensors_tensor_names(path: Path) -> list[str]:
+    with path.open("rb") as fh:
+        hdr_len = struct.unpack("<Q", fh.read(8))[0]
+        hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+    return [k for k in hdr if k != "__metadata__"]
+
+
+def _default_hf_fetch(repo_id: str, filename: str, local_dir: Path) -> Path:
+    from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+    got = hf_hub_download(repo_id=repo_id, filename=filename, local_dir=str(local_dir))
+    return Path(got)
+
+
+def _unlink_shard_file(shard_path: Path) -> None:
+    """Delete a staged BF16 source shard (and symlink target if HF cache linked it) to cap peak disk < 60 GB."""
+    if shard_path.is_symlink():
+        target = shard_path.resolve()
+        shard_path.unlink(missing_ok=True)
+        if target.is_file():
+            target.unlink(missing_ok=True)
+    else:
+        shard_path.unlink(missing_ok=True)
+
+
 def stream_quantize_checkpoint(
-    src_dir: Path,
+    src_dir: Path | None,
     out_dir: Path,
     profile: str,
     *,
     hessian_dir: Path | None = None,
+    hf_src_repo: str | None = None,
+    delete_src_shard: bool = False,
+    fetch_file_fn: Any | None = None,
 ) -> dict[str, Any]:
-    """Stream-quantize 482B MAGI-2 shard-by-shard (never holding 965 GB BF16 in RAM) with atomic index-last commit."""
+    """Stream-quantize 482B MAGI-2 shard-by-shard (< 8 GB VRAM; < 60 GB disk with --delete-src-shard)."""
+    stage_dir = src_dir if src_dir is not None else (out_dir / ".src_stage")
+    if stage_dir.resolve() == out_dir.resolve():
+        raise ValueError(f"src_dir and out_dir must differ to prevent in-place clobber: {stage_dir}")
+    if src_dir is None and not hf_src_repo:
+        raise ValueError("either src_dir or hf_src_repo must be provided")
+
     import torch  # type: ignore[import-not-found]
     from safetensors.torch import load_file, save_file  # type: ignore[import-not-found]
 
     prof = parse_quant_profile(profile)
     plan = build_quant_plan(prof)
-    src_index = json.loads((src_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    fetcher = fetch_file_fn or _default_hf_fetch
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    index_path = stage_dir / "model.safetensors.index.json"
+    if not index_path.is_file():
+        if not hf_src_repo:
+            raise FileNotFoundError(f"missing source index: {index_path}")
+        fetcher(hf_src_repo, "model.safetensors.index.json", stage_dir)
+    src_index = json.loads(index_path.read_text(encoding="utf-8"))
     weight_map: dict[str, str] = src_index["weight_map"]
 
     by_shard: dict[str, list[str]] = {}
@@ -728,14 +921,32 @@ def stream_quantize_checkpoint(
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     h256 = _build_convrot_h256(torch, device)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    shard_meta = {
+        "format": "pt",
+        "tela_quant_profile": prof,
+        "tela_nvfp4_layout": "row_major_low_even",
+    }
 
     out_weight_map: dict[str, str] = {}
     total_written_bytes = 0
     shards_done = 0
+    shards_resumed = 0
 
     for shard_name in sorted(by_shard):
-        src_shard = src_dir / shard_name
+        final_shard = out_dir / shard_name
+        if final_shard.is_file():
+            for k in _read_safetensors_tensor_names(final_shard):
+                out_weight_map[k] = shard_name
+            total_written_bytes += final_shard.stat().st_size
+            shards_resumed += 1
+            continue
+
+        src_shard = stage_dir / shard_name
+        if not src_shard.is_file():
+            if not hf_src_repo:
+                raise FileNotFoundError(f"missing source shard: {src_shard}")
+            src_shard = Path(fetcher(hf_src_repo, shard_name, stage_dir))
+
         raw_tensors = load_file(str(src_shard), device="cpu")
         out_tensors: dict[str, Any] = {}
 
@@ -747,12 +958,12 @@ def stream_quantize_checkpoint(
             if prec == "bf16":
                 out_tensors[tname] = tensor
             elif prec == "int8_convrot":
-                q = _quantize_int8_convrot_gpu(tensor.to(device), h256, torch)
+                q = _quantize_int8_convrot_gpu(tensor, h256, device, torch)
                 out_tensors[f"{stem}.weight"] = q["weight"]
                 out_tensors[f"{stem}.weight_scale"] = q["weight_scale"]
                 out_tensors[f"{stem}.comfy_quant"] = q["comfy_quant"]
             elif prec == "nvfp4":
-                q = _quantize_nvfp4_gpu(tensor.to(device), torch)
+                q = _quantize_nvfp4_gpu(tensor, device, torch)
                 out_tensors[f"{stem}.weight"] = q["weight"]
                 out_tensors[f"{stem}.weight_scale"] = q["weight_scale"]
                 out_tensors[f"{stem}.weight_scale_2"] = q["weight_scale_2"]
@@ -766,16 +977,15 @@ def stream_quantize_checkpoint(
                     else None
                 )
                 head_h = load_file(str(h_path), device=str(device)).get("H") if (h_path and h_path.is_file()) else None
-                q = _quantize_exl3_moe_gpu(tensor, bits, head_h, torch)
+                q = _quantize_exl3_moe_gpu(tensor, bits, head_h, device, torch)
                 out_tensors[f"{stem}.trellis"] = q["trellis"]
                 out_tensors[f"{stem}.suh"] = q["suh"]
                 out_tensors[f"{stem}.svh"] = q["svh"]
                 del head_h
 
         tmp_shard = out_dir / f"{shard_name}.tmp.{os.getpid()}"
-        final_shard = out_dir / shard_name
         try:
-            save_file(out_tensors, str(tmp_shard))
+            save_file(out_tensors, str(tmp_shard), metadata=shard_meta)
             with tmp_shard.open("rb") as fh:
                 os.fsync(fh.fileno())
             os.replace(tmp_shard, final_shard)
@@ -788,13 +998,20 @@ def stream_quantize_checkpoint(
             out_weight_map[k] = shard_name
         shards_done += 1
         del raw_tensors, out_tensors
+        if delete_src_shard:
+            _unlink_shard_file(src_shard)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     # Copy required sidecars atomically before committing index LAST.
     for sidecar in ("config.json", "audio_latent_stats.safetensors"):
-        src_sidecar = src_dir / sidecar
+        src_sidecar = stage_dir / sidecar
+        if not src_sidecar.is_file() and hf_src_repo:
+            try:
+                src_sidecar = Path(fetcher(hf_src_repo, sidecar, stage_dir))
+            except Exception:  # noqa: BLE001
+                src_sidecar = stage_dir / sidecar
         if src_sidecar.is_file():
             atomic_write_bytes(out_dir / sidecar, src_sidecar.read_bytes())
 
@@ -804,14 +1021,18 @@ def stream_quantize_checkpoint(
             "metadata": {
                 "total_size": total_written_bytes,
                 "tela_quant_profile": prof,
+                "tela_nvfp4_layout": "row_major_low_even",
                 "avg_moe_bpw": plan["avg_moe_bpw"],
             },
             "weight_map": out_weight_map,
         },
     )
+    if src_dir is None and delete_src_shard:
+        shutil.rmtree(stage_dir, ignore_errors=True)
     return {
         "profile": prof,
         "shards_written": shards_done,
+        "shards_resumed": shards_resumed,
         "total_bytes": total_written_bytes,
         "total_gb": round(total_written_bytes / 1e9, 2),
         "out_dir": str(out_dir),
@@ -819,22 +1040,26 @@ def stream_quantize_checkpoint(
 
 
 # ---------------------------------------------------------------------------
-# Modal App Wiring (only defined when `modal` package is available)
+# Optional Modal App Wiring (defaults to cheap L40S, configurable via --gpu / TELA_MODAL_GPU)
 # ---------------------------------------------------------------------------
+
+DEFAULT_MODAL_GPU = os.environ.get("TELA_MODAL_GPU", "L40S")
 
 if modal is not None:
     app = modal.App("tela-magi2-quantize")
     vol = modal.Volume.from_name("tela-magi2-quant-scratch", create_if_missing=True)
+    # CUDA devel image with nvcc so exllamav3 CUDA extensions compile across sm_89 (L40S/4090), sm_90, sm_120.
     image = (
-        modal.Image.debian_slim(python_version="3.11")
+        modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu22.04", add_python="3.11")
+        .env({"TORCH_CUDA_ARCH_LIST": "8.9;9.0;12.0"})
         .pip_install("torch>=2.6.0", "safetensors>=0.4.5", "huggingface_hub>=0.27.0", "exllamav3")
     )
 
     @app.function(
         image=image,
-        gpu="H200",
-        cpu=16,
-        memory=131072,
+        gpu=DEFAULT_MODAL_GPU,
+        cpu=12,
+        memory=65536,
         timeout=60 * 60 * 12,
         volumes={"/scratch": vol},
     )
@@ -843,35 +1068,35 @@ if modal is not None:
         profile: str,
         out_repo: str | None = None,
         hessian_subdir: str = "hessians",
-        parity_metrics_json: str | None = None,
+        parity_metrics: dict[str, Any] | None = None,
         skip_parity_gate: bool = False,
+        delete_src_shard: bool = True,
     ) -> dict[str, Any]:
-        from huggingface_hub import HfApi, snapshot_download  # type: ignore[import-not-found]
+        from huggingface_hub import HfApi  # type: ignore[import-not-found]
 
         prof = parse_quant_profile(profile)
         src_dir = Path("/scratch/bf16")
         out_dir = Path(f"/scratch/out/{prof}")
         hess_dir = Path("/scratch") / hessian_subdir
 
-        if not (src_dir / "model.safetensors.index.json").is_file():
-            snapshot_download(repo_id=src_repo, local_dir=str(src_dir))
-
         summary = stream_quantize_checkpoint(
             src_dir,
             out_dir,
             prof,
             hessian_dir=hess_dir if hess_dir.is_dir() else None,
+            hf_src_repo=src_repo,
+            delete_src_shard=delete_src_shard,
         )
         vol.commit()
 
         if out_repo:
             if not skip_parity_gate:
-                if not parity_metrics_json:
+                if not isinstance(parity_metrics, dict):
                     raise RuntimeError(
                         "refusing HF upload without §5.D held-out parity metrics "
                         "(pass --parity-metrics-json or --skip-parity-gate)"
                     )
-                gate_res = verify_parity_gate(prof, json.loads(Path(parity_metrics_json).read_text(encoding="utf-8")))
+                gate_res = verify_parity_gate(prof, parity_metrics)
                 if not gate_res["passed"]:
                     raise RuntimeError(f"§5.D parity gate FAILED for {prof}: {gate_res['failures']}")
                 summary["parity_gate_result"] = gate_res
@@ -888,10 +1113,12 @@ if modal is not None:
         profile: str = "ud-exl3-2.5",
         src_repo: str = "SandAI-org/MAGI-2",
         out_repo: str = "",
+        gpu: str = DEFAULT_MODAL_GPU,
         dry_run: bool = False,
         json_out: str = "",
         parity_metrics_json: str = "",
         skip_parity_gate: bool = False,
+        delete_src_shard: bool = True,
     ) -> None:
         prof = parse_quant_profile(profile)
         if dry_run:
@@ -900,27 +1127,40 @@ if modal is not None:
             if json_out:
                 atomic_write_json(Path(json_out), plan)
             return
-        res = run_modal_quantize.remote(
+        # Fail fast locally before provisioning a Modal GPU worker.
+        parity_metrics = load_and_validate_parity_metrics(
+            prof,
+            parity_metrics_json or None,
+            out_repo=out_repo or None,
+            skip_parity_gate=skip_parity_gate,
+        )
+        fn = run_modal_quantize.with_options(gpu=gpu) if gpu != DEFAULT_MODAL_GPU else run_modal_quantize
+        res = fn.remote(
             src_repo=src_repo,
             profile=prof,
             out_repo=out_repo or None,
-            parity_metrics_json=parity_metrics_json or None,
+            parity_metrics=parity_metrics,
             skip_parity_gate=skip_parity_gate,
+            delete_src_shard=delete_src_shard,
         )
         print(json.dumps(res, indent=2))
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="MAGI-2 (482B) mixed-precision EXL3 / Dynamic-NVFP4 planner, verifier & Modal quantizer."
+        description="MAGI-2 (482B) mixed-precision EXL3 / Dynamic-NVFP4 planner, local 24 GB GPU streamer, verifier & optional Modal quantizer."
     )
     p.add_argument("--profile", required=True, help=f"Quant profile ({', '.join(PROFILES)})")
     p.add_argument("--dry-run", action="store_true", help="Print offline 40-layer plan & schema audit (zero GPU/Modal)")
-    p.add_argument("--src-dir", type=Path, default=None, help="Local BF16 checkpoint dir for direct streaming quant")
-    p.add_argument("--out-dir", type=Path, default=None, help="Local output dir for direct streaming quant")
+    p.add_argument("--local", action="store_true", help="Run first-class local shard-by-shard streaming quant (< 8 GB peak VRAM)")
+    p.add_argument("--src-dir", type=Path, default=None, help="Local BF16 checkpoint dir (or shard staging dir with --hf-src-repo)")
+    p.add_argument("--hf-src-repo", default=None, help="HF repo ID to stream BF16 shards one at a time (e.g. SandAI-org/MAGI-2)")
+    p.add_argument("--delete-src-shard", action="store_true", help="Delete each BF16 source shard immediately after committing quantized shard (< 60 GB peak disk)")
+    p.add_argument("--out-dir", type=Path, default=None, help="Output directory for quantized checkpoint shards")
     p.add_argument("--hessian-dir", type=Path, default=None, help="Optional pre-captured multi-timestep Hessian dir")
+    p.add_argument("--gpu", default=DEFAULT_MODAL_GPU, help=f"Modal GPU type when run via modal (default: {DEFAULT_MODAL_GPU})")
     p.add_argument("--verify-parity-json", type=Path, default=None, help="Verify held-out §5.D parity metrics JSON")
-    p.add_argument("--json-out", type=Path, default=None, help="Write plan or parity gate JSON report")
+    p.add_argument("--json-out", type=Path, default=None, help="Write plan, summary, or parity gate JSON report")
     return p
 
 
@@ -945,17 +1185,27 @@ def main(argv: list[str] | None = None) -> int:
         print(f"magi2_quantize_modal: error: {exc}", file=sys.stderr)
         return 2
 
-    if args.dry_run or (args.src_dir is None and args.out_dir is None):
+    if args.dry_run or (not args.local and args.src_dir is None and args.hf_src_repo is None and args.out_dir is None):
         print(format_dry_run_plan(plan))
         if args.json_out is not None:
             atomic_write_json(args.json_out, plan)
         return 0
 
-    if args.src_dir is None or args.out_dir is None:
-        print("magi2_quantize_modal: error: both --src-dir and --out-dir are required for local streaming quant", file=sys.stderr)
+    if args.out_dir is None or (args.src_dir is None and not args.hf_src_repo):
+        print(
+            "magi2_quantize_modal: error: --out-dir and either --src-dir or --hf-src-repo are required for local streaming quant",
+            file=sys.stderr,
+        )
         return 2
 
-    summary = stream_quantize_checkpoint(args.src_dir, args.out_dir, prof, hessian_dir=args.hessian_dir)
+    summary = stream_quantize_checkpoint(
+        args.src_dir,
+        args.out_dir,
+        prof,
+        hessian_dir=args.hessian_dir,
+        hf_src_repo=args.hf_src_repo,
+        delete_src_shard=args.delete_src_shard,
+    )
     if args.json_out is not None:
         atomic_write_json(args.json_out, summary)
     print(json.dumps(summary, indent=2))

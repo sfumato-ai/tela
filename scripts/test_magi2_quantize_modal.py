@@ -6,11 +6,23 @@ from __future__ import annotations
 import json
 import math
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+try:
+    import torch  # type: ignore[import-not-found]
+except ImportError:
+    torch = None
+
+try:
+    from safetensors.torch import save_file as st_save_file  # type: ignore[import-not-found]
+except ImportError:
+    st_save_file = None
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -211,6 +223,250 @@ class Magi2QuantizeModalTest(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(r_err.returncode, 2, r_err.stdout + r_err.stderr)
+
+    def test_local_parity_validation_and_clobber_guard(self) -> None:
+        # 1. load_and_validate_parity_metrics fails fast locally before remote GPU provisioning.
+        with self.assertRaises(RuntimeError):
+            mq.load_and_validate_parity_metrics("ud-exl3-2.5", None, out_repo="org/repo", skip_parity_gate=False)
+        with self.assertRaises(FileNotFoundError):
+            mq.load_and_validate_parity_metrics(
+                "ud-exl3-2.5", self.tmp / "missing.json", out_repo="org/repo", skip_parity_gate=False
+            )
+        bad_p = self.tmp / "bad_parity.json"
+        bad_p.write_text(json.dumps({"min_layer_cos": 0.90}), encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            mq.load_and_validate_parity_metrics("ud-exl3-2.5", bad_p, out_repo="org/repo", skip_parity_gate=False)
+
+        good_metrics = {
+            "min_layer_cos": 0.997,
+            "v_video_cos": 0.996,
+            "v_video_psnr_db": 28.5,
+            "v_audio_cos": 0.996,
+            "v_audio_psnr_db": 28.0,
+            "rgb_psnr_db": 27.0,
+            "audio_rms_dbfs": -20.0,
+            "audio_comb_40hz_db": 0.3,
+        }
+        ok_p = self.tmp / "ok_parity.json"
+        ok_p.write_text(json.dumps(good_metrics), encoding="utf-8")
+        loaded = mq.load_and_validate_parity_metrics("ud-exl3-2.5", ok_p, out_repo="org/repo", skip_parity_gate=False)
+        self.assertEqual(loaded, good_metrics)
+        self.assertIsNone(
+            mq.load_and_validate_parity_metrics("ud-exl3-2.5", None, out_repo="org/repo", skip_parity_gate=True)
+        )
+        self.assertIsNone(
+            mq.load_and_validate_parity_metrics("ud-exl3-2.5", None, out_repo=None, skip_parity_gate=False)
+        )
+
+        # 2. stream_quantize_checkpoint rejects src_dir == out_dir in-place clobber even without torch.
+        same = self.tmp / "same_dir"
+        same.mkdir()
+        with self.assertRaises(ValueError):
+            mq.stream_quantize_checkpoint(same, same, "dynamic-nvfp4")
+
+    @unittest.skipIf(torch is None, "torch not installed in this Python interpreter")
+    def test_torch_convrot_nvfp4_hessian_exl3_and_streaming_checkpoint(self) -> None:
+        assert torch is not None
+        cpu = torch.device("cpu")
+
+        # 1. ConvRot-256 orthogonality (H @ H.T == I, symmetric Householder C4^{otimes 4}).
+        h256 = mq._build_convrot_h256(torch, cpu)
+        self.assertEqual(tuple(h256.shape), (256, 256))
+        eye = torch.eye(256, dtype=torch.float32)
+        self.assertLess(float((h256 @ h256.T - eye).abs().max().item()), 1e-5)
+        self.assertLess(float((h256 - h256.T).abs().max().item()), 1e-6)
+
+        # 2. Chunked INT8-ConvRot 2D + 3D reconstruction & .comfy_quant metadata.
+        gen = torch.Generator().manual_seed(42)
+        w2d = torch.randn((16, 512), generator=gen, dtype=torch.float32)
+        with mock.patch.object(mq, "_MAX_GPU_CHUNK_ELEMS", 2048):
+            q2d = mq._quantize_int8_convrot_gpu(w2d, h256, cpu, torch)
+        self.assertEqual(tuple(q2d["weight"].shape), (16, 512))
+        self.assertEqual(q2d["weight"].dtype, torch.int8)
+        self.assertEqual(tuple(q2d["weight_scale"].shape), (16,))
+        meta2d = json.loads(bytes(q2d["comfy_quant"].tolist()).decode("utf-8"))
+        self.assertEqual(meta2d, {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256})
+        # Inverse rotation recovers w2d accurately.
+        rot_rec = q2d["weight"].to(torch.float32) * q2d["weight_scale"].unsqueeze(-1)
+        w2d_rec = torch.matmul(rot_rec.reshape(-1, 256), h256.T).reshape(16, 512)
+        cos2d = float(torch.nn.functional.cosine_similarity(w2d.ravel(), w2d_rec.ravel(), dim=0).item())
+        self.assertGreater(cos2d, 0.9995)
+
+        w3d_i8 = torch.randn((4, 8, 256), generator=gen, dtype=torch.float32)
+        q3d_i8 = mq._quantize_int8_convrot_gpu(w3d_i8, h256, cpu, torch)
+        meta3d_i8 = json.loads(bytes(q3d_i8["comfy_quant"].tolist()).decode("utf-8"))
+        self.assertEqual(meta3d_i8["num_experts"], 4)
+
+        # 3. E2M1 exact ties-to-even boundaries matching nvfp4_format.h:67-77.
+        probe_vals = torch.tensor([0.0, 0.25, 0.26, 0.74, 0.75, 1.25, 1.26, 1.74, 1.75, 2.5, 2.51, 3.49, 3.5, 5.0, 5.01, -6.0])
+        got_nib = mq._encode_e2m1_nibbles(probe_vals, torch).tolist()
+        self.assertEqual(got_nib, [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 15])
+
+        # 4. Chunked NVFP4 3D MoE: row_major_low_even nibble packing + per-expert weight_scale_2 + chunk invariance.
+        e2m1_lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
+        w3d_nv = torch.randn((4, 8, 32), generator=gen, dtype=torch.float32)
+        # Give each expert a distinct amplitude so per-expert weight_scale_2 must differ!
+        for e_i in range(4):
+            w3d_nv[e_i] *= float(e_i + 1) * 2.0
+        q_nv_full = mq._quantize_nvfp4_gpu(w3d_nv, cpu, torch)
+        with mock.patch.object(mq, "_MAX_GPU_CHUNK_ELEMS", 64):
+            q_nv_chunked = mq._quantize_nvfp4_gpu(w3d_nv, cpu, torch)
+        self.assertTrue(torch.equal(q_nv_full["weight"], q_nv_chunked["weight"]))
+        self.assertTrue(torch.equal(q_nv_full["weight_scale"].view(torch.uint8), q_nv_chunked["weight_scale"].view(torch.uint8)))
+        self.assertTrue(torch.equal(q_nv_full["weight_scale_2"], q_nv_chunked["weight_scale_2"]))
+        self.assertEqual(tuple(q_nv_full["weight"].shape), (4, 8, 16))
+        self.assertEqual(tuple(q_nv_full["weight_scale"].shape), (4, 8, 2))
+        self.assertEqual(tuple(q_nv_full["weight_scale_2"].shape), (4,))
+        self.assertGreater(float(q_nv_full["weight_scale_2"][3].item()), float(q_nv_full["weight_scale_2"][0].item()) * 2.0)
+        meta_nv = json.loads(bytes(q_nv_full["comfy_quant"].tolist()).decode("utf-8"))
+        self.assertEqual(meta_nv, {"format": "nvfp4", "group_size": 16, "num_experts": 4})
+
+        # Unpack assuming row_major_low_even (lo = even K, hi = odd K) and verify high cosine!
+        packed = q_nv_full["weight"]
+        lo_even = packed & 0x0F
+        hi_odd = (packed >> 4) & 0x0F
+        unpacked_nib = torch.stack((lo_even, hi_odd), dim=-1).reshape(4, 8, 32)
+        signs = torch.where((unpacked_nib & 8) != 0, -1.0, 1.0)
+        mags = e2m1_lut[(unpacked_nib & 7).long()]
+        eff_sc = q_nv_full["weight_scale"].to(torch.float32).repeat_interleave(16, dim=-1) * q_nv_full["weight_scale_2"].view(4, 1, 1)
+        w3d_rec = signs * mags * eff_sc
+        cos_nv = float(torch.nn.functional.cosine_similarity(w3d_nv.ravel(), w3d_rec.ravel(), dim=0).item())
+        self.assertGreater(cos_nv, 0.99)
+
+        # 5. _damp_hessian_f64 makes zero/singular matrix SPD and rejects NaN.
+        h_zero = torch.zeros((16, 16), dtype=torch.float32)
+        h_spd = mq._damp_hessian_f64(h_zero, delta=0.01, min_diag_floor=1e-6, torch=torch)
+        self.assertEqual(h_spd.dtype, torch.float64)
+        self.assertGreater(float(torch.diagonal(h_spd).min().item()), 0.0)
+        h_nan = torch.eye(8, dtype=torch.float32)
+        h_nan[0, 0] = float("nan")
+        with self.assertRaises(ValueError):
+            mq._damp_hessian_f64(h_nan, delta=0.01, min_diag_floor=1e-6, torch=torch)
+
+        # 6. Mocked turboderp-org/exllamav3 quantize_exl3 call contract.
+        calls: list[dict[str, object]] = []
+
+        def fake_quantize_exl3(w_kn, h_data, quant_args, return_weight_q=False):
+            k_in, n_out = int(w_kn.shape[0]), int(w_kn.shape[1])
+            bits = int(quant_args["K"])
+            calls.append({
+                "shape": (k_in, n_out),
+                "w_device": w_kn.device,
+                "h_device": h_data["H"].device,
+                "h_count": h_data["count"],
+                "bits": bits,
+                "return_weight_q": return_weight_q,
+            })
+            return (
+                {
+                    "trellis": torch.full((k_in // 16, n_out // 16, bits * 16), bits, dtype=torch.int16),
+                    "suh": torch.ones((k_in,), dtype=torch.float16),
+                    "svh": torch.ones((n_out,), dtype=torch.float16),
+                },
+                0.001,
+            )
+
+        w_exl3 = torch.randn((4, 128, 128), generator=gen, dtype=torch.float32)
+        q_exl3 = mq._quantize_exl3_moe_gpu(
+            w_exl3, bits=3, head_hessians=None, device=cpu, torch=torch, quantize_fn=fake_quantize_exl3, num_heads=2
+        )
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[0]["shape"], (128, 128))
+        self.assertEqual(calls[0]["w_device"], cpu)
+        self.assertEqual(calls[0]["h_device"], cpu)
+        self.assertEqual(calls[0]["bits"], 3)
+        self.assertFalse(calls[0]["return_weight_q"])
+        self.assertEqual(tuple(q_exl3["trellis"].shape), (4, 8, 8, 48))
+        self.assertEqual(q_exl3["trellis"].dtype, torch.int16)
+        self.assertEqual(tuple(q_exl3["suh"].shape), (4, 128))
+        self.assertEqual(tuple(q_exl3["svh"].shape), (4, 128))
+
+        # 7. End-to-end streaming shard quant verifies safetensors __metadata__ tela_nvfp4_layout + atomic index.
+        if st_save_file is not None:
+            src = self.tmp / "src_ckpt"
+            dst = self.tmp / "dst_ckpt"
+            src.mkdir()
+            shard_name = "model-00004-of-00041.safetensors"
+            st_save_file(
+                {
+                    "block.layers.2.attention.sinks": torch.zeros((64,), dtype=torch.float32),
+                    "block.layers.2.attention.linear_proj.weight": torch.randn((16, 256), generator=gen, dtype=torch.float32),
+                    "block.layers.2.mlp.moe_mlp.W_gate_up": torch.randn((4, 16, 32), generator=gen, dtype=torch.float32),
+                },
+                str(src / shard_name),
+            )
+            (src / "config.json").write_text('{"hidden_size":6144}\n', encoding="utf-8")
+            (src / "model.safetensors.index.json").write_text(
+                json.dumps({
+                    "weight_map": {
+                        "block.layers.2.attention.sinks": shard_name,
+                        "block.layers.2.attention.linear_proj.weight": shard_name,
+                        "block.layers.2.mlp.moe_mlp.W_gate_up": shard_name,
+                    }
+                }),
+                encoding="utf-8",
+            )
+            summary = mq.stream_quantize_checkpoint(src, dst, "dynamic-nvfp4")
+            self.assertEqual(summary["shards_written"], 1)
+            self.assertTrue((dst / "config.json").is_file())
+            idx_doc = json.loads((dst / "model.safetensors.index.json").read_text(encoding="utf-8"))
+            self.assertEqual(idx_doc["metadata"]["tela_nvfp4_layout"], "row_major_low_even")
+            with (dst / shard_name).open("rb") as fh:
+                hlen = struct.unpack("<Q", fh.read(8))[0]
+                hdr = json.loads(fh.read(hlen).decode("utf-8"))
+            self.assertEqual(hdr["__metadata__"]["tela_nvfp4_layout"], "row_major_low_even")
+            self.assertEqual(hdr["block.layers.2.mlp.moe_mlp.W_gate_up.weight_scale_2"]["shape"], [4])
+
+            # 8. HF shard-by-shard streaming (--hf-src-repo + --delete-src-shard) deletes staged BF16 shard & resumes cleanly.
+            self.assertEqual(mq.DEFAULT_MODAL_GPU, "L40S")
+            parsed_cli = mq.build_parser().parse_args([
+                "--local", "--profile", "ud-exl3-2.5",
+                "--hf-src-repo", "SandAI-org/MAGI-2",
+                "--out-dir", str(self.tmp / "out_hf"),
+                "--delete-src-shard",
+            ])
+            self.assertTrue(parsed_cli.local)
+            self.assertTrue(parsed_cli.delete_src_shard)
+            self.assertEqual(parsed_cli.gpu, "L40S")
+
+            fetched: list[str] = []
+
+            def fake_fetch(repo_id: str, filename: str, local_dir: Path) -> Path:
+                fetched.append(filename)
+                dst_p = local_dir / filename
+                dst_p.write_bytes((src / filename).read_bytes())
+                return dst_p
+
+            dst_hf = self.tmp / "dst_hf_stream"
+            sum1 = mq.stream_quantize_checkpoint(
+                None,
+                dst_hf,
+                "dynamic-nvfp4",
+                hf_src_repo="SandAI-org/MAGI-2",
+                delete_src_shard=True,
+                fetch_file_fn=fake_fetch,
+            )
+            self.assertEqual(sum1["shards_written"], 1)
+            self.assertEqual(sum1["shards_resumed"], 0)
+            self.assertIn(shard_name, fetched)
+            # Staging dir & BF16 shard deleted immediately after commit!
+            self.assertFalse((dst_hf / ".src_stage").exists())
+            self.assertTrue((dst_hf / shard_name).is_file())
+            self.assertTrue((dst_hf / "model.safetensors.index.json").is_file())
+
+            # Resuming skips already-committed shard without re-downloading it.
+            fetched.clear()
+            sum2 = mq.stream_quantize_checkpoint(
+                None,
+                dst_hf,
+                "dynamic-nvfp4",
+                hf_src_repo="SandAI-org/MAGI-2",
+                delete_src_shard=True,
+                fetch_file_fn=fake_fetch,
+            )
+            self.assertEqual(sum2["shards_written"], 0)
+            self.assertEqual(sum2["shards_resumed"], 1)
+            self.assertNotIn(shard_name, fetched)
 
 
 if __name__ == "__main__":

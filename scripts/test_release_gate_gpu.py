@@ -962,6 +962,9 @@ class ReleaseGateGpuTest(unittest.TestCase):
         payload = plan["serve_soak_payload"]
         self.assertEqual(payload["family"], "magi2")
         self.assertIn("--start-free", payload["serve_cmd"])
+        self.assertIn(["frames", "65"], payload["request_fields"])
+        self.assertIn(["fps", "12.5"], payload["request_fields"])
+        self.assertNotIn("seconds", [k for k, _ in payload["request_fields"]])
         self.assertIn(["options", "resolution=540p"], payload["request_fields"])
         self.assertIn(["options", "aspect-ratio=9:16"], payload["request_fields"])
         self.assertEqual(payload["expected_audio_rate"], 44100)
@@ -999,6 +1002,8 @@ class ReleaseGateGpuTest(unittest.TestCase):
             "        raw = self.rfile.read(ln).decode('latin1') if ln else ''\n"
             "        if self.headers.get('Authorization') != f'Bearer {api_key}': self._send(401, b'{}'); return\n"
             "        if self.path == '/v1/videos':\n"
+            "            if 'name=\"seconds\"' in raw or 'name=\"frames\"\\r\\n\\r\\n65\\r\\n' not in raw:\n"
+            "                self._send(400, b'{\"error\":\"expected frames=65 without conflicting seconds\"}'); return\n"
             "            if 'resolution=540p' not in raw or 'aspect-ratio=9:16' not in raw or 'name=\"image\"' not in raw:\n"
             "                self._send(400, b'{\"error\":\"missing magi2 options\"}'); return\n"
             "            state['renders'] += 1; vid = f'm_{state[\"renders\"]}'; state['jobs'][vid] = True\n"

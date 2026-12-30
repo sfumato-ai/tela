@@ -1695,6 +1695,7 @@ def build_case_commands(
         plan["serve_soak_cfg"] = soak_cfg
         plan["serve_soak_out"] = soak_out
         if spec.get("family") == "magi2":
+            exp_frames = int(spec.get("expected_frames") or 65)
             plan["serve_soak_payload"] = {
                 "family": "magi2",
                 "serve_cmd": serve_cmd,
@@ -1702,7 +1703,7 @@ def build_case_commands(
                 "serve_work_dir": str(soak_work),
                 "prompt_path": str(manifest["prompt_magi2_cara"]),
                 "request_fields": [
-                    ["seconds", "5.0"],
+                    ["frames", str(exp_frames)],
                     ["fps", str(float(spec.get("fps", 12.5)))],
                     ["steps", "6"],
                     ["spark", "on"],
@@ -1714,7 +1715,7 @@ def build_case_commands(
                 "request_files": [
                     {"field": "image", "path": str(manifest["cara_face"]), "content_type": "image/png"},
                 ],
-                "expected_frames": int(spec.get("expected_frames") or 65),
+                "expected_frames": exp_frames,
                 "fps": float(spec.get("fps", 12.5)),
                 "audio_mode": str(spec.get("audio_mode", "generate")),
                 "expected_audio_rate": spec.get("expected_audio_rate"),
