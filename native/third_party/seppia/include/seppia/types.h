@@ -17,7 +17,7 @@ struct CUevent_st;
 
 namespace seppia {
 
-inline constexpr std::string_view k_version = "0.8.7";
+inline constexpr std::string_view k_version = "0.8.8";
 
 using Stream = CUstream_st*;
 using Event = CUevent_st*;
