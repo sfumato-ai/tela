@@ -82,19 +82,25 @@ void test_construction() {
   const int absent[1] = {1 << 20};
   check::require(!check::error_of([&] { (void)DeviceMesh::create(std::span<const int>(absent, 1)); }).empty(),
                  "a device outside the visible set must fail closed");
+  const int one[1] = {0};
+  check::require(!check::error_of([&] { (void)DeviceMesh::create(std::span<const int>(one, 1), 2); }).empty(),
+                 "a group size that does not divide the mesh must fail closed");
+  check::require(!check::error_of([&] { (void)DeviceMesh::create(std::span<const int>(one, 1), -1); }).empty(),
+                 "a negative group size must fail closed");
 }
 
 void test_single_device_mesh() {
   const DeviceMesh mesh = DeviceMesh::single(0);
   check::require(mesh.size() == 1 && mesh.device_of(0) == 0, "a single mesh holds exactly device 0");
+  check::require(mesh.group_size() == 1 && mesh.group_count() == 1, "an ungrouped mesh is one group of every rank");
   check::require(mesh.fully_connected() && mesh.peer_enabled(0, 0), "a device always reaches itself");
   check::require(mesh.stream_of(0) != nullptr, "every rank needs its own stream");
   check::require(!check::error_of([&] { (void)mesh.device_of(1); }).empty(), "rank 1 is outside a mesh of one");
   check::require(!check::error_of([&] { (void)mesh.peer_enabled(0, 1); }).empty(), "a pair outside the mesh fails");
 }
 
-void test_gather(const std::vector<int>& devices) {
-  const DeviceMesh mesh = DeviceMesh::create(devices);
+void test_gather(const std::vector<int>& devices, int group) {
+  const DeviceMesh mesh = DeviceMesh::create(devices, group);
   const int n = mesh.size();
   std::vector<DeviceBuffer> sends, recvs;
   sends.reserve(static_cast<std::size_t>(n));
@@ -109,11 +115,11 @@ void test_gather(const std::vector<int>& devices) {
     recv_ptrs.push_back(recvs.back().get());
   }
   tela::gpu::all_gather(mesh, send_ptrs, recv_ptrs, k_shard_bytes);
-  require_gathered(recvs, n, "out of place gather over " + std::to_string(n));
+  require_gathered(recvs, n, "out of place gather over " + std::to_string(n) + " in groups of " + std::to_string(mesh.group_size()));
 }
 
-void test_gather_in_place(const std::vector<int>& devices) {
-  const DeviceMesh mesh = DeviceMesh::create(devices);
+void test_gather_in_place(const std::vector<int>& devices, int group) {
+  const DeviceMesh mesh = DeviceMesh::create(devices, group);
   const int n = mesh.size();
   std::vector<DeviceBuffer> recvs;
   recvs.reserve(static_cast<std::size_t>(n));
@@ -126,7 +132,7 @@ void test_gather_in_place(const std::vector<int>& devices) {
     recv_ptrs.push_back(recvs.back().get());
   }
   tela::gpu::all_gather(mesh, send_ptrs, recv_ptrs, k_shard_bytes);
-  require_gathered(recvs, n, "in place gather over " + std::to_string(n));
+  require_gathered(recvs, n, "in place gather over " + std::to_string(n) + " in groups of " + std::to_string(mesh.group_size()));
 }
 
 void test_gather_guards() {
@@ -169,8 +175,12 @@ int main() {
     std::vector<int> devices;
     for (int device = 0; device < widest; ++device) {
       devices.push_back(device);
-      test_gather(devices);
-      test_gather_in_place(devices);
+      const int n = static_cast<int>(devices.size());
+      for (int group = 1; group <= n; ++group) {
+        if (n % group != 0) continue;
+        test_gather(devices, group);
+        test_gather_in_place(devices, group);
+      }
     }
     std::printf("core_device_mesh: gathered across meshes of 1..%d of %d visible devices\n", widest, visible);
     vram.check_clean("core_device_mesh");

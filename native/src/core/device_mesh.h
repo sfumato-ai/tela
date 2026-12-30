@@ -9,16 +9,20 @@
 
 namespace tela::gpu {
 
+inline constexpr int k_one_group = 0;
+
 // An ordered set of cooperating devices. Rank indexes that order, so the rank owning a shard
 // also fixes its layout slot on every device in the mesh.
 class DeviceMesh {
  public:
   DeviceMesh() = default;
 
-  static DeviceMesh create(std::span<const int> devices);
+  static DeviceMesh create(std::span<const int> devices, int group_size = k_one_group);
   static DeviceMesh single(int device);
 
   int size() const noexcept { return static_cast<int>(devices_.size()); }
+  int group_size() const noexcept { return group_size_; }
+  int group_count() const noexcept { return size() / group_size_; }
   int device_of(int rank) const;
   cudaStream_t stream_of(int rank) const;
 
@@ -31,11 +35,12 @@ class DeviceMesh {
   std::vector<int> devices_;
   std::vector<Stream> streams_;
   std::vector<std::uint8_t> peer_;
+  int group_size_ = 1;
   bool fully_connected_ = true;
 };
 
 // Each rank contributes `shard_bytes` at send[rank]; recv[rank] takes the layout of mesh.size()
-// shards in rank order, and a send already sitting at its own slot is left in place.
+// shards in rank order. A grouped mesh gathers inside a group first, then swaps whole group spans.
 void all_gather(const DeviceMesh& mesh, std::span<const void* const> send, std::span<void* const> recv,
                 std::size_t shard_bytes);
 

@@ -37,7 +37,7 @@ bool enable_peer(int dst_device, int src_device) {
 
 }
 
-DeviceMesh DeviceMesh::create(std::span<const int> devices) {
+DeviceMesh DeviceMesh::create(std::span<const int> devices, int group_size) {
   TELA_CHECK(!devices.empty(), "gpu::DeviceMesh: a mesh needs at least one device");
   const int visible = visible_device_count();
   TELA_CHECK(visible > 0, "gpu::DeviceMesh: no CUDA device is visible");
@@ -54,6 +54,9 @@ DeviceMesh DeviceMesh::create(std::span<const int> devices) {
   }
 
   const int n = mesh.size();
+  mesh.group_size_ = group_size == k_one_group ? n : group_size;
+  TELA_CHECK(mesh.group_size_ > 0 && n % mesh.group_size_ == 0,
+             std::format("gpu::DeviceMesh: group size {} does not divide a mesh of {}", group_size, n));
   mesh.streams_.reserve(static_cast<std::size_t>(n));
   for (int rank = 0; rank < n; ++rank) {
     const DeviceGuard guard(mesh.devices_[static_cast<std::size_t>(rank)]);
@@ -111,16 +114,33 @@ void all_gather(const DeviceMesh& mesh, std::span<const void* const> send, std::
              std::format("gpu::all_gather: recv holds {} pointers for a mesh of {}", recv.size(), n));
   if (shard_bytes == 0) return;
 
+  const int k = mesh.group_size();
   for (int dst = 0; dst < n; ++dst) {
     auto* out = static_cast<std::byte*>(recv[static_cast<std::size_t>(dst)]);
     TELA_CHECK(out != nullptr, std::format("gpu::all_gather: rank {} has no receive buffer", dst));
-    for (int src = 0; src < n; ++src) {
+    for (int offset = 0; offset < k; ++offset) {
+      const int src = (dst / k) * k + offset;
       const void* in = send[static_cast<std::size_t>(src)];
       TELA_CHECK(in != nullptr, std::format("gpu::all_gather: rank {} has no send buffer", src));
       std::byte* slot = out + static_cast<std::size_t>(src) * shard_bytes;
       if (src == dst && static_cast<const void*>(slot) == in) continue;
       CUDA_CHECK(cudaMemcpyPeerAsync(slot, mesh.device_of(dst), in, mesh.device_of(src), shard_bytes,
                                      mesh.stream_of(dst)));
+    }
+  }
+  mesh.sync();
+  if (mesh.group_count() == 1) return;
+
+  const std::size_t span_bytes = static_cast<std::size_t>(k) * shard_bytes;
+  for (int dst = 0; dst < n; ++dst) {
+    auto* out = static_cast<std::byte*>(recv[static_cast<std::size_t>(dst)]);
+    for (int group = 0; group < mesh.group_count(); ++group) {
+      if (group == dst / k) continue;
+      const int src = group * k + dst % k;
+      const std::size_t offset = static_cast<std::size_t>(group) * span_bytes;
+      CUDA_CHECK(cudaMemcpyPeerAsync(out + offset, mesh.device_of(dst),
+                                     static_cast<std::byte*>(recv[static_cast<std::size_t>(src)]) + offset,
+                                     mesh.device_of(src), span_bytes, mesh.stream_of(dst)));
     }
   }
   mesh.sync();
