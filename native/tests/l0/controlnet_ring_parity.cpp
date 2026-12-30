@@ -376,9 +376,12 @@ struct CancelSentinel : std::runtime_error {
   CancelSentinel() : std::runtime_error("cancel_unwind_sentinel") {}
 };
 
-void on_block_cancel(void*, int, int, int block, int, cudaStream_t) {
-  if (block >= 15) throw CancelSentinel();
-}
+class CancelObserver final : public StepObserver {
+ public:
+  void on_block(const BlockEvent& event) override {
+    if (event.block >= 15) throw CancelSentinel();
+  }
+};
 
 }  // namespace
 
@@ -498,16 +501,15 @@ int main() {
     require(max_abs_diff(baseline_full.video, req2_res.video) == 0.0,
             "serve Request #2 after park/rebudget must match baseline bit-exact");
 
-    Progress cancel_prog{};
-    cancel_prog.on_block = &on_block_cancel;
-    streamed_dit->model.progress = &cancel_prog;
+    CancelObserver cancel_observer;
+    streamed_dit->model.observer = &cancel_observer;
     bool caught_cancel = false;
     try {
       (void)model::render(streamed_dit->model, full_req, conc_attn, stream);
     } catch (const CancelSentinel&) {
       caught_cancel = true;
     }
-    streamed_dit->model.progress = nullptr;
+    streamed_dit->model.observer = nullptr;
     require(caught_cancel, "cancel callback must trigger unwind mid-step");
     CUDA_CHECK(cudaStreamSynchronize(stream));
     CUDA_CHECK(cudaGetLastError());

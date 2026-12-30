@@ -360,7 +360,7 @@ Request make_request(int text_rows, int video_t, int video_h, int video_w, int a
   return req;
 }
 
-struct HudProbe {
+struct HudProbe final : StepObserver {
   struct Box {
     HudProbe* owner = nullptr;
     std::atomic<bool> freed{false};
@@ -368,6 +368,7 @@ struct HudProbe {
   std::atomic<int> block_cb_count{0};
   std::atomic<int> step_cb_count{0};
   std::atomic<int> double_free_detected{0};
+  bool record_steps = true;
 
   static void CUDART_CB trampoline(void* user) {
     auto* box = static_cast<Box*>(user);
@@ -379,14 +380,14 @@ struct HudProbe {
     delete box;
   }
 
-  static void on_block(void* ctx, int, int, int, int, cudaStream_t stream) {
-    auto* self = static_cast<HudProbe*>(ctx);
-    auto* box = new Box{self, false};
-    CUDA_CHECK(cudaLaunchHostFunc(stream, trampoline, box));
+  void on_block(const BlockEvent& event) override {
+    auto* box = new Box{this, false};
+    CUDA_CHECK(cudaLaunchHostFunc(static_cast<cudaStream_t>(event.cuda_stream), trampoline, box));
   }
 
-  static void on_step_x0(void* ctx, int, int, const float*, bool, int, int, int, double, cudaStream_t) {
-    static_cast<HudProbe*>(ctx)->step_cb_count.fetch_add(1);
+  StepAction on_step_x0(const StepEvent&) override {
+    if (record_steps) step_cb_count.fetch_add(1);
+    return StepAction::continue_;
   }
 };
 
@@ -435,12 +436,11 @@ void verify_precision_parity(const gpu::Facts& facts, const char* label, linear:
   const std::string ref_sha = result_sha256(ref);
 
   HudProbe hud;
-  Progress prog{.ctx = &hud, .on_block = HudProbe::on_block, .on_step_x0 = HudProbe::on_step_x0};
-  dit.model.progress = &prog;
+  dit.model.observer = &hud;
   perf::state().reset();
   prepare(dit.model, req_cfg1, graph_attn, 0, stream);
   const Result cold = render(dit.model, req_cfg1, graph_attn, stream);
-  dit.model.progress = nullptr;
+  dit.model.observer = nullptr;
 
   check::require(hud.double_free_detected.load() == 0, std::string(label) + ": PreviewHud UAF/double-free detected");
   check::require(hud.block_cb_count.load() == 10,
@@ -458,12 +458,12 @@ void verify_precision_parity(const gpu::Facts& facts, const char* label, linear:
   check::require(result_sha256(cold) == ref_sha, std::string(label) + ": cold graph SHA-256 mismatch");
 
   HudProbe hud_warm;
-  Progress prog_warm{.ctx = &hud_warm, .on_block = HudProbe::on_block, .on_step_x0 = nullptr};
-  dit.model.progress = &prog_warm;
+  hud_warm.record_steps = false;
+  dit.model.observer = &hud_warm;
   perf::state().reset();
   prepare(dit.model, req_cfg1, graph_attn, 0, stream);
   const Result warm = render(dit.model, req_cfg1, graph_attn, stream);
-  dit.model.progress = nullptr;
+  dit.model.observer = nullptr;
 
   check::require(hud_warm.double_free_detected.load() == 0, std::string(label) + ": warm PreviewHud double-free");
   check::require(hud_warm.block_cb_count.load() == 0,
@@ -531,12 +531,11 @@ void verify_slg_layer_skip(const gpu::Facts& facts, cudaStream_t stream) {
   slg.guidance.slg_end = 1.f;
 
   HudProbe hud;
-  Progress prog{.ctx = &hud, .on_block = HudProbe::on_block, .on_step_x0 = HudProbe::on_step_x0};
-  dit.model.progress = &prog;
+  dit.model.observer = &hud;
   perf::state().reset();
   prepare(dit.model, slg, attn, 0, stream);
   const Result skipped = render(dit.model, slg, attn, stream);
-  dit.model.progress = nullptr;
+  dit.model.observer = nullptr;
 
   const std::string summary = perf::state().cuda_graph_summary();
   check::require(summary.find("slg") != std::string::npos,

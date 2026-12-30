@@ -12,6 +12,7 @@
 #include "lora/lora.h"
 #include "models/h3/ref_lora.h"
 #include "models/common/guidance.h"
+#include "models/common/observer.h"
 #include "models/common/sampler.h"
 #include "models/h3/config.h"
 #include "models/common/spectral.h"
@@ -300,13 +301,6 @@ struct Buffers {
   __nv_bfloat16* control_c = nullptr;
 };
 
-struct Progress {
-  void* ctx = nullptr;
-  void (*on_block)(void* ctx, int step, int steps, int block, int blocks, cudaStream_t stream) = nullptr;
-  void (*on_step_x0)(void* ctx, int step, int steps, const float* denoised, bool is_device,
-                     int video_t, int video_h, int video_w, double step_ms, cudaStream_t stream) = nullptr;
-};
-
 struct Model {
   gpu::Profile profile;
   Heap heap;
@@ -320,7 +314,7 @@ struct Model {
   int resident_blocks = block_count;
   int branch_resident_blocks = block_count;
   std::vector<lora::Factors> branch_rebase_buf;
-  Progress* progress = nullptr;
+  StepObserver* observer = nullptr;
   hessian::Capture* hessian_capture = nullptr;
   Pieces stream_pieces;
   std::unique_ptr<Pinned> refiner_pinned;

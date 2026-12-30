@@ -3,7 +3,6 @@
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "kernels/linear/nvfp4_format.h"
-#include "models/h3/codecopsd.h"
 #include "models/h3/pipeline.h"
 #include "models/h3/refmod.h"
 #include "models/ideogram4/pipeline.h"
@@ -18,10 +17,6 @@
 #include <string_view>
 
 namespace tela::engine {
-
-bool codec_gazer_available() {
-  return has_codec_gazer();
-}
 
 std::optional<float> parse_refmod_retention(std::string_view text) {
   return refmod::parse_retention_preset(text);

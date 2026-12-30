@@ -199,36 +199,6 @@ Request build_window_request(const Request& base, const ContextWindow& win, bool
   return r;
 }
 
-struct WindowProgress {
-  Model& model;
-  Progress* orig = nullptr;
-  Progress proxy{};
-  int active_unit = 0;
-  int total_units = 0;
-
-  WindowProgress(Model& m, int total) : model(m), orig(m.progress), total_units(total) {
-    if (!orig) return;
-    proxy.ctx = this;
-    if (orig->on_block) {
-      proxy.on_block = [](void* raw, int, int, int block, int blocks, cudaStream_t st) {
-        auto* self = static_cast<WindowProgress*>(raw);
-        self->orig->on_block(self->orig->ctx, self->active_unit, self->total_units, block, blocks, st);
-      };
-    }
-    model.progress = &proxy;
-  }
-  ~WindowProgress() noexcept { model.progress = orig; }
-  WindowProgress(const WindowProgress&) = delete;
-  WindowProgress& operator=(const WindowProgress&) = delete;
-
-  bool has_step_x0() const noexcept { return orig != nullptr && orig->on_step_x0 != nullptr; }
-  void emit_step_x0(int unit, const float* denoised, bool is_device, int vt, int vh, int vw, double ms,
-                    cudaStream_t st) const {
-    if (orig && orig->on_step_x0)
-      orig->on_step_x0(orig->ctx, unit, total_units, denoised, is_device, vt, vh, vw, ms, st);
-  }
-};
-
 struct RestoreReblock {
   std::unique_ptr<plan::ReblockCache>& slot;
   std::unique_ptr<plan::ReblockCache> saved;
@@ -721,16 +691,17 @@ void stage_phase1_step_noise(const Buffers& b, const Request& base, const Window
 
 void run_phase1_steps(Model& model, const Request& base, const WindowContext& ctx, const ContextWindow& win,
                       std::size_t wi, std::size_t win_count, bool win_can_reblock, SeqStaging& st,
-                      WindowProgress& wp, std::vector<gpu::Event>& marks, Result& result, cudaStream_t stream) {
+                      WindowObserver& window_observer, std::vector<gpu::Event>& marks, Result& result,
+                      cudaStream_t stream) {
   const Buffers& b = model.buffers;
   detail::StepHistory hist{b.res_prev, b.res_prev2};
-  const bool defer = !wp.has_step_x0();
+  const bool defer = !window_observer.has_inner();
   if (defer) marks[0].record(stream);
   const bool has_sigma = lora::has_sigma_gate(model.weights.branch_factors);
   std::uint64_t prev_regime =
       (has_sigma && !ctx.evals.empty()) ? lora::sigma_regime_hash(model.weights.branch_factors, ctx.evals[0].sigma) : 0;
   auto eval_stage = [&](int eidx, const EvalPoint& ev, const float* x_src) {
-    wp.active_unit = int(wi) * ctx.seq_evals + eidx;
+    window_observer.set_active_unit(int(wi) * ctx.seq_evals + eidx);
     if (has_sigma) {
       const std::uint64_t cur_regime = lora::sigma_regime_hash(model.weights.branch_factors, ev.sigma);
       if (cur_regime != prev_regime) {
@@ -777,16 +748,43 @@ void run_phase1_steps(Model& model, const Request& base, const WindowContext& ct
       float ms_f = 0.f;
       CUDA_CHECK(cudaEventElapsedTime(&ms_f, marks[0], marks[1]));
       result.step_ms.push_back(double(ms_f));
-      wp.emit_step_x0(int(wi) * ctx.seq_evals + eval_idx - 1, b.denoised, true, ctx.win_t, base.video_h, base.video_w,
-                      double(ms_f), stream);
+      const int done_unit = int(wi) * ctx.seq_evals + eval_idx - 1;
+      window_observer.set_active_unit(done_unit);
+      if (window_observer.should_cancel()) throw std::runtime_error("render cancelled");
+      const float sigma_v = base.sigmas[std::size_t(step)];
+      const StepAction action = window_observer.on_step_x0({
+          .step = done_unit,
+          .total_steps = window_observer.total_units(),
+          .video_x0 = b.denoised,
+          .audio_x0 = ctx.win_a_floats > 0 ? (b.denoised + ctx.win_v_floats) : nullptr,
+          .video_xt = b.x,
+          .audio_xt = ctx.win_a_floats > 0 ? (b.x + ctx.win_v_floats) : nullptr,
+          .channels = latent_channels,
+          .video_t = ctx.win_t,
+          .video_h = base.video_h,
+          .video_w = base.video_w,
+          .audio_t = ctx.win_audio_t,
+          .audio_channels = ctx.win_a_floats > 0 ? (audio_in * audio_streams) : 0,
+          .sigma = sigma_v,
+          .sigma_audio = shift_sigma(sigma_v, base.shift_video, base.shift_audio),
+          .step_ms = double(ms_f),
+          .is_device = true,
+          .audio_channels_last = false,
+          .cuda_stream = stream,
+      });
+      if (action == StepAction::abort) throw std::runtime_error("render cancelled");
       log("window_step", std::format("phase=seq window={}/{} step={}/{} ms={:.1f}", wi + 1, win_count, step + 1, ctx.steps, double(ms_f)));
+      if (action == StepAction::early_stop) {
+        CUDA_CHECK(cudaMemcpyAsync(b.x, b.denoised, ctx.win_floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        break;
+      }
     }
   }
 }
 
 SeqState run_sequential_phase(Model& model, const Request& base, std::span<const ContextWindow> windows,
                               WindowContext& ctx, RestoreReblock& restore_reblock, QkvStats& qkv_bank,
-                              WindowProgress& wp, Result& result, cudaStream_t stream) {
+                              WindowObserver& window_observer, Result& result, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   const bool need_step_noise = noise_count(base.sampler, base.sigmas) > 0;
   SeqStaging st(ctx.win_v_floats, ctx.win_a_floats, b.latents.mask != nullptr, ctx.has_video_mask,
@@ -795,7 +793,7 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
 
   SeqState out{std::vector<float>(ctx.total_v_floats, 0.f),
                ctx.audio_forced ? base.clean_audio : std::vector<float>(ctx.total_a_floats, 0.f)};
-  const bool defer = !wp.has_step_x0();
+  const bool defer = !window_observer.has_inner();
   std::vector<gpu::Event> marks;
   marks.reserve(std::size_t(defer ? ctx.seq_steps + 1 : 2));
   for (int i = 0; i < (defer ? ctx.seq_steps + 1 : 2); ++i) marks.push_back(gpu::Event::create(0));
@@ -814,7 +812,8 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
 
     const bool win_can_reblock = use_p1_reblock && plan::spark::sparse_rows(win.layout.plan) == ctx.phase1_reblock_sparse;
     if (win_can_reblock) model.plan.reblock_cache = std::move(restore_reblock.phase1);
-    run_phase1_steps(model, base, ctx, win, wi, windows.size(), win_can_reblock, st, wp, marks, result, stream);
+    run_phase1_steps(model, base, ctx, win, wi, windows.size(), win_can_reblock, st, window_observer, marks, result,
+                     stream);
     if (win_can_reblock) {
       model.plan.reblock_cache->invalidate(stream);
       restore_reblock.phase1 = std::move(model.plan.reblock_cache);
@@ -1032,7 +1031,7 @@ void stage_joint_window(const Buffers& b, const Request& base, const WindowConte
 }
 
 void run_joint_phase(Model& model, const Request& base, std::span<const ContextWindow> windows, WindowContext& ctx,
-                     RestoreReblock& restore_reblock, QkvStats& qkv_bank, WindowProgress& wp,
+                     RestoreReblock& restore_reblock, QkvStats& qkv_bank, WindowObserver& window_observer,
                      std::vector<float>& x_video, std::vector<float>& x_audio, Result& result, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   Latents phase2_latents = b.latents;
@@ -1113,7 +1112,8 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
       }
       if (!restore_reblock.per_win.empty()) model.plan.reblock_cache = std::move(restore_reblock.per_win[wi]);
       if (!ctx.phase2_shared_tables) activate_window(model, windows, ctx, wi, stream, false);
-      wp.active_unit = int(windows.size()) * ctx.seq_evals + (eidx - ctx.seq_evals) * int(windows.size()) + int(wi);
+      window_observer.set_active_unit(int(windows.size()) * ctx.seq_evals +
+                                      (eidx - ctx.seq_evals) * int(windows.size()) + int(wi));
       detail::mask_input_at(ctx.win_reqs[wi], phase2_latents, ev, b.x, b.x_in, stream);
       evaluate_with_capture(model, ctx.win_reqs[wi], eidx, ctx.eval_count, ev, ctx.win_attn, b.x_in, b.denoised,
                             nullptr, stream);
@@ -1164,9 +1164,37 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
     result.step_ms.push_back(ms);
     const int done_unit = int(windows.size()) * ctx.seq_evals + (eval_idx - ctx.seq_evals) * int(windows.size()) - 1;
-    wp.emit_step_x0(done_unit, acc_video.data(), false, base.video_t, base.video_h, base.video_w, ms, stream);
+    window_observer.set_active_unit(done_unit);
+    if (window_observer.should_cancel()) throw std::runtime_error("render cancelled");
+    const float sigma_v = base.sigmas[std::size_t(step)];
+    const StepAction action = window_observer.on_step_x0({
+        .step = done_unit,
+        .total_steps = window_observer.total_units(),
+        .video_x0 = acc_video.data(),
+        .audio_x0 = acc_audio.empty() ? nullptr : acc_audio.data(),
+        .video_xt = x_video.data(),
+        .audio_xt = x_audio.empty() ? nullptr : x_audio.data(),
+        .channels = latent_channels,
+        .video_t = base.video_t,
+        .video_h = base.video_h,
+        .video_w = base.video_w,
+        .audio_t = base.audio_t,
+        .audio_channels = acc_audio.empty() ? 0 : (audio_in * audio_streams),
+        .sigma = sigma_v,
+        .sigma_audio = shift_sigma(sigma_v, base.shift_video, base.shift_audio),
+        .step_ms = ms,
+        .is_device = false,
+        .audio_channels_last = false,
+        .cuda_stream = stream,
+    });
+    if (action == StepAction::abort) throw std::runtime_error("render cancelled");
     log("window_step", std::format("phase=joint step={}/{} windows={} ms={:.1f} seam_l1_mean={:.4f} seam_l1_max={:.4f}",
                                    step + 1, ctx.steps, windows.size(), ms, seam_pairs ? seam_sum / seam_pairs : 0.0, seam_max));
+    if (action == StepAction::early_stop) {
+      x_video = acc_video;
+      if (!acc_audio.empty()) x_audio = acc_audio;
+      break;
+    }
   }
   gpu::sync_download(stream);
   stream_guard.dismiss();
@@ -1262,7 +1290,7 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   if (steps < 1) throw std::runtime_error("sampler: render_windowed needs at least 2 sigmas");
 
   const int eval_count = nfe_count(base.sampler, base.sigmas);
-  WindowProgress wp(model, int(windows.size()) * eval_count);
+  WindowObserver window_observer(&model.observer, int(windows.size()) * eval_count);
   RestoreReblock restore_reblock{model.plan.reblock_cache, std::move(model.plan.reblock_cache), nullptr, {}, stream};
   WindowContext ctx = prepare_window_tables(model, base, windows, attention, restore_reblock, seq_steps, stream);
 
@@ -1282,7 +1310,8 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   result.refiner_ms = ctx.refiner_ms;
   std::vector<float> x_video, x_audio;
   if (seq_steps > 0) {
-    SeqState seq = run_sequential_phase(model, base, windows, ctx, restore_reblock, qkv_bank, wp, result, stream);
+    SeqState seq =
+        run_sequential_phase(model, base, windows, ctx, restore_reblock, qkv_bank, window_observer, result, stream);
     x_video = std::move(seq.video);
     x_audio = std::move(seq.audio);
   } else {
@@ -1291,7 +1320,8 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   }
   if (seq_steps < ctx.steps) {
     prepare_phase2_state(model, base, windows, ctx, restore_reblock, stream);
-    run_joint_phase(model, base, windows, ctx, restore_reblock, qkv_bank, wp, x_video, x_audio, result, stream);
+    run_joint_phase(model, base, windows, ctx, restore_reblock, qkv_bank, window_observer, x_video, x_audio, result,
+                    stream);
   }
 
   plan::sync(model.plan);

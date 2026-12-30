@@ -168,6 +168,9 @@ int main() {
       const engine::Options default_opts;
       const engine::ClipScale s_def = engine::guide_decode_scale(&f, default_opts, 0.0, 0, 0);
       if (std::string_view(f.name) == "h3") {
+        require(f.gazer_available != nullptr, "h3 family must register gazer_available probe");
+        require(engine::codec_gazer_available() == f.gazer_available(),
+                "engine::codec_gazer_available() must dispatch through registered family hook");
         require(s_def.mode == engine::ClipScaleMode::max_megapixels && std::abs(s_def.max_megapixels - 0.23) < 1e-6 &&
                     std::string_view(s_def.flags) == "area",
                 "h3 Family::guide_decode_scale defaults to 0.23MP area");

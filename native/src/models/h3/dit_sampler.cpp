@@ -1447,6 +1447,38 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     cache.consec_skips = 0;
   };
 
+  auto notify_step = [&](int step, int done_eval, int eval_h, int eval_w, double step_ms) -> StepAction {
+    if (!model.observer) return StepAction::continue_;
+    if (model.observer->should_cancel()) return StepAction::abort;
+    const std::size_t video_floats = b.latents.video_floats;
+    const bool has_audio = request.audio_t > 0 && floats > video_floats;
+    const float* prev_x0 = history_count(request.sampler) > 0 ? hist.d1(step + 1) : nullptr;
+    const float sigma_v = request.sigmas[std::size_t(step)];
+    const float sigma_a = shift_sigma(sigma_v, request.shift_video, request.shift_audio);
+    return model.observer->on_step_x0({
+        .step = done_eval,
+        .total_steps = run_eval_count,
+        .video_x0 = b.denoised,
+        .audio_x0 = has_audio ? (b.denoised + video_floats) : nullptr,
+        .video_xt = b.x,
+        .audio_xt = has_audio ? (b.x + video_floats) : nullptr,
+        .prev_x0_video = prev_x0,
+        .prev_x0_audio = (has_audio && prev_x0) ? (prev_x0 + video_floats) : nullptr,
+        .channels = latent_channels,
+        .video_t = request.video_t,
+        .video_h = eval_h,
+        .video_w = eval_w,
+        .audio_t = request.audio_t,
+        .audio_channels = has_audio ? (audio_in * audio_streams) : 0,
+        .sigma = sigma_v,
+        .sigma_audio = sigma_a,
+        .step_ms = step_ms,
+        .is_device = true,
+        .audio_channels_last = false,
+        .cuda_stream = stream,
+    });
+  };
+
   const bool defer_sync = run_steps > 1 && !cache.active && !liteca.active() && !trace.active() &&
                           request.layout_no_kf.rows == 0 && !gpu::is_paced();
   if (defer_sync) {
@@ -1458,25 +1490,31 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       step_end.push_back(gpu::Event::create(0));
     }
     int eval_idx = 0;
+    int completed_steps = 0;
     for (int step = 0; step < run_steps; ++step) {
       perf::Range nvtx_step("dit_step");
       const bool sub = has_substep(request.sampler, request.sigmas, step);
       step_start[std::size_t(step)].record(stream);
       run_one_step(step, eval_idx, sub, false);
       step_end[std::size_t(step)].record(stream);
+      completed_steps = step + 1;
       const int done_eval = eval_idx + (sub ? 1 : 0);
       eval_idx += sub ? 2 : 1;
-      if (model.progress && model.progress->on_step_x0) {
-        model.progress->on_step_x0(model.progress->ctx, done_eval, run_eval_count, b.denoised, true,
-                                   request.video_t, request.video_h, request.video_w, 0.0, stream);
+      const StepAction action = notify_step(step, done_eval, request.video_h, request.video_w, 0.0);
+      if (action == StepAction::abort) throw std::runtime_error("render cancelled");
+      if (action == StepAction::early_stop) {
+        CUDA_CHECK(cudaMemcpyAsync(b.x, b.denoised, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        break;
       }
     }
-    gpu::sync_diagnostic(step_end[std::size_t(run_steps - 1)]);
-    result.step_ms.reserve(std::size_t(run_steps));
-    for (int step = 0; step < run_steps; ++step) {
-      float ms = 0.f;
-      CUDA_CHECK(cudaEventElapsedTime(&ms, step_start[std::size_t(step)], step_end[std::size_t(step)]));
-      result.step_ms.push_back(double(ms));
+    if (completed_steps > 0) {
+      gpu::sync_diagnostic(step_end[std::size_t(completed_steps - 1)]);
+      result.step_ms.reserve(std::size_t(completed_steps));
+      for (int step = 0; step < completed_steps; ++step) {
+        float ms = 0.f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, step_start[std::size_t(step)], step_end[std::size_t(step)]));
+        result.step_ms.push_back(double(ms));
+      }
     }
     return;
   }
@@ -1491,9 +1529,11 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     const int done_eval = eval_idx + (sub ? 1 : 0);
     eval_idx += sub ? 2 : 1;
     cache.finish_snapshot();
-    if (model.progress && model.progress->on_step_x0) {
-      model.progress->on_step_x0(model.progress->ctx, done_eval, run_eval_count, b.denoised, true,
-                                 request.video_t, eval_h, eval_w, result.step_ms.back(), stream);
+    const StepAction action = notify_step(step, done_eval, eval_h, eval_w, result.step_ms.back());
+    if (action == StepAction::abort) throw std::runtime_error("render cancelled");
+    if (action == StepAction::early_stop) {
+      CUDA_CHECK(cudaMemcpyAsync(b.x, b.denoised, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+      break;
     }
     cache.log_step(attention, step, steps, skip, result.step_ms.back());
     liteca.log_step(step, result.step_ms.back());
