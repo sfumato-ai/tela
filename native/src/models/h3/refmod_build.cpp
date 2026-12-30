@@ -1,4 +1,4 @@
-#include "models/h3/refmod.h"
+#include "models/h3/pipeline.h"
 
 #include "core/arena.h"
 #include "core/check.h"
@@ -7,6 +7,7 @@
 #include "core/parse.h"
 #include "engine/media.h"
 #include "engine/options.h"
+#include "models/common/refmod.h"
 #include "models/h3/options.h"
 #include "models/h3/stages.h"
 
@@ -24,26 +25,36 @@
 #include <string_view>
 #include <vector>
 
-namespace tela::refmod {
+namespace tela::models::h3 {
 namespace {
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
-Kind to_kind(engine::RefModKind kind) noexcept {
-  if (kind == engine::RefModKind::video) return Kind::video;
-  if (kind == engine::RefModKind::audio) return Kind::audio;
-  return Kind::image;
+refmod::Kind to_kind(engine::RefModKind kind) noexcept {
+  if (kind == engine::RefModKind::video) return refmod::Kind::video;
+  if (kind == engine::RefModKind::audio) return refmod::Kind::audio;
+  return refmod::Kind::image;
 }
 
-Item encode_source(const engine::RefModSource& src, const model::Options& opts, const engine::RefModBuild& req,
-                   const engine::Picture* mask_pic, engine::Codecs& codecs, Arena& arena, cudaStream_t stream) {
-  const Kind kind = to_kind(src.kind);
-  Item item;
-  item.kind = kind, item.name = parse::utf8_from_path(src.path.stem()), item.mode = "encode";
-  item.description = req.description, item.retention = std::clamp(req.retention, 0.0f, 1.0f);
-  item.concept_type = req.concept_type.empty() ? (kind == Kind::audio ? "voice" : "generic") : req.concept_type;
-  if (kind == Kind::image) {
+refmod::Item encode_source(const engine::RefModSource& src, const model::Options& opts, const engine::RefModBuild& req,
+                           const engine::Picture* mask_pic, engine::Codecs& codecs, Arena& arena, cudaStream_t stream) {
+  const refmod::Kind kind = to_kind(src.kind);
+  const refmod::Schema& schema = model::k_h3_refmod_schema;
+  refmod::Item item;
+  item.kind = kind;
+  item.family = std::string(schema.family);
+  item.spatial_patch = schema.spatial_patch;
+  item.sample_rate = schema.default_sample_rate;
+  item.name = parse::utf8_from_path(src.path.stem());
+  item.mode = "encode";
+  item.description = req.description;
+  item.retention = std::clamp(req.retention, 0.0f, 1.0f);
+  item.concept_type = req.concept_type.empty() ? (kind == refmod::Kind::audio ? "voice" : "generic") : req.concept_type;
+
+  if (kind == refmod::Kind::image) {
+    item.channels = schema.visual_channels;
+    item.audio_streams = 1;
     const engine::Picture pic = engine::read_picture(src.path);
     const double mp = src.short_edge > 0 ? engine::ref_short_edge_megapixels(pic.width, pic.height, src.short_edge)
                                          : src.megapixels;
@@ -53,7 +64,9 @@ Item encode_source(const engine::RefModSource& src, const model::Options& opts, 
     in.sheets = &view, in.sheet_count = 1, in.frames = 1;
     engine::Sheet encoded = codecs.encode_sheets(in, engine::geometry(in, opts.pack), arena, stream).at(0);
     item.t = 1, item.h = encoded.h, item.w = encoded.w, item.latent = std::move(encoded.latent), item.source = "image";
-  } else if (kind == Kind::video) {
+  } else if (kind == refmod::Kind::video) {
+    item.channels = schema.visual_channels;
+    item.audio_streams = 1;
     const double guide_mp = (std::isfinite(src.megapixels) && src.megapixels > 0.0) ? src.megapixels
                                                                                     : opts.pack.guide_megapixels;
     const engine::ClipScale scale =
@@ -68,23 +81,25 @@ Item encode_source(const engine::RefModSource& src, const model::Options& opts, 
     engine::Guide encoded = codecs.encode_guides(in, engine::geometry(in, opts.pack), arena, stream).at(0);
     item.t = encoded.t, item.h = encoded.h, item.w = encoded.w, item.latent = std::move(encoded.latent), item.source = "video";
   } else {
+    item.channels = schema.audio_channels;
+    item.audio_streams = schema.audio_streams;
     const engine::Pcm pcm = engine::read_pcm(src.path);
     const int use_samples = std::min(pcm.count, std::max(1, int(std::llround(req.max_seconds * double(pcm.rate)))));
     auto [latent, steps] = codecs.encode_audio_ref(pcm.samples.data(), use_samples, 2, pcm.rate, arena, stream);
-    item.t = steps, item.sample_rate = k_default_sample_rate, item.latent = std::move(latent);
+    item.t = steps, item.latent = std::move(latent);
     item.source = "audio", item.source_shape = std::to_string(item.t);
     return item;
   }
   item.source_shape = std::to_string(item.t) + "x" + std::to_string(item.h) + "x" + std::to_string(item.w);
-  if (mask_pic) apply_mask(item, mask_pic->rgb, mask_pic->width, mask_pic->height);
+  if (mask_pic) refmod::apply_mask(item, mask_pic->rgb, mask_pic->width, mask_pic->height);
   return item;
 }
 
-}
+}  // namespace
 
-engine::RefModSummary build_bundle(const engine::RefModBuild& req) {
+engine::RefModSummary build_refmod(const engine::RefModBuild& req) {
   if (req.sources.empty()) throw std::runtime_error("refmod: at least one --ref input is required");
-  if (req.sources.size() > k_max_bundle_members)
+  if (req.sources.size() > refmod::k_max_bundle_members)
     throw std::runtime_error("refmod: at most 256 --ref inputs are supported per bundle");
   if (req.output.empty()) throw std::runtime_error("refmod: -o <name|path> is missing");
   const auto t0 = Clock::now();
@@ -94,7 +109,7 @@ engine::RefModSummary build_bundle(const engine::RefModBuild& req) {
   const fs::path explicit_models = opts.has_explicit_models ? opts.models : fs::path{};
   model::resolve_vae_paths(opts, parse::model_search_roots(explicit_models), false);
 
-  const fs::path out_path = resolve_save_path(req.output, parse::writable_models_dir(explicit_models));
+  const fs::path out_path = refmod::resolve_save_path(req.output, parse::writable_models_dir(explicit_models));
   bool need_video = false, need_audio = false;
   for (const engine::RefModSource& src : req.sources) {
     engine::check_file(src.path, "ref");
@@ -114,11 +129,11 @@ engine::RefModSummary build_bundle(const engine::RefModBuild& req) {
   codecs.check_required(need_video, false, false, need_audio);
 
   Arena arena;
-  std::vector<Item> items;
+  std::vector<refmod::Item> items;
   items.reserve(req.sources.size());
   int total_tokens = 0;
   for (const engine::RefModSource& src : req.sources) {
-    Item item = encode_source(src, opts, req, mask_pic ? &*mask_pic : nullptr, codecs, arena, stream);
+    refmod::Item item = encode_source(src, opts, req, mask_pic ? &*mask_pic : nullptr, codecs, arena, stream);
     if (req.sources.size() == 1 && !req.name.empty()) item.name = req.name;
     total_tokens += item.token_count();
     items.push_back(std::move(item));
@@ -126,7 +141,7 @@ engine::RefModSummary build_bundle(const engine::RefModBuild& req) {
   gpu::sync_download(stream);
 
   const std::string bundle_name = req.name.empty() ? parse::utf8_from_path(out_path.stem()) : req.name;
-  save(out_path, items, bundle_name, req.dtype);
+  refmod::save(out_path, items, model::k_h3_refmod_schema, bundle_name, req.dtype);
   const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
   const int fmt = items.size() == 1 ? 4 : 5;
   log("refmod", std::format("saved {} format=v{} items={} tokens={} dtype={} ms={:.1f}",
@@ -135,4 +150,4 @@ engine::RefModSummary build_bundle(const engine::RefModBuild& req) {
   return {out_path, fmt, int(items.size()), total_tokens, req.dtype, elapsed_ms};
 }
 
-}
+}  // namespace tela::models::h3

@@ -16,9 +16,10 @@ namespace {
 
 constexpr const char* k_refmod_usage =
     "usage: tela refmod --ref <path>[:<size>|:match|:max] ... -o <name|path>\n"
-    "                   [--name <label>] [--mask <path>] [--concept <type>] [--description <text>]\n"
-    "                   [--retention <0..1|preset>] [--max-seconds <sec>] [--frames <n>]\n"
-    "                   [--size <float>mp|WxH] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n";
+    "                   [--checkpoint <path>] [--family <name>] [--name <label>] [--mask <path>]\n"
+    "                   [--concept <type>] [--description <text>] [--retention <0..1|preset>]\n"
+    "                   [--max-seconds <sec>] [--frames <n>] [--size <float>mp|WxH]\n"
+    "                   [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n";
 
 double parse_size_mp(std::string_view flag, std::string_view val) {
   const std::optional<SizeSpec> sz = parse_size(val);
@@ -79,7 +80,8 @@ int run(const std::vector<std::string>& args) {
     else if (key == "name") req.name = need(key, eq);
     else if (key == "concept" || key == "concept-type") req.concept_type = need(key, eq);
     else if (key == "description") req.description = need(key, eq);
-    else if (key == "mask") req.mask = need(key, eq);
+    else if (key == "mask") req.mask = parse::path_from_utf8(need(key, eq));
+    else if (key == "checkpoint" || key == "family") req.options.push_back(key + "=" + need(key, eq));
     else if (key == "retention") {
       const std::string val = need(key, eq);
       if (const auto preset = engine::parse_refmod_retention(val)) req.retention = *preset;

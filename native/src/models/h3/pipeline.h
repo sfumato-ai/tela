@@ -7,5 +7,6 @@ namespace tela::models::h3 {
 
 const engine::Family& family();
 engine::DecodeSummary decode_latents(const engine::DecodeBuild& req);
+engine::RefModSummary build_refmod(const engine::RefModBuild& req);
 
 }

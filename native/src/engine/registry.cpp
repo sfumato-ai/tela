@@ -4,7 +4,6 @@
 #include "engine/media.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "models/h3/pipeline.h"
-#include "models/h3/refmod.h"
 #include "models/ideogram4/pipeline.h"
 #include "models/magi2/pipeline.h"
 #include "models/qwen3vl/qwen3vl.h"
@@ -17,14 +16,6 @@
 #include <string_view>
 
 namespace tela::engine {
-
-std::optional<float> parse_refmod_retention(std::string_view text) {
-  return refmod::parse_retention_preset(text);
-}
-
-RefModSummary build_refmod(const RefModBuild& req) {
-  return refmod::build_bundle(req);
-}
 
 DecodeSummary decode_latents(const DecodeBuild& req) {
   if (req.inputs.empty())

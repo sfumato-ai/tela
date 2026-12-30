@@ -4,6 +4,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "models/common/refmod.h"
 
 #include <algorithm>
 #include <array>
@@ -939,6 +940,10 @@ void validate_spectral_trace(const Options& opts, const ModelSpec& spec) {
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts) {
   return gpu::pick(facts, opts.overrides);
+}
+
+std::optional<float> parse_refmod_retention(std::string_view text) {
+  return refmod::parse_retention_preset(text);
 }
 
 }

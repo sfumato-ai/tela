@@ -4,13 +4,19 @@
 #include "core/log.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
+#include "engine/options.h"
 
 #include <exception>
 #include <filesystem>
+#include <format>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 namespace tela::engine {
 namespace {
@@ -120,6 +126,83 @@ bool codec_gazer_available() {
     if (f.gazer_available && f.gazer_available()) return true;
   }
   return false;
+}
+
+RefModSummary build_refmod(const RefModBuild& req) {
+  fs::path checkpoint;
+  fs::path models_dir;
+  std::string explicit_family;
+  bool has_checkpoint = false;
+  bool has_family = false;
+  std::vector<std::string> routed_options;
+  routed_options.reserve(req.options.size());
+
+  for (const std::string& entry : req.options) {
+    const auto [key, raw_val, has_eq] = parse::split_pair(entry, true);
+    if (key == "family") {
+      const std::string_view val = parse::trim(raw_val);
+      if (!has_eq || val.empty())
+        throw parse::ValidationError("refmod: --family requires a non-empty model family name", "family");
+      explicit_family = parse::ascii_lower(val);
+      has_family = true;
+      continue;
+    }
+    if (key == "checkpoint") {
+      const std::string_view val = parse::trim(raw_val);
+      if (!has_eq || val.empty())
+        throw parse::ValidationError("refmod: --checkpoint requires a non-empty path", "checkpoint");
+      checkpoint = parse::path_from_utf8(val);
+      has_checkpoint = true;
+    } else if (key == "models" && has_eq && !parse::trim(raw_val).empty()) {
+      models_dir = parse::path_from_utf8(parse::trim(raw_val));
+    }
+    routed_options.push_back(entry);
+  }
+
+  const Family* target = nullptr;
+  std::string resolved_name;
+  if (has_checkpoint) {
+    fs::path resolved_ckpt;
+    try {
+      const auto roots = parse::model_search_roots(models_dir);
+      resolved_ckpt = parse::resolve_model(checkpoint, "diffusion_models", roots, "checkpoint", true, false);
+    } catch (const std::exception& err) {
+      throw parse::ValidationError(std::string("refmod: ") + err.what(), "checkpoint");
+    }
+    const Family* probed = probe_family_path(resolved_ckpt);
+    if (!probed) {
+      throw parse::ValidationError(
+          std::format("refmod: cannot determine model family for checkpoint '{}'", parse::utf8_from_path(resolved_ckpt)),
+          "checkpoint");
+    }
+    resolved_name = parse::ascii_lower(probed->name ? probed->name : "");
+    if (has_family && explicit_family != resolved_name) {
+      throw parse::ValidationError(
+          std::format("refmod: --checkpoint '{}' belongs to model family '{}', which conflicts with --family '{}'",
+                      parse::utf8_from_path(resolved_ckpt), resolved_name, explicit_family),
+          "family");
+    }
+    target = probed;
+  } else {
+    resolved_name = has_family ? explicit_family : std::string("h3");
+    for (const Family& f : families()) {
+      if (f.name && parse::ascii_lower(f.name) == resolved_name) {
+        target = &f;
+        break;
+      }
+    }
+    if (!target) {
+      throw parse::ValidationError(std::format("refmod: unknown model family '{}'", resolved_name), "family");
+    }
+  }
+
+  if (!target->build_refmod) {
+    throw parse::ValidationError(
+        std::format("refmod: model family '{}' does not support tela refmod", resolved_name), "family");
+  }
+  RefModBuild routed = req;
+  routed.options = std::move(routed_options);
+  return target->build_refmod(routed);
 }
 
 }  // namespace tela::engine
