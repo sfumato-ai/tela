@@ -116,12 +116,25 @@ void test_vmm_grow_step_wddm_settle_and_pin_slices() {
   require(tela::choose_vmm_grow_step_bytes(huge, huge, k_2m, false) == huge, "Linux SIZE_MAX safe");
 
   require(tela::adaptive_vmm_chunk_bytes(0, 0) == 0, "adaptive chunk 0 gran -> 0");
-  require(tela::adaptive_vmm_chunk_bytes(64 * MiB, k_2m) == 2 * MiB, "< 256 MiB -> 2 MiB");
-  require(tela::adaptive_vmm_chunk_bytes(256 * MiB, k_2m) == 8 * MiB, "256 MiB -> 8 MiB");
-  require(tela::adaptive_vmm_chunk_bytes(1 * GiB, k_2m) == 16 * MiB, "1 GiB -> 16 MiB");
-  require(tela::adaptive_vmm_chunk_bytes(4 * GiB, k_2m) == 32 * MiB, "4 GiB -> 32 MiB");
-  require(tela::adaptive_vmm_chunk_bytes(4 * GiB, 3 * MiB) == 33 * MiB, "rounds up to non-pow2 gran multiple");
-  require(tela::adaptive_vmm_chunk_bytes(64 * MiB, 64 * MiB) == 64 * MiB, "honors gran > 2 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(0, k_2m) == k_2m, "total_hint == 0 -> granularity_bytes");
+  require(tela::adaptive_vmm_chunk_bytes(0, 3 * MiB) == 3 * MiB, "total_hint == 0 -> non-2MiB granularity");
+  require(tela::adaptive_vmm_chunk_bytes(64 * MiB, k_2m) == 2 * MiB, "64 MiB -> 2 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(300 * MiB, k_2m) == 6 * MiB, "300 MiB / 64 -> 6 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(512 * MiB, k_2m) == 8 * MiB, "512 MiB / 64 -> 8 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(1 * GiB, k_2m) == 16 * MiB, "1 GiB / 64 -> 16 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(2 * GiB, k_2m) == 32 * MiB, "2 GiB / 64 -> 32 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(4 * GiB, k_2m) == 32 * MiB, "4 GiB clamped to 32 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(4 * GiB, 3 * MiB) == 30 * MiB,
+          "non-pow2 gran max_chunk aligns down to 30 MiB");
+  require(tela::adaptive_vmm_chunk_bytes(64 * MiB, 64 * MiB) == 64 * MiB, "honors gran > 32 MiB");
+  {
+    std::size_t prev = 0;
+    for (std::size_t mb : {0u, 64u, 128u, 256u, 300u, 512u, 768u, 1024u, 1536u, 2048u, 4096u, 16384u}) {
+      const std::size_t cur = tela::adaptive_vmm_chunk_bytes(std::size_t(mb) * MiB, k_2m);
+      require(cur >= prev && cur % k_2m == 0, "continuous adaptive_vmm_chunk_bytes is monotonic multiple of gran");
+      prev = cur;
+    }
+  }
   require(tela::choose_vmm_grow_step_bytes(k_64m, 0, k_2m, false, true, 4 * GiB) == 32 * MiB,
           "Linux adaptive 4 GiB hint uses 32 MiB step");
   require(tela::choose_vmm_grow_step_bytes(k_16m, 0, k_2m, false, true, 4 * GiB) == k_16m,

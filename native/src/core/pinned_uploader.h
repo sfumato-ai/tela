@@ -34,7 +34,7 @@ class PinnedUploader {
   static constexpr std::size_t k_coalesce_gap_bytes = std::size_t(64) << 10;
   static constexpr std::size_t k_host_bounce_bytes = std::size_t(16) << 20;
   static constexpr int k_default_threads = 0;
-  static int default_io_threads() noexcept;
+  static int default_io_threads(std::size_t slot_bytes = k_default_slot_bytes) noexcept;
 
   class DrainGuard {
    public:

@@ -46,16 +46,66 @@ bool try_place_in_slab(TierPlan& plan, std::size_t index, std::size_t aligned, i
   return false;
 }
 
-std::vector<std::uint8_t> select_interleaved(const std::vector<std::size_t>& candidates,
-                                             const std::vector<std::size_t>& aligned, std::size_t budget_bytes) {
+std::size_t mul_div_floor(std::size_t a, std::size_t b, std::size_t d) noexcept {
+  if (a == 0 || b == 0 || d == 0) return 0;
+  if (a >= d) return (a / d) * b + mul_div_floor(a % d, b, d);
+  if (b <= std::numeric_limits<std::size_t>::max() / a) return (a * b) / d;
+  std::size_t q = 0;
+  std::size_t r = 0;
+  for (int bit = std::numeric_limits<std::size_t>::digits - 1; bit >= 0; --bit) {
+    q <<= 1;
+    if (r >= d - r) {
+      r -= (d - r);
+      ++q;
+    } else {
+      r += r;
+    }
+    if (((b >> bit) & std::size_t{1}) != 0) {
+      if (r >= d - a) {
+        r -= (d - a);
+        ++q;
+      } else {
+        r += a;
+      }
+    }
+  }
+  return q;
+}
+
+bool fits_in_slabs(const std::vector<std::uint8_t>& mask, std::span<const std::size_t> candidates,
+                   const std::vector<std::size_t>& aligned, std::size_t slab_max_bytes,
+                   std::size_t max_slabs) noexcept {
+  const std::size_t slab_limit =
+      std::min<std::size_t>(max_slabs, static_cast<std::size_t>(std::numeric_limits<int>::max()));
+  std::size_t slabs = 0;
+  std::size_t open = 0;
+  for (std::size_t idx : candidates) {
+    if (mask[idx] == 0) continue;
+    const std::size_t b = aligned[idx];
+    if (b > slab_max_bytes) return false;
+    if (slabs > 0 && b <= slab_max_bytes - open) {
+      open += b;
+    } else {
+      if (slabs >= slab_limit) return false;
+      ++slabs;
+      open = b;
+    }
+  }
+  return true;
+}
+
+std::vector<std::uint8_t> plan_interleaved_mask(const std::vector<std::size_t>& candidates,
+                                                const std::vector<std::size_t>& aligned, std::size_t budget_bytes,
+                                                std::size_t max_count = std::numeric_limits<std::size_t>::max()) {
   std::vector<std::uint8_t> chosen(aligned.size(), 0);
-  if (budget_bytes == 0 || candidates.empty()) return chosen;
+  if (budget_bytes == 0 || candidates.empty() || max_count == 0) return chosen;
 
   std::size_t rem = budget_bytes;
+  std::size_t total_chosen = 0;
   std::vector<std::size_t> pool;
   pool.reserve(candidates.size());
 
-  for (;;) {
+  while (total_chosen < max_count) {
     pool.clear();
     std::size_t pool_bytes = 0;
     bool overflow = false;
@@ -69,22 +119,24 @@ std::vector<std::uint8_t> select_interleaved(const std::vector<std::size_t>& can
       }
     }
     if (pool.empty()) break;
-    if (!overflow && pool_bytes <= rem) {
+
+    const std::size_t m = pool.size();
+    const std::size_t need_cap = max_count - total_chosen;
+    if (!overflow && pool_bytes <= rem && m <= need_cap) {
       for (std::size_t idx : pool) {
         chosen[idx] = 1;
         rem -= aligned[idx];
+        ++total_chosen;
       }
       break;
     }
 
-    const std::size_t m = pool.size();
-    const double ratio =
-        overflow ? 0.0 : std::clamp(static_cast<double>(rem) / static_cast<double>(pool_bytes), 0.0, 1.0);
-    const std::size_t k = std::clamp<std::size_t>(static_cast<std::size_t>(ratio * static_cast<double>(m)), 1, m);
+    const std::size_t k_budget = overflow ? std::size_t{1} : mul_div_floor(rem, m, pool_bytes);
+    const std::size_t k = std::clamp<std::size_t>(std::min(k_budget, need_cap), 1, m);
 
     std::size_t acc = m - 1;
     std::size_t placed = 0;
-    for (std::size_t r = 0; r < m; ++r) {
+    for (std::size_t r = 0; r < m && total_chosen < max_count; ++r) {
       acc += k;
       if (acc < m) continue;
       acc -= m;
@@ -92,6 +144,7 @@ std::vector<std::uint8_t> select_interleaved(const std::vector<std::size_t>& can
       if (aligned[idx] <= rem) {
         chosen[idx] = 1;
         rem -= aligned[idx];
+        ++total_chosen;
         ++placed;
       }
     }
@@ -152,7 +205,7 @@ TierPlan plan_interleaved(std::span<const PieceSpec> pieces, const TierPlanInput
     if (aligned[i] > 0) nonzero.push_back(i);
   }
 
-  const std::vector<std::uint8_t> in_vram = select_interleaved(nonzero, aligned, input.vram_budget_bytes);
+  const std::vector<std::uint8_t> in_vram = plan_interleaved_mask(nonzero, aligned, input.vram_budget_bytes);
 
   const bool allow_tier1 = input.host_pin_budget_bytes > 0 && input.slab_max_bytes > 0 && input.max_slabs > 0;
   std::vector<std::uint8_t> want_tier1(pieces.size(), 0);
@@ -167,7 +220,24 @@ TierPlan plan_interleaved(std::span<const PieceSpec> pieces, const TierPlanInput
             ? input.max_slabs * input.slab_max_bytes
             : std::numeric_limits<std::size_t>::max();
     const std::size_t eff_pin_budget = std::min(input.host_pin_budget_bytes, max_slabs_cap);
-    want_tier1 = select_interleaved(tier1_cands, aligned, eff_pin_budget);
+    want_tier1 = plan_interleaved_mask(tier1_cands, aligned, eff_pin_budget);
+    if (!fits_in_slabs(want_tier1, tier1_cands, aligned, input.slab_max_bytes, input.max_slabs)) {
+      std::size_t hi = 0;
+      for (std::size_t idx : tier1_cands) hi += want_tier1[idx] != 0 ? 1u : 0u;
+      std::size_t lo = 0;
+      std::vector<std::uint8_t> best(pieces.size(), 0);
+      while (lo + 1 < hi) {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        std::vector<std::uint8_t> trial = plan_interleaved_mask(tier1_cands, aligned, eff_pin_budget, mid);
+        if (fits_in_slabs(trial, tier1_cands, aligned, input.slab_max_bytes, input.max_slabs)) {
+          lo = mid;
+          best = std::move(trial);
+        } else {
+          hi = mid;
+        }
+      }
+      want_tier1 = std::move(best);
+    }
   }
 
   for (std::size_t i = 0; i < pieces.size(); ++i) {

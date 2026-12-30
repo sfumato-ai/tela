@@ -24,27 +24,22 @@ inline constexpr std::size_t k_wddm_static_grow_chunk_bytes = std::size_t(32) <<
 inline constexpr std::size_t k_wddm_regrow_cushion_bytes = std::size_t(64) << 20;
 inline constexpr int k_wddm_unmap_settle_ms = 5;
 
-inline constexpr std::size_t k_vmm_chunk_small_bytes = std::size_t(2) << 20;
-inline constexpr std::size_t k_vmm_chunk_med_bytes = std::size_t(8) << 20;
-inline constexpr std::size_t k_vmm_chunk_large_bytes = std::size_t(16) << 20;
-inline constexpr std::size_t k_vmm_chunk_xlarge_bytes = std::size_t(32) << 20;
-inline constexpr std::size_t k_vmm_tier_med_threshold_bytes = std::size_t(256) << 20;
-inline constexpr std::size_t k_vmm_tier_large_threshold_bytes = std::size_t(1) << 30;
-inline constexpr std::size_t k_vmm_tier_xlarge_threshold_bytes = std::size_t(4) << 30;
+inline constexpr std::size_t k_vmm_target_chunks = 64;
 
 constexpr std::size_t adaptive_vmm_chunk_bytes(std::size_t total_hint_bytes,
                                                std::size_t granularity_bytes) noexcept {
   if (granularity_bytes == 0) return 0;
-  std::size_t raw = k_vmm_chunk_small_bytes;
-  if (total_hint_bytes >= k_vmm_tier_xlarge_threshold_bytes) raw = k_vmm_chunk_xlarge_bytes;
-  else if (total_hint_bytes >= k_vmm_tier_large_threshold_bytes) raw = k_vmm_chunk_large_bytes;
-  else if (total_hint_bytes >= k_vmm_tier_med_threshold_bytes) raw = k_vmm_chunk_med_bytes;
+  if (total_hint_bytes == 0) return granularity_bytes;
+  const std::size_t max_chunk =
+      k_wddm_static_grow_chunk_bytes >= granularity_bytes
+          ? (k_wddm_static_grow_chunk_bytes / granularity_bytes) * granularity_bytes
+          : granularity_bytes;
+  const std::size_t raw = total_hint_bytes / k_vmm_target_chunks;
   if (raw <= granularity_bytes) return granularity_bytes;
+  if (raw >= max_chunk) return max_chunk;
   const std::size_t rem = raw % granularity_bytes;
-  if (rem == 0) return raw;
-  return raw > std::numeric_limits<std::size_t>::max() - (granularity_bytes - rem)
-             ? granularity_bytes
-             : raw + (granularity_bytes - rem);
+  const std::size_t rounded = rem == 0 ? raw : raw + (granularity_bytes - rem);
+  return rounded > max_chunk ? max_chunk : rounded;
 }
 
 constexpr std::size_t choose_vmm_grow_step_bytes(std::size_t remain_bytes, std::size_t chunk_bytes,

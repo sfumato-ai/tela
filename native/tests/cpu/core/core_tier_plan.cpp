@@ -205,24 +205,102 @@ void test_interleaved_heterogeneous_and_max_slabs_cap() {
   require(def_in.order == core::PlacementOrder::prefix, "default PlacementOrder is prefix");
 }
 
-void test_choose_io_threads_hardware_and_memory_guards() {
-  constexpr std::size_t k_ample_ram = 64 * GiB;
-  constexpr std::size_t k_ample_pin = 32 * GiB;
+void test_interleaved_exact_ratio_and_tight_max_slabs() {
+  {
+    const std::vector<core::PieceSpec> p49(49, core::PieceSpec{100 * MiB, 0});
+    const core::TierPlanInput in{
+        .vram_budget_bytes = 700 * MiB,
+        .host_pin_budget_bytes = 0,
+        .order = core::PlacementOrder::interleaved,
+    };
+    const core::TierPlan plan = core::plan_tiers(p49, in);
+    verify_plan_invariants(p49, in, plan);
+    std::vector<int> vram_idx;
+    for (int i = 0; i < 49; ++i) {
+      if (plan.pieces[static_cast<std::size_t>(i)].tier == core::ResidencyTier::vram) vram_idx.push_back(i);
+    }
+    require(vram_idx == (std::vector<int>{0, 7, 14, 21, 28, 35, 42}),
+            "49 uniform pieces with 7/49 budget yields exact {0,7,14,21,28,35,42}");
+  }
 
-  require(os::choose_io_threads(1, k_ample_ram, k_ample_pin) == 2, "1 core -> 2");
-  require(os::choose_io_threads(2, k_ample_ram, k_ample_pin) == 2, "2 cores -> 2");
-  require(os::choose_io_threads(4, k_ample_ram, k_ample_pin) == 2, "4 cores -> 2");
-  require(os::choose_io_threads(8, k_ample_ram, k_ample_pin) == 4, "8 cores -> 4");
-  require(os::choose_io_threads(12, k_ample_ram, k_ample_pin) == 6, "12 cores -> 6");
-  require(os::choose_io_threads(16, k_ample_ram, k_ample_pin) == 8, "16 cores -> 8");
-  require(os::choose_io_threads(64, k_ample_ram, k_ample_pin) == 8, "64 cores capped at 8");
+  {
+    const std::vector<core::PieceSpec> p12(12, core::PieceSpec{1228 * MiB, 0});
+    const core::TierPlanInput in{
+        .vram_budget_bytes = 0,
+        .host_pin_budget_bytes = 64 * GiB,
+        .slab_max_bytes = 2 * GiB,
+        .max_slabs = 4,
+        .piece_align_bytes = 256,
+        .order = core::PlacementOrder::interleaved,
+    };
+    const core::TierPlan plan = core::plan_tiers(p12, in);
+    verify_plan_invariants(p12, in, plan);
+    require(plan.slabs.size() == 4 && plan.host_pinned_count == 4 && plan.disk_count == 8,
+            "12 x 1.2 GiB with max_slabs=4 places exactly 4 Tier-1 pieces");
+    std::vector<int> pin_idx;
+    for (int i = 0; i < 12; ++i) {
+      if (plan.pieces[static_cast<std::size_t>(i)].tier == core::ResidencyTier::host_pinned) pin_idx.push_back(i);
+    }
+    require(pin_idx == (std::vector<int>{0, 3, 6, 9}),
+            "tight non-packing max_slabs evenly interleaves Tier-1 across [0..11] instead of prefix");
+  }
+}
 
-  require(os::choose_io_threads(32, 512 * MiB, k_ample_pin) == 2, "< 1 GiB RAM caps to 2");
-  require(os::choose_io_threads(32, k_ample_ram, 0) == 2, "0 pin headroom caps to 2");
-  require(os::choose_io_threads(32, k_ample_ram, 128 * MiB) == 2, "< 256 MiB pin headroom caps to 2");
-  require(os::choose_io_threads(32, 2 * GiB, k_ample_pin) == 4, "1..4 GiB RAM caps to 4");
-  require(os::choose_io_threads(32, k_ample_ram, 512 * MiB) == 4, "256 MiB..1 GiB pin headroom caps to 4");
-  require(os::choose_io_threads(32, 0, k_ample_pin) == 8, "unknown avail=0 with ample pin uses CPU count");
+void test_plan_io_threads_hardware_and_memory_guards() {
+  constexpr std::size_t k_staging = 128 * MiB + 16384;
+  const os::HostBudget ample{
+      .total_bytes = 64 * GiB,
+      .avail_bytes = 48 * GiB,
+      .pin_free_bytes = 32 * GiB,
+      .allow_pin = true,
+      .budget_cap_bytes = 0,
+  };
+
+  require(os::plan_io_threads(1, ample, k_staging) == 2, "1 core -> 2");
+  require(os::plan_io_threads(2, ample, k_staging) == 2, "2 cores -> 2");
+  require(os::plan_io_threads(4, ample, k_staging) == 2, "4 cores -> 2");
+  require(os::plan_io_threads(8, ample, k_staging) == 4, "8 cores -> 4");
+  require(os::plan_io_threads(12, ample, k_staging) == 6, "12 cores -> 6");
+  require(os::plan_io_threads(16, ample, k_staging) == 8, "16 cores -> 8");
+  require(os::plan_io_threads(64, ample, k_staging) == 8, "64 cores capped at 8");
+
+  const os::HostBudget zero_avail{
+      .total_bytes = 64 * GiB,
+      .avail_bytes = 0,
+      .pin_free_bytes = 32 * GiB,
+      .allow_pin = true,
+      .budget_cap_bytes = 0,
+  };
+  require(os::plan_io_threads(32, zero_avail, k_staging) == 2,
+          "total_bytes > 0 && avail_bytes == 0 caps to 2");
+
+  const os::HostBudget unknown_host{
+      .total_bytes = 0,
+      .avail_bytes = 0,
+      .pin_free_bytes = 0,
+      .allow_pin = true,
+      .budget_cap_bytes = 0,
+  };
+  require(os::plan_io_threads(32, unknown_host, k_staging) == 8,
+          "total_bytes == 0 uses CPU-scaled worker count");
+
+  const os::HostBudget no_pin{
+      .total_bytes = 64 * GiB,
+      .avail_bytes = 48 * GiB,
+      .pin_free_bytes = 32 * GiB,
+      .allow_pin = false,
+      .budget_cap_bytes = 0,
+  };
+  require(os::plan_io_threads(32, no_pin, k_staging) == 2, "allow_pin == false caps to 2");
+
+  const os::HostBudget low_pin{
+      .total_bytes = 64 * GiB,
+      .avail_bytes = 48 * GiB,
+      .pin_free_bytes = 64 * MiB,
+      .allow_pin = true,
+      .budget_cap_bytes = 0,
+  };
+  require(os::plan_io_threads(32, low_pin, k_staging) == 2, "pin_free < staging_bytes caps to 2");
 
   require(os::effective_cpu_count() >= 1, "effective_cpu_count >= 1");
 }
@@ -234,6 +312,7 @@ int main() {
     test_interleaved_edge_cases();
     test_interleaved_distribution_and_multi_slab();
     test_interleaved_heterogeneous_and_max_slabs_cap();
-    test_choose_io_threads_hardware_and_memory_guards();
+    test_interleaved_exact_ratio_and_tight_max_slabs();
+    test_plan_io_threads_hardware_and_memory_guards();
   });
 }

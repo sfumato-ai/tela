@@ -68,19 +68,6 @@ inline int effective_cpu_count() noexcept {
   return std::max(1, topo.usable_physical_cores > 0 ? topo.usable_physical_cores : topo.logical_cpus);
 }
 
-constexpr int choose_io_threads(int effective_cpus, std::size_t host_avail_bytes,
-                                std::size_t host_pin_headroom_bytes) noexcept {
-  int threads = std::clamp(effective_cpus / 2, 2, 8);
-  if ((host_avail_bytes > 0 && host_avail_bytes < (std::size_t(1) << 30)) ||
-      host_pin_headroom_bytes < (std::size_t(256) << 20)) {
-    threads = std::min(threads, 2);
-  } else if ((host_avail_bytes > 0 && host_avail_bytes < (std::size_t(4) << 30)) ||
-             host_pin_headroom_bytes < (std::size_t(1) << 30)) {
-    threads = std::min(threads, 4);
-  }
-  return threads;
-}
-
 using PerfNoteSink = void (*)(const char* tag, const char* reason);
 void set_perf_note_sink(PerfNoteSink sink) noexcept;
 void emit_perf_note(const char* tag, const char* reason) noexcept;
@@ -331,6 +318,14 @@ inline HostTier plan_host_tier(std::size_t extra_ram_bytes, std::size_t extra_pi
   if (headroom == 0 || extra_ram_bytes > headroom) return HostTier::disk;
   if (b.allow_pin && extra_pin_bytes <= b.pin_free_bytes) return HostTier::host_pinned;
   return HostTier::host_pageable;
+}
+
+inline int plan_io_threads(int effective_cpus, const HostBudget& budget, std::size_t staging_bytes) noexcept {
+  const int base = std::clamp(effective_cpus / 2, 2, 8);
+  if (budget.total_bytes > 0 && plan_host_tier(staging_bytes, staging_bytes, budget) != HostTier::host_pinned) {
+    return 2;
+  }
+  return base;
 }
 
 inline const char* tier_name(HostTier t) noexcept {

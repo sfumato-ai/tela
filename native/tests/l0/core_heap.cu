@@ -1051,7 +1051,7 @@ void test_adaptive_vmm_chunk_sizes(std::mt19937& random) {
       require(med.mapped_bytes() == ((300 * MiB + gran - 1) / gran) * gran, "medium heap exact mapped_bytes");
       const std::size_t expect_step = tela::choose_vmm_grow_step_bytes(300 * MiB, 0, gran, wddm, true, 300 * MiB);
       require(med.chunk_count() == (med.mapped_bytes() + expect_step - 1) / expect_step,
-              "medium heap scales to 8 MiB chunks on Linux");
+              "medium heap scales continuously with 300 MiB / 64 chunks");
       Buffer b{static_cast<std::uint32_t*>(ptr), (8 * MiB) / 4, std::uint32_t(random())};
       fill(stream, b);
       CUDA_CHECK(cudaStreamSynchronize(stream));

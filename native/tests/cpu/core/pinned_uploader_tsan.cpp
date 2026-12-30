@@ -40,7 +40,8 @@ void test_default_io_threads_and_budget_caps() {
   const int def_t = PinnedUploader::default_io_threads();
   require(def_t >= 2 && def_t <= 8, "default_io_threads bounded in [2, 8]");
   PinnedUploader auto_up("tsan_auto", std::size_t(1) << 20);
-  require(auto_up.threads() == def_t, "default ctor uses default_io_threads()");
+  require(auto_up.threads() == PinnedUploader::default_io_threads(std::size_t(1) << 20),
+          "default ctor uses default_io_threads(slot_bytes)");
   PinnedUploader explicit_up("tsan_explicit", std::size_t(1) << 20, 3);
   require(explicit_up.threads() == 3, "explicit thread count preserved");
 
@@ -50,8 +51,8 @@ void test_default_io_threads_and_budget_caps() {
     require(PinnedUploader::default_io_threads() == 2, "0 pin headroom caps default_io_threads to 2");
   }
   {
-    os::ScopedRamBudget cap_512m(512 * MiB);
-    require(PinnedUploader::default_io_threads() == 2, "tight 512 MiB ram budget caps default_io_threads to 2");
+    os::ScopedRamBudget cap_128m(128 * MiB);
+    require(PinnedUploader::default_io_threads() == 2, "tight 128 MiB ram budget caps default_io_threads to 2");
   }
 }
 
