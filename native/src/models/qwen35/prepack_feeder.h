@@ -12,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace tela::qwen35::detail {
@@ -30,6 +31,7 @@ struct StreamBudgetInput {
   int loaded_layers = 0;
   bool can_double_pin_host = false;
 };
+static_assert(std::is_trivially_copyable_v<StreamBudgetInput>);
 
 constexpr StreamMode pick_stream_mode(const StreamBudgetInput& in) noexcept {
   const std::size_t resident_need = vram::sat_add(in.total_layer_bytes, in.final_norm_bytes);
@@ -72,26 +74,30 @@ class PrepackFeeder {
     const std::size_t slot = static_cast<std::size_t>(layer & 1);
     std::unique_lock<std::mutex> lock(mu_);
     cv_cons_.wait(lock, [&] {
-      return error_ != nullptr || stop_ ||
-             (slot_state_[slot] == SlotState::ready && slot_layer_[slot] == layer);
+      return stop_ || (slot_state_[slot] == SlotState::ready && slot_layer_[slot] == layer) || error_ != nullptr;
     });
+    if (stop_) throw std::runtime_error("qwen35::PrepackFeeder: stopped");
+    if (slot_state_[slot] == SlotState::ready && slot_layer_[slot] == layer) return slots_[slot];
     if (error_ != nullptr) {
       std::exception_ptr err = error_;
       lock.unlock();
       std::rethrow_exception(err);
     }
-    if (stop_) throw std::runtime_error("qwen35::PrepackFeeder: stopped");
-    return slots_[slot];
+    throw std::runtime_error("qwen35::PrepackFeeder: unexpected wake");
   }
 
   void release_host_slot(int slot) noexcept {
     const std::size_t s = static_cast<std::size_t>(slot & 1);
+    bool released = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      slot_state_[s] = SlotState::free;
-      slot_layer_[s] = -1;
+      if (slot_state_[s] == SlotState::ready) {
+        slot_state_[s] = SlotState::free;
+        slot_layer_[s] = -1;
+        released = true;
+      }
     }
-    cv_prod_.notify_one();
+    if (released) cv_prod_.notify_one();
   }
 
   void stop() noexcept {

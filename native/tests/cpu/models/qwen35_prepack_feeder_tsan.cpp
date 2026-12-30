@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -55,6 +56,115 @@ void test_pick_stream_mode() {
   one_layer.loaded_layers = 1;
   require(pick_stream_mode(one_layer) == StreamMode::sync_single_slot,
           "single layer -> sync_single_slot");
+
+  StreamBudgetInput zero_layers = db;
+  zero_layers.loaded_layers = 0;
+  require(pick_stream_mode(zero_layers) == StreamMode::sync_single_slot,
+          "zero layers when resident does not fit -> sync_single_slot");
+
+  StreamBudgetInput zero_vram = db;
+  zero_vram.usable_vram_bytes = 0;
+  require(pick_stream_mode(zero_vram) == StreamMode::sync_single_slot,
+          "usable_vram_bytes == 0 -> sync_single_slot");
+
+  constexpr std::size_t k_max_sz = std::numeric_limits<std::size_t>::max();
+  const StreamBudgetInput overflow_resident{
+      .total_layer_bytes = k_max_sz,
+      .max_layer_bytes = 300 * MiB,
+      .final_norm_bytes = 4096,
+      .usable_vram_bytes = k_max_sz - 1,
+      .loaded_layers = 64,
+      .can_double_pin_host = false,
+  };
+  require(pick_stream_mode(overflow_resident) == StreamMode::sync_single_slot,
+          "resident sat_add overflow must not wrap into resident");
+
+  const StreamBudgetInput overflow_double{
+      .total_layer_bytes = k_max_sz,
+      .max_layer_bytes = (k_max_sz / 2) + 1024,
+      .final_norm_bytes = 4096,
+      .usable_vram_bytes = k_max_sz - 1,
+      .loaded_layers = 64,
+      .can_double_pin_host = true,
+  };
+  require(pick_stream_mode(overflow_double) == StreamMode::sync_single_slot,
+          "double_need sat_add overflow must not wrap into async_double_buffer");
+}
+
+void test_prepack_feeder_bounds_and_release_guards() {
+  std::array<std::vector<std::byte>, 2> bufs = {
+      std::vector<std::byte>(64, std::byte{0}),
+      std::vector<std::byte>(64, std::byte{0}),
+  };
+  auto noop_stage = [](int, std::byte*) {};
+
+  auto expect_invalid_arg = [](auto&& fn, const char* label) {
+    bool caught = false;
+    try {
+      fn();
+    } catch (const std::invalid_argument&) {
+      caught = true;
+    }
+    require(caught, label);
+  };
+  auto expect_out_of_range = [](auto&& fn, const char* label) {
+    bool caught = false;
+    try {
+      fn();
+    } catch (const std::out_of_range&) {
+      caught = true;
+    }
+    require(caught, label);
+  };
+
+  expect_invalid_arg([&] { PrepackFeeder f(-1, {bufs[0].data(), bufs[1].data()}, noop_stage); },
+                     "layer_count < 0 throws invalid_argument");
+  expect_invalid_arg([&] { PrepackFeeder f(2, {nullptr, bufs[1].data()}, noop_stage); },
+                     "null slot 0 throws invalid_argument");
+  expect_invalid_arg([&] { PrepackFeeder f(2, {bufs[0].data(), nullptr}, noop_stage); },
+                     "null slot 1 throws invalid_argument");
+  expect_invalid_arg([&] { PrepackFeeder f(2, {bufs[0].data(), bufs[1].data()}, PrepackFeeder::StageFn{}); },
+                     "empty StageFn throws invalid_argument");
+
+  {
+    PrepackFeeder empty(0, {bufs[0].data(), bufs[1].data()}, noop_stage);
+    expect_out_of_range([&] { (void)empty.acquire_packed(0); }, "layer_count == 0 acquire_packed(0) throws");
+    empty.release_host_slot(0);
+    empty.stop();
+  }
+
+  {
+    PrepackFeeder feeder(4, {bufs[0].data(), bufs[1].data()},
+                         [](int layer, std::byte* dst) { std::memset(dst, layer + 1, 64); });
+    expect_out_of_range([&] { (void)feeder.acquire_packed(-1); }, "acquire_packed(-1) throws out_of_range");
+    expect_out_of_range([&] { (void)feeder.acquire_packed(4); }, "acquire_packed(layer_count) throws out_of_range");
+    std::byte* p0 = feeder.acquire_packed(0);
+    require(p0[0] == std::byte{1}, "layer 0 valid after out-of-range checks");
+    feeder.release_host_slot(0);
+    feeder.release_host_slot(0);
+    feeder.stop();
+  }
+
+  {
+    std::barrier entered_layer1(2);
+    std::barrier resume_layer1(2);
+    PrepackFeeder feeder(4, {bufs[0].data(), bufs[1].data()}, [&](int layer, std::byte* dst) {
+      if (layer == 1) {
+        entered_layer1.arrive_and_wait();
+        resume_layer1.arrive_and_wait();
+      }
+      std::memset(dst, layer + 1, 64);
+    });
+    entered_layer1.arrive_and_wait();
+    feeder.release_host_slot(1);
+    resume_layer1.arrive_and_wait();
+    for (int l = 0; l < 4; ++l) {
+      std::byte* p = feeder.acquire_packed(l);
+      require(p[0] == static_cast<std::byte>(l + 1), "release during packing did not corrupt slot");
+      feeder.release_host_slot(l & 1);
+    }
+    feeder.stop();
+  }
 }
 
 void test_prepack_feeder_overlap_and_data_integrity() {
@@ -118,17 +228,25 @@ void test_prepack_feeder_cancel_and_exception_unwind() {
         std::vector<std::byte>(256, std::byte{0}),
         std::vector<std::byte>(256, std::byte{0}),
     };
+    std::barrier layer3_entered(2);
     PrepackFeeder feeder(
         8, {bufs[0].data(), bufs[1].data()},
-        [](int layer, std::byte* dst) {
-          if (layer == 3) throw std::runtime_error("injected_stage_error_layer3");
+        [&](int layer, std::byte* dst) {
+          if (layer == 3) {
+            layer3_entered.arrive_and_wait();
+            throw std::runtime_error("injected_stage_error_layer3");
+          }
           std::memset(dst, layer + 1, 256);
         });
-    for (int l = 0; l < 3; ++l) {
+    for (int l = 0; l < 2; ++l) {
       std::byte* p = feeder.acquire_packed(l);
-      require(p[0] == static_cast<std::byte>(l + 1), "layers 0..2 intact before layer 3 error");
+      require(p[0] == static_cast<std::byte>(l + 1), "layers 0..1 intact before layer 3 error");
       feeder.release_host_slot(l & 1);
     }
+    layer3_entered.arrive_and_wait();
+    std::byte* p2 = feeder.acquire_packed(2);
+    require(p2[0] == std::byte{3}, "already-ready layer 2 returned cleanly even as layer 3 throws");
+    feeder.release_host_slot(0);
     bool caught = false;
     try {
       (void)feeder.acquire_packed(3);
@@ -136,6 +254,35 @@ void test_prepack_feeder_cancel_and_exception_unwind() {
       caught = std::string(e.what()).find("injected_stage_error_layer3") != std::string::npos;
     }
     require(caught, "stage_fn exception propagated cleanly on acquire_packed(3)");
+    feeder.stop();
+  }
+
+  {
+    std::array<std::vector<std::byte>, 2> bufs = {
+        std::vector<std::byte>(256, std::byte{0}),
+        std::vector<std::byte>(256, std::byte{0}),
+    };
+    PrepackFeeder feeder(
+        8, {bufs[0].data(), bufs[1].data()},
+        [](int layer, std::byte* dst) {
+          if (layer == 3) throw std::runtime_error("injected_stage_error_layer3");
+          std::memset(dst, layer + 1, 256);
+        });
+    for (int l = 0; l < 2; ++l) {
+      std::byte* p = feeder.acquire_packed(l);
+      require(p[0] == static_cast<std::byte>(l + 1), "layers 0..1 intact");
+      feeder.release_host_slot(l & 1);
+    }
+    bool caught_layer3 = false;
+    try {
+      (void)feeder.acquire_packed(3);
+    } catch (const std::runtime_error& e) {
+      caught_layer3 = std::string(e.what()).find("injected_stage_error_layer3") != std::string::npos;
+    }
+    require(caught_layer3, "acquire_packed(3) guarantees error_ is committed before acquire_packed(2)");
+    std::byte* p2 = feeder.acquire_packed(2);
+    require(p2[0] == std::byte{3}, "ready layer 2 still delivered cleanly when error_ is already set");
+    feeder.release_host_slot(0);
     feeder.stop();
   }
 }
@@ -184,6 +331,7 @@ void test_prepack_feeder_concurrent_mt() {
 int main() {
   return check::run("qwen35_prepack_feeder_tsan", [] {
     test_pick_stream_mode();
+    test_prepack_feeder_bounds_and_release_guards();
     test_prepack_feeder_overlap_and_data_integrity();
     test_prepack_feeder_cancel_and_exception_unwind();
     test_prepack_feeder_concurrent_mt();

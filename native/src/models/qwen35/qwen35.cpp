@@ -104,7 +104,7 @@ class AsyncLayerStreamer {
         layer_count_(layer_count),
         dev_slots_(dev_slots),
         compute_stream_(compute_stream),
-        copy_stream_(gpu::Stream::create(false, true)),
+        copy_stream_(gpu::Stream::create(true, true)),
         h2d_done_{gpu::Event::create(cudaEventDisableTiming), gpu::Event::create(cudaEventDisableTiming)},
         compute_done_{gpu::Event::create(cudaEventDisableTiming), gpu::Event::create(cudaEventDisableTiming)},
         feeder_(
@@ -125,7 +125,7 @@ class AsyncLayerStreamer {
   ~AsyncLayerStreamer() noexcept {
     feeder_.stop();
     if (copy_stream_) gpu::drain_teardown(copy_stream_);
-    gpu::drain_teardown(compute_stream_);
+    gpu::drain_stream(compute_stream_);
   }
 
   AsyncLayerStreamer(const AsyncLayerStreamer&) = delete;
@@ -142,12 +142,12 @@ class AsyncLayerStreamer {
     const std::size_t slot = static_cast<std::size_t>(layer & 1);
     compute_done_[slot].record(compute_stream_);
     dev_in_use_[slot] = true;
+    if (layer + 1 < layer_count_) {
+      launch_h2d(layer + 1);
+    }
     if (layer + 2 < layer_count_) {
       gpu::sync_stage(h2d_done_[slot]);
       feeder_.release_host_slot(static_cast<int>(slot));
-    }
-    if (layer + 1 < layer_count_) {
-      launch_h2d(layer + 1);
     }
   }
 
@@ -258,24 +258,26 @@ struct Encoder::Impl {
       const std::size_t stage_bytes = std::max(plan.max_layer_bytes, final_norm_bytes);
       std::byte* stage_ptr0 = ensure_host_buf(stage_host[0], stage_bytes, "qwen35_stage_pin_pageable");
 
-      const std::size_t double_need =
-          checked::add(checked::add(plan.max_layer_bytes, plan.max_layer_bytes), final_norm_bytes);
-      bool can_double_pin = false;
-      if (resident_need > usable && loaded_layers > 1 && double_need <= usable &&
-          stage_host[0] && stage_host[0]->is_pinned()) {
-        stage_host[1] = try_pin(stage_bytes, os::host_pin_headroom_bytes(), nullptr);
-        can_double_pin = stage_host[1] && stage_host[1]->is_pinned();
-        if (!can_double_pin) stage_host[1].reset();
-      }
-
       stream_mode = detail::pick_stream_mode(detail::StreamBudgetInput{
           .total_layer_bytes = plan.total_layer_bytes,
           .max_layer_bytes = plan.max_layer_bytes,
           .final_norm_bytes = final_norm_bytes,
           .usable_vram_bytes = usable,
           .loaded_layers = loaded_layers,
-          .can_double_pin_host = can_double_pin,
+          .can_double_pin_host = stage_host[0] && stage_host[0]->is_pinned(),
       });
+
+      if (stream_mode == detail::StreamMode::async_double_buffer) {
+        try {
+          stage_host[1] = try_pin(plan.max_layer_bytes, os::host_pin_headroom_bytes(), "qwen35_stage_pin_pageable");
+        } catch (const std::exception&) {
+          stage_host[1].reset();
+        }
+        if (!stage_host[1] || !stage_host[1]->is_pinned()) {
+          stage_host[1].reset();
+          stream_mode = detail::StreamMode::sync_single_slot;
+        }
+      }
 
       auto stage_final_norm = [&] {
         if (!plan.has_final_norm) return;
@@ -303,12 +305,15 @@ struct Encoder::Impl {
           stage_host[0].reset();
           stage_host[1].reset();
           break;
-        case detail::StreamMode::async_double_buffer:
+        case detail::StreamMode::async_double_buffer: {
+          const std::size_t double_need =
+              checked::add(checked::add(plan.max_layer_bytes, plan.max_layer_bytes), final_norm_bytes);
           weight_heap.reserve(double_need);
           stage_final_norm();
           stream_layer_devs[0] = static_cast<std::byte*>(weight_heap.alloc(plan.max_layer_bytes, 256u));
           stream_layer_devs[1] = static_cast<std::byte*>(weight_heap.alloc(plan.max_layer_bytes, 256u));
           break;
+        }
         case detail::StreamMode::sync_single_slot: {
           stage_host[1].reset();
           const std::size_t single_need = checked::add(plan.max_layer_bytes, final_norm_bytes);

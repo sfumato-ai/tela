@@ -190,6 +190,8 @@ fs::path build_mini_8layer_multimodal_checkpoint(const fs::path& dir) {
         {"spatial_merge_size", v_merge}}}};
   std::ofstream cf(dir / "config.json");
   cf << cfg_json.dump(2);
+  cf.flush();
+  TELA_TEST_CHECK(cf.good());
   return ckpt_path;
 }
 
@@ -250,7 +252,6 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
   CUDA_CHECK(cudaMemGetInfo(&free_before, &total_vram));
   VramScope vram;
 
-  // 1. Double-buffered async pre-pack mode: budget fits 2 slots + scratch, NOT all 8 layers.
   const std::size_t double_floor = 2 * plan.max_layer_bytes + 4 * MiB;
   const std::size_t resident_ceil = plan.total_layer_bytes;
   TELA_TEST_CHECK(double_floor < resident_ceil);
@@ -262,14 +263,31 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
   assert_bit_exact(out_resident, out_async_db);
   std::printf("PASS qwen35 async_double_buffer bit-exact vs resident (budget=%zu MiB)\n", db_budget / MiB);
 
-  // 2. Tight VRAM fallback -> sync_single_slot bit-exact parity.
+  const auto out_default_stream = enc->encode(req, nullptr);
+  TELA_TEST_CHECK(enc->is_streamed() && enc->is_double_buffered());
+  assert_bit_exact(out_resident, out_default_stream);
+  std::printf("PASS qwen35 async_double_buffer default stream (nullptr) bit-exact\n");
+
+  {
+    const std::array<int, 1> tap0 = {0};
+    tela::qwen35::EncodeRequest tap0_req = req;
+    tap0_req.tap_layers = tap0;
+    enc->set_vram_budget(0u);
+    const auto out_tap0_resident = enc->encode(tap0_req, ctx.stream.get());
+    TELA_TEST_CHECK(!enc->is_streamed() && !enc->is_double_buffered());
+    enc->set_vram_budget(db_budget);
+    const auto out_tap0_db = enc->encode(tap0_req, ctx.stream.get());
+    TELA_TEST_CHECK(enc->is_streamed() && enc->is_double_buffered());
+    assert_bit_exact(out_tap0_resident, out_tap0_db);
+    std::printf("PASS qwen35 async_double_buffer tap_layers={0} (max_layer==0) bit-exact\n");
+  }
+
   enc->set_vram_budget(1u);
   const auto out_sync_vram = enc->encode(req, ctx.stream.get());
   TELA_TEST_CHECK(enc->is_streamed() && !enc->is_double_buffered());
   assert_bit_exact(out_resident, out_sync_vram);
   std::printf("PASS qwen35 tight-VRAM fallback -> sync_single_slot bit-exact\n");
 
-  // 3. Tight host-pin fallback (TELA_HOST_PIN_LIMIT_MB=0) -> sync_single_slot bit-exact parity.
   {
     ::check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
     tela::os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
@@ -281,7 +299,6 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
   }
   std::printf("PASS qwen35 tight-pin fallback -> sync_single_slot bit-exact\n");
 
-  // 4. Mid-encode cancel unwind in async_double_buffer mode + clean recovery.
   enc->set_vram_budget(db_budget);
   {
     std::atomic<bool> pre_cancel{true};
@@ -290,28 +307,47 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
     TELA_TEST_CHECK(!::check::error_of([&] { (void)enc->encode(creq, ctx.stream.get()); }).empty());
   }
   {
-    std::atomic<bool> race_cancel{false};
-    std::atomic<bool> started{false};
-    tela::qwen35::EncodeRequest creq = req;
-    creq.cancel = &race_cancel;
-    std::thread canceller([&] {
-      while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
-      race_cancel.store(true, std::memory_order_release);
-    });
-    started.store(true, std::memory_order_release);
-    try {
-      (void)enc->encode(creq, ctx.stream.get());
-    } catch (const std::runtime_error&) {
-    }
-    canceller.join();
+    std::vector<std::int32_t> long_ids(256);
+    for (std::size_t i = 0; i < long_ids.size(); ++i) long_ids[i] = static_cast<std::int32_t>((i % 120) + 1);
+    const tela::qwen35::EncodeRequest long_req{long_ids, tap_layers, false, {}, {}, {}, {}, nullptr};
+
+    auto run_midflight_cancel = [&](cudaStream_t target_stream) {
+      bool hit_midflight = false;
+      for (int attempt = 0; attempt < 64 && !hit_midflight; ++attempt) {
+        enc->evict();
+        TELA_TEST_CHECK(!enc->is_double_buffered());
+        std::atomic<bool> race_cancel{false};
+        std::atomic<bool> started{false};
+        tela::qwen35::EncodeRequest creq = long_req;
+        creq.cancel = &race_cancel;
+        const int spin_yields = 32 * (attempt + 1);
+        std::thread canceller([&] {
+          while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
+          for (int k = 0; k < spin_yields; ++k) std::this_thread::yield();
+          race_cancel.store(true, std::memory_order_release);
+        });
+        started.store(true, std::memory_order_release);
+        bool caught_cancel = false;
+        try {
+          (void)enc->encode(creq, target_stream);
+        } catch (const std::runtime_error& err) {
+          caught_cancel = std::string(err.what()).find("cancelled") != std::string::npos;
+          TELA_TEST_CHECK(caught_cancel);
+        }
+        canceller.join();
+        if (caught_cancel && enc->is_double_buffered()) hit_midflight = true;
+      }
+      TELA_TEST_CHECK(hit_midflight);
+    };
+
+    run_midflight_cancel(ctx.stream.get());
+    run_midflight_cancel(nullptr);
   }
 
-  // Recovery encode after cancel unwind must still succeed bit-exact.
   const auto out_recovered = enc->encode(req, ctx.stream.get());
   TELA_TEST_CHECK(enc->is_streamed() && enc->is_double_buffered());
   assert_bit_exact(out_resident, out_recovered);
 
-  // Full eviction check: 0 B VRAM leak, delta_free_vram == 0, ledger healthy.
   enc->evict();
   TELA_TEST_EQ(enc->vram_bytes(), 0u);
   std::size_t free_after = 0;
