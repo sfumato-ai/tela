@@ -31,6 +31,9 @@ namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
+constexpr int k_rgb_channels = 3;
+constexpr std::size_t k_arena_align_bytes = 256u;
+
 void ensure_capacity(Arena& arena, std::size_t bytes) {
   if (arena.capacity() < bytes) arena.resize(bytes);
 }
@@ -54,45 +57,61 @@ VaeCleanup::~VaeCleanup() noexcept {
 
 VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, int lat_t, int lat_h, int lat_w,
                          int tail, Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream) {
-  const int height = lat_h * k_vae_spatial_stride;
-  const int width = lat_w * k_vae_spatial_stride;
+  TELA_CHECK(lat_t > 0 && lat_h > 0 && lat_w > 0 && tail >= 0, "magi2::decode::video_latent: invalid dimensions");
+  const auto& config = vae.config();
+  const int height = lat_h * config.spatial_compression_ratio;
+  const int width = lat_w * config.spatial_compression_ratio;
   const int dec_frames = tela::magi2::TurboVAED::output_frames(lat_t);
   const std::size_t hw = checked::mul(std::size_t(height), std::size_t(width));
-  const std::size_t out_floats = checked::mul(checked::mul(std::size_t(dec_frames), std::size_t(3)), hw);
-  const std::size_t out_bytes = checked::mul(out_floats, sizeof(float));
-  const std::size_t ws_bytes = vae.scratch_bytes(lat_t, lat_h, lat_w);
-  const std::size_t o_ws = checked::round_up(out_bytes, 256u);
-  ensure_capacity(codec_arena, checked::add(o_ws, checked::round_up(ws_bytes, 256u)));
+  const std::size_t frame_rgb_floats = checked::mul(std::size_t(k_rgb_channels), hw);
+  const std::size_t ws_bytes = vae.streaming_scratch_bytes(lat_h, lat_w);
+  ensure_capacity(codec_arena, checked::round_up(ws_bytes, k_arena_align_bytes));
 
-  auto* d_rgb_tchw = reinterpret_cast<float*>(codec_arena.at(0));
-  void* d_ws = codec_arena.at(o_ws);
-  nn::Ctx dctx = nn::Ctx::over(d_ws, ws_bytes, stream);
-  vae.decode(dctx, d_vid_lat, lat_t, lat_h, lat_w, d_rgb_tchw, stream);
-  std::vector<float> rgb_tchw(out_floats);
-  stage.download(rgb_tchw.data(), d_rgb_tchw, out_bytes, stream);
+  const int max_chunk_frames = std::min(
+      dec_frames,
+      tela::magi2::turbo_vaed_max_keep_frames(config.first_chunk_size, config.step_size,
+                                              config.temporal_compression_ratio));
+  std::vector<float> chunk_host(checked::mul(std::size_t(max_chunk_frames), frame_rgb_floats));
 
   const int total_frames = dec_frames + tail;
   VideoFrames out{};
   out.frame_count = total_frames;
   out.width = width;
   out.height = height;
-  out.frames.resize(checked::mul(checked::mul(std::size_t(total_frames), hw), std::size_t(3)));
-  for (int f = 0; f < dec_frames; ++f) {
-    const float* src_f = rgb_tchw.data() + static_cast<std::size_t>(f) * 3u * hw;
-    std::uint8_t* dst_f = out.frames.data() + static_cast<std::size_t>(f) * hw * 3u;
-    for (std::size_t i = 0; i < hw; ++i) {
-      for (int c = 0; c < 3; ++c) {
-        const float v = std::clamp(src_f[static_cast<std::size_t>(c) * hw + i] * 0.5f + 0.5f, 0.0f, 1.0f);
-        dst_f[i * 3u + static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(std::lround(v * 255.0f));
+  out.frames.resize(checked::mul(std::size_t(total_frames), frame_rgb_floats));
+
+  int decoded_frames = 0;
+  auto on_chunk = [&](const tela::magi2::DecodeChunk& chunk) {
+    TELA_CHECK(chunk.rgb_tchw_dev != nullptr && chunk.frame_begin == decoded_frames && chunk.frame_count > 0 &&
+                   chunk.frame_count <= max_chunk_frames && chunk.frame_begin + chunk.frame_count <= dec_frames,
+               "magi2::decode::video_latent: chunk frame range out of bounds");
+    const std::size_t chunk_floats = checked::mul(std::size_t(chunk.frame_count), frame_rgb_floats);
+    const std::size_t chunk_bytes = checked::mul(chunk_floats, sizeof(float));
+    stage.download(chunk_host.data(), chunk.rgb_tchw_dev, chunk_bytes, stream);
+    for (int f = 0; f < chunk.frame_count; ++f) {
+      const float* src_frame = chunk_host.data() + static_cast<std::size_t>(f) * frame_rgb_floats;
+      std::uint8_t* dst_frame = out.frames.data() + static_cast<std::size_t>(chunk.frame_begin + f) * frame_rgb_floats;
+      for (std::size_t i = 0; i < hw; ++i) {
+        for (int c = 0; c < k_rgb_channels; ++c) {
+          const float v = std::clamp(src_frame[static_cast<std::size_t>(c) * hw + i] * 0.5f + 0.5f, 0.0f, 1.0f);
+          dst_frame[i * std::size_t(k_rgb_channels) + static_cast<std::size_t>(c)] =
+              static_cast<std::uint8_t>(std::lround(v * 255.0f));
+        }
       }
     }
-  }
+    decoded_frames += chunk.frame_count;
+  };
+
+  nn::Ctx dctx = nn::Ctx::over(codec_arena.at(0), ws_bytes, stream);
+  vae.decode_streaming(dctx, d_vid_lat, lat_t, lat_h, lat_w, on_chunk, stream);
+  TELA_CHECK(decoded_frames == dec_frames, "magi2::decode::video_latent: incomplete frame decode");
+
   for (int extra = 0; extra < tail; ++extra) {
-    const std::byte* last = reinterpret_cast<const std::byte*>(out.frames.data() +
-                                                               static_cast<std::size_t>(dec_frames - 1) * hw * 3u);
-    std::byte* dst = reinterpret_cast<std::byte*>(out.frames.data() +
-                                                  static_cast<std::size_t>(dec_frames + extra) * hw * 3u);
-    std::memcpy(dst, last, hw * 3u);
+    const std::byte* last = reinterpret_cast<const std::byte*>(
+        out.frames.data() + static_cast<std::size_t>(dec_frames - 1) * frame_rgb_floats);
+    std::byte* dst = reinterpret_cast<std::byte*>(
+        out.frames.data() + static_cast<std::size_t>(dec_frames + extra) * frame_rgb_floats);
+    std::memcpy(dst, last, frame_rgb_floats);
   }
   return out;
 }

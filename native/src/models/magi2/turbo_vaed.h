@@ -1,6 +1,8 @@
 #pragma once
 
+#include "core/function_ref.h"
 #include "core/safetensors.h"
+#include "models/magi2/turbo_vaed_plan.h"
 #include "nn/ctx.h"
 
 #include <cuda_runtime.h>
@@ -48,6 +50,10 @@ class TurboVAED {
 
   static int output_frames(int lat_t) noexcept;
   std::size_t scratch_bytes(int lat_t, int lat_h, int lat_w, int tile_px = 0) const;
+  std::size_t streaming_scratch_bytes(int lat_h, int lat_w, int tile_px = 0) const;
+
+  void decode_streaming(nn::Ctx& c, const float* latent_cthw, int lat_t, int lat_h, int lat_w,
+                        FunctionRef<void(const DecodeChunk&)> on_chunk, cudaStream_t stream, int tile_px = 0) const;
 
   void decode(nn::Ctx& c, const float* latent_cthw, int lat_t, int lat_h, int lat_w, float* rgb_tchw,
               cudaStream_t stream, int tile_px = 0) const;
