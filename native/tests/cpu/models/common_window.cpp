@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <span>
 #include <stdexcept>
@@ -241,6 +242,22 @@ void test_bare_fit_matrix() {
     const win::Plan p_unarmed = win::plan(q, 47, 250, 0, 0, 0, ExplicitBoolFit{false}, ExplicitBoolFit{false});
     require(!p_unarmed.is_windowed() && !p_unarmed.auto_windowed && !p_unarmed.dropped_step_cache,
             "unarmed explicit-bool callable is treated as empty without invoking it");
+
+    const std::function<win::Fit(int)> empty_fn{};
+    const win::Plan p_empty_fn = win::plan(q, 47, 250, 0, 0, 0, empty_fn, empty_fn);
+    require(!p_empty_fn.is_windowed() && !p_empty_fn.auto_windowed && !p_empty_fn.dropped_step_cache,
+            "empty std::function is treated as empty without invoking it");
+
+    using FitPtr = win::Fit (*)(int);
+    const FitPtr null_ptr = nullptr;
+    const win::Plan p_null_ptr = win::plan(q, 47, 250, 0, 0, 0, null_ptr, null_ptr);
+    require(!p_null_ptr.is_windowed() && !p_null_ptr.auto_windowed && !p_null_ptr.dropped_step_cache,
+            "null function pointer is treated as empty without invoking it");
+
+    const FitPtr raw_ptr = +[](int win_t) -> win::Fit { return {win_t <= 27, std::size_t(win_t) * 100u}; };
+    const win::Plan p_raw_ptr = win::plan(q, 47, 250, 0, 0, 0, raw_ptr);
+    require(p_raw_ptr.is_windowed() && p_raw_ptr.auto_windowed && p_raw_ptr.window_t == 27,
+            "non-null function pointer invokes auto candidate scan cleanly");
   }
 
   {

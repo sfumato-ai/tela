@@ -174,7 +174,9 @@ Plan plan(const Quantum& quantum, int total_video_t, int total_audio_t, int tota
     using T = std::decay_t<decltype(fn)>;
     if constexpr (std::is_same_v<T, NoFit> || std::is_same_v<T, std::nullptr_t>) {
       return false;
-    } else if constexpr (requires(const T& f) { static_cast<bool>(f); }) {
+    } else if constexpr (std::is_pointer_v<T>) {
+      return fn != nullptr;
+    } else if constexpr (requires(const T& f) { f.operator bool(); }) {
       return static_cast<bool>(fn);
     } else {
       return true;
