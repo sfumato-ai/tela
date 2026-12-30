@@ -676,6 +676,15 @@ add_library(tela_wan_vae STATIC
 target_link_libraries(tela_wan_vae PUBLIC tela_common)
 tela_apply_warnings(tela_wan_vae)
 
+add_library(tela_magi2_codecs STATIC
+  src/models/magi2/kernels/ops.cu
+  src/models/magi2/audio_vae.cpp
+  src/models/magi2/turbo_vaed.cpp
+)
+target_link_libraries(tela_magi2_codecs PUBLIC tela_wan_vae tela_common tela_kernels)
+target_include_directories(tela_magi2_codecs SYSTEM PRIVATE third_party)
+tela_apply_warnings(tela_magi2_codecs)
+
 add_library(tela_seedvr2 STATIC
   src/models/seedvr2/options.cpp
   src/models/seedvr2/window.cpp
@@ -1384,6 +1393,9 @@ if(TELA_TESTS)
   tela_add_test(l0 magi2_wave0_ops_oracle tests/l0/magi2_wave0_ops_oracle.cu tela_common tela_wan_vae SANITIZER_KERNEL)
   tela_add_test(l0 magi2_gdn_prefill_oracle tests/l0/magi2_gdn_prefill_oracle.cpp tela_qwen35 tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 magi2_dit_weights_and_quantize_test tests/l0/magi2_dit_weights_and_quantize_test.cpp tela_magi2_core tela_gpu SANITIZER_LIFECYCLE)
+  tela_add_test(l0 magi2_mhc_patch_rope96_oracle tests/l0/magi2_mhc_patch_rope96_oracle.cpp tela_magi2_codecs tela_gpu SANITIZER_KERNEL)
+  tela_add_test(l0 magi2_ear_vae_transformer_oracle tests/l0/magi2_ear_vae_transformer_oracle.cpp tela_magi2_codecs tela_gpu SANITIZER_KERNEL)
+  tela_add_test(l0 magi2_turbo_vaed_oracle tests/l0/magi2_turbo_vaed_oracle.cpp tela_magi2_codecs tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
   tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)
   tela_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp tela_seedvr2 tela_core)

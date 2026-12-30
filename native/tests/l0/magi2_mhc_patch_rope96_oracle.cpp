@@ -1,0 +1,575 @@
+#include "common/l0_harness.h"
+
+#include "core/admission.h"
+#include "core/bf16.h"
+#include "core/check.h"
+#include "models/magi2/kernels/ops.h"
+
+#include <cuda_bf16.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+using namespace tela::test;
+using namespace tela::test::l0;
+using namespace test_gpu;
+using TestRng = tela::test::l0::Rng;
+
+constexpr double k_sinkhorn_eps = 1e-12;
+constexpr int k_sinkhorn_iters = 20;
+
+double to_f64(__nv_bfloat16 v) noexcept { return static_cast<double>(tela::bf16::to_f32(v)); }
+
+double sigmoid_f64(double x) noexcept { return 1.0 / (1.0 + std::exp(-x)); }
+
+double rel_l2_bf16(const std::vector<__nv_bfloat16>& got, const std::vector<double>& ref) {
+  TELA_TEST_EQ(got.size(), ref.size());
+  double num = 0.0;
+  double den = 0.0;
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    const double g = to_f64(got[i]);
+    TELA_TEST_CHECK(std::isfinite(g));
+    const double d = g - ref[i];
+    num += d * d;
+    den += ref[i] * ref[i];
+  }
+  return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+}
+
+double rel_l2_f32(const std::vector<float>& got, const std::vector<double>& ref) {
+  TELA_TEST_EQ(got.size(), ref.size());
+  double num = 0.0;
+  double den = 0.0;
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    TELA_TEST_CHECK(std::isfinite(got[i]));
+    const double d = static_cast<double>(got[i]) - ref[i];
+    num += d * d;
+    den += ref[i] * ref[i];
+  }
+  return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+}
+
+std::size_t ledger_device_owned_bytes() {
+  std::size_t total = 0;
+  for (const auto& lim : tela::cuda::memory_ledger().snapshot().limits) {
+    if (lim.resource.kind == tela::admission::ResourceKind::device) total += lim.account.owned_bytes;
+  }
+  return total;
+}
+
+struct MhcRef {
+  std::vector<double> h_post;
+  std::vector<double> h_res;
+  std::vector<double> inp;
+  std::vector<double> s_new;
+  double max_row_err = 0.0;
+  double max_col_err = 0.0;
+};
+
+MhcRef mhc_f64_oracle(const std::vector<__nv_bfloat16>& s, const std::vector<float>& h_logits,
+                      const std::vector<__nv_bfloat16>& branch_out, int tokens, int width, bool reverse_sinkhorn) {
+  MhcRef r{};
+  r.h_post.assign(std::size_t(tokens) * 4u, 0.0);
+  r.h_res.assign(std::size_t(tokens) * 16u, 0.0);
+  r.inp.assign(std::size_t(tokens) * std::size_t(width), 0.0);
+  r.s_new.assign(std::size_t(tokens) * 4u * std::size_t(width), 0.0);
+
+  for (int t = 0; t < tokens; ++t) {
+    const float* row = h_logits.data() + std::size_t(t) * 24u;
+    double w_pre[4];
+    double h_post_bf[4];
+    for (int i = 0; i < 4; ++i) {
+      w_pre[i] = to_f64(tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(sigmoid_f64(row[i]))));
+      const double hp = 2.0 * sigmoid_f64(row[4 + i]);
+      r.h_post[std::size_t(t) * 4u + static_cast<std::size_t>(i)] = hp;
+      h_post_bf[i] = to_f64(tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(hp)));
+    }
+
+    double m[4][4];
+    for (int i = 0; i < 4; ++i) {
+      double mx = -1e300;
+      for (int j = 0; j < 4; ++j) mx = std::max(mx, static_cast<double>(row[8 + i * 4 + j]));
+      double sum = 0.0;
+      for (int j = 0; j < 4; ++j) {
+        m[i][j] = std::exp(static_cast<double>(row[8 + i * 4 + j]) - mx);
+        sum += m[i][j];
+      }
+      for (int j = 0; j < 4; ++j) m[i][j] = m[i][j] / sum + k_sinkhorn_eps;
+    }
+
+    for (int it = 0; it < k_sinkhorn_iters; ++it) {
+      if (!reverse_sinkhorn) {
+        for (int j = 0; j < 4; ++j) {
+          const double cs = m[0][j] + m[1][j] + m[2][j] + m[3][j] + k_sinkhorn_eps;
+          for (int i = 0; i < 4; ++i) m[i][j] /= cs;
+        }
+        for (int i = 0; i < 4; ++i) {
+          const double rs = m[i][0] + m[i][1] + m[i][2] + m[i][3] + k_sinkhorn_eps;
+          for (int j = 0; j < 4; ++j) m[i][j] /= rs;
+        }
+      } else {
+        for (int i = 0; i < 4; ++i) {
+          const double rs = m[i][0] + m[i][1] + m[i][2] + m[i][3] + k_sinkhorn_eps;
+          for (int j = 0; j < 4; ++j) m[i][j] /= rs;
+        }
+        for (int j = 0; j < 4; ++j) {
+          const double cs = m[0][j] + m[1][j] + m[2][j] + m[3][j] + k_sinkhorn_eps;
+          for (int i = 0; i < 4; ++i) m[i][j] /= cs;
+        }
+      }
+    }
+
+    double m_bf[4][4];
+    for (int i = 0; i < 4; ++i) {
+      double rs = 0.0;
+      for (int j = 0; j < 4; ++j) {
+        rs += m[i][j];
+        r.h_res[std::size_t(t) * 16u + static_cast<std::size_t>(i * 4 + j)] = m[i][j];
+        m_bf[i][j] = to_f64(tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(m[i][j])));
+      }
+      r.max_row_err = std::max(r.max_row_err, std::abs(rs - 1.0));
+    }
+    for (int j = 0; j < 4; ++j) {
+      const double cs = m[0][j] + m[1][j] + m[2][j] + m[3][j];
+      r.max_col_err = std::max(r.max_col_err, std::abs(cs - 1.0));
+    }
+
+    for (int c = 0; c < width; ++c) {
+      double acc = 0.0;
+      double sv[4];
+      for (int k = 0; k < 4; ++k) {
+        sv[k] = to_f64(s[(std::size_t(t) * 4u + static_cast<std::size_t>(k)) * std::size_t(width) +
+                         static_cast<std::size_t>(c)]);
+        acc += w_pre[k] * sv[k];
+      }
+      r.inp[std::size_t(t) * std::size_t(width) + static_cast<std::size_t>(c)] = acc;
+      const double bo = to_f64(branch_out[std::size_t(t) * std::size_t(width) + static_cast<std::size_t>(c)]);
+      for (int i = 0; i < 4; ++i) {
+        const double sn =
+            m_bf[i][0] * sv[0] + m_bf[i][1] * sv[1] + m_bf[i][2] * sv[2] + m_bf[i][3] * sv[3] + h_post_bf[i] * bo;
+        r.s_new[(std::size_t(t) * 4u + static_cast<std::size_t>(i)) * std::size_t(width) +
+                static_cast<std::size_t>(c)] = sn;
+      }
+    }
+  }
+  return r;
+}
+
+void test_mhc_oracle(const GpuContext& ctx) {
+  TestRng rng(0x4D484330ULL);
+  const std::array<int, 4> seq_lens = {1, 31, 65, 257};
+  const std::array<int, 2> widths = {64, 67};
+
+  for (int width : widths) {
+    for (int tokens : seq_lens) {
+      for (float logit_range : {2.0f, 30.0f}) {
+        std::vector<__nv_bfloat16> h_s(std::size_t(tokens) * 4u * std::size_t(width));
+        std::vector<__nv_bfloat16> h_bo(std::size_t(tokens) * std::size_t(width));
+        std::vector<float> h_logits(std::size_t(tokens) * 24u);
+        for (auto& v : h_s) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal()));
+        for (auto& v : h_bo) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal()));
+        for (auto& v : h_logits) v = static_cast<float>(rng.uniform(-logit_range, logit_range));
+
+        const MhcRef ref = mhc_f64_oracle(h_s, h_logits, h_bo, tokens, width, false);
+        if (logit_range <= 2.0f) {
+          TELA_TEST_CHECK(ref.max_row_err <= 1e-4);
+          TELA_TEST_CHECK(ref.max_col_err <= 1e-4);
+        }
+
+        auto d_s = DeviceArray<__nv_bfloat16>::guarded(h_s.size(), 4096);
+        auto d_logits = DeviceArray<float>::guarded(h_logits.size(), 4096);
+        auto d_bo = DeviceArray<__nv_bfloat16>::guarded(h_bo.size(), 4096);
+        auto d_hpost = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tokens) * 4u, 4096);
+        auto d_hres = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tokens) * 16u, 4096);
+        auto d_inp = DeviceArray<__nv_bfloat16>::guarded(h_bo.size(), 4096);
+        auto d_sout = DeviceArray<__nv_bfloat16>::guarded(h_s.size(), 4096);
+        d_hpost.poison_nan();
+        d_hres.poison_nan();
+        d_inp.poison_nan();
+        d_sout.poison_nan();
+        d_s.upload(h_s);
+        d_logits.upload(h_logits);
+        d_bo.upload(h_bo);
+
+        tela::magi2::ops::mhc_pre(d_s.get(), d_logits.get(), d_hpost.get(), d_hres.get(), d_inp.get(), tokens, width,
+                                  ctx.stream.get());
+        tela::magi2::ops::mhc_post(d_s.get(), d_bo.get(), d_hpost.get(), d_hres.get(), d_sout.get(), tokens, width,
+                                   ctx.stream.get());
+        ctx.sync();
+
+        d_s.check_guards("mhc.s");
+        d_logits.check_guards("mhc.logits");
+        d_bo.check_guards("mhc.bo");
+        d_hpost.check_guards("mhc.hpost");
+        d_hres.check_guards("mhc.hres");
+        d_inp.check_guards("mhc.inp");
+        d_sout.check_guards("mhc.sout");
+
+        const auto g_hpost = d_hpost.download();
+        const auto g_hres = d_hres.download();
+        const auto g_inp = d_inp.download();
+        const auto g_sout = d_sout.download();
+
+        const double e_post = rel_l2_bf16(g_hpost, ref.h_post);
+        const double e_res = rel_l2_bf16(g_hres, ref.h_res);
+        const double e_inp = rel_l2_bf16(g_inp, ref.inp);
+        const double e_sout = rel_l2_bf16(g_sout, ref.s_new);
+        TELA_TEST_CHECK(e_post <= 2e-3);
+        TELA_TEST_CHECK(e_res <= 2e-3);
+        TELA_TEST_CHECK(e_inp <= 2e-3);
+        TELA_TEST_CHECK(e_sout <= 2e-3);
+
+        // Verify in-place mhc_post (s_out == s_in) is bit-exact with out-of-place.
+        auto d_sinplace = DeviceArray<__nv_bfloat16>::guarded(h_s.size(), 4096);
+        d_sinplace.upload(h_s);
+        tela::magi2::ops::mhc_post(d_sinplace.get(), d_bo.get(), d_hpost.get(), d_hres.get(), d_sinplace.get(), tokens,
+                                   width, ctx.stream.get());
+        ctx.sync();
+        const auto g_sinplace = d_sinplace.download();
+        TELA_TEST_CHECK(std::memcmp(g_sinplace.data(), g_sout.data(), g_sout.size() * sizeof(__nv_bfloat16)) == 0);
+
+        if (width == 64 && tokens == 65 && logit_range == 30.0f) {
+          std::printf("mhc(S=%d, W=%d, logits=+-%.0f): res=%.5f inp=%.5f sout=%.5f\n", tokens, width, logit_range,
+                      e_res, e_inp, e_sout);
+          const MhcRef mut = mhc_f64_oracle(h_s, h_logits, h_bo, tokens, width, true);
+          const double mut_err = rel_l2_bf16(g_hres, mut.h_res);
+          // Also check zero-iter (raw softmax, skipping Sinkhorn) kills > 0.2!
+          std::vector<double> no_sinkhorn(std::size_t(tokens) * 16u, 0.0);
+          for (int t = 0; t < tokens; ++t) {
+            const float* row = h_logits.data() + std::size_t(t) * 24u;
+            for (int i = 0; i < 4; ++i) {
+              double mx = -1e300;
+              for (int j = 0; j < 4; ++j) mx = std::max(mx, static_cast<double>(row[8 + i * 4 + j]));
+              double sum = 0.0;
+              for (int j = 0; j < 4; ++j) sum += std::exp(static_cast<double>(row[8 + i * 4 + j]) - mx);
+              for (int j = 0; j < 4; ++j) {
+                no_sinkhorn[std::size_t(t) * 16u + static_cast<std::size_t>(i * 4 + j)] =
+                    std::exp(static_cast<double>(row[8 + i * 4 + j]) - mx) / sum;
+              }
+            }
+          }
+          const double mut_skip = rel_l2_bf16(g_hres, no_sinkhorn);
+          std::printf("mutations: reverse_sinkhorn=%.4f (>0.015) skip_sinkhorn=%.4f (>0.2)\n", mut_err, mut_skip);
+          TELA_TEST_CHECK(mut_err > 0.015);
+          TELA_TEST_CHECK(mut_skip > 0.2);
+
+          verify_graph_capture_parity(
+              ctx.stream.get(),
+              [&] {
+                tela::magi2::ops::mhc_pre(d_s.get(), d_logits.get(), d_hpost.get(), d_hres.get(), d_inp.get(), tokens,
+                                          width, ctx.stream.get());
+                tela::magi2::ops::mhc_post(d_s.get(), d_bo.get(), d_hpost.get(), d_hres.get(), d_sout.get(), tokens,
+                                           width, ctx.stream.get());
+              },
+              d_sout, [] {});
+        }
+      }
+    }
+  }
+}
+
+void test_rope96_oracle(const GpuContext& ctx) {
+  TestRng rng(0x524F5045ULL);
+  constexpr int rows = 73;
+  constexpr int heads = 8;
+  constexpr int head_dim = 128;
+
+  std::vector<float> h_coords(std::size_t(rows) * 10u, 0.0f);
+  for (int r = 0; r < rows; ++r) {
+    float* c = h_coords.data() + std::size_t(r) * 10u;
+    c[0] = static_cast<float>(r % 17);
+    c[1] = static_cast<float>(r % 5) * 2.5f;
+    c[2] = static_cast<float>(r % 7);
+    c[3] = static_cast<float>(r % 9);
+    c[4] = 5.0f;
+    c[5] = 7.0f;
+    c[6] = 9.0f;
+    c[7] = (r == 0) ? 1.0f : 5.0f;
+    c[8] = (r == 0) ? 1.0f : 7.0f;
+    c[9] = (r == 0) ? 1.0f : 9.0f;
+    if (r == 0) {
+      c[4] = 1.0f;
+      c[5] = 1.0f;
+      c[6] = 1.0f;
+    }
+  }
+
+  std::vector<double> rope_ref(std::size_t(rows) * 96u, 0.0);
+  for (int r = 0; r < rows; ++r) {
+    const float* c = h_coords.data() + std::size_t(r) * 10u;
+    double pos[4];
+    pos[0] = static_cast<double>(c[0]);
+    for (int a = 0; a < 3; ++a) {
+      const double sz = static_cast<double>(c[4 + a]);
+      const double rf = static_cast<double>(c[7 + a]);
+      const double sc = (sz == 1.0 && rf == 1.0) ? 1.0 : ((rf - 1.0) / (sz - 1.0));
+      const double ctr = (a == 0) ? 0.0 : ((sz - 1.0) * 0.5);
+      pos[1 + a] = (static_cast<double>(c[1 + a]) - ctr) * sc;
+    }
+    for (int axis = 0; axis < 4; ++axis) {
+      for (int k = 0; k < 12; ++k) {
+        const double freq = 1.0 / std::pow(10000.0, static_cast<double>(k) / 12.0);
+        const double ang = pos[axis] * freq;
+        rope_ref[std::size_t(r) * 96u + static_cast<std::size_t>(axis * 12 + k)] = std::sin(ang);
+        rope_ref[std::size_t(r) * 96u + 48u + static_cast<std::size_t>(axis * 12 + k)] = std::cos(ang);
+      }
+    }
+  }
+
+  auto d_coords = DeviceArray<float>::guarded(h_coords.size(), 4096);
+  auto d_rope = DeviceArray<float>::guarded(rope_ref.size(), 4096);
+  d_rope.poison_nan();
+  d_coords.upload(h_coords);
+  tela::magi2::ops::compute_fourier_rope96(d_coords.get(), d_rope.get(), rows, true, ctx.stream.get());
+  ctx.sync();
+  d_coords.check_guards("rope96.coords");
+  d_rope.check_guards("rope96.rope");
+  const auto g_rope = d_rope.download();
+  const double rope_err = rel_l2_f32(g_rope, rope_ref);
+  std::printf("compute_fourier_rope96: rel_l2=%.6f\n", rope_err);
+  TELA_TEST_CHECK(rope_err <= 1e-5);
+
+  std::vector<__nv_bfloat16> h_x(std::size_t(rows) * heads * head_dim);
+  std::vector<float> h_xf(h_x.size());
+  for (std::size_t i = 0; i < h_x.size(); ++i) {
+    const float v = static_cast<float>(rng.normal());
+    h_x[i] = tela::bf16::from_f32<__nv_bfloat16>(v);
+    h_xf[i] = tela::bf16::to_f32(h_x[i]);
+  }
+  // Inject explicit -0.0 (0x8000) and distinct bit patterns into [96:128] to prove bit-exact preservation!
+  for (int slot = 0; slot < rows * heads; ++slot) {
+    auto* raw = reinterpret_cast<std::uint16_t*>(h_x.data() + std::size_t(slot) * head_dim);
+    raw[96] = 0x8000u;
+    raw[97] = 0x0000u;
+    raw[127] = static_cast<std::uint16_t>(0x3F80u | (slot & 0x7Fu));
+  }
+
+  std::vector<double> x_rot_ref(std::size_t(rows) * heads * 96u, 0.0);
+  std::vector<double> x_swap_mut(std::size_t(rows) * heads * 96u, 0.0);
+  for (int r = 0; r < rows; ++r) {
+    for (int h = 0; h < heads; ++h) {
+      const std::size_t base = (std::size_t(r) * heads + static_cast<std::size_t>(h)) * head_dim;
+      const std::size_t rbase = (std::size_t(r) * heads + static_cast<std::size_t>(h)) * 96u;
+      for (int d = 0; d < 48; ++d) {
+        const double s = rope_ref[std::size_t(r) * 96u + static_cast<std::size_t>(d)];
+        const double c = rope_ref[std::size_t(r) * 96u + 48u + static_cast<std::size_t>(d)];
+        const double x1 = to_f64(h_x[base + static_cast<std::size_t>(d)]);
+        const double x2 = to_f64(h_x[base + 48u + static_cast<std::size_t>(d)]);
+        x_rot_ref[rbase + static_cast<std::size_t>(d)] = x1 * c - x2 * s;
+        x_rot_ref[rbase + 48u + static_cast<std::size_t>(d)] = x2 * c + x1 * s;
+        x_swap_mut[rbase + static_cast<std::size_t>(d)] = x1 * s - x2 * c;
+        x_swap_mut[rbase + 48u + static_cast<std::size_t>(d)] = x2 * s + x1 * c;
+      }
+    }
+  }
+
+  auto d_x = DeviceArray<__nv_bfloat16>::guarded(h_x.size(), 4096);
+  auto d_out = DeviceArray<__nv_bfloat16>::guarded(h_x.size(), 4096);
+  d_out.poison_nan();
+  d_x.upload(h_x);
+  tela::magi2::ops::apply_rope96(d_x.get(), d_rope.get(), d_out.get(), rows, heads, head_dim, ctx.stream.get());
+  ctx.sync();
+  d_x.check_guards("rope96.x");
+  d_out.check_guards("rope96.out");
+  const auto g_out = d_out.download();
+
+  std::vector<__nv_bfloat16> g_rot(std::size_t(rows) * heads * 96u);
+  for (int slot = 0; slot < rows * heads; ++slot) {
+    const std::size_t base = std::size_t(slot) * head_dim;
+    std::memcpy(g_rot.data() + std::size_t(slot) * 96u, g_out.data() + base, 96u * sizeof(__nv_bfloat16));
+    // [96:128] MUST be bit-exact untouched (memcmp == 0), including -0.0!
+    TELA_TEST_CHECK(std::memcmp(g_out.data() + base + 96u, h_x.data() + base + 96u, 32u * sizeof(__nv_bfloat16)) == 0);
+  }
+  const double rot_err = rel_l2_bf16(g_rot, x_rot_ref);
+  const double mut_err = rel_l2_bf16(g_rot, x_swap_mut);
+  std::printf("apply_rope96: [0:96] rel_l2=%.6f | [96:128] bit-exact=YES | mutation(swap_sin_cos)=%.4f\n", rot_err,
+              mut_err);
+  TELA_TEST_CHECK(rot_err <= 3e-3);
+  TELA_TEST_CHECK(mut_err > 0.5);
+
+  // Also test F32->BF16 overload and graph capture parity.
+  auto d_xf = DeviceArray<float>::guarded(h_xf.size(), 4096);
+  auto d_outf = DeviceArray<__nv_bfloat16>::guarded(h_x.size(), 4096);
+  d_xf.upload(h_xf);
+  d_outf.poison_nan();
+  tela::magi2::ops::apply_rope96_f32_to_bf16(d_xf.get(), d_rope.get(), d_outf.get(), rows, heads, head_dim,
+                                             ctx.stream.get());
+  ctx.sync();
+  const auto g_outf = d_outf.download();
+  std::vector<__nv_bfloat16> g_rotf(g_rot.size());
+  for (int slot = 0; slot < rows * heads; ++slot) {
+    std::memcpy(g_rotf.data() + std::size_t(slot) * 96u, g_outf.data() + std::size_t(slot) * head_dim,
+                96u * sizeof(__nv_bfloat16));
+  }
+  TELA_TEST_CHECK(rel_l2_bf16(g_rotf, x_rot_ref) <= 3e-3);
+
+  verify_graph_capture_parity(
+      ctx.stream.get(),
+      [&] {
+        tela::magi2::ops::compute_fourier_rope96(d_coords.get(), d_rope.get(), rows, true, ctx.stream.get());
+        tela::magi2::ops::apply_rope96(d_x.get(), d_rope.get(), d_out.get(), rows, heads, head_dim, ctx.stream.get());
+      },
+      d_out, [] {});
+}
+
+void test_time_patch_gate_permute_oracle(const GpuContext& ctx) {
+  TestRng rng(0x54494D45ULL);
+
+  // 1. Time overwrite: [0:64] = [cos(32)|sin(32)], pad rows [valid:] = 0, [64:width] bit-exact untouched!
+  constexpr int total_rows = 40;
+  constexpr int valid_rows = 33;
+  constexpr int width = 256;
+  std::vector<__nv_bfloat16> h_hidden(std::size_t(total_rows) * width);
+  for (std::size_t i = 0; i < h_hidden.size(); ++i) {
+    h_hidden[i] = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal() * 2.0));
+  }
+  for (int r = 0; r < total_rows; ++r) {
+    reinterpret_cast<std::uint16_t*>(h_hidden.data() + std::size_t(r) * width)[64] = 0x8000u;
+  }
+  std::vector<float> h_t(total_rows, 0.0f);
+  h_t[0] = 0.0f;
+  for (int r = 1; r < total_rows; ++r) h_t[static_cast<std::size_t>(r)] = static_cast<float>(rng.uniform(0.0, 1.0));
+
+  std::vector<double> t_ref(std::size_t(valid_rows) * 64u, 0.0);
+  std::vector<double> t_swap_mut(std::size_t(valid_rows) * 64u, 0.0);
+  for (int r = 0; r < valid_rows; ++r) {
+    const double pos = static_cast<double>(h_t[static_cast<std::size_t>(r)]) * 1000.0;
+    for (int k = 0; k < 32; ++k) {
+      const double freq = std::exp(-std::log(10000.0) * static_cast<double>(k) / 32.0);
+      const double ang = pos * freq;
+      t_ref[std::size_t(r) * 64u + static_cast<std::size_t>(k)] = std::cos(ang);
+      t_ref[std::size_t(r) * 64u + 32u + static_cast<std::size_t>(k)] = std::sin(ang);
+      t_swap_mut[std::size_t(r) * 64u + static_cast<std::size_t>(k)] = std::sin(ang);
+      t_swap_mut[std::size_t(r) * 64u + 32u + static_cast<std::size_t>(k)] = std::cos(ang);
+    }
+  }
+
+  auto d_hidden = DeviceArray<__nv_bfloat16>::guarded(h_hidden.size(), 4096);
+  auto d_t = DeviceArray<float>::guarded(h_t.size(), 4096);
+  d_hidden.upload(h_hidden);
+  d_t.upload(h_t);
+  tela::magi2::ops::overwrite_time_embed(d_hidden.get(), d_t.get(), total_rows, valid_rows, width, ctx.stream.get());
+  ctx.sync();
+  d_hidden.check_guards("time.hidden");
+  const auto g_hidden = d_hidden.download();
+
+  std::vector<__nv_bfloat16> g_t64(std::size_t(valid_rows) * 64u);
+  for (int r = 0; r < total_rows; ++r) {
+    const std::size_t base = std::size_t(r) * width;
+    // [64:width] MUST be bit-exact untouched!
+    TELA_TEST_CHECK(std::memcmp(g_hidden.data() + base + 64u, h_hidden.data() + base + 64u,
+                                std::size_t(width - 64) * sizeof(__nv_bfloat16)) == 0);
+    if (r < valid_rows) {
+      std::memcpy(g_t64.data() + std::size_t(r) * 64u, g_hidden.data() + base, 64u * sizeof(__nv_bfloat16));
+    } else {
+      for (int k = 0; k < 64; ++k) {
+        TELA_TEST_EQ(reinterpret_cast<const std::uint16_t*>(g_hidden.data() + base)[k], std::uint16_t{0});
+      }
+    }
+  }
+  const double t_err = rel_l2_bf16(g_t64, t_ref);
+  const double t_mut = rel_l2_bf16(g_t64, t_swap_mut);
+  std::printf("overwrite_time_embed: [0:64] rel_l2=%.6f | [64:] bit-exact=YES | pad=0 | mutation(swap_cos_sin)=%.4f\n",
+              t_err, t_mut);
+  TELA_TEST_CHECK(t_err <= 2e-3);
+  TELA_TEST_CHECK(t_mut > 0.5);
+
+  // 2. Patchify / unpatchify exact bit-for-bit roundtrip (including padded dst_cols = 64 > C = 48).
+  constexpr int C = 48, T = 3, H = 5, W = 7;
+  const std::size_t thw = std::size_t(T) * H * W;
+  std::vector<float> h_lat(std::size_t(C) * thw);
+  for (std::size_t i = 0; i < h_lat.size(); ++i) h_lat[i] = static_cast<float>(rng.normal());
+  auto d_lat = DeviceArray<float>::guarded(h_lat.size(), 4096);
+  auto d_rows = DeviceArray<float>::guarded(thw * 64u, 4096);
+  auto d_back = DeviceArray<float>::guarded(h_lat.size(), 4096);
+  d_lat.upload(h_lat);
+  d_rows.poison_nan();
+  d_back.poison_nan();
+  tela::magi2::ops::patchify_video(d_lat.get(), d_rows.get(), C, T, H, W, 64, ctx.stream.get());
+  tela::magi2::ops::unpatchify_video(d_rows.get(), d_back.get(), C, T, H, W, 64, ctx.stream.get());
+  ctx.sync();
+  d_rows.check_guards("patch.rows");
+  d_back.check_guards("patch.back");
+  const auto g_back = d_back.download();
+  TELA_TEST_CHECK(std::memcmp(g_back.data(), h_lat.data(), h_lat.size() * sizeof(float)) == 0);
+  std::printf("patchify_video/unpatchify_video: roundtrip rel_l2=0.0 (memcmp==0)\n");
+
+  // 3. mul_attn_gate + modality_permute/unpermute.
+  constexpr int rows = 37, heads = 8, hd = 128;
+  std::vector<__nv_bfloat16> h_attn(std::size_t(rows) * heads * hd);
+  std::vector<float> h_gate(std::size_t(rows) * heads);
+  for (auto& v : h_attn) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal()));
+  for (auto& v : h_gate) v = static_cast<float>(rng.normal() * 2.0);
+  std::vector<double> gate_ref(h_attn.size());
+  for (int r = 0; r < rows; ++r) {
+    for (int h = 0; h < heads; ++h) {
+      const double g = sigmoid_f64(h_gate[std::size_t(r) * heads + static_cast<std::size_t>(h)]);
+      for (int d = 0; d < hd; ++d) {
+        const std::size_t idx = (std::size_t(r) * heads + static_cast<std::size_t>(h)) * hd + static_cast<std::size_t>(d);
+        gate_ref[idx] = to_f64(h_attn[idx]) * g;
+      }
+    }
+  }
+  auto d_attn = DeviceArray<__nv_bfloat16>::guarded(h_attn.size(), 4096);
+  auto d_gate = DeviceArray<float>::guarded(h_gate.size(), 4096);
+  auto d_gated = DeviceArray<__nv_bfloat16>::guarded(h_attn.size(), 4096);
+  d_attn.upload(h_attn);
+  d_gate.upload(h_gate);
+  d_gated.poison_nan();
+  tela::magi2::ops::mul_attn_gate(d_attn.get(), d_gate.get(), d_gated.get(), rows, heads, hd, ctx.stream.get());
+  ctx.sync();
+  const auto g_gated = d_gated.download();
+  TELA_TEST_CHECK(rel_l2_bf16(g_gated, gate_ref) <= 2e-3);
+
+  std::vector<std::int32_t> h_perm(rows), h_inv(rows);
+  for (int i = 0; i < rows; ++i) h_perm[static_cast<std::size_t>(i)] = (i * 11) % rows;
+  for (int i = 0; i < rows; ++i) h_inv[static_cast<std::size_t>(h_perm[static_cast<std::size_t>(i)])] = i;
+  auto d_perm = DeviceArray<std::int32_t>::guarded(rows, 4096);
+  auto d_inv = DeviceArray<std::int32_t>::guarded(rows, 4096);
+  auto d_pbuf = DeviceArray<__nv_bfloat16>::guarded(h_attn.size(), 4096);
+  auto d_ubuf = DeviceArray<__nv_bfloat16>::guarded(h_attn.size(), 4096);
+  d_perm.upload(h_perm);
+  d_inv.upload(h_inv);
+  d_pbuf.poison_nan();
+  d_ubuf.poison_nan();
+  tela::magi2::ops::modality_permute_bf16(d_attn.get(), d_perm.get(), d_pbuf.get(), rows, rows, heads * hd,
+                                          ctx.stream.get());
+  tela::magi2::ops::modality_unpermute_bf16(d_pbuf.get(), d_inv.get(), d_ubuf.get(), rows, rows, heads * hd,
+                                            ctx.stream.get());
+  ctx.sync();
+  const auto g_ubuf = d_ubuf.download();
+  TELA_TEST_CHECK(std::memcmp(g_ubuf.data(), h_attn.data(), h_attn.size() * sizeof(__nv_bfloat16)) == 0);
+  std::printf("mul_attn_gate & modality_permute/unpermute: PASS (roundtrip memcmp==0)\n");
+
+  verify_graph_capture_parity(
+      ctx.stream.get(),
+      [&] {
+        tela::magi2::ops::patchify_video(d_lat.get(), d_rows.get(), C, T, H, W, 64, ctx.stream.get());
+        tela::magi2::ops::unpatchify_video(d_rows.get(), d_back.get(), C, T, H, W, 64, ctx.stream.get());
+      },
+      d_back, [] {});
+}
+
+}  // namespace
+
+int main() {
+  return run_gpu("magi2_mhc_patch_rope96_oracle", [] {
+    GpuContext ctx;
+    const std::size_t owned0 = ledger_device_owned_bytes();
+    VramScope vram;
+    test_mhc_oracle(ctx);
+    test_rope96_oracle(ctx);
+    test_time_patch_gate_permute_oracle(ctx);
+    vram.check_clean("magi2_mhc_patch_rope96_oracle");
+    TELA_TEST_EQ(ledger_device_owned_bytes(), owned0);
+    tela::cuda::memory_ledger().verify();
+    TELA_TEST_CHECK(tela::cuda::memory_ledger().snapshot().healthy);
+  });
+}
