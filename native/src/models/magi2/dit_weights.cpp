@@ -12,6 +12,7 @@
 #include "kernels/linear/convrot.h"
 #include "models/common/quant_meta.h"
 #include "models/common/quantize.h"
+#include "models/magi2/kernels/ops.h"
 #include "seppia/core/convert.h"
 #include "seppia/weights/tile_layout.h"
 
@@ -74,6 +75,7 @@ struct VecSlot {
 
 struct DenseSlot {
   bool is_asym_w4a8 = false;
+  bool is_sym_int4 = false;
   sw::QuantFormat format = sw::QuantFormat::bf16;
   int rows = 0;
   int cols = 0;
@@ -93,6 +95,7 @@ struct DenseSlot {
 
 struct MoeMatrixSlot {
   bool is_asym_w4a8 = false;
+  bool is_sym_int4 = false;
   sw::QuantFormat format = sw::QuantFormat::bf16;
   int rows = 0;
   int cols = 0;
@@ -357,6 +360,32 @@ DenseSlot add_dense_st(const Safetensors& st, std::string_view stem, int rows, i
 
   const auto spec = quant::parse_comfy_quant(st, stem);
   const bool is_asym = st.has(base + ".weight_codebook") || (spec && spec->format == "asym_w4a8_int8");
+  const bool is_convrot_w4a4 = (spec && spec->format == "convrot_w4a4");
+
+  if (is_convrot_w4a4) {
+    TELA_CHECK(w.dtype == Dtype::i8 || w.dtype == Dtype::u8,
+               "magi2 weights: convrot_w4a4 expected I8/U8 codes for " + wkey);
+    TELA_CHECK(w.shape[0] == rows && w.shape[1] * 2 == cols && (cols % linear::convrot::k_group_size) == 0,
+               "magi2 weights: convrot_w4a4 shape mismatch for " + wkey);
+    TELA_CHECK(spec->convrot_groupsize == linear::convrot::k_group_size,
+               "magi2 weights: convrot_w4a4 requires convrot_groupsize=256 for " + base);
+    const TensorView& sc = st.at(base + ".weight_scale");
+    std::size_t sc_elems = 1;
+    for (std::int64_t d : sc.shape) sc_elems = checked::mul(sc_elems, static_cast<std::size_t>(d));
+    TELA_CHECK(is_float_dtype(sc.dtype) && sc_elems == std::size_t(rows),
+               "magi2 weights: convrot_w4a4 weight_scale mismatch for " + base);
+    slot.is_asym_w4a8 = true;
+    slot.is_sym_int4 = true;
+    slot.convrot_groupsize = linear::convrot::k_group_size;
+    slot.data_offset = bump_align(piece.bytes, w.bytes);
+    piece.slices.push_back(make_st_slice(st, w, 0, w.bytes, CopyOp::raw, slot.data_offset, w.bytes));
+    const std::size_t sc_bytes = checked::mul(std::size_t(rows), sizeof(float));
+    slot.s_channel_offset = bump_align(piece.bytes, sc_bytes);
+    piece.slices.push_back(
+        make_st_slice(st, sc, 0, sc.bytes, sc.dtype == Dtype::f32 ? CopyOp::raw : CopyOp::cast_to_f32,
+                      slot.s_channel_offset, sc_bytes));
+    return slot;
+  }
 
   if (is_asym) {
     TELA_CHECK(w.dtype == Dtype::i8 || w.dtype == Dtype::u8,
@@ -539,6 +568,44 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
     return slot;
   }
 
+  if (const auto rba = probe_partitioned_nvfp4_moe(st, stem, total_heads, experts_per_head, rows, cols)) {
+    const int part = head_idx / rba->heads_per_part;
+    const int sub = head_idx % rba->heads_per_part;
+    const std::string pp = base + ".part_" + std::to_string(part);
+    const TensorView& qw = st.at(pp + ".qweight");
+    const TensorView& sc = st.at(pp + ".scales_swizzled");
+    const auto hpp = static_cast<std::size_t>(rba->heads_per_part);
+    TELA_CHECK((qw.bytes % hpp) == 0 && (sc.bytes % hpp) == 0,
+               "magi2 weights: RBA NVFP4 part bytes not divisible by heads_per_part for " + pp);
+    const std::size_t qw_head_bytes = qw.bytes / hpp;
+    const std::size_t qw_head_off = static_cast<std::size_t>(sub) * qw_head_bytes;
+    const std::size_t sc_head_bytes = sc.bytes / hpp;
+    const std::size_t sc_head_off = static_cast<std::size_t>(sub) * sc_head_bytes;
+
+    slot.format = sw::QuantFormat::nvfp4;
+    slot.data_offset = bump_align(piece.bytes, qw_head_bytes);
+    piece.slices.push_back(make_st_slice(st, qw, qw_head_off, qw_head_bytes, CopyOp::raw, slot.data_offset,
+                                         qw_head_bytes));
+    slot.scale_offset = bump_align(piece.bytes, sc_head_bytes);
+    slot.has_scales = true;
+    SliceCopy sc_copy =
+        make_st_slice(st, sc, sc_head_off, sc_head_bytes, CopyOp::nvfp4_comfy_scales, slot.scale_offset, sc_head_bytes);
+    sc_copy.rows = rows;
+    sc_copy.cols = cols;
+    piece.slices.push_back(sc_copy);
+
+    const std::size_t factor_bytes = checked::mul(std::size_t(experts_per_head), sizeof(float));
+    slot.factor_offset = bump_align(piece.bytes, factor_bytes);
+    slot.has_factor = true;
+    SliceCopy bc{};
+    bc.op = CopyOp::broadcast_f32;
+    bc.dst_offset = slot.factor_offset;
+    bc.dst_bytes = factor_bytes;
+    bc.scalar_f32 = 1.0f / rba->global_gain;
+    piece.slices.push_back(bc);
+    return slot;
+  }
+
   const std::string wkey = st.has(base + ".weight") ? (base + ".weight") : base;
   const TensorView& w = st.at(wkey);
   TELA_CHECK(w.shape.size() == 3 && w.shape[0] == total_experts,
@@ -562,6 +629,33 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
 
   const auto spec = quant::parse_comfy_quant(st, stem);
   const bool is_asym = st.has(base + ".weight_codebook") || (spec && spec->format == "asym_w4a8_int8");
+  const bool is_convrot_w4a4 = (spec && spec->format == "convrot_w4a4");
+
+  if (is_convrot_w4a4) {
+    TELA_CHECK(w.dtype == Dtype::i8 || w.dtype == Dtype::u8,
+               "magi2 weights: MoE convrot_w4a4 expected I8/U8 codes for " + wkey);
+    TELA_CHECK(w.shape[1] == rows && w.shape[2] * 2 == cols && (cols % linear::convrot::k_group_size) == 0,
+               "magi2 weights: MoE convrot_w4a4 shape mismatch for " + wkey);
+    TELA_CHECK(spec->convrot_groupsize == linear::convrot::k_group_size,
+               "magi2 weights: MoE convrot_w4a4 requires convrot_groupsize=256 for " + base);
+    const TensorView& sc = st.at(base + ".weight_scale");
+    TELA_CHECK(is_float_dtype(sc.dtype) && sc.shape.size() == 2 && sc.shape[0] == total_experts && sc.shape[1] == rows,
+               "magi2 weights: MoE convrot_w4a4 weight_scale shape mismatch for " + base);
+    slot.is_asym_w4a8 = true;
+    slot.is_sym_int4 = true;
+    slot.convrot_groupsize = linear::convrot::k_group_size;
+    slot.data_offset = bump_align(piece.bytes, w_head_bytes);
+    piece.slices.push_back(make_st_slice(st, w, w_head_off, w_head_bytes, CopyOp::raw, slot.data_offset, w_head_bytes));
+    const std::size_t sc_head_src = sc.bytes / static_cast<std::size_t>(total_heads);
+    const std::size_t sc_head_off = static_cast<std::size_t>(head_idx) * sc_head_src;
+    const std::size_t sc_head_dst =
+        checked::mul(checked::mul(std::size_t(experts_per_head), std::size_t(rows)), sizeof(float));
+    slot.s_channel_offset = bump_align(piece.bytes, sc_head_dst);
+    piece.slices.push_back(
+        make_st_slice(st, sc, sc_head_off, sc_head_src, sc.dtype == Dtype::f32 ? CopyOp::raw : CopyOp::cast_to_f32,
+                      slot.s_channel_offset, sc_head_dst));
+    return slot;
+  }
 
   if (is_asym) {
     TELA_CHECK(w.dtype == Dtype::i8 || w.dtype == Dtype::u8,
@@ -840,10 +934,11 @@ linear::ext::Weight bind_dense_slot(const DenseSlot& slot, const std::byte* base
   out.convrot_groupsize = slot.convrot_groupsize;
   if (slot.is_asym_w4a8) {
     out.is_asym_w4a8 = true;
+    out.asym.is_sym_int4 = slot.is_sym_int4;
     out.asym.codes = reinterpret_cast<const std::uint8_t*>(base + slot.data_offset);
-    out.asym.codebook = reinterpret_cast<const float*>(base + slot.codebook_offset);
+    out.asym.codebook = slot.is_sym_int4 ? nullptr : reinterpret_cast<const float*>(base + slot.codebook_offset);
     out.asym.s_channel = reinterpret_cast<const float*>(base + slot.s_channel_offset);
-    out.asym.s_rel = reinterpret_cast<const std::uint8_t*>(base + slot.s_rel_offset);
+    out.asym.s_rel = slot.is_sym_int4 ? nullptr : reinterpret_cast<const std::uint8_t*>(base + slot.s_rel_offset);
     out.asym.rows = slot.rows;
     out.asym.cols = slot.cols;
     out.asym.group_size = slot.group_size;
@@ -875,10 +970,11 @@ MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2,
   aq.w2_is_asym_w4a8 = w2.is_asym_w4a8;
 
   if (w13.is_asym_w4a8) {
+    aq.asym.w13_is_sym_int4 = w13.is_sym_int4;
     aq.asym.w13_codes = reinterpret_cast<const std::uint8_t*>(w13_base + w13.data_offset);
-    aq.asym.w13_codebook = reinterpret_cast<const float*>(w13_base + w13.codebook_offset);
+    aq.asym.w13_codebook = w13.is_sym_int4 ? nullptr : reinterpret_cast<const float*>(w13_base + w13.codebook_offset);
     aq.asym.w13_s_channel = reinterpret_cast<const float*>(w13_base + w13.s_channel_offset);
-    aq.asym.w13_s_rel = reinterpret_cast<const std::uint8_t*>(w13_base + w13.s_rel_offset);
+    aq.asym.w13_s_rel = w13.is_sym_int4 ? nullptr : reinterpret_cast<const std::uint8_t*>(w13_base + w13.s_rel_offset);
     aq.asym.group_size = w13.group_size;
     aq.asym.convrot_groupsize = w13.convrot_groupsize;
     aq.asym.codebook_per_expert = false;
@@ -899,10 +995,11 @@ MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2,
   }
 
   if (w2.is_asym_w4a8) {
+    aq.asym.w2_is_sym_int4 = w2.is_sym_int4;
     aq.asym.w2_codes = reinterpret_cast<const std::uint8_t*>(w2_base + w2.data_offset);
-    aq.asym.w2_codebook = reinterpret_cast<const float*>(w2_base + w2.codebook_offset);
+    aq.asym.w2_codebook = w2.is_sym_int4 ? nullptr : reinterpret_cast<const float*>(w2_base + w2.codebook_offset);
     aq.asym.w2_s_channel = reinterpret_cast<const float*>(w2_base + w2.s_channel_offset);
-    aq.asym.w2_s_rel = reinterpret_cast<const std::uint8_t*>(w2_base + w2.s_rel_offset);
+    aq.asym.w2_s_rel = w2.is_sym_int4 ? nullptr : reinterpret_cast<const std::uint8_t*>(w2_base + w2.s_rel_offset);
     if (!w13.is_asym_w4a8) {
       aq.asym.group_size = w2.group_size;
       aq.asym.convrot_groupsize = w2.convrot_groupsize;
@@ -925,6 +1022,15 @@ MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2,
   return out;
 }
 
+struct Tier2PostOp {
+  enum class Kind : std::uint8_t { swap_nibbles, unswizzle_128x4 } kind = Kind::swap_nibbles;
+  std::size_t dst_offset = 0;
+  std::size_t bytes = 0;
+  int planes = 0;
+  int rows = 0;
+  int scale_cols = 0;
+};
+
 }  // namespace
 
 struct DitWeights::Impl {
@@ -934,6 +1040,7 @@ struct DitWeights::Impl {
   AdapterLayout adapters{};
   std::vector<LayerLayout> layer_layouts;
   std::vector<PiecePlan> pieces;
+  std::vector<std::vector<Tier2PostOp>> stream_post_ops;
 };
 
 DitWeights::DitWeights() = default;
@@ -1160,16 +1267,38 @@ void DitWeights::stage_piece_into_host(int piece_idx, std::byte* dst) const {
   }
 }
 
-std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx) {
+std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx, int stream_idx) {
   const PiecePlan& pp = impl_->pieces[static_cast<std::size_t>(piece_idx)];
   std::vector<Copy> copies;
   copies.reserve(pp.slices.size());
+  std::vector<Tier2PostOp> post_ops;
+
+  auto emit_raw_copy = [&](const SliceCopy& sc) {
+    if (sc.file != nullptr) {
+      copies.push_back(Copy{sc.file->data() + sc.file_offset, sc.dst_offset, sc.dst_bytes, sc.file});
+    } else {
+      TELA_CHECK(sc.host_src != nullptr, "magi2 weights: null host source in Tier-2 Copy");
+      copies.push_back(Copy{sc.host_src, sc.dst_offset, sc.dst_bytes, nullptr});
+    }
+  };
+
   for (const SliceCopy& sc : pp.slices) {
     if (sc.dst_bytes == 0) continue;
-    if (sc.op == CopyOp::raw && sc.file != nullptr) {
-      copies.push_back(Copy{sc.file->data() + sc.file_offset, sc.dst_offset, sc.dst_bytes, sc.file});
-    } else if (sc.op == CopyOp::raw && sc.host_src != nullptr) {
-      copies.push_back(Copy{sc.host_src, sc.dst_offset, sc.dst_bytes, nullptr});
+    if (sc.op == CopyOp::raw) {
+      emit_raw_copy(sc);
+    } else if (sc.op == CopyOp::nvfp4_comfy_codes) {
+      emit_raw_copy(sc);
+      post_ops.push_back(Tier2PostOp{Tier2PostOp::Kind::swap_nibbles, sc.dst_offset, sc.dst_bytes, 0, 0, 0});
+    } else if (sc.op == CopyOp::nvfp4_comfy_scales) {
+      emit_raw_copy(sc);
+      const int scale_cols = sc.cols / 16;
+      const std::size_t plane_bytes = checked::mul(std::size_t(sc.rows), std::size_t(scale_cols));
+      TELA_CHECK(plane_bytes > 0 && (sc.dst_bytes % plane_bytes) == 0,
+                 "magi2 weights: Tier-2 NVFP4 scale plane mismatch");
+      const int planes = static_cast<int>(sc.dst_bytes / plane_bytes);
+      post_ops.push_back(
+          Tier2PostOp{Tier2PostOp::Kind::unswizzle_128x4, sc.dst_offset, sc.dst_bytes, planes, sc.rows, scale_cols});
+      post_upload_scratch_bytes_ = std::max(post_upload_scratch_bytes_, sc.dst_bytes);
     } else {
       std::vector<std::byte> converted(sc.dst_bytes);
       SliceCopy local = sc;
@@ -1179,6 +1308,8 @@ std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx) {
       copies.push_back(Copy{tier2_converted_.back().data(), sc.dst_offset, sc.dst_bytes, nullptr});
     }
   }
+
+  impl_->stream_post_ops[static_cast<std::size_t>(stream_idx)] = std::move(post_ops);
   return copies;
 }
 
@@ -1189,6 +1320,8 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
   tier1_slabs_.clear();
   tier2_converted_.clear();
   stream_pieces_ = {};
+  impl_->stream_post_ops.clear();
+  post_upload_scratch_bytes_ = 0;
   tier1_partial_pin_ = false;
 
   const auto& pieces = impl_->pieces;
@@ -1277,14 +1410,16 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
   for (std::size_t i = 0; i < pieces.size(); ++i) {
     const core::PiecePlacement& pl = plan_.pieces[i];
     if (pl.tier == core::ResidencyTier::vram) continue;
-    stream_indices_[i] = static_cast<int>(stream_pieces_.copies.size());
+    const int sidx = static_cast<int>(stream_pieces_.copies.size());
+    stream_indices_[i] = sidx;
+    impl_->stream_post_ops.emplace_back();
     max_stream_bytes = std::max(max_stream_bytes, pieces[i].bytes);
     if (pl.tier == core::ResidencyTier::host_pinned) {
       const std::byte* src = tier1_slabs_[static_cast<std::size_t>(pl.slab_index)]->data() + pl.slab_offset_bytes;
       stream_pieces_.copies.push_back({Copy{src, 0, pieces[i].bytes, nullptr}});
     } else {
       needs_uploader = true;
-      stream_pieces_.copies.push_back(build_tier2_copies(static_cast<int>(i)));
+      stream_pieces_.copies.push_back(build_tier2_copies(static_cast<int>(i), sidx));
     }
   }
   stream_pieces_.slot_bytes = max_stream_bytes;
@@ -1334,6 +1469,8 @@ void DitWeights::release_all() noexcept {
   tier1_slabs_.clear();
   tier2_converted_.clear();
   stream_pieces_ = {};
+  if (impl_) impl_->stream_post_ops.clear();
+  post_upload_scratch_bytes_ = 0;
   if (uploader_) {
     uploader_->drain();
     uploader_->release_gpu();
@@ -1404,6 +1541,49 @@ std::size_t DitWeights::tier1_pinned_bytes() const noexcept {
   for (const auto& slab : tier1_slabs_) {
     if (slab) total += slab->pinned_bytes();
   }
+  return total;
+}
+
+bool DitWeights::has_post_upload() const noexcept {
+  if (!impl_) return false;
+  for (const auto& ops : impl_->stream_post_ops) {
+    if (!ops.empty()) return true;
+  }
+  return false;
+}
+
+PostUploadFn DitWeights::make_post_upload_fn(std::byte* scratch_dev, std::size_t scratch_bytes) const {
+  if (!has_post_upload()) return {};
+  TELA_CHECK(scratch_bytes >= post_upload_scratch_bytes_,
+             "magi2 weights: Ring post-upload scratch buffer undersized");
+  TELA_CHECK(post_upload_scratch_bytes_ == 0u || scratch_dev != nullptr,
+             "magi2 weights: null Ring post-upload scratch pointer");
+  const auto all_ops = impl_->stream_post_ops;
+  return [all_ops = std::move(all_ops), scratch_dev, scratch_bytes](int piece, std::byte* slot_dev,
+                                                                    std::size_t slot_bytes, cudaStream_t copy_stream) {
+    TELA_CHECK(piece >= 0 && static_cast<std::size_t>(piece) < all_ops.size(),
+               "magi2 weights: post-upload piece index out of range");
+    for (const Tier2PostOp& op : all_ops[static_cast<std::size_t>(piece)]) {
+      TELA_CHECK(op.dst_offset <= slot_bytes && op.bytes <= slot_bytes - op.dst_offset,
+                 "magi2 weights: post-upload op exceeds slot bounds");
+      auto* dst = reinterpret_cast<std::uint8_t*>(slot_dev + op.dst_offset);
+      if (op.kind == Tier2PostOp::Kind::swap_nibbles) {
+        tela::magi2::ops::nvfp4_swap_nibbles_inplace(dst, op.bytes, copy_stream);
+      } else {
+        TELA_CHECK(scratch_dev != nullptr && op.bytes <= scratch_bytes,
+                   "magi2 weights: NVFP4 unswizzle exceeds post-upload scratch");
+        CUDA_CHECK(cudaMemcpyAsync(scratch_dev, dst, op.bytes, cudaMemcpyDeviceToDevice, copy_stream));
+        tela::magi2::ops::nvfp4_unswizzle_128x4(reinterpret_cast<const std::uint8_t*>(scratch_dev), dst, op.planes,
+                                                op.rows, op.scale_cols, copy_stream);
+      }
+    }
+  };
+}
+
+// dead-wiring-ok: test-api
+std::size_t DitWeights::tier2_converted_bytes() const noexcept {
+  std::size_t total = 0;
+  for (const auto& buf : tier2_converted_) total += buf.size();
   return total;
 }
 

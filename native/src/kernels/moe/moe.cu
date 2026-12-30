@@ -19,9 +19,9 @@ bool valid_shape(const sw::MoeShape& s) noexcept {
   return s.hidden > 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0 && s.top_k <= s.experts;
 }
 
-bool valid_asym_dim(const AsymW4A8Expert& a, int k_dim) noexcept {
+bool valid_asym_dim(const AsymW4A8Expert& a, int k_dim, bool is_sym_int4) noexcept {
   if (k_dim <= 0 || (k_dim % 32) != 0) return false;
-  if (a.group_size <= 0 || (a.group_size % 16) != 0 || (k_dim % a.group_size) != 0) return false;
+  if (!is_sym_int4 && (a.group_size <= 0 || (a.group_size % 16) != 0 || (k_dim % a.group_size) != 0)) return false;
   if (a.convrot_groupsize != 0 &&
       (a.convrot_groupsize != linear::convrot::k_group_size || (k_dim % linear::convrot::k_group_size) != 0)) {
     return false;
@@ -85,7 +85,8 @@ MoePath pick_path(const smoe::LaunchConfig& config, const AllQuantExpert& expert
   const bool is_asym = is_up ? expert.w13_is_asym_w4a8 : expert.w2_is_asym_w4a8;
   if (is_asym) {
     const int k_dim = is_up ? shape.hidden : shape.inter;
-    if (!valid_asym_dim(expert.asym, k_dim)) return MoePath::none;
+    const bool is_sym = is_up ? expert.asym.w13_is_sym_int4 : expert.asym.w2_is_sym_int4;
+    if (!valid_asym_dim(expert.asym, k_dim, is_sym)) return MoePath::none;
     if (is_up && (expert.asym.gate_up == sw::GateUpLayout::nongated || !sw::is_gated_moe_act(shape.act))) {
       return MoePath::none;
     }

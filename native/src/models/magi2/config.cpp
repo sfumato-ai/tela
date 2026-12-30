@@ -33,12 +33,33 @@ int json_int(const nlohmann::json& obj, const char* key, int fallback) {
   return it->get<int>();
 }
 
+std::optional<float> parse_global_gain_metadata(const Safetensors& st) {
+  const auto& meta = st.metadata();
+  auto it = meta.find("gain");
+  if (it == meta.end()) it = meta.find("global_gain");
+  if (it == meta.end() || it->second.empty()) return std::nullopt;
+  std::size_t pos = 0;
+  double val = 0.0;
+  try {
+    val = std::stod(it->second, &pos);
+  } catch (const std::exception&) {
+    throw std::runtime_error("magi2: invalid RBA NVFP4 gain metadata '" + it->second + "'");
+  }
+  while (pos < it->second.size() && (it->second[pos] == ' ' || it->second[pos] == '\t')) ++pos;
+  if (pos != it->second.size() || !std::isfinite(val) || val <= 0.0) {
+    throw std::runtime_error("magi2: RBA NVFP4 gain metadata must be finite and > 0, got '" + it->second + "'");
+  }
+  return static_cast<float>(val);
+}
+
 WeightFormat validate_quant_tensor(const Safetensors& st, std::string_view prefix, int expected_rows,
-                                   int expected_cols, int expected_experts, int& convrot_gs_out) {
+                                   int expected_cols, int expected_heads, int expected_experts_per_head,
+                                   int& convrot_gs_out) {
   const std::string base(prefix);
   const std::string weight_key = base + ".weight";
   const std::string trellis_key = base + ".trellis";
   const bool has_cq = quant::has_comfy_quant(st, prefix);
+  const int expected_experts = expected_heads * expected_experts_per_head;
 
   if (st.has(trellis_key)) {
     const TensorView& tr = st.at(trellis_key);
@@ -49,6 +70,14 @@ WeightFormat validate_quant_tensor(const Safetensors& st, std::string_view prefi
       throw std::runtime_error("magi2: EXL3 tensor missing .suh/.svh for " + base);
     }
     return WeightFormat::exl3;
+  }
+
+  if (expected_heads > 0 && !st.has(weight_key) && !st.has(base)) {
+    if (probe_partitioned_nvfp4_moe(st, prefix, expected_heads, expected_experts_per_head, expected_rows,
+                                    expected_cols)
+            .has_value()) {
+      return WeightFormat::nvfp4;
+    }
   }
 
   const std::string raw_key = st.has(weight_key) ? weight_key : base;
@@ -128,6 +157,9 @@ WeightFormat validate_quant_tensor(const Safetensors& st, std::string_view prefi
     if ((expected_cols % 256) != 0) {
       throw std::runtime_error("magi2: asym_w4a8_int8 requires cols % 256 == 0 for " + base);
     }
+    if (spec->convrot.has_value() && !*spec->convrot) {
+      throw std::runtime_error("magi2: asym_w4a8_int8 requires convrot=true for " + base);
+    }
     if (spec->convrot_groupsize != 256) {
       throw std::runtime_error("magi2: asym_w4a8_int8 requires convrot_groupsize=256 for " + base + ", got " +
                                std::to_string(spec->convrot_groupsize));
@@ -164,6 +196,43 @@ WeightFormat validate_quant_tensor(const Safetensors& st, std::string_view prefi
       throw std::runtime_error("magi2: " + cb_key + " must be F32 [16]");
     }
     return WeightFormat::asym_w4a8_int8;
+  }
+
+  if (spec->format == "convrot_w4a4") {
+    if (w.dtype != Dtype::i8 && w.dtype != Dtype::u8) {
+      throw std::runtime_error("magi2: " + raw_key + " expected I8/U8 packed weights for convrot_w4a4");
+    }
+    if ((expected_cols % 256) != 0) {
+      throw std::runtime_error("magi2: convrot_w4a4 requires cols % 256 == 0 for " + base);
+    }
+    if (spec->convrot.has_value() && !*spec->convrot) {
+      throw std::runtime_error("magi2: convrot_w4a4 requires convrot=true for " + base);
+    }
+    if (spec->convrot_groupsize != 256) {
+      throw std::runtime_error("magi2: convrot_w4a4 requires convrot_groupsize=256 for " + base + ", got " +
+                               std::to_string(spec->convrot_groupsize));
+    }
+    convrot_gs_out = 256;
+    expect_dims(w, raw_key, expected_rows, expected_cols / 2);
+
+    const std::string scale_key = base + ".weight_scale";
+    if (!st.has(scale_key)) {
+      throw std::runtime_error("magi2: convrot_w4a4 missing weight_scale for " + base);
+    }
+    const TensorView& sc = st.at(scale_key);
+    if (!is_float_dtype(sc.dtype)) {
+      throw std::runtime_error("magi2: convrot_w4a4 " + scale_key + " must be float dtype, got " +
+                               dtype_name(sc.dtype));
+    }
+    const bool rowwise_ok =
+        is_3d ? (sc.shape.size() == 2 && sc.shape[0] == expected_experts && sc.shape[1] == expected_rows)
+              : (sc.shape.size() == 1 && sc.shape[0] == expected_rows) ||
+                    (sc.shape.size() == 2 && sc.shape[0] == expected_rows && sc.shape[1] == 1);
+    if (!rowwise_ok) {
+      throw std::runtime_error("magi2: convrot_w4a4 scale shape mismatch for " + scale_key + ": got " +
+                               format_shape(sc.shape));
+    }
+    return WeightFormat::convrot_w4a4;
   }
 
   if (spec->format == "nvfp4") {
@@ -319,6 +388,64 @@ bool is_magi2_checkpoint(const Safetensors& st) noexcept {
          st.has("pre_adapter.video_embedder.weight") && st.has("post_adapter.final_linear_audio.weight");
 }
 
+std::optional<PartitionedNvfp4Info> probe_partitioned_nvfp4_moe(const Safetensors& st, std::string_view prefix,
+                                                                int total_heads, int experts_per_head,
+                                                                int expected_rows, int expected_cols) {
+  const std::string base(prefix);
+  const std::string p0_qw = base + ".part_0.qweight";
+  if (!st.has(p0_qw)) return std::nullopt;
+
+  if (total_heads <= 0 || experts_per_head <= 0 || expected_rows <= 0 || expected_cols <= 0 ||
+      (expected_rows % 128) != 0 || (expected_cols % 64) != 0) {
+    throw std::runtime_error("magi2: partitioned NVFP4 requires rows % 128 == 0 and cols % 64 == 0 for " + base);
+  }
+  const int total_experts = total_heads * experts_per_head;
+  const TensorView& qw0 = st.at(p0_qw);
+  if (qw0.dtype != Dtype::u8 || qw0.shape.size() != 3 || qw0.shape[0] <= 0 || qw0.shape[1] != expected_rows ||
+      qw0.shape[2] != expected_cols / 2) {
+    throw std::runtime_error("magi2: invalid RBA NVFP4 qweight shape/dtype for " + p0_qw + ": " +
+                             dtype_name(qw0.dtype) + " " + format_shape(qw0.shape));
+  }
+  const int part_experts = static_cast<int>(qw0.shape[0]);
+  if ((part_experts % experts_per_head) != 0 || (total_experts % part_experts) != 0) {
+    throw std::runtime_error("magi2: RBA NVFP4 part experts (" + std::to_string(part_experts) +
+                             ") must be a multiple of experts_per_head dividing total_experts for " + base);
+  }
+  const int num_parts = total_experts / part_experts;
+  const int heads_per_part = part_experts / experts_per_head;
+  const int scale_cols = expected_cols / 16;
+  const std::int64_t flat_scale_cols = static_cast<std::int64_t>(expected_rows) * static_cast<std::int64_t>(scale_cols);
+  const std::size_t expected_sc_bytes =
+      static_cast<std::size_t>(part_experts) * static_cast<std::size_t>(flat_scale_cols);
+
+  for (int p = 0; p < num_parts; ++p) {
+    const std::string pfx = base + ".part_" + std::to_string(p);
+    const std::string qw_key = pfx + ".qweight";
+    const std::string sc_key = pfx + ".scales_swizzled";
+    if (!st.has(qw_key) || !st.has(sc_key)) {
+      throw std::runtime_error("magi2: RBA NVFP4 missing part " + std::to_string(p) + " tensors for " + base);
+    }
+    const TensorView& qw = st.at(qw_key);
+    if (qw.dtype != Dtype::u8 || qw.shape.size() != 3 || qw.shape[0] != part_experts ||
+        qw.shape[1] != expected_rows || qw.shape[2] != expected_cols / 2) {
+      throw std::runtime_error("magi2: RBA NVFP4 qweight mismatch for " + qw_key + ": " + format_shape(qw.shape));
+    }
+    const TensorView& sc = st.at(sc_key);
+    const bool sc_dtype_ok = (sc.dtype == Dtype::u8 || sc.dtype == Dtype::f8_e4m3);
+    const bool sc_2d_ok = (sc.shape.size() == 2 && sc.shape[0] == part_experts && sc.shape[1] == flat_scale_cols);
+    const bool sc_3d_ok = (sc.shape.size() == 3 && sc.shape[0] == part_experts && sc.shape[1] == expected_rows &&
+                           sc.shape[2] == scale_cols);
+    if (!sc_dtype_ok || (!sc_2d_ok && !sc_3d_ok) || sc.bytes != expected_sc_bytes) {
+      throw std::runtime_error("magi2: RBA NVFP4 scales_swizzled mismatch for " + sc_key + ": " +
+                               dtype_name(sc.dtype) + " " + format_shape(sc.shape));
+    }
+  }
+  if (st.has(base + ".part_" + std::to_string(num_parts) + ".qweight")) {
+    throw std::runtime_error("magi2: unexpected extra RBA NVFP4 part_" + std::to_string(num_parts) + " for " + base);
+  }
+  return PartitionedNvfp4Info{num_parts, heads_per_part, parse_global_gain_metadata(st).value_or(1024.0f)};
+}
+
 void validate_quant_metadata(const Safetensors& st, const Config& cfg, QuantSummary* quant_out) {
   validate(cfg);
 
@@ -327,7 +454,7 @@ void validate_quant_metadata(const Safetensors& st, const Config& cfg, QuantSumm
 
   const std::string l0_qkv = "block.layers.0.attention.linear_qkv";
   const int l0_mods = cfg.attn_modalities(0);
-  qsum.dense_format = validate_quant_tensor(st, l0_qkv, l0_mods * cfg.qkv_rows(), cfg.hidden, 0, convrot_gs);
+  qsum.dense_format = validate_quant_tensor(st, l0_qkv, l0_mods * cfg.qkv_rows(), cfg.hidden, 0, 0, convrot_gs);
   qsum.moe_w13_format = qsum.dense_format;
   qsum.moe_w2_format = qsum.dense_format;
 
@@ -335,13 +462,13 @@ void validate_quant_metadata(const Safetensors& st, const Config& cfg, QuantSumm
     for (int l = cfg.moe_first_layer; l <= cfg.moe_last_layer; ++l) {
       const std::string w13 = "block.layers." + std::to_string(l) + ".mlp.moe_mlp.W_gate_up";
       const std::string w2 = "block.layers." + std::to_string(l) + ".mlp.moe_mlp.W_down";
-      if (st.has(w13) || st.has(w13 + ".weight") || st.has(w13 + ".trellis")) {
-        qsum.moe_w13_format = validate_quant_tensor(
-            st, w13, 2 * cfg.expert_intermediate, cfg.moe_d_head(), cfg.moe_total_experts(), convrot_gs);
+      if (st.has(w13) || st.has(w13 + ".weight") || st.has(w13 + ".trellis") || st.has(w13 + ".part_0.qweight")) {
+        qsum.moe_w13_format = validate_quant_tensor(st, w13, 2 * cfg.expert_intermediate, cfg.moe_d_head(),
+                                                    cfg.moe_heads, cfg.moe_experts, convrot_gs);
       }
-      if (st.has(w2) || st.has(w2 + ".weight") || st.has(w2 + ".trellis")) {
-        qsum.moe_w2_format = validate_quant_tensor(
-            st, w2, cfg.moe_d_head(), cfg.expert_intermediate, cfg.moe_total_experts(), convrot_gs);
+      if (st.has(w2) || st.has(w2 + ".weight") || st.has(w2 + ".trellis") || st.has(w2 + ".part_0.qweight")) {
+        qsum.moe_w2_format = validate_quant_tensor(st, w2, cfg.moe_d_head(), cfg.expert_intermediate, cfg.moe_heads,
+                                                   cfg.moe_experts, convrot_gs);
       }
     }
   }
@@ -355,7 +482,8 @@ void validate_quant_metadata(const Safetensors& st, const Config& cfg, QuantSumm
       throw std::runtime_error("magi2: failed to parse " + name);
     }
     if (spec->format != "int8_tensorwise" && spec->format != "int8_rowwise" && spec->format != "asym_w4a8_int8" &&
-        spec->format != "nvfp4" && spec->format != "float8_e4m3fn" && spec->format != "fp8_e4m3") {
+        spec->format != "convrot_w4a4" && spec->format != "nvfp4" && spec->format != "float8_e4m3fn" &&
+        spec->format != "fp8_e4m3") {
       throw std::runtime_error("magi2: unknown .comfy_quant format '" + spec->format + "' in " + name);
     }
     if (spec->convrot.value_or(false) && spec->convrot_groupsize != 256) {
@@ -477,7 +605,9 @@ Config Config::load(const Safetensors& st, QuantSummary* quant_out, const fs::pa
         if (md.shape.size() == 2 && (md.shape[0] % 6) == 0) cfg.modality_intermediate = static_cast<int>(md.shape[0] / 6);
       }
       const std::string w13 = mpfx + "mlp.moe_mlp.W_gate_up";
-      const std::string w13_key = st.has(w13 + ".weight") ? (w13 + ".weight") : w13;
+      const std::string w13_key = st.has(w13 + ".weight") ? (w13 + ".weight")
+                                  : st.has(w13 + ".part_0.qweight") ? (w13 + ".part_0.qweight")
+                                                                    : w13;
       if (st.has(w13_key)) {
         const TensorView& ew = st.at(w13_key);
         if (ew.shape.size() == 3 && (ew.shape[1] % 2) == 0) cfg.expert_intermediate = static_cast<int>(ew.shape[1] / 2);

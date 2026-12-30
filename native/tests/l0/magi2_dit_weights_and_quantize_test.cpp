@@ -10,10 +10,14 @@
 #include "core/safetensors.h"
 #include "gpu/profile.h"
 #include "gpu/seppia.h"
+#include "kernels/linear/asym_w4a8.h"
+#include "kernels/linear/convrot.h"
 #include "kernels/linear/ext.h"
+#include "kernels/moe/moe.h"
 #include "models/common/quant_meta.h"
 #include "models/magi2/config.h"
 #include "models/magi2/dit_weights.h"
+#include "models/magi2/kernels/ops.h"
 #include "models/magi2/quantize.h"
 
 #include <cuda_bf16.h>
@@ -191,14 +195,82 @@ struct MiniCheckpointBuilder {
     add_raw(stem + ".svh", Dtype::f16, {experts, rows}, std::move(svh));
   }
 
-  void write(const fs::path& dir, const Config& c) {
+  void add_comfy_nvfp4(const std::string& stem, int experts, int rows, int cols) {
+    const bool is_3d = experts > 0;
+    const std::size_t e = is_3d ? static_cast<std::size_t>(experts) : 1u;
+    std::vector<std::byte> w(e * std::size_t(rows) * std::size_t(cols / 2));
+    for (std::size_t i = 0; i < w.size(); ++i) w[i] = static_cast<std::byte>((i * 37u + 11u) & 0xFFu);
+    std::vector<std::byte> sc(e * std::size_t(rows) * std::size_t(cols / 16));
+    for (std::size_t i = 0; i < sc.size(); ++i) sc[i] = static_cast<std::byte>(0x20u + (i % 40u));
+    if (is_3d) {
+      std::vector<std::byte> sc2(e * sizeof(float));
+      auto* f = reinterpret_cast<float*>(sc2.data());
+      for (std::size_t i = 0; i < e; ++i) f[i] = 0.002f + 0.0001f * float(i);
+      add_raw(stem + ".weight", Dtype::u8, {experts, rows, cols / 2}, std::move(w));
+      add_raw(stem + ".weight_scale", Dtype::f8_e4m3, {experts, rows, cols / 16}, std::move(sc));
+      add_raw(stem + ".weight_scale_2", Dtype::f32, {experts}, std::move(sc2));
+      add_str_u8(stem + ".comfy_quant", R"({"format":"nvfp4","num_experts":)" + std::to_string(experts) + "}");
+    } else {
+      std::vector<std::byte> sc2(sizeof(float));
+      const float g = 0.005f;
+      std::memcpy(sc2.data(), &g, sizeof(float));
+      add_raw(stem + ".weight", Dtype::u8, {rows, cols / 2}, std::move(w));
+      add_raw(stem + ".weight_scale", Dtype::f8_e4m3, {rows, cols / 16}, std::move(sc));
+      add_raw(stem + ".weight_scale_2", Dtype::f32, {}, std::move(sc2));
+      add_str_u8(stem + ".comfy_quant", R"({"format":"nvfp4"})");
+    }
+  }
+
+  void add_rba_nvfp4_moe(const std::string& stem, int total_experts, int parts, int rows, int cols) {
+    const int ep = total_experts / parts;
+    const int scale_cols = cols / 16;
+    for (int p = 0; p < parts; ++p) {
+      std::vector<std::byte> qw(std::size_t(ep) * std::size_t(rows) * std::size_t(cols / 2));
+      for (std::size_t i = 0; i < qw.size(); ++i) qw[i] = static_cast<std::byte>((i * 29u + p * 7u + 3u) & 0xFFu);
+      std::vector<std::byte> sc(std::size_t(ep) * std::size_t(rows) * std::size_t(scale_cols));
+      for (std::size_t i = 0; i < sc.size(); ++i) sc[i] = static_cast<std::byte>(0x24u + ((i + p * 13u) % 36u));
+      const std::string pp = stem + ".part_" + std::to_string(p);
+      add_raw(pp + ".qweight", Dtype::u8, {ep, rows, cols / 2}, std::move(qw));
+      add_raw(pp + ".scales_swizzled", Dtype::u8, {ep, std::int64_t(rows) * scale_cols}, std::move(sc));
+    }
+  }
+
+  void add_convrot_w4a4(const std::string& stem, int experts, int rows, int cols) {
+    const bool is_3d = experts > 0;
+    const std::size_t e = is_3d ? static_cast<std::size_t>(experts) : 1u;
+    std::vector<std::byte> w(e * std::size_t(rows) * std::size_t(cols / 2));
+    for (std::size_t i = 0; i < w.size(); ++i) {
+      const int lo = static_cast<int>((i * 5u + 1u) % 15u) - 7;
+      const int hi = static_cast<int>((i * 7u + 3u) % 15u) - 7;
+      w[i] = static_cast<std::byte>((static_cast<std::uint8_t>(lo) & 0x0Fu) |
+                                    ((static_cast<std::uint8_t>(hi) & 0x0Fu) << 4));
+    }
+    std::vector<std::byte> sc(e * std::size_t(rows) * sizeof(float));
+    auto* sf = reinterpret_cast<float*>(sc.data());
+    for (std::size_t i = 0; i < e * std::size_t(rows); ++i) sf[i] = 0.03f + 0.002f * float(i % 13u);
+    if (is_3d) {
+      add_raw(stem + ".weight", Dtype::i8, {experts, rows, cols / 2}, std::move(w));
+      add_raw(stem + ".weight_scale", Dtype::f32, {experts, rows}, std::move(sc));
+      add_str_u8(stem + ".comfy_quant",
+                 R"({"format":"convrot_w4a4","convrot":true,"convrot_groupsize":256,"quant_group_size":64,"num_experts":)" +
+                     std::to_string(experts) + "}");
+    } else {
+      add_raw(stem + ".weight", Dtype::i8, {rows, cols / 2}, std::move(w));
+      add_raw(stem + ".weight_scale", Dtype::f32, {rows}, std::move(sc));
+      add_str_u8(stem + ".comfy_quant",
+                 R"({"format":"convrot_w4a4","convrot":true,"convrot_groupsize":256,"quant_group_size":64})");
+    }
+  }
+
+  void write(const fs::path& dir, const Config& c,
+             std::span<const std::pair<std::string, std::string>> meta = {}) {
     fs::create_directories(dir);
     write_mini_config_json(dir / "config.json", c);
-    write_safetensors(dir / "model.safetensors", views);
+    write_safetensors(dir / "model.safetensors", views, meta);
   }
 };
 
-enum class SynthKind : std::uint8_t { bf16, asym_w4a8, exl3_moe };
+enum class SynthKind : std::uint8_t { bf16, asym_w4a8, exl3_moe, comfy_nvfp4, rba_nvfp4, convrot_w4a4 };
 
 fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind kind) {
   MiniCheckpointBuilder b;
@@ -229,6 +301,10 @@ fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind k
     auto add_dense = [&](const std::string& stem, int rows, int cols, float seed) {
       if (kind == SynthKind::asym_w4a8) {
         b.add_asym_w4a8(stem, 0, rows, cols);
+      } else if (kind == SynthKind::comfy_nvfp4) {
+        b.add_comfy_nvfp4(stem, 0, rows, cols);
+      } else if (kind == SynthKind::convrot_w4a4) {
+        b.add_convrot_w4a4(stem, 0, rows, cols);
       } else {
         b.add_bf16(stem + ".weight", {rows, cols}, seed);
       }
@@ -255,6 +331,17 @@ fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind k
       } else if (kind == SynthKind::exl3_moe) {
         b.add_exl3_moe(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head(), 3);
         b.add_exl3_moe(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate, 4);
+      } else if (kind == SynthKind::comfy_nvfp4) {
+        b.add_comfy_nvfp4(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head());
+        b.add_comfy_nvfp4(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate);
+      } else if (kind == SynthKind::rba_nvfp4) {
+        b.add_rba_nvfp4_moe(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 1, 2 * c.expert_intermediate,
+                            c.moe_d_head());
+        b.add_rba_nvfp4_moe(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), 1, c.moe_d_head(), c.expert_intermediate);
+      } else if (kind == SynthKind::convrot_w4a4) {
+        b.add_convrot_w4a4(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate,
+                           c.moe_d_head());
+        b.add_convrot_w4a4(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate);
       } else {
         b.add_bf16(p + "mlp.moe_mlp.W_gate_up", {c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head()}, 11.0f);
         b.add_bf16(p + "mlp.moe_mlp.W_down", {c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate}, 12.0f);
@@ -262,7 +349,13 @@ fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind k
     }
   }
 
-  b.write(dir, c);
+  if (kind == SynthKind::rba_nvfp4) {
+    const std::array<std::pair<std::string, std::string>, 2> meta = {
+        {{"format", "rba_sm120_nvfp4_v1"}, {"gain", "1024.0"}}};
+    b.write(dir, c, meta);
+  } else {
+    b.write(dir, c);
+  }
   return dir / "model.safetensors";
 }
 
@@ -669,10 +762,349 @@ void test_quantize_roundtrip_and_hessian(const fs::path& bf16_ckpt, const Config
   std::printf("PASS magi2 native quantize (INT8-ConvRot + Dynamic-NVFP4) + bounded Hessian capture\n");
 }
 
+void cpu_unswizzle_128x4(const std::uint8_t* src, std::uint8_t* dst, int planes, int rows, int scale_cols) {
+  const int r_tiles = rows / 128;
+  const int c_tiles = scale_cols / 4;
+  const std::size_t plane_bytes = std::size_t(rows) * std::size_t(scale_cols);
+  for (int p = 0; p < planes; ++p) {
+    const std::uint8_t* sp = src + std::size_t(p) * plane_bytes;
+    std::uint8_t* dp = dst + std::size_t(p) * plane_bytes;
+    for (int rt = 0; rt < r_tiles; ++rt) {
+      for (int ct = 0; ct < c_tiles; ++ct) {
+        for (int r32 = 0; r32 < 32; ++r32) {
+          for (int r4 = 0; r4 < 4; ++r4) {
+            const int row = rt * 128 + r4 * 32 + r32;
+            const std::size_t s_off =
+                ((((std::size_t(rt) * std::size_t(c_tiles) + std::size_t(ct)) * 32u + std::size_t(r32)) * 4u +
+                  std::size_t(r4)) *
+                 4u);
+            const std::size_t d_off = std::size_t(row) * std::size_t(scale_cols) + std::size_t(ct) * 4u;
+            std::memcpy(dp + d_off, sp + s_off, 4u);
+          }
+        }
+      }
+    }
+  }
+}
+
+void test_nvfp4_post_upload_gpu_ops(cudaStream_t stream) {
+  // 1. Nibble swap (aligned uint4 + unaligned tail).
+  for (std::size_t n : {std::size_t(4096), std::size_t(137)}) {
+    std::vector<std::uint8_t> h_in(n), h_ref(n), h_out(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      h_in[i] = static_cast<std::uint8_t>((i * 53u + 17u) & 0xFFu);
+      h_ref[i] = static_cast<std::uint8_t>((h_in[i] >> 4) | (h_in[i] << 4));
+    }
+    Arena dev;
+    dev.resize(n + 16u);
+    auto* d_ptr = reinterpret_cast<std::uint8_t*>(dev.at(n == 137 ? 1u : 0u));
+    CUDA_CHECK(cudaMemcpyAsync(d_ptr, h_in.data(), n, cudaMemcpyHostToDevice, stream));
+    tela::magi2::ops::nvfp4_swap_nibbles_inplace(d_ptr, n, stream);
+    CUDA_CHECK(cudaMemcpyAsync(h_out.data(), d_ptr, n, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    require(std::memcmp(h_out.data(), h_ref.data(), n) == 0, "nvfp4_swap_nibbles_inplace mismatch");
+  }
+
+  // 2. 128x4 CuTe scale unswizzle bit-exact parity.
+  const int planes = 4, rows = 512, scale_cols = 32;
+  const std::size_t total = std::size_t(planes) * std::size_t(rows) * std::size_t(scale_cols);
+  std::vector<std::uint8_t> h_src(total), h_ref(total, 0), h_out(total, 0);
+  for (std::size_t i = 0; i < total; ++i) h_src[i] = static_cast<std::uint8_t>((i * 97u + 3u) & 0xFFu);
+  cpu_unswizzle_128x4(h_src.data(), h_ref.data(), planes, rows, scale_cols);
+
+  Arena d_src, d_dst;
+  d_src.resize(total);
+  d_dst.resize(total);
+  CUDA_CHECK(cudaMemcpyAsync(d_src.at(0), h_src.data(), total, cudaMemcpyHostToDevice, stream));
+  tela::magi2::ops::nvfp4_unswizzle_128x4(reinterpret_cast<const std::uint8_t*>(d_src.at(0)),
+                                          reinterpret_cast<std::uint8_t*>(d_dst.at(0)), planes, rows, scale_cols,
+                                          stream);
+  CUDA_CHECK(cudaMemcpyAsync(h_out.data(), d_dst.at(0), total, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  require(std::memcmp(h_out.data(), h_ref.data(), total) == 0, "nvfp4_unswizzle_128x4 GPU vs CPU mismatch");
+  std::printf("PASS nvfp4 post-upload GPU ops (swap_nibbles + unswizzle_128x4 bit-exact)\n");
+}
+
+void test_tier2_zero_ram_nvfp4_streaming(const fs::path& comfy_ckpt, const fs::path& rba_ckpt, cudaStream_t stream) {
+  auto verify_zero_ram_parity = [&](const fs::path& ckpt, const char* label) {
+    WeightLoadOptions lo_res{};
+    lo_res.vram_budget_bytes = std::size_t(512) << 20;
+    DitWeights res = DitWeights::load(ckpt, lo_res, stream);
+
+    WeightLoadOptions lo_t2{};
+    lo_t2.vram_budget_bytes = 0;
+    lo_t2.enable_tier1 = false;
+    DitWeights t2 = DitWeights::load(ckpt, lo_t2, stream);
+
+    require(t2.summary().tier2_pieces == t2.piece_count(), std::string(label) + ": expected all pieces in Tier-2");
+    require(t2.has_post_upload() && t2.post_upload_scratch_bytes() > 0,
+            std::string(label) + ": expected GPU post-upload ops for Tier-2 NVFP4");
+    require(t2.tier2_converted_bytes() < (std::size_t(1) << 20),
+            std::string(label) + ": tier2_converted_bytes must stay < 1 MiB (zero-RAM NVFP4 streaming), got " +
+                std::to_string(t2.tier2_converted_bytes()));
+
+    const Pieces& sp = t2.stream_pieces();
+    const std::size_t slot_total = sp.slot_bytes * 2u;
+    const std::size_t post_off = checked::round_up(slot_total, 256u);
+    const std::size_t post_b = t2.post_upload_scratch_bytes();
+    Arena ring_buf;
+    ring_buf.resize(post_off + checked::round_up(post_b, 256u));
+    Ring ring(sp, 2, ring_buf.at(0), stream, t2.uploader(),
+              t2.make_post_upload_fn(ring_buf.at(0) + post_off, post_b));
+
+    for (int pass = 0; pass < 2; ++pass) {
+      if (pass > 0) ring.reset(stream);
+      ring.prefetch();
+      for (int p = 0; p < t2.piece_count(); ++p) {
+        const int sidx = t2.stream_index(p);
+        auto guard = ring.lease(sidx);
+        const std::size_t n = t2.piece_bytes(p);
+        std::vector<std::byte> got(n), ref(n);
+        CUDA_CHECK(cudaMemcpyAsync(got.data(), guard.ptr, n, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(ref.data(), res.resident_ptr(p), n, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (const Copy& cp : sp.copies[static_cast<std::size_t>(sidx)]) {
+          if (cp.bytes == 0) continue;
+          require(std::memcmp(got.data() + cp.offset, ref.data() + cp.offset, cp.bytes) == 0,
+                  std::string(label) + ": Tier-2 streamed piece " + std::to_string(p) + " slice@" +
+                      std::to_string(cp.offset) + " (pass " + std::to_string(pass) + ") differs from Tier-0 resident");
+        }
+      }
+    }
+    std::printf("PASS %s Tier-2 zero-RAM streaming (tier2_converted=%zu B, post_scratch=%zu B, 2-pass bit-exact)\n",
+                label, t2.tier2_converted_bytes(), post_b);
+    t2.release_all();
+    res.release_all();
+  };
+
+  verify_zero_ram_parity(comfy_ckpt, "comfy_nvfp4");
+  verify_zero_ram_parity(rba_ckpt, "rba_nvfp4");
+}
+
+void test_convrot_w4a4_dense_and_moe_oracle(const fs::path& ckpt, const Config& cfg, cudaStream_t stream) {
+  // 1. Bit-exact unpack_sym_i4_to_i8 covering all signed 4-bit nibbles [-8..+7].
+  {
+    const int rows = 4, cols = 256;
+    std::vector<std::uint8_t> packed(std::size_t(rows) * std::size_t(cols / 2));
+    std::vector<std::int8_t> ref_i8(std::size_t(rows) * std::size_t(cols));
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < cols; c += 2) {
+        const int v0 = ((r * 13 + c) % 16) - 8;
+        const int v1 = ((r * 17 + c + 1) % 16) - 8;
+        ref_i8[std::size_t(r) * cols + c] = static_cast<std::int8_t>(v0);
+        ref_i8[std::size_t(r) * cols + c + 1] = static_cast<std::int8_t>(v1);
+        packed[std::size_t(r) * (cols / 2) + (c / 2)] =
+            static_cast<std::uint8_t>((static_cast<std::uint8_t>(v0) & 0x0Fu) |
+                                      ((static_cast<std::uint8_t>(v1) & 0x0Fu) << 4));
+      }
+    }
+    Arena d_in, d_out;
+    d_in.resize(packed.size());
+    d_out.resize(ref_i8.size());
+    CUDA_CHECK(cudaMemcpyAsync(d_in.at(0), packed.data(), packed.size(), cudaMemcpyHostToDevice, stream));
+    linear::asym_w4a8::unpack_sym_i4_to_i8(reinterpret_cast<const std::uint8_t*>(d_in.at(0)),
+                                           reinterpret_cast<std::int8_t*>(d_out.at(0)), rows, cols, stream);
+    std::vector<std::int8_t> got_i8(ref_i8.size());
+    CUDA_CHECK(cudaMemcpyAsync(got_i8.data(), d_out.at(0), got_i8.size(), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    require(std::memcmp(got_i8.data(), ref_i8.data(), ref_i8.size()) == 0, "unpack_sym_i4_to_i8 bit-exact mismatch");
+  }
+
+  // 2. Load convrot_w4a4 checkpoint -> dense linear::ext::multiply + MoE wgemm_up/down vs FP64 oracle.
+  const gpu::Profile prof = gpu::pick(gpu::read(0), {});
+  const seppia::gpu::Facts facts = gpu::to_seppia_facts(prof.facts);
+  const seppia::kernels::moe::LaunchConfig lcfg = gpu::to_moe_config(prof.facts);
+  WeightLoadOptions lo{};
+  lo.vram_budget_bytes = std::size_t(512) << 20;
+  DitWeights w = DitWeights::load(ckpt, lo, stream);
+  require(w.quant_summary().dense_format == WeightFormat::convrot_w4a4 &&
+              w.quant_summary().moe_w13_format == WeightFormat::convrot_w4a4 &&
+              w.quant_summary().moe_w2_format == WeightFormat::convrot_w4a4,
+          "convrot_w4a4 summary mismatch");
+
+  const LayerPieces& lp0 = w.layer_pieces(0);
+  const LayerAttnWeights a0 = w.bind_layer_attn(0, w.resident_ptr(lp0.attn_piece));
+  require(a0.linear_qkv.is_asym_w4a8 && a0.linear_qkv.asym.is_sym_int4 && a0.linear_qkv.asym.codebook == nullptr &&
+              a0.linear_qkv.asym.s_rel == nullptr,
+          "convrot_w4a4 dense binding mismatch");
+
+  const int m = 16;
+  const int rows = a0.linear_qkv.asym.rows;
+  const int cols = a0.linear_qkv.asym.cols;
+  std::vector<std::uint16_t> h_x(std::size_t(m) * std::size_t(cols));
+  for (std::size_t i = 0; i < h_x.size(); ++i) h_x[i] = bf16::from_f32(std::sin(float(i) * 0.11f) * 0.5f);
+  Arena d_x, d_xrot, d_y, d_ws, d_wi8;
+  d_x.resize(h_x.size() * sizeof(std::uint16_t));
+  d_xrot.resize(h_x.size() * sizeof(std::uint16_t));
+  d_y.resize(std::size_t(m) * std::size_t(rows) * sizeof(std::uint16_t));
+  const std::size_t ws_b = linear::ext::workspace_bytes(facts, a0.linear_qkv, m);
+  d_ws.resize(ws_b);
+  d_wi8.resize(std::size_t(rows) * std::size_t(cols));
+  CUDA_CHECK(cudaMemcpyAsync(d_x.at(0), h_x.data(), h_x.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream));
+  linear::ext::multiply(facts, reinterpret_cast<const __nv_bfloat16*>(d_x.at(0)), m, a0.linear_qkv,
+                        reinterpret_cast<__nv_bfloat16*>(d_y.at(0)), d_ws.at(0), ws_b, stream);
+
+  // Reference: ConvRot-256(x) @ (unpack_sym_i4(w) * s_channel)^T in FP64.
+  linear::convrot::apply_256(reinterpret_cast<const __nv_bfloat16*>(d_x.at(0)),
+                             reinterpret_cast<__nv_bfloat16*>(d_xrot.at(0)), m, cols, stream);
+  linear::asym_w4a8::unpack_sym_i4_to_i8(a0.linear_qkv.asym.codes, reinterpret_cast<std::int8_t*>(d_wi8.at(0)), rows,
+                                         cols, stream);
+  std::vector<std::uint16_t> h_xrot(h_x.size()), h_y(std::size_t(m) * std::size_t(rows));
+  std::vector<std::int8_t> h_wi8(std::size_t(rows) * std::size_t(cols));
+  std::vector<float> h_sc(static_cast<std::size_t>(rows));
+  CUDA_CHECK(cudaMemcpyAsync(h_xrot.data(), d_xrot.at(0), h_xrot.size() * 2u, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpyAsync(h_y.data(), d_y.at(0), h_y.size() * 2u, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpyAsync(h_wi8.data(), d_wi8.at(0), h_wi8.size(), cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpyAsync(h_sc.data(), a0.linear_qkv.asym.s_channel, h_sc.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  double dot = 0.0, ng = 0.0, nr = 0.0;
+  for (int r = 0; r < m; ++r) {
+    for (int n = 0; n < rows; ++n) {
+      double acc = 0.0;
+      for (int k = 0; k < cols; ++k) {
+        acc += double(bf16::to_f32(h_xrot[std::size_t(r) * cols + k])) * double(h_wi8[std::size_t(n) * cols + k]);
+      }
+      const double ref = acc * double(h_sc[n]);
+      const double got = double(bf16::to_f32(h_y[std::size_t(r) * rows + n]));
+      dot += got * ref;
+      ng += got * got;
+      nr += ref * ref;
+    }
+  }
+  const double cos = dot / std::sqrt(ng * nr);
+  require(cos >= 0.9995, "convrot_w4a4 dense GEMM cosine too low: " + std::to_string(cos));
+
+  // 3. MoE convrot_w4a4 up + down smoke & parity via unpack_up/down_asym_w4a8 + preunpacked GEMM.
+  const LayerPieces& lp1 = w.layer_pieces(1);
+  const MoeHeadWeights mh =
+      w.bind_moe_head(1, 0, w.resident_ptr(lp1.moe_w13_piece(0)), w.resident_ptr(lp1.moe_w2_piece(0)));
+  require(mh.expert.w13_is_asym_w4a8 && mh.expert.asym.w13_is_sym_int4 && mh.expert.w2_is_asym_w4a8 &&
+              mh.expert.asym.w2_is_sym_int4,
+          "convrot_w4a4 MoE binding mismatch");
+  seppia::weights::MoeShape shape{};
+  shape.experts = cfg.moe_experts;
+  shape.top_k = cfg.moe_top_k;
+  shape.hidden = cfg.moe_d_head();
+  shape.inter = cfg.expert_intermediate;
+  shape.act = seppia::Activation::swiglu7;
+  shape.swiglu_limit = 7.0f;
+  require(kernels::moe::pick_up_path(lcfg, mh.expert, shape) == kernels::moe::MoePath::asym_w4a8 &&
+              kernels::moe::pick_down_path(lcfg, mh.expert, shape) == kernels::moe::MoePath::asym_w4a8,
+          "convrot_w4a4 MoE must route to asym_w4a8 INT8 TC path");
+
+  const int tok = 8;
+  kernels::moe::Shape kshape{};
+  kshape.hidden = shape.hidden;
+  kshape.inter = shape.inter;
+  kshape.experts = shape.experts;
+  kshape.top_k = shape.top_k;
+  kshape.act = kernels::moe::ActKind::swiglu7;
+
+  const int max_t = seppia::kernels::moe::tiles_capacity(tok, shape);
+  Arena d_mx, d_logits, d_idx, d_wts, d_cnt, d_tn, d_tiles, d_ptok, d_pdst, d_w13_i8, d_w2_i8, d_act, d_down, d_mws;
+  std::vector<std::uint16_t> h_mx(std::size_t(tok) * shape.hidden);
+  for (std::size_t i = 0; i < h_mx.size(); ++i) h_mx[i] = bf16::from_f32(std::cos(float(i) * 0.09f) * 0.4f);
+  std::vector<float> h_log(std::size_t(tok) * shape.experts, 0.1f);
+  for (int t = 0; t < tok; ++t) h_log[std::size_t(t) * shape.experts + (t % shape.experts)] = 2.0f;
+  d_mx.resize(h_mx.size() * 2u);
+  d_logits.resize(h_log.size() * sizeof(float));
+  d_idx.resize(std::size_t(tok) * shape.top_k * sizeof(std::int32_t));
+  d_wts.resize(std::size_t(tok) * shape.top_k * sizeof(float));
+  d_cnt.resize(std::size_t(shape.experts) * sizeof(std::int32_t));
+  d_tn.resize(sizeof(std::int32_t));
+  d_tiles.resize(std::size_t(max_t) * sizeof(seppia::kernels::moe::TileArgs));
+  d_ptok.resize(std::size_t(tok) * shape.top_k * sizeof(std::int32_t));
+  d_pdst.resize(std::size_t(tok) * shape.top_k * sizeof(std::int32_t));
+  d_w13_i8.resize(kernels::moe::asym_w4a8_up_unpacked_bytes(shape));
+  d_w2_i8.resize(kernels::moe::asym_w4a8_down_unpacked_bytes(shape));
+  d_act.resize(std::size_t(tok) * shape.top_k * shape.inter * 2u);
+  d_down.resize(std::size_t(tok) * shape.top_k * shape.hidden * 2u);
+  const std::size_t up_act_b = kernels::moe::asym_w4a8_up_act_workspace_bytes(shape, tok);
+  const std::size_t dn_act_b = kernels::moe::asym_w4a8_down_act_workspace_bytes(shape, tok);
+  d_mws.resize(std::max(up_act_b, dn_act_b));
+
+  CUDA_CHECK(cudaMemcpyAsync(d_mx.at(0), h_mx.data(), h_mx.size() * 2u, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(d_logits.at(0), h_log.data(), h_log.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+  kernels::moe::topk(reinterpret_cast<const float*>(d_logits.at(0)), nullptr, tok,
+                     reinterpret_cast<std::int32_t*>(d_idx.at(0)), reinterpret_cast<float*>(d_wts.at(0)),
+                     reinterpret_cast<std::int32_t*>(d_cnt.at(0)), stream, kshape, 5.16f);
+  seppia::kernels::moe::RouteWork work{};
+  work.counts = reinterpret_cast<std::int32_t*>(d_cnt.at(0));
+  work.tiles_n = reinterpret_cast<std::int32_t*>(d_tn.at(0));
+  work.tiles = reinterpret_cast<seppia::kernels::moe::TileArgs*>(d_tiles.at(0));
+  work.pair_token = reinterpret_cast<std::int32_t*>(d_ptok.at(0));
+  work.pair_dst = reinterpret_cast<std::int32_t*>(d_pdst.at(0));
+  work.max_tiles = max_t;
+  work.shape = shape;
+  seppia::kernels::moe::route(reinterpret_cast<const std::int32_t*>(d_idx.at(0)), tok, work, stream);
+  kernels::moe::unpack_up_asym_w4a8(mh.expert.asym, shape, reinterpret_cast<std::int8_t*>(d_w13_i8.at(0)), stream);
+  kernels::moe::wgemm_up_asym_w4a8_preunpacked(mh.expert.asym, reinterpret_cast<const std::int8_t*>(d_w13_i8.at(0)),
+                                               reinterpret_cast<const __nv_bfloat16*>(d_mx.at(0)), tok, work,
+                                               reinterpret_cast<__nv_bfloat16*>(d_act.at(0)), d_mws.at(0), up_act_b,
+                                               stream);
+  kernels::moe::unpack_down_asym_w4a8(mh.expert.asym, shape, reinterpret_cast<std::int8_t*>(d_w2_i8.at(0)), stream);
+  kernels::moe::wgemm_down_asym_w4a8_preunpacked(mh.expert.asym, reinterpret_cast<const std::int8_t*>(d_w2_i8.at(0)),
+                                                 reinterpret_cast<const __nv_bfloat16*>(d_act.at(0)), tok, work,
+                                                 reinterpret_cast<__nv_bfloat16*>(d_down.at(0)), d_mws.at(0), dn_act_b,
+                                                 stream);
+  std::vector<std::uint16_t> h_down(std::size_t(tok) * shape.top_k * shape.hidden);
+  CUDA_CHECK(cudaMemcpyAsync(h_down.data(), d_down.at(0), h_down.size() * 2u, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  double l2 = 0.0;
+  for (std::uint16_t b : h_down) {
+    const float v = bf16::to_f32(b);
+    require(std::isfinite(v), "convrot_w4a4 MoE output non-finite");
+    l2 += double(v) * double(v);
+  }
+  require(l2 > 1e-6, "convrot_w4a4 MoE output unexpectedly zero");
+  std::printf("PASS convrot_w4a4 unpack + dense (cos=%.6f) + MoE INT8 TC ok\n", cos);
+  w.release_all();
+}
+
+void run_real_rba_shard_parity(const fs::path& shard_path, cudaStream_t stream) {
+  const Safetensors st(shard_path);
+  const std::string pfx = "block.layers.2.mlp.moe_mlp.";
+  const auto info_gu = probe_partitioned_nvfp4_moe(st, pfx + "W_gate_up", 16, 256, 4096, 512);
+  const auto info_dn = probe_partitioned_nvfp4_moe(st, pfx + "W_down", 16, 256, 512, 2048);
+  require(info_gu.has_value() && info_gu->num_parts == 8 && info_gu->heads_per_part == 2 &&
+              std::fabs(info_gu->global_gain - 1024.0f) < 1e-5f,
+          "real RBA shard W_gate_up probe failed");
+  require(info_dn.has_value() && info_dn->num_parts == 8 && info_dn->heads_per_part == 2 &&
+              std::fabs(info_dn->global_gain - 1024.0f) < 1e-5f,
+          "real RBA shard W_down probe failed");
+
+  auto verify_part_scales = [&](const std::string& key, int rows, int cols) {
+    const TensorView& tv = st.at(key);
+    const ByteSource bs = st.slice(tv);
+    const std::size_t head_bytes = tv.bytes / 2u;
+    std::vector<std::uint8_t> raw(head_bytes), ref(head_bytes), got(head_bytes);
+    if (bs.file) bs.file->read_cached(bs.offset_bytes, raw.data(), head_bytes);
+    else std::memcpy(raw.data(), bs.ptr(), head_bytes);
+
+    cpu_unswizzle_128x4(raw.data(), ref.data(), 256, rows, cols / 16);
+    Arena d_src, d_dst;
+    d_src.resize(head_bytes);
+    d_dst.resize(head_bytes);
+    CUDA_CHECK(cudaMemcpyAsync(d_src.at(0), raw.data(), head_bytes, cudaMemcpyHostToDevice, stream));
+    tela::magi2::ops::nvfp4_unswizzle_128x4(reinterpret_cast<const std::uint8_t*>(d_src.at(0)),
+                                            reinterpret_cast<std::uint8_t*>(d_dst.at(0)), 256, rows, cols / 16, stream);
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), d_dst.at(0), head_bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    require(std::memcmp(got.data(), ref.data(), head_bytes) == 0, "real RBA shard GPU unswizzle mismatch on " + key);
+    std::printf("REAL_RBA_SHARD %s head0 (%zu MiB): 0 byte mismatch (gain=%.1f)\n", key.c_str(),
+                head_bytes >> 20, info_gu->global_gain);
+  };
+  verify_part_scales(pfx + "W_gate_up.part_0.scales_swizzled", 4096, 512);
+  verify_part_scales(pfx + "W_down.part_0.scales_swizzled", 512, 2048);
+  std::printf("PASS real RBA-MAGI-2-NVFP4 shard parity!\n");
+}
+
 }  // namespace
 
-int main() {
-  return check::run("magi2_dit_weights_and_quantize_test", [] {
+int main(int argc, char** argv) {
+  return check::run("magi2_dit_weights_and_quantize_test", [&] {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
       std::printf("SKIP magi2_dit_weights_and_quantize_test: no CUDA device\n");
@@ -680,16 +1112,26 @@ int main() {
     }
     CUDA_CHECK(cudaSetDevice(0));
     gpu::Stream stream;
+    if (argc == 3 && std::string_view(argv[1]) == "--real-rba-shard-parity") {
+      run_real_rba_shard_parity(argv[2], stream);
+      return;
+    }
     const check::ScratchDir tmp("magi2_dit_weights_quant");
     const Config cfg = make_mini_config();
 
     const fs::path bf16_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_bf16", cfg, SynthKind::bf16);
     const fs::path w4a8_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_w4a8", cfg, SynthKind::asym_w4a8);
     const fs::path exl3_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_exl3", cfg, SynthKind::exl3_moe);
+    const fs::path comfy_nv_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_comfy_nvfp4", cfg, SynthKind::comfy_nvfp4);
+    const fs::path rba_nv_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_rba_nvfp4", cfg, SynthKind::rba_nvfp4);
+    const fs::path w4a4_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_convrot_w4a4", cfg, SynthKind::convrot_w4a4);
 
     test_tiers_spillover_rebudget_and_lifecycle(bf16_ckpt, stream);
     test_allquant_bindings(w4a8_ckpt, exl3_ckpt, stream);
     test_real_w4a8_shards_metadata();
     test_quantize_roundtrip_and_hessian(bf16_ckpt, cfg, tmp.dir, stream);
+    test_nvfp4_post_upload_gpu_ops(stream);
+    test_tier2_zero_ram_nvfp4_streaming(comfy_nv_ckpt, rba_nv_ckpt, stream);
+    test_convrot_w4a4_dense_and_moe_oracle(w4a4_ckpt, cfg, stream);
   });
 }

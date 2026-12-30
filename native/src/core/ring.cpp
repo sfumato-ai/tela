@@ -414,13 +414,15 @@ Pinned::~Pinned() noexcept {
   }
 }
 
-Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader)
+Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader,
+           PostUploadFn post_upload)
     : pieces_(pieces),
       uploader_(uploader),
       window_{static_cast<int>(pieces.copies.size()), slots, 0, 0},
       device_(device),
       compute_(compute),
-      pending_release_(pieces.copies.size(), 0) {
+      pending_release_(pieces.copies.size(), 0),
+      post_upload_(std::move(post_upload)) {
   if (slots < 1 || pieces.copies.empty() || pieces.slot_bytes == 0)
     throw std::invalid_argument("Ring: needs slots, pieces and a slot size");
   for (const auto& copies : pieces.copies)
@@ -529,6 +531,9 @@ void Ring::upload_piece(int piece) {
       }
     }
   }
+  if (post_upload_) {
+    post_upload_(piece, dst, pieces_.slot_bytes, copy_);
+  }
   copied_[static_cast<std::size_t>(piece)].record(copy_);
 }
 
@@ -587,10 +592,10 @@ void Ring::issue() {
       window_.next_issue();
     }
   } catch (...) {
-    if (uploader_) {
+    if (uploader_ || post_upload_) {
       gpu::drain_teardown(copy_);
       copy_dirty_ = false;
-      uploader_->release_staging();
+      if (uploader_) uploader_->release_staging();
     }
     throw;
   }

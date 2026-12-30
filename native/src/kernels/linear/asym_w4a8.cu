@@ -157,15 +157,42 @@ unpack_asym_w4a8_to_i8_kernel(const std::uint8_t* __restrict__ codes, const floa
       unpack_group16_to_i8x16(raw, cb, sr);
 }
 
+__device__ __forceinline__ std::uint32_t unpack_sym_i4_byte2_to_u32(std::uint32_t two_bytes) noexcept {
+  const std::uint32_t n0 = ((two_bytes & 0x0Fu) ^ 0x08u) - 8u;
+  const std::uint32_t n1 = (((two_bytes >> 4) & 0x0Fu) ^ 0x08u) - 8u;
+  const std::uint32_t n2 = (((two_bytes >> 8) & 0x0Fu) ^ 0x08u) - 8u;
+  const std::uint32_t n3 = (((two_bytes >> 12) & 0x0Fu) ^ 0x08u) - 8u;
+  return (n0 & 0xFFu) | ((n1 & 0xFFu) << 8) | ((n2 & 0xFFu) << 16) | ((n3 & 0xFFu) << 24);
+}
+
+__global__ void __launch_bounds__(k_unpack_threads, 4)
+unpack_convrot_w4a4_to_i8_kernel(const std::uint8_t* __restrict__ codes, std::int8_t* __restrict__ out_i8,
+                                 std::int64_t total_groups, int g16_per_row, int half_k) {
+  const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * k_unpack_threads + threadIdx.x;
+  if (idx >= total_groups) return;
+  const std::int64_t row = idx / g16_per_row;
+  const int g16 = static_cast<int>(idx - row * g16_per_row);
+  const uint2 raw = *reinterpret_cast<const uint2*>(codes + static_cast<std::size_t>(row) * half_k + (g16 << 3));
+  uint4 out{};
+  out.x = unpack_sym_i4_byte2_to_u32(raw.x & 0xFFFFu);
+  out.y = unpack_sym_i4_byte2_to_u32(raw.x >> 16);
+  out.z = unpack_sym_i4_byte2_to_u32(raw.y & 0xFFFFu);
+  out.w = unpack_sym_i4_byte2_to_u32(raw.y >> 16);
+  *reinterpret_cast<uint4*>(out_i8 + static_cast<std::size_t>(row) * (g16_per_row << 4) + (g16 << 4)) = out;
+}
+
 void validate_weight(const Weight& w, const char* tag) {
   TELA_CHECK(w.rows > 0 && w.cols > 0 && (w.cols % 32) == 0,
              std::string(tag) + ": rows must be positive and cols a positive multiple of 32");
-  TELA_CHECK(w.group_size > 0 && (w.group_size % 16) == 0 && (w.cols % w.group_size) == 0,
-             std::string(tag) + ": group_size must be a positive multiple of 16 dividing cols");
+  if (!w.is_sym_int4) {
+    TELA_CHECK(w.group_size > 0 && (w.group_size % 16) == 0 && (w.cols % w.group_size) == 0,
+               std::string(tag) + ": group_size must be a positive multiple of 16 dividing cols");
+  }
   TELA_CHECK(w.convrot_groupsize == 0 ||
                  (w.convrot_groupsize == convrot::k_group_size && (w.cols % convrot::k_group_size) == 0),
              std::string(tag) + ": convrot_groupsize must be 0 or 256 (dividing cols)");
-  TELA_CHECK(w.codes != nullptr && w.codebook != nullptr && w.s_channel != nullptr && w.s_rel != nullptr,
+  TELA_CHECK(w.codes != nullptr && w.s_channel != nullptr &&
+                 (w.is_sym_int4 || (w.codebook != nullptr && w.s_rel != nullptr)),
              std::string(tag) + ": null weight pointer");
   TELA_CHECK((reinterpret_cast<std::uintptr_t>(w.codes) & 7u) == 0u,
              std::string(tag) + ": codes must be 8-byte aligned");
@@ -203,6 +230,21 @@ void unpack_to_i8(const std::uint8_t* codes, const float* codebook, const std::u
     unpack_asym_w4a8_to_i8_kernel<false><<<grid, k_unpack_threads, 0, stream>>>(
         codes, codebook, s_rel, out_i8, total_groups, g16_per_row, half_k, s_rel_cols, group_size, 0);
   }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void unpack_sym_i4_to_i8(const std::uint8_t* codes, std::int8_t* out_i8, int total_rows, int cols,
+                         cudaStream_t stream) {
+  TELA_CHECK(total_rows >= 0 && cols > 0 && (cols % 32) == 0, "asym_w4a8::unpack_sym_i4_to_i8: invalid shape");
+  if (total_rows == 0) return;
+  TELA_CHECK(codes != nullptr && out_i8 != nullptr, "asym_w4a8::unpack_sym_i4_to_i8: null pointer");
+  TELA_CHECK((reinterpret_cast<std::uintptr_t>(codes) & 7u) == 0u && kernels::is_aligned16(out_i8),
+             "asym_w4a8::unpack_sym_i4_to_i8: codes must be 8B aligned and out_i8 16B aligned");
+  const int g16_per_row = cols >> 4;
+  const std::int64_t total_groups = static_cast<std::int64_t>(total_rows) * g16_per_row;
+  const unsigned grid = static_cast<unsigned>(tela::div_up(total_groups, static_cast<std::int64_t>(k_unpack_threads)));
+  unpack_convrot_w4a4_to_i8_kernel<<<grid, k_unpack_threads, 0, stream>>>(codes, out_i8, total_groups, g16_per_row,
+                                                                          cols >> 1);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -258,7 +300,11 @@ void multiply(const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y, 
   }
 
   auto* w_i8 = reinterpret_cast<std::int8_t*>(static_cast<std::uint8_t*>(workspace) + act_bytes);
-  unpack_to_i8(w.codes, w.codebook, w.s_rel, w_i8, w.rows, w.cols, w.group_size, 0, stream);
+  if (w.is_sym_int4) {
+    unpack_sym_i4_to_i8(w.codes, w_i8, w.rows, w.cols, stream);
+  } else {
+    unpack_to_i8(w.codes, w.codebook, w.s_rel, w_i8, w.rows, w.cols, w.group_size, 0, stream);
+  }
   multiply_i8_bf16(x_coded, w_i8, w.s_channel, w.rows, y, stream);
 }
 

@@ -75,8 +75,10 @@ linear::ext::Weight slice_ext_weight(const linear::ext::Weight& w, int row_off, 
     out.asym.rows = rows;
     if (w.asym.codes != nullptr) {
       out.asym.codes = w.asym.codes + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.asym.cols / 2);
-      out.asym.s_rel =
-          w.asym.s_rel + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.asym.cols / w.asym.group_size);
+      if (w.asym.s_rel != nullptr) {
+        out.asym.s_rel =
+            w.asym.s_rel + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.asym.cols / w.asym.group_size);
+      }
       out.asym.s_channel = w.asym.s_channel + static_cast<std::size_t>(row_off);
     }
     return out;
@@ -504,7 +506,9 @@ std::size_t Dit::ring_bytes() const noexcept {
   const Pieces& sp = weights_.stream_pieces();
   if (sp.copies.empty()) return 0u;
   const int slots = compute_ring_slots(weights_);
-  return checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+  const std::size_t slot_total = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+  const std::size_t post_scratch = checked::round_up(weights_.post_upload_scratch_bytes(), k_align);
+  return checked::add(checked::round_up(slot_total, k_align), post_scratch);
 }
 
 std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
@@ -1278,12 +1282,17 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
 
   const Pieces& sp = weights_.stream_pieces();
   const int slots = compute_ring_slots(weights_);
-  const std::size_t need_ring = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+  const std::size_t slot_total = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
+  const std::size_t post_off = checked::round_up(slot_total, k_align);
+  const std::size_t post_b = weights_.post_upload_scratch_bytes();
+  const std::size_t need_ring = checked::add(post_off, checked::round_up(post_b, k_align));
   TELA_CHECK(ring_arena_.capacity() >= need_ring, "magi2 dit: ring workspace undersized");
+  std::byte* post_scratch = (post_b > 0) ? (ring_arena_.at(0) + post_off) : nullptr;
 
   std::unique_ptr<Ring> ring;
   try {
-    ring = std::make_unique<Ring>(sp, slots, ring_arena_.at(0), stream, weights_.uploader());
+    ring = std::make_unique<Ring>(sp, slots, ring_arena_.at(0), stream, weights_.uploader(),
+                                  weights_.make_post_upload_fn(post_scratch, post_b));
     ring->prefetch();
     nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
     execute_forward(ctx, in, &ring, stream);
