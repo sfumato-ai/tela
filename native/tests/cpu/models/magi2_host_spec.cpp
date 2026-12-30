@@ -2,6 +2,7 @@
 #include "core/json.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "kernels/moe/types.h"
 #include "lora/types.h"
 #include "models/common/fit.h"
 #include "models/common/quant_meta.h"
@@ -1213,6 +1214,48 @@ void test_w3a8_config_and_stride_spec(const fs::path& dir) {
   std::printf("PASS magi2_host_spec: w3a8_int8 config validation + stride invariants ok\n");
 }
 
+void test_w4a8_tile_path_dispatch_matrix() {
+  using tela::kernels::moe::k_w4a8_m128_3stage_smem_bytes;
+  using tela::kernels::moe::k_w4a8_m128_tile_rows;
+  using tela::kernels::moe::k_w4a8_tile_path_count;
+  using tela::kernels::moe::pick_w4a8_tile_path;
+  using tela::kernels::moe::W4A8TilePath;
+
+  std::array<int, k_w4a8_tile_path_count> hit_count{};
+  const std::array<int, 4> ccs = {80, 86, 89, 120};
+  const std::array<std::size_t, 3> smems = {49152u, k_w4a8_m128_3stage_smem_bytes, 101376u};
+  const std::array<int, 7> avg_targets = {0, 32, 63, 64, 96, 128, 512};
+  constexpr int k_top_k = 8;
+  constexpr int k_experts = 256;
+
+  for (int cc : ccs) {
+    for (std::size_t smem : smems) {
+      for (int avg : avg_targets) {
+        const int tokens = (avg * k_experts) / k_top_k;
+        const W4A8TilePath got = pick_w4a8_tile_path(tokens, k_top_k, k_experts, cc, smem);
+        const bool want_m128 =
+            (cc >= 86 && smem >= k_w4a8_m128_3stage_smem_bytes && avg >= k_w4a8_m128_tile_rows / 2);
+        const W4A8TilePath expected = want_m128 ? W4A8TilePath::m128_3stage : W4A8TilePath::m64_2stage;
+        check::require(got == expected, "pick_w4a8_tile_path mismatch");
+        ++hit_count[static_cast<std::size_t>(got)];
+      }
+    }
+  }
+
+  // Degenerate / invalid counts must always fall back cleanly to m64_2stage without division by zero.
+  check::require(pick_w4a8_tile_path(0, 8, 256, 89, 101376u) == W4A8TilePath::m64_2stage, "tokens=0");
+  check::require(pick_w4a8_tile_path(-16, 8, 256, 89, 101376u) == W4A8TilePath::m64_2stage, "tokens<0");
+  check::require(pick_w4a8_tile_path(8192, 0, 256, 89, 101376u) == W4A8TilePath::m64_2stage, "top_k=0");
+  check::require(pick_w4a8_tile_path(8192, 8, 0, 89, 101376u) == W4A8TilePath::m64_2stage, "experts=0");
+  check::require(pick_w4a8_tile_path(8192, 8, 256, 89, k_w4a8_m128_3stage_smem_bytes - 1u) == W4A8TilePath::m64_2stage,
+                 "smem below threshold");
+
+  for (std::size_t i = 0; i < k_w4a8_tile_path_count; ++i) {
+    check::require(hit_count[i] > 0, "every W4A8TilePath enumerator must be exercised");
+  }
+  std::printf("PASS magi2_host_spec: pick_w4a8_tile_path matrix ok (m64=%d, m128=%d)\n", hit_count[0], hit_count[1]);
+}
+
 }  // namespace
 
 int main() {
@@ -1227,5 +1270,6 @@ int main() {
     test_sidecarless_2d_router_and_override(tmp.dir);
     test_ref2v_prep_multimodal_prompt_and_perm();
     test_w3a8_config_and_stride_spec(tmp.dir);
+    test_w4a8_tile_path_dispatch_matrix();
   });
 }

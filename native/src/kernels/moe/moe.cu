@@ -272,9 +272,14 @@ void wgemm_up_all_quant(const smoe::LaunchConfig& config, const AllQuantExpert& 
     case MoePath::bf16_tc:
       smoe::wgemm_gate_up(expert.seppia, x_u16, tokens, work, act_u16, config, stream);
       return;
-    case MoePath::asym_w4a8:
-      wgemm_up_asym_w4a8(expert.asym, x, tokens, work, act, workspace, ws_bytes, stream);
+    case MoePath::asym_w4a8: {
+      const std::size_t smem_optin =
+          config.smem_block_optin_bytes > 0 ? static_cast<std::size_t>(config.smem_block_optin_bytes) : 0u;
+      const W4A8TilePath tile_path =
+          pick_w4a8_tile_path(tokens, work.shape.top_k, work.shape.experts, config.cc, smem_optin);
+      wgemm_up_asym_w4a8(expert.asym, x, tokens, work, act, workspace, ws_bytes, stream, tile_path);
       return;
+    }
   }
 }
 
@@ -328,9 +333,14 @@ void wgemm_down_all_quant(const smoe::LaunchConfig& config, const AllQuantExpert
     case MoePath::bf16_tc:
       smoe::wgemm_down(expert.seppia, act_u16, tokens, work, down_u16, config, stream);
       return;
-    case MoePath::asym_w4a8:
-      wgemm_down_asym_w4a8(expert.asym, act, tokens, work, down, workspace, ws_bytes, stream);
+    case MoePath::asym_w4a8: {
+      const std::size_t smem_optin =
+          config.smem_block_optin_bytes > 0 ? static_cast<std::size_t>(config.smem_block_optin_bytes) : 0u;
+      const W4A8TilePath tile_path =
+          pick_w4a8_tile_path(tokens, work.shape.top_k, work.shape.experts, config.cc, smem_optin);
+      wgemm_down_asym_w4a8(expert.asym, act, tokens, work, down, workspace, ws_bytes, stream, tile_path);
       return;
+    }
   }
 }
 

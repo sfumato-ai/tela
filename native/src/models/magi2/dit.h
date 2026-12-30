@@ -78,6 +78,7 @@ struct GraphKey {
   std::uintptr_t audio_out_ptr = 0;
   std::uintptr_t scratch_ptr = 0;
   std::size_t scratch_bytes = 0;
+  int moe_token_chunk = 0;
   std::uintptr_t stream_ptr = 0;
 
   bool operator==(const GraphKey&) const noexcept = default;
@@ -152,6 +153,7 @@ class Dit {
   void release_arenas() noexcept;
   void ensure_sigma_slot();
   void ensure_spark_perm(int sparse_rows, cudaStream_t stream);
+  int compute_moe_token_chunk(int total_rows) const noexcept;
   GraphKey make_graph_key(const ForwardInput& in, cudaStream_t stream) const noexcept;
   void execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream) const;
 
@@ -173,6 +175,7 @@ class Dit {
   Arena spark_perm_arena_;
   int spark_perm_rows_ = 0;
   int ring_slots_ = 0;
+  int moe_token_chunk_ = 8192;
   std::unique_ptr<Ring> ring_;
   std::optional<RingKey> ring_key_;
   std::vector<LayerLoras> layer_loras_;

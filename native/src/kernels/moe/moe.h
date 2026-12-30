@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 
 namespace tela::kernels::moe {
@@ -214,19 +215,23 @@ void unpack_down_asym_w4a8(const AsymW4A8Expert& expert, const seppia::weights::
 
 void wgemm_up_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::int8_t* w13_i8, const __nv_bfloat16* x,
                                     int tokens, const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* act,
-                                    void* act_workspace, std::size_t act_workspace_bytes, cudaStream_t stream);
+                                    void* act_workspace, std::size_t act_workspace_bytes, cudaStream_t stream,
+                                    std::optional<W4A8TilePath> tile_path = std::nullopt);
 
 void wgemm_down_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::int8_t* w2_i8, const __nv_bfloat16* act,
                                       int tokens, const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* down,
-                                      void* act_workspace, std::size_t act_workspace_bytes, cudaStream_t stream);
+                                      void* act_workspace, std::size_t act_workspace_bytes, cudaStream_t stream,
+                                      std::optional<W4A8TilePath> tile_path = std::nullopt);
 
 void wgemm_up_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* x, int tokens,
                         const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* act, void* workspace,
-                        std::size_t workspace_bytes, cudaStream_t stream);
+                        std::size_t workspace_bytes, cudaStream_t stream,
+                        std::optional<W4A8TilePath> tile_path = std::nullopt);
 
 void wgemm_down_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* act, int tokens,
                           const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* down, void* workspace,
-                          std::size_t workspace_bytes, cudaStream_t stream);
+                          std::size_t workspace_bytes, cudaStream_t stream,
+                          std::optional<W4A8TilePath> tile_path = std::nullopt);
 
 void wgemm_up_all_quant(const seppia::kernels::moe::LaunchConfig& config, const AllQuantExpert& expert,
                         const __nv_bfloat16* x, int tokens, const seppia::kernels::moe::RouteWork& work,
