@@ -5,6 +5,7 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 #include "output_name.h"
 #include "preview.h"
 #include "spec/shots.h"

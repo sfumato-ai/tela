@@ -10,6 +10,7 @@
 #include "serve/http.h"
 #include "serve_cuda.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 
 #include <nlohmann/json.hpp>
 

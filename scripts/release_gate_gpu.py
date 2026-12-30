@@ -438,11 +438,12 @@ def _file_sha256(path: Path | None) -> str:
 
 
 def _read_tela_version() -> str:
-    hdr = ROOT / "native" / "include" / "tela" / "engine.h"
-    if hdr.is_file():
-        m = re.search(r'#define\s+TELA_VERSION\s+"([^"]+)"', hdr.read_text(encoding="utf-8", errors="replace"))
-        if m:
-            return m.group(1)
+    for name in ("version.h", "engine.h"):
+        hdr = ROOT / "native" / "include" / "tela" / name
+        if hdr.is_file():
+            m = re.search(r'#define\s+TELA_VERSION\s+"([^"]+)"', hdr.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                return m.group(1)
     return "unknown"
 
 

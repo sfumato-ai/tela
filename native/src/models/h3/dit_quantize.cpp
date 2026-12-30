@@ -1,6 +1,7 @@
 #include "models/common/quantize.h"
 #include "models/h3/dit_weights_internal.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 
 #include "core/capacity.h"
 #include "core/log.h"

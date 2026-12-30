@@ -2,6 +2,7 @@
 
 #include "core/perf.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 
 #include <algorithm>
 #include <bit>

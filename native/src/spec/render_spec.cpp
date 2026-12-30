@@ -4,6 +4,7 @@
 #include "core/checked.h"
 #include "core/safetensors.h"
 #include "gpu/memory_plan.h"
+#include "tela/version.h"
 
 #include <algorithm>
 #include <array>

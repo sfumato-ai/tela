@@ -2,6 +2,7 @@
 
 #include "core/os.h"
 #include "tela/engine.h"
+#include "tela/version.h"
 
 #include <format>
 #include <string_view>

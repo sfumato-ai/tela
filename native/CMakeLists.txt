@@ -32,6 +32,10 @@ if(TELA_ENABLE_CUDA)
   enable_language(CUDA)
 endif()
 
+# Isolate internal TUs from TELA_VERSION bumps so sccache stays ~97% warm;
+# external SDK consumers including <tela/engine.h> still receive TELA_VERSION.
+add_compile_definitions(TELA_NO_VERSION_INCLUDE)
+
 option(TELA_TESTS "Build the tests" ON)
 option(TELA_ROOFLINE_BENCH "Build GPU roofline benchmark CLI" ON)
 option(TELA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on tela targets" OFF)
@@ -879,9 +883,9 @@ if(TELA_TESTS)
   target_include_directories(test_c_abi_layout_c11 PRIVATE ${PROJECT_SOURCE_DIR}/include)
   set_target_properties(test_c_abi_layout_c11 PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
   if(MSVC)
-    target_compile_options(test_c_abi_layout_c11 PRIVATE /TC /W4 /WX)
+    target_compile_options(test_c_abi_layout_c11 PRIVATE /TC /W4 /WX /UTELA_NO_VERSION_INCLUDE)
   else()
-    target_compile_options(test_c_abi_layout_c11 PRIVATE -Wall -Wextra -Werror -pedantic)
+    target_compile_options(test_c_abi_layout_c11 PRIVATE -Wall -Wextra -Werror -pedantic -UTELA_NO_VERSION_INCLUDE)
   endif()
   add_dependencies(tela_cpu_tests test_c_abi_layout_c11)
   add_test(NAME c_abi_layout_c11 COMMAND test_c_abi_layout_c11)
