@@ -272,7 +272,7 @@ struct MiniCheckpointBuilder {
 
 enum class SynthKind : std::uint8_t { bf16, asym_w4a8, exl3_moe, comfy_nvfp4, rba_nvfp4, convrot_w4a4 };
 
-fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind kind) {
+fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind kind, int rba_parts = 1) {
   MiniCheckpointBuilder b;
   const int mhc = c.mhc_dim();
   b.add_f32("pre_adapter.video_embedder.weight", {mhc, c.video_in_channels}, 0.25f);
@@ -335,9 +335,10 @@ fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind k
         b.add_comfy_nvfp4(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head());
         b.add_comfy_nvfp4(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate);
       } else if (kind == SynthKind::rba_nvfp4) {
-        b.add_rba_nvfp4_moe(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 1, 2 * c.expert_intermediate,
+        b.add_rba_nvfp4_moe(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), rba_parts, 2 * c.expert_intermediate,
                             c.moe_d_head());
-        b.add_rba_nvfp4_moe(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), 1, c.moe_d_head(), c.expert_intermediate);
+        b.add_rba_nvfp4_moe(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), rba_parts, c.moe_d_head(),
+                            c.expert_intermediate);
       } else if (kind == SynthKind::convrot_w4a4) {
         b.add_convrot_w4a4(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate,
                            c.moe_d_head());
@@ -1049,17 +1050,88 @@ void test_convrot_w4a4_dense_and_moe_oracle(const fs::path& ckpt, const Config& 
                                                  reinterpret_cast<const __nv_bfloat16*>(d_act.at(0)), tok, work,
                                                  reinterpret_cast<__nv_bfloat16*>(d_down.at(0)), d_mws.at(0), dn_act_b,
                                                  stream);
-  std::vector<std::uint16_t> h_down(std::size_t(tok) * shape.top_k * shape.hidden);
+  const int pairs = tok * shape.top_k;
+  Arena d_mxrot, d_act_ref, d_act_ref_rot;
+  d_mxrot.resize(h_mx.size() * 2u);
+  d_act_ref.resize(std::size_t(pairs) * std::size_t(shape.inter) * 2u);
+  d_act_ref_rot.resize(std::size_t(pairs) * std::size_t(shape.inter) * 2u);
+  linear::convrot::apply_256(reinterpret_cast<const __nv_bfloat16*>(d_mx.at(0)),
+                             reinterpret_cast<__nv_bfloat16*>(d_mxrot.at(0)), tok, shape.hidden, stream);
+
+  std::vector<std::uint16_t> h_down(std::size_t(pairs) * shape.hidden);
+  std::vector<std::uint16_t> h_mxrot(h_mx.size());
+  std::vector<std::int32_t> h_idx(static_cast<std::size_t>(pairs));
+  std::vector<std::int8_t> h_w13_i8(std::size_t(shape.experts) * 2u * shape.inter * shape.hidden);
+  std::vector<float> h_w13_sc(std::size_t(shape.experts) * 2u * shape.inter);
+  std::vector<std::int8_t> h_w2_i8(std::size_t(shape.experts) * shape.hidden * shape.inter);
+  std::vector<float> h_w2_sc(std::size_t(shape.experts) * shape.hidden);
   CUDA_CHECK(cudaMemcpyAsync(h_down.data(), d_down.at(0), h_down.size() * 2u, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpyAsync(h_mxrot.data(), d_mxrot.at(0), h_mxrot.size() * 2u, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpyAsync(h_idx.data(), d_idx.at(0), h_idx.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                             stream));
+  CUDA_CHECK(cudaMemcpyAsync(h_w13_i8.data(), d_w13_i8.at(0), h_w13_i8.size(), cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpyAsync(h_w13_sc.data(), mh.expert.asym.w13_s_channel, h_w13_sc.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpyAsync(h_w2_i8.data(), d_w2_i8.at(0), h_w2_i8.size(), cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpyAsync(h_w2_sc.data(), mh.expert.asym.w2_s_channel, h_w2_sc.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
-  double l2 = 0.0;
-  for (std::uint16_t b : h_down) {
-    const float v = bf16::to_f32(b);
-    require(std::isfinite(v), "convrot_w4a4 MoE output non-finite");
-    l2 += double(v) * double(v);
+
+  std::vector<std::uint16_t> h_act_ref(std::size_t(pairs) * shape.inter);
+  for (int t = 0; t < tok; ++t) {
+    for (int k = 0; k < shape.top_k; ++k) {
+      const int pair = t * shape.top_k + k;
+      const int e = h_idx[static_cast<std::size_t>(pair)];
+      const std::size_t w13_e = std::size_t(e) * 2u * shape.inter * shape.hidden;
+      const std::size_t sc13_e = std::size_t(e) * 2u * shape.inter;
+      for (int j = 0; j < shape.inter; ++j) {
+        double acc_g = 0.0, acc_u = 0.0;
+        const std::size_t g_row = w13_e + std::size_t(j) * shape.hidden;
+        const std::size_t u_row = w13_e + std::size_t(shape.inter + j) * shape.hidden;
+        for (int c = 0; c < shape.hidden; ++c) {
+          const double xv = double(bf16::to_f32(h_mxrot[std::size_t(t) * shape.hidden + c]));
+          acc_g += xv * double(h_w13_i8[g_row + c]);
+          acc_u += xv * double(h_w13_i8[u_row + c]);
+        }
+        const double gate = std::min(acc_g * double(h_w13_sc[sc13_e + j]), 7.0);
+        const double up = std::clamp(acc_u * double(h_w13_sc[sc13_e + shape.inter + j]), -7.0, 7.0);
+        const double xg = 1.702 * gate;
+        const double sig = (xg < -50.0) ? 0.0 : (1.0 / (1.0 + std::exp(-xg)));
+        h_act_ref[std::size_t(pair) * shape.inter + j] = bf16::from_f32(static_cast<float>((gate * sig) * (up + 1.0)));
+      }
+    }
   }
-  require(l2 > 1e-6, "convrot_w4a4 MoE output unexpectedly zero");
-  std::printf("PASS convrot_w4a4 unpack + dense (cos=%.6f) + MoE INT8 TC ok\n", cos);
+  CUDA_CHECK(cudaMemcpyAsync(d_act_ref.at(0), h_act_ref.data(), h_act_ref.size() * 2u, cudaMemcpyHostToDevice, stream));
+  linear::convrot::apply_256(reinterpret_cast<const __nv_bfloat16*>(d_act_ref.at(0)),
+                             reinterpret_cast<__nv_bfloat16*>(d_act_ref_rot.at(0)), pairs, shape.inter, stream);
+  std::vector<std::uint16_t> h_act_ref_rot(h_act_ref.size());
+  CUDA_CHECK(cudaMemcpyAsync(h_act_ref_rot.data(), d_act_ref_rot.at(0), h_act_ref_rot.size() * 2u,
+                             cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  double moe_dot = 0.0, moe_ng = 0.0, moe_nr = 0.0;
+  for (int pair = 0; pair < pairs; ++pair) {
+    const int e = h_idx[static_cast<std::size_t>(pair)];
+    const std::size_t w2_e = std::size_t(e) * shape.hidden * shape.inter;
+    const std::size_t sc2_e = std::size_t(e) * shape.hidden;
+    for (int h = 0; h < shape.hidden; ++h) {
+      double acc = 0.0;
+      const std::size_t row_off = w2_e + std::size_t(h) * shape.inter;
+      for (int j = 0; j < shape.inter; ++j) {
+        acc += double(bf16::to_f32(h_act_ref_rot[std::size_t(pair) * shape.inter + j])) * double(h_w2_i8[row_off + j]);
+      }
+      const double ref = acc * double(h_w2_sc[sc2_e + h]);
+      const double got = double(bf16::to_f32(h_down[std::size_t(pair) * shape.hidden + h]));
+      require(std::isfinite(got), "convrot_w4a4 MoE output non-finite");
+      moe_dot += got * ref;
+      moe_ng += got * got;
+      moe_nr += ref * ref;
+    }
+  }
+  require(moe_ng > 1e-6 && moe_nr > 1e-6, "convrot_w4a4 MoE output unexpectedly zero");
+  const double moe_cos = moe_dot / std::sqrt(moe_ng * moe_nr);
+  require(moe_cos >= 0.999, "convrot_w4a4 MoE FP64 oracle cosine too low: " + std::to_string(moe_cos));
+  std::printf("PASS convrot_w4a4 unpack + dense (cos=%.6f) + MoE INT8 TC (cos=%.6f) ok\n", cos, moe_cos);
   w.release_all();
 }
 
@@ -1123,7 +1195,11 @@ int main(int argc, char** argv) {
     const fs::path w4a8_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_w4a8", cfg, SynthKind::asym_w4a8);
     const fs::path exl3_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_exl3", cfg, SynthKind::exl3_moe);
     const fs::path comfy_nv_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_comfy_nvfp4", cfg, SynthKind::comfy_nvfp4);
-    const fs::path rba_nv_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_rba_nvfp4", cfg, SynthKind::rba_nvfp4);
+    Config cfg_rba = cfg;
+    cfg_rba.moe_heads = 4;
+    cfg_rba.split_merge_intermediate = 4 * cfg.moe_d_head();
+    validate(cfg_rba);
+    const fs::path rba_nv_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_rba_nvfp4", cfg_rba, SynthKind::rba_nvfp4, 2);
     const fs::path w4a4_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_convrot_w4a4", cfg, SynthKind::convrot_w4a4);
 
     test_tiers_spillover_rebudget_and_lifecycle(bf16_ckpt, stream);

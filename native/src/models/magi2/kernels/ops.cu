@@ -1061,7 +1061,7 @@ void euler_step_f32(float* x, const float* v, float dt, std::size_t count, cudaS
 void nvfp4_swap_nibbles_inplace(std::uint8_t* data, std::size_t bytes, cudaStream_t stream) {
   if (bytes == 0) return;
   TELA_CHECK(data != nullptr, "magi2::ops::nvfp4_swap_nibbles_inplace: null pointer");
-  if ((reinterpret_cast<std::uintptr_t>(data) & 15u) == 0u && (bytes & 15u) == 0u) {
+  if (is_aligned16(data) && (bytes & 15u) == 0u) {
     const std::size_t vecs = bytes >> 4;
     nvfp4_swap_nibbles_u4_kernel<<<blocks_for(vecs, k_block), k_block, 0, stream>>>(reinterpret_cast<uint4*>(data),
                                                                                     vecs);

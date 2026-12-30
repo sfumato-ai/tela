@@ -169,6 +169,19 @@ int min_ring_slots(const DitWeights& weights) noexcept {
   return std::min(slots, static_cast<int>(sp.copies.size()));
 }
 
+constexpr std::size_t sat_round_up(std::size_t bytes, std::size_t align) noexcept {
+  const std::size_t rem = bytes % align;
+  return rem == 0u ? bytes : vram::sat_add(bytes, align - rem);
+}
+
+std::size_t ring_arena_bytes_sat(std::size_t slot_bytes, int slots, std::size_t post_scratch_bytes) noexcept {
+  const std::size_t s = slots > 0 ? static_cast<std::size_t>(slots) : 0u;
+  const std::size_t slot_total = (s > 0u && slot_bytes > std::numeric_limits<std::size_t>::max() / s)
+                                     ? std::numeric_limits<std::size_t>::max()
+                                     : (slot_bytes * s);
+  return vram::sat_add(sat_round_up(slot_total, k_align), sat_round_up(post_scratch_bytes, k_align));
+}
+
 std::size_t ring_arena_bytes(std::size_t slot_bytes, int slots, std::size_t post_scratch_bytes) {
   const std::size_t slot_total = checked::mul(slot_bytes, static_cast<std::size_t>(slots));
   return checked::add(checked::round_up(slot_total, k_align), checked::round_up(post_scratch_bytes, k_align));
@@ -191,7 +204,7 @@ int compute_ring_slots(const DitWeights& weights, int device, std::size_t scratc
     const std::size_t ledger_avail = vram::sat_sub(*dev_acct->account.cap_bytes, ledger_used);
     free_bytes = std::min(free_bytes, ledger_avail);
   }
-  const std::size_t post_b = checked::round_up(weights.post_upload_scratch_bytes(), k_align);
+  const std::size_t post_b = sat_round_up(weights.post_upload_scratch_bytes(), k_align);
   const std::size_t avail = vram::sat_add(free_bytes, ring_cap);
   const std::size_t reserve = vram::sat_add(vram::sat_add(scratch_growth, k_ring_headroom_bytes), post_b);
   std::size_t usable_for_ring = vram::sat_sub(avail, reserve);
@@ -635,7 +648,7 @@ std::size_t Dit::ring_bytes() const noexcept {
   if (sp.copies.empty() || sp.slot_bytes == 0u) return 0u;
   const int slots =
       (ring_slots_ > 0) ? ring_slots_ : compute_ring_slots(weights_, device_, 0u, ring_arena_.capacity());
-  return ring_arena_bytes(sp.slot_bytes, slots, weights_.post_upload_scratch_bytes());
+  return ring_arena_bytes_sat(sp.slot_bytes, slots, weights_.post_upload_scratch_bytes());
 }
 
 std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
@@ -1486,8 +1499,6 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   const std::size_t post_b = weights_.post_upload_scratch_bytes();
   const std::size_t need_ring = checked::add(post_off, checked::round_up(post_b, k_align));
   TELA_CHECK(ring_arena_.capacity() >= need_ring, "magi2 dit: ring workspace undersized");
-  std::byte* post_scratch = (post_b > 0) ? (ring_arena_.at(0) + post_off) : nullptr;
-  auto post_fn = weights_.make_post_upload_fn(post_scratch, post_b);
 
   RingKey rkey{};
   rkey.pieces_ptr = reinterpret_cast<std::uintptr_t>(&sp);
@@ -1499,12 +1510,14 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   rkey.uploader_ptr = reinterpret_cast<std::uintptr_t>(weights_.uploader());
   rkey.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
   rkey.post_scratch_bytes = post_b;
-  rkey.has_post_upload = static_cast<bool>(post_fn);
+  rkey.has_post_upload = weights_.has_post_upload();
   try {
     if (ring_ && ring_key_.has_value() && *ring_key_ == rkey) {
       ring_->reset(stream);
     } else {
       clear_ring();
+      std::byte* post_scratch = (post_b > 0) ? (ring_arena_.at(0) + post_off) : nullptr;
+      auto post_fn = weights_.make_post_upload_fn(post_scratch, post_b);
       ring_ = std::make_unique<Ring>(sp, slots, ring_arena_.at(0), stream, weights_.uploader(), std::move(post_fn));
       ring_key_ = rkey;
     }

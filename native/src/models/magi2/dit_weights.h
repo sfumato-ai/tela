@@ -142,7 +142,7 @@ class DitWeights {
   const std::byte* resident_ptr(int piece) const noexcept;
   const Pieces& stream_pieces() const noexcept { return stream_pieces_; }
   std::size_t post_upload_scratch_bytes() const noexcept { return post_upload_scratch_bytes_; }
-  bool has_post_upload() const noexcept;
+  bool has_post_upload() const noexcept { return has_post_upload_; }
   PostUploadFn make_post_upload_fn(std::byte* scratch_dev, std::size_t scratch_bytes) const;
   int stream_index(int piece) const noexcept;
   PinnedUploader* uploader() const noexcept { return uploader_.get(); }
@@ -175,6 +175,7 @@ class DitWeights {
   std::uint64_t weights_hash_ = 0;
   std::uint64_t tier_layout_hash_ = 0;
   bool tier1_partial_pin_ = false;
+  bool has_post_upload_ = false;
 
   void build_layout();
   void realize_tiers(std::optional<std::size_t> explicit_vram_budget, cudaStream_t stream);

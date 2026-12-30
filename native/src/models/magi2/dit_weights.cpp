@@ -367,8 +367,8 @@ DenseSlot add_dense_st(const Safetensors& st, std::string_view stem, int rows, i
                "magi2 weights: convrot_w4a4 expected I8/U8 codes for " + wkey);
     TELA_CHECK(w.shape[0] == rows && w.shape[1] * 2 == cols && (cols % linear::convrot::k_group_size) == 0,
                "magi2 weights: convrot_w4a4 shape mismatch for " + wkey);
-    TELA_CHECK(spec->convrot_groupsize == linear::convrot::k_group_size,
-               "magi2 weights: convrot_w4a4 requires convrot_groupsize=256 for " + base);
+    TELA_CHECK(spec->convrot.value_or(true) && spec->convrot_groupsize == linear::convrot::k_group_size,
+               "magi2 weights: convrot_w4a4 requires convrot=true and convrot_groupsize=256 for " + base);
     const TensorView& sc = st.at(base + ".weight_scale");
     std::size_t sc_elems = 1;
     for (std::int64_t d : sc.shape) sc_elems = checked::mul(sc_elems, static_cast<std::size_t>(d));
@@ -391,6 +391,10 @@ DenseSlot add_dense_st(const Safetensors& st, std::string_view stem, int rows, i
     TELA_CHECK(w.dtype == Dtype::i8 || w.dtype == Dtype::u8,
                "magi2 weights: asym_w4a8 expected I8/U8 codes for " + wkey);
     TELA_CHECK(w.shape[0] == rows && w.shape[1] * 2 == cols, "magi2 weights: asym_w4a8 shape mismatch for " + wkey);
+    if (spec && spec->format == "asym_w4a8_int8") {
+      TELA_CHECK(spec->convrot.value_or(true) && spec->convrot_groupsize == linear::convrot::k_group_size,
+                 "magi2 weights: asym_w4a8_int8 requires convrot=true and convrot_groupsize=256 for " + base);
+    }
     const int gs = (spec && spec->group_size > 0) ? spec->group_size : linear::asym_w4a8::k_default_group_size;
     const int cg = (spec && spec->convrot.value_or(spec->convrot_groupsize > 0)) ? spec->convrot_groupsize : 0;
     const TensorView& cb = st.at(base + ".weight_codebook");
@@ -636,8 +640,8 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
                "magi2 weights: MoE convrot_w4a4 expected I8/U8 codes for " + wkey);
     TELA_CHECK(w.shape[1] == rows && w.shape[2] * 2 == cols && (cols % linear::convrot::k_group_size) == 0,
                "magi2 weights: MoE convrot_w4a4 shape mismatch for " + wkey);
-    TELA_CHECK(spec->convrot_groupsize == linear::convrot::k_group_size,
-               "magi2 weights: MoE convrot_w4a4 requires convrot_groupsize=256 for " + base);
+    TELA_CHECK(spec->convrot.value_or(true) && spec->convrot_groupsize == linear::convrot::k_group_size,
+               "magi2 weights: MoE convrot_w4a4 requires convrot=true and convrot_groupsize=256 for " + base);
     const TensorView& sc = st.at(base + ".weight_scale");
     TELA_CHECK(is_float_dtype(sc.dtype) && sc.shape.size() == 2 && sc.shape[0] == total_experts && sc.shape[1] == rows,
                "magi2 weights: MoE convrot_w4a4 weight_scale shape mismatch for " + base);
@@ -661,6 +665,10 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
     TELA_CHECK(w.dtype == Dtype::i8 || w.dtype == Dtype::u8,
                "magi2 weights: MoE asym_w4a8 expected I8/U8 codes for " + wkey);
     TELA_CHECK(w.shape[1] == rows && w.shape[2] * 2 == cols, "magi2 weights: MoE asym_w4a8 shape mismatch for " + wkey);
+    if (spec && spec->format == "asym_w4a8_int8") {
+      TELA_CHECK(spec->convrot.value_or(true) && spec->convrot_groupsize == linear::convrot::k_group_size,
+                 "magi2 weights: MoE asym_w4a8_int8 requires convrot=true and convrot_groupsize=256 for " + base);
+    }
     const int gs = (spec && spec->group_size > 0) ? spec->group_size : linear::asym_w4a8::k_default_group_size;
     const int cg = (spec && spec->convrot.value_or(spec->convrot_groupsize > 0)) ? spec->convrot_groupsize : 0;
     const TensorView& cb = st.at(base + ".weight_codebook");
@@ -960,7 +968,7 @@ linear::ext::Weight bind_dense_slot(const DenseSlot& slot, const std::byte* base
 }
 
 MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2, const std::byte* w13_base,
-                              const std::byte* w2_base) noexcept {
+                              const std::byte* w2_base) {
   MoeHeadWeights out{};
   out.w13_convrot_groupsize = w13.convrot_groupsize;
   out.w2_convrot_groupsize = w2.convrot_groupsize;
@@ -1005,6 +1013,10 @@ MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2,
       aq.asym.convrot_groupsize = w2.convrot_groupsize;
       aq.asym.codebook_per_expert = false;
       aq.asym.gate_up = sw::GateUpLayout::split;
+    } else {
+      TELA_CHECK(w13.convrot_groupsize == w2.convrot_groupsize,
+                 "magi2 weights: hybrid MoE w13/w2 convrot_groupsize mismatch");
+      if (w2.group_size > 0 && aq.asym.group_size == 0) aq.asym.group_size = w2.group_size;
     }
   } else {
     aq.seppia.w2 = w2_base + w2.data_offset;
@@ -1406,6 +1418,7 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
   }
 
   bool needs_uploader = false;
+  has_post_upload_ = false;
   std::size_t max_stream_bytes = 0;
   for (std::size_t i = 0; i < pieces.size(); ++i) {
     const core::PiecePlacement& pl = plan_.pieces[i];
@@ -1420,6 +1433,7 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
     } else {
       needs_uploader = true;
       stream_pieces_.copies.push_back(build_tier2_copies(static_cast<int>(i), sidx));
+      if (!impl_->stream_post_ops[static_cast<std::size_t>(sidx)].empty()) has_post_upload_ = true;
     }
   }
   stream_pieces_.slot_bytes = max_stream_bytes;
@@ -1481,6 +1495,7 @@ void DitWeights::release_all() noexcept {
   stream_indices_.clear();
   plan_ = {};
   tier1_partial_pin_ = false;
+  has_post_upload_ = false;
   tier_layout_hash_ = 0;
 }
 
@@ -1544,16 +1559,8 @@ std::size_t DitWeights::tier1_pinned_bytes() const noexcept {
   return total;
 }
 
-bool DitWeights::has_post_upload() const noexcept {
-  if (!impl_) return false;
-  for (const auto& ops : impl_->stream_post_ops) {
-    if (!ops.empty()) return true;
-  }
-  return false;
-}
-
 PostUploadFn DitWeights::make_post_upload_fn(std::byte* scratch_dev, std::size_t scratch_bytes) const {
-  if (!has_post_upload()) return {};
+  if (!has_post_upload_) return {};
   TELA_CHECK(scratch_bytes >= post_upload_scratch_bytes_,
              "magi2 weights: Ring post-upload scratch buffer undersized");
   TELA_CHECK(post_upload_scratch_bytes_ == 0u || scratch_dev != nullptr,

@@ -218,6 +218,9 @@ void unpack_to_i8(const std::uint8_t* codes, const float* codebook, const std::u
              "asym_w4a8::unpack_to_i8: null pointer");
   TELA_CHECK((reinterpret_cast<std::uintptr_t>(codes) & 7u) == 0u && kernels::is_aligned16(out_i8),
              "asym_w4a8::unpack_to_i8: codes must be 8B aligned and out_i8 16B aligned");
+  const std::size_t in_bytes = static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols >> 1);
+  const std::size_t out_bytes = static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
+  TELA_CHECK(!tela::overlaps(out_i8, out_bytes, codes, in_bytes), "asym_w4a8::unpack_to_i8: out_i8 overlaps codes");
   const int g16_per_row = cols >> 4;
   const std::int64_t total_groups = static_cast<std::int64_t>(total_rows) * g16_per_row;
   const unsigned grid = static_cast<unsigned>(tela::div_up(total_groups, static_cast<std::int64_t>(k_unpack_threads)));
@@ -240,6 +243,10 @@ void unpack_sym_i4_to_i8(const std::uint8_t* codes, std::int8_t* out_i8, int tot
   TELA_CHECK(codes != nullptr && out_i8 != nullptr, "asym_w4a8::unpack_sym_i4_to_i8: null pointer");
   TELA_CHECK((reinterpret_cast<std::uintptr_t>(codes) & 7u) == 0u && kernels::is_aligned16(out_i8),
              "asym_w4a8::unpack_sym_i4_to_i8: codes must be 8B aligned and out_i8 16B aligned");
+  const std::size_t in_bytes = static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols >> 1);
+  const std::size_t out_bytes = static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
+  TELA_CHECK(!tela::overlaps(out_i8, out_bytes, codes, in_bytes),
+             "asym_w4a8::unpack_sym_i4_to_i8: out_i8 overlaps codes");
   const int g16_per_row = cols >> 4;
   const std::int64_t total_groups = static_cast<std::int64_t>(total_rows) * g16_per_row;
   const unsigned grid = static_cast<unsigned>(tela::div_up(total_groups, static_cast<std::int64_t>(k_unpack_threads)));

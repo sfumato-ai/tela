@@ -1144,13 +1144,15 @@ void test_rba_nvfp4_and_convrot_w4a4_config(const fs::path& dir) {
                        std::abs(info->global_gain - 2048.0f) < 1e-5f,
                    "probe_partitioned_nvfp4_moe metadata mismatch");
 
-    // Corrupt gain metadata must fail closed.
-    const fs::path p_bad_gain = dir / "rba_bad_gain.safetensors";
-    const std::array<std::pair<std::string, std::string>, 1> bad_meta = {{{"gain", "-5.0"}}};
-    write_min_magi2_st(p_bad_gain, extra, bad_meta);
-    const Safetensors st_bg(p_bad_gain);
-    check::require(!check::error_of([&] { (void)m2::Config::load(st_bg); }).empty(),
-                   "negative RBA gain must be rejected");
+    // Corrupt gain metadata must fail closed (negative, float-overflow, reciprocal-overflow).
+    for (const char* bad_gain : {"-5.0", "1e100", "1e-45"}) {
+      const fs::path p_bad_gain = dir / (std::string("rba_bad_gain_") + bad_gain + ".safetensors");
+      const std::array<std::pair<std::string, std::string>, 1> bad_meta = {{{"gain", bad_gain}}};
+      write_min_magi2_st(p_bad_gain, extra, bad_meta);
+      const Safetensors st_bg(p_bad_gain);
+      check::require(!check::error_of([&] { (void)m2::Config::load(st_bg); }).empty(),
+                     std::string("invalid RBA gain must be rejected: ") + bad_gain);
+    }
 
     // Missing part_1 must fail closed.
     std::vector<std::pair<std::string, TensorView>> missing_p1(extra.begin(), extra.begin() + 3);
@@ -1217,6 +1219,21 @@ void test_rba_nvfp4_and_convrot_w4a4_config(const fs::path& dir) {
     const Safetensors st_bad(p_bad);
     check::require(!check::error_of([&] { (void)m2::Config::load(st_bad); }).empty(),
                    "convrot_w4a4 with convrot=false must be rejected");
+
+    // Reject convrot=false on a non-l0_qkv dense layer (linear_proj) for both convrot_w4a4 and asym_w4a8_int8.
+    for (const char* bad_proj_cq : {R"({"format":"convrot_w4a4","convrot":false,"convrot_groupsize":256})",
+                                    R"({"format":"asym_w4a8_int8","convrot":false,"convrot_groupsize":256})"}) {
+      const std::string cq_str(bad_proj_cq);
+      auto proj_extra = extra;
+      proj_extra.push_back({"block.layers.0.attention.linear_proj.comfy_quant",
+                            {Dtype::u8, {static_cast<std::int64_t>(cq_str.size())},
+                             reinterpret_cast<const std::byte*>(cq_str.data()), cq_str.size()}});
+      const fs::path p_proj_bad = dir / (std::string("non_l0qkv_bad_") + std::to_string(cq_str.size()) + ".safetensors");
+      write_min_magi2_st(p_proj_bad, proj_extra);
+      const Safetensors st_pb(p_proj_bad);
+      check::require(!check::error_of([&] { (void)m2::Config::load(st_pb); }).empty(),
+                     "convrot=false on non-l0_qkv linear_proj must be rejected");
+    }
   }
 
   std::printf("PASS magi2_host_spec: RBA-NVFP4 partitioned + convrot_w4a4 config validation ok\n");

@@ -46,10 +46,12 @@ std::optional<float> parse_global_gain_metadata(const Safetensors& st) {
     throw std::runtime_error("magi2: invalid RBA NVFP4 gain metadata '" + it->second + "'");
   }
   while (pos < it->second.size() && (it->second[pos] == ' ' || it->second[pos] == '\t')) ++pos;
-  if (pos != it->second.size() || !std::isfinite(val) || val <= 0.0) {
-    throw std::runtime_error("magi2: RBA NVFP4 gain metadata must be finite and > 0, got '" + it->second + "'");
+  const float fval = static_cast<float>(val);
+  if (pos != it->second.size() || !std::isfinite(fval) || fval <= 0.0f || !std::isfinite(1.0f / fval)) {
+    throw std::runtime_error("magi2: RBA NVFP4 gain metadata must be finite with finite reciprocal > 0, got '" +
+                             it->second + "'");
   }
-  return static_cast<float>(val);
+  return fval;
 }
 
 WeightFormat validate_quant_tensor(const Safetensors& st, std::string_view prefix, int expected_rows,
@@ -401,8 +403,8 @@ std::optional<PartitionedNvfp4Info> probe_partitioned_nvfp4_moe(const Safetensor
   }
   const int total_experts = total_heads * experts_per_head;
   const TensorView& qw0 = st.at(p0_qw);
-  if (qw0.dtype != Dtype::u8 || qw0.shape.size() != 3 || qw0.shape[0] <= 0 || qw0.shape[1] != expected_rows ||
-      qw0.shape[2] != expected_cols / 2) {
+  if (qw0.dtype != Dtype::u8 || qw0.shape.size() != 3 || qw0.shape[0] <= 0 || qw0.shape[0] > total_experts ||
+      qw0.shape[1] != expected_rows || qw0.shape[2] != expected_cols / 2) {
     throw std::runtime_error("magi2: invalid RBA NVFP4 qweight shape/dtype for " + p0_qw + ": " +
                              dtype_name(qw0.dtype) + " " + format_shape(qw0.shape));
   }
@@ -486,7 +488,12 @@ void validate_quant_metadata(const Safetensors& st, const Config& cfg, QuantSumm
         spec->format != "fp8_e4m3") {
       throw std::runtime_error("magi2: unknown .comfy_quant format '" + spec->format + "' in " + name);
     }
-    if (spec->convrot.value_or(false) && spec->convrot_groupsize != 256) {
+    if (spec->format == "convrot_w4a4" || spec->format == "asym_w4a8_int8") {
+      if (!spec->convrot.value_or(true) || spec->convrot_groupsize != 256) {
+        throw std::runtime_error("magi2: " + spec->format + " requires convrot=true and convrot_groupsize=256 in " +
+                                 name);
+      }
+    } else if (spec->convrot.value_or(false) && spec->convrot_groupsize != 256) {
       throw std::runtime_error("magi2: unsupported convrot_groupsize=" + std::to_string(spec->convrot_groupsize) +
                                " in " + name);
     }
