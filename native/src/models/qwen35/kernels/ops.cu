@@ -246,6 +246,9 @@ void qk_norm_rope_neox(__nv_bfloat16* x, const float* norm_w, int tokens, int he
   if (has_3d) {
     TELA_CHECK(pos_t != nullptr && pos_h != nullptr && pos_w != nullptr,
                "qwen35::ops::qk_norm_rope_neox: pos_t/pos_h/pos_w must all be non-null for 3D M-RoPE");
+    TELA_CHECK(mrope_section[0] >= 0 && mrope_section[1] >= 0 && mrope_section[2] >= 0 &&
+                   (mrope_section[0] + mrope_section[1] + mrope_section[2]) * 2 == rotary_dim,
+               "qwen35::ops::qk_norm_rope_neox: mrope_section must be non-negative and sum to rotary_dim / 2");
   }
   if (norm_w != nullptr) {
     const std::size_t x_bytes = std::size_t(tokens) * std::size_t(heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);

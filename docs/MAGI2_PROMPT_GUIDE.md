@@ -34,6 +34,11 @@ Reference media are numbered globally (`ref_1`, `ref_2`, ...) and per modality (
 
 Always refer to subjects/assets inside your prompt using `ref_1` / `figure_1` (or `@Image1`, which `tela` normalizes to `figure_1`).
 
+### CLI Input Modes (`--ref` vs `--first-frame`)
+
+- **`--ref <image>` (R2V — Reference-to-Video):** Passes one or more reference images (`figure_1`, `figure_2`, ...) through both the Qwen3.5-27B vision tower (3D M-RoPE `<|image_pad|>` tokens; requires a Qwen3.5 safetensors checkpoint containing `model.visual.*`) and the Wan2.2 VAE (aspect-bucketed 16px-padded DiT reference visual tokens at `t = 0`). Use `--ref` when generating a new scene featuring a reference subject/object.
+- **`--first-frame <image>` (I2V — Image-to-Video):** Aspect-preserving cover-crops the image to the target resolution and pins it as frame 0 in latent space via Wan2.2 VAE (pass `--first-frame off` or `--first-frame none` to clear an inherited first frame). `--first-frame` and `--ref` can be combined in the same render.
+
 ---
 
 ## 3. Positive-State & Continuity Laws

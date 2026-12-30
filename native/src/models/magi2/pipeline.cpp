@@ -113,7 +113,7 @@ FamilyExtras parse_extras(const engine::Options& opts) {
     } else if (key == "dit-config") {
       ex.dit_config = parse::path_from_utf8(val);
     } else if (key == "first-frame") {
-      ex.first_frame = parse::path_from_utf8(val);
+      parse_optional_media_path(key, val, ex.first_frame);
     } else if (key == "shift") {
       ex.shift = parse::number<float>("shift", val, val);
     } else if (key == "audio-shift") {
@@ -610,6 +610,18 @@ class Magi2Pipeline final : public engine::Pipeline {
             "video-vae");
       }
       auto enc_vae = wan_vae::Encoder::load(extras_.video_vae, stream);
+      struct VaeEncCleanup {
+        wan_vae::Encoder* vae = nullptr;
+        Arena* arena = nullptr;
+        cudaStream_t stream = nullptr;
+        ~VaeEncCleanup() noexcept {
+          if (stream != nullptr) gpu::drain_teardown(stream);
+          if (vae != nullptr) {
+            try { vae->free_vram(stream); } catch (...) {}
+          }
+          if (arena != nullptr) arena->release();
+        }
+      } vae_cleanup{enc_vae.get(), &codec_arena_, stream};
       PinnedUploader stage("magi2_vae_enc_stage");
 
       auto encode_one_frame = [&](const std::vector<float>& rgb_chw, int h, int w) -> std::vector<float> {
@@ -676,8 +688,6 @@ class Magi2Pipeline final : public engine::Pipeline {
           ref_specs.image_hw.push_back({ref_h, ref_w});
         }
       }
-      enc_vae->free_vram(stream);
-      codec_arena_.release();
     }
 
     const double encode_ms = elapsed_ms(t_enc0);

@@ -342,36 +342,11 @@ std::string format_ref_prefix(std::span<const RefKind> refs) {
   return out;
 }
 
-TokenizedPrompt tokenize_prompt(const seppia::text::Tokenizer& tokenizer, std::string_view prompt,
-                                std::span<const RefKind> refs) {
-  const std::int32_t im_start = require_special(tokenizer, "<|im_start|>");
-  const std::int32_t im_end = require_special(tokenizer, "<|im_end|>");
+namespace {
 
-  const std::string prefix = "user\n" + format_ref_prefix(refs) + "User Prompt:";
-  const std::vector<std::int32_t> prefix_ids = tokenizer.encode(prefix, true);
-  const std::vector<std::int32_t> delim_ids = tokenizer.encode("\n", false);
-  const std::vector<std::int32_t> prompt_ids = tokenizer.encode(prompt, false);
-  if (prompt_ids.size() > k_max_prompt_tokens) {
-    throw std::invalid_argument("magi2 prompt: at most " + std::to_string(k_max_prompt_tokens) +
-                                " prompt tokens supported, got " + std::to_string(prompt_ids.size()));
-  }
-
-  TokenizedPrompt out;
-  out.ids.reserve(1 + prefix_ids.size() + delim_ids.size() + prompt_ids.size() + 1 + delim_ids.size());
-  out.ids.push_back(im_start);
-  out.ids.insert(out.ids.end(), prefix_ids.begin(), prefix_ids.end());
-  out.ids.insert(out.ids.end(), delim_ids.begin(), delim_ids.end());
-  out.prompt_start = out.ids.size();
-  out.prompt_token_count = prompt_ids.size();
-  out.ids.insert(out.ids.end(), prompt_ids.begin(), prompt_ids.end());
-  out.ids.push_back(im_end);
-  out.ids.insert(out.ids.end(), delim_ids.begin(), delim_ids.end());
-  return out;
-}
-
-TokenizedPrompt tokenize_multimodal_prompt(const seppia::text::Tokenizer& tokenizer, std::string_view prompt,
-                                           std::span<const RefSlot> refs, int spatial_merge) {
-  if (spatial_merge <= 0) {
+TokenizedPrompt tokenize_prompt_impl(const seppia::text::Tokenizer& tokenizer, std::string_view prompt,
+                                     std::span<const RefSlot> refs, int spatial_merge, bool emit_vision_tokens) {
+  if (emit_vision_tokens && spatial_merge <= 0) {
     throw std::invalid_argument("magi2 prompt: spatial_merge must be positive");
   }
   const std::int32_t im_start = require_special(tokenizer, "<|im_start|>");
@@ -384,8 +359,10 @@ TokenizedPrompt tokenize_multimodal_prompt(const seppia::text::Tokenizer& tokeni
   }
 
   bool has_image = false;
-  for (const RefSlot& slot : refs) {
-    if (slot.kind == RefKind::image) has_image = true;
+  if (emit_vision_tokens) {
+    for (const RefSlot& slot : refs) {
+      if (slot.kind == RefKind::image) has_image = true;
+    }
   }
   const std::int32_t vision_start = has_image ? require_special(tokenizer, "<|vision_start|>") : 0;
   const std::int32_t vision_end = has_image ? require_special(tokenizer, "<|vision_end|>") : 0;
@@ -413,21 +390,24 @@ TokenizedPrompt tokenize_multimodal_prompt(const seppia::text::Tokenizer& tokeni
     pending += " / ";
     switch (slot.kind) {
       case RefKind::image: {
+        const int img_idx = img_n++;
+        pending += "figure_";
+        pending += std::to_string(img_n);
+        if (!emit_vision_tokens) {
+          pending += ": \n";
+          break;
+        }
         if (slot.grid_h <= 0 || slot.grid_w <= 0 || (slot.grid_h % spatial_merge) != 0 ||
             (slot.grid_w % spatial_merge) != 0) {
           throw std::invalid_argument("magi2 prompt: image RefSlot grid_h/grid_w must be positive multiples of merge");
         }
-        const int img_idx = img_n++;
-        pending += "figure_";
-        pending += std::to_string(img_n);
         pending += ": ";
         flush_pending();
         out.ids.push_back(vision_start);
         const int mh = slot.grid_h / spatial_merge;
         const int mw = slot.grid_w / spatial_merge;
-        const int count = mh * mw;
         out.vision_spans.push_back(VisionSpan{static_cast<int>(out.ids.size()), slot.grid_h, slot.grid_w, img_idx});
-        out.ids.insert(out.ids.end(), static_cast<std::size_t>(count), image_pad);
+        out.ids.insert(out.ids.end(), static_cast<std::size_t>(mh) * static_cast<std::size_t>(mw), image_pad);
         out.ids.push_back(vision_end);
         pending.push_back('\n');
         break;
@@ -455,6 +435,8 @@ TokenizedPrompt tokenize_multimodal_prompt(const seppia::text::Tokenizer& tokeni
   out.ids.insert(out.ids.end(), prompt_ids.begin(), prompt_ids.end());
   out.ids.push_back(im_end);
   out.ids.insert(out.ids.end(), delim_ids.begin(), delim_ids.end());
+
+  if (!emit_vision_tokens) return out;
 
   const std::size_t total = out.ids.size();
   out.pos_t.resize(total);
@@ -492,6 +474,21 @@ TokenizedPrompt tokenize_multimodal_prompt(const seppia::text::Tokenizer& tokeni
     ++cursor;
   }
   return out;
+}
+
+}  // namespace
+
+TokenizedPrompt tokenize_prompt(const seppia::text::Tokenizer& tokenizer, std::string_view prompt,
+                                std::span<const RefKind> refs) {
+  std::vector<RefSlot> slots;
+  slots.reserve(refs.size());
+  for (RefKind k : refs) slots.push_back(RefSlot{k, 0, 0});
+  return tokenize_prompt_impl(tokenizer, prompt, slots, 1, false);
+}
+
+TokenizedPrompt tokenize_multimodal_prompt(const seppia::text::Tokenizer& tokenizer, std::string_view prompt,
+                                           std::span<const RefSlot> refs, int spatial_merge) {
+  return tokenize_prompt_impl(tokenizer, prompt, refs, spatial_merge, true);
 }
 
 }  // namespace tela::models::magi2

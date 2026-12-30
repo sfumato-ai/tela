@@ -28,6 +28,7 @@ struct AudioLatentStats {
 std::optional<std::pair<int, int>> lookup_preset_size(std::string_view resolution,
                                                       std::string_view aspect_ratio) noexcept;
 void validate_request(const RequestOptions& opts);
+void parse_optional_media_path(std::string_view key, std::string_view value, std::filesystem::path& dst);
 void reject_pickle_or_zip(const std::filesystem::path& path, const char* label);
 AudioLatentStats validate_audio_latent_stats(const std::filesystem::path& path);
 

@@ -87,6 +87,19 @@ void validate_request(const RequestOptions& opts) {
   }
 }
 
+void parse_optional_media_path(std::string_view key, std::string_view value, std::filesystem::path& dst) {
+  const std::string_view trimmed = parse::trim(value);
+  const std::string low = parse::ascii_lower(trimmed);
+  if (low.empty()) {
+    parse::fail(key, value, "wanted a file path, 'off', or 'none'");
+  }
+  if (low == "off" || low == "none") {
+    dst.clear();
+  } else {
+    dst = parse::path_from_utf8(trimmed);
+  }
+}
+
 AudioLatentStats validate_audio_latent_stats(const std::filesystem::path& path) {
   if (path.empty()) {
     throw std::runtime_error("ear_vae stats: path is empty");

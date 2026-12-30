@@ -97,6 +97,11 @@ void validate_config(const Config& cfg) {
              "qwen35: invalid full-attention head_dim");
   TELA_CHECK(cfg.rotary_dim >= 0 && cfg.rotary_dim <= cfg.head_dim && (cfg.rotary_dim & 1) == 0,
              "qwen35: invalid rotary_dim");
+  if (cfg.rotary_dim > 0) {
+    TELA_CHECK(cfg.mrope_section[0] >= 0 && cfg.mrope_section[1] >= 0 && cfg.mrope_section[2] >= 0 &&
+                   (cfg.mrope_section[0] + cfg.mrope_section[1] + cfg.mrope_section[2]) * 2 == cfg.rotary_dim,
+               "qwen35: mrope_section must be non-negative and sum to rotary_dim / 2");
+  }
   TELA_CHECK(cfg.rms_eps > 0.0f && std::isfinite(cfg.rms_eps), "qwen35: invalid rms_eps");
   TELA_CHECK(cfg.rope_theta > 0.0f && std::isfinite(cfg.rope_theta), "qwen35: invalid rope_theta");
   TELA_CHECK(static_cast<int>(cfg.layer_kinds.size()) == cfg.num_layers, "qwen35: layer_kinds size mismatch");
@@ -109,6 +114,17 @@ void validate_config(const Config& cfg) {
                "qwen35: invalid GDN head counts");
     TELA_CHECK(cfg.gdn_head_dim == 128 && cfg.gdn_conv_k == 4,
                "qwen35: GDN prefill requires head_dim=128 and conv_k=4");
+  }
+  if (cfg.vision.valid()) {
+    const VisionConfig& vc = cfg.vision;
+    TELA_CHECK(vc.hidden > 0 && (vc.hidden % 4) == 0, "qwen35: vision hidden must be a positive multiple of 4");
+    TELA_CHECK(vc.heads > 0 && (vc.hidden % vc.heads) == 0, "qwen35: invalid vision num_heads");
+    TELA_CHECK(vc.head_dim > 0 && vc.head_dim == vc.hidden / vc.heads && (vc.head_dim % 2) == 0,
+               "qwen35: vision head_dim must be positive and even");
+    TELA_CHECK(vc.ffn > 0, "qwen35: vision ffn must be positive");
+    TELA_CHECK(vc.out_hidden == cfg.hidden, "qwen35: vision out_hidden must match text hidden");
+    TELA_CHECK(vc.patch_size > 0 && vc.temporal_patch > 0 && vc.spatial_merge > 0 && vc.pos_grid > 0,
+               "qwen35: vision patch_size/temporal_patch/spatial_merge/pos_grid must be positive");
   }
 }
 
@@ -311,8 +327,11 @@ Config probe_safetensors_config(const Safetensors& st, const fs::path& config_js
     VisionConfig& vc = cfg.vision;
     vc.prefix = vis_prefix;
     const TensorView& pe = st.at(vis_prefix + "patch_embed.proj.weight");
+    TELA_CHECK(!pe.shape.empty() && pe.shape[0] > 0, "qwen35: vision patch_embed.proj.weight shape is empty");
     vc.hidden = static_cast<int>(pe.shape[0]);
     if (pe.shape.size() == 5) {
+      TELA_CHECK(pe.shape[1] == 3 && pe.shape[2] > 0 && pe.shape[3] > 0 && pe.shape[3] == pe.shape[4],
+                 "qwen35: vision patch_embed.proj.weight must be [hidden, 3, tpatch, patch, patch]");
       vc.temporal_patch = static_cast<int>(pe.shape[2]);
       vc.patch_size = static_cast<int>(pe.shape[3]);
     }
@@ -332,9 +351,12 @@ Config probe_safetensors_config(const Safetensors& st, const fs::path& config_js
     if (st_has_linear(st, vis_prefix + "merger.linear_fc2")) {
       const auto [out_h, mcols] = st_linear_shape(st, vis_prefix + "merger.linear_fc2");
       vc.out_hidden = out_h;
+      TELA_CHECK(vc.hidden > 0 && mcols > 0 && (mcols % vc.hidden) == 0,
+                 "qwen35: vision merger.linear_fc2 cols must be a positive multiple of vision hidden");
       const int m2 = mcols / vc.hidden;
       const int ms = static_cast<int>(std::lround(std::sqrt(double(m2))));
-      if (ms > 0 && ms * ms == m2) vc.spatial_merge = ms;
+      TELA_CHECK(ms > 0 && ms * ms == m2, "qwen35: vision merger spatial_merge must be a positive square");
+      vc.spatial_merge = ms;
     } else {
       vc.out_hidden = cfg.hidden;
     }
@@ -606,8 +628,12 @@ detail::MatrixPlan plan_st_patch_matrix(const Safetensors& st, const std::string
   const std::string wname = stem + ".weight";
   const TensorView& tv = st.at(wname);
   if (tv.shape.size() == 2) return plan_st_matrix(st, stem, expected_rows, expected_cols, bump);
+  TELA_CHECK(!tv.shape.empty(), "qwen35: vision patch_embed weight shape is empty: " + wname);
   std::size_t total_elems = 1;
-  for (std::int64_t d : tv.shape) total_elems = checked::mul(total_elems, static_cast<std::size_t>(d));
+  for (std::int64_t d : tv.shape) {
+    TELA_CHECK(d > 0, "qwen35: vision patch_embed weight has non-positive dim: " + wname);
+    total_elems = checked::mul(total_elems, static_cast<std::size_t>(d));
+  }
   TELA_CHECK(tv.shape[0] == expected_rows &&
                  total_elems == checked::mul(static_cast<std::size_t>(expected_rows), static_cast<std::size_t>(expected_cols)),
              "qwen35: vision patch_embed weight shape mismatch for " + wname);
@@ -662,9 +688,8 @@ detail::VisionPlan build_vision_plan(const Safetensors& st, const VisionConfig& 
   const std::string& p = vc.prefix;
 
   vp.patch_proj = plan_vision_linear(st, p + "patch_embed.proj", vc.hidden, vc.patch_cols(), true, b);
-  vp.pos_embed = plan_bf16_vec(
-      p + "pos_embed.weight", checked::mul(static_cast<std::size_t>(vc.pos_grid * vc.pos_grid), std::size_t(vc.hidden)),
-      b);
+  const std::size_t pos_elems = checked::mul(std::size_t(vc.pos_grid), std::size_t(vc.pos_grid));
+  vp.pos_embed = plan_bf16_vec(p + "pos_embed.weight", checked::mul(pos_elems, std::size_t(vc.hidden)), b);
 
   vp.blocks.resize(static_cast<std::size_t>(vc.depth));
   for (int i = 0; i < vc.depth; ++i) {

@@ -499,6 +499,14 @@ void test_qwen35_ops_oracle(const GpuContext& ctx) {
     const double rl2_3d = rel_l2(d_x.download(), ref3d);
     std::printf("qk_norm_rope_neox_3d: rel_l2=%.6f\n", rl2_3d);
     TELA_TEST_CHECK(rl2_3d <= 2e-3);
+    TELA_TEST_CHECK(!::check::error_of([&] {
+                       qops::qk_norm_rope_neox(d_x.get(), d_w.get(), tokens, heads, head_dim, rotary_dim, eps, theta, 0,
+                                               ctx.stream.get(), d_pt.get(), d_ph.get(), d_pw.get(), {10, 10, 10});
+                     }).empty());
+    TELA_TEST_CHECK(!::check::error_of([&] {
+                       qops::qk_norm_rope_neox(d_x.get(), d_w.get(), tokens, heads, head_dim, rotary_dim, eps, theta, 0,
+                                               ctx.stream.get(), d_pt.get(), d_ph.get(), d_pw.get(), {-1, 16, 17});
+                     }).empty());
 
     // 6. add_bias_inplace (vec8 aligned + unaligned scalar tail).
     for (int cols : {72, 75}) {
@@ -1111,9 +1119,9 @@ void test_mini_qwen35_vision_and_mrope(GpuContext& ctx) {
   constexpr int kv_dim = kv_heads * head_dim;
 
   constexpr int v_depth = 2;
-  constexpr int v_hidden = 144;
-  constexpr int v_heads = 2;
-  constexpr int v_ffn = 288;
+  constexpr int v_hidden = 576;
+  constexpr int v_heads = 8;
+  constexpr int v_ffn = 576;
   constexpr int v_patch = 16;
   constexpr int v_tpatch = 2;
   constexpr int v_merge = 2;
@@ -1150,6 +1158,28 @@ void test_mini_qwen35_vision_and_mrope(GpuContext& ctx) {
     push_f32(stem + ".weight_scale", {rows, 1}, sc);
     push_bf16(stem + ".bias", {rows}, 0.02);
     const std::string cq = R"({"format":"int8_tensorwise","convrot":false})";
+    std::vector<std::byte> cqb(cq.size());
+    std::memcpy(cqb.data(), cq.data(), cq.size());
+    store.push_back({stem + ".comfy_quant", tela::Dtype::u8, {static_cast<std::int64_t>(cq.size())}, std::move(cqb)});
+  };
+  auto push_asym_w4a8_linear = [&](const std::string& stem, int rows, int cols, float ch_scale) {
+    std::vector<std::byte> packed(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2));
+    for (std::byte& b : packed) {
+      const std::uint8_t lo = static_cast<std::uint8_t>(rng.next() & 0x0Fu);
+      const std::uint8_t hi = static_cast<std::uint8_t>(rng.next() & 0x0Fu);
+      b = static_cast<std::byte>(lo | static_cast<std::uint8_t>(hi << 4));
+    }
+    store.push_back({stem + ".weight", tela::Dtype::i8, {rows, cols / 2}, std::move(packed)});
+    std::array<float, 16> cb{};
+    for (int i = 0; i < 16; ++i) cb[static_cast<std::size_t>(i)] = -7.5f + static_cast<float>(i);
+    std::vector<std::byte> cb_raw(sizeof(cb));
+    std::memcpy(cb_raw.data(), cb.data(), sizeof(cb));
+    store.push_back({stem + ".weight_codebook", tela::Dtype::f32, {16}, std::move(cb_raw)});
+    push_f32(stem + ".weight_s_channel", {rows}, ch_scale);
+    std::vector<std::byte> srel(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16), std::byte{0x38});
+    store.push_back({stem + ".weight_s_rel", tela::Dtype::f8_e4m3, {rows, cols / 16}, std::move(srel)});
+    push_bf16(stem + ".bias", {rows}, 0.02);
+    const std::string cq = R"({"format":"asym_w4a8_int8","group_size":16,"convrot_groupsize":256})";
     std::vector<std::byte> cqb(cq.size());
     std::memcpy(cqb.data(), cq.data(), cq.size());
     store.push_back({stem + ".comfy_quant", tela::Dtype::u8, {static_cast<std::int64_t>(cq.size())}, std::move(cqb)});
@@ -1200,10 +1230,8 @@ void test_mini_qwen35_vision_and_mrope(GpuContext& ctx) {
   }
   push_bf16(vp + "merger.norm.weight", {v_hidden}, 0.1);
   push_bf16(vp + "merger.norm.bias", {v_hidden}, 0.01);
-  push_bf16(vp + "merger.linear_fc1.weight", {v_merged_cols, v_merged_cols}, 0.02);
-  push_bf16(vp + "merger.linear_fc1.bias", {v_merged_cols}, 0.01);
-  push_bf16(vp + "merger.linear_fc2.weight", {hidden, v_merged_cols}, 0.02);
-  push_bf16(vp + "merger.linear_fc2.bias", {hidden}, 0.01);
+  push_asym_w4a8_linear(vp + "merger.linear_fc1", v_merged_cols, v_merged_cols, 0.005f);
+  push_asym_w4a8_linear(vp + "merger.linear_fc2", hidden, v_merged_cols, 0.005f);
 
   const fs::path vis_p = tmp.dir / "with_vision.safetensors";
   {

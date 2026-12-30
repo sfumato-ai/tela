@@ -531,6 +531,23 @@ void test_options_and_ear_vae_fuzz(const fs::path& dir) {
   ro.width = 514;
   check::require(!check::error_of([&] { m2::validate_request(ro); }).empty(), "width%16!=0 must reject");
 
+  // --first-frame optional media path parsing (set, off/none clear, empty reject)
+  {
+    fs::path ff;
+    m2::parse_optional_media_path("first-frame", "start.png", ff);
+    check::require(ff == fs::path("start.png"), "first-frame path set mismatch");
+    m2::parse_optional_media_path("first-frame", "off", ff);
+    check::require(ff.empty(), "first-frame=off must clear path");
+    m2::parse_optional_media_path("first-frame", "start2.png", ff);
+    m2::parse_optional_media_path("first-frame", "NONE", ff);
+    check::require(ff.empty(), "first-frame=NONE must clear path");
+    m2::parse_optional_media_path("first-frame", "start3.png", ff);
+    m2::parse_optional_media_path("first-frame", " Off ", ff);
+    check::require(ff.empty(), "first-frame=Off must clear path");
+    check::require(!check::error_of([&] { m2::parse_optional_media_path("first-frame", "   ", ff); }).empty(),
+                   "empty first-frame must reject");
+  }
+
   // Valid EAR_VAE stats roundtrip
   const fs::path ok_stats = dir / "valid_audio_stats.safetensors";
   std::array<float, 64> mean{};
@@ -819,6 +836,14 @@ void test_ref2v_prep_multimodal_prompt_and_perm() {
     const auto [hb3, wb3] = vae::smart_resize_pixels(8000, 8000);
     check::require(double(hb3) * double(wb3) <= 16777216.0 && (hb3 % 32) == 0 && (wb3 % 32) == 0,
                    "smart_resize_pixels huge image must downscale to <= 16777216 px");
+    check::require(!check::error_of([] { (void)vae::smart_resize_pixels(64, 64, 0, 2); }).empty(),
+                   "smart_resize_pixels patch<=0 must throw");
+    check::require(!check::error_of([] { (void)vae::smart_resize_pixels(64, 64, 16, 0); }).empty(),
+                   "smart_resize_pixels merge<=0 must throw");
+    check::require(!check::error_of([] { (void)vae::smart_resize_pixels(64, 64, 16, 2, 0.0, 1000.0); }).empty(),
+                   "smart_resize_pixels min_pixels<=0 must throw");
+    check::require(!check::error_of([] { (void)vae::smart_resize_pixels(64, 64, 16, 2, 2000.0, 1000.0); }).empty(),
+                   "smart_resize_pixels max_pixels<min_pixels must throw");
   }
 
   // 3. tokenize_multimodal_prompt: <|vision_start|> + mh*mw <|image_pad|> + <|vision_end|> + 3D M-RoPE positions.

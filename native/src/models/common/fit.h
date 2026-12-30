@@ -39,8 +39,11 @@ PreparedRefImage prepare_reference_image(const std::uint8_t* rgb, int width, int
 inline std::pair<int, int> smart_resize_pixels(int height, int width, int patch = 16, int merge = 2,
                                                double min_pixels = 65536.0, double max_pixels = 16777216.0) {
   if (height <= 0 || width <= 0) throw std::invalid_argument("smart_resize_pixels: dimensions must be positive");
+  if (patch <= 0 || merge <= 0) throw std::invalid_argument("smart_resize_pixels: patch and merge must be positive");
+  if (!std::isfinite(min_pixels) || !std::isfinite(max_pixels) || min_pixels <= 0.0 || max_pixels < min_pixels) {
+    throw std::invalid_argument("smart_resize_pixels: invalid min_pixels/max_pixels bounds");
+  }
   const int factor = patch * merge;
-  if (factor <= 0) throw std::invalid_argument("smart_resize_pixels: patch and merge must be positive");
   int h_bar = std::max(factor, static_cast<int>(std::nearbyint(double(height) / double(factor))) * factor);
   int w_bar = std::max(factor, static_cast<int>(std::nearbyint(double(width) / double(factor))) * factor);
   if (double(h_bar) * double(w_bar) > max_pixels) {

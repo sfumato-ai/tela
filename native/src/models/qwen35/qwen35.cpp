@@ -598,11 +598,18 @@ struct Encoder::Impl {
       }
       TELA_CHECK(gh > 0 && gw > 0 && (gh % vc.spatial_merge) == 0 && (gw % vc.spatial_merge) == 0,
                  "qwen35: ImageRef grid_h/grid_w must be positive multiples of spatial_merge");
-      const int mt = (gh * gw) / m2;
-      TELA_CHECK(img.token_offset >= 0 && img.token_offset + mt <= total_tokens,
+      const std::int64_t grid_elems = static_cast<std::int64_t>(gh) * static_cast<std::int64_t>(gw);
+      const std::int64_t mt64 = grid_elems / static_cast<std::int64_t>(m2);
+      TELA_CHECK(mt64 > 0 && mt64 <= std::numeric_limits<int>::max() && img.token_offset >= 0 &&
+                     static_cast<std::int64_t>(img.token_offset) + mt64 <= static_cast<std::int64_t>(total_tokens),
                  "qwen35: ImageRef token_offset out of range");
-      const int dh = gh * vc.patch_size;
-      const int dw = gw * vc.patch_size;
+      const std::int64_t dh64 = static_cast<std::int64_t>(gh) * static_cast<std::int64_t>(vc.patch_size);
+      const std::int64_t dw64 = static_cast<std::int64_t>(gw) * static_cast<std::int64_t>(vc.patch_size);
+      TELA_CHECK(dh64 <= std::numeric_limits<int>::max() && dw64 <= std::numeric_limits<int>::max(),
+                 "qwen35: ImageRef pixel dimensions overflow");
+      const int mt = static_cast<int>(mt64);
+      const int dh = static_cast<int>(dh64);
+      const int dw = static_cast<int>(dw64);
       PreparedImg pi{};
       pi.dst_h = dh;
       pi.dst_w = dw;
@@ -619,9 +626,9 @@ struct Encoder::Impl {
       prepped.push_back(std::move(pi));
     }
 
-    // Load vision weights on demand and release immediately after embedding all images.
     Heap v_heap;
     Arena v_scratch;
+    gpu::StreamSyncGuard v_sync(stream);
     v_heap.reserve(plan.vision.total_bytes);
     auto* v_dev = static_cast<std::byte*>(v_heap.alloc(plan.vision.total_bytes, 256u));
     {
@@ -652,6 +659,8 @@ struct Encoder::Impl {
                             chunk.data.data());
       results.push_back(std::move(chunk));
     }
+    gpu::sync_download(stream);
+    v_sync.dismiss();
     v_scratch.release();
     v_heap.release();
     return results;
@@ -756,13 +765,14 @@ EncodeResult Encoder::encode(const EncodeRequest& req, cudaStream_t stream) {
 
   const bool has_3d_pos = !req.pos_t.empty() || !req.pos_h.empty() || !req.pos_w.empty();
   if (has_3d_pos) {
+    TELA_CHECK(impl_->cfg.mrope_interleaved, "qwen35::Encoder::encode: 3D M-RoPE requires mrope_interleaved");
     TELA_CHECK(static_cast<int>(req.pos_t.size()) == tokens && static_cast<int>(req.pos_h.size()) == tokens &&
                    static_cast<int>(req.pos_w.size()) == tokens,
                "qwen35::Encoder::encode: pos_t/pos_h/pos_w sizes must match ids.size()");
   }
 
-  gpu::StreamSyncGuard sync_guard(stream);
   const auto vision_chunks = impl_->encode_vision_images(req.images, tokens, stream);
+  gpu::StreamSyncGuard sync_guard(stream);
 
   const std::size_t scratch_bytes =
       impl_->measure_scratch(tokens, max_layer, static_cast<int>(taps.size()), has_3d_pos);
