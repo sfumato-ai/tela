@@ -353,6 +353,54 @@ class CompareLatentsTest(unittest.TestCase):
         )
         self.assertEqual(err.returncode, 2, err.stdout + err.stderr)
 
+    def test_dual_video_audio_f32_cosine_and_psnr(self) -> None:
+        video = _gauss_vec(self.rng, 48 * 2 * 4 * 4)
+        audio = _gauss_vec(self.rng, 32 * 64)
+        p_base = self._write(
+            "av_base.safetensors",
+            {"video": ("F32", [48, 2, 4, 4], video), "audio": ("F32", [32, 64], audio)},
+        )
+        p_good = self._write(
+            "av_good.safetensors",
+            {
+                "video": ("F32", [48, 2, 4, 4], [v + self.rng.gauss(0.0, 0.01) for v in video]),
+                "audio": ("F32", [32, 64], [a + self.rng.gauss(0.0, 0.01) for a in audio]),
+            },
+        )
+        p_noisy_audio = self._write(
+            "av_noisy_audio.safetensors",
+            {
+                "video": ("F32", [48, 2, 4, 4], list(video)),
+                "audio": ("F32", [32, 64], [a + self.rng.gauss(0.0, 0.15) for a in audio]),
+            },
+        )
+
+        rep = cl.compare_files(p_base, p_good, mode="quant", threshold_overrides={"min_psnr_db": 28.0})
+        self.assertTrue(rep["passed"], rep["failures"])
+        self.assertEqual([t["name"] for t in rep["tensors"]], ["video", "audio"])
+        for t in rep["tensors"]:
+            self.assertGreater(float(t["psnr_db"]), 28.0)
+            self.assertGreater(float(t["global_cos"]), 0.995)
+
+        with mock.patch.object(cl, "np", None):
+            rep_py = cl.compare_files(p_base, p_good, mode="quant", threshold_overrides={"min_psnr_db": 28.0})
+        for t1, t2 in zip(rep["tensors"], rep_py["tensors"]):
+            self.assertAlmostEqual(float(t1["psnr_db"]), float(t2["psnr_db"]), places=10)
+
+        rep_txt = cl.format_report(rep)
+        self.assertIn("psnr_db", rep_txt)
+        self.assertIn("video", rep_txt)
+        self.assertIn("audio", rep_txt)
+
+        rep_bad = cl.compare_files(
+            p_base,
+            p_noisy_audio,
+            mode="quant",
+            threshold_overrides={"max_abs": 10.0, "rmse": 10.0, "rel_l2": 10.0, "global_cos": 0.5, "min_row_cos": 0.0, "min_psnr_db": 35.0},
+        )
+        self.assertFalse(rep_bad["passed"])
+        self.assertTrue(any("audio: psnr_db=" in f for f in rep_bad["failures"]), rep_bad["failures"])
+
 
 if __name__ == "__main__":
     unittest.main()

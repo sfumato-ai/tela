@@ -862,6 +862,184 @@ class ReleaseGateGpuTest(unittest.TestCase):
         self.assertIn("VRAM drift", rc_res["error"])
         self.assertEqual(rc_res["serve_soak"]["post_free_vram_mib"], [320.0, 448.0])
 
+    def test_magi2_wave4_cases_discovery_comb_gate_and_serve_soak(self) -> None:
+        by_id = {s["id"]: s for s in rg.CASE_SPECS}
+        for cid in (
+            "magi2_cara_i2v_540p_w4a8_12fps",
+            "magi2_cara_i2v_540p_w4a8",
+            "magi2_cara_t2v_540p_exl3",
+            "magi2_serve_v2_soak_gpu",
+        ):
+            self.assertIn(cid, by_id)
+            spec = by_id[cid]
+            self.assertEqual(spec["family"], "magi2")
+            self.assertEqual(spec["expected_audio_rate"], 44100)
+            self.assertEqual(spec["expected_audio_channels"], 2)
+            self.assertAlmostEqual(float(spec["max_audio_comb_40hz_db"]), 1.5)
+
+        self.assertEqual(by_id["magi2_cara_i2v_540p_w4a8_12fps"]["tiers"], ("quick", "release"))
+        self.assertIn("--steps", by_id["magi2_cara_i2v_540p_w4a8_12fps"]["args"])
+        self.assertEqual(by_id["magi2_cara_i2v_540p_w4a8_12fps"]["expected_frames"], 65)
+        self.assertTrue(by_id["magi2_serve_v2_soak_gpu"]["serve_soak"])
+
+        # 1. Auto-discovery from custom model tree + precedence (CLI > manifest > auto-discover).
+        model_root = self.tmp / "models_magi2"
+        discovered_files = {
+            "magi2_ckpt": model_root / "w4a8-convrot/model.safetensors.index.json",
+            "magi2_ckpt_exl3": model_root / "ud-exl3-2.5/model.safetensors.index.json",
+            "magi2_text_encoder": model_root / "alisson/qwen3.5_27b_w4a8_int.safetensors",
+            "magi2_turbo_vae": model_root / "turbo-vaed/model.safetensors",
+            "magi2_video_vae": model_root / "wan22-vae/split_files/vae/wan2.2_vae.safetensors",
+            "magi2_audio_vae": model_root / "ear-vae/ear_vae_44k.safetensors",
+            "magi2_audio_stats": model_root / "w4a8-convrot/audio_latent_stats.safetensors",
+            "magi2_dmd2_lora": model_root / "alisson/loras/magi2_dmd2_v4_4-6step_WIP_g0120.safetensors",
+            "cara_face": model_root / "cara-face.png",
+            "prompt_magi2_cara": model_root / "renders_cara/prompt_cara.txt",
+        }
+        for p in discovered_files.values():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("stub", encoding="utf-8")
+
+        found = rg.discover_magi2_assets(search_roots=[model_root])
+        self.assertEqual(found, discovered_files)
+
+        partial_mp = self.tmp / "partial_manifest.json"
+        manifest_override = self.tmp / "explicit_turbo.safetensors"
+        manifest_override.write_text("stub", encoding="utf-8")
+        cli_override = self.tmp / "cli_ckpt.index.json"
+        cli_override.write_text("stub", encoding="utf-8")
+        partial_mp.write_text(
+            json.dumps({"assets": {"magi2_turbo_vae": str(manifest_override)}}),
+            encoding="utf-8",
+        )
+        merged = rg.load_and_resolve_manifest(
+            partial_mp,
+            auto_discover_magi2=True,
+            cli_overrides=rg.parse_slot_overrides([f"magi2_ckpt={cli_override}"]),
+            search_roots=[model_root],
+        )
+        self.assertEqual(merged["magi2_turbo_vae"], manifest_override)
+        self.assertEqual(merged["magi2_ckpt"], cli_override)
+        self.assertEqual(merged["magi2_audio_vae"], discovered_files["magi2_audio_vae"])
+        with self.assertRaises(ValueError):
+            rg.parse_slot_overrides(["malformed_without_equals"])
+
+        # 2. probe_media_integrity enforces max_audio_comb_40hz_db <= 1.5 dB on MAGI-2 outputs.
+        fake_mp4 = self.tmp / "magi2_comb.mp4"
+        fake_mp4.write_bytes(b"stub")
+        v_magi = json.dumps({
+            "streams": [{"nb_read_frames": "65", "duration": "5.2", "codec_name": "h264", "width": 16, "height": 16}]
+        })
+        a_44k = json.dumps({"streams": [{"duration": "5.2", "codec_name": "aac", "sample_rate": "44100", "channels": 2}]})
+        good_rgb = bytes([(i * 37) % 256 for i in range(16 * 16 * 3)])
+        sr = 32000
+        comb_pcm = [
+            sum(0.05 * math.sin(2.0 * math.pi * (40.0 * k) * i / sr) for k in range(1, 11))
+            + 0.002 * math.sin(2.0 * math.pi * 137.0 * i / sr)
+            for i in range(16000)
+        ]
+        with mock.patch.object(rg.shutil, "which", return_value="/usr/bin/ffprobe"), mock.patch.object(
+            rg.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 0, stdout=(a_44k if "a:0" in cmd else v_magi), stderr=""
+            )
+        ), mock.patch.object(rg, "_decode_first_frame_rgb24", return_value=(good_rgb, 16, 16)), mock.patch.object(
+            rg, "extract_audio_pcm_32k", return_value=comb_pcm
+        ):
+            bad_comb = rg.probe_media_integrity(
+                fake_mp4,
+                expected_frames=65,
+                fps=12.5,
+                audio_mode="generate",
+                expected_audio_rate=44100,
+                expected_audio_channels=2,
+                max_audio_comb_40hz_db=1.5,
+            )
+        self.assertTrue(any("audio_comb_40hz_db" in f and "> 1.50 dB" in f for f in bad_comb["failures"]), bad_comb["failures"])
+
+        # 3. magi2_serve_v2_soak_gpu plans MAGI-2 HTTP options and passes 2-cycle mock soak cleanly.
+        manifest = rg.load_and_resolve_manifest(self._make_manifest(create_files=True))
+        plan = rg.build_case_commands(by_id["magi2_serve_v2_soak_gpu"], manifest, Path("/fake/tela"), self.tmp)
+        payload = plan["serve_soak_payload"]
+        self.assertEqual(payload["family"], "magi2")
+        self.assertIn("--start-free", payload["serve_cmd"])
+        self.assertIn(["options", "resolution=540p"], payload["request_fields"])
+        self.assertIn(["options", "aspect-ratio=9:16"], payload["request_fields"])
+        self.assertEqual(payload["expected_audio_rate"], 44100)
+        self.assertEqual(payload["expected_audio_channels"], 2)
+        self.assertAlmostEqual(float(payload["max_audio_comb_40hz_db"]), 1.5)
+
+        mock_magi2_srv = self.tmp / "mock_magi2_serve.py"
+        mock_magi2_srv.write_text(
+            "import http.server, json, signal, sys, threading\n"
+            "args = sys.argv[1:]\n"
+            "listen = args[args.index('--listen') + 1]\n"
+            "api_key = args[args.index('--api-key') + 1]\n"
+            "host, port_s = listen.rsplit(':', 1)\n"
+            "state = {'renders': 0, 'jobs': {}}\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    protocol_version = 'HTTP/1.1'\n"
+            "    def log_message(self, *a): pass\n"
+            "    def _send(self, code, body, ctype='application/json'):\n"
+            "        self.send_response(code); self.send_header('Content-Type', ctype)\n"
+            "        self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)\n"
+            "    def do_GET(self):\n"
+            "        if self.path in ('/livez', '/readyz'): self._send(200, b'{\"ok\":true}'); return\n"
+            "        if self.path == '/metrics':\n"
+            "            txt = f'tela_ready 1\\ntela_draining 0\\ntela_renders_total {state[\"renders\"]}\\ntela_requests_total 4\\ntela_vram_free_bytes 24000000000\\ntela_vram_total_bytes 25769803776\\ntela_active_sse_streams 0\\n'.encode()\n"
+            "            self._send(200, txt, 'text/plain'); return\n"
+            "        if self.headers.get('Authorization') != f'Bearer {api_key}': self._send(401, b'{}'); return\n"
+            "        if self.path.endswith('/events'):\n"
+            "            self._send(200, b'event: completed\\ndata: {\"status\":\"completed\"}\\n\\n', 'text/event-stream'); return\n"
+            "        if self.path.endswith('/content'):\n"
+            "            vid = self.path.split('/')[3]\n"
+            "            self._send(200 if vid in state['jobs'] else 404, b'MP4', 'video/mp4'); return\n"
+            "        self._send(404, b'{}')\n"
+            "    def do_POST(self):\n"
+            "        ln = int(self.headers.get('Content-Length') or 0)\n"
+            "        raw = self.rfile.read(ln).decode('latin1') if ln else ''\n"
+            "        if self.headers.get('Authorization') != f'Bearer {api_key}': self._send(401, b'{}'); return\n"
+            "        if self.path == '/v1/videos':\n"
+            "            if 'resolution=540p' not in raw or 'aspect-ratio=9:16' not in raw or 'name=\"image\"' not in raw:\n"
+            "                self._send(400, b'{\"error\":\"missing magi2 options\"}'); return\n"
+            "            state['renders'] += 1; vid = f'm_{state[\"renders\"]}'; state['jobs'][vid] = True\n"
+            "            self._send(202, json.dumps({'id': vid}).encode()); return\n"
+            "        if self.path == '/free': self._send(200, b'{\"status\":\"freed\"}'); return\n"
+            "        self._send(404, b'{}')\n"
+            "    def do_DELETE(self):\n"
+            "        state['jobs'].pop(self.path.split('/')[3], None); self._send(200, b'{\"deleted\":true}')\n"
+            "srv = http.server.ThreadingHTTPServer((host, int(port_s)), H)\n"
+            "signal.signal(signal.SIGTERM, lambda *a: threading.Thread(target=srv.shutdown, daemon=True).start())\n"
+            "srv.serve_forever(); srv.server_close(); sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        soak_cfg = {**payload, "serve_cmd": [sys.executable, str(mock_magi2_srv)], "work_dir": str(self.tmp / "magi2_soak")}
+        good_magi_media = {
+            "probed": True, "actual_nb_read_frames": 65, "video_duration_s": 5.2, "audio_duration_s": 5.2,
+            "audio_sample_rate": 44100, "audio_channels": 2, "resolved_codec": "h264",
+            "noise_floor": {"luma_std": 35.0, "chroma_std": 10.0, "laplacian_energy": 14.0, "nan_inf_count": 0},
+            "audio_comb_40hz_db": 0.4, "audio_rms_dbfs": -22.0, "failures": [],
+        }
+        seen_probe_kwargs: list[dict[str, object]] = []
+
+        def _capture_probe(*a, **kw):
+            seen_probe_kwargs.append(kw)
+            return good_magi_media
+
+        with mock.patch.object(rg, "probe_media_integrity", side_effect=_capture_probe), mock.patch.object(
+            rg, "_probe_gpu_used_vram_mib", side_effect=[400.0, 400.0]
+        ):
+            res = rg.run_serve_v2_soak(soak_cfg)
+        self.assertEqual(res["cycles_completed"], 2)
+        self.assertEqual(res["vram_leak_mb"], 0.0)
+        self.assertEqual(res["audio_sample_rate"], 44100)
+        self.assertEqual(res["audio_channels"], 2)
+        self.assertTrue(res["clean_shutdown"])
+        self.assertEqual(res["media_failures"], [])
+        self.assertEqual(len(seen_probe_kwargs), 2)
+        self.assertEqual(seen_probe_kwargs[0]["expected_audio_rate"], 44100)
+        self.assertEqual(seen_probe_kwargs[0]["expected_audio_channels"], 2)
+        self.assertAlmostEqual(float(seen_probe_kwargs[0]["max_audio_comb_40hz_db"]), 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -211,6 +211,7 @@ def step_lint(base: str | None = None) -> None:
         [py, "scripts/test_install_scripts.py"],
         [py, "scripts/test_compare_latents.py"],
         [py, "scripts/test_release_gate_gpu.py"],
+        [py, "scripts/test_magi2_quantize_modal.py"],
         [py, "-m", "unittest", "discover", "-s", "comfyui", "-p", "test_*.py", "-v"],
     ]
     _run_parallel(cmds)

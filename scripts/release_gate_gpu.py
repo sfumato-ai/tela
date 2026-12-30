@@ -113,6 +113,7 @@ def _spec(
     audio_mode: str = "forced",
     expected_audio_rate: int | None = None,
     expected_audio_channels: int | None = None,
+    max_audio_comb_40hz_db: float | None = None,
     ram_cap_mode: str = "none",
 ) -> dict[str, Any]:
     return {
@@ -142,6 +143,7 @@ def _spec(
         "audio_mode": audio_mode,
         "expected_audio_rate": expected_audio_rate,
         "expected_audio_channels": expected_audio_channels,
+        "max_audio_comb_40hz_db": max_audio_comb_40hz_db,
         "ram_cap_mode": ram_cap_mode,
         "params": {
             "model_family": family,
@@ -421,6 +423,27 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
     ),
     # --- MAGI-2 (482B Audio-Video DiT, 44.1 kHz Stereo) ---
     _spec(
+        "magi2_cara_i2v_540p_w4a8_12fps", family="magi2", tiers=("quick", "release"),
+        scene="Scene 10 · MAGI-2 · Cara Bed Whisper (I2V 540p 9:16 12.5fps 6-step DMD2 fast gate, seed 42)",
+        required_slots=(
+            "magi2_ckpt", "magi2_text_encoder", "magi2_turbo_vae", "magi2_video_vae",
+            "magi2_audio_vae", "magi2_audio_stats", "magi2_dmd2_lora", "cara_face", "prompt_magi2_cara",
+        ),
+        args=(
+            "--checkpoint", "{magi2_ckpt}", "--text-encoder", "{magi2_text_encoder}",
+            "--turbo-vae", "{magi2_turbo_vae}", "--video-vae", "{magi2_video_vae}",
+            "--audio-vae", "{magi2_audio_vae}", "--audio-latent-stats", "{magi2_audio_stats}",
+            "--lora", "{magi2_dmd2_lora}:1.0:branch",
+            "--ref", "{cara_face}", "--prompt", "@{prompt_magi2_cara}",
+            "--resolution", "540p", "--aspect-ratio", "9:16", "--seconds", "5.0", "--fps", "12.5",
+            "--steps", "6", "--spark", "on", "--seed", "42",
+        ),
+        quant="dit=asym_w4a8_int8,text=asym_w4a8_int8", lora_mode="branch", spark="on",
+        min_vram_gib=24, resident_min_vram_gib=24, min_ram_gib=64,
+        expected_frames=65, fps=12.5, audio_mode="generate",
+        expected_audio_rate=44100, expected_audio_channels=2, max_audio_comb_40hz_db=1.5,
+    ),
+    _spec(
         "magi2_cara_i2v_540p_w4a8", family="magi2", tiers=("release",),
         scene="Scene 10 · MAGI-2 · Cara Bed Whisper (I2V 540p 9:16 25fps, seed 42)",
         required_slots=(
@@ -440,7 +463,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         quant="dit=asym_w4a8_int8,text=asym_w4a8_int8", lora_mode="branch", spark="on",
         min_vram_gib=24, resident_min_vram_gib=24, min_ram_gib=64,
         expected_frames=126, fps=25.0, audio_mode="generate",
-        expected_audio_rate=44100, expected_audio_channels=2,
+        expected_audio_rate=44100, expected_audio_channels=2, max_audio_comb_40hz_db=1.5,
     ),
     _spec(
         "magi2_cara_t2v_540p_exl3", family="magi2", tiers=("release",),
@@ -459,7 +482,28 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         quant="dit=exl3,text=q4_k", lora_mode="none", spark="on",
         min_vram_gib=24, resident_min_vram_gib=24, min_ram_gib=64,
         expected_frames=65, fps=12.5, audio_mode="generate",
-        expected_audio_rate=44100, expected_audio_channels=2,
+        expected_audio_rate=44100, expected_audio_channels=2, max_audio_comb_40hz_db=1.5,
+    ),
+    _spec(
+        "magi2_serve_v2_soak_gpu", family="magi2", tiers=("release",),
+        scene="Server v2 MAGI-2 real-GPU soak (--start-free 2-cycle /v1/videos + 44.1 kHz stereo + POST /free 0 MiB leak + /metrics + SIGTERM drain)",
+        required_slots=(
+            "magi2_ckpt", "magi2_text_encoder", "magi2_turbo_vae", "magi2_video_vae",
+            "magi2_audio_vae", "magi2_audio_stats", "cara_face", "prompt_magi2_cara",
+        ),
+        optional_slots=("magi2_dmd2_lora",),
+        args=(
+            "--checkpoint", "{magi2_ckpt}", "--text-encoder", "{magi2_text_encoder}",
+            "--turbo-vae", "{magi2_turbo_vae}", "--video-vae", "{magi2_video_vae}",
+            "--audio-vae", "{magi2_audio_vae}", "--audio-latent-stats", "{magi2_audio_stats}",
+            "--start-free",
+        ),
+        opt_args=(("magi2_dmd2_lora", ("--lora", "{magi2_dmd2_lora}:1.0:branch")),),
+        quant="dit=asym_w4a8_int8,text=asym_w4a8_int8", lora_mode="branch", spark="on",
+        decode_mode="serve_soak", serve_soak=True,
+        min_vram_gib=24, resident_min_vram_gib=24, min_ram_gib=64,
+        expected_frames=65, fps=12.5, audio_mode="generate",
+        expected_audio_rate=44100, expected_audio_channels=2, max_audio_comb_40hz_db=1.5,
     ),
 )
 
@@ -948,6 +992,7 @@ def probe_media_integrity(
     audio_mode: str = "forced",
     expected_audio_rate: int | None = None,
     expected_audio_channels: int | None = None,
+    max_audio_comb_40hz_db: float | None = None,
 ) -> dict[str, Any]:
     """Audit decoded video/audio container using ffprobe `-count_frames` (NEVER `nb_frames`)."""
     ffprobe = shutil.which("ffprobe")
@@ -1054,6 +1099,14 @@ def probe_media_integrity(
             if comb["audio_rms_dbfs"] < DEFAULT_RATCHET_POLICY["min_audio_rms_dbfs"]:
                 failures.append(
                     f"audio_rms_dbfs={comb['audio_rms_dbfs']:.2f} < {DEFAULT_RATCHET_POLICY['min_audio_rms_dbfs']:.1f} dBFS"
+                )
+            if (
+                max_audio_comb_40hz_db is not None
+                and comb["audio_comb_40hz_db"] is not None
+                and float(comb["audio_comb_40hz_db"]) > float(max_audio_comb_40hz_db)
+            ):
+                failures.append(
+                    f"audio_comb_40hz_db={float(comb['audio_comb_40hz_db']):.2f} > {float(max_audio_comb_40hz_db):.2f} dB"
                 )
     else:
         out["audio_comb_40hz_db"] = None
@@ -1395,16 +1448,134 @@ def format_comparison_markdown(
     return "\n".join(lines) + "\n"
 
 
-def load_and_resolve_manifest(manifest_path: Path) -> dict[str, Path]:
+_MAGI2_DISCOVERY_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "magi2_ckpt": (
+        "w4a8-convrot/model.safetensors.index.json",
+        "magi2/w4a8-convrot/model.safetensors.index.json",
+        "w4a8-convrot",
+    ),
+    "magi2_ckpt_exl3": (
+        "ud-exl3-2.5/model.safetensors.index.json",
+        "magi2/ud-exl3-2.5/model.safetensors.index.json",
+        "ud-exl3-3.0/model.safetensors.index.json",
+        "ud-exl3-2.0/model.safetensors.index.json",
+        "exl3/model.safetensors.index.json",
+    ),
+    "magi2_text_encoder": (
+        "alisson/qwen3.5_27b_w4a8_int.safetensors",
+        "magi2/alisson/qwen3.5_27b_w4a8_int.safetensors",
+        "qwen35-27b-gguf/Qwen3.5-27B-Q4_K_M.gguf",
+        "magi2/qwen35-27b-gguf/Qwen3.5-27B-Q4_K_M.gguf",
+        "qwen3.5_27b_w4a8_int.safetensors",
+    ),
+    "magi2_turbo_vae": (
+        "turbo-vaed/model.safetensors",
+        "magi2/turbo-vaed/model.safetensors",
+        "turbovaed.safetensors",
+    ),
+    "magi2_video_vae": (
+        "wan22-vae/split_files/vae/wan2.2_vae.safetensors",
+        "magi2/wan22-vae/split_files/vae/wan2.2_vae.safetensors",
+        "wan22-vae/wan2.2_vae.safetensors",
+        "wan2.2_vae.safetensors",
+    ),
+    "magi2_audio_vae": (
+        "ear-vae/ear_vae_44k.safetensors",
+        "magi2/ear-vae/ear_vae_44k.safetensors",
+        "ear_vae_44k.safetensors",
+    ),
+    "magi2_audio_stats": (
+        "w4a8-convrot/audio_latent_stats.safetensors",
+        "magi2/w4a8-convrot/audio_latent_stats.safetensors",
+        "official-meta/audio_latent_stats.safetensors",
+        "magi2/official-meta/audio_latent_stats.safetensors",
+        "audio_latent_stats.safetensors",
+    ),
+    "magi2_dmd2_lora": (
+        "alisson/loras/magi2_dmd2_v4_4-6step_WIP_g0120.safetensors",
+        "magi2/alisson/loras/magi2_dmd2_v4_4-6step_WIP_g0120.safetensors",
+        "alisson/loras/magi2_dmd2_v3_4-6step_WIP_g0042.safetensors",
+        "loras/magi2_dmd2_v4.safetensors",
+    ),
+    "cara_face": (
+        "cara-face.png",
+        "refs/cara-face.png",
+        "canonical/refs/cara-face.png",
+    ),
+    "prompt_magi2_cara": (
+        "renders_cara/prompt_cara.txt",
+        "prompts/10_magi2_cara.txt",
+        "canonical/prompts/10_magi2_cara.txt",
+    ),
+}
+
+
+def discover_magi2_assets(
+    overrides: dict[str, Path] | None = None,
+    *,
+    search_roots: list[Path] | None = None,
+) -> dict[str, Path]:
+    """Auto-discover MAGI-2 asset slots from search_roots, $TELA_MODELS, and /mnt/stash4t/models/magi2."""
+    roots: list[Path] = []
+    if search_roots is not None:
+        roots.extend(Path(r) for r in search_roots)
+    else:
+        if env_models := os.environ.get("TELA_MODELS", "").strip():
+            em = Path(os.path.expanduser(env_models))
+            roots.extend((em / "magi2", em))
+        roots.extend((Path("/mnt/stash4t/models/magi2"), Path("/mnt/stash4t/models")))
+
+    discovered: dict[str, Path] = {}
+    for slot, rels in _MAGI2_DISCOVERY_CANDIDATES.items():
+        for root in roots:
+            if not root.exists():
+                continue
+            for rel in rels:
+                cand = root / rel
+                if cand.exists():
+                    discovered[slot] = cand
+                    break
+            if slot in discovered:
+                break
+    if overrides:
+        for k, v in overrides.items():
+            discovered[str(k)] = Path(v)
+    return discovered
+
+
+def parse_slot_overrides(raw_overrides: list[str] | None) -> dict[str, Path]:
+    out: dict[str, Path] = {}
+    for raw in raw_overrides or ():
+        key, sep, val = raw.partition("=")
+        key, val = key.strip(), val.strip()
+        if not sep or not key or not val:
+            raise ValueError(f"invalid --slot value {raw!r} (expected KEY=PATH)")
+        out[key] = Path(os.path.expanduser(os.path.expandvars(val)))
+    return out
+
+
+def load_and_resolve_manifest(
+    manifest_path: Path,
+    *,
+    auto_discover_magi2: bool = False,
+    cli_overrides: dict[str, Path] | None = None,
+    search_roots: list[Path] | None = None,
+) -> dict[str, Path]:
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     slots = raw.get("assets", raw.get("models", raw)) if isinstance(raw, dict) else {}
     if not isinstance(slots, dict):
         raise ValueError("manifest JSON must be an object mapping slot -> path")
-    return {
+    resolved = {
         str(k): Path(os.path.expanduser(os.path.expandvars(v.strip())))
         for k, v in slots.items()
         if isinstance(v, str) and v.strip()
     }
+    if auto_discover_magi2:
+        for k, v in discover_magi2_assets(search_roots=search_roots).items():
+            resolved.setdefault(k, v)
+    if cli_overrides:
+        resolved.update(cli_overrides)
+    return resolved
 
 
 def select_cases(
@@ -1523,18 +1694,51 @@ def build_case_commands(
         commands.append(_wrap_guard(c, guard_cmd))
         plan["serve_soak_cfg"] = soak_cfg
         plan["serve_soak_out"] = soak_out
-        plan["serve_soak_payload"] = {
-            "serve_cmd": serve_cmd,
-            "work_dir": str(work_dir),
-            "serve_work_dir": str(soak_work),
-            "dama_sheet": str(manifest["dama_sheet"]),
-            "guide_crush": str(manifest["guide_crush"]),
-            "prompt_path": str(manifest["prompt_01_crush"]),
-            "expected_frames": int(spec.get("expected_frames") or 73),
-            "fps": float(spec.get("fps", 24.0)),
-            "audio_mode": str(spec.get("audio_mode", "forced")),
-            "cycles": 2,
-        }
+        if spec.get("family") == "magi2":
+            plan["serve_soak_payload"] = {
+                "family": "magi2",
+                "serve_cmd": serve_cmd,
+                "work_dir": str(work_dir),
+                "serve_work_dir": str(soak_work),
+                "prompt_path": str(manifest["prompt_magi2_cara"]),
+                "request_fields": [
+                    ["seconds", "5.0"],
+                    ["fps", str(float(spec.get("fps", 12.5)))],
+                    ["steps", "6"],
+                    ["spark", "on"],
+                    ["seed", "42"],
+                    ["options", "resolution=540p"],
+                    ["options", "aspect-ratio=9:16"],
+                    ["options", "audio-shift=3.0"],
+                ],
+                "request_files": [
+                    {"field": "image", "path": str(manifest["cara_face"]), "content_type": "image/png"},
+                ],
+                "expected_frames": int(spec.get("expected_frames") or 65),
+                "fps": float(spec.get("fps", 12.5)),
+                "audio_mode": str(spec.get("audio_mode", "generate")),
+                "expected_audio_rate": spec.get("expected_audio_rate"),
+                "expected_audio_channels": spec.get("expected_audio_channels"),
+                "max_audio_comb_40hz_db": spec.get("max_audio_comb_40hz_db"),
+                "cycles": 2,
+            }
+        else:
+            plan["serve_soak_payload"] = {
+                "family": str(spec.get("family", "h3")),
+                "serve_cmd": serve_cmd,
+                "work_dir": str(work_dir),
+                "serve_work_dir": str(soak_work),
+                "dama_sheet": str(manifest["dama_sheet"]),
+                "guide_crush": str(manifest["guide_crush"]),
+                "prompt_path": str(manifest["prompt_01_crush"]),
+                "expected_frames": int(spec.get("expected_frames") or 73),
+                "fps": float(spec.get("fps", 24.0)),
+                "audio_mode": str(spec.get("audio_mode", "forced")),
+                "expected_audio_rate": spec.get("expected_audio_rate"),
+                "expected_audio_channels": spec.get("expected_audio_channels"),
+                "max_audio_comb_40hz_db": spec.get("max_audio_comb_40hz_db"),
+                "cycles": 2,
+            }
     elif spec.get("extend_chain"):
         seg1 = work_dir / f"{cid}_seg1.safetensors"
         seg2 = work_dir / f"{cid}_seg2.safetensors"
@@ -1784,8 +1988,36 @@ def run_serve_v2_soak(cfg: dict[str, Any], out_path: Path | None = None) -> dict
 
     serve_cmd = [*cfg["serve_cmd"], "--listen", f"{host}:{port}", "--api-key", api_key]
     prompt_text = Path(cfg["prompt_path"]).read_text(encoding="utf-8").strip()
-    dama_bytes = Path(cfg["dama_sheet"]).read_bytes()
-    guide_bytes = Path(cfg["guide_crush"]).read_bytes()
+    audio_mode = str(cfg.get("audio_mode") or "forced")
+    if "request_fields" in cfg or "request_files" in cfg:
+        req_fields: list[tuple[str, str]] = [("prompt", prompt_text)] + [
+            (str(k), str(v)) for k, v in (cfg.get("request_fields") or ())
+        ]
+        req_files: list[tuple[str, str, str, bytes]] = [
+            (
+                str(f["field"]),
+                Path(f["path"]).name,
+                str(f.get("content_type", "application/octet-stream")),
+                Path(f["path"]).read_bytes(),
+            )
+            for f in (cfg.get("request_files") or ())
+        ]
+    else:
+        dama_bytes = Path(cfg["dama_sheet"]).read_bytes()
+        guide_bytes = Path(cfg["guide_crush"]).read_bytes()
+        req_fields = [
+            ("prompt", prompt_text),
+            ("size", "0.92mp"),
+            ("frames", str(int(cfg.get("expected_frames") or 73))),
+            ("options", f"audio={audio_mode}"),
+            ("spark", "on"),
+            ("seed", "1489"),
+            ("knots", "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0"),
+        ]
+        req_files = [
+            ("image", Path(cfg["dama_sheet"]).name, "image/png", dama_bytes),
+            ("video", Path(cfg["guide_crush"]).name, "video/mp4", guide_bytes),
+        ]
 
     stderr_path = work_dir / "serve_v2_soak_stderr.log"
     post_free_vram_mib: list[float] = []
@@ -1817,24 +2049,9 @@ def run_serve_v2_soak(cfg: dict[str, Any], out_path: Path | None = None) -> dict
             if not ready:
                 raise RuntimeError(f"tela serve did not become ready on {host}:{port} within {startup_timeout_s}s")
 
-            # 2. Multi-cycle Ref2VA -> SSE /events -> /content -> ffprobe -> DELETE -> POST /free -> /metrics.
+            # 2. Multi-cycle render -> SSE /events -> /content -> ffprobe -> DELETE -> POST /free -> /metrics.
             for cycle in range(cycles):
-                audio_mode = str(cfg.get("audio_mode") or "forced")
-                mp_body, mp_ct = _encode_multipart_form(
-                    fields=[
-                        ("prompt", prompt_text),
-                        ("size", "0.92mp"),
-                        ("frames", str(int(cfg.get("expected_frames") or 73))),
-                        ("options", f"audio={audio_mode}"),
-                        ("spark", "on"),
-                        ("seed", "1489"),
-                        ("knots", "1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0"),
-                    ],
-                    files=[
-                        ("image", Path(cfg["dama_sheet"]).name, "image/png", dama_bytes),
-                        ("video", Path(cfg["guide_crush"]).name, "video/mp4", guide_bytes),
-                    ],
-                )
+                mp_body, mp_ct = _encode_multipart_form(fields=req_fields, files=req_files)
                 st_c, _, body_c = _http_request(
                     host,
                     port,
@@ -1874,6 +2091,9 @@ def run_serve_v2_soak(cfg: dict[str, Any], out_path: Path | None = None) -> dict
                     expected_frames=int(cfg.get("expected_frames") or 73),
                     fps=float(cfg.get("fps", 24.0)),
                     audio_mode=audio_mode,
+                    expected_audio_rate=cfg.get("expected_audio_rate"),
+                    expected_audio_channels=cfg.get("expected_audio_channels"),
+                    max_audio_comb_40hz_db=cfg.get("max_audio_comb_40hz_db"),
                 )
                 last_media_info = media_info
                 if media_info.get("failures"):
@@ -1962,6 +2182,8 @@ def run_serve_v2_soak(cfg: dict[str, Any], out_path: Path | None = None) -> dict
         "actual_nb_read_frames": last_media_info.get("actual_nb_read_frames"),
         "video_duration_s": last_media_info.get("video_duration_s"),
         "audio_duration_s": last_media_info.get("audio_duration_s"),
+        "audio_sample_rate": last_media_info.get("audio_sample_rate"),
+        "audio_channels": last_media_info.get("audio_channels"),
         "resolved_codec": last_media_info.get("resolved_codec"),
         "noise_floor": last_media_info.get("noise_floor"),
         "audio_comb_40hz_db": last_media_info.get("audio_comb_40hz_db"),
@@ -1985,6 +2207,8 @@ def _merge_serve_soak_doc(dst: dict[str, Any], soak_doc: dict[str, Any], all_war
         "actual_nb_read_frames",
         "video_duration_s",
         "audio_duration_s",
+        "audio_sample_rate",
+        "audio_channels",
         "resolved_codec",
         "noise_floor",
         "audio_comb_40hz_db",
@@ -2163,9 +2387,9 @@ def run_case(
             "oom_killed": bool(r0.get("oom_killed", False)),
         })
     if r_lat := plan.get("replay_latent_path"):
-        base["latent_compare"] = cl.compare_files(Path(plan["latent_path"]), Path(r_lat), mode=spec["compare_mode"], explicit_tensors=["video"])
+        base["latent_compare"] = cl.compare_files(Path(plan["latent_path"]), Path(r_lat), mode=spec["compare_mode"])
     if q_lat := plan.get("quant_latent_path"):
-        base["quant_compare"] = cl.compare_files(Path(plan["latent_path"]), Path(q_lat), mode="quant", explicit_tensors=["video"])
+        base["quant_compare"] = cl.compare_files(Path(plan["latent_path"]), Path(q_lat), mode="quant")
     if media_p := plan.get("media_path"):
         media_info = probe_media_integrity(
             Path(media_p),
@@ -2174,10 +2398,13 @@ def run_case(
             audio_mode=str(spec.get("audio_mode", "none")),
             expected_audio_rate=spec.get("expected_audio_rate"),
             expected_audio_channels=spec.get("expected_audio_channels"),
+            max_audio_comb_40hz_db=spec.get("max_audio_comb_40hz_db"),
         )
         base["actual_nb_read_frames"] = media_info.get("actual_nb_read_frames")
         base["video_duration_s"] = media_info.get("video_duration_s")
         base["audio_duration_s"] = media_info.get("audio_duration_s")
+        base["audio_sample_rate"] = media_info.get("audio_sample_rate")
+        base["audio_channels"] = media_info.get("audio_channels")
         base["resolved_codec"] = media_info.get("resolved_codec")
         base["noise_floor"] = media_info.get("noise_floor")
         base["audio_comb_40hz_db"] = media_info.get("audio_comb_40hz_db")
@@ -2197,6 +2424,8 @@ def _git_rev() -> str:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Cross-Release JSON Parameter-Matrix GPU Gate for Tela (Schema v2).")
     p.add_argument("--manifest", required=True, type=Path)
+    p.add_argument("--slot", action="append", default=None, help="Override asset slot path (KEY=PATH)")
+    p.add_argument("--no-auto-discover", action="store_true", help="Disable MAGI-2 automatic asset discovery")
     p.add_argument("--bin", "--tela-bin", dest="tela_bin", type=Path, default=None)
     p.add_argument("--tier", choices=("quick", "release"), default="quick")
     p.add_argument("--family", action="append", default=None, help="Filter by model family (quick tier only)")
@@ -2250,7 +2479,12 @@ def main(argv: list[str] | None = None) -> int:
         print("release_gate_gpu: error: --allow-missing is forbidden on --tier release", file=sys.stderr)
         return 2
     try:
-        manifest = load_and_resolve_manifest(args.manifest)
+        cli_slots = parse_slot_overrides(args.slot)
+        manifest = load_and_resolve_manifest(
+            args.manifest,
+            auto_discover_magi2=not args.no_auto_discover,
+            cli_overrides=cli_slots,
+        )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"release_gate_gpu: error loading manifest: {exc}", file=sys.stderr)
         return 2

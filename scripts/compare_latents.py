@@ -119,17 +119,38 @@ def load_safetensors(path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, s
 
 
 def _finalize_metrics(
-    max_abs: float, sum_d2: float, sum_b2: float, sum_a2: float, dot_ba: float, n: int, min_row_cos: float | None
+    max_abs: float,
+    peak_b: float,
+    sum_d2: float,
+    sum_b2: float,
+    sum_a2: float,
+    dot_ba: float,
+    n: int,
+    min_row_cos: float | None,
 ) -> dict[str, Any]:
     norm_b, norm_a, norm_d = math.sqrt(sum_b2), math.sqrt(sum_a2), math.sqrt(sum_d2)
+    rmse = math.sqrt(sum_d2 / n)
     rel_l2 = (0.0 if norm_d == 0.0 else float("inf")) if norm_b == 0.0 else (norm_d / norm_b)
+    if rmse == 0.0:
+        psnr_db = float("inf")
+    elif peak_b == 0.0:
+        psnr_db = 0.0
+    else:
+        psnr_db = 20.0 * math.log10(peak_b / rmse)
     if max_abs == 0.0 or (norm_b == 0.0 and norm_a == 0.0):
         global_cos = 1.0
     elif norm_b == 0.0 or norm_a == 0.0:
         global_cos = 0.0
     else:
         global_cos = max(-1.0, min(1.0, dot_ba / (norm_b * norm_a)))
-    return {"max_abs": max_abs, "rmse": math.sqrt(sum_d2 / n), "rel_l2": rel_l2, "global_cos": global_cos, "min_row_cos": min_row_cos}
+    return {
+        "max_abs": max_abs,
+        "rmse": rmse,
+        "rel_l2": rel_l2,
+        "psnr_db": psnr_db,
+        "global_cos": global_cos,
+        "min_row_cos": min_row_cos,
+    }
 
 
 def _compute_metrics(
@@ -148,6 +169,7 @@ def _compute_metrics(
             return None, f"non-finite values detected (before={nf_b}, after={nf_a})"
         diff = arr_a - arr_b
         max_abs = float(np.max(np.abs(diff)))
+        peak_b = float(np.max(np.abs(arr_b)))
         min_rc: float | None = None
         if len(shape) >= 2:
             if max_abs == 0.0:
@@ -166,6 +188,7 @@ def _compute_metrics(
                 min_rc = float(np.min(cos))
         return _finalize_metrics(
             max_abs,
+            peak_b,
             float(np.dot(diff.ravel(), diff.ravel())),
             float(np.dot(arr_b.ravel(), arr_b.ravel())),
             float(np.dot(arr_a.ravel(), arr_a.ravel())),
@@ -178,8 +201,11 @@ def _compute_metrics(
     nf_a = sum(1 for v in arr_a if not math.isfinite(v))
     if nf_b or nf_a:
         return None, f"non-finite values detected (before={nf_b}, after={nf_a})"
-    max_abs = sum_d2 = sum_b2 = sum_a2 = dot_ba = 0.0
+    max_abs = peak_b = sum_d2 = sum_b2 = sum_a2 = dot_ba = 0.0
     for vb, va in zip(arr_b, arr_a):
+        avb = abs(vb)
+        if avb > peak_b:
+            peak_b = avb
         d = va - vb
         ad = abs(d)
         if ad > max_abs:
@@ -209,7 +235,7 @@ def _compute_metrics(
                 rc = 1.0 if (all_eq or (rb2 == 0.0 and ra2 == 0.0)) else (0.0 if (rb2 == 0.0 or ra2 == 0.0) else max(-1.0, min(1.0, rdot / (math.sqrt(rb2) * math.sqrt(ra2)))))
                 if rc < min_rc:
                     min_rc = rc
-    return _finalize_metrics(max_abs, sum_d2, sum_b2, sum_a2, dot_ba, len(arr_b), min_rc), None
+    return _finalize_metrics(max_abs, peak_b, sum_d2, sum_b2, sum_a2, dot_ba, len(arr_b), min_rc), None
 
 
 def compare_tensor(
@@ -232,7 +258,7 @@ def compare_tensor(
         "name": name, "dtype_before": dtype_b, "dtype_after": dtype_a,
         "shape_before": shape_b, "shape_after": shape_a, "numel": int(before_entry["numel"]),
         "sha256_before": sha_b, "sha256_after": sha_a, "sha256_match": sha_b == sha_a,
-        "max_abs": None, "rmse": None, "rel_l2": None, "global_cos": None, "min_row_cos": None,
+        "max_abs": None, "rmse": None, "rel_l2": None, "psnr_db": None, "global_cos": None, "min_row_cos": None,
     }
     if shape_b != shape_a:
         return {**base, "status": "FAIL", "reasons": [f"shape mismatch: before={shape_b} after={shape_a}"]}
@@ -259,6 +285,8 @@ def compare_tensor(
         reasons.append(f"global_cos={float(metrics['global_cos']):.6f} < {thresholds['global_cos']:.6f}")
     if metrics["min_row_cos"] is not None and float(metrics["min_row_cos"]) < float(thresholds["min_row_cos"]):
         reasons.append(f"min_row_cos={float(metrics['min_row_cos']):.6f} < {thresholds['min_row_cos']:.6f}")
+    if thresholds.get("min_psnr_db") is not None and float(metrics["psnr_db"]) < float(thresholds["min_psnr_db"]):
+        reasons.append(f"psnr_db={float(metrics['psnr_db']):.2f} < {float(thresholds['min_psnr_db']):.2f}")
     return {**base, "status": "PASS" if not reasons else "FAIL", "reasons": reasons}
 
 
@@ -319,7 +347,7 @@ def format_report(report: dict[str, Any]) -> str:
         f"[compare_latents] mode={report['mode']} status={'PASS' if report['passed'] else 'FAIL'}",
         f"  before: {report['before']}",
         f"  after : {report['after']}",
-        f"  {'tensor':<12} {'dtype':<9} {'shape':<20} {'sha256':<15} {'max_abs':>10} {'rmse':>10} {'rel_l2':>10} {'global_cos':>10} {'min_row_cos':>11} {'res':>4}",
+        f"  {'tensor':<12} {'dtype':<9} {'shape':<20} {'sha256':<15} {'max_abs':>10} {'rmse':>10} {'rel_l2':>10} {'psnr_db':>8} {'global_cos':>10} {'min_row_cos':>11} {'res':>4}",
     ]
     fmt = lambda v, spec: "-" if v is None else format(float(v), spec)
     for t in report["tensors"]:
@@ -328,7 +356,7 @@ def format_report(report: dict[str, Any]) -> str:
         lines.append(
             f"  {t['name']:<12} {dt:<9} {str(t.get('shape_before', t.get('shape_after', '-'))):<20} {sha:<15} "
             f"{fmt(t.get('max_abs'), '.3e'):>10} {fmt(t.get('rmse'), '.3e'):>10} {fmt(t.get('rel_l2'), '.3e'):>10} "
-            f"{fmt(t.get('global_cos'), '.6f'):>10} {fmt(t.get('min_row_cos'), '.6f'):>11} {t['status']:>4}"
+            f"{fmt(t.get('psnr_db'), '.2f'):>8} {fmt(t.get('global_cos'), '.6f'):>10} {fmt(t.get('min_row_cos'), '.6f'):>11} {t['status']:>4}"
         )
     if report["failures"]:
         lines.append("  failures:")
@@ -358,6 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-rel-l2", type=float, default=None)
     p.add_argument("--min-cos", type=float, default=None)
     p.add_argument("--min-row-cos", type=float, default=None)
+    p.add_argument("--min-psnr", type=float, default=None)
     p.add_argument("--json-out", type=Path, default=None)
     p.add_argument("--quiet", action="store_true")
     return p
@@ -365,7 +394,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    overrides = {"max_abs": args.max_abs, "rmse": args.max_rmse, "rel_l2": args.max_rel_l2, "global_cos": args.min_cos, "min_row_cos": args.min_row_cos}
+    overrides = {
+        "max_abs": args.max_abs,
+        "rmse": args.max_rmse,
+        "rel_l2": args.max_rel_l2,
+        "global_cos": args.min_cos,
+        "min_row_cos": args.min_row_cos,
+        "min_psnr_db": args.min_psnr,
+    }
     try:
         report = compare_files(args.before, args.after, mode=args.mode, explicit_tensors=args.tensors, all_tensors=args.all_tensors, threshold_overrides=overrides)
     except (SafetensorsFormatError, OSError, ValueError) as exc:
