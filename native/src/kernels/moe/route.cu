@@ -26,7 +26,7 @@ enum class TopkPath : std::uint8_t {
 };
 
 TopkPath pick_topk_path(const Shape& shape) noexcept {
-  if (shape.top_k == k_topk8 && (shape.experts % 4) == 0) {
+  if (shape.top_k == k_topk8) {
     if (shape.experts <= 128) return TopkPath::warp32_128;
     if (shape.experts <= 256) return TopkPath::warp32_256;
   }

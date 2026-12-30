@@ -137,12 +137,26 @@ Coded quantize_i8(const __nv_bfloat16* x, int m, int cols, int convrot_groupsize
 }
 
 void multiply_i8(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+  TELA_CHECK(x.rows >= 0, "linear::ext::multiply_i8: negative x.rows");
   TELA_CHECK(!w.is_asym_w4a8 && w.dense.format == seppia::weights::QuantFormat::int8,
              "linear::ext::multiply_i8: requires int8 dense weight");
-  TELA_CHECK(w.dense.data != nullptr && w.dense.scales != nullptr && y != nullptr,
-             "linear::ext::multiply_i8: null weight, scale, or output");
+  TELA_CHECK(w.dense.rows > 0 && w.dense.cols > 0 && (w.dense.cols % 16) == 0,
+             "linear::ext::multiply_i8: invalid dense weight shape");
+  TELA_CHECK(w.dense.layout == seppia::weights::DenseLayout::row_major && w.dense.global_scale == 1.0f,
+             "linear::ext::multiply_i8: requires row_major int8 weight with global_scale == 1");
+  TELA_CHECK(w.dense.data != nullptr && w.dense.scales != nullptr,
+             "linear::ext::multiply_i8: null weight or scale");
   TELA_CHECK(x.cols == w.dense.cols, "linear::ext::multiply_i8: cols mismatch");
   if (x.rows == 0) return;
+  TELA_CHECK(x.codes != nullptr && x.scale != nullptr && y != nullptr,
+             "linear::ext::multiply_i8: null activation or output pointer");
+  const std::size_t y_bytes =
+      static_cast<std::size_t>(x.rows) * static_cast<std::size_t>(w.dense.rows) * sizeof(__nv_bfloat16);
+  const std::size_t x_codes_bytes = static_cast<std::size_t>(x.rows) * static_cast<std::size_t>(x.cols);
+  const std::size_t x_scale_bytes = static_cast<std::size_t>(x.rows) * sizeof(float);
+  TELA_CHECK(!tela::overlaps(y, y_bytes, x.codes, x_codes_bytes) &&
+                 !tela::overlaps(y, y_bytes, x.scale, x_scale_bytes),
+             "linear::ext::multiply_i8: y overlaps coded activation");
   asym_w4a8::multiply_i8_bf16(x, static_cast<const std::int8_t*>(w.dense.data),
                               static_cast<const float*>(w.dense.scales), w.dense.rows, y, stream);
 }

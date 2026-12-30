@@ -138,6 +138,7 @@ class Dit {
     std::size_t piece_count = 0;
     std::uint64_t tier_layout_hash = 0;
     std::uintptr_t uploader_ptr = 0;
+    std::uintptr_t stream_ptr = 0;
 
     bool operator==(const RingKey&) const noexcept = default;
   };

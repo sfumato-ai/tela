@@ -569,44 +569,48 @@ __device__ __forceinline__ std::uint32_t swiglu7_pair(std::uint32_t g_pair, std:
 __global__ void __launch_bounds__(k_block)
 swiglu7_bf16_vec8_kernel(const uint4* __restrict__ gate_up, uint4* __restrict__ out, int rows, int vec_inter) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  const std::size_t total = std::size_t(rows) * std::size_t(vec_inter);
+  const std::size_t vi = std::size_t(vec_inter);
+  const std::size_t total = std::size_t(rows) * vi;
   if (idx >= total) return;
-  const std::size_t r = idx / std::size_t(vec_inter);
-  const std::size_t c = idx - r * std::size_t(vec_inter);
-  const uint4* row = gate_up + r * std::size_t(2 * vec_inter);
+  const std::size_t r = idx / vi;
+  const std::size_t c = idx - r * vi;
+  const uint4* row = gate_up + r * (std::size_t{2} * vi);
   const uint4 g = row[c];
-  const uint4 u = row[std::size_t(vec_inter) + c];
+  const uint4 u = row[vi + c];
   out[idx] = make_uint4(swiglu7_pair(g.x, u.x), swiglu7_pair(g.y, u.y), swiglu7_pair(g.z, u.z), swiglu7_pair(g.w, u.w));
 }
 
 __global__ void __launch_bounds__(k_block)
 swiglu7_bf16_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __restrict__ out, int rows, int inter) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  const std::size_t total = std::size_t(rows) * std::size_t(inter);
+  const std::size_t iv = std::size_t(inter);
+  const std::size_t total = std::size_t(rows) * iv;
   if (idx >= total) return;
-  const std::size_t r = idx / std::size_t(inter);
-  const std::size_t c = idx - r * std::size_t(inter);
-  const __nv_bfloat16* row = gate_up + r * std::size_t(2 * inter);
-  out[idx] = from_f32<__nv_bfloat16>(kernels::swiglu7_f32(to_f32(row[c]), to_f32(row[std::size_t(inter) + c])));
+  const std::size_t r = idx / iv;
+  const std::size_t c = idx - r * iv;
+  const __nv_bfloat16* row = gate_up + r * (std::size_t{2} * iv);
+  out[idx] = from_f32<__nv_bfloat16>(kernels::swiglu7_f32(to_f32(row[c]), to_f32(row[iv + c])));
 }
 
 template <class ElemT>
 __global__ void __launch_bounds__(k_block)
 split_qkv_kernel(const ElemT* __restrict__ qkv, ElemT* __restrict__ q, ElemT* __restrict__ k, ElemT* __restrict__ v,
                  int rows, int q_dim, int kv_dim) {
-  const int stride = q_dim + 2 * kv_dim;
+  const std::size_t qd = std::size_t(q_dim);
+  const std::size_t kvd = std::size_t(kv_dim);
+  const std::size_t stride = qd + std::size_t{2} * kvd;
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  const std::size_t total = std::size_t(rows) * std::size_t(stride);
+  const std::size_t total = std::size_t(rows) * stride;
   if (idx >= total) return;
-  const std::size_t r = idx / std::size_t(stride);
-  const int c = static_cast<int>(idx - r * std::size_t(stride));
+  const std::size_t r = idx / stride;
+  const std::size_t c = idx - r * stride;
   const ElemT val = qkv[idx];
-  if (c < q_dim) {
-    q[r * std::size_t(q_dim) + std::size_t(c)] = val;
-  } else if (c < q_dim + kv_dim) {
-    k[r * std::size_t(kv_dim) + std::size_t(c - q_dim)] = val;
+  if (c < qd) {
+    q[r * qd + c] = val;
+  } else if (c < qd + kvd) {
+    k[r * kvd + (c - qd)] = val;
   } else {
-    v[r * std::size_t(kv_dim) + std::size_t(c - q_dim - kv_dim)] = val;
+    v[r * kvd + (c - qd - kvd)] = val;
   }
 }
 
@@ -932,12 +936,12 @@ void split_qkv_bf16(const __nv_bfloat16* qkv, __nv_bfloat16* q, __nv_bfloat16* k
       is_aligned16(v)) {
     const int q_v = q_dim >> 3;
     const int kv_v = kv_dim >> 3;
-    const std::size_t total = std::size_t(rows) * std::size_t(q_v + 2 * kv_v);
+    const std::size_t total = std::size_t(rows) * (std::size_t(q_v) + std::size_t{2} * std::size_t(kv_v));
     split_qkv_kernel<uint4><<<blocks_for(total, k_block), k_block, 0, stream>>>(
         reinterpret_cast<const uint4*>(qkv), reinterpret_cast<uint4*>(q), reinterpret_cast<uint4*>(k),
         reinterpret_cast<uint4*>(v), rows, q_v, kv_v);
   } else {
-    const std::size_t total = std::size_t(rows) * std::size_t(q_dim + 2 * kv_dim);
+    const std::size_t total = std::size_t(rows) * (std::size_t(q_dim) + std::size_t{2} * std::size_t(kv_dim));
     split_qkv_kernel<__nv_bfloat16><<<blocks_for(total, k_block), k_block, 0, stream>>>(qkv, q, k, v, rows, q_dim,
                                                                                         kv_dim);
   }

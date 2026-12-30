@@ -621,17 +621,18 @@ void test_moe_topk_warp32_oracle(Rng& rng) {
   const float qnan = std::numeric_limits<float>::quiet_NaN();
   const float pinf = std::numeric_limits<float>::infinity();
 
-  for (int experts : {64, 128, 256}) {
+  for (int experts : {12, 13, 64, 128, 256}) {
     for (int tokens : {1, 7, 33, 4097}) {
       const moe::Shape shape{256, 256, experts, top_k, moe::Format::bf16, moe::ActKind::swiglu7};
       const float scale = (experts == 128) ? 5.16f : 1.0f;
       std::vector<float> h_logits = test_gpu::rand_f32_g4(rng, sz(tokens, experts), 3.0);
       std::vector<float> h_bias = test_gpu::rand_f32_g4(rng, static_cast<std::size_t>(experts), 0.3);
 
-      // Token 0: exact bit-identical score ties on 16 experts (logit=0 -> sigmoid=0.5, equal bias=0.25) ->
+      // Token 0: exact bit-identical score ties on min(16, experts) experts (logit=0 -> sigmoid=0.5, bias=0.25) ->
       // smallest expert indices [0..7] must win deterministically.
       for (int e = 0; e < experts; ++e) h_logits[e] = -50.0f;
-      for (int e = 0; e < 16; ++e) {
+      const int tie_n = std::min(16, experts);
+      for (int e = 0; e < tie_n; ++e) {
         h_logits[e] = 0.0f;
         h_bias[static_cast<std::size_t>(e)] = 0.25f;
       }
@@ -738,6 +739,40 @@ void test_moe_topk_warp32_oracle(Rng& rng) {
     }
     require(got_counts == total_counts, "warp32 NaN topk counts mismatch");
     std::printf("  [PASS] moe topk warp32 oracle E=%d K=%d T={1,7,33,4097} + ties/extreme/NaN\n", experts, top_k);
+  }
+
+  // Exact-tie & NaN parity check on generic path (E=257 > 256, K=8) alongside warp32.
+  {
+    const int experts = 257;
+    const int tokens = 5;
+    const moe::Shape gshape{256, 256, experts, top_k, moe::Format::bf16, moe::ActKind::swiglu7};
+    std::vector<float> h_logits(sz(tokens, experts), -50.0f);
+    std::vector<float> h_bias(static_cast<std::size_t>(experts), 0.0f);
+    for (int e = 0; e < 16; ++e) h_logits[e] = 0.0f;
+    for (int e = 0; e < experts; ++e) h_logits[sz(1, experts) + e] = qnan;
+    for (int e = 0; e < experts; ++e) {
+      h_logits[sz(2, experts) + e] = (e % 5 == 0) ? qnan : static_cast<float>(e) * 0.005f;
+    }
+    const DeviceBuf<float> d_logits(h_logits), d_bias(h_bias);
+    DeviceBuf<std::int32_t> d_idx(sz(tokens, top_k)), d_counts(experts);
+    DeviceBuf<float> d_wts(sz(tokens, top_k));
+    moe::topk(d_logits.ptr, d_bias.ptr, tokens, d_idx.ptr, d_wts.ptr, d_counts.ptr, 0, gshape, 5.16f);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto got_idx = d_idx.download();
+    const auto got_wts = d_wts.download();
+    for (int k = 0; k < top_k; ++k) {
+      require(got_idx[static_cast<std::size_t>(k)] == k, "generic topk exact tie must pick smallest indices");
+    }
+    for (int t = 0; t < tokens; ++t) {
+      std::vector<int> seen(static_cast<std::size_t>(experts), 0);
+      for (int k = 0; k < top_k; ++k) {
+        const int e = got_idx[sz(t, top_k) + k];
+        require(e >= 0 && e < experts && seen[static_cast<std::size_t>(e)] == 0, "generic NaN topk invalid/dup");
+        require(std::isfinite(got_wts[sz(t, top_k) + k]), "generic NaN topk non-finite weight");
+        ++seen[static_cast<std::size_t>(e)];
+      }
+    }
+    std::printf("  [PASS] moe topk generic E=257 K=8 exact-tie + NaN parity\n");
   }
 }
 

@@ -177,10 +177,22 @@ int compute_ring_slots(const DitWeights& weights, int device, std::size_t scratc
 
   const auto vinfo = cuda::try_device_vram_info(device);
   if (!vinfo.has_value()) return min_slots;
-  const std::size_t avail = vinfo->free_bytes + ring_cap;
-  const std::size_t reserve = scratch_growth + k_ring_headroom_bytes;
-  if (avail <= reserve) return min_slots;
-  const std::size_t by_vram = (avail - reserve) / sp.slot_bytes;
+  std::size_t free_bytes = vinfo->free_bytes;
+  if (const auto dev_acct = cuda::memory_ledger().inspect({admission::ResourceKind::device, device});
+      dev_acct.has_value() && dev_acct->account.cap_bytes.has_value()) {
+    const std::size_t ledger_used = std::max(dev_acct->account.owned_bytes, dev_acct->account.observed_used_bytes);
+    const std::size_t ledger_avail = vram::sat_sub(*dev_acct->account.cap_bytes, ledger_used);
+    free_bytes = std::min(free_bytes, ledger_avail);
+  }
+  const std::size_t avail = vram::sat_add(free_bytes, ring_cap);
+  const std::size_t reserve = vram::sat_add(scratch_growth, k_ring_headroom_bytes);
+  std::size_t usable_for_ring = vram::sat_sub(avail, reserve);
+  if (const auto& explicit_budget = weights.options().vram_budget_bytes;
+      explicit_budget.has_value() && *explicit_budget > 0u) {
+    const std::size_t budget_rem = vram::sat_sub(*explicit_budget, weights.summary().vram_bytes);
+    usable_for_ring = std::min(usable_for_ring, budget_rem);
+  }
+  const std::size_t by_vram = usable_for_ring / sp.slot_bytes;
   return static_cast<int>(
       std::clamp<std::size_t>(by_vram, static_cast<std::size_t>(min_slots), static_cast<std::size_t>(max_slots)));
 }
@@ -506,6 +518,8 @@ void Dit::set_cuda_graph(plan::CudaGraph mode) noexcept {
 
 bool Dit::rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_t stream) {
   TELA_CHECK(loaded_, "magi2 dit: rebudget called before load");
+  const gpu::DeviceGuard dg(device_);
+  if (stream) gpu::drain_teardown(stream);
   clear_graph();
   clear_ring();
   ring_slots_ = 0;
@@ -1040,9 +1054,12 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             });
           }
 
+          const int active_modalities =
+              (in.sizes[0] > 0 ? 1 : 0) + (in.sizes[1] > 0 ? 1 : 0) + (in.sizes[2] > 0 ? 1 : 0);
           const linear::ext::Weight split_w = prepare_dense_weight(c, mw.split_linear, s, true, stream);
           const linear::ext::Weight sh_gu_w = prepare_dense_weight(c, mw.shared_gate_up_proj, s, true, stream);
-          const linear::ext::Weight sh_dn_w = prepare_dense_weight(c, mw.shared_down_proj, s, false, stream);
+          const linear::ext::Weight sh_dn_w =
+              prepare_dense_weight(c, mw.shared_down_proj, s, active_modalities > 1, stream);
 
           for_each_modality(in.sizes, [&](int m, int ro, int nm) {
             const auto mod_hoist_scope = c.scope();
@@ -1462,6 +1479,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   rkey.piece_count = sp.copies.size();
   rkey.tier_layout_hash = weights_.tier_layout_hash();
   rkey.uploader_ptr = reinterpret_cast<std::uintptr_t>(weights_.uploader());
+  rkey.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
   try {
     if (ring_ && ring_key_.has_value() && *ring_key_ == rkey) {
       ring_->reset(stream);
