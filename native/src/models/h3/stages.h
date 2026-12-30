@@ -6,11 +6,11 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "tela/engine.h"
+#include "models/common/refmod.h"
 #include "models/common/window.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/config.h"
 #include "models/h3/dit.h"
-#include "models/h3/refmod.h"
 #include "models/h3/video_vae.h"
 #include "models/qwen3vl/qwen3vl.h"
 

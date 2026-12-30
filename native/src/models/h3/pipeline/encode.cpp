@@ -6,6 +6,7 @@
 #include "core/perf.h"
 #include "engine/media.h"
 #include "gpu/memory_plan.h"
+#include "models/common/refmod.h"
 #include "models/common/window.h"
 #include "models/h3/av_latent.h"
 #include "models/h3/codecopsd.h"
@@ -14,7 +15,6 @@
 #include "models/h3/latent_upscaler.h"
 #include "models/h3/pack.h"
 #include "models/h3/prompt_format.h"
-#include "models/h3/refmod.h"
 
 #include <algorithm>
 #include <cmath>
@@ -161,7 +161,7 @@ std::vector<engine::RefModBlock> open_refmod_blocks(std::span<const refmod::Spec
   int total_tokens = 0;
   for (const refmod::Spec& spec : specs) {
     engine::check_file(spec.path, "RefMod");
-    const std::vector<refmod::Item> items = refmod::load(spec.path, spec.filter);
+    const std::vector<refmod::Item> items = refmod::load(spec.path, model::k_h3_refmod_schema, spec.filter);
     for (const refmod::Item& item : items) {
       if (item.kind == refmod::Kind::audio && !allow_audio) continue;
       const std::optional<std::vector<float>> weakened = refmod::weaken(item, spec.strength);

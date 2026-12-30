@@ -10,7 +10,7 @@ Offline CPU dry-run (zero Modal/GPU dependencies):
 
 Local 24 GB GPU streaming ($0, < 8 GB peak VRAM, < 60 GB peak disk with --delete-src-shard):
     python3 tools/magi2_quantize_modal.py --local --profile ud-exl3-2.5 \
-        --hf-src-repo SandAI-org/MAGI-2 --out-dir /mnt/stash4t/models/magi2/ud-exl3-2.5 --delete-src-shard
+        --hf-src-repo sand-ai/MAGI-2 --out-dir /mnt/stash4t/models/magi2/ud-exl3-2.5 --delete-src-shard
 
 Optional Modal run (defaults to cheap L40S, override with --gpu):
     modal run tools/magi2_quantize_modal.py --profile ud-exl3-2.5 --gpu L40S --out-repo sfumato-ai/MAGI-2-UD-EXL3-2.5
@@ -61,6 +61,12 @@ AUDIO_CH = 64
 TEXT_DIM = 5120
 SHARD_COUNT = 41
 MAX_HESSIAN_BYTES = 8 * (1 << 30)  # 8 GiB cap matching quant_policy.h::k_max_hessian_bytes
+
+DEFAULT_HF_SRC_REPO = "sand-ai/MAGI-2"
+DEFAULT_MODAL_HF_SECRET = "huggingface-secret"
+CALIBRATION_SUITE_REPO = "sfumato-ai/tela-calibration-suite"
+CALIBRATION_SUITE_FAMILY = "families/magi2"
+CALIBRATION_SUITE_REV = "4e813d19c7c54674d7aa37dc80933f427682aae0"
 
 PROFILES: tuple[str, ...] = (
     "ud-exl3-3.0",
@@ -500,6 +506,11 @@ def build_quant_plan(profile: str) -> dict[str, Any]:
         ],
         "layers": [asdict(r) for r in layer_rows],
         "parity_gate": PARITY_GATES[prof],
+        "calibration_suite": {
+            "repo": CALIBRATION_SUITE_REPO,
+            "family": CALIBRATION_SUITE_FAMILY,
+            "rev": CALIBRATION_SUITE_REV,
+        },
     }
 
 
@@ -1023,6 +1034,9 @@ def stream_quantize_checkpoint(
                 "tela_quant_profile": prof,
                 "tela_nvfp4_layout": "row_major_low_even",
                 "avg_moe_bpw": plan["avg_moe_bpw"],
+                "calibration_suite_repo": CALIBRATION_SUITE_REPO,
+                "calibration_suite_family": CALIBRATION_SUITE_FAMILY,
+                "calibration_suite_rev": CALIBRATION_SUITE_REV,
             },
             "weight_map": out_weight_map,
         },
@@ -1062,6 +1076,7 @@ if modal is not None:
         memory=65536,
         timeout=60 * 60 * 12,
         volumes={"/scratch": vol},
+        secrets=[modal.Secret.from_name(DEFAULT_MODAL_HF_SECRET)],
     )
     def run_modal_quantize(
         src_repo: str,
@@ -1111,7 +1126,7 @@ if modal is not None:
     @app.local_entrypoint()
     def modal_main(
         profile: str = "ud-exl3-2.5",
-        src_repo: str = "SandAI-org/MAGI-2",
+        src_repo: str = DEFAULT_HF_SRC_REPO,
         out_repo: str = "",
         gpu: str = DEFAULT_MODAL_GPU,
         dry_run: bool = False,
@@ -1154,7 +1169,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="Print offline 40-layer plan & schema audit (zero GPU/Modal)")
     p.add_argument("--local", action="store_true", help="Run first-class local shard-by-shard streaming quant (< 8 GB peak VRAM)")
     p.add_argument("--src-dir", type=Path, default=None, help="Local BF16 checkpoint dir (or shard staging dir with --hf-src-repo)")
-    p.add_argument("--hf-src-repo", default=None, help="HF repo ID to stream BF16 shards one at a time (e.g. SandAI-org/MAGI-2)")
+    p.add_argument("--hf-src-repo", default=None, help=f"HF repo ID to stream BF16 shards one at a time (e.g. {DEFAULT_HF_SRC_REPO})")
     p.add_argument("--delete-src-shard", action="store_true", help="Delete each BF16 source shard immediately after committing quantized shard (< 60 GB peak disk)")
     p.add_argument("--out-dir", type=Path, default=None, help="Output directory for quantized checkpoint shards")
     p.add_argument("--hessian-dir", type=Path, default=None, help="Optional pre-captured multi-timestep Hessian dir")

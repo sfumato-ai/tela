@@ -147,6 +147,11 @@ class Magi2QuantizeModalTest(unittest.TestCase):
             self.assertEqual(len(plan["shards"]), 41)
             self.assertEqual(len(plan["layers"]), 40)
             self.assertLessEqual(plan["hessian_bytes"], mq.MAX_HESSIAN_BYTES)
+            self.assertEqual(mq.DEFAULT_HF_SRC_REPO, "sand-ai/MAGI-2")
+            self.assertEqual(mq.DEFAULT_MODAL_HF_SECRET, "huggingface-secret")
+            self.assertEqual(plan["calibration_suite"]["repo"], "sfumato-ai/tela-calibration-suite")
+            self.assertEqual(plan["calibration_suite"]["family"], "families/magi2")
+            self.assertRegex(plan["calibration_suite"]["rev"], r"^[0-9a-f]{40}$")
             sizes_gb[prof] = float(plan["total_quant_gb"])
 
             if prof.startswith("ud-exl3-"):

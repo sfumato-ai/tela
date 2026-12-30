@@ -1,9 +1,9 @@
 #include "common/bf16_support.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "models/common/refmod.h"
 #include "models/h3/options.h"
 #include "models/h3/pack.h"
-#include "models/h3/refmod.h"
 
 #include <nlohmann/json.hpp>
 
@@ -24,6 +24,11 @@ namespace {
 refmod::Item make_visual(refmod::Kind kind, int t, int h, int w, std::string name, float offset) {
   refmod::Item item;
   item.kind = kind;
+  item.family = "h3";
+  item.channels = model::latent_channels;
+  item.audio_streams = 1;
+  item.spatial_patch = model::patch;
+  item.sample_rate = model::k_h3_refmod_schema.default_sample_rate;
   item.t = t, item.h = h, item.w = w;
   item.name = std::move(name);
   item.mode = "encode";
@@ -41,6 +46,10 @@ refmod::Item make_visual(refmod::Kind kind, int t, int h, int w, std::string nam
 refmod::Item make_audio(int t, std::string name, float offset) {
   refmod::Item item;
   item.kind = refmod::Kind::audio;
+  item.family = "h3";
+  item.channels = model::audio_in;
+  item.audio_streams = model::audio_streams;
+  item.spatial_patch = model::patch;
   item.t = t, item.h = 0, item.w = 0;
   item.name = std::move(name);
   item.mode = "encode";
@@ -63,7 +72,7 @@ void test_v4_roundtrip(const fs::path& dir) {
   img.step_curve = {refmod::CurveDirection::concept_at_start, refmod::CurveShape::sigmoid, 0.8f, true};
 
   const fs::path p32 = dir / "hero_f32.safetensors";
-  refmod::save(p32, std::span(&img, 1), {}, Dtype::f32);
+  refmod::save(p32, std::span(&img, 1), model::k_h3_refmod_schema, {}, Dtype::f32);
   {
     const Safetensors st(p32);
     require(st.has("latent") && !st.has("ref_0"), "v4 must write 'latent' tensor");
@@ -73,7 +82,7 @@ void test_v4_roundtrip(const fs::path& dir) {
     require(meta["_format_version"] == 4 && meta["kind"] == "image" && meta["name"] == "hero_face",
             "v4 metadata fields");
   }
-  const auto loaded = refmod::load(p32);
+  const auto loaded = refmod::load(p32, model::k_h3_refmod_schema);
   require(loaded.size() == 1, "v4 loads 1 item");
   require(loaded[0].kind == refmod::Kind::image && loaded[0].t == 1 && loaded[0].h == 16 && loaded[0].w == 16,
           "v4 shape exact");
@@ -88,13 +97,13 @@ void test_v4_roundtrip(const fs::path& dir) {
   require(loaded[0].token_count() == 64, "16x16 image token_count == 64");
 
   const fs::path p16 = dir / "hero_f16.safetensors";
-  refmod::save(p16, std::span(&img, 1), {}, Dtype::f16);
-  const auto loaded16 = refmod::load(p16);
+  refmod::save(p16, std::span(&img, 1), model::k_h3_refmod_schema, {}, Dtype::f16);
+  const auto loaded16 = refmod::load(p16, model::k_h3_refmod_schema);
   require(loaded16.size() == 1 && check::rel_l2(loaded16[0].latent, img.latent) < 1e-3, "v4 F16 roundtrip");
 
   const fs::path pbf = dir / "hero_bf16.safetensors";
-  refmod::save(pbf, std::span(&img, 1), {}, Dtype::bf16);
-  const auto loaded_bf = refmod::load(pbf);
+  refmod::save(pbf, std::span(&img, 1), model::k_h3_refmod_schema, {}, Dtype::bf16);
+  const auto loaded_bf = refmod::load(pbf, model::k_h3_refmod_schema);
   require(loaded_bf.size() == 1 && check::rel_l2(loaded_bf[0].latent, img.latent) < 5e-3, "v4 BF16 roundtrip");
 }
 
@@ -105,7 +114,7 @@ void test_v5_bundle(const fs::path& dir) {
       make_audio(16, "voice", 0.3f),
   };
   const fs::path pb = dir / "bundle.safetensors";
-  refmod::save(pb, items, "hero_pack", Dtype::f32);
+  refmod::save(pb, items, model::k_h3_refmod_schema, "hero_pack", Dtype::f32);
   {
     const Safetensors st(pb);
     require(st.has("ref_0") && st.has("ref_1") && st.has("ref_2") && !st.has("latent"), "v5 writes ref_0..2");
@@ -114,17 +123,17 @@ void test_v5_bundle(const fs::path& dir) {
                 meta["members"].size() == 3,
             "v5 bundle header");
   }
-  const auto all = refmod::load(pb, refmod::ComponentFilter::all);
+  const auto all = refmod::load(pb, model::k_h3_refmod_schema, refmod::ComponentFilter::all);
   require(all.size() == 3, "v5 loads all 3 items");
   require(all[0].latent == items[0].latent && all[1].latent == items[1].latent && all[2].latent == items[2].latent,
           "v5 latents exact");
   require(all[0].token_count() == 64 && all[1].token_count() == 192 && all[2].token_count() == 32,
           "v5 token counts");
 
-  const auto vis = refmod::load(pb, refmod::ComponentFilter::visual);
+  const auto vis = refmod::load(pb, model::k_h3_refmod_schema, refmod::ComponentFilter::visual);
   require(vis.size() == 2 && vis[0].kind == refmod::Kind::image && vis[1].kind == refmod::Kind::video,
           "v5 visual filter");
-  const auto aud = refmod::load(pb, refmod::ComponentFilter::audio);
+  const auto aud = refmod::load(pb, model::k_h3_refmod_schema, refmod::ComponentFilter::audio);
   require(aud.size() == 1 && aud[0].kind == refmod::Kind::audio, "v5 audio filter");
 }
 
@@ -140,7 +149,7 @@ void test_legacy_v2_and_sidecar(const fs::path& dir) {
       R"({"name":"vanellope_like","kind":"video","latent_h":16,"latent_w":16,"latent_t":2,"mode":"pooled","_format_version":2})";
   write_safetensors(p_v2, std::vector<std::pair<std::string, TensorView>>{{"latent", tv}},
                     std::vector<std::pair<std::string, std::string>>{{"refmod_meta", v2_meta}});
-  const auto l_v2 = refmod::load(p_v2);
+  const auto l_v2 = refmod::load(p_v2, model::k_h3_refmod_schema);
   require(l_v2.size() == 1 && l_v2[0].mode == "training" && l_v2[0].t == 2 &&
               check::rel_l2(l_v2[0].latent, vid.latent) < 1e-3,
           "legacy v2 pooled mode normalization and F16 load");
@@ -149,7 +158,7 @@ void test_legacy_v2_and_sidecar(const fs::path& dir) {
   write_safetensors(p_sc, std::vector<std::pair<std::string, TensorView>>{{"latent", tv}});
   write_text_file(dir / "legacy_sidecar.json",
                   R"({"name":"sidecar_mod","kind":"video","latent_h":16,"latent_w":16,"latent_t":2,"mode":"full"})");
-  const auto l_sc = refmod::load(p_sc);
+  const auto l_sc = refmod::load(p_sc, model::k_h3_refmod_schema);
   require(l_sc.size() == 1 && l_sc[0].name == "sidecar_mod" && l_sc[0].mode == "encode",
           "legacy sidecar .json load");
 
@@ -161,7 +170,7 @@ void test_legacy_v2_and_sidecar(const fs::path& dir) {
   write_safetensors(p_am, std::vector<std::pair<std::string, TensorView>>{{"latent", atv}},
                     std::vector<std::pair<std::string, std::string>>{
                         {"audio_refmod_meta", R"({"name":"voice_legacy","kind":"audio","latent_t":8})"}});
-  const auto l_am = refmod::load(p_am);
+  const auto l_am = refmod::load(p_am, model::k_h3_refmod_schema);
   require(l_am.size() == 1 && l_am[0].kind == refmod::Kind::audio && l_am[0].latent == aud.latent,
           "audio_refmod_meta fallback");
 }
@@ -169,6 +178,8 @@ void test_legacy_v2_and_sidecar(const fs::path& dir) {
 void test_blur_curves_and_mask() {
   refmod::Item constant_img;
   constant_img.kind = refmod::Kind::image;
+  constant_img.channels = model::latent_channels;
+  constant_img.spatial_patch = model::patch;
   constant_img.t = 1, constant_img.h = 16, constant_img.w = 16;
   constant_img.latent.assign(std::size_t(model::latent_channels) * 16 * 16, 2.5f);
   const auto weak_const = refmod::weaken(constant_img, 0.5f);
@@ -177,7 +188,7 @@ void test_blur_curves_and_mask() {
   require(!refmod::weaken(constant_img, 0.0f).has_value(), "strength 0 drops block");
 
   const refmod::Item detailed = make_visual(refmod::Kind::image, 1, 16, 16, "detail", 0.0f);
-  const auto blurred = refmod::blur_visual(detailed.latent, 1, 16, 16, 8);
+  const auto blurred = refmod::blur_visual(detailed.latent, model::latent_channels, 1, 16, 16, 8);
   const auto half = refmod::weaken(detailed, 0.5f);
   require(half.has_value(), "half weakened latent");
   for (std::size_t i = 0; i < detailed.latent.size(); ++i)
@@ -185,7 +196,7 @@ void test_blur_curves_and_mask() {
             "weaken matches s*z + (1-s)*blur(z)");
 
   const refmod::Item aud = make_audio(16, "aud", 0.0f);
-  const auto aud_blur = refmod::blur_audio(aud.latent, 16, 8);
+  const auto aud_blur = refmod::blur_audio(aud.latent, model::audio_in, model::audio_streams, 16, 8);
   const auto aud_half = refmod::weaken(aud, 0.4f);
   require(aud_half.has_value(), "audio weakened latent");
   for (std::size_t i = 0; i < aud.latent.size(); ++i)
@@ -275,7 +286,7 @@ void test_resolve_options_and_pack(const fs::path& dir) {
   const refmod::Item img = make_visual(refmod::Kind::image, 1, 16, 16, "r25_hero", 0.2f);
   const fs::path saved = refmod::resolve_save_path("r25_hero", models);
   require(saved == models / "refmods" / "r25_hero.safetensors", "bare save path resolves into $TELA_MODELS/refmods/");
-  refmod::save(saved, std::span(&img, 1));
+  refmod::save(saved, std::span(&img, 1), model::k_h3_refmod_schema);
   require(refmod::resolve_path("r25_hero", models) == saved, "bare load path resolves into $TELA_MODELS/refmods/");
 
   {
@@ -290,7 +301,7 @@ void test_resolve_options_and_pack(const fs::path& dir) {
                            g_hf("HF_HOME"), g_hfc("HF_HUB_CACHE"), g_xdg("XDG_CACHE_HOME");
 
     const fs::path comfy_rm = rm_comfy / "refmods" / "comfy_hero.safetensors";
-    refmod::save(comfy_rm, std::span(&img, 1));
+    refmod::save(comfy_rm, std::span(&img, 1), model::k_h3_refmod_schema);
 
     require(refmod::resolve_save_path("new_hero") == rm_tela / "refmods" / "new_hero.safetensors",
             "bare save path writes to ~/.tela/models/refmods/, NEVER ComfyUI");
@@ -302,8 +313,8 @@ void test_resolve_options_and_pack(const fs::path& dir) {
     const fs::path orig_cwd = fs::current_path();
     struct CwdGuard { fs::path p; ~CwdGuard() { std::error_code ec; fs::current_path(p, ec); } } cg{orig_cwd};
     fs::current_path(rm_cwd);
-    refmod::save(rm_cwd / "comfy_hero.safetensors", std::span(&img, 1));
-    refmod::save(rm_cwd / "cwd_only.safetensors", std::span(&img, 1));
+    refmod::save(rm_cwd / "comfy_hero.safetensors", std::span(&img, 1), model::k_h3_refmod_schema);
+    refmod::save(rm_cwd / "cwd_only.safetensors", std::span(&img, 1), model::k_h3_refmod_schema);
 
     const auto roots = parse::model_search_roots();
     require(refmod::resolve_path("comfy_hero", roots) == comfy_rm,
@@ -389,8 +400,8 @@ void test_unicode_path_matrix(const fs::path& dir) {
 
     const fs::path v4_path = sub / parse::path_from_utf8(std::string(stem_u8) + ".safetensors");
     const refmod::Item single = make_visual(refmod::Kind::image, 1, 16, 16, "", 0.35f);
-    refmod::save(v4_path, std::span(&single, 1));
-    const auto loaded_v4 = refmod::load(v4_path);
+    refmod::save(v4_path, std::span(&single, 1), model::k_h3_refmod_schema);
+    const auto loaded_v4 = refmod::load(v4_path, model::k_h3_refmod_schema);
     require(loaded_v4.size() == 1 && loaded_v4[0].name == stem_u8 && loaded_v4[0].latent == single.latent,
             std::string(label) + ": v4 Unicode save/load stem preservation");
 
@@ -399,8 +410,8 @@ void test_unicode_path_matrix(const fs::path& dir) {
         make_visual(refmod::Kind::image, 1, 16, 16, "", 0.2f),
         make_audio(6, "", 0.15f),
     };
-    refmod::save(v5_path, items);
-    const auto loaded_v5 = refmod::load(v5_path);
+    refmod::save(v5_path, items, model::k_h3_refmod_schema);
+    const auto loaded_v5 = refmod::load(v5_path, model::k_h3_refmod_schema);
     require(loaded_v5.size() == 2 && loaded_v5[0].latent == items[0].latent && loaded_v5[1].latent == items[1].latent,
             std::string(label) + ": v5 bundle Unicode save/load");
 
@@ -416,7 +427,7 @@ void test_unicode_path_matrix(const fs::path& dir) {
                         std::string("{\"name\":\"") + stem_u8 +
                             "\",\"mode\":\"encode\",\"source\":\"image\",\"_format_version\":2}");
     }
-    const auto loaded_legacy = refmod::load(legacy_path);
+    const auto loaded_legacy = refmod::load(legacy_path, model::k_h3_refmod_schema);
     require(loaded_legacy.size() == 1 && loaded_legacy[0].name == stem_u8 &&
                 loaded_legacy[0].latent == single.latent,
             std::string(label) + ": legacy .json sidecar Unicode load");
@@ -430,7 +441,7 @@ void test_unicode_path_matrix(const fs::path& dir) {
     const fs::path bare_saved = refmod::resolve_save_path(stem_u8, models_root);
     require(parse::utf8_from_path(bare_saved.stem()) == stem_u8,
             std::string(label) + ": resolve_save_path bare Unicode stem");
-    refmod::save(bare_saved, std::span(&single, 1));
+    refmod::save(bare_saved, std::span(&single, 1), model::k_h3_refmod_schema);
     require(refmod::resolve_path(stem_u8, models_root) == bare_saved,
             std::string(label) + ": resolve_path bare Unicode name");
   }

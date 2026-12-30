@@ -1063,6 +1063,156 @@ void test_ref2v_prep_multimodal_prompt_and_perm() {
   std::printf("PASS magi2_host_spec: prepare_reference_image + smart_resize + multimodal prompt + perm ok\n");
 }
 
+void test_w3a8_config_and_stride_spec(const fs::path& dir) {
+  // Verify exact split-plane row stride and alignment invariants for 3-bit and 4-bit.
+  for (int k : {64, 512, 2048, 6144, 8192, 16384}) {
+    const std::size_t r3 = (static_cast<std::size_t>(k) * 3u) / 8u;
+    const std::size_t r4 = (static_cast<std::size_t>(k) * 4u) / 8u;
+    check::require((r3 % 8u) == 0u && r3 == static_cast<std::size_t>(k / 4 + k / 8),
+                   "3-bit row stride must be K/4 + K/8 and 8B aligned");
+    check::require((r4 % 16u) == 0u && r4 == static_cast<std::size_t>(k / 2), "4-bit row stride mismatch");
+  }
+
+  auto build_w3a8_ckpt = [&](const fs::path& out, std::int64_t packed_cols, std::int64_t cb_len,
+                             const std::string& cq_json) {
+    std::vector<std::vector<std::byte>> store;
+    std::vector<std::pair<std::string, TensorView>> views;
+    auto add_f32 = [&](std::string name, std::vector<std::int64_t> shape) {
+      std::size_t n = 1;
+      for (std::int64_t d : shape) n *= static_cast<std::size_t>(d);
+      std::vector<std::byte> buf(n * sizeof(float), std::byte{0});
+      const std::byte* p = buf.data();
+      const std::size_t b = buf.size();
+      store.push_back(std::move(buf));
+      views.emplace_back(std::move(name), TensorView{Dtype::f32, std::move(shape), p, b});
+    };
+    auto add_raw = [&](std::string name, Dtype dt, std::vector<std::int64_t> shape, std::size_t elem_b) {
+      std::size_t n = 1;
+      for (std::int64_t d : shape) n *= static_cast<std::size_t>(d);
+      std::vector<std::byte> buf(n * elem_b, std::byte{0});
+      const std::byte* p = buf.data();
+      const std::size_t b = buf.size();
+      store.push_back(std::move(buf));
+      views.emplace_back(std::move(name), TensorView{dt, std::move(shape), p, b});
+    };
+    auto add_cq = [&](const std::string& stem, const std::string& js) {
+      std::vector<std::byte> buf(js.size());
+      std::memcpy(buf.data(), js.data(), js.size());
+      const std::byte* p = buf.data();
+      const std::size_t b = buf.size();
+      store.push_back(std::move(buf));
+      views.emplace_back(stem + ".comfy_quant", TensorView{Dtype::u8, {static_cast<std::int64_t>(b)}, p, b});
+    };
+    auto add_w3_2d = [&](const std::string& stem, std::int64_t r, std::int64_t c, std::int64_t pc, std::int64_t cbl,
+                         const std::string& js) {
+      add_raw(stem + ".weight", Dtype::i8, {r, pc}, 1);
+      add_raw(stem + ".weight_s_rel", Dtype::f8_e4m3, {r, c / 16}, 1);
+      add_f32(stem + ".weight_s_channel", {r});
+      add_f32(stem + ".weight_codebook", {cbl});
+      add_cq(stem, js);
+    };
+    auto add_w3_3d = [&](const std::string& stem, std::int64_t e, std::int64_t r, std::int64_t c, std::int64_t pc,
+                         std::int64_t cbl, const std::string& js) {
+      add_raw(stem + ".weight", Dtype::i8, {e, r, pc}, 1);
+      add_raw(stem + ".weight_s_rel", Dtype::f8_e4m3, {e, r, c / 16}, 1);
+      add_f32(stem + ".weight_s_channel", {e, r});
+      add_f32(stem + ".weight_codebook", {cbl});
+      add_cq(stem, js);
+    };
+
+    // Tiny 2-layer config: layer 0 = MM, layer 1 = MoE; hidden=256, q_heads=4, kv_heads=2, head_dim=64.
+    const std::int64_t h = 256;
+    const std::int64_t qkv_r = (4 + 4) * 64;  // 512
+    const std::int64_t q_dim = 4 * 64;        // 256
+    const std::int64_t inter = 256;
+    const std::int64_t split_mid = 512;  // 2 heads * 256 d_head
+    const std::int64_t experts = 8;      // 2 heads * 4 experts
+
+    add_f32("pre_adapter.video_embedder.weight", {4 * h, 48});
+    add_f32("pre_adapter.audio_embedder.weight", {4 * h, 64});
+    add_f32("pre_adapter.text_embedder.weight", {4 * h, 5120});
+    add_f32("post_adapter.final_linear_video.weight", {48, 4 * h});
+    add_f32("post_adapter.final_linear_audio.weight", {64, 4 * h});
+
+    // Layer 0 (MM)
+    add_f32("block.layers.0.attention.sinks", {4});
+    add_f32("block.layers.0.attention.q_norm.weight", {3 * 64});
+    add_f32("block.layers.0.mhc_attn.proj.weight", {3 * 24, 4 * h});
+    add_w3_2d("block.layers.0.attention.linear_qkv", 3 * qkv_r, h, packed_cols, cb_len, cq_json);
+    add_w3_2d("block.layers.0.attention.linear_proj", 3 * h, q_dim, (q_dim * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.0.mlp.gate_up_proj", 3 * 2 * inter, h, (h * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.0.mlp.down_proj", 3 * h, inter, (inter * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+
+    // Layer 1 (MoE)
+    add_f32("block.layers.1.attention.sinks", {4});
+    add_f32("block.layers.1.mlp.moe_mlp.router.weight", {2, 4, 256});
+    add_w3_2d("block.layers.1.attention.linear_qkv", qkv_r, h, (h * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.attention.linear_proj", h, q_dim, (q_dim * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.mlp.split_linear", split_mid, h, (h * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.mlp.merge_linear", h, split_mid, (split_mid * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.mlp.shared_gate_up_proj", 2 * inter, h, (h * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.mlp.shared_down_proj", h, inter, (inter * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.mlp.modality_gate_up_proj", 3 * 2 * inter, h, (h * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_2d("block.layers.1.mlp.modality_down_proj", 3 * h, inter, (inter * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+    add_w3_3d("block.layers.1.mlp.moe_mlp.W_gate_up", experts, 2 * inter, 256, (256 * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256,"num_experts":8})");
+    add_w3_3d("block.layers.1.mlp.moe_mlp.W_down", experts, 256, inter, (inter * 3) / 8, 8,
+              R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256,"num_experts":8})");
+
+    write_safetensors(out, views);
+  };
+
+  const fs::path ok_path = dir / "w3a8_valid.safetensors";
+  build_w3a8_ckpt(ok_path, (256 * 3) / 8, 8, R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+  {
+    const Safetensors st(ok_path);
+    m2::QuantSummary qs{};
+    const m2::Config cfg = m2::Config::load(st, &qs);
+    check::require(cfg.num_layers == 2 && cfg.hidden == 256 && cfg.moe_experts == 4, "w3a8 inferred config mismatch");
+    check::require(qs.dense_format == m2::WeightFormat::w3a8_int8, "w3a8 dense_format mismatch");
+    check::require(qs.moe_w13_format == m2::WeightFormat::w3a8_int8, "w3a8 moe_w13_format mismatch");
+    check::require(qs.moe_w2_format == m2::WeightFormat::w3a8_int8, "w3a8 moe_w2_format mismatch");
+    check::require(qs.convrot_groupsize == 256, "w3a8 convrot_groupsize mismatch");
+  }
+
+  const fs::path bad_cb = dir / "w3a8_bad_cb.safetensors";
+  build_w3a8_ckpt(bad_cb, (256 * 3) / 8, 16, R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+  check::require(!check::error_of([&] {
+                   const Safetensors st(bad_cb);
+                   (void)m2::Config::load(st);
+                 }).empty(),
+                 "w3a8 with 16-entry codebook must fail closed");
+
+  const fs::path bad_cols = dir / "w3a8_bad_cols.safetensors";
+  build_w3a8_ckpt(bad_cols, 256 / 2, 8, R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":256})");
+  check::require(!check::error_of([&] {
+                   const Safetensors st(bad_cols);
+                   (void)m2::Config::load(st);
+                 }).empty(),
+                 "w3a8 with 4-bit K/2 packed shape must fail closed");
+
+  const fs::path bad_cg = dir / "w3a8_bad_cg.safetensors";
+  build_w3a8_ckpt(bad_cg, (256 * 3) / 8, 8, R"({"format":"w3a8_int8","group_size":16,"convrot_groupsize":64})");
+  check::require(!check::error_of([&] {
+                   const Safetensors st(bad_cg);
+                   (void)m2::Config::load(st);
+                 }).empty(),
+                 "w3a8 with convrot_groupsize=64 must fail closed");
+
+  std::printf("PASS magi2_host_spec: w3a8_int8 config validation + stride invariants ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1076,5 +1226,6 @@ int main() {
     test_quant_policy_hessian_and_atomic_commit(tmp.dir);
     test_sidecarless_2d_router_and_override(tmp.dir);
     test_ref2v_prep_multimodal_prompt_and_perm();
+    test_w3a8_config_and_stride_spec(tmp.dir);
   });
 }

@@ -379,9 +379,9 @@ void quantize_asym_act(const __nv_bfloat16* x, int rows, int cols, bool use_rot,
 
 void validate_asym_up_shape(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& s, const char* tag) {
   TELA_CHECK(s.hidden > 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0, std::string(tag) + ": invalid shape");
-  TELA_CHECK((s.hidden % 32) == 0 && expert.group_size > 0 && (expert.group_size % 16) == 0 &&
-                 (s.hidden % expert.group_size) == 0,
-             std::string(tag) + ": invalid hidden/group_size alignment");
+  TELA_CHECK(linear::asym_w4a8::valid_bits_cols(expert.w13_bits, s.hidden) && expert.group_size > 0 &&
+                 (expert.group_size % 16) == 0 && (s.hidden % expert.group_size) == 0,
+             std::string(tag) + ": invalid hidden/bits/group_size alignment");
   TELA_CHECK(expert.convrot_groupsize == 0 ||
                  (expert.convrot_groupsize == linear::convrot::k_group_size && (s.hidden % 256) == 0),
              std::string(tag) + ": invalid convrot_groupsize");
@@ -392,9 +392,9 @@ void validate_asym_up_shape(const AsymW4A8Expert& expert, const seppia::weights:
 void validate_asym_down_shape(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& s, const char* tag) {
   TELA_CHECK(s.hidden > 0 && (s.hidden % 2) == 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0,
              std::string(tag) + ": invalid shape");
-  TELA_CHECK((s.inter % 32) == 0 && expert.group_size > 0 && (expert.group_size % 16) == 0 &&
-                 (s.inter % expert.group_size) == 0,
-             std::string(tag) + ": invalid inter/group_size alignment");
+  TELA_CHECK(linear::asym_w4a8::valid_bits_cols(expert.w2_bits, s.inter) && expert.group_size > 0 &&
+                 (expert.group_size % 16) == 0 && (s.inter % expert.group_size) == 0,
+             std::string(tag) + ": invalid inter/bits/group_size alignment");
   TELA_CHECK(expert.convrot_groupsize == 0 ||
                  (expert.convrot_groupsize == linear::convrot::k_group_size && (s.inter % 256) == 0),
              std::string(tag) + ": invalid convrot_groupsize");
@@ -439,7 +439,7 @@ void unpack_up_asym_w4a8(const AsymW4A8Expert& expert, const seppia::weights::Mo
              "moe::unpack_up_asym_w4a8: w13_codes must be 8B aligned and w13_i8 16B aligned");
   linear::asym_w4a8::unpack_to_i8(expert.w13_codes, expert.w13_codebook, expert.w13_s_rel, w13_i8,
                                   shape.experts * 2 * shape.inter, shape.hidden, expert.group_size,
-                                  expert.codebook_per_expert ? (2 * shape.inter) : 0, stream);
+                                  expert.codebook_per_expert ? (2 * shape.inter) : 0, stream, expert.w13_bits);
 }
 
 void unpack_down_asym_w4a8(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& shape, std::int8_t* w2_i8,
@@ -452,7 +452,7 @@ void unpack_down_asym_w4a8(const AsymW4A8Expert& expert, const seppia::weights::
              "moe::unpack_down_asym_w4a8: w2_codes must be 8B aligned and w2_i8 16B aligned");
   linear::asym_w4a8::unpack_to_i8(expert.w2_codes, expert.w2_codebook, expert.w2_s_rel, w2_i8,
                                   shape.experts * shape.hidden, shape.inter, expert.group_size,
-                                  expert.codebook_per_expert ? shape.hidden : 0, stream);
+                                  expert.codebook_per_expert ? shape.hidden : 0, stream, expert.w2_bits);
 }
 
 void wgemm_up_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::int8_t* w13_i8, const __nv_bfloat16* x,

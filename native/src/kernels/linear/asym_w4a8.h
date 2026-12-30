@@ -13,7 +13,23 @@
 namespace tela::linear::asym_w4a8 {
 
 inline constexpr int k_codebook_size = 16;
+inline constexpr int k_w3_codebook_size = 8;
 inline constexpr int k_default_group_size = 16;
+
+inline constexpr bool valid_bits_cols(int bits, int cols) noexcept {
+  if (cols <= 0) return false;
+  if (bits == 4) return (cols % 32) == 0;
+  if (bits == 3) return (cols % 64) == 0;
+  return false;
+}
+
+inline constexpr int codebook_size_for_bits(int bits) noexcept {
+  return (bits == 3) ? k_w3_codebook_size : k_codebook_size;
+}
+
+inline constexpr std::size_t packed_row_bytes(int cols, int bits) noexcept {
+  return (static_cast<std::size_t>(cols) * static_cast<std::size_t>(bits)) / 8u;
+}
 
 // Exact IEEE FP8 E4M3FN -> FP32 decode (bias=7, subnormals handled, 0x7F/0xFF -> NaN); portable across sm_75..sm_120a.
 #ifdef __CUDACC__
@@ -56,13 +72,14 @@ struct Weight {
   int cols = 0;
   int group_size = k_default_group_size;
   int convrot_groupsize = 256;
+  std::uint8_t bits = 4;
 };
 static_assert(std::is_trivially_copyable_v<Weight>);
 
 std::size_t workspace_bytes(int m, const Weight& w) noexcept;
 
 void unpack_to_i8(const std::uint8_t* codes, const float* codebook, const std::uint8_t* s_rel, std::int8_t* out_i8,
-                  int total_rows, int cols, int group_size, int rows_per_expert, cudaStream_t stream);
+                  int total_rows, int cols, int group_size, int rows_per_expert, cudaStream_t stream, int bits = 4);
 
 void multiply_i8_bf16(const Coded& x, const std::int8_t* w_i8, const float* w_scale, int rows, __nv_bfloat16* y,
                       cudaStream_t stream);
