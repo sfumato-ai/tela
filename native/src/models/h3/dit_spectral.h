@@ -71,13 +71,14 @@ class Trace {
   Trace& operator=(const Trace&) = delete;
 
   bool active() const noexcept { return run_.has_value(); }
+  int hist_reset() const noexcept { return run_ ? run_->hist_reset : 0; }
   int video_h(const Request& request) const noexcept { return run_ ? run_->h : request.video_h; }
   int video_w(const Request& request) const noexcept { return run_ ? run_->w : request.video_w; }
   const StepView* view(std::size_t branch) const noexcept { return run_ ? &lanes_[branch].view : nullptr; }
 
   void refresh(int step, cudaStream_t stream);
   void combine_cfg(const float* uncond, float cfg_scale, cudaStream_t stream) const;
-  void advance(int step, detail::StepHistory& hist, const float* step_noise, cudaStream_t stream);
+  void advance(int step, const detail::StepHistory& hist, const float* step_noise, cudaStream_t stream);
 
  private:
   struct Lane {

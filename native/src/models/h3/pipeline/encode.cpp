@@ -7,6 +7,7 @@
 #include "engine/media.h"
 #include "gpu/memory_plan.h"
 #include "models/common/refmod.h"
+#include "models/common/window.h"
 #include "models/h3/av_latent.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/controlnet.h"
@@ -76,20 +77,6 @@ void strip_audio(RenderState& s) {
       v.audio = nullptr, v.audio_samples = v.audio_rate = v.audio_channels = 0;
     s.eff.guides = s.eff_guides.data();
   }
-}
-
-std::string format_window_blend(const engine::WindowBlend& b) {
-  switch (b.mode) {
-    case engine::WindowBlendMode::auto_: return "auto";
-    case engine::WindowBlendMode::average: return "average";
-    case engine::WindowBlendMode::pin: return b.carry_frames > 0 ? std::format("pin:{}", b.carry_frames) : "pin";
-    case engine::WindowBlendMode::warmup:
-      if (b.seq_steps > 0 && b.carry_frames > 0) return std::format("warmup:{}:{}", b.seq_steps, b.carry_frames);
-      if (b.seq_steps > 0) return std::format("warmup:{}", b.seq_steps);
-      if (b.carry_frames > 0) return std::format("warmup:auto:{}", b.carry_frames);
-      return "warmup";
-  }
-  return "auto";
 }
 
 void apply_ref_mask_override(engine::Guide& g0, const fs::path& mask_path, int guide_frames, bool fill_cache) {
@@ -331,11 +318,11 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
   const std::string_view prompt_sv(s.eff.prompt);
   const engine::PromptBeats beats = engine::split_prompt_for_windows(prompt_sv, s.wplan, !opts.is_window_rope_global);
   const int n_win = int(s.wplan.windows.size());
-  if (!beats.had_separator && prompt_sv.find("||") != std::string_view::npos) {
+  if (!beats.split_active && prompt_sv.find("||") != std::string_view::npos) {
     warn("prompt", std::format("contains `||` without surrounding whitespace; using the full prompt for all {} "
                                "windows (put spaces or newlines around `||` to split beats).",
                                n_win));
-  } else if (beats.had_separator && beats.beat_count < 2) {
+  } else if (beats.split_active && beats.beat_count < 2) {
     warn("prompt", std::format("beat separator produced only {} non-empty beat; using the full prompt for all {} windows.",
                                beats.beat_count, n_win));
   } else if (beats.beat_count > 0 && beats.beat_count != n_win) {
@@ -572,7 +559,7 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
   s.wpacked = engine::pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, opts.is_window_rope_global, win_prompts);
   const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
   s.window_schedule = engine::resolve_window_schedule(opts.window_blend, steps, has_guide);
-  const std::string blend_label = format_window_blend(opts.window_blend);
+  const std::string blend_label = window::format_blend(opts.window_blend);
   const int carry_tok = s.window_schedule.seq_steps <= 0
                             ? 0
                             : (s.window_schedule.carry_tokens > 0 ? s.window_schedule.carry_tokens : s.wplan.overlap_t);

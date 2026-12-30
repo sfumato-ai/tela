@@ -848,6 +848,25 @@ void test_scenario8_spark_gqa_in_dit(const fs::path& base_ckpt, const Config& cf
   require(sb_30k_spark > 0u && sb_30k_spark <= (std::size_t(512) << 20),
           "mini Dit Spark scratch_bytes(30680) must stay tightly bounded");
 
+  // GraphKey::moe_token_chunk tracking + recapture when moe_token_chunk_ changes via prepare_workspace().
+  require(dit.last_graph_key().has_value() && dit.last_graph_key()->moe_token_chunk == dit.moe_token_chunk(),
+          "GraphKey must record active moe_token_chunk");
+  {
+    GraphKey k0 = *dit.last_graph_key();
+    GraphKey k1 = k0;
+    k1.moe_token_chunk += k_moe_token_chunk_align;
+    require(!(k0 == k1), "GraphKey equality must distinguish moe_token_chunk");
+  }
+  const int caps_before_chunk_change = dit.graph_captures();
+  dit.prepare_workspace(16384, 16384, {16000, 192, 192}, false);
+  require(dit.moe_token_chunk() > k_min_moe_token_chunk,
+          "prepare_workspace(16384) on roomy GPU must expand moe_token_chunk above 8192");
+  dit.forward(spark_in, stream);
+  require(dit.graph_captures() == caps_before_chunk_change + 1,
+          "changing moe_token_chunk_ via prepare_workspace must invalidate and recapture CUDA Graph");
+  require(dit.moe_token_chunk() == k_min_moe_token_chunk,
+          "small forward must restore moe_token_chunk_ to k_min_moe_token_chunk");
+
   // Regression check: oversized scratch_arena_ must NOT mask ring_arena_ growth in workspace_growth_bytes().
   dit.prepare_workspace(8192, 8192, {8000, 96, 96}, false);
   const std::size_t oversized_scratch = dit.scratch_bytes(8192, 8192, {8000, 96, 96}, false);
@@ -859,6 +878,22 @@ void test_scenario8_spark_gqa_in_dit(const fs::path& base_ckpt, const Config& cf
   const std::size_t growth_small = dit.workspace_growth_bytes(224, 224, {192, 16, 16}, false);
   require(growth_small == expected_ring,
           "workspace_growth_bytes must report full ring_bytes() even when scratch_arena_ is oversized");
+
+  // Streamed workspace_growth_bytes accuracy + prepare_workspace idempotency (ring_arena_ must not be double-subtracted).
+  const std::size_t vram_before_30k = dit.vram_bytes();
+  const std::size_t growth_30k = dit.workspace_growth_bytes(30680, 30680, {30000, 215, 465}, false);
+  dit.prepare_workspace(30680, 30680, {30000, 215, 465}, false);
+  const int streamed_chunk_1 = dit.moe_token_chunk();
+  const std::size_t vram_after_30k = dit.vram_bytes();
+  require(streamed_chunk_1 > k_min_moe_token_chunk,
+          "streamed prepare_workspace(30680) must expand moe_token_chunk above 8192 when VRAM permits");
+  require(growth_30k >= vram::sat_sub(vram_after_30k, vram_before_30k),
+          "workspace_growth_bytes must account for expanded moe_token_chunk scratch");
+  dit.prepare_workspace(30680, 30680, {30000, 215, 465}, false);
+  require(dit.moe_token_chunk() == streamed_chunk_1,
+          "second streamed prepare_workspace must be idempotent (no double-subtraction of ring_arena_)");
+  require(dit.workspace_growth_bytes(30680, 30680, {30000, 215, 465}, false) == 0u,
+          "workspace_growth_bytes must be 0 after prepare_workspace for same shape");
 
   dit.free_vram(stream);
   require(dit.vram_bytes() == 0u, "Spark Dit free_vram must release spark_perm_arena_ and all VRAM");

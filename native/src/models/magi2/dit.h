@@ -92,6 +92,7 @@ struct GraphKey {
   std::uintptr_t audio_out_ptr = 0;
   std::uintptr_t scratch_ptr = 0;
   std::size_t scratch_bytes = 0;
+  int moe_token_chunk = 0;
   std::uintptr_t stream_ptr = 0;
 
   bool operator==(const GraphKey&) const noexcept = default;
@@ -134,6 +135,7 @@ class Dit {
   int graph_captures() const noexcept { return graph_captures_; }  // dead-wiring-ok: L0 graph test inspection accessor
   int graph_replays() const noexcept { return graph_replays_; }  // dead-wiring-ok: L0 graph test inspection accessor
   const std::optional<GraphKey>& last_graph_key() const noexcept { return graph_key_; }  // dead-wiring-ok: L0 graph test inspection accessor
+  int moe_token_chunk() const noexcept { return moe_token_chunk_; }  // dead-wiring-ok: L0 workspace test inspection accessor
 
  private:
   struct LayerLoras {
@@ -170,8 +172,11 @@ class Dit {
   void ensure_sigma_slot();
   void ensure_spark_perm(int sparse_rows, cudaStream_t stream);
   void ensure_active_perm(int active_rows, cudaStream_t stream);
+  int compute_moe_token_chunk(int total_rows) const noexcept;
+  std::size_t scratch_bytes_for_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
+                                      int moe_chunk, int reuse_tail_rows = 0, int qkv_chunk = 0) const;
   GraphKey make_graph_key(const ForwardInput& in, cudaStream_t stream) const noexcept;
-  void execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream,
+  void execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream, int moe_chunk_limit,
                        int reuse_tail_rows = 0) const;
 
   DitWeights weights_;
@@ -194,6 +199,7 @@ class Dit {
   int spark_perm_rows_ = 0;
   int active_perm_rows_ = 0;
   int ring_slots_ = 0;
+  int moe_token_chunk_ = k_min_moe_token_chunk;
   std::unique_ptr<Ring> ring_;
   std::optional<RingKey> ring_key_;
   std::vector<LayerLoras> layer_loras_;
