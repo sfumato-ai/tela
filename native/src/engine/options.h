@@ -192,6 +192,7 @@ struct AudioStateView {
 };
 AudioStateView last_audio_state(const tela_engine* engine) noexcept;
 bool render_stream(tela_engine* engine, const tela_inputs& inputs, const RenderIO& io, tela_outputs& outputs);
+std::vector<tela_outputs> render_batch(tela_engine* engine, std::span<const tela_inputs> inputs);
 const std::atomic<bool>* cancel_flag(const tela_engine* engine) noexcept;
 ModelSpec active_model_spec(const tela_engine* engine) noexcept;
 std::optional<ModelSpec> active_upscaler_spec(const tela_engine* engine) noexcept;

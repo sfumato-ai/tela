@@ -1356,4 +1356,125 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
   capture_head_outputs(w, b, request, eval_idx, view, mod, x_in, denoised, capture, stream);
 }
 
+namespace detail {
+
+void evaluate_batch(Model& model, std::span<BatchShotView> shots, int eval_idx, int eval_count,
+                    const EvalPoint& eval, const plan::Settings& attention, cudaStream_t stream) {
+  const std::size_t shot_count = shots.size();
+  if (shot_count == 0) return;
+  const Weights& w = model.weights;
+  Buffers& b = model.buffers;
+  if (eval_idx < 0 || eval_idx >= eval_count)
+    throw std::runtime_error("evaluate_batch: step out of range");
+
+  const Buffers saved = b;
+  struct RestoreGuard {
+    Buffers& dst;
+    const Buffers& src;
+    ~RestoreGuard() noexcept { dst = src; }
+  } restore{b, saved};
+
+  auto bind_shot = [&](const BatchShotView& sv) noexcept {
+    b.x = sv.x;
+    b.x_in = sv.x_in;
+    b.denoised = sv.denoised;
+    b.latents = sv.latents;
+    b.h = sv.h;
+    b.text = sv.text;
+    b.cond_video = sv.cond_video;
+    b.rope = sv.rope;
+    b.plan_state = sv.plan_state;
+    b.curve = sv.curve;
+    b.ranges = sv.ranges;
+    b.row_mod = sv.row_mod;
+    b.video_head_t = sv.video_head_t;
+    b.audio_head_t = sv.audio_head_t;
+    b.qkv_stats = sv.qkv_stats;
+    b.qkv_stats_valid = sv.qkv_stats_valid;
+    b.qkv_cfg_branch = 0;
+    b.use_step_staging = false;
+    b.video_locked = sv.video_locked;
+    b.timesteps = sv.timesteps;
+    b.range_count = sv.range_count;
+    b.row_mod_stride = sv.row_mod_stride;
+    b.video_head_stride = sv.video_head_stride;
+    b.audio_head_stride = sv.audio_head_stride;
+  };
+
+  std::vector<StepView> views;
+  views.reserve(shot_count);
+  std::vector<Modulation> mods;
+  mods.reserve(shot_count);
+  if (b.step_sigma != nullptr) lora::set_sigma(b.step_sigma, eval.sigma, stream);
+  for (std::size_t s = 0; s < shot_count; ++s) {
+    const Request& req = *shots[s].request;
+    if (eval.step < 0 || std::size_t(eval.step) >= req.sigmas.size())
+      throw std::runtime_error("evaluate_batch: step out of range for request.sigmas");
+    if (req.audio_t > 0 || !req.cond_audio.empty()) require_audio_stream(w.has_audio);
+    views.push_back(step_view(req, eval));
+    mods.push_back(
+        assign_modulation(req, views.back(), diff_threshold_for_step(req.sigmas, eval.step, req.diff_diffusion)));
+    bind_shot(shots[s]);
+    embed_layout_inputs(w, b, req, views.back(), shots[s].x_in, stream);
+  }
+
+  {
+    std::optional<Ring> ring;
+    if (model.resident_blocks < block_count) {
+      if (b.ring_mode == RingMode::linear_2slot)
+        throw std::logic_error("evaluate_batch: linear_2slot ring is not supported in batch mode");
+      const std::size_t expected_pieces = std::size_t(block_count - model.resident_blocks);
+      if (b.stream_ring == nullptr || model.stream_pieces.copies.size() != expected_pieces)
+        throw std::logic_error("evaluate_batch: stream_ring or stream_pieces not prepared for streamed blocks");
+      PinnedUploader* ring_up =
+          model.heap.stream_uploader() ? model.heap.stream_uploader() : model.branch_heap.stream_uploader();
+      ring.emplace(model.stream_pieces, 2, static_cast<std::byte*>(b.stream_ring), stream, ring_up);
+      ring->prefetch();
+    }
+
+    gpu::PaceWindow pace_window;
+    for (int block = 0; block < block_count; ++block) {
+      if (block < model.resident_blocks) {
+        for (std::size_t s = 0; s < shot_count; ++s) {
+          const layout::Layout& layout = *views[s].layout;
+          const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count,
+                                  .layout = &layout.plan};
+          bind_shot(shots[s]);
+          run_block_impl(model, w.blocks[block], at, mods[s], attention, shots[s].h, stream, &layout, nullptr, 0,
+                         nullptr);
+          shots[s].qkv_stats_valid = b.qkv_stats_valid;
+        }
+      } else {
+        auto guard = ring->lease(block - model.resident_blocks);
+        Block local =
+            rebase_block(w.blocks[block], model.heap.base_address() + w.block_offset[block], std::uintptr_t(guard.ptr));
+        if (b.branch_streamed && w.branch_block_bytes[block] > 0) {
+          model.branch_rebase_buf.clear();
+          const std::uintptr_t br_old = model.branch_heap.base_address() + w.branch_block_offset[block];
+          const std::uintptr_t br_new = std::uintptr_t(guard.ptr) + round_up(w.block_bytes[block], std::size_t(256));
+          for (int j = 0; j < 4; ++j)
+            local.branch[j] = rebase_branch_span(w.blocks[block].branch[j], br_old, br_new, model.branch_rebase_buf);
+        }
+        for (std::size_t s = 0; s < shot_count; ++s) {
+          const layout::Layout& layout = *views[s].layout;
+          const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count,
+                                  .layout = &layout.plan};
+          bind_shot(shots[s]);
+          run_block_impl(model, local, at, mods[s], attention, shots[s].h, stream, &layout, nullptr, 0, nullptr);
+          shots[s].qkv_stats_valid = b.qkv_stats_valid;
+        }
+      }
+      gpu::pace(stream);
+    }
+  }
+
+  for (std::size_t s = 0; s < shot_count; ++s) {
+    const Request& req = *shots[s].request;
+    bind_shot(shots[s]);
+    capture_head_outputs(w, b, req, eval_idx, views[s], mods[s], shots[s].x_in, shots[s].denoised, nullptr, stream);
+  }
+}
+
+}
+
 }
