@@ -1212,6 +1212,7 @@ if(TELA_TESTS)
   tela_add_test(l0 lora_h3_lifecycle tests/l0/lora_h3_lifecycle.cu tela_lora tela_h3_dit)
   tela_add_test(l0 model_branch_heap tests/l0/model_branch_heap.cpp tela_h3_dit)
   tela_add_test(l0 model_cuda_graph tests/l0/model_cuda_graph.cpp tela_h3_dit)
+  tela_add_test(l0 h3_render_batch_parity tests/l0/h3_render_batch_parity.cpp tela_h3_dit)
   tela_add_test(l0 dit_graph_hash_mutates_every_field tests/l0/dit_graph_hash_mutates_every_field.cpp tela_h3_dit)
   tela_add_test(l0 model_sampler tests/l0/model_sampler.cpp tela_h3_dit)
   tela_add_test(l0 h3_prefix_noise_aug_gpu tests/l0/h3_prefix_noise_aug.cpp tela_h3_dit)
@@ -1292,6 +1293,7 @@ if(TELA_TESTS)
     vae_dec_attn
     PROPERTIES LABELS "l0;sanitizer_fast"
   )
+  set_tests_properties(h3_render_batch_parity PROPERTIES LABELS "l0;sanitizer_fast;sanitizer_lifecycle")
 
   tela_add_test(l1 audio_vae_decode tests/l1/audio_vae_decode.cpp tela_h3_audio_vae)
   tela_add_test(l1 audio_vae_encode tests/l1/audio_vae_encode.cpp tela_h3_audio_vae)
