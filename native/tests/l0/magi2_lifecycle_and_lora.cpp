@@ -608,10 +608,10 @@ void test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(const fs::path&
             "half-specified --audio-vae without --audio-latent-stats must throw");
 
     {
+      std::vector<std::uint8_t> dummy_vid(48u * 3u, 0u);
       tela_inputs bad_vid{};
-      std::uint8_t dummy_px[3] = {0, 0, 0};
-      bad_vid.guide = dummy_px;
-      bad_vid.guide_frames = 1;
+      bad_vid.guide = dummy_vid.data();
+      bad_vid.guide_frames = 48;
       bad_vid.guide_width = 1;
       bad_vid.guide_height = 1;
       bad_vid.prompt = "hi";
@@ -624,10 +624,10 @@ void test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(const fs::path&
       require(verr_vae.find("--video-vae") != std::string::npos,
               "video ref without --video-vae must fail fast before encode/sample, got: " + verr_vae);
 
+      std::vector<float> dummy_pcm(88200u * 2u, 0.0f);
       tela_inputs bad_aud{};
-      float dummy_pcm[2] = {0.0f, 0.0f};
-      bad_aud.audio = dummy_pcm;
-      bad_aud.audio_samples = 1;
+      bad_aud.audio = dummy_pcm.data();
+      bad_aud.audio_samples = 88200;
       bad_aud.audio_rate = 44100;
       bad_aud.audio_channels = 2;
       bad_aud.prompt = "hi";
