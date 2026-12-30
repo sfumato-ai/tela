@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/cuda_raii.h"
 #include "core/ring.h"
+#include "plan/types.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -47,6 +48,8 @@ class ReuseCache {
   cudaStream_t copy_stream() const { return copy_.get(); }
   std::size_t copy_bytes() const { return copy_bytes_; }
   int device() const noexcept { return device_; }
+  int blocks() const noexcept { return blocks_; }
+  int reusable_rows() const noexcept { return reusable_rows_; }
   int heads() const noexcept { return heads_; }
   int head_dim() const noexcept { return head_dim_; }
   int hidden() const noexcept { return hidden_; }
@@ -60,6 +63,7 @@ class ReuseCache {
   gpu::Event step_sync_;
   std::byte* slot_ = nullptr;
   int blocks_ = 0;
+  int reusable_rows_ = 0;
   int heads_ = 0;
   int head_dim_ = 0;
   int hidden_ = 0;

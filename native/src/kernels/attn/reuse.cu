@@ -20,13 +20,8 @@ std::size_t kv_slot_bytes(std::size_t rh) noexcept {
   return rh * (2 * std::size_t(head_dim) * sizeof(std::int8_t) + 2 * sizeof(float));
 }
 
-std::size_t strided_kv_span_bytes(int rows, long long stride, int kv_heads) noexcept {
-  if (rows <= 0) return 0;
-  return (std::size_t(rows - 1) * std::size_t(stride) + std::size_t(kv_heads) * head_dim) * sizeof(__nv_bfloat16);
-}
-
 __global__ void __launch_bounds__(warps * 32)
-    extract_kv_kernel(const Source src, int active_rows, int kv_heads, std::size_t rh, std::int8_t* base) {
+    extract_kv_kernel(const Source src, int active_rows, int kv_heads, std::size_t rh, std::int8_t* __restrict__ base) {
   const int r = blockIdx.x, h = blockIdx.y * warps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (h >= kv_heads) return;
   const int e = active_rows + r;
@@ -40,7 +35,8 @@ __global__ void __launch_bounds__(warps * 32)
 }
 
 __global__ void __launch_bounds__(warps * 32)
-    fill_qkv_tail_kernel(int active_rows, int heads, std::size_t rh, const std::int8_t* base, __nv_bfloat16* qkv) {
+    fill_qkv_tail_kernel(int active_rows, int heads, std::size_t rh, const std::int8_t* __restrict__ base,
+                         __nv_bfloat16* __restrict__ qkv) {
   const int r = blockIdx.x, h = blockIdx.y * warps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (h >= heads) return;
   const int e = active_rows + r;
@@ -57,7 +53,8 @@ __global__ void __launch_bounds__(warps * 32)
 
 __global__ void __launch_bounds__(warps * 32)
     fill_split_kv_tail_kernel(int active_rows, int kv_heads, long long kv_row_stride, std::size_t rh,
-                              const std::int8_t* base, __nv_bfloat16* k_dst, __nv_bfloat16* v_dst) {
+                              const std::int8_t* __restrict__ base, __nv_bfloat16* __restrict__ k_dst,
+                              __nv_bfloat16* __restrict__ v_dst) {
   const int r = blockIdx.x, h = blockIdx.y * warps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (h >= kv_heads) return;
   const int e = active_rows + r;
@@ -129,6 +126,7 @@ void extract_reuse_kv(const Source& src, int active_rows, int rows, int kv_heads
   TELA_CHECK(kv_heads > 0, "extract_reuse_kv: kv_heads must be positive");
   TELA_CHECK(src.k != nullptr && src.v != nullptr && reuse_kv != nullptr, "extract_reuse_kv: null buffer");
   TELA_CHECK(src.head_stride == head_dim, "extract_reuse_kv: head_stride must equal 128");
+  TELA_CHECK(src.kv_row_stride >= 0, "extract_reuse_kv: kv_row_stride must be non-negative");
   const long long kv_stride = src.kv_row_stride > 0 ? src.kv_row_stride : src.row_stride;
   TELA_CHECK(kv_stride >= 1LL * kv_heads * head_dim && (kv_stride % 4) == 0,
              "extract_reuse_kv: invalid kv_row_stride");
@@ -140,7 +138,7 @@ void extract_reuse_kv(const Source& src, int active_rows, int rows, int kv_heads
   }
   const std::size_t rh = std::size_t(reusable) * std::size_t(kv_heads);
   const std::size_t kv_out_bytes = kv_slot_bytes(rh);
-  const std::size_t tail_bytes = strided_kv_span_bytes(reusable, kv_stride, kv_heads);
+  const std::size_t tail_bytes = strided_bf16_span_bytes(reusable, kv_stride, kv_heads);
   const __nv_bfloat16* k_tail = src.k + std::size_t(active_rows) * std::size_t(kv_stride);
   const __nv_bfloat16* v_tail = src.v + std::size_t(active_rows) * std::size_t(kv_stride);
   TELA_CHECK(!overlaps(reuse_kv, kv_out_bytes, k_tail, tail_bytes), "extract_reuse_kv: reuse_kv overlaps k");
@@ -177,10 +175,11 @@ void fill_reuse_kv(const ReuseDst& dst, int active_rows, int rows, int kv_heads,
       TELA_CHECK(dst.k != nullptr && dst.v != nullptr, "fill_reuse_kv: split_kv requires non-null k and v");
       TELA_CHECK(is_aligned_ptr(dst.k, alignof(uint2)) && is_aligned_ptr(dst.v, alignof(uint2)),
                  "fill_reuse_kv: k/v must be 8-byte aligned");
+      TELA_CHECK(dst.kv_row_stride >= 0, "fill_reuse_kv: kv_row_stride must be non-negative");
       const long long kv_stride = dst.kv_row_stride > 0 ? dst.kv_row_stride : 1LL * kv_heads * head_dim;
       TELA_CHECK(kv_stride >= 1LL * kv_heads * head_dim && (kv_stride % 4) == 0,
                  "fill_reuse_kv: invalid kv_row_stride");
-      const std::size_t tail_bytes = strided_kv_span_bytes(reusable, kv_stride, kv_heads);
+      const std::size_t tail_bytes = strided_bf16_span_bytes(reusable, kv_stride, kv_heads);
       const __nv_bfloat16* k_tail = dst.k + std::size_t(active_rows) * std::size_t(kv_stride);
       const __nv_bfloat16* v_tail = dst.v + std::size_t(active_rows) * std::size_t(kv_stride);
       TELA_CHECK(!overlaps(k_tail, tail_bytes, reuse_kv, kv_in_bytes), "fill_reuse_kv: k overlaps reuse_kv");

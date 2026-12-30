@@ -14,11 +14,6 @@ namespace {
 
 bool is_sparse(const plan::Segment& s) { return s.is_sparse; }
 
-std::size_t strided_span_bytes(int rows, long long stride, int heads) noexcept {
-  if (rows <= 0) return 0;
-  return (std::size_t(rows - 1) * std::size_t(stride) + std::size_t(heads) * attn::head_dim) * sizeof(__nv_bfloat16);
-}
-
 }
 
 std::vector<std::int32_t> samples(const plan::Layout& layout, bool active_only) {
@@ -113,20 +108,31 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
                 ReblockCache* reblock_cache, void* state, void* scratch, cudaStream_t stream) {
   const plan::Layout& layout = *at.layout;
   if (args.rows != layout.rows) throw std::runtime_error("spark plan: attention has " + std::to_string(args.rows) + " rows, the layout " + std::to_string(layout.rows));
+  if (args.heads <= 0 || args.kv_heads < 0)
+    throw std::runtime_error("spark plan: heads must be positive and kv_heads non-negative");
   const int sparse = sparse_rows(layout), heads = args.heads;
   const int eff_kv_heads = args.kv_heads > 0 ? args.kv_heads : heads;
   if (eff_kv_heads != heads)
     throw std::runtime_error("spark plan: reblock does not support GQA (heads=" + std::to_string(heads) +
                              ", kv_heads=" + std::to_string(eff_kv_heads) + ")");
+  if (args.q_row_stride < 0 || args.kv_row_stride < 0)
+    throw std::runtime_error("spark plan: negative row stride");
+  const bool separate = (args.q != nullptr || args.k != nullptr || args.v != nullptr);
+  if (separate) {
+    if (args.q == nullptr || args.k == nullptr || args.v == nullptr)
+      throw std::runtime_error("spark plan: separate q, k, v pointers must all be non-null");
+  } else if (args.qkv == nullptr) {
+    throw std::runtime_error("spark plan: qkv pointer must be non-null");
+  }
   const std::size_t perm_stride = round_up(std::size_t(heads) * sparse * sizeof(std::int32_t), 256);
   const std::size_t planner_bytes = attn::reblock_bytes(sparse, heads);
   if (!args.workspace || args.workspace_bytes < planner_bytes)
     throw std::runtime_error("spark plan: attention workspace smaller than reblock_bytes()");
   attn::Source src = attn::source(args, rows.active_rows);
   if (rows.reuse == attn::Reuse::load) src.reuse_tail = true;
-  if (args.q != nullptr) {
-    const std::size_t q_bytes = strided_span_bytes(layout.rows, src.row_stride, heads);
-    const std::size_t kv_bytes = strided_span_bytes(layout.rows, src.kv_row_stride, eff_kv_heads);
+  if (separate) {
+    const std::size_t q_bytes = attn::strided_bf16_span_bytes(layout.rows, src.row_stride, heads);
+    const std::size_t kv_bytes = attn::strided_bf16_span_bytes(layout.rows, src.kv_row_stride, eff_kv_heads);
     if (overlaps(args.workspace, planner_bytes, src.q, q_bytes) ||
         overlaps(args.workspace, planner_bytes, src.k, kv_bytes) ||
         overlaps(args.workspace, planner_bytes, src.v, kv_bytes))

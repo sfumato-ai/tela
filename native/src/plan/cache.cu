@@ -2,11 +2,11 @@
 
 #include "core/capacity.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "core/checked.h"
 
 #include <algorithm>
 #include <cmath>
@@ -60,14 +60,7 @@ __global__ void forecast_x0_kernel(const float* prev, const float* prev2, float*
 }  // namespace
 
 std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes, int device) noexcept {
-  const os::HostBudget b = cuda::probe_host_budget(device);
-  if (!b.allow_pin) return 0;
-  if (b.total_bytes == 0) return std::numeric_limits<std::size_t>::max();
-  const std::size_t avail = vram::sat_add(b.avail_bytes, current_owned_bytes);
-  const os::HostMemInfo mem{b.total_bytes, avail, avail, 0};
-  const std::size_t ram_headroom = os::host_alloc_headroom_bytes(mem, b.budget_cap_bytes);
-  const std::size_t pin_rem = vram::sat_add(b.pin_free_bytes, current_owned_bytes);
-  return std::min(ram_headroom, pin_rem);
+  return host_pin_budget_bytes(cuda::probe_host_budget(device), current_owned_bytes);
 }
 
 void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream) {
@@ -93,7 +86,14 @@ ReuseCache::ReuseCache()
       done_(gpu::Event::create()),
       step_sync_(gpu::Event::create()) {}
 
-ReuseCache::~ReuseCache() { release(); }
+ReuseCache::~ReuseCache() {
+  const gpu::NothrowDeviceGuard dg(device_);
+  release();
+  step_sync_.reset();
+  done_.reset();
+  ready_.reset();
+  copy_.reset();
+}
 
 void ReuseCache::sync() const {
   const gpu::DeviceGuard dg(device_);
@@ -105,6 +105,7 @@ void ReuseCache::release() noexcept {
   gpu::drain_teardown(copy_);
   pinned_.reset();
   blocks_ = 0;
+  reusable_rows_ = 0;
   heads_ = 0;
   head_dim_ = 0;
   hidden_ = 0;
@@ -127,48 +128,74 @@ std::size_t ReuseCache::boundary_bytes(int reusable_rows, int hidden) {
 void ReuseCache::prepare(int blocks, int reusable_rows, int heads, int head_dim, int hidden, void* ring_device,
                          cudaStream_t compute) {
   const gpu::DeviceGuard dg(device_);
-  if (blocks <= 0 || reusable_rows <= 0 || heads <= 0 || head_dim <= 0 || hidden <= 0) {
+  auto clear_state = [&] {
     blocks_ = 0;
+    reusable_rows_ = 0;
     heads_ = 0;
     head_dim_ = 0;
     hidden_ = 0;
     slot_ = nullptr;
+    copy_bytes_ = 0;
+    slot_bytes_ = 0;
+    h_bytes_ = 0;
+  };
+  if (blocks <= 0 || reusable_rows <= 0 || heads <= 0 || head_dim <= 0 || hidden <= 0) {
+    if (compute) gpu::sync_setup(compute);
+    gpu::sync_setup(copy_);
+    pinned_.reset();
+    clear_state();
     return;
   }
   if (!ring_device) throw std::runtime_error("reuse cache: null device staging buffer");
-  copy_bytes_ = raw_kv_bytes(reusable_rows, heads, head_dim);
-  slot_bytes_ = slot_bytes(reusable_rows, heads, head_dim);
-  h_bytes_ = std::size_t(reusable_rows) * std::size_t(hidden) * sizeof(__nv_bfloat16);
+  const std::size_t next_copy_bytes = raw_kv_bytes(reusable_rows, heads, head_dim);
+  const std::size_t next_slot_bytes = slot_bytes(reusable_rows, heads, head_dim);
+  const std::size_t next_h_bytes = std::size_t(reusable_rows) * std::size_t(hidden) * sizeof(__nv_bfloat16);
   const std::size_t b_bytes = boundary_bytes(reusable_rows, hidden);
-  std::size_t need = std::size_t(blocks) * slot_bytes_ + b_bytes;
+  std::size_t need = std::size_t(blocks) * next_slot_bytes + b_bytes;
   const std::size_t cap = host_pin_budget_bytes(pinned_ ? pinned_->size() : 0, device_);
   bool capped = false;
   if (need > cap) {
-    const int fit = (cap > b_bytes && slot_bytes_ > 0) ? std::min(blocks, int((cap - b_bytes) / slot_bytes_)) : 0;
+    const int fit = (cap > b_bytes && next_slot_bytes > 0)
+                        ? static_cast<int>(std::min<std::size_t>(std::size_t(blocks), (cap - b_bytes) / next_slot_bytes))
+                        : 0;
     log("reuse_cache", std::format("capped blocks={}/{} need_gib={:.2f} cap_gib={:.2f}", fit, blocks,
                                    double(need) / (1024.0 * 1024.0 * 1024.0),
                                    double(cap) / (1024.0 * 1024.0 * 1024.0)));
     if (fit == 0) {
+      perf::state().note("reuse_cache_disabled", "host_pin_cap");
       if (compute) gpu::sync_setup(compute);
       gpu::sync_setup(copy_);
       pinned_.reset();
-      blocks_ = 0, heads_ = 0, head_dim_ = 0, hidden_ = 0, slot_ = nullptr, copy_bytes_ = slot_bytes_ = h_bytes_ = 0;
+      clear_state();
       return;
     }
+    perf::state().note("reuse_cache_capped", "host_pin_cap");
     blocks = fit;
-    need = std::size_t(blocks) * slot_bytes_ + b_bytes;
+    need = std::size_t(blocks) * next_slot_bytes + b_bytes;
     capped = true;
   }
-  if (!pinned_ || (capped ? pinned_->size() != need : pinned_->size() < need)) {
+  const std::size_t page = os::page_size_bytes();
+  const std::size_t aligned_need = page > 0 ? checked::round_up(need, page) : need;
+  if (!pinned_ || (capped ? pinned_->size() != aligned_need : pinned_->size() < need)) {
     if (compute) gpu::sync_setup(compute);
     gpu::sync_setup(copy_);
+    pinned_.reset();
+    clear_state();
     pinned_ = try_pin(need, os::host_pin_headroom_bytes());
+    if (!pinned_) {
+      perf::state().note("reuse_cache_disabled", "host_pin_failed");
+      return;
+    }
   }
   blocks_ = blocks;
+  reusable_rows_ = reusable_rows;
   heads_ = heads;
   head_dim_ = head_dim;
   hidden_ = hidden;
   slot_ = static_cast<std::byte*>(ring_device);
+  copy_bytes_ = next_copy_bytes;
+  slot_bytes_ = next_slot_bytes;
+  h_bytes_ = next_h_bytes;
   step_sync_.record(compute);
   step_sync_.wait_on(copy_);
 }
@@ -238,13 +265,21 @@ ReblockCache::ReblockCache()
       done_(gpu::Event::create()),
       d2h_done_(gpu::Event::create()) {}
 
-ReblockCache::~ReblockCache() { release(); }
+ReblockCache::~ReblockCache() {
+  const gpu::NothrowDeviceGuard dg(device_);
+  release();
+  d2h_done_.reset();
+  done_.reset();
+  ready_.reset();
+  copy_.reset();
+}
 
 void ReblockCache::release() noexcept {
   const gpu::NothrowDeviceGuard dg(device_);
   gpu::drain_teardown(copy_);
   pinned_.reset();
   dev_stage_.release();
+  perm_bytes_ = slot_stride_ = 0;
   blocks_ = sparse_ = heads_ = 0;
   cached_step_.clear();
   prefetched_block_ = -1;
@@ -254,30 +289,60 @@ void ReblockCache::release() noexcept {
 void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
   const gpu::DeviceGuard dg(device_);
   gpu::sync_setup(copy_);
-  perm_bytes_ = std::size_t(heads) * sparse * sizeof(std::int32_t);
-  slot_stride_ = round_up(perm_bytes_, 256);
-  const std::size_t need = std::size_t(blocks) * slot_stride_;
+  auto clear_state = [&] {
+    pinned_.reset();
+    dev_stage_.release();
+    perm_bytes_ = slot_stride_ = 0;
+    blocks_ = sparse_ = heads_ = 0;
+    cached_step_.clear();
+    prefetched_block_ = -1;
+    d2h_pending_ = false;
+  };
+  if (blocks <= 0 || sparse <= 0 || heads <= 0) {
+    clear_state();
+    return;
+  }
+  const std::size_t next_perm_bytes = std::size_t(heads) * std::size_t(sparse) * sizeof(std::int32_t);
+  const std::size_t next_slot_stride = round_up(next_perm_bytes, 256);
+  const std::size_t need = std::size_t(blocks) * next_slot_stride;
   const std::size_t cap = host_pin_budget_bytes(pinned_ ? pinned_->size() : 0, device_);
   if (need > cap) {
     log("reblock_cache", std::format("disabled need_gib={:.2f} cap_gib={:.2f}",
                                      double(need) / (1024.0 * 1024.0 * 1024.0),
                                      double(cap) / (1024.0 * 1024.0 * 1024.0)));
-    pinned_.reset();
-    dev_stage_.release();
-    blocks_ = sparse_ = heads_ = 0, cached_step_.clear(), prefetched_block_ = -1, d2h_pending_ = false;
+    perf::state().note("reblock_cache_disabled", "host_pin_cap");
+    clear_state();
     return;
   }
-  if (need > 0 && (!pinned_ || pinned_->size() < need)) pinned_ = try_pin(need, os::host_pin_headroom_bytes());
+  if (need > 0 && (!pinned_ || pinned_->size() < need)) {
+    pinned_.reset();
+    perm_bytes_ = slot_stride_ = 0;
+    blocks_ = sparse_ = heads_ = 0;
+    cached_step_.clear();
+    prefetched_block_ = -1;
+    d2h_pending_ = false;
+    pinned_ = try_pin(need, os::host_pin_headroom_bytes());
+    if (!pinned_) {
+      perf::state().note("reblock_cache_disabled", "host_pin_failed");
+      clear_state();
+      return;
+    }
+  }
   if (!use_stage) {
     dev_stage_.release();
-  } else if (perm_bytes_ > dev_stage_.capacity()) {
-    if (!dev_stage_.try_resize(perm_bytes_)) {
+  } else if (next_perm_bytes > dev_stage_.capacity()) {
+    if (!dev_stage_.try_resize(next_perm_bytes)) {
       perf::state().note("reblock_stage_fallback", "vram_oom; direct_h2d");
     }
   }
-  blocks_ = blocks, sparse_ = sparse, heads_ = heads;
+  perm_bytes_ = next_perm_bytes;
+  slot_stride_ = next_slot_stride;
+  blocks_ = blocks;
+  sparse_ = sparse;
+  heads_ = heads;
   cached_step_.assign(blocks, -1);
-  prefetched_block_ = -1, d2h_pending_ = false;
+  prefetched_block_ = -1;
+  d2h_pending_ = false;
 }
 
 void ReblockCache::wait_d2h(cudaStream_t compute) {

@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 namespace {
@@ -43,8 +44,60 @@ void test_model_dims_helpers() {
   constexpr plan::ModelDims neg{40, 64, 128, 6144, -2, -1};
   static_assert(neg.effective_kv_heads() == 64);
   static_assert(neg.effective_boundary_dim() == 6144);
+  static_assert(gqa_mhc == gqa_mhc && !(gqa_mhc == mha));
+  static_assert(std::is_trivially_copyable_v<plan::Settings>);
+  static_assert(std::is_trivially_copyable_v<plan::ModelDims>);
   require(gqa_mhc.heads / gqa_mhc.effective_kv_heads() == 8, "GQA 64:8 ratio");
   require(gqa_mhc.effective_boundary_dim() == 4 * gqa_mhc.hidden, "4-stream mHC boundary dim");
+
+  require(plan::scaled_blocks(0.60, 40) == 24, "scaled_blocks(0.60, 40) == 24");
+  require(plan::scaled_blocks(0.60, 0) == 0 && plan::scaled_blocks(0.60, -5) == 0, "scaled_blocks non-positive");
+  require(plan::scaled_blocks(-0.5, 40) == 0 && plan::scaled_blocks(1.5, 40) == 40, "scaled_blocks clamps [0, blocks]");
+}
+
+void test_cuda_graph_and_pin_budget() {
+  require(plan::parse_cuda_graph("cuda-graph", "on") == plan::CudaGraph::on, "cuda-graph=on");
+  require(plan::parse_cuda_graph("cuda-graph", "1") == plan::CudaGraph::on, "cuda-graph=1");
+  require(plan::parse_cuda_graph("cuda-graph", "TRUE") == plan::CudaGraph::on, "cuda-graph=TRUE");
+  require(plan::parse_cuda_graph("cuda-graph", "") == plan::CudaGraph::on, "cuda-graph empty=on");
+  require(plan::parse_cuda_graph("cuda-graph", "off") == plan::CudaGraph::off, "cuda-graph=off");
+  require(plan::parse_cuda_graph("cuda-graph", "0") == plan::CudaGraph::off, "cuda-graph=0");
+  require(plan::parse_cuda_graph("cuda-graph", "False") == plan::CudaGraph::off, "cuda-graph=False");
+  require(plan::parse_cuda_graph("cuda-graph", "AUTO") == plan::CudaGraph::auto_, "cuda-graph=AUTO");
+  const std::string bad = check::error_of([] { (void)plan::parse_cuda_graph("cuda-graph", "maybe"); });
+  require(bad.find("cuda-graph") != std::string::npos, "invalid cuda-graph throws naming key");
+
+  constexpr std::size_t k_gib = std::size_t(1) << 30;
+  constexpr os::HostBudget no_pin{64 * k_gib, 32 * k_gib, 16 * k_gib, false, 0};
+  static_assert(plan::host_pin_budget_bytes(no_pin, 0) == 0);
+  static_assert(plan::host_pin_budget_bytes(no_pin, 8 * k_gib) == 0);
+
+  constexpr os::HostBudget unknown_total{0, 0, 0, true, 0};
+  static_assert(plan::host_pin_budget_bytes(unknown_total, 0) == std::numeric_limits<std::size_t>::max());
+
+  constexpr os::HostBudget capped{64 * k_gib, 10 * k_gib, 32 * k_gib, true, 16 * k_gib};
+  const std::size_t max_capped_headroom =
+      os::host_alloc_headroom_bytes(os::HostMemInfo{64 * k_gib, 16 * k_gib, 16 * k_gib, 0}, 16 * k_gib);
+  require(plan::host_pin_budget_bytes(capped, 20 * k_gib) == max_capped_headroom,
+          "budget_cap_bytes must clamp avail + current_owned_bytes");
+
+  constexpr os::HostBudget uncapped{32 * k_gib, 20 * k_gib, 24 * k_gib, true, 0};
+  const std::size_t max_total_headroom =
+      os::host_alloc_headroom_bytes(os::HostMemInfo{32 * k_gib, 32 * k_gib, 32 * k_gib, 0}, 0);
+  require(plan::host_pin_budget_bytes(uncapped, 20 * k_gib) == max_total_headroom,
+          "total_bytes must clamp avail + current_owned_bytes when uncapped");
+
+  constexpr os::HostBudget near_max{
+      64 * k_gib, std::numeric_limits<std::size_t>::max() - 1024, std::numeric_limits<std::size_t>::max() - 1024, true,
+      0};
+  const std::size_t sat_bud = plan::host_pin_budget_bytes(near_max, 8 * k_gib);
+  require(sat_bud <= 64 * k_gib, "sat_add near SIZE_MAX must not wrap around");
+
+  constexpr os::HostBudget mono{64 * k_gib, 16 * k_gib, 12 * k_gib, true, 0};
+  const std::size_t b0 = plan::host_pin_budget_bytes(mono, 0);
+  const std::size_t b1 = plan::host_pin_budget_bytes(mono, 1 * k_gib);
+  const std::size_t b2 = plan::host_pin_budget_bytes(mono, 8 * k_gib);
+  require(b0 <= b1 && b1 <= b2, "host_pin_budget_bytes must be monotonic in current_owned_bytes");
 }
 
 void test_spark_flags() {
@@ -168,20 +221,31 @@ void test_chunk_swiglu_ref_cache_and_unknown() {
 
   require(plan::set(s, "ref-cache", "on", 40) && s.ref_cache == plan::RefCache::on && s.ref_cache_mask == 0,
           "ref-cache=on");
+  require(plan::ref_cache_mode_label(s) == "dna", "ref_cache_mode_label on");
   require(plan::set(s, "ref-cache", "auto", 40) && s.ref_cache == plan::RefCache::auto_, "ref-cache=auto");
+  require(plan::ref_cache_mode_label(s) == "auto", "ref_cache_mode_label auto");
+  require(plan::set(s, "ref-cache", "DNA:0,63", 40) && s.ref_cache == plan::RefCache::steps &&
+              s.ref_cache_mask == (1ULL | (1ULL << 63)),
+          "ref-cache=DNA:0,63 case-insensitive with bit 63");
+  require(plan::ref_cache_mode_label(s) == "dna:0,63", "ref_cache_mode_label dna:0,63");
   require(plan::set(s, "ref-cache", "dna:3,7", 40) && s.ref_cache == plan::RefCache::steps &&
               s.ref_cache_mask == (1ULL | (1ULL << 3) | (1ULL << 7)),
           "ref-cache=dna:3,7 always sets bit 0");
   require(plan::ref_cache_mode_label(s) == "dna:0,3,7", "ref_cache_mode_label");
+  {
+    const plan::Settings saved = s;
+    for (const char* bad_rc : {"dna:", "dna:64", "dna:-1", "dna:1,,2"}) {
+      require(!check::error_of([&] { (void)plan::set(s, "ref-cache", bad_rc, 40); }).empty(),
+              std::string("ref-cache=") + bad_rc + " must throw");
+      require(s == saved, std::string("failed ref-cache=") + bad_rc + " must leave Settings unchanged");
+    }
+  }
   require(plan::set(s, "ref_cache", "2,5", 40) && s.ref_cache == plan::RefCache::steps &&
               s.ref_cache_mask == (1ULL | (1ULL << 2) | (1ULL << 5)),
           "ref_cache numeric list");
   require(plan::set(s, "ref-cache", "off", 40) && s.ref_cache == plan::RefCache::off && s.ref_cache_mask == 0,
           "ref-cache=off");
-  expect_rejected("ref-cache", "dna:");
-  expect_rejected("ref-cache", "dna:64");
-  expect_rejected("ref-cache", "dna:-1");
-  expect_rejected("ref-cache", "dna:1,,2");
+  require(plan::ref_cache_mode_label(s) == "off", "ref_cache_mode_label off");
 
   const plan::Settings before = s;
   require(!plan::set(s, "unknown-flag", "123", 40), "unknown key returns false");
@@ -192,6 +256,7 @@ void test_chunk_swiglu_ref_cache_and_unknown() {
 
 int main() {
   test_model_dims_helpers();
+  test_cuda_graph_and_pin_budget();
   test_spark_flags();
   test_step_cache_and_reuse_flags();
   test_chunk_swiglu_ref_cache_and_unknown();

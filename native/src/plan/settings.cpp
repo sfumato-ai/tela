@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <string>
 #include <string_view>
 
@@ -15,25 +14,21 @@ namespace {
 using parse::fail;
 using parse::number;
 
-bool parse_on_off(std::string_view key, std::string_view value) {
-  if (value.empty() || value == "on" || value == "1") return true;
-  if (value == "off" || value == "0") return false;
-  fail(key, value, "on or off");
-}
-
 void parse_ref_cache(Settings& settings, std::string_view key, std::string_view value) {
   const std::string low = parse::ascii_lower(value);
-  settings.ref_cache_mask = 0;
   if (low == "off" || low == "false") {
     settings.ref_cache = RefCache::off;
+    settings.ref_cache_mask = 0;
     return;
   }
   if (low.empty() || low == "dna" || low == "on" || low == "true") {
     settings.ref_cache = RefCache::on;
+    settings.ref_cache_mask = 0;
     return;
   }
   if (low == "auto") {
     settings.ref_cache = RefCache::auto_;
+    settings.ref_cache_mask = 0;
     return;
   }
   std::string_view steps_sv = low;
@@ -66,7 +61,7 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     settings.reuse_adaptive = enable_adaptive;
   };
   if (k == "spark") {
-    settings.variant = parse_on_off(key, value) ? Variant::spark : Variant::dense;
+    settings.variant = parse::toggle(key, value, false) ? Variant::spark : Variant::dense;
   } else if (k == "spark-warmup") {
     const float v = number<float>(key, value, value);
     if (!(v >= 0.f && v <= 1.f)) fail(key, value, "must be in [0, 1]");
@@ -82,10 +77,10 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     settings.topk = v;
   } else if (k == "spark-tau") {
     const float v = number<float>(key, value, value);
-    if (!(v > 0.f && v < std::numeric_limits<float>::infinity())) fail(key, value, "must be positive and finite");
+    if (!(v > 0.f && std::isfinite(v))) fail(key, value, "must be positive and finite");
     settings.tau = v;
   } else if (k == "spark-reblock-reuse") {
-    settings.reblock_reuse = parse_on_off(key, value);
+    settings.reblock_reuse = parse::toggle(key, value, false);
   } else if (k == "step-cache") {
     if (value == "off") {
       settings.step_cache = StepCache::off;
@@ -124,7 +119,7 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
       settings.qkv_chunk = n;
     }
   } else if (k == "swiglu-quant") {
-    settings.swiglu_quant = parse_on_off(key, value);
+    settings.swiglu_quant = parse::toggle(key, value, false);
   } else if (k == "reuse-schedule") {
     if (value != "adaptive" && value != "flat") fail(key, value, "adaptive or flat");
     const bool adaptive = (value == "adaptive");
@@ -133,7 +128,7 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     settings.reuse_blocks = (!adaptive && settings.reuse_blocks != 0) ? settings.reuse_blocks : default_reuse;
     if (settings.step_cache == StepCache::off) settings.step_cache = StepCache::reuse;
   } else if (k == "reuse") {
-    const bool on = parse_on_off(key, value);
+    const bool on = parse::toggle(key, value, false);
     settings.reuse_explicit = on;
     settings.reuse_adaptive = false;
     settings.reuse_blocks = on ? (settings.reuse_blocks != 0 ? settings.reuse_blocks : default_reuse) : 0;

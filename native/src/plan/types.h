@@ -1,11 +1,13 @@
 #pragma once
 
+#include "core/os.h"
 #include "core/parse.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -70,7 +72,24 @@ struct ModelDims {
 
   constexpr int effective_kv_heads() const noexcept { return kv_heads > 0 ? kv_heads : heads; }
   constexpr int effective_boundary_dim() const noexcept { return boundary_dim > 0 ? boundary_dim : hidden; }
+  bool operator==(const ModelDims&) const = default;
 };
+
+inline constexpr std::size_t host_pin_budget_bytes(const os::HostBudget& b,
+                                                   std::size_t current_owned_bytes) noexcept {
+  if (!b.allow_pin) return 0;
+  if (b.total_bytes == 0) return std::numeric_limits<std::size_t>::max();
+  auto sat_add = [](std::size_t a, std::size_t c) noexcept {
+    return c > std::numeric_limits<std::size_t>::max() - a ? std::numeric_limits<std::size_t>::max() : a + c;
+  };
+  const std::size_t avail_cap =
+      b.budget_cap_bytes > 0 ? std::min(b.total_bytes, b.budget_cap_bytes) : b.total_bytes;
+  const std::size_t avail = std::min(sat_add(b.avail_bytes, current_owned_bytes), avail_cap);
+  const os::HostMemInfo mem{b.total_bytes, avail, avail, 0};
+  const std::size_t ram_headroom = os::host_alloc_headroom_bytes(mem, b.budget_cap_bytes);
+  const std::size_t pin_rem = sat_add(b.pin_free_bytes, current_owned_bytes);
+  return std::min(ram_headroom, pin_rem);
+}
 
 bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks);
 

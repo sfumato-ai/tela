@@ -183,12 +183,6 @@ function(tela_apply_warnings target)
   endif()
 endfunction()
 
-function(tela_library name)
-  file(GLOB_RECURSE _sources CONFIGURE_DEPENDS ${ARGN})
-  add_library(${name} STATIC ${_sources})
-  tela_apply_warnings(${name})
-endfunction()
-
 add_library(tela_utf8proc STATIC third_party/utf8proc/utf8proc.c)
 target_include_directories(tela_utf8proc SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/third_party)
 target_compile_definitions(tela_utf8proc PUBLIC UTF8PROC_STATIC)
@@ -535,12 +529,13 @@ add_library(tela_gpu STATIC
 tela_apply_warnings(tela_gpu)
 target_link_libraries(tela_gpu PUBLIC tela_memory_plan_host tela_kernels)
 
-tela_library(tela_plan
+add_library(tela_plan STATIC
   src/plan/cache.cu
   src/plan/dense.cpp
   src/plan/make.cpp
   src/plan/spark.cpp
 )
+tela_apply_warnings(tela_plan)
 target_link_libraries(tela_plan PUBLIC tela_kernels tela_options_host)
 
 add_library(tela_lora STATIC
