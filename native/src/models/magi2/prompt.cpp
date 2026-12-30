@@ -526,4 +526,106 @@ TokenizedPrompt tokenize_multimodal_prompt(const seppia::text::Tokenizer& tokeni
   return tokenize_prompt_impl(tokenizer, prompt, refs, spatial_merge, true);
 }
 
+window::PromptBeats split_json_timeline(std::string_view json_prompt, const window::Plan& p, const window::Quantum& q,
+                                        double fps, bool is_rope_global) {
+  if (!std::isfinite(fps) || fps <= 0.0) {
+    throw parse::ValidationError("magi2 prompt: fps must be finite and > 0", "fps");
+  }
+  q.validate();
+  if (!p.is_windowed() || json_prompt.empty()) return {};
+
+  const window::PromptBeats explicit_beats = window::split_prompt(json_prompt, p, true);
+  if (explicit_beats.split_active && !explicit_beats.texts.empty()) return explicit_beats;
+
+  const std::string_view trimmed = parse::trim(json_prompt);
+  if (!trimmed.starts_with('{')) return {};
+
+  nlohmann::ordered_json doc;
+  try {
+    doc = parse::ordered_json_checked(trimmed, std::size_t(4) << 20);
+  } catch (...) {
+    return {};
+  }
+  if (!doc.is_object()) return {};
+
+  const auto dl_it = doc.find("dynamic_layer");
+  if (dl_it == doc.end() || !dl_it->is_object()) return {};
+  const auto segs_it = dl_it->find("timeline_segments");
+  if (segs_it == dl_it->end() || !segs_it->is_array() || segs_it->size() < 2u) return {};
+
+  struct ParsedSeg {
+    double start = 0.0;
+    double end = 0.0;
+    const char* start_key = "start";
+    const char* end_key = "end";
+  };
+  std::vector<ParsedSeg> parsed;
+  parsed.reserve(segs_it->size());
+  for (const auto& seg : *segs_it) {
+    if (!seg.is_object()) return {};
+    const char* sk = "start";
+    const char* ek = "end";
+    auto s_it = seg.find(sk);
+    auto e_it = seg.find(ek);
+    if (s_it == seg.end() || e_it == seg.end()) {
+      sk = "start_time";
+      ek = "end_time";
+      s_it = seg.find(sk);
+      e_it = seg.find(ek);
+    }
+    if (s_it == seg.end() || e_it == seg.end() || !s_it->is_number() || !e_it->is_number()) return {};
+    const double s_val = s_it->get<double>();
+    const double e_val = e_it->get<double>();
+    if (!std::isfinite(s_val) || !std::isfinite(e_val) || s_val < 0.0 || !(e_val > s_val)) return {};
+    parsed.push_back(ParsedSeg{s_val, e_val, sk, ek});
+  }
+
+  window::PromptBeats out{};
+  out.beat_count = static_cast<int>(parsed.size());
+  out.split_active = true;
+  out.texts.resize(p.windows.size());
+
+  for (std::size_t wi = 0; wi < p.windows.size(); ++wi) {
+    const window::Span& win = p.windows[wi];
+    const double t_begin_s =
+        static_cast<double>((static_cast<std::int64_t>(win.video_begin) / q.stride_tokens) * q.stride_frames) / fps;
+    const double t_dur_s =
+        static_cast<double>(static_cast<std::int64_t>(q.pixel_frames(win.video_len)) + q.tail_frames) / fps;
+    const double t_end_s = t_begin_s + t_dur_s;
+
+    std::vector<std::size_t> picked;
+    for (std::size_t i = 0; i < parsed.size(); ++i) {
+      if (parsed[i].start < t_end_s && parsed[i].end > t_begin_s) picked.push_back(i);
+    }
+    if (picked.empty()) {
+      std::size_t best_i = 0;
+      double best_dist = std::numeric_limits<double>::infinity();
+      for (std::size_t i = 0; i < parsed.size(); ++i) {
+        const double d = std::max(0.0, std::max(t_begin_s - parsed[i].end, parsed[i].start - t_end_s));
+        if (d < best_dist) {
+          best_dist = d;
+          best_i = i;
+        }
+      }
+      picked.push_back(best_i);
+    }
+
+    nlohmann::ordered_json win_doc = doc;
+    nlohmann::ordered_json win_segs = nlohmann::ordered_json::array();
+    for (const std::size_t idx : picked) {
+      nlohmann::ordered_json seg_copy = (*segs_it)[idx];
+      if (!is_rope_global) {
+        const double rebased_s = std::max(0.0, parsed[idx].start - t_begin_s);
+        const double rebased_e = std::max(rebased_s, parsed[idx].end - t_begin_s);
+        seg_copy[parsed[idx].start_key] = rebased_s;
+        seg_copy[parsed[idx].end_key] = rebased_e;
+      }
+      win_segs.push_back(std::move(seg_copy));
+    }
+    win_doc["dynamic_layer"]["timeline_segments"] = std::move(win_segs);
+    out.texts[wi] = win_doc.dump();
+  }
+  return out;
+}
+
 }  // namespace tela::models::magi2

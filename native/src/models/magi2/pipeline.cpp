@@ -30,6 +30,7 @@
 #include "models/magi2/sampling.h"
 #include "models/magi2/schedule.h"
 #include "models/magi2/turbo_vaed.h"
+#include "models/magi2/windowed.h"
 #include "models/qwen35/qwen35.h"
 #include "nn/ctx.h"
 
@@ -41,6 +42,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <numbers>
 #include <numeric>
@@ -61,7 +63,7 @@ using Clock = std::chrono::steady_clock;
 using engine::elapsed_ms;
 using engine::emit_progress;
 
-constexpr std::array<engine::OptionDef, 26> k_family_options = {{
+constexpr std::array<engine::OptionDef, 31> k_family_options = {{
     {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"turbo-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"audio-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
@@ -88,6 +90,11 @@ constexpr std::array<engine::OptionDef, 26> k_family_options = {{
     {"tier1", engine::OptionKind::flag, engine::HttpMode::allow},
     {"spark", engine::OptionKind::flag, engine::HttpMode::allow},
     {"spark-topk", engine::OptionKind::number, engine::HttpMode::allow},
+    {"window-frames", engine::OptionKind::number, engine::HttpMode::allow},
+    {"window-overlap", engine::OptionKind::number, engine::HttpMode::allow},
+    {"window-rope", engine::OptionKind::text, engine::HttpMode::allow},
+    {"window-blend", engine::OptionKind::text, engine::HttpMode::allow},
+    {"prefix-noise-aug", engine::OptionKind::number, engine::HttpMode::allow},
 }};
 
 engine::ModelSpec make_model_spec(const Config& cfg) noexcept {
@@ -253,11 +260,13 @@ ExtractedRefs extract_and_validate_refs(const tela_inputs& in, const FamilyExtra
       refs.pics.push_back(pic);
     }
   }
-  for (const engine::Picture& ep : extra_ref_pics) {
+  for (std::size_t ri = 0; ri < extra_ref_pics.size(); ++ri) {
+    const engine::Picture& ep = extra_ref_pics[ri];
     tela_picture tp{};
     tp.rgb = ep.rgb.data();
     tp.width = ep.width;
     tp.height = ep.height;
+    tp.window_mask = extras.refs[ri].window_mask;
     refs.pics.push_back(tp);
   }
 
@@ -716,13 +725,6 @@ class Magi2Pipeline final : public engine::Pipeline {
     const auto t_enc0 = Clock::now();
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_START, 0, 1);
 
-    std::vector<__nv_bfloat16> text_feats_h;
-    std::vector<__nv_bfloat16> uncond_text_feats_h;
-    int l_text = 0;
-    int l_text_uncond = 0;
-    encode_text_features(refs, in.prompt, need_uncond, eff_prompt_neg, text_feats_h, l_text, uncond_text_feats_h,
-                         l_text_uncond, stream);
-
     const std::size_t vid_elems = static_cast<std::size_t>(cfg_.video_in_channels) * static_cast<std::size_t>(n_video);
     const std::size_t aud_elems = static_cast<std::size_t>(n_audio) * static_cast<std::size_t>(cfg_.audio_in_channels);
     CondVideoResult cond_vid{};
@@ -768,14 +770,242 @@ class Magi2Pipeline final : public engine::Pipeline {
     std::vector<float>& passthrough_audio_pcm = forced_aud.passthrough_pcm;
     const int passthrough_audio_rate = forced_aud.passthrough_rate;
 
-    const double encode_ms = elapsed_ms(t_enc0);
-    emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 1, 1);
-
-    const auto t_sample0 = Clock::now();
     const int n_ref_video =
         static_cast<int>(ref_vid_rows_h.size() / static_cast<std::size_t>(cfg_.video_in_channels));
     const int n_ref_audio =
         static_cast<int>(ref_aud_rows_h.size() / static_cast<std::size_t>(cfg_.audio_in_channels));
+    const bool want_spark = extras_.spark && extras_.spark_topk > 0.0f && extras_.spark_topk < 1.0f;
+    const Schedule sched = build_schedule(req.steps, extras_.knots, req.shift, req.audio_shift, extras_.denoise);
+    const int eff_steps = static_cast<int>(sched.video_ts.size()) - 1;
+    const window::Quantum win_q = window_quantum(static_cast<double>(req.fps));
+
+    const auto probe_win_fit = [&](int cand_t) -> window::Fit {
+      const int cand_nv = cand_t * lat_h * lat_w;
+      const int cand_na = audio_disabled ? 0 : std::min(n_audio, win_q.audio_ticks(cand_t));
+      constexpr int k_est_text_tokens = 256;
+      const ModalityPerm mp = build_modality_perm(cand_nv, cand_na, k_est_text_tokens, n_ref_audio, n_ref_video);
+      const std::size_t dit_ws = dit_.scratch_bytes(mp.total_rows, mp.total_rows, mp.sizes, want_spark);
+      const std::size_t cand_ve =
+          checked::mul(static_cast<std::size_t>(cfg_.video_in_channels), static_cast<std::size_t>(cand_nv));
+      const std::size_t cand_ae =
+          checked::mul(static_cast<std::size_t>(cand_na), static_cast<std::size_t>(cfg_.audio_in_channels));
+      const std::size_t step_est =
+          checked::mul(checked::add(cand_ve, cand_ae), std::size_t(6) * sizeof(float)) +
+          checked::mul(static_cast<std::size_t>(mp.total_rows), sizeof(RopeCoord) + 3u * sizeof(float));
+      const std::size_t peak = checked::add(checked::add(dit_.weights().summary().vram_bytes, dit_.ring_bytes()),
+                                            checked::add(dit_ws, step_est));
+      if (vram_budget_.has_value()) {
+        return window::Fit{peak <= *vram_budget_, peak};
+      }
+      const auto vinfo = cuda::try_device_vram_info(device_);
+      if (!vinfo.has_value()) return window::Fit{true, peak};
+      const std::size_t growth = dit_.workspace_growth_bytes(mp.total_rows, mp.total_rows, mp.sizes, want_spark);
+      const std::size_t avail = checked::add(vinfo->free_bytes, dit_.weights().summary().vram_bytes);
+      constexpr std::size_t k_headroom = std::size_t(512) << 20;
+      const std::size_t need = checked::add(checked::add(growth, step_est), k_headroom);
+      return window::Fit{need <= avail, peak};
+    };
+
+    const window::Plan win_plan =
+        window::plan(win_q, lat_t, n_audio, 0, extras_.window_frames, extras_.window_overlap, probe_win_fit,
+                     probe_win_fit);
+    const window::Schedule win_sched = window::resolve_schedule(extras_.window_blend, win_q, eff_steps, !refs.vids.empty());
+    validate_window_compat(extras_, eff_cfg_scale, win_plan, win_sched, eff_steps);
+
+    if (win_plan.is_windowed()) {
+      if (win_plan.auto_windowed) {
+        log("window", std::format("auto-windowed total_t={} -> win_t={} windows={} est_single_mb={:.1f}", lat_t,
+                                  win_plan.window_t, win_plan.windows.size(),
+                                  static_cast<double>(win_plan.est_single_pass_bytes) / (1024.0 * 1024.0)));
+      }
+      if (win_sched.seq_steps < eff_steps || win_plan.dropped_step_cache) {
+        log("perf", "magi2: step-cache disabled on blended multi-window phase");
+      }
+
+      const std::string raw_prompt = in.prompt ? std::string(in.prompt) : std::string{};
+      const window::PromptBeats beats =
+          split_json_timeline(raw_prompt, win_plan, win_q, static_cast<double>(req.fps), extras_.is_window_rope_global);
+
+      std::vector<std::size_t> pic_offsets(refs.pics.size(), 0u);
+      std::vector<std::size_t> pic_sizes(refs.pics.size(), 0u);
+      std::size_t cur_v_off = 0u;
+      for (std::size_t i = 0; i < refs.pics.size(); ++i) {
+        pic_offsets[i] = cur_v_off;
+        const std::size_t sz = checked::mul(
+            checked::mul(static_cast<std::size_t>(ref_specs.image_hw[i][0]),
+                         static_cast<std::size_t>(ref_specs.image_hw[i][1])),
+            static_cast<std::size_t>(cfg_.video_in_channels));
+        pic_sizes[i] = sz;
+        cur_v_off += sz;
+      }
+      std::vector<std::size_t> vid_offsets(refs.vids.size(), 0u);
+      std::vector<std::size_t> vid_sizes(refs.vids.size(), 0u);
+      for (std::size_t i = 0; i < refs.vids.size(); ++i) {
+        vid_offsets[i] = cur_v_off;
+        const std::size_t sz = checked::mul(
+            checked::mul(static_cast<std::size_t>(ref_specs.video_thw[i][0]),
+                         checked::mul(static_cast<std::size_t>(ref_specs.video_thw[i][1]),
+                                      static_cast<std::size_t>(ref_specs.video_thw[i][2]))),
+            static_cast<std::size_t>(cfg_.video_in_channels));
+        vid_sizes[i] = sz;
+        cur_v_off += sz;
+      }
+      std::vector<std::size_t> aud_offsets(ref_specs.audio_lengths.size(), 0u);
+      std::vector<std::size_t> aud_sizes(ref_specs.audio_lengths.size(), 0u);
+      std::size_t cur_a_off = 0u;
+      for (std::size_t i = 0; i < ref_specs.audio_lengths.size(); ++i) {
+        aud_offsets[i] = cur_a_off;
+        const std::size_t sz = checked::mul(static_cast<std::size_t>(ref_specs.audio_lengths[i]),
+                                            static_cast<std::size_t>(cfg_.audio_in_channels));
+        aud_sizes[i] = sz;
+        cur_a_off += sz;
+      }
+
+      std::vector<WindowInputs> win_inputs(win_plan.windows.size());
+      for (std::size_t wi = 0; wi < win_plan.windows.size(); ++wi) {
+        const int wi_i = static_cast<int>(wi);
+        ExtractedRefs wrefs{};
+        wrefs.standalone_audio_count = refs.standalone_audio_count;
+        std::vector<int> vid_remap(refs.vids.size(), -1);
+        WindowInputs& dst = win_inputs[wi];
+
+        for (std::size_t i = 0; i < refs.pics.size(); ++i) {
+          if (!window::scope_includes(refs.pics[i].window_mask, wi_i)) continue;
+          wrefs.pics.push_back(refs.pics[i]);
+          dst.ref_specs.image_hw.push_back(ref_specs.image_hw[i]);
+          dst.ref_vid_rows.insert(dst.ref_vid_rows.end(),
+                                  ref_vid_rows_h.begin() + static_cast<std::ptrdiff_t>(pic_offsets[i]),
+                                  ref_vid_rows_h.begin() + static_cast<std::ptrdiff_t>(pic_offsets[i] + pic_sizes[i]));
+        }
+        for (std::size_t i = 0; i < refs.vids.size(); ++i) {
+          if (!window::scope_includes(refs.vids[i].window_mask, wi_i)) continue;
+          vid_remap[i] = static_cast<int>(wrefs.vids.size());
+          wrefs.vids.push_back(refs.vids[i]);
+          dst.ref_specs.video_thw.push_back(ref_specs.video_thw[i]);
+          dst.ref_vid_rows.insert(dst.ref_vid_rows.end(),
+                                  ref_vid_rows_h.begin() + static_cast<std::ptrdiff_t>(vid_offsets[i]),
+                                  ref_vid_rows_h.begin() + static_cast<std::ptrdiff_t>(vid_offsets[i] + vid_sizes[i]));
+        }
+        for (std::size_t i = 0; i < ref_specs.audio_lengths.size(); ++i) {
+          const int parent = ref_specs.audio_parents[i];
+          if (parent >= 0 && vid_remap[static_cast<std::size_t>(parent)] < 0) continue;
+          dst.ref_specs.audio_lengths.push_back(ref_specs.audio_lengths[i]);
+          dst.ref_specs.audio_parents.push_back(parent >= 0 ? vid_remap[static_cast<std::size_t>(parent)] : -1);
+          dst.ref_aud_rows.insert(dst.ref_aud_rows.end(),
+                                  ref_aud_rows_h.begin() + static_cast<std::ptrdiff_t>(aud_offsets[i]),
+                                  ref_aud_rows_h.begin() + static_cast<std::ptrdiff_t>(aud_offsets[i] + aud_sizes[i]));
+        }
+
+        const std::string& wprompt = (beats.split_active && wi < beats.texts.size()) ? beats.texts[wi] : raw_prompt;
+        encode_text_features(wrefs, wprompt.c_str(), need_uncond, eff_prompt_neg, dst.text_feats, dst.l_text,
+                             dst.uncond_text_feats, dst.l_text_uncond, stream);
+      }
+
+      const double encode_ms = elapsed_ms(t_enc0);
+      emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 1, 1);
+
+      const auto t_sample0 = Clock::now();
+      const std::vector<float> init_vid_h = sample_standard_normal(vid_elems, stream_seed(req.seed, "base_video"));
+      const std::vector<float> init_aud_h =
+          (aud_elems > 0u) ? sample_standard_normal(aud_elems, stream_seed(req.seed, "base_audio"))
+                           : std::vector<float>{};
+
+      WindowedSamplingRequest wreq{};
+      wreq.dit = &dit_;
+      wreq.cfg = &cfg_;
+      wreq.plan = &win_plan;
+      wreq.quantum = &win_q;
+      wreq.win_sched = win_sched;
+      wreq.sched = sched;
+      wreq.lat_t = lat_t;
+      wreq.lat_h = lat_h;
+      wreq.lat_w = lat_w;
+      wreq.n_audio = n_audio;
+      wreq.fps = req.fps;
+      wreq.shift = req.shift;
+      wreq.audio_shift = req.audio_shift;
+      wreq.denoise = extras_.denoise;
+      wreq.cfg_scale = eff_cfg_scale;
+      wreq.prefix_noise_aug = extras_.prefix_noise_aug;
+      wreq.is_window_rope_global = extras_.is_window_rope_global;
+      wreq.spark = extras_.spark;
+      wreq.spark_topk = extras_.spark_topk;
+      wreq.has_dub = has_dub;
+      wreq.has_forced_audio = has_forced_audio;
+      wreq.sampler = extras_.sampler;
+      wreq.guidance = extras_.guidance;
+      wreq.init_vid_noise = init_vid_h;
+      wreq.init_aud_noise = init_aud_h;
+      wreq.clean_vid = clean_vid_h;
+      wreq.mask_vid = mask_vid_h;
+      wreq.init_clean_vid = init_clean_vid_h;
+      wreq.clean_aud = clean_aud_h;
+      wreq.mask_aud = mask_aud_h;
+      wreq.pinned_lat_frames = pinned_lat_frames;
+      wreq.windows = win_inputs;
+      wreq.cancel_flag = cancel_flag_;
+
+      auto on_wstep = [&](int step, int total_steps, double) {
+        emit_progress(fn, ctx, TELA_STAGE_STEP_X0, step + 1, total_steps, cfg_.num_layers, cfg_.num_layers, req.width,
+                      req.height, lat_t);
+      };
+      WindowedSamplingResult wres = run_windowed_sampling(wreq, step_arena_, sampler_arena_, on_wstep, stream);
+      const double sample_ms = elapsed_ms(t_sample0);
+
+      engine::RenderResult res{};
+      res.width = req.width;
+      res.height = req.height;
+      res.fps = req.fps;
+      res.latent_c = cfg_.video_in_channels;
+      res.latent_t = lat_t;
+      res.latent_h = lat_h;
+      res.latent_w = lat_w;
+      res.latent = std::move(wres.video);
+      if (aud_elems > 0u) {
+        res.audio_latent = std::move(wres.audio);
+        res.audio_latent_shape = {1, n_audio, cfg_.audio_in_channels, 0};
+        res.audio_latent_ndim = 3;
+      }
+
+      const auto t_dec0 = Clock::now();
+      if (is_decode_) {
+        emit_progress(fn, ctx, TELA_STAGE_DECODE_START, 0, 1);
+        const std::size_t vb = res.latent.size() * sizeof(float);
+        const std::size_t ab = res.audio_latent.size() * sizeof(float);
+        const std::size_t o_a = checked::round_up(vb, 256u);
+        prepare_arena(step_arena_, checked::add(o_a, checked::round_up(ab, 256u)));
+        auto* d_v = reinterpret_cast<float*>(step_arena_.at(0));
+        auto* d_a = ab > 0u ? reinterpret_cast<float*>(step_arena_.at(o_a)) : nullptr;
+        PinnedUploader dec_stage("magi2_window_dec_stage");
+        dec_stage.upload(d_v, res.latent.data(), vb, stream);
+        if (ab > 0u) dec_stage.upload(d_a, res.audio_latent.data(), ab, stream);
+        decode_outputs(req, len, n_audio, has_dub, audio_disabled, has_forced_audio, passthrough_audio_pcm,
+                       passthrough_audio_rate, dec_stage, d_v, d_a, res, stream);
+        emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, 1, 1);
+      }
+      res.encode_ms = encode_ms;
+      res.sample_ms = sample_ms;
+      res.decode_ms = elapsed_ms(t_dec0);
+      res.restore_ms = restore_ms;
+      res.step_ms = std::move(wres.step_ms);
+      return res;
+    }
+
+    if (win_plan.dropped_step_cache) {
+      log("perf", "magi2: step-cache disabled to fit single-pass VRAM budget");
+    }
+
+    std::vector<__nv_bfloat16> text_feats_h;
+    std::vector<__nv_bfloat16> uncond_text_feats_h;
+    int l_text = 0;
+    int l_text_uncond = 0;
+    encode_text_features(refs, in.prompt, need_uncond, eff_prompt_neg, text_feats_h, l_text, uncond_text_feats_h,
+                         l_text_uncond, stream);
+
+    const double encode_ms = elapsed_ms(t_enc0);
+    emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 1, 1);
+
+    const auto t_sample0 = Clock::now();
     const ModalityPerm mperm = build_modality_perm(n_video, n_audio, l_text, n_ref_audio, n_ref_video);
     const int total_rows = mperm.total_rows;
     const std::array<int, 3> sizes = mperm.sizes;
@@ -885,7 +1115,6 @@ class Magi2Pipeline final : public engine::Pipeline {
     if (d_clean_aud != nullptr) stage.upload(d_clean_aud, clean_aud_h.data(), aud_elems * sizeof(float), stream);
     if (d_mask_aud != nullptr) stage.upload(d_mask_aud, mask_aud_h.data(), aud_elems * sizeof(float), stream);
 
-    const bool want_spark = extras_.spark && extras_.spark_topk > 0.0f && extras_.spark_topk < 1.0f;
     const std::array<int, 3> max_ws_sizes =
         (need_uncond && mperm_uncond.total_rows > total_rows) ? mperm_uncond.sizes : sizes;
     constexpr std::size_t k_work_headroom = std::size_t(512) << 20;
@@ -919,8 +1148,6 @@ class Magi2Pipeline final : public engine::Pipeline {
       dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark);
     }
 
-    const Schedule sched = build_schedule(req.steps, extras_.knots, req.shift, req.audio_shift, extras_.denoise);
-    const int eff_steps = static_cast<int>(sched.video_ts.size()) - 1;
     std::vector<float> raw_t_h(static_cast<std::size_t>(max_total_rows), 0.0f);
     std::vector<double> step_ms;
     step_ms.reserve(static_cast<std::size_t>(eff_steps));

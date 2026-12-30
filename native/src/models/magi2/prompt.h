@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/window.h"
 #include "text/tokenizer.h"
 
 #include <cstddef>
@@ -53,5 +54,8 @@ TokenizedPrompt tokenize_prompt(const seppia::text::Tokenizer& tokenizer, std::s
                                 std::span<const RefKind> refs = {});
 TokenizedPrompt tokenize_multimodal_prompt(const seppia::text::Tokenizer& tokenizer, std::string_view prompt,
                                            std::span<const RefSlot> refs, int spatial_merge = 2);
+
+window::PromptBeats split_json_timeline(std::string_view json_prompt, const window::Plan& p, const window::Quantum& q,
+                                        double fps, bool is_rope_global);
 
 }  // namespace tela::models::magi2

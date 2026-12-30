@@ -303,37 +303,86 @@ float resolve_effective_cfg(float req_cfg, float extras_cfg, const model::Guidan
   return eff;
 }
 
+std::uint64_t parse_ref_window_mask(std::string_view suffix, std::string_view full_raw) {
+  if (suffix.size() < 2u || (suffix[0] != 'w' && suffix[0] != 'W')) {
+    fail("ref", full_raw, "expected :w<n>, :w<a>-<b>, or :w<a>,<b>");
+  }
+  std::uint64_t mask = 0;
+  for (std::string_view rest = suffix.substr(1);;) {
+    const std::size_t comma = rest.find(',');
+    const std::string_view item = rest.substr(0, comma);
+    const std::size_t dash = item.find('-');
+    int lo = -1;
+    int hi = -1;
+    if (dash == std::string_view::npos) {
+      lo = hi = number<int>("ref", full_raw, item);
+    } else {
+      if (item.find('-', dash + 1u) != std::string_view::npos) {
+        fail("ref", full_raw, "invalid window range");
+      }
+      lo = number<int>("ref", full_raw, item.substr(0, dash));
+      hi = number<int>("ref", full_raw, item.substr(dash + 1u));
+    }
+    if (lo < 0 || hi < lo || hi >= 64) {
+      fail("ref", full_raw, "window indices must satisfy 0 <= start <= end <= 63");
+    }
+    for (int i = lo; i <= hi; ++i) mask |= (std::uint64_t(1) << static_cast<unsigned>(i));
+    if (comma == std::string_view::npos) return mask;
+    rest.remove_prefix(comma + 1u);
+  }
+}
+
 RefSpec parse_ref_spec(std::string_view raw) {
   const std::string_view trimmed = trim(raw);
-  if (trimmed.empty()) fail("ref", raw, "wanted <path>[:match|:max|<mp>]");
+  if (trimmed.empty()) fail("ref", raw, "wanted <path>[:match|:max|<mp>][:w<spec>]");
   const std::size_t base_start = parse::path_modifier_start(trimmed);
-  const std::size_t colon = trimmed.find(':', base_start);
+  std::string_view path_sv = trimmed;
   RefSpec out{};
-  if (colon == std::string_view::npos) {
-    out.path = parse::path_from_utf8(trimmed);
-    return out;
+  bool has_fit = false;
+  bool has_window = false;
+  while (true) {
+    const std::size_t colon = path_sv.rfind(':');
+    if (colon == std::string_view::npos || colon < base_start) break;
+    const std::string_view mod_sv = trim(path_sv.substr(colon + 1u));
+    const std::string_view head_sv = trim(path_sv.substr(0, colon));
+    if (head_sv.empty() || mod_sv.empty()) {
+      fail("ref", raw, "wanted <path>[:match|:max|<mp>][:w<spec>]");
+    }
+    const std::string low_mod = ascii_lower(mod_sv);
+    if (!mod_sv.empty() && (mod_sv[0] == 'w' || mod_sv[0] == 'W') && mod_sv.find('.') == std::string_view::npos) {
+      if (has_window) fail("ref", raw, "duplicate window scope modifier");
+      out.window_mask = parse_ref_window_mask(mod_sv, raw);
+      has_window = true;
+      path_sv = head_sv;
+      continue;
+    }
+    if (low_mod == "match") {
+      if (has_fit) fail("ref", raw, "duplicate fit modifier");
+      out.fit_mode = RefFitMode::match;
+      has_fit = true;
+      path_sv = head_sv;
+      continue;
+    }
+    if (low_mod == "max") {
+      if (has_fit) fail("ref", raw, "duplicate fit modifier");
+      out.fit_mode = RefFitMode::max;
+      has_fit = true;
+      path_sv = head_sv;
+      continue;
+    }
+    std::string_view mp_sv = low_mod;
+    if (mp_sv.ends_with("mp")) mp_sv.remove_suffix(2);
+    const double mp = number<double>("ref", raw, mp_sv);
+    if (!std::isfinite(mp) || mp <= 0.0 || mp > k_max_ref_megapixels) {
+      fail("ref", raw, "megapixels must be finite and in (0, 64]");
+    }
+    if (has_fit) fail("ref", raw, "duplicate fit modifier");
+    out.fit_mode = RefFitMode::mp;
+    out.megapixels = mp;
+    has_fit = true;
+    path_sv = head_sv;
   }
-  const std::string_view path_sv = trim(trimmed.substr(0, colon));
-  const std::string_view mod_sv = trim(trimmed.substr(colon + 1u));
-  if (path_sv.empty() || mod_sv.empty()) fail("ref", raw, "wanted <path>[:match|:max|<mp>]");
   out.path = parse::path_from_utf8(path_sv);
-  const std::string low_mod = ascii_lower(mod_sv);
-  if (low_mod == "match") {
-    out.fit_mode = RefFitMode::match;
-    return out;
-  }
-  if (low_mod == "max") {
-    out.fit_mode = RefFitMode::max;
-    return out;
-  }
-  std::string_view mp_sv = low_mod;
-  if (mp_sv.ends_with("mp")) mp_sv.remove_suffix(2);
-  const double mp = number<double>("ref", raw, mp_sv);
-  if (!std::isfinite(mp) || mp <= 0.0 || mp > k_max_ref_megapixels) {
-    fail("ref", raw, "megapixels must be finite and in (0, 64]");
-  }
-  out.fit_mode = RefFitMode::mp;
-  out.megapixels = mp;
   return out;
 }
 
@@ -441,6 +490,18 @@ void validate_conditioning(const FamilyExtras& ex, bool has_input_latent, int nu
       throw parse::ValidationError("magi2: --dub cannot be combined with forced --audio <path>", "dub");
     }
   }
+  if (ex.window_frames < 0) {
+    throw parse::ValidationError("magi2: --window-frames must be >= 0", "window-frames");
+  }
+  if (ex.window_overlap < 0) {
+    throw parse::ValidationError("magi2: --window-overlap must be >= 0", "window-overlap");
+  }
+  if (ex.window_frames > 0 && ex.window_overlap >= ex.window_frames) {
+    throw parse::ValidationError("magi2: --window-overlap must be smaller than --window-frames", "window-overlap");
+  }
+  if (!std::isfinite(ex.prefix_noise_aug) || ex.prefix_noise_aug < 0.0f || ex.prefix_noise_aug > 0.5f) {
+    throw parse::ValidationError("magi2: --prefix-noise-aug must be finite and in [0, 0.5]", "prefix-noise-aug");
+  }
   if (num_layers > 0 && ex.guidance.slg_block_mask != 0u) {
     const std::uint64_t valid_mask =
         (num_layers >= 64) ? ~std::uint64_t(0) : ((std::uint64_t(1) << num_layers) - std::uint64_t(1));
@@ -537,6 +598,45 @@ AudioLatentStats validate_audio_latent_stats(const std::filesystem::path& path) 
   return out;
 }
 
+window::Quantum window_quantum(double fps) {
+  if (!std::isfinite(fps) || fps <= 0.0) {
+    throw parse::ValidationError("magi2: fps must be finite and > 0 for window quantum", "fps");
+  }
+  static constexpr std::array<int, 6> k_auto_candidates = {32, 25, 21, 17, 13, 9};
+  window::Quantum q{};
+  q.base_tokens = 1;
+  q.stride_tokens = 1;
+  q.base_frames = 1;
+  q.stride_frames = k_vae_temporal_stride;
+  q.tail_frames = (std::abs(fps - 25.0) < 0.25) ? 1 : 0;
+  q.min_window_tokens = 9;
+  q.audio_ticks_per_frame = (static_cast<double>(k_audio_sample_rate) / static_cast<double>(k_audio_hop)) / fps;
+  q.rope_origin_per_frame = k_time_pos_fps / fps;
+  q.ceil_audio_ticks = true;
+  q.auto_candidates = k_auto_candidates;
+  q.default_stride = nullptr;
+  q.validate();
+  return q;
+}
+
+void validate_window_compat(const FamilyExtras& ex, float eff_cfg_scale, const window::Plan& plan,
+                            const window::Schedule& sched, int steps) {
+  if (!plan.is_windowed()) return;
+  const bool has_blended_phase = sched.seq_steps < steps;
+  if (!has_blended_phase) return;
+  if (eff_cfg_scale > 1.0f) {
+    throw parse::ValidationError(
+        "magi2: --cfg > 1.0 is not supported on blended MultiDiffusion windows (use --window-blend pin or --cfg 1.0)",
+        "cfg");
+  }
+  if (model::history_count(ex.sampler) > 0 || model::stage_count(ex.sampler) > 1) {
+    throw parse::ValidationError(
+        "magi2: stateful/multistage samplers (dpmpp_2m/res_2s) are not supported on blended MultiDiffusion windows "
+        "(use --sampler euler or --window-blend pin)",
+        "sampler");
+  }
+}
+
 FamilyExtras parse_extras(const engine::Options& opts) {
   FamilyExtras ex{};
   if (opts.has_explicit_sampler || !opts.sampler_name.empty()) {
@@ -618,6 +718,18 @@ FamilyExtras parse_extras(const engine::Options& opts) {
       ex.spark = parse::toggle("spark", val);
     } else if (key == "spark-topk") {
       ex.spark_topk = number<float>("spark-topk", val, val);
+    } else if (key == "window-frames") {
+      ex.window_frames = number<int>("window-frames", val, val);
+      if (ex.window_frames < 0) fail(key, val, "must be >= 0");
+    } else if (key == "window-overlap") {
+      ex.window_overlap = number<int>("window-overlap", val, val);
+      if (ex.window_overlap < 0) fail(key, val, "must be >= 0");
+    } else if (key == "window-rope") {
+      ex.is_window_rope_global = window::parse_rope_global(key, val);
+    } else if (key == "window-blend") {
+      ex.window_blend = window::parse_blend(key, val, 1);
+    } else if (key == "prefix-noise-aug") {
+      ex.prefix_noise_aug = window::parse_prefix_noise_aug(key, val);
     } else {
       throw parse::ValidationError("magi2: unknown option '" + std::string(key) + "'", std::string(key));
     }

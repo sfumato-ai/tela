@@ -382,6 +382,7 @@ add_library(tela_magi2_spec STATIC
   src/models/magi2/prompt.cpp
   src/models/magi2/quant_policy.cpp
   src/models/magi2/ref_media.cpp
+  src/models/magi2/stitch.cpp
 )
 tela_apply_warnings(tela_magi2_spec)
 target_include_directories(tela_magi2_spec PUBLIC src include)
@@ -674,6 +675,7 @@ add_library(tela_magi2 STATIC
   src/models/magi2/dit_weights.cpp
   src/models/magi2/dit.cpp
   src/models/magi2/sampling.cpp
+  src/models/magi2/windowed.cpp
   src/models/magi2/cond_media.cpp
   src/models/magi2/quantize.cpp
   src/models/magi2/decode.cpp
@@ -995,6 +997,7 @@ if(TELA_TESTS)
   tela_add_host_test(magi2_wave1_spec tests/cpu/models/magi2_wave1_spec.cpp tela_options_host tela_families_stub_host)
   tela_add_host_test(magi2_host_spec tests/cpu/models/magi2_host_spec.cpp tela_magi2_spec)
   target_compile_definitions(test_magi2_host_spec PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
+  tela_add_host_test(magi2_window tests/cpu/models/magi2_window.cpp tela_magi2_spec)
   tela_add_host_test(magi2_tier_stream_tsan tests/cpu/models/magi2_tier_stream_tsan.cpp tela_magi2_spec MT RUN_SERIAL)
   tela_add_host_test(qwen35_prepack_feeder_tsan tests/cpu/models/qwen35_prepack_feeder_tsan.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(ring_reset_tsan tests/cpu/core/ring_reset_tsan.cpp tela_core_host MT RUN_SERIAL)
@@ -1421,6 +1424,7 @@ if(TELA_TESTS)
   tela_add_test(l0 magi2_ear_vae_transformer_oracle tests/l0/magi2_ear_vae_transformer_oracle.cpp tela_magi2 tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 magi2_turbo_vaed_oracle tests/l0/magi2_turbo_vaed_oracle.cpp tela_magi2 tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 magi2_lifecycle_and_lora tests/l0/magi2_lifecycle_and_lora.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
+  tela_add_test(l0 magi2_window_lifecycle tests/l0/magi2_window_lifecycle.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
   tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)
   tela_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp tela_seedvr2 tela_core)

@@ -294,12 +294,16 @@ inline std::vector<RopeCoord> build_multimodal_coords(std::array<int, 3> video_g
                                                       int text_len, const RefCoordSpecs& refs = {}, int pad_rows = 0,
                                                       int stride = k_vae_temporal_stride,
                                                       double audio_latent_fps = k_audio_latent_fps_rope,
-                                                      double time_pos_fps = k_time_pos_fps) {
+                                                      double time_pos_fps = k_time_pos_fps,
+                                                      double target_time_offset_sec = 0.0) {
   const int T = video_grid[0];
   const int H = video_grid[1];
   const int W = video_grid[2];
   if (T < 1 || H < 1 || W < 1 || audio_len < 0 || text_len < 0 || pad_rows < 0) {
     throw std::invalid_argument("magi2 coords: invalid grid or sequence lengths");
+  }
+  if (!std::isfinite(target_time_offset_sec) || target_time_offset_sec < 0.0) {
+    throw std::invalid_argument("magi2 coords: target_time_offset_sec must be finite and >= 0");
   }
   if (refs.audio_lengths.size() != refs.audio_parents.size()) {
     throw std::invalid_argument("magi2 coords: audio_lengths/audio_parents mismatch");
@@ -307,6 +311,7 @@ inline std::vector<RopeCoord> build_multimodal_coords(std::array<int, 3> video_g
 
   std::vector<RopeCoord> out;
   const double seconds = std::max(clock_video_seconds(T, fps, stride), clock_audio_seconds(audio_len, audio_latent_fps));
+  const double offset_ticks = target_time_offset_sec * time_pos_fps;
   int cursor = 0;
 
   auto append_grid = [&](int gt, int gh, int gw, int rt, int rh, int rw, std::span<const float> t_pos, int group,
@@ -335,11 +340,15 @@ inline std::vector<RopeCoord> build_multimodal_coords(std::array<int, 3> video_g
     }
   };
 
-  const std::vector<float> vid_t = clock_video_positions(T, fps, seconds, time_pos_fps);
+  std::vector<float> vid_t = clock_video_positions(T, fps, seconds, time_pos_fps);
+  if (offset_ticks > 0.0) {
+    for (float& v : vid_t) v += static_cast<float>(offset_ticks);
+  }
   append_grid(T, H, W, T, H, W, vid_t, cursor++, false);
 
   if (audio_len > 0) {
-    const std::vector<float> aud_t = clock_audio_positions(audio_len, 0.0, seconds, audio_latent_fps, time_pos_fps);
+    const std::vector<float> aud_t =
+        clock_audio_positions(audio_len, offset_ticks, seconds, audio_latent_fps, time_pos_fps);
     append_grid(audio_len, 1, 1, audio_len, 1, 1, aud_t, cursor++, false);
   }
   if (text_len > 0) {
@@ -355,7 +364,7 @@ inline std::vector<RopeCoord> build_multimodal_coords(std::array<int, 3> video_g
   std::vector<SlotLoc> image_locs(refs.image_hw.size());
   std::vector<SlotLoc> video_locs(refs.video_thw.size());
 
-  double start = (seconds + 1.0) * time_pos_fps;
+  double start = std::max(target_time_offset_sec + seconds + 1.0, seconds + 1.0) * time_pos_fps;
   for (std::size_t k = 0; k < refs.audio_lengths.size(); ++k) {
     if (refs.audio_parents[k] != -1) continue;
     audio_locs[k] = {cursor++, start};

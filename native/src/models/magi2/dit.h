@@ -47,6 +47,12 @@ struct ForwardInput {
   bool spark_enabled = false;
   float spark_topk = 0.25f;
   std::uint64_t skip_layer_mask = 0;
+  bool is_window_rope_global = false;
+  double window_rope_origin = 0.0;
+  int pin_video_begin = 0;
+  int pin_video_end = 0;
+  int pin_audio_begin = 0;
+  int pin_audio_end = 0;
 };
 
 struct GraphKey {
@@ -82,6 +88,12 @@ struct GraphKey {
   int moe_token_chunk = 0;
   std::uintptr_t stream_ptr = 0;
   std::uint64_t skip_layer_mask = 0;
+  bool is_window_rope_global = false;
+  std::uint64_t window_rope_origin_bits = 0;
+  int pin_video_begin = 0;
+  int pin_video_end = 0;
+  int pin_audio_begin = 0;
+  int pin_audio_end = 0;
 
   bool operator==(const GraphKey&) const noexcept = default;
 };

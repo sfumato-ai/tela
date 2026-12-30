@@ -9,6 +9,7 @@
 #include "models/common/quant_meta.h"
 #include "models/common/refmod.h"
 #include "models/magi2/options.h"
+#include "models/magi2/prompt.h"
 #include "serve/http.h"
 #include "serve/multipart.h"
 #include "text/tokenizer.h"
@@ -297,6 +298,27 @@ void fuzz_ear_vae_stats_corpus(const fs::path& dir) {
   std::printf("PASS fuzz_corpus ear_vae_stats: %zu seeds replayed cleanly\n", seeds.size());
 }
 
+void fuzz_window_json_corpus(const fs::path& dir) {
+  const auto seeds = list_seeds(dir);
+  const window::Quantum q = models::magi2::window_quantum(25.0);
+  const window::Plan p = window::plan(q, 18, q.audio_ticks(18), 0, 37, 0);
+  require(p.is_windowed(), "window_json replay plan must be multi-window");
+  for (const fs::path& seed : seeds) {
+    const std::string raw = read_all_bytes(seed);
+    for (bool global_rope : {false, true}) {
+      const window::PromptBeats b = models::magi2::split_json_timeline(raw, p, q, 25.0, global_rope);
+      if (seed.filename().string().starts_with("boundary_")) {
+        require(b.split_active && b.texts.size() == p.windows.size(),
+                "valid boundary window_json seed must split cleanly: " + seed.filename().string());
+      } else {
+        require(!b.split_active && b.texts.empty(),
+                "hostile window_json seed must fall back cleanly: " + seed.filename().string());
+      }
+    }
+  }
+  std::printf("PASS fuzz_corpus window_json: %zu seeds replayed cleanly\n", seeds.size());
+}
+
 }  // namespace
 
 int main() {
@@ -311,5 +333,6 @@ int main() {
     fuzz_gguf_corpus(root / "gguf");
     fuzz_exl3_corpus(root / "exl3");
     fuzz_ear_vae_stats_corpus(root / "ear_vae_stats");
+    fuzz_window_json_corpus(root / "window_json");
   });
 }

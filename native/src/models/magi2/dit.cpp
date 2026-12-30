@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -629,6 +630,12 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   k.moe_token_chunk = moe_token_chunk_;
   k.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
   k.skip_layer_mask = in.skip_layer_mask;
+  k.is_window_rope_global = in.is_window_rope_global;
+  k.window_rope_origin_bits = std::bit_cast<std::uint64_t>(in.window_rope_origin);
+  k.pin_video_begin = in.pin_video_begin;
+  k.pin_video_end = in.pin_video_end;
+  k.pin_audio_begin = in.pin_audio_begin;
+  k.pin_audio_end = in.pin_audio_end;
   return k;
 }
 

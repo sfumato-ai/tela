@@ -22,7 +22,7 @@ struct VideoFrames {
   int height = 0;
 };
 
-enum class OutputKind : std::uint8_t { image, video };
+enum class OutputKind : std::uint8_t { latent, image, video };
 
 struct VaeCleanup {
   cudaStream_t stream = nullptr;

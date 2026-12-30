@@ -2,6 +2,7 @@
 
 #include "models/common/guidance.h"
 #include "models/common/sampler.h"
+#include "models/common/window.h"
 #include "models/magi2/schedule.h"
 
 #include <array>
@@ -58,6 +59,7 @@ struct RefSpec {
   std::filesystem::path path;
   RefFitMode fit_mode = RefFitMode::none;
   double megapixels = 0.0;
+  std::uint64_t window_mask = 0;
 };
 
 struct FamilyExtras {
@@ -92,6 +94,11 @@ struct FamilyExtras {
   bool enable_tier1 = true;
   bool spark = false;
   float spark_topk = 0.25f;
+  int window_frames = 0;
+  int window_overlap = 0;
+  bool is_window_rope_global = false;
+  window::Blend window_blend{};
+  float prefix_noise_aug = 0.0f;
 };
 
 struct RequestOptions {
@@ -113,6 +120,10 @@ struct AudioLatentStats {
 inline std::optional<std::size_t> resolve_optional_budget(std::size_t budget_bytes) noexcept {
   return budget_bytes > 0u ? std::optional<std::size_t>(budget_bytes) : std::nullopt;
 }
+
+window::Quantum window_quantum(double fps);
+void validate_window_compat(const FamilyExtras& ex, float eff_cfg_scale, const window::Plan& plan,
+                            const window::Schedule& sched, int steps);
 
 FamilyExtras parse_extras(const engine::Options& opts);
 float resolve_decode_fps(std::optional<float> explicit_fps, const Safetensors& st, int lat_t, int n_audio);
