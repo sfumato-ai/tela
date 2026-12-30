@@ -24,16 +24,39 @@ inline constexpr std::size_t k_wddm_static_grow_chunk_bytes = std::size_t(32) <<
 inline constexpr std::size_t k_wddm_regrow_cushion_bytes = std::size_t(64) << 20;
 inline constexpr int k_wddm_unmap_settle_ms = 5;
 
+inline constexpr std::size_t k_vmm_target_chunks = 64;
+
+constexpr std::size_t adaptive_vmm_chunk_bytes(std::size_t total_hint_bytes,
+                                               std::size_t granularity_bytes) noexcept {
+  if (granularity_bytes == 0) return 0;
+  if (total_hint_bytes == 0) return granularity_bytes;
+  const std::size_t max_chunk =
+      k_wddm_static_grow_chunk_bytes >= granularity_bytes
+          ? (k_wddm_static_grow_chunk_bytes / granularity_bytes) * granularity_bytes
+          : granularity_bytes;
+  const std::size_t raw = total_hint_bytes / k_vmm_target_chunks;
+  if (raw <= granularity_bytes) return granularity_bytes;
+  if (raw >= max_chunk) return max_chunk;
+  const std::size_t rem = raw % granularity_bytes;
+  const std::size_t rounded = rem == 0 ? raw : raw + (granularity_bytes - rem);
+  return rounded > max_chunk ? max_chunk : rounded;
+}
+
 constexpr std::size_t choose_vmm_grow_step_bytes(std::size_t remain_bytes, std::size_t chunk_bytes,
                                                  std::size_t granularity_bytes, bool is_wddm,
-                                                 bool is_elastic = true) noexcept {
+                                                 bool is_elastic = true,
+                                                 std::size_t total_hint_bytes = 0) noexcept {
   if (granularity_bytes == 0 || remain_bytes == 0) return 0;
+  const std::size_t requested =
+      chunk_bytes > 0 ? chunk_bytes : adaptive_vmm_chunk_bytes(total_hint_bytes, granularity_bytes);
   std::size_t step = granularity_bytes;
-  if (chunk_bytes > 0) {
-    const std::size_t capped = chunk_bytes < remain_bytes ? chunk_bytes : remain_bytes;
+  if (requested > 0) {
+    const std::size_t capped = requested < remain_bytes ? requested : remain_bytes;
     const std::size_t rem = capped % granularity_bytes;
-    step = rem == 0 ? capped : (capped > std::numeric_limits<std::size_t>::max() - (granularity_bytes - rem)
-                                    ? remain_bytes : capped + (granularity_bytes - rem));
+    step = rem == 0 ? capped
+                    : (capped > std::numeric_limits<std::size_t>::max() - (granularity_bytes - rem)
+                           ? remain_bytes
+                           : capped + (granularity_bytes - rem));
   }
   if (is_wddm) {
     const std::size_t raw_cap = is_elastic ? k_wddm_max_grow_chunk_bytes : k_wddm_static_grow_chunk_bytes;
@@ -101,6 +124,7 @@ class Heap {
   std::size_t mapped() const noexcept { return mapped_; }
   std::size_t mapped_bytes() const noexcept { return mapped_; }
   std::size_t reserved() const noexcept { return reserved_; }
+  std::size_t chunk_count() const noexcept { return chunks_.size(); }
   std::size_t granularity() const noexcept { return granularity_; }
   std::size_t ensure_granularity();
   std::size_t granularity_bytes() const noexcept { return granularity_; }
@@ -128,6 +152,7 @@ class Heap {
   void insert_borrowed(std::size_t offset, std::size_t bytes, std::shared_ptr<const os::MappedFile> file,
                        std::size_t file_offset, bool is_spill = false);
   std::vector<Copy> sources(std::size_t offset, std::size_t bytes) const;
+  void reserve_impl(std::size_t bytes, bool is_explicit_hint);
   void ensure_reserved();
   void* bump_alloc(std::size_t bytes, std::size_t align, bool commit, const char* op);
   void ensure_host(std::size_t bytes, std::size_t pin_from_bytes = k_no_tail,
@@ -147,7 +172,7 @@ class Heap {
   VmmChunk map_chunk_with_settle(std::uintptr_t address, std::size_t size);
 
   std::uintptr_t base_ = 0;
-  std::size_t reserved_ = 0, mapped_ = 0, virtual_mapped_ = 0, used_ = 0, granularity_ = 0;
+  std::size_t reserved_ = 0, reserve_hint_bytes_ = 0, mapped_ = 0, virtual_mapped_ = 0, used_ = 0, granularity_ = 0;
   std::size_t tail_start_ = k_no_tail, host_valid_from_ = k_no_tail, host_reserved_ = 0;
   std::size_t host_pin_from_ = k_no_tail, host_pin_end_ = 0, host_pin_failed_span_ = k_no_tail;
   int device_ = -1;

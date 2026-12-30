@@ -22,13 +22,6 @@ struct AdaptiveBoundary;
 
 int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t l2_bytes);
 
-struct ModelDims {
-  int blocks = 0;
-  int heads = 0;
-  int head_dim = 0;
-  int hidden = 0;
-};
-
 struct Position {
   int step = 0, steps = 0, block = 0, blocks = 0;
   const plan::Layout* layout = nullptr;
@@ -92,8 +85,6 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
 
 void finish(const Settings& settings, const Position& at, const attn::Plan& plan, Resources& resources, void* state,
             __nv_bfloat16* out, cudaStream_t stream);
-
-bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks);
 
 int warmup_steps(const Settings& settings, int steps);
 

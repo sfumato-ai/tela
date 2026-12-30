@@ -1063,6 +1063,182 @@ void test_ref2v_prep_multimodal_prompt_and_perm() {
   std::printf("PASS magi2_host_spec: prepare_reference_image + smart_resize + multimodal prompt + perm ok\n");
 }
 
+void test_rba_nvfp4_and_convrot_w4a4_config(const fs::path& dir) {
+  auto write_min_magi2_st = [](const fs::path& path, const std::vector<std::pair<std::string, TensorView>>& extra,
+                               std::span<const std::pair<std::string, std::string>> meta = {}) {
+    std::vector<float> pre_v(1024u * 48u, 0.1f);
+    std::vector<float> pre_a(1024u * 64u, 0.1f);
+    std::vector<float> pre_t(1024u * 5120u, 0.1f);
+    std::vector<float> post_a(64u * 1024u, 0.1f);
+    std::vector<float> proj0(72u * 1024u, 0.1f);
+    std::vector<float> sinks(4u, 0.0f);
+    std::vector<float> qn(3u * 64u, 1.0f);
+    std::vector<float> rw(16u * 256u, 0.1f);
+    std::vector<float> sp(1024u * 256u, 0.1f);
+    std::vector<std::pair<std::string, TensorView>> views = {
+        {"pre_adapter.video_embedder.weight",
+         {Dtype::f32, {1024, 48}, reinterpret_cast<const std::byte*>(pre_v.data()), pre_v.size() * sizeof(float)}},
+        {"pre_adapter.audio_embedder.weight",
+         {Dtype::f32, {1024, 64}, reinterpret_cast<const std::byte*>(pre_a.data()), pre_a.size() * sizeof(float)}},
+        {"pre_adapter.text_embedder.weight",
+         {Dtype::f32, {1024, 5120}, reinterpret_cast<const std::byte*>(pre_t.data()), pre_t.size() * sizeof(float)}},
+        {"post_adapter.final_linear_audio.weight",
+         {Dtype::f32, {64, 1024}, reinterpret_cast<const std::byte*>(post_a.data()), post_a.size() * sizeof(float)}},
+        {"block.layers.0.mhc_attn.proj.weight",
+         {Dtype::f32, {72, 1024}, reinterpret_cast<const std::byte*>(proj0.data()), proj0.size() * sizeof(float)}},
+        {"block.layers.0.attention.sinks",
+         {Dtype::f32, {4}, reinterpret_cast<const std::byte*>(sinks.data()), sinks.size() * sizeof(float)}},
+        {"block.layers.0.attention.q_norm.weight",
+         {Dtype::f32, {192}, reinterpret_cast<const std::byte*>(qn.data()), qn.size() * sizeof(float)}},
+        {"block.layers.1.attention.sinks",
+         {Dtype::f32, {4}, reinterpret_cast<const std::byte*>(sinks.data()), sinks.size() * sizeof(float)}},
+        {"block.layers.1.mlp.split_linear.weight",
+         {Dtype::f32, {1024, 256}, reinterpret_cast<const std::byte*>(sp.data()), sp.size() * sizeof(float)}},
+        {"block.layers.1.mlp.moe_mlp.router.weight",
+         {Dtype::f32, {16, 256}, reinterpret_cast<const std::byte*>(rw.data()), rw.size() * sizeof(float)}},
+    };
+    for (const auto& kv : extra) views.push_back(kv);
+    write_safetensors(path, views, meta);
+  };
+
+  // 1. RBA-MAGI-2-NVFP4: 4 heads x 4 experts = 16 total, 2 parts (part_0, part_1) of 8 experts each, BF16 dense.
+  {
+    const fs::path p = dir / "rba_valid.safetensors";
+    std::vector<std::uint16_t> qkv(3u * 512u * 256u, 0x3c00u);
+    std::vector<std::uint8_t> w13_qw(8u * 512u * 128u, 0x21u);
+    std::vector<std::uint8_t> w13_sc(8u * 512u * 16u, 0x38u);
+    std::vector<std::uint8_t> w2_qw(8u * 256u * 128u, 0x12u);
+    std::vector<std::uint8_t> w2_sc(8u * 256u * 16u, 0x38u);
+    const std::vector<std::pair<std::string, TensorView>> extra = {
+        {"block.layers.0.attention.linear_qkv.weight",
+         {Dtype::bf16, {1536, 256}, reinterpret_cast<const std::byte*>(qkv.data()), qkv.size() * 2u}},
+        {"block.layers.1.mlp.moe_mlp.W_gate_up.part_0.qweight",
+         {Dtype::u8, {8, 512, 128}, reinterpret_cast<const std::byte*>(w13_qw.data()), w13_qw.size()}},
+        {"block.layers.1.mlp.moe_mlp.W_gate_up.part_0.scales_swizzled",
+         {Dtype::u8, {8, 512 * 16}, reinterpret_cast<const std::byte*>(w13_sc.data()), w13_sc.size()}},
+        {"block.layers.1.mlp.moe_mlp.W_gate_up.part_1.qweight",
+         {Dtype::u8, {8, 512, 128}, reinterpret_cast<const std::byte*>(w13_qw.data()), w13_qw.size()}},
+        {"block.layers.1.mlp.moe_mlp.W_gate_up.part_1.scales_swizzled",
+         {Dtype::u8, {8, 512 * 16}, reinterpret_cast<const std::byte*>(w13_sc.data()), w13_sc.size()}},
+        {"block.layers.1.mlp.moe_mlp.W_down.part_0.qweight",
+         {Dtype::u8, {8, 256, 128}, reinterpret_cast<const std::byte*>(w2_qw.data()), w2_qw.size()}},
+        {"block.layers.1.mlp.moe_mlp.W_down.part_0.scales_swizzled",
+         {Dtype::u8, {8, 256 * 16}, reinterpret_cast<const std::byte*>(w2_sc.data()), w2_sc.size()}},
+        {"block.layers.1.mlp.moe_mlp.W_down.part_1.qweight",
+         {Dtype::u8, {8, 256, 128}, reinterpret_cast<const std::byte*>(w2_qw.data()), w2_qw.size()}},
+        {"block.layers.1.mlp.moe_mlp.W_down.part_1.scales_swizzled",
+         {Dtype::u8, {8, 256 * 16}, reinterpret_cast<const std::byte*>(w2_sc.data()), w2_sc.size()}},
+    };
+    const std::array<std::pair<std::string, std::string>, 1> meta = {{{"gain", "2048.0"}}};
+    write_min_magi2_st(p, extra, meta);
+    const Safetensors st(p);
+    m2::QuantSummary qs{};
+    const m2::Config cfg = m2::Config::load(st, &qs);
+    check::require(cfg.moe_heads == 4 && cfg.moe_experts == 4 && cfg.expert_intermediate == 256,
+                   "sidecarless RBA NVFP4 Config::load inference mismatch");
+    check::require(qs.dense_format == m2::WeightFormat::bf16 && qs.moe_w13_format == m2::WeightFormat::nvfp4 &&
+                       qs.moe_w2_format == m2::WeightFormat::nvfp4,
+                   "RBA NVFP4 quant summary mismatch");
+    const auto info = m2::probe_partitioned_nvfp4_moe(st, "block.layers.1.mlp.moe_mlp.W_gate_up", 4, 4, 512, 256);
+    check::require(info.has_value() && info->num_parts == 2 && info->heads_per_part == 2 &&
+                       std::abs(info->global_gain - 2048.0f) < 1e-5f,
+                   "probe_partitioned_nvfp4_moe metadata mismatch");
+
+    // Corrupt gain metadata must fail closed (negative, float-overflow, reciprocal-overflow).
+    for (const char* bad_gain : {"-5.0", "1e100", "1e-45"}) {
+      const fs::path p_bad_gain = dir / (std::string("rba_bad_gain_") + bad_gain + ".safetensors");
+      const std::array<std::pair<std::string, std::string>, 1> bad_meta = {{{"gain", bad_gain}}};
+      write_min_magi2_st(p_bad_gain, extra, bad_meta);
+      const Safetensors st_bg(p_bad_gain);
+      check::require(!check::error_of([&] { (void)m2::Config::load(st_bg); }).empty(),
+                     std::string("invalid RBA gain must be rejected: ") + bad_gain);
+    }
+
+    // Missing part_1 must fail closed.
+    std::vector<std::pair<std::string, TensorView>> missing_p1(extra.begin(), extra.begin() + 3);
+    const fs::path p_miss = dir / "rba_missing_part.safetensors";
+    write_min_magi2_st(p_miss, missing_p1);
+    const Safetensors st_mp(p_miss);
+    check::require(!check::error_of([&] { (void)m2::Config::load(st_mp); }).empty(),
+                   "missing RBA part_1 must be rejected");
+  }
+
+  // 2. mesmertech/MAGI-2-INT4-ConvRot ("convrot_w4a4"): dense + MoE validation + fail-closed checks.
+  {
+    const fs::path p = dir / "convrot_w4a4_valid.safetensors";
+    const std::string cq_dense =
+        R"({"format":"convrot_w4a4","convrot":true,"convrot_groupsize":256,"quant_group_size":64})";
+    const std::string cq_moe =
+        R"({"format":"convrot_w4a4","convrot":true,"convrot_groupsize":256,"quant_group_size":64,"num_experts":16})";
+    std::vector<std::int8_t> qkv_w(1536u * 128u, 0x21);
+    std::vector<float> qkv_s(1536u, 0.05f);
+    std::vector<std::int8_t> w13_w(16u * 512u * 128u, 0x34);
+    std::vector<float> w13_s(16u * 512u, 0.04f);
+    std::vector<std::int8_t> w2_w(16u * 256u * 128u, 0x56);
+    std::vector<float> w2_s(16u * 256u, 0.03f);
+    const std::vector<std::pair<std::string, TensorView>> extra = {
+        {"block.layers.0.attention.linear_qkv.weight",
+         {Dtype::i8, {1536, 128}, reinterpret_cast<const std::byte*>(qkv_w.data()), qkv_w.size()}},
+        {"block.layers.0.attention.linear_qkv.weight_scale",
+         {Dtype::f32, {1536}, reinterpret_cast<const std::byte*>(qkv_s.data()), qkv_s.size() * sizeof(float)}},
+        {"block.layers.0.attention.linear_qkv.comfy_quant",
+         {Dtype::u8, {static_cast<std::int64_t>(cq_dense.size())},
+          reinterpret_cast<const std::byte*>(cq_dense.data()), cq_dense.size()}},
+        {"block.layers.1.mlp.moe_mlp.W_gate_up.weight",
+         {Dtype::i8, {16, 512, 128}, reinterpret_cast<const std::byte*>(w13_w.data()), w13_w.size()}},
+        {"block.layers.1.mlp.moe_mlp.W_gate_up.weight_scale",
+         {Dtype::f32, {16, 512}, reinterpret_cast<const std::byte*>(w13_s.data()), w13_s.size() * sizeof(float)}},
+        {"block.layers.1.mlp.moe_mlp.W_gate_up.comfy_quant",
+         {Dtype::u8, {static_cast<std::int64_t>(cq_moe.size())}, reinterpret_cast<const std::byte*>(cq_moe.data()),
+          cq_moe.size()}},
+        {"block.layers.1.mlp.moe_mlp.W_down.weight",
+         {Dtype::i8, {16, 256, 128}, reinterpret_cast<const std::byte*>(w2_w.data()), w2_w.size()}},
+        {"block.layers.1.mlp.moe_mlp.W_down.weight_scale",
+         {Dtype::f32, {16, 256}, reinterpret_cast<const std::byte*>(w2_s.data()), w2_s.size() * sizeof(float)}},
+        {"block.layers.1.mlp.moe_mlp.W_down.comfy_quant",
+         {Dtype::u8, {static_cast<std::int64_t>(cq_moe.size())}, reinterpret_cast<const std::byte*>(cq_moe.data()),
+          cq_moe.size()}},
+    };
+    write_min_magi2_st(p, extra);
+    const Safetensors st(p);
+    m2::QuantSummary qs{};
+    (void)m2::Config::load(st, &qs);
+    check::require(qs.dense_format == m2::WeightFormat::convrot_w4a4 &&
+                       qs.moe_w13_format == m2::WeightFormat::convrot_w4a4 &&
+                       qs.moe_w2_format == m2::WeightFormat::convrot_w4a4 && qs.convrot_groupsize == 256,
+                   "convrot_w4a4 quant summary mismatch");
+
+    // Reject convrot=false on convrot_w4a4.
+    const std::string cq_bad = R"({"format":"convrot_w4a4","convrot":false,"convrot_groupsize":256})";
+    auto bad_extra = extra;
+    bad_extra[2] = {"block.layers.0.attention.linear_qkv.comfy_quant",
+                    {Dtype::u8, {static_cast<std::int64_t>(cq_bad.size())},
+                     reinterpret_cast<const std::byte*>(cq_bad.data()), cq_bad.size()}};
+    const fs::path p_bad = dir / "convrot_w4a4_bad.safetensors";
+    write_min_magi2_st(p_bad, bad_extra);
+    const Safetensors st_bad(p_bad);
+    check::require(!check::error_of([&] { (void)m2::Config::load(st_bad); }).empty(),
+                   "convrot_w4a4 with convrot=false must be rejected");
+
+    // Reject convrot=false on a non-l0_qkv dense layer (linear_proj) for both convrot_w4a4 and asym_w4a8_int8.
+    for (const char* bad_proj_cq : {R"({"format":"convrot_w4a4","convrot":false,"convrot_groupsize":256})",
+                                    R"({"format":"asym_w4a8_int8","convrot":false,"convrot_groupsize":256})"}) {
+      const std::string cq_str(bad_proj_cq);
+      auto proj_extra = extra;
+      proj_extra.push_back({"block.layers.0.attention.linear_proj.comfy_quant",
+                            {Dtype::u8, {static_cast<std::int64_t>(cq_str.size())},
+                             reinterpret_cast<const std::byte*>(cq_str.data()), cq_str.size()}});
+      const fs::path p_proj_bad = dir / (std::string("non_l0qkv_bad_") + std::to_string(cq_str.size()) + ".safetensors");
+      write_min_magi2_st(p_proj_bad, proj_extra);
+      const Safetensors st_pb(p_proj_bad);
+      check::require(!check::error_of([&] { (void)m2::Config::load(st_pb); }).empty(),
+                     "convrot=false on non-l0_qkv linear_proj must be rejected");
+    }
+  }
+
+  std::printf("PASS magi2_host_spec: RBA-NVFP4 partitioned + convrot_w4a4 config validation ok\n");
+}
+
 void test_w3a8_config_and_stride_spec(const fs::path& dir) {
   // Verify exact split-plane row stride and alignment invariants for 3-bit and 4-bit.
   for (int k : {64, 512, 2048, 6144, 8192, 16384}) {
@@ -1226,6 +1402,7 @@ int main() {
     test_quant_policy_hessian_and_atomic_commit(tmp.dir);
     test_sidecarless_2d_router_and_override(tmp.dir);
     test_ref2v_prep_multimodal_prompt_and_perm();
+    test_rba_nvfp4_and_convrot_w4a4_config(tmp.dir);
     test_w3a8_config_and_stride_spec(tmp.dir);
   });
 }

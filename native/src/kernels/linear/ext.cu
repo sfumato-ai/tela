@@ -20,8 +20,8 @@ namespace {
 constexpr std::size_t k_ws_align = 256;
 
 bool valid_asym(const asym_w4a8::Weight& a) noexcept {
-  if (a.rows <= 0 || !asym_w4a8::valid_bits_cols(a.bits, a.cols)) return false;
-  if (a.group_size <= 0 || (a.group_size % 16) != 0 || (a.cols % a.group_size) != 0) return false;
+  if (a.rows <= 0 || !asym_w4a8::valid_bits_cols(a.is_sym_int4 ? 4 : a.bits, a.cols)) return false;
+  if (!a.is_sym_int4 && (a.group_size <= 0 || (a.group_size % 16) != 0 || (a.cols % a.group_size) != 0)) return false;
   if (a.convrot_groupsize != 0 &&
       (a.convrot_groupsize != convrot::k_group_size || (a.cols % convrot::k_group_size) != 0)) {
     return false;
