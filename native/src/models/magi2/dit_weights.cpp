@@ -924,6 +924,7 @@ struct DitWeights::Impl {
   std::vector<PiecePlan> pieces;
 };
 
+DitWeights::DitWeights() = default;
 DitWeights::~DitWeights() noexcept { release_all(); }
 DitWeights::DitWeights(DitWeights&&) noexcept = default;
 DitWeights& DitWeights::operator=(DitWeights&&) noexcept = default;

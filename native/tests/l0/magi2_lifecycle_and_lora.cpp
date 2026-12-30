@@ -1,0 +1,830 @@
+#include "common/test_support.h"
+#include "core/arena.h"
+#include "core/bf16.h"
+#include "core/capacity.h"
+#include "core/cuda_raii.h"
+#include "core/json.h"
+#include "core/os.h"
+#include "core/perf.h"
+#include "core/pinned_uploader.h"
+#include "core/safetensors.h"
+#include "engine/options.h"
+#include "engine/pipeline.h"
+#include "gpu/profile.h"
+#include "lora/types.h"
+#include "models/magi2/config.h"
+#include "models/magi2/dit.h"
+#include "models/magi2/pipeline.h"
+#include "models/magi2/schedule.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace tela;
+using namespace tela::models::magi2;
+namespace fs = std::filesystem;
+using check::require;
+
+Config make_mini_dit_config() {
+  Config c{};
+  c.num_layers = 4;
+  c.hidden = 768;
+  c.head_dim = 128;
+  c.q_heads = 8;
+  c.kv_heads = 2;
+  c.video_in_channels = 48;
+  c.audio_in_channels = 64;
+  c.text_in_channels = 5120;
+  c.intermediate_size = 256;
+  c.mm_layers = {0, 3, -1, -1};
+  c.mm_layer_count = 2;
+  c.use_multimodal_rope = true;
+  c.mhc_streams = 4;
+  c.moe_heads = 2;
+  c.moe_experts = 8;
+  c.moe_top_k = 2;
+  c.moe_route_scale = 5.16f;
+  c.moe_first_layer = 1;
+  c.moe_last_layer = 2;
+  c.expert_intermediate = 256;
+  c.shared_intermediate = 256;
+  c.modality_intermediate = 256;
+  c.split_merge_intermediate = 512;
+  validate(c);
+  return c;
+}
+
+void write_config_json(const fs::path& path, const Config& c) {
+  nlohmann::json j = {
+      {"arch_config",
+       {
+           {"num_layers", c.num_layers},
+           {"hidden_size", c.hidden},
+           {"head_dim", c.head_dim},
+           {"num_heads_q", c.q_heads},
+           {"num_heads_kv", c.kv_heads},
+           {"video_in_channels", c.video_in_channels},
+           {"audio_in_channels", c.audio_in_channels},
+           {"text_in_channels", c.text_in_channels},
+           {"intermediate_size", c.intermediate_size},
+           {"use_multimodal_rope", c.use_multimodal_rope},
+           {"mm_layers", {0, 3}},
+           {"mhc_config", {{"num_stream", c.mhc_streams}}},
+           {"moe_config",
+            {
+                {"num_experts", c.moe_experts},
+                {"top_k", c.moe_top_k},
+                {"route_scale", c.moe_route_scale},
+                {"num_heads", c.moe_heads},
+                {"expert_intermediate_size", c.expert_intermediate},
+                {"shared_expert_intermediate_size", c.shared_intermediate},
+                {"modality_specific_expert_intermediate_size", c.modality_intermediate},
+                {"split_merge_intermediate_size", c.split_merge_intermediate},
+                {"moe_layers", {1, 2}},
+            }},
+       }},
+  };
+  const std::string text = j.dump(2) + "\n";
+  std::FILE* fp = os::open_file_write(path);
+  require(fp != nullptr, "open mini config.json");
+  require(std::fwrite(text.data(), 1, text.size(), fp) == text.size(), "write mini config.json");
+  require(std::fclose(fp) == 0, "close mini config.json");
+}
+
+float det_val(std::uint64_t seed, std::size_t idx, float scale) noexcept {
+  std::uint64_t x = seed ^ (static_cast<std::uint64_t>(idx) * 0x9E3779B97F4A7C15ULL);
+  x ^= x >> 30;
+  x *= 0xBF58476D1CE4E5B9ULL;
+  x ^= x >> 27;
+  x *= 0x94D049BB133111EBULL;
+  x ^= x >> 31;
+  const double u = static_cast<double>(x >> 11) * (1.0 / 9007199254740992.0);
+  return static_cast<float>((u * 2.0 - 1.0) * scale);
+}
+
+struct LoraDeltaSpec {
+  std::string name;
+  int slices = 1;
+  int rows = 0;
+  int cols = 0;
+  int rank = 8;
+  float alpha = 8.0f;
+  float strength = 1.0f;
+  std::vector<float> down;
+  std::vector<float> up;
+};
+
+LoraDeltaSpec make_lora_spec(std::string name, int slices, int rows, int cols, int rank, std::uint64_t seed) {
+  LoraDeltaSpec d{};
+  d.name = std::move(name);
+  d.slices = slices;
+  d.rows = rows;
+  d.cols = cols;
+  d.rank = rank;
+  d.alpha = static_cast<float>(rank);
+  d.down.resize(std::size_t(slices) * std::size_t(rank) * std::size_t(cols));
+  d.up.resize(std::size_t(slices) * std::size_t(rows) * std::size_t(rank));
+  for (std::size_t i = 0; i < d.down.size(); ++i) d.down[i] = bf16::to_f32(bf16::from_f32(det_val(seed + 1, i, 0.02f)));
+  for (std::size_t i = 0; i < d.up.size(); ++i) d.up[i] = bf16::to_f32(bf16::from_f32(det_val(seed + 2, i, 0.02f)));
+  return d;
+}
+
+fs::path write_lora_file(const fs::path& path, const std::vector<LoraDeltaSpec>& specs, const Config& c) {
+  std::vector<std::vector<std::byte>> store;
+  std::vector<std::pair<std::string, TensorView>> views;
+  auto push_bf16 = [&](const std::string& name, std::vector<std::int64_t> shape, const std::vector<float>& vals) {
+    std::vector<std::byte> buf(vals.size() * sizeof(std::uint16_t));
+    auto* u = reinterpret_cast<std::uint16_t*>(buf.data());
+    for (std::size_t i = 0; i < vals.size(); ++i) u[i] = bf16::from_f32(vals[i]);
+    const std::byte* p = buf.data();
+    const std::size_t n = buf.size();
+    store.push_back(std::move(buf));
+    views.emplace_back(name, TensorView{Dtype::bf16, std::move(shape), p, n});
+  };
+
+  for (const LoraDeltaSpec& d : specs) {
+    if (d.slices == 1) {
+      push_bf16(d.name + ".lora_A.weight", {d.rank, d.cols}, d.down);
+      push_bf16(d.name + ".lora_B.weight", {d.rows, d.rank}, d.up);
+    } else {
+      push_bf16(d.name + ".lora_A.weight", {d.slices, d.rank, d.cols}, d.down);
+      push_bf16(d.name + ".lora_B.weight", {d.slices, d.rows, d.rank}, d.up);
+    }
+  }
+
+  std::vector<float> dummy_a(std::size_t(4) * std::size_t(c.moe_d_head()), 0.5f);
+  std::vector<float> dummy_b(std::size_t(2 * c.expert_intermediate) * 4u, 0.5f);
+  push_bf16("block.layers.1.mlp.moe_mlp.W_gate_up.lora_A.weight", {4, c.moe_d_head()}, dummy_a);
+  push_bf16("block.layers.1.mlp.moe_mlp.W_gate_up.lora_B.weight", {2 * c.expert_intermediate, 4}, dummy_b);
+
+  write_safetensors(path, views);
+  return path;
+}
+
+fs::path build_mini_dit_checkpoint(const fs::path& dir, const Config& c,
+                                   const std::vector<LoraDeltaSpec>* fused_loras = nullptr) {
+  std::vector<std::vector<std::byte>> store;
+  std::vector<std::pair<std::string, TensorView>> views;
+  std::uint64_t seq = 100;
+
+  auto find_lora = [&](const std::string& stem) -> const LoraDeltaSpec* {
+    if (!fused_loras) return nullptr;
+    for (const LoraDeltaSpec& d : *fused_loras) {
+      if (d.name == stem) return &d;
+    }
+    return nullptr;
+  };
+
+  auto add_f32 = [&](const std::string& name, std::vector<std::int64_t> shape, float scale, float offset = 0.0f) {
+    const std::uint64_t s = seq++;
+    std::size_t n = 1;
+    for (std::int64_t d : shape) n *= static_cast<std::size_t>(d);
+    std::vector<std::byte> buf(n * sizeof(float));
+    auto* f = reinterpret_cast<float*>(buf.data());
+    for (std::size_t i = 0; i < n; ++i) f[i] = offset + det_val(s, i, scale);
+    const std::byte* p = buf.data();
+    const std::size_t b = buf.size();
+    store.push_back(std::move(buf));
+    views.emplace_back(name, TensorView{Dtype::f32, std::move(shape), p, b});
+  };
+
+  auto add_bf16_mat = [&](const std::string& stem, int rows, int cols, float scale) {
+    const std::uint64_t s = seq++;
+    const std::size_t n = std::size_t(rows) * std::size_t(cols);
+    std::vector<float> wf(n);
+    for (std::size_t i = 0; i < n; ++i) wf[i] = bf16::to_f32(bf16::from_f32(det_val(s, i, scale)));
+    if (const LoraDeltaSpec* ld = find_lora(stem)) {
+      const float sc = ld->strength * (ld->alpha / static_cast<float>(ld->rank));
+      const int slice_rows = ld->rows;
+      for (int sl = 0; sl < ld->slices; ++sl) {
+        const float* a = ld->down.data() + std::size_t(sl) * ld->rank * ld->cols;
+        const float* b = ld->up.data() + std::size_t(sl) * slice_rows * ld->rank;
+        for (int r = 0; r < slice_rows; ++r) {
+          float* dst_row = wf.data() + std::size_t(sl * slice_rows + r) * std::size_t(cols);
+          for (int k = 0; k < cols; ++k) {
+            double acc = 0.0;
+            for (int rk = 0; rk < ld->rank; ++rk) {
+              acc += static_cast<double>(b[std::size_t(r) * ld->rank + rk]) *
+                     static_cast<double>(a[std::size_t(rk) * cols + k]);
+            }
+            dst_row[k] += static_cast<float>(acc * sc);
+          }
+        }
+      }
+    }
+    std::vector<std::byte> buf(n * sizeof(std::uint16_t));
+    auto* u = reinterpret_cast<std::uint16_t*>(buf.data());
+    for (std::size_t i = 0; i < n; ++i) u[i] = bf16::from_f32(wf[i]);
+    const std::byte* p = buf.data();
+    const std::size_t b = buf.size();
+    store.push_back(std::move(buf));
+    views.emplace_back(stem + ".weight", TensorView{Dtype::bf16, {rows, cols}, p, b});
+  };
+
+  auto add_bf16_3d = [&](const std::string& name, int d0, int d1, int d2, float scale) {
+    const std::uint64_t s = seq++;
+    const std::size_t n = std::size_t(d0) * std::size_t(d1) * std::size_t(d2);
+    std::vector<std::byte> buf(n * sizeof(std::uint16_t));
+    auto* u = reinterpret_cast<std::uint16_t*>(buf.data());
+    for (std::size_t i = 0; i < n; ++i) u[i] = bf16::from_f32(det_val(s, i, scale));
+    const std::byte* p = buf.data();
+    const std::size_t b = buf.size();
+    store.push_back(std::move(buf));
+    views.emplace_back(name, TensorView{Dtype::bf16, {d0, d1, d2}, p, b});
+  };
+
+  const int mhc = c.mhc_dim();
+  add_f32("pre_adapter.video_embedder.weight", {mhc, c.video_in_channels}, 0.04f);
+  add_f32("pre_adapter.video_embedder.bias", {mhc}, 0.01f);
+  add_f32("pre_adapter.audio_embedder.weight", {mhc, c.audio_in_channels}, 0.04f);
+  add_f32("pre_adapter.audio_embedder.bias", {mhc}, 0.01f);
+  add_f32("pre_adapter.text_embedder.weight", {mhc, c.text_in_channels}, 0.01f);
+  add_f32("pre_adapter.text_embedder.bias", {mhc}, 0.01f);
+  add_f32("post_adapter.final_linear_video.weight", {c.video_in_channels, mhc}, 0.02f);
+  add_f32("post_adapter.final_linear_audio.weight", {c.audio_in_channels, mhc}, 0.02f);
+
+  for (int l = 0; l < c.num_layers; ++l) {
+    const std::string p = "block.layers." + std::to_string(l) + ".";
+    const int ma = c.attn_modalities(l);
+    add_f32(p + "attention.pre_norm.weight", {ma * c.hidden}, 0.1f, 1.0f);
+    add_f32(p + "attention.linear_g.weight", {ma * c.q_heads, c.hidden}, 0.02f);
+    add_f32(p + "attention.q_norm.weight", {ma * c.head_dim}, 0.1f, 1.0f);
+    add_f32(p + "attention.k_norm.weight", {ma * c.head_dim}, 0.1f, 1.0f);
+    add_f32(p + "attention.sinks", {c.q_heads}, 0.3f, -0.5f);
+    add_f32(p + "mhc_attn.proj.weight", {ma * 24, mhc}, 0.01f);
+    add_f32(p + "mhc_attn.bias", {24}, 0.05f);
+    add_f32(p + "mhc_mlp.proj.weight", {ma * 24, mhc}, 0.01f);
+    add_f32(p + "mhc_mlp.bias", {24}, 0.05f);
+    add_f32(p + "mlp.pre_norm.weight", {3 * c.hidden}, 0.1f, 1.0f);
+
+    add_bf16_mat(p + "attention.linear_qkv", ma * c.qkv_rows(), c.hidden, 0.008f);
+    add_bf16_mat(p + "attention.linear_proj", ma * c.hidden, c.q_dim(), 0.008f);
+
+    if (!c.is_moe_layer(l)) {
+      add_bf16_mat(p + "mlp.gate_up_proj", 3 * 2 * c.intermediate_size, c.hidden, 0.008f);
+      add_bf16_mat(p + "mlp.down_proj", 3 * c.hidden, c.intermediate_size, 0.008f);
+    } else {
+      add_bf16_mat(p + "mlp.split_linear", c.split_merge_intermediate, c.hidden, 0.008f);
+      add_bf16_mat(p + "mlp.merge_linear", c.hidden, c.split_merge_intermediate, 0.008f);
+      add_bf16_mat(p + "mlp.shared_gate_up_proj", 2 * c.shared_intermediate, c.hidden, 0.008f);
+      add_bf16_mat(p + "mlp.shared_down_proj", c.hidden, c.shared_intermediate, 0.008f);
+      add_bf16_mat(p + "mlp.modality_gate_up_proj", 3 * 2 * c.modality_intermediate, c.hidden, 0.008f);
+      add_bf16_mat(p + "mlp.modality_down_proj", 3 * c.hidden, c.modality_intermediate, 0.008f);
+      add_f32(p + "mlp.moe_mlp.router.weight", {c.moe_total_experts(), c.moe_d_head()}, 0.05f);
+      {
+        std::vector<std::byte> rb_buf(static_cast<std::size_t>(c.moe_total_experts()) * sizeof(float));
+        auto* rbf = reinterpret_cast<float*>(rb_buf.data());
+        for (int idx = 0; idx < c.moe_total_experts(); ++idx) {
+          const int e = idx % c.moe_experts;
+          rbf[idx] = (e < c.moe_top_k ? 5.0f : -5.0f) + det_val(seq, static_cast<std::size_t>(idx), 0.05f);
+        }
+        ++seq;
+        const std::byte* rp = rb_buf.data();
+        const std::size_t rbytes = rb_buf.size();
+        store.push_back(std::move(rb_buf));
+        views.emplace_back(p + "mlp.moe_mlp.router.expert_bias",
+                           TensorView{Dtype::f32, {c.moe_total_experts()}, rp, rbytes});
+      }
+      add_bf16_3d(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head(), 0.01f);
+      add_bf16_3d(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate, 0.01f);
+    }
+  }
+
+  fs::create_directories(dir);
+  write_config_json(dir / "config.json", c);
+  write_safetensors(dir / "model.safetensors", views);
+  return dir / "model.safetensors";
+}
+
+struct DevInputs {
+  Arena mem;
+  float* video_in = nullptr;
+  float* audio_in = nullptr;
+  __nv_bfloat16* text_in = nullptr;
+  float* coords = nullptr;
+  float* raw_t = nullptr;
+  std::int32_t* perm = nullptr;
+  std::int32_t* inv_perm = nullptr;
+  float* video_out = nullptr;
+  float* audio_out = nullptr;
+  int total_rows = 0;
+  int valid_rows = 0;
+  std::array<int, 3> sizes{};
+
+  ForwardInput view(float sigma = 0.6f, int fps_mode = 25, bool spark = false) const noexcept {
+    ForwardInput f{};
+    f.video_rows_f32 = video_in;
+    f.audio_rows_f32 = audio_in;
+    f.text_rows_bf16 = text_in;
+    f.coords_f32 = coords;
+    f.raw_t_f32 = raw_t;
+    f.perm = perm;
+    f.inv_perm = inv_perm;
+    f.video_out_f32 = video_out;
+    f.audio_out_f32 = audio_out;
+    f.total_rows = total_rows;
+    f.valid_rows = valid_rows;
+    f.sizes = sizes;
+    f.fps_mode = fps_mode;
+    f.sigma = sigma;
+    f.spark_enabled = spark;
+    return f;
+  }
+};
+
+DevInputs make_dev_inputs(const Config& c, int lat_t, int lat_h, int lat_w, int n_audio, int l_text, int pad_rows,
+                          cudaStream_t stream) {
+  const int n_video = lat_t * lat_h * lat_w;
+  const int valid = n_video + n_audio + l_text;
+  const int total = valid + pad_rows;
+  DevInputs d{};
+  d.total_rows = total;
+  d.valid_rows = valid;
+  d.sizes = {n_video, n_audio, l_text + pad_rows};
+
+  std::vector<float> vid_h(std::size_t(n_video) * c.video_in_channels);
+  std::vector<float> aud_h(std::size_t(n_audio) * c.audio_in_channels);
+  std::vector<std::uint16_t> txt_h(std::size_t(l_text + pad_rows) * c.text_in_channels, 0);
+  for (std::size_t i = 0; i < vid_h.size(); ++i) vid_h[i] = det_val(7001, i, 0.5f);
+  for (std::size_t i = 0; i < aud_h.size(); ++i) aud_h[i] = det_val(7002, i, 0.5f);
+  for (std::size_t i = 0; i < std::size_t(l_text) * c.text_in_channels; ++i) {
+    txt_h[i] = bf16::from_f32(det_val(7003, i, 0.3f));
+  }
+
+  std::vector<RopeCoord> coords_h = build_multimodal_coords({lat_t, lat_h, lat_w}, 25.0, n_audio, l_text, {}, pad_rows);
+  std::vector<float> raw_t_h(static_cast<std::size_t>(total), 0.0f);
+  std::fill_n(raw_t_h.data(), n_video, 0.7f);
+  std::fill_n(raw_t_h.data() + n_video, n_audio, 0.5f);
+  std::vector<std::int32_t> perm_h(static_cast<std::size_t>(total));
+  for (int i = 0; i < total; ++i) perm_h[static_cast<std::size_t>(i)] = i;
+
+  std::size_t off = 0;
+  auto take = [&](std::size_t b) -> std::size_t {
+    off = round_up(off, 256u);
+    const std::size_t r = off;
+    off += b;
+    return r;
+  };
+  const std::size_t o_vi = take(vid_h.size() * sizeof(float));
+  const std::size_t o_ai = take(aud_h.size() * sizeof(float));
+  const std::size_t o_ti = take(txt_h.size() * sizeof(std::uint16_t));
+  const std::size_t o_co = take(coords_h.size() * sizeof(RopeCoord));
+  const std::size_t o_rt = take(raw_t_h.size() * sizeof(float));
+  const std::size_t o_pe = take(perm_h.size() * sizeof(std::int32_t));
+  const std::size_t o_ip = take(perm_h.size() * sizeof(std::int32_t));
+  const std::size_t o_vo = take(vid_h.size() * sizeof(float));
+  const std::size_t o_ao = take(aud_h.size() * sizeof(float));
+  d.mem.resize(round_up(off, 256u));
+
+  d.video_in = reinterpret_cast<float*>(d.mem.at(o_vi));
+  d.audio_in = reinterpret_cast<float*>(d.mem.at(o_ai));
+  d.text_in = reinterpret_cast<__nv_bfloat16*>(d.mem.at(o_ti));
+  d.coords = reinterpret_cast<float*>(d.mem.at(o_co));
+  d.raw_t = reinterpret_cast<float*>(d.mem.at(o_rt));
+  d.perm = reinterpret_cast<std::int32_t*>(d.mem.at(o_pe));
+  d.inv_perm = reinterpret_cast<std::int32_t*>(d.mem.at(o_ip));
+  d.video_out = reinterpret_cast<float*>(d.mem.at(o_vo));
+  d.audio_out = reinterpret_cast<float*>(d.mem.at(o_ao));
+
+  PinnedUploader up("test_inputs");
+  up.upload(d.video_in, vid_h.data(), vid_h.size() * sizeof(float), stream);
+  up.upload(d.audio_in, aud_h.data(), aud_h.size() * sizeof(float), stream);
+  up.upload(d.text_in, txt_h.data(), txt_h.size() * sizeof(std::uint16_t), stream);
+  up.upload(d.coords, coords_h.data(), coords_h.size() * sizeof(RopeCoord), stream);
+  up.upload(d.raw_t, raw_t_h.data(), raw_t_h.size() * sizeof(float), stream);
+  up.upload(d.perm, perm_h.data(), perm_h.size() * sizeof(std::int32_t), stream);
+  up.upload(d.inv_perm, perm_h.data(), perm_h.size() * sizeof(std::int32_t), stream);
+  return d;
+}
+
+std::pair<std::vector<float>, std::vector<float>> download_outputs(const DevInputs& d, const Config& c,
+                                                                   cudaStream_t stream) {
+  std::vector<float> vo(std::size_t(d.sizes[0]) * c.video_in_channels);
+  std::vector<float> ao(std::size_t(d.sizes[1]) * c.audio_in_channels);
+  PinnedUploader dl("test_dl");
+  dl.download(vo.data(), d.video_out, vo.size() * sizeof(float), stream);
+  dl.download(ao.data(), d.audio_out, ao.size() * sizeof(float), stream);
+  for (float v : vo) require(std::isfinite(v), "v_video must be finite");
+  for (float v : ao) require(std::isfinite(v), "v_audio must be finite");
+  return {std::move(vo), std::move(ao)};
+}
+
+double rel_l2(const std::vector<float>& a, const std::vector<float>& b) {
+  require(a.size() == b.size(), "rel_l2 size mismatch");
+  double num = 0.0;
+  double den = 0.0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const double diff = double(a[i]) - double(b[i]);
+    num += diff * diff;
+    den += double(b[i]) * double(b[i]);
+  }
+  return std::sqrt(num / std::max(den, 1e-24));
+}
+
+void test_scenario1_and_2_lora_and_graph_key(const fs::path& base_ckpt, const fs::path& fused_ckpt,
+                                             const fs::path& lora_path, const Config& cfg, const gpu::Profile& prof,
+                                             cudaStream_t stream) {
+  DevInputs in = make_dev_inputs(cfg, 2, 2, 2, 4, 4, 2, stream);
+  DevInputs in2 = make_dev_inputs(cfg, 2, 2, 2, 4, 4, 2, stream);
+
+  Dit base_dit;
+  WeightLoadOptions lo{};
+  lo.vram_budget_bytes = std::size_t(1024) << 20;
+  base_dit.load(base_ckpt, lo, prof, stream);
+  base_dit.set_cuda_graph(plan::CudaGraph::on);
+  base_dit.forward(in.view(0.6f), stream);
+  const auto [base_v, base_a] = download_outputs(in, cfg, stream);
+
+  Dit fused_dit;
+  fused_dit.load(fused_ckpt, lo, prof, stream);
+  fused_dit.set_cuda_graph(plan::CudaGraph::off);
+  fused_dit.forward(in.view(0.6f), stream);
+  const auto [fused_v, fused_a] = download_outputs(in, cfg, stream);
+  require(rel_l2(fused_v, base_v) > 1e-3, "LoRA must meaningfully perturb output");
+  fused_dit.release_all();
+
+  lora::File lf{};
+  lf.path = lora_path;
+  lf.strength = 1.0f;
+  lf.apply = lora::Apply::branch;
+  lf.sigma = lora::SigmaGate{0.3f, 0.9f};
+  lf.blocks.set(2);
+  base_dit.set_loras(std::span<const lora::File>(&lf, 1), stream);
+  const int caps_before = base_dit.graph_captures();
+
+  base_dit.forward(in.view(0.6f), stream);
+  const auto [br_v, br_a] = download_outputs(in, cfg, stream);
+  const double err_v = rel_l2(br_v, fused_v);
+  const double err_a = rel_l2(br_a, fused_a);
+  require(err_v <= 3e-3, "v3+v4 LoRA branch video rel_l2=" + std::to_string(err_v) + " > 3e-3");
+  require(err_a <= 3e-3, "v3+v4 LoRA branch audio rel_l2=" + std::to_string(err_a) + " > 3e-3");
+  require(base_dit.graph_captures() == caps_before + 1, "first LoRA forward must capture 1 graph");
+
+  const int replays_before = base_dit.graph_replays();
+  base_dit.forward(in.view(0.1f), stream);
+  const auto [off_v, off_a] = download_outputs(in, cfg, stream);
+  require(base_dit.graph_captures() == caps_before + 1 && base_dit.graph_replays() == replays_before + 1,
+          "sigma gate change must replay SINGLE CUDA Graph without recapture");
+  require(rel_l2(off_v, base_v) <= 1e-4 && rel_l2(off_a, base_a) <= 1e-4,
+          "out-of-window sigma must match base model");
+
+  auto check_recapture = [&](const ForwardInput& f, cudaStream_t s, const char* tag) {
+    const int before = base_dit.graph_captures();
+    base_dit.forward(f, s);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    require(base_dit.graph_captures() == before + 1, std::string("GraphKey mutation must recapture: ") + tag);
+  };
+
+  auto f = in.view(0.6f);
+  f.fps_mode = 12;
+  check_recapture(f, stream, "fps_mode");
+  f.spark_enabled = true;
+  check_recapture(f, stream, "spark_enabled");
+  f.video_rows_f32 = in2.video_in;
+  check_recapture(f, stream, "video_in_ptr");
+  f.audio_rows_f32 = in2.audio_in;
+  check_recapture(f, stream, "audio_in_ptr");
+  f.text_rows_bf16 = in2.text_in;
+  check_recapture(f, stream, "text_in_ptr");
+  f.coords_f32 = in2.coords;
+  check_recapture(f, stream, "coords_ptr");
+  f.raw_t_f32 = in2.raw_t;
+  check_recapture(f, stream, "raw_t_ptr");
+  f.perm = in2.perm;
+  check_recapture(f, stream, "perm_ptr");
+  f.inv_perm = in2.inv_perm;
+  check_recapture(f, stream, "inv_perm_ptr");
+  f.video_out_f32 = in2.video_out;
+  check_recapture(f, stream, "video_out_ptr");
+  f.audio_out_f32 = in2.audio_out;
+  check_recapture(f, stream, "audio_out_ptr");
+
+  DevInputs in_small = make_dev_inputs(cfg, 1, 2, 2, 2, 2, 0, stream);
+  check_recapture(in_small.view(0.6f), stream, "sequence_shape");
+
+  gpu::Stream alt_stream(true);
+  check_recapture(in_small.view(0.6f), alt_stream, "stream_ptr");
+
+  base_dit.set_loras({}, stream);
+  check_recapture(in_small.view(0.6f), alt_stream, "lora_generation");
+
+  base_dit.release_all();
+  std::printf("PASS scenario 1 & 2: v3+v4 LoRA (:sigma/:blocks, 0 MoE, rel_l2=%.5f/%.5f) + GraphKey mutations\n",
+              err_v, err_a);
+}
+
+void test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(const fs::path& base_ckpt, const fs::path& scratch,
+                                                                 const gpu::Profile& prof, cudaStream_t stream) {
+  const engine::Family fam = models::magi2::family();
+  require(std::string_view(fam.name) == "magi2", "family name must be magi2");
+  {
+    const Safetensors st(base_ckpt);
+    const auto spec = fam.probe(st);
+    require(spec.has_value() && std::string_view(spec->family) == "magi2" && spec->supports_video && spec->supports_audio,
+            "family::probe failed on mini MAGI-2 checkpoint");
+  }
+
+  {
+    auto warm = fam.create();
+    engine::Options o{};
+    o.checkpoint = base_ckpt;
+    o.device = 0;
+    o.has_explicit_vram_budget = true;
+    o.vram_budget_bytes = std::size_t(1024) << 20;
+    warm->configure(o, prof, stream, nullptr, nullptr);
+    warm->release_vram(stream);
+    CUDA_CHECK(cudaDeviceSynchronize());
+  }
+
+  const std::size_t vram_before = cuda::device_vram_info(0).free_bytes;
+  const std::size_t pin_before = Pinned::total_pinned_bytes();
+
+  {
+    auto pipe = fam.create();
+    engine::Options good{};
+    good.checkpoint = base_ckpt;
+    good.device = 0;
+    good.has_explicit_vram_budget = true;
+    good.vram_budget_bytes = std::size_t(1024) << 20;
+    pipe->configure(good, prof, stream, nullptr, nullptr);
+    const engine::RenderMeta meta_ok = pipe->meta();
+
+    engine::Options bad_lora = good;
+    lora::File missing{};
+    missing.path = scratch / "nonexistent_lora.safetensors";
+    bad_lora.loras = {missing};
+    require(!check::error_of([&] { pipe->configure(bad_lora, prof, stream, nullptr, nullptr); }).empty(),
+            "bad LoRA must throw");
+
+    const fs::path bad_stats = scratch / "nan_stats.safetensors";
+    {
+      std::vector<float> mean(64, std::numeric_limits<float>::quiet_NaN());
+      std::vector<float> std_v(64, 1.0f);
+      const std::vector<std::pair<std::string, TensorView>> tv = {
+          {"mean", TensorView{Dtype::f32, {64}, reinterpret_cast<const std::byte*>(mean.data()), mean.size() * 4}},
+          {"std", TensorView{Dtype::f32, {64}, reinterpret_cast<const std::byte*>(std_v.data()), std_v.size() * 4}},
+      };
+      write_safetensors(bad_stats, tv);
+    }
+    engine::Options bad_s = good;
+    bad_s.extra = {"audio_latent_stats=" + parse::utf8_from_path(bad_stats)};
+    require(!check::error_of([&] { pipe->configure(bad_s, prof, stream, nullptr, nullptr); }).empty(),
+            "NaN audio_latent_stats must throw");
+
+    engine::Options bad_dev = good;
+    bad_dev.device = 99;
+    require(!check::error_of([&] { pipe->configure(bad_dev, prof, stream, nullptr, nullptr); }).empty(),
+            "bad CUDA device must throw");
+
+    const fs::path bad_ckpt = scratch / "corrupt_ckpt.safetensors";
+    {
+      std::FILE* fp = os::open_file_write(bad_ckpt);
+      require(fp != nullptr, "create corrupt ckpt");
+      const char garbage[] = "not_a_safetensors_file";
+      require(std::fwrite(garbage, 1, sizeof(garbage), fp) == sizeof(garbage), "write corrupt ckpt");
+      require(std::fclose(fp) == 0, "close corrupt ckpt");
+    }
+    engine::Options bad_c = good;
+    bad_c.checkpoint = bad_ckpt;
+    require(!check::error_of([&] { pipe->configure(bad_c, prof, stream, nullptr, nullptr); }).empty(),
+            "corrupt checkpoint must throw");
+
+    require(pipe->meta().model == meta_ok.model && pipe->meta().quant == meta_ok.quant,
+            "failed configure must roll back cleanly leaving live pipeline intact");
+
+    pipe->free_vram(stream);
+    require(pipe->vram_mapped_bytes() == 0, "free_vram must release all mapped VRAM");
+    pipe->configure(good, prof, stream, nullptr, nullptr);
+    require(pipe->vram_mapped_bytes() > 0, "configure after free_vram must rebudget/restore cleanly");
+    pipe->release_vram(stream);
+  }
+
+  CUDA_CHECK(cudaDeviceSynchronize());
+  cuda::memory_ledger().verify();
+  require(cuda::memory_ledger().snapshot().healthy, "ledger healthy after full pipeline lifecycle");
+  require(Pinned::total_pinned_bytes() == pin_before, "zero leaked pinned bytes after pipeline lifecycle");
+  const std::size_t vram_after = cuda::device_vram_info(0).free_bytes;
+  const std::size_t vram_delta = (vram_before >= vram_after) ? (vram_before - vram_after) : (vram_after - vram_before);
+  require(vram_delta == 0, "zero leaked VRAM bytes after pipeline lifecycle");
+  std::printf("PASS scenario 3 & 4: atomic configure rollback + zero-leak full lifecycle\n");
+}
+
+void test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(const fs::path& base_ckpt, const Config& cfg,
+                                                                 const gpu::Profile& prof, cudaStream_t stream) {
+  DevInputs in = make_dev_inputs(cfg, 2, 2, 2, 4, 4, 0, stream);
+
+  Dit ref_dit;
+  WeightLoadOptions lo_res{};
+  lo_res.vram_budget_bytes = std::size_t(1024) << 20;
+  ref_dit.load(base_ckpt, lo_res, prof, stream);
+  ref_dit.forward(in.view(0.6f), stream);
+  const auto [ref_v, ref_a] = download_outputs(in, cfg, stream);
+  ref_dit.release_all();
+
+  {
+    const std::size_t slab_cap = std::size_t(64) << 20;
+    const std::size_t pin_cap = std::size_t(70) << 20;
+    const admission::Ledger::Budget tight_pin(
+        cuda::memory_ledger(),
+        {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::pin, 0}, 0, pin_cap}});
+
+    Dit stream_dit;
+    WeightLoadOptions lo_str{};
+    lo_str.vram_budget_bytes = std::size_t(0);
+    lo_str.host_pin_budget_bytes = std::size_t(512) << 20;
+    lo_str.slab_max_bytes = slab_cap;
+    stream_dit.load(base_ckpt, lo_str, prof, stream);
+    require(stream_dit.weights().summary().tier1_partial_pin && stream_dit.weights().summary().tier2_pieces > 0,
+            "scenario 6 requires Tier-1 partial-pin spillover to Tier-2");
+
+    std::atomic<bool> cancel{true};
+    stream_dit.set_cancel_flag(&cancel);
+    const std::string cerr = check::error_of([&] { stream_dit.forward(in.view(0.6f), stream); });
+    require(!cerr.empty(), "mid-step cancel must abort streamed forward");
+
+    cancel.store(false);
+    stream_dit.forward(in.view(0.6f), stream);
+    const auto [s_v, s_a] = download_outputs(in, cfg, stream);
+    require(rel_l2(s_v, ref_v) <= 1e-4 && rel_l2(s_a, ref_a) <= 1e-4,
+            "post-cancel Tier-1/Tier-2 streamed forward must match Tier-0 resident");
+
+    stream_dit.forward(in.view(0.6f), stream);
+    const auto [s2_v, s2_a] = download_outputs(in, cfg, stream);
+    require(rel_l2(s2_v, ref_v) <= 1e-4 && rel_l2(s2_a, ref_a) <= 1e-4,
+            "consecutive streamed pass must match Tier-0 resident");
+
+    stream_dit.free_vram(stream);
+    (void)stream_dit.rebudget(std::size_t(1024) << 20, stream);
+    stream_dit.forward(in.view(0.6f), stream);
+    const auto [p_v, p_a] = download_outputs(in, cfg, stream);
+    require(rel_l2(p_v, ref_v) <= 1e-4 && rel_l2(p_a, ref_a) <= 1e-4,
+            "parked -> rebudget -> forward must match Tier-0 resident");
+    stream_dit.release_all();
+
+    auto strict_pipe = models::magi2::family().create();
+    engine::Options strict_o{};
+    strict_o.checkpoint = base_ckpt;
+    strict_o.device = 0;
+    strict_o.has_explicit_vram_budget = true;
+    strict_o.vram_budget_bytes = 0;
+    strict_o.has_explicit_ram_budget = true;
+    strict_o.ram_budget_bytes = std::size_t(512) << 20;
+    strict_o.is_strict_fastpath = true;
+    const admission::Ledger::Budget tiny_pin(
+        cuda::memory_ledger(),
+        {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::pin, 0}, 0, std::size_t(1) << 20}});
+    require(!check::error_of([&] { strict_pipe->configure(strict_o, prof, stream, nullptr, nullptr); }).empty(),
+            "--strict-fastpath must reject Tier-1 partial-pin spillover fail-closed");
+    strict_pipe->release_vram(stream);
+  }
+
+  std::printf("PASS scenario 5, 6 & 7: cancel unwind + Tier-2 fallback + strict-fastpath + residency parity\n");
+}
+
+void run_parity_dump(const fs::path& dir) {
+  CUDA_CHECK(cudaSetDevice(0));
+  gpu::Stream stream(true);
+  gpu::Overrides ov{};
+  ov.dense = attn::Path::mma_int8_f16;
+  const gpu::Profile prof = gpu::pick(gpu::read(0), ov);
+  const fs::path ckpt = dir / "model.safetensors";
+  const fs::path inp_path = dir / "inputs.safetensors";
+
+  Dit dit;
+  WeightLoadOptions lo{};
+  lo.vram_budget_bytes = std::size_t(2048) << 20;
+  dit.load(ckpt, lo, prof, stream);
+  dit.set_cuda_graph(plan::CudaGraph::off);
+
+  const Config& c = dit.config();
+  const Safetensors ist(inp_path);
+  const std::vector<float> vid_h = read_as<float>(ist, "video_rows");
+  const std::vector<float> aud_h = read_as<float>(ist, "audio_rows");
+  const TensorView& txt_v = ist.at("text_rows");
+  const std::vector<float> coords_h = read_as<float>(ist, "coords");
+  const std::vector<float> raw_t_h = read_as<float>(ist, "raw_t");
+  const TensorView& perm_v = ist.at("perm");
+  const TensorView& inv_perm_v = ist.at("inv_perm");
+
+  const int n_video = static_cast<int>(vid_h.size() / std::size_t(c.video_in_channels));
+  const int n_audio = static_cast<int>(aud_h.size() / std::size_t(c.audio_in_channels));
+  const int l_text = static_cast<int>(txt_v.shape[0]);
+  const int total = static_cast<int>(raw_t_h.size());
+  const int valid = ist.has("valid_rows") ? static_cast<int>(std::lround(read_scalar_f64(ist, "valid_rows"))) : total;
+
+  Arena mem;
+  std::size_t off = 0;
+  auto take = [&](std::size_t b) -> std::size_t {
+    off = round_up(off, 256u);
+    const std::size_t r = off;
+    off += b;
+    return r;
+  };
+  const std::size_t o_vi = take(vid_h.size() * sizeof(float));
+  const std::size_t o_ai = take(aud_h.size() * sizeof(float));
+  const std::size_t o_ti = take(txt_v.bytes);
+  const std::size_t o_co = take(coords_h.size() * sizeof(float));
+  const std::size_t o_rt = take(raw_t_h.size() * sizeof(float));
+  const std::size_t o_pe = take(perm_v.bytes);
+  const std::size_t o_ip = take(inv_perm_v.bytes);
+  const std::size_t o_vo = take(vid_h.size() * sizeof(float));
+  const std::size_t o_ao = take(aud_h.size() * sizeof(float));
+  mem.resize(round_up(off, 256u));
+
+  PinnedUploader io("parity_io");
+  io.upload(mem.at(o_vi), vid_h.data(), vid_h.size() * sizeof(float), stream);
+  io.upload(mem.at(o_ai), aud_h.data(), aud_h.size() * sizeof(float), stream);
+  io.upload(mem.at(o_ti), txt_v.data, txt_v.bytes, stream);
+  io.upload(mem.at(o_co), coords_h.data(), coords_h.size() * sizeof(float), stream);
+  io.upload(mem.at(o_rt), raw_t_h.data(), raw_t_h.size() * sizeof(float), stream);
+  io.upload(mem.at(o_pe), perm_v.data, perm_v.bytes, stream);
+  io.upload(mem.at(o_ip), inv_perm_v.data, inv_perm_v.bytes, stream);
+
+  ForwardInput fwd{};
+  fwd.video_rows_f32 = reinterpret_cast<const float*>(mem.at(o_vi));
+  fwd.audio_rows_f32 = reinterpret_cast<const float*>(mem.at(o_ai));
+  fwd.text_rows_bf16 = reinterpret_cast<const __nv_bfloat16*>(mem.at(o_ti));
+  fwd.coords_f32 = reinterpret_cast<const float*>(mem.at(o_co));
+  fwd.raw_t_f32 = reinterpret_cast<const float*>(mem.at(o_rt));
+  fwd.perm = reinterpret_cast<const std::int32_t*>(mem.at(o_pe));
+  fwd.inv_perm = reinterpret_cast<const std::int32_t*>(mem.at(o_ip));
+  fwd.video_out_f32 = reinterpret_cast<float*>(mem.at(o_vo));
+  fwd.audio_out_f32 = reinterpret_cast<float*>(mem.at(o_ao));
+  fwd.total_rows = total;
+  fwd.valid_rows = valid;
+  fwd.sizes = {n_video, n_audio, l_text};
+  fwd.fps_mode = 25;
+  fwd.sigma = 0.6f;
+
+  dit.forward(fwd, stream);
+  std::vector<float> vo(vid_h.size());
+  std::vector<float> ao(aud_h.size());
+  io.download(vo.data(), mem.at(o_vo), vo.size() * sizeof(float), stream);
+  io.download(ao.data(), mem.at(o_ao), ao.size() * sizeof(float), stream);
+  dit.release_all();
+
+  const std::vector<std::pair<std::string, TensorView>> out_views = {
+      {"v_video", TensorView{Dtype::f32, {n_video, c.video_in_channels},
+                             reinterpret_cast<const std::byte*>(vo.data()), vo.size() * sizeof(float)}},
+      {"v_audio", TensorView{Dtype::f32, {n_audio, c.audio_in_channels},
+                             reinterpret_cast<const std::byte*>(ao.data()), ao.size() * sizeof(float)}},
+  };
+  write_safetensors(dir / "tela_out.safetensors", out_views);
+  std::printf("PASS parity dump written to %s\n", parse::utf8_from_path(dir / "tela_out.safetensors").c_str());
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc == 3 && std::string_view(argv[1]) == "--dump-parity") {
+    return check::run("magi2_parity_dump", [&] { run_parity_dump(fs::path(argv[2])); });
+  }
+  return check::run("magi2_lifecycle_and_lora", [] {
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
+      std::printf("SKIP magi2_lifecycle_and_lora: no CUDA device\n");
+      std::exit(77);
+    }
+    CUDA_CHECK(cudaSetDevice(0));
+    gpu::Stream stream(true);
+    const gpu::Profile prof = gpu::pick(gpu::read(0), {});
+    gpu::Overrides int8_ov{};
+    int8_ov.dense = attn::Path::mma_int8_f16;
+    const gpu::Profile prof_int8 = gpu::pick(gpu::read(0), int8_ov);
+    const check::ScratchDir tmp("magi2_lifecycle_lora");
+    const Config cfg = make_mini_dit_config();
+
+    const std::vector<LoraDeltaSpec> loras = {
+        make_lora_spec("block.layers.2.attention.linear_qkv", 1, cfg.qkv_rows(), cfg.hidden, 8, 901),
+        make_lora_spec("block.layers.2.attention.linear_proj", 1, cfg.hidden, cfg.q_dim(), 8, 902),
+        make_lora_spec("block.layers.2.mlp.shared_gate_up_proj", 1, 2 * cfg.shared_intermediate, cfg.hidden, 8, 903),
+        make_lora_spec("block.layers.2.mlp.shared_down_proj", 1, cfg.hidden, cfg.shared_intermediate, 8, 904),
+        make_lora_spec("block.layers.2.mlp.modality_gate_up_proj", 3, 2 * cfg.modality_intermediate, cfg.hidden, 8, 905),
+        make_lora_spec("block.layers.2.mlp.modality_down_proj", 3, cfg.hidden, cfg.modality_intermediate, 8, 906),
+    };
+
+    const fs::path base_ckpt = build_mini_dit_checkpoint(tmp.dir / "base", cfg, nullptr);
+    const fs::path fused_ckpt = build_mini_dit_checkpoint(tmp.dir / "fused", cfg, &loras);
+    const fs::path lora_path = write_lora_file(tmp.dir / "mini_dmd2_v4.safetensors", loras, cfg);
+
+    test_scenario1_and_2_lora_and_graph_key(base_ckpt, fused_ckpt, lora_path, cfg, prof_int8, stream);
+    test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(base_ckpt, tmp.dir, prof, stream);
+    test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(base_ckpt, cfg, prof, stream);
+  });
+}

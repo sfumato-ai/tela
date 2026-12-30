@@ -525,6 +525,115 @@ void launch_gather_rows(const ElemT* src, const std::int32_t* perm, ElemT* dst, 
   CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(k_block)
+rms_norm_f32_out_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ weight, int rows, int cols,
+                        float eps, float* __restrict__ out) {
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= rows) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const __nv_bfloat16* row_in = x + std::size_t(r) * std::size_t(cols);
+  float* row_out = out + std::size_t(r) * std::size_t(cols);
+
+  float sum = 0.0f;
+  for (int c = tid; c < cols; c += k_block) {
+    const float v = to_f32(row_in[c]);
+    sum = fmaf(v, v, sum);
+  }
+  __shared__ float smem[k_block / 32];
+  const float total = kernels::block_reduce_sum<k_block>(sum, smem);
+  const float inv = rsqrtf(total / float(cols) + eps);
+  if (weight != nullptr) {
+    for (int c = tid; c < cols; c += k_block) {
+      row_out[c] = to_f32(row_in[c]) * inv * weight[c];
+    }
+  } else {
+    for (int c = tid; c < cols; c += k_block) {
+      row_out[c] = to_f32(row_in[c]) * inv;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(k_block)
+swiglu7_bf16_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __restrict__ out, int rows, int inter) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * std::size_t(inter);
+  if (idx >= total) return;
+  const std::size_t r = idx / std::size_t(inter);
+  const std::size_t c = idx - r * std::size_t(inter);
+  const __nv_bfloat16* row = gate_up + r * std::size_t(2 * inter);
+  const float g = fminf(to_f32(row[c]), 7.0f);
+  const float u = fminf(fmaxf(to_f32(row[std::size_t(inter) + c]), -7.0f), 7.0f);
+  out[idx] = from_f32<__nv_bfloat16>(g * kernels::sigmoid_f32(1.702f * g) * (u + 1.0f));
+}
+
+__global__ void __launch_bounds__(k_block)
+split_qkv_bf16_kernel(const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ q,
+                      __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, int rows, int q_dim, int kv_dim) {
+  const int stride = q_dim + 2 * kv_dim;
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * std::size_t(stride);
+  if (idx >= total) return;
+  const std::size_t r = idx / std::size_t(stride);
+  const int c = static_cast<int>(idx - r * std::size_t(stride));
+  const __nv_bfloat16 val = qkv[idx];
+  if (c < q_dim) {
+    q[r * std::size_t(q_dim) + std::size_t(c)] = val;
+  } else if (c < q_dim + kv_dim) {
+    k[r * std::size_t(kv_dim) + std::size_t(c - q_dim)] = val;
+  } else {
+    v[r * std::size_t(kv_dim) + std::size_t(c - q_dim - kv_dim)] = val;
+  }
+}
+
+__global__ void __launch_bounds__(k_block)
+add_bias_f32_to_bf16_kernel(const float* __restrict__ src, const float* __restrict__ bias,
+                            __nv_bfloat16* __restrict__ dst, int rows, int cols) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  if (idx >= total) return;
+  const std::size_t c = idx % std::size_t(cols);
+  const float b = bias ? bias[c] : 0.0f;
+  dst[idx] = from_f32<__nv_bfloat16>(src[idx] + b);
+}
+
+__global__ void __launch_bounds__(k_block)
+add_bias_f32_inplace_kernel(float* __restrict__ dst, const float* __restrict__ bias, int rows, int cols) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  if (idx >= total) return;
+  const std::size_t c = idx % std::size_t(cols);
+  dst[idx] += bias[c];
+}
+
+__global__ void __launch_bounds__(k_block)
+extract_moe_head_bf16_kernel(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ head_out, int rows,
+                             int num_heads, int d_head, int head_idx) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * std::size_t(d_head);
+  if (idx >= total) return;
+  const std::size_t r = idx / std::size_t(d_head);
+  const std::size_t c = idx - r * std::size_t(d_head);
+  head_out[idx] = x[(r * std::size_t(num_heads) + std::size_t(head_idx)) * std::size_t(d_head) + c];
+}
+
+__global__ void __launch_bounds__(k_block)
+scatter_moe_head_bf16_kernel(const __nv_bfloat16* __restrict__ head_in, __nv_bfloat16* __restrict__ out, int rows,
+                             int num_heads, int d_head, int head_idx) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * std::size_t(d_head);
+  if (idx >= total) return;
+  const std::size_t r = idx / std::size_t(d_head);
+  const std::size_t c = idx - r * std::size_t(d_head);
+  out[(r * std::size_t(num_heads) + std::size_t(head_idx)) * std::size_t(d_head) + c] = head_in[idx];
+}
+
+__global__ void __launch_bounds__(k_block)
+euler_step_f32_kernel(float* __restrict__ x, const float* __restrict__ v, float dt, std::size_t count) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (idx >= count) return;
+  x[idx] = fmaf(-dt, v[idx], x[idx]);
+}
+
 }  // namespace
 
 void mhc_pre(const __nv_bfloat16* s, const float* h_logits, __nv_bfloat16* h_post, __nv_bfloat16* h_res,
@@ -747,6 +856,84 @@ void ear_interleaved_to_planar_f32(const float* src_tc, float* dst_ct, int frame
   const std::size_t total = std::size_t(frames) * std::size_t(channels);
   ear_interleaved_to_planar_f32_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(src_tc, dst_ct, frames,
                                                                                            channels);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void rms_norm_f32_out(const __nv_bfloat16* x, const float* weight, int rows, int cols, float eps, float* out,
+                      cudaStream_t stream) {
+  if (rows == 0) return;
+  TELA_CHECK(x != nullptr && out != nullptr, "magi2::ops::rms_norm_f32_out: null pointer");
+  TELA_CHECK(rows > 0 && cols > 0 && std::isfinite(eps) && eps > 0.0f, "magi2::ops::rms_norm_f32_out: invalid args");
+  rms_norm_f32_out_kernel<<<static_cast<unsigned>(rows), k_block, 0, stream>>>(x, weight, rows, cols, eps, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void swiglu7_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, int inter, cudaStream_t stream) {
+  if (rows == 0) return;
+  TELA_CHECK(gate_up != nullptr && out != nullptr, "magi2::ops::swiglu7_bf16: null pointer");
+  TELA_CHECK(rows > 0 && inter > 0, "magi2::ops::swiglu7_bf16: invalid dims");
+  const std::size_t total = std::size_t(rows) * std::size_t(inter);
+  swiglu7_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(gate_up, out, rows, inter);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void split_qkv_bf16(const __nv_bfloat16* qkv, __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v, int rows,
+                    int q_dim, int kv_dim, cudaStream_t stream) {
+  if (rows == 0) return;
+  TELA_CHECK(qkv != nullptr && q != nullptr && k != nullptr && v != nullptr, "magi2::ops::split_qkv_bf16: null pointer");
+  TELA_CHECK(rows > 0 && q_dim > 0 && kv_dim > 0, "magi2::ops::split_qkv_bf16: invalid dims");
+  const std::size_t total = std::size_t(rows) * std::size_t(q_dim + 2 * kv_dim);
+  split_qkv_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(qkv, q, k, v, rows, q_dim, kv_dim);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void add_bias_f32_to_bf16(const float* src, const float* bias, __nv_bfloat16* dst, int rows, int cols,
+                          cudaStream_t stream) {
+  if (rows == 0) return;
+  TELA_CHECK(src != nullptr && dst != nullptr, "magi2::ops::add_bias_f32_to_bf16: null pointer");
+  TELA_CHECK(rows > 0 && cols > 0, "magi2::ops::add_bias_f32_to_bf16: invalid dims");
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  add_bias_f32_to_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(src, bias, dst, rows, cols);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void add_bias_f32_inplace(float* dst, const float* bias, int rows, int cols, cudaStream_t stream) {
+  if (rows == 0) return;
+  TELA_CHECK(dst != nullptr && bias != nullptr, "magi2::ops::add_bias_f32_inplace: null pointer");
+  TELA_CHECK(rows > 0 && cols > 0, "magi2::ops::add_bias_f32_inplace: invalid dims");
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  add_bias_f32_inplace_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(dst, bias, rows, cols);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void extract_moe_head_bf16(const __nv_bfloat16* x, __nv_bfloat16* head_out, int rows, int num_heads, int d_head,
+                           int head_idx, cudaStream_t stream) {
+  if (rows == 0) return;
+  TELA_CHECK(x != nullptr && head_out != nullptr, "magi2::ops::extract_moe_head_bf16: null pointer");
+  TELA_CHECK(rows > 0 && num_heads > 0 && d_head > 0 && head_idx >= 0 && head_idx < num_heads,
+             "magi2::ops::extract_moe_head_bf16: invalid dims");
+  const std::size_t total = std::size_t(rows) * std::size_t(d_head);
+  extract_moe_head_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(x, head_out, rows, num_heads, d_head,
+                                                                                   head_idx);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void scatter_moe_head_bf16(const __nv_bfloat16* head_in, __nv_bfloat16* out, int rows, int num_heads, int d_head,
+                           int head_idx, cudaStream_t stream) {
+  if (rows == 0) return;
+  TELA_CHECK(head_in != nullptr && out != nullptr, "magi2::ops::scatter_moe_head_bf16: null pointer");
+  TELA_CHECK(rows > 0 && num_heads > 0 && d_head > 0 && head_idx >= 0 && head_idx < num_heads,
+             "magi2::ops::scatter_moe_head_bf16: invalid dims");
+  const std::size_t total = std::size_t(rows) * std::size_t(d_head);
+  scatter_moe_head_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(head_in, out, rows, num_heads,
+                                                                                   d_head, head_idx);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void euler_step_f32(float* x, const float* v, float dt, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  TELA_CHECK(x != nullptr && v != nullptr, "magi2::ops::euler_step_f32: null pointer");
+  euler_step_f32_kernel<<<blocks_for(count, k_block), k_block, 0, stream>>>(x, v, dt, count);
   CUDA_CHECK(cudaGetLastError());
 }
 

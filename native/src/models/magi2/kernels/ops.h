@@ -55,4 +55,25 @@ void ear_glu_silu_f32(const float* in, float* out, int rows, int dim, cudaStream
 
 void ear_interleaved_to_planar_f32(const float* src_tc, float* dst_ct, int frames, int channels, cudaStream_t stream);
 
+void rms_norm_f32_out(const __nv_bfloat16* x, const float* weight, int rows, int cols, float eps, float* out,
+                      cudaStream_t stream);
+
+void swiglu7_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, int inter, cudaStream_t stream);
+
+void split_qkv_bf16(const __nv_bfloat16* qkv, __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v, int rows,
+                    int q_dim, int kv_dim, cudaStream_t stream);
+
+void add_bias_f32_to_bf16(const float* src, const float* bias, __nv_bfloat16* dst, int rows, int cols,
+                          cudaStream_t stream);
+
+void add_bias_f32_inplace(float* dst, const float* bias, int rows, int cols, cudaStream_t stream);
+
+void extract_moe_head_bf16(const __nv_bfloat16* x, __nv_bfloat16* head_out, int rows, int num_heads, int d_head,
+                           int head_idx, cudaStream_t stream);
+
+void scatter_moe_head_bf16(const __nv_bfloat16* head_in, __nv_bfloat16* out, int rows, int num_heads, int d_head,
+                           int head_idx, cudaStream_t stream);
+
+void euler_step_f32(float* x, const float* v, float dt, std::size_t count, cudaStream_t stream);
+
 }  // namespace tela::magi2::ops

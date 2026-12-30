@@ -111,7 +111,7 @@ struct WeightLoadOptions {
 
 class DitWeights {
  public:
-  DitWeights() = default;
+  DitWeights();
   ~DitWeights() noexcept;
   DitWeights(DitWeights&&) noexcept;
   DitWeights& operator=(DitWeights&&) noexcept;
