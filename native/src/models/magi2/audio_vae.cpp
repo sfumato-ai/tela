@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -121,24 +122,26 @@ std::string conv_weight_key(const Safetensors& st, const std::string& prefix) {
 AudioVaeConfig probe_audio_encoder_config(const Safetensors& st) {
   AudioVaeConfig cfg{};
   const auto& ein = st.at(conv_weight_key(st, "encoder.layers.0")).shape;
-  TELA_CHECK(ein.size() == 3 && ein[1] == AudioVaeConfig::k_out_channels && ein[2] == 7,
+  TELA_CHECK(ein.size() == 3 && ein[0] > 0 && ein[1] == AudioVaeConfig::k_out_channels && ein[2] == 7,
              "EAR_VAE encoder: invalid encoder.layers.0 shape");
   cfg.widths[0] = static_cast<int>(ein[0]);
 
-  int hop = 1;
+  std::size_t hop = 1;
   for (int b = 0; b < AudioVaeConfig::k_num_blocks; ++b) {
     const std::string bp = "encoder.layers." + std::to_string(b + 1) + ".layers.4";
     const auto& dn_sh = st.at(conv_weight_key(st, bp)).shape;
-    TELA_CHECK(dn_sh.size() == 3 && dn_sh[1] == cfg.widths[static_cast<std::size_t>(b)],
+    TELA_CHECK(dn_sh.size() == 3 && dn_sh[0] > 0 && dn_sh[1] == cfg.widths[static_cast<std::size_t>(b)],
                "EAR_VAE encoder: block channel mismatch at " + bp);
     TELA_CHECK(dn_sh[2] >= 2 && (dn_sh[2] % 2) == 0, "EAR_VAE encoder: invalid downsample kernel size at " + bp);
     const int out_c = static_cast<int>(dn_sh[0]);
     const int stride = static_cast<int>(dn_sh[2] / 2);
     cfg.widths[static_cast<std::size_t>(b + 1)] = out_c;
     cfg.strides[static_cast<std::size_t>(AudioVaeConfig::k_num_blocks - 1 - b)] = stride;
-    hop *= stride;
+    hop = checked::mul(hop, static_cast<std::size_t>(stride));
+    TELA_CHECK(hop <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
+               "EAR_VAE encoder: hop_length overflow");
   }
-  cfg.hop_length = hop;
+  cfg.hop_length = static_cast<int>(hop);
 
   const auto& eout = st.at(conv_weight_key(st, "encoder.layers.7")).shape;
   TELA_CHECK(eout.size() == 3 && eout[0] > 0 && (eout[0] % 2) == 0 &&
@@ -708,6 +711,53 @@ struct AudioVae::Impl {
     gpu::NothrowDeviceGuard dg(device);
     weights_arena.release();
   }
+
+  static std::unique_ptr<Impl> create(const std::filesystem::path& weights_path,
+                                      const std::filesystem::path& stats_path, bool is_encoder, cudaStream_t stream) {
+    models::magi2::reject_pickle_or_zip(weights_path, "EAR_VAE weights");
+    models::magi2::reject_pickle_or_zip(stats_path, "EAR_VAE stats");
+
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    gpu::DeviceGuard dg(dev);
+    auto impl = std::make_unique<Impl>();
+    impl->device = dev;
+
+    const Safetensors st(weights_path);
+    impl->cfg = is_encoder ? probe_audio_encoder_config(st) : probe_audio_config(st);
+
+    std::vector<float> mean_host;
+    std::vector<float> std_host;
+    load_stats_host(stats_path, impl->cfg.latent_dim, mean_host, std_host);
+
+    auto walk_target = [&](AudioPacker& p) {
+      if (is_encoder) p.walk_encoder(impl->cfg, impl->ew);
+      else p.walk(impl->cfg, impl->w);
+    };
+
+    AudioPacker meas{.st = &st, .mean_host = mean_host, .std_host = std_host, .bump = Bump::measure()};
+    walk_target(meas);
+    const std::size_t total_bytes = meas.bump.bytes();
+
+    impl->weights_arena.resize(total_bytes);
+    std::vector<std::byte> staging(total_bytes, std::byte{0});
+    AudioPacker pack{.st = &st,
+                     .mean_host = mean_host,
+                     .std_host = std_host,
+                     .bump = Bump::over(impl->weights_arena.at(0), total_bytes),
+                     .host_base = staging.data()};
+    walk_target(pack);
+
+    CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), staging.data(), total_bytes, cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
+    st.advise_dontneed();
+    os::trim_working_set();
+
+    impl->has_encoder = is_encoder;
+    impl->has_decoder = !is_encoder;
+    impl->loaded = true;
+    return impl;
+  }
 };
 
 AudioVae::AudioVae(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -715,84 +765,12 @@ AudioVae::~AudioVae() noexcept = default;
 
 std::unique_ptr<AudioVae> AudioVae::load(const std::filesystem::path& weights_path,
                                          const std::filesystem::path& stats_path, cudaStream_t stream) {
-  models::magi2::reject_pickle_or_zip(weights_path, "EAR_VAE weights");
-  models::magi2::reject_pickle_or_zip(stats_path, "EAR_VAE stats");
-
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  gpu::DeviceGuard dg(dev);
-  auto impl = std::make_unique<Impl>();
-  impl->device = dev;
-
-  const Safetensors st(weights_path);
-  impl->cfg = probe_audio_config(st);
-
-  std::vector<float> mean_host;
-  std::vector<float> std_host;
-  load_stats_host(stats_path, impl->cfg.latent_dim, mean_host, std_host);
-
-  AudioPacker meas{.st = &st, .mean_host = mean_host, .std_host = std_host, .bump = Bump::measure()};
-  meas.walk(impl->cfg, impl->w);
-  const std::size_t total_bytes = meas.bump.bytes();
-
-  impl->weights_arena.resize(total_bytes);
-  std::vector<std::byte> staging(total_bytes, std::byte{0});
-  AudioPacker pack{.st = &st,
-                   .mean_host = mean_host,
-                   .std_host = std_host,
-                   .bump = Bump::over(impl->weights_arena.at(0), total_bytes),
-                   .host_base = staging.data()};
-  pack.walk(impl->cfg, impl->w);
-
-  CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), staging.data(), total_bytes, cudaMemcpyHostToDevice, stream));
-  gpu::sync_setup(stream);
-  st.advise_dontneed();
-  os::trim_working_set();
-
-  impl->has_decoder = true;
-  impl->loaded = true;
-  return std::unique_ptr<AudioVae>(new AudioVae(std::move(impl)));
+  return std::unique_ptr<AudioVae>(new AudioVae(Impl::create(weights_path, stats_path, false, stream)));
 }
 
 std::unique_ptr<AudioVae> AudioVae::load_encoder(const std::filesystem::path& weights_path,
                                                  const std::filesystem::path& stats_path, cudaStream_t stream) {
-  models::magi2::reject_pickle_or_zip(weights_path, "EAR_VAE weights");
-  models::magi2::reject_pickle_or_zip(stats_path, "EAR_VAE stats");
-
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  gpu::DeviceGuard dg(dev);
-  auto impl = std::make_unique<Impl>();
-  impl->device = dev;
-
-  const Safetensors st(weights_path);
-  impl->cfg = probe_audio_encoder_config(st);
-
-  std::vector<float> mean_host;
-  std::vector<float> std_host;
-  load_stats_host(stats_path, impl->cfg.latent_dim, mean_host, std_host);
-
-  AudioPacker meas{.st = &st, .mean_host = mean_host, .std_host = std_host, .bump = Bump::measure()};
-  meas.walk_encoder(impl->cfg, impl->ew);
-  const std::size_t total_bytes = meas.bump.bytes();
-
-  impl->weights_arena.resize(total_bytes);
-  std::vector<std::byte> staging(total_bytes, std::byte{0});
-  AudioPacker pack{.st = &st,
-                   .mean_host = mean_host,
-                   .std_host = std_host,
-                   .bump = Bump::over(impl->weights_arena.at(0), total_bytes),
-                   .host_base = staging.data()};
-  pack.walk_encoder(impl->cfg, impl->ew);
-
-  CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), staging.data(), total_bytes, cudaMemcpyHostToDevice, stream));
-  gpu::sync_setup(stream);
-  st.advise_dontneed();
-  os::trim_working_set();
-
-  impl->has_encoder = true;
-  impl->loaded = true;
-  return std::unique_ptr<AudioVae>(new AudioVae(std::move(impl)));
+  return std::unique_ptr<AudioVae>(new AudioVae(Impl::create(weights_path, stats_path, true, stream)));
 }
 
 void AudioVae::free_vram(cudaStream_t stream) {

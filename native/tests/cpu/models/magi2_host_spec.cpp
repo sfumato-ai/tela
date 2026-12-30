@@ -1098,6 +1098,33 @@ void test_ref_media_and_video_audio_prompt() {
                        std::abs((coords[off_a_paired].t - coords[off_vid].t) -
                                 float(0.5 / m2::k_audio_latent_fps_rope * m2::k_time_pos_fps)) < 1e-4f,
                    "paired audio t[0] must align to video t0 + 0.5*step");
+
+    // 6. Overflow, aspect-ratio, and non-finite timestamp edge-case regressions (BUG #2/#3/#4).
+    const std::vector<int> clamped_idx = m2::sample_frame_indices(10, 1e-9, 1e12, 30.0, 4);
+    check::require(clamped_idx.size() == 4u && clamped_idx.front() >= 0 && clamped_idx.back() < 10,
+                   "sample_frame_indices must clamp huge target_fps safely to max_frames");
+    check::require(!check::error_of([&] { (void)m2::smart_resize_video_pixels(4, 1, 300, 16, 2, 2); }).empty(),
+                   "smart_resize_video_pixels must reject 1x300 aspect ratio > 200 before upscaling");
+    check::require(
+        !check::error_of([&] { (void)m2::smart_resize_video_pixels(4, 32, 32, 1 << 20, 2, 1 << 12); }).empty(),
+        "smart_resize_video_pixels must reject factor overflow");
+
+    const std::vector<float> tiny_hi_sr(4096u, 0.05f);
+    check::require(
+        !check::error_of([&] { (void)m2::prepare_reference_audio(tiny_hi_sr.data(), 4096, 1, 200000000); }).empty(),
+        "huge sample_rate must not overflow max_src and must fail cleanly on too-short resampled audio");
+
+    const std::vector<std::uint8_t> one_frame(64u * 64u * 3u, 80u);
+    const m2::PreparedQwenVideo q1 = m2::prepare_qwen_video(one_frame.data(), 1, 64, 64, 24.0, 16, 2, 2);
+    check::require(q1.frames == 2 && q1.grid_t == 1 && q1.pair_timestamps.size() == 1u,
+                   "single-frame Qwen video must duplicate cleanly after sampling");
+
+    const std::array<m2::RefSlot, 1> nan_ts = {{{m2::RefKind::video, 4, 4, {std::numeric_limits<float>::quiet_NaN()}}}};
+    check::require(!check::error_of([&] { (void)m2::tokenize_multimodal_prompt(tok, "\nab", nan_ts, 2); }).empty(),
+                   "NaN video timestamp must be rejected");
+    const std::array<m2::RefSlot, 1> neg_ts = {{{m2::RefKind::video, 4, 4, {-0.5f}}}};
+    check::require(!check::error_of([&] { (void)m2::tokenize_multimodal_prompt(tok, "\nab", neg_ts, 2); }).empty(),
+                   "negative video timestamp must be rejected");
   }
   std::printf("PASS magi2_host_spec: ref_media + video/audio multimodal prompt + paired coords ok\n");
 }

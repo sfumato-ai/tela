@@ -460,6 +460,8 @@ struct Encoder::Impl {
     const int merged_tokens = patches / m2;
     const std::size_t rgb_bytes = checked::mul(checked::mul(std::size_t(dst_h), std::size_t(dst_w)), std::size_t(3));
     const bool dual_frame = (rgb1_h != nullptr && rgb1_h != rgb0_h);
+    TELA_CHECK(!dual_frame || vc.temporal_patch == 2,
+               "qwen35: dual-frame video vision requires temporal_patch == 2");
 
     auto rgb0_ws = c.alloc_ws(rgb_bytes);
     auto rgb1_ws = dual_frame ? c.alloc_ws(rgb_bytes) : nn::Workspace{};

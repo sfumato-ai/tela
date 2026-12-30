@@ -749,51 +749,40 @@ void test_ear_encoder_oracle(const GpuContext& ctx) {
   write_f32_safetensors(weights_path, tensors);
   write_f32_safetensors(stats_path, {{"mean", {dim}, stats_mean}, {"std", {dim}, stats_std}});
 
-  auto run_chunk_ref = [&](const std::vector<float>& wav_s2, int sample_frames, bool skip_norm,
-                           bool take_logvar) -> std::vector<double> {
+  auto run_full_ref = [&](const std::vector<float>& wav_s2, int sample_frames, bool skip_norm,
+                          bool take_logvar) -> std::vector<double> {
     const int n = sample_frames / hop;
-    constexpr int k_chunk = 128;
-    constexpr int k_halo = 16;
+    std::vector<double> x(std::size_t(sample_frames) * 2u);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = static_cast<double>(wav_s2[i]);
+    int cur_len = sample_frames;
+    x = conv1d_strided_f64(x, enc_in.w, &enc_in.b, cur_len, 2, widths[0], 7, 1, 1, 3);
+    for (int b = 0; b < 5; ++b) {
+      const auto& blk = blocks[static_cast<std::size_t>(b)];
+      const int in_c = widths[static_cast<std::size_t>(b)];
+      const int out_c = widths[static_cast<std::size_t>(b + 1)];
+      for (const auto& ru : blk.units) {
+        auto h = snake_beta_f64(x, ru.act1.a, ru.act1.b, cur_len, in_c);
+        h = conv1d_strided_f64(h, ru.c1.w, &ru.c1.b, cur_len, in_c, in_c, 7, 1, ru.dil, 3 * ru.dil);
+        h = snake_beta_f64(h, ru.act2.a, ru.act2.b, cur_len, in_c);
+        h = conv1d_strided_f64(h, ru.c2.w, &ru.c2.b, cur_len, in_c, in_c, 1, 1, 1, 0);
+        for (std::size_t i = 0; i < x.size(); ++i) x[i] += h[i];
+      }
+      x = snake_beta_f64(x, blk.act_dn.a, blk.act_dn.b, cur_len, in_c);
+      x = conv1d_strided_f64(x, blk.dn.w, &blk.dn.b, cur_len, in_c, out_c, 2 * blk.stride, blk.stride, 1, blk.pad);
+      cur_len = static_cast<int>(x.size() / std::size_t(out_c));
+    }
+    x = snake_beta_f64(x, enc_act.a, enc_act.b, cur_len, widths[5]);
+    x = conv1d_strided_f64(x, enc_out.w, &enc_out.b, cur_len, widths[5], 2 * dim, 3, 1, 1, 1);
     std::vector<double> out(std::size_t(n) * dim, 0.0);
-    for (int start = 0; start < n; start += k_chunk) {
-      const int end = std::min(start + k_chunk, n);
-      const int left = std::max(0, start - k_halo);
-      const int right_samples = (end + k_halo < n) ? (end + k_halo) * hop : sample_frames;
-      const int piece_samples = right_samples - left * hop;
-      std::vector<double> x(std::size_t(piece_samples) * 2u);
-      for (std::size_t i = 0; i < x.size(); ++i) {
-        x[i] = static_cast<double>(wav_s2[std::size_t(left) * hop * 2u + i]);
-      }
-      int cur_len = piece_samples;
-      x = conv1d_strided_f64(x, enc_in.w, &enc_in.b, cur_len, 2, widths[0], 7, 1, 1, 3);
-      for (int b = 0; b < 5; ++b) {
-        const auto& blk = blocks[static_cast<std::size_t>(b)];
-        const int in_c = widths[static_cast<std::size_t>(b)];
-        const int out_c = widths[static_cast<std::size_t>(b + 1)];
-        for (const auto& ru : blk.units) {
-          auto h = snake_beta_f64(x, ru.act1.a, ru.act1.b, cur_len, in_c);
-          h = conv1d_strided_f64(h, ru.c1.w, &ru.c1.b, cur_len, in_c, in_c, 7, 1, ru.dil, 3 * ru.dil);
-          h = snake_beta_f64(h, ru.act2.a, ru.act2.b, cur_len, in_c);
-          h = conv1d_strided_f64(h, ru.c2.w, &ru.c2.b, cur_len, in_c, in_c, 1, 1, 1, 0);
-          for (std::size_t i = 0; i < x.size(); ++i) x[i] += h[i];
+    const int ch_off = take_logvar ? dim : 0;
+    for (int t = 0; t < n; ++t) {
+      for (int d = 0; d < dim; ++d) {
+        double v = x[std::size_t(t) * (2 * dim) + static_cast<std::size_t>(ch_off + d)];
+        if (!skip_norm) {
+          v = (v - static_cast<double>(stats_mean[static_cast<std::size_t>(d)])) /
+              static_cast<double>(stats_std[static_cast<std::size_t>(d)]);
         }
-        x = snake_beta_f64(x, blk.act_dn.a, blk.act_dn.b, cur_len, in_c);
-        x = conv1d_strided_f64(x, blk.dn.w, &blk.dn.b, cur_len, in_c, out_c, 2 * blk.stride, blk.stride, 1, blk.pad);
-        cur_len = static_cast<int>(x.size() / std::size_t(out_c));
-      }
-      x = snake_beta_f64(x, enc_act.a, enc_act.b, cur_len, widths[5]);
-      x = conv1d_strided_f64(x, enc_out.w, &enc_out.b, cur_len, widths[5], 2 * dim, 3, 1, 1, 1);
-      const int ch_off = take_logvar ? dim : 0;
-      for (int t = start; t < end; ++t) {
-        const int lt = t - left;
-        for (int d = 0; d < dim; ++d) {
-          double v = x[std::size_t(lt) * (2 * dim) + static_cast<std::size_t>(ch_off + d)];
-          if (!skip_norm) {
-            v = (v - static_cast<double>(stats_mean[static_cast<std::size_t>(d)])) /
-                static_cast<double>(stats_std[static_cast<std::size_t>(d)]);
-          }
-          out[std::size_t(t) * dim + static_cast<std::size_t>(d)] = v;
-        }
+        out[std::size_t(t) * dim + static_cast<std::size_t>(d)] = v;
       }
     }
     return out;
@@ -824,14 +813,14 @@ void test_ear_encoder_oracle(const GpuContext& ctx) {
       d_lat.check_guards("ear_enc.lat");
 
       const auto g_lat = d_lat.download();
-      const auto ref = run_chunk_ref(h_wav, sample_frames, false, false);
+      const auto ref = run_full_ref(h_wav, sample_frames, false, false);
       const double rl2 = rel_l2_f32(g_lat, ref);
-      std::printf("ear_vae encoder(samples=%6d -> A=%3d): rel_l2=%.6f\n", sample_frames, steps, rl2);
+      std::printf("ear_vae encoder(samples=%6d -> A=%3d, vs unchunked): rel_l2=%.6f\n", sample_frames, steps, rl2);
       TELA_TEST_CHECK(rl2 <= 5e-3);
 
       if (steps == 3) {
-        const double m_norm = rel_l2_f32(g_lat, run_chunk_ref(h_wav, sample_frames, true, false));
-        const double m_logvar = rel_l2_f32(g_lat, run_chunk_ref(h_wav, sample_frames, false, true));
+        const double m_norm = rel_l2_f32(g_lat, run_full_ref(h_wav, sample_frames, true, false));
+        const double m_logvar = rel_l2_f32(g_lat, run_full_ref(h_wav, sample_frames, false, true));
         std::printf("encoder mutations: skip_norm=%.4f take_logvar=%.4f (expect > 0.1)\n", m_norm, m_logvar);
         TELA_TEST_CHECK(m_norm > 0.1 && m_logvar > 0.1);
       }

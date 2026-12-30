@@ -154,14 +154,25 @@ std::vector<int> sample_frame_indices(int num_frames, double src_fps, double tar
     throw std::invalid_argument("magi2::sample_frame_indices: invalid frame count, fps, or duration");
   }
   const double duration = std::min(static_cast<double>(num_frames) / src_fps, max_seconds);
-  int count = std::max(1, static_cast<int>(std::floor(duration * target_fps + 0.5)));
-  if (max_frames > 0) count = std::min(count, max_frames);
+  const double raw_count = std::floor(duration * target_fps + 0.5);
+  const std::int64_t cap =
+      (max_frames > 0) ? static_cast<std::int64_t>(max_frames) : static_cast<std::int64_t>(std::numeric_limits<int>::max());
+  const int count = (!std::isfinite(raw_count) || raw_count >= static_cast<double>(cap))
+                        ? static_cast<int>(cap)
+                        : std::max(1, static_cast<int>(raw_count));
 
   const double ratio = src_fps / target_fps;
   std::vector<int> out(static_cast<std::size_t>(count));
+  const auto last_idx = static_cast<std::int64_t>(num_frames - 1);
   for (int k = 0; k < count; ++k) {
-    const int idx = static_cast<int>(std::ceil((static_cast<double>(k) + 0.5) * ratio - 1e-10)) - 1;
-    out[static_cast<std::size_t>(k)] = std::clamp(idx, 0, num_frames - 1);
+    const double raw_idx = std::ceil((static_cast<double>(k) + 0.5) * ratio - 1e-10) - 1.0;
+    int idx = 0;
+    if (!std::isfinite(raw_idx) || raw_idx >= static_cast<double>(last_idx)) {
+      idx = num_frames - 1;
+    } else if (raw_idx > 0.0) {
+      idx = static_cast<int>(std::clamp(static_cast<std::int64_t>(raw_idx), std::int64_t{0}, last_idx));
+    }
+    out[static_cast<std::size_t>(k)] = idx;
   }
   return out;
 }
@@ -175,38 +186,49 @@ std::pair<int, int> smart_resize_video_pixels(int num_frames, int height, int wi
   if (!std::isfinite(min_pixels) || !std::isfinite(max_pixels) || min_pixels <= 0.0 || max_pixels < min_pixels) {
     throw std::invalid_argument("magi2::smart_resize_video_pixels: invalid pixel bounds");
   }
-  const int factor = patch_size * spatial_merge;
-  int h = height;
-  int w = width;
-  if (h < factor || w < factor) {
-    const double sc = std::max(static_cast<double>(factor) / static_cast<double>(h),
-                               static_cast<double>(factor) / static_cast<double>(w));
-    h = static_cast<int>(static_cast<double>(h) * sc);
-    w = static_cast<int>(static_cast<double>(w) * sc);
+  if (static_cast<double>(std::max(height, width)) / static_cast<double>(std::min(height, width)) > 200.0) {
+    throw std::invalid_argument("magi2::smart_resize_video_pixels: aspect ratio exceeds 200");
   }
-  if (static_cast<double>(std::max(h, w)) / static_cast<double>(std::min(h, w)) > 200.0) {
+  const std::int64_t factor64 = static_cast<std::int64_t>(patch_size) * static_cast<std::int64_t>(spatial_merge);
+  if (factor64 <= 0 || factor64 > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+    throw std::invalid_argument("magi2::smart_resize_video_pixels: patch_size * spatial_merge overflow");
+  }
+  const int factor = static_cast<int>(factor64);
+  auto checked_dim = [&](double val) -> int {
+    if (!std::isfinite(val) || val < static_cast<double>(factor) ||
+        val > static_cast<double>(std::numeric_limits<int>::max())) {
+      throw std::invalid_argument("magi2::smart_resize_video_pixels: resized dimension out of int range");
+    }
+    return static_cast<int>(val);
+  };
+
+  double h = static_cast<double>(height);
+  double w = static_cast<double>(width);
+  if (h < static_cast<double>(factor) || w < static_cast<double>(factor)) {
+    const double sc = std::max(static_cast<double>(factor) / h, static_cast<double>(factor) / w);
+    h = std::floor(h * sc);
+    w = std::floor(w * sc);
+  }
+  if (std::max(h, w) / std::min(h, w) > 200.0) {
     throw std::invalid_argument("magi2::smart_resize_video_pixels: aspect ratio exceeds 200");
   }
 
-  int h_bar = std::max(factor, static_cast<int>(std::nearbyint(static_cast<double>(h) / factor)) * factor);
-  int w_bar = std::max(factor, static_cast<int>(std::nearbyint(static_cast<double>(w) / factor)) * factor);
-  const int t_bar =
-      std::max(temporal_patch, static_cast<int>(std::nearbyint(static_cast<double>(num_frames) / temporal_patch)) *
-                                   temporal_patch);
+  double h_bar_d = std::max(static_cast<double>(factor), std::nearbyint(h / factor) * factor);
+  double w_bar_d = std::max(static_cast<double>(factor), std::nearbyint(w / factor) * factor);
+  const double t_bar_d = std::max(static_cast<double>(temporal_patch),
+                                  std::nearbyint(static_cast<double>(num_frames) / temporal_patch) * temporal_patch);
 
-  const double prod = static_cast<double>(t_bar) * static_cast<double>(h_bar) * static_cast<double>(w_bar);
+  const double prod = t_bar_d * h_bar_d * w_bar_d;
   if (prod > max_pixels) {
-    const double beta =
-        std::sqrt((static_cast<double>(num_frames) * static_cast<double>(h) * static_cast<double>(w)) / max_pixels);
-    h_bar = std::max(factor, static_cast<int>(std::floor(static_cast<double>(h) / beta / factor)) * factor);
-    w_bar = std::max(factor, static_cast<int>(std::floor(static_cast<double>(w) / beta / factor)) * factor);
+    const double beta = std::sqrt((static_cast<double>(num_frames) * h * w) / max_pixels);
+    h_bar_d = std::max(static_cast<double>(factor), std::floor(h / beta / factor) * factor);
+    w_bar_d = std::max(static_cast<double>(factor), std::floor(w / beta / factor) * factor);
   } else if (prod < min_pixels) {
-    const double beta =
-        std::sqrt(min_pixels / (static_cast<double>(num_frames) * static_cast<double>(h) * static_cast<double>(w)));
-    h_bar = static_cast<int>(std::ceil(static_cast<double>(h) * beta / factor)) * factor;
-    w_bar = static_cast<int>(std::ceil(static_cast<double>(w) * beta / factor)) * factor;
+    const double beta = std::sqrt(min_pixels / (static_cast<double>(num_frames) * h * w));
+    h_bar_d = std::ceil(h * beta / factor) * factor;
+    w_bar_d = std::ceil(w * beta / factor) * factor;
   }
-  return {h_bar, w_bar};
+  return {checked_dim(h_bar_d), checked_dim(w_bar_d)};
 }
 
 PreparedRefVideo prepare_reference_video(const std::uint8_t* frames_rgb, int num_frames, int width, int height,
@@ -254,16 +276,13 @@ PreparedQwenVideo prepare_qwen_video(const std::uint8_t* frames_rgb, int num_fra
     throw std::invalid_argument("magi2::prepare_qwen_video: duration must be positive and finite");
   }
   const double fps = std::min(k_qwen_video_fps, static_cast<double>(k_qwen_max_video_frames - 1) / seconds);
-  const int est_frames =
-      std::max(temporal_patch, std::min(k_qwen_max_video_frames, static_cast<int>(std::ceil(seconds * fps))));
-  const auto [dst_h, dst_w] =
-      smart_resize_video_pixels(est_frames, height, width, patch_size, temporal_patch, spatial_merge);
-
   std::vector<int> indices =
       sample_frame_indices(num_frames, src_fps, fps, k_max_ref_clip_seconds, k_qwen_max_video_frames);
   if (indices.size() == 1) indices.push_back(indices[0]);
 
   const int n_frames = static_cast<int>(indices.size());
+  const auto [dst_h, dst_w] = smart_resize_video_pixels(std::max(temporal_patch, n_frames), height, width, patch_size,
+                                                        temporal_patch, spatial_merge);
   const std::size_t src_frame_bytes = checked::mul(checked::mul(std::size_t(width), std::size_t(height)), std::size_t(3));
   const std::size_t dst_frame_bytes = checked::mul(checked::mul(std::size_t(dst_w), std::size_t(dst_h)), std::size_t(3));
 
@@ -304,9 +323,11 @@ PreparedRefAudio prepare_reference_audio(const float* pcm_interleaved, int sampl
     throw parse::ValidationError("magi2: reference audio requires non-empty mono or stereo PCM with sample_rate > 0",
                                  "audio");
   }
-  const int max_src =
-      std::max(1, static_cast<int>(std::ceil(k_max_ref_clip_seconds * static_cast<double>(sample_rate))));
-  const int capped_src = std::min(sample_frames, max_src);
+  const double max_src_d = std::ceil(k_max_ref_clip_seconds * static_cast<double>(sample_rate));
+  const int capped_src =
+      (!std::isfinite(max_src_d) || max_src_d >= static_cast<double>(sample_frames))
+          ? sample_frames
+          : static_cast<int>(std::min<std::int64_t>(sample_frames, std::max<std::int64_t>(1, static_cast<std::int64_t>(max_src_d))));
 
   std::vector<float> stereo_in(checked::mul(static_cast<std::size_t>(capped_src), std::size_t(2)));
   if (channels == 1) {

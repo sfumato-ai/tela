@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -436,7 +437,11 @@ TokenizedPrompt tokenize_prompt_impl(const seppia::text::Tokenizer& tokenizer, s
         const int mw = slot.grid_w / spatial_merge;
         const std::size_t frame_tokens = static_cast<std::size_t>(mh) * static_cast<std::size_t>(mw);
         for (std::size_t p = 0; p < slot.video_timestamps.size(); ++p) {
-          pending += std::format("<{:.1f} seconds>", static_cast<double>(slot.video_timestamps[p]));
+          const float ts = slot.video_timestamps[p];
+          if (!std::isfinite(ts) || ts < 0.0f) {
+            throw std::invalid_argument("magi2 prompt: video timestamp must be finite and >= 0");
+          }
+          pending += std::format("<{:.1f} seconds>", static_cast<double>(ts));
           flush_pending();
           out.ids.push_back(vision_start);
           out.vision_spans.push_back(VisionSpan{static_cast<int>(out.ids.size()), slot.grid_h, slot.grid_w, vid_idx,

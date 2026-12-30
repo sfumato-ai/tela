@@ -616,8 +616,8 @@ void test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(const fs::path&
       bad_vid.guide_fps = 0.0f;
       bad_vid.prompt = "hi";
       const std::string verr = check::error_of([&] { (void)pipe->render(bad_vid, stream, nullptr, nullptr); });
-      require(verr.find("invalid reference video") != std::string::npos || verr.find("--text-encoder") != std::string::npos,
-              "invalid video ref must fail fast before encode/sample, got: " + verr);
+      require(verr.find("invalid reference video") != std::string::npos,
+              "invalid video ref must fail fast with exact validation error before text encoder, got: " + verr);
 
       tela_inputs bad_aud{};
       float dummy_pcm[2] = {0.0f, 0.0f};
@@ -627,8 +627,8 @@ void test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(const fs::path&
       bad_aud.audio_channels = 2;
       bad_aud.prompt = "hi";
       const std::string aerr = check::error_of([&] { (void)pipe->render(bad_aud, stream, nullptr, nullptr); });
-      require(aerr.find("exceed limits") != std::string::npos || aerr.find("--text-encoder") != std::string::npos,
-              "too-short audio ref must fail fast before encode/sample, got: " + aerr);
+      require(aerr.find("exceed limits") != std::string::npos,
+              "too-short audio ref must fail fast with exact limit error before text encoder, got: " + aerr);
     }
 
     engine::Options bad_dev = good;
