@@ -272,6 +272,8 @@ void multiply(const seppia::gpu::Facts& facts, const __nv_bfloat16* x, int m, co
     case DensePath::int8_convrot: {
       TELA_CHECK(w.dense.data != nullptr && w.dense.scales != nullptr,
                  "linear::ext::multiply(int8_convrot): null weight or scale");
+      TELA_CHECK(kernels::is_aligned16(x) && kernels::is_aligned16(workspace),
+                 "linear::ext::multiply(int8_convrot): x and workspace must be 16-byte aligned");
       const Coded cx = int8::quantize(Input::plain, x, m, cols, workspace, stream);
       launch_int8_s8_gemm(cx, w.dense, y, stream);
       return;

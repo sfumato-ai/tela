@@ -59,8 +59,6 @@ static_assert(std::is_trivially_copyable_v<Weight>);
 
 std::size_t workspace_bytes(int m, const Weight& w) noexcept;
 
-void dequantize_bf16(const Weight& w, __nv_bfloat16* out, cudaStream_t stream);
-
 void multiply(const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y, void* workspace,
               std::size_t workspace_bytes, cudaStream_t stream);
 

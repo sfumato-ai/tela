@@ -1,7 +1,6 @@
 {
-  "note": "Pre-existing uncalled CUDA kernels in libtela_kernels.a / libtela_qwen3vl.a / tela_w4a4 (shrinking ratchet: new dead kernels fail CI, and wired/removed kernels must be pruned).",
+  "note": "Pre-existing uncalled CUDA kernels and 0-diff vendored seppia sibling kernels (shrinking ratchet: new dead kernels fail CI, and wired/removed kernels must be pruned).",
   "allow": {
-    "libtela_kernels.a:gqa_prefill.cu.o:dense_tc_kernel": "pre-existing LLM/GQA prefill kernel",
     "libtela_kernels.a:int8_groupwise.cu.o:grouped_gemm_16x64_kernel": "pre-existing MoE/groupwise INT8 kernel",
     "libtela_kernels.a:int8_groupwise.cu.o:grouped_gemm_k64_kernel": "pre-existing MoE/groupwise INT8 kernel",
     "libtela_kernels.a:int8_groupwise.cu.o:quantize_groups_kernel": "pre-existing MoE/groupwise INT8 kernel",
@@ -9,12 +8,32 @@
     "libtela_kernels.a:route.cu.o:combine_scalar_kernel": "pre-existing MoE route kernel",
     "libtela_kernels.a:route.cu.o:combine_vec_kernel": "pre-existing MoE route kernel",
     "libtela_kernels.a:route.cu.o:generic_scatter_kernel": "pre-existing MoE route kernel",
-    "libtela_kernels.a:route.cu.o:sigmoid_topk_kernel": "pre-existing MoE route kernel",
     "libtela_kernels.a:route.cu.o:smem_scatter_kernel": "pre-existing MoE route kernel",
     "libtela_kernels.a:w4a8_signmag.cu.o:quantize_rows_kernel": "pre-existing W4A8 sign-magnitude kernel",
     "libtela_kernels.a:w4a8_signmag.cu.o:signmag_gemm_kernel": "pre-existing W4A8 sign-magnitude kernel",
     "libtela_kernels.a:wgemm.cu.o:bf16_grouped_kernel": "pre-existing MoE grouped GEMM kernel",
     "libtela_kernels.a:wgemm.cu.o:quantize_grouped_tile_kernel": "pre-existing MoE grouped GEMM kernel",
-    "libtela_kernels.a:wgemm.cu.o:signmag_grouped_kernel": "pre-existing MoE grouped GEMM kernel"
+    "libtela_kernels.a:wgemm.cu.o:signmag_grouped_kernel": "pre-existing MoE grouped GEMM kernel",
+    "libtela_seppia_kernels.a:dequant.cu.o:dequant_tile_8bit_rows_kernel": "0-diff upstream seppia sibling kernel in dequant.cu",
+    "libtela_seppia_kernels.a:dequant.cu.o:fp8_rows_kernel": "0-diff upstream seppia sibling kernel in dequant.cu",
+    "libtela_seppia_kernels.a:dequant.cu.o:int8_rows_kernel": "0-diff upstream seppia sibling kernel in dequant.cu",
+    "libtela_seppia_kernels.a:dequant.cu.o:pack_bf16_to_q8_0_kernel": "0-diff upstream seppia sibling kernel in dequant.cu",
+    "libtela_seppia_kernels.a:dequant.cu.o:pack_dense_to_q4_0_kernel": "0-diff upstream seppia sibling kernel in dequant.cu",
+    "libtela_seppia_kernels.a:dequant.cu.o:split_q8_0_kernel": "0-diff upstream seppia sibling kernel in dequant.cu",
+    "libtela_seppia_kernels.a:dequant.cu.o:unpack_int8_linear_kernel": "0-diff upstream seppia sibling kernel in dequant.cu",
+    "libtela_seppia_kernels.a:dequant.cu.o:unpack_int8_mapped_kernel": "0-diff upstream seppia sibling kernel in dequant.cu",
+    "libtela_seppia_kernels.a:exl3_dense.cu.o:exl3_quant_to_split_q8_0_kernel": "0-diff upstream seppia sibling kernel in exl3_dense.cu",
+    "libtela_seppia_kernels.a:exl3_dense.cu.o:exl3_repack_strips_batched_kernel": "0-diff upstream seppia sibling kernel in exl3_dense.cu",
+    "libtela_seppia_kernels.a:exl3_dense.cu.o:exl3_repack_strips_kernel": "0-diff upstream seppia sibling kernel in exl3_dense.cu",
+    "libtela_seppia_kernels.a:norm_gated.cu.o:gdn_out_norm_token_kernel": "0-diff upstream seppia sibling kernel in norm_gated.cu",
+    "libtela_seppia_kernels.a:prefill.cu.o:prefill_chunk32_kernel": "0-diff upstream seppia sibling kernel in prefill.cu",
+    "libtela_seppia_kernels.a:repack.cu.o:repack_s8tc_inplace_kernel": "0-diff upstream seppia sibling kernel in repack.cu",
+    "libtela_seppia_kernels.a:repack.cu.o:repack_s8tc_wide_inplace_kernel": "0-diff upstream seppia sibling kernel in repack.cu",
+    "libtela_seppia_kernels.a:route.cu.o:topk_generic_kernel": "0-diff upstream seppia sibling kernel in route.cu",
+    "libtela_seppia_kernels.a:route.cu.o:topk_kernel": "0-diff upstream seppia sibling kernel in route.cu",
+    "libtela_seppia_kernels.a:wgemm_mxfp4_120a.cu.o:wgemm_mxfp4_w4a8_120a_kernel": "0-diff upstream seppia sibling kernel in wgemm_mxfp4_120a.cu",
+    "libtela_wan_vae.a:ops.cu.o:dup_up_3d_kernel": "pre-existing LightVAE decoder kernel in libtela_wan_vae.a",
+    "libtela_wan_vae.a:ops.cu.o:dup_up_half_c_2x2_vec8_kernel": "pre-existing LightVAE decoder kernel in libtela_wan_vae.a",
+    "libtela_wan_vae.a:ops.cu.o:dup_up_same_c_2x2_vec8_kernel": "pre-existing LightVAE decoder kernel in libtela_wan_vae.a"
   }
 }

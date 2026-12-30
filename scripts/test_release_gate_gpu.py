@@ -57,6 +57,15 @@ class ReleaseGateGpuTest(unittest.TestCase):
             "pika_lora": self.tmp / "pika_ref2va.safetensors",
             "realism_lora": self.tmp / "realism_slider.safetensors",
             "turbo8_lora": self.tmp / "fl2v_turbo_8step.safetensors",
+            "magi2_ckpt": self.tmp / "magi2_w4a8.safetensors.index.json",
+            "magi2_ckpt_exl3": self.tmp / "magi2_exl3.safetensors.index.json",
+            "magi2_text_encoder": self.tmp / "qwen3.5_27b_w4a8_int.safetensors",
+            "magi2_turbo_vae": self.tmp / "turbovaed.safetensors",
+            "magi2_video_vae": self.tmp / "wan_vae.safetensors",
+            "magi2_audio_vae": self.tmp / "ear_vae.safetensors",
+            "magi2_audio_stats": self.tmp / "audio_latent_stats.json",
+            "magi2_dmd2_lora": self.tmp / "magi2_dmd2_v4.safetensors",
+            "prompt_magi2_cara": self.tmp / "10_magi2_cara.txt",
         }
         if create_files:
             for p in slots.values():
@@ -552,6 +561,42 @@ class ReleaseGateGpuTest(unittest.TestCase):
         ):
             flat_info = rg.probe_media_integrity(fake_mp4, expected_frames=73, fps=24.0, audio_mode="forced")
         self.assertTrue(any("laplacian_energy" in f and "<= 0.0" in f for f in flat_info["failures"]), flat_info["failures"])
+
+        # MAGI-2 44.1 kHz stereo audio rate/channel validation in probe_media_integrity.
+        v_magi = json.dumps({
+            "streams": [{"nb_read_frames": "126", "duration": "5.04", "codec_name": "h264", "width": 16, "height": 16}]
+        })
+        a_44k_stereo = json.dumps({"streams": [{"duration": "5.04", "codec_name": "aac", "sample_rate": "44100", "channels": 2}]})
+        a_32k_mono = json.dumps({"streams": [{"duration": "5.04", "codec_name": "aac", "sample_rate": "32000", "channels": 1}]})
+        good_rgb = bytes([(i * 37) % 256 for i in range(16 * 16 * 3)])
+        with mock.patch.object(rg.shutil, "which", return_value="/usr/bin/ffprobe"), mock.patch.object(
+            rg.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 0, stdout=(a_44k_stereo if "a:0" in cmd else v_magi), stderr=""
+            )
+        ), mock.patch.object(rg, "_decode_first_frame_rgb24", return_value=(good_rgb, 16, 16)), mock.patch.object(
+            rg, "extract_audio_pcm_32k", return_value=[0.1 * math.sin(2.0 * math.pi * 223.0 * i / 32000) for i in range(16000)]
+        ):
+            ok_magi = rg.probe_media_integrity(
+                fake_mp4, expected_frames=126, fps=25.0, audio_mode="generate",
+                expected_audio_rate=44100, expected_audio_channels=2,
+            )
+        self.assertEqual(ok_magi["failures"], [])
+        self.assertEqual(ok_magi["audio_sample_rate"], 44100)
+        self.assertEqual(ok_magi["audio_channels"], 2)
+
+        with mock.patch.object(rg.shutil, "which", return_value="/usr/bin/ffprobe"), mock.patch.object(
+            rg.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 0, stdout=(a_32k_mono if "a:0" in cmd else v_magi), stderr=""
+            )
+        ), mock.patch.object(rg, "_decode_first_frame_rgb24", return_value=(good_rgb, 16, 16)), mock.patch.object(
+            rg, "extract_audio_pcm_32k", return_value=[0.1 * math.sin(2.0 * math.pi * 223.0 * i / 32000) for i in range(16000)]
+        ):
+            bad_magi = rg.probe_media_integrity(
+                fake_mp4, expected_frames=126, fps=25.0, audio_mode="generate",
+                expected_audio_rate=44100, expected_audio_channels=2,
+            )
+        self.assertTrue(any("audio_sample_rate=32000 != expected_audio_rate=44100" in f for f in bad_magi["failures"]))
+        self.assertTrue(any("audio_channels=1 != expected_audio_channels=2" in f for f in bad_magi["failures"]))
 
         floor_fails = rg.evaluate_case_floors("c1", {"noise_floor": {"laplacian_energy": 0.0}})
         self.assertTrue(any("laplacian_energy" in f for f in floor_fails), floor_fails)

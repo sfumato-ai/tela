@@ -72,9 +72,11 @@ struct FamilyExtras {
   bool has_explicit_fps = false;
   bool has_explicit_seconds = false;
   bool enable_tier1 = true;
+  bool spark = false;
+  float spark_topk = 0.25f;
 };
 
-constexpr std::array<engine::OptionDef, 12> k_family_options = {{
+constexpr std::array<engine::OptionDef, 14> k_family_options = {{
     {"video_vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
     {"turbo_vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
     {"audio_vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
@@ -87,6 +89,8 @@ constexpr std::array<engine::OptionDef, 12> k_family_options = {{
     {"resolution", engine::OptionKind::text, engine::HttpMode::allow},
     {"aspect_ratio", engine::OptionKind::text, engine::HttpMode::allow},
     {"tier1", engine::OptionKind::flag, engine::HttpMode::allow},
+    {"spark", engine::OptionKind::flag, engine::HttpMode::allow},
+    {"spark-topk", engine::OptionKind::number, engine::HttpMode::allow},
 }};
 
 FamilyExtras parse_extras(const engine::Options& opts) {
@@ -122,9 +126,16 @@ FamilyExtras parse_extras(const engine::Options& opts) {
       ex.aspect_ratio = std::string(val);
     } else if (key == "tier1") {
       ex.enable_tier1 = parse::toggle("tier1", val);
+    } else if (key == "spark") {
+      ex.spark = parse::toggle("spark", val);
+    } else if (key == "spark-topk" || key == "spark_topk") {
+      ex.spark_topk = parse::number<float>("spark-topk", val, val);
     } else {
       throw parse::ValidationError("magi2: unknown option '" + key + "'", key);
     }
+  }
+  if (!std::isfinite(ex.spark_topk) || ex.spark_topk <= 0.0f || ex.spark_topk > 1.0f) {
+    throw parse::ValidationError("magi2: spark-topk must be in (0, 1]", "spark-topk");
   }
   if (!std::isfinite(ex.shift) || ex.shift <= 0.0f) {
     throw parse::ValidationError("magi2: shift must be positive and finite", "shift");
@@ -612,7 +623,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       }
     };
 
-    dit_.prepare_workspace(total_rows, total_rows, sizes);
+    dit_.prepare_workspace(total_rows, total_rows, sizes, extras_.spark);
     const Schedule sched = dual_shift_steps(req.steps, req.shift, req.audio_shift);
     std::vector<float> raw_t_h(static_cast<std::size_t>(total_rows), 0.0f);
     std::vector<double> step_ms;
@@ -632,6 +643,8 @@ class Magi2Pipeline final : public engine::Pipeline {
     fwd.valid_rows = total_rows;
     fwd.sizes = sizes;
     fwd.fps_mode = (req.fps == 25.0f) ? 25 : 12;
+    fwd.spark_enabled = extras_.spark;
+    fwd.spark_topk = extras_.spark_topk;
 
     for (int step = 0; step < req.steps; ++step) {
       throw_if_cancelled(cancel_flag_);

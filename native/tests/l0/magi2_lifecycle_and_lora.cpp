@@ -697,6 +697,49 @@ void test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(const fs::path&
   std::printf("PASS scenario 5, 6 & 7: cancel unwind + Tier-2 fallback + strict-fastpath + residency parity\n");
 }
 
+void test_scenario8_spark_gqa_in_dit(const fs::path& base_ckpt, const Config& cfg, const gpu::Profile& prof,
+                                     cudaStream_t stream) {
+  // 192 video tokens (3 tiles >= 2) + 16 audio + 16 text = 224 valid tokens.
+  DevInputs in = make_dev_inputs(cfg, 3, 8, 8, 16, 16, 0, stream);
+  Dit dit;
+  WeightLoadOptions lo{};
+  lo.vram_budget_bytes = std::size_t(1024) << 20;
+  dit.load(base_ckpt, lo, prof, stream);
+  dit.set_cuda_graph(plan::CudaGraph::on);
+
+  ForwardInput dense_in = in.view(0.6f);
+  dense_in.spark_enabled = false;
+  dit.forward(dense_in, stream);
+  const auto [dense_v, dense_a] = download_outputs(in, cfg, stream);
+  const int caps_after_dense = dit.graph_captures();
+
+  ForwardInput spark_in = in.view(0.6f);
+  spark_in.spark_enabled = true;
+  spark_in.spark_topk = 0.5f;
+  dit.forward(spark_in, stream);
+  const auto [spark_v, spark_a] = download_outputs(in, cfg, stream);
+  require(dit.graph_captures() == caps_after_dense + 1, "spark_enabled=true must capture a distinct graph");
+
+  // Second Spark call must replay the captured CUDA Graph bit-identically.
+  const int replays_before = dit.graph_replays();
+  dit.forward(spark_in, stream);
+  const auto [spark_v2, spark_a2] = download_outputs(in, cfg, stream);
+  require(dit.graph_replays() == replays_before + 1, "second Spark forward must replay CUDA Graph");
+  require(spark_v == spark_v2 && spark_a == spark_a2, "Spark graph replay must be bit-exact");
+
+  const double v_err = rel_l2(spark_v, dense_v);
+  const double a_err = rel_l2(spark_a, dense_a);
+  require(v_err < 0.25 && a_err < 0.25,
+          "Spark GQA in Dit must track dense GQA closely (v_err=" + std::to_string(v_err) +
+              ", a_err=" + std::to_string(a_err) + ")");
+
+  dit.free_vram(stream);
+  require(dit.vram_bytes() == 0u, "Spark Dit free_vram must release spark_perm_arena_ and all VRAM");
+  dit.release_all();
+  std::printf("PASS scenario 8: Spark GQA inside Dit (v_rel_l2=%.4f, a_rel_l2=%.4f, graph capture+replay, 0 leak)\n",
+              v_err, a_err);
+}
+
 void run_parity_dump(const fs::path& dir) {
   CUDA_CHECK(cudaSetDevice(0));
   gpu::Stream stream(true);
@@ -826,5 +869,6 @@ int main(int argc, char** argv) {
     test_scenario1_and_2_lora_and_graph_key(base_ckpt, fused_ckpt, lora_path, cfg, prof_int8, stream);
     test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(base_ckpt, tmp.dir, prof, stream);
     test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(base_ckpt, cfg, prof, stream);
+    test_scenario8_spark_gqa_in_dit(base_ckpt, cfg, prof, stream);
   });
 }

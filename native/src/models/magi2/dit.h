@@ -44,6 +44,7 @@ struct ForwardInput {
   int fps_mode = 0;
   float sigma = 1.0f;
   bool spark_enabled = false;
+  float spark_topk = 0.25f;
 };
 
 struct GraphKey {
@@ -61,6 +62,8 @@ struct GraphKey {
   std::uintptr_t sigma_slot_ptr = 0;
   std::uintptr_t sinks_ptr = 0;
   bool spark_enabled = false;
+  float spark_topk = 0.0f;
+  std::uintptr_t spark_perm_ptr = 0;
   std::uint64_t tier_layout_hash = 0;
   std::uintptr_t video_in_ptr = 0;
   std::uintptr_t audio_in_ptr = 0;
@@ -98,8 +101,9 @@ class Dit {
   void release_vram(cudaStream_t stream) noexcept;
   void release_all() noexcept;
 
-  std::size_t scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes) const;
-  void prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes);
+  std::size_t scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
+                            bool spark_enabled = false) const;
+  void prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false);
   void forward(const ForwardInput& in, cudaStream_t stream);
 
   bool is_loaded() const noexcept { return loaded_; }
@@ -123,6 +127,7 @@ class Dit {
 
   void clear_graph() noexcept;
   void ensure_sigma_slot();
+  void ensure_spark_perm(int sparse_rows, cudaStream_t stream);
   GraphKey make_graph_key(const ForwardInput& in, cudaStream_t stream) const noexcept;
   void execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream) const;
 
@@ -134,12 +139,15 @@ class Dit {
   seppia::kernels::moe::LaunchConfig moe_cfg_{};
   attn::Device attn_dev_{};
   attn::Path attn_path_ = attn::Path::mma_int8;
+  attn::Path spark_path_ = attn::Path::mma_int8;
   plan::CudaGraph cuda_graph_mode_ = plan::CudaGraph::auto_;
 
   Arena scratch_arena_;
   Arena ring_arena_;
   Arena lora_arena_;
   Arena sigma_arena_;
+  Arena spark_perm_arena_;
+  int spark_perm_rows_ = 0;
   std::vector<LayerLoras> layer_loras_;
   std::uint64_t lora_generation_ = 0;
 

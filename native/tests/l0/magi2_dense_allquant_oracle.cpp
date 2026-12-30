@@ -204,21 +204,6 @@ DenseQuantBuf build_case(DenseCaseKind kind, Rng& rng, int n, int k, cudaStream_
   return {};
 }
 
-void test_asym_w4a8_dequant_oracle(Rng& rng, cudaStream_t stream) {
-  constexpr int n = 128;
-  constexpr int k = 512;
-  const DenseQuantBuf buf = make_dense_asym_w4a8(rng, n, k, 256);
-  auto out_d = DeviceArray<__nv_bfloat16>::guarded(sz(n, k));
-  out_d.poison_nan(stream);
-  linear::asym_w4a8::dequantize_bf16(buf.weight.asym, out_d.get(), stream);
-  gpu::sync_download(stream);
-  out_d.check_guards("asym_w4a8_dequantize_bf16");
-  const std::vector<__nv_bfloat16> got = out_d.download();
-  const double err = rel_l2(got, buf.dequant_f64);
-  std::printf("  [PASS] asym_w4a8::dequantize_bf16 %dx%d rel_l2=%.6f\n", n, k, err);
-  require(err <= 4e-3, "asym_w4a8::dequantize_bf16 rel_l2=" + std::to_string(err));
-}
-
 void run_dense_case(const seppia::gpu::Facts& sf, Rng& rng, DenseCaseKind kind, int n, int k,
                     std::span<const int> m_list, int max_oracle_rows, bool check_graph_and_mutation,
                     cudaStream_t stream) {
@@ -331,7 +316,6 @@ int main() {
     const seppia::gpu::Facts sf = to_seppia_facts(gpu::read(0));
     Rng rng(0xD345E011ULL);
     test_router_and_guards(sf, stream);
-    test_asym_w4a8_dequant_oracle(rng, stream);
     test_dense_matrix(sf, rng, stream);
     // Steady-state VramScope after one-time CUDA/cuBLASLt/sanitizer module shadow init.
     VramScope vram;

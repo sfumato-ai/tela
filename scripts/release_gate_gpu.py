@@ -111,6 +111,8 @@ def _spec(
     expected_frames: int | None = None,
     fps: float = 24.0,
     audio_mode: str = "forced",
+    expected_audio_rate: int | None = None,
+    expected_audio_channels: int | None = None,
     ram_cap_mode: str = "none",
 ) -> dict[str, Any]:
     return {
@@ -138,6 +140,8 @@ def _spec(
         "expected_frames": expected_frames,
         "fps": fps,
         "audio_mode": audio_mode,
+        "expected_audio_rate": expected_audio_rate,
+        "expected_audio_channels": expected_audio_channels,
         "ram_cap_mode": ram_cap_mode,
         "params": {
             "model_family": family,
@@ -414,6 +418,48 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         opt_args=(("pika_lora", ("--lora", "{pika_lora}:1.0")),),
         quant="dit=int8,text=int8", lora_mode="fold", spark="on", decode_mode="serve_soak",
         serve_soak=True, expected_frames=73, audio_mode="forced",
+    ),
+    # --- MAGI-2 (482B Audio-Video DiT, 44.1 kHz Stereo) ---
+    _spec(
+        "magi2_cara_i2v_540p_w4a8", family="magi2", tiers=("release",),
+        scene="Scene 10 · MAGI-2 · Cara Bed Whisper (I2V 540p 9:16 25fps, seed 42)",
+        required_slots=(
+            "magi2_ckpt", "magi2_text_encoder", "magi2_turbo_vae", "magi2_video_vae",
+            "magi2_audio_vae", "magi2_audio_stats", "cara_face", "prompt_magi2_cara",
+        ),
+        optional_slots=("magi2_dmd2_lora",),
+        args=(
+            "--checkpoint", "{magi2_ckpt}", "--text-encoder", "{magi2_text_encoder}",
+            "--turbo_vae", "{magi2_turbo_vae}", "--video_vae", "{magi2_video_vae}",
+            "--audio_vae", "{magi2_audio_vae}", "--audio_latent_stats", "{magi2_audio_stats}",
+            "--ref", "{cara_face}", "--prompt", "@{prompt_magi2_cara}",
+            "--resolution", "540p", "--aspect_ratio", "9:16", "--seconds", "5.0", "--fps", "25",
+            "--spark", "on", "--seed", "42",
+        ),
+        opt_args=(("magi2_dmd2_lora", ("--lora", "{magi2_dmd2_lora}:1.0:branch")),),
+        quant="dit=asym_w4a8_int8,text=asym_w4a8_int8", lora_mode="branch", spark="on",
+        min_vram_gib=24, resident_min_vram_gib=24, min_ram_gib=64,
+        expected_frames=126, fps=25.0, audio_mode="generate",
+        expected_audio_rate=44100, expected_audio_channels=2,
+    ),
+    _spec(
+        "magi2_cara_t2v_540p_exl3", family="magi2", tiers=("release",),
+        scene="Scene 10 · MAGI-2 · Cara Bed Whisper (T2V 540p 9:16 12.5fps EXL3, seed 42)",
+        required_slots=(
+            "magi2_ckpt_exl3", "magi2_text_encoder", "magi2_turbo_vae",
+            "magi2_audio_vae", "magi2_audio_stats", "prompt_magi2_cara",
+        ),
+        args=(
+            "--checkpoint", "{magi2_ckpt_exl3}", "--text-encoder", "{magi2_text_encoder}",
+            "--turbo_vae", "{magi2_turbo_vae}", "--audio_vae", "{magi2_audio_vae}",
+            "--audio_latent_stats", "{magi2_audio_stats}", "--prompt", "@{prompt_magi2_cara}",
+            "--resolution", "540p", "--aspect_ratio", "9:16", "--seconds", "5.0", "--fps", "12.5",
+            "--spark", "on", "--seed", "42",
+        ),
+        quant="dit=exl3,text=q4_k", lora_mode="none", spark="on",
+        min_vram_gib=24, resident_min_vram_gib=24, min_ram_gib=64,
+        expected_frames=65, fps=12.5, audio_mode="generate",
+        expected_audio_rate=44100, expected_audio_channels=2,
     ),
 )
 
@@ -900,6 +946,8 @@ def probe_media_integrity(
     expected_frames: int | None = None,
     fps: float = 24.0,
     audio_mode: str = "forced",
+    expected_audio_rate: int | None = None,
+    expected_audio_channels: int | None = None,
 ) -> dict[str, Any]:
     """Audit decoded video/audio container using ffprobe `-count_frames` (NEVER `nb_frames`)."""
     ffprobe = shutil.which("ffprobe")
@@ -927,17 +975,25 @@ def probe_media_integrity(
     height = int(vs.get("height") or 0)
 
     a_dur: float | None = None
+    a_rate: int | None = None
+    a_channels: int | None = None
     a_proc = subprocess.run(
         [
             ffprobe, "-v", "error", "-select_streams", "a:0",
-            "-show_entries", "stream=duration,codec_name", "-of", "json", str(media_path),
+            "-show_entries", "stream=duration,codec_name,sample_rate,channels", "-of", "json", str(media_path),
         ],
         capture_output=True, text=True, timeout=30.0, check=False,
     )
     if a_proc.returncode == 0:
         a_streams = (json.loads(a_proc.stdout) or {}).get("streams") or []
-        if a_streams and a_streams[0].get("duration") not in (None, "N/A", ""):
-            a_dur = float(a_streams[0]["duration"])
+        if a_streams:
+            ast = a_streams[0]
+            if ast.get("duration") not in (None, "N/A", ""):
+                a_dur = float(ast["duration"])
+            if str(ast.get("sample_rate", "")).isdigit():
+                a_rate = int(ast["sample_rate"])
+            if str(ast.get("channels", "")).isdigit():
+                a_channels = int(ast["channels"])
 
     failures: list[str] = []
     if expected_frames is not None:
@@ -952,12 +1008,18 @@ def probe_media_integrity(
             failures.append(f"missing audio stream for audio_mode={audio_mode}")
         elif v_dur is not None and a_dur > v_dur + 0.05:
             failures.append(f"audio_duration_s={a_dur:.3f} > video_duration_s+0.05 ({v_dur + 0.05:.3f})")
+        if expected_audio_rate is not None and a_rate != expected_audio_rate:
+            failures.append(f"audio_sample_rate={a_rate} != expected_audio_rate={expected_audio_rate}")
+        if expected_audio_channels is not None and a_channels != expected_audio_channels:
+            failures.append(f"audio_channels={a_channels} != expected_audio_channels={expected_audio_channels}")
 
     out: dict[str, Any] = {
         "probed": True,
         "actual_nb_read_frames": nb_read,
         "video_duration_s": round(v_dur, 4) if v_dur is not None else None,
         "audio_duration_s": round(a_dur, 4) if a_dur is not None else None,
+        "audio_sample_rate": a_rate,
+        "audio_channels": a_channels,
         "resolved_codec": resolved_codec,
         "width": width,
         "height": height,
@@ -2110,6 +2172,8 @@ def run_case(
             expected_frames=_resolve_expected_frames(spec, manifest),
             fps=float(spec.get("fps", 24.0)),
             audio_mode=str(spec.get("audio_mode", "none")),
+            expected_audio_rate=spec.get("expected_audio_rate"),
+            expected_audio_channels=spec.get("expected_audio_channels"),
         )
         base["actual_nb_read_frames"] = media_info.get("actual_nb_read_frames")
         base["video_duration_s"] = media_info.get("video_duration_s")

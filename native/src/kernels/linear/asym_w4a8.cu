@@ -20,29 +20,6 @@ constexpr int k_bk = 32;
 constexpr int k_warps = 4;
 constexpr int k_threads = k_warps * 32;
 
-__global__ void __launch_bounds__(256)
-dequant_bf16_kernel(const std::uint8_t* __restrict__ codes, const float* __restrict__ codebook,
-                    const float* __restrict__ s_channel, const std::uint8_t* __restrict__ s_rel,
-                    __nv_bfloat16* __restrict__ out, int rows, int cols, int group_size) {
-  __shared__ float sh_cb[k_codebook_size];
-  if (threadIdx.x < k_codebook_size) sh_cb[threadIdx.x] = codebook[threadIdx.x];
-  __syncthreads();
-
-  const std::int64_t g16 = static_cast<std::int64_t>(blockIdx.x) * 256 + threadIdx.x;
-  const int g16_per_row = cols >> 4;
-  const std::int64_t total_g16 = static_cast<std::int64_t>(rows) * g16_per_row;
-  if (g16 >= total_g16) return;
-
-  const int r = static_cast<int>(g16 / g16_per_row);
-  const int c16 = static_cast<int>(g16 - static_cast<std::int64_t>(r) * g16_per_row);
-  const int k0 = c16 << 4;
-  const int s_rel_cols = cols / group_size;
-  const float sr = decode_e4m3fn_f32(s_rel[static_cast<std::size_t>(r) * s_rel_cols + k0 / group_size]);
-  const uint2 raw = *reinterpret_cast<const uint2*>(codes + static_cast<std::size_t>(r) * (cols >> 1) + (k0 >> 1));
-  auto* dst = reinterpret_cast<uint4*>(out + static_cast<std::size_t>(r) * cols + k0);
-  unpack_group16_pack<false, true>(raw, sh_cb, sr, dst[0], dst[1], s_channel[r]);
-}
-
 template <int kTm>
 __global__ void __launch_bounds__(k_threads, 2)
 asym_w4a8_gemm_kernel(const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
@@ -208,17 +185,6 @@ std::size_t workspace_bytes(int m, const Weight& w) noexcept {
   if (m <= 0 || w.cols <= 0 || w.convrot_groupsize == 0) return 0;
   return tela::round_up(static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols) * sizeof(__nv_bfloat16),
                         std::size_t{256});
-}
-
-void dequantize_bf16(const Weight& w, __nv_bfloat16* out, cudaStream_t stream) {
-  validate_weight(w, "asym_w4a8::dequantize_bf16");
-  TELA_CHECK(out != nullptr && kernels::is_aligned16(out),
-             "asym_w4a8::dequantize_bf16: out must be non-null and 16-byte aligned");
-  const std::int64_t total_g16 = static_cast<std::int64_t>(w.rows) * (w.cols >> 4);
-  const unsigned grid = static_cast<unsigned>(tela::div_up(total_g16, std::int64_t{256}));
-  dequant_bf16_kernel<<<grid, 256, 0, stream>>>(w.codes, w.codebook, w.s_channel, w.s_rel, out, w.rows, w.cols,
-                                                w.group_size);
-  CUDA_CHECK(cudaGetLastError());
 }
 
 void multiply(const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y, void* workspace,

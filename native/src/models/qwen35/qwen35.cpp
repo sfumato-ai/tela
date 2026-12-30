@@ -11,6 +11,7 @@
 #include "core/perf.h"
 #include "core/ring.h"
 #include "gpu/profile.h"
+#include "gpu/seppia.h"
 #include "kernels/attn/gqa_prefill.h"
 #include "kernels/flash/flash.h"
 #include "kernels/linear/ext.h"
@@ -42,25 +43,6 @@ namespace sw = seppia::weights;
 namespace sgd = seppia::kernels::gdn;
 namespace sdn = seppia::kernels::dense;
 namespace fs = std::filesystem;
-
-seppia::gpu::Facts to_seppia_facts(const gpu::Facts& f) noexcept {
-  seppia::gpu::Facts out{};
-  out.cc_major = f.cc / 10;
-  out.cc_minor = f.cc % 10;
-  out.sms = f.sms;
-  out.l2_bytes = f.l2;
-  out.persisting_l2_max_bytes = f.persisting_l2_max;
-  out.smem_per_sm_bytes = static_cast<int>(f.smem_per_sm);
-  out.smem_block_optin_bytes = static_cast<int>(f.smem);
-  out.vram_bytes = f.vram;
-  out.has_fp8 = f.has_fp8;
-  out.has_block_scaled_mma = f.has_fp4;
-  out.has_pdl = (f.cc >= 90);
-  out.has_clusters = (f.cc >= 90);
-  out.is_unified_memory = f.is_integrated;
-  out.is_wddm = f.is_wddm;
-  return out;
-}
 
 bool has_weight(const linear::ext::Weight& w) noexcept {
   return w.is_asym_w4a8 ? (w.asym.codes != nullptr) : (w.dense.data != nullptr);
@@ -133,7 +115,7 @@ struct Encoder::Impl {
         vram_budget_bytes(budget) {
     gpu::DeviceGuard dg(device);
     facts = gpu::read(device);
-    seppia_facts = to_seppia_facts(facts);
+    seppia_facts = gpu::to_seppia_facts(facts);
   }
 
   ~Impl() noexcept { evict(); }

@@ -421,8 +421,6 @@ add_library(tela_seppia_kernels STATIC
   third_party/seppia/kernels/dense/q8_tc_gemm.cu
   third_party/seppia/kernels/dense/exl3_dense.cu
   src/kernels/linear/ext_seppia.cpp
-  third_party/seppia/kernels/gdn/conv1d.cu
-  third_party/seppia/kernels/gdn/gates_strided.cu
   third_party/seppia/kernels/gdn/norm_gated.cu
   third_party/seppia/kernels/gdn/prefill.cu
 )

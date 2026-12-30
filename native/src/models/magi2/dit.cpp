@@ -5,6 +5,8 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "core/ring.h"
+#include "gpu/seppia.h"
+#include "kernels/attn/phases.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.h"
 #include "kernels/linear/ext.h"
@@ -35,36 +37,32 @@ constexpr std::size_t k_align = 256u;
 constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 constexpr float k_rms_eps = 1e-6f;
 
-seppia::gpu::Facts to_seppia_facts(const gpu::Facts& f) noexcept {
-  seppia::gpu::Facts out{};
-  out.cc_major = f.cc / 10;
-  out.cc_minor = f.cc % 10;
-  out.sms = f.sms;
-  out.smem_per_sm_bytes = static_cast<int>(f.smem_per_sm);
-  out.smem_block_optin_bytes = static_cast<int>(f.smem);
-  out.l2_bytes = f.l2;
-  out.vram_bytes = f.vram;
-  out.has_fp8 = f.has_fp8;
-  out.has_block_scaled_mma = f.has_fp4;
-  out.has_pdl = f.cc >= 90;
-  return out;
-}
-
-smoe::LaunchConfig to_moe_config(const gpu::Facts& f) noexcept {
-  smoe::LaunchConfig cfg{};
-  cfg.cc = f.cc;
-  cfg.sms = f.sms;
-  cfg.smem_block_optin_bytes = static_cast<int>(f.smem);
-  cfg.has_fp8 = f.has_fp8;
-  cfg.has_clusters = false;
-  cfg.pdl = f.cc >= 90;
-  cfg.l2_evict_first = false;
-  cfg.block_scaled_mma = f.has_fp4;
-  cfg.split_down = true;
-  return cfg;
-}
-
 attn::Device to_attn_device(const gpu::Facts& f) noexcept { return gpu::device(f); }
+
+int spark_sparse_rows(int valid, std::array<int, 3> sizes) noexcept {
+  return (sizes[0] >= 2 * attn::tile && sizes[0] <= valid) ? sizes[0] : valid;
+}
+
+std::optional<attn::Path> resolve_spark_path(const attn::Device& dev, attn::Path preferred, int valid, int q_heads,
+                                             int kv_heads, bool has_sinks) noexcept {
+  if (valid < 2 * attn::tile || valid > attn::k_spark_max_rows || q_heads <= 0 || kv_heads <= 0 ||
+      (q_heads % kv_heads) != 0) {
+    return std::nullopt;
+  }
+  static constexpr float k_probe_sink = 0.0f;
+  attn::Args probe{};
+  probe.rows = valid;
+  probe.kv_rows = valid;
+  probe.heads = q_heads;
+  probe.kv_heads = kv_heads;
+  probe.sinks = has_sinks ? &k_probe_sink : nullptr;
+  const std::array<attn::Path, 3> candidates = {preferred, attn::Path::mma_fp8, attn::Path::mma_int8};
+  for (attn::Path cand : candidates) {
+    probe.path = cand;
+    if (attn::pick_spark_kernel(dev, probe) != attn::SparkKernel::none) return cand;
+  }
+  return std::nullopt;
+}
 
 linear::ext::Weight slice_ext_weight(const linear::ext::Weight& w, int row_off, int rows,
                                      bool allow_null_data) {
@@ -229,15 +227,37 @@ void Dit::ensure_sigma_slot() {
   }
 }
 
+void Dit::ensure_spark_perm(int sparse_rows, cudaStream_t stream) {
+  if (sparse_rows <= 0) return;
+  if (spark_perm_rows_ == sparse_rows && spark_perm_arena_.capacity() > 0) return;
+  clear_graph();
+  const int heads = weights_.config().q_heads;
+  const std::size_t elems = checked::mul(static_cast<std::size_t>(heads), static_cast<std::size_t>(sparse_rows));
+  const std::size_t bytes = checked::mul(elems, sizeof(std::int32_t));
+  const gpu::DeviceGuard dg(device_);
+  if (spark_perm_arena_.capacity() < bytes) {
+    spark_perm_arena_.resize(checked::round_up(bytes, k_align));
+  }
+  std::vector<std::int32_t> host_perm(elems);
+  for (int h = 0; h < heads; ++h) {
+    std::int32_t* dst = host_perm.data() + static_cast<std::size_t>(h) * static_cast<std::size_t>(sparse_rows);
+    for (int t = 0; t < sparse_rows; ++t) dst[t] = t;
+  }
+  CUDA_CHECK(cudaMemcpyAsync(spark_perm_arena_.at(0), host_perm.data(), bytes, cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+  spark_perm_rows_ = sparse_rows;
+}
+
 void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
                const gpu::Profile& profile, cudaStream_t stream) {
   release_all();
   device_ = opts.device;
   profile_ = profile;
-  seppia_facts_ = to_seppia_facts(profile.facts);
-  moe_cfg_ = to_moe_config(profile.facts);
+  seppia_facts_ = gpu::to_seppia_facts(profile.facts);
+  moe_cfg_ = gpu::to_moe_config(profile.facts);
   attn_dev_ = to_attn_device(profile.facts);
   attn_path_ = profile.precision.dense;
+  spark_path_ = profile.precision.sparse;
 
   weights_ = DitWeights::load(checkpoint_path, opts, stream);
   layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
@@ -347,6 +367,8 @@ void Dit::free_vram(cudaStream_t stream) {
   ring_arena_.release();
   lora_arena_.release();
   sigma_arena_.release();
+  spark_perm_arena_.release();
+  spark_perm_rows_ = 0;
   layer_loras_.assign(loaded_ ? static_cast<std::size_t>(weights_.config().num_layers) : 0u, LayerLoras{});
   weights_.release_vram();
 }
@@ -359,6 +381,8 @@ void Dit::release_vram(cudaStream_t stream) noexcept {
   ring_arena_.release();
   lora_arena_.release();
   sigma_arena_.release();
+  spark_perm_arena_.release();
+  spark_perm_rows_ = 0;
   weights_.release_all();
   layer_loras_.clear();
   loaded_ = false;
@@ -368,7 +392,7 @@ void Dit::release_all() noexcept { release_vram(nullptr); }
 
 std::size_t Dit::vram_bytes() const noexcept {
   return weights_.vram_mapped_bytes() + scratch_arena_.capacity() + ring_arena_.capacity() + lora_arena_.capacity() +
-         sigma_arena_.capacity();
+         sigma_arena_.capacity() + spark_perm_arena_.capacity();
 }
 
 GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const noexcept {
@@ -392,6 +416,8 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
     }
   }
   k.spark_enabled = in.spark_enabled;
+  k.spark_topk = in.spark_enabled ? in.spark_topk : 0.0f;
+  k.spark_perm_ptr = in.spark_enabled ? reinterpret_cast<std::uintptr_t>(spark_perm_arena_.at(0)) : 0u;
   k.tier_layout_hash = weights_.tier_layout_hash();
   k.video_in_ptr = reinterpret_cast<std::uintptr_t>(in.video_rows_f32);
   k.audio_in_ptr = reinterpret_cast<std::uintptr_t>(in.audio_rows_f32);
@@ -408,22 +434,24 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   return k;
 }
 
-std::size_t Dit::scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes) const {
+std::size_t Dit::scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
+                               bool spark_enabled) const {
   TELA_CHECK(loaded_, "magi2 dit: scratch_bytes called before load");
   ForwardInput dummy{};
   dummy.total_rows = total_rows;
   dummy.valid_rows = valid_rows;
   dummy.sizes = sizes;
+  dummy.spark_enabled = spark_enabled;
   nn::Ctx m = nn::Ctx::measure();
   execute_forward(m, dummy, nullptr, nullptr);
   return m.total_bytes(k_align);
 }
 
-void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes) {
+void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled) {
   TELA_CHECK(loaded_, "magi2 dit: prepare_workspace called before load");
   const gpu::DeviceGuard dg(device_);
   ensure_sigma_slot();
-  const std::size_t need = scratch_bytes(total_rows, valid_rows, sizes);
+  const std::size_t need = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled);
   if (scratch_arena_.capacity() < need) {
     clear_graph();
     scratch_arena_.resize(need);
@@ -626,8 +654,15 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         auto attn_mod = c.alloc<__nv_bfloat16>(s, q_dim);
         auto attn_gated = c.alloc<__nv_bfloat16>(s, q_dim);
 
+        const std::optional<attn::Path> active_spark =
+            (in.spark_enabled && in.spark_topk > 0.0f && in.spark_topk < 1.0f)
+                ? resolve_spark_path(attn_dev_, spark_path_, valid, cfg.q_heads, cfg.kv_heads, true)
+                : std::nullopt;
         const std::size_t aws_b =
-            (valid > 0) ? attn::workspace_bytes(attn_path_, valid, cfg.q_heads, valid, cfg.kv_heads) : 0u;
+            (valid <= 0) ? 0u
+                         : (active_spark.has_value()
+                                ? attn::spark_bytes(valid, cfg.q_heads, cfg.kv_heads)
+                                : attn::workspace_bytes(attn_path_, valid, cfg.q_heads, valid, cfg.kv_heads));
         const nn::Workspace aws = c.alloc_ws(aws_b);
 
         if (!measuring) {
@@ -676,11 +711,19 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             aa.sinks = aw.sinks;
             aa.center_v = false;
             aa.device = attn_dev_;
-            aa.path = attn_path_;
+            aa.path = active_spark.value_or(attn_path_);
             aa.workspace = aws.data;
             aa.workspace_bytes = aws.bytes;
             attn::Plan aplan{};
             aplan.rows.active_rows = valid;
+            if (active_spark.has_value()) {
+              const auto* perm_ptr = reinterpret_cast<const std::int32_t*>(spark_perm_arena_.at(0));
+              aplan.keys = attn::Keys::routed;
+              aplan.sparse_rows = spark_sparse_rows(valid, in.sizes);
+              aplan.topk = in.spark_topk;
+              aplan.query_permutation = perm_ptr;
+              aplan.key_permutation = perm_ptr;
+            }
             attn::attend(aa, aplan, stream);
           }
           if (valid < s) {
@@ -1029,7 +1072,14 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
 
   throw_if_cancelled(cancel_flag_);
   const gpu::DeviceGuard dg(device_);
-  prepare_workspace(in.total_rows, in.valid_rows, in.sizes);
+  const Config& cfg = weights_.config();
+  const bool use_spark =
+      in.spark_enabled && in.spark_topk > 0.0f && in.spark_topk < 1.0f &&
+      resolve_spark_path(attn_dev_, spark_path_, in.valid_rows, cfg.q_heads, cfg.kv_heads, true).has_value();
+  if (use_spark) {
+    ensure_spark_perm(spark_sparse_rows(in.valid_rows, in.sizes), stream);
+  }
+  prepare_workspace(in.total_rows, in.valid_rows, in.sizes, use_spark);
   lora::set_sigma(reinterpret_cast<float*>(sigma_arena_.at(0)), in.sigma, stream);
 
   const bool streamed = !weights_.stream_pieces().copies.empty();

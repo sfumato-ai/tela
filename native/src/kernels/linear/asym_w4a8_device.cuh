@@ -42,22 +42,17 @@ __device__ __forceinline__ void unpack_group16(uint2 packed, const float* __rest
   }
 }
 
-template <bool kOutF16, bool kApplyChannel = false>
+template <bool kOutF16>
 __device__ __forceinline__ void unpack_group16_pack(uint2 packed, const float* __restrict__ codebook, float s_rel,
-                                                    uint4& q0, uint4& q1, float s_channel = 1.0f) {
+                                                    uint4& q0, uint4& q1) {
   float vals[16];
   unpack_group16(packed, codebook, s_rel, vals);
   float lo[8];
   float hi[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    if constexpr (kApplyChannel) {
-      lo[i] = vals[i] * s_channel;
-      hi[i] = vals[i + 8] * s_channel;
-    } else {
-      lo[i] = vals[i];
-      hi[i] = vals[i + 8];
-    }
+    lo[i] = vals[i];
+    hi[i] = vals[i + 8];
   }
   if constexpr (kOutF16) {
     q0 = pack_f16x8_sat(lo);

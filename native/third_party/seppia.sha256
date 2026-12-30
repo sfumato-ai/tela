@@ -84,8 +84,6 @@ fb45c3dca4cafc3fcb0b97b1545d41526db1b06f7fe5b1a234789817eeb7bf38  native/third_p
 95f32cd86ea8d281ed47a2103c457f2a1426396653a820bbeaf3f75eab63f6cd  native/third_party/seppia/kernels/dense/q8_tc_gemm.cu  src/kernels/dense/q8_tc_gemm.cu
 c1d05ca07720898115f2acab2737d23bee0b8e0e15d67a34ab7c3f3ca5e9c0c7  native/third_party/seppia/kernels/dense/s8tc_tiles.cuh  src/kernels/dense/s8tc_tiles.cuh
 c6748981a3d87da19447ff10b8ae8868383ca73ea213f5c3b96dd9ff1c1df797  native/third_party/seppia/kernels/dense/weight_tile.cuh  src/kernels/dense/weight_tile.cuh
-f43ffb15c413956e0d693b35eae81389524a1251a5e4029a139f9245b73be756  native/third_party/seppia/kernels/gdn/conv1d.cu  src/kernels/gdn/conv1d.cu
-bdc4157ea7e5b7faf4b81295dd73aba0c8bd8e501c9f0342386cc31fd6395425  native/third_party/seppia/kernels/gdn/gates_strided.cu  src/kernels/gdn/gates_strided.cu
 f1d46a8272b3150bbc6642eff572589d357a3dd1d897ce76c3f3a5a67f998143  native/third_party/seppia/kernels/gdn/gdn.h  src/kernels/gdn/gdn.h
 94ec1e73f99d27b100b66eb5a8b147d947e02349adf7bdd83b82ea9a08bfabfb  native/third_party/seppia/kernels/gdn/gdn_device.cuh  src/kernels/gdn/gdn_device.cuh
 365aec8c7f09246470c97dc50cfd431c9539858f160ff5e0dfc61b88d9e0df72  native/third_party/seppia/kernels/gdn/norm_gated.cu  src/kernels/gdn/norm_gated.cu

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/l0_harness.h"
+#include "gpu/seppia.h"
 #include "kernels/linear/asym_w4a8.h"
 #include "kernels/linear/ext.h"
 #include "kernels/moe/moe.h"
@@ -30,34 +31,8 @@ using tela::test::l0::Rng;
 using tela::test::l0::sz;
 using tela::test::l0::to_f64;
 
-inline seppia::gpu::Facts to_seppia_facts(const tela::gpu::Facts& f) noexcept {
-  seppia::gpu::Facts out{};
-  out.cc_major = f.cc / 10;
-  out.cc_minor = f.cc % 10;
-  out.sms = f.sms;
-  out.smem_per_sm_bytes = static_cast<int>(f.smem_per_sm);
-  out.smem_block_optin_bytes = static_cast<int>(f.smem);
-  out.l2_bytes = f.l2;
-  out.vram_bytes = f.vram;
-  out.has_fp8 = f.has_fp8;
-  out.has_block_scaled_mma = f.has_fp4;
-  out.has_pdl = f.cc >= 90;
-  return out;
-}
-
-inline seppia::kernels::moe::LaunchConfig to_moe_config(const tela::gpu::Facts& f) noexcept {
-  seppia::kernels::moe::LaunchConfig cfg{};
-  cfg.cc = f.cc;
-  cfg.sms = f.sms;
-  cfg.smem_block_optin_bytes = static_cast<int>(f.smem);
-  cfg.has_fp8 = f.has_fp8;
-  cfg.has_clusters = false;
-  cfg.pdl = f.cc >= 90;
-  cfg.l2_evict_first = false;
-  cfg.block_scaled_mma = f.has_fp4;
-  cfg.split_down = true;
-  return cfg;
-}
+using tela::gpu::to_moe_config;
+using tela::gpu::to_seppia_facts;
 
 inline std::uint16_t f32_to_f16_bits_host(float v) noexcept {
   const __half h = __float2half_rn(v);
