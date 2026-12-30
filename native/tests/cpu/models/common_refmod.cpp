@@ -786,6 +786,155 @@ void test_utf8_non_ascii_paths(const fs::path& dir) {
   }
 }
 
+void test_security_and_numeric_bounds(const fs::path& dir) {
+  const refmod::Item h3_img = make_visual(k_h3_schema, refmod::Kind::image, 1, 4, 4, "sec_img", 0.2f);
+  const TensorView h3_tv{Dtype::f32, {1, 24, 1, 4, 4}, reinterpret_cast<const std::byte*>(h3_img.latent.data()),
+                         h3_img.latent.size() * sizeof(float)};
+  const std::string deep_json = std::string(128, '[') + std::string(128, ']');
+
+  {
+    const fs::path p = dir / "deep_refmod_meta.safetensors";
+    write_safetensors(p, std::vector<std::pair<std::string, TensorView>>{{"latent", h3_tv}},
+                      std::vector<std::pair<std::string, std::string>>{{"refmod_meta", deep_json}});
+    require(!validation_error_of([&] { (void)refmod::load(p, k_h3_schema); }).empty(),
+            "deeply nested refmod_meta rejected with ValidationError");
+  }
+  {
+    const fs::path p = dir / "deep_audio_refmod_meta.safetensors";
+    write_safetensors(p, std::vector<std::pair<std::string, TensorView>>{{"latent", h3_tv}},
+                      std::vector<std::pair<std::string, std::string>>{{"audio_refmod_meta", deep_json}});
+    require(!validation_error_of([&] { (void)refmod::load(p, k_h3_schema); }).empty(),
+            "deeply nested audio_refmod_meta rejected with ValidationError");
+  }
+  {
+    const fs::path p = dir / "deep_refmod_config.safetensors";
+    const std::string meta =
+        std::string(R"({"family":"h3","kind":"image","latent_t":1,"latent_h":4,"latent_w":4,"refmod_config":")") +
+        deep_json + R"("})";
+    write_safetensors(p, std::vector<std::pair<std::string, TensorView>>{{"latent", h3_tv}},
+                      std::vector<std::pair<std::string, std::string>>{{"refmod_meta", meta}});
+    require(!validation_error_of([&] { (void)refmod::load(p, k_h3_schema); }).empty(),
+            "deeply nested refmod_config string rejected with ValidationError");
+  }
+  {
+    const fs::path p = dir / "deep_sidecar.safetensors";
+    write_safetensors(p, std::vector<std::pair<std::string, TensorView>>{{"latent", h3_tv}});
+    check::write_text(dir / "deep_sidecar.json", deep_json);
+    require(!validation_error_of([&] { (void)refmod::load(p, k_h3_schema); }).empty(),
+            "deeply nested sidecar .json rejected with ValidationError");
+  }
+  {
+    const fs::path p = dir / "malformed_sidecar.safetensors";
+    write_safetensors(p, std::vector<std::pair<std::string, TensorView>>{{"latent", h3_tv}});
+    check::write_text(dir / "malformed_sidecar.json", "{not valid json");
+    const std::string err = validation_error_of([&] { (void)refmod::load(p, k_h3_schema); });
+    require(!err.empty() && err.find("sidecar") != std::string::npos,
+            "malformed present sidecar .json fails fast with clear ValidationError");
+  }
+
+  {
+    const fs::path p = dir / "bundle_truncated_ver.safetensors";
+    const std::string meta =
+        R"({"_format_version":4294967301,"family":"h3","kind":"bundle","name":"crafted","members":[{"name":"i0","kind":"image","latent_t":1,"latent_h":4,"latent_w":4}]})";
+    write_safetensors(p, std::vector<std::pair<std::string, TensorView>>{{"ref_0", h3_tv}},
+                      std::vector<std::pair<std::string, std::string>>{{"refmod_meta", meta}});
+    require(!validation_error_of([&] { (void)refmod::load(p, k_h3_schema); }).empty(),
+            "bundle _format_version 4294967301 rejected cleanly without 64->32 narrowing");
+  }
+  {
+    const fs::path p = dir / "single_truncated_ver.safetensors";
+    const std::string meta =
+        R"({"_format_version":4294967301,"family":"h3","kind":"image","latent_t":1,"latent_h":4,"latent_w":4})";
+    write_safetensors(p, std::vector<std::pair<std::string, TensorView>>{{"latent", h3_tv}},
+                      std::vector<std::pair<std::string, std::string>>{{"refmod_meta", meta}});
+    require(!validation_error_of([&] { (void)refmod::load(p, k_h3_schema); }).empty(),
+            "single _format_version 4294967301 rejected cleanly");
+  }
+  {
+    const fs::path p = dir / "u64_sample_rate.safetensors";
+    const std::string meta =
+        R"({"_format_version":4,"family":"h3","kind":"image","latent_t":1,"latent_h":4,"latent_w":4,"sample_rate":18446744073709551615})";
+    write_safetensors(p, std::vector<std::pair<std::string, TensorView>>{{"latent", h3_tv}},
+                      std::vector<std::pair<std::string, std::string>>{{"refmod_meta", meta}});
+    require(!validation_error_of([&] { (void)refmod::load(p, k_h3_schema); }).empty(),
+            "uint64 > INT64_MAX sample_rate rejected cleanly");
+  }
+  {
+    const std::vector<float> vis_buf(std::size_t(48) * 1 * 4 * 4, 0.25f);
+    const TensorView vis_tv{Dtype::f32, {1, 48, 1, 4, 4}, reinterpret_cast<const std::byte*>(vis_buf.data()),
+                            vis_buf.size() * sizeof(float)};
+    const std::vector<float> vt_buf(std::size_t(4) * 16, 0.5f);
+    const TensorView vt_tv{Dtype::f32, {4, 16}, reinterpret_cast<const std::byte*>(vt_buf.data()),
+                           vt_buf.size() * sizeof(float)};
+
+    const fs::path p_rows = dir / "u64_vision_rows.safetensors";
+    write_safetensors(
+        p_rows, std::vector<std::pair<std::string, TensorView>>{{"latent", vis_tv}, {"item_0.vision_tokens", vt_tv}},
+        std::vector<std::pair<std::string, std::string>>{
+            {"refmod_meta",
+             R"({"family":"magi2","kind":"image","latent_t":1,"latent_h":4,"latent_w":4,"vision_encoder_id":"qwen35_27b_vit_v1","vision_rows":18446744073709551615,"vision_dim":16,"_format_version":4})"}});
+    require(!validation_error_of([&] { (void)refmod::load(p_rows, k_magi2_schema); }).empty(),
+            "uint64 > INT64_MAX vision_rows rejected cleanly");
+
+    const fs::path p_dim = dir / "u64_vision_dim.safetensors";
+    write_safetensors(
+        p_dim, std::vector<std::pair<std::string, TensorView>>{{"latent", vis_tv}, {"item_0.vision_tokens", vt_tv}},
+        std::vector<std::pair<std::string, std::string>>{
+            {"refmod_meta",
+             R"({"family":"magi2","kind":"image","latent_t":1,"latent_h":4,"latent_w":4,"vision_encoder_id":"qwen35_27b_vit_v1","vision_rows":4,"vision_dim":18446744073709551615,"_format_version":4})"}});
+    require(!validation_error_of([&] { (void)refmod::load(p_dim, k_magi2_schema); }).empty(),
+            "uint64 > INT64_MAX vision_dim rejected cleanly");
+  }
+
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  const float pos_inf = std::numeric_limits<float>::infinity();
+  {
+    require(!validation_error_of([&] { (void)refmod::weaken(h3_img, qnan); }).empty(),
+            "weaken rejects NaN strength");
+    require(!validation_error_of([&] { (void)refmod::weaken(h3_img, pos_inf); }).empty(),
+            "weaken rejects Inf strength");
+
+    refmod::Item nan_ret = h3_img;
+    nan_ret.retention = qnan;
+    require(!validation_error_of([&] { (void)refmod::weaken(nan_ret, 0.5f); }).empty(),
+            "weaken rejects NaN item.retention");
+
+    const refmod::CurveSpec nan_curve{refmod::CurveDirection::concept_at_end, refmod::CurveShape::linear, qnan, true};
+    require(!validation_error_of([&] { (void)refmod::weaken(h3_img, 0.5f, nan_curve); }).empty(),
+            "weaken rejects NaN active curve value");
+  }
+  {
+    refmod::Item masked = h3_img;
+    const std::vector<std::uint8_t> rgb_mask(4 * 4 * 3, 128);
+    require(!validation_error_of([&] { refmod::apply_mask(masked, rgb_mask, 4, 4, qnan); }).empty(),
+            "apply_mask rejects NaN bg_retention");
+    require(!validation_error_of([&] { refmod::apply_mask(masked, rgb_mask, 4, 4, pos_inf); }).empty(),
+            "apply_mask rejects Inf bg_retention");
+  }
+  {
+    refmod::Item nan_ret = h3_img;
+    nan_ret.retention = qnan;
+    require(!validation_error_of([&] {
+              refmod::save(dir / "save_nan_ret.safetensors", std::span(&nan_ret, 1), k_h3_schema);
+            }).empty(),
+            "save rejects NaN retention");
+
+    refmod::Item nan_fc = h3_img;
+    nan_fc.frame_curve = {refmod::CurveDirection::concept_at_end, refmod::CurveShape::ease, qnan, true};
+    require(!validation_error_of([&] {
+              refmod::save(dir / "save_nan_fc.safetensors", std::span(&nan_fc, 1), k_h3_schema);
+            }).empty(),
+            "save rejects NaN active frame_curve.value");
+
+    refmod::Item nan_sc = h3_img;
+    nan_sc.step_curve = {refmod::CurveDirection::concept_at_start, refmod::CurveShape::linear, qnan, true};
+    require(!validation_error_of([&] {
+              refmod::save(dir / "save_nan_sc.safetensors", std::span(&nan_sc, 1), k_h3_schema);
+            }).empty(),
+            "save rejects NaN active step_curve.value");
+  }
+}
+
 void test_fuzz_corpus_replay_host() {
   const fs::path corpus_dir = fs::path(TELA_FUZZ_CORPUS_DIR) / "refmod_blob";
   require(fs::is_directory(corpus_dir), "refmod_blob fuzz corpus directory exists");
@@ -814,6 +963,7 @@ int main() {
     test_engine_build_refmod_dispatch(scratch.dir);
     test_fp64_oracles_h3_and_magi2();
     test_utf8_non_ascii_paths(scratch.dir);
+    test_security_and_numeric_bounds(scratch.dir);
     test_fuzz_corpus_replay_host();
   });
 }

@@ -2,14 +2,13 @@
 
 #include "core/bf16.h"
 #include "core/f16.h"
+#include "core/json.h"
+#include "core/os.h"
 #include "core/parse.h"
-
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <fstream>
 #include <limits>
 #include <numbers>
 #include <string>
@@ -21,6 +20,8 @@ namespace {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 using OrderedJson = nlohmann::ordered_json;
+
+constexpr std::size_t k_max_refmod_meta_bytes = std::size_t(16) << 20;
 
 [[noreturn]] void fail(const std::string& msg, std::string param = "refmod") {
   throw parse::ValidationError("refmod: " + msg, std::move(param));
@@ -128,6 +129,15 @@ void validate_item_schema(const Item& item, const Schema& schema, std::string_vi
     fail(std::string(who) + ": item family '" + item.family + "' does not match schema family '" + want_family + "'",
          "family");
   }
+  if (!std::isfinite(item.retention)) {
+    fail(std::string(who) + ": retention must be finite", "retention");
+  }
+  if (item.frame_curve.active && !std::isfinite(item.frame_curve.value)) {
+    fail(std::string(who) + ": frame_curve.value must be finite", "frame_curve");
+  }
+  if (item.step_curve.active && !std::isfinite(item.step_curve.value)) {
+    fail(std::string(who) + ": step_curve.value must be finite", "step_curve");
+  }
   if (item.kind == Kind::audio) {
     if (item.channels != schema.audio_channels) {
       fail(std::string(who) + ": audio channels " + std::to_string(item.channels) + " != expected " +
@@ -230,7 +240,13 @@ void parse_config_into(Item& item, const Json& meta) {
   if (it == meta.end()) return;
   Json cfg;
   if (it->is_string()) {
-    cfg = Json::parse(it->get<std::string>(), nullptr, false);
+    const std::string& raw = it->get_ref<const std::string&>();
+    if (raw.empty()) return;
+    try {
+      cfg = parse::json_checked(raw, k_max_refmod_meta_bytes);
+    } catch (const parse::ValidationError& err) {
+      fail("malformed refmod_config JSON: " + std::string(err.what()), "refmod_config");
+    }
   } else if (it->is_object()) {
     cfg = *it;
   }
@@ -256,9 +272,27 @@ std::string str_or(const Json& obj, const char* key, std::string_view fallback =
   return (it != obj.end() && it->is_string()) ? it->get<std::string>() : std::string(fallback);
 }
 
+bool json_int_in_range(const Json& node, int& out) {
+  if (node.is_number_unsigned()) {
+    const std::uint64_t val = node.get<std::uint64_t>();
+    if (val > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) return false;
+    out = static_cast<int>(val);
+    return true;
+  }
+  if (node.is_number_integer()) {
+    const std::int64_t val = node.get<std::int64_t>();
+    if (val < std::numeric_limits<int>::min() || val > std::numeric_limits<int>::max()) return false;
+    out = static_cast<int>(val);
+    return true;
+  }
+  return false;
+}
+
 int int_or(const Json& obj, const char* key, int fallback) {
   const auto it = obj.find(key);
-  return (it != obj.end() && it->is_number_integer()) ? it->get<int>() : fallback;
+  if (it == obj.end()) return fallback;
+  int value = fallback;
+  return json_int_in_range(*it, value) ? value : fallback;
 }
 
 std::string read_family_metadata(const Json& obj, std::string_view who, bool default_legacy_h3) {
@@ -350,12 +384,14 @@ void load_vision_tokens(Item& item, const Json& meta, const Safetensors& st, std
   }
 
   if (const auto r_it = meta.find("vision_rows"); r_it != meta.end()) {
-    if (!r_it->is_number_integer() || r_it->get<std::int64_t>() != vt_view.shape[0]) {
+    int meta_rows = 0;
+    if (!json_int_in_range(*r_it, meta_rows) || meta_rows != rows) {
       fail(std::string(who) + ": metadata 'vision_rows' does not match tensor shape", "vision_rows");
     }
   }
   if (const auto d_it = meta.find("vision_dim"); d_it != meta.end()) {
-    if (!d_it->is_number_integer() || d_it->get<std::int64_t>() != vt_view.shape[1]) {
+    int meta_dim = 0;
+    if (!json_int_in_range(*d_it, meta_dim) || meta_dim != dim) {
       fail(std::string(who) + ": metadata 'vision_dim' does not match tensor shape", "vision_dim");
     }
   }
@@ -442,11 +478,11 @@ Item parse_item(const Json& meta, const Safetensors& st, std::string_view tensor
   }
 
   if (const auto sr_it = meta.find("sample_rate"); sr_it != meta.end()) {
-    if (!sr_it->is_number_integer() || sr_it->get<std::int64_t>() <= 0 ||
-        sr_it->get<std::int64_t>() > std::numeric_limits<int>::max()) {
+    int sample_rate = 0;
+    if (!json_int_in_range(*sr_it, sample_rate) || sample_rate <= 0) {
       fail(std::string(tensor_name) + ": metadata 'sample_rate' must be a positive integer", "sample_rate");
     }
-    item.sample_rate = static_cast<int>(sr_it->get<std::int64_t>());
+    item.sample_rate = sample_rate;
     if (item.kind == Kind::audio && item.sample_rate != expected_schema.default_sample_rate) {
       fail(std::string(tensor_name) + ": audio sample_rate " + std::to_string(item.sample_rate) + " != expected " +
                std::to_string(expected_schema.default_sample_rate),
@@ -511,20 +547,34 @@ Json read_meta_json(const Safetensors& st, const fs::path& path) {
   const auto& hdr = st.metadata();
   for (std::string_view key : {k_meta_key, k_audio_meta_key}) {
     if (const auto it = hdr.find(std::string(key)); it != hdr.end()) {
-      const Json parsed = Json::parse(it->second, nullptr, false);
-      if (!parsed.is_object()) fail(path_u8 + ": malformed JSON in metadata key '" + std::string(key) + "'");
+      Json parsed;
+      try {
+        parsed = parse::json_checked(it->second, k_max_refmod_meta_bytes);
+      } catch (const parse::ValidationError& err) {
+        fail(path_u8 + ": malformed JSON in metadata key '" + std::string(key) + "': " + err.what());
+      }
+      if (!parsed.is_object()) fail(path_u8 + ": metadata key '" + std::string(key) + "' must be a JSON object");
       return parsed;
     }
   }
   fs::path sidecar = path;
   sidecar.replace_extension(".json");
   std::error_code ec;
-  if (fs::is_regular_file(sidecar, ec)) {
-    std::ifstream in(sidecar);
-    if (in) {
-      const Json parsed = Json::parse(in, nullptr, false);
-      if (parsed.is_object()) return parsed;
+  if (fs::is_regular_file(sidecar, ec) && !ec) {
+    std::string raw;
+    try {
+      raw = os::read_file_bounded(sidecar, k_max_refmod_meta_bytes, "refmod sidecar");
+    } catch (const std::exception& err) {
+      fail(path_u8 + ": failed reading sidecar .json: " + err.what());
     }
+    Json parsed;
+    try {
+      parsed = parse::json_checked(raw, k_max_refmod_meta_bytes);
+    } catch (const parse::ValidationError& err) {
+      fail(path_u8 + ": malformed sidecar .json: " + err.what());
+    }
+    if (!parsed.is_object()) fail(path_u8 + ": sidecar .json must be a JSON object");
+    return parsed;
   }
   fail(path_u8 + ": missing RefMod metadata (header '" + std::string(k_meta_key) + "' or sidecar .json)");
 }
@@ -767,9 +817,12 @@ std::vector<float> blur_audio(std::span<const float> latent, int channels, int a
 std::optional<std::vector<float>> weaken(const Item& item, float strength,
                                          const std::optional<CurveSpec>& curve_override) {
   validate_item_geometry(item, item.name.empty() ? "item" : item.name);
+  if (!std::isfinite(strength)) fail("weaken: strength must be finite", "strength");
+  if (!std::isfinite(item.retention)) fail("weaken: item.retention must be finite", "retention");
+  const CurveSpec curve = curve_override ? *curve_override : item.frame_curve;
+  if (curve.active && !std::isfinite(curve.value)) fail("weaken: curve.value must be finite", "curve");
   float eff = std::clamp(strength * item.retention, 0.0f, 1.0f);
   if (eff <= 0.0f) return std::nullopt;
-  const CurveSpec curve = curve_override ? *curve_override : item.frame_curve;
   if (item.t <= 1 && curve.active && curve.direction != CurveDirection::constant)
     eff = std::min(eff, std::clamp(curve.value, 0.0f, 1.0f));
   if (eff <= 0.0f) return std::nullopt;
@@ -826,6 +879,7 @@ std::optional<std::vector<float>> weaken(const Item& item, float strength,
 void apply_mask(Item& item, std::span<const std::uint8_t> rgb_mask, int mask_w, int mask_h, float bg_retention) {
   if (item.kind == Kind::audio) fail("apply_mask: audio RefMod does not accept a spatial mask");
   validate_item_geometry(item, "apply_mask");
+  if (!std::isfinite(bg_retention)) fail("apply_mask: bg_retention must be finite", "bg_retention");
   if (mask_w <= 0 || mask_h <= 0 || rgb_mask.size() != std::size_t(mask_w) * std::size_t(mask_h) * 3)
     fail("apply_mask: invalid RGB mask dimensions");
   const float bg = std::clamp(bg_retention, 0.0f, 1.0f);
@@ -921,8 +975,10 @@ std::vector<Item> load(const fs::path& path, const Schema& expected_schema, Comp
   check_family_matches(file_family, expected_family, path_u8);
 
   if (str_or(meta, "kind") == "bundle") {
-    if (int_or(meta, "_format_version", 0) != 5)
-      fail(path_u8 + ": unsupported RefMod bundle _format_version (expected 5)");
+    int format_version = 0;
+    const auto ver_it = meta.find("_format_version");
+    if (ver_it == meta.end() || !json_int_in_range(*ver_it, format_version) || format_version != 5)
+      fail(path_u8 + ": unsupported RefMod bundle _format_version (expected 5)", "_format_version");
     const auto it = meta.find("members");
     if (it == meta.end() || !it->is_array() || it->empty() || it->size() > k_max_bundle_members)
       fail(path_u8 + ": RefMod bundle must contain 1..256 members");
@@ -940,6 +996,12 @@ std::vector<Item> load(const fs::path& path, const Schema& expected_schema, Comp
       items.push_back(parse_item(member, st, tensor_name, i, expected_schema, fallback_name + "_" + std::to_string(i)));
     }
     return items;
+  }
+
+  if (const auto ver_it = meta.find("_format_version"); ver_it != meta.end()) {
+    int format_version = 0;
+    if (!json_int_in_range(*ver_it, format_version) || format_version < 1)
+      fail(path_u8 + ": invalid RefMod _format_version", "_format_version");
   }
 
   const Kind kind = infer_kind(meta, st.at("latent"));
