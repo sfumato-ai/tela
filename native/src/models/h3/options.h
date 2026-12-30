@@ -5,9 +5,9 @@
 #include "engine/options.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
+#include "models/common/refmod.h"
 #include "models/common/sampler.h"
 #include "models/h3/codecopsd.h"
-#include "models/h3/refmod.h"
 #include "models/h3/stages.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "plan/plan.h"
@@ -42,6 +42,15 @@ inline constexpr std::string_view k_taeh3_url =
 
 inline constexpr dial::Schema k_h3_dial_schema{
     .hidden = hidden, .model_family = k_dial_family, .shift_names = k_dial_shift_names, .bias_names = k_dial_bias_names};
+
+inline constexpr refmod::Schema k_h3_refmod_schema{
+    .family = "h3",
+    .visual_channels = latent_channels,
+    .spatial_patch = patch,
+    .audio_channels = audio_in,
+    .audio_streams = audio_streams,
+    .default_sample_rate = 32000,
+};
 
 struct LatentUpscalerSpec {
   std::filesystem::path checkpoint;
