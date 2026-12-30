@@ -393,6 +393,7 @@ add_library(tela_core STATIC
   src/core/arena.cpp
   src/core/capacity.cpp
   src/core/check.cpp
+  src/core/device_mesh.cpp
   src/core/heap.cpp
   src/core/pinned_uploader.cpp
   src/core/ring.cpp
@@ -1314,6 +1315,7 @@ if(TELA_TESTS)
   tela_add_test(l0 ideogram4_attn_d256 tests/l0/ideogram4_attn_d256.cpp tela_ideogram4)
   tela_add_test(l0 ideogram4_ops_and_vae tests/l0/ideogram4_ops_and_vae.cpp tela_ideogram4)
   tela_add_test(l0 ideogram4_dit_and_graph tests/l0/ideogram4_dit_and_graph.cpp tela_ideogram4)
+  tela_add_test(l0 core_device_mesh tests/l0/core_device_mesh.cpp tela_core)
   tela_add_test(l0 core_heap tests/l0/core_heap.cu tela_core tela_gpu)
   tela_add_test(l0 core_heap_alloc tests/l0/core_heap_alloc.cpp tela_core)
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

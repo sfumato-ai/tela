@@ -1,0 +1,42 @@
+#pragma once
+
+#include "core/cuda_raii.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace tela::gpu {
+
+// An ordered set of cooperating devices. Rank indexes that order, so the rank owning a shard
+// also fixes its layout slot on every device in the mesh.
+class DeviceMesh {
+ public:
+  DeviceMesh() = default;
+
+  static DeviceMesh create(std::span<const int> devices);
+  static DeviceMesh single(int device);
+
+  int size() const noexcept { return static_cast<int>(devices_.size()); }
+  int device_of(int rank) const;
+  cudaStream_t stream_of(int rank) const;
+
+  bool peer_enabled(int dst_rank, int src_rank) const;
+  bool fully_connected() const noexcept { return fully_connected_; }
+
+  void sync() const;
+
+ private:
+  std::vector<int> devices_;
+  std::vector<Stream> streams_;
+  std::vector<std::uint8_t> peer_;
+  bool fully_connected_ = true;
+};
+
+// Each rank contributes `shard_bytes` at send[rank]; recv[rank] takes the layout of mesh.size()
+// shards in rank order, and a send already sitting at its own slot is left in place.
+void all_gather(const DeviceMesh& mesh, std::span<const void* const> send, std::span<void* const> recv,
+                std::size_t shard_bytes);
+
+}
