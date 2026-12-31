@@ -563,8 +563,11 @@ void test_dit_slg_skip_layer_mask_killproof() {
     m2::Dit dit;
     m2::WeightLoadOptions lo{};
     lo.device = 0;
-    lo.vram_budget_bytes = budget;
-    lo.enable_tier1 = true;
+    if (budget.has_value()) {
+      lo.budget.allow_resident_weights = (*budget > 0u);
+      lo.budget.vram_cap_bytes = *budget;
+    }
+    lo.budget.enable_tier1 = true;
     dit.load(ckpt, lo, prof, stream);
     dit.set_cuda_graph(use_graph ? plan::CudaGraph::on : plan::CudaGraph::off);
     if (budget.has_value() && *budget == 0u) {

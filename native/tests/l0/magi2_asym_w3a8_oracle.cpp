@@ -750,7 +750,7 @@ void test_mini_dit_w3a8_end_to_end(const gpu::Profile& prof, cudaStream_t stream
 
   m2::Dit dit;
   m2::WeightLoadOptions lo{};
-  lo.vram_budget_bytes = std::size_t(512) << 20;
+  lo.budget.vram_cap_bytes = 0u;
   dit.load(ckpt, lo, prof, stream);
 
   const int n_vid = 8, n_aud = 4, n_txt = 4;

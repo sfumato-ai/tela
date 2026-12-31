@@ -19,8 +19,10 @@
 #include "models/magi2/config.h"
 #include "models/magi2/dit.h"
 #include "models/magi2/pipeline.h"
+#include "models/magi2/sampling.h"
 #include "models/magi2/schedule.h"
 #include "models/magi2/turbo_vaed.h"
+#include "models/magi2/vram_plan.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -228,7 +230,7 @@ void test_scenario1_and_2_lora_and_graph_key(const fs::path& base_ckpt, const fs
 
   Dit base_dit;
   WeightLoadOptions lo{};
-  lo.vram_budget_bytes = std::size_t(1024) << 20;
+  lo.budget.vram_cap_bytes = 0u;
   base_dit.load(base_ckpt, lo, prof, stream);
   base_dit.set_cuda_graph(plan::CudaGraph::on);
   base_dit.forward(in.view(0.6f), stream);
@@ -441,7 +443,8 @@ void test_scenario3_and_4_pipeline_atomic_rollback_and_lifecycle(const fs::path&
     pipe->free_vram(stream);
     require(pipe->vram_mapped_bytes() == 0, "free_vram must release all mapped VRAM");
     pipe->configure(good, prof, stream, nullptr, nullptr);
-    require(pipe->vram_mapped_bytes() > 0, "configure after free_vram must rebudget/restore cleanly");
+    require(pipe->vram_mapped_bytes() == 0,
+            "cold/parked configure must prepare layout only (0 VRAM until first render)");
     pipe->release_vram(stream);
   }
 
@@ -461,7 +464,7 @@ void test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(const fs::path&
 
   Dit ref_dit;
   WeightLoadOptions lo_res{};
-  lo_res.vram_budget_bytes = std::size_t(1024) << 20;
+  lo_res.budget.vram_cap_bytes = 0u;
   ref_dit.load(base_ckpt, lo_res, prof, stream);
   ref_dit.forward(in.view(0.6f), stream);
   const auto [ref_v, ref_a] = download_outputs(in, cfg, stream);
@@ -476,8 +479,8 @@ void test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(const fs::path&
 
     Dit stream_dit;
     WeightLoadOptions lo_str{};
-    lo_str.vram_budget_bytes = std::size_t(0);
-    lo_str.host_pin_budget_bytes = std::size_t(512) << 20;
+    lo_str.budget.allow_resident_weights = false;
+    lo_str.budget.host_pin_budget_bytes = std::size_t(512) << 20;
     lo_str.slab_max_bytes = slab_cap;
     stream_dit.load(base_ckpt, lo_str, prof, stream);
     require(stream_dit.weights().summary().tier1_partial_pin && stream_dit.weights().summary().tier2_pieces > 0,
@@ -514,12 +517,12 @@ void test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(const fs::path&
               "stream switch after destroying prior stream must match Tier-0 resident");
     }
 
-    // Tight admission::Ledger::Budget VRAM ceiling step-down + explicit vram_budget_bytes clamp.
+    // Tight admission::Ledger::Budget VRAM ceiling step-down + explicit vram_cap_bytes clamp.
     {
       Dit capped_dit;
       WeightLoadOptions lo_cap{};
-      lo_cap.vram_budget_bytes = std::size_t(0);
-      lo_cap.host_pin_budget_bytes = std::size_t(512) << 20;
+      lo_cap.budget.allow_resident_weights = false;
+      lo_cap.budget.host_pin_budget_bytes = std::size_t(512) << 20;
       capped_dit.load(base_ckpt, lo_cap, prof, stream);
       const std::size_t slot_b = capped_dit.weights().stream_pieces().slot_bytes;
       require(slot_b > 0u && capped_dit.weights().stream_pieces().copies.size() > 2u,
@@ -546,40 +549,39 @@ void test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(const fs::path&
                 "tight Ledger VRAM cap forward must match Tier-0 resident");
       }
 
-      // Explicit positive vram_budget_bytes must clamp ring slots to min_slots when budget is tight.
-      require(capped_dit.rebudget(slot_b, stream), "rebudget to explicit tight positive budget");
+      WeightBudgetConfig b_tight = lo_cap.budget;
+      b_tight.allow_resident_weights = true;
+      b_tight.vram_cap_bytes = slot_b;
+      require(capped_dit.rebudget(slot_b, b_tight, stream), "rebudget to explicit tight positive budget");
       const std::size_t slot_b2 = capped_dit.weights().stream_pieces().slot_bytes;
       require(slot_b2 > 0u && capped_dit.ring_bytes() == 2u * slot_b2,
-              "explicit positive vram_budget_bytes must clamp ring_bytes to min_slots=2");
+              "explicit positive vram_cap_bytes must clamp ring_bytes to min_slots=2");
       capped_dit.release_all();
     }
 
     stream_dit.free_vram(stream);
-    (void)stream_dit.rebudget(std::size_t(1024) << 20, stream);
+    WeightBudgetConfig b_full{};
+    b_full.vram_cap_bytes = 0u;
+    (void)stream_dit.rebudget(std::size_t(1024) << 20, b_full, stream);
     stream_dit.forward(in.view(0.6f), stream);
     const auto [p_v, p_a] = download_outputs(in, cfg, stream);
     require(rel_l2(p_v, ref_v) <= 1e-4 && rel_l2(p_a, ref_a) <= 1e-4,
             "parked -> rebudget -> forward must match Tier-0 resident");
     stream_dit.release_all();
 
+    // WeightBudgetConfig equality + cold configure leaves 0 VRAM mapped until render().
     auto strict_pipe = models::magi2::family().create();
     engine::Options strict_o{};
     strict_o.checkpoint = base_ckpt;
     strict_o.device = 0;
     strict_o.has_explicit_vram_budget = true;
-    strict_o.vram_budget_bytes = std::size_t(1) << 20;
+    strict_o.vram_budget_bytes = 0;
     strict_o.has_explicit_ram_budget = true;
     strict_o.ram_budget_bytes = std::size_t(512) << 20;
     strict_o.is_strict_fastpath = true;
-    const admission::Ledger::Budget tiny_pin(
-        cuda::memory_ledger(),
-        {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::pin, 0}, 0, std::size_t(1) << 20}});
-    require(!check::error_of([&] { strict_pipe->configure(strict_o, prof, stream, nullptr, nullptr); }).empty(),
-            "--strict-fastpath must reject Tier-1 partial-pin spillover fail-closed");
-    strict_o.vram_budget_bytes = 0;
     strict_pipe->configure(strict_o, prof, stream, nullptr, nullptr);
-    require(strict_pipe->vram_mapped_bytes() > 0u,
-            "--vram-budget auto (0 bytes) must map resident weights in VRAM, not 0 bytes");
+    require(strict_pipe->vram_mapped_bytes() == 0u,
+            "cold configure must prepare layout only (single realize happens on first render)");
     strict_pipe->release_vram(stream);
   }
 
@@ -592,7 +594,7 @@ void test_scenario8_spark_gqa_in_dit(const fs::path& base_ckpt, const Config& cf
   DevInputs in = make_dev_inputs(cfg, 3, 8, 8, 16, 16, 0, stream);
   Dit dit;
   WeightLoadOptions lo{};
-  lo.vram_budget_bytes = std::size_t(1024) << 20;
+  lo.budget.vram_cap_bytes = 0u;
   dit.load(base_ckpt, lo, prof, stream);
   dit.set_cuda_graph(plan::CudaGraph::on);
 
@@ -640,44 +642,42 @@ void test_scenario8_spark_gqa_in_dit(const fs::path& base_ckpt, const Config& cf
   }
   const int caps_before_chunk_change = dit.graph_captures();
   dit.prepare_workspace(16384, 16384, {16000, 192, 192}, false);
-  require(dit.moe_token_chunk() > k_min_moe_token_chunk,
+  const int expanded_chunk = dit.moe_token_chunk();
+  require(expanded_chunk > k_min_moe_token_chunk,
           "prepare_workspace(16384) on roomy GPU must expand moe_token_chunk above k_min_moe_token_chunk");
   dit.forward(spark_in, stream);
   require(dit.graph_captures() == caps_before_chunk_change + 1,
           "changing moe_token_chunk_ via prepare_workspace must invalidate and recapture CUDA Graph");
-  require(dit.moe_token_chunk() == k_min_moe_token_chunk,
-          "small forward must restore moe_token_chunk_ to k_min_moe_token_chunk");
+  require(dit.moe_token_chunk() == expanded_chunk,
+          "small forward must preserve moe_token_chunk_ without clobbering CUDA Graph");
 
-  // Regression check: oversized scratch_arena_ must NOT mask ring_arena_ growth in workspace_growth_bytes().
+  // Streamed make_vram_plan accuracy + prepare_workspace idempotency (ring_arena_ must not be double-subtracted).
   dit.prepare_workspace(8192, 8192, {8000, 96, 96}, false);
-  const std::size_t oversized_scratch = dit.scratch_bytes(8192, 8192, {8000, 96, 96}, false);
-  require(dit.rebudget(std::size_t{0}, stream), "rebudget(0) must switch mini Dit to streamed ring");
-  const std::size_t small_streamed_scratch = dit.scratch_bytes(224, 224, {192, 16, 16}, false);
-  require(oversized_scratch >= small_streamed_scratch, "test setup requires scratch_arena_ >= small streamed scratch");
+  WeightBudgetConfig b_stream{};
+  b_stream.allow_resident_weights = false;
+  require(dit.rebudget(0u, b_stream, stream), "rebudget(stream-only) must switch mini Dit to streamed ring");
   const std::size_t expected_ring = dit.ring_bytes();
   require(expected_ring > 0u, "streamed mini Dit must require non-zero ring_bytes()");
-  const std::size_t growth_small = dit.workspace_growth_bytes(224, 224, {192, 16, 16}, false);
-  require(growth_small == expected_ring,
-          "workspace_growth_bytes must report full ring_bytes() even when scratch_arena_ is oversized");
+  WorkloadShape wl30k{};
+  wl30k.total_rows = 30680;
+  wl30k.valid_rows = 30680;
+  wl30k.sizes = {30000, 215, 465};
+  const VramPlan vp30k = dit.make_vram_plan(wl30k, 0u, dit.vram_bytes(), b_stream);
+  require(vp30k.fits && !vp30k.all_resident && vp30k.weight_vram_target == 0u &&
+              vp30k.moe_token_chunk > k_min_moe_token_chunk,
+          "make_vram_plan(30680, stream-only) must expand moe_token_chunk when VRAM permits");
 
-  // Streamed workspace_growth_bytes accuracy + prepare_workspace idempotency (ring_arena_ must not be double-subtracted).
-  const std::size_t vram_before_30k = dit.vram_bytes();
-  const std::size_t growth_30k = dit.workspace_growth_bytes(30680, 30680, {30000, 215, 465}, false);
   dit.prepare_workspace(30680, 30680, {30000, 215, 465}, false);
   const int streamed_chunk_1 = dit.moe_token_chunk();
-  const std::size_t vram_after_30k = dit.vram_bytes();
   require(streamed_chunk_1 > k_min_moe_token_chunk,
           "streamed prepare_workspace(30680) must expand moe_token_chunk above k_min_moe_token_chunk when VRAM permits");
-  require(growth_30k >= vram::sat_sub(vram_after_30k, vram_before_30k),
-          "workspace_growth_bytes must account for expanded moe_token_chunk scratch");
   dit.prepare_workspace(30680, 30680, {30000, 215, 465}, false);
   require(dit.moe_token_chunk() == streamed_chunk_1,
           "second streamed prepare_workspace must be idempotent (no double-subtraction of ring_arena_)");
-  require(dit.workspace_growth_bytes(30680, 30680, {30000, 215, 465}, false) == 0u,
-          "workspace_growth_bytes must be 0 after prepare_workspace for same shape");
 
   dit.free_vram(stream);
-  require(dit.vram_bytes() == 0u, "Spark Dit free_vram must release spark_perm_arena_ and all VRAM");
+  require(dit.vram_bytes() == 0u && dit.weights().tier1_pinned_bytes() == 0u,
+          "Spark Dit free_vram must release spark_perm_arena_, Tier-1 pins, and all VRAM");
   dit.release_all();
   std::printf("PASS scenario 8: Spark GQA inside Dit (v_rel_l2=%.4f, a_rel_l2=%.4f, mini scratch_30k=%.1f MiB, 0 leak)\n",
               v_err, a_err, double(sb_30k) / double(1u << 20));
@@ -699,7 +699,7 @@ void test_scenario9_all_layer_mm_and_split_merge_lora(const fs::path& base_ckpt,
 
   DevInputs in = make_dev_inputs(cfg, 2, 2, 2, 4, 4, 0, stream);
   WeightLoadOptions lo{};
-  lo.vram_budget_bytes = std::size_t(1024) << 20;
+  lo.budget.vram_cap_bytes = 0u;
 
   Dit base_dit;
   base_dit.load(base_ckpt, lo, prof, stream);
@@ -1303,13 +1303,345 @@ void test_scenario12_oneshot_deferred_decode_est_and_perf(const fs::path& base_c
   std::printf("PASS scenario 12: 1-shot deferred load, strict-fastpath unwind, decode estimates, [tela:perf] & cache_hit\n");
 }
 
+void test_scenario13_to_16_ssot_vram_lifecycle(const fs::path& base_ckpt, const Config& cfg, const fs::path& scratch,
+                                               const gpu::Profile& prof, cudaStream_t stream) {
+  const fs::path tvae_dir = scratch / "s13_tvae";
+  write_mini_turbo_vaed_ckpt(tvae_dir);
+  const fs::path tvae_ckpt = tvae_dir / "model.safetensors";
+  const fs::path avae_path = scratch / "s13_avae.safetensors";
+  const fs::path astats_path = scratch / "s13_astats.safetensors";
+  write_mini_audio_vae_ckpt(avae_path, astats_path);
+  const fs::path qwen_ckpt = build_mini_qwen35_with_vision(scratch / "s13_qwen", cfg.text_in_channels);
+  const engine::Family fam = models::magi2::family();
+
+  // Test 1: magi2_serve_tight_vram_encode_sample_decode_cycle
+  {
+    const std::size_t pin_before = Pinned::total_pinned_bytes();
+    const std::size_t base_proc_vram = cuda::process_usage_bytes(0).value_or(0u);
+    const std::size_t tight_serve_budget = checked::add(base_proc_vram, std::size_t(512) << 20);
+    auto pipe = fam.create();
+    engine::Options opts{};
+    opts.checkpoint = base_ckpt;
+    opts.text_encoder = qwen_ckpt;
+    opts.device = 0;
+    opts.steps = 2;
+    opts.is_decode = true;
+    opts.is_cache = true;
+    opts.is_oneshot = false;
+    opts.has_explicit_vram_budget = true;
+    opts.vram_budget_bytes = tight_serve_budget;
+    opts.extra = {"fps=12.5", "seconds=0.5", "turbo-vae=" + parse::utf8_from_path(tvae_ckpt),
+                  "audio-vae=" + parse::utf8_from_path(avae_path),
+                  "audio-latent-stats=" + parse::utf8_from_path(astats_path)};
+    pipe->configure(opts, prof, stream, nullptr, nullptr);
+    require(pipe->vram_mapped_bytes() == 0u,
+            "serve cold configure must prepare layout only (0 VRAM until first render)");
+
+    tela_inputs in{};
+    in.prompt = "serve tight vram encode sample decode cycle";
+    in.width = 64;
+    in.height = 64;
+    in.seed = 101;
+    std::size_t r1_peak = 0u;
+    {
+      perf::RunScope scope;
+      const engine::RenderResult r1 = pipe->render(in, stream, nullptr, nullptr);
+      require(!r1.frames.empty() && !r1.audio.empty(), "serve tight render #1 must produce decoded frames + audio");
+      require(r1.peak_bytes <= tight_serve_budget, "serve tight render #1 peak VRAM must stay within tight budget");
+      r1_peak = r1.peak_bytes;
+      const auto lp = perf::state().last_emitted();
+      require(lp.has_value() && lp->summary.find("dit_realizes=1") != std::string::npos,
+              "serve render #1 must realize DiT weights at most once (got: " + (lp ? lp->summary : "<none>") + ")");
+    }
+    const std::size_t post_r1_vram = pipe->vram_mapped_bytes();
+    require(post_r1_vram < r1_peak, "RAII RenderScratchGuard must drop VRAM below render #1 peak");
+    {
+      perf::RunScope scope;
+      in.prompt = "serve tight vram distinct second prompt forcing encode phase";
+      in.seed = 102;
+      const engine::RenderResult r2 = pipe->render(in, stream, nullptr, nullptr);
+      require(!r2.frames.empty() && !r2.audio.empty(), "serve tight render #2 must produce decoded frames + audio");
+      require(r2.is_cache_hit == 0, "serve tight render #2 with new prompt must miss prompt cache and run encode");
+      require(r2.peak_bytes <= tight_serve_budget, "serve tight render #2 peak VRAM must stay within tight budget");
+    }
+    {
+      perf::RunScope scope;
+      in.seed = 103;
+      const engine::RenderResult r3 = pipe->render(in, stream, nullptr, nullptr);
+      require(!r3.frames.empty() && !r3.audio.empty(), "serve tight render #3 must produce decoded frames + audio");
+      require(r3.is_cache_hit == 1, "serve tight render #3 with repeated prompt must hit prompt cache");
+    }
+    require(pipe->vram_mapped_bytes() == post_r1_vram,
+            "RAII RenderScratchGuard must leave 0 leaked phase scratch across repeated serve renders");
+    pipe->release_vram(stream);
+    require(Pinned::total_pinned_bytes() == pin_before, "zero leaked pinned RAM after serve tight cycle");
+
+    // ResourceKind::pin exhaustion alone must evict dit_weights via gpu::pick_evictions() even when VRAM & RAM fit.
+    {
+      constexpr std::size_t k_gib = std::size_t(1) << 30;
+      gpu::Snapshot snap{};
+      snap.limits = {
+          {{gpu::ResourceKind::device, 0}, {.free_bytes = 20 * k_gib, .owned_bytes = 4 * k_gib}, true, false},
+          {{gpu::ResourceKind::ram, 0}, {.free_bytes = 64 * k_gib, .owned_bytes = 8 * k_gib}, true, false},
+          {{gpu::ResourceKind::pin, 0}, {.free_bytes = 256u << 20, .owned_bytes = 8 * k_gib}, true, false},
+      };
+      const std::array<gpu::EvictableStage, 2> stages{{
+          {.stage_id = 0u, .role = gpu::StageRole::scratch, .vram_bytes = 512u << 20, .host_bytes = 0u,
+           .reload_cost_ms = 0.0, .pinned_required = false, .pin_bytes = 0u},
+          {.stage_id = 2u, .role = gpu::StageRole::backbone_resident, .vram_bytes = 4 * k_gib, .host_bytes = 8 * k_gib,
+           .reload_cost_ms = 500.0, .pinned_required = false, .pin_bytes = 8 * k_gib},
+      }};
+      const std::array<gpu::PhaseCost, 1> incoming{{
+          {gpu::Phase::encode, 0, {gpu::ResourceKind::pin, 0}, 2 * k_gib, 0},
+      }};
+      const gpu::EvictionPlan ep = gpu::pick_evictions(snap, stages, incoming, 0);
+      require(ep.fits && std::ranges::find(ep.stage_ids, 2u) != ep.stage_ids.end(),
+              "gpu::pick_evictions must evict dit_weights on ResourceKind::pin exhaustion alone");
+    }
+    std::printf("PASS magi2_serve_tight_vram_encode_sample_decode_cycle\n");
+  }
+
+  // Test 2: magi2_shared_gpu_peer_balloon_admission
+  {
+    const auto vinfo = cuda::device_vram_info(0);
+    const std::size_t keep_bytes = std::size_t(1024) << 20;
+    const std::size_t balloon_bytes = (vinfo.free_bytes > keep_bytes) ? ((vinfo.free_bytes - keep_bytes) * 7u) / 8u : 0u;
+    void* peer_balloon = nullptr;
+    if (balloon_bytes >= (std::size_t(64) << 20)) {
+      CUDA_CHECK(cudaMalloc(&peer_balloon, balloon_bytes));
+    }
+    ScopeGuard free_balloon([&] {
+      if (peer_balloon != nullptr) (void)cudaFree(peer_balloon);
+    });
+
+    auto pipe = fam.create();
+    engine::Options opts{};
+    opts.checkpoint = base_ckpt;
+    opts.text_encoder = qwen_ckpt;
+    opts.device = 0;
+    opts.steps = 2;
+    opts.is_decode = true;
+    opts.is_cache = false;
+    opts.is_oneshot = true;
+    opts.has_explicit_vram_budget = true;
+    opts.vram_budget_bytes = vinfo.total_bytes;
+    opts.extra = {"fps=12.5", "seconds=0.5", "turbo-vae=" + parse::utf8_from_path(tvae_ckpt),
+                  "audio-vae=" + parse::utf8_from_path(avae_path),
+                  "audio-latent-stats=" + parse::utf8_from_path(astats_path)};
+    pipe->configure(opts, prof, stream, nullptr, nullptr);
+    tela_inputs in{};
+    in.prompt = "shared gpu peer balloon admission test";
+    in.width = 64;
+    in.height = 64;
+    in.seed = 202;
+    const engine::RenderResult r = pipe->render(in, stream, nullptr, nullptr);
+    require(!r.frames.empty() && !r.audio.empty(), "peer-balloon render must succeed cleanly without raw OOM");
+    pipe->release_vram(stream);
+    std::printf("PASS magi2_shared_gpu_peer_balloon_admission (balloon=%.1f MiB)\n",
+                double(balloon_bytes) / double(1u << 20));
+  }
+
+  // Test 3: magi2_free_vram_unpins_tier1_and_clears_plan
+  // POST /free (free_vram) must unpin ALL Tier-1 slabs and zero plan_ counters.
+  {
+    const std::size_t pin_before = Pinned::total_pinned_bytes();
+    Dit dit;
+    WeightLoadOptions lo{};
+    lo.budget.allow_resident_weights = false;
+    lo.budget.host_pin_budget_bytes = std::size_t(512) << 20;
+    dit.load(base_ckpt, lo, prof, stream);
+    require(dit.weights().tier1_pinned_bytes() > 0u && dit.weights().summary().tier1_bytes > 0u,
+            "Tier-1 load must pin host slabs");
+    dit.free_vram(stream);
+    require(dit.weights().tier1_pinned_bytes() == 0u, "free_vram must unpin all Tier-1 slabs");
+    require(dit.weights().summary().vram_bytes == 0u && dit.weights().summary().tier1_bytes == 0u &&
+                dit.weights().summary().vram_pieces == 0 && dit.weights().summary().tier1_pieces == 0,
+            "free_vram must zero plan_ summary fields");
+    require(dit.vram_bytes() == 0u && Pinned::total_pinned_bytes() == pin_before,
+            "free_vram must leave 0 VRAM and 0 pinned RAM");
+    dit.release_all();
+
+    auto pipe = fam.create();
+    engine::Options opts{};
+    opts.checkpoint = base_ckpt;
+    opts.text_encoder = qwen_ckpt;
+    opts.device = 0;
+    opts.steps = 1;
+    opts.is_decode = false;
+    opts.is_cache = false;
+    opts.is_oneshot = false;
+    opts.has_explicit_vram_budget = true;
+    opts.vram_budget_bytes = 0u;
+    opts.has_explicit_ram_budget = true;
+    opts.ram_budget_bytes = std::size_t(512) << 20;
+    opts.extra = {"fps=12.5", "seconds=0.5"};
+    pipe->configure(opts, prof, stream, nullptr, nullptr);
+    tela_inputs in{};
+    in.prompt = "free vram unpin tier1 pipeline test";
+    in.width = 64;
+    in.height = 64;
+    in.seed = 303;
+    (void)pipe->render(in, stream, nullptr, nullptr);
+    require(pipe->residency_status().host_resident_bytes > 0u,
+            "--vram-budget 0 stream-only render must realize Tier-1 weights before POST /free");
+    pipe->free_vram(stream);
+    require(pipe->vram_mapped_bytes() == 0u && pipe->residency_status().host_resident_bytes == 0u &&
+                Pinned::total_pinned_bytes() == pin_before,
+            "POST /free (free_vram) must unpin Tier-1 slabs and zero VRAM + host residency");
+    const engine::RenderResult r_after_free = pipe->render(in, stream, nullptr, nullptr);
+    require(!r_after_free.latent.empty(), "render after POST /free must re-realize and recover cleanly");
+    pipe->release_vram(stream);
+    std::printf("PASS magi2_free_vram_unpins_tier1_and_clears_plan\n");
+  }
+
+  // Test 4: magi2_strict_fastpath_atomic_rollback_and_reuse_pin_accounting
+  {
+    const std::size_t pin_before = Pinned::total_pinned_bytes();
+    auto pipe = fam.create();
+    engine::Options opts{};
+    opts.checkpoint = base_ckpt;
+    opts.text_encoder = qwen_ckpt;
+    opts.device = 0;
+    opts.steps = 1;
+    opts.is_decode = false;
+    opts.is_cache = false;
+    opts.is_oneshot = false;
+    opts.has_explicit_vram_budget = true;
+    opts.vram_budget_bytes = checked::add(cuda::process_usage_bytes(0).value_or(0u), std::size_t(512) << 20);
+    opts.extra = {"fps=12.5", "seconds=0.5"};
+    pipe->configure(opts, prof, stream, nullptr, nullptr);
+    tela_inputs in{};
+    in.prompt = "strict rollback probe";
+    in.width = 64;
+    in.height = 64;
+    in.seed = 404;
+    (void)pipe->render(in, stream, nullptr, nullptr);
+    require(pipe->vram_mapped_bytes() > 0u, "initial warm render must leave DiT resident");
+
+    {
+      const admission::Ledger::Budget tiny_pin(
+          cuda::memory_ledger(),
+          {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::pin, 0}, 0, 1u}});
+      engine::Options tight = opts;
+      tight.vram_budget_bytes = std::size_t(1) << 20;
+      tight.has_explicit_ram_budget = true;
+      tight.ram_budget_bytes = std::size_t(512) << 20;
+      tight.is_strict_fastpath = true;
+      const std::string err = check::error_of([&] { pipe->configure(tight, prof, stream, nullptr, nullptr); });
+      require(err.find("--strict-fastpath") != std::string::npos,
+              "warm rebudget strict-fastpath Tier-1 spill must throw, got: " + err);
+      require(pipe->vram_mapped_bytes() == 0u && pipe->residency_status().host_resident_bytes == 0u &&
+                  Pinned::total_pinned_bytes() == pin_before,
+              "failed warm rebudget must roll back atomically to parked (0 VRAM, 0 Tier-1 pins)");
+    }
+
+    // Recovery after atomic park: next configure + render succeeds cleanly.
+    pipe->configure(opts, prof, stream, nullptr, nullptr);
+    const engine::RenderResult r_rec = pipe->render(in, stream, nullptr, nullptr);
+    require(!r_rec.latent.empty(), "render after atomic strict-fastpath rollback must recover cleanly");
+    pipe->release_vram(stream);
+
+    // Warm-serve --reuse with varying prompt lengths must not re-realize resident weights.
+    {
+      auto rpipe = fam.create();
+      engine::Options ropts{};
+      ropts.checkpoint = base_ckpt;
+      ropts.text_encoder = qwen_ckpt;
+      ropts.device = 0;
+      ropts.steps = 3;
+      ropts.is_decode = false;
+      ropts.is_cache = false;
+      ropts.is_oneshot = false;
+      ropts.extra = {"fps=12.5", "seconds=0.5", "reuse=on"};
+      rpipe->configure(ropts, prof, stream, nullptr, nullptr);
+      tela_inputs rin{};
+      rin.width = 64;
+      rin.height = 64;
+      rin.seed = 405;
+      rin.prompt = "short";
+      {
+        perf::RunScope scope;
+        (void)rpipe->render(rin, stream, nullptr, nullptr);
+        const auto lp = perf::state().last_emitted();
+        require(lp.has_value() && lp->summary.find("dit_realizes=1") != std::string::npos,
+                "reuse warm-serve render #1 must realize DiT once");
+      }
+      rin.prompt = "a substantially longer multi-clause prompt string to vary token count under warm reuse serve";
+      {
+        perf::RunScope scope;
+        (void)rpipe->render(rin, stream, nullptr, nullptr);
+        const auto lp = perf::state().last_emitted();
+        require(lp.has_value() && lp->summary.find("dit_realizes=1") != std::string::npos,
+                "reuse warm-serve render #2 with different prompt length must not thrash rebudget (got: " +
+                    (lp ? lp->summary : "<none>") + ")");
+      }
+      rpipe->release_vram(stream);
+    }
+
+    // Mixed-length CFG prepare_workspace must preserve moe_token_chunk_ when shorter pass runs.
+    {
+      Dit cdit;
+      WeightLoadOptions clo{};
+      cdit.load(base_ckpt, clo, prof, stream);
+      cdit.prepare_workspace(4096, 4096, {3800, 148, 148}, false, 0, 0, 8192, 0);
+      require(cdit.moe_token_chunk() == 8192, "planned moe_token_chunk=8192 must stick");
+      cdit.prepare_workspace(128, 128, {64, 32, 32}, false, 0, 0, 0, 0);
+      require(cdit.moe_token_chunk() == 8192,
+              "shorter mixed-length CFG prepare_workspace must not clobber moe_token_chunk_");
+      cdit.release_all();
+    }
+
+    // B1 cap/floor SSOT: DitWeights::load explicit vram_cap_bytes must respect vram::usable_bytes().
+    {
+      WeightLoadOptions blo{};
+      blo.budget.vram_cap_bytes = std::size_t(64) << 20;
+      const std::size_t expected_usable = vram::usable_bytes(0, 0, blo.budget.vram_cap_bytes, 0);
+      DitWeights bw = DitWeights::load(base_ckpt, blo, stream);
+      require(bw.summary().vram_bytes <= expected_usable,
+              "DitWeights::load must clamp Tier-0 VRAM by vram::usable_bytes(dev, 0, vram_cap_bytes, 0)");
+      bw.release_all();
+    }
+
+    // TeaCache step-cache pinned RAM overhead must stay < 4 KiB (256 B scalar buffer, zero 128 MiB PinnedUploader).
+    const std::size_t pin_sc0 = Pinned::total_pinned_bytes();
+    Arena sc_lat_arena;
+    Arena sc_ws_arena;
+    sc_lat_arena.resize(checked::round_up(std::size_t(48) * 16u * sizeof(float), 256u));
+    CUDA_CHECK(cudaMemsetAsync(sc_lat_arena.at(0), 0, sc_lat_arena.capacity(), stream));
+    SamplingRequest sreq{};
+    sreq.d_vid = reinterpret_cast<float*>(sc_lat_arena.at(0));
+    sreq.vid_channels = 48;
+    sreq.vid_spatial = 16;
+    sreq.video_t = 1;
+    sreq.video_h = 4;
+    sreq.video_w = 4;
+    sreq.sched = build_schedule(5, {}, 7.0f, 3.0f, 1.0f);
+    sreq.step_cache.step_cache = plan::StepCache::tea;
+    sreq.step_cache.tea_threshold = 0.0f;
+    std::size_t peak_sc_pin_delta = 0u;
+    auto eval_zero = [&](const VelocityEval& ev) {
+      const std::size_t cur_pin = Pinned::total_pinned_bytes();
+      if (cur_pin > pin_sc0) peak_sc_pin_delta = std::max(peak_sc_pin_delta, cur_pin - pin_sc0);
+      CUDA_CHECK(cudaMemsetAsync(ev.v_vid_out, 0, std::size_t(48) * 16u * sizeof(float), stream));
+    };
+    auto noop_step = [](int, int, double) {};
+    run_sampling_loop(sreq, sc_ws_arena, eval_zero, noop_step, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    require(peak_sc_pin_delta <= 4096u,
+            "step-cache pinned scalar buffer must stay <= 4 KiB (got " + std::to_string(peak_sc_pin_delta) + " B)");
+    require(Pinned::total_pinned_bytes() == pin_sc0, "step-cache pinned scalar buffer must release cleanly");
+    std::printf("PASS magi2_strict_fastpath_atomic_rollback_and_reuse_pin_accounting (sc_pin=%zu B)\n",
+                peak_sc_pin_delta);
+  }
+}
+
 void run_measure_scratch(const fs::path& ckpt) {
   CUDA_CHECK(cudaSetDevice(0));
   gpu::Stream stream(true);
   const gpu::Profile prof = gpu::pick(gpu::read(0), {});
   Dit dit;
   WeightLoadOptions lo{};
-  lo.vram_budget_bytes = std::size_t(2048) << 20;
+  lo.budget.vram_cap_bytes = 0u;
   dit.load(ckpt, lo, prof, stream);
   const std::size_t s12_d = dit.scratch_bytes(30680, 30680, {30000, 215, 465}, false);
   const std::size_t s12_s = dit.scratch_bytes(30680, 30680, {30000, 215, 465}, true);
@@ -1339,7 +1671,7 @@ void run_parity_dump(const fs::path& dir) {
 
   Dit dit;
   WeightLoadOptions lo{};
-  lo.vram_budget_bytes = std::size_t(2048) << 20;
+  lo.budget.vram_cap_bytes = 0u;
   dit.load(ckpt, lo, prof, stream);
   dit.set_cuda_graph(plan::CudaGraph::off);
 
@@ -1465,5 +1797,6 @@ int main(int argc, char** argv) {
     test_scenario10_decode_latents_end_to_end(tmp.dir);
     test_scenario11_audio_and_video_ref2v(tmp.dir, prof, stream);
     test_scenario12_oneshot_deferred_decode_est_and_perf(base_ckpt, cfg, tmp.dir, prof, stream);
+    test_scenario13_to_16_ssot_vram_lifecycle(base_ckpt, cfg, tmp.dir, prof, stream);
   });
 }

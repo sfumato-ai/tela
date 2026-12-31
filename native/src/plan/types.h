@@ -1,7 +1,9 @@
 #pragma once
 
+#include "core/checked.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "plan/layout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +20,7 @@ inline constexpr double k_default_reuse_ratio = 0.60;
 inline constexpr double k_adaptive_step1_ratio = 0.48;
 inline constexpr double k_adaptive_step2_ratio = 0.60;
 inline constexpr double k_adaptive_max_ratio = 0.72;
+inline constexpr double k_ref_cache_auto_ratio = 0.35;
 
 inline int scaled_blocks(double ratio, int blocks) noexcept {
   return blocks > 0 ? std::clamp(int(std::lround(ratio * double(blocks))), 0, blocks) : 0;
@@ -121,6 +124,48 @@ inline std::string ref_cache_mode_label(const Settings& settings) {
   if (settings.ref_cache == RefCache::on) return "dna";
   if (settings.ref_cache == RefCache::auto_) return "auto";
   return "dna:" + detail::format_step_mask(settings.ref_cache_mask, 64);
+}
+
+inline std::size_t reuse_pin_bytes(const Settings& settings, const Layout& layout, const ModelDims& dims) {
+  if (dims.blocks <= 0 || dims.heads <= 0 || dims.head_dim <= 0 || layout.rows <= 0) return 0u;
+  const int reusable = layout.rows - layout.reusable_begin;
+  if (reusable <= 0) return 0u;
+
+  const bool ref_active =
+      (settings.ref_cache != RefCache::off) &&
+      (settings.ref_cache != RefCache::auto_ ||
+       (static_cast<double>(reusable) / static_cast<double>(layout.rows)) >= k_ref_cache_auto_ratio);
+
+  int max_blocks = 0;
+  if (ref_active) {
+    max_blocks = dims.blocks;
+  } else if (settings.reuse_blocks != 0) {
+    if (settings.reuse_adaptive) {
+      max_blocks = scaled_blocks(k_adaptive_max_ratio, dims.blocks);
+    } else {
+      const int base = (settings.reuse_blocks < 0) ? scaled_blocks(k_default_reuse_ratio, dims.blocks)
+                                                   : settings.reuse_blocks;
+      max_blocks = std::min(base, dims.blocks);
+    }
+  }
+  if (max_blocks <= 0) return 0u;
+
+  constexpr std::size_t k_bf16_bytes = 2u;
+  constexpr std::size_t k_reuse_align = 256u;
+  const std::size_t eff_kv_heads = static_cast<std::size_t>(dims.effective_kv_heads());
+  const std::size_t eff_boundary_dim = static_cast<std::size_t>(dims.effective_boundary_dim());
+  const std::size_t raw_kv = checked::mul(
+      checked::mul(std::size_t(2) * static_cast<std::size_t>(reusable), eff_kv_heads),
+      checked::mul(static_cast<std::size_t>(dims.head_dim), k_bf16_bytes));
+  const std::size_t slot_b = checked::round_up(raw_kv, k_reuse_align);
+  const std::size_t bound_b =
+      checked::round_up(checked::mul(checked::mul(static_cast<std::size_t>(reusable), eff_boundary_dim), k_bf16_bytes),
+                        k_reuse_align);
+  std::size_t total = checked::add(checked::mul(static_cast<std::size_t>(max_blocks), slot_b), bound_b);
+  if (!ref_active && settings.reuse_adaptive && max_blocks > scaled_blocks(k_adaptive_step1_ratio, dims.blocks)) {
+    total = checked::add(total, checked::mul(std::size_t(2), bound_b));
+  }
+  return total;
 }
 
 }  // namespace tela::plan

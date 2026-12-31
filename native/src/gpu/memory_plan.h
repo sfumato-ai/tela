@@ -14,13 +14,13 @@
 
 namespace tela::vram {
 
-inline constexpr double k_default_pcie_gbps = 24.0;  // dead-wiring-ok: Wave M0 shared primitive
+inline constexpr double k_default_pcie_gbps = 24.0;
 
 int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,
                  std::span<const std::size_t> extra_block_bytes = {}) noexcept;
 
 template <class MeasureFn>
-int pick_spatial_tile(int h, int w, std::optional<std::size_t> avail_bytes, std::span<const int> candidates,  // dead-wiring-ok: Wave M0 shared primitive
+int pick_spatial_tile(int h, int w, std::optional<std::size_t> avail_bytes, std::span<const int> candidates,
                       MeasureFn&& measure_bytes) {
   if (!avail_bytes.has_value() || h <= 0 || w <= 0 || candidates.empty()) return 0;
   const int max_dim = std::max(h, w);

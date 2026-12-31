@@ -355,7 +355,7 @@ void run_tests() {
   {
     Dit warm;
     WeightLoadOptions wo{};
-    wo.vram_budget_bytes = std::size_t(512) << 20;
+    wo.budget.vram_cap_bytes = 0u;
     warm.load(ckpt, wo, prof, stream);
     DevInputs win = make_dev_inputs(cfg, 2, 2, 2, 4, 4, stream);
     warm.forward(win.view(), stream);
@@ -381,7 +381,7 @@ void run_tests() {
     {
       Dit ref_dit;
       WeightLoadOptions lo{};
-      lo.vram_budget_bytes = std::size_t(512) << 20;
+      lo.budget.vram_cap_bytes = 0u;
       lo.piece_soft_cap_bytes = std::size_t(1536) << 20;
       lo.placement_order = core::PlacementOrder::prefix;
       ref_dit.load(ckpt, lo, prof, stream);
@@ -397,7 +397,7 @@ void run_tests() {
     {
       Dit split_dit;
       WeightLoadOptions lo{};
-      lo.vram_budget_bytes = std::size_t(512) << 20;
+      lo.budget.vram_cap_bytes = 0u;
       lo.piece_soft_cap_bytes = split_cap;
       lo.placement_order = core::PlacementOrder::interleaved;
       split_dit.load(ckpt, lo, prof, stream);
@@ -433,11 +433,14 @@ void run_tests() {
     {
       Dit pref_dit;
       WeightLoadOptions lo{};
-      lo.vram_budget_bytes = partial_vram;
-      lo.host_pin_budget_bytes = partial_pin;
+      lo.budget.host_pin_budget_bytes = partial_pin;
       lo.piece_soft_cap_bytes = split_cap;
       lo.placement_order = core::PlacementOrder::prefix;
-      pref_dit.load(ckpt, lo, prof, stream);
+      pref_dit.prepare_layout(ckpt, lo, prof);
+      VramPlan vp{};
+      vp.fits = true;
+      vp.weight_vram_target = partial_vram;
+      pref_dit.realize_plan(vp, lo.budget, stream);
       const PieceSummary ps = pref_dit.weights().summary();
       require(ps.vram_pieces > 0 && ps.tier1_pieces > 0 && ps.tier2_pieces > 0,
               "prefix partial budget must populate all 3 tiers");
@@ -453,11 +456,14 @@ void run_tests() {
     {
       Dit inter_dit;
       WeightLoadOptions lo{};
-      lo.vram_budget_bytes = partial_vram;
-      lo.host_pin_budget_bytes = partial_pin;
+      lo.budget.host_pin_budget_bytes = partial_pin;
       lo.piece_soft_cap_bytes = split_cap;
       lo.placement_order = core::PlacementOrder::interleaved;
-      inter_dit.load(ckpt, lo, prof, stream);
+      inter_dit.prepare_layout(ckpt, lo, prof);
+      VramPlan vp{};
+      vp.fits = true;
+      vp.weight_vram_target = partial_vram;
+      inter_dit.realize_plan(vp, lo.budget, stream);
       const PieceSummary is = inter_dit.weights().summary();
       require(is.vram_pieces > 0 && is.tier1_pieces > 0 && is.tier2_pieces > 0,
               "interleaved partial budget must populate all 3 tiers");
@@ -494,14 +500,19 @@ void run_tests() {
       require_bit_exact(iv, ref_v, "interleaved 3-tier video");
       require_bit_exact(ia, ref_a, "interleaved 3-tier audio");
 
-      require(inter_dit.rebudget(std::size_t{0}, stream), "interleaved rebudget partial -> 0");
+      WeightBudgetConfig b_zero = inter_dit.weights().options().budget;
+      b_zero.allow_resident_weights = false;
+      require(inter_dit.rebudget(0u, b_zero, stream), "interleaved rebudget partial -> 0");
       require(inter_dit.weights().summary().vram_pieces == 0, "rebudget(0) clears all VRAM pieces");
       inter_dit.forward(in.view(0.6f), stream);
       const auto [z_v, z_a] = download_outputs(in, cfg, stream);
       require_bit_exact(z_v, ref_v, "interleaved rebudget(0) video");
       require_bit_exact(z_a, ref_a, "interleaved rebudget(0) audio");
 
-      require(inter_dit.rebudget(std::size_t(512) << 20, stream), "interleaved rebudget 0 -> full");
+      WeightBudgetConfig b_full = inter_dit.weights().options().budget;
+      b_full.allow_resident_weights = true;
+      b_full.vram_cap_bytes = 0u;
+      require(inter_dit.rebudget(std::size_t(512) << 20, b_full, stream), "interleaved rebudget 0 -> full");
       require(inter_dit.weights().summary().vram_pieces == pc && inter_dit.weights().tier1_pinned_bytes() == 0,
               "rebudget(full) promotes all pieces to VRAM and frees Tier-1 slabs");
       inter_dit.forward(in.view(0.6f), stream);
@@ -509,7 +520,9 @@ void run_tests() {
       require_bit_exact(f_v, ref_v, "interleaved rebudget(full) video");
       require_bit_exact(f_a, ref_a, "interleaved rebudget(full) audio");
 
-      require(inter_dit.rebudget(partial_vram, stream), "interleaved rebudget full -> partial");
+      WeightBudgetConfig b_part = b_full;
+      b_part.vram_cap_bytes = 0u;
+      require(inter_dit.rebudget(partial_vram, b_part, stream), "interleaved rebudget full -> partial");
       inter_dit.forward(in.view(0.6f), stream);
       const auto [p2_v, p2_a] = download_outputs(in, cfg, stream);
       require_bit_exact(p2_v, ref_v, "interleaved rebudget(partial) video");
@@ -528,12 +541,15 @@ void run_tests() {
 
       Dit spill_dit;
       WeightLoadOptions lo{};
-      lo.vram_budget_bytes = std::min(adapter_bytes - 256u, max_non_adapter_bytes * 3u);
-      lo.host_pin_budget_bytes = std::size_t(512) << 20;
+      lo.budget.host_pin_budget_bytes = std::size_t(512) << 20;
       lo.slab_max_bytes = slab_cap;
       lo.piece_soft_cap_bytes = split_cap;
       lo.placement_order = core::PlacementOrder::interleaved;
-      spill_dit.load(ckpt, lo, prof, stream);
+      spill_dit.prepare_layout(ckpt, lo, prof);
+      VramPlan vp{};
+      vp.fits = true;
+      vp.weight_vram_target = std::min(adapter_bytes - 256u, max_non_adapter_bytes * 3u);
+      spill_dit.realize_plan(vp, lo.budget, stream);
       const PieceSummary ss = spill_dit.weights().summary();
       require(ss.tier1_partial_pin && ss.vram_pieces > 0 && ss.tier1_pieces > 0 && ss.tier2_pieces > 0,
               "interleaved partial-pin spillover must retain Tier-0 + pinned slabs < k and spill >= k to Tier-2");

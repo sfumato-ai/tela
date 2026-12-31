@@ -35,15 +35,6 @@ struct PiecePlacement {
 };
 static_assert(std::is_trivially_copyable_v<PiecePlacement>);
 
-struct Tier1BudgetInput {
-  std::size_t pin_free_bytes = 0;
-  std::size_t ram_avail_bytes = 0;
-  std::size_t pin_headroom_bytes = 0;
-  std::size_t runtime_reserve_bytes = 0;
-  bool allow_pin = true;
-};
-static_assert(std::is_trivially_copyable_v<Tier1BudgetInput>);
-
 struct Tier1Budget {
   std::size_t host_pin_budget_bytes = 0;
   std::size_t runtime_reserve_bytes = 0;
@@ -74,7 +65,6 @@ struct TierPlan {
 
 Tier1Budget plan_tier1_budget(const os::HostBudget& host_budget, std::size_t runtime_reserve_bytes = 0,
                               std::size_t pin_headroom_bytes = 0) noexcept;
-Tier1Budget plan_tier1_budget(const Tier1BudgetInput& in) noexcept;
 
 TierPlan plan_tiers(std::span<const PieceSpec> pieces, const TierPlanInput& input);
 

@@ -65,8 +65,6 @@ struct AdaptiveBoundary {
 
 namespace {
 
-constexpr double k_ref_cache_auto_ratio = 0.35;
-
 bool spark_rows_in_range(const plan::Layout& layout) {
   return spark::sparse_rows(layout) >= attn::k_spark_min_sparse_rows &&
          layout.rows <= attn::k_spark_max_rows;

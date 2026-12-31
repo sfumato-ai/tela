@@ -389,7 +389,7 @@ void verify_stream_all_pieces(const DitWeights& w, cudaStream_t stream) {
 void test_tiers_spillover_rebudget_and_lifecycle(const fs::path& bf16_ckpt, cudaStream_t stream) {
   {
     WeightLoadOptions warm{};
-    warm.vram_budget_bytes = std::size_t(512) << 20;
+    warm.budget.vram_cap_bytes = 0u;
     DitWeights w_warm = DitWeights::load(bf16_ckpt, warm, stream);
     w_warm.release_all();
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -400,7 +400,7 @@ void test_tiers_spillover_rebudget_and_lifecycle(const fs::path& bf16_ckpt, cuda
 
   {
     WeightLoadOptions opts{};
-    opts.vram_budget_bytes = std::size_t(512) << 20;
+    opts.budget.vram_cap_bytes = 0u;
     DitWeights w = DitWeights::load(bf16_ckpt, opts, stream);
     const PieceSummary s = w.summary();
     require(s.vram_pieces == s.total_pieces && s.tier1_pieces == 0 && s.tier2_pieces == 0,
@@ -420,7 +420,9 @@ void test_tiers_spillover_rebudget_and_lifecycle(const fs::path& bf16_ckpt, cuda
 
     const std::uint64_t wh0 = w.weights_hash();
     const std::uint64_t th0 = w.tier_layout_hash();
-    require(w.rebudget(std::size_t(0), stream), "rebudget VRAM -> Tier1 must update tier_layout_hash");
+    WeightBudgetConfig b_stream = opts.budget;
+    b_stream.allow_resident_weights = false;
+    require(w.rebudget(0u, b_stream, stream), "rebudget VRAM -> Tier1 must update tier_layout_hash");
     require(w.weights_hash() == wh0, "weights_hash must be invariant across rebudget");
     require(w.tier_layout_hash() != th0, "tier_layout_hash must change on rebudget");
     const PieceSummary s1 = w.summary();
@@ -429,7 +431,8 @@ void test_tiers_spillover_rebudget_and_lifecycle(const fs::path& bf16_ckpt, cuda
     require(w.tier1_pinned_bytes() > 0, "Tier-1 pinned bytes must be positive");
     verify_stream_all_pieces(w, stream);
 
-    require(w.rebudget(std::size_t(512) << 20, stream), "rebudget Tier1 -> VRAM must update tier_layout_hash");
+    require(w.rebudget(std::size_t(512) << 20, opts.budget, stream),
+            "rebudget Tier1 -> VRAM must update tier_layout_hash");
     require(w.tier1_pinned_bytes() == 0, "rebudget back to full VRAM must release all Tier-1 slabs");
     w.release_all();
   }
@@ -442,8 +445,8 @@ void test_tiers_spillover_rebudget_and_lifecycle(const fs::path& bf16_ckpt, cuda
         cuda::memory_ledger(), {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::pin, 0}, 0, pin_cap}});
 
     WeightLoadOptions opts{};
-    opts.vram_budget_bytes = std::size_t(0);
-    opts.host_pin_budget_bytes = std::size_t(512) << 20;
+    opts.budget.allow_resident_weights = false;
+    opts.budget.host_pin_budget_bytes = std::size_t(512) << 20;
     opts.slab_max_bytes = slab_cap;
     opts.piece_soft_cap_bytes = std::size_t(1) << 20;
     DitWeights w = DitWeights::load(bf16_ckpt, opts, stream);
@@ -461,9 +464,9 @@ void test_tiers_spillover_rebudget_and_lifecycle(const fs::path& bf16_ckpt, cuda
 
   {
     WeightLoadOptions bad{};
-    bad.vram_budget_bytes = std::size_t(0);
+    bad.budget.allow_resident_weights = false;
     bad.slab_max_bytes = std::size_t(4) << 10;
-    bad.enable_tier1 = true;
+    bad.budget.enable_tier1 = true;
     const std::string err = check::error_of([&] { (void)DitWeights::load(bf16_ckpt, bad, stream); });
     require(!err.empty(), "max_piece_bytes > slab_max_bytes with Tier 1 enabled must fail fast");
   }
@@ -481,7 +484,7 @@ void test_tiers_spillover_rebudget_and_lifecycle(const fs::path& bf16_ckpt, cuda
 void test_allquant_bindings(const fs::path& w4a8_ckpt, const fs::path& exl3_ckpt, cudaStream_t stream) {
   {
     WeightLoadOptions opts{};
-    opts.vram_budget_bytes = std::size_t(512) << 20;
+    opts.budget.vram_cap_bytes = 0u;
     DitWeights w = DitWeights::load(w4a8_ckpt, opts, stream);
     require(w.quant_summary().dense_format == WeightFormat::asym_w4a8_int8, "asym_w4a8 dense summary");
     require(w.quant_summary().moe_w13_format == WeightFormat::asym_w4a8_int8, "asym_w4a8 MoE summary");
@@ -506,7 +509,7 @@ void test_allquant_bindings(const fs::path& w4a8_ckpt, const fs::path& exl3_ckpt
 
   {
     WeightLoadOptions opts{};
-    opts.vram_budget_bytes = std::size_t(512) << 20;
+    opts.budget.vram_cap_bytes = 0u;
     DitWeights w = DitWeights::load(exl3_ckpt, opts, stream);
     require(w.quant_summary().moe_w13_format == WeightFormat::exl3, "EXL3 MoE summary");
     const LayerPieces& lp1 = w.layer_pieces(1);
@@ -665,7 +668,7 @@ void test_quantize_roundtrip_and_hessian(const fs::path& bf16_ckpt, const Config
     require(qst.at("block.layers.0.mhc_attn.proj.weight").dtype == Dtype::f32, "mhc_attn.proj must stay >= BF16");
 
     WeightLoadOptions lo{};
-    lo.vram_budget_bytes = std::size_t(512) << 20;
+    lo.budget.vram_cap_bytes = 0u;
     DitWeights qw = DitWeights::load(rep.index_path, lo, stream);
     const LayerPieces& lp0 = qw.layer_pieces(0);
     const LayerAttnWeights a0 = qw.bind_layer_attn(0, qw.resident_ptr(lp0.attn_piece));
@@ -712,7 +715,7 @@ void test_quantize_roundtrip_and_hessian(const fs::path& bf16_ckpt, const Config
             "Dynamic-NVFP4 router must stay >= BF16");
 
     WeightLoadOptions lo{};
-    lo.vram_budget_bytes = std::size_t(512) << 20;
+    lo.budget.vram_cap_bytes = 0u;
     DitWeights qw = DitWeights::load(rep.index_path, lo, stream);
     const LayerPieces& lp0 = qw.layer_pieces(0);
     const LayerAttnWeights a0 = qw.bind_layer_attn(0, qw.resident_ptr(lp0.attn_piece));
@@ -871,12 +874,12 @@ void test_nvfp4_post_upload_gpu_ops(cudaStream_t stream) {
 void test_tier2_zero_ram_nvfp4_streaming(const fs::path& comfy_ckpt, const fs::path& rba_ckpt, cudaStream_t stream) {
   auto verify_zero_ram_parity = [&](const fs::path& ckpt, const char* label) {
     WeightLoadOptions lo_res{};
-    lo_res.vram_budget_bytes = std::size_t(512) << 20;
+    lo_res.budget.vram_cap_bytes = 0u;
     DitWeights res = DitWeights::load(ckpt, lo_res, stream);
 
     WeightLoadOptions lo_t2{};
-    lo_t2.vram_budget_bytes = 0;
-    lo_t2.enable_tier1 = false;
+    lo_t2.budget.allow_resident_weights = false;
+    lo_t2.budget.enable_tier1 = false;
     DitWeights t2 = DitWeights::load(ckpt, lo_t2, stream);
 
     require(t2.summary().tier2_pieces == t2.piece_count(), std::string(label) + ": expected all pieces in Tier-2");
@@ -957,7 +960,7 @@ void test_convrot_w4a4_dense_and_moe_oracle(const fs::path& ckpt, const Config& 
   const seppia::gpu::Facts facts = gpu::to_seppia_facts(prof.facts);
   const seppia::kernels::moe::LaunchConfig lcfg = gpu::to_moe_config(prof.facts);
   WeightLoadOptions lo{};
-  lo.vram_budget_bytes = std::size_t(512) << 20;
+  lo.budget.vram_cap_bytes = 0u;
   DitWeights w = DitWeights::load(ckpt, lo, stream);
   require(w.quant_summary().dense_format == WeightFormat::convrot_w4a4 &&
               w.quant_summary().moe_w13_format == WeightFormat::convrot_w4a4 &&

@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/bf16.h"
+#include "core/blas.h"
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/checked.h"
@@ -34,7 +35,6 @@ namespace fs = std::filesystem;
 namespace wv = tela::wan_vae;
 
 constexpr float k_res_norm_eps = 1e-8f;
-constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 constexpr int k_tile_overlap_px = 64;
 constexpr int k_rgb_channels = 3;
 
@@ -301,7 +301,7 @@ void run_noncausal_conv3d(nn::Ctx& c, const wv::detail::ConvWeights& w, const __
   const int k = (w.kh == 3 && w.kw == 3) ? (9 * w.c_in) : w.c_in;
   auto col = (w.kh == 3 && w.kw == 3) ? c.alloc<__nv_bfloat16>(hw, k) : nn::Tensor<__nv_bfloat16>{};
   auto y_f32 = c.alloc<float>(frames * hw, w.c_out);
-  auto ws = c.alloc_ws(k_blas_ws_bytes);
+  auto ws = c.alloc_ws(core::k_default_blas_workspace_bytes);
   if (c.is_measuring()) return;
 
   const std::size_t in_frame = std::size_t(hw) * w.c_in;
@@ -329,7 +329,7 @@ void run_noncausal_time_up(nn::Ctx& c, const wv::detail::ConvWeights& w, const _
   auto sc = c.scope();
   const int hw = h * w_dim;
   auto y_f32 = c.alloc<float>(frames * hw, w.c_out);
-  auto ws = c.alloc_ws(k_blas_ws_bytes);
+  auto ws = c.alloc_ws(core::k_default_blas_workspace_bytes);
   if (c.is_measuring()) return;
 
   const std::size_t in_frame = std::size_t(hw) * w.c_in;

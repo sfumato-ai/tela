@@ -1,12 +1,14 @@
 #include "models/magi2/dit.h"
 #include "models/magi2/hessian_capture.h"
 
+#include "core/blas.h"
 #include "core/capacity.h"
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "core/ring.h"
+#include "core/scope_guard.h"
 #include "gpu/seppia.h"
 #include "kernels/attn/phases.h"
 #include "kernels/linear/blas.h"
@@ -40,7 +42,6 @@ namespace smoe = seppia::kernels::moe;
 namespace sw = seppia::weights;
 
 constexpr std::size_t k_align = 256u;
-constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 constexpr float k_rms_eps = 1e-6f;
 static_assert(sizeof(smoe::TileArgs) == k_moe_tile_args_bytes, "TileArgs size mismatch");
 
@@ -195,57 +196,6 @@ void run_mhc_pre_chunked(nn::Ctx& c, const __nv_bfloat16* s_cur, const float* pr
       run_strip(proj_w + std::size_t(m) * 24u * mhc_dim, ro, nm);
     });
   }
-}
-
-constexpr std::size_t sat_round_up(std::size_t bytes, std::size_t align) noexcept {
-  const std::size_t rem = bytes % align;
-  return rem == 0u ? bytes : vram::sat_add(bytes, align - rem);
-}
-
-std::size_t ring_arena_bytes_sat(std::size_t slot_bytes, int slots, std::size_t post_scratch_bytes) noexcept {
-  const std::size_t s = slots > 0 ? static_cast<std::size_t>(slots) : 0u;
-  const std::size_t slot_total = (s > 0u && slot_bytes > std::numeric_limits<std::size_t>::max() / s)
-                                     ? std::numeric_limits<std::size_t>::max()
-                                     : (slot_bytes * s);
-  return vram::sat_add(sat_round_up(slot_total, k_align), sat_round_up(post_scratch_bytes, k_align));
-}
-
-std::size_t ring_arena_bytes(std::size_t slot_bytes, int slots, std::size_t post_scratch_bytes) {
-  const std::size_t slot_total = checked::mul(slot_bytes, static_cast<std::size_t>(slots));
-  return checked::add(checked::round_up(slot_total, k_align), checked::round_up(post_scratch_bytes, k_align));
-}
-
-int compute_ring_slots(const DitWeights& weights, int device, std::size_t scratch_growth,
-                       std::size_t ring_cap) noexcept {
-  const Pieces& sp = weights.stream_pieces();
-  if (sp.copies.empty() || sp.slot_bytes == 0u) return 0;
-  const int min_slots = weights.min_ring_slots();
-  if (min_slots <= 0) return 0;
-  const int max_slots = std::min(min_slots * 2, static_cast<int>(sp.copies.size()));
-  if (max_slots <= min_slots) return min_slots;
-
-  const auto vinfo = cuda::try_device_vram_info(device);
-  if (!vinfo.has_value()) return min_slots;
-  std::size_t free_bytes = vinfo->free_bytes;
-  if (const auto dev_acct = cuda::memory_ledger().inspect({admission::ResourceKind::device, device});
-      dev_acct.has_value() && dev_acct->account.cap_bytes.has_value()) {
-    const std::size_t ledger_used = std::max(dev_acct->account.owned_bytes, dev_acct->account.observed_used_bytes);
-    const std::size_t ledger_avail = vram::sat_sub(*dev_acct->account.cap_bytes, ledger_used);
-    free_bytes = std::min(free_bytes, ledger_avail);
-  }
-  const std::size_t post_b = sat_round_up(weights.post_upload_scratch_bytes(), k_align);
-  const std::size_t avail = vram::sat_add(free_bytes, ring_cap);
-  const std::size_t reserve = vram::sat_add(vram::sat_add(scratch_growth, vram::headroom_bytes(device)), post_b);
-  std::size_t usable_for_ring = vram::sat_sub(avail, reserve);
-  if (const auto& explicit_budget = weights.options().vram_budget_bytes;
-      explicit_budget.has_value() && *explicit_budget > 0u) {
-    const std::size_t budget_rem =
-        vram::sat_sub(vram::sat_sub(*explicit_budget, weights.summary().vram_bytes), post_b);
-    usable_for_ring = std::min(usable_for_ring, budget_rem);
-  }
-  const std::size_t by_vram = usable_for_ring / sp.slot_bytes;
-  return static_cast<int>(
-      std::clamp<std::size_t>(by_vram, static_cast<std::size_t>(min_slots), static_cast<std::size_t>(max_slots)));
 }
 
 linear::ext::Weight prepare_dense_weight(nn::Ctx& c, const linear::ext::Weight& w, int total_rows, int token_chunk,
@@ -488,8 +438,55 @@ void Dit::ensure_active_perm(int active_rows, cudaStream_t stream) {
   active_perm_rows_ = active_rows;
 }
 
+namespace {
+
+template <class Fn>
+void visit_lora_slots(const Config& cfg, Fn&& fn) {
+  for (int l = 0; l < cfg.num_layers; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    if (cfg.attn_modalities(l) == 1) {
+      fn(l, p + "attention.linear_qkv", [](auto& ll) -> auto& { return ll.qkv[0]; });
+      fn(l, p + "attention.linear_proj", [](auto& ll) -> auto& { return ll.proj[0]; });
+    } else {
+      for (int m = 0; m < 3; ++m) {
+        const std::string ms = ".m" + std::to_string(m);
+        fn(l, p + "attention.linear_qkv" + ms, [m](auto& ll) -> auto& { return ll.qkv[static_cast<std::size_t>(m)]; });
+        fn(l, p + "attention.linear_proj" + ms, [m](auto& ll) -> auto& { return ll.proj[static_cast<std::size_t>(m)]; });
+      }
+    }
+    if (!cfg.is_moe_layer(l)) {
+      for (int m = 0; m < 3; ++m) {
+        const std::string ms = ".m" + std::to_string(m);
+        fn(l, p + "mlp.gate_up_proj" + ms, [m](auto& ll) -> auto& { return ll.mm_gu[static_cast<std::size_t>(m)]; });
+        fn(l, p + "mlp.down_proj" + ms, [m](auto& ll) -> auto& { return ll.mm_dn[static_cast<std::size_t>(m)]; });
+      }
+    } else {
+      fn(l, p + "mlp.split_linear", [](auto& ll) -> auto& { return ll.split; });
+      fn(l, p + "mlp.merge_linear", [](auto& ll) -> auto& { return ll.merge; });
+      fn(l, p + "mlp.shared_gate_up_proj", [](auto& ll) -> auto& { return ll.shared_gu; });
+      fn(l, p + "mlp.shared_down_proj", [](auto& ll) -> auto& { return ll.shared_dn; });
+      for (int m = 0; m < 3; ++m) {
+        const std::string ms = ".m" + std::to_string(m);
+        fn(l, p + "mlp.modality_gate_up_proj" + ms, [m](auto& ll) -> auto& { return ll.mod_gu[static_cast<std::size_t>(m)]; });
+        fn(l, p + "mlp.modality_down_proj" + ms, [m](auto& ll) -> auto& { return ll.mod_dn[static_cast<std::size_t>(m)]; });
+      }
+    }
+  }
+}
+
+std::size_t lora_stack_bytes(const Config& cfg, const lora::Stack& stack) {
+  std::size_t bytes = 0;
+  visit_lora_slots(cfg, [&](int, const std::string& key, auto&&) {
+    const std::size_t need = lora::factor_bytes(stack, lora::Apply::branch, key);
+    if (need > 0u) bytes = checked::add(checked::round_up(bytes, k_align), need);
+  });
+  return checked::round_up(bytes, k_align);
+}
+
+}  // namespace
+
 void Dit::prepare_layout(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
-                         const gpu::Profile& profile) {
+                         const gpu::Profile& profile, std::span<const lora::File> loras) {
   release_all();
   device_ = opts.device;
   profile_ = profile;
@@ -502,59 +499,58 @@ void Dit::prepare_layout(const std::filesystem::path& checkpoint_path, const Wei
     weights_ = DitWeights::prepare_layout(checkpoint_path, opts);
     layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
     has_layout_ = true;
+    set_planned_loras(loras);
   } catch (...) {
     release_all();
     throw;
   }
 }
 
-void Dit::realize_layout(const WorkloadShape& workload, cudaStream_t stream, std::span<const lora::File> loras) {
-  TELA_CHECK(has_layout_ && !loaded_, "magi2 dit: realize_layout requires an unrealized prepared layout");
-  try {
-    loaded_ = true;
-    if (!loras.empty()) set_loras(loras, stream);
-
-    std::size_t measured_scratch = scratch_bytes_for_chunk(
-        workload.total_rows, workload.valid_rows, workload.sizes, workload.spark_enabled, k_min_moe_token_chunk,
-        workload.reuse_tail_rows, workload.qkv_chunk);
-    if (workload.uncond_total_rows > 0) {
-      measured_scratch = std::max(
-          measured_scratch,
-          scratch_bytes_for_chunk(workload.uncond_total_rows, workload.uncond_total_rows, workload.uncond_sizes,
-                                  workload.spark_enabled, k_min_moe_token_chunk, 0, workload.qkv_chunk));
-    }
-    const std::size_t min_ring = weights_.estimate_min_ring_bytes(measured_scratch);
-    const std::size_t work_reserve = checked::add(measured_scratch, min_ring);
-    weights_.realize(work_reserve, stream);
-    ensure_sigma_slot();
-  } catch (...) {
-    release_all();
-    throw;
+void Dit::set_planned_loras(std::span<const lora::File> files) {
+  if (!has_layout_ || files.empty()) {
+    planned_lora_bytes_ = 0u;
+    return;
   }
+  const Config& cfg = weights_.config();
+  std::vector<lora::File> branch_files(files.begin(), files.end());
+  for (lora::File& f : branch_files) f.apply = lora::Apply::branch;
+  const lora::Stack stack = lora::open(branch_files, lora_linears(cfg), lora_key_ops());
+  planned_lora_bytes_ = lora_stack_bytes(cfg, stack);
+}
+
+void Dit::realize_plan(const VramPlan& vp, const WeightBudgetConfig& budget, cudaStream_t stream,
+                       std::span<const lora::File> loras) {
+  TELA_CHECK(has_layout_, "magi2 dit: realize_plan requires a prepared layout");
+  ScopeGuard rollback([&] { park_unpinned(stream); });
+  loaded_ = true;
+  if (!loras.empty()) set_loras(loras, stream);
+  weights_.realize(vp.weight_vram_target, budget, stream);
+  ensure_sigma_slot();
+  moe_token_chunk_ = vp.moe_token_chunk;
+  ring_slots_ = vp.ring_slots;
+  rollback.dismiss();
 }
 
 void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
                const gpu::Profile& profile, cudaStream_t stream, const WorkloadShape* workload,
                std::span<const lora::File> loras) {
+  prepare_layout(checkpoint_path, opts, profile, loras);
   if (workload != nullptr) {
-    prepare_layout(checkpoint_path, opts, profile);
-    realize_layout(*workload, stream, loras);
+    const VramPlan vp = make_vram_plan(*workload, 0u, 0u, opts.budget);
+    realize_plan(vp, opts.budget, stream, loras);
     return;
   }
-  release_all();
-  device_ = opts.device;
-  profile_ = profile;
-  seppia_facts_ = gpu::to_seppia_facts(profile.facts);
-  moe_cfg_ = gpu::to_moe_config(profile.facts);
-  attn_dev_ = to_attn_device(profile.facts);
-  attn_path_ = profile.precision.dense;
-  spark_path_ = profile.precision.sparse;
-  weights_ = DitWeights::load(checkpoint_path, opts, stream);
-  layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
-  ensure_sigma_slot();
-  has_layout_ = true;
-  loaded_ = true;
-  if (!loras.empty()) set_loras(loras, stream);
+  try {
+    loaded_ = true;
+    if (!loras.empty()) set_loras(loras, stream);
+    const std::size_t target =
+        opts.budget.allow_resident_weights ? vram::usable_bytes(device_, 0, opts.budget.vram_cap_bytes, 0) : 0u;
+    weights_.realize(target, opts.budget, stream);
+    ensure_sigma_slot();
+  } catch (...) {
+    release_all();
+    throw;
+  }
 }
 
 void Dit::set_loras(std::span<const lora::File> files, cudaStream_t stream) {
@@ -564,6 +560,7 @@ void Dit::set_loras(std::span<const lora::File> files, cudaStream_t stream) {
   if (files.empty()) {
     const gpu::DeviceGuard dg(device_);
     lora_arena_.release();
+    planned_lora_bytes_ = 0u;
     layer_loras_.assign(static_cast<std::size_t>(cfg.num_layers), LayerLoras{});
     ++lora_generation_;
     return;
@@ -575,59 +572,23 @@ void Dit::set_loras(std::span<const lora::File> files, cudaStream_t stream) {
   const lora::Stack stack = lora::open(branch_files, linears, lora_key_ops());
 
   std::vector<LayerLoras> new_loras(static_cast<std::size_t>(cfg.num_layers));
-  auto for_each_lora_slot = [&](auto&& fn) {
-    for (int l = 0; l < cfg.num_layers; ++l) {
-      const std::string p = "layers." + std::to_string(l) + ".";
-      LayerLoras& ll = new_loras[static_cast<std::size_t>(l)];
-      if (cfg.attn_modalities(l) == 1) {
-        fn(p + "attention.linear_qkv", ll.qkv[0]);
-        fn(p + "attention.linear_proj", ll.proj[0]);
-      } else {
-        for (int m = 0; m < 3; ++m) {
-          const std::string ms = ".m" + std::to_string(m);
-          fn(p + "attention.linear_qkv" + ms, ll.qkv[static_cast<std::size_t>(m)]);
-          fn(p + "attention.linear_proj" + ms, ll.proj[static_cast<std::size_t>(m)]);
-        }
-      }
-      if (!cfg.is_moe_layer(l)) {
-        for (int m = 0; m < 3; ++m) {
-          const std::string ms = ".m" + std::to_string(m);
-          fn(p + "mlp.gate_up_proj" + ms, ll.mm_gu[static_cast<std::size_t>(m)]);
-          fn(p + "mlp.down_proj" + ms, ll.mm_dn[static_cast<std::size_t>(m)]);
-        }
-      } else {
-        fn(p + "mlp.split_linear", ll.split);
-        fn(p + "mlp.merge_linear", ll.merge);
-        fn(p + "mlp.shared_gate_up_proj", ll.shared_gu);
-        fn(p + "mlp.shared_down_proj", ll.shared_dn);
-        for (int m = 0; m < 3; ++m) {
-          const std::string ms = ".m" + std::to_string(m);
-          fn(p + "mlp.modality_gate_up_proj" + ms, ll.mod_gu[static_cast<std::size_t>(m)]);
-          fn(p + "mlp.modality_down_proj" + ms, ll.mod_dn[static_cast<std::size_t>(m)]);
-        }
-      }
-    }
-  };
-
-  std::size_t bytes = 0;
-  for_each_lora_slot([&](const std::string& key, std::vector<lora::Factors>&) {
-    const std::size_t need = lora::factor_bytes(stack, lora::Apply::branch, key);
-    if (need > 0) bytes = checked::add(checked::round_up(bytes, k_align), need);
-  });
+  const std::size_t bytes = lora_stack_bytes(cfg, stack);
 
   const gpu::DeviceGuard dg(device_);
   Arena new_arena = prepare_lora_arena(bytes);
   std::size_t off = 0;
-  for_each_lora_slot([&](const std::string& key, std::vector<lora::Factors>& dst) {
+  visit_lora_slots(cfg, [&](int l, const std::string& key, auto&& pick) {
     const std::size_t need = lora::factor_bytes(stack, lora::Apply::branch, key);
-    if (need == 0) return;
+    if (need == 0u) return;
     off = checked::round_up(off, k_align);
-    dst = lora::read_factors(stack, lora::Apply::branch, key, new_arena.at(off), stream);
+    pick(new_loras[static_cast<std::size_t>(l)]) =
+        lora::read_factors(stack, lora::Apply::branch, key, new_arena.at(off), stream);
     off = checked::add(off, need);
   });
   gpu::sync_setup(stream);
 
   lora_arena_ = std::move(new_arena);
+  planned_lora_bytes_ = lora_arena_.capacity();
   layer_loras_ = std::move(new_loras);
   ++lora_generation_;
 }
@@ -639,8 +600,8 @@ void Dit::set_cuda_graph(plan::CudaGraph mode) noexcept {
   }
 }
 
-bool Dit::rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_t stream) {
-  TELA_CHECK(loaded_, "magi2 dit: rebudget called before load");
+bool Dit::rebudget(std::size_t weight_vram_target, const WeightBudgetConfig& budget, cudaStream_t stream) {
+  TELA_CHECK(has_layout_, "magi2 dit: rebudget called before load");
   const gpu::DeviceGuard dg(device_);
   if (stream) gpu::drain_teardown(stream);
   clear_graph();
@@ -648,23 +609,27 @@ bool Dit::rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_
   ring_slots_ = 0;
   moe_token_chunk_ = k_min_moe_token_chunk;
   ring_arena_.release();
-  const bool changed = weights_.rebudget(new_vram_budget_bytes, stream);
+  ScopeGuard rollback([&] { park_unpinned(stream); });
+  const bool changed = weights_.rebudget(weight_vram_target, budget, stream);
+  loaded_ = true;
   ensure_sigma_slot();
+  rollback.dismiss();
   return changed;
 }
 
-bool Dit::shrink_vram_for_workspace(std::size_t target_weight_vram_bytes, cudaStream_t stream) {
-  TELA_CHECK(loaded_, "magi2 dit: shrink_vram_for_workspace called before load");
-  const gpu::DeviceGuard dg(device_);
+void Dit::release_phase_scratch(cudaStream_t stream) noexcept {
+  const gpu::NothrowDeviceGuard dg(device_);
   if (stream) gpu::drain_teardown(stream);
   clear_graph();
   clear_ring();
   ring_slots_ = 0;
   moe_token_chunk_ = k_min_moe_token_chunk;
+  scratch_arena_.release();
   ring_arena_.release();
-  const bool changed = weights_.shrink_vram_for_workspace(target_weight_vram_bytes, stream);
-  ensure_sigma_slot();
-  return changed;
+  spark_perm_arena_.release();
+  active_perm_arena_.release();
+  spark_perm_rows_ = 0;
+  active_perm_rows_ = 0;
 }
 
 void Dit::release_arenas() noexcept {
@@ -682,12 +647,13 @@ void Dit::release_arenas() noexcept {
   active_perm_rows_ = 0;
 }
 
-void Dit::free_vram(cudaStream_t stream) {
-  const gpu::DeviceGuard dg(device_);
+void Dit::park_unpinned(cudaStream_t stream) noexcept {
+  const gpu::NothrowDeviceGuard dg(device_);
   if (stream) gpu::drain_teardown(stream);
   release_arenas();
-  layer_loras_.assign(loaded_ ? static_cast<std::size_t>(weights_.config().num_layers) : 0u, LayerLoras{});
+  layer_loras_.assign(has_layout_ ? static_cast<std::size_t>(weights_.config().num_layers) : 0u, LayerLoras{});
   weights_.release_vram();
+  loaded_ = false;
 }
 
 void Dit::release_vram(cudaStream_t stream) noexcept {
@@ -696,6 +662,7 @@ void Dit::release_vram(cudaStream_t stream) noexcept {
   release_arenas();
   weights_.release_all();
   layer_loras_.clear();
+  planned_lora_bytes_ = 0u;
   has_layout_ = false;
   loaded_ = false;
 }
@@ -705,6 +672,86 @@ void Dit::release_all() noexcept { release_vram(nullptr); }
 std::size_t Dit::vram_bytes() const noexcept {
   return weights_.vram_mapped_bytes() + scratch_arena_.capacity() + ring_arena_.capacity() + lora_arena_.capacity() +
          sigma_arena_.capacity() + spark_perm_arena_.capacity() + active_perm_arena_.capacity();
+}
+
+std::size_t Dit::fixed_vram_bytes() const noexcept {
+  return std::max<std::size_t>(sigma_arena_.capacity(), k_align) +
+         std::max<std::size_t>(lora_arena_.capacity(), planned_lora_bytes_);
+}
+
+std::size_t Dit::phase_scratch_bytes() const noexcept {
+  return scratch_arena_.capacity() + ring_arena_.capacity() + spark_perm_arena_.capacity() +
+         active_perm_arena_.capacity();
+}
+
+std::size_t Dit::moe_bytes_per_token() const noexcept {
+  if (!loaded_ && !has_layout_) return 0u;
+  const Config& cfg = weights_.config();
+  bool has_moe = false;
+  for (int l = 0; l < cfg.num_layers; ++l) {
+    if (cfg.is_moe_layer(l)) {
+      has_moe = true;
+      break;
+    }
+  }
+  if (!has_moe) return 0u;
+  const QuantSummary& qs = weights_.quant_summary();
+  const bool w2_asym =
+      (qs.moe_w2_format == WeightFormat::asym_w4a8_int8 || qs.moe_w2_format == WeightFormat::w3a8_int8);
+  const bool has_non_asym_convrot = (!w2_asym && qs.convrot_groupsize == linear::convrot::k_group_size);
+  return moe_scratch_bytes_per_token(cfg, has_non_asym_convrot);
+}
+
+std::size_t Dit::base_scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
+                                    int reuse_tail_rows, int qkv_chunk) const {
+  const std::size_t s_min = scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, k_min_moe_token_chunk,
+                                                    reuse_tail_rows, qkv_chunk);
+  const std::size_t moe_min =
+      moe_bytes_per_token() * static_cast<std::size_t>(std::min(std::max(0, total_rows), k_min_moe_token_chunk));
+  return vram::sat_sub(s_min, moe_min);
+}
+
+std::size_t Dit::planned_perm_bytes(int total_rows, bool spark_enabled, bool reuse_active) const {
+  if ((!loaded_ && !has_layout_) || total_rows <= 0) return 0u;
+  std::size_t total = 0u;
+  if (spark_enabled) {
+    const std::size_t spark_b =
+        checked::mul(checked::mul(static_cast<std::size_t>(weights_.config().q_heads),
+                                  static_cast<std::size_t>(total_rows)),
+                     sizeof(std::int32_t));
+    total = checked::add(total, checked::round_up(spark_b, k_align));
+  }
+  if (reuse_active) {
+    const std::size_t active_b = checked::mul(static_cast<std::size_t>(total_rows), sizeof(std::int32_t));
+    total = checked::add(total, checked::round_up(active_b, k_align));
+  }
+  return total;
+}
+
+VramPlan Dit::make_vram_plan(const WorkloadShape& wl, std::size_t extra_fixed_bytes, std::size_t owned_vram_bytes,
+                             const WeightBudgetConfig& budget) const {
+  TELA_CHECK(loaded_ || has_layout_, "magi2 dit: make_vram_plan called before prepare_layout");
+  const int max_rows = std::max(wl.total_rows, wl.uncond_total_rows);
+  std::size_t base_s =
+      base_scratch_bytes(wl.total_rows, wl.valid_rows, wl.sizes, wl.spark_enabled, wl.reuse_tail_rows, wl.qkv_chunk);
+  if (wl.uncond_total_rows > 0) {
+    base_s = std::max(base_s, base_scratch_bytes(wl.uncond_total_rows, wl.uncond_total_rows, wl.uncond_sizes,
+                                                 wl.spark_enabled, 0, wl.qkv_chunk));
+  }
+  const std::size_t perm_b = planned_perm_bytes(max_rows, wl.spark_enabled, wl.reuse_tail_rows > 0);
+  VramPlanInput pin{};
+  pin.total_usable_bytes = vram::usable_bytes(device_, owned_vram_bytes, budget.vram_cap_bytes, 0);
+  pin.piece_bytes = weights_.piece_bytes_table();
+  pin.piece_align_bytes = k_align;
+  pin.min_ring_slots = weights_.min_ring_slots();
+  pin.ring_slot_bytes = weights_.max_piece_bytes();
+  pin.upload_scratch_bytes = weights_.upload_scratch_bytes();
+  pin.fixed_work_bytes = checked::add(checked::add(fixed_vram_bytes(), perm_b), extra_fixed_bytes);
+  pin.base_dit_scratch_bytes = base_s;
+  pin.total_rows = max_rows;
+  pin.moe_bytes_per_token = moe_bytes_per_token();
+  pin.allow_resident_weights = budget.allow_resident_weights;
+  return plan_vram(pin);
 }
 
 GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const noexcept {
@@ -796,116 +843,80 @@ std::size_t Dit::ring_bytes() const noexcept {
   if (!loaded_) return 0u;
   const Pieces& sp = weights_.stream_pieces();
   if (sp.copies.empty() || sp.slot_bytes == 0u) return 0u;
-  const int slots =
-      (ring_slots_ > 0) ? ring_slots_ : compute_ring_slots(weights_, device_, 0u, ring_arena_.capacity());
-  return ring_arena_bytes_sat(sp.slot_bytes, slots, weights_.post_upload_scratch_bytes());
-}
-
-std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
-                                        int reuse_tail_rows, int qkv_chunk) const {
-  if (!loaded_ && has_layout_) {
-    const std::size_t measured_scratch = scratch_bytes_for_chunk(
-        total_rows, valid_rows, sizes, spark_enabled, k_min_moe_token_chunk, reuse_tail_rows, qkv_chunk);
-    return checked::add(measured_scratch, weights_.estimate_min_ring_bytes(measured_scratch));
-  }
-  const int chosen_chunk =
-      compute_moe_token_chunk(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
-  const std::size_t need_s =
-      scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, chosen_chunk, reuse_tail_rows, qkv_chunk);
-  const std::size_t ds = vram::sat_sub(need_s, scratch_arena_.capacity());
-  const Pieces& sp = weights_.stream_pieces();
-  if (sp.copies.empty() || sp.slot_bytes == 0u) return ds;
-  const int slots =
-      (ring_slots_ > 0) ? ring_slots_ : compute_ring_slots(weights_, device_, ds, ring_arena_.capacity());
-  const std::size_t need_r = ring_arena_bytes(sp.slot_bytes, slots, weights_.post_upload_scratch_bytes());
-  const std::size_t dr = vram::sat_sub(need_r, ring_arena_.capacity());
-  return checked::add(ds, dr);
-}
-
-int Dit::compute_moe_token_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
-                                 int reuse_tail_rows, int qkv_chunk) const noexcept {
-  if (!loaded_ || total_rows <= k_min_moe_token_chunk) return k_min_moe_token_chunk;
-  const Config& cfg = weights_.config();
-  bool has_moe = false;
-  for (int l = 0; l < cfg.num_layers; ++l) {
-    if (cfg.is_moe_layer(l)) {
-      has_moe = true;
-      break;
-    }
-  }
-  if (!has_moe) return k_min_moe_token_chunk;
-
-  const QuantSummary& qs = weights_.quant_summary();
-  const bool w2_asym =
-      (qs.moe_w2_format == WeightFormat::asym_w4a8_int8 || qs.moe_w2_format == WeightFormat::w3a8_int8);
-  const bool has_non_asym_convrot = (!w2_asym && qs.convrot_groupsize == linear::convrot::k_group_size);
+  const int slots = (ring_slots_ > 0) ? ring_slots_ : weights_.min_ring_slots();
   try {
-    const std::size_t explicit_cap = weights_.options().vram_budget_bytes.value_or(0u);
-    const std::size_t ring_growth = vram::sat_sub(ring_bytes(), ring_arena_.capacity());
-    const std::size_t usable =
-        vram::usable_bytes(device_, scratch_arena_.capacity(), explicit_cap, ring_growth);
-    const std::size_t base_scratch = scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled,
-                                                             k_min_moe_token_chunk, reuse_tail_rows, qkv_chunk);
-    const std::size_t base_moe =
-        moe_scratch_bytes_per_token(cfg, has_non_asym_convrot) *
-        static_cast<std::size_t>(std::min(total_rows, k_min_moe_token_chunk));
-    const std::size_t fixed_scratch = vram::sat_sub(base_scratch, base_moe);
-    const std::size_t moe_budget = vram::sat_sub(usable, fixed_scratch);
-    return pick_moe_token_chunk(total_rows, cfg, moe_budget, has_non_asym_convrot);
+    return ring_arena_bytes(slots, sp.slot_bytes, weights_.post_upload_scratch_bytes(), k_align);
   } catch (...) {
-    try {
-      perf::state().note("magi2_moe_chunk_fallback", "vram_probe_failed");
-    } catch (...) {
-    }
-    return k_min_moe_token_chunk;
+    return std::numeric_limits<std::size_t>::max();
   }
 }
 
 void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
-                            int reuse_tail_rows, int qkv_chunk) {
+                            int reuse_tail_rows, int qkv_chunk, int planned_moe_chunk, int planned_ring_slots) {
   TELA_CHECK(loaded_, "magi2 dit: prepare_workspace called before load");
   const gpu::DeviceGuard dg(device_);
   ensure_sigma_slot();
-  const int chosen_chunk =
-      compute_moe_token_chunk(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
-  if (chosen_chunk != moe_token_chunk_) {
-    clear_graph();
-    moe_token_chunk_ = chosen_chunk;
+
+  const Pieces& sp = weights_.stream_pieces();
+  const bool streamed = (!sp.copies.empty() && sp.slot_bytes > 0u);
+  const std::size_t post_b = weights_.post_upload_scratch_bytes();
+  const int min_slots = streamed ? weights_.min_ring_slots() : 0;
+
+  int target_chunk = planned_moe_chunk;
+  int target_slots = streamed ? planned_ring_slots : 0;
+
+  if (target_chunk <= 0) {
+    const std::size_t cur_need = scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, moe_token_chunk_,
+                                                         reuse_tail_rows, qkv_chunk);
+    const bool scratch_ok = (scratch_arena_.capacity() >= cur_need);
+    const bool ring_ok =
+        !streamed || (ring_slots_ >= min_slots &&
+                      ring_arena_.capacity() >= ring_arena_bytes(ring_slots_, sp.slot_bytes, post_b, k_align));
+    if (scratch_ok && ring_ok) return;
+
+    const std::size_t owned_ws = scratch_arena_.capacity() + ring_arena_.capacity();
+    VramPlanInput pin{};
+    pin.total_usable_bytes = vram::usable_bytes(device_, owned_ws, weights_.options().budget.vram_cap_bytes, 0);
+    pin.piece_bytes = streamed
+                          ? weights_.piece_bytes_table().first(
+                                std::min(sp.copies.size(), weights_.piece_bytes_table().size()))
+                          : std::span<const std::size_t>{};
+    pin.piece_align_bytes = k_align;
+    pin.min_ring_slots = streamed ? min_slots : 0;
+    pin.ring_slot_bytes = streamed ? sp.slot_bytes : 0u;
+    pin.upload_scratch_bytes = streamed ? post_b : 0u;
+    pin.fixed_work_bytes = 0u;
+    pin.base_dit_scratch_bytes =
+        base_scratch_bytes(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
+    pin.total_rows = total_rows;
+    pin.moe_bytes_per_token = moe_bytes_per_token();
+    pin.allow_resident_weights = false;
+    const VramPlan vp = plan_vram(pin);
+    target_chunk = vp.moe_token_chunk;
+    target_slots = streamed ? std::max(min_slots, vp.ring_slots) : 0;
   }
-  std::size_t need = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
+
+  if (target_chunk != moe_token_chunk_) {
+    clear_graph();
+    moe_token_chunk_ = target_chunk;
+  }
+  const std::size_t need = scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, moe_token_chunk_,
+                                                   reuse_tail_rows, qkv_chunk);
   if (scratch_arena_.capacity() < need) {
     clear_graph();
-    if (moe_token_chunk_ > k_min_moe_token_chunk && !scratch_arena_.try_resize(need)) {
-      perf::state().note("magi2_moe_chunk_fallback", "scratch_resize_oom");
-      moe_token_chunk_ = k_min_moe_token_chunk;
-      need = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
-    }
-    if (scratch_arena_.capacity() < need) {
-      scratch_arena_.resize(need);
-    }
+    scratch_arena_.resize(need);
   }
-  const Pieces& sp = weights_.stream_pieces();
-  if (sp.copies.empty() || sp.slot_bytes == 0u) {
+  if (!streamed) {
     clear_ring();
     ring_slots_ = 0;
     return;
   }
-  const std::size_t post_b = weights_.post_upload_scratch_bytes();
-  const int min_slots = weights_.min_ring_slots();
-  if (ring_slots_ >= min_slots && ring_arena_.capacity() >= ring_arena_bytes(sp.slot_bytes, ring_slots_, post_b)) {
-    return;
-  }
-  int slots = compute_ring_slots(weights_, device_, 0u, ring_arena_.capacity());
-  const std::size_t ring_need = ring_arena_bytes(sp.slot_bytes, slots, post_b);
+  const int slots =
+      std::clamp(target_slots > 0 ? target_slots : min_slots, min_slots, static_cast<int>(sp.copies.size()));
+  const std::size_t ring_need = ring_arena_bytes(slots, sp.slot_bytes, post_b, k_align);
   if (ring_arena_.capacity() < ring_need) {
     clear_ring();
-    while (slots > min_slots && !ring_arena_.try_resize(ring_arena_bytes(sp.slot_bytes, slots, post_b))) {
-      --slots;
-    }
-    const std::size_t final_need = ring_arena_bytes(sp.slot_bytes, slots, post_b);
-    if (ring_arena_.capacity() < final_need) {
-      ring_arena_.resize(final_need);
-    }
+    ring_arena_.resize(ring_need);
   }
   ring_slots_ = slots;
 }
@@ -939,7 +950,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
   const int reuse_b_step1 = plan::scaled_blocks(plan::k_adaptive_step1_ratio, cfg.num_layers);
   const int reuse_b_step2 = plan::scaled_blocks(plan::k_adaptive_step2_ratio, cfg.num_layers);
 
-  auto blas_ws = c.alloc_ws(k_blas_ws_bytes);
+  auto blas_ws = c.alloc_ws(core::k_default_blas_workspace_bytes);
   auto rope = c.alloc<float>(s, rope_cols);
   auto hidden_a = c.alloc<__nv_bfloat16>(s, mhc_dim);
 
@@ -1886,10 +1897,9 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
 
   const Pieces& sp = weights_.stream_pieces();
   const int slots = (ring_slots_ > 0) ? ring_slots_ : weights_.min_ring_slots();
-  const std::size_t slot_total = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
-  const std::size_t post_off = checked::round_up(slot_total, k_align);
+  const std::size_t post_off = checked::round_up(checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots)), k_align);
   const std::size_t post_b = weights_.post_upload_scratch_bytes();
-  const std::size_t need_ring = checked::add(post_off, checked::round_up(post_b, k_align));
+  const std::size_t need_ring = ring_arena_bytes(slots, sp.slot_bytes, post_b, k_align);
   TELA_CHECK(ring_arena_.capacity() >= need_ring, "magi2 dit: ring workspace undersized");
 
   const RingPostUpload* post_upload = weights_.post_upload();

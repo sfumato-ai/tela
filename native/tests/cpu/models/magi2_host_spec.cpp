@@ -18,6 +18,7 @@
 #include "models/magi2/ref_media.h"
 #include "models/magi2/resume.h"
 #include "models/magi2/schedule.h"
+#include "models/magi2/vram_plan.h"
 #include "text/tokenizer.h"
 
 #include <nlohmann/json.hpp>
@@ -2260,20 +2261,129 @@ void test_pick_moe_token_chunk() {
   check::require(m2::pick_dense_token_chunk(66769, 6144, std::size_t(72) << 20, 128, 2048) == 2048,
                  "explicit qkv_chunk override");
 
-  // Hardware-derived piece soft cap (zero hardcoded 1536 MiB cliff).
+  // Architectural piece soft cap (std::min(slab_max, usable / (min_ring_slots + 1)), zero magic cliffs).
   constexpr std::size_t k_slab = std::size_t(2) << 30;
-  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(8) << 30, std::nullopt, k_slab) == (std::size_t(1) << 30),
-                 "8 GiB GPU -> 1 GiB piece cap");
-  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(12) << 30, std::nullopt, k_slab) ==
-                     (std::size_t(1536) << 20),
-                 "12 GiB GPU -> 1.5 GiB piece cap");
-  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(24) << 30, std::nullopt, k_slab) == k_slab,
-                 "24 GiB GPU capped by slab_max_bytes");
-  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(24) << 30, std::size_t(8) << 30, k_slab) ==
-                     (std::size_t(1) << 30),
-                 "explicit vram budget overrides device total");
-  check::require(m2::derive_piece_soft_cap_bytes(0u, std::nullopt, k_slab) == (k_slab / 2u),
-                 "unknown VRAM falls back to slab_max_bytes / 2");
+  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(3) << 30, k_slab) == (std::size_t(1) << 30),
+                 "3 GiB usable -> 1 GiB piece cap (usable / 3)");
+  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(24) << 30, k_slab) == k_slab,
+                 "24 GiB usable capped by slab_max_bytes");
+  check::require(m2::derive_piece_soft_cap_bytes(0u, k_slab) == k_slab,
+                 "unknown usable VRAM falls back to slab_max_bytes");
+
+  // magi2::plan_vram() SSOT invariants (min_ring_slots==3, post_upload_scratch, !allow_resident, Option 0 & streaming moe_chunk).
+  {
+    const std::array<std::size_t, 8> pieces = {
+        std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20,
+        std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20,
+    };
+    const std::size_t slot_b = std::size_t(100) << 20;
+    const std::size_t post_b = std::size_t(16) << 20;
+    const std::size_t base_s = std::size_t(64) << 20;
+    const std::size_t fixed_w = std::size_t(32) << 20;
+    const std::size_t per_tok = m2::moe_scratch_bytes_per_token(cfg, false);
+    const int rows = 16384;
+    const std::size_t min_moe = per_tok * static_cast<std::size_t>(m2::k_min_moe_token_chunk);
+    const std::size_t min_dit_s = checked::round_up(base_s + min_moe, m2::k_vram_align_bytes);
+    const std::size_t total_w = std::size_t(800) << 20;
+
+    m2::VramPlanInput pin{};
+    pin.total_usable_bytes = fixed_w + total_w + min_dit_s + (std::size_t(8) << 20);
+    pin.piece_bytes = pieces;
+    pin.min_ring_slots = 3;
+    pin.ring_slot_bytes = slot_b;
+    pin.upload_scratch_bytes = post_b;
+    pin.fixed_work_bytes = fixed_w;
+    pin.base_dit_scratch_bytes = base_s;
+    pin.total_rows = rows;
+    pin.moe_bytes_per_token = per_tok;
+    pin.allow_resident_weights = true;
+    const m2::VramPlan vp_tight_res = m2::plan_vram(pin);
+    check::require(vp_tight_res.fits && vp_tight_res.all_resident && vp_tight_res.ring_slots == 0 &&
+                       vp_tight_res.moe_token_chunk == m2::k_min_moe_token_chunk &&
+                       vp_tight_res.weight_vram_target == total_w,
+                   "Option 0 must scale down moe_chunk to stay all-resident on tight GPU");
+
+    const std::size_t ring4 = m2::ring_arena_bytes(4, slot_b, post_b);
+    const std::size_t ring3 = m2::ring_arena_bytes(3, slot_b, post_b);
+    pin.total_usable_bytes = fixed_w + min_dit_s + ring4 + (std::size_t(250) << 20);
+    const m2::VramPlan vp_stream4 = m2::plan_vram(pin);
+    check::require(vp_stream4.fits && !vp_stream4.all_resident && vp_stream4.ring_slots == 4 &&
+                       vp_stream4.ring_bytes == ring4 &&
+                       vp_stream4.moe_token_chunk == m2::k_min_moe_token_chunk &&
+                       vp_stream4.weight_vram_target == (std::size_t(250) << 20),
+                   "streaming plan must pick 4 slots (3+1), account post_upload_scratch, and prioritize Tier-0 weights");
+
+    pin.total_usable_bytes = fixed_w + min_dit_s + ring3 + (std::size_t(10) << 20);
+    const m2::VramPlan vp_stream3 = m2::plan_vram(pin);
+    check::require(vp_stream3.fits && !vp_stream3.all_resident && vp_stream3.ring_slots == 3 &&
+                       vp_stream3.ring_bytes == ring3,
+                   "tight streaming plan must step down to min_ring_slots==3 with post_upload_scratch_bytes");
+
+    pin.allow_resident_weights = false;
+    pin.total_usable_bytes = std::size_t(8) << 30;
+    const m2::VramPlan vp_no_res = m2::plan_vram(pin);
+    check::require(vp_no_res.fits && !vp_no_res.all_resident && vp_no_res.weight_vram_target == 0u &&
+                       vp_no_res.ring_slots == 4 && vp_no_res.moe_token_chunk > m2::k_min_moe_token_chunk,
+                   "!allow_resident_weights must set weight_vram_target=0 and expand moe_token_chunk from surplus");
+
+    pin.total_usable_bytes = fixed_w + min_dit_s + ring3 - 1u;
+    const m2::VramPlan vp_oom = m2::plan_vram(pin);
+    check::require(!vp_oom.fits && vp_oom.min_required_bytes == fixed_w + min_dit_s + ring3,
+                   "infeasible budget must report fits=false and exact min_required_bytes");
+  }
+
+  // Exact plan::reuse_pin_bytes() (zero k_default_ref_rows=4096, matches plan/make.cpp bit-exact).
+  {
+    plan::Settings rs{};
+    rs.reuse_blocks = 10;
+    rs.reuse_adaptive = true;
+    const plan::Layout lay = m2::make_plan_layout(1024, 768);
+    const plan::ModelDims dims{40, 64, 128, 6144, 8, 24576};
+    const int expected_blocks = plan::scaled_blocks(plan::k_adaptive_max_ratio, 40);
+    const std::size_t slot_b = checked::round_up(std::size_t(2) * 256u * 8u * 128u * 2u, 256u);
+    const std::size_t bound_b = checked::round_up(std::size_t(256u) * 24576u * 2u, 256u);
+    const std::size_t expected_pin = static_cast<std::size_t>(expected_blocks) * slot_b + 3u * bound_b;
+    check::require(plan::reuse_pin_bytes(rs, lay, dims) == expected_pin,
+                   "plan::reuse_pin_bytes must include exact KV slots + boundary + 2x adaptive boundaries");
+    rs.reuse_blocks = 0;
+    check::require(plan::reuse_pin_bytes(rs, lay, dims) == 0u, "reuse disabled must reserve 0 pin bytes");
+  }
+
+  // UMA (is_integrated=true) phase eviction snapshot must pass invalid_limit() and evict cleanly.
+  {
+    constexpr std::size_t k_gib = std::size_t(1) << 30;
+    os::HostCapacity hcap{};
+    hcap.memory.total_bytes = 64u * k_gib;
+    hcap.memory.available_bytes = 6u * k_gib;
+    hcap.memory.commit_available_bytes = 6u * k_gib;
+    hcap.pin_limit_bytes = 32u * k_gib;
+    const gpu::Snapshot snap = m2::phase_snapshot({
+        .device = 0,
+        .is_integrated = true,
+        .all_owned_vram = 20u * k_gib,
+        .floor_vram = 2u * k_gib,
+        .usable_vram = 22u * k_gib,
+        .host_cap = hcap,
+        .process_rss_bytes = 20u * k_gib,
+        .pinned_now_bytes = 2u * k_gib,
+        .allow_pin = false,
+        .pin_free_bytes = 0u,
+    });
+    const std::array<gpu::EvictableStage, 2> stages{{
+        {.stage_id = 0u, .role = gpu::StageRole::scratch, .vram_bytes = 2u * k_gib, .host_bytes = 0u,
+         .reload_cost_ms = 0.0, .pinned_required = false, .pin_bytes = 0u},
+        {.stage_id = 2u, .role = gpu::StageRole::backbone_resident, .vram_bytes = 18u * k_gib, .host_bytes = 0u,
+         .reload_cost_ms = 500.0, .pinned_required = false, .pin_bytes = 0u},
+    }};
+    const std::array<gpu::PhaseCost, 1> incoming{{
+        {gpu::Phase::decode, 0, {gpu::ResourceKind::device, 0}, 6u * k_gib, 0},
+    }};
+    const gpu::EvictionPlan ep = gpu::pick_evictions(snap, stages, incoming, 0);
+    check::require(ep.fit.status != gpu::FitStatus::invalid,
+                   "UMA phase eviction snapshot must not fail invalid_limit()");
+    check::require(ep.fits && ep.stage_ids.size() == 2u && ep.stage_ids[0] == 0u && ep.stage_ids[1] == 2u,
+                   "UMA phase eviction must evict scratch then resident backbone to satisfy decode demand");
+  }
 
   // Config::validate accepts arbitrary positive adapter channels and rejects <= 0.
   m2::Config custom_ch = cfg;

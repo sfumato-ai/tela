@@ -4,9 +4,10 @@
 #include "core/checked.h"
 #include "core/cuda_raii.h"
 #include "core/log.h"
-#include "core/pinned_uploader.h"
-#include "core/scope_guard.h"
+#include "core/os.h"
+#include "core/ring.h"
 #include "models/magi2/options.h"
+#include "models/magi2/vram_plan.h"
 #include "plan/cache.h"
 #include "plan/plan.h"
 
@@ -14,8 +15,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
-#include <optional>
+#include <memory>
 #include <utility>
 
 namespace tela::models::magi2 {
@@ -60,78 +62,52 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   const bool use_taylor = (req.step_cache.step_cache == plan::StepCache::taylor);
   const bool step_cache_active = use_tea || use_taylor;
 
-  std::size_t off = 0;
-  auto take = [&](std::size_t bytes) -> std::size_t {
-    off = checked::round_up(off, 256u);
-    const std::size_t cur = off;
-    off = checked::add(off, bytes);
-    return cur;
-  };
   const std::size_t vb = vid_elems * sizeof(float);
   const std::size_t ab = aud_elems * sizeof(float);
-  const std::size_t o_x0_v = take(vb);
-  const std::size_t o_x0_a = take(ab);
-  const std::size_t o_uncond_v = need_uncond ? take(vb) : 0u;
-  const std::size_t o_uncond_a = need_uncond ? take(ab) : 0u;
-  const std::size_t o_slg_v = need_slg ? take(vb) : 0u;
-  const std::size_t o_slg_a = need_slg ? take(ab) : 0u;
-  const std::size_t o_saved_v = need_saved ? take(vb) : 0u;
-  const std::size_t o_saved_a = need_saved ? take(ab) : 0u;
-  const std::size_t o_mom_v = need_apg_mom ? take(vb) : 0u;
-  const std::size_t o_mom_a = need_apg_mom ? take(ab) : 0u;
-  const std::size_t o_prev_v = need_hist ? take(vb) : 0u;
-  const std::size_t o_prev_a = need_hist ? take(ab) : 0u;
-  const std::size_t o_prev2_v = need_hist2 ? take(vb) : 0u;
-  const std::size_t o_prev2_a = need_hist2 ? take(ab) : 0u;
-  const std::size_t o_mid_x_v = need_sub ? take(vb) : 0u;
-  const std::size_t o_mid_x_a = need_sub ? take(ab) : 0u;
-  const std::size_t o_mid_d_v = need_sub ? take(vb) : 0u;
-  const std::size_t o_mid_d_a = need_sub ? take(ab) : 0u;
-  const std::size_t o_g_scratch_v = need_g_scratch ? take(model::guidance::k_scratch_bytes) : 0u;
-  const std::size_t o_g_scratch_a = need_g_scratch ? take(model::guidance::k_scratch_bytes) : 0u;
-  const std::size_t o_sc_prev_v = step_cache_active ? take(vb) : 0u;
-  const std::size_t o_sc_prev_a = step_cache_active ? take(ab) : 0u;
-  const std::size_t o_sc_prev2_v = use_taylor ? take(vb) : 0u;
-  const std::size_t o_sc_prev2_a = use_taylor ? take(ab) : 0u;
-  const std::size_t o_sc_sums = step_cache_active ? take(4u * sizeof(double)) : 0u;
-
-  const std::size_t total_scratch = checked::round_up(off, 256u);
-  if (scratch_arena.capacity() < total_scratch) scratch_arena.resize(total_scratch);
+  const SamplerArenaLayout lay = plan_sampler_arena(SamplerArenaSpec{
+      .vid_elems = vid_elems,
+      .aud_elems = aud_elems,
+      .sampler = sampler,
+      .cfg_scale = req.cfg_scale,
+      .guidance = gcfg,
+      .step_cache = req.step_cache.step_cache,
+  });
+  scratch_arena.ensure(lay.total_bytes);
 
   auto ptr_f32 = [&](std::size_t at, std::size_t bytes) -> float* {
     return bytes > 0u ? reinterpret_cast<float*>(scratch_arena.at(at)) : nullptr;
   };
-  auto* d_x0_v = ptr_f32(o_x0_v, vb);
-  auto* d_x0_a = ptr_f32(o_x0_a, ab);
-  auto* d_uncond_v = need_uncond ? ptr_f32(o_uncond_v, vb) : nullptr;
-  auto* d_uncond_a = need_uncond ? ptr_f32(o_uncond_a, ab) : nullptr;
-  auto* d_slg_v = need_slg ? ptr_f32(o_slg_v, vb) : nullptr;
-  auto* d_slg_a = need_slg ? ptr_f32(o_slg_a, ab) : nullptr;
-  auto* d_saved_v = need_saved ? ptr_f32(o_saved_v, vb) : nullptr;
-  auto* d_saved_a = need_saved ? ptr_f32(o_saved_a, ab) : nullptr;
-  auto* d_prev_v = need_hist ? ptr_f32(o_prev_v, vb) : nullptr;
-  auto* d_prev_a = need_hist ? ptr_f32(o_prev_a, ab) : nullptr;
-  auto* d_prev2_v = need_hist2 ? ptr_f32(o_prev2_v, vb) : nullptr;
-  auto* d_prev2_a = need_hist2 ? ptr_f32(o_prev2_a, ab) : nullptr;
-  auto* d_mid_x_v = need_sub ? ptr_f32(o_mid_x_v, vb) : nullptr;
-  auto* d_mid_x_a = need_sub ? ptr_f32(o_mid_x_a, ab) : nullptr;
-  auto* d_mid_d_v = need_sub ? ptr_f32(o_mid_d_v, vb) : nullptr;
-  auto* d_mid_d_a = need_sub ? ptr_f32(o_mid_d_a, ab) : nullptr;
-  auto* sc_prev_v = step_cache_active ? ptr_f32(o_sc_prev_v, vb) : nullptr;
-  auto* sc_prev_a = step_cache_active ? ptr_f32(o_sc_prev_a, ab) : nullptr;
-  auto* sc_prev2_v = use_taylor ? ptr_f32(o_sc_prev2_v, vb) : nullptr;
-  auto* sc_prev2_a = use_taylor ? ptr_f32(o_sc_prev2_a, ab) : nullptr;
-  auto* sc_sums_dev = step_cache_active ? reinterpret_cast<double*>(scratch_arena.at(o_sc_sums)) : nullptr;
+  auto* d_x0_v = ptr_f32(lay.x0_v, vb);
+  auto* d_x0_a = ptr_f32(lay.x0_a, ab);
+  auto* d_uncond_v = need_uncond ? ptr_f32(lay.uncond_v, vb) : nullptr;
+  auto* d_uncond_a = need_uncond ? ptr_f32(lay.uncond_a, ab) : nullptr;
+  auto* d_slg_v = need_slg ? ptr_f32(lay.slg_v, vb) : nullptr;
+  auto* d_slg_a = need_slg ? ptr_f32(lay.slg_a, ab) : nullptr;
+  auto* d_saved_v = need_saved ? ptr_f32(lay.saved_v, vb) : nullptr;
+  auto* d_saved_a = need_saved ? ptr_f32(lay.saved_a, ab) : nullptr;
+  auto* d_prev_v = need_hist ? ptr_f32(lay.prev_v, vb) : nullptr;
+  auto* d_prev_a = need_hist ? ptr_f32(lay.prev_a, ab) : nullptr;
+  auto* d_prev2_v = need_hist2 ? ptr_f32(lay.prev2_v, vb) : nullptr;
+  auto* d_prev2_a = need_hist2 ? ptr_f32(lay.prev2_a, ab) : nullptr;
+  auto* d_mid_x_v = need_sub ? ptr_f32(lay.mid_x_v, vb) : nullptr;
+  auto* d_mid_x_a = need_sub ? ptr_f32(lay.mid_x_a, ab) : nullptr;
+  auto* d_mid_d_v = need_sub ? ptr_f32(lay.mid_d_v, vb) : nullptr;
+  auto* d_mid_d_a = need_sub ? ptr_f32(lay.mid_d_a, ab) : nullptr;
+  auto* sc_prev_v = step_cache_active ? ptr_f32(lay.sc_prev_v, vb) : nullptr;
+  auto* sc_prev_a = step_cache_active ? ptr_f32(lay.sc_prev_a, ab) : nullptr;
+  auto* sc_prev2_v = use_taylor ? ptr_f32(lay.sc_prev2_v, vb) : nullptr;
+  auto* sc_prev2_a = use_taylor ? ptr_f32(lay.sc_prev2_a, ab) : nullptr;
+  auto* sc_sums_dev = step_cache_active ? reinterpret_cast<double*>(scratch_arena.at(lay.sc_sums)) : nullptr;
 
   model::guidance::Workspace ws_v{};
   model::guidance::Workspace ws_a{};
   if (need_g_scratch) {
-    ws_v.scratch = reinterpret_cast<double*>(scratch_arena.at(o_g_scratch_v));
-    ws_a.scratch = reinterpret_cast<double*>(scratch_arena.at(o_g_scratch_a));
+    ws_v.scratch = reinterpret_cast<double*>(scratch_arena.at(lay.g_scratch_v));
+    ws_a.scratch = reinterpret_cast<double*>(scratch_arena.at(lay.g_scratch_a));
   }
   if (need_apg_mom) {
-    ws_v.apg_momentum = ptr_f32(o_mom_v, vb);
-    ws_a.apg_momentum = ptr_f32(o_mom_a, ab);
+    ws_v.apg_momentum = ptr_f32(lay.mom_v, vb);
+    ws_a.apg_momentum = ptr_f32(lay.mom_a, ab);
   }
 
   const bool video_active_for_guidance = !req.video_all_locked && vid_elems > 0u;
@@ -275,8 +251,8 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
     }
   };
 
-  std::optional<PinnedUploader> sc_stage;
-  if (step_cache_active) sc_stage.emplace("magi2_step_cache");
+  std::unique_ptr<Pinned> sc_stage_pin;
+  if (step_cache_active) sc_stage_pin = try_pin(k_vram_align_bytes, os::host_pin_headroom_bytes());
   const bool sc_check_audio = audio_active_for_guidance;
   bool sc_have_prev = false;
   bool sc_have_prev2 = false;
@@ -414,7 +390,15 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
     }
 
     if (sc_pending_metric) {
-      sc_stage->download(sc_h_sums, sc_sums_dev, (sc_check_audio ? 4u : 2u) * sizeof(double), stream);
+      const std::size_t sc_bytes = (sc_check_audio ? 4u : 2u) * sizeof(double);
+      if (sc_stage_pin && sc_stage_pin->data() != nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(sc_stage_pin->data(), sc_sums_dev, sc_bytes, cudaMemcpyDeviceToHost, stream));
+        gpu::sync_download(stream);
+        std::memcpy(sc_h_sums, sc_stage_pin->data(), sc_bytes);
+      } else {
+        CUDA_CHECK(cudaMemcpyAsync(sc_h_sums, sc_sums_dev, sc_bytes, cudaMemcpyDeviceToHost, stream));
+        gpu::sync_download(stream);
+      }
       sc_last_v_l1 = static_cast<float>(sc_h_sums[0] / (sc_h_sums[1] + 1e-8));
       if (sc_check_audio) sc_last_a_l1 = static_cast<float>(sc_h_sums[2] / (sc_h_sums[3] + 1e-8));
       sc_have_metric = true;

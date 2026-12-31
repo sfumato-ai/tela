@@ -408,69 +408,40 @@ void test_tier1_pin_budget_and_staging_reserve() {
   constexpr std::size_t k_headroom = 4 * GiB;
 
   {
-    const core::Tier1Budget b = core::plan_tier1_budget(core::Tier1BudgetInput{
-        .pin_free_bytes = 48 * GiB,
-        .ram_avail_bytes = 46 * GiB,
-        .pin_headroom_bytes = k_headroom,
-        .runtime_reserve_bytes = k_runtime,
-        .allow_pin = true,
-    });
+    const core::Tier1Budget b = core::plan_tier1_budget(
+        os::HostBudget{.avail_bytes = 46 * GiB, .pin_free_bytes = 48 * GiB, .allow_pin = true}, k_runtime, k_headroom);
     require(b.runtime_reserve_bytes == k_runtime, "64 GB host reserves caller runtime_reserve_bytes");
     require(b.host_pin_budget_bytes == (42 * GiB - k_runtime),
             "RAM-limited 64 GB host leaves 4 GiB OS floor + caller reserve");
   }
 
   {
-    const core::Tier1Budget b = core::plan_tier1_budget(core::Tier1BudgetInput{
-        .pin_free_bytes = 48 * GiB,
-        .ram_avail_bytes = 56 * GiB,
-        .pin_headroom_bytes = k_headroom,
-        .runtime_reserve_bytes = k_runtime,
-        .allow_pin = true,
-    });
+    const core::Tier1Budget b = core::plan_tier1_budget(
+        os::HostBudget{.avail_bytes = 56 * GiB, .pin_free_bytes = 48 * GiB, .allow_pin = true}, k_runtime, k_headroom);
     require(b.host_pin_budget_bytes == (48 * GiB - k_runtime),
             "pin-limited 64 GB host respects pin_free minus caller reserve");
   }
 
   {
-    const core::Tier1Budget b = core::plan_tier1_budget(core::Tier1BudgetInput{
-        .pin_free_bytes = 1 * GiB,
-        .ram_avail_bytes = 5 * GiB,
-        .pin_headroom_bytes = k_headroom,
-        .runtime_reserve_bytes = k_runtime,
-        .allow_pin = true,
-    });
+    const core::Tier1Budget b = core::plan_tier1_budget(
+        os::HostBudget{.avail_bytes = 5 * GiB, .pin_free_bytes = 1 * GiB, .allow_pin = true}, k_runtime, k_headroom);
     require(b.runtime_reserve_bytes == 1 * GiB && b.host_pin_budget_bytes == 0,
             "runtime_reserve >= raw_cap clamps cleanly without underflow");
   }
 
   {
-    const core::Tier1Budget below_floor = core::plan_tier1_budget(core::Tier1BudgetInput{
-        .pin_free_bytes = 48 * GiB,
-        .ram_avail_bytes = 3 * GiB,
-        .pin_headroom_bytes = k_headroom,
-        .runtime_reserve_bytes = k_runtime,
-        .allow_pin = true,
-    });
+    const core::Tier1Budget below_floor = core::plan_tier1_budget(
+        os::HostBudget{.avail_bytes = 3 * GiB, .pin_free_bytes = 48 * GiB, .allow_pin = true}, k_runtime, k_headroom);
     require(below_floor.host_pin_budget_bytes == 0, "avail <= floor yields 0 Tier-1 pin budget");
-    const core::Tier1Budget disallowed = core::plan_tier1_budget(core::Tier1BudgetInput{
-        .pin_free_bytes = 48 * GiB,
-        .ram_avail_bytes = 56 * GiB,
-        .pin_headroom_bytes = k_headroom,
-        .runtime_reserve_bytes = k_runtime,
-        .allow_pin = false,
-    });
+    const core::Tier1Budget disallowed = core::plan_tier1_budget(
+        os::HostBudget{.avail_bytes = 56 * GiB, .pin_free_bytes = 48 * GiB, .allow_pin = false}, k_runtime, k_headroom);
     require(disallowed.host_pin_budget_bytes == 0, "allow_pin == false yields 0 Tier-1 pin budget");
   }
 
   for (core::PlacementOrder order : {core::PlacementOrder::prefix, core::PlacementOrder::interleaved}) {
-    const core::Tier1Budget near_floor = core::plan_tier1_budget(core::Tier1BudgetInput{
-        .pin_free_bytes = 48 * GiB,
-        .ram_avail_bytes = k_headroom + 1024 * MiB,
-        .pin_headroom_bytes = k_headroom,
-        .runtime_reserve_bytes = 0,
-        .allow_pin = true,
-    });
+    const core::Tier1Budget near_floor = core::plan_tier1_budget(
+        os::HostBudget{.avail_bytes = k_headroom + 1024 * MiB, .pin_free_bytes = 48 * GiB, .allow_pin = true}, 0,
+        k_headroom);
     require(near_floor.host_pin_budget_bytes == 1024 * MiB, "near RAM floor keeps exact headroom above floor");
 
     const std::vector<core::PieceSpec> fits_near_floor(4, core::PieceSpec{256 * MiB, 0});

@@ -151,11 +151,10 @@ HessianCapture::HessianCapture(const HessianCaptureConfig& cfg) : cfg_(cfg) {
 
   const Config& mc = cfg_.model_cfg;
   const std::size_t need_vram = required_vram_bytes(mc);
-  if (const auto vinfo = cuda::try_device_vram_info(cfg_.device); vinfo.has_value()) {
-    TELA_CHECK(need_vram <= vinfo->free_bytes,
-               "magi2 hessian: capture requires " + std::to_string(need_vram >> 20) + " MiB VRAM, only " +
-                   std::to_string(vinfo->free_bytes >> 20) + " MiB free");
-  }
+  const std::size_t usable_vram = vram::usable_bytes(cfg_.device, 0, cfg_.vram_cap_bytes, 0);
+  TELA_CHECK(need_vram <= usable_vram,
+             "magi2 hessian: capture requires " + std::to_string(need_vram >> 20) + " MiB VRAM, only " +
+                 std::to_string(usable_vram >> 20) + " MiB usable");
   layer_dense_.resize(static_cast<std::size_t>(mc.num_layers));
   std::size_t dense_disk_bytes = 0u;
   std::size_t max_layer_floats = 0u;

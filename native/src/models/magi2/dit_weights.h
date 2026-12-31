@@ -8,6 +8,7 @@
 #include "kernels/moe/moe.h"
 #include "models/common/checkpoint.h"
 #include "models/magi2/config.h"
+#include "models/magi2/vram_plan.h"
 
 #include <cuda_runtime.h>
 
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace tela::models::magi2 {
@@ -98,15 +100,11 @@ struct PieceSummary {
 
 struct WeightLoadOptions {
   int device = 0;
-  std::optional<std::size_t> vram_budget_bytes;
-  std::size_t vram_work_reserve_bytes = 0;
-  std::optional<std::size_t> host_pin_budget_bytes;
+  WeightBudgetConfig budget{};
   std::size_t slab_max_bytes = cuda::k_pin_slice_bytes;
   std::size_t max_slabs = cuda::k_pin_max_slices;
   std::size_t pin_headroom_bytes = 0;
-  std::size_t host_pin_reserve_bytes = 0;
   std::size_t piece_soft_cap_bytes = 0;
-  bool enable_tier1 = true;
   core::PlacementOrder placement_order = core::PlacementOrder::interleaved;
   std::filesystem::path config_json;
 };
@@ -126,10 +124,13 @@ class DitWeights {
   static DitWeights load(const std::filesystem::path& checkpoint_path, cudaStream_t stream);
 
   int min_ring_slots() const noexcept;
-  std::size_t estimate_min_ring_bytes(std::size_t extra_vram_reserve_bytes = 0) const noexcept;
-  void realize(std::size_t vram_work_reserve_bytes, cudaStream_t stream);
-  bool rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_t stream);
-  bool shrink_vram_for_workspace(std::size_t target_weight_vram_bytes, cudaStream_t stream);
+  std::span<const std::size_t> piece_bytes_table() const noexcept { return piece_bytes_table_; }
+  std::size_t max_piece_bytes() const noexcept { return max_piece_bytes_; }
+  std::size_t upload_scratch_bytes() const noexcept { return upload_scratch_bytes_; }
+  std::uint64_t realize_count() const noexcept { return realize_count_; }
+
+  void realize(std::size_t weight_vram_target, const WeightBudgetConfig& budget, cudaStream_t stream);
+  bool rebudget(std::size_t weight_vram_target, const WeightBudgetConfig& budget, cudaStream_t stream);
   void release_vram() noexcept;
   void release_all() noexcept;
 
@@ -170,6 +171,9 @@ class DitWeights {
   WeightLoadOptions opts_{};
   core::TierPlan plan_{};
   std::vector<LayerPieces> layers_;
+  std::vector<std::size_t> piece_bytes_table_;
+  std::size_t max_piece_bytes_ = 0;
+  std::size_t upload_scratch_bytes_ = 0;
   std::vector<std::size_t> vram_offsets_;
   std::vector<int> stream_indices_;
   Heap vram_heap_;
@@ -180,12 +184,12 @@ class DitWeights {
   std::unique_ptr<PinnedUploader> uploader_;
   std::uint64_t weights_hash_ = 0;
   std::uint64_t tier_layout_hash_ = 0;
+  std::uint64_t realize_count_ = 0;
   bool tier1_partial_pin_ = false;
   bool has_post_upload_ = false;
 
   void build_layout();
-  void realize_tiers(std::optional<std::size_t> explicit_vram_budget, std::size_t work_reserve_bytes,
-                     cudaStream_t stream);
+  void realize_tiers(std::size_t weight_vram_target, const WeightBudgetConfig& budget, cudaStream_t stream);
   void stage_piece_into_host(int piece_idx, std::byte* dst) const;
   std::vector<Copy> build_tier2_copies(int piece_idx, int stream_idx);
   void compute_tier_layout_hash() noexcept;

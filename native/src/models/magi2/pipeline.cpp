@@ -1,6 +1,7 @@
 #include "models/magi2/pipeline.h"
 
 #include "core/arena.h"
+#include "core/blas.h"
 #include "core/capacity.h"
 #include "core/check.h"
 #include "core/checked.h"
@@ -13,6 +14,7 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
+#include "gpu/memory_plan.h"
 #include "lora/lora.h"
 #include "models/common/blob_store.h"
 #include "models/common/cache.h"
@@ -37,8 +39,10 @@
 #include "models/magi2/sampling.h"
 #include "models/magi2/schedule.h"
 #include "models/magi2/turbo_vaed.h"
+#include "models/magi2/vram_plan.h"
 #include "models/magi2/windowed.h"
 #include "models/qwen35/qwen35.h"
+#include "models/wan_vae/wan_vae.h"
 #include "nn/ctx.h"
 #include "plan/cache.h"
 #include "plan/plan.h"
@@ -211,6 +215,26 @@ std::vector<float> sample_standard_normal(std::size_t count, std::uint64_t seed)
   return out;
 }
 
+std::size_t checkpoint_file_bytes(const fs::path& p) noexcept {
+  if (p.empty()) return 0u;
+  std::error_code ec;
+  if (fs::is_regular_file(p, ec)) {
+    const auto sz = fs::file_size(p, ec);
+    return ec ? 0u : static_cast<std::size_t>(sz);
+  }
+  if (!fs::is_directory(p, ec)) return 0u;
+  std::size_t total = 0u;
+  for (const auto& ent : fs::directory_iterator(p, ec)) {
+    if (!ent.is_regular_file(ec)) continue;
+    const std::string ext = parse::ascii_lower(parse::utf8_from_path(ent.path().extension()));
+    if (ext == ".safetensors" || ext == ".gguf") {
+      const auto sz = ent.file_size(ec);
+      if (!ec) total = vram::sat_add(total, static_cast<std::size_t>(sz));
+    }
+  }
+  return total;
+}
+
 enum class WeightAction : std::uint8_t { keep, rebudget, reload };
 
 struct ConfigurePlan {
@@ -224,8 +248,7 @@ struct ConfigurePlan {
   engine::PreviewMode preview_mode = engine::PreviewMode::auto_;
   FamilyExtras extras{};
   std::vector<lora::File> loras;
-  std::optional<std::size_t> vram_budget;
-  std::optional<std::size_t> host_pin_budget;
+  WeightBudgetConfig budget_cfg{};
   plan::CudaGraph cuda_graph = plan::CudaGraph::auto_;
   bool strict_fastpath = false;
   bool is_decode = true;
@@ -532,6 +555,23 @@ void encode_audio_refs(const ExtractedRefs& refs, const Config& cfg, const fs::p
   }
 }
 
+std::size_t wan_encode_bytes(std::size_t weight_bytes, int frames, int height, int width,
+                             std::size_t lat_elems) noexcept {
+  const std::size_t f = static_cast<std::size_t>(std::max(1, frames));
+  const std::size_t h = static_cast<std::size_t>(std::max(1, height));
+  const std::size_t w = static_cast<std::size_t>(std::max(1, width));
+  const std::size_t rgb_b = f * 3u * h * w * sizeof(float);
+  const std::size_t lat_b = lat_elems * sizeof(float);
+  const std::size_t th = std::min<std::size_t>(h, 128u);
+  const std::size_t tw = std::min<std::size_t>(w, 128u);
+  const std::size_t patch_px = std::max<std::size_t>(1u, (th * tw) / 4u);
+  const std::size_t chunk_t = std::min<std::size_t>(f, static_cast<std::size_t>(wan_vae::k_temporal_ratio));
+  const std::size_t enc_c = static_cast<std::size_t>(wan_vae::Config{}.enc_dim);
+  const std::size_t min_ws = vram::sat_add(patch_px * chunk_t * enc_c * sizeof(__nv_bfloat16) * 8u,
+                                           core::k_default_blas_workspace_bytes);
+  return vram::sat_add(vram::sat_add(weight_bytes, min_ws), vram::sat_add(rgb_b, lat_b));
+}
+
 class Magi2Pipeline final : public engine::Pipeline {
  public:
   Magi2Pipeline() = default;
@@ -606,8 +646,9 @@ class Magi2Pipeline final : public engine::Pipeline {
     plan.preview_mode = opts.preview;
     plan.extras = parse_extras(opts, 0, false);
     plan.loras = opts.loras;
-    plan.vram_budget = resolve_optional_budget(opts.vram_budget_bytes);
-    plan.host_pin_budget = resolve_optional_budget(opts.ram_budget_bytes);
+    plan.budget_cfg.vram_cap_bytes = opts.vram_budget_bytes;
+    plan.budget_cfg.allow_resident_weights = !(opts.has_explicit_vram_budget && opts.vram_budget_bytes == 0u);
+    plan.budget_cfg.host_pin_budget_bytes = resolve_optional_budget(opts.ram_budget_bytes);
     plan.cuda_graph = opts.cuda_graph.value_or(plan::CudaGraph::auto_);
     plan.strict_fastpath = opts.is_strict_fastpath || perf::strict_fastpath();
     plan.is_decode = opts.is_decode;
@@ -635,6 +676,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       validate(plan.cfg);
     }
     plan.extras = parse_extras(opts, plan.cfg.num_layers, true);
+    plan.budget_cfg.enable_tier1 = plan.extras.enable_tier1;
     const bool has_extra_init =
         !plan.extras.canvas.empty() || !plan.extras.first_frame.empty() || !plan.extras.dub_video.empty();
     validate_conditioning(plan.extras, has_extra_init, plan.cfg.num_layers);
@@ -651,11 +693,9 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
 
     const bool same_ckpt =
-        is_ready_ && dit_.is_loaded() && plan.ckpt_path == ckpt_path_ && plan.device == device_ &&
+        is_ready_ && dit_.has_layout() && plan.ckpt_path == ckpt_path_ && plan.device == device_ &&
         plan.extras.dit_config == extras_.dit_config;
-    const bool same_budget =
-        plan.vram_budget == vram_budget_ && plan.host_pin_budget == host_pin_budget_ &&
-        plan.extras.enable_tier1 == extras_.enable_tier1 && !is_parked_;
+    const bool same_budget = (plan.budget_cfg == budget_cfg_) && !is_parked_;
 
     if (!same_ckpt) {
       plan.action = WeightAction::reload;
@@ -665,54 +705,44 @@ class Magi2Pipeline final : public engine::Pipeline {
       plan.action = WeightAction::keep;
     }
 
-    const bool defer_dit_load = plan.is_oneshot && plan.action == WeightAction::reload;
     const bool loras_changed = !is_ready_ || is_parked_ || plan.loras != loras_;
 
-    if (defer_dit_load) {
+    if (plan.action == WeightAction::reload) {
       const gpu::DeviceGuard dg(plan.device);
       release_vram_impl(stream);
       is_ready_ = false;
-    } else if (plan.action == WeightAction::reload) {
-      const gpu::DeviceGuard dg(plan.device);
-      release_vram_impl(stream);
-      is_ready_ = false;
-      try {
-        WeightLoadOptions lo{};
-        lo.device = plan.device;
-        lo.vram_budget_bytes = plan.vram_budget;
-        lo.host_pin_budget_bytes = plan.host_pin_budget;
-        lo.enable_tier1 = plan.extras.enable_tier1;
-        lo.config_json = plan.extras.dit_config;
-        dit_.load(plan.ckpt_path, lo, plan.profile, stream, nullptr, plan.loras);
-        if (plan.strict_fastpath && dit_.weights().summary().tier1_partial_pin) {
-          throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
-        }
-        dit_.set_cuda_graph(plan.cuda_graph);
-        dit_.set_cancel_flag(cancel_flag_);
-      } catch (...) {
-        dit_.release_all();
-        is_ready_ = false;
-        throw;
-      }
+      WeightLoadOptions lo{};
+      lo.device = plan.device;
+      lo.budget = plan.budget_cfg;
+      lo.config_json = plan.extras.dit_config;
+      dit_.prepare_layout(plan.ckpt_path, lo, plan.profile, plan.loras);
+      dit_.set_cuda_graph(plan.cuda_graph);
+      dit_.set_cancel_flag(cancel_flag_);
     } else {
-      const bool did_rebudget = (plan.action == WeightAction::rebudget);
-      if (did_rebudget) {
-        (void)dit_.rebudget(plan.vram_budget, stream);
-        if (plan.strict_fastpath && dit_.weights().summary().tier1_partial_pin) {
-          (void)dit_.rebudget(vram_budget_, stream);
-          throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
+      if (dit_.is_loaded()) {
+        ScopeGuard park_on_err([&] {
+          dit_.park_unpinned(stream);
+          is_parked_ = true;
+        });
+        if (plan.action == WeightAction::rebudget) {
+          const std::size_t target =
+              plan.budget_cfg.allow_resident_weights
+                  ? vram::usable_bytes(plan.device, dit_.vram_bytes(), plan.budget_cfg.vram_cap_bytes, 0)
+                  : 0u;
+          (void)dit_.rebudget(target, plan.budget_cfg, stream);
+          if (plan.strict_fastpath && dit_.weights().summary().tier1_partial_pin) {
+            throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
+          }
         }
-      }
-      if (loras_changed) {
-        try {
+        if (loras_changed) {
           dit_.set_loras(plan.loras, stream);
-        } catch (...) {
-          if (did_rebudget) (void)dit_.rebudget(vram_budget_, stream);
-          throw;
         }
+        park_on_err.dismiss();
+      } else if (loras_changed) {
+        dit_.set_planned_loras(plan.loras);
       }
       if (plan.text_encoder_path != text_encoder_path_ || plan.tokenizer_path != tokenizer_path_ ||
-          plan.device != device_ || plan.vram_budget != vram_budget_) {
+          plan.device != device_ || plan.budget_cfg.vram_cap_bytes != budget_cfg_.vram_cap_bytes) {
         if (text_enc_) text_enc_->evict();
         text_enc_.reset();
       }
@@ -759,8 +789,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     preview_mode_ = plan.preview_mode;
     extras_ = std::move(plan.extras);
     loras_ = std::move(plan.loras);
-    vram_budget_ = plan.vram_budget;
-    host_pin_budget_ = plan.host_pin_budget;
+    budget_cfg_ = plan.budget_cfg;
     cuda_graph_ = plan.cuda_graph;
     strict_fastpath_ = plan.strict_fastpath;
     is_decode_ = plan.is_decode;
@@ -770,33 +799,27 @@ class Magi2Pipeline final : public engine::Pipeline {
     profile_ = plan.profile;
     cfg_ = plan.cfg;
     probed_quant_ = plan.quant;
-    dit_load_deferred_ = defer_dit_load;
-    is_parked_ = false;
+    is_parked_ = !dit_.is_loaded();
     is_ready_ = true;
   }
 
   engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
     const auto t_total0 = Clock::now();
-    TELA_CHECK(is_ready_ && (dit_.is_loaded() || dit_load_deferred_), "magi2: render called before configure");
+    TELA_CHECK(is_ready_ && dit_.has_layout(), "magi2: render called before configure");
     throw_if_cancelled(cancel_flag_);
+    const gpu::DeviceGuard dg(device_);
+    ScopeGuard scratch_guard([&] {
+      release_scratch(stream);
+      codec_arena_.release();
+    });
     const bool has_dub = !extras_.dub_video.empty();
     const bool has_forced_audio = (extras_.audio_mode == AudioInputMode::forced);
     const bool audio_disabled = (extras_.audio_mode == AudioInputMode::none);
     if (has_dub && (has_forced_audio || audio_disabled)) {
       throw parse::ValidationError("magi2: --dub cannot be combined with --audio none or forced --audio", "dub");
     }
-    const gpu::DeviceGuard dg(device_);
 
-    const auto t_restore0 = Clock::now();
-    if (is_parked_ && dit_.is_loaded()) {
-      (void)dit_.rebudget(vram_budget_, stream);
-      if (strict_fastpath_ && dit_.weights().summary().tier1_partial_pin) {
-        throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover on restore");
-      }
-      if (!loras_.empty()) dit_.set_loras(loras_, stream);
-      is_parked_ = false;
-    }
-    double restore_ms = elapsed_ms(t_restore0);
+    double restore_ms = 0.0;
 
     std::vector<engine::Picture> extra_ref_pics;
     extra_ref_pics.reserve(extras_.refs.size());
@@ -996,6 +1019,13 @@ class Magi2Pipeline final : public engine::Pipeline {
       }
 
       if (need_vae_first || need_vae_refs) {
+        const std::size_t lat1_elems =
+            static_cast<std::size_t>(cfg_.video_in_channels) * static_cast<std::size_t>(lat_h) *
+            static_cast<std::size_t>(lat_w);
+        ensure_phase_budget(gpu::Phase::encode,
+                            wan_encode_bytes(checkpoint_file_bytes(extras_.video_vae), 1, req.height, req.width,
+                                             lat1_elems),
+                            PinnedUploader::staging_pin_bytes(), stream);
         CondVideoRequest sub_cvr{};
         sub_cvr.extras = &extras_;
         sub_cvr.cfg = &cfg_;
@@ -1005,6 +1035,7 @@ class Magi2Pipeline final : public engine::Pipeline {
         sub_cvr.lat_t = lat_t;
         sub_cvr.lat_h = lat_h;
         sub_cvr.lat_w = lat_w;
+        sub_cvr.vram_cap_bytes = budget_cfg_.vram_cap_bytes;
         if (need_vae_first) {
           sub_cvr.i2v_rgb = refs.i2v_rgb;
           sub_cvr.i2v_w = refs.i2v_w;
@@ -1052,6 +1083,13 @@ class Magi2Pipeline final : public engine::Pipeline {
       encode_track_.invalidate(k_piece_first_frame);
       encode_track_.invalidate(k_piece_ref_images);
       if (has_i2v || has_last_frame || refs.has_visual() || has_dub || has_canvas) {
+        const int enc_frames = (has_dub || has_canvas || !refs.vids.empty())
+                                   ? (1 + std::max(0, lat_t - 1) * k_vae_temporal_stride)
+                                   : 1;
+        ensure_phase_budget(gpu::Phase::encode,
+                            wan_encode_bytes(checkpoint_file_bytes(extras_.video_vae), enc_frames, req.height,
+                                             req.width, vid_elems),
+                            PinnedUploader::staging_pin_bytes(), stream);
         CondVideoRequest cvr{};
         cvr.extras = &extras_;
         cvr.cfg = &cfg_;
@@ -1061,6 +1099,7 @@ class Magi2Pipeline final : public engine::Pipeline {
         cvr.lat_t = lat_t;
         cvr.lat_h = lat_h;
         cvr.lat_w = lat_w;
+        cvr.vram_cap_bytes = budget_cfg_.vram_cap_bytes;
         cvr.i2v_rgb = refs.i2v_rgb;
         cvr.i2v_w = refs.i2v_w;
         cvr.i2v_h = refs.i2v_h;
@@ -1073,6 +1112,8 @@ class Magi2Pipeline final : public engine::Pipeline {
         cond_vid = encode_conditioning_video(cvr, codec_arena_, stream);
       }
       if (refs.has_audio()) {
+        ensure_phase_budget(gpu::Phase::encode, checkpoint_file_bytes(extras_.audio_vae),
+                            PinnedUploader::staging_pin_bytes(), stream);
         encode_audio_refs(refs, cfg_, extras_.audio_vae, extras_.audio_latent_stats, codec_arena_, ref_aud_rows_h,
                           cond_vid.ref_specs, stream);
       }
@@ -1130,6 +1171,8 @@ class Magi2Pipeline final : public engine::Pipeline {
 
     ForcedAudioResult forced_aud{};
     if (has_forced_audio && n_audio > 0) {
+      ensure_phase_budget(gpu::Phase::encode, checkpoint_file_bytes(extras_.audio_vae),
+                          PinnedUploader::staging_pin_bytes(), stream);
       forced_aud = encode_forced_audio(extras_, in, n_audio, cfg_.audio_in_channels, codec_arena_, stream);
     }
     const std::vector<float>& clean_aud_h = forced_aud.clean_aud;
@@ -1207,9 +1250,6 @@ class Magi2Pipeline final : public engine::Pipeline {
     };
 
     const auto probe_win_fit = [&](int cand_t) -> window::Fit {
-      if (!dit_.is_loaded() && !dit_.has_layout()) {
-        dit_.prepare_layout(ckpt_path_, make_weight_load_options(), profile_);
-      }
       const int cand_nv = checked::narrow<int>(checked::mul(
           static_cast<std::size_t>(cand_t),
           checked::mul(static_cast<std::size_t>(lat_h), static_cast<std::size_t>(lat_w))));
@@ -1229,60 +1269,63 @@ class Magi2Pipeline final : public engine::Pipeline {
       const int cand_reuse_tail =
           (cand_reuse && (n_ref_video > 0 || n_ref_audio > 0)) ? ((mp.total_rows - cand_active_rows) + cand_na) : 0;
       const bool cand_spark = want_spark_any && cand_max_rows >= eff_attention.min_rows;
-      std::size_t growth =
-          dit_.workspace_growth_bytes(mp.total_rows, mp.total_rows, mp.sizes, cand_spark, cand_reuse_tail,
-                                      qkv_chunk_rows);
-      if (need_uncond) {
-        growth = std::max(growth, dit_.workspace_growth_bytes(mp_uncond.total_rows, mp_uncond.total_rows,
-                                                              mp_uncond.sizes, cand_spark, 0, qkv_chunk_rows));
-      }
       const std::size_t cand_ve =
           checked::mul(static_cast<std::size_t>(cfg_.video_in_channels), static_cast<std::size_t>(cand_nv));
       const std::size_t cand_ae =
           checked::mul(static_cast<std::size_t>(cand_na), static_cast<std::size_t>(cfg_.audio_in_channels));
-      StepArenaSpec cand_spec{};
-      cand_spec.vid_elems = cand_ve;
-      cand_spec.vid_all_elems = checked::mul(static_cast<std::size_t>(cfg_.video_in_channels),
-                                             static_cast<std::size_t>(cand_nv + n_ref_video));
-      cand_spec.aud_elems = cand_ae;
-      cand_spec.aud_all_elems = (is_windowed_cand || n_ref_audio > 0)
-                                    ? checked::mul(static_cast<std::size_t>(cand_na + n_ref_audio),
-                                                   static_cast<std::size_t>(cfg_.audio_in_channels))
-                                    : 0u;
-      cand_spec.v_vid_lat_elems = is_windowed_cand ? cand_ve : 0u;
-      cand_spec.v_aud_lat_elems = is_windowed_cand ? cand_ae : 0u;
-      cand_spec.prefix_aug_vid_elems =
-          (is_windowed_cand && win_sched.seq_steps > 0 && extras_.prefix_noise_aug > 0.0f) ? cand_ve : 0u;
-      cand_spec.text_bf16_elems =
-          checked::mul(static_cast<std::size_t>(est_text_tokens), static_cast<std::size_t>(cfg_.text_in_channels));
-      cand_spec.coords_rows = static_cast<std::size_t>(is_windowed_cand ? cand_max_rows : mp.total_rows);
-      cand_spec.max_total_rows = static_cast<std::size_t>(cand_max_rows);
-      cand_spec.plan_state_bytes = cand_plan_state_b;
-      cand_spec.uncond_text_bf16_elems =
-          need_uncond ? checked::mul(static_cast<std::size_t>(probed_uncond_tokens),
-                                     static_cast<std::size_t>(cfg_.text_in_channels))
-                      : 0u;
-      cand_spec.uncond_rows =
-          need_uncond ? static_cast<std::size_t>(is_windowed_cand ? cand_max_rows : mp_uncond.total_rows) : 0u;
-      cand_spec.mask_vid_elems = (!clean_vid_h.empty() || (is_windowed_cand && win_sched.seq_steps > 0)) ? cand_ve : 0u;
-      cand_spec.init_clean_vid_elems = (!is_windowed_cand && !init_clean_vid_h.empty()) ? cand_ve : 0u;
-      cand_spec.mask_aud_elems =
-          (cand_na > 0 && (!clean_aud_h.empty() || (is_windowed_cand && win_sched.seq_steps > 0))) ? cand_ae : 0u;
-      const std::size_t step_est = plan_step_arena(cand_spec).total_bytes;
-      const std::size_t step_growth = vram::sat_sub(step_est, step_arena_.capacity());
+      const StepArenaSpec cand_spec = build_step_arena_spec(StepArenaParams{
+          .vid_elems = cand_ve,
+          .vid_all_elems = checked::mul(static_cast<std::size_t>(cfg_.video_in_channels),
+                                        static_cast<std::size_t>(cand_nv + n_ref_video)),
+          .aud_elems = cand_ae,
+          .aud_all_elems = (is_windowed_cand || n_ref_audio > 0)
+                               ? checked::mul(static_cast<std::size_t>(cand_na + n_ref_audio),
+                                              static_cast<std::size_t>(cfg_.audio_in_channels))
+                               : 0u,
+          .text_bf16_elems = checked::mul(static_cast<std::size_t>(est_text_tokens),
+                                          static_cast<std::size_t>(cfg_.text_in_channels)),
+          .cond_rows = static_cast<std::size_t>(mp.total_rows),
+          .max_total_rows = static_cast<std::size_t>(cand_max_rows),
+          .plan_state_bytes = cand_plan_state_b,
+          .is_windowed = is_windowed_cand,
+          .need_prefix_aug = (win_sched.seq_steps > 0 && extras_.prefix_noise_aug > 0.0f),
+          .need_uncond = need_uncond,
+          .uncond_text_bf16_elems = checked::mul(static_cast<std::size_t>(probed_uncond_tokens),
+                                                 static_cast<std::size_t>(cfg_.text_in_channels)),
+          .uncond_rows = static_cast<std::size_t>(mp_uncond.total_rows),
+          .need_v_mask = !clean_vid_h.empty() || (is_windowed_cand && win_sched.seq_steps > 0),
+          .need_init_clean_vid = !init_clean_vid_h.empty(),
+          .need_a_mask = cand_na > 0 && (!clean_aud_h.empty() || (is_windowed_cand && win_sched.seq_steps > 0)),
+      });
+      const std::size_t cand_step_b = plan_step_arena(cand_spec).total_bytes;
+      const plan::StepCache cand_sc =
+          (!is_windowed_cand && capture_hessians_.empty()) || (is_windowed_cand && win_sched.seq_steps == eff_steps)
+              ? eff_attention.step_cache
+              : plan::StepCache::off;
+      const std::size_t cand_sampler_b = sampler_arena_bytes(SamplerArenaSpec{
+          .vid_elems = cand_ve,
+          .aud_elems = cand_ae,
+          .sampler = extras_.sampler,
+          .cfg_scale = eff_cfg_scale,
+          .guidance = extras_.guidance,
+          .step_cache = cand_sc,
+      });
       const std::size_t hessian_est =
           (!is_windowed_cand && !capture_hessians_.empty()) ? HessianCapture::required_vram_bytes(cfg_) : 0u;
-      const std::size_t peak = checked::add(
-          checked::add(checked::add(dit_.vram_bytes(), growth), std::max(step_est, step_arena_.capacity())),
-          hessian_est);
-      if (vram_budget_.has_value()) {
-        return window::Fit{peak <= *vram_budget_, peak};
+      WorkloadShape cand_wl{};
+      cand_wl.total_rows = mp.total_rows;
+      cand_wl.valid_rows = mp.total_rows;
+      cand_wl.sizes = mp.sizes;
+      cand_wl.spark_enabled = cand_spark;
+      cand_wl.reuse_tail_rows = cand_reuse_tail;
+      cand_wl.qkv_chunk = qkv_chunk_rows;
+      if (need_uncond) {
+        cand_wl.uncond_total_rows = mp_uncond.total_rows;
+        cand_wl.uncond_sizes = mp_uncond.sizes;
       }
-      const auto vinfo = cuda::try_device_vram_info(device_);
-      if (!vinfo.has_value()) return window::Fit{true, peak};
-      const std::size_t headroom = vram::headroom_bytes(device_);
-      const std::size_t need = checked::add(checked::add(checked::add(growth, step_growth), hessian_est), headroom);
-      return window::Fit{need <= vinfo->free_bytes, peak};
+      const std::size_t extra_fixed = checked::add(checked::add(cand_step_b, cand_sampler_b), hessian_est);
+      const VramPlan vp = dit_.make_vram_plan(cand_wl, extra_fixed, vram_mapped_bytes(), budget_cfg_);
+      return window::Fit{vp.fits, vp.fits ? vp.peak_bytes : vp.min_required_bytes};
     };
 
     const window::Plan win_plan =
@@ -1322,6 +1365,7 @@ class Magi2Pipeline final : public engine::Pipeline {
 
       std::vector<WindowInputs> win_inputs(win_plan.windows.size());
       {
+        ensure_text_budget(stream);
         ensure_text_encoder();
         TextEvictGuard evict_guard{text_enc_.get()};
 
@@ -1384,35 +1428,76 @@ class Magi2Pipeline final : public engine::Pipeline {
       const double encode_ms = elapsed_ms(t_enc0);
       emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 1, 1);
 
-      if (!dit_.is_loaded()) {
-        const int win_t = win_plan.windows[0].video_len;
-        const int win_a = win_plan.windows[0].audio_len;
-        const int win_nv = checked::narrow<int>(checked::mul(
-            static_cast<std::size_t>(win_t),
-            checked::mul(static_cast<std::size_t>(lat_h), static_cast<std::size_t>(lat_w))));
-        WorkloadShape win_wl{};
-        win_wl.qkv_chunk = qkv_chunk_rows;
-        for (const WindowInputs& wi_in : win_inputs) {
-          const int rv = static_cast<int>(wi_in.ref_vid_rows.size() / static_cast<std::size_t>(cfg_.video_in_channels));
-          const int ra = static_cast<int>(wi_in.ref_aud_rows.size() / static_cast<std::size_t>(cfg_.audio_in_channels));
-          const ModalityPerm mp = build_modality_perm(win_nv, win_a, wi_in.l_text, ra, rv);
-          if (mp.total_rows > win_wl.total_rows) {
-            win_wl.total_rows = mp.total_rows;
-            win_wl.valid_rows = mp.total_rows;
-            win_wl.sizes = mp.sizes;
-          }
-          if (need_uncond) {
-            const ModalityPerm mpu = build_modality_perm(win_nv, win_a, wi_in.l_text_uncond, 0, 0);
-            if (mpu.total_rows > win_wl.uncond_total_rows) {
-              win_wl.uncond_total_rows = mpu.total_rows;
-              win_wl.uncond_sizes = mpu.sizes;
-            }
-          }
+      const int win_t = win_plan.windows[0].video_len;
+      const int win_a = win_plan.windows[0].audio_len;
+      const int win_nv = checked::narrow<int>(checked::mul(
+          static_cast<std::size_t>(win_t),
+          checked::mul(static_cast<std::size_t>(lat_h), static_cast<std::size_t>(lat_w))));
+      const std::size_t win_ve =
+          checked::mul(static_cast<std::size_t>(cfg_.video_in_channels), static_cast<std::size_t>(win_nv));
+      const std::size_t win_ae =
+          checked::mul(static_cast<std::size_t>(win_a), static_cast<std::size_t>(cfg_.audio_in_channels));
+      WorkloadShape win_wl{};
+      win_wl.qkv_chunk = qkv_chunk_rows;
+      std::size_t max_win_vid_all = win_ve;
+      std::size_t max_win_aud_all = win_ae;
+      std::size_t max_win_text_elems = 0u;
+      std::size_t win_uncond_text = 0u;
+      for (const WindowInputs& wi_in : win_inputs) {
+        const int rv = static_cast<int>(wi_in.ref_vid_rows.size() / static_cast<std::size_t>(cfg_.video_in_channels));
+        const int ra = static_cast<int>(wi_in.ref_aud_rows.size() / static_cast<std::size_t>(cfg_.audio_in_channels));
+        const ModalityPerm mp = build_modality_perm(win_nv, win_a, wi_in.l_text, ra, rv);
+        if (mp.total_rows > win_wl.total_rows) {
+          win_wl.total_rows = mp.total_rows;
+          win_wl.valid_rows = mp.total_rows;
+          win_wl.sizes = mp.sizes;
         }
-        const int max_w_rows = std::max(win_wl.total_rows, win_wl.uncond_total_rows);
-        win_wl.spark_enabled = want_spark_any && max_w_rows >= eff_attention.min_rows;
-        ensure_dit_loaded(win_wl, restore_ms, stream);
+        max_win_vid_all = std::max(
+            max_win_vid_all,
+            checked::mul(static_cast<std::size_t>(cfg_.video_in_channels), static_cast<std::size_t>(win_nv + rv)));
+        max_win_aud_all = std::max(
+            max_win_aud_all,
+            checked::mul(static_cast<std::size_t>(win_a + ra), static_cast<std::size_t>(cfg_.audio_in_channels)));
+        max_win_text_elems = std::max(max_win_text_elems, wi_in.text_feats.size());
+        if (need_uncond) {
+          const ModalityPerm mpu = build_modality_perm(win_nv, win_a, wi_in.l_text_uncond, 0, 0);
+          if (mpu.total_rows > win_wl.uncond_total_rows) {
+            win_wl.uncond_total_rows = mpu.total_rows;
+            win_wl.uncond_sizes = mpu.sizes;
+          }
+          win_uncond_text = std::max(win_uncond_text, wi_in.uncond_text_feats.size());
+        }
       }
+      const int max_w_rows = std::max(win_wl.total_rows, win_wl.uncond_total_rows);
+      win_wl.spark_enabled = want_spark_any && max_w_rows >= eff_attention.min_rows;
+      const StepArenaSpec win_step_spec = build_step_arena_spec(StepArenaParams{
+          .vid_elems = win_ve,
+          .vid_all_elems = max_win_vid_all,
+          .aud_elems = win_ae,
+          .aud_all_elems = max_win_aud_all,
+          .text_bf16_elems = max_win_text_elems,
+          .cond_rows = static_cast<std::size_t>(max_w_rows),
+          .max_total_rows = static_cast<std::size_t>(max_w_rows),
+          .is_windowed = true,
+          .need_prefix_aug = (win_sched.seq_steps > 0 && extras_.prefix_noise_aug > 0.0f),
+          .need_uncond = need_uncond,
+          .uncond_text_bf16_elems = win_uncond_text,
+          .uncond_rows = static_cast<std::size_t>(max_w_rows),
+          .need_v_mask = (win_sched.seq_steps > 0 || !clean_vid_h.empty()),
+          .need_a_mask = (win_a > 0 && (win_sched.seq_steps > 0 || !clean_aud_h.empty())),
+      });
+      const std::size_t win_sampler_b = sampler_arena_bytes(SamplerArenaSpec{
+          .vid_elems = win_ve,
+          .aud_elems = win_ae,
+          .sampler = extras_.sampler,
+          .cfg_scale = eff_cfg_scale,
+          .guidance = extras_.guidance,
+          .step_cache = (win_sched.seq_steps == eff_steps) ? eff_attention.step_cache : plan::StepCache::off,
+      });
+      const VramPlan win_vp = dit_.make_vram_plan(
+          win_wl, checked::add(plan_step_arena(win_step_spec).total_bytes, win_sampler_b), vram_mapped_bytes(),
+          budget_cfg_);
+      prepare_dit(win_vp, budget_cfg_, restore_ms, stream);
 
       const auto t_sample0 = Clock::now();
       const std::vector<float> init_vid_h = sample_standard_normal(vid_elems, stream_seed(req.seed, "base_video"));
@@ -1452,6 +1537,8 @@ class Magi2Pipeline final : public engine::Pipeline {
       wreq.mask_aud = mask_aud_h;
       wreq.pinned_lat_frames = pinned_lat_frames;
       wreq.windows = win_inputs;
+      wreq.planned_moe_chunk = win_vp.moe_token_chunk;
+      wreq.planned_ring_slots = win_vp.ring_slots;
       wreq.cancel_flag = cancel_flag_;
 
       auto on_wstep = [&](int step, int total_steps, double) {
@@ -1481,19 +1568,10 @@ class Magi2Pipeline final : public engine::Pipeline {
 
       const auto t_dec0 = Clock::now();
       if (is_decode_) {
+        release_scratch(stream);
         emit_progress(fn, ctx, TELA_STAGE_DECODE_START, 0, 1);
-        const std::size_t vb = res.latent.size() * sizeof(float);
-        const std::size_t ab = res.audio_latent.size() * sizeof(float);
-        const std::size_t o_a = checked::round_up(vb, 256u);
-        if (plan_resources_.cache) plan::sync(plan_resources_);
-        step_arena_.ensure(checked::add(o_a, checked::round_up(ab, 256u)));
-        auto* d_v = reinterpret_cast<float*>(step_arena_.at(0));
-        auto* d_a = ab > 0u ? reinterpret_cast<float*>(step_arena_.at(o_a)) : nullptr;
-        PinnedUploader dec_stage("magi2_window_dec_stage");
-        dec_stage.upload(d_v, res.latent.data(), vb, stream);
-        if (ab > 0u) dec_stage.upload(d_a, res.audio_latent.data(), ab, stream);
         decode_outputs(req, len, n_audio, has_dub, audio_disabled, has_forced_audio, passthrough_audio_pcm,
-                       passthrough_audio_rate, dec_stage, d_v, d_a, res, stream);
+                       passthrough_audio_rate, res, stream);
         peak_vram = std::max(peak_vram, vram_mapped_bytes());
         emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, 1, 1);
       }
@@ -1644,24 +1722,65 @@ class Magi2Pipeline final : public engine::Pipeline {
          active_rows < total_rows);
     const std::size_t plan_state_b = want_reuse ? plan::state_bytes(reuse_cfg, plan_layout, plan_dims) : 0u;
     const int max_total_rows = need_uncond ? std::max(total_rows, mperm_uncond.total_rows) : total_rows;
-    StepArenaSpec step_spec{};
-    step_spec.vid_elems = vid_elems;
-    step_spec.vid_all_elems = vid_all_elems;
-    step_spec.aud_elems = aud_elems;
-    step_spec.aud_all_elems = (n_ref_audio > 0) ? aud_all_elems : 0u;
-    step_spec.text_bf16_elems = cached_prompt_.bf16_bits.size();
-    step_spec.coords_rows = coords_h.size();
-    step_spec.max_total_rows = static_cast<std::size_t>(max_total_rows);
-    step_spec.plan_state_bytes = plan_state_b;
-    step_spec.uncond_text_bf16_elems = need_uncond ? uncond_text_feats_h.size() : 0u;
-    step_spec.uncond_rows = need_uncond ? coords_uncond_h.size() : 0u;
-    step_spec.mask_vid_elems = !clean_vid_h.empty() ? vid_elems : 0u;
-    step_spec.init_clean_vid_elems = !init_clean_vid_h.empty() ? vid_elems : 0u;
-    step_spec.init_prev_vid_elems = has_resumed_prev ? vid_elems : 0u;
-    step_spec.mask_aud_elems = !clean_aud_h.empty() ? aud_elems : 0u;
-    step_spec.init_prev_aud_elems =
-        (has_resumed_prev && aud_elems > 0u && !resumed->prev_x0_audio.empty()) ? aud_elems : 0u;
+    const bool want_spark = want_spark_any && max_total_rows >= eff_attention.min_rows;
+    if (want_spark_any && !want_spark) {
+      log("plan", "spark_skipped=dense rows=" + std::to_string(max_total_rows) +
+                      " min_rows=" + std::to_string(eff_attention.min_rows));
+    }
+    const int reuse_tail_rows =
+        (want_reuse && (n_ref_video > 0 || n_ref_audio > 0)) ? ((total_rows - active_rows) + n_audio) : 0;
+
+    const StepArenaSpec step_spec = build_step_arena_spec(StepArenaParams{
+        .vid_elems = vid_elems,
+        .vid_all_elems = vid_all_elems,
+        .aud_elems = aud_elems,
+        .aud_all_elems = (n_ref_audio > 0) ? aud_all_elems : 0u,
+        .text_bf16_elems = cached_prompt_.bf16_bits.size(),
+        .cond_rows = coords_h.size(),
+        .max_total_rows = static_cast<std::size_t>(max_total_rows),
+        .plan_state_bytes = plan_state_b,
+        .is_windowed = false,
+        .need_uncond = need_uncond,
+        .uncond_text_bf16_elems = uncond_text_feats_h.size(),
+        .uncond_rows = coords_uncond_h.size(),
+        .need_v_mask = !clean_vid_h.empty(),
+        .need_init_clean_vid = !init_clean_vid_h.empty(),
+        .need_init_prev_vid = has_resumed_prev,
+        .need_a_mask = !clean_aud_h.empty(),
+        .need_init_prev_aud = has_resumed_prev && aud_elems > 0u && !resumed->prev_x0_audio.empty(),
+    });
     const StepArenaLayout lay = plan_step_arena(step_spec);
+    const std::size_t sampler_bytes = sampler_arena_bytes(SamplerArenaSpec{
+        .vid_elems = vid_elems,
+        .aud_elems = aud_elems,
+        .sampler = extras_.sampler,
+        .cfg_scale = eff_cfg_scale,
+        .guidance = extras_.guidance,
+        .step_cache = capture_hessians_.empty() ? eff_attention.step_cache : plan::StepCache::off,
+    });
+    const std::size_t hessian_vram = capture_hessians_.empty() ? 0u : HessianCapture::required_vram_bytes(cfg_);
+
+    WorkloadShape wl{};
+    wl.total_rows = total_rows;
+    wl.valid_rows = total_rows;
+    wl.sizes = sizes;
+    wl.spark_enabled = want_spark;
+    wl.reuse_tail_rows = reuse_tail_rows;
+    wl.qkv_chunk = qkv_chunk_rows;
+    if (need_uncond) {
+      wl.uncond_total_rows = mperm_uncond.total_rows;
+      wl.uncond_sizes = mperm_uncond.sizes;
+    }
+
+    WeightBudgetConfig run_budget = budget_cfg_;
+    if (want_reuse) {
+      run_budget.host_pin_reserve_bytes = checked::add(
+          run_budget.host_pin_reserve_bytes, plan::reuse_pin_bytes(reuse_cfg, plan_layout, plan_dims));
+    }
+    const VramPlan vp = dit_.make_vram_plan(
+        wl, checked::add(checked::add(lay.total_bytes, sampler_bytes), hessian_vram), vram_mapped_bytes(), run_budget);
+    prepare_dit(vp, run_budget, restore_ms, stream);
+
     if (plan_resources_.cache) plan::sync(plan_resources_);
     step_arena_.ensure(lay.total_bytes);
 
@@ -1735,14 +1854,6 @@ class Magi2Pipeline final : public engine::Pipeline {
     if (d_clean_aud != nullptr) stage.upload(d_clean_aud, clean_aud_h.data(), aud_elems * sizeof(float), stream);
     if (d_mask_aud != nullptr) stage.upload(d_mask_aud, mask_aud_h.data(), aud_elems * sizeof(float), stream);
 
-    const bool want_spark = want_spark_any && max_total_rows >= eff_attention.min_rows;
-    if (want_spark_any && !want_spark) {
-      log("plan", "spark_skipped=dense rows=" + std::to_string(max_total_rows) +
-                      " min_rows=" + std::to_string(eff_attention.min_rows));
-    }
-    const int reuse_tail_rows =
-        (want_reuse && (n_ref_video > 0 || n_ref_audio > 0)) ? ((total_rows - active_rows) + n_audio) : 0;
-
     struct PlanSyncGuard {
       const plan::Resources* resources = nullptr;
       ~PlanSyncGuard() noexcept {
@@ -1761,52 +1872,12 @@ class Magi2Pipeline final : public engine::Pipeline {
       plan::record_ref_cache_perf(reuse_cfg, plan_layout, eff_steps, plan_resources_);
     }
 
-    if (!dit_.is_loaded()) {
-      WorkloadShape wl{};
-      wl.total_rows = total_rows;
-      wl.valid_rows = total_rows;
-      wl.sizes = sizes;
-      wl.spark_enabled = want_spark;
-      wl.reuse_tail_rows = reuse_tail_rows;
-      wl.qkv_chunk = qkv_chunk_rows;
-      if (need_uncond) {
-        wl.uncond_total_rows = mperm_uncond.total_rows;
-        wl.uncond_sizes = mperm_uncond.sizes;
-      }
-      ensure_dit_loaded(wl, restore_ms, stream);
-    }
-
-    const std::size_t work_headroom = vram::headroom_bytes(device_);
-    const std::size_t hessian_vram = capture_hessians_.empty() ? 0u : HessianCapture::required_vram_bytes(cfg_);
-    for (int attempt = 0; attempt < 2; ++attempt) {
-      std::size_t delta_need =
-          dit_.workspace_growth_bytes(total_rows, total_rows, sizes, want_spark, reuse_tail_rows, qkv_chunk_rows);
-      if (need_uncond) {
-        delta_need = std::max(delta_need, dit_.workspace_growth_bytes(mperm_uncond.total_rows, mperm_uncond.total_rows,
-                                                                      mperm_uncond.sizes, want_spark, 0,
-                                                                      qkv_chunk_rows));
-      }
-      if (delta_need == 0u && hessian_vram == 0u) break;
-      const auto vinfo = cuda::try_device_vram_info(device_);
-      const std::size_t cur_w = dit_.weights().summary().vram_bytes;
-      if (!vinfo.has_value() || cur_w == 0u) break;
-      const std::size_t required_free = checked::add(checked::add(delta_need, hessian_vram), work_headroom);
-      if (vinfo->free_bytes >= required_free) break;
-      const std::size_t deficit = required_free - vinfo->free_bytes;
-      const std::size_t target = (cur_w > deficit) ? (cur_w - deficit) : 0u;
-      if (!dit_.shrink_vram_for_workspace(target, stream)) break;
-      if (strict_fastpath_ && dit_.weights().summary().tier1_partial_pin) {
-        (void)dit_.rebudget(vram_budget_, stream);
-        throw std::runtime_error(
-            "magi2: --strict-fastpath rejected Tier-1 partial-pin spillover during workspace auto-rebudget");
-      }
-    }
-
     if (need_uncond) {
       dit_.prepare_workspace(mperm_uncond.total_rows, mperm_uncond.total_rows, mperm_uncond.sizes, want_spark, 0,
-                             qkv_chunk_rows);
+                             qkv_chunk_rows, vp.moe_token_chunk, vp.ring_slots);
     }
-    dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark, reuse_tail_rows, qkv_chunk_rows);
+    dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark, reuse_tail_rows, qkv_chunk_rows,
+                           vp.moe_token_chunk, vp.ring_slots);
 
     std::vector<float> raw_t_h(static_cast<std::size_t>(max_total_rows), 0.0f);
     std::vector<double> step_ms;
@@ -1823,6 +1894,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       hcfg.provenance.dataset_repo = std::string(k_calib_dataset_repo);
       hcfg.provenance.family_path = std::string(k_calib_family_path);
       hcfg.provenance.dataset_rev = std::string(k_calib_dataset_rev);
+      hcfg.vram_cap_bytes = budget_cfg_.vram_cap_bytes;
       hessian_cap = std::make_unique<HessianCapture>(hcfg);
       dit_.set_hessian_capture(hessian_cap.get());
       log("hessian", std::format("capturing MAGI-2 Hessians -> {} (vram={:.1f} MiB)",
@@ -1995,12 +2067,15 @@ class Magi2Pipeline final : public engine::Pipeline {
       res.audio_latent_ndim = 3;
       stage.download(res.audio_latent.data(), d_aud_lat, aud_elems * sizeof(float), stream);
     }
+    stage.release_gpu();
+    stage.release_staging();
 
     const auto t_dec0 = Clock::now();
     if (is_decode_ || extras_.stop_preview) {
+      release_scratch(stream);
       emit_progress(fn, ctx, TELA_STAGE_DECODE_START, 0, 1);
       decode_outputs(req, len, n_audio, has_dub, audio_disabled, has_forced_audio, passthrough_audio_pcm,
-                     passthrough_audio_rate, stage, d_vid_lat, d_aud_lat, res, stream);
+                     passthrough_audio_rate, res, stream);
       peak_vram = std::max(peak_vram, vram_mapped_bytes());
       emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, 1, 1);
     }
@@ -2033,52 +2108,133 @@ class Magi2Pipeline final : public engine::Pipeline {
     step_arena_.release();
     sampler_arena_.release();
     codec_arena_.release();
-    if (dit_.is_loaded()) {
-      dit_.free_vram(stream);
-      is_parked_ = true;
-    }
+    dit_.park_unpinned(stream);
+    is_parked_ = true;
   }
 
   void release_vram(cudaStream_t stream) noexcept override { release_vram_impl(stream); }
 
  private:
-  WeightLoadOptions make_weight_load_options() const {
-    WeightLoadOptions lo{};
-    lo.device = device_;
-    lo.vram_budget_bytes = vram_budget_;
-    lo.host_pin_budget_bytes = host_pin_budget_;
-    lo.enable_tier1 = extras_.enable_tier1;
-    lo.config_json = extras_.dit_config;
-    return lo;
+  void release_scratch(cudaStream_t stream) noexcept {
+    if (stream) gpu::drain_teardown(stream);
+    plan::release_caches(plan_resources_);
+    step_arena_.release();
+    sampler_arena_.release();
+    dit_.release_phase_scratch(stream);
   }
 
-  void ensure_dit_loaded(const WorkloadShape& wl, double& restore_ms, cudaStream_t stream) {
-    if (dit_.is_loaded()) return;
-    try {
-      const auto t_load0 = Clock::now();
-      if (dit_.has_layout()) {
-        dit_.realize_layout(wl, stream, loras_);
-      } else {
-        dit_.load(ckpt_path_, make_weight_load_options(), profile_, stream, &wl, loras_);
+  void ensure_phase_budget(gpu::Phase phase, std::size_t need_vram, std::size_t need_host_pin, cudaStream_t stream) {
+    if (!dit_.is_loaded() && !text_enc_ && step_arena_.capacity() == 0u && sampler_arena_.capacity() == 0u) return;
+    const std::size_t all_owned_vram = vram_mapped_bytes();
+    const std::size_t floor_v = vram::steady_floor_bytes(profile_.facts.is_wddm, profile_.facts.vram);
+    const std::size_t usable_v = vram::usable_bytes(device_, all_owned_vram, budget_cfg_.vram_cap_bytes, 0);
+    const os::HostBudget hb = cuda::probe_host_budget(device_);
+    const gpu::Snapshot snap = phase_snapshot({
+        .device = device_,
+        .is_integrated = profile_.facts.is_integrated,
+        .all_owned_vram = all_owned_vram,
+        .floor_vram = floor_v,
+        .usable_vram = usable_v,
+        .host_cap = os::host_capacity(),
+        .process_rss_bytes = os::process_private_rss_bytes(),
+        .pinned_now_bytes = os::currently_pinned_bytes(),
+        .allow_pin = hb.allow_pin,
+        .pin_free_bytes = hb.pin_free_bytes,
+    });
+
+    const std::size_t dit_scratch_v =
+        dit_.phase_scratch_bytes() + step_arena_.capacity() + sampler_arena_.capacity();
+    const std::size_t dit_scratch_pin = plan_resources_.cache ? plan_resources_.cache->host_bytes() : 0u;
+    const std::size_t dit_weights_v =
+        dit_.is_loaded() ? vram::sat_sub(dit_.vram_bytes(), dit_.phase_scratch_bytes()) : 0u;
+    const std::size_t dit_weights_pin =
+        dit_.is_loaded()
+            ? (dit_.weights().tier1_pinned_bytes() +
+               (dit_.weights().uploader() ? dit_.weights().uploader()->pinned_bytes() : 0u))
+            : 0u;
+    const std::size_t text_v = text_enc_ ? text_enc_->vram_bytes() : 0u;
+
+    const std::array<gpu::EvictableStage, 3> stages{{
+        {.stage_id = 0u, .role = gpu::StageRole::scratch, .vram_bytes = dit_scratch_v, .host_bytes = dit_scratch_pin,
+         .reload_cost_ms = 0.0, .pinned_required = false, .pin_bytes = dit_scratch_pin},
+        {.stage_id = 1u, .role = gpu::StageRole::aux_encoder, .vram_bytes = text_v, .host_bytes = 0u,
+         .reload_cost_ms = 50.0, .pinned_required = false, .pin_bytes = 0u},
+        {.stage_id = 2u, .role = gpu::StageRole::backbone_resident, .vram_bytes = dit_weights_v,
+         .host_bytes = dit_weights_pin, .reload_cost_ms = 500.0, .pinned_required = false,
+         .pin_bytes = dit_weights_pin},
+    }};
+    const auto has_limit = [&](gpu::ResourceKind rk) {
+      return std::ranges::find(snap.limits, gpu::Resource{rk, 0}, &gpu::Limit::resource) != snap.limits.end();
+    };
+    std::vector<gpu::PhaseCost> incoming;
+    if (need_vram > 0u) incoming.push_back({phase, 0, {gpu::ResourceKind::device, device_}, need_vram, 0});
+    if (need_host_pin > 0u) {
+      incoming.push_back({phase, 1, {gpu::ResourceKind::pin, 0}, need_host_pin, 0});
+      if (has_limit(gpu::ResourceKind::ram)) incoming.push_back({phase, 2, {gpu::ResourceKind::ram, 0}, need_host_pin, 0});
+      if (has_limit(gpu::ResourceKind::commit)) {
+        incoming.push_back({phase, 3, {gpu::ResourceKind::commit, 0}, need_host_pin, 0});
       }
-      dit_load_deferred_ = false;
-      restore_ms += elapsed_ms(t_load0);
+    }
+    const gpu::EvictionPlan ep = gpu::pick_evictions(snap, stages, incoming, device_);
+    const auto picked = [&](std::uint32_t id) { return std::ranges::find(ep.stage_ids, id) != ep.stage_ids.end(); };
+    if (picked(0u)) release_scratch(stream);
+    if (picked(1u) && text_enc_) text_enc_->evict();
+    if (picked(2u) && dit_.is_loaded()) {
+      dit_.park_unpinned(stream);
+      is_parked_ = true;
+    }
+  }
+
+  void ensure_text_budget(cudaStream_t stream) {
+    const std::size_t qwen_file_b = checkpoint_file_bytes(text_encoder_path_);
+    const std::size_t qwen_vram = (text_enc_ && text_enc_->vram_bytes() > 0u) ? 0u : qwen_file_b;
+    const std::size_t qwen_pin = std::max(PinnedUploader::staging_pin_bytes(), qwen_file_b / 32u);
+    ensure_phase_budget(gpu::Phase::encode, qwen_vram, qwen_pin, stream);
+  }
+
+  void prepare_dit(const VramPlan& vp, const WeightBudgetConfig& run_budget, double& restore_ms,
+                   cudaStream_t stream) {
+    const auto t_load0 = Clock::now();
+    ScopeGuard park_on_err([&] {
+      dit_.park_unpinned(stream);
+      is_parked_ = true;
+    });
+    if (!dit_.is_loaded()) {
+      dit_.realize_plan(vp, run_budget, stream, loras_);
       if (strict_fastpath_ && dit_.weights().summary().tier1_partial_pin) {
         throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
       }
       dit_.set_cuda_graph(cuda_graph_);
       dit_.set_cancel_flag(cancel_flag_);
-    } catch (...) {
-      dit_.release_all();
-      step_arena_.release();
-      dit_load_deferred_ = true;
-      throw;
+      restore_ms += elapsed_ms(t_load0);
+    } else {
+      const std::size_t cur_resident = dit_.weights().summary().vram_bytes;
+      const WeightBudgetConfig& cur = dit_.weights().options().budget;
+      const bool structural_changed =
+          cur.vram_cap_bytes != run_budget.vram_cap_bytes ||
+          cur.allow_resident_weights != run_budget.allow_resident_weights ||
+          cur.host_pin_budget_bytes != run_budget.host_pin_budget_bytes ||
+          cur.enable_tier1 != run_budget.enable_tier1;
+      const bool has_offloaded =
+          dit_.weights().tier1_pinned_bytes() > 0u || dit_.weights().summary().tier2_bytes > 0u;
+      const bool reserve_grew =
+          has_offloaded && run_budget.host_pin_reserve_bytes > cur.host_pin_reserve_bytes;
+      if (cur_resident > vp.weight_vram_target || structural_changed || reserve_grew) {
+        (void)dit_.rebudget(vp.weight_vram_target, run_budget, stream);
+        if (strict_fastpath_ && dit_.weights().summary().tier1_partial_pin) {
+          throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover during rebudget");
+        }
+        restore_ms += elapsed_ms(t_load0);
+      }
     }
+    is_parked_ = false;
+    park_on_err.dismiss();
   }
 
   void emit_render_perf(const PieceSummary& dit_ps, const engine::RenderResult& res, double total_ms) const {
     perf::state().set_field("tiers", std::format("vram:{},tier1:{},tier2:{}", dit_ps.vram_pieces, dit_ps.tier1_pieces,
                                                  dit_ps.tier2_pieces));
+    perf::state().set_field("dit_realizes", std::to_string(dit_.weights().realize_count()));
     perf::state().emit({
         .streamed_blocks = dit_ps.tier1_pieces + dit_ps.tier2_pieces,
         .total_blocks = dit_ps.total_pieces,
@@ -2105,7 +2261,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     if (!text_enc_) {
       qwen35::OpenOptions qopts{};
       qopts.device = device_;
-      if (vram_budget_.has_value()) qopts.vram_budget_bytes = *vram_budget_;
+      qopts.vram_budget_bytes = budget_cfg_.vram_cap_bytes;
       text_enc_ = qwen35::Encoder::open(text_encoder_path_, tokenizer_path_, qopts);
     }
     TELA_CHECK(text_enc_->tokenizer() != nullptr, "magi2: Qwen3.5 encoder has no tokenizer");
@@ -2115,6 +2271,7 @@ class Magi2Pipeline final : public engine::Pipeline {
                             bool need_uncond, const std::string& prompt_neg, std::vector<__nv_bfloat16>& text_feats_h,
                             int& l_text, std::vector<__nv_bfloat16>& uncond_text_feats_h, int& l_text_uncond,
                             cudaStream_t stream) {
+    ensure_text_budget(stream);
     ensure_text_encoder();
     TextEvictGuard evict_guard{text_enc_.get()};
     const std::string raw_prompt = prompt ? std::string(prompt) : std::string{};
@@ -2256,8 +2413,7 @@ class Magi2Pipeline final : public engine::Pipeline {
 
   void decode_outputs(const RequestOptions& req, const LatentLengths& len, int n_audio, bool has_dub,
                       bool audio_disabled, bool has_forced_audio, std::vector<float>& passthrough_audio_pcm,
-                      int passthrough_audio_rate, PinnedUploader& stage, const float* d_vid_lat, const float* d_aud_lat,
-                      engine::RenderResult& res, cudaStream_t stream) {
+                      int passthrough_audio_rate, engine::RenderResult& res, cudaStream_t stream) {
     throw_if_cancelled(cancel_flag_);
     const int lat_t = len.video_t;
     const int lat_h = req.height / k_vae_spatial_stride;
@@ -2265,9 +2421,19 @@ class Magi2Pipeline final : public engine::Pipeline {
     const bool need_video_dec = !has_dub && !extras_.turbo_vae.empty();
     const bool need_audio_dec = !audio_disabled && !has_forced_audio && n_audio > 0 && !extras_.audio_vae.empty() &&
                                 !extras_.audio_latent_stats.empty();
+
+    const std::size_t vid_bytes = need_video_dec ? checked::mul(res.latent.size(), sizeof(float)) : 0u;
+    const std::size_t aud_bytes = need_audio_dec ? checked::mul(res.audio_latent.size(), sizeof(float)) : 0u;
+    const std::size_t o_aud = checked::round_up(vid_bytes, k_vram_align_bytes);
+    const std::size_t lat_vram_bytes = checked::add(o_aud, checked::round_up(aud_bytes, k_vram_align_bytes));
+
     if (need_video_dec || need_audio_dec) {
-      bool should_park = is_oneshot_;
-      if (!should_park) {
+      if (is_oneshot_) {
+        if (dit_.is_loaded()) {
+          dit_.park_unpinned(stream);
+          is_parked_ = true;
+        }
+      } else {
         std::size_t decode_need = 0u;
         if (need_video_dec) {
           decode_need = std::max(
@@ -2277,23 +2443,33 @@ class Magi2Pipeline final : public engine::Pipeline {
           decode_need = std::max(decode_need, tela::magi2::AudioVae::estimate_decode_vram_bytes(
                                                   extras_.audio_vae, extras_.audio_latent_stats, n_audio));
         }
-        decode_need = checked::add(decode_need, vram::headroom_bytes(device_));
-        const auto vinfo = cuda::try_device_vram_info(device_);
-        should_park = (vram_budget_.has_value() || !vinfo.has_value() || vinfo->free_bytes < decode_need);
-      }
-      if (should_park && dit_.is_loaded()) {
-        dit_.free_vram(stream);
-        is_parked_ = true;
+        ensure_phase_budget(gpu::Phase::decode, checked::add(decode_need, lat_vram_bytes),
+                            PinnedUploader::staging_pin_bytes(), stream);
       }
     }
 
-    decode::VaeCleanup decode_guard{stream, &turbo_vae_, &audio_vae_, &codec_arena_, nullptr};
+    decode::VaeCleanup decode_guard{stream, &turbo_vae_, &audio_vae_, &codec_arena_, &step_arena_};
+    PinnedUploader dec_stage("magi2_decode_stage");
+    float* d_vid_lat = nullptr;
+    float* d_aud_lat = nullptr;
+    if (lat_vram_bytes > 0u) {
+      step_arena_.ensure(lat_vram_bytes);
+      if (vid_bytes > 0u) {
+        d_vid_lat = reinterpret_cast<float*>(step_arena_.at(0));
+        dec_stage.upload(d_vid_lat, res.latent.data(), vid_bytes, stream);
+      }
+      if (aud_bytes > 0u) {
+        d_aud_lat = reinterpret_cast<float*>(step_arena_.at(o_aud));
+        dec_stage.upload(d_aud_lat, res.audio_latent.data(), aud_bytes, stream);
+      }
+    }
 
     if (need_video_dec) {
       throw_if_cancelled(cancel_flag_);
       if (!turbo_vae_) turbo_vae_ = tela::magi2::TurboVAED::load(extras_.turbo_vae, stream);
       decode::VideoFrames vid = decode::video_latent(*turbo_vae_, d_vid_lat, lat_t, lat_h, lat_w, len.tail,
-                                                     codec_arena_, stage, stream, cancel_flag_);
+                                                     codec_arena_, dec_stage, stream, cancel_flag_, 0,
+                                                     budget_cfg_.vram_cap_bytes);
       res.frame_count = vid.frame_count;
       res.frames = std::move(vid.frames);
       turbo_vae_->free_vram(stream);
@@ -2310,13 +2486,16 @@ class Magi2Pipeline final : public engine::Pipeline {
         audio_vae_ = tela::magi2::AudioVae::load(extras_.audio_vae, extras_.audio_latent_stats, stream);
       }
       res.audio_rate = tela::magi2::AudioVae::k_sample_rate;
-      res.audio = decode::audio_latent(*audio_vae_, d_aud_lat, n_audio, codec_arena_, stage, stream, cancel_flag_);
+      res.audio = decode::audio_latent(*audio_vae_, d_aud_lat, n_audio, codec_arena_, dec_stage, stream, cancel_flag_,
+                                       budget_cfg_.vram_cap_bytes);
       audio_vae_->free_vram(stream);
       audio_vae_.reset();
       codec_arena_.release();
     }
+    step_arena_.release();
     decode_guard.dismiss();
   }
+
   void release_vram_impl(cudaStream_t stream) noexcept {
     const gpu::NothrowDeviceGuard dg(device_);
     if (stream) gpu::drain_teardown(stream);
@@ -2342,7 +2521,6 @@ class Magi2Pipeline final : public engine::Pipeline {
     sampler_arena_.release();
     codec_arena_.release();
     dit_.release_vram(stream);
-    dit_load_deferred_ = false;
     is_parked_ = false;
     is_ready_ = false;
   }
@@ -2357,8 +2535,7 @@ class Magi2Pipeline final : public engine::Pipeline {
   engine::PreviewMode preview_mode_ = engine::PreviewMode::auto_;
   FamilyExtras extras_{};
   std::vector<lora::File> loras_;
-  std::optional<std::size_t> vram_budget_;
-  std::optional<std::size_t> host_pin_budget_;
+  WeightBudgetConfig budget_cfg_{};
   plan::CudaGraph cuda_graph_ = plan::CudaGraph::auto_;
   bool strict_fastpath_ = false;
   bool is_decode_ = true;
@@ -2369,7 +2546,6 @@ class Magi2Pipeline final : public engine::Pipeline {
   Config cfg_{};
   QuantSummary probed_quant_{};
   bool is_ready_ = false;
-  bool dit_load_deferred_ = false;
   bool is_parked_ = false;
 
   Dit dit_;

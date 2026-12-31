@@ -406,7 +406,7 @@ void test_reuse_and_ref_cache_resident_and_ring(const fs::path& ckpt, const Conf
     Dit dit;
     WeightLoadOptions lo{};
     lo.device = 0;
-    if (tc.streamed_ring) lo.vram_budget_bytes = std::size_t{1};
+    if (tc.streamed_ring) lo.budget.allow_resident_weights = false;
     dit.load(ckpt, lo, prof, stream);
     if (tc.streamed_ring) {
       require(!dit.weights().stream_pieces().copies.empty(),

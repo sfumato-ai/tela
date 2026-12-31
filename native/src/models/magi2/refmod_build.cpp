@@ -105,7 +105,7 @@ refmod::Item make_base_item(const engine::RefModSource& src, const engine::RefMo
 
 refmod::Item encode_image_item(const engine::RefModSource& src, const engine::RefModBuild& req,
                                const engine::Picture* mask_pic, wan_vae::Encoder& vae, qwen35::Encoder& qwen,
-                               Arena& arena, PinnedUploader& stage, cudaStream_t stream) {
+                               Arena& arena, PinnedUploader& stage, std::size_t vram_cap_bytes, cudaStream_t stream) {
   const refmod::Schema& schema = k_magi2_refmod_schema;
   refmod::Item item = make_base_item(src, req, refmod::Kind::image);
   item.channels = schema.visual_channels;
@@ -117,15 +117,17 @@ refmod::Item encode_image_item(const engine::RefModSource& src, const engine::Re
   const std::vector<float> rgb_chw = rgb_u8_to_chw_f32(prep.rgb.data(), 1, prep.height, prep.width);
   const int ref_h = prep.height / k_vae_spatial_stride;
   const int ref_w = prep.width / k_vae_spatial_stride;
-  const int enc_tile = std::max(prep.height, prep.width);
   const std::size_t rgb_bytes = rgb_chw.size() * sizeof(float);
   const std::size_t lat_elems =
       checked::mul(std::size_t(schema.visual_channels), checked::mul(std::size_t(ref_h), std::size_t(ref_w)));
   const std::size_t lat_bytes = lat_elems * sizeof(float);
-  const std::size_t vae_ws = vae.frame_scratch_bytes(prep.height, prep.width, enc_tile);
   const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
   const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-  ensure_arena(arena, checked::add(o_ws, checked::round_up(vae_ws, 256u)));
+  const int enc_tile = pick_wan_encode_tile(prep.height, prep.width, arena.capacity(), o_ws,
+                                            [&](int t) { return vae.frame_scratch_bytes(prep.height, prep.width, t); },
+                                            vram_cap_bytes);
+  const std::size_t vae_ws = vae.frame_scratch_bytes(prep.height, prep.width, enc_tile);
+  arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
 
   auto* d_rgb = reinterpret_cast<float*>(arena.at(0));
   auto* d_lat = reinterpret_cast<float*>(arena.at(o_lat));
@@ -161,7 +163,7 @@ refmod::Item encode_image_item(const engine::RefModSource& src, const engine::Re
 
 refmod::Item encode_video_item(const engine::RefModSource& src, const engine::RefModBuild& req,
                                const engine::Picture* mask_pic, wan_vae::Encoder& vae, qwen35::Encoder& qwen,
-                               Arena& arena, PinnedUploader& stage, cudaStream_t stream) {
+                               Arena& arena, PinnedUploader& stage, std::size_t vram_cap_bytes, cudaStream_t stream) {
   const refmod::Schema& schema = k_magi2_refmod_schema;
   refmod::Item item = make_base_item(src, req, refmod::Kind::video);
   item.channels = schema.visual_channels;
@@ -174,16 +176,18 @@ refmod::Item encode_video_item(const engine::RefModSource& src, const engine::Re
   const int ref_t = 1 + (pv.frames - 1) / k_vae_temporal_stride;
   const int ref_h = pv.height / k_vae_spatial_stride;
   const int ref_w = pv.width / k_vae_spatial_stride;
-  const int enc_tile = std::max(pv.height, pv.width);
   const std::size_t rgb_bytes = rgb_tchw.size() * sizeof(float);
   const std::size_t lat_elems =
       checked::mul(std::size_t(schema.visual_channels),
                    checked::mul(std::size_t(ref_t), checked::mul(std::size_t(ref_h), std::size_t(ref_w))));
   const std::size_t lat_bytes = lat_elems * sizeof(float);
-  const std::size_t vae_ws = vae.scratch_bytes(pv.frames, pv.height, pv.width, false, enc_tile);
   const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
   const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-  ensure_arena(arena, checked::add(o_ws, checked::round_up(vae_ws, 256u)));
+  const int enc_tile = pick_wan_encode_tile(
+      pv.height, pv.width, arena.capacity(), o_ws,
+      [&](int t) { return vae.scratch_bytes(pv.frames, pv.height, pv.width, false, t); }, vram_cap_bytes);
+  const std::size_t vae_ws = vae.scratch_bytes(pv.frames, pv.height, pv.width, false, enc_tile);
+  arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
 
   auto* d_rgb = reinterpret_cast<float*>(arena.at(0));
   auto* d_lat = reinterpret_cast<float*>(arena.at(o_lat));
@@ -256,7 +260,7 @@ refmod::Item encode_audio_item(const engine::RefModSource& src, const engine::Re
   const std::size_t enc_ws = audio_vae.encode_scratch_bytes(pa.sample_frames);
   const std::size_t o_lat = checked::round_up(pcm_bytes, 256u);
   const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-  ensure_arena(arena, checked::add(o_ws, checked::round_up(enc_ws, 256u)));
+  arena.ensure(checked::add(o_ws, checked::round_up(enc_ws, 256u)));
 
   auto* d_pcm = reinterpret_cast<float*>(arena.at(0));
   auto* d_lat = reinterpret_cast<float*>(arena.at(o_lat));
@@ -412,10 +416,10 @@ engine::RefModSummary build_refmod(const engine::RefModBuild& req) {
       switch (src.kind) {
         case engine::RefModKind::image:
           return encode_image_item(src, req, mask_pic ? &*mask_pic : nullptr, *wan_enc, *qwen_enc, arena, stage,
-                                   stream);
+                                   opts.vram_budget_bytes, stream);
         case engine::RefModKind::video:
           return encode_video_item(src, req, mask_pic ? &*mask_pic : nullptr, *wan_enc, *qwen_enc, arena, stage,
-                                   stream);
+                                   opts.vram_budget_bytes, stream);
         case engine::RefModKind::audio:
           return encode_audio_item(src, req, *audio_enc, arena, stage, stream);
       }

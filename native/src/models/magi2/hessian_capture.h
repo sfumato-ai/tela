@@ -26,6 +26,7 @@ struct HessianCaptureConfig {
   std::string checkpoint_hash;
   std::vector<int> capture_steps;
   HessianProvenance provenance{};
+  std::size_t vram_cap_bytes = 0;
 };
 
 class HessianCapture {

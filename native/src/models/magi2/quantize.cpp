@@ -1,6 +1,7 @@
 #include "models/magi2/quantize.h"
 
 #include "core/bf16.h"
+#include "core/blas.h"
 #include "core/capacity.h"
 #include "core/check.h"
 #include "core/checked.h"
@@ -38,7 +39,6 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::size_t k_align = 256u;
-constexpr std::size_t k_blas_ws = std::size_t(4) << 20;
 
 std::string strip_weight_suffix(std::string_view name) {
   constexpr std::string_view k_sfx = ".weight";
@@ -616,7 +616,7 @@ MoeHessianCapture::MoeHessianCapture(const Config& cfg, int device) : cfg_(cfg),
   const std::size_t gram_bytes =
       checked::round_up(checked::mul(std::size_t(max_dim), std::size_t(max_dim)) * sizeof(float), k_align);
   const gpu::DeviceGuard dg(device_);
-  dev_scratch_.resize(checked::add(gram_bytes, k_blas_ws));
+  dev_scratch_.resize(checked::add(gram_bytes, core::k_default_blas_workspace_bytes));
 }
 
 std::size_t MoeHessianCapture::head_slot(int layer, int head) const {
@@ -642,7 +642,7 @@ void MoeHessianCapture::record_head(int layer, int head, bool is_down, const __n
   const gpu::DeviceGuard dg(device_);
 
   const std::size_t gram_bytes = checked::round_up(checked::mul(std::size_t(dim), std::size_t(dim)) * sizeof(float), k_align);
-  TELA_CHECK(dev_scratch_.capacity() >= checked::add(gram_bytes, k_blas_ws),
+  TELA_CHECK(dev_scratch_.capacity() >= checked::add(gram_bytes, core::k_default_blas_workspace_bytes),
              "magi2 hessian: pre-sized scratch too small");
 
   auto* d_gram = reinterpret_cast<float*>(dev_scratch_.at(0));
@@ -666,7 +666,7 @@ void MoeHessianCapture::record_head(int layer, int head, bool is_down, const __n
   g.alpha = 1.0f;
   g.beta = 0.0f;
   g.workspace = d_ws;
-  g.workspace_bytes = k_blas_ws;
+  g.workspace_bytes = core::k_default_blas_workspace_bytes;
   linear::dense_gemm(g, stream);
 
   std::vector<float> h_gram(checked::mul(std::size_t(dim), std::size_t(dim)));

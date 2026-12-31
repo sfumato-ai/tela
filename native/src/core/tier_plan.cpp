@@ -286,19 +286,6 @@ Tier1Budget plan_tier1_budget(const os::HostBudget& host_budget, std::size_t run
   };
 }
 
-Tier1Budget plan_tier1_budget(const Tier1BudgetInput& in) noexcept {
-  if (!in.allow_pin || in.ram_avail_bytes == 0) return {};
-  return plan_tier1_budget(
-      os::HostBudget{
-          .total_bytes = 0,
-          .avail_bytes = in.ram_avail_bytes,
-          .pin_free_bytes = in.pin_free_bytes,
-          .allow_pin = in.allow_pin,
-          .budget_cap_bytes = 0,
-      },
-      in.runtime_reserve_bytes, in.pin_headroom_bytes);
-}
-
 TierPlan plan_tiers(std::span<const PieceSpec> pieces, const TierPlanInput& input) {  // dead-wiring-ok: Wave M0 shared primitive
   if (!is_pow2(input.piece_align_bytes)) {
     throw std::invalid_argument("plan_tiers: piece_align_bytes must be a power of two");
