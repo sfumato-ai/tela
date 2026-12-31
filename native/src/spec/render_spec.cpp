@@ -375,7 +375,7 @@ AudioSpec parse_audio_entry(std::string_view raw) {
       (void)parse::time_window_ms("audio", raw, tail);
     }
   }
-  return {false, std::string(trimmed), {}};
+  return {false, std::string(trimmed), "forced"};
 }
 
 std::optional<SizeSpec> parse_size(std::string_view text) {
@@ -773,6 +773,24 @@ std::vector<engine::ClipScale> resolve_guide_scales(const RefBundle& refs, const
   return scales;
 }
 
+bool same_file_path(const fs::path& a, const fs::path& b) noexcept {
+  if (a.empty() || b.empty()) return false;
+  if (a == b) return true;
+  std::error_code ec;
+  return fs::equivalent(a, b, ec) && !ec;
+}
+
+int find_matching_guide_audio(const fs::path& audio_path, std::span<const GuideRef> guides,
+                              std::span<const engine::Clip> clips) noexcept {
+  const std::size_t n = std::min(guides.size(), clips.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    if (!clips[i].audio.empty() && clips[i].audio_samples > 0 && same_file_path(audio_path, guides[i].path)) {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
+}
+
 LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps,
                      const RefFitCredits* credits, std::span<const engine::ClipScale> guide_scales) {
   const bool skip_refresh = credits != nullptr && credits->skip_ledger_refresh;
@@ -840,8 +858,33 @@ LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_tar
     }
   }
   out.guide_views = make_guide_views(out.clips, refs.guides);
-  for (const fs::path& p : refs.audios) out.sounds.push_back(engine::read_pcm(p));
-  out.audio_views = make_audio_views(out.sounds);
+  struct AudioSource {
+    int guide_idx = -1;
+    int sound_idx = -1;
+  };
+  std::vector<AudioSource> audio_sources;
+  audio_sources.reserve(refs.audios.size());
+  for (const fs::path& p : refs.audios) {
+    const int match = find_matching_guide_audio(p, refs.guides, out.clips);
+    if (match >= 0) {
+      audio_sources.push_back({match, -1});
+    } else {
+      const int sidx = static_cast<int>(out.sounds.size());
+      out.sounds.push_back(engine::read_pcm(p));
+      audio_sources.push_back({-1, sidx});
+    }
+  }
+  out.audio_views.reserve(audio_sources.size());
+  for (const AudioSource& src : audio_sources) {
+    if (src.guide_idx >= 0) {
+      const engine::Clip& c = out.clips[static_cast<std::size_t>(src.guide_idx)];
+      out.audio_views.push_back({c.audio.data(), c.audio_samples, c.audio_rate, 2});
+    } else {
+      const engine::Pcm& s = out.sounds[static_cast<std::size_t>(src.sound_idx)];
+      out.audio_views.push_back({s.samples.empty() ? nullptr : s.samples.data(), s.count, s.rate,
+                                 s.samples.empty() ? 0 : 2});
+    }
+  }
   return out;
 }
 
@@ -1053,7 +1096,15 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
         spec.options.push_back("audio=" + parsed.option_value);
         return;
       }
-      spec.refs.push_back(parsed.path);
+      const fs::path ap = parse::path_from_utf8(parsed.path);
+      const bool already_in_refs = std::any_of(spec.refs.begin(), spec.refs.end(), [&](const std::string& r) {
+        try {
+          return same_file_path(ap, parse_ref_entry(r).path);
+        } catch (...) {
+          return same_file_path(ap, parse::path_from_utf8(r));
+        }
+      });
+      if (!already_in_refs) spec.refs.push_back(parsed.path);
       if (!parsed.option_value.empty()) spec.options.push_back("audio=" + parsed.option_value);
       return;
     } catch (const parse::ValidationError& e) {

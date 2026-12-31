@@ -1006,6 +1006,68 @@ void test_image_streaming_guards_disconnect_and_stalled_reader() {
     }
 }
 
+void test_audio_forced_dedup_and_clip_target_fps_host() {
+    using namespace tela;
+    const cli::AudioSpec bare = cli::parse_audio_entry("drive-car-night-3s.mp4");
+    require(!bare.is_mode && bare.path == "drive-car-night-3s.mp4" && bare.option_value == "forced",
+            "bare --audio <path> must emit audio=forced");
+
+    static const std::vector<engine::OptionDef> k_audio_opts = {
+        {"audio", engine::OptionKind::text, engine::HttpMode::allow},
+    };
+    engine::Family magi2_fam{};
+    magi2_fam.name = "magi2";
+    magi2_fam.options = []() noexcept -> std::span<const engine::OptionDef> { return k_audio_opts; };
+
+    cli::RenderSpec spec;
+    cli::apply_spec_field(spec, "refs", "drive-car-night-3s.mp4:0.5mp", cli::SpecMode::local_fs, &magi2_fam);
+    cli::apply_spec_field(spec, "audio", "drive-car-night-3s.mp4", cli::SpecMode::local_fs, &magi2_fam);
+    require(spec.refs.size() == 1 && spec.refs[0] == "drive-car-night-3s.mp4:0.5mp",
+            "matching --audio path must not duplicate guide entry in spec.refs");
+    require(spec.options.size() == 1 && spec.options[0] == "audio=forced",
+            "matching --audio path must push audio=forced");
+
+    const check::ScratchDir tmp("route_contract_audio_dedup");
+    const std::filesystem::path vid = tmp.dir / "guide.mp4";
+    {
+        std::ofstream f(vid);
+        f << "stub";
+    }
+    const std::filesystem::path alias = tmp.dir / "." / "guide.mp4";
+    std::vector<cli::GuideRef> guides = {{vid, 0.0, 0, false}};
+    engine::Clip clip{};
+    clip.audio = {0.1f, -0.1f, 0.2f, -0.2f};
+    clip.audio_samples = 2;
+    clip.audio_rate = 44100;
+    std::vector<engine::Clip> clips = {clip};
+    require(cli::same_file_path(vid, alias), "same_file_path matches equivalent paths");
+    require(cli::find_matching_guide_audio(alias, guides, clips) == 0,
+            "find_matching_guide_audio aliases guide audio buffer");
+
+    engine::ModelSpec h3{};
+    h3.family = "h3";
+    h3.default_fps = 24.f;
+    h3.guide_target_fps = 24.f;
+    const cli::ClipDecodeTarget h3_t = cli::resolve_clip_decode_target(&h3, false, 73);
+    require(h3_t.target_fps == 24.0 && h3_t.max_frames == 105, "H3 clip target stays 24 fps");
+
+    engine::ModelSpec magi2{};
+    magi2.family = "magi2";
+    magi2.default_fps = 25.f;
+    magi2.guide_target_fps = 0.f;
+    const cli::ClipDecodeTarget m2_t = cli::resolve_clip_decode_target(&magi2, false, 75);
+    require(m2_t.target_fps == 0.0 && m2_t.max_frames == 0,
+            "MAGI-2 clip target preserves native fps without double-resampling");
+
+    engine::ModelSpec up{};
+    up.is_upscaler = true;
+    const cli::ClipDecodeTarget up_t = cli::resolve_clip_decode_target(&up, false, 48);
+    require(up_t.target_fps == 0.0 && up_t.max_frames == 80, "upscaler clip target preserves native fps");
+
+    const cli::ClipDecodeTarget fb_t = cli::resolve_clip_decode_target(nullptr, false, 73);
+    require(fb_t.target_fps == 24.0 && fb_t.max_frames == 105, "unprobed fallback keeps 24 fps");
+}
+
 }  // namespace
 
 int main() {
@@ -1013,5 +1075,6 @@ int main() {
     test_legacy_render_enabled_delete_409_and_concurrent_idempotent_stop();
     test_store_image_work_cap_evicts_and_never_starves_videos();
     test_image_streaming_guards_disconnect_and_stalled_reader();
+    test_audio_forced_dedup_and_clip_target_fps_host();
     return 0;
 }
