@@ -441,8 +441,8 @@ int run_prime_shape_matrix(const gpu::Facts& facts, bool fast, cudaStream_t stre
       const int grp = (s.k % 256 == 0) ? 256 : 64;
       const Int4HostWeight hw = test_gpu::make_int4_weight(rng, s.n, s.k, 32, grp, false);
       const Int4DeviceWeight dw(hw);
-      for (const auto [kind, path] : {std::pair{FmtKind::int4_w4a8, linear::Path::w4a8},
-                                      std::pair{FmtKind::int4_base, linear::Path::base}}) {
+      for (const auto& [kind, path] : {std::pair{FmtKind::int4_w4a8, linear::Path::w4a8},
+                                       std::pair{FmtKind::int4_base, linear::Path::base}}) {
         DeviceBuf<std::uint8_t> mem(test_gpu::int4_coded_bytes(path, s.m, s.k, 32, grp));
         DeviceBuf<__nv_bfloat16> y_d(sz(s.m, s.n));
         y_d.poison_nan(stream);
@@ -534,8 +534,8 @@ int run_prime_shape_matrix(const gpu::Facts& facts, bool fast, cudaStream_t stre
 
     // 5. NVFP4 (base + w4a8; fail-fast on non-sm_120)
     if (si < 4u || !fast) {
-      for (const auto [kind, path] : {std::pair{FmtKind::nvfp4_base, linear::Path::base},
-                                      std::pair{FmtKind::nvfp4_w4a8, linear::Path::w4a8}}) {
+      for (const auto& [kind, path] : {std::pair{FmtKind::nvfp4_base, linear::Path::base},
+                                       std::pair{FmtKind::nvfp4_w4a8, linear::Path::w4a8}}) {
         DeviceBuf<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(s.n, s.k));
         const linear::Weight w = linear::nvfp4::place_weight(w_mem.ptr, s.n, s.k, 0);
         const auto w_f32 = test_gpu::rand_f32(rng, sz(s.n, s.k), 0.2);

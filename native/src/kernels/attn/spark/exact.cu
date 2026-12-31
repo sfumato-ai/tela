@@ -62,6 +62,15 @@ __global__ void __launch_bounds__(256) convert_v_to_e4m3(std::int8_t* __restrict
 
 constexpr float k_fp8_shift = 8.0f;
 
+__device__ __forceinline__ float4 ld_shared_f4(uint32_t addr) {
+  float4 v;
+  asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "r"(addr)
+               : "memory");
+  return v;
+}
+
 __device__ __forceinline__ void tile_qk_scores_fp8_spec(uint32_t sk_base, const uint32_t (&qa)[k_chunks][4],
                                                         uint32_t ss_base, const float (&q_scale)[2],
                                                         const float (&m_r)[2], int lane, float (&p)[k_score_tiles][4],
@@ -136,10 +145,7 @@ __device__ __forceinline__ void tile_qk_scores_fp8_spec(uint32_t sk_base, const 
         }
       }
       const int nt = base_n + n;
-      float4 kb;
-      asm("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
-          : "=f"(kb.x), "=f"(kb.y), "=f"(kb.z), "=f"(kb.w)
-          : "r"(ss_lane + uint32_t(nt * 64)));
+      const float4 kb = ld_shared_f4(ss_lane + uint32_t(nt * 64));
       const float s0x = q_scale[0] * kb.x, s0z = q_scale[0] * kb.z;
       const float s1x = q_scale[1] * kb.x, s1z = q_scale[1] * kb.z;
       p[nt][0] = fmaf(s32_to_f32_biased(s[n][0]), s0x, fmaf(-k_i2f_bias, s0x, kb.y));
@@ -168,10 +174,7 @@ __device__ __forceinline__ void tile_qk_scores(uint32_t sk_base, const uint32_t 
     if (nt + 1 < k_score_tiles) ptx::ldsm4(b[0], sk_base + ptx::swizzle_xor8((nt + 1) * 8 + r, col, k_row));
     ptx::mma_s8_sat(s, qa[2], b[1][0], b[1][1]);
     ptx::mma_s8_sat(s, qa[3], b[1][2], b[1][3]);
-    float4 kb;
-    asm("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
-        : "=f"(kb.x), "=f"(kb.y), "=f"(kb.z), "=f"(kb.w)
-        : "r"(ss_lane + uint32_t(nt * 64)));
+    const float4 kb = ld_shared_f4(ss_lane + uint32_t(nt * 64));
     const float s0x = q_scale[0] * kb.x, s0z = q_scale[0] * kb.z;
     const float s1x = q_scale[1] * kb.x, s1z = q_scale[1] * kb.z;
     p[nt][0] = fmaf(s32_to_f32_biased(s[0]), s0x, fmaf(-k_i2f_bias, s0x, kb.y));
@@ -202,10 +205,7 @@ __device__ __forceinline__ void tile_qk_summary_scores(uint32_t sk_base, const u
     ptx::mma_s8_sat(s_acc, qa[2], b[0], b[1]);
     ptx::mma_s8_sat(s_acc, qa[3], b[2], b[3]);
     const int c0 = nt * 8 + qd * 2;
-    float4 kb4;
-    asm("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
-        : "=f"(kb4.x), "=f"(kb4.y), "=f"(kb4.z), "=f"(kb4.w)
-        : "r"(ss_lane + uint32_t(nt * 64)));
+    const float4 kb4 = ld_shared_f4(ss_lane + uint32_t(nt * 64));
     const int local0 = key_of(c0), local1 = key_of(c0 + 1);
     const bool is_live0 = (base + local0) < tiles && ((local0 < 32 ? bits0 : bits1) & (1u << (local0 & 31)));
     const bool is_live1 = (base + local1) < tiles && ((local1 < 32 ? bits0 : bits1) & (1u << (local1 & 31)));
@@ -878,10 +878,16 @@ __global__ void __launch_bounds__(threads, 3) exact_sparse_fp8_kernel(const Exac
     __shared__ int s_g;
     auto sum_bits = [&]() { return pm.unrouted + s_ptrs[0] * ((pm.tiles + 31) >> 5); };
     auto sum_groups = [&]() { return (pm.tiles + tile - 1) / tile; };
-    {
-      const int g0 = next_summary_group(sum_bits(), 0, sum_groups(), pm.tiles, lane);
-      if (tid == 0) s_g = g0;
-    }
+    auto next_group_scalar = [&](int start) {
+      const std::uint32_t* mb = sum_bits();
+      const int ng = sum_groups();
+      for (int g = start; g < ng; ++g) {
+        const int sb = g * tile, w = g * 2;
+        if ((mb[w] | (sb + 32 < pm.tiles ? mb[w + 1] : 0u)) != 0u) return g;
+      }
+      return ng;
+    };
+    if (tid == 0) s_g = next_group_scalar(0);
     __syncthreads();
 #pragma unroll 1
     while (s_g < sum_groups()) {
@@ -910,10 +916,9 @@ __global__ void __launch_bounds__(threads, 3) exact_sparse_fp8_kernel(const Exac
       float sum0[2];
       uint32_t pa0[4];
       tile_softmax_pv_fp8<true, false>(p, bmax, has, base + v_off_smem, lane, pm.pv_tau, m_r, l_r, o_acc, pa0, sum0);
-      {
-        const int gn = next_summary_group(sum_bits(), s_g + 1, sum_groups(), pm.tiles, lane);
-        if (tid == 0) s_g = gn;
-      }
+      // Barrier before tid 0 advances s_g so peer warps finish reading the current group and SMEM.
+      __syncthreads();
+      if (tid == 0) s_g = next_group_scalar(s_g + 1);
       __syncthreads();
     }
   }

@@ -48,85 +48,77 @@ void write_synthetic_int8_video_vae(const fs::path& dst) {
   for (std::size_t i = 0; i < slab.size(); ++i)
     slab[i] = static_cast<std::byte>(static_cast<std::int8_t>((int((i * 131u + 17u) % 9u) - 4)));
 
-  std::vector<std::byte> tail;
-  auto append_raw = [&](const void* src, std::size_t bytes) -> std::pair<std::size_t, std::size_t> {
-    const std::size_t off = slab.size() + tail.size();
-    const auto* p = static_cast<const std::byte*>(src);
-    tail.insert(tail.end(), p, p + bytes);
-    return {off, off + bytes};
-  };
-  auto append_f32 = [&](std::size_t n, float val) {
-    std::vector<float> v(n, val);
-    return append_raw(v.data(), v.size() * sizeof(float));
-  };
-  auto append_bf16 = [&](std::size_t n, float val) {
-    std::vector<__nv_bfloat16> v(n, __float2bfloat16(val));
-    return append_raw(v.data(), v.size() * sizeof(__nv_bfloat16));
-  };
-  auto append_f16 = [&](std::size_t n, float val) {
-    std::vector<__half> v(n, __float2half(val));
-    return append_raw(v.data(), v.size() * sizeof(__half));
-  };
-
-  nlohmann::json hdr = nlohmann::json::object();
-  auto add = [&](const std::string& name, const char* dtype, std::vector<std::int64_t> shape,
-                 std::pair<std::size_t, std::size_t> range) {
-    hdr[name] = {{"dtype", dtype}, {"shape", std::move(shape)}, {"data_offsets", {range.first, range.second}}};
-  };
-
-  const auto zero_24 = append_f32(vae::k_latent_channels, 0.f);
-  const auto one_24 = append_f32(vae::k_latent_channels, 1.f);
+  const std::vector<float> zero_24(vae::k_latent_channels, 0.f);
+  const std::vector<float> one_24(vae::k_latent_channels, 1.f);
   std::vector<float> eye24(std::size_t(vae::k_latent_channels) * vae::k_latent_channels, 0.f);
   for (int i = 0; i < vae::k_latent_channels; ++i) eye24[std::size_t(i) * vae::k_latent_channels + i] = 1.f;
-  const auto post_q_w = append_raw(eye24.data(), eye24.size() * sizeof(float));
-  const auto x_emb_w = append_f32(std::size_t(vae::k_dec_dim) * vae::k_latent_channels, 0.02f);
-  const auto dim_zero_f32 = append_f32(vae::k_dec_dim, 0.f);
-  const auto dim_one_f32 = append_f32(vae::k_dec_dim, 1.f);
-  const auto reg_tok = append_f32(std::size_t(vae::k_dec_reg_tokens) * vae::k_dec_dim, 0.01f);
-  const auto proj_w = append_f16(std::size_t(vae::k_dec_proj_out_dim) * vae::k_dec_dim, 0.005f);
-  const auto proj_b = append_f32(vae::k_dec_proj_out_dim, 0.f);
+  const std::vector<float> x_emb_w(std::size_t(vae::k_dec_dim) * vae::k_latent_channels, 0.02f);
+  const std::vector<float> dim_zero_f32(vae::k_dec_dim, 0.f);
+  const std::vector<float> dim_one_f32(vae::k_dec_dim, 1.f);
+  const std::vector<float> reg_tok(std::size_t(vae::k_dec_reg_tokens) * vae::k_dec_dim, 0.01f);
+  const std::vector<__half> proj_w(std::size_t(vae::k_dec_proj_out_dim) * vae::k_dec_dim, __float2half(0.005f));
+  const std::vector<float> proj_b(vae::k_dec_proj_out_dim, 0.f);
+  const std::vector<float> scale_qkv(vae::k_dec_qkv_dim, 0.002f);
+  const std::vector<float> scale_dim(vae::k_dec_dim, 0.002f);
+  const std::vector<float> scale_w1(vae::k_dec_ff_w1_dim, 0.002f);
+  const std::vector<__nv_bfloat16> bias_qkv(vae::k_dec_qkv_dim, __float2bfloat16(0.f));
+  const std::vector<__nv_bfloat16> bias_dim(vae::k_dec_dim, __float2bfloat16(0.f));
+  const std::vector<__nv_bfloat16> bias_w1(vae::k_dec_ff_w1_dim, __float2bfloat16(0.f));
 
-  const auto scale_qkv = append_f32(vae::k_dec_qkv_dim, 0.002f);
-  const auto scale_dim = append_f32(vae::k_dec_dim, 0.002f);
-  const auto scale_w1 = append_f32(vae::k_dec_ff_w1_dim, 0.002f);
-  const auto bias_qkv = append_bf16(vae::k_dec_qkv_dim, 0.f);
-  const auto bias_dim = append_bf16(vae::k_dec_dim, 0.f);
-  const auto bias_w1 = append_bf16(vae::k_dec_ff_w1_dim, 0.f);
+  struct Chunk {
+    const char* data;
+    std::size_t bytes;
+  };
+  std::vector<Chunk> chunks;
+  std::size_t cursor = 0;
+  nlohmann::json hdr = nlohmann::json::object();
+  auto add = [&](const std::string& name, const char* dtype, std::vector<std::int64_t> shape, const void* src,
+                 std::size_t bytes) {
+    hdr[name] = {{"dtype", dtype}, {"shape", std::move(shape)}, {"data_offsets", {cursor, cursor + bytes}}};
+    chunks.push_back({static_cast<const char*>(src), bytes});
+    cursor += bytes;
+  };
 
-  add("latents_mean", "F32", {vae::k_latent_channels}, zero_24);
-  add("latents_std", "F32", {vae::k_latent_channels}, one_24);
-  add("post_quant_conv.weight", "F32", {vae::k_latent_channels, vae::k_latent_channels, 1, 1, 1}, post_q_w);
-  add("post_quant_conv.bias", "F32", {vae::k_latent_channels}, zero_24);
-  add("decoder.x_embedder.weight", "F32", {vae::k_dec_dim, vae::k_latent_channels}, x_emb_w);
-  add("decoder.x_embedder.bias", "F32", {vae::k_dec_dim}, dim_zero_f32);
-  add("decoder.register_tokens", "F32", {1, vae::k_dec_reg_tokens, vae::k_dec_dim}, reg_tok);
-  add("decoder.norm_out.weight", "F32", {vae::k_dec_dim}, dim_one_f32);
-  add("decoder.norm_out.bias", "F32", {vae::k_dec_dim}, dim_zero_f32);
-  add("decoder.proj_out.weight", "F16", {vae::k_dec_proj_out_dim, vae::k_dec_dim}, proj_w);
-  add("decoder.proj_out.bias", "F32", {vae::k_dec_proj_out_dim}, proj_b);
+  add("latents_mean", "F32", {vae::k_latent_channels}, zero_24.data(), zero_24.size() * sizeof(float));
+  add("latents_std", "F32", {vae::k_latent_channels}, one_24.data(), one_24.size() * sizeof(float));
+  add("post_quant_conv.weight", "F32", {vae::k_latent_channels, vae::k_latent_channels, 1, 1, 1}, eye24.data(),
+      eye24.size() * sizeof(float));
+  add("post_quant_conv.bias", "F32", {vae::k_latent_channels}, zero_24.data(), zero_24.size() * sizeof(float));
+  add("decoder.x_embedder.weight", "F32", {vae::k_dec_dim, vae::k_latent_channels}, x_emb_w.data(),
+      x_emb_w.size() * sizeof(float));
+  add("decoder.x_embedder.bias", "F32", {vae::k_dec_dim}, dim_zero_f32.data(), dim_zero_f32.size() * sizeof(float));
+  add("decoder.register_tokens", "F32", {1, vae::k_dec_reg_tokens, vae::k_dec_dim}, reg_tok.data(),
+      reg_tok.size() * sizeof(float));
+  add("decoder.norm_out.weight", "F32", {vae::k_dec_dim}, dim_one_f32.data(), dim_one_f32.size() * sizeof(float));
+  add("decoder.norm_out.bias", "F32", {vae::k_dec_dim}, dim_zero_f32.data(), dim_zero_f32.size() * sizeof(float));
+  add("decoder.proj_out.weight", "F16", {vae::k_dec_proj_out_dim, vae::k_dec_dim}, proj_w.data(),
+      proj_w.size() * sizeof(__half));
+  add("decoder.proj_out.bias", "F32", {vae::k_dec_proj_out_dim}, proj_b.data(), proj_b.size() * sizeof(float));
 
   for (int l = 0; l < vae::k_dec_layers; ++l) {
     const std::string p = "decoder.transformer_blocks." + std::to_string(l);
-    add(p + ".norm1.weight", "F32", {vae::k_dec_dim}, dim_one_f32);
-    add(p + ".norm2.weight", "F32", {vae::k_dec_dim}, dim_one_f32);
-    add(p + ".scale1", "F32", {vae::k_dec_dim}, dim_one_f32);
-    add(p + ".scale2", "F32", {vae::k_dec_dim}, dim_one_f32);
-    add(p + ".attn.to_qkv.weight", "I8", {vae::k_dec_qkv_dim, vae::k_dec_dim},
-        {0, std::size_t(vae::k_dec_qkv_dim) * vae::k_dec_dim});
-    add(p + ".attn.to_qkv.weight_scale", "F32", {vae::k_dec_qkv_dim}, scale_qkv);
-    add(p + ".attn.to_qkv.bias", "BF16", {vae::k_dec_qkv_dim}, bias_qkv);
-    add(p + ".attn.to_out.weight", "I8", {vae::k_dec_dim, vae::k_dec_dim},
-        {0, std::size_t(vae::k_dec_dim) * vae::k_dec_dim});
-    add(p + ".attn.to_out.weight_scale", "F32", {vae::k_dec_dim}, scale_dim);
-    add(p + ".attn.to_out.bias", "BF16", {vae::k_dec_dim}, bias_dim);
-    add(p + ".ff.w1.weight", "I8", {vae::k_dec_ff_w1_dim, vae::k_dec_dim},
-        {0, std::size_t(vae::k_dec_ff_w1_dim) * vae::k_dec_dim});
-    add(p + ".ff.w1.weight_scale", "F32", {vae::k_dec_ff_w1_dim}, scale_w1);
-    add(p + ".ff.w1.bias", "BF16", {vae::k_dec_ff_w1_dim}, bias_w1);
-    add(p + ".ff.w2.weight", "I8", {vae::k_dec_dim, vae::k_dec_ff_dim},
-        {0, std::size_t(vae::k_dec_dim) * vae::k_dec_ff_dim});
-    add(p + ".ff.w2.weight_scale", "F32", {vae::k_dec_dim}, scale_dim);
-    add(p + ".ff.w2.bias", "BF16", {vae::k_dec_dim}, bias_dim);
+    add(p + ".norm1.weight", "F32", {vae::k_dec_dim}, dim_one_f32.data(), dim_one_f32.size() * sizeof(float));
+    add(p + ".norm2.weight", "F32", {vae::k_dec_dim}, dim_one_f32.data(), dim_one_f32.size() * sizeof(float));
+    add(p + ".scale1", "F32", {vae::k_dec_dim}, dim_one_f32.data(), dim_one_f32.size() * sizeof(float));
+    add(p + ".scale2", "F32", {vae::k_dec_dim}, dim_one_f32.data(), dim_one_f32.size() * sizeof(float));
+    add(p + ".attn.to_qkv.weight", "I8", {vae::k_dec_qkv_dim, vae::k_dec_dim}, slab.data(),
+        std::size_t(vae::k_dec_qkv_dim) * vae::k_dec_dim);
+    add(p + ".attn.to_qkv.weight_scale", "F32", {vae::k_dec_qkv_dim}, scale_qkv.data(),
+        scale_qkv.size() * sizeof(float));
+    add(p + ".attn.to_qkv.bias", "BF16", {vae::k_dec_qkv_dim}, bias_qkv.data(),
+        bias_qkv.size() * sizeof(__nv_bfloat16));
+    add(p + ".attn.to_out.weight", "I8", {vae::k_dec_dim, vae::k_dec_dim}, slab.data(),
+        std::size_t(vae::k_dec_dim) * vae::k_dec_dim);
+    add(p + ".attn.to_out.weight_scale", "F32", {vae::k_dec_dim}, scale_dim.data(), scale_dim.size() * sizeof(float));
+    add(p + ".attn.to_out.bias", "BF16", {vae::k_dec_dim}, bias_dim.data(), bias_dim.size() * sizeof(__nv_bfloat16));
+    add(p + ".ff.w1.weight", "I8", {vae::k_dec_ff_w1_dim, vae::k_dec_dim}, slab.data(),
+        std::size_t(vae::k_dec_ff_w1_dim) * vae::k_dec_dim);
+    add(p + ".ff.w1.weight_scale", "F32", {vae::k_dec_ff_w1_dim}, scale_w1.data(), scale_w1.size() * sizeof(float));
+    add(p + ".ff.w1.bias", "BF16", {vae::k_dec_ff_w1_dim}, bias_w1.data(), bias_w1.size() * sizeof(__nv_bfloat16));
+    add(p + ".ff.w2.weight", "I8", {vae::k_dec_dim, vae::k_dec_ff_dim}, slab.data(),
+        std::size_t(vae::k_dec_dim) * vae::k_dec_ff_dim);
+    add(p + ".ff.w2.weight_scale", "F32", {vae::k_dec_dim}, scale_dim.data(), scale_dim.size() * sizeof(float));
+    add(p + ".ff.w2.bias", "BF16", {vae::k_dec_dim}, bias_dim.data(), bias_dim.size() * sizeof(__nv_bfloat16));
   }
 
   const std::string hdr_str = hdr.dump();
@@ -135,8 +127,7 @@ void write_synthetic_int8_video_vae(const fs::path& dst) {
   require(bool(f), "failed to create synthetic video VAE file");
   f.write(reinterpret_cast<const char*>(&hdr_len), 8);
   f.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
-  f.write(reinterpret_cast<const char*>(slab.data()), static_cast<std::streamsize>(slab.size()));
-  f.write(reinterpret_cast<const char*>(tail.data()), static_cast<std::streamsize>(tail.size()));
+  for (const Chunk& c : chunks) f.write(c.data, static_cast<std::streamsize>(c.bytes));
   require(bool(f), "failed to write synthetic video VAE file");
 }
 
