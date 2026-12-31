@@ -286,7 +286,7 @@ Qkv make_int8_edge_qkv(int heads, int rows, std::uint64_t seed, int mode) {
 }
 
 void run_chunked_int8_reuse_outlier_test(const gpu::Facts& facts, int& failed) {
-  constexpr int heads = 2, rows = 1024, chunk = 256, inner = heads * attn::head_dim;
+  constexpr int heads = 2, rows = 1024, inner = heads * attn::head_dim;
   test_gpu::Rng rng{0x18500006ull};
   auto make_interleaved = [&](bool multi_outlier) {
     std::vector<__nv_bfloat16> qkv(std::size_t(rows) * 3 * inner);
@@ -327,6 +327,7 @@ void run_chunked_int8_reuse_outlier_test(const gpu::Facts& facts, int& failed) {
   DeviceBuf<std::byte> d_ws(attn::chunked::dense_workspace_bytes(path, rows, heads, false));
 
   auto run_step = [&](const DeviceBuf<__nv_bfloat16>& d_qkv, bool has_lagged) {
+    constexpr int chunk = 256;
     float* k_mean = d_stats.ptr;
     float* v_peak = d_stats.ptr + std::size_t(heads) * attn::head_dim;
     const auto dctx = attn::chunked::dense_begin(path, rows, rows, heads, has_lagged, d_ws.ptr, d_order.ptr,
@@ -524,10 +525,10 @@ int main(int argc, char** argv) {
     }
 
     {
-      constexpr int heads = 2, rows = 1024;
       std::vector<int> q_rows(32);
       for (int i = 0; i < 32; ++i) q_rows[i] = i * 32;
       auto run_edge = [&](const char* name, std::uint64_t seed, int mode) {
+        constexpr int heads = 2, rows = 1024;
         const Qkv qkv = make_int8_edge_qkv(heads, rows, seed, mode);
         const auto oracle = oracle_heads(heads, rows, qkv, q_rows);
         check_bar(name, rows,
