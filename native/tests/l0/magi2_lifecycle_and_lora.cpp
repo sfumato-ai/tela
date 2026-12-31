@@ -15,10 +15,12 @@
 #include "gpu/profile.h"
 #include "l0/magi2_test_fixture.h"
 #include "lora/types.h"
+#include "models/magi2/audio_vae.h"
 #include "models/magi2/config.h"
 #include "models/magi2/dit.h"
 #include "models/magi2/pipeline.h"
 #include "models/magi2/schedule.h"
+#include "models/magi2/turbo_vaed.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -639,7 +641,7 @@ void test_scenario8_spark_gqa_in_dit(const fs::path& base_ckpt, const Config& cf
   const int caps_before_chunk_change = dit.graph_captures();
   dit.prepare_workspace(16384, 16384, {16000, 192, 192}, false);
   require(dit.moe_token_chunk() > k_min_moe_token_chunk,
-          "prepare_workspace(16384) on roomy GPU must expand moe_token_chunk above 8192");
+          "prepare_workspace(16384) on roomy GPU must expand moe_token_chunk above k_min_moe_token_chunk");
   dit.forward(spark_in, stream);
   require(dit.graph_captures() == caps_before_chunk_change + 1,
           "changing moe_token_chunk_ via prepare_workspace must invalidate and recapture CUDA Graph");
@@ -665,7 +667,7 @@ void test_scenario8_spark_gqa_in_dit(const fs::path& base_ckpt, const Config& cf
   const int streamed_chunk_1 = dit.moe_token_chunk();
   const std::size_t vram_after_30k = dit.vram_bytes();
   require(streamed_chunk_1 > k_min_moe_token_chunk,
-          "streamed prepare_workspace(30680) must expand moe_token_chunk above 8192 when VRAM permits");
+          "streamed prepare_workspace(30680) must expand moe_token_chunk above k_min_moe_token_chunk when VRAM permits");
   require(growth_30k >= vram::sat_sub(vram_after_30k, vram_before_30k),
           "workspace_growth_bytes must account for expanded moe_token_chunk scratch");
   dit.prepare_workspace(30680, 30680, {30000, 215, 465}, false);
@@ -1193,6 +1195,114 @@ void test_scenario11_audio_and_video_ref2v(const fs::path& scratch, const gpu::P
   std::printf("PASS scenario 11: Audio + Video + Paired Audio Ref2V + alias dedup + 0 leak\n");
 }
 
+void test_scenario12_oneshot_deferred_decode_est_and_perf(const fs::path& base_ckpt, const Config& cfg,
+                                                          const fs::path& scratch, const gpu::Profile& prof,
+                                                          cudaStream_t stream) {
+  const fs::path tvae_dir = scratch / "s12_tvae";
+  write_mini_turbo_vaed_ckpt(tvae_dir);
+  const fs::path tvae_ckpt = tvae_dir / "model.safetensors";
+  const fs::path avae_path = scratch / "s12_avae.safetensors";
+  const fs::path astats_path = scratch / "s12_astats.safetensors";
+  write_mini_audio_vae_ckpt(avae_path, astats_path);
+
+  const std::size_t est_tvae = tela::magi2::TurboVAED::estimate_streaming_vram_bytes(tvae_ckpt, 4, 4);
+  {
+    auto tvae = tela::magi2::TurboVAED::load(tvae_ckpt, stream);
+    const std::size_t actual = checked::add(tvae->vram_bytes(), tvae->streaming_scratch_bytes(4, 4));
+    require(est_tvae > 0u && est_tvae >= actual, "TurboVAED estimate must be > 0 and bound weights+scratch");
+    tvae->free_vram(stream);
+  }
+
+  const std::size_t est_avae = tela::magi2::AudioVae::estimate_decode_vram_bytes(avae_path, astats_path, 8);
+  {
+    auto avae = tela::magi2::AudioVae::load(avae_path, astats_path, stream);
+    const std::size_t actual = checked::add(avae->vram_bytes(), avae->scratch_bytes(8));
+    require(est_avae > 0u && est_avae >= actual, "AudioVae estimate must be > 0 and bound weights+scratch");
+    avae->free_vram(stream);
+  }
+
+  const fs::path qwen_ckpt = build_mini_qwen35_with_vision(scratch / "s12_qwen", cfg.text_in_channels);
+  const engine::Family fam = models::magi2::family();
+
+  // (a) 1-shot configure defers DiT load until render(); (d) [tela:perf] tiers= & cache_hit=1 on cached prompt.
+  {
+    auto pipe = fam.create();
+    engine::Options opts{};
+    opts.checkpoint = base_ckpt;
+    opts.text_encoder = qwen_ckpt;
+    opts.device = 0;
+    opts.steps = 2;
+    opts.is_decode = false;
+    opts.is_cache = true;
+    opts.is_oneshot = true;
+    opts.extra = {"fps=12.5", "seconds=0.5"};
+    pipe->configure(opts, prof, stream, nullptr, nullptr);
+    require(pipe->vram_mapped_bytes() == 0u, "is_oneshot configure must defer DiT load (0 VRAM mapped)");
+
+    tela_inputs in{};
+    in.prompt = "wave3e deferred load perf probe";
+    in.width = 64;
+    in.height = 64;
+    in.seed = 77;
+    {
+      perf::RunScope scope;
+      const engine::RenderResult r1 = pipe->render(in, stream, nullptr, nullptr);
+      require(!r1.latent.empty() && pipe->vram_mapped_bytes() > 0u, "deferred 1-shot render must load DiT once");
+      const auto lp1 = perf::state().last_emitted();
+      require(lp1.has_value() && lp1->summary.find("tiers=vram:") != std::string::npos,
+              "MAGI-2 render must emit [tela:perf] with tiers=vram:...");
+    }
+    {
+      perf::RunScope scope;
+      const engine::RenderResult r2 = pipe->render(in, stream, nullptr, nullptr);
+      require(r2.is_cache_hit == 1, "cached prompt hit must propagate res.is_cache_hit == 1");
+      const auto lp2 = perf::state().last_emitted();
+      require(lp2.has_value() && lp2->summary.find("tiers=vram:") != std::string::npos,
+              "second render must emit [tela:perf] with tiers=vram:...");
+    }
+    pipe->release_vram(stream);
+  }
+
+  // (b) --strict-fastpath failure during deferred 1-shot render unwinds cleanly and still throws on retry.
+  {
+    const admission::Ledger::Budget tight_pin(
+        cuda::memory_ledger(),
+        {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::pin, 0}, 0, 1u}});
+    auto pipe = fam.create();
+    engine::Options opts{};
+    opts.checkpoint = base_ckpt;
+    opts.text_encoder = qwen_ckpt;
+    opts.device = 0;
+    opts.steps = 2;
+    opts.is_decode = false;
+    opts.is_cache = true;
+    opts.is_oneshot = true;
+    opts.is_strict_fastpath = true;
+    opts.has_explicit_vram_budget = true;
+    opts.vram_budget_bytes = std::size_t(1) << 20;
+    opts.has_explicit_ram_budget = true;
+    opts.ram_budget_bytes = std::size_t(512) << 20;
+    opts.extra = {"fps=12.5", "seconds=0.5"};
+    pipe->configure(opts, prof, stream, nullptr, nullptr);
+    require(pipe->vram_mapped_bytes() == 0u, "strict-fastpath 1-shot configure must defer DiT load");
+
+    tela_inputs in{};
+    in.prompt = "wave3e strict unwind probe";
+    in.width = 64;
+    in.height = 64;
+    in.seed = 78;
+    const std::string err1 = check::error_of([&] { (void)pipe->render(in, stream, nullptr, nullptr); });
+    require(err1.find("--strict-fastpath") != std::string::npos,
+            "deferred strict-fastpath Tier-1 spill must throw, got: " + err1);
+    require(pipe->vram_mapped_bytes() == 0u, "failed deferred load must unwind all DiT VRAM");
+    const std::string err2 = check::error_of([&] { (void)pipe->render(in, stream, nullptr, nullptr); });
+    require(err2.find("--strict-fastpath") != std::string::npos,
+            "retry after unwound deferred strict-fastpath must still throw, got: " + err2);
+    pipe->release_vram(stream);
+  }
+  std::printf("PASS scenario 12: 1-shot deferred load, strict-fastpath unwind, decode estimates, [tela:perf] & cache_hit\n");
+}
+
 void run_measure_scratch(const fs::path& ckpt) {
   CUDA_CHECK(cudaSetDevice(0));
   gpu::Stream stream(true);
@@ -1354,5 +1464,6 @@ int main(int argc, char** argv) {
     test_scenario9_all_layer_mm_and_split_merge_lora(base_ckpt, cfg, tmp.dir, prof_int8, stream);
     test_scenario10_decode_latents_end_to_end(tmp.dir);
     test_scenario11_audio_and_video_ref2v(tmp.dir, prof, stream);
+    test_scenario12_oneshot_deferred_decode_est_and_perf(base_ckpt, cfg, tmp.dir, prof, stream);
   });
 }

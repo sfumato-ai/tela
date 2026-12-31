@@ -26,14 +26,13 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   TELA_CHECK(static_cast<bool>(eval_velocity), "magi2 sampler: eval_velocity callback is null");
   TELA_CHECK(req.sched.video_ts.size() >= 2u && req.sched.audio_ts.size() == req.sched.video_ts.size(),
              "magi2 sampler: invalid dual-shift schedule");
-  const std::size_t vid_elems =
-      (req.vid_channels > 0 && req.vid_spatial > 0)
-          ? checked::mul(static_cast<std::size_t>(req.vid_channels), req.vid_spatial)
-          : 0u;
+  TELA_CHECK(req.vid_channels > 0 && req.vid_spatial > 0, "magi2 sampler: vid_channels and vid_spatial must be positive");
+  if (req.aud_spatial > 0u) {
+    TELA_CHECK(req.aud_channels > 0, "magi2 sampler: aud_channels must be positive when audio is active");
+  }
+  const std::size_t vid_elems = checked::mul(static_cast<std::size_t>(req.vid_channels), req.vid_spatial);
   const std::size_t aud_elems =
-      (req.aud_channels > 0 && req.aud_spatial > 0)
-          ? checked::mul(static_cast<std::size_t>(req.aud_channels), req.aud_spatial)
-          : 0u;
+      (req.aud_spatial > 0u) ? checked::mul(static_cast<std::size_t>(req.aud_channels), req.aud_spatial) : 0u;
   TELA_CHECK(vid_elems > 0u && req.d_vid != nullptr, "magi2 sampler: video latent buffer required");
   if (aud_elems > 0u) TELA_CHECK(req.d_aud != nullptr, "magi2 sampler: audio latent buffer required");
   if (req.d_mask_vid != nullptr) TELA_CHECK(req.d_clean_vid != nullptr, "magi2 sampler: video mask requires clean");

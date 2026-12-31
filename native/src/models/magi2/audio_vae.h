@@ -48,6 +48,8 @@ class AudioVae {
   std::size_t vram_bytes() const noexcept;
   const AudioVaeConfig& config() const noexcept;
 
+  static std::size_t estimate_decode_vram_bytes(const std::filesystem::path& weights_path,
+                                                const std::filesystem::path& stats_path, int steps);
   std::size_t scratch_bytes(int steps) const;
   std::size_t encode_scratch_bytes(int sample_frames) const;
 

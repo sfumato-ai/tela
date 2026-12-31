@@ -38,6 +38,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::size_t k_align = 256u;
+constexpr std::size_t k_blas_ws = std::size_t(4) << 20;
 
 std::string strip_weight_suffix(std::string_view name) {
   constexpr std::string_view k_sfx = ".weight";
@@ -158,7 +159,7 @@ Int8WsLayout int8_ws_layout(const PlannedTensor& pt) {
   const std::size_t total_rows = checked::mul(std::size_t(pt.experts), std::size_t(pt.rows));
   const std::size_t cols = std::size_t(pt.cols);
   const std::size_t max_chunk_rows =
-      std::max<std::size_t>(1, (std::size_t(64) << 20) / std::max<std::size_t>(1, cols * 4u));
+      std::max<std::size_t>(1, PinnedUploader::k_default_slot_bytes / std::max<std::size_t>(1, cols * sizeof(float)));
   Int8WsLayout l{};
   l.chunk_cap = std::min(total_rows, max_chunk_rows);
   l.in_bytes = checked::round_up(checked::mul(l.chunk_cap, cols * sizeof(float)), k_align);
@@ -488,7 +489,10 @@ QuantizeReport quantize_checkpoint(const fs::path& src_checkpoint, const fs::pat
   }
 
   fs::create_directories(out_dir);
-  const std::size_t reserve_bytes = checked::add(est_total_bytes, std::size_t(16) << 20);
+  const std::size_t metadata_pad =
+      checked::add(checked::mul(plan.size(), std::size_t(512)),
+                   checked::add(checked::mul(shard_groups.size(), std::size_t(4096)), std::size_t(65536)));
+  const std::size_t reserve_bytes = checked::add(est_total_bytes, metadata_pad);
   admission::Ledger::Grant disk_grant = cuda::reserve_disk(out_dir, reserve_bytes);
 
   Arena dev_ws = prepare_quant_workspace(plan);
@@ -612,7 +616,7 @@ MoeHessianCapture::MoeHessianCapture(const Config& cfg, int device) : cfg_(cfg),
   const std::size_t gram_bytes =
       checked::round_up(checked::mul(std::size_t(max_dim), std::size_t(max_dim)) * sizeof(float), k_align);
   const gpu::DeviceGuard dg(device_);
-  dev_scratch_.resize(checked::add(gram_bytes, std::size_t(4) << 20));
+  dev_scratch_.resize(checked::add(gram_bytes, k_blas_ws));
 }
 
 std::size_t MoeHessianCapture::head_slot(int layer, int head) const {
@@ -638,7 +642,6 @@ void MoeHessianCapture::record_head(int layer, int head, bool is_down, const __n
   const gpu::DeviceGuard dg(device_);
 
   const std::size_t gram_bytes = checked::round_up(checked::mul(std::size_t(dim), std::size_t(dim)) * sizeof(float), k_align);
-  constexpr std::size_t k_blas_ws = std::size_t(4) << 20;
   TELA_CHECK(dev_scratch_.capacity() >= checked::add(gram_bytes, k_blas_ws),
              "magi2 hessian: pre-sized scratch too small");
 

@@ -44,9 +44,9 @@ struct SamplingRequest {
   const float* d_mask_aud = nullptr;
   const float* d_init_vid = nullptr;
   const float* d_init_aud = nullptr;
-  int vid_channels = 48;
+  int vid_channels = 0;
   std::size_t vid_spatial = 0;
-  int aud_channels = 64;
+  int aud_channels = 0;
   std::size_t aud_spatial = 0;
   bool video_all_locked = false;
   bool audio_all_locked = false;

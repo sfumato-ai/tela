@@ -1174,11 +1174,7 @@ DitWeights::~DitWeights() noexcept { release_all(); }
 DitWeights::DitWeights(DitWeights&&) noexcept = default;
 DitWeights& DitWeights::operator=(DitWeights&&) noexcept = default;
 
-DitWeights DitWeights::load(const fs::path& checkpoint_path, cudaStream_t stream) {
-  return load(checkpoint_path, WeightLoadOptions{}, stream);
-}
-
-DitWeights DitWeights::load(const fs::path& checkpoint_path, const WeightLoadOptions& opts, cudaStream_t stream) {
+DitWeights DitWeights::prepare_layout(const fs::path& checkpoint_path, const WeightLoadOptions& opts) {
   DitWeights w;
   w.opts_ = opts;
   w.impl_ = std::make_unique<Impl>(checkpoint_path, checkpoint::probe(checkpoint_path));
@@ -1198,8 +1194,68 @@ DitWeights DitWeights::load(const fs::path& checkpoint_path, const WeightLoadOpt
   }
 
   w.build_layout();
-  w.realize_tiers(opts.vram_budget_bytes, stream);
   return w;
+}
+
+DitWeights DitWeights::load(const fs::path& checkpoint_path, cudaStream_t stream) {
+  return load(checkpoint_path, WeightLoadOptions{}, stream);
+}
+
+DitWeights DitWeights::load(const fs::path& checkpoint_path, const WeightLoadOptions& opts, cudaStream_t stream) {
+  DitWeights w = prepare_layout(checkpoint_path, opts);
+  w.realize_tiers(opts.vram_budget_bytes, opts.vram_work_reserve_bytes, stream);
+  return w;
+}
+
+int DitWeights::min_ring_slots() const noexcept {
+  if (!impl_ || impl_->pieces.empty()) return 0;
+  int slots = 2;
+  for (int l = 0; l < cfg_.num_layers; ++l) {
+    if (cfg_.is_moe_layer(l)) {
+      slots = std::max(slots, 1 + layers_[static_cast<std::size_t>(l)].moe_pieces_per_head);
+    }
+  }
+  const std::size_t cap = !stream_pieces_.copies.empty() ? stream_pieces_.copies.size() : impl_->pieces.size();
+  return std::min(slots, static_cast<int>(cap));
+}
+
+std::size_t DitWeights::estimate_min_ring_bytes(std::size_t extra_vram_reserve_bytes) const noexcept {
+  if (!impl_ || impl_->pieces.empty()) return 0u;
+  std::size_t total_piece_bytes = 0u;
+  std::size_t max_piece_bytes = 0u;
+  std::size_t post_scratch = 0u;
+  for (const PiecePlan& pp : impl_->pieces) {
+    total_piece_bytes = vram::sat_add(total_piece_bytes, pp.bytes);
+    max_piece_bytes = std::max(max_piece_bytes, pp.bytes);
+    for (const SliceCopy& sc : pp.slices) {
+      if (sc.op == CopyOp::nvfp4_comfy_scales || sc.interleave_inter > 0) {
+        post_scratch = std::max(post_scratch, sc.dst_bytes);
+      }
+    }
+  }
+  try {
+    const std::size_t avail = opts_.vram_budget_bytes.has_value()
+                                  ? vram::sat_sub(*opts_.vram_budget_bytes, extra_vram_reserve_bytes)
+                                  : vram::usable_bytes(opts_.device, 0, 0, extra_vram_reserve_bytes);
+    if (total_piece_bytes <= avail) return 0u;
+  } catch (...) {
+  }
+  const int slots = min_ring_slots();
+  const std::size_t s = static_cast<std::size_t>(slots);
+  const std::size_t slot_total = (s > 0u && max_piece_bytes > std::numeric_limits<std::size_t>::max() / s)
+                                     ? std::numeric_limits<std::size_t>::max()
+                                     : (s * max_piece_bytes);
+  const std::size_t rem_s = slot_total % k_align;
+  const std::size_t aligned_slots = rem_s == 0u ? slot_total : vram::sat_add(slot_total, k_align - rem_s);
+  const std::size_t rem_p = post_scratch % k_align;
+  const std::size_t aligned_post = rem_p == 0u ? post_scratch : vram::sat_add(post_scratch, k_align - rem_p);
+  return vram::sat_add(aligned_slots, aligned_post);
+}
+
+void DitWeights::realize(std::size_t vram_work_reserve_bytes, cudaStream_t stream) {
+  TELA_CHECK(impl_ != nullptr, "magi2 weights: realize called on empty DitWeights");
+  opts_.vram_work_reserve_bytes = vram_work_reserve_bytes;
+  realize_tiers(opts_.vram_budget_bytes, vram_work_reserve_bytes, stream);
 }
 
 void DitWeights::build_layout() {
@@ -1207,6 +1263,15 @@ void DitWeights::build_layout() {
   im.pieces.clear();
   im.layer_layouts.assign(static_cast<std::size_t>(cfg_.num_layers), LayerLayout{});
   layers_.assign(static_cast<std::size_t>(cfg_.num_layers), LayerPieces{});
+
+  std::size_t soft_cap = opts_.piece_soft_cap_bytes;
+  if (soft_cap == 0u) {
+    std::size_t total_vram = 0u;
+    if (const auto info = cuda::try_device_vram_info(opts_.device); info.has_value()) {
+      total_vram = info->total_bytes;
+    }
+    soft_cap = derive_piece_soft_cap_bytes(total_vram, opts_.vram_budget_bytes, opts_.slab_max_bytes);
+  }
 
   const Safetensors* st = checkpoint::as_safetensors(im.meta);
   const sw::gguf::File* gguf = st ? nullptr : &std::get<checkpoint::GgufMeta>(im.meta).file;
@@ -1282,7 +1347,7 @@ void DitWeights::build_layout() {
       const std::size_t fused_bytes = checked::add(checked::round_up(attn_piece.bytes, k_align),
                                                    checked::add(checked::round_up(mlp_probe.bytes, k_align),
                                                                 checked::round_up(dn_probe.bytes, k_align)));
-      if (fused_bytes <= opts_.piece_soft_cap_bytes) {
+      if (fused_bytes <= soft_cap) {
         ll.mlp_pre_norm = add_vec(pfx + "mlp.pre_norm.weight", checked::mul(std::size_t(3), std::size_t(cfg_.hidden)), attn_piece);
         ll.gate_up_proj = add_dense(pfx + "mlp.gate_up_proj", 3 * 2 * cfg_.intermediate_size, cfg_.hidden, attn_piece);
         ll.down_proj = add_dense(pfx + "mlp.down_proj", 3 * cfg_.hidden, cfg_.intermediate_size, attn_piece);
@@ -1294,7 +1359,7 @@ void DitWeights::build_layout() {
         lp.attn_piece = push_piece(std::move(attn_piece));
         const std::size_t mlp_pair_bytes =
             checked::add(checked::round_up(mlp_probe.bytes, k_align), checked::round_up(dn_probe.bytes, k_align));
-        if (mlp_pair_bytes <= opts_.piece_soft_cap_bytes) {
+        if (mlp_pair_bytes <= soft_cap) {
           ll.mlp_pre_norm = pn_probe;
           ll.gate_up_proj = gu_probe;
           ll.down_proj = add_dense(pfx + "mlp.down_proj", 3 * cfg_.hidden, cfg_.intermediate_size, mlp_probe);
@@ -1339,7 +1404,7 @@ void DitWeights::build_layout() {
     (void)add_moe(pfx + "mlp.moe_mlp.W_down", 0, cfg_.moe_d_head(), cfg_.expert_intermediate, false, probe_w2);
     const std::size_t head_combined =
         checked::add(checked::round_up(probe_w13.bytes, k_align), checked::round_up(probe_w2.bytes, k_align));
-    const bool split_head = (head_combined > opts_.piece_soft_cap_bytes);
+    const bool split_head = (head_combined > soft_cap);
     lp.moe_pieces_per_head = split_head ? 2 : 1;
 
     for (int h = 0; h < cfg_.moe_heads; ++h) {
@@ -1457,7 +1522,8 @@ std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx, int stream_idx) 
   return copies;
 }
 
-void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, cudaStream_t stream) {
+void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, std::size_t work_reserve_bytes,
+                               cudaStream_t stream) {
   const gpu::DeviceGuard dg(opts_.device);
 
   vram_heap_.release();
@@ -1475,10 +1541,14 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
     specs[i] = core::PieceSpec{pieces[i].bytes, opts_.device};
   }
 
-  const std::size_t vram_budget =
-      explicit_vram_budget.has_value()
-          ? *explicit_vram_budget
-          : vram::usable_bytes(opts_.device, 0, 0, opts_.vram_work_reserve_bytes);
+  std::size_t vram_budget = 0u;
+  if (explicit_vram_budget.has_value()) {
+    const std::size_t cap = *explicit_vram_budget;
+    vram_budget = (cap > 0u && work_reserve_bytes > 0u) ? vram::sat_sub(cap, work_reserve_bytes) : cap;
+  } else {
+    const std::size_t eff_reserve = (work_reserve_bytes > 0u) ? work_reserve_bytes : estimate_min_ring_bytes(0u);
+    vram_budget = vram::usable_bytes(opts_.device, 0, 0, eff_reserve);
+  }
 
   const std::size_t staging_reserve = PinnedUploader::staging_pin_bytes();
   const std::size_t base_headroom = std::max(opts_.pin_headroom_bytes, os::host_pin_headroom_bytes());
@@ -1638,7 +1708,18 @@ bool DitWeights::rebudget(std::optional<std::size_t> new_vram_budget_bytes, cuda
   TELA_CHECK(impl_ != nullptr, "magi2 weights: rebudget called on empty DitWeights");
   const std::uint64_t prev_hash = tier_layout_hash_;
   opts_.vram_budget_bytes = new_vram_budget_bytes;
-  realize_tiers(new_vram_budget_bytes, stream);
+  opts_.vram_work_reserve_bytes = 0u;
+  realize_tiers(new_vram_budget_bytes, 0u, stream);
+  return tier_layout_hash_ != prev_hash;
+}
+
+bool DitWeights::shrink_vram_for_workspace(std::size_t target_weight_vram_bytes, cudaStream_t stream) {
+  TELA_CHECK(impl_ != nullptr, "magi2 weights: shrink_vram_for_workspace called on empty DitWeights");
+  const std::uint64_t prev_hash = tier_layout_hash_;
+  const std::size_t cap = opts_.vram_budget_bytes.has_value()
+                              ? std::min(*opts_.vram_budget_bytes, target_weight_vram_bytes)
+                              : target_weight_vram_bytes;
+  realize_tiers(cap, 0u, stream);
   return tier_layout_hash_ != prev_hash;
 }
 

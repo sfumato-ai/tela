@@ -298,8 +298,8 @@ void validate(const Config& cfg) {
   if (cfg.mhc_streams != 4) {
     throw std::runtime_error("magi2: mhc_streams must be 4");
   }
-  if (cfg.video_in_channels != 48 || cfg.audio_in_channels != 64 || cfg.text_in_channels != 5120) {
-    throw std::runtime_error("magi2: unsupported adapter channel widths");
+  if (cfg.video_in_channels <= 0 || cfg.audio_in_channels <= 0 || cfg.text_in_channels <= 0) {
+    throw std::runtime_error("magi2: adapter channel widths must be positive");
   }
   if (cfg.intermediate_size <= 0) {
     throw std::runtime_error("magi2: intermediate_size must be positive");

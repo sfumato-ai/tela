@@ -105,7 +105,7 @@ struct WeightLoadOptions {
   std::size_t max_slabs = cuda::k_pin_max_slices;
   std::size_t pin_headroom_bytes = 0;
   std::size_t host_pin_reserve_bytes = 0;
-  std::size_t piece_soft_cap_bytes = std::size_t(1536) << 20;
+  std::size_t piece_soft_cap_bytes = 0;
   bool enable_tier1 = true;
   core::PlacementOrder placement_order = core::PlacementOrder::interleaved;
   std::filesystem::path config_json;
@@ -120,11 +120,16 @@ class DitWeights {
   DitWeights(const DitWeights&) = delete;
   DitWeights& operator=(const DitWeights&) = delete;
 
+  static DitWeights prepare_layout(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts);
   static DitWeights load(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
                          cudaStream_t stream);
   static DitWeights load(const std::filesystem::path& checkpoint_path, cudaStream_t stream);
 
+  int min_ring_slots() const noexcept;
+  std::size_t estimate_min_ring_bytes(std::size_t extra_vram_reserve_bytes = 0) const noexcept;
+  void realize(std::size_t vram_work_reserve_bytes, cudaStream_t stream);
   bool rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_t stream);
+  bool shrink_vram_for_workspace(std::size_t target_weight_vram_bytes, cudaStream_t stream);
   void release_vram() noexcept;
   void release_all() noexcept;
 
@@ -179,7 +184,8 @@ class DitWeights {
   bool has_post_upload_ = false;
 
   void build_layout();
-  void realize_tiers(std::optional<std::size_t> explicit_vram_budget, cudaStream_t stream);
+  void realize_tiers(std::optional<std::size_t> explicit_vram_budget, std::size_t work_reserve_bytes,
+                     cudaStream_t stream);
   void stage_piece_into_host(int piece_idx, std::byte* dst) const;
   std::vector<Copy> build_tier2_copies(int piece_idx, int stream_idx);
   void compute_tier_layout_hash() noexcept;
