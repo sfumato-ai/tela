@@ -300,7 +300,8 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
     const bool skip_step =
         step_cache_active &&
         plan::should_skip_step(req.step_cache, step, steps, sc_last_v_l1, sc_have_metric, sc_have_prev2,
-                               sc_consec_skips, sc_last_a_l1, sc_check_audio);
+                               sc_consec_skips, sc_last_a_l1,
+                               sc_check_audio ? plan::AudioSkipMode::all_runs : plan::AudioSkipMode::off);
 
     if (skip_step) {
       if (use_tea) {

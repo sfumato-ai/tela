@@ -179,7 +179,7 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
     for (std::size_t pi = 0; pi < extras.pins.size(); ++pi) {
       const int p = extras.pins[pi];
       if (p < 0) continue;
-      const int lt = p / k_vae_temporal_stride;
+      const int lt = pin_frame_to_latent(p, req.lat_t);
       if (pi < req.ref_pics.size()) {
         const tela_picture& rp = req.ref_pics[pi];
         write_lat_slice(res.clean_vid, lt, encode_fitted_frame(rp.rgb, rp.width, rp.height));

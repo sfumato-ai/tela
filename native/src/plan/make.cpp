@@ -230,7 +230,7 @@ attn::Rows decide_rows(const Settings& settings, const Position& at) {
 }
 
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
-                      bool have_prev2, int consec_skips, float last_audio_rel_l1, bool check_audio) {
+                      bool have_prev2, int consec_skips, float last_audio_rel_l1, AudioSkipMode audio_mode) {
   if (steps < 5) return false;
   if (settings.reuse_blocks != 0 && step == settings.reuse_anchor) return false;
   if (ref_cache_is_full_step(settings, step, steps)) return false;
@@ -239,15 +239,17 @@ bool should_skip_step(const Settings& settings, int step, int steps, float last_
     if (step < warmup || step >= steps - cooldown || consec_skips >= 2 || !have_metric) return false;
     if (settings.step_cache == StepCache::taylor && !have_prev2) return false;
     if (settings.step_cache != StepCache::tea && settings.step_cache != StepCache::taylor) return false;
-    return last_rel_l1 <= settings.tea_threshold && (!check_audio || last_audio_rel_l1 <= settings.tea_threshold);
+    const bool check_long = (audio_mode != AudioSkipMode::off);
+    return last_rel_l1 <= settings.tea_threshold && (!check_long || last_audio_rel_l1 <= settings.tea_threshold);
   }
   if (step < 3 || step >= steps - 1 || consec_skips > 0) return false;
+  const bool check_short = (audio_mode == AudioSkipMode::all_runs);
   if (settings.step_cache == StepCache::tea)
     return have_metric && last_rel_l1 <= settings.tea_threshold &&
-           (!check_audio || last_audio_rel_l1 <= settings.tea_threshold);
+           (!check_short || last_audio_rel_l1 <= settings.tea_threshold);
   if (settings.step_cache == StepCache::taylor)
     return have_prev2 && step == steps - 2 &&
-           (!check_audio || (have_metric && last_audio_rel_l1 <= settings.tea_threshold));
+           (!check_short || (have_metric && last_audio_rel_l1 <= settings.tea_threshold));
   return false;
 }
 

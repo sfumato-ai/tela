@@ -1056,6 +1056,51 @@ int main() {
         check::require(p_no_avg.is_vfr && !p_no_avg.has_avg_fps &&
                            std::abs(p_no_avg.fps - 30.0) < 1e-6 && std::abs(p_no_avg.duration_s - 4.5) < 1e-6,
                        "avg_frame_rate=0/0 probes is_vfr=true with CRLF stripping and format duration fallback");
+
+        for (const char* deg : {"90", "-90", "270", "-270"}) {
+          const std::string rot_raw = std::string(
+                                          "[STREAM]\ncodec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30/1\n"
+                                          "[SIDE_DATA]\nrotation=") +
+                                      deg + "\n[/SIDE_DATA]\n[/STREAM]\n";
+          const engine::ClipProbe pr = engine::media_detail::parse_clip_probe(rot_raw, "rot");
+          check::require(pr.width == 1080 && pr.height == 1920,
+                         std::string("side_data rotation=") + deg + " swaps probed W/H");
+        }
+        for (const char* deg : {"0", "180", "-180"}) {
+          const std::string rot_raw = std::string(
+                                          "[STREAM]\ncodec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30/1\n"
+                                          "[SIDE_DATA]\nrotation=") +
+                                      deg + "\n[/SIDE_DATA]\n[/STREAM]\n";
+          const engine::ClipProbe pr = engine::media_detail::parse_clip_probe(rot_raw, "rot");
+          check::require(pr.width == 1920 && pr.height == 1080,
+                         std::string("side_data rotation=") + deg + " preserves probed W/H");
+        }
+        const std::string tag_rot_raw =
+            "[STREAM]\ncodec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30/1\nTAG:rotate=90\n[/STREAM]\n";
+        const engine::ClipProbe pr_tag = engine::media_detail::parse_clip_probe(tag_rot_raw, "tag_rot");
+        check::require(pr_tag.width == 1080 && pr_tag.height == 1920, "TAG:rotate=90 swaps probed W/H");
+
+        const std::string override_rot_raw =
+            "[STREAM]\ncodec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30/1\nTAG:rotate=90\n"
+            "[SIDE_DATA]\nrotation=180\n[/SIDE_DATA]\n[/STREAM]\n";
+        const engine::ClipProbe pr_ov = engine::media_detail::parse_clip_probe(override_rot_raw, "ov_rot");
+        check::require(pr_ov.width == 1920 && pr_ov.height == 1080, "side_data rotation overrides TAG:rotate");
+
+        const fs::path rot_base_mp4 = dir / "rot_base_320x180.mp4";
+        const fs::path rot_90_mp4 = dir / "rot_90_320x180.mp4";
+        {
+          os::Process mk_base({ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=0.2",
+                               "-c:v", "libx264", "-pix_fmt", "yuv420p", parse::utf8_from_path(rot_base_mp4)},
+                              false, true);
+          check::require(mk_base.finish() == 0, "ffmpeg create base 320x180 clip");
+          os::Process mk_rot({ffmpeg, "-v", "error", "-y", "-display_rotation:v:0", "90", "-i",
+                              parse::utf8_from_path(rot_base_mp4), "-c", "copy", parse::utf8_from_path(rot_90_mp4)},
+                             false, true);
+          check::require(mk_rot.finish() == 0, "ffmpeg tag 90deg display_rotation");
+          const engine::Clip rot_clip = engine::read_clip(rot_90_mp4, 4, 0.0);
+          check::require(rot_clip.width == 180 && rot_clip.height == 320 && rot_clip.count > 0,
+                         "read_clip swaps rotated 320x180+90deg MP4 to upright 180x320");
+        }
       }
 
       {

@@ -537,8 +537,10 @@ struct StepCacheRunner {
   }
 
   bool should_skip(const plan::Settings& attention, int step, int steps) const {
-    return active && plan::should_skip_step(attention, step, steps, last_rel_l1, have_metric, have_prev2,
-                                            consec_skips, last_audio_rel_l1, cache_audio);
+    return active &&
+           plan::should_skip_step(attention, step, steps, last_rel_l1, have_metric, have_prev2, consec_skips,
+                                  last_audio_rel_l1,
+                                  cache_audio ? plan::AudioSkipMode::long_runs_only : plan::AudioSkipMode::off);
   }
 
   void run_cached_step(const plan::Settings& attention, const Request& request, Buffers& b,

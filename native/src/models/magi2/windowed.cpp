@@ -320,6 +320,10 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
   const bool want_spark_any =
       (req.attention.variant == plan::Variant::spark && req.attention.topk > 0.0f && req.attention.topk < 1.0f);
   const int qkv_chunk_rows = resolve_qkv_chunk_rows(req.attention, 0);
+  if (want_spark_any && max_total_rows < req.attention.min_rows) {
+    log("plan", "spark_skipped=dense rows=" + std::to_string(max_total_rows) +
+                    " min_rows=" + std::to_string(req.attention.min_rows));
+  }
   std::vector<std::pair<int, std::array<int, 3>>> ws_shapes;
   auto add_ws_shape = [&](int rows, std::array<int, 3> sz) {
     for (const auto& s : ws_shapes) {

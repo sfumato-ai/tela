@@ -9,6 +9,7 @@
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "engine/options.h"
+#include "models/common/observer.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/options.h"
 #include "models/magi2/schedule.h"
@@ -44,7 +45,6 @@ std::optional<float> validate_segment_metadata(const Safetensors& st, std::size_
           "inputs");
     }
   }
-  std::optional<float> meta_fps;
   if (const auto it = st.metadata().find("tela"); it != st.metadata().end() && !it->second.empty()) {
     try {
       const nlohmann::json j = parse::json_checked(it->second, std::size_t(4) << 20);
@@ -56,26 +56,19 @@ std::optional<float> validate_segment_metadata(const Safetensors& st, std::size_
                 "magi2 decode: segment " + std::to_string(idx) + " has incompatible family '" + f + "'", "inputs");
           }
         }
-        if (const auto oi = j.find("options"); oi != j.end() && oi->is_array()) {
-          for (const auto& item : *oi) {
-            if (!item.is_string()) continue;
-            try {
-              const std::string raw_opt = item.get<std::string>();
-              const parse::OptionPair p = parse::split_pair(raw_opt, true);
-              if (parse::trim(p.key) != "fps") continue;
-              const float v = parse::number<float>("fps", p.value, parse::trim(p.value));
-              if (v == 12.5f || v == 25.0f) meta_fps = v;
-            } catch (...) {
-            }
-          }
-        }
       }
     } catch (const parse::ValidationError&) {
       throw;
     } catch (...) {
     }
   }
-  return meta_fps;
+  return read_metadata_fps(st);
+}
+
+void check_decode_cancel(const std::atomic<bool>* cancel_flag) {
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+    throw model::CancelledError("render cancelled");
+  }
 }
 
 }  // namespace
@@ -96,8 +89,10 @@ VaeCleanup::~VaeCleanup() noexcept {
 }
 
 VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, int lat_t, int lat_h, int lat_w,
-                         int tail, Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream) {
+                         int tail, Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream,
+                         const std::atomic<bool>* cancel_flag) {
   TELA_CHECK(lat_t > 0 && lat_h > 0 && lat_w > 0 && tail >= 0, "magi2::decode::video_latent: invalid dimensions");
+  check_decode_cancel(cancel_flag);
   const auto& config = vae.config();
   const int height = lat_h * config.spatial_compression_ratio;
   const int width = lat_w * config.spatial_compression_ratio;
@@ -124,6 +119,7 @@ VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, in
 
   int decoded_frames = 0;
   auto on_chunk = [&](const tela::magi2::DecodeChunk& chunk) {
+    check_decode_cancel(cancel_flag);
     TELA_CHECK(chunk.rgb_tchw_dev != nullptr && chunk.frame_begin == decoded_frames && chunk.frame_count > 0 &&
                    chunk.frame_count <= max_chunk_frames && chunk.frame_begin + chunk.frame_count <= dec_frames,
                "magi2::decode::video_latent: chunk frame range out of bounds");
@@ -132,6 +128,7 @@ VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, in
     std::uint8_t* dst = out.frames.data() + checked::mul(std::size_t(chunk.frame_begin), frame_rgb_bytes);
     stage.download(dst, d_chunk_u8, chunk_bytes, stream);
     decoded_frames += chunk.frame_count;
+    check_decode_cancel(cancel_flag);
   };
 
   nn::Ctx dctx = nn::Ctx::over(codec_arena.at(0), ws_bytes, stream);
@@ -149,7 +146,9 @@ VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, in
 }
 
 std::vector<float> audio_latent(tela::magi2::AudioVae& vae, const float* d_aud_lat, int n_audio,
-                                Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream) {
+                                Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream,
+                                const std::atomic<bool>* cancel_flag) {
+  check_decode_cancel(cancel_flag);
   const int samples = vae.config().output_samples(n_audio);
   const std::size_t out_floats = checked::mul(std::size_t(2), std::size_t(samples));
   const std::size_t out_bytes = checked::mul(out_floats, sizeof(float));
@@ -163,6 +162,7 @@ std::vector<float> audio_latent(tela::magi2::AudioVae& vae, const float* d_aud_l
   vae.decode(actx, d_aud_lat, n_audio, d_stereo, stream);
   std::vector<float> planar(out_floats);
   stage.download(planar.data(), d_stereo, out_bytes, stream);
+  check_decode_cancel(cancel_flag);
 
   std::vector<float> interleaved(out_floats);
   for (int i = 0; i < samples; ++i) {
@@ -310,14 +310,14 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
     LatentSegment seg = read_segment(st, i, expected_video_channels, expected_audio_channels);
     if (i == 0u) {
       fps = resolve_decode_fps(explicit_fps, st, seg.t, seg.audio_t);
-    } else {
+    } else if (!explicit_fps.has_value()) {
       if (meta_fps.has_value() && *meta_fps != fps) {
         throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " fps (" +
                                          std::to_string(*meta_fps) + ") disagrees with segment 0 fps (" +
                                          std::to_string(fps) + ")",
                                      "fps");
       }
-      if (!explicit_fps.has_value() && !meta_fps.has_value() && seg.audio_t > 0) {
+      if (!meta_fps.has_value() && seg.audio_t > 0) {
         const float inferred = resolve_decode_fps(std::nullopt, st, seg.t, seg.audio_t);
         if (inferred != fps) {
           throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " audio rate implies fps " +
@@ -361,11 +361,14 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
                               reinterpret_cast<const std::byte*>(stitched.data.audio.data()),
                               stitched.data.audio.size() * sizeof(float)});
     }
+    const std::string fps_str = (fps == 12.5f) ? "12.5" : "25";
     const std::string tela_meta =
         nlohmann::json{{"family", "magi2"},
-                       {"options", nlohmann::json::array({fps == 12.5f ? "fps=12.5" : "fps=25"})}}
+                       {"fps", fps},
+                       {"options", nlohmann::json::array({"fps=" + fps_str})}}
             .dump();
-    const std::array<std::pair<std::string, std::string>, 2> meta = {{{"family", "magi2"}, {"tela", tela_meta}}};
+    const std::array<std::pair<std::string, std::string>, 3> meta = {
+        {{"family", "magi2"}, {"fps", fps_str}, {"tela", tela_meta}}};
     write_safetensors(req.output, views, meta);
     const int out_frames = tela::magi2::TurboVAED::output_frames(lat_t) + (lat_t > 1 ? tail_frames(fps) : 0);
     const double elapsed = engine::elapsed_ms(t0);

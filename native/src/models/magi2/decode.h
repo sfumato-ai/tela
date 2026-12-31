@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -38,10 +39,12 @@ struct VaeCleanup {
 };
 
 VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, int lat_t, int lat_h, int lat_w,
-                         int tail, Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream);
+                         int tail, Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream,
+                         const std::atomic<bool>* cancel_flag = nullptr);
 
 std::vector<float> audio_latent(tela::magi2::AudioVae& vae, const float* d_aud_lat, int n_audio,
-                                Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream);
+                                Arena& codec_arena, PinnedUploader& stage, cudaStream_t stream,
+                                const std::atomic<bool>* cancel_flag = nullptr);
 
 OutputKind classify_output(const std::filesystem::path& output);
 

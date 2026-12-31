@@ -3296,6 +3296,12 @@ void test_serve_multishot_and_cli_parity() {
     cli::RenderSpec base_pneg;
     base_pneg.prompt_neg = "blurry";
     cli::validate_shots_upfront(base_pneg, {}, cfg_bad, cli::SpecMode::local_fs);
+
+    const std::vector<cli::ShotEntry> audio_shot =
+        cli::load_shots_json(R"([{"prompt":"a","audio":"song.wav"}])", cli::SpecMode::local_fs);
+    require(audio_shot.size() == 1 && audio_shot[0].has_refs && audio_shot[0].spec.has_bare_audio_flag &&
+                audio_shot[0].refs.audios.size() == 1,
+            "shot with 'audio' key must mark has_refs=true and has_bare_audio_flag=true");
   }
 
   server.stop();

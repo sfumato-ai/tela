@@ -662,11 +662,11 @@ void test_step_cache_tea_taylor_and_audio_guard(const fs::path& ckpt, const Conf
   plan::Settings tea_s{};
   require(plan::set(tea_s, "step-cache", "tea", cfg.num_layers), "tea setup");
   require(plan::set(tea_s, "step-cache-thresh", "0.22", cfg.num_layers), "tea thresh setup");
-  require(!plan::should_skip_step(tea_s, 6, 16, 0.0f, true, true, 0, 0.50f, true),
-          "mutation kill-proof: check_audio=true with d_video=0 and d_audio>thresh MUST NOT skip (steps=16)");
-  require(!plan::should_skip_step(tea_s, 4, 8, 0.0f, true, true, 0, 0.50f, true),
-          "mutation kill-proof: check_audio=true with d_video=0 and d_audio>thresh MUST NOT skip (steps=8)");
-  require(plan::should_skip_step(tea_s, 6, 16, 0.05f, true, true, 0, 0.05f, true),
+  require(!plan::should_skip_step(tea_s, 6, 16, 0.0f, true, true, 0, 0.50f, plan::AudioSkipMode::all_runs),
+          "mutation kill-proof: check_audio=all_runs with d_video=0 and d_audio>thresh MUST NOT skip (steps=16)");
+  require(!plan::should_skip_step(tea_s, 4, 8, 0.0f, true, true, 0, 0.50f, plan::AudioSkipMode::all_runs),
+          "mutation kill-proof: check_audio=all_runs with d_video=0 and d_audio>thresh MUST NOT skip (steps=8)");
+  require(plan::should_skip_step(tea_s, 6, 16, 0.05f, true, true, 0, 0.05f, plan::AudioSkipMode::all_runs),
           "tea must skip when both video and audio rel_l1 <= thresh");
 
   Dit dit;
@@ -678,9 +678,9 @@ void test_step_cache_tea_taylor_and_audio_guard(const fs::path& ckpt, const Conf
   plan::Settings tay_s{};
   require(plan::set(tay_s, "step-cache", "taylor", cfg.num_layers), "taylor setup");
   require(plan::set(tay_s, "step-cache-thresh", "10.0", cfg.num_layers), "high thresh to exercise forecast skip");
-  require(!plan::should_skip_step(tay_s, 4, 6, 0.01f, false, true, 0, 0.01f, true),
-          "steps<12 taylor with check_audio must require have_metric");
-  require(plan::should_skip_step(tay_s, 4, 6, 0.01f, true, true, 0, 0.01f, true),
+  require(!plan::should_skip_step(tay_s, 4, 6, 0.01f, false, true, 0, 0.01f, plan::AudioSkipMode::all_runs),
+          "steps<12 taylor with check_audio=all_runs must require have_metric");
+  require(plan::should_skip_step(tay_s, 4, 6, 0.01f, true, true, 0, 0.01f, plan::AudioSkipMode::all_runs),
           "steps<12 taylor with have_metric && audio <= thresh must allow forecast");
 
   const std::size_t vid_elems = std::size_t(b.n_video) * std::size_t(cfg.video_in_channels);
@@ -701,7 +701,8 @@ void test_step_cache_tea_taylor_and_audio_guard(const fs::path& ckpt, const Conf
   float lv = 0.0f, la = 0.0f;
   const Schedule sched = dual_shift_steps(16, 7.0f, 3.0f);
   for (int step = 0; step < 16; ++step) {
-    if (plan::should_skip_step(tay_s, step, 16, lv, have_metric, have_prev2, consec_skips, la, true)) {
+    if (plan::should_skip_step(tay_s, step, 16, lv, have_metric, have_prev2, consec_skips, la,
+                               plan::AudioSkipMode::all_runs)) {
       plan::forecast_x0_gpu(p1_v, p2_v, b.d_video_out.get(), vid_elems, tay_s.taylor_alpha, stream);
       plan::forecast_x0_gpu(p1_a, p2_a, b.d_audio_out.get(), aud_elems, tay_s.taylor_alpha, stream);
       ++consec_skips;

@@ -697,7 +697,6 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
     engine::require_media_tool("ffmpeg", "the served output " + job.out);
   }
   const RefBundle refs = parse_refs(job.refs);
-  check_audio_ref_mode(refs.audios.size(), job.options);
 
   const fs::path out_path = parse::path_from_utf8(job.out);
   const bool is_image_out = is_image_output_ext(out_path);
@@ -743,8 +742,12 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
   }
   if (!pre_family) pre_family = find_family_by_name(target_family);
 
+  std::vector<std::string> job_opts = job.options;
+  apply_bare_audio_default(job_opts, job.has_bare_audio_flag, pre_spec ? &*pre_spec : nullptr);
+  check_audio_ref_mode(refs.audios.size(), job_opts);
+
   std::vector<std::string> eff =
-      build_effective_options(policy_, resolved_ckpt, target_family, job.options);
+      build_effective_options(policy_, resolved_ckpt, target_family, job_opts);
   if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
   else if (is_image_out && ctx.on_preview) eff.push_back("preview=on");
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));

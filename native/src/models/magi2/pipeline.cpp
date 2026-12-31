@@ -141,6 +141,7 @@ engine::ModelSpec make_model_spec(const Config& cfg) noexcept {
   s.supports_dials = false;
   s.supports_prompt_refs = true;
   s.supports_spectral_trace = false;
+  s.bare_audio_is_forced = true;
   return s;
 }
 
@@ -1136,16 +1137,31 @@ class Magi2Pipeline final : public engine::Pipeline {
     std::vector<float>& passthrough_audio_pcm = forced_aud.passthrough_pcm;
     const int passthrough_audio_rate = forced_aud.passthrough_rate;
 
+    const bool has_sigma_lora = std::any_of(loras_.begin(), loras_.end(), [](const lora::File& f) {
+      return f.strength != 0.0f && f.sigma.active();
+    });
+    const EffectiveAttention eff_attn_res =
+        resolve_effective_attention(extras_.attention, extras_.sampler, has_sigma_lora);
+    if (eff_attn_res.disabled_reuse_for_sigma_lora) {
+      log("plan", "sigma_lora disables ref_cache and reuse");
+      perf::state().note("dynamic_layout_cache_disable", "sigma_lora disables ref_cache and reuse");
+    }
+    if (eff_attn_res.disabled_step_cache_for_multistage) {
+      log("step_cache", "res_2s 2-stage RK disables tea/taylor step-cache");
+      perf::state().note("step_cache_off", "res_2s 2-stage RK disables tea/taylor step-cache");
+    }
+    const plan::Settings& eff_attention = eff_attn_res.settings;
+
     const bool want_spark_any =
-        (extras_.attention.variant == plan::Variant::spark && extras_.attention.topk > 0.0f &&
-         extras_.attention.topk < 1.0f);
-    const int qkv_chunk_rows = resolve_qkv_chunk_rows(extras_.attention, 0);
+        (eff_attention.variant == plan::Variant::spark && eff_attention.topk > 0.0f &&
+         eff_attention.topk < 1.0f);
+    const int qkv_chunk_rows = resolve_qkv_chunk_rows(eff_attention, 0);
     const Schedule sched = build_schedule(req.steps, extras_.knots, req.shift, req.audio_shift, extras_.denoise);
     const int eff_steps = static_cast<int>(sched.video_ts.size()) - 1;
     const window::Quantum win_q = window_quantum(static_cast<double>(req.fps));
     const window::Schedule win_sched =
         window::resolve_schedule(extras_.window_blend, win_q, eff_steps, has_dub || has_canvas);
-    const plan::Settings reuse_cfg = reuse_only_settings(extras_.attention);
+    const plan::Settings reuse_cfg = reuse_only_settings(eff_attention);
     const plan::ModelDims plan_dims{
         .blocks = cfg_.num_layers,
         .heads = cfg_.q_heads,
@@ -1212,7 +1228,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       const std::size_t cand_plan_state_b = cand_reuse ? plan::state_bytes(reuse_cfg, cand_layout, plan_dims) : 0u;
       const int cand_reuse_tail =
           (cand_reuse && (n_ref_video > 0 || n_ref_audio > 0)) ? ((mp.total_rows - cand_active_rows) + cand_na) : 0;
-      const bool cand_spark = want_spark_any && cand_max_rows >= extras_.attention.min_rows;
+      const bool cand_spark = want_spark_any && cand_max_rows >= eff_attention.min_rows;
       std::size_t growth =
           dit_.workspace_growth_bytes(mp.total_rows, mp.total_rows, mp.sizes, cand_spark, cand_reuse_tail,
                                       qkv_chunk_rows);
@@ -1394,7 +1410,7 @@ class Magi2Pipeline final : public engine::Pipeline {
           }
         }
         const int max_w_rows = std::max(win_wl.total_rows, win_wl.uncond_total_rows);
-        win_wl.spark_enabled = want_spark_any && max_w_rows >= extras_.attention.min_rows;
+        win_wl.spark_enabled = want_spark_any && max_w_rows >= eff_attention.min_rows;
         ensure_dit_loaded(win_wl, restore_ms, stream);
       }
 
@@ -1422,7 +1438,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       wreq.cfg_scale = eff_cfg_scale;
       wreq.prefix_noise_aug = extras_.prefix_noise_aug;
       wreq.is_window_rope_global = extras_.is_window_rope_global;
-      wreq.attention = extras_.attention;
+      wreq.attention = eff_attention;
       wreq.has_dub = has_dub;
       wreq.has_forced_audio = has_forced_audio;
       wreq.sampler = extras_.sampler;
@@ -1719,7 +1735,11 @@ class Magi2Pipeline final : public engine::Pipeline {
     if (d_clean_aud != nullptr) stage.upload(d_clean_aud, clean_aud_h.data(), aud_elems * sizeof(float), stream);
     if (d_mask_aud != nullptr) stage.upload(d_mask_aud, mask_aud_h.data(), aud_elems * sizeof(float), stream);
 
-    const bool want_spark = want_spark_any && max_total_rows >= extras_.attention.min_rows;
+    const bool want_spark = want_spark_any && max_total_rows >= eff_attention.min_rows;
+    if (want_spark_any && !want_spark) {
+      log("plan", "spark_skipped=dense rows=" + std::to_string(max_total_rows) +
+                      " min_rows=" + std::to_string(eff_attention.min_rows));
+    }
     const int reuse_tail_rows =
         (want_reuse && (n_ref_video > 0 || n_ref_audio > 0)) ? ((total_rows - active_rows) + n_audio) : 0;
 
@@ -1892,12 +1912,12 @@ class Magi2Pipeline final : public engine::Pipeline {
       fwd.sigma = ev.sigma_v;
       fwd.step = ev.step;
       fwd.steps = ev.steps;
-      fwd.spark_enabled = spark_active_for_step(extras_.attention, ev.step, ev.steps, cur_total_rows);
-      fwd.spark_topk = extras_.attention.topk;
+      fwd.spark_enabled = spark_active_for_step(eff_attention, ev.step, ev.steps, cur_total_rows);
+      fwd.spark_topk = eff_attention.topk;
       fwd.qkv_chunk = qkv_chunk_rows;
       fwd.skip_layer_mask = ev.skip_layer_mask;
       if (want_reuse && ev.branch == EvalBranch::cond && !ev.is_substep && ev.skip_layer_mask == 0u) {
-        fwd.plan_settings = &extras_.attention;
+        fwd.plan_settings = &eff_attention;
         fwd.plan_layout = &plan_layout;
         fwd.plan_resources = &plan_resources_;
         fwd.plan_state = d_plan_state;
@@ -1940,7 +1960,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     sreq.guidance = extras_.guidance;
     sreq.video_shift = req.shift;
     sreq.audio_shift = req.audio_shift;
-    sreq.step_cache = extras_.attention;
+    sreq.step_cache = eff_attention;
     if (!capture_hessians_.empty()) sreq.step_cache.step_cache = plan::StepCache::off;
     sreq.cancel_flag = cancel_flag_;
     sreq.observer = &step_observer;
@@ -2238,6 +2258,7 @@ class Magi2Pipeline final : public engine::Pipeline {
                       bool audio_disabled, bool has_forced_audio, std::vector<float>& passthrough_audio_pcm,
                       int passthrough_audio_rate, PinnedUploader& stage, const float* d_vid_lat, const float* d_aud_lat,
                       engine::RenderResult& res, cudaStream_t stream) {
+    throw_if_cancelled(cancel_flag_);
     const int lat_t = len.video_t;
     const int lat_h = req.height / k_vae_spatial_stride;
     const int lat_w = req.width / k_vae_spatial_stride;
@@ -2269,9 +2290,10 @@ class Magi2Pipeline final : public engine::Pipeline {
     decode::VaeCleanup decode_guard{stream, &turbo_vae_, &audio_vae_, &codec_arena_, nullptr};
 
     if (need_video_dec) {
+      throw_if_cancelled(cancel_flag_);
       if (!turbo_vae_) turbo_vae_ = tela::magi2::TurboVAED::load(extras_.turbo_vae, stream);
-      decode::VideoFrames vid =
-          decode::video_latent(*turbo_vae_, d_vid_lat, lat_t, lat_h, lat_w, len.tail, codec_arena_, stage, stream);
+      decode::VideoFrames vid = decode::video_latent(*turbo_vae_, d_vid_lat, lat_t, lat_h, lat_w, len.tail,
+                                                     codec_arena_, stage, stream, cancel_flag_);
       res.frame_count = vid.frame_count;
       res.frames = std::move(vid.frames);
       turbo_vae_->free_vram(stream);
@@ -2283,11 +2305,12 @@ class Magi2Pipeline final : public engine::Pipeline {
       res.audio_rate = passthrough_audio_rate;
       res.audio = std::move(passthrough_audio_pcm);
     } else if (need_audio_dec) {
+      throw_if_cancelled(cancel_flag_);
       if (!audio_vae_) {
         audio_vae_ = tela::magi2::AudioVae::load(extras_.audio_vae, extras_.audio_latent_stats, stream);
       }
       res.audio_rate = tela::magi2::AudioVae::k_sample_rate;
-      res.audio = decode::audio_latent(*audio_vae_, d_aud_lat, n_audio, codec_arena_, stage, stream);
+      res.audio = decode::audio_latent(*audio_vae_, d_aud_lat, n_audio, codec_arena_, stage, stream, cancel_flag_);
       audio_vae_->free_vram(stream);
       audio_vae_.reset();
       codec_arena_.release();

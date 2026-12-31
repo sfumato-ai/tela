@@ -4,6 +4,7 @@
 #include "models/common/refmod.h"
 #include "models/common/sampler.h"
 #include "models/common/window.h"
+#include "models/magi2/config.h"
 #include "models/magi2/prompt.h"
 #include "models/magi2/schedule.h"
 #include "plan/layout.h"
@@ -163,12 +164,47 @@ inline bool spark_active_for_step(const plan::Settings& s, int step, int steps, 
 
 inline int resolve_qkv_chunk_rows(const plan::Settings& s, int default_chunk) noexcept {
   if (s.qkv_chunk > 0) return s.qkv_chunk;
+  if (s.qkv_chunk == 0) return k_qkv_chunk_off;
   return default_chunk;
+}
+
+constexpr int pin_frame_to_latent(int frame, int lat_t) noexcept {
+  return std::min(lat_t - 1, (frame + k_vae_temporal_stride - 1) / k_vae_temporal_stride);
+}
+
+struct EffectiveAttention {
+  plan::Settings settings{};
+  bool disabled_reuse_for_sigma_lora = false;
+  bool disabled_step_cache_for_multistage = false;
+};
+
+inline EffectiveAttention resolve_effective_attention(const plan::Settings& attention, model::Sampler sampler,
+                                                      bool has_sigma_lora) noexcept {
+  EffectiveAttention out{};
+  out.settings = attention;
+  if (has_sigma_lora) {
+    const bool drop_step_cache = (out.settings.step_cache == plan::StepCache::reuse);
+    const bool had_reuse =
+        out.settings.ref_cache != plan::RefCache::off || out.settings.reuse_blocks != 0 || drop_step_cache;
+    out.settings.ref_cache = plan::RefCache::off;
+    out.settings.ref_cache_mask = 0;
+    out.settings.reuse_blocks = 0;
+    out.settings.reuse_adaptive = false;
+    if (drop_step_cache) out.settings.step_cache = plan::StepCache::off;
+    out.disabled_reuse_for_sigma_lora = had_reuse;
+  }
+  if (model::stage_count(sampler) > 1 &&
+      (out.settings.step_cache == plan::StepCache::tea || out.settings.step_cache == plan::StepCache::taylor)) {
+    out.settings.step_cache = plan::StepCache::off;
+    out.disabled_step_cache_for_multistage = true;
+  }
+  return out;
 }
 
 plan::Layout make_plan_layout(int total_rows, int active_rows);
 
 FamilyExtras parse_extras(const engine::Options& opts, int max_blocks = 0, bool validate_files = true);
+std::optional<float> read_metadata_fps(const Safetensors& st);
 float resolve_decode_fps(std::optional<float> explicit_fps, const Safetensors& st, int lat_t, int n_audio);
 
 model::Sampler parse_sampler_kind(std::string_view key, std::string_view value);

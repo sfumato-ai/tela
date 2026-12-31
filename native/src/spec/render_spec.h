@@ -59,6 +59,7 @@ struct RenderSpec {
   engine::VideoEncodeOptions video_encode{};
   VideoEncodeFlags video_flags{};
   int output_compression = -1;
+  bool has_bare_audio_flag = false;
 };
 
 struct RenderResult {
@@ -200,6 +201,12 @@ struct AudioSpec {
 
 bool is_audio_mode_word(std::string_view value);
 AudioSpec parse_audio_entry(std::string_view raw);
+inline void apply_bare_audio_default(std::vector<std::string>& options, bool has_bare_audio_flag,
+                                     const engine::ModelSpec* spec) {
+  if (has_bare_audio_flag && spec != nullptr && spec->bare_audio_is_forced) {
+    options.emplace_back("audio=forced");
+  }
+}
 std::optional<SizeSpec> parse_size(std::string_view text);
 std::optional<RefKind> classify_media_ext(std::string_view ext) noexcept;
 ParsedRef parse_ref_entry(const std::string& spec);

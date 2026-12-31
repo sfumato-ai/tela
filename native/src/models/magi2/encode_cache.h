@@ -36,6 +36,7 @@ struct PromptKeyInput {
   int tap_layer = 0;
   int text_in_channels = 0;
   std::span<const PictureView> ref_pics;
+  std::string_view version{};
 };
 
 struct FirstFrameKeyInput {
@@ -46,12 +47,14 @@ struct FirstFrameKeyInput {
   int width = 0;
   int height = 0;
   int video_in_channels = 0;
+  std::string_view version{};
 };
 
 struct RefImagesKeyInput {
   std::filesystem::path video_vae;
   int video_in_channels = 0;
   std::span<const PictureView> ref_pics;
+  std::string_view version{};
 };
 
 struct CoordsKeyInput {

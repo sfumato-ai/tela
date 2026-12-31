@@ -716,6 +716,50 @@ void test_chinese_shots_inline_and_ref_help() {
             "bare --spectral must parse as on, got: " + sp_out);
   }
 
+  // #675.3 dry-run parity: bare --audio <wav> injects audio=forced in plan["options"] for MAGI-2 only.
+  {
+    const fs::path aud_dir = tmp.dir / "dry_audio_check";
+    const fs::path m2_dir = aud_dir / "magi2_stub";
+    fs::create_directories(m2_dir);
+    const fs::path wav = aud_dir / "voice.wav";
+    write_raw_file(wav, "RIFFstub");
+    write_raw_file(
+        m2_dir / "config.json",
+        R"({"num_layers":1,"hidden_size":256,"head_dim":64,"num_heads_q":4,"num_heads_kv":1,"intermediate_size":256,"mm_layers":[0],"moe_config":{"num_experts":0}})");
+    const std::array<float, 4> dummy_f32{0.f, 0.f, 0.f, 0.f};
+    const auto* raw = reinterpret_cast<const std::byte*>(dummy_f32.data());
+    const std::vector<std::uint16_t> qkv_bf16(std::size_t{3 * (4 + 2) * 64} * 256u, 0u);
+    const std::vector<std::pair<std::string, tela::TensorView>> m2_tensors = {
+        {"block.layers.0.mhc_attn.proj.weight", {tela::Dtype::f32, {2, 2}, raw, sizeof(dummy_f32)}},
+        {"block.layers.0.attention.sinks", {tela::Dtype::f32, {4}, raw, sizeof(dummy_f32)}},
+        {"block.layers.0.attention.linear_qkv.weight",
+         {tela::Dtype::bf16, {3 * (4 + 2) * 64, 256}, reinterpret_cast<const std::byte*>(qkv_bf16.data()),
+          qkv_bf16.size() * sizeof(std::uint16_t)}},
+        {"pre_adapter.video_embedder.weight", {tela::Dtype::f32, {2, 2}, raw, sizeof(dummy_f32)}},
+        {"post_adapter.final_linear_audio.weight", {tela::Dtype::f32, {2, 2}, raw, sizeof(dummy_f32)}},
+    };
+    const fs::path m2_ckpt = m2_dir / "magi2_stub.safetensors";
+    tela::write_safetensors(m2_ckpt, m2_tensors);
+
+    const auto [m2_code, m2_out] = check::run_cli_subprocess(
+        bin, {"render", "--dry-run", "--checkpoint", path_to_utf8(m2_ckpt), "--audio", path_to_utf8(wav), "--prompt",
+              "hello", "--models", models_utf8});
+    require(m2_code == 0, "MAGI-2 bare --audio --dry-run failed: " + m2_out);
+    const nlohmann::json m2_doc = nlohmann::json::parse(m2_out);
+    const auto& m2_opts = m2_doc.at("options");
+    const bool m2_has_forced = std::find(m2_opts.begin(), m2_opts.end(), "audio=forced") != m2_opts.end();
+    require(m2_doc.at("family").get<std::string>() == "magi2" && m2_has_forced,
+            "MAGI-2 --dry-run must mirror audio=forced for bare --audio <wav>: " + m2_out);
+
+    const auto [h3_code, h3_out] = check::run_cli_subprocess(
+        bin, {"render", "--dry-run", "--audio", path_to_utf8(wav), "--prompt", "hello", "--models", models_utf8});
+    require(h3_code == 0, "unprobed/H3 bare --audio --dry-run failed: " + h3_out);
+    const nlohmann::json h3_doc = nlohmann::json::parse(h3_out);
+    const auto& h3_opts = h3_doc.at("options");
+    const bool h3_has_forced = std::find(h3_opts.begin(), h3_opts.end(), "audio=forced") != h3_opts.end();
+    require(!h3_has_forced, "non-MAGI-2 --dry-run must NOT inject audio=forced for bare --audio <wav>: " + h3_out);
+  }
+
   std::printf("Chinese --shots/inline prompt and --ref :w<range> help tests ok\n");
 }
 

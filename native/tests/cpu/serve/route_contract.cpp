@@ -1009,8 +1009,8 @@ void test_image_streaming_guards_disconnect_and_stalled_reader() {
 void test_audio_forced_dedup_and_clip_target_fps_host() {
     using namespace tela;
     const cli::AudioSpec bare = cli::parse_audio_entry("drive-car-night-3s.mp4");
-    require(!bare.is_mode && bare.path == "drive-car-night-3s.mp4" && bare.option_value == "forced",
-            "bare --audio <path> must emit audio=forced");
+    require(!bare.is_mode && bare.path == "drive-car-night-3s.mp4" && bare.option_value.empty(),
+            "bare --audio <path> must leave option_value empty so H3 keeps implicit mode");
 
     static const std::vector<engine::OptionDef> k_audio_opts = {
         {"audio", engine::OptionKind::text, engine::HttpMode::allow},
@@ -1024,8 +1024,27 @@ void test_audio_forced_dedup_and_clip_target_fps_host() {
     cli::apply_spec_field(spec, "audio", "drive-car-night-3s.mp4", cli::SpecMode::local_fs, &magi2_fam);
     require(spec.refs.size() == 1 && spec.refs[0] == "drive-car-night-3s.mp4:0.5mp",
             "matching --audio path must not duplicate guide entry in spec.refs");
-    require(spec.options.size() == 1 && spec.options[0] == "audio=forced",
-            "matching --audio path must push audio=forced");
+    require(spec.options.empty() && spec.has_bare_audio_flag,
+            "bare --audio <path> must set has_bare_audio_flag without injecting audio=forced");
+
+    engine::ModelSpec h3_ms{};
+    h3_ms.family = "h3";
+    h3_ms.bare_audio_is_forced = false;
+    std::vector<std::string> h3_opts = spec.options;
+    cli::apply_bare_audio_default(h3_opts, spec.has_bare_audio_flag, &h3_ms);
+    require(h3_opts.empty(), "H3 must not receive audio=forced from bare --audio <path>");
+    cli::check_audio_ref_mode(2, h3_opts);
+
+    engine::ModelSpec magi2_ms{};
+    magi2_ms.family = "magi2";
+    magi2_ms.bare_audio_is_forced = true;
+    std::vector<std::string> magi2_opts = spec.options;
+    cli::apply_bare_audio_default(magi2_opts, spec.has_bare_audio_flag, &magi2_ms);
+    require(magi2_opts.size() == 1 && magi2_opts[0] == "audio=forced",
+            "MAGI-2 must receive audio=forced from bare --audio <path>");
+
+    cli::apply_spec_field(spec, "audio", "generate", cli::SpecMode::local_fs, &magi2_fam);
+    require(!spec.has_bare_audio_flag, "explicit --audio generate clears has_bare_audio_flag");
 
     const check::ScratchDir tmp("route_contract_audio_dedup");
     const std::filesystem::path vid = tmp.dir / "guide.mp4";

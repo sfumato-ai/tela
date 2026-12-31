@@ -18,10 +18,11 @@ namespace {
 
 constexpr const char* k_decode_usage =
     "usage: tela decode <seg1.safetensors> [<seg2.safetensors>[:overlap=<N|auto>] ...] -o <out.mp4|out.png|out.safetensors>\n"
-    "                   [--overlap <auto|N>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p]\n"
+    "                   [--overlap <auto|N>] [--fps <rate>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p]\n"
     "                   [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>]\n"
     "                   [--models <dir>] [--device <n>] [--vram-budget <spec>] [--ram-budget <spec>] [--spill-dir <dir>]\n"
-    "                   [--video-vae-decode <path>] [--image-vae auto|off|<path>] [--audio-vae <path>]\n"
+    "                   [--video-vae-decode <path>] [--turbo-vae <path>] [--image-vae auto|off|<path>]\n"
+    "                   [--audio-vae <path>] [--audio-latent-stats <path>]\n"
     "                   [--quant vae-video-dec=int8|int8:bf16|int4|fp16] [--offline [on|off]]\n";
 
 int parse_overlap_value(std::string_view key, std::string_view value) {

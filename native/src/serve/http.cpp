@@ -805,6 +805,7 @@ void Server::preflight_validate_spec(const cli::RenderSpec& spec, const engine::
                                      const std::optional<engine::ModelSpec>& mspec) {
     const engine::ModelSpec* sp = mspec ? &*mspec : nullptr;
     std::vector<std::string> check_opts = spec.options;
+    cli::apply_bare_audio_default(check_opts, spec.has_bare_audio_flag, sp);
     if (spec.cfg > 0.0f) check_opts.push_back("cfg=" + std::format("{:g}", spec.cfg));
     if (!spec.prompt_neg.empty()) check_opts.push_back("prompt-neg=" + spec.prompt_neg);
     if (const cli::RefBundle parsed_refs = cli::parse_refs(spec.refs);

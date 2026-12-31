@@ -69,7 +69,8 @@ int effective_reuse_depth(const Settings& settings, const Position& at, int cach
 attn::Rows decide_rows(const Settings& settings, const Position& at);
 
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
-                      bool have_prev2, int consec_skips, float last_audio_rel_l1 = 0.f, bool check_audio = false);
+                      bool have_prev2, int consec_skips, float last_audio_rel_l1 = 0.f,
+                      AudioSkipMode audio_mode = AudioSkipMode::off);
 
 std::size_t state_bytes(const Settings& settings, const plan::Layout& layout, const ModelDims& dims);
 std::size_t scratch_bytes(const Settings& settings, const plan::Layout& layout, int heads);

@@ -39,6 +39,10 @@ enum class RefCache : std::uint8_t { off, on, auto_, steps };
 inline constexpr std::size_t k_ref_cache_count = static_cast<std::size_t>(RefCache::steps) + 1;
 static_assert(k_ref_cache_count == 4 && static_cast<std::size_t>(RefCache::off) == 0);
 
+enum class AudioSkipMode : std::uint8_t { off, long_runs_only, all_runs };
+inline constexpr std::size_t k_audio_skip_mode_count = static_cast<std::size_t>(AudioSkipMode::all_runs) + 1;
+static_assert(k_audio_skip_mode_count == 3 && static_cast<std::size_t>(AudioSkipMode::off) == 0);
+
 struct Settings {
   Variant variant = Variant::dense;
   float warmup = 0.2f;

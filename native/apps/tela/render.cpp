@@ -78,6 +78,7 @@ void write_latent_output(const tela_engine* eng, const tela_outputs& out, const 
   }
   std::vector<std::pair<std::string, std::string>> meta = {{"format", "tela_av_latent_v1"}};
   if (spec.family && *spec.family) meta.emplace_back("family", spec.family);
+  if (spec.fps > 0.f && std::isfinite(spec.fps)) meta.emplace_back("fps", std::format("{:.6g}", spec.fps));
   if (!metadata_json.empty()) meta.emplace_back("tela", std::string(metadata_json));
   write_safetensors(dst, tensors, meta);
 }
@@ -85,6 +86,11 @@ void write_latent_output(const tela_engine* eng, const tela_outputs& out, const 
 RenderSpec make_resolved_spec(const RenderSpec& base, const engine::RenderMeta& meta, const tela_engine* eng,
                               int w, int h, int frames, const fs::path* batch_guide = nullptr) {
   RenderSpec s = base;
+  if (eng) {
+    const engine::ModelSpec live_spec = engine::active_model_spec(eng);
+    apply_bare_audio_default(s.options, s.has_bare_audio_flag, &live_spec);
+    s.has_bare_audio_flag = false;
+  }
   if (!has_option_key(s.options, "preset") && !has_option_key(s.options, "checkpoint") && s.model.empty()) {
     if (engine::resolved_preset_label(eng).ends_with(" (auto)")) s.options.insert(s.options.begin(), "preset=default");
   }
@@ -181,8 +187,11 @@ RenderCli parse_args(const std::vector<std::string>& args) {
                                                  [&](const GuideRef& g) { return same_file_path(audio_path, g.path); });
           if (!same_as_guide) cli.spec.refs.push_back(parsed.path);
           cli.refs.audios.push_back(audio_path);
-          if (!parsed.option_value.empty())
+          if (!parsed.option_value.empty()) {
             apply_spec_field(cli.spec, "audio", parsed.option_value, SpecMode::local_fs);
+          } else {
+            cli.spec.has_bare_audio_flag = true;
+          }
         }
       } catch (const std::exception& e) {
         usage(e.what());
@@ -290,6 +299,17 @@ ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
     try {
       out.checkpoint = parse::resolve_model(out.checkpoint, "diffusion_models", roots, "checkpoint", true, false);
     } catch (...) {}
+    std::error_code ec;
+    if (out.checkpoint.empty() || !fs::exists(out.checkpoint, ec) || ec) {
+      const std::string alias = parse::utf8_from_path(out.parsed.checkpoint);
+      for (const engine::Family& f : engine::families()) {
+        if (!f.resolve_alias) continue;
+        if (const fs::path hit = f.resolve_alias(alias, roots); !hit.empty()) {
+          out.checkpoint = hit;
+          break;
+        }
+      }
+    }
   } else if (out.parsed.upscaler) {
     out.standalone_upscaler = true;
     try {
@@ -342,7 +362,9 @@ void run_dry_run(const RenderCli& cli) {
     engine::check_file(cli.request, "request");
   }
 
-  std::vector<std::string> dry_opts = cli.spec.options;
+  std::vector<std::string> plan_opts = cli.spec.options;
+  apply_bare_audio_default(plan_opts, cli.spec.has_bare_audio_flag, target.probed ? &target.probed->spec : nullptr);
+  std::vector<std::string> dry_opts = plan_opts;
   if (cli.refs.has_prompt_refs()) dry_opts.push_back("prompt-refs=" + prompt_refs_value(cli.refs));
   if (!cli.stop_preview.empty()) dry_opts.push_back("stop-preview=on");
   std::vector<std::string_view> views;
@@ -390,7 +412,7 @@ void run_dry_run(const RenderCli& cli) {
       {"seed", cli.spec.seed},
       {"cfg", cli.spec.cfg},
       {"refs", cli.spec.refs},
-      {"options", cli.spec.options},
+      {"options", plan_opts},
       {"output", parse::utf8_from_path(cli.output)},
       {"metadata", metadata_mode_name(cli.metadata)},
       {"shots_count", shots.size()},
@@ -567,7 +589,9 @@ void run_clips(const RenderCli& cli) {
   if ((!is_off_token(ff_val) || !is_off_token(lf_val)) && !cli.batch_guides.empty())
     throw std::runtime_error("--first-frame/--last-frame cannot be combined with batch --guides");
 
-  check_audio_ref_mode(cli.refs.audios.size(), cli.spec.options);
+  std::vector<std::string> base_cli_options = cli.spec.options;
+  apply_bare_audio_default(base_cli_options, cli.spec.has_bare_audio_flag, pre_probed ? &pre_probed->spec : nullptr);
+  check_audio_ref_mode(cli.refs.audios.size(), base_cli_options);
   const bool target_is_h3 =
       !pre_target.standalone_upscaler &&
       (!pre_probed || (pre_probed->family && std::string_view(pre_probed->family->name) == "h3"));
@@ -670,7 +694,7 @@ void run_clips(const RenderCli& cli) {
         return load_refs(eager_init_refs, max_clip_frames, clip_target_fps, nullptr, init_guide_scales);
       });
 
-  std::vector<std::string> engine_options = cli.spec.options;
+  std::vector<std::string> engine_options = base_cli_options;
   if (init_refs.has_prompt_refs()) engine_options.push_back("prompt-refs=" + prompt_refs_value(init_refs));
   if (run_count == 1 && !has_option_key(engine_options, "one-shot") && !has_option_key(engine_options, "oneshot"))
     engine_options.push_back("one-shot=on");
@@ -940,9 +964,11 @@ void run_shots(const RenderCli& cli) {
   (void)execute_shots(
       cli.spec, cli.refs, shots, shot_fps, {}, {}, nullptr, {},
       [&](const ShotRenderContext& ctx) -> ShotRenderOutput {
-        engine.set(ctx.spec.options);
+        std::vector<std::string> shot_opts = ctx.spec.options;
+        apply_bare_audio_default(shot_opts, ctx.spec.has_bare_audio_flag, pre_mspec);
+        engine.set(shot_opts);
         const std::optional<engine::Options> shot_parsed =
-            parse_guide_scale_options(ctx.eff_refs, pre_family, ctx.spec.options);
+            parse_guide_scale_options(ctx.eff_refs, pre_family, shot_opts);
         const std::vector<engine::ClipScale> shot_scales = resolve_guide_scales(
             ctx.eff_refs, pre_family, shot_parsed ? &*shot_parsed : nullptr, ctx.spec.width, ctx.spec.height);
         const ClipDecodeTarget shot_clip =

@@ -157,6 +157,7 @@ std::vector<ShotEntry> parse_shots_array(const nlohmann::json& arr, SpecMode pol
     entry.has_seed = spec_obj.contains("seed") && !spec_obj["seed"].is_null();
     entry.has_cfg = spec_obj.contains("cfg") && !spec_obj["cfg"].is_null();
     parse_spec_json(spec_obj, entry.spec, policy, family, resolver, true);
+    entry.has_refs = entry.has_refs || !entry.spec.refs.empty();
     if (special_ff) entry.spec.options.push_back(ff_key + "=" + *special_ff);
     if (special_lf) entry.spec.options.push_back(lf_key + "=" + *special_lf);
     if (entry.spec.frames > 0 && entry.spec.seconds)
@@ -256,6 +257,9 @@ void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, 
       for (const std::string& o : list)
         if (const std::string k = parse::split_pair(o, true).key; k != "checkpoint" && k != "preset")
           check_opts.push_back(o);
+    const bool shot_bare_audio =
+        sh.spec.has_bare_audio_flag || (!has_option_key(sh.spec.options, "audio") && base.has_bare_audio_flag);
+    apply_bare_audio_default(check_opts, shot_bare_audio, model_spec);
     check_audio_ref_mode(eff_refs.audios.size(), check_opts);
     if (!ff_key.empty() && (sf.chains_prev || sf.first != "off"))
       check_opts.push_back(ff_key + "=" + (sf.chains_prev ? "chain" : sf.first));
@@ -348,6 +352,8 @@ ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, s
     shot_spec.refs = sh.has_refs ? sh.spec.refs : base.refs;
     shot_spec.options =
         build_shot_options(base.options, sh.spec.options, ff_key, ff, lf_key, sf.last, prompt_refs_value(eff_refs));
+    shot_spec.has_bare_audio_flag =
+        sh.spec.has_bare_audio_flag || (!has_option_key(sh.spec.options, "audio") && base.has_bare_audio_flag);
     shot_spec.frames = (sh.spec.frames > 0 || sh.spec.seconds) ? resolve_frames_for_fps(sh.spec, default_fps)
                                                                : base_default_frames;
     shot_spec.seconds.reset();

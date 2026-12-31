@@ -410,7 +410,7 @@ std::vector<std::uint8_t> resolve_pin_mask(std::span<const int> pins, int total_
           "magi2: pin frame " + std::to_string(p) + " out of range [0, " + std::to_string(total_frames - 1) + "]",
           "pins");
     }
-    const int lt = p / k_vae_temporal_stride;
+    const int lt = pin_frame_to_latent(p, lat_t);
     if (lt < 0 || lt >= lat_t) {
       throw parse::ValidationError("magi2: pin frame " + std::to_string(p) + " maps outside latent length", "pins");
     }
@@ -819,29 +819,47 @@ plan::Layout make_plan_layout(int total_rows, int active_rows) {
   return lay;
 }
 
-float resolve_decode_fps(std::optional<float> explicit_fps, const Safetensors& st, int lat_t, int n_audio) {
-  if (explicit_fps.has_value()) return *explicit_fps;
+std::optional<float> read_metadata_fps(const Safetensors& st) {
+  if (const auto it = st.metadata().find("fps"); it != st.metadata().end() && !it->second.empty()) {
+    try {
+      const float v = number<float>("fps", it->second, trim(it->second));
+      if (v == 12.5f || v == 25.0f) return v;
+    } catch (...) {
+    }
+  }
   if (const auto it = st.metadata().find("tela"); it != st.metadata().end() && !it->second.empty()) {
     try {
       const nlohmann::json j = parse::json_checked(it->second, std::size_t(4) << 20);
-      if (j.is_object() && j.contains("options") && j["options"].is_array()) {
-        std::optional<float> meta_fps;
-        for (const auto& item : j["options"]) {
-          if (!item.is_string()) continue;
-          try {
-            const std::string raw_opt = item.get<std::string>();
-            const parse::OptionPair p = parse::split_pair(raw_opt, true);
-            if (trim(p.key) != "fps") continue;
-            const float v = number<float>("fps", p.value, trim(p.value));
-            if (v == 12.5f || v == 25.0f) meta_fps = v;
-          } catch (...) {
-          }
+      if (j.is_object()) {
+        if (const auto fi = j.find("fps"); fi != j.end() && fi->is_number()) {
+          const float v = fi->get<float>();
+          if (v == 12.5f || v == 25.0f) return v;
         }
-        if (meta_fps.has_value()) return *meta_fps;
+        if (const auto oi = j.find("options"); oi != j.end() && oi->is_array()) {
+          std::optional<float> meta_fps;
+          for (const auto& item : *oi) {
+            if (!item.is_string()) continue;
+            try {
+              const std::string raw_opt = item.get<std::string>();
+              const parse::OptionPair p = parse::split_pair(raw_opt, true);
+              if (trim(p.key) != "fps") continue;
+              const float v = number<float>("fps", p.value, trim(p.value));
+              if (v == 12.5f || v == 25.0f) meta_fps = v;
+            } catch (...) {
+            }
+          }
+          if (meta_fps.has_value()) return meta_fps;
+        }
       }
     } catch (...) {
     }
   }
+  return std::nullopt;
+}
+
+float resolve_decode_fps(std::optional<float> explicit_fps, const Safetensors& st, int lat_t, int n_audio) {
+  if (explicit_fps.has_value()) return *explicit_fps;
+  if (const std::optional<float> meta_fps = read_metadata_fps(st); meta_fps.has_value()) return *meta_fps;
   if (n_audio > 0) {
     const int exp_12 = expected_audio_tokens(lat_t, 12.5);
     const int exp_25 = expected_audio_tokens(lat_t, 25.0);

@@ -363,7 +363,7 @@ AudioSpec parse_audio_entry(std::string_view raw) {
       (void)parse::time_window_ms("audio", raw, tail);
     }
   }
-  return {false, std::string(trimmed), "forced"};
+  return {false, std::string(trimmed), {}};
 }
 
 std::optional<SizeSpec> parse_size(std::string_view text) {
@@ -1086,6 +1086,7 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
       const AudioSpec parsed = parse_audio_entry(value);
       if (parsed.is_mode) {
         spec.options.push_back("audio=" + parsed.option_value);
+        spec.has_bare_audio_flag = false;
         return;
       }
       const fs::path ap = parse::path_from_utf8(parsed.path);
@@ -1097,7 +1098,12 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
         }
       });
       if (!already_in_refs) spec.refs.push_back(parsed.path);
-      if (!parsed.option_value.empty()) spec.options.push_back("audio=" + parsed.option_value);
+      if (!parsed.option_value.empty()) {
+        spec.options.push_back("audio=" + parsed.option_value);
+        spec.has_bare_audio_flag = false;
+      } else {
+        spec.has_bare_audio_flag = true;
+      }
       return;
     } catch (const parse::ValidationError& e) {
       throw BadRequest(e.what(), param, 400, "invalid_value");

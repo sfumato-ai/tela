@@ -2,6 +2,7 @@
 
 #include "core/checked.h"
 #include "core/sha256.h"
+#include "tela/version.h"
 
 #include <array>
 #include <cstddef>
@@ -47,13 +48,50 @@ bool read_pod(std::span<const std::byte> src, std::size_t& off, T& out) noexcept
   return true;
 }
 
+void hash_tokenizer_identity(Sha256& out, const std::filesystem::path& text_encoder,
+                             const std::filesystem::path& tokenizer) {
+  if (!tokenizer.empty()) {
+    out.update_val(std::uint8_t{'E'});
+    cache::hash_file_identity(out, tokenizer);
+    return;
+  }
+  std::error_code ec;
+  std::filesystem::path dir;
+  if (!text_encoder.empty()) {
+    if (std::filesystem::is_directory(text_encoder, ec)) {
+      dir = text_encoder;
+    } else if (std::filesystem::is_regular_file(text_encoder, ec)) {
+      dir = text_encoder.parent_path();
+    }
+  }
+  if (!dir.empty()) {
+    const std::filesystem::path tok_json = dir / "tokenizer.json";
+    if (std::filesystem::is_regular_file(tok_json, ec)) {
+      out.update_val(std::uint8_t{'A'});
+      cache::hash_file_identity(out, tok_json);
+      return;
+    }
+    const std::filesystem::path vocab_json = dir / "vocab.json";
+    const std::filesystem::path merges_txt = dir / "merges.txt";
+    if (std::filesystem::is_regular_file(vocab_json, ec) && std::filesystem::is_regular_file(merges_txt, ec)) {
+      out.update_val(std::uint8_t{'V'});
+      cache::hash_file_identity(out, vocab_json);
+      cache::hash_file_identity(out, merges_txt);
+      return;
+    }
+  }
+  out.update_val(std::uint8_t{'N'});
+  cache::hash_file_identity(out, tokenizer);
+}
+
 }  // namespace
 
 cache::Digest prompt_cache_digest(const PromptKeyInput& in) {
   Sha256 h;
   h.update_len_str("tela.magi2.prompt.v1");
+  h.update_len_str(in.version.empty() ? std::string_view(TELA_VERSION) : in.version);
   cache::hash_file_identity(h, in.text_encoder);
-  cache::hash_file_identity(h, in.tokenizer);
+  hash_tokenizer_identity(h, in.text_encoder, in.tokenizer);
   h.update_len_str(in.prompt)
       .update_val(static_cast<std::int32_t>(in.tap_layer))
       .update_val(static_cast<std::int32_t>(in.text_in_channels))
@@ -65,6 +103,7 @@ cache::Digest prompt_cache_digest(const PromptKeyInput& in) {
 cache::Digest first_frame_cache_digest(const FirstFrameKeyInput& in) {
   Sha256 h;
   h.update_len_str("tela.magi2.first_frame.v1");
+  h.update_len_str(in.version.empty() ? std::string_view(TELA_VERSION) : in.version);
   h.update_val(static_cast<std::uint8_t>(in.enabled ? 1 : 0));
   if (!in.enabled) return h.digest();
   cache::hash_file_identity(h, in.video_vae);
@@ -84,6 +123,7 @@ cache::Digest first_frame_cache_digest(const FirstFrameKeyInput& in) {
 cache::Digest ref_images_cache_digest(const RefImagesKeyInput& in) {
   Sha256 h;
   h.update_len_str("tela.magi2.ref_images.v1");
+  h.update_len_str(in.version.empty() ? std::string_view(TELA_VERSION) : in.version);
   h.update_val(static_cast<std::uint64_t>(in.ref_pics.size()));
   if (in.ref_pics.empty()) return h.digest();
   cache::hash_file_identity(h, in.video_vae);

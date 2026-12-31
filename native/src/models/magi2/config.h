@@ -129,9 +129,12 @@ constexpr int pick_moe_token_chunk(int total_rows, const Config& cfg, std::size_
   return std::max(k_min_moe_token_chunk, std::min(total_rows, capped));
 }
 
+inline constexpr int k_qkv_chunk_off = -1;
+
 constexpr int pick_dense_token_chunk(int total_rows, int hidden, std::size_t l2_bytes, int sm_count,
                                      int explicit_chunk = 0) noexcept {
   if (total_rows <= 0) return 1;
+  if (explicit_chunk < 0) return total_rows;
   if (explicit_chunk > 0) return std::min(total_rows, explicit_chunk);
   const std::size_t row_bytes = (hidden > 0) ? (static_cast<std::size_t>(hidden) * 4u) : std::size_t{1};
   const std::size_t l2_rows = (l2_bytes > 0u) ? (l2_bytes / row_bytes) : static_cast<std::size_t>(total_rows);

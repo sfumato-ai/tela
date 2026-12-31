@@ -714,6 +714,28 @@ void test_options_and_ear_vae_fuzz(const fs::path& dir) {
                    "lat_t=17 n_audio=114 must classify as 25fps");
     check::require(m2::resolve_decode_fps(std::nullopt, st_empty, 2, 0) == 25.0f,
                    "no metadata and no audio must default to 25fps");
+
+    auto write_top_fps_st = [&](const std::string& name, std::string top_fps, std::string tela_json) -> Safetensors {
+      const fs::path p = dir / name;
+      const float z = 0.0f;
+      const std::vector<std::pair<std::string, TensorView>> tv = {
+          {"x", TensorView{Dtype::f32, {1}, reinterpret_cast<const std::byte*>(&z), sizeof(z)}},
+      };
+      std::vector<std::pair<std::string, std::string>> md;
+      if (!top_fps.empty()) md.emplace_back("fps", std::move(top_fps));
+      if (!tela_json.empty()) md.emplace_back("tela", std::move(tela_json));
+      write_safetensors(p, tv, md);
+      return Safetensors(p);
+    };
+    const Safetensors st_top_beats_opts =
+        write_top_fps_st("fps_top_beats_opts.safetensors", "25", R"({"options":["fps=12.5"]})");
+    const Safetensors st_top_only = write_top_fps_st("fps_top_only.safetensors", "12.5", "");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_top_beats_opts, 2, 0) == 25.0f,
+                   "top-level rendered fps metadata must win over raw options");
+    check::require(m2::resolve_decode_fps(std::nullopt, st_top_only, 2, 0) == 12.5f,
+                   "top-level rendered fps works even without embedded tela JSON");
+    check::require(m2::resolve_decode_fps(12.5f, st_top_beats_opts, 2, 0) == 12.5f,
+                   "explicit --fps still overrides top-level fps metadata");
   }
   std::printf("PASS magi2_host_spec: options + EAR_VAE stats (%zu fuzz seeds) + resolve_decode_fps ok\n", seed_count);
 }
@@ -2041,15 +2063,27 @@ void test_spec8_sampler_guidance_and_conditioning() {
   }
 
   {
-    const std::vector<int> ok_pins = {4, 12};
-    const auto mask = m2::resolve_pin_mask(ok_pins, 21, 6, true, true);
-    check::require(mask[0] == 1 && mask[1] == 1 && mask[2] == 0 && mask[3] == 1 && mask[5] == 1, "pin mask layout");
+    check::require(m2::pin_frame_to_latent(0, 6) == 0, "pin frame 0 -> latent 0");
+    check::require(m2::pin_frame_to_latent(1, 6) == 1 && m2::pin_frame_to_latent(4, 6) == 1,
+                   "pin frames 1..4 -> latent 1");
+    check::require(m2::pin_frame_to_latent(5, 6) == 2 && m2::pin_frame_to_latent(8, 6) == 2,
+                   "pin frames 5..8 -> latent 2");
+    check::require(m2::pin_frame_to_latent(13, 6) == 4, "pin frame 13 -> latent 4 (frames 13..16)");
+    check::require(m2::pin_frame_to_latent(21, 6) == 5, "pin tail frame clamps to lat_t - 1");
+
+    const std::vector<int> ok_pins = {4, 13};
+    const auto mask = m2::resolve_pin_mask(ok_pins, 22, 6, true, true);
+    check::require(mask[0] == 1 && mask[1] == 1 && mask[2] == 0 && mask[3] == 0 && mask[4] == 1 && mask[5] == 1,
+                   "pin mask layout maps frame 4 -> lat 1 and frame 13 -> lat 4");
     const std::vector<int> oob_pins = {25};
     check::require(!check::error_of([&] { (void)m2::resolve_pin_mask(oob_pins, 21, 6, false, false); }).empty(),
                    "out-of-bounds pin must fail");
-    const std::vector<int> dup_lat_pins = {4, 5};
+    const std::vector<int> dup_lat_pins = {5, 6};
     check::require(!check::error_of([&] { (void)m2::resolve_pin_mask(dup_lat_pins, 21, 6, false, false); }).empty(),
                    "duplicate latent-frame pin must fail");
+    const std::vector<int> distinct_lat_pins = {4, 5};
+    const auto dmask = m2::resolve_pin_mask(distinct_lat_pins, 21, 6, false, false);
+    check::require(dmask[1] == 1 && dmask[2] == 1, "frames 4 and 5 map to distinct latents 1 and 2");
     engine::Options dup_opt{};
     dup_opt.extra = {"pins=4,4"};
     check::require(!check::error_of([&] { (void)m2::parse_extras(dup_opt); }).empty(), "duplicate pin index fails");
@@ -2511,6 +2545,125 @@ void test_resume_validation_and_hessian_dir_guard(const fs::path& dir) {
   std::printf("PASS magi2_host_spec: resume validation + hessian dir guard + observer options ok\n");
 }
 
+void test_issue_675_regressions(const fs::path& dir) {
+  // #675.6 & #675.7: :sigma= LoRA disables reuse/ref-cache; res_2s disables tea/taylor step-cache.
+  {
+    plan::Settings s{};
+    check::require(plan::set(s, "ref-cache", "dna", 40), "set ref-cache=dna");
+    check::require(plan::set(s, "step-cache", "reuse+tea", 40), "set step-cache=reuse+tea");
+
+    const m2::EffectiveAttention with_sigma = m2::resolve_effective_attention(s, model::Sampler::euler, true);
+    check::require(with_sigma.disabled_reuse_for_sigma_lora && !with_sigma.disabled_step_cache_for_multistage &&
+                       with_sigma.settings.ref_cache == plan::RefCache::off && with_sigma.settings.reuse_blocks == 0 &&
+                       with_sigma.settings.step_cache == plan::StepCache::tea,
+                   "#675.6: sigma LoRA disables ref-cache and reuse while keeping tea");
+
+    const m2::EffectiveAttention with_res2s = m2::resolve_effective_attention(s, model::Sampler::res_2s, false);
+    check::require(!with_res2s.disabled_reuse_for_sigma_lora && with_res2s.disabled_step_cache_for_multistage &&
+                       with_res2s.settings.step_cache == plan::StepCache::off &&
+                       with_res2s.settings.ref_cache == plan::RefCache::on,
+                   "#675.7: res_2s disables tea/taylor step-cache while preserving ref-cache");
+
+    plan::Settings tay{};
+    check::require(plan::set(tay, "step-cache", "taylor", 40), "set step-cache=taylor");
+    const m2::EffectiveAttention tay_res2s = m2::resolve_effective_attention(tay, model::Sampler::res_2s, false);
+    check::require(tay_res2s.disabled_step_cache_for_multistage &&
+                       tay_res2s.settings.step_cache == plan::StepCache::off,
+                   "#675.7: res_2s disables taylor step-cache");
+    const m2::EffectiveAttention tay_euler = m2::resolve_effective_attention(tay, model::Sampler::euler, false);
+    check::require(!tay_euler.disabled_step_cache_for_multistage &&
+                       tay_euler.settings.step_cache == plan::StepCache::taylor,
+                   "#675.7: euler keeps taylor step-cache");
+  }
+
+  // #675.8: encode_cache keys include TELA_VERSION and hash adjacent tokenizer.json for single-file encoders.
+  {
+    const fs::path enc_dir = dir / "enc_cache_ver";
+    fs::create_directories(enc_dir);
+    const fs::path enc_file = enc_dir / "qwen35.safetensors";
+    const fs::path adj_tok = enc_dir / "tokenizer.json";
+    const fs::path vae_file = enc_dir / "vae.safetensors";
+    const fs::path img_file = enc_dir / "first.png";
+    {
+      std::ofstream(enc_file) << "weights_v1";
+      std::ofstream(adj_tok) << R"({"version":"1"})";
+      std::ofstream(vae_file) << "vae_v1";
+      std::ofstream(img_file) << "img_v1";
+    }
+    const m2::PromptKeyInput pk_v1{enc_file, {}, "hello", 61, 5120, {}, "0.6.3"};
+    const m2::PromptKeyInput pk_v2{enc_file, {}, "hello", 61, 5120, {}, "0.7.0"};
+    const auto d_v1 = m2::prompt_cache_digest(pk_v1);
+    const auto d_v2 = m2::prompt_cache_digest(pk_v2);
+    check::require(d_v1 != d_v2, "#675.8: prompt_cache_digest must change when TELA_VERSION changes");
+
+    {
+      std::ofstream(adj_tok) << R"({"version":"2"})";
+    }
+    const auto d_tok2 = m2::prompt_cache_digest(pk_v1);
+    check::require(d_tok2 != d_v1, "#675.8: adjacent tokenizer.json change must invalidate single-file prompt key");
+
+    const fs::path sharded_dir = dir / "enc_sharded_tok";
+    fs::create_directories(sharded_dir);
+    {
+      std::ofstream(sharded_dir / "tokenizer.json") << R"({"v":"1"})";
+    }
+    const m2::PromptKeyInput pk_dir{sharded_dir, {}, "hello", 61, 5120, {}, "0.6.3"};
+    const auto d_dir1 = m2::prompt_cache_digest(pk_dir);
+    {
+      std::ofstream(sharded_dir / "tokenizer.json") << R"({"v":"22"})";
+    }
+    const auto d_dir2 = m2::prompt_cache_digest(pk_dir);
+    check::require(d_dir2 != d_dir1, "#675.8: sharded encoder directory must hash dir/tokenizer.json");
+
+    const fs::path bpe_dir = dir / "enc_sharded_bpe";
+    fs::create_directories(bpe_dir);
+    {
+      std::ofstream(bpe_dir / "vocab.json") << R"({"a":0})";
+      std::ofstream(bpe_dir / "merges.txt") << "#v1\n";
+    }
+    const m2::PromptKeyInput pk_bpe{bpe_dir, {}, "hello", 61, 5120, {}, "0.6.3"};
+    const auto d_bpe1 = m2::prompt_cache_digest(pk_bpe);
+    {
+      std::ofstream(bpe_dir / "merges.txt") << "#v2_changed\n";
+    }
+    const auto d_bpe2 = m2::prompt_cache_digest(pk_bpe);
+    check::require(d_bpe2 != d_bpe1, "#675.8: sharded encoder directory must hash dir/vocab.json + dir/merges.txt");
+
+    const m2::FirstFrameKeyInput fk_v1{true, vae_file, img_file, {}, 896, 512, 48, "0.6.3"};
+    const m2::FirstFrameKeyInput fk_v2{true, vae_file, img_file, {}, 896, 512, 48, "0.7.0"};
+    check::require(m2::first_frame_cache_digest(fk_v1) != m2::first_frame_cache_digest(fk_v2),
+                   "#675.8: first_frame_cache_digest must change when TELA_VERSION changes");
+
+    const std::array<std::uint8_t, 12> rgb = {};
+    const std::array<m2::PictureView, 1> pics = {{{rgb.data(), 2, 2}}};
+    const m2::RefImagesKeyInput rk_v1{vae_file, 48, pics, "0.6.3"};
+    const m2::RefImagesKeyInput rk_v2{vae_file, 48, pics, "0.7.0"};
+    check::require(m2::ref_images_cache_digest(rk_v1) != m2::ref_images_cache_digest(rk_v2),
+                   "#675.8: ref_images_cache_digest must change when TELA_VERSION changes");
+  }
+
+  // --qkv-chunk off must disable chunking distinctly from auto.
+  {
+    plan::Settings q_auto{}, q_off{}, q_exp{};
+    check::require(plan::set(q_auto, "qkv-chunk", "auto", 40), "qkv-chunk=auto");
+    check::require(plan::set(q_off, "qkv-chunk", "off", 40), "qkv-chunk=off");
+    check::require(plan::set(q_exp, "qkv-chunk", "2048", 40), "qkv-chunk=2048");
+    const int r_auto = m2::resolve_qkv_chunk_rows(q_auto, 0);
+    const int r_off = m2::resolve_qkv_chunk_rows(q_off, 0);
+    const int r_exp = m2::resolve_qkv_chunk_rows(q_exp, 0);
+    check::require(r_auto == 0 && r_off == m2::k_qkv_chunk_off && r_exp == 2048,
+                   "resolve_qkv_chunk_rows distinguishes auto, off, and explicit");
+    check::require(m2::pick_dense_token_chunk(66769, 6144, std::size_t(72) << 20, 128, r_auto) == 3072,
+                   "qkv-chunk=auto picks L2 chunk");
+    check::require(m2::pick_dense_token_chunk(66769, 6144, std::size_t(72) << 20, 128, r_off) == 66769,
+                   "qkv-chunk=off disables chunking (returns total_rows)");
+    check::require(m2::pick_dense_token_chunk(66769, 6144, std::size_t(72) << 20, 128, r_exp) == 2048,
+                   "qkv-chunk=2048 honors explicit size");
+  }
+
+  std::printf("PASS magi2_host_spec: #675 regression suite ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2532,5 +2685,6 @@ int main() {
     test_w4a8_tile_path_dispatch_matrix();
     test_pick_moe_token_chunk();
     test_resume_validation_and_hessian_dir_guard(tmp.dir);
+    test_issue_675_regressions(tmp.dir);
   });
 }

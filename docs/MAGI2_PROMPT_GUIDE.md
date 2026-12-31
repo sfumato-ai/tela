@@ -24,7 +24,7 @@ This guide documents the exact prompting contract implemented by `tela` for the 
 
 ## 2. Reference Slot Mapping
 
-Reference media are numbered globally (`ref_1`, `ref_2`, ...) and per modality (`figure_1`, `video_1`, `audio_1`):
+Reference media are numbered globally (`ref_1`, `ref_2`, ...) and per modality (`figure_1`, `video_1`, `audio_1`). Regardless of the order `--ref` flags appear on the command line, `ref_N` always counts all reference images first, then all reference videos, then all standalone reference audios:
 
 | Input | Global Slot | Modality Slot | User Alias |
 | :--- | :--- | :--- | :--- |
@@ -146,20 +146,36 @@ Always refer to subjects/assets inside your prompt using `ref_1` / `figure_1` (o
     ]
   },
   "reference_bank": [
-    { "id": "ref_1", "role": "Primary subject from figure_1" }
+    {
+      "reference_identifier": "ref_1",
+      "reference_type": "subject",
+      "label": "Young woman",
+      "role": "Primary subject from figure_1",
+      "description": "Young woman lying on stomach propped on elbows in an apartment bedroom",
+      "appearance_or_design": "Natural skin texture, dark brown hair, plain dark grey cotton t-shirt"
+    }
   ],
   "shot_timeline": [
     {
-      "timestamp": "00:00.0-00:05.0",
-      "action": "She looks calmly into the lens, shifts slightly forward on her elbows at 00:00.4 so her face moves closer to the phone, whispers cleanly, and holds steady eye contact through 00:05.0."
+      "shot_identifier": "shot_1",
+      "time_range_seconds": [0.0, 5.0],
+      "scene_reference_identifier": "ref_1",
+      "shot_caption": "She looks calmly into the lens, shifts slightly forward on her elbows at 0.4 s so her face moves closer to the phone, whispers cleanly, and holds steady eye contact through 5.0 s.",
+      "camera_lighting_and_composition": "Handheld vertical 9:16 front-facing phone framing, flat diffuse overcast window daylight, deep smartphone focus.",
+      "motion_and_physical_logic": "Small forward weight shift on elbows with subtle natural breathing and handheld micro-shake.",
+      "reference_identifiers": ["ref_1"],
+      "audio_event_identifiers": ["audio_1"]
     }
   ],
   "audio_event_timeline": [
     {
-      "timestamp": "00:00.6-00:02.6",
-      "speaker": "ref_1",
-      "dialogue": "You know... I do not exist.",
-      "delivery": "Quiet, breathy close smartphone-mic whisper"
+      "audio_event_identifier": "audio_1",
+      "event_type": "dialogue",
+      "time_range_seconds": [0.6, 2.6],
+      "source_reference_identifier": "ref_1",
+      "audio_caption": "Quiet, breathy close smartphone-mic whisper over soft room tone",
+      "spoken_text": "You know... I do not exist.",
+      "synchronization_note": "Begins immediately after she leans closer to the front camera at 0.6 s"
     }
   ],
   "visible_text": [],
