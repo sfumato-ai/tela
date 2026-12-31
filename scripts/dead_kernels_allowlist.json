@@ -23,8 +23,6 @@
     "libtela_seppia_kernels.a:dequant.cu.o:unpack_int8_linear_kernel": "0-diff upstream seppia sibling kernel in dequant.cu",
     "libtela_seppia_kernels.a:dequant.cu.o:unpack_int8_mapped_kernel": "0-diff upstream seppia sibling kernel in dequant.cu",
     "libtela_seppia_kernels.a:exl3_dense.cu.o:exl3_quant_to_split_q8_0_kernel": "0-diff upstream seppia sibling kernel in exl3_dense.cu",
-    "libtela_seppia_kernels.a:exl3_dense.cu.o:exl3_repack_strips_batched_kernel": "0-diff upstream seppia sibling kernel in exl3_dense.cu",
-    "libtela_seppia_kernels.a:exl3_dense.cu.o:exl3_repack_strips_kernel": "0-diff upstream seppia sibling kernel in exl3_dense.cu",
     "libtela_seppia_kernels.a:norm_gated.cu.o:gdn_out_norm_token_kernel": "0-diff upstream seppia sibling kernel in norm_gated.cu",
     "libtela_seppia_kernels.a:prefill.cu.o:prefill_chunk32_kernel": "0-diff upstream seppia sibling kernel in prefill.cu",
     "libtela_seppia_kernels.a:repack.cu.o:repack_s8tc_inplace_kernel": "0-diff upstream seppia sibling kernel in repack.cu",
