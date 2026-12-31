@@ -15,9 +15,6 @@
 namespace tela::models::magi2 {
 namespace {
 
-constexpr int k_video_channels = 48;
-constexpr int k_audio_channels = 64;
-
 std::vector<float> linear_crossfade_weights(int len, int left_ov, int right_ov) {
   std::vector<float> w(static_cast<std::size_t>(len), 1.0f);
   if (left_ov > 0) {
@@ -51,21 +48,26 @@ StitchedLatents stitch_segments(std::span<const LatentSegment> segments, std::sp
   }
   const window::Quantum q = window_quantum(fps);
 
+  const int video_channels = segments[0].video_channels;
   const int h = segments[0].h;
   const int w = segments[0].w;
   const bool has_audio = segments[0].audio_t > 0;
+  const int audio_channels = has_audio ? segments[0].audio_channels : 0;
   for (std::size_t i = 0; i < segments.size(); ++i) {
     const LatentSegment& seg = segments[i];
-    if (seg.t < 1 || seg.h < 1 || seg.w < 1) {
+    if (seg.video_channels < 1 || seg.t < 1 || seg.h < 1 || seg.w < 1) {
       throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " has non-positive video dims",
                                    "inputs");
+    }
+    if (seg.video_channels != video_channels) {
+      throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " video channel mismatch", "inputs");
     }
     if (seg.h != h || seg.w != w) {
       throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " spatial shape mismatch", "inputs");
     }
     const std::size_t hw = checked::mul(static_cast<std::size_t>(seg.h), static_cast<std::size_t>(seg.w));
-    const std::size_t want_v = checked::mul(checked::mul(std::size_t(k_video_channels), static_cast<std::size_t>(seg.t)),
-                                            hw);
+    const std::size_t want_v = checked::mul(
+        checked::mul(static_cast<std::size_t>(video_channels), static_cast<std::size_t>(seg.t)), hw);
     if (seg.video.size() != want_v) {
       throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " video element count mismatch",
                                    "inputs");
@@ -79,8 +81,18 @@ StitchedLatents stitch_segments(std::span<const LatentSegment> segments, std::sp
     if (seg.audio_t < 0 || (seg.audio_t > 0) != has_audio) {
       throw parse::ValidationError("magi2 decode: cannot mix audio and silent segments", "inputs");
     }
-    const std::size_t want_a = checked::mul(static_cast<std::size_t>(seg.audio_t), std::size_t(k_audio_channels));
-    if (seg.audio.size() != want_a) {
+    if (has_audio) {
+      if (seg.audio_channels < 1 || seg.audio_channels != audio_channels) {
+        throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " audio channel mismatch",
+                                     "inputs");
+      }
+      const std::size_t want_a =
+          checked::mul(static_cast<std::size_t>(seg.audio_t), static_cast<std::size_t>(audio_channels));
+      if (seg.audio.size() != want_a) {
+        throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " audio element count mismatch",
+                                     "inputs");
+      }
+    } else if (!seg.audio.empty()) {
       throw parse::ValidationError("magi2 decode: segment " + std::to_string(i) + " audio element count mismatch",
                                    "inputs");
     }
@@ -161,18 +173,20 @@ StitchedLatents stitch_segments(std::span<const LatentSegment> segments, std::sp
   const int hw = checked::narrow<int>(checked::mul(static_cast<std::size_t>(h), static_cast<std::size_t>(w)));
 
   LatentSegment out{};
+  out.video_channels = video_channels;
   out.t = out_v_t;
   out.h = h;
   out.w = w;
+  out.audio_channels = audio_channels;
   out.audio_t = out_a_t;
-  out.video.assign(checked::mul(checked::mul(std::size_t(k_video_channels), static_cast<std::size_t>(out_v_t)),
+  out.video.assign(checked::mul(checked::mul(static_cast<std::size_t>(video_channels), static_cast<std::size_t>(out_v_t)),
                                 static_cast<std::size_t>(hw)),
                    0.0f);
   std::vector<float> wsum_v(static_cast<std::size_t>(out_v_t), 0.0f);
 
   std::vector<float> wsum_a;
   if (has_audio) {
-    out.audio.assign(checked::mul(static_cast<std::size_t>(out_a_t), std::size_t(k_audio_channels)), 0.0f);
+    out.audio.assign(checked::mul(static_cast<std::size_t>(out_a_t), static_cast<std::size_t>(audio_channels)), 0.0f);
     wsum_a.assign(static_cast<std::size_t>(out_a_t), 0.0f);
   }
 
@@ -181,7 +195,7 @@ StitchedLatents stitch_segments(std::span<const LatentSegment> segments, std::sp
     const int right_v = (i + 1u < n) ? ov_v[i] : 0;
     const std::vector<float> wv = linear_crossfade_weights(segments[i].t, left_v, right_v);
     window::accum_span(segments[i].video.data(), segments[i].t, v_begin[i], wv, out.video.data(), out_v_t,
-                       k_video_channels, hw, window::LatentLayout::c_t_hw);
+                       video_channels, hw, window::LatentLayout::c_t_hw);
     for (int k = 0; k < segments[i].t; ++k) {
       wsum_v[static_cast<std::size_t>(v_begin[i] + k)] += wv[static_cast<std::size_t>(k)];
     }
@@ -191,16 +205,16 @@ StitchedLatents stitch_segments(std::span<const LatentSegment> segments, std::sp
       const int right_a = (i + 1u < n) ? ov_a[i] : 0;
       const std::vector<float> wa = linear_crossfade_weights(segments[i].audio_t, left_a, right_a);
       window::accum_span(segments[i].audio.data(), segments[i].audio_t, a_begin[i], wa, out.audio.data(), out_a_t,
-                         k_audio_channels, 1, window::LatentLayout::t_c);
+                         audio_channels, 1, window::LatentLayout::t_c);
       for (int k = 0; k < segments[i].audio_t; ++k) {
         wsum_a[static_cast<std::size_t>(a_begin[i] + k)] += wa[static_cast<std::size_t>(k)];
       }
     }
   }
 
-  window::normalize_accum(out.video.data(), out_v_t, wsum_v, k_video_channels, hw, window::LatentLayout::c_t_hw);
+  window::normalize_accum(out.video.data(), out_v_t, wsum_v, video_channels, hw, window::LatentLayout::c_t_hw);
   if (has_audio) {
-    window::normalize_accum(out.audio.data(), out_a_t, wsum_a, k_audio_channels, 1, window::LatentLayout::t_c);
+    window::normalize_accum(out.audio.data(), out_a_t, wsum_a, audio_channels, 1, window::LatentLayout::t_c);
   }
   return StitchedLatents{std::move(out), std::move(ov_v)};
 }

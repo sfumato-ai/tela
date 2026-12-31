@@ -574,18 +574,16 @@ window::Quantum window_quantum(double fps) {
   if (!std::isfinite(fps) || fps <= 0.0) {
     throw parse::ValidationError("magi2: fps must be finite and > 0 for window quantum", "fps");
   }
-  static constexpr std::array<int, 6> k_auto_candidates = {32, 25, 21, 17, 13, 9};
   window::Quantum q{};
   q.base_tokens = 1;
   q.stride_tokens = 1;
   q.base_frames = 1;
   q.stride_frames = k_vae_temporal_stride;
-  q.tail_frames = (std::abs(fps - 25.0) < 0.25) ? 1 : 0;
+  q.tail_frames = tail_frames(fps);
   q.min_window_tokens = 9;
   q.audio_ticks_per_frame = (static_cast<double>(k_audio_sample_rate) / static_cast<double>(k_audio_hop)) / fps;
   q.rope_origin_per_frame = k_time_pos_fps / fps;
   q.ceil_audio_ticks = true;
-  q.auto_candidates = k_auto_candidates;
   q.default_stride = nullptr;
   q.validate();
   return q;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/checked.h"
 #include "core/sha256.h"
 
 #include <algorithm>
@@ -417,6 +418,97 @@ inline std::vector<RopeCoord> build_multimodal_coords(std::array<int, 3> video_g
     c.ref_w = 1.0f;
     out.push_back(c);
   }
+  return out;
+}
+
+struct StepArenaSpec {
+  std::size_t vid_elems = 0;
+  std::size_t vid_all_elems = 0;
+  std::size_t aud_elems = 0;
+  std::size_t aud_all_elems = 0;
+  std::size_t v_vid_lat_elems = 0;
+  std::size_t v_aud_lat_elems = 0;
+  std::size_t prefix_aug_vid_elems = 0;
+  std::size_t text_bf16_elems = 0;
+  std::size_t coords_rows = 0;
+  std::size_t max_total_rows = 0;
+  std::size_t plan_state_bytes = 0;
+  std::size_t uncond_text_bf16_elems = 0;
+  std::size_t uncond_rows = 0;
+  std::size_t mask_vid_elems = 0;
+  std::size_t init_clean_vid_elems = 0;
+  std::size_t mask_aud_elems = 0;
+};
+
+struct StepArenaLayout {
+  std::size_t vid_lat = 0;
+  std::size_t vid_eval = 0;
+  std::size_t noise_vid = 0;
+  std::size_t carry_mask_vid = 0;
+  std::size_t vid_rows = 0;
+  std::size_t v_vid_rows = 0;
+  std::size_t v_vid_lat = 0;
+  std::size_t aud_lat = 0;
+  std::size_t aud_rows = 0;
+  std::size_t v_aud_rows = 0;
+  std::size_t v_aud_lat = 0;
+  std::size_t text = 0;
+  std::size_t coords = 0;
+  std::size_t raw_t = 0;
+  std::size_t perm = 0;
+  std::size_t inv_perm = 0;
+  std::size_t plan_state = 0;
+  std::size_t uncond_text = 0;
+  std::size_t uncond_coords = 0;
+  std::size_t uncond_perm = 0;
+  std::size_t uncond_inv_perm = 0;
+  std::size_t clean_vid = 0;
+  std::size_t mask_vid = 0;
+  std::size_t init_clean_vid = 0;
+  std::size_t clean_aud = 0;
+  std::size_t mask_aud = 0;
+  std::size_t total_bytes = 0;
+};
+
+inline StepArenaLayout plan_step_arena(const StepArenaSpec& s) {
+  constexpr std::size_t k_align = 256u;
+  constexpr std::size_t k_bf16_bytes = sizeof(std::uint16_t);
+  StepArenaLayout out{};
+  std::size_t off = 0;
+  auto take = [&](std::size_t bytes) -> std::size_t {
+    if (bytes == 0u) return 0u;
+    off = checked::round_up(off, k_align);
+    const std::size_t cur = off;
+    off = checked::add(off, bytes);
+    return cur;
+  };
+  out.vid_lat = take(checked::mul(s.vid_elems, sizeof(float)));
+  out.vid_eval = take(checked::mul(s.prefix_aug_vid_elems, sizeof(float)));
+  out.noise_vid = take(checked::mul(s.prefix_aug_vid_elems, sizeof(float)));
+  out.carry_mask_vid = take(checked::mul(s.prefix_aug_vid_elems, sizeof(float)));
+  out.vid_rows = take(checked::mul(s.vid_all_elems, sizeof(float)));
+  out.v_vid_rows = take(checked::mul(s.vid_all_elems, sizeof(float)));
+  out.v_vid_lat = take(checked::mul(s.v_vid_lat_elems, sizeof(float)));
+  out.aud_lat = take(checked::mul(s.aud_elems, sizeof(float)));
+  out.aud_rows = take(checked::mul(s.aud_all_elems, sizeof(float)));
+  out.v_aud_rows = take(checked::mul(s.aud_all_elems, sizeof(float)));
+  out.v_aud_lat = take(checked::mul(s.v_aud_lat_elems, sizeof(float)));
+  out.text = take(checked::mul(s.text_bf16_elems, k_bf16_bytes));
+  out.coords = take(checked::mul(s.coords_rows, sizeof(RopeCoord)));
+  out.raw_t = take(checked::mul(s.max_total_rows, sizeof(float)));
+  out.perm = take(checked::mul(s.coords_rows, sizeof(std::int32_t)));
+  out.inv_perm = take(checked::mul(s.coords_rows, sizeof(std::int32_t)));
+  out.plan_state = take(s.plan_state_bytes);
+  out.uncond_text = take(checked::mul(s.uncond_text_bf16_elems, k_bf16_bytes));
+  out.uncond_coords = take(checked::mul(s.uncond_rows, sizeof(RopeCoord)));
+  out.uncond_perm = take(checked::mul(s.uncond_rows, sizeof(std::int32_t)));
+  out.uncond_inv_perm = take(checked::mul(s.uncond_rows, sizeof(std::int32_t)));
+  out.clean_vid = take(checked::mul(s.mask_vid_elems, sizeof(float)));
+  out.mask_vid = take(checked::mul(s.mask_vid_elems, sizeof(float)));
+  out.init_clean_vid = take(checked::mul(s.init_clean_vid_elems, sizeof(float)));
+  out.clean_aud = take(checked::mul(s.mask_aud_elems, sizeof(float)));
+  out.mask_aud = take(checked::mul(s.mask_aud_elems, sizeof(float)));
+  out.total_bytes = checked::round_up(off, k_align);
   return out;
 }
 

@@ -8,9 +8,11 @@ namespace tela::models::magi2 {
 inline constexpr int k_max_stitch_segments = 256;
 
 struct LatentSegment {
+  int video_channels = 0;
   int t = 0;
   int h = 0;
   int w = 0;
+  int audio_channels = 0;
   int audio_t = 0;
   std::vector<float> video;
   std::vector<float> audio;

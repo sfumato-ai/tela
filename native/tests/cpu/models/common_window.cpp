@@ -605,12 +605,35 @@ void test_unhappy_path_guards() {
   win::validate_spans(valid_spans, 16, 0);
 }
 
+void test_derived_auto_candidates() {
+  win::Quantum q1 = make_magi2_quantum(25.0);
+  q1.auto_candidates = {};
+  for (int lim : {63, 49, 41, 13, 9}) {
+    int probes = 0;
+    const win::Plan p = win::plan(q1, 80, q1.audio_ticks(80), 0, 0, 0, [&](int t) -> win::Fit {
+      ++probes;
+      return {t <= lim, std::size_t(t) * 1000u};
+    });
+    require(p.is_windowed() && p.auto_windowed && p.window_t == lim,
+            "empty auto_candidates binary-searches exact largest fitting window");
+    require(probes <= 9, "binary search probes O(log N)");
+  }
+
+  win::Quantum q5 = make_h3_quantum();
+  q5.auto_candidates = {};
+  const win::Plan p5 = win::plan(q5, 62, q5.audio_ticks(62), 0, 0, 0,
+                                 [](int t) -> win::Fit { return {t <= 49, std::size_t(t) * 1000u}; });
+  require(p5.is_windowed() && p5.auto_windowed && p5.window_t == 47,
+          "empty auto_candidates respects stride_tokens phase alignment (47 = 2 + 9*5)");
+}
+
 }  // namespace
 
 int main() {
   return check::run("common_window", [] {
     test_h3_golden_parity();
     test_magi2_quantum();
+    test_derived_auto_candidates();
     test_bare_fit_matrix();
     test_latent_oracles();
     test_options_masks_and_prompts();

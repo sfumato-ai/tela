@@ -4,6 +4,7 @@
 #include "core/bf16.h"
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/cuda_raii.h"
 #include "core/json.h"
 #include "core/math.h"
@@ -35,6 +36,7 @@ namespace wv = tela::wan_vae;
 constexpr float k_res_norm_eps = 1e-8f;
 constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 constexpr int k_tile_overlap_px = 64;
+constexpr int k_rgb_channels = 3;
 
 void apply_turbo_sidecar_json(const fs::path& ckpt_path, TurboVAEDConfig& cfg) {
   if (ckpt_path.empty()) return;
@@ -456,59 +458,13 @@ void run_decoder_chunk(nn::Ctx& c, const TurboVAEDConfig& cfg, const TurboWeight
   run_noncausal_conv3d(c, w.conv_out, alt, t, h, wd, out_patch, stream);
 }
 
-struct ChunkPlan {
-  int z_start = 0;
-  int z_len = 0;
-  bool is_first = false;
-  int trim_front = 0;
-  int keep_frames = 0;
-  int out_frame_off = 0;
-};
-
-std::vector<ChunkPlan> plan_chunks(int lat_t, const TurboVAEDConfig& cfg) {
-  const int first = cfg.first_chunk_size;
-  const int step = cfg.step_size;
-  const int ov = cfg.temporal_compression_ratio;
-  int pad = 0;
-  if (lat_t < first) {
-    pad = first - lat_t;
-  } else if ((lat_t - first) % step != 0) {
-    pad = step - ((lat_t - first) % step);
-  }
-  const int t_pad = lat_t + pad;
-  const int total_out = TurboVAED::output_frames(lat_t);
-
-  std::vector<ChunkPlan> chunks;
-  if (t_pad == first) {
-    chunks.push_back({0, first, true, 0, total_out, 0});
-    return chunks;
-  }
-
-  int out_off = 0;
-  const int c0_keep = 1 + (first - 1) * ov;
-  chunks.push_back({0, first + 1, true, 0, c0_keep, out_off});
-  out_off += c0_keep;
-
-  for (int i = first; i < t_pad; i += step) {
-    const bool is_last = (i + step == t_pad);
-    const int left = i - 1;
-    const int right = is_last ? (i + step) : (i + step + 1);
-    const int z_len = right - left;
-    const int raw_out = z_len * ov;
-    const int trim_back = is_last ? (pad * ov) : ov;
-    const int keep = raw_out - ov - trim_back;
-    chunks.push_back({left, z_len, false, ov, keep, out_off});
-    out_off += keep;
-  }
-  TELA_CHECK(out_off == total_out, "TurboVAED: chunk output frame count mismatch");
-  return chunks;
-}
-
 void decode_impl(nn::Ctx& c, const TurboVAEDConfig& cfg, const TurboWeights& w, const float* latent_cthw, int lat_t,
-                 int lat_h, int lat_w, float* rgb_tchw, int tile_px, cudaStream_t stream) {
-  TELA_CHECK(lat_t > 0 && lat_h > 0 && lat_w > 0, "TurboVAED::decode: invalid latent dimensions");
+                 int lat_h, int lat_w, FunctionRef<void(const DecodeChunk&)> on_chunk, int tile_px,
+                 cudaStream_t stream) {
+  TELA_CHECK(lat_t > 0 && lat_h > 0 && lat_w > 0, "TurboVAED::decode_streaming: invalid latent dimensions");
   if (!c.is_measuring()) {
-    TELA_CHECK(latent_cthw != nullptr && rgb_tchw != nullptr, "TurboVAED::decode: null I/O buffer");
+    TELA_CHECK(latent_cthw != nullptr, "TurboVAED::decode_streaming: null latent input");
+    TELA_CHECK(static_cast<bool>(on_chunk), "TurboVAED::decode_streaming: null on_chunk callback");
   }
 
   const int full_h = lat_h * cfg.spatial_compression_ratio;
@@ -519,23 +475,26 @@ void decode_impl(nn::Ctx& c, const TurboVAEDConfig& cfg, const TurboWeights& w, 
   const int tw_lat = grid.tile_w / cfg.spatial_compression_ratio;
   const int ph = grid.tile_h / 2;
   const int pw = grid.tile_w / 2;
-  const int out_frames = TurboVAED::output_frames(lat_t);
-  const std::vector<ChunkPlan> chunks = plan_chunks(lat_t, cfg);
+  const std::vector<TurboVAEDChunkPlan> chunks =
+      plan_turbo_vaed_chunks(lat_t, cfg.first_chunk_size, cfg.step_size, cfg.temporal_compression_ratio);
 
   int max_z_len = 0;
   int max_out_t = 0;
-  for (const ChunkPlan& cp : chunks) {
+  int max_keep_frames = 0;
+  for (const TurboVAEDChunkPlan& cp : chunks) {
     max_z_len = std::max(max_z_len, cp.z_len);
     const int raw_t = cp.is_first ? (1 + (cp.z_len - 1) * cfg.temporal_compression_ratio)
                                   : (cp.z_len * cfg.temporal_compression_ratio);
     max_out_t = std::max(max_out_t, raw_t);
+    max_keep_frames = std::max(max_keep_frames, cp.keep_frames);
   }
 
   auto outer = c.scope();
   auto weight_acc = grid.tiled ? c.alloc<float>(full_h, full_w) : nn::Tensor<float>{};
+  const int chunk_rgb_rows = checked::narrow<int>(
+      checked::mul(checked::mul(std::size_t(max_keep_frames), std::size_t(k_rgb_channels)), std::size_t(full_h)));
+  auto chunk_rgb = c.alloc<float>(chunk_rgb_rows, full_w);
   if (!c.is_measuring() && grid.tiled) {
-    const std::size_t rgb_bytes = std::size_t(out_frames) * 3u * full_h * full_w * sizeof(float);
-    CUDA_CHECK(cudaMemsetAsync(rgb_tchw, 0, rgb_bytes, stream));
     CUDA_CHECK(cudaMemsetAsync(weight_acc.data, 0, weight_acc.bytes(), stream));
   }
 
@@ -543,16 +502,31 @@ void decode_impl(nn::Ctx& c, const TurboVAEDConfig& cfg, const TurboWeights& w, 
   auto dec_patch = c.alloc<__nv_bfloat16>(max_out_t * ph * pw, wv::k_patch_channels);
   const std::size_t z_frame_elems = std::size_t(th_lat) * tw_lat * cfg.latent_channels;
   const std::size_t patch_frame_elems = std::size_t(ph) * pw * wv::k_patch_channels;
-  const std::size_t rgb_frame_elems = std::size_t(3) * full_h * full_w;
+  const std::size_t rgb_frame_elems =
+      checked::mul(std::size_t(k_rgb_channels), checked::mul(std::size_t(full_h), std::size_t(full_w)));
 
-  for (int iy = 0; iy < grid.ny; ++iy) {
-    for (int ix = 0; ix < grid.nx; ++ix) {
-      const int y0_lat = grid.ty.start[static_cast<std::size_t>(iy)] / cfg.spatial_compression_ratio;
-      const int x0_lat = grid.tx.start[static_cast<std::size_t>(ix)] / cfg.spatial_compression_ratio;
-      const wv::ops::FeatherSpec feather = wv::detail::feather_for_tile(grid, iy, ix, 1);
+  bool measured_first = false;
+  bool measured_mid = false;
+  for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+    const TurboVAEDChunkPlan& cp = chunks[ci];
+    if (c.is_measuring()) {
+      if (cp.is_first && measured_first) continue;
+      if (!cp.is_first && measured_mid) continue;
+      if (cp.is_first) measured_first = true;
+      else measured_mid = true;
+    }
 
-      for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
-        const ChunkPlan& cp = chunks[ci];
+    if (!c.is_measuring() && grid.tiled) {
+      const std::size_t chunk_bytes = checked::mul(checked::mul(std::size_t(cp.keep_frames), rgb_frame_elems), sizeof(float));
+      CUDA_CHECK(cudaMemsetAsync(chunk_rgb.data, 0, chunk_bytes, stream));
+    }
+
+    for (int iy = 0; iy < grid.ny; ++iy) {
+      for (int ix = 0; ix < grid.nx; ++ix) {
+        const int y0_lat = grid.ty.start[static_cast<std::size_t>(iy)] / cfg.spatial_compression_ratio;
+        const int x0_lat = grid.tx.start[static_cast<std::size_t>(ix)] / cfg.spatial_compression_ratio;
+        const wv::ops::FeatherSpec feather = wv::detail::feather_for_tile(grid, iy, ix, 1);
+
         if (!c.is_measuring()) {
           for (int k = 0; k < cp.z_len; ++k) {
             const int t_idx = std::min(cp.z_start + k, lat_t - 1);
@@ -565,18 +539,23 @@ void decode_impl(nn::Ctx& c, const TurboVAEDConfig& cfg, const TurboWeights& w, 
         if (!c.is_measuring()) {
           float* w_ptr = (grid.tiled && ci == 0) ? weight_acc.data : nullptr;
           const __nv_bfloat16* src_patch = dec_patch.data + std::size_t(cp.trim_front) * patch_frame_elems;
-          wv::ops::unpatchify2(src_patch, rgb_tchw + std::size_t(cp.out_frame_off) * rgb_frame_elems, w_ptr,
-                               cp.keep_frames, full_h, full_w, grid.tile_h, grid.tile_w, feather, grid.tiled, false,
-                               stream);
+          wv::ops::unpatchify2(src_patch, chunk_rgb.data, w_ptr, cp.keep_frames, full_h, full_w, grid.tile_h,
+                               grid.tile_w, feather, grid.tiled, false, stream);
         }
+        if (c.is_measuring()) break;
       }
       if (c.is_measuring()) break;
     }
-    if (c.is_measuring()) break;
-  }
 
-  if (!c.is_measuring() && grid.tiled) {
-    wv::ops::normalize_feathered(rgb_tchw, weight_acc.data, out_frames, 3, full_h, full_w, stream);
+    if (!c.is_measuring()) {
+      if (grid.tiled) {
+        wv::ops::normalize_feathered(chunk_rgb.data, weight_acc.data, cp.keep_frames, k_rgb_channels, full_h, full_w,
+                                     stream);
+      }
+      on_chunk(DecodeChunk{cp.out_frame_off, cp.keep_frames, chunk_rgb.data});
+    } else if (measured_first && measured_mid) {
+      break;
+    }
   }
 }
 
@@ -652,8 +631,7 @@ std::size_t TurboVAED::vram_bytes() const noexcept { return impl_ ? impl_->weigh
 const TurboVAEDConfig& TurboVAED::config() const noexcept { return impl_->cfg; }
 
 int TurboVAED::output_frames(int lat_t) noexcept {
-  if (lat_t <= 0) return 0;
-  return 1 + (lat_t - 1) * wv::k_temporal_ratio;
+  return turbo_vaed_output_frames(lat_t, wv::k_temporal_ratio);
 }
 
 std::size_t TurboVAED::scratch_bytes(int lat_t, int lat_h, int lat_w, int tile_px) const {
@@ -663,12 +641,39 @@ std::size_t TurboVAED::scratch_bytes(int lat_t, int lat_h, int lat_w, int tile_p
   return m.total_bytes();
 }
 
-void TurboVAED::decode(nn::Ctx& c, const float* latent_cthw, int lat_t, int lat_h, int lat_w, float* rgb_tchw,
-                       cudaStream_t stream, int tile_px) const {
+std::size_t TurboVAED::streaming_scratch_bytes(int lat_h, int lat_w, int tile_px) const {
+  TELA_CHECK(is_loaded(), "TurboVAED: weights not loaded");
+  const int lat_t_probe = impl_->cfg.first_chunk_size + impl_->cfg.step_size + 1;
+  return scratch_bytes(lat_t_probe, lat_h, lat_w, tile_px);
+}
+
+void TurboVAED::decode_streaming(nn::Ctx& c, const float* latent_cthw, int lat_t, int lat_h, int lat_w,
+                                 FunctionRef<void(const DecodeChunk&)> on_chunk, cudaStream_t stream,
+                                 int tile_px) const {
   TELA_CHECK(is_loaded(), "TurboVAED: weights not loaded");
   gpu::DeviceGuard dg(impl_->device);
   const cudaStream_t s = stream ? stream : c.stream;
-  decode_impl(c, impl_->cfg, impl_->w, latent_cthw, lat_t, lat_h, lat_w, rgb_tchw, tile_px, s);
+  decode_impl(c, impl_->cfg, impl_->w, latent_cthw, lat_t, lat_h, lat_w, on_chunk, tile_px, s);
+}
+
+void TurboVAED::decode(nn::Ctx& c, const float* latent_cthw, int lat_t, int lat_h, int lat_w, float* rgb_tchw,
+                       cudaStream_t stream, int tile_px) const {
+  TELA_CHECK(is_loaded(), "TurboVAED: weights not loaded");
+  TELA_CHECK(lat_t > 0 && lat_h > 0 && lat_w > 0, "TurboVAED::decode: invalid latent dimensions");
+  if (!c.is_measuring()) {
+    TELA_CHECK(rgb_tchw != nullptr, "TurboVAED::decode: null output buffer");
+  }
+  const int full_h = lat_h * impl_->cfg.spatial_compression_ratio;
+  const int full_w = lat_w * impl_->cfg.spatial_compression_ratio;
+  const std::size_t frame_elems =
+      checked::mul(std::size_t(k_rgb_channels), checked::mul(std::size_t(full_h), std::size_t(full_w)));
+  const cudaStream_t s = stream ? stream : c.stream;
+  auto copy_chunk = [&](const DecodeChunk& chunk) {
+    const std::size_t off = checked::mul(std::size_t(chunk.frame_begin), frame_elems);
+    const std::size_t bytes = checked::mul(checked::mul(std::size_t(chunk.frame_count), frame_elems), sizeof(float));
+    CUDA_CHECK(cudaMemcpyAsync(rgb_tchw + off, chunk.rgb_tchw_dev, bytes, cudaMemcpyDeviceToDevice, s));
+  };
+  decode_streaming(c, latent_cthw, lat_t, lat_h, lat_w, copy_chunk, s, tile_px);
 }
 
 }  // namespace tela::magi2

@@ -1011,24 +1011,110 @@ class Magi2Pipeline final : public engine::Pipeline {
     const Schedule sched = build_schedule(req.steps, extras_.knots, req.shift, req.audio_shift, extras_.denoise);
     const int eff_steps = static_cast<int>(sched.video_ts.size()) - 1;
     const window::Quantum win_q = window_quantum(static_cast<double>(req.fps));
+    const window::Schedule win_sched =
+        window::resolve_schedule(extras_.window_blend, win_q, eff_steps, has_dub || has_canvas);
+    const plan::Settings reuse_cfg = reuse_only_settings(extras_.attention);
+    const plan::ModelDims plan_dims{
+        .blocks = cfg_.num_layers,
+        .heads = cfg_.q_heads,
+        .head_dim = cfg_.head_dim,
+        .hidden = cfg_.hidden,
+        .kv_heads = cfg_.kv_heads,
+        .boundary_dim = cfg_.mhc_dim(),
+    };
+
+    bool prompt_cached_on_probe = false;
+    int probed_text_tokens = -1;
+    int probed_uncond_tokens = 0;
+    const auto resolve_probe_text_tokens = [&]() -> int {
+      if (probed_text_tokens >= 0) return probed_text_tokens;
+      if (can_cache_prompt && !enc_dec.miss[k_piece_prompt] && cached_prompt_.tokens > 0) {
+        probed_text_tokens = cached_prompt_.tokens;
+        return probed_text_tokens;
+      }
+      if (can_cache_prompt && enc_dec.miss[k_piece_prompt] && encode_store_) {
+        PromptBlob staged{};
+        const std::string key_hex = Sha256::hex_of(wanted[k_piece_prompt]);
+        std::vector<std::byte> disk_blob;
+        if (encode_store_->load(key_hex, disk_blob) && unpack_prompt_blob(disk_blob, cfg_.text_in_channels, staged)) {
+          log("magi2", "prompt_cache=hit");
+          cached_prompt_ = std::move(staged);
+          encode_track_.commit(k_piece_prompt, wanted[k_piece_prompt]);
+          prompt_cached_on_probe = true;
+          probed_text_tokens = cached_prompt_.tokens;
+          return probed_text_tokens;
+        }
+      }
+      ensure_text_encoder();
+      const TokenizedPrompt tok = tokenize_prompt(*text_enc_->tokenizer(), format_text(raw_prompt));
+      probed_text_tokens = static_cast<int>(tok.ids.size() - std::min(tok.prompt_start, tok.ids.size()));
+      if (need_uncond) {
+        const TokenizedPrompt utok = tokenize_prompt(*text_enc_->tokenizer(), format_text(eff_prompt_neg));
+        probed_uncond_tokens = static_cast<int>(utok.ids.size() - std::min(utok.prompt_start, utok.ids.size()));
+      }
+      return probed_text_tokens;
+    };
 
     const auto probe_win_fit = [&](int cand_t) -> window::Fit {
       const int cand_nv = checked::narrow<int>(checked::mul(
           static_cast<std::size_t>(cand_t),
           checked::mul(static_cast<std::size_t>(lat_h), static_cast<std::size_t>(lat_w))));
       const int cand_na = audio_disabled ? 0 : std::min(n_audio, win_q.audio_ticks(cand_t));
-      constexpr int k_est_text_tokens = 256;
-      const ModalityPerm mp = build_modality_perm(cand_nv, cand_na, k_est_text_tokens, n_ref_audio, n_ref_video);
-      const bool cand_spark = want_spark_any && mp.total_rows >= extras_.attention.min_rows;
-      const std::size_t growth =
-          dit_.workspace_growth_bytes(mp.total_rows, mp.total_rows, mp.sizes, cand_spark, 0, qkv_chunk_rows);
+      const int est_text_tokens = resolve_probe_text_tokens();
+      const ModalityPerm mp = build_modality_perm(cand_nv, cand_na, est_text_tokens, n_ref_audio, n_ref_video);
+      const bool is_windowed_cand = cand_t < lat_t;
+      const ModalityPerm mp_uncond =
+          need_uncond ? build_modality_perm(cand_nv, cand_na, probed_uncond_tokens, 0, 0) : ModalityPerm{};
+      const int cand_max_rows = need_uncond ? std::max(mp.total_rows, mp_uncond.total_rows) : mp.total_rows;
+      const int cand_active_rows = cand_nv + cand_na;
+      const plan::Layout cand_layout = make_plan_layout(mp.total_rows, cand_active_rows);
+      const bool cand_reuse = !is_windowed_cand &&
+                              plan::reuse_max_blocks(reuse_cfg, cand_layout, cfg_.num_layers) > 0 &&
+                              cand_active_rows > 0 && cand_active_rows < mp.total_rows;
+      const std::size_t cand_plan_state_b = cand_reuse ? plan::state_bytes(reuse_cfg, cand_layout, plan_dims) : 0u;
+      const int cand_reuse_tail =
+          (cand_reuse && (n_ref_video > 0 || n_ref_audio > 0)) ? ((mp.total_rows - cand_active_rows) + cand_na) : 0;
+      const bool cand_spark = want_spark_any && cand_max_rows >= extras_.attention.min_rows;
+      std::size_t growth =
+          dit_.workspace_growth_bytes(mp.total_rows, mp.total_rows, mp.sizes, cand_spark, cand_reuse_tail,
+                                      qkv_chunk_rows);
+      if (need_uncond) {
+        growth = std::max(growth, dit_.workspace_growth_bytes(mp_uncond.total_rows, mp_uncond.total_rows,
+                                                              mp_uncond.sizes, cand_spark, 0, qkv_chunk_rows));
+      }
       const std::size_t cand_ve =
           checked::mul(static_cast<std::size_t>(cfg_.video_in_channels), static_cast<std::size_t>(cand_nv));
       const std::size_t cand_ae =
           checked::mul(static_cast<std::size_t>(cand_na), static_cast<std::size_t>(cfg_.audio_in_channels));
-      const std::size_t step_est =
-          checked::add(checked::mul(checked::add(cand_ve, cand_ae), std::size_t(6) * sizeof(float)),
-                       checked::mul(static_cast<std::size_t>(mp.total_rows), sizeof(RopeCoord) + 3u * sizeof(float)));
+      StepArenaSpec cand_spec{};
+      cand_spec.vid_elems = cand_ve;
+      cand_spec.vid_all_elems = checked::mul(static_cast<std::size_t>(cfg_.video_in_channels),
+                                             static_cast<std::size_t>(cand_nv + n_ref_video));
+      cand_spec.aud_elems = cand_ae;
+      cand_spec.aud_all_elems = (is_windowed_cand || n_ref_audio > 0)
+                                    ? checked::mul(static_cast<std::size_t>(cand_na + n_ref_audio),
+                                                   static_cast<std::size_t>(cfg_.audio_in_channels))
+                                    : 0u;
+      cand_spec.v_vid_lat_elems = is_windowed_cand ? cand_ve : 0u;
+      cand_spec.v_aud_lat_elems = is_windowed_cand ? cand_ae : 0u;
+      cand_spec.prefix_aug_vid_elems =
+          (is_windowed_cand && win_sched.seq_steps > 0 && extras_.prefix_noise_aug > 0.0f) ? cand_ve : 0u;
+      cand_spec.text_bf16_elems =
+          checked::mul(static_cast<std::size_t>(est_text_tokens), static_cast<std::size_t>(cfg_.text_in_channels));
+      cand_spec.coords_rows = static_cast<std::size_t>(is_windowed_cand ? cand_max_rows : mp.total_rows);
+      cand_spec.max_total_rows = static_cast<std::size_t>(cand_max_rows);
+      cand_spec.plan_state_bytes = cand_plan_state_b;
+      cand_spec.uncond_text_bf16_elems =
+          need_uncond ? checked::mul(static_cast<std::size_t>(probed_uncond_tokens),
+                                     static_cast<std::size_t>(cfg_.text_in_channels))
+                      : 0u;
+      cand_spec.uncond_rows =
+          need_uncond ? static_cast<std::size_t>(is_windowed_cand ? cand_max_rows : mp_uncond.total_rows) : 0u;
+      cand_spec.mask_vid_elems = (!clean_vid_h.empty() || (is_windowed_cand && win_sched.seq_steps > 0)) ? cand_ve : 0u;
+      cand_spec.init_clean_vid_elems = (!is_windowed_cand && !init_clean_vid_h.empty()) ? cand_ve : 0u;
+      cand_spec.mask_aud_elems =
+          (cand_na > 0 && (!clean_aud_h.empty() || (is_windowed_cand && win_sched.seq_steps > 0))) ? cand_ae : 0u;
+      const std::size_t step_est = plan_step_arena(cand_spec).total_bytes;
       const std::size_t step_growth = vram::sat_sub(step_est, step_arena_.capacity());
       const std::size_t peak =
           checked::add(checked::add(dit_.vram_bytes(), growth), std::max(step_est, step_arena_.capacity()));
@@ -1037,16 +1123,15 @@ class Magi2Pipeline final : public engine::Pipeline {
       }
       const auto vinfo = cuda::try_device_vram_info(device_);
       if (!vinfo.has_value()) return window::Fit{true, peak};
-      constexpr std::size_t k_headroom = std::size_t(512) << 20;
-      const std::size_t need = checked::add(checked::add(growth, step_growth), k_headroom);
+      const std::size_t headroom =
+          vram::startup_floor_bytes(profile_.facts.is_wddm, vinfo->free_bytes, vinfo->total_bytes);
+      const std::size_t need = checked::add(checked::add(growth, step_growth), headroom);
       return window::Fit{need <= vinfo->free_bytes, peak};
     };
 
     const window::Plan win_plan =
         window::plan(win_q, lat_t, n_audio, 0, extras_.window_frames, extras_.window_overlap, probe_win_fit,
                      window::NoFit{});
-    const window::Schedule win_sched =
-        window::resolve_schedule(extras_.window_blend, win_q, eff_steps, has_dub || has_canvas);
     validate_window_compat(extras_, eff_cfg_scale, win_plan, win_sched, eff_steps);
 
     if (win_plan.is_windowed()) {
@@ -1225,7 +1310,7 @@ class Magi2Pipeline final : public engine::Pipeline {
 
     std::vector<__nv_bfloat16> uncond_text_feats_h;
     int l_text_uncond = 0;
-    if (!can_cache_prompt || enc_dec.miss[k_piece_prompt]) {
+    if (!prompt_cached_on_probe && (!can_cache_prompt || enc_dec.miss[k_piece_prompt])) {
       encode_track_.invalidate(k_piece_prompt);
       PromptBlob staged{};
       const std::string key_hex = Sha256::hex_of(wanted[k_piece_prompt]);
@@ -1298,74 +1383,54 @@ class Magi2Pipeline final : public engine::Pipeline {
 
     const int active_rows = n_video + n_audio;
     const plan::Layout plan_layout = make_plan_layout(total_rows, active_rows);
-    const plan::Settings reuse_cfg = reuse_only_settings(extras_.attention);
-    const plan::ModelDims plan_dims{
-        .blocks = cfg_.num_layers,
-        .heads = cfg_.q_heads,
-        .head_dim = cfg_.head_dim,
-        .hidden = cfg_.hidden,
-        .kv_heads = cfg_.kv_heads,
-        .boundary_dim = cfg_.mhc_dim(),
-    };
     const bool want_reuse =
         (plan::reuse_max_blocks(reuse_cfg, plan_layout, cfg_.num_layers) > 0 && active_rows > 0 &&
          active_rows < total_rows);
     const std::size_t plan_state_b = want_reuse ? plan::state_bytes(reuse_cfg, plan_layout, plan_dims) : 0u;
     const int max_total_rows = need_uncond ? std::max(total_rows, mperm_uncond.total_rows) : total_rows;
-    std::size_t off = 0;
-    auto take = [&](std::size_t bytes) -> std::size_t {
-      off = checked::round_up(off, 256u);
-      const std::size_t cur = off;
-      off = checked::add(off, bytes);
-      return cur;
-    };
-    const std::size_t o_vid_lat = take(vid_elems * sizeof(float));
-    const std::size_t o_vid_rows = take(vid_all_elems * sizeof(float));
-    const std::size_t o_v_vid_rows = take(vid_all_elems * sizeof(float));
-    const std::size_t o_aud_lat = take(aud_elems * sizeof(float));
-    const std::size_t o_aud_rows = (n_ref_audio > 0) ? take(aud_all_elems * sizeof(float)) : 0u;
-    const std::size_t o_v_aud_rows = (n_ref_audio > 0) ? take(aud_all_elems * sizeof(float)) : 0u;
-    const std::size_t o_text = take(cached_prompt_.bf16_bits.size() * sizeof(std::uint16_t));
-    const std::size_t o_coords = take(coords_h.size() * sizeof(RopeCoord));
-    const std::size_t o_raw_t = take(static_cast<std::size_t>(max_total_rows) * sizeof(float));
-    const std::size_t o_perm = take(mperm.perm.size() * sizeof(std::int32_t));
-    const std::size_t o_inv_perm = take(mperm.inv_perm.size() * sizeof(std::int32_t));
-    const std::size_t o_plan_state = take(plan_state_b);
-    const std::size_t o_uncond_text = need_uncond ? take(uncond_text_feats_h.size() * sizeof(__nv_bfloat16)) : 0u;
-    const std::size_t o_uncond_coords = need_uncond ? take(coords_uncond_h.size() * sizeof(RopeCoord)) : 0u;
-    const std::size_t o_uncond_perm = need_uncond ? take(mperm_uncond.perm.size() * sizeof(std::int32_t)) : 0u;
-    const std::size_t o_uncond_inv_perm = need_uncond ? take(mperm_uncond.inv_perm.size() * sizeof(std::int32_t)) : 0u;
-    const std::size_t o_clean_vid = !clean_vid_h.empty() ? take(vid_elems * sizeof(float)) : 0u;
-    const std::size_t o_mask_vid = !mask_vid_h.empty() ? take(vid_elems * sizeof(float)) : 0u;
-    const std::size_t o_init_clean_vid = !init_clean_vid_h.empty() ? take(vid_elems * sizeof(float)) : 0u;
-    const std::size_t o_clean_aud = !clean_aud_h.empty() ? take(aud_elems * sizeof(float)) : 0u;
-    const std::size_t o_mask_aud = !mask_aud_h.empty() ? take(aud_elems * sizeof(float)) : 0u;
+    StepArenaSpec step_spec{};
+    step_spec.vid_elems = vid_elems;
+    step_spec.vid_all_elems = vid_all_elems;
+    step_spec.aud_elems = aud_elems;
+    step_spec.aud_all_elems = (n_ref_audio > 0) ? aud_all_elems : 0u;
+    step_spec.text_bf16_elems = cached_prompt_.bf16_bits.size();
+    step_spec.coords_rows = coords_h.size();
+    step_spec.max_total_rows = static_cast<std::size_t>(max_total_rows);
+    step_spec.plan_state_bytes = plan_state_b;
+    step_spec.uncond_text_bf16_elems = need_uncond ? uncond_text_feats_h.size() : 0u;
+    step_spec.uncond_rows = need_uncond ? coords_uncond_h.size() : 0u;
+    step_spec.mask_vid_elems = !clean_vid_h.empty() ? vid_elems : 0u;
+    step_spec.init_clean_vid_elems = !init_clean_vid_h.empty() ? vid_elems : 0u;
+    step_spec.mask_aud_elems = !clean_aud_h.empty() ? aud_elems : 0u;
+    const StepArenaLayout lay = plan_step_arena(step_spec);
     if (plan_resources_.cache) plan::sync(plan_resources_);
-    step_arena_.ensure(checked::round_up(off, 256u));
+    step_arena_.ensure(lay.total_bytes);
 
-    auto* d_vid_lat = reinterpret_cast<float*>(step_arena_.at(o_vid_lat));
-    auto* d_vid_rows = reinterpret_cast<float*>(step_arena_.at(o_vid_rows));
-    auto* d_v_vid_rows = reinterpret_cast<float*>(step_arena_.at(o_v_vid_rows));
-    auto* d_aud_lat = aud_elems > 0u ? reinterpret_cast<float*>(step_arena_.at(o_aud_lat)) : nullptr;
-    auto* d_aud_rows = (n_ref_audio > 0) ? reinterpret_cast<float*>(step_arena_.at(o_aud_rows)) : nullptr;
-    auto* d_v_aud_rows = (n_ref_audio > 0) ? reinterpret_cast<float*>(step_arena_.at(o_v_aud_rows)) : nullptr;
-    auto* d_text = reinterpret_cast<__nv_bfloat16*>(step_arena_.at(o_text));
-    auto* d_coords = reinterpret_cast<float*>(step_arena_.at(o_coords));
-    auto* d_raw_t = reinterpret_cast<float*>(step_arena_.at(o_raw_t));
-    auto* d_perm = reinterpret_cast<std::int32_t*>(step_arena_.at(o_perm));
-    auto* d_inv_perm = reinterpret_cast<std::int32_t*>(step_arena_.at(o_inv_perm));
-    void* d_plan_state = (plan_state_b > 0u) ? step_arena_.at(o_plan_state) : nullptr;
-    auto* d_uncond_text =
-        (need_uncond && !uncond_text_feats_h.empty()) ? reinterpret_cast<__nv_bfloat16*>(step_arena_.at(o_uncond_text)) : nullptr;
-    auto* d_uncond_coords = need_uncond ? reinterpret_cast<float*>(step_arena_.at(o_uncond_coords)) : nullptr;
-    auto* d_uncond_perm = need_uncond ? reinterpret_cast<std::int32_t*>(step_arena_.at(o_uncond_perm)) : nullptr;
-    auto* d_uncond_inv_perm = need_uncond ? reinterpret_cast<std::int32_t*>(step_arena_.at(o_uncond_inv_perm)) : nullptr;
-    auto* d_clean_vid = !clean_vid_h.empty() ? reinterpret_cast<float*>(step_arena_.at(o_clean_vid)) : nullptr;
-    auto* d_mask_vid = !mask_vid_h.empty() ? reinterpret_cast<float*>(step_arena_.at(o_mask_vid)) : nullptr;
+    auto* d_vid_lat = reinterpret_cast<float*>(step_arena_.at(lay.vid_lat));
+    auto* d_vid_rows = reinterpret_cast<float*>(step_arena_.at(lay.vid_rows));
+    auto* d_v_vid_rows = reinterpret_cast<float*>(step_arena_.at(lay.v_vid_rows));
+    auto* d_aud_lat = aud_elems > 0u ? reinterpret_cast<float*>(step_arena_.at(lay.aud_lat)) : nullptr;
+    auto* d_aud_rows = (n_ref_audio > 0) ? reinterpret_cast<float*>(step_arena_.at(lay.aud_rows)) : nullptr;
+    auto* d_v_aud_rows = (n_ref_audio > 0) ? reinterpret_cast<float*>(step_arena_.at(lay.v_aud_rows)) : nullptr;
+    auto* d_text = reinterpret_cast<__nv_bfloat16*>(step_arena_.at(lay.text));
+    auto* d_coords = reinterpret_cast<float*>(step_arena_.at(lay.coords));
+    auto* d_raw_t = reinterpret_cast<float*>(step_arena_.at(lay.raw_t));
+    auto* d_perm = reinterpret_cast<std::int32_t*>(step_arena_.at(lay.perm));
+    auto* d_inv_perm = reinterpret_cast<std::int32_t*>(step_arena_.at(lay.inv_perm));
+    void* d_plan_state = (plan_state_b > 0u) ? step_arena_.at(lay.plan_state) : nullptr;
+    auto* d_uncond_text = (need_uncond && !uncond_text_feats_h.empty())
+                              ? reinterpret_cast<__nv_bfloat16*>(step_arena_.at(lay.uncond_text))
+                              : nullptr;
+    auto* d_uncond_coords = need_uncond ? reinterpret_cast<float*>(step_arena_.at(lay.uncond_coords)) : nullptr;
+    auto* d_uncond_perm = need_uncond ? reinterpret_cast<std::int32_t*>(step_arena_.at(lay.uncond_perm)) : nullptr;
+    auto* d_uncond_inv_perm =
+        need_uncond ? reinterpret_cast<std::int32_t*>(step_arena_.at(lay.uncond_inv_perm)) : nullptr;
+    auto* d_clean_vid = !clean_vid_h.empty() ? reinterpret_cast<float*>(step_arena_.at(lay.clean_vid)) : nullptr;
+    auto* d_mask_vid = !mask_vid_h.empty() ? reinterpret_cast<float*>(step_arena_.at(lay.mask_vid)) : nullptr;
     auto* d_init_clean_vid =
-        !init_clean_vid_h.empty() ? reinterpret_cast<float*>(step_arena_.at(o_init_clean_vid)) : nullptr;
-    auto* d_clean_aud = !clean_aud_h.empty() ? reinterpret_cast<float*>(step_arena_.at(o_clean_aud)) : nullptr;
-    auto* d_mask_aud = !mask_aud_h.empty() ? reinterpret_cast<float*>(step_arena_.at(o_mask_aud)) : nullptr;
+        !init_clean_vid_h.empty() ? reinterpret_cast<float*>(step_arena_.at(lay.init_clean_vid)) : nullptr;
+    auto* d_clean_aud = !clean_aud_h.empty() ? reinterpret_cast<float*>(step_arena_.at(lay.clean_aud)) : nullptr;
+    auto* d_mask_aud = !mask_aud_h.empty() ? reinterpret_cast<float*>(step_arena_.at(lay.mask_aud)) : nullptr;
 
     PinnedUploader stage("magi2_step_stage");
     stage.upload(d_vid_lat, init_vid_h.data(), vid_elems * sizeof(float), stream);

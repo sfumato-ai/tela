@@ -272,67 +272,50 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
     }
   }
 
-  std::size_t off = 0;
-  auto take = [&](std::size_t bytes) -> std::size_t {
-    off = checked::round_up(off, 256u);
-    const std::size_t cur = off;
-    off = checked::add(off, bytes);
-    return cur;
-  };
-  const std::size_t o_vid_lat = take(win_v_elems * sizeof(float));
-  const std::size_t o_vid_eval = need_prefix_aug ? take(win_v_elems * sizeof(float)) : 0u;
-  const std::size_t o_noise_vid = need_prefix_aug ? take(win_v_elems * sizeof(float)) : 0u;
-  const std::size_t o_carry_mask_vid = need_prefix_aug ? take(win_v_elems * sizeof(float)) : 0u;
-  const std::size_t o_vid_rows = take(max_vid_all_elems * sizeof(float));
-  const std::size_t o_v_vid_rows = take(max_vid_all_elems * sizeof(float));
-  const std::size_t o_v_vid_lat = take(win_v_elems * sizeof(float));
-  const std::size_t o_aud_lat = take(win_a_elems * sizeof(float));
-  const std::size_t o_aud_rows = take(max_aud_all_elems * sizeof(float));
-  const std::size_t o_v_aud_rows = take(max_aud_all_elems * sizeof(float));
-  const std::size_t o_v_aud_lat = take(win_a_elems * sizeof(float));
-  const std::size_t o_text = take(max_text_elems * sizeof(__nv_bfloat16));
-  const std::size_t o_coords = take(static_cast<std::size_t>(max_total_rows) * sizeof(RopeCoord));
-  const std::size_t o_raw_t = take(static_cast<std::size_t>(max_total_rows) * sizeof(float));
-  const std::size_t o_perm = take(static_cast<std::size_t>(max_total_rows) * sizeof(std::int32_t));
-  const std::size_t o_inv_perm = take(static_cast<std::size_t>(max_total_rows) * sizeof(std::int32_t));
-  const std::size_t o_uncond_text = need_uncond ? take(max_uncond_text_elems * sizeof(__nv_bfloat16)) : 0u;
-  const std::size_t o_uncond_coords =
-      need_uncond ? take(static_cast<std::size_t>(max_total_rows) * sizeof(RopeCoord)) : 0u;
-  const std::size_t o_uncond_perm =
-      need_uncond ? take(static_cast<std::size_t>(max_total_rows) * sizeof(std::int32_t)) : 0u;
-  const std::size_t o_uncond_inv_perm =
-      need_uncond ? take(static_cast<std::size_t>(max_total_rows) * sizeof(std::int32_t)) : 0u;
-  const std::size_t o_clean_vid = need_v_mask_buf ? take(win_v_elems * sizeof(float)) : 0u;
-  const std::size_t o_mask_vid = need_v_mask_buf ? take(win_v_elems * sizeof(float)) : 0u;
-  const std::size_t o_clean_aud = need_a_mask_buf ? take(win_a_elems * sizeof(float)) : 0u;
-  const std::size_t o_mask_aud = need_a_mask_buf ? take(win_a_elems * sizeof(float)) : 0u;
-  step_arena.ensure(checked::round_up(off, 256u));
+  StepArenaSpec arena_spec{};
+  arena_spec.vid_elems = win_v_elems;
+  arena_spec.vid_all_elems = max_vid_all_elems;
+  arena_spec.aud_elems = win_a_elems;
+  arena_spec.aud_all_elems = max_aud_all_elems;
+  arena_spec.v_vid_lat_elems = win_v_elems;
+  arena_spec.v_aud_lat_elems = win_a_elems;
+  arena_spec.prefix_aug_vid_elems = need_prefix_aug ? win_v_elems : 0u;
+  arena_spec.text_bf16_elems = max_text_elems;
+  arena_spec.coords_rows = static_cast<std::size_t>(max_total_rows);
+  arena_spec.max_total_rows = static_cast<std::size_t>(max_total_rows);
+  arena_spec.uncond_text_bf16_elems = need_uncond ? max_uncond_text_elems : 0u;
+  arena_spec.uncond_rows = need_uncond ? static_cast<std::size_t>(max_total_rows) : 0u;
+  arena_spec.mask_vid_elems = need_v_mask_buf ? win_v_elems : 0u;
+  arena_spec.mask_aud_elems = need_a_mask_buf ? win_a_elems : 0u;
+  const StepArenaLayout lay = plan_step_arena(arena_spec);
+  step_arena.ensure(lay.total_bytes);
 
-  auto* d_vid_lat = reinterpret_cast<float*>(step_arena.at(o_vid_lat));
-  auto* d_vid_eval = need_prefix_aug ? reinterpret_cast<float*>(step_arena.at(o_vid_eval)) : nullptr;
-  auto* d_noise_vid = need_prefix_aug ? reinterpret_cast<float*>(step_arena.at(o_noise_vid)) : nullptr;
-  auto* d_carry_mask_vid = need_prefix_aug ? reinterpret_cast<float*>(step_arena.at(o_carry_mask_vid)) : nullptr;
-  auto* d_vid_rows = reinterpret_cast<float*>(step_arena.at(o_vid_rows));
-  auto* d_v_vid_rows = reinterpret_cast<float*>(step_arena.at(o_v_vid_rows));
-  auto* d_v_vid_lat = reinterpret_cast<float*>(step_arena.at(o_v_vid_lat));
-  auto* d_aud_lat = win_a_elems > 0u ? reinterpret_cast<float*>(step_arena.at(o_aud_lat)) : nullptr;
-  auto* d_aud_rows = max_aud_all_elems > 0u ? reinterpret_cast<float*>(step_arena.at(o_aud_rows)) : nullptr;
-  auto* d_v_aud_rows = max_aud_all_elems > 0u ? reinterpret_cast<float*>(step_arena.at(o_v_aud_rows)) : nullptr;
-  auto* d_v_aud_lat = win_a_elems > 0u ? reinterpret_cast<float*>(step_arena.at(o_v_aud_lat)) : nullptr;
-  auto* d_text = max_text_elems > 0u ? reinterpret_cast<__nv_bfloat16*>(step_arena.at(o_text)) : nullptr;
-  auto* d_coords = reinterpret_cast<float*>(step_arena.at(o_coords));
-  auto* d_raw_t = reinterpret_cast<float*>(step_arena.at(o_raw_t));
-  auto* d_perm = reinterpret_cast<std::int32_t*>(step_arena.at(o_perm));
-  auto* d_inv_perm = reinterpret_cast<std::int32_t*>(step_arena.at(o_inv_perm));
-  auto* d_uncond_text =
-      (need_uncond && max_uncond_text_elems > 0u) ? reinterpret_cast<__nv_bfloat16*>(step_arena.at(o_uncond_text)) : nullptr;
-  auto* d_uncond_coords = need_uncond ? reinterpret_cast<float*>(step_arena.at(o_uncond_coords)) : nullptr;
-  auto* d_uncond_perm = need_uncond ? reinterpret_cast<std::int32_t*>(step_arena.at(o_uncond_perm)) : nullptr;
-  auto* d_uncond_inv_perm = need_uncond ? reinterpret_cast<std::int32_t*>(step_arena.at(o_uncond_inv_perm)) : nullptr;
-  auto* d_clean_vid = need_v_mask_buf ? reinterpret_cast<float*>(step_arena.at(o_clean_vid)) : nullptr;
-  auto* d_mask_vid = need_v_mask_buf ? reinterpret_cast<float*>(step_arena.at(o_mask_vid)) : nullptr;
-  auto* d_clean_aud = need_a_mask_buf ? reinterpret_cast<float*>(step_arena.at(o_clean_aud)) : nullptr;
-  auto* d_mask_aud = need_a_mask_buf ? reinterpret_cast<float*>(step_arena.at(o_mask_aud)) : nullptr;
+  auto* d_vid_lat = reinterpret_cast<float*>(step_arena.at(lay.vid_lat));
+  auto* d_vid_eval = need_prefix_aug ? reinterpret_cast<float*>(step_arena.at(lay.vid_eval)) : nullptr;
+  auto* d_noise_vid = need_prefix_aug ? reinterpret_cast<float*>(step_arena.at(lay.noise_vid)) : nullptr;
+  auto* d_carry_mask_vid = need_prefix_aug ? reinterpret_cast<float*>(step_arena.at(lay.carry_mask_vid)) : nullptr;
+  auto* d_vid_rows = reinterpret_cast<float*>(step_arena.at(lay.vid_rows));
+  auto* d_v_vid_rows = reinterpret_cast<float*>(step_arena.at(lay.v_vid_rows));
+  auto* d_v_vid_lat = reinterpret_cast<float*>(step_arena.at(lay.v_vid_lat));
+  auto* d_aud_lat = win_a_elems > 0u ? reinterpret_cast<float*>(step_arena.at(lay.aud_lat)) : nullptr;
+  auto* d_aud_rows = max_aud_all_elems > 0u ? reinterpret_cast<float*>(step_arena.at(lay.aud_rows)) : nullptr;
+  auto* d_v_aud_rows = max_aud_all_elems > 0u ? reinterpret_cast<float*>(step_arena.at(lay.v_aud_rows)) : nullptr;
+  auto* d_v_aud_lat = win_a_elems > 0u ? reinterpret_cast<float*>(step_arena.at(lay.v_aud_lat)) : nullptr;
+  auto* d_text = max_text_elems > 0u ? reinterpret_cast<__nv_bfloat16*>(step_arena.at(lay.text)) : nullptr;
+  auto* d_coords = reinterpret_cast<float*>(step_arena.at(lay.coords));
+  auto* d_raw_t = reinterpret_cast<float*>(step_arena.at(lay.raw_t));
+  auto* d_perm = reinterpret_cast<std::int32_t*>(step_arena.at(lay.perm));
+  auto* d_inv_perm = reinterpret_cast<std::int32_t*>(step_arena.at(lay.inv_perm));
+  auto* d_uncond_text = (need_uncond && max_uncond_text_elems > 0u)
+                            ? reinterpret_cast<__nv_bfloat16*>(step_arena.at(lay.uncond_text))
+                            : nullptr;
+  auto* d_uncond_coords = need_uncond ? reinterpret_cast<float*>(step_arena.at(lay.uncond_coords)) : nullptr;
+  auto* d_uncond_perm = need_uncond ? reinterpret_cast<std::int32_t*>(step_arena.at(lay.uncond_perm)) : nullptr;
+  auto* d_uncond_inv_perm = need_uncond ? reinterpret_cast<std::int32_t*>(step_arena.at(lay.uncond_inv_perm)) : nullptr;
+  auto* d_clean_vid = need_v_mask_buf ? reinterpret_cast<float*>(step_arena.at(lay.clean_vid)) : nullptr;
+  auto* d_mask_vid = need_v_mask_buf ? reinterpret_cast<float*>(step_arena.at(lay.mask_vid)) : nullptr;
+  auto* d_clean_aud = need_a_mask_buf ? reinterpret_cast<float*>(step_arena.at(lay.clean_aud)) : nullptr;
+  auto* d_mask_aud = need_a_mask_buf ? reinterpret_cast<float*>(step_arena.at(lay.mask_aud)) : nullptr;
 
   const bool want_spark_any =
       (req.attention.variant == plan::Variant::spark && req.attention.topk > 0.0f && req.attention.topk < 1.0f);

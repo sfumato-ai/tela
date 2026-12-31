@@ -39,12 +39,11 @@ void test_window_quantum() {
     const window::Quantum q = window_quantum(fps);
     require(q.base_tokens == 1 && q.stride_tokens == 1, "magi2 quantum tokens");
     require(q.base_frames == 1 && q.stride_frames == 4, "magi2 quantum 4x frames");
-    require(q.tail_frames == (fps == 25.0 ? 1 : 0), "magi2 quantum tail_frames");
+    require(q.tail_frames == tail_frames(fps), "magi2 quantum tail_frames matches schedule.h");
     require(q.min_window_tokens == 9, "magi2 min_window_tokens == 9");
     require(q.ceil_audio_ticks, "magi2 ceil_audio_ticks == true");
     require(q.default_stride == nullptr, "magi2 default_stride == nullptr");
-    require(q.auto_candidates.size() == 6u && q.auto_candidates[0] == 32 && q.auto_candidates[5] == 9,
-            "magi2 auto_candidates");
+    require(q.auto_candidates.empty(), "magi2 auto candidates derived dynamically from quantum");
 
     for (int t = 1; t <= 40; ++t) {
       require(q.pixel_frames(t) == 1 + 4 * (t - 1), "pixel_frames == 4*(t-1)+1");
@@ -74,7 +73,20 @@ void test_window_quantum() {
   const auto tight_fit = [](int cand_t) -> window::Fit { return {cand_t <= 13, static_cast<std::size_t>(cand_t) << 20}; };
   const window::Plan auto_p = window::plan(q25, 28, q25.audio_ticks(28), 0, 0, 0, tight_fit, tight_fit);
   require(auto_p.auto_windowed && auto_p.window_t == 13 && auto_p.is_windowed(),
-          "auto_candidates picks largest fitting candidate (13)");
+          "derived auto window picks largest fitting candidate (13)");
+
+  for (int limit : {63, 49, 41}) {
+    const auto cap_fit = [limit](int cand_t) -> window::Fit {
+      return {cand_t <= limit, static_cast<std::size_t>(cand_t) << 20};
+    };
+    const window::Plan p25 = window::plan(q25, 80, q25.audio_ticks(80), 0, 0, 0, cap_fit, cap_fit);
+    require(p25.auto_windowed && p25.window_t == limit && p25.is_windowed(),
+            "derived auto window covers 25fps sizes without hardcoded ladder cliffs");
+  }
+  const auto none_fit = [](int cand_t) -> window::Fit { return {false, static_cast<std::size_t>(cand_t) << 20}; };
+  const window::Plan floor_p = window::plan(q25, 28, q25.audio_ticks(28), 0, 0, 0, none_fit, none_fit);
+  require(floor_p.auto_windowed && floor_p.window_t == q25.min_window_tokens,
+          "derived auto window falls back to min_window_tokens when nothing fits");
 
   expect_validation_error([] { (void)window_quantum(0.0); }, "fps == 0");
   expect_validation_error([] { (void)window_quantum(-25.0); }, "fps < 0");
@@ -281,17 +293,20 @@ void test_rope_non_collision() {
 }
 
 void test_stitch_segments_oracle() {
-  auto make_seg = [](int t, int h, int w, int a_t, float base_v, float base_a) {
+  auto make_seg = [](int t, int h, int w, int a_t, float base_v, float base_a, int v_ch = 48, int a_ch = 64) {
     LatentSegment s{};
+    s.video_channels = v_ch;
     s.t = t;
     s.h = h;
     s.w = w;
+    s.audio_channels = a_t > 0 ? a_ch : 0;
     s.audio_t = a_t;
-    s.video.resize(std::size_t(48) * std::size_t(t) * std::size_t(h) * std::size_t(w));
+    s.video.resize(static_cast<std::size_t>(v_ch) * static_cast<std::size_t>(t) * static_cast<std::size_t>(h) *
+                   static_cast<std::size_t>(w));
     for (std::size_t i = 0; i < s.video.size(); ++i) {
       s.video[i] = base_v + static_cast<float>(i % 17) * 0.05f;
     }
-    s.audio.resize(std::size_t(a_t) * 64u);
+    s.audio.resize(static_cast<std::size_t>(a_t) * static_cast<std::size_t>(a_ch));
     for (std::size_t i = 0; i < s.audio.size(); ++i) {
       s.audio[i] = base_a + static_cast<float>(i % 13) * 0.03f;
     }
@@ -379,6 +394,58 @@ void test_stitch_segments_oracle() {
     const std::array<LatentSegment, 2> mm = {s0, silent};
     expect_validation_error([&] { (void)stitch_segments(mm, {}, 25.0); }, "audio/silent mismatch rejected");
   }
+  {
+    const LatentSegment c0 = make_seg(10, 2, 2, 80, 1.0f, 0.5f, 16, 32);
+    const LatentSegment c1 = make_seg(10, 2, 2, 80, 2.0f, 1.5f, 16, 32);
+    const std::array<LatentSegment, 2> custom_pair = {c0, c1};
+    const std::array<int, 1> ov4 = {4};
+    const StitchedLatents r = stitch_segments(custom_pair, ov4, 25.0);
+    require(r.data.video_channels == 16 && r.data.audio_channels == 32 && r.data.t == 16,
+            "stitch_segments honors non-default latent channel counts");
+    const std::array<LatentSegment, 2> ch_mm = {s0, c0};
+    expect_validation_error([&] { (void)stitch_segments(ch_mm, {}, 25.0); }, "video channel mismatch rejected");
+  }
+}
+
+void test_step_arena_layout() {
+  StepArenaSpec spec{};
+  spec.vid_elems = 48u * 9u * 4u;
+  spec.vid_all_elems = 48u * 12u * 4u;
+  spec.aud_elems = 64u * 70u;
+  spec.aud_all_elems = 64u * 80u;
+  spec.v_vid_lat_elems = spec.vid_elems;
+  spec.v_aud_lat_elems = spec.aud_elems;
+  spec.prefix_aug_vid_elems = spec.vid_elems;
+  spec.text_bf16_elems = 128u * 5120u;
+  spec.coords_rows = 200u;
+  spec.max_total_rows = 200u;
+  spec.plan_state_bytes = 4096u;
+  spec.uncond_text_bf16_elems = 32u * 5120u;
+  spec.uncond_rows = 150u;
+  spec.mask_vid_elems = spec.vid_elems;
+  spec.init_clean_vid_elems = spec.vid_elems;
+  spec.mask_aud_elems = spec.aud_elems;
+
+  const StepArenaLayout lay = plan_step_arena(spec);
+  require(lay.total_bytes > 0u && (lay.total_bytes % 256u) == 0u, "step arena total_bytes 256B aligned");
+  const std::array<std::size_t, 26> offs = {
+      lay.vid_lat,         lay.vid_eval,    lay.noise_vid,     lay.carry_mask_vid, lay.vid_rows,
+      lay.v_vid_rows,      lay.v_vid_lat,   lay.aud_lat,       lay.aud_rows,       lay.v_aud_rows,
+      lay.v_aud_lat,       lay.text,        lay.coords,        lay.raw_t,          lay.perm,
+      lay.inv_perm,        lay.plan_state,  lay.uncond_text,   lay.uncond_coords,  lay.uncond_perm,
+      lay.uncond_inv_perm, lay.clean_vid,   lay.mask_vid,      lay.init_clean_vid, lay.clean_aud,
+      lay.mask_aud,
+  };
+  for (std::size_t i = 0; i < offs.size(); ++i) {
+    require((offs[i] % 256u) == 0u, "step arena slot 256B aligned");
+    if (i > 0u) require(offs[i] > offs[i - 1u], "non-zero step arena slots strictly non-overlapping");
+  }
+  require(offs.back() + spec.mask_aud_elems * sizeof(float) <= lay.total_bytes, "step arena fits final slot");
+
+  StepArenaSpec small_spec = spec;
+  small_spec.text_bf16_elems = 1024u * 5120u;
+  const StepArenaLayout big_lay = plan_step_arena(small_spec);
+  require(big_lay.total_bytes > lay.total_bytes, "step arena grows monotonically with prompt length");
 }
 
 }  // namespace
@@ -390,5 +457,6 @@ int main() {
     test_split_json_timeline();
     test_rope_non_collision();
     test_stitch_segments_oracle();
+    test_step_arena_layout();
   });
 }

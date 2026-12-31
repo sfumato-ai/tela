@@ -220,12 +220,32 @@ Plan plan(const Quantum& quantum, int total_video_t, int total_audio_t, int tota
   }
 
   int win_t = quantum.min_window_tokens;
-  for (const int candidate : quantum.auto_candidates) {
-    if (candidate >= total_video_t || candidate < quantum.min_window_tokens) continue;
-    const Fit candidate_fit = has_bare ? invoke(bare_fit_fn, candidate) : invoke(fit_fn, candidate);
-    if (candidate_fit.fits) {
-      win_t = candidate;
-      break;
+  if (!quantum.auto_candidates.empty()) {
+    for (const int candidate : quantum.auto_candidates) {
+      if (candidate >= total_video_t || candidate < quantum.min_window_tokens) continue;
+      const Fit candidate_fit = has_bare ? invoke(bare_fit_fn, candidate) : invoke(fit_fn, candidate);
+      if (candidate_fit.fits) {
+        win_t = candidate;
+        break;
+      }
+    }
+  } else if (total_video_t > quantum.min_window_tokens) {
+    const std::int64_t k_lo =
+        static_cast<std::int64_t>(quantum.min_window_tokens - quantum.base_tokens) / quantum.stride_tokens;
+    const std::int64_t k_hi =
+        static_cast<std::int64_t>(total_video_t - 1 - quantum.base_tokens) / quantum.stride_tokens;
+    std::int64_t lo = k_lo;
+    std::int64_t hi = k_hi;
+    while (lo <= hi) {
+      const std::int64_t mid = lo + (hi - lo) / 2;
+      const int candidate = static_cast<int>(quantum.base_tokens + mid * quantum.stride_tokens);
+      const Fit candidate_fit = has_bare ? invoke(bare_fit_fn, candidate) : invoke(fit_fn, candidate);
+      if (candidate_fit.fits) {
+        win_t = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
   }
   return plan_fixed(quantum, total_video_t, total_audio_t, total_ref_audio_t, win_t, window_overlap, true, false,
