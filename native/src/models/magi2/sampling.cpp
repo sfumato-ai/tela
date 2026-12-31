@@ -260,6 +260,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   bool sc_have_prev2 = false;
   bool sc_have_metric = false;
   bool sc_pending_metric = false;
+  bool sc_pending_finite = false;
   int sc_consec_skips = 0;
   float sc_last_v_l1 = 0.0f;
   float sc_last_a_l1 = 0.0f;
@@ -321,18 +322,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
         CUDA_CHECK(cudaMemsetAsync(sc_bad_dev, 0, sizeof(std::int32_t), stream));
         tela::magi2::ops::check_all_finite_f32(d_x0_v, vid_elems, sc_bad_dev, stream);
         if (aud_elems > 0u) tela::magi2::ops::check_all_finite_f32(d_x0_a, aud_elems, sc_bad_dev, stream);
-        std::int32_t bad_flag = 0;
-        if (sc_stage_pin && sc_stage_pin->data() != nullptr) {
-          CUDA_CHECK(cudaMemcpyAsync(sc_stage_pin->data(), sc_bad_dev, sizeof(std::int32_t), cudaMemcpyDeviceToHost,
-                                     stream));
-          gpu::sync_download(stream);
-          std::memcpy(&bad_flag, sc_stage_pin->data(), sizeof(std::int32_t));
-        } else {
-          CUDA_CHECK(cudaMemcpyAsync(&bad_flag, sc_bad_dev, sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
-          gpu::sync_download(stream);
-        }
-        TELA_CHECK(bad_flag == 0,
-                   "magi2 sampler: non-finite x0 before step_cache update at step " + std::to_string(step));
+        sc_pending_finite = true;
         if (sc_have_prev) {
           plan::rel_l1_accum_gpu(d_x0_v, sc_prev_v, vid_elems, sc_sums_dev, stream);
           if (sc_check_audio) {
@@ -406,20 +396,33 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
       hist_len = std::min(hist_len + 1, hist_count);
     }
 
-    if (sc_pending_metric) {
+    if (sc_pending_metric || sc_pending_finite) {
+      constexpr std::size_t k_bad_pin_off = 4u * sizeof(double);
       const std::size_t sc_bytes = (sc_check_audio ? 4u : 2u) * sizeof(double);
-      if (sc_stage_pin && sc_stage_pin->data() != nullptr) {
-        CUDA_CHECK(cudaMemcpyAsync(sc_stage_pin->data(), sc_sums_dev, sc_bytes, cudaMemcpyDeviceToHost, stream));
-        gpu::sync_download(stream);
-        std::memcpy(sc_h_sums, sc_stage_pin->data(), sc_bytes);
-      } else {
-        CUDA_CHECK(cudaMemcpyAsync(sc_h_sums, sc_sums_dev, sc_bytes, cudaMemcpyDeviceToHost, stream));
-        gpu::sync_download(stream);
+      std::int32_t bad_flag = 0;
+      std::byte* pin_base = (sc_stage_pin && sc_stage_pin->data() != nullptr) ? sc_stage_pin->data() : nullptr;
+      if (sc_pending_metric) {
+        void* dst = pin_base ? static_cast<void*>(pin_base) : static_cast<void*>(sc_h_sums);
+        CUDA_CHECK(cudaMemcpyAsync(dst, sc_sums_dev, sc_bytes, cudaMemcpyDeviceToHost, stream));
       }
-      sc_last_v_l1 = static_cast<float>(sc_h_sums[0] / (sc_h_sums[1] + 1e-8));
-      if (sc_check_audio) sc_last_a_l1 = static_cast<float>(sc_h_sums[2] / (sc_h_sums[3] + 1e-8));
-      sc_have_metric = true;
-      sc_pending_metric = false;
+      if (sc_pending_finite) {
+        void* dst = pin_base ? static_cast<void*>(pin_base + k_bad_pin_off) : static_cast<void*>(&bad_flag);
+        CUDA_CHECK(cudaMemcpyAsync(dst, sc_bad_dev, sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
+      }
+      gpu::sync_download(stream);
+      if (sc_pending_finite) {
+        if (pin_base != nullptr) std::memcpy(&bad_flag, pin_base + k_bad_pin_off, sizeof(std::int32_t));
+        sc_pending_finite = false;
+        TELA_CHECK(bad_flag == 0,
+                   "magi2 sampler: non-finite x0 before step_cache update at step " + std::to_string(step));
+      }
+      if (sc_pending_metric) {
+        if (pin_base != nullptr) std::memcpy(sc_h_sums, pin_base, sc_bytes);
+        sc_last_v_l1 = static_cast<float>(sc_h_sums[0] / (sc_h_sums[1] + 1e-8));
+        if (sc_check_audio) sc_last_a_l1 = static_cast<float>(sc_h_sums[2] / (sc_h_sums[3] + 1e-8));
+        sc_have_metric = true;
+        sc_pending_metric = false;
+      }
     } else if (on_step || req.observer != nullptr) {
       gpu::sync_setup(stream);
     }

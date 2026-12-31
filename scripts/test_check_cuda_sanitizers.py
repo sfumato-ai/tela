@@ -130,6 +130,20 @@ class CheckCudaSanitizersTest(unittest.TestCase):
         cmd_dup = mod.build_sanitizer_cmd("/fake/compute-sanitizer", already_fast, "memcheck", False)
         self.assertEqual(cmd_dup.count("--fast"), 1)
 
+        # Auto initcheck scoping: custom kernels use "all", CUTLASS Sm80 allowlist uses "global".
+        cutlass_test = mod.DiscoveredTest(
+            name="kernels_linear_matrix",
+            command=("/build/test_kernels_linear_matrix",),
+            tier="kernel",
+            is_fast=True,
+        )
+        ic_custom = mod.build_sanitizer_cmd("/fake/compute-sanitizer", fast_test, "initcheck", False)
+        self.assertEqual(ic_custom[ic_custom.index("--initcheck-address-space") + 1], "all")
+        ic_cutlass = mod.build_sanitizer_cmd("/fake/compute-sanitizer", cutlass_test, "initcheck", False)
+        self.assertEqual(ic_cutlass[ic_cutlass.index("--initcheck-address-space") + 1], "global")
+        ic_override = mod.build_sanitizer_cmd("/fake/compute-sanitizer", cutlass_test, "initcheck", False, "all")
+        self.assertEqual(ic_override[ic_override.index("--initcheck-address-space") + 1], "all")
+
     def test_tiered_tools_fast_propagation_and_zero_skip_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -209,7 +223,14 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                         self.assertEqual(c[c.index("--leak-check") + 1], "no")
                     if "initcheck" in c:
                         self.assertIn("--initcheck-address-space", c)
-                        self.assertEqual(c[c.index("--initcheck-address-space") + 1], "global")
+                        self.assertEqual(c[c.index("--initcheck-address-space") + 1], "all")
+
+                json_path = root / "receipt.json"
+                seen_cmds.clear()
+                rc_json = mod.main(["--build", str(root), "--filter", "^kern_one$", "--tools", "initcheck", "--json", str(json_path)])
+                self.assertEqual(rc_json, 0)
+                doc = json.loads(json_path.read_text(encoding="utf-8"))
+                self.assertEqual(doc["initcheck_space"], "auto")
 
                 seen_cmds.clear()
                 rc_pos = mod.main([str(root), "--filter", "^kern_one$", "--tools", "racecheck"])

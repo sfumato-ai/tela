@@ -555,12 +555,23 @@ int run_prime_shape_matrix(const gpu::Facts& facts, bool fast, cudaStream_t stre
           linear::multiply(linear::Format::nvfp4, path, c, w, y_d.ptr, stream);
           CUDA_CHECK(cudaStreamSynchronize(stream));
           const auto got = y_d.download(stream);
+          if (zero_case) check_zero_rows_exact(got, s.m, s.n, "nvfp4 " + stag);
+          double num = 0.0, den = 0.0;
           for (int r : rows) {
             for (int col = 0; col < s.n; ++col) {
-              require(std::isfinite(__bfloat162float(got[sz(r, s.n) + sz(col)])), "nvfp4 non-finite " + stag);
+              double acc = 0.0;
+              for (int i = 0; i < s.k; ++i) {
+                acc += double(__bfloat162float(x_h[sz(r, s.k) + sz(i)])) * double(w_f32[sz(col, s.k) + sz(i)]);
+              }
+              const double g = double(__bfloat162float(got[sz(r, s.n) + sz(col)]));
+              require(std::isfinite(g), "nvfp4 non-finite " + stag);
+              num += (g - acc) * (g - acc);
+              den += acc * acc;
             }
           }
-          if (zero_case) check_zero_rows_exact(got, s.m, s.n, "nvfp4 " + stag);
+          const double rl2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+          const double tol = wide_case ? 0.25 : 0.15;
+          require(rl2 <= tol, "nvfp4 " + stag + " rel_l2=" + std::to_string(rl2));
           ++cells;
         }
       }

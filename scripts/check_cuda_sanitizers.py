@@ -29,6 +29,21 @@ FAST_LABEL = gc.SANITIZER_FAST_LABEL
 KERNEL_LABEL = gc.SANITIZER_KERNEL_LABEL
 LIFECYCLE_LABEL = gc.SANITIZER_LIFECYCLE_LABEL
 
+# Upstream CUTLASS Sm80 DefaultGemmWithVisitor (tela::linear::int8) uses
+# SharedMemoryClearOption::kNone, leaving OOB M<128 SMEM rows unwritten and
+# predicated off in the epilogue. Scope initcheck to global memory only on
+# L0 targets that invoke it; all other kernels run full global+shared ("all").
+CUTLASS_SM80_INITCHECK_GLOBAL_TESTS: frozenset[str] = frozenset({
+    "kernels_epilogue_matrix",
+    "kernels_fuzz",
+    "kernels_int8_rope",
+    "kernels_linear_int8",
+    "kernels_linear_matrix",
+    "kernels_linear_norm",
+    "lora_sigma_gate",
+    "text_encoder_kernels",
+})
+
 
 @dataclass(frozen=True)
 class DiscoveredTest:
@@ -162,12 +177,18 @@ def filter_tests(tests: list[DiscoveredTest], pattern: str | None) -> list[Disco
     return out
 
 
+def resolve_initcheck_space(test: DiscoveredTest, mode: str) -> str:
+    if mode != "auto":
+        return mode
+    return "global" if test.name in CUTLASS_SM80_INITCHECK_GLOBAL_TESTS else "all"
+
+
 def build_sanitizer_cmd(
     sanitizer: str,
     test: DiscoveredTest,
     tool: str,
     full: bool,
-    initcheck_space: str = "global",
+    initcheck_space: str = "auto",
 ) -> list[str]:
     cmd = [
         sanitizer,
@@ -181,7 +202,7 @@ def build_sanitizer_cmd(
     if tool == "memcheck":
         cmd += ["--leak-check", "full" if full else "no"]
     elif tool == "initcheck":
-        cmd += ["--initcheck-address-space", initcheck_space]
+        cmd += ["--initcheck-address-space", resolve_initcheck_space(test, initcheck_space)]
     cmd.extend(test.command)
     if test.is_fast and "--fast" not in test.command:
         cmd.append("--fast")
@@ -194,7 +215,7 @@ def run_one(
     tool: str,
     full: bool,
     timeout_s: int,
-    initcheck_space: str = "global",
+    initcheck_space: str = "auto",
 ) -> RunResult:
     cmd = build_sanitizer_cmd(sanitizer, test, tool, full, initcheck_space=initcheck_space)
     bin_name = Path(test.command[0]).name if test.command else test.name
@@ -253,9 +274,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=int, default=180, help="Per-invocation timeout in seconds (default: 180)")
     ap.add_argument(
         "--initcheck-space",
-        choices=("global", "shared", "all"),
-        default="global",
-        help="Address space for initcheck (default: global; upstream CUTLASS Sm80 MmaMultistage leaves OOB SMEM rows unwritten)",
+        choices=("auto", "global", "shared", "all"),
+        default="auto",
+        help="Address space for initcheck (default: auto -> 'all' for custom kernels, 'global' for CUTLASS Sm80 allowlist)",
     )
     ap.add_argument("--allow-missing", action="store_true", help="Skip tests whose binaries are not built yet (forbidden in CI)")
     ap.add_argument("--list", action="store_true", help="List discovered/filtered tests and exit")
@@ -358,6 +379,7 @@ def main(argv: list[str] | None = None) -> int:
                     "build_dir": str(build_dir),
                     "tools": explicit_tools or list(DEFAULT_PR_TOOLS),
                     "full": args.full,
+                    "initcheck_space": args.initcheck_space,
                     "passed": passed,
                     "skipped": skipped,
                     "failed": failed,

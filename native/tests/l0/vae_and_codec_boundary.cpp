@@ -416,7 +416,7 @@ int run_ear_vae_suite(bool fast, cudaStream_t stream, Rng& rng) {
       ++cells;
     }
 
-    // 2. ear_rope32_attn_f32 on prime S + all-zero + finite check
+    // 2. ear_rope32_attn_f32 on prime S + all-zero + FP64 RoPE32 attention oracle
     {
       std::vector<float> qkv(sz(s, 3 * k_heads * k_hdim), 0.0f);
       if (!all_zero) {
@@ -430,9 +430,64 @@ int run_ear_vae_suite(bool fast, cudaStream_t stream, Rng& rng) {
       CUDA_CHECK(cudaStreamSynchronize(stream));
       d_out.check_guards("ear rope32 attn");
       const auto got = d_out.download();
-      for (float v : got) {
-        require(std::isfinite(v), "ear_rope32_attn_f32 non-finite");
-        if (all_zero) require(std::fabs(v) <= 1e-6f, "ear_rope32_attn_f32 all-zero must be 0");
+
+      constexpr int k_half = k_hdim / 2;
+      const int dim = k_heads * k_hdim;
+      const int stride = 3 * dim;
+      const double scale = 1.0 / std::sqrt(static_cast<double>(k_hdim));
+      std::array<double, k_half> inv_freq{};
+      for (int b = 0; b < k_half; ++b) {
+        inv_freq[sz(b)] = std::pow(10000.0, -static_cast<double>(2 * b) / static_cast<double>(k_hdim));
+      }
+      auto rot_rope32 = [&](const float* src, int pos) {
+        std::array<double, k_hdim> r{};
+        for (int b = 0; b < k_half; ++b) {
+          const double ang = static_cast<double>(pos) * inv_freq[sz(b)];
+          const double c = std::cos(ang), sn = std::sin(ang);
+          const double x0 = static_cast<double>(src[b]), x1 = static_cast<double>(src[b + k_half]);
+          r[sz(b)] = x0 * c - x1 * sn;
+          r[sz(b + k_half)] = x1 * c + x0 * sn;
+        }
+        return r;
+      };
+
+      double num = 0.0, den = 0.0;
+      std::vector<double> scores(sz(s));
+      for (int h = 0; h < k_heads; ++h) {
+        std::vector<std::array<double, k_hdim>> ks(sz(s));
+        for (int t = 0; t < s; ++t) ks[sz(t)] = rot_rope32(qkv.data() + sz(t, stride) + sz(dim + h * k_hdim), t);
+        for (int qr = 0; qr < s; ++qr) {
+          const auto qv = rot_rope32(qkv.data() + sz(qr, stride) + sz(h * k_hdim), qr);
+          double mx = -std::numeric_limits<double>::infinity();
+          for (int t = 0; t < s; ++t) {
+            double dot = 0.0;
+            for (int d = 0; d < k_hdim; ++d) dot += qv[sz(d)] * ks[sz(t)][sz(d)];
+            scores[sz(t)] = dot * scale;
+            mx = std::max(mx, scores[sz(t)]);
+          }
+          double lsum = 0.0;
+          for (int t = 0; t < s; ++t) {
+            scores[sz(t)] = std::exp(scores[sz(t)] - mx);
+            lsum += scores[sz(t)];
+          }
+          const double inv_l = (lsum > 0.0) ? (1.0 / lsum) : 0.0;
+          for (int d = 0; d < k_hdim; ++d) {
+            double acc = 0.0;
+            for (int t = 0; t < s; ++t) {
+              acc += scores[sz(t)] * static_cast<double>(qkv[sz(t, stride) + sz(2 * dim + h * k_hdim + d)]);
+            }
+            const double ref = acc * inv_l;
+            const double g = static_cast<double>(got[sz(qr, dim) + sz(h * k_hdim + d)]);
+            require(std::isfinite(g), "ear_rope32_attn_f32 non-finite");
+            if (all_zero) require(std::fabs(g) <= 1e-6, "ear_rope32_attn_f32 all-zero must be 0");
+            num += (g - ref) * (g - ref);
+            den += ref * ref;
+          }
+        }
+      }
+      if (!all_zero) {
+        const double rl2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+        require(rl2 <= 5e-3, "ear_rope32_attn_f32 FP64 oracle s=" + std::to_string(s) + " rel_l2=" + std::to_string(rl2));
       }
       ++cells;
     }

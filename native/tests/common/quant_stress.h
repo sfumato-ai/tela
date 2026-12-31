@@ -74,7 +74,7 @@ inline void fill_masked_nonfinite(std::span<__nv_bfloat16> dst, std::span<const 
 // launch_fn(stream, true) -> replays on out_b, asserting bitwise parity against eager on both buffers.
 template <class T, class LaunchFn>
 inline void check_graph_rebind(cudaStream_t stream, LaunchFn&& launch_fn, T* out_a, T* out_b, std::size_t elems,
-                               const char* tag) {
+                               const char* tag, bool allow_reinstantiate = false) {
   check::require(out_a != nullptr && out_b != nullptr && elems > 0u, "check_graph_rebind: invalid output");
   const std::size_t bytes = elems * sizeof(T);
   std::vector<T> eager_a(elems), eager_b(elems), graph_a(elems), graph_b(elems);
@@ -120,6 +120,9 @@ inline void check_graph_rebind(cudaStream_t stream, LaunchFn&& launch_fn, T* out
   cudaGraphExecUpdateResultInfo info{};
   const cudaError_t upd = cudaGraphExecUpdate(exec, g_b, &info);
   if (upd != cudaSuccess || info.result != cudaGraphExecUpdateSuccess) {
+    check::require(allow_reinstantiate,
+                   std::string(tag) + ": cudaGraphExecUpdate failed (err=" + std::to_string(int(upd)) +
+                       ", result=" + std::to_string(int(info.result)) + ")");
     cudaGetLastError();
     CUDA_CHECK(cudaGraphExecDestroy(exec));
     exec = nullptr;

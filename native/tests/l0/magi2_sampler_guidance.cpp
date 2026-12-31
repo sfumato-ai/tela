@@ -1082,6 +1082,10 @@ void test_edge_steps_samplers_guidance_shifts_oracle(bool fast) {
           if (steps == 1 && samplers[ki] == model::Sampler::euler && gcases[gi].cfg.mode == model::CfgMode::zero_star) {
             // Single-step Euler with zero_star_init_zero zeroes velocity -> x_next == x_init - 1.0 * 0 == x_init.
             require(max_abs(got_v, eps_v) <= 1e-5, "1-step zero_star_init_zero FP64 oracle mismatch");
+          } else {
+            // Non-triviality mutation-kill: active CFG=2.5 or SLG must move output away from unguided x0_v.
+            require(rel_l2(got_v, x0_v) > 1e-2,
+                    std::string(gcases[gi].name) + ": active guidance must diverge from unguided x0_v");
           }
           ++cells;
         }
