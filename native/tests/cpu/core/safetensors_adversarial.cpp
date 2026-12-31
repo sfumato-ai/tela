@@ -159,12 +159,13 @@ int test_corrupt_parser_matrix(const fs::path& root) {
     expect_fail(overlap_cases[i].first, pf);
   }
 
-  const std::array<const char*, 6> bad_shards = {
+  const std::array<const char*, 7> bad_shards = {
       "../escape.safetensors",
       "/etc/passwd.safetensors",
       "sub/../../escape.safetensors",
       "sub\\escape.safetensors",
       "C:escape.safetensors",
+      "secret.txt\\u0000.safetensors",
       "missing_shard.safetensors",
   };
   for (std::size_t i = 0; i < bad_shards.size(); ++i) {
@@ -408,6 +409,33 @@ int test_scalar_f64_matrix(const fs::path& root) {
             std::string("read_scalar_f64 must reject ") + bad);
     ++cells;
   }
+
+  std::uint16_t bf16_bits = 0;
+  read_bf16_bits_into(st, "f32_1d", &bf16_bits, 1);
+  require(bf16::to_f32(bf16_bits) == -3.75f, "read_bf16_bits_into from f32");
+  ++cells;
+
+  read_bf16_bits_into(st, "bad_e4m3", &bf16_bits, 1);
+  require(bf16::to_f32(bf16_bits) == 1.0f, "read_bf16_bits_into from f8_e4m3");
+  ++cells;
+
+  std::uint16_t f16_bits = 0;
+  read_f16_bits_into(st, "f32_1d", &f16_bits, 1);
+  require(f16::to_f32(f16_bits) == -3.75f, "read_f16_bits_into from f32");
+  ++cells;
+
+  read_f16_bits_into(st, "bad_e4m3", &f16_bits, 1);
+  require(f16::to_f32(f16_bits) == 1.0f, "read_f16_bits_into from f8_e4m3");
+  ++cells;
+
+  require(!error_of([&] { read_bf16_bits_into(st, "i32_1d", &bf16_bits, 1); }).empty(),
+          "read_bf16_bits_into must reject i32");
+  ++cells;
+
+  require(!error_of([&] { read_f16_bits_into(st, "i32_1d", &f16_bits, 1); }).empty(),
+          "read_f16_bits_into must reject i32");
+  ++cells;
+
   return cells;
 }
 

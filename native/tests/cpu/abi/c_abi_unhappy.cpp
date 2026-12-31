@@ -201,7 +201,7 @@ int test_throwing_pipeline_boundary() {
 
     const char* valid_opt[1] = {"seed=7"};
     const int set_rc = tela_set(eng, valid_opt, 1);
-    require(set_rc == 0 || std::strlen(tela_error(eng)) > 0, "tela_set never terminates");
+    require(set_rc != 0 && std::strlen(tela_error(eng)) > 0, "tela_set must fail closed with error");
     ++cells;
   }
 

@@ -248,6 +248,8 @@ int test_eight_thread_live_race_tsan(const fs::path& work_dir) {
             }
             if (!target_id.empty()) {
               SseClient sse = SseClient::open(port, "/v1/videos/" + target_id + "/events", {}, 3000);
+              const int st = sse.response_head().status;
+              if (st != 200 && st != 404) record_fail("unexpected SSE status " + std::to_string(st));
               (void)sse.next_frame(50);
               sse.close_rst();
             }
@@ -289,6 +291,8 @@ int test_eight_thread_live_race_tsan(const fs::path& work_dir) {
   hold_cv.notify_all();
 
   require(failures.load() == 0, "serve_adversarial 8T race failed: " + first_err);
+  require(!job_ids.empty(), "serve_adversarial 8T race must enqueue jobs");
+  require(started.load(std::memory_order_acquire) > 0, "serve_adversarial 8T race must execute renders");
   require(tela::serve_test::get(port, "/health").status == 200, "server must remain healthy post-race");
   server.stop();
   return k_threads * k_rounds;

@@ -185,6 +185,7 @@ std::optional<fs::path> resolve_checkpoint_dir(const fs::path& dir, bool allow_s
 }  // namespace
 
 bool is_safe_relative_shard(std::string_view name) {
+  if (name.find('\0') != std::string_view::npos) return false;
   if (name.empty() || !name.ends_with(k_safetensors_suffix)) return false;
   if (name.find('\\') != std::string_view::npos || parse::has_drive_prefix(name)) return false;
   const fs::path p = parse::path_from_utf8(name);

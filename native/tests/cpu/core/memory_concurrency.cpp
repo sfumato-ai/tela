@@ -165,13 +165,12 @@ int test_tier_plan_cartesian_matrix() {
           cap.memory.available_bytes = (ram_b * 3u) / 4u;
           cap.memory.commit_available_bytes = (ram_b * 3u) / 4u;
           cap.memory.reclaimable_ws_bytes = is_wddm ? (2 * GiB) : 0u;
-          cap.pin_limit_bytes = pin_cap > 0 ? pin_cap : ram_b;
+          cap.pin_limit_bytes = pin_cap;
           cap.pin_headroom_bytes = 256 * MiB;
 
           const std::optional<std::size_t> dxgi = is_wddm ? std::optional<std::size_t>(ram_b / 2u) : std::nullopt;
           const os::HostBudget hb = cuda::build_live_host_budget(cap, nullptr, 0u, 512u * MiB, !is_uma, dxgi, is_wddm);
           const core::Tier1Budget t1 = core::plan_tier1_budget(hb, 1 * GiB, 256 * MiB);
-          if (is_uma) require(t1.host_pin_budget_bytes == 0u, "UMA must disable host_pinned tier");
 
           const core::TierPlanInput in{
               .vram_budget_bytes = vram_b,
@@ -179,6 +178,10 @@ int test_tier_plan_cartesian_matrix() {
               .order = (cells % 2 == 0) ? core::PlacementOrder::prefix : core::PlacementOrder::interleaved,
           };
           const core::TierPlan plan = core::plan_tiers(pieces, in);
+          if (is_uma || pin_cap == 0u) {
+            require(t1.host_pin_budget_bytes == 0u && plan.host_pinned_count == 0,
+                    "UMA or zero pin cap must disable host_pinned tier");
+          }
           require(plan.pieces.size() == pieces.size(), "piece count exact");
           require(plan.vram_count + plan.host_pinned_count + plan.disk_count == static_cast<int>(pieces.size()),
                   "tier counts sum");

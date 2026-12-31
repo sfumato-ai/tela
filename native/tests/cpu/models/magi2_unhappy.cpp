@@ -279,7 +279,7 @@ int test_prompt_and_oom_guard_matrix() {
     if (raw == "{bad" || raw == deep_json || raw == R"({"a": 1, "b":)") {
       require(!error_of([&] { (void)format_text(raw); }).empty(), "format_text must reject malformed/deep JSON");
     } else {
-      (void)format_text(raw);
+      require(!format_text(raw).empty(), "format_text must preserve non-empty valid prompt");
     }
     ++cells;
   }
@@ -348,12 +348,13 @@ int test_resume_adversarial_matrix(const fs::path& root) {
   require(!error_of([] { (void)compute_checkpoint_hash({}); }).empty(), "empty ckpt path must throw");
   ++cells;
 
-  const std::array<std::pair<const char*, std::string>, 10> bad_indices = {{
+  const std::array<std::pair<const char*, std::string>, 11> bad_indices = {{
       {"traversal_dotdot", R"({"weight_map":{"w":"../escape.safetensors"}})"},
       {"abs_path", R"({"weight_map":{"w":"/etc/passwd.safetensors"}})"},
       {"nested_dotdot", R"({"weight_map":{"w":"sub/../../escape.safetensors"}})"},
       {"backslash", R"({"weight_map":{"w":"sub\\escape.safetensors"}})"},
       {"drive_prefix", R"({"weight_map":{"w":"C:escape.safetensors"}})"},
+      {"embedded_nul", R"({"weight_map":{"w":"secret.txt\u0000.safetensors"}})"},
       {"missing_shard", R"({"weight_map":{"w":"missing-00001.safetensors"}})"},
       {"empty_weight_map", R"({"weight_map":{}})"},
       {"no_weight_map", R"({"metadata":{}})"},
@@ -436,6 +437,29 @@ int test_resume_adversarial_matrix(const fs::path& root) {
   ResumeExpectation bad_dpm = exp;
   bad_dpm.sampler = model::Sampler::dpmpp_2m;
   require(!error_of([&] { (void)load_step_checkpoint(ckpt, bad_dpm); }).empty(), "sampler mismatch must fail");
+  ++cells;
+
+  const fs::path nan_ckpt = root / "nan_vid.safetensors";
+  std::vector<float> nan_vid(48, 0.25f);
+  nan_vid[7] = std::numeric_limits<float>::quiet_NaN();
+  save_step_checkpoint(nan_ckpt, meta, nan_vid, {48, 1, 1, 1}, {}, {0, 0}, {}, {});
+  require(!error_of([&] { (void)load_step_checkpoint(nan_ckpt, exp); }).empty(), "NaN in video_xt must fail load");
+  ++cells;
+
+  ResumeMetadata nan_meta = meta;
+  nan_meta.sigma_v = std::numeric_limits<float>::quiet_NaN();
+  require(!error_of([&] {
+            save_step_checkpoint(root / "bad_meta_nan.safetensors", nan_meta, vid, {48, 1, 1, 1}, {}, {0, 0}, {}, {});
+          }).empty(),
+          "NaN metadata must fail save");
+  ++cells;
+
+  ResumeMetadata oob_meta = meta;
+  oob_meta.step = oob_meta.total_steps;
+  require(!error_of([&] {
+            save_step_checkpoint(root / "bad_meta_step.safetensors", oob_meta, vid, {48, 1, 1, 1}, {}, {0, 0}, {}, {});
+          }).empty(),
+          "out-of-range step must fail save");
   ++cells;
 
   return cells;

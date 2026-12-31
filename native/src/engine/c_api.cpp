@@ -17,9 +17,15 @@ int guarded(std::string& error, Call&& call) {
     call();
     return 0;
   } catch (const std::exception& failure) {
-    error = failure.what();
+    try {
+      error = failure.what();
+    } catch (...) {
+    }
   } catch (...) {
-    error = "unknown error";
+    try {
+      error = "unknown error";
+    } catch (...) {
+    }
   }
   return 1;
 }
