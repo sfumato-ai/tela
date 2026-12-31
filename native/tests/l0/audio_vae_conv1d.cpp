@@ -178,8 +178,8 @@ void test_alias_free_snake_and_combine(Rng& rng, cudaStream_t stream) {
   for (float& v : df) v = static_cast<float>(rng.uniform() * 0.4 - 0.2);
   const DeviceBuf<float> uf_d(uf), df_d(df);
 
-  for (int cols : {4, 8, 16, 32}) {
-    constexpr int rows = 37, pad = 4;
+  auto verify_snake = [&](int rows, int cols, bool check_extras) {
+    constexpr int pad = 4;
     audio_vae::Act x_act{nullptr, rows, cols, pad};
     std::vector<float> x_h(x_act.floats(), 0.0f), alpha(sz(cols)), inv_beta(sz(cols));
     audio_vae::Act x_view{x_h.data(), rows, cols, pad};
@@ -230,31 +230,37 @@ void test_alias_free_snake_and_combine(Rng& rng, cudaStream_t stream) {
             out += up[sz(u)] * double(df[sz(f)]);
           }
           require(std::abs(double(y_view.at(s, r)[c]) - out) < 2e-4,
-                  "alias_free_snake mismatch cols=" + std::to_string(cols));
+                  "alias_free_snake mismatch rows=" + std::to_string(rows) + " cols=" + std::to_string(cols));
         }
       }
     }
 
-    // Aliasing guard
-    const std::string alias_err =
-        check::error_of([&] { audio_vae::launch_alias_free_snake(x_act, uf_d.ptr, df_d.ptr, a_d.ptr, ib_d.ptr, x_act, stream); });
-    require(!alias_err.empty(), "alias_free_snake must reject x.data == y.data");
+    if (check_extras) {
+      const std::string alias_err = check::error_of(
+          [&] { audio_vae::launch_alias_free_snake(x_act, uf_d.ptr, df_d.ptr, a_d.ptr, ib_d.ptr, x_act, stream); });
+      require(!alias_err.empty(), "alias_free_snake must reject x.data == y.data");
 
-    if (cols == 32) {
-      DeviceBuf<float> z_d(x_act.floats());
-      audio_vae::Act z_act{z_d.ptr, rows, cols, pad};
-      audio_vae::launch_scale_act(x_act, 0.5f, z_act, stream);
-      audio_vae::launch_add_act(x_act, z_act, stream);
-      CUDA_CHECK(cudaStreamSynchronize(stream));
-      const auto z_h = z_d.download(stream);
-      audio_vae::Act z_view{const_cast<float*>(z_h.data()), rows, cols, pad};
-      for (int s = 0; s < audio_vae::k_streams; ++s)
-        for (int r = 0; r < rows; ++r)
-          for (int c = 0; c < cols; ++c)
-            require(std::abs(double(z_view.at(s, r)[c]) - 1.5 * double(x_view.at(s, r)[c])) < 1e-5,
-                    "audio_vae scale/add_act mismatch");
+      if (cols == 32) {
+        DeviceBuf<float> z_d(x_act.floats());
+        audio_vae::Act z_act{z_d.ptr, rows, cols, pad};
+        audio_vae::launch_scale_act(x_act, 0.5f, z_act, stream);
+        audio_vae::launch_add_act(x_act, z_act, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto z_h = z_d.download(stream);
+        audio_vae::Act z_view{const_cast<float*>(z_h.data()), rows, cols, pad};
+        for (int s = 0; s < audio_vae::k_streams; ++s)
+          for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < cols; ++c)
+              require(std::abs(double(z_view.at(s, r)[c]) - 1.5 * double(x_view.at(s, r)[c])) < 1e-5,
+                      "audio_vae scale/add_act mismatch");
+      }
     }
-  }
+  };
+
+  for (int cols : {4, 8, 16, 32}) verify_snake(37, cols, true);
+  // Boundary sweep for snake_slide_kernel (clamped-only, 1-row/2-row/4-row pipeline edges, all block-C widths).
+  for (int rows : {1, 5, 10, 11, 12, 13, 65})
+    for (int cols : {32, 64, 96, 128}) verify_snake(rows, cols, false);
 }
 
 void test_conv1d_and_transpose1d(Rng& rng, cudaStream_t stream) {

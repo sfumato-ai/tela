@@ -156,7 +156,8 @@ __global__ void __launch_bounds__(threads, 4)
   __syncthreads();
 
   float tot_kmax = warp_kmax[0];
-  float tot_pmax = warp_pmax[0];
+  float tot_pmax = 0.f;
+  if constexpr (fuse_pool) tot_pmax = warp_pmax[0];
 #pragma unroll
   for (int w = 1; w < warps; ++w) {
     tot_kmax = fmaxf(tot_kmax, warp_kmax[w]);

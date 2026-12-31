@@ -213,6 +213,16 @@ snake_slide_kernel(Act x, const float* __restrict__ up_filter, const float* __re
     advance(pf2, uw[6], uw[7]);
     advance(pf3, uw[8], uw[9]);
 
+    auto emit_step = [&](int row, float x_new) {
+      advance(x_new, uw[10], uw[11]);
+      float out = 0.f;
+#pragma unroll
+      for (int f = 0; f < 12; ++f) out = fmaf(uw[f], sm_df[f], out);
+      l2::store_u32_cs(y_col + std::ptrdiff_t(row) * stride, __float_as_uint(out));
+#pragma unroll
+      for (int i = 0; i < 10; ++i) uw[i] = uw[i + 2];
+    };
+
     int q = mid0;
     if (q + 2 <= mid1) {
       float cur0 = __ldg(x_col + std::ptrdiff_t(q + 5) * stride);
@@ -220,50 +230,16 @@ snake_slide_kernel(Act x, const float* __restrict__ up_filter, const float* __re
       for (; q + 4 <= mid1; q += 2) {
         const float nxt0 = __ldg(x_col + std::ptrdiff_t(q + 7) * stride);
         const float nxt1 = __ldg(x_col + std::ptrdiff_t(q + 8) * stride);
-        advance(cur0, uw[10], uw[11]);
-        float out0 = 0.f;
-#pragma unroll
-        for (int f = 0; f < 12; ++f) out0 = fmaf(uw[f], sm_df[f], out0);
-        l2::store_u32_cs(y_col + std::ptrdiff_t(q) * stride, __float_as_uint(out0));
-#pragma unroll
-        for (int i = 0; i < 10; ++i) uw[i] = uw[i + 2];
-
-        advance(cur1, uw[10], uw[11]);
-        float out1 = 0.f;
-#pragma unroll
-        for (int f = 0; f < 12; ++f) out1 = fmaf(uw[f], sm_df[f], out1);
-        l2::store_u32_cs(y_col + std::ptrdiff_t(q + 1) * stride, __float_as_uint(out1));
-#pragma unroll
-        for (int i = 0; i < 10; ++i) uw[i] = uw[i + 2];
+        emit_step(q, cur0);
+        emit_step(q + 1, cur1);
         cur0 = nxt0;
         cur1 = nxt1;
       }
-      advance(cur0, uw[10], uw[11]);
-      float out0 = 0.f;
-#pragma unroll
-      for (int f = 0; f < 12; ++f) out0 = fmaf(uw[f], sm_df[f], out0);
-      l2::store_u32_cs(y_col + std::ptrdiff_t(q) * stride, __float_as_uint(out0));
-#pragma unroll
-      for (int i = 0; i < 10; ++i) uw[i] = uw[i + 2];
-
-      advance(cur1, uw[10], uw[11]);
-      float out1 = 0.f;
-#pragma unroll
-      for (int f = 0; f < 12; ++f) out1 = fmaf(uw[f], sm_df[f], out1);
-      l2::store_u32_cs(y_col + std::ptrdiff_t(q + 1) * stride, __float_as_uint(out1));
-#pragma unroll
-      for (int i = 0; i < 10; ++i) uw[i] = uw[i + 2];
+      emit_step(q, cur0);
+      emit_step(q + 1, cur1);
       q += 2;
     }
-    for (; q < mid1; ++q) {
-      advance(__ldg(x_col + std::ptrdiff_t(q + 5) * stride), uw[10], uw[11]);
-      float out = 0.f;
-#pragma unroll
-      for (int f = 0; f < 12; ++f) out = fmaf(uw[f], sm_df[f], out);
-      l2::store_u32_cs(y_col + std::ptrdiff_t(q) * stride, __float_as_uint(out));
-#pragma unroll
-      for (int i = 0; i < 10; ++i) uw[i] = uw[i + 2];
-    }
+    for (; q < mid1; ++q) emit_step(q, __ldg(x_col + std::ptrdiff_t(q + 5) * stride));
   }
   if (mid1 < q1) emit_clamped(mid1, q1);
 }

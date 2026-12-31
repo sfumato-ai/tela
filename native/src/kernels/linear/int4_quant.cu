@@ -560,7 +560,7 @@ static_assert(kNormG21Smem <= 98304);
 // kThreads=512 (large L2: sm_89/sm_120a) doubles active warps/SM at identical 93 KiB SMEM; kThreads=256 fits 6 MiB L2.
 template <bool ActS8, bool HasResidual, bool EmitNorm, int kThreads>
 __global__ void __launch_bounds__(kThreads, 1)
-    fused_q256_norm_lora_down_r32_g21_kernel(__nv_bfloat16* __restrict__ x,
+    q256_norm_r32_g21_kernel(__nv_bfloat16* __restrict__ x,
                                              const __nv_bfloat16* __restrict__ smooth_scale,
                                              const __nv_bfloat16* __restrict__ l_down,
                                              std::conditional_t<ActS8, std::int8_t, std::uint8_t>* __restrict__ q_x,
@@ -896,8 +896,8 @@ __global__ void __launch_bounds__(kThreads, 1)
       cp_async_wait<0>();
       __syncthreads();
 
-      if (tid < kBMQ && bm + tid < scale_stride)
-        s_x[std::size_t(g) * scale_stride + bm + tid] = (bm + tid < rows) ? sm.sSc[tid] : __float2half(0.f);
+      if (tid < kBMQ && bm + tid < rows)
+        s_x[std::size_t(g) * scale_stride + bm + tid] = sm.sSc[tid];
       if (bm + kBMQ >= rows) {
         for (int p = rows + tid; p < scale_stride; p += kThreads)
           s_x[std::size_t(g) * scale_stride + p] = __float2half(0.f);
@@ -1237,13 +1237,13 @@ Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows
           const int num_tiles = (rows + 15) / 16;
           const int grid = std::min(num_tiles, kernels::device_sm_count());
           if (device_l2_bytes() >= (32ull << 20)) {
-            configure_smem<fused_q256_norm_lora_down_r32_g21_kernel<ActS8, Res, Emit, 512>, true>(int(kNormG21Smem));
-            fused_q256_norm_lora_down_r32_g21_kernel<ActS8, Res, Emit, 512><<<grid, 512, kNormG21Smem, stream>>>(
+            configure_smem<q256_norm_r32_g21_kernel<ActS8, Res, Emit, 512>, true>(int(kNormG21Smem));
+            q256_norm_r32_g21_kernel<ActS8, Res, Emit, 512><<<grid, 512, kNormG21Smem, stream>>>(
                 x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride,
                 Emit ? smooth_out : nullptr);
           } else {
-            configure_smem<fused_q256_norm_lora_down_r32_g21_kernel<ActS8, Res, Emit, 256>, true>(int(kNormG21Smem));
-            fused_q256_norm_lora_down_r32_g21_kernel<ActS8, Res, Emit, 256><<<grid, 256, kNormG21Smem, stream>>>(
+            configure_smem<q256_norm_r32_g21_kernel<ActS8, Res, Emit, 256>, true>(int(kNormG21Smem));
+            q256_norm_r32_g21_kernel<ActS8, Res, Emit, 256><<<grid, 256, kNormG21Smem, stream>>>(
                 x, w.smooth_scale, w.lora_down, codes, s_x, lora_t, args, begin, rows, cols, stride,
                 Emit ? smooth_out : nullptr);
           }

@@ -420,6 +420,54 @@ int main(int argc, char** argv) {
           require(yr < 2e-3 && nr < 1e-3 && tr < 2e-3, "g21 nores mismatch");
         }
       }
+
+      // Boundary cases for q256_norm_r32_g21_kernel: tail M in {1,7,15}, begin > 0, all-zero rows, and W4A4 (ActS8=false).
+      constexpr int k_b = 5376, n_b = 256, r_b = 32, g_b = 256, beg_b = 13;
+      const Int4DeviceWeight dw_b(test_gpu::make_int4_weight(rng, n_b, k_b, r_b, g_b));
+      std::vector<__nv_bfloat16> nw_b(k_b);
+      for (auto& v : nw_b) v = __float2bfloat16_rn(static_cast<float>(0.8 + 0.4 * rng.uniform()));
+      const DeviceBuf<__nv_bfloat16> dnw_b(nw_b);
+      const DeviceBuf<float> dsh_b(test_gpu::rand_f32_g4(rng, sz(2, k_b), 0.1)),
+          dsc_b(test_gpu::rand_f32_g4(rng, sz(2, k_b), 0.1));
+      for (linear::Path p_b : {linear::Path::w4a8, linear::Path::base}) {
+        for (int m_b : {1, 7, 15}) {
+          const int total_b = beg_b + m_b + 5;
+          auto hx_b = test_gpu::rand_bf16_g4(rng, sz(total_b, k_b));
+          for (int c = 0; c < k_b; ++c) {
+            hx_b[sz(beg_b, k_b) + c] = __float2bfloat16_rn(0.f);
+            hx_b[sz(beg_b + m_b - 1, k_b) + c] = __float2bfloat16_rn(0.f);
+          }
+          DeviceBuf<__nv_bfloat16> x1_b(hx_b), x2_b(hx_b), mref_b(sz(total_b, k_b)), nout_b(sz(m_b, k_b));
+          const std::vector<norm::Range> hr_b{{0, beg_b + m_b / 2, 0}, {beg_b + m_b / 2, total_b, 1}};
+          const DeviceBuf<norm::Range> dr_b(hr_b);
+          norm::modulate(x1_b.ptr, dnw_b.ptr, 1e-6f, dsh_b.ptr, dsc_b.ptr, k_b, dr_b.ptr, 2, k_b, mref_b.ptr, 0);
+          const std::size_t cb_b = test_gpu::int4_coded_bytes(p_b, m_b, k_b, r_b, g_b);
+          DeviceBuf<std::uint8_t> cm1_b(cb_b), cm2_b(cb_b);
+          CUDA_CHECK(cudaMemset(cm2_b.ptr, 0x5a, cb_b));
+          const auto ca_b = linear::quantize(linear::Format::int4, p_b, linear::Input::plain,
+                                             mref_b.ptr + sz(beg_b, k_b), m_b, k_b, cm1_b.ptr, 0, &dw_b.view);
+          const linear::Norm nc_b{dnw_b.ptr, 1e-6f, dsh_b.ptr, dsc_b.ptr, k_b, dr_b.ptr, 2};
+          const auto cb2_b = linear::quantize_norm(linear::Format::int4, p_b, nc_b, x2_b.ptr, beg_b, m_b, k_b,
+                                                   cm2_b.ptr, 0, &dw_b.view, nout_b.ptr);
+          DeviceBuf<__nv_bfloat16> ya_b(sz(m_b, n_b)), yb_b(sz(m_b, n_b));
+          linear::multiply(linear::Format::int4, p_b, ca_b, dw_b.view, ya_b.ptr, 0);
+          linear::multiply(linear::Format::int4, p_b, cb2_b, dw_b.view, yb_b.ptr, 0);
+          CUDA_CHECK(cudaDeviceSynchronize());
+          const auto sx_b = test_gpu::download_vec<__half>(cb2_b.group_scale, sz(k_b / g_b, cb2_b.scale_stride));
+          for (int g = 0; g < k_b / g_b; ++g)
+            for (int pad = m_b; pad < cb2_b.scale_stride; ++pad)
+              require(__half2float(sx_b[sz(g, cb2_b.scale_stride) + pad]) == 0.f, "g21 tail s_x pad != 0");
+          const auto nr_h = mref_b.download();
+          const std::vector<__nv_bfloat16> nr_sub(nr_h.begin() + sz(beg_b, k_b), nr_h.begin() + sz(beg_b + m_b, k_b));
+          const double yr_b = test_gpu::rel_l2(yb_b.download(), ya_b.download());
+          const double nr_b = test_gpu::rel_l2(nout_b.download(), nr_sub);
+          const double tr_b = test_gpu::rel_l2(test_gpu::download_vec<__nv_bfloat16>(cb2_b.lora_t, sz(m_b, r_b)),
+                                               test_gpu::download_vec<__nv_bfloat16>(ca_b.lora_t, sz(m_b, r_b)));
+          std::printf("  [g21 tail path=%s M=%-2d beg=%d zero_rows] y_rel=%.3e norm_rel=%.3e lora_rel=%.3e\n",
+                      p_b == linear::Path::w4a8 ? "w4a8" : "w4a4", m_b, beg_b, yr_b, nr_b, tr_b);
+          require(yr_b < 5e-3 && nr_b < 1e-3 && tr_b < 2e-3, "g21 tail/zero/w4a4 mismatch");
+        }
+      }
     }
     check_epilogues_and_norm(rng, 145, 512, 512, 64, 128);
     check_epilogues_and_norm(rng, 73, 256, 320, 32, 64);

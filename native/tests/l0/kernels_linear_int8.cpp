@@ -238,13 +238,20 @@ void test_quantize_norm_emit(Rng& rng) {
   struct NormCase {
     int rows, cols, begin, count;
     bool has_residual;
+    bool emit_norm;
+    bool split_pair_mods;
   };
   const NormCase cases[] = {
-      {64, 1024, 0, 64, false},
-      {300, 5376, 0, 300, false},
-      {300, 5376, 37, 131, false},
-      {300, 5376, 17, 129, true},
-      {64, 7680, 0, 64, false},
+      {64, 1024, 0, 64, false, true, false},
+      {300, 3840, 13, 65, false, true, true},
+      {300, 3840, 13, 65, false, false, true},
+      {300, 4096, 19, 131, false, true, true},
+      {300, 4096, 19, 131, false, false, true},
+      {300, 5376, 0, 300, false, true, false},
+      {300, 5376, 37, 131, false, true, true},
+      {300, 5376, 37, 131, false, false, true},
+      {300, 5376, 17, 129, true, true, false},
+      {64, 7680, 0, 64, false, true, false},
   };
   constexpr float k_eps = 1e-5f;
   for (const NormCase& c : cases) {
@@ -255,7 +262,14 @@ void test_quantize_norm_emit(Rng& rng) {
     const DeviceBuf<__nv_bfloat16> y(test_gpu::rand_outlier_rows(rng, c.rows, c.cols, 0.5, -1, false));
     const DeviceBuf<__nv_bfloat16> weight(w_host);
     const DeviceBuf<float> table(t_host);
-    const auto range_host = test_gpu::rand_ranges(rng, c.rows, 8);
+    std::vector<norm::Range> range_host;
+    if (c.split_pair_mods) {
+      // Odd-width ranges force paired rows (2k, 2k+1) in g21 to take same_mod == false.
+      for (int pos = 0, idx = 0; pos < c.rows; pos += 3, ++idx)
+        range_host.push_back({pos, std::min(pos + 3, c.rows), idx & 7});
+    } else {
+      range_host = test_gpu::rand_ranges(rng, c.rows, 8);
+    }
     const DeviceBuf<norm::Range> ranges(range_host);
     const float *gate = table.ptr + 2 * c.cols, *shift = table.ptr + 3 * c.cols, *scale = table.ptr + 4 * c.cols;
 
@@ -275,8 +289,8 @@ void test_quantize_norm_emit(Rng& rng) {
     linear::Norm cfg{.weight = weight.ptr, .eps = k_eps, .shift = shift, .scale = scale, .stride = stride,
                      .ranges = ranges.ptr, .count = int(range_host.size())};
     if (c.has_residual) cfg.residual = linear::Residual{.y = y.ptr, .gate = gate};
-    const linear::Coded c_fused =
-        linear::int8::quantize_norm(cfg, h_fused.ptr, c.begin, c.count, c.cols, fused.ptr, 0, normed_got.ptr);
+    const linear::Coded c_fused = linear::int8::quantize_norm(
+        cfg, h_fused.ptr, c.begin, c.count, c.cols, fused.ptr, 0, c.emit_norm ? normed_got.ptr : nullptr);
 
     if (c.cols <= 6144) {
       DeviceBuf<__nv_bfloat16> normed_ref(sz(c.rows, c.cols));
@@ -288,13 +302,17 @@ void test_quantize_norm_emit(Rng& rng) {
                            normed_ref.ptr + sz(c.begin, c.cols), c.count, c.cols, unfused.ptr, 0);
       CUDA_CHECK(cudaDeviceSynchronize());
       const std::size_t code_diffs = compare_coded(c_fused, c_unfused);
-      const auto nr = normed_ref.download(), ng = normed_got.download();
-      const std::size_t norm_diffs =
-          test_gpu::count_diff_bytes(ng.data(), nr.data() + sz(c.begin, c.cols), ng.size() * sizeof(__nv_bfloat16));
-      std::printf("  quantize_norm_emit cols=%-4d [%d,+%d) res=%d  code_diffs=%zu norm_diffs=%zu\n", c.cols, c.begin,
-                  c.count, int(c.has_residual), code_diffs, norm_diffs);
-      require(code_diffs == 0, "quantize_norm(EmitNorm): coded bytes differ from unfused");
-      require(norm_diffs == 0, "quantize_norm(EmitNorm): emitted norm_out differs from norm::modulate");
+      std::size_t norm_diffs = 0;
+      if (c.emit_norm) {
+        const auto nr = normed_ref.download(), ng = normed_got.download();
+        norm_diffs =
+            test_gpu::count_diff_bytes(ng.data(), nr.data() + sz(c.begin, c.cols), ng.size() * sizeof(__nv_bfloat16));
+      }
+      std::printf("  quantize_norm_emit cols=%-4d [%d,+%d) res=%d emit=%d split=%d  code_diffs=%zu norm_diffs=%zu\n",
+                  c.cols, c.begin, c.count, int(c.has_residual), int(c.emit_norm), int(c.split_pair_mods), code_diffs,
+                  norm_diffs);
+      require(code_diffs == 0, "quantize_norm: coded bytes differ from unfused");
+      if (c.emit_norm) require(norm_diffs == 0, "quantize_norm(EmitNorm): emitted norm_out differs from norm::modulate");
     } else {
       const linear::Coded c_unfused = linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain,
                                                        normed_got.ptr, c.count, c.cols, unfused.ptr, 0);

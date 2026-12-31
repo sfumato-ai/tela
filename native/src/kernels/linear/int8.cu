@@ -544,7 +544,7 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
     quantize_norm_rows_pair_g21(NormArgs a, const __nv_bfloat16* x, int begin, int rows, std::int8_t* codes,
                                 float* scale, int cols, __nv_bfloat16* norm_out) {
   __shared__ float scratch[norm_half_warps * smem_group_stride];
-  __shared__ float warp_sum[2][norm_warps], warp_peak[norm_warps];
+  __shared__ float warp_sum[2][norm_warps], warp_peak[2][norm_warps];
   __shared__ int s_mod[2];
 
   const int idx0 = int(blockIdx.x) * 2;
@@ -656,10 +656,10 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
   }
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) peak0 = fmaxf(peak0, __shfl_xor_sync(all_lanes, peak0, offset));
-  if (lane == 0) warp_peak[warp] = peak0;
+  if (lane == 0) warp_peak[0][warp] = peak0;
   __syncthreads();
 #pragma unroll
-  for (int w = 0; w < norm_warps; ++w) peak0 = fmaxf(peak0, warp_peak[w]);
+  for (int w = 0; w < norm_warps; ++w) peak0 = fmaxf(peak0, warp_peak[0][w]);
   // Barrier prevents ptxas hoisting codes/scale address materialization ahead of rotate_pair_from_warp.
   asm volatile("" : "+f"(peak0));
   const float top0 = fmaxf(peak0, 1e-30f), inv_s0 = 127.f / top0;
@@ -683,10 +683,10 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) peak1 = fmaxf(peak1, __shfl_xor_sync(all_lanes, peak1, offset));
-    if (lane == 0) warp_peak[warp] = peak1;
+    if (lane == 0) warp_peak[1][warp] = peak1;
     __syncthreads();
 #pragma unroll
-    for (int w = 0; w < norm_warps; ++w) peak1 = fmaxf(peak1, warp_peak[w]);
+    for (int w = 0; w < norm_warps; ++w) peak1 = fmaxf(peak1, warp_peak[1][w]);
     asm volatile("" : "+f"(peak1));
     const float top1 = fmaxf(peak1, 1e-30f), inv_s1 = 127.f / top1;
     if (tid == 0) scale[idx0 + 1] = top1 / 127.f;
