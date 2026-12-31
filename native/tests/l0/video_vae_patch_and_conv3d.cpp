@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -240,92 +241,188 @@ void test_add_scaled_swiglu_blend_and_finalize(Rng& rng, cudaStream_t stream) {
   }
 }
 
-void test_conv3d_bf16(Rng& rng, cudaStream_t stream) {
-  constexpr int frames = 2, c_len = 2, h_in = 5, w_in = 7, c_in = 32, c_out = 32, kt = 3;
-  require(conv::supports_bf16_3d(c_in, c_out), "conv::supports_bf16_3d(32, 32) must be true");
+double conv3d_ref_point(const std::vector<__nv_bfloat16>& x_h, const std::vector<__nv_bfloat16>& cache_h,
+                        const std::vector<__nv_bfloat16>& w_h, const std::vector<float>& bias_h,
+                        const std::vector<__nv_bfloat16>& res_h, int frames_in, int c_len, int h_in, int w_in,
+                        int h_out, int w_out, int c_in, int c_out, int kt, int stride, int pad_top, int pad_left,
+                        int stride_t, int eff_pad_t, bool rep_first, bool rep_last, bool near_up_2x, int to, int oh,
+                        int ow, int co) {
+  const std::size_t oidx = ((std::size_t(to) * h_out + oh) * w_out + ow) * c_out + co;
+  double acc = bias_h.empty() ? 0.0 : double(bias_h[sz(co)]);
+  if (!res_h.empty()) acc += check::scalar_f64(res_h[oidx]);
+  const int h_lim = near_up_2x ? (h_in * 2) : h_in;
+  const int w_lim = near_up_2x ? (w_in * 2) : w_in;
+  for (int dt = 0; dt < kt; ++dt) {
+    const int src_t = to * stride_t - eff_pad_t + dt;
+    const __nv_bfloat16* fptr = nullptr;
+    if (src_t >= 0 && src_t < frames_in) fptr = x_h.data() + sz(src_t, h_in * w_in * c_in);
+    else if (src_t >= frames_in && rep_last) fptr = x_h.data() + sz(frames_in - 1, h_in * w_in * c_in);
+    else if (src_t < 0 && src_t + c_len >= 0) fptr = cache_h.data() + sz(src_t + c_len, h_in * w_in * c_in);
+    else if (src_t < 0 && rep_first) fptr = x_h.data();
+    if (!fptr) continue;
+    for (int kh = 0; kh < 3; ++kh) {
+      const int ih = near_up_2x ? (oh - 1 + kh) : (oh * stride - pad_top + kh);
+      if (ih < 0 || ih >= h_lim) continue;
+      const int ih_src = near_up_2x ? (ih >> 1) : ih;
+      for (int kw = 0; kw < 3; ++kw) {
+        const int iw = near_up_2x ? (ow - 1 + kw) : (ow * stride - pad_left + kw);
+        if (iw < 0 || iw >= w_lim) continue;
+        const int iw_src = near_up_2x ? (iw >> 1) : iw;
+        const std::size_t in_base = (sz(ih_src, w_in) + sz(iw_src)) * sz(c_in);
+        const std::size_t w_base = (((sz(dt, c_out) + sz(co)) * 9 + sz(kh * 3 + kw)) * sz(c_in));
+        for (int ci = 0; ci < c_in; ++ci)
+          acc += check::scalar_f64(fptr[in_base + sz(ci)]) * check::scalar_f64(w_h[w_base + sz(ci)]);
+      }
+    }
+  }
+  return acc;
+}
 
-  const auto x_h = test_gpu::rand_bf16_g4(rng, sz(frames * h_in * w_in, c_in), 0.5);
-  const auto cache_h = test_gpu::rand_bf16_g4(rng, sz(c_len * h_in * w_in, c_in), 0.5);
-  const auto res_h = test_gpu::rand_bf16_g4(rng, sz(frames * h_in * w_in, c_out), 0.25);
-  // weight layout: [kt, c_out, 3, 3, c_in]
-  const auto w_h = test_gpu::rand_bf16_g4(rng, sz(kt * c_out * 9, c_in), 0.2);
-  std::vector<float> bias_h(sz(c_out));
+struct Conv3dCase {
+  const char* name;
+  int frames, c_len, h_in, w_in, h_out, w_out, c_in, c_out, kt, stride, pad_top, pad_left;
+  bool rep_first, rep_last, near_up_2x, check_graph;
+};
+
+void run_conv3d_case(const Conv3dCase& tc, Rng& rng, cudaStream_t stream) {
+  require(conv::supports_bf16_3d(tc.c_in, tc.c_out), std::string("supports_bf16_3d failed: ") + tc.name);
+  const auto x_h = test_gpu::rand_bf16_g4(rng, sz(tc.frames * tc.h_in * tc.w_in, tc.c_in), 0.5);
+  const auto cache_h = tc.c_len > 0 ? test_gpu::rand_bf16_g4(rng, sz(tc.c_len * tc.h_in * tc.w_in, tc.c_in), 0.5)
+                                    : std::vector<__nv_bfloat16>{};
+  const auto res_h = test_gpu::rand_bf16_g4(rng, sz(tc.frames * tc.h_out * tc.w_out, tc.c_out), 0.25);
+  const auto w_h = test_gpu::rand_bf16_g4(rng, sz(tc.kt * tc.c_out * 9, tc.c_in), 0.2);
+  std::vector<float> bias_h(sz(tc.c_out));
   for (float& v : bias_h) v = static_cast<float>(rng.uniform() * 0.2 - 0.1);
 
-  const DeviceBuf<__nv_bfloat16> x_d(x_h), cache_d(cache_h), res_d(res_h), w_d(w_h);
+  const DeviceBuf<__nv_bfloat16> x_d(x_h), res_d(res_h), w_d(w_h);
+  const DeviceBuf<__nv_bfloat16> cache_d = tc.c_len > 0 ? DeviceBuf<__nv_bfloat16>(cache_h) : DeviceBuf<__nv_bfloat16>(1);
   const DeviceBuf<float> b_d(bias_h);
-  DeviceBuf<__nv_bfloat16> out_d(sz(frames * h_in * w_in, c_out));
+  DeviceBuf<__nv_bfloat16> out_d(sz(tc.frames * tc.h_out * tc.w_out, tc.c_out));
   out_d.poison_nan(stream);
 
   const conv::Conv3dParams p{
       .x = x_d.ptr,
-      .cache = cache_d.ptr,
+      .cache = tc.c_len > 0 ? cache_d.ptr : nullptr,
       .weight = w_d.ptr,
       .bias = b_d.ptr,
       .residual = res_d.ptr,
       .out = out_d.ptr,
-      .frames = frames,
-      .c_len = c_len,
-      .h_in = h_in,
-      .w_in = w_in,
-      .h_out = h_in,
-      .w_out = w_in,
-      .c_in = c_in,
-      .c_out = c_out,
-      .kt = kt,
-      .stride = 1,
-      .pad_top = 1,
-      .pad_left = 1,
+      .frames = tc.frames,
+      .c_len = tc.c_len,
+      .h_in = tc.h_in,
+      .w_in = tc.w_in,
+      .h_out = tc.h_out,
+      .w_out = tc.w_out,
+      .c_in = tc.c_in,
+      .c_out = tc.c_out,
+      .kt = tc.kt,
+      .stride = tc.stride,
+      .pad_top = tc.pad_top,
+      .pad_left = tc.pad_left,
+      .nearest_up_2x = tc.near_up_2x,
+      .replicate_first_frame = tc.rep_first,
+      .pad_t_back = tc.rep_last ? 1 : 0,
+      .replicate_last_frame = tc.rep_last,
   };
   conv::conv3d_bf16(p, stream);
   CUDA_CHECK(cudaStreamSynchronize(stream));
   const auto got = out_d.download(stream);
 
-  std::vector<double> ref(got.size(), 0.0);
-  const int eff_pad_t = kt - 1;
-  for (int to = 0; to < frames; ++to) {
-    for (int oh = 0; oh < h_in; ++oh) {
-      for (int ow = 0; ow < w_in; ++ow) {
-        for (int co = 0; co < c_out; ++co) {
-          const std::size_t oidx = ((std::size_t(to) * h_in + oh) * w_in + ow) * c_out + co;
-          double acc = double(bias_h[sz(co)]) + check::scalar_f64(res_h[oidx]);
-          for (int dt = 0; dt < kt; ++dt) {
-            const int src_t = to - eff_pad_t + dt;
-            const __nv_bfloat16* fptr = nullptr;
-            if (src_t >= 0 && src_t < frames) fptr = x_h.data() + sz(src_t, h_in * w_in * c_in);
-            else if (src_t < 0 && src_t + c_len >= 0) fptr = cache_h.data() + sz(src_t + c_len, h_in * w_in * c_in);
-            if (!fptr) continue;
-            for (int kh = 0; kh < 3; ++kh) {
-              const int ih = oh - 1 + kh;
-              if (ih < 0 || ih >= h_in) continue;
-              for (int kw = 0; kw < 3; ++kw) {
-                const int iw = ow - 1 + kw;
-                if (iw < 0 || iw >= w_in) continue;
-                const std::size_t in_base = (sz(ih, w_in) + sz(iw)) * sz(c_in);
-                const std::size_t w_base = (((sz(dt, c_out) + sz(co)) * 9 + sz(kh * 3 + kw)) * sz(c_in));
-                for (int ci = 0; ci < c_in; ++ci)
-                  acc += check::scalar_f64(fptr[in_base + sz(ci)]) * check::scalar_f64(w_h[w_base + sz(ci)]);
-              }
-            }
+  if (tc.check_graph) {
+    DeviceBuf<__nv_bfloat16> g_out(got.size());
+    g_out.poison_nan(stream);
+    conv::Conv3dParams gp = p;
+    gp.out = g_out.ptr;
+    cudaGraph_t graph = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    conv::conv3d_bf16(gp, stream);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    cudaGraphExec_t exec = nullptr;
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphLaunch(exec, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto got_graph = g_out.download(stream);
+    CUDA_CHECK(cudaGraphExecDestroy(exec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    CUDA_CHECK(cudaDeviceGraphMemTrim(0));
+    require(got.size() == got_graph.size() &&
+                std::memcmp(got.data(), got_graph.data(), got.size() * sizeof(__nv_bfloat16)) == 0,
+            std::string("conv3d_bf16 CUDA Graph output differs from eager launch: ") + tc.name);
+  }
+
+  const int eff_pad_t = tc.kt - 1;
+  const std::size_t total_pts = sz(tc.frames * tc.h_out * tc.w_out, tc.c_out);
+  std::vector<__nv_bfloat16> sample_got;
+  std::vector<double> sample_ref;
+  if (total_pts <= 40000) {
+    sample_got = got;
+    sample_ref.resize(total_pts);
+    for (int to = 0; to < tc.frames; ++to) {
+      for (int oh = 0; oh < tc.h_out; ++oh) {
+        for (int ow = 0; ow < tc.w_out; ++ow) {
+          for (int co = 0; co < tc.c_out; ++co) {
+            const std::size_t oidx = ((std::size_t(to) * tc.h_out + oh) * tc.w_out + ow) * tc.c_out + co;
+            sample_ref[oidx] = conv3d_ref_point(x_h, cache_h, w_h, bias_h, res_h, tc.frames, tc.c_len, tc.h_in, tc.w_in,
+                                                tc.h_out, tc.w_out, tc.c_in, tc.c_out, tc.kt, tc.stride, tc.pad_top,
+                                                tc.pad_left, 1, eff_pad_t, tc.rep_first, tc.rep_last, tc.near_up_2x, to,
+                                                oh, ow, co);
           }
-          ref[oidx] = acc;
+        }
+      }
+    }
+  } else {
+    // Verify corners, spatial/tile boundaries, tail rows, and deterministic interior samples against FP64 oracle.
+    const int hw_out = tc.h_out * tc.w_out;
+    std::vector<int> hws = {0, 1, tc.w_out - 1, tc.w_out, 127, 128, 255, 256, hw_out - 2, hw_out - 1};
+    for (int s = 0; s < 24; ++s) hws.push_back(std::min(hw_out - 1, int(rng.uniform() * double(hw_out))));
+    const std::vector<int> cols = {0, 1, 7, 31, 32, 63, std::min(64, tc.c_out - 1), tc.c_out - 2, tc.c_out - 1};
+    for (int to = 0; to < tc.frames; ++to) {
+      for (int hw : hws) {
+        if (hw < 0 || hw >= hw_out) continue;
+        const int oh = hw / tc.w_out, ow = hw - oh * tc.w_out;
+        for (int co : cols) {
+          if (co < 0 || co >= tc.c_out) continue;
+          const std::size_t oidx = ((std::size_t(to) * tc.h_out + oh) * tc.w_out + ow) * tc.c_out + co;
+          sample_got.push_back(got[oidx]);
+          sample_ref.push_back(conv3d_ref_point(x_h, cache_h, w_h, bias_h, res_h, tc.frames, tc.c_len, tc.h_in, tc.w_in,
+                                                tc.h_out, tc.w_out, tc.c_in, tc.c_out, tc.kt, tc.stride, tc.pad_top,
+                                                tc.pad_left, 1, eff_pad_t, tc.rep_first, tc.rep_last, tc.near_up_2x, to,
+                                                oh, ow, co));
         }
       }
     }
   }
-  const double rl2 = test_gpu::rel_l2(got, ref, true);
-  const double mabs = test_gpu::max_abs(got, ref);
+  const double rl2 = test_gpu::rel_l2(sample_got, sample_ref, true);
+  const double mabs = test_gpu::max_abs(sample_got, sample_ref);
   require(std::isfinite(rl2) && (rl2 <= 0.02 || mabs <= 0.02),
-          "conv3d_bf16 mismatch: rel_l2=" + std::to_string(rl2) + " max_abs=" + std::to_string(mabs));
+          std::string("conv3d_bf16 mismatch [") + tc.name + "]: rel_l2=" + std::to_string(rl2) +
+              " max_abs=" + std::to_string(mabs));
+}
+
+void test_conv3d_bf16(Rng& rng, cudaStream_t stream) {
+  const Conv3dCase cases[] = {
+      {"small_64x64_cache", 2, 2, 5, 7, 5, 7, 32, 32, 3, 1, 1, 1, false, false, false, false},
+      {"win1_neg_row_step", 2, 0, 5, 1, 5, 1, 32, 32, 3, 1, 1, 1, true, false, false, false},
+      {"cin12_stride2", 2, 0, 7, 9, 4, 5, 12, 32, 3, 2, 1, 1, true, false, false, false},
+      {"tile_128x128x32_4w_s3_2c", 2, 1, 49, 43, 49, 43, 32, 128, 3, 1, 1, 1, true, false, false, true},
+      {"tile_256x128x64_or_128x128", 2, 0, 91, 93, 91, 93, 64, 128, 1, 1, 1, 1, false, false, false, true},
+      {"tile_256x64x32_4w_s2_2c", 192, 2, 17, 17, 17, 17, 32, 64, 3, 1, 1, 1, false, false, false, true},
+      {"tile_256x64x32_tail_co48", 192, 0, 17, 17, 17, 17, 32, 48, 1, 1, 1, 1, false, false, false, false},
+      {"near_up_2x_128x128", 2, 0, 33, 35, 66, 70, 32, 128, 1, 1, 1, 1, false, false, true, true},
+  };
+  for (const auto& tc : cases) run_conv3d_case(tc, rng, stream);
 }
 
 }  // namespace
 
 int main() {
   return test_gpu::run("video_vae_patch_and_conv3d", [] {
-    test_gpu::VramScope vram;
     const gpu::Stream stream = gpu::Stream::create(true);
     Rng rng{0x56494456414533ULL};
+    // Warm CUDA module + graph pool / sanitizer shadow state once before steady-state VramScope baseline.
+    test_conv3d_bf16(rng, stream.get());
+    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    test_gpu::VramScope vram;
     test_build_rope_and_embed(rng, stream.get());
     test_add_scaled_swiglu_blend_and_finalize(rng, stream.get());
     test_conv3d_bf16(rng, stream.get());

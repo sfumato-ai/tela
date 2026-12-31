@@ -16,33 +16,56 @@ namespace {
 constexpr int k_patch_channels = 12;
 constexpr int k_im2col_threads = 256;
 
+__host__ __device__ constexpr int smem_stride_for(int bk) noexcept {
+  return (bk == 64) ? 64 : ((bk == 32) ? 32 : 24);
+}
+
 using kernels::is_aligned16;
 using kernels::is_aligned8;
 
 template <int BK>
 __device__ __forceinline__ int smem_off(int row, int chunk) {
-  if constexpr (BK == 32) return row * 32 + ((chunk ^ ((row >> 1) & 3)) << 3);
+  if constexpr (BK == 64) return kernels::swizzle_chunk<8>(row, chunk);
+  else if constexpr (BK == 32) return row * 32 + ((chunk ^ ((row >> 1) & 3)) << 3);
   else return row * 24 + (chunk << 3);
+}
+
+__device__ __forceinline__ void cp_async16_l2(std::uint32_t smem_dst, const void* gmem_src, int src_bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;"
+               :: "r"(smem_dst), "l"(gmem_src), "r"(src_bytes)
+               : "memory");
+#else
+  kernels::cp_async16(smem_dst, gmem_src, src_bytes);
+#endif
 }
 
 struct ConvKIter {
   int dt = 0;
+  int tap = 0;
   int kh = 0;
   int kw = 0;
   int c0 = 0;
   std::size_t w_off = 0;
+  std::ptrdiff_t in_off = 0;
 
   template <int BK, bool CIn12>
-  __device__ __forceinline__ void advance(int c_in, std::size_t dt_stride) {
+  __device__ __forceinline__ void advance(int c_in, std::size_t dt_stride, std::ptrdiff_t row_step_off) {
     if constexpr (CIn12) {
+      ++tap;
       if (++kw == 3) {
         kw = 0;
         if (++kh == 3) {
           kh = 0;
+          tap = 0;
           ++dt;
           w_off = std::size_t(dt) * dt_stride;
+          in_off = 0;
           return;
         }
+        in_off += row_step_off;
+      } else {
+        in_off += c_in;
       }
       w_off += std::size_t(c_in);
     } else {
@@ -50,13 +73,20 @@ struct ConvKIter {
       w_off += BK;
       if (c0 == c_in) {
         c0 = 0;
+        ++tap;
         if (++kw == 3) {
           kw = 0;
           if (++kh == 3) {
             kh = 0;
+            tap = 0;
             ++dt;
             w_off = std::size_t(dt) * dt_stride;
+            in_off = 0;
+            return;
           }
+          in_off += row_step_off;
+        } else {
+          in_off += c_in;
         }
       }
     }
@@ -75,7 +105,7 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
   constexpr int k_mt = k_wm / 16;
   constexpr int k_nt = k_wn / 8;
   constexpr int k_chunks = CIn12 ? (BK / 4) : (BK / 8);
-  constexpr int k_smem_stride = (BK == 32) ? 32 : 24;
+  constexpr int k_smem_stride = smem_stride_for(BK);
   constexpr int k_stage_a = BM * k_smem_stride;
   constexpr int k_stage_b = BN * k_smem_stride;
   constexpr int k_stage_elems = k_stage_a + k_stage_b;
@@ -86,7 +116,9 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
   constexpr int k_vecs_per_row = k_wn / 8;
 
   static_assert((BM * k_chunks) % k_threads == 0);
-  static_assert(Stages >= 3);
+  static_assert((k_row_step % 8) == 0);
+  static_assert(k_load_b <= 32);
+  static_assert(Stages >= 2);
   static_assert(Stages * k_stage_elems * int(sizeof(__nv_bfloat16)) >=
                 k_warps * 16 * k_epi_stride * int(sizeof(float)));
 
@@ -119,9 +151,27 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
   const int row0 = tid / k_chunks;
   const int c_sub = CIn12 ? (chk * 4) : (chk * 8);
 
-  int a_bh[k_load_a];
-  int a_bw[k_load_a];
-  std::uint32_t a_soff[k_load_a];
+  // k_row_step % 8 == 0 preserves the 8-row SMEM swizzle phase across iterations, eliminating offset arrays.
+  const std::uint32_t a_soff0 =
+      CIn12 ? static_cast<std::uint32_t>((row0 * k_smem_stride + chk * 4) * int(sizeof(__nv_bfloat16)))
+            : static_cast<std::uint32_t>(smem_off<BK>(row0, chk) * int(sizeof(__nv_bfloat16)));
+  const std::uint32_t b_soff0 =
+      CIn12 ? static_cast<std::uint32_t>((k_stage_a + row0 * k_smem_stride + chk * 4) * int(sizeof(__nv_bfloat16)))
+            : static_cast<std::uint32_t>((k_stage_a + smem_off<BK>(row0, chk)) * int(sizeof(__nv_bfloat16)));
+  constexpr std::uint32_t k_row_step_bytes = static_cast<std::uint32_t>(k_row_step * k_smem_stride *
+                                                                        int(sizeof(__nv_bfloat16)));
+
+  const bool c_in_ok = !CIn12 || (c_sub < k_patch_channels);
+  std::ptrdiff_t a_base[NearUp2x ? 1 : k_load_a];
+  constexpr int k_mask_words = (k_load_a + 2) / 3;
+  std::uint32_t a_masks[NearUp2x ? 1 : k_mask_words];
+  if constexpr (!NearUp2x) {
+#pragma unroll
+    for (int w = 0; w < k_mask_words; ++w) a_masks[w] = 0u;
+  }
+  int a_bh[NearUp2x ? k_load_a : 1];
+  int a_bw[NearUp2x ? k_load_a : 1];
+
 #pragma unroll
   for (int i = 0; i < k_load_a; ++i) {
     const int r = row0 + i * k_row_step;
@@ -129,38 +179,44 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
     if (ghw < hw_out) {
       const int oh = ghw / p.w_out;
       const int ow = ghw - oh * p.w_out;
-      a_bh[i] = NearUp2x ? (oh - 1) : (oh * p.stride - p.pad_top);
-      a_bw[i] = NearUp2x ? (ow - 1) : (ow * p.stride - p.pad_left);
+      const int bh = NearUp2x ? (oh - 1) : (oh * p.stride - p.pad_top);
+      const int bw = NearUp2x ? (ow - 1) : (ow * p.stride - p.pad_left);
+      if constexpr (NearUp2x) {
+        a_bh[i] = bh;
+        a_bw[i] = bw;
+      } else {
+        a_base[i] = (std::ptrdiff_t(bh) * p.w_in + bw) * p.c_in + c_sub;
+        if (c_in_ok) {
+          std::uint32_t m = 0u;
+#pragma unroll
+          for (int kh = 0; kh < 3; ++kh) {
+            const bool hok = (bh + kh >= 0) && (bh + kh < p.h_in);
+#pragma unroll
+            for (int kw = 0; kw < 3; ++kw) {
+              if (hok && (bw + kw >= 0) && (bw + kw < p.w_in)) m |= 1u << (kh * 3 + kw);
+            }
+          }
+          a_masks[i / 3] |= m << ((i % 3) * 10);
+        }
+      }
     } else {
-      a_bh[i] = -1000;
-      a_bw[i] = -1000;
-    }
-    if constexpr (CIn12) {
-      a_soff[i] = static_cast<std::uint32_t>((r * k_smem_stride + chk * 4) * int(sizeof(__nv_bfloat16)));
-    } else {
-      a_soff[i] = static_cast<std::uint32_t>(smem_off<BK>(r, chk) * int(sizeof(__nv_bfloat16)));
+      if constexpr (NearUp2x) {
+        a_bh[i] = -1000;
+        a_bw[i] = -1000;
+      } else {
+        a_base[i] = 0;
+      }
     }
   }
 
-  std::size_t b_goff[k_load_b];
-  std::uint32_t b_soff[k_load_b];
-  bool b_valid[k_load_b];
   const std::size_t w_co_stride = std::size_t(9) * p.c_in;
+  const std::size_t b_goff0 = std::size_t(n0 + row0) * w_co_stride + c_sub;
+  const std::size_t b_step = std::size_t(k_row_step) * w_co_stride;
+  std::uint32_t b_vmask = 0u;
 #pragma unroll
   for (int i = 0; i < k_load_b; ++i) {
     const int r = row0 + i * k_row_step;
-    const int gn = n0 + r;
-    b_valid[i] = (r < BN) && (gn < p.c_out) && (!CIn12 || c_sub < k_patch_channels);
-    b_goff[i] = b_valid[i] ? (std::size_t(gn) * w_co_stride + c_sub) : 0;
-    if constexpr (CIn12) {
-      b_soff[i] = (r < BN) ? static_cast<std::uint32_t>((k_stage_a + r * k_smem_stride + chk * 4) *
-                                                        int(sizeof(__nv_bfloat16)))
-                           : 0u;
-    } else {
-      b_soff[i] = (r < BN) ? static_cast<std::uint32_t>((k_stage_a + smem_off<BK>(r, chk)) *
-                                                        int(sizeof(__nv_bfloat16)))
-                           : 0u;
-    }
+    if (r < BN && n0 + r < p.c_out && c_in_ok) b_vmask |= (1u << i);
   }
 
   auto resolve_frame = [&](int dt) -> const __nv_bfloat16* {
@@ -180,33 +236,44 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
 
   const std::uint32_t smem_base = kernels::smem_addr(smem);
   constexpr std::uint32_t k_stage_bytes = std::uint32_t(k_stage_elems * sizeof(__nv_bfloat16));
-  const int h_lim = NearUp2x ? (p.h_in * 2) : p.h_in;
-  const int w_lim = NearUp2x ? (p.w_in * 2) : p.w_in;
+  const int h_lim = p.h_in * 2;
+  const int w_lim = p.w_in * 2;
+  const std::ptrdiff_t row_step_off = std::ptrdiff_t(p.w_in - 2) * p.c_in;
 
   auto issue_stage = [&](int stage_idx, const ConvKIter& ki) {
     const std::uint32_t st_addr = smem_base + std::uint32_t(stage_idx) * k_stage_bytes;
     const __nv_bfloat16* fptr = (ki.dt == 0) ? fp0 : ((ki.dt == 1) ? fp1 : fp2);
-    const int c_off = ki.c0 + c_sub;
-    const bool c_in_ok = !CIn12 || (c_sub < k_patch_channels);
+    if constexpr (NearUp2x) {
+      const int c_off = ki.c0 + c_sub;
 #pragma unroll
-    for (int i = 0; i < k_load_a; ++i) {
-      const int ih = a_bh[i] + ki.kh;
-      const int iw = a_bw[i] + ki.kw;
-      const bool ok = (fptr != nullptr) && c_in_ok && (ih >= 0) && (ih < h_lim) && (iw >= 0) && (iw < w_lim);
-      const int ih_src = NearUp2x ? (ih >> 1) : ih;
-      const int iw_src = NearUp2x ? (iw >> 1) : iw;
-      const __nv_bfloat16* gptr =
-          ok ? (fptr + (std::size_t(ih_src) * p.w_in + iw_src) * p.c_in + c_off) : p.x;
-      if constexpr (CIn12) kernels::cp_async8(st_addr + a_soff[i], gptr, ok ? 8 : 0);
-      else kernels::cp_async16(st_addr + a_soff[i], gptr, ok ? 16 : 0);
+      for (int i = 0; i < k_load_a; ++i) {
+        const int ih = a_bh[i] + ki.kh;
+        const int iw = a_bw[i] + ki.kw;
+        const bool ok = (fptr != nullptr) && (ih >= 0) && (ih < h_lim) && (iw >= 0) && (iw < w_lim);
+        const __nv_bfloat16* gptr =
+            ok ? (fptr + (std::size_t(ih >> 1) * p.w_in + (iw >> 1)) * p.c_in + c_off) : p.x;
+        cp_async16_l2(st_addr + a_soff0 + std::uint32_t(i) * k_row_step_bytes, gptr, ok ? 16 : 0);
+      }
+    } else {
+      const __nv_bfloat16* fbase = (fptr != nullptr) ? (fptr + ki.in_off + ki.c0) : nullptr;
+#pragma unroll
+      for (int i = 0; i < k_load_a; ++i) {
+        const bool ok = (fbase != nullptr) && (((a_masks[i / 3] >> ((i % 3) * 10 + ki.tap)) & 1u) != 0u);
+        const __nv_bfloat16* gptr = ok ? (fbase + a_base[i]) : p.x;
+        const std::uint32_t dst = st_addr + a_soff0 + std::uint32_t(i) * k_row_step_bytes;
+        if constexpr (CIn12) kernels::cp_async8(dst, gptr, ok ? 8 : 0);
+        else cp_async16_l2(dst, gptr, ok ? 16 : 0);
+      }
     }
-    const __nv_bfloat16* w_step = p.weight + ki.w_off;
+    const __nv_bfloat16* w_step = p.weight + ki.w_off + b_goff0;
 #pragma unroll
     for (int i = 0; i < k_load_b; ++i) {
       if (row0 + i * k_row_step < BN) {
-        const __nv_bfloat16* gptr = b_valid[i] ? (w_step + b_goff[i]) : p.weight;
-        if constexpr (CIn12) kernels::cp_async8(st_addr + b_soff[i], gptr, b_valid[i] ? 8 : 0);
-        else kernels::cp_async16(st_addr + b_soff[i], gptr, b_valid[i] ? 16 : 0);
+        const bool bv = ((b_vmask >> i) & 1u) != 0u;
+        const __nv_bfloat16* gptr = bv ? (w_step + std::size_t(i) * b_step) : p.weight;
+        const std::uint32_t dst = st_addr + b_soff0 + std::uint32_t(i) * k_row_step_bytes;
+        if constexpr (CIn12) kernels::cp_async8(dst, gptr, bv ? 8 : 0);
+        else cp_async16_l2(dst, gptr, bv ? 16 : 0);
       }
     }
   };
@@ -216,7 +283,7 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
   ConvKIter ki{};
   auto issue_and_advance = [&](int stage_idx) {
     issue_stage(stage_idx, ki);
-    ki.advance<BK, CIn12>(p.c_in, dt_stride);
+    ki.advance<BK, CIn12>(p.c_in, dt_stride, row_step_off);
   };
 #pragma unroll
   for (int s = 0; s < Stages - 1; ++s) {
@@ -240,14 +307,16 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
   int r_stage = 0;
   int w_stage = Stages - 1;
 
+  auto load_a_one = [&](std::uint32_t (&fa_m)[4], std::uint32_t rd_base, int k_chk, int mi) {
+    const int r = a_lane_row + mi * 16;
+    const std::uint32_t a_addr =
+        rd_base + std::uint32_t(smem_off<BK>(r, k_chk + a_lane_chk_bit) * int(sizeof(__nv_bfloat16)));
+    kernels::ldmatrix_x4(fa_m, a_addr);
+  };
+
   auto load_a_frag = [&](std::uint32_t (&fa)[k_mt][4], std::uint32_t rd_base, int k_chk) {
 #pragma unroll
-    for (int mi = 0; mi < k_mt; ++mi) {
-      const int r = a_lane_row + mi * 16;
-      const std::uint32_t a_addr =
-          rd_base + std::uint32_t(smem_off<BK>(r, k_chk + a_lane_chk_bit) * int(sizeof(__nv_bfloat16)));
-      kernels::ldmatrix_x4(fa[mi], a_addr);
-    }
+    for (int mi = 0; mi < k_mt; ++mi) load_a_one(fa[mi], rd_base, k_chk, mi);
   };
 
   auto load_b_pair = [&](std::uint32_t (&fb)[4], std::uint32_t rd_b_base, int k_chk, int ni) {
@@ -280,7 +349,7 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
     __syncthreads();
   }
 
-  std::uint32_t fa[2][k_mt][4];
+  std::uint32_t fa[k_sub_iters > 1 ? 2 : 1][k_mt][4];
   std::uint32_t fb[2][4];
   std::uint32_t fb_odd[2];
   if (total_k > 0) {
@@ -291,6 +360,9 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
   }
 
   for (int step = 0; step < total_k; ++step) {
+    if (step + (Stages - 1) < total_k) issue_and_advance(w_stage);
+    kernels::cp_async_commit();
+
     const std::uint32_t rd_base = smem_base + std::uint32_t(r_stage) * k_stage_bytes;
     const std::uint32_t rd_b_base = rd_base + std::uint32_t(k_stage_a * sizeof(__nv_bfloat16));
 
@@ -302,12 +374,22 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
           load_b_pair(fb[(p_idx + 1) & 1], rd_b_base, cur_chk, ni + 2);
         } else if constexpr ((k_nt & 1) != 0) {
           load_b_odd(fb_odd, rd_b_base, cur_chk);
+        } else if constexpr ((k_pairs & 1) == 0 && k_sub_iters > 1) {
+          if (load_next) load_b_pair(fb[0], rd_b_base, next_chk, 0);
+        }
+        if constexpr (k_sub_iters > 1 && (k_nt & 1) == 0) {
+          if (load_next) {
+            if constexpr (k_pairs == k_mt) load_a_one(fa[next_buf][p_idx], rd_base, next_chk, p_idx);
+            else if (p_idx + 1 == k_pairs) load_a_frag(fa[next_buf], rd_base, next_chk);
+          }
         }
         mma_b_pair(fa[cur_buf], fb[p_idx & 1], ni);
       }
-      if (load_next) {
-        load_a_frag(fa[next_buf], rd_base, next_chk);
-        if constexpr (k_pairs > 0) load_b_pair(fb[0], rd_b_base, next_chk, 0);
+      if constexpr (k_sub_iters > 1 && ((k_nt & 1) != 0 || (k_pairs & 1) != 0)) {
+        if (load_next) {
+          load_a_frag(fa[next_buf], rd_base, next_chk);
+          if constexpr (k_pairs > 0) load_b_pair(fb[0], rd_b_base, next_chk, 0);
+        }
       }
       if constexpr ((k_nt & 1) != 0) {
         constexpr int ni = k_nt - 1;
@@ -320,18 +402,10 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
 
 #pragma unroll
     for (int ks = 0; ks < k_sub_iters; ++ks) {
-      if constexpr (k_sub_iters == 1) {
-        if (step + (Stages - 1) < total_k) issue_and_advance(w_stage);
-        kernels::cp_async_commit();
-      }
       const bool has_next = (ks + 1 < k_sub_iters);
-      run_ks(ks & 1, ks * 2, has_next, (ks + 1) & 1, (ks + 1) * 2);
-      if constexpr (k_sub_iters >= 2) {
-        if (ks == 0) {
-          if (step + (Stages - 1) < total_k) issue_and_advance(w_stage);
-          kernels::cp_async_commit();
-        }
-      }
+      const int cur = (k_sub_iters > 1) ? (ks & 1) : 0;
+      const int nxt = (k_sub_iters > 1) ? ((ks + 1) & 1) : 0;
+      run_ks(cur, ks * 2, has_next, nxt, (ks + 1) * 2);
     }
 
     if (++r_stage == Stages) r_stage = 0;
@@ -416,7 +490,7 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
 template <int BM, int BN, int BK, int WarpsM, int WarpsN, int Stages, int MinBlocks, bool NearUp2x, bool CIn12 = false>
 void launch_implicit_gemm(const Conv3dParams& p, cudaStream_t stream) {
   constexpr int k_threads = WarpsM * WarpsN * 32;
-  constexpr int k_smem_stride = (BK == 32) ? 32 : 24;
+  constexpr int k_smem_stride = smem_stride_for(BK);
   constexpr int k_smem_bytes = Stages * (BM + BN) * k_smem_stride * int(sizeof(__nv_bfloat16));
 
   const int hw_out = p.h_out * p.w_out;
@@ -557,20 +631,31 @@ void conv3d_bf16(const Conv3dParams& p, cudaStream_t stream) {
   TELA_CHECK(is_aligned16(p.x) && is_aligned16(p.weight) && (p.cache == nullptr || is_aligned16(p.cache)),
            "conv3d_bf16: x, cache, and weight must be 16-byte aligned");
 
-  const std::size_t total_m = std::size_t(p.frames) * std::size_t(p.h_out) * std::size_t(p.w_out);
+  const int hw_out = p.h_out * p.w_out;
+  const std::size_t total_m = std::size_t(p.frames) * std::size_t(hw_out);
   kernels::dispatch_bool(p.nearest_up_2x, [&](auto up_tag) {
     constexpr bool k_up = decltype(up_tag)::value;
     if (p.c_in % 32 == 0) {
       const int smem_optin = kernels::device_smem_per_block_optin();
-      if (p.c_out % 160 == 0 && total_m >= 16384 && smem_optin >= 4 * (128 + 160) * 32 * int(sizeof(__nv_bfloat16))) {
+      constexpr int k_smem_128x160 = 4 * (128 + 160) * 32 * int(sizeof(__nv_bfloat16));
+      constexpr int k_smem_256x128_bk64 = 2 * (256 + 128) * 64 * int(sizeof(__nv_bfloat16));
+      if (p.c_out % 160 == 0 && total_m >= 16384 && smem_optin >= k_smem_128x160) {
         launch_implicit_gemm<128, 160, 32, 2, 4, 4, 1, k_up>(p, stream);
-      } else if (p.c_out % 128 == 0 && total_m >= 16384 && smem_optin >= 4 * (128 + 128) * 32 * int(sizeof(__nv_bfloat16))) {
-        launch_implicit_gemm<128, 128, 32, 2, 4, 4, 1, k_up>(p, stream);
+      } else if (p.c_out % 128 == 0 && total_m >= 4096 && hw_out >= 128) {
+        if constexpr (!k_up) {
+          // Ada (sm_89) pairs large L2 with 1-CTA/SM BK=64 to halve barrier rate on large shapes.
+          if (p.c_in % 64 == 0 && total_m >= 16384 && hw_out >= 256 && kernels::device_cc() == 89 &&
+              smem_optin >= k_smem_256x128_bk64) {
+            launch_implicit_gemm<256, 128, 64, 4, 2, 2, 1, false>(p, stream);
+            return;
+          }
+        }
+        launch_implicit_gemm<128, 128, 32, 2, 2, 3, 2, k_up>(p, stream);
       } else if ((p.c_out % 128 == 0 || p.c_out % 160 == 0) && total_m >= 4096) {
         bool pick_160 = (p.c_out % 160 == 0) && (p.c_out % 128 != 0);
         if (p.c_out % 160 == 0 && p.c_out % 128 == 0) {
           const int wave = std::max(1, kernels::device_sm_count() * 2);
-          const int grid_m = ((p.h_out * p.w_out + 63) / 64) * p.frames;
+          const int grid_m = ((hw_out + 63) / 64) * p.frames;
           const int c160 = grid_m * (p.c_out / 160);
           const int c128 = grid_m * (p.c_out / 128);
           const int w160 = ((c160 + wave - 1) / wave) * wave;
@@ -582,6 +667,9 @@ void conv3d_bf16(const Conv3dParams& p, cudaStream_t stream) {
         } else {
           launch_implicit_gemm<64, 128, 32, 1, 4, 3, 2, k_up>(p, stream);
         }
+      } else if (p.c_out <= 64 && total_m >= 16384 && hw_out >= 256 &&
+                 std::int64_t((hw_out + 255) / 256) * p.frames >= std::max(1, kernels::device_sm_count() * 2)) {
+        launch_implicit_gemm<256, 64, 32, 4, 1, 2, 2, k_up>(p, stream);
       } else if (p.c_out <= 64 && total_m >= 4096) {
         launch_implicit_gemm<128, 64, 32, 2, 2, 3, 2, k_up>(p, stream);
       } else {
