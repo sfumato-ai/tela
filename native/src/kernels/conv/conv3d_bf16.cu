@@ -20,6 +20,10 @@ __host__ __device__ constexpr int smem_stride_for(int bk) noexcept {
   return (bk == 64) ? 64 : ((bk == 32) ? 32 : 24);
 }
 
+__host__ __device__ constexpr int smem_bytes_for(int bm, int bn, int bk, int stages) noexcept {
+  return stages * (bm + bn) * smem_stride_for(bk) * int(sizeof(__nv_bfloat16));
+}
+
 using kernels::is_aligned16;
 using kernels::is_aligned8;
 
@@ -162,15 +166,15 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
                                                                         int(sizeof(__nv_bfloat16)));
 
   const bool c_in_ok = !CIn12 || (c_sub < k_patch_channels);
-  std::ptrdiff_t a_base[NearUp2x ? 1 : k_load_a];
+  [[maybe_unused]] std::ptrdiff_t a_base[NearUp2x ? 1 : k_load_a];
   constexpr int k_mask_words = (k_load_a + 2) / 3;
-  std::uint32_t a_masks[NearUp2x ? 1 : k_mask_words];
+  [[maybe_unused]] std::uint32_t a_masks[NearUp2x ? 1 : k_mask_words];
   if constexpr (!NearUp2x) {
 #pragma unroll
     for (int w = 0; w < k_mask_words; ++w) a_masks[w] = 0u;
   }
-  int a_bh[NearUp2x ? k_load_a : 1];
-  int a_bw[NearUp2x ? k_load_a : 1];
+  [[maybe_unused]] int a_bh[NearUp2x ? k_load_a : 1];
+  [[maybe_unused]] int a_bw[NearUp2x ? k_load_a : 1];
 
 #pragma unroll
   for (int i = 0; i < k_load_a; ++i) {
@@ -490,8 +494,7 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
 template <int BM, int BN, int BK, int WarpsM, int WarpsN, int Stages, int MinBlocks, bool NearUp2x, bool CIn12 = false>
 void launch_implicit_gemm(const Conv3dParams& p, cudaStream_t stream) {
   constexpr int k_threads = WarpsM * WarpsN * 32;
-  constexpr int k_smem_stride = smem_stride_for(BK);
-  constexpr int k_smem_bytes = Stages * (BM + BN) * k_smem_stride * int(sizeof(__nv_bfloat16));
+  constexpr int k_smem_bytes = smem_bytes_for(BM, BN, BK, Stages);
 
   const int hw_out = p.h_out * p.w_out;
   const int grid_hw = (hw_out + BM - 1) / BM;
@@ -637,15 +640,17 @@ void conv3d_bf16(const Conv3dParams& p, cudaStream_t stream) {
     constexpr bool k_up = decltype(up_tag)::value;
     if (p.c_in % 32 == 0) {
       const int smem_optin = kernels::device_smem_per_block_optin();
-      constexpr int k_smem_128x160 = 4 * (128 + 160) * 32 * int(sizeof(__nv_bfloat16));
-      constexpr int k_smem_256x128_bk64 = 2 * (256 + 128) * 64 * int(sizeof(__nv_bfloat16));
+      constexpr int k_smem_128x160 = smem_bytes_for(128, 160, 32, 4);
+      constexpr int k_smem_256x128_bk64 = smem_bytes_for(256, 128, 64, 2);
       if (p.c_out % 160 == 0 && total_m >= 16384 && smem_optin >= k_smem_128x160) {
         launch_implicit_gemm<128, 160, 32, 2, 4, 4, 1, k_up>(p, stream);
       } else if (p.c_out % 128 == 0 && total_m >= 4096 && hw_out >= 128) {
         if constexpr (!k_up) {
-          // Ada (sm_89) pairs large L2 with 1-CTA/SM BK=64 to halve barrier rate on large shapes.
-          if (p.c_in % 64 == 0 && total_m >= 16384 && hw_out >= 256 && kernels::device_cc() == 89 &&
-              smem_optin >= k_smem_256x128_bk64) {
+          // Pre-Hopper large-L2 GPUs (e.g. Ada) pair 1-CTA/SM BK=64 with full-wave grids to halve barrier rate.
+          const std::int64_t ctas_256x128 = std::int64_t((hw_out + 255) / 256) * p.frames * (p.c_out / 128);
+          if (p.c_in % 64 == 0 && total_m >= 16384 && hw_out >= 256 && !kernels::device_supports_pdl() &&
+              kernels::device_l2_bytes() >= (32ull << 20) && smem_optin >= k_smem_256x128_bk64 &&
+              ctas_256x128 >= std::max(1, kernels::device_sm_count())) {
             launch_implicit_gemm<256, 128, 64, 4, 2, 2, 1, false>(p, stream);
             return;
           }

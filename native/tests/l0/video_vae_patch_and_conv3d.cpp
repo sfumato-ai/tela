@@ -402,10 +402,11 @@ void run_conv3d_case(const Conv3dCase& tc, Rng& rng, cudaStream_t stream) {
 void test_conv3d_bf16(Rng& rng, cudaStream_t stream) {
   const Conv3dCase cases[] = {
       {"small_64x64_cache", 2, 2, 5, 7, 5, 7, 32, 32, 3, 1, 1, 1, false, false, false, false},
+      {"rgb_out_unaligned", 2, 1, 5, 7, 5, 7, 32, 3, 3, 1, 1, 1, false, false, false, false},
       {"win1_neg_row_step", 2, 0, 5, 1, 5, 1, 32, 32, 3, 1, 1, 1, true, false, false, false},
       {"cin12_stride2", 2, 0, 7, 9, 4, 5, 12, 32, 3, 2, 1, 1, true, false, false, false},
       {"tile_128x128x32_4w_s3_2c", 2, 1, 49, 43, 49, 43, 32, 128, 3, 1, 1, 1, true, false, false, true},
-      {"tile_256x128x64_or_128x128", 2, 0, 91, 93, 91, 93, 64, 128, 1, 1, 1, 1, false, false, false, true},
+      {"tile_256x128x64_or_128x128", 5, 0, 91, 93, 91, 93, 64, 128, 1, 1, 1, 1, false, false, false, true},
       {"tile_256x64x32_4w_s2_2c", 192, 2, 17, 17, 17, 17, 32, 64, 3, 1, 1, 1, false, false, false, true},
       {"tile_256x64x32_tail_co48", 192, 0, 17, 17, 17, 17, 32, 48, 1, 1, 1, 1, false, false, false, false},
       {"near_up_2x_128x128", 2, 0, 33, 35, 66, 70, 32, 128, 1, 1, 1, 1, false, false, true, true},
