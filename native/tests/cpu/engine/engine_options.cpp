@@ -1094,20 +1094,20 @@ TEST_NOINLINE void test_ref_tokens_window_audio(const model::Options& base) {
     require(!s2.is_mode && s2.path == R"(D:\audio\voice.wav)" && s2.option_value == "forced:400ms-2800ms",
             "parse_audio_spec handles Windows drive path with :START-END");
     const cli::AudioSpec s3 = cli::parse_audio_entry(R"(C:\dir\voice.wav)");
-    require(!s3.is_mode && s3.path == R"(C:\dir\voice.wav)" && s3.option_value.empty(),
-            "parse_audio_spec preserves Windows path without range");
+    require(!s3.is_mode && s3.path == R"(C:\dir\voice.wav)" && s3.option_value == "forced",
+            "parse_audio_spec preserves Windows path and marks forced mode");
     const cli::AudioSpec s4 = cli::parse_audio_entry("C:voice.wav");
-    require(!s4.is_mode && s4.path == "C:voice.wav" && s4.option_value.empty(),
-            "parse_audio_spec preserves Windows drive-relative path without range");
+    require(!s4.is_mode && s4.path == "C:voice.wav" && s4.option_value == "forced",
+            "parse_audio_spec preserves Windows drive-relative path and marks forced mode");
     const cli::AudioSpec s5 = cli::parse_audio_entry("C:voice.wav:0.4s-2.8s");
     require(!s5.is_mode && s5.path == "C:voice.wav" && s5.option_value == "forced:0.4s-2.8s",
             "parse_audio_spec splits Windows drive-relative path with range");
     const cli::AudioSpec s6 = cli::parse_audio_entry("clip-1-2.wav");
-    require(!s6.is_mode && s6.path == "clip-1-2.wav" && s6.option_value.empty(),
-            "parse_audio_spec preserves hyphenated filename without range");
+    require(!s6.is_mode && s6.path == "clip-1-2.wav" && s6.option_value == "forced",
+            "parse_audio_spec preserves hyphenated filename and marks forced mode");
     const cli::AudioSpec s7 = cli::parse_audio_entry("my:clip.wav");
-    require(!s7.is_mode && s7.path == "my:clip.wav" && s7.option_value.empty(),
-            "parse_audio_spec preserves colon filename when suffix is not a time window");
+    require(!s7.is_mode && s7.path == "my:clip.wav" && s7.option_value == "forced",
+            "parse_audio_spec preserves colon filename when suffix is not a time window and marks forced mode");
     const cli::AudioSpec s8 = cli::parse_audio_entry("forced:0.4s-2.8s");
     require(s8.is_mode && s8.path.empty() && s8.option_value == "forced:0.4s-2.8s",
             "parse_audio_spec parses forced:0.4s-2.8s");
@@ -1128,6 +1128,69 @@ TEST_NOINLINE void test_ref_tokens_window_audio(const model::Options& base) {
     require(spec.refs.size() == 1 && spec.refs[0] == R"(D:\audio\voice.wav)" &&
                 spec.options.size() == 1 && spec.options[0] == "audio=forced:0.4s-2.8s",
             "apply_spec_field splits local audio path and forced window");
+
+    // Bug A1: bare --audio <path> sets audio=forced and deduplicates matching --ref <video.mp4>.
+    {
+      cli::RenderSpec bare;
+      cli::apply_spec_field(bare, "refs", "drive-car-night-3s.mp4", cli::SpecMode::local_fs);
+      cli::apply_spec_field(bare, "audio", "drive-car-night-3s.mp4", cli::SpecMode::local_fs);
+      require(bare.refs.size() == 1 && bare.refs[0] == "drive-car-night-3s.mp4",
+              "apply_spec_field deduplicates --audio matching existing --ref video");
+      require(bare.options.size() == 1 && bare.options[0] == "audio=forced",
+              "apply_spec_field pushes audio=forced for bare --audio <path>");
+
+      cli::apply_spec_field(bare, "audio", "generate", cli::SpecMode::local_fs);
+      require(bare.options.size() == 2 && bare.options.back() == "audio=generate",
+              "explicit --audio generate after --audio <path> overrides forced");
+    }
+
+    // Bug A1: guide audio alias lookup (same path + canonical path) prevents redundant decode & pointer mismatch.
+    {
+      check::ScratchDir tmp("audio_guide_match");
+      const fs::path vid = tmp.dir / "drive-car-night-3s.mp4";
+      std::ofstream(vid) << "stub";
+      const fs::path rel = tmp.dir / "." / "drive-car-night-3s.mp4";
+      std::vector<cli::GuideRef> guides = {{vid, 0.0, 0, false}};
+      engine::Clip with_audio{};
+      with_audio.audio = {0.25f, -0.25f, 0.5f, -0.5f};
+      with_audio.audio_samples = 2;
+      with_audio.audio_rate = 44100;
+      std::vector<engine::Clip> clips = {with_audio};
+      require(cli::same_file_path(vid, rel), "same_file_path matches equivalent paths");
+      require(cli::find_matching_guide_audio(rel, guides, clips) == 0,
+              "find_matching_guide_audio matches equivalent guide video with audio");
+
+      engine::Clip silent{};
+      std::vector<engine::Clip> silent_clips = {silent};
+      require(cli::find_matching_guide_audio(vid, guides, silent_clips) == -1,
+              "find_matching_guide_audio ignores guide video without audio");
+    }
+
+    // Bug A2: resolve_clip_decode_target preserves native fps on MAGI-2/upscalers and 24 fps on H3.
+    {
+      engine::ModelSpec h3_spec{};
+      h3_spec.family = "h3";
+      h3_spec.default_fps = 24.f;
+      h3_spec.guide_target_fps = 24.f;
+      const cli::ClipDecodeTarget h3_t = cli::resolve_clip_decode_target(&h3_spec, false, 73);
+      require(h3_t.target_fps == 24.0 && h3_t.max_frames == 105, "H3 guide clips decode at 24 fps with frames+32 cap");
+
+      engine::ModelSpec magi2_spec{};
+      magi2_spec.family = "magi2";
+      magi2_spec.default_fps = 25.f;
+      magi2_spec.guide_target_fps = 0.f;
+      const cli::ClipDecodeTarget m2_t = cli::resolve_clip_decode_target(&magi2_spec, false, 75);
+      require(m2_t.target_fps == 0.0 && m2_t.max_frames == 0,
+              "MAGI-2 preserves native guide clip fps (no 30->24->12.5 double-resampling)");
+
+      engine::ModelSpec up_spec{};
+      up_spec.is_upscaler = true;
+      const cli::ClipDecodeTarget up_t = cli::resolve_clip_decode_target(&up_spec, false, 48);
+      require(up_t.target_fps == 0.0 && up_t.max_frames == 80, "upscaler preserves native fps and honors --frames cap");
+
+      const cli::ClipDecodeTarget fb_t = cli::resolve_clip_decode_target(nullptr, false, 73);
+      require(fb_t.target_fps == 24.0 && fb_t.max_frames == 105, "unprobed fallback retains 24 fps default");
+    }
   }
 }
 

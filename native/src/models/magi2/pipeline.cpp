@@ -117,6 +117,7 @@ engine::ModelSpec make_model_spec(const Config& cfg) noexcept {
   s.spatial_multiple = k_vae_spatial_stride;
   s.latent_channels = cfg.video_in_channels;
   s.default_fps = 25.0f;
+  s.guide_target_fps = 0.f;
   s.supports_video = true;
   s.supports_audio = true;
   s.requires_prompt = true;

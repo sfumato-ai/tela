@@ -235,6 +235,28 @@ std::optional<engine::Options> parse_guide_scale_options(const RefBundle& refs, 
                                                          std::span<const std::string> options);
 std::vector<engine::ClipScale> resolve_guide_scales(const RefBundle& refs, const engine::Family* family,
                                                     const engine::Options* opts, int out_w = 0, int out_h = 0);
+
+struct ClipDecodeTarget {
+  double target_fps = 24.0;
+  int max_frames = 0;
+};
+
+inline ClipDecodeTarget resolve_clip_decode_target(const engine::ModelSpec* spec, bool is_upscaler,
+                                                   int requested_frames) noexcept {
+  const bool eff_upscaler = is_upscaler || (spec != nullptr && spec->is_upscaler);
+  if (eff_upscaler) {
+    return {.target_fps = 0.0, .max_frames = requested_frames > 0 ? requested_frames + 32 : 0};
+  }
+  const double fps =
+      (spec != nullptr) ? (spec->guide_target_fps > 0.f ? static_cast<double>(spec->guide_target_fps) : 0.0) : 24.0;
+  const int max_f = (fps > 0.0 && requested_frames > 0) ? (requested_frames + 32) : 0;
+  return {.target_fps = fps, .max_frames = max_f};
+}
+
+bool same_file_path(const std::filesystem::path& a, const std::filesystem::path& b) noexcept;
+int find_matching_guide_audio(const std::filesystem::path& audio_path, std::span<const GuideRef> guides,
+                              std::span<const engine::Clip> clips) noexcept;
+
 LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps = 24.0,
                      const RefFitCredits* credits = nullptr, std::span<const engine::ClipScale> guide_scales = {});
 LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps = 24.0,

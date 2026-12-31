@@ -758,11 +758,13 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
       pre_spec && pre_spec->supports_streaming_source && !is_image_out && has_single_video_guide;
   RefBundle eager_refs = refs;
   if (pre_stream_source) eager_refs.guides.clear();
-  const double ref_fps = standalone_http_upscale ? 0.0 : 24.0;
+  const ClipDecodeTarget clip_target =
+      resolve_clip_decode_target(pre_spec ? &*pre_spec : nullptr, standalone_http_upscale, job.frames);
+  const int ref_frames = clip_target.max_frames > 0 ? job.frames : 0;
   const std::vector<engine::ClipScale> guide_scales = resolve_guide_scales(
       eager_refs, pre_family, parsed_eff ? &*parsed_eff : nullptr, job.width, job.height);
   serve::DecodedRefs<LoadedRefs> media =
-      load_request_refs(eager_refs, job.frames, ref_fps, guide_scales);
+      load_request_refs(eager_refs, ref_frames, clip_target.target_fps, guide_scales);
 
   const std::string eff_preview_val = find_option_value(eff, "preview");
   const bool preview_enabled =

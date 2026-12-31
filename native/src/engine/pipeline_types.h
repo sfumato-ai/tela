@@ -94,6 +94,7 @@ struct ModelSpec {
   bool supports_streaming_source = false;
   bool supports_streaming_sink = false;
   std::size_t min_vram_bytes = 0;
+  float guide_target_fps = 0.f;
 };
 
 struct ProbedModel {
