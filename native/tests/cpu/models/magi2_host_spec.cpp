@@ -2167,40 +2167,74 @@ void test_pick_moe_token_chunk() {
   const std::size_t per_asym = m2::moe_scratch_bytes_per_token(cfg, false);
   const std::size_t per_rot = m2::moe_scratch_bytes_per_token(cfg, true);
   check::require(per_asym > 0u && per_rot > per_asym, "non-asym convrot scratch per token must exceed asym");
+  check::require(m2::k_min_moe_token_chunk == m2::k_moe_token_chunk_align,
+                 "MoE token chunk floor matches alignment (no hardcoded 8192 floor)");
 
   // Small / zero sequence lengths clamp to k_min_moe_token_chunk.
   check::require(m2::pick_moe_token_chunk(0, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
                  "total_rows=0");
-  check::require(m2::pick_moe_token_chunk(4096, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
+  check::require(m2::pick_moe_token_chunk(2048, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
                  "total_rows<min");
   check::require(m2::pick_moe_token_chunk(60000, cfg, 0u, false) == m2::k_min_moe_token_chunk, "usable=0");
 
-  // Monotonicity with usable VRAM and clamping to [min, min(total_rows, max)].
+  // Monotonicity with scratch budget (direct budget / per_tok, no arbitrary /4 cliff).
   const std::array<std::size_t, 6> budgets = {
-      0u, std::size_t(1) << 30, std::size_t(4) << 30, std::size_t(8) << 30, std::size_t(16) << 30,
-      std::size_t(32) << 30,
+      0u, std::size_t(512) << 20, std::size_t(1) << 30, std::size_t(2) << 30, std::size_t(4) << 30,
+      std::size_t(8) << 30,
   };
   int prev = 0;
   for (std::size_t b : budgets) {
     const int c = m2::pick_moe_token_chunk(60000, cfg, b, false);
     check::require(c >= m2::k_min_moe_token_chunk && c <= m2::k_max_moe_token_chunk, "chunk range");
     check::require(c % m2::k_moe_token_chunk_align == 0, "chunk alignment");
-    check::require(c >= prev, "chunk must be monotonic in usable VRAM");
+    check::require(c >= prev, "chunk must be monotonic in scratch budget");
     prev = c;
   }
-  check::require(prev == m2::k_max_moe_token_chunk, "32 GiB usable must reach max chunk");
+  check::require(prev == m2::k_max_moe_token_chunk, "8 GiB scratch budget must reach max chunk");
 
   // Exact total_rows cap when total_rows lies in (min, max).
-  check::require(m2::pick_moe_token_chunk(13579, cfg, std::size_t(32) << 30, false) == 13579,
+  check::require(m2::pick_moe_token_chunk(13579, cfg, std::size_t(8) << 30, false) == 13579,
                  "chunk must not exceed total_rows");
 
   // Extra non-asym convrot scratch reduces chunk under an intermediate budget.
-  const std::size_t mid_budget = per_asym * 16384u * 4u;
+  const std::size_t mid_budget = per_asym * 16384u;
   const int c_asym = m2::pick_moe_token_chunk(60000, cfg, mid_budget, false);
   const int c_rot = m2::pick_moe_token_chunk(60000, cfg, mid_budget, true);
   check::require(c_asym == 16384 && c_rot < c_asym, "non-asym convrot extra scratch must shrink chunk");
 
-  std::printf("PASS magi2_host_spec: pick_moe_token_chunk ok (per_asym=%zuB, per_rot=%zuB)\n", per_asym, per_rot);
+  // Hardware-derived dense token chunk (L2 + SM count, zero hardcoded 4096).
+  check::require(m2::pick_dense_token_chunk(66769, 6144, std::size_t(6) << 20, 82) == 1280, "3090 dense chunk");
+  check::require(m2::pick_dense_token_chunk(66769, 6144, std::size_t(72) << 20, 128) == 3072, "4090 dense chunk");
+  check::require(m2::pick_dense_token_chunk(66769, 6144, std::size_t(96) << 20, 188) == 4096, "pro6000 dense chunk");
+  check::require(m2::pick_dense_token_chunk(30680, 256, std::size_t(72) << 20, 128) == 30680, "mini dit 1-chunk");
+  check::require(m2::pick_dense_token_chunk(66769, 6144, std::size_t(72) << 20, 128, 2048) == 2048,
+                 "explicit qkv_chunk override");
+
+  // Hardware-derived piece soft cap (zero hardcoded 1536 MiB cliff).
+  constexpr std::size_t k_slab = std::size_t(2) << 30;
+  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(8) << 30, std::nullopt, k_slab) == (std::size_t(1) << 30),
+                 "8 GiB GPU -> 1 GiB piece cap");
+  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(12) << 30, std::nullopt, k_slab) ==
+                     (std::size_t(1536) << 20),
+                 "12 GiB GPU -> 1.5 GiB piece cap");
+  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(24) << 30, std::nullopt, k_slab) == k_slab,
+                 "24 GiB GPU capped by slab_max_bytes");
+  check::require(m2::derive_piece_soft_cap_bytes(std::size_t(24) << 30, std::size_t(8) << 30, k_slab) ==
+                     (std::size_t(1) << 30),
+                 "explicit vram budget overrides device total");
+  check::require(m2::derive_piece_soft_cap_bytes(0u, std::nullopt, k_slab) == (k_slab / 2u),
+                 "unknown VRAM falls back to slab_max_bytes / 2");
+
+  // Config::validate accepts arbitrary positive adapter channels and rejects <= 0.
+  m2::Config custom_ch = cfg;
+  custom_ch.video_in_channels = 32;
+  custom_ch.audio_in_channels = 128;
+  custom_ch.text_in_channels = 4096;
+  m2::validate(custom_ch);
+  custom_ch.video_in_channels = 0;
+  check::require(!check::error_of([&] { m2::validate(custom_ch); }).empty(), "zero video_in_channels rejected");
+
+  std::printf("PASS magi2_host_spec: derived budgets & chunking ok (per_asym=%zuB, per_rot=%zuB)\n", per_asym, per_rot);
 }
 
 }  // namespace

@@ -27,6 +27,7 @@ admission::Ledger::Grant reserve_device_vram(int device, std::size_t bytes);
 
 namespace tela::vram {
 
+std::size_t headroom_bytes(int device = -1) noexcept;
 std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_bytes, std::size_t fixed_bytes = 0);
 
 }  // namespace tela::vram

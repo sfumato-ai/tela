@@ -97,9 +97,9 @@ struct Config {
                      const std::filesystem::path& config_json_override = {});
 };
 
-inline constexpr int k_min_moe_token_chunk = 8192;
-inline constexpr int k_max_moe_token_chunk = 32768;
 inline constexpr int k_moe_token_chunk_align = 4096;
+inline constexpr int k_min_moe_token_chunk = k_moe_token_chunk_align;
+inline constexpr int k_max_moe_token_chunk = 32768;
 inline constexpr std::size_t k_moe_tile_args_bytes = 16u;
 
 constexpr std::size_t moe_scratch_bytes_per_token(const Config& cfg, bool has_non_asym_convrot) noexcept {
@@ -116,18 +116,41 @@ constexpr std::size_t moe_scratch_bytes_per_token(const Config& cfg, bool has_no
   return persistent + down_peak + tile_overhead;
 }
 
-constexpr int pick_moe_token_chunk(int total_rows, const Config& cfg, std::size_t usable_vram_bytes,
+constexpr int pick_moe_token_chunk(int total_rows, const Config& cfg, std::size_t scratch_budget_bytes,
                                    bool has_non_asym_convrot) noexcept {
   if (total_rows <= k_min_moe_token_chunk) return k_min_moe_token_chunk;
   const std::size_t per_tok = moe_scratch_bytes_per_token(cfg, has_non_asym_convrot);
   if (per_tok == 0u) return k_min_moe_token_chunk;
-  const std::size_t budget = usable_vram_bytes / 4u;
-  const std::size_t raw = budget / per_tok;
+  const std::size_t raw = scratch_budget_bytes / per_tok;
   const std::size_t aligned = (raw / static_cast<std::size_t>(k_moe_token_chunk_align)) *
                               static_cast<std::size_t>(k_moe_token_chunk_align);
   const int capped = static_cast<int>(std::clamp<std::size_t>(
       aligned, static_cast<std::size_t>(k_min_moe_token_chunk), static_cast<std::size_t>(k_max_moe_token_chunk)));
   return std::max(k_min_moe_token_chunk, std::min(total_rows, capped));
+}
+
+constexpr int pick_dense_token_chunk(int total_rows, int hidden, std::size_t l2_bytes, int sm_count,
+                                     int explicit_chunk = 0) noexcept {
+  if (total_rows <= 0) return 1;
+  if (explicit_chunk > 0) return std::min(total_rows, explicit_chunk);
+  const std::size_t row_bytes = std::max<std::size_t>(1u, static_cast<std::size_t>(hidden) * 4u);
+  const std::size_t l2_rows = (l2_bytes > 0u) ? (l2_bytes / row_bytes) : static_cast<std::size_t>(total_rows);
+  const std::size_t sm_floor = static_cast<std::size_t>(std::max(1, sm_count)) * 16u;
+  constexpr std::size_t k_align_rows = 256u;
+  const std::size_t target = std::max(l2_rows, sm_floor);
+  const std::size_t aligned = std::max(k_align_rows, (target / k_align_rows) * k_align_rows);
+  return static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(total_rows), aligned));
+}
+
+constexpr std::size_t derive_piece_soft_cap_bytes(std::size_t total_vram_bytes,
+                                                  std::optional<std::size_t> explicit_budget_bytes,
+                                                  std::size_t slab_max_bytes) noexcept {
+  const std::size_t ceil_bytes = (slab_max_bytes > 0u) ? slab_max_bytes : (std::size_t(2) << 30);
+  const std::size_t floor_bytes = std::min(ceil_bytes, std::size_t(64) << 20);
+  const std::size_t vram_ref =
+      (explicit_budget_bytes.has_value() && *explicit_budget_bytes > 0u) ? *explicit_budget_bytes : total_vram_bytes;
+  if (vram_ref == 0u) return std::max(floor_bytes, ceil_bytes / 2u);
+  return std::clamp(vram_ref / 8u, floor_bytes, ceil_bytes);
 }
 
 bool is_magi2_checkpoint(const Safetensors& st) noexcept;

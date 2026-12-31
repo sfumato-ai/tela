@@ -39,9 +39,6 @@ namespace sw = seppia::weights;
 
 constexpr std::size_t k_align = 256u;
 constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
-constexpr std::size_t k_ring_headroom_bytes = std::size_t(1536) << 20;
-constexpr int k_max_ring_slots = 10;
-constexpr int k_token_chunk = 4096;
 constexpr float k_rms_eps = 1e-6f;
 static_assert(sizeof(smoe::TileArgs) == k_moe_tile_args_bytes, "TileArgs size mismatch");
 
@@ -233,7 +230,7 @@ int compute_ring_slots(const DitWeights& weights, int device, std::size_t scratc
   const int min_slots = min_ring_slots(weights);
   if (min_slots <= 0) return 0;
   const Pieces& sp = weights.stream_pieces();
-  const int max_slots = std::min(k_max_ring_slots, static_cast<int>(sp.copies.size()));
+  const int max_slots = std::min(min_slots * 2, static_cast<int>(sp.copies.size()));
   if (max_slots <= min_slots) return min_slots;
 
   const auto vinfo = cuda::try_device_vram_info(device);
@@ -247,7 +244,7 @@ int compute_ring_slots(const DitWeights& weights, int device, std::size_t scratc
   }
   const std::size_t post_b = sat_round_up(weights.post_upload_scratch_bytes(), k_align);
   const std::size_t avail = vram::sat_add(free_bytes, ring_cap);
-  const std::size_t reserve = vram::sat_add(vram::sat_add(scratch_growth, k_ring_headroom_bytes), post_b);
+  const std::size_t reserve = vram::sat_add(vram::sat_add(scratch_growth, vram::headroom_bytes(device)), post_b);
   std::size_t usable_for_ring = vram::sat_sub(avail, reserve);
   if (const auto& explicit_budget = weights.options().vram_budget_bytes;
       explicit_budget.has_value() && *explicit_budget > 0u) {
@@ -260,9 +257,9 @@ int compute_ring_slots(const DitWeights& weights, int device, std::size_t scratc
       std::clamp<std::size_t>(by_vram, static_cast<std::size_t>(min_slots), static_cast<std::size_t>(max_slots)));
 }
 
-linear::ext::Weight prepare_dense_weight(nn::Ctx& c, const linear::ext::Weight& w, int total_rows, bool force_hoist,
-                                         cudaStream_t stream) {
-  if (!w.is_asym_w4a8 || (!force_hoist && total_rows <= k_token_chunk)) return w;
+linear::ext::Weight prepare_dense_weight(nn::Ctx& c, const linear::ext::Weight& w, int total_rows, int token_chunk,
+                                         bool force_hoist, cudaStream_t stream) {
+  if (!w.is_asym_w4a8 || (!force_hoist && total_rows <= token_chunk)) return w;
   const std::size_t w_bytes =
       checked::mul(static_cast<std::size_t>(w.asym.rows), static_cast<std::size_t>(w.asym.cols));
   const nn::Workspace w_buf = c.alloc_ws(w_bytes);
@@ -313,9 +310,9 @@ void run_single_lora(nn::Ctx& c, const std::vector<lora::Factors>& lf, const __n
 
 void run_linear_chunked(nn::Ctx& c, const seppia::gpu::Facts& facts, const linear::ext::Weight& w,
                         const std::vector<lora::Factors>* lf, const __nv_bfloat16* x, int rows, int out_cols,
-                        __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream, int token_chunk = k_token_chunk) {
+                        __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream, int token_chunk) {
   const auto hoist_scope = c.scope();
-  const linear::ext::Weight eff_w = prepare_dense_weight(c, w, rows, false, stream);
+  const linear::ext::Weight eff_w = prepare_dense_weight(c, w, rows, token_chunk, false, stream);
   const int cols = eff_w.is_asym_w4a8 ? eff_w.asym.cols : eff_w.dense.cols;
   for (int r0 = 0; r0 < rows; r0 += token_chunk) {
     const int cnt = std::min(token_chunk, rows - r0);
@@ -338,7 +335,7 @@ void run_linear_chunked(nn::Ctx& c, const seppia::gpu::Facts& facts, const linea
 void run_grouped_linear(nn::Ctx& c, const seppia::gpu::Facts& facts, const linear::ext::Weight& w,
                         const std::array<std::vector<lora::Factors>, 3>* loras, int num_mod,
                         const __nv_bfloat16* x, std::array<int, 3> sizes, int total_rows, int out_cols,
-                        __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream, int token_chunk = k_token_chunk) {
+                        __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream, int token_chunk) {
   const int cols = w.is_asym_w4a8 ? w.asym.cols : w.dense.cols;
   if (num_mod == 1) {
     const std::vector<lora::Factors>* lf = loras ? &(*loras)[0] : nullptr;
@@ -500,7 +497,8 @@ void Dit::ensure_active_perm(int active_rows, cudaStream_t stream) {
 }
 
 void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
-               const gpu::Profile& profile, cudaStream_t stream) {
+               const gpu::Profile& profile, cudaStream_t stream, const WorkloadShape* workload,
+               std::span<const lora::File> loras) {
   release_all();
   device_ = opts.device;
   profile_ = profile;
@@ -510,10 +508,39 @@ void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOpt
   attn_path_ = profile.precision.dense;
   spark_path_ = profile.precision.sparse;
 
-  weights_ = DitWeights::load(checkpoint_path, opts, stream);
-  layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
-  ensure_sigma_slot();
-  loaded_ = true;
+  if (workload == nullptr) {
+    weights_ = DitWeights::load(checkpoint_path, opts, stream);
+    layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
+    ensure_sigma_slot();
+    loaded_ = true;
+    if (!loras.empty()) set_loras(loras, stream);
+    return;
+  }
+
+  try {
+    weights_ = DitWeights::prepare_layout(checkpoint_path, opts);
+    layer_loras_.assign(static_cast<std::size_t>(weights_.config().num_layers), LayerLoras{});
+    loaded_ = true;
+    if (!loras.empty()) set_loras(loras, stream);
+
+    std::size_t measured_scratch = scratch_bytes_for_chunk(
+        workload->total_rows, workload->valid_rows, workload->sizes, workload->spark_enabled, k_min_moe_token_chunk,
+        workload->reuse_tail_rows, workload->qkv_chunk);
+    if (workload->uncond_total_rows > 0) {
+      measured_scratch = std::max(
+          measured_scratch,
+          scratch_bytes_for_chunk(workload->uncond_total_rows, workload->uncond_total_rows, workload->uncond_sizes,
+                                  workload->spark_enabled, k_min_moe_token_chunk, 0, workload->qkv_chunk));
+    }
+    const std::size_t min_ring = weights_.estimate_min_ring_bytes(measured_scratch);
+    const std::size_t work_reserve =
+        checked::add(checked::add(measured_scratch, min_ring), vram::headroom_bytes(device_));
+    weights_.realize(work_reserve, stream);
+    ensure_sigma_slot();
+  } catch (...) {
+    release_all();
+    throw;
+  }
 }
 
 void Dit::set_loras(std::span<const lora::File> files, cudaStream_t stream) {
@@ -739,7 +766,8 @@ std::size_t Dit::ring_bytes() const noexcept {
 
 std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
                                         int reuse_tail_rows, int qkv_chunk) const {
-  const int chosen_chunk = compute_moe_token_chunk(total_rows);
+  const int chosen_chunk =
+      compute_moe_token_chunk(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
   const std::size_t need_s =
       scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, chosen_chunk, reuse_tail_rows, qkv_chunk);
   const std::size_t ds = vram::sat_sub(need_s, scratch_arena_.capacity());
@@ -752,7 +780,8 @@ std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::arr
   return checked::add(ds, dr);
 }
 
-int Dit::compute_moe_token_chunk(int total_rows) const noexcept {
+int Dit::compute_moe_token_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
+                                 int reuse_tail_rows, int qkv_chunk) const noexcept {
   if (!loaded_ || total_rows <= k_min_moe_token_chunk) return k_min_moe_token_chunk;
   const Config& cfg = weights_.config();
   bool has_moe = false;
@@ -773,7 +802,14 @@ int Dit::compute_moe_token_chunk(int total_rows) const noexcept {
     const std::size_t ring_growth = vram::sat_sub(ring_bytes(), ring_arena_.capacity());
     const std::size_t usable =
         vram::usable_bytes(device_, scratch_arena_.capacity(), explicit_cap, ring_growth);
-    return pick_moe_token_chunk(total_rows, cfg, usable, has_non_asym_convrot);
+    const std::size_t base_scratch = scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled,
+                                                             k_min_moe_token_chunk, reuse_tail_rows, qkv_chunk);
+    const std::size_t base_moe =
+        moe_scratch_bytes_per_token(cfg, has_non_asym_convrot) *
+        static_cast<std::size_t>(std::min(total_rows, k_min_moe_token_chunk));
+    const std::size_t fixed_scratch = vram::sat_sub(base_scratch, base_moe);
+    const std::size_t moe_budget = vram::sat_sub(usable, fixed_scratch);
+    return pick_moe_token_chunk(total_rows, cfg, moe_budget, has_non_asym_convrot);
   } catch (...) {
     try {
       perf::state().note("magi2_moe_chunk_fallback", "vram_probe_failed");
@@ -788,7 +824,8 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
   TELA_CHECK(loaded_, "magi2 dit: prepare_workspace called before load");
   const gpu::DeviceGuard dg(device_);
   ensure_sigma_slot();
-  const int chosen_chunk = compute_moe_token_chunk(total_rows);
+  const int chosen_chunk =
+      compute_moe_token_chunk(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
   if (chosen_chunk != moe_token_chunk_) {
     clear_graph();
     moe_token_chunk_ = chosen_chunk;
@@ -842,7 +879,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
   const int kv_dim = cfg.kv_dim();
   const int qkv_rows = cfg.qkv_rows();
   const int rope_cols = cfg.use_multimodal_rope ? 96 : 72;
-  const int token_chunk = (in.qkv_chunk > 0) ? in.qkv_chunk : k_token_chunk;
+  const int token_chunk =
+      pick_dense_token_chunk(s, hidden, profile_.facts.l2, profile_.facts.sms, in.qkv_chunk);
   const bool measuring = c.is_measuring();
   const float* sigma_dev = measuring ? nullptr : reinterpret_cast<const float*>(sigma_arena_.at(0));
 
@@ -886,7 +924,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
     int mod_off = 0;
     if (in.sizes[0] > 0) {
       const auto sub = c.scope();
-      const int chunk = std::min(in.sizes[0], k_token_chunk);
+      const int chunk = std::min(in.sizes[0], token_chunk);
       auto tmp_f32 = c.alloc<float>(chunk, mhc_dim);
       if (!measuring) {
         for (int r0 = 0; r0 < in.sizes[0]; r0 += chunk) {
@@ -903,7 +941,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
 
     if (in.sizes[1] > 0) {
       const auto sub = c.scope();
-      const int chunk = std::min(in.sizes[1], k_token_chunk);
+      const int chunk = std::min(in.sizes[1], token_chunk);
       auto tmp_f32 = c.alloc<float>(chunk, mhc_dim);
       if (!measuring) {
         for (int r0 = 0; r0 < in.sizes[1]; r0 += chunk) {
@@ -920,7 +958,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
 
     if (in.sizes[2] > 0) {
       const auto sub = c.scope();
-      const int chunk = std::min(in.sizes[2], k_token_chunk);
+      const int chunk = std::min(in.sizes[2], token_chunk);
       auto text_f32 = c.alloc<float>(chunk, cfg.text_in_channels);
       auto tmp_f32 = c.alloc<float>(chunk, mhc_dim);
       if (!measuring) {
@@ -1090,7 +1128,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             const auto qkv_hoist_scope = c.scope();
             const linear::ext::Weight wm_raw =
                 (m_attn == 1) ? aw.linear_qkv : slice_ext_weight(aw.linear_qkv, m * qkv_rows, qkv_rows, measuring);
-            const linear::ext::Weight wm = prepare_dense_weight(c, wm_raw, nm, false, stream);
+            const linear::ext::Weight wm = prepare_dense_weight(c, wm_raw, nm, token_chunk, false, stream);
             const std::vector<lora::Factors>& lf = ll.qkv[static_cast<std::size_t>(m)];
             for (int r0 = 0; r0 < nm; r0 += token_chunk) {
               const int cnt = std::min(token_chunk, nm - r0);
@@ -1234,10 +1272,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 c,
                 slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size,
                                  measuring),
-                nm, false, stream);
+                nm, token_chunk, false, stream);
             const linear::ext::Weight dn_w =
-                prepare_dense_weight(c, slice_ext_weight(mw_gu.down_proj, m * hidden, hidden, measuring), nm, false,
-                                     stream);
+                prepare_dense_weight(c, slice_ext_weight(mw_gu.down_proj, m * hidden, hidden, measuring), nm,
+                                     token_chunk, false, stream);
             const std::vector<lora::Factors>& gu_lf = ll.mm_gu[static_cast<std::size_t>(m)];
             const std::vector<lora::Factors>& dn_lf = ll.mm_dn[static_cast<std::size_t>(m)];
             for (int r0 = 0; r0 < nm; r0 += token_chunk) {
@@ -1271,7 +1309,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                   c,
                   slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size,
                                    measuring),
-                  nm, false, stream);
+                  nm, token_chunk, false, stream);
               const std::vector<lora::Factors>& gu_lf = ll.mm_gu[static_cast<std::size_t>(m)];
               for (int r0 = 0; r0 < nm; r0 += token_chunk) {
                 const int cnt = std::min(token_chunk, nm - r0);
@@ -1330,10 +1368,12 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
 
           const int active_modalities =
               (eff_sizes[0] > 0 ? 1 : 0) + (eff_sizes[1] > 0 ? 1 : 0) + (eff_sizes[2] > 0 ? 1 : 0);
-          const linear::ext::Weight split_w = prepare_dense_weight(c, mw.split_linear, eff_s, true, stream);
-          const linear::ext::Weight sh_gu_w = prepare_dense_weight(c, mw.shared_gate_up_proj, eff_s, true, stream);
+          const linear::ext::Weight split_w =
+              prepare_dense_weight(c, mw.split_linear, eff_s, token_chunk, true, stream);
+          const linear::ext::Weight sh_gu_w =
+              prepare_dense_weight(c, mw.shared_gate_up_proj, eff_s, token_chunk, true, stream);
           const linear::ext::Weight sh_dn_w =
-              prepare_dense_weight(c, mw.shared_down_proj, eff_s, active_modalities > 1, stream);
+              prepare_dense_weight(c, mw.shared_down_proj, eff_s, token_chunk, active_modalities > 1, stream);
 
           for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
             const auto mod_hoist_scope = c.scope();
@@ -1341,10 +1381,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 c,
                 slice_ext_weight(mw.modality_gate_up_proj, m * 2 * cfg.modality_intermediate,
                                  2 * cfg.modality_intermediate, measuring),
-                nm, true, stream);
+                nm, token_chunk, true, stream);
             const linear::ext::Weight md_dn_w =
                 prepare_dense_weight(c, slice_ext_weight(mw.modality_down_proj, m * hidden, hidden, measuring), nm,
-                                     false, stream);
+                                     token_chunk, false, stream);
             const std::vector<lora::Factors>& gu_lf = ll.mod_gu[static_cast<std::size_t>(m)];
             const std::vector<lora::Factors>& dn_lf = ll.mod_dn[static_cast<std::size_t>(m)];
 
@@ -1601,7 +1641,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
 
         {
           const auto merge_hoist_scope = c.scope();
-          const linear::ext::Weight merge_w = prepare_dense_weight(c, mw_merge.merge_linear, eff_s, false, stream);
+          const linear::ext::Weight merge_w =
+              prepare_dense_weight(c, mw_merge.merge_linear, eff_s, token_chunk, false, stream);
           for (int r0 = 0; r0 < eff_s; r0 += token_chunk) {
             const int cnt = std::min(token_chunk, eff_s - r0);
             const auto merge_scope = c.scope();
@@ -1727,6 +1768,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
     if (graph_exec_ && graph_key_.has_value() && *graph_key_ == key) {
       CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream));
       ++graph_replays_;
+      perf::state().record_graph_replay();
       return;
     }
     clear_graph();
@@ -1747,8 +1789,19 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
     CUDA_CHECK(cudaGraphInstantiate(&graph_exec_, graph_, nullptr, nullptr, 0));
     graph_key_ = key;
     ++graph_captures_;
+    perf::state().record_graph_capture();
     CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream));
     return;
+  }
+
+  if (cuda_graph_mode_ == plan::CudaGraph::off) {
+    perf::state().record_graph_off(perf::k_off_user);
+  } else if (streamed) {
+    perf::state().record_graph_off(perf::k_off_streamed_blocks);
+  } else if (reuse_step_active) {
+    perf::state().record_graph_off(perf::k_off_dynamic_layout);
+  } else if (stream == nullptr) {
+    perf::state().record_graph_off(perf::k_off_default_stream);
   }
 
   if (!streamed) {

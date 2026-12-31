@@ -788,6 +788,27 @@ bool AudioVae::has_encoder() const noexcept { return impl_ && impl_->loaded && i
 std::size_t AudioVae::vram_bytes() const noexcept { return impl_ ? impl_->weights_arena.capacity() : 0u; }
 const AudioVaeConfig& AudioVae::config() const noexcept { return impl_->cfg; }
 
+std::size_t AudioVae::estimate_decode_vram_bytes(const std::filesystem::path& weights_path,
+                                                 const std::filesystem::path& stats_path, int steps) {
+  models::magi2::reject_pickle_or_zip(weights_path, "EAR_VAE weights");
+  models::magi2::reject_pickle_or_zip(stats_path, "EAR_VAE stats");
+  const Safetensors st(weights_path);
+  const AudioVaeConfig cfg = probe_audio_config(st);
+  std::vector<float> mean_host(static_cast<std::size_t>(cfg.latent_dim), 0.0f);
+  std::vector<float> std_host(static_cast<std::size_t>(cfg.latent_dim), 1.0f);
+  AudioWeights dummy{};
+  AudioPacker meas{.st = &st, .mean_host = mean_host, .std_host = std_host, .bump = Bump::measure()};
+  meas.walk(cfg, dummy);
+  const std::size_t weights_b = meas.bump.bytes();
+  nn::Ctx m = nn::Ctx::measure();
+  decode_impl(m, cfg, dummy, nullptr, steps, nullptr, nullptr);
+  const std::size_t stereo_b =
+      checked::mul(checked::mul(std::size_t(AudioVaeConfig::k_out_channels), std::size_t(cfg.output_samples(steps))),
+                   sizeof(float));
+  return checked::add(weights_b,
+                      checked::add(checked::round_up(m.total_bytes(), 256u), checked::round_up(stereo_b, 256u)));
+}
+
 std::size_t AudioVae::scratch_bytes(int steps) const {
   TELA_CHECK(is_loaded() && impl_->has_decoder, "AudioVae: decoder weights not loaded");
   nn::Ctx m = nn::Ctx::measure();

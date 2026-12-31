@@ -104,7 +104,7 @@ struct WeightLoadOptions {
   std::size_t slab_max_bytes = cuda::k_pin_slice_bytes;
   std::size_t max_slabs = cuda::k_pin_max_slices;
   std::size_t pin_headroom_bytes = 0;
-  std::size_t piece_soft_cap_bytes = std::size_t(1536) << 20;
+  std::size_t piece_soft_cap_bytes = 0;
   bool enable_tier1 = true;
   core::PlacementOrder placement_order = core::PlacementOrder::interleaved;
   std::filesystem::path config_json;
@@ -119,10 +119,13 @@ class DitWeights {
   DitWeights(const DitWeights&) = delete;
   DitWeights& operator=(const DitWeights&) = delete;
 
+  static DitWeights prepare_layout(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts);
   static DitWeights load(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
                          cudaStream_t stream);
   static DitWeights load(const std::filesystem::path& checkpoint_path, cudaStream_t stream);
 
+  std::size_t estimate_min_ring_bytes(std::size_t extra_vram_reserve_bytes = 0) const noexcept;
+  void realize(std::size_t vram_work_reserve_bytes, cudaStream_t stream);
   bool rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_t stream);
   void release_vram() noexcept;
   void release_all() noexcept;

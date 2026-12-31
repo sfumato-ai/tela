@@ -378,7 +378,8 @@ engine::RefModSummary build_refmod(const engine::RefModBuild& req) {
     wan_enc = wan_vae::Encoder::load(video_vae_path, stream);
     wan_guard.codec = wan_enc.get();
     TELA_CHECK(wan_enc->config().z_dim == k_magi2_refmod_schema.visual_channels,
-               "magi2 refmod: Wan2.2 VAE encoder z_dim mismatch (expected 48)");
+               "magi2 refmod: Wan2.2 VAE encoder z_dim " + std::to_string(wan_enc->config().z_dim) + " != expected " +
+                   std::to_string(k_magi2_refmod_schema.visual_channels));
 
     qwen35::OpenOptions qopts{};
     qopts.device = opts.device;
