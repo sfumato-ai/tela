@@ -74,7 +74,7 @@ std::vector<PinnedUploader::StagingOption> PinnedUploader::plan_staging_options(
     cur = next;
   }
   const std::size_t min_slot = std::min(req, k_min_slot_bytes);
-  if (k_ring_slots > 2) opts.push_back(StagingOption{2, min_slot});
+  if constexpr (k_ring_slots > 2) opts.push_back(StagingOption{2, min_slot});
   return opts;
 }
 
