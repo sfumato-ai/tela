@@ -37,9 +37,7 @@ struct Tier1BudgetInput {
   std::size_t pin_free_bytes = 0;
   std::size_t ram_avail_bytes = 0;
   std::size_t pin_headroom_bytes = 0;
-  std::size_t staging_reserve_bytes = 0;
   std::size_t runtime_reserve_bytes = 0;
-  std::size_t total_stream_bytes = 0;
   bool allow_pin = true;
 };
 static_assert(std::is_trivially_copyable_v<Tier1BudgetInput>);
@@ -47,7 +45,6 @@ static_assert(std::is_trivially_copyable_v<Tier1BudgetInput>);
 struct Tier1Budget {
   std::size_t host_pin_budget_bytes = 0;
   std::size_t runtime_reserve_bytes = 0;
-  std::size_t staging_reserve_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<Tier1Budget>);
 

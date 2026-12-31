@@ -1397,10 +1397,8 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
 
   const auto& pieces = impl_->pieces;
   std::vector<core::PieceSpec> specs(pieces.size());
-  std::size_t total_piece_bytes = 0;
   for (std::size_t i = 0; i < pieces.size(); ++i) {
     specs[i] = core::PieceSpec{pieces[i].bytes, opts_.device};
-    total_piece_bytes = checked::add(total_piece_bytes, pieces[i].bytes);
   }
 
   const std::size_t vram_budget =
@@ -1410,7 +1408,6 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
 
   const std::size_t staging_reserve = PinnedUploader::staging_pin_bytes();
   const std::size_t base_headroom = std::max(opts_.pin_headroom_bytes, os::host_pin_headroom_bytes());
-  const std::size_t est_stream_bytes = vram::sat_sub(total_piece_bytes, vram_budget);
 
   std::size_t host_pin_budget = 0;
   std::size_t runtime_reserve = 0;
@@ -1420,9 +1417,7 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
         .pin_free_bytes = hb.pin_free_bytes,
         .ram_avail_bytes = hb.avail_bytes,
         .pin_headroom_bytes = base_headroom,
-        .staging_reserve_bytes = staging_reserve,
         .runtime_reserve_bytes = opts_.host_pin_reserve_bytes,
-        .total_stream_bytes = est_stream_bytes,
         .allow_pin = hb.allow_pin,
     });
     runtime_reserve = t1.runtime_reserve_bytes;
@@ -1434,7 +1429,7 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
   core::TierPlanInput tin{};
   tin.vram_budget_bytes = vram_budget;
   tin.host_pin_budget_bytes = host_pin_budget;
-  tin.staging_pin_reserve_bytes = opts_.host_pin_budget_bytes.has_value() ? staging_reserve : 0;
+  tin.staging_pin_reserve_bytes = staging_reserve;
   tin.slab_max_bytes = opts_.slab_max_bytes;
   tin.max_slabs = opts_.max_slabs;
   tin.piece_align_bytes = k_align;
@@ -1467,8 +1462,10 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
     uploader_pinned_first = uploader_->prepare_gpu();
   }
 
+  const std::size_t slab_staging_headroom =
+      (plan_.disk_count > 0 && !uploader_pinned_first) ? staging_reserve : 0;
   const std::size_t slab_headroom =
-      checked::add(base_headroom, checked::add(runtime_reserve, uploader_pinned_first ? 0 : staging_reserve));
+      checked::add(base_headroom, checked::add(runtime_reserve, slab_staging_headroom));
   tier1_slabs_.reserve(plan_.slabs.size());
   for (std::size_t s = 0; s < plan_.slabs.size(); ++s) {
     const std::size_t slab_bytes = plan_.slabs[s].bytes;
@@ -1494,7 +1491,7 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
 
   if (plan_.disk_count > 0 && !uploader_pinned_first) {
     if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("magi2_tier2_stream");
-    if (!uploader_->prepare_gpu() && tier1_slabs_.size() > 1) {
+    if (!uploader_->prepare_gpu() && !tier1_slabs_.empty()) {
       const std::size_t last = tier1_slabs_.size() - 1;
       tier1_slabs_.pop_back();
       if (core::spill_tier1_from_slab(plan_, last) && !tier1_partial_pin_) {

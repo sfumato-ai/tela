@@ -192,9 +192,8 @@ void run_edge_cases(const fs::path& path, const std::vector<std::uint8_t>& ref) 
 
 #ifdef _WIN32
 void run_partial_upload_retry(const fs::path& path, const std::vector<std::uint8_t>& ref) {
-  constexpr std::size_t off = 137, chunk = tela::PinnedUploader::k_default_slot_bytes;
+  constexpr std::size_t off = 137;
   const std::size_t len = ref.size() - off;
-  require(len > chunk, "fixture must cross a staging slot");
   auto file = std::make_shared<os::MappedFile>(path);
   auto stream = tela::gpu::Stream::create();
   tela::Heap heap;
@@ -208,9 +207,13 @@ void run_partial_upload_retry(const fs::path& path, const std::vector<std::uint8
   os::set_env("TELA_HOST_PIN_LIMIT_MB", "256");
   auto prime = [&] { up->upload_streamed(dev.at(0), {file->data() + off, 0, 1, file.get()}, stream.get()); };
   prime();
-  if (!up->ready()) throw check::Skip{"two pinned staging slots unavailable"};
+  if (!up->ready()) throw check::Skip{"pinned staging ring unavailable"};
+  require(up->active_slots() >= 2 && up->active_slot_bytes() > 0, "at least two pinned staging slots required");
+  const std::size_t chunk = up->active_slot_bytes();
+  require(len > chunk, "fixture must cross a staging slot");
   const auto pins = tela::Pinned::total_pinned_bytes();
-  require(pins - baseline == 2 * (chunk + 2 * tela::PinnedUploader::k_direct_align_bytes), "two pinned slots required");
+  require(pins - baseline == tela::PinnedUploader::staging_pin_bytes(chunk, up->active_slots()),
+          "pinned staging ring bytes mismatch");
   constexpr std::uint8_t sentinel = 0xd3;
   CUDA_CHECK(cudaMemsetAsync(dev.at(0), sentinel, len, stream.get()));
   std::vector<std::uint8_t> back(len);
@@ -315,16 +318,39 @@ void run_cached_retry(const fs::path& path, const std::vector<std::uint8_t>& ref
 
 void run_download_roundtrip(const std::vector<std::uint8_t>& ref) {
   constexpr std::size_t k_slot_bytes = std::size_t(4) << 20;
-  constexpr std::size_t k_bytes = (std::size_t(9) << 20) + 321;
+  constexpr std::size_t k_wrap_bytes = 5 * k_slot_bytes + 321;
   tela::PinnedUploader up("test_core_io_download", k_slot_bytes, 4);
   tela::Arena dev;
-  dev.resize(k_bytes);
+  dev.resize(k_wrap_bytes);
   tela::gpu::Stream stream = tela::gpu::Stream::create(true);
-  up.upload(dev.at(0), ref.data(), k_bytes, stream.get());
-  std::vector<std::uint8_t> back(k_bytes, 0);
-  up.download(back.data(), dev.at(0), k_bytes, stream.get());
-  require(up.ready(), "PinnedUploader::download exercised staged pinned path");
-  require(std::memcmp(back.data(), ref.data(), k_bytes) == 0, "PinnedUploader::download bit-exact parity");
+  // Advance ring slot_ to non-zero before >4-slot wraparound download.
+  up.upload(dev.at(0), ref.data(), k_slot_bytes, stream.get());
+  up.upload(dev.at(0), ref.data(), k_wrap_bytes, stream.get());
+  std::vector<std::uint8_t> back(k_wrap_bytes, 0);
+  up.download(back.data(), dev.at(0), k_wrap_bytes, stream.get());
+  require(up.ready() && up.active_slots() == tela::PinnedUploader::k_ring_slots,
+          "PinnedUploader::download exercised 4-slot staged pinned ring");
+  require(std::memcmp(back.data(), ref.data(), k_wrap_bytes) == 0,
+          "PinnedUploader::download 4-slot wraparound FIFO bit-exact parity");
+
+  struct ChunkOrderCtx {
+    std::vector<std::uint8_t> out;
+    int chunks = 0;
+  } ctx{};
+  ctx.out.reserve(k_wrap_bytes);
+  up.download_chunks(
+      dev.at(0), k_wrap_bytes, stream.get(),
+      [](void* raw, const std::byte* data, std::size_t n) {
+        auto* c = static_cast<ChunkOrderCtx*>(raw);
+        const auto* u8 = reinterpret_cast<const std::uint8_t*>(data);
+        c->out.insert(c->out.end(), u8, u8 + n);
+        ++c->chunks;
+      },
+      &ctx);
+  require(ctx.chunks == 6 && ctx.out.size() == k_wrap_bytes,
+          "download_chunks emitted all 6 chunks across 4-slot wraparound");
+  require(std::memcmp(ctx.out.data(), ref.data(), k_wrap_bytes) == 0,
+          "download_chunks 4-slot wraparound FIFO order exact");
   up.release_staging();
 }
 

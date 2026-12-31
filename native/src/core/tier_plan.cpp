@@ -268,14 +268,10 @@ Tier1Budget plan_tier1_budget(const Tier1BudgetInput& in) noexcept {
   const std::size_t ram_above_floor =
       in.ram_avail_bytes > in.pin_headroom_bytes ? (in.ram_avail_bytes - in.pin_headroom_bytes) : 0;
   const std::size_t raw_cap = std::min(in.pin_free_bytes, ram_above_floor);
-  const std::size_t runtime_res = std::min(in.runtime_reserve_bytes, raw_cap / 4);
-  const std::size_t usable_cap = raw_cap - runtime_res;
-  const bool needs_disk = in.staging_reserve_bytes > 0 && in.total_stream_bytes > usable_cap;
-  const std::size_t staging_res = needs_disk ? std::min(in.staging_reserve_bytes, usable_cap) : 0;
+  const std::size_t runtime_res = std::min(in.runtime_reserve_bytes, raw_cap);
   return Tier1Budget{
-      .host_pin_budget_bytes = usable_cap - staging_res,
+      .host_pin_budget_bytes = raw_cap - runtime_res,
       .runtime_reserve_bytes = runtime_res,
-      .staging_reserve_bytes = staging_res,
   };
 }
 

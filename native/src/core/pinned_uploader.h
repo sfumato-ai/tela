@@ -32,13 +32,18 @@ class PinnedUploader {
     int slots = 0;
     std::size_t slot_bytes = 0;
   };
+  struct PinRetryState {
+    std::size_t pin_owned = 0;
+    std::size_t ram_owned = 0;
+    std::size_t ram_budget = 0;
+    std::size_t pin_limit = 0;
+  };
 
   static constexpr int k_ring_slots = 4;
   static constexpr std::size_t k_default_slot_bytes = std::size_t(32) << 20;
   static constexpr std::size_t k_min_slot_bytes = std::size_t(4) << 20;
   static constexpr std::size_t k_min_chunk_bytes = std::size_t(256) << 10;
   static constexpr std::size_t k_parallel_min_bytes = std::size_t(4) << 20;
-  static constexpr std::size_t k_direct_parallel_slice_bytes = std::size_t(4) << 20;
   static constexpr std::size_t k_direct_align_bytes = 4096;
   static constexpr std::size_t k_coalesce_gap_bytes = std::size_t(64) << 10;
   static constexpr std::size_t k_host_bounce_bytes = std::size_t(16) << 20;
@@ -56,9 +61,7 @@ class PinnedUploader {
     return static_cast<std::size_t>(slots > 0 ? slots : k_ring_slots) * slot_alloc_bytes(slot_bytes);
   }
   static std::vector<StagingOption> plan_staging_options(std::size_t requested_slot_bytes) noexcept;
-  static bool should_retry_pin(std::size_t cur_pin_owned, std::size_t last_fail_pin_owned,
-                               std::size_t cur_ram_owned, std::size_t last_fail_ram_owned,
-                               std::size_t cur_ram_budget, std::size_t last_fail_ram_budget,
+  static bool should_retry_pin(const PinRetryState& cur, const PinRetryState& last_fail,
                                std::size_t min_ring_bytes) noexcept;
   static int default_io_threads(std::size_t slot_bytes = k_default_slot_bytes) noexcept;
 
@@ -127,7 +130,6 @@ class PinnedUploader {
   bool ensure_gpu();
   std::size_t host_bounce_limit() const noexcept;
   std::byte* ensure_host_bounce();
-  bool ensure_bounce_pair();
   std::byte* acquire_slot();
   void submit_slot(cudaStream_t stream);
   void record_or_sync_slot(cudaStream_t stream) noexcept;
@@ -145,7 +147,6 @@ class PinnedUploader {
   static void run_slice(const Job& j, int tid, int nthreads);
   void run_job(const Job& job);
   void worker_loop(int tid);
-  void drain_bounce_locked() noexcept;
   void drain_locked() noexcept;
   void release_gpu_locked() noexcept;
   void release_staging_locked() noexcept;
@@ -165,14 +166,9 @@ class PinnedUploader {
   std::atomic<std::size_t> pinned_bytes_{0};
   bool init_failed_ = false;
   bool unpinned_noted_ = false;
-  std::size_t last_fail_pin_owned_ = 0;
-  std::size_t last_fail_ram_owned_ = 0;
-  std::size_t last_fail_ram_budget_ = 0;
+  PinRetryState last_fail_{};
   std::atomic<bool> ready_{false};
-  std::array<std::unique_ptr<Pinned>, 2> host_bounce_{};
-  std::array<gpu::Event, 2> bounce_done_{};
-  std::array<bool, 2> bounce_in_flight_{};
-  int bounce_slot_ = 0;
+  std::unique_ptr<Pinned> host_bounce_;
   std::size_t host_bounce_payload_bytes_ = 0;
   std::vector<std::thread> workers_;
   std::mutex op_mu_;

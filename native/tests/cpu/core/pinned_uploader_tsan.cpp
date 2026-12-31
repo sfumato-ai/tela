@@ -84,17 +84,20 @@ void test_staging_ring_plan_and_retry_logic() {
           "small requested slot_bytes never upscales above request");
 
   constexpr std::size_t k_min_ring = 8 * MiB;
-  require(!PinnedUploader::should_retry_pin(100 * MiB, 100 * MiB, 200 * MiB, 200 * MiB, 0, 0, k_min_ring),
-          "no retry when pin, ram, and budget are unchanged");
-  require(!PinnedUploader::should_retry_pin(96 * MiB, 100 * MiB, 200 * MiB, 200 * MiB, 0, 0, k_min_ring),
+  const PinnedUploader::PinRetryState base{100 * MiB, 200 * MiB, 0, 512 * MiB};
+  require(!PinnedUploader::should_retry_pin(base, base, k_min_ring),
+          "no retry when pin, ram, budget, and pin_limit are unchanged");
+  require(!PinnedUploader::should_retry_pin({96 * MiB, 200 * MiB, 0, 512 * MiB}, base, k_min_ring),
           "no retry when freed pin < min_ring");
-  require(PinnedUploader::should_retry_pin(92 * MiB, 100 * MiB, 200 * MiB, 200 * MiB, 0, 0, k_min_ring),
+  require(PinnedUploader::should_retry_pin({92 * MiB, 200 * MiB, 0, 512 * MiB}, base, k_min_ring),
           "retry immediately when freed pin >= min_ring");
-  require(PinnedUploader::should_retry_pin(100 * MiB, 100 * MiB, 192 * MiB, 200 * MiB, 0, 0, k_min_ring),
+  require(PinnedUploader::should_retry_pin({100 * MiB, 192 * MiB, 0, 512 * MiB}, base, k_min_ring),
           "retry immediately when freed ram >= min_ring");
-  require(PinnedUploader::should_retry_pin(100 * MiB, 100 * MiB, 200 * MiB, 200 * MiB, 64 * MiB, 0, k_min_ring),
+  require(PinnedUploader::should_retry_pin({100 * MiB, 200 * MiB, 64 * MiB, 512 * MiB}, base, k_min_ring),
           "retry immediately when ram budget changes");
-  require(!PinnedUploader::should_retry_pin(0, 4 * MiB, 0, 4 * MiB, 0, 0, k_min_ring),
+  require(PinnedUploader::should_retry_pin({100 * MiB, 200 * MiB, 0, 1024 * MiB}, base, k_min_ring),
+          "retry immediately when pin_limit changes");
+  require(!PinnedUploader::should_retry_pin({0, 0, 0, 512 * MiB}, {4 * MiB, 4 * MiB, 0, 512 * MiB}, k_min_ring),
           "safe against underflow when last_fail < min_ring");
 
   {
