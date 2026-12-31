@@ -511,10 +511,13 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
     bool any_active = false;
     for (int t = tid; t < d_warps * 16; t += d_threads) {
       const int r = block_row0 + t;
-      if (r < pm.rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
+      if (r < pm.active_rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
         any_active = true;
     }
-    if (!__syncthreads_or(any_active)) return;
+    if (!__syncthreads_or(any_active)) {
+      tela::kernels::pdl_launch_dependents();
+      return;
+    }
   }
 
   __shared__ int kb_range[2];
@@ -606,10 +609,13 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_int8_kernel(const
     bool any_active = false;
     for (int t = tid; t < d_warps * 16; t += d_threads) {
       const int r = block_row0 + t;
-      if (r < pm.rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
+      if (r < pm.active_rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
         any_active = true;
     }
-    if (!__syncthreads_or(any_active)) return;
+    if (!__syncthreads_or(any_active)) {
+      tela::kernels::pdl_launch_dependents();
+      return;
+    }
   }
 
   const int kb_begin = IsSplit ? (int(blockIdx.z) * pm.tiles) / pm.splits : 0;
@@ -685,10 +691,13 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
     bool any_active = false;
     for (int t = tid; t < tile; t += threads) {
       const int r = q_block * tile + t;
-      if (r < pm.rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
+      if (r < pm.active_rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
         any_active = true;
     }
-    if (!__syncthreads_or(any_active)) return;
+    if (!__syncthreads_or(any_active)) {
+      tela::kernels::pdl_launch_dependents();
+      return;
+    }
   }
 
   constexpr int stage_kv = 2 * tile_bytes;
@@ -820,10 +829,13 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
     bool any_active = false;
     for (int t = tid; t < tile; t += threads) {
       const int r = q_block * tile + t;
-      if (r < pm.rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
+      if (r < pm.active_rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
         any_active = true;
     }
-    if (!__syncthreads_or(any_active)) return;
+    if (!__syncthreads_or(any_active)) {
+      tela::kernels::pdl_launch_dependents();
+      return;
+    }
   }
 
   constexpr int stage_bytes = 2 * tile_bytes + tile * 8;

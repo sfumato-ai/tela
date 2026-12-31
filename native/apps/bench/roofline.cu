@@ -1420,14 +1420,25 @@ void measure_magi2_gqa_attn(BenchCtx& ctx) {
         .kv_heads = k_kv_heads,
         .sinks = d_sinks.as<float>(),
     };
+    auto spark_approx_ops = [&](int q_active) -> double {
+      const attn::spark::Dims dims =
+          attn::spark::make_dims(k_rows, q_active, k_heads, k_video_tokens, 0.25f, k_kv_heads);
+      const int summary_groups = div_up(dims.tiles, attn::tile);
+      const int dense_rows = std::max(0, q_active - dims.sink_first * attn::tile);
+      const double sparse_pairs =
+          double(dims.sink_first) * double(dims.topk + (dims.tiles - dims.sink_first) + summary_groups);
+      const double dense_pairs = (double(dense_rows) / double(attn::tile)) * double(dims.tiles);
+      return 4.0 * double(k_heads) * (sparse_pairs + dense_pairs) * double(attn::tile) * double(attn::tile) *
+             double(k_hd);
+    };
     if (want_spark_full) {
       attn::Source src_full = src;
       src_full.queries = k_rows;
       auto t = measure_kernel_3way(1, ctx.stream, [&](int, cudaStream_t s) {
         attn::spark::run_spark_ordered(src_full, sa, nullptr, d_ws.ptr, d_out.as<__nv_bfloat16>(), dense_path, s);
       });
-      const double approx_ops = 4.0 * double(k_heads) * double(k_rows) * double(k_rows) * 0.25 * double(k_hd);
-      ctx.record_tc("ATTN", "spark::gqa_full", spark_full_shape, approx_ops, t, ctx.attn_tc_lbl, ctx.attn_tc_ref);
+      ctx.record_tc("ATTN", "spark::gqa_full", spark_full_shape, spark_approx_ops(k_rows), t, ctx.attn_tc_lbl,
+                    ctx.attn_tc_ref);
     }
     if (want_spark_act) {
       attn::Source src_act = src;
@@ -1435,8 +1446,8 @@ void measure_magi2_gqa_attn(BenchCtx& ctx) {
       auto t = measure_kernel_3way(1, ctx.stream, [&](int, cudaStream_t s) {
         attn::spark::run_spark_ordered(src_act, sa, nullptr, d_ws.ptr, d_out.as<__nv_bfloat16>(), dense_path, s);
       });
-      const double approx_ops = 4.0 * double(k_heads) * double(k_active_queries) * double(k_rows) * 0.25 * double(k_hd);
-      ctx.record_tc("ATTN", "spark::gqa_active_q", spark_act_shape, approx_ops, t, ctx.attn_tc_lbl, ctx.attn_tc_ref);
+      ctx.record_tc("ATTN", "spark::gqa_active_q", spark_act_shape, spark_approx_ops(k_active_queries), t,
+                    ctx.attn_tc_lbl, ctx.attn_tc_ref);
     }
   }
 }

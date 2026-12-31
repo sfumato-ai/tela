@@ -18,7 +18,7 @@ struct Dims {
 };
 
 constexpr int active_row_limit(const Dims& dims, const std::int32_t* order) noexcept {
-  if (order != nullptr || dims.queries >= dims.rows) return dims.rows;
+  if (order != nullptr || dims.queries <= 0 || dims.queries >= dims.rows) return dims.rows;
   const int bound = dims.video_tokens > dims.queries ? dims.video_tokens : dims.queries;
   return bound < dims.rows ? bound : dims.rows;
 }

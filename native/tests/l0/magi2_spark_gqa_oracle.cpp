@@ -888,7 +888,54 @@ void test_gqa_spark_active_queries(Rng& rng, cudaStream_t stream) {
                                              "spark_active_perm_256");
       }
 
-      // 3. Dense GQA active_dense_rows launch bound parity + poison tail check.
+      // 3. Non-multiple-of-64 video_tokens (500 = 7*64 + 52) with active_rows=500 and active_rows=450.
+      {
+        constexpr int odd_video = 500;
+        const std::vector<std::int32_t> odd_pq_h = make_identity_perm(k_heads, odd_video);
+        const std::vector<std::int32_t> odd_pk_h = make_identity_perm(k_kv_heads, odd_video);
+        const DeviceArray<std::int32_t> odd_pq_d(odd_pq_h), odd_pk_d(odd_pk_h);
+        const attn::Plan odd_full{.keys = attn::Keys::routed,
+                                  .sparse_rows = odd_video,
+                                  .topk = 0.25f,
+                                  .query_permutation = odd_pq_d.get(),
+                                  .key_permutation = odd_pk_d.get(),
+                                  .rows = {.active_rows = rows}};
+        out_d.poison_nan(stream);
+        attn::attend(a, odd_full, stream);
+        gpu::sync_download(stream);
+        const std::vector<__nv_bfloat16> odd_full_h = out_d.download();
+
+        attn::Plan odd_500 = odd_full;
+        odd_500.rows.active_rows = odd_video;
+        out_d.poison_nan(stream);
+        attn::attend(a, odd_500, stream);
+        gpu::sync_download(stream);
+        out_d.check_guards("spark_active_odd_500");
+        verify_active_prefix_and_poison_tail(out_d.download(), odd_full_h, odd_video, rows, k_heads, 5.0e-3, 0.99999,
+                                             false, "spark_active_odd_500");
+
+        std::vector<__nv_bfloat16> q_z450_h = q_h;
+        const __nv_bfloat16 zero_bf16 = bf16::from_f32<__nv_bfloat16>(0.0f);
+        for (std::size_t i = sz(450, k_heads * k_dim); i < q_z450_h.size(); ++i) q_z450_h[i] = zero_bf16;
+        const DeviceArray<__nv_bfloat16> q_z450_d(q_z450_h);
+        attn::Args a_z450 = a;
+        a_z450.q = q_z450_d.get();
+        out_d.poison_nan(stream);
+        attn::attend(a_z450, odd_full, stream);
+        gpu::sync_download(stream);
+        const std::vector<__nv_bfloat16> odd_z450_h = out_d.download();
+
+        attn::Plan odd_450 = odd_full;
+        odd_450.rows.active_rows = 450;
+        out_d.poison_nan(stream);
+        attn::attend(a, odd_450, stream);
+        gpu::sync_download(stream);
+        out_d.check_guards("spark_active_odd_450");
+        verify_active_prefix_and_poison_tail(out_d.download(), odd_z450_h, 450, rows, k_heads, 5.0e-3, 0.99999, false,
+                                             "spark_active_odd_450");
+      }
+
+      // 4. Dense GQA active_dense_rows launch bound parity + poison tail check.
       const attn::Plan dn_full{.keys = attn::Keys::all, .rows = {.active_rows = rows}};
       out_d.poison_nan(stream);
       attn::attend(a, dn_full, stream);
@@ -903,7 +950,7 @@ void test_gqa_spark_active_queries(Rng& rng, cudaStream_t stream) {
       verify_active_prefix_and_poison_tail(out_d.download(), dn_full_h, 320, rows, k_heads, 0.0, 1.0, true,
                                            "dense_active_320");
     }
-    std::printf("active_queries parity (Spark 640/512/perm256 + Dense 320 + Graph): PASS\n");
+    std::printf("active_queries parity (Spark 640/512/perm256/odd500+450 + Dense 320 + Graph): PASS\n");
   }
 
   // Measurable speedup check when active_queries << rows (simulating MAGI-2 --spark on --reuse/--ref-cache on).

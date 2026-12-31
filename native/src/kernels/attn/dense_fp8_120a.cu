@@ -168,7 +168,7 @@ bool try_launch_dense_fp8_tma_120a(DenseParams p, cudaStream_t stream) {
 
   const int max_ctas = tela::kernels::device_sm_count() * 2;
   dim3 grid(std::uint32_t(p.total_tiles));
-  if (p.ops.k_sum != nullptr && p.total_tiles > max_ctas) {
+  if (p.ops.k_sum != nullptr && max_ctas > 0 && p.total_tiles > max_ctas) {
     p.tile_counter = reinterpret_cast<std::uint32_t*>(p.ops.k_sum);
     CUDA_CHECK(cudaMemsetAsync(p.tile_counter, 0, sizeof(std::uint32_t), stream));
     grid = dim3(std::uint32_t(max_ctas));
