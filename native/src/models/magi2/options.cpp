@@ -286,7 +286,8 @@ model::Sampler parse_sampler_kind(std::string_view key, std::string_view value) 
   if (low == "euler") return model::Sampler::euler;
   if (low == "res_2s" || low == "res-2s") return model::Sampler::res_2s;
   if (low == "dpmpp_2m" || low == "dpmpp-2m") return model::Sampler::dpmpp_2m;
-  fail(key, value, "supported samplers for magi2: euler, res_2s, dpmpp_2m");
+  if (low == "unipc") return model::Sampler::unipc;
+  fail(key, value, "supported samplers for magi2: euler, res_2s, dpmpp_2m, unipc");
 }
 
 float resolve_effective_cfg(float req_cfg, float extras_cfg, const model::GuidanceConfig& guidance) {
@@ -625,7 +626,7 @@ void validate_window_compat(const FamilyExtras& ex, float eff_cfg_scale, const w
   }
   if (model::history_count(ex.sampler) > 0 || model::stage_count(ex.sampler) > 1) {
     throw parse::ValidationError(
-        "magi2: stateful/multistage samplers (dpmpp_2m/res_2s) are not supported on blended MultiDiffusion windows "
+        "magi2: stateful/multistage samplers (dpmpp_2m/res_2s/unipc) are not supported on blended MultiDiffusion windows "
         "(use --sampler euler or --window-blend pin)",
         "sampler");
   }

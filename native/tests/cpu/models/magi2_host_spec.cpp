@@ -1918,14 +1918,15 @@ void test_spec8_sampler_guidance_and_conditioning() {
     }
   }
 
-  for (const char* ok_s : {"euler", "res_2s", "dpmpp_2m"}) {
+  for (const char* ok_s : {"euler", "res_2s", "dpmpp_2m", "unipc"}) {
     engine::Options o{};
     o.sampler_name = ok_s;
     o.has_explicit_sampler = true;
     const m2::FamilyExtras ex = m2::parse_extras(o);
     check::require((std::string_view(ok_s) == "euler" && ex.sampler == tela::model::Sampler::euler) ||
                        (std::string_view(ok_s) == "res_2s" && ex.sampler == tela::model::Sampler::res_2s) ||
-                       (std::string_view(ok_s) == "dpmpp_2m" && ex.sampler == tela::model::Sampler::dpmpp_2m),
+                       (std::string_view(ok_s) == "dpmpp_2m" && ex.sampler == tela::model::Sampler::dpmpp_2m) ||
+                       (std::string_view(ok_s) == "unipc" && ex.sampler == tela::model::Sampler::unipc),
                    "sampler enum mismatch");
   }
   for (const char* bad_s : {"lcm", "er_sde", "bogus"}) {

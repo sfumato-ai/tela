@@ -27,9 +27,10 @@ enum class Sampler : std::uint8_t {
   dpmpp_2m,
   dpmpp_2m_sde,
   dpmpp_3m_sde,
+  unipc,
 };
-inline constexpr std::size_t k_sampler_count = static_cast<std::size_t>(Sampler::dpmpp_3m_sde) + 1;
-static_assert(k_sampler_count == 10 && static_cast<std::size_t>(Sampler::lcm) == 0);
+inline constexpr std::size_t k_sampler_count = static_cast<std::size_t>(Sampler::unipc) + 1;
+static_assert(k_sampler_count == 11 && static_cast<std::size_t>(Sampler::lcm) == 0);
 
 inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
     {"lcm", Sampler::lcm},
@@ -42,6 +43,7 @@ inline constexpr std::pair<std::string_view, Sampler> sampler_names[] = {
     {"dpmpp_2m", Sampler::dpmpp_2m},
     {"dpmpp_2m_sde", Sampler::dpmpp_2m_sde},
     {"dpmpp_3m_sde", Sampler::dpmpp_3m_sde},
+    {"unipc", Sampler::unipc},
 };
 static_assert(std::size(sampler_names) == k_sampler_count);
 
@@ -58,7 +60,8 @@ constexpr int history_count(Sampler sampler) noexcept {
     case Sampler::dpmpp_2m:
     case Sampler::dpmpp_2m_sde: return 1;
     case Sampler::er_sde:
-    case Sampler::dpmpp_3m_sde: return 2;
+    case Sampler::dpmpp_3m_sde:
+    case Sampler::unipc: return 2;
   }
   return 0;
 }
@@ -78,7 +81,8 @@ constexpr bool needs_step_noise(Sampler sampler) noexcept {
     case Sampler::piflow:
     case Sampler::res_multistep:
     case Sampler::res_2s:
-    case Sampler::dpmpp_2m: return false;
+    case Sampler::dpmpp_2m:
+    case Sampler::unipc: return false;
   }
   return false;
 }
@@ -92,7 +96,8 @@ constexpr spectral::TailConfig spectral_tail_policy(Sampler sampler) noexcept {
 }
 
 constexpr bool is_posterior_mean_sampler(Sampler sampler) noexcept {
-  return sampler == Sampler::euler || sampler == Sampler::res_multistep || sampler == Sampler::dpmpp_2m;
+  return sampler == Sampler::euler || sampler == Sampler::res_multistep || sampler == Sampler::dpmpp_2m ||
+         sampler == Sampler::unipc;
 }
 
 struct EvalPoint {

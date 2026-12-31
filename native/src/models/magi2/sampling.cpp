@@ -49,7 +49,11 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   const bool need_apg_mom = need_cfg && gcfg.mode == model::CfgMode::apg && gcfg.apg_momentum != 0.0f;
   TELA_CHECK(!(req.start_step > 0 && need_apg_mom),
              "magi2 sampler: resume is unsupported when stateful APG momentum (apg_momentum != 0) is active");
-  const bool need_hist = model::history_count(sampler) > 0;
+  const int hist_count = model::history_count(sampler);
+  const bool need_hist = hist_count > 0;
+  const bool need_hist2 = hist_count > 1;
+  TELA_CHECK(!(req.start_step > 0 && need_hist2),
+             "magi2 sampler: resume is unsupported for 2-history samplers (unipc)");
   const bool need_sub = model::stage_count(sampler) > 1;
   const bool need_g_scratch = need_cfg || need_slg;
   const bool use_tea = (req.step_cache.step_cache == plan::StepCache::tea);
@@ -77,6 +81,8 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   const std::size_t o_mom_a = need_apg_mom ? take(ab) : 0u;
   const std::size_t o_prev_v = need_hist ? take(vb) : 0u;
   const std::size_t o_prev_a = need_hist ? take(ab) : 0u;
+  const std::size_t o_prev2_v = need_hist2 ? take(vb) : 0u;
+  const std::size_t o_prev2_a = need_hist2 ? take(ab) : 0u;
   const std::size_t o_mid_x_v = need_sub ? take(vb) : 0u;
   const std::size_t o_mid_x_a = need_sub ? take(ab) : 0u;
   const std::size_t o_mid_d_v = need_sub ? take(vb) : 0u;
@@ -105,6 +111,8 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   auto* d_saved_a = need_saved ? ptr_f32(o_saved_a, ab) : nullptr;
   auto* d_prev_v = need_hist ? ptr_f32(o_prev_v, vb) : nullptr;
   auto* d_prev_a = need_hist ? ptr_f32(o_prev_a, ab) : nullptr;
+  auto* d_prev2_v = need_hist2 ? ptr_f32(o_prev2_v, vb) : nullptr;
+  auto* d_prev2_a = need_hist2 ? ptr_f32(o_prev2_a, ab) : nullptr;
   auto* d_mid_x_v = need_sub ? ptr_f32(o_mid_x_v, vb) : nullptr;
   auto* d_mid_x_a = need_sub ? ptr_f32(o_mid_x_a, ab) : nullptr;
   auto* d_mid_d_v = need_sub ? ptr_f32(o_mid_d_v, vb) : nullptr;
@@ -279,7 +287,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   float sc_last_a_l1 = 0.0f;
   double sc_h_sums[4] = {};
 
-  bool has_hist = false;
+  int hist_len = 0;
   bool first_eval = (req.start_step == 0);
   if (req.start_step > 0 && need_hist) {
     TELA_CHECK(req.d_init_prev_vid != nullptr, "magi2 sampler: dpmpp_2m resume requires prev_x0_video");
@@ -288,7 +296,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
       TELA_CHECK(req.d_init_prev_aud != nullptr, "magi2 sampler: dpmpp_2m resume requires prev_x0_audio");
       CUDA_CHECK(cudaMemcpyAsync(d_prev_a, req.d_init_prev_aud, ab, cudaMemcpyDeviceToDevice, stream));
     }
-    has_hist = true;
+    hist_len = 1;
   }
 
   for (int step = req.start_step; step < steps; ++step) {
@@ -318,12 +326,12 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
       const bool sub_v = model::has_substep(sampler, req.sched.video_ts, step);
       const bool sub_a = (aud_elems > 0u) && model::has_substep(sampler, req.sched.audio_ts, step);
       const model::StepCoeffs cv = model::step_coeffs(sampler, req.sched.video_ts, step, req.video_shift);
-      model::steps::linear(req.d_vid, d_x0_v, sub_v ? d_x0_v : (has_hist ? d_prev_v : nullptr), nullptr, nullptr,
-                           vid_elems, cv, stream);
+      model::steps::linear(req.d_vid, d_x0_v, sub_v ? d_x0_v : (hist_len >= 1 ? d_prev_v : nullptr),
+                           sub_v ? nullptr : (hist_len >= 2 ? d_prev2_v : nullptr), nullptr, vid_elems, cv, stream);
       if (aud_elems > 0u) {
         const model::StepCoeffs ca = model::step_coeffs(sampler, req.sched.audio_ts, step, req.audio_shift);
-        model::steps::linear(req.d_aud, d_x0_a, sub_a ? d_x0_a : (has_hist ? d_prev_a : nullptr), nullptr, nullptr,
-                             aud_elems, ca, stream);
+        model::steps::linear(req.d_aud, d_x0_a, sub_a ? d_x0_a : (hist_len >= 1 ? d_prev_a : nullptr),
+                             sub_a ? nullptr : (hist_len >= 2 ? d_prev2_a : nullptr), nullptr, aud_elems, ca, stream);
       }
     } else {
       eval_x0(req.d_vid, req.d_aud, sv, sa, step, false, first_eval, d_x0_v, d_x0_a);
@@ -380,11 +388,12 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
         }
       } else {
         const model::StepCoeffs cv = model::step_coeffs(sampler, req.sched.video_ts, step, req.video_shift);
-        model::steps::linear(req.d_vid, d_x0_v, has_hist ? d_prev_v : nullptr, nullptr, nullptr, vid_elems, cv, stream);
+        model::steps::linear(req.d_vid, d_x0_v, hist_len >= 1 ? d_prev_v : nullptr,
+                             hist_len >= 2 ? d_prev2_v : nullptr, nullptr, vid_elems, cv, stream);
         if (aud_elems > 0u) {
           const model::StepCoeffs ca = model::step_coeffs(sampler, req.sched.audio_ts, step, req.audio_shift);
-          model::steps::linear(req.d_aud, d_x0_a, has_hist ? d_prev_a : nullptr, nullptr, nullptr, aud_elems, ca,
-                               stream);
+          model::steps::linear(req.d_aud, d_x0_a, hist_len >= 1 ? d_prev_a : nullptr,
+                               hist_len >= 2 ? d_prev2_a : nullptr, nullptr, aud_elems, ca, stream);
         }
       }
     }
@@ -392,11 +401,15 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
     rehold_locked(req.d_vid, req.d_aud);
 
     if (need_hist && step + 1 < steps) {
+      if (need_hist2) {
+        std::swap(d_prev_v, d_prev2_v);
+        if (aud_elems > 0u) std::swap(d_prev_a, d_prev2_a);
+      }
       CUDA_CHECK(cudaMemcpyAsync(d_prev_v, d_x0_v, vb, cudaMemcpyDeviceToDevice, stream));
       if (aud_elems > 0u) {
         CUDA_CHECK(cudaMemcpyAsync(d_prev_a, d_x0_a, ab, cudaMemcpyDeviceToDevice, stream));
       }
-      has_hist = true;
+      hist_len = std::min(hist_len + 1, hist_count);
     }
 
     if (sc_pending_metric) {
@@ -434,8 +447,8 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
           .audio_x0 = (aud_elems > 0u) ? d_x0_a : nullptr,
           .video_xt = req.d_vid,
           .audio_xt = (aud_elems > 0u) ? req.d_aud : nullptr,
-          .prev_x0_video = (need_hist && has_hist) ? d_prev_v : nullptr,
-          .prev_x0_audio = (need_hist && has_hist && aud_elems > 0u) ? d_prev_a : nullptr,
+          .prev_x0_video = (need_hist && hist_len >= 1) ? d_prev_v : nullptr,
+          .prev_x0_audio = (need_hist && hist_len >= 1 && aud_elems > 0u) ? d_prev_a : nullptr,
           .channels = req.vid_channels,
           .video_t = req.video_t,
           .video_h = req.video_h,

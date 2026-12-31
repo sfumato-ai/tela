@@ -1033,7 +1033,7 @@ void check_spectral(const Options& options) {
   if (options.pack.denoise < 1.f) conflict("denoise");
   if (!supports_spectral_trace(options.pack.sampler))
     throw engine::ValidationError(
-        "spectral: needs a supported single-stage sampler (lcm, euler, piflow, res_multistep or dpmpp_2m), got --sampler " +
+        "spectral: needs a supported single-stage sampler (lcm, euler, piflow, res_multistep, dpmpp_2m or unipc), got --sampler " +
             options.sampler_name,
         "sampler");
 }

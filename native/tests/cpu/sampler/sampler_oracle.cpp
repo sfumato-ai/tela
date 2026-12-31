@@ -100,7 +100,7 @@ double rk4_ode_oracle(double x0, double t0, double t1, int substeps, auto&& deno
 }
 
 void check_all_samplers_registry_and_nfe() {
-  check::require(std::size(sampler_names) == 10, "expected 10 registered samplers");
+  check::require(std::size(sampler_names) == 11, "expected 11 registered samplers");
   const std::vector<float> s6_zero{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
   const std::vector<float> s3_nonzero{1.0f, 0.7f, 0.4f, 0.2f};
   const std::vector<float> s1_zero{1.0f, 0.0f};
@@ -435,6 +435,7 @@ void check_names_and_traits() {
       {"dpmpp_2m", Sampler::dpmpp_2m, 1, false},
       {"dpmpp_2m_sde", Sampler::dpmpp_2m_sde, 1, true},
       {"dpmpp_3m_sde", Sampler::dpmpp_3m_sde, 2, true},
+      {"unipc", Sampler::unipc, 2, false},
   };
   const std::vector<float> six_zero{1.0f, 0.8f, 0.6f, 0.4f, 0.2f, 0.1f, 0.0f};
   const std::vector<float> one_zero{1.0f, 0.0f};
@@ -589,6 +590,144 @@ void check_schedules_and_invariants() {
                  "er_sde must reject sigmas[step - 2] > 1.f");
 }
 
+void check_unipc2_bh2_oracle() {
+  auto flow_denoiser = [](double x, double s) {
+    return 0.25 * x + 0.7 * std::sin(1.7 * (1.0 - s)) + 0.4 * std::cos(2.3 * s);
+  };
+
+  auto run_ref_unipc2_bh2 = [&](std::span<const float> sigmas, double x_init) {
+    const int steps = int(sigmas.size()) - 1;
+    double x = x_init;
+    bool has_state = false;
+    double st_base = 0.0, st_weight = 0.0, st_hist = 0.0, st_corr = 0.0, st_clean = 0.0, st_h = 0.0;
+    for (int i = 0; i < steps; ++i) {
+      const double s = double(sigmas[i]);
+      const double t = double(sigmas[i + 1]);
+      const double clean = flow_denoiser(x, s);
+      if (t == 0.0) {
+        has_state = false;
+        x = clean;
+        continue;
+      }
+      if (has_state) {
+        x = st_base + st_weight * (st_hist + st_corr * (clean - st_clean));
+      }
+      const double ratio = t / s;
+      const double weight = 1.0 - ratio;
+      const double base = ratio * x + weight * clean;
+      if (s == 1.0) {
+        has_state = false;
+        x = base;
+        continue;
+      }
+      const double h = std::log(((1.0 - t) * s) / (t * (1.0 - s)));
+      double result = base;
+      double hist = 0.0;
+      double corr = 0.5;
+      if (has_state) {
+        const double r = -st_h / h;
+        const double b = std::expm1(-h);
+        const double b1 = (b / (-h) - 1.0) / b;
+        const double b2 = (2.0 * (b / (-h) - 1.0) / (-h) - 1.0) / b;
+        const double a = (b2 - b1) / (r - 1.0);
+        const double slope = (st_clean - clean) / r;
+        result = base + 0.5 * weight * slope;
+        hist = a * slope;
+        corr = b1 - a;
+      }
+      has_state = true;
+      st_base = base;
+      st_weight = weight;
+      st_hist = hist;
+      st_corr = corr;
+      st_clean = clean;
+      st_h = h;
+      x = result;
+    }
+    return x;
+  };
+
+  struct UnipcGolden {
+    int steps;
+    float shift;
+    double want_mid;
+    double want_final;
+  };
+  const UnipcGolden goldens[] = {
+      {4, 7.0f, 6.458709520174026e-01, 4.875143814526897e-01},
+      {4, 3.0f, 6.258537948634587e-01, 8.457547086677325e-01},
+      {8, 7.0f, 6.599171457796416e-01, 8.542705463967782e-01},
+      {8, 3.0f, 8.222393934868545e-01, 1.163916519191575e+00},
+      {16, 7.0f, 8.037055492287379e-01, 1.140018451477749e+00},
+      {16, 3.0f, 1.030911501178434e+00, 1.320398967296918e+00},
+  };
+
+  constexpr double k_x0 = 0.85;
+  for (const UnipcGolden& g : goldens) {
+    const std::vector<float> sigs = make_shifted_sigmas(g.steps, g.shift);
+    const std::vector<float> sigs_mid(sigs.begin(), sigs.end() - 1);
+
+    const double ref_mid = run_ref_unipc2_bh2(sigs_mid, k_x0);
+    const double got_mid = integrate_scalar_ode(Sampler::unipc, sigs_mid, k_x0, flow_denoiser, g.shift);
+    const double rel_mid = std::fabs(got_mid - ref_mid) / std::max(1e-12, std::fabs(ref_mid));
+    check_close("unipc mid vs python golden", ref_mid, g.want_mid, 1e-12);
+    check::require(rel_mid < 1e-6, "unipc mid rel_l2 exceeded 1e-6: " + std::to_string(rel_mid));
+
+    const double ref_final = run_ref_unipc2_bh2(sigs, k_x0);
+    const double got_final = integrate_scalar_ode(Sampler::unipc, sigs, k_x0, flow_denoiser, g.shift);
+    const double rel_final = std::fabs(got_final - ref_final) / std::max(1e-12, std::fabs(ref_final));
+    check_close("unipc final vs python golden", ref_final, g.want_final, 1e-12);
+    check::require(rel_final < 1e-6, "unipc final rel_l2 exceeded 1e-6: " + std::to_string(rel_final));
+  }
+
+  const std::vector<float> open_sigs{0.95f, 0.85f, 0.70f, 0.55f, 0.40f, 0.25f, 0.12f, 0.05f};
+  const double ref_open = run_ref_unipc2_bh2(open_sigs, k_x0);
+  const double got_open = integrate_scalar_ode(Sampler::unipc, open_sigs, k_x0, flow_denoiser, 7.0f);
+  check_close("unipc open-start python golden", ref_open, 1.307077012773705e+00, 1e-12);
+  check::require(std::fabs(got_open - ref_open) / std::fabs(ref_open) < 1e-6,
+                 "unipc open-start rel_l2 exceeded 1e-6");
+
+  auto denoiser_t = [](double x, double t) { return 0.25 * x + 0.7 * std::sin(1.7 * t) + 0.4 * std::cos(1.1 * t); };
+  auto denoiser_sigma = [&](double x, double sigma) { return denoiser_t(x, -std::log(sigma)); };
+  const double exact_open = rk4_ode_oracle(k_x0, -std::log(0.99), 2.0, 4096, denoiser_t);
+  const std::array<int, 4> ns = {8, 16, 32, 64};
+  std::array<double, 4> errs{};
+  for (std::size_t k = 0; k < ns.size(); ++k) {
+    const std::vector<float> sigs = make_log_uniform_sigmas(ns[k], 0.99, std::exp(-2.0));
+    errs[k] = std::fabs(integrate_scalar_ode(Sampler::unipc, sigs, k_x0, denoiser_sigma) - exact_open);
+  }
+  const double order_open = std::log2(errs[2] / errs[3]);
+  const double err8_euler =
+      std::fabs(integrate_scalar_ode(Sampler::euler, make_log_uniform_sigmas(8, 0.99, std::exp(-2.0)), k_x0,
+                                     denoiser_sigma) -
+                exact_open);
+  std::printf("ode order unipc(open)    err[8]=%.3e err[16]=%.3e err[32]=%.3e err[64]=%.3e p=%.2f\n",
+              errs[0], errs[1], errs[2], errs[3], order_open);
+  check::require(order_open >= 2.5, "unipc open-start order must exceed 2.5 (PC order 3), got " + std::to_string(order_open));
+  check::require(errs[0] < err8_euler * 0.2, "unipc must beat euler by >5x at 8 steps");
+
+  for (const float eps_h : {1e-3f, 1e-5f, 1e-6f}) {
+    const float s0 = 0.6f;
+    const float s1 = s0 * std::exp(-eps_h);
+    const float s2 = s1 * std::exp(-eps_h);
+    const float s3 = s2 * std::exp(-eps_h);
+    const std::vector<float> tiny{s0, s1, s2, s3, 0.f};
+    const StepCoeffs c = step_coeffs(Sampler::unipc, tiny, 2, 7.f);
+    check::require(std::isfinite(c.c_x) && std::isfinite(c.w0) && std::isfinite(c.w1) && std::isfinite(c.w2),
+                   "unipc tiny-h coeffs must be finite");
+    check_close("unipc tiny-h partition of unity", double(c.c_x) + double(c.w0) + double(c.w1) + double(c.w2), 1.0,
+                1e-5);
+  }
+
+  const std::vector<float> over1{1.2f, 0.8f, 0.5f, 0.2f, 0.f};
+  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::unipc, over1, 0, 7.f); }).empty(),
+                 "unipc must reject sigma_s > 1");
+  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::unipc, over1, 1, 7.f); }).empty(),
+                 "unipc must reject sigma_p1 > 1");
+  check::require(!check::error_of([&] { (void)step_coeffs(Sampler::unipc, over1, 2, 7.f); }).empty(),
+                 "unipc must reject sigma_p2 > 1");
+}
+
 void check_bf16_zero_scratch_ctx() {
   Model model;
   model.profile.precision.weights = tela::linear::Format::bf16;
@@ -616,6 +755,7 @@ int main() {
     check_convergence_orders_on_nonlinear_ode();
     check_quadratic_sigma_flow_trajectory();
     check_res4lyf_golden_parity_and_small_h();
+    check_unipc2_bh2_oracle();
     check_guards_and_interactions();
   });
 }

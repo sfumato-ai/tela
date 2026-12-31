@@ -246,7 +246,7 @@ void check_request(const Request& request) {
   if (request.stop_after_step > 0) reject("is incompatible with an early stop (--stop-after-step)");
   if (!request.guidance.is_default()) reject("is incompatible with --guidance / --slg");
   if (!supports_spectral_trace(request.sampler))
-    reject("needs a supported single-stage sampler (lcm, euler, piflow, res_multistep or dpmpp_2m)");
+    reject("needs a supported single-stage sampler (lcm, euler, piflow, res_multistep, dpmpp_2m or unipc)");
   check_shape(request.spectral, request.video_t, request.video_h, request.video_w, int(request.sigmas.size()) - 1);
   const std::size_t expected_cond_floats = cond_ref_row_count(request.layout) * video_in;
   if (request.cond_video.size() != expected_cond_floats)
