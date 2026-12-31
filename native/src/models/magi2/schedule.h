@@ -437,7 +437,9 @@ struct StepArenaSpec {
   std::size_t uncond_rows = 0;
   std::size_t mask_vid_elems = 0;
   std::size_t init_clean_vid_elems = 0;
+  std::size_t init_prev_vid_elems = 0;
   std::size_t mask_aud_elems = 0;
+  std::size_t init_prev_aud_elems = 0;
 };
 
 struct StepArenaLayout {
@@ -465,8 +467,10 @@ struct StepArenaLayout {
   std::size_t clean_vid = 0;
   std::size_t mask_vid = 0;
   std::size_t init_clean_vid = 0;
+  std::size_t init_prev_vid = 0;
   std::size_t clean_aud = 0;
   std::size_t mask_aud = 0;
+  std::size_t init_prev_aud = 0;
   std::size_t total_bytes = 0;
 };
 
@@ -506,8 +510,10 @@ inline StepArenaLayout plan_step_arena(const StepArenaSpec& s) {
   out.clean_vid = take(checked::mul(s.mask_vid_elems, sizeof(float)));
   out.mask_vid = take(checked::mul(s.mask_vid_elems, sizeof(float)));
   out.init_clean_vid = take(checked::mul(s.init_clean_vid_elems, sizeof(float)));
+  out.init_prev_vid = take(checked::mul(s.init_prev_vid_elems, sizeof(float)));
   out.clean_aud = take(checked::mul(s.mask_aud_elems, sizeof(float)));
   out.mask_aud = take(checked::mul(s.mask_aud_elems, sizeof(float)));
+  out.init_prev_aud = take(checked::mul(s.init_prev_aud_elems, sizeof(float)));
   out.total_bytes = checked::round_up(off, k_align);
   return out;
 }

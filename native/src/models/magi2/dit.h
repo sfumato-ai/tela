@@ -5,6 +5,7 @@
 #include "gpu/profile.h"
 #include "kernels/attn/attn.h"
 #include "lora/lora.h"
+#include "models/common/observer.h"
 #include "models/magi2/config.h"
 #include "models/magi2/dit_weights.h"
 #include "nn/ctx.h"
@@ -28,6 +29,8 @@
 #include <vector>
 
 namespace tela::models::magi2 {
+
+class HessianCapture;
 
 struct ForwardInput {
   const float* video_rows_f32 = nullptr;
@@ -141,6 +144,12 @@ class Dit {
   void set_loras(std::span<const lora::File> files, cudaStream_t stream);
   void set_cuda_graph(plan::CudaGraph mode) noexcept;
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept { cancel_flag_ = flag; }
+  void set_observer(model::StepObserver* obs) noexcept { observer_ = obs; }
+  void set_step_context(int step, int total_steps) noexcept {
+    cur_step_ = step;
+    total_steps_ = total_steps;
+  }
+  void set_hessian_capture(HessianCapture* cap) noexcept { hessian_capture_ = cap; }
 
   bool rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_t stream);
   bool shrink_vram_for_workspace(std::size_t target_weight_vram_bytes, cudaStream_t stream);
@@ -197,6 +206,10 @@ class Dit {
     bool operator==(const RingKey&) const noexcept = default;
   };
 
+  bool is_cancelled() const noexcept {
+    return (cancel_flag_ != nullptr && cancel_flag_->load(std::memory_order_acquire)) ||
+           (observer_ != nullptr && observer_->should_cancel());
+  }
   void clear_graph() noexcept;
   void clear_ring() noexcept;
   void release_arenas() noexcept;
@@ -244,6 +257,10 @@ class Dit {
   int graph_captures_ = 0;
   int graph_replays_ = 0;
   const std::atomic<bool>* cancel_flag_ = nullptr;
+  model::StepObserver* observer_ = nullptr;
+  HessianCapture* hessian_capture_ = nullptr;
+  int cur_step_ = 0;
+  int total_steps_ = 0;
 };
 
 }  // namespace tela::models::magi2

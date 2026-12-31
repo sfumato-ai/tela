@@ -14,8 +14,9 @@
 #include "models/magi2/names.h"
 #include "models/magi2/options.h"
 #include "models/magi2/prompt.h"
-#include "models/magi2/quant_policy.h"
+#include "models/magi2/quant_plan.h"
 #include "models/magi2/ref_media.h"
+#include "models/magi2/resume.h"
 #include "models/magi2/schedule.h"
 #include "text/tokenizer.h"
 
@@ -717,7 +718,7 @@ void test_options_and_ear_vae_fuzz(const fs::path& dir) {
   std::printf("PASS magi2_host_spec: options + EAR_VAE stats (%zu fuzz seeds) + resolve_decode_fps ok\n", seed_count);
 }
 
-void test_quant_policy_hessian_and_atomic_commit(const fs::path& dir) {
+void test_quant_plan_hessian_and_atomic_commit(const fs::path& dir) {
   const std::vector<std::string> names = m2::canonical_856_tensor_names();
   check::require(names.size() == 856, "canonical 482B tensor inventory must have exact 856 tensors");
 
@@ -788,8 +789,12 @@ void test_quant_policy_hessian_and_atomic_commit(const fs::path& dir) {
 
   // Bounded Hessian size & SPD damping oracle (incl. dead/0-token expert!)
   const std::size_t h_bytes = m2::estimate_hessian_bytes(m2::Config::magi2_482b());
-  check::require(h_bytes > (std::size_t(5) << 30) && h_bytes <= m2::k_max_hessian_bytes,
-                 "482B bounded Hessian estimate must be ~6.34 GB <= 8 GiB cap");
+  check::require(h_bytes > (std::size_t(6) << 30) && h_bytes < m2::k_max_hessian_bytes,
+                 "482B bounded Hessian estimate (MoE H_tri + diag + dense) must be in (6 GiB, 8 GiB)");
+  const std::size_t moe_only =
+      36u * 16u * (m2::packed_upper_tri_elems(512) + m2::packed_upper_tri_elems(2048)) * sizeof(float) +
+      36u * 16u * 256u * (512u + 2048u) * sizeof(float);
+  check::require(h_bytes > moe_only, "estimate_hessian_bytes must include dense MM + dense projections beyond MoE");
 
   // Dead/zero-token expert (all-zero H): damped Cholesky must succeed with zero NaN/Inf!
   std::vector<double> dead_h(16, 0.0);
@@ -2238,6 +2243,265 @@ void test_pick_moe_token_chunk() {
   std::printf("PASS magi2_host_spec: derived budgets & chunking ok (per_asym=%zuB, per_rot=%zuB)\n", per_asym, per_rot);
 }
 
+void test_resume_validation_and_hessian_dir_guard(const fs::path& dir) {
+  const fs::path rdir = dir / "resume_validation";
+  fs::create_directories(rdir);
+
+  const std::array<std::int64_t, 4> vshape = {48, 1, 2, 2};
+  const std::array<std::int64_t, 2> ashape = {4, 64};
+  std::vector<float> vxt(48u * 4u, 0.25f);
+  std::vector<float> axt(4u * 64u, -0.5f);
+  std::vector<float> pv(48u * 4u, 0.75f);
+  std::vector<float> pa(4u * 64u, 0.125f);
+
+  m2::ResumeMetadata base{};
+  base.family = "magi2";
+  base.checkpoint_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  base.step = 2;
+  base.total_steps = 4;
+  base.sampler = "dpmpp_2m";
+  base.seed = 42;
+  base.shift_v = 7.0f;
+  base.shift_a = 3.0f;
+  base.fps = 25.0f;
+  base.width = 32;
+  base.height = 32;
+  base.sigma_v = 0.5f;
+  base.sigma_a = 0.35f;
+
+  m2::ResumeExpectation exp{};
+  exp.checkpoint_hash = base.checkpoint_hash;
+  exp.total_steps = 4;
+  exp.sampler = model::Sampler::dpmpp_2m;
+  exp.seed = 42;
+  exp.shift_v = 7.0f;
+  exp.shift_a = 3.0f;
+  exp.fps = 25.0f;
+  exp.width = 32;
+  exp.height = 32;
+  exp.vid_channels = 48;
+  exp.lat_t = 1;
+  exp.lat_h = 2;
+  exp.lat_w = 2;
+  exp.n_audio = 4;
+  exp.aud_channels = 64;
+  exp.expected_video_ts = {1.0f, 0.5f, 0.25f, 0.1f, 0.0f};
+  exp.expected_audio_ts = {1.0f, 0.35f, 0.15f, 0.05f, 0.0f};
+
+  // Auto-create non-existent parent directory in save_step_checkpoint!
+  const fs::path ok_dpm = rdir / "auto_created_sub" / "step_02_dpm.safetensors";
+  m2::save_step_checkpoint(ok_dpm, base, vxt, vshape, axt, ashape, pv, pa);
+  const m2::ResumeState loaded = m2::load_step_checkpoint(ok_dpm, exp);
+  check::require(loaded.meta.step == 2 && loaded.meta.total_steps == 4, "resume step/total_steps mismatch");
+  check::require(loaded.video_xt == vxt && loaded.audio_xt == axt, "resume xt round-trip mismatch");
+  check::require(loaded.prev_x0_video == pv && loaded.prev_x0_audio == pa, "resume prev_x0 round-trip mismatch");
+  for (const auto& entry : fs::directory_iterator(ok_dpm.parent_path())) {
+    check::require(entry.path().filename().string().find(".tmp") == std::string::npos,
+                   "save_step_checkpoint must leave 0 orphan .tmp files");
+  }
+
+  // Euler checkpoint without prev_x0 succeeds for euler, fails for dpmpp_2m!
+  m2::ResumeMetadata euler_md = base;
+  euler_md.sampler = "euler";
+  const fs::path ok_euler = rdir / "step_02_euler.safetensors";
+  m2::save_step_checkpoint(ok_euler, euler_md, vxt, vshape, axt, ashape, {}, {});
+  m2::ResumeExpectation exp_euler = exp;
+  exp_euler.sampler = model::Sampler::euler;
+  const m2::ResumeState loaded_e = m2::load_step_checkpoint(ok_euler, exp_euler);
+  check::require(loaded_e.meta.step == 2 && loaded_e.prev_x0_video.empty(), "euler resume round-trip failed");
+
+  // Missing prev_x0 on dpmpp_2m must fail fast!
+  const fs::path bad_dpm_no_prev = rdir / "bad_dpm_no_prev.safetensors";
+  m2::save_step_checkpoint(bad_dpm_no_prev, base, vxt, vshape, axt, ashape, {}, {});
+  check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(bad_dpm_no_prev, exp); }).empty(),
+                 "dpmpp_2m resume without prev_x0 must fail fast");
+
+  // Mismatched checkpoint_hash, sampler, shift_v, shift_a, fps, dims, total_steps
+  {
+    m2::ResumeExpectation e = exp;
+    e.checkpoint_hash = "deadbeef";
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched checkpoint_hash must fail");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.sampler = model::Sampler::euler;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched sampler must fail");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.shift_v = 5.0f;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched shift_v must fail");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.shift_a = 2.0f;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched shift_a must fail");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.fps = 12.5f;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched fps must fail");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.width = 64;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched width must fail");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.total_steps = 8;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched total_steps must fail");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.lat_w = 4;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched video tensor shape must fail");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.seed = 999;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched seed must fail");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.n_audio = 0;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "checkpoint with audio_xt must fail when n_audio == 0");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.expected_video_ts[1] = 0.8f;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched sigma_v vs active schedule must fail");
+  }
+  {
+    const m2::ResumeExpectation def{};
+    check::require(def.vid_channels == 0 && def.aud_channels == 0,
+                   "ResumeExpectation must not hardcode default video/audio channel counts");
+    m2::ResumeExpectation e = exp;
+    e.vid_channels = 0;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "vid_channels == 0 must fail closed");
+    m2::ResumeExpectation ea = exp;
+    ea.aud_channels = 0;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, ea); }).empty(),
+                   "aud_channels == 0 with n_audio > 0 must fail closed");
+  }
+  {
+    m2::ResumeExpectation e = exp;
+    e.expected_audio_ts[1] = 0.8f;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "mismatched sigma_a vs active schedule must fail");
+  }
+
+  // Checkpoint hash must distinguish identical schemas with different payload bytes!
+  {
+    std::vector<float> p1(64, 1.0f), p2(64, 2.0f);
+    const fs::path f1 = rdir / "ckpt_payload_1.safetensors";
+    const fs::path f2 = rdir / "ckpt_payload_2.safetensors";
+    const std::vector<std::pair<std::string, TensorView>> v1 = {
+        {"w", TensorView{Dtype::f32, {64}, reinterpret_cast<const std::byte*>(p1.data()), p1.size() * sizeof(float)}},
+    };
+    const std::vector<std::pair<std::string, TensorView>> v2 = {
+        {"w", TensorView{Dtype::f32, {64}, reinterpret_cast<const std::byte*>(p2.data()), p2.size() * sizeof(float)}},
+    };
+    write_safetensors(f1, v1);
+    write_safetensors(f2, v2);
+    check::require(m2::compute_checkpoint_hash(f1) != m2::compute_checkpoint_hash(f2),
+                   "compute_checkpoint_hash must distinguish identical headers with different payload bytes");
+  }
+
+  // Raw malformed metadata cases: wrong family, step >= total_steps, non-finite sigma_v
+  auto write_raw_resume = [&](const fs::path& p, std::string fam, std::string step_s, std::string sig_v) {
+    const std::vector<std::pair<std::string, TensorView>> tv = {
+        {"video_xt", TensorView{Dtype::f32, {48, 1, 2, 2}, reinterpret_cast<const std::byte*>(vxt.data()),
+                                vxt.size() * sizeof(float)}},
+        {"audio_xt", TensorView{Dtype::f32, {4, 64}, reinterpret_cast<const std::byte*>(axt.data()),
+                                axt.size() * sizeof(float)}},
+    };
+    const std::vector<std::pair<std::string, std::string>> md = {
+        {"family", std::move(fam)},
+        {"checkpoint_hash", base.checkpoint_hash},
+        {"step", std::move(step_s)},
+        {"total_steps", "4"},
+        {"sampler", "euler"},
+        {"seed", "42"},
+        {"shift_v", "7"},
+        {"shift_a", "3"},
+        {"fps", "25"},
+        {"width", "32"},
+        {"height", "32"},
+        {"sigma_v", std::move(sig_v)},
+        {"sigma_a", "0.5"},
+    };
+    write_safetensors(p, tv, md);
+  };
+  const fs::path bad_fam = rdir / "bad_fam.safetensors";
+  write_raw_resume(bad_fam, "h3", "2", "0.5");
+  check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(bad_fam, exp_euler); }).empty(),
+                 "wrong family must fail");
+  const fs::path bad_step = rdir / "bad_step.safetensors";
+  write_raw_resume(bad_step, "magi2", "4", "0.5");
+  check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(bad_step, exp_euler); }).empty(),
+                 "step >= total_steps must fail");
+  const fs::path bad_sig = rdir / "bad_sig.safetensors";
+  write_raw_resume(bad_sig, "magi2", "2", "nan");
+  check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(bad_sig, exp_euler); }).empty(),
+                 "non-finite sigma_v must fail");
+
+  // Hessian capture directory guard
+  const fs::path hdir = dir / "hessian_guard";
+  m2::validate_hessian_output_dir(hdir, base.checkpoint_hash);
+  fs::create_directories(hdir);
+  m2::validate_hessian_output_dir(hdir, base.checkpoint_hash);
+
+  // Non-empty without manifest.json -> rejected
+  m2::write_bytes_atomic(hdir / "stray.bin", "xyz");
+  check::require(!check::error_of([&] { m2::validate_hessian_output_dir(hdir, base.checkpoint_hash); }).empty(),
+                 "non-empty hessian dir without manifest.json must fail");
+
+  // Matching manifest -> accepted; wrong hash / wrong family -> rejected
+  m2::write_bytes_atomic(hdir / "manifest.json",
+                         nlohmann::json({{"family", "magi2"}, {"checkpoint_hash", base.checkpoint_hash}}).dump(2));
+  m2::validate_hessian_output_dir(hdir, base.checkpoint_hash);
+  check::require(!check::error_of([&] { m2::validate_hessian_output_dir(hdir, "other_hash"); }).empty(),
+                 "reusing hessian dir with different checkpoint_hash must fail");
+  m2::write_bytes_atomic(hdir / "manifest.json",
+                         nlohmann::json({{"family", "h3"}, {"checkpoint_hash", base.checkpoint_hash}}).dump(2));
+  check::require(!check::error_of([&] { m2::validate_hessian_output_dir(hdir, base.checkpoint_hash); }).empty(),
+                 "reusing hessian dir with family != magi2 must fail");
+
+  // Stratified step selection
+  const std::vector<int> strat = m2::select_stratified_steps(16, 6);
+  check::require(strat.size() == 6 && strat.front() == 0 && strat.back() == 15, "stratified steps 16/6 mismatch");
+
+  // CLI option validation for stop-after-step / stop-preview / resume / resume-dir
+  {
+    engine::Options o{};
+    o.extra = {"stop-after-step=2", "stop-preview=on", "resume=step_02.safetensors", "resume-dir=ckpts"};
+    const m2::FamilyExtras ex = m2::parse_extras(o);
+    check::require(ex.stop_after_step == 2 && ex.stop_preview && ex.resume_path == fs::path("step_02.safetensors") &&
+                       ex.resume_dir == fs::path("ckpts"),
+                   "observer/resume options parsed cleanly");
+  }
+  {
+    engine::Options o{};
+    o.extra = {"stop-preview=on"};
+    check::require(!check::error_of([&] { (void)m2::parse_extras(o); }).empty(),
+                   "stop-preview without stop-after-step must fail");
+  }
+  std::printf("PASS magi2_host_spec: resume validation + hessian dir guard + observer options ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2248,7 +2512,7 @@ int main() {
     test_prompt_and_markdown();
     test_lora_names_v3_v4_and_moe_rejection(tmp.dir);
     test_options_and_ear_vae_fuzz(tmp.dir);
-    test_quant_policy_hessian_and_atomic_commit(tmp.dir);
+    test_quant_plan_hessian_and_atomic_commit(tmp.dir);
     test_sidecarless_2d_router_and_override(tmp.dir);
     test_ref2v_prep_multimodal_prompt_and_perm();
     test_ref_media_and_video_audio_prompt();
@@ -2258,5 +2522,6 @@ int main() {
     test_spec8_sampler_guidance_and_conditioning();
     test_w4a8_tile_path_dispatch_matrix();
     test_pick_moe_token_chunk();
+    test_resume_validation_and_hessian_dir_guard(tmp.dir);
   });
 }

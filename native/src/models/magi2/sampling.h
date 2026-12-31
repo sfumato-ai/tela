@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/function_ref.h"
 #include "models/common/guidance.h"
+#include "models/common/observer.h"
 #include "models/common/sampler.h"
 #include "models/magi2/schedule.h"
 #include "plan/types.h"
@@ -44,10 +45,16 @@ struct SamplingRequest {
   const float* d_mask_aud = nullptr;
   const float* d_init_vid = nullptr;
   const float* d_init_aud = nullptr;
+  const float* d_init_prev_vid = nullptr;
+  const float* d_init_prev_aud = nullptr;
   int vid_channels = 0;
   std::size_t vid_spatial = 0;
+  int video_t = 0;
+  int video_h = 0;
+  int video_w = 0;
   int aud_channels = 0;
   std::size_t aud_spatial = 0;
+  int start_step = 0;
   bool video_all_locked = false;
   bool audio_all_locked = false;
   bool mix_initial_latent = false;
@@ -59,6 +66,7 @@ struct SamplingRequest {
   float audio_shift = 3.0f;
   plan::Settings step_cache{};
   const std::atomic<bool>* cancel_flag = nullptr;
+  model::StepObserver* observer = nullptr;
 };
 
 void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,

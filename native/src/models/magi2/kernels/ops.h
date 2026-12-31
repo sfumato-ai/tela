@@ -85,6 +85,9 @@ void nvfp4_swap_nibbles_inplace(std::uint8_t* data, std::size_t bytes, cudaStrea
 void nvfp4_unswizzle_128x4(const std::uint8_t* src, std::uint8_t* dst, int planes, int rows, int scale_cols,
                            cudaStream_t stream);
 
+void check_all_finite_bf16(const __nv_bfloat16* x, std::size_t elems, std::int32_t* bad_flag_dev,
+                           cudaStream_t stream);
+
 void f32_tchw_to_u8_thwc(const float* src_tchw, std::uint8_t* dst_thwc, int frames, int height, int width,
                          cudaStream_t stream);
 

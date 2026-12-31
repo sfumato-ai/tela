@@ -1,5 +1,6 @@
-#include "models/magi2/quant_policy.h"
+#include "models/magi2/quant_plan.h"
 
+#include "core/json.h"
 #include "core/os.h"
 #include "core/parse.h"
 
@@ -155,7 +156,7 @@ TensorPrecision classify_tensor(std::string_view tensor_name, QuantProfile profi
     return TensorPrecision::int8_convrot;
   }
 
-  throw std::invalid_argument("magi2 quant_policy: unrecognized tensor name: " + std::string(tensor_name));
+  throw std::invalid_argument("magi2 quant_plan: unrecognized tensor name: " + std::string(tensor_name));
 }
 
 // dead-wiring-ok: calib
@@ -230,17 +231,131 @@ ProfileAudit audit_profile(std::span<const std::string> tensor_names, QuantProfi
   return out;
 }
 
+std::size_t packed_upper_tri_elems(int dim) noexcept {
+  if (dim <= 0) return 0;
+  const auto d = static_cast<std::size_t>(dim);
+  return (d * (d + 1u)) / 2u;
+}
+
 std::size_t estimate_hessian_bytes(const Config& cfg) noexcept {
-  if (cfg.moe_experts <= 0) return 0;
-  const std::size_t moe_layers = static_cast<std::size_t>(cfg.moe_last_layer - cfg.moe_first_layer + 1);
-  const std::size_t heads = static_cast<std::size_t>(cfg.moe_heads);
-  const std::size_t experts = static_cast<std::size_t>(cfg.moe_experts);
-  const std::size_t d_head = static_cast<std::size_t>(cfg.moe_d_head());
-  const std::size_t d_exp = static_cast<std::size_t>(cfg.expert_intermediate);
-  const std::size_t gram_elems = (d_head * (d_head + 1)) / 2 + (d_exp * (d_exp + 1)) / 2;
-  const std::size_t gram_bytes = moe_layers * heads * gram_elems * sizeof(float);
-  const std::size_t diag_bytes = moe_layers * heads * experts * (d_head + d_exp) * sizeof(float);
-  return gram_bytes + diag_bytes;
+  constexpr std::size_t k_av_groups = 2u;
+  auto convrot_tri_bytes = [](int dim) noexcept -> std::size_t {
+    if (dim <= 0) return 0u;
+    constexpr std::size_t k_convrot_group = 256u;
+    const std::size_t d = static_cast<std::size_t>(dim);
+    const std::size_t blk = std::min(d, k_convrot_group);
+    const std::size_t nblk = (d + blk - 1u) / blk;
+    return nblk * ((blk * (blk + 1u)) / 2u) * sizeof(float);
+  };
+
+  std::size_t total = 0u;
+  const std::size_t layers = cfg.num_layers > 0 ? static_cast<std::size_t>(cfg.num_layers) : 0u;
+  const std::size_t mm_layers = cfg.mm_layer_count > 0 ? static_cast<std::size_t>(cfg.mm_layer_count) : 0u;
+
+  total += layers * k_av_groups * (convrot_tri_bytes(cfg.hidden) + convrot_tri_bytes(cfg.q_dim()));
+  total += mm_layers * k_av_groups * (convrot_tri_bytes(cfg.hidden) + convrot_tri_bytes(cfg.intermediate_size));
+
+  if (cfg.moe_experts > 0 && cfg.moe_last_layer >= cfg.moe_first_layer) {
+    const std::size_t moe_layers = static_cast<std::size_t>(cfg.moe_last_layer - cfg.moe_first_layer + 1);
+    const std::size_t heads = static_cast<std::size_t>(cfg.moe_heads);
+    const std::size_t experts = static_cast<std::size_t>(cfg.moe_experts);
+    const std::size_t d_head = static_cast<std::size_t>(cfg.moe_d_head());
+    const std::size_t d_exp = static_cast<std::size_t>(cfg.expert_intermediate);
+    const std::size_t gram_elems = packed_upper_tri_elems(cfg.moe_d_head()) +
+                                   packed_upper_tri_elems(cfg.expert_intermediate);
+    const std::size_t gram_bytes = moe_layers * heads * gram_elems * sizeof(float);
+    const std::size_t diag_bytes = moe_layers * heads * experts * (d_head + d_exp) * sizeof(float);
+    const std::size_t moe_dense_bytes =
+        moe_layers * k_av_groups *
+        (convrot_tri_bytes(cfg.hidden) + convrot_tri_bytes(cfg.split_merge_intermediate) +
+         convrot_tri_bytes(cfg.hidden) + convrot_tri_bytes(cfg.shared_intermediate) +
+         convrot_tri_bytes(cfg.hidden) + convrot_tri_bytes(cfg.modality_intermediate));
+    total += gram_bytes + diag_bytes + moe_dense_bytes;
+  }
+  return total;
+}
+
+std::vector<int> select_stratified_steps(int total_steps, int max_capture_steps) {
+  if (total_steps <= 0 || max_capture_steps <= 0) return {};
+  if (total_steps <= max_capture_steps) {
+    std::vector<int> out(static_cast<std::size_t>(total_steps));
+    for (int i = 0; i < total_steps; ++i) out[static_cast<std::size_t>(i)] = i;
+    return out;
+  }
+  if (max_capture_steps == 1) return {0};
+  std::vector<int> out;
+  out.reserve(static_cast<std::size_t>(max_capture_steps));
+  for (int i = 0; i < max_capture_steps; ++i) {
+    const int idx = (i * (total_steps - 1)) / (max_capture_steps - 1);
+    if (out.empty() || out.back() != idx) out.push_back(idx);
+  }
+  return out;
+}
+
+void validate_hessian_output_dir(const fs::path& out_dir, std::string_view checkpoint_hash) {
+  if (out_dir.empty()) {
+    throw parse::ValidationError("capture-hessians: output directory path is empty", "capture-hessians");
+  }
+  if (checkpoint_hash.empty()) {
+    throw parse::ValidationError("capture-hessians: checkpoint_hash must not be empty", "capture-hessians");
+  }
+  std::error_code ec;
+  if (!fs::exists(out_dir, ec)) return;
+  if (ec) {
+    throw parse::ValidationError("capture-hessians: cannot inspect output directory: " + ec.message(),
+                                 "capture-hessians");
+  }
+  if (!fs::is_directory(out_dir, ec)) {
+    throw parse::ValidationError("capture-hessians: output path is not a directory", "capture-hessians");
+  }
+  bool has_entries = false;
+  for (const auto& entry : fs::directory_iterator(out_dir, ec)) {
+    (void)entry;
+    has_entries = true;
+    break;
+  }
+  if (ec) {
+    throw parse::ValidationError("capture-hessians: cannot list output directory: " + ec.message(), "capture-hessians");
+  }
+  if (!has_entries) return;
+
+  const fs::path manifest_path = out_dir / "manifest.json";
+  if (!fs::is_regular_file(manifest_path, ec) || ec) {
+    throw parse::ValidationError(
+        "capture-hessians: refusing to reuse non-empty directory without manifest.json: " +
+            parse::utf8_from_path(out_dir),
+        "capture-hessians");
+  }
+  std::string raw;
+  try {
+    raw = os::read_file_bounded(manifest_path, std::size_t(4) << 20, "magi2 hessian manifest.json");
+  } catch (const std::exception& e) {
+    throw parse::ValidationError(std::string("capture-hessians: cannot read manifest.json: ") + e.what(),
+                                 "capture-hessians");
+  }
+  nlohmann::json j;
+  try {
+    j = parse::json_checked(raw);
+  } catch (const std::exception& e) {
+    throw parse::ValidationError(std::string("capture-hessians: corrupt manifest.json: ") + e.what(),
+                                 "capture-hessians");
+  }
+  if (!j.is_object()) {
+    throw parse::ValidationError("capture-hessians: manifest.json must be a JSON object", "capture-hessians");
+  }
+  const std::string family = j.value("family", std::string{});
+  if (family != "magi2") {
+    throw parse::ValidationError(
+        "capture-hessians: refusing to mix Hessians from family='" + family + "' (expected 'magi2')",
+        "capture-hessians");
+  }
+  const std::string existing_hash = j.value("checkpoint_hash", std::string{});
+  if (existing_hash.empty() || existing_hash != checkpoint_hash) {
+    throw parse::ValidationError(
+        "capture-hessians: refusing to mix Hessians from different checkpoint_hash (existing='" + existing_hash +
+            "', current='" + std::string(checkpoint_hash) + "')",
+        "capture-hessians");
+  }
 }
 
 // dead-wiring-ok: calib

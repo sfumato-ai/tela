@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <type_traits>
 
 namespace tela::model {
@@ -9,6 +10,11 @@ enum class StepAction : std::uint8_t {
   continue_,
   early_stop,
   abort,
+};
+
+struct CancelledError final : std::runtime_error {
+  using std::runtime_error::runtime_error;
+  explicit CancelledError() : std::runtime_error("cancelled") {}
 };
 
 struct BlockEvent {

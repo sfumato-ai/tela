@@ -189,6 +189,22 @@ void test_options_and_compat_matrix() {
                           "dpmpp_2m rejected on average");
   expect_validation_error([&] { validate_window_compat(ex_res, 1.0f, multi, sched_warm, 4); },
                           "res_2s rejected on warmup");
+
+  FamilyExtras ex_resume{};
+  ex_resume.resume_path = "step_01.safetensors";
+  validate_window_compat(ex_resume, 1.0f, single, sched_pin, 4);
+  expect_validation_error([&] { validate_window_compat(ex_resume, 1.0f, multi, sched_pin, 4); },
+                          "--resume rejected on multi-window");
+  FamilyExtras ex_rdir{};
+  ex_rdir.resume_dir = "ckpts";
+  validate_window_compat(ex_rdir, 1.0f, single, sched_pin, 4);
+  expect_validation_error([&] { validate_window_compat(ex_rdir, 1.0f, multi, sched_pin, 4); },
+                          "--resume-dir rejected on multi-window");
+  FamilyExtras ex_stop{};
+  ex_stop.stop_after_step = 2;
+  validate_window_compat(ex_stop, 1.0f, single, sched_pin, 4);
+  expect_validation_error([&] { validate_window_compat(ex_stop, 1.0f, multi, sched_pin, 4); },
+                          "--stop-after-step rejected on multi-window");
 }
 
 void test_split_json_timeline() {

@@ -93,6 +93,10 @@ struct FamilyExtras {
   std::filesystem::path canvas;
   std::filesystem::path extend;
   std::filesystem::path audio_path;
+  std::filesystem::path resume_path;
+  std::filesystem::path resume_dir;
+  int stop_after_step = 0;
+  bool stop_preview = false;
   AudioInputMode audio_mode = AudioInputMode::generate;
   model::Sampler sampler = model::Sampler::euler;
   std::vector<float> knots;

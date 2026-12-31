@@ -592,6 +592,16 @@ window::Quantum window_quantum(double fps) {
 void validate_window_compat(const FamilyExtras& ex, float eff_cfg_scale, const window::Plan& plan,
                             const window::Schedule& sched, int steps) {
   if (!plan.is_windowed()) return;
+  if (!ex.resume_path.empty()) {
+    throw parse::ValidationError("magi2: --resume is not supported with multi-window sampling", "resume");
+  }
+  if (!ex.resume_dir.empty()) {
+    throw parse::ValidationError("magi2: --resume-dir is not supported with multi-window sampling", "resume-dir");
+  }
+  if (ex.stop_after_step > 0 || ex.stop_preview) {
+    throw parse::ValidationError("magi2: --stop-after-step/--stop-preview is not supported with multi-window sampling",
+                                 "stop-after-step");
+  }
   const bool has_blended_phase = sched.seq_steps < steps;
   if (!has_blended_phase) return;
   if (eff_cfg_scale > 1.0f) {
@@ -723,6 +733,16 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool vali
       ex.window_blend = window::parse_blend(key, val, 1);
     } else if (key == "prefix-noise-aug") {
       ex.prefix_noise_aug = window::parse_prefix_noise_aug(key, val);
+    } else if (key == "stop-after-step") {
+      const int k = number<int>(key, val, val);
+      if (k < 0) fail(key, val, "must be >= 0");
+      ex.stop_after_step = k;
+    } else if (key == "stop-preview") {
+      ex.stop_preview = parse::toggle("stop-preview", val);
+    } else if (key == "resume") {
+      parse_optional_media_path(key, val, ex.resume_path);
+    } else if (key == "resume-dir") {
+      parse_optional_media_path(key, val, ex.resume_dir);
     } else if (key == "spark-tau" || key == "spark-reblock-reuse" || key == "swiglu-quant") {
       throw parse::ValidationError("magi2: --" + std::string(key) + " is not supported on MAGI-2", std::string(key));
     } else if (plan::set(ex.attention, key, val, max_blocks)) {
@@ -764,6 +784,12 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool vali
     throw parse::ValidationError(
         "magi2: --audio-vae and --audio-latent-stats must be provided together",
         ex.audio_vae.empty() ? "audio-vae" : "audio-latent-stats");
+  }
+  if (ex.stop_preview && ex.stop_after_step <= 0) {
+    throw parse::ValidationError("magi2: --stop-preview requires --stop-after-step <k>", "stop-preview");
+  }
+  if (ex.stop_after_step > 0 && !ex.dub_video.empty()) {
+    throw parse::ValidationError("magi2: --stop-after-step cannot be combined with --dub", "stop-after-step");
   }
   const bool has_extra_init = !ex.canvas.empty() || !ex.first_frame.empty() || !ex.dub_video.empty();
   validate_conditioning(ex, has_extra_init, 0);

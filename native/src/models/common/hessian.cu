@@ -64,6 +64,7 @@ __global__ void accum_sum_sq_f64_kernel(const __nv_bfloat16* __restrict__ x, dou
   sum_sq[col] += acc;
 }
 
+template <bool Accum = false>
 __global__ void pack_upper_tri_chunk_kernel(const float* __restrict__ gram, float* __restrict__ dst, int dim,
                                             int row_begin, int row_end, std::size_t base_offset) {
   const int r = row_begin + blockIdx.x;
@@ -74,7 +75,11 @@ __global__ void pack_upper_tri_chunk_kernel(const float* __restrict__ gram, floa
     const int col = r + c;
     const float v = (r == col) ? gram[std::size_t(r) * dim + col]
                                : 0.5f * (gram[std::size_t(r) * dim + col] + gram[std::size_t(col) * dim + r]);
-    dst[row_off + c] = v;
+    if constexpr (Accum) {
+      dst[row_off + c] += v;
+    } else {
+      dst[row_off + c] = v;
+    }
   }
 }
 
@@ -148,7 +153,8 @@ TriChunk next_upper_tri_chunk(int r, int dim, std::size_t max_elems) {
 }
 
 void launch_gram_gemm(const __nv_bfloat16* x_dev, float* gram_dev, int dim, int rows, float beta, void* ws,
-                      std::size_t ws_bytes, cudaStream_t stream) {
+                      std::size_t ws_bytes, cudaStream_t stream, int ld_in = 0) {
+  const int ld = (ld_in > 0) ? ld_in : dim;
   linear::dense_gemm(linear::DenseGemm{.w = x_dev,
                                        .x = x_dev,
                                        .y = gram_dev,
@@ -158,13 +164,13 @@ void launch_gram_gemm(const __nv_bfloat16* x_dev, float* gram_dev, int dim, int 
                                        .ab_type = CUDA_R_16BF,
                                        .cd_type = CUDA_R_32F,
                                        .compute = CUBLAS_COMPUTE_32F,
-                                       .ldx = dim,
+                                       .ldx = ld,
                                        .ldy = dim,
                                        .alpha = 1.0f,
                                        .beta = beta,
                                        .workspace = ws,
                                        .workspace_bytes = ws_bytes,
-                                       .ldw = dim,
+                                       .ldw = ld,
                                        .trans_w = false,
                                        .trans_x = true},
                      stream);
@@ -213,6 +219,30 @@ void unpack_upper_tri_f64_dev(const float* tri_dev, double* full_dev, int dim, c
   CUDA_CHECK(cudaGetLastError());
 }
 
+void block_diag_gram_upper_tri(const __nv_bfloat16* x_dev, int rows, int dim, int block_size, float* gram_ws_dev,
+                               float* tri_out_dev, void* blas_ws, std::size_t blas_ws_bytes, bool accumulate,
+                               cudaStream_t stream) {
+  if (rows <= 0) return;
+  TELA_CHECK(x_dev != nullptr && gram_ws_dev != nullptr && tri_out_dev != nullptr,
+             "hessian::block_diag_gram_upper_tri: null pointer");
+  TELA_CHECK(dim > 0 && block_size > 0, "hessian::block_diag_gram_upper_tri: invalid dims");
+  const int blk = std::min(dim, block_size);
+  TELA_CHECK((dim % blk) == 0, "hessian::block_diag_gram_upper_tri: dim must be divisible by block size");
+  const int nblk = dim / blk;
+  const std::size_t tri_len = upper_tri_elems(blk);
+  for (int b = 0; b < nblk; ++b) {
+    launch_gram_gemm(x_dev + std::size_t(b) * std::size_t(blk), gram_ws_dev, blk, rows, 0.0f, blas_ws, blas_ws_bytes,
+                     stream, dim);
+    float* dst = tri_out_dev + std::size_t(b) * tri_len;
+    if (accumulate) {
+      pack_upper_tri_chunk_kernel<true><<<blk, k_threads, 0, stream>>>(gram_ws_dev, dst, blk, 0, blk, 0u);
+    } else {
+      pack_upper_tri_chunk_kernel<false><<<blk, k_threads, 0, stream>>>(gram_ws_dev, dst, blk, 0, blk, 0u);
+    }
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void blend_audio_video_hessian(std::span<const float> h_v, std::span<const float> h_a, int dim, float lambda,
                                std::vector<float>& out, bool packed_upper) {
   blend_impl<float>(h_v, h_a, dim, static_cast<double>(lambda), out, packed_upper);
@@ -247,6 +277,25 @@ int Capture::group_reservoir_cap(int group_idx) const noexcept {
   const int ng = group_count();
   if (cfg_.reservoir_tokens <= 0 || ng <= 0) return 0;
   return cfg_.reservoir_tokens / ng + (group_idx < (cfg_.reservoir_tokens % ng) ? 1 : 0);
+}
+
+std::size_t Capture::required_vram_bytes(int max_dim, int small_dim, int reservoir_tokens) {
+  if (max_dim <= 0) return 0u;
+  const int eff_small = (small_dim > 0 && small_dim < max_dim) ? small_dim : 0;
+  const std::size_t stage_floats = k_stage_bytes / sizeof(float);
+  const int max_res_rows = std::max(reservoir_tokens, 1);
+  Bump measure = Bump::measure();
+  if (eff_small > 0) {
+    (void)measure.alloc<float>(static_cast<std::size_t>(eff_small) * static_cast<std::size_t>(eff_small));
+    (void)measure.alloc<float>(static_cast<std::size_t>(max_dim) * static_cast<std::size_t>(max_dim));
+  } else {
+    (void)measure.alloc<float>(static_cast<std::size_t>(max_dim) * static_cast<std::size_t>(max_dim));
+  }
+  (void)measure.alloc<float>(stage_floats);
+  (void)measure.alloc<double>(static_cast<std::size_t>(max_dim));
+  (void)measure.alloc<std::byte>(k_blas_ws_bytes);
+  (void)measure.alloc<int>(static_cast<std::size_t>(max_res_rows));
+  return measure.bytes();
 }
 
 void Capture::init() {
