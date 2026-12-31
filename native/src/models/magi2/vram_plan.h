@@ -117,6 +117,7 @@ struct SamplerArenaLayout {
   std::size_t sc_prev2_v = 0;
   std::size_t sc_prev2_a = 0;
   std::size_t sc_sums = 0;
+  std::size_t sc_bad_flag = 0;
   std::size_t total_bytes = 0;
 };
 
@@ -171,6 +172,7 @@ inline SamplerArenaLayout plan_sampler_arena(const SamplerArenaSpec& s) {
   out.sc_prev2_v = use_taylor ? take(vb) : 0u;
   out.sc_prev2_a = use_taylor ? take(ab) : 0u;
   out.sc_sums = step_cache_active ? take(4u * sizeof(double)) : 0u;
+  out.sc_bad_flag = step_cache_active ? take(sizeof(std::int32_t)) : 0u;
   out.total_bytes = checked::round_up(off, k_vram_align_bytes);
   return out;
 }

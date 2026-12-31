@@ -27,7 +27,9 @@ namespace {
 using check::require;
 
 constexpr std::size_t MiB = std::size_t(1) << 20;
-constexpr std::size_t k_integrated_dirty_max_bytes = std::size_t(2) << 30;
+constexpr std::size_t k_dirty_max_bytes = 512ull << 20;
+constexpr std::size_t k_dirty_fast_max_bytes = 64ull << 20;
+bool g_fast = false;
 
 std::size_t free_bytes() {
   std::size_t free = 0, total = 0;
@@ -72,7 +74,8 @@ void dirty_free_pages() {
   void* memory = nullptr;
   const std::size_t free = free_bytes();
   const std::size_t avail = free > 256 * MiB ? free - 256 * MiB : 0;
-  const std::size_t bytes = is_integrated() ? std::min(avail, k_integrated_dirty_max_bytes) : avail;
+  const std::size_t cap = g_fast ? k_dirty_fast_max_bytes : k_dirty_max_bytes;
+  const std::size_t bytes = std::min(avail, cap);
   if (bytes == 0) return;
   CUDA_CHECK(cudaMalloc(&memory, bytes));
   CUDA_CHECK(cudaMemset(memory, 0xFF, bytes));
@@ -103,7 +106,8 @@ void test_park_restore_reset(std::mt19937& random) {
   std::vector<Buffer> buffers;
   auto add_buffers = [&](int count) {
     for (int i = 0; i < count; ++i) {
-      const std::size_t words = std::uniform_int_distribution<std::size_t>(1, 40 * MiB / 4)(random);
+      const std::size_t raw_words = std::uniform_int_distribution<std::size_t>(1, 40 * MiB / 4)(random);
+      const std::size_t words = ((raw_words + 63u) / 64u) * 64u;
       buffers.push_back({static_cast<std::uint32_t*>(heap.alloc(words * 4)), words, std::uint32_t(random())});
       fill(stream, buffers.back());
     }
@@ -170,6 +174,10 @@ void test_partial_residency(std::mt19937& random) {
     blocks.push_back({static_cast<std::uint32_t*>(heap.alloc(words * 4)), words, std::uint32_t(random())});
     fill(stream, blocks.back());
     sizes[i] = heap.used() - offsets[i];
+    if (heap.mapped() > heap.used()) {
+      CUDA_CHECK(cudaMemsetAsync(reinterpret_cast<void*>(heap.base_address() + heap.used()), 0,
+                                 heap.mapped() - heap.used(), stream));
+    }
   }
   CUDA_CHECK(cudaStreamSynchronize(stream));
   const std::size_t full_mapped = heap.mapped();
@@ -553,6 +561,9 @@ void test_borrowed_tail() {
   tela::Heap heap;
   void* prefix = heap.alloc(chunk);
   CUDA_CHECK(cudaMemsetAsync(prefix, 0x37, chunk, stream));
+  if (heap.mapped() > chunk) {
+    CUDA_CHECK(cudaMemsetAsync(reinterpret_cast<void*>(heap.base_address() + chunk), 0, heap.mapped() - chunk, stream));
+  }
   heap.align_granularity();
   const auto offset = heap.used();
   heap.reserve_host(offset + 3 * chunk);
@@ -1053,6 +1064,7 @@ void test_adaptive_vmm_chunk_sizes(std::mt19937& random) {
       const std::size_t expect_step = tela::choose_vmm_grow_step_bytes(300 * MiB, 0, gran, wddm, true, 300 * MiB);
       require(med.chunk_count() == (med.mapped_bytes() + expect_step - 1) / expect_step,
               "medium heap scales continuously with 300 MiB / 64 chunks");
+      CUDA_CHECK(cudaMemsetAsync(ptr, 0, 300 * MiB, stream));
       Buffer b{static_cast<std::uint32_t*>(ptr), (8 * MiB) / 4, std::uint32_t(random())};
       fill(stream, b);
       CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1076,6 +1088,7 @@ void test_adaptive_vmm_chunk_sizes(std::mt19937& random) {
       require(large.chunk_count() == (1024 * MiB + expect_step - 1) / expect_step,
               "1 GiB heap uses 16 MiB chunks (8x fewer)");
       require(tela::vram::usable_bytes(dev, large.mapped_bytes(), 0) > 0, "vram::usable_bytes consistent");
+      CUDA_CHECK(cudaMemsetAsync(ptr, 0, 1024 * MiB, stream));
       Buffer b{static_cast<std::uint32_t*>(ptr), (8 * MiB) / 4, std::uint32_t(random())};
       fill(stream, b);
       CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1112,7 +1125,10 @@ void test_adaptive_vmm_chunk_sizes(std::mt19937& random) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--fast") == 0) g_fast = true;
+  }
   return test_gpu::run("core_heap", [] {
     std::mt19937 random(20261127);
     test_random_allocations(random);

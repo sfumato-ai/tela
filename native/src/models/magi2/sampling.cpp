@@ -6,6 +6,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/ring.h"
+#include "models/magi2/kernels/ops.h"
 #include "models/magi2/options.h"
 #include "models/magi2/vram_plan.h"
 #include "plan/cache.h"
@@ -98,6 +99,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   auto* sc_prev2_v = use_taylor ? ptr_f32(lay.sc_prev2_v, vb) : nullptr;
   auto* sc_prev2_a = use_taylor ? ptr_f32(lay.sc_prev2_a, ab) : nullptr;
   auto* sc_sums_dev = step_cache_active ? reinterpret_cast<double*>(scratch_arena.at(lay.sc_sums)) : nullptr;
+  auto* sc_bad_dev = step_cache_active ? reinterpret_cast<std::int32_t*>(scratch_arena.at(lay.sc_bad_flag)) : nullptr;
 
   model::guidance::Workspace ws_v{};
   model::guidance::Workspace ws_a{};
@@ -316,6 +318,21 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
       sc_consec_skips = 0;
 
       if (step_cache_active) {
+        CUDA_CHECK(cudaMemsetAsync(sc_bad_dev, 0, sizeof(std::int32_t), stream));
+        tela::magi2::ops::check_all_finite_f32(d_x0_v, vid_elems, sc_bad_dev, stream);
+        if (aud_elems > 0u) tela::magi2::ops::check_all_finite_f32(d_x0_a, aud_elems, sc_bad_dev, stream);
+        std::int32_t bad_flag = 0;
+        if (sc_stage_pin && sc_stage_pin->data() != nullptr) {
+          CUDA_CHECK(cudaMemcpyAsync(sc_stage_pin->data(), sc_bad_dev, sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                     stream));
+          gpu::sync_download(stream);
+          std::memcpy(&bad_flag, sc_stage_pin->data(), sizeof(std::int32_t));
+        } else {
+          CUDA_CHECK(cudaMemcpyAsync(&bad_flag, sc_bad_dev, sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
+          gpu::sync_download(stream);
+        }
+        TELA_CHECK(bad_flag == 0,
+                   "magi2 sampler: non-finite x0 before step_cache update at step " + std::to_string(step));
         if (sc_have_prev) {
           plan::rel_l1_accum_gpu(d_x0_v, sc_prev_v, vid_elems, sc_sums_dev, stream);
           if (sc_check_audio) {

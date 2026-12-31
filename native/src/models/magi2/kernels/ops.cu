@@ -1330,6 +1330,17 @@ check_all_finite_bf16_kernel(const std::uint16_t* __restrict__ bits, std::size_t
   if (bad) atomicExch(bad_flag, 1);
 }
 
+__global__ void __launch_bounds__(k_block)
+check_all_finite_f32_kernel(const float* __restrict__ x, std::size_t elems, std::int32_t* __restrict__ bad_flag) {
+  const std::size_t tid = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t stride = std::size_t(gridDim.x) * k_block;
+  bool bad = false;
+  for (std::size_t i = tid; i < elems; i += stride) {
+    if (!isfinite(x[i])) bad = true;
+  }
+  if (bad) atomicExch(bad_flag, 1);
+}
+
 }  // namespace
 
 void rms_norm_skinny_proj_bf16_to_f32(const __nv_bfloat16* x, const float* weight, const float* bias, float* out,
@@ -1708,6 +1719,14 @@ void check_all_finite_bf16(const __nv_bfloat16* x, std::size_t elems, std::int32
   const unsigned int grid = static_cast<unsigned int>(std::min<std::size_t>(blocks_for(elems, k_block), 4096u));
   check_all_finite_bf16_kernel<<<grid, k_block, 0, stream>>>(reinterpret_cast<const std::uint16_t*>(x), elems,
                                                              bad_flag_dev);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void check_all_finite_f32(const float* x, std::size_t elems, std::int32_t* bad_flag_dev, cudaStream_t stream) {
+  if (elems == 0u) return;
+  TELA_CHECK(x != nullptr && bad_flag_dev != nullptr, "magi2::ops::check_all_finite_f32: null pointer");
+  const unsigned int grid = static_cast<unsigned int>(std::min<std::size_t>(blocks_for(elems, k_block), 4096u));
+  check_all_finite_f32_kernel<<<grid, k_block, 0, stream>>>(x, elems, bad_flag_dev);
   CUDA_CHECK(cudaGetLastError());
 }
 

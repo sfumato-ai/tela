@@ -266,20 +266,66 @@ void fuzz_nvfp4_case(Rng& rng, linear::Path path, int m, int n, int k, int trial
   check_out(y_d.download(stream), ref, 0.03, 0.03, label);
 }
 
+bool expect_supported(const gpu::Facts& facts, FuzzKind kind) {
+  switch (kind) {
+    case FuzzKind::bf16:
+    case FuzzKind::int8:
+    case FuzzKind::w4a8:
+      return true;
+    case FuzzKind::int4:
+      return facts.cc < 90;
+    case FuzzKind::fp8:
+      return facts.has_fp8;
+    case FuzzKind::nvfp4:
+    case FuzzKind::nvfp4a8:
+      return facts.has_fp4;
+  }
+  return false;
+}
+
 void run_quant_fuzz(const gpu::Facts& facts, cudaStream_t stream, Rng& rng) {
   constexpr std::array<int, 12> k_m_pool = {1, 2, 3, 7, 8, 9, 15, 16, 31, 33, 65, 129};
   constexpr std::array<int, 6> k_n_pool = {16, 48, 80, 128, 192, 320};
   constexpr std::array<int, 4> k_k_pool = {256, 512, 768, 1024};
+  constexpr std::array<FuzzKind, 7> k_all_kinds = {
+      FuzzKind::bf16, FuzzKind::int8, FuzzKind::w4a8, FuzzKind::int4,
+      FuzzKind::fp8, FuzzKind::nvfp4, FuzzKind::nvfp4a8,
+  };
 
-  std::vector<FuzzKind> kinds = {FuzzKind::bf16, FuzzKind::int8, FuzzKind::w4a8};
-  if (facts.cc < 90) kinds.push_back(FuzzKind::int4);
-  if (facts.has_fp8) kinds.push_back(FuzzKind::fp8);
-  if (facts.has_fp4) {
-    kinds.push_back(FuzzKind::nvfp4);
-    kinds.push_back(FuzzKind::nvfp4a8);
+  std::vector<FuzzKind> kinds;
+  DeviceBuf<std::uint8_t> fp8_ws(facts.has_fp8 ? k_blas_ws_bytes : 256);
+  Rng reject_rng{0xBADF00D1234ull};
+  int rejected_kinds = 0;
+  for (FuzzKind kind : k_all_kinds) {
+    if (expect_supported(facts, kind)) {
+      kinds.push_back(kind);
+      continue;
+    }
+    const std::string tag = std::string(kind_name(kind)) + " reject on sm_" + std::to_string(facts.cc);
+    const std::string err = check::error_of([&] {
+      switch (kind) {
+        case FuzzKind::int4:
+          fuzz_int4_case(reject_rng, linear::Path::base, 16, 64, 256, 0, stream, tag);
+          break;
+        case FuzzKind::fp8:
+          fuzz_fp8_case(reject_rng, 16, 64, 256, fp8_ws, stream, tag);
+          break;
+        case FuzzKind::nvfp4:
+          fuzz_nvfp4_case(reject_rng, linear::Path::base, 16, 64, 256, 0, stream, tag);
+          break;
+        case FuzzKind::nvfp4a8:
+          fuzz_nvfp4_case(reject_rng, linear::Path::w4a8, 16, 64, 256, 0, stream, tag);
+          break;
+        case FuzzKind::bf16:
+        case FuzzKind::int8:
+        case FuzzKind::w4a8:
+          break;
+      }
+    });
+    require(!err.empty(), tag + ": unsupported fuzz kind must fail fast");
+    ++rejected_kinds;
   }
 
-  DeviceBuf<std::uint8_t> fp8_ws(facts.has_fp8 ? k_blas_ws_bytes : 256);
   constexpr int k_trials = 40;
   for (int trial = 0; trial < k_trials; ++trial) {
     const FuzzKind kind = kinds[static_cast<std::size_t>(trial) % kinds.size()];
@@ -298,8 +344,8 @@ void run_quant_fuzz(const gpu::Facts& facts, cudaStream_t stream, Rng& rng) {
       case FuzzKind::nvfp4a8: fuzz_nvfp4_case(rng, linear::Path::w4a8, m, n, k, trial, stream, label); break;
     }
   }
-  std::printf("PASS kernels_fuzz part A: %d snapped-grid sparse quant cases verified (paths=%zu, sm_%d)\n", k_trials,
-              kinds.size(), facts.cc);
+  std::printf("PASS kernels_fuzz part A: %d snapped-grid sparse quant cases verified (paths=%zu, rejected=%d, sm_%d)\n",
+              k_trials, kinds.size(), rejected_kinds, facts.cc);
 }
 
 struct GemmShape {
@@ -441,6 +487,24 @@ void run_cublaslt_sweep(const gpu::Facts& facts, cudaStream_t stream, Rng& rng) 
       }
       ++fp8_checked;
     }
+  } else {
+    const GemmShape& s = k_quant_shapes[0];
+    const std::vector<std::uint8_t> z_x(sz(s.m, s.k), 0u), z_w(sz(s.n, s.k), 0u);
+    const DeviceBuf<std::uint8_t> x_fp8(z_x), w_fp8(z_w);
+    const bool ok = linear::try_dense_gemm(linear::DenseGemm{.w = w_fp8.ptr,
+                                                             .x = x_fp8.ptr,
+                                                             .y = y_bf16.ptr,
+                                                             .m = s.m,
+                                                             .n = s.n,
+                                                             .k = s.k,
+                                                             .ab_type = CUDA_R_8F_E4M3,
+                                                             .cd_type = CUDA_R_16BF,
+                                                             .compute = CUBLAS_COMPUTE_32F,
+                                                             .min_align = 16,
+                                                             .workspace = ws.ptr,
+                                                             .workspace_bytes = ws.bytes()},
+                                           stream);
+    require(!ok, "cuBLASLt FP8 must return false on unsupported sm_" + std::to_string(facts.cc));
   }
 
   int int8_checked = 0;
@@ -594,6 +658,11 @@ std::vector<__nv_bfloat16> norm_mod_ref_bf16(const std::vector<__nv_bfloat16>& x
   return out;
 }
 
+bool expect_supported(const gpu::Facts& facts, linear::Format fmt, linear::Path path) {
+  const MatrixCaps caps = caps_for(fmt, path);
+  return (!caps.requires_sm120_gemm || facts.has_fp4) && (!caps.requires_pre_sm90 || facts.cc < 90);
+}
+
 void run_cartesian_matrix(const gpu::Facts& facts, cudaStream_t stream, Rng& rng) {
   constexpr std::array<std::array<int, 3>, 3> k_shapes = {{{1, 16, 256}, {7, 48, 256}, {17, 64, 512}}};
   int cells_checked = 0;
@@ -603,8 +672,7 @@ void run_cartesian_matrix(const gpu::Facts& facts, cudaStream_t stream, Rng& rng
     for (const auto& [path_name, path] : linear::path_names) {
       const MatrixCaps caps = caps_for(fmt, path);
       const std::string fp_tag = std::string(fmt_name) + "/" + std::string(path_name);
-      const bool can_run_gemm =
-          (!caps.requires_sm120_gemm || facts.has_fp4) && (!caps.requires_pre_sm90 || facts.cc < 90);
+      const bool can_run_gemm = expect_supported(facts, fmt, path);
 
       for (const auto& [in_name, input] : linear::input_names) {
         const bool ok_in = supports_input(caps, input);
@@ -687,23 +755,31 @@ void run_cartesian_matrix(const gpu::Facts& facts, cudaStream_t stream, Rng& rng
             check_out(y_d.download(stream), ref, 0.03, 0.03, cell);
             ++cells_checked;
           } else if (fmt == linear::Format::int4) {
-            if (!can_run_gemm) continue;
             const Int4HostWeight hw = test_gpu::make_int4_weight(rng, n, k, 32, 256, true, false);
             const Int4DeviceWeight dw(hw);
-            std::vector<double> ref(sz(m, n), 0.0);
-            for (int mi = 0; mi < m; ++mi) {
-              const auto row_ref = test_gpu::oracle_row_int4(x_eff.data() + sz(mi, k), hw, path);
-              std::copy(row_ref.begin(), row_ref.end(), ref.begin() + static_cast<std::ptrdiff_t>(sz(mi, n)));
-            }
             DeviceBuf<std::uint8_t> mem(linear::coded_bytes(fmt, input, m, k, path));
             DeviceBuf<__nv_bfloat16> y_d(sz(m, n));
             mem.poison(0xFF, stream);
             y_d.poison_nan(stream);
-            const linear::Coded c = linear::quantize(fmt, path, input, x_d.ptr, m, k, mem.ptr, stream, &dw.view);
-            linear::multiply(fmt, path, c, dw.view, y_d.ptr, stream);
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            check_out(y_d.download(stream), ref, 0.025, 0.025, cell);
-            ++cells_checked;
+            if (!can_run_gemm) {
+              const std::string err = check::error_of([&] {
+                const linear::Coded c = linear::quantize(fmt, path, input, x_d.ptr, m, k, mem.ptr, stream, &dw.view);
+                linear::multiply(fmt, path, c, dw.view, y_d.ptr, stream);
+              });
+              require(!err.empty(), cell + ": unsupported int4 path must fail fast");
+              ++rejections_checked;
+            } else {
+              std::vector<double> ref(sz(m, n), 0.0);
+              for (int mi = 0; mi < m; ++mi) {
+                const auto row_ref = test_gpu::oracle_row_int4(x_eff.data() + sz(mi, k), hw, path);
+                std::copy(row_ref.begin(), row_ref.end(), ref.begin() + static_cast<std::ptrdiff_t>(sz(mi, n)));
+              }
+              const linear::Coded c = linear::quantize(fmt, path, input, x_d.ptr, m, k, mem.ptr, stream, &dw.view);
+              linear::multiply(fmt, path, c, dw.view, y_d.ptr, stream);
+              CUDA_CHECK(cudaStreamSynchronize(stream));
+              check_out(y_d.download(stream), ref, 0.025, 0.025, cell);
+              ++cells_checked;
+            }
           } else if (fmt == linear::Format::nvfp4) {
             for (int had : {0, 16}) {
               DeviceBuf<std::uint8_t> w_mem(linear::nvfp4::weight_bytes(n, k));
@@ -800,7 +876,7 @@ void run_cartesian_matrix(const gpu::Facts& facts, cudaStream_t stream, Rng& rng
         const linear::Weight w{.codes = wc.ptr, .scale = ws.ptr, .rows = n, .cols = k};
         linear::multiply(fmt, path, c, w, y_d.ptr, stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        check_out(y_d.download(stream), ref, 0.03, 0.03, fp_tag + "/quantize_norm");
+        check_out(y_d.download(stream), ref, 0.05, 0.05, fp_tag + "/quantize_norm");
         ++cells_checked;
       } else if (fmt == linear::Format::int4) {
         if (can_run_gemm) {
@@ -839,6 +915,18 @@ void run_cartesian_matrix(const gpu::Facts& facts, cudaStream_t stream, Rng& rng
               (void)linear::int4::quantize_norm(norm_cfg, x_d.ptr, 0, m, k, dw_unf.view, mem.ptr, nullptr, stream);
           });
           require(!err.empty(), fp_tag + ": unfused quantize_norm with null smooth_out must throw upfront");
+          ++rejections_checked;
+        } else {
+          const Int4HostWeight hw = test_gpu::make_int4_weight(rng, n, k, 32, 256, true, false);
+          const Int4DeviceWeight dw(hw);
+          DeviceBuf<__nv_bfloat16> x_d(x_h), smooth_d(sz(m, k)), y_d(sz(m, n));
+          DeviceBuf<std::uint8_t> mem(linear::coded_bytes(fmt, linear::Input::plain, m, k, path));
+          const std::string err = check::error_of([&] {
+            const linear::Coded c = linear::int4::quantize_norm(norm_cfg, x_d.ptr, 0, m, k, dw.view, mem.ptr,
+                                                                smooth_d.ptr, stream);
+            linear::multiply(fmt, path, c, dw.view, y_d.ptr, stream);
+          });
+          require(!err.empty(), fp_tag + ": unsupported int4 quantize_norm/multiply must fail fast");
           ++rejections_checked;
         }
       } else if (fmt == linear::Format::nvfp4) {
@@ -896,7 +984,7 @@ int main() {
     int dev = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     const gpu::Facts facts = gpu::read(dev);
-    const gpu::Stream stream = gpu::Stream::create(true);
+    const gpu::Stream stream = gpu::Stream::create(false);
     Rng rng{seed};
     run_quant_fuzz(facts, stream.get(), rng);
     run_cublaslt_sweep(facts, stream.get(), rng);

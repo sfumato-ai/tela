@@ -24,7 +24,7 @@ SANITIZER_LIFECYCLE_LABEL = "sanitizer_lifecycle"
 
 VALID_SANITIZER_TOOLS: tuple[str, ...] = ("memcheck", "synccheck", "racecheck", "initcheck")
 SANITIZER_KERNEL_TOOLS: tuple[str, ...] = ("memcheck", "synccheck", "racecheck", "initcheck")
-SANITIZER_LIFECYCLE_TOOLS: tuple[str, ...] = ("memcheck",)
+SANITIZER_LIFECYCLE_TOOLS: tuple[str, ...] = ("memcheck", "initcheck")
 
 SANITIZER_SUMMARY_RE = re.compile(
     r"(?:ERROR SUMMARY|RACECHECK SUMMARY|SYNCCHECK SUMMARY|INITCHECK SUMMARY):.*"

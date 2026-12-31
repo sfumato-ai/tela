@@ -21,13 +21,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -922,14 +925,326 @@ void test_ear_vae_encoder_and_ops_oracle() {
   std::printf("  [PASS] AudioVae::load_encoder + ear_split_mean_norm_f32 FP64 oracle\n");
 }
 
+void test_edge_steps_samplers_guidance_shifts_oracle(bool fast) {
+  VramScope vram;
+  auto stream = gpu::Stream::create(true);
+
+  constexpr int k_vc = 8, k_ac = 8;
+  constexpr std::size_t k_vs = 8u, k_as = 8u;
+  constexpr std::size_t k_vn = std::size_t(k_vc) * k_vs;
+  constexpr std::size_t k_an = std::size_t(k_ac) * k_as;
+
+  const auto x0_v = make_pattern(k_vn, 0.09f, 0.3f, 1.1f);
+  const auto x0_a = make_pattern(k_an, 0.11f, -0.4f, 0.9f);
+  const auto eps_v = make_pattern(k_vn, 0.13f, 0.7f, 1.0f);
+  const auto eps_a = make_pattern(k_an, 0.17f, -0.6f, 1.0f);
+
+  auto d_x0v = DeviceArray<float>::guarded(k_vn);
+  auto d_x0a = DeviceArray<float>::guarded(k_an);
+  d_x0v.upload(x0_v);
+  d_x0a.upload(x0_a);
+
+  struct GCase {
+    const char* name;
+    model::GuidanceConfig cfg;
+  };
+  const std::array<GCase, 6> gcases = {{
+      {"zero_star", [] {
+         model::GuidanceConfig g{};
+         g.mode = model::CfgMode::zero_star;
+         g.zero_star_init_zero = true;
+         return g;
+       }()},
+      {"apg_mom", [] {
+         model::GuidanceConfig g{};
+         g.mode = model::CfgMode::apg;
+         g.apg_eta = 0.8f;
+         g.apg_norm_threshold = 4.0f;
+         g.apg_momentum = -0.5f;
+         return g;
+       }()},
+      {"tcfg", [] {
+         model::GuidanceConfig g{};
+         g.tcfg = true;
+         return g;
+       }()},
+      {"slg", [] {
+         model::GuidanceConfig g{};
+         g.slg_block_mask = std::uint64_t(1) << 2;
+         g.slg_scale = 1.5f;
+         g.slg_start = 0.0f;
+         g.slg_end = 1.0f;
+         g.slg_rescale = 0.5f;
+         return g;
+       }()},
+      {"norm_pre", [] {
+         model::GuidanceConfig g{};
+         g.cfg_norm_strength = 0.7f;
+         g.cfg_norm_pre = true;
+         return g;
+       }()},
+      {"norm_post", [] {
+         model::GuidanceConfig g{};
+         g.cfg_norm_strength = 0.7f;
+         g.cfg_norm_pre = false;
+         return g;
+       }()},
+  }};
+  const std::array<model::Sampler, 4> samplers = {model::Sampler::euler, model::Sampler::res_2s,
+                                                  model::Sampler::dpmpp_2m, model::Sampler::unipc};
+  const std::array<int, 3> step_counts = {1, 2, 3};
+  const std::array<float, 3> shifts = {0.1f, 1.0f, 20.0f};
+
+  int cells = 0;
+  Arena scratch;
+  auto d_v = DeviceArray<float>::guarded(k_vn);
+  auto d_a = DeviceArray<float>::guarded(k_an);
+
+  // 1. Analytical convergence FP64 oracle across edge steps {1,2,3} x 4 samplers x 3 shifts (cfg=1).
+  for (int steps : step_counts) {
+    for (model::Sampler sk : samplers) {
+      for (float sh : shifts) {
+        d_v.upload(eps_v);
+        d_a.upload(eps_a);
+        m2::SamplingRequest req{};
+        req.d_vid = d_v.get();
+        req.d_aud = d_a.get();
+        req.vid_channels = k_vc;
+        req.vid_spatial = k_vs;
+        req.aud_channels = k_ac;
+        req.aud_spatial = k_as;
+        req.sched = m2::build_schedule(steps, {}, sh, sh, 1.0f);
+        req.sampler = sk;
+        req.video_shift = sh;
+        req.audio_shift = sh;
+        auto eval_fn = [&](const m2::VelocityEval& ev) {
+          const float iv = 1.0f / std::max(ev.sigma_v, 1e-6f);
+          const float ia = 1.0f / std::max(ev.sigma_a, 1e-6f);
+          CUDA_CHECK(cudaMemcpyAsync(ev.v_vid_out, ev.x_vid, k_vn * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+          model::steps::linear(ev.v_vid_out, d_x0v.get(), nullptr, nullptr, nullptr, k_vn, {.c_x = iv, .w0 = -iv},
+                               stream);
+          CUDA_CHECK(cudaMemcpyAsync(ev.v_aud_out, ev.x_aud, k_an * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+          model::steps::linear(ev.v_aud_out, d_x0a.get(), nullptr, nullptr, nullptr, k_an, {.c_x = ia, .w0 = -ia},
+                               stream);
+        };
+        m2::run_sampling_loop(req, scratch, eval_fn, nullptr, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto got_v = d_v.download();
+        const auto got_a = d_a.download();
+        require(rel_l2(got_v, x0_v) < 1e-4 && rel_l2(got_a, x0_a) < 1e-4,
+                "edge-step convergence failed steps=" + std::to_string(steps) + " shift=" + std::to_string(sh));
+        ++cells;
+      }
+    }
+  }
+
+  // 2. Full guidance x edge-step x sampler x shift matrix (216 cells full, 36 orthogonal cells in --fast).
+  for (std::size_t si = 0; si < step_counts.size(); ++si) {
+    for (std::size_t ki = 0; ki < samplers.size(); ++ki) {
+      for (std::size_t gi = 0; gi < gcases.size(); ++gi) {
+        for (std::size_t hi = 0; hi < shifts.size(); ++hi) {
+          if (fast && ((si + ki + gi + hi) % 6u != 0u)) continue;
+          const int steps = step_counts[si];
+          const float sh = shifts[hi];
+          d_v.upload(eps_v);
+          d_a.upload(eps_a);
+          m2::SamplingRequest req{};
+          req.d_vid = d_v.get();
+          req.d_aud = d_a.get();
+          req.vid_channels = k_vc;
+          req.vid_spatial = k_vs;
+          req.aud_channels = k_ac;
+          req.aud_spatial = k_as;
+          req.sched = m2::build_schedule(steps, {}, sh, sh, 1.0f);
+          req.sampler = samplers[ki];
+          req.cfg_scale = 2.5f;
+          req.guidance = gcases[gi].cfg;
+          req.video_shift = sh;
+          req.audio_shift = sh;
+          auto eval_fn = [&](const m2::VelocityEval& ev) {
+            const float gain =
+                (ev.branch == m2::EvalBranch::uncond) ? 0.55f : ((ev.branch == m2::EvalBranch::slg) ? 0.75f : 1.0f);
+            const float iv = 1.0f / std::max(ev.sigma_v, 1e-6f);
+            const float ia = 1.0f / std::max(ev.sigma_a, 1e-6f);
+            CUDA_CHECK(cudaMemcpyAsync(ev.v_vid_out, ev.x_vid, k_vn * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            model::steps::linear(ev.v_vid_out, d_x0v.get(), nullptr, nullptr, nullptr, k_vn,
+                                 {.c_x = iv, .w0 = -iv * gain}, stream);
+            CUDA_CHECK(cudaMemcpyAsync(ev.v_aud_out, ev.x_aud, k_an * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            model::steps::linear(ev.v_aud_out, d_x0a.get(), nullptr, nullptr, nullptr, k_an,
+                                 {.c_x = ia, .w0 = -ia * gain}, stream);
+          };
+          m2::run_sampling_loop(req, scratch, eval_fn, nullptr, stream);
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+          const auto got_v = d_v.download();
+          const auto got_a = d_a.download();
+          for (float v : got_v) require(std::isfinite(v), std::string(gcases[gi].name) + " non-finite video");
+          for (float v : got_a) require(std::isfinite(v), std::string(gcases[gi].name) + " non-finite audio");
+          if (steps == 1 && samplers[ki] == model::Sampler::euler && gcases[gi].cfg.mode == model::CfgMode::zero_star) {
+            // Single-step Euler with zero_star_init_zero zeroes velocity -> x_next == x_init - 1.0 * 0 == x_init.
+            require(max_abs(got_v, eps_v) <= 1e-5, "1-step zero_star_init_zero FP64 oracle mismatch");
+          }
+          ++cells;
+        }
+      }
+    }
+  }
+
+  d_v = {};
+  d_a = {};
+  d_x0v = {};
+  d_x0a = {};
+  scratch.release();
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  vram.check_clean("edge_steps_samplers_guidance_shifts_oracle");
+  cuda::memory_ledger().verify();
+  require(cuda::memory_ledger().snapshot().healthy, "ledger healthy");
+  std::printf("  [PASS] edge steps {1,2,3} x 4 samplers x 5 guidance modes x 3 shifts (%d cells, fast=%d)\n", cells,
+              fast ? 1 : 0);
+}
+
+void test_step_cache_nan_inf_fail_fast() {
+  VramScope vram;
+  auto stream = gpu::Stream::create(true);
+
+  constexpr int k_vc = 8, k_ac = 8;
+  constexpr std::size_t k_vs = 8u, k_as = 8u;
+  constexpr std::size_t k_vn = std::size_t(k_vc) * k_vs;
+  constexpr std::size_t k_an = std::size_t(k_ac) * k_as;
+
+  const auto init_v = make_pattern(k_vn, 0.09f, 0.3f, 1.0f);
+  const auto init_a = make_pattern(k_an, 0.11f, -0.4f, 1.0f);
+
+  for (plan::StepCache mode : {plan::StepCache::tea, plan::StepCache::taylor}) {
+    for (int poison_step : {0, 1}) {
+      for (int poison_kind : {0, 1, 2}) {  // 0: video NaN, 1: video +Inf, 2: audio -Inf
+        auto d_v = DeviceArray<float>::guarded(k_vn);
+        auto d_a = DeviceArray<float>::guarded(k_an);
+        d_v.upload(init_v);
+        d_a.upload(init_a);
+
+        std::vector<float> bad_v = init_v, bad_a = init_a;
+        const float bad_val = (poison_kind == 0)
+                                  ? std::numeric_limits<float>::quiet_NaN()
+                                  : ((poison_kind == 1) ? std::numeric_limits<float>::infinity()
+                                                        : -std::numeric_limits<float>::infinity());
+        if (poison_kind < 2) bad_v[k_vn / 2u] = bad_val;
+        else bad_a[k_an / 2u] = bad_val;
+        auto d_bad_v = DeviceArray<float>::guarded(k_vn);
+        auto d_bad_a = DeviceArray<float>::guarded(k_an);
+        d_bad_v.upload(bad_v);
+        d_bad_a.upload(bad_a);
+
+        Arena scratch;
+        m2::SamplingRequest req{};
+        req.d_vid = d_v.get();
+        req.d_aud = d_a.get();
+        req.vid_channels = k_vc;
+        req.vid_spatial = k_vs;
+        req.aud_channels = k_ac;
+        req.aud_spatial = k_as;
+        req.sched = m2::build_schedule(5, {}, 7.0f, 3.0f, 1.0f);
+        req.sampler = model::Sampler::euler;
+        req.step_cache.step_cache = mode;
+        req.step_cache.tea_threshold = 0.25f;
+
+        int eval_calls = 0;
+        auto eval_fn = [&](const m2::VelocityEval& ev) {
+          ++eval_calls;
+          if (ev.step == poison_step) {
+            CUDA_CHECK(cudaMemcpyAsync(ev.v_vid_out, d_bad_v.get(), k_vn * sizeof(float), cudaMemcpyDeviceToDevice,
+                                       stream));
+            CUDA_CHECK(cudaMemcpyAsync(ev.v_aud_out, d_bad_a.get(), k_an * sizeof(float), cudaMemcpyDeviceToDevice,
+                                       stream));
+          } else {
+            CUDA_CHECK(cudaMemsetAsync(ev.v_vid_out, 0, k_vn * sizeof(float), stream));
+            CUDA_CHECK(cudaMemsetAsync(ev.v_aud_out, 0, k_an * sizeof(float), stream));
+          }
+        };
+
+        const std::string err =
+            check::error_of([&] { m2::run_sampling_loop(req, scratch, eval_fn, nullptr, stream); });
+        require(!err.empty(), "non-finite x0 before step_cache update must throw");
+        require(eval_calls == poison_step + 1,
+                "sampler must fail fast on exact poisoned step without continuing to later steps");
+      }
+    }
+  }
+
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  vram.check_clean("step_cache_nan_inf_fail_fast");
+  cuda::memory_ledger().verify();
+  require(cuda::memory_ledger().snapshot().healthy, "ledger healthy");
+  std::printf("  [PASS] NaN/+Inf/-Inf fail-fast before tea/taylor step_cache update (12 cases, 0 B leak)\n");
+}
+
+void test_mid_step_cancel_unwind() {
+  VramScope vram;
+  auto stream = gpu::Stream::create(true);
+
+  constexpr int k_vc = 16, k_ac = 16;
+  constexpr std::size_t k_vs = 16u, k_as = 16u;
+  constexpr std::size_t k_vn = std::size_t(k_vc) * k_vs;
+  constexpr std::size_t k_an = std::size_t(k_ac) * k_as;
+
+  {
+    auto d_v = DeviceArray<float>::guarded(k_vn);
+    auto d_a = DeviceArray<float>::guarded(k_an);
+    d_v.upload(make_pattern(k_vn, 0.05f, 0.1f));
+    d_a.upload(make_pattern(k_an, 0.07f, -0.2f));
+    std::atomic<bool> cancel{false};
+    Arena scratch;
+    m2::SamplingRequest req{};
+    req.d_vid = d_v.get();
+    req.d_aud = d_a.get();
+    req.vid_channels = k_vc;
+    req.vid_spatial = k_vs;
+    req.aud_channels = k_ac;
+    req.aud_spatial = k_as;
+    req.sched = m2::build_schedule(6, {}, 7.0f, 3.0f, 1.0f);
+    req.sampler = model::Sampler::res_2s;
+    req.cfg_scale = 2.0f;
+    req.cancel_flag = &cancel;
+
+    int eval_calls = 0;
+    auto eval_fn = [&](const m2::VelocityEval& ev) {
+      ++eval_calls;
+      CUDA_CHECK(cudaMemsetAsync(ev.v_vid_out, 0, k_vn * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(ev.v_aud_out, 0, k_an * sizeof(float), stream));
+      if (ev.step == 1) cancel.store(true, std::memory_order_release);
+    };
+
+    bool caught_cancel = false;
+    try {
+      m2::run_sampling_loop(req, scratch, eval_fn, nullptr, stream);
+    } catch (const model::CancelledError&) {
+      caught_cancel = true;
+    }
+    require(caught_cancel, "mid-step cancel_flag must throw model::CancelledError");
+    require(eval_calls < 10, "cancel_flag must unwind promptly before remaining steps");
+  }
+
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  vram.check_clean("mid_step_cancel_unwind");
+  cuda::memory_ledger().verify();
+  require(cuda::memory_ledger().snapshot().healthy, "ledger healthy");
+  std::printf("  [PASS] mid-step cancel_flag unwind throws CancelledError with 0 B VRAM delta\n");
+}
+
 }  // namespace
 
-int main() {
-  return tela::test::l0::run_gpu("magi2_sampler_guidance", [] {
+int main(int argc, char** argv) {
+  bool fast = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::string_view(argv[i]) == "--fast") fast = true;
+  }
+  return tela::test::l0::run_gpu("magi2_sampler_guidance", [fast] {
     test_euler_parity_and_dual_shift_convergence();
     test_unipc_dual_shift_time_varying_and_resume_guard();
     test_conditioning_locks_denoise_dub_audio();
     test_dit_slg_skip_layer_mask_killproof();
     test_ear_vae_encoder_and_ops_oracle();
+    test_edge_steps_samplers_guidance_shifts_oracle(fast);
+    test_step_cache_nan_inf_fail_fast();
+    test_mid_step_cancel_unwind();
   });
 }

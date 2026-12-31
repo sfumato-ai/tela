@@ -274,13 +274,64 @@ void test_spark_accuracy(int heads, int rows, int video_tokens) {
   require(full_vs_fp8.rel_l2 < 0.11, "fp4 full spark rel_l2 vs fp8 too high");
 }
 
+bool expect_supported(const gpu::Facts& facts) {
+  return gpu::supported(attn::Path::mma_fp4, facts);
+}
+
+void test_unsupported_reject(const gpu::Facts& facts) {
+  constexpr int heads = 4;
+  constexpr int rows = 128;
+  constexpr int video_tokens = 64;
+  const std::size_t elems = std::size_t(heads) * rows * attn::head_dim;
+  const std::vector<__nv_bfloat16> zeros(elems, __float2bfloat16_rn(0.0f));
+  const test_gpu::DeviceBuf<__nv_bfloat16> dq(zeros), dk(zeros), dv(zeros);
+  test_gpu::DeviceBuf<__nv_bfloat16> dout(elems);
+  const auto ops_bytes = attn::dense_bytes(attn::Path::mma_fp4, rows, heads);
+  test_gpu::DeviceBuf<std::uint8_t> dops(ops_bytes);
+  const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp4, dops.ptr, rows, heads);
+  const attn::Source src{.q = dq.ptr,
+                         .k = dk.ptr,
+                         .v = dv.ptr,
+                         .row_stride = 1LL * heads * attn::head_dim,
+                         .head_stride = attn::head_dim,
+                         .input = attn::Input::normed,
+                         .queries = rows};
+  const std::string err_prep = check::error_of([&] {
+    attn::prepare_dense_fp4_120a(src, nullptr, rows, heads, ops, attn::Fp4PvMode::fp8, nullptr, true);
+  });
+  require(!err_prep.empty(), "prepare_dense_fp4_120a must throw on sm_" + std::to_string(facts.cc));
+
+  const std::string err_dense = check::error_of([&] {
+    attn::run_dense_fp4_120a(src, nullptr, rows, heads, ops, attn::Shape{8, 2}, attn::Fp4PvMode::fp8, dout.ptr, nullptr,
+                             0, 0, true);
+  });
+  require(!err_dense.empty(), "run_dense_fp4_120a must throw on sm_" + std::to_string(facts.cc));
+
+  const attn::spark::Dims dims = attn::spark::make_dims(rows, rows, heads, video_tokens, 0.2f);
+  test_gpu::DeviceBuf<std::uint8_t> dws(attn::spark_bytes(rows, heads));
+  const attn::spark::Buffers bufs = attn::spark::carve(dws.ptr, dims);
+  std::vector<std::int32_t> perm(std::size_t(heads) * video_tokens);
+  for (int h = 0; h < heads; ++h) {
+    for (int i = 0; i < video_tokens; ++i) perm[std::size_t(h) * video_tokens + i] = i;
+  }
+  const test_gpu::DeviceBuf<std::int32_t> dperm(perm);
+  const std::string err_spark = check::error_of([&] {
+    attn::spark::run_spark_fp4_120a(src, dims, dperm.ptr, dperm.ptr, nullptr, bufs, dout.ptr, attn::Fp4PvMode::fp8,
+                                    nullptr);
+  });
+  require(!err_spark.empty(), "run_spark_fp4_120a must throw on sm_" + std::to_string(facts.cc));
+  std::printf("PASS kernels_attn_fp4: verified 3 fail-fast rejections on unsupported sm_%d\n", facts.cc);
+}
+
 }
 
 int main() {
   return test_gpu::run("kernels_attn_fp4", [] {
     const gpu::Facts facts = gpu::read(0);
-    if (!gpu::supported(attn::Path::mma_fp4, facts))
-      throw check::Skip{"mma_fp4 requires Blackwell sm_120/sm_121 (detected sm_" + std::to_string(facts.cc) + ")"};
+    if (!expect_supported(facts)) {
+      test_unsupported_reject(facts);
+      return;
+    }
     test_dense_accuracy(facts, 8, 1024);
     test_dense_accuracy(facts, 8, 1053);
     test_spark_accuracy(8, 2077, 1920);
