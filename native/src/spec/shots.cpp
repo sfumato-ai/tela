@@ -151,6 +151,13 @@ std::vector<ShotEntry> parse_shots_array(const nlohmann::json& arr, SpecMode pol
       entry.chain = spec_obj[ck].get<bool>();
       spec_obj.erase(ck);
     }
+    if (policy == SpecMode::local_fs && spec_obj.contains("output") && !spec_obj["output"].is_null()) {
+      if (!spec_obj["output"].is_string())
+        throw BadRequest("--shots: shot " + std::to_string(i + 1) + " 'output' must be a string", "shots");
+      const std::string out_p = spec_obj["output"].get<std::string>();
+      if (!out_p.empty()) entry.output = out_p;
+      spec_obj.erase("output");
+    }
     const auto special_ff = take_special_frame_token(spec_obj, ff_key, true);
     const auto special_lf = take_special_frame_token(spec_obj, lf_key, false);
     entry.has_refs = spec_obj.contains("ref") || spec_obj.contains("refs");
@@ -281,6 +288,56 @@ void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, 
     }
   }
   if (policy == SpecMode::local_fs) validate_shot_media_upfront(shots, family);
+}
+
+bool can_batch_still_shots(const RenderSpec& base, const RefBundle& base_refs, std::span<const ShotEntry> shots,
+                           const engine::Options& parsed_opts, const engine::Family* family,
+                           const engine::ModelSpec* model_spec) {
+  if (shots.size() < 2) return false;
+  if (model_spec && model_spec->is_upscaler) return false;
+  if (parsed_opts.upscaler.has_value() || !parsed_opts.controlnet.empty() || !parsed_opts.control.empty() ||
+      !parsed_opts.capture_hessians.empty() || !parsed_opts.is_decode || parsed_opts.spectral.active() ||
+      !parsed_opts.prompt_refs.empty())
+    return false;
+  if (base_refs.has_prompt_refs() || !base_refs.guides.empty() || !base_refs.audios.empty()) return false;
+  if (!std::all_of(shots.begin(), shots.end(),
+                   [](const ShotEntry& s) { return s.output.has_value() && !s.output->empty(); }))
+    return false;
+
+  std::vector<std::string> all_opts;
+  all_opts.reserve(parsed_opts.extra.size() + base.options.size());
+  all_opts.insert(all_opts.end(), parsed_opts.extra.begin(), parsed_opts.extra.end());
+  all_opts.insert(all_opts.end(), base.options.begin(), base.options.end());
+
+  const std::string ff = role_value(all_opts, engine::OptionRole::first_frame, family);
+  const std::string lf = role_value(all_opts, engine::OptionRole::last_frame, family);
+  if (!is_off_token(ff) || !is_off_token(lf) || is_decode_disabled(all_opts)) return false;
+
+  auto active_opt = [&](std::string_view key) {
+    const std::string v = find_option_value(all_opts, key);
+    return !v.empty() && !is_inactive_latent_only_val(v);
+  };
+  for (std::string_view k : {"canvas", "mask", "facefix", "controlnet", "control", "latent-upscaler", "dwd-adapter",
+                             "dwd", "refmod", "refmods", "guide", "guide-clip", "guide-clips", "save-request", "dub",
+                             "stop-after-step", "window-frames", "step-cache", "reuse", "reuse-blocks",
+                             "reuse-schedule", "ref-cache", "upscaler"}) {
+    if (active_opt(k)) return false;
+  }
+  if (active_opt("spark")) {
+    const std::string rr = find_option_value(all_opts, "spark-reblock-reuse");
+    if (rr.empty() || !is_inactive_latent_only_val(rr)) return false;
+  }
+
+  const bool image_only = model_spec != nullptr && !model_spec->supports_video;
+  return std::all_of(shots.begin(), shots.end(), [&](const ShotEntry& sh) {
+    const RefBundle& eff_refs = sh.has_refs ? sh.refs : base_refs;
+    const int eff_f = (sh.spec.frames > 0 || sh.spec.seconds) ? resolve_frames_for_fps(sh.spec, 24.0)
+                                                              : resolve_frames_for_fps(base, 24.0);
+    const bool single_frame = (eff_f == 1) || (eff_f == 0 && image_only);
+    const float eff_cfg = sh.has_cfg ? sh.spec.cfg : (base.cfg > 0.f ? base.cfg : parsed_opts.cfg_scale);
+    return sh.spec.options.empty() && single_frame && eff_cfg <= 1.0f && !eff_refs.has_prompt_refs() &&
+           eff_refs.guides.empty() && eff_refs.audios.empty() && !sh.chain.value_or(false);
+  });
 }
 
 ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, std::span<const ShotEntry> shots,

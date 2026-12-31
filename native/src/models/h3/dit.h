@@ -400,8 +400,13 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
                          bool has_cfg = false, bool has_dwd = false, bool has_control = false,
                          std::size_t guidance_bytes = 0);
 
+bool batch_compatible_attention(const plan::Settings& attention) noexcept;
+bool batch_compatible_requests(std::span<const Request> requests) noexcept;
+
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream = nullptr);
+void prepare_batch(Model& model, std::span<const Request> requests, const plan::Settings& attention,
+                   std::size_t stage_bytes, cudaStream_t stream = nullptr);
 
 struct Modulation {
   std::vector<float> timesteps;
@@ -439,5 +444,7 @@ void step_sampler(const Request& request, const Latents& latents, int step, cons
                   const float* prev2, float* x, cudaStream_t stream);
 
 Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
+std::vector<Result> render_batch(Model& model, std::span<const Request> requests, const plan::Settings& attention,
+                                 cudaStream_t stream);
 
 }

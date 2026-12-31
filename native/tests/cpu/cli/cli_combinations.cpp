@@ -2,11 +2,13 @@
 #include "common/test_support.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "engine/options.h"
 #include "models/h3/options.h"
 #include "models/h3/pack.h"
 #include "models/h3/stages.h"
 #include "serve.h"
 #include "serve/http.h"
+#include "spec/shots.h"
 
 #include <algorithm>
 #include <array>
@@ -988,6 +990,71 @@ void test_serve_v2_cli_flags_and_grouped_help() {
   }
 }
 
+void test_render_batch_guards_and_shot_output_policy() {
+  require_err("render_batch(nullptr)", check::error_of([] { (void)engine::render_batch(nullptr, {}); }), "null engine");
+
+  const nlohmann::json arr = nlohmann::json::array({
+      {{"prompt", "anchor A"}, {"frames", 1}, {"width", 768}, {"height", 512}, {"output", "anchor_a.png"}},
+      {{"prompt", "anchor B"}, {"frames", 1}, {"width", 512}, {"height", 768}, {"output", "anchor_b.png"}},
+  });
+  const std::vector<cli::ShotEntry> local_shots = cli::parse_shots_array(arr, cli::SpecMode::local_fs);
+  require(local_shots.size() == 2, "local_fs parses 2 shots");
+  require(local_shots[0].output.has_value() && *local_shots[0].output == "anchor_a.png",
+          "local_fs captures explicit per-shot output path");
+  require(local_shots[0].spec.width == 768 && local_shots[0].spec.height == 512,
+          "local_fs captures shot 0 width/height");
+  require(local_shots[1].spec.width == 512 && local_shots[1].spec.height == 768,
+          "local_fs captures shot 1 width/height");
+
+  const nlohmann::json arr_empty_out = nlohmann::json::array({
+      {{"prompt", "anchor A"}, {"frames", 1}, {"output", "anchor_a.png"}},
+      {{"prompt", "anchor B"}, {"frames", 1}, {"output", ""}},
+  });
+  const std::vector<cli::ShotEntry> empty_out_shots = cli::parse_shots_array(arr_empty_out, cli::SpecMode::local_fs);
+  require(!empty_out_shots[1].output.has_value(), "local_fs ignores empty per-shot output path");
+
+  const nlohmann::json arr_bad_out = nlohmann::json::array({
+      {{"prompt", "anchor A"}, {"frames", 1}, {"output", 123}},
+  });
+  require_err("non-string shot output",
+              check::error_of([&] { (void)cli::parse_shots_array(arr_bad_out, cli::SpecMode::local_fs); }), "string");
+
+  const std::string http_err = check::error_of([&] { (void)cli::parse_shots_array(arr, cli::SpecMode::http_upload); });
+  require(!http_err.empty(), "http_upload rejects per-shot output field instead of exposing local_fs path");
+
+  cli::RenderSpec base;
+  base.frames = 1;
+  cli::RefBundle base_refs;
+  engine::Options parsed;
+  require(cli::can_batch_still_shots(base, base_refs, local_shots, parsed),
+          "eligible 2-shot still batch with explicit outputs passes can_batch_still_shots");
+  require(!cli::can_batch_still_shots(base, base_refs, empty_out_shots, parsed),
+          "missing output on shot 1 disables batch path");
+
+  for (const std::string& disqualifier : std::vector<std::string>{
+           "canvas=inpaint.png", "controlnet=depth.safetensors", "latent-upscaler=up.safetensors",
+           "dwd-adapter=dwd.safetensors", "upscaler=seedvr2:x2", "step-cache=tea", "reuse=on",
+           "reuse-blocks=12", "ref-cache=on", "spark=on", "decode=off", "stop-after-step=2",
+           "window-frames=22", "dub=src.mp4", "save-request=req.bin", "refmod=char.refmod"}) {
+    cli::RenderSpec disq_base = base;
+    disq_base.options.push_back(disqualifier);
+    const std::vector<std::string_view> views{disqualifier};
+    const engine::Options disq_parsed = engine::parse(views);
+    require(!cli::can_batch_still_shots(disq_base, base_refs, local_shots, disq_parsed),
+            "disqualifier '" + disqualifier + "' must block can_batch_still_shots");
+  }
+
+  {
+    cli::RenderSpec spark_no_rr = base;
+    spark_no_rr.options = {"spark=on", "spark-reblock-reuse=off"};
+    const std::vector<std::string_view> views{"spark=on", "spark-reblock-reuse=off"};
+    const engine::Options spark_parsed = engine::parse(views);
+    require(cli::can_batch_still_shots(spark_no_rr, base_refs, local_shots, spark_parsed),
+            "spark without reblock reuse stays eligible for still batch");
+  }
+  std::printf("render_batch guards + shot output policy + can_batch_still_shots ok\n");
+}
+
 }
 
 int main() {
@@ -1004,5 +1071,6 @@ int main() {
     test_shots_option_isolation();
     test_serve_multishot_reset_matrix_540();
     test_serve_v2_cli_flags_and_grouped_help();
+    test_render_batch_guards_and_shot_output_policy();
   });
 }

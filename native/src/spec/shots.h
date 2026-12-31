@@ -27,6 +27,7 @@ struct ShotEntry {
   std::optional<bool> chain;
   bool has_seed = false;
   bool has_cfg = false;
+  std::optional<std::string> output;
 };
 
 struct ShotFrames {
@@ -102,6 +103,10 @@ void validate_shot_media_upfront(std::span<const ShotEntry> shots, const engine:
 void validate_shots_upfront(const RenderSpec& base, const RefBundle& base_refs, std::span<const ShotEntry> shots,
                             SpecMode policy, const engine::Family* family = nullptr,
                             const engine::ModelSpec* model_spec = nullptr);
+
+bool can_batch_still_shots(const RenderSpec& base, const RefBundle& base_refs, std::span<const ShotEntry> shots,
+                           const engine::Options& parsed_opts, const engine::Family* family = nullptr,
+                           const engine::ModelSpec* model_spec = nullptr);
 
 ShotRunStats execute_shots(const RenderSpec& base, const RefBundle& base_refs, std::span<const ShotEntry> shots,
                            double default_fps, const std::filesystem::path& output_mp4, std::string_view metadata_json,

@@ -470,6 +470,9 @@ struct Engine {
     if (streamed_out) *streamed_out = false;
     return outputs;
   }
+  std::vector<tela_outputs> render_batch(const std::vector<tela_inputs>& inputs) const {
+    return engine::render_batch(handle, inputs);
+  }
 };
 
 struct HudDetachGuard {
@@ -942,15 +945,68 @@ void run_shots(const RenderCli& cli) {
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, false, output_name::overwrite_enabled()};
 
+  const bool can_batch_still =
+      can_batch_still_shots(cli.spec, cli.refs, shots, pre_target.parsed, pre_family, pre_mspec);
+  const bool target_is_h3 = pre_family != nullptr && std::string_view(pre_family->name) == "h3";
+  std::vector<std::string> engine_options = cli.spec.options;
+  if (can_batch_still && target_is_h3 && !pre_target.parsed.is_oneshot &&
+      !has_option_key(engine_options, "one-shot") && !has_option_key(engine_options, "oneshot"))
+    engine_options.push_back("one-shot=on");
+
   std::unique_ptr<PreviewHud> open_hud;
-  if (is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
+  if (is_preview_enabled(requested_preview_mode(engine_options), 2))
     open_hud = std::make_unique<PreviewHud>("storyboard", cli.preview_scale);
-  const Engine engine(cli.spec.options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
+  const Engine engine(engine_options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
   tela_output_spec init_spec{};
   tela_get_output_spec(engine.handle, &init_spec);
   const double shot_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
+
+  if (can_batch_still) {
+    detach.finish();
+    const std::size_t n = shots.size();
+    const std::uint64_t base_seed = cli.spec.seed ? cli.spec.seed : random_seed();
+    std::vector<LoadedRefs> all_media;
+    all_media.reserve(n);
+    std::vector<tela_inputs> batch_inputs;
+    batch_inputs.reserve(n);
+    std::vector<std::uint64_t> shot_seeds(n, 0);
+    std::vector<float> shot_cfgs(n, 1.0f);
+    std::vector<std::string> shot_negs(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const ShotEntry& sh = shots[i];
+      const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
+      const int eff_w = sh.spec.width > 0 ? sh.spec.width : cli.spec.width;
+      const int eff_h = sh.spec.height > 0 ? sh.spec.height : cli.spec.height;
+      all_media.push_back(load_refs(eff_refs, 0));
+      shot_seeds[i] = sh.has_seed ? sh.spec.seed : (base_seed + static_cast<std::uint64_t>(i));
+      shot_cfgs[i] = sh.has_cfg ? sh.spec.cfg : cli.spec.cfg;
+      shot_negs[i] = sh.spec.prompt_neg.empty() ? cli.spec.prompt_neg : sh.spec.prompt_neg;
+      batch_inputs.push_back(build_inputs(all_media.back().guide_views, all_media.back().sheet_views,
+                                          all_media.back().audio_views, sh.spec.prompt, eff_w, eff_h, 1,
+                                          shot_seeds[i], shot_negs[i], shot_cfgs[i]));
+    }
+    const std::vector<tela_outputs> outs = engine.render_batch(batch_inputs);
+    for (std::size_t i = 0; i < n; ++i) {
+      const fs::path dst_path = path_from_utf8(*shots[i].output);
+      if (dst_path.has_parent_path()) fs::create_directories(dst_path.parent_path());
+      RenderSpec resolved =
+          make_resolved_spec(cli.spec, meta, engine.handle, outs[i].width, outs[i].height, outs[i].frame_count);
+      resolved.prompt = shots[i].spec.prompt;
+      resolved.prompt_neg = shot_negs[i];
+      resolved.seed = shot_seeds[i];
+      resolved.cfg = shot_cfgs[i];
+      const std::string embed_json = cli.metadata == MetadataMode::embed ? to_json(resolved).dump() : std::string{};
+      engine::write_image(outs[i], dst_path, embed_json);
+      if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst_path, resolved);
+      log("saved", parse::utf8_from_path(dst_path));
+      log("shot", std::string("i=") + std::to_string(i + 1) + "/" + std::to_string(n) +
+                      " frames=" + std::to_string(outs[i].frame_count) + " encode_ms=" + std::to_string(outs[i].encode_ms) +
+                      " sample_ms=" + std::to_string(outs[i].sample_ms) + " decode_ms=" + std::to_string(outs[i].decode_ms));
+    }
+    return;
+  }
 
   output_name::Fields pre_fields;
   pre_fields.prompt = shots[0].spec.prompt;
