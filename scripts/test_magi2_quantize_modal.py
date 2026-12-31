@@ -376,6 +376,7 @@ class Magi2QuantizeModalTest(unittest.TestCase):
         idx_doc = json.loads((out_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
         self.assertEqual(idx_doc["metadata"]["tela_nvfp4_layout"], "row_major_low_even")
         self.assertEqual(idx_doc["metadata"]["tela_quant_profile"], "ud-exl3-2.5")
+        self.assertEqual(idx_doc["metadata"]["tela_exl3_codebook"], "mcg")
         self.assertEqual(idx_doc["weight_map"]["t_1"], f"model-00001-of-{mq.SHARD_COUNT:05d}.safetensors")
         self.assertEqual(idx_doc["weight_map"][f"t_{mq.SHARD_COUNT}"], f"model-{mq.SHARD_COUNT:05d}-of-{mq.SHARD_COUNT:05d}.safetensors")
 
@@ -551,13 +552,15 @@ class Magi2QuantizeModalTest(unittest.TestCase):
         self.assertEqual(calls[0]["devices"], [cpu])
         self.assertTrue(calls[0]["apply_out_scales"])
         self.assertAlmostEqual(float(calls[0]["sigma_reg"]), 0.025, places=6)
-        self.assertFalse(calls[0]["mcg"])
+        self.assertTrue(calls[0]["mcg"])
         self.assertFalse(calls[0]["mul1"])
         self.assertFalse(calls[0]["return_weight_q"])
         self.assertEqual(tuple(q_exl3["trellis"].shape), (4, 8, 8, 48))
         self.assertEqual(q_exl3["trellis"].dtype, torch.int16)
         self.assertEqual(tuple(q_exl3["suh"].shape), (4, 128))
         self.assertEqual(tuple(q_exl3["svh"].shape), (4, 128))
+        self.assertEqual(q_exl3["mcg"].dtype, torch.int32)
+        self.assertEqual(int(q_exl3["mcg"].item()) & 0xFFFFFFFF, 0xCBAC1FED)
 
         with self.assertRaises(ValueError):
             mq._quantize_exl3_moe_gpu(

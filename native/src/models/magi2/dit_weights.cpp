@@ -17,6 +17,8 @@
 #include "seppia/core/convert.h"
 #include "seppia/weights/tile_layout.h"
 
+#include <seppia_shim/dense.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -48,6 +50,9 @@ enum class CopyOp : std::uint8_t {
   broadcast_f32,
   nvfp4_comfy_codes,
   nvfp4_comfy_scales,
+  exl3_moe_strips,
+  exl3_dup_gate_up_suh,
+  exl3_broadcast_suh,
 };
 
 struct SliceCopy {
@@ -59,10 +64,12 @@ struct SliceCopy {
   const std::byte* host_src = nullptr;
   std::size_t src_bytes = 0;
   Dtype src_dtype = Dtype::f32;
+  int planes = 0;
   int rows = 0;
   int cols = 0;
   int interleave_inter = 0;
   int interleave_row_bytes = 0;
+  std::uint8_t exl3_bits = 0;
   float scalar_f32 = 0.0f;
 };
 
@@ -229,6 +236,73 @@ void interleave_gate_up_rows_u8_inplace(std::uint8_t* data, std::size_t total_by
   }
 }
 
+void repack_exl3_moe_strips_host(const std::byte* src, std::byte* dst, int experts, int rows, int cols, int bits) {
+  TELA_CHECK(experts > 0 && rows > 0 && cols > 0 && (rows % 128) == 0 && (cols % 128) == 0 &&
+                 bits >= 2 && bits <= 4,
+             "magi2 weights: invalid EXL3 MoE strip repack shape");
+  const std::size_t kt = static_cast<std::size_t>(cols >> 4);
+  const std::size_t nb = static_cast<std::size_t>(rows >> 7);
+  const std::size_t step_bytes = static_cast<std::size_t>(bits) * 256u;
+  const std::size_t mat_bytes = checked::mul(checked::mul(kt, nb), step_bytes);
+  for (int e = 0; e < experts; ++e) {
+    const std::byte* es = src + static_cast<std::size_t>(e) * mat_bytes;
+    std::byte* ed = dst + static_cast<std::size_t>(e) * mat_bytes;
+    for (std::size_t k = 0; k < kt; ++k) {
+      for (std::size_t b = 0; b < nb; ++b) {
+        std::memcpy(ed + (b * kt + k) * step_bytes, es + (k * nb + b) * step_bytes, step_bytes);
+      }
+    }
+  }
+}
+
+void validate_exl3_mcg(const Safetensors& st, std::string_view stem) {
+  const std::string base(stem);
+  TELA_CHECK(!st.has(base + ".mul1"),
+             "magi2 weights: EXL3 mul1 codebook unsupported for " + base + " (seppia requires mcg)");
+  bool has_mcg_tensor = false;
+  if (st.has(base + ".mcg")) {
+    const TensorView& tv = st.at(base + ".mcg");
+    const bool is_scalar = tv.shape.empty() || (tv.shape.size() == 1 && tv.shape[0] == 1);
+    TELA_CHECK(is_scalar && (tv.dtype == Dtype::i32 || tv.dtype == Dtype::i64),
+               "magi2 weights: " + base + ".mcg must be scalar I32/I64");
+    const ByteSource bs = st.slice(tv);
+    auto read_exact = [&](void* dst, std::size_t n) {
+      TELA_CHECK(bs.bytes == n, "magi2 weights: " + base + ".mcg byte size mismatch");
+      if (bs.file) {
+        bs.file->read_cached(bs.offset_bytes, dst, n);
+      } else {
+        TELA_CHECK(bs.ptr() != nullptr, "magi2 weights: " + base + ".mcg null host buffer");
+        std::memcpy(dst, bs.ptr(), n);
+      }
+    };
+    if (tv.dtype == Dtype::i32) {
+      std::int32_t v = 0;
+      read_exact(&v, sizeof(v));
+      TELA_CHECK(static_cast<std::uint32_t>(v) == sw::k_exl3_mcg_mult,
+                 "magi2 weights: " + base + ".mcg multiplier mismatch (expected 0xCBAC1FED)");
+    } else {
+      std::int64_t v = 0;
+      read_exact(&v, sizeof(v));
+      const bool ok = (v == static_cast<std::int64_t>(sw::k_exl3_mcg_mult)) ||
+                      (v == static_cast<std::int64_t>(static_cast<std::int32_t>(sw::k_exl3_mcg_mult)));
+      TELA_CHECK(ok, "magi2 weights: " + base + ".mcg multiplier mismatch (expected 0xCBAC1FED)");
+    }
+    has_mcg_tensor = true;
+  }
+  bool has_mcg_meta = false;
+  if (const auto it = st.metadata().find("tela_exl3_codebook"); it != st.metadata().end()) {
+    const std::string norm = parse::ascii_lower(parse::trim(it->second));
+    const auto cb = sw::parse_exl3_codebook(norm);
+    TELA_CHECK(cb.has_value() && *cb == sw::Exl3Codebook::mcg,
+               "magi2 weights: unsupported EXL3 codebook '" + it->second + "' (seppia requires 'mcg')");
+    has_mcg_meta = true;
+  }
+  TELA_CHECK(has_mcg_tensor || has_mcg_meta,
+             "magi2 weights: EXL3 module " + base +
+                 " missing MCG codebook marker (<stem>.mcg=0xCBAC1FED or tela_exl3_codebook='mcg'); "
+                 "3INST checkpoints are unsupported by seppia");
+}
+
 void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst) {
   std::byte* dst = piece_dst + sc.dst_offset;
   switch (sc.op) {
@@ -304,6 +378,42 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst) {
       }
       break;
     }
+
+    case CopyOp::exl3_moe_strips: {
+      std::vector<std::byte> tmp(sc.src_bytes);
+      read_slice_bytes(sc, tmp.data(), tmp.size());
+      repack_exl3_moe_strips_host(tmp.data(), dst, sc.planes, sc.rows, sc.cols, sc.exl3_bits);
+      break;
+    }
+
+    case CopyOp::exl3_dup_gate_up_suh: {
+      std::vector<std::byte> tmp(sc.src_bytes);
+      read_slice_bytes(sc, tmp.data(), tmp.size());
+      const std::size_t row_bytes = checked::mul(static_cast<std::size_t>(sc.cols), sizeof(std::uint16_t));
+      TELA_CHECK(checked::mul(static_cast<std::size_t>(sc.planes), row_bytes) == sc.src_bytes &&
+                     checked::mul(sc.src_bytes, std::size_t(2)) == sc.dst_bytes,
+                 "magi2 weights: EXL3 gate_up suh size mismatch");
+      for (int e = 0; e < sc.planes; ++e) {
+        const std::byte* src_row = tmp.data() + static_cast<std::size_t>(e) * row_bytes;
+        std::byte* dst_pair = dst + static_cast<std::size_t>(e) * 2u * row_bytes;
+        std::memcpy(dst_pair, src_row, row_bytes);
+        std::memcpy(dst_pair + row_bytes, src_row, row_bytes);
+      }
+      break;
+    }
+
+    case CopyOp::exl3_broadcast_suh: {
+      std::vector<std::byte> tmp(sc.src_bytes);
+      read_slice_bytes(sc, tmp.data(), tmp.size());
+      const std::size_t row_bytes = checked::mul(static_cast<std::size_t>(sc.cols), sizeof(std::uint16_t));
+      TELA_CHECK(row_bytes == sc.src_bytes &&
+                     checked::mul(static_cast<std::size_t>(sc.planes), row_bytes) == sc.dst_bytes,
+                 "magi2 weights: EXL3 broadcast suh size mismatch");
+      for (int e = 0; e < sc.planes; ++e) {
+        std::memcpy(dst + static_cast<std::size_t>(e) * row_bytes, tmp.data(), row_bytes);
+      }
+      break;
+    }
   }
   if (sc.interleave_inter > 0) {
     interleave_gate_up_rows_u8_inplace(reinterpret_cast<std::uint8_t*>(dst), sc.dst_bytes, sc.interleave_inter,
@@ -360,6 +470,7 @@ DenseSlot add_dense_st(const Safetensors& st, std::string_view stem, int rows, i
 
   if (st.has(trellis_key)) {
     const int bits = checkpoint::validate_exl3_module(st, stem);
+    validate_exl3_mcg(st, stem);
     const TensorView& tr = st.at(trellis_key);
     const TensorView& suh = st.at(base + ".suh");
     const TensorView& svh = st.at(base + ".svh");
@@ -579,25 +690,51 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
 
   if (st.has(trellis_key)) {
     const int bits = checkpoint::validate_exl3_module(st, stem);
+    validate_exl3_mcg(st, stem);
     const TensorView& tr = st.at(trellis_key);
     const TensorView& suh = st.at(base + ".suh");
     const TensorView& svh = st.at(base + ".svh");
     TELA_CHECK(tr.shape.size() == 4 && tr.shape[0] == total_experts && tr.shape[1] * 16 == cols &&
-                   tr.shape[2] * 16 == rows,
+                   tr.shape[2] * 16 == rows && (rows % 128) == 0 && (cols % 128) == 0,
                "magi2 weights: EXL3 MoE trellis shape mismatch for " + trellis_key);
     const std::size_t tr_head_bytes = tr.bytes / static_cast<std::size_t>(total_heads);
     const std::size_t tr_head_off = static_cast<std::size_t>(head_idx) * tr_head_bytes;
     slot.format = sw::QuantFormat::exl3;
     slot.exl3_bits = static_cast<std::uint8_t>(bits);
     slot.data_offset = bump_align(piece.bytes, tr_head_bytes);
-    piece.slices.push_back(
-        make_st_slice(st, tr, tr_head_off, tr_head_bytes, CopyOp::raw, slot.data_offset, tr_head_bytes));
+    SliceCopy tr_sc =
+        make_st_slice(st, tr, tr_head_off, tr_head_bytes, CopyOp::exl3_moe_strips, slot.data_offset, tr_head_bytes);
+    tr_sc.planes = experts_per_head;
+    tr_sc.rows = rows;
+    tr_sc.cols = cols;
+    tr_sc.exl3_bits = static_cast<std::uint8_t>(bits);
+    piece.slices.push_back(tr_sc);
 
     slot.has_scales = true;
-    if (suh.shape.size() == 1) {
-      slot.exl3_shared_suh = true;
-      slot.scale_offset = bump_align(piece.bytes, suh.bytes);
-      piece.slices.push_back(make_st_slice(st, suh, 0, suh.bytes, CopyOp::raw, slot.scale_offset, suh.bytes));
+    if (is_gate_up) {
+      if (suh.shape.size() == 1) {
+        slot.exl3_shared_suh = true;
+        slot.scale_offset = bump_align(piece.bytes, suh.bytes);
+        piece.slices.push_back(make_st_slice(st, suh, 0, suh.bytes, CopyOp::raw, slot.scale_offset, suh.bytes));
+      } else {
+        const std::size_t suh_head_bytes = suh.bytes / static_cast<std::size_t>(total_heads);
+        const std::size_t suh_head_off = static_cast<std::size_t>(head_idx) * suh_head_bytes;
+        const std::size_t suh_dst_bytes = checked::mul(suh_head_bytes, std::size_t(2));
+        slot.scale_offset = bump_align(piece.bytes, suh_dst_bytes);
+        SliceCopy suh_sc = make_st_slice(st, suh, suh_head_off, suh_head_bytes, CopyOp::exl3_dup_gate_up_suh,
+                                         slot.scale_offset, suh_dst_bytes);
+        suh_sc.planes = experts_per_head;
+        suh_sc.cols = cols;
+        piece.slices.push_back(suh_sc);
+      }
+    } else if (suh.shape.size() == 1) {
+      const std::size_t suh_dst_bytes = checked::mul(suh.bytes, static_cast<std::size_t>(experts_per_head));
+      slot.scale_offset = bump_align(piece.bytes, suh_dst_bytes);
+      SliceCopy suh_sc =
+          make_st_slice(st, suh, 0, suh.bytes, CopyOp::exl3_broadcast_suh, slot.scale_offset, suh_dst_bytes);
+      suh_sc.planes = experts_per_head;
+      suh_sc.cols = cols;
+      piece.slices.push_back(suh_sc);
     } else {
       const std::size_t suh_head_bytes = suh.bytes / static_cast<std::size_t>(total_heads);
       const std::size_t suh_head_off = static_cast<std::size_t>(head_idx) * suh_head_bytes;
@@ -1073,6 +1210,7 @@ MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2,
     aq.seppia.exl3_w13_bits = w13.exl3_bits;
     if (w13.format == sw::QuantFormat::exl3) {
       aq.seppia.exl3_codebook = static_cast<std::uint8_t>(sw::Exl3Codebook::mcg);
+      aq.seppia.exl3_flags |= sw::k_exl3_flag_moe_strips;
       if (w13.exl3_shared_suh) aq.seppia.exl3_flags |= sw::k_exl3_flag_shared_w13_suh;
     }
   }
@@ -1104,6 +1242,7 @@ MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2,
     aq.seppia.exl3_w2_bits = w2.exl3_bits;
     if (w2.format == sw::QuantFormat::exl3) {
       aq.seppia.exl3_codebook = static_cast<std::uint8_t>(sw::Exl3Codebook::mcg);
+      aq.seppia.exl3_flags |= sw::k_exl3_flag_moe_strips;
     }
   }
 
@@ -1111,12 +1250,18 @@ MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2,
 }
 
 struct Tier2PostOp {
-  enum class Kind : std::uint8_t { swap_nibbles, unswizzle_128x4, interleave_gate_up } kind = Kind::swap_nibbles;
+  enum class Kind : std::uint8_t {
+    swap_nibbles,
+    unswizzle_128x4,
+    interleave_gate_up,
+    exl3_moe_strips,
+  } kind = Kind::swap_nibbles;
   std::size_t dst_offset = 0;
   std::size_t bytes = 0;
   int planes = 0;
   int rows = 0;
-  int scale_cols = 0;
+  int cols = 0;
+  int bits = 0;
 };
 
 struct Tier2PostUpload final : RingPostUpload {
@@ -1143,14 +1288,21 @@ struct Tier2PostUpload final : RingPostUpload {
                      "magi2 weights: NVFP4 unswizzle exceeds post-upload scratch");
           CUDA_CHECK(cudaMemcpyAsync(scratch_dev, dst, op.bytes, cudaMemcpyDeviceToDevice, copy_stream));
           tela::magi2::ops::nvfp4_unswizzle_128x4(reinterpret_cast<const std::uint8_t*>(scratch_dev), dst, op.planes,
-                                                  op.rows, op.scale_cols, copy_stream);
+                                                  op.rows, op.cols, copy_stream);
           break;
         case Tier2PostOp::Kind::interleave_gate_up:
           TELA_CHECK(scratch_dev != nullptr && op.bytes <= scratch_bytes,
                      "magi2 weights: NVFP4 gate_up interleave exceeds post-upload scratch");
           CUDA_CHECK(cudaMemcpyAsync(scratch_dev, dst, op.bytes, cudaMemcpyDeviceToDevice, copy_stream));
           tela::magi2::ops::interleave_gate_up_rows_u8(reinterpret_cast<const std::uint8_t*>(scratch_dev), dst,
-                                                       op.planes, op.rows, op.scale_cols, copy_stream);
+                                                       op.planes, op.rows, op.cols, copy_stream);
+          break;
+        case Tier2PostOp::Kind::exl3_moe_strips:
+          TELA_CHECK(scratch_dev != nullptr && op.bytes <= scratch_bytes,
+                     "magi2 weights: EXL3 MoE strip repack exceeds post-upload scratch");
+          CUDA_CHECK(cudaMemcpyAsync(scratch_dev, dst, op.bytes, cudaMemcpyDeviceToDevice, copy_stream));
+          seppia::kernels::dense::exl3_repack_strips_batched(scratch_dev, dst, op.planes, op.rows, op.cols, op.bits,
+                                                             copy_stream);
           break;
       }
     }
@@ -1434,7 +1586,7 @@ void DitWeights::build_layout() {
     piece_bytes_table_.push_back(pp.bytes);
     max_piece_bytes_ = std::max(max_piece_bytes_, pp.bytes);
     for (const SliceCopy& sc : pp.slices) {
-      if (sc.op == CopyOp::nvfp4_comfy_scales || sc.interleave_inter > 0) {
+      if (sc.op == CopyOp::nvfp4_comfy_scales || sc.op == CopyOp::exl3_moe_strips || sc.interleave_inter > 0) {
         upload_scratch_bytes_ = std::max(upload_scratch_bytes_, sc.dst_bytes);
       }
     }
@@ -1481,7 +1633,7 @@ std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx, int stream_idx) 
                "magi2 weights: Tier-2 NVFP4 gate_up plane mismatch");
     const int planes = static_cast<int>(sc.dst_bytes / plane_bytes);
     post_ops.push_back(Tier2PostOp{Tier2PostOp::Kind::interleave_gate_up, sc.dst_offset, sc.dst_bytes, planes,
-                                   sc.interleave_inter, sc.interleave_row_bytes});
+                                   sc.interleave_inter, sc.interleave_row_bytes, 0});
     post_upload_scratch_bytes_ = std::max(post_upload_scratch_bytes_, sc.dst_bytes);
   };
 
@@ -1492,7 +1644,7 @@ std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx, int stream_idx) 
       emit_interleave_if_needed(sc);
     } else if (sc.op == CopyOp::nvfp4_comfy_codes) {
       emit_raw_copy(sc);
-      post_ops.push_back(Tier2PostOp{Tier2PostOp::Kind::swap_nibbles, sc.dst_offset, sc.dst_bytes, 0, 0, 0});
+      post_ops.push_back(Tier2PostOp{Tier2PostOp::Kind::swap_nibbles, sc.dst_offset, sc.dst_bytes, 0, 0, 0, 0});
       emit_interleave_if_needed(sc);
     } else if (sc.op == CopyOp::nvfp4_comfy_scales) {
       emit_raw_copy(sc);
@@ -1502,9 +1654,14 @@ std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx, int stream_idx) 
                  "magi2 weights: Tier-2 NVFP4 scale plane mismatch");
       const int planes = static_cast<int>(sc.dst_bytes / plane_bytes);
       post_ops.push_back(
-          Tier2PostOp{Tier2PostOp::Kind::unswizzle_128x4, sc.dst_offset, sc.dst_bytes, planes, sc.rows, scale_cols});
+          Tier2PostOp{Tier2PostOp::Kind::unswizzle_128x4, sc.dst_offset, sc.dst_bytes, planes, sc.rows, scale_cols, 0});
       post_upload_scratch_bytes_ = std::max(post_upload_scratch_bytes_, sc.dst_bytes);
       emit_interleave_if_needed(sc);
+    } else if (sc.op == CopyOp::exl3_moe_strips) {
+      emit_raw_copy(sc);
+      post_ops.push_back(Tier2PostOp{Tier2PostOp::Kind::exl3_moe_strips, sc.dst_offset, sc.dst_bytes, sc.planes,
+                                     sc.rows, sc.cols, sc.exl3_bits});
+      post_upload_scratch_bytes_ = std::max(post_upload_scratch_bytes_, sc.dst_bytes);
     } else {
       std::vector<std::byte> converted(sc.dst_bytes);
       SliceCopy local = sc;

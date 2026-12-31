@@ -20,7 +20,10 @@
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/quantize.h"
 
+#include <seppia_shim/dense.h>
+
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -183,16 +186,53 @@ struct MiniCheckpointBuilder {
     }
   }
 
-  void add_exl3_moe(const std::string& stem, int experts, int rows, int cols, int bits) {
+  void add_exl3_moe(const std::string& stem, int experts, int rows, int cols, int bits, bool add_mcg = true,
+                    std::uint32_t mcg_val = seppia::weights::k_exl3_mcg_mult, bool add_mul1 = false) {
     const int kt = cols / 16;
     const int nt = rows / 16;
     const int packed = 16 * bits;
-    std::vector<std::byte> tr(std::size_t(experts) * kt * nt * packed * sizeof(std::int16_t), std::byte{0x11});
-    std::vector<std::byte> suh(std::size_t(experts) * cols * sizeof(std::uint16_t), std::byte{0x3c});
-    std::vector<std::byte> svh(std::size_t(experts) * rows * sizeof(std::uint16_t), std::byte{0x3c});
+    std::uint64_t rng = 0x9E3779B97F4A7C15ull ^ static_cast<std::uint64_t>(rows * 131 + cols * 17 + bits);
+    for (unsigned char ch : stem) rng = (rng ^ ch) * 1099511628211ull;
+    auto next_u32 = [&]() noexcept -> std::uint32_t {
+      rng += 0x9E3779B97F4A7C15ull;
+      std::uint64_t z = rng;
+      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+      z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+      return static_cast<std::uint32_t>(z ^ (z >> 31));
+    };
+
+    const std::size_t tr_words = std::size_t(experts) * kt * nt * packed / 2u;
+    std::vector<std::byte> tr(tr_words * sizeof(std::uint32_t));
+    auto* tr_u32 = reinterpret_cast<std::uint32_t*>(tr.data());
+    for (std::size_t i = 0; i < tr_words; ++i) tr_u32[i] = next_u32();
+
+    std::vector<std::byte> suh(std::size_t(experts) * cols * sizeof(std::uint16_t));
+    auto* suh_h = reinterpret_cast<__half*>(suh.data());
+    for (std::size_t i = 0; i < std::size_t(experts) * cols; ++i) {
+      suh_h[i] = __float2half_rn((next_u32() & 1u) ? 1.0f : -1.0f);
+    }
+
+    const float base_sc = 0.4f / std::sqrt(static_cast<float>(cols));
+    std::vector<std::byte> svh(std::size_t(experts) * rows * sizeof(std::uint16_t));
+    auto* svh_h = reinterpret_cast<__half*>(svh.data());
+    for (std::size_t i = 0; i < std::size_t(experts) * rows; ++i) {
+      const float frac = 0.5f + 0.5f * static_cast<float>(next_u32() & 0xFFFFu) / 65535.0f;
+      svh_h[i] = __float2half_rn(base_sc * frac);
+    }
+
     add_raw(stem + ".trellis", Dtype::i16, {experts, kt, nt, packed}, std::move(tr));
     add_raw(stem + ".suh", Dtype::f16, {experts, cols}, std::move(suh));
     add_raw(stem + ".svh", Dtype::f16, {experts, rows}, std::move(svh));
+    if (add_mcg) {
+      std::vector<std::byte> mcg_b(sizeof(std::int32_t));
+      const std::int32_t signed_val = static_cast<std::int32_t>(mcg_val);
+      std::memcpy(mcg_b.data(), &signed_val, sizeof(signed_val));
+      add_raw(stem + ".mcg", Dtype::i32, {}, std::move(mcg_b));
+    }
+    if (add_mul1) {
+      std::vector<std::byte> mul1_b(sizeof(std::int32_t), std::byte{1});
+      add_raw(stem + ".mul1", Dtype::i32, {}, std::move(mul1_b));
+    }
   }
 
   void add_comfy_nvfp4(const std::string& stem, int experts, int rows, int cols) {
@@ -272,7 +312,17 @@ struct MiniCheckpointBuilder {
 
 enum class SynthKind : std::uint8_t { bf16, asym_w4a8, exl3_moe, comfy_nvfp4, rba_nvfp4, convrot_w4a4 };
 
-fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind kind, int rba_parts = 1) {
+struct Exl3TestCfg {
+  int w13_bits = 3;
+  int w2_bits = 4;
+  bool add_mcg = true;
+  std::uint32_t mcg_val = seppia::weights::k_exl3_mcg_mult;
+  bool add_mul1 = false;
+  std::string meta_codebook = "mcg";
+};
+
+fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind kind, int rba_parts = 1,
+                               const Exl3TestCfg& exl3 = {}) {
   MiniCheckpointBuilder b;
   const int mhc = c.mhc_dim();
   b.add_f32("pre_adapter.video_embedder.weight", {mhc, c.video_in_channels}, 0.25f);
@@ -329,8 +379,10 @@ fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind k
         b.add_asym_w4a8(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head());
         b.add_asym_w4a8(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate);
       } else if (kind == SynthKind::exl3_moe) {
-        b.add_exl3_moe(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head(), 3);
-        b.add_exl3_moe(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate, 4);
+        b.add_exl3_moe(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head(),
+                       exl3.w13_bits, exl3.add_mcg, exl3.mcg_val, exl3.add_mul1);
+        b.add_exl3_moe(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate,
+                       exl3.w2_bits, exl3.add_mcg, exl3.mcg_val, exl3.add_mul1);
       } else if (kind == SynthKind::comfy_nvfp4) {
         b.add_comfy_nvfp4(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head());
         b.add_comfy_nvfp4(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate);
@@ -354,6 +406,13 @@ fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind k
     const std::array<std::pair<std::string, std::string>, 2> meta = {
         {{"format", "rba_sm120_nvfp4_v1"}, {"gain", "1024.0"}}};
     b.write(dir, c, meta);
+  } else if (kind == SynthKind::exl3_moe) {
+    if (!exl3.meta_codebook.empty()) {
+      const std::array<std::pair<std::string, std::string>, 1> meta = {{{"tela_exl3_codebook", exl3.meta_codebook}}};
+      b.write(dir, c, meta);
+    } else {
+      b.write(dir, c);
+    }
   } else {
     b.write(dir, c);
   }
@@ -518,6 +577,8 @@ void test_allquant_bindings(const fs::path& w4a8_ckpt, const fs::path& exl3_ckpt
     require(!mh.expert.w13_is_asym_w4a8 && mh.expert.seppia.w13_format == seppia::weights::QuantFormat::exl3 &&
                 mh.expert.seppia.w2_format == seppia::weights::QuantFormat::exl3 &&
                 mh.expert.seppia.exl3_w13_bits == 3 && mh.expert.seppia.exl3_w2_bits == 4 &&
+                mh.expert.seppia.exl3_codebook == static_cast<std::uint8_t>(seppia::weights::Exl3Codebook::mcg) &&
+                (mh.expert.seppia.exl3_flags & seppia::weights::k_exl3_flag_moe_strips) != 0u &&
                 mh.expert.seppia.w13_svh != nullptr && mh.expert.seppia.w2_svh != nullptr,
             "EXL3 MoE independent (3b, 4b) binding mismatch");
     w.release_all();
@@ -1179,6 +1240,303 @@ void test_convrot_w4a4_dense_and_moe_oracle(const fs::path& ckpt, const Config& 
   w.release_all();
 }
 
+void test_exl3_moe_all_tiers_parity_and_mcg_gate(const fs::path& exl3_ckpt, const Config& cfg,
+                                                 const fs::path& scratch_root, cudaStream_t stream) {
+  {
+    Exl3TestCfg no_mcg{};
+    no_mcg.add_mcg = false;
+    no_mcg.meta_codebook.clear();
+    Exl3TestCfg inst3{};
+    inst3.add_mcg = false;
+    inst3.meta_codebook = "inst3";
+    Exl3TestCfg bad_mult{};
+    bad_mult.mcg_val = 0x12345678u;
+    bad_mult.meta_codebook.clear();
+    Exl3TestCfg mul1{};
+    mul1.add_mul1 = true;
+
+    const fs::path p_3inst = build_mini_checkpoint(scratch_root / "exl3_no_mcg", cfg, SynthKind::exl3_moe, 1, no_mcg);
+    const fs::path p_inst3 = build_mini_checkpoint(scratch_root / "exl3_inst3", cfg, SynthKind::exl3_moe, 1, inst3);
+    const fs::path p_bad_mult =
+        build_mini_checkpoint(scratch_root / "exl3_bad_mult", cfg, SynthKind::exl3_moe, 1, bad_mult);
+    const fs::path p_mul1 = build_mini_checkpoint(scratch_root / "exl3_mul1", cfg, SynthKind::exl3_moe, 1, mul1);
+    for (const fs::path& bad : {p_3inst, p_inst3, p_bad_mult, p_mul1}) {
+      const std::string err = check::error_of([&] {
+        WeightLoadOptions opts{};
+        (void)DitWeights::prepare_layout(bad, opts);
+      });
+      require(!err.empty(), "non-MCG EXL3 checkpoint must fail closed: " + bad.parent_path().filename().string());
+    }
+
+    Exl3TestCfg meta_only{};
+    meta_only.w13_bits = 2;
+    meta_only.w2_bits = 3;
+    meta_only.add_mcg = false;
+    const fs::path p_meta_only =
+        build_mini_checkpoint(scratch_root / "exl3_meta_only", cfg, SynthKind::exl3_moe, 1, meta_only);
+    WeightLoadOptions opts{};
+    DitWeights w_meta = DitWeights::prepare_layout(p_meta_only, opts);
+    require(w_meta.quant_summary().moe_w13_format == WeightFormat::exl3, "meta-only MCG EXL3 must load");
+  }
+
+  Exl3TestCfg cfg_23{};
+  cfg_23.w13_bits = 2;
+  cfg_23.w2_bits = 3;
+  const fs::path exl3_23_ckpt =
+      build_mini_checkpoint(scratch_root / "exl3_2b_3b", cfg, SynthKind::exl3_moe, 1, cfg_23);
+
+  const gpu::Profile prof = gpu::pick(gpu::read(0), {});
+  const seppia::kernels::moe::LaunchConfig lcfg = gpu::to_moe_config(prof.facts);
+
+  auto verify_ckpt_all_tiers = [&](const fs::path& ckpt, int w13_bits, int w2_bits, const char* tag) {
+    const int layer = 1;
+    const int tok = 12;
+    const int hidden = cfg.moe_d_head();
+    const int inter = cfg.expert_intermediate;
+    const int experts = cfg.moe_experts;
+    const int top_k = cfg.moe_top_k;
+    const int pairs = tok * top_k;
+
+    std::vector<std::uint16_t> h_x(std::size_t(tok) * hidden);
+    for (std::size_t i = 0; i < h_x.size(); ++i) {
+      h_x[i] = bf16::from_f32(std::sin(static_cast<float>(i) * 0.13f + 0.2f) * 0.6f);
+    }
+    std::vector<float> h_logits(std::size_t(tok) * experts);
+    for (int t = 0; t < tok; ++t) {
+      for (int e = 0; e < experts; ++e) {
+        h_logits[std::size_t(t) * experts + e] = std::cos(static_cast<float>(t * 19 + e * 7) * 0.37f);
+      }
+    }
+
+    seppia::weights::MoeShape shape{};
+    shape.experts = experts;
+    shape.top_k = top_k;
+    shape.hidden = hidden;
+    shape.inter = inter;
+    shape.act = seppia::Activation::swiglu7;
+    kernels::moe::Shape kshape{};
+    kshape.experts = experts;
+    kshape.top_k = top_k;
+    kshape.hidden = hidden;
+    kshape.inter = inter;
+    kshape.act = kernels::moe::ActKind::swiglu7;
+
+    const int max_t = seppia::kernels::moe::tiles_capacity(tok, shape);
+    Arena d_x, d_logits, d_idx, d_wts, d_cnt, d_tn, d_tiles, d_ptok, d_pdst, d_act, d_down, d_ws;
+    d_x.resize(h_x.size() * 2u);
+    d_logits.resize(h_logits.size() * sizeof(float));
+    d_idx.resize(std::size_t(pairs) * sizeof(std::int32_t));
+    d_wts.resize(std::size_t(pairs) * sizeof(float));
+    d_cnt.resize(std::size_t(experts) * sizeof(std::int32_t));
+    d_tn.resize(sizeof(std::int32_t));
+    d_tiles.resize(std::size_t(max_t) * sizeof(seppia::kernels::moe::TileArgs));
+    d_ptok.resize(std::size_t(pairs) * sizeof(std::int32_t));
+    d_pdst.resize(std::size_t(pairs) * sizeof(std::int32_t));
+    d_act.resize(std::size_t(pairs) * inter * 2u);
+    d_down.resize(std::size_t(pairs) * hidden * 2u);
+
+    CUDA_CHECK(cudaMemcpyAsync(d_x.at(0), h_x.data(), h_x.size() * 2u, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(
+        cudaMemcpyAsync(d_logits.at(0), h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    kernels::moe::topk(reinterpret_cast<const float*>(d_logits.at(0)), nullptr, tok,
+                       reinterpret_cast<std::int32_t*>(d_idx.at(0)), reinterpret_cast<float*>(d_wts.at(0)),
+                       reinterpret_cast<std::int32_t*>(d_cnt.at(0)), stream, kshape, 5.16f);
+    seppia::kernels::moe::RouteWork work{};
+    work.counts = reinterpret_cast<std::int32_t*>(d_cnt.at(0));
+    work.tiles_n = reinterpret_cast<std::int32_t*>(d_tn.at(0));
+    work.tiles = reinterpret_cast<seppia::kernels::moe::TileArgs*>(d_tiles.at(0));
+    work.pair_token = reinterpret_cast<std::int32_t*>(d_ptok.at(0));
+    work.pair_dst = reinterpret_cast<std::int32_t*>(d_pdst.at(0));
+    work.max_tiles = max_t;
+    work.shape = shape;
+    seppia::kernels::moe::route(reinterpret_cast<const std::int32_t*>(d_idx.at(0)), tok, work, stream);
+
+    std::vector<std::int32_t> h_idx(static_cast<std::size_t>(pairs));
+    CUDA_CHECK(cudaMemcpyAsync(h_idx.data(), d_idx.at(0), h_idx.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                               stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    auto run_tier = [&](int tier_mode, int head) -> std::vector<std::uint16_t> {
+      WeightLoadOptions opts{};
+      if (tier_mode == 0) {
+        opts.budget.allow_resident_weights = true;
+        opts.budget.enable_tier1 = false;
+        opts.budget.vram_cap_bytes = 0u;
+      } else if (tier_mode == 1) {
+        opts.budget.allow_resident_weights = false;
+        opts.budget.enable_tier1 = true;
+      } else {
+        opts.budget.allow_resident_weights = false;
+        opts.budget.enable_tier1 = false;
+      }
+      DitWeights w = DitWeights::load(ckpt, opts, stream);
+      const PieceSummary ps = w.summary();
+      if (tier_mode == 0) require(ps.vram_pieces == ps.total_pieces, "expected all Tier-0 pieces");
+      if (tier_mode == 1) require(ps.tier1_pieces == ps.total_pieces, "expected all Tier-1 pieces");
+      if (tier_mode == 2) {
+        require(ps.tier2_pieces == ps.total_pieces, "expected all Tier-2 pieces");
+        require(w.post_upload() != nullptr && w.post_upload_scratch_bytes() > 0u,
+                "Tier-2 EXL3 MoE must use GPU strip repack post-upload");
+      }
+
+      const LayerPieces& lp = w.layer_pieces(layer);
+      const int p13 = lp.moe_w13_piece(head);
+      const int p2 = lp.moe_w2_piece(head);
+
+      std::vector<std::uint16_t> out(std::size_t(pairs) * hidden);
+      auto exec_head = [&](const std::byte* b13, const std::byte* b2) {
+        const MoeHeadWeights mh = w.bind_moe_head(layer, head, b13, b2);
+        require(mh.expert.seppia.exl3_w13_bits == w13_bits && mh.expert.seppia.exl3_w2_bits == w2_bits,
+                "EXL3 MoE bitwidth binding mismatch");
+        require((mh.expert.seppia.exl3_flags & seppia::weights::k_exl3_flag_moe_strips) != 0u,
+                "EXL3 MoE missing k_exl3_flag_moe_strips");
+        require(kernels::moe::pick_up_path(lcfg, mh.expert, shape) == kernels::moe::MoePath::exl3_v2 &&
+                    kernels::moe::pick_down_path(lcfg, mh.expert, shape) == kernels::moe::MoePath::exl3_v2,
+                "EXL3 MoE must route to exl3_v2");
+        const std::size_t ws_up = kernels::moe::all_quant_up_workspace_bytes(lcfg, mh.expert, shape, tok);
+        const std::size_t ws_dn = kernels::moe::all_quant_down_workspace_bytes(lcfg, mh.expert, shape, tok);
+        const std::size_t ws_need = std::max(ws_up, ws_dn);
+        if (ws_need > 0u) d_ws.ensure(ws_need);
+        kernels::moe::wgemm_up_all_quant(lcfg, mh.expert, reinterpret_cast<const __nv_bfloat16*>(d_x.at(0)), tok, work,
+                                         reinterpret_cast<__nv_bfloat16*>(d_act.at(0)),
+                                         ws_need > 0u ? d_ws.at(0) : nullptr, ws_need, stream);
+        kernels::moe::wgemm_down_all_quant(lcfg, mh.expert, reinterpret_cast<const __nv_bfloat16*>(d_act.at(0)), tok,
+                                           work, reinterpret_cast<__nv_bfloat16*>(d_down.at(0)),
+                                           ws_need > 0u ? d_ws.at(0) : nullptr, ws_need, stream);
+        CUDA_CHECK(cudaMemcpyAsync(out.data(), d_down.at(0), out.size() * 2u, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+      };
+
+      if (tier_mode == 0) {
+        exec_head(w.resident_ptr(p13), w.resident_ptr(p2));
+      } else {
+        const Pieces& sp = w.stream_pieces();
+        const int slots = std::max(2, w.min_ring_slots());
+        const std::size_t slot_total = sp.slot_bytes * static_cast<std::size_t>(slots);
+        const std::size_t post_off = checked::round_up(slot_total, 256u);
+        const std::size_t post_b = w.post_upload_scratch_bytes();
+        Arena ring_buf;
+        ring_buf.resize(post_off + checked::round_up(post_b, 256u));
+        Ring ring(sp, slots, ring_buf.at(0), stream, w.uploader(), w.post_upload(),
+                  post_b > 0u ? (ring_buf.at(0) + post_off) : nullptr, post_b);
+        ring.prefetch();
+        for (int p = 0; p < w.piece_count(); ++p) {
+          if (p == p13) {
+            auto g13 = ring.lease(w.stream_index(p13));
+            if (p2 != p13) {
+              auto g2 = ring.lease(w.stream_index(p2));
+              exec_head(g13.ptr, g2.ptr);
+              ++p;
+            } else {
+              exec_head(g13.ptr, g13.ptr);
+            }
+          } else {
+            auto g = ring.lease(w.stream_index(p));
+            (void)g;
+          }
+        }
+      }
+      w.release_all();
+      return out;
+    };
+
+    const Safetensors st(ckpt);
+    const std::string stem13 = "block.layers.1.mlp.moe_mlp.W_gate_up";
+    const std::string stem2 = "block.layers.1.mlp.moe_mlp.W_down";
+
+    for (int head = 0; head < cfg.moe_heads; ++head) {
+      const std::vector<std::uint16_t> out_t0 = run_tier(0, head);
+      const std::vector<std::uint16_t> out_t1 = run_tier(1, head);
+      const std::vector<std::uint16_t> out_t2 = run_tier(2, head);
+      require(out_t0 == out_t1, std::string(tag) + " head " + std::to_string(head) + ": Tier-0 vs Tier-1 mismatch");
+      require(out_t0 == out_t2, std::string(tag) + " head " + std::to_string(head) + ": Tier-0 vs Tier-2 mismatch");
+
+      auto dequant_head = [&](const std::string& stem, int rows, int cols, int bits) {
+        const TensorView& tr = st.at(stem + ".trellis");
+        const TensorView& suh = st.at(stem + ".suh");
+        const TensorView& svh = st.at(stem + ".svh");
+        const std::size_t tr_e_b = tr.bytes / static_cast<std::size_t>(cfg.moe_total_experts());
+        const std::size_t suh_e_b = suh.bytes / static_cast<std::size_t>(cfg.moe_total_experts());
+        const std::size_t svh_e_b = svh.bytes / static_cast<std::size_t>(cfg.moe_total_experts());
+        Arena d_tr, d_suh, d_svh, d_f32;
+        d_tr.resize(tr_e_b);
+        d_suh.resize(suh_e_b);
+        d_svh.resize(svh_e_b);
+        d_f32.resize(std::size_t(rows) * cols * sizeof(float));
+        std::vector<std::vector<float>> mats(static_cast<std::size_t>(experts),
+                                             std::vector<float>(std::size_t(rows) * cols));
+        for (int e = 0; e < experts; ++e) {
+          const std::size_t ge = static_cast<std::size_t>(head * experts + e);
+          CUDA_CHECK(cudaMemcpyAsync(d_tr.at(0), tr.data + ge * tr_e_b, tr_e_b, cudaMemcpyHostToDevice, stream));
+          CUDA_CHECK(cudaMemcpyAsync(d_suh.at(0), suh.data + ge * suh_e_b, suh_e_b, cudaMemcpyHostToDevice, stream));
+          CUDA_CHECK(cudaMemcpyAsync(d_svh.at(0), svh.data + ge * svh_e_b, svh_e_b, cudaMemcpyHostToDevice, stream));
+          seppia::weights::Dense dw{};
+          dw.data = d_tr.at(0);
+          dw.scales = d_suh.at(0);
+          dw.zeros = d_svh.at(0);
+          dw.rows = rows;
+          dw.cols = cols;
+          dw.format = seppia::weights::QuantFormat::exl3;
+          dw.exl3_bits = static_cast<std::uint8_t>(bits);
+          dw.exl3_codebook = static_cast<std::uint8_t>(seppia::weights::Exl3Codebook::mcg);
+          seppia::kernels::dense::exl3_dequant_rows_f32(dw, reinterpret_cast<float*>(d_f32.at(0)), stream);
+          CUDA_CHECK(cudaMemcpyAsync(mats[static_cast<std::size_t>(e)].data(), d_f32.at(0),
+                                     std::size_t(rows) * cols * sizeof(float), cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+        return mats;
+      };
+
+      const auto w13_ref = dequant_head(stem13, 2 * inter, hidden, w13_bits);
+      const auto w2_ref = dequant_head(stem2, hidden, inter, w2_bits);
+
+      double dot = 0.0, ng = 0.0, nr = 0.0;
+      for (int t = 0; t < tok; ++t) {
+        for (int k = 0; k < top_k; ++k) {
+          const int pair = t * top_k + k;
+          const int e = h_idx[static_cast<std::size_t>(pair)];
+          const auto& m13 = w13_ref[static_cast<std::size_t>(e)];
+          const auto& m2 = w2_ref[static_cast<std::size_t>(e)];
+          std::vector<double> act_ref(static_cast<std::size_t>(inter));
+          for (int j = 0; j < inter; ++j) {
+            double ag = 0.0, au = 0.0;
+            for (int c = 0; c < hidden; ++c) {
+              const double xv = static_cast<double>(bf16::to_f32(h_x[std::size_t(t) * hidden + c]));
+              ag += xv * static_cast<double>(m13[std::size_t(j) * hidden + c]);
+              au += xv * static_cast<double>(m13[std::size_t(inter + j) * hidden + c]);
+            }
+            const double gate = std::min(ag, 7.0);
+            const double up = std::clamp(au, -7.0, 7.0);
+            const double xg = 1.702 * gate;
+            const double sig = (xg < -50.0) ? 0.0 : (1.0 / (1.0 + std::exp(-xg)));
+            act_ref[static_cast<std::size_t>(j)] =
+                static_cast<double>(bf16::to_f32(bf16::from_f32(static_cast<float>((gate * sig) * (up + 1.0)))));
+          }
+          for (int h = 0; h < hidden; ++h) {
+            double ref = 0.0;
+            for (int j = 0; j < inter; ++j) {
+              ref += act_ref[static_cast<std::size_t>(j)] * static_cast<double>(m2[std::size_t(h) * inter + j]);
+            }
+            const double got = static_cast<double>(bf16::to_f32(out_t0[std::size_t(pair) * hidden + h]));
+            require(std::isfinite(got), std::string(tag) + ": EXL3 MoE output non-finite");
+            dot += got * ref;
+            ng += got * got;
+            nr += ref * ref;
+          }
+        }
+      }
+      require(ng > 1e-6 && nr > 1e-6, std::string(tag) + ": EXL3 MoE output unexpectedly zero");
+      const double cos = dot / std::sqrt(ng * nr);
+      require(cos >= 0.998, std::string(tag) + " head " + std::to_string(head) +
+                                ": EXL3 MoE FP64 oracle cosine too low: " + std::to_string(cos));
+      std::printf("PASS EXL3 MoE %s head=%d (Tier-0==Tier-1==Tier-2 bit-exact, dense-ref cos=%.6f)\n", tag, head, cos);
+    }
+  };
+
+  verify_ckpt_all_tiers(exl3_ckpt, 3, 4, "3b/4b");
+  verify_ckpt_all_tiers(exl3_23_ckpt, 2, 3, "2b/3b");
+}
+
 void run_real_rba_shard_parity(const fs::path& shard_path, cudaStream_t stream) {
   const Safetensors st(shard_path);
   const std::string pfx = "block.layers.2.mlp.moe_mlp.";
@@ -1234,10 +1592,14 @@ int main(int argc, char** argv) {
     }
     const check::ScratchDir tmp("magi2_dit_weights_quant");
     const Config cfg = make_mini_config();
+    const fs::path exl3_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_exl3", cfg, SynthKind::exl3_moe);
+    if (argc == 2 && std::string_view(argv[1]) == "--exl3-moe-only") {
+      test_exl3_moe_all_tiers_parity_and_mcg_gate(exl3_ckpt, cfg, tmp.dir, stream);
+      return;
+    }
 
     const fs::path bf16_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_bf16", cfg, SynthKind::bf16);
     const fs::path w4a8_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_w4a8", cfg, SynthKind::asym_w4a8);
-    const fs::path exl3_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_exl3", cfg, SynthKind::exl3_moe);
     const fs::path comfy_nv_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_comfy_nvfp4", cfg, SynthKind::comfy_nvfp4);
     Config cfg_rba = cfg;
     cfg_rba.moe_heads = 4;
@@ -1253,5 +1615,6 @@ int main(int argc, char** argv) {
     test_nvfp4_post_upload_gpu_ops(stream);
     test_tier2_zero_ram_nvfp4_streaming(comfy_nv_ckpt, rba_nv_ckpt, stream);
     test_convrot_w4a4_dense_and_moe_oracle(w4a4_ckpt, cfg, stream);
+    test_exl3_moe_all_tiers_parity_and_mcg_gate(exl3_ckpt, cfg, tmp.dir, stream);
   });
 }

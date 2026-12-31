@@ -861,6 +861,9 @@ def _unpack_exl3_result(res: Any) -> dict[str, Any]:
     return out
 
 
+EXL3_MCG_MULT_I32 = int.from_bytes((0xCBAC1FED).to_bytes(4, "little", signed=False), "little", signed=True)
+
+
 def _quantize_exl3_moe_gpu(
     weight: Any,
     bits: int,
@@ -911,7 +914,7 @@ def _quantize_exl3_moe_gpu(
         )
 
     def _make_qa(seed_val: int) -> dict[str, Any]:
-        # Default 3INST codebook (mcg=False, mul1=False) matching tela/seppia EXL3 kernels.
+        # MCG codebook (mcg=True, mul1=False, 0xCBAC1FED) required by tela/seppia EXL3 kernels.
         # apply_out_scales=True leverages .svh per-output-channel scales (free at inference).
         return {
             "K": bits,
@@ -919,7 +922,7 @@ def _quantize_exl3_moe_gpu(
             "seed": seed_val,
             "apply_out_scales": True,
             "sigma_reg": 0.025,
-            "mcg": False,
+            "mcg": True,
             "mul1": False,
         }
 
@@ -959,7 +962,12 @@ def _quantize_exl3_moe_gpu(
 
     if not bool(torch.isfinite(suh_out).all()) or not bool(torch.isfinite(svh_out).all()):
         raise RuntimeError("non-finite values detected in EXL3 .suh/.svh scales")
-    return {"trellis": trellis_out, "suh": suh_out, "svh": svh_out}
+    return {
+        "trellis": trellis_out,
+        "suh": suh_out,
+        "svh": svh_out,
+        "mcg": torch.tensor(EXL3_MCG_MULT_I32, dtype=torch.int32),
+    }
 
 
 def _read_safetensors_tensor_names(path: Path) -> list[str]:
@@ -1030,11 +1038,14 @@ def stream_quantize_checkpoint(
 
     device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
     h256 = _build_convrot_h256(torch, device)
+    has_exl3_profile = prof.startswith("ud-exl3-")
     shard_meta = {
         "format": "pt",
         "tela_quant_profile": prof,
         "tela_nvfp4_layout": "row_major_low_even",
     }
+    if has_exl3_profile:
+        shard_meta["tela_exl3_codebook"] = "mcg"
 
     selected_set = set(shard_indices) if shard_indices is not None else None
     out_weight_map: dict[str, str] = {}
@@ -1104,6 +1115,7 @@ def stream_quantize_checkpoint(
                 out_tensors[f"{stem}.trellis"] = q["trellis"]
                 out_tensors[f"{stem}.suh"] = q["suh"]
                 out_tensors[f"{stem}.svh"] = q["svh"]
+                out_tensors[f"{stem}.mcg"] = q["mcg"]
                 del head_h
 
         tmp_shard = out_dir / f"{shard_name}.tmp.{os.getpid()}"
@@ -1146,18 +1158,21 @@ def stream_quantize_checkpoint(
             if src_sidecar.is_file():
                 atomic_write_bytes(out_dir / sidecar, src_sidecar.read_bytes())
 
+        index_meta: dict[str, Any] = {
+            "total_size": total_written_bytes,
+            "tela_quant_profile": prof,
+            "tela_nvfp4_layout": "row_major_low_even",
+            "avg_moe_bpw": plan["avg_moe_bpw"],
+            "calibration_suite_repo": CALIBRATION_SUITE_REPO,
+            "calibration_suite_family": CALIBRATION_SUITE_FAMILY,
+            "calibration_suite_rev": CALIBRATION_SUITE_REV,
+        }
+        if has_exl3_profile or any(k.endswith(".trellis") for k in out_weight_map):
+            index_meta["tela_exl3_codebook"] = "mcg"
         atomic_write_json(
             out_dir / "model.safetensors.index.json",
             {
-                "metadata": {
-                    "total_size": total_written_bytes,
-                    "tela_quant_profile": prof,
-                    "tela_nvfp4_layout": "row_major_low_even",
-                    "avg_moe_bpw": plan["avg_moe_bpw"],
-                    "calibration_suite_repo": CALIBRATION_SUITE_REPO,
-                    "calibration_suite_family": CALIBRATION_SUITE_FAMILY,
-                    "calibration_suite_rev": CALIBRATION_SUITE_REV,
-                },
+                "metadata": index_meta,
                 "weight_map": out_weight_map,
             },
         )
@@ -1207,18 +1222,21 @@ def finalize_checkpoint_index(
             src = _default_hf_fetch(hf_src_repo, sidecar, tmp_stage)
             atomic_write_bytes(dst, src.read_bytes())
 
+    index_meta: dict[str, Any] = {
+        "total_size": total_written_bytes,
+        "tela_quant_profile": prof,
+        "tela_nvfp4_layout": "row_major_low_even",
+        "avg_moe_bpw": plan["avg_moe_bpw"],
+        "calibration_suite_repo": CALIBRATION_SUITE_REPO,
+        "calibration_suite_family": CALIBRATION_SUITE_FAMILY,
+        "calibration_suite_rev": CALIBRATION_SUITE_REV,
+    }
+    if prof.startswith("ud-exl3-") or any(k.endswith(".trellis") for k in out_weight_map):
+        index_meta["tela_exl3_codebook"] = "mcg"
     atomic_write_json(
         out_dir / "model.safetensors.index.json",
         {
-            "metadata": {
-                "total_size": total_written_bytes,
-                "tela_quant_profile": prof,
-                "tela_nvfp4_layout": "row_major_low_even",
-                "avg_moe_bpw": plan["avg_moe_bpw"],
-                "calibration_suite_repo": CALIBRATION_SUITE_REPO,
-                "calibration_suite_family": CALIBRATION_SUITE_FAMILY,
-                "calibration_suite_rev": CALIBRATION_SUITE_REV,
-            },
+            "metadata": index_meta,
             "weight_map": out_weight_map,
         },
     )

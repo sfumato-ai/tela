@@ -1579,7 +1579,6 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           sshape.experts = n_exp;
           sshape.top_k = top_k;
           sshape.act = seppia::Activation::swiglu7;
-          sshape.swiglu_limit = 7.0f;
 
           const int moe_chunk = std::min(eff_s, moe_chunk_limit);
           const int max_t = smoe::tiles_capacity(moe_chunk, sshape);
