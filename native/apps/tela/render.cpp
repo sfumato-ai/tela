@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -548,7 +549,15 @@ std::string asset_stem(std::string_view spec) {
 
 void run_request(const RenderCli& cli) {
   const Safetensors request(parse::path_from_utf8(cli.request));
-  const auto scalar = [&](const char* name) { return *reinterpret_cast<const std::int32_t*>(request.at(name).data); };
+  const auto scalar = [&](const char* name) -> std::int32_t {
+    const TensorView& tv = request.at(name);
+    if (tv.dtype != Dtype::i32 || tv.bytes != sizeof(std::int32_t) || tv.data == nullptr) {
+      throw std::runtime_error(std::string("request tensor '") + name + "' must be a single int32 scalar");
+    }
+    std::int32_t val = 0;
+    std::memcpy(&val, tv.data, sizeof(val));
+    return val;
+  };
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
     open_hud = std::make_unique<PreviewHud>(parse::utf8_from_path(cli.output.filename()), cli.preview_scale);

@@ -24,6 +24,7 @@ import json
 import math
 import os
 import shutil
+import time
 import struct
 import sys
 from dataclasses import asdict, dataclass
@@ -869,13 +870,27 @@ def _quantize_exl3_moe_gpu(
     *,
     quantize_fn: Any | None = None,
     num_heads: int = MOE_HEADS,
+    batch_size: int = 64,
 ) -> dict[str, Any]:
     """Encode 3D MoE tensor [H*E, N, K] into tela-exact EXL3 (.trellis I16 + .suh/.svh F16)."""
     if bits not in (2, 3, 4):
         raise ValueError(f"EXL3 bitrate K={bits} unsupported (expected K in {{2, 3, 4}})")
+
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if (device.type == "cuda" and device.index is None)
+        else device
+    )
+    quantize_batch_fn = None
     if quantize_fn is None:
+        if dev.type == "cuda":
+            maj, mn = torch.cuda.get_device_capability(dev)
+            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{maj}.{mn}"
         try:
-            from exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3 as quantize_fn  # type: ignore[import-not-found]
+            from exllamav3.modules.quant.exl3_lib.quantize import (  # type: ignore[import-not-found]
+                quantize_exl3 as quantize_fn,
+                quantize_exl3_batch as quantize_batch_fn,
+            )
         except ImportError as exc:
             raise RuntimeError("exllamav3 is required on GPU worker for EXL3 trellis quantization") from exc
 
@@ -889,31 +904,61 @@ def _quantize_exl3_moe_gpu(
     suh_out = torch.empty((experts, cols), dtype=torch.float16, device="cpu")
     svh_out = torch.empty((experts, rows), dtype=torch.float16, device="cpu")
     experts_per_head = experts // num_heads
-    # Default 3INST codebook (mcg=False, mul1=False) matching tela/seppia EXL3 kernels.
-    quant_args = {"K": bits, "seed": 0, "apply_out_scales": False}
 
     if head_hessians is not None and tuple(int(s) for s in head_hessians.shape) != (num_heads, cols, cols):
         raise ValueError(
             f"head_hessians shape {tuple(head_hessians.shape)} != expected {(num_heads, cols, cols)}"
         )
 
+    def _make_qa(seed_val: int) -> dict[str, Any]:
+        # Default 3INST codebook (mcg=False, mul1=False) matching tela/seppia EXL3 kernels.
+        # apply_out_scales=True leverages .svh per-output-channel scales (free at inference).
+        return {
+            "K": bits,
+            "devices": [dev],
+            "seed": seed_val,
+            "apply_out_scales": True,
+            "sigma_reg": 0.025,
+            "mcg": False,
+            "mul1": False,
+        }
+
     for h_idx in range(num_heads):
         if head_hessians is not None:
-            h_eff = _damp_hessian_f64(head_hessians[h_idx].to(device=device), delta=0.01, min_diag_floor=1e-6, torch=torch)
+            h_eff = _damp_hessian_f64(head_hessians[h_idx].to(device=dev), delta=0.01, min_diag_floor=1e-6, torch=torch)
         else:
-            h_eff = torch.eye(cols, dtype=torch.float64, device=device)
-        h_data = {"H": h_eff, "count": int(cols), "finalized": False}
+            h_eff = torch.eye(cols, dtype=torch.float64, device=dev)
+        # H is damped/Cholesky-verified in f64, then cast to f32 for exllamav3 Hadamard ops;
+        # count=1 avoids double-dividing diagonal below 1e-20.
+        h_data = {"H": h_eff.to(device=dev, dtype=torch.float32), "count": 1, "finalized": False}
         e_start = h_idx * experts_per_head
-        for local_e in range(experts_per_head):
-            e_idx = e_start + local_e
-            # turboderp-org/exllamav3 expects [in_features, out_features] = [K, N] on device.
-            w_kn = weight[e_idx].to(device=device, dtype=torch.float32).transpose(0, 1).contiguous()
-            raw_res = quantize_fn(w_kn, h_data, quant_args, return_weight_q=False)
-            q_res = _unpack_exl3_result(raw_res)
-            trellis_out[e_idx].copy_(q_res["trellis"].to(torch.int16).cpu())
-            suh_out[e_idx].copy_(q_res["suh"].to(torch.float16).cpu())
-            svh_out[e_idx].copy_(q_res["svh"].to(torch.float16).cpu())
 
+        if quantize_batch_fn is not None and batch_size > 1:
+            for b0 in range(0, experts_per_head, batch_size):
+                b1 = min(b0 + batch_size, experts_per_head)
+                # CPU BF16/F16 [K, N] -> _WeightStager async-uploads & casts to FP32 on GPU.
+                w_batch = [weight[e_start + local_e].transpose(0, 1).contiguous() for local_e in range(b0, b1)]
+                h_batch = [h_data] * len(w_batch)  # shared_H=True -> single concatenated ldlq() pass
+                qa_batch = [_make_qa(e_start + local_e) for local_e in range(b0, b1)]
+                batch_res = quantize_batch_fn(w_batch, h_batch, qa_batch)
+                for offset, raw_res in enumerate(batch_res):
+                    e_idx = e_start + b0 + offset
+                    q_res = _unpack_exl3_result(raw_res)
+                    trellis_out[e_idx].copy_(q_res["trellis"].to(torch.int16).cpu())
+                    suh_out[e_idx].copy_(q_res["suh"].to(torch.float16).cpu())
+                    svh_out[e_idx].copy_(q_res["svh"].to(torch.float16).cpu())
+        else:
+            for local_e in range(experts_per_head):
+                e_idx = e_start + local_e
+                w_kn = weight[e_idx].to(device=dev, dtype=torch.float32).transpose(0, 1).contiguous()
+                raw_res = quantize_fn(w_kn, h_data, _make_qa(e_idx), return_weight_q=False)
+                q_res = _unpack_exl3_result(raw_res)
+                trellis_out[e_idx].copy_(q_res["trellis"].to(torch.int16).cpu())
+                suh_out[e_idx].copy_(q_res["suh"].to(torch.float16).cpu())
+                svh_out[e_idx].copy_(q_res["svh"].to(torch.float16).cpu())
+
+    if not bool(torch.isfinite(suh_out).all()) or not bool(torch.isfinite(svh_out).all()):
+        raise RuntimeError("non-finite values detected in EXL3 .suh/.svh scales")
     return {"trellis": trellis_out, "suh": suh_out, "svh": svh_out}
 
 
@@ -951,6 +996,9 @@ def stream_quantize_checkpoint(
     hf_src_repo: str | None = None,
     delete_src_shard: bool = False,
     fetch_file_fn: Any | None = None,
+    on_shard_done: Any | None = None,
+    shard_indices: list[int] | None = None,
+    write_index: bool = True,
 ) -> dict[str, Any]:
     """Stream-quantize 482B MAGI-2 shard-by-shard (< 8 GB VRAM; < 60 GB disk with --delete-src-shard)."""
     stage_dir = src_dir if src_dir is not None else (out_dir / ".src_stage")
@@ -980,7 +1028,7 @@ def stream_quantize_checkpoint(
     for tname, sname in weight_map.items():
         by_shard.setdefault(sname, []).append(tname)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
     h256 = _build_convrot_h256(torch, device)
     shard_meta = {
         "format": "pt",
@@ -988,20 +1036,25 @@ def stream_quantize_checkpoint(
         "tela_nvfp4_layout": "row_major_low_even",
     }
 
+    selected_set = set(shard_indices) if shard_indices is not None else None
     out_weight_map: dict[str, str] = {}
     total_written_bytes = 0
     shards_done = 0
     shards_resumed = 0
 
-    for shard_name in sorted(by_shard):
+    for shard_idx, shard_name in enumerate(sorted(by_shard), start=1):
+        if selected_set is not None and shard_idx not in selected_set:
+            continue
         final_shard = out_dir / shard_name
         if final_shard.is_file():
             for k in _read_safetensors_tensor_names(final_shard):
                 out_weight_map[k] = shard_name
             total_written_bytes += final_shard.stat().st_size
             shards_resumed += 1
+            print(f"[quant] [{shard_idx}/{len(by_shard)}] resume {shard_name} ({final_shard.stat().st_size / 1e9:.2f} GB)", flush=True)
             continue
 
+        t_shard0 = time.monotonic()
         src_shard = stage_dir / shard_name
         if not src_shard.is_file():
             if not hf_src_repo:
@@ -1010,6 +1063,7 @@ def stream_quantize_checkpoint(
 
         raw_tensors = load_file(str(src_shard), device="cpu")
         out_tensors: dict[str, Any] = {}
+        hess_used = 0
 
         for tname in sorted(raw_tensors):
             prec = classify_tensor(tname, prof)
@@ -1037,11 +1091,15 @@ def stream_quantize_checkpoint(
                     if hessian_dir is not None
                     else None
                 )
+                if hessian_dir is not None and not (h_path and h_path.is_file()):
+                    raise FileNotFoundError(f"missing required Hessian file for {tname}: {h_path}")
                 head_h = (
                     _unpack_head_hessians(load_file(str(h_path), device=str(device)), torch)
                     if (h_path and h_path.is_file())
                     else None
                 )
+                if head_h is not None:
+                    hess_used += 1
                 q = _quantize_exl3_moe_gpu(tensor, bits, head_h, device, torch)
                 out_tensors[f"{stem}.trellis"] = q["trellis"]
                 out_tensors[f"{stem}.suh"] = q["suh"]
@@ -1062,23 +1120,92 @@ def stream_quantize_checkpoint(
         for k in out_tensors:
             out_weight_map[k] = shard_name
         shards_done += 1
+        print(
+            f"[quant] [{shard_idx}/{len(by_shard)}] wrote {shard_name} "
+            f"({final_shard.stat().st_size / 1e9:.2f} GB, hess={hess_used}) in {time.monotonic() - t_shard0:.1f}s",
+            flush=True,
+        )
         del raw_tensors, out_tensors
         if delete_src_shard:
             _unlink_shard_file(src_shard)
+        if on_shard_done is not None:
+            on_shard_done(shard_name)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    # Copy required sidecars atomically before committing index LAST.
+    if write_index:
+        # Copy required sidecars atomically before committing index LAST.
+        for sidecar in ("config.json", "audio_latent_stats.safetensors"):
+            src_sidecar = stage_dir / sidecar
+            if not src_sidecar.is_file() and hf_src_repo:
+                try:
+                    src_sidecar = Path(fetcher(hf_src_repo, sidecar, stage_dir))
+                except Exception:  # noqa: BLE001
+                    src_sidecar = stage_dir / sidecar
+            if src_sidecar.is_file():
+                atomic_write_bytes(out_dir / sidecar, src_sidecar.read_bytes())
+
+        atomic_write_json(
+            out_dir / "model.safetensors.index.json",
+            {
+                "metadata": {
+                    "total_size": total_written_bytes,
+                    "tela_quant_profile": prof,
+                    "tela_nvfp4_layout": "row_major_low_even",
+                    "avg_moe_bpw": plan["avg_moe_bpw"],
+                    "calibration_suite_repo": CALIBRATION_SUITE_REPO,
+                    "calibration_suite_family": CALIBRATION_SUITE_FAMILY,
+                    "calibration_suite_rev": CALIBRATION_SUITE_REV,
+                },
+                "weight_map": out_weight_map,
+            },
+        )
+    if src_dir is None and delete_src_shard:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    return {
+        "profile": prof,
+        "shards_written": shards_done,
+        "shards_resumed": shards_resumed,
+        "total_bytes": total_written_bytes,
+        "total_gb": round(total_written_bytes / 1e9, 2),
+        "out_dir": str(out_dir),
+    }
+
+
+def finalize_checkpoint_index(
+    out_dir: Path,
+    profile: str,
+    *,
+    hf_src_repo: str = DEFAULT_HF_SRC_REPO,
+    stage_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Verify all 41 quantized shards exist, copy sidecars, and write model.safetensors.index.json."""
+    prof = parse_quant_profile(profile)
+    plan = build_quant_plan(prof)
+    tmp_stage = stage_dir or (Path("/tmp") / f"finalize_{prof}")
+    tmp_stage.mkdir(parents=True, exist_ok=True)
+
+    out_weight_map: dict[str, str] = {}
+    total_written_bytes = 0
+    missing: list[str] = []
+    for idx in range(1, SHARD_COUNT + 1):
+        sname = f"model-{idx:05d}-of-{SHARD_COUNT:05d}.safetensors"
+        p = out_dir / sname
+        if not p.is_file():
+            missing.append(sname)
+            continue
+        total_written_bytes += p.stat().st_size
+        for k in _read_safetensors_tensor_names(p):
+            out_weight_map[k] = sname
+    if missing:
+        raise FileNotFoundError(f"Cannot finalize {out_dir}: missing {len(missing)} shards: {missing[:5]}")
+
     for sidecar in ("config.json", "audio_latent_stats.safetensors"):
-        src_sidecar = stage_dir / sidecar
-        if not src_sidecar.is_file() and hf_src_repo:
-            try:
-                src_sidecar = Path(fetcher(hf_src_repo, sidecar, stage_dir))
-            except Exception:  # noqa: BLE001
-                src_sidecar = stage_dir / sidecar
-        if src_sidecar.is_file():
-            atomic_write_bytes(out_dir / sidecar, src_sidecar.read_bytes())
+        dst = out_dir / sidecar
+        if not dst.is_file():
+            src = _default_hf_fetch(hf_src_repo, sidecar, tmp_stage)
+            atomic_write_bytes(dst, src.read_bytes())
 
     atomic_write_json(
         out_dir / "model.safetensors.index.json",
@@ -1095,12 +1222,10 @@ def stream_quantize_checkpoint(
             "weight_map": out_weight_map,
         },
     )
-    if src_dir is None and delete_src_shard:
-        shutil.rmtree(stage_dir, ignore_errors=True)
     return {
         "profile": prof,
-        "shards_written": shards_done,
-        "shards_resumed": shards_resumed,
+        "shard_count": SHARD_COUNT,
+        "weight_map_entries": len(out_weight_map),
         "total_bytes": total_written_bytes,
         "total_gb": round(total_written_bytes / 1e9, 2),
         "out_dir": str(out_dir),
@@ -1140,25 +1265,35 @@ if modal is not None:
         parity_metrics: dict[str, Any] | None = None,
         skip_parity_gate: bool = False,
         delete_src_shard: bool = True,
+        shard_indices: list[int] | None = None,
+        write_index: bool = True,
     ) -> dict[str, Any]:
         from huggingface_hub import HfApi  # type: ignore[import-not-found]
 
+        vol.reload()
         prof = parse_quant_profile(profile)
-        src_dir = Path("/scratch/bf16")
+        # Stage BF16 shards on local container NVMe (/tmp/bf16_stage) so parallel workers never collide.
+        src_dir = Path(f"/tmp/bf16_stage_{os.getpid()}")
         out_dir = Path(f"/scratch/out/{prof}")
         hess_dir = Path("/scratch") / hessian_subdir
 
-        summary = stream_quantize_checkpoint(
-            src_dir,
-            out_dir,
-            prof,
-            hessian_dir=hess_dir if hess_dir.is_dir() else None,
-            hf_src_repo=src_repo,
-            delete_src_shard=delete_src_shard,
-        )
-        vol.commit()
+        try:
+            summary = stream_quantize_checkpoint(
+                src_dir,
+                out_dir,
+                prof,
+                hessian_dir=hess_dir if hess_dir.is_dir() else None,
+                hf_src_repo=src_repo,
+                delete_src_shard=delete_src_shard,
+                on_shard_done=lambda _name: vol.commit(),
+                shard_indices=shard_indices,
+                write_index=write_index,
+            )
+            vol.commit()
+        finally:
+            shutil.rmtree(src_dir, ignore_errors=True)
 
-        if out_repo:
+        if out_repo and write_index:
             if not skip_parity_gate:
                 if not isinstance(parity_metrics, dict):
                     raise RuntimeError(
@@ -1177,6 +1312,22 @@ if modal is not None:
             vol.commit()
         return summary
 
+    @app.function(
+        image=image,
+        cpu=4,
+        memory=8192,
+        timeout=600,
+        volumes={"/scratch": vol},
+        secrets=[modal.Secret.from_name(DEFAULT_MODAL_HF_SECRET)],
+    )
+    def run_modal_finalize(src_repo: str, profile: str) -> dict[str, Any]:
+        vol.reload()
+        prof = parse_quant_profile(profile)
+        out_dir = Path(f"/scratch/out/{prof}")
+        res = finalize_checkpoint_index(out_dir, prof, hf_src_repo=src_repo)
+        vol.commit()
+        return res
+
     @app.local_entrypoint()
     def modal_main(
         profile: str = "ud-exl3-2.5",
@@ -1188,6 +1339,9 @@ if modal is not None:
         parity_metrics_json: str = "",
         skip_parity_gate: bool = False,
         delete_src_shard: bool = True,
+        only_shards: str = "",
+        workers: int = 1,
+        finalize_only: bool = False,
     ) -> None:
         prof = parse_quant_profile(profile)
         if dry_run:
@@ -1195,6 +1349,10 @@ if modal is not None:
             print(format_dry_run_plan(plan))
             if json_out:
                 atomic_write_json(Path(json_out), plan)
+            return
+        if finalize_only:
+            res = run_modal_finalize.remote(src_repo, prof)
+            print(json.dumps(res, indent=2))
             return
         # Fail fast locally before provisioning a Modal GPU worker.
         parity_metrics = load_and_validate_parity_metrics(
@@ -1204,6 +1362,53 @@ if modal is not None:
             skip_parity_gate=skip_parity_gate,
         )
         fn = run_modal_quantize.with_options(gpu=gpu) if gpu != DEFAULT_MODAL_GPU else run_modal_quantize
+
+        if only_shards.strip():
+            shard_list: list[int] = []
+            for tok in only_shards.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                if "-" in tok:
+                    a, b = tok.split("-", 1)
+                    shard_list.extend(range(int(a), int(b) + 1))
+                else:
+                    shard_list.append(int(tok))
+            shard_list = sorted(set(shard_list))
+            if workers > 1 and len(shard_list) > 1:
+                chunks = [shard_list[i::workers] for i in range(min(workers, len(shard_list)))]
+                args = [
+                    (src_repo, prof, None, "hessians", None, True, delete_src_shard, ch, False)
+                    for ch in chunks
+                ]
+                results = list(fn.starmap(args))
+                print(json.dumps({"workers": len(chunks), "results": results}, indent=2))
+            else:
+                res = fn.remote(
+                    src_repo=src_repo,
+                    profile=prof,
+                    out_repo=None,
+                    delete_src_shard=delete_src_shard,
+                    shard_indices=shard_list,
+                    write_index=False,
+                )
+                print(json.dumps(res, indent=2))
+            return
+
+        if workers > 1:
+            if out_repo:
+                raise ValueError("--out-repo is not supported with --workers > 1; upload after finalize")
+            all_shards = list(range(1, SHARD_COUNT + 1))
+            chunks = [all_shards[i::workers] for i in range(workers)]
+            args = [
+                (src_repo, prof, None, "hessians", None, True, delete_src_shard, ch, False)
+                for ch in chunks
+            ]
+            worker_res = list(fn.starmap(args))
+            fin = run_modal_finalize.remote(src_repo, prof)
+            print(json.dumps({"workers": workers, "worker_results": worker_res, "final": fin}, indent=2))
+            return
+
         res = fn.remote(
             src_repo=src_repo,
             profile=prof,

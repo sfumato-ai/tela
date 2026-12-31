@@ -24,6 +24,7 @@
 #include "plan/cache.h"
 #include "models/magi2/turbo_vaed.h"
 #include "models/magi2/vram_plan.h"
+#include "models/qwen35/weights.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -1626,14 +1627,79 @@ void test_scenario13_to_16_ssot_vram_lifecycle(const fs::path& base_ckpt, const 
       plan::begin(ps, lay, dims, res, st_arena.at(0), stream, true);
       require(res.adaptive_boundaries != nullptr && res.reblock_cache != nullptr,
               "plan::begin must allocate AdaptiveBoundary and ReblockCache");
-      require(plan::host_bytes(res) > res.cache->host_bytes(),
-              "plan::host_bytes must include AdaptiveBoundary and ReblockCache pinned host buffers");
+      require(res.table_stage != nullptr, "plan::begin must stage dense order tables via TableStage");
+      const std::size_t host_with_ab = plan::host_bytes(res);
+      require(host_with_ab > res.cache->host_bytes(),
+              "plan::host_bytes must include AdaptiveBoundary, ReblockCache, and TableStage pinned host buffers");
       require(plan::vram_bytes(res) > 0u,
               "plan::vram_bytes must include ReblockCache device staging arena");
+      // Switching off reuse_adaptive must release AdaptiveBoundary pinned buffers (zero leaked host pin).
+      ps.reuse_adaptive = false;
+      plan::begin(ps, lay, dims, res, st_arena.at(0), stream, true);
+      require(plan::host_bytes(res) < host_with_ab,
+              "plan::begin with reuse_adaptive=false must release AdaptiveBoundary pinned buffers");
       plan::release_caches(res);
       require(plan::host_bytes(res) == 0u && plan::vram_bytes(res) == 0u,
               "plan::release_caches must zero all plan host & VRAM accounting");
       plan::close(res);
+    }
+
+    // Qwen3.5 NVFP4 guard: reject non-native (ComfyUI) NVFP4 and non-F8_E4M3 scales; accept row_major_low_even.
+    {
+      const check::ScratchDir nv_tmp("qwen35_nvfp4_guard");
+      const fs::path base_dir = nv_tmp.dir / "base";
+      const fs::path base_st_path = build_mini_qwen35_with_vision(base_dir, 128);
+      const Safetensors base_st(base_st_path);
+      const std::string qname = "model.language_model.layers.0.self_attn.q_proj.weight";
+      const std::string qscale = "model.language_model.layers.0.self_attn.q_proj.weight_scale";
+
+      auto make_nvfp4_ckpt = [&](const char* sub, const std::string& layout_meta, Dtype scale_dtype) {
+        const fs::path sub_dir = nv_tmp.dir / sub;
+        fs::create_directories(sub_dir);
+        fs::copy_file(base_dir / "config.json", sub_dir / "config.json", fs::copy_options::overwrite_existing);
+        const TensorView& qorig = base_st.at(qname);
+        const std::int64_t rows = qorig.shape[0];
+        const std::int64_t cols = qorig.shape[1];
+        std::vector<std::byte> q_u8(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2), std::byte{0});
+        const std::size_t sc_bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
+        std::vector<std::byte> sc_buf(scale_dtype == Dtype::f16 ? sc_bytes * 2u : sc_bytes, std::byte{0});
+        std::vector<std::pair<std::string, TensorView>> views;
+        for (const std::string& name : base_st.names()) {
+          if (name == qname) {
+            views.push_back({qname, TensorView{Dtype::u8, {rows, cols / 2}, q_u8.data(), q_u8.size()}});
+            views.push_back({qscale,
+                             TensorView{scale_dtype, {rows, cols / 16}, sc_buf.data(),
+                                        scale_dtype == Dtype::f16 ? sc_bytes * 2u : sc_bytes}});
+          } else {
+            views.push_back({name, base_st.at(name)});
+          }
+        }
+        std::vector<std::pair<std::string, std::string>> meta;
+        if (!layout_meta.empty()) meta.emplace_back("tela_nvfp4_layout", layout_meta);
+        const fs::path out_p = sub_dir / "model.safetensors";
+        write_safetensors(out_p, views, meta);
+        return out_p;
+      };
+
+      const fs::path no_meta = make_nvfp4_ckpt("no_meta", "", Dtype::f8_e4m3);
+      const fs::path comfy_meta = make_nvfp4_ckpt("comfy_meta", "comfyui_swizzled", Dtype::f8_e4m3);
+      const fs::path bad_scale = make_nvfp4_ckpt("bad_scale", "row_major_low_even", Dtype::f16);
+      const fs::path ok_nv = make_nvfp4_ckpt("ok_nv", "row_major_low_even", Dtype::f8_e4m3);
+
+      auto try_plan = [](const fs::path& p) {
+        const checkpoint::Meta m = checkpoint::probe(p);
+        const tela::qwen35::Config qcfg = tela::qwen35::Config::probe(m);
+        return tela::qwen35::detail::build_model_plan(m, qcfg, 1);
+      };
+      require(check::error_of([&] { (void)try_plan(no_meta); }).find("non-native NVFP4") != std::string::npos,
+              "qwen35 must reject NVFP4 without tela_nvfp4_layout metadata");
+      require(check::error_of([&] { (void)try_plan(comfy_meta); }).find("non-native NVFP4") != std::string::npos,
+              "qwen35 must reject non-native ComfyUI NVFP4 layout");
+      require(check::error_of([&] { (void)try_plan(bad_scale); }).find("F8_E4M3") != std::string::npos,
+              "qwen35 must reject non-F8_E4M3 NVFP4 weight_scale");
+      const tela::qwen35::detail::ModelPlan ok_plan = try_plan(ok_nv);
+      require(ok_plan.layers.size() == 1u && ok_plan.layers[0].q_proj.format == seppia::weights::QuantFormat::nvfp4,
+              "qwen35 must accept native row_major_low_even NVFP4 with F8_E4M3 scales");
     }
 
     // TeaCache step-cache pinned RAM overhead must stay < 4 KiB (256 B scalar buffer, zero 128 MiB PinnedUploader).

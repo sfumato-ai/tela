@@ -373,15 +373,22 @@ Config Config::load_json(const fs::path& config_json) {
     cfg.split_merge_intermediate = json_int(moe, "split_merge_intermediate_size", cfg.hidden);
     if (const auto ml = moe.find("moe_layers"); ml != moe.end() && !ml->is_null()) {
       if (!ml->is_array() || ml->empty()) throw std::runtime_error("magi2 config.json: moe_layers must be non-empty");
-      int lo = (*ml)[0].get<int>();
-      int hi = lo;
-      for (const auto& elem : *ml) {
+      std::set<int> seen;
+      int lo = 0;
+      int hi = 0;
+      for (std::size_t i = 0; i < ml->size(); ++i) {
+        const auto& elem = (*ml)[i];
         if (!elem.is_number_integer()) throw std::runtime_error("magi2 config.json: moe_layers entries must be int");
         const int v = elem.get<int>();
-        lo = std::min(lo, v);
-        hi = std::max(hi, v);
+        if (!seen.insert(v).second) throw std::runtime_error("magi2 config.json: moe_layers contains duplicates");
+        if (i == 0) {
+          lo = hi = v;
+        } else {
+          lo = std::min(lo, v);
+          hi = std::max(hi, v);
+        }
       }
-      if (static_cast<int>(ml->size()) != (hi - lo + 1)) {
+      if (static_cast<std::int64_t>(seen.size()) != static_cast<std::int64_t>(hi) - static_cast<std::int64_t>(lo) + 1) {
         throw std::runtime_error("magi2 config.json: moe_layers must be a contiguous range");
       }
       cfg.moe_first_layer = lo;

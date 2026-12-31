@@ -118,7 +118,8 @@ void test_2window_fp64_oracle(const fs::path& dit_ckpt, const Config& cfg, const
 
   Arena step_arena;
   Arena sampler_arena;
-  const WindowedSamplingResult got = run_windowed_sampling(wreq, step_arena, sampler_arena, {}, stream);
+  PinnedUploader stage("magi2_window_test_stage", PinnedUploader::k_min_slot_bytes);
+  const WindowedSamplingResult got = run_windowed_sampling(wreq, step_arena, sampler_arena, stage, {}, stream);
   require(got.overlap_rel_l1.size() == 1u && std::isfinite(got.overlap_rel_l1[0]), "overlap_rel_l1 logged finite");
 
   const int win_t = plan.window_t;

@@ -19,6 +19,7 @@ namespace tela::plan {
 class ReuseCache;
 class ReblockCache;
 struct AdaptiveBoundary;
+struct TableStage;
 
 int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t l2_bytes);
 
@@ -37,6 +38,7 @@ struct Resources {
   std::unique_ptr<ReuseCache> cache;
   std::unique_ptr<AdaptiveBoundary> adaptive_boundaries;
   std::unique_ptr<ReblockCache> reblock_cache;
+  std::unique_ptr<TableStage> table_stage;
   StepCacheState step_cache;
 
   Resources();

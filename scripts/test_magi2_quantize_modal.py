@@ -352,6 +352,33 @@ class Magi2QuantizeModalTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             mq._unpack_head_hessians({"H": _FakeTensor([], (2, 3, 4))}, fake_torch)
 
+    def test_finalize_checkpoint_index_offline(self) -> None:
+        """Exercise finalize_checkpoint_index fail-closed missing-shard guard and complete 41-shard index write."""
+        out_dir = self.tmp / "fin_out"
+        out_dir.mkdir()
+        with self.assertRaises(FileNotFoundError):
+            mq.finalize_checkpoint_index(out_dir, "ud-exl3-2.5", stage_dir=self.tmp / "fin_stage")
+
+        # Write 41 minimal valid safetensors shards + sidecars.
+        for idx in range(1, mq.SHARD_COUNT + 1):
+            sname = f"model-{idx:05d}-of-{mq.SHARD_COUNT:05d}.safetensors"
+            hdr = json.dumps({
+                "__metadata__": {"tela_nvfp4_layout": "row_major_low_even"},
+                f"t_{idx}": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+            }).encode("utf-8")
+            (out_dir / sname).write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00\x00\x00\x00")
+        (out_dir / "config.json").write_text('{"hidden_size":6144}\n', encoding="utf-8")
+        (out_dir / "audio_latent_stats.safetensors").write_bytes(b"stub")
+
+        res = mq.finalize_checkpoint_index(out_dir, "ud-exl3-2.5", stage_dir=self.tmp / "fin_stage")
+        self.assertEqual(res["shard_count"], mq.SHARD_COUNT)
+        self.assertEqual(res["weight_map_entries"], mq.SHARD_COUNT)
+        idx_doc = json.loads((out_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+        self.assertEqual(idx_doc["metadata"]["tela_nvfp4_layout"], "row_major_low_even")
+        self.assertEqual(idx_doc["metadata"]["tela_quant_profile"], "ud-exl3-2.5")
+        self.assertEqual(idx_doc["weight_map"]["t_1"], f"model-00001-of-{mq.SHARD_COUNT:05d}.safetensors")
+        self.assertEqual(idx_doc["weight_map"][f"t_{mq.SHARD_COUNT}"], f"model-{mq.SHARD_COUNT:05d}-of-{mq.SHARD_COUNT:05d}.safetensors")
+
     @unittest.skipIf(torch is None, "torch not installed in this Python interpreter")
     def test_torch_convrot_nvfp4_hessian_exl3_and_streaming_checkpoint(self) -> None:
         assert torch is not None
@@ -491,8 +518,14 @@ class Magi2QuantizeModalTest(unittest.TestCase):
                 "shape": (k_in, n_out),
                 "w_device": w_kn.device,
                 "h_device": h_data["H"].device,
+                "h_dtype": h_data["H"].dtype,
                 "h_count": h_data["count"],
                 "bits": bits,
+                "devices": quant_args["devices"],
+                "apply_out_scales": quant_args["apply_out_scales"],
+                "sigma_reg": quant_args["sigma_reg"],
+                "mcg": quant_args["mcg"],
+                "mul1": quant_args["mul1"],
                 "return_weight_q": return_weight_q,
             })
             return (
@@ -512,7 +545,14 @@ class Magi2QuantizeModalTest(unittest.TestCase):
         self.assertEqual(calls[0]["shape"], (128, 128))
         self.assertEqual(calls[0]["w_device"], cpu)
         self.assertEqual(calls[0]["h_device"], cpu)
+        self.assertEqual(calls[0]["h_dtype"], torch.float32)
+        self.assertEqual(calls[0]["h_count"], 1)
         self.assertEqual(calls[0]["bits"], 3)
+        self.assertEqual(calls[0]["devices"], [cpu])
+        self.assertTrue(calls[0]["apply_out_scales"])
+        self.assertAlmostEqual(float(calls[0]["sigma_reg"]), 0.025, places=6)
+        self.assertFalse(calls[0]["mcg"])
+        self.assertFalse(calls[0]["mul1"])
         self.assertFalse(calls[0]["return_weight_q"])
         self.assertEqual(tuple(q_exl3["trellis"].shape), (4, 8, 8, 48))
         self.assertEqual(q_exl3["trellis"].dtype, torch.int16)

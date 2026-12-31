@@ -12,6 +12,7 @@
 #include "core/parse.h"
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
+#include "core/scope_guard.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.h"
 #include "kernels/linear/linear.h"
@@ -542,12 +543,19 @@ QuantizeReport quantize_checkpoint(const fs::path& src_checkpoint, const fs::pat
         ++report.total_tensors;
       }
 
-      SafetensorsStreamWriter writer(stage_path, specs, shard_meta);
-      for (const MaterializedTensor& m : shard_tensors) {
-        writer.write_host(m.bytes.data(), m.bytes.size());
+      ScopeGuard stage_cleanup([&stage_path] {
+        std::error_code ec;
+        fs::remove(stage_path, ec);
+      });
+      {
+        SafetensorsStreamWriter writer(stage_path, specs, shard_meta);
+        for (const MaterializedTensor& m : shard_tensors) {
+          writer.write_host(m.bytes.data(), m.bytes.size());
+        }
+        writer.finish();
       }
-      writer.finish();
       staged_shards.emplace_back(stage_path, final_path);
+      stage_cleanup.dismiss();
     }
 
     for (const auto& [stage_path, final_path] : staged_shards) {

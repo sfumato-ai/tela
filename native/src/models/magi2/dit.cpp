@@ -17,6 +17,7 @@
 #include "kernels/linear/ext.h"
 #include "kernels/moe/moe.h"
 #include "kernels/norm/norm.h"
+#include "models/common/graph.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/names.h"
 #include "models/magi2/options.h"
@@ -370,7 +371,6 @@ Dit& Dit::operator=(Dit&& other) noexcept {
   moe_token_chunk_ = std::exchange(other.moe_token_chunk_, k_min_moe_token_chunk);
   layer_loras_ = std::move(other.layer_loras_);
   lora_generation_ = other.lora_generation_;
-  graph_ = std::exchange(other.graph_, nullptr);
   graph_exec_ = std::exchange(other.graph_exec_, nullptr);
   graph_key_ = std::move(other.graph_key_);
   graph_captures_ = other.graph_captures_;
@@ -381,12 +381,10 @@ Dit& Dit::operator=(Dit&& other) noexcept {
 
 void Dit::clear_graph() noexcept {
   if (graph_exec_) {
+    const gpu::NothrowDeviceGuard dg(device_);
     (void)cudaGraphExecDestroy(graph_exec_);
     graph_exec_ = nullptr;
-  }
-  if (graph_) {
-    (void)cudaGraphDestroy(graph_);
-    graph_ = nullptr;
+    model::detail::trim_graph_mem_pool();
   }
   graph_key_.reset();
 }
@@ -1822,9 +1820,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
     const AdapterWeights* paw = &aw;
     AdapterWeights streamed_aw{};
     if (!adapter_resident) {
-      const Pieces& sp = weights_.stream_pieces();
-      const nn::Workspace post_buf = c.alloc_ws(sp.slot_bytes);
+      const std::size_t adapter_bytes = weights_.piece_bytes(weights_.adapter_piece());
+      const nn::Workspace post_buf = c.alloc_ws(adapter_bytes);
       if (!measuring) {
+        const Pieces& sp = weights_.stream_pieces();
         const int sidx = weights_.stream_index(weights_.adapter_piece());
         TELA_CHECK(sidx >= 0, "magi2 dit: missing adapter stream index");
         auto* post_dst = static_cast<std::byte*>(post_buf.data);
@@ -1905,6 +1904,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
     note_magi2_graph_bypass("reuse_cache");
   }
 
+  bool fell_back_eager = false;
   if (want_graph) {
     const GraphKey key = make_graph_key(in, stream);
     if (graph_exec_ && graph_key_.has_value() && *graph_key_ == key) {
@@ -1914,39 +1914,85 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
       return;
     }
     clear_graph();
-    const std::atomic<bool>* saved_cancel = std::exchange(cancel_flag_, nullptr);
-    model::StepObserver* saved_observer = std::exchange(observer_, nullptr);
-    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-    try {
-      nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
-      execute_forward(ctx, in, nullptr, stream, moe_token_chunk_);
-    } catch (...) {
-      cancel_flag_ = saved_cancel;
-      observer_ = saved_observer;
-      cudaGraph_t tmp = nullptr;
-      (void)cudaStreamEndCapture(stream, &tmp);
-      if (tmp) (void)cudaGraphDestroy(tmp);
-      throw;
+    const cudaError_t begin_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+    if (begin_err != cudaSuccess) {
+      (void)cudaGetLastError();
+      if (cuda_graph_mode_ == plan::CudaGraph::on) CUDA_CHECK(begin_err);
+      perf::state().record_graph_off(perf::k_off_capture_failed);
+      fell_back_eager = true;
+    } else {
+      const std::atomic<bool>* saved_cancel = std::exchange(cancel_flag_, nullptr);
+      model::StepObserver* saved_observer = std::exchange(observer_, nullptr);
+      ScopeGuard restore_hooks([&] {
+        cancel_flag_ = saved_cancel;
+        observer_ = saved_observer;
+      });
+      model::detail::GraphHandle captured;
+      cudaError_t end_err = cudaSuccess;
+      bool capture_aborted = false;
+      {
+        model::detail::CaptureGuard cap_guard(stream);
+        try {
+          nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
+          execute_forward(ctx, in, nullptr, stream, moe_token_chunk_);
+        } catch (const std::exception& e) {
+          cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+          (void)cudaStreamGetCaptureInfo(stream, &cap_status, nullptr);
+          if (cuda_graph_mode_ == plan::CudaGraph::on ||
+              (cap_status != cudaStreamCaptureStatusInvalidated && !model::detail::is_capture_exception(e))) {
+            throw;
+          }
+          cap_guard.disarm();
+          cudaGraph_t discarded = nullptr;
+          (void)cudaStreamEndCapture(stream, &discarded);
+          if (discarded) (void)cudaGraphDestroy(discarded);
+          (void)cudaGetLastError();
+          capture_aborted = true;
+        }
+        if (!capture_aborted) {
+          cap_guard.disarm();
+          end_err = cudaStreamEndCapture(stream, &captured.graph);
+        }
+      }
+      if (capture_aborted || end_err != cudaSuccess || captured.graph == nullptr) {
+        (void)cudaGetLastError();
+        if (cuda_graph_mode_ == plan::CudaGraph::on) {
+          CUDA_CHECK(end_err != cudaSuccess ? end_err : cudaErrorStreamCaptureInvalidated);
+        }
+        perf::state().record_graph_off(perf::k_off_capture_failed);
+        fell_back_eager = true;
+      } else {
+        model::detail::GraphExecHandle exec_guard;
+        const cudaError_t inst_err = model::detail::instantiate_graph(&exec_guard.exec, captured.graph, stream);
+        if (inst_err != cudaSuccess || exec_guard.exec == nullptr) {
+          (void)cudaGetLastError();
+          if (cuda_graph_mode_ == plan::CudaGraph::on) {
+            CUDA_CHECK(inst_err != cudaSuccess ? inst_err : cudaErrorUnknown);
+          }
+          perf::state().record_graph_off(perf::k_off_capture_failed);
+          fell_back_eager = true;
+        } else {
+          graph_exec_ = exec_guard.release();
+          graph_key_ = key;
+          ++graph_captures_;
+          perf::state().record_graph_capture();
+          CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream));
+          return;
+        }
+      }
     }
-    cancel_flag_ = saved_cancel;
-    observer_ = saved_observer;
-    CUDA_CHECK(cudaStreamEndCapture(stream, &graph_));
-    CUDA_CHECK(cudaGraphInstantiate(&graph_exec_, graph_, nullptr, nullptr, 0));
-    graph_key_ = key;
-    ++graph_captures_;
-    perf::state().record_graph_capture();
-    CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream));
-    return;
   }
 
-  if (cuda_graph_mode_ == plan::CudaGraph::off) {
-    perf::state().record_graph_off(perf::k_off_user);
-  } else if (streamed) {
-    perf::state().record_graph_off(perf::k_off_streamed_blocks);
-  } else if (reuse_step_active) {
-    perf::state().record_graph_off(perf::k_off_dynamic_layout);
-  } else if (stream == nullptr) {
-    perf::state().record_graph_off(perf::k_off_default_stream);
+  if (!fell_back_eager) {
+    if (cuda_graph_mode_ == plan::CudaGraph::off) {
+      perf::state().record_graph_off(perf::k_off_user);
+    } else if (streamed) {
+      perf::state().record_graph_off(perf::k_off_streamed_blocks);
+    } else if (reuse_step_active) {
+      perf::state().record_graph_off(perf::k_off_dynamic_layout);
+    } else if (stream == nullptr) {
+      perf::state().record_graph_off(perf::k_off_default_stream);
+    }
   }
 
   if (!streamed) {

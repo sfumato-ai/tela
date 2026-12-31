@@ -199,6 +199,7 @@ struct Encoder::Impl {
   const float* final_norm_dev = nullptr;
   bool weights_loaded = false;
   int ring_slots = 0;
+  std::size_t reserved_scratch_bytes = 0;
 
   Impl(checkpoint::Meta m, Config c, detail::ModelPlan p, std::optional<seppia::text::Tokenizer> tok, int layers,
        int dev, std::size_t budget)
@@ -229,6 +230,7 @@ struct Encoder::Impl {
     final_norm_dev = nullptr;
     weights_loaded = false;
     ring_slots = 0;
+    reserved_scratch_bytes = 0;
   }
 
   std::size_t vram_bytes() const noexcept { return weight_heap.mapped_bytes() + scratch.capacity(); }
@@ -245,7 +247,17 @@ struct Encoder::Impl {
   }
 
   void ensure_weights_loaded(std::size_t scratch_reserve_bytes, cudaStream_t stream) {
-    if (weights_loaded) return;
+    if (weights_loaded) {
+      if (scratch_reserve_bytes <= reserved_scratch_bytes) return;
+      const std::size_t usable_total = vram::usable_bytes(device, vram_bytes(), vram_budget_bytes, 0u);
+      const std::size_t need_total = checked::add(weight_heap.mapped_bytes(), scratch_reserve_bytes);
+      if (need_total <= usable_total) {
+        reserved_scratch_bytes = scratch_reserve_bytes;
+        return;
+      }
+      gpu::sync_setup(stream);
+      evict();
+    }
     const std::size_t final_norm_bytes =
         plan.has_final_norm ? round_up(plan.final_norm.count * sizeof(float), 256u) : 0u;
     const std::size_t resident_need = checked::add(plan.total_layer_bytes, final_norm_bytes);
@@ -331,6 +343,7 @@ struct Encoder::Impl {
         stream_layer_devs[0] = static_cast<std::byte*>(weight_heap.alloc(plan.max_layer_bytes, 256u));
       }
       weights_loaded = true;
+      reserved_scratch_bytes = scratch_reserve_bytes;
     } catch (...) {
       evict();
       throw;

@@ -519,11 +519,10 @@ ExtractedRefs extract_and_validate_refs(const tela_inputs& in, const FamilyExtra
 }
 
 void encode_audio_refs(const ExtractedRefs& refs, const Config& cfg, const fs::path& audio_vae_path,
-                       const fs::path& audio_stats_path, Arena& codec_arena, std::vector<float>& ref_aud_rows_h,
-                       RefCoordSpecs& ref_specs, cudaStream_t stream) {
+                       const fs::path& audio_stats_path, Arena& codec_arena, PinnedUploader& stage,
+                       std::vector<float>& ref_aud_rows_h, RefCoordSpecs& ref_specs, cudaStream_t stream) {
   auto enc_audio = tela::magi2::AudioVae::load_encoder(audio_vae_path, audio_stats_path, stream);
   CodecCleanup<tela::magi2::AudioVae> audio_cleanup{enc_audio.get(), &codec_arena, stream};
-  PinnedUploader stage("magi2_audio_enc_stage");
 
   ref_specs.audio_lengths.reserve(refs.prepared_audios.size());
   ref_specs.audio_parents.reserve(refs.prepared_audios.size());
@@ -629,6 +628,7 @@ class Magi2Pipeline final : public engine::Pipeline {
   engine::ResidencyStatus residency_status() const noexcept override {
     engine::ResidencyStatus st{};
     st.host_resident_bytes = plan::host_bytes(plan_resources_);
+    if (io_stage_) st.host_resident_bytes += io_stage_->pinned_bytes();
     if (!dit_.is_loaded()) return st;
     const PieceSummary ps = dit_.weights().summary();
     st.host_resident_bytes += ps.tier1_bytes;
@@ -1035,7 +1035,7 @@ class Magi2Pipeline final : public engine::Pipeline {
             static_cast<std::size_t>(lat_w);
         ensure_phase_budget(gpu::Phase::encode,
                             wan_encode_bytes(extras_.video_vae, 1, req.height, req.width, lat1_elems),
-                            PinnedUploader::staging_pin_bytes(), stream);
+                            io_stage_need_pin_bytes(), stream);
         CondVideoRequest sub_cvr{};
         sub_cvr.extras = &extras_;
         sub_cvr.cfg = &cfg_;
@@ -1053,7 +1053,7 @@ class Magi2Pipeline final : public engine::Pipeline {
           sub_cvr.pinned_lat_frames = pinned_lat_frames;
         }
         if (need_vae_refs) sub_cvr.ref_pics = refs.pics;
-        CondVideoResult sub_res = encode_conditioning_video(sub_cvr, codec_arena_, stream);
+        CondVideoResult sub_res = encode_conditioning_video(sub_cvr, codec_arena_, io_stage(), stream);
         if (need_vae_first) {
           const std::size_t hw = static_cast<std::size_t>(lat_h) * static_cast<std::size_t>(lat_w);
           const std::size_t ch_stride = static_cast<std::size_t>(lat_t) * hw;
@@ -1098,7 +1098,7 @@ class Magi2Pipeline final : public engine::Pipeline {
                                    : 1;
         ensure_phase_budget(gpu::Phase::encode,
                             wan_encode_bytes(extras_.video_vae, enc_frames, req.height, req.width, vid_elems),
-                            PinnedUploader::staging_pin_bytes(), stream);
+                            io_stage_need_pin_bytes(), stream);
         CondVideoRequest cvr{};
         cvr.extras = &extras_;
         cvr.cfg = &cfg_;
@@ -1118,13 +1118,13 @@ class Magi2Pipeline final : public engine::Pipeline {
         cvr.pinned_lat_frames = pinned_lat_frames;
         cvr.has_dub = has_dub;
         cvr.has_canvas = has_canvas;
-        cond_vid = encode_conditioning_video(cvr, codec_arena_, stream);
+        cond_vid = encode_conditioning_video(cvr, codec_arena_, io_stage(), stream);
       }
       if (refs.has_audio()) {
         ensure_phase_budget(gpu::Phase::encode, checkpoint_file_bytes(extras_.audio_vae),
-                            PinnedUploader::staging_pin_bytes(), stream);
-        encode_audio_refs(refs, cfg_, extras_.audio_vae, extras_.audio_latent_stats, codec_arena_, ref_aud_rows_h,
-                          cond_vid.ref_specs, stream);
+                            io_stage_need_pin_bytes(), stream);
+        encode_audio_refs(refs, cfg_, extras_.audio_vae, extras_.audio_latent_stats, codec_arena_, io_stage(),
+                          ref_aud_rows_h, cond_vid.ref_specs, stream);
       }
       ref_vid_ptr = &cond_vid.ref_vid_rows;
     }
@@ -1181,8 +1181,8 @@ class Magi2Pipeline final : public engine::Pipeline {
     ForcedAudioResult forced_aud{};
     if (has_forced_audio && n_audio > 0) {
       ensure_phase_budget(gpu::Phase::encode, checkpoint_file_bytes(extras_.audio_vae),
-                          PinnedUploader::staging_pin_bytes(), stream);
-      forced_aud = encode_forced_audio(extras_, in, n_audio, cfg_.audio_in_channels, codec_arena_, stream);
+                          io_stage_need_pin_bytes(), stream);
+      forced_aud = encode_forced_audio(extras_, in, n_audio, cfg_.audio_in_channels, codec_arena_, io_stage(), stream);
     }
     const std::vector<float>& clean_aud_h = forced_aud.clean_aud;
     const std::vector<float>& mask_aud_h = forced_aud.mask_aud;
@@ -1347,6 +1347,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
 
     if (win_plan.is_windowed()) {
+      prompt_cache_hit = false;
       if (win_plan.auto_windowed) {
         log("window", std::format("auto-windowed total_t={} -> win_t={} windows={} est_single_mb={:.1f}", lat_t,
                                   win_plan.window_t, win_plan.windows.size(),
@@ -1506,7 +1507,9 @@ class Magi2Pipeline final : public engine::Pipeline {
       const VramPlan win_vp = dit_.make_vram_plan(
           win_wl, checked::add(plan_step_arena(win_step_spec).total_bytes, win_sampler_b), vram_mapped_bytes(),
           budget_cfg_);
-      prepare_dit(win_vp, budget_cfg_, restore_ms, stream);
+      WeightBudgetConfig win_budget = budget_cfg_;
+      win_budget.host_pin_reserve_bytes = checked::add(win_budget.host_pin_reserve_bytes, io_stage_need_pin_bytes());
+      prepare_dit(win_vp, win_budget, restore_ms, stream);
 
       const auto t_sample0 = Clock::now();
       const std::vector<float> init_vid_h = sample_standard_normal(vid_elems, stream_seed(req.seed, "base_video"));
@@ -1555,7 +1558,8 @@ class Magi2Pipeline final : public engine::Pipeline {
                       req.height, lat_t);
       };
       if (plan_resources_.cache) plan::sync(plan_resources_);
-      WindowedSamplingResult wres = run_windowed_sampling(wreq, step_arena_, sampler_arena_, on_wstep, stream);
+      WindowedSamplingResult wres =
+          run_windowed_sampling(wreq, step_arena_, sampler_arena_, io_stage(), on_wstep, stream);
       const double sample_ms = elapsed_ms(t_sample0);
       const PieceSummary dit_ps = dit_.is_loaded() ? dit_.weights().summary() : PieceSummary{};
       std::size_t peak_vram = vram_mapped_bytes();
@@ -1782,8 +1786,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
 
     WeightBudgetConfig run_budget = budget_cfg_;
-    run_budget.host_pin_reserve_bytes = checked::add(
-        run_budget.host_pin_reserve_bytes, PinnedUploader::staging_pin_bytes(PinnedUploader::k_min_slot_bytes));
+    run_budget.host_pin_reserve_bytes = checked::add(run_budget.host_pin_reserve_bytes, io_stage_need_pin_bytes());
     if (want_reuse) {
       run_budget.host_pin_reserve_bytes = checked::add(
           run_budget.host_pin_reserve_bytes, plan::reuse_pin_bytes(reuse_cfg, plan_layout, plan_dims));
@@ -1825,7 +1828,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     auto* d_clean_aud = !clean_aud_h.empty() ? reinterpret_cast<float*>(step_arena_.at(lay.clean_aud)) : nullptr;
     auto* d_mask_aud = !mask_aud_h.empty() ? reinterpret_cast<float*>(step_arena_.at(lay.mask_aud)) : nullptr;
 
-    PinnedUploader stage("magi2_step_stage", PinnedUploader::k_min_slot_bytes);
+    PinnedUploader& stage = io_stage();
     stage.upload(d_vid_lat, init_vid_h.data(), vid_elems * sizeof(float), stream);
     if (aud_elems > 0u) stage.upload(d_aud_lat, init_aud_h.data(), aud_elems * sizeof(float), stream);
     if (d_init_prev_vid != nullptr) {
@@ -2119,6 +2122,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     step_arena_.release();
     sampler_arena_.release();
     codec_arena_.release();
+    release_io_stage();
     dit_.park_unpinned(stream);
     is_parked_ = true;
   }
@@ -2126,9 +2130,29 @@ class Magi2Pipeline final : public engine::Pipeline {
   void release_vram(cudaStream_t stream) noexcept override { release_vram_impl(stream); }
 
  private:
+  PinnedUploader& io_stage() {
+    if (!io_stage_) io_stage_ = std::make_unique<PinnedUploader>("magi2_io_stage", PinnedUploader::k_min_slot_bytes);
+    return *io_stage_;
+  }
+
+  std::size_t io_stage_need_pin_bytes() const noexcept {
+    const std::size_t need = PinnedUploader::staging_pin_bytes(PinnedUploader::k_min_slot_bytes);
+    const std::size_t owned = io_stage_ ? io_stage_->pinned_bytes() : 0u;
+    return vram::sat_sub(need, owned);
+  }
+
+  void release_io_stage() noexcept {
+    if (!io_stage_) return;
+    io_stage_->drain();
+    io_stage_->release_gpu();
+    io_stage_->release_staging();
+    io_stage_.reset();
+  }
+
   void release_scratch(cudaStream_t stream) noexcept {
     if (stream) gpu::drain_teardown(stream);
     plan::release_caches(plan_resources_);
+    release_io_stage();
     step_arena_.release();
     sampler_arena_.release();
     dit_.release_phase_scratch(stream);
@@ -2137,15 +2161,16 @@ class Magi2Pipeline final : public engine::Pipeline {
   void ensure_phase_budget(gpu::Phase phase, std::size_t need_vram, std::size_t need_host_pin, cudaStream_t stream) {
     const std::size_t plan_v = plan::vram_bytes(plan_resources_);
     const std::size_t plan_pin = plan::host_bytes(plan_resources_);
+    const std::size_t io_stage_pin = io_stage_ ? io_stage_->pinned_bytes() : 0u;
     if (!dit_.is_loaded() && !text_enc_ && step_arena_.capacity() == 0u && sampler_arena_.capacity() == 0u &&
-        plan_v == 0u && plan_pin == 0u) {
+        plan_v == 0u && plan_pin == 0u && io_stage_pin == 0u) {
       return;
     }
     const std::size_t all_owned_vram = vram_mapped_bytes();
     const std::size_t floor_v = vram::steady_floor_bytes(profile_.facts.is_wddm, profile_.facts.vram);
     const std::size_t usable_v = vram::usable_bytes(device_, all_owned_vram, budget_cfg_.vram_cap_bytes, 0);
     const os::HostBudget hb = cuda::probe_host_budget(device_);
-    const gpu::Snapshot snap = phase_snapshot({
+    const gpu::Snapshot snap = gpu::make_phase_snapshot({
         .device = device_,
         .is_integrated = profile_.facts.is_integrated,
         .all_owned_vram = all_owned_vram,
@@ -2164,7 +2189,7 @@ class Magi2Pipeline final : public engine::Pipeline {
         (dit_.is_loaded() && dit_.weights().uploader()) ? dit_.weights().uploader()->ra_pin_bytes() : 0u;
     const std::size_t stage_pin =
         (dit_.is_loaded() && dit_.weights().uploader()) ? dit_.weights().uploader()->stage_pin_bytes() : 0u;
-    const std::size_t dit_scratch_pin = plan_pin + ra_pin;
+    const std::size_t dit_scratch_pin = plan_pin + ra_pin + io_stage_pin;
     const std::size_t dit_weights_v =
         dit_.is_loaded() ? vram::sat_sub(dit_.vram_bytes(), dit_.phase_scratch_bytes()) : 0u;
     const std::size_t dit_weights_pin =
@@ -2473,12 +2498,12 @@ class Magi2Pipeline final : public engine::Pipeline {
                                                   extras_.audio_vae, extras_.audio_latent_stats, n_audio));
         }
         ensure_phase_budget(gpu::Phase::decode, checked::add(decode_need, lat_vram_bytes),
-                            PinnedUploader::staging_pin_bytes(), stream);
+                            io_stage_need_pin_bytes(), stream);
       }
     }
 
     decode::VaeCleanup decode_guard{stream, &turbo_vae_, &audio_vae_, &codec_arena_, &step_arena_};
-    PinnedUploader dec_stage("magi2_decode_stage");
+    PinnedUploader& dec_stage = io_stage();
     float* d_vid_lat = nullptr;
     float* d_aud_lat = nullptr;
     if (lat_vram_bytes > 0u) {
@@ -2550,6 +2575,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     step_arena_.release();
     sampler_arena_.release();
     codec_arena_.release();
+    release_io_stage();
     dit_.release_vram(stream);
     is_parked_ = false;
     is_ready_ = false;
@@ -2582,6 +2608,7 @@ class Magi2Pipeline final : public engine::Pipeline {
   Arena step_arena_;
   Arena sampler_arena_;
   Arena codec_arena_;
+  std::unique_ptr<PinnedUploader> io_stage_;
   plan::Resources plan_resources_;
   cache::PieceTrack<k_encode_piece_count> encode_track_;
   fs::path encode_store_dir_;

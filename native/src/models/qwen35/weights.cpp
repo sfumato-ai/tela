@@ -586,11 +586,19 @@ detail::MatrixPlan plan_st_matrix(const Safetensors& st, const std::string& stem
   if (tv.dtype == Dtype::u8) {
     TELA_CHECK((expected_cols % 16) == 0 && tv.shape[0] == expected_rows && tv.shape[1] * 2 == expected_cols,
                "qwen35: NVFP4 shape mismatch for " + wname);
+    const auto layout_it = st.metadata().find("tela_nvfp4_layout");
+    TELA_CHECK(layout_it != st.metadata().end() && layout_it->second == "row_major_low_even",
+               "qwen35: unsupported non-native NVFP4 layout for " + wname +
+                   " (expected __metadata__.tela_nvfp4_layout=\"row_major_low_even\"; ComfyUI swizzled NVFP4 is not "
+                   "supported for Qwen3.5)");
     p.format = sw::QuantFormat::nvfp4;
     p.src_storage = sw::Storage::u8;
     p.scale_name = stem + ".weight_scale";
     TELA_CHECK(st.has(p.scale_name), "qwen35: missing NVFP4 weight_scale for " + wname);
     const TensorView& sv = st.at(p.scale_name);
+    TELA_CHECK(sv.dtype == Dtype::f8_e4m3,
+               "qwen35: NVFP4 weight_scale must be F8_E4M3, got " + std::string(dtype_name(sv.dtype)) + " for " +
+                   p.scale_name);
     const std::size_t expected_scale_bytes =
         checked::mul(static_cast<std::size_t>(expected_rows), static_cast<std::size_t>(expected_cols / 16));
     TELA_CHECK(sv.bytes == expected_scale_bytes, "qwen35: NVFP4 weight_scale byte size mismatch for " + p.scale_name);

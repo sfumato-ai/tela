@@ -1623,7 +1623,7 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
   tier1_slabs_.reserve(plan_.slabs.size());
   for (std::size_t s = 0; s < plan_.slabs.size(); ++s) {
     const std::size_t slab_bytes = plan_.slabs[s].bytes;
-    if (slab_bytes == 0) continue;
+    TELA_CHECK(slab_bytes > 0, "magi2 weights: zero-byte Tier-1 slab in plan");
     std::unique_ptr<Pinned> slab;
     bool ok = false;
     try {
@@ -1645,7 +1645,13 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
 
   if (plan_.disk_count > 0 && !uploader_pinned_first) {
     if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("magi2_tier2_stream");
-    (void)uploader_->prepare_gpu();
+    while (!uploader_->prepare_gpu() && !tier1_slabs_.empty()) {
+      tier1_slabs_.pop_back();
+      if (core::spill_tier1_from_slab(plan_, tier1_slabs_.size())) {
+        tier1_partial_pin_ = true;
+        perf::state().note("magi2_tier1_partial_pin", "tier1_slab_pin_exhausted");
+      }
+    }
   }
 
   for (std::size_t i = 0; i < pieces.size(); ++i) {

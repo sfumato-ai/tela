@@ -7,12 +7,14 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "core/ring.h"
+#include "core/scope_guard.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/reuse.h"
 #include "plan/cache.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <stdexcept>
@@ -34,16 +36,23 @@ struct AdaptiveBoundary {
     bytes = 0;
   }
 
+  void release_synced(int device, cudaStream_t compute) noexcept {
+    if (compute && (h_step1 || h_step2)) {
+      const gpu::NothrowDeviceGuard dg(device);
+      gpu::drain_teardown(compute);
+    }
+    release();
+  }
+
   void prepare(std::size_t boundary_bytes, std::size_t copy_bytes, int device, cudaStream_t compute) {
     bytes = 0;
-    if (boundary_bytes == 0) return;
+    if (boundary_bytes == 0) {
+      release_synced(device, compute);
+      return;
+    }
     const std::size_t owned = (h_step1 ? h_step1->size() : 0) + (h_step2 ? h_step2->size() : 0);
     if (2 * boundary_bytes > host_pin_budget_bytes(owned, device)) {
-      if (compute && (h_step1 || h_step2)) {
-        const gpu::DeviceGuard dg(device);
-        gpu::sync_setup(compute);
-      }
-      release();
+      release_synced(device, compute);
       return;
     }
     const bool need_h1 = !h_step1 || h_step1->size() < boundary_bytes;
@@ -64,6 +73,64 @@ struct AdaptiveBoundary {
       return;
     }
     bytes = copy_bytes;
+  }
+};
+
+struct TableStage {
+  std::unique_ptr<Pinned> buf;
+  gpu::Event done;
+  int device = -1;
+  mutable bool in_flight = false;
+
+  ~TableStage() noexcept { release(); }
+
+  std::size_t host_bytes() const noexcept { return (buf && buf->is_pinned()) ? buf->size() : 0u; }
+
+  void wait() const noexcept {
+    if (!in_flight || !done) return;
+    const gpu::NothrowDeviceGuard dg(device);
+    gpu::drain_teardown(done);
+    in_flight = false;
+  }
+
+  void release() noexcept {
+    wait();
+    const gpu::NothrowDeviceGuard dg(device);
+    done.reset();
+    buf.reset();
+    device = -1;
+  }
+
+  void upload(void* dst, const void* src, std::size_t bytes, cudaStream_t stream) {
+    if (bytes == 0) return;
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (in_flight && done) {
+      const gpu::DeviceGuard dg(device);
+      gpu::sync_stage(done);
+      in_flight = false;
+    }
+    if (device != dev) {
+      release();
+      device = dev;
+    }
+    if (!buf || buf->size() < bytes) {
+      buf.reset();
+      buf = try_pin(bytes, os::host_pin_headroom_bytes());
+      if (buf && !buf->is_pinned()) buf.reset();
+    }
+    if (buf && buf->is_pinned()) {
+      std::memcpy(buf->data(), src, bytes);
+      if (!done) done = gpu::Event::create();
+      CUDA_CHECK(cudaMemcpyAsync(dst, buf->data(), bytes, cudaMemcpyHostToDevice, stream));
+      ScopeGuard drain_on_err([stream] { gpu::drain_teardown(stream); });
+      done.record(stream);
+      in_flight = true;
+      drain_on_err.dismiss();
+      return;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
   }
 };
 
@@ -273,6 +340,7 @@ void close(Resources& resources) {
   resources.cache.reset();
   resources.adaptive_boundaries.reset();
   resources.reblock_cache.reset();
+  resources.table_stage.reset();
   resources.step_cache = {};
 }
 
@@ -281,11 +349,13 @@ void release_caches(Resources& resources) {
   if (resources.cache) resources.cache->release();
   if (resources.reblock_cache) resources.reblock_cache->release();
   if (resources.adaptive_boundaries) resources.adaptive_boundaries->release();
+  if (resources.table_stage) resources.table_stage->release();
 }
 
 void sync(const Resources& resources) {
   if (resources.cache) resources.cache->sync();
   if (resources.reblock_cache) resources.reblock_cache->sync();
+  if (resources.table_stage) resources.table_stage->wait();
 }
 
 std::size_t host_bytes(const Resources& resources) noexcept {
@@ -293,6 +363,7 @@ std::size_t host_bytes(const Resources& resources) noexcept {
   if (resources.cache) total += resources.cache->host_bytes();
   if (resources.adaptive_boundaries) total += resources.adaptive_boundaries->host_bytes();
   if (resources.reblock_cache) total += resources.reblock_cache->host_bytes();
+  if (resources.table_stage) total += resources.table_stage->host_bytes();
   return total;
 }
 
@@ -343,7 +414,10 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
   if (reusable > 0 && dims.head_dim != attn::k_head_dim)
     throw std::runtime_error("plan::begin: reuse requires head_dim == 128, got " + std::to_string(dims.head_dim));
   const std::vector<std::int32_t> tables = dense::order(layout, dims.heads);
-  CUDA_CHECK(cudaMemcpyAsync(state, tables.data(), tables.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+  if (!tables.empty()) {
+    if (!resources.table_stage) resources.table_stage = std::make_unique<TableStage>();
+    resources.table_stage->upload(state, tables.data(), tables.size() * sizeof(std::int32_t), stream);
+  }
   std::size_t used = dense_state_bytes(layout, dims.heads);
   const bool ref_active = ref_cache_active(settings, layout);
   const bool active_samples_only = use_active_spark_samples(settings, layout, dims.blocks);
@@ -355,7 +429,12 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
     }
     used += spark::state_bytes(layout, dims.heads);
   }
-  if (reusable <= 0) return;
+  if (reusable <= 0) {
+    if (resources.adaptive_boundaries) {
+      resources.adaptive_boundaries->release_synced(resources.cache ? resources.cache->device() : 0, stream);
+    }
+    return;
+  }
   if (!resources.cache) throw std::runtime_error("plan::begin: reuse enabled without an open ReuseCache");
   resources.cache->prepare(max_blocks, reusable, eff_kv_heads, dims.head_dim, eff_boundary_dim,
                            static_cast<char*>(state) + round_up(used, 256), stream);
@@ -367,7 +446,7 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
         std::size_t(reusable) * std::size_t(eff_boundary_dim) * sizeof(__nv_bfloat16), resources.cache->device(),
         stream);
   } else if (resources.adaptive_boundaries) {
-    resources.adaptive_boundaries->bytes = 0;
+    resources.adaptive_boundaries->release_synced(resources.cache->device(), stream);
   }
 }
 

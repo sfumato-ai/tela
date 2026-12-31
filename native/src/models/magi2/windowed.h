@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/function_ref.h"
+#include "core/pinned_uploader.h"
 #include "models/common/guidance.h"
 #include "models/common/sampler.h"
 #include "models/common/window.h"
@@ -89,7 +90,7 @@ struct WindowedSamplingResult {
 };
 
 WindowedSamplingResult run_windowed_sampling(
-    const WindowedSamplingRequest& req, Arena& step_arena, Arena& sampler_arena,
+    const WindowedSamplingRequest& req, Arena& step_arena, Arena& sampler_arena, PinnedUploader& stage,
     FunctionRef<void(int step, int steps, double step_ms)> on_step, cudaStream_t stream);
 
 }  // namespace tela::models::magi2

@@ -23,7 +23,8 @@
 
 namespace tela::models::magi2 {
 
-CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& codec_arena, cudaStream_t stream) {
+CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& codec_arena, PinnedUploader& stage,
+                                          cudaStream_t stream) {
   TELA_CHECK(req.extras != nullptr && req.cfg != nullptr, "magi2 cond_media: null request config");
   const FamilyExtras& extras = *req.extras;
   const Config& cfg = *req.cfg;
@@ -45,7 +46,6 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
 
   auto enc_vae = wan_vae::Encoder::load(extras.video_vae, stream);
   CodecCleanup<wan_vae::Encoder> vae_cleanup{enc_vae.get(), &codec_arena, stream};
-  PinnedUploader stage("magi2_vae_enc_stage");
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
 
@@ -278,7 +278,8 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
 }
 
 ForcedAudioResult encode_forced_audio(const FamilyExtras& extras, const tela_inputs& in, int n_audio,
-                                      int audio_channels_dim, Arena& codec_arena, cudaStream_t stream) {
+                                      int audio_channels_dim, Arena& codec_arena, PinnedUploader& stage,
+                                      cudaStream_t stream) {
   constexpr int k_target_rate = tela::magi2::AudioVae::k_sample_rate;
   std::vector<float> planar_44k;
   int src_samples = 0;
@@ -341,7 +342,6 @@ ForcedAudioResult encode_forced_audio(const FamilyExtras& extras, const tela_inp
 
   auto enc_avae = tela::magi2::AudioVae::load_encoder(extras.audio_vae, extras.audio_latent_stats, stream);
   CodecCleanup<tela::magi2::AudioVae> aud_cleanup{enc_avae.get(), &codec_arena, stream};
-  PinnedUploader stage("magi2_audio_enc_stage");
   const std::size_t pcm_bytes = res.passthrough_pcm.size() * sizeof(float);
   const std::size_t lat_bytes = aud_elems * sizeof(float);
   const std::size_t ws_bytes = enc_avae->encode_scratch_bytes(target_samples);

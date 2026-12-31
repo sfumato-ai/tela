@@ -188,7 +188,7 @@ std::vector<WindowRefSlice> slice_window_refs(std::size_t num_windows, std::span
 }
 
 WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req, Arena& step_arena,
-                                             Arena& sampler_arena,
+                                             Arena& sampler_arena, PinnedUploader& stage,
                                              FunctionRef<void(int step, int steps, double step_ms)> on_step,
                                              cudaStream_t stream) {
   TELA_CHECK(req.dit != nullptr && req.cfg != nullptr && req.plan != nullptr && req.quantum != nullptr,
@@ -344,7 +344,6 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
                                req.planned_ring_slots);
   }
 
-  PinnedUploader stage("magi2_window_stage");
   std::vector<float> raw_t_h(static_cast<std::size_t>(max_total_rows), 0.0f);
 
   auto upload_window_context = [&](std::size_t wi) {

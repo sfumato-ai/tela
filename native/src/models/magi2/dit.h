@@ -261,7 +261,6 @@ class Dit {
   std::size_t planned_lora_bytes_ = 0;
   std::uint64_t lora_generation_ = 0;
 
-  cudaGraph_t graph_ = nullptr;
   cudaGraphExec_t graph_exec_ = nullptr;
   std::optional<GraphKey> graph_key_;
   int graph_captures_ = 0;

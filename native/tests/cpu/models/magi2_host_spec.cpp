@@ -2365,7 +2365,7 @@ void test_pick_moe_token_chunk() {
     hcap.memory.available_bytes = 6u * k_gib;
     hcap.memory.commit_available_bytes = 6u * k_gib;
     hcap.pin_limit_bytes = 32u * k_gib;
-    const gpu::Snapshot snap = m2::phase_snapshot({
+    const gpu::Snapshot snap = gpu::make_phase_snapshot({
         .device = 0,
         .is_integrated = true,
         .all_owned_vram = 20u * k_gib,
@@ -2401,6 +2401,31 @@ void test_pick_moe_token_chunk() {
   m2::validate(custom_ch);
   custom_ch.video_in_channels = 0;
   check::require(!check::error_of([&] { m2::validate(custom_ch); }).empty(), "zero video_in_channels rejected");
+
+  // Config::load_config_json rejects duplicate or non-integer moe_layers (including element 0).
+  {
+    const check::ScratchDir cfg_tmp("magi2_moe_layers_cfg");
+    auto write_cfg = [&](const char* name, const std::string& layers_json) {
+      const fs::path p = cfg_tmp.dir / name;
+      std::ofstream f(p);
+      f << R"({"moe_config":{"moe_layers":)" << layers_json << R"(}})";
+      return p;
+    };
+    const m2::Config ok_cfg = m2::Config::load_json(write_cfg("ok.json", "[2, 3, 4]"));
+    check::require(ok_cfg.moe_first_layer == 2 && ok_cfg.moe_last_layer == 4, "valid contiguous moe_layers accepted");
+    check::require(
+        check::error_of([&] { (void)m2::Config::load_json(write_cfg("dup.json", "[2, 2, 4]")); }).find("duplicates") !=
+            std::string::npos,
+        "duplicate moe_layers [2, 2, 4] rejected");
+    check::require(
+        check::error_of([&] { (void)m2::Config::load_json(write_cfg("str0.json", "[\"2\", 3]")); }).find("int") !=
+            std::string::npos,
+        "non-integer moe_layers element 0 rejected");
+    check::require(
+        check::error_of([&] { (void)m2::Config::load_json(write_cfg("flt0.json", "[2.5, 3]")); }).find("int") !=
+            std::string::npos,
+        "float moe_layers element 0 rejected");
+  }
 
   std::printf("PASS magi2_host_spec: derived budgets & chunking ok (per_asym=%zuB, per_rot=%zuB)\n", per_asym, per_rot);
 }

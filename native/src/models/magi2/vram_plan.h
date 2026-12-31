@@ -181,45 +181,6 @@ inline std::size_t sampler_arena_bytes(const SamplerArenaSpec& s) {
   return plan_sampler_arena(s).total_bytes;
 }
 
-struct PhaseLimits {
-  int device = 0;
-  bool is_integrated = false;
-  std::size_t all_owned_vram = 0;
-  std::size_t floor_vram = 0;
-  std::size_t usable_vram = 0;
-  os::HostCapacity host_cap{};
-  std::size_t process_rss_bytes = 0;
-  std::size_t pinned_now_bytes = 0;
-  bool allow_pin = true;
-  std::size_t pin_free_bytes = 0;
-};
-
-inline gpu::Snapshot phase_snapshot(const PhaseLimits& in) {
-  gpu::Snapshot snap = gpu::make_host_snapshot(in.host_cap.memory, in.host_cap.budget_cap_bytes,
-                                               in.host_cap.cgroup_available_bytes, in.process_rss_bytes);
-  const std::size_t host_owned =
-      in.is_integrated ? vram::sat_add(in.all_owned_vram, in.pinned_now_bytes) : in.pinned_now_bytes;
-  for (gpu::Limit& lim : snap.limits) {
-    if (lim.resource.kind == gpu::ResourceKind::ram || lim.resource.kind == gpu::ResourceKind::commit ||
-        lim.resource.kind == gpu::ResourceKind::cgroup) {
-      lim.account.owned_bytes = vram::sat_add(lim.account.owned_bytes, host_owned);
-    }
-  }
-  snap.limits.push_back({{gpu::ResourceKind::device, in.device},
-                         {.free_bytes = vram::sat_add(vram::sat_sub(in.usable_vram, in.all_owned_vram), in.floor_vram),
-                          .floor_bytes = in.floor_vram,
-                          .owned_bytes = in.all_owned_vram},
-                         true,
-                         in.is_integrated});
-  snap.limits.push_back({{gpu::ResourceKind::pin, 0},
-                         {.free_bytes = in.allow_pin ? in.pin_free_bytes : 0u,
-                          .floor_bytes = 0u,
-                          .owned_bytes = in.pinned_now_bytes},
-                         true,
-                         false});
-  return snap;
-}
-
 struct VramPlanInput {
   std::size_t total_usable_bytes = 0;
   std::span<const std::size_t> piece_bytes{};
