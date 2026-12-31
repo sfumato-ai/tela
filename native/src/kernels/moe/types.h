@@ -18,9 +18,9 @@ inline constexpr std::size_t k_w4a8_tile_path_count =
     static_cast<std::size_t>(W4A8TilePath::m128_3stage) + 1;
 static_assert(k_w4a8_tile_path_count == 2 && static_cast<std::size_t>(W4A8TilePath::m64_2stage) == 0);
 
-inline constexpr std::size_t k_w4a8_m128_3stage_smem_bytes = 53248;
+inline constexpr std::size_t k_w4a8_m128_3stage_smem_bytes = 49152;
 inline constexpr int k_w4a8_m128_tile_rows = 128;
-inline constexpr int k_w4a8_m128_min_k = 1024;
+inline constexpr int k_w4a8_m128_min_k = 512;
 
 constexpr W4A8TilePath pick_w4a8_tile_path(int tokens, int top_k, int experts, int k_dim, int cc,
                                            std::size_t smem_optin_bytes,

@@ -4,7 +4,9 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
+#include "kernels/common/mma.cuh"
 #include "kernels/common/reduce.cuh"
 
 #include <cuda_fp16.h>
@@ -274,115 +276,380 @@ compute_fourier_rope96_kernel(const float* __restrict__ coords, float* __restric
   out_row[k_half + local] = c;
 }
 
-template <bool kRmsNorm, int kNPerWarp>
+__device__ __forceinline__ uint4 load_u32x4_cs(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+#else
+  return *static_cast<const uint4*>(p);
+#endif
+}
+
+__device__ __forceinline__ void split_f32x4_to_bf16(float4 w, uint2& hi_out, uint2& lo_out) {
+  const __nv_bfloat16 h0 = __float2bfloat16_rn(w.x);
+  const __nv_bfloat16 h1 = __float2bfloat16_rn(w.y);
+  const __nv_bfloat16 h2 = __float2bfloat16_rn(w.z);
+  const __nv_bfloat16 h3 = __float2bfloat16_rn(w.w);
+  const __nv_bfloat16 l0 = __float2bfloat16_rn(w.x - __bfloat162float(h0));
+  const __nv_bfloat16 l1 = __float2bfloat16_rn(w.y - __bfloat162float(h1));
+  const __nv_bfloat16 l2 = __float2bfloat16_rn(w.z - __bfloat162float(h2));
+  const __nv_bfloat16 l3 = __float2bfloat16_rn(w.w - __bfloat162float(h3));
+  const __nv_bfloat162 p0(h0, h1);
+  const __nv_bfloat162 p1(h2, h3);
+  const __nv_bfloat162 q0(l0, l1);
+  const __nv_bfloat162 q1(l2, l3);
+  hi_out = make_uint2(*reinterpret_cast<const std::uint32_t*>(&p0), *reinterpret_cast<const std::uint32_t*>(&p1));
+  lo_out = make_uint2(*reinterpret_cast<const std::uint32_t*>(&q0), *reinterpret_cast<const std::uint32_t*>(&q1));
+}
+
+__device__ __forceinline__ float bf16x8_sum_sq(uint4 v) {
+  const float x0 = kernels::bf16_lo_to_f32(v.x);
+  const float x1 = kernels::bf16_hi_to_f32(v.x);
+  const float x2 = kernels::bf16_lo_to_f32(v.y);
+  const float x3 = kernels::bf16_hi_to_f32(v.y);
+  const float x4 = kernels::bf16_lo_to_f32(v.z);
+  const float x5 = kernels::bf16_hi_to_f32(v.z);
+  const float x6 = kernels::bf16_lo_to_f32(v.w);
+  const float x7 = kernels::bf16_hi_to_f32(v.w);
+  return fmaf(x0, x0,
+              fmaf(x1, x1, fmaf(x2, x2, fmaf(x3, x3, fmaf(x4, x4, fmaf(x5, x5, fmaf(x6, x6, x7 * x7)))))));
+}
+
+template <bool kRmsNorm, int kBN, bool kFastVec>
 __global__ void __launch_bounds__(k_block, 2)
 skinny_proj_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ weight,
                                const float* __restrict__ bias, float* __restrict__ out, int rows, int cols,
-                               int out_cols, float eps, bool x_vec8, bool w_vec4) {
-  static_assert(kNPerWarp == 3 || kNPerWarp == 4);
-  constexpr int k_warps = k_block / 32;
-  constexpr int k_bm = 16;
-  constexpr int k_bk = 128;
-  constexpr int k_bn = k_warps * kNPerWarp;
+                               int out_cols, float eps) {
+  static_assert(kBN == 24 || kBN == 64);
+  constexpr int k_m_rep = (kBN == 24) ? 1 : 2;
+  constexpr int k_bm_sub = 32;
+  constexpr int k_bm = k_bm_sub * k_m_rep;
+  constexpr int k_bk = 64;
+  constexpr int k_stages = (kBN == 24 && kFastVec) ? 2 : 1;
+  constexpr int k_stride = k_bk + 8;
+  constexpr int k_x_per_row = k_bk / 8;
+  constexpr int k_x_chunks = k_bm * k_x_per_row;
+  constexpr int k_x_regs = (k_x_chunks + k_block - 1) / k_block;
+  constexpr int k_w_per_row = k_bk / 4;
+  constexpr int k_w_chunks = kBN * k_w_per_row;
+  constexpr int k_w_regs = (k_w_chunks + k_block - 1) / k_block;
 
-  __shared__ __align__(16) float sX[k_bm][k_bk];
+  struct TileBuf {
+    __nv_bfloat16 x[k_stages][k_bm][k_stride];
+    __nv_bfloat16 w_hi[k_stages][kBN][k_stride];
+    __nv_bfloat16 w_lo[k_stages][kBN][k_stride];
+  };
+  struct ReduceBuf {
+    float acc[2][4][16][24];
+  };
+  union SharedStorage {
+    TileBuf tile;
+    ReduceBuf red;
+  };
+  __shared__ __align__(16) SharedStorage smem;
   __shared__ float s_inv_rms[k_bm];
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
+  const int grp = lane >> 2;
+  const int t4 = lane & 3;
   const int m0 = static_cast<int>(blockIdx.x) * k_bm;
-  const int n0 = static_cast<int>(blockIdx.y) * k_bn;
+  const int n0 = static_cast<int>(blockIdx.y) * kBN;
 
-  const int xr = tid >> 4;
-  const int xc = (tid & 15) * 8;
-  const int gr = m0 + xr;
-  const __nv_bfloat16* x_row = (gr < rows) ? (x + std::size_t(gr) * std::size_t(cols)) : nullptr;
-
-  float acc[kNPerWarp][k_bm];
+  float sq_load[k_x_regs];
+  if constexpr (kRmsNorm) {
 #pragma unroll
-  for (int j = 0; j < kNPerWarp; ++j) {
-#pragma unroll
-    for (int r = 0; r < k_bm; ++r) acc[j][r] = 0.0f;
+    for (int i = 0; i < k_x_regs; ++i) sq_load[i] = 0.0f;
   }
-  float row_sum_sq = 0.0f;
 
-#pragma unroll 1
-  for (int k0 = 0; k0 < cols; k0 += k_bk) {
-    const int gk = k0 + xc;
-    float fv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if (x_row != nullptr) {
-      if (x_vec8 && gk + 8 <= cols) {
-        kernels::unpack_bf16x8(*reinterpret_cast<const uint4*>(x_row + gk), fv);
-      } else {
+  auto prefetch_x = [&](int k0, uint4 (&x_reg)[k_x_regs]) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          if (gk + i < cols) fv[i] = to_f32(x_row[gk + i]);
+    for (int i = 0; i < k_x_regs; ++i) {
+      const int c = tid + i * k_block;
+      x_reg[i] = make_uint4(0u, 0u, 0u, 0u);
+      if (c < k_x_chunks) {
+        const int xr = c / k_x_per_row;
+        const int xc = (c - xr * k_x_per_row) * 8;
+        const int gr = m0 + xr;
+        const int gk = k0 + xc;
+        if (gr < rows && gk < cols) {
+          x_reg[i] = load_u32x4_cs(x + std::size_t(gr) * std::size_t(cols) + gk);
         }
       }
-      if constexpr (kRmsNorm) {
+    }
+  };
+
+  auto prefetch_w = [&](int k0, float4 (&w_reg)[k_w_regs]) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) row_sum_sq = fmaf(fv[i], fv[i], row_sum_sq);
+    for (int i = 0; i < k_w_regs; ++i) {
+      const int c = tid + i * k_block;
+      w_reg[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (c < k_w_chunks) {
+        const int wr = c / k_w_per_row;
+        const int wc = (c - wr * k_w_per_row) * 4;
+        const int gn = n0 + wr;
+        const int gk = k0 + wc;
+        if (gn < out_cols && gk < cols) {
+          w_reg[i] = __ldg(reinterpret_cast<const float4*>(weight + std::size_t(gn) * std::size_t(cols) + gk));
+        }
       }
     }
-    *reinterpret_cast<float4*>(&sX[xr][xc]) = make_float4(fv[0], fv[1], fv[2], fv[3]);
-    *reinterpret_cast<float4*>(&sX[xr][xc + 4]) = make_float4(fv[4], fv[5], fv[6], fv[7]);
+  };
+
+  auto store_xw = [&](int stage, const uint4 (&x_reg)[k_x_regs], const float4 (&w_reg)[k_w_regs]) {
+#pragma unroll
+    for (int i = 0; i < k_x_regs; ++i) {
+      const int c = tid + i * k_block;
+      if (c < k_x_chunks) {
+        const int xr = c / k_x_per_row;
+        const int xc = (c - xr * k_x_per_row) * 8;
+        *reinterpret_cast<uint4*>(&smem.tile.x[stage][xr][xc]) = x_reg[i];
+        if constexpr (kRmsNorm) sq_load[i] += bf16x8_sum_sq(x_reg[i]);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < k_w_regs; ++i) {
+      const int c = tid + i * k_block;
+      if (c < k_w_chunks) {
+        const int wr = c / k_w_per_row;
+        const int wc = (c - wr * k_w_per_row) * 4;
+        uint2 hi, lo;
+        split_f32x4_to_bf16(w_reg[i], hi, lo);
+        *reinterpret_cast<uint2*>(&smem.tile.w_hi[stage][wr][wc]) = hi;
+        *reinterpret_cast<uint2*>(&smem.tile.w_lo[stage][wr][wc]) = lo;
+      }
+    }
+  };
+
+  auto load_xw_scalar = [&](int k0) {
+    const __nv_bfloat16 zero = from_f32<__nv_bfloat16>(0.0f);
+#pragma unroll
+    for (int i = 0; i < k_x_regs; ++i) {
+      const int c = tid + i * k_block;
+      if (c < k_x_chunks) {
+        const int xr = c / k_x_per_row;
+        const int xc = (c - xr * k_x_per_row) * 8;
+        const int gr = m0 + xr;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int gk = k0 + xc + j;
+          const __nv_bfloat16 v = (gr < rows && gk < cols) ? x[std::size_t(gr) * std::size_t(cols) + gk] : zero;
+          smem.tile.x[0][xr][xc + j] = v;
+          if constexpr (kRmsNorm) {
+            const float fv = to_f32(v);
+            sq_load[i] = fmaf(fv, fv, sq_load[i]);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < k_w_regs; ++i) {
+      const int c = tid + i * k_block;
+      if (c < k_w_chunks) {
+        const int wr = c / k_w_per_row;
+        const int wc = (c - wr * k_w_per_row) * 4;
+        const int gn = n0 + wr;
+        float4 wv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (gn < out_cols) {
+          const float* w_row = weight + std::size_t(gn) * std::size_t(cols);
+          if (k0 + wc + 0 < cols) wv.x = __ldg(w_row + k0 + wc + 0);
+          if (k0 + wc + 1 < cols) wv.y = __ldg(w_row + k0 + wc + 1);
+          if (k0 + wc + 2 < cols) wv.z = __ldg(w_row + k0 + wc + 2);
+          if (k0 + wc + 3 < cols) wv.w = __ldg(w_row + k0 + wc + 3);
+        }
+        uint2 hi, lo;
+        split_f32x4_to_bf16(wv, hi, lo);
+        *reinterpret_cast<uint2*>(&smem.tile.w_hi[0][wr][wc]) = hi;
+        *reinterpret_cast<uint2*>(&smem.tile.w_lo[0][wr][wc]) = lo;
+      }
+    }
+  };
+
+  constexpr int k_nt = (kBN == 24) ? 3 : 2;
+  constexpr int k_ksteps = (kBN == 24) ? 1 : 4;
+  const int wm = warp >> 2;
+  const int wk = (kBN == 24) ? (warp & 3) : 0;
+  const int wn = (kBN == 24) ? 0 : (warp & 3);
+  const int m_warp = wm * 16;
+  const int n_warp = wn * 16;
+  const int k_warp = wk * 16;
+
+  float acc[k_m_rep][k_nt][4];
+#pragma unroll
+  for (int mr = 0; mr < k_m_rep; ++mr) {
+#pragma unroll
+    for (int nt = 0; nt < k_nt; ++nt) {
+      acc[mr][nt][0] = acc[mr][nt][1] = acc[mr][nt][2] = acc[mr][nt][3] = 0.0f;
+    }
+  }
+
+  auto compute_stage = [&](int stage) {
+    const int a_r_off = lane & 15;
+    const int a_c_off = (lane >> 4) * 8;
+    const int b_r_off = ((lane >> 4) * 8) + (lane & 7);
+    const int b_c_off = ((lane >> 3) & 1) * 8;
+#pragma unroll
+    for (int kk = 0; kk < k_ksteps; ++kk) {
+      const int k_off = k_warp + kk * 16;
+      std::uint32_t a[k_m_rep][4];
+#pragma unroll
+      for (int mr = 0; mr < k_m_rep; ++mr) {
+        kernels::ldmatrix_x4(a[mr], &smem.tile.x[stage][mr * k_bm_sub + m_warp + a_r_off][k_off + a_c_off]);
+      }
+      std::uint32_t bh01[4];
+      std::uint32_t bl01[4];
+      kernels::ldmatrix_x4(bh01, &smem.tile.w_hi[stage][n_warp + b_r_off][k_off + b_c_off]);
+      kernels::ldmatrix_x4(bl01, &smem.tile.w_lo[stage][n_warp + b_r_off][k_off + b_c_off]);
+#pragma unroll
+      for (int mr = 0; mr < k_m_rep; ++mr) {
+        kernels::mma_m16n8k16_bf16(acc[mr][0], a[mr], bh01[0], bh01[1]);
+        kernels::mma_m16n8k16_bf16(acc[mr][0], a[mr], bl01[0], bl01[1]);
+        kernels::mma_m16n8k16_bf16(acc[mr][1], a[mr], bh01[2], bh01[3]);
+        kernels::mma_m16n8k16_bf16(acc[mr][1], a[mr], bl01[2], bl01[3]);
+      }
+      if constexpr (kBN == 24) {
+        std::uint32_t bh2[2];
+        std::uint32_t bl2[2];
+        kernels::ldmatrix_x2(bh2, kernels::smem_addr(&smem.tile.w_hi[stage][16 + (lane & 7)][k_off + b_c_off]));
+        kernels::ldmatrix_x2(bl2, kernels::smem_addr(&smem.tile.w_lo[stage][16 + (lane & 7)][k_off + b_c_off]));
+#pragma unroll
+        for (int mr = 0; mr < k_m_rep; ++mr) {
+          kernels::mma_m16n8k16_bf16(acc[mr][2], a[mr], bh2[0], bh2[1]);
+          kernels::mma_m16n8k16_bf16(acc[mr][2], a[mr], bl2[0], bl2[1]);
+        }
+      }
+    }
+  };
+
+  if constexpr (kFastVec && k_stages == 2) {
+    uint4 x_reg[k_x_regs];
+    float4 w_reg[k_w_regs];
+    prefetch_x(0, x_reg);
+    prefetch_w(0, w_reg);
+    store_xw(0, x_reg, w_reg);
     __syncthreads();
-
-    const int gk_w = k0 + lane * 4;
-    float4 wf[kNPerWarp];
-#pragma unroll
-    for (int j = 0; j < kNPerWarp; ++j) {
-      const int gn = n0 + warp * kNPerWarp + j;
-      wf[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      if (gn < out_cols) {
-        const float* w_row = weight + std::size_t(gn) * std::size_t(cols);
-        if (w_vec4 && gk_w + 4 <= cols) {
-          wf[j] = __ldg(reinterpret_cast<const float4*>(w_row + gk_w));
-        } else {
-          if (gk_w + 0 < cols) wf[j].x = __ldg(w_row + gk_w + 0);
-          if (gk_w + 1 < cols) wf[j].y = __ldg(w_row + gk_w + 1);
-          if (gk_w + 2 < cols) wf[j].z = __ldg(w_row + gk_w + 2);
-          if (gk_w + 3 < cols) wf[j].w = __ldg(w_row + gk_w + 3);
-        }
+    int stage = 0;
+#pragma unroll 1
+    for (int k0 = 0; k0 < cols; k0 += k_bk) {
+      const int next_k = k0 + k_bk;
+      if (next_k < cols) {
+        prefetch_x(next_k, x_reg);
+        prefetch_w(next_k, w_reg);
+      }
+      compute_stage(stage);
+      if (next_k < cols) {
+        store_xw(stage ^ 1, x_reg, w_reg);
+        __syncthreads();
+      }
+      stage ^= 1;
+    }
+  } else if constexpr (kFastVec) {
+    uint4 x_reg[k_x_regs];
+    float4 w_reg[k_w_regs];
+    prefetch_x(0, x_reg);
+    prefetch_w(0, w_reg);
+    store_xw(0, x_reg, w_reg);
+#pragma unroll 1
+    for (int k0 = 0; k0 < cols; k0 += k_bk) {
+      __syncthreads();
+      const int next_k = k0 + k_bk;
+      if (next_k < cols) {
+        prefetch_x(next_k, x_reg);
+        prefetch_w(next_k, w_reg);
+      }
+      compute_stage(0);
+      if (next_k < cols) {
+        __syncthreads();
+        store_xw(0, x_reg, w_reg);
       }
     }
-
-#pragma unroll
-    for (int r = 0; r < k_bm; ++r) {
-      const float4 xv = *reinterpret_cast<const float4*>(&sX[r][lane * 4]);
-#pragma unroll
-      for (int j = 0; j < kNPerWarp; ++j) {
-        acc[j][r] = fmaf(xv.x, wf[j].x, fmaf(xv.y, wf[j].y, fmaf(xv.z, wf[j].z, fmaf(xv.w, wf[j].w, acc[j][r]))));
-      }
+  } else {
+#pragma unroll 1
+    for (int k0 = 0; k0 < cols; k0 += k_bk) {
+      load_xw_scalar(k0);
+      __syncthreads();
+      compute_stage(0);
+      if (k0 + k_bk < cols) __syncthreads();
     }
-    if (k0 + k_bk < cols) __syncthreads();
   }
 
   if constexpr (kRmsNorm) {
-    row_sum_sq += __shfl_xor_sync(0xffffffffu, row_sum_sq, 8);
-    row_sum_sq += __shfl_xor_sync(0xffffffffu, row_sum_sq, 4);
-    row_sum_sq += __shfl_xor_sync(0xffffffffu, row_sum_sq, 2);
-    row_sum_sq += __shfl_xor_sync(0xffffffffu, row_sum_sq, 1);
-    if ((tid & 15) == 0) {
-      s_inv_rms[xr] = rsqrtf(row_sum_sq / static_cast<float>(cols) + eps);
+#pragma unroll
+    for (int i = 0; i < k_x_regs; ++i) {
+      const int c = tid + i * k_block;
+      float s = sq_load[i];
+      s += __shfl_xor_sync(0xffffffffu, s, 4);
+      s += __shfl_xor_sync(0xffffffffu, s, 2);
+      s += __shfl_xor_sync(0xffffffffu, s, 1);
+      if (c < k_x_chunks && (c & 7) == 0) {
+        s_inv_rms[c >> 3] = rsqrtf(s / static_cast<float>(cols) + eps);
+      }
     }
     __syncthreads();
   }
 
+  if constexpr (kBN == 24) {
+    __syncthreads();
 #pragma unroll
-  for (int j = 0; j < kNPerWarp; ++j) {
-    const int gn = n0 + warp * kNPerWarp + j;
-    if (gn >= out_cols) continue;
-    const float b = (bias != nullptr) ? bias[gn] : 0.0f;
+    for (int nt = 0; nt < 3; ++nt) {
+      smem.red.acc[wm][wk][grp][nt * 8 + t4 * 2] = acc[0][nt][0];
+      smem.red.acc[wm][wk][grp][nt * 8 + t4 * 2 + 1] = acc[0][nt][1];
+      smem.red.acc[wm][wk][grp + 8][nt * 8 + t4 * 2] = acc[0][nt][2];
+      smem.red.acc[wm][wk][grp + 8][nt * 8 + t4 * 2 + 1] = acc[0][nt][3];
+    }
+    __syncthreads();
+
+    if (lane < 24) {
+      const int gn = n0 + lane;
+      const float b = (bias != nullptr && gn < out_cols) ? __ldg(bias + gn) : 0.0f;
 #pragma unroll
-    for (int r = 0; r < k_bm; ++r) {
-      const float sum = kernels::warp_reduce_sum(acc[j][r]);
-      const int gm = m0 + r;
-      if (lane == 0 && gm < rows) {
-        float val = sum;
-        if constexpr (kRmsNorm) val *= s_inv_rms[r];
-        out[std::size_t(gm) * std::size_t(out_cols) + std::size_t(gn)] = val + b;
+      for (int r_loc = 0; r_loc < 4; ++r_loc) {
+        const int r16 = wk * 4 + r_loc;
+        const int r_cta = m_warp + r16;
+        const int gm = m0 + r_cta;
+        if (gm < rows && gn < out_cols) {
+          float v = smem.red.acc[wm][0][r16][lane] + smem.red.acc[wm][1][r16][lane] + smem.red.acc[wm][2][r16][lane] +
+                    smem.red.acc[wm][3][r16][lane];
+          if constexpr (kRmsNorm) v *= s_inv_rms[r_cta];
+          out[std::size_t(gm) * std::size_t(out_cols) + std::size_t(gn)] = v + b;
+        }
+      }
+    }
+  } else {
+#pragma unroll
+    for (int mr = 0; mr < k_m_rep; ++mr) {
+      const int r_cta0 = mr * k_bm_sub + m_warp + grp;
+      const int r_cta1 = r_cta0 + 8;
+      const float inv0 = kRmsNorm ? s_inv_rms[r_cta0] : 1.0f;
+      const float inv1 = kRmsNorm ? s_inv_rms[r_cta1] : 1.0f;
+      const int gm0 = m0 + r_cta0;
+      const int gm1 = m0 + r_cta1;
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        const int gn0 = n0 + n_warp + nt * 8 + t4 * 2;
+        const int gn1 = gn0 + 1;
+        const float b0 = (bias != nullptr && gn0 < out_cols) ? __ldg(bias + gn0) : 0.0f;
+        const float b1 = (bias != nullptr && gn1 < out_cols) ? __ldg(bias + gn1) : 0.0f;
+        if (gm0 < rows) {
+          if (gn0 < out_cols) {
+            out[std::size_t(gm0) * std::size_t(out_cols) + std::size_t(gn0)] = acc[mr][nt][0] * inv0 + b0;
+          }
+          if (gn1 < out_cols) {
+            out[std::size_t(gm0) * std::size_t(out_cols) + std::size_t(gn1)] = acc[mr][nt][1] * inv0 + b1;
+          }
+        }
+        if (gm1 < rows) {
+          if (gn0 < out_cols) {
+            out[std::size_t(gm1) * std::size_t(out_cols) + std::size_t(gn0)] = acc[mr][nt][2] * inv1 + b0;
+          }
+          if (gn1 < out_cols) {
+            out[std::size_t(gm1) * std::size_t(out_cols) + std::size_t(gn1)] = acc[mr][nt][3] * inv1 + b1;
+          }
+        }
       }
     }
   }
@@ -929,19 +1196,27 @@ void launch_skinny_proj(const __nv_bfloat16* x, const float* weight, const float
                std::string(name) + ": out overlaps bias");
   }
 
-  const bool x_vec8 = is_aligned16(x) && ((cols & 7) == 0);
-  const bool w_vec4 = is_aligned16(weight) && ((cols & 3) == 0);
-  const unsigned gx = blocks_for(std::size_t(rows), 16);
+  const bool fast_vec = is_aligned16(x) && ((cols & 7) == 0) && is_aligned16(weight) && ((cols & 3) == 0);
   if (out_cols <= 24) {
-    const dim3 grid(gx, 1u, 1u);
-    skinny_proj_bf16_to_f32_kernel<kRmsNorm, 3><<<grid, k_block, 0, stream>>>(
-        x, weight, bias, out, rows, cols, out_cols, eps, x_vec8, w_vec4);
+    const dim3 grid(blocks_for(std::size_t(rows), 32), 1u, 1u);
+    if (fast_vec) {
+      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, true><<<grid, k_block, 0, stream>>>(
+          x, weight, bias, out, rows, cols, out_cols, eps);
+    } else {
+      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, false><<<grid, k_block, 0, stream>>>(
+          x, weight, bias, out, rows, cols, out_cols, eps);
+    }
   } else {
-    const unsigned gy = blocks_for(std::size_t(out_cols), 32);
+    const unsigned gy = blocks_for(std::size_t(out_cols), 64);
     TELA_CHECK(gy <= 65535u, std::string(name) + ": out_cols grid overflow");
-    const dim3 grid(gx, gy, 1u);
-    skinny_proj_bf16_to_f32_kernel<kRmsNorm, 4><<<grid, k_block, 0, stream>>>(
-        x, weight, bias, out, rows, cols, out_cols, eps, x_vec8, w_vec4);
+    const dim3 grid(blocks_for(std::size_t(rows), 64), gy, 1u);
+    if (fast_vec) {
+      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, true><<<grid, k_block, 0, stream>>>(
+          x, weight, bias, out, rows, cols, out_cols, eps);
+    } else {
+      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, false><<<grid, k_block, 0, stream>>>(
+          x, weight, bias, out, rows, cols, out_cols, eps);
+    }
   }
   CUDA_CHECK(cudaGetLastError());
 }
