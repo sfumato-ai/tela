@@ -2,6 +2,7 @@
 #include "core/json.h"
 #include "core/os.h"
 #include "core/safetensors.h"
+#include "core/tier_plan.h"
 #include "engine/options.h"
 #include "kernels/moe/types.h"
 #include "lora/types.h"
@@ -2224,8 +2225,10 @@ void test_pick_moe_token_chunk() {
   // Small / zero sequence lengths clamp to k_min_moe_token_chunk.
   check::require(m2::pick_moe_token_chunk(0, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
                  "total_rows=0");
-  check::require(m2::pick_moe_token_chunk(2048, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
+  check::require(m2::pick_moe_token_chunk(512, cfg, std::size_t(32) << 30, false) == m2::k_min_moe_token_chunk,
                  "total_rows<min");
+  check::require(m2::pick_moe_token_chunk(2048, cfg, std::size_t(32) << 30, false) == 2048,
+                 "2048 rows fits below 4096 with 1024 floor");
   check::require(m2::pick_moe_token_chunk(60000, cfg, 0u, false) == m2::k_min_moe_token_chunk, "usable=0");
 
   // Monotonicity with scratch budget (direct budget / per_tok, no arbitrary /4 cliff).
@@ -2270,9 +2273,11 @@ void test_pick_moe_token_chunk() {
   check::require(m2::derive_piece_soft_cap_bytes(0u, k_slab) == k_slab,
                  "unknown usable VRAM falls back to slab_max_bytes");
 
-  // magi2::plan_vram() SSOT invariants (min_ring_slots==3, post_upload_scratch, !allow_resident, Option 0 & streaming moe_chunk).
+  // magi2::plan_vram() SSOT invariants (min_ring_slots==3, upload_scratch, !allow_resident, Option 0 & streaming moe_chunk).
   {
-    const std::array<std::size_t, 8> pieces = {
+    const std::array<std::size_t, 16> pieces = {
+        std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20,
+        std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20,
         std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20,
         std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20, std::size_t(100) << 20,
     };
@@ -2284,7 +2289,7 @@ void test_pick_moe_token_chunk() {
     const int rows = 16384;
     const std::size_t min_moe = per_tok * static_cast<std::size_t>(m2::k_min_moe_token_chunk);
     const std::size_t min_dit_s = checked::round_up(base_s + min_moe, m2::k_vram_align_bytes);
-    const std::size_t total_w = std::size_t(800) << 20;
+    const std::size_t total_w = std::size_t(1600) << 20;
 
     m2::VramPlanInput pin{};
     pin.total_usable_bytes = fixed_w + total_w + min_dit_s + (std::size_t(8) << 20);
@@ -2305,19 +2310,22 @@ void test_pick_moe_token_chunk() {
 
     const std::size_t ring4 = m2::ring_arena_bytes(4, slot_b, post_b);
     const std::size_t ring3 = m2::ring_arena_bytes(3, slot_b, post_b);
-    pin.total_usable_bytes = fixed_w + min_dit_s + ring4 + (std::size_t(250) << 20);
+    const std::size_t pref_moe = per_tok * static_cast<std::size_t>(m2::k_stream_moe_chunk);
+    const std::size_t pref_dit_s = checked::round_up(base_s + pref_moe, m2::k_vram_align_bytes);
+    pin.total_usable_bytes = fixed_w + pref_dit_s + ring4 + (std::size_t(250) << 20);
     const m2::VramPlan vp_stream4 = m2::plan_vram(pin);
     check::require(vp_stream4.fits && !vp_stream4.all_resident && vp_stream4.ring_slots == 4 &&
                        vp_stream4.ring_bytes == ring4 &&
-                       vp_stream4.moe_token_chunk == m2::k_min_moe_token_chunk &&
+                       vp_stream4.moe_token_chunk == m2::k_stream_moe_chunk &&
                        vp_stream4.weight_vram_target == (std::size_t(250) << 20),
-                   "streaming plan must pick 4 slots (3+1), account post_upload_scratch, and prioritize Tier-0 weights");
+                   "roomy streaming plan picks 4 slots, keeps 4096 chunk, and prioritizes Tier-0 weights");
 
     pin.total_usable_bytes = fixed_w + min_dit_s + ring3 + (std::size_t(10) << 20);
     const m2::VramPlan vp_stream3 = m2::plan_vram(pin);
     check::require(vp_stream3.fits && !vp_stream3.all_resident && vp_stream3.ring_slots == 3 &&
-                       vp_stream3.ring_bytes == ring3,
-                   "tight streaming plan must step down to min_ring_slots==3 with post_upload_scratch_bytes");
+                       vp_stream3.ring_bytes == ring3 &&
+                       vp_stream3.moe_token_chunk == m2::k_min_moe_token_chunk,
+                   "tight streaming plan steps down to min_ring_slots==3 and 1024 MoE chunk floor");
 
     pin.allow_resident_weights = false;
     pin.total_usable_bytes = std::size_t(8) << 30;
@@ -2814,6 +2822,137 @@ void test_issue_675_regressions(const fs::path& dir) {
   std::printf("PASS magi2_host_spec: #675 regression suite ok\n");
 }
 
+void test_vram_ram_pin_matrix() {
+  constexpr std::size_t k_mib = std::size_t(1) << 20;
+  constexpr std::size_t k_gib = std::size_t(1) << 30;
+  constexpr std::array<std::size_t, 9> k_vrams_gib = {2, 4, 6, 8, 12, 16, 24, 48, 96};
+  constexpr std::array<std::size_t, 5> k_rams_gib = {8, 16, 32, 64, 128};
+
+  const m2::Config cfg = m2::Config::magi2_482b();
+  const std::size_t per_tok = m2::moe_scratch_bytes_per_token(cfg, true);
+  const std::size_t fixed_work = 768u * k_mib;
+  const std::size_t base_scratch = 1024u * k_mib;
+  const std::size_t upload_ws = 16u * k_mib;
+  const std::size_t staging_pin = 128u * k_mib;
+  const std::size_t pin_headroom = 512u * k_mib;
+  const std::size_t reuse_reserve = 256u * k_mib;
+  constexpr int k_rows = 30680;
+
+  // 482B-proportioned split-head piece table (~210 GiB across 420 pieces at 512 MiB max piece).
+  std::vector<std::size_t> piece_sizes(420u, 512u * k_mib);
+  std::vector<core::PieceSpec> piece_specs(piece_sizes.size());
+  for (std::size_t i = 0; i < piece_sizes.size(); ++i) piece_specs[i] = {piece_sizes[i], 0};
+
+  int cells_checked = 0;
+  int tight_stepdown_cells = 0;
+  for (int wddm = 0; wddm <= 1; ++wddm) {
+    const bool is_wddm = (wddm == 1);
+    for (std::size_t ram_g : k_rams_gib) {
+      const std::size_t ram_b = ram_g * k_gib;
+      const std::size_t pin_cap = is_wddm ? (ram_b * 7u / 16u) : (ram_b * 3u / 4u);
+      const os::HostBudget hb{
+          .total_bytes = ram_b,
+          .avail_bytes = ram_b - std::min(ram_b / 8u, 4u * k_gib),
+          .pin_free_bytes = pin_cap,
+          .allow_pin = true,
+          .budget_cap_bytes = 0u,
+      };
+      const core::Tier1Budget t1 = core::plan_tier1_budget(hb, reuse_reserve, pin_headroom);
+      check::require(t1.host_pin_budget_bytes <= pin_cap, "M6: tier1 budget must not exceed pin cap");
+
+      int prev_vram_count = -1;
+      for (std::size_t vram_g : k_vrams_gib) {
+        const std::size_t vram_b = vram_g * k_gib;
+        const std::size_t floor_b = vram::startup_floor_bytes(is_wddm, vram_b, vram_b);
+        const std::size_t usable_v = vram::usable_with_floor(vram_b, floor_b, 0u, 0u, 0u);
+
+        const std::size_t soft_cap = m2::derive_piece_soft_cap_bytes(usable_v, 2u * k_gib, 3);
+        std::vector<std::size_t> cell_pieces;
+        cell_pieces.reserve(piece_sizes.size());
+        std::size_t max_p = 0u;
+        for (std::size_t b : piece_sizes) {
+          const std::size_t p = std::min(b, std::max<std::size_t>(128u * k_mib, soft_cap));
+          cell_pieces.push_back(p);
+          max_p = std::max(max_p, p);
+        }
+
+        m2::VramPlanInput pin{};
+        pin.total_usable_bytes = usable_v;
+        pin.piece_bytes = cell_pieces;
+        pin.min_ring_slots = 3;
+        pin.ring_slot_bytes = max_p;
+        pin.upload_scratch_bytes = upload_ws;
+        pin.fixed_work_bytes = fixed_work;
+        pin.base_dit_scratch_bytes = base_scratch;
+        pin.total_rows = k_rows;
+        pin.moe_bytes_per_token = per_tok;
+        pin.allow_resident_weights = true;
+        const m2::VramPlan vp = m2::plan_vram(pin);
+
+        if (vp.fits) {
+          const std::size_t total_planned =
+              vram::sat_add(vram::sat_add(vp.weight_vram_target, fixed_work),
+                            vram::sat_add(vp.dit_scratch_bytes, vp.ring_bytes));
+          check::require(total_planned <= usable_v,
+                         "M6: planned VRAM must stay <= usable_vram across all 90 cells");
+          check::require(vp.moe_token_chunk >= m2::k_min_moe_token_chunk &&
+                             vp.moe_token_chunk <= m2::k_max_moe_token_chunk,
+                         "M6: moe_token_chunk out of bounds");
+          if (vram_g <= 6u && vp.moe_token_chunk < m2::k_stream_moe_chunk) ++tight_stepdown_cells;
+
+          std::vector<core::PieceSpec> cell_specs(cell_pieces.size());
+          for (std::size_t i = 0; i < cell_pieces.size(); ++i) cell_specs[i] = {cell_pieces[i], 0};
+          core::TierPlanInput ti{};
+          ti.vram_budget_bytes = vp.weight_vram_target;
+          ti.host_pin_budget_bytes = t1.host_pin_budget_bytes;
+          ti.staging_pin_reserve_bytes = staging_pin;
+          ti.order = core::PlacementOrder::interleaved;
+          const core::TierPlan tp = core::plan_tiers(cell_specs, ti);
+          check::require(tp.vram_bytes <= vp.weight_vram_target, "M6: Tier-0 VRAM must stay <= target");
+          check::require(tp.host_pinned_bytes <= t1.host_pin_budget_bytes, "M6: Tier-1 pin must stay <= budget");
+          if (tp.disk_count > 0 && tp.host_pinned_bytes > 0u) {
+            check::require(tp.host_pinned_bytes + staging_pin <= t1.host_pin_budget_bytes,
+                           "M6: Tier-1 + staging must fit inside pin budget when Tier-2 streams");
+          }
+          if (prev_vram_count >= 0 && vram_g >= 8u) {
+            check::require(tp.vram_count >= prev_vram_count,
+                           "M6: Tier-0 piece count must be monotonic in VRAM for fixed RAM/WDDM");
+          }
+          prev_vram_count = tp.vram_count;
+        }
+        ++cells_checked;
+      }
+    }
+  }
+  check::require(cells_checked == 90, "M6: expected exact 90 matrix cells (9 VRAM x 5 RAM x 2 WDDM)");
+  check::require(tight_stepdown_cells > 0, "M6: tight 4-6 GiB cells must exercise MoE chunk step-down below 4096");
+
+  // Monotonicity in RAM for fixed VRAM (24 GiB) & WDDM=0.
+  std::size_t prev_pin = 0u;
+  for (std::size_t ram_g : k_rams_gib) {
+    const std::size_t ram_b = ram_g * k_gib;
+    const os::HostBudget hb{
+        .total_bytes = ram_b,
+        .avail_bytes = ram_b - 4u * k_gib,
+        .pin_free_bytes = ram_b * 3u / 4u,
+        .allow_pin = true,
+        .budget_cap_bytes = 0u,
+    };
+    const core::Tier1Budget t1 = core::plan_tier1_budget(hb, reuse_reserve, pin_headroom);
+    core::TierPlanInput ti{};
+    ti.vram_budget_bytes = 16u * k_gib;
+    ti.host_pin_budget_bytes = t1.host_pin_budget_bytes;
+    ti.staging_pin_reserve_bytes = staging_pin;
+    ti.order = core::PlacementOrder::interleaved;
+    const core::TierPlan tp = core::plan_tiers(piece_specs, ti);
+    check::require(tp.host_pinned_bytes >= prev_pin, "M6: Tier-1 pinned bytes must be monotonic in RAM");
+    prev_pin = tp.host_pinned_bytes;
+  }
+
+  std::printf("PASS magi2_host_spec: M6 90-cell VRAM x RAM x WDDM matrix ok (tight_stepdowns=%d)\n",
+              tight_stepdown_cells);
+}
+
 }  // namespace
 
 int main() {
@@ -2836,5 +2975,6 @@ int main() {
     test_pick_moe_token_chunk();
     test_resume_validation_and_hessian_dir_guard(tmp.dir);
     test_issue_675_regressions(tmp.dir);
+    test_vram_ram_pin_matrix();
   });
 }

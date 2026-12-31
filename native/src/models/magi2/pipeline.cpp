@@ -1,7 +1,6 @@
 #include "models/magi2/pipeline.h"
 
 #include "core/arena.h"
-#include "core/blas.h"
 #include "core/capacity.h"
 #include "core/check.h"
 #include "core/checked.h"
@@ -555,21 +554,23 @@ void encode_audio_refs(const ExtractedRefs& refs, const Config& cfg, const fs::p
   }
 }
 
-std::size_t wan_encode_bytes(std::size_t weight_bytes, int frames, int height, int width,
+std::size_t wan_encode_bytes(const fs::path& vae_path, int frames, int height, int width,
                              std::size_t lat_elems) noexcept {
-  const std::size_t f = static_cast<std::size_t>(std::max(1, frames));
-  const std::size_t h = static_cast<std::size_t>(std::max(1, height));
-  const std::size_t w = static_cast<std::size_t>(std::max(1, width));
-  const std::size_t rgb_b = f * 3u * h * w * sizeof(float);
+  const int f = std::max(1, frames);
+  const int h = std::max(wan_vae::k_spatial_ratio, height);
+  const int w = std::max(wan_vae::k_spatial_ratio, width);
+  const std::size_t rgb_b = static_cast<std::size_t>(f) * 3u * static_cast<std::size_t>(h) *
+                            static_cast<std::size_t>(w) * sizeof(float);
   const std::size_t lat_b = lat_elems * sizeof(float);
-  const std::size_t th = std::min<std::size_t>(h, 128u);
-  const std::size_t tw = std::min<std::size_t>(w, 128u);
-  const std::size_t patch_px = std::max<std::size_t>(1u, (th * tw) / 4u);
-  const std::size_t chunk_t = std::min<std::size_t>(f, static_cast<std::size_t>(wan_vae::k_temporal_ratio));
-  const std::size_t enc_c = static_cast<std::size_t>(wan_vae::Config{}.enc_dim);
-  const std::size_t min_ws = vram::sat_add(patch_px * chunk_t * enc_c * sizeof(__nv_bfloat16) * 8u,
-                                           core::k_default_blas_workspace_bytes);
-  return vram::sat_add(vram::sat_add(weight_bytes, min_ws), vram::sat_add(rgb_b, lat_b));
+  wan_vae::Config vcfg{};
+  if (!vae_path.empty()) {
+    try {
+      vcfg = wan_vae::Config::load(Safetensors(vae_path));
+    } catch (...) {
+    }
+  }
+  const std::size_t vae_vram = wan_vae::Encoder::estimate_vram_bytes(vcfg, f, h, w, f == 1, 128);
+  return vram::sat_add(vae_vram, vram::sat_add(rgb_b, lat_b));
 }
 
 class Magi2Pipeline final : public engine::Pipeline {
@@ -608,8 +609,8 @@ class Magi2Pipeline final : public engine::Pipeline {
   void set_progress_tracker(engine::ProgressBands* tracker) noexcept override { progress_bands_ = tracker; }
 
   std::size_t vram_mapped_bytes() const noexcept override {
-    std::size_t total =
-        dit_.vram_bytes() + step_arena_.capacity() + sampler_arena_.capacity() + codec_arena_.capacity();
+    std::size_t total = dit_.vram_bytes() + step_arena_.capacity() + sampler_arena_.capacity() +
+                        codec_arena_.capacity() + plan::vram_bytes(plan_resources_);
     if (text_enc_) total += text_enc_->vram_bytes();
     if (turbo_vae_) total += turbo_vae_->vram_bytes();
     if (audio_vae_) total += audio_vae_->vram_bytes();
@@ -618,12 +619,12 @@ class Magi2Pipeline final : public engine::Pipeline {
 
   engine::ResidencyStatus residency_status() const noexcept override {
     engine::ResidencyStatus st{};
+    st.host_resident_bytes = plan::host_bytes(plan_resources_);
     if (!dit_.is_loaded()) return st;
     const PieceSummary ps = dit_.weights().summary();
-    st.host_resident_bytes = ps.tier1_bytes;
+    st.host_resident_bytes += ps.tier1_bytes;
     if (const PinnedUploader* up = dit_.weights().uploader()) st.host_resident_bytes += up->pinned_bytes();
-    if (plan_resources_.cache) st.host_resident_bytes += plan_resources_.cache->host_bytes();
-    st.spill_bytes = ps.tier2_bytes;
+    st.spill_bytes = 0u;
     if (ps.tier1_partial_pin) st.degraded_reason = "magi2_tier1_partial_pin";
     return st;
   }
@@ -745,6 +746,7 @@ class Magi2Pipeline final : public engine::Pipeline {
           plan.device != device_ || plan.budget_cfg.vram_cap_bytes != budget_cfg_.vram_cap_bytes) {
         if (text_enc_) text_enc_->evict();
         text_enc_.reset();
+        text_pin_bytes_ = 0u;
       }
       dit_.set_cuda_graph(plan.cuda_graph);
       dit_.set_cancel_flag(cancel_flag_);
@@ -1023,8 +1025,7 @@ class Magi2Pipeline final : public engine::Pipeline {
             static_cast<std::size_t>(cfg_.video_in_channels) * static_cast<std::size_t>(lat_h) *
             static_cast<std::size_t>(lat_w);
         ensure_phase_budget(gpu::Phase::encode,
-                            wan_encode_bytes(checkpoint_file_bytes(extras_.video_vae), 1, req.height, req.width,
-                                             lat1_elems),
+                            wan_encode_bytes(extras_.video_vae, 1, req.height, req.width, lat1_elems),
                             PinnedUploader::staging_pin_bytes(), stream);
         CondVideoRequest sub_cvr{};
         sub_cvr.extras = &extras_;
@@ -1087,8 +1088,7 @@ class Magi2Pipeline final : public engine::Pipeline {
                                    ? (1 + std::max(0, lat_t - 1) * k_vae_temporal_stride)
                                    : 1;
         ensure_phase_budget(gpu::Phase::encode,
-                            wan_encode_bytes(checkpoint_file_bytes(extras_.video_vae), enc_frames, req.height,
-                                             req.width, vid_elems),
+                            wan_encode_bytes(extras_.video_vae, enc_frames, req.height, req.width, vid_elems),
                             PinnedUploader::staging_pin_bytes(), stream);
         CondVideoRequest cvr{};
         cvr.extras = &extras_;
@@ -2126,7 +2126,12 @@ class Magi2Pipeline final : public engine::Pipeline {
   }
 
   void ensure_phase_budget(gpu::Phase phase, std::size_t need_vram, std::size_t need_host_pin, cudaStream_t stream) {
-    if (!dit_.is_loaded() && !text_enc_ && step_arena_.capacity() == 0u && sampler_arena_.capacity() == 0u) return;
+    const std::size_t plan_v = plan::vram_bytes(plan_resources_);
+    const std::size_t plan_pin = plan::host_bytes(plan_resources_);
+    if (!dit_.is_loaded() && !text_enc_ && step_arena_.capacity() == 0u && sampler_arena_.capacity() == 0u &&
+        plan_v == 0u && plan_pin == 0u) {
+      return;
+    }
     const std::size_t all_owned_vram = vram_mapped_bytes();
     const std::size_t floor_v = vram::steady_floor_bytes(profile_.facts.is_wddm, profile_.facts.vram);
     const std::size_t usable_v = vram::usable_bytes(device_, all_owned_vram, budget_cfg_.vram_cap_bytes, 0);
@@ -2145,13 +2150,12 @@ class Magi2Pipeline final : public engine::Pipeline {
     });
 
     const std::size_t dit_scratch_v =
-        dit_.phase_scratch_bytes() + step_arena_.capacity() + sampler_arena_.capacity();
+        dit_.phase_scratch_bytes() + step_arena_.capacity() + sampler_arena_.capacity() + plan_v;
     const std::size_t ra_pin =
         (dit_.is_loaded() && dit_.weights().uploader()) ? dit_.weights().uploader()->ra_pin_bytes() : 0u;
     const std::size_t stage_pin =
         (dit_.is_loaded() && dit_.weights().uploader()) ? dit_.weights().uploader()->stage_pin_bytes() : 0u;
-    const std::size_t dit_scratch_pin =
-        (plan_resources_.cache ? plan_resources_.cache->host_bytes() : 0u) + ra_pin;
+    const std::size_t dit_scratch_pin = plan_pin + ra_pin;
     const std::size_t dit_weights_v =
         dit_.is_loaded() ? vram::sat_sub(dit_.vram_bytes(), dit_.phase_scratch_bytes()) : 0u;
     const std::size_t dit_weights_pin =
@@ -2192,7 +2196,19 @@ class Magi2Pipeline final : public engine::Pipeline {
   void ensure_text_budget(cudaStream_t stream) {
     const std::size_t qwen_file_b = checkpoint_file_bytes(text_encoder_path_);
     const std::size_t qwen_vram = (text_enc_ && text_enc_->vram_bytes() > 0u) ? 0u : qwen_file_b;
-    const std::size_t qwen_pin = std::max(PinnedUploader::staging_pin_bytes(), qwen_file_b / 32u);
+    std::size_t qwen_pin = PinnedUploader::staging_pin_bytes();
+    if (text_enc_) {
+      qwen_pin = text_enc_->pin_bytes();
+    } else {
+      if (text_pin_bytes_ == 0u && !text_encoder_path_.empty()) {
+        try {
+          text_pin_bytes_ = qwen35::Encoder::estimate_pin_bytes(text_encoder_path_);
+        } catch (...) {
+          text_pin_bytes_ = PinnedUploader::staging_pin_bytes();
+        }
+      }
+      if (text_pin_bytes_ > 0u) qwen_pin = text_pin_bytes_;
+    }
     ensure_phase_budget(gpu::Phase::encode, qwen_vram, qwen_pin, stream);
   }
 
@@ -2513,6 +2529,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       text_enc_->evict();
       text_enc_.reset();
     }
+    text_pin_bytes_ = 0u;
     if (turbo_vae_) {
       try { turbo_vae_->free_vram(stream); } catch (...) {}
       turbo_vae_.reset();
@@ -2566,6 +2583,7 @@ class Magi2Pipeline final : public engine::Pipeline {
   ModalityPerm cached_mperm_{};
   std::vector<RopeCoord> cached_coords_;
   std::unique_ptr<qwen35::Encoder> text_enc_;
+  std::size_t text_pin_bytes_ = 0;
   std::unique_ptr<tela::magi2::TurboVAED> turbo_vae_;
   std::unique_ptr<tela::magi2::AudioVae> audio_vae_;
   const std::atomic<bool>* cancel_flag_ = nullptr;

@@ -328,19 +328,30 @@ inline VramPlan plan_vram(const VramPlanInput& in) {
     }
   }
 
+  const int min_s = std::clamp(in.min_ring_slots, 1, n_pieces);
+  const int plus_s = std::min(min_s + 1, n_pieces);
+  const std::size_t ring_min = ring_arena_bytes(min_s, slot_bytes, in.upload_scratch_bytes, align);
+
+  int stream_chunk = k_min_moe_token_chunk;
+  if (in.allow_resident_weights) {
+    const int pref = std::clamp(in.total_rows, k_min_moe_token_chunk, k_stream_moe_chunk);
+    const int pref_aligned = std::max(k_min_moe_token_chunk, (pref / k_moe_token_chunk_align) * k_moe_token_chunk_align);
+    const std::size_t avail_for_stream =
+        vram::sat_sub(in.total_usable_bytes, vram::sat_add(in.fixed_work_bytes, ring_min));
+    stream_chunk = std::min(pref_aligned, pick_chunk_fitting(avail_for_stream));
+  }
+  const std::size_t stream_scratch = dit_scratch(stream_chunk);
+
   std::array<vram::Option, 2> options{};
   std::array<int, 2> opt_slots{};
   std::array<std::size_t, 2> opt_ring{};
   std::size_t n_opts = 0;
 
-  const int min_s = std::clamp(in.min_ring_slots, 1, n_pieces);
-  const int plus_s = std::min(min_s + 1, n_pieces);
-
   if (plus_s > min_s) {
     const std::size_t ring_plus = ring_arena_bytes(plus_s, slot_bytes, in.upload_scratch_bytes, align);
     options[n_opts] = vram::Option{
         .fixed_bytes = in.fixed_work_bytes,
-        .workspace_bytes = min_scratch,
+        .workspace_bytes = stream_scratch,
         .ring_bytes = ring_plus,
         .extra_ms = 0.0,
         .non_overlap_ms = 0.0,
@@ -351,10 +362,9 @@ inline VramPlan plan_vram(const VramPlanInput& in) {
     ++n_opts;
   }
 
-  const std::size_t ring_min = ring_arena_bytes(min_s, slot_bytes, in.upload_scratch_bytes, align);
   options[n_opts] = vram::Option{
       .fixed_bytes = in.fixed_work_bytes,
-      .workspace_bytes = min_scratch,
+      .workspace_bytes = stream_scratch,
       .ring_bytes = ring_min,
       .extra_ms = 50.0,
       .non_overlap_ms = 0.0,
@@ -400,9 +410,9 @@ inline VramPlan plan_vram(const VramPlanInput& in) {
   out.ring_slots = opt_slots[idx];
   out.ring_bytes = opt_ring[idx];
   if (in.allow_resident_weights) {
-    out.moe_token_chunk = k_min_moe_token_chunk;
-    out.dit_scratch_bytes = min_scratch;
-    const std::size_t non_weight = vram::sat_add(vram::sat_add(in.fixed_work_bytes, min_scratch), out.ring_bytes);
+    out.moe_token_chunk = stream_chunk;
+    out.dit_scratch_bytes = stream_scratch;
+    const std::size_t non_weight = vram::sat_add(vram::sat_add(in.fixed_work_bytes, stream_scratch), out.ring_bytes);
     out.weight_vram_target = vram::sat_sub(in.total_usable_bytes, non_weight);
     out.peak_bytes = vram::sat_add(non_weight, std::min(out.weight_vram_target, total_piece_bytes));
   } else {

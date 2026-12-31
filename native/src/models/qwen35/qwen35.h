@@ -155,6 +155,9 @@ class Encoder {
   void set_vram_budget(std::size_t bytes);  // dead-wiring-ok: Wave M1 public encoder API
   void evict() noexcept;  // dead-wiring-ok: Wave M1 public encoder API
   std::size_t vram_bytes() const noexcept;  // dead-wiring-ok: Wave M1 public encoder API
+  std::size_t pin_bytes() const noexcept;
+  static std::size_t estimate_pin_bytes(const std::filesystem::path& checkpoint,
+                                        const std::filesystem::path& config_json = {});
 
  private:
   struct Impl;

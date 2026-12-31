@@ -21,6 +21,7 @@
 #include "models/magi2/pipeline.h"
 #include "models/magi2/sampling.h"
 #include "models/magi2/schedule.h"
+#include "plan/cache.h"
 #include "models/magi2/turbo_vaed.h"
 #include "models/magi2/vram_plan.h"
 
@@ -1337,8 +1338,10 @@ void test_scenario13_to_16_ssot_vram_lifecycle(const fs::path& base_ckpt, const 
     require(pipe->vram_mapped_bytes() == 0u,
             "serve cold configure must prepare layout only (0 VRAM until first render)");
 
+    const std::string prompt_r1 = "serve tight vram cycle r1 " + parse::utf8_from_path(scratch);
+    const std::string prompt_r2 = "serve tight vram cycle r2 " + parse::utf8_from_path(scratch);
     tela_inputs in{};
-    in.prompt = "serve tight vram encode sample decode cycle";
+    in.prompt = prompt_r1.c_str();
     in.width = 64;
     in.height = 64;
     in.seed = 101;
@@ -1357,7 +1360,7 @@ void test_scenario13_to_16_ssot_vram_lifecycle(const fs::path& base_ckpt, const 
     require(post_r1_vram < r1_peak, "RAII RenderScratchGuard must drop VRAM below render #1 peak");
     {
       perf::RunScope scope;
-      in.prompt = "serve tight vram distinct second prompt forcing encode phase";
+      in.prompt = prompt_r2.c_str();
       in.seed = 102;
       const engine::RenderResult r2 = pipe->render(in, stream, nullptr, nullptr);
       require(!r2.frames.empty() && !r2.audio.empty(), "serve tight render #2 must produce decoded frames + audio");
@@ -1482,8 +1485,8 @@ void test_scenario13_to_16_ssot_vram_lifecycle(const fs::path& base_ckpt, const 
     in.height = 64;
     in.seed = 303;
     (void)pipe->render(in, stream, nullptr, nullptr);
-    require(pipe->residency_status().host_resident_bytes > 0u,
-            "--vram-budget 0 stream-only render must realize Tier-1 weights before POST /free");
+    require(pipe->residency_status().host_resident_bytes > 0u && pipe->residency_status().spill_bytes == 0u,
+            "--vram-budget 0 stream-only render must realize Tier-1 weights with 0 writable spill_bytes");
     pipe->free_vram(stream);
     require(pipe->vram_mapped_bytes() == 0u && pipe->residency_status().host_resident_bytes == 0u &&
                 Pinned::total_pinned_bytes() == pin_before,
@@ -1600,6 +1603,37 @@ void test_scenario13_to_16_ssot_vram_lifecycle(const fs::path& base_ckpt, const 
       require(bw.summary().vram_bytes <= expected_usable,
               "DitWeights::load must clamp Tier-0 VRAM by vram::usable_bytes(dev, 0, vram_cap_bytes, 0)");
       bw.release_all();
+    }
+
+    // plan::host_bytes / plan::vram_bytes must account for ReuseCache, AdaptiveBoundary, and ReblockCache.
+    {
+      plan::Settings ps{};
+      ps.variant = plan::Variant::spark;
+      ps.min_rows = 128;
+      ps.reblock_reuse = true;
+      ps.reuse_blocks = 4;
+      ps.reuse_adaptive = true;
+      plan::Resources res = plan::open(ps);
+      plan::Layout lay{};
+      lay.rows = 1536;
+      lay.reusable_begin = 1152;
+      lay.segments = {{0, 1152, true}, {1152, 1536, false}};
+      lay.engine_row.resize(1536);
+      for (int i = 0; i < 1536; ++i) lay.engine_row[static_cast<std::size_t>(i)] = i;
+      const plan::ModelDims dims{6, 8, 128, 512, 4, 512};
+      Arena st_arena;
+      st_arena.resize(plan::state_bytes(ps, lay, dims));
+      plan::begin(ps, lay, dims, res, st_arena.at(0), stream, true);
+      require(res.adaptive_boundaries != nullptr && res.reblock_cache != nullptr,
+              "plan::begin must allocate AdaptiveBoundary and ReblockCache");
+      require(plan::host_bytes(res) > res.cache->host_bytes(),
+              "plan::host_bytes must include AdaptiveBoundary and ReblockCache pinned host buffers");
+      require(plan::vram_bytes(res) > 0u,
+              "plan::vram_bytes must include ReblockCache device staging arena");
+      plan::release_caches(res);
+      require(plan::host_bytes(res) == 0u && plan::vram_bytes(res) == 0u,
+              "plan::release_caches must zero all plan host & VRAM accounting");
+      plan::close(res);
     }
 
     // TeaCache step-cache pinned RAM overhead must stay < 4 KiB (256 B scalar buffer, zero 128 MiB PinnedUploader).

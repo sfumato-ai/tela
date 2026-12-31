@@ -51,6 +51,8 @@ Resources open(const Settings& settings);
 void close(Resources& resources);
 void release_caches(Resources& resources);
 void sync(const Resources& resources);
+std::size_t host_bytes(const Resources& resources) noexcept;
+std::size_t vram_bytes(const Resources& resources) noexcept;
 
 int reusable_begin(const plan::Layout& layout);
 

@@ -97,8 +97,9 @@ struct Config {
                      const std::filesystem::path& config_json_override = {});
 };
 
-inline constexpr int k_moe_token_chunk_align = 4096;
+inline constexpr int k_moe_token_chunk_align = 1024;
 inline constexpr int k_min_moe_token_chunk = k_moe_token_chunk_align;
+inline constexpr int k_stream_moe_chunk = 4096;
 inline constexpr int k_max_moe_token_chunk = 32768;
 inline constexpr std::size_t k_moe_tile_args_bytes = 16u;
 

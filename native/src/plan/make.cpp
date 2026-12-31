@@ -24,6 +24,10 @@ struct AdaptiveBoundary {
   std::unique_ptr<Pinned> h_step1, h_step2;
   std::size_t bytes = 0;
 
+  std::size_t host_bytes() const noexcept {
+    return (h_step1 ? h_step1->size() : 0u) + (h_step2 ? h_step2->size() : 0u);
+  }
+
   void release() noexcept {
     h_step1.reset();
     h_step2.reset();
@@ -282,6 +286,18 @@ void release_caches(Resources& resources) {
 void sync(const Resources& resources) {
   if (resources.cache) resources.cache->sync();
   if (resources.reblock_cache) resources.reblock_cache->sync();
+}
+
+std::size_t host_bytes(const Resources& resources) noexcept {
+  std::size_t total = 0;
+  if (resources.cache) total += resources.cache->host_bytes();
+  if (resources.adaptive_boundaries) total += resources.adaptive_boundaries->host_bytes();
+  if (resources.reblock_cache) total += resources.reblock_cache->host_bytes();
+  return total;
+}
+
+std::size_t vram_bytes(const Resources& resources) noexcept {
+  return resources.reblock_cache ? resources.reblock_cache->vram_bytes() : 0u;
 }
 
 std::size_t state_bytes(const Settings& settings, const plan::Layout& layout, const ModelDims& dims) {

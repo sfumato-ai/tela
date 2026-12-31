@@ -880,17 +880,24 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
     if (scratch_ok && ring_ok) return;
 
     const std::size_t owned_ws = scratch_arena_.capacity() + ring_arena_.capacity();
+    std::vector<std::size_t> streamed_bytes;
+    if (streamed) {
+      streamed_bytes.reserve(sp.copies.size());
+      for (int p = 0; p < weights_.piece_count(); ++p) {
+        if (weights_.stream_index(p) >= 0) streamed_bytes.push_back(weights_.piece_bytes(p));
+      }
+    }
+    const std::size_t pending_perm = vram::sat_sub(
+        planned_perm_bytes(total_rows, spark_enabled, reuse_tail_rows > 0),
+        spark_perm_arena_.capacity() + active_perm_arena_.capacity());
     VramPlanInput pin{};
     pin.total_usable_bytes = vram::usable_bytes(device_, owned_ws, weights_.options().budget.vram_cap_bytes, 0);
-    pin.piece_bytes = streamed
-                          ? weights_.piece_bytes_table().first(
-                                std::min(sp.copies.size(), weights_.piece_bytes_table().size()))
-                          : std::span<const std::size_t>{};
+    pin.piece_bytes = streamed_bytes;
     pin.piece_align_bytes = k_align;
     pin.min_ring_slots = streamed ? min_slots : 0;
     pin.ring_slot_bytes = streamed ? sp.slot_bytes : 0u;
     pin.upload_scratch_bytes = streamed ? post_b : 0u;
-    pin.fixed_work_bytes = 0u;
+    pin.fixed_work_bytes = pending_perm;
     pin.base_dit_scratch_bytes =
         base_scratch_bytes(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
     pin.total_rows = total_rows;

@@ -486,6 +486,13 @@ std::span<CacheSlot> StreamState::tile_slots(int tile_idx) {
 
 namespace detail {
 
+std::size_t measure_encoder(const Config& cfg, EncoderWeights& out) {
+  WeightPacker p{};
+  p.bump = Bump::measure();
+  walk_encoder(p, cfg, out);
+  return p.bump.bytes();
+}
+
 void load_encoder_weights(const Safetensors& st, const Config& cfg, Arena& arena, EncoderWeights& out,
                           cudaStream_t stream) {
   TELA_CHECK(cfg.has_encoder, "wan_vae: checkpoint does not contain encoder weights");

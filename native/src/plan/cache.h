@@ -88,6 +88,7 @@ class ReblockCache {
   void store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute);
   void load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute);
   std::size_t host_bytes() const noexcept { return pinned_ ? pinned_->size() : 0; }
+  std::size_t vram_bytes() const noexcept { return dev_stage_.capacity(); }
   int device() const noexcept { return device_; }
   void sync() const;
   void release() noexcept;

@@ -281,6 +281,15 @@ bool Encoder::is_loaded() const noexcept { return impl_ && impl_->loaded; }
 std::size_t Encoder::vram_bytes() const noexcept { return impl_ ? impl_->weights_arena.capacity() : 0u; }
 const Config& Encoder::config() const noexcept { return impl_->cfg; }
 
+std::size_t Encoder::estimate_vram_bytes(const Config& cfg, int frames, int height, int width, bool stateless_frame,
+                                         int tile_px) {
+  detail::EncoderWeights w{};
+  const std::size_t w_bytes = detail::measure_encoder(cfg, w);
+  nn::Ctx m = nn::Ctx::measure();
+  encode_impl(m, cfg, w, 0, nullptr, frames, height, width, nullptr, nullptr, stateless_frame, tile_px, nullptr);
+  return vram::sat_add(w_bytes, m.total_bytes());
+}
+
 int Encoder::pick_tile_px(int frames, int height, int width, bool has_external_state,
                           std::optional<std::size_t> avail_scratch_bytes) const {
   TELA_CHECK(is_loaded(), "wan_vae::Encoder: weights not loaded");

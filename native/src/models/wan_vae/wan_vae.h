@@ -204,6 +204,7 @@ struct TileGrid {
   bool tiled = false;
 };
 
+std::size_t measure_encoder(const Config& cfg, EncoderWeights& out);
 void load_encoder_weights(const Safetensors& st, const Config& cfg, Arena& arena, EncoderWeights& out,
                           cudaStream_t stream);
 void load_decoder_weights(const Safetensors& st, const Config& cfg, Arena& arena, DecoderWeights& out,
@@ -256,6 +257,9 @@ class Encoder {
   bool is_loaded() const noexcept;
   std::size_t vram_bytes() const noexcept;
   const Config& config() const noexcept;
+
+  static std::size_t estimate_vram_bytes(const Config& cfg, int frames, int height, int width,
+                                         bool stateless_frame = false, int tile_px = 128);
 
   int pick_tile_px(int frames, int height, int width, bool has_external_state = false,
                    std::optional<std::size_t> avail_scratch_bytes = std::nullopt) const;
