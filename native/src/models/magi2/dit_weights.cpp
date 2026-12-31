@@ -1645,13 +1645,42 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
 
   if (plan_.disk_count > 0 && !uploader_pinned_first) {
     if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("magi2_tier2_stream");
-    while (!uploader_->prepare_gpu() && !tier1_slabs_.empty()) {
-      tier1_slabs_.pop_back();
-      if (core::spill_tier1_from_slab(plan_, tier1_slabs_.size())) {
-        tier1_partial_pin_ = true;
-        perf::state().note("magi2_tier1_partial_pin", "tier1_slab_pin_exhausted");
+    if (tier1_slabs_.size() > 1u) {
+      const std::size_t min_ring = PinnedUploader::staging_pin_bytes(PinnedUploader::k_min_slot_bytes, 2);
+      const os::HostBudget hb_now = cuda::probe_host_budget(opts_.device);
+      const std::size_t ram_pin_head = vram::sat_sub(hb_now.avail_bytes, os::host_pin_headroom_bytes());
+      std::size_t free_pin = hb_now.allow_pin ? std::min(hb_now.pin_free_bytes, ram_pin_head) : 0u;
+      if (const auto pin_lim = cuda::memory_ledger().inspect({admission::ResourceKind::pin, 0})) {
+        const auto& acc = pin_lim->account;
+        const std::size_t phys_free = vram::sat_sub(
+            vram::sat_sub(vram::sat_add(acc.free_bytes, acc.returned_bytes),
+                          vram::sat_add(acc.charged_bytes, acc.pending_bytes)),
+            acc.floor_bytes);
+        free_pin = std::min(free_pin, phys_free);
+        if (acc.cap_bytes.has_value()) {
+          free_pin =
+              std::min(free_pin, vram::sat_sub(*acc.cap_bytes, vram::sat_add(acc.owned_bytes, acc.pending_owned_bytes)));
+        }
+      }
+      if (free_pin < min_ring) {
+        const std::size_t need = min_ring - free_pin;
+        std::size_t reclaim = 0u;
+        std::size_t pop_count = 0u;
+        while (reclaim < need && pop_count + 1u < tier1_slabs_.size()) {
+          reclaim = vram::sat_add(reclaim, tier1_slabs_[tier1_slabs_.size() - 1u - pop_count]->pinned_bytes());
+          ++pop_count;
+        }
+        if (reclaim >= need && pop_count > 0u) {
+          const std::size_t keep = tier1_slabs_.size() - pop_count;
+          tier1_slabs_.resize(keep);
+          if (core::spill_tier1_from_slab(plan_, keep) && !tier1_partial_pin_) {
+            tier1_partial_pin_ = true;
+            perf::state().note("magi2_tier1_partial_pin", "tier1_slab_pin_exhausted");
+          }
+        }
       }
     }
+    (void)uploader_->prepare_gpu();
   }
 
   for (std::size_t i = 0; i < pieces.size(); ++i) {

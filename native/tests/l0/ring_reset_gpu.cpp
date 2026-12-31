@@ -111,20 +111,26 @@ void test_ring_reset_with_pinned_uploader_and_error(cudaStream_t stream) {
   bad_pieces.copies = {
       {Copy{host->data(), 0, k_slot_bytes, nullptr}},
       {Copy{host->data() + k_slot_bytes, 0, k_slot_bytes, nullptr}},
-      {Copy{nullptr, 0, k_slot_bytes, nullptr}},
+      {Copy{host->data() + 2 * k_slot_bytes, 0, k_slot_bytes, nullptr}},
   };
+  struct FailPiece2 final : RingPostUpload {
+    void run(int piece, std::byte*, std::size_t, std::byte*, std::size_t, cudaStream_t) const override {
+      if (piece == 2) throw std::runtime_error("injected feeder upload failure");
+    }
+  };
+  const FailPiece2 fail_p2{};
   {
-    Ring ring(bad_pieces, k_slots, dev.get(), stream, &uploader);
+    Ring ring(bad_pieces, k_slots, dev.get(), stream, &uploader, &fail_p2);
     ring.prefetch();
     {
       auto g0 = ring.lease(0);
       g0.release();
     }
     const std::string err_acq = error_of([&] { (void)ring.acquire(2); });
-    require(err_acq.find("null host copy pointer") != std::string::npos,
+    require(err_acq.find("injected feeder upload failure") != std::string::npos,
             "acquire surfaced feeder upload exception");
     const std::string err_reset = error_of([&] { ring.reset(stream); });
-    require(err_reset.find("null host copy pointer") != std::string::npos &&
+    require(err_reset.find("injected feeder upload failure") != std::string::npos &&
                 err_reset.find("previous pass not fully released") == std::string::npos,
             "Ring::reset surfaced real feeder upload error instead of masking with logic_error");
   }

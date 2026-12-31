@@ -38,17 +38,23 @@ void test_non_feeder_mid_piece0_unwind_drains_copy_stream() {
     pieces.slot_bytes = k_slot_bytes;
     pieces.copies.push_back({
         Copy{host.data(), 0, k_slot_bytes / 2},
-        Copy{nullptr, k_slot_bytes / 2, 64},
+        Copy{host.data() + k_slot_bytes / 2, k_slot_bytes / 2, 64},
     });
+    struct FailPiece0 final : tela::RingPostUpload {
+      void run(int piece, std::byte*, std::size_t, std::byte*, std::size_t, cudaStream_t) const override {
+        if (piece == 0) throw std::runtime_error("injected mid-piece0 failure");
+      }
+    };
+    const FailPiece0 fail_p0{};
 
-    Ring ring(pieces, 2, dev_ptr, stream);
+    Ring ring(pieces, 2, dev_ptr, stream, nullptr, &fail_p0);
     bool threw = false;
     try {
       (void)ring.acquire(0);
-    } catch (const std::invalid_argument&) {
+    } catch (const std::runtime_error&) {
       threw = true;
     }
-    require(threw, "copy 1 with null host ptr must throw mid-upload_piece(0)");
+    require(threw, "post-upload throw must unwind mid-upload_piece(0) and drain copy stream");
   }
   CUDA_CHECK(cudaStreamSynchronize(stream));
 }
