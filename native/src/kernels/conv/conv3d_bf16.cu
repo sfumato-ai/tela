@@ -565,7 +565,20 @@ void conv3d_bf16(const Conv3dParams& p, cudaStream_t stream) {
       if (p.c_out % 160 == 0 && total_m >= 16384 && smem_optin >= 4 * (128 + 160) * 32 * int(sizeof(__nv_bfloat16))) {
         launch_implicit_gemm<128, 160, 32, 2, 4, 4, 1, k_up>(p, stream);
       } else if (p.c_out % 128 == 0 && total_m >= 16384 && smem_optin >= 4 * (128 + 128) * 32 * int(sizeof(__nv_bfloat16))) {
-        launch_implicit_gemm<128, 128, 32, 2, 4, 4, 1, k_up>(p, stream);
+        const int sms = std::max(1, kernels::device_sm_count());
+        const int hw = p.h_out * p.w_out;
+        const int c128 = ((hw + 127) / 128) * p.frames * (p.c_out / 128);
+        const int w128 = ((c128 + sms - 1) / sms) * sms;
+        const int c64 = ((hw + 63) / 64) * p.frames * (p.c_out / 64);
+        const int wave64 = sms * 3;
+        const int w64 = ((c64 + wave64 - 1) / wave64) * wave64;
+        // Avoid severe 1-CTA/SM wave-tail stalls on high-SM GPUs (e.g. 256 CTAs on 188 SMs = 68% wave eff).
+        if (c128 < sms * 2 && std::int64_t(c128) * 100 < std::int64_t(w128) * 78 &&
+            std::int64_t(c64) * w128 > std::int64_t(c128) * w64) {
+          launch_implicit_gemm<64, 64, 32, 2, 2, 4, 2, k_up>(p, stream);
+        } else {
+          launch_implicit_gemm<128, 128, 32, 2, 4, 4, 1, k_up>(p, stream);
+        }
       } else if ((p.c_out % 128 == 0 || p.c_out % 160 == 0) && total_m >= 4096) {
         bool pick_160 = (p.c_out % 160 == 0) && (p.c_out % 128 != 0);
         if (p.c_out % 160 == 0 && p.c_out % 128 == 0) {

@@ -17,6 +17,7 @@ namespace {
 constexpr int k_block = 256;
 constexpr int k_warps = k_block / 32;
 
+using kernels::FastDiv;
 using kernels::is_aligned16;
 
 __global__ void __launch_bounds__(k_block)
@@ -106,6 +107,88 @@ add_bias_scalar_kernel(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __res
   if (idx >= total) return;
   const int c = static_cast<int>(idx % std::size_t(cols));
   x[idx] = from_f32<__nv_bfloat16>(to_f32(x[idx]) + to_f32(bias[c]));
+}
+
+template <int SubWarp>
+__global__ void __launch_bounds__(k_block)
+qk_norm_rope_neox_vec8_kernel(uint4* __restrict__ x, const float4* __restrict__ norm_w, std::size_t total_slots,
+                              FastDiv fd_heads, int head_vecs, int h_lanes, float inv_head_dim, float eps,
+                              float neg_2_log2_theta_over_d, int pos0, const std::int32_t* __restrict__ pos_t,
+                              const std::int32_t* __restrict__ pos_h, const std::int32_t* __restrict__ pos_w,
+                              int h_lim, int w_lim) {
+  static_assert(SubWarp == 8 || SubWarp == 16 || SubWarp == 32);
+  constexpr int k_rows_per_block = k_block / SubWarp;
+  const int sub_lane = int(threadIdx.x) & (SubWarp - 1);
+  const int sub_id = int(threadIdx.x) / SubWarp;
+  const std::size_t slot = std::size_t(blockIdx.x) * std::size_t(k_rows_per_block) + std::size_t(sub_id);
+  const bool valid = slot < total_slots;
+  const bool active = valid && (sub_lane < head_vecs);
+
+  uint4* row_v = valid ? (x + slot * std::size_t(head_vecs)) : nullptr;
+  float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float sum_sq = 0.0f;
+  if (active) {
+    kernels::unpack_bf16x8(row_v[sub_lane], v);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) sum_sq = fmaf(v[k], v[k], sum_sq);
+  }
+
+  if (norm_w != nullptr) {
+#pragma unroll
+    for (int mask = SubWarp >> 1; mask > 0; mask >>= 1) {
+      sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, mask);
+    }
+    const float inv_rms = rsqrtf(sum_sq * inv_head_dim + eps);
+    if (active) {
+      const float4 w0 = __ldg(&norm_w[sub_lane * 2]);
+      const float4 w1 = __ldg(&norm_w[sub_lane * 2 + 1]);
+      const float w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        v[k] = to_f32(from_f32<__nv_bfloat16>(v[k] * inv_rms * w[k]));
+      }
+    }
+  }
+
+  if (h_lanes > 0) {
+    const int lane_in_warp = int(threadIdx.x) & 31;
+    const int sub_base = lane_in_warp & ~(SubWarp - 1);
+    const bool is_rot = sub_lane < (h_lanes * 2);
+    const bool is_hi = sub_lane >= h_lanes;
+    const int partner_lane = is_rot ? (sub_base + (is_hi ? (sub_lane - h_lanes) : (sub_lane + h_lanes))) : lane_in_warp;
+    float pv[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) pv[k] = __shfl_sync(0xffffffffu, v[k], partner_lane);
+
+    if (valid && is_rot) {
+      const int token = int(fd_heads.div(static_cast<std::uint32_t>(slot)));
+      int pos_lin = pos0 + token;
+      int pt = 0, ph = 0, pw = 0;
+      if (pos_t != nullptr) {
+        pt = __ldg(&pos_t[token]);
+        ph = __ldg(&pos_h[token]);
+        pw = __ldg(&pos_w[token]);
+      }
+      const int d0 = (is_hi ? (sub_lane - h_lanes) : sub_lane) * 8;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int d = d0 + k;
+        const float inv_freq = exp2f(float(d) * neg_2_log2_theta_over_d);
+        int pos = pos_lin;
+        if (pos_t != nullptr) {
+          if (d < h_lim && (d % 3) == 1) pos = ph;
+          else if (d < w_lim && (d % 3) == 2) pos = pw;
+          else pos = pt;
+        }
+        float s = 0.0f;
+        float c = 1.0f;
+        kernels::sincos_cody_waite(float(pos) * inv_freq, s, c);
+        v[k] = is_hi ? fmaf(pv[k], s, v[k] * c) : fmaf(v[k], c, -pv[k] * s);
+      }
+    }
+  }
+
+  if (active) row_v[sub_lane] = kernels::pack_bf16x8(v);
 }
 
 __global__ void __launch_bounds__(k_block)
@@ -261,6 +344,30 @@ void qk_norm_rope_neox(__nv_bfloat16* x, const float* norm_w, int tokens, int he
   TELA_CHECK(slots <= 0xffffffffu, "qwen35::ops::qk_norm_rope_neox: grid exceeds UINT_MAX");
   const int h_lim = mrope_section[1] * 3;
   const int w_lim = mrope_section[2] * 3;
+  if ((head_dim & 7) == 0 && (rotary_dim & 15) == 0 && is_aligned16(x) &&
+      (norm_w == nullptr || is_aligned16(norm_w))) {
+    const int head_vecs = head_dim >> 3;
+    const int h_lanes = rotary_dim >> 4;
+    const float inv_head_dim = 1.0f / float(head_dim);
+    const FastDiv fd_heads = FastDiv::make(static_cast<std::uint32_t>(heads));
+    auto* x_v = reinterpret_cast<uint4*>(x);
+    const auto* nw_v = reinterpret_cast<const float4*>(norm_w);
+    if (head_vecs <= 8) {
+      qk_norm_rope_neox_vec8_kernel<8><<<blocks_for(slots, k_block / 8), k_block, 0, stream>>>(
+          x_v, nw_v, slots, fd_heads, head_vecs, h_lanes, inv_head_dim, eps, neg_2_log2_theta_over_d, pos0, pos_t,
+          pos_h, pos_w, h_lim, w_lim);
+    } else if (head_vecs <= 16) {
+      qk_norm_rope_neox_vec8_kernel<16><<<blocks_for(slots, k_block / 16), k_block, 0, stream>>>(
+          x_v, nw_v, slots, fd_heads, head_vecs, h_lanes, inv_head_dim, eps, neg_2_log2_theta_over_d, pos0, pos_t,
+          pos_h, pos_w, h_lim, w_lim);
+    } else {
+      qk_norm_rope_neox_vec8_kernel<32><<<blocks_for(slots, k_block / 32), k_block, 0, stream>>>(
+          x_v, nw_v, slots, fd_heads, head_vecs, h_lanes, inv_head_dim, eps, neg_2_log2_theta_over_d, pos0, pos_t,
+          pos_h, pos_w, h_lim, w_lim);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   qk_norm_rope_neox_kernel<<<static_cast<unsigned>(slots), k_block, 0, stream>>>(
       x, norm_w, heads, head_dim, rotary_dim, eps, neg_2_log2_theta_over_d, pos0, pos_t, pos_h, pos_w, h_lim, w_lim);
   CUDA_CHECK(cudaGetLastError());

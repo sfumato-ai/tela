@@ -8,11 +8,6 @@ namespace {
 
 using namespace detail;
 
-struct SmemSvd {
-  alignas(128) __nv_bfloat16 T[kBM * kRankTile];
-  alignas(128) __nv_bfloat16 Lup[kBN * kRankTile];
-};
-
 template <int StagesA>
 struct SmemEpilogueT {
   alignas(128) __nv_bfloat16 buf[(StagesA == 2 ? (kBM / 2) : kBM) * (kBN + 8)];
@@ -42,63 +37,6 @@ struct GemmArgs {
   int M, N, K, s_x_stride, w_scale_stride, rank;
   bool n_serpentine;
 };
-
-template <bool IsDualSwiGLU>
-__device__ __forceinline__ void add_svd_generic(SmemSvd& svd, const __nv_bfloat16* lora_t, const __nv_bfloat16* lora_up,
-                                                int M, int N, int bm, int bn, int rank, float (&acc)[4][8][4]) {
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5, lane = tid & 31;
-  const int wm = warp >> 2, wn = warp & 3;
-  const int n_half = N >> 1;
-  auto* sT = reinterpret_cast<std::uint8_t*>(svd.T);
-  auto* sL = reinterpret_cast<std::uint8_t*>(svd.Lup);
-
-  for (int r0 = 0; r0 < rank; r0 += kRankTile) {
-    const int r_rem = min(kRankTile, rank - r0);
-    const int r_chunks = (r_rem + 7) >> 3;
-#pragma unroll
-    for (int it = 0; it < 4; ++it) {
-      const int idx = tid + it * kThreads, row = idx >> 3, chunk = idx & 7;
-      const int g_row = bm + row;
-      const bool pred = (g_row < M) && (chunk < r_chunks);
-      cp_async_cg_16(sT + swizzle128_offset(row, chunk),
-                     lora_t + std::size_t(min(g_row, M - 1)) * rank + (pred ? r0 + chunk * 8 : 0), pred);
-    }
-#pragma unroll
-    for (int it = 0; it < 8; ++it) {
-      const int idx = tid + it * kThreads, row = idx >> 3, chunk = idx & 7;
-      const int g_row = map_n_row<IsDualSwiGLU>(bn, n_half, row);
-      const bool pred = valid_n_row<IsDualSwiGLU>(bn, N, n_half, row) && (chunk < r_chunks);
-      cp_async_cg_16(sL + swizzle128_offset(row, chunk),
-                     lora_up + std::size_t(min(g_row, N - 1)) * rank + (pred ? r0 + chunk * 8 : 0), pred);
-    }
-    cp_async_commit();
-    cp_async_wait<0>();
-    __syncthreads();
-
-    const int k_steps = (r_rem + 15) >> 4;
-#pragma unroll 1
-    for (int ks = 0; ks < k_steps; ++ks) {
-#pragma unroll
-      for (int ni2 = 0; ni2 < 4; ++ni2) {
-        const int b_base = warp_n_base<IsDualSwiGLU>(wn, ni2 * 2);
-        const int br = b_base + (lane & 7) + ((lane & 16) >> 1);
-        std::uint32_t lb00, lb10, lb01, lb11;
-        ldmatrix_x4(lb00, lb10, lb01, lb11, sL + swizzle128_offset(br, ks * 2 + ((lane >> 3) & 1)));
-        const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-          std::uint32_t a0, a1, a2, a3;
-          const int ra = wm * 64 + mi * 16 + (lane & 15);
-          ldmatrix_x4(a0, a1, a2, a3, sT + swizzle128_offset(ra, ks * 2 + (lane >> 4)));
-          mma_bf16_m16n8k16(acc[mi][n0][0], acc[mi][n0][1], acc[mi][n0][2], acc[mi][n0][3], a0, a1, a2, a3, lb00, lb10);
-          mma_bf16_m16n8k16(acc[mi][n1][0], acc[mi][n1][1], acc[mi][n1][2], acc[mi][n1][3], a0, a1, a2, a3, lb01, lb11);
-        }
-      }
-    }
-    __syncthreads();
-  }
-}
 
 template <EpilogueKind Epilogue, int GroupSize, bool HasBias = false, int StagesA = 3>
 __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {

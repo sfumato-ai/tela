@@ -505,6 +505,38 @@ __global__ void dup_up_half_c_2x2_vec8_kernel(const uint4* __restrict__ x, uint4
   store_bf16x8_accum<Accum>(y, std::size_t(blockIdx.y) * row_vecs + pos, xv);
 }
 
+__global__ void nearest_up_2d_vec8_in_kernel(const uint4* __restrict__ x, uint4* __restrict__ y, int w_in, int c_vecs,
+                                             FastDiv fd_c) {
+  const std::uint32_t row_in_vecs = std::uint32_t(w_in) * std::uint32_t(c_vecs);
+  const std::uint32_t pos = std::uint32_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pos >= row_in_vecs) return;
+
+  std::uint32_t iw = 0, cv = 0;
+  fd_c.divmod(pos, iw, cv);
+  const std::size_t in_row = std::size_t(blockIdx.y);
+  const uint4 v = x[in_row * row_in_vecs + pos];
+  const std::size_t row_out_vecs = std::size_t(row_in_vecs) * 2u;
+  const std::size_t y_base0 = (in_row * 2u) * row_out_vecs + std::size_t(iw) * (2u * std::size_t(c_vecs)) + cv;
+  y[y_base0] = v;
+  y[y_base0 + std::size_t(c_vecs)] = v;
+  y[y_base0 + row_out_vecs] = v;
+  y[y_base0 + row_out_vecs + std::size_t(c_vecs)] = v;
+}
+
+__global__ void nearest_up_2d_vec8_out_kernel(const uint4* __restrict__ x, uint4* __restrict__ y, int w_in, int w_out,
+                                              int c_vecs, FastDiv fd_c) {
+  const std::uint32_t row_out_vecs = std::uint32_t(w_out) * std::uint32_t(c_vecs);
+  const std::uint32_t pos = std::uint32_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (pos >= row_out_vecs) return;
+
+  std::uint32_t ow = 0, cv = 0;
+  fd_c.divmod(pos, ow, cv);
+  const std::size_t out_row = std::size_t(blockIdx.y);
+  const std::size_t in_row = out_row >> 1;
+  const std::size_t src_idx = (in_row * std::size_t(w_in) + std::size_t(ow >> 1)) * std::size_t(c_vecs) + cv;
+  y[out_row * row_out_vecs + pos] = __ldg(&x[src_idx]);
+}
+
 __global__ void nearest_up_2d_kernel(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ y, int frames,
                                      int h_in, int w_in, int channels) {
   const int h_out = h_in * 2;
@@ -828,6 +860,29 @@ void nearest_up_2d(const __nv_bfloat16* x, __nv_bfloat16* y, int frames, int h_i
   const std::size_t in_bytes = std::size_t(frames) * h_in * w_in * channels * sizeof(__nv_bfloat16);
   const std::size_t total = std::size_t(frames) * (h_in * 2) * (w_in * 2) * channels;
   TELA_CHECK(!overlaps(y, total * sizeof(__nv_bfloat16), x, in_bytes), "nearest_up_2d: y overlaps x");
+  if ((channels % 8 == 0) && is_aligned16(x) && is_aligned16(y)) {
+    const int c_vecs = channels / 8;
+    const std::size_t in_rows = std::size_t(frames) * std::size_t(h_in);
+    const std::size_t row_in_vecs = std::size_t(w_in) * std::size_t(c_vecs);
+    if (c_vecs >= 8 && in_rows <= 65535u && row_in_vecs <= 0x7fffffffu) {
+      const dim3 grid(blocks_for(row_in_vecs, k_block_threads), unsigned(in_rows));
+      nearest_up_2d_vec8_in_kernel<<<grid, k_block_threads, 0, stream>>>(
+          reinterpret_cast<const uint4*>(x), reinterpret_cast<uint4*>(y), w_in, c_vecs,
+          FastDiv::make(std::uint32_t(c_vecs)));
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
+    const std::size_t out_rows = in_rows * 2u;
+    const std::size_t row_out_vecs = row_in_vecs * 2u;
+    if (out_rows <= 65535u && row_out_vecs <= 0x7fffffffu) {
+      const dim3 grid(blocks_for(row_out_vecs, k_block_threads), unsigned(out_rows));
+      nearest_up_2d_vec8_out_kernel<<<grid, k_block_threads, 0, stream>>>(
+          reinterpret_cast<const uint4*>(x), reinterpret_cast<uint4*>(y), w_in, w_in * 2, c_vecs,
+          FastDiv::make(std::uint32_t(c_vecs)));
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
+  }
   nearest_up_2d_kernel<<<blocks_for(total, k_block_threads), k_block_threads, 0, stream>>>(
       x, y, frames, h_in, w_in, channels);
   CUDA_CHECK(cudaGetLastError());

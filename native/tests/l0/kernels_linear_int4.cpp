@@ -65,18 +65,24 @@ void test_synthetic_shapes(bool break_lora, bool break_nibble, bool fast = false
 
 void test_fused_ops(bool break_swiglu_quant, bool fast = false) {
   Rng rng{1337};
-  const std::vector<int> grps = fast ? std::vector<int>{128} : std::vector<int>{128, 64};
+  const std::vector<int> grps = fast ? std::vector<int>{128, 256} : std::vector<int>{256, 128, 64};
   for (int grp : grps) {
-    const double rel = test_gpu::check_int4_dual_swiglu(rng, linear::Path::base, fast ? 33 : 133, 160, fast ? 256 : 512, 64, grp);
+    const double rel = test_gpu::check_int4_dual_swiglu(rng, linear::Path::base, fast ? 33 : 133, 160, fast ? 256 : 512,
+                                                        grp == 256 ? 32 : 64, grp);
     std::printf("  [DualSwiGLU g=%-3d] rel_l2=%.3e\n", grp, rel);
     require(rel < 5.0e-3, "DualSwiGLU mismatch");
   }
 
-  const std::size_t gate_diffs = test_gpu::check_int4_gate(rng, linear::Path::base, fast ? 33 : 160, 256, fast ? 256 : 512, 64, 128, 0);
-  std::printf("  [multiply_gate g=128] bit_diffs=%zu / %zu\n", gate_diffs, sz(fast ? 33 : 160, 256) * 2u);
-  require(gate_diffs == 0, "multiply_gate bit mismatch");
-
   for (int grp : grps) {
+    const std::size_t gate_diffs =
+        test_gpu::check_int4_gate(rng, linear::Path::base, fast ? 33 : 160, 256, fast ? 256 : 512, grp == 256 ? 32 : 64,
+                                  grp, 0);
+    std::printf("  [multiply_gate g=%-3d] bit_diffs=%zu / %zu\n", grp, gate_diffs, sz(fast ? 33 : 160, 256) * 2u);
+    require(gate_diffs == 0, "multiply_gate bit mismatch");
+  }
+
+  const std::vector<int> norm_grps = fast ? std::vector<int>{128} : std::vector<int>{128, 64};
+  for (int grp : norm_grps) {
     const auto p = test_gpu::check_int4_quantize_norm(rng, linear::Path::base, 0, fast ? 33 : 135, 256, fast ? 512 : 5376, 64, grp);
     std::printf("  [quantize_norm g=%-3d] q_code_diffs=%d / %zu | lora_t_rel=%.3e\n", grp, p.q_diffs, p.q_bytes, p.t_rel);
     require(p.q_big_diffs == 0 && p.q_diffs <= static_cast<int>(p.q_bytes / 10000u), "quantize_norm code mismatch");
@@ -108,9 +114,29 @@ void test_fused_ops(bool break_swiglu_quant, bool fast = false) {
       require(p.t_rel < 3.0e-3 && p.y_rel < 3.0e-3, "multiply_swiglu_quantize g=256 mismatch");
     }
   } else {
-    require(gpu::read(0).cc < 86, "multiply_swiglu_quantize g=256 must be supported on sm_86+");
-    std::printf("  [SKIP] multiply_swiglu_quantize g=256 (opt-in SMEM < %d B)\n",
+    const int cc = gpu::read(0).cc;
+    require(cc < 86 || cc >= 90, "multiply_swiglu_quantize g=256 must be supported on sm_86..sm_89");
+    std::printf("  [SKIP] multiply_swiglu_quantize g=256 (cc=sm_%d, opt-in SMEM < %d B or unsupported on sm_90+)\n", cc,
                 int(linear::int4::k_swiglu_quant256_smem_bytes));
+  }
+
+  // CUDA Graph capture determinism for int4::multiply (g=256, r=0 — MAGI-2 ConvRot-W4A4 dense path).
+  {
+    constexpr int m = 131, n = 512, k = 512;
+    const Int4HostWeight hw = test_gpu::make_int4_weight(rng, n, k, 0, 256, false);
+    const Int4DeviceWeight w_dev(hw);
+    const DeviceBuf<__nv_bfloat16> x_dev(test_gpu::rand_bf16_g4(rng, sz(m, k)));
+    DeviceBuf<std::uint8_t> c_mem(linear::int4::coded_bytes(linear::Input::plain, m, k, 0, 256));
+    DeviceBuf<__nv_bfloat16> y_dev(sz(m, n));
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    const linear::Coded coded =
+        linear::int4::quantize(linear::Input::plain, x_dev.ptr, m, k, w_dev.view, c_mem.ptr, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    test_gpu::verify_graph_capture_parity(
+        stream, [&] { linear::int4::multiply(coded, w_dev.view, y_dev.ptr, stream); }, y_dev, [] {});
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    std::printf("  [int4::multiply g=256 r=0 graph determinism] PASS\n");
   }
 }
 
