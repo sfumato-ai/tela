@@ -2114,7 +2114,7 @@ void test_w4a8_tile_path_dispatch_matrix() {
   std::array<int, k_w4a8_tile_path_count> hit_count{};
   const std::array<int, 4> ccs = {80, 86, 89, 120};
   const std::array<std::size_t, 3> smems = {49152u, k_w4a8_m128_3stage_smem_bytes, 101376u};
-  const std::array<int, 4> k_dims = {256, 512, k_w4a8_m128_min_k, 2048};
+  const std::array<int, 4> k_dims = {256, k_w4a8_m128_min_k, 1024, 2048};
   const std::array<int, 3> tile_rows_set = {32, 64, 128};
   const std::array<int, 7> avg_targets = {0, 32, 63, 64, 96, 128, 512};
   constexpr int k_top_k = 8;
@@ -2138,9 +2138,10 @@ void test_w4a8_tile_path_dispatch_matrix() {
     }
   }
 
-  // MAGI-2 production shapes: up (K=512) -> m64_2stage; down (K=2048) -> m128_3stage; small route_tile_rows -> m64.
-  check::require(pick_w4a8_tile_path(8192, 8, 256, 512, 89, 101376u, 128) == W4A8TilePath::m64_2stage,
-                 "K=512 up must pick m64_2stage");
+  check::require(pick_w4a8_tile_path(8192, 8, 256, 256, 89, 101376u, 128) == W4A8TilePath::m64_2stage,
+                 "K=256 must pick m64_2stage");
+  check::require(pick_w4a8_tile_path(8192, 8, 256, 512, 89, 101376u, 128) == W4A8TilePath::m128_3stage,
+                 "K=512 up must pick m128_3stage");
   check::require(pick_w4a8_tile_path(8192, 8, 256, 2048, 89, 101376u, 128) == W4A8TilePath::m128_3stage,
                  "K=2048 down must pick m128_3stage");
   check::require(pick_w4a8_tile_path(128, 8, 4, 2048, 89, 101376u, 32) == W4A8TilePath::m64_2stage,

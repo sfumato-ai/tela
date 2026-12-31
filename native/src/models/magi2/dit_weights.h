@@ -104,6 +104,7 @@ struct WeightLoadOptions {
   std::size_t slab_max_bytes = cuda::k_pin_slice_bytes;
   std::size_t max_slabs = cuda::k_pin_max_slices;
   std::size_t pin_headroom_bytes = 0;
+  std::size_t host_pin_reserve_bytes = 0;
   std::size_t piece_soft_cap_bytes = 0;
   bool enable_tier1 = true;
   core::PlacementOrder placement_order = core::PlacementOrder::interleaved;

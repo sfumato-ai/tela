@@ -1140,11 +1140,11 @@ void run_microbench(const GpuContext& ctx) {
     });
     const float base_tot = up64 + dn64;
     const float pick_tot = up_auto + dn_auto;
-    std::printf("  w4a8_convrot (256 exp, tok=%5d, M/exp=%3d): up[m%d]=%.3fms | dn[m%d] %.3fms -> %.3fms (%.2fx) | "
-                "combined %.3fms -> %.3fms (%.2fx)\n",
-                tokens, avg_m, up_pick == kmoe::W4A8TilePath::m128_3stage ? 128 : 64, up_auto,
-                dn_pick == kmoe::W4A8TilePath::m128_3stage ? 128 : 64, dn64, dn_auto, safe_div(dn64, dn_auto), base_tot,
-                pick_tot, safe_div(base_tot, pick_tot));
+    std::printf("  w4a8_convrot (256 exp, tok=%5d, M/exp=%3d): up[m%d] %.3fms -> %.3fms (%.2fx) | "
+                "dn[m%d] %.3fms -> %.3fms (%.2fx) | combined %.3fms -> %.3fms (%.2fx)\n",
+                tokens, avg_m, up_pick == kmoe::W4A8TilePath::m128_3stage ? 128 : 64, up64, up_auto,
+                safe_div(up64, up_auto), dn_pick == kmoe::W4A8TilePath::m128_3stage ? 128 : 64, dn64, dn_auto,
+                safe_div(dn64, dn_auto), base_tot, pick_tot, safe_div(base_tot, pick_tot));
   }
 
   constexpr int s = 4096;
@@ -1155,6 +1155,18 @@ void run_microbench(const GpuContext& ctx) {
   const float ms_mhc_proj = time_ms([&] {
     tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_s24k.get(), d_w24.get(), d_b24.get(), d_h24.get(), s, 24576,
                                                        24, k_rms_eps, ctx.stream.get());
+  });
+  auto d_w48 = DeviceArray<float>::zeroed(48u * 24576u);
+  auto d_h48 = DeviceArray<float>::zeroed(std::size_t(s) * 48u);
+  const float ms_final_vid = time_ms([&] {
+    tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_s24k.get(), d_w48.get(), nullptr, d_h48.get(), s, 24576, 48,
+                                                       k_rms_eps, ctx.stream.get());
+  });
+  auto d_w64 = DeviceArray<float>::zeroed(64u * 24576u);
+  auto d_h64 = DeviceArray<float>::zeroed(std::size_t(s) * 64u);
+  const float ms_final_aud = time_ms([&] {
+    tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_s24k.get(), d_w64.get(), nullptr, d_h64.get(), s, 24576, 64,
+                                                       k_rms_eps, ctx.stream.get());
   });
   auto d_x6k = DeviceArray<__nv_bfloat16>::zeroed(std::size_t(s) * 6144u);
   auto d_wg = DeviceArray<float>::zeroed(64u * 6144u);
@@ -1182,10 +1194,12 @@ void run_microbench(const GpuContext& ctx) {
     tela::magi2::ops::modality_permute_mul_attn_gate_bf16(d_q.get(), d_p.get(), d_g64.get(), d_q_out.get(), s, s, 64,
                                                           128, ctx.stream.get());
   });
-  std::printf("  ops(S=4096): mhc_rms_proj=%.3fms (%.0f GB/s eff) | linear_g=%.3fms (%.0f GB/s eff) | "
-              "q_rms_rope=%.3fms | perm_gate %.3fms -> %.3fms (%.2fx)\n",
-              ms_mhc_proj, safe_div(201.3f, ms_mhc_proj), ms_lg, safe_div(50.3f, ms_lg), ms_q_rope, ms_pg_unfused,
-              ms_pg_fused, safe_div(ms_pg_unfused, ms_pg_fused));
+  std::printf("  ops(S=4096): mhc_rms_proj=%.3fms (%.0f GB/s) | final_vid=%.3fms (%.0f GB/s) | "
+              "final_aud=%.3fms (%.0f GB/s) | linear_g=%.3fms (%.0f GB/s) | q_rms_rope=%.3fms | "
+              "perm_gate %.3fms -> %.3fms (%.2fx)\n",
+              ms_mhc_proj, safe_div(201.3f, ms_mhc_proj), ms_final_vid, safe_div(201.3f, ms_final_vid), ms_final_aud,
+              safe_div(201.3f, ms_final_aud), ms_lg, safe_div(50.3f, ms_lg), ms_q_rope, ms_pg_unfused, ms_pg_fused,
+              safe_div(ms_pg_unfused, ms_pg_fused));
 }
 
 }  // namespace

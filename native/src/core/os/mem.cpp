@@ -777,7 +777,7 @@ std::size_t checked_rgb_bytes(int frames, int height, int width) {
 }
 
 bool prefers_nvme_spill(std::size_t need_bytes) noexcept { return plan_host_tier(need_bytes, 0, probe_host_budget(false)) == HostTier::disk; }
-bool prefers_parallel_direct() noexcept { return k_is_windows; }
+bool prefers_parallel_direct() noexcept { return k_is_windows || k_is_linux; }
 bool supports_vmm_ram_parking() noexcept { return detail::supports_vmm_ram_parking(k_is_linux, is_wsl()); }
 bool has_translating_gpu_iommu() noexcept {
 #if defined(__linux__)

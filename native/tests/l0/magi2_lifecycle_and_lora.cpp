@@ -1721,8 +1721,9 @@ void test_scenario12_oneshot_deferred_decode_est_and_perf(const fs::path& base_c
 
   // (b) --strict-fastpath failure during deferred 1-shot render unwinds cleanly and still throws on retry.
   {
-    check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
-    os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
+    const admission::Ledger::Budget tight_pin(
+        cuda::memory_ledger(),
+        {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::pin, 0}, 0, 1u}});
     auto pipe = fam.create();
     engine::Options opts{};
     opts.checkpoint = base_ckpt;

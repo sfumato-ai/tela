@@ -605,9 +605,10 @@ void test_borrowed_tail() {
   };
 
   replay(1);
-  const auto slot_pins = heap.stream_uploader()->ready()
-                             ? 2 * (tela::PinnedUploader::k_default_slot_bytes + 2 * tela::PinnedUploader::k_direct_align_bytes)
-                             : 0;
+  const auto slot_pins = heap.stream_uploader()->ready() ? heap.stream_uploader()->pinned_bytes() : 0;
+  if (heap.stream_uploader()->ready()) {
+    require(slot_pins == tela::PinnedUploader::staging_pin_bytes(), "default pinned staging ring size");
+  }
   require(tela::Pinned::total_pinned_bytes() == pins_before + slot_pins, "ring slot pin count");
   if (slot_pins == 0) std::fputs("pinned replay unavailable; checking pageable replay and release\n", stderr);
   heap.park(stream, tela::HostPin::unpinned);
