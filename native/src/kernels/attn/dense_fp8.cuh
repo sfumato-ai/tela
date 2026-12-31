@@ -32,7 +32,12 @@ struct DenseParams {
   int q_blocks;
   int total_tiles;
   tela::kernels::FastDiv q_blocks_div;
+  tela::kernels::FastDiv gqa_div;
 };
+
+__device__ __forceinline__ int kv_head_of(const DenseParams& p, int h) {
+  return (p.kv_heads < p.heads) ? int(p.gqa_div.div(std::uint32_t(h))) : h;
+}
 
 constexpr int active_dense_rows(const DenseParams& p) noexcept {
   return (p.order == nullptr && p.ops.q == nullptr && p.src.queries > 0 && p.src.queries < p.rows) ? p.src.queries

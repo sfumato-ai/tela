@@ -147,6 +147,47 @@ __device__ __forceinline__ void store_vt8_tile(const std::uint32_t* vt, void* ds
   }
 }
 
+__device__ __forceinline__ float compute_v_tile_gain_256(const __nv_bfloat16* sv, const float* v_scale_head,
+                                                         float* v_peak_tile, float (&warp_red)[8], int tid, int len) {
+  const int ch = tid & (head_dim - 1), half = tid >> 7;
+  float pk = 0.f;
+  const int i0 = half * (tile / 2), i1 = min(i0 + tile / 2, len);
+  for (int i = i0; i < i1; ++i) pk = fmaxf(pk, fabsf(__bfloat162float(sv[i * head_dim + ch])));
+  const float h_pk = 127.f * v_scale_head[ch];
+  float over = pk / h_pk, t_max = pk, h_max = h_pk;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    over = fmaxf(over, __shfl_xor_sync(0xffffffffu, over, o));
+    t_max = fmaxf(t_max, __shfl_xor_sync(0xffffffffu, t_max, o));
+    h_max = fmaxf(h_max, __shfl_xor_sync(0xffffffffu, h_max, o));
+  }
+  auto reduce8 = [&](float val) {
+    if ((tid & 31) == 0) warp_red[tid >> 5] = val;
+    __syncthreads();
+    float out = warp_red[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) out = fmaxf(out, warp_red[w]);
+    __syncthreads();
+    return out;
+  };
+  const float max_over = reduce8(over);
+  const float tile_max = reduce8(t_max);
+  const float head_max = reduce8(h_max);
+  const float under = head_max > 0.f ? (tile_max / head_max) : 1.f;
+  if (!(max_over > 1.01f) && !(tile_max > 0.f && under <= 0.125f)) return 1.f;
+  int e = 0;
+  frexpf(fmaxf(max_over, 1e-6f), &e);
+  const float tg = -ldexpf(1.f, max(e, -20));
+  if (half == 0) v_peak_tile[ch] = pk;
+  __syncthreads();
+  if (half == 1) {
+    const float merged = fmaxf(v_peak_tile[ch], pk);
+    v_peak_tile[ch] = merged > 0.f ? (merged / 127.f) : 1.f;
+  }
+  __syncthreads();
+  return tg;
+}
+
 __device__ __forceinline__ void transpose_store_u8_tile(const unsigned char* v_in, std::uint32_t* vt, void* dst,
                                                         int tid) {
   constexpr int half_g = tile / 8;

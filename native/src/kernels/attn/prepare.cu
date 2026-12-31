@@ -83,159 +83,6 @@ __device__ __forceinline__ void transpose_store_v(const __nv_bfloat16* sv, uint3
   store_vt8_tile(vt, static_cast<unsigned char*>(v_out) + (std::size_t(h) * tiles + t) * (head_dim * tile), tid);
 }
 
-__global__ void __launch_bounds__(warps * 32)
-    sample_k_int8(const Source src, const std::int32_t* order, int rows, int tiles, int n_samples, DenseOperands ops) {
-  tela::kernels::pdl_wait();
-  const int h = blockIdx.x, s_idx = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int t = tiles <= n_samples ? s_idx : (s_idx * (tiles - 1)) / (n_samples - 1);
-  __shared__ float part[warps][head_dim];
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
-  for (int i = 0; i < rows_per_warp; ++i) {
-    const int r = t * tile + warp * rows_per_warp + i;
-    if (r < rows) {
-      const int e = order ? order[std::size_t(h) * rows + r] : r;
-      float x[4];
-      load_head_row(src.k, src.k_norm, src, e, h, lane, x);
-#pragma unroll
-      for (int c = 0; c < 4; ++c) acc[c] += x[c];
-    }
-  }
-#pragma unroll
-  for (int c = 0; c < 4; ++c) part[warp][4 * lane + c] = acc[c];
-  __syncthreads();
-  if (threadIdx.x < head_dim) {
-    float sum = 0.f;
-#pragma unroll
-    for (int w = 0; w < warps; ++w) sum += part[w][threadIdx.x];
-    ops.k_sum[(std::size_t(h) * n_samples + s_idx) * head_dim + threadIdx.x] = sum;
-  }
-  tela::kernels::pdl_launch_dependents();
-}
-
-__global__ void reduce_tiles_int8(int rows, int tiles, int n_samples, DenseOperands ops) {
-  tela::kernels::pdl_wait();
-  const int h = blockIdx.x, d = threadIdx.x;
-  float sum = 0.f;
-  int sampled_rows = 0;
-  for (int i = 0; i < n_samples; ++i) {
-    const int t = tiles <= n_samples ? i : (i * (tiles - 1)) / (n_samples - 1);
-    sampled_rows += min(tile, rows - t * tile);
-    sum += ops.k_sum[(std::size_t(h) * n_samples + i) * head_dim + d];
-  }
-  float center = sampled_rows > 0 ? sum / float(sampled_rows) : 0.f;
-  if (n_samples >= 3) {
-    auto tile_mean = [&](int i) {
-      const int t = tiles <= n_samples ? i : (i * (tiles - 1)) / (n_samples - 1);
-      const int count = min(tile, rows - t * tile);
-      return ops.k_sum[(std::size_t(h) * n_samples + i) * head_dim + d] / float(count);
-    };
-    __shared__ float s[k_sample_target][head_dim];
-    for (int i = 0; i < n_samples; ++i) {
-      const float v = tile_mean(i);
-      int j = i;
-      while (j > 0 && s[j - 1][d] > v) {
-        s[j][d] = s[j - 1][d];
-        --j;
-      }
-      s[j][d] = v;
-    }
-    const float med = s[n_samples / 2][d];
-    __shared__ float red[2][4];
-    __shared__ int use_med;
-    float n0 = 0.f, n1 = 0.f;
-    const int warp = d >> 5, lane = d & 31;
-    for (int i = 0; i < n_samples; ++i) {
-      const float tm = tile_mean(i);
-      float sq0 = (tm - center) * (tm - center), sq1 = (tm - med) * (tm - med);
-#pragma unroll
-      for (int o = 16; o; o >>= 1) {
-        sq0 += __shfl_xor_sync(0xffffffffu, sq0, o);
-        sq1 += __shfl_xor_sync(0xffffffffu, sq1, o);
-      }
-      if (lane == 0) red[0][warp] = sq0, red[1][warp] = sq1;
-      __syncthreads();
-      if (d == 0) {
-        n0 += sqrtf(red[0][0] + red[0][1] + red[0][2] + red[0][3]);
-        n1 += sqrtf(red[1][0] + red[1][1] + red[1][2] + red[1][3]);
-      }
-      __syncthreads();
-    }
-    if (d == 0) use_med = n1 < n0;
-    __syncthreads();
-    if (use_med) center = med;
-  }
-  ops.k_mean[h * head_dim + d] = center;
-  tela::kernels::pdl_launch_dependents();
-}
-
-// Shared union (16 KB) + peak/inv_u_s/ks_s (3.0 KB) = 19.5 KB smem -> 5 CTAs/SM (40 warps/SM).
-__global__ void __launch_bounds__(warps * 32)
-    prepare_kv_int8(const Source src, const std::int32_t* order, int rows, int tiles, bool is_centred, DenseOperands ops) {
-  __shared__ __align__(16) union {
-    __nv_bfloat16 sv[tile * head_dim];
-    uint32_t vt[head_dim * k_vt8_stride];
-  } smem;
-  __shared__ float peak[4][head_dim];
-  __shared__ float inv_u_s[head_dim];
-  __shared__ __align__(16) float2 ks_s[tile];
-
-  tela::kernels::pdl_wait();
-  const int h = blockIdx.x, t = blockIdx.y;
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const float4 mean = is_centred ? make_float4(0.f, 0.f, 0.f, 0.f)
-                                 : *reinterpret_cast<const float4*>(ops.k_mean + h * head_dim + 4 * lane);
-
-  std::int8_t* k_tile = ops.k + (std::size_t(h) * tiles + t) * (tile * head_dim);
-  float top[4] = {0.f, 0.f, 0.f, 0.f};
-  for (int i = 0; i < rows_per_warp; ++i) {
-    const int key = warp * rows_per_warp + i, r = t * tile + key;
-    const int slot = slot_of(key);
-    float x[4] = {0.f, 0.f, 0.f, 0.f}, v[4] = {0.f, 0.f, 0.f, 0.f};
-    uint2 vraw = make_uint2(0u, 0u);
-    if (r < rows) {
-      const int e = order ? order[std::size_t(h) * rows + r] : r;
-      load_head_row(src.k, src.k_norm, src, e, h, lane, x);
-      x[0] -= mean.x, x[1] -= mean.y, x[2] -= mean.z, x[3] -= mean.w;
-      vraw = l2::load_u32x2_cs(src.v + e * kv_stride_of(src) + h * src.head_stride + 4 * lane);
-      unpack_bf16x4(vraw, v);
-    }
-    *reinterpret_cast<uint2*>(smem.sv + key * head_dim + 4 * lane) = vraw;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) top[c] = fmaxf(top[c], fabsf(v[c]));
-
-    rotate(x, lane);
-    float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
-#pragma unroll
-    for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    const float inv = a > 0.f ? 127.f / a : 0.f, scale = a / 127.f;
-    store_k_row_128(k_tile + std::size_t(slot) * head_dim, pack_s8x4(x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv),
-                    lane);
-    if (lane == 0) ks_s[slot] = r < rows ? make_float2(scale, -12582912.f * scale) : make_float2(0.f, -3e38f);
-  }
-
-  if (warp < 4) {
-#pragma unroll
-    for (int c = 0; c < 4; ++c) peak[warp][4 * lane + c] = top[c];
-  }
-  __syncthreads();
-  if (warp >= 4) {
-#pragma unroll
-    for (int c = 0; c < 4; ++c) peak[warp - 4][4 * lane + c] = fmaxf(peak[warp - 4][4 * lane + c], top[c]);
-  }
-  store_k_scales_tile(ks_s, ops.k_scale + (std::size_t(h) * tiles + t) * tile, tid);
-  __syncthreads();
-
-  if (tid < head_dim) {
-    const float most = fmaxf(fmaxf(peak[0][tid], peak[1][tid]), fmaxf(peak[2][tid], peak[3][tid]));
-    ops.v_peak[(std::size_t(h) * tiles + t) * head_dim + tid] = most;
-    inv_u_s[tid] = most > 0.f ? 127.f / most : 1.f;
-  }
-  __syncthreads();
-
-  transpose_store_v<Path::mma_int8>(smem.sv, smem.vt, inv_u_s[tid & (head_dim - 1)], ops.v, h, t, tiles, tid);
-  tela::kernels::pdl_launch_dependents();
-}
-
 template <Path path>
 __global__ void __launch_bounds__(warps * 32, 4)
     sum_k(const Source src, const std::int32_t* order, int rows, int tiles, int h0, int k_stride, int t_group,
@@ -300,10 +147,8 @@ __global__ void __launch_bounds__(warps * 32, 4)
     __syncthreads();
     if (tid < head_dim) {
       const float most = fmaxf(fmaxf(part[0][tid], part[1][tid]), fmaxf(part[2][tid], part[3][tid]));
-      if constexpr (path == Path::mma_fp8) {
-        const unsigned int bits = __float_as_uint(most);
-        if (bits > 0u) atomicMax(reinterpret_cast<unsigned int*>(ops.v_peak + std::size_t(h) * head_dim + tid), bits);
-      }
+      const unsigned int bits = __float_as_uint(most);
+      if (bits > 0u) atomicMax(reinterpret_cast<unsigned int*>(ops.v_peak + std::size_t(h) * head_dim + tid), bits);
     }
   }
   tela::kernels::pdl_launch_dependents();
@@ -339,7 +184,7 @@ __global__ void reduce_tiles(int rows, int tiles, int h0, int k_stride, int t_gr
     }
   }
   ops.k_mean[h * head_dim + d] = (is_centred || sampled_rows == 0) ? 0.f : sum / float(sampled_rows);
-  if constexpr (path == Path::mma_fp8) {
+  if constexpr (is_8bit(path)) {
     const float most = ops.v_peak[std::size_t(h) * head_dim + d];
     ops.v_scale[h * head_dim + d] = most > 0.f ? most / v_max(path) : 1.f;
   }
@@ -353,10 +198,11 @@ __global__ void __launch_bounds__(warps * 32)
   const int h = h0 + blockIdx.x, t = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   __shared__ __align__(16) union {
-    __nv_bfloat16 sv[path == Path::mma_fp8 ? tile * head_dim : 8];
-    uint32_t vt[path == Path::mma_fp8 ? head_dim * k_vt8_stride : 4];
+    __nv_bfloat16 sv[is_8bit(path) ? tile * head_dim : 8];
+    uint32_t vt[is_8bit(path) ? head_dim * k_vt8_stride : 4];
   } smem;
   __shared__ __align__(16) float2 ks_s[tile];
+  __shared__ float tile_gain_red[warps];
   const float4 mean = *reinterpret_cast<const float4*>(ops.k_mean + h * head_dim + 4 * lane);
 
   std::int8_t* k_tile = ops.k + (std::size_t(h) * tiles + t) * (tile * head_dim);
@@ -369,11 +215,11 @@ __global__ void __launch_bounds__(warps * 32)
       const int e = order ? order[std::size_t(h) * rows + r] : r;
       load_head_row(src.k, src.k_norm, src, e, h, lane, x);
       x[0] -= mean.x, x[1] -= mean.y, x[2] -= mean.z, x[3] -= mean.w;
-      if constexpr (path == Path::mma_fp8) {
+      if constexpr (is_8bit(path)) {
         vraw = l2::load_u32x2_cs(src.v + e * kv_stride_of(src) + h * src.head_stride + 4 * lane);
       }
     }
-    if constexpr (path == Path::mma_fp8) {
+    if constexpr (is_8bit(path)) {
       *reinterpret_cast<uint2*>(smem.sv + key * head_dim + 4 * lane) = vraw;
     }
     rotate(x, lane);
@@ -387,9 +233,17 @@ __global__ void __launch_bounds__(warps * 32)
   }
   __syncthreads();
   store_k_scales_tile(ks_s, ops.k_scale + (std::size_t(h) * tiles + t) * tile, tid);
-  if constexpr (path == Path::mma_fp8) {
-    transpose_store_v<Path::mma_fp8>(smem.sv, smem.vt, 1.f / ops.v_scale[h * head_dim + (tid & (head_dim - 1))],
-                                     ops.v, h, t, tiles, tid);
+  if constexpr (is_8bit(path)) {
+    const int ch = tid & (head_dim - 1);
+    float inv_v = 1.f / ops.v_scale[h * head_dim + ch];
+    if constexpr (path == Path::mma_int8) {
+      float* vp_tile = ops.v_peak + (std::size_t(h) * tiles + t) * head_dim;
+      const float tg = compute_v_tile_gain_256(smem.sv, ops.v_scale + h * head_dim, vp_tile, tile_gain_red, tid,
+                                               min(tile, rows - t * tile));
+      if (tid == 0) ops.v_tile_scale[std::size_t(h) * tiles + t] = tg;
+      if (tg < 0.f) inv_v = 1.f / vp_tile[ch];
+    }
+    transpose_store_v<path>(smem.sv, smem.vt, inv_v, ops.v, h, t, tiles, tid);
   }
   tela::kernels::pdl_launch_dependents();
 }
@@ -399,30 +253,18 @@ void prepare(const Source& src, const std::int32_t* order, int rows, int heads, 
              cudaStream_t stream) {
   const int tiles = div_up(rows, tile);
   const bool pdl = tela::kernels::device_supports_pdl();
-  if constexpr (path == Path::mma_int8) {
-    if (src.input != Input::centred) {
-      const int n_samples = std::min(tiles, k_sample_target);
-      CUDA_CHECK(tela::kernels::pdl_launch(sample_k_int8, dim3(heads, n_samples), dim3(warps * 32), 0, stream, pdl,
-                                           src, order, rows, tiles, n_samples, ops));
-      CUDA_CHECK(tela::kernels::pdl_launch(reduce_tiles_int8, dim3(heads), dim3(head_dim), 0, stream, pdl, rows, tiles,
-                                           n_samples, ops));
-    }
-    CUDA_CHECK(tela::kernels::pdl_launch(prepare_kv_int8, dim3(heads, tiles), dim3(warps * 32), 0, stream, pdl, src,
-                                         order, rows, tiles, src.input == Input::centred, ops));
-  } else {
-    const int k_stride = (path == Path::mma_fp8 && tiles > k_sample_target) ? std::max(1, tiles / k_sample_target) : 1;
-    const int t_group = (path == Path::mma_fp8 && k_stride >= k_fp8_sum_group) ? k_fp8_sum_group : 1;
-    const int sum_groups = div_up(tiles, t_group);
-    if constexpr (path == Path::mma_fp8) {
-      CUDA_CHECK(cudaMemsetAsync(ops.v_peak, 0, std::size_t(heads) * head_dim * sizeof(float), stream));
-    }
-    CUDA_CHECK(tela::kernels::pdl_launch(sum_k<path>, dim3(heads, sum_groups), dim3(warps * 32), 0, stream, pdl, src,
-                                         order, rows, tiles, 0, k_stride, t_group, ops));
-    CUDA_CHECK(tela::kernels::pdl_launch(reduce_tiles<path>, dim3(heads), dim3(head_dim), 0, stream, pdl, rows, tiles,
-                                         0, k_stride, t_group, sum_groups, src.input == Input::centred, ops));
-    CUDA_CHECK(tela::kernels::pdl_launch(quantize_k<path>, dim3(heads, tiles), dim3(warps * 32), 0, stream, pdl, src,
-                                         order, rows, tiles, 0, ops));
+  const int k_stride = (is_8bit(path) && tiles > k_sample_target) ? std::max(1, tiles / k_sample_target) : 1;
+  const int t_group = (is_8bit(path) && k_stride >= k_fp8_sum_group) ? k_fp8_sum_group : 1;
+  const int sum_groups = div_up(tiles, t_group);
+  if constexpr (is_8bit(path)) {
+    CUDA_CHECK(cudaMemsetAsync(ops.v_peak, 0, std::size_t(heads) * head_dim * sizeof(float), stream));
   }
+  CUDA_CHECK(tela::kernels::pdl_launch(sum_k<path>, dim3(heads, sum_groups), dim3(warps * 32), 0, stream, pdl, src,
+                                       order, rows, tiles, 0, k_stride, t_group, ops));
+  CUDA_CHECK(tela::kernels::pdl_launch(reduce_tiles<path>, dim3(heads), dim3(head_dim), 0, stream, pdl, rows, tiles, 0,
+                                       k_stride, t_group, sum_groups, src.input == Input::centred, ops));
+  CUDA_CHECK(tela::kernels::pdl_launch(quantize_k<path>, dim3(heads, tiles), dim3(warps * 32), 0, stream, pdl, src,
+                                       order, rows, tiles, 0, ops));
 }
 
 DenseOperands layout_dense(Bump& b, Path path, int rows, int heads) {
@@ -436,6 +278,9 @@ DenseOperands layout_dense(Bump& b, Path path, int rows, int heads) {
   if (is_8bit(path)) {
     ops.v_peak = b.alloc<float>(h * tiles * head_dim);
     ops.v_scale = b.alloc<float>(h * head_dim);
+  }
+  if (path == Path::mma_int8) {
+    ops.v_tile_scale = b.alloc<float>(h * tiles);
   }
   if (path == Path::mma_fp4) {
     ops.k_tile_s2 = b.alloc<float>(h * tiles);

@@ -54,6 +54,7 @@ struct DenseOperands {
   float* v_peak = nullptr;
 
   float* v_scale = nullptr;
+  float* v_tile_scale = nullptr;
   std::int8_t* q = nullptr;
   float* q_scale = nullptr;
   float* k_tile_s2 = nullptr;
