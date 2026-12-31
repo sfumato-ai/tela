@@ -8,6 +8,7 @@
 #include "models/magi2/config.h"
 #include "models/magi2/dit.h"
 #include "models/magi2/schedule.h"
+#include "plan/types.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -61,8 +62,7 @@ struct WindowedSamplingRequest {
   float cfg_scale = 1.0f;
   float prefix_noise_aug = 0.0f;
   bool is_window_rope_global = false;
-  bool spark = false;
-  float spark_topk = 0.25f;
+  plan::Settings attention{};
   bool has_dub = false;
   bool has_forced_audio = false;
   model::Sampler sampler = model::Sampler::euler;

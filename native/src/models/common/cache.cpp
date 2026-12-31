@@ -57,7 +57,7 @@ void hash_bulk(Sha256& out, const void* data, std::size_t bytes) {
   for (const Digest& part : parts) out.update_val(part);
 }
 
-void hash_f64(Sha256& out, double value) noexcept {  // dead-wiring-ok: spec3-foundation-api
+void hash_f64(Sha256& out, double value) noexcept {
   constexpr std::uint64_t k_canonical_qnan_bits = 0x7ff8000000000000ULL;
   std::uint64_t bits = 0;
   if (std::isnan(value)) {
@@ -70,7 +70,7 @@ void hash_f64(Sha256& out, double value) noexcept {  // dead-wiring-ok: spec3-fo
   out.update_val(bits);
 }
 
-void hash_file_identity(Sha256& out, const fs::path& path) {  // dead-wiring-ok: spec3-foundation-api
+void hash_file_identity(Sha256& out, const fs::path& path) {
   if (path.empty()) {
     out.update_val(std::uint8_t{'M'}).update_len_str("");
     return;

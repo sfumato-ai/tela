@@ -377,6 +377,7 @@ target_link_libraries(tela_ideogram4_preview PUBLIC tela_core_host)
 
 add_library(tela_magi2_spec STATIC
   src/models/magi2/config.cpp
+  src/models/magi2/encode_cache.cpp
   src/models/magi2/names.cpp
   src/models/magi2/options.cpp
   src/models/magi2/prompt.cpp
@@ -1425,6 +1426,7 @@ if(TELA_TESTS)
   tela_add_test(l0 magi2_turbo_vaed_oracle tests/l0/magi2_turbo_vaed_oracle.cpp tela_magi2 tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 magi2_lifecycle_and_lora tests/l0/magi2_lifecycle_and_lora.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 magi2_window_lifecycle tests/l0/magi2_window_lifecycle.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
+  tela_add_test(l0 magi2_cache_and_plan_oracle tests/l0/magi2_cache_and_plan_oracle.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
   tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)
   tela_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp tela_seedvr2 tela_core)

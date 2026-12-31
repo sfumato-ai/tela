@@ -44,7 +44,7 @@ class PieceTrack {
     if (piece < N) keys_[piece].reset();
   }
 
-  void invalidate_all() noexcept {  // dead-wiring-ok: spec3-foundation-api
+  void invalidate_all() noexcept {
     for (auto& key : keys_) key.reset();
   }
 

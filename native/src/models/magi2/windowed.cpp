@@ -6,6 +6,7 @@
 #include "core/log.h"
 #include "core/pinned_uploader.h"
 #include "models/magi2/kernels/ops.h"
+#include "models/magi2/options.h"
 #include "models/magi2/sampling.h"
 
 #include <algorithm>
@@ -333,7 +334,9 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
   auto* d_clean_aud = need_a_mask_buf ? reinterpret_cast<float*>(step_arena.at(o_clean_aud)) : nullptr;
   auto* d_mask_aud = need_a_mask_buf ? reinterpret_cast<float*>(step_arena.at(o_mask_aud)) : nullptr;
 
-  const bool want_spark = req.spark && req.spark_topk > 0.0f && req.spark_topk < 1.0f;
+  const bool want_spark_any =
+      (req.attention.variant == plan::Variant::spark && req.attention.topk > 0.0f && req.attention.topk < 1.0f);
+  const int qkv_chunk_rows = resolve_qkv_chunk_rows(req.attention, 0);
   std::vector<std::pair<int, std::array<int, 3>>> ws_shapes;
   auto add_ws_shape = [&](int rows, std::array<int, 3> sz) {
     for (const auto& s : ws_shapes) {
@@ -346,7 +349,8 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
     if (need_uncond) add_ws_shape(pw.mperm_uncond.total_rows, pw.mperm_uncond.sizes);
   }
   for (const auto& [rows, sz] : ws_shapes) {
-    req.dit->prepare_workspace(rows, rows, sz, want_spark);
+    const bool shape_spark = want_spark_any && rows >= req.attention.min_rows;
+    req.dit->prepare_workspace(rows, rows, sz, shape_spark, 0, qkv_chunk_rows);
   }
 
   PinnedUploader stage("magi2_window_stage");
@@ -384,7 +388,8 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
 
   auto run_dit_step = [&](const PreparedWindow& pw, const window::Span& sp, window::PinSpan pin_v,
                           window::PinSpan pin_a, bool is_uncond, const float* x_vid_src, const float* x_aud_src,
-                          float* v_vid_out, float* v_aud_out, float sigma_v, std::uint64_t skip_layer_mask) {
+                          float* v_vid_out, float* v_aud_out, float sigma_v, int step_idx, int step_count,
+                          std::uint64_t skip_layer_mask) {
     const int cur_total_rows = is_uncond ? pw.mperm_uncond.total_rows : pw.mperm.total_rows;
     const std::array<int, 3> cur_sizes = is_uncond ? pw.mperm_uncond.sizes : pw.mperm.sizes;
     tela::magi2::ops::patchify_video(x_vid_src, d_vid_rows, v_ch, win_t, req.lat_h, req.lat_w, v_ch, stream);
@@ -406,11 +411,15 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
     fwd.total_rows = cur_total_rows;
     fwd.valid_rows = cur_total_rows;
     fwd.main_video_rows = win_n_video;
+    fwd.main_audio_rows = win_a;
     fwd.sizes = cur_sizes;
     fwd.fps_mode = (req.fps == 25.0f) ? 25 : 12;
     fwd.sigma = sigma_v;
-    fwd.spark_enabled = req.spark;
-    fwd.spark_topk = req.spark_topk;
+    fwd.step = step_idx;
+    fwd.steps = step_count;
+    fwd.spark_enabled = spark_active_for_step(req.attention, step_idx, step_count, cur_total_rows);
+    fwd.spark_topk = req.attention.topk;
+    fwd.qkv_chunk = qkv_chunk_rows;
     fwd.skip_layer_mask = skip_layer_mask;
     fwd.is_window_rope_global = req.is_window_rope_global;
     fwd.window_rope_origin = req.is_window_rope_global ? sp.rope_origin : 0.0;
@@ -577,7 +586,7 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
         }
 
         run_dit_step(pw, sp, pin_v, pin_a, is_uncond, x_vid_src, ev.x_aud, ev.v_vid_out, ev.v_aud_out, ev.sigma_v,
-                     ev.skip_layer_mask);
+                     ev.step, eff_steps, ev.skip_layer_mask);
 
         if (seq_steps < eff_steps && cur_step == seq_steps - 1 && ev.branch == EvalBranch::cond) {
           CUDA_CHECK(cudaMemcpyAsync(d_v_vid_lat, ev.v_vid_out, win_v_elems * sizeof(float), cudaMemcpyDeviceToDevice,
@@ -626,6 +635,7 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
       sreq.guidance = req.guidance;
       sreq.video_shift = req.shift;
       sreq.audio_shift = req.audio_shift;
+      sreq.step_cache = (seq_steps == eff_steps) ? req.attention : plan::Settings{};
       sreq.cancel_flag = req.cancel_flag;
 
       run_sampling_loop(sreq, sampler_arena, eval_velocity, on_win_step, stream);
@@ -738,7 +748,7 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
         std::fill_n(raw_t_h.data() + win_n_video + win_a, pw.mperm.total_rows - win_n_video - win_a, 0.0f);
         stage.upload(d_raw_t, raw_t_h.data(), static_cast<std::size_t>(pw.mperm.total_rows) * sizeof(float), stream);
 
-        run_dit_step(pw, sp, {}, {}, false, d_vid_lat, d_aud_lat, d_v_vid_lat, d_v_aud_lat, sv, 0u);
+        run_dit_step(pw, sp, {}, {}, false, d_vid_lat, d_aud_lat, d_v_vid_lat, d_v_aud_lat, sv, step, eff_steps, 0u);
 
         model::steps::velocity_to_x0(d_vid_lat, d_v_vid_lat, has_base_v_mask ? d_clean_vid : nullptr,
                                      has_base_v_mask ? d_mask_vid : nullptr, win_v_elems, sv, stream);

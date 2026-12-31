@@ -15,10 +15,13 @@
 #include "kernels/norm/norm.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/names.h"
+#include "models/magi2/options.h"
 #include "nn/ctx.h"
+#include "plan/cache.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +45,44 @@ constexpr int k_max_ring_slots = 10;
 constexpr int k_token_chunk = 4096;
 constexpr float k_rms_eps = 1e-6f;
 static_assert(sizeof(smoe::TileArgs) == k_moe_tile_args_bytes, "TileArgs size mismatch");
+
+struct ReuseStepInfo {
+  int eff_main_video = 0;
+  int eff_main_audio = 0;
+  int rbegin = 0;
+  int reusable = 0;
+  bool has_ref_gap = false;
+  bool reuse_bound = false;
+  plan::Settings reuse_cfg{};
+  int reuse_eff_max = 0;
+  bool reuse_step_active = false;
+};
+
+ReuseStepInfo resolve_reuse_step(const ForwardInput& in, const Config& cfg) noexcept {
+  ReuseStepInfo r{};
+  r.eff_main_video = (in.main_video_rows > 0) ? std::min(in.main_video_rows, in.sizes[0]) : in.sizes[0];
+  r.eff_main_audio = (in.main_audio_rows > 0) ? std::min(in.main_audio_rows, in.sizes[1]) : in.sizes[1];
+  r.rbegin = r.eff_main_video + r.eff_main_audio;
+  r.reusable = in.valid_rows - r.rbegin;
+  r.has_ref_gap = (r.eff_main_video < in.sizes[0]) || (r.eff_main_audio < in.sizes[1]);
+  r.reuse_bound =
+      (in.plan_settings != nullptr && in.plan_layout != nullptr && in.plan_resources != nullptr &&
+       in.plan_resources->cache != nullptr && in.plan_state != nullptr && in.valid_rows == in.total_rows &&
+       r.rbegin > 0 && r.reusable > 0 && in.plan_layout->rows == in.total_rows &&
+       in.plan_layout->reusable_begin == r.rbegin);
+  if (r.reuse_bound) {
+    r.reuse_cfg = reuse_only_settings(*in.plan_settings);
+    r.reuse_eff_max = std::min(plan::reuse_max_blocks(r.reuse_cfg, *in.plan_layout, cfg.num_layers),
+                               in.plan_resources->cache->blocks());
+    r.reuse_step_active = (r.reuse_eff_max > 0);
+  }
+  return r;
+}
+
+void note_magi2_graph_bypass(const char* reason) {
+  static std::atomic<std::uint64_t> seen_epoch{0};
+  perf::state().note_once(seen_epoch, "magi2_graph_bypass", reason);
+}
 
 attn::Device to_attn_device(const gpu::Facts& f) noexcept { return gpu::device(f); }
 
@@ -132,9 +173,9 @@ void for_each_modality(std::array<int, 3> sizes, Fn&& fn) {
 
 void run_mhc_pre_chunked(nn::Ctx& c, const __nv_bfloat16* s_cur, const float* proj_w, const float* bias, int m_attn,
                          std::array<int, 3> sizes, int s, int hidden, int mhc_dim, __nv_bfloat16* h_post,
-                         __nv_bfloat16* h_res, __nv_bfloat16* inp, cudaStream_t stream) {
+                         __nv_bfloat16* h_res, __nv_bfloat16* inp, int token_chunk, cudaStream_t stream) {
   const auto scope = c.scope();
-  const int chunk = std::min(s, k_token_chunk);
+  const int chunk = std::min(s, token_chunk);
   auto h_logits = c.alloc<float>(chunk, 24);
   if (c.is_measuring()) return;
 
@@ -273,12 +314,12 @@ void run_single_lora(nn::Ctx& c, const std::vector<lora::Factors>& lf, const __n
 
 void run_linear_chunked(nn::Ctx& c, const seppia::gpu::Facts& facts, const linear::ext::Weight& w,
                         const std::vector<lora::Factors>* lf, const __nv_bfloat16* x, int rows, int out_cols,
-                        __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream) {
+                        __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream, int token_chunk = k_token_chunk) {
   const auto hoist_scope = c.scope();
   const linear::ext::Weight eff_w = prepare_dense_weight(c, w, rows, false, stream);
   const int cols = eff_w.is_asym_w4a8 ? eff_w.asym.cols : eff_w.dense.cols;
-  for (int r0 = 0; r0 < rows; r0 += k_token_chunk) {
-    const int cnt = std::min(k_token_chunk, rows - r0);
+  for (int r0 = 0; r0 < rows; r0 += token_chunk) {
+    const int cnt = std::min(token_chunk, rows - r0);
     const __nv_bfloat16* xc = x ? (x + static_cast<std::size_t>(r0) * static_cast<std::size_t>(cols)) : nullptr;
     __nv_bfloat16* yc = y ? (y + static_cast<std::size_t>(r0) * static_cast<std::size_t>(out_cols)) : nullptr;
     {
@@ -298,11 +339,11 @@ void run_linear_chunked(nn::Ctx& c, const seppia::gpu::Facts& facts, const linea
 void run_grouped_linear(nn::Ctx& c, const seppia::gpu::Facts& facts, const linear::ext::Weight& w,
                         const std::array<std::vector<lora::Factors>, 3>* loras, int num_mod,
                         const __nv_bfloat16* x, std::array<int, 3> sizes, int total_rows, int out_cols,
-                        __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream) {
+                        __nv_bfloat16* y, const float* sigma_dev, cudaStream_t stream, int token_chunk = k_token_chunk) {
   const int cols = w.is_asym_w4a8 ? w.asym.cols : w.dense.cols;
   if (num_mod == 1) {
     const std::vector<lora::Factors>* lf = loras ? &(*loras)[0] : nullptr;
-    run_linear_chunked(c, facts, w, lf, x, total_rows, out_cols, y, sigma_dev, stream);
+    run_linear_chunked(c, facts, w, lf, x, total_rows, out_cols, y, sigma_dev, stream, token_chunk);
     return;
   }
 
@@ -314,7 +355,7 @@ void run_grouped_linear(nn::Ctx& c, const seppia::gpu::Facts& facts, const linea
       const std::vector<lora::Factors>* lf = loras ? &(*loras)[static_cast<std::size_t>(m)] : nullptr;
       const __nv_bfloat16* xm = x ? (x + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(cols)) : nullptr;
       __nv_bfloat16* ym = y ? (y + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(out_cols)) : nullptr;
-      run_linear_chunked(c, facts, wm, lf, xm, nm, out_cols, ym, sigma_dev, stream);
+      run_linear_chunked(c, facts, wm, lf, xm, nm, out_cols, ym, sigma_dev, stream, token_chunk);
     }
     row_off += nm;
   }
@@ -382,7 +423,9 @@ Dit& Dit::operator=(Dit&& other) noexcept {
   lora_arena_ = std::move(other.lora_arena_);
   sigma_arena_ = std::move(other.sigma_arena_);
   spark_perm_arena_ = std::move(other.spark_perm_arena_);
+  active_perm_arena_ = std::move(other.active_perm_arena_);
   spark_perm_rows_ = std::exchange(other.spark_perm_rows_, 0);
+  active_perm_rows_ = std::exchange(other.active_perm_rows_, 0);
   ring_slots_ = std::exchange(other.ring_slots_, 0);
   moe_token_chunk_ = std::exchange(other.moe_token_chunk_, k_min_moe_token_chunk);
   layer_loras_ = std::move(other.layer_loras_);
@@ -439,6 +482,22 @@ void Dit::ensure_spark_perm(int sparse_rows, cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpyAsync(spark_perm_arena_.at(0), host_perm.data(), bytes, cudaMemcpyHostToDevice, stream));
   gpu::sync_setup(stream);
   spark_perm_rows_ = sparse_rows;
+}
+
+void Dit::ensure_active_perm(int active_rows, cudaStream_t stream) {
+  if (active_rows <= 0) return;
+  if (active_perm_rows_ >= active_rows && active_perm_arena_.capacity() > 0) return;
+  clear_graph();
+  const std::size_t bytes = checked::mul(static_cast<std::size_t>(active_rows), sizeof(std::int32_t));
+  const gpu::DeviceGuard dg(device_);
+  if (active_perm_arena_.capacity() < bytes) {
+    active_perm_arena_.resize(checked::round_up(bytes, k_align));
+  }
+  std::vector<std::int32_t> host_perm(static_cast<std::size_t>(active_rows));
+  for (int i = 0; i < active_rows; ++i) host_perm[static_cast<std::size_t>(i)] = i;
+  CUDA_CHECK(cudaMemcpyAsync(active_perm_arena_.at(0), host_perm.data(), bytes, cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+  active_perm_rows_ = active_rows;
 }
 
 void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
@@ -564,7 +623,9 @@ void Dit::release_arenas() noexcept {
   lora_arena_.release();
   sigma_arena_.release();
   spark_perm_arena_.release();
+  active_perm_arena_.release();
   spark_perm_rows_ = 0;
+  active_perm_rows_ = 0;
 }
 
 void Dit::free_vram(cudaStream_t stream) {
@@ -588,7 +649,7 @@ void Dit::release_all() noexcept { release_vram(nullptr); }
 
 std::size_t Dit::vram_bytes() const noexcept {
   return weights_.vram_mapped_bytes() + scratch_arena_.capacity() + ring_arena_.capacity() + lora_arena_.capacity() +
-         sigma_arena_.capacity() + spark_perm_arena_.capacity();
+         sigma_arena_.capacity() + spark_perm_arena_.capacity() + active_perm_arena_.capacity();
 }
 
 GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const noexcept {
@@ -597,6 +658,7 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   k.s = in.total_rows;
   k.valid = in.valid_rows;
   k.main_video_rows = in.main_video_rows;
+  k.main_audio_rows = in.main_audio_rows;
   k.l_video = in.sizes[0];
   k.l_audio = in.sizes[1];
   k.l_text = in.sizes[2];
@@ -615,6 +677,20 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   k.spark_enabled = in.spark_enabled;
   k.spark_topk = in.spark_enabled ? in.spark_topk : 0.0f;
   k.spark_perm_ptr = in.spark_enabled ? reinterpret_cast<std::uintptr_t>(spark_perm_arena_.at(0)) : 0u;
+  k.qkv_chunk = in.qkv_chunk;
+  k.active_rows = in.valid_rows;
+  k.reuse_mode = attn::Reuse::none;
+  k.reuse_depth = 0;
+  if (loaded_) {
+    const ReuseStepInfo ri = resolve_reuse_step(in, weights_.config());
+    if (ri.reuse_step_active) {
+      const plan::Position at0{in.step, in.steps, 0, weights_.config().num_layers, in.plan_layout};
+      const attn::Rows r0 = plan::decide_rows(ri.reuse_cfg, at0);
+      k.active_rows = r0.active_rows;
+      k.reuse_mode = r0.reuse;
+      k.reuse_depth = std::min(plan::reuse_blocks_for_step(ri.reuse_cfg, at0), ri.reuse_eff_max);
+    }
+  }
   k.tier_layout_hash = weights_.tier_layout_hash();
   k.video_in_ptr = reinterpret_cast<std::uintptr_t>(in.video_rows_f32);
   k.audio_in_ptr = reinterpret_cast<std::uintptr_t>(in.audio_rows_f32);
@@ -641,22 +717,24 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   return k;
 }
 
-std::size_t Dit::scratch_bytes_for_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes,
-                                         bool spark_enabled, int moe_chunk) const {
+std::size_t Dit::scratch_bytes_for_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
+                                         int moe_chunk, int reuse_tail_rows, int qkv_chunk) const {
   TELA_CHECK(loaded_, "magi2 dit: scratch_bytes called before load");
   ForwardInput dummy{};
   dummy.total_rows = total_rows;
   dummy.valid_rows = valid_rows;
   dummy.sizes = sizes;
   dummy.spark_enabled = spark_enabled;
+  dummy.qkv_chunk = qkv_chunk;
   nn::Ctx m = nn::Ctx::measure();
-  execute_forward(m, dummy, nullptr, nullptr, moe_chunk);
+  execute_forward(m, dummy, nullptr, nullptr, moe_chunk, reuse_tail_rows);
   return m.total_bytes(k_align);
 }
 
-std::size_t Dit::scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
-                               bool spark_enabled) const {
-  return scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, moe_token_chunk_);
+std::size_t Dit::scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
+                               int reuse_tail_rows, int qkv_chunk) const {
+  return scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, moe_token_chunk_, reuse_tail_rows,
+                                 qkv_chunk);
 }
 
 std::size_t Dit::ring_bytes() const noexcept {
@@ -668,10 +746,11 @@ std::size_t Dit::ring_bytes() const noexcept {
   return ring_arena_bytes_sat(sp.slot_bytes, slots, weights_.post_upload_scratch_bytes());
 }
 
-std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
-                                        bool spark_enabled) const {
+std::size_t Dit::workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
+                                        int reuse_tail_rows, int qkv_chunk) const {
   const int chosen_chunk = compute_moe_token_chunk(total_rows);
-  const std::size_t need_s = scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, chosen_chunk);
+  const std::size_t need_s =
+      scratch_bytes_for_chunk(total_rows, valid_rows, sizes, spark_enabled, chosen_chunk, reuse_tail_rows, qkv_chunk);
   const std::size_t ds = vram::sat_sub(need_s, scratch_arena_.capacity());
   const Pieces& sp = weights_.stream_pieces();
   if (sp.copies.empty() || sp.slot_bytes == 0u) return ds;
@@ -713,7 +792,8 @@ int Dit::compute_moe_token_chunk(int total_rows) const noexcept {
   }
 }
 
-void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled) {
+void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
+                            int reuse_tail_rows, int qkv_chunk) {
   TELA_CHECK(loaded_, "magi2 dit: prepare_workspace called before load");
   const gpu::DeviceGuard dg(device_);
   ensure_sigma_slot();
@@ -722,13 +802,13 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
     clear_graph();
     moe_token_chunk_ = chosen_chunk;
   }
-  std::size_t need = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled);
+  std::size_t need = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
   if (scratch_arena_.capacity() < need) {
     clear_graph();
     if (moe_token_chunk_ > k_min_moe_token_chunk && !scratch_arena_.try_resize(need)) {
       perf::state().note("magi2_moe_chunk_fallback", "scratch_resize_oom");
       moe_token_chunk_ = k_min_moe_token_chunk;
-      need = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled);
+      need = scratch_bytes(total_rows, valid_rows, sizes, spark_enabled, reuse_tail_rows, qkv_chunk);
     }
     if (scratch_arena_.capacity() < need) {
       scratch_arena_.resize(need);
@@ -760,8 +840,8 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
   ring_slots_ = slots;
 }
 
-void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream,
-                          int moe_chunk_limit) const {
+void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream, int moe_chunk_limit,
+                          int reuse_tail_rows) const {
   const Config& cfg = weights_.config();
   const int s = in.total_rows;
   const int valid = in.valid_rows;
@@ -771,12 +851,33 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
   const int kv_dim = cfg.kv_dim();
   const int qkv_rows = cfg.qkv_rows();
   const int rope_cols = cfg.use_multimodal_rope ? 96 : 72;
+  const int token_chunk = (in.qkv_chunk > 0) ? in.qkv_chunk : k_token_chunk;
   const bool measuring = c.is_measuring();
   const float* sigma_dev = measuring ? nullptr : reinterpret_cast<const float*>(sigma_arena_.at(0));
+
+  const ReuseStepInfo ri = measuring ? ReuseStepInfo{} : resolve_reuse_step(in, cfg);
+  const int eff_main_video = ri.eff_main_video;
+  const int eff_main_audio = ri.eff_main_audio;
+  const int rbegin = ri.rbegin;
+  const int reusable = ri.reusable;
+  const bool has_ref_gap = ri.has_ref_gap;
+  const bool reuse_bound = ri.reuse_bound;
+  const plan::Settings reuse_cfg = ri.reuse_cfg;
+  const int reuse_eff_max = ri.reuse_eff_max;
+  const int reuse_b_step1 = plan::scaled_blocks(plan::k_adaptive_step1_ratio, cfg.num_layers);
+  const int reuse_b_step2 = plan::scaled_blocks(plan::k_adaptive_step2_ratio, cfg.num_layers);
 
   auto blas_ws = c.alloc_ws(k_blas_ws_bytes);
   auto rope = c.alloc<float>(s, rope_cols);
   auto hidden_a = c.alloc<__nv_bfloat16>(s, mhc_dim);
+
+  if (measuring && reuse_tail_rows > 0) {
+    const auto reuse_measure_scope = c.scope();
+    const int aud_rows = (in.sizes[1] > 0 && reuse_tail_rows > 1) ? std::min(reuse_tail_rows - 1, in.sizes[1]) : 0;
+    const int tail_rows = reuse_tail_rows - aud_rows;
+    (void)c.alloc<__nv_bfloat16>(tail_rows, mhc_dim);
+    if (aud_rows > 0) (void)c.alloc<__nv_bfloat16>(aud_rows, mhc_dim);
+  }
 
   if (!measuring) {
     tela::magi2::ops::compute_fourier_rope96(in.coords_f32, rope.data, s, cfg.use_multimodal_rope, stream);
@@ -852,6 +953,32 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
 
   __nv_bfloat16* s_cur = hidden_a.data;
 
+  auto compact_audio_to_active = [&] {
+    if (eff_main_audio <= 0 || eff_main_video == in.sizes[0]) return;
+    const auto tmp_scope = c.scope();
+    auto tmp_aud = c.alloc<__nv_bfloat16>(eff_main_audio, mhc_dim);
+    const std::size_t aud_bytes =
+        static_cast<std::size_t>(eff_main_audio) * static_cast<std::size_t>(mhc_dim) * sizeof(__nv_bfloat16);
+    CUDA_CHECK(cudaMemcpyAsync(tmp_aud.data, s_cur + std::size_t(in.sizes[0]) * mhc_dim, aud_bytes,
+                               cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(s_cur + std::size_t(eff_main_video) * mhc_dim, tmp_aud.data, aud_bytes,
+                               cudaMemcpyDeviceToDevice, stream));
+  };
+
+  auto unpack_audio_from_active = [&] {
+    if (eff_main_audio <= 0 || eff_main_video == in.sizes[0]) return;
+    const auto tmp_scope = c.scope();
+    auto tmp_aud = c.alloc<__nv_bfloat16>(eff_main_audio, mhc_dim);
+    const std::size_t aud_bytes =
+        static_cast<std::size_t>(eff_main_audio) * static_cast<std::size_t>(mhc_dim) * sizeof(__nv_bfloat16);
+    CUDA_CHECK(cudaMemcpyAsync(tmp_aud.data, s_cur + std::size_t(eff_main_video) * mhc_dim, aud_bytes,
+                               cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(s_cur + std::size_t(in.sizes[0]) * mhc_dim, tmp_aud.data, aud_bytes,
+                               cudaMemcpyDeviceToDevice, stream));
+  };
+
+  bool compacted_active = false;
+
   for (int l = 0; l < cfg.num_layers; ++l) {
     if (!measuring) throw_if_cancelled(cancel_flag_);
     const LayerPieces& lp = weights_.layer_pieces(l);
@@ -859,6 +986,50 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
     const int m_attn = cfg.attn_modalities(l);
     const bool split_mlp = (lp.mlp_piece != lp.attn_piece);
     const bool split_down = (lp.mlp_down_piece != lp.mlp_piece);
+
+    const plan::Position plan_at{in.step, in.steps, l, cfg.num_layers, in.plan_layout};
+    attn::Rows layer_rows{valid, attn::Reuse::none};
+    if (reuse_bound && reuse_eff_max > 0) {
+      if (!has_ref_gap) {
+        layer_rows =
+            plan::begin_block(reuse_cfg, plan_at, *in.plan_resources, in.plan_state, s_cur, stream, false);
+      } else {
+        const bool maybe_boundary = (l == reuse_eff_max || l == reuse_b_step1 || l == reuse_b_step2);
+        if (compacted_active && maybe_boundary) {
+          const auto tail_scope = c.scope();
+          auto tail_buf = c.alloc<__nv_bfloat16>(reusable, mhc_dim);
+          layer_rows = plan::begin_block(reuse_cfg, plan_at, *in.plan_resources, in.plan_state, tail_buf.data,
+                                         stream, true);
+          if (layer_rows.reuse == attn::Reuse::none) {
+            unpack_audio_from_active();
+            tela::magi2::ops::scatter_rows_bf16(tail_buf.data, in.inv_perm + rbegin, s_cur, reusable, s, mhc_dim,
+                                                stream);
+            compacted_active = false;
+          }
+        } else if (!compacted_active && maybe_boundary) {
+          const auto tail_scope = c.scope();
+          auto tail_buf = c.alloc<__nv_bfloat16>(reusable, mhc_dim);
+          tela::magi2::ops::modality_unpermute_bf16(s_cur, in.inv_perm + rbegin, tail_buf.data, reusable, s, mhc_dim,
+                                                    stream);
+          layer_rows = plan::begin_block(reuse_cfg, plan_at, *in.plan_resources, in.plan_state, tail_buf.data,
+                                         stream, true);
+        } else {
+          layer_rows =
+              plan::begin_block(reuse_cfg, plan_at, *in.plan_resources, in.plan_state, nullptr, stream, false);
+        }
+      }
+      if (layer_rows.reuse == attn::Reuse::load && has_ref_gap && !compacted_active) {
+        compact_audio_to_active();
+        compacted_active = true;
+      }
+    }
+
+    const bool layer_is_load = (!measuring && layer_rows.reuse == attn::Reuse::load);
+    const int eff_s = layer_is_load ? rbegin : s;
+    const std::array<int, 3> eff_sizes =
+        layer_is_load ? std::array<int, 3>{eff_main_video, eff_main_audio, 0} : in.sizes;
+    const std::int32_t* eff_perm =
+        (layer_is_load && has_ref_gap) ? reinterpret_cast<const std::int32_t*>(active_perm_arena_.at(0)) : in.perm;
 
     const bool skip_layer = !measuring && l < 64 && (((in.skip_layer_mask >> l) & std::uint64_t{1}) != 0u);
     if (skip_layer) {
@@ -877,26 +1048,25 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
       }
       continue;
     }
-
     PiecePin attn_lease = acquire_piece(weights_, ring, lp.attn_piece, measuring);
     const LayerAttnWeights aw =
         weights_.bind_layer_attn(l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : attn_lease.ptr);
 
     {
       const auto attn_scope = c.scope();
-      auto h_post = c.alloc<__nv_bfloat16>(s, 4);
-      auto h_res = c.alloc<__nv_bfloat16>(s, 16);
-      auto x_buf = c.alloc<__nv_bfloat16>(s, hidden);
-      auto g_logits = c.alloc<float>(s, cfg.q_heads);
+      auto h_post = c.alloc<__nv_bfloat16>(eff_s, 4);
+      auto h_res = c.alloc<__nv_bfloat16>(eff_s, 16);
+      auto x_buf = c.alloc<__nv_bfloat16>(eff_s, hidden);
+      auto g_logits = c.alloc<float>(eff_s, cfg.q_heads);
 
-      run_mhc_pre_chunked(c, s_cur, aw.mhc_attn_proj, aw.mhc_attn_bias, m_attn, in.sizes, s, hidden, mhc_dim,
-                          h_post.data, h_res.data, x_buf.data, stream);
+      run_mhc_pre_chunked(c, s_cur, aw.mhc_attn_proj, aw.mhc_attn_bias, m_attn, eff_sizes, eff_s, hidden, mhc_dim,
+                          h_post.data, h_res.data, x_buf.data, token_chunk, stream);
 
       if (!measuring) {
         if (m_attn == 1) {
-          norm::rms_norm(x_buf.data, aw.pre_norm, s, hidden, k_rms_eps, x_buf.data, stream);
+          norm::rms_norm(x_buf.data, aw.pre_norm, eff_s, hidden, k_rms_eps, x_buf.data, stream);
         } else {
-          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+          for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
             norm::rms_norm(x_buf.data + std::size_t(ro) * hidden, aw.pre_norm + std::size_t(m) * hidden, nm, hidden,
                            k_rms_eps, x_buf.data + std::size_t(ro) * hidden, stream);
           });
@@ -905,10 +1075,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
 
       if (!measuring) {
         if (m_attn == 1) {
-          tela::magi2::ops::bf16_skinny_proj_to_f32(x_buf.data, aw.linear_g, nullptr, g_logits.data, s, hidden,
+          tela::magi2::ops::bf16_skinny_proj_to_f32(x_buf.data, aw.linear_g, nullptr, g_logits.data, eff_s, hidden,
                                                     cfg.q_heads, stream);
         } else {
-          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+          for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
             tela::magi2::ops::bf16_skinny_proj_to_f32(x_buf.data + std::size_t(ro) * hidden,
                                                       aw.linear_g + std::size_t(m) * cfg.q_heads * hidden, nullptr,
                                                       g_logits.data + std::size_t(ro) * cfg.q_heads, nm, hidden,
@@ -931,13 +1101,14 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 (m_attn == 1) ? aw.linear_qkv : slice_ext_weight(aw.linear_qkv, m * qkv_rows, qkv_rows, measuring);
             const linear::ext::Weight wm = prepare_dense_weight(c, wm_raw, nm, false, stream);
             const std::vector<lora::Factors>& lf = ll.qkv[static_cast<std::size_t>(m)];
-            for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
-              const int cnt = std::min(k_token_chunk, nm - r0);
+            for (int r0 = 0; r0 < nm; r0 += token_chunk) {
+              const int cnt = std::min(token_chunk, nm - r0);
               const int r = ro + r0;
               const auto chunk_scope = c.scope();
               auto qkv_c = c.alloc<__nv_bfloat16>(cnt, qkv_rows);
               const __nv_bfloat16* xc = x_buf.data ? (x_buf.data + std::size_t(r) * hidden) : nullptr;
-              run_linear_chunked(c, seppia_facts_, wm, &lf, xc, cnt, qkv_rows, qkv_c.data, sigma_dev, stream);
+              run_linear_chunked(c, seppia_facts_, wm, &lf, xc, cnt, qkv_rows, qkv_c.data, sigma_dev, stream,
+                                 token_chunk);
               auto q_mod_c = c.alloc<__nv_bfloat16>(cnt, q_dim);
               auto k_mod_c = c.alloc<__nv_bfloat16>(cnt, kv_dim);
               auto v_mod_c = c.alloc<__nv_bfloat16>(cnt, kv_dim);
@@ -945,19 +1116,23 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 tela::magi2::ops::split_qkv_bf16(qkv_c.data, q_mod_c.data, k_mod_c.data, v_mod_c.data, cnt, q_dim,
                                                  kv_dim, stream);
                 tela::magi2::ops::rms_norm_rope96_scatter_bf16(q_mod_c.data, aw.q_norm + std::size_t(m) * cfg.head_dim,
-                                                               rope.data, in.perm + r, q_seq.data, cnt, s, cfg.q_heads,
+                                                               rope.data, eff_perm + r, q_seq.data, cnt, s, cfg.q_heads,
                                                                cfg.head_dim, k_rms_eps, stream);
                 tela::magi2::ops::rms_norm_rope96_scatter_bf16(k_mod_c.data, aw.k_norm + std::size_t(m) * cfg.head_dim,
-                                                               rope.data, in.perm + r, k_seq.data, cnt, s, cfg.kv_heads,
-                                                               cfg.head_dim, k_rms_eps, stream);
-                tela::magi2::ops::scatter_rows_bf16(v_mod_c.data, in.perm + r, v_seq.data, cnt, s, kv_dim, stream);
+                                                               rope.data, eff_perm + r, k_seq.data, cnt, s,
+                                                               cfg.kv_heads, cfg.head_dim, k_rms_eps, stream);
+                tela::magi2::ops::scatter_rows_bf16(v_mod_c.data, eff_perm + r, v_seq.data, cnt, s, kv_dim, stream);
               }
             }
           };
           if (m_attn == 1) {
-            run_qkv_mod(0, 0, s);
+            run_qkv_mod(0, 0, eff_s);
           } else {
-            for_each_modality(in.sizes, run_qkv_mod);
+            for_each_modality(eff_sizes, run_qkv_mod);
+          }
+          if (layer_is_load && rbegin < s) {
+            CUDA_CHECK(cudaMemsetAsync(q_seq.data + std::size_t(rbegin) * q_dim, 0,
+                                       static_cast<std::size_t>(s - rbegin) * q_dim * sizeof(__nv_bfloat16), stream));
           }
         }
 
@@ -994,7 +1169,12 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               aa.workspace = aws.data;
               aa.workspace_bytes = aws.bytes;
               attn::Plan aplan{};
-              aplan.rows.active_rows = valid;
+              if (reuse_bound && layer_rows.reuse != attn::Reuse::none) {
+                aplan = plan::make(reuse_cfg, plan_at, layer_rows, aa, *in.plan_resources, in.plan_state, nullptr,
+                                   stream);
+              } else {
+                aplan.rows = layer_rows;
+              }
               if (active_spark.has_value()) {
                 const auto* perm_ptr = reinterpret_cast<const std::int32_t*>(spark_perm_arena_.at(0));
                 aplan.keys = attn::Keys::routed;
@@ -1013,29 +1193,29 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         }
 
         if (!measuring) {
-          tela::magi2::ops::modality_permute_mul_attn_gate_bf16(attn_seq.data, in.perm, g_logits.data, q_seq.data, s, s,
-                                                                cfg.q_heads, cfg.head_dim, stream);
+          tela::magi2::ops::modality_permute_mul_attn_gate_bf16(attn_seq.data, eff_perm, g_logits.data, q_seq.data,
+                                                                eff_s, s, cfg.q_heads, cfg.head_dim, stream);
         }
 
-        run_grouped_linear(c, seppia_facts_, aw.linear_proj, &ll.proj, m_attn, q_seq.data, in.sizes, s, hidden,
-                           x_buf.data, sigma_dev, stream);
+        run_grouped_linear(c, seppia_facts_, aw.linear_proj, &ll.proj, m_attn, q_seq.data, eff_sizes, eff_s, hidden,
+                           x_buf.data, sigma_dev, stream, token_chunk);
       }
 
       if (!measuring) {
-        tela::magi2::ops::mhc_post(s_cur, x_buf.data, h_post.data, h_res.data, s_cur, s, hidden, stream);
+        tela::magi2::ops::mhc_post(s_cur, x_buf.data, h_post.data, h_res.data, s_cur, eff_s, hidden, stream);
       }
     }
 
     {
       const auto mlp_scope = c.scope();
-      auto h_post = c.alloc<__nv_bfloat16>(s, 4);
-      auto h_res = c.alloc<__nv_bfloat16>(s, 16);
-      auto branch_out = c.alloc<__nv_bfloat16>(s, hidden);
+      auto h_post = c.alloc<__nv_bfloat16>(eff_s, 4);
+      auto h_res = c.alloc<__nv_bfloat16>(eff_s, 16);
+      auto branch_out = c.alloc<__nv_bfloat16>(eff_s, hidden);
 
       if (!cfg.is_moe_layer(l)) {
         auto prep_dense_x = [&](PiecePin& mlp_lease, __nv_bfloat16* x_norm_ptr) -> LayerDenseMlpWeights {
-          run_mhc_pre_chunked(c, s_cur, aw.mhc_mlp_proj, aw.mhc_mlp_bias, m_attn, in.sizes, s, hidden, mhc_dim,
-                              h_post.data, h_res.data, x_norm_ptr, stream);
+          run_mhc_pre_chunked(c, s_cur, aw.mhc_mlp_proj, aw.mhc_mlp_bias, m_attn, eff_sizes, eff_s, hidden, mhc_dim,
+                              h_post.data, h_res.data, x_norm_ptr, token_chunk, stream);
 
           if (split_mlp) attn_lease.release();
           if (split_mlp) mlp_lease = acquire_piece(weights_, ring, lp.mlp_piece, measuring);
@@ -1045,7 +1225,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr,
               measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr);
           if (!measuring) {
-            for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+            for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
               norm::rms_norm(x_norm_ptr + std::size_t(ro) * hidden, mw_gu.pre_norm + std::size_t(m) * hidden, nm,
                              hidden, k_rms_eps, x_norm_ptr + std::size_t(ro) * hidden, stream);
             });
@@ -1054,10 +1234,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         };
 
         if (!split_down) {
-          auto x_norm = c.alloc<__nv_bfloat16>(s, hidden);
+          auto x_norm = c.alloc<__nv_bfloat16>(eff_s, hidden);
           PiecePin mlp_lease;
           const LayerDenseMlpWeights mw_gu = prep_dense_x(mlp_lease, x_norm.data);
-          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+          for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
             const auto dense_hoist_scope = c.scope();
             const linear::ext::Weight gu_w = prepare_dense_weight(
                 c,
@@ -1069,8 +1249,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                                      stream);
             const std::vector<lora::Factors>& gu_lf = ll.mm_gu[static_cast<std::size_t>(m)];
             const std::vector<lora::Factors>& dn_lf = ll.mm_dn[static_cast<std::size_t>(m)];
-            for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
-              const int cnt = std::min(k_token_chunk, nm - r0);
+            for (int r0 = 0; r0 < nm; r0 += token_chunk) {
+              const int cnt = std::min(token_chunk, nm - r0);
               const int r = ro + r0;
               const auto chunk_scope = c.scope();
               auto gu_c = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.intermediate_size);
@@ -1078,22 +1258,23 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
               __nv_bfloat16* yc = branch_out.data ? (branch_out.data + std::size_t(r) * hidden) : nullptr;
               run_linear_chunked(c, seppia_facts_, gu_w, &gu_lf, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
-                                 sigma_dev, stream);
+                                 sigma_dev, stream, token_chunk);
               if (!measuring) {
                 tela::magi2::ops::swiglu7_bf16(gu_c.data, act_c.data, cnt, cfg.intermediate_size, stream);
               }
-              run_linear_chunked(c, seppia_facts_, dn_w, &dn_lf, act_c.data, cnt, hidden, yc, sigma_dev, stream);
+              run_linear_chunked(c, seppia_facts_, dn_w, &dn_lf, act_c.data, cnt, hidden, yc, sigma_dev, stream,
+                                 token_chunk);
             }
           });
           if (split_mlp) mlp_lease.release();
         } else {
-          auto act = c.alloc<__nv_bfloat16>(s, cfg.intermediate_size);
+          auto act = c.alloc<__nv_bfloat16>(eff_s, cfg.intermediate_size);
           {
             const auto prep_dense_scope = c.scope();
-            auto x_norm = c.alloc<__nv_bfloat16>(s, hidden);
+            auto x_norm = c.alloc<__nv_bfloat16>(eff_s, hidden);
             PiecePin mlp_lease;
             const LayerDenseMlpWeights mw_gu = prep_dense_x(mlp_lease, x_norm.data);
-            for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+            for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
               const auto dense_hoist_scope = c.scope();
               const linear::ext::Weight gu_w = prepare_dense_weight(
                   c,
@@ -1101,14 +1282,14 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                                    measuring),
                   nm, false, stream);
               const std::vector<lora::Factors>& gu_lf = ll.mm_gu[static_cast<std::size_t>(m)];
-              for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
-                const int cnt = std::min(k_token_chunk, nm - r0);
+              for (int r0 = 0; r0 < nm; r0 += token_chunk) {
+                const int cnt = std::min(token_chunk, nm - r0);
                 const int r = ro + r0;
                 const auto chunk_scope = c.scope();
                 auto gu_c = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.intermediate_size);
                 const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
                 run_linear_chunked(c, seppia_facts_, gu_w, &gu_lf, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
-                                   sigma_dev, stream);
+                                   sigma_dev, stream, token_chunk);
                 if (!measuring) {
                   tela::magi2::ops::swiglu7_bf16(gu_c.data, act.data + std::size_t(r) * cfg.intermediate_size, cnt,
                                                  cfg.intermediate_size, stream);
@@ -1121,8 +1302,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           const LayerDenseMlpWeights mw_dn = weights_.bind_layer_mlp(
               l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : dn_lease.ptr,
               measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : dn_lease.ptr);
-          run_grouped_linear(c, seppia_facts_, mw_dn.down_proj, &ll.mm_dn, 3, act.data, in.sizes, s, hidden,
-                             branch_out.data, sigma_dev, stream);
+          run_grouped_linear(c, seppia_facts_, mw_dn.down_proj, &ll.mm_dn, 3, act.data, eff_sizes, eff_s, hidden,
+                             branch_out.data, sigma_dev, stream, token_chunk);
           dn_lease.release();
         }
       } else {
@@ -1132,15 +1313,15 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         const int top_k = cfg.moe_top_k;
         const int e_inter = cfg.expert_intermediate;
 
-        auto split_out = c.alloc<__nv_bfloat16>(s, mid);
+        auto split_out = c.alloc<__nv_bfloat16>(eff_s, mid);
         PiecePin mlp_lease;
         LayerDenseMlpWeights mw{};
 
         {
           const auto prep_mlp_scope = c.scope();
-          auto x_norm = c.alloc<__nv_bfloat16>(s, hidden);
-          run_mhc_pre_chunked(c, s_cur, aw.mhc_mlp_proj, aw.mhc_mlp_bias, m_attn, in.sizes, s, hidden, mhc_dim,
-                              h_post.data, h_res.data, x_norm.data, stream);
+          auto x_norm = c.alloc<__nv_bfloat16>(eff_s, hidden);
+          run_mhc_pre_chunked(c, s_cur, aw.mhc_mlp_proj, aw.mhc_mlp_bias, m_attn, eff_sizes, eff_s, hidden, mhc_dim,
+                              h_post.data, h_res.data, x_norm.data, token_chunk, stream);
 
           if (split_mlp) attn_lease.release();
           if (split_mlp) mlp_lease = acquire_piece(weights_, ring, lp.mlp_piece, measuring);
@@ -1150,20 +1331,20 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr);
 
           if (!measuring) {
-            for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+            for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
               norm::rms_norm(x_norm.data + std::size_t(ro) * hidden, mw.pre_norm + std::size_t(m) * hidden, nm, hidden,
                              k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
             });
           }
 
           const int active_modalities =
-              (in.sizes[0] > 0 ? 1 : 0) + (in.sizes[1] > 0 ? 1 : 0) + (in.sizes[2] > 0 ? 1 : 0);
-          const linear::ext::Weight split_w = prepare_dense_weight(c, mw.split_linear, s, true, stream);
-          const linear::ext::Weight sh_gu_w = prepare_dense_weight(c, mw.shared_gate_up_proj, s, true, stream);
+              (eff_sizes[0] > 0 ? 1 : 0) + (eff_sizes[1] > 0 ? 1 : 0) + (eff_sizes[2] > 0 ? 1 : 0);
+          const linear::ext::Weight split_w = prepare_dense_weight(c, mw.split_linear, eff_s, true, stream);
+          const linear::ext::Weight sh_gu_w = prepare_dense_weight(c, mw.shared_gate_up_proj, eff_s, true, stream);
           const linear::ext::Weight sh_dn_w =
-              prepare_dense_weight(c, mw.shared_down_proj, s, active_modalities > 1, stream);
+              prepare_dense_weight(c, mw.shared_down_proj, eff_s, active_modalities > 1, stream);
 
-          for_each_modality(in.sizes, [&](int m, int ro, int nm) {
+          for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
             const auto mod_hoist_scope = c.scope();
             const linear::ext::Weight md_gu_w = prepare_dense_weight(
                 c,
@@ -1176,8 +1357,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             const std::vector<lora::Factors>& gu_lf = ll.mod_gu[static_cast<std::size_t>(m)];
             const std::vector<lora::Factors>& dn_lf = ll.mod_dn[static_cast<std::size_t>(m)];
 
-            for (int r0 = 0; r0 < nm; r0 += k_token_chunk) {
-              const int cnt = std::min(k_token_chunk, nm - r0);
+            for (int r0 = 0; r0 < nm; r0 += token_chunk) {
+              const int cnt = std::min(token_chunk, nm - r0);
               const int r = ro + r0;
               const auto chunk_scope = c.scope();
               const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
@@ -1201,7 +1382,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                   if (!measuring) linear::ext::multiply_i8(x_coded, w_eff, dst, stream);
                   if (lf && !lf->empty()) run_single_lora(c, *lf, xc, cnt, hidden, out_cols, dst, sigma_dev, stream);
                 } else {
-                  run_linear_chunked(c, seppia_facts_, w_eff, lf, xc, cnt, out_cols, dst, sigma_dev, stream);
+                  run_linear_chunked(c, seppia_facts_, w_eff, lf, xc, cnt, out_cols, dst, sigma_dev, stream,
+                                     token_chunk);
                 }
               };
 
@@ -1216,7 +1398,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                   tela::magi2::ops::swiglu7_bf16(sh_gu.data, sh_act.data, cnt, cfg.shared_intermediate, stream);
                 }
                 run_linear_chunked(c, seppia_facts_, sh_dn_w, &ll.shared_dn, sh_act.data, cnt, hidden, yc, sigma_dev,
-                                   stream);
+                                   stream, token_chunk);
               }
 
               {
@@ -1229,7 +1411,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                   tela::magi2::ops::swiglu7_bf16(md_gu.data, md_act.data, cnt, cfg.modality_intermediate, stream);
                 }
                 run_linear_chunked(c, seppia_facts_, md_dn_w, &dn_lf, md_act.data, cnt, hidden, md_out.data, sigma_dev,
-                                   stream);
+                                   stream, token_chunk);
                 if (!measuring) {
                   norm::add_inplace(yc, md_out.data, static_cast<std::size_t>(cnt) * hidden, stream);
                 }
@@ -1238,12 +1420,12 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           });
         }
 
-        auto routed_heads = c.alloc<__nv_bfloat16>(s, mid);
-        auto router_idx_all = c.alloc<std::int32_t>(cfg.moe_heads, s * top_k);
-        auto router_wts_all = c.alloc<float>(cfg.moe_heads, s * top_k);
+        auto routed_heads = c.alloc<__nv_bfloat16>(eff_s, mid);
+        auto router_idx_all = c.alloc<std::int32_t>(cfg.moe_heads, eff_s * top_k);
+        auto router_wts_all = c.alloc<float>(cfg.moe_heads, eff_s * top_k);
         {
           const auto rt_scope = c.scope();
-          const int rt_chunk = std::min(s, moe_token_chunk_);
+          const int rt_chunk = std::min(eff_s, moe_chunk_limit);
           auto x_head = c.alloc<__nv_bfloat16>(rt_chunk, d_head);
           auto x_head_f32 = c.alloc<float>(rt_chunk, d_head);
           auto logits = c.alloc<float>(rt_chunk, n_exp);
@@ -1256,16 +1438,16 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
 
           if (!measuring) {
             for (int h = 0; h < cfg.moe_heads; ++h) {
-              for (int r0 = 0; r0 < s; r0 += rt_chunk) {
-                const int cnt = std::min(rt_chunk, s - r0);
+              for (int r0 = 0; r0 < eff_s; r0 += rt_chunk) {
+                const int cnt = std::min(rt_chunk, eff_s - r0);
                 tela::magi2::ops::extract_moe_head_bf16(split_out.data + std::size_t(r0) * mid, x_head.data, cnt,
                                                         cfg.moe_heads, d_head, h, stream);
                 norm::bf16_to_f32(x_head.data, x_head_f32.data, static_cast<std::size_t>(cnt) * d_head, stream);
                 run_f32_gemm(mw.router_weight + std::size_t(h) * n_exp * d_head, x_head_f32.data, logits.data, cnt,
                              n_exp, d_head, blas_ws.data, blas_ws.bytes, stream);
                 kmoe::topk(logits.data, mw.router_expert_bias + std::size_t(h) * n_exp, cnt,
-                           router_idx_all.data + (std::size_t(h) * s + std::size_t(r0)) * top_k,
-                           router_wts_all.data + (std::size_t(h) * s + std::size_t(r0)) * top_k, nullptr, stream,
+                           router_idx_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k,
+                           router_wts_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k, nullptr, stream,
                            kshape, cfg.moe_route_scale);
               }
             }
@@ -1296,7 +1478,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           sshape.act = seppia::Activation::swiglu7;
           sshape.swiglu_limit = 7.0f;
 
-          const int moe_chunk = std::min(s, moe_chunk_limit);
+          const int moe_chunk = std::min(eff_s, moe_chunk_limit);
           const int max_t = smoe::tiles_capacity(moe_chunk, sshape);
           auto counts_d = c.alloc<std::int32_t>(1, n_exp);
           auto tiles_n_d = c.alloc<std::int32_t>(1, 1);
@@ -1332,8 +1514,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 (!mh.expert.w2_is_asym_w4a8 && mh.w2_convrot_groupsize == linear::convrot::k_group_size);
 
             const auto head_scope = c.scope();
-            const bool hoist_w13 = (s > moe_chunk) && mh.expert.w13_is_asym_w4a8;
-            const bool hoist_w2 = (s > moe_chunk) && mh.expert.w2_is_asym_w4a8;
+            const bool hoist_w13 = (eff_s > moe_chunk) && mh.expert.w13_is_asym_w4a8;
+            const bool hoist_w2 = (eff_s > moe_chunk) && mh.expert.w2_is_asym_w4a8;
             const nn::Workspace w13_hoist = c.alloc_ws(hoist_w13 ? kmoe::asym_w4a8_up_unpacked_bytes(sshape) : 0u);
             const nn::Workspace w2_hoist = c.alloc_ws(hoist_w2 ? kmoe::asym_w4a8_down_unpacked_bytes(sshape) : 0u);
             const auto* w13_i8 = static_cast<const std::int8_t*>(w13_hoist.data);
@@ -1347,13 +1529,13 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               }
             }
 
-            for (int r0 = 0; r0 < s; r0 += moe_chunk) {
-              const int cnt = std::min(moe_chunk, s - r0);
+            for (int r0 = 0; r0 < eff_s; r0 += moe_chunk) {
+              const int cnt = std::min(moe_chunk, eff_s - r0);
               swork.tile_rows = smoe::tile_rows(cnt);
               const std::int32_t* h_idx =
-                  measuring ? nullptr : (router_idx_all.data + (std::size_t(h) * s + std::size_t(r0)) * top_k);
+                  measuring ? nullptr : (router_idx_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k);
               const float* h_wts =
-                  measuring ? nullptr : (router_wts_all.data + (std::size_t(h) * s + std::size_t(r0)) * top_k);
+                  measuring ? nullptr : (router_wts_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k);
 
               if (!measuring) {
                 tela::magi2::ops::extract_moe_head_bf16(split_out.data + std::size_t(r0) * mid, x_head.data, cnt,
@@ -1428,13 +1610,14 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
 
         {
           const auto merge_hoist_scope = c.scope();
-          const linear::ext::Weight merge_w = prepare_dense_weight(c, mw_merge.merge_linear, s, false, stream);
-          for (int r0 = 0; r0 < s; r0 += k_token_chunk) {
-            const int cnt = std::min(k_token_chunk, s - r0);
+          const linear::ext::Weight merge_w = prepare_dense_weight(c, mw_merge.merge_linear, eff_s, false, stream);
+          for (int r0 = 0; r0 < eff_s; r0 += token_chunk) {
+            const int cnt = std::min(token_chunk, eff_s - r0);
             const auto merge_scope = c.scope();
             auto merge_c = c.alloc<__nv_bfloat16>(cnt, hidden);
             const __nv_bfloat16* rc = routed_heads.data ? (routed_heads.data + std::size_t(r0) * mid) : nullptr;
-            run_linear_chunked(c, seppia_facts_, merge_w, &ll.merge, rc, cnt, hidden, merge_c.data, sigma_dev, stream);
+            run_linear_chunked(c, seppia_facts_, merge_w, &ll.merge, rc, cnt, hidden, merge_c.data, sigma_dev, stream,
+                               token_chunk);
             if (!measuring) {
               norm::add_inplace(branch_out.data + std::size_t(r0) * hidden, merge_c.data,
                                 static_cast<std::size_t>(cnt) * hidden, stream);
@@ -1445,11 +1628,17 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
       }
 
       if (!measuring) {
-        tela::magi2::ops::mhc_post(s_cur, branch_out.data, h_post.data, h_res.data, s_cur, s, hidden, stream);
+        tela::magi2::ops::mhc_post(s_cur, branch_out.data, h_post.data, h_res.data, s_cur, eff_s, hidden, stream);
       }
     }
 
     attn_lease.release();
+  }
+
+  const bool ended_compacted = compacted_active;
+  if (compacted_active && !measuring) {
+    unpack_audio_from_active();
+    compacted_active = false;
   }
 
   {
@@ -1482,15 +1671,29 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
       }
     }
 
-    if (in.sizes[0] > 0 && !measuring) {
+    const int out_vid_rows = ended_compacted ? eff_main_video : in.sizes[0];
+    if (out_vid_rows > 0 && !measuring) {
       tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(s_cur, paw->final_video_w, nullptr, in.video_out_f32,
-                                                         in.sizes[0], mhc_dim, cfg.video_in_channels, k_rms_eps,
+                                                         out_vid_rows, mhc_dim, cfg.video_in_channels, k_rms_eps,
                                                          stream);
     }
-    if (in.sizes[1] > 0 && !measuring) {
+    if (!measuring && ended_compacted && out_vid_rows < in.sizes[0]) {
+      CUDA_CHECK(cudaMemsetAsync(in.video_out_f32 + std::size_t(out_vid_rows) * cfg.video_in_channels, 0,
+                                 static_cast<std::size_t>(in.sizes[0] - out_vid_rows) * cfg.video_in_channels *
+                                     sizeof(float),
+                                 stream));
+    }
+    const int out_aud_rows = ended_compacted ? eff_main_audio : in.sizes[1];
+    if (out_aud_rows > 0 && !measuring) {
       tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(s_cur + std::size_t(in.sizes[0]) * mhc_dim,
-                                                         paw->final_audio_w, nullptr, in.audio_out_f32, in.sizes[1],
+                                                         paw->final_audio_w, nullptr, in.audio_out_f32, out_aud_rows,
                                                          mhc_dim, cfg.audio_in_channels, k_rms_eps, stream);
+    }
+    if (!measuring && ended_compacted && out_aud_rows < in.sizes[1]) {
+      CUDA_CHECK(cudaMemsetAsync(in.audio_out_f32 + std::size_t(out_aud_rows) * cfg.audio_in_channels, 0,
+                                 static_cast<std::size_t>(in.sizes[1] - out_aud_rows) * cfg.audio_in_channels *
+                                     sizeof(float),
+                                 stream));
     }
   }
 }
@@ -1505,17 +1708,28 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   throw_if_cancelled(cancel_flag_);
   const gpu::DeviceGuard dg(device_);
   const Config& cfg = weights_.config();
+  const ReuseStepInfo ri = resolve_reuse_step(in, cfg);
+  const bool reuse_step_active = ri.reuse_step_active;
+  const int reuse_tail_rows = (reuse_step_active && ri.has_ref_gap) ? (ri.reusable + ri.eff_main_audio) : 0;
+
   const bool use_spark =
       in.spark_enabled && in.spark_topk > 0.0f && in.spark_topk < 1.0f &&
       resolve_spark_path(attn_dev_, spark_path_, in.valid_rows, cfg.q_heads, cfg.kv_heads, true).has_value();
   if (use_spark) {
     ensure_spark_perm(spark_sparse_rows(in.valid_rows, in.sizes, in.main_video_rows), stream);
   }
-  prepare_workspace(in.total_rows, in.valid_rows, in.sizes, use_spark);
+  if (reuse_step_active && ri.has_ref_gap) {
+    ensure_active_perm(ri.rbegin, stream);
+  }
+  prepare_workspace(in.total_rows, in.valid_rows, in.sizes, use_spark, reuse_tail_rows, in.qkv_chunk);
   lora::set_sigma(reinterpret_cast<float*>(sigma_arena_.at(0)), in.sigma, stream);
 
   const bool streamed = !weights_.stream_pieces().copies.empty();
-  const bool want_graph = (!streamed && stream != nullptr && cuda_graph_mode_ != plan::CudaGraph::off);
+  const bool want_graph =
+      (!streamed && !reuse_step_active && stream != nullptr && cuda_graph_mode_ != plan::CudaGraph::off);
+  if (!streamed && reuse_step_active && stream != nullptr && cuda_graph_mode_ != plan::CudaGraph::off) {
+    note_magi2_graph_bypass("reuse_cache");
+  }
 
   if (want_graph) {
     const GraphKey key = make_graph_key(in, stream);
