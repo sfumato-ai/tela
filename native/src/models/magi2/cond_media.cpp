@@ -42,18 +42,7 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
   const std::size_t vid_elems = static_cast<std::size_t>(cfg.video_in_channels) * n_video;
 
   auto enc_vae = wan_vae::Encoder::load(extras.video_vae, stream);
-  struct VaeEncCleanup {
-    wan_vae::Encoder* vae = nullptr;
-    Arena* arena = nullptr;
-    cudaStream_t stream = nullptr;
-    ~VaeEncCleanup() noexcept {
-      if (stream != nullptr) gpu::drain_teardown(stream);
-      if (vae != nullptr) {
-        try { vae->free_vram(stream); } catch (...) {}
-      }
-      if (arena != nullptr) arena->release();
-    }
-  } vae_cleanup{enc_vae.get(), &codec_arena, stream};
+  CodecCleanup<wan_vae::Encoder> vae_cleanup{enc_vae.get(), &codec_arena, stream};
   PinnedUploader stage("magi2_vae_enc_stage");
 
   auto encode_one_frame = [&](const std::vector<float>& rgb_chw, int h, int w) -> std::vector<float> {
@@ -345,18 +334,7 @@ ForcedAudioResult encode_forced_audio(const FamilyExtras& extras, const tela_inp
   }
 
   auto enc_avae = tela::magi2::AudioVae::load_encoder(extras.audio_vae, extras.audio_latent_stats, stream);
-  struct AudioEncCleanup {
-    tela::magi2::AudioVae* vae = nullptr;
-    Arena* arena = nullptr;
-    cudaStream_t stream = nullptr;
-    ~AudioEncCleanup() noexcept {
-      if (stream != nullptr) gpu::drain_teardown(stream);
-      if (vae != nullptr) {
-        try { vae->free_vram(stream); } catch (...) {}
-      }
-      if (arena != nullptr) arena->release();
-    }
-  } aud_cleanup{enc_avae.get(), &codec_arena, stream};
+  CodecCleanup<tela::magi2::AudioVae> aud_cleanup{enc_avae.get(), &codec_arena, stream};
   PinnedUploader stage("magi2_audio_enc_stage");
   const std::size_t pcm_bytes = res.passthrough_pcm.size() * sizeof(float);
   const std::size_t lat_bytes = aud_elems * sizeof(float);

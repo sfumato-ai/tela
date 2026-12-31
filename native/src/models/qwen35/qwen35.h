@@ -100,6 +100,18 @@ struct ImageRef {
   const std::uint8_t* rgb1 = nullptr;
 };
 
+struct VisionTokenSpan {
+  int token_offset = 0;
+  int rows = 0;
+  std::span<const __nv_bfloat16> data = {};
+};
+
+struct VisionEncodeResult {
+  std::vector<float> tokens;
+  int rows = 0;
+  int dim = 0;
+};
+
 struct EncodeRequest {
   std::span<const std::int32_t> ids;
   std::span<const int> tap_layers = {};
@@ -109,6 +121,7 @@ struct EncodeRequest {
   std::span<const std::int32_t> pos_h = {};
   std::span<const std::int32_t> pos_w = {};
   const std::atomic<bool>* cancel = nullptr;
+  std::span<const VisionTokenSpan> vision_tokens = {};
 };
 
 struct EncodeResult {
@@ -138,6 +151,7 @@ class Encoder {
   const seppia::text::Tokenizer* tokenizer() const noexcept;  // dead-wiring-ok: Wave M1 public encoder API
 
   EncodeResult encode(const EncodeRequest& req, cudaStream_t stream);  // dead-wiring-ok: Wave M1 public encoder API
+  VisionEncodeResult encode_vision(std::span<const ImageRef> images, cudaStream_t stream);
   void set_vram_budget(std::size_t bytes);  // dead-wiring-ok: Wave M1 public encoder API
   void evict() noexcept;  // dead-wiring-ok: Wave M1 public encoder API
   std::size_t vram_bytes() const noexcept;  // dead-wiring-ok: Wave M1 public encoder API
