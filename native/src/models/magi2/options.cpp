@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -537,7 +538,7 @@ AudioLatentStats validate_audio_latent_stats(const std::filesystem::path& path) 
   return out;
 }
 
-FamilyExtras parse_extras(const engine::Options& opts) {
+FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool validate_files) {
   FamilyExtras ex{};
   if (opts.has_explicit_sampler || !opts.sampler_name.empty()) {
     ex.sampler = parse_sampler_kind("sampler", opts.sampler_name);
@@ -621,16 +622,19 @@ FamilyExtras parse_extras(const engine::Options& opts) {
       ex.aspect_ratio = std::string(val);
     } else if (key == "tier1") {
       ex.enable_tier1 = parse::toggle("tier1", val);
-    } else if (key == "spark") {
-      ex.spark = parse::toggle("spark", val);
-    } else if (key == "spark-topk") {
-      ex.spark_topk = number<float>("spark-topk", val, val);
+    } else if (key == "spark-tau" || key == "spark-reblock-reuse" || key == "swiglu-quant") {
+      throw parse::ValidationError("magi2: --" + std::string(key) + " is not supported on MAGI-2", std::string(key));
+    } else if (plan::set(ex.attention, key, val, max_blocks)) {
+      continue;
     } else {
       throw parse::ValidationError("magi2: unknown option '" + std::string(key) + "'", std::string(key));
     }
   }
-  if (!std::isfinite(ex.spark_topk) || ex.spark_topk <= 0.0f || ex.spark_topk > 1.0f) {
-    throw parse::ValidationError("magi2: spark-topk must be in (0, 1]", "spark-topk");
+  if (ex.attention.step_cache == plan::StepCache::liteca) {
+    throw parse::ValidationError(
+        "magi2: --step-cache liteca is not supported on MAGI-2 (uses 4-stream mHC, not AdaLN); "
+        "use off, reuse, tea, taylor, reuse+tea, or reuse+taylor",
+        "step-cache");
   }
   if (!std::isfinite(ex.shift) || ex.shift <= 0.0f) {
     throw parse::ValidationError("magi2: shift must be positive and finite", "shift");
@@ -652,7 +656,7 @@ FamilyExtras parse_extras(const engine::Options& opts) {
                                    "resolution");
     }
   }
-  if (!ex.audio_latent_stats.empty()) {
+  if (validate_files && !ex.audio_latent_stats.empty()) {
     (void)validate_audio_latent_stats(ex.audio_latent_stats);
   }
   if (ex.audio_vae.empty() != ex.audio_latent_stats.empty()) {
@@ -663,6 +667,25 @@ FamilyExtras parse_extras(const engine::Options& opts) {
   const bool has_extra_init = !ex.canvas.empty() || !ex.first_frame.empty() || !ex.dub_video.empty();
   validate_conditioning(ex, has_extra_init, 0);
   return ex;
+}
+
+plan::Layout make_plan_layout(int total_rows, int active_rows) {
+  plan::Layout lay{};
+  if (total_rows <= 0) return lay;
+  const int clamped_active = std::clamp(active_rows, 0, total_rows);
+  lay.rows = total_rows;
+  lay.reusable_begin = clamped_active;
+  if (clamped_active > 0 && clamped_active < total_rows) {
+    lay.segments.resize(2);
+    lay.segments[0] = {0, clamped_active, false};
+    lay.segments[1] = {clamped_active, total_rows, false};
+  } else {
+    lay.segments.resize(1);
+    lay.segments[0] = {0, total_rows, false};
+  }
+  lay.engine_row.resize(static_cast<std::size_t>(total_rows));
+  std::iota(lay.engine_row.begin(), lay.engine_row.end(), 0);
+  return lay;
 }
 
 float resolve_decode_fps(std::optional<float> explicit_fps, const Safetensors& st, int lat_t, int n_audio) {

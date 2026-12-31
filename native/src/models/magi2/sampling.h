@@ -5,6 +5,7 @@
 #include "models/common/guidance.h"
 #include "models/common/sampler.h"
 #include "models/magi2/schedule.h"
+#include "plan/types.h"
 
 #include <cuda_runtime.h>
 
@@ -27,6 +28,9 @@ struct VelocityEval {
   float* v_aud_out = nullptr;
   float sigma_v = 0.0f;
   float sigma_a = 0.0f;
+  int step = 0;
+  int steps = 1;
+  bool is_substep = false;
   EvalBranch branch = EvalBranch::cond;
   std::uint64_t skip_layer_mask = 0;
 };
@@ -53,6 +57,7 @@ struct SamplingRequest {
   model::GuidanceConfig guidance{};
   float video_shift = 7.0f;
   float audio_shift = 3.0f;
+  plan::Settings step_cache{};
   const std::atomic<bool>* cancel_flag = nullptr;
 };
 

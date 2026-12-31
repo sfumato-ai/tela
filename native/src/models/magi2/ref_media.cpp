@@ -308,8 +308,10 @@ PreparedQwenVideo prepare_qwen_video(const std::uint8_t* frames_rgb, int num_fra
   if (indices.size() == 1) indices.push_back(indices[0]);
 
   const int n_frames = static_cast<int>(indices.size());
-  const auto [dst_h, dst_w] = smart_resize_video_pixels(std::max(temporal_patch, n_frames), height, width, patch_size,
-                                                        temporal_patch, spatial_merge);
+  const int resize_frames = std::max(
+      temporal_patch, std::min(k_qwen_max_video_frames, static_cast<int>(std::ceil(seconds * fps))));
+  const auto [dst_h, dst_w] =
+      smart_resize_video_pixels(resize_frames, height, width, patch_size, temporal_patch, spatial_merge);
   const std::size_t src_frame_bytes = checked::mul(checked::mul(std::size_t(width), std::size_t(height)), std::size_t(3));
   const std::size_t dst_frame_bytes = checked::mul(checked::mul(std::size_t(dst_w), std::size_t(dst_h)), std::size_t(3));
 

@@ -766,7 +766,7 @@ void stage_matrix_st(const Safetensors& st, const detail::MatrixPlan& p, std::by
     } else if (p.broadcast_scalar_scale) {
       const float val = static_cast<float>(read_scalar_f64(st, p.scale_name));
       auto* fdst = reinterpret_cast<float*>(sdst);
-      std::fill(fdst, fdst + p.rows, val);
+      std::fill(fdst, fdst + (p.scale_bytes / sizeof(float)), val);
     } else {
       read_into(st, p.scale_name, reinterpret_cast<float*>(sdst), p.scale_bytes / sizeof(float));
     }
@@ -783,6 +783,7 @@ linear::ext::Weight bind_matrix(const detail::MatrixPlan& p, const std::byte* de
   linear::ext::Weight out{};
   if (p.data_bytes == 0) return out;
   out.convrot_groupsize = p.convrot_groupsize;
+  out.scalar_scale = (p.broadcast_scalar_scale && p.format == sw::QuantFormat::int8 && p.convrot_groupsize == 0);
   if (p.is_asym_w4a8) {
     out.is_asym_w4a8 = true;
     out.asym.codes = reinterpret_cast<const std::uint8_t*>(dev_base + p.data_offset);
