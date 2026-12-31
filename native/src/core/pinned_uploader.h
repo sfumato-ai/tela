@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -27,13 +28,38 @@ struct DevCopy {
 
 class PinnedUploader {
  public:
-  static constexpr std::size_t k_default_slot_bytes = std::size_t(64) << 20;
+  struct StagingOption {
+    int slots = 0;
+    std::size_t slot_bytes = 0;
+  };
+
+  static constexpr int k_ring_slots = 4;
+  static constexpr std::size_t k_default_slot_bytes = std::size_t(32) << 20;
+  static constexpr std::size_t k_min_slot_bytes = std::size_t(4) << 20;
   static constexpr std::size_t k_min_chunk_bytes = std::size_t(256) << 10;
   static constexpr std::size_t k_parallel_min_bytes = std::size_t(4) << 20;
+  static constexpr std::size_t k_direct_parallel_slice_bytes = std::size_t(4) << 20;
   static constexpr std::size_t k_direct_align_bytes = 4096;
   static constexpr std::size_t k_coalesce_gap_bytes = std::size_t(64) << 10;
   static constexpr std::size_t k_host_bounce_bytes = std::size_t(16) << 20;
   static constexpr int k_default_threads = 0;
+
+  static constexpr std::size_t align_slot_bytes(std::size_t slot_bytes) noexcept {
+    const std::size_t base = slot_bytes > 0 ? slot_bytes : k_default_slot_bytes;
+    return (base + k_direct_align_bytes - 1) & ~(k_direct_align_bytes - 1);
+  }
+  static constexpr std::size_t slot_alloc_bytes(std::size_t slot_bytes) noexcept {
+    return align_slot_bytes(slot_bytes) + 2 * k_direct_align_bytes;
+  }
+  static constexpr std::size_t staging_pin_bytes(std::size_t slot_bytes = k_default_slot_bytes,
+                                                 int slots = k_ring_slots) noexcept {
+    return static_cast<std::size_t>(slots > 0 ? slots : k_ring_slots) * slot_alloc_bytes(slot_bytes);
+  }
+  static std::vector<StagingOption> plan_staging_options(std::size_t requested_slot_bytes) noexcept;
+  static bool should_retry_pin(std::size_t cur_pin_owned, std::size_t last_fail_pin_owned,
+                               std::size_t cur_ram_owned, std::size_t last_fail_ram_owned,
+                               std::size_t cur_ram_budget, std::size_t last_fail_ram_budget,
+                               std::size_t min_ring_bytes) noexcept;
   static int default_io_threads(std::size_t slot_bytes = k_default_slot_bytes) noexcept;
 
   class DrainGuard {
@@ -59,6 +85,7 @@ class PinnedUploader {
   PinnedUploader(const PinnedUploader&) = delete;
   PinnedUploader& operator=(const PinnedUploader&) = delete;
 
+  bool prepare_gpu();
   void upload(void* dst_dev, const ByteSource& src, cudaStream_t stream);
   void upload(void* dst_dev, const void* src_host, std::size_t bytes, cudaStream_t stream) {
     upload(dst_dev, ByteSource{static_cast<const std::byte*>(src_host), bytes, nullptr, 0}, stream);
@@ -75,6 +102,9 @@ class PinnedUploader {
   void release_gpu() noexcept;
   void release_staging() noexcept;
   bool ready() const noexcept { return ready_.load(std::memory_order_acquire); }
+  int active_slots() const noexcept { return active_slots_.load(std::memory_order_acquire); }
+  std::size_t active_slot_bytes() const noexcept { return active_slot_bytes_.load(std::memory_order_acquire); }
+  std::size_t pinned_bytes() const noexcept { return pinned_bytes_.load(std::memory_order_acquire); }
   int threads() const noexcept { return threads_; }
 
  private:
@@ -97,6 +127,7 @@ class PinnedUploader {
   bool ensure_gpu();
   std::size_t host_bounce_limit() const noexcept;
   std::byte* ensure_host_bounce();
+  bool ensure_bounce_pair();
   std::byte* acquire_slot();
   void submit_slot(cudaStream_t stream);
   void record_or_sync_slot(cudaStream_t stream) noexcept;
@@ -105,7 +136,8 @@ class PinnedUploader {
   void read_host_chunk(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
                        FilePlan plan);
   void upload_staged(void* dst_dev, const ByteSource& src, cudaStream_t stream);
-  void upload_bounce(void* dst_dev, const os::MappedFile* file, std::size_t file_offset, std::size_t bytes, cudaStream_t stream);
+  void upload_bounce(void* dst_dev, const os::MappedFile* file, std::size_t file_offset, std::size_t bytes,
+                     cudaStream_t stream);
   void run_copy(std::byte* dst, const std::byte* src, std::size_t bytes);
   void run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
                   std::size_t align);
@@ -113,6 +145,7 @@ class PinnedUploader {
   static void run_slice(const Job& j, int tid, int nthreads);
   void run_job(const Job& job);
   void worker_loop(int tid);
+  void drain_bounce_locked() noexcept;
   void drain_locked() noexcept;
   void release_gpu_locked() noexcept;
   void release_staging_locked() noexcept;
@@ -123,13 +156,23 @@ class PinnedUploader {
   std::string note_tag_;
   std::size_t slot_bytes_ = k_default_slot_bytes;
   int threads_ = 1;
-  std::unique_ptr<Pinned> buf_[2];
-  gpu::Event done_[2];
-  bool in_flight_[2] = {false, false};
+  std::array<std::unique_ptr<Pinned>, k_ring_slots> buf_{};
+  std::array<gpu::Event, k_ring_slots> done_{};
+  std::array<bool, k_ring_slots> in_flight_{};
   int slot_ = 0;
-  bool gpu_init_attempted_ = false;
+  std::atomic<int> active_slots_{0};
+  std::atomic<std::size_t> active_slot_bytes_{0};
+  std::atomic<std::size_t> pinned_bytes_{0};
+  bool init_failed_ = false;
+  bool unpinned_noted_ = false;
+  std::size_t last_fail_pin_owned_ = 0;
+  std::size_t last_fail_ram_owned_ = 0;
+  std::size_t last_fail_ram_budget_ = 0;
   std::atomic<bool> ready_{false};
-  std::unique_ptr<Pinned> host_bounce_;
+  std::array<std::unique_ptr<Pinned>, 2> host_bounce_{};
+  std::array<gpu::Event, 2> bounce_done_{};
+  std::array<bool, 2> bounce_in_flight_{};
+  int bounce_slot_ = 0;
   std::size_t host_bounce_payload_bytes_ = 0;
   std::vector<std::thread> workers_;
   std::mutex op_mu_;
@@ -137,6 +180,7 @@ class PinnedUploader {
   std::condition_variable cv_;
   std::condition_variable done_cv_;
   Job job_{};
+  int job_threads_ = 1;
   std::exception_ptr job_err_;
   std::uint64_t gen_ = 0;
   int pending_ = 0;

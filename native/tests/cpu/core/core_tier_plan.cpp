@@ -401,6 +401,127 @@ void test_plan_io_threads_hardware_and_memory_guards() {
   require(os::effective_cpu_count() >= 1, "effective_cpu_count >= 1");
 }
 
+void test_tier1_pin_budget_and_staging_reserve() {
+  constexpr std::size_t k_staging = 128 * MiB + 32768;
+  constexpr std::size_t k_runtime = 2 * GiB;
+  constexpr std::size_t k_headroom = 4 * GiB;
+
+  {
+    const core::Tier1Budget b = core::plan_tier1_budget(core::Tier1BudgetInput{
+        .pin_free_bytes = 48 * GiB,
+        .ram_avail_bytes = 46 * GiB,
+        .pin_headroom_bytes = k_headroom,
+        .staging_reserve_bytes = k_staging,
+        .runtime_reserve_bytes = k_runtime,
+        .total_stream_bytes = 262 * GiB,
+        .allow_pin = true,
+    });
+    require(b.runtime_reserve_bytes == k_runtime, "64 GB host reserves 2 GiB for runtime caches");
+    require(b.staging_reserve_bytes == k_staging, "Tier-2 active reserves PinnedUploader staging");
+    require(b.host_pin_budget_bytes == (42 * GiB - k_runtime - k_staging),
+            "RAM-limited 64 GB host leaves 4 GiB floor + 2 GiB ReuseCache + 128 MiB uploader");
+  }
+
+  {
+    const core::Tier1Budget b = core::plan_tier1_budget(core::Tier1BudgetInput{
+        .pin_free_bytes = 48 * GiB,
+        .ram_avail_bytes = 56 * GiB,
+        .pin_headroom_bytes = k_headroom,
+        .staging_reserve_bytes = k_staging,
+        .runtime_reserve_bytes = k_runtime,
+        .total_stream_bytes = 262 * GiB,
+        .allow_pin = true,
+    });
+    require(b.host_pin_budget_bytes == (48 * GiB - k_runtime - k_staging),
+            "pin-limited 64 GB host leaves 2 GiB ReuseCache + 128 MiB uploader inside pin limit");
+  }
+
+  {
+    const core::Tier1Budget b = core::plan_tier1_budget(core::Tier1BudgetInput{
+        .pin_free_bytes = 48 * GiB,
+        .ram_avail_bytes = 56 * GiB,
+        .pin_headroom_bytes = k_headroom,
+        .staging_reserve_bytes = k_staging,
+        .runtime_reserve_bytes = k_runtime,
+        .total_stream_bytes = 10 * GiB,
+        .allow_pin = true,
+    });
+    require(b.staging_reserve_bytes == 0, "all-Tier-1 model pays zero Tier-2 staging tax");
+    require(b.runtime_reserve_bytes == k_runtime, "all-Tier-1 model still preserves runtime reserve");
+    require(b.host_pin_budget_bytes == (48 * GiB - k_runtime), "all-Tier-1 budget exact");
+  }
+
+  {
+    const core::Tier1Budget b = core::plan_tier1_budget(core::Tier1BudgetInput{
+        .pin_free_bytes = 2 * GiB,
+        .ram_avail_bytes = 6 * GiB,
+        .pin_headroom_bytes = k_headroom,
+        .staging_reserve_bytes = k_staging,
+        .runtime_reserve_bytes = k_runtime,
+        .total_stream_bytes = 10 * GiB,
+        .allow_pin = true,
+    });
+    require(b.runtime_reserve_bytes == 512 * MiB, "tight host clamps runtime reserve to raw_cap / 4");
+    require(b.host_pin_budget_bytes == (2 * GiB - 512 * MiB - k_staging), "tight host keeps Tier-1 + staging");
+  }
+
+  {
+    const core::Tier1Budget below_floor = core::plan_tier1_budget(core::Tier1BudgetInput{
+        .pin_free_bytes = 48 * GiB,
+        .ram_avail_bytes = 3 * GiB,
+        .pin_headroom_bytes = k_headroom,
+        .staging_reserve_bytes = k_staging,
+        .runtime_reserve_bytes = k_runtime,
+        .total_stream_bytes = 10 * GiB,
+        .allow_pin = true,
+    });
+    require(below_floor.host_pin_budget_bytes == 0, "avail <= floor yields 0 Tier-1 pin budget");
+    const core::Tier1Budget disallowed = core::plan_tier1_budget(core::Tier1BudgetInput{
+        .pin_free_bytes = 48 * GiB,
+        .ram_avail_bytes = 56 * GiB,
+        .pin_headroom_bytes = k_headroom,
+        .staging_reserve_bytes = k_staging,
+        .runtime_reserve_bytes = k_runtime,
+        .total_stream_bytes = 10 * GiB,
+        .allow_pin = false,
+    });
+    require(disallowed.host_pin_budget_bytes == 0, "allow_pin == false yields 0 Tier-1 pin budget");
+  }
+
+  for (core::PlacementOrder order : {core::PlacementOrder::prefix, core::PlacementOrder::interleaved}) {
+    const std::vector<core::PieceSpec> overflow(10, core::PieceSpec{256 * MiB, 0});
+    const core::TierPlanInput in_over{
+        .vram_budget_bytes = 512 * MiB,
+        .host_pin_budget_bytes = 1024 * MiB,
+        .staging_pin_reserve_bytes = 128 * MiB,
+        .slab_max_bytes = 1024 * MiB,
+        .max_slabs = 16,
+        .piece_align_bytes = 256,
+        .order = order,
+    };
+    const core::TierPlan p_over = core::plan_tiers(overflow, in_over);
+    verify_plan_invariants(overflow, in_over, p_over);
+    require(p_over.disk_count > 0, "overflow plan uses Tier-2 disk");
+    require(p_over.host_pinned_bytes <= in_over.host_pin_budget_bytes - in_over.staging_pin_reserve_bytes,
+            "Tier-2 overflow reserves staging_pin_reserve_bytes from host_pin_budget");
+
+    const std::vector<core::PieceSpec> fits(6, core::PieceSpec{256 * MiB, 0});
+    const core::TierPlanInput in_fit{
+        .vram_budget_bytes = 512 * MiB,
+        .host_pin_budget_bytes = 1024 * MiB,
+        .staging_pin_reserve_bytes = 128 * MiB,
+        .slab_max_bytes = 1024 * MiB,
+        .max_slabs = 16,
+        .piece_align_bytes = 256,
+        .order = order,
+    };
+    const core::TierPlan p_fit = core::plan_tiers(fits, in_fit);
+    verify_plan_invariants(fits, in_fit, p_fit);
+    require(p_fit.disk_count == 0 && p_fit.host_pinned_bytes == 1024 * MiB,
+            "exact Tier-1 fit uses full budget when zero Tier-2 pieces exist");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -411,5 +532,6 @@ int main() {
     test_interleaved_exact_ratio_and_tight_max_slabs();
     test_magi2_interleaved_vs_prefix_budgets();
     test_plan_io_threads_hardware_and_memory_guards();
+    test_tier1_pin_budget_and_staging_reserve();
   });
 }

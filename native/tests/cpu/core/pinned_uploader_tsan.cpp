@@ -1,5 +1,6 @@
 #include "common/test_support.h"
 #include "core/os.h"
+#include "core/perf.h"
 #include "core/pinned_uploader.h"
 
 #include <atomic>
@@ -53,6 +54,96 @@ void test_default_io_threads_and_budget_caps() {
   {
     os::ScopedRamBudget cap_128m(128 * MiB);
     require(PinnedUploader::default_io_threads() == 2, "tight 128 MiB ram budget caps default_io_threads to 2");
+  }
+}
+
+void test_staging_ring_plan_and_retry_logic() {
+  require(PinnedUploader::k_ring_slots == 4, "4-slot pipelined staging ring");
+  require(PinnedUploader::k_default_slot_bytes == 32 * MiB, "32 MiB default slot");
+  require(PinnedUploader::align_slot_bytes(0) == 32 * MiB, "align_slot_bytes(0) uses default");
+  require(PinnedUploader::align_slot_bytes(5000) == 8192, "align_slot_bytes rounds to 4 KiB");
+  require(PinnedUploader::slot_alloc_bytes(32 * MiB) == 32 * MiB + 2 * 4096, "slot_alloc_bytes adds direct guard");
+  require(PinnedUploader::staging_pin_bytes() == 4 * (32 * MiB + 2 * 4096), "default staging_pin_bytes exact");
+
+  const auto opts32 = PinnedUploader::plan_staging_options(32 * MiB);
+  require(opts32.size() == 5u, "32 MiB staging ladder has 5 strictly decreasing options");
+  require(opts32[0].slots == 4 && opts32[0].slot_bytes == 32 * MiB, "step 0: 4x32 MiB");
+  require(opts32[1].slots == 4 && opts32[1].slot_bytes == 16 * MiB, "step 1: 4x16 MiB");
+  require(opts32[2].slots == 4 && opts32[2].slot_bytes == 8 * MiB, "step 2: 4x8 MiB");
+  require(opts32[3].slots == 4 && opts32[3].slot_bytes == 4 * MiB, "step 3: 4x4 MiB");
+  require(opts32[4].slots == 2 && opts32[4].slot_bytes == 4 * MiB, "step 4: 2x4 MiB");
+  for (std::size_t i = 1; i < opts32.size(); ++i) {
+    require(PinnedUploader::staging_pin_bytes(opts32[i].slot_bytes, opts32[i].slots) <
+                PinnedUploader::staging_pin_bytes(opts32[i - 1].slot_bytes, opts32[i - 1].slots),
+            "staging options strictly decrease in pinned bytes");
+  }
+
+  const auto opts2 = PinnedUploader::plan_staging_options(2 * MiB);
+  require(opts2.size() == 2u && opts2[0].slots == 4 && opts2[0].slot_bytes == 2 * MiB && opts2[1].slots == 2 &&
+              opts2[1].slot_bytes == 2 * MiB,
+          "small requested slot_bytes never upscales above request");
+
+  constexpr std::size_t k_min_ring = 8 * MiB;
+  require(!PinnedUploader::should_retry_pin(100 * MiB, 100 * MiB, 200 * MiB, 200 * MiB, 0, 0, k_min_ring),
+          "no retry when pin, ram, and budget are unchanged");
+  require(!PinnedUploader::should_retry_pin(96 * MiB, 100 * MiB, 200 * MiB, 200 * MiB, 0, 0, k_min_ring),
+          "no retry when freed pin < min_ring");
+  require(PinnedUploader::should_retry_pin(92 * MiB, 100 * MiB, 200 * MiB, 200 * MiB, 0, 0, k_min_ring),
+          "retry immediately when freed pin >= min_ring");
+  require(PinnedUploader::should_retry_pin(100 * MiB, 100 * MiB, 192 * MiB, 200 * MiB, 0, 0, k_min_ring),
+          "retry immediately when freed ram >= min_ring");
+  require(PinnedUploader::should_retry_pin(100 * MiB, 100 * MiB, 200 * MiB, 200 * MiB, 64 * MiB, 0, k_min_ring),
+          "retry immediately when ram budget changes");
+  require(!PinnedUploader::should_retry_pin(0, 4 * MiB, 0, 4 * MiB, 0, 0, k_min_ring),
+          "safe against underflow when last_fail < min_ring");
+
+  {
+    EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
+    os::set_env("TELA_HOST_PIN_LIMIT_MB", "0");
+    perf::state().reset();
+    PinnedUploader zero_pin("tsan_zero_pin");
+    require(!zero_pin.ready() && zero_pin.active_slots() == 0 && zero_pin.active_slot_bytes() == 0 &&
+                zero_pin.pinned_bytes() == 0,
+            "fresh uploader has 0 active slots and 0 pinned bytes");
+    require(!zero_pin.prepare_gpu() && !zero_pin.ready() && zero_pin.pinned_bytes() == 0,
+            "prepare_gpu returns false cleanly under 0 pin limit");
+    require(!zero_pin.prepare_gpu(), "repeat prepare_gpu stays fast-path false when unchanged");
+    require(perf::state().snapshot().note_count("uploader_unpinned") == 1u,
+            "uploader_unpinned perf note latched once across repeated calls");
+  }
+}
+
+void test_mt_parallel_direct_large_chunks() {
+  constexpr std::size_t k_large_bytes = 17 * MiB + 313;
+  const auto path = check::scratch("pinned_uploader_parallel_direct.bin");
+  write_fixture(path, k_large_bytes);
+
+  struct RemoveGuard {
+    std::filesystem::path p;
+    ~RemoveGuard() noexcept {
+      std::error_code ec;
+      std::filesystem::remove(p, ec);
+    }
+  } cleanup{path};
+
+  os::MappedFile mf(path);
+  mf.advise_dontneed();
+  PinnedUploader uploader("tsan_parallel_direct", 16 * MiB, 4);
+  require(uploader.threads() == 4, "4-thread direct uploader");
+
+  std::vector<std::byte> full(k_large_bytes);
+  uploader.read_host(full.data(), ByteSource{nullptr, k_large_bytes, &mf, 0});
+  for (std::size_t i = 0; i < k_large_bytes; ++i) {
+    require(full[i] == pattern_byte(i), "17 MiB + 313B parallel direct full read bit-exact");
+  }
+
+  mf.advise_dontneed();
+  constexpr std::size_t k_off = 4096 + 91;
+  constexpr std::size_t k_len = k_large_bytes - k_off;
+  std::vector<std::byte> unaligned(k_len);
+  uploader.read_host(unaligned.data(), ByteSource{nullptr, k_len, &mf, k_off});
+  for (std::size_t i = 0; i < k_len; ++i) {
+    require(unaligned[i] == pattern_byte(k_off + i), "17 MiB unaligned parallel direct read bit-exact");
   }
 }
 
@@ -151,6 +242,8 @@ void test_mt_unaligned_eof_direct_and_exception_unwind() {
 int main() {
   return check::run("pinned_uploader_tsan", [] {
     test_default_io_threads_and_budget_caps();
+    test_staging_ring_plan_and_retry_logic();
+    test_mt_parallel_direct_large_chunks();
     test_mt_unaligned_eof_direct_and_exception_unwind();
   });
 }
