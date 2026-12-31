@@ -18,7 +18,7 @@ enum class DensePath : std::uint8_t {
   none = 0,
   bf16,
   int8_convrot,
-  int8_plain,
+  int8_w8a16,
   asym_w4a8,
   exl3_native,
   q8_tc,
@@ -29,6 +29,7 @@ struct Weight {
   seppia::weights::Dense dense{};
   asym_w4a8::Weight asym{};
   bool is_asym_w4a8 = false;
+  bool scalar_scale = false;
   int convrot_groupsize = 0;
 };
 static_assert(std::is_trivially_copyable_v<Weight>);

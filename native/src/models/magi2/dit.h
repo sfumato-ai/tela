@@ -9,6 +9,7 @@
 #include "models/magi2/config.h"
 #include "models/magi2/dit_weights.h"
 #include "nn/ctx.h"
+#include "plan/plan.h"
 #include "plan/types.h"
 
 #include <seppia/gpu_facts.h>
@@ -44,11 +45,19 @@ struct ForwardInput {
   int total_rows = 0;
   int valid_rows = 0;
   int main_video_rows = 0;
+  int main_audio_rows = 0;
   std::array<int, 3> sizes{};
   int fps_mode = 0;
   float sigma = 1.0f;
   bool spark_enabled = false;
   float spark_topk = 0.25f;
+  int qkv_chunk = 0;
+  const plan::Settings* plan_settings = nullptr;
+  const plan::Layout* plan_layout = nullptr;
+  plan::Resources* plan_resources = nullptr;
+  void* plan_state = nullptr;
+  int step = 0;
+  int steps = 1;
   std::uint64_t skip_layer_mask = 0;
 };
 
@@ -57,6 +66,7 @@ struct GraphKey {
   int s = 0;
   int valid = 0;
   int main_video_rows = 0;
+  int main_audio_rows = 0;
   int l_video = 0;
   int l_audio = 0;
   int l_text = 0;
@@ -70,6 +80,10 @@ struct GraphKey {
   bool spark_enabled = false;
   float spark_topk = 0.0f;
   std::uintptr_t spark_perm_ptr = 0;
+  int qkv_chunk = 0;
+  int active_rows = 0;
+  attn::Reuse reuse_mode = attn::Reuse::none;
+  int reuse_depth = 0;
   std::uint64_t tier_layout_hash = 0;
   std::uintptr_t video_in_ptr = 0;
   std::uintptr_t audio_in_ptr = 0;
@@ -115,12 +129,13 @@ class Dit {
   void release_vram(cudaStream_t stream) noexcept;
   void release_all() noexcept;
 
-  std::size_t scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
-                            bool spark_enabled = false) const;
+  std::size_t scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false,
+                            int reuse_tail_rows = 0, int qkv_chunk = 0) const;
   std::size_t ring_bytes() const noexcept;
   std::size_t workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
-                                     bool spark_enabled = false) const;
-  void prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false);
+                                     bool spark_enabled = false, int reuse_tail_rows = 0, int qkv_chunk = 0) const;
+  void prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false,
+                         int reuse_tail_rows = 0, int qkv_chunk = 0);
   void forward(const ForwardInput& in, cudaStream_t stream);
 
   bool is_loaded() const noexcept { return loaded_; }
@@ -171,11 +186,13 @@ class Dit {
   void release_arenas() noexcept;
   void ensure_sigma_slot();
   void ensure_spark_perm(int sparse_rows, cudaStream_t stream);
+  void ensure_active_perm(int active_rows, cudaStream_t stream);
   int compute_moe_token_chunk(int total_rows) const noexcept;
   std::size_t scratch_bytes_for_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
-                                      int moe_chunk) const;
+                                      int moe_chunk, int reuse_tail_rows = 0, int qkv_chunk = 0) const;
   GraphKey make_graph_key(const ForwardInput& in, cudaStream_t stream) const noexcept;
-  void execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream, int moe_chunk_limit) const;
+  void execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream, int moe_chunk_limit,
+                       int reuse_tail_rows = 0) const;
 
   DitWeights weights_;
   bool loaded_ = false;
@@ -193,7 +210,9 @@ class Dit {
   Arena lora_arena_;
   Arena sigma_arena_;
   Arena spark_perm_arena_;
+  Arena active_perm_arena_;
   int spark_perm_rows_ = 0;
+  int active_perm_rows_ = 0;
   int ring_slots_ = 0;
   int moe_token_chunk_ = k_min_moe_token_chunk;
   std::unique_ptr<Ring> ring_;

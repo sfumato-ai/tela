@@ -310,6 +310,88 @@ void test_dense_matrix(const seppia::gpu::Facts& sf, Rng& rng, cudaStream_t stre
   run_dense_case(sf, rng, DenseCaseKind::asym_convrot, 6144, 6144, k_two_m, 6, false, stream);
 }
 
+void test_int8_w8a16_outlier_and_scalar_scale(const seppia::gpu::Facts& sf, Rng& rng, cudaStream_t stream) {
+  constexpr int m = 64;
+  constexpr int n = 1152;
+  constexpr int k = 1152;
+  constexpr float k_scale = 0.0173f;
+
+  std::vector<std::int8_t> w_i8(sz(n, k));
+  std::vector<double> w_f64(sz(n, k));
+  for (std::size_t i = 0; i < w_i8.size(); ++i) {
+    const int q = static_cast<int>(std::llround(rng.uniform(-127.0, 127.0)));
+    w_i8[i] = static_cast<std::int8_t>(std::clamp(q, -127, 127));
+    w_f64[i] = static_cast<double>(w_i8[i]) * static_cast<double>(k_scale);
+  }
+  const DeviceArray<std::int8_t> w_d(w_i8);
+  const std::vector<float> scale_h = {k_scale};
+  const DeviceArray<float> scale_d(scale_h);
+
+  linear::ext::Weight w{};
+  w.dense.data = w_d.get();
+  w.dense.scales = scale_d.get();
+  w.dense.rows = n;
+  w.dense.cols = k;
+  w.dense.format = seppia::weights::QuantFormat::int8;
+  w.dense.layout = seppia::weights::DenseLayout::row_major;
+  w.dense.global_scale = 1.0f;
+  w.convrot_groupsize = 0;
+  w.scalar_scale = true;
+
+  require(linear::ext::pick_dense_path(sf, w, m) == linear::ext::DensePath::int8_w8a16,
+          "unrotated int8_tensorwise must route to DensePath::int8_w8a16");
+  {
+    linear::ext::Weight bad_rot = w;
+    bad_rot.convrot_groupsize = 256;
+    require(linear::ext::pick_dense_path(sf, bad_rot, m) == linear::ext::DensePath::none,
+            "scalar_scale=true with convrot_groupsize=256 must fail closed");
+  }
+
+  std::vector<__nv_bfloat16> x_h(sz(m, k));
+  std::vector<double> x_f64(sz(m, k));
+  for (int row = 0; row < m; ++row) {
+    for (int col = 0; col < k; ++col) {
+      double v = rng.uniform(-1.0, 1.0);
+      if (col == 0) v = (row % 2 == 0) ? 50.0 : -50.0;
+      const __nv_bfloat16 bf = __float2bfloat16_rn(static_cast<float>(v));
+      x_h[sz(row, k) + col] = bf;
+      x_f64[sz(row, k) + col] = to_f64(bf);
+    }
+  }
+  const DeviceArray<__nv_bfloat16> x_d(x_h);
+  auto y_d = DeviceArray<__nv_bfloat16>::guarded(sz(m, n));
+  const std::size_t ws_bytes = linear::ext::workspace_bytes(sf, w, m);
+  auto ws_d = DeviceArray<std::byte>::uninit(std::max<std::size_t>(ws_bytes, 16u));
+
+  y_d.poison_nan(stream);
+  linear::ext::multiply(sf, x_d.get(), m, w, y_d.get(), ws_d.get(), ws_bytes, stream);
+  gpu::sync_download(stream);
+  y_d.check_guards("int8_w8a16_outlier");
+
+  const std::vector<__nv_bfloat16> got = y_d.download();
+  double dot = 0.0, na = 0.0, nb = 0.0, diff_sq = 0.0;
+  for (int row = 0; row < m; ++row) {
+    for (int col = 0; col < n; ++col) {
+      double ref = 0.0;
+      for (int kk = 0; kk < k; ++kk) ref += x_f64[sz(row, k) + kk] * w_f64[sz(col, k) + kk];
+      const double g = to_f64(got[sz(row, n) + col]);
+      dot += g * ref;
+      na += g * g;
+      nb += ref * ref;
+      diff_sq += (g - ref) * (g - ref);
+    }
+  }
+  const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb));
+  const double rel_l2 = std::sqrt(diff_sq / nb);
+  std::printf("  [PASS] dense int8_w8a16_50x_outlier M=%d N=%d K=%d cos=%.6f rel_l2=%.6f\n", m, n, k, cos_sim, rel_l2);
+  require(cos_sim >= 0.9999 && rel_l2 < 0.005,
+          "int8_w8a16 50x outlier regression: cos=" + std::to_string(cos_sim) + " rel_l2=" + std::to_string(rel_l2));
+
+  verify_graph_capture_parity(
+      stream, [&] { linear::ext::multiply(sf, x_d.get(), m, w, y_d.get(), ws_d.get(), ws_bytes, stream); }, y_d,
+      [&] { ws_d.poison(0xCD, stream); });
+}
+
 }  // namespace
 
 int main() {
@@ -319,6 +401,7 @@ int main() {
     Rng rng(0xD345E011ULL);
     test_router_and_guards(sf, stream);
     test_dense_matrix(sf, rng, stream);
+    test_int8_w8a16_outlier_and_scalar_scale(sf, rng, stream);
     // Steady-state VramScope after one-time CUDA/cuBLASLt/sanitizer module shadow init.
     VramScope vram;
     {

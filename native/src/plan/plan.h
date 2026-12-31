@@ -78,7 +78,7 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
            void* state, cudaStream_t stream, bool prepare_reblock = true);
 
 attn::Rows begin_block(const Settings& settings, const Position& at, Resources& resources, void* state,
-                       __nv_bfloat16* h, cudaStream_t stream);
+                       __nv_bfloat16* h, cudaStream_t stream, bool h_is_tail_only = false);
 
 attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
                 Resources& resources, void* state, void* scratch, cudaStream_t stream);

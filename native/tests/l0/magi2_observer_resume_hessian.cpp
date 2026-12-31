@@ -326,7 +326,7 @@ struct MiniHarness {
   }
 
   void run_eval(const VelocityEval& ev, HessianCapture* hcap, cudaStream_t stream) {
-    dit.set_step_context(ev.step + 1, ev.total_steps);
+    dit.set_step_context(ev.step + 1, ev.steps);
     if (hcap) hcap->begin_step(ev.branch == EvalBranch::cond ? ev.step : -1);
     std::vector<float> raw_t_h(static_cast<std::size_t>(mperm.total_rows), 0.0f);
     std::fill_n(raw_t_h.data(), n_video, ev.sigma_v);

@@ -2,12 +2,12 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/convert.cuh"
 #include "kernels/common/launch.cuh"
 #include "kernels/linear/convrot.h"
 #include "kernels/linear/linear.h"
 
 #include <seppia_shim/dense.h>
-#include <seppia_shim/moe.h>
 
 #include <cmath>
 #include <cstddef>
@@ -18,6 +18,31 @@ namespace tela::linear::ext {
 namespace {
 
 constexpr std::size_t k_ws_align = 256;
+
+__global__ void __launch_bounds__(256)
+dequant_int8_2s_to_bf16_kernel(const uint4* __restrict__ q, const float* __restrict__ scales, std::int64_t cols16,
+                               std::int64_t total16, bool scalar_scale, uint4* __restrict__ out_bf16) {
+  const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (idx >= total16) return;
+  const std::int64_t row = idx / cols16;
+  const float raw_s = __ldg(scales + (scalar_scale ? std::int64_t{0} : row));
+  const float s = isfinite(raw_s) ? raw_s : 0.0f;
+  const uint4 u = __ldg(q + idx);
+  const std::uint32_t words[4] = {u.x, u.y, u.z, u.w};
+  std::uint32_t b[8];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const std::uint32_t w = words[k];
+    const float f0 = static_cast<float>(static_cast<std::int8_t>(w & 0xFFu)) * s;
+    const float f1 = static_cast<float>(static_cast<std::int8_t>((w >> 8) & 0xFFu)) * s;
+    const float f2 = static_cast<float>(static_cast<std::int8_t>((w >> 16) & 0xFFu)) * s;
+    const float f3 = static_cast<float>(static_cast<std::int8_t>((w >> 24) & 0xFFu)) * s;
+    b[2 * k] = kernels::pack_bf16x2(f0, f1);
+    b[2 * k + 1] = kernels::pack_bf16x2(f2, f3);
+  }
+  out_bf16[2 * idx] = make_uint4(b[0], b[1], b[2], b[3]);
+  out_bf16[2 * idx + 1] = make_uint4(b[4], b[5], b[6], b[7]);
+}
 
 bool valid_asym(const asym_w4a8::Weight& a) noexcept {
   if (a.rows <= 0 || !asym_w4a8::valid_bits_cols(a.is_sym_int4 ? 4 : a.bits, a.cols)) return false;
@@ -44,18 +69,18 @@ DensePath pick_dense_path(const seppia::gpu::Facts& facts, const Weight& w, int 
   if (d.format != seppia::weights::QuantFormat::nvfp4 && d.global_scale != 1.0f) return DensePath::none;
 
   if (d.format == seppia::weights::QuantFormat::bf16) {
-    if (w.convrot_groupsize != 0 || d.scales != nullptr || (d.cols % 8) != 0) return DensePath::none;
+    if (w.convrot_groupsize != 0 || w.scalar_scale || d.scales != nullptr || (d.cols % 8) != 0) return DensePath::none;
     return DensePath::bf16;
   }
   if (d.format == seppia::weights::QuantFormat::int8) {
     if ((d.cols % 16) != 0 || d.scales == nullptr) return DensePath::none;
     if (w.convrot_groupsize == convrot::k_group_size) {
-      return (d.cols % convrot::k_group_size) == 0 ? DensePath::int8_convrot : DensePath::none;
+      return (!w.scalar_scale && (d.cols % convrot::k_group_size) == 0) ? DensePath::int8_convrot : DensePath::none;
     }
-    if (w.convrot_groupsize == 0) return DensePath::int8_plain;
+    if (w.convrot_groupsize == 0) return DensePath::int8_w8a16;
     return DensePath::none;
   }
-  if (w.convrot_groupsize != 0) return DensePath::none;
+  if (w.convrot_groupsize != 0 || w.scalar_scale) return DensePath::none;
 
   if (d.format == seppia::weights::QuantFormat::exl3) {
     return seppia::kernels::dense::exl3_supports_gemv(d, 1) ? DensePath::exl3_native : DensePath::none;
@@ -94,7 +119,6 @@ std::size_t workspace_bytes(const seppia::gpu::Facts& facts, const Weight& w, in
     case DensePath::bf16:
       return 0;
     case DensePath::int8_convrot:
-    case DensePath::int8_plain:
       return int8::coded_bytes(Input::plain, m, w.dense.cols);
     case DensePath::asym_w4a8:
       return asym_w4a8::workspace_bytes(m, w.asym);
@@ -107,6 +131,7 @@ std::size_t workspace_bytes(const seppia::gpu::Facts& facts, const Weight& w, in
           static_cast<std::size_t>(m) * static_cast<std::size_t>(w.dense.cols / 32) * sizeof(float), k_ws_align);
       return q_b + d_b;
     }
+    case DensePath::int8_w8a16:
     case DensePath::dequant_bf16:
       return tela::round_up(static_cast<std::size_t>(w.dense.rows) * static_cast<std::size_t>(w.dense.cols) *
                                 sizeof(__nv_bfloat16),
@@ -126,20 +151,16 @@ Coded quantize_i8(const __nv_bfloat16* x, int m, int cols, int convrot_groupsize
              "linear::ext::quantize_i8: x and workspace must be 16-byte aligned");
   const std::size_t x_bytes = static_cast<std::size_t>(m) * static_cast<std::size_t>(cols) * sizeof(__nv_bfloat16);
   TELA_CHECK(!tela::overlaps(workspace, need, x, x_bytes), "linear::ext::quantize_i8: workspace overlaps x");
-  if (convrot_groupsize == convrot::k_group_size) {
-    TELA_CHECK((cols % convrot::k_group_size) == 0, "linear::ext::quantize_i8: cols must divide 256");
-    return int8::quantize(Input::plain, x, m, cols, workspace, stream);
-  }
-  TELA_CHECK(convrot_groupsize == 0, "linear::ext::quantize_i8: convrot_groupsize must be 0 or 256");
-  const int8::CodedBuf buf = int8::coded_at(workspace, m, cols);
-  seppia::kernels::moe::quantize_int8(reinterpret_cast<const std::uint16_t*>(x), m, cols, buf.codes, buf.scale, stream);
-  return buf.view();
+  TELA_CHECK(convrot_groupsize == convrot::k_group_size && (cols % convrot::k_group_size) == 0,
+             "linear::ext::quantize_i8: requires convrot_groupsize=256 dividing cols");
+  return int8::quantize(Input::plain, x, m, cols, workspace, stream);
 }
 
 void multiply_i8(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   TELA_CHECK(x.rows >= 0, "linear::ext::multiply_i8: negative x.rows");
-  TELA_CHECK(!w.is_asym_w4a8 && w.dense.format == seppia::weights::QuantFormat::int8,
-             "linear::ext::multiply_i8: requires int8 dense weight");
+  TELA_CHECK(!w.is_asym_w4a8 && !w.scalar_scale && w.dense.format == seppia::weights::QuantFormat::int8 &&
+                 w.convrot_groupsize == convrot::k_group_size,
+             "linear::ext::multiply_i8: requires ConvRot-256 per-row int8 dense weight");
   TELA_CHECK(w.dense.rows > 0 && w.dense.cols > 0 && (w.dense.cols % 16) == 0,
              "linear::ext::multiply_i8: invalid dense weight shape");
   TELA_CHECK(w.dense.layout == seppia::weights::DenseLayout::row_major && w.dense.global_scale == 1.0f,
@@ -193,10 +214,27 @@ void multiply(const seppia::gpu::Facts& facts, const __nv_bfloat16* x, int m, co
       return;
     }
 
-    case DensePath::int8_convrot:
-    case DensePath::int8_plain: {
+    case DensePath::int8_convrot: {
       const Coded cx = quantize_i8(x, m, cols, w.convrot_groupsize, workspace, ws_bytes, stream);
       multiply_i8(cx, w, y, stream);
+      return;
+    }
+
+    case DensePath::int8_w8a16: {
+      TELA_CHECK(w.dense.data != nullptr && w.dense.scales != nullptr,
+                 "linear::ext::multiply(int8_w8a16): null weight or scale");
+      TELA_CHECK(kernels::is_aligned16(w.dense.data) && kernels::is_aligned16(workspace),
+                 "linear::ext::multiply(int8_w8a16): weight and workspace must be 16-byte aligned");
+      const std::int64_t cols16 = static_cast<std::int64_t>(cols / 16);
+      const std::int64_t total16 = static_cast<std::int64_t>(rows) * cols16;
+      const unsigned grid = static_cast<unsigned>((total16 + 255) / 256);
+      dequant_int8_2s_to_bf16_kernel<<<grid, 256, 0, stream>>>(
+          static_cast<const uint4*>(w.dense.data), static_cast<const float*>(w.dense.scales), cols16, total16,
+          w.scalar_scale, static_cast<uint4*>(workspace));
+      CUDA_CHECK(cudaGetLastError());
+      const Coded cx{x, nullptr, m, cols};
+      const linear::Weight lw{.codes = workspace, .rows = rows, .cols = cols};
+      bf16::multiply(cx, lw, y, stream);
       return;
     }
 
