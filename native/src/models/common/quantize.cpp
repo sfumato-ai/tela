@@ -380,6 +380,7 @@ std::span<const std::byte> read_int8_row_scale_bytes(const Safetensors& st, std:
 OnTheFlyInt8Stage::OnTheFlyInt8Stage(const char* note_tag) : uploader_(note_tag) {}
 
 OnTheFlyInt8Stage::~OnTheFlyInt8Stage() noexcept {
+  gpu::NothrowDeviceGuard dg(device_);
   uploader_.drain();
   if (copy_stream_) gpu::drain_teardown(copy_stream_);
   for (int s = 0; s < 2; ++s) {
@@ -388,9 +389,17 @@ OnTheFlyInt8Stage::~OnTheFlyInt8Stage() noexcept {
       slot_busy_[s] = false;
     }
   }
+  for (int s = 0; s < 2; ++s) {
+    compute_done_[s].reset();
+    h2d_done_[s].reset();
+  }
+  copy_stream_.reset();
+  uploader_.release_gpu();
+  arena_.release();
 }
 
 void OnTheFlyInt8Stage::init(std::size_t max_raw_bytes, std::size_t blk_bytes) {
+  CUDA_CHECK(cudaGetDevice(&device_));
   Bump m{};
   (void)m.alloc<std::byte>(max_raw_bytes);
   (void)m.alloc<std::byte>(max_raw_bytes);

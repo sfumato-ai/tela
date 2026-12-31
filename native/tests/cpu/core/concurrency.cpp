@@ -1,6 +1,7 @@
 #include "common/test_support.h"
 #include "core/log.h"
 #include "core/os.h"
+#include "core/exec.h"
 #include "core/perf.h"
 #include "core/heap.h"
 #include "core/pinned_uploader.h"
@@ -1515,10 +1516,56 @@ void test_serve_loader_signal_race_tsan() {
   }
 }
 
+void test_parallel_for_exception_and_coverage() {
+  for (int count : {0, 1, 3, 17, 257}) {
+    std::vector<int> hits(static_cast<std::size_t>(count), 0);
+    core::parallel_for(count, 4, [&](int i) { hits[static_cast<std::size_t>(i)] += 1; });
+    for (int i = 0; i < count; ++i)
+      require(hits[static_cast<std::size_t>(i)] == 1, "parallel_for per-index visits each index exactly once");
+
+    std::fill(hits.begin(), hits.end(), 0);
+    core::parallel_for(count, 0, [&](int b, int e) {
+      for (int i = b; i < e; ++i) hits[static_cast<std::size_t>(i)] += 1;
+    });
+    for (int i = 0; i < count; ++i)
+      require(hits[static_cast<std::size_t>(i)] == 1, "parallel_for range visits each index exactly once");
+  }
+
+  {
+    std::atomic<int> finished{0};
+    bool caught = false;
+    try {
+      core::parallel_for(64, 4, [&](int i) {
+        if (i == 7) throw std::runtime_error("boom_index");
+        finished.fetch_add(1, std::memory_order_relaxed);
+      });
+    } catch (const std::runtime_error& e) {
+      caught = std::string_view(e.what()) == "boom_index";
+    }
+    require(caught, "parallel_for per-index propagates worker exception without std::terminate");
+  }
+
+  {
+    std::barrier gate(4);
+    bool caught = false;
+    try {
+      core::parallel_for(16, 4, [&](int b, int e) {
+        (void)e;
+        gate.arrive_and_wait();
+        throw std::runtime_error("boom_range_" + std::to_string(b));
+      });
+    } catch (const std::runtime_error& e) {
+      caught = std::string_view(e.what()).starts_with("boom_range_");
+    }
+    require(caught, "parallel_for range joins all throwing workers and rethrows first exception cleanly");
+  }
+}
+
 }
 
 int main() {
   return check::run("concurrency", [] {
+    test_parallel_for_exception_and_coverage();
     test_perf_and_log_stress();
     test_scoped_log_sink_stress();
     test_c_api_tls_and_registry_stress();

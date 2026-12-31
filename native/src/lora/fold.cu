@@ -3,6 +3,7 @@
 
 #include "core/arena.h"
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/math.h"
 #include "kernels/common/reduce.cuh"
 
@@ -197,6 +198,7 @@ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaSt
   }
 
   Arena local_arena;
+  gpu::StreamSyncGuard local_arena_sync(stream);
   auto* work = static_cast<std::byte*>(scratch);
   std::size_t work_bytes = scratch_bytes;
   if (min_need > 0 && (!work || work_bytes < min_need)) {
@@ -204,6 +206,8 @@ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaSt
     local_arena.resize(alloc_bytes);
     work = local_arena.at(0);
     work_bytes = local_arena.capacity();
+  } else {
+    local_arena_sync.dismiss();
   }
 
   for (const Factors& f : factors) {
@@ -281,7 +285,10 @@ void fold(float* w, int rows, int cols, std::span<const Factors> factors, cudaSt
       CUDA_CHECK(cudaGetLastError());
     }
   }
-  if (local_arena.capacity() > 0) gpu::sync_setup(stream);
+  if (local_arena.capacity() > 0) {
+    gpu::sync_setup(stream);
+    local_arena_sync.dismiss();
+  }
 }
 
 std::uint32_t seed_of(std::string_view key) {

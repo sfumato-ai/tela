@@ -1,5 +1,6 @@
 #include "models/h3/cache.h"
 
+#include "core/cuda_raii.h"
 #include "core/log.h"
 #include "core/perf.h"
 #include "core/sha256.h"
@@ -219,6 +220,7 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
   if (!enc.prompt) throw std::runtime_error("cache: prompt encoder is not bound");
   int dev = 0;
   const bool has_dev = (cudaGetDevice(&dev) == cudaSuccess);
+  if (!has_dev) (void)cudaGetLastError();
   struct OverlapGuard {
     const std::function<void(bool)>& set_overlap;
     explicit OverlapGuard(const std::function<void(bool)>& fn) : set_overlap(fn) {
@@ -231,7 +233,7 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
 
   double prompt_dur_ms = 0.0;
   auto prompt_fut = std::async(std::launch::async, [&] {
-    if (has_dev) cudaSetDevice(dev);
+    gpu::DeviceGuard dg(has_dev ? dev : -1);
     const auto t0 = Clock::now();
     Prompt res = enc.prompt(in, g);
     prompt_dur_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

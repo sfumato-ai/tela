@@ -608,12 +608,7 @@ void emit_summary(const model::Model& model, const tela_inputs& in, RenderState&
 class H3Pipeline final : public engine::Pipeline {
  public:
   H3Pipeline() = default;
-  ~H3Pipeline() override {
-    if (configured_) {
-      if (cudaSetDevice(options_.device) != cudaSuccess) (void)cudaGetLastError();
-    }
-    release_resources(nullptr);
-  }
+  ~H3Pipeline() override { release_resources(nullptr); }
 
   engine::ModelSpec spec() const override {
     const bool has_audio = model_.weights.has_audio;
@@ -674,6 +669,7 @@ class H3Pipeline final : public engine::Pipeline {
     next.image_vae = plan.effective_image_vae;
 
     const int next_device = next.device;
+    gpu::DeviceGuard dg(next_device);
     ConfigureStage stage{.next_options = std::move(next), .next_profile = profile,
                          .next_gpu_name = gpu::device_name(next_device)};
     if (plan.reopen_plan) stage.next_plan.emplace(plan::open(effective_attention(stage.next_options)));
@@ -742,6 +738,7 @@ class H3Pipeline final : public engine::Pipeline {
       throw engine::ValidationError("h3: streaming FrameSource is not supported", "source");
     if (!is_ready_)
       throw std::runtime_error("the engine has no weights loaded: the last tela_set failed, set valid options again");
+    gpu::DeviceGuard dg(options_.device);
     models::h3::check_inputs(in);
     const auto start = Clock::now();
     engine::RenderResult out;
@@ -893,6 +890,7 @@ class H3Pipeline final : public engine::Pipeline {
   void set_progress_tracker(engine::ProgressBands* tracker) noexcept override { progress_tracker_ = tracker; }
 
   void free_vram(cudaStream_t stream) override {
+    gpu::DeviceGuard dg(active_device_);
     if (stream) gpu::sync_setup(stream);
     models::h3::reset_graph_cache(model_, stream, true);
     if (!dit_load_pending_) park_heaps(model_, stream);
@@ -947,6 +945,7 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   void release_resources(cudaStream_t stream) noexcept {
+    gpu::NothrowDeviceGuard dg(active_device_);
     stop_text_prefault();
     if (stream) gpu::drain_teardown(stream);
     cache_ = engine::Cache{}, codecs_.reset();
@@ -959,6 +958,7 @@ class H3Pipeline final : public engine::Pipeline {
     banner_pending_ = false;
     dit_reload_spec_ = {};
     is_ready_ = false;
+    active_device_ = -1;
   }
 
   void stop_text_prefault() noexcept { text_prefaulter_.stop(), prefault_text_.reset(); }
@@ -1039,6 +1039,7 @@ class H3Pipeline final : public engine::Pipeline {
       clear_model_state(model_, false);
       is_ready_ = false;
     }
+    active_device_ = stage.next_options.device;
     model_.profile = stage.next_profile, model_.vram_budget = stage.next_options.vram_budget_bytes;
     model_.heap.set_spill_dir(stage.next_options.spill_dir);
     model_.branch_heap.set_spill_dir(stage.next_options.spill_dir);
@@ -1127,21 +1128,33 @@ class H3Pipeline final : public engine::Pipeline {
     const std::size_t free_v = vram::usable_bytes(options_.device, mapped, options_.vram_budget_bytes);
     cuda::refresh_host_memory();
     const os::HostCapacity hcap = os::host_capacity();
-    gpu::Snapshot snap = gpu::make_host_snapshot(hcap.memory, hcap.budget_cap_bytes, hcap.cgroup_available_bytes,
-                                                 os::process_private_rss_bytes());
-    snap.limits.push_back({{gpu::ResourceKind::device, options_.device},
-                           {.free_bytes = vram::sat_add(vram::sat_sub(free_v, mapped), floor_v),
-                            .floor_bytes = floor_v, .owned_bytes = mapped},
-                           true, model_.profile.facts.is_integrated});
+    const os::HostBudget hb = cuda::probe_host_budget(options_.device);
+    const gpu::Snapshot snap = gpu::make_phase_snapshot({
+        .device = options_.device,
+        .is_integrated = model_.profile.facts.is_integrated,
+        .all_owned_vram = mapped,
+        .floor_vram = floor_v,
+        .usable_vram = free_v,
+        .host_cap = hcap,
+        .process_rss_bytes = os::process_private_rss_bytes(),
+        .pinned_now_bytes = os::currently_pinned_bytes(),
+        .allow_pin = hb.allow_pin,
+        .pin_free_bytes = hb.pin_free_bytes,
+    });
     const std::size_t dit_host = model_.heap.host_shadow_bytes() +
                                  (model_.refiner_pinned ? model_.refiner_pinned->size() : 0);
+    const std::size_t dit_pin = model_.heap.host_pinned_bytes() +
+                                (model_.refiner_pinned ? model_.refiner_pinned->pinned_bytes() : 0);
+    const std::size_t scratch_host = model_.liteca_cache ? model_.liteca_cache->host_bytes() : 0;
     const std::array<gpu::EvictableStage, 4> stages{{
         {0u, gpu::StageRole::scratch, model_.arena.capacity() + (model_.liteca_cache ? model_.liteca_cache->vram_bytes() : 0),
-         model_.liteca_cache ? model_.liteca_cache->host_bytes() : 0, 0.0, false},
+         scratch_host, 0.0, false, scratch_host},
         {1u, gpu::StageRole::control_adapter, model::controlnet::mapped_bytes(model_),
-         model_.controlnet ? model_.controlnet->heap.host_shadow_bytes() : 0, 50.0, false},
-        {2u, gpu::StageRole::backbone_shadow, model_.branch_heap.mapped(), model_.branch_heap.host_shadow_bytes(), 100.0, false},
-        {3u, gpu::StageRole::backbone_resident, model_.heap.mapped(), dit_host, 500.0, false},
+         model_.controlnet ? model_.controlnet->heap.host_shadow_bytes() : 0, 50.0, false,
+         model_.controlnet ? model_.controlnet->heap.host_pinned_bytes() : 0},
+        {2u, gpu::StageRole::backbone_shadow, model_.branch_heap.mapped(), model_.branch_heap.host_shadow_bytes(),
+         100.0, false, model_.branch_heap.host_pinned_bytes()},
+        {3u, gpu::StageRole::backbone_resident, model_.heap.mapped(), dit_host, 500.0, false, dit_pin},
     }};
     std::vector<gpu::PhaseCost> incoming;
     if (need_vram > 0) incoming.push_back({phase, 0, {gpu::ResourceKind::device, options_.device}, need_vram, 0});
@@ -1247,6 +1260,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (stage.next_cache) cache_ = std::move(*stage.next_cache);
     if (stage.next_controlnet) model_.controlnet = std::move(*stage.next_controlnet);
     dit_reload_spec_ = std::move(stage.next_reload_spec);
+    active_device_ = options_.device;
     configured_ = true, is_ready_ = true;
   }
 
@@ -1532,6 +1546,7 @@ class H3Pipeline final : public engine::Pipeline {
   os::AsyncPrefaulter text_prefaulter_;
   std::string gpu_name_;
   models::h3::DitReloadSpec dit_reload_spec_;
+  int active_device_ = -1;
   bool configured_ = false;
   bool is_ready_ = false;
   bool dit_load_pending_ = false;

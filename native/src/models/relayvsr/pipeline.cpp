@@ -222,6 +222,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
       (void)mb.alloc<float>(z0_elems);
       (void)mb.alloc<__nv_bfloat16>(z0_elems);
       Arena io_arena;
+      gpu::StreamSyncGuard io_arena_sync(stream);
       io_arena.resize(mb.bytes());
       Bump rb = Bump::over(io_arena.at(0), io_arena.capacity());
       auto* kf_dev = rb.alloc<std::uint8_t>(kf_bytes);
@@ -247,6 +248,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
         CUDA_CHECK(cudaMemcpyAsync(z0_host.data(), z0_dev, z0_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost,
                                    stream));
       }
+      io_arena_sync.dismiss();
       sample_peak();
       const double step_elapsed = elapsed_ms(t_step0);
       res.step_ms.push_back(step_elapsed);

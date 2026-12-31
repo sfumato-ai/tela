@@ -122,6 +122,19 @@ struct HostFitCredit {
   bool skip_ledger_refresh = false;
 };
 
+struct PhaseLimits {
+  int device = 0;
+  bool is_integrated = false;
+  std::size_t all_owned_vram = 0;
+  std::size_t floor_vram = 0;
+  std::size_t usable_vram = 0;
+  os::HostCapacity host_cap{};
+  std::size_t process_rss_bytes = 0;
+  std::size_t pinned_now_bytes = 0;
+  bool allow_pin = true;
+  std::size_t pin_free_bytes = 0;
+};
+
 [[nodiscard]] Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs);
 [[nodiscard]] EvictionPlan pick_evictions(const Snapshot& snapshot, std::span<const EvictableStage> stages,
                                           std::span<const PhaseCost> incoming_phase, int device_id = 0);
@@ -129,6 +142,7 @@ struct HostFitCredit {
 [[nodiscard]] Snapshot make_host_snapshot(const os::HostMemInfo& mem, std::size_t budget_cap_bytes = 0,
                                           std::optional<std::size_t> cgroup_avail_bytes = std::nullopt,
                                           std::size_t process_rss_bytes = 0);
+[[nodiscard]] Snapshot make_phase_snapshot(const PhaseLimits& in);
 void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::HostMemInfo& mem,
                      std::size_t budget_cap_bytes = 0, const Snapshot* live_snapshot = nullptr,
                      std::optional<std::size_t> cgroup_avail_bytes = std::nullopt,

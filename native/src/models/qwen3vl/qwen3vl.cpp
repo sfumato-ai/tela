@@ -60,6 +60,7 @@ struct Encoder {
   bool allow_vram_cache = false;
   std::array<int, 2> saliency_layers = {24, 40};
   std::optional<PlatoKey> plato_key;
+  int device = -1;
   Arena arena;
   Arena lm_vram;
   std::vector<std::size_t> lm_vram_offsets;
@@ -67,6 +68,15 @@ struct Encoder {
   detail::ActObserver act_observer{};
   mutable std::unique_ptr<Pinned> d2h_stage;
   mutable std::unique_ptr<PinnedUploader> uploader;
+
+  ~Encoder() noexcept {
+    gpu::NothrowDeviceGuard dg(device);
+    arena.release();
+    lm_vram.release();
+    if (plato_key) plato_key->release_gpu();
+    if (uploader) uploader->release_gpu();
+    d2h_stage.reset();
+  }
 
   Encoder(const std::filesystem::path& checkpoint, const std::filesystem::path& dir, const OpenOptions& opts,
           bool emulate = false, linear::Path proj_path = linear::Path::base,
@@ -80,6 +90,11 @@ struct Encoder {
         peer_host_need_bytes(opts.peer_host_need_bytes),
         allow_vram_cache(opts.allow_vram_cache),
         saliency_layers(opts.saliency_layers) {
+    if (os::has_cuda_driver()) {
+      int dev = -1;
+      if (cudaGetDevice(&dev) == cudaSuccess) device = dev;
+      else (void)cudaGetLastError();
+    }
     if (opts.precision == WeightPrecision::w4a8) {
       std::error_code ec;
       if (!std::filesystem::exists(checkpoint, ec) || ec) {
@@ -1683,12 +1698,14 @@ void set_vram_cache(Encoder& encoder, bool enable) {
 }
 
 void release_vram(Encoder& encoder) noexcept {
+  gpu::NothrowDeviceGuard dg(encoder.device);
   encoder.lm_vram.release();
   encoder.lm_vram_offsets.clear();
   encoder.lm_vram_layers = 0;
 }
 
 void release_scratch(Encoder& encoder) {
+  gpu::NothrowDeviceGuard dg(encoder.device);
   encoder.arena.release();
   if (encoder.plato_key) encoder.plato_key->release_gpu();
   if (encoder.uploader) encoder.uploader->release_gpu();
@@ -1749,6 +1766,7 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
 
 std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStream_t stream) {
   if (batch.ids.empty()) return {};
+  gpu::DeviceGuard dg(e.device);
   if (e.nvfp4_mode == Nvfp4Mode::bf16_dequant)
     perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
   if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
@@ -1835,6 +1853,7 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
     throw std::invalid_argument("text_encoder::encode_taps: apply_final_norm_on_last requires tapping the last layer");
   }
   if (batch.ids.empty()) return {};
+  gpu::DeviceGuard dg(e.device);
   if (e.nvfp4_mode == Nvfp4Mode::bf16_dequant)
     perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
   if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
@@ -1925,6 +1944,8 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
           std::format("vram=resident gb={:.2f} layers={}", double(total_lm) / 1e9, layer_limit));
       return true;
     } catch (const std::exception&) {
+      if (e.uploader) e.uploader->drain();
+      gpu::drain_teardown(stream);
       release_vram(e);
       return false;
     }
@@ -1977,8 +1998,10 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
   constexpr std::size_t k_max_tap_d2h_bytes = std::size_t(16) << 20;
 
   Arena tap_dev;
+  gpu::StreamSyncGuard tap_dev_sync{stream};
   const bool stage_taps_on_dev = (total_tap_bytes > 0) && (total_tap_bytes <= k_max_tap_dev_bytes);
   if (stage_taps_on_dev) tap_dev.resize(total_tap_bytes);
+  else tap_dev_sync.dismiss();
 
   const std::size_t bounce_bytes = std::min(stage_taps_on_dev ? total_tap_bytes : layer_bytes, k_max_tap_d2h_bytes);
   if (bounce_bytes > 0 && (!e.d2h_stage || e.d2h_stage->size() < bounce_bytes)) {
@@ -2037,6 +2060,7 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
   if (stage_taps_on_dev) {
     download_taps(reinterpret_cast<std::byte*>(out.data()), reinterpret_cast<const std::byte*>(tap_dev.at(0)),
                   total_tap_bytes);
+    tap_dev_sync.dismiss();
   }
   return out;
 }
@@ -2047,6 +2071,7 @@ Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
   if (clips.empty()) throw std::invalid_argument("text_encoder::encode: clips must not be empty");
   if (clip_tokens.size() != clips.size())
     throw std::invalid_argument("text_encoder::encode: clip_tokens size != clips size");
+  gpu::DeviceGuard dg(e.device);
   if (e.nvfp4_mode == Nvfp4Mode::bf16_dequant)
     perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
   if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);

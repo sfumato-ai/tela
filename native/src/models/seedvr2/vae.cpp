@@ -5,6 +5,7 @@
 #include "core/cuda_raii.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/exec.h"
 #include "core/perf.h"
 #include "core/ring.h"
 #include "kernels/conv/conv3d_bf16.h"
@@ -35,21 +36,7 @@ constexpr int k_dec_cache_slots = 48;
 
 template <class Fn>
 void parallel_for_int(int count, Fn&& fn) {
-  if (count <= 0) return;
-  const int n_threads = std::min(count, std::min(8, std::max(1, int(std::thread::hardware_concurrency()))));
-  if (n_threads <= 1) {
-    fn(0, count);
-    return;
-  }
-  std::vector<std::thread> workers;
-  workers.reserve(static_cast<std::size_t>(n_threads));
-  const int chunk = (count + n_threads - 1) / n_threads;
-  for (int t = 0; t < n_threads; ++t) {
-    const int begin = t * chunk;
-    const int end = std::min(count, begin + chunk);
-    if (begin < end) workers.emplace_back(fn, begin, end);
-  }
-  for (std::thread& w : workers) w.join();
+  core::parallel_for(count, 0, std::forward<Fn>(fn));
 }
 
 enum class MemState : std::uint8_t { disabled, initializing, active };

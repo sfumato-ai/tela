@@ -8,6 +8,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/exec.h"
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
@@ -177,14 +178,7 @@ void run_w4a8_prep_job(const W4A8PrepJob& j) {
 
 template <class Fn>
 void run_parallel(int num_threads, std::size_t count, Fn&& fn) {
-  std::atomic<std::size_t> next = 0;
-  std::vector<std::jthread> threads;
-  threads.reserve(num_threads);
-  for (int t = 0; t < num_threads; ++t) {
-    threads.emplace_back([&] {
-      for (std::size_t i; (i = next++) < count;) fn(i);
-    });
-  }
+  core::parallel_for(count, num_threads, std::forward<Fn>(fn));
 }
 
 bool should_pin_host(std::size_t extra_ram_bytes, std::size_t extra_pin_bytes) noexcept {

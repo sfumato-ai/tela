@@ -365,6 +365,8 @@ void RelayDit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
                                   std::span<const BlockLayout>(blocks_), resident_blocks_, ring_slots_, parked_,
                                   ring_pieces_, vram_budget_bytes, std::size_t(800) << 20, stream))
     return;
+  single_ring_slot_ = (resident_blocks_ < arch_.depth && ring_slots_ == 1);
+  host_pin_degraded_ = (resident_blocks_ < arch_.depth && !heap_.host_is_pinned() && heap_.borrowed_bytes() == 0);
   weights_hash_ = hash_relay_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
                                      heap_.base_address(), resident_blocks_);
 }

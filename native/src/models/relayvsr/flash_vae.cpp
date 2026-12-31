@@ -5,6 +5,7 @@
 #include "core/cuda_raii.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/exec.h"
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
@@ -167,42 +168,19 @@ void RelayFlashVae::load(const Safetensors& st, int expected_upscale_factor, cud
   fill_lin("spatial_head.0", w_.spatial_head, true);
   fill_lin("residual_projection", w_.residual_proj, true);
 
-  const int n_threads = std::min(cfg_.depth, std::min(8, std::max(1, int(std::thread::hardware_concurrency()))));
-  std::exception_ptr first_err;
-  std::atomic<bool> failed{false};
-  auto load_range = [&](int begin, int end) {
-    try {
-      for (int i = begin; i < end; ++i) {
-        const std::string bp = "backbone.blocks." + std::to_string(i) + ".";
-        const FlashBlockWeights& blk = w_.blocks[static_cast<std::size_t>(i)];
-        fill_bf16(bp + "attention_norm.weight", blk.attn_norm, static_cast<std::size_t>(d));
-        fill_bf16(bp + "feed_forward_norm.weight", blk.ffn_norm, static_cast<std::size_t>(d));
-        fill_qkv(bp + "attention.query", bp + "attention.key", bp + "attention.value", blk.qkv);
-        fill_qkv(bp + "attention.query", bp + "attention.condition_key", bp + "attention.condition_value", blk.cond_qkv);
-        fill_bf16(bp + "attention.key_norm.weight", blk.key_norm, static_cast<std::size_t>(cfg_.head_dim));
-        fill_bf16(bp + "attention.value_norm.weight", blk.value_norm, static_cast<std::size_t>(cfg_.head_dim));
-        fill_lin(bp + "attention.output", blk.output, true);
-        fill_lin(bp + "feed_forward.gate_up_proj", blk.gate_up, false);
-        fill_lin(bp + "feed_forward.down", blk.down, false);
-      }
-    } catch (...) {
-      if (!failed.exchange(true)) first_err = std::current_exception();
-    }
-  };
-  if (n_threads <= 1) {
-    load_range(0, cfg_.depth);
-  } else {
-    std::vector<std::thread> workers;
-    workers.reserve(static_cast<std::size_t>(n_threads));
-    const int chunk = (cfg_.depth + n_threads - 1) / n_threads;
-    for (int t = 0; t < n_threads; ++t) {
-      const int begin = t * chunk;
-      const int end = std::min(cfg_.depth, begin + chunk);
-      if (begin < end) workers.emplace_back(load_range, begin, end);
-    }
-    for (std::thread& w : workers) w.join();
-  }
-  if (first_err) std::rethrow_exception(first_err);
+  core::parallel_for(cfg_.depth, 0, [&](int i) {
+    const std::string bp = "backbone.blocks." + std::to_string(i) + ".";
+    const FlashBlockWeights& blk = w_.blocks[static_cast<std::size_t>(i)];
+    fill_bf16(bp + "attention_norm.weight", blk.attn_norm, static_cast<std::size_t>(d));
+    fill_bf16(bp + "feed_forward_norm.weight", blk.ffn_norm, static_cast<std::size_t>(d));
+    fill_qkv(bp + "attention.query", bp + "attention.key", bp + "attention.value", blk.qkv);
+    fill_qkv(bp + "attention.query", bp + "attention.condition_key", bp + "attention.condition_value", blk.cond_qkv);
+    fill_bf16(bp + "attention.key_norm.weight", blk.key_norm, static_cast<std::size_t>(cfg_.head_dim));
+    fill_bf16(bp + "attention.value_norm.weight", blk.value_norm, static_cast<std::size_t>(cfg_.head_dim));
+    fill_lin(bp + "attention.output", blk.output, true);
+    fill_lin(bp + "feed_forward.gate_up_proj", blk.gate_up, false);
+    fill_lin(bp + "feed_forward.down", blk.down, false);
+  });
   {
     PinnedUploader uploader("relayvsr_flash_vae_upload");
     PinnedUploader::DrainGuard drain(uploader);

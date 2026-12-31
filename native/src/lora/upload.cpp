@@ -1,6 +1,7 @@
 #include "lora/lora.h"
 
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/math.h"
 
 #include <algorithm>
@@ -101,10 +102,15 @@ std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_v
       },
   };
 
+  gpu::StreamSyncGuard sync_guard(stream);
   const std::vector<detail::RawFactorSlot> slots = detail::emit_factor_slots(stack, apply, key, ops);
-  if (slots.empty()) return {};
+  if (slots.empty()) {
+    sync_guard.dismiss();
+    return {};
+  }
   if (uploader && !ctx.batch.empty()) uploader->upload_batch(ctx.batch, stream);
   else if (!ctx.conv_bf16.empty() || !ctx.conv_f32.empty()) gpu::sync_setup(stream);
+  sync_guard.dismiss();
   return materialize_factors(slots);
 }
 

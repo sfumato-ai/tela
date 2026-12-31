@@ -130,8 +130,10 @@ void SeedVr2Dit::release_vram() noexcept {
   single_ring_slot_ = false;
 }
 
-void SeedVr2Dit::ensure_restored(cudaStream_t stream) {
-  if (!parked_ && (resident_blocks_ == 0 || !heap_.is_parked())) return;
+void SeedVr2Dit::ensure_restored(std::size_t vram_budget_bytes, cudaStream_t stream) {
+  if (!is_parked()) return;
+  rebudget(vram_budget_bytes, stream);
+  if (!is_parked()) return;
   clear_graph_cache();
   quant::restore_block_heap(heap_, ring_arena_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_slots_,
                             ring_pieces_, stream);
@@ -385,7 +387,7 @@ void SeedVr2Dit::forward(const float* x_cthw_dev, const float* cond_cthw_dev, fl
                (w_lat % 2) == 0,
            "seedvr2 dit::forward: invalid args");
   gpu::DeviceGuard dg(device_);
-  ensure_restored(stream);
+  ensure_restored(vram_budget_bytes, stream);
 
   const int txt_len = negative_cond ? arch_.neg_txt_len : arch_.pos_txt_len;
   const __nv_bfloat16* txt_src = negative_cond ? fixed_.neg_cond : fixed_.pos_cond;

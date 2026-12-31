@@ -255,6 +255,32 @@ Snapshot make_host_snapshot(const os::HostMemInfo& mem, std::size_t budget_cap_b
   return snap;
 }
 
+Snapshot make_phase_snapshot(const PhaseLimits& in) {
+  Snapshot snap = make_host_snapshot(in.host_cap.memory, in.host_cap.budget_cap_bytes,
+                                     in.host_cap.cgroup_available_bytes, in.process_rss_bytes);
+  const std::size_t host_owned =
+      in.is_integrated ? vram::sat_add(in.all_owned_vram, in.pinned_now_bytes) : in.pinned_now_bytes;
+  for (Limit& lim : snap.limits) {
+    if (lim.resource.kind == ResourceKind::ram || lim.resource.kind == ResourceKind::commit ||
+        lim.resource.kind == ResourceKind::cgroup) {
+      lim.account.owned_bytes = vram::sat_add(lim.account.owned_bytes, host_owned);
+    }
+  }
+  snap.limits.push_back({{ResourceKind::device, in.device},
+                         {.free_bytes = vram::sat_add(vram::sat_sub(in.usable_vram, in.all_owned_vram), in.floor_vram),
+                          .floor_bytes = in.floor_vram,
+                          .owned_bytes = in.all_owned_vram},
+                         true,
+                         in.is_integrated});
+  snap.limits.push_back({{ResourceKind::pin, 0},
+                         {.free_bytes = in.allow_pin ? in.pin_free_bytes : 0u,
+                          .floor_bytes = 0u,
+                          .owned_bytes = in.pinned_now_bytes},
+                         true,
+                         false});
+  return snap;
+}
+
 void verify_host_fit(std::size_t need_bytes, std::string_view label, const os::HostMemInfo& mem,
                      std::size_t budget_cap_bytes, const Snapshot* live_snapshot,
                      std::optional<std::size_t> cgroup_avail_bytes, std::size_t process_rss_bytes,

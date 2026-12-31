@@ -1,5 +1,6 @@
 #include "common/bf16_support.h"
 
+#include "core/capacity_host.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
@@ -481,6 +482,24 @@ void test_vram_accounting_and_estimates() {
   const vram::RingPlan ultra_tight = vram::pick_ring_plan(0, blocks, 220 * MiB, 24.0, 2.5);
   require(ultra_tight.resident_layers == 0 && ultra_tight.ring_slots == 1,
           "ultra-tight budget selects 0 resident layers with 1-slot streaming ring");
+
+  const std::size_t budget_cap = 12 * GiB;
+  const std::size_t peer_mapped = 5 * GiB;
+  const std::size_t vae_owned = 1 * GiB;
+  cuda::DeviceUsableInput in{};
+  in.device_account = {.free_bytes = 18 * GiB, .floor_bytes = 1 * GiB, .owned_bytes = peer_mapped + vae_owned};
+  in.process_account = {.free_bytes = 18 * GiB, .floor_bytes = 1 * GiB, .owned_bytes = peer_mapped + vae_owned};
+  in.total_bytes = 24 * GiB;
+  in.owned_bytes = vae_owned;
+  in.cap_bytes = budget_cap;
+  in.fixed_bytes = vae_owned;
+  const std::size_t direct_usable = cuda::usable_device_vram_bytes(in);
+  require(direct_usable == budget_cap - peer_mapped - vae_owned,
+          "passing vram_budget_bytes directly subtracts peer_mapped exactly once");
+  in.cap_bytes = budget_cap - peer_mapped;
+  const std::size_t double_sub_usable = cuda::usable_device_vram_bytes(in);
+  require(double_sub_usable < direct_usable && double_sub_usable == budget_cap - 2 * peer_mapped - vae_owned,
+          "pre-subtracting peer_mapped would wrongly double-subtract peer VRAM");
 }
 
 void test_inpaint_options_and_patchify() {

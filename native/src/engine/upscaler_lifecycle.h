@@ -235,12 +235,19 @@ inline void evict_or_park_dit_for_vae(DitT& dit, const RuntimeState& state, std:
 template <class DitT, class ArchT>
 inline bool ensure_dit_loaded(DitT& dit, const RuntimeState& state, const ArchT& arch, double& restore_ms,
                               cudaStream_t stream) {
-  if (dit.is_loaded()) return false;
   const auto t_load0 = std::chrono::steady_clock::now();
-  dit.load(std::make_shared<const Safetensors>(state.cfg.ckpt_path), arch, state.cfg.target_format,
-           state.cfg.vram_budget_bytes, state.cfg.spill_dir, stream);
-  restore_ms += elapsed_ms(t_load0);
-  return true;
+  if (!dit.is_loaded()) {
+    dit.load(std::make_shared<const Safetensors>(state.cfg.ckpt_path), arch, state.cfg.target_format,
+             state.cfg.vram_budget_bytes, state.cfg.spill_dir, stream);
+    restore_ms += elapsed_ms(t_load0);
+    return true;
+  }
+  if (dit.is_parked()) {
+    dit.rebudget(state.cfg.vram_budget_bytes, stream);
+    restore_ms += elapsed_ms(t_load0);
+    return true;
+  }
+  return false;
 }
 
 inline void finalize_render(RenderResult& res, ProgressMeta& pm, tela_progress_fn fn, void* ctx,

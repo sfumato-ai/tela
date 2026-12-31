@@ -11,6 +11,7 @@
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors_cuda.h"
+#include "gpu/pinned.h"
 #include "kernels/conv/conv.h"
 #include "nn/ctx.h"
 #include "nn/tensor.h"
@@ -281,7 +282,7 @@ struct Encoder::Impl {
     if (!pinned_out || pinned_out_bytes < bytes) {
       pinned_out.reset();
       pinned_out_bytes = 0;
-      pinned_out = try_pin(bytes, os::host_pin_headroom_bytes());
+      pinned_out = gpu::pin_or_unpinned(bytes, os::host_pin_headroom_bytes(), "h3_vae_enc_out");
       pinned_out_bytes = bytes;
     }
     return reinterpret_cast<__half*>(pinned_out->data());
@@ -379,7 +380,10 @@ struct Encoder::Impl {
       return;
     }
     dev_weights_valid = false;
-    if (dev_weights_device != cur_dev) dev_weights.release();
+    if (dev_weights_device != cur_dev) {
+      gpu::NothrowDeviceGuard old_dg(dev_weights_device);
+      dev_weights.release();
+    }
     if (dev_weights.capacity() < need_bytes) dev_weights.resize(need_bytes);
     dev_weights_device = cur_dev;
     auto stage = c.scope();
@@ -390,7 +394,10 @@ struct Encoder::Impl {
     dev_weights_single = single_frame;
   }
 
+  ~Impl() noexcept { release_gpu(); }
+
   void release_gpu() const noexcept {
+    gpu::NothrowDeviceGuard dg(dev_weights_device);
     dev_weights.release();
     dev_weights_valid = false;
     dev_weights_device = -1;
@@ -589,7 +596,7 @@ Encoder::Encoder(const std::filesystem::path& checkpoint, EncodePrecision precis
     hb.alloc<__half>(s.k, 256);
   }
 
-  impl_->pinned = try_pin(hb.bytes(256), os::host_pin_headroom_bytes());
+  impl_->pinned = gpu::pin_or_unpinned(hb.bytes(256), os::host_pin_headroom_bytes(), "h3_vae_enc_weights");
   std::byte* host = impl_->pinned->data();
   for (const NormSpec& n : impl_->norms) {
     load_float(st, n.name + ".weight", {n.c}, reinterpret_cast<__half*>(host + n.gamma_off_bytes), n.c);

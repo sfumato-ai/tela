@@ -332,6 +332,7 @@ ImageHeaderInfo cached_image_header(const std::filesystem::path& path) {
 
 struct ImageDecoder::Impl {
   int layers = 0;
+  mutable int device = -1;
   std::size_t static_bytes = 0, layer_bytes = 0, vram_budget_bytes = 0;
   std::unique_ptr<Pinned> static_buf;
   LayerTable table;
@@ -340,6 +341,12 @@ struct ImageDecoder::Impl {
 
   explicit Impl(int threads = PinnedUploader::k_default_threads)
       : uploader("image_vae_upload", k_upload_slot_bytes, threads) {}
+
+  ~Impl() noexcept {
+    gpu::NothrowDeviceGuard dg(device);
+    uploader.release_gpu();
+    pinned_out.reset();
+  }
 
   bool populate_host(const std::filesystem::path& path, const std::atomic<bool>* cancel,
                      const std::filesystem::path& spill_dir) {
@@ -447,8 +454,10 @@ std::size_t ImageDecoder::host_bytes() const noexcept {
 }
 void ImageDecoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = bytes; }
 void ImageDecoder::release_gpu() const noexcept {
+  gpu::NothrowDeviceGuard dg(impl_->device);
   impl_->uploader.release_gpu();
   impl_->pinned_out.reset();
+  impl_->device = -1;
 }
 
 std::size_t ImageDecoder::scratch_bytes(int h_lat, int w_lat) const {
@@ -461,6 +470,22 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
                                                std::size_t scratch_bytes, cudaStream_t stream) const {
   if (!latent || h_lat <= 0 || w_lat <= 0) throw std::invalid_argument("ImageDecoder::decode: invalid input");
   if (!scratch || scratch_bytes == 0) throw std::invalid_argument("ImageDecoder::decode: missing scratch");
+
+  int dev = -1;
+  cudaPointerAttributes attr{};
+  if (cudaPointerGetAttributes(&attr, scratch) == cudaSuccess && attr.device >= 0) {
+    dev = attr.device;
+  } else {
+    (void)cudaGetLastError();
+    CUDA_CHECK(cudaGetDevice(&dev));
+  }
+  if (impl_->device >= 0 && impl_->device != dev) {
+    gpu::NothrowDeviceGuard old_dg(impl_->device);
+    impl_->uploader.release_gpu();
+    impl_->pinned_out.reset();
+  }
+  gpu::DeviceGuard dg(dev);
+  impl_->device = dev;
 
   const ImagePlan p = make_plan(h_lat, w_lat, impl_->static_bytes, impl_->layer_bytes, impl_->layers,
                                 impl_->vram_budget_bytes, scratch_bytes);

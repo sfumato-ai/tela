@@ -150,6 +150,7 @@ class SeedVr2Dit {
   void release_vram() noexcept;
 
   bool is_loaded() const noexcept { return loaded_; }
+  bool is_parked() const noexcept { return parked_ || (resident_blocks_ > 0 && heap_.is_parked()); }
   const ArchConfig& arch() const noexcept { return arch_; }
   int resident_blocks() const noexcept { return resident_blocks_; }
   int ring_slots() const noexcept { return ring_slots_; }
@@ -171,7 +172,7 @@ class SeedVr2Dit {
   void clear_graph_cache() noexcept { graph_cache_.clear(); }
 
  private:
-  void ensure_restored(cudaStream_t stream);
+  void ensure_restored(std::size_t vram_budget_bytes, cudaStream_t stream);
   void ensure_scratch(std::size_t bytes);
   void prepare_windows(int t_lat, int h_lat, int w_lat, int txt_len, cudaStream_t stream);
   void stage_all_resident_mods(cudaStream_t stream);

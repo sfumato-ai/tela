@@ -599,8 +599,8 @@ swiglu_strip_vec8_kernel(const __nv_bfloat16* __restrict__ fc1, int row_begin, i
   reinterpret_cast<uint4*>(out)[idx] = pack(res);
 }
 
-template <int Threads = block_threads, class Kernel>
-int resident_blocks_cached(Kernel kernel) {
+template <auto Kernel, int Threads = block_threads>
+int resident_blocks_cached() {
   static std::atomic<int> cached[16]{};
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
@@ -610,7 +610,7 @@ int resident_blocks_cached(Kernel kernel) {
   }
   int sms = 0, per_sm = 0;
   CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
-  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, reinterpret_cast<const void*>(kernel), Threads, 0));
+  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, reinterpret_cast<const void*>(Kernel), Threads, 0));
   const int blocks = sms * (per_sm > 0 ? per_sm : 1);
   if (device >= 0 && device < 16) cached[device].store(blocks, std::memory_order_relaxed);
   return blocks;
@@ -685,8 +685,8 @@ template <bool PerRow, int Threads, int MaxPerThread>
 void dispatch_modulate(const uint4* x, const uint4* weight, float eps, const float* shift, const float* scale,
                        int stride, const std::conditional_t<PerRow, std::int32_t, Range>* spec, int count_or_rows,
                        int width, uint4* out, cudaStream_t stream) {
-  auto k = modulate_cta_kernel<PerRow, Threads, MaxPerThread>;
-  k<<<resident_blocks_cached<Threads>(k), Threads, 0, stream>>>(
+  constexpr auto k = modulate_cta_kernel<PerRow, Threads, MaxPerThread>;
+  k<<<resident_blocks_cached<k, Threads>(), Threads, 0, stream>>>(
       x, weight, eps, shift, scale, stride, spec, count_or_rows, width, out);
 }
 
@@ -766,7 +766,7 @@ void gate(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int strid
   require_vectors(x, "x", width);
   require_vectors(y, "y", width);
   require_vectors(gate, "gate", width);
-  gate_kernel<<<resident_blocks_cached(gate_kernel), block_threads, 0, stream>>>(
+  gate_kernel<<<resident_blocks_cached<gate_kernel>(), block_threads, 0, stream>>>(
       reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), gate, stride, ranges, count, width);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -777,7 +777,7 @@ void gate_rows(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int 
   require_vectors(x, "x", width);
   require_vectors(y, "y", width);
   require_vectors(gate, "gate", width);
-  gate_rows_kernel<<<resident_blocks_cached(gate_rows_kernel), block_threads, 0, stream>>>(
+  gate_rows_kernel<<<resident_blocks_cached<gate_rows_kernel>(), block_threads, 0, stream>>>(
       reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), gate, stride, row_mod, rows, width);
   CUDA_CHECK(cudaGetLastError());
 }

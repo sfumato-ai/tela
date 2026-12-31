@@ -96,8 +96,10 @@ void RelayDit::release_vram() noexcept {
   single_ring_slot_ = false;
 }
 
-void RelayDit::ensure_restored(cudaStream_t stream) {
-  if (!parked_ && (resident_blocks_ == 0 || !heap_.is_parked())) return;
+void RelayDit::ensure_restored(std::size_t vram_budget_bytes, cudaStream_t stream) {
+  if (!is_parked()) return;
+  rebudget(vram_budget_bytes, stream);
+  if (!is_parked()) return;
   clear_graph_cache();
   quant::restore_block_heap(heap_, ring_arena_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_slots_,
                             ring_pieces_, stream);
@@ -452,7 +454,7 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
   TELA_CHECK(kf_rgb_u8_dev && x1_cthw_dev && (z0_fhwc_dev || v_out_cthw_dev) && k_frames > 0 && h_in > 0 && w_in > 0,
            "relayvsr dit::forward: invalid args");
   gpu::DeviceGuard dg(device_);
-  ensure_restored(stream);
+  ensure_restored(vram_budget_bytes, stream);
 
   const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, arch_.latent_stride);
   const int hp = h_lat / 2;

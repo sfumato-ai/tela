@@ -481,7 +481,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       } else {
         prepare_stage_vram(Stage::text, text_need, stream);
       }
-      text_encoder::set_vram_budget(*text_enc_, remaining_budget_for(Stage::text));
+      text_encoder::set_vram_budget(*text_enc_, vram_budget_bytes_);
 
       text_encoder::TapBatch tap_batch{};
       tap_batch.ids = token_ids;
@@ -545,7 +545,6 @@ class Ideogram4Pipeline final : public engine::Pipeline {
         const Safetensors vae_st(vae_path_);
         vae_.load_encoder(vae_st, stream);
         ScopeGuard release_vae_enc([&] { vae_.release_encoder(); });
-        const std::size_t enc_cap = remaining_budget_for(Stage::vae_encode);
 
         if (!refs.empty()) {
           Arena norm_stats_arena;
@@ -578,7 +577,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
             const int ae_ch = arch_.ae_channels();
             const int lat_h = rh / k_ae_scale_factor;
             const int lat_w = rw / k_ae_scale_factor;
-            const std::vector<float> z_host = vae_.encode(src_rgb, rh, rw, enc_cap, stream);
+            const std::vector<float> z_host = vae_.encode(src_rgb, rh, rw, vram_budget_bytes_, stream);
             const std::size_t lat_bytes = z_host.size() * sizeof(float);
             if (lat_bytes > lat_tmp.capacity()) lat_tmp.resize(lat_bytes);
             auto* z_chw = reinterpret_cast<float*>(lat_tmp.at(0));
@@ -597,7 +596,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
         if (canvas.active) {
           throw_if_cancelled(cancel_flag_);
           const std::uint8_t* canvas_rgb = canvas.crop_plan.active ? canvas.render_rgb.data() : canvas.orig_rgb.data();
-          const std::vector<float> z_chw = vae_.encode(canvas_rgb, gen_h, gen_w, enc_cap, stream);
+          const std::vector<float> z_chw = vae_.encode(canvas_rgb, gen_h, gen_w, vram_budget_bytes_, stream);
           canvas_clean_host = norm_patchify_2x2(z_chw, grid_h, grid_w, arch_.ae_channels());
           if (has_mask) {
             const std::span<const float> active_mask =
@@ -780,6 +779,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     const int dec_lat_w = grid_w * k_patch_size;
     const std::size_t dec_lat_elems = static_cast<std::size_t>(ae_ch) * dec_lat_h * dec_lat_w;
     Arena dec_lat_arena;
+    gpu::StreamSyncGuard dec_lat_sync(stream);
     dec_lat_arena.resize(dec_lat_elems * sizeof(float));
     auto* dec_lat_dev = reinterpret_cast<float*>(dec_lat_arena.at(0));
     kernels::denorm_unpatchify_2x2(z_dev, dit_.latent_shift_dev(), dit_.latent_scale_dev(), dec_lat_dev, grid_h, grid_w,
@@ -797,6 +797,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
       res.latent_t = 1;
       res.latent_h = dec_lat_h;
       res.latent_w = dec_lat_w;
+      dec_lat_sync.dismiss();
       dec_lat_arena.release();
       res.decode_ms = 0.0;
       res.peak_bytes = peak_vram;
@@ -815,9 +816,9 @@ class Ideogram4Pipeline final : public engine::Pipeline {
           const Safetensors vae_st(vae_path_);
           vae_.load_decoder(vae_st, stream);
         }
-        const std::size_t dec_cap = remaining_budget_for(Stage::vae_decode);
-        gen_rgb = vae_.decode_device(dec_lat_dev, dec_lat_h, dec_lat_w, dec_cap, stream);
+        gen_rgb = vae_.decode_device(dec_lat_dev, dec_lat_h, dec_lat_w, vram_budget_bytes_, stream);
         sample_peak();
+        dec_lat_sync.dismiss();
         dec_lat_arena.release();
         const std::size_t free_after_dec =
             vram::usable_bytes(device_, vram_mapped_bytes(), vram_budget_bytes_, vram_mapped_bytes());
@@ -908,12 +909,6 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     const std::size_t total_mapped = vram_mapped_bytes();
     const std::size_t peer_mapped = vram::sat_sub(total_mapped, stage_owned_bytes(stage));
     return vram::usable_bytes(device_, total_mapped, vram_budget_bytes_, peer_mapped);
-  }
-
-  std::size_t remaining_budget_for(Stage stage) const noexcept {
-    if (vram_budget_bytes_ == 0) return 0;
-    const std::size_t peer_mapped = vram::sat_sub(vram_mapped_bytes(), stage_owned_bytes(stage));
-    return std::max<std::size_t>(1, vram::sat_sub(vram_budget_bytes_, peer_mapped));
   }
 
   void evict_text_vram(const char* reason) {

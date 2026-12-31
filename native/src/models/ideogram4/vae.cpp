@@ -181,7 +181,9 @@ struct Packer {
   }
 
   void load_flush(const char* uploader_tag, cudaStream_t stream) const {
+    Arena stage;
     PinnedUploader up(uploader_tag);
+    gpu::StreamSyncGuard sync_guard(stream);
     PinnedUploader::DrainGuard drain(up);
 
     if (!small_jobs.empty()) {
@@ -201,9 +203,12 @@ struct Packer {
       max_job = std::max(max_job, b);
       sum_job += b;
     }
-    if (sum_job == 0) return;
+    if (sum_job == 0) {
+      gpu::sync_setup(stream);
+      sync_guard.dismiss();
+      return;
+    }
 
-    Arena stage;
     const std::size_t stage_bytes = std::min(sum_job, std::max(max_job, k_stage_cap));
     stage.resize(stage_bytes);
 
@@ -230,6 +235,7 @@ struct Packer {
       }
     }
     gpu::sync_setup(stream);
+    sync_guard.dismiss();
   }
 
   void resnet(const std::string& p, int c_in, int c_out, ResnetW& out) {
@@ -422,11 +428,18 @@ void AutoEncoder::load_encoder(const Safetensors& st, cudaStream_t stream) {
   measure.pack_encoder(dummy);
   const std::size_t bytes = measure.bump.bytes();
 
+  ScopeGuard rollback([&] {
+    gpu::drain_teardown(stream);
+    enc_arena_.release();
+    enc_ = {};
+    has_enc_ = false;
+  });
   enc_arena_.resize(bytes);
   Packer pack{&st, cfg_, Bump::over(enc_arena_.at(0), bytes), true};
   pack.pack_encoder(enc_);
   pack.load_flush("flux2_vae_enc_unpinned", stream);
   has_enc_ = true;
+  rollback.dismiss();
 }
 
 void AutoEncoder::load_decoder(const Safetensors& st, cudaStream_t stream) {
@@ -439,11 +452,18 @@ void AutoEncoder::load_decoder(const Safetensors& st, cudaStream_t stream) {
   measure.pack_decoder(dummy);
   const std::size_t bytes = measure.bump.bytes();
 
+  ScopeGuard rollback([&] {
+    gpu::drain_teardown(stream);
+    dec_arena_.release();
+    dec_ = {};
+    has_dec_ = false;
+  });
   dec_arena_.resize(bytes);
   Packer pack{&st, cfg_, Bump::over(dec_arena_.at(0), bytes), true};
   pack.pack_decoder(dec_);
   pack.load_flush("flux2_vae_dec_unpinned", stream);
   has_dec_ = true;
+  rollback.dismiss();
 }
 
 void AutoEncoder::ensure_scratch(std::size_t bytes) {

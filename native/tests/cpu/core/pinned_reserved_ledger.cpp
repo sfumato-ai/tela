@@ -2,6 +2,8 @@
 #include "core/admission.h"
 #include "core/capacity.h"
 #include "core/os.h"
+#include "core/perf.h"
+#include "gpu/pinned.h"
 #include "gpu/profile.h"
 #include "core/ring.h"
 
@@ -247,11 +249,34 @@ void test_scoped_ram_budget_restore_and_concurrency() {
           "baseline Ledger cap restored after 8-thread ScopedRamBudget storm");
 }
 
+void test_pin_or_unpinned_fallback() {
+  const std::string zero_err = check::error_of([] {
+    (void)gpu::pin_or_unpinned(0, os::host_pin_headroom_bytes(), "test_zero_pin");
+  });
+  require(!zero_err.empty(), "pin_or_unpinned(0) rejects zero size instead of returning nullptr");
+
+  perf::state().reset();
+  auto buf = gpu::pin_or_unpinned_with(
+      64 * 1024, "test_pin_fallback",
+      [](std::size_t) -> std::unique_ptr<Pinned> { return nullptr; },
+      [](std::size_t n) { return Pinned::unpinned(n); });
+  require(buf != nullptr && buf->data() != nullptr && buf->size() >= 64 * 1024 && !buf->is_pinned(),
+          "pin_or_unpinned falls back to non-null unpinned buffer when try_pin returns nullptr");
+  std::memset(buf->data(), 0x5A, 64 * 1024);
+  require(perf::state().snapshot().note_count("test_pin_fallback") == 1,
+          "pin_or_unpinned records perf note on unpinned fallback");
+
+  auto live = gpu::pin_or_unpinned(64 * 1024, os::host_pin_headroom_bytes(), "test_pin_live");
+  require(live != nullptr && live->data() != nullptr && live->size() >= 64 * 1024,
+          "pin_or_unpinned returns valid non-null buffer on normal path");
+}
+
 }  // namespace
 
 int main() {
   return check::run("pinned_reserved_ledger", [] {
     test_pinned_reserved_lazy_commit_under_tight_budget();
     test_scoped_ram_budget_restore_and_concurrency();
+    test_pin_or_unpinned_fallback();
   });
 }

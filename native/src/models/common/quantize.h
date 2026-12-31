@@ -258,6 +258,7 @@ class OnTheFlyInt8Stage {
   std::byte* blk_dev() const noexcept { return blk_dev_; }
 
  private:
+  int device_ = -1;
   Arena arena_;
   std::byte* raw_dev_[2] = {nullptr, nullptr};
   std::byte* blk_dev_ = nullptr;

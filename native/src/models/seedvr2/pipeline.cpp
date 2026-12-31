@@ -14,6 +14,7 @@
 #include "models/common/fit.h"
 #include "models/common/sampler.h"
 #include "gpu/memory_plan.h"
+#include "gpu/pinned.h"
 #include "gpu/profile.h"
 #include "models/seedvr2/config.h"
 #include "models/seedvr2/dit.h"
@@ -195,6 +196,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     int filled = 0;
 
     Arena chunk_arena;
+    gpu::StreamSyncGuard chunk_arena_sync(stream);
     for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
       throw_if_cancelled(cancel_flag_);
       const TemporalChunk& ch = chunks[ci];
@@ -292,6 +294,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
         filled = ch.start + ch.len;
       }
     }
+    chunk_arena_sync.dismiss();
     chunk_arena.release();
     res.sample_ms = elapsed_ms(t_samp0);
     pm.dit_ms = res.sample_ms;
@@ -341,7 +344,9 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     const std::size_t cf_stage_bytes =
         round_up(content_bytes, std::size_t(256)) + round_up(target_frame_elems, std::size_t(256)) +
         round_up(out_frame_bytes, std::size_t(256));
-    std::unique_ptr<Pinned> cf_stage = try_pin(cf_stage_bytes, os::host_pin_headroom_bytes());
+    std::unique_ptr<Pinned> cf_stage =
+        gpu::pin_or_unpinned(cf_stage_bytes, os::host_pin_headroom_bytes(), "seedvr2_cf_stage");
+    gpu::StreamSyncGuard cf_sync(stream);
     auto* content_pin = reinterpret_cast<float*>(cf_stage->data());
     auto* style_u8_pin = reinterpret_cast<std::uint8_t*>(cf_stage->data() + round_up(content_bytes, std::size_t(256)));
     auto* out_u8_pin = reinterpret_cast<std::uint8_t*>(cf_stage->data() + round_up(content_bytes, std::size_t(256)) +
@@ -364,6 +369,7 @@ class SeedVr2Pipeline final : public engine::Pipeline {
       }
       std::memcpy(res.frames.data() + std::size_t(f) * out_frame_bytes, out_u8_pin, out_frame_bytes);
     }
+    cf_sync.dismiss();
     sample_peak();
     upscaler::finalize_render(res, pm, fn, ctx, t_total0, t_dec0, opts_.steps, arch_.depth, streamed_blocks, state_.cc,
                               out_w, out_h, t_in, in_fps, peak_vram);
