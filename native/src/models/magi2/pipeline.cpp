@@ -1239,15 +1239,22 @@ class Magi2Pipeline final : public engine::Pipeline {
       lo.host_pin_budget_bytes = host_pin_budget_;
       lo.enable_tier1 = extras_.enable_tier1;
       lo.config_json = extras_.dit_config;
-      const auto t_load0 = Clock::now();
-      dit_.load(ckpt_path_, lo, profile_, stream, &wl, loras_);
-      dit_load_deferred_ = false;
-      restore_ms += elapsed_ms(t_load0);
-      if (strict_fastpath_ && dit_.weights().summary().tier1_partial_pin) {
-        throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
+      try {
+        const auto t_load0 = Clock::now();
+        dit_.load(ckpt_path_, lo, profile_, stream, &wl, loras_);
+        dit_load_deferred_ = false;
+        restore_ms += elapsed_ms(t_load0);
+        if (strict_fastpath_ && dit_.weights().summary().tier1_partial_pin) {
+          throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
+        }
+        dit_.set_cuda_graph(cuda_graph_);
+        dit_.set_cancel_flag(cancel_flag_);
+      } catch (...) {
+        dit_.release_all();
+        step_arena_.release();
+        dit_load_deferred_ = true;
+        throw;
       }
-      dit_.set_cuda_graph(cuda_graph_);
-      dit_.set_cancel_flag(cancel_flag_);
     }
 
     const std::size_t work_headroom = vram::headroom_bytes(device_);
@@ -1267,7 +1274,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       if (vinfo->free_bytes >= required_free) break;
       const std::size_t deficit = required_free - vinfo->free_bytes;
       const std::size_t target = (cur_w > deficit) ? (cur_w - deficit) : 0u;
-      if (!dit_.rebudget(target, stream)) break;
+      if (!dit_.shrink_vram_for_workspace(target, stream)) break;
       if (strict_fastpath_ && dit_.weights().summary().tier1_partial_pin) {
         (void)dit_.rebudget(vram_budget_, stream);
         throw std::runtime_error(
@@ -1420,7 +1427,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     res.is_cache_hit = prompt_cache_hit ? 1 : 0;
     res.step_ms = std::move(step_ms);
 
-    perf::state().set_field("tiers", std::format("vram={} tier1={} tier2={}", dit_ps.vram_pieces, dit_ps.tier1_pieces,
+    perf::state().set_field("tiers", std::format("vram:{},tier1:{},tier2:{}", dit_ps.vram_pieces, dit_ps.tier1_pieces,
                                                  dit_ps.tier2_pieces));
     perf::state().emit({
         .streamed_blocks = dit_ps.tier1_pieces + dit_ps.tier2_pieces,

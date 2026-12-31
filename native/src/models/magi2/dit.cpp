@@ -195,18 +195,6 @@ void run_mhc_pre_chunked(nn::Ctx& c, const __nv_bfloat16* s_cur, const float* pr
   }
 }
 
-int min_ring_slots(const DitWeights& weights) noexcept {
-  const Pieces& sp = weights.stream_pieces();
-  if (sp.copies.empty() || sp.slot_bytes == 0u) return 0;
-  int slots = 2;
-  for (int l = 0; l < weights.config().num_layers; ++l) {
-    if (weights.config().is_moe_layer(l)) {
-      slots = std::max(slots, 1 + weights.layer_pieces(l).moe_pieces_per_head);
-    }
-  }
-  return std::min(slots, static_cast<int>(sp.copies.size()));
-}
-
 constexpr std::size_t sat_round_up(std::size_t bytes, std::size_t align) noexcept {
   const std::size_t rem = bytes % align;
   return rem == 0u ? bytes : vram::sat_add(bytes, align - rem);
@@ -227,9 +215,10 @@ std::size_t ring_arena_bytes(std::size_t slot_bytes, int slots, std::size_t post
 
 int compute_ring_slots(const DitWeights& weights, int device, std::size_t scratch_growth,
                        std::size_t ring_cap) noexcept {
-  const int min_slots = min_ring_slots(weights);
-  if (min_slots <= 0) return 0;
   const Pieces& sp = weights.stream_pieces();
+  if (sp.copies.empty() || sp.slot_bytes == 0u) return 0;
+  const int min_slots = weights.min_ring_slots();
+  if (min_slots <= 0) return 0;
   const int max_slots = std::min(min_slots * 2, static_cast<int>(sp.copies.size()));
   if (max_slots <= min_slots) return min_slots;
 
@@ -533,8 +522,7 @@ void Dit::load(const std::filesystem::path& checkpoint_path, const WeightLoadOpt
                                   workload->spark_enabled, k_min_moe_token_chunk, 0, workload->qkv_chunk));
     }
     const std::size_t min_ring = weights_.estimate_min_ring_bytes(measured_scratch);
-    const std::size_t work_reserve =
-        checked::add(checked::add(measured_scratch, min_ring), vram::headroom_bytes(device_));
+    const std::size_t work_reserve = checked::add(measured_scratch, min_ring);
     weights_.realize(work_reserve, stream);
     ensure_sigma_slot();
   } catch (...) {
@@ -635,6 +623,20 @@ bool Dit::rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_
   moe_token_chunk_ = k_min_moe_token_chunk;
   ring_arena_.release();
   const bool changed = weights_.rebudget(new_vram_budget_bytes, stream);
+  ensure_sigma_slot();
+  return changed;
+}
+
+bool Dit::shrink_vram_for_workspace(std::size_t target_weight_vram_bytes, cudaStream_t stream) {
+  TELA_CHECK(loaded_, "magi2 dit: shrink_vram_for_workspace called before load");
+  const gpu::DeviceGuard dg(device_);
+  if (stream) gpu::drain_teardown(stream);
+  clear_graph();
+  clear_ring();
+  ring_slots_ = 0;
+  moe_token_chunk_ = k_min_moe_token_chunk;
+  ring_arena_.release();
+  const bool changed = weights_.shrink_vram_for_workspace(target_weight_vram_bytes, stream);
   ensure_sigma_slot();
   return changed;
 }
@@ -849,7 +851,7 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
     return;
   }
   const std::size_t post_b = weights_.post_upload_scratch_bytes();
-  const int min_slots = min_ring_slots(weights_);
+  const int min_slots = weights_.min_ring_slots();
   if (ring_slots_ >= min_slots && ring_arena_.capacity() >= ring_arena_bytes(sp.slot_bytes, ring_slots_, post_b)) {
     return;
   }
@@ -1811,7 +1813,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   }
 
   const Pieces& sp = weights_.stream_pieces();
-  const int slots = (ring_slots_ > 0) ? ring_slots_ : min_ring_slots(weights_);
+  const int slots = (ring_slots_ > 0) ? ring_slots_ : weights_.min_ring_slots();
   const std::size_t slot_total = checked::mul(sp.slot_bytes, static_cast<std::size_t>(slots));
   const std::size_t post_off = checked::round_up(slot_total, k_align);
   const std::size_t post_b = weights_.post_upload_scratch_bytes();

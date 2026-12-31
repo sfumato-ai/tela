@@ -133,7 +133,7 @@ constexpr int pick_dense_token_chunk(int total_rows, int hidden, std::size_t l2_
                                      int explicit_chunk = 0) noexcept {
   if (total_rows <= 0) return 1;
   if (explicit_chunk > 0) return std::min(total_rows, explicit_chunk);
-  const std::size_t row_bytes = std::max<std::size_t>(1u, static_cast<std::size_t>(hidden) * 4u);
+  const std::size_t row_bytes = (hidden > 0) ? (static_cast<std::size_t>(hidden) * 4u) : std::size_t{1};
   const std::size_t l2_rows = (l2_bytes > 0u) ? (l2_bytes / row_bytes) : static_cast<std::size_t>(total_rows);
   const std::size_t sm_floor = static_cast<std::size_t>(std::max(1, sm_count)) * 16u;
   constexpr std::size_t k_align_rows = 256u;

@@ -128,6 +128,7 @@ class Dit {
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept { cancel_flag_ = flag; }
 
   bool rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_t stream);
+  bool shrink_vram_for_workspace(std::size_t target_weight_vram_bytes, cudaStream_t stream);
   void free_vram(cudaStream_t stream);
   void release_vram(cudaStream_t stream) noexcept;
   void release_all() noexcept;
