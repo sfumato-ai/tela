@@ -1082,9 +1082,10 @@ int main() {
 
         const std::string override_rot_raw =
             "[STREAM]\ncodec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30/1\nTAG:rotate=90\n"
-            "[SIDE_DATA]\nrotation=180\n[/SIDE_DATA]\n[/STREAM]\n";
+            "[SIDE_DATA]\nwidth=999\nheight=888\nrotation=180\n[/SIDE_DATA]\n[/STREAM]\n";
         const engine::ClipProbe pr_ov = engine::media_detail::parse_clip_probe(override_rot_raw, "ov_rot");
-        check::require(pr_ov.width == 1920 && pr_ov.height == 1080, "side_data rotation overrides TAG:rotate");
+        check::require(pr_ov.width == 1920 && pr_ov.height == 1080,
+                       "side_data rotation overrides TAG:rotate without clobbering stream dimensions");
 
         const fs::path rot_base_mp4 = dir / "rot_base_320x180.mp4";
         const fs::path rot_90_mp4 = dir / "rot_90_320x180.mp4";
@@ -1096,7 +1097,12 @@ int main() {
           os::Process mk_rot({ffmpeg, "-v", "error", "-y", "-display_rotation:v:0", "90", "-i",
                               parse::utf8_from_path(rot_base_mp4), "-c", "copy", parse::utf8_from_path(rot_90_mp4)},
                              false, true);
-          check::require(mk_rot.finish() == 0, "ffmpeg tag 90deg display_rotation");
+          if (mk_rot.finish() != 0) {
+            os::Process mk_rot_legacy({ffmpeg, "-v", "error", "-y", "-i", parse::utf8_from_path(rot_base_mp4), "-c",
+                                       "copy", "-metadata:s:v:0", "rotate=90", parse::utf8_from_path(rot_90_mp4)},
+                                      false, true);
+            check::require(mk_rot_legacy.finish() == 0, "ffmpeg tag 90deg rotate metadata");
+          }
           const engine::Clip rot_clip = engine::read_clip(rot_90_mp4, 4, 0.0);
           check::require(rot_clip.width == 180 && rot_clip.height == 320 && rot_clip.count > 0,
                          "read_clip swaps rotated 320x180+90deg MP4 to upright 180x320");
