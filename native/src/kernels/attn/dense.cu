@@ -528,6 +528,10 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
 
 template <int warps, int stages>
 __global__ void __launch_bounds__(warps * 32, (min_ctas<PvInt8, warps, stages>)) attend_dense_int8(const Params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  // sm_120+ dispatches Path::mma_int8 12-warp shapes to 8-warp (246 regs) so CUDA 12.8 stays spill-free.
+  if constexpr (warps == 12) return;
+#endif
   using S = Smem<PvInt8, stages>;
   constexpr int threads = warps * 32, block_rows = warps * 16;
   extern __shared__ __align__(128) unsigned char smem[];
@@ -785,6 +789,7 @@ Shape pick_shape(Path path, const Device& device) {
       if (device.smem_per_sm >= 2 * (Smem<PvFp8, 2>::total_bytes + 1024)) return Shape{4, 2};
       return device.smem_per_sm >= Smem<PvFp8, 3>::total_bytes + 1024 ? Shape{8, 3} : Shape{4, 2};
     case Path::mma_int8:
+      if (device.has_fp4) return Shape{8, 3};
       return device.smem_per_sm >= Smem<PvInt8, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp4:
       return pick_fp4_shape_120a(device, k_default_fp4_pv_mode);
@@ -802,9 +807,15 @@ void dispatch(const Params& p, Shape shape, bool allow_tma, cudaStream_t stream)
     case 82: return launch<Pv, 8, 2>(p, allow_tma, stream);
     case 83: return launch<Pv, 8, 3>(p, allow_tma, stream);
     case 122:
+      if constexpr (std::is_same_v<Pv, PvInt8>) {
+        if (tela::kernels::device_cc() >= 120) return launch<Pv, 8, 2>(p, allow_tma, stream);
+      }
       if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 2>(p, allow_tma, stream);
       return launch<Pv, 4, 2>(p, allow_tma, stream);
     case 123:
+      if constexpr (std::is_same_v<Pv, PvInt8>) {
+        if (tela::kernels::device_cc() >= 120) return launch<Pv, 8, 3>(p, allow_tma, stream);
+      }
       if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 3>(p, allow_tma, stream);
       return launch<Pv, 4, 2>(p, allow_tma, stream);
   }
