@@ -12,7 +12,6 @@ import dataclasses
 import json
 import math
 import os
-import shutil
 import socket
 import struct
 import subprocess
@@ -28,6 +27,15 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROFILE_MEM = SCRIPT_DIR / "profile_mem.py"
 
+STRICT_REJECT_TOKENS = (
+    "--strict-fastpath",
+    "[tela:perf:strict]",
+    "tier1_slab_pin_exhausted",
+    "pinned_alloc_failed",
+    "uploader_unpinned",
+    "host_pin_pageable",
+)
+
 
 @dataclasses.dataclass(frozen=True)
 class CellSpec:
@@ -39,6 +47,7 @@ class CellSpec:
     repeat: int
     max_vram_mb: float | None
     extra_args: tuple[str, ...]
+    approx_cache: bool = False
     check_strict_reject: bool = False
     check_serve_free: bool = False
 
@@ -76,13 +85,14 @@ CELLS: dict[str, CellSpec] = {
     ),
     "M3": CellSpec(
         name="M3",
-        desc="16G VRAM / 64G RAM / 32G Pin + adaptive reuse/ref/tea caches (--repeat 2)",
+        desc="16G VRAM / 64G RAM / 32G Pin + reuse+tea/ref caches (--repeat 2)",
         vram_balloon="16G",
         ram_cap="64G",
         pin_limit_mb=32768,
         repeat=2,
         max_vram_mb=16384.0,
-        extra_args=("--reuse", "adaptive", "--ref-cache", "auto", "--step-cache", "tea"),
+        extra_args=("--step-cache", "reuse+tea", "--ref-cache", "auto"),
+        approx_cache=True,
     ),
     "M4": CellSpec(
         name="M4",
@@ -160,6 +170,10 @@ def compare_latents(ref_path: Path, cand_path: Path) -> dict[str, float]:
     for key in sorted(ref_t.keys()):
         if key in cand_t and len(ref_t[key]) == len(cand_t[key]):
             scores[key] = round(cosine_similarity(ref_t[key], cand_t[key]), 6)
+    if not scores or "video" not in scores:
+        raise ValueError(
+            f"latent comparison missing required 'video' tensor (ref={sorted(ref_t)}, cand={sorted(cand_t)})"
+        )
     return scores
 
 
@@ -185,12 +199,40 @@ def http_json(url: str, method: str = "GET", payload: dict[str, Any] | None = No
             return err.code, {"error": body}
 
 
+def _common_model_args(args: argparse.Namespace) -> list[str]:
+    out = [
+        "--device",
+        str(args.gpu_index),
+        "--checkpoint",
+        str(args.checkpoint),
+    ]
+    if args.models:
+        out.extend(["--models", str(args.models)])
+    if args.text_encoder:
+        out.extend(["--text-encoder", str(args.text_encoder)])
+    if args.tokenizer:
+        out.extend(["--tokenizer", str(args.tokenizer)])
+    if args.turbo_vae:
+        out.extend(["--turbo-vae", str(args.turbo_vae)])
+    if args.audio_vae:
+        out.extend(["--audio-vae", str(args.audio_vae)])
+    if args.audio_latent_stats:
+        out.extend(["--audio-latent-stats", str(args.audio_latent_stats)])
+    for item in args.extra:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            k = k.lstrip("-")
+            out.extend([f"--{k}", v])
+        else:
+            out.append(item if item.startswith("-") else f"--{item}")
+    return out
+
+
 def build_render_cmd(args: argparse.Namespace, spec: CellSpec, out_path: Path, extra_override: list[str] | None = None) -> list[str]:
     cmd = [
         str(args.tela_bin),
         "render",
-        "--model",
-        str(args.checkpoint),
+        *_common_model_args(args),
         "--prompt",
         args.prompt,
         "--width",
@@ -206,27 +248,23 @@ def build_render_cmd(args: argparse.Namespace, spec: CellSpec, out_path: Path, e
     ]
     if args.seconds is not None:
         cmd.extend(["--seconds", str(args.seconds)])
-    if args.text_encoder:
-        cmd.extend(["--text-encoder", str(args.text_encoder)])
-    if args.tokenizer:
-        cmd.extend(["--tokenizer", str(args.tokenizer)])
-    if args.turbo_vae:
-        cmd.extend(["--extra", f"turbo-vae={args.turbo_vae}"])
-    if args.audio_vae:
-        cmd.extend(["--extra", f"audio-vae={args.audio_vae}"])
-    if args.audio_latent_stats:
-        cmd.extend(["--extra", f"audio-latent-stats={args.audio_latent_stats}"])
-    if not args.decode:
-        cmd.append("--no-decode")
     cmd.extend(spec.extra_args)
-    for item in args.extra:
-        cmd.extend(["--extra", item])
     if extra_override:
         cmd.extend(extra_override)
     return cmd
 
 
-def build_profile_cmd(args: argparse.Namespace, spec: CellSpec, render_cmd: list[str], report_json: Path, forbid_nonzero: bool = True) -> list[str]:
+def build_serve_cmd(args: argparse.Namespace, port: int) -> list[str]:
+    return [
+        str(args.tela_bin),
+        "serve",
+        "--listen",
+        f"127.0.0.1:{port}",
+        *_common_model_args(args),
+    ]
+
+
+def build_profile_cmd(args: argparse.Namespace, spec: CellSpec, render_cmd: list[str], report_json: Path) -> list[str]:
     cmd = [
         sys.executable,
         str(PROFILE_MEM),
@@ -236,13 +274,12 @@ def build_profile_cmd(args: argparse.Namespace, spec: CellSpec, render_cmd: list
         str(spec.repeat),
         "--forbid-oom",
         "--forbid-orphans",
+        "--forbid-nonzero",
         "--max-vram-leak-mb",
         str(args.max_vram_leak_mb),
         "--json",
         str(report_json),
     ]
-    if forbid_nonzero:
-        cmd.append("--forbid-nonzero")
     if spec.vram_balloon is not None and not args.no_vram_balloon:
         cmd.extend(["--vram-balloon", spec.vram_balloon])
         if args.balloon_bin:
@@ -261,30 +298,7 @@ def build_profile_cmd(args: argparse.Namespace, spec: CellSpec, render_cmd: list
 def run_serve_free_check(args: argparse.Namespace, out_dir: Path) -> dict[str, Any]:
     port = pick_free_port()
     base = f"http://127.0.0.1:{port}"
-    srv_cmd = [
-        str(args.tela_bin),
-        "serve",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--model",
-        str(args.checkpoint),
-    ]
-    if args.text_encoder:
-        srv_cmd.extend(["--text-encoder", str(args.text_encoder)])
-    if args.tokenizer:
-        srv_cmd.extend(["--tokenizer", str(args.tokenizer)])
-    if args.turbo_vae:
-        srv_cmd.extend(["--extra", f"turbo-vae={args.turbo_vae}"])
-    if args.audio_vae:
-        srv_cmd.extend(["--extra", f"audio-vae={args.audio_vae}"])
-    if args.audio_latent_stats:
-        srv_cmd.extend(["--extra", f"audio-latent-stats={args.audio_latent_stats}"])
-    if not args.decode:
-        srv_cmd.append("--no-decode")
-    for item in args.extra:
-        srv_cmd.extend(["--extra", item])
+    srv_cmd = build_serve_cmd(args, port)
 
     log_path = out_dir / "M5_serve.log"
     with log_path.open("w", encoding="utf-8") as logf:
@@ -297,7 +311,7 @@ def run_serve_free_check(args: argparse.Namespace, out_dir: Path) -> dict[str, A
                 raise RuntimeError(f"tela serve exited early with code {proc.returncode} (see {log_path})")
             try:
                 code, body = http_json(f"{base}/health", timeout=5.0)
-                if code == 200 and body.get("status") in ("ok", "ready", None):
+                if code == 200 and body.get("ready") is True:
                     ready = True
                     break
             except OSError:
@@ -315,31 +329,52 @@ def run_serve_free_check(args: argparse.Namespace, out_dir: Path) -> dict[str, A
         }
         if args.seconds is not None:
             render_req["seconds"] = args.seconds
-        r_code, r_body = http_json(f"{base}/render", method="POST", payload=render_req, timeout=args.timeout_s or 600.0)
-        s_before_code, s_before = http_json(f"{base}/status", timeout=15.0)
-        f_code, f_body = http_json(f"{base}/free", method="POST", payload={}, timeout=60.0)
-        s_after_code, s_after = http_json(f"{base}/status", timeout=15.0)
-
-        vram_after = int(s_after.get("vram_bytes", s_after.get("vram_mapped_bytes", -1)))
-        host_after = int(s_after.get("host_resident_bytes", -1))
+        v_code, v_body = http_json(f"{base}/v1/videos", method="POST", payload=render_req, timeout=60.0)
         failures: list[str] = []
-        if r_code != 200:
-            failures.append(f"POST /render returned HTTP {r_code}: {r_body}")
-        if s_before_code != 200:
-            failures.append(f"GET /status (before /free) returned HTTP {s_before_code}")
+        job_state: dict[str, Any] = {}
+        if v_code not in (200, 202) or not v_body.get("id"):
+            failures.append(f"POST /v1/videos returned HTTP {v_code}: {v_body}")
+        else:
+            job_id = str(v_body["id"])
+            poll_deadline = time.monotonic() + (args.timeout_s or 600.0)
+            while time.monotonic() < poll_deadline:
+                p_code, job_state = http_json(f"{base}/v1/videos/{job_id}", timeout=15.0)
+                st = job_state.get("status")
+                if p_code != 200:
+                    failures.append(f"GET /v1/videos/{job_id} returned HTTP {p_code}: {job_state}")
+                    break
+                if st == "completed":
+                    break
+                if st in ("failed", "cancelled"):
+                    failures.append(f"video job {job_id} ended with status={st}: {job_state.get('error')}")
+                    break
+                time.sleep(0.5)
+            else:
+                failures.append(f"video job {job_id} timed out (last={job_state.get('status')})")
+
+        h_before_code, h_before = http_json(f"{base}/health", timeout=15.0)
+        f_code, f_body = http_json(f"{base}/free", method="POST", payload={}, timeout=60.0)
+        h_after_code, h_after = http_json(f"{base}/health", timeout=15.0)
+
+        res_after = h_after.get("residency") or {}
+        host_after = int(res_after.get("host_resident_bytes", -1))
+        vram_loaded_after = h_after.get("vram_loaded")
+        if h_before_code != 200:
+            failures.append(f"GET /health (before /free) returned HTTP {h_before_code}")
         if f_code != 200:
             failures.append(f"POST /free returned HTTP {f_code}: {f_body}")
-        if s_after_code != 200:
-            failures.append(f"GET /status (after /free) returned HTTP {s_after_code}")
-        if vram_after != 0:
-            failures.append(f"POST /free left non-zero VRAM: {vram_after} B")
+        if h_after_code != 200:
+            failures.append(f"GET /health (after /free) returned HTTP {h_after_code}")
+        if vram_loaded_after is not False:
+            failures.append(f"POST /free left vram_loaded={vram_loaded_after!r} (expected False)")
         if host_after != 0:
-            failures.append(f"POST /free left non-zero host_resident_bytes: {host_after} B")
+            failures.append(f"POST /free left non-zero residency.host_resident_bytes: {host_after} B")
         return {
             "passed": not failures,
             "failures": failures,
-            "status_before": s_before,
-            "status_after": s_after,
+            "job": job_state,
+            "health_before": h_before,
+            "health_after": h_after,
             "log_path": str(log_path),
         }
     finally:
@@ -357,6 +392,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--tela-bin", type=Path, default=Path("build/tela"), help="Path to tela CLI binary")
     ap.add_argument("--balloon-bin", type=Path, default=Path("build/vram_balloon"), help="Path to vram_balloon binary")
     ap.add_argument("--checkpoint", type=Path, required=True, help="Checkpoint path (.safetensors / .gguf / index.json)")
+    ap.add_argument("--models", type=Path, default=None, help="Models root directory (forwarded as --models)")
     ap.add_argument("--text-encoder", type=Path, default=None, help="Text encoder checkpoint path")
     ap.add_argument("--tokenizer", type=Path, default=None, help="Tokenizer path")
     ap.add_argument("--turbo-vae", type=Path, default=None, help="MAGI-2 TurboVAED path")
@@ -371,12 +407,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--gpu-index", type=int, default=0)
     ap.add_argument("--decode", action="store_true", help="Enable VAE decode (.mp4 output instead of .safetensors latent)")
     ap.add_argument("--max-vram-leak-mb", type=float, default=16.0)
-    ap.add_argument("--min-cosine", type=float, default=0.999)
+    ap.add_argument("--min-cosine", type=float, default=0.999, help="Min latent cosine for exact cells (M0,M1,M2,M4 vs M5)")
+    ap.add_argument("--min-approx-cosine", type=float, default=0.95, help="Min latent cosine for approximate-cache cells (M3 vs M5)")
     ap.add_argument("--timeout-s", type=float, default=900.0)
     ap.add_argument("--no-ram-cap", action="store_true", help="Skip systemd-run --ram-cap enforcement")
     ap.add_argument("--no-vram-balloon", action="store_true", help="Skip vram_balloon enforcement")
     ap.add_argument("--skip-serve", action="store_true", help="Skip M5 tela serve POST /free check")
-    ap.add_argument("--extra", action="append", default=[], help="Additional --extra k=v forwarded to tela")
+    ap.add_argument("--extra", action="append", default=[], help="Additional key=value forwarded as --key value to tela")
     ap.add_argument("--out-dir", type=Path, default=None, help="Output directory for cell artifacts")
     ap.add_argument("--json", dest="json_path", type=Path, default=None, help="Write aggregate JSON report here")
     ap.add_argument("--dry-run", action="store_true", help="Print planned commands and exit 0 without running GPU jobs")
@@ -435,10 +472,21 @@ def main(argv: list[str] | None = None) -> int:
                 strict_out = out_dir / f"{name}_strict{ext}"
                 strict_cmd = build_render_cmd(args, spec, strict_out, extra_override=["--strict-fastpath"])
                 s_proc = subprocess.run(strict_cmd, env=env, capture_output=True, text=True, timeout=args.timeout_s)
-                strict_rejected = s_proc.returncode != 0
-                strict_res = {"rejected": strict_rejected, "exit_code": s_proc.returncode}
-                if not strict_rejected:
+                combined = f"{s_proc.stdout}\n{s_proc.stderr}"
+                matched = [tok for tok in STRICT_REJECT_TOKENS if tok in combined]
+                strict_rejected = s_proc.returncode != 0 and bool(matched)
+                strict_res = {
+                    "rejected": strict_rejected,
+                    "exit_code": s_proc.returncode,
+                    "matched_tokens": matched,
+                }
+                if s_proc.returncode == 0:
                     failures.append("M4 --strict-fastpath unexpectedly succeeded under 256 MiB pin starvation")
+                elif not matched:
+                    tail = combined.strip().splitlines()[-3:]
+                    failures.append(
+                        f"M4 --strict-fastpath failed for unrelated reason (rc={s_proc.returncode}, tail={tail})"
+                    )
 
             serve_res: dict[str, Any] | None = None
             if spec.check_serve_free and not args.skip_serve:
@@ -466,11 +514,20 @@ def main(argv: list[str] | None = None) -> int:
             for name, entry in results.items():
                 if name == "M5" or not entry.get("output_path"):
                     continue
-                scores = compare_latents(ref_path, Path(entry["output_path"]))
+                spec = CELLS[name]
+                thresh = args.min_approx_cosine if spec.approx_cache else args.min_cosine
+                try:
+                    scores = compare_latents(ref_path, Path(entry["output_path"]))
+                except ValueError as err:
+                    entry["failures"].append(str(err))
+                    entry["passed"] = False
+                    all_passed = False
+                    continue
                 entry["parity_cosine"] = scores
                 for k, cos_v in scores.items():
-                    if not math.isfinite(cos_v) or cos_v < args.min_cosine:
-                        entry["failures"].append(f"latent parity {k}: cos={cos_v:.6f} < {args.min_cosine}")
+                    if not math.isfinite(cos_v) or cos_v < thresh:
+                        kind = "approx-cache" if spec.approx_cache else "exact"
+                        entry["failures"].append(f"latent parity ({kind}) {k}: cos={cos_v:.6f} < {thresh}")
                         entry["passed"] = False
                         all_passed = False
 

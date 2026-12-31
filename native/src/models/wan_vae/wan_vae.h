@@ -259,7 +259,8 @@ class Encoder {
   const Config& config() const noexcept;
 
   static std::size_t estimate_vram_bytes(const Config& cfg, int frames, int height, int width,
-                                         bool stateless_frame = false, int tile_px = 128);
+                                         bool stateless_frame = false,
+                                         int tile_px = k_spatial_tile_candidates.back());
 
   int pick_tile_px(int frames, int height, int width, bool has_external_state = false,
                    std::optional<std::size_t> avail_scratch_bytes = std::nullopt) const;

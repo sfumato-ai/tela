@@ -556,12 +556,16 @@ void encode_audio_refs(const ExtractedRefs& refs, const Config& cfg, const fs::p
 
 std::size_t wan_encode_bytes(const fs::path& vae_path, int frames, int height, int width,
                              std::size_t lat_elems) noexcept {
-  const int f = std::max(1, frames);
-  const int h = std::max(wan_vae::k_spatial_ratio, height);
-  const int w = std::max(wan_vae::k_spatial_ratio, width);
+  constexpr int k_t = wan_vae::k_temporal_ratio;
+  constexpr int k_s = wan_vae::k_spatial_ratio;
+  const int raw_f = std::max(1, frames);
+  const int f = (raw_f == 1) ? 1 : 1 + ((raw_f - 1 + k_t - 1) / k_t) * k_t;
+  const int h = ((std::max(k_s, height) + k_s - 1) / k_s) * k_s;
+  const int w = ((std::max(k_s, width) + k_s - 1) / k_s) * k_s;
   const std::size_t rgb_b = static_cast<std::size_t>(f) * 3u * static_cast<std::size_t>(h) *
                             static_cast<std::size_t>(w) * sizeof(float);
   const std::size_t lat_b = lat_elems * sizeof(float);
+  const std::size_t io_b = vram::sat_add(rgb_b, lat_b);
   wan_vae::Config vcfg{};
   if (!vae_path.empty()) {
     try {
@@ -569,8 +573,13 @@ std::size_t wan_encode_bytes(const fs::path& vae_path, int frames, int height, i
     } catch (...) {
     }
   }
-  const std::size_t vae_vram = wan_vae::Encoder::estimate_vram_bytes(vcfg, f, h, w, f == 1, 128);
-  return vram::sat_add(vae_vram, vram::sat_add(rgb_b, lat_b));
+  try {
+    const int min_tile = wan_vae::k_spatial_tile_candidates.back();
+    const std::size_t vae_vram = wan_vae::Encoder::estimate_vram_bytes(vcfg, f, h, w, f == 1, min_tile);
+    return vram::sat_add(vae_vram, io_b);
+  } catch (...) {
+    return vram::sat_add(checkpoint_file_bytes(vae_path), io_b);
+  }
 }
 
 class Magi2Pipeline final : public engine::Pipeline {

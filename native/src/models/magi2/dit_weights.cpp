@@ -1255,15 +1255,24 @@ void DitWeights::build_layout() {
         os::has_cuda_driver() ? vram::usable_bytes(opts_.device, 0, opts_.budget.vram_cap_bytes, 0)
                               : opts_.budget.vram_cap_bytes;
     soft_cap = derive_piece_soft_cap_bytes(usable_vram, opts_.slab_max_bytes, 2);
-    if (cfg_.moe_heads > 0 && cfg_.moe_experts > 0 && cfg_.moe_last_layer >= cfg_.moe_first_layer) {
-      const std::string pfx = "block.layers." + std::to_string(cfg_.moe_first_layer) + ".";
-      PiecePlan p13{}, p2{};
-      (void)add_moe(pfx + "mlp.moe_mlp.W_gate_up", 0, 2 * cfg_.expert_intermediate, cfg_.moe_d_head(), true, p13);
-      (void)add_moe(pfx + "mlp.moe_mlp.W_down", 0, cfg_.moe_d_head(), cfg_.expert_intermediate, false, p2);
-      const std::size_t head_b =
-          checked::add(checked::round_up(p13.bytes, k_align), checked::round_up(p2.bytes, k_align));
-      if (head_b > soft_cap) {
-        soft_cap = derive_piece_soft_cap_bytes(usable_vram, opts_.slab_max_bytes, 3);
+    if (cfg_.moe_heads > 0 && cfg_.moe_experts > 0) {
+      int moe_layer = -1;
+      for (int l = 0; l < cfg_.num_layers; ++l) {
+        if (cfg_.is_moe_layer(l)) {
+          moe_layer = l;
+          break;
+        }
+      }
+      if (moe_layer >= 0) {
+        const std::string pfx = "block.layers." + std::to_string(moe_layer) + ".";
+        PiecePlan p13{}, p2{};
+        (void)add_moe(pfx + "mlp.moe_mlp.W_gate_up", 0, 2 * cfg_.expert_intermediate, cfg_.moe_d_head(), true, p13);
+        (void)add_moe(pfx + "mlp.moe_mlp.W_down", 0, cfg_.moe_d_head(), cfg_.expert_intermediate, false, p2);
+        const std::size_t head_b =
+            checked::add(checked::round_up(p13.bytes, k_align), checked::round_up(p2.bytes, k_align));
+        if (head_b > soft_cap) {
+          soft_cap = derive_piece_soft_cap_bytes(usable_vram, opts_.slab_max_bytes, 3);
+        }
       }
     }
   }

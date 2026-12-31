@@ -924,7 +924,16 @@ std::size_t plan_pin_bytes(const detail::ModelPlan& p) noexcept {
 
 }  // namespace
 
-std::size_t Encoder::pin_bytes() const noexcept { return impl_ ? plan_pin_bytes(impl_->plan) : 0u; }
+std::size_t Encoder::pin_bytes() const noexcept {
+  if (!impl_) return 0u;
+  auto pinned_of = [](const std::unique_ptr<Pinned>& p) noexcept -> std::size_t {
+    return (p && p->is_pinned()) ? p->size() : 0u;
+  };
+  const std::size_t live_pin = vram::sat_add(
+      vram::sat_add(pinned_of(impl_->stage_host[0]), pinned_of(impl_->stage_host[1])),
+      vram::sat_add(pinned_of(impl_->embed_host), pinned_of(impl_->vision_io_stage)));
+  return std::max(plan_pin_bytes(impl_->plan), live_pin);
+}
 
 std::size_t Encoder::estimate_pin_bytes(const fs::path& checkpoint, const fs::path& config_json) {
   if (checkpoint.empty()) return PinnedUploader::staging_pin_bytes();
