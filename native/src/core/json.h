@@ -5,7 +5,9 @@
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
+#include <string>
 #include <string_view>
+#include <unordered_set>
 
 namespace tela::parse {
 
@@ -68,6 +70,27 @@ inline nlohmann::ordered_json ordered_json_checked(std::string_view sv,
                                                    std::size_t max_bytes = k_default_max_json_bytes,
                                                    int max_depth = k_default_max_json_depth) {
   return detail::parse_checked_as<nlohmann::ordered_json>(sv, max_bytes, max_depth);
+}
+
+inline nlohmann::ordered_json ordered_json_unique_checked(std::string_view sv,
+                                                          std::size_t max_bytes = k_default_max_json_bytes,
+                                                          int max_depth = k_default_max_json_depth) {
+  detail::check_bounds(sv, max_bytes, max_depth);
+  std::unordered_set<std::string> seen;
+  bool has_dup = false;
+  auto cb = [&](int depth, nlohmann::ordered_json::parse_event_t ev, nlohmann::ordered_json& parsed) -> bool {
+    if (depth == 1 && ev == nlohmann::ordered_json::parse_event_t::key) {
+      if (!seen.insert(parsed.get_ref<const std::string&>()).second) {
+        has_dup = true;
+        return false;
+      }
+    }
+    return true;
+  };
+  nlohmann::ordered_json out = nlohmann::ordered_json::parse(sv.data(), sv.data() + sv.size(), cb, false);
+  if (has_dup) throw ValidationError("duplicate top-level json key", "json");
+  if (out.is_discarded()) throw ValidationError("malformed json", "json");
+  return out;
 }
 
 }  // namespace tela::parse

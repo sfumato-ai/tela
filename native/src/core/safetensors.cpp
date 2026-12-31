@@ -1,6 +1,7 @@
 #include "core/safetensors.h"
 
 #include "core/bf16.h"
+#include "core/checked.h"
 #include "core/f16.h"
 #include "core/json.h"
 #include "core/os.h"
@@ -56,9 +57,10 @@ bool byte_size_checked(const std::vector<std::int64_t>& shape, std::size_t elem_
 }
 
 void check_bytes(std::string_view name, const TensorView& v, std::size_t count, std::size_t elem_bytes) {
-  if (v.bytes != count * elem_bytes)
+  const std::size_t expected = checked::mul(count, elem_bytes);
+  if (v.bytes != expected)
     throw std::runtime_error(std::string(name) + ": got " + std::to_string(v.bytes) + " bytes, expected " +
-                             std::to_string(count * elem_bytes));
+                             std::to_string(expected));
 }
 
 template <class Src>
@@ -130,16 +132,6 @@ bool is_checkpoint_filename(std::string_view fname) noexcept {
   return ends_with_ci(fname, k_safetensors_suffix) || ends_with_ci(fname, k_index_suffix);
 }
 
-bool is_safe_relative_shard(const std::string& name) {
-  if (name.empty() || !name.ends_with(k_safetensors_suffix)) return false;
-  const fs::path p = parse::path_from_utf8(name);
-  if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) return false;
-  for (const auto& part : p) {
-    if (part == "..") return false;
-  }
-  return true;
-}
-
 std::optional<fs::path> resolve_checkpoint_dir(const fs::path& dir, bool allow_subdirs, std::string* err) {
   auto find_named = [&](std::initializer_list<const char*> names) -> std::optional<fs::path> {
     std::error_code ec;
@@ -192,6 +184,17 @@ std::optional<fs::path> resolve_checkpoint_dir(const fs::path& dir, bool allow_s
 
 }  // namespace
 
+bool is_safe_relative_shard(std::string_view name) {
+  if (name.empty() || !name.ends_with(k_safetensors_suffix)) return false;
+  if (name.find('\\') != std::string_view::npos || parse::has_drive_prefix(name)) return false;
+  const fs::path p = parse::path_from_utf8(name);
+  if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) return false;
+  for (const auto& part : p) {
+    if (part == "..") return false;
+  }
+  return true;
+}
+
 std::optional<std::filesystem::path> Safetensors::try_resolve_checkpoint_path(
     const std::filesystem::path& path) noexcept {
   try {
@@ -239,35 +242,49 @@ void Safetensors::load_shard(const std::filesystem::path& shard_path, std::uint1
   const std::byte* bytes = map.data();
   std::uint64_t header_bytes = 0;
   std::memcpy(&header_bytes, bytes, 8);
-  if (header_bytes > map_bytes - 8)
-    fail(shard_path, "header length " + std::to_string(header_bytes) + " runs past the file");
+  constexpr std::uint64_t k_max_header_bytes = std::uint64_t(64) << 20;
+  if (header_bytes == 0 || header_bytes > k_max_header_bytes || header_bytes > map_bytes - 8)
+    fail(shard_path, "header length " + std::to_string(header_bytes) + " is invalid or runs past the file");
   const std::byte* data = bytes + 8 + header_bytes;
   const std::size_t data_bytes = map_bytes - 8 - static_cast<std::size_t>(header_bytes);
 
   nlohmann::ordered_json header;
   try {
     const std::string_view hdr_sv(reinterpret_cast<const char*>(bytes + 8), static_cast<std::size_t>(header_bytes));
-    header = parse::ordered_json_checked(hdr_sv, std::size_t(64) << 20);
+    header = parse::ordered_json_unique_checked(hdr_sv, std::size_t(64) << 20);
   } catch (const parse::ValidationError&) {
     fail(shard_path, "malformed header");
   }
   if (!header.is_object()) fail(shard_path, "malformed header");
+  std::vector<std::pair<std::size_t, std::size_t>> spans;
+  spans.reserve(header.size());
   for (const auto& [name, entry] : header.items()) {
     if (name == "__metadata__") {
-      if (entry.is_object()) {
-        for (const auto& [k, v] : entry.items()) {
-          if (v.is_string()) metadata_.emplace(k, v.get<std::string>());
-          else if (v.is_number() || v.is_boolean()) metadata_.emplace(k, v.dump());
-        }
+      if (!entry.is_object()) fail(shard_path, "__metadata__ must be an object");
+      for (const auto& [k, v] : entry.items()) {
+        if (v.is_string()) metadata_.emplace(k, v.get<std::string>());
+        else if (v.is_number() || v.is_boolean()) metadata_.emplace(k, v.dump());
+        else fail(shard_path, "__metadata__." + k + ": value must be a string");
       }
       continue;
     }
-    if (!key_prefix.empty() && !name.starts_with(key_prefix)) continue;
     const std::string who = "tensor " + name + ": ";
     if (!entry.is_object() || !entry.contains("dtype") || !entry.contains("shape") || !entry.contains("data_offsets") ||
         !entry["dtype"].is_string() || !entry["shape"].is_array() || !entry["data_offsets"].is_array() ||
         entry["data_offsets"].size() != 2)
       fail(shard_path, who + "malformed entry");
+
+    const auto& offsets = entry["data_offsets"];
+    if (!offsets[0].is_number_unsigned() || !offsets[1].is_number_unsigned())
+      fail(shard_path, who + "malformed data_offsets");
+    const std::uint64_t begin_u64 = offsets[0].get<std::uint64_t>();
+    const std::uint64_t end_u64 = offsets[1].get<std::uint64_t>();
+    if (begin_u64 > end_u64 || end_u64 > data_bytes) fail(shard_path, who + "data_offsets run past the file");
+    const std::size_t begin = static_cast<std::size_t>(begin_u64);
+    const std::size_t end = static_cast<std::size_t>(end_u64);
+    if (begin < end) spans.emplace_back(begin, end);
+
+    if (!key_prefix.empty() && !name.starts_with(key_prefix)) continue;
 
     const std::string dtype_str = entry["dtype"];
     const auto found =
@@ -277,13 +294,11 @@ void Safetensors::load_shard(const std::filesystem::path& shard_path, std::uint1
     TensorView view{.dtype = found->dtype, .shard = shard_idx};
     for (const auto& dim : entry["shape"]) {
       if (!dim.is_number_unsigned()) fail(shard_path, who + "malformed shape");
-      view.shape.push_back(dim.get<std::int64_t>());
+      const auto udim = dim.get<std::uint64_t>();
+      if (udim > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+        fail(shard_path, who + "shape dimension overflows int64");
+      view.shape.push_back(static_cast<std::int64_t>(udim));
     }
-    const auto& offsets = entry["data_offsets"];
-    if (!offsets[0].is_number_unsigned() || !offsets[1].is_number_unsigned())
-      fail(shard_path, who + "malformed data_offsets");
-    const std::size_t begin = offsets[0], end = offsets[1];
-    if (begin > end || end > data_bytes) fail(shard_path, who + "data_offsets run past the file");
     view.bytes = end - begin;
     std::size_t expected_bytes = 0;
     if (!byte_size_checked(view.shape, found->size, expected_bytes) || view.bytes != expected_bytes)
@@ -292,6 +307,10 @@ void Safetensors::load_shard(const std::filesystem::path& shard_path, std::uint1
 
     if (!tensors_.emplace(name, std::move(view)).second) fail(shard_path, who + "duplicate tensor across shards");
     names_.push_back(name);
+  }
+  std::sort(spans.begin(), spans.end());
+  for (std::size_t i = 1; i < spans.size(); ++i) {
+    if (spans[i - 1].second > spans[i].first) fail(shard_path, "overlapping tensor data_offsets");
   }
 }
 
@@ -475,8 +494,12 @@ SafetensorsStreamWriter::SafetensorsStreamWriter(const std::filesystem::path& fi
   }
   std::uint64_t off = 0;
   for (const TensorSpec& s : specs) {
-    header[s.name] = {{"dtype", s.dtype}, {"shape", s.shape}, {"data_offsets", {off, off + s.bytes}}};
-    off += s.bytes;
+    if (s.name.empty() || s.name == "__metadata__") fail(final_path_, "invalid tensor name '" + s.name + "'");
+    if (!s.dtype) fail(final_path_, "tensor " + s.name + ": null dtype");
+    if (header.contains(s.name)) fail(final_path_, "duplicate tensor name '" + s.name + "'");
+    const std::uint64_t end = checked::add(off, s.bytes);
+    header[s.name] = {{"dtype", s.dtype}, {"shape", s.shape}, {"data_offsets", {off, end}}};
+    off = end;
   }
   expected_bytes_ = off;
   std::string text = header.dump();
@@ -510,13 +533,17 @@ SafetensorsStreamWriter::~SafetensorsStreamWriter() {
 }
 
 void SafetensorsStreamWriter::write_host(const void* data, std::size_t bytes) {
+  if (finished_ || !fp_) fail(final_path_, "cannot write after finish");
   if (bytes == 0) return;
+  if (!data) fail(tmp_path_, "null data pointer");
+  const std::uint64_t next_written = checked::add(bytes_written_, static_cast<std::uint64_t>(bytes));
   if (std::fwrite(data, 1, bytes, fp_) != bytes) fail(tmp_path_, "write failed");
-  bytes_written_ += bytes;
+  bytes_written_ = next_written;
 }
 
 void SafetensorsStreamWriter::finish() {
   if (finished_) return;
+  if (!fp_) fail(tmp_path_, "stream writer is closed");
   if (bytes_written_ != expected_bytes_) {
     fail(tmp_path_, "byte count mismatch (wrote " + std::to_string(bytes_written_) + ", expected " +
                         std::to_string(expected_bytes_) + ")");

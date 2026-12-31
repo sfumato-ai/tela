@@ -217,18 +217,33 @@ std::string compute_checkpoint_hash(const fs::path& ckpt_path) {
   if (ext == ".json") {
     const std::string raw = os::read_file_bounded(resolved, std::size_t(64) << 20, "checkpoint index");
     const nlohmann::json j = parse::json_checked(raw);
-    if (j.is_object() && j.contains("weight_map") && j.at("weight_map").is_object()) {
-      std::set<std::string> shards;
-      for (const auto& [k, v] : j.at("weight_map").items()) {
-        (void)k;
-        if (v.is_string()) shards.insert(v.get<std::string>());
+    if (!j.is_object() || !j.contains("weight_map") || !j.at("weight_map").is_object()) {
+      throw parse::ValidationError("resume: malformed checkpoint index (missing weight_map object)", "checkpoint");
+    }
+    const auto& weight_map = j.at("weight_map");
+    if (weight_map.empty()) {
+      throw parse::ValidationError("resume: empty weight_map in checkpoint index", "checkpoint");
+    }
+    std::set<std::string> shards;
+    for (const auto& [k, v] : weight_map.items()) {
+      (void)k;
+      if (!v.is_string()) {
+        throw parse::ValidationError("resume: non-string shard entry in weight_map", "checkpoint");
       }
-      const fs::path base_dir = resolved.parent_path();
-      for (const std::string& shard_name : shards) {
-        const fs::path sp = base_dir / parse::path_from_utf8(shard_name);
-        std::error_code ec;
-        if (fs::is_regular_file(sp, ec) && !ec) hash_file_header_and_samples(h, sp);
+      const std::string shard_name = v.get<std::string>();
+      if (!is_safe_relative_shard(shard_name)) {
+        throw parse::ValidationError("resume: unsafe shard path '" + shard_name + "'", "checkpoint");
       }
+      shards.insert(shard_name);
+    }
+    const fs::path base_dir = resolved.parent_path();
+    for (const std::string& shard_name : shards) {
+      const fs::path sp = base_dir / parse::path_from_utf8(shard_name);
+      std::error_code ec;
+      if (!fs::is_regular_file(sp, ec) || ec) {
+        throw parse::ValidationError("resume: missing checkpoint shard '" + shard_name + "'", "checkpoint");
+      }
+      hash_file_header_and_samples(h, sp);
     }
   }
   return to_hex(h.digest());

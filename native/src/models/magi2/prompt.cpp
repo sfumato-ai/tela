@@ -1,5 +1,6 @@
 #include "models/magi2/prompt.h"
 
+#include "core/checked.h"
 #include "core/json.h"
 #include "core/parse.h"
 
@@ -387,6 +388,22 @@ TokenizedPrompt tokenize_prompt_impl(const seppia::text::Tokenizer& tokenizer, s
     pending.clear();
   };
 
+  auto checked_vision_budget = [&](std::size_t add_tokens) {
+    if (add_tokens > k_max_prompt_tokens || out.ids.size() > k_max_prompt_tokens - add_tokens) {
+      throw std::invalid_argument("magi2 prompt: vision token expansion exceeds " +
+                                  std::to_string(k_max_prompt_tokens) + " token limit");
+    }
+  };
+  auto checked_grid_tokens = [&](int mh, int mw) -> std::size_t {
+    const std::size_t uh = static_cast<std::size_t>(mh);
+    const std::size_t uw = static_cast<std::size_t>(mw);
+    if (uh > k_max_prompt_tokens || uw > k_max_prompt_tokens / uh) {
+      throw std::invalid_argument("magi2 prompt: vision grid exceeds " + std::to_string(k_max_prompt_tokens) +
+                                  " token limit");
+    }
+    return checked::mul(uh, uw);
+  };
+
   int img_n = 0;
   int vid_n = 0;
   int aud_n = 0;
@@ -408,14 +425,16 @@ TokenizedPrompt tokenize_prompt_impl(const seppia::text::Tokenizer& tokenizer, s
             (slot.grid_w % spatial_merge) != 0) {
           throw std::invalid_argument("magi2 prompt: image RefSlot grid_h/grid_w must be positive multiples of merge");
         }
-        pending += ": ";
-        flush_pending();
-        out.ids.push_back(vision_start);
         const int mh = slot.grid_h / spatial_merge;
         const int mw = slot.grid_w / spatial_merge;
+        const std::size_t img_tokens = checked_grid_tokens(mh, mw);
+        pending += ": ";
+        flush_pending();
+        checked_vision_budget(img_tokens);
+        out.ids.push_back(vision_start);
         out.vision_spans.push_back(
             VisionSpan{static_cast<int>(out.ids.size()), slot.grid_h, slot.grid_w, img_idx, RefKind::image, 0});
-        out.ids.insert(out.ids.end(), static_cast<std::size_t>(mh) * static_cast<std::size_t>(mw), image_pad);
+        out.ids.insert(out.ids.end(), img_tokens, image_pad);
         out.ids.push_back(vision_end);
         pending.push_back('\n');
         break;
@@ -436,7 +455,12 @@ TokenizedPrompt tokenize_prompt_impl(const seppia::text::Tokenizer& tokenizer, s
         pending += ": ";
         const int mh = slot.grid_h / spatial_merge;
         const int mw = slot.grid_w / spatial_merge;
-        const std::size_t frame_tokens = static_cast<std::size_t>(mh) * static_cast<std::size_t>(mw);
+        const std::size_t frame_tokens = checked_grid_tokens(mh, mw);
+        if (slot.video_timestamps.size() > k_max_prompt_tokens / frame_tokens) {
+          throw std::invalid_argument("magi2 prompt: video vision tokens exceed " +
+                                      std::to_string(k_max_prompt_tokens) + " token limit");
+        }
+        checked_vision_budget(checked::mul(frame_tokens, slot.video_timestamps.size()));
         for (std::size_t p = 0; p < slot.video_timestamps.size(); ++p) {
           const float ts = slot.video_timestamps[p];
           if (!std::isfinite(ts) || ts < 0.0f) {
@@ -444,6 +468,7 @@ TokenizedPrompt tokenize_prompt_impl(const seppia::text::Tokenizer& tokenizer, s
           }
           pending += std::format("<{:.1f} seconds>", static_cast<double>(ts));
           flush_pending();
+          checked_vision_budget(frame_tokens);
           out.ids.push_back(vision_start);
           out.vision_spans.push_back(VisionSpan{static_cast<int>(out.ids.size()), slot.grid_h, slot.grid_w, vid_idx,
                                                 RefKind::video, static_cast<int>(p)});

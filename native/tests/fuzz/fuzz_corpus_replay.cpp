@@ -350,6 +350,29 @@ void fuzz_resume_ckpt_corpus(const fs::path& dir) {
   std::printf("PASS fuzz_corpus resume_ckpt: %zu seeds replayed cleanly\n", seeds.size());
 }
 
+void fuzz_magi2_prompt_corpus(const fs::path& dir) {
+  const auto seeds = list_seeds(dir);
+  for (const fs::path& seed : seeds) {
+    const std::string raw = read_all_bytes(seed);
+    const std::string fname = seed.filename().string();
+    if (fname == "04_empty_object.json" || fname == "05_null_values.json") {
+      const std::string md = models::magi2::render_markdown(raw);
+      require(md.empty(), "empty/null magi2_prompt seed should render empty markdown: " + fname);
+      require(models::magi2::format_text(raw).empty(), "format_text empty/null seed: " + fname);
+    } else if (fname == "03_non_object_array.json") {
+      const std::string md = models::magi2::render_markdown(raw);
+      require(!md.empty(), "array magi2_prompt seed should render non-empty markdown: " + fname);
+      require(models::magi2::format_text(raw) == raw, "non-object raw text preserved");
+    } else {
+      const std::string err = check::error_of([&] { (void)models::magi2::render_markdown(raw); });
+      require(!err.empty(), "corrupt magi2_prompt seed must throw cleanly: " + fname);
+      const std::string fmt_err = check::error_of([&] { (void)models::magi2::format_text(raw); });
+      require(!fmt_err.empty(), "corrupt magi2_prompt seed must fail format_text cleanly: " + fname);
+    }
+  }
+  std::printf("PASS fuzz_corpus magi2_prompt: %zu seeds replayed cleanly\n", seeds.size());
+}
+
 }  // namespace
 
 int main() {
@@ -366,5 +389,6 @@ int main() {
     fuzz_ear_vae_stats_corpus(root / "ear_vae_stats");
     fuzz_window_json_corpus(root / "window_json");
     fuzz_resume_ckpt_corpus(root / "resume_ckpt");
+    fuzz_magi2_prompt_corpus(root / "magi2_prompt");
   });
 }

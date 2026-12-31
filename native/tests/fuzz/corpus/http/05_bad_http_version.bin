@@ -1,0 +1,4 @@
+GET /health HTTP/9.9
+Host: 127.0.0.1
+Connection: close
+

@@ -26,20 +26,32 @@ int guarded(std::string& error, Call&& call) {
 
 template <class Call>
 int guarded_locked(tela_engine& engine, Call&& call) {
-  std::lock_guard<std::mutex> api_lk(engine.api_mu);
-  {
-    std::lock_guard<std::mutex> meta_lk(engine.meta_mu);
-    engine.error.clear();
-  }
   try {
-    call();
-    return 0;
+    std::lock_guard<std::mutex> api_lk(engine.api_mu);
+    {
+      std::lock_guard<std::mutex> meta_lk(engine.meta_mu);
+      engine.error.clear();
+    }
+    try {
+      call();
+      return 0;
+    } catch (const std::exception& failure) {
+      std::lock_guard<std::mutex> meta_lk(engine.meta_mu);
+      engine.error = failure.what();
+    } catch (...) {
+      std::lock_guard<std::mutex> meta_lk(engine.meta_mu);
+      engine.error = "unknown error";
+    }
   } catch (const std::exception& failure) {
-    std::lock_guard<std::mutex> meta_lk(engine.meta_mu);
-    engine.error = failure.what();
+    try {
+      open_error = failure.what();
+    } catch (...) {
+    }
   } catch (...) {
-    std::lock_guard<std::mutex> meta_lk(engine.meta_mu);
-    engine.error = "unknown error";
+    try {
+      open_error = "unknown error";
+    } catch (...) {
+    }
   }
   return 1;
 }
@@ -79,28 +91,44 @@ int tela_render(tela_engine* engine, const tela_inputs* inputs, tela_outputs* ou
   });
 }
 
-void tela_close(tela_engine* engine) { delete engine; }
+void tela_close(tela_engine* engine) {
+  try {
+    delete engine;
+  } catch (...) {
+  }
+}
 
 const char* tela_error(const tela_engine* engine) {
-  if (!engine) return open_error.c_str();
-  {
-    std::lock_guard<std::mutex> meta_lk(engine->meta_mu);
-    error_copy = engine->error;
+  try {
+    if (!engine) return open_error.c_str();
+    {
+      std::lock_guard<std::mutex> meta_lk(engine->meta_mu);
+      error_copy = engine->error;
+    }
+    return error_copy.c_str();
+  } catch (...) {
+    return "internal error";
   }
-  return error_copy.c_str();
 }
 
 void tela_set_progress(tela_engine* engine, tela_progress_fn fn, void* ctx) {
-  if (!engine) return;
-  std::lock_guard<std::mutex> meta_lk(engine->meta_mu);
-  engine->progress_fn = fn;
-  engine->progress_ctx = ctx;
+  try {
+    if (!engine) return;
+    std::lock_guard<std::mutex> meta_lk(engine->meta_mu);
+    engine->progress_fn = fn;
+    engine->progress_ctx = ctx;
+  } catch (...) {
+  }
 }
 
 int tela_preview_mode(const tela_engine* engine) {
-  if (!engine) return 0;
-  std::lock_guard<std::mutex> meta_lk(engine->meta_mu);
-  return static_cast<int>(engine->cached_preview);
+  try {
+    if (!engine) return 0;
+    std::lock_guard<std::mutex> meta_lk(engine->meta_mu);
+    return static_cast<int>(engine->cached_preview);
+  } catch (...) {
+    return 0;
+  }
 }
 
 int tela_free_vram(tela_engine* engine) {
@@ -114,12 +142,11 @@ int tela_quantize_checkpoint(const char* const* options, int count, const char* 
 }
 
 int tela_get_output_spec(const tela_engine* engine, tela_output_spec* spec) {
-  if (!engine || !spec) {
-    return guarded(open_error, [] { throw std::runtime_error("tela_get_output_spec: engine and spec must not be NULL"); });
-  }
-  std::lock_guard<std::mutex> meta_lk(engine->meta_mu);
-  *spec = engine->last_spec;
-  return 0;
+  return guarded(open_error, [&] {
+    if (!engine || !spec) throw std::runtime_error("tela_get_output_spec: engine and spec must not be NULL");
+    std::lock_guard<std::mutex> meta_lk(engine->meta_mu);
+    *spec = engine->last_spec;
+  });
 }
 
 void tela_cancel(tela_engine* engine) {
@@ -127,57 +154,54 @@ void tela_cancel(tela_engine* engine) {
 }
 
 int tela_get_audio_latent(const tela_engine* engine, const float** data, size_t* floats, int shape[4], int* ndim) {
-  if (!engine || !data) {
-    return guarded(open_error, [] { throw std::runtime_error("tela_get_audio_latent: engine and data must not be NULL"); });
-  }
-  std::lock_guard<std::mutex> api_lk(engine->api_mu);
-  const auto& r = engine->last_result;
-  if (r.audio_latent.empty() || r.audio_latent_ndim <= 0) {
-    *data = nullptr;
-    if (floats) *floats = 0;
-    if (shape) shape[0] = shape[1] = shape[2] = shape[3] = 0;
-    if (ndim) *ndim = 0;
-    return 0;
-  }
-  *data = r.audio_latent.data();
-  if (floats) *floats = r.audio_latent.size();
-  if (shape) {
-    for (int i = 0; i < 4; ++i) shape[i] = r.audio_latent_shape[std::size_t(i)];
-  }
-  if (ndim) *ndim = r.audio_latent_ndim;
-  return 0;
+  return guarded(open_error, [&] {
+    if (!engine || !data) throw std::runtime_error("tela_get_audio_latent: engine and data must not be NULL");
+    std::lock_guard<std::mutex> api_lk(engine->api_mu);
+    const auto& r = engine->last_result;
+    if (r.audio_latent.empty() || r.audio_latent_ndim <= 0) {
+      *data = nullptr;
+      if (floats) *floats = 0;
+      if (shape) shape[0] = shape[1] = shape[2] = shape[3] = 0;
+      if (ndim) *ndim = 0;
+      return;
+    }
+    *data = r.audio_latent.data();
+    if (floats) *floats = r.audio_latent.size();
+    if (shape) {
+      for (int i = 0; i < 4; ++i) shape[i] = r.audio_latent_shape[std::size_t(i)];
+    }
+    if (ndim) *ndim = r.audio_latent_ndim;
+  });
 }
 
 int tela_get_preview_frames(const tela_engine* engine, const uint8_t** rgb, int* frame_count,
                             int* width, int* height, float* fps) {
-  if (!engine || !rgb) {
-    return guarded(open_error, [] { throw std::runtime_error("tela_get_preview_frames: engine and rgb must not be NULL"); });
-  }
-  std::shared_ptr<tela::engine::Pipeline> pipe;
-  {
-    std::lock_guard<std::mutex> meta_lk(engine->meta_mu);
-    pipe = engine->pipeline;
-  }
-  const tela::engine::PreviewFramesView view = pipe ? pipe->preview_frames() : tela::engine::PreviewFramesView{};
-  *rgb = view.rgb;
-  if (frame_count) *frame_count = view.frame_count;
-  if (width) *width = view.width;
-  if (height) *height = view.height;
-  if (fps) *fps = view.fps;
-  return 0;
+  return guarded(open_error, [&] {
+    if (!engine || !rgb) throw std::runtime_error("tela_get_preview_frames: engine and rgb must not be NULL");
+    std::shared_ptr<tela::engine::Pipeline> pipe;
+    {
+      std::lock_guard<std::mutex> meta_lk(engine->meta_mu);
+      pipe = engine->pipeline;
+    }
+    const tela::engine::PreviewFramesView view = pipe ? pipe->preview_frames() : tela::engine::PreviewFramesView{};
+    *rgb = view.rgb;
+    if (frame_count) *frame_count = view.frame_count;
+    if (width) *width = view.width;
+    if (height) *height = view.height;
+    if (fps) *fps = view.fps;
+  });
 }
 
 int tela_get_progress_pass(const tela_engine* engine, int* pass_index, int* pass_count,
                            double* band_start, double* band_end) {
-  if (!engine) {
-    return guarded(open_error, [] { throw std::runtime_error("tela_get_progress_pass: engine must not be NULL"); });
-  }
-  const tela::engine::ProgressBand band = engine->progress_bands.current();
-  if (pass_index) *pass_index = band.index;
-  if (pass_count) *pass_count = band.count;
-  if (band_start) *band_start = band.start;
-  if (band_end) *band_end = band.end;
-  return 0;
+  return guarded(open_error, [&] {
+    if (!engine) throw std::runtime_error("tela_get_progress_pass: engine must not be NULL");
+    const tela::engine::ProgressBand band = engine->progress_bands.current();
+    if (pass_index) *pass_index = band.index;
+    if (pass_count) *pass_count = band.count;
+    if (band_start) *band_start = band.start;
+    if (band_end) *band_end = band.end;
+  });
 }
 
 }

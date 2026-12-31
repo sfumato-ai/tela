@@ -24,6 +24,7 @@ inline constexpr std::size_t k_dtype_count = static_cast<std::size_t>(Dtype::f8_
 static_assert(k_dtype_count == 11 && static_cast<std::size_t>(Dtype::f32) == 0);
 
 const char* dtype_name(Dtype dtype);
+bool is_safe_relative_shard(std::string_view name);
 inline bool is_float_dtype(Dtype dtype) noexcept {
   return dtype == Dtype::bf16 || dtype == Dtype::f16 || dtype == Dtype::f32;
 }
