@@ -508,6 +508,66 @@ void test_qwen35_ops_oracle(const GpuContext& ctx) {
                                                ctx.stream.get(), d_pt.get(), d_ph.get(), d_pw.get(), {-1, 16, 17});
                      }).empty());
 
+    // 5b. qk_norm_rope_neox dispatch-tier matrix: SubWarp=8, SubWarp=16, rotary_dim=0, norm_w=nullptr, scalar fallback.
+    struct RopeCase {
+      int hd;
+      int rd;
+      bool with_norm;
+    };
+    const RopeCase rope_cases[] = {
+        {48, 32, true},    // SubWarp=8
+        {96, 48, true},    // SubWarp=16
+        {256, 0, true},    // rotary_dim=0 (norm only)
+        {128, 64, false},  // norm_w=nullptr (rope only)
+        {64, 8, true},     // scalar fallback (half=4 not divisible by 8)
+    };
+    for (const RopeCase& rc : rope_cases) {
+      const int c_tok = 7, c_h = 4;
+      const auto cx = randn_bf16(rng, sz(c_tok, c_h, rc.hd), 1.0);
+      const auto cw = rand_uniform_vec(rng, static_cast<std::size_t>(rc.hd), 0.7, 1.3);
+      std::vector<double> cref(cx.size(), 0.0);
+      const int c_half = rc.rd / 2;
+      for (int t = 0; t < c_tok; ++t) {
+        for (int h = 0; h < c_h; ++h) {
+          const std::size_t base = (sz(t, c_h) + static_cast<std::size_t>(h)) * static_cast<std::size_t>(rc.hd);
+          std::vector<double> normed(static_cast<std::size_t>(rc.hd));
+          if (rc.with_norm) {
+            double ss = 0.0;
+            for (int d = 0; d < rc.hd; ++d) {
+              const double v = to_f64(cx[base + static_cast<std::size_t>(d)]);
+              ss += v * v;
+            }
+            const double inv = 1.0 / std::sqrt(ss / double(rc.hd) + double(eps));
+            for (int d = 0; d < rc.hd; ++d) {
+              const float nf = static_cast<float>(to_f64(cx[base + static_cast<std::size_t>(d)]) * inv *
+                                                  double(cw[static_cast<std::size_t>(d)]));
+              normed[static_cast<std::size_t>(d)] = to_f64(__float2bfloat16_rn(nf));
+            }
+          } else {
+            for (int d = 0; d < rc.hd; ++d) normed[static_cast<std::size_t>(d)] = to_f64(cx[base + static_cast<std::size_t>(d)]);
+          }
+          for (int i = 0; i < c_half; ++i) {
+            const double ang = double(t) * std::pow(double(theta), -2.0 * double(i) / double(rc.rd));
+            const double c = std::cos(ang), s = std::sin(ang);
+            const double x0 = normed[static_cast<std::size_t>(i)];
+            const double x1 = normed[static_cast<std::size_t>(i + c_half)];
+            cref[base + static_cast<std::size_t>(i)] = x0 * c - x1 * s;
+            cref[base + static_cast<std::size_t>(i + c_half)] = x0 * s + x1 * c;
+          }
+          for (int d = rc.rd; d < rc.hd; ++d) cref[base + static_cast<std::size_t>(d)] = normed[static_cast<std::size_t>(d)];
+        }
+      }
+      auto d_cx = DeviceArray<__nv_bfloat16>::guarded(cx.size());
+      DeviceArray<float> d_cw(cw);
+      d_cx.upload(cx);
+      qops::qk_norm_rope_neox(d_cx.get(), rc.with_norm ? d_cw.get() : nullptr, c_tok, c_h, rc.hd, rc.rd, eps, theta, 0,
+                              ctx.stream.get());
+      ctx.sync();
+      d_cx.check_guards("qk_norm_rope_neox_matrix");
+      const double c_rl2 = rel_l2(d_cx.download(), cref);
+      TELA_TEST_CHECK(c_rl2 <= 2e-3);
+    }
+
     // 6. add_bias_inplace (vec8 aligned + unaligned scalar tail).
     for (int cols : {72, 75}) {
       const auto bx_h = randn_bf16(rng, sz(tokens, cols), 1.0);

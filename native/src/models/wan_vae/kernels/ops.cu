@@ -861,10 +861,11 @@ void nearest_up_2d(const __nv_bfloat16* x, __nv_bfloat16* y, int frames, int h_i
   const std::size_t total = std::size_t(frames) * (h_in * 2) * (w_in * 2) * channels;
   TELA_CHECK(!overlaps(y, total * sizeof(__nv_bfloat16), x, in_bytes), "nearest_up_2d: y overlaps x");
   if ((channels % 8 == 0) && is_aligned16(x) && is_aligned16(y)) {
+    constexpr int k_cacheline_vecs = 128 / int(sizeof(uint4));
     const int c_vecs = channels / 8;
     const std::size_t in_rows = std::size_t(frames) * std::size_t(h_in);
     const std::size_t row_in_vecs = std::size_t(w_in) * std::size_t(c_vecs);
-    if (c_vecs >= 8 && in_rows <= 65535u && row_in_vecs <= 0x7fffffffu) {
+    if (c_vecs >= k_cacheline_vecs && in_rows <= 65535u && row_in_vecs <= 0x7fffffffu) {
       const dim3 grid(blocks_for(row_in_vecs, k_block_threads), unsigned(in_rows));
       nearest_up_2d_vec8_in_kernel<<<grid, k_block_threads, 0, stream>>>(
           reinterpret_cast<const uint4*>(x), reinterpret_cast<uint4*>(y), w_in, c_vecs,

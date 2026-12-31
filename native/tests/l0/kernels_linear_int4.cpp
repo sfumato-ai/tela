@@ -89,12 +89,16 @@ void test_fused_ops(bool break_swiglu_quant, bool fast = false) {
     require(p.t_rel < 2.0e-3, "quantize_norm lora_t mismatch");
   }
 
-  {
+  if (linear::swiglu_quant_supported(linear::Format::int4, linear::Path::base, 128)) {
     const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::base, fast ? 33 : 145, 256, 256, 128, 64, 64, 128, break_swiglu_quant);
     std::printf("  [multiply_swiglu_quantize g=128] q_diffs=%zu s_diffs=%zu lora_t_rel=%.3e fc2_y_rel=%.3e\n",
                 p.q_diffs, p.s_diffs, p.t_rel, p.y_rel);
     require(p.q_diffs == 0 && p.s_diffs == 0, "multiply_swiglu_quantize code/scale mismatch");
     require(p.t_rel < 2.0e-3 && p.y_rel < 1.0e-3, "multiply_swiglu_quantize lora_t/fc2 mismatch");
+  } else {
+    const int cc = gpu::read(0).cc;
+    require(cc >= 90, "multiply_swiglu_quantize g=128 must be supported on cc < 90");
+    std::printf("  [SKIP] multiply_swiglu_quantize g=128 (unsupported on sm_%d >= sm_90)\n", cc);
   }
 
   // Regression for the sm_75 staged BF16->FP16 conversion: DiT residuals reach +-2e5 while FP16 tops out at

@@ -279,11 +279,13 @@ void test_avg_down_and_dup_up_and_nearest(Rng& rng, cudaStream_t stream) {
   }
 
   constexpr int nf = 2, nh = 5, nw = 7;
-  for (int nc : {12, 16, 64, 128, 256}) {
-    const auto nx_h = test_gpu::rand_bf16_g4(rng, sz(nf * nh * nw, nc), 0.8);
+  auto verify_nearest = [&](int nc, int ptr_offset) {
+    const std::size_t in_elems = sz(nf * nh * nw, nc);
+    const std::size_t out_elems = sz(nf * (nh * 2) * (nw * 2), nc);
+    const auto nx_h = test_gpu::rand_bf16_g4(rng, in_elems + std::size_t(ptr_offset), 0.8);
     const DeviceBuf<__nv_bfloat16> nx_d(nx_h);
-    DeviceBuf<__nv_bfloat16> ny_d(sz(nf * (nh * 2) * (nw * 2), nc));
-    ops::nearest_up_2d(nx_d.ptr, ny_d.ptr, nf, nh, nw, nc, stream);
+    DeviceBuf<__nv_bfloat16> ny_d(out_elems + std::size_t(ptr_offset));
+    ops::nearest_up_2d(nx_d.ptr + ptr_offset, ny_d.ptr + ptr_offset, nf, nh, nw, nc, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto ny_h = ny_d.download(stream);
     for (int t = 0; t < nf; ++t)
@@ -292,9 +294,13 @@ void test_avg_down_and_dup_up_and_nearest(Rng& rng, cudaStream_t stream) {
           for (int c = 0; c < nc; ++c) {
             const std::size_t si = ((std::size_t(t) * nh + (y >> 1)) * nw + (x >> 1)) * nc + c;
             const std::size_t di = ((std::size_t(t) * (nh * 2) + y) * (nw * 2) + x) * nc + c;
-            require(check::scalar_f64(ny_h[di]) == check::scalar_f64(nx_h[si]), "wan_vae nearest_up_2d mismatch");
+            require(check::scalar_f64(ny_h[di + std::size_t(ptr_offset)]) ==
+                        check::scalar_f64(nx_h[si + std::size_t(ptr_offset)]),
+                    "wan_vae nearest_up_2d mismatch");
           }
-  }
+  };
+  for (int nc : {8, 12, 16, 64, 128, 256}) verify_nearest(nc, 0);
+  verify_nearest(64, 1);  // unaligned pointer exercises scalar fallback
 }
 
 void test_softmax_and_latents(Rng& rng, cudaStream_t stream) {
