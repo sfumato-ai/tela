@@ -6,6 +6,7 @@
 #include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "models/magi2/decode.h"
+#include "models/magi2/kernels/ops.h"
 #include "models/magi2/turbo_vaed.h"
 #include "models/wan_vae/wan_vae.h"
 #include "nn/ctx.h"
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -383,11 +385,93 @@ void test_turbo_vaed_streaming_lifecycle(const GpuContext& ctx) {
   std::printf("turbo_vaed_streaming lifecycle: 0 B leaked, ledger healthy\n");
 }
 
+void test_f32_tchw_to_u8_thwc(const GpuContext& ctx) {
+  auto cpu_ref = [](const std::vector<float>& src, int frames, int h, int w) -> std::vector<std::uint8_t> {
+    const std::size_t hw = std::size_t(h) * std::size_t(w);
+    std::vector<std::uint8_t> out(std::size_t(frames) * hw * 3u);
+    for (int f = 0; f < frames; ++f) {
+      const float* sf = src.data() + std::size_t(f) * 3u * hw;
+      std::uint8_t* df = out.data() + std::size_t(f) * 3u * hw;
+      for (std::size_t p = 0; p < hw; ++p) {
+        for (int c = 0; c < 3; ++c) {
+          const float raw = sf[std::size_t(c) * hw + p];
+          const float u = std::isnan(raw) ? 0.0f : std::clamp(raw * 0.5f + 0.5f, 0.0f, 1.0f);
+          df[p * 3u + std::size_t(c)] = static_cast<std::uint8_t>(std::lround(u * 255.0f));
+        }
+      }
+    }
+    return out;
+  };
+
+  const std::array<float, 16> edges = {
+      -2.0f,
+      -1.5f,
+      -1.0f,
+      -0.5f,
+      0.0f,
+      0.5f,
+      1.0f,
+      1.5f,
+      2.0f,
+      2.0f * (0.5f / 255.0f) - 1.0f,
+      2.0f * (1.5f / 255.0f) - 1.0f,
+      2.0f * (2.5f / 255.0f) - 1.0f,
+      2.0f * (254.5f / 255.0f) - 1.0f,
+      -std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::quiet_NaN(),
+  };
+
+  struct Case {
+    int frames;
+    int h;
+    int w;
+  };
+  const std::array<Case, 3> cases = {{{3, 16, 24}, {5, 7, 5}, {2, 13, 11}}};
+  for (const Case& tc : cases) {
+    const std::size_t n = std::size_t(tc.frames) * 3u * std::size_t(tc.h) * std::size_t(tc.w);
+    std::vector<float> h_src(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (i < edges.size()) {
+        h_src[i] = edges[i];
+      } else {
+        const float t = static_cast<float>(i % 1021u) / 1020.0f;
+        h_src[i] = -2.0f + 4.0f * t;
+      }
+    }
+    auto d_src = DeviceArray<float>::guarded(n, 4096);
+    auto d_dst = DeviceArray<std::uint8_t>::guarded(n, 4096);
+    d_src.upload(h_src);
+    d_dst.poison(0xCD);
+    tela::magi2::ops::f32_tchw_to_u8_thwc(d_src.get(), d_dst.get(), tc.frames, tc.h, tc.w, ctx.stream.get());
+    ctx.sync();
+    d_src.check_guards("f32_to_u8.src");
+    d_dst.check_guards("f32_to_u8.dst");
+    const std::vector<std::uint8_t> got = d_dst.download();
+    const std::vector<std::uint8_t> ref = cpu_ref(h_src, tc.frames, tc.h, tc.w);
+    TELA_TEST_EQ(std::memcmp(got.data(), ref.data(), n), 0);
+  }
+
+  // Zero-frame no-op and overlap fail-closed checks.
+  tela::magi2::ops::f32_tchw_to_u8_thwc(nullptr, nullptr, 0, 8, 8, ctx.stream.get());
+  auto d_buf = DeviceArray<float>::guarded(64u * 3u, 4096);
+  bool threw_overlap = false;
+  try {
+    tela::magi2::ops::f32_tchw_to_u8_thwc(d_buf.get(), reinterpret_cast<std::uint8_t*>(d_buf.get()), 1, 8, 8,
+                                          ctx.stream.get());
+  } catch (const std::exception&) {
+    threw_overlap = true;
+  }
+  TELA_TEST_CHECK(threw_overlap);
+  std::printf("f32_tchw_to_u8_thwc parity (vec4 + odd scalar + edges/NaN/overlap): bit-exact PASS\n");
+}
+
 }  // namespace
 
 int main() {
   return run_gpu("magi2_turbo_vaed_streaming", [] {
     GpuContext ctx;
+    test_f32_tchw_to_u8_thwc(ctx);
     test_turbo_vaed_streaming_lifecycle(ctx);
   });
 }

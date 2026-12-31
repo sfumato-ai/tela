@@ -16,7 +16,7 @@ constexpr int cached_codes_max = 2048;
 
 __global__ void __launch_bounds__(score_threads)
     score_keys(const std::int8_t* centroid, const float* centroid_scale, const std::int8_t* pool_k, const float* pool_scale,
-               std::uint16_t* keys, int tiles, int padded, int group) {
+               std::uint16_t* keys, int tiles, int q_tiles, int padded, int group) {
   __shared__ __align__(16) std::int8_t pooled[tile * head_dim];
   tela::kernels::pdl_wait();
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -25,12 +25,12 @@ __global__ void __launch_bounds__(score_threads)
   const int kv_h = group > 1 ? (h / group) : h;
   const int q0 = blockIdx.x * tile + warp * 16 + g;
   const int qr[2] = {q0, q0 + 8};
-  const bool is_live[2] = {qr[0] < tiles, qr[1] < tiles};
+  const bool is_live[2] = {qr[0] < q_tiles, qr[1] < q_tiles};
 
   uint32_t qa[k_chunks][4];
   float qsc[2];
   {
-    const int r0 = min(qr[0], tiles - 1), r1 = min(qr[1], tiles - 1);
+    const int r0 = min(qr[0], q_tiles - 1), r1 = min(qr[1], q_tiles - 1);
     const std::int8_t* p0 = centroid + (std::size_t(h) * tiles + r0) * head_dim;
     const std::int8_t* p1 = centroid + (std::size_t(h) * tiles + r1) * head_dim;
 #pragma unroll
@@ -82,7 +82,7 @@ __global__ void __launch_bounds__(score_threads)
         const int idx = tid + it * score_threads;
         const int lr = idx >> 3, lc = (idx & 7) << 3;
         const int gr = q_base + lr;
-        if (gr < tiles) {
+        if (gr < q_tiles) {
           l2::st16<l2::Evict::first>(keys + (std::size_t(h) * tiles + gr) * tiles + gs + lc,
                                      *reinterpret_cast<const uint4*>(s_out + lr * tile + lc), pol);
         }
@@ -91,7 +91,7 @@ __global__ void __launch_bounds__(score_threads)
       const int rem = min(tile, tiles - gs);
       for (int lr = warp; lr < tile; lr += 4) {
         const int gr = q_base + lr;
-        if (gr >= tiles) continue;
+        if (gr >= q_tiles) continue;
         __half* dst = reinterpret_cast<__half*>(keys + (std::size_t(h) * tiles + gr) * tiles + gs);
         const __half* src = s_out + lr * tile;
         const bool aligned4 = (reinterpret_cast<std::uintptr_t>(dst) & 3u) == 0;
@@ -242,12 +242,13 @@ __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::u
 }
 
 void route(const Dims& dims, const Buffers& b, cudaStream_t stream) {
+  if (dims.sink_first <= 0) return;
   const int group = dims.heads / dims.eff_kv_heads();
-  score_keys<<<dim3(div_up(dims.tiles, tile), dims.heads), score_threads, 0, stream>>>(
-      b.centroid, b.centroid_scale, b.pool_k, b.pool_scale, b.keys, dims.tiles, dims.padded, group);
+  score_keys<<<dim3(div_up(dims.sink_first, tile), dims.heads), score_threads, 0, stream>>>(
+      b.centroid, b.centroid_scale, b.pool_k, b.pool_scale, b.keys, dims.tiles, dims.sink_first, dims.padded, group);
   CUDA_CHECK(cudaGetLastError());
-  select_keys<<<dim3(dims.tiles, dims.heads), select_threads, 0, stream>>>(b.keys, b.key_count, b.unrouted, dims.tiles, dims.topk,
-                                                                           dims.sink_first);
+  select_keys<<<dim3(dims.sink_first, dims.heads), select_threads, 0, stream>>>(
+      b.keys, b.key_count, b.unrouted, dims.tiles, dims.topk, dims.sink_first);
   CUDA_CHECK(cudaGetLastError());
 }
 

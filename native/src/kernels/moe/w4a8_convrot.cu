@@ -2,6 +2,7 @@
 #include "core/checked.h"
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/linear/asym_w4a8.h"
@@ -30,10 +31,10 @@ constexpr int k_threads = k_warps * 32;
 constexpr int k_tm64 = 64;
 constexpr int k_tm128 = k_w4a8_m128_tile_rows;
 constexpr int k_m128_stages = 3;
+constexpr int k_grid_tile_group = 4;
 constexpr std::size_t k_m128_stage_bytes = static_cast<std::size_t>(k_tm128) * static_cast<std::size_t>(k_bk);
 constexpr std::size_t k_m128_ab_bytes = static_cast<std::size_t>(k_m128_stages) * 2u * k_m128_stage_bytes;
-static_assert(k_m128_ab_bytes + static_cast<std::size_t>(k_tm128) * (sizeof(float) + sizeof(std::int32_t)) <=
-              k_w4a8_m128_3stage_smem_bytes);
+static_assert(k_m128_ab_bytes == k_w4a8_m128_3stage_smem_bytes);
 
 __device__ __forceinline__ float eval_gated_act(float gate_f32, float up_f32, seppia::Activation act) {
   constexpr float k_log2e = 1.4426950408889634f;
@@ -49,16 +50,12 @@ __device__ __forceinline__ float eval_gated_act(float gate_f32, float up_f32, se
 
 template <int kMt>
 __device__ __forceinline__ void mma_step_up(std::int32_t (&acc_g)[kMt][2][4], std::int32_t (&acc_u)[kMt][2][4],
-                                            std::uint32_t a_base, std::uint32_t b_base, int wm, int wn, int lane) {
-#pragma unroll
+                                            std::uint32_t a_base, std::uint32_t b_base, int wm, int wn, int lane,
+                                            bool half_tile = false) {
+  const int wm_row_base = (kMt == 4 && half_tile) ? (wm * 32) : (wm * (kMt * 16));
+#pragma unroll 1
   for (int kk = 0; kk < 2; ++kk) {
     const int k_chunk = kk * 2;
-    std::uint32_t a_frag[kMt][4];
-#pragma unroll
-    for (int mt = 0; mt < kMt; ++mt) {
-      const int r = wm * (kMt * 16) + mt * 16 + (lane & 15);
-      ldmatrix_x4(a_frag[mt], a_base + swizzle64_chunk(r, k_chunk + (lane >> 4)) * 16u);
-    }
     const int br_g = wn * 16 + ((lane >> 4) * 8) + (lane & 7);
     const int br_u = k_tn_up_out + br_g;
     const int bc = k_chunk + ((lane >> 3) & 1);
@@ -66,12 +63,22 @@ __device__ __forceinline__ void mma_step_up(std::int32_t (&acc_g)[kMt][2][4], st
     std::uint32_t bu[4];
     ldmatrix_x4(bg, b_base + swizzle64_chunk(br_g, bc) * 16u);
     ldmatrix_x4(bu, b_base + swizzle64_chunk(br_u, bc) * 16u);
-#pragma unroll
-    for (int mt = 0; mt < kMt; ++mt) {
-      mma_m16n8k32_s8(acc_g[mt][0], a_frag[mt], bg[0], bg[1]);
-      mma_m16n8k32_s8(acc_g[mt][1], a_frag[mt], bg[2], bg[3]);
-      mma_m16n8k32_s8(acc_u[mt][0], a_frag[mt], bu[0], bu[1]);
-      mma_m16n8k32_s8(acc_u[mt][1], a_frag[mt], bu[2], bu[3]);
+    auto run_mt = [&](int mt) {
+      std::uint32_t a_frag[4];
+      const int r = wm_row_base + mt * 16 + (lane & 15);
+      ldmatrix_x4(a_frag, a_base + swizzle64_chunk(r, k_chunk + (lane >> 4)) * 16u);
+      mma_m16n8k32_s8(acc_g[mt][0], a_frag, bg[0], bg[1]);
+      mma_m16n8k32_s8(acc_g[mt][1], a_frag, bg[2], bg[3]);
+      mma_m16n8k32_s8(acc_u[mt][0], a_frag, bu[0], bu[1]);
+      mma_m16n8k32_s8(acc_u[mt][1], a_frag, bu[2], bu[3]);
+    };
+    run_mt(0);
+    run_mt(1);
+    if constexpr (kMt == 4) {
+      if (!half_tile) {
+        run_mt(2);
+        run_mt(3);
+      }
     }
   }
 }
@@ -125,16 +132,12 @@ __device__ __forceinline__ void epilogue_up(const std::int32_t (&acc_g)[kMt][2][
 
 template <int kMt>
 __device__ __forceinline__ void mma_step_down(std::int32_t (&acc)[kMt][4][4], std::uint32_t a_base,
-                                              std::uint32_t b_base, int wm, int wn, int lane) {
-#pragma unroll
+                                              std::uint32_t b_base, int wm, int wn, int lane,
+                                              bool half_tile = false) {
+  const int wm_row_base = (kMt == 4 && half_tile) ? (wm * 32) : (wm * (kMt * 16));
+#pragma unroll 1
   for (int kk = 0; kk < 2; ++kk) {
     const int k_chunk = kk * 2;
-    std::uint32_t a_frag[kMt][4];
-#pragma unroll
-    for (int mt = 0; mt < kMt; ++mt) {
-      const int r = wm * (kMt * 16) + mt * 16 + (lane & 15);
-      ldmatrix_x4(a_frag[mt], a_base + swizzle64_chunk(r, k_chunk + (lane >> 4)) * 16u);
-    }
     const int bc = k_chunk + ((lane >> 3) & 1);
     const int br0 = wn * 32 + ((lane >> 4) * 8) + (lane & 7);
     const int br1 = br0 + 16;
@@ -142,12 +145,22 @@ __device__ __forceinline__ void mma_step_down(std::int32_t (&acc)[kMt][4][4], st
     std::uint32_t b1[4];
     ldmatrix_x4(b0, b_base + swizzle64_chunk(br0, bc) * 16u);
     ldmatrix_x4(b1, b_base + swizzle64_chunk(br1, bc) * 16u);
-#pragma unroll
-    for (int mt = 0; mt < kMt; ++mt) {
-      mma_m16n8k32_s8(acc[mt][0], a_frag[mt], b0[0], b0[1]);
-      mma_m16n8k32_s8(acc[mt][1], a_frag[mt], b0[2], b0[3]);
-      mma_m16n8k32_s8(acc[mt][2], a_frag[mt], b1[0], b1[1]);
-      mma_m16n8k32_s8(acc[mt][3], a_frag[mt], b1[2], b1[3]);
+    auto run_mt = [&](int mt) {
+      std::uint32_t a_frag[4];
+      const int r = wm_row_base + mt * 16 + (lane & 15);
+      ldmatrix_x4(a_frag, a_base + swizzle64_chunk(r, k_chunk + (lane >> 4)) * 16u);
+      mma_m16n8k32_s8(acc[mt][0], a_frag, b0[0], b0[1]);
+      mma_m16n8k32_s8(acc[mt][1], a_frag, b0[2], b0[3]);
+      mma_m16n8k32_s8(acc[mt][2], a_frag, b1[0], b1[1]);
+      mma_m16n8k32_s8(acc[mt][3], a_frag, b1[2], b1[3]);
+    };
+    run_mt(0);
+    run_mt(1);
+    if constexpr (kMt == 4) {
+      if (!half_tile) {
+        run_mt(2);
+        run_mt(3);
+      }
     }
   }
 }
@@ -185,12 +198,21 @@ __device__ __forceinline__ void epilogue_down(const std::int32_t (&acc)[kMt][4][
   }
 }
 
+__device__ __forceinline__ void decode_swizzled_blk(int blk, int ntiles_n, int& tile_idx, int& n_tile) {
+  const int grp_span = ntiles_n * k_grid_tile_group;
+  const int blk_grp = blk / grp_span;
+  const int rem = blk - blk_grp * grp_span;
+  n_tile = rem / k_grid_tile_group;
+  tile_idx = blk_grp * k_grid_tile_group + (rem - n_tile * k_grid_tile_group);
+}
+
 template <bool kSplit>
 __global__ void __launch_bounds__(k_threads, 2)
 wgemm_up_asym_i8_m64_2stage_kernel(const std::int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
                                    const std::int8_t* __restrict__ w13_i8, const float* __restrict__ w13_s_channel,
                                    seppia::kernels::moe::RouteWork work, __nv_bfloat16* __restrict__ act_out) {
   constexpr int k_mt = k_tm64 / 32;
+  constexpr int k_out_stride = k_tn_up_out + 8;
   __shared__ __align__(128) uint4 sA[2][k_tm64 * 4];
   __shared__ __align__(128) uint4 sB[2][2 * k_tn_up_out * 4];
   __shared__ float s_x_scale[k_tm64];
@@ -198,8 +220,9 @@ wgemm_up_asym_i8_m64_2stage_kernel(const std::int8_t* __restrict__ x_i8, const f
   const int hidden = work.shape.hidden;
   const int inter = work.shape.inter;
   const int ntiles_n = (inter + k_tn_up_out - 1) / k_tn_up_out;
-  const int blk = static_cast<int>(blockIdx.x);
-  const int tile_idx = blk / ntiles_n;
+  int tile_idx = 0;
+  int n_tile = 0;
+  decode_swizzled_blk(static_cast<int>(blockIdx.x), ntiles_n, tile_idx, n_tile);
   if (tile_idx >= *work.tiles_n) return;
 
   const seppia::kernels::moe::TileArgs tile = work.tiles[tile_idx];
@@ -210,7 +233,7 @@ wgemm_up_asym_i8_m64_2stage_kernel(const std::int8_t* __restrict__ x_i8, const f
   const int lane = tid & 31;
   const int wm = warp >> 2;
   const int wn = warp & 3;
-  const int n0 = (blk % ntiles_n) * k_tn_up_out;
+  const int n0 = n_tile * k_tn_up_out;
 
   const std::size_t exp_rows = static_cast<std::size_t>(2 * inter);
   const std::int8_t* w_exp = w13_i8 + static_cast<std::size_t>(tile.expert) * exp_rows * hidden;
@@ -221,6 +244,7 @@ wgemm_up_asym_i8_m64_2stage_kernel(const std::int8_t* __restrict__ x_i8, const f
   const int c_ld = tid & 3;
   const int grp = lane >> 2;
   const int c2 = (lane & 3) * 2;
+  const bool act_vec8 = ((inter & 7) == 0) && is_aligned16(act_out);
   const std::uint32_t sA_base0 = smem_addr(&sA[0][0]);
   const std::uint32_t sA_base1 = smem_addr(&sA[1][0]);
   const std::uint32_t sB_base0 = smem_addr(&sB[0][0]);
@@ -286,73 +310,123 @@ wgemm_up_asym_i8_m64_2stage_kernel(const std::int8_t* __restrict__ x_i8, const f
       if (ks + 1 < k_steps) __syncthreads();
     }
 
-    epilogue_up<kSplit, k_mt>(acc_g, acc_u, s_x_scale, sc_exp, act_out, pb, n_rows, n0, inter, work.shape.act, wm, wn,
-                              grp, c2);
+    if (act_vec8) {
+      static_assert(static_cast<std::size_t>(k_tm64) * static_cast<std::size_t>(k_out_stride) * sizeof(__nv_bfloat16) <=
+                    sizeof(sB));
+      __syncthreads();
+      auto* s_out = reinterpret_cast<__nv_bfloat16*>(&sB[0][0]);
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        const int ln0 = wn * 16 + nt * 8 + c2;
+        const int gn0 = n0 + ln0;
+        if (gn0 >= inter) continue;
+        const int gate_r0 = kSplit ? gn0 : (2 * gn0);
+        const int gate_r1 = kSplit ? (gn0 + 1) : (2 * (gn0 + 1));
+        const int up_r0 = kSplit ? (inter + gn0) : (2 * gn0 + 1);
+        const int up_r1 = kSplit ? (inter + gn0 + 1) : (2 * (gn0 + 1) + 1);
+        const float sc_g0 = __ldg(sc_exp + gate_r0);
+        const float sc_g1 = __ldg(sc_exp + gate_r1);
+        const float sc_u0 = __ldg(sc_exp + up_r0);
+        const float sc_u1 = __ldg(sc_exp + up_r1);
+#pragma unroll
+        for (int mt = 0; mt < k_mt; ++mt) {
+          const int r0 = wm * (k_mt * 16) + mt * 16 + grp;
+          const int r1 = r0 + 8;
+          if (r0 < n_rows) {
+            const float xs = s_x_scale[r0];
+            const float v0 = eval_gated_act(static_cast<float>(acc_g[mt][nt][0]) * xs * sc_g0,
+                                            static_cast<float>(acc_u[mt][nt][0]) * xs * sc_u0, work.shape.act);
+            const float v1 = eval_gated_act(static_cast<float>(acc_g[mt][nt][1]) * xs * sc_g1,
+                                            static_cast<float>(acc_u[mt][nt][1]) * xs * sc_u1, work.shape.act);
+            store_bf16_pair_aligned(s_out + r0 * k_out_stride + ln0, v0, v1);
+          }
+          if (r1 < n_rows) {
+            const float xs = s_x_scale[r1];
+            const float v0 = eval_gated_act(static_cast<float>(acc_g[mt][nt][2]) * xs * sc_g0,
+                                            static_cast<float>(acc_u[mt][nt][2]) * xs * sc_u0, work.shape.act);
+            const float v1 = eval_gated_act(static_cast<float>(acc_g[mt][nt][3]) * xs * sc_g1,
+                                            static_cast<float>(acc_u[mt][nt][3]) * xs * sc_u1, work.shape.act);
+            store_bf16_pair_aligned(s_out + r1 * k_out_stride + ln0, v0, v1);
+          }
+        }
+      }
+      __syncthreads();
+      constexpr int k_vecs_per_row = k_tn_up_out / 8;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int idx = tid + i * k_threads;
+        const int r = idx / k_vecs_per_row;
+        const int vc = (idx - r * k_vecs_per_row) * 8;
+        if (r < n_rows && n0 + vc < inter) {
+          const float4 v = *reinterpret_cast<const float4*>(s_out + r * k_out_stride + vc);
+          l2::store_f32x4_cs(
+              reinterpret_cast<float*>(act_out + static_cast<std::size_t>(pb + r) * inter + n0 + vc), v);
+        }
+      }
+    } else {
+      epilogue_up<kSplit, k_mt>(acc_g, acc_u, s_x_scale, sc_exp, act_out, pb, n_rows, n0, inter, work.shape.act, wm, wn,
+                                grp, c2);
+    }
   }
 }
 
 template <bool kSplit>
-__global__ void __launch_bounds__(k_threads, 1)
+__global__ void __launch_bounds__(k_threads, 2)
 wgemm_up_asym_i8_m128_3stage_kernel(const std::int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
                                     const std::int8_t* __restrict__ w13_i8, const float* __restrict__ w13_s_channel,
                                     seppia::kernels::moe::RouteWork work, __nv_bfloat16* __restrict__ act_out) {
   constexpr int k_mt = k_tm128 / 32;
+  constexpr int k_out_stride = k_tn_up_out + 8;
+  constexpr std::size_t k_out_bytes =
+      static_cast<std::size_t>(k_tm128) * static_cast<std::size_t>(k_out_stride) * sizeof(__nv_bfloat16);
+  static_assert(k_out_bytes + static_cast<std::size_t>(k_tm128) * sizeof(float) <= k_m128_ab_bytes);
+
   extern __shared__ __align__(128) std::uint8_t dyn_smem[];
   const std::uint32_t sA_base = smem_addr(dyn_smem);
   const std::uint32_t sB_base = sA_base + static_cast<std::uint32_t>(k_m128_stages * k_m128_stage_bytes);
-  float* s_x_scale = reinterpret_cast<float*>(dyn_smem + k_m128_ab_bytes);
 
   const int hidden = work.shape.hidden;
   const int inter = work.shape.inter;
   const int ntiles_n = (inter + k_tn_up_out - 1) / k_tn_up_out;
-  const int blk = static_cast<int>(blockIdx.x);
-  const int tile_idx = blk / ntiles_n;
+  int tile_idx = 0;
+  int n_tile = 0;
+  decode_swizzled_blk(static_cast<int>(blockIdx.x), ntiles_n, tile_idx, n_tile);
   if (tile_idx >= *work.tiles_n) return;
 
   const seppia::kernels::moe::TileArgs tile = work.tiles[tile_idx];
   if (tile.pairs <= 0) return;
 
   const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int wm = warp >> 2;
-  const int wn = warp & 3;
-  const int n0 = (blk % ntiles_n) * k_tn_up_out;
-
+  const int n0 = n_tile * k_tn_up_out;
   const std::size_t exp_rows = static_cast<std::size_t>(2 * inter);
   const std::int8_t* w_exp = w13_i8 + static_cast<std::size_t>(tile.expert) * exp_rows * hidden;
-  const float* sc_exp = w13_s_channel + static_cast<std::size_t>(tile.expert) * exp_rows;
-
   const int k_steps = (hidden + k_bk - 1) / k_bk;
-  const int r0_ld = tid >> 2;
-  const int c_ld = tid & 3;
-  const int grp = lane >> 2;
-  const int c2 = (lane & 3) * 2;
 
 #pragma unroll 1
   for (int sub = 0; sub < tile.pairs; sub += k_tm128) {
     if (sub > 0) __syncthreads();
     const int pb = tile.pair_begin + sub;
     const int n_rows = min(k_tm128, tile.pairs - sub);
+    const bool half_tile = (n_rows <= 64);
+    const int r0_ld = tid >> 2;
+    const int c_ld = tid & 3;
     const int tok_a0 = (r0_ld < n_rows) ? work.pair_token[pb + r0_ld] : 0;
-    const int tok_a1 = (64 + r0_ld < n_rows) ? work.pair_token[pb + 64 + r0_ld] : 0;
-    if (tid < k_tm128) {
-      s_x_scale[tid] = (tid < n_rows) ? __ldg(x_scale + work.pair_token[pb + tid]) : 0.0f;
-    }
+    const int tok_a1 = (!half_tile && 64 + r0_ld < n_rows) ? work.pair_token[pb + 64 + r0_ld] : 0;
 
     auto load_stage = [&](int stage, int ks) {
-      const int k0 = ks * k_bk;
       const std::uint32_t stage_off = static_cast<std::uint32_t>(stage) * static_cast<std::uint32_t>(k_m128_stage_bytes);
       const std::uint32_t a_dst_base = sA_base + stage_off;
       const std::uint32_t b_dst_base = sB_base + stage_off;
-      const int kb = k0 + (c_ld << 4);
+      const int kb = ks * k_bk + (c_ld << 4);
       const int bytes_a0 = (r0_ld < n_rows && kb < hidden) ? 16 : 0;
-      const int bytes_a1 = (64 + r0_ld < n_rows && kb < hidden) ? 16 : 0;
       cp_async16(a_dst_base + swizzle64_chunk(r0_ld, c_ld) * 16u,
                  x_i8 + static_cast<std::size_t>(tok_a0) * hidden + (bytes_a0 ? kb : 0), bytes_a0);
-      cp_async16(a_dst_base + swizzle64_chunk(64 + r0_ld, c_ld) * 16u,
-                 x_i8 + static_cast<std::size_t>(tok_a1) * hidden + (bytes_a1 ? kb : 0), bytes_a1);
-#pragma unroll
+      if (!half_tile) {
+        const int bytes_a1 = (64 + r0_ld < n_rows && kb < hidden) ? 16 : 0;
+        cp_async16(a_dst_base + swizzle64_chunk(64 + r0_ld, c_ld) * 16u,
+                   x_i8 + static_cast<std::size_t>(tok_a1) * hidden + (bytes_a1 ? kb : 0), bytes_a1);
+      }
+#pragma unroll 1
       for (int rep = 0; rep < 2; ++rep) {
         const int b_row = rep * 64 + r0_ld;
         const bool is_up = (rep == 1);
@@ -383,6 +457,10 @@ wgemm_up_asym_i8_m128_3stage_kernel(const std::int8_t* __restrict__ x_i8, const 
       cp_async_commit();
     }
 
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp >> 2;
+    const int wn = warp & 3;
     int cur = 0;
     int pref = 2;
 #pragma unroll 1
@@ -401,14 +479,96 @@ wgemm_up_asym_i8_m128_3stage_kernel(const std::int8_t* __restrict__ x_i8, const 
       }
 
       const std::uint32_t cur_off = static_cast<std::uint32_t>(cur) * static_cast<std::uint32_t>(k_m128_stage_bytes);
-      mma_step_up<k_mt>(acc_g, acc_u, sA_base + cur_off, sB_base + cur_off, wm, wn, lane);
+      mma_step_up<k_mt>(acc_g, acc_u, sA_base + cur_off, sB_base + cur_off, wm, wn, lane, half_tile);
 
       pref = cur;
       cur = (cur == 2) ? 0 : (cur + 1);
     }
 
-    epilogue_up<kSplit, k_mt>(acc_g, acc_u, s_x_scale, sc_exp, act_out, pb, n_rows, n0, inter, work.shape.act, wm, wn,
-                              grp, c2);
+    __syncthreads();
+    const float* sc_exp = w13_s_channel + static_cast<std::size_t>(tile.expert) * exp_rows;
+    const int grp = lane >> 2;
+    const int c2 = (lane & 3) * 2;
+    const bool act_vec8 = ((inter & 7) == 0) && is_aligned16(act_out);
+    auto* s_out = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
+    auto* s_x_scale = reinterpret_cast<float*>(dyn_smem + k_out_bytes);
+    if (tid < k_tm128) {
+      s_x_scale[tid] = (tid < n_rows) ? __ldg(x_scale + work.pair_token[pb + tid]) : 0.0f;
+    }
+    __syncthreads();
+
+    const int wm_row_base = half_tile ? (wm * 32) : (wm * (k_mt * 16));
+    if (wm_row_base < n_rows) {
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        const int ln0 = wn * 16 + nt * 8 + c2;
+        const int gn0 = n0 + ln0;
+        if (gn0 >= inter) continue;
+        const bool has_second = (gn0 + 1 < inter);
+        const int gate_r0 = kSplit ? gn0 : (2 * gn0);
+        const int gate_r1 = kSplit ? (gn0 + 1) : (2 * (gn0 + 1));
+        const int up_r0 = kSplit ? (inter + gn0) : (2 * gn0 + 1);
+        const int up_r1 = kSplit ? (inter + gn0 + 1) : (2 * (gn0 + 1) + 1);
+        const float sc_g0 = __ldg(sc_exp + gate_r0);
+        const float sc_g1 = has_second ? __ldg(sc_exp + gate_r1) : 0.0f;
+        const float sc_u0 = __ldg(sc_exp + up_r0);
+        const float sc_u1 = has_second ? __ldg(sc_exp + up_r1) : 0.0f;
+        auto store_mt = [&](int mt) {
+          const int r0 = wm_row_base + mt * 16 + grp;
+          const int r1 = r0 + 8;
+          if (r0 < n_rows) {
+            const float xs = s_x_scale[r0];
+            const float v0 = eval_gated_act(static_cast<float>(acc_g[mt][nt][0]) * xs * sc_g0,
+                                            static_cast<float>(acc_u[mt][nt][0]) * xs * sc_u0, work.shape.act);
+            const float v1 = has_second
+                                 ? eval_gated_act(static_cast<float>(acc_g[mt][nt][1]) * xs * sc_g1,
+                                                  static_cast<float>(acc_u[mt][nt][1]) * xs * sc_u1, work.shape.act)
+                                 : 0.0f;
+            store_bf16_pair_aligned(s_out + r0 * k_out_stride + ln0, v0, v1);
+          }
+          if (r1 < n_rows) {
+            const float xs = s_x_scale[r1];
+            const float v0 = eval_gated_act(static_cast<float>(acc_g[mt][nt][2]) * xs * sc_g0,
+                                            static_cast<float>(acc_u[mt][nt][2]) * xs * sc_u0, work.shape.act);
+            const float v1 = has_second
+                                 ? eval_gated_act(static_cast<float>(acc_g[mt][nt][3]) * xs * sc_g1,
+                                                  static_cast<float>(acc_u[mt][nt][3]) * xs * sc_u1, work.shape.act)
+                                 : 0.0f;
+            store_bf16_pair_aligned(s_out + r1 * k_out_stride + ln0, v0, v1);
+          }
+        };
+        store_mt(0);
+        store_mt(1);
+        if (!half_tile) {
+          store_mt(2);
+          store_mt(3);
+        }
+      }
+    }
+    __syncthreads();
+
+    if (act_vec8) {
+      constexpr int k_vecs_per_row = k_tn_up_out / 8;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int idx = tid + i * k_threads;
+        const int r = idx / k_vecs_per_row;
+        const int vc = (idx - r * k_vecs_per_row) * 8;
+        if (r < n_rows && n0 + vc < inter) {
+          const float4 v = *reinterpret_cast<const float4*>(s_out + r * k_out_stride + vc);
+          l2::store_f32x4_cs(
+              reinterpret_cast<float*>(act_out + static_cast<std::size_t>(pb + r) * inter + n0 + vc), v);
+        }
+      }
+    } else {
+      for (int idx = tid; idx < n_rows * k_tn_up_out; idx += k_threads) {
+        const int r = idx / k_tn_up_out;
+        const int lc = idx - r * k_tn_up_out;
+        if (n0 + lc < inter) {
+          act_out[static_cast<std::size_t>(pb + r) * inter + n0 + lc] = s_out[r * k_out_stride + lc];
+        }
+      }
+    }
   }
 }
 
@@ -425,8 +585,9 @@ wgemm_down_asym_i8_m64_2stage_kernel(const std::int8_t* __restrict__ act_i8, con
   const int hidden = work.shape.hidden;
   const int inter = work.shape.inter;
   const int ntiles_n = (hidden + k_tn_down - 1) / k_tn_down;
-  const int blk = static_cast<int>(blockIdx.x);
-  const int tile_idx = blk / ntiles_n;
+  int tile_idx = 0;
+  int n_tile = 0;
+  decode_swizzled_blk(static_cast<int>(blockIdx.x), ntiles_n, tile_idx, n_tile);
   if (tile_idx >= *work.tiles_n) return;
 
   const seppia::kernels::moe::TileArgs tile = work.tiles[tile_idx];
@@ -437,7 +598,7 @@ wgemm_down_asym_i8_m64_2stage_kernel(const std::int8_t* __restrict__ act_i8, con
   const int lane = tid & 31;
   const int wm = warp >> 2;
   const int wn = warp & 3;
-  const int n0 = (blk % ntiles_n) * k_tn_down;
+  const int n0 = n_tile * k_tn_down;
 
   const std::int8_t* w_exp =
       w2_i8 + static_cast<std::size_t>(tile.expert) * static_cast<std::size_t>(hidden) * inter;
@@ -512,77 +673,66 @@ wgemm_down_asym_i8_m64_2stage_kernel(const std::int8_t* __restrict__ act_i8, con
   }
 }
 
-__global__ void __launch_bounds__(k_threads, 1)
+__global__ void __launch_bounds__(k_threads, 2)
 wgemm_down_asym_i8_m128_3stage_kernel(const std::int8_t* __restrict__ act_i8, const float* __restrict__ act_scale,
                                       const std::int8_t* __restrict__ w2_i8, const float* __restrict__ w2_s_channel,
                                       seppia::kernels::moe::RouteWork work, __nv_bfloat16* __restrict__ down_out) {
   constexpr int k_mt = k_tm128 / 32;
+  constexpr int k_out_stride = k_tn_down + 8;
+  constexpr std::size_t k_out_bytes =
+      static_cast<std::size_t>(k_tm128) * static_cast<std::size_t>(k_out_stride) * sizeof(__nv_bfloat16);
+  static_assert(k_out_bytes + static_cast<std::size_t>(k_tm128) * (sizeof(float) + sizeof(std::int32_t)) <=
+                k_m128_ab_bytes);
+
   extern __shared__ __align__(128) std::uint8_t dyn_smem[];
   const std::uint32_t sA_base = smem_addr(dyn_smem);
   const std::uint32_t sB_base = sA_base + static_cast<std::uint32_t>(k_m128_stages * k_m128_stage_bytes);
-  float* s_act_scale = reinterpret_cast<float*>(dyn_smem + k_m128_ab_bytes);
-  std::int32_t* s_pair_dst =
-      reinterpret_cast<std::int32_t*>(dyn_smem + k_m128_ab_bytes + static_cast<std::size_t>(k_tm128) * sizeof(float));
 
   const int hidden = work.shape.hidden;
   const int inter = work.shape.inter;
   const int ntiles_n = (hidden + k_tn_down - 1) / k_tn_down;
-  const int blk = static_cast<int>(blockIdx.x);
-  const int tile_idx = blk / ntiles_n;
+  int tile_idx = 0;
+  int n_tile = 0;
+  decode_swizzled_blk(static_cast<int>(blockIdx.x), ntiles_n, tile_idx, n_tile);
   if (tile_idx >= *work.tiles_n) return;
 
   const seppia::kernels::moe::TileArgs tile = work.tiles[tile_idx];
   if (tile.pairs <= 0) return;
 
   const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int wm = warp >> 2;
-  const int wn = warp & 3;
-  const int n0 = (blk % ntiles_n) * k_tn_down;
-
+  const int n0 = n_tile * k_tn_down;
   const std::int8_t* w_exp =
       w2_i8 + static_cast<std::size_t>(tile.expert) * static_cast<std::size_t>(hidden) * inter;
-  const float* sc_exp = w2_s_channel + static_cast<std::size_t>(tile.expert) * static_cast<std::size_t>(hidden);
-
   const int k_steps = (inter + k_bk - 1) / k_bk;
-  const int r0_ld = tid >> 2;
-  const int c_ld = tid & 3;
-  const int grp = lane >> 2;
-  const int c2 = (lane & 3) * 2;
 
 #pragma unroll 1
   for (int sub = 0; sub < tile.pairs; sub += k_tm128) {
     if (sub > 0) __syncthreads();
     const int pb = tile.pair_begin + sub;
     const int n_rows = min(k_tm128, tile.pairs - sub);
-    if (tid < k_tm128) {
-      s_act_scale[tid] = (tid < n_rows) ? __ldg(act_scale + pb + tid) : 0.0f;
-      s_pair_dst[tid] = (tid < n_rows) ? work.pair_dst[pb + tid] : 0;
-    }
+    const bool half_tile = (n_rows <= 64);
+    const int r0_ld = tid >> 2;
+    const int c_ld = tid & 3;
 
     auto load_stage = [&](int stage, int ks) {
-      const int k0 = ks * k_bk;
       const std::uint32_t stage_off = static_cast<std::uint32_t>(stage) * static_cast<std::uint32_t>(k_m128_stage_bytes);
       const std::uint32_t a_dst_base = sA_base + stage_off;
       const std::uint32_t b_dst_base = sB_base + stage_off;
-      const int kb = k0 + (c_ld << 4);
-      const int bytes_a0 = (r0_ld < n_rows && kb < inter) ? 16 : 0;
-      const int bytes_a1 = (64 + r0_ld < n_rows && kb < inter) ? 16 : 0;
-      const int safe_r0 = (r0_ld < n_rows) ? (pb + r0_ld) : pb;
-      const int safe_r1 = (64 + r0_ld < n_rows) ? (pb + 64 + r0_ld) : pb;
-      cp_async16(a_dst_base + swizzle64_chunk(r0_ld, c_ld) * 16u,
-                 act_i8 + static_cast<std::size_t>(safe_r0) * inter + (bytes_a0 ? kb : 0), bytes_a0);
-      cp_async16(a_dst_base + swizzle64_chunk(64 + r0_ld, c_ld) * 16u,
-                 act_i8 + static_cast<std::size_t>(safe_r1) * inter + (bytes_a1 ? kb : 0), bytes_a1);
-#pragma unroll
+      const int kb = ks * k_bk + (c_ld << 4);
+#pragma unroll 1
       for (int rep = 0; rep < 2; ++rep) {
-        const int b_row = rep * 64 + r0_ld;
-        const int gn = n0 + b_row;
+        const int r = rep * 64 + r0_ld;
+        if (rep == 0 || !half_tile) {
+          const int bytes_a = (r < n_rows && kb < inter) ? 16 : 0;
+          const int safe_r = (r < n_rows) ? (pb + r) : pb;
+          cp_async16(a_dst_base + swizzle64_chunk(r, c_ld) * 16u,
+                     act_i8 + static_cast<std::size_t>(safe_r) * inter + (bytes_a ? kb : 0), bytes_a);
+        }
+        const int gn = n0 + r;
         const bool b_valid = gn < hidden;
-        const int bytes = (b_valid && kb < inter) ? 16 : 0;
-        cp_async16(b_dst_base + swizzle64_chunk(b_row, c_ld) * 16u,
-                   w_exp + static_cast<std::size_t>(b_valid ? gn : 0) * inter + (bytes ? kb : 0), bytes);
+        const int bytes_b = (b_valid && kb < inter) ? 16 : 0;
+        cp_async16(b_dst_base + swizzle64_chunk(r, c_ld) * 16u,
+                   w_exp + static_cast<std::size_t>(b_valid ? gn : 0) * inter + (bytes_b ? kb : 0), bytes_b);
       }
     };
 
@@ -600,6 +750,10 @@ wgemm_down_asym_i8_m128_3stage_kernel(const std::int8_t* __restrict__ act_i8, co
       cp_async_commit();
     }
 
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp >> 2;
+    const int wn = warp & 3;
     int cur = 0;
     int pref = 2;
 #pragma unroll 1
@@ -617,13 +771,86 @@ wgemm_down_asym_i8_m128_3stage_kernel(const std::int8_t* __restrict__ act_i8, co
       }
 
       const std::uint32_t cur_off = static_cast<std::uint32_t>(cur) * static_cast<std::uint32_t>(k_m128_stage_bytes);
-      mma_step_down<k_mt>(acc, sA_base + cur_off, sB_base + cur_off, wm, wn, lane);
+      mma_step_down<k_mt>(acc, sA_base + cur_off, sB_base + cur_off, wm, wn, lane, half_tile);
 
       pref = cur;
       cur = (cur == 2) ? 0 : (cur + 1);
     }
 
-    epilogue_down<k_mt>(acc, s_act_scale, s_pair_dst, sc_exp, down_out, n_rows, n0, hidden, wm, wn, grp, c2);
+    __syncthreads();
+    const float* sc_exp = w2_s_channel + static_cast<std::size_t>(tile.expert) * static_cast<std::size_t>(hidden);
+    const int grp = lane >> 2;
+    const int c2 = (lane & 3) * 2;
+    const bool down_vec8 = ((hidden & 7) == 0) && is_aligned16(down_out);
+    auto* s_out = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
+    auto* s_act_scale = reinterpret_cast<float*>(dyn_smem + k_out_bytes);
+    auto* s_pair_dst =
+        reinterpret_cast<std::int32_t*>(dyn_smem + k_out_bytes + static_cast<std::size_t>(k_tm128) * sizeof(float));
+    if (tid < k_tm128) {
+      s_act_scale[tid] = (tid < n_rows) ? __ldg(act_scale + pb + tid) : 0.0f;
+      s_pair_dst[tid] = (tid < n_rows) ? work.pair_dst[pb + tid] : 0;
+    }
+    __syncthreads();
+
+    const int wm_row_base = half_tile ? (wm * 32) : (wm * (k_mt * 16));
+    if (wm_row_base < n_rows) {
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const int ln0 = wn * 32 + nt * 8 + c2;
+        const int gn0 = n0 + ln0;
+        if (gn0 >= hidden) continue;
+        const float sc0 = __ldg(sc_exp + gn0);
+        const float sc1 = __ldg(sc_exp + gn0 + 1);
+        auto store_mt = [&](int mt) {
+          const int r0 = wm_row_base + mt * 16 + grp;
+          const int r1 = r0 + 8;
+          if (r0 < n_rows) {
+            const float as = s_act_scale[r0];
+            store_bf16_pair_aligned(s_out + r0 * k_out_stride + ln0, static_cast<float>(acc[mt][nt][0]) * as * sc0,
+                                    static_cast<float>(acc[mt][nt][1]) * as * sc1);
+          }
+          if (r1 < n_rows) {
+            const float as = s_act_scale[r1];
+            store_bf16_pair_aligned(s_out + r1 * k_out_stride + ln0, static_cast<float>(acc[mt][nt][2]) * as * sc0,
+                                    static_cast<float>(acc[mt][nt][3]) * as * sc1);
+          }
+        };
+        store_mt(0);
+        store_mt(1);
+        if (!half_tile) {
+          store_mt(2);
+          store_mt(3);
+        }
+      }
+    }
+    __syncthreads();
+
+    if (down_vec8) {
+      constexpr int k_vecs_per_row = k_tn_down / 8;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int idx = tid + i * k_threads;
+        const int r = idx / k_vecs_per_row;
+        const int vc = (idx - r * k_vecs_per_row) * 8;
+        if (r < n_rows && n0 + vc < hidden) {
+          const int dst_row = s_pair_dst[r];
+          const float4 v = *reinterpret_cast<const float4*>(s_out + r * k_out_stride + vc);
+          l2::store_f32x4_cs(
+              reinterpret_cast<float*>(down_out + static_cast<std::size_t>(dst_row) * hidden + n0 + vc), v);
+        }
+      }
+    } else {
+      constexpr int k_pairs_per_row = k_tn_down / 2;
+      for (int idx = tid; idx < n_rows * k_pairs_per_row; idx += k_threads) {
+        const int r = idx / k_pairs_per_row;
+        const int lc = (idx - r * k_pairs_per_row) * 2;
+        if (n0 + lc < hidden) {
+          const int dst_row = s_pair_dst[r];
+          *reinterpret_cast<__nv_bfloat162*>(down_out + static_cast<std::size_t>(dst_row) * hidden + n0 + lc) =
+              *reinterpret_cast<const __nv_bfloat162*>(s_out + r * k_out_stride + lc);
+        }
+      }
+    }
   }
 }
 
@@ -638,7 +865,7 @@ W4A8TilePath resolve_w4a8_tile_path(int tokens, const seppia::weights::MoeShape&
   if (tile_path.has_value()) {
     TELA_CHECK(pick_w4a8_tile_path(k_w4a8_m128_tile_rows, 1, 1, k_w4a8_m128_min_k, cc, smem_optin) ==
                    W4A8TilePath::m128_3stage,
-               "moe::w4a8_convrot: m128_3stage requires cc >= 86 and >= 53248 B opt-in SMEM");
+               "moe::w4a8_convrot: m128_3stage requires cc >= 86 and >= 49152 B opt-in SMEM");
     return W4A8TilePath::m128_3stage;
   }
   return pick_w4a8_tile_path(tokens, s.top_k, s.experts, k_dim, cc, smem_optin, route_tile_rows);
@@ -786,7 +1013,7 @@ void wgemm_up_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::int
   quantize_asym_act(x, tokens, s.hidden, use_rot, act_ws, x_i8, x_scale, stream);
 
   const std::int64_t pairs = static_cast<std::int64_t>(tokens) * s.top_k;
-  const std::int64_t row_tiles = (pairs + tr - 1) / tr + s.experts;
+  const std::int64_t row_tiles = tela::round_up((pairs + tr - 1) / tr + s.experts, std::int64_t{k_grid_tile_group});
   const std::int64_t grid_x = static_cast<std::int64_t>(tela::div_up(s.inter, k_tn_up_out)) * row_tiles;
   TELA_CHECK(grid_x <= std::numeric_limits<int>::max(), "moe::wgemm_up_asym_w4a8_preunpacked: grid overflow");
 
@@ -861,7 +1088,8 @@ void wgemm_down_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::i
   float* act_scale = nullptr;
   quantize_asym_act(act, pairs, s.inter, use_rot, act_ws, act_i8, act_scale, stream);
 
-  const std::int64_t row_tiles = (static_cast<std::int64_t>(pairs) + tr - 1) / tr + s.experts;
+  const std::int64_t row_tiles =
+      tela::round_up((static_cast<std::int64_t>(pairs) + tr - 1) / tr + s.experts, std::int64_t{k_grid_tile_group});
   const std::int64_t grid_x = static_cast<std::int64_t>(tela::div_up(s.hidden, k_tn_down)) * row_tiles;
   TELA_CHECK(grid_x <= std::numeric_limits<int>::max(), "moe::wgemm_down_asym_w4a8_preunpacked: grid overflow");
 

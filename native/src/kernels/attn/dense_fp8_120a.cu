@@ -161,14 +161,14 @@ bool try_launch_dense_fp8_tma_120a(DenseParams p, cudaStream_t stream) {
 
   constexpr int bytes = SmemTmaFp8::total_bytes;
   ptx::configure_smem<attend_dense_fp8_tma_120a>(bytes);
-  p.q_blocks = div_up(p.rows, k_tma_block_rows);
+  p.q_blocks = div_up(active_dense_rows(p), k_tma_block_rows);
   p.total_tiles = p.q_blocks * p.heads;
   p.q_blocks_div = tela::kernels::FastDiv::make(std::uint32_t(p.q_blocks));
   if (p.total_tiles <= 0) return true;
 
   const int max_ctas = tela::kernels::device_sm_count() * 2;
   dim3 grid(std::uint32_t(p.total_tiles));
-  if (p.ops.k_sum != nullptr && p.total_tiles > max_ctas) {
+  if (p.ops.k_sum != nullptr && max_ctas > 0 && p.total_tiles > max_ctas) {
     p.tile_counter = reinterpret_cast<std::uint32_t*>(p.ops.k_sum);
     CUDA_CHECK(cudaMemsetAsync(p.tile_counter, 0, sizeof(std::uint32_t), stream));
     grid = dim3(std::uint32_t(max_ctas));

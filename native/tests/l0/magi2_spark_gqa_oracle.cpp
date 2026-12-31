@@ -18,6 +18,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -720,6 +721,301 @@ void test_gqa_spark_oracles(Rng& rng, cudaStream_t stream) {
   }
 }
 
+void verify_active_prefix_and_poison_tail(const std::vector<__nv_bfloat16>& got, const std::vector<__nv_bfloat16>& full,
+                                          int active_rows, int rows, int heads, double max_rel_l2, double min_cos,
+                                          bool require_bit_exact, const std::string& label) {
+  const std::size_t row_elems = sz(heads, k_dim);
+  const std::size_t active_elems = sz(active_rows, row_elems);
+  const std::size_t total_elems = sz(rows, row_elems);
+  require(got.size() == total_elems && full.size() == total_elems, label + ": size mismatch");
+  std::vector<__nv_bfloat16> got_head(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(active_elems));
+  std::vector<__nv_bfloat16> full_head(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(active_elems));
+  const Metrics m = compare_bf16_pair(got_head, full_head);
+  if (require_bit_exact) {
+    require(m.max_abs == 0.0, label + ": expected bit-exact active rows, max_abs=" + std::to_string(m.max_abs));
+  } else {
+    require(m.rel_l2 <= max_rel_l2 && m.cos_sim >= min_cos,
+            label + ": rel_l2=" + std::to_string(m.rel_l2) + " cos=" + std::to_string(m.cos_sim));
+  }
+  for (std::size_t i = active_elems; i < total_elems; ++i) {
+    require(std::isnan(bf16::to_f32(got[i])),
+            label + ": inactive tail row written at elem " + std::to_string(i));
+  }
+}
+
+void test_gqa_spark_active_queries(Rng& rng, cudaStream_t stream) {
+  constexpr int k_heads = 64;
+  constexpr int k_kv_heads = 8;
+
+  const gpu::Facts facts = gpu::read(0);
+  const attn::Device dev = gpu::device(facts);
+  std::vector<attn::Path> paths = {attn::Path::mma_int8};
+  if (facts.has_fp8) paths.push_back(attn::Path::mma_fp8);
+
+  auto fill_qkv = [&](int rows) {
+    std::vector<__nv_bfloat16> q_h(sz(rows, k_heads * k_dim));
+    std::vector<__nv_bfloat16> k_h(sz(rows, k_kv_heads * k_dim));
+    std::vector<__nv_bfloat16> v_h(sz(rows, k_kv_heads * k_dim));
+    for (int r = 0; r < rows; ++r) {
+      const double phase = 0.027 * double(r);
+      for (int h = 0; h < k_heads; ++h) {
+        const double hph = 0.19 * double(h);
+        for (int d = 0; d < k_dim; ++d) {
+          const double val = 0.60 * std::sin(phase + hph + 0.08 * double(d)) + 0.35 * rng.normal();
+          q_h[(sz(r, k_heads) + sz(h)) * k_dim + static_cast<std::size_t>(d)] =
+              bf16::from_f32<__nv_bfloat16>(float(val));
+        }
+      }
+      for (int kh = 0; kh < k_kv_heads; ++kh) {
+        const double kph = 0.37 * double(kh);
+        for (int d = 0; d < k_dim; ++d) {
+          const double kv = 0.90 + 0.60 * std::cos(phase + kph + 0.08 * double(d)) + 0.35 * rng.normal();
+          const double vv = -0.25 + 0.70 * std::sin(phase * 0.5 + kph + 0.11 * double(d)) + 0.25 * rng.normal();
+          k_h[(sz(r, k_kv_heads) + sz(kh)) * k_dim + static_cast<std::size_t>(d)] =
+              bf16::from_f32<__nv_bfloat16>(float(kv));
+          v_h[(sz(r, k_kv_heads) + sz(kh)) * k_dim + static_cast<std::size_t>(d)] =
+              bf16::from_f32<__nv_bfloat16>(float(vv));
+        }
+      }
+    }
+    return std::tuple{std::move(q_h), std::move(k_h), std::move(v_h)};
+  };
+
+  // Parity cases: active_queries > video_tokens (reuse/ref-cache), active_queries == video_tokens (dense_rows == 0),
+  // active_queries < video_tokens with non-identity permutation, and dense active_q_rows skip.
+  {
+    constexpr int rows = 1025;
+    constexpr int video_tokens = 512;
+    auto [q_h, k_h, v_h] = fill_qkv(rows);
+    std::vector<float> sinks_h(k_heads);
+    const float lse_est = std::log(float(rows));
+    for (int h = 0; h < k_heads; ++h) sinks_h[static_cast<std::size_t>(h)] = lse_est - 1.2f + 0.04f * float(h);
+
+    const std::vector<std::int32_t> id_perm_q = make_identity_perm(k_heads, video_tokens);
+    const std::vector<std::int32_t> id_perm_k = make_identity_perm(k_kv_heads, video_tokens);
+    const std::vector<std::int32_t> perm_q = make_permuted_rows(rng, k_heads, video_tokens);
+    const std::vector<std::int32_t> perm_k = make_permuted_rows(rng, k_kv_heads, video_tokens);
+
+    const DeviceArray<__nv_bfloat16> q_d(q_h), k_d(k_h), v_d(v_h);
+    const DeviceArray<float> sinks_d(sinks_h);
+    const DeviceArray<std::int32_t> id_pq_d(id_perm_q), id_pk_d(id_perm_k), pq_d(perm_q), pk_d(perm_k);
+    auto out_d = DeviceArray<__nv_bfloat16>::guarded(sz(rows, k_heads * k_dim), 4096);
+
+    const std::size_t ws_bytes = attn::workspace_bytes(attn::Path::mma_int8, rows, k_heads, rows, k_kv_heads);
+    auto ws_d = DeviceArray<std::byte>::uninit(ws_bytes);
+
+    for (attn::Path path : paths) {
+      attn::Args a{};
+      a.rows = rows;
+      a.heads = k_heads;
+      a.device = dev;
+      a.path = path;
+      a.workspace = ws_d.get();
+      a.workspace_bytes = ws_bytes;
+      a.out = out_d.get();
+      a.q = q_d.get();
+      a.k = k_d.get();
+      a.v = v_d.get();
+      a.kv_rows = rows;
+      a.kv_heads = k_kv_heads;
+      a.sinks = sinks_d.get();
+      a.center_v = false;
+
+      // 1. Spark full vs active_queries=640 (video+audio active, refs/text cached) and active_queries=512 (dense_rows=0).
+      const attn::Plan sp_full{.keys = attn::Keys::routed,
+                               .sparse_rows = video_tokens,
+                               .topk = 0.25f,
+                               .query_permutation = id_pq_d.get(),
+                               .key_permutation = id_pk_d.get(),
+                               .rows = {.active_rows = rows}};
+      out_d.poison_nan(stream);
+      attn::attend(a, sp_full, stream);
+      gpu::sync_download(stream);
+      out_d.check_guards("spark_active_full");
+      const std::vector<__nv_bfloat16> sp_full_h = out_d.download();
+
+      attn::Plan sp_mid = sp_full;
+      sp_mid.rows.active_rows = 640;
+      out_d.poison_nan(stream);
+      attn::attend(a, sp_mid, stream);
+      gpu::sync_download(stream);
+      out_d.check_guards("spark_active_640");
+      verify_active_prefix_and_poison_tail(out_d.download(), sp_full_h, 640, rows, k_heads, 2.0e-3, 0.99999, false,
+                                           "spark_active_640");
+
+      if (path == attn::Path::mma_int8) {
+        verify_graph_capture_parity(
+            stream, [&] { attn::attend(a, sp_mid, stream); }, out_d, [&] {
+              CUDA_CHECK(cudaMemsetAsync(out_d.get(), 0, sz(rows, k_heads * k_dim) * sizeof(__nv_bfloat16), stream));
+            });
+      }
+
+      attn::Plan sp_zero_dense = sp_full;
+      sp_zero_dense.rows.active_rows = video_tokens;
+      out_d.poison_nan(stream);
+      attn::attend(a, sp_zero_dense, stream);
+      gpu::sync_download(stream);
+      out_d.check_guards("spark_active_512");
+      verify_active_prefix_and_poison_tail(out_d.download(), sp_full_h, video_tokens, rows, k_heads, 0.0, 1.0, true,
+                                           "spark_active_512");
+
+      // 2. Spark non-identity permutation with active_queries < video_tokens (matches zeroed-tail Q contract).
+      {
+        std::vector<__nv_bfloat16> q_zero_h = q_h;
+        const __nv_bfloat16 zero_bf16 = bf16::from_f32<__nv_bfloat16>(0.0f);
+        for (std::size_t i = sz(256, k_heads * k_dim); i < q_zero_h.size(); ++i) q_zero_h[i] = zero_bf16;
+        const DeviceArray<__nv_bfloat16> q_zero_d(q_zero_h);
+        attn::Args a_zero = a;
+        a_zero.q = q_zero_d.get();
+        const attn::Plan sp_perm_full{.keys = attn::Keys::routed,
+                                      .sparse_rows = video_tokens,
+                                      .topk = 0.25f,
+                                      .query_permutation = pq_d.get(),
+                                      .key_permutation = pk_d.get(),
+                                      .rows = {.active_rows = rows}};
+        out_d.poison_nan(stream);
+        attn::attend(a_zero, sp_perm_full, stream);
+        gpu::sync_download(stream);
+        const std::vector<__nv_bfloat16> sp_perm_full_h = out_d.download();
+
+        attn::Plan sp_perm_sub = sp_perm_full;
+        sp_perm_sub.rows.active_rows = 256;
+        out_d.poison_nan(stream);
+        attn::attend(a, sp_perm_sub, stream);
+        gpu::sync_download(stream);
+        out_d.check_guards("spark_active_perm_256");
+        verify_active_prefix_and_poison_tail(out_d.download(), sp_perm_full_h, 256, rows, k_heads, 0.0, 1.0, true,
+                                             "spark_active_perm_256");
+      }
+
+      // 3. Non-multiple-of-64 video_tokens (500 = 7*64 + 52) with active_rows=500 and active_rows=450.
+      {
+        constexpr int odd_video = 500;
+        const std::vector<std::int32_t> odd_pq_h = make_identity_perm(k_heads, odd_video);
+        const std::vector<std::int32_t> odd_pk_h = make_identity_perm(k_kv_heads, odd_video);
+        const DeviceArray<std::int32_t> odd_pq_d(odd_pq_h), odd_pk_d(odd_pk_h);
+        const attn::Plan odd_full{.keys = attn::Keys::routed,
+                                  .sparse_rows = odd_video,
+                                  .topk = 0.25f,
+                                  .query_permutation = odd_pq_d.get(),
+                                  .key_permutation = odd_pk_d.get(),
+                                  .rows = {.active_rows = rows}};
+        out_d.poison_nan(stream);
+        attn::attend(a, odd_full, stream);
+        gpu::sync_download(stream);
+        const std::vector<__nv_bfloat16> odd_full_h = out_d.download();
+
+        attn::Plan odd_500 = odd_full;
+        odd_500.rows.active_rows = odd_video;
+        out_d.poison_nan(stream);
+        attn::attend(a, odd_500, stream);
+        gpu::sync_download(stream);
+        out_d.check_guards("spark_active_odd_500");
+        verify_active_prefix_and_poison_tail(out_d.download(), odd_full_h, odd_video, rows, k_heads, 5.0e-3, 0.99999,
+                                             false, "spark_active_odd_500");
+
+        std::vector<__nv_bfloat16> q_z450_h = q_h;
+        const __nv_bfloat16 zero_bf16 = bf16::from_f32<__nv_bfloat16>(0.0f);
+        for (std::size_t i = sz(450, k_heads * k_dim); i < q_z450_h.size(); ++i) q_z450_h[i] = zero_bf16;
+        const DeviceArray<__nv_bfloat16> q_z450_d(q_z450_h);
+        attn::Args a_z450 = a;
+        a_z450.q = q_z450_d.get();
+        out_d.poison_nan(stream);
+        attn::attend(a_z450, odd_full, stream);
+        gpu::sync_download(stream);
+        const std::vector<__nv_bfloat16> odd_z450_h = out_d.download();
+
+        attn::Plan odd_450 = odd_full;
+        odd_450.rows.active_rows = 450;
+        out_d.poison_nan(stream);
+        attn::attend(a, odd_450, stream);
+        gpu::sync_download(stream);
+        out_d.check_guards("spark_active_odd_450");
+        verify_active_prefix_and_poison_tail(out_d.download(), odd_z450_h, 450, rows, k_heads, 5.0e-3, 0.99999, false,
+                                             "spark_active_odd_450");
+      }
+
+      // 4. Dense GQA active_dense_rows launch bound parity + poison tail check.
+      const attn::Plan dn_full{.keys = attn::Keys::all, .rows = {.active_rows = rows}};
+      out_d.poison_nan(stream);
+      attn::attend(a, dn_full, stream);
+      gpu::sync_download(stream);
+      const std::vector<__nv_bfloat16> dn_full_h = out_d.download();
+
+      const attn::Plan dn_sub{.keys = attn::Keys::all, .rows = {.active_rows = 320}};
+      out_d.poison_nan(stream);
+      attn::attend(a, dn_sub, stream);
+      gpu::sync_download(stream);
+      out_d.check_guards("dense_active_320");
+      verify_active_prefix_and_poison_tail(out_d.download(), dn_full_h, 320, rows, k_heads, 0.0, 1.0, true,
+                                           "dense_active_320");
+    }
+    std::printf("active_queries parity (Spark 640/512/perm256/odd500+450 + Dense 320 + Graph): PASS\n");
+  }
+
+  // Measurable speedup check when active_queries << rows (simulating MAGI-2 --spark on --reuse/--ref-cache on).
+  {
+    constexpr int rows = 8192;
+    constexpr int video_tokens = 2048;
+    constexpr int active_queries = 2304;
+    const attn::Path path = facts.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8;
+    auto [q_h, k_h, v_h] = fill_qkv(rows);
+    const std::vector<float> sinks_h(k_heads, 1.0f);
+    const std::vector<std::int32_t> id_pq = make_identity_perm(k_heads, video_tokens);
+    const std::vector<std::int32_t> id_pk = make_identity_perm(k_kv_heads, video_tokens);
+
+    const DeviceArray<__nv_bfloat16> q_d(q_h), k_d(k_h), v_d(v_h);
+    const DeviceArray<float> sinks_d(sinks_h);
+    const DeviceArray<std::int32_t> pq_d(id_pq), pk_d(id_pk);
+    auto out_d = DeviceArray<__nv_bfloat16>::uninit(sz(rows, k_heads * k_dim));
+    const std::size_t ws_bytes = attn::spark_bytes(rows, k_heads, k_kv_heads);
+    auto ws_d = DeviceArray<std::byte>::uninit(ws_bytes);
+
+    attn::Args a{};
+    a.rows = rows;
+    a.heads = k_heads;
+    a.device = dev;
+    a.path = path;
+    a.workspace = ws_d.get();
+    a.workspace_bytes = ws_bytes;
+    a.out = out_d.get();
+    a.q = q_d.get();
+    a.k = k_d.get();
+    a.v = v_d.get();
+    a.kv_rows = rows;
+    a.kv_heads = k_kv_heads;
+    a.sinks = sinks_d.get();
+
+    const attn::Plan p_full{.keys = attn::Keys::routed,
+                            .sparse_rows = video_tokens,
+                            .topk = 0.25f,
+                            .query_permutation = pq_d.get(),
+                            .key_permutation = pk_d.get(),
+                            .rows = {.active_rows = rows}};
+    attn::Plan p_active = p_full;
+    p_active.rows.active_rows = active_queries;
+
+    auto ev0 = gpu::Event::create(0);
+    auto ev1 = gpu::Event::create(0);
+    auto bench_us = [&](const attn::Plan& p) {
+      for (int w = 0; w < 2; ++w) attn::attend(a, p, stream);
+      gpu::sync_download(stream);
+      constexpr int k_iters = 5;
+      return event_elapsed_us(ev0, ev1, stream, [&] {
+               for (int i = 0; i < k_iters; ++i) attn::attend(a, p, stream);
+             }) /
+             float(k_iters);
+    };
+    const float full_ms = bench_us(p_full) * 1e-3f;
+    const float active_ms = bench_us(p_active) * 1e-3f;
+    const float speedup = full_ms / std::max(active_ms, 1e-6f);
+    std::printf("spark active_queries speedup (S=%d video=%d active=%d): full=%.2f ms active=%.2f ms (%.2fx)\n",
+                rows, video_tokens, active_queries, full_ms, active_ms, speedup);
+    require(active_ms < full_ms * 0.70f,
+            "spark active_queries tail-row skip must measurably speed up execution");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -742,6 +1038,7 @@ int main() {
     {
       VramScope vram;
       test_gqa_spark_oracles(rng, ctx.stream.get());
+      test_gqa_spark_active_queries(rng, ctx.stream.get());
       ctx.sync();
       vram.check_clean("magi2_spark_gqa_oracle");
     }

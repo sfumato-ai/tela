@@ -43,7 +43,7 @@ struct ExactParams {
   __nv_bfloat16* out;
   __half* split_o;
   float2* split_ml;
-  int video_tokens, queries, rows, heads, kv_heads, group, out_heads, tiles, padded, sink_first, dense_rows, splits;
+  int video_tokens, queries, rows, active_rows, heads, kv_heads, group, out_heads, tiles, padded, sink_first, dense_rows, splits;
   float pv_tau;
 };
 
@@ -352,7 +352,7 @@ __device__ __forceinline__ void tile_softmax_pv_int8(const float (&p)[k_score_ti
 __device__ __forceinline__ void load_q_frags(const ExactParams& pm, int h, int q_row0, int lane,
                                              uint32_t (&qa)[k_chunks][4], float (&qsc)[2]) {
   const int qd = lane & 3;
-  const int r0 = min(q_row0, pm.rows - 1), r1 = min(q_row0 + 8, pm.rows - 1);
+  const int r0 = min(q_row0, pm.active_rows - 1), r1 = min(q_row0 + 8, pm.active_rows - 1);
   const std::int8_t* p0 = pm.q + (std::size_t(h) * pm.rows + r0) * head_dim + qd * 4;
   const std::int8_t* p1 = pm.q + (std::size_t(h) * pm.rows + r1) * head_dim + qd * 4;
 #pragma unroll
@@ -390,18 +390,20 @@ __device__ __forceinline__ void store_epilogue(const ExactParams& pm, int h, int
   float inv1 = v_rescale / fmaxf(l_r[1], 1e-30f);
   if (pm.q_sink != nullptr) {
     constexpr float lse_bias = use_fp8 ? 8.0f : 7.99435344f;
-    if (q_row0 < pm.rows) {
+    if (q_row0 < pm.active_rows) {
       const float lse0 = ref_m[0] + log2f(fmaxf(l_r[0], 1e-30f)) - lse_bias;
       inv0 *= sink_sigmoid_log2(lse0, pm.q_sink[std::size_t(h) * pm.rows + q_row0]);
     }
-    if (q_row0 + 8 < pm.rows) {
+    if (q_row0 + 8 < pm.active_rows) {
       const float lse1 = ref_m[1] + log2f(fmaxf(l_r[1], 1e-30f)) - lse_bias;
       inv1 *= sink_sigmoid_log2(lse1, pm.q_sink[std::size_t(h) * pm.rows + (q_row0 + 8)]);
     }
   }
-  const int r0_e = q_row0 < pm.rows ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
-  const int r1_e =
-      q_row0 + 8 < pm.rows ? map_row(q_row0 + 8, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
+  const int r0_e =
+      q_row0 < pm.active_rows ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
+  const int r1_e = q_row0 + 8 < pm.active_rows
+                       ? map_row(q_row0 + 8, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h)
+                       : pm.queries;
   __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.out_heads + h) * head_dim : nullptr;
   __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.out_heads + h) * head_dim : nullptr;
   const float* vs_h = pm.v_scale + kv_h * head_dim;
@@ -509,10 +511,13 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
     bool any_active = false;
     for (int t = tid; t < d_warps * 16; t += d_threads) {
       const int r = block_row0 + t;
-      if (r < pm.rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
+      if (r < pm.active_rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
         any_active = true;
     }
-    if (!__syncthreads_or(any_active)) return;
+    if (!__syncthreads_or(any_active)) {
+      tela::kernels::pdl_launch_dependents();
+      return;
+    }
   }
 
   __shared__ int kb_range[2];
@@ -604,10 +609,13 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_int8_kernel(const
     bool any_active = false;
     for (int t = tid; t < d_warps * 16; t += d_threads) {
       const int r = block_row0 + t;
-      if (r < pm.rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
+      if (r < pm.active_rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
         any_active = true;
     }
-    if (!__syncthreads_or(any_active)) return;
+    if (!__syncthreads_or(any_active)) {
+      tela::kernels::pdl_launch_dependents();
+      return;
+    }
   }
 
   const int kb_begin = IsSplit ? (int(blockIdx.z) * pm.tiles) / pm.splits : 0;
@@ -683,10 +691,13 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
     bool any_active = false;
     for (int t = tid; t < tile; t += threads) {
       const int r = q_block * tile + t;
-      if (r < pm.rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
+      if (r < pm.active_rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
         any_active = true;
     }
-    if (!__syncthreads_or(any_active)) return;
+    if (!__syncthreads_or(any_active)) {
+      tela::kernels::pdl_launch_dependents();
+      return;
+    }
   }
 
   constexpr int stage_kv = 2 * tile_bytes;
@@ -818,10 +829,13 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
     bool any_active = false;
     for (int t = tid; t < tile; t += threads) {
       const int r = q_block * tile + t;
-      if (r < pm.rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
+      if (r < pm.active_rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
         any_active = true;
     }
-    if (!__syncthreads_or(any_active)) return;
+    if (!__syncthreads_or(any_active)) {
+      tela::kernels::pdl_launch_dependents();
+      return;
+    }
   }
 
   constexpr int stage_bytes = 2 * tile_bytes + tile * 8;
@@ -944,7 +958,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
       }
     }
   }
-  const int dense_rows = dims.rows - dims.sink_first * tile;
+  const int dense_rows = std::max(0, pm.active_rows - dims.sink_first * tile);
   if (dense_rows > 0) {
     const int sms = ptx::device_sm_count();
     const std::size_t per_split_o = std::size_t(dims.heads) * dense_rows * head_dim * sizeof(__half);
@@ -1044,10 +1058,12 @@ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const st
     return;
   }
   const bool use_fp8 = (path == Path::mma_fp8) && ptx::device_has_fp8();
+  const int active_end = active_row_limit(dims, order);
   const ExactParams pm{b.q, b.q_scale, has_sinks ? b.q_sink : nullptr, b.k, b.k_scale, b.v_t, b.v_scale, b.keys,
                        b.key_count, b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
-                       out, nullptr, nullptr, dims.video_tokens, dims.queries, dims.rows, dims.heads, kv_heads,
-                       dims.heads / kv_heads, eff_out_heads, dims.tiles, dims.padded, dims.sink_first, 0, 1, k_pv_tau};
+                       out, nullptr, nullptr, dims.video_tokens, dims.queries, dims.rows, active_end, dims.heads,
+                       kv_heads, dims.heads / kv_heads, eff_out_heads, dims.tiles, dims.padded, dims.sink_first, 0, 1,
+                       k_pv_tau};
   if (use_fp8) dispatch<true>(dims, b, pm, v_already_fp8, stream);
   else dispatch<false>(dims, b, pm, false, stream);
 }

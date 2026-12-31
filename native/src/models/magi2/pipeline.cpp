@@ -125,6 +125,7 @@ engine::ModelSpec make_model_spec(const Config& cfg) noexcept {
   s.spatial_multiple = k_vae_spatial_stride;
   s.latent_channels = cfg.video_in_channels;
   s.default_fps = 25.0f;
+  s.guide_target_fps = 0.f;
   s.supports_video = true;
   s.supports_audio = true;
   s.requires_prompt = true;
@@ -569,6 +570,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     if (!dit_.is_loaded()) return st;
     const PieceSummary ps = dit_.weights().summary();
     st.host_resident_bytes = ps.tier1_bytes;
+    if (const PinnedUploader* up = dit_.weights().uploader()) st.host_resident_bytes += up->pinned_bytes();
     if (plan_resources_.cache) st.host_resident_bytes += plan_resources_.cache->host_bytes();
     st.spill_bytes = ps.tier2_bytes;
     if (ps.tier1_partial_pin) st.degraded_reason = "magi2_tier1_partial_pin";
