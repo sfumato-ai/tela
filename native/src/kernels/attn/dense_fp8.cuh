@@ -34,6 +34,11 @@ struct DenseParams {
   tela::kernels::FastDiv q_blocks_div;
 };
 
+constexpr int active_dense_rows(const DenseParams& p) noexcept {
+  return (p.order == nullptr && p.ops.q == nullptr && p.src.queries > 0 && p.src.queries < p.rows) ? p.src.queries
+                                                                                                   : p.rows;
+}
+
 struct PvFp8 {
   static constexpr int v_bytes = tile * head_dim;
   static constexpr int f16_flush_tiles = 4;

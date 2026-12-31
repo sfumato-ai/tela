@@ -157,8 +157,28 @@ __global__ void fill_identity_i32_kernel(std::int32_t* dst, int heads, int len) 
     dst[i] = static_cast<std::int32_t>(i % std::size_t(len));
 }
 
+__global__ void fill_varied_bf16_kernel(__nv_bfloat16* dst, std::size_t n, std::uint32_t seed) {
+  const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
+  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+    std::uint32_t x = static_cast<std::uint32_t>(i) ^ seed;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    const float v = (float(int(x & 1023u) - 512) * (1.0f / 512.0f));
+    dst[i] = __float2bfloat16_rn(v);
+  }
+}
+
 void fill_bf16(void* p, std::size_t n, float base, cudaStream_t s) {
   if (n) { fill_small_kernel<<<512, 256, 0, s>>>(static_cast<__nv_bfloat16*>(p), n, base); CUDA_CHECK(cudaGetLastError()); }
+}
+void fill_varied_bf16(void* p, std::size_t n, std::uint32_t seed, cudaStream_t s) {
+  if (n) {
+    fill_varied_bf16_kernel<<<512, 256, 0, s>>>(static_cast<__nv_bfloat16*>(p), n, seed);
+    CUDA_CHECK(cudaGetLastError());
+  }
 }
 void fill_f16(void* p, std::size_t n, float base, cudaStream_t s) {
   if (n) { fill_small_kernel<<<512, 256, 0, s>>>(static_cast<__half*>(p), n, base); CUDA_CHECK(cudaGetLastError()); }
@@ -1330,6 +1350,97 @@ void measure_dit_attn(BenchCtx& ctx, const ShapeCase& sc) {
   }
 }
 
+void measure_magi2_gqa_attn(BenchCtx& ctx) {
+  const attn::Device dev_info{ctx.ceil.sms, ctx.ceil.smem_optin_bytes, ctx.ceil.l2_bytes};
+  const attn::Path dense_path = ctx.has_fp8 ? attn::Path::mma_fp8 : attn::Path::mma_int8;
+  const char* dense_name = ctx.has_fp8 ? "attn::dense_gqa<PvFp8>" : "attn::dense_gqa<PvInt8>";
+  constexpr int k_rows = 61773;
+  constexpr int k_heads = 64;
+  constexpr int k_kv_heads = 8;
+  constexpr int k_hd = attn::head_dim;
+  constexpr int k_video_tokens = 40000;
+  constexpr int k_active_queries = 45000;
+  const std::string shape = "magi2:61773,H64:8,D128";
+  const std::string spark_full_shape = "magi2:61773,q=61773,H64:8,D128";
+  const std::string spark_act_shape = "magi2:61773,q=45000,H64:8,D128";
+
+  const bool want_dense = ctx.want(dense_name, shape);
+  const bool want_spark_full = ctx.want("spark::gqa_full", spark_full_shape);
+  const bool want_spark_act = ctx.want("spark::gqa_active_q", spark_act_shape);
+  if (!want_dense && !want_spark_full && !want_spark_act) return;
+
+  const std::size_t q_b = align256(std::size_t(k_rows) * k_heads * k_hd * sizeof(__nv_bfloat16));
+  const std::size_t kv_b = align256(std::size_t(k_rows) * k_kv_heads * k_hd * sizeof(__nv_bfloat16));
+  const std::size_t out_b = q_b;
+  const std::size_t sink_b = align256(std::size_t(k_heads) * sizeof(float));
+  DevMem d_q(q_b), d_k(kv_b), d_v(kv_b), d_out(out_b), d_sinks(sink_b);
+  fill_varied_bf16(d_q.ptr, std::size_t(k_rows) * k_heads * k_hd, 0x1111u, ctx.stream);
+  fill_varied_bf16(d_k.ptr, std::size_t(k_rows) * k_kv_heads * k_hd, 0x2222u, ctx.stream);
+  fill_varied_bf16(d_v.ptr, std::size_t(k_rows) * k_kv_heads * k_hd, 0x3333u, ctx.stream);
+  fill_f32(d_sinks.ptr, k_heads, 0.5f, ctx.stream);
+
+  const attn::Source src{
+      .q = d_q.as<__nv_bfloat16>(),
+      .k = d_k.as<__nv_bfloat16>(),
+      .v = d_v.as<__nv_bfloat16>(),
+      .row_stride = 1LL * k_heads * k_hd,
+      .head_stride = k_hd,
+      .input = attn::Input::normed,
+      .queries = k_rows,
+      .kv_row_stride = 1LL * k_kv_heads * k_hd,
+  };
+
+  if (want_dense) {
+    const std::size_t ws_b = align256(attn::dense_bytes(dense_path, k_rows, k_kv_heads));
+    DevMem d_ws(ws_b);
+    const attn::DenseOperands ops = attn::carve_dense(dense_path, d_ws.ptr, k_rows, k_kv_heads);
+    attn::prepare_dense(dense_path, src, nullptr, k_rows, k_kv_heads, ops, ctx.stream, false);
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+    const attn::Shape sh = attn::pick_shape(dense_path, dev_info);
+    auto t = measure_kernel_3way(1, ctx.stream, [&](int, cudaStream_t s) {
+      attn::run_dense(dense_path, src, nullptr, k_rows, k_heads, ops, sh, d_out.as<__nv_bfloat16>(), s, 0, k_rows,
+                      k_kv_heads, d_sinks.as<float>(), false);
+    });
+    ctx.record_tc("ATTN", dense_name, shape, 4.0 * double(k_heads) * double(k_rows) * double(k_rows) * double(k_hd), t,
+                  ctx.attn_tc_lbl, ctx.attn_tc_ref);
+  }
+
+  if (want_spark_full || want_spark_act) {
+    const std::size_t ws_b = align256(attn::spark_bytes(k_rows, k_heads, k_kv_heads));
+    const std::size_t perm_b = align256(std::size_t(k_heads) * k_video_tokens * sizeof(std::int32_t));
+    DevMem d_ws(ws_b), d_perm(perm_b);
+    fill_identity_i32(d_perm.as<std::int32_t>(), k_heads, k_video_tokens, ctx.stream);
+    const attn::SparkArgs sa{
+        .rows = k_rows,
+        .heads = k_heads,
+        .video_tokens = k_video_tokens,
+        .topk = 0.25f,
+        .query_permutation = d_perm.as<std::int32_t>(),
+        .key_permutation = d_perm.as<std::int32_t>(),
+        .kv_heads = k_kv_heads,
+        .sinks = d_sinks.as<float>(),
+    };
+    if (want_spark_full) {
+      attn::Source src_full = src;
+      src_full.queries = k_rows;
+      auto t = measure_kernel_3way(1, ctx.stream, [&](int, cudaStream_t s) {
+        attn::spark::run_spark_ordered(src_full, sa, nullptr, d_ws.ptr, d_out.as<__nv_bfloat16>(), dense_path, s);
+      });
+      const double approx_ops = 4.0 * double(k_heads) * double(k_rows) * double(k_rows) * 0.25 * double(k_hd);
+      ctx.record_tc("ATTN", "spark::gqa_full", spark_full_shape, approx_ops, t, ctx.attn_tc_lbl, ctx.attn_tc_ref);
+    }
+    if (want_spark_act) {
+      attn::Source src_act = src;
+      src_act.queries = k_active_queries;
+      auto t = measure_kernel_3way(1, ctx.stream, [&](int, cudaStream_t s) {
+        attn::spark::run_spark_ordered(src_act, sa, nullptr, d_ws.ptr, d_out.as<__nv_bfloat16>(), dense_path, s);
+      });
+      const double approx_ops = 4.0 * double(k_heads) * double(k_active_queries) * double(k_rows) * 0.25 * double(k_hd);
+      ctx.record_tc("ATTN", "spark::gqa_active_q", spark_act_shape, approx_ops, t, ctx.attn_tc_lbl, ctx.attn_tc_ref);
+    }
+  }
+}
+
 void measure_vae_attn(BenchCtx& ctx) {
   if (ctx.want("vid_vae::dec_attend_quant")) {
     const int B = k_vid_vae_b, S = k_vid_vae_s, rows = B * S, s_stride = int(align256(rows));
@@ -1479,6 +1590,7 @@ int main(int argc, char** argv) {
     for (const ShapeCase& sc : k_canonical_m) measure_dit_gemm(ctx, sc);
     measure_vae_gemm(ctx);
     for (const ShapeCase& sc : k_canonical_m) measure_dit_attn(ctx, sc);
+    measure_magi2_gqa_attn(ctx);
     measure_vae_attn(ctx);
 
     print_section_table("Section 2A — Memory-Bound Kernels (Cold-L2 CUDA Graph, Bar >=95% HBM_COPY)", ctx.rows, "HBM",

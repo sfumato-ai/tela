@@ -161,7 +161,7 @@ bool try_launch_dense_fp8_tma_120a(DenseParams p, cudaStream_t stream) {
 
   constexpr int bytes = SmemTmaFp8::total_bytes;
   ptx::configure_smem<attend_dense_fp8_tma_120a>(bytes);
-  p.q_blocks = div_up(p.rows, k_tma_block_rows);
+  p.q_blocks = div_up(active_dense_rows(p), k_tma_block_rows);
   p.total_tiles = p.q_blocks * p.heads;
   p.q_blocks_div = tela::kernels::FastDiv::make(std::uint32_t(p.q_blocks));
   if (p.total_tiles <= 0) return true;

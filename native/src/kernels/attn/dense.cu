@@ -541,7 +541,7 @@ void launch(Params p, bool allow_tma, cudaStream_t stream) {
   (void)allow_tma;
   constexpr int bytes = Smem<Pv, stages>::total_bytes;
   configure_smem<attend_dense<Pv, warps, stages>>(bytes);
-  p.q_blocks = div_up(p.rows, warps * 16);
+  p.q_blocks = div_up(detail::active_dense_rows(p), warps * 16);
   p.total_tiles = p.q_blocks * p.heads;
   p.q_blocks_div = tela::kernels::FastDiv::make(std::uint32_t(p.q_blocks));
   if (p.total_tiles <= 0) return;

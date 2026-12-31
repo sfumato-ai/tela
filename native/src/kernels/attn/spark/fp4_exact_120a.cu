@@ -1337,7 +1337,7 @@ __global__ void __launch_bounds__(k_gather_threads)
 template <Fp4PvMode PvMode>
 void launch_exact_fp4(const Dims& dims, const ExactFp4Params& pm, cudaStream_t stream) {
   using T = SparkFp4Traits<PvMode>;
-  const int dense_rows = dims.rows - dims.sink_first * tile;
+  const int dense_rows = std::max(0, active_row_limit(dims, pm.order) - dims.sink_first * tile);
   if (dense_rows > 0) {
     const int sms = ptx::device_sm_count();
     constexpr int mb4 = 3;
