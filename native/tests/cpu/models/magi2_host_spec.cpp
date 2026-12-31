@@ -2349,6 +2349,19 @@ void test_resume_validation_and_hessian_dir_guard(const fs::path& dir) {
                    "mismatched sigma_v vs active schedule must fail");
   }
   {
+    const m2::ResumeExpectation def{};
+    check::require(def.vid_channels == 0 && def.aud_channels == 0,
+                   "ResumeExpectation must not hardcode default video/audio channel counts");
+    m2::ResumeExpectation e = exp;
+    e.vid_channels = 0;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),
+                   "vid_channels == 0 must fail closed");
+    m2::ResumeExpectation ea = exp;
+    ea.aud_channels = 0;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, ea); }).empty(),
+                   "aud_channels == 0 with n_audio > 0 must fail closed");
+  }
+  {
     m2::ResumeExpectation e = exp;
     e.expected_audio_ts[1] = 0.8f;
     check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, e); }).empty(),

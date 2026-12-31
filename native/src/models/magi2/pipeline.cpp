@@ -1362,8 +1362,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     const int qkv_chunk_rows = resolve_qkv_chunk_rows(extras_.attention, 0);
     const int reuse_tail_rows =
         (want_reuse && (n_ref_video > 0 || n_ref_audio > 0)) ? ((total_rows - active_rows) + n_audio) : 0;
-    const std::size_t work_headroom =
-        (std::size_t(512) << 20) + (capture_hessians_.empty() ? 0u : (std::size_t(160) << 20));
+    const std::size_t hessian_vram = capture_hessians_.empty() ? 0u : HessianCapture::required_vram_bytes(cfg_);
     for (int attempt = 0; attempt < 2; ++attempt) {
       std::size_t delta_need =
           dit_.workspace_growth_bytes(total_rows, total_rows, sizes, want_spark, reuse_tail_rows, qkv_chunk_rows);
@@ -1372,11 +1371,12 @@ class Magi2Pipeline final : public engine::Pipeline {
                                                                       mperm_uncond.sizes, want_spark, 0,
                                                                       qkv_chunk_rows));
       }
-      if (delta_need == 0u && capture_hessians_.empty()) break;
+      if (delta_need == 0u && hessian_vram == 0u) break;
       const auto vinfo = cuda::try_device_vram_info(device_);
       const std::size_t cur_w = dit_.weights().summary().vram_bytes;
       if (!vinfo.has_value() || cur_w == 0u) break;
-      const std::size_t required_free = checked::add(delta_need, work_headroom);
+      const std::size_t work_headroom = vram::safety_bytes(vinfo->total_bytes);
+      const std::size_t required_free = checked::add(checked::add(delta_need, hessian_vram), work_headroom);
       if (vinfo->free_bytes >= required_free) break;
       const std::size_t deficit = required_free - vinfo->free_bytes;
       const std::size_t target = (cur_w > deficit) ? (cur_w - deficit) : 0u;

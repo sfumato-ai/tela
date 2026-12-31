@@ -82,6 +82,8 @@ class Capture {
   Capture& operator=(const Capture&) = delete;
 
   std::size_t vram_bytes() const noexcept { return arena_.capacity(); }
+  static std::size_t required_vram_bytes(int max_dim, int small_dim,
+                                         int reservoir_tokens = k_default_reservoir_tokens);
   int layer_count() const noexcept { return static_cast<int>(cfg_.layers.size()); }
   int group_count() const noexcept { return static_cast<int>(cfg_.group_names.size()); }
   int max_dim() const noexcept { return max_dim_; }

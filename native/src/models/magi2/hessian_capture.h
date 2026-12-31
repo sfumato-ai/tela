@@ -38,6 +38,7 @@ class HessianCapture {
   void begin_step(int step);
   bool is_recording_active() const noexcept { return active_; }
   std::size_t vram_bytes() const noexcept;
+  static std::size_t required_vram_bytes(const Config& cfg);
 
   void record_qkv(int layer, const __nv_bfloat16* x_dev, int rows, int row_offset, const std::array<int, 3>& sizes,
                   cudaStream_t stream);

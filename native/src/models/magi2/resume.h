@@ -38,12 +38,12 @@ struct ResumeExpectation {
   float fps = 25.0f;
   int width = 0;
   int height = 0;
-  int vid_channels = 48;
+  int vid_channels = 0;
   int lat_t = 0;
   int lat_h = 0;
   int lat_w = 0;
   int n_audio = 0;
-  int aud_channels = 64;
+  int aud_channels = 0;
   std::vector<float> expected_video_ts;
   std::vector<float> expected_audio_ts;
 };

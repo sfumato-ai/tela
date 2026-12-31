@@ -1,6 +1,7 @@
 #include "models/magi2/hessian_capture.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/capacity_host.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
@@ -31,8 +32,41 @@ namespace fs = std::filesystem;
 namespace mh = tela::model::hessian;
 
 constexpr std::size_t k_blas_ws_bytes = std::size_t(16) << 20;
-constexpr std::size_t k_max_capture_vram_bytes = std::size_t(512) << 20;
 constexpr std::array<const char*, 2> k_av_group_names = {"video", "audio"};
+
+std::size_t dense_slot_group_floats(int dim) {
+  if (dim <= 0) return 0u;
+  const int blk = std::min(dim, k_convrot_hessian_block);
+  TELA_CHECK((dim % blk) == 0, "magi2 hessian: dense dim must be divisible by ConvRot block size");
+  const int nblk = dim / blk;
+  return static_cast<std::size_t>(nblk) * mh::upper_tri_elems(blk);
+}
+
+std::size_t max_dense_layer_tri_floats(const Config& mc) {
+  std::size_t max_layer_floats = 0u;
+  for (int l = 0; l < mc.num_layers; ++l) {
+    std::size_t cur = 2u * dense_slot_group_floats(mc.hidden) + 2u * dense_slot_group_floats(mc.q_dim());
+    if (!mc.is_moe_layer(l)) {
+      cur += 2u * dense_slot_group_floats(mc.hidden) + 2u * dense_slot_group_floats(mc.intermediate_size);
+    } else {
+      cur += 2u * dense_slot_group_floats(mc.hidden) + 2u * dense_slot_group_floats(mc.hidden) +
+             2u * dense_slot_group_floats(mc.shared_intermediate) + 2u * dense_slot_group_floats(mc.hidden) +
+             2u * dense_slot_group_floats(mc.modality_intermediate) +
+             2u * dense_slot_group_floats(mc.split_merge_intermediate);
+    }
+    max_layer_floats = std::max(max_layer_floats, cur);
+  }
+  return max_layer_floats;
+}
+
+std::size_t measure_work_arena_bytes(std::size_t layer_tri_floats) {
+  Bump measure = Bump::measure();
+  (void)measure.alloc<std::int32_t>(1u);
+  (void)measure.alloc<float>(static_cast<std::size_t>(k_convrot_hessian_block) * k_convrot_hessian_block);
+  (void)measure.alloc<std::byte>(k_blas_ws_bytes);
+  if (layer_tri_floats > 0u) (void)measure.alloc<float>(layer_tri_floats);
+  return measure.bytes();
+}
 
 void merge_and_write_htri(const fs::path& dst, int count, std::size_t tri_len,
                           std::span<const float> new_sum_or_norm, bool new_is_normalized,
@@ -97,12 +131,31 @@ void merge_and_write_htri(const fs::path& dst, int count, std::size_t tri_len,
 
 }  // namespace
 
+std::size_t HessianCapture::required_vram_bytes(const Config& mc) {
+  validate(mc);
+  std::size_t total = measure_work_arena_bytes(max_dense_layer_tri_floats(mc));
+  if (mc.moe_experts > 0 && mc.moe_last_layer >= mc.moe_first_layer && mc.moe_heads > 0) {
+    const int d_head = mc.moe_d_head();
+    const int e_inter = mc.expert_intermediate;
+    const int max_dim = std::max(d_head, e_inter);
+    const int small_dim = (d_head != e_inter) ? std::min(d_head, e_inter) : 0;
+    total += mh::Capture::required_vram_bytes(max_dim, small_dim, 0);
+  }
+  return total;
+}
+
 HessianCapture::HessianCapture(const HessianCaptureConfig& cfg) : cfg_(cfg) {
   const gpu::DeviceGuard dg(cfg_.device);
   validate(cfg_.model_cfg);
   validate_hessian_output_dir(cfg_.out_dir, cfg_.checkpoint_hash);
 
   const Config& mc = cfg_.model_cfg;
+  const std::size_t need_vram = required_vram_bytes(mc);
+  if (const auto vinfo = cuda::try_device_vram_info(cfg_.device); vinfo.has_value()) {
+    TELA_CHECK(need_vram <= vinfo->free_bytes,
+               "magi2 hessian: capture requires " + std::to_string(need_vram >> 20) + " MiB VRAM, only " +
+                   std::to_string(vinfo->free_bytes >> 20) + " MiB free");
+  }
   layer_dense_.resize(static_cast<std::size_t>(mc.num_layers));
   std::size_t dense_disk_bytes = 0u;
   std::size_t max_layer_floats = 0u;
@@ -218,9 +271,6 @@ HessianCapture::HessianCapture(const HessianCaptureConfig& cfg) : cfg_(cfg) {
   }
 
   recorded_steps_.reserve(std::max<std::size_t>(cfg_.capture_steps.size(), 16u));
-
-  TELA_CHECK(vram_bytes() < k_max_capture_vram_bytes,
-             "magi2 hessian: capture VRAM overhead must remain strictly < 512 MiB");
 }
 
 HessianCapture::~HessianCapture() noexcept {

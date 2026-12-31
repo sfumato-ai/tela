@@ -314,6 +314,12 @@ ResumeState load_step_checkpoint(const fs::path& path, const ResumeExpectation& 
   if (path.empty()) {
     throw parse::ValidationError("resume: path must not be empty", "resume");
   }
+  if (expected.vid_channels <= 0) {
+    throw parse::ValidationError("resume: expected vid_channels must be positive", "resume");
+  }
+  if (expected.n_audio > 0 && expected.aud_channels <= 0) {
+    throw parse::ValidationError("resume: expected aud_channels must be positive when n_audio > 0", "resume");
+  }
   std::unique_ptr<Safetensors> st;
   try {
     st = std::make_unique<Safetensors>(path);

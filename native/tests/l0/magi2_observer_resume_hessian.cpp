@@ -797,7 +797,8 @@ void test_hessian_fp64_oracle_and_kill_proofs(const fs::path& dir, const gpu::Pr
                          .manifest_sha256 = "deadbeef",
                          .dataset_rev = std::string(k_calib_dataset_rev)};
       HessianCapture cap(hcfg);
-      require(cap.vram_bytes() < (std::size_t(512) << 20), "HessianCapture VRAM must stay strictly < 512 MiB");
+      require(cap.vram_bytes() == HessianCapture::required_vram_bytes(cfg),
+              "HessianCapture::required_vram_bytes must match live vram_bytes() exactly");
       cap.begin_step(0);
 
       stage.upload(d_qkv_buf, x_qkv.data(), qkv_b, stream);
@@ -1008,7 +1009,8 @@ void test_hessian_fp64_oracle_and_kill_proofs(const fs::path& dir, const gpu::Pr
                          .manifest_sha256 = "0123456789abcdef",
                          .dataset_rev = std::string(k_calib_dataset_rev)};
       HessianCapture hcap(ecfg);
-      require(hcap.vram_bytes() < (std::size_t(512) << 20), "E2E Hessian capture VRAM must be < 512 MiB");
+      require(hcap.vram_bytes() == HessianCapture::required_vram_bytes(h.cfg),
+              "E2E Hessian capture vram_bytes() must match required_vram_bytes() exactly");
       h.dit.set_hessian_capture(&hcap);
       h.stage.upload(h.d_vid, h.init_vid_h.data(), h.vid_elems * sizeof(float), stream);
       h.stage.upload(h.d_aud, h.init_aud_h.data(), h.aud_elems * sizeof(float), stream);

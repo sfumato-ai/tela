@@ -279,6 +279,25 @@ int Capture::group_reservoir_cap(int group_idx) const noexcept {
   return cfg_.reservoir_tokens / ng + (group_idx < (cfg_.reservoir_tokens % ng) ? 1 : 0);
 }
 
+std::size_t Capture::required_vram_bytes(int max_dim, int small_dim, int reservoir_tokens) {
+  if (max_dim <= 0) return 0u;
+  const int eff_small = (small_dim > 0 && small_dim < max_dim) ? small_dim : 0;
+  const std::size_t stage_floats = k_stage_bytes / sizeof(float);
+  const int max_res_rows = std::max(reservoir_tokens, 1);
+  Bump measure = Bump::measure();
+  if (eff_small > 0) {
+    (void)measure.alloc<float>(static_cast<std::size_t>(eff_small) * static_cast<std::size_t>(eff_small));
+    (void)measure.alloc<float>(static_cast<std::size_t>(max_dim) * static_cast<std::size_t>(max_dim));
+  } else {
+    (void)measure.alloc<float>(static_cast<std::size_t>(max_dim) * static_cast<std::size_t>(max_dim));
+  }
+  (void)measure.alloc<float>(stage_floats);
+  (void)measure.alloc<double>(static_cast<std::size_t>(max_dim));
+  (void)measure.alloc<std::byte>(k_blas_ws_bytes);
+  (void)measure.alloc<int>(static_cast<std::size_t>(max_res_rows));
+  return measure.bytes();
+}
+
 void Capture::init() {
   if (cfg_.layers.empty()) throw std::invalid_argument("hessian::Capture: empty layer list");
   if (cfg_.out_dir.empty()) throw std::invalid_argument("hessian::Capture: empty out_dir");
