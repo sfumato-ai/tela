@@ -1029,19 +1029,23 @@ void test_audio_forced_dedup_and_clip_target_fps_host() {
 
     const check::ScratchDir tmp("route_contract_audio_dedup");
     const std::filesystem::path vid = tmp.dir / "guide.mp4";
-    {
-        std::ofstream f(vid);
-        f << "stub";
-    }
-    const std::filesystem::path alias = tmp.dir / "." / "guide.mp4";
+    write_bytes_file(vid, "stub");
+    const std::filesystem::path sub = tmp.dir / "sub";
+    std::filesystem::create_directories(sub);
+    const std::filesystem::path alias_dot = tmp.dir / "." / "guide.mp4";
+    const std::filesystem::path alias_parent = sub / ".." / "guide.mp4";
     std::vector<cli::GuideRef> guides = {{vid, 0.0, 0, false}};
     engine::Clip clip{};
     clip.audio = {0.1f, -0.1f, 0.2f, -0.2f};
     clip.audio_samples = 2;
     clip.audio_rate = 44100;
     std::vector<engine::Clip> clips = {clip};
-    require(cli::same_file_path(vid, alias), "same_file_path matches equivalent paths");
-    require(cli::find_matching_guide_audio(alias, guides, clips) == 0,
+    require(cli::same_file_path(vid, alias_dot), "same_file_path matches dot-segment alias");
+    require(cli::same_file_path(vid, alias_parent), "same_file_path matches parent-segment alias");
+    require(cli::same_file_path(std::filesystem::path("dir/./nonexistent.mp4"),
+                                std::filesystem::path("dir/nonexistent.mp4")),
+            "same_file_path normalizes non-existent lexical paths");
+    require(cli::find_matching_guide_audio(alias_parent, guides, clips) == 0,
             "find_matching_guide_audio aliases guide audio buffer");
 
     engine::ModelSpec h3{};
@@ -1071,10 +1075,11 @@ void test_audio_forced_dedup_and_clip_target_fps_host() {
 }  // namespace
 
 int main() {
-    test_full_route_contract();
-    test_legacy_render_enabled_delete_409_and_concurrent_idempotent_stop();
-    test_store_image_work_cap_evicts_and_never_starves_videos();
-    test_image_streaming_guards_disconnect_and_stalled_reader();
-    test_audio_forced_dedup_and_clip_target_fps_host();
-    return 0;
+    return check::run("serve_route_contract", [] {
+        test_audio_forced_dedup_and_clip_target_fps_host();
+        test_full_route_contract();
+        test_legacy_render_enabled_delete_409_and_concurrent_idempotent_stop();
+        test_store_image_work_cap_evicts_and_never_starves_videos();
+        test_image_streaming_guards_disconnect_and_stalled_reader();
+    });
 }

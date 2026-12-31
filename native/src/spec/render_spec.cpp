@@ -776,6 +776,10 @@ std::vector<engine::ClipScale> resolve_guide_scales(const RefBundle& refs, const
 bool same_file_path(const fs::path& a, const fs::path& b) noexcept {
   if (a.empty() || b.empty()) return false;
   if (a == b) return true;
+  try {
+    if (a.lexically_normal() == b.lexically_normal()) return true;
+  } catch (...) {
+  }
   std::error_code ec;
   return fs::equivalent(a, b, ec) && !ec;
 }
