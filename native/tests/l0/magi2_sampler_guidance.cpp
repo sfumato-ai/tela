@@ -144,7 +144,7 @@ void test_euler_parity_and_dual_shift_convergence() {
     require(rel_l2(got_v, x0_v_star) < 1e-4 && rel_l2(got_a, x0_a_star) < 1e-4, "euler convergence");
   }
 
-  for (model::Sampler sk : {model::Sampler::res_2s, model::Sampler::dpmpp_2m}) {
+  for (model::Sampler sk : {model::Sampler::res_2s, model::Sampler::dpmpp_2m, model::Sampler::unipc}) {
     std::vector<float> got_v, got_a;
     run_analytical(sk, got_v, got_a);
     require(rel_l2(got_v, x0_v_star) < 1e-4 && rel_l2(got_a, x0_a_star) < 1e-4,
@@ -155,7 +155,187 @@ void test_euler_parity_and_dual_shift_convergence() {
   vram.check_clean("euler_parity_and_dual_shift_convergence");
   cuda::memory_ledger().verify();
   require(cuda::memory_ledger().snapshot().healthy, "ledger healthy");
-  std::printf("  [PASS] euler parity <= 1e-5 + res_2s & dpmpp_2m dual-shift (7.0, 3.0) convergence < 1e-4\n");
+  std::printf("  [PASS] euler parity <= 1e-5 + res_2s, dpmpp_2m & unipc dual-shift (7.0, 3.0) convergence < 1e-4\n");
+}
+
+void test_unipc_dual_shift_time_varying_and_resume_guard() {
+  VramScope vram;
+  auto stream = gpu::Stream::create(true);
+
+  constexpr int k_vc = 48, k_ac = 64;
+  constexpr std::size_t k_vs = 32u, k_as = 24u;
+  constexpr std::size_t k_vn = std::size_t(k_vc) * k_vs;
+  constexpr std::size_t k_an = std::size_t(k_ac) * k_as;
+
+  const auto base_v = make_pattern(k_vn, 0.031f, 0.4f, 1.1f);
+  const auto amp_v = make_pattern(k_vn, 0.053f, -0.7f, 0.45f);
+  const auto base_a = make_pattern(k_an, 0.047f, -0.3f, 0.9f);
+  const auto amp_a = make_pattern(k_an, 0.061f, 0.8f, 0.4f);
+  const auto eps_v = make_pattern(k_vn, 0.071f, 1.2f, 1.0f);
+  const auto eps_a = make_pattern(k_an, 0.059f, -1.1f, 1.0f);
+
+  const m2::Schedule sched = m2::build_schedule(8, {}, 7.0f, 3.0f, 1.0f);
+
+  auto fp64_unipc_oracle = [](std::span<const float> sigmas, const std::vector<float>& x_init,
+                              const std::vector<float>& base, const std::vector<float>& amp) {
+    const std::size_t n = x_init.size();
+    const int steps = static_cast<int>(sigmas.size()) - 1;
+    std::vector<double> x(n), st_base(n), st_hist(n), st_clean(n), clean(n);
+    for (std::size_t i = 0; i < n; ++i) x[i] = double(x_init[i]);
+    bool has_state = false;
+    double st_weight = 0.0, st_corr = 0.0, st_h = 0.0;
+
+    for (int step = 0; step < steps; ++step) {
+      const double s = double(sigmas[static_cast<std::size_t>(step)]);
+      const double t = double(sigmas[static_cast<std::size_t>(step + 1)]);
+      const double sin_2s = std::sin(2.0 * s);
+      for (std::size_t i = 0; i < n; ++i) {
+        clean[i] = 0.25 * x[i] + double(base[i]) + double(amp[i]) * sin_2s;
+      }
+      if (t == 0.0) {
+        x = clean;
+        has_state = false;
+        continue;
+      }
+      if (has_state) {
+        for (std::size_t i = 0; i < n; ++i) {
+          x[i] = st_base[i] + st_weight * (st_hist[i] + st_corr * (clean[i] - st_clean[i]));
+        }
+      }
+      const double ratio = t / s;
+      const double weight = 1.0 - ratio;
+      std::vector<double> cur_base(n);
+      for (std::size_t i = 0; i < n; ++i) cur_base[i] = ratio * x[i] + weight * clean[i];
+      if (s == 1.0) {
+        x = cur_base;
+        has_state = false;
+        continue;
+      }
+      const double h = std::log(((1.0 - t) * s) / (t * (1.0 - s)));
+      double corr = 0.5;
+      std::vector<double> next_x = cur_base;
+      std::vector<double> next_hist(n, 0.0);
+      if (has_state) {
+        const double r = -st_h / h;
+        const double b = std::expm1(-h);
+        const double b1 = (b / (-h) - 1.0) / b;
+        const double b2 = (2.0 * (b / (-h) - 1.0) / (-h) - 1.0) / b;
+        const double a = (b2 - b1) / (r - 1.0);
+        corr = b1 - a;
+        for (std::size_t i = 0; i < n; ++i) {
+          const double slope = (st_clean[i] - clean[i]) / r;
+          next_x[i] = cur_base[i] + 0.5 * weight * slope;
+          next_hist[i] = a * slope;
+        }
+      }
+      has_state = true;
+      st_base = std::move(cur_base);
+      st_weight = weight;
+      st_hist = std::move(next_hist);
+      st_corr = corr;
+      st_clean = clean;
+      st_h = h;
+      x = std::move(next_x);
+    }
+    std::vector<float> out(n);
+    for (std::size_t i = 0; i < n; ++i) out[i] = static_cast<float>(x[i]);
+    return out;
+  };
+
+  auto run_gpu_unipc = [&](const m2::Schedule& sc, std::vector<float>& out_v, std::vector<float>& out_a) {
+    auto d_v = DeviceArray<float>::guarded(k_vn);
+    auto d_a = DeviceArray<float>::guarded(k_an);
+    auto d_base_v = DeviceArray<float>::guarded(k_vn);
+    auto d_amp_v = DeviceArray<float>::guarded(k_vn);
+    auto d_base_a = DeviceArray<float>::guarded(k_an);
+    auto d_amp_a = DeviceArray<float>::guarded(k_an);
+    d_v.upload(eps_v);
+    d_a.upload(eps_a);
+    d_base_v.upload(base_v);
+    d_amp_v.upload(amp_v);
+    d_base_a.upload(base_a);
+    d_amp_a.upload(amp_a);
+
+    Arena scratch;
+    m2::SamplingRequest req{};
+    req.d_vid = d_v.get();
+    req.d_aud = d_a.get();
+    req.vid_channels = k_vc;
+    req.vid_spatial = k_vs;
+    req.aud_channels = k_ac;
+    req.aud_spatial = k_as;
+    req.sched = sc;
+    req.sampler = model::Sampler::unipc;
+    req.video_shift = 7.0f;
+    req.audio_shift = 3.0f;
+
+    auto eval_fn = [&](const m2::VelocityEval& ev) {
+      const float inv_sv = 1.0f / ev.sigma_v;
+      const float inv_sa = 1.0f / ev.sigma_a;
+      const float sin_v = std::sin(2.0f * ev.sigma_v);
+      const float sin_a = std::sin(2.0f * ev.sigma_a);
+      CUDA_CHECK(cudaMemcpyAsync(ev.v_vid_out, ev.x_vid, k_vn * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+      model::steps::linear(ev.v_vid_out, d_base_v.get(), d_amp_v.get(), nullptr, nullptr, k_vn,
+                           {.c_x = 0.75f * inv_sv, .w0 = -inv_sv, .w1 = -inv_sv * sin_v}, stream);
+      CUDA_CHECK(cudaMemcpyAsync(ev.v_aud_out, ev.x_aud, k_an * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+      model::steps::linear(ev.v_aud_out, d_base_a.get(), d_amp_a.get(), nullptr, nullptr, k_an,
+                           {.c_x = 0.75f * inv_sa, .w0 = -inv_sa, .w1 = -inv_sa * sin_a}, stream);
+    };
+
+    m2::run_sampling_loop(req, scratch, eval_fn, nullptr, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    out_v = d_v.download();
+    out_a = d_a.download();
+    d_v.check_guards("unipc_d_v");
+    d_a.check_guards("unipc_d_a");
+  };
+
+  m2::Schedule sched_mid = sched;
+  sched_mid.video_ts.pop_back();
+  sched_mid.audio_ts.pop_back();
+
+  std::vector<float> got_mid_v, got_mid_a, got_fin_v, got_fin_a;
+  run_gpu_unipc(sched_mid, got_mid_v, got_mid_a);
+  run_gpu_unipc(sched, got_fin_v, got_fin_a);
+
+  const auto ref_mid_v = fp64_unipc_oracle(sched_mid.video_ts, eps_v, base_v, amp_v);
+  const auto ref_mid_a = fp64_unipc_oracle(sched_mid.audio_ts, eps_a, base_a, amp_a);
+  const auto ref_fin_v = fp64_unipc_oracle(sched.video_ts, eps_v, base_v, amp_v);
+  const auto ref_fin_a = fp64_unipc_oracle(sched.audio_ts, eps_a, base_a, amp_a);
+
+  const double r_mid_v = rel_l2(got_mid_v, ref_mid_v);
+  const double r_mid_a = rel_l2(got_mid_a, ref_mid_a);
+  const double r_fin_v = rel_l2(got_fin_v, ref_fin_v);
+  const double r_fin_a = rel_l2(got_fin_a, ref_fin_a);
+  require(r_mid_v < 1e-5 && r_mid_a < 1e-5 && r_fin_v < 1e-5 && r_fin_a < 1e-5,
+          "unipc GPU dual-shift time-varying parity failed: mid=(" + std::to_string(r_mid_v) + "," +
+              std::to_string(r_mid_a) + ") fin=(" + std::to_string(r_fin_v) + "," + std::to_string(r_fin_a) + ")");
+
+  {
+    auto d_v = DeviceArray<float>::guarded(k_vn);
+    auto d_a = DeviceArray<float>::guarded(k_an);
+    Arena scratch;
+    m2::SamplingRequest req{};
+    req.d_vid = d_v.get();
+    req.d_aud = d_a.get();
+    req.vid_channels = k_vc;
+    req.vid_spatial = k_vs;
+    req.aud_channels = k_ac;
+    req.aud_spatial = k_as;
+    req.sched = sched;
+    req.sampler = model::Sampler::unipc;
+    req.start_step = 1;
+    auto noop_eval = [](const m2::VelocityEval&) {};
+    const std::string err = check::error_of([&] { m2::run_sampling_loop(req, scratch, noop_eval, nullptr, stream); });
+    require(!err.empty(), "run_sampling_loop must throw on start_step=1 with Sampler::unipc");
+  }
+
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  vram.check_clean("unipc_dual_shift_time_varying_and_resume_guard");
+  cuda::memory_ledger().verify();
+  require(cuda::memory_ledger().snapshot().healthy, "ledger healthy");
+  std::printf("  [PASS] unipc GPU 8-step dual-shift (7.0, 3.0) time-varying oracle (rel_l2=%.2e/%.2e) + resume guard\n",
+              r_fin_v, r_fin_a);
 }
 
 void test_conditioning_locks_denoise_dub_audio() {
@@ -744,6 +924,7 @@ void test_ear_vae_encoder_and_ops_oracle() {
 int main() {
   return tela::test::l0::run_gpu("magi2_sampler_guidance", [] {
     test_euler_parity_and_dual_shift_convergence();
+    test_unipc_dual_shift_time_varying_and_resume_guard();
     test_conditioning_locks_denoise_dub_audio();
     test_dit_slg_skip_layer_mask_killproof();
     test_ear_vae_encoder_and_ops_oracle();

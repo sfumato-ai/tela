@@ -482,6 +482,15 @@ void validate_conditioning(const FamilyExtras& ex, bool has_input_latent, int nu
       throw parse::ValidationError("magi2: --slg references block index >= " + std::to_string(num_layers), "slg");
     }
   }
+  if (model::history_count(ex.sampler) > 1) {
+    if (!ex.resume_path.empty()) {
+      throw parse::ValidationError("magi2: --resume is not supported with 2-history samplers (unipc)", "resume");
+    }
+    if (!ex.resume_dir.empty()) {
+      throw parse::ValidationError("magi2: --resume-dir is not supported with 2-history samplers (unipc)",
+                                   "resume-dir");
+    }
+  }
   if (!ex.extend.empty()) {
     // --extend is H3-only
     throw parse::ValidationError("magi2: --extend is not implemented yet (it would render a new clip)", "extend");

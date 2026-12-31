@@ -2509,6 +2509,45 @@ void test_resume_validation_and_hessian_dir_guard(const fs::path& dir) {
     check::require(!check::error_of([&] { (void)m2::parse_extras(o); }).empty(),
                    "stop-preview without stop-after-step must fail");
   }
+  {
+    engine::Options o{};
+    o.sampler_name = "unipc";
+    o.has_explicit_sampler = true;
+    o.extra = {"resume=step_02.safetensors"};
+    check::require(!check::error_of([&] { (void)m2::parse_extras(o); }).empty(),
+                   "--sampler unipc with --resume must fail fast");
+  }
+  {
+    engine::Options o{};
+    o.sampler_name = "unipc";
+    o.has_explicit_sampler = true;
+    o.extra = {"resume-dir=ckpts"};
+    check::require(!check::error_of([&] { (void)m2::parse_extras(o); }).empty(),
+                   "--sampler unipc with --resume-dir must fail fast");
+  }
+  {
+    m2::ResumeExpectation unipc_exp = exp;
+    unipc_exp.sampler = model::Sampler::unipc;
+    check::require(!check::error_of([&] { (void)m2::load_step_checkpoint(ok_dpm, unipc_exp); }).empty(),
+                   "load_step_checkpoint must reject 2-history sampler (unipc)");
+  }
+  {
+    const window::Quantum q = m2::window_quantum(25.0);
+    const window::Plan multi = window::plan(q, 20, q.audio_ticks(20), 0, 37, 0);
+    const window::Plan single = window::plan(q, 10, q.audio_ticks(10), 0, 0, 0);
+    const window::Schedule sched_avg = window::resolve_schedule(window::Blend{window::BlendMode::average}, q, 8, false);
+    const window::Schedule sched_warm =
+        window::resolve_schedule(window::Blend{window::BlendMode::warmup, 2, 5}, q, 8, false);
+    const window::Schedule sched_pin = window::resolve_schedule(window::Blend{window::BlendMode::pin}, q, 8, false);
+    m2::FamilyExtras ex_unipc{};
+    ex_unipc.sampler = model::Sampler::unipc;
+    m2::validate_window_compat(ex_unipc, 1.0f, single, sched_avg, 8);
+    m2::validate_window_compat(ex_unipc, 3.0f, multi, sched_pin, 8);
+    check::require(!check::error_of([&] { m2::validate_window_compat(ex_unipc, 1.0f, multi, sched_avg, 8); }).empty(),
+                   "unipc must be rejected on blended average windows");
+    check::require(!check::error_of([&] { m2::validate_window_compat(ex_unipc, 1.0f, multi, sched_warm, 8); }).empty(),
+                   "unipc must be rejected on blended warmup windows");
+  }
   std::printf("PASS magi2_host_spec: resume validation + hessian dir guard + observer options ok\n");
 }
 

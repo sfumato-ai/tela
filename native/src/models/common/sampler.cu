@@ -278,7 +278,7 @@ void unipc_bh2_b12(double h, double& b1, double& b2) noexcept {
 }
 
 StepCoeffs unipc_coeffs(std::span<const float> sigmas, int step, double sigma_s, double sigma_t) {
-  if (sigma_s > 1.0 || sigma_t >= 1.0) {
+  if (sigma_s > 1.0 || sigma_t > 1.0) {
     throw std::runtime_error("sampler: unipc requires sigmas in [0, 1]");
   }
   if (sigma_s == 1.0 || !(sigma_t < sigma_s)) return euler_coeffs(sigma_s, sigma_t);

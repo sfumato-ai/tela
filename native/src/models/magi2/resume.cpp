@@ -320,6 +320,9 @@ ResumeState load_step_checkpoint(const fs::path& path, const ResumeExpectation& 
   if (expected.n_audio > 0 && expected.aud_channels <= 0) {
     throw parse::ValidationError("resume: expected aud_channels must be positive when n_audio > 0", "resume");
   }
+  if (model::history_count(expected.sampler) > 1) {
+    throw parse::ValidationError("resume: 2-history samplers (unipc) are not supported for step resume", "resume");
+  }
   std::unique_ptr<Safetensors> st;
   try {
     st = std::make_unique<Safetensors>(path);
