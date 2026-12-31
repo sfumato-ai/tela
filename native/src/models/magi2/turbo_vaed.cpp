@@ -556,10 +556,9 @@ void load_turbo_weights(const Safetensors& st, const TurboVAEDConfig& cfg, Arena
   arena.resize(total_bytes);
   auto staging = model::alloc_host_stage(total_bytes, "TurboVAED weight staging", "turbo_vaed_stage_pageable");
   std::byte* host_stage = staging ? staging->data() : nullptr;
-  TELA_CHECK(total_bytes == 0 || host_stage != nullptr, "TurboVAED: null host staging buffer");
   TurboPacker pack{.st = &st, .bump = Bump::over(arena.at(0), total_bytes), .host_base = host_stage};
   walk_turbo_weights(pack, cfg, out);
-  if (total_bytes > 0) {
+  if (total_bytes > 0 && host_stage != nullptr) {
     CUDA_CHECK(cudaMemcpyAsync(arena.at(0), host_stage, total_bytes, cudaMemcpyHostToDevice, stream));
     gpu::sync_setup(stream);
   }

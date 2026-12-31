@@ -111,6 +111,12 @@ void test_sidecar_json_deterministic_sort() {
   fs::remove(tmp.dir / "TurboV3_z.json");
   check::require(m2::find_turbo_sidecar_json(ckpt).filename() == "config.json",
                  "find_turbo_sidecar_json falls back to config.json when no TurboV3*.json exists");
+
+  fs::remove(tmp.dir / "config.json");
+  check::require(m2::find_turbo_sidecar_json(ckpt).empty(),
+                 "find_turbo_sidecar_json returns empty path when directory has no sidecar");
+  check::require(m2::find_turbo_sidecar_json(fs::path{}).empty(),
+                 "find_turbo_sidecar_json returns empty path for empty input");
   std::printf("PASS magi2_turbo_vaed_streaming_spec: deterministic TurboV3*.json sidecar sort ok\n");
 }
 

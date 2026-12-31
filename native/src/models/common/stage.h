@@ -1,8 +1,6 @@
 #pragma once
 
-#include "core/capacity.h"
 #include "core/check.h"
-#include "core/heap.h"
 #include "core/os.h"
 #include "core/ring.h"
 #include "gpu/memory_plan.h"

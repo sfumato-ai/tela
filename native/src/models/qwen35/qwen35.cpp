@@ -848,7 +848,6 @@ struct Encoder::Impl {
                             pi.dst_h, pi.dst_w, pi.grid_h, pi.grid_w, chunk.data.data());
       results.push_back(std::move(chunk));
     }
-    gpu::sync_download(stream);
     v_sync.dismiss();
     v_scratch.release();
     v_heap.release();

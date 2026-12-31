@@ -11,6 +11,7 @@
 #include "core/checked.h"
 #include "core/cuda_raii.h"
 #include "core/heap.h"
+#include "models/common/stage.h"
 
 #include <cuda_runtime.h>
 
@@ -172,14 +173,36 @@ int main() {
     require(tela::heap_default_reserve_bytes(false, std::size_t(24) << 30, std::size_t(20) << 30,
                                              std::size_t(64) << 30) == (std::size_t(10) << 30),
             "non-VMM heap_default_reserve_bytes must not clamp to 64 MiB");
-    require(tela::heap_default_reserve_bytes(false, std::size_t(24) << 30, std::size_t(8) << 20,
+    require(tela::heap_default_reserve_bytes(false, std::size_t(24) << 30, std::size_t(24) << 20,
                                              std::size_t(64) << 30) == (std::size_t(16) << 20),
-            "non-VMM heap_default_reserve_bytes honors 16 MiB floor");
+            "non-VMM heap_default_reserve_bytes honors 16 MiB floor when free >= 16 MiB");
+    require(tela::heap_default_reserve_bytes(false, std::size_t(24) << 30, std::size_t(8) << 20,
+                                             std::size_t(64) << 30) == (std::size_t(8) << 20),
+            "non-VMM heap_default_reserve_bytes never overshoots available VRAM when free < 16 MiB");
+    require(tela::heap_default_reserve_bytes(false, std::size_t(24) << 30, 0u, std::size_t(64) << 30) ==
+                (std::size_t(16) << 20),
+            "non-VMM heap_default_reserve_bytes returns 16 MiB floor when free == 0");
     require(tela::heap_default_reserve_bytes(true, k_max, 0u, std::size_t(1) << 30) == k_max,
             "VMM heap_default_reserve_bytes saturates total+host without overflow");
     require(tela::heap_default_reserve_bytes(true, std::size_t(24) << 30, std::size_t(20) << 30,
                                              std::size_t(32) << 30) == (std::size_t(128) << 30),
             "VMM heap_default_reserve_bytes honors 128 GiB minimum VA range");
+
+    require(tela::model::alloc_host_stage(0u, "empty") == nullptr, "alloc_host_stage(0) returns nullptr");
+    {
+      constexpr std::size_t k_stage_bytes = 4096u;
+      auto stage = tela::model::alloc_host_stage(k_stage_bytes, "core_arena stage test");
+      require(stage != nullptr && stage->size() == k_stage_bytes && stage->data() != nullptr,
+              "alloc_host_stage allocates requested byte size");
+      bool all_zero = true;
+      for (std::size_t i = 0; i < k_stage_bytes; ++i) {
+        if (stage->data()[i] != std::byte{0}) {
+          all_zero = false;
+          break;
+        }
+      }
+      require(all_zero, "alloc_host_stage zero-initializes staging buffer");
+    }
 
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {

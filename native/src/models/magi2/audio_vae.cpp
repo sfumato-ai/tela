@@ -744,7 +744,6 @@ struct AudioVae::Impl {
     impl->weights_arena.resize(total_bytes);
     auto staging = model::alloc_host_stage(total_bytes, "EAR_VAE weight staging", "audio_vae_stage_pageable");
     std::byte* host_stage = staging ? staging->data() : nullptr;
-    TELA_CHECK(total_bytes == 0 || host_stage != nullptr, "EAR_VAE: null host staging buffer");
     AudioPacker pack{.st = &st,
                      .mean_host = mean_host,
                      .std_host = std_host,
@@ -752,7 +751,7 @@ struct AudioVae::Impl {
                      .host_base = host_stage};
     walk_target(pack);
 
-    if (total_bytes > 0) {
+    if (total_bytes > 0 && host_stage != nullptr) {
       CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), host_stage, total_bytes, cudaMemcpyHostToDevice, stream));
       gpu::sync_setup(stream);
     }

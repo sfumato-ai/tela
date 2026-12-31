@@ -313,6 +313,11 @@ void Heap::reserve_impl(std::size_t bytes, bool is_explicit_hint) {
 }
 
 std::size_t Heap::ensure_granularity() {
+  if (base_ == 0) {
+    int dev = -1;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (!device_supports_vmm(dev)) return k_fallback_granularity_bytes;
+  }
   ensure_reserved();
   return granularity_;
 }
@@ -328,10 +333,14 @@ void Heap::ensure_reserved() {
   }
   int dev = -1;
   CUDA_CHECK(cudaGetDevice(&dev));
+  if (!device_supports_vmm(dev)) {
+    const std::size_t usable_vram = vram::usable_bytes(dev, 0, 0, 0);
+    reserve_impl(heap_default_reserve_bytes(false, 0u, usable_vram, 0u), false);
+    return;
+  }
   const cuda::DeviceVramInfo vram = cuda::device_vram_info(dev);
-  const bool has_vmm = device_supports_vmm(dev);
-  const std::size_t host_total = has_vmm ? os::host_mem_info().total_bytes : 0u;
-  reserve_impl(heap_default_reserve_bytes(has_vmm, vram.total_bytes, vram.free_bytes, host_total), false);
+  reserve_impl(heap_default_reserve_bytes(true, vram.total_bytes, vram.free_bytes, os::host_mem_info().total_bytes),
+               false);
 }
 
 void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elastic) {
@@ -352,8 +361,11 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elast
   if (is_fallback_) {
     if (target_bytes > reserved_) {
       if (used_ == 0) {
-        release();
-        reserve_impl(target_bytes, false);
+        gpu::DeviceGuard dg(device_);
+        fallback_buf_.resize(target_bytes);
+        base_ = reinterpret_cast<std::uintptr_t>(fallback_buf_.at(0));
+        reserved_ = target_bytes;
+        reserve_hint_bytes_ = 0;
       } else {
         throw std::bad_alloc();
       }
@@ -503,7 +515,19 @@ void* Heap::bump_alloc(std::size_t bytes, std::size_t align, bool commit, const 
   if (!is_pow2(align)) throw std::invalid_argument(std::string("Heap::") + op + ": alignment must be a power of two");
   if (is_parked_ || chunks_.size() < sizes_.size() || tail_start_ != k_no_tail)
     throw std::logic_error(std::string("Heap::") + op + " while parked or partially unmapped");
-  ensure_reserved();
+  if (base_ == 0) {
+    int dev = -1;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (!device_supports_vmm(dev)) {
+      const std::size_t need =
+          align <= k_fallback_granularity_bytes ? checked::align_up(bytes, align) : checked::add(bytes, align);
+      reserve_impl(need, false);
+    } else {
+      ensure_reserved();
+    }
+  } else {
+    ensure_reserved();
+  }
 
   const std::size_t offset = round_up(base_ + used_, align) - base_;
   if (bytes > reserved_ || offset > reserved_ - bytes) throw std::bad_alloc();

@@ -20,7 +20,8 @@ inline std::filesystem::path find_turbo_sidecar_json(const std::filesystem::path
   std::vector<std::filesystem::path> turbo_jsons;
   std::filesystem::path fallback;
   for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-    if (!entry.is_regular_file(ec)) continue;
+    std::error_code file_ec;
+    if (!entry.is_regular_file(file_ec)) continue;
     const std::string name = parse::utf8_from_path(entry.path().filename());
     if (name.starts_with("TurboV3") && name.ends_with(".json")) {
       turbo_jsons.push_back(entry.path());
