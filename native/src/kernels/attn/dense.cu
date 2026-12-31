@@ -67,6 +67,13 @@ struct PvF16 {
 struct PvInt8 {
   static constexpr int v_bytes = tile * head_dim;
   static constexpr float shift = 7.99435344f, pv_tau = -12.5f;
+  static constexpr float k_sink_l_init = 255.f * 0.25f;
+  static constexpr float k_l_rescale_limit = 2000000.f;
+  static constexpr float k_max_tile_pv = 2100000.f;
+  static constexpr float k_oi_rescale_limit = 900000000.f;
+  static constexpr float k_cold_tail_gap = 7.0f;
+  static constexpr float k_cold_tail_shift = 6.0f;
+  static constexpr float k_cold_tail_inv_scale = 1.f / 64.f;
   static constexpr bool has_tile_v = false, has_f16_buf = false;
 
   __device__ static uint32_t v_dst(int tid) { return PvFp8::v_dst(tid); }
@@ -220,9 +227,9 @@ struct PvInt8 {
                                                            const float (&m)[2], const float (&top)[2], uint32_t v,
                                                            int lane, float (&l)[2], int (&oi)[16][4],
                                                            uint32_t (&pa0)[4]) {
-    const bool c0 = top[0] <= m[0] - 7.0f, c1 = top[1] <= m[1] - 7.0f;
-    const float r0 = c0 ? (shift - m[0] + 6.0f) : (shift - m[0]);
-    const float r1 = c1 ? (shift - m[1] + 6.0f) : (shift - m[1]);
+    const bool c0 = top[0] <= m[0] - k_cold_tail_gap, c1 = top[1] <= m[1] - k_cold_tail_gap;
+    const float r0 = c0 ? (shift - m[0] + k_cold_tail_shift) : (shift - m[0]);
+    const float r1 = c1 ? (shift - m[1] + k_cold_tail_shift) : (shift - m[1]);
     uint32_t pa1[4];
     pack_half0(t, qs, r0, r1, pa0);
     pack_half1(t, qs, r0, r1, pa1);
@@ -230,8 +237,8 @@ struct PvInt8 {
     unsigned cs1 = __dp4a(pa0[1], 0x01010101u, __dp4a(pa0[3], 0x01010101u, 0u));
     cs0 = __dp4a(pa1[0], 0x01010101u, __dp4a(pa1[2], 0x01010101u, cs0));
     cs1 = __dp4a(pa1[1], 0x01010101u, __dp4a(pa1[3], 0x01010101u, cs1));
-    l[0] = fmaf(float(cs0), c0 ? 0.015625f : 1.f, l[0]);
-    l[1] = fmaf(float(cs1), c1 ? 0.015625f : 1.f, l[1]);
+    l[0] = fmaf(float(cs0), c0 ? k_cold_tail_inv_scale : 1.f, l[0]);
+    l[1] = fmaf(float(cs1), c1 ? k_cold_tail_inv_scale : 1.f, l[1]);
     // Release score live ranges before double-buffered V tile loads.
     __syncwarp();
     const uint32_t v0 = v + swizzle64(lane & 7, lane >> 3);
@@ -543,7 +550,8 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<PvInt8, warps, stages>))
   const bool live0 = qs[0] >= 0.f, live1 = qs[1] >= 0.f;
   float m[2] = {live0 ? (has_sinks ? eff_sink[0] : -INFINITY) : 1e30f,
                 live1 ? (has_sinks ? eff_sink[1] : -INFINITY) : 1e30f};
-  float l[2] = {(has_sinks && live0) ? 63.75f : 0.f, (has_sinks && live1) ? 63.75f : 0.f};
+  float l[2] = {(has_sinks && live0) ? PvInt8::k_sink_l_init : 0.f,
+                (has_sinks && live1) ? PvInt8::k_sink_l_init : 0.f};
   qs[0] = fmaxf(qs[0], 0.f);
   qs[1] = fmaxf(qs[1], 0.f);
 
@@ -578,7 +586,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<PvInt8, warps, stages>))
   int oi[16][4];
 #pragma unroll
   for (int nt = 0; nt < 16; ++nt) oi[nt][0] = oi[nt][1] = oi[nt][2] = oi[nt][3] = 0;
-  float cur_gain = 0.f;
+  float cur_gain = 1.f;
   int slot = 0;
   for (int j = 0; j < p.tiles; ++j) {
     const int cur_slot = (stages == 2) ? (j & 1) : slot;
@@ -602,21 +610,17 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<PvInt8, warps, stages>))
             ? p.ops.v_tile_scale[std::size_t(detail::kv_head_of(p, int(blockIdx.y))) * p.tiles + std::size_t(p.tiles - 1 - j)]
             : 1.f;
     const float abs_tg = fabsf(tg);
-    if (cur_gain == 0.f) cur_gain = abs_tg;
-    bool over0 = false, over1 = false;
-    if ((j & 63) == 63) {
-      unsigned over = (l[0] > 2000000.f ? 1u : 0u) | (l[1] > 2000000.f ? 2u : 0u);
+    const bool up[2] = {top[0] > m[0], top[1] > m[1]};
+    const bool hi_l0 = l[0] > PvInt8::k_l_rescale_limit, hi_l1 = l[1] > PvInt8::k_l_rescale_limit;
+    if (__any_sync(0xffffffffu, up[0] || up[1] || hi_l0 || hi_l1)) {
+      unsigned over = (hi_l0 ? 1u : 0u) | (hi_l1 ? 2u : 0u);
       over |= __shfl_xor_sync(0xffffffffu, over, 1);
       over |= __shfl_xor_sync(0xffffffffu, over, 2);
-      over0 = (over & 1u) != 0u;
-      over1 = (over & 2u) != 0u;
-    }
-    const bool up[2] = {top[0] > m[0], top[1] > m[1]};
-    if (__any_sync(0xffffffffu, up[0] || up[1] || over0 || over1)) {
-      const float a0 = up[0] ? ex2(m[0] - top[0]) : (over0 ? 0.25f : 1.f);
-      const float a1 = up[1] ? ex2(m[1] - top[1]) : (over1 ? 0.25f : 1.f);
-      m[0] = up[0] ? top[0] : (over0 ? m[0] + 2.0f : m[0]);
-      m[1] = up[1] ? top[1] : (over1 ? m[1] + 2.0f : m[1]);
+      const bool over0 = (over & 1u) != 0u, over1 = (over & 2u) != 0u;
+      const float a0 = up[0] ? (over0 ? 0.25f * ex2(m[0] - top[0]) : ex2(m[0] - top[0])) : (over0 ? 0.25f : 1.f);
+      const float a1 = up[1] ? (over1 ? 0.25f * ex2(m[1] - top[1]) : ex2(m[1] - top[1])) : (over1 ? 0.25f : 1.f);
+      m[0] = (up[0] ? top[0] : m[0]) + (over0 ? 2.0f : 0.f);
+      m[1] = (up[1] ? top[1] : m[1]) + (over1 ? 2.0f : 0.f);
       l[0] *= a0;
       l[1] *= a1;
 #pragma unroll
@@ -628,26 +632,33 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<PvInt8, warps, stages>))
       }
       PvInt8::pack_half0(t, qs, PvInt8::shift - m[0], PvInt8::shift - m[1], pa0);
     }
-    const bool cold_tail = __any_sync(0xffffffffu, (top[0] > m[0] + p.pv_tau && top[0] <= m[0] - 7.0f) ||
-                                                   (top[1] > m[1] + p.pv_tau && top[1] <= m[1] - 7.0f));
+    const bool cold_tail =
+        __any_sync(0xffffffffu, (top[0] > m[0] + p.pv_tau && top[0] <= m[0] - PvInt8::k_cold_tail_gap) ||
+                                    (top[1] > m[1] + p.pv_tau && top[1] <= m[1] - PvInt8::k_cold_tail_gap));
     if (!cold_tail && tg > 0.f && abs_tg == cur_gain) {
       PvInt8::pv_accum_i32(t, qs, m, kt + k_bytes, lane, l, oi, pa0);
     } else if (tg > 0.f && abs_tg == cur_gain) {
       PvInt8::pv_accum_i32_cold(t, qs, m, top, kt + k_bytes, lane, l, oi, pa0);
     } else {
-      float v_ratio = abs_tg / cur_gain;
-      const float eff_v = fmaxf(ex2(top[0] - m[0]), ex2(top[1] - m[1])) * v_ratio;
-      if (v_ratio > 1.f &&
-          __any_sync(0xffffffffu, 512.f * fmaxf(l[0], l[1]) + 2100000.f * eff_v > 1200000000.f)) {
-        const float inv_r = cur_gain / abs_tg;
+      const float v_ratio = abs_tg / cur_gain;
+      if (v_ratio > 1.f) {
+        int max_oi = 0;
 #pragma unroll
         for (int nt = 0; nt < 16; ++nt) {
-          oi[nt][0] = __float2int_rn(float(oi[nt][0]) * inv_r);
-          oi[nt][1] = __float2int_rn(float(oi[nt][1]) * inv_r);
-          oi[nt][2] = __float2int_rn(float(oi[nt][2]) * inv_r);
-          oi[nt][3] = __float2int_rn(float(oi[nt][3]) * inv_r);
+          max_oi = max(max_oi, max(max(abs(oi[nt][0]), abs(oi[nt][1])), max(abs(oi[nt][2]), abs(oi[nt][3]))));
         }
-        cur_gain = abs_tg;
+        const float eff_v = fmaxf(ex2(top[0] - m[0]), ex2(top[1] - m[1])) * v_ratio;
+        if (__any_sync(0xffffffffu, float(max_oi) + PvInt8::k_max_tile_pv * eff_v > PvInt8::k_oi_rescale_limit)) {
+          const float inv_r = cur_gain / abs_tg;
+#pragma unroll
+          for (int nt = 0; nt < 16; ++nt) {
+            oi[nt][0] = __float2int_rn(float(oi[nt][0]) * inv_r);
+            oi[nt][1] = __float2int_rn(float(oi[nt][1]) * inv_r);
+            oi[nt][2] = __float2int_rn(float(oi[nt][2]) * inv_r);
+            oi[nt][3] = __float2int_rn(float(oi[nt][3]) * inv_r);
+          }
+          cur_gain = abs_tg;
+        }
       }
       const float rf0 = fmaxf(m[0] - 20.f, top[0]), rf1 = fmaxf(m[1] - 20.f, top[1]);
       const float g0 = ex2(rf0 - m[0]), g1 = ex2(rf1 - m[1]);

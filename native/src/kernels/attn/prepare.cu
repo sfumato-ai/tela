@@ -24,10 +24,6 @@ __host__ __device__ constexpr bool is_8bit(Path path) { return path != Path::mma
 std::size_t v_bytes(Path path) { return is_8bit(path) ? 1 : 2; }
 
 __host__ __device__ constexpr float v_max(Path path) { return path == Path::mma_fp8 ? 0.98f : 127.f; }
-__device__ __forceinline__ std::uint8_t v_code(Path path, float x) {
-  if (path == Path::mma_fp8) return __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
-  return std::uint8_t(std::int8_t(max(-127, min(127, __float2int_rn(x)))));
-}
 
 __device__ __forceinline__ void load_v(const Source& src, int e, int h, int lane, float (&v)[4]) {
   unpack_bf16x4(*reinterpret_cast<const uint2*>(src.v + e * kv_stride_of(src) + h * src.head_stride + 4 * lane), v);
@@ -50,37 +46,6 @@ __device__ __forceinline__ void store_k_scales_tile(const float2* ks_s, float2* 
                                          __float_as_uint(v.w)),
                               0ull);
   }
-}
-
-template <Path path>
-__device__ __forceinline__ void transpose_store_v(const __nv_bfloat16* sv, uint32_t* vt, float inv_scale,
-                                                  void* v_out, int h, int t, int tiles, int tid) {
-  constexpr int half_g = tile / 8;
-  const int ch = tid & (head_dim - 1), half = tid >> 7;
-  uint32_t vq[half_g];
-#pragma unroll
-  for (int g = 0; g < half_g; ++g) {
-    const int base_i = (half * half_g + g) * 4;
-    const float v0 = __bfloat162float(sv[(base_i + 0) * head_dim + ch]) * inv_scale;
-    const float v1 = __bfloat162float(sv[(base_i + 1) * head_dim + ch]) * inv_scale;
-    const float v2 = __bfloat162float(sv[(base_i + 2) * head_dim + ch]) * inv_scale;
-    const float v3 = __bfloat162float(sv[(base_i + 3) * head_dim + ch]) * inv_scale;
-    if constexpr (path == Path::mma_fp8) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-      vq[g] = ptx::pack_e4m3(v0, v1, v2, v3);
-#else
-      vq[g] = 0u;
-#endif
-    } else {
-      vq[g] = static_cast<uint32_t>(v_code(path, v0)) | (static_cast<uint32_t>(v_code(path, v1)) << 8) |
-              (static_cast<uint32_t>(v_code(path, v2)) << 16) | (static_cast<uint32_t>(v_code(path, v3)) << 24);
-    }
-  }
-  __syncthreads();
-#pragma unroll
-  for (int g = 0; g < half_g; ++g) vt[ch * k_vt8_stride + half * half_g + g] = vq[g];
-  __syncthreads();
-  store_vt8_tile(vt, static_cast<unsigned char*>(v_out) + (std::size_t(h) * tiles + t) * (head_dim * tile), tid);
 }
 
 template <Path path>
@@ -186,7 +151,7 @@ __global__ void reduce_tiles(int rows, int tiles, int h0, int k_stride, int t_gr
   ops.k_mean[h * head_dim + d] = (is_centred || sampled_rows == 0) ? 0.f : sum / float(sampled_rows);
   if constexpr (is_8bit(path)) {
     const float most = ops.v_peak[std::size_t(h) * head_dim + d];
-    ops.v_scale[h * head_dim + d] = most > 0.f ? most / v_max(path) : 1.f;
+    ops.v_scale[h * head_dim + d] = most > 0.f ? fmaxf(most / v_max(path), 1e-30f) : 1.f;
   }
   tela::kernels::pdl_launch_dependents();
 }
@@ -243,7 +208,18 @@ __global__ void __launch_bounds__(warps * 32)
       if (tid == 0) ops.v_tile_scale[std::size_t(h) * tiles + t] = tg;
       if (tg < 0.f) inv_v = 1.f / vp_tile[ch];
     }
-    transpose_store_v<path>(smem.sv, smem.vt, inv_v, ops.v, h, t, tiles, tid);
+    auto* dst = static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + t) * (head_dim * tile);
+    transpose_store_bf16_v_tile(smem.sv, smem.vt, inv_v, dst, tid, [](float v0, float v1, float v2, float v3) {
+      if constexpr (path == Path::mma_fp8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+        return ptx::pack_e4m3(v0, v1, v2, v3);
+#else
+        return 0u;
+#endif
+      } else {
+        return pack_v_s8x4(v0, v1, v2, v3);
+      }
+    });
   }
   tela::kernels::pdl_launch_dependents();
 }

@@ -292,32 +292,15 @@ __global__ void __launch_bounds__(warps * 32)
     if (all_same) {
       __syncthreads();
       if constexpr (path == Path::mma_int8) {
-        constexpr int half_g = tile / 8;
-        const int ch = tid & (head_dim - 1), half = tid >> 7;
+        const int ch = tid & (head_dim - 1);
         float* vp_tile = ops.v_peak + (std::size_t(h) * tiles + tile_id_s) * head_dim;
         const float tg = compute_v_tile_gain_256(smem_v.sv, ops.v_scale + h * head_dim, vp_tile, tile_gain_red, tid, len);
         if (tid == 0) ops.v_tile_scale[std::size_t(h) * tiles + tile_id_s] = tg;
         const float inv_v = 1.f / (tg < 0.f ? vp_tile[ch] : ops.v_scale[h * head_dim + ch]);
-        uint32_t vq[half_g];
-#pragma unroll
-        for (int g = 0; g < half_g; ++g) {
-          const int base_i = (half * half_g + g) * 4;
-          const float v0 = __bfloat162float(smem_v.sv[(base_i + 0) * head_dim + ch]) * inv_v;
-          const float v1 = __bfloat162float(smem_v.sv[(base_i + 1) * head_dim + ch]) * inv_v;
-          const float v2 = __bfloat162float(smem_v.sv[(base_i + 2) * head_dim + ch]) * inv_v;
-          const float v3 = __bfloat162float(smem_v.sv[(base_i + 3) * head_dim + ch]) * inv_v;
-          vq[g] = static_cast<uint32_t>(dense_v_code(Path::mma_int8, v0)) |
-                  (static_cast<uint32_t>(dense_v_code(Path::mma_int8, v1)) << 8) |
-                  (static_cast<uint32_t>(dense_v_code(Path::mma_int8, v2)) << 16) |
-                  (static_cast<uint32_t>(dense_v_code(Path::mma_int8, v3)) << 24);
-        }
-        __syncthreads();
-#pragma unroll
-        for (int g = 0; g < half_g; ++g) smem_v.vt[ch * k_vt8_stride + half * half_g + g] = vq[g];
-        __syncthreads();
-        store_vt8_tile(smem_v.vt,
-                       static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + tile_id_s) * (head_dim * tile),
-                       tid);
+        transpose_store_bf16_v_tile(
+            smem_v.sv, smem_v.vt, inv_v,
+            static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + tile_id_s) * (head_dim * tile), tid,
+            pack_v_s8x4);
       } else {
         transpose_store_u8_tile(
             smem_v.v_in, smem_v.vt,
@@ -344,7 +327,7 @@ __global__ void __launch_bounds__(head_dim)
   }
   const float pk = v_peak_next[idx];
   if (lagged_v_peak) lagged_v_peak[idx] = pk;
-  if (write_ops_vscale && ops_v_scale) ops_v_scale[idx] = pk > 0.f ? pk / v_div : 1.f;
+  if (write_ops_vscale && ops_v_scale) ops_v_scale[idx] = pk > 0.f ? fmaxf(pk / v_div, 1e-30f) : 1.f;
   tela::kernels::pdl_launch_dependents();
 }
 
@@ -403,29 +386,18 @@ __global__ void __launch_bounds__(warps * 32)
     tg = compute_v_tile_gain_256(smem.sv, ops.v_scale + h * head_dim, vp_tile, tile_gain_red, tid, len);
     if (tid == 0) ops.v_tile_scale[std::size_t(h) * tiles + t] = tg;
   }
-  uint32_t vq[tile / 4];
-  if (tid < head_dim) {
-    const float inv_v = 1.f / (tg < 0.f ? vp_tile[tid] : ops.v_scale[h * head_dim + tid]);
-#pragma unroll
-    for (int g = 0; g < tile / 4; ++g) {
-      uint32_t word = 0u;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const int i = g * 4 + j;
-        const float vf = i < len ? __bfloat162float(smem.sv[i * head_dim + tid]) : 0.f;
-        const uint32_t q = static_cast<uint32_t>(dense_v_code(path, vf * inv_v));
-        word |= q << (j * 8);
-      }
-      vq[g] = word;
+  const int ch = tid & (head_dim - 1);
+  const float inv_v = 1.f / (tg < 0.f ? vp_tile[ch] : ops.v_scale[h * head_dim + ch]);
+  auto* dst = static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + t) * (head_dim * tile);
+  transpose_store_bf16_v_tile(smem.sv, smem.vt, inv_v, dst, tid, [](float v0, float v1, float v2, float v3) {
+    if constexpr (path == Path::mma_int8) {
+      return pack_v_s8x4(v0, v1, v2, v3);
+    } else {
+      return static_cast<uint32_t>(dense_v_code(path, v0)) | (static_cast<uint32_t>(dense_v_code(path, v1)) << 8) |
+             (static_cast<uint32_t>(dense_v_code(path, v2)) << 16) |
+             (static_cast<uint32_t>(dense_v_code(path, v3)) << 24);
     }
-  }
-  __syncthreads();
-  if (tid < head_dim) {
-#pragma unroll
-    for (int g = 0; g < tile / 4; ++g) smem.vt[tid * k_vt8_stride + g] = vq[g];
-  }
-  __syncthreads();
-  store_vt8_tile(smem.vt, static_cast<unsigned char*>(ops.v) + (std::size_t(h) * tiles + t) * (head_dim * tile), tid);
+  });
   tela::kernels::pdl_launch_dependents();
 }
 

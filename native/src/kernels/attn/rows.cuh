@@ -182,10 +182,37 @@ __device__ __forceinline__ float compute_v_tile_gain_256(const __nv_bfloat16* sv
   __syncthreads();
   if (half == 1) {
     const float merged = fmaxf(v_peak_tile[ch], pk);
-    v_peak_tile[ch] = merged > 0.f ? (merged / 127.f) : 1.f;
+    v_peak_tile[ch] = merged > 0.f ? fmaxf(merged / 127.f, 1e-30f) : v_scale_head[ch];
   }
   __syncthreads();
   return tg;
+}
+
+__device__ __forceinline__ std::uint32_t pack_v_s8x4(float v0, float v1, float v2, float v3) {
+  auto q = [](float x) -> std::uint32_t { return std::uint8_t(std::int8_t(max(-127, min(127, __float2int_rn(x))))); };
+  return q(v0) | (q(v1) << 8) | (q(v2) << 16) | (q(v3) << 24);
+}
+
+template <class Pack4>
+__device__ __forceinline__ void transpose_store_bf16_v_tile(const __nv_bfloat16* sv, std::uint32_t* vt, float inv_scale,
+                                                            void* dst, int tid, Pack4 pack4) {
+  constexpr int half_g = tile / 8;
+  const int ch = tid & (head_dim - 1), half = tid >> 7;
+  std::uint32_t vq[half_g];
+#pragma unroll
+  for (int g = 0; g < half_g; ++g) {
+    const int base_i = (half * half_g + g) * 4;
+    const float v0 = __bfloat162float(sv[(base_i + 0) * head_dim + ch]) * inv_scale;
+    const float v1 = __bfloat162float(sv[(base_i + 1) * head_dim + ch]) * inv_scale;
+    const float v2 = __bfloat162float(sv[(base_i + 2) * head_dim + ch]) * inv_scale;
+    const float v3 = __bfloat162float(sv[(base_i + 3) * head_dim + ch]) * inv_scale;
+    vq[g] = pack4(v0, v1, v2, v3);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int g = 0; g < half_g; ++g) vt[ch * k_vt8_stride + half * half_g + g] = vq[g];
+  __syncthreads();
+  store_vt8_tile(vt, dst, tid);
 }
 
 __device__ __forceinline__ void transpose_store_u8_tile(const unsigned char* v_in, std::uint32_t* vt, void* dst,
