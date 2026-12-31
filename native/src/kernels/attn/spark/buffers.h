@@ -17,6 +17,12 @@ struct Dims {
   constexpr int eff_kv_heads() const noexcept { return kv_heads > 0 ? kv_heads : heads; }
 };
 
+constexpr int active_row_limit(const Dims& dims, const std::int32_t* order) noexcept {
+  if (order != nullptr || dims.queries <= 0 || dims.queries >= dims.rows) return dims.rows;
+  const int bound = dims.video_tokens > dims.queries ? dims.video_tokens : dims.queries;
+  return bound < dims.rows ? bound : dims.rows;
+}
+
 struct Buffers {
   std::int8_t* q = nullptr;
   float* q_scale = nullptr;
@@ -57,7 +63,8 @@ void quantize(const Source& src, const Dims& dims, const std::int32_t* query_per
 
 void quantize_qkv_fast(const Source& src, const Dims& dims, const std::int32_t* query_permutation,
                        const std::int32_t* order, const Buffers& buffers, cudaStream_t stream);
-void compute_q_sink(const Dims& dims, const Buffers& buffers, const float* sinks, cudaStream_t stream);
+void compute_q_sink(const Dims& dims, const Buffers& buffers, const float* sinks, cudaStream_t stream,
+                    int active_rows = 0);
 void quantize_and_summarize_kv(const Source& src, const Dims& dims, const std::int32_t* key_permutation,
                                const std::int32_t* order, const Buffers& buffers, cudaStream_t stream,
                                bool is_fp8_v = false, bool fuse_pool = false);

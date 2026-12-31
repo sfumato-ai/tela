@@ -568,7 +568,7 @@ struct ExactFp4Params {
   const std::int32_t* query_permutation;
   const std::int32_t* order;
   __nv_bfloat16* out;
-  int video_tokens, queries, rows, heads, out_heads, tiles, padded, sink_first;
+  int video_tokens, queries, rows, active_rows, heads, out_heads, tiles, padded, sink_first;
   float pv_tau;
 };
 
@@ -579,7 +579,7 @@ __device__ __forceinline__ void load_q_fp4_frags(const ExactFp4Params& pm, int h
   auto* q_sf0 = reinterpret_cast<std::uint32_t*>(q_smem + 16 * fp4::k_row_bytes);
   auto* q_sf1 = q_sf0 + 16;
   for (int i = 0; i < 16; ++i) {
-    const int r = min(q_row_warp0 + i, pm.rows - 1);
+    const int r = min(q_row_warp0 + i, pm.active_rows - 1);
     const std::uint8_t* row_p = pm.q + (std::size_t(h) * pm.rows + r) * head_dim;
     if ((lane & 1) == 0) {
       *reinterpret_cast<std::uint32_t*>(q_smem + ptx::swizzle64(i, lane >> 3) + 4 * ((lane >> 1) & 3)) =
@@ -598,8 +598,8 @@ __device__ __forceinline__ void load_q_fp4_frags(const ExactFp4Params& pm, int h
   const int sfa_l = fp4::sf_a_row(lane);
   sfa[0] = q_sf0[sfa_l];
   sfa[1] = q_sf1[sfa_l];
-  const int r0 = min(q_row_warp0 + gid, pm.rows - 1);
-  const int r1 = min(q_row_warp0 + gid + 8, pm.rows - 1);
+  const int r0 = min(q_row_warp0 + gid, pm.active_rows - 1);
+  const int r1 = min(q_row_warp0 + gid + 8, pm.active_rows - 1);
   qsc[0] = pm.q_scale[std::size_t(h) * pm.rows + r0] * k_scale_log2;
   qsc[1] = pm.q_scale[std::size_t(h) * pm.rows + r1] * k_scale_log2;
 }
@@ -827,9 +827,10 @@ __device__ __forceinline__ void store_epilogue_fp8_o16(const ExactFp4Params& pm,
   const int qd = lane & 3;
   constexpr float v_rescale = 127.0f / k_fp8_v_max;
   const float inv0 = v_rescale / fmaxf(l_r[0], 1e-30f), inv1 = v_rescale / fmaxf(l_r[1], 1e-30f);
-  const int r0_e =
-      q_row0 < pm.rows ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
-  const int r1_e = q_row0 + 8 < pm.rows
+  const int r0_e = q_row0 < pm.active_rows
+                       ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h)
+                       : pm.queries;
+  const int r1_e = q_row0 + 8 < pm.active_rows
                        ? map_row(q_row0 + 8, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h)
                        : pm.queries;
   __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.out_heads + h) * head_dim : nullptr;
@@ -861,9 +862,10 @@ __device__ __forceinline__ void store_epilogue_fp4(const ExactFp4Params& pm, int
   const int qd = lane & 3;
   constexpr float v_rescale = (PvMode == Fp4PvMode::fp8) ? (127.0f / k_fp8_v_max) : 1.0f;
   const float inv0 = v_rescale / fmaxf(l_r[0], 1e-30f), inv1 = v_rescale / fmaxf(l_r[1], 1e-30f);
-  const int r0_e =
-      q_row0 < pm.rows ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
-  const int r1_e = q_row0 + 8 < pm.rows
+  const int r0_e = q_row0 < pm.active_rows
+                       ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h)
+                       : pm.queries;
+  const int r1_e = q_row0 + 8 < pm.active_rows
                        ? map_row(q_row0 + 8, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h)
                        : pm.queries;
   __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.out_heads + h) * head_dim : nullptr;
@@ -899,10 +901,13 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
     bool any_active = false;
     for (int t = tid; t < DWarps * 16; t += d_threads) {
       const int r = block_row0 + t;
-      if (r < pm.rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
+      if (r < pm.active_rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
         any_active = true;
     }
-    if (!__syncthreads_or(any_active)) return;
+    if (!__syncthreads_or(any_active)) {
+      tela::kernels::pdl_launch_dependents();
+      return;
+    }
   }
 
   extern __shared__ __align__(128) unsigned char smem[];
@@ -1048,10 +1053,13 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
     bool any_active = false;
     for (int t = tid; t < tile; t += k_exact_threads) {
       const int r = q_block * tile + t;
-      if (r < pm.rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
+      if (r < pm.active_rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
         any_active = true;
     }
-    if (!__syncthreads_or(any_active)) return;
+    if (!__syncthreads_or(any_active)) {
+      tela::kernels::pdl_launch_dependents();
+      return;
+    }
   }
 
   constexpr int stages = T::stages;
@@ -1254,11 +1262,11 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
 }
 
 __global__ void __launch_bounds__(k_gather_threads)
-    repack_q_int8_to_fp4_kernel(std::int8_t* q, float* q_scale, int rows) {
+    repack_q_int8_to_fp4_kernel(std::int8_t* q, float* q_scale, int rows, int active_rows) {
   const int h = blockIdx.y;
   const int r = blockIdx.x * k_gather_warps + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
-  if (r >= rows) return;
+  if (r >= active_rows) return;
   const std::size_t row_idx = std::size_t(h) * rows + r;
   auto* row_p = q + row_idx * head_dim;
   const float sc = q_scale[row_idx];
@@ -1337,7 +1345,7 @@ __global__ void __launch_bounds__(k_gather_threads)
 template <Fp4PvMode PvMode>
 void launch_exact_fp4(const Dims& dims, const ExactFp4Params& pm, cudaStream_t stream) {
   using T = SparkFp4Traits<PvMode>;
-  const int dense_rows = dims.rows - dims.sink_first * tile;
+  const int dense_rows = std::max(0, pm.active_rows - dims.sink_first * tile);
   if (dense_rows > 0) {
     const int sms = ptx::device_sm_count();
     constexpr int mb4 = 3;
@@ -1421,6 +1429,7 @@ void run_spark_fp4_typed(const Source& src, const Dims& dims, const std::int32_t
 
   route(dims, b, stream);
 
+  const int active_end = active_row_limit(dims, order);
   const ExactFp4Params pm{
       reinterpret_cast<const std::uint8_t*>(b.q),
       b.q_scale,
@@ -1440,6 +1449,7 @@ void run_spark_fp4_typed(const Source& src, const Dims& dims, const std::int32_t
       dims.video_tokens,
       dims.queries,
       dims.rows,
+      active_end,
       dims.heads,
       out_heads > 0 ? out_heads : dims.heads,
       dims.tiles,
@@ -1468,8 +1478,9 @@ void run_exact_fp4_from_int8_120a(const Dims& dims, const std::int32_t* query_pe
                                   bool v_already_fp8, int out_heads) {
   if (!ptx::device_has_fp4()) throw std::runtime_error("mma_fp4 Spark requires Blackwell (sm_120 / sm_121)");
   TELA_CHECK(v_already_fp8, "run_exact_fp4_from_int8_120a requires fp8 V");
-  repack_q_int8_to_fp4_kernel<<<dim3(div_up(dims.rows, k_gather_warps), dims.heads), k_gather_threads, 0, stream>>>(
-      b.q, b.q_scale, dims.rows);
+  const int active_end = active_row_limit(dims, order);
+  repack_q_int8_to_fp4_kernel<<<dim3(div_up(active_end, k_gather_warps), dims.heads), k_gather_threads, 0, stream>>>(
+      b.q, b.q_scale, dims.rows, active_end);
   CUDA_CHECK(cudaGetLastError());
   repack_k_int8_to_fp4_kernel<Fp4PvMode::fp8, false>
       <<<dim3(dims.tiles, dims.heads), k_gather_threads, 0, stream>>>(b.k, b.k_scale, dims.rows, dims.tiles,
@@ -1500,6 +1511,7 @@ void run_exact_fp4_from_int8_120a(const Dims& dims, const std::int32_t* query_pe
       dims.video_tokens,
       dims.queries,
       dims.rows,
+      active_end,
       dims.heads,
       out_heads > 0 ? out_heads : dims.heads,
       dims.tiles,

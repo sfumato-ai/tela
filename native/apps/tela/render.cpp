@@ -176,8 +176,11 @@ RenderCli parse_args(const std::vector<std::string>& args) {
         if (parsed.is_mode) {
           apply_spec_field(cli.spec, "audio", parsed.option_value, SpecMode::local_fs);
         } else {
-          cli.spec.refs.push_back(parsed.path);
-          cli.refs.audios.push_back(parsed.path);
+          const fs::path audio_path = parse::path_from_utf8(parsed.path);
+          const bool same_as_guide = std::any_of(cli.refs.guides.begin(), cli.refs.guides.end(),
+                                                 [&](const GuideRef& g) { return same_file_path(audio_path, g.path); });
+          if (!same_as_guide) cli.spec.refs.push_back(parsed.path);
+          cli.refs.audios.push_back(audio_path);
           if (!parsed.option_value.empty())
             apply_spec_field(cli.spec, "audio", parsed.option_value, SpecMode::local_fs);
         }
@@ -595,14 +598,18 @@ void run_clips(const RenderCli& cli) {
   if (is_image_out && (!cli.refs.guides.empty() || is_batch))
     throw std::runtime_error("video --ref/--guide requires --frames >= 5 (image output " +
                              parse::utf8_from_path(cli.output) + " is not allowed; use an .mp4 output)");
+  const double default_fps =
+      (pre_probed && pre_probed->spec.default_fps > 0.f) ? static_cast<double>(pre_probed->spec.default_fps) : 24.0;
   const int est_frames = (cli.spec.frames == 0 && !cli.spec.seconds &&
                           (is_image_out || image_only_model || upscaler_image_in))
                              ? 1
-                             : resolve_frames_for_fps(cli.spec, 24.0);
+                             : resolve_frames_for_fps(cli.spec, default_fps);
   if (is_image_out && est_frames > 1)
     throw std::runtime_error("image output " + parse::utf8_from_path(cli.output) + " requires --frames 1");
-  const int max_clip_frames = cli.spec.frames > 0 ? cli.spec.frames + 32 : 0;
-  const double clip_target_fps = is_upscaler ? 0.0 : 24.0;
+  const ClipDecodeTarget clip_target =
+      resolve_clip_decode_target(pre_probed ? &pre_probed->spec : nullptr, is_upscaler, cli.spec.frames);
+  const int max_clip_frames = clip_target.max_frames;
+  const double clip_target_fps = clip_target.target_fps;
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, output_name::overwrite_enabled()};
@@ -938,8 +945,10 @@ void run_shots(const RenderCli& cli) {
             parse_guide_scale_options(ctx.eff_refs, pre_family, ctx.spec.options);
         const std::vector<engine::ClipScale> shot_scales = resolve_guide_scales(
             ctx.eff_refs, pre_family, shot_parsed ? &*shot_parsed : nullptr, ctx.spec.width, ctx.spec.height);
+        const ClipDecodeTarget shot_clip =
+            resolve_clip_decode_target(pre_mspec, pre_target.standalone_upscaler, ctx.spec.frames);
         const LoadedRefs media =
-            load_refs(ctx.eff_refs, ctx.spec.frames <= 0 ? 0 : ctx.spec.frames + 32, 24.0, nullptr, shot_scales);
+            load_refs(ctx.eff_refs, shot_clip.max_frames, shot_clip.target_fps, nullptr, shot_scales);
         const tela_inputs inputs =
             build_inputs(media.guide_views, media.sheet_views, media.audio_views, ctx.spec.prompt, ctx.spec.width,
                          ctx.spec.height, ctx.spec.frames, ctx.spec.seed, ctx.spec.prompt_neg, ctx.spec.cfg);

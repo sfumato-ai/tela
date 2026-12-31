@@ -628,7 +628,8 @@ class H3Pipeline final : public engine::Pipeline {
             .supports_dials = true,
             .supports_prompt_refs = true,
             .supports_spectral_trace = true,
-            .supports_streaming_sink = has_audio};
+            .supports_streaming_sink = has_audio,
+            .guide_target_fps = has_audio ? 24.f : 0.f};
   }
 
   engine::RenderMeta meta() const override {
@@ -1774,7 +1775,8 @@ const engine::Family& family() {
                                  .supports_dials = true,
                                  .supports_prompt_refs = true,
                                  .supports_spectral_trace = true,
-                                 .supports_streaming_sink = has_audio};
+                                 .supports_streaming_sink = has_audio,
+                                 .guide_target_fps = has_audio ? 24.f : 0.f};
       },
       .options = &model::option_defs,
       .validate = &validate_options,

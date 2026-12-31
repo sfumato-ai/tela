@@ -263,19 +263,47 @@ TierPlan plan_interleaved(std::span<const PieceSpec> pieces, const TierPlanInput
 
 }  // namespace
 
+Tier1Budget plan_tier1_budget(const Tier1BudgetInput& in) noexcept {
+  if (!in.allow_pin) return {};
+  const std::size_t ram_above_floor =
+      in.ram_avail_bytes > in.pin_headroom_bytes ? (in.ram_avail_bytes - in.pin_headroom_bytes) : 0;
+  const std::size_t raw_cap = std::min(in.pin_free_bytes, ram_above_floor);
+  const std::size_t runtime_res = std::min(in.runtime_reserve_bytes, raw_cap);
+  return Tier1Budget{
+      .host_pin_budget_bytes = raw_cap - runtime_res,
+      .runtime_reserve_bytes = runtime_res,
+  };
+}
+
 TierPlan plan_tiers(std::span<const PieceSpec> pieces, const TierPlanInput& input) {  // dead-wiring-ok: Wave M0 shared primitive
   if (!is_pow2(input.piece_align_bytes)) {
     throw std::invalid_argument("plan_tiers: piece_align_bytes must be a power of two");
   }
   (void)checked::narrow<int>(pieces.size());
 
-  switch (input.order) {
-    case PlacementOrder::prefix:
-      return plan_prefix(pieces, input);
-    case PlacementOrder::interleaved:
-      return plan_interleaved(pieces, input);
+  auto run = [&](const TierPlanInput& cfg) -> TierPlan {
+    switch (cfg.order) {
+      case PlacementOrder::prefix:
+        return plan_prefix(pieces, cfg);
+      case PlacementOrder::interleaved:
+        return plan_interleaved(pieces, cfg);
+    }
+    throw std::invalid_argument("plan_tiers: invalid placement order");
+  };
+
+  TierPlan plan = run(input);
+  if (plan.disk_count > 0 && input.staging_pin_reserve_bytes > 0 && input.host_pin_budget_bytes > 0) {
+    const std::size_t capped_pin = input.host_pin_budget_bytes > input.staging_pin_reserve_bytes
+                                       ? (input.host_pin_budget_bytes - input.staging_pin_reserve_bytes)
+                                       : 0;
+    if (plan.host_pinned_bytes > capped_pin) {
+      TierPlanInput reserved = input;
+      reserved.host_pin_budget_bytes = capped_pin;
+      reserved.staging_pin_reserve_bytes = 0;
+      plan = run(reserved);
+    }
   }
-  throw std::invalid_argument("plan_tiers: invalid placement order");
+  return plan;
 }
 
 bool spill_tier1_from_slab(TierPlan& plan, std::size_t failed_slab_index) {  // dead-wiring-ok: Wave M0 shared primitive

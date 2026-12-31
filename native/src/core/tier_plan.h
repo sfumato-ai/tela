@@ -33,9 +33,25 @@ struct PiecePlacement {
 };
 static_assert(std::is_trivially_copyable_v<PiecePlacement>);
 
+struct Tier1BudgetInput {
+  std::size_t pin_free_bytes = 0;
+  std::size_t ram_avail_bytes = 0;
+  std::size_t pin_headroom_bytes = 0;
+  std::size_t runtime_reserve_bytes = 0;
+  bool allow_pin = true;
+};
+static_assert(std::is_trivially_copyable_v<Tier1BudgetInput>);
+
+struct Tier1Budget {
+  std::size_t host_pin_budget_bytes = 0;
+  std::size_t runtime_reserve_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<Tier1Budget>);
+
 struct TierPlanInput {
   std::size_t vram_budget_bytes = 0;
   std::size_t host_pin_budget_bytes = 0;
+  std::size_t staging_pin_reserve_bytes = 0;
   std::size_t slab_max_bytes = std::size_t(2) << 30;  // dead-wiring-ok: Wave M0 shared primitive
   std::size_t max_slabs = 256;                        // dead-wiring-ok: Wave M0 shared primitive
   std::size_t piece_align_bytes = 256;                // dead-wiring-ok: Wave M0 shared primitive
@@ -53,6 +69,8 @@ struct TierPlan {
   int host_pinned_count = 0;         // dead-wiring-ok: Wave M0 shared primitive
   int disk_count = 0;                // dead-wiring-ok: Wave M0 shared primitive
 };
+
+Tier1Budget plan_tier1_budget(const Tier1BudgetInput& in) noexcept;
 
 TierPlan plan_tiers(std::span<const PieceSpec> pieces, const TierPlanInput& input);
 

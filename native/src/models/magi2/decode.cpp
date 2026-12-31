@@ -9,6 +9,7 @@
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "engine/options.h"
+#include "models/magi2/kernels/ops.h"
 #include "models/magi2/options.h"
 #include "models/magi2/schedule.h"
 #include "models/magi2/stitch.h"
@@ -16,7 +17,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
@@ -103,42 +103,34 @@ VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, in
   const int width = lat_w * config.spatial_compression_ratio;
   const int dec_frames = tela::magi2::TurboVAED::output_frames(lat_t);
   const std::size_t hw = checked::mul(std::size_t(height), std::size_t(width));
-  const std::size_t frame_rgb_floats = checked::mul(std::size_t(k_rgb_channels), hw);
+  const std::size_t frame_rgb_bytes = checked::mul(std::size_t(k_rgb_channels), hw);
   const std::size_t ws_bytes = vae.streaming_scratch_bytes(lat_h, lat_w);
-  codec_arena.ensure(checked::round_up(ws_bytes, k_arena_align_bytes));
 
   const int max_chunk_frames = std::min(
       dec_frames,
       tela::magi2::turbo_vaed_max_keep_frames(config.first_chunk_size, config.step_size,
                                               config.temporal_compression_ratio));
-  std::vector<float> chunk_host(checked::mul(std::size_t(max_chunk_frames), frame_rgb_floats));
+  const std::size_t chunk_u8_bytes = checked::mul(std::size_t(max_chunk_frames), frame_rgb_bytes);
+  const std::size_t o_u8 = checked::round_up(ws_bytes, k_arena_align_bytes);
+  codec_arena.ensure(checked::add(o_u8, checked::round_up(chunk_u8_bytes, k_arena_align_bytes)));
+  auto* d_chunk_u8 = reinterpret_cast<std::uint8_t*>(codec_arena.at(o_u8));
 
   const int total_frames = dec_frames + tail;
   VideoFrames out{};
   out.frame_count = total_frames;
   out.width = width;
   out.height = height;
-  out.frames.resize(checked::mul(std::size_t(total_frames), frame_rgb_floats));
+  out.frames.resize(checked::mul(std::size_t(total_frames), frame_rgb_bytes));
 
   int decoded_frames = 0;
   auto on_chunk = [&](const tela::magi2::DecodeChunk& chunk) {
     TELA_CHECK(chunk.rgb_tchw_dev != nullptr && chunk.frame_begin == decoded_frames && chunk.frame_count > 0 &&
                    chunk.frame_count <= max_chunk_frames && chunk.frame_begin + chunk.frame_count <= dec_frames,
                "magi2::decode::video_latent: chunk frame range out of bounds");
-    const std::size_t chunk_floats = checked::mul(std::size_t(chunk.frame_count), frame_rgb_floats);
-    const std::size_t chunk_bytes = checked::mul(chunk_floats, sizeof(float));
-    stage.download(chunk_host.data(), chunk.rgb_tchw_dev, chunk_bytes, stream);
-    for (int f = 0; f < chunk.frame_count; ++f) {
-      const float* src_frame = chunk_host.data() + static_cast<std::size_t>(f) * frame_rgb_floats;
-      std::uint8_t* dst_frame = out.frames.data() + static_cast<std::size_t>(chunk.frame_begin + f) * frame_rgb_floats;
-      for (std::size_t i = 0; i < hw; ++i) {
-        for (int c = 0; c < k_rgb_channels; ++c) {
-          const float v = std::clamp(src_frame[static_cast<std::size_t>(c) * hw + i] * 0.5f + 0.5f, 0.0f, 1.0f);
-          dst_frame[i * std::size_t(k_rgb_channels) + static_cast<std::size_t>(c)] =
-              static_cast<std::uint8_t>(std::lround(v * 255.0f));
-        }
-      }
-    }
+    tela::magi2::ops::f32_tchw_to_u8_thwc(chunk.rgb_tchw_dev, d_chunk_u8, chunk.frame_count, height, width, stream);
+    const std::size_t chunk_bytes = checked::mul(std::size_t(chunk.frame_count), frame_rgb_bytes);
+    std::uint8_t* dst = out.frames.data() + checked::mul(std::size_t(chunk.frame_begin), frame_rgb_bytes);
+    stage.download(dst, d_chunk_u8, chunk_bytes, stream);
     decoded_frames += chunk.frame_count;
   };
 
@@ -148,10 +140,10 @@ VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, in
 
   for (int extra = 0; extra < tail; ++extra) {
     const std::byte* last = reinterpret_cast<const std::byte*>(
-        out.frames.data() + static_cast<std::size_t>(dec_frames - 1) * frame_rgb_floats);
+        out.frames.data() + static_cast<std::size_t>(dec_frames - 1) * frame_rgb_bytes);
     std::byte* dst = reinterpret_cast<std::byte*>(
-        out.frames.data() + static_cast<std::size_t>(dec_frames + extra) * frame_rgb_floats);
-    std::memcpy(dst, last, frame_rgb_floats);
+        out.frames.data() + static_cast<std::size_t>(dec_frames + extra) * frame_rgb_bytes);
+    std::memcpy(dst, last, frame_rgb_bytes);
   }
   return out;
 }

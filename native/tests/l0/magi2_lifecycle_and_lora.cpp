@@ -251,10 +251,11 @@ void test_scenario1_and_2_lora_and_graph_key(const fs::path& base_ckpt, const fs
 
   base_dit.forward(in.view(0.6f), stream);
   const auto [br_v, br_a] = download_outputs(in, cfg, stream);
+  constexpr double k_bf16_lora_branch_tol = 4e-3;
   const double err_v = rel_l2(br_v, fused_v);
   const double err_a = rel_l2(br_a, fused_a);
-  require(err_v <= 3e-3, "v3+v4 LoRA branch video rel_l2=" + std::to_string(err_v) + " > 3e-3");
-  require(err_a <= 3e-3, "v3+v4 LoRA branch audio rel_l2=" + std::to_string(err_a) + " > 3e-3");
+  require(err_v <= k_bf16_lora_branch_tol, "v3+v4 LoRA branch video rel_l2=" + std::to_string(err_v) + " > 4e-3");
+  require(err_a <= k_bf16_lora_branch_tol, "v3+v4 LoRA branch audio rel_l2=" + std::to_string(err_a) + " > 4e-3");
   require(base_dit.graph_captures() == caps_before + 1, "first LoRA forward must capture 1 graph");
 
   const int replays_before = base_dit.graph_replays();

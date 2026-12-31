@@ -146,7 +146,7 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
     quantize(src, dims, a.query_permutation, a.key_permutation, order, b, stream);
     quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, false);
   }
-  if (a.sinks != nullptr) compute_q_sink(dims, b, a.sinks, stream);
+  if (a.sinks != nullptr) compute_q_sink(dims, b, a.sinks, stream, active_row_limit(dims, order));
   route(dims, b, stream);
   run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v, 0, a.sinks != nullptr);
 }
