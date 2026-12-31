@@ -49,6 +49,8 @@ class TurboVAED {
   const TurboVAEDConfig& config() const noexcept;
 
   static int output_frames(int lat_t) noexcept;
+  static std::size_t estimate_streaming_vram_bytes(const std::filesystem::path& path, int lat_h, int lat_w,
+                                                   int tile_px = 0);
   std::size_t scratch_bytes(int lat_t, int lat_h, int lat_w, int tile_px = 0) const;
   std::size_t streaming_scratch_bytes(int lat_h, int lat_w, int tile_px = 0) const;
 

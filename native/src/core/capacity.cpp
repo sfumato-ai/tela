@@ -263,6 +263,15 @@ Ledger::Grant reserve_device_vram(int device, std::size_t bytes) {
 
 namespace tela::vram {
 
+std::size_t headroom_bytes(int device) noexcept {
+  if (!os::has_cuda_driver()) return k_min_safety_bytes;
+  const int dev = cuda::resolve_dev(device, 0);
+  if (dev < 0) return k_min_safety_bytes;
+  const auto info = cuda::try_device_vram_info(dev);
+  if (!info.has_value()) return k_min_safety_bytes;
+  return steady_floor_bytes(cuda::is_wddm_device(dev), info->total_bytes);
+}
+
 std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_bytes, std::size_t fixed_bytes) {
   if (!os::has_cuda_driver()) throw std::runtime_error("vram::usable_bytes: no CUDA driver");
   int dev = device;

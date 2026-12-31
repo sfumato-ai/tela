@@ -47,12 +47,12 @@ struct SamplingRequest {
   const float* d_init_aud = nullptr;
   const float* d_init_prev_vid = nullptr;
   const float* d_init_prev_aud = nullptr;
-  int vid_channels = 48;
+  int vid_channels = 0;
   std::size_t vid_spatial = 0;
   int video_t = 0;
   int video_h = 0;
   int video_w = 0;
-  int aud_channels = 64;
+  int aud_channels = 0;
   std::size_t aud_spatial = 0;
   int start_step = 0;
   bool video_all_locked = false;

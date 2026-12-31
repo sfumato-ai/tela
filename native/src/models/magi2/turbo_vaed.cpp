@@ -634,6 +634,28 @@ int TurboVAED::output_frames(int lat_t) noexcept {
   return turbo_vaed_output_frames(lat_t, wv::k_temporal_ratio);
 }
 
+std::size_t TurboVAED::estimate_streaming_vram_bytes(const std::filesystem::path& path, int lat_h, int lat_w,
+                                                     int tile_px) {
+  const Safetensors st(path);
+  TELA_CHECK(is_turbo_vaed_checkpoint(st), "TurboVAED: not a TurboVAED checkpoint: " + parse::utf8_from_path(path));
+  const TurboVAEDConfig cfg = probe_config(st, path);
+  TurboWeights dummy{};
+  TurboPacker meas{.st = &st, .bump = Bump::measure()};
+  walk_turbo_weights(meas, cfg, dummy);
+  const std::size_t weights_b = meas.bump.bytes();
+  const int lat_t_probe = cfg.first_chunk_size + cfg.step_size + 1;
+  nn::Ctx m = nn::Ctx::measure();
+  decode_impl(m, cfg, dummy, nullptr, lat_t_probe, lat_h, lat_w, nullptr, tile_px, nullptr);
+  const int full_h = lat_h * cfg.spatial_compression_ratio;
+  const int full_w = lat_w * cfg.spatial_compression_ratio;
+  const int max_keep = turbo_vaed_max_keep_frames(cfg.first_chunk_size, cfg.step_size, cfg.temporal_compression_ratio);
+  const std::size_t chunk_u8_b =
+      checked::mul(checked::mul(std::size_t(max_keep), std::size_t(k_rgb_channels)),
+                   checked::mul(std::size_t(full_h), std::size_t(full_w)));
+  return checked::add(weights_b,
+                      checked::add(checked::round_up(m.total_bytes(), 256u), checked::round_up(chunk_u8_b, 256u)));
+}
+
 std::size_t TurboVAED::scratch_bytes(int lat_t, int lat_h, int lat_w, int tile_px) const {
   TELA_CHECK(is_loaded(), "TurboVAED: weights not loaded");
   nn::Ctx m = nn::Ctx::measure();
