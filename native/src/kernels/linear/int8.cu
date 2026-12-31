@@ -471,39 +471,98 @@ __device__ __forceinline__ void unpack_u4_to_f16(uint4 r0, uint4 r1, float (&dst
   }
 }
 
+// XOR-swizzled 16x16 layout (idx = row*16 + (col ^ (row>>1))): 0 bank conflicts on both 32-lane write & 16x16 read.
+__device__ __forceinline__ void unpack_u4_to_smem_swz(uint4 u, float* scratch, int base_off, int lane) {
+  const auto* p = reinterpret_cast<const __nv_bfloat162*>(&u);
+  const int row = lane >> 1;
+  const int half8 = (lane & 1) << 3;
+  const int row_base = base_off + row * 16;
+  const int swz = row >> 1;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 f = __bfloat1622float2(p[k]);
+    scratch[row_base + ((half8 + 2 * k) ^ swz)] = f.x;
+    scratch[row_base + ((half8 + 2 * k + 1) ^ swz)] = f.y;
+  }
+}
+
+__device__ __forceinline__ void rotate_pair_from_warp(uint4 u_sub0, uint4 u_sub1, float* scratch, int warp, int lane,
+                                                      float (&v)[16]) {
+  const int sub = lane >> 4, t = lane & 15;
+  const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
+  const int warp_off = (warp * 2) * smem_group_stride;
+  __syncwarp(all_lanes);
+  unpack_u4_to_smem_swz(u_sub0, scratch, warp_off, lane);
+  unpack_u4_to_smem_swz(u_sub1, scratch, warp_off + smem_group_stride, lane);
+  __syncwarp(all_lanes);
+  int self_off = warp_off + sub * smem_group_stride;
+  // Prevents ptxas hoisting XOR read addresses ahead of unpack_u4_to_smem_swz (0 spills).
+  asm volatile("" : "+r"(self_off));
+#pragma unroll
+  for (int p = 0; p < 8; ++p) {
+    const int col = t ^ p;
+    v[2 * p] = scratch[self_off + (2 * p) * 16 + col];
+    v[2 * p + 1] = scratch[self_off + (2 * p + 1) * 16 + col];
+  }
+  __syncwarp(half_mask);
+#pragma unroll
+  for (int d2 = 0; d2 < 4; ++d2) {
+    const float a0 = v[d2], a1 = v[d2 + 4], a2 = v[d2 + 8], a3 = v[d2 + 12];
+    const float s = (a0 + a1) + (a2 + a3);
+    v[d2] = s - 2.f * a3, v[d2 + 4] = s - 2.f * a2, v[d2 + 8] = s - 2.f * a1, v[d2 + 12] = s - 2.f * a0;
+  }
+#pragma unroll
+  for (int q = 0; q < 16; q += 4) {
+    const float a0 = v[q], a1 = v[q + 1], a2 = v[q + 2], a3 = v[q + 3];
+    const float s = (a0 + a2) + (a1 + a3);
+    v[q] = s - 2.f * a3, v[q + 1] = s - 2.f * a2, v[q + 2] = s - 2.f * a1, v[q + 3] = s - 2.f * a0;
+  }
+#pragma unroll
+  for (int r = 0; r < 16; ++r) scratch[self_off + t * 17 + r] = v[r];
+  __syncwarp(half_mask);
+#pragma unroll
+  for (int r = 0; r < 16; ++r) v[r] = scratch[self_off + r * 17 + t];
+  __syncwarp(half_mask);
+#pragma unroll
+  for (int d0 = 0; d0 < 4; ++d0) {
+    const float a0 = v[d0], a1 = v[d0 + 4], a2 = v[d0 + 8], a3 = v[d0 + 12];
+    const float s = (a0 + a1) + (a2 + a3);
+    v[d0] = s - 2.f * a3, v[d0 + 4] = s - 2.f * a2, v[d0 + 8] = s - 2.f * a1, v[d0 + 12] = s - 2.f * a0;
+  }
+#pragma unroll
+  for (int q = 0; q < 16; q += 4) {
+    const float a0 = v[q], a1 = v[q + 1], a2 = v[q + 2], a3 = v[q + 3];
+    const float s = (a0 + a1) + (a2 + a3);
+    v[q] = (s - 2.f * a3) * 0.0625f, v[q + 1] = (s - 2.f * a2) * 0.0625f;
+    v[q + 2] = (s - 2.f * a1) * 0.0625f, v[q + 3] = (s - 2.f * a0) * 0.0625f;
+  }
+}
+
+// Warp-direct unpack into rotate SMEM eliminates staged transpose & cuts CTA barriers from 7 to 3.
 template <bool EmitNorm>
 __global__ void __launch_bounds__(norm_warps * 32, 4)
     quantize_norm_rows_pair_g21(NormArgs a, const __nv_bfloat16* x, int begin, int rows, std::int8_t* codes,
                                 float* scale, int cols, __nv_bfloat16* norm_out) {
-  __shared__ union {
-    float scratch[norm_half_warps * smem_group_stride];
-    uint4 staged[28 * 32];
-  } smem;
+  __shared__ float scratch[norm_half_warps * smem_group_stride];
   __shared__ float warp_sum[2][norm_warps], warp_peak[norm_warps];
   __shared__ int s_mod[2];
 
   const int idx0 = int(blockIdx.x) * 2;
-  const int idx1 = idx0 + 1;
-  const bool has1 = idx1 < rows;
+  const bool has1 = (idx0 + 1) < rows;
   const int row0 = begin + idx0;
-  const int row1 = begin + (has1 ? idx1 : idx0);
+  const int row1 = begin + (has1 ? idx0 + 1 : idx0);
   const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31, n_groups = cols / group;
-  const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
-  const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
-  float* sm = smem.scratch + hw * smem_group_stride;
-  const std::size_t base0 = std::size_t(row0) * cols;
-  const std::size_t base1 = std::size_t(row1) * cols;
 
   const std::uint64_t pf = l2::policy<l2::Evict::first>();
   const std::uint64_t pl = l2::policy<l2::Evict::last>();
-  uint4 held0[3], held1[3];
+  uint4 held0[3] = {}, held1[3] = {};
   float sum0 = 0.f, sum1 = 0.f;
 #pragma unroll
   for (int g0 = 0; g0 < 3; ++g0) {
     const int g = warp + g0 * norm_warps;
     if (g >= n_groups) continue;
     const int c = g * group + 8 * lane;
-    held0[g0] = l2::ld_stream<l2::Evict::first>(x + base0 + c, pf);
+    held0[g0] = l2::ld_stream<l2::Evict::first>(x + std::size_t(row0) * cols + c, pf);
     const auto* hp0 = reinterpret_cast<const __nv_bfloat162*>(&held0[g0]);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -512,7 +571,7 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
       sum0 = fmaf(hv.y, hv.y, sum0);
     }
     if (has1) {
-      held1[g0] = l2::ld_stream<l2::Evict::first>(x + base1 + c, pf);
+      held1[g0] = l2::ld_stream<l2::Evict::first>(x + std::size_t(row1) * cols + c, pf);
       const auto* hp1 = reinterpret_cast<const __nv_bfloat162*>(&held1[g0]);
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
@@ -551,10 +610,6 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
   const float* sh_ptr1 = a.shift + std::size_t(mod1) * a.stride;
   const float* sc_ptr1 = a.scale + std::size_t(mod1) * a.stride;
   const bool same_mod = (mod0 == mod1);
-  const int st_lane = swz_staged_u4(lane);
-  const int st_t0 = swz_staged_u4(2 * t);
-  const int st_t1 = swz_staged_u4(2 * t + 1);
-  uint4 rem1[2];
 #pragma unroll
   for (int g0 = 0; g0 < 3; ++g0) {
     const int g = warp + g0 * norm_warps;
@@ -566,7 +621,7 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
     const float4 sc0 = add1_f4(ld_f4_last(sc_ptr0 + c, pl));
     const float4 sc1 = add1_f4(ld_f4_last(sc_ptr0 + c + 4, pl));
     const uint4 m0 = mod_bf16x8_loaded(held0[g0], wraw, sh0, sc0, sh1, sc1, inv0);
-    smem.staged[g * 32 + st_lane] = m0;
+    held0[g0] = m0;
     if constexpr (EmitNorm) {
       l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(idx0) * cols + c),
                          *reinterpret_cast<const float4*>(&m0));
@@ -578,33 +633,24 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
                                                add1_f4(ld_f4_last(sc_ptr1 + c, pl)),
                                                ld_f4_last(sh_ptr1 + c + 4, pl),
                                                add1_f4(ld_f4_last(sc_ptr1 + c + 4, pl)), inv1);
+      held1[g0] = m1;
       if constexpr (EmitNorm) {
-        l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(idx1) * cols + c),
+        l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(idx0 + 1) * cols + c),
                            *reinterpret_cast<const float4*>(&m1));
       }
-      if (g0 == 0) smem.staged[(21 + warp) * 32 + st_lane] = m1;
-      else rem1[g0 - 1] = m1;
     }
   }
-  __syncthreads();
 
   float va[16], vb[16];
-  unpack_u4_to_f16(smem.staged[hw * 32 + st_t0], smem.staged[hw * 32 + st_t1], va);
-  const bool b_is_row0 = (hw < 7);
-  const bool b_valid = b_is_row0 ? (14 + hw < n_groups) : has1;
-  if (b_valid) {
-    const int sslot = 14 + hw;
-    unpack_u4_to_f16(smem.staged[sslot * 32 + st_t0], smem.staged[sslot * 32 + st_t1], vb);
-  }
-  __syncthreads();
+  rotate_pair_from_warp(held0[0], held0[1], scratch, warp, lane, va);
+  rotate_pair_from_warp(held0[2], held1[0], scratch, warp, lane, vb);
 
-  rotate_group16(va, sm, t, half_mask);
-  if (b_valid) rotate_group16(vb, sm, t, half_mask);
-
+  const int sub = lane >> 4, t = lane & 15;
+  const bool g2_valid = (warp + 2 * norm_warps) < n_groups;
   float peak0 = 0.f;
 #pragma unroll
   for (int j = 0; j < 16; ++j) peak0 = fmaxf(peak0, fabsf(va[j]));
-  if (b_is_row0 && b_valid) {
+  if (sub == 0 && g2_valid) {
 #pragma unroll
     for (int j = 0; j < 16; ++j) peak0 = fmaxf(peak0, fabsf(vb[j]));
   }
@@ -614,31 +660,24 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
   __syncthreads();
 #pragma unroll
   for (int w = 0; w < norm_warps; ++w) peak0 = fmaxf(peak0, warp_peak[w]);
+  // Barrier prevents ptxas hoisting codes/scale address materialization ahead of rotate_pair_from_warp.
+  asm volatile("" : "+f"(peak0));
   const float top0 = fmaxf(peak0, 1e-30f), inv_s0 = 127.f / top0;
   if (tid == 0) scale[idx0] = top0 / 127.f;
-  if (has1) {
-    smem.staged[warp * 32 + st_lane] = rem1[0];
-    if (14 + warp < n_groups) smem.staged[(7 + warp) * 32 + st_lane] = rem1[1];
-  }
-  store_q16_cs(va, inv_s0, codes + std::size_t(idx0) * cols + hw * group + 16 * t);
-  if (b_is_row0 && b_valid) {
-    store_q16_cs(vb, inv_s0, codes + std::size_t(idx0) * cols + (14 + hw) * group + 16 * t);
+  store_q16_cs(va, inv_s0, codes + std::size_t(idx0) * cols + (warp + sub * norm_warps) * group + 16 * t);
+  if (sub == 0 && g2_valid) {
+    store_q16_cs(vb, inv_s0, codes + std::size_t(idx0) * cols + (warp + 2 * norm_warps) * group + 16 * t);
   }
 
   if (has1) {
-    __syncthreads();
-    const int g1 = 7 + hw;
-    const bool c_valid = (g1 < n_groups);
-    if (c_valid) unpack_u4_to_f16(smem.staged[hw * 32 + st_t0], smem.staged[hw * 32 + st_t1], va);
-    __syncthreads();
-    if (c_valid) rotate_group16(va, sm, t, half_mask);
-
+    rotate_pair_from_warp(held1[1], held1[2], scratch, warp, lane, va);
+    const bool a1_valid = (sub == 0) || g2_valid;
     float peak1 = 0.f;
-    if (c_valid) {
+    if (a1_valid) {
 #pragma unroll
       for (int j = 0; j < 16; ++j) peak1 = fmaxf(peak1, fabsf(va[j]));
     }
-    if (!b_is_row0) {
+    if (sub == 1) {
 #pragma unroll
       for (int j = 0; j < 16; ++j) peak1 = fmaxf(peak1, fabsf(vb[j]));
     }
@@ -648,10 +687,13 @@ __global__ void __launch_bounds__(norm_warps * 32, 4)
     __syncthreads();
 #pragma unroll
     for (int w = 0; w < norm_warps; ++w) peak1 = fmaxf(peak1, warp_peak[w]);
+    asm volatile("" : "+f"(peak1));
     const float top1 = fmaxf(peak1, 1e-30f), inv_s1 = 127.f / top1;
-    if (tid == 0) scale[idx1] = top1 / 127.f;
-    if (c_valid) store_q16_cs(va, inv_s1, codes + std::size_t(idx1) * cols + g1 * group + 16 * t);
-    if (!b_is_row0) store_q16_cs(vb, inv_s1, codes + std::size_t(idx1) * cols + (hw - 7) * group + 16 * t);
+    if (tid == 0) scale[idx0 + 1] = top1 / 127.f;
+    if (a1_valid) {
+      store_q16_cs(va, inv_s1, codes + std::size_t(idx0 + 1) * cols + (warp + (sub + 1) * norm_warps) * group + 16 * t);
+    }
+    if (sub == 1) store_q16_cs(vb, inv_s1, codes + std::size_t(idx0 + 1) * cols + warp * group + 16 * t);
   }
 }
 
@@ -1021,6 +1063,7 @@ void launch_quantize_norm(int n_groups, const NormArgs& a, bool has_residual, __
       launch_quantize_norm_exact<1, 2, EmitNorm>(a, has_residual, x, begin, rows, codes, scale, cols, norm_out, stream);
     } else if (n_groups <= norm_warps * 3) {
       if (!has_residual) {
+        kernels::configure_smem<quantize_norm_rows_pair_g21<EmitNorm>, true>(0);
         quantize_norm_rows_pair_g21<EmitNorm><<<div_up(rows, 2), norm_warps * 32, 0, stream>>>(
             a, x, begin, rows, codes, scale, cols, norm_out);
         CUDA_CHECK(cudaGetLastError());

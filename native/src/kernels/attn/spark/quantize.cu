@@ -144,14 +144,16 @@ __global__ void quantize_pool(const float* pool_mean, const float* k_mean, std::
   tela::kernels::pdl_launch_dependents();
 }
 
+// Register-accumulated qsum + bank-conflict-free [4][4][32] warp reductions drop SMEM 18.9KiB->4.2KiB.
 template <bool is_qkv>
-__global__ void __launch_bounds__(gather_threads)
+__global__ void __launch_bounds__(gather_threads, 4)
     quantize_q_vpeak_samplek_kernel(const Source src, Buffers b, const std::int32_t* query_permutation,
                                     const std::int32_t* order, int rows, int queries, int tiles, int padded,
                                     int video_tokens, int k_stride) {
-  __shared__ __align__(16) __nv_bfloat16 staged[tile * head_dim];
-  __shared__ float v_peak[4][head_dim];
-  __shared__ __align__(16) float scratch[head_dim];
+  __shared__ float sm_v[4][4][32];
+  __shared__ float sm_q[4][4][32];
+  __shared__ float warp_max[4];
+  __shared__ __align__(16) std::int8_t sm_cbytes[head_dim];
   tela::kernels::pdl_wait();
 
   const int h = blockIdx.x, qb = blockIdx.y;
@@ -160,76 +162,135 @@ __global__ void __launch_bounds__(gather_threads)
   const bool do_k = (k_stride <= 1) || (qb % k_stride == 0);
 
   float top[4] = {0.f, 0.f, 0.f, 0.f};
+  float qsum[4] = {0.f, 0.f, 0.f, 0.f};
   float ksum[4] = {0.f, 0.f, 0.f, 0.f};
-  for (int t = warp; t < tile; t += gather_warps) {
-    if (t < len) {
-      const int e = map_row(t0 + t, query_permutation, order, rows, video_tokens, h);
-      float x[4] = {0.f, 0.f, 0.f, 0.f};
-      uint2 packed;
-      if constexpr (is_qkv) {
-        if (e < queries) load_head_row(src.q, src.q_norm, src, e, h, lane, x);
-        packed = pack_bf16x4(x);
-        unpack_bf16x4(packed, x);
-      } else {
-        packed = (e < queries)
-                     ? l2::load_u32x2_cs(src.q + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane)
-                     : make_uint2(0u, 0u);
-        unpack_bf16x4(packed, x);
+  const std::size_t head_off = std::size_t(h) * src.head_stride + 4 * lane;
+  const long long k_stride_row = kv_stride_of(src);
+  int t_cur = warp;
+  if (t_cur < len) {
+    int e_cur = map_row(t0 + t_cur, query_permutation, order, rows, video_tokens, h);
+    uint2 q_raw = (e_cur < queries) ? l2::load_u32x2_cs(src.q + std::size_t(e_cur) * src.row_stride + head_off)
+                                    : make_uint2(0u, 0u);
+    uint2 v_raw = l2::load_u32x2_cs(src.v + std::size_t(t0 + t_cur) * src.row_stride + head_off);
+    uint2 k_raw = do_k ? l2::load_u32x2_cs(src.k + std::size_t(e_cur) * k_stride_row + head_off)
+                       : make_uint2(0u, 0u);
+    for (; t_cur < len; t_cur += gather_warps) {
+      const int t_nxt = t_cur + gather_warps;
+      int e_nxt = 0;
+      uint2 q_nxt = make_uint2(0u, 0u), v_nxt = make_uint2(0u, 0u), k_nxt = make_uint2(0u, 0u);
+      if (t_nxt < len) {
+        e_nxt = map_row(t0 + t_nxt, query_permutation, order, rows, video_tokens, h);
+        q_nxt = (e_nxt < queries) ? l2::load_u32x2_cs(src.q + std::size_t(e_nxt) * src.row_stride + head_off)
+                                  : make_uint2(0u, 0u);
+        v_nxt = l2::load_u32x2_cs(src.v + std::size_t(t0 + t_nxt) * src.row_stride + head_off);
+        if (do_k) k_nxt = l2::load_u32x2_cs(src.k + std::size_t(e_nxt) * k_stride_row + head_off);
       }
-      *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = packed;
+
+      float x[4];
+      unpack_bf16x4(q_raw, x);
+      if constexpr (is_qkv) {
+        if (e_cur < queries && !(src.reuse_tail && e_cur >= src.queries)) {
+          apply_norm_rope(x, src.q_norm, src.rope, src.eps, e_cur, lane);
+        }
+        unpack_bf16x4(pack_bf16x4(x), x);
+      }
+#pragma unroll
+      for (int c = 0; c < 4; ++c) qsum[c] += x[c];
 
       float a = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
 #pragma unroll
       for (int o = 16; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
       const float scale = fmaxf(a / 127.0f, 1e-8f);
-      if (lane == 0) b.q_scale[std::size_t(h) * rows + (t0 + t)] = scale;
+      if (lane == 0) b.q_scale[std::size_t(h) * rows + (t0 + t_cur)] = scale;
       const float inv = 1.f / scale;
-      l2::store_u32_cs(b.q + (std::size_t(h) * rows + (t0 + t)) * head_dim + permute_dim(4 * lane),
+      l2::store_u32_cs(b.q + (std::size_t(h) * rows + (t0 + t_cur)) * head_dim + permute_dim(4 * lane),
                        pack_clamped_s8x4(x[0], x[1], x[2], x[3], inv));
 
       float v[4];
-      unpack_bf16x4(
-          l2::load_u32x2_cs(src.v + std::size_t(t0 + t) * src.row_stride + h * src.head_stride + 4 * lane), v);
+      unpack_bf16x4(v_raw, v);
 #pragma unroll
       for (int c = 0; c < 4; ++c) top[c] = fmaxf(top[c], fabsf(v[c]));
 
       if (do_k) {
         float kx[4];
+        unpack_bf16x4(k_raw, kx);
         if constexpr (is_qkv) {
-          load_head_row(src.k, src.k_norm, src, e, h, lane, kx);
+          if (!(src.reuse_tail && e_cur >= src.queries)) {
+            apply_norm_rope(kx, src.k_norm, src.rope, src.eps, e_cur, lane);
+          }
           unpack_bf16x4(pack_bf16x4(kx), kx);
-        } else {
-          unpack_bf16x4(
-              l2::load_u32x2_cs(src.k + std::size_t(e) * src.row_stride + h * src.head_stride + 4 * lane),
-              kx);
         }
 #pragma unroll
         for (int c = 0; c < 4; ++c) ksum[c] += kx[c];
       }
-    } else {
-      *reinterpret_cast<uint2*>(staged + t * head_dim + 4 * lane) = make_uint2(0u, 0u);
+
+      e_cur = e_nxt;
+      q_raw = q_nxt;
+      v_raw = v_nxt;
+      k_raw = k_nxt;
     }
   }
 
   if (warp < 4) {
 #pragma unroll
-    for (int c = 0; c < 4; ++c) v_peak[warp][4 * lane + c] = top[c];
+    for (int c = 0; c < 4; ++c) {
+      sm_v[warp][c][lane] = top[c];
+      sm_q[warp][c][lane] = qsum[c];
+    }
   }
   __syncthreads();
   if (warp >= 4) {
 #pragma unroll
-    for (int c = 0; c < 4; ++c) v_peak[warp - 4][4 * lane + c] = fmaxf(v_peak[warp - 4][4 * lane + c], top[c]);
+    for (int c = 0; c < 4; ++c) {
+      sm_v[warp - 4][c][lane] = fmaxf(sm_v[warp - 4][c][lane], top[c]);
+      sm_q[warp - 4][c][lane] += qsum[c];
+    }
   }
   __syncthreads();
-  if (tid < head_dim) {
-    const float peak = fmaxf(fmaxf(v_peak[0][tid], v_peak[1][tid]), fmaxf(v_peak[2][tid], v_peak[3][tid]));
-    if (peak > b.v_scale[h * head_dim + tid])
-      atomicMax(reinterpret_cast<unsigned int*>(&b.v_scale[h * head_dim + tid]), __float_as_uint(peak));
+  float mean_v = 0.f;
+  if (warp < 4) {
+    const int ch = 4 * lane + warp;
+    const float peak = fmaxf(fmaxf(sm_v[0][warp][lane], sm_v[1][warp][lane]),
+                             fmaxf(sm_v[2][warp][lane], sm_v[3][warp][lane]));
+    if (peak > b.v_scale[h * head_dim + ch])
+      atomicMax(reinterpret_cast<unsigned int*>(&b.v_scale[h * head_dim + ch]), __float_as_uint(peak));
+    mean_v = (sm_q[0][warp][lane] + sm_q[1][warp][lane] + sm_q[2][warp][lane] + sm_q[3][warp][lane]) /
+             static_cast<float>(len);
+    b.centroid_mean[(std::size_t(h) * padded + qb) * head_dim + ch] = mean_v;
+    float m = fabsf(mean_v);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) warp_max[warp] = m;
   }
+  __syncthreads();
+  const float cscale = fmaxf(fmaxf(fmaxf(warp_max[0], warp_max[1]), fmaxf(warp_max[2], warp_max[3])) / 127.0f, 1e-8f);
+  if (warp < 4) sm_cbytes[permute_dim(4 * lane + warp)] = to_int8(mean_v, 1.f / cscale);
+  __syncthreads();
+  const std::size_t tile_of_head = std::size_t(h) * tiles + qb;
+  if (tid < head_dim / 16) {
+    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    l2::st16<l2::Evict::first>(b.centroid + tile_of_head * head_dim + tid * 16,
+                               reinterpret_cast<const uint4*>(sm_cbytes)[tid], pol);
+  }
+  if (tid == 0) b.centroid_scale[tile_of_head] = cscale;
 
-  if (do_k) reduce_warp8_to_pool(v_peak, ksum, warp, lane, tid, len, h, qb, k_stride, padded, b.pool_mean);
-
-  store_tile_centroid(staged, scratch, len, tid, h, qb, tiles, padded, b);
+  if (do_k) {
+    if (warp < 4) {
+#pragma unroll
+      for (int c = 0; c < 4; ++c) sm_v[warp][c][lane] = ksum[c];
+    }
+    __syncthreads();
+    if (warp >= 4) {
+#pragma unroll
+      for (int c = 0; c < 4; ++c) sm_v[warp - 4][c][lane] += ksum[c];
+    }
+    __syncthreads();
+    if (warp < 4) {
+      const float sum = sm_v[0][warp][lane] + sm_v[1][warp][lane] + sm_v[2][warp][lane] + sm_v[3][warp][lane];
+      const int slot = (k_stride <= 1) ? qb : (qb / k_stride);
+      b.pool_mean[(std::size_t(h) * padded + slot) * head_dim + 4 * lane + warp] = sum / static_cast<float>(len);
+    }
+  }
   tela::kernels::pdl_launch_dependents();
 }
 

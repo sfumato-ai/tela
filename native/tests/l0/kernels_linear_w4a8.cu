@@ -329,6 +329,98 @@ int main(int argc, char** argv) {
     check_plain(rng, 145, 512, 320, 32, 64, true);
     check_plain(rng, 145, 512, 512, 0, 256, false);
     check_epilogues_and_norm(rng, 145, 512, 512, 32, 256);
+    {
+      const auto np_g21 = test_gpu::check_int4_quantize_norm(rng, linear::Path::w4a8, 17, 6001, 256, 5376, 32, 256);
+      std::printf("  [PASS] quantize_norm+residual g21 M=6001 N=256 K=5376 g=256 r=32 -> rel_l2=%.6f\n", np_g21.y_rel);
+      require(np_g21.y_rel < 2e-3, "w4a8 quantize_norm g21 mismatch vs reference");
+
+      constexpr int m_g21 = 17644, k_g21 = 5376, n_g21 = 256, r_g21 = 32, g_g21 = 256;
+      const Int4DeviceWeight dw_g(test_gpu::make_int4_weight(rng, n_g21, k_g21, r_g21, g_g21));
+      const auto hx_g = test_gpu::rand_bf16_g4(rng, sz(m_g21, k_g21));
+      const auto hy_g = test_gpu::rand_bf16_g4(rng, sz(m_g21, k_g21), 0.5);
+      std::vector<__nv_bfloat16> nw_g(k_g21);
+      for (auto& v : nw_g) v = __float2bfloat16_rn(static_cast<float>(0.8 + 0.4 * rng.uniform()));
+      const std::vector<norm::Range> hr_g{{0, 10000, 0}, {10000, 15000, 1}, {15000, m_g21, 2}};
+      DeviceBuf<__nv_bfloat16> dx1(hx_g), dx2(hx_g), dy_g(hy_g), dnw(nw_g), dmod(hx_g.size()), dno(hx_g.size());
+      const DeviceBuf<float> dsh(test_gpu::rand_f32_g4(rng, sz(3, k_g21), 0.1)),
+          dsc(test_gpu::rand_f32_g4(rng, sz(3, k_g21), 0.1)), dgt(test_gpu::rand_f32_g4(rng, sz(3, k_g21), 0.3));
+      const DeviceBuf<norm::Range> dr_g(hr_g);
+      norm::gate(dx1.ptr, dy_g.ptr, dgt.ptr, k_g21, dr_g.ptr, 3, k_g21, 0);
+      norm::modulate(dx1.ptr, dnw.ptr, 1e-6f, dsh.ptr, dsc.ptr, k_g21, dr_g.ptr, 3, k_g21, dmod.ptr, 0);
+      const std::size_t cb_g = test_gpu::int4_coded_bytes(linear::Path::w4a8, m_g21, k_g21, r_g21, g_g21);
+      DeviceBuf<std::uint8_t> m1_g(cb_g), m2_g(cb_g);
+      const auto c1_g = linear::quantize(linear::Format::int4, linear::Path::w4a8, linear::Input::plain, dmod.ptr,
+                                         m_g21, k_g21, m1_g.ptr, 0, &dw_g.view);
+      const linear::Norm nc_g{dnw.ptr, 1e-6f, dsh.ptr, dsc.ptr, k_g21, dr_g.ptr, 3, linear::Residual{dy_g.ptr, dgt.ptr}};
+      const auto c2_g = linear::quantize_norm(linear::Format::int4, linear::Path::w4a8, nc_g, dx2.ptr, 0, m_g21, k_g21,
+                                              m2_g.ptr, 0, &dw_g.view, dno.ptr);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      const double x_rel = test_gpu::rel_l2(dx2.download(), dx1.download());
+      const double no_rel = test_gpu::rel_l2(dno.download(), dmod.download());
+      const double t_rel = test_gpu::rel_l2(
+          test_gpu::download_vec<__nv_bfloat16>(c2_g.lora_t, sz(m_g21, r_g21)),
+          test_gpu::download_vec<__nv_bfloat16>(c1_g.lora_t, sz(m_g21, r_g21)));
+      const auto q1_g = test_gpu::download_vec<std::int8_t>(c1_g.codes, sz(m_g21, k_g21));
+      const auto q2_g = test_gpu::download_vec<std::int8_t>(c2_g.codes, sz(m_g21, k_g21));
+      std::size_t qd = 0, qbig = 0;
+      for (std::size_t i = 0; i < q1_g.size(); ++i) {
+        const int d = std::abs(int(q1_g[i]) - int(q2_g[i]));
+        if (d) { ++qd; if (d > 1) ++qbig; }
+      }
+      std::printf("  [g21-full M=17644 K=5376] x_rel=%.3e norm_out_rel=%.3e lora_t_rel=%.3e q_diffs=%zu q_big=%zu\n",
+                  x_rel, no_rel, t_rel, qd, qbig);
+      require(x_rel < 1e-4 && no_rel < 1e-3 && t_rel < 2e-3 && qbig == 0, "g21 full output mismatch");
+
+      // Also check s_x, HasResidual=false, single_mod (count=1), row_mod!=nullptr, and smaller K=1536 (num_g=6).
+      const int g_stride = c1_g.scale_stride;
+      const auto s1_g = test_gpu::download_vec<__half>(c1_g.group_scale, sz(k_g21 / g_g21, g_stride));
+      const auto s2_g = test_gpu::download_vec<__half>(c2_g.group_scale, sz(k_g21 / g_g21, g_stride));
+      double s_mx = 0.0;
+      for (std::size_t i = 0; i < s1_g.size(); ++i)
+        s_mx = std::max(s_mx, std::fabs(double(__half2float(s1_g[i])) - double(__half2float(s2_g[i]))));
+      std::printf("  [g21-full s_x] max_abs=%.3e\n", s_mx);
+      require(s_mx < 1e-2, "g21 s_x mismatch");
+
+      for (int k_t : {5376, 1536}) {
+        const int m_t = 4099;
+        const Int4DeviceWeight dwt(test_gpu::make_int4_weight(rng, 256, k_t, 32, 256));
+        const auto hxt = test_gpu::rand_bf16_g4(rng, sz(m_t, k_t));
+        std::vector<__nv_bfloat16> nwt(k_t);
+        for (auto& v : nwt) v = __float2bfloat16_rn(static_cast<float>(0.8 + 0.4 * rng.uniform()));
+        DeviceBuf<__nv_bfloat16> x1t(hxt), x2t(hxt), nwd(nwt), mref(hxt.size()), nout(hxt.size());
+        const DeviceBuf<float> sht(test_gpu::rand_f32_g4(rng, sz(2, k_t), 0.1)),
+            sct(test_gpu::rand_f32_g4(rng, sz(2, k_t), 0.1));
+        const std::vector<norm::Range> r1{{0, m_t, 0}};
+        const DeviceBuf<norm::Range> dr1(r1);
+        std::vector<std::int32_t> hrm(m_t);
+        for (int i = 0; i < m_t; ++i) hrm[i] = (i % 7 == 0) ? 1 : 0;
+        const DeviceBuf<std::int32_t> drm(hrm);
+        for (int mode = 0; mode < 2; ++mode) {
+          if (mode == 0)
+            norm::modulate(x1t.ptr, nwd.ptr, 1e-6f, sht.ptr, sct.ptr, k_t, dr1.ptr, 1, k_t, mref.ptr, 0);
+          else
+            norm::modulate_rows(x1t.ptr, nwd.ptr, 1e-6f, sht.ptr, sct.ptr, k_t, drm.ptr, m_t, k_t, mref.ptr, 0);
+          const std::size_t cbt = test_gpu::int4_coded_bytes(linear::Path::w4a8, m_t, k_t, 32, 256);
+          DeviceBuf<std::uint8_t> cm1(cbt), cm2(cbt);
+          const auto ca = linear::quantize(linear::Format::int4, linear::Path::w4a8, linear::Input::plain, mref.ptr,
+                                           m_t, k_t, cm1.ptr, 0, &dwt.view);
+          linear::Norm nct{nwd.ptr, 1e-6f, sht.ptr, sct.ptr, k_t, mode == 0 ? dr1.ptr : nullptr, mode == 0 ? 1 : 0,
+                           std::nullopt, mode == 1 ? drm.ptr : nullptr};
+          const auto cb2 = linear::quantize_norm(linear::Format::int4, linear::Path::w4a8, nct, x2t.ptr, 0, m_t, k_t,
+                                                 cm2.ptr, 0, &dwt.view, nout.ptr);
+          DeviceBuf<__nv_bfloat16> ya(sz(m_t, 256)), yb(sz(m_t, 256));
+          linear::multiply(linear::Format::int4, linear::Path::w4a8, ca, dwt.view, ya.ptr, 0);
+          linear::multiply(linear::Format::int4, linear::Path::w4a8, cb2, dwt.view, yb.ptr, 0);
+          CUDA_CHECK(cudaDeviceSynchronize());
+          const double yr = test_gpu::rel_l2(yb.download(), ya.download());
+          const double nr = test_gpu::rel_l2(nout.download(), mref.download());
+          const double tr = test_gpu::rel_l2(test_gpu::download_vec<__nv_bfloat16>(cb2.lora_t, sz(m_t, 32)),
+                                             test_gpu::download_vec<__nv_bfloat16>(ca.lora_t, sz(m_t, 32)));
+          std::printf("  [g21 nores K=%d mode=%d] y_rel=%.3e norm_out_rel=%.3e lora_t_rel=%.3e\n", k_t, mode, yr, nr, tr);
+          require(yr < 2e-3 && nr < 1e-3 && tr < 2e-3, "g21 nores mismatch");
+        }
+      }
+    }
     check_epilogues_and_norm(rng, 145, 512, 512, 64, 128);
     check_epilogues_and_norm(rng, 73, 256, 320, 32, 64);
 

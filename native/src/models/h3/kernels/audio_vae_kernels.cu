@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/launch.cuh"
 #include "kernels/common/reduce.cuh"
 #include "kernels/conv/conv1d.h"
 #include "kernels/conv/conv1d_device.cuh"
@@ -103,6 +104,168 @@ __device__ __forceinline__ uint4 as_u4(float4 f) {
 
 __device__ __forceinline__ float snake_eval(float val, float a, float ib) {
   return fmaf(kernels::sin_sq_fast(a * val), ib, val);
+}
+
+__device__ __forceinline__ void snake_up_pair(const float xw[6], const float* sm_uf, float a, float ib,
+                                              float& u_odd, float& u_even) {
+  float s_odd = xw[5] * sm_uf[0];
+  float s_even = xw[5] * sm_uf[1];
+  s_odd = fmaf(xw[4], sm_uf[2], s_odd);
+  s_even = fmaf(xw[4], sm_uf[3], s_even);
+  s_odd = fmaf(xw[3], sm_uf[4], s_odd);
+  s_even = fmaf(xw[3], sm_uf[5], s_even);
+  s_odd = fmaf(xw[2], sm_uf[6], s_odd);
+  s_even = fmaf(xw[2], sm_uf[7], s_even);
+  s_odd = fmaf(xw[1], sm_uf[8], s_odd);
+  s_even = fmaf(xw[1], sm_uf[9], s_even);
+  s_odd = fmaf(xw[0], sm_uf[10], s_odd);
+  s_even = fmaf(xw[0], sm_uf[11], s_even);
+  u_odd = snake_eval(s_odd, a, ib);
+  u_even = snake_eval(s_even, a, ib);
+}
+
+__device__ __forceinline__ float snake_up_clamped(const float* x_col, std::ptrdiff_t stride, int rows, int up_rows,
+                                                  int u_raw, const float* sm_uf, float a, float ib) {
+  const int u = min(max(u_raw, 0), up_rows - 1);
+  const int q = u >> 1;
+  float sum = 0.f;
+  if ((u & 1) == 0) {
+#pragma unroll
+    for (int idx = 0; idx < 6; ++idx) {
+      const int f = 2 * idx + 1;
+      const int row = min(max(q + (5 - f) / 2, 0), rows - 1);
+      sum = fmaf(__ldg(x_col + std::ptrdiff_t(row) * stride), sm_uf[f], sum);
+    }
+  } else {
+#pragma unroll
+    for (int idx = 0; idx < 6; ++idx) {
+      const int row = min(max(q + 3 - idx, 0), rows - 1);
+      sum = fmaf(__ldg(x_col + std::ptrdiff_t(row) * stride), sm_uf[2 * idx], sum);
+    }
+  }
+  return snake_eval(sum, a, ib);
+}
+
+// Double-buffered 2-row software pipeline + 96B filter SMEM + wave-aligned [q0, q1) partitioning.
+template <int kBlockC>
+__global__ void __launch_bounds__(kBlockC, 8)
+snake_slide_kernel(Act x, const float* __restrict__ up_filter, const float* __restrict__ down_filter,
+                              const float* __restrict__ alpha, const float* __restrict__ inv_beta, Act y) {
+  __shared__ float sm_uf[12];
+  __shared__ float sm_df[12];
+  const int tid = int(threadIdx.x);
+  if (tid < 12) {
+    sm_uf[tid] = 2.f * up_filter[tid];
+    sm_df[tid] = down_filter[tid];
+  }
+  __syncthreads();
+
+  const int c = int(blockIdx.y) * kBlockC + tid;
+  if (c >= x.cols) return;
+  const int q0 = int((std::int64_t(blockIdx.x) * y.rows) / gridDim.x);
+  const int q1 = int((std::int64_t(blockIdx.x + 1) * y.rows) / gridDim.x);
+  if (q0 >= q1) return;
+  const int s = int(blockIdx.z);
+  const float a = __ldg(alpha + c);
+  const float ib = __ldg(inv_beta + c);
+  const float* x_col = x.at(s) + c;
+  float* y_col = y.at(s) + c;
+  const std::ptrdiff_t stride = x.cols;
+
+  const int up_rows = x.rows * 2;
+  const int mid0 = max(q0, 5);
+  const int mid1 = min(q1, x.rows - 5);
+  auto emit_clamped = [&](int q_beg, int q_end) {
+#pragma unroll 1
+    for (int q = q_beg; q < q_end; ++q) {
+      float out = 0.f;
+#pragma unroll 1
+      for (int f = 0; f < 12; ++f) {
+        out = fmaf(snake_up_clamped(x_col, stride, x.rows, up_rows, 2 * q - 5 + f, sm_uf, a, ib), sm_df[f], out);
+      }
+      l2::store_u32_cs(y_col + std::ptrdiff_t(q) * stride, __float_as_uint(out));
+    }
+  };
+  if (mid0 >= mid1) {
+    emit_clamped(q0, q1);
+    return;
+  }
+  if (q0 < mid0) emit_clamped(q0, mid0);
+
+  float uw[12];
+  {
+    float xw[6];
+#pragma unroll
+    for (int i = 0; i < 6; ++i) xw[i] = __ldg(x_col + std::ptrdiff_t(mid0 - 5 + i) * stride);
+    float pf0 = __ldg(x_col + std::ptrdiff_t(mid0 + 1) * stride);
+    float pf1 = __ldg(x_col + std::ptrdiff_t(mid0 + 2) * stride);
+    float pf2 = __ldg(x_col + std::ptrdiff_t(mid0 + 3) * stride);
+    float pf3 = __ldg(x_col + std::ptrdiff_t(mid0 + 4) * stride);
+    snake_up_pair(xw, sm_uf, a, ib, uw[0], uw[1]);
+    auto advance = [&](float x_new, float& u0, float& u1) {
+#pragma unroll
+      for (int i = 0; i < 5; ++i) xw[i] = xw[i + 1];
+      xw[5] = x_new;
+      snake_up_pair(xw, sm_uf, a, ib, u0, u1);
+    };
+    advance(pf0, uw[2], uw[3]);
+    advance(pf1, uw[4], uw[5]);
+    advance(pf2, uw[6], uw[7]);
+    advance(pf3, uw[8], uw[9]);
+
+    int q = mid0;
+    if (q + 2 <= mid1) {
+      float cur0 = __ldg(x_col + std::ptrdiff_t(q + 5) * stride);
+      float cur1 = __ldg(x_col + std::ptrdiff_t(q + 6) * stride);
+      for (; q + 4 <= mid1; q += 2) {
+        const float nxt0 = __ldg(x_col + std::ptrdiff_t(q + 7) * stride);
+        const float nxt1 = __ldg(x_col + std::ptrdiff_t(q + 8) * stride);
+        advance(cur0, uw[10], uw[11]);
+        float out0 = 0.f;
+#pragma unroll
+        for (int f = 0; f < 12; ++f) out0 = fmaf(uw[f], sm_df[f], out0);
+        l2::store_u32_cs(y_col + std::ptrdiff_t(q) * stride, __float_as_uint(out0));
+#pragma unroll
+        for (int i = 0; i < 10; ++i) uw[i] = uw[i + 2];
+
+        advance(cur1, uw[10], uw[11]);
+        float out1 = 0.f;
+#pragma unroll
+        for (int f = 0; f < 12; ++f) out1 = fmaf(uw[f], sm_df[f], out1);
+        l2::store_u32_cs(y_col + std::ptrdiff_t(q + 1) * stride, __float_as_uint(out1));
+#pragma unroll
+        for (int i = 0; i < 10; ++i) uw[i] = uw[i + 2];
+        cur0 = nxt0;
+        cur1 = nxt1;
+      }
+      advance(cur0, uw[10], uw[11]);
+      float out0 = 0.f;
+#pragma unroll
+      for (int f = 0; f < 12; ++f) out0 = fmaf(uw[f], sm_df[f], out0);
+      l2::store_u32_cs(y_col + std::ptrdiff_t(q) * stride, __float_as_uint(out0));
+#pragma unroll
+      for (int i = 0; i < 10; ++i) uw[i] = uw[i + 2];
+
+      advance(cur1, uw[10], uw[11]);
+      float out1 = 0.f;
+#pragma unroll
+      for (int f = 0; f < 12; ++f) out1 = fmaf(uw[f], sm_df[f], out1);
+      l2::store_u32_cs(y_col + std::ptrdiff_t(q + 1) * stride, __float_as_uint(out1));
+#pragma unroll
+      for (int i = 0; i < 10; ++i) uw[i] = uw[i + 2];
+      q += 2;
+    }
+    for (; q < mid1; ++q) {
+      advance(__ldg(x_col + std::ptrdiff_t(q + 5) * stride), uw[10], uw[11]);
+      float out = 0.f;
+#pragma unroll
+      for (int f = 0; f < 12; ++f) out = fmaf(uw[f], sm_df[f], out);
+      l2::store_u32_cs(y_col + std::ptrdiff_t(q) * stride, __float_as_uint(out));
+#pragma unroll
+      for (int i = 0; i < 10; ++i) uw[i] = uw[i + 2];
+    }
+  }
+  if (mid1 < q1) emit_clamped(mid1, q1);
 }
 
 template <int kVcTile, int kTTile>
@@ -298,16 +461,31 @@ void launch_alias_free_snake(Act x, const float* up_filter, const float* down_fi
   if (x.rows != y.rows || x.cols != y.cols || (x.cols & 3) != 0 || !aligned16(x.at(0)) || !aligned16(y.at(0)) ||
       !aligned16(alpha) || !aligned16(inv_beta))
     throw std::invalid_argument("audio_vae::alias_free_snake: matching dims, cols%4==0, 16-byte alignment required");
-  const int vcols = x.cols >> 2;
-  auto launch = [&]<int kVcTile, int kTTile>() {
-    const dim3 grid(unsigned(div_up(x.rows, kTTile)), unsigned(div_up(vcols, kVcTile)), unsigned(k_streams));
-    alias_free_snake_vec4_kernel<kVcTile, kTTile><<<grid, k_audio_block, 0, stream>>>(
-        x, up_filter, down_filter, alpha, inv_beta, y);
-  };
-  if (vcols >= 8) launch.template operator()<8, 32>();
-  else if (vcols >= 4) launch.template operator()<4, 64>();
-  else if (vcols >= 2) launch.template operator()<2, 128>();
-  else launch.template operator()<1, 256>();
+  const bool use_slide = kernels::device_l2_bytes() < (16ull << 20);
+  if (use_slide && (x.cols & 31) == 0) {
+    auto launch_slide = [&]<int kBlockC>() {
+      const int c_blocks = div_up(x.cols, kBlockC);
+      const int target_ctas = std::max(1, kernels::device_sm_count()) * 8;
+      const int t_blocks = std::max(1, std::min(div_up(x.rows, 64), div_up(target_ctas, c_blocks * k_streams)));
+      const dim3 grid{static_cast<unsigned>(t_blocks), static_cast<unsigned>(c_blocks), static_cast<unsigned>(k_streams)};
+      snake_slide_kernel<kBlockC><<<grid, kBlockC, 0, stream>>>(
+          x, up_filter, down_filter, alpha, inv_beta, y);
+    };
+    if ((x.cols & 127) == 0) launch_slide.template operator()<128>();
+    else if ((x.cols & 63) == 0) launch_slide.template operator()<64>();
+    else launch_slide.template operator()<32>();
+  } else {
+    const int vcols = x.cols >> 2;
+    auto launch = [&]<int kVcTile, int kTTile>() {
+      const dim3 grid(unsigned(div_up(x.rows, kTTile)), unsigned(div_up(vcols, kVcTile)), unsigned(k_streams));
+      alias_free_snake_vec4_kernel<kVcTile, kTTile><<<grid, k_audio_block, 0, stream>>>(
+          x, up_filter, down_filter, alpha, inv_beta, y);
+    };
+    if (vcols >= 8) launch.template operator()<8, 32>();
+    else if (vcols >= 4) launch.template operator()<4, 64>();
+    else if (vcols >= 2) launch.template operator()<2, 128>();
+    else launch.template operator()<1, 256>();
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
