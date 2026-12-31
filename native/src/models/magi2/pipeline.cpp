@@ -1773,6 +1773,8 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
 
     WeightBudgetConfig run_budget = budget_cfg_;
+    run_budget.host_pin_reserve_bytes = checked::add(
+        run_budget.host_pin_reserve_bytes, PinnedUploader::staging_pin_bytes(PinnedUploader::k_min_slot_bytes));
     if (want_reuse) {
       run_budget.host_pin_reserve_bytes = checked::add(
           run_budget.host_pin_reserve_bytes, plan::reuse_pin_bytes(reuse_cfg, plan_layout, plan_dims));
@@ -1814,7 +1816,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     auto* d_clean_aud = !clean_aud_h.empty() ? reinterpret_cast<float*>(step_arena_.at(lay.clean_aud)) : nullptr;
     auto* d_mask_aud = !mask_aud_h.empty() ? reinterpret_cast<float*>(step_arena_.at(lay.mask_aud)) : nullptr;
 
-    PinnedUploader stage("magi2_step_stage");
+    PinnedUploader stage("magi2_step_stage", PinnedUploader::k_min_slot_bytes);
     stage.upload(d_vid_lat, init_vid_h.data(), vid_elems * sizeof(float), stream);
     if (aud_elems > 0u) stage.upload(d_aud_lat, init_aud_h.data(), aud_elems * sizeof(float), stream);
     if (d_init_prev_vid != nullptr) {
@@ -2144,14 +2146,16 @@ class Magi2Pipeline final : public engine::Pipeline {
 
     const std::size_t dit_scratch_v =
         dit_.phase_scratch_bytes() + step_arena_.capacity() + sampler_arena_.capacity();
-    const std::size_t dit_scratch_pin = plan_resources_.cache ? plan_resources_.cache->host_bytes() : 0u;
+    const std::size_t ra_pin =
+        (dit_.is_loaded() && dit_.weights().uploader()) ? dit_.weights().uploader()->ra_pin_bytes() : 0u;
+    const std::size_t stage_pin =
+        (dit_.is_loaded() && dit_.weights().uploader()) ? dit_.weights().uploader()->stage_pin_bytes() : 0u;
+    const std::size_t dit_scratch_pin =
+        (plan_resources_.cache ? plan_resources_.cache->host_bytes() : 0u) + ra_pin;
     const std::size_t dit_weights_v =
         dit_.is_loaded() ? vram::sat_sub(dit_.vram_bytes(), dit_.phase_scratch_bytes()) : 0u;
     const std::size_t dit_weights_pin =
-        dit_.is_loaded()
-            ? (dit_.weights().tier1_pinned_bytes() +
-               (dit_.weights().uploader() ? dit_.weights().uploader()->pinned_bytes() : 0u))
-            : 0u;
+        dit_.is_loaded() ? (dit_.weights().tier1_pinned_bytes() + stage_pin) : 0u;
     const std::size_t text_v = text_enc_ ? text_enc_->vram_bytes() : 0u;
 
     const std::array<gpu::EvictableStage, 3> stages{{

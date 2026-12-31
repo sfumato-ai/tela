@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -86,6 +87,21 @@ bool PinnedUploader::should_retry_pin(const PinRetryState& cur, const PinRetrySt
   return false;
 }
 
+int PinnedUploader::plan_ra_slots(std::size_t piece_bytes, std::size_t tier2_piece_count,
+                                         std::size_t avail_ram_bytes, std::size_t headroom_bytes,
+                                         std::optional<std::size_t> ram_cap_rem) noexcept {
+  if (piece_bytes == 0 || tier2_piece_count < 2u) return 0;
+  const std::size_t raw = ram_cap_rem.has_value()
+                              ? std::min(avail_ram_bytes, *ram_cap_rem)
+                              : avail_ram_bytes;
+  const std::size_t budget = vram::sat_sub(raw, headroom_bytes);
+  const std::size_t slot_stride = align_slot_bytes(piece_bytes);
+  if (slot_stride == 0u) return 0;
+  const std::size_t slots = std::min<std::size_t>(
+      {static_cast<std::size_t>(k_max_readahead_slots), tier2_piece_count, budget / slot_stride});
+  return slots >= 2u ? static_cast<int>(slots) : 0;
+}
+
 int PinnedUploader::default_io_threads(std::size_t slot_bytes) noexcept {
   return os::plan_io_threads(os::effective_cpu_count(), os::probe_host_budget(), staging_pin_bytes(slot_bytes));
 }
@@ -95,11 +111,10 @@ PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int
       slot_bytes_(align_slot_bytes(slot_bytes)),
       threads_(threads > 0 ? threads : default_io_threads(slot_bytes_)) {
   try {
-    for (int t = 1; t < threads_; ++t) workers_.emplace_back([this, t] { worker_loop(t); });
+    io_pool_.start(threads_);
   } catch (const std::exception&) {
-    stop_workers();
+    io_pool_.stop_all();
     threads_ = 1;
-    stop_ = false;
     const std::string detail = note_tag_ + ": worker_thread_failed";
     perf::state().note("uploader_worker_thread_failed", detail.c_str());
   }
@@ -147,7 +162,8 @@ bool PinnedUploader::ensure_gpu() {
       slot_ = 0;
       active_slots_.store(opt.slots, std::memory_order_release);
       active_slot_bytes_.store(opt.slot_bytes, std::memory_order_release);
-      pinned_bytes_.store(staging_pin_bytes(opt.slot_bytes, opt.slots), std::memory_order_release);
+      stage_pin_bytes_.store(staging_pin_bytes(opt.slot_bytes, opt.slots), std::memory_order_release);
+      update_pinned_bytes();
       init_failed_ = false;
       ready_.store(true, std::memory_order_release);
       if (active_slots() < k_ring_slots || active_slot_bytes() < slot_bytes_) {
@@ -241,28 +257,28 @@ void PinnedUploader::submit_slot(cudaStream_t stream) {
 }
 
 void PinnedUploader::run_copy(std::byte* dst, const std::byte* src, std::size_t bytes) {
-  run_job({JobKind::copy_warm, dst, src, nullptr, 0, bytes, 64});
+  io_pool_.run({JobKind::copy_warm, dst, src, nullptr, 0, bytes, 64});
 }
 
 void PinnedUploader::run_direct(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes,
                                 std::size_t align) {
-  run_job({JobKind::read_direct, dst, nullptr, file, file_off, bytes, align});
+  io_pool_.run({JobKind::read_direct, dst, nullptr, file, file_off, bytes, align});
 }
 
 void PinnedUploader::run_cached(std::byte* dst, const os::MappedFile* file, std::size_t file_off, std::size_t bytes) {
-  run_job({JobKind::read_cached, dst, nullptr, file, file_off, bytes, 64});
+  io_pool_.run({JobKind::read_cached, dst, nullptr, file, file_off, bytes, 64});
 }
 
 PinnedUploader::FilePlan PinnedUploader::plan_read(const os::MappedFile* file, std::size_t file_off,
-                                                   std::size_t bytes) noexcept {
+                                                   std::size_t bytes, bool bypass_page_cache) noexcept {
   if (!file || bytes == 0) return {};
-  if (file->prefers_cached_read() && file->prefers_cached_read_cold()) {
+  if (!bypass_page_cache && file->prefers_cached_read() && file->prefers_cached_read_cold()) {
     return {JobKind::read_cached, 0};
   }
-  if (file->is_cached(file_off, bytes)) {
+  if (!bypass_page_cache && file->is_cached(file_off, bytes)) {
     return {file->prefers_cached_read() ? JobKind::read_cached : JobKind::copy_warm, 0};
   }
-  if (file->prefers_cached_read_cold()) {
+  if (!bypass_page_cache && file->prefers_cached_read_cold()) {
     return {JobKind::read_cached, 0};
   }
   const std::size_t align = file->direct_align_bytes();
@@ -315,9 +331,14 @@ void PinnedUploader::upload_streamed(void* dst_dev, const Copy& copy, cudaStream
     upload(dst_dev, copy.host, copy.bytes, stream);
     return;
   }
-  std::lock_guard<std::mutex> op_lock(op_mu_);
   const auto offset = copy.file->offset_of(copy.host, copy.bytes);
   if (!offset) throw std::invalid_argument("upload_streamed: source outside checkpoint");
+  if (ra_active_slots_.load(std::memory_order_acquire) > 0) {
+    const DevCopy item{dst_dev, {copy.host, copy.bytes, copy.file, *offset}};
+    upload_batch(std::span<const DevCopy>(&item, 1), stream);
+    return;
+  }
+  std::lock_guard<std::mutex> op_lock(op_mu_);
   if (ensure_gpu()) {
     upload_staged(dst_dev, {copy.host, copy.bytes, copy.file, *offset}, stream);
     return;
@@ -342,6 +363,9 @@ void PinnedUploader::upload_bounce(void* dst_dev, const os::MappedFile* file, st
 }
 
 void PinnedUploader::upload_staged(void* dst_dev, const ByteSource& src, cudaStream_t stream) {
+  if (!dst_dev && src.bytes > 0) throw std::invalid_argument("PinnedUploader::upload_staged: null device pointer");
+  if (!src.file && src.bytes > 0 && !src.data)
+    throw std::invalid_argument("PinnedUploader::upload_staged: null host pointer");
   auto* dst = static_cast<std::byte*>(dst_dev);
   const std::size_t cap = active_slot_bytes_.load(std::memory_order_relaxed);
   for (std::size_t off = 0; off < src.bytes;) {
@@ -366,6 +390,11 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
   std::lock_guard<std::mutex> op_lock(op_mu_);
   const std::vector<std::size_t> order = sort_indices(copies);
   if (order.empty()) return;
+  for (std::size_t idx : order) {
+    const DevCopy& c = copies[idx];
+    if (!c.dst_dev) throw std::invalid_argument("PinnedUploader::upload_batch: null device pointer");
+    if (!c.src.file && !c.src.data) throw std::invalid_argument("PinnedUploader::upload_batch: null host pointer");
+  }
   if (!ensure_gpu()) {
     bool needs_sync = false;
     for (std::size_t idx : order) {
@@ -382,35 +411,84 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
   }
 
   const std::size_t cap = active_slot_bytes_.load(std::memory_order_relaxed);
+  auto stage_host_batch = [&](std::size_t& i, auto&& can_take, auto&& resolve_ptr) {
+    const DevCopy& first = copies[order[i]];
+    if (first.src.bytes > cap) {
+      upload_staged(first.dst_dev, ByteSource{resolve_ptr(first), first.src.bytes, nullptr, 0}, stream);
+      ++i;
+      return;
+    }
+    std::byte* slot_buf = acquire_slot();
+    std::size_t used = 0;
+    bool queued = false;
+    try {
+      while (i < order.size()) {
+        const DevCopy& item = copies[order[i]];
+        if (!can_take(item) || item.src.bytes > cap) break;
+        const std::size_t aligned_used = round_up(used, std::size_t(16));
+        if (aligned_used + item.src.bytes > cap) break;
+        run_copy(slot_buf + aligned_used, resolve_ptr(item), item.src.bytes);
+        CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, slot_buf + aligned_used, item.src.bytes,
+                                   cudaMemcpyHostToDevice, stream));
+        used = aligned_used + item.src.bytes;
+        queued = true;
+        ++i;
+      }
+    } catch (...) {
+      if (queued) record_or_sync_slot(stream);
+      throw;
+    }
+    if (queued) submit_slot(stream);
+  };
+
+  if (ra_active_slots_.load(std::memory_order_acquire) > 0) {
+    ReadaheadPin pin = acquire_ra(copies, order);
+    if (pin.base != nullptr) {
+      struct PinReleaseGuard {
+        PinnedUploader* uploader;
+        ReadaheadPin* pin;
+        ~PinReleaseGuard() noexcept { uploader->release_ra(*pin); }
+      } guard{this, &pin};
+      if (pin.is_pinned) {
+        bool issued_pinned = false;
+        try {
+          for (std::size_t i = 0; i < order.size();) {
+            const DevCopy& item = copies[order[i]];
+            if (item.src.file) {
+              const std::byte* ra_ptr = find_ra_ptr(pin, item.src.file, item.src.offset_bytes, item.src.bytes);
+              CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, ra_ptr, item.src.bytes, cudaMemcpyHostToDevice, stream));
+              issued_pinned = true;
+              ++i;
+            } else {
+              stage_host_batch(
+                  i, [](const DevCopy& c) noexcept { return c.src.file == nullptr; },
+                  [](const DevCopy& c) noexcept { return c.src.data; });
+            }
+          }
+          if (issued_pinned) record_ra_dma(pin, stream);
+        } catch (...) {
+          if (issued_pinned) gpu::drain_stream(stream);
+          throw;
+        }
+        return;
+      }
+      auto resolve_ra = [&](const DevCopy& item) noexcept -> const std::byte* {
+        return item.src.file ? find_ra_ptr(pin, item.src.file, item.src.offset_bytes, item.src.bytes)
+                             : item.src.data;
+      };
+      for (std::size_t i = 0; i < order.size();) {
+        stage_host_batch(i, [](const DevCopy&) noexcept { return true; }, resolve_ra);
+      }
+      return;
+    }
+  }
+
   for (std::size_t i = 0; i < order.size();) {
     const DevCopy& first = copies[order[i]];
     if (!first.src.file) {
-      if (first.src.bytes > cap) {
-        upload_staged(first.dst_dev, first.src, stream);
-        ++i;
-        continue;
-      }
-      std::byte* slot_buf = acquire_slot();
-      std::size_t used = 0;
-      bool queued = false;
-      try {
-        while (i < order.size()) {
-          const DevCopy& item = copies[order[i]];
-          if (item.src.file != nullptr) break;
-          const std::size_t aligned_used = round_up(used, std::size_t(16));
-          if (aligned_used + item.src.bytes > cap) break;
-          run_copy(slot_buf + aligned_used, item.src.data, item.src.bytes);
-          CUDA_CHECK(cudaMemcpyAsync(item.dst_dev, slot_buf + aligned_used, item.src.bytes,
-                                     cudaMemcpyHostToDevice, stream));
-          used = aligned_used + item.src.bytes;
-          queued = true;
-          ++i;
-        }
-      } catch (...) {
-        if (queued) record_or_sync_slot(stream);
-        throw;
-      }
-      if (queued) submit_slot(stream);
+      stage_host_batch(
+          i, [](const DevCopy& item) noexcept { return item.src.file == nullptr; },
+          [](const DevCopy& item) noexcept { return item.src.data; });
       continue;
     }
 
@@ -533,6 +611,11 @@ void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
   std::lock_guard<std::mutex> op_lock(op_mu_);
   const std::vector<std::size_t> order = sort_indices(copies);
   if (order.empty()) return;
+  for (std::size_t idx : order) {
+    const HostCopy& c = copies[idx];
+    if (!c.dst_host) throw std::invalid_argument("PinnedUploader::read_host_batch: null host destination");
+    if (!c.src.file && !c.src.data) throw std::invalid_argument("PinnedUploader::read_host_batch: null host pointer");
+  }
   for (std::size_t i = 0; i < order.size();) {
     const HostCopy& first = copies[order[i]];
     if (!first.src.file) {
@@ -586,6 +669,19 @@ void PinnedUploader::drain_locked() noexcept {
       in_flight_[i] = false;
     }
   }
+  std::array<const gpu::Event*, k_max_readahead_slots> ra_events{};
+  std::size_t ra_count = 0;
+  {
+    std::lock_guard<std::mutex> lock(ra_mu_);
+    for (const ReadaheadSlot& s : ra_slots_) {
+      if (s.dma_in_flight && s.dma_done && ra_count < ra_events.size()) {
+        ra_events[ra_count++] = &s.dma_done;
+      }
+    }
+  }
+  for (std::size_t i = 0; i < ra_count; ++i) {
+    ra_events[i]->sync_nothrow();
+  }
 }
 
 void PinnedUploader::drain() noexcept {
@@ -612,76 +708,647 @@ void PinnedUploader::run_slice(const Job& j, int tid, int nthreads) {
   else os::copy_stream(j.dst + begin, j.src + begin, end - begin);
 }
 
-void PinnedUploader::run_job(const Job& job) {
-  if (job.bytes == 0) return;
-  int active_threads = threads_;
-  if (job.kind == JobKind::read_direct) {
+void PinnedUploader::SlicePool::start(int num_threads) {
+  stop_all();
+  threads = std::max(1, num_threads);
+  stop = false;
+  try {
+    for (int t = 1; t < threads; ++t) {
+      workers.emplace_back([this, t] { worker_loop(t); });
+    }
+  } catch (...) {
+    stop_all();
+    throw;
+  }
+}
+
+void PinnedUploader::SlicePool::stop_all() noexcept {
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    stop = true;
+  }
+  cv.notify_all();
+  for (auto& w : workers) {
+    if (w.joinable()) w.join();
+  }
+  workers.clear();
+  threads = 1;
+}
+
+void PinnedUploader::SlicePool::run(const Job& j) {
+  if (j.bytes == 0) return;
+  int active_threads = threads;
+  if (j.kind == JobKind::read_direct) {
     if (!os::prefers_parallel_direct()) {
-      run_slice(job, 0, 1);
+      run_slice(j, 0, 1);
       return;
     }
-    const std::size_t max_slices = job.bytes / k_parallel_min_bytes;
-    if (max_slices < 2 || workers_.empty()) {
-      run_slice(job, 0, 1);
+    const std::size_t max_slices = j.bytes / k_parallel_min_bytes;
+    if (max_slices < 2u || workers.empty()) {
+      run_slice(j, 0, 1);
       return;
     }
-    active_threads = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(threads_), max_slices));
+    active_threads = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(threads), max_slices));
   } else {
-    const std::size_t min_parallel = (job.kind == JobKind::copy_warm) ? k_parallel_min_bytes : k_min_chunk_bytes;
-    if (job.bytes < min_parallel || workers_.empty()) {
-      run_slice(job, 0, 1);
+    const std::size_t min_parallel = (j.kind == JobKind::copy_warm) ? k_parallel_min_bytes : k_min_chunk_bytes;
+    if (j.bytes < min_parallel || workers.empty()) {
+      run_slice(j, 0, 1);
       return;
     }
   }
   {
-    std::lock_guard<std::mutex> lock(mu_);
-    job_ = job;
-    job_threads_ = active_threads;
-    job_err_ = nullptr;
-    pending_ = active_threads - 1;
-    ++gen_;
+    std::lock_guard<std::mutex> lock(mu);
+    job = j;
+    job_threads = active_threads;
+    err = nullptr;
+    pending = active_threads - 1;
+    ++gen;
   }
-  cv_.notify_all();
+  cv.notify_all();
   std::exception_ptr main_err;
   try {
-    run_slice(job, 0, active_threads);
+    run_slice(j, 0, active_threads);
   } catch (...) {
     main_err = std::current_exception();
   }
   std::exception_ptr worker_err;
   {
-    std::unique_lock<std::mutex> lock(mu_);
-    done_cv_.wait(lock, [this] { return pending_ == 0; });
-    worker_err = std::exchange(job_err_, nullptr);
+    std::unique_lock<std::mutex> lock(mu);
+    done_cv.wait(lock, [this] { return pending == 0; });
+    worker_err = std::exchange(err, nullptr);
   }
   if (main_err) std::rethrow_exception(main_err);
   if (worker_err) std::rethrow_exception(worker_err);
 }
 
-void PinnedUploader::worker_loop(int tid) {
+void PinnedUploader::SlicePool::worker_loop(int tid) {
   std::uint64_t seen = 0;
   for (;;) {
     Job j{};
     int active_t = 1;
     {
-      std::unique_lock<std::mutex> lock(mu_);
-      cv_.wait(lock, [&] { return stop_ || gen_ != seen; });
-      if (stop_) return;
-      seen = gen_;
-      j = job_;
-      active_t = job_threads_;
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [&] { return stop || gen != seen; });
+      if (stop) return;
+      seen = gen;
+      j = job;
+      active_t = job_threads;
     }
     if (tid >= active_t) continue;
-    std::exception_ptr err;
+    std::exception_ptr slice_err;
     try {
       run_slice(j, tid, active_t);
     } catch (...) {
-      err = std::current_exception();
+      slice_err = std::current_exception();
     }
-    std::lock_guard<std::mutex> lock(mu_);
-    if (err && !job_err_) job_err_ = err;
-    if (--pending_ == 0) done_cv_.notify_one();
+    std::lock_guard<std::mutex> lock(mu);
+    if (slice_err && !err) err = slice_err;
+    if (--pending == 0) done_cv.notify_one();
   }
+}
+
+void PinnedUploader::destroy_ra_slots(std::vector<ReadaheadSlot>& dead) noexcept {
+  for (ReadaheadSlot& s : dead) {
+    if (s.dma_in_flight && s.dma_done) {
+      s.dma_done.sync_nothrow();
+      s.dma_in_flight = false;
+    }
+    s.dma_done.reset();
+    s.buf.reset();
+  }
+  dead.clear();
+}
+
+void PinnedUploader::update_pinned_bytes() noexcept {
+  const std::size_t total =
+      stage_pin_bytes_.load(std::memory_order_relaxed) + ra_pin_bytes_.load(std::memory_order_relaxed);
+  pinned_bytes_.store(total, std::memory_order_release);
+}
+
+void PinnedUploader::clear_ra_slots_locked() noexcept {
+  stop_readahead();
+  std::vector<ReadaheadSlot> dead;
+  {
+    std::lock_guard<std::mutex> lock(ra_mu_);
+    dead.swap(ra_slots_);
+    ra_slot_cap_bytes_ = 0;
+    ra_slots_pinned_ = false;
+  }
+  ra_pin_bytes_.store(0u, std::memory_order_release);
+  update_pinned_bytes();
+  destroy_ra_slots(dead);
+}
+
+void PinnedUploader::clear_ra_slots() noexcept {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
+  clear_ra_slots_locked();
+}
+
+void PinnedUploader::start_readahead(const Pieces& pieces) {
+  std::lock_guard<std::mutex> op_lock(op_mu_);
+  stop_readahead();
+  if (pieces.copies.size() < 2u) {
+    clear_ra_slots_locked();
+    return;
+  }
+
+  std::size_t total_tier2_bytes = 0;
+  for (const auto& piece_copies : pieces.copies) {
+    for (const Copy& copy : piece_copies) {
+      if (copy.file && copy.bytes > 0) total_tier2_bytes = checked::add(total_tier2_bytes, copy.bytes);
+    }
+  }
+  if (total_tier2_bytes == 0) {
+    clear_ra_slots_locked();
+    return;
+  }
+
+  const os::HostCapacity cap = os::host_capacity();
+  const os::HostBudget hb = cuda::probe_host_budget();
+  const std::size_t avail_ram_bytes = cap.memory.effective_available_bytes();
+  const bool bypass_page_cache = (total_tier2_bytes > avail_ram_bytes);
+
+  std::vector<ReadaheadPiece> plan;
+  plan.reserve(pieces.copies.size());
+  std::size_t max_buf_bytes = 0;
+  for (const auto& piece_copies : pieces.copies) {
+    std::vector<DevCopy> file_items;
+    file_items.reserve(piece_copies.size());
+    std::size_t piece_file_bytes = 0;
+    for (const Copy& copy : piece_copies) {
+      if (!copy.file || copy.bytes == 0) continue;
+      const auto offset = copy.file->offset_of(copy.host, copy.bytes);
+      if (!offset) continue;
+      piece_file_bytes = checked::add(piece_file_bytes, copy.bytes);
+      file_items.push_back(DevCopy{nullptr, ByteSource{copy.host, copy.bytes, copy.file, *offset}});
+    }
+    if (file_items.empty()) continue;
+
+    const std::vector<std::size_t> order = sort_indices(std::span<const DevCopy>(file_items));
+    ReadaheadPiece rp{};
+    rp.total_file_bytes = piece_file_bytes;
+    std::size_t cursor = 0;
+    for (std::size_t i = 0; i < order.size();) {
+      std::size_t span_start = 0;
+      std::size_t span_end = 0;
+      const std::size_t next_i = coalesce_span(std::span<const DevCopy>(file_items), order, i,
+                                               std::numeric_limits<std::size_t>::max(), span_start, span_end);
+      const os::MappedFile* file = file_items[order[i]].src.file;
+      const std::size_t span_bytes = span_end - span_start;
+      const FilePlan fp = plan_read(file, span_start, span_bytes, bypass_page_cache);
+      const std::size_t align = (fp.kind == JobKind::read_direct) ? fp.align : std::size_t(16);
+      const std::size_t aligned_off =
+          (fp.kind == JobKind::read_direct) ? (span_start & ~(align - 1)) : span_start;
+      const std::size_t read_len =
+          (fp.kind == JobKind::read_direct)
+              ? checked::round_up(checked::add(span_start - aligned_off, span_bytes), align)
+              : span_bytes;
+      const std::size_t buf_off = checked::round_up(cursor, align);
+      cursor = checked::add(buf_off, read_len);
+      rp.spans.push_back(ReadaheadSpan{file, span_start, span_end, aligned_off, read_len, buf_off, align, fp.kind});
+      i = next_i;
+    }
+    rp.buf_bytes = cursor;
+    max_buf_bytes = std::max(max_buf_bytes, rp.buf_bytes);
+    plan.push_back(std::move(rp));
+  }
+
+  if (plan.size() < 2u || max_buf_bytes == 0) {
+    clear_ra_slots_locked();
+    return;
+  }
+
+  std::size_t cur_ra_bytes = 0;
+  std::size_t cur_ra_pin_bytes = 0;
+  std::size_t cur_slot_count = 0;
+  std::size_t cur_slot_cap = 0;
+  bool cur_pinned = false;
+  {
+    std::lock_guard<std::mutex> lock(ra_mu_);
+    cur_slot_count = ra_slots_.size();
+    cur_slot_cap = ra_slot_cap_bytes_;
+    cur_pinned = ra_slots_pinned_;
+    for (const ReadaheadSlot& s : ra_slots_) {
+      if (s.buf) {
+        cur_ra_bytes = checked::add(cur_ra_bytes, s.buf->size());
+        if (s.buf->is_pinned()) cur_ra_pin_bytes = checked::add(cur_ra_pin_bytes, s.buf->size());
+      }
+    }
+  }
+
+  std::optional<std::size_t> ram_cap_rem;
+  if (const auto ram = cuda::memory_ledger().inspect({admission::ResourceKind::ram, 0});
+      ram && ram->account.cap_bytes) {
+    const std::size_t used = ram->account.owned_bytes + ram->account.pending_owned_bytes;
+    ram_cap_rem = vram::sat_add(vram::sat_sub(*ram->account.cap_bytes, used), cur_ra_bytes);
+  }
+  const std::size_t eff_avail_ram = vram::sat_add(avail_ram_bytes, cur_ra_bytes);
+  const int pageable_target = plan_ra_slots(max_buf_bytes, plan.size(), eff_avail_ram, cap.pin_headroom_bytes,
+                                            ram_cap_rem);
+  int pinned_target = 0;
+  if (ready_.load(std::memory_order_acquire) && hb.allow_pin && pageable_target >= 2) {
+    const std::size_t pin_avail = vram::sat_add(hb.pin_free_bytes, cur_ra_pin_bytes);
+    const int by_pin = plan_ra_slots(max_buf_bytes, plan.size(), pin_avail, 0u);
+    pinned_target = std::min(pageable_target, by_pin);
+  }
+
+  bool want_pinned = (pinned_target >= 2);
+  int target_slots = want_pinned ? pinned_target : pageable_target;
+  if (target_slots < 2) {
+    clear_ra_slots_locked();
+    return;
+  }
+
+  auto make_slot = [&](bool pinned, std::size_t bytes) -> ReadaheadSlot {
+    ReadaheadSlot slot{};
+    if (pinned) {
+      slot.buf = try_pin(bytes, cap.pin_headroom_bytes);
+      if (!slot.buf || !slot.buf->is_pinned()) {
+        slot.buf.reset();
+        return slot;
+      }
+      slot.dma_done = gpu::Event::create(cudaEventDisableTiming);
+    } else {
+      slot.buf = Pinned::unpinned(bytes);
+    }
+    return slot;
+  };
+
+  const std::size_t alloc_bytes = align_slot_bytes(max_buf_bytes);
+  const std::size_t target_n = static_cast<std::size_t>(target_slots);
+  auto recompute_ra_pinned = [this]() noexcept {
+    std::size_t bytes = 0;
+    for (const ReadaheadSlot& s : ra_slots_) {
+      if (s.buf && s.buf->is_pinned()) bytes += s.buf->size();
+    }
+    return bytes;
+  };
+  const bool need_rebuild =
+      (cur_slot_cap != alloc_bytes && (cur_slot_cap < alloc_bytes || cur_slot_count < target_n)) ||
+      (cur_pinned != want_pinned);
+  if (need_rebuild) {
+    clear_ra_slots_locked();
+    std::vector<ReadaheadSlot> fresh;
+    fresh.reserve(target_n);
+    try {
+      for (std::size_t i = 0; i < target_n; ++i) {
+        ReadaheadSlot slot = make_slot(want_pinned, alloc_bytes);
+        if (!slot.buf) break;
+        fresh.push_back(std::move(slot));
+      }
+    } catch (...) {
+    }
+    if (want_pinned && fresh.size() < 2u) {
+      destroy_ra_slots(fresh);
+      want_pinned = false;
+      target_slots = pageable_target;
+      if (target_slots < 2) return;
+      fresh.reserve(static_cast<std::size_t>(target_slots));
+      try {
+        for (int i = 0; i < target_slots; ++i) {
+          ReadaheadSlot slot = make_slot(false, alloc_bytes);
+          if (!slot.buf) break;
+          fresh.push_back(std::move(slot));
+        }
+      } catch (...) {
+      }
+    }
+    if (fresh.size() < 2u) {
+      destroy_ra_slots(fresh);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(ra_mu_);
+      ra_slots_ = std::move(fresh);
+      ra_slot_cap_bytes_ = alloc_bytes;
+      ra_slots_pinned_ = want_pinned;
+      cur_slot_count = ra_slots_.size();
+      ra_pin_bytes_.store(recompute_ra_pinned(), std::memory_order_release);
+    }
+    update_pinned_bytes();
+  } else if (cur_slot_count < target_n) {
+    std::vector<ReadaheadSlot> extra;
+    extra.reserve(target_n - cur_slot_count);
+    try {
+      for (std::size_t i = cur_slot_count; i < target_n; ++i) {
+        ReadaheadSlot slot = make_slot(cur_pinned, cur_slot_cap);
+        if (!slot.buf) break;
+        extra.push_back(std::move(slot));
+      }
+    } catch (...) {
+    }
+    {
+      std::lock_guard<std::mutex> lock(ra_mu_);
+      for (auto& s : extra) ra_slots_.push_back(std::move(s));
+      cur_slot_count = ra_slots_.size();
+      ra_pin_bytes_.store(recompute_ra_pinned(), std::memory_order_release);
+    }
+    update_pinned_bytes();
+  } else if (cur_slot_count > target_n) {
+    std::vector<ReadaheadSlot> trimmed;
+    {
+      std::lock_guard<std::mutex> lock(ra_mu_);
+      if (ra_slots_.size() > target_n) {
+        trimmed.reserve(ra_slots_.size() - target_n);
+        for (std::size_t i = target_n; i < ra_slots_.size(); ++i) trimmed.push_back(std::move(ra_slots_[i]));
+        ra_slots_.resize(target_n);
+      }
+      cur_slot_count = ra_slots_.size();
+      ra_pin_bytes_.store(recompute_ra_pinned(), std::memory_order_release);
+    }
+    update_pinned_bytes();
+    destroy_ra_slots(trimmed);
+  }
+
+  const int usable_slots = std::min(target_slots, static_cast<int>(cur_slot_count));
+  if (usable_slots < 2) {
+    clear_ra_slots_locked();
+    return;
+  }
+
+  if (!ra_thread_.joinable()) {
+    try {
+      ra_pool_.start(std::min(4, std::max(1, threads_)));
+      {
+        std::lock_guard<std::mutex> lock(ra_mu_);
+        ra_shutdown_ = false;
+      }
+      ra_thread_ = std::thread([this] { ra_loop(); });
+    } catch (const std::exception&) {
+      stop_ra_threads();
+      clear_ra_slots_locked();
+      return;
+    }
+  }
+
+  bool active_pinned = false;
+  {
+    std::lock_guard<std::mutex> lock(ra_mu_);
+    ra_plan_ = std::move(plan);
+    ra_num_slots_ = usable_slots;
+    ra_head_ = 0;
+    ra_tail_ = 0;
+    ra_stop_req_ = false;
+    ra_active_ = true;
+    active_pinned = ra_slots_pinned_;
+    for (ReadaheadSlot& s : ra_slots_) {
+      s.piece_idx = -1;
+      s.ready = false;
+      s.failed = false;
+    }
+  }
+  ra_pinned_.store(active_pinned, std::memory_order_release);
+  ra_active_slots_.store(usable_slots, std::memory_order_release);
+  if (!active_pinned && ready_.load(std::memory_order_acquire) && hb.allow_pin && !ra_pageable_logged_) {
+    ra_pageable_logged_ = true;
+    const std::string detail = note_tag_ + ": slots=" + std::to_string(usable_slots) +
+                               " slot_mib=" + std::to_string(alloc_bytes >> 20);
+    perf::state().note("readahead_pageable_fallback", detail.c_str());
+  }
+  ra_cv_prod_.notify_one();
+}
+
+void PinnedUploader::stop_readahead() noexcept {
+  ra_active_slots_.store(0, std::memory_order_release);
+  ra_pinned_.store(false, std::memory_order_release);
+  std::unique_lock<std::mutex> lock(ra_mu_);
+  ra_stop_req_ = true;
+  ra_active_ = false;
+  ra_cv_prod_.notify_all();
+  ra_cv_cons_.notify_all();
+  ra_cv_stop_.wait(lock, [this] { return !ra_in_flight_ && ra_readers_ == 0; });
+  ra_head_ = 0;
+  ra_tail_ = 0;
+  ra_num_slots_ = 0;
+  ra_plan_.clear();
+  for (ReadaheadSlot& s : ra_slots_) {
+    s.piece_idx = -1;
+    s.ready = false;
+    s.failed = false;
+  }
+  ra_stop_req_ = false;
+}
+
+void PinnedUploader::ra_loop() {
+  constexpr std::size_t k_ra_chunk_bytes = std::size_t(128) << 20;
+  for (;;) {
+    int piece_idx = -1;
+    int slot_idx = -1;
+    std::byte* slot_base = nullptr;
+    gpu::Event* wait_dma = nullptr;
+    const ReadaheadPiece* piece = nullptr;
+    {
+      std::unique_lock<std::mutex> lock(ra_mu_);
+      ra_cv_prod_.wait(lock, [this] {
+        if (ra_shutdown_) return true;
+        if (!ra_active_ || ra_stop_req_ || ra_num_slots_ < 2) return false;
+        if (ra_tail_ >= static_cast<int>(ra_plan_.size())) return false;
+        if ((ra_tail_ - ra_head_) >= ra_num_slots_) return false;
+        const int cand_slot = ra_tail_ % ra_num_slots_;
+        return ra_slots_[static_cast<std::size_t>(cand_slot)].piece_idx == -1;
+      });
+      if (ra_shutdown_) return;
+      piece_idx = ra_tail_;
+      slot_idx = piece_idx % ra_num_slots_;
+      ReadaheadSlot& s = ra_slots_[static_cast<std::size_t>(slot_idx)];
+      s.piece_idx = piece_idx;
+      s.ready = false;
+      s.failed = false;
+      if (s.dma_in_flight && s.dma_done) {
+        wait_dma = &s.dma_done;
+        s.dma_in_flight = false;
+      }
+      slot_base = s.buf->data();
+      piece = &ra_plan_[static_cast<std::size_t>(piece_idx)];
+      ++ra_tail_;
+      ra_in_flight_ = true;
+    }
+
+    bool failed = false;
+    bool cancelled = false;
+    try {
+      if (wait_dma != nullptr) wait_dma->sync();
+      for (const ReadaheadSpan& span : piece->spans) {
+        if (ra_active_slots_.load(std::memory_order_acquire) == 0) {
+          cancelled = true;
+          break;
+        }
+        std::size_t off = 0;
+        while (off < span.read_len) {
+          if (ra_active_slots_.load(std::memory_order_acquire) == 0) {
+            cancelled = true;
+            break;
+          }
+          const std::size_t chunk = std::min(k_ra_chunk_bytes, span.read_len - off);
+          std::byte* dst = slot_base + span.buf_off + off;
+          if (span.kind == JobKind::read_direct) {
+            ra_pool_.run({JobKind::read_direct, dst, nullptr, span.file, span.aligned_off + off, chunk, span.align});
+          } else if (span.kind == JobKind::read_cached) {
+            ra_pool_.run({JobKind::read_cached, dst, nullptr, span.file, span.aligned_off + off, chunk, 64});
+          } else {
+            ra_pool_.run({JobKind::copy_warm, dst, span.file->data() + span.aligned_off + off, nullptr, 0, chunk, 64});
+          }
+          off += chunk;
+        }
+        if (cancelled) break;
+      }
+    } catch (...) {
+      failed = true;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(ra_mu_);
+      if (!cancelled && slot_idx >= 0 && static_cast<std::size_t>(slot_idx) < ra_slots_.size()) {
+        ReadaheadSlot& s = ra_slots_[static_cast<std::size_t>(slot_idx)];
+        if (s.piece_idx == piece_idx) {
+          if (piece_idx < ra_head_) {
+            s.piece_idx = -1;
+            s.ready = false;
+            s.failed = false;
+          } else {
+            s.ready = !failed;
+            s.failed = failed;
+          }
+        }
+      }
+      ra_in_flight_ = false;
+    }
+    ra_cv_cons_.notify_all();
+    ra_cv_stop_.notify_all();
+  }
+}
+
+bool PinnedUploader::ra_piece_covers(const ReadaheadPiece& piece, std::span<const DevCopy> copies,
+                                            const std::vector<std::size_t>& order) const noexcept {
+  std::size_t matched_bytes = 0;
+  for (std::size_t idx : order) {
+    const ByteSource& src = copies[idx].src;
+    if (!src.file) continue;
+    const std::size_t end = src.offset_bytes + src.bytes;
+    bool covered = false;
+    for (const ReadaheadSpan& span : piece.spans) {
+      if (span.file == src.file && src.offset_bytes >= span.span_start && end <= span.span_end) {
+        covered = true;
+        break;
+      }
+    }
+    if (!covered) return false;
+    if (src.bytes > piece.total_file_bytes - matched_bytes) return false;
+    matched_bytes += src.bytes;
+  }
+  return matched_bytes > 0u && matched_bytes == piece.total_file_bytes;
+}
+
+const std::byte* PinnedUploader::find_ra_ptr(const ReadaheadPin& pin, const os::MappedFile* file,
+                                                    std::size_t file_off, std::size_t bytes) const noexcept {
+  const std::size_t end = file_off + bytes;
+  for (const ReadaheadSpan& span : pin.piece->spans) {
+    if (span.file == file && file_off >= span.span_start && end <= span.span_end) {
+      return pin.base + span.buf_off + (file_off - span.aligned_off);
+    }
+  }
+  return nullptr;
+}
+
+PinnedUploader::ReadaheadPin PinnedUploader::acquire_ra(std::span<const DevCopy> copies,
+                                                                   const std::vector<std::size_t>& order) {
+  std::unique_lock<std::mutex> lock(ra_mu_);
+  if (!ra_active_ || ra_stop_req_ || ra_num_slots_ < 2) return {};
+
+  const int plan_size = static_cast<int>(ra_plan_.size());
+  const int search_end = std::min(plan_size, ra_head_ + ra_num_slots_ + 2);
+  int matched = -1;
+  for (int k = ra_head_; k < search_end; ++k) {
+    if (ra_piece_covers(ra_plan_[static_cast<std::size_t>(k)], copies, order)) {
+      matched = k;
+      break;
+    }
+  }
+  if (matched < 0) return {};
+
+  if (matched > ra_head_) {
+    for (int skip = ra_head_; skip < matched; ++skip) {
+      ReadaheadSlot& s = ra_slots_[static_cast<std::size_t>(skip % ra_num_slots_)];
+      if (s.piece_idx == skip && (s.ready || s.failed)) {
+        s.piece_idx = -1;
+        s.ready = false;
+        s.failed = false;
+      }
+    }
+    ra_head_ = matched;
+    if (ra_tail_ < matched) ra_tail_ = matched;
+    ra_cv_prod_.notify_one();
+  }
+
+  const int slot_idx = matched % ra_num_slots_;
+  ra_cv_cons_.wait(lock, [&] {
+    if (!ra_active_ || ra_stop_req_) return true;
+    const ReadaheadSlot& s = ra_slots_[static_cast<std::size_t>(slot_idx)];
+    return s.piece_idx == matched && (s.ready || s.failed);
+  });
+  if (!ra_active_ || ra_stop_req_) return {};
+  const ReadaheadSlot& s = ra_slots_[static_cast<std::size_t>(slot_idx)];
+  if (s.piece_idx != matched || !s.ready || s.failed) {
+    if (s.piece_idx == matched) {
+      ra_slots_[static_cast<std::size_t>(slot_idx)].piece_idx = -1;
+      ra_slots_[static_cast<std::size_t>(slot_idx)].ready = false;
+      ra_slots_[static_cast<std::size_t>(slot_idx)].failed = false;
+      if (ra_head_ == matched) ++ra_head_;
+      ra_cv_prod_.notify_one();
+    }
+    return {};
+  }
+
+  ++ra_readers_;
+  const bool pinned_hit = ra_slots_pinned_ && s.buf && s.buf->is_pinned() && static_cast<bool>(s.dma_done);
+  ra_hits_.fetch_add(1u, std::memory_order_relaxed);
+  if (pinned_hit) ra_pin_hits_.fetch_add(1u, std::memory_order_relaxed);
+  return ReadaheadPin{s.buf->data(), &ra_plan_[static_cast<std::size_t>(matched)], slot_idx, matched, pinned_hit};
+}
+
+void PinnedUploader::record_ra_dma(const ReadaheadPin& pin, cudaStream_t stream) {
+  if (!pin.is_pinned || pin.slot_index < 0) return;
+  std::lock_guard<std::mutex> lock(ra_mu_);
+  if (static_cast<std::size_t>(pin.slot_index) < ra_slots_.size()) {
+    ReadaheadSlot& s = ra_slots_[static_cast<std::size_t>(pin.slot_index)];
+    if (s.piece_idx == pin.piece_idx && s.dma_done) {
+      s.dma_done.record(stream);
+      s.dma_in_flight = true;
+    }
+  }
+}
+
+void PinnedUploader::release_ra(ReadaheadPin& pin) noexcept {
+  if (pin.slot_index < 0) return;
+  {
+    std::lock_guard<std::mutex> lock(ra_mu_);
+    if (static_cast<std::size_t>(pin.slot_index) < ra_slots_.size()) {
+      ReadaheadSlot& s = ra_slots_[static_cast<std::size_t>(pin.slot_index)];
+      if (s.piece_idx == pin.piece_idx) {
+        s.piece_idx = -1;
+        s.ready = false;
+        s.failed = false;
+      }
+    }
+    if (ra_head_ == pin.piece_idx) ++ra_head_;
+    --ra_readers_;
+  }
+  pin = {};
+  ra_cv_prod_.notify_one();
+  ra_cv_stop_.notify_all();
+}
+
+void PinnedUploader::stop_ra_threads() noexcept {
+  stop_readahead();
+  if (ra_thread_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(ra_mu_);
+      ra_shutdown_ = true;
+    }
+    ra_cv_prod_.notify_all();
+    ra_thread_.join();
+  }
+  ra_pool_.stop_all();
 }
 
 void PinnedUploader::clear_gpu_buffers() noexcept {
@@ -693,31 +1360,23 @@ void PinnedUploader::clear_gpu_buffers() noexcept {
   slot_ = 0;
   active_slots_.store(0, std::memory_order_release);
   active_slot_bytes_.store(0, std::memory_order_release);
-  pinned_bytes_.store(0, std::memory_order_release);
+  stage_pin_bytes_.store(0u, std::memory_order_release);
+  update_pinned_bytes();
   ready_.store(false, std::memory_order_release);
 }
 
 void PinnedUploader::release_gpu_locked() noexcept {
+  clear_ra_slots_locked();
   clear_gpu_buffers();
   init_failed_ = false;
   unpinned_noted_ = false;
+  ra_pageable_logged_ = false;
   last_fail_ = {};
 }
 
 void PinnedUploader::release_gpu() noexcept {
   std::lock_guard<std::mutex> op_lock(op_mu_);
   release_gpu_locked();
-}
-
-void PinnedUploader::stop_workers() noexcept {
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    stop_ = true;
-  }
-  cv_.notify_all();
-  for (auto& w : workers_)
-    if (w.joinable()) w.join();
-  workers_.clear();
 }
 
 void PinnedUploader::release_staging_locked() noexcept {
@@ -732,8 +1391,9 @@ void PinnedUploader::release_staging() noexcept {
 }
 
 void PinnedUploader::release() noexcept {
+  stop_ra_threads();
   std::lock_guard<std::mutex> op_lock(op_mu_);
-  stop_workers();
+  io_pool_.stop_all();
   release_staging_locked();
 }
 

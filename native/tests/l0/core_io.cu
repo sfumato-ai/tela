@@ -1,20 +1,24 @@
 #include "core/arena.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/heap.h"
 #include "core/os.h"
+#include "core/perf.h"
 #include "core/pinned_uploader.h"
 #include "common/gpu_support.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -351,7 +355,250 @@ void run_download_roundtrip(const std::vector<std::uint8_t>& ref) {
           "download_chunks emitted all 6 chunks across 4-slot wraparound");
   require(std::memcmp(ctx.out.data(), ref.data(), k_wrap_bytes) == 0,
           "download_chunks 4-slot wraparound FIFO order exact");
+
+  // Null host pointer guards across upload_batch, read_host_batch, and Ring ctor.
+  {
+    const tela::DevCopy bad_dev{dev.at(0), {nullptr, 64, nullptr, 0}};
+    require(!check::error_of([&] { up.upload_batch(std::span<const tela::DevCopy>(&bad_dev, 1), stream.get()); }).empty(),
+            "upload_batch must reject null host pointer");
+    std::array<std::byte, 64> dst_h{};
+    const tela::HostCopy bad_host{dst_h.data(), {nullptr, 64, nullptr, 0}};
+    require(!check::error_of([&] { up.read_host_batch(std::span<const tela::HostCopy>(&bad_host, 1)); }).empty(),
+            "read_host_batch must reject null host pointer");
+    tela::Pieces bad_pieces{};
+    bad_pieces.slot_bytes = 64;
+    bad_pieces.copies.push_back({tela::Copy{nullptr, 0, 64, nullptr}});
+    require(!check::error_of([&] { tela::Ring bad_ring(bad_pieces, 1, dev.at(0), stream.get(), &up); }).empty(),
+            "Ring ctor must reject null host source pointer");
+  }
+
+  // download_chunks mid-wraparound throw unwind: zero VRAM/pin leak and clean subsequent download.
+  {
+    const std::size_t pin_before = tela::Pinned::total_pinned_bytes();
+    const std::size_t vram_before = dev.capacity();
+    int seen = 0;
+    const std::string err = check::error_of([&] {
+      up.download_chunks(
+          dev.at(0), k_wrap_bytes, stream.get(),
+          [](void* raw, const std::byte*, std::size_t) {
+            auto* n = static_cast<int*>(raw);
+            if (++(*n) == 2) throw std::runtime_error("mid_wrap_abort");
+          },
+          &seen);
+    });
+    require(seen == 2 && err.find("mid_wrap_abort") != std::string::npos,
+            "download_chunks must propagate callback throw mid-wraparound");
+    require(tela::Pinned::total_pinned_bytes() == pin_before && dev.capacity() == vram_before,
+            "download_chunks mid-wraparound throw must leave zero pin/VRAM delta");
+    std::fill(back.begin(), back.end(), 0);
+    up.download(back.data(), dev.at(0), k_wrap_bytes, stream.get());
+    require(std::memcmp(back.data(), ref.data(), k_wrap_bytes) == 0,
+            "subsequent download after mid-wraparound throw remains bit-exact");
+  }
   up.release_staging();
+}
+
+void run_readahead_ring_roundtrip(const fs::path& path, const std::vector<std::uint8_t>& ref) {
+  const os::MappedFile mf(path);
+  constexpr std::size_t k_piece_bytes = std::size_t(8) << 20;
+  constexpr int k_pieces = 8;
+  tela::Pieces pieces{};
+  pieces.slot_bytes = k_piece_bytes;
+  for (int p = 0; p < k_pieces; ++p) {
+    const std::size_t base = static_cast<std::size_t>(p) * k_piece_bytes + 123;
+    const std::size_t half = k_piece_bytes / 2u;
+    pieces.copies.push_back({
+        tela::Copy{mf.data() + base, 0, half, &mf},
+        tela::Copy{mf.data() + base + half, half, k_piece_bytes - half, &mf},
+    });
+  }
+
+  auto ram_owned = []() noexcept -> std::size_t {
+    const auto lim = tela::cuda::memory_ledger().inspect({tela::admission::ResourceKind::ram, 0});
+    return lim ? lim->account.owned_bytes : 0;
+  };
+
+  tela::PinnedUploader up("test_core_io_readahead", std::size_t(4) << 20, 4);
+  require(up.prepare_gpu(), "readahead test requires pinned staging");
+  const std::size_t ram_after_gpu = ram_owned();
+  const std::size_t pin_after_gpu = tela::Pinned::total_pinned_bytes();
+  const std::size_t staging_pin_b = up.pinned_bytes();
+  require(staging_pin_b > 0u, "staging pinned_bytes accounted after prepare_gpu");
+  tela::Arena ring_dev;
+  ring_dev.resize(2 * k_piece_bytes);
+  tela::gpu::Stream compute = tela::gpu::Stream::create(true);
+  tela::gpu::Stream verify_stream = tela::gpu::Stream::create(true);
+  tela::Ring ring(pieces, 2, ring_dev.at(0), compute.get(), &up);
+  std::vector<std::uint8_t> back(k_piece_bytes, 0);
+
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass > 0) ring.reset(compute.get());
+    tela::PinnedUploader::ReadaheadGuard guard(&up, &pieces);
+    require(up.readahead_slots() >= 2, "readahead active on GPU Ring pass");
+    require(up.readahead_is_pinned(), "readahead uses zero-copy pinned direct DMA when pin budget allows");
+    require(up.stage_pin_bytes() == staging_pin_b &&
+                up.ra_pin_bytes() >= static_cast<std::size_t>(up.readahead_slots()) * k_piece_bytes &&
+                up.pinned_bytes() == up.stage_pin_bytes() + up.ra_pin_bytes(),
+            "stage_pin_bytes, ra_pin_bytes, and pinned_bytes reconcile cleanly");
+    ring.prefetch();
+    for (int p = 0; p < k_pieces; ++p) {
+      auto lease = ring.lease(p);
+      CUDA_CHECK(cudaMemcpyAsync(back.data(), lease.ptr, k_piece_bytes, cudaMemcpyDeviceToHost, compute.get()));
+      CUDA_CHECK(cudaStreamSynchronize(compute.get()));
+      const std::size_t base = static_cast<std::size_t>(p) * k_piece_bytes + 123;
+      require(std::memcmp(back.data(), ref.data() + base, k_piece_bytes) == 0,
+              "readahead Ring piece bit-exact parity");
+    }
+  }
+  require(up.readahead_hits() == static_cast<std::size_t>(2 * k_pieces),
+          "every readahead Ring piece served from host readahead cache");
+  require(up.readahead_pinned_hits() == static_cast<std::size_t>(2 * k_pieces),
+          "every readahead Ring piece served via zero-copy pinned direct DMA");
+  require(up.readahead_slots() == 0, "readahead stopped after guard scope");
+
+  {
+    tela::PinnedUploader::ReadaheadGuard guard(&up, &pieces);
+    require(up.readahead_is_pinned(), "drain test requires pinned direct-DMA readahead");
+    const std::size_t base0 = 123;
+    const std::size_t half = k_piece_bytes / 2u;
+    CUDA_CHECK(cudaMemsetAsync(ring_dev.at(0), 0xA5, k_piece_bytes, compute.get()));
+    const std::array<tela::DevCopy, 2> full0{{
+        {ring_dev.at(0), {mf.data() + base0, half, &mf, base0}},
+        {ring_dev.at(0) + half, {mf.data() + base0 + half, k_piece_bytes - half, &mf, base0 + half}},
+    }};
+    up.upload_batch(full0, compute.get());
+    up.drain();
+    CUDA_CHECK(cudaMemcpyAsync(back.data(), ring_dev.at(0), k_piece_bytes, cudaMemcpyDeviceToHost, verify_stream.get()));
+    CUDA_CHECK(cudaStreamSynchronize(verify_stream.get()));
+    require(std::memcmp(back.data(), ref.data() + base0, k_piece_bytes) == 0,
+            "drain() synchronizes in-flight pinned readahead DMA before cross-stream read");
+  }
+
+  {
+    const std::size_t hits_before = up.readahead_hits();
+    tela::PinnedUploader::ReadaheadGuard guard(&up, &pieces);
+    const std::size_t base0 = 123;
+    const std::size_t half = k_piece_bytes / 2u;
+    up.upload_streamed(ring_dev.at(0), {mf.data() + base0, 0, half, &mf}, compute.get());
+    require(up.readahead_hits() == hits_before, "partial-piece upload_streamed must not consume or evict full piece");
+    const std::array<tela::DevCopy, 2> full0{{
+        {ring_dev.at(0), {mf.data() + base0, half, &mf, base0}},
+        {ring_dev.at(0) + half, {mf.data() + base0 + half, k_piece_bytes - half, &mf, base0 + half}},
+    }};
+    up.upload_batch(full0, compute.get());
+    require(up.readahead_hits() == hits_before + 1u, "full multi-copy piece still hits readahead after partial upload");
+    CUDA_CHECK(cudaMemcpyAsync(back.data(), ring_dev.at(0), k_piece_bytes, cudaMemcpyDeviceToHost, compute.get()));
+    CUDA_CHECK(cudaStreamSynchronize(compute.get()));
+    require(std::memcmp(back.data(), ref.data() + base0, k_piece_bytes) == 0, "piece 0 parity after partial upload");
+
+    const std::size_t base2 = 2u * k_piece_bytes + 123;
+    const std::array<tela::DevCopy, 2> full2{{
+        {ring_dev.at(0), {mf.data() + base2, half, &mf, base2}},
+        {ring_dev.at(0) + half, {mf.data() + base2 + half, k_piece_bytes - half, &mf, base2 + half}},
+    }};
+    up.upload_batch(full2, compute.get());
+    require(up.readahead_hits() == hits_before + 2u, "skipped piece 2 served from readahead");
+    CUDA_CHECK(cudaMemcpyAsync(back.data(), ring_dev.at(0), k_piece_bytes, cudaMemcpyDeviceToHost, compute.get()));
+    CUDA_CHECK(cudaStreamSynchronize(compute.get()));
+    require(std::memcmp(back.data(), ref.data() + base2, k_piece_bytes) == 0, "skipped piece 2 bit-exact parity");
+  }
+
+  bool unwound = false;
+  try {
+    ring.reset(compute.get());
+    tela::PinnedUploader::ReadaheadGuard guard(&up, &pieces);
+    ring.prefetch();
+    auto lease0 = ring.lease(0);
+    (void)lease0;
+    throw std::runtime_error("simulated_cancel");
+  } catch (const std::runtime_error&) {
+    unwound = true;
+  }
+  require(unwound && up.readahead_slots() == 0, "exception unwind stops readahead cleanly");
+
+#ifndef _WIN32
+  {
+    const fs::path err_path = io_scratch_dir() / ("tela_core_io_ra_err_" + std::to_string(os::process_id()) + ".bin");
+    constexpr std::size_t k_err_piece = std::size_t(1) << 20;
+    std::vector<std::uint8_t> err_ref(k_err_piece * 3u);
+    for (std::size_t i = 0; i < err_ref.size(); ++i) err_ref[i] = static_cast<std::uint8_t>((i * 73 + 11) & 0xff);
+    {
+      std::ofstream out(err_path, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(err_ref.data()), static_cast<std::streamsize>(err_ref.size()));
+      require(static_cast<bool>(out), "write injected-error readahead fixture");
+    }
+    try {
+      const os::MappedFile err_mf(err_path);
+      tela::Pieces err_pieces{};
+      err_pieces.slot_bytes = k_err_piece;
+      for (int p = 0; p < 3; ++p) {
+        err_pieces.copies.push_back({tela::Copy{err_mf.data() + std::size_t(p) * k_err_piece, 0, k_err_piece, &err_mf}});
+      }
+      require(::truncate(err_path.c_str(), 16) == 0, "truncate fixture to inject readahead EOF");
+      const std::size_t hits_before = up.readahead_hits();
+      tela::PinnedUploader::ReadaheadGuard guard(&up, &err_pieces);
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      {
+        std::ofstream restore(err_path, std::ios::binary | std::ios::trunc);
+        restore.write(reinterpret_cast<const char*>(err_ref.data()), static_cast<std::streamsize>(err_ref.size()));
+        require(static_cast<bool>(restore), "restore fixture bytes before fallback upload");
+      }
+      const tela::DevCopy c0{ring_dev.at(0), {err_mf.data(), k_err_piece, &err_mf, 0}};
+      up.upload_batch(std::span<const tela::DevCopy>(&c0, 1), compute.get());
+      require(up.readahead_hits() == hits_before, "failed readahead slot fell back cleanly without counting hit");
+      std::vector<std::uint8_t> err_back(k_err_piece, 0);
+      CUDA_CHECK(cudaMemcpyAsync(err_back.data(), ring_dev.at(0), k_err_piece, cudaMemcpyDeviceToHost, compute.get()));
+      CUDA_CHECK(cudaStreamSynchronize(compute.get()));
+      require(std::memcmp(err_back.data(), err_ref.data(), k_err_piece) == 0,
+              "fallback upload after readahead I/O failure is bit-exact");
+    } catch (...) {
+      std::error_code ec;
+      fs::remove(err_path, ec);
+      throw;
+    }
+    std::error_code ec;
+    fs::remove(err_path, ec);
+  }
+#endif
+
+  up.clear_ra_slots();
+  require(up.ra_pin_bytes() == 0u && up.stage_pin_bytes() == staging_pin_b && up.pinned_bytes() == staging_pin_b,
+          "clear_ra_slots frees ra_pin_bytes while preserving staging pins");
+  up.release_gpu();
+  require(up.readahead_slots() == 0 && !up.readahead_is_pinned() && up.pinned_bytes() == 0u &&
+              up.stage_pin_bytes() == 0u && up.ra_pin_bytes() == 0u,
+          "release_gpu clears readahead active slots and zeroes pinned_bytes");
+  require(ram_owned() <= ram_after_gpu, "release_gpu reclaims 100% of readahead RAM ledger");
+  require(tela::Pinned::total_pinned_bytes() < pin_after_gpu, "release_gpu reclaims pinned staging and readahead pins");
+  up.release_staging();
+
+  {
+    EnvRestore pin_guard("TELA_HOST_PIN_LIMIT_MB");
+    os::set_env("TELA_HOST_PIN_LIMIT_MB", "24");
+    tela::perf::state().reset();
+    tela::PinnedUploader fb("test_core_io_ra_pageable_fb", std::size_t(4) << 20, 4);
+    require(fb.prepare_gpu(), "pageable fallback test requires small pinned staging ring");
+    const std::size_t fb_staging_pin = fb.pinned_bytes();
+    tela::Ring fb_ring(pieces, 2, ring_dev.at(0), compute.get(), &fb);
+    tela::PinnedUploader::ReadaheadGuard guard(&fb, &pieces);
+    require(fb.readahead_slots() >= 2 && !fb.readahead_is_pinned(),
+            "tight pin limit falls back cleanly to pageable readahead slots");
+    require(fb.pinned_bytes() == fb_staging_pin, "pageable readahead fallback does not add pinned_bytes");
+    require(tela::perf::state().format_warnings().find("readahead_pageable_fallback") != std::string::npos,
+            "pageable readahead fallback emits perf telemetry warning");
+    fb_ring.prefetch();
+    for (int p = 0; p < k_pieces; ++p) {
+      auto lease = fb_ring.lease(p);
+      CUDA_CHECK(cudaMemcpyAsync(back.data(), lease.ptr, k_piece_bytes, cudaMemcpyDeviceToHost, compute.get()));
+      CUDA_CHECK(cudaStreamSynchronize(compute.get()));
+      const std::size_t base = static_cast<std::size_t>(p) * k_piece_bytes + 123;
+      require(std::memcmp(back.data(), ref.data() + base, k_piece_bytes) == 0,
+              "pageable fallback readahead piece bit-exact parity");
+    }
+    require(fb.readahead_hits() == static_cast<std::size_t>(k_pieces) && fb.readahead_pinned_hits() == 0u,
+            "tight pin limit served all pieces via pageable fallback path");
+    fb.release_staging();
+  }
 }
 
 }
@@ -376,6 +623,7 @@ int main() {
       run_parity_case(path, ref, true);
       run_edge_cases(path, ref);
       run_download_roundtrip(ref);
+      run_readahead_ring_roundtrip(path, ref);
 #ifdef _WIN32
       run_partial_upload_retry(path, ref);
       run_cached_retry(path, ref);

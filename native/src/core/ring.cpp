@@ -432,6 +432,7 @@ Ring::Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t comp
   for (const auto& copies : pieces.copies)
     for (const Copy& copy : copies) {
       if (copy.file && !uploader_) throw std::invalid_argument("Ring: file-backed copy needs an uploader");
+      if (!copy.file && copy.bytes > 0 && !copy.host) throw std::invalid_argument("Ring: null host source pointer");
       if (copy.offset > pieces.slot_bytes || copy.bytes > pieces.slot_bytes - copy.offset)
         throw std::invalid_argument("Ring: a copy does not fit its slot");
     }

@@ -655,21 +655,23 @@ skinny_proj_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, const float*
   }
 }
 
-template <class InT, bool Scatter = false, bool RmsNorm = false>
+template <class InT, bool Scatter = false, bool RmsNorm = false, bool FusedQkv = false>
 __global__ void __launch_bounds__(k_block)
-apply_rope96_kernel(const InT* x, const float* __restrict__ norm_weight, const float* __restrict__ rope,
-                    const std::int32_t* __restrict__ perm, __nv_bfloat16* out, int rows, int total_rows, int heads,
+apply_rope96_kernel(const InT* x, const float* __restrict__ q_norm_weight, const float* __restrict__ k_norm_weight,
+                    const float* __restrict__ rope, const std::int32_t* __restrict__ perm, __nv_bfloat16* q_out,
+                    __nv_bfloat16* k_out, __nv_bfloat16* v_out, int rows, int total_rows, int q_heads, int kv_heads,
                     int head_dim, float eps) {
   if constexpr (RmsNorm) {
     constexpr int k_warps = k_block / 32;
     const int lane = int(threadIdx.x) & 31;
     const int warp = int(threadIdx.x) >> 5;
+    const int total_heads = FusedQkv ? (q_heads + 2 * kv_heads) : q_heads;
     const std::size_t slot = std::size_t(blockIdx.x) * std::size_t(k_warps) + std::size_t(warp);
-    const std::size_t total_slots = std::size_t(rows) * std::size_t(heads);
+    const std::size_t total_slots = std::size_t(rows) * std::size_t(total_heads);
     if (slot >= total_slots) return;
 
-    const std::size_t src_row = slot / std::size_t(heads);
-    const std::size_t head = slot - src_row * std::size_t(heads);
+    const std::size_t src_row = slot / std::size_t(total_heads);
+    const int h_slot = static_cast<int>(slot - src_row * std::size_t(total_heads));
     std::size_t dst_row = src_row;
     if constexpr (Scatter) {
       const int mapped = perm[src_row];
@@ -678,7 +680,28 @@ apply_rope96_kernel(const InT* x, const float* __restrict__ norm_weight, const f
     }
 
     const std::size_t src_base = slot * std::size_t(head_dim);
-    const std::size_t dst_base = (dst_row * std::size_t(heads) + head) * std::size_t(head_dim);
+    if constexpr (FusedQkv) {
+      if (h_slot >= q_heads + kv_heads) {
+        const std::size_t vh = static_cast<std::size_t>(h_slot - q_heads - kv_heads);
+        const std::size_t dst_base = (dst_row * std::size_t(kv_heads) + vh) * std::size_t(head_dim);
+        if (head_dim == 128 && ((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(v_out)) & 7u) == 0u) {
+          reinterpret_cast<uint2*>(v_out + dst_base)[lane] =
+              reinterpret_cast<const uint2*>(x + src_base)[lane];
+        } else {
+          for (int d = lane; d < head_dim; d += 32) {
+            v_out[dst_base + std::size_t(d)] = x[src_base + std::size_t(d)];
+          }
+        }
+        return;
+      }
+    }
+
+    const bool is_q = !FusedQkv || (h_slot < q_heads);
+    const std::size_t head = static_cast<std::size_t>(is_q ? h_slot : (h_slot - q_heads));
+    const std::size_t out_heads = static_cast<std::size_t>(is_q ? q_heads : kv_heads);
+    __nv_bfloat16* out = is_q ? q_out : k_out;
+    const float* norm_weight = is_q ? q_norm_weight : k_norm_weight;
+    const std::size_t dst_base = (dst_row * out_heads + head) * std::size_t(head_dim);
     const float* r = rope + dst_row * std::size_t(k_rope_dim);
 
     if (head_dim == 128) {
@@ -752,6 +775,8 @@ apply_rope96_kernel(const InT* x, const float* __restrict__ norm_weight, const f
     return;
   }
 
+  const int heads = q_heads;
+  __nv_bfloat16* out = q_out;
   const int work_per_head = head_dim - k_rope_half;
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   const std::size_t total = std::size_t(rows) * std::size_t(heads) * std::size_t(work_per_head);
@@ -1076,28 +1101,6 @@ swiglu7_bf16_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __
   out[idx] = from_f32<__nv_bfloat16>(kernels::swiglu7_f32(to_f32(row[c]), to_f32(row[iv + c])));
 }
 
-template <class ElemT>
-__global__ void __launch_bounds__(k_block)
-split_qkv_kernel(const ElemT* __restrict__ qkv, ElemT* __restrict__ q, ElemT* __restrict__ k, ElemT* __restrict__ v,
-                 int rows, int q_dim, int kv_dim) {
-  const std::size_t qd = std::size_t(q_dim);
-  const std::size_t kvd = std::size_t(kv_dim);
-  const std::size_t stride = qd + std::size_t{2} * kvd;
-  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  const std::size_t total = std::size_t(rows) * stride;
-  if (idx >= total) return;
-  const std::size_t r = idx / stride;
-  const std::size_t c = idx - r * stride;
-  const ElemT val = qkv[idx];
-  if (c < qd) {
-    q[r * qd + c] = val;
-  } else if (c < qd + kvd) {
-    k[r * kvd + (c - qd)] = val;
-  } else {
-    v[r * kvd + (c - qd - kvd)] = val;
-  }
-}
-
 __global__ void __launch_bounds__(k_block)
 add_bias_f32_to_bf16_kernel(const float* __restrict__ src, const float* __restrict__ bias,
                             __nv_bfloat16* __restrict__ dst, int rows, int cols) {
@@ -1109,28 +1112,26 @@ add_bias_f32_to_bf16_kernel(const float* __restrict__ src, const float* __restri
   dst[idx] = from_f32<__nv_bfloat16>(src[idx] + b);
 }
 
-template <class ElemT>
+template <class ElemT, bool ToHsd>
 __global__ void __launch_bounds__(k_block)
-extract_moe_head_kernel(const ElemT* __restrict__ x, ElemT* __restrict__ head_out, int rows, int num_heads, int d_head,
-                        int head_idx) {
+heads_transpose_kernel(const ElemT* __restrict__ src, ElemT* __restrict__ dst, int rows, int num_heads,
+                           int d_head) {
+  const std::size_t dh = std::size_t(d_head);
+  const std::size_t nh = std::size_t(num_heads);
+  const std::size_t nr = std::size_t(rows);
+  const std::size_t total = nr * nh * dh;
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  const std::size_t total = std::size_t(rows) * std::size_t(d_head);
   if (idx >= total) return;
-  const std::size_t r = idx / std::size_t(d_head);
-  const std::size_t c = idx - r * std::size_t(d_head);
-  head_out[idx] = x[(r * std::size_t(num_heads) + std::size_t(head_idx)) * std::size_t(d_head) + c];
-}
-
-template <class ElemT>
-__global__ void __launch_bounds__(k_block)
-scatter_moe_head_kernel(const ElemT* __restrict__ head_in, ElemT* __restrict__ out, int rows, int num_heads, int d_head,
-                        int head_idx) {
-  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
-  const std::size_t total = std::size_t(rows) * std::size_t(d_head);
-  if (idx >= total) return;
-  const std::size_t r = idx / std::size_t(d_head);
-  const std::size_t c = idx - r * std::size_t(d_head);
-  out[(r * std::size_t(num_heads) + std::size_t(head_idx)) * std::size_t(d_head) + c] = head_in[idx];
+  const std::size_t slot = idx / dh;
+  const std::size_t c = idx - slot * dh;
+  const std::size_t r = slot / nh;
+  const std::size_t h = slot - r * nh;
+  const std::size_t hsd_idx = (h * nr + r) * dh + c;
+  if constexpr (ToHsd) {
+    dst[hsd_idx] = src[idx];
+  } else {
+    dst[idx] = src[hsd_idx];
+  }
 }
 
 __device__ __forceinline__ std::uint32_t swap_nibbles_u32(std::uint32_t v) noexcept {
@@ -1418,28 +1419,38 @@ void apply_rope96(const __nv_bfloat16* x, const float* rope, __nv_bfloat16* out,
   const std::size_t bytes = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
   TELA_CHECK(out == x || !overlaps(out, bytes, x, bytes), "magi2::ops::apply_rope96: partial overlap");
   const std::size_t total = std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim - k_rope_half);
-  apply_rope96_kernel<__nv_bfloat16, false, false><<<blocks_for(total, k_block), k_block, 0, stream>>>(
-      x, nullptr, rope, nullptr, out, rows, rows, heads, head_dim, 0.0f);
+  apply_rope96_kernel<__nv_bfloat16, false, false, false><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+      x, nullptr, nullptr, rope, nullptr, out, nullptr, nullptr, rows, rows, heads, 0, head_dim, 0.0f);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void rms_norm_rope96_scatter_bf16(const __nv_bfloat16* x, const float* norm_weight, const float* rope,
-                                  const std::int32_t* perm, __nv_bfloat16* out, int rows, int total_rows, int heads,
-                                  int head_dim, float eps, cudaStream_t stream) {
+void qkv_rope96_bf16(const __nv_bfloat16* qkv, const float* q_norm_weight, const float* k_norm_weight,
+                                  const float* rope, const std::int32_t* perm, __nv_bfloat16* q_out,
+                                  __nv_bfloat16* k_out, __nv_bfloat16* v_out, int rows, int total_rows, int q_heads,
+                                  int kv_heads, int head_dim, float eps, cudaStream_t stream) {
   if (rows == 0) return;
-  TELA_CHECK(x != nullptr && rope != nullptr && perm != nullptr && out != nullptr,
-             "magi2::ops::rms_norm_rope96_scatter_bf16: null pointer");
-  TELA_CHECK(rows > 0 && total_rows > 0 && heads > 0 && head_dim >= k_rope_dim && std::isfinite(eps) && eps > 0.0f,
-             "magi2::ops::rms_norm_rope96_scatter_bf16: invalid args");
+  TELA_CHECK(qkv != nullptr && rope != nullptr && perm != nullptr && q_out != nullptr && k_out != nullptr &&
+                 v_out != nullptr,
+             "magi2::ops::qkv_rope96_bf16: null pointer");
+  TELA_CHECK(rows > 0 && total_rows > 0 && q_heads > 0 && kv_heads > 0 && head_dim >= k_rope_dim &&
+                 std::isfinite(eps) && eps > 0.0f,
+             "magi2::ops::qkv_rope96_bf16: invalid args");
+  const int total_heads = q_heads + 2 * kv_heads;
   const std::size_t in_bytes =
-      std::size_t(rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
-  const std::size_t out_bytes =
-      std::size_t(total_rows) * std::size_t(heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
-  TELA_CHECK(!overlaps(out, out_bytes, x, in_bytes), "magi2::ops::rms_norm_rope96_scatter_bf16: x and out overlap");
+      std::size_t(rows) * std::size_t(total_heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
+  const std::size_t q_bytes =
+      std::size_t(total_rows) * std::size_t(q_heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
+  const std::size_t kv_bytes =
+      std::size_t(total_rows) * std::size_t(kv_heads) * std::size_t(head_dim) * sizeof(__nv_bfloat16);
+  TELA_CHECK(!overlaps(q_out, q_bytes, qkv, in_bytes) && !overlaps(k_out, kv_bytes, qkv, in_bytes) &&
+                 !overlaps(v_out, kv_bytes, qkv, in_bytes) && !overlaps(q_out, q_bytes, k_out, kv_bytes) &&
+                 !overlaps(q_out, q_bytes, v_out, kv_bytes) && !overlaps(k_out, kv_bytes, v_out, kv_bytes),
+             "magi2::ops::qkv_rope96_bf16: buffer overlap");
   constexpr int k_warps = k_block / 32;
-  const std::size_t total_slots = std::size_t(rows) * std::size_t(heads);
-  apply_rope96_kernel<__nv_bfloat16, true, true><<<blocks_for(total_slots, k_warps), k_block, 0, stream>>>(
-      x, norm_weight, rope, perm, out, rows, total_rows, heads, head_dim, eps);
+  const std::size_t total_slots = std::size_t(rows) * std::size_t(total_heads);
+  apply_rope96_kernel<__nv_bfloat16, true, true, true><<<blocks_for(total_slots, k_warps), k_block, 0, stream>>>(
+      qkv, q_norm_weight, k_norm_weight, rope, perm, q_out, k_out, v_out, rows, total_rows, q_heads, kv_heads, head_dim,
+      eps);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1491,13 +1502,13 @@ void mul_attn_gate(const __nv_bfloat16* attn_out, const float* gate_logits, __nv
                        stream);
 }
 
-void modality_permute_mul_attn_gate_bf16(const __nv_bfloat16* attn_out, const std::int32_t* perm,
+void permute_gate_bf16(const __nv_bfloat16* attn_out, const std::int32_t* perm,
                                          const float* gate_logits, __nv_bfloat16* out, int rows, int src_rows,
                                          int heads, int head_dim, cudaStream_t stream) {
   if (rows == 0) return;
-  TELA_CHECK(perm != nullptr, "magi2::ops::modality_permute_mul_attn_gate_bf16: null perm");
+  TELA_CHECK(perm != nullptr, "magi2::ops::permute_gate_bf16: null perm");
   launch_mul_attn_gate(attn_out, perm, gate_logits, out, rows, src_rows, heads, head_dim,
-                       "magi2::ops::modality_permute_mul_attn_gate_bf16", stream);
+                       "magi2::ops::permute_gate_bf16", stream);
 }
 
 void modality_permute_bf16(const __nv_bfloat16* src, const std::int32_t* perm, __nv_bfloat16* dst, int rows,
@@ -1599,27 +1610,6 @@ void swiglu7_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, in
   CUDA_CHECK(cudaGetLastError());
 }
 
-void split_qkv_bf16(const __nv_bfloat16* qkv, __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v, int rows,
-                    int q_dim, int kv_dim, cudaStream_t stream) {
-  if (rows == 0) return;
-  TELA_CHECK(qkv != nullptr && q != nullptr && k != nullptr && v != nullptr, "magi2::ops::split_qkv_bf16: null pointer");
-  TELA_CHECK(rows > 0 && q_dim > 0 && kv_dim > 0, "magi2::ops::split_qkv_bf16: invalid dims");
-  if ((q_dim & 7) == 0 && (kv_dim & 7) == 0 && is_aligned16(qkv) && is_aligned16(q) && is_aligned16(k) &&
-      is_aligned16(v)) {
-    const int q_v = q_dim >> 3;
-    const int kv_v = kv_dim >> 3;
-    const std::size_t total = std::size_t(rows) * (std::size_t(q_v) + std::size_t{2} * std::size_t(kv_v));
-    split_qkv_kernel<uint4><<<blocks_for(total, k_block), k_block, 0, stream>>>(
-        reinterpret_cast<const uint4*>(qkv), reinterpret_cast<uint4*>(q), reinterpret_cast<uint4*>(k),
-        reinterpret_cast<uint4*>(v), rows, q_v, kv_v);
-  } else {
-    const std::size_t total = std::size_t(rows) * (std::size_t(q_dim) + std::size_t{2} * std::size_t(kv_dim));
-    split_qkv_kernel<__nv_bfloat16><<<blocks_for(total, k_block), k_block, 0, stream>>>(qkv, q, k, v, rows, q_dim,
-                                                                                        kv_dim);
-  }
-  CUDA_CHECK(cudaGetLastError());
-}
-
 void add_bias_f32_to_bf16(const float* src, const float* bias, __nv_bfloat16* dst, int rows, int cols,
                           cudaStream_t stream) {
   if (rows == 0) return;
@@ -1630,44 +1620,42 @@ void add_bias_f32_to_bf16(const float* src, const float* bias, __nv_bfloat16* ds
   CUDA_CHECK(cudaGetLastError());
 }
 
-void extract_moe_head_bf16(const __nv_bfloat16* x, __nv_bfloat16* head_out, int rows, int num_heads, int d_head,
-                           int head_idx, cudaStream_t stream) {
+namespace {
+
+template <bool ToHsd>
+void launch_heads_transpose(const __nv_bfloat16* src, __nv_bfloat16* dst, int rows, int num_heads, int d_head,
+                                     const char* tag, cudaStream_t stream) {
   if (rows == 0) return;
-  TELA_CHECK(x != nullptr && head_out != nullptr, "magi2::ops::extract_moe_head_bf16: null pointer");
-  TELA_CHECK(rows > 0 && num_heads > 0 && d_head > 0 && head_idx >= 0 && head_idx < num_heads,
-             "magi2::ops::extract_moe_head_bf16: invalid dims");
-  if ((d_head & 7) == 0 && is_aligned16(x) && is_aligned16(head_out)) {
+  TELA_CHECK(src != nullptr && dst != nullptr, std::string(tag) + ": null pointer");
+  TELA_CHECK(rows > 0 && num_heads > 0 && d_head > 0, std::string(tag) + ": invalid dims");
+  const std::size_t bytes =
+      std::size_t(rows) * std::size_t(num_heads) * std::size_t(d_head) * sizeof(__nv_bfloat16);
+  TELA_CHECK(!overlaps(dst, bytes, src, bytes), std::string(tag) + ": buffer overlap");
+  if ((d_head & 7) == 0 && is_aligned16(src) && is_aligned16(dst)) {
     const int vec_d = d_head >> 3;
-    const std::size_t total = std::size_t(rows) * std::size_t(vec_d);
-    extract_moe_head_kernel<uint4><<<blocks_for(total, k_block), k_block, 0, stream>>>(
-        reinterpret_cast<const uint4*>(x), reinterpret_cast<uint4*>(head_out), rows, num_heads, vec_d, head_idx);
+    const std::size_t total = std::size_t(rows) * std::size_t(num_heads) * std::size_t(vec_d);
+    heads_transpose_kernel<uint4, ToHsd><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(src), reinterpret_cast<uint4*>(dst), rows, num_heads, vec_d);
   } else {
-    const std::size_t total = std::size_t(rows) * std::size_t(d_head);
-    extract_moe_head_kernel<__nv_bfloat16><<<blocks_for(total, k_block), k_block, 0, stream>>>(x, head_out, rows,
-                                                                                               num_heads, d_head,
-                                                                                               head_idx);
+    const std::size_t total = std::size_t(rows) * std::size_t(num_heads) * std::size_t(d_head);
+    heads_transpose_kernel<__nv_bfloat16, ToHsd><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        src, dst, rows, num_heads, d_head);
   }
   CUDA_CHECK(cudaGetLastError());
 }
 
-void scatter_moe_head_bf16(const __nv_bfloat16* head_in, __nv_bfloat16* out, int rows, int num_heads, int d_head,
-                           int head_idx, cudaStream_t stream) {
-  if (rows == 0) return;
-  TELA_CHECK(head_in != nullptr && out != nullptr, "magi2::ops::scatter_moe_head_bf16: null pointer");
-  TELA_CHECK(rows > 0 && num_heads > 0 && d_head > 0 && head_idx >= 0 && head_idx < num_heads,
-             "magi2::ops::scatter_moe_head_bf16: invalid dims");
-  if ((d_head & 7) == 0 && is_aligned16(head_in) && is_aligned16(out)) {
-    const int vec_d = d_head >> 3;
-    const std::size_t total = std::size_t(rows) * std::size_t(vec_d);
-    scatter_moe_head_kernel<uint4><<<blocks_for(total, k_block), k_block, 0, stream>>>(
-        reinterpret_cast<const uint4*>(head_in), reinterpret_cast<uint4*>(out), rows, num_heads, vec_d, head_idx);
-  } else {
-    const std::size_t total = std::size_t(rows) * std::size_t(d_head);
-    scatter_moe_head_kernel<__nv_bfloat16><<<blocks_for(total, k_block), k_block, 0, stream>>>(head_in, out, rows,
-                                                                                               num_heads, d_head,
-                                                                                               head_idx);
-  }
-  CUDA_CHECK(cudaGetLastError());
+}  // namespace
+
+void heads_to_hsd_bf16(const __nv_bfloat16* src_shd, __nv_bfloat16* dst_hsd, int rows, int num_heads,
+                                     int d_head, cudaStream_t stream) {
+  launch_heads_transpose<true>(src_shd, dst_hsd, rows, num_heads, d_head,
+                                        "magi2::ops::heads_to_hsd_bf16", stream);
+}
+
+void heads_to_shd_bf16(const __nv_bfloat16* src_hsd, __nv_bfloat16* dst_shd, int rows, int num_heads,
+                                     int d_head, cudaStream_t stream) {
+  launch_heads_transpose<false>(src_hsd, dst_shd, rows, num_heads, d_head,
+                                         "magi2::ops::heads_to_shd_bf16", stream);
 }
 
 void nvfp4_swap_nibbles_inplace(std::uint8_t* data, std::size_t bytes, cudaStream_t stream) {

@@ -1633,6 +1633,105 @@ void test_scenario13_to_16_ssot_vram_lifecycle(const fs::path& base_ckpt, const 
     std::printf("PASS magi2_strict_fastpath_atomic_rollback_and_reuse_pin_accounting (sc_pin=%zu B)\n",
                 peak_sc_pin_delta);
   }
+
+  // Test 5: Tier-1 + Tier-2 co-existence pinned Direct-DMA readahead + Stage-0 eviction without parking DiT.
+  {
+    Config ra_cfg = make_mini_dit_config();
+    ra_cfg.moe_heads = 4;
+    ra_cfg.split_merge_intermediate = 1024;
+    ra_cfg.moe_experts = 72;
+    ra_cfg.expert_intermediate = 1024;
+    validate(ra_cfg);
+    const fs::path ra_ckpt = build_mini_dit_checkpoint(scratch / "ra_coexist_dit", ra_cfg, nullptr);
+
+    DitWeights probe_w = DitWeights::prepare_layout(ra_ckpt, WeightLoadOptions{});
+    std::size_t total_w = 0u;
+    std::size_t max_p = 0u;
+    for (int i = 0; i < probe_w.piece_count(); ++i) {
+      total_w += probe_w.piece_bytes(i);
+      max_p = std::max(max_p, probe_w.piece_bytes(i));
+    }
+    const std::size_t stage_b = PinnedUploader::staging_pin_bytes();
+    const std::size_t ra_min_b = 2u * PinnedUploader::slot_alloc_bytes(max_p);
+    const std::size_t first_t1_b = probe_w.piece_bytes(0) + (probe_w.piece_count() > 1 ? probe_w.piece_bytes(1) : 0u);
+    probe_w.release_all();
+    require(ra_min_b > stage_b && total_w > stage_b + ra_min_b + first_t1_b + (std::size_t(32) << 20),
+            "Tier-1+Tier-2 pinned readahead fixture must exceed tight pin limit with ra_min > decode_stage");
+
+    const std::size_t limit_b = checked::round_up(stage_b + ra_min_b + first_t1_b + (std::size_t(24) << 20),
+                                                  std::size_t(1) << 20);
+    const std::string limit_mb = std::to_string(limit_b >> 20);
+    const check::EnvGuard pin_env("TELA_HOST_PIN_LIMIT_MB", limit_mb);
+
+    Dit ra_dit;
+    WeightLoadOptions lo{};
+    lo.budget.allow_resident_weights = false;
+    lo.budget.enable_tier1 = true;
+    ra_dit.load(ra_ckpt, lo, prof, stream);
+    const PieceSummary ps = ra_dit.weights().summary();
+    require(ps.tier1_pieces > 0 && ps.tier2_pieces >= 2,
+            "tight pin limit must split checkpoint into Tier-1 + >=2 Tier-2 pieces");
+    DevInputs ra_in = make_dev_inputs(ra_cfg, 2, 2, 2, 4, 4, 0, stream);
+    ra_dit.forward(ra_in.view(0.5f), stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const PinnedUploader* up = ra_dit.weights().uploader();
+    require(up != nullptr && up->readahead_pinned_hits() > 0u && up->ra_pin_bytes() > 0u,
+            "Tier-1 must reserve 2-slot Direct-DMA pin budget so Tier-2 readahead stays pinned");
+    const std::size_t stage_before = up->stage_pin_bytes();
+    const std::size_t t1_before = ra_dit.weights().tier1_pinned_bytes();
+    ra_dit.release_phase_scratch(stream);
+    require(up->ra_pin_bytes() == 0u && up->stage_pin_bytes() == stage_before &&
+                ra_dit.weights().tier1_pinned_bytes() == t1_before && ra_dit.is_loaded(),
+            "release_phase_scratch must clear ra_slots_ while keeping Stage-2 Tier-1 and staging pins");
+    ra_dit.release_all();
+
+    // Pipeline Stage-0 vs Stage-2 eviction: decode after sampling frees ra_slots_ via Stage 0, keeping dit_realizes=1.
+    auto ppipe = fam.create();
+    engine::Options popts{};
+    popts.checkpoint = ra_ckpt;
+    popts.text_encoder = qwen_ckpt;
+    popts.device = 0;
+    popts.steps = 1;
+    popts.is_decode = true;
+    popts.is_cache = true;
+    popts.is_oneshot = false;
+    popts.has_explicit_vram_budget = true;
+    popts.vram_budget_bytes = checked::add(cuda::process_usage_bytes(0).value_or(0u), std::size_t(320) << 20);
+    popts.extra = {
+        "fps=12.5",
+        "seconds=0.5",
+        "turbo-vae=" + parse::utf8_from_path(tvae_ckpt),
+        "audio-vae=" + parse::utf8_from_path(avae_path),
+        "audio-latent-stats=" + parse::utf8_from_path(astats_path),
+    };
+    ppipe->configure(popts, prof, stream, nullptr, nullptr);
+    tela_inputs pin_in{};
+    pin_in.prompt = "stage0 ra eviction without stage2 dit park";
+    pin_in.width = 64;
+    pin_in.height = 64;
+    pin_in.seed = 407;
+    {
+      perf::RunScope scope;
+      const engine::RenderResult r1 = ppipe->render(pin_in, stream, nullptr, nullptr);
+      require(!r1.frames.empty() && !r1.audio.empty(), "render #1 with decode must succeed under tight pin budget");
+      const auto lp = perf::state().last_emitted();
+      require(lp.has_value() && lp->summary.find("dit_realizes=1") != std::string::npos,
+              "render #1 must realize DiT once");
+      require(ppipe->residency_status().host_resident_bytes > 0u,
+              "Stage-0 eviction during decode must not park Stage-2 DiT Tier-1 weights");
+    }
+    {
+      perf::RunScope scope;
+      const engine::RenderResult r2 = ppipe->render(pin_in, stream, nullptr, nullptr);
+      require(!r2.frames.empty() && !r2.audio.empty(), "render #2 with decode must succeed");
+      const auto lp = perf::state().last_emitted();
+      require(lp.has_value() && lp->summary.find("dit_realizes=1") != std::string::npos,
+              "render #2 must keep dit_realizes=1 after Stage-0 ra_slots_ eviction (got: " +
+                  (lp ? lp->summary : "<none>") + ")");
+    }
+    ppipe->release_vram(stream);
+    std::printf("PASS magi2_tier1_tier2_pinned_readahead_and_stage0_eviction\n");
+  }
 }
 
 void run_measure_scratch(const fs::path& ckpt) {

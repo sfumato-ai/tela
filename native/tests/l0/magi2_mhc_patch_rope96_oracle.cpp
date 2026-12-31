@@ -392,60 +392,92 @@ void test_rope96_oracle(const GpuContext& ctx) {
   TELA_TEST_CHECK(rot_err <= 3e-3);
   TELA_TEST_CHECK(mut_err > 0.5);
 
-  // rms_norm_rope96_scatter_bf16 with non-identity bijection perm vs FP64 oracle.
+  // qkv_rope96_bf16 with non-identity bijection perm vs FP64 oracle (Q, K, and bit-exact V).
   std::vector<std::int32_t> h_rperm(rows);
   for (int i = 0; i < rows; ++i) h_rperm[static_cast<std::size_t>(i)] = (i * 17) % rows;
-  std::vector<__nv_bfloat16> h_x_mod(h_x.size());
+  const int kv_heads = 2;
+  const int total_heads = heads + 2 * kv_heads;
+  std::vector<__nv_bfloat16> h_qkv_mod(std::size_t(rows) * total_heads * head_dim);
+  std::vector<__nv_bfloat16> h_k_seq(std::size_t(rows) * kv_heads * head_dim);
+  std::vector<__nv_bfloat16> h_v_seq(std::size_t(rows) * kv_heads * head_dim);
+  for (auto& v : h_k_seq) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal()));
+  for (auto& v : h_v_seq) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal()));
   for (int m = 0; m < rows; ++m) {
     const int seq = h_rperm[static_cast<std::size_t>(m)];
-    std::memcpy(h_x_mod.data() + std::size_t(m) * heads * head_dim,
-                h_x.data() + std::size_t(seq) * heads * head_dim,
+    __nv_bfloat16* row_dst = h_qkv_mod.data() + std::size_t(m) * total_heads * head_dim;
+    std::memcpy(row_dst, h_x.data() + std::size_t(seq) * heads * head_dim,
                 std::size_t(heads) * head_dim * sizeof(__nv_bfloat16));
+    std::memcpy(row_dst + std::size_t(heads) * head_dim, h_k_seq.data() + std::size_t(seq) * kv_heads * head_dim,
+                std::size_t(kv_heads) * head_dim * sizeof(__nv_bfloat16));
+    std::memcpy(row_dst + std::size_t(heads + kv_heads) * head_dim,
+                h_v_seq.data() + std::size_t(seq) * kv_heads * head_dim,
+                std::size_t(kv_heads) * head_dim * sizeof(__nv_bfloat16));
   }
   std::vector<float> h_nw(head_dim);
-  for (int d = 0; d < head_dim; ++d) h_nw[static_cast<std::size_t>(d)] = static_cast<float>(0.5 + rng.uniform());
+  std::vector<float> h_knw(head_dim);
+  for (int d = 0; d < head_dim; ++d) {
+    h_nw[static_cast<std::size_t>(d)] = static_cast<float>(0.5 + rng.uniform());
+    h_knw[static_cast<std::size_t>(d)] = static_cast<float>(0.5 + rng.uniform());
+  }
 
-  std::vector<double> scat_ref(h_x.size(), 0.0);
-  for (int r = 0; r < rows; ++r) {
-    for (int h = 0; h < heads; ++h) {
-      const std::size_t base = (std::size_t(r) * heads + static_cast<std::size_t>(h)) * head_dim;
-      double sum_sq = 0.0;
-      for (int d = 0; d < head_dim; ++d) {
-        const double v = to_f64(h_x[base + static_cast<std::size_t>(d)]);
-        sum_sq += v * v;
-      }
-      const double inv = 1.0 / std::sqrt(sum_sq / static_cast<double>(head_dim) + 1e-6);
-      for (int d = 0; d < 48; ++d) {
-        const double s = rope_ref[std::size_t(r) * 96u + static_cast<std::size_t>(d)];
-        const double c = rope_ref[std::size_t(r) * 96u + 48u + static_cast<std::size_t>(d)];
-        const double x1 = to_f64(h_x[base + static_cast<std::size_t>(d)]) * inv * h_nw[static_cast<std::size_t>(d)];
-        const double x2 =
-            to_f64(h_x[base + 48u + static_cast<std::size_t>(d)]) * inv * h_nw[48u + static_cast<std::size_t>(d)];
-        scat_ref[base + static_cast<std::size_t>(d)] = x1 * c - x2 * s;
-        scat_ref[base + 48u + static_cast<std::size_t>(d)] = x2 * c + x1 * s;
-      }
-      for (int d = 96; d < head_dim; ++d) {
-        scat_ref[base + static_cast<std::size_t>(d)] =
-            to_f64(h_x[base + static_cast<std::size_t>(d)]) * inv * h_nw[static_cast<std::size_t>(d)];
+  auto make_norm_rope_ref = [&](const std::vector<__nv_bfloat16>& seq_in, const std::vector<float>& nw, int n_heads) {
+    std::vector<double> ref(seq_in.size(), 0.0);
+    for (int r = 0; r < rows; ++r) {
+      for (int h = 0; h < n_heads; ++h) {
+        const std::size_t base = (std::size_t(r) * n_heads + static_cast<std::size_t>(h)) * head_dim;
+        double sum_sq = 0.0;
+        for (int d = 0; d < head_dim; ++d) {
+          const double v = to_f64(seq_in[base + static_cast<std::size_t>(d)]);
+          sum_sq += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(sum_sq / static_cast<double>(head_dim) + 1e-6);
+        for (int d = 0; d < 48; ++d) {
+          const double s = rope_ref[std::size_t(r) * 96u + static_cast<std::size_t>(d)];
+          const double c = rope_ref[std::size_t(r) * 96u + 48u + static_cast<std::size_t>(d)];
+          const double x1 = to_f64(seq_in[base + static_cast<std::size_t>(d)]) * inv * nw[static_cast<std::size_t>(d)];
+          const double x2 =
+              to_f64(seq_in[base + 48u + static_cast<std::size_t>(d)]) * inv * nw[48u + static_cast<std::size_t>(d)];
+          ref[base + static_cast<std::size_t>(d)] = x1 * c - x2 * s;
+          ref[base + 48u + static_cast<std::size_t>(d)] = x2 * c + x1 * s;
+        }
+        for (int d = 96; d < head_dim; ++d) {
+          ref[base + static_cast<std::size_t>(d)] =
+              to_f64(seq_in[base + static_cast<std::size_t>(d)]) * inv * nw[static_cast<std::size_t>(d)];
+        }
       }
     }
-  }
+    return ref;
+  };
+  const std::vector<double> q_scat_ref = make_norm_rope_ref(h_x, h_nw, heads);
+  const std::vector<double> k_scat_ref = make_norm_rope_ref(h_k_seq, h_knw, kv_heads);
 
   auto d_rperm = DeviceArray<std::int32_t>::guarded(rows, 4096);
   auto d_nw = DeviceArray<float>::guarded(head_dim, 4096);
-  auto d_x_mod = DeviceArray<__nv_bfloat16>::guarded(h_x_mod.size(), 4096);
-  auto d_out_scat = DeviceArray<__nv_bfloat16>::guarded(h_x.size(), 4096);
+  auto d_knw = DeviceArray<float>::guarded(head_dim, 4096);
+  auto d_qkv_mod = DeviceArray<__nv_bfloat16>::guarded(h_qkv_mod.size(), 4096);
+  auto d_q_scat = DeviceArray<__nv_bfloat16>::guarded(h_x.size(), 4096);
+  auto d_k_scat = DeviceArray<__nv_bfloat16>::guarded(h_k_seq.size(), 4096);
+  auto d_v_scat = DeviceArray<__nv_bfloat16>::guarded(h_v_seq.size(), 4096);
   d_rperm.upload(h_rperm);
   d_nw.upload(h_nw);
-  d_x_mod.upload(h_x_mod);
-  d_out_scat.poison_nan();
-  tela::magi2::ops::rms_norm_rope96_scatter_bf16(d_x_mod.get(), d_nw.get(), d_rope.get(), d_rperm.get(),
-                                                 d_out_scat.get(), rows, rows, heads, head_dim, 1e-6f,
-                                                 ctx.stream.get());
+  d_knw.upload(h_knw);
+  d_qkv_mod.upload(h_qkv_mod);
+  d_q_scat.poison_nan(ctx.stream.get());
+  d_k_scat.poison_nan(ctx.stream.get());
+  d_v_scat.poison_nan(ctx.stream.get());
+  tela::magi2::ops::qkv_rope96_bf16(d_qkv_mod.get(), d_nw.get(), d_knw.get(), d_rope.get(), d_rperm.get(),
+                                                 d_q_scat.get(), d_k_scat.get(), d_v_scat.get(), rows, rows, heads,
+                                                 kv_heads, head_dim, 1e-6f, ctx.stream.get());
   ctx.sync();
-  d_out_scat.check_guards("rope.out_scat");
-  const auto g_out_scat = d_out_scat.download();
-  TELA_TEST_CHECK(rel_l2_bf16(g_out_scat, scat_ref) <= 3e-3);
+  d_q_scat.check_guards("rope.q_scat");
+  d_k_scat.check_guards("rope.k_scat");
+  d_v_scat.check_guards("rope.v_scat");
+  const auto g_q_scat = d_q_scat.download();
+  const auto g_k_scat = d_k_scat.download();
+  const auto g_v_scat = d_v_scat.download();
+  TELA_TEST_CHECK(rel_l2_bf16(g_q_scat, q_scat_ref) <= 3e-3);
+  TELA_TEST_CHECK(rel_l2_bf16(g_k_scat, k_scat_ref) <= 3e-3);
+  TELA_TEST_CHECK(std::memcmp(g_v_scat.data(), h_v_seq.data(), h_v_seq.size() * sizeof(__nv_bfloat16)) == 0);
 
   verify_graph_capture_parity(
       ctx.stream.get(),
@@ -675,44 +707,7 @@ void test_vec8_bf16_ops_parity(const GpuContext& ctx) {
     TELA_TEST_CHECK(std::memcmp(g_vec.data(), g_off.data() + 1, g_vec.size() * sizeof(__nv_bfloat16)) == 0);
   }
 
-  // 2. split_qkv_bf16: aligned vec8 vs unaligned scalar bit-exact.
-  {
-    const int rows = 29;
-    const int q_dim = 128;
-    const int kv_dim = 32;
-    const int stride = q_dim + 2 * kv_dim;
-    std::vector<__nv_bfloat16> h_qkv(std::size_t(rows) * stride);
-    for (auto& v : h_qkv) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.uniform(-9.0, 9.0)));
-    std::vector<__nv_bfloat16> h_qkv_off(h_qkv.size() + 1u, zero_bf16);
-    std::memcpy(h_qkv_off.data() + 1, h_qkv.data(), h_qkv.size() * sizeof(__nv_bfloat16));
-
-    auto d_qkv = DeviceArray<__nv_bfloat16>::guarded(h_qkv.size(), 4096);
-    auto d_qkv_off = DeviceArray<__nv_bfloat16>::guarded(h_qkv_off.size(), 4096);
-    auto d_q = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * q_dim, 4096);
-    auto d_k = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * kv_dim, 4096);
-    auto d_v = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * kv_dim, 4096);
-    auto d_qo = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * q_dim + 1u, 4096);
-    auto d_ko = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * kv_dim + 1u, 4096);
-    auto d_vo = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * kv_dim + 1u, 4096);
-    d_qkv.upload(h_qkv);
-    d_qkv_off.upload(h_qkv_off);
-
-    tela::magi2::ops::split_qkv_bf16(d_qkv.get(), d_q.get(), d_k.get(), d_v.get(), rows, q_dim, kv_dim, ctx.stream.get());
-    tela::magi2::ops::split_qkv_bf16(d_qkv_off.get() + 1, d_qo.get() + 1, d_ko.get() + 1, d_vo.get() + 1, rows, q_dim,
-                                     kv_dim, ctx.stream.get());
-    ctx.sync();
-    const auto gq = d_q.download();
-    const auto gk = d_k.download();
-    const auto gv = d_v.download();
-    const auto gqo = d_qo.download();
-    const auto gko = d_ko.download();
-    const auto gvo = d_vo.download();
-    TELA_TEST_CHECK(std::memcmp(gq.data(), gqo.data() + 1, gq.size() * sizeof(__nv_bfloat16)) == 0);
-    TELA_TEST_CHECK(std::memcmp(gk.data(), gko.data() + 1, gk.size() * sizeof(__nv_bfloat16)) == 0);
-    TELA_TEST_CHECK(std::memcmp(gv.data(), gvo.data() + 1, gv.size() * sizeof(__nv_bfloat16)) == 0);
-  }
-
-  // 3. extract_moe_head_bf16 & scatter_moe_head_bf16: aligned vec8 roundtrip + unaligned scalar parity.
+  // 2. transpose_moe_heads_{to_hsd,to_shd}_bf16: aligned vec8 + unaligned scalar exact oracle & roundtrip.
   {
     const int rows = 31;
     const int num_heads = 4;
@@ -720,35 +715,52 @@ void test_vec8_bf16_ops_parity(const GpuContext& ctx) {
     const std::size_t full_n = std::size_t(rows) * num_heads * d_head;
     std::vector<__nv_bfloat16> h_x(full_n);
     for (auto& v : h_x) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.uniform(-9.0, 9.0)));
+    std::vector<__nv_bfloat16> h_hsd_ref(full_n);
+    for (int r = 0; r < rows; ++r) {
+      for (int h = 0; h < num_heads; ++h) {
+        std::memcpy(h_hsd_ref.data() + (std::size_t(h) * rows + std::size_t(r)) * d_head,
+                    h_x.data() + (std::size_t(r) * num_heads + std::size_t(h)) * d_head,
+                    std::size_t(d_head) * sizeof(__nv_bfloat16));
+      }
+    }
     std::vector<__nv_bfloat16> h_x_off(full_n + 1u, zero_bf16);
     std::memcpy(h_x_off.data() + 1, h_x.data(), full_n * sizeof(__nv_bfloat16));
 
     auto d_x = DeviceArray<__nv_bfloat16>::guarded(full_n, 4096);
     auto d_x_off = DeviceArray<__nv_bfloat16>::guarded(full_n + 1u, 4096);
-    auto d_h = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * d_head, 4096);
-    auto d_ho = DeviceArray<__nv_bfloat16>::guarded(std::size_t(rows) * d_head + 1u, 4096);
+    auto d_hsd = DeviceArray<__nv_bfloat16>::guarded(full_n, 4096);
+    auto d_hsd_off = DeviceArray<__nv_bfloat16>::guarded(full_n + 1u, 4096);
     auto d_out = DeviceArray<__nv_bfloat16>::guarded(full_n, 4096);
     auto d_out_off = DeviceArray<__nv_bfloat16>::guarded(full_n + 1u, 4096);
     d_x.upload(h_x);
     d_x_off.upload(h_x_off);
+    d_hsd.poison_nan(ctx.stream.get());
+    d_hsd_off.poison_nan(ctx.stream.get());
+    d_out.poison_nan(ctx.stream.get());
+    d_out_off.poison_nan(ctx.stream.get());
 
-    for (int h = 0; h < num_heads; ++h) {
-      tela::magi2::ops::extract_moe_head_bf16(d_x.get(), d_h.get(), rows, num_heads, d_head, h, ctx.stream.get());
-      tela::magi2::ops::scatter_moe_head_bf16(d_h.get(), d_out.get(), rows, num_heads, d_head, h, ctx.stream.get());
-      tela::magi2::ops::extract_moe_head_bf16(d_x_off.get() + 1, d_ho.get() + 1, rows, num_heads, d_head, h,
-                                              ctx.stream.get());
-      tela::magi2::ops::scatter_moe_head_bf16(d_ho.get() + 1, d_out_off.get() + 1, rows, num_heads, d_head, h,
-                                              ctx.stream.get());
-    }
+    tela::magi2::ops::heads_to_hsd_bf16(d_x.get(), d_hsd.get(), rows, num_heads, d_head,
+                                                      ctx.stream.get());
+    tela::magi2::ops::heads_to_shd_bf16(d_hsd.get(), d_out.get(), rows, num_heads, d_head,
+                                                      ctx.stream.get());
+    tela::magi2::ops::heads_to_hsd_bf16(d_x_off.get() + 1, d_hsd_off.get() + 1, rows, num_heads, d_head,
+                                                      ctx.stream.get());
+    tela::magi2::ops::heads_to_shd_bf16(d_hsd_off.get() + 1, d_out_off.get() + 1, rows, num_heads, d_head,
+                                                      ctx.stream.get());
     ctx.sync();
+    d_hsd.check_guards("moe_hsd");
     d_out.check_guards("moe_out");
     d_out_off.check_guards("moe_out_off");
+    const auto g_hsd = d_hsd.download();
+    const auto g_hsd_off = d_hsd_off.download();
     const auto go = d_out.download();
     const auto goo = d_out_off.download();
+    TELA_TEST_CHECK(std::memcmp(g_hsd.data(), h_hsd_ref.data(), full_n * sizeof(__nv_bfloat16)) == 0);
+    TELA_TEST_CHECK(std::memcmp(g_hsd_off.data() + 1, h_hsd_ref.data(), full_n * sizeof(__nv_bfloat16)) == 0);
     TELA_TEST_CHECK(std::memcmp(go.data(), h_x.data(), full_n * sizeof(__nv_bfloat16)) == 0);
     TELA_TEST_CHECK(std::memcmp(goo.data() + 1, h_x.data(), full_n * sizeof(__nv_bfloat16)) == 0);
   }
-  std::printf("vec8 bf16 ops (swiglu7, split_qkv, extract/scatter_moe_head): PASS (bit-exact vec8==scalar)\n");
+  std::printf("vec8 bf16 ops (swiglu7, transpose_moe_heads): PASS (bit-exact vec8==scalar)\n");
 }
 
 }  // namespace

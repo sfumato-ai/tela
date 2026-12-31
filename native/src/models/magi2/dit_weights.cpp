@@ -1530,6 +1530,7 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
 
   std::size_t host_pin_budget = 0;
   std::size_t runtime_reserve = 0;
+  std::size_t unused_host_pin = 0;
   std::size_t eff_staging_reserve = staging_reserve;
   if (budget.enable_tier1) {
     const os::HostBudget hb = cuda::probe_host_budget(opts_.device);
@@ -1538,7 +1539,7 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
     host_pin_budget = budget.host_pin_budget_bytes.has_value()
                           ? std::min(*budget.host_pin_budget_bytes, t1.host_pin_budget_bytes)
                           : t1.host_pin_budget_bytes;
-    const std::size_t unused_host_pin = vram::sat_sub(t1.host_pin_budget_bytes, host_pin_budget);
+    unused_host_pin = vram::sat_sub(t1.host_pin_budget_bytes, host_pin_budget);
     eff_staging_reserve = vram::sat_sub(staging_reserve, unused_host_pin);
   }
 
@@ -1551,6 +1552,21 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
   tin.piece_align_bytes = k_align;
   tin.order = opts_.placement_order;
   core::TierPlan next_plan = core::plan_tiers(specs, tin);
+  std::size_t ra_min_reserve = 0u;
+  if (next_plan.disk_count >= 2 && host_pin_budget > 0u) {
+    std::size_t max_t2_bytes = 0u;
+    for (std::size_t i = 0; i < pieces.size(); ++i) {
+      if (next_plan.pieces[i].tier == core::ResidencyTier::disk) {
+        max_t2_bytes = std::max(max_t2_bytes, pieces[i].bytes);
+      }
+    }
+    if (max_t2_bytes > 0u) {
+      ra_min_reserve = checked::mul(std::size_t{2}, PinnedUploader::slot_alloc_bytes(max_t2_bytes));
+      const std::size_t stream_reserve = checked::add(staging_reserve, ra_min_reserve);
+      tin.staging_pin_reserve_bytes = vram::sat_sub(stream_reserve, unused_host_pin);
+      next_plan = core::plan_tiers(specs, tin);
+    }
+  }
   plan_ = std::move(next_plan);
 
   vram_offsets_.assign(pieces.size(), std::numeric_limits<std::size_t>::max());
@@ -1581,8 +1597,9 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
 
   const std::size_t slab_staging_headroom =
       (plan_.disk_count > 0 && !uploader_pinned_first) ? staging_reserve : 0u;
-  const std::size_t slab_headroom =
-      checked::add(base_headroom, checked::add(runtime_reserve, slab_staging_headroom));
+  const std::size_t slab_ra_headroom = (plan_.disk_count >= 2) ? ra_min_reserve : 0u;
+  const std::size_t slab_headroom = checked::add(
+      base_headroom, checked::add(runtime_reserve, checked::add(slab_staging_headroom, slab_ra_headroom)));
   tier1_slabs_.reserve(plan_.slabs.size());
   for (std::size_t s = 0; s < plan_.slabs.size(); ++s) {
     const std::size_t slab_bytes = plan_.slabs[s].bytes;

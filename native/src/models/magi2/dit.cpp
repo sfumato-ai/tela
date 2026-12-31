@@ -7,6 +7,7 @@
 #include "core/checked.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/scope_guard.h"
 #include "gpu/seppia.h"
@@ -174,7 +175,8 @@ void run_mhc_pre_chunked(nn::Ctx& c, const __nv_bfloat16* s_cur, const float* pr
                          std::array<int, 3> sizes, int s, int hidden, int mhc_dim, __nv_bfloat16* h_post,
                          __nv_bfloat16* h_res, __nv_bfloat16* inp, int token_chunk, cudaStream_t stream) {
   const auto scope = c.scope();
-  const int chunk = std::min(s, token_chunk);
+  constexpr int k_mhc_max_chunk = 65536;
+  const int chunk = std::min(s, std::max(token_chunk, k_mhc_max_chunk));
   auto h_logits = c.alloc<float>(chunk, 24);
   if (c.is_measuring()) return;
 
@@ -606,6 +608,7 @@ bool Dit::rebudget(std::size_t weight_vram_target, const WeightBudgetConfig& bud
   if (stream) gpu::drain_teardown(stream);
   clear_graph();
   clear_ring();
+  if (weights_.uploader() != nullptr) weights_.uploader()->clear_ra_slots();
   ring_slots_ = 0;
   moe_token_chunk_ = k_min_moe_token_chunk;
   ring_arena_.release();
@@ -622,6 +625,7 @@ void Dit::release_phase_scratch(cudaStream_t stream) noexcept {
   if (stream) gpu::drain_teardown(stream);
   clear_graph();
   clear_ring();
+  if (weights_.uploader() != nullptr) weights_.uploader()->clear_ra_slots();
   ring_slots_ = 0;
   moe_token_chunk_ = k_min_moe_token_chunk;
   scratch_arena_.release();
@@ -635,6 +639,7 @@ void Dit::release_phase_scratch(cudaStream_t stream) noexcept {
 void Dit::release_arenas() noexcept {
   clear_graph();
   clear_ring();
+  if (weights_.uploader() != nullptr) weights_.uploader()->clear_ra_slots();
   ring_slots_ = 0;
   moe_token_chunk_ = k_min_moe_token_chunk;
   scratch_arena_.release();
@@ -1194,19 +1199,11 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               const __nv_bfloat16* xc = x_buf.data ? (x_buf.data + std::size_t(r) * hidden) : nullptr;
               run_linear_chunked(c, seppia_facts_, wm, &lf, xc, cnt, qkv_rows, qkv_c.data, sigma_dev, stream,
                                  token_chunk);
-              auto q_mod_c = c.alloc<__nv_bfloat16>(cnt, q_dim);
-              auto k_mod_c = c.alloc<__nv_bfloat16>(cnt, kv_dim);
-              auto v_mod_c = c.alloc<__nv_bfloat16>(cnt, kv_dim);
               if (!measuring) {
-                tela::magi2::ops::split_qkv_bf16(qkv_c.data, q_mod_c.data, k_mod_c.data, v_mod_c.data, cnt, q_dim,
-                                                 kv_dim, stream);
-                tela::magi2::ops::rms_norm_rope96_scatter_bf16(q_mod_c.data, aw.q_norm + std::size_t(m) * cfg.head_dim,
-                                                               rope.data, eff_perm + r, q_seq.data, cnt, s, cfg.q_heads,
-                                                               cfg.head_dim, k_rms_eps, stream);
-                tela::magi2::ops::rms_norm_rope96_scatter_bf16(k_mod_c.data, aw.k_norm + std::size_t(m) * cfg.head_dim,
-                                                               rope.data, eff_perm + r, k_seq.data, cnt, s,
-                                                               cfg.kv_heads, cfg.head_dim, k_rms_eps, stream);
-                tela::magi2::ops::scatter_rows_bf16(v_mod_c.data, eff_perm + r, v_seq.data, cnt, s, kv_dim, stream);
+                tela::magi2::ops::qkv_rope96_bf16(
+                    qkv_c.data, aw.q_norm + std::size_t(m) * cfg.head_dim, aw.k_norm + std::size_t(m) * cfg.head_dim,
+                    rope.data, eff_perm + r, q_seq.data, k_seq.data, v_seq.data, cnt, s, cfg.q_heads, cfg.kv_heads,
+                    cfg.head_dim, k_rms_eps, stream);
               }
             }
           };
@@ -1278,7 +1275,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         }
 
         if (!measuring) {
-          tela::magi2::ops::modality_permute_mul_attn_gate_bf16(attn_seq.data, eff_perm, g_logits.data, q_seq.data,
+          tela::magi2::ops::permute_gate_bf16(attn_seq.data, eff_perm, g_logits.data, q_seq.data,
                                                                 eff_s, s, cfg.q_heads, cfg.head_dim, stream);
           if (cap_active) hessian_capture_->record_proj(l, q_seq.data, eff_s, 0, eff_sizes, stream);
         }
@@ -1519,12 +1516,15 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         }
 
         auto routed_heads = c.alloc<__nv_bfloat16>(eff_s, mid);
+        if (!measuring) {
+          tela::magi2::ops::heads_to_hsd_bf16(split_out.data, routed_heads.data, eff_s, cfg.moe_heads,
+                                                            d_head, stream);
+        }
         auto router_idx_all = c.alloc<std::int32_t>(cfg.moe_heads, eff_s * top_k);
         auto router_wts_all = c.alloc<float>(cfg.moe_heads, eff_s * top_k);
         {
           const auto rt_scope = c.scope();
-          const int rt_chunk = std::min(eff_s, moe_chunk_limit);
-          auto x_head = c.alloc<__nv_bfloat16>(rt_chunk, d_head);
+          const int rt_chunk = std::min(eff_s, k_min_moe_token_chunk);
           auto x_head_f32 = c.alloc<float>(rt_chunk, d_head);
           auto logits = c.alloc<float>(rt_chunk, n_exp);
           kmoe::Shape kshape{};
@@ -1538,9 +1538,9 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             for (int h = 0; h < cfg.moe_heads; ++h) {
               for (int r0 = 0; r0 < eff_s; r0 += rt_chunk) {
                 const int cnt = std::min(rt_chunk, eff_s - r0);
-                tela::magi2::ops::extract_moe_head_bf16(split_out.data + std::size_t(r0) * mid, x_head.data, cnt,
-                                                        cfg.moe_heads, d_head, h, stream);
-                norm::bf16_to_f32(x_head.data, x_head_f32.data, static_cast<std::size_t>(cnt) * d_head, stream);
+                const __nv_bfloat16* x_head_ptr =
+                    routed_heads.data + (std::size_t(h) * std::size_t(eff_s) + std::size_t(r0)) * std::size_t(d_head);
+                norm::bf16_to_f32(x_head_ptr, x_head_f32.data, static_cast<std::size_t>(cnt) * d_head, stream);
                 run_f32_gemm(mw.router_weight + std::size_t(h) * n_exp * d_head, x_head_f32.data, logits.data, cnt,
                              n_exp, d_head, blas_ws.data, blas_ws.bytes, stream);
                 kmoe::topk(logits.data, mw.router_expert_bias + std::size_t(h) * n_exp, cnt,
@@ -1583,7 +1583,6 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           auto tiles_d = c.alloc<smoe::TileArgs>(1, max_t);
           auto pair_tok_d = c.alloc<std::int32_t>(1, moe_chunk * top_k);
           auto pair_dst_d = c.alloc<std::int32_t>(1, moe_chunk * top_k);
-          auto x_head = c.alloc<__nv_bfloat16>(moe_chunk, d_head);
 
           smoe::RouteWork swork{};
           swork.counts = counts_d.data;
@@ -1645,20 +1644,22 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                   measuring ? nullptr : (router_idx_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k);
               const float* h_wts =
                   measuring ? nullptr : (router_wts_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k);
+              const std::size_t head_tok_off =
+                  (std::size_t(h) * std::size_t(eff_s) + std::size_t(r0)) * std::size_t(d_head);
+              const __nv_bfloat16* x_head_ptr = routed_heads.data ? (routed_heads.data + head_tok_off) : nullptr;
+              __nv_bfloat16* head_out_ptr = split_out.data ? (split_out.data + head_tok_off) : nullptr;
 
               if (!measuring) {
-                tela::magi2::ops::extract_moe_head_bf16(split_out.data + std::size_t(r0) * mid, x_head.data, cnt,
-                                                        cfg.moe_heads, d_head, h, stream);
                 smoe::route(h_idx, cnt, swork, stream);
               }
 
               {
                 const auto up_scope = c.scope();
-                const __nv_bfloat16* x_up = x_head.data;
+                const __nv_bfloat16* x_up = x_head_ptr;
                 if (need_w13_rot) {
                   auto x_rot = c.alloc<__nv_bfloat16>(cnt, d_head);
                   if (!measuring) {
-                    linear::convrot::apply_256(x_head.data, x_rot.data, cnt, d_head, stream);
+                    linear::convrot::apply_256(x_head_ptr, x_rot.data, cnt, d_head, stream);
                   }
                   x_up = x_rot.data;
                 }
@@ -1667,7 +1668,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                               : kmoe::all_quant_up_workspace_bytes(moe_cfg_, mh.expert, sshape, cnt);
                 const nn::Workspace up_ws = c.alloc_ws(up_ws_b);
                 if (!measuring) {
-                  if (cap_active) hessian_capture_->record_moe_w13(l, h, x_head.data, cnt, stream);
+                  if (cap_active) hessian_capture_->record_moe_w13(l, h, x_head_ptr, cnt, stream);
                   if (use_fused_i8) {
                     const std::size_t q_bytes = kmoe::asym_w4a8_up_act_workspace_bytes(sshape, cnt);
                     const std::int8_t* up_w13 = w13_i8;
@@ -1694,7 +1695,6 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               {
                 const auto dn_scope = c.scope();
                 auto down_d = c.alloc<__nv_bfloat16>(cnt * top_k, d_head);
-                auto head_out = c.alloc<__nv_bfloat16>(cnt, d_head);
                 const __nv_bfloat16* act_dn = act_d.data;
                 if (need_w2_rot) {
                   auto act_rot = c.alloc<__nv_bfloat16>(cnt * top_k, e_inter);
@@ -1748,15 +1748,17 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                       break;
                   }
                   smoe::combine(reinterpret_cast<const std::uint16_t*>(down_d.data), h_wts, cnt,
-                                reinterpret_cast<std::uint16_t*>(head_out.data), stream, sshape);
-                  tela::magi2::ops::scatter_moe_head_bf16(head_out.data, routed_heads.data + std::size_t(r0) * mid, cnt,
-                                                          cfg.moe_heads, d_head, h, stream);
+                                reinterpret_cast<std::uint16_t*>(head_out_ptr), stream, sshape);
                 }
               }
             }
             l13.release();
             if (p2 != p13) l2.release();
           }
+        }
+        if (!measuring) {
+          tela::magi2::ops::heads_to_shd_bf16(split_out.data, routed_heads.data, eff_s, cfg.moe_heads,
+                                                            d_head, stream);
         }
 
         {
@@ -1976,10 +1978,12 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
                                      post_scratch, post_b);
       ring_key_ = rkey;
     }
+    PinnedUploader::ReadaheadGuard readahead(weights_.uploader(), &sp);
     ring_->prefetch();
     nn::Ctx ctx = nn::Ctx::over(scratch_arena_.at(0), scratch_arena_.capacity(), stream);
     execute_forward(ctx, in, ring_.get(), stream, moe_token_chunk_);
   } catch (...) {
+    if (weights_.uploader() != nullptr) weights_.uploader()->stop_readahead();
     clear_ring();
     gpu::drain_teardown(stream);
     throw;
