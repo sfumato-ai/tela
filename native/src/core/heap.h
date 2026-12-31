@@ -73,6 +73,16 @@ constexpr bool needs_wddm_regrow_settle(bool is_wddm, bool recently_unmapped, st
          free_vram_bytes < vram::sat_add(need_bytes, k_wddm_regrow_cushion_bytes);
 }
 
+constexpr std::size_t heap_default_reserve_bytes(bool supports_vmm, std::size_t vram_total_bytes,
+                                                 std::size_t vram_free_bytes, std::size_t host_total_bytes) noexcept {
+  if (!supports_vmm) {
+    constexpr std::size_t k_min_fallback_bytes = std::size_t(16) << 20;
+    return std::max<std::size_t>(vram_free_bytes / 2u, k_min_fallback_bytes);
+  }
+  constexpr std::size_t k_min_vmm_va_bytes = std::size_t(128) << 30;
+  return std::max<std::size_t>(vram::sat_add(vram_total_bytes, host_total_bytes), k_min_vmm_va_bytes);
+}
+
 enum class HostPin : std::uint8_t { tail, unpinned };
 
 class Heap {

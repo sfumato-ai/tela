@@ -10,7 +10,6 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "gpu/memory_plan.h"
 #include "gpu/profile.h"
@@ -194,6 +193,7 @@ struct Encoder::Impl {
   Arena scratch;
   std::array<std::unique_ptr<Pinned>, 2> stage_host;
   std::unique_ptr<Pinned> embed_host;
+  std::unique_ptr<Pinned> vision_io_stage;
   std::vector<detail::LayerDevice> layer_devs;
   std::array<std::byte*, 2> stream_layer_devs{nullptr, nullptr};
   const float* final_norm_dev = nullptr;
@@ -223,6 +223,7 @@ struct Encoder::Impl {
     stage_host[0].reset();
     stage_host[1].reset();
     embed_host.reset();
+    vision_io_stage.reset();
     layer_devs.clear();
     stream_layer_devs = {nullptr, nullptr};
     final_norm_dev = nullptr;
@@ -572,7 +573,7 @@ struct Encoder::Impl {
     }
   }
 
-  void run_vision_image_pass(nn::Ctx& c, const detail::VisionDevice& vd, PinnedUploader* up,
+  void run_vision_image_pass(nn::Ctx& c, const detail::VisionDevice& vd, std::byte* io_stage,
                              const std::uint8_t* rgb0_h, const std::uint8_t* rgb1_h, int dst_h, int dst_w, int grid_h,
                              int grid_w, __nv_bfloat16* out_h) const {
     const VisionConfig& vc = cfg.vision;
@@ -593,13 +594,25 @@ struct Encoder::Impl {
     auto out_dev = c.alloc<__nv_bfloat16>(merged_tokens, vc.out_hidden);
 
     if (!c.is_measuring()) {
-      TELA_CHECK(up != nullptr, "qwen35: null vision uploader");
+      TELA_CHECK(io_stage != nullptr, "qwen35: null vision io stage");
       const std::array<std::int32_t, 2> segs_h = {0, patches};
       const int2 grid_h2 = make_int2(grid_h, grid_w);
-      up->upload(rgb0_ws.data, rgb0_h, rgb_bytes, c.stream);
-      if (dual_frame) up->upload(rgb1_ws.data, rgb1_h, rgb_bytes, c.stream);
-      up->upload(segs_dev.data, segs_h.data(), sizeof(segs_h), c.stream);
-      up->upload(grids_dev.data, &grid_h2, sizeof(grid_h2), c.stream);
+      std::byte* p0 = io_stage;
+      std::memcpy(p0, rgb0_h, rgb_bytes);
+      CUDA_CHECK(cudaMemcpyAsync(rgb0_ws.data, p0, rgb_bytes, cudaMemcpyHostToDevice, c.stream));
+      std::size_t off = checked::round_up(rgb_bytes, 256u);
+      if (dual_frame) {
+        std::byte* p1 = io_stage + off;
+        std::memcpy(p1, rgb1_h, rgb_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(rgb1_ws.data, p1, rgb_bytes, cudaMemcpyHostToDevice, c.stream));
+        off = checked::add(off, checked::round_up(rgb_bytes, 256u));
+      }
+      std::byte* p_segs = io_stage + off;
+      std::memcpy(p_segs, segs_h.data(), sizeof(segs_h));
+      CUDA_CHECK(cudaMemcpyAsync(segs_dev.data, p_segs, sizeof(segs_h), cudaMemcpyHostToDevice, c.stream));
+      std::byte* p_grid = io_stage + off + 64u;
+      std::memcpy(p_grid, &grid_h2, sizeof(grid_h2));
+      CUDA_CHECK(cudaMemcpyAsync(grids_dev.data, p_grid, sizeof(grid_h2), cudaMemcpyHostToDevice, c.stream));
       text_encoder::vision_ops::build_rope(segs_dev.data, grids_dev.data, 1, patches, vc.head_dim, vc.spatial_merge,
                                            rope_dev.data, c.stream);
     }
@@ -772,21 +785,17 @@ struct Encoder::Impl {
     }
 
     const std::size_t vision_vram_need = checked::add(plan.vision.total_bytes, max_v_scratch);
-    if (vram_bytes() > 0 && vision_vram_need > vram::usable_bytes(device, 0, vram_budget_bytes, 0)) {
+    const std::size_t owned_vram = vram_bytes();
+    if (owned_vram > 0 &&
+        checked::add(owned_vram, vision_vram_need) > vram::usable_bytes(device, owned_vram, vram_budget_bytes, 0)) {
       evict();
     }
-    const std::size_t usable_vram = vram::usable_bytes(device, vram_bytes(), vram_budget_bytes, 0);
-    const std::size_t physical_usable =
-        (vram_budget_bytes > 0) ? vram::usable_bytes(device, vram_bytes(), 0, 0) : usable_vram;
-    if (vision_vram_need > physical_usable) {
+    const std::size_t usable_vram = vram::usable_bytes(device, 0, vram_budget_bytes, 0);
+    if (vision_vram_need > usable_vram) {
       constexpr double k_mib = double(std::size_t(1) << 20);
       throw std::runtime_error(std::format(
           "qwen35: vision encoder requires {:.1f} MiB VRAM, but only {:.1f} MiB is usable",
-          double(vision_vram_need) / k_mib, double(physical_usable) / k_mib));
-    }
-    if (vision_vram_need > usable_vram) {
-      perf::state().note("qwen35_vision_over_budget",
-                         "vision tower exceeds vram_budget; running unstreamed vision pass within physical VRAM");
+          double(vision_vram_need) / k_mib, double(usable_vram) / k_mib));
     }
 
     const os::HostBudget host_budget = cuda::probe_host_budget(device);
@@ -818,7 +827,16 @@ struct Encoder::Impl {
     const detail::VisionDevice vd = detail::bind_vision_device(plan.vision, v_dev);
     v_scratch.ensure(max_v_scratch);
 
-    PinnedUploader v_up("qwen35_vision_stage");
+    std::size_t max_io_stage = 256u;
+    for (const PreparedImg& pi : prepped) {
+      const std::size_t rgb_bytes =
+          checked::mul(checked::mul(std::size_t(pi.dst_h), std::size_t(pi.dst_w)), std::size_t(3));
+      const std::size_t frame_span = checked::round_up(rgb_bytes, 256u);
+      const std::size_t frames_bytes = pi.rgb1.empty() ? frame_span : checked::mul(std::size_t(2), frame_span);
+      max_io_stage = std::max(max_io_stage, checked::add(frames_bytes, 256u));
+    }
+    std::byte* io_stage_ptr = ensure_host_buf(vision_io_stage, max_io_stage, "qwen35_vision_io_pageable");
+
     std::vector<VisionEmbedChunk> results;
     results.reserve(prepped.size());
     for (const PreparedImg& pi : prepped) {
@@ -826,8 +844,8 @@ struct Encoder::Impl {
       chunk.token_offset = pi.token_offset;
       chunk.data.resize(checked::mul(std::size_t(pi.merged_tokens), std::size_t(vc.out_hidden)));
       nn::Ctx vc_ctx = nn::Ctx::over(v_scratch.at(0), v_scratch.capacity(), stream);
-      run_vision_image_pass(vc_ctx, vd, &v_up, pi.rgb.data(), pi.rgb1.empty() ? nullptr : pi.rgb1.data(), pi.dst_h,
-                            pi.dst_w, pi.grid_h, pi.grid_w, chunk.data.data());
+      run_vision_image_pass(vc_ctx, vd, io_stage_ptr, pi.rgb.data(), pi.rgb1.empty() ? nullptr : pi.rgb1.data(),
+                            pi.dst_h, pi.dst_w, pi.grid_h, pi.grid_w, chunk.data.data());
       results.push_back(std::move(chunk));
     }
     gpu::sync_download(stream);

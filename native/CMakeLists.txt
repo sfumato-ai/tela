@@ -328,8 +328,10 @@ add_library(tela_options_host STATIC
   src/models/common/cache.cpp
   src/models/common/checkpoint.cpp
   src/models/common/dial.cpp
+  src/models/common/guidance.cpp
   src/models/common/quant_meta.cpp
   src/models/common/refmod.cpp
+  src/models/common/sampler.cpp
   src/models/common/spectral.cpp
   src/models/common/tokenizer_io.cpp
   src/models/common/window.cpp

@@ -765,8 +765,8 @@ void write_image(const tela_outputs& out, const fs::path& image, std::string_vie
     write_png(out.frames, out.width, out.height, image, metadata_json);
     return;
   }
-  if (ext != ".jpg" && ext != ".jpeg" && ext != ".webp")
-    fail("unsupported image extension '" + ext + "' (wanted .png, .jpg, .jpeg, or .webp)");
+  if (classify_media_extension(ext) != MediaKind::image)
+    fail("unsupported image extension '" + ext + "' (wanted .png, .jpg, .jpeg, .webp, or .bmp)");
   const std::string u8 = parse::utf8_from_path(image);
   Args args = {require_media_tool("ffmpeg", "encoding " + u8), "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt",
                "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-i", "-", "-frames:v",
@@ -778,7 +778,7 @@ void write_image(const tela_outputs& out, const fs::path& image, std::string_vie
                                     2, 31)
                        : 2;
     args.insert(args.end(), {"-q:v", std::to_string(qv)});
-  } else {
+  } else if (ext == ".webp") {
     const int webp_q = compression >= 0 ? std::clamp(compression, 0, 100) : 95;
     args.insert(args.end(), {"-c:v", "libwebp", "-quality", std::to_string(webp_q)});
   }
@@ -896,8 +896,7 @@ ControlFrames load_control_frames(const std::filesystem::path& path, int target_
                                   double target_fps) {
   check_file(path, "control");
   const ClipScale scale{ClipScaleMode::cover, target_w, target_h, 0.0, "lanczos"};
-  const std::string ext = parse::ascii_lower(parse::utf8_from_path(path.extension()));
-  const bool is_img = ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".webp";
+  const bool is_img = classify_media_path(path) == MediaKind::image;
   if (is_img) {
     const Picture pic = read_picture(path, {}, scale);
     return fit_control_frames(pic.rgb.data(), 1, pic.width, pic.height, target_frames, target_w, target_h);

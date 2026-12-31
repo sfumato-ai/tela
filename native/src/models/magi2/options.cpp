@@ -4,6 +4,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
+#include "engine/media.h"
 #include "engine/options.h"
 #include "models/magi2/schedule.h"
 
@@ -49,180 +50,6 @@ constexpr std::array<SizeEntry, 12> k_preset_sizes = {{
     {"720p", "1:1", 960, 960},
     {"720p", "21:9", 1472, 640},
 }};
-
-bool is_still_image_path(const std::filesystem::path& path) {
-  const std::string ext = ascii_lower(parse::utf8_from_path(path.extension()));
-  return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp";
-}
-
-std::vector<float> parse_knots_list(std::string_view key, std::string_view value) {
-  std::vector<float> out;
-  for (const std::string_view piece : split(value, ',')) {
-    const float v = number<float>(key, value, trim(piece));
-    if (!std::isfinite(v) || v < 0.0f || v > 1.0f) fail(key, value, "every knot must be finite and in [0, 1]");
-    out.push_back(v);
-  }
-  if (out.size() < 2u) fail(key, value, "needs at least 2 values");
-  for (std::size_t i = 1; i < out.size(); ++i) {
-    if (!(out[i] < out[i - 1])) fail(key, value, "knots must strictly decrease");
-  }
-  return out;
-}
-
-void parse_guidance_spec(model::GuidanceConfig& dst, std::string_view key, std::string_view value) {
-  const std::string low = ascii_lower(trim(value));
-  if (low.empty()) {
-    fail(key, value,
-         "wanted off, linear, zero-star[:zero-init], apg[:eta[:norm_thresh[:momentum]]], tcfg, or norm=<f>[:pre|:post]");
-  }
-  model::GuidanceConfig parsed{};
-  const std::vector<std::string_view> tokens = split(low, ',');
-  bool has_mode = false, has_tcfg = false, has_norm = false;
-  for (const std::string_view raw_tok : tokens) {
-    const std::string_view tok = trim(raw_tok);
-    if (tok.empty()) fail(key, value, "empty stage token");
-    if (tok == "off" || tok == "none") {
-      if (tokens.size() > 1u) fail(key, value, "'off' cannot be combined with other stages");
-      break;
-    }
-    if (tok == "tcfg") {
-      if (has_tcfg) fail(key, value, "duplicate 'tcfg' stage");
-      parsed.tcfg = true;
-      has_tcfg = true;
-    } else if (tok.starts_with("norm=")) {
-      if (has_norm) fail(key, value, "duplicate 'norm' stage");
-      const std::vector<std::string_view> parts = split(tok.substr(5), ':');
-      if (parts.empty() || parts.size() > 2u || parts[0].empty()) {
-        fail(key, value, "wanted norm=<strength>[:pre|:post]");
-      }
-      const float s = number<float>(key, value, parts[0]);
-      if (!std::isfinite(s) || s < 0.0f) fail(key, value, "norm strength must be finite and >= 0");
-      if (parts.size() == 2u) {
-        if (parts[1] == "pre") parsed.cfg_norm_pre = true;
-        else if (parts[1] != "post") fail(key, value, "norm modifier must be :pre or :post");
-      }
-      parsed.cfg_norm_strength = s;
-      has_norm = true;
-    } else {
-      const std::vector<std::string_view> parts = split(tok, ':');
-      if (parts[0] == "linear") {
-        if (has_mode) fail(key, value, "duplicate CFG combine mode");
-        if (parts.size() > 1u) fail(key, value, "linear takes no modifiers");
-        parsed.mode = model::CfgMode::linear;
-        has_mode = true;
-      } else if (parts[0] == "zero-star" || parts[0] == "zero_star") {
-        if (has_mode) fail(key, value, "duplicate CFG combine mode");
-        if (parts.size() > 2u) fail(key, value, "too many modifiers for zero-star");
-        if (parts.size() == 2u && parts[1] != "zero-init" && parts[1] != "zero_init") {
-          fail(key, value, "unknown zero-star modifier (wanted :zero-init)");
-        }
-        parsed.mode = model::CfgMode::zero_star;
-        parsed.zero_star_init_zero = (parts.size() == 2u);
-        has_mode = true;
-      } else if (parts[0] == "apg") {
-        if (has_mode) fail(key, value, "duplicate CFG combine mode");
-        if (parts.size() > 4u) fail(key, value, "wanted apg[:eta[:norm_thresh[:momentum]]]");
-        parsed.mode = model::CfgMode::apg;
-        parsed.apg_eta = parts.size() >= 2u ? number<float>(key, value, parts[1]) : 1.0f;
-        parsed.apg_norm_threshold = parts.size() >= 3u ? number<float>(key, value, parts[2]) : 5.0f;
-        parsed.apg_momentum = parts.size() >= 4u ? number<float>(key, value, parts[3]) : 0.0f;
-        if (!std::isfinite(parsed.apg_eta) || !std::isfinite(parsed.apg_norm_threshold) ||
-            !std::isfinite(parsed.apg_momentum) || parsed.apg_norm_threshold < 0.0f) {
-          fail(key, value, "apg parameters must be finite and norm_threshold >= 0");
-        }
-        has_mode = true;
-      } else {
-        fail(key, value, "unknown stage '" + std::string(tok) + "'");
-      }
-    }
-  }
-  dst.mode = parsed.mode;
-  dst.zero_star_init_zero = parsed.zero_star_init_zero;
-  dst.apg_eta = parsed.apg_eta;
-  dst.apg_norm_threshold = parsed.apg_norm_threshold;
-  dst.apg_momentum = parsed.apg_momentum;
-  dst.tcfg = parsed.tcfg;
-  dst.cfg_norm_strength = parsed.cfg_norm_strength;
-  dst.cfg_norm_pre = parsed.cfg_norm_pre;
-}
-
-std::uint64_t parse_slg_blocks(std::string_view key, std::string_view value, std::string_view blocks_sv) {
-  if (blocks_sv.empty()) fail(key, value, "missing block indices before ':'");
-  if (blocks_sv == "off" || blocks_sv == "none") fail(key, value, "'off' takes no modifiers");
-  std::uint64_t mask = 0;
-  for (const std::string_view raw_tok : split(blocks_sv, ',')) {
-    const std::string_view tok = trim(raw_tok);
-    if (tok.empty()) fail(key, value, "empty block index");
-    const std::size_t dots = tok.find("..");
-    int lo = 0, hi = 0;
-    if (dots == std::string_view::npos) {
-      lo = hi = number<int>(key, value, tok);
-    } else {
-      if (tok.find("..", dots + 2u) != std::string_view::npos) fail(key, value, "invalid block range");
-      lo = number<int>(key, value, trim(tok.substr(0, dots)));
-      hi = number<int>(key, value, trim(tok.substr(dots + 2u)));
-      if (lo > hi) fail(key, value, "block range must satisfy start <= end");
-    }
-    if (lo < 0 || hi >= 64) fail(key, value, "block index must be in [0, 63]");
-    for (int b = lo; b <= hi; ++b) mask |= (std::uint64_t(1) << b);
-  }
-  return mask;
-}
-
-void parse_slg_spec(model::GuidanceConfig& dst, std::string_view key, std::string_view value) {
-  const std::string low = ascii_lower(trim(value));
-  if (low.empty()) fail(key, value, "wanted off or <blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]");
-  model::GuidanceConfig parsed{};
-  if (low != "off" && low != "none") {
-    const std::vector<std::string_view> parts = split(low, ':');
-    parsed.slg_block_mask = parse_slg_blocks(key, value, trim(parts[0]));
-    parsed.slg_scale = 3.0f;
-    bool has_scale = false, has_range = false, has_rescale = false;
-    for (std::size_t i = 1; i < parts.size(); ++i) {
-      const std::string_view mod = trim(parts[i]);
-      const std::size_t eq = mod.find('=');
-      if (mod.empty() || eq == std::string_view::npos || eq == 0 || eq + 1u == mod.size()) {
-        fail(key, value, "wanted key=value modifier (scale, range, rescale)");
-      }
-      const std::string_view mk = trim(mod.substr(0, eq));
-      const std::string_view mv = trim(mod.substr(eq + 1u));
-      if (mk == "scale") {
-        if (has_scale) fail(key, value, "duplicate 'scale' modifier");
-        const float s = number<float>(key, value, mv);
-        if (!std::isfinite(s) || s < 0.0f) fail(key, value, "scale must be finite and >= 0");
-        parsed.slg_scale = s;
-        has_scale = true;
-      } else if (mk == "range") {
-        if (has_range) fail(key, value, "duplicate 'range' modifier");
-        const std::size_t sep = mv.find("..");
-        if (sep == std::string_view::npos || mv.find("..", sep + 2u) != std::string_view::npos) {
-          fail(key, value, "range must be <start>..<end> in [0, 1]");
-        }
-        const float a = number<float>(key, value, trim(mv.substr(0, sep)));
-        const float b = number<float>(key, value, trim(mv.substr(sep + 2u)));
-        if (!std::isfinite(a) || !std::isfinite(b) || !(a >= 0.0f && b <= 1.0f && a <= b)) {
-          fail(key, value, "range must satisfy 0 <= start <= end <= 1");
-        }
-        parsed.slg_start = a;
-        parsed.slg_end = b;
-        has_range = true;
-      } else if (mk == "rescale") {
-        if (has_rescale) fail(key, value, "duplicate 'rescale' modifier");
-        const float r = number<float>(key, value, mv);
-        if (!std::isfinite(r) || !(r >= 0.0f && r <= 1.0f)) fail(key, value, "rescale must be in [0, 1]");
-        parsed.slg_rescale = r;
-        has_rescale = true;
-      } else {
-        fail(key, value, "unknown slg modifier '" + std::string(mk) + "' (wanted scale, range, rescale)");
-      }
-    }
-  }
-  dst.slg_block_mask = parsed.slg_block_mask;
-  dst.slg_scale = parsed.slg_scale;
-  dst.slg_start = parsed.slg_start;
-  dst.slg_end = parsed.slg_end;
-  dst.slg_rescale = parsed.slg_rescale;
-}
 
 void parse_pins_list(std::vector<int>& dst, std::string_view key, std::string_view value) {
   dst.clear();
@@ -444,7 +271,7 @@ void validate_conditioning(const FamilyExtras& ex, bool has_input_latent, int nu
                                  "denoise");
   }
   if (!ex.dub_video.empty()) {
-    if (is_still_image_path(ex.dub_video)) {
+    if (engine::classify_media_path(ex.dub_video) == engine::MediaKind::image) {
       throw parse::ValidationError("magi2: --dub requires a video file, not a still image", "dub");
     }
     if (ex.denoise < 1.0f) {
@@ -692,15 +519,15 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool vali
         ex.refmods.push_back(refmod::parse_spec(val));
       }
     } else if (key == "knots") {
-      ex.knots = parse_knots_list(key, val);
+      ex.knots = model::parse_knots(key, val);
     } else if (key == "denoise") {
       const float d = number<float>(key, val, val);
       if (!std::isfinite(d) || d <= 0.0f || d > 1.0f) fail(key, val, "must be finite and in (0, 1]");
       ex.denoise = d;
     } else if (key == "guidance") {
-      parse_guidance_spec(ex.guidance, key, val);
+      model::parse_guidance(ex.guidance, key, val);
     } else if (key == "slg") {
-      parse_slg_spec(ex.guidance, key, val);
+      model::parse_slg(ex.guidance, key, val);
     } else if (key == "shift") {
       const std::size_t slash = val.find('/');
       if (slash != std::string_view::npos) {

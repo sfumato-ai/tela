@@ -139,6 +139,8 @@ inline float diff_threshold_for_step(std::span<const float> sigmas, int step, bo
   return std::clamp(sigma_next / sigmas.front(), 0.f, 1.f);
 }
 
+std::vector<float> parse_knots(std::string_view key, std::string_view value);
+
 std::vector<float> shifted_schedule(int steps, float shift, float max_raw_t = 1.f,
                                     float final_step_size_scale = 0.5f, float min_raw_t = 0.f);
 

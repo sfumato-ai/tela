@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <type_traits>
 
 namespace tela::model {
@@ -43,6 +44,9 @@ struct GuidanceConfig {
 
   bool operator==(const GuidanceConfig&) const = default;
 };
+
+void parse_guidance(GuidanceConfig& dst, std::string_view key, std::string_view value);
+void parse_slg(GuidanceConfig& dst, std::string_view key, std::string_view value, int max_blocks = 64);
 
 namespace guidance {
 

@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <type_traits>
 #include <vector>
 
@@ -84,8 +86,39 @@ void test_chunk_partition_and_bounds() {
   std::printf("PASS magi2_turbo_vaed_streaming_spec: DecodeChunk + partition-of-unity + O(1) probe bounds ok\n");
 }
 
+void test_sidecar_json_deterministic_sort() {
+  namespace fs = std::filesystem;
+  const check::ScratchDir tmp("turbo_vaed_sidecar_sort");
+  auto touch = [&](const char* name) {
+    std::ofstream ofs(tmp.dir / name);
+    ofs << "{}";
+  };
+  touch("config.json");
+  touch("TurboV3_z.json");
+  touch("TurboV3_a.json");
+  touch("TurboV3_m.json");
+  const fs::path ckpt = tmp.dir / "model.safetensors";
+  touch("model.safetensors");
+
+  const fs::path picked = m2::find_turbo_sidecar_json(ckpt);
+  check::require(picked.filename() == "TurboV3_a.json",
+                 "find_turbo_sidecar_json must deterministically pick lexicographically first TurboV3*.json");
+  check::require(m2::find_turbo_sidecar_json(tmp.dir).filename() == "TurboV3_a.json",
+                 "find_turbo_sidecar_json accepts directory path directly");
+
+  fs::remove(tmp.dir / "TurboV3_a.json");
+  fs::remove(tmp.dir / "TurboV3_m.json");
+  fs::remove(tmp.dir / "TurboV3_z.json");
+  check::require(m2::find_turbo_sidecar_json(ckpt).filename() == "config.json",
+                 "find_turbo_sidecar_json falls back to config.json when no TurboV3*.json exists");
+  std::printf("PASS magi2_turbo_vaed_streaming_spec: deterministic TurboV3*.json sidecar sort ok\n");
+}
+
 }  // namespace
 
 int main() {
-  return check::run("magi2_turbo_vaed_streaming_spec", [] { test_chunk_partition_and_bounds(); });
+  return check::run("magi2_turbo_vaed_streaming_spec", [] {
+    test_chunk_partition_and_bounds();
+    test_sidecar_json_deterministic_sort();
+  });
 }

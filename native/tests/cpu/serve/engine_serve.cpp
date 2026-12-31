@@ -3982,14 +3982,26 @@ void test_magi2_http_security_and_fps_seconds() {
       const std::string err = check::error_of([&] { (void)engine::decode_latents(db); });
       require(err.find("[48, T, H, W]") != std::string::npos, "bad video shape must fail fast, got: " + err);
     }
-    // Multi-frame T=2 with .png rejected.
-    {
+    // Multi-frame T=2 with .png and .bmp rejected uniformly as image outputs.
+    for (const char* img_out : {"out.png", "out.bmp"}) {
       engine::DecodeBuild db{};
       db.inputs = {{lat_ok, -1}};
-      db.output = tmp.dir / "out.png";
+      db.output = tmp.dir / img_out;
       db.options = {"turbo-vae=" + parse::utf8_from_path(dummy_tvae)};
       const std::string err = check::error_of([&] { (void)engine::decode_latents(db); });
-      require(err.find("multi-frame") != std::string::npos, "T>1 .png must fail fast, got: " + err);
+      require(err.find("multi-frame") != std::string::npos,
+              std::string("T>1 ") + img_out + " must fail fast, got: " + err);
+    }
+    // Corrupt --turbo-vae file must throw immediately instead of silently swallowing errors.
+    {
+      const fs::path corrupt_tvae = tmp.dir / "corrupt_tvae.safetensors";
+      std::ofstream(corrupt_tvae, std::ios::binary) << "not_a_valid_safetensors_header";
+      engine::DecodeBuild db{};
+      db.inputs = {{lat_ok, -1}};
+      db.output = tmp.dir / "out.mp4";
+      db.options = {"turbo-vae=" + parse::utf8_from_path(corrupt_tvae)};
+      const std::string err = check::error_of([&] { (void)engine::decode_latents(db); });
+      require(!err.empty(), "corrupt --turbo-vae must fail fast instead of falling back");
     }
   }
 }

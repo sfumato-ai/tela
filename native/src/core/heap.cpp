@@ -329,24 +329,35 @@ void Heap::ensure_reserved() {
   int dev = -1;
   CUDA_CHECK(cudaGetDevice(&dev));
   const cuda::DeviceVramInfo vram = cuda::device_vram_info(dev);
-  if (!device_supports_vmm(dev)) {
-    reserve_impl(
-        std::min<std::size_t>(std::max<std::size_t>(vram.free_bytes / 2, std::size_t(16) << 20), std::size_t(64) << 20),
-        false);
-    return;
-  }
-  reserve_impl(std::max<std::size_t>(vram.total_bytes + os::host_mem_info().total_bytes, std::size_t(128) << 30),
-               false);
+  const bool has_vmm = device_supports_vmm(dev);
+  const std::size_t host_total = has_vmm ? os::host_mem_info().total_bytes : 0u;
+  reserve_impl(heap_default_reserve_bytes(has_vmm, vram.total_bytes, vram.free_bytes, host_total), false);
 }
 
 void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes, bool is_elastic) {
   if (target_bytes == 0) return;
   if (is_parked_ || chunks_.size() < sizes_.size() || tail_start_ != k_no_tail)
     throw std::logic_error("Heap::grow while parked or partially unmapped");
-  if (is_fallback_ && base_ == 0) reserve_impl(target_bytes, false);
-  else ensure_reserved();
+  if (base_ == 0) {
+    int dev = -1;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (is_fallback_ || !device_supports_vmm(dev)) {
+      reserve_impl(target_bytes, false);
+    } else {
+      ensure_reserved();
+    }
+  } else {
+    ensure_reserved();
+  }
   if (is_fallback_) {
-    if (target_bytes > reserved_) throw std::bad_alloc();
+    if (target_bytes > reserved_) {
+      if (used_ == 0) {
+        release();
+        reserve_impl(target_bytes, false);
+      } else {
+        throw std::bad_alloc();
+      }
+    }
     mapped_ = std::max(mapped_, target_bytes);
     virtual_mapped_ = mapped_;
     return;

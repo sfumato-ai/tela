@@ -1,11 +1,41 @@
 #pragma once
 
+#include "core/parse.h"
+
 #include <algorithm>
+#include <filesystem>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
 namespace tela::magi2 {
+
+inline std::filesystem::path find_turbo_sidecar_json(const std::filesystem::path& ckpt_path) {
+  if (ckpt_path.empty()) return {};
+  std::error_code ec;
+  const std::filesystem::path dir =
+      std::filesystem::is_directory(ckpt_path, ec) ? ckpt_path : ckpt_path.parent_path();
+  if (dir.empty() || !std::filesystem::is_directory(dir, ec)) return {};
+  std::vector<std::filesystem::path> turbo_jsons;
+  std::filesystem::path fallback;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (!entry.is_regular_file(ec)) continue;
+    const std::string name = parse::utf8_from_path(entry.path().filename());
+    if (name.starts_with("TurboV3") && name.ends_with(".json")) {
+      turbo_jsons.push_back(entry.path());
+    } else if (name == "config.json") {
+      fallback = entry.path();
+    }
+  }
+  if (!turbo_jsons.empty()) {
+    std::sort(turbo_jsons.begin(), turbo_jsons.end(), [](const std::filesystem::path& a, const std::filesystem::path& b) {
+      return parse::utf8_from_path(a.filename()) < parse::utf8_from_path(b.filename());
+    });
+    return turbo_jsons.front();
+  }
+  return fallback;
+}
 
 struct DecodeChunk {
   int frame_begin = 0;

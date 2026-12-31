@@ -10,6 +10,7 @@
 #include "core/capacity.h"
 #include "core/checked.h"
 #include "core/cuda_raii.h"
+#include "core/heap.h"
 
 #include <cuda_runtime.h>
 
@@ -167,6 +168,18 @@ int main() {
     require(tela::vram::fits(100, 40, 30, 20, 10) && !tela::vram::fits(99, 40, 30, 20, 10),
             "vram::fits exact boundary");
     require(!tela::vram::fits(k_max, k_max, 1, 0, 0), "vram::fits overflow-safe");
+
+    require(tela::heap_default_reserve_bytes(false, std::size_t(24) << 30, std::size_t(20) << 30,
+                                             std::size_t(64) << 30) == (std::size_t(10) << 30),
+            "non-VMM heap_default_reserve_bytes must not clamp to 64 MiB");
+    require(tela::heap_default_reserve_bytes(false, std::size_t(24) << 30, std::size_t(8) << 20,
+                                             std::size_t(64) << 30) == (std::size_t(16) << 20),
+            "non-VMM heap_default_reserve_bytes honors 16 MiB floor");
+    require(tela::heap_default_reserve_bytes(true, k_max, 0u, std::size_t(1) << 30) == k_max,
+            "VMM heap_default_reserve_bytes saturates total+host without overflow");
+    require(tela::heap_default_reserve_bytes(true, std::size_t(24) << 30, std::size_t(20) << 30,
+                                             std::size_t(32) << 30) == (std::size_t(128) << 30),
+            "VMM heap_default_reserve_bytes honors 128 GiB minimum VA range");
 
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {

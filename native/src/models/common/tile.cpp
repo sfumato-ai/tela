@@ -1,5 +1,6 @@
 #include "models/common/tile.h"
 
+#include "core/blas.h"
 #include "core/check.h"
 #include "kernels/attn/online_softmax.h"
 #include "kernels/linear/blas.h"
@@ -14,8 +15,6 @@
 
 namespace tela::vae {
 namespace {
-
-constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
 
 void run_mid_attn_core(nn::Ctx& c, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        __nv_bfloat16* ctx_out, int hw, int ch, int max_q_chunk = 2048, int max_k_chunk = 4096) {
@@ -33,7 +32,7 @@ void run_mid_attn_core(nn::Ctx& c, const __nv_bfloat16* q, const __nv_bfloat16* 
     row_sum = c.alloc<float>(q_chunk, 1);
     row_alpha = c.alloc<float>(q_chunk, 1);
   }
-  auto ws = c.alloc_ws(k_blas_ws_bytes);
+  auto ws = c.alloc_ws(core::k_default_blas_workspace_bytes);
   if (c.is_measuring()) return;
 
   const float scale = 1.0f / std::sqrt(float(ch));
@@ -172,7 +171,7 @@ std::vector<float> ramp_weights(int len, int overlap_lo, int overlap_hi) {
 void run_linear_1x1(nn::Ctx& c, const __nv_bfloat16* weight, const __nv_bfloat16* bias_bf16, const __nv_bfloat16* x,
                     int rows, int c_out, int c_in, __nv_bfloat16* out, const __nv_bfloat16* residual) {
   auto sc = c.scope();
-  auto ws = c.alloc_ws(k_blas_ws_bytes);
+  auto ws = c.alloc_ws(core::k_default_blas_workspace_bytes);
   if (c.is_measuring()) return;
   if (residual != nullptr && residual != out) {
     CUDA_CHECK(cudaMemcpyAsync(out, residual, std::size_t(rows) * c_out * sizeof(__nv_bfloat16),

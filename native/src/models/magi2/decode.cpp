@@ -16,6 +16,8 @@
 #include "models/magi2/options.h"
 #include "models/magi2/schedule.h"
 #include "models/magi2/stitch.h"
+#include "models/magi2/vram_plan.h"
+#include "models/wan_vae/wan_vae.h"
 #include "nn/ctx.h"
 
 #include <algorithm>
@@ -37,7 +39,6 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
 constexpr int k_rgb_channels = 3;
-constexpr std::size_t k_arena_align_bytes = 256u;
 
 std::optional<float> validate_segment_metadata(const Safetensors& st, std::size_t idx) {
   if (const auto fam_it = st.metadata().find("family"); fam_it != st.metadata().end() && !fam_it->second.empty()) {
@@ -109,16 +110,15 @@ VideoFrames video_latent(tela::magi2::TurboVAED& vae, const float* d_vid_lat, in
   const std::size_t chunk_u8_bytes = checked::mul(std::size_t(max_chunk_frames), frame_rgb_bytes);
   int eff_tile = tile_px;
   if (eff_tile <= 0) {
-    constexpr std::array<int, 4> k_dec_tiles = {512, 384, 256, 128};
     int dev = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     const std::size_t avail = vram::usable_bytes(dev, codec_arena.capacity(), vram_cap_bytes, chunk_u8_bytes);
-    eff_tile = vram::pick_spatial_tile(height, width, avail, k_dec_tiles,
+    eff_tile = vram::pick_spatial_tile(height, width, avail, wan_vae::k_spatial_tile_candidates,
                                        [&](int t) { return vae.streaming_scratch_bytes(lat_h, lat_w, t); });
   }
   const std::size_t ws_bytes = vae.streaming_scratch_bytes(lat_h, lat_w, eff_tile);
-  const std::size_t o_u8 = checked::round_up(ws_bytes, k_arena_align_bytes);
-  codec_arena.ensure(checked::add(o_u8, checked::round_up(chunk_u8_bytes, k_arena_align_bytes)));
+  const std::size_t o_u8 = checked::round_up(ws_bytes, k_vram_align_bytes);
+  codec_arena.ensure(checked::add(o_u8, checked::round_up(chunk_u8_bytes, k_vram_align_bytes)));
   auto* d_chunk_u8 = reinterpret_cast<std::uint8_t*>(codec_arena.at(o_u8));
 
   const int total_frames = dec_frames + tail;
@@ -167,8 +167,8 @@ std::vector<float> audio_latent(tela::magi2::AudioVae& vae, const float* d_aud_l
   const std::size_t out_floats = checked::mul(std::size_t(2), std::size_t(samples));
   const std::size_t out_bytes = checked::mul(out_floats, sizeof(float));
   const std::size_t ws_bytes = vae.scratch_bytes(n_audio);
-  const std::size_t o_ws = checked::round_up(out_bytes, 256u);
-  const std::size_t need_vram = checked::add(o_ws, checked::round_up(ws_bytes, 256u));
+  const std::size_t o_ws = checked::round_up(out_bytes, k_vram_align_bytes);
+  const std::size_t need_vram = checked::add(o_ws, checked::round_up(ws_bytes, k_vram_align_bytes));
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
   const std::size_t usable_vram = vram::usable_bytes(dev, codec_arena.capacity(), vram_cap_bytes, 0);
@@ -196,28 +196,26 @@ std::vector<float> audio_latent(tela::magi2::AudioVae& vae, const float* d_aud_l
 
 OutputKind classify_output(const fs::path& output) {
   const std::string ext = parse::ascii_lower(parse::utf8_from_path(output.extension()));
-  if (ext == ".safetensors") return OutputKind::latent;
-  if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp") return OutputKind::image;
-  if (ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm" || ext == ".avi") return OutputKind::video;
+  switch (engine::classify_media_extension(ext)) {
+    case engine::MediaKind::latent: return OutputKind::latent;
+    case engine::MediaKind::image: return OutputKind::image;
+    case engine::MediaKind::video: return OutputKind::video;
+    case engine::MediaKind::unknown: break;
+  }
   throw parse::ValidationError(
       "magi2 decode: unsupported output extension '" + ext +
-          "' (expected .mp4/.mov/.mkv/.webm/.avi, .png/.jpg/.webp, or .safetensors)",
+          "' (expected .mp4/.mov/.mkv/.webm/.avi, .png/.jpg/.webp/.bmp, or .safetensors)",
       "output");
 }
 
 namespace {
 
-int probe_video_channels(const fs::path& turbo_vae_path) noexcept {
+int probe_video_channels(const fs::path& turbo_vae_path) {
   const int fallback = tela::magi2::TurboVAEDConfig{}.latent_channels;
   if (turbo_vae_path.empty()) return fallback;
-  try {
-    const Safetensors vae_st(turbo_vae_path);
-    if (tela::magi2::is_turbo_vaed_checkpoint(vae_st)) {
-      return tela::magi2::TurboVAEDConfig::load(vae_st, turbo_vae_path).latent_channels;
-    }
-  } catch (...) {
-  }
-  return fallback;
+  const Safetensors vae_st(turbo_vae_path);
+  if (!tela::magi2::is_turbo_vaed_checkpoint(vae_st)) return fallback;
+  return tela::magi2::TurboVAEDConfig::load(vae_st, turbo_vae_path).latent_channels;
 }
 
 LatentSegment read_segment(const Safetensors& st, std::size_t idx, int expected_video_channels,

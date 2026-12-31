@@ -123,9 +123,10 @@ refmod::Item encode_image_item(const engine::RefModSource& src, const engine::Re
   const std::size_t lat_bytes = lat_elems * sizeof(float);
   const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
   const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-  const int enc_tile = pick_wan_encode_tile(prep.height, prep.width, arena.capacity(), o_ws,
-                                            [&](int t) { return vae.frame_scratch_bytes(prep.height, prep.width, t); },
-                                            vram_cap_bytes);
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const std::size_t avail = vram::usable_bytes(dev, arena.capacity(), vram_cap_bytes, o_ws);
+  const int enc_tile = vae.pick_frame_tile_px(prep.height, prep.width, avail);
   const std::size_t vae_ws = vae.frame_scratch_bytes(prep.height, prep.width, enc_tile);
   arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
 
@@ -183,9 +184,10 @@ refmod::Item encode_video_item(const engine::RefModSource& src, const engine::Re
   const std::size_t lat_bytes = lat_elems * sizeof(float);
   const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
   const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-  const int enc_tile = pick_wan_encode_tile(
-      pv.height, pv.width, arena.capacity(), o_ws,
-      [&](int t) { return vae.scratch_bytes(pv.frames, pv.height, pv.width, false, t); }, vram_cap_bytes);
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const std::size_t avail = vram::usable_bytes(dev, arena.capacity(), vram_cap_bytes, o_ws);
+  const int enc_tile = vae.pick_tile_px(pv.frames, pv.height, pv.width, false, avail);
   const std::size_t vae_ws = vae.scratch_bytes(pv.frames, pv.height, pv.width, false, enc_tile);
   arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
 

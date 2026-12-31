@@ -1,5 +1,7 @@
 #include "models/magi2/audio_vae.h"
 
+#include "models/common/stage.h"
+
 #include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
@@ -740,16 +742,20 @@ struct AudioVae::Impl {
     const std::size_t total_bytes = meas.bump.bytes();
 
     impl->weights_arena.resize(total_bytes);
-    std::vector<std::byte> staging(total_bytes, std::byte{0});
+    auto staging = model::alloc_host_stage(total_bytes, "EAR_VAE weight staging", "audio_vae_stage_pageable");
+    std::byte* host_stage = staging ? staging->data() : nullptr;
+    TELA_CHECK(total_bytes == 0 || host_stage != nullptr, "EAR_VAE: null host staging buffer");
     AudioPacker pack{.st = &st,
                      .mean_host = mean_host,
                      .std_host = std_host,
                      .bump = Bump::over(impl->weights_arena.at(0), total_bytes),
-                     .host_base = staging.data()};
+                     .host_base = host_stage};
     walk_target(pack);
 
-    CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), staging.data(), total_bytes, cudaMemcpyHostToDevice, stream));
-    gpu::sync_setup(stream);
+    if (total_bytes > 0) {
+      CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), host_stage, total_bytes, cudaMemcpyHostToDevice, stream));
+      gpu::sync_setup(stream);
+    }
     st.advise_dontneed();
     os::trim_working_set();
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/spill_file.h"
 #include "gpu/memory_plan.h"
 #include "tela/engine.h"
@@ -20,6 +21,25 @@ namespace tela::engine {
 
 inline constexpr int k_default_video_crf = 16;
 inline constexpr std::string_view k_default_video_codec = "libx264";
+
+enum class MediaKind : std::uint8_t { unknown, image, video, latent };
+
+inline MediaKind classify_media_extension(std::string_view ext_lower) noexcept {
+  if (ext_lower == ".png" || ext_lower == ".jpg" || ext_lower == ".jpeg" || ext_lower == ".webp" ||
+      ext_lower == ".bmp") {
+    return MediaKind::image;
+  }
+  if (ext_lower == ".mp4" || ext_lower == ".mov" || ext_lower == ".mkv" || ext_lower == ".webm" ||
+      ext_lower == ".avi") {
+    return MediaKind::video;
+  }
+  if (ext_lower == ".safetensors") return MediaKind::latent;
+  return MediaKind::unknown;
+}
+
+inline MediaKind classify_media_path(const std::filesystem::path& path) {
+  return classify_media_extension(parse::ascii_lower(parse::utf8_from_path(path.extension())));
+}
 
 struct VideoEncodeOptions {
   int crf = k_default_video_crf;

@@ -12,6 +12,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "kernels/conv/conv3d_bf16.h"
+#include "models/common/stage.h"
 #include "models/wan_vae/kernels/ops.h"
 #include "models/wan_vae/wan_vae.h"
 
@@ -39,19 +40,7 @@ constexpr int k_tile_overlap_px = 64;
 constexpr int k_rgb_channels = 3;
 
 void apply_turbo_sidecar_json(const fs::path& ckpt_path, TurboVAEDConfig& cfg) {
-  if (ckpt_path.empty()) return;
-  std::error_code ec;
-  const fs::path dir = fs::is_directory(ckpt_path, ec) ? ckpt_path : ckpt_path.parent_path();
-  if (dir.empty() || !fs::is_directory(dir, ec)) return;
-  fs::path json_path;
-  for (const auto& ent : fs::directory_iterator(dir, ec)) {
-    if (!ent.is_regular_file(ec)) continue;
-    const std::string fn = ent.path().filename().string();
-    if (fn == "config.json" || (fn.starts_with("TurboV3") && fn.ends_with(".json"))) {
-      json_path = ent.path();
-      if (fn.starts_with("TurboV3")) break;
-    }
-  }
+  const fs::path json_path = find_turbo_sidecar_json(ckpt_path);
   if (json_path.empty()) return;
   const nlohmann::json j = parse::json_checked(os::read_file_bounded(json_path, std::size_t(4) << 20, "TurboVAED config"));
   if (!j.is_object()) return;
@@ -565,11 +554,15 @@ void load_turbo_weights(const Safetensors& st, const TurboVAEDConfig& cfg, Arena
   walk_turbo_weights(meas, cfg, out);
   const std::size_t total_bytes = meas.bump.bytes();
   arena.resize(total_bytes);
-  std::vector<std::byte> staging(total_bytes, std::byte{0});
-  TurboPacker pack{.st = &st, .bump = Bump::over(arena.at(0), total_bytes), .host_base = staging.data()};
+  auto staging = model::alloc_host_stage(total_bytes, "TurboVAED weight staging", "turbo_vaed_stage_pageable");
+  std::byte* host_stage = staging ? staging->data() : nullptr;
+  TELA_CHECK(total_bytes == 0 || host_stage != nullptr, "TurboVAED: null host staging buffer");
+  TurboPacker pack{.st = &st, .bump = Bump::over(arena.at(0), total_bytes), .host_base = host_stage};
   walk_turbo_weights(pack, cfg, out);
-  CUDA_CHECK(cudaMemcpyAsync(arena.at(0), staging.data(), total_bytes, cudaMemcpyHostToDevice, stream));
-  gpu::sync_setup(stream);
+  if (total_bytes > 0) {
+    CUDA_CHECK(cudaMemcpyAsync(arena.at(0), host_stage, total_bytes, cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
+  }
   st.advise_dontneed();
   os::trim_working_set();
 }

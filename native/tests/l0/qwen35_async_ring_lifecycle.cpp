@@ -287,11 +287,18 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
     std::printf("PASS qwen35 async_double_buffer tap_layers={0} (max_layer==0) bit-exact\n");
   }
 
-  enc->set_vram_budget(1u);
-  const auto out_sync_vram = enc->encode(req, ctx.stream.get());
-  TELA_TEST_CHECK(enc->is_streamed() && !enc->is_double_buffered());
-  assert_bit_exact(out_resident, out_sync_vram);
-  std::printf("PASS qwen35 tight-VRAM fallback -> sync_single_slot bit-exact\n");
+  {
+    const tela::qwen35::EncodeRequest text_only_req{ids, tap_layers, false, {}, {}, {}, {}, nullptr};
+    enc->set_vram_budget(0u);
+    const auto out_text_resident = enc->encode(text_only_req, ctx.stream.get());
+    enc->set_vram_budget(1u);
+    const auto out_sync_vram = enc->encode(text_only_req, ctx.stream.get());
+    TELA_TEST_CHECK(enc->is_streamed() && !enc->is_double_buffered());
+    assert_bit_exact(out_text_resident, out_sync_vram);
+    const std::string vis_err = ::check::error_of([&] { (void)enc->encode_vision(imgs, ctx.stream.get()); });
+    TELA_TEST_CHECK(vis_err.find("vision encoder requires") != std::string::npos);
+  }
+  std::printf("PASS qwen35 tight-VRAM fallback -> sync_single_slot bit-exact + vision honors vram_budget\n");
 
   {
     ::check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");

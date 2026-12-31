@@ -46,6 +46,8 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
   auto enc_vae = wan_vae::Encoder::load(extras.video_vae, stream);
   CodecCleanup<wan_vae::Encoder> vae_cleanup{enc_vae.get(), &codec_arena, stream};
   PinnedUploader stage("magi2_vae_enc_stage");
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
 
   auto encode_one_frame = [&](const std::vector<float>& rgb_chw, int h, int w) -> std::vector<float> {
     const std::size_t rgb_bytes = rgb_chw.size() * sizeof(float);
@@ -55,9 +57,8 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
     const std::size_t lat1_bytes = lat1_elems * sizeof(float);
     const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
     const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat1_bytes, 256u));
-    const int enc_tile = pick_wan_encode_tile(h, w, codec_arena.capacity(), o_ws,
-                                              [&](int t) { return enc_vae->frame_scratch_bytes(h, w, t); },
-                                              req.vram_cap_bytes);
+    const std::size_t avail = vram::usable_bytes(dev, codec_arena.capacity(), req.vram_cap_bytes, o_ws);
+    const int enc_tile = enc_vae->pick_frame_tile_px(h, w, avail);
     const std::size_t vae_ws = enc_vae->frame_scratch_bytes(h, w, enc_tile);
     codec_arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
     auto* d_rgb = reinterpret_cast<float*>(codec_arena.at(0));
@@ -89,9 +90,8 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
     const std::size_t lat_bytes = vid_elems * sizeof(float);
     const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
     const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-    const int enc_tile = pick_wan_encode_tile(
-        h, w, codec_arena.capacity(), o_ws,
-        [&](int t) { return enc_vae->scratch_bytes(n_frames, h, w, false, t); }, req.vram_cap_bytes);
+    const std::size_t avail = vram::usable_bytes(dev, codec_arena.capacity(), req.vram_cap_bytes, o_ws);
+    const int enc_tile = enc_vae->pick_tile_px(n_frames, h, w, false, avail);
     const std::size_t vae_ws = enc_vae->scratch_bytes(n_frames, h, w, false, enc_tile);
     codec_arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
     auto* d_rgb = reinterpret_cast<float*>(codec_arena.at(0));
@@ -152,8 +152,7 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
   } else {
     if (req.has_canvas) {
       engine::check_file(extras.canvas, "canvas");
-      const std::string ext = parse::ascii_lower(parse::utf8_from_path(extras.canvas.extension()));
-      const bool is_img = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp");
+      const bool is_img = engine::classify_media_path(extras.canvas) == engine::MediaKind::image;
       if (is_img) {
         const engine::Picture pic = engine::read_picture(extras.canvas);
         const std::vector<float> lat1 = encode_fitted_frame(pic.rgb.data(), pic.width, pic.height);
@@ -258,9 +257,8 @@ CondVideoResult encode_conditioning_video(const CondVideoRequest& req, Arena& co
       const std::size_t lat_bytes = lat_elems * sizeof(float);
       const std::size_t o_lat = checked::round_up(rgb_bytes, 256u);
       const std::size_t o_ws = checked::add(o_lat, checked::round_up(lat_bytes, 256u));
-      const int enc_tile = pick_wan_encode_tile(
-          pv.height, pv.width, codec_arena.capacity(), o_ws,
-          [&](int t) { return enc_vae->scratch_bytes(pv.frames, pv.height, pv.width, false, t); }, req.vram_cap_bytes);
+      const std::size_t avail = vram::usable_bytes(dev, codec_arena.capacity(), req.vram_cap_bytes, o_ws);
+      const int enc_tile = enc_vae->pick_tile_px(pv.frames, pv.height, pv.width, false, avail);
       const std::size_t vae_ws = enc_vae->scratch_bytes(pv.frames, pv.height, pv.width, false, enc_tile);
       codec_arena.ensure(checked::add(o_ws, checked::round_up(vae_ws, 256u)));
       auto* d_rgb = reinterpret_cast<float*>(codec_arena.at(0));

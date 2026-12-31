@@ -20,19 +20,6 @@
 
 namespace tela::models::magi2 {
 
-template <class MeasureFn>
-inline int pick_wan_encode_tile(int h, int w, std::size_t arena_cap, std::size_t fixed_io_bytes,
-                                MeasureFn&& measure_ws, std::size_t vram_cap_bytes = 0) {
-  constexpr std::array<int, 4> k_tiles = {512, 384, 256, 128};
-  const int max_dim = std::max(h, w);
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  const std::size_t avail = vram::usable_bytes(dev, arena_cap, vram_cap_bytes, fixed_io_bytes);
-  const int picked =
-      vram::pick_spatial_tile(h, w, avail, k_tiles, [&](int t) { return measure_ws(t > 0 ? t : max_dim); });
-  return picked > 0 ? picked : max_dim;
-}
-
 template <class Codec>
 struct CodecCleanup {
   Codec* codec = nullptr;
