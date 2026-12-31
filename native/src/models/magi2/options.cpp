@@ -581,6 +581,13 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool vali
       parse_pins_list(ex.pins, key, val);
     } else if (key == "ref") {
       ex.refs.push_back(parse_ref_spec(val));
+    } else if (key == "refmod") {
+      const std::string low = ascii_lower(val);
+      if (low == "none" || low == "off") {
+        ex.refmods.clear();
+      } else {
+        ex.refmods.push_back(refmod::parse_spec(val));
+      }
     } else if (key == "knots") {
       ex.knots = parse_knots_list(key, val);
     } else if (key == "denoise") {

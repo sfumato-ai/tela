@@ -1,7 +1,9 @@
 #pragma once
 
 #include "models/common/guidance.h"
+#include "models/common/refmod.h"
 #include "models/common/sampler.h"
+#include "models/magi2/prompt.h"
 #include "models/magi2/schedule.h"
 #include "plan/layout.h"
 #include "plan/types.h"
@@ -57,6 +59,20 @@ enum class RefFitMode : std::uint8_t {
   mp,
 };
 
+inline constexpr std::string_view k_magi2_vision_encoder_id = "qwen35_27b_vit_v1";
+
+inline constexpr refmod::Schema k_magi2_refmod_schema{
+    .family = "magi2",
+    .visual_channels = 48,
+    .spatial_patch = 1,
+    .audio_channels = 64,
+    .audio_streams = 1,
+    .default_sample_rate = 44100,
+    .requires_vision_tokens = true,
+    .vision_dim = k_qwen35_feature_dim,
+    .vision_encoder_id = k_magi2_vision_encoder_id,
+};
+
 struct RefSpec {
   std::filesystem::path path;
   RefFitMode fit_mode = RefFitMode::none;
@@ -84,6 +100,7 @@ struct FamilyExtras {
   std::vector<float> knots;
   std::vector<int> pins;
   std::vector<RefSpec> refs;
+  std::vector<refmod::Spec> refmods;
   float denoise = 1.0f;
   float cfg_scale = 1.0f;
   std::string prompt_neg;

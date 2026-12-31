@@ -88,7 +88,7 @@ constexpr refmod::Schema k_h3_schema{
 constexpr refmod::Schema k_magi2_schema{
     .family = "magi2",
     .visual_channels = 48,
-    .spatial_patch = 2,
+    .spatial_patch = 1,
     .audio_channels = 64,
     .audio_streams = 1,
     .default_sample_rate = 44100,
@@ -100,7 +100,7 @@ constexpr refmod::Schema k_magi2_schema{
 constexpr refmod::Schema k_magi2_prod_schema{
     .family = "magi2",
     .visual_channels = 48,
-    .spatial_patch = 2,
+    .spatial_patch = 1,
     .audio_channels = 64,
     .audio_streams = 1,
     .default_sample_rate = 44100,
@@ -387,8 +387,8 @@ void test_h3_and_magi2_roundtrip(const fs::path& dir) {
   }
   const auto m2_all = refmod::load(m2_bundle, k_magi2_schema, refmod::ComponentFilter::all);
   require(m2_all.size() == 3, "MAGI-2 bundle loads 3 items");
-  require(m2_all[0].token_count() == 16 && m2_all[1].token_count() == 32 && m2_all[2].token_count() == 12,
-          "MAGI-2 token counts (3-D audio has audio_streams == 1)");
+  require(m2_all[0].token_count() == 64 && m2_all[1].token_count() == 128 && m2_all[2].token_count() == 12,
+          "MAGI-2 token counts (spatial_patch == 1, 3-D audio has audio_streams == 1)");
   require(m2_all[0].vision_tokens == m2_img.vision_tokens && m2_all[1].vision_tokens == m2_vid.vision_tokens &&
               m2_all[2].vision_tokens.empty(),
           "MAGI-2 bundle vision_tokens exact");

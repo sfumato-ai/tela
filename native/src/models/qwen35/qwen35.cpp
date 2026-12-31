@@ -5,6 +5,7 @@
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/cuda_raii.h"
+#include "core/bf16.h"
 #include "core/heap.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -916,6 +917,15 @@ EncodeResult Encoder::encode(const EncodeRequest& req, cudaStream_t stream) {
   };
   check_cancel();
 
+  for (const VisionTokenSpan& sp : req.vision_tokens) {
+    TELA_CHECK(sp.rows > 0 && sp.token_offset >= 0 &&
+                   static_cast<std::int64_t>(sp.token_offset) + static_cast<std::int64_t>(sp.rows) <=
+                       static_cast<std::int64_t>(tokens),
+               "qwen35::Encoder::encode: VisionTokenSpan token_offset/rows out of range");
+    const std::size_t want_elems = checked::mul(std::size_t(sp.rows), std::size_t(hidden));
+    TELA_CHECK(sp.data.size() == want_elems, "qwen35::Encoder::encode: VisionTokenSpan element count mismatch");
+  }
+
   const auto vision_chunks = impl_->encode_vision_images(req.images, tokens, stream);
   gpu::StreamSyncGuard sync_guard(stream);
   check_cancel();
@@ -936,6 +946,11 @@ EncodeResult Encoder::encode(const EncodeRequest& req, cudaStream_t stream) {
     const std::size_t dst_off = checked::mul(std::size_t(chunk.token_offset), std::size_t(hidden));
     const std::size_t bytes = checked::mul(chunk.data.size(), sizeof(__nv_bfloat16));
     CUDA_CHECK(cudaMemcpyAsync(h.data + dst_off, chunk.data.data(), bytes, cudaMemcpyHostToDevice, stream));
+  }
+  for (const VisionTokenSpan& sp : req.vision_tokens) {
+    const std::size_t dst_off = checked::mul(std::size_t(sp.token_offset), std::size_t(hidden));
+    const std::size_t bytes = checked::mul(sp.data.size(), sizeof(__nv_bfloat16));
+    CUDA_CHECK(cudaMemcpyAsync(h.data + dst_off, sp.data.data(), bytes, cudaMemcpyHostToDevice, stream));
   }
   const std::int32_t* d_pos_t = nullptr;
   const std::int32_t* d_pos_h = nullptr;
@@ -1002,6 +1017,41 @@ EncodeResult Encoder::encode(const EncodeRequest& req, cudaStream_t stream) {
   async_streamer.reset();
   sync_guard.dismiss();
   return result;
+}
+
+VisionEncodeResult Encoder::encode_vision(std::span<const ImageRef> images, cudaStream_t stream) {
+  TELA_CHECK(impl_ != nullptr, "qwen35::Encoder::encode_vision: null encoder");
+  TELA_CHECK(!images.empty(), "qwen35::Encoder::encode_vision: empty image list");
+  gpu::DeviceGuard dg(impl_->device);
+
+  std::vector<ImageRef> normalized(images.begin(), images.end());
+  for (ImageRef& img : normalized) img.token_offset = 0;
+
+  const auto chunks = impl_->encode_vision_images(normalized, std::numeric_limits<int>::max(), stream);
+  const int dim = impl_->cfg.vision.out_hidden;
+  TELA_CHECK(dim > 0, "qwen35::Encoder::encode_vision: invalid vision out_hidden");
+
+  std::size_t total_elems = 0;
+  for (const auto& chunk : chunks) total_elems = checked::add(total_elems, chunk.data.size());
+  TELA_CHECK(total_elems % static_cast<std::size_t>(dim) == 0,
+             "qwen35::Encoder::encode_vision: vision token element count not divisible by out_hidden");
+  const std::size_t total_rows = total_elems / static_cast<std::size_t>(dim);
+  TELA_CHECK(total_rows > 0 && total_rows <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
+             "qwen35::Encoder::encode_vision: vision token row count out of range");
+
+  VisionEncodeResult out{};
+  out.rows = static_cast<int>(total_rows);
+  out.dim = dim;
+  out.tokens.resize(total_elems);
+  std::size_t cursor = 0;
+  for (const auto& chunk : chunks) {
+    for (const __nv_bfloat16 v : chunk.data) {
+      std::uint16_t bits = 0;
+      std::memcpy(&bits, &v, sizeof(bits));
+      out.tokens[cursor++] = bf16::to_f32(bits);
+    }
+  }
+  return out;
 }
 
 }  // namespace tela::qwen35

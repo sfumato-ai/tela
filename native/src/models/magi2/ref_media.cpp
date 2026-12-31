@@ -1,6 +1,7 @@
 #include "models/magi2/ref_media.h"
 
 #include "core/checked.h"
+#include "core/bf16.h"
 #include "core/parse.h"
 #include "models/common/fit.h"
 #include "models/common/resample.h"
@@ -45,6 +46,32 @@ void copy_resized_frame(const std::uint8_t* src_rgb, int src_w, int src_h, int d
   }
   const std::vector<std::uint8_t> resized = vae::fit_sheet(src_rgb, src_w, src_h, dst_w, dst_h);
   std::memcpy(dst_rgb, resized.data(), dst_bytes);
+}
+
+std::pair<int, int> factor_vision_grid(int rows, int lat_h, int lat_w, int spatial_merge) {
+  const double target_aspect =
+      (lat_h > 0 && lat_w > 0) ? (static_cast<double>(lat_h) / static_cast<double>(lat_w)) : 1.0;
+  int best_mh = 1;
+  int best_mw = rows;
+  double best_err = std::numeric_limits<double>::infinity();
+  for (int d = 1; static_cast<std::int64_t>(d) * static_cast<std::int64_t>(d) <= rows; ++d) {
+    if ((rows % d) != 0) continue;
+    const int q = rows / d;
+    for (const auto& [mh, mw] : {std::pair<int, int>{d, q}, std::pair<int, int>{q, d}}) {
+      const double err = std::abs(std::log((static_cast<double>(mh) / static_cast<double>(mw)) / target_aspect));
+      if (err < best_err) {
+        best_err = err;
+        best_mh = mh;
+        best_mw = mw;
+      }
+    }
+  }
+  const std::int64_t gh64 = static_cast<std::int64_t>(best_mh) * static_cast<std::int64_t>(spatial_merge);
+  const std::int64_t gw64 = static_cast<std::int64_t>(best_mw) * static_cast<std::int64_t>(spatial_merge);
+  if (gh64 > std::numeric_limits<int>::max() || gw64 > std::numeric_limits<int>::max()) {
+    throw parse::ValidationError("magi2 refmod: vision grid dimensions overflow", "vision_grid");
+  }
+  return {static_cast<int>(gh64), static_cast<int>(gw64)};
 }
 
 }  // namespace
@@ -390,6 +417,121 @@ PreparedRefAudio prepare_reference_audio(const float* pcm_interleaved, int sampl
     if (gain < 1.0) {
       const auto g = static_cast<float>(gain);
       for (float& v : out.stereo_s2) v *= g;
+    }
+  }
+  return out;
+}
+
+LoadedRefMods load_refmods(std::span<const refmod::Spec> specs, const refmod::Schema& schema,
+                           const std::filesystem::path& models_dir, int spatial_merge) {
+  if (spatial_merge <= 0) {
+    throw parse::ValidationError("magi2 refmod: spatial_merge must be positive", "refmod");
+  }
+  LoadedRefMods out{};
+  if (specs.empty()) return out;
+
+  const auto roots = parse::model_search_roots(models_dir);
+  for (const refmod::Spec& spec : specs) {
+    const std::filesystem::path resolved =
+        refmod::resolve_path(parse::utf8_from_path(spec.path), roots, true);
+    const std::vector<refmod::Item> items = refmod::load(resolved, schema, spec.filter);
+    for (const refmod::Item& item : items) {
+      const std::optional<std::vector<float>> weakened = refmod::weaken(item, spec.strength);
+      if (!weakened.has_value()) continue;
+
+      if (item.kind == refmod::Kind::audio) {
+        const std::size_t ch = static_cast<std::size_t>(item.channels);
+        const std::size_t t_len = static_cast<std::size_t>(item.t);
+        const std::size_t total = checked::mul(t_len, ch);
+        if (weakened->size() != total) {
+          throw parse::ValidationError("magi2 refmod: audio latent size mismatch", "refmod");
+        }
+        LoadedRefModAudio aud{};
+        aud.t = item.t;
+        aud.rows.resize(total);
+        for (std::size_t ti = 0; ti < t_len; ++ti) {
+          float* dst_row = aud.rows.data() + ti * ch;
+          for (std::size_t c = 0; c < ch; ++c) {
+            dst_row[c] = (*weakened)[c * t_len + ti];
+          }
+        }
+        for (int cp = 0; cp < spec.copies; ++cp) {
+          out.audios.push_back(cp + 1 == spec.copies ? std::move(aud) : aud);
+        }
+        continue;
+      }
+
+      int gh = item.vision_grid_h;
+      int gw = item.vision_grid_w;
+      std::vector<float> timestamps = item.vision_timestamps;
+      if (item.kind == refmod::Kind::video) {
+        if (timestamps.empty()) timestamps.push_back(0.0f);
+        const int num_pairs = static_cast<int>(timestamps.size());
+        if (num_pairs <= 0 || (item.vision_rows % num_pairs) != 0) {
+          throw parse::ValidationError(
+              "magi2 refmod: video vision_rows must be divisible by vision_timestamps count", "vision_timestamps");
+        }
+        const int rows_per_pair = item.vision_rows / num_pairs;
+        if (gh > 0 && gw > 0) {
+          if ((gh % spatial_merge) != 0 || (gw % spatial_merge) != 0 ||
+              static_cast<std::int64_t>(gh / spatial_merge) * static_cast<std::int64_t>(gw / spatial_merge) !=
+                  static_cast<std::int64_t>(rows_per_pair)) {
+            throw parse::ValidationError("magi2 refmod: video vision_grid_h/w does not match vision_rows",
+                                         "vision_grid");
+          }
+        } else {
+          std::tie(gh, gw) = factor_vision_grid(rows_per_pair, item.h, item.w, spatial_merge);
+        }
+      } else {
+        timestamps.clear();
+        if (gh > 0 && gw > 0) {
+          if ((gh % spatial_merge) != 0 || (gw % spatial_merge) != 0 ||
+              static_cast<std::int64_t>(gh / spatial_merge) * static_cast<std::int64_t>(gw / spatial_merge) !=
+                  static_cast<std::int64_t>(item.vision_rows)) {
+            throw parse::ValidationError("magi2 refmod: image vision_grid_h/w does not match vision_rows",
+                                         "vision_grid");
+          }
+        } else {
+          std::tie(gh, gw) = factor_vision_grid(item.vision_rows, item.h, item.w, spatial_merge);
+        }
+      }
+
+      const std::size_t thw = checked::mul(
+          checked::mul(static_cast<std::size_t>(item.t), static_cast<std::size_t>(item.h)),
+          static_cast<std::size_t>(item.w));
+      const std::size_t ch = static_cast<std::size_t>(item.channels);
+      const std::size_t total = checked::mul(thw, ch);
+      if (weakened->size() != total) {
+        throw parse::ValidationError("magi2 refmod: visual latent size mismatch", "refmod");
+      }
+
+      LoadedRefModVisual vis{};
+      vis.kind = item.kind;
+      vis.t = item.t;
+      vis.h = item.h;
+      vis.w = item.w;
+      vis.rows.resize(total);
+      for (std::size_t p = 0; p < thw; ++p) {
+        float* dst_row = vis.rows.data() + p * ch;
+        for (std::size_t c = 0; c < ch; ++c) {
+          dst_row[c] = (*weakened)[c * thw + p];
+        }
+      }
+      vis.vision_rows = item.vision_rows;
+      vis.vision_dim = item.vision_dim;
+      vis.vision_grid_h = gh;
+      vis.vision_grid_w = gw;
+      vis.vision_timestamps = std::move(timestamps);
+      const std::size_t vt_count = item.vision_tokens.size();
+      vis.vision_tokens_bf16.resize(vt_count);
+      for (std::size_t i = 0; i < vt_count; ++i) {
+        vis.vision_tokens_bf16[i] = bf16::from_f32(item.vision_tokens[i]);
+      }
+
+      auto& dst_vec = (item.kind == refmod::Kind::video) ? out.videos : out.images;
+      for (int cp = 0; cp < spec.copies; ++cp) {
+        dst_vec.push_back(cp + 1 == spec.copies ? std::move(vis) : vis);
+      }
     }
   }
   return out;
