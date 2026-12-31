@@ -131,19 +131,7 @@ void SeedVr2Dit::release_vram() noexcept {
 }
 
 void SeedVr2Dit::ensure_restored(std::size_t vram_budget_bytes, cudaStream_t stream) {
-  if (!is_parked()) return;
-  rebudget(vram_budget_bytes, stream);
-  if (!is_parked()) return;
-  clear_graph_cache();
-  quant::restore_block_heap(heap_, ring_arena_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_slots_,
-                            ring_pieces_, stream);
-  parked_ = false;
-  weights_hash_ = quant::hash_weights_fnv1a({static_cast<std::uint64_t>(arch_.depth),
-                                             static_cast<std::uint64_t>(arch_.dim),
-                                             static_cast<std::uint64_t>(arch_.mm_layers),
-                                             static_cast<std::uint64_t>(arch_.weight_format),
-                                             reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
-                                             heap_.base_address(), static_cast<std::uint64_t>(resident_blocks_)});
+  if (is_parked()) rebudget(vram_budget_bytes, stream);
 }
 
 void SeedVr2Dit::ensure_scratch(std::size_t bytes) {

@@ -16,7 +16,11 @@ template <class Index, class Fn>
   requires std::is_integral_v<Index> &&
            (std::invocable<Fn&, Index> || std::invocable<Fn&, Index, Index>)
 void parallel_for(Index count, int threads, Fn&& fn) {
-  if (count <= 0) return;
+  if constexpr (std::is_signed_v<Index>) {
+    if (count <= 0) return;
+  } else {
+    if (count == 0) return;
+  }
   const int req_threads =
       threads > 0 ? threads : std::min(8, std::max(1, static_cast<int>(std::thread::hardware_concurrency())));
   const std::size_t total = static_cast<std::size_t>(count);

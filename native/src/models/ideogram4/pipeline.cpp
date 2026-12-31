@@ -564,6 +564,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
           auto* ref_dst = reinterpret_cast<__nv_bfloat16*>(ref_tokens_arena.at(0));
 
           Arena lat_tmp;
+          gpu::StreamSyncGuard ref_enc_sync(stream);
           int token_cursor = 0;
           for (std::size_t i = 0; i < refs.size(); ++i) {
             throw_if_cancelled(cancel_flag_);
@@ -591,6 +592,7 @@ class Ideogram4Pipeline final : public engine::Pipeline {
             token_cursor += ref_grids[i].first * ref_grids[i].second;
           }
           gpu::sync_setup(stream);
+          ref_enc_sync.dismiss();
         }
 
         if (canvas.active) {

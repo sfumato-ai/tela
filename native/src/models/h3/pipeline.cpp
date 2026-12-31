@@ -8,6 +8,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "engine/banner.h"
 #include "engine/media.h"
@@ -796,7 +797,10 @@ class H3Pipeline final : public engine::Pipeline {
               .peer_host_need_bytes = codecs.peer_host_need_bytes(),
               .host_budget = cuda::probe_host_budget(options_.device),
           });
-          if (host_need > 0) plan_eviction_for_phase(gpu::Phase::encode, 0, host_need, stream, "encode_evict");
+          if (host_need > 0) {
+            const std::size_t pin_need = std::max(PinnedUploader::staging_pin_bytes(), host_need / 32u);
+            plan_eviction_for_phase(gpu::Phase::encode, 0, host_need, stream, "encode_evict", pin_need);
+          }
         };
         models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out, &on_prompt_miss);
         if (!options_.save_request.empty()) {
@@ -1121,7 +1125,7 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   void plan_eviction_for_phase(gpu::Phase phase, std::size_t need_vram, std::size_t need_host, cudaStream_t stream,
-                               const char* reason) {
+                               const char* reason, std::size_t need_pin = 0) {
     if (model_.heap.used() == 0 && model_.branch_heap.used() == 0 && !model_.controlnet) return;
     const std::size_t floor_v = vram::steady_floor_bytes(model_.profile.facts.is_wddm, model_.profile.facts.vram);
     const std::size_t mapped = mapped_vram_bytes(model_);
@@ -1163,6 +1167,7 @@ class H3Pipeline final : public engine::Pipeline {
       incoming.push_back({phase, 2, {gpu::ResourceKind::commit, 0}, need_host, 0});
       if (hcap.cgroup_available_bytes) incoming.push_back({phase, 3, {gpu::ResourceKind::cgroup, 0}, need_host, 0});
     }
+    if (need_pin > 0) incoming.push_back({phase, 4, {gpu::ResourceKind::pin, 0}, need_pin, 0});
     const gpu::EvictionPlan ep = gpu::pick_evictions(snap, stages, incoming, options_.device);
     const auto picked = [&](std::uint32_t id) { return std::ranges::find(ep.stage_ids, id) != ep.stage_ids.end(); };
     if (picked(3u)) {
@@ -1180,7 +1185,7 @@ class H3Pipeline final : public engine::Pipeline {
     } else if (!ep.stage_ids.empty()) {
       if (picked(0u)) { if (stream) gpu::sync_setup(stream); model_.liteca_cache.reset(), model_.arena.release(); }
       if (picked(1u) || picked(2u)) {
-        if (need_host > 0) evict_dit_for_reload(stream, reason);
+        if (need_host > 0 || need_pin > 0) evict_dit_for_reload(stream, reason);
         else if (need_vram > 0) models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, need_vram, std::size_t(256) << 20, reason);
       }
     }
@@ -1408,8 +1413,9 @@ class H3Pipeline final : public engine::Pipeline {
       decode_host_need = decode_host_need_bytes(dec_frames, s.request.video_t, s.request.video_h * 16,
                                                 s.request.video_w * 16, s.request.audio_t, io_sink != nullptr);
     }
+    const std::size_t decode_pin_need = decode_host_need > 0 ? PinnedUploader::staging_pin_bytes() : 0;
     plan_eviction_for_phase(gpu::Phase::decode, decode_scratch > model_.arena.capacity() ? decode_scratch : 0,
-                            decode_host_need, stream, "decode_evict");
+                            decode_host_need, stream, "decode_evict", decode_pin_need);
     models::h3::release_dit_host_pins(model_, stream);
     if (s.relay.fn) {
       s.relay.base.dit_ms = dit_res.refiner_ms + std::accumulate(dit_res.step_ms.begin(), dit_res.step_ms.end(), 0.0);

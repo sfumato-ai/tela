@@ -9,6 +9,7 @@
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
+#include "core/scope_guard.h"
 #include "gpu/memory_plan.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "kernels/linear/linear.h"
@@ -179,10 +180,18 @@ bool rebudget_block_heap(int device, Heap& heap, Arena& ring_arena, std::size_t 
   const int restore_from = was_parked ? 0 : resident_blocks;
   ring_arena.release();
   parked = true;
+  ScopeGuard rollback([&] {
+    if (stream) gpu::drain_teardown(stream);
+    ring_arena.release();
+    ring_pieces = {};
+    heap.park(stream, HostPin::unpinned);
+    parked = true;
+  });
   restore_block_heap(heap, ring_arena, blocks, target_res, target_slots, ring_pieces, stream, restore_from);
   resident_blocks = target_res;
   ring_slots = target_slots;
   parked = false;
+  rollback.dismiss();
   return true;
 }
 
