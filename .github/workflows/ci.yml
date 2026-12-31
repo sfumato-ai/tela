@@ -52,7 +52,7 @@ jobs:
         run: python3 scripts/premerge_gate.py --step lint
 
   linux-cpu-tests:
-    name: Linux CPU Tests (GCC 13 · CUDA 13.4 · sm_86;89;120 Release + Spills)
+    name: Linux CPU Tests (GCC 13 · CUDA 13.4 · sm_86-real;89;120 Release + Spills)
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-22.04
@@ -105,14 +105,14 @@ jobs:
           set -euo pipefail
           scripts/build_codec_gazer.sh "$RUNNER_TEMP/codec_gazer"
 
-      - name: Configure CMake (sm_86;89;120 Release + Werror)
+      - name: Configure CMake (sm_86-real;89;120 Release + Werror)
         shell: bash
         run: |
           set -euo pipefail
           sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DCMAKE_CUDA_ARCHITECTURES="86-real;89;120" \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
@@ -176,17 +176,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (clang-18, g++-13 host for NVCC, Ninja, CUDA 12.8, ffmpeg)
+      - name: Install Linux toolchain (clang-18, lld, g++-13 host for NVCC, Ninja, CUDA 12.8, ffmpeg)
         uses: ./.github/actions/install-apt
         with:
           cuda-ubuntu-repo: ubuntu2404
-          packages: ninja-build ffmpeg clang-18 g++-13 gcc-13 libstdc++-14-dev cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8
+          packages: ninja-build ffmpeg clang-18 lld g++-13 gcc-13 libstdc++-14-dev cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8
 
       - name: Configure Clang 18 + CUDA 12.8 toolchain env
         shell: bash
         run: |
           set -euo pipefail
           clang++-18 --version
+          ld.lld --version
           g++-13 --version
           /usr/local/cuda-12.8/bin/nvcc --version
           echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
@@ -226,7 +227,9 @@ jobs:
           sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CUDA_ARCHITECTURES=86 \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g1 -DNDEBUG" \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g1 -DNDEBUG" \
+            -DCMAKE_CUDA_ARCHITECTURES=86-real \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
@@ -260,35 +263,26 @@ jobs:
           python3 scripts/premerge_gate.py --step ctest-cpu --build build
 
   linux-cpu-tsan:
-    name: Linux CPU Tests (GCC 13 · ${{ matrix.label }})
+    name: Linux CPU Tests (GCC 13 · TSan 5x MT Stress)
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: "TSan CPU Suite"
-            step: "ctest-cpu"
-            extra_args: ""
-          - label: "TSan 5x MT Stress"
-            step: "ctest-mt"
-            extra_args: "--repeat 5"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux toolchain (g++-13, Ninja, CUDA 12.8, ffmpeg)
+      - name: Install Linux toolchain (g++-13, lld, Ninja, CUDA 12.8, ffmpeg)
         uses: ./.github/actions/install-apt
         with:
           cuda-ubuntu-repo: ubuntu2404
-          packages: ninja-build ffmpeg g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8
+          packages: ninja-build ffmpeg g++-13 gcc-13 lld cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 cuda-nvml-dev-12-8
 
       - name: Configure GCC 13 + CUDA 12.8 toolchain env
         shell: bash
         run: |
           set -euo pipefail
           command -v g++-13 >/dev/null
+          ld.lld --version
           /usr/local/cuda-12.8/bin/nvcc --version
           echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
@@ -313,7 +307,9 @@ jobs:
           sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CUDA_ARCHITECTURES=86 \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g1 -DNDEBUG" \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g1 -DNDEBUG" \
+            -DCMAKE_CUDA_ARCHITECTURES=86-real \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
@@ -321,11 +317,11 @@ jobs:
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=ON
 
-      - name: Build CPU test targets
+      - name: Build CPU TSan MT test targets
         shell: bash
         run: |
           set -euo pipefail
-          cmake --build build --parallel --target tela_cpu_tests
+          cmake --build build --parallel --target tela_mt_tests
 
       - name: Show sccache stats & stop server
         if: ${{ !cancelled() }}
@@ -334,16 +330,16 @@ jobs:
           sccache --show-stats || true
           sccache --stop-server || true
 
-      - name: Run ${{ matrix.label }} under TSan
+      - name: Run TSan 5x MT Stress
         shell: bash
         env:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
         run: |
           set -euo pipefail
-          python3 scripts/premerge_gate.py --step "${{ matrix.step }}" --build build ${{ matrix.extra_args }}
+          python3 scripts/premerge_gate.py --step ctest-mt --build build --repeat 5
 
   windows-cpu-tests:
-    name: Windows CPU Tests (MSVC · CUDA 13.4 · sm_86;89;120 Release + DLLs)
+    name: Windows CPU Tests (MSVC · CUDA 13.4 · sm_86-real;89;120 Release + DLLs)
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: windows-2022
@@ -431,14 +427,14 @@ jobs:
           access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
-      - name: Configure CMake (MSVC · CUDA 13.4 · sm_86;89;120 Release + Werror)
+      - name: Configure CMake (MSVC · CUDA 13.4 · sm_86-real;89;120 Release + Werror)
         shell: bash
         run: |
           set -euo pipefail
           sccache --zero-stats || true
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DCMAKE_CUDA_ARCHITECTURES="86-real;89;120" \
             -DCMAKE_C_COMPILER=cl \
             -DCMAKE_CXX_COMPILER=cl \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \

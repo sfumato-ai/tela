@@ -262,12 +262,15 @@ def make_repo(root: Path, layout: str) -> Path:
         tc.mkdir(parents=True, exist_ok=True)
         tl.mkdir(parents=True, exist_ok=True)
         (tc / "foo_mt.cpp").write_text("#include <thread>\nint main() { std::thread t; return 0; }\n", encoding="utf-8")
+        (tc / "baz_mt.cpp").write_text("#include <thread>\nint main() { std::thread t; return 0; }\n", encoding="utf-8")
+        (tc / "host_mt.cpp").write_text("#include <thread>\nint main() { std::thread t; return 0; }\n", encoding="utf-8")
         (tl / "bar_l0.cpp").write_text('int main(int argc, char** argv) { return argc > 1 && argv[1] == "--fast"; }\n', encoding="utf-8")
         cmake = (
             "tela_add_test(cpu foo_mt tests/cpu/foo_mt.cpp)\n"
             'set_tests_properties(foo_mt PROPERTIES LABELS "cpu;mt")\n'
-            "tela_add_test(l0 bar_l0 tests/l0/bar_l0.cpp)\n"
-            'set_tests_properties(bar_l0 PROPERTIES LABELS "l0;sanitizer_fast")\n'
+            "tela_add_test(cpu baz_mt tests/cpu/baz_mt.cpp tela_core MT)\n"
+            "tela_add_host_test(host_mt tests/cpu/host_mt.cpp tela_core_host MT RUN_SERIAL)\n"
+            "tela_add_test(l0 bar_l0 tests/l0/bar_l0.cpp SANITIZER_FAST)\n"
         )
         (root / "native" / "CMakeLists.txt").write_text(cmake, encoding="utf-8")
         return root

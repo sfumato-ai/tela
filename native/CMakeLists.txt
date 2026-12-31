@@ -23,7 +23,7 @@ if(TELA_ENABLE_CUDA)
   endif()
 
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES 86 89 120)
+    set(CMAKE_CUDA_ARCHITECTURES 86-real 89 120)
   endif()
 endif()
 
@@ -83,6 +83,13 @@ endif()
 
 find_package(Threads REQUIRED)
 
+if(UNIX AND NOT APPLE AND (TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=" OR CMAKE_CXX_FLAGS_RELWITHDEBINFO MATCHES "-fsanitize="))
+  find_program(_tela_lld_exe NAMES ld.lld)
+  if(_tela_lld_exe)
+    add_link_options("$<$<LINK_LANGUAGE:C,CXX>:-fuse-ld=lld>")
+  endif()
+endif()
+
 set(TELA_HAS_SM120A_ENABLED OFF)
 if(TELA_ENABLE_CUDA)
   find_package(CUDAToolkit REQUIRED)
@@ -105,7 +112,7 @@ if(TELA_ENABLE_CUDA)
     endforeach()
   endforeach()
   foreach(_arch IN LISTS _tela_archs)
-    if(_arch MATCHES "^(12[01])(a|f)?$")
+    if(_arch MATCHES "^(12[01])(a|f)?(-real|-virtual)?$")
       list(APPEND _tela_120a_archs ${CMAKE_MATCH_1})
     endif()
   endforeach()
@@ -978,17 +985,18 @@ if(TELA_TESTS)
   target_link_libraries(tela_host_test_support INTERFACE tela_memory_plan_host)
 
   add_custom_target(tela_cpu_tests)
+  add_custom_target(tela_mt_tests)
   include("${CMAKE_CURRENT_LIST_DIR}/cmake/TelaTargets.cmake")
 
   tela_add_host_test(common_window tests/cpu/models/common_window.cpp tela_options_host)
-  tela_add_host_test(core_admission tests/cpu/core/admission.cpp tela_core_host)
+  tela_add_host_test(core_admission tests/cpu/core/admission.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(core_bf16 tests/cpu/core/core_bf16.cpp tela_core_host)
   tela_add_host_test(core_fetch tests/cpu/core/core_fetch.cpp tela_core_host)
   tela_add_host_test(core_function_ref tests/cpu/core/function_ref.cpp tela_core_host)
   tela_add_host_test(core_file_reader_and_json tests/cpu/core/core_file_reader_and_json.cpp tela_memory_plan_host)
-  tela_add_host_test(core_log tests/cpu/core/core_log.cpp tela_core_host)
+  tela_add_host_test(core_log tests/cpu/core/core_log.cpp tela_core_host MT)
   tela_add_host_test(core_tier_plan tests/cpu/core/core_tier_plan.cpp tela_core_host)
-  tela_add_host_test(core_os_net tests/cpu/core/core_os_net.cpp tela_seppia_serve)
+  tela_add_host_test(core_os_net tests/cpu/core/core_os_net.cpp tela_seppia_serve MT RUN_SERIAL)
   tela_add_host_test(os_cpu_topology tests/cpu/core/os_cpu_topology.cpp tela_core_host)
   tela_add_host_test(common_cache tests/cpu/models/common_cache.cpp tela_options_host MT RUN_SERIAL)
   target_compile_definitions(test_common_cache PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
@@ -1007,21 +1015,21 @@ if(TELA_TESTS)
   tela_add_host_test(magi2_tier_stream_tsan tests/cpu/models/magi2_tier_stream_tsan.cpp tela_magi2_spec MT RUN_SERIAL)
   tela_add_host_test(qwen35_prepack_feeder_tsan tests/cpu/models/qwen35_prepack_feeder_tsan.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(ring_reset_tsan tests/cpu/core/ring_reset_tsan.cpp tela_core_host MT RUN_SERIAL)
-  tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host)
+  tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host MT)
   tela_add_host_test(regression_seeds tests/cpu/core/regression_seeds.cpp tela_core_host)
   target_compile_definitions(test_regression_seeds PRIVATE TELA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   tela_add_host_test(planner_properties tests/cpu/gpu/planner_properties.cpp tela_memory_plan_host)
   tela_add_host_test(plan_settings tests/cpu/gpu/plan_settings.cpp tela_options_host)
   tela_add_host_test(residency tests/cpu/gpu/residency.cpp tela_memory_plan_host)
-  tela_add_host_test(serve_admin tests/cpu/serve/admin.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
-  tela_add_host_test(serve_async_sse tests/cpu/serve/async_sse.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
+  tela_add_host_test(serve_admin tests/cpu/serve/admin.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host MT RUN_SERIAL)
+  tela_add_host_test(serve_async_sse tests/cpu/serve/async_sse.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host MT RUN_SERIAL)
   target_compile_definitions(test_serve_async_sse PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(serve_multipart tests/cpu/serve/multipart.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
   target_compile_definitions(test_serve_multipart PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
-  tela_add_host_test(serve_queue tests/cpu/serve/queue.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
-  tela_add_host_test(serve_route_contract tests/cpu/serve/route_contract.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
-  tela_add_host_test(serve_router tests/cpu/serve/router.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host)
-  tela_add_host_test(wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_memory_plan_host)
+  tela_add_host_test(serve_queue tests/cpu/serve/queue.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host MT RUN_SERIAL)
+  tela_add_host_test(serve_route_contract tests/cpu/serve/route_contract.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host MT RUN_SERIAL)
+  tela_add_host_test(serve_router tests/cpu/serve/router.cpp tela_serve_host tela_spec_host tela_options_host tela_families_stub_host MT RUN_SERIAL)
+  tela_add_host_test(wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_memory_plan_host MT)
 
   add_executable(test_c_abi_layout_c11 tests/cpu/abi/c_abi_layout_c11.c)
   target_include_directories(test_c_abi_layout_c11 PRIVATE ${PROJECT_SOURCE_DIR}/include)
@@ -1038,30 +1046,6 @@ if(TELA_TESTS)
   else()
     set_tests_properties(c_abi_layout_c11 PROPERTIES LABELS "cpu" SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
-
-  set_tests_properties(
-    core_admission
-    core_log
-    core_os_net
-    nvml_fault
-    serve_admin
-    serve_async_sse
-    serve_queue
-    serve_route_contract
-    serve_router
-    wsl2_wddm_matrix
-    PROPERTIES LABELS "cpu;mt"
-  )
-  set_tests_properties(
-    core_admission
-    core_os_net
-    serve_admin
-    serve_async_sse
-    serve_queue
-    serve_route_contract
-    serve_router
-    PROPERTIES RUN_SERIAL TRUE
-  )
 
   if(TELA_ENABLE_CUDA)
   if(TELA_ROOFLINE_BENCH)
@@ -1093,15 +1077,15 @@ if(TELA_TESTS)
 
   tela_add_test(cpu audio_vae_resample tests/cpu/models/audio_vae_resample.cpp tela_h3_audio_vae)
   tela_add_test(cpu bench_samples tests/cpu/cli/bench_samples.cpp)
-  tela_add_test(cpu cli_combinations tests/cpu/cli/cli_combinations.cpp tela_cli_support)
+  tela_add_test(cpu cli_combinations tests/cpu/cli/cli_combinations.cpp tela_cli_support MT RUN_SERIAL)
   add_dependencies(test_cli_combinations tela-cli)
-  tela_add_test(cpu concurrency tests/cpu/core/concurrency.cpp tela_cli_support)
+  tela_add_test(cpu concurrency tests/cpu/core/concurrency.cpp tela_cli_support MT RUN_SERIAL)
   tela_add_test(cpu core_arena tests/cpu/core/core_arena.cpp tela_core)
-  tela_add_test(cpu core_duty tests/cpu/core/core_duty.cpp tela_core)
-  tela_add_test(cpu core_oom_report tests/cpu/core/core_oom_report.cpp tela_core)
-  tela_add_test(cpu core_os tests/cpu/core/core_os.cpp tela_core)
-  tela_add_test(cpu pinned_reserved_ledger tests/cpu/core/pinned_reserved_ledger.cpp tela_core tela_gpu)
-  tela_add_test(cpu pinned_uploader_tsan tests/cpu/core/pinned_uploader_tsan.cpp tela_core)
+  tela_add_test(cpu core_duty tests/cpu/core/core_duty.cpp tela_core MT RUN_SERIAL)
+  tela_add_test(cpu core_oom_report tests/cpu/core/core_oom_report.cpp tela_core MT RUN_SERIAL)
+  tela_add_test(cpu core_os tests/cpu/core/core_os.cpp tela_core MT)
+  tela_add_test(cpu pinned_reserved_ledger tests/cpu/core/pinned_reserved_ledger.cpp tela_core tela_gpu MT RUN_SERIAL)
+  tela_add_test(cpu pinned_uploader_tsan tests/cpu/core/pinned_uploader_tsan.cpp tela_core MT RUN_SERIAL)
   tela_add_test(cpu ring_host_range_split tests/cpu/core/ring_host_range_split.cpp tela_core)
   tela_add_test(cpu host_budget_matrix tests/cpu/gpu/host_budget_matrix.cpp tela_core)
   add_test(NAME os_cgroup_mem_info COMMAND test_core_os --cgroup-only)
@@ -1111,7 +1095,7 @@ if(TELA_TESTS)
     set_tests_properties(os_cgroup_mem_info PROPERTIES LABELS "cpu" TIMEOUT 60)
   endif()
   tela_add_test(cpu core_perf tests/cpu/core/core_perf.cpp tela_core)
-  tela_add_test(cpu fastpath_contracts tests/cpu/engine/fastpath_contracts.cpp tela_cli_support)
+  tela_add_test(cpu fastpath_contracts tests/cpu/engine/fastpath_contracts.cpp tela_cli_support MT RUN_SERIAL)
   tela_add_test(cpu core_safetensors tests/cpu/core/core_safetensors.cpp tela_core)
   tela_add_test(cpu engine_banner tests/cpu/engine/engine_banner.cpp tela_engine_util)
   tela_add_test(cpu engine_cache tests/cpu/engine/engine_cache.cpp tela_engine)
@@ -1122,26 +1106,26 @@ if(TELA_TESTS)
   tela_add_test(cpu engine_inpaint tests/cpu/engine/engine_inpaint.cpp tela_engine)
   tela_add_test(cpu h3_av_latent tests/cpu/models/h3_av_latent.cpp tela_cli_support)
   add_dependencies(test_h3_av_latent tela-cli)
-  tela_add_test(cpu h3_encode_evict_deferral tests/cpu/models/h3_encode_evict_deferral.cpp tela_h3_pipeline tela_qwen3vl)
-  tela_add_test(cpu engine_interactions tests/cpu/engine/engine_interactions.cpp tela_cli_support)
+  tela_add_test(cpu h3_encode_evict_deferral tests/cpu/models/h3_encode_evict_deferral.cpp tela_h3_pipeline tela_qwen3vl RUN_SERIAL)
+  tela_add_test(cpu engine_interactions tests/cpu/engine/engine_interactions.cpp tela_cli_support MT RUN_SERIAL)
   tela_add_test(cpu engine_media tests/cpu/engine/engine_media.cpp tela_engine_util)
   tela_add_test(cpu remux_long_pcm_trim_and_sink_fsm tests/cpu/engine/remux_long_pcm_trim_and_sink_fsm.cpp tela_engine_util)
-  tela_add_test(cpu host_ram_guard tests/cpu/core/host_ram_guard.cpp tela_engine_util)
-  tela_add_test(cpu streaming_video_io tests/cpu/engine/streaming_video_io.cpp tela_cli_support)
+  tela_add_test(cpu host_ram_guard tests/cpu/core/host_ram_guard.cpp tela_engine_util MT RUN_SERIAL)
+  tela_add_test(cpu streaming_video_io tests/cpu/engine/streaming_video_io.cpp tela_cli_support MT RUN_SERIAL)
   tela_add_test(cpu engine_modalities_samplers tests/cpu/engine/engine_modalities_samplers.cpp tela_engine)
   tela_add_test(cpu sampler_oracle tests/cpu/sampler/sampler_oracle.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu engine_options tests/cpu/engine/engine_options.cpp tela_cli_support)
   add_dependencies(test_engine_options tela-cli)
-  tela_add_test(cpu engine_output_name tests/cpu/cli/engine_output_name.cpp tela_cli_support)
-  tela_add_test(cpu engine_pack tests/cpu/engine/engine_pack.cpp tela_engine)
-  tela_add_test(cpu engine_preview tests/cpu/cli/engine_preview.cpp tela_cli_support)
+  tela_add_test(cpu engine_output_name tests/cpu/cli/engine_output_name.cpp tela_cli_support MT)
+  tela_add_test(cpu engine_pack tests/cpu/engine/engine_pack.cpp tela_engine RUN_SERIAL)
+  tela_add_test(cpu engine_preview tests/cpu/cli/engine_preview.cpp tela_cli_support MT)
   tela_add_test(cpu engine_registry tests/cpu/engine/engine_registry.cpp tela_engine)
   tela_add_test(cpu engine_request tests/cpu/engine/engine_request.cpp tela_engine)
-  tela_add_test(cpu engine_serve tests/cpu/serve/engine_serve.cpp tela_cli_support)
-  tela_add_test(cpu serve_routes_model_and_virtual_clock tests/cpu/serve/serve_routes_model_and_virtual_clock.cpp tela_cli_support)
-  tela_add_test(cpu multirequest_media_matrix tests/cpu/serve/multirequest_media_matrix.cpp tela_cli_support)
+  tela_add_test(cpu engine_serve tests/cpu/serve/engine_serve.cpp tela_cli_support MT RUN_SERIAL)
+  tela_add_test(cpu serve_routes_model_and_virtual_clock tests/cpu/serve/serve_routes_model_and_virtual_clock.cpp tela_cli_support MT RUN_SERIAL)
+  tela_add_test(cpu multirequest_media_matrix tests/cpu/serve/multirequest_media_matrix.cpp tela_cli_support MT RUN_SERIAL)
   tela_add_test(cpu dispatch_matrix tests/cpu/nn/dispatch_matrix.cpp tela_nn tela_gpu)
-  tela_add_test(cpu serve_auth tests/cpu/serve/serve_auth.cpp tela_cli_support)
+  tela_add_test(cpu serve_auth tests/cpu/serve/serve_auth.cpp tela_cli_support MT RUN_SERIAL)
   add_dependencies(test_serve_auth tela-cli)
   tela_add_test(cpu engine_switch_cpu tests/cpu/engine/engine_switch_cpu.cpp tela_engine_util)
   tela_add_test(cpu gpu_pick tests/cpu/gpu/gpu_pick.cpp tela_gpu tela_engine)
@@ -1154,16 +1138,16 @@ if(TELA_TESTS)
   tela_add_test(cpu liteca_solver tests/cpu/sampler/liteca_solver.cpp tela_common)
   tela_add_test(cpu liteca_forecast tests/cpu/sampler/liteca_forecast.cpp tela_common)
   tela_add_test(cpu liteca_compat_guards tests/cpu/sampler/liteca_compat_guards.cpp tela_h3_dit tela_engine)
-  tela_add_test(cpu lora_universal tests/cpu/lora/lora_universal.cpp tela_lora tela_h3_dit)
+  tela_add_test(cpu lora_universal tests/cpu/lora/lora_universal.cpp tela_lora tela_h3_dit MT)
   tela_add_test(cpu model_anyflow2 tests/cpu/models/model_anyflow2.cpp tela_h3_dit tela_engine)
-  tela_add_test(cpu model_blob_store tests/cpu/models/model_blob_store.cpp tela_common tela_h3_pipeline)
+  tela_add_test(cpu model_blob_store tests/cpu/models/model_blob_store.cpp tela_common tela_h3_pipeline MT)
   tela_add_test(cpu model_controlnet tests/cpu/models/model_controlnet.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu controlnet_plan tests/cpu/models/controlnet_plan.cpp tela_h3_dit tela_memory_plan_host)
   tela_add_test(cpu model_dial tests/cpu/models/model_dial.cpp tela_h3_dit tela_cli_support)
   tela_add_test(cpu cli_pull tests/cpu/cli/cli_pull.cpp tela_cli_support)
   tela_add_test(cpu model_modulation tests/cpu/models/model_modulation.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu h3_prefix_noise_aug tests/cpu/models/h3_prefix_noise_aug.cpp tela_h3_dit tela_engine)
-  tela_add_test(cpu model_nvfp4_cache tests/cpu/models/model_nvfp4_cache.cpp tela_h3_dit tela_engine)
+  tela_add_test(cpu model_nvfp4_cache tests/cpu/models/model_nvfp4_cache.cpp tela_h3_dit tela_engine MT)
   tela_add_test(cpu model_pdd tests/cpu/models/model_pdd.cpp tela_h3_dit tela_engine tela_qwen3vl)
   tela_add_test(cpu model_pih3_adapter tests/cpu/lora/model_pih3_adapter.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_refmod tests/cpu/models/model_refmod.cpp tela_h3_dit tela_engine)
@@ -1178,35 +1162,35 @@ if(TELA_TESTS)
   tela_add_test(cpu plan_make tests/cpu/gpu/plan_make.cpp tela_plan tela_engine)
   tela_add_test(cpu plato_key tests/cpu/models/plato_key.cpp tela_common tela_qwen3vl tela_engine)
   tela_add_test(cpu text_encoder_nvfp4 tests/cpu/text/text_encoder_nvfp4.cpp tela_qwen3vl tela_engine)
-  tela_add_test(cpu text_encoder_tokenizer tests/cpu/text/text_encoder_tokenizer.cpp tela_h3_pipeline tela_qwen3vl)
+  tela_add_test(cpu text_encoder_tokenizer tests/cpu/text/text_encoder_tokenizer.cpp tela_h3_pipeline tela_qwen3vl MT)
   tela_add_test(cpu text_encoder_tokens tests/cpu/text/text_encoder_tokens.cpp tela_h3_pipeline tela_qwen3vl)
   tela_add_test(cpu text_encoder_w4a8 tests/cpu/text/text_encoder_w4a8.cpp tela_qwen3vl tela_engine)
   tela_add_test(cpu vae_fit tests/cpu/models/vae_fit.cpp tela_h3_video_vae)
   tela_add_test(cpu h3_video_vae_decode_budget tests/cpu/models/h3_video_vae_decode_budget.cpp tela_h3_video_vae)
   tela_add_test(cpu tile_split1d_bounds_and_unity tests/cpu/models/tile_split1d_bounds_and_unity.cpp tela_common)
   tela_add_test(cpu vae_image tests/cpu/models/vae_image.cpp tela_h3_video_vae tela_cli_support)
-  tela_add_test(cpu h3_preview_tae tests/cpu/models/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline tela_cli_support)
+  tela_add_test(cpu h3_preview_tae tests/cpu/models/h3_preview_tae.cpp tela_h3_video_vae tela_h3_pipeline tela_cli_support MT RUN_SERIAL)
   tela_add_test(cpu vram_pick tests/cpu/gpu/vram_pick.cpp tela_memory_plan_host tela_core)
   tela_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/core/spill_file.cpp tela_core)
   tela_add_test(cpu spill_borrow_complement tests/cpu/gpu/spill_borrow_complement.cpp tela_h3_dit)
   tela_add_test(cpu safetensors_prefix_filter tests/cpu/core/safetensors_prefix_filter.cpp tela_core)
-  tela_add_test(cpu regressions_v0518 tests/cpu/models/regressions_v0518.cpp tela_qwen3vl tela_cli_support)
+  tela_add_test(cpu regressions_v0518 tests/cpu/models/regressions_v0518.cpp tela_qwen3vl tela_cli_support MT RUN_SERIAL)
   add_dependencies(test_regressions_v0518 tela-cli)
   tela_add_test(cpu convrot_quant_ssot tests/cpu/kernels/convrot_quant_ssot.cpp tela_common)
   tela_add_test(cpu seedvr2_probe_and_validation tests/cpu/models/seedvr2_probe_and_validation.cpp tela_seedvr2)
   tela_add_test(cpu seedvr2_window_and_chunk tests/cpu/models/seedvr2_window_and_chunk.cpp tela_seedvr2)
   tela_add_test(cpu relayvsr_probe_and_validation tests/cpu/models/relayvsr_probe_and_validation.cpp tela_relayvsr)
   tela_add_test(cpu relayvsr_schedule_and_rope tests/cpu/models/relayvsr_schedule_and_rope.cpp tela_relayvsr)
-  tela_add_test(cpu upscaler_cli_and_policy tests/cpu/cli/upscaler_cli_and_policy.cpp tela_cli_support)
+  tela_add_test(cpu upscaler_cli_and_policy tests/cpu/cli/upscaler_cli_and_policy.cpp tela_cli_support MT)
   tela_add_test(cpu release_matrix tests/cpu/engine/release_matrix.cpp tela_engine tela_ideogram4 tela_seedvr2 tela_relayvsr tela_qwen3vl)
-  tela_add_test(cpu health_residency tests/cpu/serve/health_residency.cpp tela_cli_support)
+  tela_add_test(cpu health_residency tests/cpu/serve/health_residency.cpp tela_cli_support MT RUN_SERIAL)
   tela_add_test(cpu latent_upscaler_cpu tests/cpu/models/latent_upscaler_cpu.cpp tela_cli_support)
   tela_add_test(cpu ideogram4_cpu tests/cpu/models/ideogram4_cpu.cpp tela_ideogram4)
-  tela_add_test(cpu stack_headroom tests/cpu/cli/stack_headroom.cpp tela_cli_support)
-  tela_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp tela_cli_support tela_h3_audio_vae tela_magi2_spec)
+  tela_add_test(cpu stack_headroom tests/cpu/cli/stack_headroom.cpp tela_cli_support MT)
+  tela_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp tela_cli_support tela_h3_audio_vae tela_magi2_spec MT RUN_SERIAL)
   target_compile_definitions(test_fuzz_corpus_replay PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
-  tela_add_test(cpu c_abi_concurrency tests/cpu/abi/c_abi_concurrency.cpp tela tela_w4a4)
-  tela_add_test(cpu c_abi_reentrant_preview_and_concurrent_tsan tests/cpu/abi/c_abi_reentrant_preview_and_concurrent_tsan.cpp tela_engine)
+  tela_add_test(cpu c_abi_concurrency tests/cpu/abi/c_abi_concurrency.cpp tela tela_w4a4 MT)
+  tela_add_test(cpu c_abi_reentrant_preview_and_concurrent_tsan tests/cpu/abi/c_abi_reentrant_preview_and_concurrent_tsan.cpp tela_engine MT)
 
   add_executable(test_c_abi_smoke tests/cpu/abi/c_abi_smoke.c)
   target_link_libraries(test_c_abi_smoke PRIVATE tela tela_w4a4)
@@ -1273,63 +1257,6 @@ if(TELA_TESTS)
     set_tests_properties(allocation_trace PROPERTIES LABELS "l0" SKIP_RETURN_CODE 77 RESOURCE_LOCK gpu TIMEOUT 120)
     add_dependencies(tela_l0_tests test_allocation_trace)
   endif()
-
-  set_tests_properties(
-    c_abi_concurrency
-    c_abi_reentrant_preview_and_concurrent_tsan
-    cli_combinations
-    concurrency
-    core_duty
-    core_oom_report
-    core_os
-    engine_interactions
-    engine_output_name
-    engine_preview
-    engine_serve
-    fuzz_corpus_replay
-    multirequest_media_matrix
-    fastpath_contracts
-    h3_preview_tae
-    health_residency
-    host_ram_guard
-    lora_universal
-    model_blob_store
-    model_nvfp4_cache
-    pinned_reserved_ledger
-    pinned_uploader_tsan
-    regressions_v0518
-    serve_auth
-    serve_routes_model_and_virtual_clock
-    stack_headroom
-    streaming_video_io
-    text_encoder_tokenizer
-    upscaler_cli_and_policy
-    PROPERTIES LABELS "cpu;mt"
-  )
-
-  set_tests_properties(
-    cli_combinations
-    concurrency
-    core_duty
-    core_oom_report
-    engine_interactions
-    engine_pack
-    engine_serve
-    fuzz_corpus_replay
-    multirequest_media_matrix
-    fastpath_contracts
-    h3_encode_evict_deferral
-    h3_preview_tae
-    health_residency
-    host_ram_guard
-    pinned_reserved_ledger
-    pinned_uploader_tsan
-    regressions_v0518
-    serve_auth
-    serve_routes_model_and_virtual_clock
-    streaming_video_io
-    PROPERTIES RUN_SERIAL TRUE
-  )
 
   tela_add_test(l0 basis_head tests/l0/basis_head.cu tela_h3_dit)
   tela_add_test(l0 seedvr2_ops tests/l0/seedvr2_ops.cpp tela_seedvr2)

@@ -61,8 +61,7 @@ jobs:
             cuda_pkg: "13-4"
             label: "sm_86 binaries + strict spills"
             cache_tag: "sm86"
-            archs: "86"
-            build_tests: "OFF"
+            archs: "86-real"
             build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench"
             spill_baseline: "scripts/spills_baseline_cu134.json"
             check_sm120a: "false"
@@ -72,8 +71,7 @@ jobs:
             cuda_pkg: "13-4"
             label: "sm_89 binaries + all cpu/l0/l1 tests + strict spills"
             cache_tag: "sm89"
-            archs: "89"
-            build_tests: "ON"
+            archs: "89-real"
             build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests tela_l0_tests tela_l1_tests"
             spill_baseline: "scripts/spills_baseline_cu134.json"
             check_sm120a: "false"
@@ -84,7 +82,6 @@ jobs:
             label: "sm_120/120a binaries + strict spills + dead kernels"
             cache_tag: "sm120"
             archs: "120"
-            build_tests: "OFF"
             build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench"
             spill_baseline: "scripts/spills_baseline_cu134.json"
             check_sm120a: "true"
@@ -94,8 +91,7 @@ jobs:
             cuda_pkg: "12-8"
             label: "sm_86 binaries + strict spills"
             cache_tag: "sm86"
-            archs: "86"
-            build_tests: "OFF"
+            archs: "86-real"
             build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench"
             spill_baseline: "scripts/spills_baseline.json"
             check_sm120a: "false"
@@ -105,8 +101,7 @@ jobs:
             cuda_pkg: "12-8"
             label: "sm_89 binaries + all cpu/l0/l1 tests + strict spills"
             cache_tag: "sm89"
-            archs: "89"
-            build_tests: "ON"
+            archs: "89-real"
             build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests tela_l0_tests tela_l1_tests"
             spill_baseline: "scripts/spills_baseline.json"
             check_sm120a: "false"
@@ -117,7 +112,6 @@ jobs:
             label: "sm_120/120a binaries + strict spills + dead kernels"
             cache_tag: "sm120"
             archs: "120"
-            build_tests: "OFF"
             build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench"
             spill_baseline: "scripts/spills_baseline.json"
             check_sm120a: "true"
@@ -168,7 +162,7 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DTELA_WARNINGS_AS_ERRORS=ON \
-            -DTELA_TESTS=${{ matrix.build_tests }}
+            -DTELA_TESTS=ON
           if [[ "${{ matrix.check_sm120a }}" == "true" ]]; then
             grep -q 'TELA_HAVE_SM120_ARCH' build/compile_commands.json
             grep -q '_120a\.cu' build/compile_commands.json
@@ -213,11 +207,11 @@ jobs:
             cuda_env_ver: "12_8"
             installer_url: "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
             installer_args: "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 nvml_dev_12.8"
-            label: "sm_89 binaries + all cpu/l0/l1 tests"
+            label: "sm_89 binaries + all cpu/l0/l1 tests + dispatch smoke"
             cache_tag: "sm89"
-            archs: "89"
-            build_tests: "ON"
+            archs: "89-real"
             build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests tela_l0_tests tela_l1_tests"
+            run_dispatch_smoke: "true"
             check_sm120a: "false"
           - cuda_tag: "cu128"
             cuda_ver: "12.8"
@@ -227,8 +221,8 @@ jobs:
             label: "sm_120/120a probe + binaries"
             cache_tag: "sm120"
             archs: "120"
-            build_tests: "OFF"
             build_targets: "tela tela_w4a4 tela-cli"
+            run_dispatch_smoke: "false"
             check_sm120a: "true"
           - cuda_tag: "cu134"
             cuda_ver: "13.4"
@@ -237,9 +231,9 @@ jobs:
             installer_args: "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4 nvml_dev_13.4"
             label: "sm_89 binaries + all cpu/l0/l1 tests"
             cache_tag: "sm89"
-            archs: "89"
-            build_tests: "ON"
+            archs: "89-real"
             build_targets: "tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests tela_l0_tests tela_l1_tests"
+            run_dispatch_smoke: "false"
             check_sm120a: "false"
           - cuda_tag: "cu134"
             cuda_ver: "13.4"
@@ -249,8 +243,8 @@ jobs:
             label: "sm_120/120a probe + binaries"
             cache_tag: "sm120"
             archs: "120"
-            build_tests: "OFF"
             build_targets: "tela tela_w4a4 tela-cli"
+            run_dispatch_smoke: "false"
             check_sm120a: "true"
     steps:
       - name: Checkout
@@ -310,7 +304,7 @@ jobs:
             -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
             -DTELA_WARNINGS_AS_ERRORS=ON \
-            -DTELA_TESTS=${{ matrix.build_tests }}
+            -DTELA_TESTS=ON
           if [[ "${{ matrix.check_sm120a }}" == "true" ]]; then
             grep -q 'TELA_HAVE_SM120_ARCH' build/compile_commands.json
             grep -q '_120a\.cu' build/compile_commands.json
@@ -328,3 +322,10 @@ jobs:
         run: |
           sccache --show-stats || true
           sccache --stop-server || true
+
+      - name: Run dispatch matrix smoke test (Windows ${{ matrix.cuda_tag }} sm_89)
+        if: ${{ matrix.run_dispatch_smoke == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -R '^dispatch_matrix$' --no-tests=error --output-on-failure

@@ -4,6 +4,26 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - main
+    paths:
+      - "native/src/**/*.cu"
+      - "native/src/**/*.cuh"
+      - "native/src/**/*.cpp"
+      - "native/src/**/*.h"
+      - "native/src/**/*.hpp"
+      - "native/include/**"
+      - "native/apps/**"
+      - "native/third_party/**"
+      - "native/assets/**"
+      - "native/presets/**"
+      - "native/CMakeLists.txt"
+      - "native/cmake/**"
+      - "scripts/build_codec_gazer.sh"
+      - "scripts/check_spills.py"
+      - "scripts/spills_baseline*.json"
+      - ".github/actions/**"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
       warm_cache_only:
@@ -11,8 +31,12 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 jobs:
@@ -30,6 +54,11 @@ jobs:
         run: |
           set -euo pipefail
           ci_verified="false"
+          if [[ "${{ inputs.warm_cache_only }}" == "true" || ("${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main") ]]; then
+            echo "Cache-warm run; skipping CI status probe."
+            echo "ci_verified=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           runs_json="$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=${{ github.sha }}&status=completed&per_page=10" 2>/dev/null || echo '{"workflow_runs":[]}')"
           for run_id in $(jq -r '.workflow_runs[] | select(.conclusion == "success") | .id' <<< "$runs_json"); do
             jobs_json="$(gh api "repos/${{ github.repository }}/actions/runs/${run_id}/jobs?per_page=100" 2>/dev/null || echo '{"jobs":[]}')"
@@ -147,7 +176,7 @@ jobs:
           }
 
       - name: Install Windows ffmpeg (for media, serve RGBA mask, and sampler tests)
-        if: runner.os == 'Windows' && needs.check-ci.outputs.ci_verified != 'true'
+        if: ${{ runner.os == 'Windows' && needs.check-ci.outputs.ci_verified != 'true' && inputs.warm_cache_only != true && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -209,15 +238,11 @@ jobs:
           & C:\msys64\usr\bin\bash.exe -lc "set -euo pipefail; (command -v make >/dev/null && command -v patch >/dev/null) || pacman -Sy --noconfirm --needed make patch; scripts/build_codec_gazer.sh '$prefix'"
           if ($LASTEXITCODE -ne 0) { throw "build_codec_gazer.sh failed with exit code $LASTEXITCODE" }
 
-      - name: Configure CMake (fatbin sm_86;sm_89;sm_120)
+      - name: Configure CMake (fatbin sm_86-real;sm_89;sm_120)
         shell: bash
         run: |
           set -euo pipefail
           sccache --zero-stats || true
-          BUILD_TESTS="ON"
-          if [[ "${{ needs.check-ci.outputs.ci_verified }}" == "true" ]]; then
-            BUILD_TESTS="OFF"
-          fi
           EXTRA_FLAGS=(-DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer")
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             EXTRA_FLAGS+=(
@@ -233,23 +258,23 @@ jobs:
           fi
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DCMAKE_CUDA_ARCHITECTURES="86-real;89;120" \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DTELA_WARNINGS_AS_ERRORS=ON \
-            -DTELA_TESTS="$BUILD_TESTS" \
+            -DTELA_TESTS=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
-      - name: Build shipped binaries, shared libraries, and CPU tests
+      - name: Build shipped binaries, shared libraries, and tests
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ needs.check-ci.outputs.ci_verified }}" == "true" ]]; then
-            echo "Exact SHA ${{ github.sha }} already passed CI; building shipped targets only (skipping 90 test binaries)."
-            cmake --build build --parallel 4
+          if [[ "${{ needs.check-ci.outputs.ci_verified }}" == "true" || "${{ inputs.warm_cache_only }}" == "true" || ("${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main") ]]; then
+            echo "Building shipped targets + dispatch_matrix smoke (skipping full CPU test build)."
+            cmake --build build --target tela tela_w4a4 tela-cli tela-validate tela-bench test_dispatch_matrix --parallel
           else
-            cmake --build build --parallel 4 --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests
+            cmake --build build --target tela tela_w4a4 tela-cli tela-validate tela-bench tela_cpu_tests --parallel
           fi
 
       - name: Show sccache stats & stop server
@@ -270,8 +295,15 @@ jobs:
           fi
           python3 scripts/check_spills.py build --strict-hot --baseline "$baseline" --json build/spills.json
 
+      - name: Run dispatch matrix smoke test
+        if: ${{ needs.check-ci.outputs.ci_verified == 'true' || inputs.warm_cache_only == true || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -R '^dispatch_matrix$' --no-tests=error --output-on-failure
+
       - name: Run CPU unit tests (zero skips allowed; codec gazer required)
-        if: needs.check-ci.outputs.ci_verified != 'true'
+        if: ${{ needs.check-ci.outputs.ci_verified != 'true' && inputs.warm_cache_only != true && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -280,7 +312,7 @@ jobs:
           "$PY" scripts/premerge_gate.py --step ctest-cpu --build build
 
       - name: Install and verify portable Linux artifacts (${{ matrix.cuda_tag }})
-        if: ${{ runner.os == 'Linux' && inputs.warm_cache_only != true }}
+        if: ${{ runner.os == 'Linux' && inputs.warm_cache_only != true && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -342,7 +374,7 @@ jobs:
           tar -czf "dist/tela-linux-x86_64-${{ matrix.cuda_tag }}.tar.gz" -C stage bin lib assets presets include LICENSE THIRD_PARTY_NOTICES.txt LICENSE.LGPL-2.1
 
       - name: Install and verify portable Windows artifacts (${{ matrix.cuda_tag }})
-        if: ${{ runner.os == 'Windows' && inputs.warm_cache_only != true }}
+        if: ${{ runner.os == 'Windows' && inputs.warm_cache_only != true && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -382,7 +414,7 @@ jobs:
           Compress-Archive -Path stage\bin, stage\lib, stage\assets, stage\presets, stage\include, stage\LICENSE, stage\THIRD_PARTY_NOTICES.txt, stage\LICENSE.LGPL-2.1 -DestinationPath "dist\tela-windows-x86_64-${{ matrix.cuda_tag }}.zip" -Force
 
       - name: Upload build artifacts
-        if: ${{ inputs.warm_cache_only != true }}
+        if: ${{ inputs.warm_cache_only != true && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.os_label }}-${{ matrix.cuda_tag }}
@@ -392,9 +424,11 @@ jobs:
   release:
     name: Package SHA256SUMS & Publish Release
     needs: build
-    if: ${{ inputs.warm_cache_only != true }}
+    if: ${{ inputs.warm_cache_only != true && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4

@@ -13,7 +13,7 @@
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_CUDA_ARCHITECTURES": "86;89;120",
+        "CMAKE_CUDA_ARCHITECTURES": "86-real;89;120",
         "TELA_TESTS": "ON"
       }
     },
@@ -67,12 +67,12 @@
     },
     {
       "name": "cpu-tests",
-      "displayName": "CPU test suite (Release, single sm_86 arch)",
+      "displayName": "CPU test suite (Release, single sm_86-real arch)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "CMAKE_CUDA_ARCHITECTURES": "86-real",
         "TELA_TESTS": "ON"
       }
     },
@@ -83,7 +83,9 @@
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g1 -DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g1 -DNDEBUG",
+        "CMAKE_CUDA_ARCHITECTURES": "86-real",
         "TELA_TESTS": "ON",
         "TELA_SANITIZER": "asan"
       }
@@ -95,7 +97,9 @@
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g1 -DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g1 -DNDEBUG",
+        "CMAKE_CUDA_ARCHITECTURES": "86-real",
         "TELA_TESTS": "ON",
         "TELA_SANITIZER": "tsan"
       }

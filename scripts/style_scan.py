@@ -949,8 +949,17 @@ def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[t
                 labels_by_test[nm].update(labs)
 
     out: list[tuple[str, dict]] = []
-    for m in re.finditer(r"\btela_add_test\s*\(\s*(\w+)\s+(\w+)\s+([^\s)]+)", cmake_text):
-        label, name, rel_src = m.group(1), m.group(2), m.group(3).strip('"')
+    for m in re.finditer(r"\b(tela_add_test|tela_add_host_test)\s*\(([^)]*)\)", cmake_text, re.S):
+        fn, body = m.group(1), m.group(2)
+        toks = [t.strip('"') for t in body.split() if t.strip()]
+        if fn == "tela_add_host_test":
+            if len(toks) < 2:
+                continue
+            label, name, rel_src, rest = "cpu", toks[0], toks[1], toks[2:]
+        else:
+            if len(toks) < 3:
+                continue
+            label, name, rel_src, rest = toks[0], toks[1], toks[2], toks[3:]
         src_path = base_dir / rel_src
         if not src_path.is_file():
             continue
@@ -962,7 +971,11 @@ def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[t
         except OSError:
             continue
         line_no = cmake_text.count("\n", 0, m.start()) + 1
-        labs = labels_by_test.get(name, {label})
+        labs = set(labels_by_test.get(name, {label}))
+        if "MT" in rest:
+            labs.add("mt")
+        if "SANITIZER_FAST" in rest:
+            labs.add("sanitizer_fast")
         code_only = "\n".join(re.sub(r"//.*", "", ln) for ln in src_text.splitlines())
         if label == "cpu":
             mt_m = MT_TEST_RE.search(code_only)

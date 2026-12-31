@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -240,6 +241,151 @@ class GateContractTest(unittest.TestCase):
             p_doc["killed_by_new"] = 999
             p_path.write_text(json.dumps(p_doc), encoding="utf-8")
             self.assertFalse(gc.validate_purge_receipt(p_path)[0])
+
+    def test_ci_and_release_sccache_and_sanitizer_contract(self) -> None:
+        wf_dir = gc.ROOT / ".github" / "workflows"
+        rel_text = (wf_dir / "release.yml").read_text(encoding="utf-8")
+        cc_text = (wf_dir / "cuda-compile.yml").read_text(encoding="utf-8")
+        ci_text = (wf_dir / "ci.yml").read_text(encoding="utf-8")
+        cmake_text = (gc.ROOT / "native" / "CMakeLists.txt").read_text(encoding="utf-8")
+        presets = json.loads((gc.ROOT / "native" / "CMakePresets.json").read_text(encoding="utf-8"))
+
+        # 1. release.yml: push:main warm-cache trigger, least-privilege permissions, 86-real;89;120 fatbin.
+        self.assertIn('tags:\n      - "v*"', rel_text)
+        self.assertIn("branches:\n      - main", rel_text)
+        self.assertIn("workflow_dispatch:", rel_text)
+        for required_path in (
+            '"native/src/**/*.cu"',
+            '"native/include/**"',
+            '"native/apps/**"',
+            '"native/third_party/**"',
+            '"native/assets/**"',
+            '"native/presets/**"',
+            '"native/CMakeLists.txt"',
+            '"native/cmake/**"',
+            '"scripts/build_codec_gazer.sh"',
+            '".github/actions/**"',
+            '".github/workflows/release.yml"',
+        ):
+            self.assertIn(required_path, rel_text)
+
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+            rel_text,
+        )
+        self.assertRegex(rel_text, r"(?m)^permissions:\n  contents: read\n  actions: read\s*$")
+        self.assertRegex(
+            rel_text,
+            r"(?ms)^  release:\n(?:    [^\n]+\n)*?    permissions:\n      contents: write\s*$",
+        )
+        self.assertEqual(
+            rel_text.count("!(github.event_name == 'push' && github.ref == 'refs/heads/main')"),
+            6,
+            "release.yml must gate Win ffmpeg, full ctest-cpu, Linux/Win packaging, upload-artifact, and release job off push: main",
+        )
+
+        m_rel_archs = re.search(r'-DCMAKE_CUDA_ARCHITECTURES="([^"]+)"', rel_text)
+        self.assertIsNotNone(m_rel_archs)
+        self.assertEqual(
+            tuple(a.strip() for a in m_rel_archs.group(1).split(";") if a.strip()),
+            ("86-real", "89", "120"),
+        )
+        self.assertIn("-DTELA_TESTS=ON", rel_text)
+        self.assertNotIn("--parallel 4", rel_text)
+        self.assertIn("prefix: tela-cuda-${{ runner.os == 'Linux' && 'linux' || 'win' }}-${{ matrix.cuda_tag }}", rel_text)
+
+        # 2. cuda-compile.yml: R2 prefix parity, 86-real/89-real/120 archs, uniform -DTELA_TESTS=ON, uniform /MD CRT.
+        self.assertIn("prefix: tela-cuda-linux-${{ matrix.cuda_tag }}", cc_text)
+        self.assertIn("prefix: tela-cuda-win-${{ matrix.cuda_tag }}", cc_text)
+        linux_block, win_block = cc_text.split("\n  windows-cuda:\n", 1)
+        for name, block in (("linux-cuda", linux_block), ("windows-cuda", win_block)):
+            self.assertIn("-DTELA_TESTS=ON", block, f"{name} must pass uniform -DTELA_TESTS=ON")
+            self.assertNotIn("-DTELA_TESTS=${{", block, f"{name} must not toggle -DTELA_TESTS per matrix cell")
+            self.assertNotIn("TELA_STATIC_CRT", block, f"{name} must preserve uniform /MD CRT parity with release.yml")
+        self.assertNotIn("TELA_STATIC_CRT", rel_text)
+
+        def parse_matrix_entries(block: str) -> list[dict[str, str]]:
+            entries: list[dict[str, str]] = []
+            cur: dict[str, str] | None = None
+            for line in block.splitlines():
+                m_new = re.match(r"^\s+-\s+cuda_tag:\s*\"?([^\"]+)\"?\s*$", line)
+                if m_new:
+                    cur = {"cuda_tag": m_new.group(1).strip()}
+                    entries.append(cur)
+                elif cur is not None:
+                    m_kv = re.match(r"^\s+([a-z0-9_]+):\s*\"?([^\"]*)\"?\s*$", line)
+                    if m_kv:
+                        cur[m_kv.group(1)] = m_kv.group(2).strip()
+                    elif re.match(r"^\s{4}[a-z_]+:", line):
+                        cur = None
+            return entries
+
+        linux_entries = parse_matrix_entries(linux_block)
+        win_entries = parse_matrix_entries(win_block)
+        self.assertEqual(len(linux_entries), 6)
+        for tag in ("cu128", "cu134"):
+            for arch in ("86-real", "89-real", "120"):
+                self.assertTrue(
+                    any(
+                        e.get("cuda_tag") == tag
+                        and e.get("archs") == arch
+                        and (arch != "120" or e.get("check_dead_kernels") == "true")
+                        for e in linux_entries
+                    ),
+                    f"linux-cuda missing entry for ({tag}, {arch})",
+                )
+        self.assertEqual(len(win_entries), 4)
+        for tag in ("cu128", "cu134"):
+            for arch in ("89-real", "120"):
+                self.assertTrue(
+                    any(e.get("cuda_tag") == tag and e.get("archs") == arch for e in win_entries),
+                    f"windows-cuda missing entry for ({tag}, {arch})",
+                )
+        self.assertTrue(
+            any(
+                e.get("cuda_tag") == "cu128"
+                and e.get("archs") == "89-real"
+                and e.get("run_dispatch_smoke") == "true"
+                for e in win_entries
+            ),
+            "windows-cuda must keep cu128 sm_89 dispatch smoke job",
+        )
+
+        # 3. ci.yml + CMakeLists.txt + CMakePresets.json: fatbin R2 parity, slim ASan/TSan (-g1 + lld + tela_mt_tests).
+        self.assertIn("prefix: tela-cuda-linux-cu134", ci_text)
+        self.assertIn("prefix: tela-cuda-win-cu134", ci_text)
+        self.assertEqual(
+            ci_text.count('-DCMAKE_CUDA_ARCHITECTURES="86-real;89;120"'),
+            2,
+            "ci.yml Linux and Windows cu134 Release jobs must match release.yml 86-real;89;120 R2 keys",
+        )
+        self.assertNotIn('-DCMAKE_CUDA_ARCHITECTURES="86;89;120"', ci_text)
+
+        asan_block = ci_text.split("\n  linux-cpu-asan:\n", 1)[1].split("\n  linux-cpu-tsan:\n", 1)[0]
+        tsan_block = ci_text.split("\n  linux-cpu-tsan:\n", 1)[1].split("\n  windows-cpu-tests:\n", 1)[0]
+        for name, block in (("linux-cpu-asan", asan_block), ("linux-cpu-tsan", tsan_block)):
+            self.assertIn("lld", block, f"{name} must install lld")
+            self.assertIn('-DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g1 -DNDEBUG"', block)
+            self.assertIn('-DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g1 -DNDEBUG"', block)
+            self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=86-real", block)
+        self.assertNotIn("matrix:", tsan_block, "linux-cpu-tsan must not duplicate TSan builds in a matrix")
+        self.assertIn("--target tela_mt_tests", tsan_block)
+        self.assertIn("--step ctest-mt --build build --repeat 5", tsan_block)
+
+        self.assertIn("add_compile_definitions(TELA_NO_VERSION_INCLUDE)", cmake_text)
+        self.assertIn("add_custom_target(tela_mt_tests)", cmake_text)
+        self.assertIn("-fuse-ld=lld", cmake_text)
+        self.assertNotRegex(
+            cmake_text,
+            r"target_compile_definitions\s*\([^)]*\bPUBLIC\b[^)]*SEPPIA_ENABLE_FAULT_INJECTION",
+        )
+
+        preset_by_name = {p["name"]: p["cacheVariables"] for p in presets["configurePresets"]}
+        self.assertEqual(preset_by_name["dev"]["CMAKE_CUDA_ARCHITECTURES"], "86-real;89;120")
+        for pname in ("cpu-asan", "cpu-tsan"):
+            self.assertEqual(preset_by_name[pname]["CMAKE_C_FLAGS_RELWITHDEBINFO"], "-O2 -g1 -DNDEBUG")
+            self.assertEqual(preset_by_name[pname]["CMAKE_CXX_FLAGS_RELWITHDEBINFO"], "-O2 -g1 -DNDEBUG")
+            self.assertEqual(preset_by_name[pname]["CMAKE_CUDA_ARCHITECTURES"], "86-real")
 
 
 if __name__ == "__main__":
