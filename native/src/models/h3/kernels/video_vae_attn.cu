@@ -16,10 +16,9 @@ namespace ptx = tela::attn::ptx;
 constexpr int k_attn_tile = 64;
 constexpr float k_log2_e = 1.4426950408889634f;
 constexpr float k_dec_attn_scale_log2 = 0.125f * k_log2_e;
-constexpr float k_fp8_v_scale = 4.0f;
-constexpr float k_fp8_v_inv_scale = 0.25f;
+// FP16 inf/subnormal guard: 64 * 2^8 * 3.5 = 57,344 < 65,504 for all finite V.
+constexpr float k_fp8_v_max = 3.5f;
 constexpr float k_fp8_shift = 8.0f;
-constexpr int k_fp8_flush_tiles = 4;
 using ptx::k_i2f_bias;
 using ptx::s32_to_f32_biased;
 
@@ -35,6 +34,7 @@ struct DecAttnBufs {
   int num_tiles, s_pad;
 };
 
+template <bool IsFp8>
 DecAttnBufs carve_dec_attn(void* mem, int B, int S) {
   const int num_tiles = div_up(S, k_attn_tile), s_pad = num_tiles * k_attn_tile;
   const std::size_t bh = std::size_t(B) * k_dec_heads;
@@ -48,8 +48,13 @@ DecAttnBufs carve_dec_attn(void* mem, int B, int S) {
   DecAttnBufs b{};
   b.k_i8 = static_cast<std::int8_t*>(take(bh * s_pad * k_dec_head_dim));
   b.vt_q = static_cast<std::uint8_t*>(take(bh * s_pad * k_dec_head_dim));
-  b.k_scale = static_cast<float*>(take(bh * num_tiles * sizeof(float)));
-  b.v_scale = static_cast<float*>(take(bh * num_tiles * k_dec_head_dim * sizeof(float)));
+  if constexpr (IsFp8) {
+    b.k_scale = static_cast<float*>(take(bh * num_tiles * sizeof(float2)));
+    b.v_scale = nullptr;
+  } else {
+    b.k_scale = static_cast<float*>(take(bh * num_tiles * sizeof(float)));
+    b.v_scale = static_cast<float*>(take(bh * num_tiles * k_dec_head_dim * sizeof(float)));
+  }
   b.num_tiles = num_tiles;
   b.s_pad = s_pad;
   return b;
@@ -66,9 +71,9 @@ __global__ void __launch_bounds__(256)
 prepare_kv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __restrict__ rope, int S,
                             DecAttnBufs bufs) {
   __shared__ __align__(16) __nv_bfloat16 sm_k[64][68];
-  __shared__ __align__(16) std::conditional_t<IsFp8, std::uint8_t, __nv_bfloat16> sm_v[64][68];
+  __shared__ __align__(16) __nv_bfloat16 sm_v[64][68];
   __shared__ __align__(16) std::uint8_t sm_out[64][64];
-  __shared__ float warp_max[8];
+  __shared__ float warp_max[IsFp8 ? 16 : 8];
 
   const int tile_id = int(blockIdx.x), bh = int(blockIdx.y);
   const int b = bh / k_dec_heads, h = bh % k_dec_heads;
@@ -79,6 +84,7 @@ prepare_kv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2*
   const int rope_pair0 = (lane < 12 ? lane : (lane - 12)) * 2;
 
   float w_kmax = 0.f;
+  [[maybe_unused]] float w_vmax = 0.f;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int r_loc = warp * 8 + i;
@@ -94,12 +100,10 @@ prepare_kv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2*
       }
 
       const __nv_bfloat162 v2 = reinterpret_cast<const __nv_bfloat162*>(row_base + 2 * k_dec_head_dim)[lane];
+      *reinterpret_cast<__nv_bfloat162*>(&sm_v[r_loc][2 * lane]) = v2;
       if constexpr (IsFp8) {
         const float2 vf = __bfloat1622float2(v2);
-        *reinterpret_cast<std::uint16_t*>(&sm_v[r_loc][2 * lane]) =
-            ptx::pack_e4m3x2(vf.x * k_fp8_v_inv_scale, vf.y * k_fp8_v_inv_scale);
-      } else {
-        *reinterpret_cast<__nv_bfloat162*>(&sm_v[r_loc][2 * lane]) = v2;
+        w_vmax = fmaxf(w_vmax, fmaxf(fabsf(vf.x), fabsf(vf.y)));
       }
 
       const float2 kf = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(row_base + k_dec_head_dim)[lane]);
@@ -118,20 +122,38 @@ prepare_kv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2*
       w_kmax = fmaxf(w_kmax, fmaxf(fabsf(k0), fabsf(k1)));
     } else {
       *reinterpret_cast<__nv_bfloat162*>(&sm_k[r_loc][2 * lane]) = __floats2bfloat162_rn(0.f, 0.f);
-      if constexpr (IsFp8) *reinterpret_cast<std::uint16_t*>(&sm_v[r_loc][2 * lane]) = 0;
-      else *reinterpret_cast<__nv_bfloat162*>(&sm_v[r_loc][2 * lane]) = __floats2bfloat162_rn(0.f, 0.f);
+      *reinterpret_cast<__nv_bfloat162*>(&sm_v[r_loc][2 * lane]) = __floats2bfloat162_rn(0.f, 0.f);
     }
   }
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) w_kmax = fmaxf(w_kmax, __shfl_xor_sync(k_all_lanes, w_kmax, off));
-  if (lane == 0) warp_max[warp] = w_kmax;
+  for (int off = 16; off > 0; off >>= 1) {
+    w_kmax = fmaxf(w_kmax, __shfl_xor_sync(k_all_lanes, w_kmax, off));
+    if constexpr (IsFp8) w_vmax = fmaxf(w_vmax, __shfl_xor_sync(k_all_lanes, w_vmax, off));
+  }
+  if (lane == 0) {
+    warp_max[warp] = w_kmax;
+    if constexpr (IsFp8) warp_max[8 + warp] = w_vmax;
+  }
   __syncthreads();
 
   float tile_kmax = warp_max[0];
+  [[maybe_unused]] float tile_vmax = IsFp8 ? warp_max[8] : 0.f;
 #pragma unroll
-  for (int w = 1; w < 8; ++w) tile_kmax = fmaxf(tile_kmax, warp_max[w]);
+  for (int w = 1; w < 8; ++w) {
+    tile_kmax = fmaxf(tile_kmax, warp_max[w]);
+    if constexpr (IsFp8) tile_vmax = fmaxf(tile_vmax, warp_max[8 + w]);
+  }
   const float k_top = fmaxf(tile_kmax, 1e-30f), inv_k = 127.f / k_top;
-  if (tid == 0) bufs.k_scale[std::size_t(bh) * bufs.num_tiles + tile_id] = k_top * (1.f / 127.f);
+  [[maybe_unused]] float inv_v_fp8 = 0.f;
+  if constexpr (IsFp8) {
+    const float v_top = fmaxf(tile_vmax, 1e-30f);
+    inv_v_fp8 = k_fp8_v_max / v_top;
+    if (tid == 0)
+      reinterpret_cast<float2*>(bufs.k_scale)[std::size_t(bh) * bufs.num_tiles + tile_id] =
+          make_float2(k_top * (1.f / 127.f), v_top * (1.f / k_fp8_v_max));
+  } else {
+    if (tid == 0) bufs.k_scale[std::size_t(bh) * bufs.num_tiles + tile_id] = k_top * (1.f / 127.f);
+  }
 
   auto* k_tile_u16 =
       reinterpret_cast<std::uint16_t*>(bufs.k_i8 + (std::size_t(bh) * bufs.s_pad + tile_row0) * k_dec_head_dim);
@@ -147,11 +169,10 @@ prepare_kv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2*
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int d = warp * 8 + i;
+    const float v0 = __bfloat162float(sm_v[k0][d]), v1 = __bfloat162float(sm_v[k1][d]);
     if constexpr (IsFp8) {
-      const std::uint16_t p = std::uint16_t(sm_v[k0][d]) | (std::uint16_t(sm_v[k1][d]) << 8);
-      *reinterpret_cast<std::uint16_t*>(&sm_out[d][2 * lane]) = p;
+      *reinterpret_cast<std::uint16_t*>(&sm_out[d][2 * lane]) = ptx::pack_e4m3x2(v0 * inv_v_fp8, v1 * inv_v_fp8);
     } else {
-      const float v0 = __bfloat162float(sm_v[k0][d]), v1 = __bfloat162float(sm_v[k1][d]);
       float peak = fmaxf(fabsf(v0), fabsf(v1));
 #pragma unroll
       for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(k_all_lanes, peak, off));
@@ -178,13 +199,6 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
   constexpr int kTileBytes = k_attn_tile * k_dec_head_dim;
   __shared__ __align__(128) std::uint8_t kv_smem[kStages * 2 * kTileBytes];
   __shared__ float vs_smem[IsFp8 ? 1 : kStages * k_dec_head_dim];
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  if constexpr (!IsFp8) {
-    __trap();
-    return;
-  }
-#endif
 
   const int q_block = blockIdx.x, bh = int(gridDim.y) - 1 - int(blockIdx.y);
   const int b = bh / k_dec_heads, h = bh % k_dec_heads;
@@ -254,33 +268,32 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
     ptx::ldsm4(qa[kc], smem_base + ptx::swizzle64(r, c));
   }
   const float* q_sc_smem = IsFp8 ? reinterpret_cast<const float*>(kv_smem + 4096) : vs_smem;
-  const int r0_seg = q_row0 + (lane >> 2), r1_seg = r0_seg + 8;
   const float q_sc0 = q_sc_smem[warp * 16 + (lane >> 2)];
   const float q_sc1 = q_sc_smem[warp * 16 + (lane >> 2) + 8];
   __syncthreads();
   tela::kernels::pdl_wait();
 
-  const std::int8_t* k_head = bufs.k_i8 + std::size_t(bh) * bufs.s_pad * k_dec_head_dim;
-  const std::uint8_t* vt_head = bufs.vt_q + std::size_t(bh) * bufs.s_pad * k_dec_head_dim;
-  const float* ksc_head = bufs.k_scale + std::size_t(bh) * bufs.num_tiles;
-  const float* vsc_head = bufs.v_scale + std::size_t(bh) * bufs.num_tiles * k_dec_head_dim;
+  const std::size_t bh_tiles = std::size_t(bh) * bufs.num_tiles;
+  const std::size_t bh_rows = std::size_t(bh) * bufs.s_pad;
 
   const int n_tiles = bufs.num_tiles;
   const std::uint32_t cp_off0 = ptx::swizzle64(tid >> 2, tid & 3);
-  const std::uint32_t cp_off1 = ptx::swizzle64((tid + 128) >> 2, tid & 3);
   auto load_stage = [&](int step, int stage) {
     const int tile_idx = n_tiles - 1 - step;
     const std::uint32_t k_base = smem_base + stage * 2 * kTileBytes;
     const std::uint32_t v_base = k_base + kTileBytes;
-    const std::int8_t* kp = k_head + std::size_t(tile_idx) * kTileBytes;
-    const std::uint8_t* vp = vt_head + std::size_t(tile_idx) * kTileBytes;
+    const std::size_t tile_off = (bh_rows + std::size_t(tile_idx) * k_attn_tile) * k_dec_head_dim;
+    const std::int8_t* kp = bufs.k_i8 + tile_off;
+    const std::uint8_t* vp = bufs.vt_q + tile_off;
     ptx::cp_async16(k_base + cp_off0, kp + tid * 16);
     ptx::cp_async16(v_base + cp_off0, vp + tid * 16);
     if constexpr (IsFp8) {
+      const std::uint32_t cp_off1 = ptx::swizzle64((tid + 128) >> 2, tid & 3);
       ptx::cp_async16(k_base + cp_off1, kp + (tid + 128) * 16);
       ptx::cp_async16(v_base + cp_off1, vp + (tid + 128) * 16);
     } else {
-      if (tid < k_dec_head_dim) vs_smem[stage * k_dec_head_dim + tid] = vsc_head[std::size_t(tile_idx) * k_dec_head_dim + tid];
+      if (tid < k_dec_head_dim)
+        vs_smem[stage * k_dec_head_dim + tid] = bufs.v_scale[(bh_tiles + tile_idx) * k_dec_head_dim + tid];
     }
     ptx::cp_commit();
   };
@@ -292,13 +305,8 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
   }
 
   float m[2] = {-3e38f, -3e38f}, l[2] = {0.f, 0.f};
-  std::uint32_t o_chunk[IsFp8 ? 8 : 1][2] = {};
   float o_f[8][4] = {};
-  int acc_n = 0;
 
-  const int k_key = lane & 15, k_half = lane >> 4;
-  const int vt_r = lane & 7, vt_c = lane >> 3;
-  const int col_pair = (lane & 3) * 2;
   const int tail_valid = S - (n_tiles - 1) * k_attn_tile;
 
   [[maybe_unused]] int stage = 0, next_stage = kStages - 1;
@@ -314,7 +322,15 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
     const int t = n_tiles - 1 - step;
     const std::uint32_t k_smem = smem_base + cur_stage * 2 * kTileBytes;
     const std::uint32_t v_smem = k_smem + kTileBytes;
-    const float k_sc = ksc_head[t];
+    float k_sc = 0.f;
+    [[maybe_unused]] float v_sc = 0.f;
+    if constexpr (IsFp8) {
+      const float2 kv_sc = reinterpret_cast<const float2*>(bufs.k_scale)[bh_tiles + t];
+      k_sc = kv_sc.x;
+      v_sc = kv_sc.y;
+    } else {
+      k_sc = bufs.k_scale[bh_tiles + t];
+    }
     const float sc0 = q_sc0 * k_sc, sc1 = q_sc1 * k_sc;
     const float b0 = -k_i2f_bias * sc0, b1 = -k_i2f_bias * sc1;
     const bool is_last = (t == n_tiles - 1) && (tail_valid < k_attn_tile);
@@ -326,11 +342,11 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
       float sum0[2] = {0.f, 0.f};
       const float ref0_s = k_fp8_shift - m[0], ref1_s = k_fp8_shift - m[1];
       std::uint32_t kb0[4], kb1[4];
-      ptx::ldsm4(kb0, k_smem + ptx::swizzle64(k_key, k_half));
+      ptx::ldsm4(kb0, k_smem + ptx::swizzle64(lane & 15, lane >> 4));
 #pragma unroll
       for (int nt2 = 0; nt2 < 4; ++nt2) {
         int is0[4] = {0, 0, 0, 0}, is1[4] = {0, 0, 0, 0};
-        ptx::ldsm4(kb1, k_smem + ptx::swizzle64(nt2 * 16 + k_key, 2 + k_half));
+        ptx::ldsm4(kb1, k_smem + ptx::swizzle64(nt2 * 16 + (lane & 15), 2 + (lane >> 4)));
         ptx::mma_s8(is0, qa[0], kb0[0], kb0[2]);
         float e00 = 0.f, e01 = 0.f, e10 = 0.f, e11 = 0.f;
         if (nt2 >= 2) {
@@ -346,7 +362,7 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
           pa0[nt2 == 2 ? 0 : 2] = ptx::pack_e4m3(e00, e01, e10, e11);
           sum0[0] += (e00 + e01) + (e10 + e11);
         }
-        if (nt2 + 1 < 4) ptx::ldsm4(kb0, k_smem + ptx::swizzle64((nt2 + 1) * 16 + k_key, k_half));
+        if (nt2 + 1 < 4) ptx::ldsm4(kb0, k_smem + ptx::swizzle64((nt2 + 1) * 16 + (lane & 15), lane >> 4));
         ptx::mma_s8(is0, qa[1], kb1[0], kb1[2]);
         if (nt2 >= 2) {
           const int sn = (nt2 - 2) * 2;
@@ -371,6 +387,7 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
         s[n1][2] = fmaf(s32_to_f32_biased(is1[2]), sc1, b1);
         s[n1][3] = fmaf(s32_to_f32_biased(is1[3]), sc1, b1);
         if (is_last) {
+          const int col_pair = (lane & 3) * 2;
           const int c0 = n0 * 8 + col_pair, c1 = n1 * 8 + col_pair;
           if (c0 >= tail_valid) s[n0][0] = s[n0][2] = -3e38f;
           if (c0 + 1 >= tail_valid) s[n0][1] = s[n0][3] = -3e38f;
@@ -388,10 +405,6 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
       const bool up0 = top[0] > m[0], up1 = top[1] > m[1];
       const bool any_up = __any_sync(k_all_lanes, up0 || up1);
       if (any_up) {
-        if (acc_n > 0) {
-          ptx::flush_f16(o_chunk, o_f);
-          acc_n = 0;
-        }
         const float a0 = up0 ? ptx::ex2(m[0] - top[0]) : 1.f;
         const float a1 = up1 ? ptx::ex2(m[1] - top[1]) : 1.f;
         if (up0) m[0] = top[0];
@@ -424,8 +437,9 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
       l[0] += sum0[0];
       l[1] += sum0[1];
 
+      std::uint32_t o_chunk[8][2] = {};
       std::uint32_t pa1[4];
-      const std::uint32_t v_lo = v_smem + ptx::swizzle64(vt_r, vt_c & 1) + std::uint32_t((lane >> 4) * 8 * k_attn_tile);
+      const std::uint32_t v_lo = v_smem + ptx::swizzle64(lane & 7, (lane >> 3) & 1) + std::uint32_t((lane >> 4) * 8 * k_attn_tile);
       const std::uint32_t v_hi = v_lo ^ 32u;
       std::uint32_t vb[2][4];
       ptx::ldsm4(vb[0], v_lo);
@@ -457,35 +471,49 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
         if (dp + 1 < 4) ptx::ldsm4(vb[cur ^ 1], v_hi + std::uint32_t((dp + 1) * 16 * k_attn_tile));
         ptx::mma_e4m3_f16(o_chunk[2 * dp], pa1, vb[cur][0], vb[cur][1]);
         ptx::mma_e4m3_f16(o_chunk[2 * dp + 1], pa1, vb[cur][2], vb[cur][3]);
-      }
-      if (++acc_n == k_fp8_flush_tiles) {
-        ptx::flush_f16(o_chunk, o_f);
-        acc_n = 0;
+        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&o_chunk[2 * dp][0]));
+        const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&o_chunk[2 * dp][1]));
+        o_f[2 * dp][0] = fmaf(p0.x, v_sc, o_f[2 * dp][0]);
+        o_f[2 * dp][1] = fmaf(p0.y, v_sc, o_f[2 * dp][1]);
+        o_f[2 * dp][2] = fmaf(p1.x, v_sc, o_f[2 * dp][2]);
+        o_f[2 * dp][3] = fmaf(p1.y, v_sc, o_f[2 * dp][3]);
+        const float2 q0 = __half22float2(*reinterpret_cast<const __half2*>(&o_chunk[2 * dp + 1][0]));
+        const float2 q1 = __half22float2(*reinterpret_cast<const __half2*>(&o_chunk[2 * dp + 1][1]));
+        o_f[2 * dp + 1][0] = fmaf(q0.x, v_sc, o_f[2 * dp + 1][0]);
+        o_f[2 * dp + 1][1] = fmaf(q0.y, v_sc, o_f[2 * dp + 1][1]);
+        o_f[2 * dp + 1][2] = fmaf(q1.x, v_sc, o_f[2 * dp + 1][2]);
+        o_f[2 * dp + 1][3] = fmaf(q1.y, v_sc, o_f[2 * dp + 1][3]);
       }
     } else {
       float s[8][4];
       float top[2] = {-3e38f, -3e38f};
       std::uint32_t kb0[4], kb1[4];
-      ptx::ldsm4(kb0, k_smem + ptx::swizzle64(k_key, k_half));
+      ptx::ldsm4(kb0, k_smem + ptx::swizzle64(lane & 15, lane >> 4));
 #pragma unroll
       for (int nt2 = 0; nt2 < 4; ++nt2) {
-        int is0[4] = {0, 0, 0, 0}, is1[4] = {0, 0, 0, 0};
-        ptx::ldsm4(kb1, k_smem + ptx::swizzle64(nt2 * 16 + k_key, 2 + k_half));
-        ptx::mma_s8(is0, qa[0], kb0[0], kb0[2]);
-        ptx::mma_s8(is1, qa[0], kb0[1], kb0[3]);
-        if (nt2 + 1 < 4) ptx::ldsm4(kb0, k_smem + ptx::swizzle64((nt2 + 1) * 16 + k_key, k_half));
-        ptx::mma_s8(is0, qa[1], kb1[0], kb1[2]);
-        ptx::mma_s8(is1, qa[1], kb1[1], kb1[3]);
         const int n0 = 2 * nt2, n1 = n0 + 1;
-        s[n0][0] = fmaf(s32_to_f32_biased(is0[0]), sc0, b0);
-        s[n0][1] = fmaf(s32_to_f32_biased(is0[1]), sc0, b0);
-        s[n0][2] = fmaf(s32_to_f32_biased(is0[2]), sc1, b1);
-        s[n0][3] = fmaf(s32_to_f32_biased(is0[3]), sc1, b1);
-        s[n1][0] = fmaf(s32_to_f32_biased(is1[0]), sc0, b0);
-        s[n1][1] = fmaf(s32_to_f32_biased(is1[1]), sc0, b0);
-        s[n1][2] = fmaf(s32_to_f32_biased(is1[2]), sc1, b1);
-        s[n1][3] = fmaf(s32_to_f32_biased(is1[3]), sc1, b1);
+        ptx::ldsm4(kb1, k_smem + ptx::swizzle64(nt2 * 16 + (lane & 15), 2 + (lane >> 4)));
+        {
+          int is0[4] = {0, 0, 0, 0};
+          ptx::mma_s8(is0, qa[0], kb0[0], kb0[2]);
+          ptx::mma_s8(is0, qa[1], kb1[0], kb1[2]);
+          s[n0][0] = fmaf(s32_to_f32_biased(is0[0]), sc0, b0);
+          s[n0][1] = fmaf(s32_to_f32_biased(is0[1]), sc0, b0);
+          s[n0][2] = fmaf(s32_to_f32_biased(is0[2]), sc1, b1);
+          s[n0][3] = fmaf(s32_to_f32_biased(is0[3]), sc1, b1);
+        }
+        {
+          int is1[4] = {0, 0, 0, 0};
+          ptx::mma_s8(is1, qa[0], kb0[1], kb0[3]);
+          if (nt2 + 1 < 4) ptx::ldsm4(kb0, k_smem + ptx::swizzle64((nt2 + 1) * 16 + (lane & 15), lane >> 4));
+          ptx::mma_s8(is1, qa[1], kb1[1], kb1[3]);
+          s[n1][0] = fmaf(s32_to_f32_biased(is1[0]), sc0, b0);
+          s[n1][1] = fmaf(s32_to_f32_biased(is1[1]), sc0, b0);
+          s[n1][2] = fmaf(s32_to_f32_biased(is1[2]), sc1, b1);
+          s[n1][3] = fmaf(s32_to_f32_biased(is1[3]), sc1, b1);
+        }
         if (is_last) {
+          const int col_pair = (lane & 3) * 2;
           const int c0 = n0 * 8 + col_pair, c1 = n1 * 8 + col_pair;
           if (c0 >= tail_valid) s[n0][0] = s[n0][2] = -3e38f;
           if (c0 + 1 >= tail_valid) s[n0][1] = s[n0][3] = -3e38f;
@@ -539,7 +567,8 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
       l[0] += float(sum0);
       l[1] += float(sum1);
 
-      const std::uint32_t v0 = v_smem + ptx::swizzle64(vt_r, vt_c);
+      const std::uint32_t v0 = v_smem + ptx::swizzle64(lane & 7, lane >> 3);
+      const int col_pair = (lane & 3) * 2;
       std::uint32_t vb0[4], vb1[4];
       ptx::ldsm4(vb0, v0);
 #pragma unroll
@@ -574,28 +603,28 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
     if constexpr (kStages != 2) stage = (stage + 1 == kStages) ? 0 : (stage + 1);
   }
   ptx::cp_wait<0>();
-  if constexpr (IsFp8) {
-    if (acc_n > 0) ptx::flush_f16(o_chunk, o_f);
-  }
 
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     l[r] += __shfl_xor_sync(k_all_lanes, l[r], 1);
     l[r] += __shfl_xor_sync(k_all_lanes, l[r], 2);
   }
-  constexpr float out_scale = IsFp8 ? k_fp8_v_scale : 1.f;
-  const float inv_l0 = l[0] > 0.f ? (out_scale / l[0]) : 0.f;
-  const float inv_l1 = l[1] > 0.f ? (out_scale / l[1]) : 0.f;
+  const float inv_l0 = l[0] > 0.f ? (1.f / l[0]) : 0.f;
+  const float inv_l1 = l[1] > 0.f ? (1.f / l[1]) : 0.f;
   tela::kernels::pdl_launch_dependents();
 
+  const int epi_bh = int(gridDim.y) - 1 - int(blockIdx.y);
+  const int epi_b = epi_bh / k_dec_heads, epi_h = epi_bh % k_dec_heads;
+  const int epi_q_row0 = int(blockIdx.x) * kBr + warp * 16;
+  const int col_pair = (lane & 3) * 2;
   if constexpr (OutputBf16) {
-    const int r_segs[2] = {r0_seg, r1_seg};
+    const int r_segs[2] = {epi_q_row0 + (lane >> 2), epi_q_row0 + (lane >> 2) + 8};
     const float inv_l[2] = {inv_l0, inv_l1};
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
       if (r_segs[half] >= S) continue;
-      const int g_row = b * S + r_segs[half];
-      __nv_bfloat16* dst = bf16_out + std::size_t(g_row) * k_dec_dim + h * k_dec_head_dim + col_pair;
+      const int g_row = epi_b * S + r_segs[half];
+      __nv_bfloat16* dst = bf16_out + std::size_t(g_row) * k_dec_dim + epi_h * k_dec_head_dim + col_pair;
       const float sc = inv_l[half];
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
@@ -620,7 +649,7 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
 #pragma unroll
       for (int p = 0; p < 2; ++p) {
         const int r_loc = p * 4 + qw;
-        const int r_seg = q_row0 + half * 8 + r_loc;
+        const int r_seg = epi_q_row0 + half * 8 + r_loc;
         if (r_seg < S) {
           const float4 a4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8]);
           const float4 b4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8 + 4]);
@@ -628,9 +657,9 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
           tela::linear::int4::detail::walsh_hadamard<64>(v, l8);
           __half sh;
           const std::uint32_t packed = tela::linear::int4::detail::quantize_group_pack<64>(v, 1.0f, sh);
-          const int g_row = b * S + r_seg;
-          l2::store_u32_cs(q_out + std::size_t(g_row) * (k_dec_dim / 2) + h * 32 + l8 * 4, packed);
-          if (l8 == 0) s_out[std::size_t(h) * s_out_stride + g_row] = sh;
+          const int g_row = epi_b * S + r_seg;
+          l2::store_u32_cs(q_out + std::size_t(g_row) * (k_dec_dim / 2) + epi_h * 32 + l8 * 4, packed);
+          if (l8 == 0) s_out[std::size_t(epi_h) * s_out_stride + g_row] = sh;
         }
       }
       __syncwarp();
@@ -643,7 +672,7 @@ void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int 
                        std::uint8_t* q_out, __half* s_out, int s_out_stride, __nv_bfloat16* bf16_out,
                        cudaStream_t stream) {
   if (B <= 0 || S <= 0) return;
-  const DecAttnBufs bufs = carve_dec_attn(workspace, B, S);
+  const DecAttnBufs bufs = carve_dec_attn<IsFp8>(workspace, B, S);
   const dim3 pgrid(unsigned(bufs.num_tiles), unsigned(B * k_dec_heads));
   constexpr int kAttendBr = IsFp8 ? 64 : 128;
   constexpr int kAttendThreads = IsFp8 ? 128 : 256;
@@ -661,8 +690,9 @@ void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int 
 std::size_t dec_attn_workspace_bytes(int B, int S) {
   const int num_tiles = div_up(S, k_attn_tile), s_pad = num_tiles * k_attn_tile;
   const std::size_t bh = std::size_t(B) * k_dec_heads;
-  return round_up(bh * s_pad * k_dec_head_dim, std::size_t(128)) * 2 +
-         round_up(bh * num_tiles * sizeof(float), std::size_t(128)) +
+  const std::size_t kv_bytes = round_up(bh * s_pad * k_dec_head_dim, std::size_t(128)) * 2;
+  if (ptx::device_has_fp8()) return kv_bytes + round_up(bh * num_tiles * sizeof(float2), std::size_t(128));
+  return kv_bytes + round_up(bh * num_tiles * sizeof(float), std::size_t(128)) +
          round_up(bh * num_tiles * k_dec_head_dim * sizeof(float), std::size_t(128));
 }
 

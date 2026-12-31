@@ -80,19 +80,45 @@ Qkv make_long_seq_qkv(int heads, int rows) {
   return qkv;
 }
 
-Qkv make_coherent_v_qkv(int heads, int rows) {
+Qkv make_coherent_v_qkv(int heads, int rows, bool split_halves = false) {
   Qkv qkv{std::vector<__nv_bfloat16>(std::size_t(heads) * rows * attn::head_dim),
           std::vector<__nv_bfloat16>(std::size_t(heads) * rows * attn::head_dim),
           std::vector<__nv_bfloat16>(std::size_t(heads) * rows * attn::head_dim)};
-  test_gpu::Rng rng{0x16500001ull};
+  test_gpu::Rng rng{split_halves ? 0x16500003ull : 0x16500001ull};
   for (int h = 0; h < heads; ++h) {
     for (int r = 0; r < rows; ++r) {
+      const float half_amp = !split_halves ? 0.60f : (r < rows / 2 ? 0.90f : -0.30f);
       const std::size_t base = (std::size_t(h) * rows + r) * attn::head_dim;
       for (int d = 0; d < attn::head_dim; ++d) {
         const float sign = (d & 1) ? -1.0f : 1.0f;
         qkv.q[base + d] = __float2bfloat16(0.20f * float(rng.gaussian()));
         qkv.k[base + d] = __float2bfloat16(0.20f * float(rng.gaussian()));
-        qkv.v[base + d] = __float2bfloat16(sign * 0.60f + 0.15f * float(rng.gaussian()));
+        qkv.v[base + d] = __float2bfloat16(sign * half_amp + 0.15f * float(rng.gaussian()));
+      }
+    }
+  }
+  return qkv;
+}
+
+Qkv make_spike_tail_qkv(int heads, int rows) {
+  Qkv qkv{std::vector<__nv_bfloat16>(std::size_t(heads) * rows * attn::head_dim),
+          std::vector<__nv_bfloat16>(std::size_t(heads) * rows * attn::head_dim),
+          std::vector<__nv_bfloat16>(std::size_t(heads) * rows * attn::head_dim)};
+  test_gpu::Rng rng{0x16500005ull};
+  for (int h = 0; h < heads; ++h) {
+    for (int r = 0; r < rows; ++r) {
+      const bool early_spike = r < 64;
+      const bool late_spike = r >= rows - 64;
+      const float k_amp = late_spike ? 0.55f : (early_spike ? 0.45f : 0.10f);
+      const float v_amp = late_spike ? 0.60f : (early_spike ? 0.90f : -0.40f);
+      const std::size_t base = (std::size_t(h) * rows + r) * attn::head_dim;
+      for (int d = 0; d < attn::head_dim; ++d) {
+        const float sign = (d & 1) ? -1.0f : 1.0f;
+        const float qv = (d < 32 ? 0.60f : 0.0f) + 0.10f * float(rng.gaussian());
+        const float kv = (d < 32 ? k_amp : 0.0f) + 0.10f * float(rng.gaussian());
+        qkv.q[base + d] = __float2bfloat16(qv);
+        qkv.k[base + d] = __float2bfloat16(kv);
+        qkv.v[base + d] = __float2bfloat16(sign * v_amp + 0.10f * float(rng.gaussian()));
       }
     }
   }
@@ -176,6 +202,28 @@ std::vector<__nv_bfloat16> run_spark(attn::Path path, int heads, int rows, int v
                        .query_permutation = dperm.ptr,
                        .key_permutation = dperm.ptr};
   attn::spark::run_spark_ordered(src, args, nullptr, ws.ptr, dout.ptr, path, nullptr);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  return dout.download();
+}
+
+std::vector<__nv_bfloat16> run_spark_fp4(attn::Fp4PvMode pv_mode, int heads, int rows, int video_tokens, float topk,
+                                         const Qkv& qkv) {
+  DeviceBuf<__nv_bfloat16> dq(qkv.q), dk(qkv.k), dv(qkv.v), dout(std::size_t(rows) * heads * attn::head_dim);
+  std::vector<std::int32_t> perm(std::size_t(heads) * video_tokens);
+  for (int h = 0; h < heads; ++h)
+    for (int t = 0; t < video_tokens; ++t) perm[std::size_t(h) * video_tokens + t] = t;
+  DeviceBuf<std::int32_t> dperm(perm);
+  const attn::spark::Dims dims = attn::spark::make_dims(rows, rows, heads, video_tokens, topk);
+  DeviceBuf<char> ws(attn::spark_bytes(rows, heads));
+  const attn::spark::Buffers bufs = attn::spark::carve(ws.ptr, dims);
+  attn::Source src{.q = dq.ptr,
+                   .k = dk.ptr,
+                   .v = dv.ptr,
+                   .row_stride = attn::head_dim,
+                   .head_stride = 1LL * rows * attn::head_dim,
+                   .input = attn::Input::normed,
+                   .queries = rows};
+  attn::spark::run_spark_fp4_120a(src, dims, dperm.ptr, dperm.ptr, nullptr, bufs, dout.ptr, pv_mode, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
   return dout.download();
 }
@@ -290,7 +338,49 @@ int main(int argc, char** argv) {
         check_bar("dense_fp4_coherent_v", rows,
                   compare_oracle(oracle, run_dense(attn::Path::mma_fp4, facts, heads, rows, qkv), heads, q_rows),
                   3.0e-2, 8.0e-2, failed);
+        const Qkv split_qkv = make_coherent_v_qkv(heads, rows, true);
+        const auto split_sparse_oracle = oracle_heads(heads, rows, split_qkv, q_rows);
+        const auto split_suffix_oracle = oracle_heads(heads, rows, split_qkv, suffix_rows);
+        const auto out_fp4 = run_spark_fp4(attn::Fp4PvMode::fp4, heads, rows, video_tokens, 0.9f, split_qkv);
+        check_bar("spark_fp4_coherent_v_sparse", rows, compare_oracle(split_sparse_oracle, out_fp4, heads, q_rows),
+                  5.0e-2, 1.0e-1, failed);
+        check_bar("spark_fp4_coherent_v_suffix", rows, compare_oracle(split_suffix_oracle, out_fp4, heads, suffix_rows),
+                  5.0e-2, 1.0e-1, failed);
+        const auto out_fp4_pv8 = run_spark_fp4(attn::Fp4PvMode::fp8, heads, rows, video_tokens, 0.9f, split_qkv);
+        check_bar("spark_fp4_pv_fp8_coherent_v_sparse", rows,
+                  compare_oracle(split_sparse_oracle, out_fp4_pv8, heads, q_rows), 5.0e-2, 1.0e-1, failed);
+        check_bar("spark_fp4_pv_fp8_coherent_v_suffix", rows,
+                  compare_oracle(split_suffix_oracle, out_fp4_pv8, heads, suffix_rows), 5.0e-2, 1.0e-1, failed);
       }
+    }
+
+    if (has_fp8) {
+      constexpr int heads = 2, rows = 4096, video_tokens = 3840;
+      const Qkv qkv = make_spike_tail_qkv(heads, rows);
+      std::vector<int> q_rows(16), suffix_rows(16);
+      for (int i = 0; i < 16; ++i) {
+        q_rows[i] = (i * video_tokens) / 16;
+        suffix_rows[i] = video_tokens + i * 16;
+      }
+      const auto sp_oracle = oracle_heads(heads, rows, qkv, q_rows);
+      const auto sf_oracle = oracle_heads(heads, rows, qkv, suffix_rows);
+      const auto out = run_spark(attn::Path::mma_fp8, heads, rows, video_tokens, 0.9f, qkv);
+      check_bar("spark_fp8_spike_then_tail_sparse", rows, compare_oracle(sp_oracle, out, heads, q_rows), 1.5e-2,
+                3.0e-2, failed);
+      check_bar("spark_fp8_spike_then_tail_suffix", rows, compare_oracle(sf_oracle, out, heads, suffix_rows), 1.5e-2,
+                3.0e-2, failed);
+    }
+
+    if (!fast && has_fp8) {
+      // > 1045 coherent tiles (1048 tiles = 67,072 rows) exposes FP16 o_sum overflow / swamping.
+      constexpr int heads = 1, rows = 67072, video_tokens = rows - 256;
+      const Qkv qkv = make_coherent_v_qkv(heads, rows);
+      std::vector<int> suffix_rows(8);
+      for (int i = 0; i < 8; ++i) suffix_rows[i] = video_tokens + i * 32;
+      const auto sf_oracle = oracle_heads(heads, rows, qkv, suffix_rows);
+      const auto out = run_spark(attn::Path::mma_fp8, heads, rows, video_tokens, 0.9f, qkv);
+      check_bar("spark_fp8_long_coherent_v_suffix", rows, compare_oracle(sf_oracle, out, heads, suffix_rows), 5.0e-3,
+                1.5e-2, failed);
     }
 
     require(failed == 0, std::to_string(failed) + " failing quad-overflow attention case(s)");

@@ -210,9 +210,10 @@ void verify_dec_attn_quad_overflow(cudaStream_t stream) {
                  "VAE decoder attention quad-overflow drift exceeded tolerance");
 }
 
-void verify_dec_attn_coherent_v(cudaStream_t stream, int S = 4096) {
+void verify_dec_attn_coherent_v(cudaStream_t stream, int S = 4096, float v_amp = 0.60f,
+                                const char* tag = "coherent_v") {
   constexpr int B = 1;
-  oracle::Random rng(20261209ULL);
+  oracle::Random rng(20261209ULL ^ std::uint64_t(S) * 131ULL);
   std::vector<__nv_bfloat16> qkv(sz(B * S, k_dec_qkv_dim));
   for (int s = 0; s < S; ++s) {
     for (int h = 0; h < k_dec_heads; ++h) {
@@ -221,7 +222,7 @@ void verify_dec_attn_coherent_v(cudaStream_t stream, int S = 4096) {
         const float sign = (d & 1) ? -1.0f : 1.0f;
         base[d] = __float2bfloat16(0.20f * float(rng.gaussian()));
         base[k_dec_head_dim + d] = __float2bfloat16(0.20f * float(rng.gaussian()));
-        base[2 * k_dec_head_dim + d] = __float2bfloat16(sign * 0.60f + 0.15f * float(rng.gaussian()));
+        base[2 * k_dec_head_dim + d] = __float2bfloat16(v_amp * (sign + 0.25f * float(rng.gaussian())));
       }
     }
   }
@@ -233,19 +234,22 @@ void verify_dec_attn_coherent_v(cudaStream_t stream, int S = 4096) {
   const auto ref = oracle_dec_attn_f64(qkv, rope_one, B, S, q_rows);
   const DecOutputs got = run_dec_both(qkv, d_rope.ptr, B, S, stream);
 
+  const double max_scale = std::max(1.0, double(v_amp));
   const auto bf16_sub = gather_rows(got.bf16, B, S, q_rows);
   const auto st_bf = test_gpu::compare_parity(bf16_sub.data(), ref.data(), ref.size(), true);
-  std::printf("vae_dec_attn_coherent_v_bf16  (S=%d): rel_l2=%.4e max_abs=%.4e rms_ratio=%.4f\n",
-              S, st_bf.rel_l2, st_bf.max_abs, st_bf.rms_ratio);
-  check::require(st_bf.rel_l2 <= 2.5e-2 && st_bf.max_abs <= 6.0e-2 && st_bf.rms_ratio >= 0.95 && st_bf.rms_ratio <= 1.05,
-                 "VAE decoder BF16 coherent-V S=4096 drifted vs FP64 oracle");
+  std::printf("vae_dec_attn_%s_bf16  (S=%d |V|=%.2f): rel_l2=%.4e max_abs=%.4e rms_ratio=%.4f\n",
+              tag, S, v_amp, st_bf.rel_l2, st_bf.max_abs, st_bf.rms_ratio);
+  check::require(st_bf.rel_l2 <= 2.5e-2 && st_bf.max_abs <= 6.0e-2 * max_scale && st_bf.rms_ratio >= 0.95 &&
+                     st_bf.rms_ratio <= 1.05,
+                 "VAE decoder BF16 coherent-V drifted vs FP64 oracle");
 
   const auto deq_q = dequant_dec_quant(got.quant_codes, got.quant_scales, got.scale_stride, B, S, q_rows);
   const auto st_q = test_gpu::compare_parity(deq_q.data(), ref.data(), ref.size(), true);
-  std::printf("vae_dec_attn_coherent_v_quant (S=%d): rel_l2=%.4e max_abs=%.4e rms_ratio=%.4f\n",
-              S, st_q.rel_l2, st_q.max_abs, st_q.rms_ratio);
-  check::require(st_q.rel_l2 <= 1.6e-1 && st_q.max_abs <= 2.5e-1 && st_q.rms_ratio >= 0.95 && st_q.rms_ratio <= 1.05,
-                 "VAE decoder INT4 quant coherent-V S=4096 drifted vs FP64 oracle");
+  std::printf("vae_dec_attn_%s_quant (S=%d |V|=%.2f): rel_l2=%.4e max_abs=%.4e rms_ratio=%.4f\n",
+              tag, S, v_amp, st_q.rel_l2, st_q.max_abs, st_q.rms_ratio);
+  check::require(st_q.rel_l2 <= 1.6e-1 && st_q.max_abs <= 2.5e-1 * max_scale && st_q.rms_ratio >= 0.95 &&
+                     st_q.rms_ratio <= 1.05,
+                 "VAE decoder INT4 quant coherent-V drifted vs FP64 oracle");
 }
 
 }
@@ -258,6 +262,10 @@ int main(int argc, char** argv) {
     auto stream = gpu::Stream::create();
     verify_dec_attn(stream);
     verify_dec_attn_quad_overflow(stream);
-    verify_dec_attn_coherent_v(stream, fast ? 512 : 4096);
+    verify_dec_attn_coherent_v(stream, fast ? 512 : 4096, 0.60f, "coherent_v");
+    verify_dec_attn_coherent_v(stream, fast ? 512 : 1024, 6.0f, "coherent_v_hi6");
+    verify_dec_attn_coherent_v(stream, fast ? 512 : 1024, 20.0f, "coherent_v_hi20");
+    verify_dec_attn_coherent_v(stream, fast ? 512 : 1024, 0.02f, "coherent_v_lo002");
+    verify_dec_attn_coherent_v(stream, 547, 6.0f, "coherent_v_tail_hi6");
   });
 }

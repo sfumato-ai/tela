@@ -90,7 +90,6 @@ __global__ void __launch_bounds__(k_gather_threads, 4)
   __shared__ float v_sum_red[PvMode == Fp4PvMode::fp4 ? 4 : 1][head_dim];
   __shared__ __align__(16) float scratch[head_dim];
   __shared__ float qs_s[tile];
-  tela::kernels::pdl_wait();
 
   const int h = blockIdx.x, qb = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -186,13 +185,11 @@ __global__ void __launch_bounds__(k_gather_threads, 4)
   if (do_k) reduce_warp8_to_pool(v_red, ksum, warp, lane, tid, len, h, qb, k_stride, padded, b.pool_mean);
 
   store_tile_centroid(staged, scratch, len, tid, h, qb, tiles, padded, b);
-  tela::kernels::pdl_launch_dependents();
 }
 
 template <Fp4PvMode PvMode>
 __global__ void __launch_bounds__(head_dim)
     reduce_stats_fp4_spark_kernel(Buffers b, int rows, int tiles, int video_tokens, int padded, int n_samples) {
-  tela::kernels::pdl_wait();
   const int h = blockIdx.x, d = threadIdx.x;
   float ksum = 0.f;
   for (int s = 0; s < n_samples; ++s) ksum += b.pool_mean[(std::size_t(h) * padded + s) * head_dim + d];
@@ -211,7 +208,6 @@ __global__ void __launch_bounds__(head_dim)
 
   reduce_anchor(b.centroid_mean, b.anchor, h, d, video_tokens, padded);
   zero_pool_pad(b, h, d, tiles, padded);
-  tela::kernels::pdl_launch_dependents();
 }
 
 template <bool IsQkv, Fp4PvMode PvMode>
@@ -235,7 +231,6 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
   __shared__ float reduce[2 * head_dim];
   __shared__ float warp_max[k_gather_warps];
   __shared__ float smax, sden, slm;
-  tela::kernels::pdl_wait();
 
   const int h = blockIdx.x, kb = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -449,7 +444,6 @@ __global__ void __launch_bounds__(k_gather_threads, 3)
     l2::st16<l2::Evict::first>(v_tile + c_out * fp4::k_vt_row_bytes + half * 16, make_uint4(p[0], p[1], p[2], p[3]),
                                pol);
   }
-  tela::kernels::pdl_launch_dependents();
 }
 
 template <Fp4PvMode PvMode>
@@ -738,8 +732,8 @@ __device__ __forceinline__ void tile_softmax_pv_fp4_mode(const float (&p)[8][4],
 template <bool IsGuarded>
 __device__ __forceinline__ void tile_softmax_pv_fp8_mode(const float (&p)[8][4], const float (&q_eff)[2],
                                                          float (&bmax)[2], bool (&has)[2], std::uint32_t sv_base,
-                                                         int lane, float pv_tau, float (&m_r)[2], float (&l_r)[2],
-                                                         std::uint32_t (&o16)[k_out_tiles][2]) {
+                                                         int lane, float pv_tau, float (&s_max)[2], float (&m_r)[2],
+                                                         float (&l_r)[2], std::uint32_t (&o16)[k_out_tiles][2]) {
   using T = SparkFp4Traits<Fp4PvMode::fp8>;
 #pragma unroll
   for (int off = 1; off <= 2; off <<= 1) {
@@ -753,10 +747,13 @@ __device__ __forceinline__ void tile_softmax_pv_fp8_mode(const float (&p)[8][4],
   bmax[0] *= q_eff[0];
   bmax[1] *= q_eff[1];
 
-  const bool need0 = (!IsGuarded || has[0]) && (bmax[0] > m_r[0] + pv_tau);
-  const bool need1 = (!IsGuarded || has[1]) && (bmax[1] > m_r[1] + pv_tau);
+  // Prune on un-inflated lane max s_max (rescale_o16 inflates m_r on l > 4096).
+  const bool need0 = (!IsGuarded || has[0]) && (bmax[0] > s_max[0] + pv_tau);
+  const bool need1 = (!IsGuarded || has[1]) && (bmax[1] > s_max[1] + pv_tau);
   if (!__any_sync(0xffffffffu, need0 || need1)) return;
 
+  if (!IsGuarded || has[0]) s_max[0] = fmaxf(s_max[0], bmax[0]);
+  if (!IsGuarded || has[1]) s_max[1] = fmaxf(s_max[1], bmax[1]);
   const bool up0 = (!IsGuarded || has[0]) && (bmax[0] > m_r[0] + T::slack);
   const bool up1 = (!IsGuarded || has[1]) && (bmax[1] > m_r[1] + T::slack);
   ptx::rescale_o16(up0, up1, bmax[0], bmax[1], m_r, l_r, o16);
@@ -823,43 +820,9 @@ __device__ __forceinline__ void tile_softmax_pv_fp8_mode(const float (&p)[8][4],
   }
 }
 
-__device__ __forceinline__ void store_epilogue_fp8_o16(const ExactFp4Params& pm, int h, int q_row0, int lane,
-                                                       float (&l_r)[2], const std::uint32_t (&o16)[k_out_tiles][2]) {
-#pragma unroll
-  for (int off = 1; off <= 2; off <<= 1) {
-    l_r[0] += __shfl_xor_sync(0xffffffffu, l_r[0], off);
-    l_r[1] += __shfl_xor_sync(0xffffffffu, l_r[1], off);
-  }
-  const int qd = lane & 3;
-  constexpr float v_rescale = 127.0f / k_fp8_v_max;
-  const float inv0 = v_rescale / fmaxf(l_r[0], 1e-30f), inv1 = v_rescale / fmaxf(l_r[1], 1e-30f);
-  const int r0_e = q_row0 < pm.active_rows
-                       ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h)
-                       : pm.queries;
-  const int r1_e = q_row0 + 8 < pm.active_rows
-                       ? map_row(q_row0 + 8, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h)
-                       : pm.queries;
-  __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.out_heads + h) * head_dim : nullptr;
-  __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.out_heads + h) * head_dim : nullptr;
-  const float* vs_h = pm.v_scale + h * head_dim;
-#pragma unroll
-  for (int nt = 0; nt < k_out_tiles; ++nt) {
-    const int c = nt * 8 + qd * 2;
-    const float2 vs = *reinterpret_cast<const float2*>(vs_h + c);
-    if (orow0) {
-      const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][0]));
-      *reinterpret_cast<__nv_bfloat162*>(orow0 + c) = __floats2bfloat162_rn(ov.x * inv0 * vs.x, ov.y * inv0 * vs.y);
-    }
-    if (orow1) {
-      const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&o16[nt][1]));
-      *reinterpret_cast<__nv_bfloat162*>(orow1 + c) = __floats2bfloat162_rn(ov.x * inv1 * vs.x, ov.y * inv1 * vs.y);
-    }
-  }
-}
-
-template <Fp4PvMode PvMode>
-__device__ __forceinline__ void store_epilogue_fp4(const ExactFp4Params& pm, int h, int q_row0, int lane,
-                                                   float (&l_r)[2], const float (&o_acc)[k_out_tiles][4]) {
+template <Fp4PvMode PvMode, typename Acc>
+__device__ __forceinline__ void store_epilogue(const ExactFp4Params& pm, int h, int q_row0, int lane, float (&l_r)[2],
+                                               const Acc& acc) {
 #pragma unroll
   for (int off = 1; off <= 2; off <<= 1) {
     l_r[0] += __shfl_xor_sync(0xffffffffu, l_r[0], off);
@@ -882,14 +845,24 @@ __device__ __forceinline__ void store_epilogue_fp4(const ExactFp4Params& pm, int
   for (int nt = 0; nt < k_out_tiles; ++nt) {
     const int c = nt * 8 + qd * 2;
     const float2 vs = *reinterpret_cast<const float2*>(vs_h + c);
-    float2 vm = make_float2(0.f, 0.f);
-    if constexpr (PvMode == Fp4PvMode::fp4) vm = *reinterpret_cast<const float2*>(vm_h + c);
-    if (orow0)
-      *reinterpret_cast<__nv_bfloat162*>(orow0 + c) =
-          __floats2bfloat162_rn(o_acc[nt][0] * inv0 * vs.x + vm.x, o_acc[nt][1] * inv0 * vs.y + vm.y);
-    if (orow1)
-      *reinterpret_cast<__nv_bfloat162*>(orow1 + c) =
-          __floats2bfloat162_rn(o_acc[nt][2] * inv1 * vs.x + vm.x, o_acc[nt][3] * inv1 * vs.y + vm.y);
+    if constexpr (PvMode == Fp4PvMode::fp8) {
+      if (orow0) {
+        const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&acc[nt][0]));
+        *reinterpret_cast<__nv_bfloat162*>(orow0 + c) = __floats2bfloat162_rn(ov.x * inv0 * vs.x, ov.y * inv0 * vs.y);
+      }
+      if (orow1) {
+        const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&acc[nt][1]));
+        *reinterpret_cast<__nv_bfloat162*>(orow1 + c) = __floats2bfloat162_rn(ov.x * inv1 * vs.x, ov.y * inv1 * vs.y);
+      }
+    } else {
+      const float2 vm = *reinterpret_cast<const float2*>(vm_h + c);
+      if (orow0)
+        *reinterpret_cast<__nv_bfloat162*>(orow0 + c) =
+            __floats2bfloat162_rn(acc[nt][0] * inv0 * vs.x + vm.x, acc[nt][1] * inv0 * vs.y + vm.y);
+      if (orow1)
+        *reinterpret_cast<__nv_bfloat162*>(orow1 + c) =
+            __floats2bfloat162_rn(acc[nt][2] * inv1 * vs.x + vm.x, acc[nt][3] * inv1 * vs.y + vm.y);
+    }
   }
 }
 
@@ -898,7 +871,6 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
   using T = SparkFp4Traits<PvMode>;
   constexpr int d_threads = DWarps * 32;
   constexpr int stage_bytes = T::stage_bytes;
-  tela::kernels::pdl_wait();
   const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31, t4 = lane & 3;
   const int h = int(blockIdx.y);
 
@@ -910,10 +882,7 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
       if (r < pm.active_rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
         any_active = true;
     }
-    if (!__syncthreads_or(any_active)) {
-      tela::kernels::pdl_launch_dependents();
-      return;
-    }
+    if (!__syncthreads_or(any_active)) return;
   }
 
   extern __shared__ __align__(128) unsigned char smem[];
@@ -1000,9 +969,9 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
       next_slot = (next_slot + 1 == stages) ? 0 : (next_slot + 1);
     }
     wait_copies<0>();
-    tela::kernels::pdl_launch_dependents();
-    store_epilogue_fp4<Fp4PvMode::fp4>(pm, h, q_row_warp0 + (lane >> 2), lane, l_r, o_acc);
+    store_epilogue<Fp4PvMode::fp4>(pm, h, q_row_warp0 + (lane >> 2), lane, l_r, o_acc);
   } else {
+    float s_max[2] = {k_neg, k_neg};
     std::uint32_t o16[k_out_tiles][2];
 #pragma unroll
     for (int nt = 0; nt < k_out_tiles; ++nt) o16[nt][0] = o16[nt][1] = 0u;
@@ -1040,18 +1009,16 @@ __global__ void __launch_bounds__(DWarps * 32, MinBlocks) exact_dense_fp4_kernel
         bmax[1] = fmaxf(bmax[1], fmaxf(p[nt][2], p[nt][3]));
       }
       bool has[2] = {true, true};
-      tile_softmax_pv_fp8_mode<false>(p, q_eff, bmax, has, sbase + k_k_bytes, lane, pm.pv_tau, m_r, l_r, o16);
+      tile_softmax_pv_fp8_mode<false>(p, q_eff, bmax, has, sbase + k_k_bytes, lane, pm.pv_tau, s_max, m_r, l_r, o16);
     }
     wait_copies<0>();
-    tela::kernels::pdl_launch_dependents();
-    store_epilogue_fp8_o16(pm, h, q_row_warp0 + (lane >> 2), lane, l_r, o16);
+    store_epilogue<Fp4PvMode::fp8>(pm, h, q_row_warp0 + (lane >> 2), lane, l_r, o16);
   }
 }
 
 template <Fp4PvMode PvMode, int MinBlocks>
 __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_kernel(const ExactFp4Params pm) {
   using T = SparkFp4Traits<PvMode>;
-  tela::kernels::pdl_wait();
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, t4 = lane & 3;
   const int q_block = int(blockIdx.x), h = blockIdx.y;
 
@@ -1062,10 +1029,7 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
       if (r < pm.active_rows && map_row(r, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) < pm.queries)
         any_active = true;
     }
-    if (!__syncthreads_or(any_active)) {
-      tela::kernels::pdl_launch_dependents();
-      return;
-    }
+    if (!__syncthreads_or(any_active)) return;
   }
 
   constexpr int stages = T::stages;
@@ -1090,6 +1054,7 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
     for (int nt = 0; nt < k_out_tiles; ++nt) o16[nt][0] = o16[nt][1] = 0u;
   }
   float m_r[2] = {k_neg, k_neg}, l_r[2] = {0.f, 0.f};
+  [[maybe_unused]] float s_max[2] = {k_neg, k_neg};
 
   const std::uint32_t k_off = ptx::swizzle64(tid >> 2, tid & 3);
   const std::uint32_t v_off = k_k_bytes + T::v_dst(tid);
@@ -1182,7 +1147,7 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
         bmax[0] = fmaxf(bmax[0], fmaxf(p[nt][0], p[nt][1]));
         bmax[1] = fmaxf(bmax[1], fmaxf(p[nt][2], p[nt][3]));
       }
-      tile_softmax_pv_fp8_mode<false>(p, q_eff, bmax, has, sbase + k_k_bytes, lane, pm.pv_tau, m_r, l_r, o16);
+      tile_softmax_pv_fp8_mode<false>(p, q_eff, bmax, has, sbase + k_k_bytes, lane, pm.pv_tau, s_max, m_r, l_r, o16);
     }
     if constexpr (stages == 2) {
       slot ^= 1;
@@ -1254,17 +1219,16 @@ __global__ void __launch_bounds__(k_exact_threads, MinBlocks) exact_sparse_fp4_k
     if constexpr (PvMode == Fp4PvMode::fp4) {
       tile_softmax_pv_fp4_mode<true>(p, q_one, has, sbase + k_k_bytes, vsf4, lane, pm.pv_tau, m_r, l_r, o_acc);
     } else {
-      tile_softmax_pv_fp8_mode<true>(p, q_one, bmax, has, sbase + k_k_bytes, lane, pm.pv_tau, m_r, l_r, o16);
+      tile_softmax_pv_fp8_mode<true>(p, q_one, bmax, has, sbase + k_k_bytes, lane, pm.pv_tau, s_max, m_r, l_r, o16);
     }
     group = n_group;
     cur ^= 1;
   }
   wait_copies<0>();
-  tela::kernels::pdl_launch_dependents();
   if constexpr (PvMode == Fp4PvMode::fp4)
-    store_epilogue_fp4<Fp4PvMode::fp4>(pm, h, q_row_warp0 + (lane >> 2), lane, l_r, o_acc);
+    store_epilogue<Fp4PvMode::fp4>(pm, h, q_row_warp0 + (lane >> 2), lane, l_r, o_acc);
   else
-    store_epilogue_fp8_o16(pm, h, q_row_warp0 + (lane >> 2), lane, l_r, o16);
+    store_epilogue<Fp4PvMode::fp8>(pm, h, q_row_warp0 + (lane >> 2), lane, l_r, o16);
 }
 
 __global__ void __launch_bounds__(k_gather_threads)
@@ -1362,36 +1326,22 @@ void launch_exact_fp4(const Dims& dims, const ExactFp4Params& pm, cudaStream_t s
       const int cap = sms * mb;
       return double(ctas) / double(div_up(ctas, cap) * cap);
     };
+    // Prefer wider 12-warp (FP4 PV) / 8-warp (FP8 PV) CTAs for lower KV traffic unless
+    // 4-warp CTAs gain enough SM wave-packing efficiency to outweigh the extra reloads.
+    constexpr double k_w4_min_eff_gain = (PvMode == Fp4PvMode::fp4) ? 1.04 : 1.08;
+    auto launch_dense = [&]<int DWarps, int MinBlocks>() {
+      constexpr int q_smem = DWarps * (16 * fp4::k_row_bytes + 128);
+      constexpr int dense_smem = (stages * stage_bytes > q_smem) ? (stages * stage_bytes) : q_smem;
+      ptx::configure_smem<exact_dense_fp4_kernel<PvMode, DWarps, MinBlocks>, true>(dense_smem);
+      exact_dense_fp4_kernel<PvMode, DWarps, MinBlocks>
+          <<<dim3(div_up(dense_rows, DWarps * 16), dims.heads), DWarps * 32, dense_smem, stream>>>(pm);
+    };
     if constexpr (PvMode == Fp4PvMode::fp4) {
-      const bool use_w4 = wave_eff(4, mb4) > wave_eff(12, 1) * 1.04;
-      if (use_w4) {
-        constexpr int q_smem = 4 * (16 * fp4::k_row_bytes + 128);
-        constexpr int dense_smem = (stages * stage_bytes > q_smem) ? (stages * stage_bytes) : q_smem;
-        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 4, mb4>, true>(dense_smem);
-        exact_dense_fp4_kernel<PvMode, 4, mb4>
-            <<<dim3(div_up(dense_rows, 4 * 16), dims.heads), 4 * 32, dense_smem, stream>>>(pm);
-      } else {
-        constexpr int q_smem = 12 * (16 * fp4::k_row_bytes + 128);
-        constexpr int dense_smem = (stages * stage_bytes > q_smem) ? (stages * stage_bytes) : q_smem;
-        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 12, 1>, true>(dense_smem);
-        exact_dense_fp4_kernel<PvMode, 12, 1>
-            <<<dim3(div_up(dense_rows, 12 * 16), dims.heads), 12 * 32, dense_smem, stream>>>(pm);
-      }
+      if (wave_eff(4, mb4) > wave_eff(12, 1) * k_w4_min_eff_gain) launch_dense.template operator()<4, mb4>();
+      else launch_dense.template operator()<12, 1>();
     } else {
-      const bool use_w4 = wave_eff(4, mb4) > wave_eff(8, 2) * 1.08;
-      if (use_w4) {
-        constexpr int q_smem = 4 * (16 * fp4::k_row_bytes + 128);
-        constexpr int dense_smem = (stages * stage_bytes > q_smem) ? (stages * stage_bytes) : q_smem;
-        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 4, mb4>, true>(dense_smem);
-        exact_dense_fp4_kernel<PvMode, 4, mb4>
-            <<<dim3(div_up(dense_rows, 4 * 16), dims.heads), 4 * 32, dense_smem, stream>>>(pm);
-      } else {
-        constexpr int q_smem = 8 * (16 * fp4::k_row_bytes + 128);
-        constexpr int dense_smem = (stages * stage_bytes > q_smem) ? (stages * stage_bytes) : q_smem;
-        ptx::configure_smem<exact_dense_fp4_kernel<PvMode, 8, 2>, true>(dense_smem);
-        exact_dense_fp4_kernel<PvMode, 8, 2>
-            <<<dim3(div_up(dense_rows, 8 * 16), dims.heads), 8 * 32, dense_smem, stream>>>(pm);
-      }
+      if (wave_eff(4, mb4) > wave_eff(8, 2) * k_w4_min_eff_gain) launch_dense.template operator()<4, mb4>();
+      else launch_dense.template operator()<8, 2>();
     }
     CUDA_CHECK(cudaGetLastError());
   }
