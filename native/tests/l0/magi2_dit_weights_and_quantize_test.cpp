@@ -723,8 +723,20 @@ void test_quantize_roundtrip_and_hessian(const fs::path& bf16_ckpt, const Config
         qw.bind_moe_head(1, 0, qw.resident_ptr(lp1.moe_w13_piece(0)), qw.resident_ptr(lp1.moe_w2_piece(0)));
     require(!mh.expert.w13_is_asym_w4a8 && mh.expert.seppia.w13_format == seppia::weights::QuantFormat::nvfp4 &&
                 mh.expert.seppia.w2_format == seppia::weights::QuantFormat::nvfp4 &&
+                mh.expert.seppia.gate_up == seppia::weights::GateUpLayout::interleaved &&
                 mh.expert.seppia.w13_factor != nullptr && mh.expert.seppia.w2_factor != nullptr,
             "Dynamic-NVFP4 MoE DitWeights binding mismatch");
+    const seppia::kernels::moe::LaunchConfig moe_cfg = gpu::to_moe_config(gpu::read(0));
+    const seppia::weights::MoeShape moe_shape{.hidden = cfg.moe_d_head(),
+                                              .inter = cfg.expert_intermediate,
+                                              .experts = cfg.moe_experts,
+                                              .top_k = cfg.moe_top_k,
+                                              .act = seppia::Activation::swiglu7};
+    if (moe_cfg.block_scaled_mma && (moe_shape.hidden % 128) == 0 && (moe_shape.inter % 64) == 0) {
+      require(kernels::moe::pick_up_path(moe_cfg, mh.expert, moe_shape) == kernels::moe::MoePath::nvfp4_120a &&
+                  kernels::moe::pick_down_path(moe_cfg, mh.expert, moe_shape) == kernels::moe::MoePath::nvfp4_120a,
+              "sm_120a Dynamic-NVFP4 MoE must dispatch native nvfp4_120a for both w13 and w2");
+    }
     qw.release_all();
   }
 
@@ -823,7 +835,37 @@ void test_nvfp4_post_upload_gpu_ops(cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpyAsync(h_out.data(), d_dst.at(0), total, cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
   require(std::memcmp(h_out.data(), h_ref.data(), total) == 0, "nvfp4_unswizzle_128x4 GPU vs CPU mismatch");
-  std::printf("PASS nvfp4 post-upload GPU ops (swap_nibbles + unswizzle_128x4 bit-exact)\n");
+
+  for (int row_bytes : {256, 32, 12, 7}) {
+    const int planes_count = 4;
+    const int inter = 16;
+    const std::size_t bytes = std::size_t(planes_count) * std::size_t(2 * inter) * std::size_t(row_bytes);
+    std::vector<std::uint8_t> h_src(bytes), h_expected(bytes), h_got(bytes);
+    for (std::size_t i = 0; i < bytes; ++i) h_src[i] = static_cast<std::uint8_t>((i * 53u + 11u) & 0xFFu);
+    const std::size_t plane_b = std::size_t(2 * inter) * std::size_t(row_bytes);
+    for (int p = 0; p < planes_count; ++p) {
+      const std::uint8_t* sp = h_src.data() + std::size_t(p) * plane_b;
+      std::uint8_t* dp = h_expected.data() + std::size_t(p) * plane_b;
+      for (int i = 0; i < inter; ++i) {
+        std::memcpy(dp + std::size_t(2 * i) * std::size_t(row_bytes), sp + std::size_t(i) * std::size_t(row_bytes),
+                    std::size_t(row_bytes));
+        std::memcpy(dp + std::size_t(2 * i + 1) * std::size_t(row_bytes),
+                    sp + std::size_t(inter + i) * std::size_t(row_bytes), std::size_t(row_bytes));
+      }
+    }
+    Arena dev_in, dev_out;
+    dev_in.resize(bytes);
+    dev_out.resize(bytes);
+    CUDA_CHECK(cudaMemcpyAsync(dev_in.at(0), h_src.data(), bytes, cudaMemcpyHostToDevice, stream));
+    tela::magi2::ops::interleave_gate_up_rows_u8(reinterpret_cast<const std::uint8_t*>(dev_in.at(0)),
+                                                 reinterpret_cast<std::uint8_t*>(dev_out.at(0)), planes_count, inter,
+                                                 row_bytes, stream);
+    CUDA_CHECK(cudaMemcpyAsync(h_got.data(), dev_out.at(0), bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    require(std::memcmp(h_got.data(), h_expected.data(), bytes) == 0,
+            "interleave_gate_up_rows_u8 GPU vs CPU mismatch for row_bytes=" + std::to_string(row_bytes));
+  }
+  std::printf("PASS nvfp4 post-upload GPU ops (swap_nibbles + unswizzle_128x4 + interleave_gate_up bit-exact)\n");
 }
 
 void test_tier2_zero_ram_nvfp4_streaming(const fs::path& comfy_ckpt, const fs::path& rba_ckpt, cudaStream_t stream) {

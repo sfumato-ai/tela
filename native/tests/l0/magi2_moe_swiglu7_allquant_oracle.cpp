@@ -382,19 +382,17 @@ ExpertMatrixBuf build_expert_matrix(MoeFmt fmt, int rows, int cols, bool is_up, 
       }
       const float fac = f_base * static_cast<float>(0.7 + 0.6 * rng.uniform());
       const DeviceArray<std::uint8_t> cd(ch), sd(sh);
-      sw::Dense d{};
-      d.data = cd.get();
-      d.scales = sd.get();
-      d.rows = rows;
-      d.cols = cols;
-      d.format = sw::QuantFormat::nvfp4;
-      d.global_scale = fac;
-      sdense::dequant_rows(d, dq_bf16.get(), stream);
-      gpu::sync_download(stream);
-      const std::vector<__nv_bfloat16> dqh = dq_bf16.download();
-      b.dequant_templates[static_cast<std::size_t>(t)].resize(dqh.size());
-      for (std::size_t i = 0; i < dqh.size(); ++i) {
-        b.dequant_templates[static_cast<std::size_t>(t)][i] = to_f64(dqh[i]);
+      auto& tmpl = b.dequant_templates[static_cast<std::size_t>(t)];
+      tmpl.resize(sz(rows, cols));
+      for (int r = 0; r < rows; ++r) {
+        for (int g = 0; g < n_grp; ++g) {
+          const double sc = decode_ue4m3_host(sh[sz(r, n_grp) + static_cast<std::size_t>(g)]) * static_cast<double>(fac);
+          for (int j = 0; j < 16; j += 2) {
+            const std::uint8_t byte = ch[sz(r, cols / 2) + static_cast<std::size_t>((g * 16 + j) / 2)];
+            tmpl[sz(r, cols) + static_cast<std::size_t>(g * 16 + j)] = decode_e2m1_host(byte & 0x0Fu) * sc;
+            tmpl[sz(r, cols) + static_cast<std::size_t>(g * 16 + j + 1)] = decode_e2m1_host(byte >> 4) * sc;
+          }
+        }
       }
       for (int e = t; e < k_experts; e += k_unique_templates) {
         factors[static_cast<std::size_t>(e)] = fac;
@@ -651,13 +649,25 @@ std::vector<__nv_bfloat16> make_x_with_extremes(Rng& rng, int tokens, int hidden
   return x;
 }
 
+ActQuantMode act_quant_of(kmoe::MoePath path) noexcept {
+  switch (path) {
+    case kmoe::MoePath::nvfp4_120a: return ActQuantMode::nvfp4;
+    case kmoe::MoePath::mxfp4_120a: return ActQuantMode::mxfp4;
+    case kmoe::MoePath::q8: return ActQuantMode::q8_32;
+    case kmoe::MoePath::int8:
+    case kmoe::MoePath::asym_w4a8: return ActQuantMode::int8;
+    default: return ActQuantMode::none;
+  }
+}
+
 double check_sampled_moe_rel_l2(const std::vector<__nv_bfloat16>& got, const std::vector<__nv_bfloat16>& x_h,
                                 const std::vector<std::int32_t>& idx, const std::vector<float>& wts,
                                 const std::vector<std::vector<double>>& w13_tmpl,
                                 const std::vector<std::vector<double>>& w2_tmpl, sw::GateUpLayout layout,
                                 int convrot_gs, const std::vector<int>& sample_toks,
                                 bool mutate_swap_gate_up = false, bool mutate_drop_u_plus_1 = false,
-                                bool mutate_drop_clamp = false, bool quantize_act_i8 = false) {
+                                bool mutate_drop_clamp = false, ActQuantMode up_act_quant = ActQuantMode::none,
+                                ActQuantMode down_act_quant = ActQuantMode::none) {
   const int m_s = static_cast<int>(sample_toks.size());
   std::vector<__nv_bfloat16> x_sub(sz(m_s, k_hidden));
   std::vector<std::int32_t> idx_sub(sz(m_s, k_topk));
@@ -669,7 +679,6 @@ double check_sampled_moe_rel_l2(const std::vector<__nv_bfloat16>& got, const std
     std::memcpy(x_sub.data() + sz(i, k_hidden), x_h.data() + sz(t, k_hidden), k_hidden * sizeof(__nv_bfloat16));
     std::memcpy(got_sub.data() + sz(i, k_hidden), got.data() + sz(t, k_hidden), k_hidden * sizeof(__nv_bfloat16));
     for (int k = 0; k < k_topk; ++k) {
-      // Map expert id to template id (0..15) so oracle looks up the exact template weight matrix.
       idx_sub[sz(i, k_topk) + static_cast<std::size_t>(k)] =
           idx[sz(t, k_topk) + static_cast<std::size_t>(k)] % k_unique_templates;
       wts_sub[sz(i, k_topk) + static_cast<std::size_t>(k)] = wts[sz(t, k_topk) + static_cast<std::size_t>(k)];
@@ -677,7 +686,8 @@ double check_sampled_moe_rel_l2(const std::vector<__nv_bfloat16>& got, const std
   }
   const std::vector<double> ref =
       fp64_moe_oracle(x_sub, idx_sub, wts_sub, m_s, k_hidden, k_inter, k_topk, w13_tmpl, w2_tmpl, layout,
-                      convrot_gs, mutate_swap_gate_up, mutate_drop_u_plus_1, mutate_drop_clamp, quantize_act_i8);
+                      convrot_gs, mutate_swap_gate_up, mutate_drop_u_plus_1, mutate_drop_clamp, up_act_quant,
+                      down_act_quant);
   return rel_l2(got_sub, ref);
 }
 
@@ -704,6 +714,15 @@ void run_moe_cell(const tela::gpu::Facts& facts, const smoe::LaunchConfig& cfg, 
     return;
   }
   kmoe::validate(cfg, expert, sshape);
+  if (cfg.block_scaled_mma && cell.w13 == MoeFmt::nvfp4 && cell.w2 == MoeFmt::nvfp4 &&
+      cell.layout == sw::GateUpLayout::interleaved) {
+    require(up_path == kmoe::MoePath::nvfp4_120a && dn_path == kmoe::MoePath::nvfp4_120a,
+            "sm_120a interleaved NVFP4 MoE must dispatch native nvfp4_120a for both up and down");
+  }
+  if (cfg.block_scaled_mma && cell.w13 == MoeFmt::mxfp4 && cell.w2 == MoeFmt::mxfp4) {
+    require(up_path == kmoe::MoePath::mxfp4_120a && dn_path == kmoe::MoePath::mxfp4_120a,
+            "sm_120a MXFP4 MoE must dispatch native mxfp4_120a for both up and down");
+  }
 
   const std::vector<int> s_list =
       (cell.s_tier == 4)
@@ -783,14 +802,45 @@ void run_moe_cell(const tela::gpu::Facts& facts, const smoe::LaunchConfig& cfg, 
     }
 
     const bool is_w4a8 = (cell.w13 == MoeFmt::w4a8_convrot && cell.w2 == MoeFmt::w4a8_convrot);
-    const double err = check_sampled_moe_rel_l2(got, x_h, rt.idx, rt.wts, w13.dequant_templates,
-                                                w2.dequant_templates, cell.layout, convrot_gs, sample_toks,
-                                                false, false, false, is_w4a8);
-    std::printf("  [%s] moe (%-12s, %-12s) layout=%d up=%d dn=%d S=%3d (%s) rel_l2=%.6f (tol=%.4f)\n",
-                err <= tol ? "PASS" : "FAIL", fmt_name(cell.w13), fmt_name(cell.w2), int(cell.layout), int(up_path),
-                int(dn_path), tokens, uniform_256 ? "all256" : "hot8  ", err, tol);
-    require(err <= tol, std::string("MoE oracle failed (") + fmt_name(cell.w13) + ", " + fmt_name(cell.w2) +
-                            ") S=" + std::to_string(tokens) + " rel_l2=" + std::to_string(err));
+    const ActQuantMode up_aq = act_quant_of(up_path);
+    const ActQuantMode dn_aq = act_quant_of(dn_path);
+    const bool has_fp4_act = (up_aq == ActQuantMode::nvfp4 || dn_aq == ActQuantMode::nvfp4 ||
+                              up_aq == ActQuantMode::mxfp4 || dn_aq == ActQuantMode::mxfp4);
+    if (has_fp4_act) {
+      const std::vector<__nv_bfloat16> act_got = act_d.download();
+      const std::vector<std::int32_t> pt_h = pair_tok_d.download();
+      const std::vector<std::int32_t> pd_h = pair_dst_d.download();
+      const StagedMoeErr staged =
+          fp64_moe_staged_oracle(x_h, act_got, got, rt.idx, rt.wts, pt_h, pd_h, tokens, k_hidden, k_inter, k_topk,
+                                 k_unique_templates, w13.dequant_templates, w2.dequant_templates, cell.layout,
+                                 sample_toks, up_aq, dn_aq);
+      const double err_unquant = check_sampled_moe_rel_l2(got, x_h, rt.idx, rt.wts, w13.dequant_templates,
+                                                          w2.dequant_templates, cell.layout, convrot_gs, sample_toks);
+      const double max_stage = std::max(staged.up_rel_l2, staged.down_rel_l2);
+      constexpr double k_staged_fp4_tol = 5e-3;
+      const double unquant_tol = (up_aq == ActQuantMode::mxfp4 || dn_aq == ActQuantMode::mxfp4) ? 0.28 : 0.15;
+      const bool ok = (max_stage <= k_staged_fp4_tol && err_unquant <= unquant_tol);
+      std::printf(
+          "  [%s] moe (%-12s, %-12s) layout=%d up=%d dn=%d S=%3d (%s) up_rel_l2=%.6f dn_rel_l2=%.6f unq=%.4f (tol=%.4f)\n",
+          ok ? "PASS" : "FAIL", fmt_name(cell.w13), fmt_name(cell.w2), int(cell.layout), int(up_path), int(dn_path),
+          tokens, uniform_256 ? "all256" : "hot8  ", staged.up_rel_l2, staged.down_rel_l2, err_unquant,
+          k_staged_fp4_tol);
+      require(max_stage <= k_staged_fp4_tol,
+              std::string("MoE staged FP4 oracle failed (") + fmt_name(cell.w13) + ", " + fmt_name(cell.w2) +
+                  ") S=" + std::to_string(tokens) + " up_rel_l2=" + std::to_string(staged.up_rel_l2) +
+                  " dn_rel_l2=" + std::to_string(staged.down_rel_l2));
+      require(err_unquant <= unquant_tol,
+              "FP4 W4A4 unquantized-act drift S=" + std::to_string(tokens) + " rel_l2=" + std::to_string(err_unquant));
+    } else {
+      const double err = check_sampled_moe_rel_l2(got, x_h, rt.idx, rt.wts, w13.dequant_templates,
+                                                  w2.dequant_templates, cell.layout, convrot_gs, sample_toks,
+                                                  false, false, false, up_aq, dn_aq);
+      std::printf("  [%s] moe (%-12s, %-12s) layout=%d up=%d dn=%d S=%3d (%s) rel_l2=%.6f (tol=%.4f)\n",
+                  err <= tol ? "PASS" : "FAIL", fmt_name(cell.w13), fmt_name(cell.w2), int(cell.layout), int(up_path),
+                  int(dn_path), tokens, uniform_256 ? "all256" : "hot8  ", err, tol);
+      require(err <= tol, std::string("MoE oracle failed (") + fmt_name(cell.w13) + ", " + fmt_name(cell.w2) +
+                              ") S=" + std::to_string(tokens) + " rel_l2=" + std::to_string(err));
+    }
     if (is_w4a8) {
       const double err_fp64 = check_sampled_moe_rel_l2(got, x_h, rt.idx, rt.wts, w13.dequant_templates,
                                                        w2.dequant_templates, cell.layout, convrot_gs, sample_toks);
@@ -904,7 +954,7 @@ void test_all_quant_moe_matrix(const tela::gpu::Facts& facts, const smoe::Launch
       {MoeFmt::fp8, MoeFmt::fp8, sw::GateUpLayout::split, 0, false, false},
       {MoeFmt::int8, MoeFmt::int8, sw::GateUpLayout::split, 0, false, false},
       {MoeFmt::nvfp4, MoeFmt::nvfp4, sw::GateUpLayout::split, 1, false, false},
-      {MoeFmt::nvfp4, MoeFmt::nvfp4, sw::GateUpLayout::interleaved, 0, false, false},
+      {MoeFmt::nvfp4, MoeFmt::nvfp4, sw::GateUpLayout::interleaved, 1, true, false},
       {MoeFmt::mxfp4, MoeFmt::mxfp4, sw::GateUpLayout::split, 0, false, false},
       {MoeFmt::q4_k, MoeFmt::q4_k, sw::GateUpLayout::split, 3, false, false},
       {MoeFmt::q2_k, MoeFmt::q2_k, sw::GateUpLayout::split, 0, false, false},

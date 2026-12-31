@@ -247,17 +247,22 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
 
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
-  const std::size_t ledger_before = ledger_device_owned_bytes();
-  std::size_t free_before = 0, total_vram = 0;
-  CUDA_CHECK(cudaMemGetInfo(&free_before, &total_vram));
-  VramScope vram;
-
   const std::size_t double_floor = 2 * plan.max_layer_bytes + 4 * MiB;
   const std::size_t resident_ceil = plan.total_layer_bytes;
   TELA_TEST_CHECK(double_floor < resident_ceil);
   const std::size_t db_budget = calibrate_double_buffer_budget(dev, double_floor, resident_ceil);
 
   enc->set_vram_budget(db_budget);
+  const auto out_async_warm = enc->encode(req, ctx.stream.get());
+  TELA_TEST_CHECK(enc->is_streamed() && enc->is_double_buffered());
+  assert_bit_exact(out_resident, out_async_warm);
+  enc->evict();
+
+  const std::size_t ledger_before = ledger_device_owned_bytes();
+  std::size_t free_before = 0, total_vram = 0;
+  CUDA_CHECK(cudaMemGetInfo(&free_before, &total_vram));
+  VramScope vram;
+
   const auto out_async_db = enc->encode(req, ctx.stream.get());
   TELA_TEST_CHECK(enc->is_streamed() && enc->is_double_buffered());
   assert_bit_exact(out_resident, out_async_db);

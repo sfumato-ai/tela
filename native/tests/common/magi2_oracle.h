@@ -176,21 +176,156 @@ inline void quantize_row_i8_f64(double* row, int cols) noexcept {
   }
 }
 
+enum class ActQuantMode : std::uint8_t { none = 0, int8, q8_32, nvfp4, mxfp4 };
+
+inline void quantize_row_q8_32_f64(double* row, int cols) noexcept {
+  constexpr float k_amax_floor = 1e-36f;
+  for (int b = 0; b < cols; b += 32) {
+    const int end = std::min(b + 32, cols);
+    float amax = 0.0f;
+    for (int c = b; c < end; ++c) {
+      const float v = __bfloat162float(__float2bfloat16_rn(static_cast<float>(row[c])));
+      row[c] = static_cast<double>(v);
+      if (std::isfinite(v)) amax = std::max(amax, std::fabs(v));
+    }
+    const bool valid = std::isfinite(amax) && amax > k_amax_floor;
+    const float d = valid ? (amax / 127.0f) : 0.0f;
+    const float inv_d = valid ? (127.0f / amax) : 0.0f;
+    for (int c = b; c < end; ++c) {
+      const float q = valid ? std::clamp(std::nearbyint(static_cast<float>(row[c]) * inv_d), -127.0f, 127.0f) : 0.0f;
+      row[c] = static_cast<double>(q) * static_cast<double>(d);
+    }
+  }
+}
+
+inline float quantize_e2m1_rn_host(float v) noexcept {
+  if (!std::isfinite(v)) return 0.0f;
+  const float sign = std::signbit(v) ? -1.0f : 1.0f;
+  const float a = std::fabs(v);
+  float q = 6.0f;
+  if (a <= 0.25f) q = 0.0f;
+  else if (a < 0.75f) q = 0.5f;
+  else if (a <= 1.25f) q = 1.0f;
+  else if (a < 1.75f) q = 1.5f;
+  else if (a <= 2.5f) q = 2.0f;
+  else if (a < 3.5f) q = 3.0f;
+  else if (a <= 5.0f) q = 4.0f;
+  return sign * q;
+}
+
+inline double decode_e2m1_host(std::uint8_t nib) noexcept {
+  static constexpr std::array<double, 16> k_lut = {
+      0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+  };
+  return k_lut[nib & 0x0Fu];
+}
+
+inline double decode_ue4m3_host(std::uint8_t u) noexcept {
+  const std::uint8_t v = static_cast<std::uint8_t>(u & 0x7Fu);
+  if (v == 0x7Fu) return 0.0;
+  const int exp = (v >> 3) & 0xF;
+  const int man = v & 0x7;
+  return (exp == 0) ? std::ldexp(static_cast<double>(man), -9)
+                    : std::ldexp(static_cast<double>(8 + man), exp - 10);
+}
+
+inline float quantize_ue4m3_rn_host(float x) noexcept {
+  if (!(x > 0.0f) || !std::isfinite(x)) return 0.0f;
+  constexpr float k_e4m3_max = 448.0f;
+  const float clamped = std::min(x, k_e4m3_max);
+  double best_dist = std::fabs(static_cast<double>(clamped));
+  double best_val = 0.0;
+  for (int u = 1; u <= 0x7E; ++u) {
+    const double val = decode_ue4m3_host(static_cast<std::uint8_t>(u));
+    const double d = std::fabs(static_cast<double>(clamped) - val);
+    if (d < best_dist || (d == best_dist && ((u & 1) == 0))) {
+      best_dist = d;
+      best_val = val;
+    }
+  }
+  return static_cast<float>(best_val);
+}
+
+inline void quantize_row_nvfp4_f64(double* row, int cols) {
+  constexpr float k_e2m1_max = 6.0f;
+  constexpr float k_e4m3_max = 448.0f;
+  constexpr float k_amax_floor = 1e-36f;
+  float row_amax = 0.0f;
+  for (int c = 0; c < cols; ++c) {
+    const float v = __bfloat162float(__float2bfloat16_rn(static_cast<float>(row[c])));
+    row[c] = static_cast<double>(v);
+    if (std::isfinite(v)) row_amax = std::max(row_amax, std::fabs(v));
+  }
+  const bool valid = std::isfinite(row_amax) && row_amax > k_amax_floor;
+  const float row_factor = valid ? std::max(row_amax * (1.0f / (k_e2m1_max * k_e4m3_max)), k_amax_floor) : 0.0f;
+  const float inv_row_factor = valid ? (1.0f / row_factor) : 0.0f;
+  for (int b = 0; b < cols; b += 16) {
+    float blk_amax = 0.0f;
+    for (int j = 0; j < 16; ++j) blk_amax = std::max(blk_amax, std::fabs(static_cast<float>(row[b + j])));
+    const float sc = quantize_ue4m3_rn_host((blk_amax * inv_row_factor) * (1.0f / k_e2m1_max));
+    const float denom = sc * row_factor;
+    const float inv_q = (sc > 0.0f && denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    for (int j = 0; j < 16; ++j) {
+      const float q = quantize_e2m1_rn_host(static_cast<float>(row[b + j]) * inv_q);
+      row[b + j] = static_cast<double>(q) * static_cast<double>(sc) * static_cast<double>(row_factor);
+    }
+  }
+}
+
+inline void quantize_row_mxfp4_f64(double* row, int cols) {
+  constexpr float k_inv_e2m1_max = 1.0f / 6.0f;
+  for (int b = 0; b < cols; b += 32) {
+    float amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+      const float v = __bfloat162float(__float2bfloat16_rn(static_cast<float>(row[b + j])));
+      row[b + j] = static_cast<double>(v);
+      if (std::isfinite(v)) amax = std::max(amax, std::fabs(v));
+    }
+    float scale = 1.0f;
+    float inv = 0.0f;
+    if (std::isfinite(amax) && amax > 0.0f) {
+      const float req = amax * k_inv_e2m1_max;
+      std::uint32_t u = 0;
+      std::memcpy(&u, &req, sizeof(u));
+      int e = static_cast<int>((u >> 23) & 0xFFu) - 127;
+      if ((u & 0x007FFFFFu) != 0u) ++e;
+      e = std::clamp(e, -126, 126);
+      scale = std::ldexp(1.0f, e);
+      inv = std::ldexp(1.0f, -e);
+    }
+    for (int j = 0; j < 32; ++j) {
+      const float q = quantize_e2m1_rn_host(static_cast<float>(row[b + j]) * inv);
+      row[b + j] = static_cast<double>(q) * static_cast<double>(scale);
+    }
+  }
+}
+
+inline void apply_act_quant_row_f64(double* row, int cols, ActQuantMode mode) {
+  switch (mode) {
+    case ActQuantMode::none: return;
+    case ActQuantMode::int8: quantize_row_i8_f64(row, cols); return;
+    case ActQuantMode::q8_32: quantize_row_q8_32_f64(row, cols); return;
+    case ActQuantMode::nvfp4: quantize_row_nvfp4_f64(row, cols); return;
+    case ActQuantMode::mxfp4: quantize_row_mxfp4_f64(row, cols); return;
+  }
+}
+
 inline std::vector<double> fp64_moe_oracle(
     const std::vector<__nv_bfloat16>& x, const std::vector<std::int32_t>& idx,
     const std::vector<float>& wts, int tokens, int hidden, int inter, int top_k,
     const std::vector<std::vector<double>>& w13_by_expert,
     const std::vector<std::vector<double>>& w2_by_expert, seppia::weights::GateUpLayout layout,
     int convrot_groupsize = 0, bool mutate_swap_gate_up = false, bool mutate_drop_u_plus_1 = false,
-    bool mutate_drop_clamp = false, bool quantize_act_i8 = false) {
+    bool mutate_drop_clamp = false, ActQuantMode up_act_quant = ActQuantMode::none,
+    ActQuantMode down_act_quant = ActQuantMode::none) {
   std::vector<double> x_in(sz(tokens, hidden));
   for (std::size_t i = 0; i < x.size(); ++i) x_in[i] = to_f64(x[i]);
   std::vector<double> x_use = x_in;
   if (convrot_groupsize == 256) {
     convrot256_f64(x_in.data(), x_use.data(), tokens, hidden);
   }
-  if (quantize_act_i8) {
-    for (int t = 0; t < tokens; ++t) quantize_row_i8_f64(x_use.data() + sz(t, hidden), hidden);
+  if (up_act_quant != ActQuantMode::none) {
+    for (int t = 0; t < tokens; ++t) apply_act_quant_row_f64(x_use.data() + sz(t, hidden), hidden, up_act_quant);
   }
 
   std::vector<double> out(sz(tokens, hidden), 0.0);
@@ -224,8 +359,8 @@ inline std::vector<double> fp64_moe_oracle(
         convrot256_f64(act.data(), act_rot.data(), 1, inter);
         act_ptr = act_rot.data();
       }
-      if (quantize_act_i8) {
-        quantize_row_i8_f64(act_ptr, inter);
+      if (down_act_quant != ActQuantMode::none) {
+        apply_act_quant_row_f64(act_ptr, inter, down_act_quant);
       }
       for (int h = 0; h < hidden; ++h) {
         const double* w2r = w2.data() + sz(h, inter);
@@ -236,6 +371,93 @@ inline std::vector<double> fp64_moe_oracle(
     }
   }
   return out;
+}
+
+struct StagedMoeErr {
+  double up_rel_l2 = 0.0;
+  double down_rel_l2 = 0.0;
+};
+
+inline StagedMoeErr fp64_moe_staged_oracle(
+    const std::vector<__nv_bfloat16>& x, const std::vector<__nv_bfloat16>& act_got,
+    const std::vector<__nv_bfloat16>& out_got, const std::vector<std::int32_t>& idx,
+    const std::vector<float>& wts, const std::vector<std::int32_t>& pair_token,
+    const std::vector<std::int32_t>& pair_dst, int tokens, int hidden, int inter, int top_k,
+    int unique_templates, const std::vector<std::vector<double>>& w13_tmpl,
+    const std::vector<std::vector<double>>& w2_tmpl, seppia::weights::GateUpLayout layout,
+    const std::vector<int>& sample_toks, ActQuantMode up_act_quant, ActQuantMode down_act_quant) {
+  std::vector<int> tok_to_slot(static_cast<std::size_t>(tokens), -1);
+  for (std::size_t i = 0; i < sample_toks.size(); ++i) {
+    tok_to_slot[static_cast<std::size_t>(sample_toks[i])] = static_cast<int>(i);
+  }
+  const int m_s = static_cast<int>(sample_toks.size());
+  std::vector<double> x_q(sz(m_s, hidden));
+  for (int i = 0; i < m_s; ++i) {
+    const int t = sample_toks[static_cast<std::size_t>(i)];
+    double* xr = x_q.data() + sz(i, hidden);
+    for (int c = 0; c < hidden; ++c) xr[c] = to_f64(x[sz(t, hidden) + static_cast<std::size_t>(c)]);
+    apply_act_quant_row_f64(xr, hidden, up_act_quant);
+  }
+
+  std::vector<double> out_ref(sz(m_s, hidden), 0.0);
+  std::vector<double> act_row(static_cast<std::size_t>(inter));
+  double up_num = 0.0;
+  double up_den = 0.0;
+  const int pairs = tokens * top_k;
+  for (int p = 0; p < pairs; ++p) {
+    const int t = pair_token[static_cast<std::size_t>(p)];
+    const int slot = tok_to_slot[static_cast<std::size_t>(t)];
+    if (slot < 0) continue;
+    const int dst = pair_dst[static_cast<std::size_t>(p)];
+    const int e = idx[static_cast<std::size_t>(dst)] % unique_templates;
+    const double wt = static_cast<double>(wts[static_cast<std::size_t>(dst)]);
+    const double* xt = x_q.data() + sz(slot, hidden);
+    const std::vector<double>& w13 = w13_tmpl[static_cast<std::size_t>(e)];
+    const std::vector<double>& w2 = w2_tmpl[static_cast<std::size_t>(e)];
+
+    const __nv_bfloat16* act_p = act_got.data() + sz(p, inter);
+    for (int i = 0; i < inter; ++i) {
+      const int g_row = (layout == seppia::weights::GateUpLayout::split) ? i : (2 * i);
+      const int u_row = (layout == seppia::weights::GateUpLayout::split) ? (inter + i) : (2 * i + 1);
+      const double* wg = w13.data() + sz(g_row, hidden);
+      const double* wu = w13.data() + sz(u_row, hidden);
+      double gv = 0.0;
+      double uv = 0.0;
+      for (int c = 0; c < hidden; ++c) {
+        gv += xt[c] * wg[c];
+        uv += xt[c] * wu[c];
+      }
+      const double av = fp64_swiglu7(gv, uv);
+      const double gv_got = to_f64(act_p[i]);
+      const double d = gv_got - av;
+      up_num += d * d;
+      up_den += av * av;
+      act_row[static_cast<std::size_t>(i)] = gv_got;
+    }
+
+    apply_act_quant_row_f64(act_row.data(), inter, down_act_quant);
+    double* yt = out_ref.data() + sz(slot, hidden);
+    for (int h = 0; h < hidden; ++h) {
+      const double* w2r = w2.data() + sz(h, inter);
+      double acc = 0.0;
+      for (int i = 0; i < inter; ++i) acc += act_row[static_cast<std::size_t>(i)] * w2r[i];
+      yt[h] += wt * acc;
+    }
+  }
+
+  double dn_num = 0.0;
+  double dn_den = 0.0;
+  for (int i = 0; i < m_s; ++i) {
+    const int t = sample_toks[static_cast<std::size_t>(i)];
+    const __nv_bfloat16* yg = out_got.data() + sz(t, hidden);
+    const double* yr = out_ref.data() + sz(i, hidden);
+    for (int h = 0; h < hidden; ++h) {
+      const double d = to_f64(yg[h]) - yr[h];
+      dn_num += d * d;
+      dn_den += yr[h] * yr[h];
+    }
+  }
+  return {std::sqrt(up_num / std::max(up_den, 1e-30)), std::sqrt(dn_num / std::max(dn_den, 1e-30))};
 }
 
 struct AsymW4A8Host {
