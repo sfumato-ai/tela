@@ -596,7 +596,8 @@ void test_moe_w3a8_oracle(const seppia::kernels::moe::LaunchConfig& moe_cfg, cud
 
     const std::vector<double> ref =
         fp64_moe_oracle(x_h, topk.idx, wts_f32, tokens, hidden, inter, top_k, w13_f64, w2_f64,
-                        seppia::weights::GateUpLayout::split, 256, false, false, false, true);
+                        seppia::weights::GateUpLayout::split, 256, false, false, false, ActQuantMode::int8,
+                        ActQuantMode::int8);
     const double cos = cosine_f64(got, ref);
     const double err = rel_l2_bf16(got, ref);
     require(err <= 6e-3 && cos >= 0.9999,

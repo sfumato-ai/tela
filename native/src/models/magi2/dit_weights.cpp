@@ -60,6 +60,8 @@ struct SliceCopy {
   Dtype src_dtype = Dtype::f32;
   int rows = 0;
   int cols = 0;
+  int interleave_inter = 0;
+  int interleave_row_bytes = 0;
   float scalar_f32 = 0.0f;
 };
 
@@ -207,18 +209,37 @@ void unswizzle_nvfp4_scales_128x4(const std::uint8_t* src, std::uint8_t* dst, in
   }
 }
 
+void interleave_gate_up_rows_u8_inplace(std::uint8_t* data, std::size_t total_bytes, int inter,
+                                        std::size_t row_bytes) {
+  const std::size_t rows_per_plane = checked::mul(std::size_t(inter), std::size_t(2));
+  const std::size_t plane_bytes = checked::mul(rows_per_plane, row_bytes);
+  TELA_CHECK(plane_bytes > 0 && (total_bytes % plane_bytes) == 0, "magi2 weights: NVFP4 gate_up plane mismatch");
+  const std::size_t planes = total_bytes / plane_bytes;
+  std::vector<std::uint8_t> tmp(plane_bytes);
+  for (std::size_t p = 0; p < planes; ++p) {
+    std::uint8_t* plane = data + p * plane_bytes;
+    for (int i = 0; i < inter; ++i) {
+      std::memcpy(tmp.data() + static_cast<std::size_t>(2 * i) * row_bytes,
+                  plane + static_cast<std::size_t>(i) * row_bytes, row_bytes);
+      std::memcpy(tmp.data() + static_cast<std::size_t>(2 * i + 1) * row_bytes,
+                  plane + static_cast<std::size_t>(inter + i) * row_bytes, row_bytes);
+    }
+    std::memcpy(plane, tmp.data(), plane_bytes);
+  }
+}
+
 void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst) {
   std::byte* dst = piece_dst + sc.dst_offset;
   switch (sc.op) {
     case CopyOp::raw:
       read_slice_bytes(sc, dst, sc.dst_bytes);
-      return;
+      break;
 
     case CopyOp::broadcast_f32: {
       auto* out = reinterpret_cast<float*>(dst);
       const std::size_t count = sc.dst_bytes / sizeof(float);
       std::fill(out, out + count, sc.scalar_f32);
-      return;
+      break;
     }
 
     case CopyOp::cast_to_f32: {
@@ -266,7 +287,7 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst) {
         const std::uint8_t b = bytes[i];
         bytes[i] = static_cast<std::uint8_t>((b >> 4) | (b << 4));
       }
-      return;
+      break;
     }
 
     case CopyOp::nvfp4_comfy_scales: {
@@ -280,8 +301,12 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst) {
       for (std::size_t p = 0; p < planes; ++p) {
         unswizzle_nvfp4_scales_128x4(tmp.data() + p * plane_bytes, out + p * plane_bytes, sc.rows, scale_cols);
       }
-      return;
+      break;
     }
+  }
+  if (sc.interleave_inter > 0) {
+    interleave_gate_up_rows_u8_inplace(reinterpret_cast<std::uint8_t*>(dst), sc.dst_bytes, sc.interleave_inter,
+                                       static_cast<std::size_t>(sc.interleave_row_bytes));
   }
 }
 
@@ -543,7 +568,7 @@ DenseSlot add_dense_st(const Safetensors& st, std::string_view stem, int rows, i
 }
 
 MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view stem, int head_idx, int total_heads,
-                                     int experts_per_head, int rows, int cols, PiecePlan& piece) {
+                                     int experts_per_head, int rows, int cols, bool is_gate_up, PiecePlan& piece) {
   const std::string base(stem);
   const int total_experts = total_heads * experts_per_head;
   const std::string trellis_key = base + ".trellis";
@@ -605,14 +630,24 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
 
     slot.format = sw::QuantFormat::nvfp4;
     slot.data_offset = bump_align(piece.bytes, qw_head_bytes);
-    piece.slices.push_back(make_st_slice(st, qw, qw_head_off, qw_head_bytes, CopyOp::raw, slot.data_offset,
-                                         qw_head_bytes));
+    SliceCopy qw_copy =
+        make_st_slice(st, qw, qw_head_off, qw_head_bytes, CopyOp::raw, slot.data_offset, qw_head_bytes);
+    if (is_gate_up) {
+      TELA_CHECK((rows % 2) == 0, "magi2 weights: NVFP4 gate_up rows must be even for " + pp);
+      qw_copy.interleave_inter = rows / 2;
+      qw_copy.interleave_row_bytes = cols / 2;
+    }
+    piece.slices.push_back(qw_copy);
     slot.scale_offset = bump_align(piece.bytes, sc_head_bytes);
     slot.has_scales = true;
     SliceCopy sc_copy =
         make_st_slice(st, sc, sc_head_off, sc_head_bytes, CopyOp::nvfp4_comfy_scales, slot.scale_offset, sc_head_bytes);
     sc_copy.rows = rows;
     sc_copy.cols = cols;
+    if (is_gate_up) {
+      sc_copy.interleave_inter = rows / 2;
+      sc_copy.interleave_row_bytes = cols / 16;
+    }
     piece.slices.push_back(sc_copy);
 
     const std::size_t factor_bytes = checked::mul(std::size_t(experts_per_head), sizeof(float));
@@ -783,9 +818,15 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
     const bool comfy_tiled = !native_layout && (rows % 128) == 0 && ((cols / 16) % 4) == 0;
     slot.format = sw::QuantFormat::nvfp4;
     slot.data_offset = bump_align(piece.bytes, w_head_bytes);
-    piece.slices.push_back(make_st_slice(st, w, w_head_off, w_head_bytes,
-                                         native_layout ? CopyOp::raw : CopyOp::nvfp4_comfy_codes, slot.data_offset,
-                                         w_head_bytes));
+    SliceCopy qw_copy = make_st_slice(st, w, w_head_off, w_head_bytes,
+                                      native_layout ? CopyOp::raw : CopyOp::nvfp4_comfy_codes, slot.data_offset,
+                                      w_head_bytes);
+    if (is_gate_up) {
+      TELA_CHECK((rows % 2) == 0, "magi2 weights: NVFP4 gate_up rows must be even for " + wkey);
+      qw_copy.interleave_inter = rows / 2;
+      qw_copy.interleave_row_bytes = cols / 2;
+    }
+    piece.slices.push_back(qw_copy);
 
     const std::size_t sc_head_bytes = sc.bytes / static_cast<std::size_t>(total_heads);
     const std::size_t sc_head_off = static_cast<std::size_t>(head_idx) * sc_head_bytes;
@@ -796,6 +837,10 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
                       slot.scale_offset, sc_head_bytes);
     sc_copy.rows = rows;
     sc_copy.cols = cols;
+    if (is_gate_up) {
+      sc_copy.interleave_inter = rows / 2;
+      sc_copy.interleave_row_bytes = cols / 16;
+    }
     piece.slices.push_back(sc_copy);
 
     const std::string sc2_key = base + ".weight_scale_2";
@@ -1022,7 +1067,8 @@ MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2,
     aq.seppia.w13_svh = w13.has_svh ? (w13_base + w13.svh_offset) : nullptr;
     aq.seppia.w13_format = w13.format;
     aq.seppia.w13_layout = sw::ExpertLayout::row_major;
-    aq.seppia.gate_up = sw::GateUpLayout::split;
+    aq.seppia.gate_up =
+        (w13.format == sw::QuantFormat::nvfp4) ? sw::GateUpLayout::interleaved : sw::GateUpLayout::split;
     aq.seppia.exl3_w13_bits = w13.exl3_bits;
     if (w13.format == sw::QuantFormat::exl3) {
       aq.seppia.exl3_codebook = static_cast<std::uint8_t>(sw::Exl3Codebook::mcg);
@@ -1064,7 +1110,7 @@ MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2,
 }
 
 struct Tier2PostOp {
-  enum class Kind : std::uint8_t { swap_nibbles, unswizzle_128x4 } kind = Kind::swap_nibbles;
+  enum class Kind : std::uint8_t { swap_nibbles, unswizzle_128x4, interleave_gate_up } kind = Kind::swap_nibbles;
   std::size_t dst_offset = 0;
   std::size_t bytes = 0;
   int planes = 0;
@@ -1087,14 +1133,24 @@ struct Tier2PostUpload final : RingPostUpload {
       TELA_CHECK(op.dst_offset <= slot_bytes && op.bytes <= slot_bytes - op.dst_offset,
                  "magi2 weights: post-upload op exceeds slot bounds");
       auto* dst = reinterpret_cast<std::uint8_t*>(slot_dev + op.dst_offset);
-      if (op.kind == Tier2PostOp::Kind::swap_nibbles) {
-        tela::magi2::ops::nvfp4_swap_nibbles_inplace(dst, op.bytes, copy_stream);
-      } else {
-        TELA_CHECK(scratch_dev != nullptr && op.bytes <= scratch_bytes,
-                   "magi2 weights: NVFP4 unswizzle exceeds post-upload scratch");
-        CUDA_CHECK(cudaMemcpyAsync(scratch_dev, dst, op.bytes, cudaMemcpyDeviceToDevice, copy_stream));
-        tela::magi2::ops::nvfp4_unswizzle_128x4(reinterpret_cast<const std::uint8_t*>(scratch_dev), dst, op.planes,
-                                                op.rows, op.scale_cols, copy_stream);
+      switch (op.kind) {
+        case Tier2PostOp::Kind::swap_nibbles:
+          tela::magi2::ops::nvfp4_swap_nibbles_inplace(dst, op.bytes, copy_stream);
+          break;
+        case Tier2PostOp::Kind::unswizzle_128x4:
+          TELA_CHECK(scratch_dev != nullptr && op.bytes <= scratch_bytes,
+                     "magi2 weights: NVFP4 unswizzle exceeds post-upload scratch");
+          CUDA_CHECK(cudaMemcpyAsync(scratch_dev, dst, op.bytes, cudaMemcpyDeviceToDevice, copy_stream));
+          tela::magi2::ops::nvfp4_unswizzle_128x4(reinterpret_cast<const std::uint8_t*>(scratch_dev), dst, op.planes,
+                                                  op.rows, op.scale_cols, copy_stream);
+          break;
+        case Tier2PostOp::Kind::interleave_gate_up:
+          TELA_CHECK(scratch_dev != nullptr && op.bytes <= scratch_bytes,
+                     "magi2 weights: NVFP4 gate_up interleave exceeds post-upload scratch");
+          CUDA_CHECK(cudaMemcpyAsync(scratch_dev, dst, op.bytes, cudaMemcpyDeviceToDevice, copy_stream));
+          tela::magi2::ops::interleave_gate_up_rows_u8(reinterpret_cast<const std::uint8_t*>(scratch_dev), dst,
+                                                       op.planes, op.rows, op.scale_cols, copy_stream);
+          break;
       }
     }
   }
@@ -1161,8 +1217,10 @@ void DitWeights::build_layout() {
   auto add_dense = [&](std::string_view stem, int rows, int cols, PiecePlan& piece) -> DenseSlot {
     return st ? add_dense_st(*st, stem, rows, cols, piece) : add_dense_gguf(*gguf, stem, rows, cols, piece);
   };
-  auto add_moe = [&](std::string_view stem, int head_idx, int rows, int cols, PiecePlan& piece) -> MoeMatrixSlot {
-    return st ? add_moe_head_matrix_st(*st, stem, head_idx, cfg_.moe_heads, cfg_.moe_experts, rows, cols, piece)
+  auto add_moe = [&](std::string_view stem, int head_idx, int rows, int cols, bool is_gate_up,
+                     PiecePlan& piece) -> MoeMatrixSlot {
+    return st ? add_moe_head_matrix_st(*st, stem, head_idx, cfg_.moe_heads, cfg_.moe_experts, rows, cols, is_gate_up,
+                                       piece)
               : add_moe_head_matrix_gguf(*gguf, stem, head_idx, cfg_.moe_heads, cfg_.moe_experts, rows, cols, piece);
   };
 
@@ -1276,9 +1334,9 @@ void DitWeights::build_layout() {
     lp.first_moe_piece = static_cast<int>(im.pieces.size());
 
     PiecePlan probe_w13{};
-    (void)add_moe(pfx + "mlp.moe_mlp.W_gate_up", 0, 2 * cfg_.expert_intermediate, cfg_.moe_d_head(), probe_w13);
+    (void)add_moe(pfx + "mlp.moe_mlp.W_gate_up", 0, 2 * cfg_.expert_intermediate, cfg_.moe_d_head(), true, probe_w13);
     PiecePlan probe_w2{};
-    (void)add_moe(pfx + "mlp.moe_mlp.W_down", 0, cfg_.moe_d_head(), cfg_.expert_intermediate, probe_w2);
+    (void)add_moe(pfx + "mlp.moe_mlp.W_down", 0, cfg_.moe_d_head(), cfg_.expert_intermediate, false, probe_w2);
     const std::size_t head_combined =
         checked::add(checked::round_up(probe_w13.bytes, k_align), checked::round_up(probe_w2.bytes, k_align));
     const bool split_head = (head_combined > opts_.piece_soft_cap_bytes);
@@ -1288,18 +1346,18 @@ void DitWeights::build_layout() {
       if (!split_head) {
         PiecePlan hp{};
         ll.moe_w13[static_cast<std::size_t>(h)] =
-            add_moe(pfx + "mlp.moe_mlp.W_gate_up", h, 2 * cfg_.expert_intermediate, cfg_.moe_d_head(), hp);
+            add_moe(pfx + "mlp.moe_mlp.W_gate_up", h, 2 * cfg_.expert_intermediate, cfg_.moe_d_head(), true, hp);
         ll.moe_w2[static_cast<std::size_t>(h)] =
-            add_moe(pfx + "mlp.moe_mlp.W_down", h, cfg_.moe_d_head(), cfg_.expert_intermediate, hp);
+            add_moe(pfx + "mlp.moe_mlp.W_down", h, cfg_.moe_d_head(), cfg_.expert_intermediate, false, hp);
         (void)push_piece(std::move(hp));
       } else {
         PiecePlan p13{};
         ll.moe_w13[static_cast<std::size_t>(h)] =
-            add_moe(pfx + "mlp.moe_mlp.W_gate_up", h, 2 * cfg_.expert_intermediate, cfg_.moe_d_head(), p13);
+            add_moe(pfx + "mlp.moe_mlp.W_gate_up", h, 2 * cfg_.expert_intermediate, cfg_.moe_d_head(), true, p13);
         (void)push_piece(std::move(p13));
         PiecePlan p2{};
         ll.moe_w2[static_cast<std::size_t>(h)] =
-            add_moe(pfx + "mlp.moe_mlp.W_down", h, cfg_.moe_d_head(), cfg_.expert_intermediate, p2);
+            add_moe(pfx + "mlp.moe_mlp.W_down", h, cfg_.moe_d_head(), cfg_.expert_intermediate, false, p2);
         (void)push_piece(std::move(p2));
       }
     }
@@ -1352,13 +1410,28 @@ std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx, int stream_idx) 
     }
   };
 
+  auto emit_interleave_if_needed = [&](const SliceCopy& sc) {
+    if (sc.interleave_inter <= 0) return;
+    const std::size_t plane_bytes =
+        checked::mul(checked::mul(std::size_t(sc.interleave_inter), std::size_t(2)),
+                     std::size_t(sc.interleave_row_bytes));
+    TELA_CHECK(plane_bytes > 0 && (sc.dst_bytes % plane_bytes) == 0,
+               "magi2 weights: Tier-2 NVFP4 gate_up plane mismatch");
+    const int planes = static_cast<int>(sc.dst_bytes / plane_bytes);
+    post_ops.push_back(Tier2PostOp{Tier2PostOp::Kind::interleave_gate_up, sc.dst_offset, sc.dst_bytes, planes,
+                                   sc.interleave_inter, sc.interleave_row_bytes});
+    post_upload_scratch_bytes_ = std::max(post_upload_scratch_bytes_, sc.dst_bytes);
+  };
+
   for (const SliceCopy& sc : pp.slices) {
     if (sc.dst_bytes == 0) continue;
     if (sc.op == CopyOp::raw) {
       emit_raw_copy(sc);
+      emit_interleave_if_needed(sc);
     } else if (sc.op == CopyOp::nvfp4_comfy_codes) {
       emit_raw_copy(sc);
       post_ops.push_back(Tier2PostOp{Tier2PostOp::Kind::swap_nibbles, sc.dst_offset, sc.dst_bytes, 0, 0, 0});
+      emit_interleave_if_needed(sc);
     } else if (sc.op == CopyOp::nvfp4_comfy_scales) {
       emit_raw_copy(sc);
       const int scale_cols = sc.cols / 16;
@@ -1369,6 +1442,7 @@ std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx, int stream_idx) 
       post_ops.push_back(
           Tier2PostOp{Tier2PostOp::Kind::unswizzle_128x4, sc.dst_offset, sc.dst_bytes, planes, sc.rows, scale_cols});
       post_upload_scratch_bytes_ = std::max(post_upload_scratch_bytes_, sc.dst_bytes);
+      emit_interleave_if_needed(sc);
     } else {
       std::vector<std::byte> converted(sc.dst_bytes);
       SliceCopy local = sc;

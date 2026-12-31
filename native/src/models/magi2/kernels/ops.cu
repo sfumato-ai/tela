@@ -910,6 +910,24 @@ nvfp4_unswizzle_128x4_kernel(const std::uint32_t* __restrict__ src32, std::uint3
   dst32[dst_idx] = src32[g];
 }
 
+template <class VecT>
+__global__ void __launch_bounds__(k_block)
+interleave_gate_up_rows_kernel(const VecT* __restrict__ src, VecT* __restrict__ dst, int planes, int inter,
+                               int row_vecs) {
+  const std::size_t rows_per_plane = std::size_t(inter) * 2u;
+  const std::size_t vecs_per_plane = rows_per_plane * std::size_t(row_vecs);
+  const std::size_t total = std::size_t(planes) * vecs_per_plane;
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (idx >= total) return;
+
+  const std::size_t plane = idx / vecs_per_plane;
+  const std::size_t rem = idx - plane * vecs_per_plane;
+  const int dst_row = static_cast<int>(rem / std::size_t(row_vecs));
+  const std::size_t vec_col = rem - std::size_t(dst_row) * std::size_t(row_vecs);
+  const int src_row = (dst_row & 1) ? (inter + (dst_row >> 1)) : (dst_row >> 1);
+  dst[idx] = src[plane * vecs_per_plane + std::size_t(src_row) * std::size_t(row_vecs) + vec_col];
+}
+
 template <bool kRmsNorm>
 void launch_skinny_proj(const __nv_bfloat16* x, const float* weight, const float* bias, float* out, int rows, int cols,
                         int out_cols, float eps, const char* name, cudaStream_t stream) {
@@ -1364,6 +1382,33 @@ void check_all_finite_bf16(const __nv_bfloat16* x, std::size_t elems, std::int32
   const unsigned int grid = static_cast<unsigned int>(std::min<std::size_t>(blocks_for(elems, k_block), 4096u));
   check_all_finite_bf16_kernel<<<grid, k_block, 0, stream>>>(reinterpret_cast<const std::uint16_t*>(x), elems,
                                                              bad_flag_dev);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void interleave_gate_up_rows_u8(const std::uint8_t* src, std::uint8_t* dst, int planes, int inter, int row_bytes,
+                                cudaStream_t stream) {
+  if (planes == 0) return;
+  TELA_CHECK(src != nullptr && dst != nullptr, "magi2::ops::interleave_gate_up_rows_u8: null pointer");
+  TELA_CHECK(planes > 0 && inter > 0 && row_bytes > 0, "magi2::ops::interleave_gate_up_rows_u8: invalid dimensions");
+  const std::size_t total_bytes =
+      std::size_t(planes) * std::size_t(inter) * 2u * std::size_t(row_bytes);
+  TELA_CHECK(!overlaps(src, total_bytes, dst, total_bytes),
+             "magi2::ops::interleave_gate_up_rows_u8: src overlaps dst");
+  if (is_aligned16(src) && is_aligned16(dst) && (row_bytes & 15) == 0) {
+    const int row_vecs = row_bytes >> 4;
+    const std::size_t total_vecs = total_bytes >> 4;
+    interleave_gate_up_rows_kernel<uint4><<<blocks_for(total_vecs, k_block), k_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(src), reinterpret_cast<uint4*>(dst), planes, inter, row_vecs);
+  } else if ((reinterpret_cast<std::uintptr_t>(src) & 3u) == 0u &&
+             (reinterpret_cast<std::uintptr_t>(dst) & 3u) == 0u && (row_bytes & 3) == 0) {
+    const int row_vecs = row_bytes >> 2;
+    const std::size_t total_vecs = total_bytes >> 2;
+    interleave_gate_up_rows_kernel<std::uint32_t><<<blocks_for(total_vecs, k_block), k_block, 0, stream>>>(
+        reinterpret_cast<const std::uint32_t*>(src), reinterpret_cast<std::uint32_t*>(dst), planes, inter, row_vecs);
+  } else {
+    interleave_gate_up_rows_kernel<std::uint8_t><<<blocks_for(total_bytes, k_block), k_block, 0, stream>>>(
+        src, dst, planes, inter, row_bytes);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
