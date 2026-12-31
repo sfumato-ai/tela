@@ -910,6 +910,57 @@ nvfp4_unswizzle_128x4_kernel(const std::uint32_t* __restrict__ src32, std::uint3
   dst32[dst_idx] = src32[g];
 }
 
+__device__ __forceinline__ std::uint32_t f32_to_u8_rgb(float x) {
+  const float u = fminf(fmaxf(x * 0.5f + 0.5f, 0.0f), 1.0f);
+  return static_cast<std::uint32_t>(static_cast<int>(roundf(u * 255.0f)));
+}
+
+__global__ void __launch_bounds__(k_block)
+f32_tchw_to_u8_thwc_vec4_kernel(const float* __restrict__ src_tchw, std::uint32_t* __restrict__ dst_thwc32, int frames,
+                                std::size_t hw_vec4) {
+  const std::size_t q = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (q >= hw_vec4) return;
+  const auto* src4 = reinterpret_cast<const float4*>(src_tchw);
+  for (int f = static_cast<int>(blockIdx.y); f < frames; f += static_cast<int>(gridDim.y)) {
+    const std::size_t src_base = std::size_t(f) * std::size_t(3) * hw_vec4;
+    const float4 r = src4[src_base + q];
+    const float4 g = src4[src_base + hw_vec4 + q];
+    const float4 b = src4[src_base + std::size_t(2) * hw_vec4 + q];
+
+    const std::uint32_t r0 = f32_to_u8_rgb(r.x);
+    const std::uint32_t g0 = f32_to_u8_rgb(g.x);
+    const std::uint32_t b0 = f32_to_u8_rgb(b.x);
+    const std::uint32_t r1 = f32_to_u8_rgb(r.y);
+    const std::uint32_t g1 = f32_to_u8_rgb(g.y);
+    const std::uint32_t b1 = f32_to_u8_rgb(b.y);
+    const std::uint32_t r2 = f32_to_u8_rgb(r.z);
+    const std::uint32_t g2 = f32_to_u8_rgb(g.z);
+    const std::uint32_t b2 = f32_to_u8_rgb(b.z);
+    const std::uint32_t r3 = f32_to_u8_rgb(r.w);
+    const std::uint32_t g3 = f32_to_u8_rgb(g.w);
+    const std::uint32_t b3 = f32_to_u8_rgb(b.w);
+
+    const std::size_t dst_base = (std::size_t(f) * hw_vec4 + q) * std::size_t(3);
+    dst_thwc32[dst_base + 0u] = r0 | (g0 << 8) | (b0 << 16) | (r1 << 24);
+    dst_thwc32[dst_base + 1u] = g1 | (b1 << 8) | (r2 << 16) | (g2 << 24);
+    dst_thwc32[dst_base + 2u] = b2 | (r3 << 8) | (g3 << 16) | (b3 << 24);
+  }
+}
+
+__global__ void __launch_bounds__(k_block)
+f32_tchw_to_u8_thwc_scalar_kernel(const float* __restrict__ src_tchw, std::uint8_t* __restrict__ dst_thwc, int frames,
+                                  std::size_t hw) {
+  const std::size_t p = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (p >= hw) return;
+  for (int f = static_cast<int>(blockIdx.y); f < frames; f += static_cast<int>(gridDim.y)) {
+    const std::size_t src_base = std::size_t(f) * std::size_t(3) * hw + p;
+    const std::size_t dst_base = (std::size_t(f) * hw + p) * std::size_t(3);
+    dst_thwc[dst_base + 0u] = static_cast<std::uint8_t>(f32_to_u8_rgb(src_tchw[src_base]));
+    dst_thwc[dst_base + 1u] = static_cast<std::uint8_t>(f32_to_u8_rgb(src_tchw[src_base + hw]));
+    dst_thwc[dst_base + 2u] = static_cast<std::uint8_t>(f32_to_u8_rgb(src_tchw[src_base + std::size_t(2) * hw]));
+  }
+}
+
 template <bool kRmsNorm>
 void launch_skinny_proj(const __nv_bfloat16* x, const float* weight, const float* bias, float* out, int rows, int cols,
                         int out_cols, float eps, const char* name, cudaStream_t stream) {
@@ -1342,6 +1393,30 @@ void nvfp4_unswizzle_128x4(const std::uint8_t* src, std::uint8_t* dst, int plane
   const std::size_t total_groups = std::size_t(planes) * std::size_t(r_tiles) * std::size_t(c_tiles) * 128u;
   nvfp4_unswizzle_128x4_kernel<<<blocks_for(total_groups, k_block), k_block, 0, stream>>>(
       reinterpret_cast<const std::uint32_t*>(src), reinterpret_cast<std::uint32_t*>(dst), planes, r_tiles, c_tiles);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void f32_tchw_to_u8_thwc(const float* src_tchw, std::uint8_t* dst_thwc, int frames, int height, int width,
+                         cudaStream_t stream) {
+  if (frames == 0) return;
+  TELA_CHECK(src_tchw != nullptr && dst_thwc != nullptr, "magi2::ops::f32_tchw_to_u8_thwc: null pointer");
+  TELA_CHECK(frames > 0 && height > 0 && width > 0, "magi2::ops::f32_tchw_to_u8_thwc: invalid dimensions");
+  const std::size_t hw = std::size_t(height) * std::size_t(width);
+  const std::size_t total_scalars = std::size_t(frames) * std::size_t(3) * hw;
+  const std::size_t src_bytes = total_scalars * sizeof(float);
+  const std::size_t dst_bytes = total_scalars * sizeof(std::uint8_t);
+  TELA_CHECK(!overlaps(dst_thwc, dst_bytes, src_tchw, src_bytes),
+             "magi2::ops::f32_tchw_to_u8_thwc: src and dst overlap");
+  const unsigned gy = static_cast<unsigned>(std::min(frames, 65535));
+  if ((hw & 3u) == 0u && is_aligned16(src_tchw) && (reinterpret_cast<std::uintptr_t>(dst_thwc) & 3u) == 0u) {
+    const std::size_t hw_vec4 = hw >> 2;
+    const dim3 grid(blocks_for(hw_vec4, k_block), gy, 1u);
+    f32_tchw_to_u8_thwc_vec4_kernel<<<grid, k_block, 0, stream>>>(src_tchw, reinterpret_cast<std::uint32_t*>(dst_thwc),
+                                                                  frames, hw_vec4);
+  } else {
+    const dim3 grid(blocks_for(hw, k_block), gy, 1u);
+    f32_tchw_to_u8_thwc_scalar_kernel<<<grid, k_block, 0, stream>>>(src_tchw, dst_thwc, frames, hw);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
