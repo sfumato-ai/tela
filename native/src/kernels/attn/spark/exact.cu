@@ -189,17 +189,18 @@ __device__ __forceinline__ void tile_qk_summary_scores(uint32_t sk_base, const u
                                                        float (&p)[k_score_tiles][4], float (&bmax)[2], bool (&has)[2]) {
   const int qd = lane & 3, r = lane & 7, col = lane >> 3;
   const uint32_t ss_lane = ss_base + uint32_t(qd * 16);
-  uint32_t b[2][4];
-  ptx::ldsm4(b[0], sk_base + ptx::swizzle_xor8(r, col, k_row));
+  const uint32_t k_lo = sk_base + ptx::swizzle_xor8(r, col, k_row);
+  const uint32_t k_hi = k_lo ^ 64u;
+  uint32_t b[4];
 #pragma unroll
   for (int nt = 0; nt < k_score_tiles; ++nt) {
     std::int32_t s_acc[4] = {0, 0, 0, 0};
-    ptx::ldsm4(b[1], sk_base + ptx::swizzle_xor8(nt * 8 + r, 4 + col, k_row));
-    ptx::mma_s8_sat(s_acc, qa[0], b[0][0], b[0][1]);
-    ptx::mma_s8_sat(s_acc, qa[1], b[0][2], b[0][3]);
-    if (nt + 1 < k_score_tiles) ptx::ldsm4(b[0], sk_base + ptx::swizzle_xor8((nt + 1) * 8 + r, col, k_row));
-    ptx::mma_s8_sat(s_acc, qa[2], b[1][0], b[1][1]);
-    ptx::mma_s8_sat(s_acc, qa[3], b[1][2], b[1][3]);
+    ptx::ldsm4(b, k_lo + uint32_t(nt * 1024));
+    ptx::mma_s8_sat(s_acc, qa[0], b[0], b[1]);
+    ptx::mma_s8_sat(s_acc, qa[1], b[2], b[3]);
+    ptx::ldsm4(b, k_hi + uint32_t(nt * 1024));
+    ptx::mma_s8_sat(s_acc, qa[2], b[0], b[1]);
+    ptx::mma_s8_sat(s_acc, qa[3], b[2], b[3]);
     const int c0 = nt * 8 + qd * 2;
     float4 kb4;
     asm("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
@@ -285,7 +286,7 @@ __device__ __forceinline__ void tile_softmax_pv_fp8(const float (&p)[k_score_til
   }
 
   const uint32_t v0 = sv_base + ptx::swizzle64(lane & 7, lane >> 3);
-  uint32_t b0[4], b1[4];
+  uint32_t b0[4];
   ptx::ldsm4(b0, v0);
 
   uint32_t pa1[4];
@@ -296,24 +297,39 @@ __device__ __forceinline__ void tile_softmax_pv_fp8(const float (&p)[k_score_til
 
   // 1-tile FP16 partial (max 64 * 2^8 * 0.98 = 16,056 < 65,504) flushed directly into FP32 o_acc:
   // frees the 32-register o_chunk[16][2] array so full FP32 o_acc fits at 3 CTAs/SM with 0 spills.
+  if constexpr (is_guarded) {
 #pragma unroll
-  for (int np = 0; np < out_tiles / 2; ++np) {
-    const int nt0 = 2 * np, nt1 = nt0 + 1;
-    ptx::ldsm4(b1, v0 + uint32_t(nt1 * 8 * tile));
-    uint32_t c0[2] = {0u, 0u}, c1[2] = {0u, 0u};
-    ptx::mma_e4m3_f16(c0, pa0, b0[0], b0[1]);
-    ptx::mma_e4m3_f16(c1, pa0, b1[0], b1[1]);
-    ptx::mma_e4m3_f16(c0, pa1, b0[2], b0[3]);
-    if (np + 1 < out_tiles / 2) ptx::ldsm4(b0, v0 + uint32_t((nt0 + 2) * 8 * tile));
-    ptx::mma_e4m3_f16(c1, pa1, b1[2], b1[3]);
-    const float2 h00 = __half22float2(*reinterpret_cast<const __half2*>(&c0[0]));
-    const float2 h01 = __half22float2(*reinterpret_cast<const __half2*>(&c0[1]));
-    o_acc[nt0][0] += h00.x, o_acc[nt0][1] += h00.y;
-    o_acc[nt0][2] += h01.x, o_acc[nt0][3] += h01.y;
-    const float2 h10 = __half22float2(*reinterpret_cast<const __half2*>(&c1[0]));
-    const float2 h11 = __half22float2(*reinterpret_cast<const __half2*>(&c1[1]));
-    o_acc[nt1][0] += h10.x, o_acc[nt1][1] += h10.y;
-    o_acc[nt1][2] += h11.x, o_acc[nt1][3] += h11.y;
+    for (int nt = 0; nt < out_tiles; ++nt) {
+      if (nt > 0) ptx::ldsm4(b0, v0 + uint32_t(nt * 8 * tile));
+      uint32_t c[2] = {0u, 0u};
+      ptx::mma_e4m3_f16(c, pa0, b0[0], b0[1]);
+      ptx::mma_e4m3_f16(c, pa1, b0[2], b0[3]);
+      const float2 h0 = __half22float2(*reinterpret_cast<const __half2*>(&c[0]));
+      const float2 h1 = __half22float2(*reinterpret_cast<const __half2*>(&c[1]));
+      o_acc[nt][0] += h0.x, o_acc[nt][1] += h0.y;
+      o_acc[nt][2] += h1.x, o_acc[nt][3] += h1.y;
+    }
+  } else {
+    uint32_t b1[4];
+#pragma unroll
+    for (int np = 0; np < out_tiles / 2; ++np) {
+      const int nt0 = 2 * np, nt1 = nt0 + 1;
+      ptx::ldsm4(b1, v0 + uint32_t(nt1 * 8 * tile));
+      uint32_t c0[2] = {0u, 0u}, c1[2] = {0u, 0u};
+      ptx::mma_e4m3_f16(c0, pa0, b0[0], b0[1]);
+      ptx::mma_e4m3_f16(c1, pa0, b1[0], b1[1]);
+      ptx::mma_e4m3_f16(c0, pa1, b0[2], b0[3]);
+      if (np + 1 < out_tiles / 2) ptx::ldsm4(b0, v0 + uint32_t((nt0 + 2) * 8 * tile));
+      ptx::mma_e4m3_f16(c1, pa1, b1[2], b1[3]);
+      const float2 h00 = __half22float2(*reinterpret_cast<const __half2*>(&c0[0]));
+      const float2 h01 = __half22float2(*reinterpret_cast<const __half2*>(&c0[1]));
+      o_acc[nt0][0] += h00.x, o_acc[nt0][1] += h00.y;
+      o_acc[nt0][2] += h01.x, o_acc[nt0][3] += h01.y;
+      const float2 h10 = __half22float2(*reinterpret_cast<const __half2*>(&c1[0]));
+      const float2 h11 = __half22float2(*reinterpret_cast<const __half2*>(&c1[1]));
+      o_acc[nt1][0] += h10.x, o_acc[nt1][1] += h10.y;
+      o_acc[nt1][2] += h11.x, o_acc[nt1][3] += h11.y;
+    }
   }
 }
 
@@ -795,7 +811,7 @@ __global__ void __launch_bounds__(threads, 3) exact_sparse_fp8_kernel(const Exac
   constexpr int v_off_smem = 2 * tile_bytes;
   constexpr int ss_off = 3 * tile_bytes;
   __shared__ __align__(128) unsigned char smem[ss_off + 2 * tile * 8];
-  const uint32_t base = ptx::to_smem(smem);
+  uint32_t base = ptx::to_smem(smem);
   uint32_t qa[k_chunks][4];
   float qsc[2];
   load_q_frags(pm, meta[1], meta[0] * tile + (tid >> 5) * 16 + (lane >> 2), lane, qa, qsc);
@@ -820,7 +836,7 @@ __global__ void __launch_bounds__(threads, 3) exact_sparse_fp8_kernel(const Exac
   };
 
   {
-    int cur_key = (meta[3] > 0) ? int(pm.keys[s_ptrs[0] * pm.tiles]) : 0;
+    int cur_key = meta[3] > 0 ? int(pm.keys[s_ptrs[0] * pm.tiles]) : 0;
     if (meta[3] > 0) {
       const std::size_t bk = s_ptrs[1] + cur_key;
       copy_k(pm.k + bk * tile_bytes, pm.k_scale + bk * tile, 0);
@@ -855,56 +871,51 @@ __global__ void __launch_bounds__(threads, 3) exact_sparse_fp8_kernel(const Exac
     __syncthreads();
   }
 
+  // Prevent LICM from hoisting summary-loop SMEM addresses across the routed loop.
+  asm volatile("" : "+r"(base));
+
   {
-    __shared__ int s_sum[3];
+    __shared__ int s_g;
     auto sum_bits = [&]() { return pm.unrouted + s_ptrs[0] * ((pm.tiles + 31) >> 5); };
     auto sum_groups = [&]() { return (pm.tiles + tile - 1) / tile; };
-    auto copy_sum_k = [&](int g, int buf) {
-      const std::size_t g_off = std::size_t(meta[2]) * pm.padded + std::size_t(g) * tile;
-      copy_k(pm.summary_k + g_off * head_dim, pm.summary_scale + g_off, buf);
-    };
-    auto copy_sum_v = [&](int g) {
-      const std::size_t sv_off = (std::size_t(meta[2]) * (pm.padded / tile) + g) * tile_bytes;
-      copy_v(pm.summary_v + sv_off);
-    };
     {
       const int g0 = next_summary_group(sum_bits(), 0, sum_groups(), pm.tiles, lane);
-      if (tid == 0) s_sum[0] = g0, s_sum[2] = 0;
-      if (g0 < sum_groups()) copy_sum_k(g0, 0);
-      commit_copies();
+      if (tid == 0) s_g = g0;
     }
     __syncthreads();
 #pragma unroll 1
-    while (s_sum[0] < sum_groups()) {
-      const int g_cur = s_sum[0];
-      const int cur = s_sum[2];
-      const int n_group = next_summary_group(sum_bits(), g_cur + 1, sum_groups(), pm.tiles, lane);
+    while (s_g < sum_groups()) {
+      {
+        const int g_cur = s_g;
+        const std::size_t g_off = std::size_t(meta[2]) * pm.padded + std::size_t(g_cur) * tile;
+        const std::size_t sv_off = (std::size_t(meta[2]) * (pm.padded / tile) + g_cur) * tile_bytes;
+        copy_k(pm.summary_k + g_off * head_dim, pm.summary_scale + g_off, 0);
+        copy_v(pm.summary_v + sv_off);
+        commit_copies();
+      }
       wait_copies<0>();
       __syncthreads();
-      if (tid == 0) s_sum[1] = n_group;
-      copy_sum_v(g_cur);
-      commit_copies();
-      if (n_group < sum_groups()) copy_sum_k(n_group, cur ^ 1);
-      commit_copies();
-      const std::uint32_t* mb = sum_bits();
-      const int sum_base = g_cur * tile, word = g_cur * 2;
-      const std::uint32_t bits0 = __shfl_sync(0xffffffffu, lane == 0 ? mb[word] : 0u, 0);
-      const std::uint32_t bits1 =
-          __shfl_sync(0xffffffffu, (lane == 0 && sum_base + 32 < pm.tiles) ? mb[word + 1] : 0u, 0);
-      const uint32_t sk_base = base + (cur << 13);
-      const uint32_t ss_base = base + ss_off + (cur << 9);
       float p[k_score_tiles][4];
-      float bmax[2] = {k_neg, k_neg}, sum0[2] = {0.f, 0.f};
-      uint32_t pa0[4] = {0u, 0u, 0u, 0u};
+      float bmax[2] = {k_neg, k_neg};
       bool has[2] = {false, false};
-      tile_qk_summary_scores(sk_base, qa, ss_base, qsc, lane, sum_base, pm.tiles, bits0, bits1, p, bmax, has);
-      wait_copies<1>();
-      __syncthreads();
+      {
+        const int g_cur = s_g;
+        const std::uint32_t* mb = sum_bits();
+        const int sum_base = g_cur * tile, word = g_cur * 2;
+        const std::uint32_t bits0 = __shfl_sync(0xffffffffu, lane == 0 ? mb[word] : 0u, 0);
+        const std::uint32_t bits1 =
+            __shfl_sync(0xffffffffu, (lane == 0 && sum_base + 32 < pm.tiles) ? mb[word + 1] : 0u, 0);
+        tile_qk_summary_scores(base, qa, base + ss_off, qsc, lane, sum_base, pm.tiles, bits0, bits1, p, bmax, has);
+      }
+      float sum0[2];
+      uint32_t pa0[4];
       tile_softmax_pv_fp8<true, false>(p, bmax, has, base + v_off_smem, lane, pm.pv_tau, m_r, l_r, o_acc, pa0, sum0);
-      if (tid == 0) s_sum[0] = s_sum[1], s_sum[2] = cur ^ 1;
+      {
+        const int gn = next_summary_group(sum_bits(), s_g + 1, sum_groups(), pm.tiles, lane);
+        if (tid == 0) s_g = gn;
+      }
       __syncthreads();
     }
-    wait_copies<0>();
   }
   tela::kernels::pdl_launch_dependents();
   store_epilogue<true>(pm, meta[1], meta[2], meta[0] * tile + (tid >> 5) * 16 + (lane >> 2), lane, m_r, l_r, o_acc);

@@ -273,16 +273,14 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
   __syncthreads();
   tela::kernels::pdl_wait();
 
-  const std::size_t bh_tiles = std::size_t(bh) * bufs.num_tiles;
-  const std::size_t bh_rows = std::size_t(bh) * bufs.s_pad;
-
   const int n_tiles = bufs.num_tiles;
   const std::uint32_t cp_off0 = ptx::swizzle64(tid >> 2, tid & 3);
   auto load_stage = [&](int step, int stage) {
     const int tile_idx = n_tiles - 1 - step;
+    const std::size_t bh_idx = std::size_t(int(gridDim.y) - 1 - int(blockIdx.y));
     const std::uint32_t k_base = smem_base + stage * 2 * kTileBytes;
     const std::uint32_t v_base = k_base + kTileBytes;
-    const std::size_t tile_off = (bh_rows + std::size_t(tile_idx) * k_attn_tile) * k_dec_head_dim;
+    const std::size_t tile_off = (bh_idx * bufs.s_pad + std::size_t(tile_idx) * k_attn_tile) * k_dec_head_dim;
     const std::int8_t* kp = bufs.k_i8 + tile_off;
     const std::uint8_t* vp = bufs.vt_q + tile_off;
     ptx::cp_async16(k_base + cp_off0, kp + tid * 16);
@@ -293,7 +291,7 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
       ptx::cp_async16(v_base + cp_off1, vp + (tid + 128) * 16);
     } else {
       if (tid < k_dec_head_dim)
-        vs_smem[stage * k_dec_head_dim + tid] = bufs.v_scale[(bh_tiles + tile_idx) * k_dec_head_dim + tid];
+        vs_smem[stage * k_dec_head_dim + tid] = bufs.v_scale[(bh_idx * n_tiles + tile_idx) * k_dec_head_dim + tid];
     }
     ptx::cp_commit();
   };
@@ -320,16 +318,17 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
     if constexpr (kStages != 2) next_stage = (next_stage + 1 == kStages) ? 0 : (next_stage + 1);
 
     const int t = n_tiles - 1 - step;
+    const std::size_t bh_tile_idx = std::size_t(int(gridDim.y) - 1 - int(blockIdx.y)) * n_tiles + t;
     const std::uint32_t k_smem = smem_base + cur_stage * 2 * kTileBytes;
     const std::uint32_t v_smem = k_smem + kTileBytes;
     float k_sc = 0.f;
     [[maybe_unused]] float v_sc = 0.f;
     if constexpr (IsFp8) {
-      const float2 kv_sc = reinterpret_cast<const float2*>(bufs.k_scale)[bh_tiles + t];
+      const float2 kv_sc = reinterpret_cast<const float2*>(bufs.k_scale)[bh_tile_idx];
       k_sc = kv_sc.x;
       v_sc = kv_sc.y;
     } else {
-      k_sc = bufs.k_scale[bh_tiles + t];
+      k_sc = bufs.k_scale[bh_tile_idx];
     }
     const float sc0 = q_sc0 * k_sc, sc1 = q_sc1 * k_sc;
     const float b0 = -k_i2f_bias * sc0, b1 = -k_i2f_bias * sc1;
