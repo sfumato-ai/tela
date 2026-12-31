@@ -1,19 +1,49 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/cuda_raii.h"
 #include "engine/media.h"
 #include "models/magi2/config.h"
 #include "models/magi2/options.h"
 #include "models/magi2/schedule.h"
+#include "models/qwen35/qwen35.h"
 #include "tela/engine.h"
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
 
 namespace tela::models::magi2 {
+
+inline void ensure_arena(Arena& arena, std::size_t bytes) {
+  if (arena.capacity() < bytes) arena.resize(bytes);
+}
+
+template <class Codec>
+struct CodecCleanup {
+  Codec* codec = nullptr;
+  Arena* arena = nullptr;
+  cudaStream_t stream = nullptr;
+  ~CodecCleanup() noexcept {
+    if (stream != nullptr) gpu::drain_teardown(stream);
+    if (codec != nullptr) {
+      try { codec->free_vram(stream); } catch (...) {}
+    }
+    if (arena != nullptr) arena->release();
+  }
+};
+
+struct TextEvictGuard {
+  qwen35::Encoder* enc = nullptr;
+  ~TextEvictGuard() noexcept {
+    if (enc != nullptr) {
+      try { enc->evict(); } catch (...) {}
+    }
+  }
+};
 
 struct CondVideoRequest {
   const FamilyExtras* extras = nullptr;

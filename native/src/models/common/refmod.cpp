@@ -123,6 +123,26 @@ void validate_item_geometry(const Item& item, std::string_view who) {
   if (item.latent.size() != want) fail(std::string(who) + ": visual latent float count mismatch");
 }
 
+void validate_vision_timestamps(Kind kind, int vision_rows, std::span<const float> timestamps, std::string_view who) {
+  if (timestamps.empty()) return;
+  if (kind == Kind::image) {
+    fail(std::string(who) + ": vision_timestamps must be empty for image items", "vision_timestamps");
+  }
+  if (kind == Kind::video) {
+    if (timestamps.size() > static_cast<std::size_t>(vision_rows) ||
+        (vision_rows % static_cast<int>(timestamps.size())) != 0) {
+      fail(std::string(who) + ": video vision_rows (" + std::to_string(vision_rows) +
+               ") must be a positive multiple of vision_timestamps count (" + std::to_string(timestamps.size()) + ")",
+           "vision_timestamps");
+    }
+  }
+  for (float ts : timestamps) {
+    if (!std::isfinite(ts) || ts < 0.0f) {
+      fail(std::string(who) + ": vision_timestamps must be finite and >= 0", "vision_timestamps");
+    }
+  }
+}
+
 void validate_item_schema(const Item& item, const Schema& schema, std::string_view who) {
   const std::string want_family = normalize_family(schema.family);
   if (!item.family.empty() && normalize_family(item.family) != want_family) {
@@ -154,7 +174,8 @@ void validate_item_schema(const Item& item, const Schema& schema, std::string_vi
                std::to_string(schema.default_sample_rate),
            "sample_rate");
     }
-    if (!item.vision_tokens.empty() || item.vision_rows != 0 || item.vision_dim != 0 || !item.vision_encoder_id.empty()) {
+    if (!item.vision_tokens.empty() || item.vision_rows != 0 || item.vision_dim != 0 || item.vision_grid_h != 0 ||
+        item.vision_grid_w != 0 || !item.vision_timestamps.empty() || !item.vision_encoder_id.empty()) {
       fail(std::string(who) + ": audio RefMod must not contain vision_tokens", "vision_tokens");
     }
   } else {
@@ -168,8 +189,9 @@ void validate_item_schema(const Item& item, const Schema& schema, std::string_vi
                std::to_string(schema.spatial_patch),
            "spatial_patch");
     }
-    const bool has_any_vision =
-        !item.vision_tokens.empty() || item.vision_rows != 0 || item.vision_dim != 0 || !item.vision_encoder_id.empty();
+    const bool has_any_vision = !item.vision_tokens.empty() || item.vision_rows != 0 || item.vision_dim != 0 ||
+                                item.vision_grid_h != 0 || item.vision_grid_w != 0 || !item.vision_timestamps.empty() ||
+                                !item.vision_encoder_id.empty();
     if (schema.requires_vision_tokens && item.vision_tokens.empty()) {
       fail(std::string(who) + ": missing mandatory vision_tokens for family '" + want_family + "'", "vision_tokens");
     }
@@ -183,6 +205,10 @@ void validate_item_schema(const Item& item, const Schema& schema, std::string_vi
         fail(std::string(who) + ": vision_tokens element count does not match vision_rows * vision_dim",
              "vision_tokens");
       }
+      if (item.vision_grid_h < 0 || item.vision_grid_w < 0 || (item.vision_grid_h == 0) != (item.vision_grid_w == 0)) {
+        fail(std::string(who) + ": vision_grid_h and vision_grid_w must both be positive when set", "vision_grid");
+      }
+      validate_vision_timestamps(item.kind, item.vision_rows, item.vision_timestamps, who);
       if (parse::trim(item.vision_encoder_id).empty()) {
         fail(std::string(who) + ": vision_encoder_id must be non-empty when vision_tokens are present",
              "vision_encoder_id");
@@ -337,8 +363,9 @@ void load_vision_tokens(Item& item, const Json& meta, const Safetensors& st, std
                         const Schema& expected_schema, std::string_view who) {
   const std::string vt_key = vision_tokens_key(item_index);
   const bool has_vt_tensor = st.has(vt_key);
-  const bool has_vt_meta =
-      meta.contains("vision_encoder_id") || meta.contains("vision_rows") || meta.contains("vision_dim");
+  const bool has_vt_meta = meta.contains("vision_encoder_id") || meta.contains("vision_rows") ||
+                           meta.contains("vision_dim") || meta.contains("vision_grid_h") ||
+                           meta.contains("vision_grid_w") || meta.contains("vision_timestamps");
 
   if (item.kind == Kind::audio) {
     if (has_vt_tensor || has_vt_meta) {
@@ -414,6 +441,48 @@ void load_vision_tokens(Item& item, const Json& meta, const Safetensors& st, std
   item.vision_rows = rows;
   item.vision_dim = dim;
   item.vision_encoder_id = encoder_id;
+  const auto gh_it = meta.find("vision_grid_h");
+  const auto gw_it = meta.find("vision_grid_w");
+  if ((gh_it != meta.end()) != (gw_it != meta.end())) {
+    fail(std::string(who) + ": metadata 'vision_grid_h' and 'vision_grid_w' must both be present", "vision_grid");
+  }
+  if (gh_it != meta.end()) {
+    int gh = 0;
+    int gw = 0;
+    if (!json_int_in_range(*gh_it, gh) || !json_int_in_range(*gw_it, gw) || gh <= 0 || gw <= 0) {
+      fail(std::string(who) + ": metadata 'vision_grid_h'/'vision_grid_w' must be positive integers", "vision_grid");
+    }
+    item.vision_grid_h = gh;
+    item.vision_grid_w = gw;
+  }
+  if (const auto ts_it = meta.find("vision_timestamps"); ts_it != meta.end()) {
+    if (!ts_it->is_array()) {
+      fail(std::string(who) + ": metadata 'vision_timestamps' must be a JSON array", "vision_timestamps");
+    }
+    if (!ts_it->empty() && item.kind == Kind::image) {
+      fail(std::string(who) + ": vision_timestamps must be empty for image items", "vision_timestamps");
+    }
+    if (!ts_it->empty() && item.kind == Kind::video &&
+        (ts_it->size() > static_cast<std::size_t>(rows) || (rows % static_cast<int>(ts_it->size())) != 0)) {
+      fail(std::string(who) + ": video vision_rows (" + std::to_string(rows) +
+               ") must be a positive multiple of vision_timestamps count (" + std::to_string(ts_it->size()) + ")",
+           "vision_timestamps");
+    }
+    item.vision_timestamps.reserve(ts_it->size());
+    for (const Json& elem : *ts_it) {
+      if (!elem.is_number()) {
+        fail(std::string(who) + ": metadata 'vision_timestamps' entries must be finite numbers >= 0",
+             "vision_timestamps");
+      }
+      const float ts = elem.get<float>();
+      if (!std::isfinite(ts) || ts < 0.0f) {
+        fail(std::string(who) + ": metadata 'vision_timestamps' entries must be finite numbers >= 0",
+             "vision_timestamps");
+      }
+      item.vision_timestamps.push_back(ts);
+    }
+    validate_vision_timestamps(item.kind, item.vision_rows, item.vision_timestamps, who);
+  }
   item.vision_tokens = read_as<float>(st, vt_key);
   if (item.vision_tokens.size() != want_elems) {
     fail(std::string(who) + ": " + vt_key + " decoded float count mismatch", "vision_tokens");
@@ -533,6 +602,13 @@ OrderedJson item_metadata_json(const Item& item, const Schema& schema) {
     meta["vision_encoder_id"] = item.vision_encoder_id;
     meta["vision_rows"] = item.vision_rows;
     meta["vision_dim"] = item.vision_dim;
+    if (item.vision_grid_h > 0 && item.vision_grid_w > 0) {
+      meta["vision_grid_h"] = item.vision_grid_h;
+      meta["vision_grid_w"] = item.vision_grid_w;
+    }
+    if (!item.vision_timestamps.empty()) {
+      meta["vision_timestamps"] = item.vision_timestamps;
+    }
   }
   OrderedJson cfg = OrderedJson::object();
   if (item.retention < 0.9999f) cfg["retention"] = item.retention;

@@ -680,6 +680,7 @@ add_library(tela_magi2 STATIC
   src/models/magi2/decode.cpp
   src/models/magi2/audio_vae.cpp
   src/models/magi2/turbo_vaed.cpp
+  src/models/magi2/refmod_build.cpp
   src/models/magi2/pipeline.cpp
   src/models/magi2/kernels/ops.cu
 )
@@ -997,6 +998,7 @@ if(TELA_TESTS)
   tela_add_host_test(magi2_host_spec tests/cpu/models/magi2_host_spec.cpp tela_magi2_spec)
   target_compile_definitions(test_magi2_host_spec PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(magi2_turbo_vaed_streaming_spec tests/cpu/models/magi2_turbo_vaed_streaming_spec.cpp tela_magi2_spec)
+  tela_add_host_test(magi2_refmod tests/cpu/models/magi2_refmod.cpp tela_magi2_spec tela_spec_host)
   tela_add_host_test(magi2_tier_stream_tsan tests/cpu/models/magi2_tier_stream_tsan.cpp tela_magi2_spec MT RUN_SERIAL)
   tela_add_host_test(qwen35_prepack_feeder_tsan tests/cpu/models/qwen35_prepack_feeder_tsan.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(ring_reset_tsan tests/cpu/core/ring_reset_tsan.cpp tela_core_host MT RUN_SERIAL)
@@ -1424,6 +1426,7 @@ if(TELA_TESTS)
   tela_add_test(l0 magi2_turbo_vaed_oracle tests/l0/magi2_turbo_vaed_oracle.cpp tela_magi2 tela_gpu SANITIZER_KERNEL)
   tela_add_test(l0 magi2_turbo_vaed_streaming tests/l0/magi2_turbo_vaed_streaming.cpp tela_magi2 tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 magi2_lifecycle_and_lora tests/l0/magi2_lifecycle_and_lora.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
+  tela_add_test(l0 magi2_refmod_lifecycle tests/l0/magi2_refmod_lifecycle.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 magi2_cache_and_plan_oracle tests/l0/magi2_cache_and_plan_oracle.cpp tela_magi2 tela_engine tela_gpu SANITIZER_LIFECYCLE)
   tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)
   tela_add_test(l0 video_vae_patch_and_conv3d tests/l0/video_vae_patch_and_conv3d.cpp tela_h3_video_vae)
