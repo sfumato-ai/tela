@@ -341,6 +341,10 @@ const std::atomic<bool>* cancel_flag(const tela_engine* engine) noexcept {
   return engine ? &engine->cancelled : nullptr;
 }
 
+int active_device(const tela_engine* engine) noexcept {
+  return engine ? engine->options.device : 0;
+}
+
 ModelSpec active_model_spec(const tela_engine* engine) noexcept {
   if (!engine) return {};
   std::shared_ptr<Pipeline> pipe;

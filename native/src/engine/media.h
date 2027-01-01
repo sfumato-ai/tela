@@ -17,10 +17,42 @@
 #include <string_view>
 #include <vector>
 
+struct CUstream_st;
+
 namespace tela::engine {
+
+using StreamHandle = CUstream_st*;
 
 inline constexpr int k_default_video_crf = 16;
 inline constexpr std::string_view k_default_video_codec = "libx264";
+
+enum class VideoEncodePath : std::uint8_t {
+  native_nvenc_h264,
+  ffmpeg_nvenc_h264,
+  ffmpeg_libx264,
+};
+
+struct VideoEncodePlanInput {
+  std::string_view requested_codec = k_default_video_codec;
+  std::string_view pix_fmt = "yuv420p";
+  std::string_view container_ext = ".mp4";
+  int width = 0;
+  int height = 0;
+  int crf = k_default_video_crf;
+  int nvenc_max_width = 4096;
+  int nvenc_max_height = 4096;
+  bool has_native_nvenc = false;
+  bool has_ffmpeg_nvenc = false;
+};
+
+struct VideoEncodeDecision {
+  VideoEncodePath path = VideoEncodePath::ffmpeg_libx264;
+  const char* fallback_reason = nullptr;
+  bool fail_closed = false;
+};
+
+VideoEncodeDecision plan_video_encode(const VideoEncodePlanInput& in) noexcept;
+VideoEncodePath pick_video_encode_path(const VideoEncodePlanInput& in) noexcept;
 
 enum class MediaKind : std::uint8_t { unknown, image, video, latent };
 
@@ -130,11 +162,29 @@ struct FrameSource {
   virtual void close() noexcept {}
 };
 
+struct GpuFrameView {
+  std::uintptr_t device_ptr = 0;
+  int width = 0;
+  int height = 0;
+  int pitch_bytes = 0;
+  int device = 0;
+  StreamHandle stream = nullptr;
+};
+
+struct EncodedPacket {
+  std::span<const std::byte> data;
+  std::int64_t pts = 0;
+  std::int64_t dts = 0;
+  bool is_keyframe = false;
+};
+
 struct FrameSink {
   virtual ~FrameSink() = default;
   virtual void open(int width, int height, int expected_frames, double fps,
                     const VideoAudioSource& audio = {}, int fps_num = 0, int fps_den = 0) = 0;
   virtual void write_frame(const std::uint8_t* rgb) = 0;
+  virtual bool supports_gpu_frame() const noexcept { return false; }
+  virtual void write_frame_gpu(const GpuFrameView& frame);
   virtual void finish() = 0;
 };
 
@@ -245,6 +295,8 @@ class AudioAttachSink final : public FrameSink {
   void open(int width, int height, int expected_frames, double fps, const VideoAudioSource& audio,
             int fps_num, int fps_den) override;
   void write_frame(const std::uint8_t* rgb) override { inner_.write_frame(rgb); }
+  bool supports_gpu_frame() const noexcept override { return inner_.supports_gpu_frame(); }
+  void write_frame_gpu(const GpuFrameView& frame) override { inner_.write_frame_gpu(frame); }
   void finish() override { inner_.finish(); }
 
  private:
@@ -306,7 +358,11 @@ class VideoWriter final : public FrameSink {
 
   void open(int width, int height, int expected_frames, double fps,
             const VideoAudioSource& audio = {}, int fps_num = 0, int fps_den = 0) override;
+  void open_h264_mux(int width, int height, int expected_frames, double fps,
+                     const VideoAudioSource& audio = {}, int fps_num = 0, int fps_den = 0);
   void write_frame(const std::uint8_t* rgb) override;
+  void write_h264_packet(const EncodedPacket& packet);
+  void set_last_frame_rgb(std::span<const std::uint8_t> rgb);
   void finish() override;
   void abort() noexcept;
 
@@ -316,6 +372,8 @@ class VideoWriter final : public FrameSink {
   const std::string& resolved_codec() const noexcept { return resolved_codec_; }
 
  private:
+  void open_impl(int width, int height, int expected_frames, double fps, const VideoAudioSource& audio,
+                 int fps_num, int fps_den, bool h264_mux_mode);
   void cleanup_temps() noexcept;
 
   std::filesystem::path output_path_;
@@ -336,6 +394,7 @@ class VideoWriter final : public FrameSink {
   std::vector<std::uint8_t> last_frame_rgb_;
   bool has_audio_ = false;
   bool has_last_frame_ = false;
+  bool h264_mux_mode_ = false;
   bool open_ = false;
   bool finished_ = false;
 };

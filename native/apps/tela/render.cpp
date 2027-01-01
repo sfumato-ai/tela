@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
+#include "engine/nvenc.h"
 #include "engine/options.h"
 #include "tela/engine.h"
 #include "tela/version.h"
@@ -875,8 +876,9 @@ void run_clips(const RenderCli& cli) {
         std::function<output_name::ReservedPath(int, int, int)> reserve_fn;
         std::function<std::string(int, int, int)> metadata_fn;
         engine::VideoWriterOptions base_opts;
+        int device = 0;
         std::shared_ptr<output_name::ReservedPath> reserved;
-        std::optional<engine::VideoWriter> writer;
+        std::unique_ptr<engine::FrameSink> writer;
         bool image_mode = false;
         int img_w = 0, img_h = 0, img_frames = 0;
         std::string img_meta;
@@ -890,8 +892,17 @@ void run_clips(const RenderCli& cli) {
           }
           engine::VideoWriterOptions wopts = base_opts;
           wopts.metadata_comment = meta_json;
-          writer.emplace(reserved->path(), std::move(wopts));
+          writer = nvenc::make_video_sink(reserved->path(), std::move(wopts), device);
           writer->open(w, h, expected_frames, fps, audio, fps_num, fps_den);
+        }
+        bool supports_gpu_frame() const noexcept override {
+          return !image_mode && writer && writer->supports_gpu_frame();
+        }
+        void write_frame_gpu(const engine::GpuFrameView& frame) override {
+          if (image_mode || !writer) {
+            throw std::runtime_error("DeferredCliVideoSink: GPU frame write is not active");
+          }
+          writer->write_frame_gpu(frame);
         }
         void write_frame(const std::uint8_t* rgb) override {
           if (image_mode) {
@@ -917,6 +928,7 @@ void run_clips(const RenderCli& cli) {
       if (can_stream_sink) {
         flush_write();
         stream_sink = std::make_unique<DeferredCliVideoSink>();
+        stream_sink->device = engine::active_device(engine.handle);
         stream_sink->reserve_fn = [&](int w, int h, int f) {
           return output_name::reserve(out_spec, make_fields(i, meta, w, h, f));
         };
@@ -1084,13 +1096,13 @@ void run_shots(const RenderCli& cli) {
         const std::optional<engine::ModelSpec> shot_up_spec = engine::active_upscaler_spec(engine.handle);
         const bool can_stream_shot_sink =
             (shot_up_spec ? shot_up_spec->supports_streaming_sink : shot_spec.supports_streaming_sink);
-        std::unique_ptr<engine::VideoWriter> shot_writer;
+        std::unique_ptr<engine::FrameSink> shot_writer;
         if (can_stream_shot_sink) {
           engine::VideoWriterOptions wopts;
           wopts.encode = cli.spec.video_encode;
           wopts.cancel = engine::cancel_flag(engine.handle);
           wopts.save_last_frame_png = ctx.last_frame_png;
-          shot_writer = std::make_unique<engine::VideoWriter>(ctx.shot_mp4, std::move(wopts));
+          shot_writer = nvenc::make_video_sink(ctx.shot_mp4, std::move(wopts), engine::active_device(engine.handle));
         }
         const std::string label = "shot_" + std::to_string(ctx.index + 1) + "_" + std::to_string(ctx.total);
         const tela_outputs out = render_with_hud(engine, inputs, label, cli.preview_scale, detach, had_preview,

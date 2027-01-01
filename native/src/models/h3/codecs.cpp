@@ -807,8 +807,17 @@ struct Codecs::Impl {
       log("decode", "video_vae: " + out.vae_label);
       ensure_arena(arena, dec_vid.scratch_bytes(t, h, w, arena.capacity()));
       active->open(out.width, out.height, out.frame_count, 24.0, audio_src);
-      auto write_cb = [](void* raw, const std::uint8_t* rgb, int) { static_cast<FrameSink*>(raw)->write_frame(rgb); };
-      dec_vid.decode(video.data(), t, h, w, arena.at(0), arena.capacity(), stream, +write_cb, active, cancel);
+      if (active->supports_gpu_frame()) {
+        auto write_gpu_cb = [](void* raw, const std::uint8_t* dev_rgb, int fw, int fh, int pitch_bytes, int dev,
+                               cudaStream_t s, int) {
+          static_cast<FrameSink*>(raw)->write_frame_gpu(
+              GpuFrameView{reinterpret_cast<std::uintptr_t>(dev_rgb), fw, fh, pitch_bytes, dev, s});
+        };
+        dec_vid.decode(video.data(), t, h, w, arena.at(0), arena.capacity(), stream, +write_gpu_cb, active, cancel);
+      } else {
+        auto write_cb = [](void* raw, const std::uint8_t* rgb, int) { static_cast<FrameSink*>(raw)->write_frame(rgb); };
+        dec_vid.decode(video.data(), t, h, w, arena.at(0), arena.capacity(), stream, +write_cb, active, cancel);
+      }
       active->finish();
     }
     if (mem_sink) out.frames = std::move(mem_sink->frames());

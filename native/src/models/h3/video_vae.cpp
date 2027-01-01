@@ -771,15 +771,17 @@ struct DecodeChunkState {
   std::vector<std::uint8_t>& chunk_u8;
   std::vector<float>* frames_f32 = nullptr;
   Decoder::FrameCallback on_frame = nullptr;
+  Decoder::GpuFrameCallback on_gpu_frame = nullptr;
   void* on_frame_ctx = nullptr;
   const std::atomic<bool>* cancel = nullptr;
+  int device = 0;
   int out_f = 0;
   std::vector<float> lat_stage{};
   bool has_prev_overlap = false;
   int pass_idx = 0, write_pos = 0, prev_overlap_frames = 0;
 
   void ensure_out_u8() {
-    if (on_frame != nullptr || !out_u8.empty()) return;
+    if (on_frame != nullptr || on_gpu_frame != nullptr || !out_u8.empty()) return;
     const std::size_t n = std::size_t(out_f) * p.H * p.W * k_rgb_channels;
     out_u8.resize(n);
     if (frames_f32) frames_f32->resize(n);
@@ -793,6 +795,16 @@ void emit_decode_frames(nn::Ctx& c, DecodeChunkState& st, const __half* dev_fram
   auto dev_out_u8 = c.alloc<std::uint8_t>(copy_f * st.p.H, st.p.W * k_rgb_channels);
   auto dev_out_f32 = st.frames_f32 ? c.alloc<float>(copy_f * st.p.H, st.p.W * k_rgb_channels) : nn::Tensor<float>{};
   launch_finalize_frames(dev_frames, copy_f, st.p.H, st.p.W, dev_out_u8.data, dev_out_f32.data, c.stream);
+  if (st.on_gpu_frame != nullptr) {
+    const std::size_t frame_bytes = std::size_t(st.p.H) * st.p.W * k_rgb_channels;
+    for (int fi = 0; fi < copy_f; ++fi) {
+      throw_if_cancelled(st.cancel);
+      st.on_gpu_frame(st.on_frame_ctx, dev_out_u8.data + std::size_t(fi) * frame_bytes, st.p.W, st.p.H,
+                      st.p.W * k_rgb_channels, st.device, c.stream, st.write_pos + fi);
+    }
+    st.write_pos += copy_f;
+    return;
+  }
   if (st.on_frame != nullptr) {
     const std::size_t frame_bytes = std::size_t(st.p.H) * st.p.W * k_rgb_channels;
     if (st.chunk_u8.size() < dev_out_u8.bytes()) st.chunk_u8.resize(dev_out_u8.bytes());
@@ -1094,7 +1106,8 @@ struct Decoder::Impl {
   }
   void decode_impl(const float* latent, int t, int h_lat, int w_lat, void* scratch, std::size_t scratch_bytes,
                    cudaStream_t stream, std::vector<std::uint8_t>& out_u8, std::vector<float>* frames_f32,
-                   Decoder::FrameCallback on_frame, void* on_frame_ctx, const std::atomic<bool>* cancel) const {
+                   Decoder::FrameCallback on_frame, Decoder::GpuFrameCallback on_gpu_frame, void* on_frame_ctx,
+                   const std::atomic<bool>* cancel) const {
     const bool need_f32 = (frames_f32 != nullptr);
     const std::size_t limit_bytes =
         std::min(scratch_bytes, usable_decode_budget(vram_budget_bytes, scratch_bytes));
@@ -1103,8 +1116,11 @@ struct Decoder::Impl {
     const DecodePlan& p = choice.plan;
     const bool resident = choice.resident;
     const std::size_t chunk_u8_bytes = std::size_t(p.still ? 1 : k_chunk_dec) * p.H * p.W * k_rgb_channels;
-    const_cast<Impl*>(this)->ensure_gpu_ready(resident, chunk_u8_bytes * 2);
+    const_cast<Impl*>(this)->ensure_gpu_ready(resident, on_gpu_frame ? k_pinned_io_bytes : chunk_u8_bytes * 2);
     Pinned::UnpinGuard unpin_guard(!resident ? layers.ram() : nullptr);
+
+    int active_device = 0;
+    CUDA_CHECK(cudaGetDevice(&active_device));
 
     nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
     const PersistentDecode pers =
@@ -1129,8 +1145,9 @@ struct Decoder::Impl {
     DecodeChunkState state{.p = p, .pers = pers, .ring = ring.get(),
                            .layer_ready = resident ? layer_ready.data() : nullptr,
                            .stager = stager, .out_u8 = out_u8, .chunk_u8 = chunk_u8,
-                           .frames_f32 = frames_f32, .on_frame = on_frame, .on_frame_ctx = on_frame_ctx,
-                           .cancel = cancel, .out_f = Decoder::output_frames(t)};
+                           .frames_f32 = frames_f32, .on_frame = on_frame, .on_gpu_frame = on_gpu_frame,
+                           .on_frame_ctx = on_frame_ctx, .cancel = cancel, .device = active_device,
+                           .out_f = Decoder::output_frames(t)};
     for (int ch = 0; ch < p.num_chunks; ++ch) {
       throw_if_cancelled(cancel);
       run_decode_chunk(c, state, ch, latent, t, h_lat, w_lat);
@@ -1256,7 +1273,7 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
                                           std::vector<float>* frames_f32) const {
   std::vector<std::uint8_t> out_u8;
   impl_->decode_impl(latent, t, h_lat, w_lat, scratch, scratch_bytes, stream, out_u8, frames_f32, nullptr, nullptr,
-                     nullptr);
+                     nullptr, nullptr);
   return out_u8;
 }
 
@@ -1264,8 +1281,17 @@ void Decoder::decode(const float* latent, int t, int h_lat, int w_lat, void* scr
                      cudaStream_t stream, FrameCallback on_frame, void* ctx, const std::atomic<bool>* cancel) const {
   if (!on_frame) throw std::invalid_argument("vae::Decoder::decode: null frame callback");
   std::vector<std::uint8_t> unused_out;
-  impl_->decode_impl(latent, t, h_lat, w_lat, scratch, scratch_bytes, stream, unused_out, nullptr, on_frame, ctx,
-                     cancel);
+  impl_->decode_impl(latent, t, h_lat, w_lat, scratch, scratch_bytes, stream, unused_out, nullptr, on_frame, nullptr,
+                     ctx, cancel);
+}
+
+void Decoder::decode(const float* latent, int t, int h_lat, int w_lat, void* scratch, std::size_t scratch_bytes,
+                     cudaStream_t stream, GpuFrameCallback on_gpu_frame, void* ctx,
+                     const std::atomic<bool>* cancel) const {
+  if (!on_gpu_frame) throw std::invalid_argument("vae::Decoder::decode: null GPU frame callback");
+  std::vector<std::uint8_t> unused_out;
+  impl_->decode_impl(latent, t, h_lat, w_lat, scratch, scratch_bytes, stream, unused_out, nullptr, nullptr,
+                     on_gpu_frame, ctx, cancel);
 }
 
 }

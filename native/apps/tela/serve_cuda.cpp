@@ -7,6 +7,7 @@
 #include "core/os.h"
 #include "core/scope_guard.h"
 #include "engine/media.h"
+#include "engine/nvenc.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 
@@ -935,7 +936,7 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
       }
     }
 
-    std::unique_ptr<engine::VideoWriter> stream_writer;
+    std::unique_ptr<engine::FrameSink> stream_writer;
     if (can_stream_sink) {
       engine::VideoWriterOptions wopts;
       wopts.encode = encode;
@@ -947,7 +948,7 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
         wopts.default_audio = {engine::AudioSourceKind::copy_from_file, refs.guides[0].path,
                                stream_reader->probe().audio_codec, {}};
       }
-      stream_writer = std::make_unique<engine::VideoWriter>(out_path, std::move(wopts));
+      stream_writer = nvenc::make_video_sink(out_path, std::move(wopts), cfg_.device);
     }
 
     LoadedRefs& loaded = media.value();

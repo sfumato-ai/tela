@@ -1,5 +1,7 @@
 #include "models/h3/pipeline/internal.h"
 
+#include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/log.h"
 #include "engine/media.h"
 #include "engine/options.h"
@@ -310,6 +312,28 @@ void CanvasCompositeSink::write_frame(const std::uint8_t* rgb) {
   }
   if (mid_frame_rgb_ && fi == mid_idx_) mid_frame_rgb_->assign(emit, emit + std::size_t(out_w_) * out_h_ * 3);
   inner_.write_frame(emit);
+}
+
+void CanvasCompositeSink::write_frame_gpu(const engine::GpuFrameView& frame) {
+  if (canvas_.active) throw std::logic_error("CanvasCompositeSink: GPU pass-through disabled when canvas is active");
+  const int fi = frame_idx_++;
+  if (mid_frame_rgb_ && fi == mid_idx_) {
+    const std::size_t row_bytes = std::size_t(out_w_) * 3u;
+    mid_frame_rgb_->resize(std::size_t(out_h_) * row_bytes);
+    gpu::DeviceGuard dg(frame.device);
+    auto stream = static_cast<cudaStream_t>(frame.stream);
+    const auto* src_ptr = reinterpret_cast<const void*>(frame.device_ptr);
+    if (static_cast<std::size_t>(frame.pitch_bytes) == row_bytes) {
+      CUDA_CHECK(cudaMemcpyAsync(mid_frame_rgb_->data(), src_ptr, mid_frame_rgb_->size(), cudaMemcpyDeviceToHost,
+                                 stream));
+    } else {
+      CUDA_CHECK(cudaMemcpy2DAsync(mid_frame_rgb_->data(), row_bytes, src_ptr,
+                                   static_cast<std::size_t>(frame.pitch_bytes), row_bytes,
+                                   static_cast<std::size_t>(out_h_), cudaMemcpyDeviceToHost, stream));
+    }
+    gpu::sync_download(stream);
+  }
+  inner_.write_frame_gpu(frame);
 }
 
 void composite_canvas(const CanvasState& canvas, const engine::MaskSpec& mask, engine::Decoded& decoded) {

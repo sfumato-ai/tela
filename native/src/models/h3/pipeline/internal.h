@@ -150,6 +150,8 @@ class CanvasCompositeSink final : public engine::FrameSink {
   void open(int width, int height, int expected_frames, double fps, const engine::VideoAudioSource& audio = {},
             int fps_num = 0, int fps_den = 0) override;
   void write_frame(const std::uint8_t* rgb) override;
+  bool supports_gpu_frame() const noexcept override { return !canvas_.active && inner_.supports_gpu_frame(); }
+  void write_frame_gpu(const engine::GpuFrameView& frame) override;
   void finish() override { inner_.finish(); }
 
   int out_width() const noexcept { return out_w_; }

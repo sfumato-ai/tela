@@ -783,6 +783,15 @@ const char* cuda_driver_library_name() noexcept {
 #endif
 }
 
+std::span<const char* const> nvenc_library_names() noexcept {
+#ifdef _WIN32
+  static constexpr std::array<const char*, 1> k_names = {"nvEncodeAPI64.dll"};
+#else
+  static constexpr std::array<const char*, 2> k_names = {"libnvidia-encode.so.1", "libnvidia-encode.so"};
+#endif
+  return k_names;
+}
+
 bool has_cuda_driver() noexcept {
   // Win32 CUDA 13.4 cudart64_13 crashes on runtime queries when nvcuda.dll is absent.
   static const bool present = load_library(cuda_driver_library_name()) != nullptr;

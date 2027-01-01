@@ -510,9 +510,10 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, ReadFrameFn read_f
                            int h_in, int w_in, const std::vector<int>& keyframes, float detail,
                            plan::CudaGraph graph_mode, WriteFrameFn write_frame, void* write_ctx, cudaStream_t stream,
                            void (*on_frame)(void* ctx, int frame, int total), void* on_frame_ctx,
-                           float* out_f32_chw_host) {
+                           float* out_f32_chw_host, WriteGpuFrameFn write_gpu_frame) {
   TELA_CHECK(loaded_, "relayvsr flash_vae: weights not loaded");
-  const bool want_u8 = (write_frame != nullptr);
+  const bool want_gpu_u8 = (write_gpu_frame != nullptr);
+  const bool want_u8 = want_gpu_u8 || (write_frame != nullptr);
   const bool need_f32 = (out_f32_chw_host != nullptr);
   TELA_CHECK(z0_fhwc_host && read_frame && (want_u8 || need_f32) && frames > 0 && h_in > 0 && w_in > 0 &&
                  !keyframes.empty(),
@@ -547,10 +548,11 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, ReadFrameFn read_f
   const bool want_graph = (stream != nullptr) && (graph_mode != plan::CudaGraph::off) && !need_f32 && (frames > 1);
   const std::uint32_t detail_bits = std::bit_cast<std::uint32_t>(detail);
 
-  bool async_u8 = (want_u8 && !need_f32 && frames > 1);
+  bool async_in = (want_u8 && !need_f32 && frames > 1);
+  bool async_out = (async_in && !want_gpu_u8);
   const std::size_t in_stride = round_up(in_frame_bytes, std::size_t(256));
   const std::size_t out_stride = round_up(out_frame_bytes, std::size_t(256));
-  const std::size_t stage_bytes = async_u8 ? (2 * (in_stride + out_stride)) : 0u;
+  const std::size_t stage_bytes = async_in ? (2 * in_stride + (async_out ? 2 * out_stride : 0u)) : 0u;
   std::unique_ptr<Pinned> host_stage;
   gpu::Stream copy_stream;
   gpu::Event in_consumed[2];
@@ -560,22 +562,27 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, ReadFrameFn read_f
   bool d2h_busy[2] = {false, false};
   std::uint8_t* in_pin[2] = {nullptr, nullptr};
   std::uint8_t* out_pin[2] = {nullptr, nullptr};
-  if (async_u8) {
+  if (async_in) {
     host_stage = try_pin(stage_bytes, os::host_pin_headroom_bytes());
     if (host_stage && host_stage->data()) {
       auto* base = reinterpret_cast<std::uint8_t*>(host_stage->data());
       in_pin[0] = base;
       in_pin[1] = base + in_stride;
-      out_pin[0] = base + 2 * in_stride;
-      out_pin[1] = base + 2 * in_stride + out_stride;
-      copy_stream = gpu::Stream::create(cudaStreamNonBlocking);
       for (int s = 0; s < 2; ++s) {
         in_consumed[s] = gpu::Event::create(cudaEventDisableTiming);
-        out_ready[s] = gpu::Event::create(cudaEventDisableTiming);
-        d2h_done[s] = gpu::Event::create(cudaEventDisableTiming);
+      }
+      if (async_out) {
+        out_pin[0] = base + 2 * in_stride;
+        out_pin[1] = base + 2 * in_stride + out_stride;
+        copy_stream = gpu::Stream::create(cudaStreamNonBlocking);
+        for (int s = 0; s < 2; ++s) {
+          out_ready[s] = gpu::Event::create(cudaEventDisableTiming);
+          d2h_done[s] = gpu::Event::create(cudaEventDisableTiming);
+        }
       }
     } else {
-      async_u8 = false;
+      async_in = false;
+      async_out = false;
     }
   }
   struct AsyncDrainGuard {
@@ -590,8 +597,8 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, ReadFrameFn read_f
   } async_guard{device_, &copy_stream, stream};
 
   std::vector<std::uint8_t> boundary_lr(num_windows > 1 ? in_frame_bytes : 0u);
-  std::vector<std::uint8_t> sync_in_lr(async_u8 ? 0u : in_frame_bytes);
-  std::vector<std::uint8_t> sync_out_u8((!async_u8 && want_u8) ? out_frame_bytes : 0u);
+  std::vector<std::uint8_t> sync_in_lr(async_in ? 0u : in_frame_bytes);
+  std::vector<std::uint8_t> sync_out_u8((!async_out && !want_gpu_u8 && want_u8) ? out_frame_bytes : 0u);
 
   int pulled_frames = 0;
   int done_frames = 0;
@@ -638,7 +645,7 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, ReadFrameFn read_f
     for (int f = first; f <= last; ++f) {
       throw_if_cancelled(cancel_flag_);
       const bool emit = (win == 0) || (f > first);
-      if (async_u8) {
+      if (async_in) {
         const int islot = in_buf_idx;
         if (in_busy[islot]) {
           gpu::sync_stage(in_consumed[islot]);
@@ -659,7 +666,7 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, ReadFrameFn read_f
         ops::u8_to_lr_padded(u8_in_dev_, lr_padded_dev_, 1, h_in, w_in, h_lq, w_lq, stream);
       }
 
-      if (async_u8 && emit && d2h_busy[out_buf_idx]) {
+      if (async_out && emit && d2h_busy[out_buf_idx]) {
         CUDA_CHECK(cudaStreamWaitEvent(stream, d2h_done[out_buf_idx], 0));
       }
       std::uint8_t* dst_u8_dev = (emit && want_u8) ? u8_out_dev_[out_buf_idx] : nullptr;
@@ -701,7 +708,17 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, ReadFrameFn read_f
       }
 
       if (emit) {
-        if (async_u8) {
+        if (want_gpu_u8) {
+          write_gpu_frame(write_ctx, dst_u8_dev, out_w, out_h, out_w * 3, device_, stream);
+          out_buf_idx ^= 1;
+          if (need_f32) {
+            gpu::StreamSyncGuard sg(stream);
+            CUDA_CHECK(cudaMemcpyAsync(out_f32_chw_host + std::size_t(f) * out_frame_bytes, dst_f32_dev,
+                                       out_frame_bytes * sizeof(float), cudaMemcpyDeviceToHost, stream));
+          }
+          ++done_frames;
+          if (on_frame) on_frame(on_frame_ctx, done_frames, frames);
+        } else if (async_out) {
           const int prev_slot = out_buf_idx ^ 1;
           retire_d2h_slot(prev_slot);
           out_ready[out_buf_idx].record(stream);
@@ -736,7 +753,7 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, ReadFrameFn read_f
     }
     start_slot = end_slot;
   }
-  if (async_u8) {
+  if (async_out) {
     retire_d2h_slot(out_buf_idx ^ 1);
     retire_d2h_slot(out_buf_idx);
   }

@@ -324,9 +324,19 @@ class RelayVsrPipeline final : public engine::Pipeline {
       w->sink->write_frame(emit_rgb);
       ++w->written;
     };
+    auto write_gpu_cb = [](void* raw, const std::uint8_t* dev_rgb, int fw, int fh, int pitch_bytes, int dev,
+                           cudaStream_t s) {
+      auto* w = static_cast<Pass2WriteCtx*>(raw);
+      TELA_CHECK(w->written < w->expected, "relayvsr: Pass-2 emitted more frames than Pass-1");
+      w->sink->write_frame_gpu(
+          engine::GpuFrameView{reinterpret_cast<std::uintptr_t>(dev_rgb), fw, fh, pitch_bytes, dev, s});
+      ++w->written;
+    };
+    const bool use_gpu_sink = !need_resize && active_sink->supports_gpu_frame();
 
     vae_.decode(z0_host.data(), +read_cb, &rctx, t_in, h_in, w_in, keyframes, opts_.detail, state_.cfg.cuda_graph,
-                +write_cb, &wctx, stream);
+                use_gpu_sink ? nullptr : +write_cb, &wctx, stream, nullptr, nullptr, nullptr,
+                use_gpu_sink ? +write_gpu_cb : nullptr);
     std::vector<__nv_bfloat16>().swap(z0_host);
     sample_peak();
 

@@ -77,6 +77,8 @@ std::size_t resolve_decode_budget(std::size_t vram_budget,
 class Decoder {
  public:
   using FrameCallback = void (*)(void* ctx, const std::uint8_t* rgb, int frame_index);
+  using GpuFrameCallback = void (*)(void* ctx, const std::uint8_t* dev_rgb, int width, int height, int pitch_bytes,
+                                    int device, cudaStream_t stream, int frame_index);
 
   static std::unique_ptr<Decoder> load(const std::filesystem::path& checkpoint,
                                        DecodePrecision precision = DecodePrecision::int8, int threads = 0,
@@ -103,6 +105,9 @@ class Decoder {
                                    std::vector<float>* frames_f32 = nullptr) const;
   void decode(const float* latent, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
               cudaStream_t stream, FrameCallback on_frame, void* ctx,
+              const std::atomic<bool>* cancel = nullptr) const;
+  void decode(const float* latent, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
+              cudaStream_t stream, GpuFrameCallback on_gpu_frame, void* ctx,
               const std::atomic<bool>* cancel = nullptr) const;
 
   DecodeTap decode_tile(const float* post_quant_z, int t, int h, int w,

@@ -338,6 +338,7 @@ add_library(tela_options_host STATIC
   src/plan/settings.cpp
   src/engine/options.cpp
   src/engine/decode_probe.cpp
+  src/engine/inpaint.cpp
   src/engine/probe_host.cpp
 )
 tela_apply_warnings(tela_options_host)
@@ -594,7 +595,8 @@ tela_apply_warnings(tela_common)
 
 add_library(tela_engine_util STATIC
   src/engine/banner.cpp
-  src/engine/inpaint.cpp
+  src/engine/nvenc/load.cpp
+  src/engine/nvenc/writer.cpp
 )
 target_link_libraries(tela_engine_util PUBLIC tela_common tela_options_host)
 target_include_directories(tela_engine_util SYSTEM PRIVATE third_party)
@@ -993,6 +995,7 @@ if(TELA_TESTS)
   include("${CMAKE_CURRENT_LIST_DIR}/cmake/TelaTargets.cmake")
 
   tela_add_host_test(common_window tests/cpu/models/common_window.cpp tela_options_host)
+  tela_add_host_test(engine_media tests/cpu/engine/engine_media.cpp tela_options_host)
   tela_add_host_test(core_admission tests/cpu/core/admission.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(core_bf16 tests/cpu/core/core_bf16.cpp tela_core_host)
   tela_add_host_test(core_fetch tests/cpu/core/core_fetch.cpp tela_core_host)
@@ -1118,7 +1121,7 @@ if(TELA_TESTS)
   add_dependencies(test_h3_av_latent tela-cli)
   tela_add_test(cpu h3_encode_evict_deferral tests/cpu/models/h3_encode_evict_deferral.cpp tela_h3_pipeline tela_qwen3vl RUN_SERIAL)
   tela_add_test(cpu engine_interactions tests/cpu/engine/engine_interactions.cpp tela_cli_support MT RUN_SERIAL)
-  tela_add_test(cpu engine_media tests/cpu/engine/engine_media.cpp tela_engine_util)
+  tela_add_test(cpu nvenc_fallback_and_concurrency tests/cpu/engine/nvenc_fallback_and_concurrency.cpp tela_engine_util MT RUN_SERIAL)
   tela_add_test(cpu remux_long_pcm_trim_and_sink_fsm tests/cpu/engine/remux_long_pcm_trim_and_sink_fsm.cpp tela_engine_util)
   tela_add_test(cpu host_ram_guard tests/cpu/core/host_ram_guard.cpp tela_engine_util MT RUN_SERIAL)
   tela_add_test(cpu streaming_video_io tests/cpu/engine/streaming_video_io.cpp tela_cli_support MT RUN_SERIAL)
@@ -1297,6 +1300,9 @@ if(TELA_TESTS)
   tela_add_test(l0 kernels_attn_quad_overflow tests/l0/kernels_attn_quad_overflow.cpp tela_kernels SANITIZER_KERNEL SANITIZER_FAST)
   tela_add_test(l0 kernels_attn_reblock_large tests/l0/kernels_attn_reblock_large.cpp tela_kernels SANITIZER_KERNEL SANITIZER_FAST)
   tela_add_test(l0 kernels_conv_prepare tests/l0/kernels_conv_prepare.cpp tela_kernels SANITIZER_KERNEL)
+  tela_add_test(l0 kernels_color_nv12 tests/l0/kernels_color_nv12.cpp tela_kernels SANITIZER_KERNEL)
+  tela_add_test(l0 nvenc_roundtrip tests/l0/nvenc_roundtrip.cpp tela_engine_util SANITIZER_LIFECYCLE)
+  tela_add_test(l0 nvenc_mux_contracts tests/l0/nvenc_mux_contracts.cpp tela_engine_util SANITIZER_LIFECYCLE)
   tela_add_test(l0 kernels_controlnet tests/l0/kernels_controlnet.cpp tela_h3_dit SANITIZER_KERNEL)
   tela_add_test(l0 controlnet_ring_parity tests/l0/controlnet_ring_parity.cpp tela_h3_dit SANITIZER_LIFECYCLE)
   tela_add_test(l0 kernels_embed tests/l0/kernels_embed.cpp tela_kernels tela_h3_dit SANITIZER_KERNEL)
