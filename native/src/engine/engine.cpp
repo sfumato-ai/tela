@@ -155,6 +155,7 @@ Options make_upscaler_options(const Options& base, const fs::path& ckpt) {
   up_opts.has_explicit_models = base.has_explicit_models;
   up_opts.device = base.device;
   up_opts.vram_budget_bytes = base.vram_budget_bytes;
+  up_opts.vram_budget_mode = base.vram_budget_mode;
   up_opts.has_explicit_vram_budget = base.has_explicit_vram_budget;
   up_opts.ram_budget_bytes = base.ram_budget_bytes;
   up_opts.has_explicit_ram_budget = base.has_explicit_ram_budget;

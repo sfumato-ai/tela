@@ -457,7 +457,9 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     return true;
   }
   if (norm == "vram-budget") {
-    opts.vram_budget_bytes = budget_bytes(norm, value);
+    const parse::BudgetSpec spec = parse::budget_spec(norm, value);
+    opts.vram_budget_bytes = spec.bytes;
+    opts.vram_budget_mode = spec.mode;
     opts.has_explicit_vram_budget = true;
     return true;
   }
@@ -661,7 +663,10 @@ std::string preset_label(const Options& opts) {
 
 void apply_env_defaults(Options& opts) {
   if (!opts.has_explicit_models) opts.models = parse::resolve_models_dir();
-  if (!opts.has_explicit_vram_budget) opts.vram_budget_bytes = parse::default_vram_budget_bytes();
+  if (!opts.has_explicit_vram_budget) {
+    opts.vram_budget_bytes = parse::default_vram_budget_bytes();
+    opts.vram_budget_mode = opts.vram_budget_bytes > 0 ? parse::BudgetMode::capped : parse::BudgetMode::auto_;
+  }
   if (!opts.has_explicit_ram_budget) opts.ram_budget_bytes = parse::default_ram_budget_bytes();
   if (!opts.has_explicit_spill_dir) opts.spill_dir = parse::default_spill_dir();
   if (!opts.has_explicit_gpu_limit) opts.gpu_limit = parse::default_gpu_limit();

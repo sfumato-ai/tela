@@ -577,6 +577,7 @@ void test_scenario5_6_7_cancel_tier2_strict_and_residency_parity(const fs::path&
     strict_o.checkpoint = base_ckpt;
     strict_o.device = 0;
     strict_o.has_explicit_vram_budget = true;
+    strict_o.vram_budget_mode = parse::BudgetMode::zero;
     strict_o.vram_budget_bytes = 0;
     strict_o.has_explicit_ram_budget = true;
     strict_o.ram_budget_bytes = std::size_t(512) << 20;
@@ -1475,6 +1476,7 @@ void test_scenario13_to_16_ssot_vram_lifecycle(const fs::path& base_ckpt, const 
     opts.is_cache = false;
     opts.is_oneshot = false;
     opts.has_explicit_vram_budget = true;
+    opts.vram_budget_mode = parse::BudgetMode::zero;
     opts.vram_budget_bytes = 0u;
     opts.has_explicit_ram_budget = true;
     opts.ram_budget_bytes = std::size_t(512) << 20;

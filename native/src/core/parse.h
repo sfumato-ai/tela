@@ -249,9 +249,17 @@ inline OptionPair split_pair(std::string_view raw, bool lower_key = false) {
           eq != std::string_view::npos};
 }
 
-inline std::size_t budget_bytes(std::string_view key, std::string_view value) {
-  const std::string low = ascii_lower(value);
-  if (low == "auto" || low == "0" || low == "off" || low == "none") return 0;
+enum class BudgetMode : std::uint8_t { auto_, zero, capped };
+
+struct BudgetSpec {
+  BudgetMode mode = BudgetMode::auto_;
+  std::size_t bytes = 0;
+};
+
+inline BudgetSpec budget_spec(std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  if (low == "auto" || low == "off" || low == "none") return {BudgetMode::auto_, 0};
+  if (low == "0") return {BudgetMode::zero, 0};
   std::size_t unit = 0;
   std::string_view num;
   if (low.ends_with("gib")) {
@@ -276,7 +284,11 @@ inline std::size_t budget_bytes(std::string_view key, std::string_view value) {
   const double bytes = std::round(amount * double(unit));
   if (!std::isfinite(bytes) || bytes < 1.0 || bytes >= k_size_limit)
     fail(key, value, "budget out of range (overflows size_t)");
-  return static_cast<std::size_t>(bytes);
+  return {BudgetMode::capped, static_cast<std::size_t>(bytes)};
+}
+
+inline std::size_t budget_bytes(std::string_view key, std::string_view value) {
+  return budget_spec(key, value).bytes;
 }
 
 inline std::size_t byte_env(const char* name) {

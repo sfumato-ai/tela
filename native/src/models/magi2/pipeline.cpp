@@ -657,7 +657,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     plan.extras = parse_extras(opts, 0, false);
     plan.loras = opts.loras;
     plan.budget_cfg.vram_cap_bytes = opts.vram_budget_bytes;
-    plan.budget_cfg.allow_resident_weights = !(opts.has_explicit_vram_budget && opts.vram_budget_bytes == 0u);
+    plan.budget_cfg.allow_resident_weights = opts.allow_resident_weights();
     plan.budget_cfg.host_pin_budget_bytes = resolve_optional_budget(opts.ram_budget_bytes);
     plan.cuda_graph = opts.cuda_graph.value_or(plan::CudaGraph::auto_);
     plan.strict_fastpath = opts.is_strict_fastpath || perf::strict_fastpath();

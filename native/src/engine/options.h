@@ -127,7 +127,9 @@ struct Options {
   bool has_reset = false;
   bool has_explicit_models = false;
   bool has_explicit_vram_budget = false;
+  parse::BudgetMode vram_budget_mode = parse::BudgetMode::auto_;
   bool has_explicit_ram_budget = false;
+  bool allow_resident_weights() const noexcept { return vram_budget_mode != parse::BudgetMode::zero; }
   bool has_explicit_spill_dir = false;
   bool has_explicit_gpu_limit = false;
   bool has_explicit_preload_codecs = false;
