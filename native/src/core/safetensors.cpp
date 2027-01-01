@@ -13,7 +13,6 @@
 #include <limits>
 #include <set>
 #include <stdexcept>
-#include <thread>
 
 namespace tela {
 namespace {
@@ -407,26 +406,7 @@ void Safetensors::load_index(const std::filesystem::path& index_path, std::strin
   }
 }
 
-Safetensors::~Safetensors() {
-  if (maps_.size() < 2) return;
-  const std::size_t worker_count = std::min<std::size_t>(maps_.size(), 8);
-  std::atomic<std::size_t> next{0};
-  auto unmap_next = [&] {
-    for (;;) {
-      const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
-      if (index >= maps_.size()) return;
-      maps_[index].reset();
-    }
-  };
-  std::vector<std::thread> workers;
-  workers.reserve(worker_count - 1);
-  try {
-    for (std::size_t i = 1; i < worker_count; ++i) workers.emplace_back(unmap_next);
-  } catch (...) {
-  }
-  unmap_next();
-  for (std::thread& worker : workers) worker.join();
-}
+Safetensors::~Safetensors() = default;
 
 Safetensors::Safetensors(Safetensors&& other) noexcept = default;
 

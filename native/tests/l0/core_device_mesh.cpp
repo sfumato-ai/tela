@@ -1,5 +1,5 @@
 #include "common/gpu_support.h"
-#include "core/device_mesh.h"
+#include "gpu/device_mesh.h"
 
 #include <barrier>
 #include <thread>

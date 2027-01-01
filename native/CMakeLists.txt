@@ -393,7 +393,6 @@ add_library(tela_core STATIC
   src/core/arena.cpp
   src/core/capacity.cpp
   src/core/check.cpp
-  src/core/device_mesh.cpp
   src/core/heap.cpp
   src/core/pinned_uploader.cpp
   src/core/ring.cpp
@@ -489,12 +488,20 @@ if(TELA_HAS_SM120A_ENABLED)
 endif()
 
 file(GLOB_RECURSE _tela_kernel_sources CONFIGURE_DEPENDS src/kernels/*.cpp src/kernels/*.cu)
-list(FILTER _tela_kernel_sources EXCLUDE REGEX "(^|/)(w4a4_c\\.cu|ext_seppia\\.cpp)$")
+list(FILTER _tela_kernel_sources EXCLUDE REGEX "(^|/)(w4a4_c\\.cu|ext_seppia\\.cpp|wgemm_int8_bf16\\.cu)$")
 set(_tela_kernel_120a_sources ${_tela_kernel_sources})
 list(FILTER _tela_kernel_sources EXCLUDE REGEX "_120a\\.cu$")
 list(FILTER _tela_kernel_120a_sources INCLUDE REGEX "_120a\\.cu$")
+add_library(tela_moe_bf16 STATIC src/kernels/moe/wgemm_int8_bf16.cu)
+target_include_directories(tela_moe_bf16 BEFORE PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/seppia/shim
+  ${PROJECT_SOURCE_DIR}/third_party/seppia
+  ${PROJECT_SOURCE_DIR}/third_party/seppia/include
+)
+target_include_directories(tela_moe_bf16 SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
+tela_apply_warnings(tela_moe_bf16)
 add_library(tela_kernels STATIC ${_tela_kernel_sources})
-target_link_libraries(tela_kernels PUBLIC tela_core tela_seppia_kernels CUDA::cublasLt)
+target_link_libraries(tela_kernels PUBLIC tela_core tela_seppia_kernels tela_moe_bf16 CUDA::cublasLt)
 target_include_directories(tela_kernels PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(tela_kernels SYSTEM PRIVATE third_party/cutlass/include)
 tela_apply_warnings(tela_kernels)
@@ -530,6 +537,7 @@ list(FILTER tela_spark_sources EXCLUDE REGEX "reblock(_project)?\\.cu$")
 set_source_files_properties(${tela_spark_sources} PROPERTIES COMPILE_OPTIONS --use_fast_math)
 
 add_library(tela_gpu STATIC
+  src/gpu/device_mesh.cpp
   src/gpu/profile.cpp
 )
 tela_apply_warnings(tela_gpu)
@@ -670,13 +678,14 @@ tela_apply_warnings(tela_wan_vae)
 add_library(tela_magi2 STATIC
   src/models/magi2/dit_weights.cpp
   src/models/magi2/dit.cpp
+  src/models/magi2/mesh.cpp
   src/models/magi2/quantize.cpp
   src/models/magi2/audio_vae.cpp
   src/models/magi2/turbo_vaed.cpp
   src/models/magi2/pipeline.cpp
   src/models/magi2/kernels/ops.cu
 )
-target_link_libraries(tela_magi2 PUBLIC tela_magi2_spec tela_qwen35 tela_wan_vae tela_seppia_kernels seppia_weights_cpu tela_common tela_kernels)
+target_link_libraries(tela_magi2 PUBLIC tela_magi2_spec tela_qwen35 tela_wan_vae tela_seppia_kernels seppia_weights_cpu tela_common tela_kernels tela_gpu)
 target_include_directories(tela_magi2 SYSTEM PRIVATE third_party)
 tela_apply_warnings(tela_magi2)
 
@@ -1315,7 +1324,7 @@ if(TELA_TESTS)
   tela_add_test(l0 ideogram4_attn_d256 tests/l0/ideogram4_attn_d256.cpp tela_ideogram4)
   tela_add_test(l0 ideogram4_ops_and_vae tests/l0/ideogram4_ops_and_vae.cpp tela_ideogram4)
   tela_add_test(l0 ideogram4_dit_and_graph tests/l0/ideogram4_dit_and_graph.cpp tela_ideogram4)
-  tela_add_test(l0 core_device_mesh tests/l0/core_device_mesh.cpp tela_core)
+  tela_add_test(l0 core_device_mesh tests/l0/core_device_mesh.cpp tela_gpu)
   tela_add_test(l0 core_heap tests/l0/core_heap.cu tela_core tela_gpu)
   tela_add_test(l0 core_heap_alloc tests/l0/core_heap_alloc.cpp tela_core)
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

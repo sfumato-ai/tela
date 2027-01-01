@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/ring.h"
 #include "core/safetensors.h"
 #include "nn/ctx.h"
 
@@ -57,7 +58,7 @@ class TurboVAEDHostWeights {
   friend class TurboVAED;
   TurboVAEDConfig cfg_{};
   std::size_t total_bytes_ = 0;
-  std::vector<std::byte> staging_;
+  std::unique_ptr<Pinned> staging_;
 };
 
 class TurboVAED {

@@ -104,7 +104,6 @@ struct Encoder::Impl {
   int loaded_layers = 0;
   int layer_begin = 0;
   int layer_end = 0;
-  bool force_resident = false;
   int device = 0;
   gpu::Facts facts{};
   seppia::gpu::Facts seppia_facts{};
@@ -122,7 +121,7 @@ struct Encoder::Impl {
 
   Impl(std::shared_ptr<const checkpoint::Meta> m, Config c, detail::ModelPlan p,
        std::optional<seppia::text::Tokenizer> tok, int layers,
-       int begin, int end, int dev, std::size_t budget, bool force)
+       int begin, int end, int dev, std::size_t budget)
       : meta(std::move(m)),
         cfg(std::move(c)),
         plan(std::move(p)),
@@ -130,7 +129,6 @@ struct Encoder::Impl {
         loaded_layers(layers),
         layer_begin(begin),
         layer_end(end),
-        force_resident(force),
         device(dev),
         vram_budget_bytes(budget) {
     gpu::DeviceGuard dg(device);
@@ -179,7 +177,7 @@ struct Encoder::Impl {
     }
     const std::size_t resident_need = checked::add(owned_layer_bytes, final_norm_bytes);
     const std::size_t usable = vram::usable_bytes(device, vram_bytes(), vram_budget_bytes, scratch_reserve_bytes);
-    streamed = !force_resident && (resident_need > usable);
+    streamed = (resident_need > usable);
 
     weight_heap.release();
     layer_devs.clear();
@@ -729,7 +727,7 @@ std::unique_ptr<Encoder> Encoder::open(const fs::path& checkpoint, const fs::pat
   int dev = opts.device;
   if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
   auto impl = std::make_unique<Impl>(std::move(meta), std::move(cfg), std::move(plan), std::move(tok), loaded, begin,
-                                     loaded, dev, opts.vram_budget_bytes, opts.force_resident);
+                                     loaded, dev, opts.vram_budget_bytes);
   return std::unique_ptr<Encoder>(new Encoder(std::move(impl)));
 }
 

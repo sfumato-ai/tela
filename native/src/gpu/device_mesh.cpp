@@ -1,8 +1,10 @@
-#include "core/device_mesh.h"
+#include "gpu/device_mesh.h"
 
 #include "core/check.h"
+#include "core/perf.h"
 
 #include <algorithm>
+#include <atomic>
 #include <format>
 #include <stdexcept>
 
@@ -84,6 +86,11 @@ DeviceMesh DeviceMesh::create(std::span<const int> devices, int group_size) {
       if (!ok) mesh.fully_connected_ = false;
     }
   }
+  if (!mesh.fully_connected_) {
+    static std::atomic<std::uint64_t> seen_epoch{0};
+    perf::state().note_once(seen_epoch, "device_mesh_partial_peer",
+                            "some device pairs cannot access peer memory directly");
+  }
   return mesh;
 }
 
@@ -112,10 +119,16 @@ bool DeviceMesh::peer_enabled(int dst_rank, int src_rank) const {
 }
 
 void DeviceMesh::sync() const {
-  for (int rank = 0; rank < size(); ++rank) CUDA_CHECK(cudaStreamSynchronize(stream_of(rank)));
+  for (int rank = 0; rank < size(); ++rank) {
+    const DeviceGuard guard(device_of(rank));
+    CUDA_CHECK(cudaStreamSynchronize(stream_of(rank)));
+  }
 }
 
-void DeviceMesh::sync_rank(int rank) const { CUDA_CHECK(cudaStreamSynchronize(stream_of(rank))); }
+void DeviceMesh::sync_rank(int rank) const {
+  const DeviceGuard guard(device_of(rank));
+  CUDA_CHECK(cudaStreamSynchronize(stream_of(rank)));
+}
 
 void gather_within_group(const DeviceMesh& mesh, int rank, std::span<const void* const> send,
                          std::span<void* const> recv, std::size_t shard_bytes) {
@@ -124,6 +137,7 @@ void gather_within_group(const DeviceMesh& mesh, int rank, std::span<const void*
   const int k = mesh.group_size();
   auto* out = static_cast<std::byte*>(recv[static_cast<std::size_t>(rank)]);
   TELA_CHECK(out != nullptr, std::format("gpu::gather: rank {} has no receive buffer", rank));
+  const DeviceGuard guard(mesh.device_of(rank));
   for (int offset = 0; offset < k; ++offset) {
     const int src = (rank / k) * k + offset;
     const void* in = send[static_cast<std::size_t>(src)];
@@ -142,6 +156,7 @@ void gather_between_groups(const DeviceMesh& mesh, int rank, std::span<void* con
   const std::size_t span_bytes = static_cast<std::size_t>(k) * shard_bytes;
   auto* out = static_cast<std::byte*>(recv[static_cast<std::size_t>(rank)]);
   TELA_CHECK(out != nullptr, std::format("gpu::gather: rank {} has no receive buffer", rank));
+  const DeviceGuard guard(mesh.device_of(rank));
   for (int group = 0; group < mesh.group_count(); ++group) {
     if (group == rank / k) continue;
     const int src = group * k + rank % k;

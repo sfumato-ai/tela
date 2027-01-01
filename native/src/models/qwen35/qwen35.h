@@ -89,7 +89,6 @@ struct OpenOptions {
   int layer_end = 0;
   int device = -1;
   bool load_tokenizer = true;
-  bool force_resident = false;
   std::filesystem::path config_json;
   std::shared_ptr<const checkpoint::Meta> shared_meta;
 };

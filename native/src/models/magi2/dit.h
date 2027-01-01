@@ -2,7 +2,7 @@
 
 #include "core/arena.h"
 #include "core/cuda_raii.h"
-#include "core/device_mesh.h"
+#include "gpu/device_mesh.h"
 #include "gpu/profile.h"
 #include "kernels/attn/attn.h"
 #include "lora/lora.h"
@@ -149,6 +149,10 @@ struct GraphKey {
   int l_audio = 0;
   int l_text = 0;
   int fps_mode = 0;
+  int mesh_rank = 0;
+  int mesh_ranks = 1;
+  int mesh_total_rows = 0;
+  int dense_rows = 0;
   WeightFormat w13_format = WeightFormat::bf16;
   WeightFormat w2_format = WeightFormat::bf16;
   std::uint64_t weights_hash = 0;

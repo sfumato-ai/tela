@@ -517,14 +517,15 @@ AudioVaeHostWeights AudioVaeHostWeights::prepare(const std::filesystem::path& we
   AudioPacker meas{.st = &st, .bump = Bump::measure()};
   meas.walk(host.cfg_, measured);
   host.total_bytes_ = meas.bump.bytes();
-  host.staging_.assign(host.total_bytes_, std::byte{0});
+  host.staging_ = Pinned::unpinned(host.total_bytes_);
+  std::memset(host.staging_->data(), 0, host.total_bytes_);
   auto* fake_base = reinterpret_cast<std::byte*>(std::uintptr_t{0x1000});
   AudioWeights layout{};
   AudioPacker pack{.st = &st,
                    .mean_host = host.mean_,
                    .std_host = host.std_,
                    .bump = Bump::over(fake_base, host.total_bytes_),
-                   .host_base = host.staging_.data()};
+                   .host_base = host.staging_->data()};
   pack.walk(host.cfg_, layout);
   return host;
 }
@@ -546,7 +547,8 @@ std::unique_ptr<AudioVae> AudioVae::load(const AudioVaeHostWeights& host, cudaSt
                    .bump = Bump::over(impl->weights_arena.at(0), host.total_bytes_),
                    .host_base = nullptr};
   bind.walk(host.cfg_, impl->w);
-  CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), host.staging_.data(), host.total_bytes_,
+  TELA_CHECK(host.staging_ != nullptr, "AudioVae::load: missing staged host weights");
+  CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), host.staging_->data(), host.total_bytes_,
                              cudaMemcpyHostToDevice, stream));
   gpu::sync_setup(stream);
   impl->loaded = true;

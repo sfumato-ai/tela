@@ -7,42 +7,6 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace seppia::kernels::moe {
-
-bool wgemm_int8_block32_supported(QuantFormat format, GateUpLayout layout, bool is_up,
-                                  const LaunchConfig& policy, const Shape& shape) noexcept;
-void quantize_int8_block32(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8,
-                           float* out_block_scales, cudaStream_t stream);
-void wgemm_gate_up_int8_block32(const Expert& expert, const int8_t* x_i8,
-                                const float* x_block_scales, int tokens, const RouteWork& work,
-                                uint16_t* act_bf16, const LaunchConfig& policy,
-                                cudaStream_t stream);
-void wgemm_down_int8_block32(const Expert& expert, const int8_t* act_i8,
-                             const float* act_block_scales, int tokens, const RouteWork& work,
-                             uint16_t* down_bf16, const LaunchConfig& policy,
-                             cudaStream_t stream);
-bool wgemm_int8_bf16_supported(QuantFormat format, GateUpLayout layout, bool is_up,
-                               const LaunchConfig& policy, const Shape& shape) noexcept;
-void wgemm_gate_up_int8_bf16(const Expert& expert, const uint16_t* x_bf16, int tokens,
-                             const RouteWork& work, uint16_t* act_bf16,
-                             const LaunchConfig& policy, cudaStream_t stream);
-void wgemm_down_int8_bf16(const Expert& expert, const uint16_t* act_bf16, int tokens,
-                          const RouteWork& work, uint16_t* down_bf16,
-                          const LaunchConfig& policy, cudaStream_t stream);
-std::size_t predecode_int8_bf16_bytes(const Expert& expert, const Shape& shape, bool is_up) noexcept;
-void predecode_int8_bf16(const Expert& expert, const Shape& shape, bool is_up, uint16_t* out,
-                         cudaStream_t stream);
-void wgemm_gate_up_int8_bf16_predecoded(const Expert& expert, const uint16_t* decoded,
-                                        const uint16_t* x_bf16, int tokens, const RouteWork& work,
-                                        uint16_t* act_bf16, const LaunchConfig& policy,
-                                        cudaStream_t stream);
-void wgemm_down_int8_bf16_predecoded(const Expert& expert, const uint16_t* decoded,
-                                     const uint16_t* act_bf16, int tokens, const RouteWork& work,
-                                     uint16_t* down_bf16, const LaunchConfig& policy,
-                                     cudaStream_t stream);
-
-}  // namespace seppia::kernels::moe
-
 namespace tela::kernels::moe {
 namespace {
 
@@ -109,9 +73,6 @@ std::size_t quant_act_bytes(MoePath path, int rows, int cols, bool shared_exl3_s
     case MoePath::fp8:
     case MoePath::int8:
       return tela::round_up(r * c, k_align) + tela::round_up(r * sizeof(float), k_align);
-    case MoePath::int8_block32:
-      return tela::round_up(r * c, k_align) +
-             tela::round_up(r * (c / 32u) * sizeof(float), k_align);
     case MoePath::int8_bf16:
       return 0;
     case MoePath::q8:
@@ -143,8 +104,8 @@ MoePath pick_path(const smoe::LaunchConfig& config, const AllQuantExpert& expert
     if (smoe::wgemm_nvfp4_supported(fmt, gu, is_up, config, shape)) return MoePath::nvfp4_120a;
     if (smoe::wgemm_mxfp4_supported(fmt, gu, is_up, config, shape)) return MoePath::mxfp4_120a;
     if (smoe::wgemm_mxfp8_120a_supported(fmt, gu, is_up, config, shape)) return MoePath::mxfp8_120a;
-    if (fmt == sw::QuantFormat::int8 &&
-        smoe::wgemm_int8_bf16_supported(fmt, gu, is_up, config, shape)) {
+    if (expert.use_int8_bf16 && fmt == sw::QuantFormat::int8 &&
+        int8_bf16_supported(config, e, shape, is_up)) {
       return MoePath::int8_bf16;
     }
     if (fmt != sw::QuantFormat::nvfp4) {
@@ -198,13 +159,6 @@ QuantAct quantize_act(MoePath path, const std::uint16_t* src, int rows, int cols
       const std::size_t c_b = tela::round_up(r * c, k_align);
       q = {ws, nullptr, reinterpret_cast<float*>(ws + c_b)};
       smoe::quantize_int8(src, rows, cols, reinterpret_cast<std::int8_t*>(q.codes), q.factors, stream);
-      break;
-    }
-    case MoePath::int8_block32: {
-      const std::size_t c_b = tela::round_up(r * c, k_align);
-      q = {ws, nullptr, reinterpret_cast<float*>(ws + c_b)};
-      smoe::quantize_int8_block32(src, rows, cols, reinterpret_cast<std::int8_t*>(q.codes),
-                                  q.factors, stream);
       break;
     }
     case MoePath::int8_bf16:
@@ -317,12 +271,8 @@ void wgemm_up_all_quant(const smoe::LaunchConfig& config, const AllQuantExpert& 
       smoe::wgemm_gate_up_int8(expert.seppia, reinterpret_cast<const std::int8_t*>(qa.codes), qa.factors, tokens, work,
                                act_u16, config, stream);
       return;
-    case MoePath::int8_block32:
-      smoe::wgemm_gate_up_int8_block32(expert.seppia, reinterpret_cast<const std::int8_t*>(qa.codes),
-                                       qa.factors, tokens, work, act_u16, config, stream);
-      return;
     case MoePath::int8_bf16:
-      smoe::wgemm_gate_up_int8_bf16(expert.seppia, x_u16, tokens, work, act_u16, config, stream);
+      wgemm_up_int8_bf16(expert.seppia, x_u16, tokens, work, act_u16, config, stream);
       return;
     case MoePath::q8:
       smoe::wgemm_gate_up_q8(expert.seppia, reinterpret_cast<const std::int8_t*>(qa.codes), qa.factors, tokens, work,
@@ -380,12 +330,8 @@ void wgemm_down_all_quant(const smoe::LaunchConfig& config, const AllQuantExpert
       smoe::wgemm_down_int8(expert.seppia, reinterpret_cast<const std::int8_t*>(qa.codes), qa.factors, tokens, work,
                             down_u16, config, stream);
       return;
-    case MoePath::int8_block32:
-      smoe::wgemm_down_int8_block32(expert.seppia, reinterpret_cast<const std::int8_t*>(qa.codes),
-                                    qa.factors, tokens, work, down_u16, config, stream);
-      return;
     case MoePath::int8_bf16:
-      smoe::wgemm_down_int8_bf16(expert.seppia, act_u16, tokens, work, down_u16, config, stream);
+      wgemm_down_int8_bf16(expert.seppia, act_u16, tokens, work, down_u16, config, stream);
       return;
     case MoePath::q8:
       smoe::wgemm_down_q8(expert.seppia, reinterpret_cast<const std::int8_t*>(qa.codes), qa.factors, tokens, work,
@@ -407,12 +353,12 @@ bool predecode_int8_bf16_supported(const smoe::LaunchConfig& config, const AllQu
 
 std::size_t predecode_int8_bf16_bytes(const AllQuantExpert& expert, const sw::MoeShape& shape,
                                       bool is_up) noexcept {
-  return smoe::predecode_int8_bf16_bytes(expert.seppia, shape, is_up);
+  return predecode_int8_bf16_bytes(expert.seppia, shape, is_up);
 }
 
 void predecode_int8_bf16(const AllQuantExpert& expert, const sw::MoeShape& shape, bool is_up,
                          std::uint16_t* out, cudaStream_t stream) {
-  smoe::predecode_int8_bf16(expert.seppia, shape, is_up, out, stream);
+  predecode_int8_bf16(expert.seppia, shape, is_up, out, stream);
 }
 
 void wgemm_up_predecoded_int8_bf16(const smoe::LaunchConfig& config, const AllQuantExpert& expert,
@@ -421,9 +367,8 @@ void wgemm_up_predecoded_int8_bf16(const smoe::LaunchConfig& config, const AllQu
                                    cudaStream_t stream) {
   TELA_CHECK(pick_path(config, expert, work.shape, true) == MoePath::int8_bf16,
              "moe::wgemm_up_predecoded_int8_bf16: unsupported configuration");
-  smoe::wgemm_gate_up_int8_bf16_predecoded(expert.seppia, decoded,
-                                           reinterpret_cast<const uint16_t*>(x), tokens, work,
-                                           reinterpret_cast<uint16_t*>(act), config, stream);
+  wgemm_up_predecoded_int8_bf16(config, expert.seppia, decoded, reinterpret_cast<const uint16_t*>(x),
+                                tokens, work, reinterpret_cast<uint16_t*>(act), stream);
 }
 
 void wgemm_down_predecoded_int8_bf16(const smoe::LaunchConfig& config, const AllQuantExpert& expert,
@@ -432,9 +377,8 @@ void wgemm_down_predecoded_int8_bf16(const smoe::LaunchConfig& config, const All
                                      cudaStream_t stream) {
   TELA_CHECK(pick_path(config, expert, work.shape, false) == MoePath::int8_bf16,
              "moe::wgemm_down_predecoded_int8_bf16: unsupported configuration");
-  smoe::wgemm_down_int8_bf16_predecoded(expert.seppia, decoded,
-                                        reinterpret_cast<const uint16_t*>(act), tokens, work,
-                                        reinterpret_cast<uint16_t*>(down), config, stream);
+  wgemm_down_predecoded_int8_bf16(config, expert.seppia, decoded, reinterpret_cast<const uint16_t*>(act),
+                                  tokens, work, reinterpret_cast<uint16_t*>(down), stream);
 }
 
 }  // namespace tela::kernels::moe

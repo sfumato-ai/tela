@@ -631,14 +631,13 @@ std::size_t measure_turbo_weights(const Safetensors& st, const TurboVAEDConfig& 
   return meas.bump.bytes();
 }
 
-std::vector<std::byte> pack_turbo_weights_host(const Safetensors& st, const TurboVAEDConfig& cfg,
-                                               std::size_t total_bytes) {
-  std::vector<std::byte> staging(total_bytes, std::byte{0});
+void pack_turbo_weights_host(const Safetensors& st, const TurboVAEDConfig& cfg, std::size_t total_bytes,
+                             std::byte* staging) {
+  std::memset(staging, 0, total_bytes);
   auto* fake_base = reinterpret_cast<std::byte*>(std::uintptr_t{0x1000});
   TurboWeights layout{};
-  TurboPacker pack{.st = &st, .bump = Bump::over(fake_base, total_bytes), .host_base = staging.data()};
+  TurboPacker pack{.st = &st, .bump = Bump::over(fake_base, total_bytes), .host_base = staging};
   walk_turbo_weights(pack, cfg, layout);
-  return staging;
 }
 
 void bind_turbo_weights(const TurboVAEDConfig& cfg, Arena& arena, std::size_t total_bytes, TurboWeights& out) {
@@ -664,7 +663,8 @@ TurboVAEDHostWeights TurboVAEDHostWeights::prepare(const std::filesystem::path& 
   TurboVAEDHostWeights host;
   host.cfg_ = probe_config(st, path);
   host.total_bytes_ = measure_turbo_weights(st, host.cfg_);
-  host.staging_ = pack_turbo_weights_host(st, host.cfg_, host.total_bytes_);
+  host.staging_ = Pinned::unpinned(host.total_bytes_);
+  pack_turbo_weights_host(st, host.cfg_, host.total_bytes_, host.staging_->data());
   return host;
 }
 
@@ -703,7 +703,8 @@ std::unique_ptr<TurboVAED> TurboVAED::load(const TurboVAEDHostWeights& host, cud
   impl->cfg = host.cfg_;
   impl->weights_arena.resize(host.total_bytes_);
   bind_turbo_weights(host.cfg_, impl->weights_arena, host.total_bytes_, impl->w);
-  CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), host.staging_.data(), host.total_bytes_,
+  TELA_CHECK(host.staging_ != nullptr, "TurboVAED::load: missing staged host weights");
+  CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), host.staging_->data(), host.total_bytes_,
                              cudaMemcpyHostToDevice, stream));
   gpu::sync_setup(stream);
   impl->loaded = true;
@@ -728,7 +729,8 @@ std::vector<std::unique_ptr<TurboVAED>> TurboVAED::load_replicas(const TurboVAED
     impl->weights_arena.resize(host.total_bytes_);
     bind_turbo_weights(host.cfg_, impl->weights_arena, host.total_bytes_, impl->w);
     gpu::Stream upload_stream = gpu::Stream::create();
-    CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), host.staging_.data(), host.total_bytes_,
+    TELA_CHECK(host.staging_ != nullptr, "TurboVAED::load_replicas: missing staged host weights");
+    CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), host.staging_->data(), host.total_bytes_,
                                cudaMemcpyHostToDevice, upload_stream.get()));
     gpu::sync_setup(upload_stream.get());
     impl->loaded = true;

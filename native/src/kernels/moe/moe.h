@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "kernels/linear/w4a8_signmag.h"
 #include "kernels/moe/types.h"
+#include "wgemm_int8_bf16.h"
 
 #include <seppia_shim/moe.h>
 
@@ -156,6 +157,7 @@ struct AllQuantExpert {
   AsymW4A8Expert asym{};
   bool w13_is_asym_w4a8 = false;
   bool w2_is_asym_w4a8 = false;
+  bool use_int8_bf16 = false;
 };
 static_assert(std::is_trivially_copyable_v<AllQuantExpert>);
 
@@ -167,7 +169,6 @@ enum class MoePath : std::uint8_t {
   mxfp8_120a,
   fp8,
   int8,
-  int8_block32,
   int8_bf16,
   q8,
   bf16_tc,

@@ -1835,8 +1835,10 @@ MoeHeadWeights DitWeights::bind_moe_head(int layer, int head, const std::byte* w
              "magi2 weights: bind_moe_head invalid args");
   const LayerLayout& ll = impl_->layer_layouts[static_cast<std::size_t>(layer)];
   const std::byte* w2_base = w2_dev ? w2_dev : w13_dev;
-  return bind_moe_slots(ll.moe_w13[static_cast<std::size_t>(head)], ll.moe_w2[static_cast<std::size_t>(head)], w13_dev,
-                        w2_base);
+  MoeHeadWeights out = bind_moe_slots(ll.moe_w13[static_cast<std::size_t>(head)],
+                                      ll.moe_w2[static_cast<std::size_t>(head)], w13_dev, w2_base);
+  out.expert.use_int8_bf16 = opts_.moe_shard_count > 1;
+  return out;
 }
 
 }  // namespace tela::models::magi2

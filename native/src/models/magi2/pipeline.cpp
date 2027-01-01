@@ -6,7 +6,7 @@
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/cuda_raii.h"
-#include "core/device_mesh.h"
+#include "gpu/device_mesh.h"
 #include "core/log.h"
 #include "core/parse.h"
 #include "core/perf.h"
@@ -23,6 +23,7 @@
 #include "models/magi2/config.h"
 #include "models/magi2/dit.h"
 #include "models/magi2/kernels/ops.h"
+#include "models/magi2/mesh.h"
 #include "models/magi2/names.h"
 #include "models/magi2/options.h"
 #include "models/magi2/prompt.h"
@@ -594,9 +595,7 @@ class Magi2Pipeline final : public engine::Pipeline {
         }
       }
     }
-    if (plan.extras.devices.size() > 1 && plan.extras.host_weights != HostWeights::shared) {
-      throw parse::ValidationError("magi2: --devices with more than one GPU requires --tier1 shared", "tier1");
-    }
+    if (plan.extras.devices.size() > 1) plan.extras.host_weights = HostWeights::shared;
     plan.loras = opts.loras;
     if (opts.has_explicit_vram_budget) plan.vram_budget = opts.vram_budget_bytes;
     if (opts.has_explicit_ram_budget) plan.host_pin_budget = opts.ram_budget_bytes;
@@ -669,10 +668,7 @@ class Magi2Pipeline final : public engine::Pipeline {
           } else {
           auto resident_stage = std::make_unique<SharedResidentStage>(mesh_->size());
           std::vector<std::string> load_errors(static_cast<std::size_t>(mesh_->size()));
-          std::vector<std::thread> loaders;
-          loaders.reserve(static_cast<std::size_t>(mesh_->size()));
-          for (int rank = 0; rank < mesh_->size(); ++rank) {
-            loaders.emplace_back([&, rank] {
+          run_parallel(mesh_->size(), [&](int rank) {
               try {
                 SharedResidentStage::Participant participant(*resident_stage, rank);
                 set_thread_checkpoint_meta(probed);
@@ -688,9 +684,7 @@ class Magi2Pipeline final : public engine::Pipeline {
               } catch (...) {
                 load_errors[static_cast<std::size_t>(rank)] = "unknown error";
               }
-            });
-          }
-          for (std::thread& loader : loaders) loader.join();
+          });
           resident_stage.reset();
           for (int rank = 0; rank < mesh_->size(); ++rank) {
             if (!load_errors[static_cast<std::size_t>(rank)].empty()) {
@@ -1061,7 +1055,6 @@ class Magi2Pipeline final : public engine::Pipeline {
           qopts.layer_begin = cursor;
           qopts.layer_end = cursor + count;
           qopts.load_tokenizer = (i == 0);
-          qopts.force_resident = true;
           qopts.shared_meta = text_meta_;
           encoders[static_cast<std::size_t>(i)] =
               qwen35::Encoder::open(text_encoder_path_, tokenizer_path_, qopts);
@@ -1121,10 +1114,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       if (multi) {
         const int stages = qwen_stages;
         std::vector<std::string> prep_errors(static_cast<std::size_t>(stages));
-        std::vector<std::thread> loaders;
-        loaders.reserve(static_cast<std::size_t>(stages));
-        for (int i = 0; i < stages; ++i) {
-          loaders.emplace_back([&, i] {
+        run_parallel(stages, [&](int i) {
             try {
               const int qwen_rank = qwen_rank_begin + i;
               encoders[static_cast<std::size_t>(i)]->prepare_weights(static_cast<int>(er.ids.size()),
@@ -1132,9 +1122,7 @@ class Magi2Pipeline final : public engine::Pipeline {
             } catch (const std::exception& e) {
               prep_errors[static_cast<std::size_t>(i)] = e.what();
             }
-          });
-        }
-        for (std::thread& loader : loaders) loader.join();
+        });
         for (int i = 0; i < stages; ++i) {
           TELA_CHECK(prep_errors[static_cast<std::size_t>(i)].empty(),
                      "magi2 mesh text encoder rank " + std::to_string(i) + ": " +
@@ -1585,11 +1573,8 @@ class Magi2Pipeline final : public engine::Pipeline {
           m.barrier = &barrier;
           f.mesh = &m;
         }
-        std::vector<std::thread> drivers;
-        drivers.reserve(static_cast<std::size_t>(ranks));
         std::vector<std::string> failures(static_cast<std::size_t>(ranks));
-        for (int rank = 0; rank < ranks; ++rank) {
-          drivers.emplace_back([&, rank] {
+        run_parallel(ranks, [&](int rank) {
             try {
               const gpu::DeviceGuard rg(mesh_->device_of(rank));
               mesh_dits_[static_cast<std::size_t>(rank)].forward(
@@ -1602,9 +1587,7 @@ class Magi2Pipeline final : public engine::Pipeline {
               failures[static_cast<std::size_t>(rank)] = "unknown error";
               barrier.fail(failures[static_cast<std::size_t>(rank)]);
             }
-          });
-        }
-        for (std::thread& driver : drivers) driver.join();
+        });
         for (int rank = 0; rank < ranks; ++rank) {
           if (!failures[static_cast<std::size_t>(rank)].empty()) {
             throw std::runtime_error("magi2 mesh rank " + std::to_string(rank) + ": " +
@@ -1807,10 +1790,7 @@ class Magi2Pipeline final : public engine::Pipeline {
                   std::unique_ptr<float[]>(new float[std::size_t(frames) * 3u * frame_hw]);
             }
             if (audio_allocated_future.valid()) audio_allocated_future.wait();
-            std::vector<std::thread> workers;
-            workers.reserve(static_cast<std::size_t>(nchunks));
-            for (int i = 0; i < nchunks; ++i) {
-              workers.emplace_back([&, i] {
+            run_parallel(nchunks, [&](int i) {
                 try {
                   const int dev = mesh_->device_of(i);
                   const gpu::DeviceGuard dg(dev);
@@ -1831,9 +1811,7 @@ class Magi2Pipeline final : public engine::Pipeline {
                 } catch (const std::exception& e) {
                   errors[static_cast<std::size_t>(i)] = e.what();
                 }
-              });
-            }
-            for (std::thread& worker : workers) worker.join();
+            });
             for (int i = 0; i < nchunks; ++i) {
               TELA_CHECK(errors[static_cast<std::size_t>(i)].empty(),
                          "magi2 mesh decode chunk " + std::to_string(i) + ": " +
@@ -1896,14 +1874,7 @@ class Magi2Pipeline final : public engine::Pipeline {
             }
           }
         };
-        std::array<std::thread, kFrameConvertWorkers - 1> converters;
-        for (int worker = 1; worker < convert_workers; ++worker) {
-          converters[static_cast<std::size_t>(worker - 1)] = std::thread([&, worker] { convert_range(worker); });
-        }
-        convert_range(0);
-        for (int worker = 1; worker < convert_workers; ++worker) {
-          converters[static_cast<std::size_t>(worker - 1)].join();
-        }
+        run_parallel(convert_workers, convert_range);
         for (int extra = 0; extra < len.tail; ++extra) {
           const std::byte* last = reinterpret_cast<const std::byte*>(res.frames.data() +
                                                                      static_cast<std::size_t>(dec_frames - 1) * frame_hw * 3u);
@@ -2003,10 +1974,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       base.config_json = extras_.dit_config;
       auto resident_stage = std::make_unique<SharedResidentStage>(ranks);
       std::vector<std::string> load_errors(static_cast<std::size_t>(ranks));
-      std::vector<std::thread> loaders;
-      loaders.reserve(static_cast<std::size_t>(ranks));
-      for (int rank = 0; rank < ranks; ++rank) {
-        loaders.emplace_back([&, rank] {
+      run_parallel(ranks, [&](int rank) {
           try {
             SharedResidentStage::Participant participant(*resident_stage, rank);
             set_thread_checkpoint_meta(meta);
@@ -2030,9 +1998,7 @@ class Magi2Pipeline final : public engine::Pipeline {
           } catch (...) {
             load_errors[static_cast<std::size_t>(rank)] = "unknown error";
           }
-        });
-      }
-      for (std::thread& loader : loaders) loader.join();
+      });
       resident_stage.reset();
       for (int rank = 0; rank < ranks; ++rank) {
         if (!load_errors[static_cast<std::size_t>(rank)].empty()) {
@@ -2064,10 +2030,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     if (mesh_active()) {
       const int n = mesh_->size();
       std::vector<std::exception_ptr> errors(static_cast<std::size_t>(n));
-      std::vector<std::thread> workers;
-      workers.reserve(static_cast<std::size_t>(n));
-      for (int rank = 0; rank < n; ++rank) {
-        workers.emplace_back([&, rank] {
+      run_parallel(n, [&](int rank) {
           try {
             const gpu::DeviceGuard guard(mesh_->device_of(rank));
             mesh_->sync_rank(rank);
@@ -2075,9 +2038,7 @@ class Magi2Pipeline final : public engine::Pipeline {
           } catch (...) {
             errors[static_cast<std::size_t>(rank)] = std::current_exception();
           }
-        });
-      }
-      for (std::thread& worker : workers) worker.join();
+      });
       for (const std::exception_ptr& error : errors) {
         if (error) std::rethrow_exception(error);
       }
@@ -2091,17 +2052,12 @@ class Magi2Pipeline final : public engine::Pipeline {
     release_mesh_stage();
     if (mesh_) {
       const int n = static_cast<int>(mesh_dits_.size());
-      std::vector<std::thread> closers;
-      closers.reserve(static_cast<std::size_t>(n));
-      for (int rank = 0; rank < n; ++rank) {
-        closers.emplace_back([&, rank] {
+      run_parallel(n, [&](int rank) {
           const gpu::NothrowDeviceGuard guard(mesh_->device_of(rank));
           Dit local = std::move(mesh_dits_[static_cast<std::size_t>(rank)]);
           try { mesh_->sync_rank(rank); } catch (...) {}
           local.release_vram(mesh_->stream_of(rank));
-        });
-      }
-      for (std::thread& closer : closers) closer.join();
+      });
       mesh_dits_.clear();
       mesh_.reset();
     } else {
@@ -2116,17 +2072,12 @@ class Magi2Pipeline final : public engine::Pipeline {
 
   void release_mesh_stage() noexcept {
     const int n = static_cast<int>(mesh_stage_.size());
-    std::vector<std::thread> closers;
-    closers.reserve(static_cast<std::size_t>(n));
-    for (int rank = 0; rank < n; ++rank) {
-      if (!mesh_stage_[static_cast<std::size_t>(rank)]) continue;
-      closers.emplace_back([&, rank] {
+    run_parallel(n, [&](int rank) {
+      if (!mesh_stage_[static_cast<std::size_t>(rank)]) return;
         const gpu::NothrowDeviceGuard guard(mesh_ ? mesh_->device_of(rank) : device_);
         mesh_stage_[static_cast<std::size_t>(rank)]->release_staging();
         mesh_stage_[static_cast<std::size_t>(rank)].reset();
-      });
-    }
-    for (std::thread& closer : closers) closer.join();
+    });
     mesh_stage_.clear();
   }
 
@@ -2139,15 +2090,15 @@ class Magi2Pipeline final : public engine::Pipeline {
   }
 
   void release_mesh_arenas() noexcept {
-    std::vector<std::thread> closers;
-    closers.reserve(mesh_kv_arenas_.size() + mesh_io_arenas_.size());
-    for (std::size_t i = 0; i < mesh_kv_arenas_.size(); ++i) {
-      closers.emplace_back([&, i] { mesh_kv_arenas_[i].release(); });
-    }
-    for (std::size_t i = 0; i < mesh_io_arenas_.size(); ++i) {
-      closers.emplace_back([&, i] { mesh_io_arenas_[i].release(); });
-    }
-    for (std::thread& closer : closers) closer.join();
+    const int kv_count = static_cast<int>(mesh_kv_arenas_.size());
+    const int total = kv_count + static_cast<int>(mesh_io_arenas_.size());
+    run_parallel(total, [&](int i) {
+      if (i < kv_count) {
+        mesh_kv_arenas_[static_cast<std::size_t>(i)].release();
+      } else {
+        mesh_io_arenas_[static_cast<std::size_t>(i - kv_count)].release();
+      }
+    });
   }
 
   void release_vram_impl(cudaStream_t stream) noexcept {

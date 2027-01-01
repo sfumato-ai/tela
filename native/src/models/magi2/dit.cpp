@@ -460,6 +460,10 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   k.l_audio = in.sizes[1];
   k.l_text = in.sizes[2];
   k.fps_mode = in.fps_mode;
+  k.mesh_rank = in.mesh_rank;
+  k.mesh_ranks = in.mesh_ranks;
+  k.mesh_total_rows = in.mesh_total_rows;
+  k.dense_rows = in.dense_rows;
   k.w13_format = weights_.quant_summary().moe_w13_format;
   k.w2_format = weights_.quant_summary().moe_w2_format;
   k.weights_hash = weights_.weights_hash();
@@ -1743,7 +1747,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
     ensure_spark_perm(spark_sparse_rows(spark_rows, spark_sizes, spark_main_video_rows), stream);
   }
   prepare_workspace(in.total_rows, in.valid_rows, in.sizes, use_spark, in.kv_rows, in.mesh_ranks, in.mesh_rank,
-                    in.mesh_total_rows);
+                    in.mesh_total_rows, in.dense_rows);
   lora::set_sigma(reinterpret_cast<float*>(sigma_arena_.at(0)), in.sigma, stream);
 
   const bool streamed = !weights_.stream_pieces().copies.empty();

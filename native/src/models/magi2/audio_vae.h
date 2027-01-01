@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/ring.h"
 #include "nn/ctx.h"
 
 #include <cuda_runtime.h>
@@ -47,7 +48,7 @@ class AudioVaeHostWeights {
   std::vector<float> mean_;
   std::vector<float> std_;
   std::size_t total_bytes_ = 0;
-  std::vector<std::byte> staging_;
+  std::unique_ptr<Pinned> staging_;
 };
 
 class AudioVae {
