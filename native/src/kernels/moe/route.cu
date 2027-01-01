@@ -202,15 +202,18 @@ generic_scatter_kernel(const std::int32_t* __restrict__ idx, int tokens, int exp
 
 template <int kMaxItems>
 __global__ void __launch_bounds__(k_warp_topk_threads)
-sigmoid_topk_warp32_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens, int experts,
-                           float weight_scale, std::int32_t* __restrict__ idx, float* __restrict__ wts,
-                           std::int32_t* __restrict__ counts) {
+sigmoid_topk_warp32_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens,
+                           int out_token_stride, int experts, float weight_scale, std::int32_t* __restrict__ idx,
+                           float* __restrict__ wts, std::int32_t* __restrict__ counts) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int t = static_cast<int>(blockIdx.x) * k_warp_topk_warps + warp;
   if (t >= tokens) return;
 
-  const float* lrow = logits + static_cast<std::size_t>(t) * static_cast<std::size_t>(experts);
+  const std::size_t h = static_cast<std::size_t>(blockIdx.y);
+  const float* lrow =
+      logits + (h * static_cast<std::size_t>(tokens) + static_cast<std::size_t>(t)) * static_cast<std::size_t>(experts);
+  const float* h_bias = bias ? (bias + h * static_cast<std::size_t>(experts)) : nullptr;
   std::uint64_t keys[kMaxItems];
   float sigs[kMaxItems];
   std::uint32_t alive = 0u;
@@ -221,7 +224,7 @@ sigmoid_topk_warp32_kernel(const float* __restrict__ logits, const float* __rest
     if (e < experts) {
       const float raw_s = sigmoid_f32(lrow[e]);
       const float s = isfinite(raw_s) ? raw_s : 0.0f;
-      const float b = bias ? __ldg(bias + e) : 0.0f;
+      const float b = h_bias ? __ldg(h_bias + e) : 0.0f;
       const float score = s + b + 0.0f;
       keys[i] = (isfinite(raw_s) && !isnan(score))
                     ? pack_argmax(score, static_cast<std::uint32_t>(e))
@@ -284,21 +287,26 @@ sigmoid_topk_warp32_kernel(const float* __restrict__ logits, const float* __rest
 
   const float scale = __shfl_sync(0xFFFFFFFFu, weight_scale / (sum + 1e-12f), 0);
   if (lane < k_topk8) {
-    idx[static_cast<std::size_t>(t) * k_topk8 + lane] = my_picked;
-    wts[static_cast<std::size_t>(t) * k_topk8 + lane] = my_sig * scale;
-    if (counts != nullptr) atomicAdd(&counts[my_picked], 1);
+    const std::size_t out_row = h * static_cast<std::size_t>(out_token_stride) + static_cast<std::size_t>(t);
+    idx[out_row * k_topk8 + lane] = my_picked;
+    wts[out_row * k_topk8 + lane] = my_sig * scale;
+    if (counts != nullptr) atomicAdd(&counts[h * static_cast<std::size_t>(experts) + my_picked], 1);
   }
 }
 
 __global__ void __launch_bounds__(256)
-sigmoid_topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens, int experts,
-                    int top_k, float weight_scale, std::int32_t* __restrict__ idx, float* __restrict__ wts,
-                    std::int32_t* __restrict__ counts) {
+sigmoid_topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int tokens, int out_token_stride,
+                    int experts, int top_k, float weight_scale, std::int32_t* __restrict__ idx,
+                    float* __restrict__ wts, std::int32_t* __restrict__ counts) {
   const int t = static_cast<int>(blockIdx.x);
   if (t >= tokens) return;
-  const float* lrow = logits + static_cast<std::size_t>(t) * experts;
-  std::int32_t* irow = idx + static_cast<std::size_t>(t) * top_k;
-  float* wrow = wts + static_cast<std::size_t>(t) * top_k;
+  const std::size_t h = static_cast<std::size_t>(blockIdx.y);
+  const float* lrow =
+      logits + (h * static_cast<std::size_t>(tokens) + static_cast<std::size_t>(t)) * static_cast<std::size_t>(experts);
+  const float* h_bias = bias ? (bias + h * static_cast<std::size_t>(experts)) : nullptr;
+  const std::size_t out_row = h * static_cast<std::size_t>(out_token_stride) + static_cast<std::size_t>(t);
+  std::int32_t* irow = idx + out_row * static_cast<std::size_t>(top_k);
+  float* wrow = wts + out_row * static_cast<std::size_t>(top_k);
   const int tid = static_cast<int>(threadIdx.x);
 
   __shared__ std::uint64_t sh_key[256];
@@ -322,7 +330,7 @@ sigmoid_topk_kernel(const float* __restrict__ logits, const float* __restrict__ 
       if (used) continue;
       const float raw_s = sigmoid_f32(lrow[e]);
       const float s = isfinite(raw_s) ? raw_s : 0.0f;
-      const float b = bias ? bias[e] : 0.0f;
+      const float b = h_bias ? h_bias[e] : 0.0f;
       const float score = s + b + 0.0f;
       const std::uint64_t key = (isfinite(raw_s) && !isnan(score))
                                     ? pack_argmax(score, static_cast<std::uint32_t>(e))
@@ -358,7 +366,7 @@ sigmoid_topk_kernel(const float* __restrict__ logits, const float* __restrict__ 
     for (int r = 0; r < top_k; ++r) {
       irow[r] = picked[r];
       wrow[r] = picked_s[r] * scale;
-      if (counts != nullptr) atomicAdd(&counts[picked[r]], 1);
+      if (counts != nullptr) atomicAdd(&counts[h * static_cast<std::size_t>(experts) + picked[r]], 1);
     }
   }
 }
@@ -447,40 +455,57 @@ combine_scalar_kernel(const __nv_bfloat16* __restrict__ down, const float* __res
 
 }
 
-void topk(const float* logits_f32, const float* bias_f32, int tokens, std::int32_t* idx, float* wts,
-          std::int32_t* counts, cudaStream_t stream, const Shape& shape, float weight_scale) {
-  TELA_CHECK(tokens >= 0, "moe::topk: negative tokens");
-  if (tokens == 0) return;
+void topk_batched(const float* logits_f32, const float* bias_f32, int heads, int tokens, int out_token_stride,
+                  std::int32_t* idx, float* wts, std::int32_t* counts, cudaStream_t stream, const Shape& shape,
+                  float weight_scale) {
+  TELA_CHECK(heads >= 0 && tokens >= 0, "moe::topk_batched: negative heads or tokens");
+  if (heads == 0 || tokens == 0) return;
+  TELA_CHECK(heads <= 65535 && out_token_stride >= tokens, "moe::topk_batched: invalid heads or out_token_stride");
   TELA_CHECK(shape.experts > 0 && shape.top_k > 0 && shape.top_k <= k_max_generic_topk &&
-               shape.top_k <= shape.experts,
-           "moe::topk: invalid shape");
-  TELA_CHECK(logits_f32 != nullptr && idx != nullptr && wts != nullptr, "moe::topk: null pointer");
-  const std::size_t logits_bytes = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.experts) * sizeof(float);
-  const std::size_t out_bytes = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.top_k) * sizeof(float);
+                 shape.top_k <= shape.experts,
+             "moe::topk_batched: invalid shape");
+  TELA_CHECK(logits_f32 != nullptr && idx != nullptr && wts != nullptr, "moe::topk_batched: null pointer");
+  const std::size_t logits_bytes =
+      static_cast<std::size_t>(heads) * static_cast<std::size_t>(tokens) * static_cast<std::size_t>(shape.experts) *
+      sizeof(float);
+  const std::size_t out_span_rows =
+      static_cast<std::size_t>(heads - 1) * static_cast<std::size_t>(out_token_stride) +
+      static_cast<std::size_t>(tokens);
+  const std::size_t out_bytes = out_span_rows * static_cast<std::size_t>(shape.top_k) * sizeof(float);
   TELA_CHECK(!tela::overlaps(idx, out_bytes, logits_f32, logits_bytes) &&
                  !tela::overlaps(wts, out_bytes, logits_f32, logits_bytes) &&
                  !tela::overlaps(idx, out_bytes, wts, out_bytes),
-             "moe::topk: output overlaps logits or other output");
+             "moe::topk_batched: output overlaps logits or other output");
   if (counts != nullptr) {
-    CUDA_CHECK(cudaMemsetAsync(counts, 0, static_cast<std::size_t>(shape.experts) * sizeof(std::int32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(counts, 0,
+                               static_cast<std::size_t>(heads) * static_cast<std::size_t>(shape.experts) *
+                                   sizeof(std::int32_t),
+                               stream));
   }
   const unsigned warp_grid =
       static_cast<unsigned>((static_cast<std::size_t>(tokens) + k_warp_topk_warps - 1u) / k_warp_topk_warps);
+  const dim3 grid_warp(warp_grid, static_cast<unsigned>(heads));
+  const dim3 grid_generic(static_cast<unsigned>(tokens), static_cast<unsigned>(heads));
   switch (pick_topk_path(shape)) {
     case TopkPath::warp32_128:
-      sigmoid_topk_warp32_kernel<4><<<warp_grid, k_warp_topk_threads, 0, stream>>>(
-          logits_f32, bias_f32, tokens, shape.experts, weight_scale, idx, wts, counts);
+      sigmoid_topk_warp32_kernel<4><<<grid_warp, k_warp_topk_threads, 0, stream>>>(
+          logits_f32, bias_f32, tokens, out_token_stride, shape.experts, weight_scale, idx, wts, counts);
       break;
     case TopkPath::warp32_256:
-      sigmoid_topk_warp32_kernel<8><<<warp_grid, k_warp_topk_threads, 0, stream>>>(
-          logits_f32, bias_f32, tokens, shape.experts, weight_scale, idx, wts, counts);
+      sigmoid_topk_warp32_kernel<8><<<grid_warp, k_warp_topk_threads, 0, stream>>>(
+          logits_f32, bias_f32, tokens, out_token_stride, shape.experts, weight_scale, idx, wts, counts);
       break;
     case TopkPath::generic:
-      sigmoid_topk_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
-          logits_f32, bias_f32, tokens, shape.experts, shape.top_k, weight_scale, idx, wts, counts);
+      sigmoid_topk_kernel<<<grid_generic, 256, 0, stream>>>(
+          logits_f32, bias_f32, tokens, out_token_stride, shape.experts, shape.top_k, weight_scale, idx, wts, counts);
       break;
   }
   CUDA_CHECK(cudaGetLastError());
+}
+
+void topk(const float* logits_f32, const float* bias_f32, int tokens, std::int32_t* idx, float* wts,
+          std::int32_t* counts, cudaStream_t stream, const Shape& shape, float weight_scale) {
+  topk_batched(logits_f32, bias_f32, 1, tokens, tokens, idx, wts, counts, stream, shape, weight_scale);
 }
 
 void route(const std::int32_t* idx, int tokens, const RouteWork& work, cudaStream_t stream) {

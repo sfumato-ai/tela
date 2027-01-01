@@ -1134,6 +1134,37 @@ heads_transpose_kernel(const ElemT* __restrict__ src, ElemT* __restrict__ dst, i
   }
 }
 
+__global__ void __launch_bounds__(k_block)
+bf16_to_f32_heads_chunk_vec8_kernel(const uint4* __restrict__ src_hsd, float4* __restrict__ dst_hcd,
+                                    std::size_t src_head_stride_v, std::size_t row_begin_v, std::size_t chunk_vecs) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (idx >= chunk_vecs) return;
+  const std::size_t h = static_cast<std::size_t>(blockIdx.y);
+  const uint4 raw = __ldg(src_hsd + h * src_head_stride_v + row_begin_v + idx);
+  __nv_bfloat162 p0, p1, p2, p3;
+  std::memcpy(&p0, &raw.x, sizeof(p0));
+  std::memcpy(&p1, &raw.y, sizeof(p1));
+  std::memcpy(&p2, &raw.z, sizeof(p2));
+  std::memcpy(&p3, &raw.w, sizeof(p3));
+  const float2 f0 = __bfloat1622float2(p0);
+  const float2 f1 = __bfloat1622float2(p1);
+  const float2 f2 = __bfloat1622float2(p2);
+  const float2 f3 = __bfloat1622float2(p3);
+  float4* dst = dst_hcd + (h * chunk_vecs + idx) * 2u;
+  dst[0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+  dst[1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+}
+
+__global__ void __launch_bounds__(k_block)
+bf16_to_f32_heads_chunk_scalar_kernel(const __nv_bfloat16* __restrict__ src_hsd, float* __restrict__ dst_hcd,
+                                      std::size_t src_head_stride, std::size_t row_begin_off,
+                                      std::size_t chunk_elems) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  if (idx >= chunk_elems) return;
+  const std::size_t h = static_cast<std::size_t>(blockIdx.y);
+  dst_hcd[h * chunk_elems + idx] = __bfloat162float(src_hsd[h * src_head_stride + row_begin_off + idx]);
+}
+
 __device__ __forceinline__ std::uint32_t swap_nibbles_u32(std::uint32_t v) noexcept {
   return ((v & 0x0F0F0F0Fu) << 4) | ((v & 0xF0F0F0F0u) >> 4);
 }
@@ -1667,6 +1698,40 @@ void heads_to_shd_bf16(const __nv_bfloat16* src_hsd, __nv_bfloat16* dst_shd, int
                                      int d_head, cudaStream_t stream) {
   launch_heads_transpose<false>(src_hsd, dst_shd, rows, num_heads, d_head,
                                          "magi2::ops::heads_to_shd_bf16", stream);
+}
+
+void bf16_to_f32_heads_chunk(const __nv_bfloat16* src_hsd, float* dst_hcd, int heads, int src_rows, int row_begin,
+                             int chunk_rows, int d_head, cudaStream_t stream) {
+  TELA_CHECK(heads >= 0 && src_rows >= 0 && row_begin >= 0 && chunk_rows >= 0 && d_head > 0,
+             "magi2::ops::bf16_to_f32_heads_chunk: invalid dims");
+  if (heads == 0 || chunk_rows == 0) return;
+  TELA_CHECK(heads <= 65535 && row_begin <= src_rows && chunk_rows <= src_rows - row_begin,
+             "magi2::ops::bf16_to_f32_heads_chunk: slice out of range");
+  TELA_CHECK(src_hsd != nullptr && dst_hcd != nullptr, "magi2::ops::bf16_to_f32_heads_chunk: null pointer");
+  const std::size_t src_bytes =
+      std::size_t(heads) * std::size_t(src_rows) * std::size_t(d_head) * sizeof(__nv_bfloat16);
+  const std::size_t dst_bytes =
+      std::size_t(heads) * std::size_t(chunk_rows) * std::size_t(d_head) * sizeof(float);
+  TELA_CHECK(!overlaps(dst_hcd, dst_bytes, src_hsd, src_bytes),
+             "magi2::ops::bf16_to_f32_heads_chunk: buffer overlap");
+  if ((d_head & 7) == 0 && is_aligned16(src_hsd) && is_aligned16(dst_hcd)) {
+    const std::size_t vec_d = static_cast<std::size_t>(d_head >> 3);
+    const std::size_t src_head_stride_v = std::size_t(src_rows) * vec_d;
+    const std::size_t row_begin_v = std::size_t(row_begin) * vec_d;
+    const std::size_t chunk_vecs = std::size_t(chunk_rows) * vec_d;
+    const dim3 grid(blocks_for(chunk_vecs, k_block), static_cast<unsigned>(heads));
+    bf16_to_f32_heads_chunk_vec8_kernel<<<grid, k_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(src_hsd), reinterpret_cast<float4*>(dst_hcd), src_head_stride_v, row_begin_v,
+        chunk_vecs);
+  } else {
+    const std::size_t src_head_stride = std::size_t(src_rows) * std::size_t(d_head);
+    const std::size_t row_begin_off = std::size_t(row_begin) * std::size_t(d_head);
+    const std::size_t chunk_elems = std::size_t(chunk_rows) * std::size_t(d_head);
+    const dim3 grid(blocks_for(chunk_elems, k_block), static_cast<unsigned>(heads));
+    bf16_to_f32_heads_chunk_scalar_kernel<<<grid, k_block, 0, stream>>>(
+        src_hsd, dst_hcd, src_head_stride, row_begin_off, chunk_elems);
+  }
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void nvfp4_swap_nibbles_inplace(std::uint8_t* data, std::size_t bytes, cudaStream_t stream) {

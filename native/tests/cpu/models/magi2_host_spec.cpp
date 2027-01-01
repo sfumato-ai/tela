@@ -2978,6 +2978,111 @@ void test_vram_ram_pin_matrix() {
               tight_stepdown_cells);
 }
 
+void test_dynamic_stream_moe_and_router_chunk() {
+  constexpr std::size_t k_mib = std::size_t{1024} * 1024u;
+  constexpr std::size_t k_gib = std::size_t{1024} * k_mib;
+  const m2::Config cfg = m2::Config::magi2_482b();
+  const std::size_t per_tok_nvfp4 = m2::moe_scratch_bytes_per_token(cfg, false);
+  const std::size_t per_tok_convrot = m2::moe_scratch_bytes_per_token(cfg, true);
+  const std::vector<std::size_t> pieces(420u, 512u * k_mib);
+  constexpr int k_rows_62k = 61990;
+  constexpr int k_rows_30k = 30680;
+  const std::size_t fixed_w = 768u * k_mib;
+  const std::size_t base_s = 1024u * k_mib;
+  const std::size_t upload_ws = 16u * k_mib;
+
+  auto plan_for = [&](std::size_t usable_b, int rows, std::size_t per_tok, bool allow_res) {
+    m2::VramPlanInput pin{};
+    pin.total_usable_bytes = usable_b;
+    pin.piece_bytes = pieces;
+    pin.min_ring_slots = 3;
+    pin.ring_slot_bytes = 512u * k_mib;
+    pin.upload_scratch_bytes = upload_ws;
+    pin.fixed_work_bytes = fixed_w;
+    pin.base_dit_scratch_bytes = base_s;
+    pin.total_rows = rows;
+    pin.moe_bytes_per_token = per_tok;
+    pin.allow_resident_weights = allow_res;
+    return m2::plan_vram(pin);
+  };
+
+  // Tight VRAM (<= 16 GiB): streaming moe_token_chunk stays <= 4096 (M0/M1/M2/16G unchanged).
+  for (std::size_t vram_g : {std::size_t{4}, std::size_t{8}, std::size_t{12}, std::size_t{16}}) {
+    const m2::VramPlan vp = plan_for(vram_g * k_gib, k_rows_62k, per_tok_nvfp4, true);
+    if (vp.fits) {
+      check::require(vp.moe_token_chunk <= m2::k_stream_moe_chunk,
+                     "tight VRAM (<=16 GiB) must not expand streaming moe_token_chunk above 4096");
+      check::require(vp.peak_bytes <= vram_g * k_gib, "tight VRAM plan must stay <= cap");
+    }
+  }
+
+  // Roomy VRAM (24G / 48G / 96G): dynamically expands streaming moe_token_chunk up to 32768 with bounded scratch delta.
+  const std::size_t base_moe = per_tok_nvfp4 * static_cast<std::size_t>(m2::k_stream_moe_chunk);
+  {
+    const m2::VramPlan vp24 = plan_for(22u * k_gib, k_rows_62k, per_tok_nvfp4, true);
+    check::require(vp24.fits && !vp24.all_resident && vp24.moe_token_chunk == 8192,
+                   "24G (~22 GiB usable) NVFP4/EXL3 must expand streaming moe_token_chunk to 8192");
+    check::require(per_tok_nvfp4 * static_cast<std::size_t>(vp24.moe_token_chunk) - base_moe <= 512u * k_mib,
+                   "24G extra MoE scratch delta must stay <= 512 MiB");
+    check::require(vp24.peak_bytes <= 22u * k_gib, "24G plan must stay <= cap");
+  }
+  {
+    const m2::VramPlan vp48 = plan_for(45u * k_gib, k_rows_62k, per_tok_nvfp4, true);
+    check::require(vp48.fits && !vp48.all_resident && vp48.moe_token_chunk == 16384,
+                   "48G (~45 GiB usable) NVFP4/EXL3 must expand streaming moe_token_chunk to 16384");
+    check::require(vp48.peak_bytes <= 45u * k_gib, "48G plan must stay <= cap");
+  }
+  {
+    const m2::VramPlan vp96 = plan_for(92u * k_gib, k_rows_62k, per_tok_nvfp4, true);
+    check::require(vp96.fits && !vp96.all_resident && vp96.moe_token_chunk == 32768,
+                   "96G (~92 GiB usable) NVFP4/EXL3 must expand streaming moe_token_chunk to 32768");
+    check::require(per_tok_nvfp4 * static_cast<std::size_t>(vp96.moe_token_chunk) - base_moe <= 2u * k_gib,
+                   "96G extra MoE scratch delta must stay <= 2 GiB");
+    check::require(vp96.peak_bytes <= 92u * k_gib, "96G plan must stay <= cap");
+  }
+  {
+    const m2::VramPlan vp96_30k = plan_for(92u * k_gib, k_rows_30k, per_tok_nvfp4, true);
+    check::require(vp96_30k.fits && vp96_30k.moe_token_chunk == k_rows_30k,
+                   "96G with 30680 rows must fit entire sequence in 1 MoE chunk");
+  }
+  {
+    const m2::VramPlan vp96_cr = plan_for(92u * k_gib, k_rows_62k, per_tok_convrot, true);
+    check::require(vp96_cr.fits && vp96_cr.moe_token_chunk == 16384 &&
+                       per_tok_convrot * static_cast<std::size_t>(vp96_cr.moe_token_chunk) -
+                               per_tok_convrot * static_cast<std::size_t>(m2::k_stream_moe_chunk) <=
+                           2u * k_gib,
+                   "96G non-asym ConvRot must respect <= 2 GiB extra scratch delta");
+  }
+
+  // Router chunk sizing: rt_scope bytes must never exceed moe_scope per-chunk budget (0 B peak VRAM increase on M0),
+  // and L2-aware sizing keeps x_heads_f32 + logits resident inside ~75% of L2.
+  for (int moe_chunk : {1024, 4096, 8192, 16384, 32768}) {
+    const int rt = m2::pick_router_token_chunk(k_rows_62k, moe_chunk, cfg.moe_heads, cfg.moe_d_head(),
+                                               cfg.moe_experts, per_tok_nvfp4, 0u);
+    const std::size_t rt_bytes = static_cast<std::size_t>(cfg.moe_heads) * static_cast<std::size_t>(rt) *
+                                 static_cast<std::size_t>(cfg.moe_d_head() + cfg.moe_experts) * sizeof(float);
+    const std::size_t moe_bytes = static_cast<std::size_t>(moe_chunk) * per_tok_nvfp4;
+    check::require(rt >= 1 && rt <= m2::k_max_router_token_chunk && rt <= moe_chunk && rt_bytes <= moe_bytes,
+                   "router chunk must stay bounded by moe_scope scratch budget");
+  }
+  check::require(m2::pick_router_token_chunk(k_rows_62k, 8192, cfg.moe_heads, cfg.moe_d_head(), cfg.moe_experts,
+                                             per_tok_nvfp4, 72u * k_mib) == 1024,
+                 "72 MiB L2 (4090) must select 1024 router chunk to keep 48 MiB working set L2-resident");
+  check::require(m2::pick_router_token_chunk(k_rows_62k, 32768, cfg.moe_heads, cfg.moe_d_head(), cfg.moe_experts,
+                                             per_tok_nvfp4, 128u * k_mib) == 2048,
+                 "128 MiB L2 (PRO 6000) must select 2048 router chunk to keep 96 MiB working set L2-resident");
+  // Adversarial synthetic model where rt_per_tok > moe_per_tok must still clamp rt_bytes <= moe_bytes.
+  {
+    const int rt_adv = m2::pick_router_token_chunk(4096, 1024, 32, 512, 256, std::size_t{4096});
+    const std::size_t rt_bytes = static_cast<std::size_t>(32) * static_cast<std::size_t>(rt_adv) *
+                                 static_cast<std::size_t>(512 + 256) * sizeof(float);
+    check::require(rt_adv >= 1 && rt_bytes <= std::size_t{1024} * std::size_t{4096},
+                   "adversarial router chunk must clamp to moe_budget");
+  }
+
+  std::printf("PASS magi2_host_spec: dynamic streaming moe_token_chunk & router chunk sizing ok\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3001,5 +3106,6 @@ int main() {
     test_resume_validation_and_hessian_dir_guard(tmp.dir);
     test_issue_675_regressions(tmp.dir);
     test_vram_ram_pin_matrix();
+    test_dynamic_stream_moe_and_router_chunk();
   });
 }

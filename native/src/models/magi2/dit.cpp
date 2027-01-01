@@ -1529,9 +1529,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         auto router_wts_all = c.alloc<float>(cfg.moe_heads, eff_s * top_k);
         {
           const auto rt_scope = c.scope();
-          const int rt_chunk = std::min(eff_s, k_min_moe_token_chunk);
-          auto x_head_f32 = c.alloc<float>(rt_chunk, d_head);
-          auto logits = c.alloc<float>(rt_chunk, n_exp);
+          const int rt_chunk = pick_router_token_chunk(eff_s, std::min(eff_s, moe_chunk_limit), cfg.moe_heads, d_head,
+                                                       n_exp, moe_bytes_per_token(), profile_.facts.l2);
+          auto x_heads_f32 = c.alloc<float>(cfg.moe_heads * rt_chunk, d_head);
+          auto logits = c.alloc<float>(cfg.moe_heads * rt_chunk, n_exp);
           kmoe::Shape kshape{};
           kshape.hidden = d_head;
           kshape.inter = e_inter;
@@ -1540,19 +1541,38 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           kshape.act = kmoe::ActKind::swiglu7;
 
           if (!measuring) {
-            for (int h = 0; h < cfg.moe_heads; ++h) {
-              for (int r0 = 0; r0 < eff_s; r0 += rt_chunk) {
-                const int cnt = std::min(rt_chunk, eff_s - r0);
-                const __nv_bfloat16* x_head_ptr =
-                    routed_heads.data + (std::size_t(h) * std::size_t(eff_s) + std::size_t(r0)) * std::size_t(d_head);
-                norm::bf16_to_f32(x_head_ptr, x_head_f32.data, static_cast<std::size_t>(cnt) * d_head, stream);
-                run_f32_gemm(mw.router_weight + std::size_t(h) * n_exp * d_head, x_head_f32.data, logits.data, cnt,
-                             n_exp, d_head, blas_ws.data, blas_ws.bytes, stream);
-                kmoe::topk(logits.data, mw.router_expert_bias + std::size_t(h) * n_exp, cnt,
-                           router_idx_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k,
-                           router_wts_all.data + (std::size_t(h) * eff_s + std::size_t(r0)) * top_k, nullptr, stream,
-                           kshape, cfg.moe_route_scale);
-              }
+            for (int r0 = 0; r0 < eff_s; r0 += rt_chunk) {
+              const int cnt = std::min(rt_chunk, eff_s - r0);
+              tela::magi2::ops::bf16_to_f32_heads_chunk(routed_heads.data, x_heads_f32.data, cfg.moe_heads, eff_s, r0,
+                                                        cnt, d_head, stream);
+              linear::DenseGemm g{};
+              g.w = mw.router_weight;
+              g.x = x_heads_f32.data;
+              g.y = logits.data;
+              g.m = cnt;
+              g.n = n_exp;
+              g.k = d_head;
+              g.ab_type = CUDA_R_32F;
+              g.cd_type = CUDA_R_32F;
+              g.compute = CUBLAS_COMPUTE_32F;
+              g.trans_w = true;
+              g.trans_x = false;
+              g.ldw = d_head;
+              g.ldx = d_head;
+              g.ldy = n_exp;
+              g.batches = cfg.moe_heads;
+              g.stride_w = std::int64_t(n_exp) * d_head;
+              g.stride_x = std::int64_t(cnt) * d_head;
+              g.stride_y = std::int64_t(cnt) * n_exp;
+              g.alpha = 1.0f;
+              g.beta = 0.0f;
+              g.workspace = blas_ws.data;
+              g.workspace_bytes = blas_ws.bytes;
+              linear::dense_gemm(g, stream);
+              kmoe::topk_batched(logits.data, mw.router_expert_bias, cfg.moe_heads, cnt, eff_s,
+                                 router_idx_all.data + std::size_t(r0) * top_k,
+                                 router_wts_all.data + std::size_t(r0) * top_k, nullptr, stream, kshape,
+                                 cfg.moe_route_scale);
             }
           }
         }

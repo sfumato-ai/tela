@@ -294,14 +294,22 @@ inline VramPlan plan_vram(const VramPlanInput& in) {
   const int min_s = std::clamp(in.min_ring_slots, 1, n_pieces);
   const int plus_s = std::min(min_s + 1, n_pieces);
   const std::size_t ring_min = ring_arena_bytes(min_s, slot_bytes, in.upload_scratch_bytes, align);
+  const std::size_t ring_plus_est =
+      (plus_s > min_s) ? ring_arena_bytes(plus_s, slot_bytes, in.upload_scratch_bytes, align) : ring_min;
 
   int stream_chunk = k_min_moe_token_chunk;
   if (in.allow_resident_weights) {
-    const int pref = std::clamp(in.total_rows, k_min_moe_token_chunk, k_stream_moe_chunk);
-    const int pref_aligned = std::max(k_min_moe_token_chunk, (pref / k_moe_token_chunk_align) * k_moe_token_chunk_align);
     const std::size_t avail_for_stream =
         vram::sat_sub(in.total_usable_bytes, vram::sat_add(in.fixed_work_bytes, ring_min));
-    stream_chunk = std::min(pref_aligned, pick_chunk_fitting(avail_for_stream));
+    const std::size_t headroom_above_base = vram::sat_sub(
+        vram::sat_sub(in.total_usable_bytes, vram::sat_add(in.fixed_work_bytes, ring_plus_est)),
+        dit_scratch(k_stream_moe_chunk));
+    stream_chunk = pick_stream_moe_chunk(in.total_rows, in.moe_bytes_per_token, in.total_usable_bytes,
+                                         vram::sat_sub(avail_for_stream, in.base_dit_scratch_bytes),
+                                         headroom_above_base);
+    while (stream_chunk > k_min_moe_token_chunk && dit_scratch(stream_chunk) > avail_for_stream) {
+      stream_chunk = std::max(k_min_moe_token_chunk, stream_chunk - k_moe_token_chunk_align);
+    }
   }
   const std::size_t stream_scratch = dit_scratch(stream_chunk);
 

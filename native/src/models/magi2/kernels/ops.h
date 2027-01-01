@@ -78,6 +78,9 @@ void heads_to_hsd_bf16(const __nv_bfloat16* src_shd, __nv_bfloat16* dst_hsd, int
 void heads_to_shd_bf16(const __nv_bfloat16* src_hsd, __nv_bfloat16* dst_shd, int rows, int num_heads,
                                      int d_head, cudaStream_t stream);
 
+void bf16_to_f32_heads_chunk(const __nv_bfloat16* src_hsd, float* dst_hcd, int heads, int src_rows, int row_begin,
+                             int chunk_rows, int d_head, cudaStream_t stream);
+
 void nvfp4_swap_nibbles_inplace(std::uint8_t* data, std::size_t bytes, cudaStream_t stream);
 
 void nvfp4_unswizzle_128x4(const std::uint8_t* src, std::uint8_t* dst, int planes, int rows, int scale_cols,

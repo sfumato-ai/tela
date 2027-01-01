@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string_view>
 
@@ -101,7 +102,11 @@ inline constexpr int k_moe_token_chunk_align = 1024;
 inline constexpr int k_min_moe_token_chunk = k_moe_token_chunk_align;
 inline constexpr int k_stream_moe_chunk = 4096;
 inline constexpr int k_max_moe_token_chunk = 32768;
+inline constexpr int k_max_router_token_chunk = 16384;
 inline constexpr std::size_t k_moe_tile_args_bytes = 16u;
+inline constexpr std::size_t k_stream_moe_expand_min_vram = std::size_t(20) << 30;
+inline constexpr std::size_t k_stream_moe_max_extra_bytes = std::size_t(2) << 30;
+inline constexpr std::size_t k_stream_moe_extra_vram_divisor = 40u;
 
 constexpr std::size_t moe_scratch_bytes_per_token(const Config& cfg, bool has_non_asym_convrot) noexcept {
   const std::size_t d_head = static_cast<std::size_t>(cfg.moe_d_head());
@@ -131,6 +136,63 @@ constexpr int pick_moe_token_chunk(int total_rows, std::size_t bytes_per_token,
 constexpr int pick_moe_token_chunk(int total_rows, const Config& cfg, std::size_t scratch_budget_bytes,
                                    bool has_non_asym_convrot) noexcept {
   return pick_moe_token_chunk(total_rows, moe_scratch_bytes_per_token(cfg, has_non_asym_convrot), scratch_budget_bytes);
+}
+
+constexpr int pick_stream_moe_chunk(int total_rows, std::size_t bytes_per_token, std::size_t total_usable_bytes,
+                                    std::size_t avail_for_moe_scratch,
+                                    std::size_t headroom_above_base_chunk) noexcept {
+  const int fit = pick_moe_token_chunk(total_rows, bytes_per_token, avail_for_moe_scratch);
+  const int base_pref = std::clamp(total_rows, k_min_moe_token_chunk, k_stream_moe_chunk);
+  const int base_aligned =
+      std::max(k_min_moe_token_chunk, (base_pref / k_moe_token_chunk_align) * k_moe_token_chunk_align);
+  if (total_usable_bytes < k_stream_moe_expand_min_vram || bytes_per_token == 0u ||
+      total_rows <= k_stream_moe_chunk) {
+    return std::min(base_aligned, fit);
+  }
+  const std::size_t extra_cap = std::min(
+      std::min(k_stream_moe_max_extra_bytes, total_usable_bytes / k_stream_moe_extra_vram_divisor),
+      headroom_above_base_chunk / 4u);
+  const std::size_t max_sz = std::numeric_limits<std::size_t>::max();
+  if (static_cast<std::size_t>(k_stream_moe_chunk) > max_sz / bytes_per_token) return std::min(base_aligned, fit);
+  const std::size_t base_bytes = bytes_per_token * static_cast<std::size_t>(k_stream_moe_chunk);
+  int best_cap = k_stream_moe_chunk;
+  for (int cand = k_stream_moe_chunk * 2; cand <= k_max_moe_token_chunk; cand *= 2) {
+    const std::size_t cand_rows = static_cast<std::size_t>(std::min(total_rows, cand));
+    if (cand_rows > max_sz / bytes_per_token) break;
+    const std::size_t cand_bytes = bytes_per_token * cand_rows;
+    if (cand_bytes >= base_bytes && (cand_bytes - base_bytes) <= extra_cap) {
+      best_cap = cand;
+    } else {
+      break;
+    }
+  }
+  return std::min(best_cap, fit);
+}
+
+constexpr int pick_router_token_chunk(int eff_s, int moe_chunk, int moe_heads, int d_head, int n_exp,
+                                      std::size_t moe_bytes_per_tok, std::size_t l2_bytes = 0u,
+                                      int max_chunk = k_max_router_token_chunk) noexcept {
+  if (eff_s <= 0) return 0;
+  const int eff_moe = std::max(1, std::min(eff_s, moe_chunk > 0 ? moe_chunk : eff_s));
+  const int base_cap = std::max(1, std::min(eff_moe, max_chunk > 0 ? max_chunk : eff_moe));
+  if (moe_heads <= 0 || d_head <= 0 || n_exp <= 0) return base_cap;
+  const std::size_t rt_per_tok =
+      static_cast<std::size_t>(moe_heads) * (static_cast<std::size_t>(d_head) + static_cast<std::size_t>(n_exp)) *
+      sizeof(float);
+  std::size_t cap_rows = static_cast<std::size_t>(base_cap);
+  if (moe_bytes_per_tok > 0u && rt_per_tok > 0u) {
+    const std::size_t moe_budget = static_cast<std::size_t>(eff_moe) * moe_bytes_per_tok;
+    cap_rows = std::min(cap_rows, std::max<std::size_t>(1u, moe_budget / rt_per_tok));
+  }
+  if (l2_bytes > 0u && rt_per_tok > 0u) {
+    const std::size_t l2_rows = ((l2_bytes * 3u) / 4u) / rt_per_tok;
+    const std::size_t l2_aligned = std::max<std::size_t>(
+        static_cast<std::size_t>(k_min_moe_token_chunk),
+        (l2_rows / static_cast<std::size_t>(k_moe_token_chunk_align)) *
+            static_cast<std::size_t>(k_moe_token_chunk_align));
+    cap_rows = std::min(cap_rows, l2_aligned);
+  }
+  return static_cast<int>(std::clamp<std::size_t>(cap_rows, std::size_t{1}, static_cast<std::size_t>(base_cap)));
 }
 
 inline constexpr int k_qkv_chunk_off = -1;

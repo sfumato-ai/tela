@@ -125,6 +125,10 @@ inline RouteWork bind_route_work(void* scratch, std::size_t scratch_bytes, int m
 void topk(const float* logits_f32, const float* bias_f32, int tokens, std::int32_t* idx, float* wts,
           std::int32_t* counts, cudaStream_t stream, const Shape& shape, float weight_scale = 1.0f);
 
+void topk_batched(const float* logits_f32, const float* bias_f32, int heads, int tokens, int out_token_stride,
+                  std::int32_t* idx, float* wts, std::int32_t* counts, cudaStream_t stream, const Shape& shape,
+                  float weight_scale = 1.0f);
+
 void route(const std::int32_t* idx, int tokens, const RouteWork& work, cudaStream_t stream);
 
 void wgemm_up(const ExpertWeight& weight, const __nv_bfloat16* x, int tokens, const RouteWork& work,

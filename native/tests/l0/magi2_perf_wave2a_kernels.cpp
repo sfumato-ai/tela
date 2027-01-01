@@ -4,8 +4,10 @@
 #include "core/bf16.h"
 #include "core/check.h"
 #include "gpu/profile.h"
+#include "kernels/linear/blas.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
+#include "kernels/norm/norm.h"
 #include "models/magi2/kernels/ops.h"
 
 #include <seppia_shim/moe.h>
@@ -1802,7 +1804,274 @@ void test_ops_negative_guards(const GpuContext& ctx) {
           "direct_i8 group_size not dividing inter");
     }
   }
+
+  // Batched MoE router negative fail-fast guards (bf16_to_f32_heads_chunk & kmoe::topk_batched).
+  {
+    auto d_src = DeviceArray<__nv_bfloat16>::zeroed(4096);
+    auto d_dst = DeviceArray<float>::zeroed(4096);
+    auto d_idx = DeviceArray<std::int32_t>::zeroed(1024);
+    auto d_wts = DeviceArray<float>::zeroed(1024);
+    kmoe::Shape sh{};
+    sh.experts = 64;
+    sh.top_k = 8;
+
+    require_throws(
+        [&] { tela::magi2::ops::bf16_to_f32_heads_chunk(nullptr, d_dst.get(), 2, 16, 0, 8, 64, ctx.stream.get()); },
+        "bf16_to_f32_heads_chunk null src");
+    require_throws(
+        [&] { tela::magi2::ops::bf16_to_f32_heads_chunk(d_src.get(), d_dst.get(), 2, 16, 10, 8, 64, ctx.stream.get()); },
+        "bf16_to_f32_heads_chunk slice out of range");
+    require_throws(
+        [&] {
+          tela::magi2::ops::bf16_to_f32_heads_chunk(d_src.get(), reinterpret_cast<float*>(d_src.get()), 2, 16, 0, 8, 64,
+                                                    ctx.stream.get());
+        },
+        "bf16_to_f32_heads_chunk overlap");
+    require_throws(
+        [&] {
+          kmoe::topk_batched(d_dst.get(), nullptr, 2, 8, 4, d_idx.get(), d_wts.get(), nullptr, ctx.stream.get(), sh);
+        },
+        "topk_batched out_token_stride < tokens");
+    require_throws(
+        [&] {
+          kmoe::topk_batched(d_dst.get(), nullptr, 2, 8, 8, reinterpret_cast<std::int32_t*>(d_dst.get()), d_wts.get(),
+                             nullptr, ctx.stream.get(), sh);
+        },
+        "topk_batched idx overlaps logits");
+    require_throws(
+        [&] {
+          kmoe::topk_batched(d_dst.get(), nullptr, -1, 8, 8, d_idx.get(), d_wts.get(), nullptr, ctx.stream.get(), sh);
+        },
+        "topk_batched negative heads");
+  }
   std::printf("  [PASS] ops negative fail-fast guards ok\n");
+}
+
+void test_batched_moe_router_oracle(const GpuContext& ctx, bool fast_mode) {
+  TestRng rng(0x524F5554ULL);
+  struct Case {
+    const char* name;
+    int heads;
+    int eff_s;
+    int rt_chunk;
+    int d_head;
+    int experts;
+    int top_k;
+    bool with_counts;
+  };
+  const std::vector<Case> cases =
+      fast_mode
+          ? std::vector<Case>{
+                {"empty_0", 4, 0, 64, 64, 256, 8, false},
+                {"warp256_vec8", 16, 515, 256, 512, 256, 8, false},
+                {"warp128_scalar", 3, 73, 32, 67, 64, 8, true},
+                {"generic_topk", 4, 35, 16, 64, 12, 4, true},
+            }
+          : std::vector<Case>{
+                {"empty_0", 4, 0, 64, 64, 256, 8, false},
+                {"single_head_m1", 1, 1, 1, 512, 256, 8, false},
+                {"warp256_vec8_multi_chunk", 16, 2051, 1024, 512, 256, 8, false},
+                {"warp128_scalar_odd", 4, 137, 64, 67, 64, 8, true},
+                {"generic_topk_multi", 4, 65, 32, 64, 12, 4, true},
+            };
+
+  auto d_blas_ws = DeviceArray<std::byte>::uninit(std::size_t{32} << 20);
+  for (const Case& tc : cases) {
+    kmoe::Shape kshape{};
+    kshape.hidden = tc.d_head;
+    kshape.inter = 2048;
+    kshape.experts = tc.experts;
+    kshape.top_k = tc.top_k;
+    kshape.act = kmoe::ActKind::swiglu7;
+    constexpr float k_route_scale = 5.16f;
+
+    if (tc.eff_s == 0) {
+      tela::magi2::ops::bf16_to_f32_heads_chunk(nullptr, nullptr, tc.heads, 0, 0, 0, tc.d_head, ctx.stream.get());
+      kmoe::topk_batched(nullptr, nullptr, tc.heads, 0, 0, nullptr, nullptr, nullptr, ctx.stream.get(), kshape,
+                         k_route_scale);
+      ctx.sync();
+      continue;
+    }
+
+    const std::size_t x_elems = static_cast<std::size_t>(tc.heads) * tc.eff_s * tc.d_head;
+    const std::size_t w_elems = static_cast<std::size_t>(tc.heads) * tc.experts * tc.d_head;
+    const std::size_t b_elems = static_cast<std::size_t>(tc.heads) * tc.experts;
+    const std::size_t out_elems = static_cast<std::size_t>(tc.heads) * tc.eff_s * tc.top_k;
+
+    std::vector<__nv_bfloat16> h_x(x_elems);
+    std::vector<float> h_w(w_elems);
+    std::vector<float> h_b(b_elems);
+    for (auto& v : h_x) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal() * 0.5));
+    for (auto& v : h_w) v = static_cast<float>(rng.normal() * 0.2);
+    for (auto& v : h_b) v = static_cast<float>(rng.normal() * 0.1);
+
+    auto d_x = DeviceArray<__nv_bfloat16>::guarded(x_elems, 4096);
+    auto d_w = DeviceArray<float>::guarded(w_elems, 4096);
+    auto d_b = DeviceArray<float>::guarded(b_elems, 4096);
+    d_x.upload(h_x);
+    d_w.upload(h_w);
+    d_b.upload(h_b);
+
+    auto d_idx_ref = DeviceArray<std::int32_t>::guarded(out_elems, 4096);
+    auto d_wts_ref = DeviceArray<float>::guarded(out_elems, 4096);
+    auto d_idx_bat = DeviceArray<std::int32_t>::guarded(out_elems, 4096);
+    auto d_wts_bat = DeviceArray<float>::guarded(out_elems, 4096);
+    auto d_cnt_ref = DeviceArray<std::int32_t>::zeroed(b_elems);
+    auto d_cnt_bat = DeviceArray<std::int32_t>::zeroed(b_elems);
+    auto d_x_f32_ref = DeviceArray<float>::guarded(static_cast<std::size_t>(tc.rt_chunk) * tc.d_head, 4096);
+    auto d_log_ref = DeviceArray<float>::guarded(static_cast<std::size_t>(tc.rt_chunk) * tc.experts, 4096);
+    auto d_x_f32_bat = DeviceArray<float>::guarded(static_cast<std::size_t>(tc.heads) * tc.rt_chunk * tc.d_head, 4096);
+    auto d_log_bat = DeviceArray<float>::guarded(static_cast<std::size_t>(tc.heads) * tc.rt_chunk * tc.experts, 4096);
+    auto d_log_full_ref = DeviceArray<float>::guarded(static_cast<std::size_t>(tc.heads) * tc.eff_s * tc.experts, 4096);
+    d_idx_ref.poison(0xAA);
+    d_wts_ref.poison_nan();
+    d_idx_bat.poison(0x55);
+    d_wts_bat.poison_nan();
+
+    // Reference: old sequential unbatched router (exact FP32).
+    for (int h = 0; h < tc.heads; ++h) {
+      for (int r0 = 0; r0 < tc.eff_s; r0 += tc.rt_chunk) {
+        const int cnt = std::min(tc.rt_chunk, tc.eff_s - r0);
+        const __nv_bfloat16* x_ptr =
+            d_x.get() + (static_cast<std::size_t>(h) * tc.eff_s + static_cast<std::size_t>(r0)) * tc.d_head;
+        tela::norm::bf16_to_f32(x_ptr, d_x_f32_ref.get(), static_cast<std::size_t>(cnt) * tc.d_head, ctx.stream.get());
+        linear::DenseGemm g{};
+        g.w = d_w.get() + static_cast<std::size_t>(h) * tc.experts * tc.d_head;
+        g.x = d_x_f32_ref.get();
+        g.y = d_log_ref.get();
+        g.m = cnt;
+        g.n = tc.experts;
+        g.k = tc.d_head;
+        g.ab_type = CUDA_R_32F;
+        g.cd_type = CUDA_R_32F;
+        g.compute = CUBLAS_COMPUTE_32F;
+        g.trans_w = true;
+        g.trans_x = false;
+        g.ldw = tc.d_head;
+        g.ldx = tc.d_head;
+        g.ldy = tc.experts;
+        g.workspace = d_blas_ws.get();
+        g.workspace_bytes = d_blas_ws.bytes();
+        linear::dense_gemm(g, ctx.stream.get());
+        CUDA_CHECK(cudaMemcpyAsync(
+            d_log_full_ref.get() + (static_cast<std::size_t>(h) * tc.eff_s + r0) * tc.experts, d_log_ref.get(),
+            static_cast<std::size_t>(cnt) * tc.experts * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream.get()));
+        kmoe::topk(d_log_ref.get(), d_b.get() + static_cast<std::size_t>(h) * tc.experts, cnt,
+                   d_idx_ref.get() + (static_cast<std::size_t>(h) * tc.eff_s + r0) * tc.top_k,
+                   d_wts_ref.get() + (static_cast<std::size_t>(h) * tc.eff_s + r0) * tc.top_k, nullptr,
+                   ctx.stream.get(), kshape, k_route_scale);
+      }
+    }
+
+    // Batched path: 1 cast + 1 batched exact FP32 GEMM + 1 batched topk per chunk.
+    auto run_batched = [&](cudaStream_t s) {
+      for (int r0 = 0; r0 < tc.eff_s; r0 += tc.rt_chunk) {
+        const int cnt = std::min(tc.rt_chunk, tc.eff_s - r0);
+        tela::magi2::ops::bf16_to_f32_heads_chunk(d_x.get(), d_x_f32_bat.get(), tc.heads, tc.eff_s, r0, cnt, tc.d_head,
+                                                  s);
+        linear::DenseGemm g{};
+        g.w = d_w.get();
+        g.x = d_x_f32_bat.get();
+        g.y = d_log_bat.get();
+        g.m = cnt;
+        g.n = tc.experts;
+        g.k = tc.d_head;
+        g.ab_type = CUDA_R_32F;
+        g.cd_type = CUDA_R_32F;
+        g.compute = CUBLAS_COMPUTE_32F;
+        g.trans_w = true;
+        g.trans_x = false;
+        g.ldw = tc.d_head;
+        g.ldx = tc.d_head;
+        g.ldy = tc.experts;
+        g.batches = tc.heads;
+        g.stride_w = std::int64_t(tc.experts) * tc.d_head;
+        g.stride_x = std::int64_t(cnt) * tc.d_head;
+        g.stride_y = std::int64_t(cnt) * tc.experts;
+        g.workspace = d_blas_ws.get();
+        g.workspace_bytes = d_blas_ws.bytes();
+        linear::dense_gemm(g, s);
+        kmoe::topk_batched(d_log_bat.get(), d_b.get(), tc.heads, cnt, tc.eff_s,
+                           d_idx_bat.get() + static_cast<std::size_t>(r0) * tc.top_k,
+                           d_wts_bat.get() + static_cast<std::size_t>(r0) * tc.top_k, nullptr, s, kshape,
+                           k_route_scale);
+      }
+    };
+    run_batched(ctx.stream.get());
+    ctx.sync();
+
+    d_x_f32_bat.check_guards("router_x_f32");
+    d_log_bat.check_guards("router_logits");
+    d_idx_bat.check_guards("router_idx");
+    d_wts_bat.check_guards("router_wts");
+
+    const auto g_idx_ref = d_idx_ref.download();
+    const auto g_wts_ref = d_wts_ref.download();
+    const auto g_idx_bat = d_idx_bat.download();
+    const auto g_wts_bat = d_wts_bat.download();
+
+    int idx_mismatches = 0;
+    double max_wt_diff = 0.0;
+    for (std::size_t i = 0; i < out_elems; ++i) {
+      if (g_idx_ref[i] != g_idx_bat[i]) ++idx_mismatches;
+      max_wt_diff = std::max(max_wt_diff, std::abs(double(g_wts_ref[i]) - double(g_wts_bat[i])));
+    }
+    TELA_TEST_EQ(idx_mismatches, 0);
+    TELA_TEST_CHECK(max_wt_diff <= 1e-5);
+
+    // Bit-exact check on topk_batched vs topk when given identical full logits (plus counts verification).
+    if (tc.with_counts) {
+      auto d_idx_t1 = DeviceArray<std::int32_t>::guarded(out_elems, 4096);
+      auto d_wts_t1 = DeviceArray<float>::guarded(out_elems, 4096);
+      auto d_idx_t2 = DeviceArray<std::int32_t>::guarded(out_elems, 4096);
+      auto d_wts_t2 = DeviceArray<float>::guarded(out_elems, 4096);
+      for (int h = 0; h < tc.heads; ++h) {
+        kmoe::topk(d_log_full_ref.get() + static_cast<std::size_t>(h) * tc.eff_s * tc.experts,
+                   d_b.get() + static_cast<std::size_t>(h) * tc.experts, tc.eff_s,
+                   d_idx_t1.get() + static_cast<std::size_t>(h) * tc.eff_s * tc.top_k,
+                   d_wts_t1.get() + static_cast<std::size_t>(h) * tc.eff_s * tc.top_k,
+                   d_cnt_ref.get() + static_cast<std::size_t>(h) * tc.experts, ctx.stream.get(), kshape, k_route_scale);
+      }
+      kmoe::topk_batched(d_log_full_ref.get(), d_b.get(), tc.heads, tc.eff_s, tc.eff_s, d_idx_t2.get(), d_wts_t2.get(),
+                         d_cnt_bat.get(), ctx.stream.get(), kshape, k_route_scale);
+      ctx.sync();
+      const auto a_i = d_idx_t1.download();
+      const auto b_i = d_idx_t2.download();
+      const auto a_w = d_wts_t1.download();
+      const auto b_w = d_wts_t2.download();
+      const auto a_c = d_cnt_ref.download();
+      const auto b_c = d_cnt_bat.download();
+      TELA_TEST_CHECK(std::memcmp(a_i.data(), b_i.data(), a_i.size() * sizeof(std::int32_t)) == 0);
+      TELA_TEST_CHECK(std::memcmp(a_w.data(), b_w.data(), a_w.size() * sizeof(float)) == 0);
+      TELA_TEST_CHECK(std::memcmp(a_c.data(), b_c.data(), a_c.size() * sizeof(std::int32_t)) == 0);
+    }
+
+    // CUDA Graph capture determinism proof.
+    if (tc.heads == 16) {
+      cudaStream_t s = ctx.stream.get();
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
+      run_batched(s);
+      CUDA_CHECK(cudaStreamEndCapture(s, &graph));
+      CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+      CUDA_CHECK(cudaGraphDestroy(graph));
+
+      d_idx_bat.poison(0x77);
+      d_wts_bat.poison_nan();
+      CUDA_CHECK(cudaGraphLaunch(exec, s));
+      ctx.sync();
+      const auto g_rep_i = d_idx_bat.download();
+      const auto g_rep_w = d_wts_bat.download();
+      CUDA_CHECK(cudaGraphExecDestroy(exec));
+
+      TELA_TEST_CHECK(std::memcmp(g_rep_i.data(), g_idx_bat.data(), out_elems * sizeof(std::int32_t)) == 0);
+      TELA_TEST_CHECK(std::memcmp(g_rep_w.data(), g_wts_bat.data(), out_elems * sizeof(float)) == 0);
+    }
+
+    std::printf("  [PASS] batched_moe_router(%-22s H=%2d S=%4d chunk=%4d D=%3d E=%3d) idx_mismatch=0 max_wt_diff=%.2e\n",
+                tc.name, tc.heads, tc.eff_s, tc.rt_chunk, tc.d_head, tc.experts, max_wt_diff);
+  }
 }
 
 void run_microbench(const GpuContext& ctx) {
@@ -1963,6 +2232,175 @@ void run_microbench(const GpuContext& ctx) {
               ms_mhc_proj, safe_div(201.3f, ms_mhc_proj), ms_final_vid, safe_div(201.3f, ms_final_vid), ms_final_aud,
               safe_div(201.3f, ms_final_aud), ms_lg, safe_div(50.3f, ms_lg), ms_q_rope, ms_pg_unfused, ms_pg_fused,
               safe_div(ms_pg_unfused, ms_pg_fused));
+
+  // Batched strided MoE router Cold-L2 CUDA Graph benchmark (full 482B shape: 16 heads, D=512, E=256, S=61990).
+  {
+    constexpr int k_h = 16;
+    constexpr int k_s = 61990;
+    constexpr int k_d = 512;
+    constexpr int k_e = 256;
+    constexpr int k_tk = 8;
+    const std::size_t flush_b = std::max<std::size_t>(std::size_t{64} << 20, 2u * static_cast<std::size_t>(facts.l2));
+    auto d_flush = DeviceArray<std::uint8_t>::uninit(flush_b);
+    auto d_rh = DeviceArray<__nv_bfloat16>::zeroed(std::size_t(k_h) * k_s * k_d);
+    auto d_rw = DeviceArray<float>::zeroed(std::size_t(k_h) * k_e * k_d);
+    auto d_rb = DeviceArray<float>::zeroed(std::size_t(k_h) * k_e);
+    auto d_ri = DeviceArray<std::int32_t>::uninit(std::size_t(k_h) * k_s * k_tk);
+    auto d_rwt = DeviceArray<float>::uninit(std::size_t(k_h) * k_s * k_tk);
+    auto d_bws = DeviceArray<std::byte>::uninit(std::size_t{32} << 20);
+    kmoe::Shape rshape{};
+    rshape.hidden = k_d;
+    rshape.inter = 2048;
+    rshape.experts = k_e;
+    rshape.top_k = k_tk;
+    rshape.act = kmoe::ActKind::swiglu7;
+
+    auto time_cold_graph = [&](auto&& record_fn, int warmup = 2, int iters = 6) -> float {
+      cudaStream_t st = ctx.stream.get();
+      cudaGraph_t gr = nullptr;
+      cudaGraphExec_t ex = nullptr;
+      CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+      record_fn(st);
+      CUDA_CHECK(cudaStreamEndCapture(st, &gr));
+      CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+      CUDA_CHECK(cudaGraphDestroy(gr));
+      for (int i = 0; i < warmup; ++i) {
+        CUDA_CHECK(cudaMemsetAsync(d_flush.get(), i & 0xFF, flush_b, st));
+        CUDA_CHECK(cudaGraphLaunch(ex, st));
+      }
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      cudaEvent_t ev0 = nullptr;
+      cudaEvent_t ev1 = nullptr;
+      CUDA_CHECK(cudaEventCreate(&ev0));
+      CUDA_CHECK(cudaEventCreate(&ev1));
+      float tot = 0.0f;
+      for (int i = 0; i < iters; ++i) {
+        CUDA_CHECK(cudaMemsetAsync(d_flush.get(), (i + 3) & 0xFF, flush_b, st));
+        CUDA_CHECK(cudaEventRecord(ev0, st));
+        CUDA_CHECK(cudaGraphLaunch(ex, st));
+        CUDA_CHECK(cudaEventRecord(ev1, st));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float dt = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&dt, ev0, ev1));
+        tot += dt;
+      }
+      CUDA_CHECK(cudaEventDestroy(ev0));
+      CUDA_CHECK(cudaEventDestroy(ev1));
+      CUDA_CHECK(cudaGraphExecDestroy(ex));
+      return tot / static_cast<float>(iters);
+    };
+
+    auto time_eager = [&](auto&& record_fn, int warmup = 2, int iters = 6) -> float {
+      cudaStream_t st = ctx.stream.get();
+      for (int i = 0; i < warmup; ++i) record_fn(st);
+      CUDA_CHECK(cudaStreamSynchronize(st));
+      cudaEvent_t ev0 = nullptr;
+      cudaEvent_t ev1 = nullptr;
+      CUDA_CHECK(cudaEventCreate(&ev0));
+      CUDA_CHECK(cudaEventCreate(&ev1));
+      float tot = 0.0f;
+      for (int i = 0; i < iters; ++i) {
+        CUDA_CHECK(cudaMemsetAsync(d_flush.get(), (i + 5) & 0xFF, flush_b, st));
+        CUDA_CHECK(cudaEventRecord(ev0, st));
+        record_fn(st);
+        CUDA_CHECK(cudaEventRecord(ev1, st));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float dt = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&dt, ev0, ev1));
+        tot += dt;
+      }
+      CUDA_CHECK(cudaEventDestroy(ev0));
+      CUDA_CHECK(cudaEventDestroy(ev1));
+      return tot / static_cast<float>(iters);
+    };
+
+    float ms_old_graph = 0.0f;
+    float ms_old_eager = 0.0f;
+    {
+      constexpr int k_old_chunk = 1024;
+      auto d_xf = DeviceArray<float>::uninit(std::size_t(k_old_chunk) * k_d);
+      auto d_lg = DeviceArray<float>::uninit(std::size_t(k_old_chunk) * k_e);
+      auto rec_old = [&](cudaStream_t st) {
+        for (int h = 0; h < k_h; ++h) {
+          for (int r0 = 0; r0 < k_s; r0 += k_old_chunk) {
+            const int cnt = std::min(k_old_chunk, k_s - r0);
+            tela::norm::bf16_to_f32(d_rh.get() + (std::size_t(h) * k_s + r0) * k_d, d_xf.get(),
+                                    std::size_t(cnt) * k_d, st);
+            linear::DenseGemm g{};
+            g.w = d_rw.get() + std::size_t(h) * k_e * k_d;
+            g.x = d_xf.get();
+            g.y = d_lg.get();
+            g.m = cnt;
+            g.n = k_e;
+            g.k = k_d;
+            g.ab_type = CUDA_R_32F;
+            g.cd_type = CUDA_R_32F;
+            g.compute = CUBLAS_COMPUTE_32F;
+            g.trans_w = true;
+            g.trans_x = false;
+            g.ldw = k_d;
+            g.ldx = k_d;
+            g.ldy = k_e;
+            g.workspace = d_bws.get();
+            g.workspace_bytes = d_bws.bytes();
+            linear::dense_gemm(g, st);
+            kmoe::topk(d_lg.get(), d_rb.get() + std::size_t(h) * k_e, cnt,
+                       d_ri.get() + (std::size_t(h) * k_s + r0) * k_tk,
+                       d_rwt.get() + (std::size_t(h) * k_s + r0) * k_tk, nullptr, st, rshape, 5.16f);
+          }
+        }
+      };
+      ms_old_graph = time_cold_graph(rec_old);
+      ms_old_eager = time_eager(rec_old);
+    }
+    const double flops_layer = 2.0 * k_h * k_s * k_e * k_d * 1e-12;
+    std::printf("\n=== Wave W6-E Cold-L2 MoE Router Benchmark (H=%d, S=%d, D=%d, E=%d, 36 layers/step) ===\n", k_h, k_s,
+                k_d, k_e);
+    std::printf("  BEFORE (unbatched 16x61=976 calls/L): graph=%.3fms (%.1fms/step, %.1fT) | eager=%.3fms (%.1fms/step)\n",
+                ms_old_graph, ms_old_graph * 36.0f, flops_layer / (ms_old_graph * 1e-3), ms_old_eager,
+                ms_old_eager * 36.0f);
+    for (int rc : {512, 1024, 2048, 4096, 8192, 16384}) {
+      auto d_xf = DeviceArray<float>::uninit(std::size_t(k_h) * rc * k_d);
+      auto d_lg = DeviceArray<float>::uninit(std::size_t(k_h) * rc * k_e);
+      auto rec_new = [&](cudaStream_t st) {
+        for (int r0 = 0; r0 < k_s; r0 += rc) {
+          const int cnt = std::min(rc, k_s - r0);
+          tela::magi2::ops::bf16_to_f32_heads_chunk(d_rh.get(), d_xf.get(), k_h, k_s, r0, cnt, k_d, st);
+          linear::DenseGemm g{};
+          g.w = d_rw.get();
+          g.x = d_xf.get();
+          g.y = d_lg.get();
+          g.m = cnt;
+          g.n = k_e;
+          g.k = k_d;
+          g.ab_type = CUDA_R_32F;
+          g.cd_type = CUDA_R_32F;
+          g.compute = CUBLAS_COMPUTE_32F;
+          g.trans_w = true;
+          g.trans_x = false;
+          g.ldw = k_d;
+          g.ldx = k_d;
+          g.ldy = k_e;
+          g.batches = k_h;
+          g.stride_w = std::int64_t(k_e) * k_d;
+          g.stride_x = std::int64_t(cnt) * k_d;
+          g.stride_y = std::int64_t(cnt) * k_e;
+          g.workspace = d_bws.get();
+          g.workspace_bytes = d_bws.bytes();
+          linear::dense_gemm(g, st);
+          kmoe::topk_batched(d_lg.get(), d_rb.get(), k_h, cnt, k_s, d_ri.get() + std::size_t(r0) * k_tk,
+                             d_rwt.get() + std::size_t(r0) * k_tk, nullptr, st, rshape, 5.16f);
+        }
+      };
+      const float ms_new_graph = time_cold_graph(rec_new);
+      const float ms_new_eager = time_eager(rec_new);
+      std::printf("  AFTER  (batched rt_chunk=%5d):      graph=%.3fms (%.1fms/step, %.1fT, %.2fx) | eager=%.3fms (%.1fms/step, %.2fx)\n",
+                  rc, ms_new_graph, ms_new_graph * 36.0f, flops_layer / (ms_new_graph * 1e-3),
+                  safe_div(ms_old_graph, ms_new_graph), ms_new_eager, ms_new_eager * 36.0f,
+                  safe_div(ms_old_eager, ms_new_eager));
+    }
+    CUDA_CHECK(cudaDeviceGraphMemTrim(0));
+  }
 }
 
 }  // namespace
@@ -1976,6 +2414,26 @@ int main(int argc, char** argv) {
   }
   return run_gpu("magi2_perf_wave2a_kernels", [&] {
     GpuContext ctx;
+    // Warm cuBLASLt process-lifetime singleton handle before capturing steady-state VramScope baseline.
+    {
+      auto d_a = DeviceArray<float>::zeroed(16u * 16u);
+      auto d_b = DeviceArray<float>::zeroed(16u * 16u);
+      auto d_c = DeviceArray<float>::zeroed(16u * 16u);
+      linear::DenseGemm g{};
+      g.w = d_a.get();
+      g.x = d_b.get();
+      g.y = d_c.get();
+      g.m = 16;
+      g.n = 16;
+      g.k = 16;
+      g.ab_type = CUDA_R_32F;
+      g.cd_type = CUDA_R_32F;
+      g.compute = CUBLAS_COMPUTE_32F;
+      g.trans_w = true;
+      g.trans_x = false;
+      linear::dense_gemm(g, ctx.stream.get());
+      ctx.sync();
+    }
     const std::size_t owned0 = ledger_device_owned_bytes();
     VramScope vram;
     test_w4a8_convrot_m128_vs_m64_and_oracle(ctx, fast_mode);
@@ -1983,11 +2441,12 @@ int main(int argc, char** argv) {
     test_skinny_proj_fusions(ctx, fast_mode);
     test_rms_norm_rope96_scatter_fusion(ctx, fast_mode);
     test_mhc_pre_vec8_and_permute_gate_fusions(ctx, fast_mode);
+    test_batched_moe_router_oracle(ctx, fast_mode);
     test_ops_negative_guards(ctx);
-    if (bench_mode) run_microbench(ctx);
     vram.check_clean("magi2_perf_wave2a_kernels");
     TELA_TEST_EQ(ledger_device_owned_bytes(), owned0);
     tela::cuda::memory_ledger().verify();
     TELA_TEST_CHECK(tela::cuda::memory_ledger().snapshot().healthy);
+    if (bench_mode) run_microbench(ctx);
   });
 }
