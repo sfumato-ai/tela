@@ -6,13 +6,16 @@
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/cuda_raii.h"
+#include "core/device_mesh.h"
 #include "core/log.h"
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
+#include "core/scope_guard.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
+#include "kernels/attn/phases.h"
 #include "lora/lora.h"
 #include "models/common/checkpoint.h"
 #include "models/common/fit.h"
@@ -28,17 +31,22 @@
 #include "models/magi2/schedule.h"
 #include "models/magi2/turbo_vaed.h"
 #include "models/qwen35/qwen35.h"
+#include "models/wan_vae/kernels/ops.h"
 #include "models/wan_vae/wan_vae.h"
 #include "nn/ctx.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <exception>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <numbers>
 #include <optional>
@@ -47,6 +55,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -57,6 +67,7 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 using engine::elapsed_ms;
 using engine::emit_progress;
+
 
 struct FamilyExtras {
   fs::path video_vae;
@@ -73,12 +84,13 @@ struct FamilyExtras {
   std::string aspect_ratio;
   bool has_explicit_fps = false;
   bool has_explicit_seconds = false;
-  bool enable_tier1 = true;
+  HostWeights host_weights = HostWeights::pinned;
   bool spark = false;
   float spark_topk = 0.25f;
+  std::vector<int> devices;
 };
 
-constexpr std::array<engine::OptionDef, 15> k_family_options = {{
+constexpr std::array<engine::OptionDef, 16> k_family_options = {{
     {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
     {"turbo-vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
     {"audio-vae", engine::OptionKind::model_asset, engine::HttpMode::allow, engine::OptionRole::none, "vae"},
@@ -94,7 +106,28 @@ constexpr std::array<engine::OptionDef, 15> k_family_options = {{
     {"tier1", engine::OptionKind::flag, engine::HttpMode::allow},
     {"spark", engine::OptionKind::flag, engine::HttpMode::allow},
     {"spark-topk", engine::OptionKind::number, engine::HttpMode::allow},
+    {"devices", engine::OptionKind::text, engine::HttpMode::allow},
 }};
+
+std::vector<int> parse_devices(std::string_view value) {
+  if (value.empty()) throw parse::ValidationError("magi2: devices must be a comma-separated device list", "devices");
+  std::vector<int> devices;
+  std::size_t begin = 0;
+  while (begin <= value.size()) {
+    const std::size_t comma = value.find(',', begin);
+    const std::string_view token =
+        value.substr(begin, comma == std::string_view::npos ? std::string_view::npos : comma - begin);
+    int device = -1;
+    const auto [end, ec] = std::from_chars(token.data(), token.data() + token.size(), device);
+    if (token.empty() || ec != std::errc{} || end != token.data() + token.size() || device < 0) {
+      throw parse::ValidationError("magi2: invalid device list '" + std::string(value) + "'", "devices");
+    }
+    devices.push_back(device);
+    if (comma == std::string_view::npos) break;
+    begin = comma + 1;
+  }
+  return devices;
+}
 
 FamilyExtras parse_extras(const engine::Options& opts) {
   FamilyExtras ex{};
@@ -129,11 +162,13 @@ FamilyExtras parse_extras(const engine::Options& opts) {
     } else if (key == "aspect-ratio") {
       ex.aspect_ratio = std::string(val);
     } else if (key == "tier1") {
-      ex.enable_tier1 = parse::toggle("tier1", val);
+      ex.host_weights = parse_host_weights(val);
     } else if (key == "spark") {
       ex.spark = parse::toggle("spark", val);
     } else if (key == "spark-topk") {
       ex.spark_topk = parse::number<float>("spark-topk", val, val);
+    } else if (key == "devices") {
+      ex.devices = parse_devices(val);
     } else {
       throw parse::ValidationError("magi2: unknown option '" + std::string(key) + "'", std::string(key));
     }
@@ -165,6 +200,204 @@ FamilyExtras parse_extras(const engine::Options& opts) {
     (void)validate_audio_latent_stats(ex.audio_latent_stats);
   }
   return ex;
+}
+
+struct MeshShard {
+  int start = 0;
+  int count = 0;
+  std::array<int, 3> sizes{};
+  int video_start = 0;
+  int audio_start = 0;
+  int text_start = 0;
+};
+
+std::vector<MeshShard> split_mesh_rows(std::array<int, 3> sizes, int ranks) {
+  const int total = sizes[0] + sizes[1] + sizes[2];
+  TELA_CHECK(ranks > 0 && total >= ranks, "magi2 mesh: not enough rows to shard");
+  const int video_end = sizes[0];
+  const int audio_end = video_end + sizes[1];
+  std::vector<MeshShard> shards(static_cast<std::size_t>(ranks));
+  auto assign = [&](int rank, int start, int count) {
+    const int end = start + count;
+    MeshShard& sh = shards[static_cast<std::size_t>(rank)];
+    sh.start = start;
+    sh.count = count;
+    sh.sizes[0] = std::max(0, std::min(end, video_end) - start);
+    sh.video_start = std::max(0, start);
+    sh.sizes[1] = std::max(0, std::min(end, audio_end) - std::max(start, video_end));
+    sh.audio_start = std::max(0, start - video_end);
+    sh.sizes[2] = std::max(0, end - std::max(start, audio_end));
+    sh.text_start = std::max(0, start - audio_end);
+  };
+  constexpr int k_chunk_rows = 4096;
+  const int chunks = (total + k_chunk_rows - 1) / k_chunk_rows;
+  if (chunks >= ranks) {
+    const int base = chunks / ranks;
+    const int rem = chunks % ranks;
+    int cursor = 0;
+    for (int rank = 0; rank < ranks; ++rank) {
+      const int chunk_count = base + (rank < rem ? 1 : 0);
+      const int count = std::min(chunk_count * k_chunk_rows, total - cursor);
+      assign(rank, cursor, count);
+      cursor += count;
+    }
+    return shards;
+  }
+  const int base = total / ranks;
+  const int rem = total % ranks;
+  int cursor = 0;
+  for (int rank = 0; rank < ranks; ++rank) {
+    const int count = base + (rank < rem ? 1 : 0);
+    assign(rank, cursor, count);
+    cursor += count;
+  }
+  return shards;
+}
+
+struct MeshIoLayout {
+  std::size_t video_in = 0;
+  std::size_t audio_in = 0;
+  std::size_t text_in = 0;
+  std::size_t coords = 0;
+  std::size_t raw_t = 0;
+  std::size_t perm = 0;
+  std::size_t video_out = 0;
+  std::size_t audio_out = 0;
+  std::size_t total = 0;
+};
+
+MeshIoLayout mesh_io_layout(const MeshShard& sh, const Config& cfg) {
+  MeshIoLayout layout{};
+  std::size_t off = 0;
+  auto take = [&](std::size_t bytes) {
+    off = checked::round_up(off, 256u);
+    const std::size_t cur = off;
+    off = checked::add(off, bytes);
+    return cur;
+  };
+  layout.video_in = take(std::size_t(sh.sizes[0]) * std::size_t(cfg.video_in_channels) * sizeof(float));
+  layout.audio_in = take(std::size_t(sh.sizes[1]) * std::size_t(cfg.audio_in_channels) * sizeof(float));
+  layout.text_in =
+      take(std::size_t(sh.sizes[2]) * std::size_t(cfg.text_in_channels) * sizeof(__nv_bfloat16));
+  layout.coords = take(std::size_t(sh.count) * sizeof(RopeCoord));
+  layout.raw_t = take(std::size_t(sh.count) * sizeof(float));
+  layout.perm = take(std::size_t(sh.count) * sizeof(std::int32_t));
+  layout.video_out = take(std::size_t(sh.sizes[0]) * std::size_t(cfg.video_in_channels) * sizeof(float));
+  layout.audio_out = take(std::size_t(sh.sizes[1]) * std::size_t(cfg.audio_in_channels) * sizeof(float));
+  layout.total = checked::round_up(off, 256u);
+  return layout;
+}
+
+struct MeshIoBuffers {
+  float* video_in = nullptr;
+  float* audio_in = nullptr;
+  __nv_bfloat16* text_in = nullptr;
+  float* coords = nullptr;
+  float* raw_t = nullptr;
+  std::int32_t* perm = nullptr;
+  float* video_out = nullptr;
+  float* audio_out = nullptr;
+};
+
+MeshIoBuffers mesh_io_buffers(Arena& arena, const MeshIoLayout& layout) {
+  MeshIoBuffers out{};
+  out.video_in = reinterpret_cast<float*>(arena.at(layout.video_in));
+  out.audio_in = reinterpret_cast<float*>(arena.at(layout.audio_in));
+  out.text_in = reinterpret_cast<__nv_bfloat16*>(arena.at(layout.text_in));
+  out.coords = reinterpret_cast<float*>(arena.at(layout.coords));
+  out.raw_t = reinterpret_cast<float*>(arena.at(layout.raw_t));
+  out.perm = reinterpret_cast<std::int32_t*>(arena.at(layout.perm));
+  out.video_out = reinterpret_cast<float*>(arena.at(layout.video_out));
+  out.audio_out = reinterpret_cast<float*>(arena.at(layout.audio_out));
+  return out;
+}
+
+struct MeshKvBuffers {
+  __nv_bfloat16* k = nullptr;
+  __nv_bfloat16* v = nullptr;
+};
+
+struct MeshHeadLayout {
+  std::size_t big = 0;
+  std::size_t small = 0;
+  std::size_t anchor_partial = 0;
+  std::size_t anchor_exchange = 0;
+  std::size_t anchor = 0;
+  std::size_t total = 0;
+};
+
+struct MeshHeadBuffers {
+  __nv_bfloat16* buf0 = nullptr;
+  __nv_bfloat16* buf1 = nullptr;
+  __nv_bfloat16* buf2 = nullptr;
+  __nv_bfloat16* buf3 = nullptr;
+  __nv_bfloat16* k_pack = nullptr;
+  __nv_bfloat16* v_pack = nullptr;
+  __nv_bfloat16* k_full = nullptr;
+  __nv_bfloat16* v_full = nullptr;
+  float* anchor_partial = nullptr;
+  float* anchor_exchange = nullptr;
+  float* anchor = nullptr;
+};
+
+struct MeshP2pState {
+  gpu::Stream stream;
+  gpu::Stream stream2;
+  gpu::Stream stream3;
+  gpu::Stream stream4;
+  std::array<gpu::Event, 32> input_ready;
+  std::array<cudaEvent_t, 32> input_ready_handles{};
+  gpu::Event pull_done;
+  gpu::Event pack_done;
+  gpu::Event output_join;
+  gpu::Event output_done;
+};
+
+MeshHeadLayout mesh_head_layout(const Config& cfg, const std::vector<MeshShard>& shards) {
+  int max_local_rows = 0;
+  for (const MeshShard& sh : shards) max_local_rows = std::max(max_local_rows, sh.count);
+  const int ranks = static_cast<int>(shards.size());
+  const int q_heads_per_rank = cfg.q_heads / ranks;
+  const int kv_heads_per_rank = cfg.kv_heads / ranks;
+  const int max_local_tiles = (max_local_rows + 63) / 64;
+  MeshHeadLayout out{};
+  out.big = checked::round_up(
+      std::size_t(max_local_rows) * std::size_t(cfg.q_dim()) * sizeof(__nv_bfloat16), 256u);
+  out.small = checked::round_up(
+      std::size_t(max_local_rows) * std::size_t(cfg.kv_dim()) * sizeof(__nv_bfloat16), 256u);
+  const std::size_t anchor_partial_elems = checked::mul(
+      checked::mul(std::size_t(ranks), std::size_t(max_local_tiles)),
+      checked::mul(std::size_t(q_heads_per_rank), std::size_t(cfg.head_dim)));
+  out.anchor_partial = checked::round_up(checked::mul(anchor_partial_elems, sizeof(float)), 256u);
+  out.anchor_exchange = out.anchor_partial;
+  out.anchor = checked::round_up(
+      checked::mul(std::size_t(kv_heads_per_rank) * std::size_t(cfg.head_dim), sizeof(float)), 256u);
+  out.total = checked::add(checked::mul(out.big, std::size_t(4)), checked::mul(out.small, std::size_t(4)));
+  out.total = checked::add(out.total, checked::add(out.anchor_partial, out.anchor_exchange));
+  out.total = checked::add(out.total, out.anchor);
+  return out;
+}
+
+MeshHeadBuffers mesh_head_buffers(Arena& arena, const MeshHeadLayout& layout) {
+  MeshHeadBuffers out{};
+  std::size_t off = 0;
+  auto take = [&](std::size_t bytes) -> std::byte* {
+    std::byte* ptr = arena.at(off);
+    off = checked::add(off, bytes);
+    return ptr;
+  };
+  out.buf0 = reinterpret_cast<__nv_bfloat16*>(take(layout.big));
+  out.buf1 = reinterpret_cast<__nv_bfloat16*>(take(layout.big));
+  out.buf2 = reinterpret_cast<__nv_bfloat16*>(take(layout.big));
+  out.buf3 = reinterpret_cast<__nv_bfloat16*>(take(layout.big));
+  out.k_pack = reinterpret_cast<__nv_bfloat16*>(take(layout.small));
+  out.v_pack = reinterpret_cast<__nv_bfloat16*>(take(layout.small));
+  out.k_full = reinterpret_cast<__nv_bfloat16*>(take(layout.small));
+  out.v_full = reinterpret_cast<__nv_bfloat16*>(take(layout.small));
+  out.anchor_partial = reinterpret_cast<float*>(take(layout.anchor_partial));
+  out.anchor_exchange = reinterpret_cast<float*>(take(layout.anchor_exchange));
+  out.anchor = reinterpret_cast<float*>(take(layout.anchor));
+  return out;
 }
 
 engine::ModelSpec make_model_spec(const Config& cfg) noexcept {
@@ -264,6 +497,7 @@ struct ConfigurePlan {
   plan::CudaGraph cuda_graph = plan::CudaGraph::auto_;
   bool strict_fastpath = false;
   bool is_decode = true;
+  bool is_oneshot = false;
   int default_steps = 16;
   gpu::Profile profile{};
   Config cfg{};
@@ -288,7 +522,8 @@ class Magi2Pipeline final : public engine::Pipeline {
     engine::RenderMeta m;
     m.family = "magi2";
     m.model = ckpt_path_.empty() ? "magi2" : parse::utf8_from_path(ckpt_path_.filename());
-    switch (dit_.is_loaded() ? dit_.weights().quant_summary().moe_w13_format : WeightFormat::bf16) {
+    const Dit& primary = primary_dit();
+    switch (primary.is_loaded() ? primary.weights().quant_summary().moe_w13_format : WeightFormat::bf16) {
       case WeightFormat::bf16: m.quant = "bf16"; break;
       case WeightFormat::int8_convrot: m.quant = "int8"; break;
       case WeightFormat::asym_w4a8_int8: m.quant = "w4a8"; break;
@@ -302,12 +537,20 @@ class Magi2Pipeline final : public engine::Pipeline {
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override {
     cancel_flag_ = flag;
     dit_.set_cancel_flag(flag);
+    for (Dit& d : mesh_dits_) d.set_cancel_flag(flag);
   }
 
   void set_progress_tracker(engine::ProgressBands* tracker) noexcept override { progress_bands_ = tracker; }
 
   std::size_t vram_mapped_bytes() const noexcept override {
-    std::size_t total = dit_.vram_bytes() + step_arena_.capacity() + codec_arena_.capacity();
+    std::size_t total = step_arena_.capacity() + codec_arena_.capacity();
+    if (mesh_active()) {
+      for (const Dit& d : mesh_dits_) total += d.vram_bytes();
+      for (const Arena& arena : mesh_kv_arenas_) total += arena.capacity();
+      for (const Arena& arena : mesh_io_arenas_) total += arena.capacity();
+    } else {
+      total += dit_.vram_bytes();
+    }
     if (text_enc_) total += text_enc_->vram_bytes();
     if (turbo_vae_) total += turbo_vae_->vram_bytes();
     if (audio_vae_) total += audio_vae_->vram_bytes();
@@ -316,8 +559,9 @@ class Magi2Pipeline final : public engine::Pipeline {
 
   engine::ResidencyStatus residency_status() const noexcept override {
     engine::ResidencyStatus st{};
-    if (!dit_.is_loaded()) return st;
-    const PieceSummary ps = dit_.weights().summary();
+    const Dit& primary = primary_dit();
+    if (!primary.is_loaded()) return st;
+    const PieceSummary ps = primary.weights().summary();
     st.host_resident_bytes = ps.tier1_bytes;
     st.spill_bytes = ps.tier2_bytes;
     if (ps.tier1_partial_pin) st.degraded_reason = "magi2_tier1_partial_pin";
@@ -338,12 +582,28 @@ class Magi2Pipeline final : public engine::Pipeline {
     plan.text_encoder_path = opts.text_encoder;
     plan.tokenizer_path = opts.tokenizer;
     plan.extras = parse_extras(opts);
+    if (plan.extras.devices.empty()) plan.extras.devices = {opts.device};
+    for (std::size_t i = 0; i < plan.extras.devices.size(); ++i) {
+      const int d = plan.extras.devices[i];
+      if (d < 0 || d >= dev_count) {
+        throw parse::ValidationError("magi2: invalid CUDA device index " + std::to_string(d), "devices");
+      }
+      for (std::size_t j = 0; j < i; ++j) {
+        if (plan.extras.devices[j] == d) {
+          throw parse::ValidationError("magi2: device " + std::to_string(d) + " appears twice", "devices");
+        }
+      }
+    }
+    if (plan.extras.devices.size() > 1 && plan.extras.host_weights != HostWeights::shared) {
+      throw parse::ValidationError("magi2: --devices with more than one GPU requires --tier1 shared", "tier1");
+    }
     plan.loras = opts.loras;
     if (opts.has_explicit_vram_budget) plan.vram_budget = opts.vram_budget_bytes;
     if (opts.has_explicit_ram_budget) plan.host_pin_budget = opts.ram_budget_bytes;
     plan.cuda_graph = opts.cuda_graph.value_or(plan::CudaGraph::auto_);
     plan.strict_fastpath = opts.is_strict_fastpath || perf::strict_fastpath();
     plan.is_decode = opts.is_decode;
+    plan.is_oneshot = opts.is_oneshot;
     plan.default_steps = (opts.steps > 0) ? opts.steps : 16;
     plan.profile = profile;
 
@@ -351,12 +611,20 @@ class Magi2Pipeline final : public engine::Pipeline {
       throw parse::ValidationError("magi2: checkpoint path is required", "checkpoint");
     }
 
-    const checkpoint::Meta probed = checkpoint::probe(plan.ckpt_path);
-    if (const Safetensors* st = checkpoint::as_safetensors(probed)) {
+    const auto probed = std::make_shared<checkpoint::Meta>(checkpoint::probe(plan.ckpt_path));
+    if (const Safetensors* st = checkpoint::as_safetensors(*probed)) {
       plan.cfg = Config::load(*st, nullptr, plan.extras.dit_config);
     } else {
       plan.cfg = plan.extras.dit_config.empty() ? Config::magi2_482b() : Config::load_json(plan.extras.dit_config);
       validate(plan.cfg);
+    }
+    if (plan.extras.devices.size() > 1) {
+      const int ranks = static_cast<int>(plan.extras.devices.size());
+      if (plan.cfg.q_heads % ranks != 0 || plan.cfg.kv_heads % ranks != 0 ||
+          (plan.cfg.moe_experts > 0 && plan.cfg.moe_heads % ranks != 0)) {
+        throw parse::ValidationError(
+            "magi2: --devices count must divide q_heads, kv_heads, and moe_heads", "devices");
+      }
     }
 
     if (!plan.loras.empty()) {
@@ -366,10 +634,10 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
 
     const bool same_ckpt =
-        is_ready_ && plan.ckpt_path == ckpt_path_ && plan.device == device_ && plan.extras.dit_config == extras_.dit_config;
-    const bool same_budget =
-        plan.vram_budget == vram_budget_ && plan.host_pin_budget == host_pin_budget_ &&
-        plan.extras.enable_tier1 == extras_.enable_tier1 && !is_parked_;
+        is_ready_ && plan.ckpt_path == ckpt_path_ && plan.device == device_ && plan.extras.dit_config == extras_.dit_config &&
+        plan.extras.host_weights == extras_.host_weights && plan.host_pin_budget == host_pin_budget_ &&
+        plan.extras.devices == devices_;
+    const bool same_budget = plan.vram_budget == vram_budget_ && !is_parked_;
 
     if (!same_ckpt) {
       plan.action = WeightAction::reload;
@@ -382,43 +650,121 @@ class Magi2Pipeline final : public engine::Pipeline {
     const bool loras_changed = !is_ready_ || is_parked_ || plan.loras != loras_;
 
     if (plan.action == WeightAction::reload) {
-      const gpu::DeviceGuard dg(plan.device);
       release_vram_impl(stream);
       is_ready_ = false;
       try {
-        WeightLoadOptions lo{};
-        lo.device = plan.device;
-        lo.vram_budget_bytes = plan.vram_budget;
-        lo.vram_work_reserve_bytes = std::size_t(6) << 30;
-        lo.host_pin_budget_bytes = plan.host_pin_budget;
-        lo.enable_tier1 = plan.extras.enable_tier1;
-        lo.config_json = plan.extras.dit_config;
-        dit_.load(plan.ckpt_path, lo, plan.profile, stream);
-        if (plan.strict_fastpath && dit_.weights().summary().tier1_partial_pin) {
-          throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
+        WeightLoadOptions base{};
+        base.vram_budget_bytes = plan.vram_budget;
+        base.vram_work_reserve_bytes = std::size_t(6) << 30;
+        base.host_pin_budget_bytes = plan.host_pin_budget;
+        base.host_weights = plan.extras.host_weights;
+        base.config_json = plan.extras.dit_config;
+        if (plan.extras.devices.size() > 1) {
+          mesh_ = std::make_unique<gpu::DeviceMesh>(gpu::DeviceMesh::create(plan.extras.devices));
+          mesh_dits_.clear();
+          mesh_dits_.resize(static_cast<std::size_t>(mesh_->size()));
+          if (plan.is_oneshot) {
+            pending_checkpoint_meta_ = probed;
+            deferred_dit_load_ = true;
+          } else {
+          auto resident_stage = std::make_unique<SharedResidentStage>(mesh_->size());
+          std::vector<std::string> load_errors(static_cast<std::size_t>(mesh_->size()));
+          std::vector<std::thread> loaders;
+          loaders.reserve(static_cast<std::size_t>(mesh_->size()));
+          for (int rank = 0; rank < mesh_->size(); ++rank) {
+            loaders.emplace_back([&, rank] {
+              try {
+                SharedResidentStage::Participant participant(*resident_stage, rank);
+                set_thread_checkpoint_meta(probed);
+                const gpu::DeviceGuard rg(mesh_->device_of(rank));
+                WeightLoadOptions lo = base;
+                lo.device = mesh_->device_of(rank);
+                lo.moe_shard_rank = rank;
+                lo.moe_shard_count = mesh_->size();
+                mesh_dits_[static_cast<std::size_t>(rank)].load(plan.ckpt_path, lo, plan.profile,
+                                                                mesh_->stream_of(rank));
+              } catch (const std::exception& e) {
+                load_errors[static_cast<std::size_t>(rank)] = e.what();
+              } catch (...) {
+                load_errors[static_cast<std::size_t>(rank)] = "unknown error";
+              }
+            });
+          }
+          for (std::thread& loader : loaders) loader.join();
+          resident_stage.reset();
+          for (int rank = 0; rank < mesh_->size(); ++rank) {
+            if (!load_errors[static_cast<std::size_t>(rank)].empty()) {
+              throw std::runtime_error("magi2 mesh load rank " + std::to_string(rank) + ": " +
+                                       load_errors[static_cast<std::size_t>(rank)]);
+            }
+            const gpu::DeviceGuard rg(mesh_->device_of(rank));
+            if (plan.strict_fastpath &&
+                mesh_dits_[static_cast<std::size_t>(rank)].weights().summary().tier1_partial_pin) {
+              throw std::runtime_error(
+                  "magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
+            }
+            mesh_dits_[static_cast<std::size_t>(rank)].set_cuda_graph(plan.cuda_graph);
+            mesh_dits_[static_cast<std::size_t>(rank)].set_cancel_flag(cancel_flag_);
+            mesh_dits_[static_cast<std::size_t>(rank)].set_loras(plan.loras, mesh_->stream_of(rank));
+          }
+          }
+        } else {
+          const gpu::DeviceGuard dg(plan.device);
+          WeightLoadOptions lo = base;
+          lo.device = plan.device;
+          dit_.load(plan.ckpt_path, lo, plan.profile, stream);
+          if (plan.strict_fastpath && dit_.weights().summary().tier1_partial_pin) {
+            throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
+          }
+          dit_.set_cuda_graph(plan.cuda_graph);
+          dit_.set_cancel_flag(cancel_flag_);
+          dit_.set_loras(plan.loras, stream);
         }
-        dit_.set_cuda_graph(plan.cuda_graph);
-        dit_.set_cancel_flag(cancel_flag_);
-        dit_.set_loras(plan.loras, stream);
       } catch (...) {
-        dit_.release_all();
-        is_ready_ = false;
+        release_vram_impl(stream);
         throw;
       }
     } else {
       const bool did_rebudget = (plan.action == WeightAction::rebudget);
       if (did_rebudget) {
-        (void)dit_.rebudget(plan.vram_budget, stream);
-        if (plan.strict_fastpath && dit_.weights().summary().tier1_partial_pin) {
-          (void)dit_.rebudget(vram_budget_, stream);
-          throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
+        if (mesh_active()) {
+          for (int rank = 0; rank < mesh_->size(); ++rank) {
+            auto rs = mesh_->stream_of(rank);
+            (void)mesh_dits_[static_cast<std::size_t>(rank)].rebudget(plan.vram_budget, rs);
+            if (plan.strict_fastpath &&
+                mesh_dits_[static_cast<std::size_t>(rank)].weights().summary().tier1_partial_pin) {
+              (void)mesh_dits_[static_cast<std::size_t>(rank)].rebudget(vram_budget_, rs);
+              throw std::runtime_error(
+                  "magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
+            }
+          }
+        } else {
+          (void)dit_.rebudget(plan.vram_budget, stream);
+          if (plan.strict_fastpath && dit_.weights().summary().tier1_partial_pin) {
+            (void)dit_.rebudget(vram_budget_, stream);
+            throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
+          }
         }
       }
       if (loras_changed) {
         try {
-          dit_.set_loras(plan.loras, stream);
+          if (mesh_active()) {
+            for (int rank = 0; rank < mesh_->size(); ++rank) {
+              mesh_dits_[static_cast<std::size_t>(rank)].set_loras(plan.loras, mesh_->stream_of(rank));
+            }
+          } else {
+            dit_.set_loras(plan.loras, stream);
+          }
         } catch (...) {
-          if (did_rebudget) (void)dit_.rebudget(vram_budget_, stream);
+          if (did_rebudget) {
+            if (mesh_active()) {
+              for (int rank = 0; rank < mesh_->size(); ++rank) {
+                (void)mesh_dits_[static_cast<std::size_t>(rank)].rebudget(vram_budget_, mesh_->stream_of(rank));
+              }
+            } else {
+              (void)dit_.rebudget(vram_budget_, stream);
+            }
+          }
           throw;
         }
       }
@@ -427,11 +773,19 @@ class Magi2Pipeline final : public engine::Pipeline {
         if (text_enc_) text_enc_->evict();
         text_enc_.reset();
       }
-      dit_.set_cuda_graph(plan.cuda_graph);
-      dit_.set_cancel_flag(cancel_flag_);
+      if (mesh_active()) {
+        for (int rank = 0; rank < mesh_->size(); ++rank) {
+          mesh_dits_[static_cast<std::size_t>(rank)].set_cuda_graph(plan.cuda_graph);
+          mesh_dits_[static_cast<std::size_t>(rank)].set_cancel_flag(cancel_flag_);
+        }
+      } else {
+        dit_.set_cuda_graph(plan.cuda_graph);
+        dit_.set_cancel_flag(cancel_flag_);
+      }
     }
 
     device_ = plan.device;
+    devices_ = plan.extras.devices;
     ckpt_path_ = std::move(plan.ckpt_path);
     text_encoder_path_ = std::move(plan.text_encoder_path);
     tokenizer_path_ = std::move(plan.tokenizer_path);
@@ -450,17 +804,33 @@ class Magi2Pipeline final : public engine::Pipeline {
   }
 
   engine::RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) override {
-    TELA_CHECK(is_ready_ && dit_.is_loaded(), "magi2: render called before configure");
+    TELA_CHECK(is_ready_ && (any_dit_loaded() || deferred_dit_load_), "magi2: render called before configure");
     throw_if_cancelled(cancel_flag_);
     const gpu::DeviceGuard dg(device_);
+    const bool multi = mesh_active();
+    const int ranks = multi ? mesh_->size() : 1;
+    if (deferred_dit_load_) start_deferred_mesh_load();
+    ScopeGuard deferred_load_guard{[this] { wait_deferred_mesh_load_noexcept(); }};
 
     const auto t_restore0 = Clock::now();
     if (is_parked_) {
-      (void)dit_.rebudget(vram_budget_, stream);
-      if (strict_fastpath_ && dit_.weights().summary().tier1_partial_pin) {
-        throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover on restore");
+      if (multi) {
+        for (int rank = 0; rank < ranks; ++rank) {
+          auto rs = mesh_->stream_of(rank);
+          (void)mesh_dits_[static_cast<std::size_t>(rank)].rebudget(vram_budget_, rs);
+          if (strict_fastpath_ &&
+              mesh_dits_[static_cast<std::size_t>(rank)].weights().summary().tier1_partial_pin) {
+            throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover on restore");
+          }
+          if (!loras_.empty()) mesh_dits_[static_cast<std::size_t>(rank)].set_loras(loras_, rs);
+        }
+      } else {
+        (void)dit_.rebudget(vram_budget_, stream);
+        if (strict_fastpath_ && dit_.weights().summary().tier1_partial_pin) {
+          throw std::runtime_error("magi2: --strict-fastpath rejected Tier-1 partial-pin spillover on restore");
+        }
+        if (!loras_.empty()) dit_.set_loras(loras_, stream);
       }
-      if (!loras_.empty()) dit_.set_loras(loras_, stream);
       is_parked_ = false;
     }
     const double restore_ms = elapsed_ms(t_restore0);
@@ -525,7 +895,8 @@ class Magi2Pipeline final : public engine::Pipeline {
     const std::uint8_t* i2v_rgb = nullptr;
     int i2v_w = 0;
     int i2v_h = 0;
-    if (!extras_.first_frame.empty()) {
+    const bool defer_first_frame_file = multi && !extras_.first_frame.empty();
+    if (!extras_.first_frame.empty() && !defer_first_frame_file) {
       engine::check_file(extras_.first_frame, "first_frame");
       first_frame_file_pic = engine::read_picture(extras_.first_frame);
       i2v_rgb = first_frame_file_pic.rgb.data();
@@ -536,80 +907,24 @@ class Magi2Pipeline final : public engine::Pipeline {
       i2v_w = in.sheet_width;
       i2v_h = in.sheet_height;
     }
-    const bool has_i2v = (i2v_rgb != nullptr && i2v_w > 0 && i2v_h > 0);
+    const bool has_i2v = defer_first_frame_file || (i2v_rgb != nullptr && i2v_w > 0 && i2v_h > 0);
     const bool has_refs = !ref_pics.empty();
-
-    std::vector<__nv_bfloat16> text_feats_h;
-    int l_text = 0;
-    {
-      if (!text_enc_) {
-        qwen35::OpenOptions qopts{};
-        qopts.device = device_;
-        if (vram_budget_.has_value()) qopts.vram_budget_bytes = *vram_budget_;
-        text_enc_ = qwen35::Encoder::open(text_encoder_path_, tokenizer_path_, qopts);
-      }
-      TELA_CHECK(text_enc_->tokenizer() != nullptr, "magi2: Qwen3.5 encoder has no tokenizer");
-      const std::string raw_prompt = in.prompt ? std::string(in.prompt) : std::string{};
-      const std::string formatted = format_text(raw_prompt);
-      const int tap_layer = std::min(k_qwen35_feature_layer, text_enc_->default_feature_layer());
-      const std::array<int, 1> taps = {tap_layer};
-      qwen35::EncodeRequest er{};
-      er.tap_layers = taps;
-      er.apply_final_norm = false;
-
-      TokenizedPrompt tok{};
-      std::vector<qwen35::ImageRef> qimgs;
-      if (has_refs) {
-        if (!text_enc_->has_vision()) {
-          throw parse::ValidationError(
-              "magi2: --ref image references require a Qwen3.5 safetensors checkpoint containing model.visual.* "
-              "weights (e.g. qwen3.5_27b_w4a8_int.safetensors); the loaded text encoder has no vision tower",
-              "text_encoder");
-        }
-        const qwen35::VisionConfig& vc = text_enc_->config().vision;
-        std::vector<RefSlot> ref_slots;
-        ref_slots.reserve(ref_pics.size());
-        for (const tela_picture& pic : ref_pics) {
-          const auto [hb, wb] = vae::smart_resize_pixels(pic.height, pic.width, vc.patch_size, vc.spatial_merge);
-          ref_slots.push_back(RefSlot{RefKind::image, hb / vc.patch_size, wb / vc.patch_size});
-        }
-        tok = tokenize_multimodal_prompt(*text_enc_->tokenizer(), formatted, ref_slots, vc.spatial_merge);
-        qimgs.reserve(tok.vision_spans.size());
-        for (const VisionSpan& sp : tok.vision_spans) {
-          const tela_picture& pic = ref_pics[static_cast<std::size_t>(sp.image_index)];
-          qimgs.push_back(qwen35::ImageRef{pic.rgb, pic.width, pic.height, sp.token_offset, sp.grid_h, sp.grid_w});
-        }
-        er.ids = tok.ids;
-        er.images = qimgs;
-        er.pos_t = tok.pos_t;
-        er.pos_h = tok.pos_h;
-        er.pos_w = tok.pos_w;
-      } else {
-        tok = tokenize_prompt(*text_enc_->tokenizer(), formatted);
-        er.ids = tok.ids;
-      }
-
-      const qwen35::EncodeResult enc_res = text_enc_->encode(er, stream);
-      TELA_CHECK(!enc_res.taps.empty() && enc_res.hidden == cfg_.text_in_channels,
-                 "magi2: unexpected Qwen3.5 feature hidden dimension");
-      const std::size_t start = std::min(tok.prompt_start, static_cast<std::size_t>(enc_res.tokens));
-      l_text = enc_res.tokens - static_cast<int>(start);
-      text_feats_h.assign(enc_res.taps[0].begin() + static_cast<std::ptrdiff_t>(start * std::size_t(enc_res.hidden)),
-                          enc_res.taps[0].end());
-      text_enc_->evict();
+    if (multi && has_refs) {
+      throw parse::ValidationError("magi2: --devices does not support --ref yet", "devices");
     }
 
     std::vector<float> first_frame_lat_h;
     std::vector<float> ref_vid_rows_h;
     RefCoordSpecs ref_specs{};
-    if (has_i2v || has_refs) {
+
+    auto run_vae_encode = [&](cudaStream_t vstream, int vdev, bool include_refs) {
+      gpu::DeviceGuard vdg(vdev);
       if (extras_.video_vae.empty()) {
         throw parse::ValidationError(
-            has_refs ? "magi2: R2V --ref requires --video-vae for reference image encoding"
-                     : "magi2: I2V requires --video-vae for first-frame encoding",
-            "video-vae");
+            include_refs ? "magi2: R2V --ref requires --video-vae for reference image encoding"
+                         : "magi2: I2V requires --video-vae for first-frame encoding");
       }
-      auto enc_vae = wan_vae::Encoder::load(extras_.video_vae, stream);
+      auto enc_vae = wan_vae::Encoder::load(extras_.video_vae, vstream);
       struct VaeEncCleanup {
         wan_vae::Encoder* vae = nullptr;
         Arena* arena = nullptr;
@@ -621,8 +936,9 @@ class Magi2Pipeline final : public engine::Pipeline {
           }
           if (arena != nullptr) arena->release();
         }
-      } vae_cleanup{enc_vae.get(), &codec_arena_, stream};
-      PinnedUploader stage("magi2_vae_enc_stage");
+      } vae_cleanup{enc_vae.get(), &codec_arena_, vstream};
+      std::optional<PinnedUploader> stage;
+      stage.emplace("magi2_vae_enc_stage");
 
       auto encode_one_frame = [&](const std::vector<float>& rgb_chw, int h, int w) -> std::vector<float> {
         const int enc_tile = std::max(h, w);
@@ -638,11 +954,11 @@ class Magi2Pipeline final : public engine::Pipeline {
         auto* d_rgb = reinterpret_cast<float*>(codec_arena_.at(0));
         auto* d_lat1 = reinterpret_cast<float*>(codec_arena_.at(o_lat));
         void* d_ws = codec_arena_.at(o_ws);
-        stage.upload(d_rgb, rgb_chw.data(), rgb_bytes, stream);
-        nn::Ctx vctx = nn::Ctx::over(d_ws, vae_ws, stream);
-        enc_vae->encode_frame(vctx, d_rgb, h, w, d_lat1, stream, enc_tile);
+        stage->upload(d_rgb, rgb_chw.data(), rgb_bytes, vstream);
+        nn::Ctx vctx = nn::Ctx::over(d_ws, vae_ws, vstream);
+        enc_vae->encode_frame(vctx, d_rgb, h, w, d_lat1, vstream, enc_tile);
         std::vector<float> out(lat1_elems);
-        stage.download(out.data(), d_lat1, lat1_bytes, stream);
+        stage->download(out.data(), d_lat1, lat1_bytes, vstream);
         return out;
       };
 
@@ -660,7 +976,7 @@ class Magi2Pipeline final : public engine::Pipeline {
         first_frame_lat_h = encode_one_frame(rgb_chw, req.height, req.width);
       }
 
-      if (has_refs) {
+      if (include_refs && has_refs) {
         ref_specs.image_hw.reserve(ref_pics.size());
         for (const tela_picture& pic : ref_pics) {
           const vae::PreparedRefImage prep = vae::prepare_reference_image(pic.rgb, pic.width, pic.height);
@@ -688,10 +1004,195 @@ class Magi2Pipeline final : public engine::Pipeline {
           ref_specs.image_hw.push_back({ref_h, ref_w});
         }
       }
+      stage.reset();
+    };
+
+    const bool overlap_vae = multi && has_i2v;
+    std::exception_ptr vae_error;
+    struct VaeThreadJoin {
+      std::thread thread;
+      ~VaeThreadJoin() noexcept {
+        if (thread.joinable()) thread.join();
+      }
+    } vae_thread;
+    if (overlap_vae) {
+      vae_thread.thread = std::thread([&] {
+        try {
+          if (defer_first_frame_file) {
+            engine::check_file(extras_.first_frame, "first_frame");
+            first_frame_file_pic = engine::read_picture(extras_.first_frame);
+            i2v_rgb = first_frame_file_pic.rgb.data();
+            i2v_w = first_frame_file_pic.width;
+            i2v_h = first_frame_file_pic.height;
+          }
+          run_vae_encode(mesh_->stream_of(0), mesh_->device_of(0), false);
+        } catch (...) {
+          vae_error = std::current_exception();
+        }
+      });
+    }
+
+    std::vector<__nv_bfloat16> text_feats_h;
+    std::size_t text_feat_offset = 0;
+    int l_text = 0;
+    {
+      qwen35::Encoder* tokenizer_enc = text_enc_.get();
+      std::vector<std::unique_ptr<qwen35::Encoder>> encoders;
+      int tap_layer = 0;
+      int qwen_rank_begin = 0;
+      int qwen_stages = 0;
+      if (multi) {
+        if (!text_meta_) {
+          text_meta_ = std::make_shared<const checkpoint::Meta>(checkpoint::probe(text_encoder_path_));
+        }
+        const qwen35::Config qcfg = qwen35::Config::probe(*text_meta_);
+        tap_layer = std::min(k_qwen35_feature_layer, qcfg.default_feature_layer());
+        const int layer_count = tap_layer + 1;
+        qwen_rank_begin = overlap_vae ? 1 : 0;
+        qwen_stages = std::min(ranks - qwen_rank_begin, layer_count);
+        encoders.resize(static_cast<std::size_t>(qwen_stages));
+        int cursor = 0;
+        for (int i = 0; i < qwen_stages; ++i) {
+          const int remaining = layer_count - cursor;
+          const int left = qwen_stages - i;
+          const int count = (remaining + left - 1) / left;
+          qwen35::OpenOptions qopts{};
+          qopts.device = mesh_->device_of(qwen_rank_begin + i);
+          qopts.layer_begin = cursor;
+          qopts.layer_end = cursor + count;
+          qopts.load_tokenizer = (i == 0);
+          qopts.force_resident = true;
+          qopts.shared_meta = text_meta_;
+          encoders[static_cast<std::size_t>(i)] =
+              qwen35::Encoder::open(text_encoder_path_, tokenizer_path_, qopts);
+          cursor += count;
+        }
+        tokenizer_enc = encoders.front().get();
+      } else if (!text_enc_) {
+        qwen35::OpenOptions qopts{};
+        qopts.device = device_;
+        if (vram_budget_.has_value()) qopts.vram_budget_bytes = *vram_budget_;
+        text_enc_ = qwen35::Encoder::open(text_encoder_path_, tokenizer_path_, qopts);
+        tokenizer_enc = text_enc_.get();
+      }
+      TELA_CHECK(tokenizer_enc != nullptr && tokenizer_enc->tokenizer() != nullptr,
+                 "magi2: Qwen3.5 encoder has no tokenizer");
+      const std::string raw_prompt = in.prompt ? std::string(in.prompt) : std::string{};
+      const std::string formatted = format_text(raw_prompt);
+      if (!multi) tap_layer = std::min(k_qwen35_feature_layer, tokenizer_enc->default_feature_layer());
+      const std::array<int, 1> taps = {tap_layer};
+      qwen35::EncodeRequest er{};
+      er.tap_layers = taps;
+      er.apply_final_norm = false;
+
+      TokenizedPrompt tok{};
+      std::vector<qwen35::ImageRef> qimgs;
+      if (has_refs) {
+        if (!tokenizer_enc->has_vision()) {
+          throw parse::ValidationError(
+              "magi2: --ref image references require a Qwen3.5 safetensors checkpoint containing model.visual.* "
+              "weights (e.g. qwen3.5_27b_w4a8_int.safetensors); the loaded text encoder has no vision tower",
+              "text_encoder");
+        }
+        const qwen35::VisionConfig& vc = tokenizer_enc->config().vision;
+        std::vector<RefSlot> ref_slots;
+        ref_slots.reserve(ref_pics.size());
+        for (const tela_picture& pic : ref_pics) {
+          const auto [hb, wb] = vae::smart_resize_pixels(pic.height, pic.width, vc.patch_size, vc.spatial_merge);
+          ref_slots.push_back(RefSlot{RefKind::image, hb / vc.patch_size, wb / vc.patch_size});
+        }
+        tok = tokenize_multimodal_prompt(*tokenizer_enc->tokenizer(), formatted, ref_slots, vc.spatial_merge);
+        qimgs.reserve(tok.vision_spans.size());
+        for (const VisionSpan& sp : tok.vision_spans) {
+          const tela_picture& pic = ref_pics[static_cast<std::size_t>(sp.image_index)];
+          qimgs.push_back(qwen35::ImageRef{pic.rgb, pic.width, pic.height, sp.token_offset, sp.grid_h, sp.grid_w});
+        }
+        er.ids = tok.ids;
+        er.images = qimgs;
+        er.pos_t = tok.pos_t;
+        er.pos_h = tok.pos_h;
+        er.pos_w = tok.pos_w;
+      } else {
+        tok = tokenize_prompt(*tokenizer_enc->tokenizer(), formatted);
+        er.ids = tok.ids;
+      }
+
+      qwen35::EncodeResult enc_res{};
+      if (multi) {
+        const int stages = qwen_stages;
+        std::vector<std::string> prep_errors(static_cast<std::size_t>(stages));
+        std::vector<std::thread> loaders;
+        loaders.reserve(static_cast<std::size_t>(stages));
+        for (int i = 0; i < stages; ++i) {
+          loaders.emplace_back([&, i] {
+            try {
+              const int qwen_rank = qwen_rank_begin + i;
+              encoders[static_cast<std::size_t>(i)]->prepare_weights(static_cast<int>(er.ids.size()),
+                                                                      mesh_->stream_of(qwen_rank));
+            } catch (const std::exception& e) {
+              prep_errors[static_cast<std::size_t>(i)] = e.what();
+            }
+          });
+        }
+        for (std::thread& loader : loaders) loader.join();
+        for (int i = 0; i < stages; ++i) {
+          TELA_CHECK(prep_errors[static_cast<std::size_t>(i)].empty(),
+                     "magi2 mesh text encoder rank " + std::to_string(i) + ": " +
+                         prep_errors[static_cast<std::size_t>(i)]);
+        }
+        std::vector<__nv_bfloat16> hidden;
+        for (int i = 0; i < stages; ++i) {
+          const int qwen_rank = qwen_rank_begin + i;
+          qwen35::EncodeResult stage_res =
+              encoders[static_cast<std::size_t>(i)]->encode_stage(er, hidden, mesh_->stream_of(qwen_rank));
+          hidden = std::move(stage_res.taps[0]);
+          encoders[static_cast<std::size_t>(i)]->evict();
+        }
+        enc_res.tokens = static_cast<int>(er.ids.size());
+        enc_res.hidden = tokenizer_enc->config().hidden;
+        enc_res.taps.push_back(std::move(hidden));
+      } else {
+        enc_res = text_enc_->encode(er, stream);
+        text_enc_->evict();
+      }
+      TELA_CHECK(!enc_res.taps.empty() && enc_res.hidden == cfg_.text_in_channels,
+                 "magi2: unexpected Qwen3.5 feature hidden dimension");
+      const std::size_t start = std::min(tok.prompt_start, static_cast<std::size_t>(enc_res.tokens));
+      l_text = enc_res.tokens - static_cast<int>(start);
+      text_feat_offset = start * static_cast<std::size_t>(enc_res.hidden);
+      text_feats_h = std::move(enc_res.taps[0]);
+    }
+
+    if (vae_thread.thread.joinable()) {
+      vae_thread.thread.join();
+      if (vae_error) std::rethrow_exception(vae_error);
+    } else if (has_i2v || has_refs) {
+      run_vae_encode(stream, device_, true);
+    }
+
+    if (deferred_dit_load_) {
+      wait_deferred_mesh_load();
+      deferred_load_guard.dismiss();
     }
 
     const double encode_ms = elapsed_ms(t_enc0);
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 1, 1);
+
+    std::future<tela::magi2::TurboVAEDHostWeights> turbo_host_future;
+    std::future<tela::magi2::AudioVaeHostWeights> audio_host_future;
+    if (multi && is_decode_) {
+      if (!extras_.turbo_vae.empty()) {
+        const fs::path path = extras_.turbo_vae;
+        turbo_host_future =
+            std::async(std::launch::async, [path] { return tela::magi2::TurboVAEDHostWeights::prepare(path); });
+      }
+      if (!extras_.audio_vae.empty() && !extras_.audio_latent_stats.empty()) {
+        const fs::path weights = extras_.audio_vae;
+        const fs::path stats = extras_.audio_latent_stats;
+        audio_host_future = std::async(std::launch::async,
+                                       [weights, stats] { return tela::magi2::AudioVaeHostWeights::prepare(weights, stats); });
+      }
+    }
 
     const auto t_sample0 = Clock::now();
     const int n_ref_video =
@@ -699,6 +1200,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     const ModalityPerm mperm = build_modality_perm(n_video, n_audio, l_text, 0, n_ref_video);
     const int total_rows = mperm.total_rows;
     const std::array<int, 3> sizes = mperm.sizes;
+    const std::vector<MeshShard> shards = multi ? split_mesh_rows(sizes, ranks) : std::vector<MeshShard>{};
 
     const std::vector<RopeCoord> coords_h =
         build_multimodal_coords({lat_t, lat_h, lat_w}, req.fps, n_audio, l_text, ref_specs);
@@ -724,7 +1226,8 @@ class Magi2Pipeline final : public engine::Pipeline {
     const std::size_t o_v_vid_lat = take(vid_elems * sizeof(float));
     const std::size_t o_aud_lat = take(aud_elems * sizeof(float));
     const std::size_t o_v_aud = take(aud_elems * sizeof(float));
-    const std::size_t o_text = take(text_feats_h.size() * sizeof(__nv_bfloat16));
+    const std::size_t text_feat_elems = static_cast<std::size_t>(l_text) * std::size_t(cfg_.text_in_channels);
+    const std::size_t o_text = take(text_feat_elems * sizeof(__nv_bfloat16));
     const std::size_t o_coords = take(coords_h.size() * sizeof(RopeCoord));
     const std::size_t o_raw_t = take(static_cast<std::size_t>(total_rows) * sizeof(float));
     const std::size_t o_perm = take(mperm.perm.size() * sizeof(std::int32_t));
@@ -751,8 +1254,8 @@ class Magi2Pipeline final : public engine::Pipeline {
     if (!ref_vid_rows_h.empty()) {
       stage.upload(d_vid_rows + vid_elems, ref_vid_rows_h.data(), ref_vid_rows_h.size() * sizeof(float), stream);
     }
-    if (!text_feats_h.empty()) {
-      stage.upload(d_text, text_feats_h.data(), text_feats_h.size() * sizeof(__nv_bfloat16), stream);
+    if (text_feat_elems > 0) {
+      stage.upload(d_text, text_feats_h.data() + text_feat_offset, text_feat_elems * sizeof(__nv_bfloat16), stream);
     }
     stage.upload(d_coords, coords_h.data(), coords_h.size() * sizeof(RopeCoord), stream);
     stage.upload(d_perm, mperm.perm.data(), mperm.perm.size() * sizeof(std::int32_t), stream);
@@ -773,26 +1276,158 @@ class Magi2Pipeline final : public engine::Pipeline {
     };
 
     const bool want_spark = extras_.spark && extras_.spark_topk > 0.0f && extras_.spark_topk < 1.0f;
+    const int video_rows_full = std::min(n_video, sizes[0]);
+    const int spark_rows_hint =
+        want_spark ? ((video_rows_full >= 2 * attn::tile && video_rows_full <= total_rows) ? video_rows_full
+                                                                                       : total_rows)
+                   : 0;
+    const int dense_rows_hint =
+        want_spark ? total_rows - (spark_rows_hint / attn::tile) * attn::tile : 0;
     constexpr std::size_t k_work_headroom = std::size_t(512) << 20;
     for (int attempt = 0; attempt < 2; ++attempt) {
-      const std::size_t delta_need = dit_.workspace_growth_bytes(total_rows, total_rows, sizes, want_spark);
-      if (delta_need == 0u) break;
-      const auto vinfo = cuda::try_device_vram_info(device_);
-      const std::size_t cur_w = dit_.weights().summary().vram_bytes;
-      if (!vinfo.has_value() || cur_w == 0u) break;
-      const std::size_t required_free = checked::add(delta_need, k_work_headroom);
-      if (vinfo->free_bytes >= required_free) break;
-      const std::size_t deficit = required_free - vinfo->free_bytes;
-      const std::size_t target = (cur_w > deficit) ? (cur_w - deficit) : 0u;
-      if (!dit_.rebudget(target, stream)) break;
-      if (strict_fastpath_ && dit_.weights().summary().tier1_partial_pin) {
-        (void)dit_.rebudget(vram_budget_, stream);
-        throw std::runtime_error(
-            "magi2: --strict-fastpath rejected Tier-1 partial-pin spillover during workspace auto-rebudget");
+      bool changed = false;
+      for (int rank = 0; rank < ranks; ++rank) {
+        Dit& d = multi ? mesh_dits_[static_cast<std::size_t>(rank)] : dit_;
+        const int rdevice = multi ? mesh_->device_of(rank) : device_;
+        const int rrows = multi ? shards[static_cast<std::size_t>(rank)].count : total_rows;
+        const std::array<int, 3> rsizes =
+            multi ? shards[static_cast<std::size_t>(rank)].sizes : sizes;
+        const int kv_rows = multi ? total_rows : 0;
+        const std::size_t delta_need = d.workspace_growth_bytes(
+            rrows, rrows, rsizes, want_spark, kv_rows, multi ? ranks : 1, rank, multi ? total_rows : 0,
+            dense_rows_hint);
+        if (delta_need == 0u) continue;
+        const auto vinfo = cuda::try_device_vram_info(rdevice);
+        const std::size_t cur_w = d.weights().summary().vram_bytes;
+        if (!vinfo.has_value() || cur_w == 0u) continue;
+        const std::size_t required_free = checked::add(delta_need, k_work_headroom);
+        if (vinfo->free_bytes >= required_free) continue;
+        const std::size_t deficit = required_free - vinfo->free_bytes;
+        const std::size_t target = (cur_w > deficit) ? (cur_w - deficit) : 0u;
+        cudaStream_t rstream = multi ? mesh_->stream_of(rank) : stream;
+        if (!d.rebudget(target, rstream)) continue;
+        changed = true;
+        if (strict_fastpath_ && d.weights().summary().tier1_partial_pin) {
+          (void)d.rebudget(vram_budget_, rstream);
+          throw std::runtime_error(
+              "magi2: --strict-fastpath rejected Tier-1 partial-pin spillover during workspace auto-rebudget");
+        }
       }
+      if (!changed) break;
     }
 
-    dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark);
+    if (multi) {
+      for (int rank = 0; rank < ranks; ++rank) {
+        mesh_dits_[static_cast<std::size_t>(rank)].prepare_workspace(
+            shards[static_cast<std::size_t>(rank)].count, shards[static_cast<std::size_t>(rank)].count,
+            shards[static_cast<std::size_t>(rank)].sizes, want_spark, total_rows, ranks, rank, total_rows,
+            dense_rows_hint);
+      }
+    } else {
+      dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark, 0, 1, 0, 0, dense_rows_hint);
+    }
+
+    std::vector<MeshIoLayout> mesh_layouts;
+    std::vector<MeshIoBuffers> mesh_io;
+    std::vector<MeshHeadBuffers> mesh_head;
+    std::vector<__nv_bfloat16*> head_buf0_ptrs;
+    std::vector<__nv_bfloat16*> head_buf1_ptrs;
+    std::vector<__nv_bfloat16*> head_buf2_ptrs;
+    std::vector<__nv_bfloat16*> head_buf3_ptrs;
+    std::vector<__nv_bfloat16*> head_k_pack_ptrs;
+    std::vector<__nv_bfloat16*> head_v_pack_ptrs;
+    std::vector<float*> head_anchor_partial_ptrs;
+    if (multi) {
+      if (mesh_arena_devices_ != devices_) {
+        release_mesh_p2p_states();
+        for (Arena& arena : mesh_kv_arenas_) arena.release();
+        for (Arena& arena : mesh_io_arenas_) arena.release();
+        mesh_kv_arenas_.clear();
+        mesh_io_arenas_.clear();
+        mesh_kv_arenas_.resize(static_cast<std::size_t>(ranks));
+        mesh_io_arenas_.resize(static_cast<std::size_t>(ranks));
+        mesh_arena_devices_ = devices_;
+      }
+      mesh_layouts.resize(static_cast<std::size_t>(ranks));
+      mesh_io.resize(static_cast<std::size_t>(ranks));
+      mesh_head.resize(static_cast<std::size_t>(ranks));
+      if (mesh_p2p_states_.size() != static_cast<std::size_t>(ranks)) {
+        mesh_p2p_states_.clear();
+        mesh_p2p_states_.resize(static_cast<std::size_t>(ranks));
+      }
+      head_buf0_ptrs.reserve(static_cast<std::size_t>(ranks));
+      head_buf1_ptrs.reserve(static_cast<std::size_t>(ranks));
+      head_buf2_ptrs.reserve(static_cast<std::size_t>(ranks));
+      head_buf3_ptrs.reserve(static_cast<std::size_t>(ranks));
+      head_k_pack_ptrs.reserve(static_cast<std::size_t>(ranks));
+      head_v_pack_ptrs.reserve(static_cast<std::size_t>(ranks));
+      head_anchor_partial_ptrs.reserve(static_cast<std::size_t>(ranks));
+      if (mesh_stage_.size() != static_cast<std::size_t>(ranks)) {
+        release_mesh_stage();
+        mesh_stage_.resize(static_cast<std::size_t>(ranks));
+      }
+      const MeshHeadLayout head_layout = mesh_head_layout(cfg_, shards);
+      for (int rank = 0; rank < ranks; ++rank) {
+        const int dev = mesh_->device_of(rank);
+        const gpu::DeviceGuard rg(dev);
+        MeshP2pState& p2p = mesh_p2p_states_[static_cast<std::size_t>(rank)];
+        if (!p2p.stream) {
+          p2p.stream = gpu::Stream::create(true, false, true);
+          p2p.stream2 = gpu::Stream::create(true, false, true);
+          p2p.stream3 = gpu::Stream::create(true, false, true);
+          p2p.stream4 = gpu::Stream::create(true, false, true);
+          for (std::size_t i = 0; i < p2p.input_ready.size(); ++i) {
+            p2p.input_ready[i] = gpu::Event::create();
+            p2p.input_ready_handles[i] = p2p.input_ready[i].get();
+          }
+          p2p.pull_done = gpu::Event::create();
+          p2p.pack_done = gpu::Event::create();
+          p2p.output_join = gpu::Event::create();
+          p2p.output_done = gpu::Event::create();
+        }
+        auto& head_arena = mesh_kv_arenas_[static_cast<std::size_t>(rank)];
+        prepare_arena(head_arena, head_layout.total);
+        mesh_head[static_cast<std::size_t>(rank)] = mesh_head_buffers(head_arena, head_layout);
+        head_buf0_ptrs.push_back(mesh_head[static_cast<std::size_t>(rank)].buf0);
+        head_buf1_ptrs.push_back(mesh_head[static_cast<std::size_t>(rank)].buf1);
+        head_buf2_ptrs.push_back(mesh_head[static_cast<std::size_t>(rank)].buf2);
+        head_buf3_ptrs.push_back(mesh_head[static_cast<std::size_t>(rank)].buf3);
+        head_k_pack_ptrs.push_back(mesh_head[static_cast<std::size_t>(rank)].k_pack);
+        head_v_pack_ptrs.push_back(mesh_head[static_cast<std::size_t>(rank)].v_pack);
+        head_anchor_partial_ptrs.push_back(mesh_head[static_cast<std::size_t>(rank)].anchor_partial);
+        mesh_layouts[static_cast<std::size_t>(rank)] =
+            mesh_io_layout(shards[static_cast<std::size_t>(rank)], cfg_);
+        auto& io_arena = mesh_io_arenas_[static_cast<std::size_t>(rank)];
+        prepare_arena(io_arena, mesh_layouts[static_cast<std::size_t>(rank)].total);
+        mesh_io[static_cast<std::size_t>(rank)] =
+            mesh_io_buffers(io_arena, mesh_layouts[static_cast<std::size_t>(rank)]);
+        auto rs = mesh_->stream_of(rank);
+        if (!mesh_stage_[static_cast<std::size_t>(rank)]) {
+          mesh_stage_[static_cast<std::size_t>(rank)] = std::make_unique<PinnedUploader>("magi2_mesh_stage");
+        }
+        PinnedUploader& stage_rank = *mesh_stage_[static_cast<std::size_t>(rank)];
+        const MeshShard& sh = shards[static_cast<std::size_t>(rank)];
+        if (sh.count > 0) {
+          stage_rank.upload(mesh_io[static_cast<std::size_t>(rank)].coords, coords_h.data() + sh.start,
+                            std::size_t(sh.count) * sizeof(RopeCoord), rs);
+        }
+        if (sh.sizes[2] > 0) {
+          const std::size_t text_off = std::size_t(sh.text_start) * std::size_t(cfg_.text_in_channels);
+          stage_rank.upload(mesh_io[static_cast<std::size_t>(rank)].text_in,
+                            text_feats_h.data() + text_feat_offset + text_off,
+                            std::size_t(sh.sizes[2]) * std::size_t(cfg_.text_in_channels) *
+                                sizeof(__nv_bfloat16),
+                            rs);
+        }
+        if (sh.count > 0) {
+          std::vector<std::int32_t> identity(static_cast<std::size_t>(sh.count));
+          for (int i = 0; i < sh.count; ++i) identity[static_cast<std::size_t>(i)] = i;
+          stage_rank.upload(mesh_io[static_cast<std::size_t>(rank)].perm, identity.data(),
+                            identity.size() * sizeof(std::int32_t), rs);
+          gpu::sync_setup(rs);
+        }
+      }
+    }
     const Schedule sched = dual_shift_steps(req.steps, req.shift, req.audio_shift);
     std::vector<float> raw_t_h(static_cast<std::size_t>(total_rows), 0.0f);
     std::vector<double> step_ms;
@@ -815,6 +1450,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     fwd.fps_mode = (req.fps == 25.0f) ? 25 : 12;
     fwd.spark_enabled = extras_.spark;
     fwd.spark_topk = extras_.spark_topk;
+    fwd.dense_rows = dense_rows_hint;
 
     for (int step = 0; step < req.steps; ++step) {
       throw_if_cancelled(cancel_flag_);
@@ -828,12 +1464,181 @@ class Magi2Pipeline final : public engine::Pipeline {
       }
       std::fill_n(raw_t_h.data() + n_video, n_audio, sched.audio_ts[static_cast<std::size_t>(step)]);
       std::fill_n(raw_t_h.data() + n_video + n_audio, total_rows - n_video - n_audio, 0.0f);
-      stage.upload(d_raw_t, raw_t_h.data(), raw_t_h.size() * sizeof(float), stream);
+      if (!multi) stage.upload(d_raw_t, raw_t_h.data(), raw_t_h.size() * sizeof(float), stream);
 
       tela::magi2::ops::patchify_video(d_vid_lat, d_vid_rows, cfg_.video_in_channels, lat_t, lat_h, lat_w,
                                        cfg_.video_in_channels, stream);
-      fwd.sigma = sched.video_ts[static_cast<std::size_t>(step)];
-      dit_.forward(fwd, stream);
+      const float step_sigma = sched.video_ts[static_cast<std::size_t>(step)];
+      fwd.sigma = step_sigma;
+      if (multi) {
+        gpu::sync_setup(stream);
+        std::vector<ForwardInput> mfwd(static_cast<std::size_t>(ranks));
+        std::vector<MeshForward> mforward(static_cast<std::size_t>(ranks));
+        MeshBarrier barrier(ranks);
+        std::vector<int> row_starts(static_cast<std::size_t>(ranks));
+        std::vector<int> row_counts(static_cast<std::size_t>(ranks));
+        std::vector<cudaEvent_t> pack_done_handles(static_cast<std::size_t>(ranks));
+        std::vector<cudaEvent_t> output_done_handles(static_cast<std::size_t>(ranks));
+        for (int rank = 0; rank < ranks; ++rank) {
+          pack_done_handles[static_cast<std::size_t>(rank)] =
+              mesh_p2p_states_[static_cast<std::size_t>(rank)].pack_done.get();
+          output_done_handles[static_cast<std::size_t>(rank)] =
+              mesh_p2p_states_[static_cast<std::size_t>(rank)].output_done.get();
+        }
+        for (int rank = 0; rank < ranks; ++rank) {
+          const MeshShard& sh = shards[static_cast<std::size_t>(rank)];
+          MeshIoBuffers& io = mesh_io[static_cast<std::size_t>(rank)];
+          const int dev = mesh_->device_of(rank);
+          auto rs = mesh_->stream_of(rank);
+          row_starts[static_cast<std::size_t>(rank)] = sh.start;
+          row_counts[static_cast<std::size_t>(rank)] = sh.count;
+          {
+            const gpu::DeviceGuard rg(dev);
+            if (sh.sizes[0] > 0) {
+              const float* src = d_vid_rows + std::size_t(sh.video_start) * std::size_t(cfg_.video_in_channels);
+              const std::size_t bytes =
+                  std::size_t(sh.sizes[0]) * std::size_t(cfg_.video_in_channels) * sizeof(float);
+              if (dev == device_) {
+                CUDA_CHECK(cudaMemcpyAsync(io.video_in, src, bytes, cudaMemcpyDeviceToDevice, rs));
+              } else {
+                CUDA_CHECK(cudaMemcpyPeerAsync(io.video_in, dev, src, device_, bytes, rs));
+              }
+            }
+            if (sh.sizes[1] > 0) {
+              const float* src = d_aud_lat + std::size_t(sh.audio_start) * std::size_t(cfg_.audio_in_channels);
+              const std::size_t bytes =
+                  std::size_t(sh.sizes[1]) * std::size_t(cfg_.audio_in_channels) * sizeof(float);
+              if (dev == device_) {
+                CUDA_CHECK(cudaMemcpyAsync(io.audio_in, src, bytes, cudaMemcpyDeviceToDevice, rs));
+              } else {
+                CUDA_CHECK(cudaMemcpyPeerAsync(io.audio_in, dev, src, device_, bytes, rs));
+              }
+            }
+            if (sh.count > 0) {
+              mesh_stage_[static_cast<std::size_t>(rank)]->upload(
+                  io.raw_t, raw_t_h.data() + sh.start, std::size_t(sh.count) * sizeof(float), rs);
+            }
+          }
+          ForwardInput& f = mfwd[static_cast<std::size_t>(rank)];
+          f.video_rows_f32 = io.video_in;
+          f.audio_rows_f32 = io.audio_in;
+          f.text_rows_bf16 = io.text_in;
+          f.coords_f32 = io.coords;
+          f.raw_t_f32 = io.raw_t;
+          f.perm = io.perm;
+          f.inv_perm = io.perm;
+          f.video_out_f32 = io.video_out;
+          f.audio_out_f32 = io.audio_out;
+          f.total_rows = sh.count;
+          f.valid_rows = sh.count;
+          f.main_video_rows = sh.sizes[0];
+          f.sizes = sh.sizes;
+          f.fps_mode = fwd.fps_mode;
+          f.sigma = step_sigma;
+          f.spark_enabled = want_spark;
+          f.spark_topk = extras_.spark_topk;
+          f.dense_rows = dense_rows_hint;
+          f.kv_rows = total_rows;
+          f.mesh_rank = rank;
+          f.mesh_ranks = ranks;
+          f.mesh_total_rows = total_rows;
+          MeshForward& m = mforward[static_cast<std::size_t>(rank)];
+          m.mesh = mesh_.get();
+          m.rank = rank;
+          m.total_rows = total_rows;
+          m.full_sizes = sizes;
+          m.full_main_video_rows = n_video;
+          m.row_start = sh.start;
+          m.row_count = sh.count;
+          m.row_starts = &row_starts;
+          m.row_counts = &row_counts;
+          m.buf0 = mesh_head[static_cast<std::size_t>(rank)].buf0;
+          m.buf1 = mesh_head[static_cast<std::size_t>(rank)].buf1;
+          m.buf2 = mesh_head[static_cast<std::size_t>(rank)].buf2;
+          m.buf3 = mesh_head[static_cast<std::size_t>(rank)].buf3;
+          m.k_pack = mesh_head[static_cast<std::size_t>(rank)].k_pack;
+          m.v_pack = mesh_head[static_cast<std::size_t>(rank)].v_pack;
+          m.k_full = mesh_head[static_cast<std::size_t>(rank)].k_full;
+          m.v_full = mesh_head[static_cast<std::size_t>(rank)].v_full;
+          m.anchor_partial = mesh_head[static_cast<std::size_t>(rank)].anchor_partial;
+          m.anchor_exchange = mesh_head[static_cast<std::size_t>(rank)].anchor_exchange;
+          m.anchor = mesh_head[static_cast<std::size_t>(rank)].anchor;
+          m.buf0_all = &head_buf0_ptrs;
+          m.buf1_all = &head_buf1_ptrs;
+          m.buf2_all = &head_buf2_ptrs;
+          m.buf3_all = &head_buf3_ptrs;
+          m.k_pack_all = &head_k_pack_ptrs;
+          m.v_pack_all = &head_v_pack_ptrs;
+          m.anchor_partial_all = &head_anchor_partial_ptrs;
+          MeshP2pState& p2p = mesh_p2p_states_[static_cast<std::size_t>(rank)];
+          m.p2p_stream = p2p.stream.get();
+          m.p2p_stream2 = p2p.stream2.get();
+          m.p2p_stream3 = p2p.stream3.get();
+          m.p2p_stream4 = p2p.stream4.get();
+          m.p2p_pull_done = p2p.pull_done.get();
+          m.p2p_input_ready = p2p.input_ready_handles.data();
+          m.p2p_pack_done = p2p.pack_done.get();
+          m.p2p_pack_done_all = pack_done_handles.data();
+          m.p2p_output_join = p2p.output_join.get();
+          m.p2p_output_done = p2p.output_done.get();
+          m.p2p_output_done_all = output_done_handles.data();
+          m.barrier = &barrier;
+          f.mesh = &m;
+        }
+        std::vector<std::thread> drivers;
+        drivers.reserve(static_cast<std::size_t>(ranks));
+        std::vector<std::string> failures(static_cast<std::size_t>(ranks));
+        for (int rank = 0; rank < ranks; ++rank) {
+          drivers.emplace_back([&, rank] {
+            try {
+              const gpu::DeviceGuard rg(mesh_->device_of(rank));
+              mesh_dits_[static_cast<std::size_t>(rank)].forward(
+                  mfwd[static_cast<std::size_t>(rank)], mesh_->stream_of(rank));
+              mesh_->sync_rank(rank);
+            } catch (const std::exception& e) {
+              failures[static_cast<std::size_t>(rank)] = e.what();
+              barrier.fail(failures[static_cast<std::size_t>(rank)]);
+            } catch (...) {
+              failures[static_cast<std::size_t>(rank)] = "unknown error";
+              barrier.fail(failures[static_cast<std::size_t>(rank)]);
+            }
+          });
+        }
+        for (std::thread& driver : drivers) driver.join();
+        for (int rank = 0; rank < ranks; ++rank) {
+          if (!failures[static_cast<std::size_t>(rank)].empty()) {
+            throw std::runtime_error("magi2 mesh rank " + std::to_string(rank) + ": " +
+                                     failures[static_cast<std::size_t>(rank)]);
+          }
+        }
+        for (int rank = 0; rank < ranks; ++rank) {
+          const MeshShard& sh = shards[static_cast<std::size_t>(rank)];
+          const MeshIoBuffers& io = mesh_io[static_cast<std::size_t>(rank)];
+          const int dev = mesh_->device_of(rank);
+          if (sh.sizes[0] > 0) {
+            float* dst = d_v_vid_rows + std::size_t(sh.video_start) * std::size_t(cfg_.video_in_channels);
+            const std::size_t bytes =
+                std::size_t(sh.sizes[0]) * std::size_t(cfg_.video_in_channels) * sizeof(float);
+            if (dev == device_) {
+              CUDA_CHECK(cudaMemcpyAsync(dst, io.video_out, bytes, cudaMemcpyDeviceToDevice, stream));
+            } else {
+              CUDA_CHECK(cudaMemcpyPeerAsync(dst, device_, io.video_out, dev, bytes, stream));
+            }
+          }
+          if (sh.sizes[1] > 0) {
+            float* dst = d_v_aud + std::size_t(sh.audio_start) * std::size_t(cfg_.audio_in_channels);
+            const std::size_t bytes =
+                std::size_t(sh.sizes[1]) * std::size_t(cfg_.audio_in_channels) * sizeof(float);
+            if (dev == device_) {
+              CUDA_CHECK(cudaMemcpyAsync(dst, io.audio_out, bytes, cudaMemcpyDeviceToDevice, stream));
+            } else {
+              CUDA_CHECK(cudaMemcpyPeerAsync(dst, device_, io.audio_out, dev, bytes, stream));
+            }
+          }
+        }
+      } else {
+        dit_.forward(fwd, stream);
+      }
       tela::magi2::ops::unpatchify_video(d_v_vid_rows, d_v_vid_lat, cfg_.video_in_channels, lat_t, lat_h, lat_w,
                                          cfg_.video_in_channels, stream);
 
@@ -884,52 +1689,246 @@ class Magi2Pipeline final : public engine::Pipeline {
         }
         const auto vinfo = cuda::try_device_vram_info(device_);
         if (vram_budget_.has_value() || !vinfo.has_value() || vinfo->free_bytes < decode_need) {
-          dit_.free_vram(stream);
+          free_dit_vram(stream);
           is_parked_ = true;
         }
       }
 
+      tela::magi2::TurboVAEDConfig mesh_vcfg{};
+      std::vector<tela::magi2::TurboVAEDChunk> mesh_chunks;
+      int mesh_nchunks = 0;
+      bool mesh_chunks_eligible = false;
+      std::optional<tela::magi2::TurboVAEDHostWeights> turbo_host;
+      if (need_video_dec && multi) {
+        if (turbo_host_future.valid()) {
+          turbo_host.emplace(turbo_host_future.get());
+        } else {
+          turbo_host.emplace(tela::magi2::TurboVAEDHostWeights::prepare(extras_.turbo_vae));
+        }
+        mesh_vcfg = turbo_host->config();
+        mesh_chunks = tela::magi2::TurboVAED::chunk_layout(mesh_vcfg, lat_t);
+        mesh_nchunks = static_cast<int>(mesh_chunks.size());
+        mesh_chunks_eligible = mesh_nchunks > 1 && mesh_nchunks <= ranks;
+      }
+      struct AudioDecodeResult {
+        std::vector<float> planar;
+        int samples = 0;
+      };
+      std::future<AudioDecodeResult> audio_future;
+      bool audio_parallel = false;
+      std::shared_ptr<std::promise<void>> audio_allocated;
+      std::future<void> audio_allocated_future;
+      std::optional<tela::magi2::AudioVaeHostWeights> audio_host;
+      if (need_audio_dec && mesh_chunks_eligible && mesh_nchunks < ranks) {
+        if (audio_host_future.valid()) {
+          audio_host.emplace(audio_host_future.get());
+        } else {
+          audio_host.emplace(tela::magi2::AudioVaeHostWeights::prepare(extras_.audio_vae, extras_.audio_latent_stats));
+        }
+        audio_parallel = true;
+        const int audio_rank = mesh_nchunks;
+        const int audio_dev = mesh_->device_of(audio_rank);
+        const cudaStream_t audio_stream = mesh_->stream_of(audio_rank);
+        audio_allocated = std::make_shared<std::promise<void>>();
+        audio_allocated_future = audio_allocated->get_future();
+        audio_future = std::async(std::launch::async, [&, audio_dev, audio_stream, audio_allocated]() -> AudioDecodeResult {
+          const gpu::DeviceGuard dg(audio_dev);
+          std::unique_ptr<tela::magi2::AudioVae> avae = tela::magi2::AudioVae::load(*audio_host, audio_stream);
+          const int samples = avae->config().output_samples(n_audio);
+          const std::size_t out_bytes = static_cast<std::size_t>(2) * samples * sizeof(float);
+          const std::size_t ws_bytes = avae->scratch_bytes(n_audio);
+          const std::size_t lat_bytes = std::size_t(aud_elems) * sizeof(float);
+          const std::size_t out_off = checked::round_up(lat_bytes, 256u);
+          const std::size_t ws_off = checked::round_up(out_off + out_bytes, 256u);
+          const std::size_t arena_bytes = checked::round_up(ws_off + ws_bytes, 256u);
+          Arena arena;
+          prepare_arena(arena, arena_bytes);
+          auto* d_lat = reinterpret_cast<float*>(arena.at(0));
+          auto* d_stereo = reinterpret_cast<float*>(arena.at(out_off));
+          audio_allocated->set_value();
+          CUDA_CHECK(cudaMemcpyPeerAsync(d_lat, audio_dev, d_aud_lat, device_, lat_bytes, audio_stream));
+          nn::Ctx actx = nn::Ctx::over(arena.at(ws_off), ws_bytes, audio_stream);
+          avae->decode(actx, d_lat, n_audio, d_stereo, audio_stream);
+          AudioDecodeResult out{};
+          out.samples = samples;
+          out.planar.resize(static_cast<std::size_t>(2) * samples);
+          CUDA_CHECK(cudaMemcpyAsync(out.planar.data(), d_stereo, out_bytes, cudaMemcpyDeviceToHost, audio_stream));
+          gpu::sync_setup(audio_stream);
+          avae->free_vram(audio_stream);
+          arena.release();
+          return out;
+        });
+        audio_allocated.reset();
+      }
+
       if (need_video_dec) {
-        if (!turbo_vae_) turbo_vae_ = tela::magi2::TurboVAED::load(extras_.turbo_vae, stream);
         const int dec_frames = tela::magi2::TurboVAED::output_frames(lat_t);
-        const std::size_t out_floats = static_cast<std::size_t>(dec_frames) * 3u * req.height * req.width;
+        const std::size_t frame_hw = static_cast<std::size_t>(req.height) * static_cast<std::size_t>(req.width);
+        const std::size_t out_floats = static_cast<std::size_t>(dec_frames) * 3u * frame_hw;
         const std::size_t out_bytes = out_floats * sizeof(float);
-        const std::size_t ws_bytes = turbo_vae_->scratch_bytes(lat_t, lat_h, lat_w);
-        prepare_arena(codec_arena_, checked::round_up(out_bytes, 256u) + checked::round_up(ws_bytes, 256u));
-        auto* d_rgb_tchw = reinterpret_cast<float*>(codec_arena_.at(0));
-        void* d_ws = codec_arena_.at(checked::round_up(out_bytes, 256u));
-        nn::Ctx dctx = nn::Ctx::over(d_ws, ws_bytes, stream);
-        turbo_vae_->decode(dctx, d_vid_lat, lat_t, lat_h, lat_w, d_rgb_tchw, stream);
-        std::vector<float> rgb_tchw(out_floats);
-        stage.download(rgb_tchw.data(), d_rgb_tchw, out_bytes, stream);
+        std::unique_ptr<float[]> rgb_tchw(new float[out_floats]);
+        std::vector<std::unique_ptr<float[]>> mesh_decoded_frames;
+        bool decoded_mesh = false;
+        if (mesh_chunks_eligible) {
+          const std::vector<tela::magi2::TurboVAEDChunk>& chunks = mesh_chunks;
+          const int nchunks = mesh_nchunks;
+          {
+            decoded_mesh = true;
+            std::vector<int> chunk_devices(static_cast<std::size_t>(nchunks));
+            for (int i = 0; i < nchunks; ++i) chunk_devices[static_cast<std::size_t>(i)] = mesh_->device_of(i);
+            TELA_CHECK(turbo_host.has_value(), "magi2: missing prepared TurboVAED host weights");
+            std::vector<std::unique_ptr<tela::magi2::TurboVAED>> vaes =
+                tela::magi2::TurboVAED::load_replicas(*turbo_host, chunk_devices);
+            const std::size_t ws_bytes = vaes[0]->scratch_bytes(lat_t, lat_h, lat_w);
+            const std::size_t vid_bytes = std::size_t(vid_elems) * sizeof(float);
+            const std::size_t rgb_off = checked::round_up(vid_bytes, 256u);
+            struct ChunkBuffers {
+              float* latent = nullptr;
+              float* rgb = nullptr;
+              void* ws = nullptr;
+            };
+            std::vector<Arena> arenas(static_cast<std::size_t>(nchunks));
+            std::vector<ChunkBuffers> buffers(static_cast<std::size_t>(nchunks));
+            std::vector<std::unique_ptr<float[]>> chunk_host(static_cast<std::size_t>(nchunks));
+            std::vector<std::string> errors(static_cast<std::size_t>(nchunks));
+            for (int i = 0; i < nchunks; ++i) {
+              const gpu::DeviceGuard dg(mesh_->device_of(i));
+              const int frames = chunks[static_cast<std::size_t>(i)].keep_frames;
+              const std::size_t rgb_bytes = std::size_t(frames) * 3u * frame_hw * sizeof(float);
+              const std::size_t ws_off = checked::round_up(rgb_off + rgb_bytes, 256u);
+              const std::size_t arena_bytes = checked::round_up(ws_off + ws_bytes, 256u);
+              Arena& arena = arenas[static_cast<std::size_t>(i)];
+              prepare_arena(arena, arena_bytes);
+              ChunkBuffers& tb = buffers[static_cast<std::size_t>(i)];
+              tb.latent = reinterpret_cast<float*>(arena.at(0));
+              tb.rgb = reinterpret_cast<float*>(arena.at(rgb_off));
+              tb.ws = arena.at(ws_off);
+              chunk_host[static_cast<std::size_t>(i)] =
+                  std::unique_ptr<float[]>(new float[std::size_t(frames) * 3u * frame_hw]);
+            }
+            if (audio_allocated_future.valid()) audio_allocated_future.wait();
+            std::vector<std::thread> workers;
+            workers.reserve(static_cast<std::size_t>(nchunks));
+            for (int i = 0; i < nchunks; ++i) {
+              workers.emplace_back([&, i] {
+                try {
+                  const int dev = mesh_->device_of(i);
+                  const gpu::DeviceGuard dg(dev);
+                  const cudaStream_t s = i == 0 ? stream : mesh_->stream_of(i);
+                  ChunkBuffers& tb = buffers[static_cast<std::size_t>(i)];
+                  if (dev == device_) {
+                    CUDA_CHECK(cudaMemcpyAsync(tb.latent, d_vid_lat, vid_bytes, cudaMemcpyDeviceToDevice, s));
+                  } else {
+                    CUDA_CHECK(cudaMemcpyPeerAsync(tb.latent, dev, d_vid_lat, device_, vid_bytes, s));
+                  }
+                  nn::Ctx dctx = nn::Ctx::over(tb.ws, ws_bytes, s);
+                  vaes[static_cast<std::size_t>(i)]->decode_chunk(dctx, tb.latent, lat_t, lat_h, lat_w, tb.rgb, i, s);
+                  const int frames = chunks[static_cast<std::size_t>(i)].keep_frames;
+                  const std::size_t rgb_bytes = std::size_t(frames) * 3u * frame_hw * sizeof(float);
+                  CUDA_CHECK(cudaMemcpyAsync(chunk_host[static_cast<std::size_t>(i)].get(), tb.rgb, rgb_bytes,
+                                             cudaMemcpyDeviceToHost, s));
+                  gpu::sync_setup(s);
+                } catch (const std::exception& e) {
+                  errors[static_cast<std::size_t>(i)] = e.what();
+                }
+              });
+            }
+            for (std::thread& worker : workers) worker.join();
+            for (int i = 0; i < nchunks; ++i) {
+              TELA_CHECK(errors[static_cast<std::size_t>(i)].empty(),
+                         "magi2 mesh decode chunk " + std::to_string(i) + ": " +
+                             errors[static_cast<std::size_t>(i)]);
+            }
+            mesh_decoded_frames = std::move(chunk_host);
+            for (int i = 0; i < nchunks; ++i) {
+              const int dev = mesh_->device_of(i);
+              const gpu::DeviceGuard dg(dev);
+              arenas[static_cast<std::size_t>(i)].release();
+            }
+            vaes.clear();
+          }
+        }
+        if (!decoded_mesh) {
+          if (!turbo_vae_) {
+            turbo_vae_ = turbo_host.has_value() ? tela::magi2::TurboVAED::load(*turbo_host, stream)
+                                                : tela::magi2::TurboVAED::load(extras_.turbo_vae, stream);
+          }
+          const std::size_t ws_bytes = turbo_vae_->scratch_bytes(lat_t, lat_h, lat_w);
+          prepare_arena(codec_arena_, checked::round_up(out_bytes, 256u) + checked::round_up(ws_bytes, 256u));
+          auto* d_rgb_tchw = reinterpret_cast<float*>(codec_arena_.at(0));
+          void* d_ws = codec_arena_.at(checked::round_up(out_bytes, 256u));
+          nn::Ctx dctx = nn::Ctx::over(d_ws, ws_bytes, stream);
+          turbo_vae_->decode(dctx, d_vid_lat, lat_t, lat_h, lat_w, d_rgb_tchw, stream);
+          stage.download(rgb_tchw.get(), d_rgb_tchw, out_bytes, stream);
+        }
 
         const int total_frames = dec_frames + len.tail;
-        const std::size_t hw = static_cast<std::size_t>(req.height) * static_cast<std::size_t>(req.width);
         res.frame_count = total_frames;
-        res.frames.resize(static_cast<std::size_t>(total_frames) * hw * 3u);
-        for (int f = 0; f < dec_frames; ++f) {
-          const float* src_f = rgb_tchw.data() + static_cast<std::size_t>(f) * 3u * hw;
-          std::uint8_t* dst_f = res.frames.data() + static_cast<std::size_t>(f) * hw * 3u;
-          for (std::size_t i = 0; i < hw; ++i) {
-            for (int c = 0; c < 3; ++c) {
-              const float v = std::clamp(src_f[static_cast<std::size_t>(c) * hw + i] * 0.5f + 0.5f, 0.0f, 1.0f);
-              dst_f[i * 3u + static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(std::lround(v * 255.0f));
+        res.frames.resize(static_cast<std::size_t>(total_frames) * frame_hw * 3u);
+        std::vector<const float*> frame_sources(static_cast<std::size_t>(dec_frames));
+        if (decoded_mesh) {
+          for (int i = 0; i < mesh_nchunks; ++i) {
+            const tela::magi2::TurboVAEDChunk& chunk = mesh_chunks[static_cast<std::size_t>(i)];
+            const float* src = mesh_decoded_frames[static_cast<std::size_t>(i)].get();
+            for (int f = 0; f < chunk.keep_frames; ++f) {
+              frame_sources[static_cast<std::size_t>(chunk.out_frame_off + f)] =
+                  src + static_cast<std::size_t>(f) * 3u * frame_hw;
             }
           }
+        } else {
+          for (int f = 0; f < dec_frames; ++f) {
+            frame_sources[static_cast<std::size_t>(f)] = rgb_tchw.get() + static_cast<std::size_t>(f) * 3u * frame_hw;
+          }
+        }
+        constexpr int kFrameConvertWorkers = 16;
+        const int convert_workers = std::min(kFrameConvertWorkers, dec_frames);
+        auto convert_range = [&](int worker) {
+          const int begin = dec_frames * worker / convert_workers;
+          const int end = dec_frames * (worker + 1) / convert_workers;
+          for (int f = begin; f < end; ++f) {
+            const float* src_f = frame_sources[static_cast<std::size_t>(f)];
+            std::uint8_t* dst_f = res.frames.data() + static_cast<std::size_t>(f) * frame_hw * 3u;
+            for (std::size_t i = 0; i < frame_hw; ++i) {
+              for (int c = 0; c < 3; ++c) {
+                const float v = std::clamp(src_f[static_cast<std::size_t>(c) * frame_hw + i] * 0.5f + 0.5f, 0.0f, 1.0f);
+                dst_f[i * 3u + static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(std::lround(v * 255.0f));
+              }
+            }
+          }
+        };
+        std::array<std::thread, kFrameConvertWorkers - 1> converters;
+        for (int worker = 1; worker < convert_workers; ++worker) {
+          converters[static_cast<std::size_t>(worker - 1)] = std::thread([&, worker] { convert_range(worker); });
+        }
+        convert_range(0);
+        for (int worker = 1; worker < convert_workers; ++worker) {
+          converters[static_cast<std::size_t>(worker - 1)].join();
         }
         for (int extra = 0; extra < len.tail; ++extra) {
           const std::byte* last = reinterpret_cast<const std::byte*>(res.frames.data() +
-                                                                     static_cast<std::size_t>(dec_frames - 1) * hw * 3u);
+                                                                     static_cast<std::size_t>(dec_frames - 1) * frame_hw * 3u);
           std::byte* dst = reinterpret_cast<std::byte*>(res.frames.data() +
-                                                        static_cast<std::size_t>(dec_frames + extra) * hw * 3u);
-          std::memcpy(dst, last, hw * 3u);
+                                                        static_cast<std::size_t>(dec_frames + extra) * frame_hw * 3u);
+          std::memcpy(dst, last, frame_hw * 3u);
         }
-        turbo_vae_->free_vram(stream);
-        turbo_vae_.reset();
-        codec_arena_.release();
+        if (!decoded_mesh) {
+          turbo_vae_->free_vram(stream);
+          turbo_vae_.reset();
+          codec_arena_.release();
+        }
       }
 
-      if (need_audio_dec) {
+      if (audio_parallel) {
+        AudioDecodeResult decoded_audio = audio_future.get();
+        res.audio_rate = tela::magi2::AudioVae::k_sample_rate;
+        res.audio.resize(static_cast<std::size_t>(2) * decoded_audio.samples);
+        for (int i = 0; i < decoded_audio.samples; ++i) {
+          res.audio[static_cast<std::size_t>(i) * 2u + 0u] = decoded_audio.planar[static_cast<std::size_t>(i)];
+          res.audio[static_cast<std::size_t>(i) * 2u + 1u] =
+              decoded_audio.planar[static_cast<std::size_t>(decoded_audio.samples + i)];
+        }
+      }
+      if (need_audio_dec && !audio_parallel) {
         if (!audio_vae_) {
           audio_vae_ = tela::magi2::AudioVae::load(extras_.audio_vae, extras_.audio_latent_stats, stream);
         }
@@ -978,8 +1977,8 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
     step_arena_.release();
     codec_arena_.release();
-    if (dit_.is_loaded()) {
-      dit_.free_vram(stream);
+    if (any_dit_loaded()) {
+      free_dit_vram(stream);
       is_parked_ = true;
     }
   }
@@ -987,6 +1986,170 @@ class Magi2Pipeline final : public engine::Pipeline {
   void release_vram(cudaStream_t stream) noexcept override { release_vram_impl(stream); }
 
  private:
+  bool mesh_active() const noexcept { return !mesh_dits_.empty(); }
+  const Dit& primary_dit() const noexcept { return mesh_active() ? mesh_dits_.front() : dit_; }
+  bool any_dit_loaded() const noexcept { return primary_dit().is_loaded(); }
+
+  void start_deferred_mesh_load() {
+    if (!deferred_dit_load_ || deferred_load_.valid()) return;
+    const std::shared_ptr<const checkpoint::Meta> meta = pending_checkpoint_meta_;
+    deferred_load_ = std::async(std::launch::async, [this, meta] {
+      const int ranks = mesh_->size();
+      WeightLoadOptions base{};
+      base.vram_budget_bytes = vram_budget_;
+      base.vram_work_reserve_bytes = std::size_t(6) << 30;
+      base.host_pin_budget_bytes = host_pin_budget_;
+      base.host_weights = extras_.host_weights;
+      base.config_json = extras_.dit_config;
+      auto resident_stage = std::make_unique<SharedResidentStage>(ranks);
+      std::vector<std::string> load_errors(static_cast<std::size_t>(ranks));
+      std::vector<std::thread> loaders;
+      loaders.reserve(static_cast<std::size_t>(ranks));
+      for (int rank = 0; rank < ranks; ++rank) {
+        loaders.emplace_back([&, rank] {
+          try {
+            SharedResidentStage::Participant participant(*resident_stage, rank);
+            set_thread_checkpoint_meta(meta);
+            const gpu::DeviceGuard rg(mesh_->device_of(rank));
+            gpu::Stream load_stream = gpu::Stream::create(true, true);
+            WeightLoadOptions lo = base;
+            lo.device = mesh_->device_of(rank);
+            lo.moe_shard_rank = rank;
+            lo.moe_shard_count = ranks;
+            mesh_dits_[static_cast<std::size_t>(rank)].load(ckpt_path_, lo, profile_, load_stream.get());
+            if (strict_fastpath_ &&
+                mesh_dits_[static_cast<std::size_t>(rank)].weights().summary().tier1_partial_pin) {
+              throw std::runtime_error(
+                  "magi2: --strict-fastpath rejected Tier-1 partial-pin spillover to Tier-2 NVMe");
+            }
+            mesh_dits_[static_cast<std::size_t>(rank)].set_cuda_graph(cuda_graph_);
+            mesh_dits_[static_cast<std::size_t>(rank)].set_cancel_flag(cancel_flag_);
+            mesh_dits_[static_cast<std::size_t>(rank)].set_loras(loras_, load_stream.get());
+          } catch (const std::exception& e) {
+            load_errors[static_cast<std::size_t>(rank)] = e.what();
+          } catch (...) {
+            load_errors[static_cast<std::size_t>(rank)] = "unknown error";
+          }
+        });
+      }
+      for (std::thread& loader : loaders) loader.join();
+      resident_stage.reset();
+      for (int rank = 0; rank < ranks; ++rank) {
+        if (!load_errors[static_cast<std::size_t>(rank)].empty()) {
+          throw std::runtime_error("magi2 mesh deferred load rank " + std::to_string(rank) + ": " +
+                                   load_errors[static_cast<std::size_t>(rank)]);
+        }
+      }
+    });
+  }
+
+  void wait_deferred_mesh_load() {
+    if (deferred_load_.valid()) deferred_load_.get();
+    deferred_dit_load_ = false;
+    pending_checkpoint_meta_.reset();
+  }
+
+  void wait_deferred_mesh_load_noexcept() noexcept {
+    if (deferred_load_.valid()) {
+      try {
+        deferred_load_.get();
+      } catch (...) {
+      }
+    }
+    deferred_dit_load_ = false;
+    pending_checkpoint_meta_.reset();
+  }
+
+  void free_dit_vram(cudaStream_t stream) {
+    if (mesh_active()) {
+      const int n = mesh_->size();
+      std::vector<std::exception_ptr> errors(static_cast<std::size_t>(n));
+      std::vector<std::thread> workers;
+      workers.reserve(static_cast<std::size_t>(n));
+      for (int rank = 0; rank < n; ++rank) {
+        workers.emplace_back([&, rank] {
+          try {
+            const gpu::DeviceGuard guard(mesh_->device_of(rank));
+            mesh_->sync_rank(rank);
+            mesh_dits_[static_cast<std::size_t>(rank)].free_vram(mesh_->stream_of(rank));
+          } catch (...) {
+            errors[static_cast<std::size_t>(rank)] = std::current_exception();
+          }
+        });
+      }
+      for (std::thread& worker : workers) worker.join();
+      for (const std::exception_ptr& error : errors) {
+        if (error) std::rethrow_exception(error);
+      }
+    } else {
+      dit_.free_vram(stream);
+    }
+    release_mesh_arenas();
+  }
+
+  void release_dit_vram(cudaStream_t stream) noexcept {
+    release_mesh_stage();
+    if (mesh_) {
+      const int n = static_cast<int>(mesh_dits_.size());
+      std::vector<std::thread> closers;
+      closers.reserve(static_cast<std::size_t>(n));
+      for (int rank = 0; rank < n; ++rank) {
+        closers.emplace_back([&, rank] {
+          const gpu::NothrowDeviceGuard guard(mesh_->device_of(rank));
+          Dit local = std::move(mesh_dits_[static_cast<std::size_t>(rank)]);
+          try { mesh_->sync_rank(rank); } catch (...) {}
+          local.release_vram(mesh_->stream_of(rank));
+        });
+      }
+      for (std::thread& closer : closers) closer.join();
+      mesh_dits_.clear();
+      mesh_.reset();
+    } else {
+      dit_.release_vram(stream);
+    }
+    release_mesh_arenas();
+    release_mesh_p2p_states();
+    mesh_kv_arenas_.clear();
+    mesh_io_arenas_.clear();
+    mesh_arena_devices_.clear();
+  }
+
+  void release_mesh_stage() noexcept {
+    const int n = static_cast<int>(mesh_stage_.size());
+    std::vector<std::thread> closers;
+    closers.reserve(static_cast<std::size_t>(n));
+    for (int rank = 0; rank < n; ++rank) {
+      if (!mesh_stage_[static_cast<std::size_t>(rank)]) continue;
+      closers.emplace_back([&, rank] {
+        const gpu::NothrowDeviceGuard guard(mesh_ ? mesh_->device_of(rank) : device_);
+        mesh_stage_[static_cast<std::size_t>(rank)]->release_staging();
+        mesh_stage_[static_cast<std::size_t>(rank)].reset();
+      });
+    }
+    for (std::thread& closer : closers) closer.join();
+    mesh_stage_.clear();
+  }
+
+  void release_mesh_p2p_states() noexcept {
+    for (std::size_t i = 0; i < mesh_p2p_states_.size() && i < mesh_arena_devices_.size(); ++i) {
+      const gpu::NothrowDeviceGuard guard(mesh_arena_devices_[i]);
+      mesh_p2p_states_[i] = MeshP2pState{};
+    }
+    mesh_p2p_states_.clear();
+  }
+
+  void release_mesh_arenas() noexcept {
+    std::vector<std::thread> closers;
+    closers.reserve(mesh_kv_arenas_.size() + mesh_io_arenas_.size());
+    for (std::size_t i = 0; i < mesh_kv_arenas_.size(); ++i) {
+      closers.emplace_back([&, i] { mesh_kv_arenas_[i].release(); });
+    }
+    for (std::size_t i = 0; i < mesh_io_arenas_.size(); ++i) {
+      closers.emplace_back([&, i] { mesh_io_arenas_[i].release(); });
+    }
+    for (std::thread& closer : closers) closer.join();
+  }
+
   void release_vram_impl(cudaStream_t stream) noexcept {
     const gpu::NothrowDeviceGuard dg(device_);
     if (stream) gpu::drain_teardown(stream);
@@ -1004,12 +2167,13 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
     step_arena_.release();
     codec_arena_.release();
-    dit_.release_vram(stream);
+    release_dit_vram(stream);
     is_parked_ = false;
     is_ready_ = false;
   }
 
   int device_ = 0;
+  std::vector<int> devices_;
   fs::path ckpt_path_;
   fs::path text_encoder_path_;
   fs::path tokenizer_path_;
@@ -1025,11 +2189,22 @@ class Magi2Pipeline final : public engine::Pipeline {
   Config cfg_{};
   bool is_ready_ = false;
   bool is_parked_ = false;
+  bool deferred_dit_load_ = false;
+  std::shared_ptr<const checkpoint::Meta> pending_checkpoint_meta_;
+  std::future<void> deferred_load_;
 
   Dit dit_;
+  std::unique_ptr<gpu::DeviceMesh> mesh_;
+  std::vector<Dit> mesh_dits_;
+  std::vector<Arena> mesh_kv_arenas_;
+  std::vector<Arena> mesh_io_arenas_;
+  std::vector<int> mesh_arena_devices_;
+  std::vector<MeshP2pState> mesh_p2p_states_;
+  std::vector<std::unique_ptr<PinnedUploader>> mesh_stage_;
   Arena step_arena_;
   Arena codec_arena_;
   std::unique_ptr<qwen35::Encoder> text_enc_;
+  std::shared_ptr<const checkpoint::Meta> text_meta_;
   std::unique_ptr<tela::magi2::TurboVAED> turbo_vae_;
   std::unique_ptr<tela::magi2::AudioVae> audio_vae_;
   const std::atomic<bool>* cancel_flag_ = nullptr;

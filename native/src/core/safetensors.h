@@ -29,6 +29,10 @@ inline bool is_float_dtype(Dtype dtype) noexcept {
 }
 std::string format_shape(std::span<const std::int64_t> shape);
 
+// Drops trailing singleton dimensions, which leave the memory layout unchanged:
+// `[E, R, 1]` and `[E, R]` are the same bytes in the same order.
+std::span<const std::int64_t> shape_without_trailing_ones(std::span<const std::int64_t> shape) noexcept;
+
 struct TensorView {
   Dtype dtype;
   std::vector<std::int64_t> shape;

@@ -215,7 +215,8 @@ fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind k
     const int ma = c.attn_modalities(l);
     b.add_f32(p + "attention.pre_norm.weight", {ma * c.hidden}, 1.0f);
     b.add_f32(p + "attention.linear_g.weight", {ma * c.q_heads, c.hidden}, 0.1f);
-    b.add_f32(p + "attention.q_norm.weight", {ma * c.head_dim}, 1.0f);
+    if (kind == SynthKind::asym_w4a8) b.add_bf16(p + "attention.q_norm.weight", {ma * c.head_dim}, 1.0f);
+    else b.add_f32(p + "attention.q_norm.weight", {ma * c.head_dim}, 1.0f);
     b.add_f32(p + "attention.k_norm.weight", {ma * c.head_dim}, 1.0f);
     b.add_f32(p + "attention.sinks", {c.q_heads}, -0.5f);
     b.add_f32(p + "mhc_attn.proj.weight", {ma * 24, mhc}, 0.02f);
@@ -367,7 +368,6 @@ void test_tiers_spillover_rebudget_and_lifecycle(const fs::path& bf16_ckpt, cuda
     WeightLoadOptions bad{};
     bad.vram_budget_bytes = std::size_t(0);
     bad.slab_max_bytes = std::size_t(4) << 10;
-    bad.enable_tier1 = true;
     const std::string err = check::error_of([&] { (void)DitWeights::load(bf16_ckpt, bad, stream); });
     require(!err.empty(), "max_piece_bytes > slab_max_bytes with Tier 1 enabled must fail fast");
   }
@@ -380,6 +380,135 @@ void test_tiers_spillover_rebudget_and_lifecycle(const fs::path& bf16_ckpt, cuda
   const std::size_t vram_delta = (vram_before >= vram_after) ? (vram_before - vram_after) : (vram_after - vram_before);
   require(vram_delta == 0, "zero leaked VRAM bytes after DitWeights teardown");
   std::printf("PASS magi2_dit_weights tiers + partial-pin spillover + rebudget + lifecycle\n");
+}
+
+void verify_weight_bytes(const DitWeights& weights, const DitWeights& reference, cudaStream_t stream) {
+  const auto& pieces = weights.stream_pieces();
+  require(weights.piece_count() == reference.piece_count(), "reference piece count mismatch");
+  Arena storage;
+  storage.resize(2 * pieces.slot_bytes);
+  Ring ring(pieces, 2, storage.at(0), stream, weights.uploader());
+  ring.prefetch();
+  std::size_t file_bytes = 0, converted_bytes = 0;
+  for (int piece = 0; piece < weights.piece_count(); ++piece) {
+    const int index = weights.stream_index(piece);
+    Ring::Guard slot;
+    if (index >= 0) slot = ring.lease(index);
+    const auto* actual = index >= 0 ? slot.ptr : weights.resident_ptr(piece);
+    const auto* expected = reference.resident_ptr(piece);
+    require(actual && expected, "missing device weights");
+    const auto bytes = weights.piece_bytes(piece);
+    require(bytes == reference.piece_bytes(piece), "reference piece size mismatch");
+    std::vector<std::byte> actual_bytes(bytes), reference_bytes(bytes);
+    CUDA_CHECK(cudaMemcpyAsync(actual_bytes.data(), actual, bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(reference_bytes.data(), expected, bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (index < 0) {
+      require(actual_bytes == reference_bytes, "resident weights differ from reference");
+      continue;
+    }
+    for (const auto& copy : pieces.copies.at(static_cast<std::size_t>(index))) {
+      require(copy.offset <= bytes && copy.bytes <= bytes - copy.offset, "piece slice in range");
+      require(std::memcmp(actual_bytes.data() + copy.offset, reference_bytes.data() + copy.offset, copy.bytes) == 0,
+              "streamed weights differ from reference");
+      if (copy.file) file_bytes += copy.bytes;
+      else if (weights.piece_tier(piece) == core::ResidencyTier::disk) converted_bytes += copy.bytes;
+    }
+  }
+  require(file_bytes > 0 && converted_bytes > 0, "must stream both mapped and converted tensors");
+}
+
+void test_shared_weight_bytes(const fs::path& path, cudaStream_t stream) {
+  WeightLoadOptions opts{};
+  opts.vram_budget_bytes = std::size_t(512) << 20;
+  const DitWeights reference = DitWeights::load(path, opts, stream);
+  opts.vram_budget_bytes = 0;
+  opts.host_weights = HostWeights::shared;
+  const DitWeights shared = DitWeights::load(path, opts, stream);
+  require(shared.tier1_pinned_bytes() == 0 && shared.summary().tier1_slabs == 0,
+          "shared mode must not allocate private host weight slabs");
+  require(shared.stream_pieces().copies.size() == static_cast<std::size_t>(shared.piece_count()), "all pieces streamed");
+  verify_weight_bytes(shared, reference, stream);
+}
+
+void test_parked_weight_bytes(const fs::path& path, cudaStream_t stream) {
+  WeightLoadOptions opts{};
+  opts.vram_budget_bytes = std::size_t(512) << 20;
+  const DitWeights reference = DitWeights::load(path, opts, stream);
+  const auto budget = reference.piece_bytes(0);
+  opts.vram_budget_bytes = budget;
+  opts.host_pin_budget_bytes = reference.piece_bytes(1);
+  DitWeights weights = DitWeights::load(path, opts, stream);
+  const auto mixed = weights.summary();
+  require(mixed.vram_pieces == 1 && mixed.tier1_pieces == 1 && mixed.tier2_pieces > 0 && !mixed.tier1_partial_pin,
+          "fixture needs one resident piece, one pinned piece and a streamed tail");
+  const auto layout = weights.tier_layout_hash();
+  verify_weight_bytes(weights, reference, stream);
+  const auto host_sources = [&weights] {
+    std::vector<std::uintptr_t> sources;
+    for (const auto& copies : weights.stream_pieces().copies) {
+      for (const Copy& copy : copies) {
+        if (!copy.file) sources.push_back(reinterpret_cast<std::uintptr_t>(copy.host));
+      }
+    }
+    return sources;
+  };
+  const auto sources = host_sources();
+  weights.release_vram();
+  weights.release_vram();
+  require(!weights.resident_ptr(0) && weights.vram_mapped_bytes() == 0 && weights.uploader() &&
+              !weights.uploader()->ready(), "park must drop GPU resources");
+  {
+    auto capture = gpu::Stream::create();
+    cudaGraph_t graph = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(capture, cudaStreamCaptureModeThreadLocal));
+    const auto error = check::error_of([&] { weights.rebudget(budget, capture); });
+    CUDA_CHECK(cudaStreamEndCapture(capture, &graph));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    require(!error.empty() && !weights.resident_ptr(0), "a graph must not capture a temporary upload buffer");
+  }
+  auto& ledger = cuda::memory_ledger();
+  {
+    const admission::Ledger::Budget no_gpu(ledger, {{{admission::ResourceKind::device, 0}, 0, 0}});
+    require(!check::error_of([&] { weights.rebudget(budget, stream); }).empty(), "resident allocation must fail");
+    require(!weights.resident_ptr(0) && weights.vram_mapped_bytes() == 0 && host_sources() == sources,
+            "failed restore must leave the prefix unmapped and the host tail intact");
+  }
+  (void)cuda::refresh_host_memory();
+  require(!weights.rebudget(budget, stream), "restoring the same placement must not change its hash");
+  require(weights.tier_layout_hash() == layout && weights.weights_hash() == reference.weights_hash() &&
+              host_sources() == sources && weights.uploader() && !weights.uploader()->ready(),
+          "restore must retain host sources and leave the uploader lazy");
+  const auto pins = ledger.inspect({admission::ResourceKind::pin, 0});
+  require(pins && pins->account.charged_bytes == 0, "restore must not re-register the pinned weights");
+  verify_weight_bytes(weights, reference, stream);
+
+  require(weights.rebudget(0, stream), "workspace budget reduction must evict the prefix");
+  weights.release_vram();
+  require(weights.rebudget(budget, stream) && weights.tier_layout_hash() == layout,
+          "restore after a budget reduction must replan against the requested budget");
+  verify_weight_bytes(weights, reference, stream);
+  weights.release_vram();
+  {
+    const admission::Ledger::Budget no_pin(ledger, {{{admission::ResourceKind::pin, 0}, 0, 0}});
+    require(weights.rebudget(budget, stream) && weights.summary().tier1_partial_pin && !weights.tier1_pinned_bytes(),
+            "restore must honor a newly tightened host ceiling");
+    weights.release_vram();
+  }
+  require(weights.rebudget(budget, stream) && weights.tier_layout_hash() == layout && !weights.summary().tier1_partial_pin,
+          "restore must retry a partial pin after pressure subsides");
+  weights.release_all();
+  {
+    const admission::Ledger::Budget no_gpu(ledger, {{{admission::ResourceKind::device, 0}, 0, 0}});
+    require(!check::error_of([&] { weights.rebudget(budget, stream); }).empty(), "full rebuild must respect GPU cap");
+    require(!weights.resident_ptr(0) && weights.stream_index(1) < 0 && weights.stream_pieces().copies.empty(),
+            "failed rebuild must not publish any weight pointers");
+  }
+  weights.release_vram();
+  require(weights.rebudget(budget, stream), "full release must force a rebuild");
+  const auto rebuilt_pins = ledger.inspect({admission::ResourceKind::pin, 0});
+  require(rebuilt_pins && rebuilt_pins->account.charged_bytes > 0, "full rebuild must re-register the pinned weights");
+  verify_weight_bytes(weights, reference, stream);
 }
 
 void test_allquant_bindings(const fs::path& w4a8_ckpt, const fs::path& exl3_ckpt, cudaStream_t stream) {
@@ -588,6 +717,8 @@ int main() {
     const fs::path exl3_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_exl3", cfg, SynthKind::exl3_moe);
 
     test_tiers_spillover_rebudget_and_lifecycle(bf16_ckpt, stream);
+    test_shared_weight_bytes(w4a8_ckpt, stream);
+    test_parked_weight_bytes(w4a8_ckpt, stream);
     test_allquant_bindings(w4a8_ckpt, exl3_ckpt, stream);
     test_real_w4a8_shards_metadata();
     test_quantize_roundtrip_and_hessian(bf16_ckpt, cfg, tmp.dir, stream);

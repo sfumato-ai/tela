@@ -59,6 +59,8 @@ inline std::string usage_text() {
       "       [--refiner-residency auto|host] (H3 only, host uses about 1.5 GiB of system RAM)\n"
       "       [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin[:carry]|warmup[:steps[:carry]]] [--prefix-noise-aug <0..0.5>]\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/) using --name / $TELA_OUTPUT_NAME; never overwrites unless TELA_OVERWRITE=1\n"
+      "timings: --timings-json writes one JSON line to stdout per render. step_ms lists measured steps in order.\n"
+      "       sample_other_ms is sample_ms minus their sum, including setup and other untimed work; null if no breakdown is available.\n"
       "speed: --spark [on|off] enables sparse attention; --spectral [off|on|speed] runs coarse-to-fine DCT diffusion (default off; on keeps refs full-res, speed also shrinks dense refs on coarse steps)\n"
       "       --step-cache <off|reuse|tea|taylor|reuse+tea|reuse+taylor|liteca> caches multi-step DiT work, default off; liteca accelerates >=10-step deterministic ODE schedules (e.g. --sampler euler) with zero extra knobs\n"
       "hud:   --preview <auto|on|off|linear|vae|path>[:fps=<N>] (default auto: live HUD on TTY; auto-downloads 9.9 MB taeh3_decoder_int8.safetensors or uses taeh3.safetensors / linear fallback)\n"

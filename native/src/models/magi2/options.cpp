@@ -39,6 +39,11 @@ constexpr std::array<SizeEntry, 12> k_preset_sizes = {{
 
 }  // namespace
 
+HostWeights parse_host_weights(std::string_view value) {
+  if (value == "shared") return HostWeights::shared;
+  return parse::toggle("tier1", value) ? HostWeights::pinned : HostWeights::streamed;
+}
+
 void reject_pickle_or_zip(const std::filesystem::path& path, const char* label) {
   os::FileReader reader(path);
   const std::size_t file_size = reader.size_bytes();

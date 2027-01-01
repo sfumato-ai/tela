@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/cuda_raii.h"
+#include "core/device_mesh.h"
 #include "gpu/profile.h"
 #include "kernels/attn/attn.h"
 #include "lora/lora.h"
@@ -18,15 +19,99 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace tela::models::magi2 {
+
+class MeshBarrier {
+ public:
+  explicit MeshBarrier(int ranks) : ranks_(ranks) {}
+
+  void wait() {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (failed_) throw std::runtime_error(message_.empty() ? "magi2 mesh: peer rank failed" : message_);
+    const int generation = generation_;
+    if (++arrived_ == ranks_) {
+      arrived_ = 0;
+      ++generation_;
+      cv_.notify_all();
+      return;
+    }
+    cv_.wait(lock, [&] { return generation_ != generation || failed_; });
+    if (failed_) throw std::runtime_error(message_.empty() ? "magi2 mesh: peer rank failed" : message_);
+  }
+
+  void fail(std::string message) noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!failed_) {
+      failed_ = true;
+      message_ = std::move(message);
+    }
+    cv_.notify_all();
+  }
+
+ private:
+  int ranks_ = 0;
+  int arrived_ = 0;
+  int generation_ = 0;
+  bool failed_ = false;
+  std::string message_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+};
+
+struct MeshForward {
+  const gpu::DeviceMesh* mesh = nullptr;
+  int rank = 0;
+  int total_rows = 0;
+  std::array<int, 3> full_sizes{};
+  int full_main_video_rows = 0;
+  int row_start = 0;
+  int row_count = 0;
+  const std::vector<int>* row_starts = nullptr;
+  const std::vector<int>* row_counts = nullptr;
+  __nv_bfloat16* buf0 = nullptr;
+  __nv_bfloat16* buf1 = nullptr;
+  __nv_bfloat16* buf2 = nullptr;
+  __nv_bfloat16* buf3 = nullptr;
+  __nv_bfloat16* k_pack = nullptr;
+  __nv_bfloat16* v_pack = nullptr;
+  __nv_bfloat16* k_full = nullptr;
+  __nv_bfloat16* v_full = nullptr;
+  float* anchor_partial = nullptr;
+  float* anchor_exchange = nullptr;
+  float* anchor = nullptr;
+  const std::vector<__nv_bfloat16*>* buf0_all = nullptr;
+  const std::vector<__nv_bfloat16*>* buf1_all = nullptr;
+  const std::vector<__nv_bfloat16*>* buf2_all = nullptr;
+  const std::vector<__nv_bfloat16*>* buf3_all = nullptr;
+  const std::vector<__nv_bfloat16*>* k_pack_all = nullptr;
+  const std::vector<__nv_bfloat16*>* v_pack_all = nullptr;
+  const std::vector<float*>* anchor_partial_all = nullptr;
+  cudaStream_t p2p_stream = nullptr;
+  cudaStream_t p2p_stream2 = nullptr;
+  cudaStream_t p2p_stream3 = nullptr;
+  cudaStream_t p2p_stream4 = nullptr;
+  cudaEvent_t p2p_pull_done = nullptr;
+  cudaEvent_t* p2p_input_ready = nullptr;
+  cudaEvent_t p2p_pack_done = nullptr;
+  cudaEvent_t* p2p_pack_done_all = nullptr;
+  cudaEvent_t p2p_output_join = nullptr;
+  cudaEvent_t p2p_output_done = nullptr;
+  cudaEvent_t* p2p_output_done_all = nullptr;
+  MeshBarrier* barrier = nullptr;
+};
 
 struct ForwardInput {
   const float* video_rows_f32 = nullptr;
@@ -46,11 +131,18 @@ struct ForwardInput {
   float sigma = 1.0f;
   bool spark_enabled = false;
   float spark_topk = 0.25f;
+  int kv_rows = 0;
+  int mesh_rank = 0;
+  int mesh_ranks = 1;
+  int mesh_total_rows = 0;
+  int dense_rows = 0;
+  const MeshForward* mesh = nullptr;
 };
 
 struct GraphKey {
   int device = -1;
   int s = 0;
+  int kv_rows = 0;
   int valid = 0;
   int main_video_rows = 0;
   int l_video = 0;
@@ -104,11 +196,15 @@ class Dit {
   void release_all() noexcept;
 
   std::size_t scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
-                            bool spark_enabled = false) const;
+                            bool spark_enabled = false, int kv_rows = 0, int mesh_ranks = 1,
+                            int mesh_rank = 0, int mesh_total_rows = 0, int dense_rows = 0) const;
   std::size_t ring_bytes() const noexcept;
   std::size_t workspace_growth_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes,
-                                     bool spark_enabled = false) const;
-  void prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false);
+                                     bool spark_enabled = false, int kv_rows = 0, int mesh_ranks = 1,
+                                     int mesh_rank = 0, int mesh_total_rows = 0, int dense_rows = 0) const;
+  void prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false,
+                         int kv_rows = 0, int mesh_ranks = 1, int mesh_rank = 0, int mesh_total_rows = 0,
+                         int dense_rows = 0);
   void forward(const ForwardInput& in, cudaStream_t stream);
 
   bool is_loaded() const noexcept { return loaded_; }

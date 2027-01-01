@@ -13,6 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -734,6 +736,32 @@ void stage_matrix_gguf(const sw::gguf::File& gguf, const detail::MatrixPlan& p, 
   }
 }
 
+void copy_host_bytes(void* dst, const void* src, std::size_t bytes) {
+  constexpr std::size_t kMinParallelBytes = std::size_t(8) << 20;
+  constexpr int kWorkers = 2;
+  if (bytes < kMinParallelBytes) {
+    std::memcpy(dst, src, bytes);
+    return;
+  }
+  const std::size_t chunk = ((bytes + kWorkers - 1) / kWorkers + 4095u) & ~std::size_t(4095u);
+  std::array<std::thread, kWorkers - 1> workers;
+  for (int i = 1; i < kWorkers; ++i) {
+    const std::size_t begin = std::min(bytes, chunk * static_cast<std::size_t>(i));
+    const std::size_t end = std::min(bytes, begin + chunk);
+    if (begin < end) {
+      workers[static_cast<std::size_t>(i - 1)] = std::thread([=] {
+        std::memcpy(static_cast<std::byte*>(dst) + begin, static_cast<const std::byte*>(src) + begin,
+                    end - begin);
+      });
+    }
+  }
+  const std::size_t first = std::min(bytes, chunk);
+  std::memcpy(dst, src, first);
+  for (std::thread& worker : workers) {
+    if (worker.joinable()) worker.join();
+  }
+}
+
 void stage_matrix_st(const Safetensors& st, const detail::MatrixPlan& p, std::byte* host_dst) {
   if (p.data_bytes == 0) return;
   const TensorView& tv = st.at(p.name);
@@ -743,7 +771,7 @@ void stage_matrix_st(const Safetensors& st, const detail::MatrixPlan& p, std::by
     read_bf16_bits_into(st, p.name, reinterpret_cast<std::uint16_t*>(dst), elems);
   } else {
     TELA_CHECK(tv.bytes == p.data_bytes, "qwen35: Safetensors byte size mismatch for " + p.name);
-    std::memcpy(dst, tv.data, p.data_bytes);
+    copy_host_bytes(dst, tv.data, p.data_bytes);
   }
 
   if (p.is_asym_w4a8) {

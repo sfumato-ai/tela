@@ -51,6 +51,8 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
                        cudaStream_t stream);
 void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,
                        Path path, cudaStream_t stream);
+void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,
+                       Path path, cudaStream_t stream, const float* anchor_override, int schedule_heads = 0);
 
 void quantize(const Source& src, const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* key_permutation,
               const std::int32_t* order, const Buffers& buffers, cudaStream_t stream);
@@ -65,6 +67,21 @@ void route(const Dims& dims, const Buffers& buffers, cudaStream_t stream);
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& buffers,
                __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8 = false, int out_heads = 0,
                bool has_sinks = false);
+void run_exact_scheduled(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order,
+                         const Buffers& buffers, __nv_bfloat16* out, Path path, cudaStream_t stream,
+                         bool v_already_fp8, int out_heads, bool has_sinks, int schedule_heads);
+void run_exact_partitioned(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order,
+                           const Buffers& buffers, __nv_bfloat16* out, Path path, cudaStream_t stream,
+                           bool v_already_fp8, int out_heads, bool has_sinks, int schedule_heads,
+                           bool include_dense, bool include_sparse, int out_row_offset, bool out_head_major);
+void run_exact_dense_scheduled(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order,
+                               const Buffers& buffers, __nv_bfloat16* out, Path path, cudaStream_t stream,
+                               bool v_already_fp8, int out_heads, bool has_sinks, int schedule_heads,
+                               int out_row_offset);
+
+void run_spark_dense_from_group(const SparkArgs& args, const std::int32_t* order, void* group_workspace,
+                                __nv_bfloat16* out, Path path, cudaStream_t stream, int group_heads,
+                                int schedule_heads, int out_row_offset);
 
 void run_spark_fp4_120a(const Source& src, const Dims& dims, const std::int32_t* query_permutation,
                         const std::int32_t* key_permutation, const std::int32_t* order, const Buffers& buffers,

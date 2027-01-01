@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <initializer_list>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -263,10 +265,38 @@ void test_safetensors_unicode_path_matrix() {
   }
 }
 
+void test_shape_without_trailing_ones() {
+  auto dims = [](std::initializer_list<std::int64_t> v) { return std::vector<std::int64_t>(v); };
+  auto norm = [](const std::vector<std::int64_t>& v) {
+    const std::span<const std::int64_t> out = shape_without_trailing_ones(v);
+    return std::vector<std::int64_t>(out.begin(), out.end());
+  };
+
+  // A trailing `1` adds no elements and no stride, so both spellings of the same
+  // bytes must normalize to one shape. Checkpoint writers disagree on which they emit.
+  check::require(norm(dims({96, 1})) == dims({96}), "[R, 1] drops to [R]");
+  check::require(norm(dims({4096, 4096, 1})) == dims({4096, 4096}), "[E, R, 1] drops to [E, R]");
+  check::require(norm(dims({8, 4, 1, 1})) == dims({8, 4}), "repeated trailing ones all drop");
+
+  // Shapes that already carry no trailing singleton are returned untouched.
+  check::require(norm(dims({96})) == dims({96}), "[R] is unchanged");
+  check::require(norm(dims({4096, 4096})) == dims({4096, 4096}), "[E, R] is unchanged");
+  check::require(norm(dims({})) == dims({}), "rank-0 scalar is unchanged");
+
+  // A leading or interior `1` is a real axis: dropping it would reorder the bytes.
+  check::require(norm(dims({1, 96})) == dims({1, 96}), "leading 1 is kept");
+  check::require(norm(dims({4, 1, 8})) == dims({4, 1, 8}), "interior 1 is kept");
+
+  // The last axis never disappears, so a rank-1 result stays addressable.
+  check::require(norm(dims({1})) == dims({1}), "[1] keeps its only axis");
+  check::require(norm(dims({1, 1, 1})) == dims({1}), "all-ones collapses to rank 1, not rank 0");
+}
+
 }
 
 int main() {
   return check::run("core_safetensors", [] {
+    test_shape_without_trailing_ones();
     test_safetensors_sharded();
     test_safetensors_errors();
     test_safetensors_unicode_path_matrix();

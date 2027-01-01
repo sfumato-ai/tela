@@ -9,6 +9,7 @@
 #include "output_name.h"
 #include "preview.h"
 #include "spec/shots.h"
+#include "timings.h"
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -41,6 +43,7 @@ struct RenderCli {
   bool has_prompt = false;
   bool has_name = false;
   bool dry_run = false;
+  std::ostream* timings = nullptr;
   MetadataMode metadata = MetadataMode::embed;
   float preview_scale = 1.0f;
 };
@@ -201,6 +204,8 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     } else if (norm == "metadata") {
       try { cli.metadata = parse_metadata_mode(cur.need(key, eq)); }
       catch (const std::exception& e) { usage(e.what()); }
+    } else if (norm == "timings-json") {
+      cli.timings = parse::toggle(key, cur.opt(eq)) ? &std::cout : nullptr;
     } else if (norm == "dry-run" || norm == "explain") {
       cli.dry_run = eq ? parse::toggle(key, *eq) : true;
     } else if (norm == "offline") {
@@ -328,8 +333,9 @@ void run_dry_run(const RenderCli& cli) {
 
   std::vector<ShotEntry> shots;
   if (!cli.shots.empty()) {
-    shots = load_shots_json(cli.shots);
-    validate_shot_media_upfront(shots);
+    const engine::Family* family = target.probed ? target.probed->family : nullptr;
+    shots = load_shots_json(cli.shots, SpecMode::local_fs, family);
+    validate_shot_media_upfront(shots, family);
   } else if (cli.request.empty()) {
     if (need_prompt && (!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
       usage("--prompt is missing");
@@ -390,6 +396,7 @@ void run_dry_run(const RenderCli& cli) {
       {"metadata", metadata_mode_name(cli.metadata)},
       {"shots_count", shots.size()},
   };
+  if (cli.timings) plan["timings_json"] = true;
   if (!cli.stop_preview.empty()) plan["stop_preview"] = parse::utf8_from_path(cli.stop_preview);
 
   // #242: echo the parsed per-shot text so a dry run can prove that non-ASCII
@@ -546,6 +553,7 @@ void run_request(const RenderCli& cli) {
   if (cli.metadata == MetadataMode::embed) meta.emplace_back("tela", to_json(cli.spec).dump());
   write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}}, meta);
   if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(cli.output, cli.spec);
+  timings::write(cli.timings, out);
 }
 
 void run_clips(const RenderCli& cli) {
@@ -881,6 +889,7 @@ void run_clips(const RenderCli& cli) {
       } else {
         log("saved", parse::utf8_from_path(dst));
       }
+      timings::write(cli.timings, out);
     }
     flush_write();
   } catch (...) {
@@ -897,11 +906,11 @@ void run_shots(const RenderCli& cli) {
     throw std::runtime_error("--shots cannot be combined with .safetensors latent output");
   engine::require_media_tool("ffmpeg", "--shots");
 
-  const std::vector<ShotEntry> shots = load_shots_json(cli.shots);
   const ProbedCliTarget pre_target = probe_cli_target(cli.spec.options);
   engine::ModelSpec standalone_spec{};
   standalone_spec.is_upscaler = true;
   const engine::Family* pre_family = pre_target.probed ? pre_target.probed->family : nullptr;
+  const std::vector<ShotEntry> shots = load_shots_json(cli.shots, SpecMode::local_fs, pre_family);
   const engine::ModelSpec* pre_mspec =
       pre_target.probed ? &pre_target.probed->spec : (pre_target.standalone_upscaler ? &standalone_spec : nullptr);
   validate_shots_upfront(cli.spec, cli.refs, shots, SpecMode::local_fs, pre_family, pre_mspec);
@@ -929,7 +938,7 @@ void run_shots(const RenderCli& cli) {
   fs::path saved_path;
 
   (void)execute_shots(
-      cli.spec, cli.refs, shots, shot_fps, {}, {}, nullptr, {},
+      cli.spec, cli.refs, shots, shot_fps, {}, {}, pre_family, {},
       [&](const ShotRenderContext& ctx) -> ShotRenderOutput {
         engine.set(ctx.spec.options);
         const std::optional<engine::Options> shot_parsed =
@@ -976,6 +985,7 @@ void run_shots(const RenderCli& cli) {
             wrote_last = true;
           }
         }
+        timings::write(cli.timings, out);
         log("shot", std::string("i=") + std::to_string(ctx.index + 1) + "/" + std::to_string(ctx.total) +
                         " frames=" + std::to_string(out.frame_count) + " encode_ms=" + std::to_string(out.encode_ms) +
                         " sample_ms=" + std::to_string(out.sample_ms) + " decode_ms=" + std::to_string(out.decode_ms));

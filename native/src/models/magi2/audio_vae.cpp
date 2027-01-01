@@ -496,49 +496,59 @@ struct AudioVae::Impl {
 AudioVae::AudioVae(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 AudioVae::~AudioVae() noexcept = default;
 
-std::unique_ptr<AudioVae> AudioVae::load(const std::filesystem::path& weights_path,
-                                         const std::filesystem::path& stats_path, cudaStream_t stream) {
+AudioVaeHostWeights AudioVaeHostWeights::prepare(const std::filesystem::path& weights_path,
+                                                  const std::filesystem::path& stats_path) {
   models::magi2::reject_pickle_or_zip(weights_path, "EAR_VAE weights");
   models::magi2::reject_pickle_or_zip(stats_path, "EAR_VAE stats");
 
+  const Safetensors st(weights_path);
+  AudioVaeHostWeights host;
+  host.cfg_ = probe_audio_config(st);
+  if (host.cfg_.latent_dim == 64) {
+    const models::magi2::AudioLatentStats stats = models::magi2::validate_audio_latent_stats(stats_path);
+    host.mean_.assign(stats.mean.begin(), stats.mean.end());
+    host.std_.assign(stats.std.begin(), stats.std.end());
+  } else {
+    const Safetensors stats_st(stats_path);
+    validate_stats(stats_st, host.cfg_.latent_dim, host.mean_, host.std_);
+  }
+
+  AudioWeights measured{};
+  AudioPacker meas{.st = &st, .bump = Bump::measure()};
+  meas.walk(host.cfg_, measured);
+  host.total_bytes_ = meas.bump.bytes();
+  host.staging_.assign(host.total_bytes_, std::byte{0});
+  auto* fake_base = reinterpret_cast<std::byte*>(std::uintptr_t{0x1000});
+  AudioWeights layout{};
+  AudioPacker pack{.st = &st,
+                   .mean_host = host.mean_,
+                   .std_host = host.std_,
+                   .bump = Bump::over(fake_base, host.total_bytes_),
+                   .host_base = host.staging_.data()};
+  pack.walk(host.cfg_, layout);
+  return host;
+}
+
+std::unique_ptr<AudioVae> AudioVae::load(const std::filesystem::path& weights_path,
+                                         const std::filesystem::path& stats_path, cudaStream_t stream) {
+  return load(AudioVaeHostWeights::prepare(weights_path, stats_path), stream);
+}
+
+std::unique_ptr<AudioVae> AudioVae::load(const AudioVaeHostWeights& host, cudaStream_t stream) {
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
   gpu::DeviceGuard dg(dev);
   auto impl = std::make_unique<Impl>();
   impl->device = dev;
-
-  const Safetensors st(weights_path);
-  impl->cfg = probe_audio_config(st);
-
-  std::vector<float> mean_host;
-  std::vector<float> std_host;
-  if (impl->cfg.latent_dim == 64) {
-    const models::magi2::AudioLatentStats stats = models::magi2::validate_audio_latent_stats(stats_path);
-    mean_host.assign(stats.mean.begin(), stats.mean.end());
-    std_host.assign(stats.std.begin(), stats.std.end());
-  } else {
-    const Safetensors stats_st(stats_path);
-    validate_stats(stats_st, impl->cfg.latent_dim, mean_host, std_host);
-  }
-
-  AudioPacker meas{.st = &st, .mean_host = mean_host, .std_host = std_host, .bump = Bump::measure()};
-  meas.walk(impl->cfg, impl->w);
-  const std::size_t total_bytes = meas.bump.bytes();
-
-  impl->weights_arena.resize(total_bytes);
-  std::vector<std::byte> staging(total_bytes, std::byte{0});
-  AudioPacker pack{.st = &st,
-                   .mean_host = mean_host,
-                   .std_host = std_host,
-                   .bump = Bump::over(impl->weights_arena.at(0), total_bytes),
-                   .host_base = staging.data()};
-  pack.walk(impl->cfg, impl->w);
-
-  CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), staging.data(), total_bytes, cudaMemcpyHostToDevice, stream));
+  impl->cfg = host.cfg_;
+  impl->weights_arena.resize(host.total_bytes_);
+  AudioPacker bind{.st = nullptr,
+                   .bump = Bump::over(impl->weights_arena.at(0), host.total_bytes_),
+                   .host_base = nullptr};
+  bind.walk(host.cfg_, impl->w);
+  CUDA_CHECK(cudaMemcpyAsync(impl->weights_arena.at(0), host.staging_.data(), host.total_bytes_,
+                             cudaMemcpyHostToDevice, stream));
   gpu::sync_setup(stream);
-  st.advise_dontneed();
-  os::trim_working_set();
-
   impl->loaded = true;
   return std::unique_ptr<AudioVae>(new AudioVae(std::move(impl)));
 }

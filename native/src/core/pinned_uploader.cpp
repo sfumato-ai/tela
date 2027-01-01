@@ -72,6 +72,11 @@ PinnedUploader::PinnedUploader(const char* note_tag, std::size_t slot_bytes, int
   }
 }
 
+PinnedUploader::PinnedUploader(const char* note_tag, FileRead reads, int threads)
+    : PinnedUploader(note_tag, k_default_slot_bytes, threads) {
+  reads_ = reads;
+}
+
 PinnedUploader::~PinnedUploader() noexcept { release(); }
 
 bool PinnedUploader::ensure_gpu() {
@@ -165,8 +170,9 @@ void PinnedUploader::run_cached(std::byte* dst, const os::MappedFile* file, std:
 }
 
 PinnedUploader::FilePlan PinnedUploader::plan_read(const os::MappedFile* file, std::size_t file_off,
-                                                   std::size_t bytes) noexcept {
-  if (!file || bytes == 0) return {};
+                                                   std::size_t bytes) const noexcept {
+  if (!file || bytes == 0 || reads_ == FileRead::mapped) return {};
+  if (reads_ == FileRead::cached) return {JobKind::read_cached, 0};
   if (file->prefers_cached_read() && file->prefers_cached_read_cold()) {
     return {JobKind::read_cached, 0};
   }

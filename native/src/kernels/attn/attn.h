@@ -43,6 +43,11 @@ struct Args {
   int kv_heads = 0;
   const float* sinks = nullptr;
   bool center_v = true;
+  bool include_dense = true;
+  bool include_sparse = true;
+  std::int8_t* q_out = nullptr;
+  float* q_scale_out = nullptr;
+  float* q_sink_out = nullptr;
 };
 
 inline constexpr DenseKernel pick_dense_kernel(const Device& device, const Args& args) noexcept {
@@ -95,5 +100,15 @@ inline constexpr SparkKernel pick_spark_kernel(const Device& device, const Args&
 std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows = 0, int kv_heads = 0);
 
 void attend(const Args& args, const Plan& plan, cudaStream_t stream);
+void attend_with_anchor(const Args& args, const Plan& plan, const float* anchor_override, cudaStream_t stream);
+void attend_grouped(const Args& args, const Plan& plan, const float* anchor_override, int schedule_heads,
+                    cudaStream_t stream);
+
+namespace spark {
+void mesh_anchor_centroids_bf16(const __nv_bfloat16* q_rows, float* partial, int local_rows, int q_heads, int head_dim,
+                                int owner_heads, cudaStream_t stream);
+void mesh_anchor_reduce_f32(const float* exchange, float* anchor, int total_rows, int ranks, int owner_heads,
+                            int kv_heads, int head_dim, int video_tokens, int max_local_tiles, cudaStream_t stream);
+}  // namespace spark
 
 }

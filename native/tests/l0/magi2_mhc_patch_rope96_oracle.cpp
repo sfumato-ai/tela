@@ -629,6 +629,46 @@ void test_time_patch_gate_permute_oracle(const GpuContext& ctx) {
       d_back, [] {});
 }
 
+void test_head_group_pack_unpack_oracle(const GpuContext& ctx) {
+  const auto run_case = [&](int rows, int groups, int group_cols) {
+    const int total_cols = groups * group_cols;
+    const std::size_t total = std::size_t(rows) * std::size_t(total_cols);
+    std::vector<__nv_bfloat16> src(total);
+    for (std::size_t i = 0; i < total; ++i) {
+      src[i] = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>((i * 37u) % 997u) / 500.0f - 1.0f);
+    }
+    auto d_src = DeviceArray<__nv_bfloat16>::guarded(total, 4096);
+    auto d_packed = DeviceArray<__nv_bfloat16>::guarded(total, 4096);
+    auto d_roundtrip = DeviceArray<__nv_bfloat16>::guarded(total, 4096);
+    d_src.upload(src);
+    d_packed.poison_nan();
+    d_roundtrip.poison_nan();
+    tela::magi2::ops::pack_head_groups_bf16(d_src.get(), d_packed.get(), rows, groups, group_cols, total_cols,
+                                             ctx.stream.get());
+    tela::magi2::ops::unpack_head_groups_bf16(d_packed.get(), d_roundtrip.get(), rows, groups, group_cols,
+                                               total_cols, ctx.stream.get());
+    ctx.sync();
+    d_packed.check_guards("head_pack.packed");
+    d_roundtrip.check_guards("head_pack.roundtrip");
+    const auto packed = d_packed.download();
+    const auto roundtrip = d_roundtrip.download();
+    std::vector<__nv_bfloat16> expected(total);
+    for (int g = 0; g < groups; ++g) {
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < group_cols; ++c) {
+          expected[(std::size_t(g) * rows + r) * group_cols + c] =
+              src[(std::size_t(r) * total_cols + std::size_t(g) * group_cols + c)];
+        }
+      }
+    }
+    TELA_TEST_CHECK(std::memcmp(packed.data(), expected.data(), total * sizeof(__nv_bfloat16)) == 0);
+    TELA_TEST_CHECK(std::memcmp(roundtrip.data(), src.data(), total * sizeof(__nv_bfloat16)) == 0);
+  };
+  run_case(37, 8, 1024);
+  run_case(37, 16, 512);
+  std::printf("pack/unpack head groups: PASS (layout and roundtrip memcmp==0)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -639,6 +679,7 @@ int main() {
     test_mhc_oracle(ctx);
     test_rope96_oracle(ctx);
     test_time_patch_gate_permute_oracle(ctx);
+    test_head_group_pack_unpack_oracle(ctx);
     vram.check_clean("magi2_mhc_patch_rope96_oracle");
     TELA_TEST_EQ(ledger_device_owned_bytes(), owned0);
     tela::cuda::memory_ledger().verify();

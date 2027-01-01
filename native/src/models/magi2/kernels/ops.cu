@@ -646,6 +646,36 @@ scatter_moe_head_bf16_kernel(const __nv_bfloat16* __restrict__ head_in, __nv_bfl
 }
 
 __global__ void __launch_bounds__(k_block)
+pack_head_groups_bf16_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, int rows, int groups,
+                             int group_vec_cols, int total_vec_cols) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * std::size_t(groups) * std::size_t(group_vec_cols);
+  if (idx >= total) return;
+  const std::size_t col = idx % std::size_t(group_vec_cols);
+  const std::size_t rg = idx / std::size_t(group_vec_cols);
+  const std::size_t row = rg / std::size_t(groups);
+  const std::size_t group = rg - row * std::size_t(groups);
+  const std::size_t src_idx = row * std::size_t(total_vec_cols) + group * std::size_t(group_vec_cols) + col;
+  const std::size_t dst_idx = (group * std::size_t(rows) + row) * std::size_t(group_vec_cols) + col;
+  dst[dst_idx] = src[src_idx];
+}
+
+__global__ void __launch_bounds__(k_block)
+unpack_head_groups_bf16_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, int rows, int groups,
+                               int group_vec_cols, int total_vec_cols) {
+  const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
+  const std::size_t total = std::size_t(rows) * std::size_t(groups) * std::size_t(group_vec_cols);
+  if (idx >= total) return;
+  const std::size_t col = idx % std::size_t(group_vec_cols);
+  const std::size_t rg = idx / std::size_t(group_vec_cols);
+  const std::size_t row = rg / std::size_t(groups);
+  const std::size_t group = rg - row * std::size_t(groups);
+  const std::size_t src_idx = (group * std::size_t(rows) + row) * std::size_t(group_vec_cols) + col;
+  const std::size_t dst_idx = row * std::size_t(total_vec_cols) + group * std::size_t(group_vec_cols) + col;
+  dst[dst_idx] = src[src_idx];
+}
+
+__global__ void __launch_bounds__(k_block)
 euler_step_f32_kernel(float* __restrict__ x, const float* __restrict__ v, float dt, std::size_t count) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   if (idx >= count) return;
@@ -957,6 +987,40 @@ void scatter_moe_head_bf16(const __nv_bfloat16* head_in, __nv_bfloat16* out, int
   const std::size_t total = std::size_t(rows) * std::size_t(d_head);
   scatter_moe_head_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(head_in, out, rows, num_heads,
                                                                                    d_head, head_idx);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void pack_head_groups_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, int rows, int groups, int group_cols,
+                           int total_cols, cudaStream_t stream) {
+  if (rows == 0) return;
+  TELA_CHECK(src != nullptr && dst != nullptr, "magi2::ops::pack_head_groups_bf16: null pointer");
+  TELA_CHECK(rows > 0 && groups > 0 && group_cols > 0 && (group_cols % 8) == 0 &&
+                 total_cols == groups * group_cols,
+             "magi2::ops::pack_head_groups_bf16: invalid dims");
+  TELA_CHECK(is_aligned16(src) && is_aligned16(dst), "magi2::ops::pack_head_groups_bf16: unaligned pointer");
+  const int group_vec_cols = group_cols / 8;
+  const int total_vec_cols = total_cols / 8;
+  const std::size_t total = std::size_t(rows) * std::size_t(groups) * std::size_t(group_vec_cols);
+  pack_head_groups_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(
+      reinterpret_cast<const uint4*>(src), reinterpret_cast<uint4*>(dst), rows, groups, group_vec_cols,
+      total_vec_cols);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void unpack_head_groups_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, int rows, int groups, int group_cols,
+                             int total_cols, cudaStream_t stream) {
+  if (rows == 0) return;
+  TELA_CHECK(src != nullptr && dst != nullptr, "magi2::ops::unpack_head_groups_bf16: null pointer");
+  TELA_CHECK(rows > 0 && groups > 0 && group_cols > 0 && (group_cols % 8) == 0 &&
+                 total_cols == groups * group_cols,
+             "magi2::ops::unpack_head_groups_bf16: invalid dims");
+  TELA_CHECK(is_aligned16(src) && is_aligned16(dst), "magi2::ops::unpack_head_groups_bf16: unaligned pointer");
+  const int group_vec_cols = group_cols / 8;
+  const int total_vec_cols = total_cols / 8;
+  const std::size_t total = std::size_t(rows) * std::size_t(groups) * std::size_t(group_vec_cols);
+  unpack_head_groups_bf16_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(
+      reinterpret_cast<const uint4*>(src), reinterpret_cast<uint4*>(dst), rows, groups, group_vec_cols,
+      total_vec_cols);
   CUDA_CHECK(cudaGetLastError());
 }
 

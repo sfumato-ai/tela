@@ -167,6 +167,8 @@ enum class MoePath : std::uint8_t {
   mxfp8_120a,
   fp8,
   int8,
+  int8_block32,
+  int8_bf16,
   q8,
   bf16_tc,
   asym_w4a8,
@@ -233,5 +235,27 @@ void wgemm_up_all_quant(const seppia::kernels::moe::LaunchConfig& config, const 
 void wgemm_down_all_quant(const seppia::kernels::moe::LaunchConfig& config, const AllQuantExpert& expert,
                           const __nv_bfloat16* act, int tokens, const seppia::kernels::moe::RouteWork& work,
                           __nv_bfloat16* down, void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
+
+bool predecode_int8_bf16_supported(const seppia::kernels::moe::LaunchConfig& config,
+                                   const AllQuantExpert& expert, const seppia::weights::MoeShape& shape,
+                                   bool is_up) noexcept;
+
+std::size_t predecode_int8_bf16_bytes(const AllQuantExpert& expert, const seppia::weights::MoeShape& shape,
+                                      bool is_up) noexcept;
+
+void predecode_int8_bf16(const AllQuantExpert& expert, const seppia::weights::MoeShape& shape, bool is_up,
+                         std::uint16_t* out, cudaStream_t stream);
+
+void wgemm_up_predecoded_int8_bf16(const seppia::kernels::moe::LaunchConfig& config,
+                                   const AllQuantExpert& expert, const std::uint16_t* decoded,
+                                   const __nv_bfloat16* x, int tokens,
+                                   const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* act,
+                                   cudaStream_t stream);
+
+void wgemm_down_predecoded_int8_bf16(const seppia::kernels::moe::LaunchConfig& config,
+                                     const AllQuantExpert& expert, const std::uint16_t* decoded,
+                                     const __nv_bfloat16* act, int tokens,
+                                     const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* down,
+                                     cudaStream_t stream);
 
 }

@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -35,6 +36,8 @@ class PinnedUploader {
   static constexpr std::size_t k_host_bounce_bytes = std::size_t(16) << 20;
   static constexpr int k_default_threads = 4;
 
+  enum class FileRead : std::uint8_t { automatic, mapped, cached };
+
   class DrainGuard {
    public:
     explicit DrainGuard(PinnedUploader& up, gpu::Stream* copy_stream = nullptr) noexcept
@@ -54,6 +57,7 @@ class PinnedUploader {
   explicit PinnedUploader(const char* note_tag = "uploader_unpinned",
                           std::size_t slot_bytes = k_default_slot_bytes,
                           int threads = k_default_threads);
+  PinnedUploader(const char* note_tag, FileRead reads, int threads = k_default_threads);
   ~PinnedUploader() noexcept;
   PinnedUploader(const PinnedUploader&) = delete;
   PinnedUploader& operator=(const PinnedUploader&) = delete;
@@ -91,7 +95,7 @@ class PinnedUploader {
     std::size_t align = 64;
   };
 
-  static FilePlan plan_read(const os::MappedFile* file, std::size_t file_off, std::size_t bytes) noexcept;
+  FilePlan plan_read(const os::MappedFile* file, std::size_t file_off, std::size_t bytes) const noexcept;
   bool ensure_gpu();
   std::size_t host_bounce_limit() const noexcept;
   std::byte* ensure_host_bounce();
@@ -118,6 +122,7 @@ class PinnedUploader {
   void stop_workers() noexcept;
   void release() noexcept;
 
+  FileRead reads_ = FileRead::automatic;
   std::string note_tag_;
   std::size_t slot_bytes_ = k_default_slot_bytes;
   int threads_ = k_default_threads;

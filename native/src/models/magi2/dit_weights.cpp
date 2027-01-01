@@ -18,13 +18,18 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -65,6 +70,7 @@ struct SliceCopy {
 struct PiecePlan {
   std::size_t bytes = 0;
   std::vector<SliceCopy> slices;
+  bool shared_across_ranks = true;
 };
 
 struct VecSlot {
@@ -574,7 +580,8 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
     const TensorView& srel = st.at(base + ".weight_s_rel");
     TELA_CHECK(cb.shape.size() == 1 && cb.shape[0] == linear::asym_w4a8::k_codebook_size,
                "magi2 weights: MoE asym_w4a8 codebook must be [16] for " + base);
-    TELA_CHECK(sch.shape.size() == 2 && sch.shape[0] == total_experts && sch.shape[1] == rows,
+    const std::span<const std::int64_t> sch_dims = shape_without_trailing_ones(sch.shape);
+    TELA_CHECK(sch_dims.size() == 2 && sch_dims[0] == total_experts && sch_dims[1] == rows,
                "magi2 weights: MoE asym_w4a8 s_channel shape mismatch for " + base);
     TELA_CHECK(srel.dtype == Dtype::f8_e4m3 && srel.shape.size() == 3 && srel.shape[0] == total_experts &&
                    srel.shape[1] == rows && srel.shape[2] == cols / gs,
@@ -632,7 +639,8 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
       bc.scalar_f32 = static_cast<float>(read_scalar_f64(st, base + ".weight_scale"));
       piece.slices.push_back(bc);
     } else {
-      TELA_CHECK(sc.shape.size() == 2 && sc.shape[0] == total_experts && sc.shape[1] == rows,
+      const std::span<const std::int64_t> sc_dims = shape_without_trailing_ones(sc.shape);
+      TELA_CHECK(sc_dims.size() == 2 && sc_dims[0] == total_experts && sc_dims[1] == rows,
                  "magi2 weights: MoE INT8 scale shape mismatch for " + base);
       const std::size_t sc_head_src = sc.bytes / static_cast<std::size_t>(total_heads);
       const std::size_t sc_head_off = static_cast<std::size_t>(head_idx) * sc_head_src;
@@ -713,7 +721,8 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
     slot.has_scales = true;
     if (st.has(sc_key)) {
       const TensorView& sc = st.at(sc_key);
-      if (sc.shape.size() == 2 && sc.shape[0] == total_experts && sc.shape[1] == rows) {
+      const std::span<const std::int64_t> sc_dims = shape_without_trailing_ones(sc.shape);
+      if (sc_dims.size() == 2 && sc_dims[0] == total_experts && sc_dims[1] == rows) {
         const std::size_t sc_head_src = sc.bytes / static_cast<std::size_t>(total_heads);
         const std::size_t sc_head_off = static_cast<std::size_t>(head_idx) * sc_head_src;
         piece.slices.push_back(
@@ -927,10 +936,222 @@ MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2,
 
 }  // namespace
 
+struct SharedResidentStage::Impl {
+  explicit Impl(int count) : participants(count) {}
+
+  void rethrow_if_failed(std::unique_lock<std::mutex>& lock) {
+    if (!error) return;
+    const std::exception_ptr pending = error;
+    lock.unlock();
+    std::rethrow_exception(pending);
+  }
+
+  const int participants = 0;
+  std::mutex mu;
+  std::condition_variable cv;
+  int entered = 0;
+  bool preparing = false;
+  std::unique_ptr<Pinned> buffer;
+  std::size_t capacity = 0;
+  std::exception_ptr error;
+  std::size_t current_seq = 0;
+  bool staging = false;
+  bool ready = false;
+  int copies_done = 0;
+  int registered = 0;
+  bool common_ready = false;
+  std::vector<std::vector<std::size_t>> plans;
+  std::vector<std::size_t> common;
+};
+
+namespace {
+thread_local SharedResidentStage* g_shared_resident_stage = nullptr;
+thread_local std::shared_ptr<const checkpoint::Meta> g_thread_checkpoint_meta;
+}
+
+SharedResidentStage* SharedResidentStage::current() noexcept { return g_shared_resident_stage; }
+
+void set_thread_checkpoint_meta(std::shared_ptr<const checkpoint::Meta> meta) noexcept {
+  g_thread_checkpoint_meta = std::move(meta);
+}
+
+SharedResidentStage::Participant::Participant(SharedResidentStage& stage, int rank)
+    : stage_(&stage), rank_(rank), uncaught_(std::uncaught_exceptions()) {
+  previous_ = current();
+  g_shared_resident_stage = stage_;
+  stage_->enter();
+}
+
+SharedResidentStage::Participant::~Participant() noexcept {
+  g_shared_resident_stage = previous_;
+  if (stage_) stage_->leave(rank_, std::uncaught_exceptions() > uncaught_);
+}
+
+SharedResidentStage::SharedResidentStage(int participants)
+    : impl_(std::make_unique<Impl>(std::max(participants, 1))) {}
+
+SharedResidentStage::~SharedResidentStage() noexcept = default;
+
+void SharedResidentStage::enter() noexcept {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  ++impl_->entered;
+  impl_->cv.notify_all();
+}
+
+void SharedResidentStage::leave(int rank, bool failed) noexcept {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (failed && !impl_->error) {
+    impl_->error = std::make_exception_ptr(
+        std::runtime_error("magi2 shared resident stage participant " + std::to_string(rank) + " failed"));
+  }
+  impl_->cv.notify_all();
+}
+
+void SharedResidentStage::prepare(std::size_t bytes) {
+  Impl& im = *impl_;
+  std::unique_lock<std::mutex> lock(im.mu);
+  im.cv.wait(lock, [&] { return im.entered >= im.participants || im.error != nullptr; });
+  im.rethrow_if_failed(lock);
+  im.cv.wait(lock, [&] { return !im.preparing || im.error != nullptr; });
+  im.rethrow_if_failed(lock);
+  if (im.capacity >= bytes) return;
+
+  im.preparing = true;
+  lock.unlock();
+  std::unique_ptr<Pinned> buffer;
+  try {
+    buffer = Pinned::unpinned(bytes);
+    if (!buffer->pin(0, bytes, os::host_pin_headroom_bytes(), "magi2_shared_stage")) {
+      perf::state().note("magi2_shared_stage_unpinned", "pin_failed");
+    }
+  } catch (...) {
+    lock.lock();
+    im.error = std::current_exception();
+    im.preparing = false;
+    im.cv.notify_all();
+    lock.unlock();
+    throw;
+  }
+  lock.lock();
+  if (im.error) {
+    im.preparing = false;
+    im.cv.notify_all();
+    im.rethrow_if_failed(lock);
+  }
+  im.buffer = std::move(buffer);
+  im.capacity = bytes;
+  im.preparing = false;
+  im.cv.notify_all();
+}
+
+std::vector<std::size_t> SharedResidentStage::register_plan(int rank, std::vector<std::size_t> shared_pieces) {
+  Impl& im = *impl_;
+  std::unique_lock<std::mutex> lock(im.mu);
+  im.cv.wait(lock, [&] { return im.entered >= im.participants || im.error != nullptr; });
+  im.rethrow_if_failed(lock);
+  if (rank < 0 || rank >= im.participants) {
+    im.error = std::make_exception_ptr(std::runtime_error("magi2 shared resident stage invalid rank"));
+    im.cv.notify_all();
+    im.rethrow_if_failed(lock);
+  }
+  if (im.plans.empty()) im.plans.resize(static_cast<std::size_t>(im.participants));
+  if (!im.plans[static_cast<std::size_t>(rank)].empty()) {
+    im.error = std::make_exception_ptr(std::runtime_error("magi2 shared resident stage duplicate plan"));
+    im.cv.notify_all();
+    im.rethrow_if_failed(lock);
+  }
+  std::sort(shared_pieces.begin(), shared_pieces.end());
+  im.plans[static_cast<std::size_t>(rank)] = std::move(shared_pieces);
+  ++im.registered;
+  im.cv.notify_all();
+  im.cv.wait(lock, [&] { return im.registered >= im.participants || im.error != nullptr; });
+  im.rethrow_if_failed(lock);
+  if (!im.common_ready) {
+    std::vector<std::size_t> common = im.plans.front();
+    for (int r = 1; r < im.participants && !common.empty(); ++r) {
+      const auto& other = im.plans[static_cast<std::size_t>(r)];
+      std::vector<std::size_t> next;
+      next.reserve(std::min(common.size(), other.size()));
+      std::set_intersection(common.begin(), common.end(), other.begin(), other.end(), std::back_inserter(next));
+      common = std::move(next);
+    }
+    im.common = std::move(common);
+    im.common_ready = true;
+    im.cv.notify_all();
+  }
+  return im.common;
+}
+
+void SharedResidentStage::upload(std::size_t seq, std::size_t bytes, const StageFn& stage_fn, void* dst_dev,
+                                 cudaStream_t stream) {
+  Impl& im = *impl_;
+  std::unique_lock<std::mutex> lock(im.mu);
+  im.cv.wait(lock, [&] { return im.entered >= im.participants || im.error != nullptr; });
+  im.rethrow_if_failed(lock);
+  im.cv.wait(lock, [&] { return im.current_seq >= seq || im.error != nullptr; });
+  im.rethrow_if_failed(lock);
+  if (im.current_seq != seq) {
+    throw std::runtime_error("magi2 shared resident stage sequence mismatch: seq=" + std::to_string(seq) +
+                             " current=" + std::to_string(im.current_seq) + " entered=" + std::to_string(im.entered) +
+                             " common=" + std::to_string(im.common.size()));
+  }
+  TELA_CHECK(im.buffer != nullptr && bytes <= im.capacity, "magi2 shared resident stage buffer is not prepared");
+
+  if (!im.staging && !im.ready) {
+    im.staging = true;
+    lock.unlock();
+    try {
+      stage_fn(im.buffer->data());
+    } catch (...) {
+      lock.lock();
+      im.error = std::current_exception();
+      im.staging = false;
+      im.cv.notify_all();
+      lock.unlock();
+      throw;
+    }
+    lock.lock();
+    if (im.error) {
+      im.staging = false;
+      im.cv.notify_all();
+      im.rethrow_if_failed(lock);
+    }
+    im.staging = false;
+    im.ready = true;
+    im.cv.notify_all();
+  } else {
+    im.cv.wait(lock, [&] { return im.ready || im.error != nullptr; });
+    im.rethrow_if_failed(lock);
+  }
+
+  std::byte* const src = im.buffer->data();
+  lock.unlock();
+  CUDA_CHECK(cudaMemcpyAsync(dst_dev, src, bytes, cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+
+  lock.lock();
+  ++im.copies_done;
+  const int active = im.entered;
+  if (active <= 0) {
+    im.error = std::make_exception_ptr(std::runtime_error("magi2 shared resident stage has no active participants"));
+    im.cv.notify_all();
+    im.rethrow_if_failed(lock);
+  }
+  if (im.copies_done >= active) {
+    ++im.current_seq;
+    im.staging = false;
+    im.ready = false;
+    im.copies_done = 0;
+  }
+  im.cv.notify_all();
+  im.cv.wait(lock, [&] { return im.current_seq > seq || im.error != nullptr; });
+  im.rethrow_if_failed(lock);
+}
+
 struct DitWeights::Impl {
-  Impl(fs::path p, checkpoint::Meta m) : checkpoint_path(std::move(p)), meta(std::move(m)) {}
+  Impl(fs::path p, std::shared_ptr<const checkpoint::Meta> m) : checkpoint_path(std::move(p)), meta(std::move(m)) {}
   fs::path checkpoint_path;
-  checkpoint::Meta meta;
+  std::shared_ptr<const checkpoint::Meta> meta;
   AdapterLayout adapters{};
   std::vector<LayerLayout> layer_layouts;
   std::vector<PiecePlan> pieces;
@@ -948,9 +1169,11 @@ DitWeights DitWeights::load(const fs::path& checkpoint_path, cudaStream_t stream
 DitWeights DitWeights::load(const fs::path& checkpoint_path, const WeightLoadOptions& opts, cudaStream_t stream) {
   DitWeights w;
   w.opts_ = opts;
-  w.impl_ = std::make_unique<Impl>(checkpoint_path, checkpoint::probe(checkpoint_path));
+  std::shared_ptr<const checkpoint::Meta> meta = g_thread_checkpoint_meta;
+  if (!meta) meta = std::make_shared<checkpoint::Meta>(checkpoint::probe(checkpoint_path));
+  w.impl_ = std::make_unique<Impl>(checkpoint_path, std::move(meta));
 
-  if (const auto* st = checkpoint::as_safetensors(w.impl_->meta)) {
+  if (const auto* st = checkpoint::as_safetensors(*w.impl_->meta)) {
     w.cfg_ = Config::load(*st, &w.quant_, opts.config_json);
   } else {
     fs::path cfg_path = opts.config_json;
@@ -964,8 +1187,15 @@ DitWeights DitWeights::load(const fs::path& checkpoint_path, const WeightLoadOpt
     validate(w.cfg_);
   }
 
+  TELA_CHECK(opts.moe_shard_count > 0 && opts.moe_shard_rank >= 0 &&
+                 opts.moe_shard_rank < opts.moe_shard_count,
+             "magi2 weights: invalid MoE shard rank/count");
+  TELA_CHECK(opts.moe_shard_count == 1 ||
+                 (w.cfg_.moe_experts == 0 || (w.cfg_.moe_heads % opts.moe_shard_count) == 0),
+             "magi2 weights: MoE head count is not divisible by shard count");
+
   w.build_layout();
-  w.realize_tiers(opts.vram_budget_bytes, stream);
+  w.realize_tiers(opts.vram_budget_bytes, stream, SharedResidentStage::current());
   return w;
 }
 
@@ -975,8 +1205,8 @@ void DitWeights::build_layout() {
   im.layer_layouts.assign(static_cast<std::size_t>(cfg_.num_layers), LayerLayout{});
   layers_.assign(static_cast<std::size_t>(cfg_.num_layers), LayerPieces{});
 
-  const Safetensors* st = checkpoint::as_safetensors(im.meta);
-  const sw::gguf::File* gguf = st ? nullptr : &std::get<checkpoint::GgufMeta>(im.meta).file;
+  const Safetensors* st = checkpoint::as_safetensors(*im.meta);
+  const sw::gguf::File* gguf = st ? nullptr : &std::get<checkpoint::GgufMeta>(*im.meta).file;
 
   auto add_vec = [&](std::string_view key, std::size_t elems, PiecePlan& piece) -> VecSlot {
     return st ? add_f32_vec_st(*st, key, elems, piece) : add_f32_vec_gguf(*gguf, key, elems, piece);
@@ -1096,6 +1326,10 @@ void DitWeights::build_layout() {
 
     ll.moe_w13.resize(static_cast<std::size_t>(cfg_.moe_heads));
     ll.moe_w2.resize(static_cast<std::size_t>(cfg_.moe_heads));
+    const int moe_heads_per_shard =
+        cfg_.moe_experts > 0 ? (cfg_.moe_heads / opts_.moe_shard_count) : 0;
+    lp.moe_head_begin = opts_.moe_shard_rank * moe_heads_per_shard;
+    lp.moe_head_count = moe_heads_per_shard;
     lp.first_moe_piece = static_cast<int>(im.pieces.size());
 
     PiecePlan probe_w13{};
@@ -1107,9 +1341,10 @@ void DitWeights::build_layout() {
     const bool split_head = (head_combined > opts_.piece_soft_cap_bytes);
     lp.moe_pieces_per_head = split_head ? 2 : 1;
 
-    for (int h = 0; h < cfg_.moe_heads; ++h) {
+    for (int h = lp.moe_head_begin; h < lp.moe_head_begin + lp.moe_head_count; ++h) {
       if (!split_head) {
         PiecePlan hp{};
+        hp.shared_across_ranks = false;
         ll.moe_w13[static_cast<std::size_t>(h)] =
             add_moe(pfx + "mlp.moe_mlp.W_gate_up", h, 2 * cfg_.expert_intermediate, cfg_.moe_d_head(), hp);
         ll.moe_w2[static_cast<std::size_t>(h)] =
@@ -1117,10 +1352,12 @@ void DitWeights::build_layout() {
         (void)push_piece(std::move(hp));
       } else {
         PiecePlan p13{};
+        p13.shared_across_ranks = false;
         ll.moe_w13[static_cast<std::size_t>(h)] =
             add_moe(pfx + "mlp.moe_mlp.W_gate_up", h, 2 * cfg_.expert_intermediate, cfg_.moe_d_head(), p13);
         (void)push_piece(std::move(p13));
         PiecePlan p2{};
+        p2.shared_across_ranks = false;
         ll.moe_w2[static_cast<std::size_t>(h)] =
             add_moe(pfx + "mlp.moe_mlp.W_down", h, cfg_.moe_d_head(), cfg_.expert_intermediate, p2);
         (void)push_piece(std::move(p2));
@@ -1139,13 +1376,15 @@ void DitWeights::build_layout() {
   wh = fnv1a_mix(wh, static_cast<std::uint64_t>(quant_.moe_w13_format));
   wh = fnv1a_mix(wh, static_cast<std::uint64_t>(quant_.moe_w2_format));
   wh = fnv1a_mix(wh, static_cast<std::uint64_t>(quant_.convrot_groupsize));
+  wh = fnv1a_mix(wh, static_cast<std::uint64_t>(opts_.moe_shard_count));
+  wh = fnv1a_mix(wh, static_cast<std::uint64_t>(opts_.moe_shard_rank));
   for (const PiecePlan& pp : im.pieces) {
     max_piece = std::max(max_piece, pp.bytes);
     wh = fnv1a_mix(wh, static_cast<std::uint64_t>(pp.bytes));
   }
   weights_hash_ = wh;
 
-  if (opts_.enable_tier1) {
+  if (opts_.host_weights == HostWeights::pinned) {
     TELA_CHECK(max_piece <= opts_.slab_max_bytes,
                "magi2 weights: max_piece_bytes (" + std::to_string(max_piece) + ") exceeds slab_max_bytes (" +
                    std::to_string(opts_.slab_max_bytes) + "); Tier-1 slab cliff prevented");
@@ -1182,13 +1421,150 @@ std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx) {
   return copies;
 }
 
-void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, cudaStream_t stream) {
-  const gpu::DeviceGuard dg(opts_.device);
+bool DitWeights::upload_resident(cudaStream_t stream, bool retain_host, SharedResidentStage* shared_stage) {
+  const auto& pieces = impl_->pieces;
+  std::vector<std::size_t> shared_common;
+  if (shared_stage) {
+    std::vector<std::size_t> shared_pieces;
+    for (std::size_t i = 0; i < pieces.size(); ++i) {
+      if (plan_.pieces[i].tier == core::ResidencyTier::vram && pieces[i].shared_across_ranks) {
+        shared_pieces.push_back(i);
+      }
+    }
+    shared_common = shared_stage->register_plan(opts_.moe_shard_rank, std::move(shared_pieces));
+  }
+  auto is_shared = [&](std::size_t piece) {
+    return std::binary_search(shared_common.begin(), shared_common.end(), piece);
+  };
+  std::size_t stage_bytes = 0, shared_stage_bytes = 0, private_stage_bytes = 0, conversion_bytes = 0;
+  for (std::size_t i = 0; i < pieces.size(); ++i) {
+    if (plan_.pieces[i].tier != core::ResidencyTier::vram) continue;
+    stage_bytes = std::max(stage_bytes, pieces[i].bytes);
+    if (shared_stage && is_shared(i)) {
+      shared_stage_bytes = std::max(shared_stage_bytes, pieces[i].bytes);
+    } else {
+      private_stage_bytes = std::max(private_stage_bytes, pieces[i].bytes);
+    }
+    if (retain_host) {
+      for (const SliceCopy& slice : pieces[i].slices) {
+        if (slice.op != CopyOp::raw) conversion_bytes = std::max(conversion_bytes, slice.src_bytes);
+      }
+    }
+  }
 
+  admission::Ledger::Grant scratch;
+  if (retain_host) {
+    std::size_t uncharged_bytes = checked::add(stage_bytes, conversion_bytes);
+    for (const auto& converted : tier2_converted_) uncharged_bytes = checked::add(uncharged_bytes, converted.capacity());
+    try {
+      scratch = cuda::reserve_host_ram(uncharged_bytes);
+      (void)cuda::reserve_host_pin(0, opts_.pin_headroom_bytes);
+    } catch (const admission::Exhausted&) {
+      return false;
+    }
+  }
+  if (stage_bytes == 0) return true;
+
+  Heap heap;
+  heap.reserve(plan_.vram_bytes);
+  constexpr std::size_t k_vram_grow_chunk_bytes = std::size_t(1) << 30;
+  heap.grow(plan_.vram_bytes, k_vram_grow_chunk_bytes, false);
+  if (shared_stage && shared_stage_bytes > 0) shared_stage->prepare(shared_stage_bytes);
+  const bool direct_private = shared_stage && !retain_host;
+  std::unique_ptr<std::byte[]> stage;
+  if (!direct_private && private_stage_bytes > 0) {
+    stage = std::make_unique_for_overwrite<std::byte[]>(private_stage_bytes);
+  }
+  std::vector<std::byte> zero_buffer;
+  std::vector<DevCopy> direct_copies;
+  std::vector<std::vector<std::byte>> converted_buffers;
+  if (direct_private) {
+    zero_buffer.assign(4096, std::byte{0});
+    direct_copies.reserve(pieces.size() * 8);
+    converted_buffers.reserve(64);
+  }
+  auto append_zero = [&](std::byte* dst, std::size_t bytes) {
+    for (std::size_t off = 0; off < bytes;) {
+      const std::size_t chunk = std::min(bytes - off, zero_buffer.size());
+      direct_copies.push_back(DevCopy{dst + off, ByteSource{zero_buffer.data(), chunk, nullptr, 0}});
+      off += chunk;
+    }
+  };
+  ScopeGuard pending{[stream] { gpu::drain_stream(stream); }};
+  std::size_t shared_seq = 0;
+  for (std::size_t i = 0; i < pieces.size(); ++i) {
+    if (plan_.pieces[i].tier != core::ResidencyTier::vram) continue;
+    auto* dst = static_cast<std::byte*>(heap.base()) + vram_offsets_[i];
+    if (shared_stage && is_shared(i)) {
+      shared_stage->upload(shared_seq++, pieces[i].bytes,
+                           [this, i](std::byte* stage_dst) { stage_piece_into_host(static_cast<int>(i), stage_dst); },
+                           dst, stream);
+      continue;
+    }
+    if (direct_private) {
+      const PiecePlan& pp = pieces[i];
+      std::size_t cursor = 0;
+      for (const SliceCopy& sc : pp.slices) {
+        if (sc.dst_offset > cursor) append_zero(dst + cursor, sc.dst_offset - cursor);
+        cursor = std::max(cursor, checked::add(sc.dst_offset, sc.dst_bytes));
+        if (sc.op == CopyOp::raw && sc.file != nullptr) {
+          direct_copies.push_back(
+              DevCopy{dst + sc.dst_offset, ByteSource{nullptr, sc.dst_bytes, sc.file, sc.file_offset}});
+        } else if (sc.op == CopyOp::raw && sc.host_src != nullptr) {
+          direct_copies.push_back(
+              DevCopy{dst + sc.dst_offset, ByteSource{sc.host_src, sc.dst_bytes, nullptr, 0}});
+        } else {
+          converted_buffers.emplace_back(sc.dst_bytes);
+          SliceCopy local = sc;
+          local.dst_offset = 0;
+          execute_slice_copy(local, converted_buffers.back().data());
+          direct_copies.push_back(
+              DevCopy{dst + sc.dst_offset,
+                      ByteSource{converted_buffers.back().data(), converted_buffers.back().size(), nullptr, 0}});
+        }
+      }
+      if (cursor < pp.bytes) append_zero(dst + cursor, pp.bytes - cursor);
+      continue;
+    }
+    stage_piece_into_host(static_cast<int>(i), stage.get());
+    CUDA_CHECK(cudaMemcpyAsync(dst, stage.get(), pieces[i].bytes, cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
+  }
+  if (!direct_copies.empty()) {
+      const auto reads = opts_.host_weights == HostWeights::shared ? PinnedUploader::FileRead::cached
+                                                                   : PinnedUploader::FileRead::automatic;
+    PinnedUploader direct("magi2_resident_direct", reads,
+                          opts_.host_weights == HostWeights::shared ? 2 : PinnedUploader::k_default_threads);
+    direct.upload_batch(direct_copies, stream);
+    direct.drain();
+    gpu::sync_setup(stream);
+  }
+  pending.dismiss();
+  vram_heap_ = std::move(heap);
+  return true;
+}
+
+void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, cudaStream_t stream,
+                               SharedResidentStage* shared_stage) {
+  const gpu::DeviceGuard dg(opts_.device);
+  cudaStreamCaptureStatus capture;
+  CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+  TELA_CHECK(capture == cudaStreamCaptureStatusNone, "magi2 weights: cannot change residency during stream capture");
+  const bool fixed_host_budget = opts_.host_weights != HostWeights::pinned || opts_.host_pin_budget_bytes.has_value();
+  if (is_parked_ && fixed_host_budget && !tier1_partial_pin_ && explicit_vram_budget &&
+      explicit_vram_budget == opts_.vram_budget_bytes && upload_resident(stream, true)) {
+    is_parked_ = false;
+    return;
+  }
+
+  if (!stream_pieces_.copies.empty()) gpu::sync_setup(stream);
+  ScopeGuard incomplete{[this] { release_all(); }};
+  is_parked_ = false;
   vram_heap_.release();
+  if (uploader_) uploader_->drain();
+  stream_pieces_ = {};
   tier1_slabs_.clear();
   tier2_converted_.clear();
-  stream_pieces_ = {};
   tier1_partial_pin_ = false;
 
   const auto& pieces = impl_->pieces;
@@ -1203,7 +1579,7 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
           : vram::usable_bytes(opts_.device, 0, 0, opts_.vram_work_reserve_bytes);
 
   std::size_t host_pin_budget = 0;
-  if (opts_.enable_tier1) {
+  if (opts_.host_weights == HostWeights::pinned) {
     if (opts_.host_pin_budget_bytes.has_value()) {
       host_pin_budget = *opts_.host_pin_budget_bytes;
     } else {
@@ -1222,23 +1598,11 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
 
   vram_offsets_.assign(pieces.size(), std::numeric_limits<std::size_t>::max());
   stream_indices_.assign(pieces.size(), -1);
-
-  if (plan_.vram_bytes > 0) {
-    vram_heap_.reserve(plan_.vram_bytes);
-    vram_heap_.grow(plan_.vram_bytes, 0, false);
-    std::vector<std::byte> stage_buf;
-    std::size_t cursor = 0;
-    for (std::size_t i = 0; i < pieces.size(); ++i) {
-      if (plan_.pieces[i].tier != core::ResidencyTier::vram) continue;
-      const std::size_t off = bump_align(cursor, pieces[i].bytes);
-      vram_offsets_[i] = off;
-      if (stage_buf.size() < pieces[i].bytes) stage_buf.resize(pieces[i].bytes);
-      stage_piece_into_host(static_cast<int>(i), stage_buf.data());
-      CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<std::byte*>(vram_heap_.base()) + off, stage_buf.data(),
-                                 pieces[i].bytes, cudaMemcpyHostToDevice, stream));
-      gpu::sync_setup(stream);
-    }
+  std::size_t cursor = 0;
+  for (std::size_t i = 0; i < pieces.size(); ++i) {
+    if (plan_.pieces[i].tier == core::ResidencyTier::vram) vram_offsets_[i] = bump_align(cursor, pieces[i].bytes);
   }
+  (void)upload_resident(stream, false, shared_stage);
 
   tier1_slabs_.reserve(plan_.slabs.size());
   for (std::size_t s = 0; s < plan_.slabs.size(); ++s) {
@@ -1290,7 +1654,11 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
   stream_pieces_.slot_bytes = max_stream_bytes;
 
   if (needs_uploader) {
-    if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("magi2_tier2_stream");
+    if (!uploader_) {
+      const auto reads = opts_.host_weights == HostWeights::shared ? PinnedUploader::FileRead::cached
+                                                                   : PinnedUploader::FileRead::automatic;
+      uploader_ = std::make_unique<PinnedUploader>("magi2_tier2_stream", reads);
+    }
   } else if (uploader_) {
     uploader_->release_gpu();
     uploader_->release_staging();
@@ -1298,6 +1666,8 @@ void DitWeights::realize_tiers(std::optional<std::size_t> explicit_vram_budget, 
   }
 
   compute_tier_layout_hash();
+  opts_.vram_budget_bytes = explicit_vram_budget;
+  incomplete.dismiss();
 }
 
 void DitWeights::compute_tier_layout_hash() noexcept {
@@ -1318,7 +1688,6 @@ void DitWeights::compute_tier_layout_hash() noexcept {
 bool DitWeights::rebudget(std::optional<std::size_t> new_vram_budget_bytes, cudaStream_t stream) {
   TELA_CHECK(impl_ != nullptr, "magi2 weights: rebudget called on empty DitWeights");
   const std::uint64_t prev_hash = tier_layout_hash_;
-  opts_.vram_budget_bytes = new_vram_budget_bytes;
   realize_tiers(new_vram_budget_bytes, stream);
   return tier_layout_hash_ != prev_hash;
 }
@@ -1326,20 +1695,16 @@ bool DitWeights::rebudget(std::optional<std::size_t> new_vram_budget_bytes, cuda
 void DitWeights::release_vram() noexcept {
   vram_heap_.release();
   if (uploader_) uploader_->release_gpu();
-  std::fill(vram_offsets_.begin(), vram_offsets_.end(), std::numeric_limits<std::size_t>::max());
+  is_parked_ = !plan_.pieces.empty();
 }
 
 void DitWeights::release_all() noexcept {
+  is_parked_ = false;
   vram_heap_.release();
+  uploader_.reset();
+  stream_pieces_ = {};
   tier1_slabs_.clear();
   tier2_converted_.clear();
-  stream_pieces_ = {};
-  if (uploader_) {
-    uploader_->drain();
-    uploader_->release_gpu();
-    uploader_->release_staging();
-    uploader_.reset();
-  }
   vram_offsets_.clear();
   stream_indices_.clear();
   plan_ = {};

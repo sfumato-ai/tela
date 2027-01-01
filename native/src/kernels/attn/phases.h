@@ -98,6 +98,13 @@ struct SparkArgs {
   const std::int32_t* key_permutation = nullptr;
   int kv_heads = 0;
   const float* sinks = nullptr;
+  bool include_dense = true;
+  bool include_sparse = true;
+  int out_heads = 0;
+  int out_row_offset = 0;
+  std::int8_t* q_out = nullptr;
+  float* q_scale_out = nullptr;
+  float* q_sink_out = nullptr;
 };
 
 std::size_t spark_bytes(int rows, int heads, int kv_heads = 0);

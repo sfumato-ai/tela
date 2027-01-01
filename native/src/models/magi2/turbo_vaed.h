@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <span>
+#include <vector>
 
 namespace tela::magi2 {
 
@@ -34,9 +36,39 @@ struct TurboVAEDConfig {
 
 bool is_turbo_vaed_checkpoint(const Safetensors& st) noexcept;
 
+struct TurboVAEDChunk {
+  int out_frame_off = 0;
+  int keep_frames = 0;
+};
+
+class TurboVAEDHostWeights {
+ public:
+  TurboVAEDHostWeights() = default;
+  ~TurboVAEDHostWeights() = default;
+  TurboVAEDHostWeights(const TurboVAEDHostWeights&) = delete;
+  TurboVAEDHostWeights& operator=(const TurboVAEDHostWeights&) = delete;
+  TurboVAEDHostWeights(TurboVAEDHostWeights&&) noexcept = default;
+  TurboVAEDHostWeights& operator=(TurboVAEDHostWeights&&) noexcept = default;
+
+  static TurboVAEDHostWeights prepare(const std::filesystem::path& path);
+  const TurboVAEDConfig& config() const noexcept { return cfg_; }
+
+ private:
+  friend class TurboVAED;
+  TurboVAEDConfig cfg_{};
+  std::size_t total_bytes_ = 0;
+  std::vector<std::byte> staging_;
+};
+
 class TurboVAED {
  public:
+  static TurboVAEDConfig probe(const std::filesystem::path& path);
   static std::unique_ptr<TurboVAED> load(const std::filesystem::path& path, cudaStream_t stream);
+  static std::unique_ptr<TurboVAED> load(const TurboVAEDHostWeights& host, cudaStream_t stream);
+  static std::vector<std::unique_ptr<TurboVAED>> load_replicas(const std::filesystem::path& path,
+                                                               std::span<const int> devices);
+  static std::vector<std::unique_ptr<TurboVAED>> load_replicas(const TurboVAEDHostWeights& host,
+                                                               std::span<const int> devices);
   ~TurboVAED() noexcept;
   TurboVAED(const TurboVAED&) = delete;
   TurboVAED& operator=(const TurboVAED&) = delete;
@@ -47,10 +79,13 @@ class TurboVAED {
   const TurboVAEDConfig& config() const noexcept;
 
   static int output_frames(int lat_t) noexcept;
+  static std::vector<TurboVAEDChunk> chunk_layout(const TurboVAEDConfig& cfg, int lat_t);
   std::size_t scratch_bytes(int lat_t, int lat_h, int lat_w, int tile_px = 0) const;
 
   void decode(nn::Ctx& c, const float* latent_cthw, int lat_t, int lat_h, int lat_w, float* rgb_tchw,
               cudaStream_t stream, int tile_px = 0) const;
+  void decode_chunk(nn::Ctx& c, const float* latent_cthw, int lat_t, int lat_h, int lat_w, float* rgb_tchw,
+                    int chunk_index, cudaStream_t stream) const;
 
  private:
   struct Impl;

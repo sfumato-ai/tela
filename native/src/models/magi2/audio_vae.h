@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <vector>
 
 namespace tela::magi2 {
 
@@ -27,12 +28,35 @@ struct AudioVaeConfig {
   constexpr int output_samples(int steps) const noexcept { return steps > 0 ? steps * hop_length : 0; }
 };
 
+class AudioVaeHostWeights {
+ public:
+  AudioVaeHostWeights() = default;
+  ~AudioVaeHostWeights() = default;
+  AudioVaeHostWeights(const AudioVaeHostWeights&) = delete;
+  AudioVaeHostWeights& operator=(const AudioVaeHostWeights&) = delete;
+  AudioVaeHostWeights(AudioVaeHostWeights&&) noexcept = default;
+  AudioVaeHostWeights& operator=(AudioVaeHostWeights&&) noexcept = default;
+
+  static AudioVaeHostWeights prepare(const std::filesystem::path& weights_path,
+                                     const std::filesystem::path& stats_path);
+  const AudioVaeConfig& config() const noexcept { return cfg_; }
+
+ private:
+  friend class AudioVae;
+  AudioVaeConfig cfg_{};
+  std::vector<float> mean_;
+  std::vector<float> std_;
+  std::size_t total_bytes_ = 0;
+  std::vector<std::byte> staging_;
+};
+
 class AudioVae {
  public:
   static constexpr int k_sample_rate = AudioVaeConfig::k_sample_rate;
 
   static std::unique_ptr<AudioVae> load(const std::filesystem::path& weights_path,
                                         const std::filesystem::path& stats_path, cudaStream_t stream);
+  static std::unique_ptr<AudioVae> load(const AudioVaeHostWeights& host, cudaStream_t stream);
   ~AudioVae() noexcept;
   AudioVae(const AudioVae&) = delete;
   AudioVae& operator=(const AudioVae&) = delete;

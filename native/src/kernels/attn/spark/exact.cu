@@ -44,6 +44,7 @@ struct ExactParams {
   __half* split_o;
   float2* split_ml;
   int video_tokens, queries, rows, heads, kv_heads, group, out_heads, tiles, padded, sink_first, dense_rows, splits;
+  int out_row_offset, out_head_major;
   float pv_tau;
 };
 
@@ -402,8 +403,15 @@ __device__ __forceinline__ void store_epilogue(const ExactParams& pm, int h, int
   const int r0_e = q_row0 < pm.rows ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
   const int r1_e =
       q_row0 + 8 < pm.rows ? map_row(q_row0 + 8, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
-  __nv_bfloat16* orow0 = r0_e < pm.queries ? pm.out + (std::size_t(r0_e) * pm.out_heads + h) * head_dim : nullptr;
-  __nv_bfloat16* orow1 = r1_e < pm.queries ? pm.out + (std::size_t(r1_e) * pm.out_heads + h) * head_dim : nullptr;
+  auto out_row = [&](int r) -> __nv_bfloat16* {
+    if (r >= pm.queries) return nullptr;
+    const int compact_row = r - pm.out_row_offset;
+    return pm.out_head_major
+               ? pm.out + (std::size_t(h) * std::size_t(pm.dense_rows) + std::size_t(compact_row)) * head_dim
+               : pm.out + (std::size_t(compact_row) * std::size_t(pm.out_heads) + std::size_t(h)) * head_dim;
+  };
+  __nv_bfloat16* orow0 = out_row(r0_e);
+  __nv_bfloat16* orow1 = out_row(r1_e);
   const float* vs_h = pm.v_scale + kv_h * head_dim;
 #pragma unroll
   for (int nt = 0; nt < out_tiles; ++nt) {
@@ -488,7 +496,11 @@ __global__ void __launch_bounds__(128) split_kv_reduce_kernel(const ExactParams 
   }
   const int kv_h = pm.group > 1 ? (h / pm.group) : h;
   const float4 vs = *reinterpret_cast<const float4*>(pm.v_scale + kv_h * head_dim + 4 * lane);
-  __nv_bfloat16* dst = pm.out + (std::size_t(r_e) * pm.out_heads + h) * head_dim + 4 * lane;
+  const int compact_row = r_e - pm.out_row_offset;
+  __nv_bfloat16* dst = (pm.out_head_major
+                            ? pm.out + (std::size_t(h) * std::size_t(pm.dense_rows) + std::size_t(compact_row)) * head_dim
+                            : pm.out + (std::size_t(compact_row) * std::size_t(pm.out_heads) + std::size_t(h)) * head_dim) +
+                       4 * lane;
   const __nv_bfloat162 o0 = __floats2bfloat162_rn(acc[0] * inv * vs.x, acc[1] * inv * vs.y);
   const __nv_bfloat162 o1 = __floats2bfloat162_rn(acc[2] * inv * vs.z, acc[3] * inv * vs.w);
   *reinterpret_cast<uint2*>(dst) =
@@ -926,7 +938,9 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
 }
 
 template <bool use_fp8>
-void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, cudaStream_t stream) {
+void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, int schedule_heads,
+              bool include_dense, bool include_sparse, int out_row_offset, bool out_head_major,
+              cudaStream_t stream) {
   if constexpr (use_fp8) {
     if (!v_already_fp8) {
       const int kv_heads = dims.eff_kv_heads();
@@ -945,17 +959,29 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
     }
   }
   const int dense_rows = dims.rows - dims.sink_first * tile;
-  if (dense_rows > 0) {
+  if (include_dense && dense_rows > 0) {
     const int sms = ptx::device_sm_count();
+    const int sched_heads = schedule_heads > 0 ? schedule_heads : dims.heads;
+    Dims sched_dims = dims;
+    sched_dims.heads = sched_heads;
+    const Buffers sched_b = carve(nullptr, sched_dims);
+    auto split_bytes = [&](int heads) {
+      const std::size_t o = std::size_t(heads) * dense_rows * head_dim * sizeof(__half);
+      const std::size_t ml = std::size_t(heads) * dense_rows * sizeof(float2);
+      return round_up(o, 256) + round_up(ml, 256);
+    };
+    const std::size_t sched_per_split = split_bytes(sched_heads);
+    const std::size_t actual_per_split = split_bytes(dims.heads);
+    const int sched_max = sched_per_split > 0 ? std::min(4, int(sched_b.split_scratch_bytes / sched_per_split)) : 1;
+    const int actual_max = (b.split_scratch != nullptr && actual_per_split > 0)
+                               ? std::min(4, int(b.split_scratch_bytes / actual_per_split))
+                               : 1;
+    const int max_splits = std::min(sched_max, actual_max);
     const std::size_t per_split_o = std::size_t(dims.heads) * dense_rows * head_dim * sizeof(__half);
-    const std::size_t per_split_ml = std::size_t(dims.heads) * dense_rows * sizeof(float2);
-    const std::size_t per_split_bytes = round_up(per_split_o, 256) + round_up(per_split_ml, 256);
-    const int max_splits =
-        (b.split_scratch != nullptr && per_split_bytes > 0)
-            ? std::min(4, int(b.split_scratch_bytes / per_split_bytes))
-            : 1;
     ExactParams dpm = pm;
     dpm.dense_rows = dense_rows;
+    dpm.out_row_offset = out_row_offset;
+    dpm.out_head_major = out_head_major ? 1 : 0;
     auto bind_split = [&](int splits) {
       dpm.splits = splits;
       if (splits > 1) {
@@ -967,8 +993,8 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
     if constexpr (use_fp8) {
       constexpr int smem8 = 2 * (2 * tile_bytes + tile * 8);
       constexpr int smem4 = smem8;
-      const int ctas8 = div_up(dense_rows, 128) * dims.heads;
-      const int ctas4 = div_up(dense_rows, 64) * dims.heads;
+      const int ctas8 = div_up(dense_rows, 128) * sched_heads;
+      const int ctas4 = div_up(dense_rows, 64) * sched_heads;
       const bool can_two_cta4 = tela::kernels::device_smem_per_sm() >= 2 * (smem4 + 1024);
       const int sp8 = ptx::wave_split(ctas8, dims.tiles, sms, 1, max_splits, 64);
       auto wave_eff = [&](int ctas, int mb) {
@@ -989,8 +1015,8 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
       }
     } else {
       constexpr int smem_i8 = 2 * (2 * tile_bytes + tile * 8);
-      const int ctas12 = div_up(dense_rows, 192) * dims.heads;
-      const int ctas8 = div_up(dense_rows, 128) * dims.heads;
+      const int ctas12 = div_up(dense_rows, 192) * sched_heads;
+      const int ctas8 = div_up(dense_rows, 128) * sched_heads;
       const int sp8 = ptx::wave_split(ctas8, dims.tiles, sms, 1, max_splits, 64);
       const int cap12 = sms;
       const float eff12 = float(ctas12) / float(div_up(ctas12, cap12) * cap12);
@@ -1006,7 +1032,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
     }
     CUDA_CHECK(cudaGetLastError());
   }
-  if (dims.sink_first > 0) {
+  if (include_sparse && dims.sink_first > 0) {
     if constexpr (use_fp8) {
       ptx::configure_smem<exact_sparse_fp8_kernel, true>(0);
       exact_sparse_fp8_kernel<<<dim3(dims.sink_first, dims.heads), threads, 0, stream>>>(pm);
@@ -1031,8 +1057,10 @@ void run_exact_fp4_from_int8_120a(const Dims&, const std::int32_t*, const std::i
 }
 #endif
 
-void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
-               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads, bool has_sinks) {
+void run_exact_partitioned(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order,
+                           const Buffers& b, __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8,
+                           int out_heads, bool has_sinks, int schedule_heads, bool include_dense,
+                           bool include_sparse, int out_row_offset, bool out_head_major) {
   const int eff_out_heads = out_heads > 0 ? out_heads : dims.heads;
   const int kv_heads = dims.eff_kv_heads();
   TELA_CHECK(dims.heads > 0 && kv_heads > 0 && (dims.heads % kv_heads == 0),
@@ -1047,9 +1075,33 @@ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const st
   const ExactParams pm{b.q, b.q_scale, has_sinks ? b.q_sink : nullptr, b.k, b.k_scale, b.v_t, b.v_scale, b.keys,
                        b.key_count, b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
                        out, nullptr, nullptr, dims.video_tokens, dims.queries, dims.rows, dims.heads, kv_heads,
-                       dims.heads / kv_heads, eff_out_heads, dims.tiles, dims.padded, dims.sink_first, 0, 1, k_pv_tau};
-  if (use_fp8) dispatch<true>(dims, b, pm, v_already_fp8, stream);
-  else dispatch<false>(dims, b, pm, false, stream);
+                       dims.heads / kv_heads, eff_out_heads, dims.tiles, dims.padded, dims.sink_first, 0, 1,
+                       out_row_offset, out_head_major ? 1 : 0, k_pv_tau};
+  if (use_fp8)
+    dispatch<true>(dims, b, pm, v_already_fp8, schedule_heads, include_dense, include_sparse, out_row_offset,
+                   out_head_major, stream);
+  else
+    dispatch<false>(dims, b, pm, false, schedule_heads, include_dense, include_sparse, out_row_offset, out_head_major,
+                    stream);
+}
+
+void run_exact_scheduled(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order,
+                         const Buffers& b, __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8,
+                         int out_heads, bool has_sinks, int schedule_heads) {
+  run_exact_partitioned(dims, query_permutation, order, b, out, path, stream, v_already_fp8, out_heads, has_sinks,
+                        schedule_heads, true, true, 0, false);
+}
+
+void run_exact_dense_scheduled(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order,
+                               const Buffers& b, __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8,
+                               int out_heads, bool has_sinks, int schedule_heads, int out_row_offset) {
+  run_exact_partitioned(dims, query_permutation, order, b, out, path, stream, v_already_fp8, out_heads, has_sinks,
+                        schedule_heads, true, false, out_row_offset, true);
+}
+
+void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
+               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads, bool has_sinks) {
+  run_exact_scheduled(dims, query_permutation, order, b, out, path, stream, v_already_fp8, out_heads, has_sinks, 0);
 }
 
 }

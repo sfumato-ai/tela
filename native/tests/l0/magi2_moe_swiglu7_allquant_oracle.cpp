@@ -770,6 +770,26 @@ void run_moe_cell(const tela::gpu::Facts& facts, const smoe::LaunchConfig& cfg, 
     const std::vector<__nv_bfloat16> got = out_d.download();
     for (__nv_bfloat16 v : got) require(std::isfinite(__bfloat162float(v)), "moe output finite");
 
+    if (cell.w13 == MoeFmt::int8 && cell.w2 == MoeFmt::int8) {
+      auto act_gen = DeviceArray<__nv_bfloat16>::uninit(sz(tokens * k_topk, k_inter));
+      auto down_gen = DeviceArray<__nv_bfloat16>::uninit(sz(tokens * k_topk, k_hidden));
+      smoe::wgemm_gate_up(expert.seppia, reinterpret_cast<const uint16_t*>(x_d.get()), tokens, work,
+                          reinterpret_cast<uint16_t*>(act_gen.get()), cfg, stream);
+      smoe::wgemm_down(expert.seppia, reinterpret_cast<const uint16_t*>(act_gen.get()), tokens, work,
+                       reinterpret_cast<uint16_t*>(down_gen.get()), cfg, stream);
+      gpu::sync_download(stream);
+      const std::vector<__nv_bfloat16> act_a = act_d.download();
+      const std::vector<__nv_bfloat16> act_b = act_gen.download();
+      const std::vector<__nv_bfloat16> down_a = down_d.download();
+      const std::vector<__nv_bfloat16> down_b = down_gen.download();
+      std::size_t act_diffs = 0;
+      std::size_t down_diffs = 0;
+      for (std::size_t i = 0; i < act_a.size(); ++i) act_diffs += std::memcmp(&act_a[i], &act_b[i], sizeof(act_a[i])) != 0;
+      for (std::size_t i = 0; i < down_a.size(); ++i) down_diffs += std::memcmp(&down_a[i], &down_b[i], sizeof(down_a[i])) != 0;
+      std::printf("  [DEBUG] int8_bf16 vs generic act_diffs=%zu/%zu down_diffs=%zu/%zu\n", act_diffs, act_a.size(),
+                  down_diffs, down_a.size());
+    }
+
     std::vector<int> sample_toks;
     if (tokens <= 17) {
       for (int i = 0; i < tokens; ++i) sample_toks.push_back(i);

@@ -25,7 +25,8 @@ void note_attn_sinks_fp8_fallback(const char* reason) {
   perf::state().note_once(seen_epoch, "attn_sinks_fp8_fallback", reason);
 }
 
-void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaStream_t stream) {
+void attend_routed(const Args& args, const Plan& plan, const Source& src, const float* anchor_override,
+                   int schedule_heads, cudaStream_t stream) {
   Device dev = args.device;
   dev.has_fp8 = dev.has_fp8 && tela::kernels::device_has_fp8();
   dev.has_fp4 = dev.has_fp4 && tela::kernels::device_has_fp4();
@@ -64,8 +65,16 @@ void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaSt
                         .query_permutation = plan.query_permutation,
                         .key_permutation = plan.key_permutation,
                         .kv_heads = eff_kv_heads,
-                        .sinks = args.sinks};
-  spark::run_spark_ordered(src, spark, plan.order, args.workspace, args.out, args.path, stream);
+                        .sinks = args.sinks,
+                        .include_dense = args.include_dense,
+                        .include_sparse = args.include_sparse,
+                        .out_heads = 0,
+                        .out_row_offset = 0,
+                        .q_out = args.q_out,
+                        .q_scale_out = args.q_scale_out,
+                        .q_sink_out = args.q_sink_out};
+  spark::run_spark_ordered(src, spark, plan.order, args.workspace, args.out, args.path, stream, anchor_override,
+                           schedule_heads);
 }
 
 }
@@ -101,7 +110,8 @@ std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows, int kv_
   return std::max({dense, spark_bytes(rows, heads), rb});
 }
 
-void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
+void attend_impl(const Args& args, const Plan& plan, const float* anchor_override, int schedule_heads,
+                 cudaStream_t stream) {
   if (args.rows <= 0 || args.heads <= 0 || args.kv_rows < 0 || args.kv_heads < 0)
     throw std::runtime_error("attend: rows and heads must be positive and kv_rows/kv_heads non-negative");
   const int eff_kv = args.kv_rows > 0 ? args.kv_rows : args.rows;
@@ -144,7 +154,7 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
   Source src = source(args, plan.rows.active_rows);
   if (plan.rows.reuse == Reuse::load) src.reuse_tail = true;
   switch (plan.keys) {
-    case Keys::routed: return attend_routed(args, plan, src, stream);
+    case Keys::routed: return attend_routed(args, plan, src, anchor_override, schedule_heads, stream);
     case Keys::listed: throw std::runtime_error("attend: listed key tiles are not implemented yet");
     case Keys::all: break;
   }
@@ -209,6 +219,19 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
   prepare_dense(effective_path, src, plan.order, eff_kv, eff_kv_heads, ops, stream, eff_center_v);
   run_dense_kernel(kernel, src, plan.order, args.rows, args.heads, ops, pick_shape(effective_path, dev), args.out,
                    stream, 0, eff_kv, eff_kv_heads, args.sinks, eff_center_v);
+}
+
+void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
+  attend_impl(args, plan, nullptr, 0, stream);
+}
+
+void attend_with_anchor(const Args& args, const Plan& plan, const float* anchor_override, cudaStream_t stream) {
+  attend_impl(args, plan, anchor_override, 0, stream);
+}
+
+void attend_grouped(const Args& args, const Plan& plan, const float* anchor_override, int schedule_heads,
+                    cudaStream_t stream) {
+  attend_impl(args, plan, anchor_override, schedule_heads, stream);
 }
 
 }

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -111,10 +112,10 @@ WeightFormat validate_quant_tensor(const Safetensors& st, std::string_view prefi
       throw std::runtime_error("magi2: scale " + scale_key + " must be float dtype, got " + dtype_name(sc.dtype));
     }
     const bool scalar_ok = sc.shape.empty() || (sc.shape.size() == 1 && sc.shape[0] == 1);
-    const bool rowwise_ok =
-        is_3d ? (sc.shape.size() == 2 && sc.shape[0] == expected_experts && sc.shape[1] == expected_rows)
-              : (sc.shape.size() == 1 && sc.shape[0] == expected_rows) ||
-                    (sc.shape.size() == 2 && sc.shape[0] == expected_rows && sc.shape[1] == 1);
+    const std::span<const std::int64_t> sc_dims = shape_without_trailing_ones(sc.shape);
+    const bool rowwise_ok = is_3d ? (sc_dims.size() == 2 && sc_dims[0] == expected_experts &&
+                                     sc_dims[1] == expected_rows)
+                                  : (sc_dims.size() == 1 && sc_dims[0] == expected_rows);
     if (!scalar_ok && !rowwise_ok) {
       throw std::runtime_error("magi2: scale shape mismatch for " + scale_key + ": got " + format_shape(sc.shape));
     }
@@ -152,9 +153,10 @@ WeightFormat validate_quant_tensor(const Safetensors& st, std::string_view prefi
     if (sch.dtype != Dtype::f32) {
       throw std::runtime_error("magi2: " + sch_key + " must be F32, got " + dtype_name(sch.dtype));
     }
-    const bool sch_ok =
-        is_3d ? (sch.shape.size() == 2 && sch.shape[0] == expected_experts && sch.shape[1] == expected_rows)
-              : (sch.shape.size() == 1 && sch.shape[0] == expected_rows);
+    const std::span<const std::int64_t> sch_dims = shape_without_trailing_ones(sch.shape);
+    const bool sch_ok = is_3d ? (sch_dims.size() == 2 && sch_dims[0] == expected_experts &&
+                                 sch_dims[1] == expected_rows)
+                              : (sch_dims.size() == 1 && sch_dims[0] == expected_rows);
     if (!sch_ok) {
       throw std::runtime_error("magi2: " + sch_key + " shape mismatch: got " + format_shape(sch.shape));
     }

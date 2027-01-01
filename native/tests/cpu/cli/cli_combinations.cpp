@@ -7,6 +7,7 @@
 #include "models/h3/stages.h"
 #include "serve.h"
 #include "serve/http.h"
+#include "timings.h"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -113,6 +115,37 @@ void write_stub_ckpt(const fs::path& path) {
                                   {"blocks.0.attn.qkv_proj.weight", tv},
                                   {"audio_patch_proj.weight", tv},
                               });
+}
+
+void test_render_timings_json() {
+  constexpr double steps[] = {11.5, 3.25};
+  tela_outputs out{};
+  out.step_ms = steps;
+  out.steps = 2;
+  out.sample_ms = 100.0;
+  out.encode_ms = 17.0;
+  std::ostringstream lines;
+  cli::timings::write(&lines, out);
+  out.sample_ms = 10.0;
+  cli::timings::write(&lines, out);
+  out.step_ms = nullptr;
+  out.steps = 0;
+  cli::timings::write(&lines, out);
+
+  std::istringstream input(lines.str());
+  std::string line;
+  std::getline(input, line);
+  const auto first = nlohmann::json::parse(line);
+  require(first.at("step_ms") == nlohmann::json::array({11.5, 3.25}) && first.at("sample_ms") == 100.0 &&
+              first.at("sample_other_ms") == 85.25 && first.at("encode_ms") == 17.0,
+          "timings must preserve each measured step and exclude encode time from the sample remainder");
+  std::getline(input, line);
+  require(nlohmann::json::parse(line).at("sample_other_ms").is_null(), "incompatible timers have no remainder");
+  std::getline(input, line);
+  const auto empty = nlohmann::json::parse(line);
+  require(empty.at("step_ms") == nlohmann::json::array() && empty.at("sample_other_ms").is_null(),
+          "missing step measurements must not be reported as preparation time");
+  require(!std::getline(input, line), "each render must write exactly one timing record");
 }
 
 void test_hybrid_keyframes_and_pins() {
@@ -533,9 +566,11 @@ void test_utf8_multilingual_cli_and_prompt_files() {
 
   {
     const auto [code, out] = check::run_cli_subprocess(
-        bin, {"render", "--prompt", multi_prompt, "--prompt-neg", multi_neg, "--models", models_utf8, "--dry-run"});
+        bin, {"render", "--prompt", multi_prompt, "--prompt-neg", multi_neg, "--models", models_utf8,
+              "--dry-run", "--timings-json"});
     require(code == 0, "inline multilingual --prompt --dry-run failed: " + out);
     const nlohmann::json doc = nlohmann::json::parse(out);
+    require(doc.at("timings_json") == true && !doc.contains("step_ms"), "dry-run selects timings but measures no steps");
     require(doc.at("prompt").get<std::string>() == multi_prompt, "inline multilingual prompt corrupted in dry-run JSON");
     require(doc.at("prompt_neg").get<std::string>() == multi_neg,
             "inline multilingual prompt_neg corrupted in dry-run JSON");
@@ -948,6 +983,7 @@ void test_serve_v2_cli_flags_and_grouped_help() {
 
 int main() {
   return check::run("cli_combinations", [] {
+    test_render_timings_json();
     test_hybrid_keyframes_and_pins();
     test_serve_default_preset_and_lora_order();
     test_serve_videos_canvas_mask();

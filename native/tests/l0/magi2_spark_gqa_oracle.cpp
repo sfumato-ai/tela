@@ -720,6 +720,286 @@ void test_gqa_spark_oracles(Rng& rng, cudaStream_t stream) {
   }
 }
 
+void test_spark_head_split_parity(Rng& rng, cudaStream_t stream) {
+  constexpr int k_heads = 64;
+  constexpr int k_kv_heads = 8;
+  constexpr int k_ranks = 8;
+  constexpr int k_rank_heads = k_heads / k_ranks;
+  constexpr int rows = 1025;
+  constexpr int sparse_rows = 960;
+
+  const gpu::Facts facts = gpu::read(0);
+  const attn::Device dev = gpu::device(facts);
+  std::vector<attn::Path> paths = {attn::Path::mma_int8};
+  if (facts.has_fp8) paths.push_back(attn::Path::mma_fp8);
+
+  std::vector<__nv_bfloat16> q_h(sz(rows, k_heads * k_dim));
+  std::vector<__nv_bfloat16> k_h(sz(rows, k_kv_heads * k_dim));
+  std::vector<__nv_bfloat16> v_h(sz(rows, k_kv_heads * k_dim));
+  for (__nv_bfloat16& x : q_h) x = bf16::from_f32<__nv_bfloat16>(float(rng.normal()));
+  for (__nv_bfloat16& x : k_h) x = bf16::from_f32<__nv_bfloat16>(float(0.5 + rng.normal()));
+  for (__nv_bfloat16& x : v_h) x = bf16::from_f32<__nv_bfloat16>(float(rng.normal()));
+  std::vector<float> sinks_h(static_cast<std::size_t>(k_heads));
+  for (int h = 0; h < k_heads; ++h) sinks_h[static_cast<std::size_t>(h)] = -1.5f + 0.05f * float(h);
+
+  const std::vector<std::int32_t> q_perm_h = make_identity_perm(k_heads, sparse_rows);
+  const std::vector<std::int32_t> k_perm_h = make_identity_perm(k_kv_heads, sparse_rows);
+  const DeviceArray<__nv_bfloat16> q_d(q_h), k_d(k_h), v_d(v_h);
+  const DeviceArray<float> sinks_d(sinks_h);
+  const DeviceArray<std::int32_t> q_perm_d(q_perm_h), k_perm_d(k_perm_h);
+  const std::size_t out_elems = sz(rows, k_heads * k_dim);
+  auto full_d = DeviceArray<__nv_bfloat16>::guarded(out_elems, 4096);
+  auto split8_d = DeviceArray<__nv_bfloat16>::guarded(out_elems, 4096);
+  auto split4_d = DeviceArray<__nv_bfloat16>::guarded(out_elems, 4096);
+  const std::size_t ws_bytes = attn::spark_bytes(rows, k_heads, k_kv_heads);
+  auto ws_d = DeviceArray<std::byte>::uninit(ws_bytes);
+  const attn::spark::Dims dims_full =
+      attn::spark::make_dims(rows, rows, k_heads, sparse_rows, 0.25f, k_kv_heads);
+
+  for (attn::Path path : paths) {
+    {
+      attn::Args args{};
+      args.q = q_d.get();
+      args.k = k_d.get();
+      args.v = v_d.get();
+      args.out = full_d.get();
+      args.rows = rows;
+      args.kv_rows = rows;
+      args.heads = k_heads;
+      args.kv_heads = k_kv_heads;
+      args.q_row_stride = 1LL * k_heads * k_dim;
+      args.kv_row_stride = 1LL * k_kv_heads * k_dim;
+      args.sinks = sinks_d.get();
+      args.center_v = false;
+      args.device = dev;
+      args.path = path;
+      args.workspace = ws_d.get();
+      args.workspace_bytes = ws_bytes;
+      const attn::Plan plan{.keys = attn::Keys::routed,
+                            .sparse_rows = sparse_rows,
+                            .topk = 0.25f,
+                            .query_permutation = q_perm_d.get(),
+                            .key_permutation = k_perm_d.get(),
+                            .rows = {.active_rows = rows}};
+      full_d.poison_nan(stream);
+      attn::attend(args, plan, stream);
+      gpu::sync_download(stream);
+      full_d.check_guards("spark_head_split_full");
+    }
+    const attn::spark::Buffers bfull = attn::spark::carve(ws_d.get(), dims_full);
+    std::vector<float> anchor_h(sz(k_kv_heads, k_dim));
+    CUDA_CHECK(cudaMemcpy(anchor_h.data(), bfull.anchor, anchor_h.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+    const DeviceArray<float> anchor_d(anchor_h);
+
+    split8_d.poison_nan(stream);
+    for (int rank = 0; rank < k_ranks; ++rank) {
+      attn::Args args{};
+      args.q = q_d.get() + rank * k_rank_heads * k_dim;
+      args.k = k_d.get() + rank * k_dim;
+      args.v = v_d.get() + rank * k_dim;
+      args.out = split8_d.get() + std::size_t(rank) * rows * k_rank_heads * k_dim;
+      args.rows = rows;
+      args.kv_rows = rows;
+      args.heads = k_rank_heads;
+      args.kv_heads = 1;
+      args.q_row_stride = 1LL * k_heads * k_dim;
+      args.kv_row_stride = 1LL * k_kv_heads * k_dim;
+      args.sinks = sinks_d.get() + rank * k_rank_heads;
+      args.center_v = false;
+      args.device = dev;
+      args.path = path;
+      args.workspace = ws_d.get();
+      args.workspace_bytes = ws_bytes;
+      const attn::Plan plan{.keys = attn::Keys::routed,
+                            .sparse_rows = sparse_rows,
+                            .topk = 0.25f,
+                            .query_permutation = q_perm_d.get() + std::size_t(rank) * k_rank_heads * sparse_rows,
+                            .key_permutation = k_perm_d.get() + std::size_t(rank) * sparse_rows,
+                            .rows = {.active_rows = rows}};
+      attn::attend_with_anchor(args, plan, anchor_d.get() + rank * k_dim, stream);
+    }
+    gpu::sync_download(stream);
+    split8_d.check_guards("spark_head_split_ranks");
+
+    split4_d.poison_nan(stream);
+    for (int group = 0; group < k_ranks * 2; ++group) {
+      const int rank = group / 2;
+      const int sub = group % 2;
+      const int head0 = rank * k_rank_heads + sub * 4;
+      attn::Args args{};
+      args.q = q_d.get() + head0 * k_dim;
+      args.k = k_d.get() + rank * k_dim;
+      args.v = v_d.get() + rank * k_dim;
+      args.out = split4_d.get() + std::size_t(group) * rows * 4 * k_dim;
+      args.rows = rows;
+      args.kv_rows = rows;
+      args.heads = 4;
+      args.kv_heads = 1;
+      args.q_row_stride = 1LL * k_heads * k_dim;
+      args.kv_row_stride = 1LL * k_kv_heads * k_dim;
+      args.sinks = sinks_d.get() + head0;
+      args.center_v = false;
+      args.device = dev;
+      args.path = path;
+      args.workspace = ws_d.get();
+      args.workspace_bytes = ws_bytes;
+      const attn::Plan plan{.keys = attn::Keys::routed,
+                            .sparse_rows = sparse_rows,
+                            .topk = 0.25f,
+                            .query_permutation = q_perm_d.get() + std::size_t(head0) * sparse_rows,
+                            .key_permutation = k_perm_d.get() + std::size_t(rank) * sparse_rows,
+                            .rows = {.active_rows = rows}};
+      attn::attend_with_anchor(args, plan, anchor_d.get() + rank * k_dim, stream);
+    }
+    gpu::sync_download(stream);
+    split4_d.check_guards("spark_head_split4_ranks");
+
+    const std::vector<__nv_bfloat16> full_h = full_d.download();
+    const std::vector<__nv_bfloat16> split8_h = split8_d.download();
+    const std::vector<__nv_bfloat16> split4_h = split4_d.download();
+    const auto* full_bits = reinterpret_cast<const std::uint16_t*>(full_h.data());
+    const auto* split8_bits = reinterpret_cast<const std::uint16_t*>(split8_h.data());
+    const auto* split4_bits = reinterpret_cast<const std::uint16_t*>(split4_h.data());
+    std::size_t mism8 = 0, mism4 = 0;
+    for (int row = 0; row < rows; ++row) {
+      for (int h = 0; h < k_heads; ++h) {
+        const std::size_t full_base = (std::size_t(row) * k_heads + std::size_t(h)) * k_dim;
+        const int rank = h / k_rank_heads;
+        const int local8 = h - rank * k_rank_heads;
+        const std::size_t base8 =
+            ((std::size_t(rank) * rows + std::size_t(row)) * k_rank_heads + std::size_t(local8)) * k_dim;
+        const int group = h / 4;
+        const int local4 = h - group * 4;
+        const std::size_t base4 =
+            ((std::size_t(group) * rows + std::size_t(row)) * 4 + std::size_t(local4)) * k_dim;
+        for (int d = 0; d < k_dim; ++d) {
+          mism8 += (full_bits[full_base + std::size_t(d)] != split8_bits[base8 + std::size_t(d)]);
+          mism4 += (full_bits[full_base + std::size_t(d)] != split4_bits[base4 + std::size_t(d)]);
+        }
+      }
+    }
+    std::printf("spark head split path=%d: split8_mismatches=%zu split4_mismatches=%zu\n", int(path), mism8, mism4);
+    require(mism8 == 0 && mism4 == 0, "Spark head split must be bit-exact for path " + std::to_string(int(path)));
+  }
+}
+
+void test_spark_dense_split_parity(cudaStream_t stream) {
+  constexpr int k_heads = 8;
+  constexpr int k_kv_heads = 1;
+  constexpr int k_group_heads = 4;
+  constexpr int k_rows = 17408;
+  constexpr int k_video_tokens = 16384;
+  constexpr float k_topk = 0.01f;
+
+  const gpu::Facts facts = gpu::read(0);
+  const attn::Device dev = gpu::device(facts);
+  std::vector<attn::Path> paths = {attn::Path::mma_int8};
+  if (facts.has_fp8) paths.push_back(attn::Path::mma_fp8);
+
+  std::uint32_t state = 0x9E3779B9u;
+  auto next = [&] {
+    state = state * 1664525u + 1013904223u;
+    return float(state >> 8) * (2.0f / 16777216.0f) - 1.0f;
+  };
+  std::vector<__nv_bfloat16> q_h(sz(k_rows, k_heads * k_dim));
+  std::vector<__nv_bfloat16> k_h(sz(k_rows, k_kv_heads * k_dim));
+  std::vector<__nv_bfloat16> v_h(sz(k_rows, k_kv_heads * k_dim));
+  for (__nv_bfloat16& x : q_h) x = bf16::from_f32<__nv_bfloat16>(next());
+  for (__nv_bfloat16& x : k_h) x = bf16::from_f32<__nv_bfloat16>(0.5f + next());
+  for (__nv_bfloat16& x : v_h) x = bf16::from_f32<__nv_bfloat16>(next());
+  std::vector<float> sinks_h(static_cast<std::size_t>(k_heads));
+  for (int h = 0; h < k_heads; ++h) sinks_h[static_cast<std::size_t>(h)] = -1.5f + 0.05f * float(h);
+
+  const std::vector<std::int32_t> q_perm_h = make_identity_perm(k_heads, k_video_tokens);
+  const std::vector<std::int32_t> k_perm_h = make_identity_perm(k_kv_heads, k_video_tokens);
+  const DeviceArray<__nv_bfloat16> q_d(q_h), k_d(k_h), v_d(v_h);
+  const DeviceArray<float> sinks_d(sinks_h);
+  const DeviceArray<std::int32_t> q_perm_d(q_perm_h), k_perm_d(k_perm_h);
+  const std::size_t out_elems = sz(k_rows, k_heads * k_dim);
+  auto full_d = DeviceArray<__nv_bfloat16>::guarded(out_elems, 4096);
+  auto split_d = DeviceArray<__nv_bfloat16>::guarded(out_elems, 4096);
+  const std::size_t ws_bytes = attn::spark_bytes(k_rows, k_heads, k_kv_heads);
+  auto ws_d = DeviceArray<std::byte>::uninit(ws_bytes);
+  const attn::spark::Dims dims =
+      attn::spark::make_dims(k_rows, k_rows, k_heads, k_video_tokens, k_topk, k_kv_heads);
+
+  for (attn::Path path : paths) {
+    attn::Args args{};
+    args.q = q_d.get();
+    args.k = k_d.get();
+    args.v = v_d.get();
+    args.out = full_d.get();
+    args.rows = k_rows;
+    args.kv_rows = k_rows;
+    args.heads = k_heads;
+    args.kv_heads = k_kv_heads;
+    args.q_row_stride = 1LL * k_heads * k_dim;
+    args.kv_row_stride = 1LL * k_kv_heads * k_dim;
+    args.sinks = sinks_d.get();
+    args.center_v = false;
+    args.device = dev;
+    args.path = path;
+    args.workspace = ws_d.get();
+    args.workspace_bytes = ws_bytes;
+    const attn::Plan plan{.keys = attn::Keys::routed,
+                          .sparse_rows = k_video_tokens,
+                          .topk = k_topk,
+                          .query_permutation = q_perm_d.get(),
+                          .key_permutation = k_perm_d.get(),
+                          .rows = {.active_rows = k_rows}};
+    full_d.poison_nan(stream);
+    attn::attend(args, plan, stream);
+    gpu::sync_download(stream);
+    full_d.check_guards("spark_dense_split_full");
+
+    const attn::spark::Buffers bfull = attn::spark::carve(ws_d.get(), dims);
+    std::vector<float> anchor_h(sz(k_kv_heads, k_dim));
+    CUDA_CHECK(cudaMemcpy(anchor_h.data(), bfull.anchor, anchor_h.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+    const DeviceArray<float> anchor_d(anchor_h);
+
+    split_d.poison_nan(stream);
+    for (int group = 0; group < 2; ++group) {
+      const int head0 = group * k_group_heads;
+      attn::Args grouped = args;
+      grouped.q = q_d.get() + head0 * k_dim;
+      grouped.out = split_d.get() + std::size_t(group) * k_rows * k_group_heads * k_dim;
+      grouped.heads = k_group_heads;
+      grouped.kv_heads = k_kv_heads;
+      grouped.sinks = sinks_d.get() + head0;
+      const attn::Plan grouped_plan{.keys = attn::Keys::routed,
+                                    .sparse_rows = k_video_tokens,
+                                    .topk = k_topk,
+                                    .query_permutation = q_perm_d.get() + std::size_t(head0) * k_video_tokens,
+                                    .key_permutation = k_perm_d.get(),
+                                    .rows = {.active_rows = k_rows}};
+      attn::attend_grouped(grouped, grouped_plan, anchor_d.get(), k_heads, stream);
+    }
+    gpu::sync_download(stream);
+    split_d.check_guards("spark_dense_split_grouped");
+
+    const std::vector<__nv_bfloat16> full_h = full_d.download();
+    const std::vector<__nv_bfloat16> split_h = split_d.download();
+    const auto* full_bits = reinterpret_cast<const std::uint16_t*>(full_h.data());
+    const auto* split_bits = reinterpret_cast<const std::uint16_t*>(split_h.data());
+    std::size_t mism = 0;
+    for (int row = 0; row < k_rows; ++row) {
+      for (int h = 0; h < k_heads; ++h) {
+        const std::size_t full_base = (std::size_t(row) * k_heads + std::size_t(h)) * k_dim;
+        const int group = h / k_group_heads;
+        const int local = h - group * k_group_heads;
+        const std::size_t split_base =
+            ((std::size_t(group) * k_rows + std::size_t(row)) * k_group_heads + std::size_t(local)) * k_dim;
+        for (int d = 0; d < k_dim; ++d) mism += (full_bits[full_base + std::size_t(d)] != split_bits[split_base + std::size_t(d)]);
+      }
+    }
+    std::printf("spark dense split path=%d: mismatches=%zu\n", int(path), mism);
+    require(mism == 0, "Spark grouped dense split must match full-head schedule bit-exactly for path " +
+                           std::to_string(int(path)));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -742,6 +1022,8 @@ int main() {
     {
       VramScope vram;
       test_gqa_spark_oracles(rng, ctx.stream.get());
+      test_spark_head_split_parity(rng, ctx.stream.get());
+      test_spark_dense_split_parity(ctx.stream.get());
       ctx.sync();
       vram.check_clean("magi2_spark_gqa_oracle");
     }

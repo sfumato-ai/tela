@@ -9,6 +9,10 @@
 
 namespace tela::models::magi2 {
 
+enum class HostWeights : std::uint8_t { pinned, streamed, shared };
+
+HostWeights parse_host_weights(std::string_view value);
+
 struct RequestOptions {
   int width = 1280;
   int height = 720;

@@ -85,8 +85,13 @@ struct Config {
 struct OpenOptions {
   std::size_t vram_budget_bytes = 0;
   int max_layers = 0;
+  int layer_begin = 0;
+  int layer_end = 0;
   int device = -1;
+  bool load_tokenizer = true;
+  bool force_resident = false;
   std::filesystem::path config_json;
+  std::shared_ptr<const checkpoint::Meta> shared_meta;
 };
 
 struct ImageRef {
@@ -134,6 +139,8 @@ class Encoder {
   const seppia::text::Tokenizer* tokenizer() const noexcept;  // dead-wiring-ok: Wave M1 public encoder API
 
   EncodeResult encode(const EncodeRequest& req, cudaStream_t stream);  // dead-wiring-ok: Wave M1 public encoder API
+  void prepare_weights(int tokens, cudaStream_t stream);
+  EncodeResult encode_stage(const EncodeRequest& req, std::span<const __nv_bfloat16> hidden_in, cudaStream_t stream);
   void set_vram_budget(std::size_t bytes);  // dead-wiring-ok: Wave M1 public encoder API
   void evict() noexcept;  // dead-wiring-ok: Wave M1 public encoder API
   std::size_t vram_bytes() const noexcept;  // dead-wiring-ok: Wave M1 public encoder API

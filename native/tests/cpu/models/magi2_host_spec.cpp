@@ -162,6 +162,81 @@ void write_mini_magi2_ckpt(const fs::path& file, int hidden, int q_heads, int kv
   write_safetensors(file, views);
 }
 
+// A one-layer MoE checkpoint that reaches the 3D expert branch of Config::load,
+// with production INT8-ConvRot-256 shapes. `moe_scale_shape` is under test.
+void write_mini_magi2_moe_ckpt(const fs::path& file, std::vector<std::int64_t> moe_scale_shape) {
+  constexpr int hidden = 256, q_heads = 4, kv_heads = 2, head_dim = 128;
+  constexpr int moe_experts = 2, moe_heads = 2, split_merge = 512, expert_inter = 8;
+  constexpr int total_experts = moe_heads * moe_experts;  // flattened [heads * experts]
+  constexpr int d_head = split_merge / moe_heads;
+  constexpr int mhc_dim = 4 * hidden;
+  const int qkv_rows = 3 * (q_heads + 2 * kv_heads) * head_dim;
+  constexpr std::string_view cq = R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})";
+
+  std::vector<std::byte> zeros(std::size_t(32) << 20, std::byte{0});
+  std::vector<std::pair<std::string, TensorView>> views;
+  std::vector<std::string> cq_blobs;
+  cq_blobs.reserve(3);
+
+  auto add = [&](const std::string& name, Dtype dt, std::vector<std::int64_t> shape) {
+    const std::size_t eb = (dt == Dtype::f32) ? 4 : 1;
+    std::size_t bytes = eb;
+    for (std::int64_t d : shape) bytes *= static_cast<std::size_t>(d);
+    check::require(bytes <= zeros.size(), "write_mini_magi2_moe_ckpt buffer too small");
+    views.push_back({name, TensorView{dt, std::move(shape), zeros.data(), bytes}});
+  };
+  auto add_cq = [&](const std::string& name) {
+    cq_blobs.emplace_back(cq);
+    std::string& b = cq_blobs.back();
+    views.push_back({name, TensorView{Dtype::u8, {static_cast<std::int64_t>(b.size())},
+                                      reinterpret_cast<std::byte*>(b.data()), b.size()}});
+  };
+
+  add("pre_adapter.video_embedder.weight", Dtype::f32, {mhc_dim, 48});
+  add("pre_adapter.audio_embedder.weight", Dtype::f32, {mhc_dim, 64});
+  add("pre_adapter.text_embedder.weight", Dtype::f32, {mhc_dim, 5120});
+  add("post_adapter.final_linear_video.weight", Dtype::f32, {48, mhc_dim});
+  add("post_adapter.final_linear_audio.weight", Dtype::f32, {64, mhc_dim});
+  add("block.layers.0.mhc_attn.proj.weight", Dtype::f32, {72, mhc_dim});
+  add("block.layers.0.attention.sinks", Dtype::f32, {q_heads});
+
+  add("block.layers.0.attention.linear_qkv.weight", Dtype::i8, {qkv_rows, hidden});
+  add_cq("block.layers.0.attention.linear_qkv.comfy_quant");
+  add("block.layers.0.attention.linear_qkv.weight_scale", Dtype::f32, {qkv_rows, 1});
+
+  // The 3D expert matrix: [heads * experts, 2 * expert_intermediate, d_head].
+  add("block.layers.0.mlp.moe_mlp.W_gate_up.weight", Dtype::i8, {total_experts, 2 * expert_inter, d_head});
+  add_cq("block.layers.0.mlp.moe_mlp.W_gate_up.comfy_quant");
+  add("block.layers.0.mlp.moe_mlp.W_gate_up.weight_scale", Dtype::f32, std::move(moe_scale_shape));
+
+  nlohmann::json cfg_j = {
+      {"num_layers", 1},
+      {"hidden_size", hidden},
+      {"head_dim", head_dim},
+      {"num_heads_q", q_heads},
+      {"num_heads_kv", kv_heads},
+      {"video_in_channels", 48},
+      {"audio_in_channels", 64},
+      {"text_in_channels", 5120},
+      {"intermediate_size", 512},
+      {"mm_layers", nlohmann::json::array({0})},
+      {"use_multimodal_rope", true},
+      {"mhc_config", {{"num_stream", 4}}},
+      {"moe_config",
+       {{"num_experts", moe_experts},
+        {"num_heads", moe_heads},
+        {"top_k", 2},
+        {"expert_intermediate_size", expert_inter},
+        {"split_merge_intermediate_size", split_merge},
+        {"moe_layers", nlohmann::json::array({0})}}},
+  };
+  {
+    std::ofstream out(file.parent_path() / "config.json");
+    out << cfg_j.dump();
+  }
+  write_safetensors(file, views);
+}
+
 void test_config_and_validation(const fs::path& dir) {
   const m2::Config c482 = m2::Config::magi2_482b();
   m2::validate(c482);
@@ -280,6 +355,48 @@ void test_config_and_validation(const fs::path& dir) {
                           Dtype::i32, {qkv_rows});
     check::require(!check::error_of([&] { (void)m2::Config::load(Safetensors(f)); }).empty(),
                    "non-float scale dtype must fail closed");
+  }
+
+  // Production INT8 writers spell per-row scales `[rows, 1]` and `[experts, rows, 1]`.
+  // A trailing 1 adds no elements and no stride, so both spellings must load.
+  {
+    const fs::path sub = dir / "ckpt_scale_trailing_one";
+    fs::create_directories(sub);
+    const fs::path f = sub / "model.safetensors";
+    const int hidden = 256, qh = 4, kvh = 2, hd = 128;
+    const int qkv_rows = 3 * (qh + 2 * kvh) * hd;
+    write_mini_magi2_ckpt(f, hidden, qh, kvh, hd,
+                          R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})", Dtype::i8,
+                          {qkv_rows, hidden}, Dtype::f32, {qkv_rows, 1});
+    m2::QuantSummary qsum{};
+    (void)m2::Config::load(Safetensors(f), &qsum);
+    check::require(qsum.dense_format == m2::WeightFormat::int8_convrot, "dense scale [rows, 1] must load");
+
+    const int total_experts = 4, moe_rows = 16;
+    for (const std::vector<std::int64_t>& ok : {std::vector<std::int64_t>{total_experts, moe_rows, 1},
+                                                std::vector<std::int64_t>{total_experts, moe_rows}}) {
+      const fs::path msub = dir / "ckpt_moe_scale_ok";
+      fs::create_directories(msub);
+      const fs::path mf = msub / "model.safetensors";
+      write_mini_magi2_moe_ckpt(mf, ok);
+      m2::QuantSummary mq{};
+      (void)m2::Config::load(Safetensors(mf), &mq);
+      check::require(mq.moe_w13_format == m2::WeightFormat::int8_convrot,
+                     "MoE expert scale " + format_shape(ok) + " must load");
+    }
+
+    // Normalizing trailing ones must not widen what counts as a valid scale: a
+    // genuinely wrong row count still fails closed, in either spelling.
+    for (const std::vector<std::int64_t>& bad : {std::vector<std::int64_t>{total_experts, moe_rows + 1, 1},
+                                                 std::vector<std::int64_t>{total_experts + 1, moe_rows},
+                                                 std::vector<std::int64_t>{moe_rows, 1}}) {
+      const fs::path bsub = dir / "ckpt_moe_scale_bad";
+      fs::create_directories(bsub);
+      const fs::path bf = bsub / "model.safetensors";
+      write_mini_magi2_moe_ckpt(bf, bad);
+      check::require(!check::error_of([&] { (void)m2::Config::load(Safetensors(bf)); }).empty(),
+                     "MoE expert scale " + format_shape(bad) + " must fail closed");
+    }
   }
 
   // Fail-fast: missing shard #17/41 in model.safetensors.index.json & truncated header
@@ -519,6 +636,12 @@ void test_lora_names_v3_v4_and_moe_rejection(const fs::path& dir) {
 }
 
 void test_options_and_ear_vae_fuzz(const fs::path& dir) {
+  check::require(m2::parse_host_weights("on") == m2::HostWeights::pinned &&
+                     m2::parse_host_weights("off") == m2::HostWeights::streamed &&
+                     m2::parse_host_weights("shared") == m2::HostWeights::shared,
+                 "MAGI-2 host weight modes");
+  check::require(!check::error_of([] { (void)m2::parse_host_weights("share"); }).empty(),
+                 "reject unknown MAGI-2 host weight mode");
   check::require(m2::lookup_preset_size("540p", "9:16") == std::pair<int, int>{512, 896}, "540p 9:16 size mismatch");
   check::require(m2::lookup_preset_size("720p", "16:9") == std::pair<int, int>{1280, 720}, "720p 16:9 size mismatch");
   check::require(!m2::lookup_preset_size("1080p", "16:9").has_value(), "unsupported preset must return nullopt");

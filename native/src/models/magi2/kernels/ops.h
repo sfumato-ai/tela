@@ -74,6 +74,12 @@ void extract_moe_head_bf16(const __nv_bfloat16* x, __nv_bfloat16* head_out, int 
 void scatter_moe_head_bf16(const __nv_bfloat16* head_in, __nv_bfloat16* out, int rows, int num_heads, int d_head,
                            int head_idx, cudaStream_t stream);
 
+void pack_head_groups_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, int rows, int groups, int group_cols,
+                           int total_cols, cudaStream_t stream);
+
+void unpack_head_groups_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, int rows, int groups, int group_cols,
+                             int total_cols, cudaStream_t stream);
+
 void euler_step_f32(float* x, const float* v, float dt, std::size_t count, cudaStream_t stream);
 
 }  // namespace tela::magi2::ops
