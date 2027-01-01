@@ -235,7 +235,7 @@ std::size_t refresh_host_memory() { return refresh_host_capacity().pin_headroom_
 os::HostBudget build_live_host_budget(const os::HostCapacity& cap, const admission::Ledger* ledger,
                                       std::size_t already_pinned_bytes, std::size_t process_rss_bytes,
                                       bool allow_pin, std::optional<std::size_t> dxgi_non_local_budget_bytes,
-                                      bool is_windows) noexcept {
+                                      bool is_windows, std::optional<bool> is_wddm_host) noexcept {
   os::HostMemInfo live_mem = cap.memory;
   live_mem.available_bytes = vram::sat_sub(live_mem.available_bytes, live_mem.reclaimable_ws_bytes);
   live_mem.reclaimable_ws_bytes = 0;
@@ -270,18 +270,24 @@ os::HostBudget build_live_host_budget(const os::HostCapacity& cap, const admissi
 
   std::size_t pin_free = vram::sat_sub(cap.pin_limit_bytes, pin_owned);
   if (live_mem.total_bytes > 0) {
-    pin_free = std::min(pin_free, vram::sat_sub(live_mem.total_bytes, pin_owned));
-    if (is_windows) {
-      const std::size_t pin_total =
-          cap.budget_cap_bytes > 0 ? std::min(live_mem.total_bytes, cap.budget_cap_bytes) : live_mem.total_bytes;
-      const std::size_t commit_guard = pin_total >= os::k_win_commit_guard_min_total_bytes
-                                           ? os::k_win_commit_guard_bytes
-                                           : os::host_reserve_bytes(pin_total);
-      pin_free = std::min(pin_free, vram::sat_sub(live_mem.commit_available_bytes, commit_guard));
-    }
-    if (dxgi_non_local_budget_bytes.has_value()) {
-      pin_free = std::min(pin_free, *dxgi_non_local_budget_bytes);
-    }
+    const std::size_t pin_total =
+        cap.budget_cap_bytes > 0 ? std::min(live_mem.total_bytes, cap.budget_cap_bytes) : live_mem.total_bytes;
+    os::PinBudgetInput in{};
+    in.total_ram_bytes = pin_total;
+    in.available_ram_bytes = std::min(live_mem.available_bytes, avail);
+    in.effective_available_ram_bytes = avail;
+    in.commit_available_bytes = live_mem.commit_available_bytes;
+    in.pinned_bytes = pin_owned;
+    in.pin_limit_bytes = cap.pin_limit_bytes;
+    in.pin_headroom_bytes = cap.pin_headroom_bytes;
+    in.has_pin_limit_override = os::has_host_pin_limit_override();
+    in.is_windows = is_windows;
+    in.is_wddm_host = is_wddm_host.value_or(is_windows || os::is_wddm_host());
+    in.is_unified_memory = false;
+    in.platform_pin_budget_bytes = dxgi_non_local_budget_bytes.value_or(0);
+    in.has_platform_pin_budget = dxgi_non_local_budget_bytes.has_value();
+    const os::HostPinBudget budget = os::compute_pin_budget(in);
+    pin_free = std::min(budget.usable_bytes, vram::sat_sub(live_mem.total_bytes, pin_owned));
   }
   if (ledger != nullptr) {
     if (const auto pin_lim = ledger->inspect(k_pin); pin_lim && pin_lim->is_resolved) {
@@ -301,24 +307,33 @@ os::HostBudget build_live_host_budget(const os::HostCapacity& cap, const admissi
   };
 }
 
-Ledger::Grant reserve_host_ram(std::size_t bytes) {
+Ledger::Grant reserve_host_ram(std::size_t bytes, std::optional<std::size_t> min_headroom_bytes) {
   auto& h = ledger_holder();
   sync_ram_budget_locked(h);
-  std::array<Amount, 3> reqs{{{k_ram, bytes}, {k_commit, bytes}}};
-  const auto span = std::span(reqs).first(h.ledger.inspect(k_cgroup) ? (reqs[2] = {k_cgroup, bytes}, 3) : 2);
+  const std::size_t floor =
+      min_headroom_bytes.has_value() ? std::max(*min_headroom_bytes, refresh_host_memory()) : 0;
+  const std::size_t budget = os::host_ram_budget_bytes();
+  const std::optional<std::size_t> cap_eff =
+      (floor > 0 && budget > 0) ? std::optional<std::size_t>(vram::sat_sub(budget, floor)) : std::nullopt;
+  std::array<Amount, 3> reqs{{{k_ram, bytes, floor, cap_eff}, {k_commit, bytes, floor, cap_eff}}};
+  const auto span = std::span(reqs).first(h.ledger.inspect(k_cgroup) ? (reqs[2] = {k_cgroup, bytes, floor}, 3) : 2);
   return reserve_retry(h.ledger, span, [](const Exhausted& e) { return retry_host_exhausted(e, false); });
 }
 
-Ledger::Grant reserve_host_pin(std::size_t span_bytes, std::size_t headroom_bytes) {
+Ledger::Grant reserve_host_pin(std::size_t span_bytes, std::size_t headroom_bytes,
+                               std::size_t unfaulted_bytes) {
   auto& ledger = memory_ledger();
-  const std::size_t floor = std::max(headroom_bytes, refresh_host_memory());
+  const std::size_t base_floor = std::max(headroom_bytes, refresh_host_memory());
+  const std::size_t phys_floor = vram::sat_add(base_floor, unfaulted_bytes);
+  const std::size_t commit_floor = os::k_is_windows ? base_floor : phys_floor;
   const std::size_t budget = os::host_ram_budget_bytes();
   const std::optional<std::size_t> cap_eff =
-      budget > 0 ? std::optional<std::size_t>(vram::sat_sub(budget, floor)) : std::nullopt;
-  std::array<Amount, 4> reqs{{{k_ram, 0, floor, cap_eff}, {k_commit, 0, floor, cap_eff}, {k_pin, span_bytes}}};
+      budget > 0 ? std::optional<std::size_t>(vram::sat_sub(budget, base_floor)) : std::nullopt;
+  std::array<Amount, 4> reqs{
+      {{k_ram, 0, phys_floor, cap_eff}, {k_commit, 0, commit_floor, cap_eff}, {k_pin, span_bytes}}};
   std::size_t n = 3;
   if (ledger.inspect(k_cgroup)) {
-    reqs[2] = {k_cgroup, 0, floor};
+    reqs[2] = {k_cgroup, 0, phys_floor};
     reqs[3] = {k_pin, span_bytes};
     n = 4;
   }
@@ -327,7 +342,7 @@ Ledger::Grant reserve_host_pin(std::size_t span_bytes, std::size_t headroom_byte
     try {
       return ledger.reserve(demand);
     } catch (const std::overflow_error&) {
-      if (floor == 0) throw;
+      if (phys_floor == 0) throw;
       throw Exhausted(k_ram, "host headroom", Shortfall{std::numeric_limits<std::size_t>::max(), 0}, span_bytes);
     }
   };

@@ -271,43 +271,114 @@ constexpr std::size_t host_alloc_headroom_bytes(const HostMemInfo& mem,
   return avail > reserve ? (avail - reserve) : 0;
 }
 
+struct PinBudgetInput {
+  std::size_t total_ram_bytes = 0;
+  std::size_t available_ram_bytes = 0;
+  std::size_t effective_available_ram_bytes = 0;
+  std::size_t commit_available_bytes = 0;
+  std::size_t pinned_bytes = 0;
+  std::size_t pin_limit_bytes = 0;
+  std::size_t pin_headroom_bytes = 0;
+  bool has_pin_limit_override = false;
+  bool is_windows = false;
+  bool is_wddm_host = false;
+  bool is_unified_memory = false;
+  std::size_t platform_pin_budget_bytes = 0;
+  bool has_platform_pin_budget = false;
+};
+
+struct HostPinBudget {
+  std::size_t avail_headroom_bytes = 0;
+  std::size_t commit_headroom_bytes = 0;
+  std::size_t usable_bytes = 0;
+  std::size_t effective_cap_bytes = 0;
+};
+
+constexpr std::size_t pin_headroom_bytes(std::size_t total_ram_bytes, std::size_t min_headroom_bytes,
+                                         bool is_wddm_host) noexcept {
+  if (total_ram_bytes == 0) return 0;
+  constexpr std::size_t k_small_host = std::size_t(4) << 30;
+  if (total_ram_bytes < k_small_host) {
+    return std::max(min_headroom_bytes, total_ram_bytes / 4);
+  }
+  if (is_wddm_host) {
+    constexpr std::size_t k_wddm_min = std::size_t(2) << 30;
+    constexpr std::size_t k_wddm_max = std::size_t(4) << 30;
+    return std::max(min_headroom_bytes, std::clamp(total_ram_bytes / 8, k_wddm_min, k_wddm_max));
+  }
+  constexpr std::size_t k_linux_min = std::size_t(1) << 30;
+  constexpr std::size_t k_linux_max = std::size_t(2) << 30;
+  return std::max(min_headroom_bytes, std::clamp(total_ram_bytes / 16, k_linux_min, k_linux_max));
+}
+
+constexpr HostPinBudget compute_pin_budget(PinBudgetInput in) noexcept {
+  HostPinBudget out{};
+  if (in.is_unified_memory) return out;
+  const auto sat_sub = [](std::size_t a, std::size_t b) noexcept { return a > b ? a - b : std::size_t{0}; };
+  const auto sat_add = [](std::size_t a, std::size_t b) noexcept {
+    constexpr auto k_max = std::numeric_limits<std::size_t>::max();
+    return b > k_max - a ? k_max : a + b;
+  };
+  out.avail_headroom_bytes = pin_headroom_bytes(in.total_ram_bytes, in.pin_headroom_bytes, in.is_wddm_host);
+  const std::size_t pin_rem = sat_sub(in.pin_limit_bytes, in.pinned_bytes);
+  std::size_t cap = 0;
+  if (in.is_windows) {
+    out.commit_headroom_bytes = std::min(k_win_commit_guard_bytes, in.total_ram_bytes / 4);
+    const std::size_t avail_cap = std::min(sat_sub(in.available_ram_bytes, out.avail_headroom_bytes),
+                                           sat_sub(in.commit_available_bytes, out.commit_headroom_bytes));
+    cap = std::min(avail_cap, pin_rem);
+  } else {
+    cap = std::min(pin_rem, sat_sub(in.effective_available_ram_bytes, out.avail_headroom_bytes));
+  }
+  if (!in.has_pin_limit_override && in.has_platform_pin_budget) {
+    cap = std::min(cap, in.platform_pin_budget_bytes);
+  }
+  out.usable_bytes = cap;
+  out.effective_cap_bytes = std::min(in.pin_limit_bytes, sat_add(in.pinned_bytes, cap));
+  return out;
+}
+
 constexpr std::size_t host_pin_limit_for_total(std::size_t total_bytes, bool is_wddm_host_env = k_is_windows) noexcept {
   if (total_bytes == 0) return std::numeric_limits<std::size_t>::max();
-  const std::size_t reserve = host_reserve_bytes(total_bytes);
+  constexpr std::size_t k_os_reserve_bytes = std::size_t(4) << 30;
   if (is_wddm_host_env) {
-    constexpr std::size_t k_wddm_pool_ramp_start = std::size_t(6) << 30;
-    constexpr std::size_t k_wddm_pool_min_total = std::size_t(8) << 30;
-    if (total_bytes >= k_wddm_pool_min_total) {
+    constexpr std::size_t k_wddm_pool_min_total_bytes = std::size_t(8) << 30;
+    if (total_bytes >= k_wddm_pool_min_total_bytes) {
       const std::size_t pool_reserve = std::clamp(total_bytes / 16, std::size_t(1) << 30, std::size_t(2) << 30);
       const std::size_t half = total_bytes / 2;
       return half > pool_reserve ? half - pool_reserve : std::size_t{0};
     }
-    if (total_bytes > k_wddm_pool_ramp_start) return k_wddm_pool_ramp_start / 2;
-    return std::min(total_bytes / 2, total_bytes - reserve);
+    const std::size_t frac_bytes = total_bytes / 2;
+    return total_bytes > k_os_reserve_bytes ? std::min(frac_bytes, total_bytes - k_os_reserve_bytes) : frac_bytes;
   }
-  return std::min((total_bytes / 8u) * 7u, total_bytes > reserve ? total_bytes - reserve : std::size_t{0});
+  const std::size_t frac_bytes =
+      total_bytes > k_os_reserve_bytes ? ((total_bytes / 4) * 3 + ((total_bytes % 4) * 3) / 4) : (total_bytes / 2);
+  return total_bytes > k_os_reserve_bytes ? std::min(frac_bytes, total_bytes - k_os_reserve_bytes) : frac_bytes;
 }
 
 constexpr std::size_t host_pin_free_bytes(
     const HostMemInfo& mem, std::size_t already_pinned_bytes,
     std::optional<std::size_t> explicit_pin_limit = std::nullopt, bool is_windows = k_is_windows,
     bool is_wsl_env = false, std::optional<std::size_t> platform_pin_budget_bytes = std::nullopt) noexcept {
-  const auto sat_sub = [](std::size_t a, std::size_t b) noexcept { return a > b ? a - b : 0; };
+  const auto sat_sub = [](std::size_t a, std::size_t b) noexcept { return a > b ? a - b : std::size_t{0}; };
   if (explicit_pin_limit.has_value()) return sat_sub(*explicit_pin_limit, already_pinned_bytes);
+  if (mem.total_bytes == 0) return sat_sub(std::numeric_limits<std::size_t>::max(), already_pinned_bytes);
   const bool wddm_host = is_windows || is_wsl_env;
-  const std::size_t static_limit = host_pin_limit_for_total(mem.total_bytes, wddm_host);
-  std::size_t free_pin = sat_sub(static_limit, already_pinned_bytes);
-  if (mem.total_bytes == 0) return free_pin;
-  if (is_windows) {
-    const std::size_t commit_guard =
-        mem.total_bytes >= k_win_commit_guard_min_total_bytes ? k_win_commit_guard_bytes
-                                                              : host_reserve_bytes(mem.total_bytes);
-    free_pin = std::min(free_pin, sat_sub(mem.commit_available_bytes, commit_guard));
-  }
-  if (platform_pin_budget_bytes.has_value()) {
-    free_pin = std::min(free_pin, *platform_pin_budget_bytes);
-  }
-  return free_pin;
+  PinBudgetInput in{};
+  in.total_ram_bytes = mem.total_bytes;
+  in.available_ram_bytes = mem.available_bytes;
+  in.effective_available_ram_bytes = mem.effective_available_bytes();
+  in.commit_available_bytes = mem.commit_available_bytes;
+  in.pinned_bytes = already_pinned_bytes;
+  in.pin_limit_bytes = host_pin_limit_for_total(mem.total_bytes, wddm_host);
+  in.pin_headroom_bytes = 0;
+  in.has_pin_limit_override = false;
+  in.is_windows = is_windows;
+  in.is_wddm_host = wddm_host;
+  in.is_unified_memory = false;
+  in.platform_pin_budget_bytes = platform_pin_budget_bytes.value_or(0);
+  in.has_platform_pin_budget = platform_pin_budget_bytes.has_value();
+  return compute_pin_budget(in).usable_bytes;
 }
 
 inline HostTier plan_host_tier(std::size_t extra_ram_bytes, std::size_t extra_pin_bytes,
@@ -388,6 +459,7 @@ int parse_cgroup_v1_cpu_quota(std::string_view quota_us_text, std::string_view p
 int read_cgroup_cpu_quota_at(const std::filesystem::path& proc_cgroup_path,
                              const std::filesystem::path& cgroup_root) noexcept;
 }
+bool has_host_pin_limit_override() noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 

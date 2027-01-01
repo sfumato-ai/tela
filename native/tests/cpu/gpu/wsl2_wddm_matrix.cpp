@@ -147,8 +147,11 @@ void test_cma_total_clamps_bogus_cma_free_and_pin_base() {
 
 void test_wsl2_wddm_host_capacity_cartesian_matrix() {
   const os::HostMemInfo mem64{64 * GiB, 52 * GiB, 52 * GiB, 0};
-  require(os::host_pin_free_bytes(mem64, 0, std::nullopt, false, false) == 56 * GiB,
-          "native Linux 64 GiB grants 87.5% host pin cap");
+  require(os::host_pin_free_bytes(mem64, 0, std::nullopt, false, false) == 48 * GiB,
+          "native Linux 64 GiB grants 75% host pin cap (48 GiB)");
+  const os::HostMemInfo mem64_busy{64 * GiB, 40 * GiB, 40 * GiB, 0};
+  require(os::host_pin_free_bytes(mem64_busy, 0, std::nullopt, false, false) == 38 * GiB,
+          "native Linux 64 GiB with 40 GiB avail clamps pin_free to avail - 2 GiB pin_headroom = 38 GiB");
   require(os::host_pin_free_bytes(mem64, 0, std::nullopt, false, true) == 30 * GiB,
           "WSL2 64 GiB enforces 50% minus 2 GiB OS pool reserve = 30 GiB");
 

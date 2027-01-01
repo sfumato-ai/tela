@@ -319,7 +319,14 @@ void validate_exl3_mcg(const Safetensors& st, std::string_view stem) {
                  "3INST checkpoints are unsupported by seppia");
 }
 
-void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst, PinnedUploader* io = nullptr) {
+void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst, PinnedUploader* io = nullptr,
+                        std::vector<std::byte>* scratch = nullptr) {
+  std::vector<std::byte> local_scratch;
+  auto acquire_tmp = [&](std::size_t bytes) -> std::byte* {
+    std::vector<std::byte>& buf = scratch ? *scratch : local_scratch;
+    if (buf.size() < bytes) buf.resize(bytes);
+    return buf.data();
+  };
   std::byte* dst = piece_dst + sc.dst_offset;
   switch (sc.op) {
     case CopyOp::raw:
@@ -334,18 +341,18 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst, PinnedUploade
     }
 
     case CopyOp::cast_to_f32: {
-      std::vector<std::byte> tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp.data(), tmp.size(), io);
+      std::byte* tmp = acquire_tmp(sc.src_bytes);
+      read_slice_bytes(sc, tmp, sc.src_bytes, io);
       auto* out = reinterpret_cast<float*>(dst);
       const std::size_t n = sc.dst_bytes / sizeof(float);
       if (sc.src_dtype == Dtype::bf16) {
-        const auto* src16 = reinterpret_cast<const std::uint16_t*>(tmp.data());
+        const auto* src16 = reinterpret_cast<const std::uint16_t*>(tmp);
         for (std::size_t i = 0; i < n; ++i) out[i] = bf16::to_f32(src16[i]);
       } else if (sc.src_dtype == Dtype::f16) {
-        const auto* src16 = reinterpret_cast<const std::uint16_t*>(tmp.data());
+        const auto* src16 = reinterpret_cast<const std::uint16_t*>(tmp);
         for (std::size_t i = 0; i < n; ++i) out[i] = seppia::f16_to_f32(src16[i]);
       } else if (sc.src_dtype == Dtype::f32) {
-        std::memcpy(out, tmp.data(), sc.dst_bytes);
+        std::memcpy(out, tmp, sc.dst_bytes);
       } else {
         throw std::runtime_error("magi2 weights: unsupported cast_to_f32 source dtype");
       }
@@ -353,18 +360,18 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst, PinnedUploade
     }
 
     case CopyOp::cast_to_bf16: {
-      std::vector<std::byte> tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp.data(), tmp.size(), io);
+      std::byte* tmp = acquire_tmp(sc.src_bytes);
+      read_slice_bytes(sc, tmp, sc.src_bytes, io);
       auto* out = reinterpret_cast<std::uint16_t*>(dst);
       const std::size_t n = sc.dst_bytes / sizeof(std::uint16_t);
       if (sc.src_dtype == Dtype::f32) {
-        const auto* src32 = reinterpret_cast<const float*>(tmp.data());
+        const auto* src32 = reinterpret_cast<const float*>(tmp);
         for (std::size_t i = 0; i < n; ++i) out[i] = bf16::from_f32(src32[i]);
       } else if (sc.src_dtype == Dtype::f16) {
-        const auto* src16 = reinterpret_cast<const std::uint16_t*>(tmp.data());
+        const auto* src16 = reinterpret_cast<const std::uint16_t*>(tmp);
         for (std::size_t i = 0; i < n; ++i) out[i] = bf16::from_f32(seppia::f16_to_f32(src16[i]));
       } else if (sc.src_dtype == Dtype::bf16) {
-        std::memcpy(out, tmp.data(), sc.dst_bytes);
+        std::memcpy(out, tmp, sc.dst_bytes);
       } else {
         throw std::runtime_error("magi2 weights: unsupported cast_to_bf16 source dtype");
       }
@@ -382,35 +389,35 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst, PinnedUploade
     }
 
     case CopyOp::nvfp4_comfy_scales: {
-      std::vector<std::uint8_t> tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp.data(), tmp.size(), io);
+      auto* tmp = reinterpret_cast<std::uint8_t*>(acquire_tmp(sc.src_bytes));
+      read_slice_bytes(sc, tmp, sc.src_bytes, io);
       auto* out = reinterpret_cast<std::uint8_t*>(dst);
       const int scale_cols = sc.cols / 16;
       const std::size_t plane_bytes = static_cast<std::size_t>(sc.rows) * static_cast<std::size_t>(scale_cols);
       TELA_CHECK(plane_bytes > 0 && (sc.dst_bytes % plane_bytes) == 0, "magi2 weights: NVFP4 scale plane mismatch");
       const std::size_t planes = sc.dst_bytes / plane_bytes;
       for (std::size_t p = 0; p < planes; ++p) {
-        unswizzle_nvfp4_scales_128x4(tmp.data() + p * plane_bytes, out + p * plane_bytes, sc.rows, scale_cols);
+        unswizzle_nvfp4_scales_128x4(tmp + p * plane_bytes, out + p * plane_bytes, sc.rows, scale_cols);
       }
       break;
     }
 
     case CopyOp::exl3_moe_strips: {
-      std::vector<std::byte> tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp.data(), tmp.size(), io);
-      repack_exl3_moe_strips_host(tmp.data(), dst, sc.planes, sc.rows, sc.cols, sc.exl3_bits);
+      std::byte* tmp = acquire_tmp(sc.src_bytes);
+      read_slice_bytes(sc, tmp, sc.src_bytes, io);
+      repack_exl3_moe_strips_host(tmp, dst, sc.planes, sc.rows, sc.cols, sc.exl3_bits);
       break;
     }
 
     case CopyOp::exl3_dup_gate_up_suh: {
-      std::vector<std::byte> tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp.data(), tmp.size(), io);
+      std::byte* tmp = acquire_tmp(sc.src_bytes);
+      read_slice_bytes(sc, tmp, sc.src_bytes, io);
       const std::size_t row_bytes = checked::mul(static_cast<std::size_t>(sc.cols), sizeof(std::uint16_t));
       TELA_CHECK(checked::mul(static_cast<std::size_t>(sc.planes), row_bytes) == sc.src_bytes &&
                      checked::mul(sc.src_bytes, std::size_t(2)) == sc.dst_bytes,
                  "magi2 weights: EXL3 gate_up suh size mismatch");
       for (int e = 0; e < sc.planes; ++e) {
-        const std::byte* src_row = tmp.data() + static_cast<std::size_t>(e) * row_bytes;
+        const std::byte* src_row = tmp + static_cast<std::size_t>(e) * row_bytes;
         std::byte* dst_pair = dst + static_cast<std::size_t>(e) * 2u * row_bytes;
         std::memcpy(dst_pair, src_row, row_bytes);
         std::memcpy(dst_pair + row_bytes, src_row, row_bytes);
@@ -419,14 +426,14 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst, PinnedUploade
     }
 
     case CopyOp::exl3_broadcast_suh: {
-      std::vector<std::byte> tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp.data(), tmp.size(), io);
+      std::byte* tmp = acquire_tmp(sc.src_bytes);
+      read_slice_bytes(sc, tmp, sc.src_bytes, io);
       const std::size_t row_bytes = checked::mul(static_cast<std::size_t>(sc.cols), sizeof(std::uint16_t));
       TELA_CHECK(row_bytes == sc.src_bytes &&
                      checked::mul(static_cast<std::size_t>(sc.planes), row_bytes) == sc.dst_bytes,
                  "magi2 weights: EXL3 broadcast suh size mismatch");
       for (int e = 0; e < sc.planes; ++e) {
-        std::memcpy(dst + static_cast<std::size_t>(e) * row_bytes, tmp.data(), row_bytes);
+        std::memcpy(dst + static_cast<std::size_t>(e) * row_bytes, tmp, row_bytes);
       }
       break;
     }
@@ -1748,7 +1755,8 @@ std::size_t tier2_stream_pin_reserve(const core::TierPlan& plan, const std::vect
 }
 
 void fill_tier1_slab_pieces(std::span<const int> slab_piece_ids, const core::TierPlan& plan,
-                            const std::vector<PiecePlan>& pieces, std::byte* slab_base, PinnedUploader& io) {
+                            const std::vector<PiecePlan>& pieces, std::byte* slab_base, PinnedUploader& io,
+                            std::vector<std::byte>& slice_scratch) {
   std::vector<HostCopy> raw_copies;
   for (int pid : slab_piece_ids) {
     const PiecePlan& pp = pieces[static_cast<std::size_t>(pid)];
@@ -1770,7 +1778,7 @@ void fill_tier1_slab_pieces(std::span<const int> slab_piece_ids, const core::Tie
     for (const SliceCopy& sc : pp.slices) {
       if (sc.dst_bytes == 0) continue;
       if (sc.op == CopyOp::raw && sc.interleave_inter == 0) continue;
-      execute_slice_copy(sc, piece_dst, &io);
+      execute_slice_copy(sc, piece_dst, &io, &slice_scratch);
     }
   }
 }
@@ -1955,6 +1963,7 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
     if (!raw_vram_copies.empty()) load_up->upload_batch(raw_vram_copies, stream, true);
 
     std::vector<std::byte> conv_buf;
+    std::vector<std::byte> slice_scratch;
     for (const auto& [pid, off] : vram_piece_ids) {
       for (const SliceCopy& sc : pieces[static_cast<std::size_t>(pid)].slices) {
         if (sc.dst_bytes == 0) continue;
@@ -1962,7 +1971,7 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
         if (conv_buf.size() < sc.dst_bytes) conv_buf.resize(sc.dst_bytes);
         SliceCopy local = sc;
         local.dst_offset = 0;
-        execute_slice_copy(local, conv_buf.data(), load_up);
+        execute_slice_copy(local, conv_buf.data(), load_up, &slice_scratch);
         load_up->upload(vram_base + off + sc.dst_offset, conv_buf.data(), sc.dst_bytes, stream);
       }
     }
@@ -1996,7 +2005,8 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
       } else {
         std::byte* base = slab->data();
         tier1_slabs_.push_back(std::move(slab));
-        fill_tier1_slab_pieces(slab_pieces[0], plan_, pieces, base, *load_up);
+        std::vector<std::byte> slice_scratch;
+        fill_tier1_slab_pieces(slab_pieces[0], plan_, pieces, base, *load_up, slice_scratch);
       }
     } else {
       struct FillJob {
@@ -2011,6 +2021,7 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
       std::exception_ptr worker_err;
 
       std::thread fill_worker([&] {
+        std::vector<std::byte> slice_scratch;
         for (;;) {
           FillJob job{};
           {
@@ -2022,7 +2033,7 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
           }
           if (worker_failed.load(std::memory_order_acquire)) continue;
           try {
-            fill_tier1_slab_pieces(slab_pieces[job.slab_idx], plan_, pieces, job.base, *load_up);
+            fill_tier1_slab_pieces(slab_pieces[job.slab_idx], plan_, pieces, job.base, *load_up, slice_scratch);
           } catch (...) {
             std::lock_guard<std::mutex> lock(q_mu);
             if (!worker_err) worker_err = std::current_exception();

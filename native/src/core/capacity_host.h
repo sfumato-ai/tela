@@ -104,11 +104,14 @@ os::HostBudget build_live_host_budget(const os::HostCapacity& cap, const admissi
                                       std::size_t already_pinned_bytes, std::size_t process_rss_bytes,
                                       bool allow_pin,
                                       std::optional<std::size_t> dxgi_non_local_budget_bytes = std::nullopt,
-                                      bool is_windows = os::k_is_windows) noexcept;
+                                      bool is_windows = os::k_is_windows,
+                                      std::optional<bool> is_wddm_host = std::nullopt) noexcept;
 void sync_ram_budget_state() noexcept;
 
-admission::Ledger::Grant reserve_host_ram(std::size_t bytes);
-admission::Ledger::Grant reserve_host_pin(std::size_t span_bytes, std::size_t headroom_bytes);
+admission::Ledger::Grant reserve_host_ram(std::size_t bytes,
+                                          std::optional<std::size_t> min_headroom_bytes = std::nullopt);
+admission::Ledger::Grant reserve_host_pin(std::size_t span_bytes, std::size_t headroom_bytes,
+                                          std::size_t unfaulted_bytes = 0);
 admission::Ledger::Grant reserve_disk(const std::filesystem::path& dir, std::size_t bytes);
 
 }  // namespace tela::cuda

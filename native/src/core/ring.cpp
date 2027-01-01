@@ -99,14 +99,35 @@ std::size_t subtract_range_inplace(std::vector<std::pair<std::size_t, std::size_
   return removed;
 }
 
+void fault_host_pages(std::byte* data, std::size_t mapped_bytes) noexcept {
+  const std::size_t page = os::page_size_bytes();
+  for (std::size_t off = 0; off < mapped_bytes; off += page) {
+    data[off] = std::byte{};
+  }
+}
+
 }
 
 Pinned::Pinned(std::size_t bytes, UnpinnedTag) {
   size_ = align_page_checked(bytes);
   committed_ranges_.reserve(1);
-  auto alloc = [&] { data_ = static_cast<std::byte*>(size_ >= k_huge_bytes ? os::alloc_host_huge(size_) : os::alloc_host(size_)); };
-  try { admission::Ledger::Grant g = cuda::reserve_host_ram(size_); g.back(alloc); commit_grant_ = std::move(g); }
-  catch (const admission::Exhausted&) { alloc(); }
+  faulted_ranges_.reserve(1);
+  cuda::refresh_host_memory();
+  admission::Ledger::Grant grant = cuda::reserve_host_ram(size_);
+  grant.back([&] {
+    data_ = static_cast<std::byte*>(size_ >= k_huge_bytes ? os::alloc_host_huge(size_) : os::alloc_host(size_));
+  });
+  commit_grant_ = std::move(grant);
+  committed_ranges_.emplace_back(0, size_);
+}
+
+Pinned::Pinned(std::size_t mapped_bytes, admission::Ledger::Grant grant) : size_(mapped_bytes) {
+  committed_ranges_.reserve(1);
+  faulted_ranges_.reserve(1);
+  grant.back([&] {
+    data_ = static_cast<std::byte*>(size_ >= k_huge_bytes ? os::alloc_host_huge(size_) : os::alloc_host(size_));
+  });
+  commit_grant_ = std::move(grant);
   committed_ranges_.emplace_back(0, size_);
 }
 
@@ -120,7 +141,36 @@ Pinned::Pinned(std::size_t bytes, ReservedTag) : is_reserved_(true) {
 }
 
 std::unique_ptr<Pinned> Pinned::unpinned(std::size_t bytes) {
-  return std::unique_ptr<Pinned>(new Pinned(bytes, UnpinnedTag{}));
+  std::unique_ptr<Pinned> buf(new Pinned(bytes, UnpinnedTag{}));
+  fault_host_pages(buf->data_, buf->size_);
+  merge_range_inplace(buf->faulted_ranges_, 0, buf->size_);
+  return buf;
+}
+
+std::unique_ptr<Pinned> Pinned::try_unpinned(std::size_t bytes, std::size_t headroom_bytes) noexcept {
+  try {
+    const std::size_t mapped = align_page_checked(bytes);
+    admission::Ledger::Grant grant = cuda::reserve_host_ram(mapped, std::optional<std::size_t>{headroom_bytes});
+    std::unique_ptr<Pinned> buf(new Pinned(mapped, std::move(grant)));
+    fault_host_pages(buf->data_, buf->size_);
+    merge_range_inplace(buf->faulted_ranges_, 0, buf->size_);
+    return buf;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+std::unique_ptr<Pinned> Pinned::try_pin_only(std::size_t bytes, std::size_t headroom_bytes,
+                                             const char* perf_key) noexcept {
+  if (bytes == 0) return nullptr;
+  try {
+    std::unique_ptr<Pinned> buf = Pinned::reserved(bytes);
+    if (buf->pin(0, buf->size(), headroom_bytes, perf_key)) return buf;
+  } catch (const admission::Exhausted& e) {
+    note_pin_exhausted(perf_key, e);
+  } catch (...) {
+  }
+  return nullptr;
 }
 
 std::unique_ptr<Pinned> Pinned::reserved(std::size_t bytes) {
@@ -130,8 +180,24 @@ std::unique_ptr<Pinned> Pinned::reserved(std::size_t bytes) {
 std::size_t Pinned::total_pinned_bytes() noexcept { return os::currently_pinned_bytes(); }
 
 Pinned::Pinned(std::size_t bytes, std::size_t headroom_bytes, const char* perf_key)
-    : Pinned(bytes, UnpinnedTag{}) {
-  (void)pin(0, size_, headroom_bytes, perf_key);
+    : Pinned(align_page_checked(bytes),
+             cuda::reserve_host_ram(align_page_checked(bytes), std::optional<std::size_t>{headroom_bytes})) {
+  if (!pin(0, size_, headroom_bytes, perf_key)) {
+    fault_host_pages(data_, size_);
+    merge_range_inplace(faulted_ranges_, 0, size_);
+  }
+}
+
+std::unique_ptr<Pinned> try_pin(std::size_t bytes, std::size_t headroom_bytes, const char* perf_key) noexcept {
+  if (bytes == 0) return nullptr;
+  try {
+    return std::make_unique<Pinned>(bytes, headroom_bytes, perf_key);
+  } catch (const admission::Exhausted& e) {
+    note_pin_exhausted(perf_key, e);
+    return nullptr;
+  } catch (...) {
+    return nullptr;
+  }
 }
 
 void Pinned::commit(std::size_t offset_bytes, std::size_t bytes) {
@@ -161,7 +227,11 @@ void Pinned::decommit(std::size_t offset_bytes, std::size_t bytes) noexcept {
     if (lo >= hi) return;
     bool split_oom = false;
     const std::size_t freed = subtract_range_inplace(committed_ranges_, lo, hi, split_oom);
-    if (!split_oom) commit_grant_.teardown_bytes(freed, [&] { os::decommit_host(data_, lo, hi - lo); });
+    if (!split_oom) {
+      bool fault_split_oom = false;
+      (void)subtract_range_inplace(faulted_ranges_, lo, hi, fault_split_oom);
+      commit_grant_.teardown_bytes(freed, [&] { os::decommit_host(data_, lo, hi - lo); });
+    }
   };
   if (!is_pinned_ || !pinned_base_ || pinned_bytes_ == 0) {
     decommit_span(begin, end);
@@ -193,6 +263,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
       (!want_direct_slices || !pinned_slices_.empty()))
     return true;
 
+  const std::size_t unfaulted_bytes = uncovered_bytes(faulted_ranges_, start, end);
   if (is_reserved_) {
     try { commit(start, span); }
     catch (const admission::Exhausted& e) { note_pin_exhausted(perf_key, e); return false; }
@@ -209,7 +280,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
   if (had_pin) {
     const std::size_t delta = span > old_bytes ? span - old_bytes : 0;
     try {
-      const admission::Ledger::Grant pre_check = cuda::reserve_host_pin(delta, headroom_bytes);
+      const admission::Ledger::Grant pre_check = cuda::reserve_host_pin(delta, headroom_bytes, unfaulted_bytes);
       (void)pre_check;
     } catch (const admission::Exhausted& e) {
       note_pin_exhausted(perf_key, e);
@@ -247,12 +318,13 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
 
   unpin();
   admission::Ledger::Grant pin_grant;
-  try { pin_grant = cuda::reserve_host_pin(span, headroom_bytes); }
+  try { pin_grant = cuda::reserve_host_pin(span, headroom_bytes, unfaulted_bytes); }
   catch (const admission::Exhausted& e) {
     note_pin_exhausted(perf_key, e);
     rollback_old();
     return false;
   }
+  faulted_ranges_.reserve(faulted_ranges_.size() + 2);
   std::vector<cuda::PinSlice> new_slices;
   try {
     pin_grant.back([&] { register_host_range(data_ + start, span, new_slices, slice_bytes); });
@@ -264,6 +336,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
   pin_grant_ = std::move(pin_grant);
   pinned_slices_ = std::move(new_slices);
   pinned_base_ = data_ + start; pinned_bytes_ = span; is_pinned_ = true;
+  merge_range_inplace(faulted_ranges_, start, end);
   return true;
 }
 

@@ -261,7 +261,11 @@ class PinnedUploader {
   bool init_failed_ = false;
   bool unpinned_noted_ = false;
   bool ra_pageable_logged_ = false;
+  bool ra_pin_failed_ = false;
+  bool ra_pageable_failed_ = false;
   PinRetryState last_fail_{};
+  PinRetryState ra_last_pin_fail_{};
+  PinRetryState ra_last_pageable_fail_{};
   std::atomic<bool> ready_{false};
   std::unique_ptr<Pinned> host_bounce_;
   std::size_t host_bounce_payload_bytes_ = 0;

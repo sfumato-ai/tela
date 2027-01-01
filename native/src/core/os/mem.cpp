@@ -825,7 +825,7 @@ HostCapacity finalize_host_capacity(HostMemInfo info, const CgroupMemCap& cg, st
   } else {
     host.pin_limit_bytes = pin_base == 0 ? 0 : host_pin_limit_for_total(pin_base, wddm_host);
   }
-  host.pin_headroom_bytes = host_reserve_bytes(eff_tot);
+  host.pin_headroom_bytes = pin_headroom_bytes(eff_tot, 0, wddm_host);
   host.memory = info;
   return host;
 }
@@ -943,7 +943,9 @@ CgroupMemCap read_cgroup_v1_mem_at(const fs::path& proc_cgroup_path, const fs::p
 
 }
 
-std::size_t host_pin_headroom_bytes() noexcept { return host_capacity().pin_headroom_bytes; }
+bool has_host_pin_limit_override() noexcept { return parse_env_mb_bytes("TELA_HOST_PIN_LIMIT_MB").has_value(); }
+
+std::size_t host_pin_headroom_bytes() noexcept { return read_host_capacity(false).pin_headroom_bytes; }
 
 std::optional<std::size_t> windows_dxgi_non_local_budget_bytes(const std::array<char, 8>& luid,
                                                                std::uint32_t node_mask) noexcept {

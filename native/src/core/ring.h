@@ -73,6 +73,9 @@ class Pinned {
   Pinned& operator=(const Pinned&) = delete;
 
   static std::unique_ptr<Pinned> unpinned(std::size_t bytes);
+  static std::unique_ptr<Pinned> try_unpinned(std::size_t bytes, std::size_t headroom_bytes = 0) noexcept;
+  static std::unique_ptr<Pinned> try_pin_only(std::size_t bytes, std::size_t headroom_bytes = 0,
+                                              const char* perf_key = nullptr) noexcept;
   static std::unique_ptr<Pinned> reserved(std::size_t bytes);
   static std::size_t total_pinned_bytes() noexcept;
 
@@ -98,6 +101,7 @@ class Pinned {
   struct UnpinnedTag {};
   struct ReservedTag {};
   Pinned(std::size_t bytes, UnpinnedTag);
+  Pinned(std::size_t mapped_bytes, admission::Ledger::Grant grant);
   Pinned(std::size_t bytes, ReservedTag);
 
   std::byte* data_ = nullptr;
@@ -106,16 +110,15 @@ class Pinned {
   std::size_t pinned_bytes_ = 0;
   std::vector<cuda::PinSlice> pinned_slices_;
   std::vector<std::pair<std::size_t, std::size_t>> committed_ranges_;
+  std::vector<std::pair<std::size_t, std::size_t>> faulted_ranges_;
   admission::Ledger::Grant commit_grant_;
   admission::Ledger::Grant pin_grant_;
   bool is_pinned_ = false;
   bool is_reserved_ = false;
 };
 
-inline std::unique_ptr<Pinned> try_pin(std::size_t bytes, std::size_t headroom_bytes = 0,
-                                       const char* perf_key = "host_pin_pageable") {
-  return bytes > 0 ? std::make_unique<Pinned>(bytes, headroom_bytes, perf_key) : nullptr;
-}
+std::unique_ptr<Pinned> try_pin(std::size_t bytes, std::size_t headroom_bytes = 0,
+                                const char* perf_key = "host_pin_pageable") noexcept;
 
 struct RingPostUpload {
   virtual ~RingPostUpload() = default;

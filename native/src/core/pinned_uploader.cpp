@@ -159,7 +159,7 @@ bool PinnedUploader::ensure_gpu() {
     bool ok = true;
     try {
       for (int i = 0; i < opt.slots; ++i) {
-        buf_[static_cast<std::size_t>(i)] = try_pin(alloc_bytes, headroom_bytes);
+        buf_[static_cast<std::size_t>(i)] = Pinned::try_pin_only(alloc_bytes, headroom_bytes, "host_pin_pageable");
         if (!buf_[static_cast<std::size_t>(i)] || !buf_[static_cast<std::size_t>(i)]->is_pinned()) {
           ok = false;
           break;
@@ -952,14 +952,41 @@ void PinnedUploader::start_readahead(const Pieces& pieces) {
     const std::size_t used = ram->account.owned_bytes + ram->account.pending_owned_bytes;
     ram_cap_rem = vram::sat_add(vram::sat_sub(*ram->account.cap_bytes, used), cur_ra_bytes);
   }
+  const std::size_t alloc_bytes = align_slot_bytes(max_buf_bytes);
+  const std::size_t min_ra_pin_bytes = checked::mul(std::size_t{2}, alloc_bytes);
+  const auto capture_retry_state = [&]() noexcept {
+    return PinRetryState{
+        os::currently_pinned_bytes(),
+        current_ram_owned_bytes(),
+        os::host_ram_budget_bytes(),
+        os::host_capacity().pin_limit_bytes,
+    };
+  };
+  const PinRetryState ra_cur{
+      os::currently_pinned_bytes(),
+      current_ram_owned_bytes(),
+      os::host_ram_budget_bytes(),
+      cap.pin_limit_bytes,
+  };
   const std::size_t eff_avail_ram = vram::sat_add(avail_ram_bytes, cur_ra_bytes);
-  const int pageable_target = plan_ra_slots(max_buf_bytes, plan.size(), eff_avail_ram, cap.pin_headroom_bytes,
-                                            ram_cap_rem);
+  const int raw_pageable_target =
+      plan_ra_slots(max_buf_bytes, plan.size(), eff_avail_ram, cap.pin_headroom_bytes, ram_cap_rem);
+  const bool have_usable_slots = cur_slot_count >= 2u && cur_slot_cap >= alloc_bytes;
+  int pageable_target = raw_pageable_target;
+  if (ra_pageable_failed_ && !should_retry_pin(ra_cur, ra_last_pageable_fail_, min_ra_pin_bytes)) {
+    pageable_target = (!cur_pinned && have_usable_slots)
+                          ? std::min(raw_pageable_target, static_cast<int>(cur_slot_count))
+                          : 0;
+  }
   int pinned_target = 0;
-  if (ready_.load(std::memory_order_acquire) && hb.allow_pin && pageable_target >= 2) {
-    const std::size_t pin_avail = vram::sat_add(hb.pin_free_bytes, cur_ra_pin_bytes);
-    const int by_pin = plan_ra_slots(max_buf_bytes, plan.size(), pin_avail, 0u);
-    pinned_target = std::min(pageable_target, by_pin);
+  if (ready_.load(std::memory_order_acquire) && hb.allow_pin && raw_pageable_target >= 2) {
+    const bool pin_retry_ok = !ra_pin_failed_ || should_retry_pin(ra_cur, ra_last_pin_fail_, min_ra_pin_bytes);
+    if (pin_retry_ok || (cur_pinned && have_usable_slots)) {
+      const std::size_t pin_avail = vram::sat_add(hb.pin_free_bytes, cur_ra_pin_bytes);
+      const int by_pin = plan_ra_slots(max_buf_bytes, plan.size(), pin_avail, 0u);
+      pinned_target = std::min(raw_pageable_target, by_pin);
+      if (!pin_retry_ok) pinned_target = std::min(pinned_target, static_cast<int>(cur_slot_count));
+    }
   }
 
   bool want_pinned = (pinned_target >= 2);
@@ -972,19 +999,18 @@ void PinnedUploader::start_readahead(const Pieces& pieces) {
   auto make_slot = [&](bool pinned, std::size_t bytes) -> ReadaheadSlot {
     ReadaheadSlot slot{};
     if (pinned) {
-      slot.buf = try_pin(bytes, cap.pin_headroom_bytes);
+      slot.buf = Pinned::try_pin_only(bytes, cap.pin_headroom_bytes, "host_pin_pageable");
       if (!slot.buf || !slot.buf->is_pinned()) {
         slot.buf.reset();
         return slot;
       }
       slot.dma_done = gpu::Event::create(cudaEventDisableTiming);
     } else {
-      slot.buf = Pinned::unpinned(bytes);
+      slot.buf = Pinned::try_unpinned(bytes, cap.pin_headroom_bytes);
     }
     return slot;
   };
 
-  const std::size_t alloc_bytes = align_slot_bytes(max_buf_bytes);
   const std::size_t target_n = static_cast<std::size_t>(target_slots);
   auto recompute_ra_pinned = [this]() noexcept {
     std::size_t bytes = 0;
@@ -1000,32 +1026,57 @@ void PinnedUploader::start_readahead(const Pieces& pieces) {
     clear_ra_slots_locked();
     std::vector<ReadaheadSlot> fresh;
     fresh.reserve(target_n);
+    bool alloc_short = false;
     try {
       for (std::size_t i = 0; i < target_n; ++i) {
         ReadaheadSlot slot = make_slot(want_pinned, alloc_bytes);
-        if (!slot.buf) break;
+        if (!slot.buf) {
+          alloc_short = true;
+          break;
+        }
         fresh.push_back(std::move(slot));
       }
     } catch (...) {
+      alloc_short = true;
+    }
+    if (want_pinned && alloc_short) {
+      ra_pin_failed_ = true;
+      ra_last_pin_fail_ = capture_retry_state();
     }
     if (want_pinned && fresh.size() < 2u) {
       destroy_ra_slots(fresh);
       want_pinned = false;
       target_slots = pageable_target;
       if (target_slots < 2) return;
+      alloc_short = false;
       fresh.reserve(static_cast<std::size_t>(target_slots));
       try {
         for (int i = 0; i < target_slots; ++i) {
           ReadaheadSlot slot = make_slot(false, alloc_bytes);
-          if (!slot.buf) break;
+          if (!slot.buf) {
+            alloc_short = true;
+            break;
+          }
           fresh.push_back(std::move(slot));
         }
       } catch (...) {
+        alloc_short = true;
       }
+    }
+    if (!want_pinned && alloc_short) {
+      ra_pageable_failed_ = true;
+      ra_last_pageable_fail_ = capture_retry_state();
     }
     if (fresh.size() < 2u) {
       destroy_ra_slots(fresh);
       return;
+    }
+    if (want_pinned && !alloc_short) {
+      ra_pin_failed_ = false;
+      ra_last_pin_fail_ = {};
+    } else if (!want_pinned && !alloc_short) {
+      ra_pageable_failed_ = false;
+      ra_last_pageable_fail_ = {};
     }
     {
       std::lock_guard<std::mutex> lock(ra_mu_);
@@ -1039,13 +1090,35 @@ void PinnedUploader::start_readahead(const Pieces& pieces) {
   } else if (cur_slot_count < target_n) {
     std::vector<ReadaheadSlot> extra;
     extra.reserve(target_n - cur_slot_count);
+    bool grow_short = false;
     try {
       for (std::size_t i = cur_slot_count; i < target_n; ++i) {
         ReadaheadSlot slot = make_slot(cur_pinned, cur_slot_cap);
-        if (!slot.buf) break;
+        if (!slot.buf) {
+          grow_short = true;
+          break;
+        }
         extra.push_back(std::move(slot));
       }
     } catch (...) {
+      grow_short = true;
+    }
+    if (grow_short) {
+      if (cur_pinned) {
+        ra_pin_failed_ = true;
+        ra_last_pin_fail_ = capture_retry_state();
+      } else {
+        ra_pageable_failed_ = true;
+        ra_last_pageable_fail_ = capture_retry_state();
+      }
+    } else {
+      if (cur_pinned) {
+        ra_pin_failed_ = false;
+        ra_last_pin_fail_ = {};
+      } else {
+        ra_pageable_failed_ = false;
+        ra_last_pageable_fail_ = {};
+      }
     }
     {
       std::lock_guard<std::mutex> lock(ra_mu_);
@@ -1381,7 +1454,11 @@ void PinnedUploader::release_gpu_locked() noexcept {
   init_failed_ = false;
   unpinned_noted_ = false;
   ra_pageable_logged_ = false;
+  ra_pin_failed_ = false;
+  ra_pageable_failed_ = false;
   last_fail_ = {};
+  ra_last_pin_fail_ = {};
+  ra_last_pageable_fail_ = {};
 }
 
 void PinnedUploader::release_gpu() noexcept {

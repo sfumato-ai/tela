@@ -4,6 +4,7 @@
 #include "core/heap.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/tier_plan.h"
 
@@ -37,20 +38,28 @@ void test_host_budget_matrix_8_to_128_gib() {
     const std::size_t wsl_pin = os::host_pin_free_bytes(mem, 0, std::nullopt, false, true);
     const std::size_t win_pin = os::host_pin_free_bytes(mem, 0, std::nullopt, true, false);
     const std::size_t wddm_reserve = std::clamp(total / 16, std::size_t(1) * GiB, std::size_t(2) * GiB);
-    require(linux_pin == std::min((total / 8) * 7, total - reserve), "Linux pin limit = min(87.5%, total - reserve)");
-    require(wsl_pin == total / 2 - wddm_reserve, "WSL2 pin limit = 50% total - OS pool reserve");
+    const std::size_t linux_static = std::min((total / 4) * 3 + ((total % 4) * 3) / 4, total - 4 * GiB);
+    const std::size_t linux_headroom = os::pin_headroom_bytes(total, 0, false);
+    const std::size_t wddm_headroom = os::pin_headroom_bytes(total, 0, true);
+    require(linux_pin == std::min(linux_static, avail - linux_headroom),
+            "Linux pin limit = min(3/4 total, total - 4 GiB, avail - pin_headroom)");
+    require(wsl_pin == std::min(total / 2 - wddm_reserve, avail - wddm_headroom),
+            "WSL2 pin limit = min(50% total - OS pool reserve, avail - wddm_pin_headroom)");
     require(win_pin <= wsl_pin && win_pin > 0, "Windows pin limit <= WSL2 pool-reserved limit with commit guard");
   }
   std::size_t prev_wddm = 0;
   std::size_t prev_linux = 0;
-  for (std::size_t mb = 512; mb <= 16384; mb += 256) {
+  for (std::size_t mb = 8192; mb <= 16384; mb += 256) {
     const std::size_t lim = os::host_pin_limit_for_total(mb * MiB, true);
-    require(lim >= prev_wddm, "WDDM host_pin_limit_for_total is monotonic non-decreasing across 512 MiB..16 GiB");
+    require(lim >= prev_wddm, "WDDM host_pin_limit_for_total is monotonic non-decreasing across 8..16 GiB");
     prev_wddm = lim;
     const std::size_t llim = os::host_pin_limit_for_total(mb * MiB, false);
-    require(llim >= prev_linux, "Linux host_pin_limit_for_total is monotonic non-decreasing across 512 MiB..16 GiB");
+    require(llim >= prev_linux, "Linux host_pin_limit_for_total is monotonic non-decreasing across 8..16 GiB");
     prev_linux = llim;
   }
+  require(os::host_pin_limit_for_total(4 * GiB, false) == 2 * GiB, "4 GiB Linux pin cap = 2 GiB");
+  require(os::host_pin_limit_for_total(8 * GiB, false) == 4 * GiB, "8 GiB Linux pin cap = 4 GiB");
+  require(os::host_pin_limit_for_total(8 * GiB, true) == 3 * GiB, "8 GiB WDDM pin cap = 3 GiB");
 }
 
 void test_ram_budget_never_mutates_total_or_inflates_reserve() {
@@ -274,9 +283,13 @@ void test_windows_reclaimable_ws_live_pin_parity() {
   }
 
   // DXGI non-local budget, cgroup cap, --ram-budget, and zero pin limit.
-  const os::HostBudget dxgi_hb =
+  const os::HostBudget dxgi_tight_hb =
+      tela::cuda::build_live_host_budget(win_cap, &live_ledger, 0, 512 * MiB, true, 1 * GiB, true);
+  require(dxgi_tight_hb.pin_free_bytes == 1 * GiB, "live_hb honors DXGI non-local segment budget when tighter");
+  const os::HostBudget dxgi_over_avail_hb =
       tela::cuda::build_live_host_budget(win_cap, &live_ledger, 0, 512 * MiB, true, 3 * GiB, true);
-  require(dxgi_hb.pin_free_bytes == 3 * GiB, "live_hb honors DXGI non-local segment budget");
+  require(dxgi_over_avail_hb.pin_free_bytes == expected_pin_fit,
+          "live_hb clamps DXGI pin budget to live available RAM above reserve");
 
   os::HostCapacity capped_cap = win_cap;
   capped_cap.cgroup_available_bytes = 5 * GiB;
@@ -293,6 +306,198 @@ void test_windows_reclaimable_ws_live_pin_parity() {
           "live_hb disables pinning when pin_limit_bytes == 0");
 }
 
+void test_linux_62gib_desktop_pin_clamp_and_magi2_tier1_plan() {
+  using namespace tela::admission;
+  check::EnvGuard pin_env("TELA_HOST_PIN_LIMIT_MB");
+  os::unset_env("TELA_HOST_PIN_LIMIT_MB");
+  constexpr std::size_t k_total = 62 * GiB;
+  constexpr std::size_t k_pin_headroom = os::pin_headroom_bytes(k_total, 0, false);  // 2 GiB
+  constexpr std::size_t k_pin_limit = os::host_pin_limit_for_total(k_total, false);  // 46.5 GiB
+  require(k_pin_headroom == 2 * GiB, "62 GiB Linux pin_headroom = 2 GiB");
+  require(k_pin_limit == (k_total / 4) * 3 + ((k_total % 4) * 3) / 4, "62 GiB Linux static pin cap = 46.5 GiB");
+
+  const os::HostCapacity cap_12g_used{
+      .memory = os::HostMemInfo{k_total, 50 * GiB, 50 * GiB, 0},
+      .cgroup_available_bytes = std::nullopt,
+      .budget_cap_bytes = 0,
+      .pin_limit_bytes = k_pin_limit,
+      .pin_headroom_bytes = k_pin_headroom,
+  };
+  const os::HostBudget hb_12g =
+      tela::cuda::build_live_host_budget(cap_12g_used, nullptr, 0, 2 * GiB, true, std::nullopt, false, false);
+  require(hb_12g.pin_free_bytes == k_pin_limit && hb_12g.pin_free_bytes <= 50 * GiB - k_pin_headroom,
+          "62 GiB desktop (50 GiB avail) caps live pin_free at 46.5 GiB");
+
+  os::HostCapacity cap_15g_used = cap_12g_used;
+  cap_15g_used.memory = os::HostMemInfo{k_total, 47 * GiB, 47 * GiB, 0};
+  const os::HostBudget hb_15g =
+      tela::cuda::build_live_host_budget(cap_15g_used, nullptr, 0, 2 * GiB, true, std::nullopt, false, false);
+  require(hb_15g.pin_free_bytes == 45 * GiB,
+          "62 GiB desktop (47 GiB avail) clamps live pin_free to avail - 2 GiB = 45 GiB");
+
+  os::HostCapacity cap_20g_used = cap_12g_used;
+  cap_20g_used.memory = os::HostMemInfo{k_total, 42 * GiB, 42 * GiB, 0};
+  const os::HostBudget hb_20g =
+      tela::cuda::build_live_host_budget(cap_20g_used, nullptr, 0, 2 * GiB, true, std::nullopt, false, false);
+  require(hb_20g.pin_free_bytes == 40 * GiB,
+          "62 GiB desktop (42 GiB avail) clamps live pin_free to avail - 2 GiB = 40 GiB");
+
+  {
+    const auto pin_obs = tela::cuda::observe_host_memory(Limit{{ResourceKind::pin, 0}, {}, true, false});
+    const os::HostCapacity live_cap = os::host_capacity();
+    if (pin_obs && live_cap.memory.total_bytes > 0) {
+      require(pin_obs->free_bytes == std::min(live_cap.pin_limit_bytes, live_cap.memory.total_bytes) &&
+                  pin_obs->cap_bytes == live_cap.pin_limit_bytes,
+              "observe_host_memory(k_pin) reports OS pin ceiling without double-counting MemAvailable");
+    }
+
+    constexpr std::size_t k_buf = 24 * GiB;
+    constexpr std::size_t k_avail_after_fault = 14 * GiB;
+    Ledger faulted_ledger({
+        Limit{{ResourceKind::ram, 0}, Account{.free_bytes = k_avail_after_fault, .cap_bytes = k_total}, true, false},
+        Limit{{ResourceKind::commit, 0}, Account{.free_bytes = k_avail_after_fault}, true, false},
+        Limit{{ResourceKind::pin, 0}, Account{.free_bytes = k_pin_limit, .cap_bytes = k_pin_limit}, true, false},
+    });
+    {
+      const std::array<Amount, 3> req_faulted{{{Resource{ResourceKind::ram, 0}, 0, k_pin_headroom},
+                                               {Resource{ResourceKind::commit, 0}, 0, k_pin_headroom},
+                                               {Resource{ResourceKind::pin, 0}, k_buf}}};
+      auto g = faulted_ledger.reserve(req_faulted);
+      g.back([] {});
+      g.release([] {});
+    }
+    {
+      bool unfaulted_rejected = false;
+      try {
+        const std::size_t unfaulted_floor = k_pin_headroom + k_buf;
+        const std::array<Amount, 3> req_unfaulted{{{Resource{ResourceKind::ram, 0}, 0, unfaulted_floor},
+                                                   {Resource{ResourceKind::commit, 0}, 0, unfaulted_floor},
+                                                   {Resource{ResourceKind::pin, 0}, k_buf}}};
+        auto g = faulted_ledger.reserve(req_unfaulted);
+        (void)g;
+      } catch (const Exhausted&) {
+        unfaulted_rejected = true;
+      }
+      require(unfaulted_rejected,
+              "unfaulted 24 GiB pin past MemAvailable - headroom rejected while already-faulted 24 GiB succeeds");
+    }
+  }
+
+  {
+    constexpr std::size_t k_slab = 2 * GiB;
+    Ledger slab_ledger({
+        Limit{{ResourceKind::ram, 0}, Account{.free_bytes = k_pin_headroom + (1536 * MiB), .cap_bytes = k_total}, true, false},
+        Limit{{ResourceKind::commit, 0}, Account{.free_bytes = k_pin_headroom + (1536 * MiB)}, true, false},
+        Limit{{ResourceKind::pin, 0}, Account{.free_bytes = k_pin_limit, .cap_bytes = k_pin_limit}, true, false},
+    });
+    const std::size_t phys_floor = k_pin_headroom + k_slab;
+    bool rejected = false;
+    try {
+      const std::array<Amount, 3> req{{{Resource{ResourceKind::ram, 0}, 0, phys_floor},
+                                       {Resource{ResourceKind::commit, 0}, 0, phys_floor},
+                                       {Resource{ResourceKind::pin, 0}, k_slab}}};
+      auto g = slab_ledger.reserve(req);
+      (void)g;
+    } catch (const Exhausted&) {
+      rejected = true;
+    }
+    require(rejected, "unfaulted 2 GiB slab pin denied when MemAvailable is only floor + 1.5 GiB");
+
+    const os::HostCapacity cur_cap = os::host_capacity();
+    if (cur_cap.memory.total_bytes > 0) {
+      bool live_rejected = false;
+      try {
+        auto g = tela::cuda::reserve_host_pin(4096, cur_cap.pin_headroom_bytes,
+                                              cur_cap.memory.effective_available_bytes() + 64 * MiB);
+        (void)g;
+      } catch (const Exhausted&) {
+        live_rejected = true;
+      }
+      require(live_rejected, "live reserve_host_pin denies unfaulted span exceeding MemAvailable - floor");
+    }
+  }
+
+  {
+    const os::HostCapacity cur_cap = os::host_capacity();
+    if (cur_cap.memory.total_bytes > 0) {
+      const std::size_t avail = cur_cap.memory.effective_available_bytes();
+      const std::size_t impossible_headroom = avail + 1 * GiB;
+      auto denied = tela::Pinned::try_unpinned(4 * MiB, impossible_headroom);
+      require(denied == nullptr, "Pinned::try_unpinned fails closed instead of bypassing the ledger");
+      auto ok_buf = tela::Pinned::try_unpinned(64 * 1024, 0);
+      require(ok_buf != nullptr && ok_buf->size() >= 64 * 1024, "Pinned::try_unpinned succeeds within headroom");
+
+      bool ctor_denied = false;
+      try {
+        tela::Pinned over_headroom(4 * MiB, impossible_headroom, nullptr);
+        (void)over_headroom;
+      } catch (const Exhausted&) {
+        ctor_denied = true;
+      }
+      require(ctor_denied, "Pinned(bytes, impossible_headroom) throws Exhausted before faulting pages");
+
+      auto no_throw_try = tela::try_pin(4 * MiB, impossible_headroom, nullptr);
+      require(no_throw_try == nullptr, "try_pin returns nullptr without throwing on Exhausted");
+
+      const std::size_t rss_before = os::process_private_rss_bytes();
+      auto zero_fault_pin = tela::Pinned::try_pin_only(8 * MiB, impossible_headroom, nullptr);
+      const std::size_t rss_after = os::process_private_rss_bytes();
+      require(zero_fault_pin == nullptr, "Pinned::try_pin_only returns nullptr on Exhausted");
+      require(rss_after <= rss_before + 1 * MiB, "Pinned::try_pin_only faults zero pages on failure");
+
+      if (avail > 64 * MiB) {
+        constexpr std::size_t k_span = 4 * MiB;
+        const std::size_t tight_headroom = avail - (2 * MiB);
+        auto slab = tela::Pinned::reserved(k_span);
+        slab->commit(0, k_span);
+        require(!slab->pin(0, k_span, tight_headroom, nullptr),
+                "reserved->commit->pin still charges unfaulted_bytes from faulted_ranges_");
+        require(!slab->pin(0, k_span, tight_headroom, nullptr),
+                "retry pin after failed pin still charges full unfaulted_bytes");
+      }
+
+      const os::ScopedRamBudget tight(64 * MiB);
+      bool unpinned_denied = false;
+      try {
+        auto over = tela::Pinned::unpinned(128 * MiB);
+        (void)over;
+      } catch (const Exhausted&) {
+        unpinned_denied = true;
+      }
+      require(unpinned_denied, "Pinned::unpinned fails closed on admission::Exhausted instead of bypassing ledger");
+    }
+    const std::size_t k_ra_slot = 400 * MiB;
+    require(tela::PinnedUploader::plan_ra_slots(k_ra_slot, 40, 4 * GiB + 500 * MiB, 4 * GiB) == 0,
+            "plan_ra_slots returns 0 when <2 slots fit above 4 GiB headroom");
+    const tela::PinnedUploader::PinRetryState fail_state{40 * GiB, 44 * GiB, 0, k_pin_limit};
+    const std::size_t min_ra_pin = 2 * k_ra_slot;
+    require(!tela::PinnedUploader::should_retry_pin(fail_state, fail_state, min_ra_pin),
+            "unchanged memory state suppresses per-step readahead pin thrash");
+    const tela::PinnedUploader::PinRetryState freed_state{40 * GiB - min_ra_pin, 44 * GiB - min_ra_pin, 0, k_pin_limit};
+    require(tela::PinnedUploader::should_retry_pin(freed_state, fail_state, min_ra_pin),
+            "freeing >=2 readahead slots allows clean re-probe");
+  }
+
+  std::vector<tela::core::PieceSpec> pieces(48, tela::core::PieceSpec{3600 * MiB, 0});
+  constexpr std::size_t k_vram_weights = 18 * GiB;
+  constexpr std::size_t k_runtime_reserve = 2 * GiB;
+  constexpr std::size_t k_stream_reserve = 2 * 3600 * MiB + 128 * MiB;
+  const tela::core::Tier1Budget t1 = tela::core::plan_tier1_budget(hb_12g, k_runtime_reserve, k_pin_headroom);
+  tela::core::TierPlanInput tin{};
+  tin.vram_budget_bytes = k_vram_weights;
+  tin.host_pin_budget_bytes = t1.host_pin_budget_bytes;
+  tin.staging_pin_reserve_bytes = k_stream_reserve;
+  tin.slab_max_bytes = 4 * GiB;
+  tin.max_slabs = 32;
+  tin.order = tela::core::PlacementOrder::interleaved;
+  const tela::core::TierPlan plan = tela::core::plan_tiers(pieces, tin);
+  require(plan.host_pinned_bytes <= 40 * GiB,
+          "62 GiB desktop + 170 GiB EXL3 Tier-1 planned bytes leave full OS+driver+stream headroom");
+  require(plan.host_pinned_bytes + k_stream_reserve + k_runtime_reserve <= k_pin_limit,
+          "Tier-1 + stream + runtime reserves never exceed 3/4 static pin ceiling");
+  require(plan.disk_count > 0, "excess pieces spill cleanly to Tier-2 NVMe");
+}
+
 }  // namespace
 
 int main() {
@@ -303,5 +508,6 @@ int main() {
     test_vmm_grow_step_wddm_settle_and_pin_slices();
     test_exhausted_avail_and_pin_ceiling_budget_cap();
     test_windows_reclaimable_ws_live_pin_parity();
+    test_linux_62gib_desktop_pin_clamp_and_magi2_tier1_plan();
   });
 }

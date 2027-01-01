@@ -290,9 +290,8 @@ void test_host_memory() {
           "host_pin_headroom_bytes positive and below budget cap");
 
   os::set_env("TELA_RAM_BUDGET", "10mb");
-  const bool wddm_host = os::is_wddm_host();
-  const std::size_t k_small_pin_limit = wddm_host ? (std::size_t(5) << 20) : ((std::size_t(10) << 20) / 4) * 3;
-  require(os::host_capacity().pin_limit_bytes == k_small_pin_limit, "small host pin limit scales continuously");
+  const std::size_t k_small_pin_limit = std::size_t(5) << 20;
+  require(os::host_capacity().pin_limit_bytes == k_small_pin_limit, "small host <= 4 GiB pin limit = total / 2");
   require(os::host_pin_headroom_bytes() == (std::size_t(10) << 20) / 4, "small host pin headroom scales to budget / 4");
 
   os::set_env("TELA_HOST_PIN_LIMIT_MB", "128");
@@ -704,11 +703,11 @@ void test_windows_pin_guardrails() {
   require(os::host_pin_free_bytes(win16_ok, 0, std::nullopt, true) == 7 * k_g,
           "16 GiB Windows normal capped by WDDM pool-reserved ceiling (8 GiB - 1 GiB = 7 GiB)");
   const os::HostMemInfo win16_tight_commit{16 * k_g, 10 * k_g, 6 * k_g, 0};
-  require(os::host_pin_free_bytes(win16_tight_commit, 0, std::nullopt, true) == 6 * k_g - k_commit_guard,
-          "16 GiB Windows with 6 GiB commit leaves 1792 MiB positive headroom");
-  const os::HostMemInfo win16_at_floor{16 * k_g, 10 * k_g, k_commit_guard, 0};
+  require(os::host_pin_free_bytes(win16_tight_commit, 0, std::nullopt, true) == 2 * k_g,
+          "16 GiB Windows with 6 GiB commit uses commit_headroom = min(4352 MiB, total/4) = 4 GiB -> 2 GiB");
+  const os::HostMemInfo win16_at_floor{16 * k_g, 10 * k_g, 4 * k_g, 0};
   require(os::host_pin_free_bytes(win16_at_floor, 0, std::nullopt, true) == 0,
-          "Windows commit at exact 4352 MiB floor returns 0");
+          "16 GiB Windows commit at exact 4 GiB floor returns 0");
   const os::HostMemInfo win16_exhausted{16 * k_g, 10 * k_g, 3 * k_g, 0};
   require(os::host_pin_free_bytes(win16_exhausted, 0, std::nullopt, true) == 0,
           "Windows commit below 4352 MiB floor saturates to 0");
@@ -768,17 +767,35 @@ void test_windows_pin_guardrails() {
   require(os::detail::windows_commit_available_bytes(k_max - 10, 100) == k_max,
           "windows_commit_available_bytes saturates cleanly at SIZE_MAX");
 
-  require(os::host_pin_free_bytes(win16_tight_commit, 0, std::nullopt, false) == 14 * k_g,
-          "Linux 16 GiB grants min((total/8)*7, total-reserve) = 14 GiB");
-  require(os::host_pin_free_bytes(win32_tight_commit, 0, std::nullopt, false) == 28 * k_g,
-          "Linux 32 GiB grants min((total/8)*7, total-reserve) = 28 GiB");
-  require(os::host_pin_free_bytes(win64_roomy, 10 * k_g, std::nullopt, false) == 46 * k_g,
-          "Linux 64 GiB grants 56 GiB - 10 GiB pinned = 46 GiB");
+  const os::HostMemInfo linux16{16 * k_g, 15 * k_g, 15 * k_g, 0};
+  require(os::host_pin_free_bytes(linux16, 0, std::nullopt, false) == 12 * k_g,
+          "Linux 16 GiB roomy grants 3/4 = 12 GiB");
+  require(os::host_pin_free_bytes(win16_tight_commit, 0, std::nullopt, false) == 5 * k_g,
+          "Linux 16 GiB with 6 GiB effective avail clamps pin_free to avail - 1 GiB pin_headroom = 5 GiB");
+  const os::HostMemInfo linux32{32 * k_g, 28 * k_g, 28 * k_g, 0};
+  require(os::host_pin_free_bytes(linux32, 0, std::nullopt, false) == 24 * k_g,
+          "Linux 32 GiB roomy grants 3/4 = 24 GiB");
+  require(os::host_pin_free_bytes(win32_tight_commit, 0, std::nullopt, false) == 6 * k_g,
+          "Linux 32 GiB with 8 GiB effective avail clamps pin_free to avail - 2 GiB pin_headroom = 6 GiB");
+  require(os::host_pin_free_bytes(win64_roomy, 10 * k_g, std::nullopt, false) == 38 * k_g,
+          "Linux 64 GiB grants 48 GiB - 10 GiB pinned = 38 GiB");
   const os::HostMemInfo linux128{128 * k_g, 120 * k_g, 120 * k_g, 0};
-  require(os::host_pin_free_bytes(linux128, 0, std::nullopt, false) == 112 * k_g,
-          "Linux 128 GiB grants (total/8)*7 = 112 GiB");
-  require(os::host_pin_free_bytes(win_max, 0, std::nullopt, false) == (k_max / 8) * 7,
+  require(os::host_pin_free_bytes(linux128, 0, std::nullopt, false) == 96 * k_g,
+          "Linux 128 GiB grants 3/4 = 96 GiB");
+  require(os::host_pin_free_bytes(win_max, 0, std::nullopt, false) == (k_max / 4) * 3 + ((k_max % 4) * 3) / 4,
           "Linux SIZE_MAX is overflow-safe");
+
+  const std::size_t k_62g = 62 * k_g;
+  const std::size_t k_46_5g = (k_62g / 4) * 3 + ((k_62g % 4) * 3) / 4;
+  const os::HostMemInfo desk62_10g_used{k_62g, 52 * k_g, 52 * k_g, 0};
+  require(os::host_pin_free_bytes(desk62_10g_used, 0, std::nullopt, false) == k_46_5g,
+          "62 GiB desktop with 52 GiB avail caps pin_free at 3/4 = 46.5 GiB");
+  const os::HostMemInfo desk62_20g_used{k_62g, 42 * k_g, 42 * k_g, 0};
+  require(os::host_pin_free_bytes(desk62_20g_used, 0, std::nullopt, false) == 40 * k_g,
+          "62 GiB desktop with 42 GiB avail clamps pin_free to avail - 2 GiB pin_headroom = 40 GiB");
+  const os::HostMemInfo desk62_low_avail{k_62g, 2 * k_g, 2 * k_g, 0};
+  require(os::host_pin_free_bytes(desk62_low_avail, 0, std::nullopt, false) == 0,
+          "62 GiB desktop with avail at 2 GiB pin_headroom returns 0 pin_free");
 
   check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");
   os::set_env("TELA_HOST_PIN_LIMIT_MB", "4096");
