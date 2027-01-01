@@ -289,13 +289,12 @@ __device__ void split_record(Proxy& p, WarpScratch& w, int record, int lc, int r
     const int other_pair = __shfl_xor_sync(0xffffffffu, pair, o);
     if (other_best > best || (other_best == best && other_pair < pair)) best = other_best, pair = other_pair;
   }
-  int first = pair / k_landmarks, second = pair % k_landmarks;
-  if (__popc(valid) < 2) {
-    first = second = valid ? __ffs(valid) - 1 : 0;
-  } else if (pair == INT_MAX) {
-    first = __ffs(valid) - 1;
-    const unsigned rest_valid = valid & ~(1u << first);
-    second = rest_valid ? (__ffs(rest_valid) - 1) : first;
+  static_assert(k_landmarks == 32);
+  int first = pair >> 5, second = pair & 31;
+  if (pair == INT_MAX) {
+    first = valid ? (__ffs(valid) - 1) : 0;
+    const unsigned rest = valid & ~(1u << first);
+    second = rest ? (__ffs(rest) - 1) : first;
   }
   float4 left = centre_of(p, first, lane), right = centre_of(p, second, lane);
   int left_weight = 0, right_weight = weight;
@@ -310,9 +309,7 @@ __device__ void split_record(Proxy& p, WarpScratch& w, int record, int lc, int r
       const float4 u = u_row[c], d = d_row[c];
       delta = fmaf(u.w, d.w, fmaf(u.z, d.z, fmaf(u.y, d.y, fmaf(u.x, d.x, delta))));
     }
-    if (!isfinite(delta)) delta = 0.f;
-    w.rank[lane] = lane;
-    __syncwarp();
+    delta = isfinite(delta) ? delta : 0.f;
     int rank = 0, before = 0;
     for (int i = 0; i < k_landmarks; ++i) {
       const float other = __shfl_sync(0xffffffffu, delta, i);
