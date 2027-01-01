@@ -2356,6 +2356,13 @@ class Magi2Pipeline final : public engine::Pipeline {
     std::vector<PreparedQwenVideo> qwen_vids;
     if (attach_refs && has_any_visual) {
       if (refs.has_visual() && !text_enc_->has_vision()) {
+        if (text_enc_->config().is_gguf) {
+          throw parse::ValidationError(
+              "magi2: --ref image/video references on a GGUF text encoder require embedded vision weights or a "
+              "compatible sidecar mmproj GGUF (e.g. mmproj-BF16.gguf with out_hidden=" +
+                  std::to_string(text_enc_->config().hidden) + " placed alongside the GGUF checkpoint)",
+              "text_encoder");
+        }
         throw parse::ValidationError(
             "magi2: --ref image/video references require a Qwen3.5 safetensors checkpoint containing model.visual.* "
             "weights (e.g. qwen3.5_27b_w4a8_int.safetensors); the loaded text encoder has no vision tower",

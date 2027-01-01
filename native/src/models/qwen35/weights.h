@@ -14,6 +14,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -82,6 +84,9 @@ struct VisionBlockPlan {
 
 struct VisionPlan {
   bool present = false;
+  bool is_gguf = false;
+  std::string patch_proj_t1_name;
+  int patch_size = 16;
   std::size_t total_bytes = 0;
   VisionLinearPlan patch_proj;
   Bf16VecPlan pos_embed;
@@ -221,7 +226,15 @@ struct StagedCopies {
   std::vector<std::byte> conv_data;
 };
 
-ModelPlan build_model_plan(const checkpoint::Meta& meta, const Config& cfg, int loaded_layers);
+bool has_gguf_vision(const seppia::weights::gguf::File& file) noexcept;
+
+void require_vision_present(const Config& cfg, const VisionPlan& plan);
+
+std::optional<seppia::weights::gguf::File> resolve_vision_gguf(const checkpoint::Meta& meta, const Config& cfg,
+                                                               const std::filesystem::path& mmproj_path = {});
+
+ModelPlan build_model_plan(const checkpoint::Meta& meta, const Config& cfg, int loaded_layers,
+                           const seppia::weights::gguf::File* vision_gguf = nullptr);
 
 void collect_vec_copies(const checkpoint::Meta& meta, const os::MappedFile* gguf_file, const VecPlan& plan,
                         std::size_t base_offset, StagedCopies& out);
@@ -230,7 +243,8 @@ void collect_layer_copies(const checkpoint::Meta& meta, const os::MappedFile* gg
                           std::size_t base_offset, StagedCopies& out);
 
 void collect_vision_copies(const checkpoint::Meta& meta, const VisionPlan& plan, std::size_t base_offset,
-                           StagedCopies& out);
+                           StagedCopies& out, const seppia::weights::gguf::File* vision_gguf = nullptr,
+                           const os::MappedFile* vision_file = nullptr);
 
 void stage_layer_host(const checkpoint::Meta& meta, const LayerPlan& plan, std::byte* host_dst);
 

@@ -117,18 +117,144 @@ void validate_config(const Config& cfg) {
   }
   if (cfg.vision.valid()) {
     const VisionConfig& vc = cfg.vision;
-    TELA_CHECK(vc.hidden > 0 && (vc.hidden % 4) == 0, "qwen35: vision hidden must be a positive multiple of 4");
+    TELA_CHECK(std::isfinite(vc.eps) && vc.eps > 0.0f, "qwen35: vision eps must be finite and positive");
+    TELA_CHECK(vc.hidden > 0 && vc.hidden <= (1 << 20) && (vc.hidden % 8) == 0,
+               "qwen35: vision hidden must be a positive multiple of 8");
     TELA_CHECK(vc.heads > 0 && (vc.hidden % vc.heads) == 0, "qwen35: invalid vision num_heads");
     TELA_CHECK(vc.head_dim > 0 && vc.head_dim == vc.hidden / vc.heads && (vc.head_dim % 2) == 0,
                "qwen35: vision head_dim must be positive and even");
-    TELA_CHECK(vc.ffn > 0, "qwen35: vision ffn must be positive");
+    TELA_CHECK(vc.ffn > 0 && vc.ffn <= (1 << 20) && (vc.ffn % 8) == 0,
+               "qwen35: vision ffn must be a positive multiple of 8");
     TELA_CHECK(vc.out_hidden == cfg.hidden, "qwen35: vision out_hidden must match text hidden");
-    TELA_CHECK(vc.patch_size > 0 && vc.temporal_patch > 0 && vc.spatial_merge > 0 && vc.pos_grid > 0,
-               "qwen35: vision patch_size/temporal_patch/spatial_merge/pos_grid must be positive");
+    TELA_CHECK(vc.patch_size > 0 && vc.patch_size <= 1024 && vc.temporal_patch > 0 && vc.temporal_patch <= 16 &&
+                   vc.spatial_merge > 0 && vc.spatial_merge <= 16 && vc.pos_grid > 0 && vc.pos_grid <= 4096,
+               "qwen35: vision patch_size/temporal_patch/spatial_merge/pos_grid out of bounds");
+    const std::size_t pcols = checked::mul(checked::mul(std::size_t(3), std::size_t(vc.temporal_patch)),
+                                           checked::mul(std::size_t(vc.patch_size), std::size_t(vc.patch_size)));
+    TELA_CHECK(pcols <= static_cast<std::size_t>(std::numeric_limits<int>::max()) && (pcols % 8u) == 0u,
+               "qwen35: vision patch_cols must be a positive multiple of 8");
+    const std::size_t mcols = checked::mul(std::size_t(vc.hidden),
+                                           checked::mul(std::size_t(vc.spatial_merge), std::size_t(vc.spatial_merge)));
+    TELA_CHECK(mcols <= static_cast<std::size_t>(std::numeric_limits<int>::max()) && (mcols % 8u) == 0u,
+               "qwen35: vision merged_cols must be a positive multiple of 8");
   }
 }
 
-Config probe_gguf_config(const sw::gguf::File& gguf) {
+std::string_view detect_gguf_vision_prefix(const sw::gguf::File& gf) noexcept {
+  if (gf.contains("v.patch_embd.weight") && gf.contains("v.position_embd.weight")) return "v.";
+  if (gf.contains("model.visual.patch_embed.proj.weight") && gf.contains("model.visual.pos_embed.weight")) {
+    return "model.visual.";
+  }
+  if (gf.contains("visual.patch_embed.proj.weight") && gf.contains("visual.pos_embed.weight")) {
+    return "visual.";
+  }
+  return {};
+}
+
+VisionConfig probe_gguf_vision(const sw::gguf::File& gf, int text_hidden) {
+  VisionConfig vc{};
+  const std::string_view prefix_sv = detect_gguf_vision_prefix(gf);
+  if (prefix_sv.empty()) return vc;
+  const std::string prefix(prefix_sv);
+  vc.prefix = prefix;
+  const bool clip_style = (prefix_sv == "v.");
+
+  const std::string pe_name = clip_style ? "v.patch_embd.weight" : (prefix + "patch_embed.proj.weight");
+  const std::string pe1_name = pe_name + ".1";
+  const auto& pe = gf.require(pe_name);
+  TELA_CHECK(sw::is_float_storage(pe.storage), "qwen35: GGUF vision " + pe_name + " must have float storage");
+  const bool has_t1 = gf.contains(pe1_name);
+  if (pe.ne.size() == 4) {
+    TELA_CHECK(pe.ne[0] > 0 && pe.ne[0] == pe.ne[1] && pe.ne[2] == 3 && pe.ne[3] > 0,
+               "qwen35: GGUF vision patch_embd.weight 4D shape must be [patch, patch, 3, hidden]");
+    vc.patch_size = checked::narrow<int>(pe.ne[0]);
+    TELA_CHECK(vc.patch_size > 0 && vc.patch_size <= 1024, "qwen35: GGUF vision patch_size out of range");
+    vc.hidden = checked::narrow<int>(pe.ne[3]);
+    if (has_t1) {
+      const auto& pe1 = gf.require(pe1_name);
+      TELA_CHECK(pe1.ne == pe.ne && sw::is_float_storage(pe1.storage),
+                 "qwen35: GGUF vision patch_embd.weight.1 shape/storage mismatch");
+      vc.temporal_patch = 2;
+    } else {
+      vc.temporal_patch = 1;
+    }
+  } else if (pe.ne.size() == 2) {
+    TELA_CHECK(pe.ne[0] > 0 && pe.ne[1] > 0, "qwen35: GGUF vision patch_embd.weight 2D dims must be positive");
+    vc.hidden = checked::narrow<int>(pe.ne[1]);
+    const std::int64_t ps_kv = gf.kv_i64("clip.vision.patch_size").value_or(16);
+    TELA_CHECK(ps_kv > 0 && ps_kv <= 1024, "qwen35: GGUF vision patch_size out of range");
+    vc.patch_size = static_cast<int>(ps_kv);
+    const std::size_t base_cols =
+        checked::mul(std::size_t(3), checked::mul(std::size_t(vc.patch_size), std::size_t(vc.patch_size)));
+    const std::size_t ne0 = checked::narrow<std::size_t>(pe.ne[0]);
+    TELA_CHECK(ne0 > 0 && (ne0 % base_cols) == 0u, "qwen35: GGUF vision 2D patch_embd cols not divisible by 3*patch^2");
+    const int t_per = checked::narrow<int>(ne0 / base_cols);
+    if (has_t1) {
+      const auto& pe1 = gf.require(pe1_name);
+      TELA_CHECK(pe1.ne == pe.ne && sw::is_float_storage(pe1.storage) && t_per == 1,
+                 "qwen35: GGUF vision patch_embd.weight.1 2D shape/storage mismatch");
+      vc.temporal_patch = 2;
+    } else {
+      vc.temporal_patch = t_per;
+    }
+  } else {
+    throw std::runtime_error("qwen35: GGUF vision " + pe_name + " must be 2D or 4D");
+  }
+
+  const std::string pos_name = clip_style ? "v.position_embd.weight" : (prefix + "pos_embed.weight");
+  const auto& pos = gf.require(pos_name);
+  TELA_CHECK(pos.ne.size() == 2 && pos.ne[0] == vc.hidden && pos.ne[1] > 0,
+             "qwen35: GGUF vision position_embd shape mismatch");
+  const std::uint64_t npos = checked::narrow<std::uint64_t>(pos.ne[1]);
+  const std::uint64_t side = static_cast<std::uint64_t>(std::llround(std::sqrt(static_cast<double>(npos))));
+  TELA_CHECK(side > 0u && side <= 4096u && side * side == npos,
+             "qwen35: GGUF vision position_embd must be a square grid");
+  vc.pos_grid = static_cast<int>(side);
+
+  int vblocks = 0;
+  while (gf.contains(clip_style ? ("v.blk." + std::to_string(vblocks) + ".ln1.weight")
+                                : (prefix + "blocks." + std::to_string(vblocks) + ".norm1.weight"))) {
+    ++vblocks;
+  }
+  TELA_CHECK(vblocks > 0, "qwen35: GGUF vision tower has no blocks");
+  vc.depth = vblocks;
+
+  const auto& ffn_t = gf.require(clip_style ? "v.blk.0.ffn_up.weight" : (prefix + "blocks.0.mlp.linear_fc1.weight"));
+  TELA_CHECK(ffn_t.ne.size() == 2 && ffn_t.ne[0] == vc.hidden && ffn_t.ne[1] > 0,
+             "qwen35: GGUF vision ffn_up shape mismatch");
+  vc.ffn = checked::narrow<int>(ffn_t.ne[1]);
+
+  const auto& fc2_t = gf.require(clip_style ? "mm.2.weight" : (prefix + "merger.linear_fc2.weight"));
+  TELA_CHECK(fc2_t.ne.size() == 2 && fc2_t.ne[0] > 0 && fc2_t.ne[1] > 0,
+             "qwen35: GGUF vision merger out projection shape mismatch");
+  vc.out_hidden = checked::narrow<int>(fc2_t.ne[1]);
+  const std::uint64_t mcols = checked::narrow<std::uint64_t>(fc2_t.ne[0]);
+  TELA_CHECK(vc.hidden > 0 && (mcols % static_cast<std::uint64_t>(vc.hidden)) == 0u,
+             "qwen35: GGUF vision merger cols must be a positive multiple of vision hidden");
+  const std::uint64_t m2 = mcols / static_cast<std::uint64_t>(vc.hidden);
+  const std::uint64_t ms = static_cast<std::uint64_t>(std::llround(std::sqrt(static_cast<double>(m2))));
+  TELA_CHECK(ms > 0u && ms <= 16u && ms * ms == m2, "qwen35: GGUF vision merger spatial_merge must be a positive square");
+  vc.spatial_merge = static_cast<int>(ms);
+
+  if (const auto h_kv = gf.kv_i64("clip.vision.attention.head_count")) {
+    TELA_CHECK(*h_kv > 0 && *h_kv <= vc.hidden, "qwen35: invalid GGUF vision head_count");
+    vc.heads = static_cast<int>(*h_kv);
+  } else {
+    vc.heads = (vc.hidden == 1152) ? 16 : std::max(1, vc.hidden / 72);
+  }
+  TELA_CHECK(vc.heads > 0 && (vc.hidden % vc.heads) == 0, "qwen35: invalid GGUF vision num_heads");
+  vc.head_dim = vc.hidden / vc.heads;
+  if (const auto eps = gf.kv_f64("clip.vision.attention.layer_norm_epsilon")) {
+    TELA_CHECK(std::isfinite(*eps) && *eps > 0.0, "qwen35: GGUF vision layer_norm_epsilon must be finite and positive");
+    vc.eps = static_cast<float>(*eps);
+  }
+  TELA_CHECK(vc.out_hidden == text_hidden,
+             "qwen35: GGUF vision out_hidden (" + std::to_string(vc.out_hidden) + ") must match text hidden (" +
+                 std::to_string(text_hidden) + ")");
+  return vc;
+}
+
+Config probe_gguf_config(const sw::gguf::File& gguf, const sw::gguf::File* vision_gguf) {
   Config cfg{};
   cfg.is_gguf = true;
   cfg.hf_prefix.clear();
@@ -192,6 +318,13 @@ Config probe_gguf_config(const sw::gguf::File& gguf) {
         cfg.has_attn_gate = (static_cast<int>(q->ne[1]) == 2 * cfg.q_heads * cfg.head_dim);
       }
     }
+  }
+  if (detail::has_gguf_vision(gguf)) {
+    cfg.vision = probe_gguf_vision(gguf, cfg.hidden);
+  } else if (vision_gguf != nullptr) {
+    TELA_CHECK(detail::has_gguf_vision(*vision_gguf),
+               "qwen35: sidecar GGUF does not contain a compatible Qwen3.5 vision tower");
+    cfg.vision = probe_gguf_vision(*vision_gguf, cfg.hidden);
   }
   validate_config(cfg);
   return cfg;
@@ -408,8 +541,8 @@ detail::MatrixPlan plan_gguf_matrix(const sw::gguf::File& gguf, const std::strin
                                     int expected_cols, Bump& bump) {
   const auto& t = gguf.require(name);
   TELA_CHECK(t.ne.size() == 2, "qwen35: GGUF matrix must be 2D: " + name);
-  const int cols = static_cast<int>(t.ne[0]);
-  const int rows = static_cast<int>(t.ne[1]);
+  const int cols = checked::narrow<int>(t.ne[0]);
+  const int rows = checked::narrow<int>(t.ne[1]);
   TELA_CHECK(rows == expected_rows && cols == expected_cols,
              "qwen35: GGUF matrix shape mismatch for " + name + " (got " + std::to_string(rows) + "x" +
                  std::to_string(cols) + ", expected " + std::to_string(expected_rows) + "x" +
@@ -751,6 +884,188 @@ detail::VisionPlan build_vision_plan(const Safetensors& st, const VisionConfig& 
   return vp;
 }
 
+detail::Bf16VecPlan plan_gguf_bf16_vec(const sw::gguf::File& gf, std::string name, std::size_t count, Bump& bump) {
+  const auto& t = gf.require(name);
+  TELA_CHECK(sw::is_float_storage(t.storage), "qwen35: GGUF vision vector must have float storage: " + name);
+  TELA_CHECK(t.numel() == count, "qwen35: GGUF vision vector count mismatch for " + name);
+  return plan_bf16_vec(std::move(name), count, bump);
+}
+
+detail::MatrixPlan plan_gguf_patch_matrix(const sw::gguf::File& gf, const std::string& wname,
+                                          const std::string& w1_name, int expected_rows, int expected_cols,
+                                          Bump& bump) {
+  const auto& t0 = gf.require(wname);
+  TELA_CHECK(sw::is_float_storage(t0.storage), "qwen35: GGUF patch_embd.weight must have float storage: " + wname);
+  const std::size_t expect_total = checked::mul(std::size_t(expected_rows), std::size_t(expected_cols));
+  if (!w1_name.empty()) {
+    const auto& t1 = gf.require(w1_name);
+    TELA_CHECK(sw::is_float_storage(t1.storage), "qwen35: GGUF patch_embd.weight.1 must have float storage: " + w1_name);
+    TELA_CHECK(t1.ne == t0.ne, "qwen35: GGUF patch_embd.weight.1 shape mismatch");
+    TELA_CHECK((expect_total % 2u) == 0u && t0.numel() == expect_total / 2u,
+               "qwen35: GGUF patch_embd.weight numel mismatch");
+  } else {
+    TELA_CHECK(t0.numel() == expect_total, "qwen35: GGUF patch_embd.weight numel mismatch");
+  }
+  detail::MatrixPlan p{};
+  p.name = wname;
+  p.rows = expected_rows;
+  p.cols = expected_cols;
+  p.format = sw::QuantFormat::bf16;
+  p.src_storage = t0.storage;
+  p.convert_to_bf16 = !w1_name.empty() || (t0.storage != sw::Storage::bf16);
+  p.data_bytes = checked::mul(expect_total, sizeof(std::uint16_t));
+  p.data_offset = bump_align(bump, p.data_bytes);
+  return p;
+}
+
+detail::VisionLinearPlan plan_gguf_vision_linear(const sw::gguf::File& gf, const std::string& wname,
+                                                 const std::string& bname, int expected_rows, int expected_cols,
+                                                 Bump& bump) {
+  detail::VisionLinearPlan vl{};
+  vl.weight = plan_gguf_matrix(gf, wname, expected_rows, expected_cols, bump);
+  if (!bname.empty() && gf.contains(bname)) {
+    vl.bias = plan_gguf_bf16_vec(gf, bname, static_cast<std::size_t>(expected_rows), bump);
+  }
+  return vl;
+}
+
+detail::VisionPlan build_vision_plan_gguf(const sw::gguf::File& gf, const VisionConfig& vc) {
+  detail::VisionPlan vp{};
+  if (!vc.valid()) return vp;
+  Bump b = Bump::measure();
+  const bool clip_style = (vc.prefix == "v.");
+  const std::string& p = vc.prefix;
+
+  const std::string pe_w = clip_style ? "v.patch_embd.weight" : (p + "patch_embed.proj.weight");
+  const std::string pe_b = clip_style ? "v.patch_embd.bias" : (p + "patch_embed.proj.bias");
+  const std::string pe_w1 = pe_w + ".1";
+  if (gf.contains(pe_w1)) vp.patch_proj_t1_name = pe_w1;
+
+  vp.patch_proj.weight =
+      plan_gguf_patch_matrix(gf, pe_w, vp.patch_proj_t1_name, vc.hidden, vc.patch_cols(), b);
+  if (gf.contains(pe_b)) {
+    vp.patch_proj.bias = plan_gguf_bf16_vec(gf, pe_b, static_cast<std::size_t>(vc.hidden), b);
+  }
+
+  const std::size_t pos_elems = checked::mul(std::size_t(vc.pos_grid), std::size_t(vc.pos_grid));
+  vp.pos_embed = plan_gguf_bf16_vec(gf, clip_style ? "v.position_embd.weight" : (p + "pos_embed.weight"),
+                                    checked::mul(pos_elems, std::size_t(vc.hidden)), b);
+
+  const int qkv_rows = checked::narrow<int>(checked::mul(std::size_t(3), std::size_t(vc.hidden)));
+  vp.blocks.resize(static_cast<std::size_t>(vc.depth));
+  for (int i = 0; i < vc.depth; ++i) {
+    detail::VisionBlockPlan& blk = vp.blocks[static_cast<std::size_t>(i)];
+    if (clip_style) {
+      const std::string bp = "v.blk." + std::to_string(i) + ".";
+      blk.norm1_w = plan_gguf_bf16_vec(gf, bp + "ln1.weight", static_cast<std::size_t>(vc.hidden), b);
+      blk.norm1_b = plan_gguf_bf16_vec(gf, bp + "ln1.bias", static_cast<std::size_t>(vc.hidden), b);
+      blk.norm2_w = plan_gguf_bf16_vec(gf, bp + "ln2.weight", static_cast<std::size_t>(vc.hidden), b);
+      blk.norm2_b = plan_gguf_bf16_vec(gf, bp + "ln2.bias", static_cast<std::size_t>(vc.hidden), b);
+      blk.qkv = plan_gguf_vision_linear(gf, bp + "attn_qkv.weight", bp + "attn_qkv.bias", qkv_rows, vc.hidden, b);
+      blk.proj = plan_gguf_vision_linear(gf, bp + "attn_out.weight", bp + "attn_out.bias", vc.hidden, vc.hidden, b);
+      blk.fc1 = plan_gguf_vision_linear(gf, bp + "ffn_up.weight", bp + "ffn_up.bias", vc.ffn, vc.hidden, b);
+      blk.fc2 = plan_gguf_vision_linear(gf, bp + "ffn_down.weight", bp + "ffn_down.bias", vc.hidden, vc.ffn, b);
+    } else {
+      const std::string bp = p + "blocks." + std::to_string(i) + ".";
+      blk.norm1_w = plan_gguf_bf16_vec(gf, bp + "norm1.weight", static_cast<std::size_t>(vc.hidden), b);
+      blk.norm1_b = plan_gguf_bf16_vec(gf, bp + "norm1.bias", static_cast<std::size_t>(vc.hidden), b);
+      blk.norm2_w = plan_gguf_bf16_vec(gf, bp + "norm2.weight", static_cast<std::size_t>(vc.hidden), b);
+      blk.norm2_b = plan_gguf_bf16_vec(gf, bp + "norm2.bias", static_cast<std::size_t>(vc.hidden), b);
+      blk.qkv = plan_gguf_vision_linear(gf, bp + "attn.qkv.weight", bp + "attn.qkv.bias", qkv_rows, vc.hidden, b);
+      blk.proj = plan_gguf_vision_linear(gf, bp + "attn.proj.weight", bp + "attn.proj.bias", vc.hidden, vc.hidden, b);
+      blk.fc1 =
+          plan_gguf_vision_linear(gf, bp + "mlp.linear_fc1.weight", bp + "mlp.linear_fc1.bias", vc.ffn, vc.hidden, b);
+      blk.fc2 =
+          plan_gguf_vision_linear(gf, bp + "mlp.linear_fc2.weight", bp + "mlp.linear_fc2.bias", vc.hidden, vc.ffn, b);
+    }
+  }
+
+  if (clip_style) {
+    vp.merger_norm_w = plan_gguf_bf16_vec(gf, "v.post_ln.weight", static_cast<std::size_t>(vc.hidden), b);
+    vp.merger_norm_b = plan_gguf_bf16_vec(gf, "v.post_ln.bias", static_cast<std::size_t>(vc.hidden), b);
+    vp.merger_fc1 = plan_gguf_vision_linear(gf, "mm.0.weight", "mm.0.bias", vc.merged_cols(), vc.merged_cols(), b);
+    vp.merger_fc2 = plan_gguf_vision_linear(gf, "mm.2.weight", "mm.2.bias", vc.out_hidden, vc.merged_cols(), b);
+  } else {
+    const std::string mp = p + "merger.";
+    vp.merger_norm_w = plan_gguf_bf16_vec(gf, mp + "norm.weight", static_cast<std::size_t>(vc.hidden), b);
+    vp.merger_norm_b = plan_gguf_bf16_vec(gf, mp + "norm.bias", static_cast<std::size_t>(vc.hidden), b);
+    vp.merger_fc1 = plan_gguf_vision_linear(gf, mp + "linear_fc1.weight", mp + "linear_fc1.bias", vc.merged_cols(),
+                                            vc.merged_cols(), b);
+    vp.merger_fc2 = plan_gguf_vision_linear(gf, mp + "linear_fc2.weight", mp + "linear_fc2.bias", vc.out_hidden,
+                                            vc.merged_cols(), b);
+  }
+
+  vp.is_gguf = true;
+  vp.patch_size = vc.patch_size;
+  vp.total_bytes = round_up(b.offset, k_align);
+  vp.present = true;
+  return vp;
+}
+
+void collect_bf16_vec_gguf(const sw::gguf::File& gf, const os::MappedFile* vision_file, const detail::Bf16VecPlan& v,
+                           std::size_t base_offset, detail::StagedCopies& out) {
+  if (v.count == 0) return;
+  const auto& t = gf.require(v.name);
+  const std::size_t bytes = checked::mul(v.count, sizeof(std::uint16_t));
+  const std::size_t dst_off = checked::add(base_offset, v.offset);
+  if (t.storage == sw::Storage::bf16) {
+    TELA_CHECK(t.bytes == bytes, "qwen35: GGUF BF16 vector byte mismatch for " + v.name);
+    out.raw.push_back(detail::RawCopy{dst_off, gguf_source(t, vision_file)});
+    return;
+  }
+  const std::vector<float> vals = gf.read_f32(v.name);
+  TELA_CHECK(vals.size() == v.count, "qwen35: GGUF BF16 vector count mismatch for " + v.name);
+  const std::size_t hoff = alloc_conv(out, bytes);
+  auto* dst = reinterpret_cast<std::uint16_t*>(out.conv_data.data() + hoff);
+  for (std::size_t i = 0; i < v.count; ++i) dst[i] = bf16::from_f32(vals[i]);
+  out.conv.push_back(detail::ConvCopy{dst_off, hoff, bytes});
+}
+
+void collect_gguf_patch_matrix(const sw::gguf::File& gf, const os::MappedFile* vision_file, const detail::MatrixPlan& p,
+                               const std::string& t1_name, int patch_size, std::size_t base_offset,
+                               detail::StagedCopies& out) {
+  if (p.data_bytes == 0) return;
+  const std::size_t dst_off = checked::add(base_offset, p.data_offset);
+  if (!t1_name.empty()) {
+    const std::vector<float> w0 = gf.read_f32(p.name);
+    const std::vector<float> w1 = gf.read_f32(t1_name);
+    const std::size_t p2 = checked::mul(std::size_t(patch_size), std::size_t(patch_size));
+    const std::size_t half_cols = checked::mul(std::size_t(3), p2);
+    const std::size_t half_elems = checked::mul(std::size_t(p.rows), half_cols);
+    TELA_CHECK(static_cast<std::size_t>(p.cols) == checked::mul(std::size_t(2), half_cols) &&
+                   w0.size() == half_elems && w1.size() == half_elems,
+               "qwen35: GGUF patch_embd temporal interleave size mismatch");
+    const std::size_t hoff = alloc_conv(out, p.data_bytes);
+    auto* dst = reinterpret_cast<std::uint16_t*>(out.conv_data.data() + hoff);
+    for (std::size_t o = 0; o < static_cast<std::size_t>(p.rows); ++o) {
+      for (std::size_t c = 0; c < 3u; ++c) {
+        const std::size_t src = (o * 3u + c) * p2;
+        const std::size_t dst0 = ((o * 3u + c) * 2u + 0u) * p2;
+        const std::size_t dst1 = ((o * 3u + c) * 2u + 1u) * p2;
+        for (std::size_t k = 0; k < p2; ++k) {
+          dst[dst0 + k] = bf16::from_f32(w0[src + k]);
+          dst[dst1 + k] = bf16::from_f32(w1[src + k]);
+        }
+      }
+    }
+    out.conv.push_back(detail::ConvCopy{dst_off, hoff, p.data_bytes});
+    return;
+  }
+  const auto& t0 = gf.require(p.name);
+  if (!p.convert_to_bf16) {
+    TELA_CHECK(t0.bytes == p.data_bytes, "qwen35: GGUF patch_embd byte mismatch for " + p.name);
+    out.raw.push_back(detail::RawCopy{dst_off, gguf_source(t0, vision_file)});
+    return;
+  }
+  const std::vector<float> vals = gf.read_f32(p.name);
+  const std::size_t elems = checked::mul(std::size_t(p.rows), std::size_t(p.cols));
+  TELA_CHECK(vals.size() == elems, "qwen35: GGUF patch_embd numel mismatch for " + p.name);
+  const std::size_t hoff = alloc_conv(out, p.data_bytes);
+  auto* dst = reinterpret_cast<std::uint16_t*>(out.conv_data.data() + hoff);
+  for (std::size_t i = 0; i < elems; ++i) dst[i] = bf16::from_f32(vals[i]);
+  out.conv.push_back(detail::ConvCopy{dst_off, hoff, p.data_bytes});
+}
+
 void collect_matrix_gguf(const sw::gguf::File& gguf, const os::MappedFile* gguf_file, const detail::MatrixPlan& p,
                          std::size_t base_offset, detail::StagedCopies& out) {
   if (p.data_bytes == 0) return;
@@ -761,7 +1076,9 @@ void collect_matrix_gguf(const sw::gguf::File& gguf, const os::MappedFile* gguf_
     out.raw.push_back(detail::RawCopy{dst_off, gguf_source(t, gguf_file)});
     return;
   }
-  const std::size_t elems = static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(p.cols);
+  const std::size_t elems = checked::mul(std::size_t(p.rows), std::size_t(p.cols));
+  const std::size_t elem_bytes = (p.src_storage == sw::Storage::f32) ? sizeof(float) : sizeof(std::uint16_t);
+  TELA_CHECK(t.bytes == checked::mul(elems, elem_bytes), "qwen35: GGUF source byte mismatch for " + p.name);
   const std::size_t hoff = alloc_conv(out, p.data_bytes);
   auto* out16 = reinterpret_cast<std::uint16_t*>(out.conv_data.data() + hoff);
   if (p.src_storage == sw::Storage::f32) {
@@ -873,16 +1190,120 @@ linear::ext::Weight bind_matrix(const detail::MatrixPlan& p, const std::byte* de
 
 }  // namespace
 
-Config Config::probe(const checkpoint::Meta& meta, const fs::path& config_json) {
-  if (const auto* gm = std::get_if<checkpoint::GgufMeta>(&meta)) return probe_gguf_config(gm->file);
+Config Config::probe(const checkpoint::Meta& meta, const fs::path& config_json,
+                     const sw::gguf::File* vision_gguf) {
+  if (const auto* gm = std::get_if<checkpoint::GgufMeta>(&meta)) return probe_gguf_config(gm->file, vision_gguf);
   const Safetensors* st = checkpoint::as_safetensors(meta);
   TELA_CHECK(st != nullptr, "qwen35: unsupported checkpoint metadata");
-  return probe_safetensors_config(*st, config_json);
+  Config cfg = probe_safetensors_config(*st, config_json);
+  if (!cfg.vision.valid() && vision_gguf != nullptr) {
+    TELA_CHECK(detail::has_gguf_vision(*vision_gguf),
+               "qwen35: sidecar GGUF does not contain a compatible Qwen3.5 vision tower");
+    cfg.vision = probe_gguf_vision(*vision_gguf, cfg.hidden);
+    validate_config(cfg);
+  }
+  return cfg;
 }
 
 namespace detail {
 
-ModelPlan build_model_plan(const checkpoint::Meta& meta, const Config& cfg, int loaded_layers) {
+bool has_gguf_vision(const sw::gguf::File& file) noexcept {
+  if (const auto* arr = file.kv_array("clip.vision.is_deepstack_layers")) {
+    if (const auto* flags = std::get_if<std::vector<bool>>(&arr->data)) {
+      if (std::any_of(flags->begin(), flags->end(), [](bool b) { return b; })) return false;
+    }
+  }
+  for (const sw::gguf::TensorInfo& ti : file.tensors()) {
+    if (ti.name.find("deepstack") != std::string::npos) return false;
+  }
+  const std::string_view prefix = detect_gguf_vision_prefix(file);
+  if (prefix.empty()) return false;
+  auto has_float_tensor = [&](std::string_view name) noexcept -> bool {
+    const auto* t = file.find(name);
+    return t != nullptr && sw::is_float_storage(t->storage);
+  };
+  auto optional_float_tensor = [&](std::string_view name) noexcept -> bool {
+    const auto* t = file.find(name);
+    return t == nullptr || sw::is_float_storage(t->storage);
+  };
+  if (prefix == "v.") {
+    if (const auto pt = file.kv_string("clip.projector_type");
+        pt && !pt->empty() && pt->find("qwen") == std::string_view::npos &&
+        pt->find("merger") == std::string_view::npos) {
+      return false;
+    }
+    if (file.contains("v.blk.0.ffn_gate.weight")) return false;
+    return has_float_tensor("v.patch_embd.weight") && optional_float_tensor("v.patch_embd.weight.1") &&
+           has_float_tensor("v.position_embd.weight") && has_float_tensor("v.blk.0.ln1.weight") &&
+           has_float_tensor("v.blk.0.ln1.bias") && has_float_tensor("v.blk.0.ln2.weight") &&
+           has_float_tensor("v.blk.0.ln2.bias") && file.contains("v.blk.0.attn_qkv.weight") &&
+           file.contains("v.blk.0.attn_out.weight") && file.contains("v.blk.0.ffn_up.weight") &&
+           file.contains("v.blk.0.ffn_down.weight") && has_float_tensor("v.post_ln.weight") &&
+           has_float_tensor("v.post_ln.bias") && file.contains("mm.0.weight") && file.contains("mm.2.weight");
+  }
+  if (prefix == "model.visual.") {
+    if (file.contains("model.visual.blocks.0.mlp.gate_proj.weight")) return false;
+    return has_float_tensor("model.visual.patch_embed.proj.weight") &&
+           optional_float_tensor("model.visual.patch_embed.proj.weight.1") &&
+           has_float_tensor("model.visual.pos_embed.weight") &&
+           has_float_tensor("model.visual.blocks.0.norm1.weight") &&
+           has_float_tensor("model.visual.blocks.0.norm1.bias") &&
+           has_float_tensor("model.visual.blocks.0.norm2.weight") &&
+           has_float_tensor("model.visual.blocks.0.norm2.bias") &&
+           has_float_tensor("model.visual.merger.norm.weight") &&
+           has_float_tensor("model.visual.merger.norm.bias") &&
+           file.contains("model.visual.merger.linear_fc1.weight") &&
+           file.contains("model.visual.merger.linear_fc2.weight");
+  }
+  if (file.contains("visual.blocks.0.mlp.gate_proj.weight")) return false;
+  return has_float_tensor("visual.patch_embed.proj.weight") &&
+         optional_float_tensor("visual.patch_embed.proj.weight.1") &&
+         has_float_tensor("visual.pos_embed.weight") && has_float_tensor("visual.blocks.0.norm1.weight") &&
+         has_float_tensor("visual.blocks.0.norm1.bias") && has_float_tensor("visual.blocks.0.norm2.weight") &&
+         has_float_tensor("visual.blocks.0.norm2.bias") && has_float_tensor("visual.merger.norm.weight") &&
+         has_float_tensor("visual.merger.norm.bias") && file.contains("visual.merger.linear_fc1.weight") &&
+         file.contains("visual.merger.linear_fc2.weight");
+}
+
+void require_vision_present(const Config& cfg, const VisionPlan& plan) {
+  if (plan.present && cfg.vision.valid()) return;
+  if (cfg.is_gguf) {
+    throw std::runtime_error(
+        "qwen35: image references on a GGUF checkpoint require embedded vision weights or a compatible sidecar "
+        "mmproj GGUF (e.g. mmproj-BF16.gguf with out_hidden=" +
+        std::to_string(cfg.hidden) +
+        " placed alongside the model or passed via OpenOptions::mmproj_path)");
+  }
+  throw std::runtime_error(
+      "qwen35: image references require a Qwen3.5 safetensors checkpoint containing model.visual.* weights "
+      "(e.g. qwen3.5_27b_w4a8_int.safetensors); the loaded checkpoint has no vision tower");
+}
+
+std::optional<sw::gguf::File> resolve_vision_gguf(const checkpoint::Meta& meta, const Config& cfg,
+                                                  const fs::path& mmproj_path) {
+  if (!mmproj_path.empty()) {
+    sw::gguf::File vf(mmproj_path);
+    TELA_CHECK(has_gguf_vision(vf),
+               "qwen35: explicit mmproj_path is not a compatible Qwen3.5 vision GGUF: " +
+                   parse::utf8_from_path(mmproj_path));
+    const int out_h = checkpoint::mmproj_out_hidden_size(vf);
+    TELA_CHECK(out_h == cfg.hidden,
+               "qwen35: explicit mmproj_path out_hidden (" + std::to_string(out_h) + ") does not match text hidden (" +
+                   std::to_string(cfg.hidden) + "): " + parse::utf8_from_path(mmproj_path));
+    if (cfg.vision.valid()) return std::nullopt;
+    return vf;
+  }
+  if (cfg.vision.valid()) return std::nullopt;
+  if (const auto* gm = std::get_if<checkpoint::GgufMeta>(&meta)) {
+    if (const auto found = checkpoint::find_compatible_mmproj(gm->file.path(), cfg.hidden, &has_gguf_vision)) {
+      return sw::gguf::File(*found);
+    }
+  }
+  return std::nullopt;
+}
+
+ModelPlan build_model_plan(const checkpoint::Meta& meta, const Config& cfg, int loaded_layers,
+                           const sw::gguf::File* vision_gguf) {
   TELA_CHECK(loaded_layers > 0 && loaded_layers <= cfg.num_layers, "qwen35: invalid loaded_layers");
   ModelPlan mp{};
 
@@ -968,6 +1389,11 @@ ModelPlan build_model_plan(const checkpoint::Meta& meta, const Config& cfg, int 
       lp.total_bytes = round_up(b.offset, k_align);
       mp.total_layer_bytes = checked::add(mp.total_layer_bytes, lp.total_bytes);
       mp.max_layer_bytes = std::max(mp.max_layer_bytes, lp.total_bytes);
+    }
+    if (cfg.vision.valid()) {
+      const bool embedded = has_gguf_vision(gguf);
+      TELA_CHECK(embedded || vision_gguf != nullptr, "qwen35: sidecar vision_gguf required for non-embedded GGUF vision");
+      mp.vision = build_vision_plan_gguf(embedded ? gguf : *vision_gguf, cfg.vision);
     }
     return mp;
   }
@@ -1059,7 +1485,11 @@ ModelPlan build_model_plan(const checkpoint::Meta& meta, const Config& cfg, int 
     mp.max_layer_bytes = std::max(mp.max_layer_bytes, lp.total_bytes);
   }
   if (cfg.vision.valid()) {
-    mp.vision = build_vision_plan(st, cfg.vision);
+    if (vision_gguf != nullptr && !st.has(cfg.vision.prefix + "patch_embed.proj.weight")) {
+      mp.vision = build_vision_plan_gguf(*vision_gguf, cfg.vision);
+    } else {
+      mp.vision = build_vision_plan(st, cfg.vision);
+    }
   }
   return mp;
 }
@@ -1187,31 +1617,54 @@ LayerDevice bind_layer_device(const LayerPlan& plan, const std::byte* dev_base) 
 }
 
 void collect_vision_copies(const checkpoint::Meta& meta, const VisionPlan& plan, std::size_t base_offset,
-                           StagedCopies& out) {
+                           StagedCopies& out, const sw::gguf::File* vision_gguf, const os::MappedFile* vision_file) {
   TELA_CHECK(plan.present, "qwen35: vision plan is not present");
+  auto collect_all = [&](auto&& push_patch, auto&& push_mat, auto&& push_vec) {
+    auto push_lin = [&](const VisionLinearPlan& vl) {
+      push_mat(vl.weight);
+      push_vec(vl.bias);
+    };
+    push_patch(plan.patch_proj.weight);
+    push_vec(plan.patch_proj.bias);
+    push_vec(plan.pos_embed);
+    for (const VisionBlockPlan& blk : plan.blocks) {
+      push_vec(blk.norm1_w);
+      push_vec(blk.norm1_b);
+      push_vec(blk.norm2_w);
+      push_vec(blk.norm2_b);
+      push_lin(blk.qkv);
+      push_lin(blk.proj);
+      push_lin(blk.fc1);
+      push_lin(blk.fc2);
+    }
+    push_vec(plan.merger_norm_w);
+    push_vec(plan.merger_norm_b);
+    push_lin(plan.merger_fc1);
+    push_lin(plan.merger_fc2);
+  };
+  if (plan.is_gguf) {
+    const sw::gguf::File* gf_ptr = vision_gguf;
+    if (gf_ptr == nullptr) {
+      const auto* gm = std::get_if<checkpoint::GgufMeta>(&meta);
+      TELA_CHECK(gm != nullptr, "qwen35: GGUF vision staging requires GGUF checkpoint or sidecar mmproj");
+      gf_ptr = &gm->file;
+    }
+    const sw::gguf::File& gf = *gf_ptr;
+    collect_all(
+        [&](const MatrixPlan& mp) {
+          collect_gguf_patch_matrix(gf, vision_file, mp, plan.patch_proj_t1_name, plan.patch_size, base_offset, out);
+        },
+        [&](const MatrixPlan& mp) { collect_matrix_gguf(gf, vision_file, mp, base_offset, out); },
+        [&](const Bf16VecPlan& vp) { collect_bf16_vec_gguf(gf, vision_file, vp, base_offset, out); });
+    return;
+  }
   const Safetensors* st_ptr = checkpoint::as_safetensors(meta);
   TELA_CHECK(st_ptr != nullptr, "qwen35: vision staging requires Safetensors checkpoint");
   const Safetensors& st = *st_ptr;
-  auto push_lin = [&](const VisionLinearPlan& vl) {
-    collect_matrix_st(st, vl.weight, base_offset, out);
-    collect_bf16_vec_st(st, vl.bias, base_offset, out);
-  };
-  push_lin(plan.patch_proj);
-  collect_bf16_vec_st(st, plan.pos_embed, base_offset, out);
-  for (const VisionBlockPlan& blk : plan.blocks) {
-    collect_bf16_vec_st(st, blk.norm1_w, base_offset, out);
-    collect_bf16_vec_st(st, blk.norm1_b, base_offset, out);
-    collect_bf16_vec_st(st, blk.norm2_w, base_offset, out);
-    collect_bf16_vec_st(st, blk.norm2_b, base_offset, out);
-    push_lin(blk.qkv);
-    push_lin(blk.proj);
-    push_lin(blk.fc1);
-    push_lin(blk.fc2);
-  }
-  collect_bf16_vec_st(st, plan.merger_norm_w, base_offset, out);
-  collect_bf16_vec_st(st, plan.merger_norm_b, base_offset, out);
-  push_lin(plan.merger_fc1);
-  push_lin(plan.merger_fc2);
+  collect_all(
+      [&](const MatrixPlan& mp) { collect_matrix_st(st, mp, base_offset, out); },
+      [&](const MatrixPlan& mp) { collect_matrix_st(st, mp, base_offset, out); },
+      [&](const Bf16VecPlan& vp) { collect_bf16_vec_st(st, vp, base_offset, out); });
 }
 
 VisionDevice bind_vision_device(const VisionPlan& plan, const std::byte* dev_base) {

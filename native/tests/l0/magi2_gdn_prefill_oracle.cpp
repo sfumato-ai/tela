@@ -1372,6 +1372,318 @@ void test_mini_qwen35_vision_and_mrope(GpuContext& ctx) {
   }
 }
 
+void test_mini_qwen35_gguf_mmproj_gpu_parity(GpuContext& ctx) {
+  const ::check::ScratchDir tmp("tela_qwen35_gguf_mmproj_parity");
+  Rng rng(202607ULL);
+
+  constexpr int hidden = 64, inter = 128, vocab = 16;
+  constexpr int q_heads = 2, kv_heads = 1, head_dim = 64, rotary_dim = 64;
+  constexpr int q_dim = q_heads * head_dim, kv_dim = kv_heads * head_dim;
+  constexpr int v_hidden = 144, v_heads = 2, v_ffn = 256;
+  constexpr int v_patch = 16, v_tpatch = 2, v_pos_grid = 4;
+  constexpr int v_merged = v_hidden * 4;
+  constexpr std::size_t p2 = std::size_t(v_patch) * std::size_t(v_patch);
+
+  auto rand_bf16 = [&](std::size_t n, double scale) {
+    const auto vals = randn_bf16(rng, n, scale);
+    std::vector<std::uint16_t> out(n);
+    std::memcpy(out.data(), vals.data(), n * sizeof(std::uint16_t));
+    return out;
+  };
+  auto to_f32 = [](const std::vector<std::uint16_t>& b) {
+    std::vector<float> out(b.size());
+    for (std::size_t i = 0; i < b.size(); ++i) out[i] = tela::bf16::to_f32(b[i]);
+    return out;
+  };
+
+  // Shared BF16 vision weights: 5D [v_hidden, 3, 2, 16, 16] split into w0/w1 for GGUF .1 interleave parity.
+  const std::vector<std::uint16_t> pe_5d = rand_bf16(std::size_t(v_hidden) * 3u * v_tpatch * p2, 0.02);
+  std::vector<float> pe_w0(std::size_t(v_hidden) * 3u * p2);
+  std::vector<float> pe_w1(std::size_t(v_hidden) * 3u * p2);
+  for (std::size_t o = 0; o < std::size_t(v_hidden); ++o) {
+    for (std::size_t c = 0; c < 3u; ++c) {
+      for (std::size_t k = 0; k < p2; ++k) {
+        pe_w0[(o * 3u + c) * p2 + k] = tela::bf16::to_f32(pe_5d[((o * 3u + c) * 2u + 0u) * p2 + k]);
+        pe_w1[(o * 3u + c) * p2 + k] = tela::bf16::to_f32(pe_5d[((o * 3u + c) * 2u + 1u) * p2 + k]);
+      }
+    }
+  }
+  const auto pe_b = rand_bf16(v_hidden, 0.01);
+  const auto pos = rand_bf16(std::size_t(v_pos_grid) * v_pos_grid * v_hidden, 0.05);
+  const auto ln1_w = rand_bf16(v_hidden, 0.1), ln1_b = rand_bf16(v_hidden, 0.01);
+  const auto ln2_w = rand_bf16(v_hidden, 0.1), ln2_b = rand_bf16(v_hidden, 0.01);
+  const auto qkv_w = rand_bf16(std::size_t(3 * v_hidden) * v_hidden, 0.02), qkv_b = rand_bf16(3 * v_hidden, 0.01);
+  const auto proj_w = rand_bf16(std::size_t(v_hidden) * v_hidden, 0.02), proj_b = rand_bf16(v_hidden, 0.01);
+  const auto fc1_w = rand_bf16(std::size_t(v_ffn) * v_hidden, 0.02), fc1_b = rand_bf16(v_ffn, 0.01);
+  const auto fc2_w = rand_bf16(std::size_t(v_hidden) * v_ffn, 0.02), fc2_b = rand_bf16(v_hidden, 0.01);
+  const auto mn_w = rand_bf16(v_hidden, 0.1), mn_b = rand_bf16(v_hidden, 0.01);
+  const auto m1_w = rand_bf16(std::size_t(v_merged) * v_merged, 0.01), m1_b = rand_bf16(v_merged, 0.01);
+  const auto m2_w = rand_bf16(std::size_t(hidden) * v_merged, 0.01), m2_b = rand_bf16(hidden, 0.01);
+
+  // 1. Reference Safetensors checkpoint with BF16 vision tower.
+  struct T {
+    std::string name;
+    tela::Dtype dtype;
+    std::vector<std::int64_t> shape;
+    std::vector<std::byte> bytes;
+  };
+  std::vector<T> st_store;
+  auto st_bf16 = [&](std::string name, std::vector<std::int64_t> shape, const std::vector<std::uint16_t>& v) {
+    std::vector<std::byte> raw(v.size() * sizeof(std::uint16_t));
+    std::memcpy(raw.data(), v.data(), raw.size());
+    st_store.push_back({std::move(name), tela::Dtype::bf16, std::move(shape), std::move(raw)});
+  };
+  auto st_f32_zero = [&](std::string name, std::vector<std::int64_t> shape, std::size_t n) {
+    st_store.push_back({std::move(name), tela::Dtype::f32, std::move(shape),
+                        std::vector<std::byte>(n * sizeof(float), std::byte{0})});
+  };
+  st_bf16("model.language_model.embed_tokens.weight", {vocab, hidden}, rand_bf16(vocab * hidden, 0.05));
+  st_f32_zero("model.language_model.norm.weight", {hidden}, hidden);
+  const std::string lp = "model.language_model.layers.0.";
+  st_f32_zero(lp + "input_layernorm.weight", {hidden}, hidden);
+  st_f32_zero(lp + "post_attention_layernorm.weight", {hidden}, hidden);
+  st_f32_zero(lp + "self_attn.q_norm.weight", {head_dim}, head_dim);
+  st_f32_zero(lp + "self_attn.k_norm.weight", {head_dim}, head_dim);
+  st_bf16(lp + "self_attn.q_proj.weight", {2 * q_dim, hidden}, rand_bf16(2 * q_dim * hidden, 0.02));
+  st_bf16(lp + "self_attn.k_proj.weight", {kv_dim, hidden}, rand_bf16(kv_dim * hidden, 0.02));
+  st_bf16(lp + "self_attn.v_proj.weight", {kv_dim, hidden}, rand_bf16(kv_dim * hidden, 0.02));
+  st_bf16(lp + "self_attn.o_proj.weight", {hidden, q_dim}, rand_bf16(hidden * q_dim, 0.02));
+  st_bf16(lp + "mlp.gate_proj.weight", {inter, hidden}, rand_bf16(inter * hidden, 0.02));
+  st_bf16(lp + "mlp.up_proj.weight", {inter, hidden}, rand_bf16(inter * hidden, 0.02));
+  st_bf16(lp + "mlp.down_proj.weight", {hidden, inter}, rand_bf16(hidden * inter, 0.02));
+
+  const std::string vp = "model.visual.";
+  st_bf16(vp + "patch_embed.proj.weight", {v_hidden, 3, v_tpatch, v_patch, v_patch}, pe_5d);
+  st_bf16(vp + "patch_embed.proj.bias", {v_hidden}, pe_b);
+  st_bf16(vp + "pos_embed.weight", {v_pos_grid * v_pos_grid, v_hidden}, pos);
+  st_bf16(vp + "blocks.0.norm1.weight", {v_hidden}, ln1_w);
+  st_bf16(vp + "blocks.0.norm1.bias", {v_hidden}, ln1_b);
+  st_bf16(vp + "blocks.0.norm2.weight", {v_hidden}, ln2_w);
+  st_bf16(vp + "blocks.0.norm2.bias", {v_hidden}, ln2_b);
+  st_bf16(vp + "blocks.0.attn.qkv.weight", {3 * v_hidden, v_hidden}, qkv_w);
+  st_bf16(vp + "blocks.0.attn.qkv.bias", {3 * v_hidden}, qkv_b);
+  st_bf16(vp + "blocks.0.attn.proj.weight", {v_hidden, v_hidden}, proj_w);
+  st_bf16(vp + "blocks.0.attn.proj.bias", {v_hidden}, proj_b);
+  st_bf16(vp + "blocks.0.mlp.linear_fc1.weight", {v_ffn, v_hidden}, fc1_w);
+  st_bf16(vp + "blocks.0.mlp.linear_fc1.bias", {v_ffn}, fc1_b);
+  st_bf16(vp + "blocks.0.mlp.linear_fc2.weight", {v_hidden, v_ffn}, fc2_w);
+  st_bf16(vp + "blocks.0.mlp.linear_fc2.bias", {v_hidden}, fc2_b);
+  st_bf16(vp + "merger.norm.weight", {v_hidden}, mn_w);
+  st_bf16(vp + "merger.norm.bias", {v_hidden}, mn_b);
+  st_bf16(vp + "merger.linear_fc1.weight", {v_merged, v_merged}, m1_w);
+  st_bf16(vp + "merger.linear_fc1.bias", {v_merged}, m1_b);
+  st_bf16(vp + "merger.linear_fc2.weight", {hidden, v_merged}, m2_w);
+  st_bf16(vp + "merger.linear_fc2.bias", {hidden}, m2_b);
+
+  const fs::path st_path = tmp.dir / "ref_vis.safetensors";
+  {
+    std::vector<std::pair<std::string, tela::TensorView>> tv;
+    for (const T& t : st_store) tv.push_back({t.name, tela::TensorView{t.dtype, t.shape, t.bytes.data(), t.bytes.size()}});
+    tela::write_safetensors(st_path, tv);
+  }
+
+  // 2. Identical GGUF text model + sibling mmproj-BF16.gguf (and isolated text-only dir).
+  auto write_gguf = [](const fs::path& path,
+                       const std::vector<std::pair<std::string, std::vector<std::uint8_t>>>& kvs,
+                       const std::vector<std::tuple<std::string, std::vector<std::uint64_t>, std::uint32_t,
+                                                    std::vector<std::uint8_t>>>& tensors) {
+    std::vector<std::uint8_t> buf = {'G', 'G', 'U', 'F'};
+    auto le32 = [&](std::uint32_t v) {
+      for (int i = 0; i < 4; ++i) buf.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu));
+    };
+    auto le64 = [&](std::uint64_t v) {
+      for (int i = 0; i < 8; ++i) buf.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu));
+    };
+    auto wstr = [&](std::string_view s) {
+      le64(s.size());
+      buf.insert(buf.end(), s.begin(), s.end());
+    };
+    le32(3u);
+    le64(tensors.size());
+    le64(kvs.size());
+    for (const auto& [k, v] : kvs) {
+      wstr(k);
+      buf.insert(buf.end(), v.begin(), v.end());
+    }
+    std::uint64_t rel = 0;
+    for (const auto& [name, ne, gt, data] : tensors) {
+      wstr(name);
+      le32(static_cast<std::uint32_t>(ne.size()));
+      for (std::uint64_t d : ne) le64(d);
+      le32(gt);
+      le64(rel);
+      rel = ((rel + data.size() + 31u) / 32u) * 32u;
+    }
+    while ((buf.size() % 32u) != 0u) buf.push_back(0u);
+    const std::size_t base = buf.size();
+    for (const auto& [name, ne, gt, data] : tensors) {
+      buf.insert(buf.end(), data.begin(), data.end());
+      while (((buf.size() - base) % 32u) != 0u) buf.push_back(0u);
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+  };
+  auto enc_u32 = [](std::uint32_t v) {
+    std::vector<std::uint8_t> e = {4, 0, 0, 0};
+    for (int i = 0; i < 4; ++i) e.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu));
+    return e;
+  };
+  auto enc_f32 = [](float v) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    std::vector<std::uint8_t> e = {6, 0, 0, 0};
+    for (int i = 0; i < 4; ++i) e.push_back(static_cast<std::uint8_t>((bits >> (8 * i)) & 0xFFu));
+    return e;
+  };
+  auto enc_str = [](std::string_view s) {
+    std::vector<std::uint8_t> e = {8, 0, 0, 0};
+    const std::uint64_t n = s.size();
+    for (int i = 0; i < 8; ++i) e.push_back(static_cast<std::uint8_t>((n >> (8 * i)) & 0xFFu));
+    e.insert(e.end(), s.begin(), s.end());
+    return e;
+  };
+  auto enc_bool = [](bool b) { return std::vector<std::uint8_t>{7, 0, 0, 0, b ? std::uint8_t(1) : std::uint8_t(0)}; };
+  auto raw_f32 = [](const std::vector<float>& v) {
+    std::vector<std::uint8_t> out(v.size() * sizeof(float));
+    std::memcpy(out.data(), v.data(), out.size());
+    return out;
+  };
+  auto raw_bf16 = [](const std::vector<std::uint16_t>& v) {
+    std::vector<std::uint8_t> out(v.size() * sizeof(std::uint16_t));
+    std::memcpy(out.data(), v.data(), out.size());
+    return out;
+  };
+
+  auto write_text_model = [&](const fs::path& dst) {
+    const std::vector<std::pair<std::string, std::vector<std::uint8_t>>> kvs = {
+        {"general.architecture", enc_str("qwen35")},
+        {"qwen35.block_count", enc_u32(1)},
+        {"qwen35.embedding_length", enc_u32(hidden)},
+        {"qwen35.feed_forward_length", enc_u32(inter)},
+        {"qwen35.attention.head_count", enc_u32(q_heads)},
+        {"qwen35.attention.head_count_kv", enc_u32(kv_heads)},
+        {"qwen35.attention.key_length", enc_u32(head_dim)},
+        {"qwen35.rope.dimension_count", enc_u32(rotary_dim)},
+        {"qwen35.rope.freq_base", enc_f32(10000000.0f)},
+        {"qwen35.attention.layer_norm_rms_epsilon", enc_f32(1e-6f)},
+    };
+    const std::vector<std::uint16_t> z_emb(vocab * hidden, 0);
+    const std::vector<float> f1_h(hidden, 1.0f), f1_hd(head_dim, 1.0f);
+    const std::vector<std::uint16_t> z_q(2 * q_dim * hidden, 0), z_kv(kv_dim * hidden, 0), z_o(hidden * q_dim, 0),
+        z_m(inter * hidden, 0);
+    write_gguf(dst, kvs,
+               {
+                   {"token_embd.weight", {hidden, vocab}, 30u, raw_bf16(z_emb)},
+                   {"output_norm.weight", {hidden}, 0u, raw_f32(f1_h)},
+                   {"blk.0.attn_norm.weight", {hidden}, 0u, raw_f32(f1_h)},
+                   {"blk.0.post_attention_norm.weight", {hidden}, 0u, raw_f32(f1_h)},
+                   {"blk.0.attn_q.weight", {hidden, 2 * q_dim}, 30u, raw_bf16(z_q)},
+                   {"blk.0.attn_k.weight", {hidden, kv_dim}, 30u, raw_bf16(z_kv)},
+                   {"blk.0.attn_v.weight", {hidden, kv_dim}, 30u, raw_bf16(z_kv)},
+                   {"blk.0.attn_output.weight", {q_dim, hidden}, 30u, raw_bf16(z_o)},
+                   {"blk.0.attn_q_norm.weight", {head_dim}, 0u, raw_f32(f1_hd)},
+                   {"blk.0.attn_k_norm.weight", {head_dim}, 0u, raw_f32(f1_hd)},
+                   {"blk.0.ffn_gate.weight", {hidden, inter}, 30u, raw_bf16(z_m)},
+                   {"blk.0.ffn_up.weight", {hidden, inter}, 30u, raw_bf16(z_m)},
+                   {"blk.0.ffn_down.weight", {inter, hidden}, 30u, raw_bf16(z_m)},
+               });
+  };
+
+  const fs::path gguf_dir = tmp.dir / "gguf_with_mmproj";
+  const fs::path isolated_dir = tmp.dir / "gguf_no_mmproj";
+  fs::create_directories(gguf_dir);
+  fs::create_directories(isolated_dir);
+  const fs::path gguf_path = gguf_dir / "qwen35.gguf";
+  const fs::path isolated_path = isolated_dir / "qwen35.gguf";
+  write_text_model(gguf_path);
+  write_text_model(isolated_path);
+
+  write_gguf(gguf_dir / "mmproj-BF16.gguf",
+             {
+                 {"general.architecture", enc_str("clip")},
+                 {"general.type", enc_str("mmproj")},
+                 {"clip.has_vision_encoder", enc_bool(true)},
+                 {"clip.vision.projection_dim", enc_u32(hidden)},
+                 {"clip.vision.patch_size", enc_u32(v_patch)},
+                 {"clip.vision.embedding_length", enc_u32(v_hidden)},
+                 {"clip.vision.feed_forward_length", enc_u32(v_ffn)},
+                 {"clip.vision.block_count", enc_u32(1)},
+                 {"clip.vision.attention.head_count", enc_u32(v_heads)},
+                 {"clip.vision.spatial_merge_size", enc_u32(2)},
+                 {"clip.projector_type", enc_str("qwen3vl_merger")},
+             },
+             {
+                 {"v.patch_embd.weight", {v_patch, v_patch, 3, v_hidden}, 0u, raw_f32(pe_w0)},
+                 {"v.patch_embd.weight.1", {v_patch, v_patch, 3, v_hidden}, 0u, raw_f32(pe_w1)},
+                 {"v.patch_embd.bias", {v_hidden}, 0u, raw_f32(to_f32(pe_b))},
+                 {"v.position_embd.weight", {v_hidden, v_pos_grid * v_pos_grid}, 0u, raw_f32(to_f32(pos))},
+                 {"v.blk.0.ln1.weight", {v_hidden}, 0u, raw_f32(to_f32(ln1_w))},
+                 {"v.blk.0.ln1.bias", {v_hidden}, 0u, raw_f32(to_f32(ln1_b))},
+                 {"v.blk.0.ln2.weight", {v_hidden}, 0u, raw_f32(to_f32(ln2_w))},
+                 {"v.blk.0.ln2.bias", {v_hidden}, 0u, raw_f32(to_f32(ln2_b))},
+                 {"v.blk.0.attn_qkv.weight", {v_hidden, 3 * v_hidden}, 30u, raw_bf16(qkv_w)},
+                 {"v.blk.0.attn_qkv.bias", {3 * v_hidden}, 0u, raw_f32(to_f32(qkv_b))},
+                 {"v.blk.0.attn_out.weight", {v_hidden, v_hidden}, 30u, raw_bf16(proj_w)},
+                 {"v.blk.0.attn_out.bias", {v_hidden}, 0u, raw_f32(to_f32(proj_b))},
+                 {"v.blk.0.ffn_up.weight", {v_hidden, v_ffn}, 30u, raw_bf16(fc1_w)},
+                 {"v.blk.0.ffn_up.bias", {v_ffn}, 0u, raw_f32(to_f32(fc1_b))},
+                 {"v.blk.0.ffn_down.weight", {v_ffn, v_hidden}, 30u, raw_bf16(fc2_w)},
+                 {"v.blk.0.ffn_down.bias", {v_hidden}, 0u, raw_f32(to_f32(fc2_b))},
+                 {"v.post_ln.weight", {v_hidden}, 0u, raw_f32(to_f32(mn_w))},
+                 {"v.post_ln.bias", {v_hidden}, 0u, raw_f32(to_f32(mn_b))},
+                 {"mm.0.weight", {v_merged, v_merged}, 30u, raw_bf16(m1_w)},
+                 {"mm.0.bias", {v_merged}, 0u, raw_f32(to_f32(m1_b))},
+                 {"mm.2.weight", {v_merged, hidden}, 30u, raw_bf16(m2_w)},
+                 {"mm.2.bias", {hidden}, 0u, raw_f32(to_f32(m2_b))},
+             });
+
+  std::vector<std::uint8_t> img_a(64u * 64u * 3u);
+  std::vector<std::uint8_t> img_b(64u * 64u * 3u);
+  for (std::size_t i = 0; i < img_a.size(); ++i) {
+    img_a[i] = static_cast<std::uint8_t>((i * 17u + 13u) & 0xFFu);
+    img_b[i] = static_cast<std::uint8_t>((i * 31u + 97u) & 0xFFu);
+  }
+  const std::array<tela::qwen35::ImageRef, 1> single_img = {{{img_a.data(), 64, 64, 0, 4, 4, nullptr}}};
+  const std::array<tela::qwen35::ImageRef, 1> dual_img = {{{img_a.data(), 64, 64, 0, 4, 4, img_b.data()}}};
+
+  // Actionable error on isolated GGUF without mmproj.
+  {
+    auto enc_no = tela::qwen35::Encoder::open(isolated_path);
+    TELA_TEST_CHECK(!enc_no->has_vision());
+    const std::string err = ::check::error_of([&] { (void)enc_no->encode_vision(single_img, ctx.stream.get()); });
+    TELA_TEST_CHECK(err.find("mmproj-BF16.gguf") != std::string::npos && err.find("64") != std::string::npos);
+  }
+
+  // Exact GPU parity between Safetensors model.visual.* and GGUF + auto-discovered mmproj-BF16.gguf.
+  auto enc_st = tela::qwen35::Encoder::open(st_path);
+  auto enc_gg = tela::qwen35::Encoder::open(gguf_path);
+  TELA_TEST_CHECK(enc_st->has_vision() && enc_gg->has_vision());
+  TELA_TEST_EQ(enc_gg->config().vision.temporal_patch, 2);
+
+  auto check_parity = [&](std::span<const tela::qwen35::ImageRef> imgs, const char* tag) {
+    const auto r_st = enc_st->encode_vision(imgs, ctx.stream.get());
+    const auto r_gg = enc_gg->encode_vision(imgs, ctx.stream.get());
+    TELA_TEST_EQ(r_st.rows, r_gg.rows);
+    TELA_TEST_EQ(r_st.dim, r_gg.dim);
+    double dot = 0.0, na = 0.0, nb = 0.0, d2 = 0.0;
+    for (std::size_t i = 0; i < r_st.tokens.size(); ++i) {
+      const double a = r_st.tokens[i], b = r_gg.tokens[i];
+      dot += a * b;
+      na += a * a;
+      nb += b * b;
+      d2 += (a - b) * (a - b);
+    }
+    const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb));
+    const double rl2 = std::sqrt(d2) / std::sqrt(na);
+    std::printf("mini_qwen35 gguf_mmproj vs safetensors (%s): cosine=%.6f rel_l2=%.6f\n", tag, cos_sim, rl2);
+    TELA_TEST_CHECK(cos_sim >= 0.99999 && rl2 <= 1e-4);
+  };
+  check_parity(single_img, "single_frame");
+  check_parity(dual_img, "dual_frame_t1_interleave");
+  enc_st->evict();
+  enc_gg->evict();
+}
+
 }  // namespace
 
 int main() {
@@ -1382,5 +1694,6 @@ int main() {
     test_mini_qwen35_encoder_and_eviction(ctx);
     test_qwen35_nonsquare_exl3_and_scalar_int8_plan();
     test_mini_qwen35_vision_and_mrope(ctx);
+    test_mini_qwen35_gguf_mmproj_gpu_parity(ctx);
   });
 }

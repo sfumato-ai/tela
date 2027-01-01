@@ -39,8 +39,12 @@ struct VisionConfig {
   std::string prefix;
 
   constexpr bool valid() const noexcept { return depth > 0 && hidden > 0 && heads > 0 && head_dim > 0; }
-  constexpr int patch_cols() const noexcept { return 3 * temporal_patch * patch_size * patch_size; }
-  constexpr int merged_cols() const noexcept { return hidden * spatial_merge * spatial_merge; }
+  constexpr int patch_cols() const noexcept {
+    return static_cast<int>(static_cast<std::int64_t>(3) * temporal_patch * patch_size * patch_size);
+  }
+  constexpr int merged_cols() const noexcept {
+    return static_cast<int>(static_cast<std::int64_t>(hidden) * spatial_merge * spatial_merge);
+  }
 };
 
 struct Config {
@@ -80,7 +84,8 @@ struct Config {
     return num_layers >= 3 ? (num_layers - 3) : (num_layers > 0 ? num_layers - 1 : 0);
   }
 
-  static Config probe(const checkpoint::Meta& meta, const std::filesystem::path& config_json = {});
+  static Config probe(const checkpoint::Meta& meta, const std::filesystem::path& config_json = {},
+                      const seppia::weights::gguf::File* vision_gguf = nullptr);
 };
 
 struct OpenOptions {
@@ -88,6 +93,7 @@ struct OpenOptions {
   int max_layers = 0;
   int device = -1;
   std::filesystem::path config_json;
+  std::filesystem::path mmproj_path;
 };
 
 struct ImageRef {
@@ -157,7 +163,8 @@ class Encoder {
   std::size_t vram_bytes() const noexcept;  // dead-wiring-ok: Wave M1 public encoder API
   std::size_t pin_bytes() const noexcept;
   static std::size_t estimate_pin_bytes(const std::filesystem::path& checkpoint,
-                                        const std::filesystem::path& config_json = {});
+                                        const std::filesystem::path& config_json = {},
+                                        const std::filesystem::path& mmproj_path = {});
 
  private:
   struct Impl;

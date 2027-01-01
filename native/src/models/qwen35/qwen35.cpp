@@ -213,6 +213,7 @@ class AsyncLayerStreamer {
 
 struct Encoder::Impl {
   checkpoint::Meta meta;
+  std::optional<seppia::weights::gguf::File> vision_gguf;
   Config cfg;
   detail::ModelPlan plan;
   std::optional<seppia::text::Tokenizer> tokenizer;
@@ -225,6 +226,7 @@ struct Encoder::Impl {
   Heap weight_heap;
   Arena scratch;
   std::unique_ptr<os::MappedFile> gguf_file;
+  std::unique_ptr<os::MappedFile> vision_gguf_file;
   PinnedUploader uploader{"qwen35_uploader_unpinned"};
   std::array<std::unique_ptr<Pinned>, 2> stage_host;
   std::unique_ptr<Pinned> embed_host;
@@ -236,9 +238,10 @@ struct Encoder::Impl {
   int ring_slots = 0;
   std::size_t reserved_scratch_bytes = 0;
 
-  Impl(checkpoint::Meta m, Config c, detail::ModelPlan p, std::optional<seppia::text::Tokenizer> tok, int layers,
-       int dev, std::size_t budget)
+  Impl(checkpoint::Meta m, std::optional<seppia::weights::gguf::File> vg, Config c, detail::ModelPlan p,
+       std::optional<seppia::text::Tokenizer> tok, int layers, int dev, std::size_t budget)
       : meta(std::move(m)),
+        vision_gguf(std::move(vg)),
         cfg(std::move(c)),
         plan(std::move(p)),
         tokenizer(std::move(tok)),
@@ -248,16 +251,21 @@ struct Encoder::Impl {
     gpu::DeviceGuard dg(device);
     facts = gpu::read(device);
     seppia_facts = gpu::to_seppia_facts(facts);
-    if (const auto* gm = std::get_if<checkpoint::GgufMeta>(&meta); gm != nullptr && gm->file.mapped_file() != nullptr) {
+    auto try_open_odirect = [](const fs::path& p) -> std::unique_ptr<os::MappedFile> {
       try {
-        gguf_file = std::make_unique<os::MappedFile>(gm->file.path());
+        return std::make_unique<os::MappedFile>(p);
       } catch (const std::exception& e) {
         perf::state().note("qwen35_gguf_odirect_fallback", e.what());
-        gguf_file.reset();
       } catch (...) {
         perf::state().note("qwen35_gguf_odirect_fallback", "unknown");
-        gguf_file.reset();
       }
+      return nullptr;
+    };
+    if (const auto* gm = std::get_if<checkpoint::GgufMeta>(&meta); gm != nullptr && gm->file.mapped_file() != nullptr) {
+      gguf_file = try_open_odirect(gm->file.path());
+    }
+    if (vision_gguf && vision_gguf->mapped_file() != nullptr) {
+      vision_gguf_file = try_open_odirect(vision_gguf->path());
     }
   }
 
@@ -809,9 +817,7 @@ struct Encoder::Impl {
   std::vector<VisionEmbedChunk> encode_vision_images(std::span<const ImageRef> images, int total_tokens,
                                                      cudaStream_t stream) {
     if (images.empty()) return {};
-    TELA_CHECK(plan.vision.present && cfg.vision.valid(),
-               "qwen35: image references require a Qwen3.5 safetensors checkpoint containing model.visual.* weights "
-               "(e.g. qwen3.5_27b_w4a8_int.safetensors); the loaded checkpoint has no vision tower");
+    detail::require_vision_present(cfg, plan.vision);
 
     const VisionConfig& vc = cfg.vision;
     const int m2 = vc.spatial_merge * vc.spatial_merge;
@@ -904,7 +910,9 @@ struct Encoder::Impl {
     auto* v_dev = static_cast<std::byte*>(v_heap.alloc(plan.vision.total_bytes, 256u));
     {
       detail::StagedCopies v_copies{};
-      detail::collect_vision_copies(meta, plan.vision, 0u, v_copies);
+      const seppia::weights::gguf::File* v_gguf = vision_gguf ? &(*vision_gguf) : nullptr;
+      const os::MappedFile* v_file = v_gguf != nullptr ? vision_gguf_file.get() : gguf_file.get();
+      detail::collect_vision_copies(meta, plan.vision, 0u, v_copies, v_gguf, v_file);
       std::vector<DevCopy> raw_copies;
       raw_copies.reserve(v_copies.raw.size());
       for (const detail::RawCopy& rc : v_copies.raw) {
@@ -984,14 +992,16 @@ std::unique_ptr<Encoder> Encoder::open(const fs::path& checkpoint, const fs::pat
                                        const OpenOptions& opts) {
   checkpoint::Meta meta = checkpoint::probe(checkpoint);
   Config cfg = Config::probe(meta, opts.config_json);
+  std::optional<sw::gguf::File> vision_gguf = detail::resolve_vision_gguf(meta, cfg, opts.mmproj_path);
+  if (vision_gguf) cfg = Config::probe(meta, opts.config_json, &(*vision_gguf));
   const int loaded = (opts.max_layers > 0) ? std::min(opts.max_layers, cfg.num_layers) : cfg.num_layers;
-  detail::ModelPlan plan = detail::build_model_plan(meta, cfg, loaded);
+  detail::ModelPlan plan = detail::build_model_plan(meta, cfg, loaded, vision_gguf ? &(*vision_gguf) : nullptr);
   auto tok = try_load_tokenizer(meta, cfg, checkpoint, tokenizer_path);
 
   int dev = opts.device;
   if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
-  auto impl = std::make_unique<Impl>(std::move(meta), std::move(cfg), std::move(plan), std::move(tok), loaded, dev,
-                                     opts.vram_budget_bytes);
+  auto impl = std::make_unique<Impl>(std::move(meta), std::move(vision_gguf), std::move(cfg), std::move(plan),
+                                     std::move(tok), loaded, dev, opts.vram_budget_bytes);
   return std::unique_ptr<Encoder>(new Encoder(std::move(impl)));
 }
 
@@ -1032,11 +1042,15 @@ std::size_t Encoder::pin_bytes() const noexcept {
   return std::max(plan_pin_bytes(impl_->plan), live_pin);
 }
 
-std::size_t Encoder::estimate_pin_bytes(const fs::path& checkpoint, const fs::path& config_json) {
+std::size_t Encoder::estimate_pin_bytes(const fs::path& checkpoint, const fs::path& config_json,
+                                        const fs::path& mmproj_path) {
   if (checkpoint.empty()) return PinnedUploader::staging_pin_bytes();
   const checkpoint::Meta meta = checkpoint::probe(checkpoint);
-  const Config cfg = Config::probe(meta, config_json);
-  const detail::ModelPlan plan = detail::build_model_plan(meta, cfg, cfg.num_layers);
+  Config cfg = Config::probe(meta, config_json);
+  const std::optional<sw::gguf::File> vision_gguf = detail::resolve_vision_gguf(meta, cfg, mmproj_path);
+  if (vision_gguf) cfg = Config::probe(meta, config_json, &(*vision_gguf));
+  const detail::ModelPlan plan =
+      detail::build_model_plan(meta, cfg, cfg.num_layers, vision_gguf ? &(*vision_gguf) : nullptr);
   return plan_pin_bytes(plan);
 }
 
