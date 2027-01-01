@@ -208,31 +208,90 @@ void for_each_modality(std::array<int, 3> sizes, Fn&& fn) {
   }
 }
 
-void run_mhc_pre_chunked(nn::Ctx& c, const __nv_bfloat16* s_cur, const float* proj_w, const float* bias, int m_attn,
-                         std::array<int, 3> sizes, int s, int hidden, int mhc_dim, __nv_bfloat16* h_post,
-                         __nv_bfloat16* h_res, __nv_bfloat16* inp, int token_chunk, cudaStream_t stream) {
-  const auto scope = c.scope();
+struct MhcPreSpec {
+  const float* proj_w = nullptr;
+  const float* bias = nullptr;
+  const float* pre_norm = nullptr;
+  const float* linear_g = nullptr;
+  float* g_logits = nullptr;
+  const __nv_bfloat16* post_branch_in = nullptr;
+  int m_attn = 1;
+  int pre_norm_modalities = 1;
+  int q_heads = 0;
+  int mhc_chunk = 0;
+  int sms = 0;
+  tela::magi2::ops::CacheHint cache_x = tela::magi2::ops::CacheHint::stream;
+};
+
+int pick_mhc_l2_chunk(int total_rows, int mhc_dim, std::size_t l2_bytes, int fallback_chunk,
+                      tela::magi2::ops::CacheHint& out_hint) noexcept {
+  out_hint = tela::magi2::ops::CacheHint::stream;
+  if (total_rows <= 0) return 0;
   constexpr int k_mhc_max_chunk = 65536;
-  const int chunk = std::min(s, std::max(token_chunk, k_mhc_max_chunk));
+  const std::size_t row_bytes = static_cast<std::size_t>(mhc_dim) * sizeof(__nv_bfloat16);
+  if (l2_bytes >= (std::size_t{16} << 20) && row_bytes > 0) {
+    const std::size_t budget = (l2_bytes * 5u) / 6u;
+    const int aligned = static_cast<int>((budget / row_bytes) & ~std::size_t{63});
+    if (aligned >= 256) {
+      out_hint = tela::magi2::ops::CacheHint::l2;
+      return std::min(total_rows, std::min(aligned, 4096));
+    }
+  }
+  return std::min(total_rows, std::max(fallback_chunk, k_mhc_max_chunk));
+}
+
+void run_mhc_pre_chunked(nn::Ctx& c, __nv_bfloat16* s_cur, std::array<int, 3> sizes, int s, int hidden, int mhc_dim,
+                         __nv_bfloat16* h_post, __nv_bfloat16* h_res, __nv_bfloat16* inp, const MhcPreSpec& spec,
+                         cudaStream_t stream) {
+  const auto scope = c.scope();
+  const int chunk = std::min(s, std::max(1, spec.mhc_chunk));
   auto h_logits = c.alloc<float>(chunk, 24);
+  std::size_t split_ws_bytes = tela::magi2::ops::skinny_proj_workspace_bytes(chunk, mhc_dim, 24, spec.sms, true);
+  if (spec.linear_g != nullptr && spec.q_heads > 0) {
+    split_ws_bytes = std::max(
+        split_ws_bytes, tela::magi2::ops::skinny_proj_workspace_bytes(chunk, hidden, spec.q_heads, spec.sms, false));
+  }
+  const nn::Workspace split_ws = (split_ws_bytes > 0) ? c.alloc_ws(split_ws_bytes) : nn::Workspace{};
   if (c.is_measuring()) return;
 
-  auto run_strip = [&](const float* pw, int ro, int nm) {
+  auto run_strip = [&](const float* pw, const float* pn, const float* lg, int ro, int nm) {
     for (int r0 = 0; r0 < nm; r0 += chunk) {
       const int cnt = std::min(chunk, nm - r0);
       const int r = ro + r0;
-      const __nv_bfloat16* sc = s_cur + std::size_t(r) * mhc_dim;
-      tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(sc, pw, bias, h_logits.data, cnt, mhc_dim, 24, k_rms_eps,
-                                                         stream);
-      tela::magi2::ops::mhc_pre(sc, h_logits.data, h_post + std::size_t(r) * 4u, h_res + std::size_t(r) * 16u,
-                                inp + std::size_t(r) * hidden, cnt, hidden, stream);
+      __nv_bfloat16* sc = s_cur + std::size_t(r) * mhc_dim;
+      __nv_bfloat16* hp = h_post + std::size_t(r) * 4u;
+      __nv_bfloat16* hr = h_res + std::size_t(r) * 16u;
+      __nv_bfloat16* xc = inp + std::size_t(r) * hidden;
+      if (spec.post_branch_in != nullptr) {
+        tela::magi2::ops::mhc_post(sc, spec.post_branch_in + std::size_t(r) * hidden, hp, hr, sc, cnt, hidden, stream);
+      }
+      tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(sc, pw, spec.bias, h_logits.data, cnt, mhc_dim, 24, k_rms_eps,
+                                                         stream, spec.cache_x, split_ws.data, split_ws.bytes);
+      if (pn != nullptr) {
+        tela::magi2::ops::mhc_pre_rms_norm(sc, h_logits.data, pn, k_rms_eps, hp, hr, xc, cnt, hidden, stream);
+      } else {
+        tela::magi2::ops::mhc_pre(sc, h_logits.data, hp, hr, xc, cnt, hidden, stream);
+      }
+      if (lg != nullptr) {
+        tela::magi2::ops::bf16_skinny_proj_to_f32(xc, lg, nullptr,
+                                                  spec.g_logits + std::size_t(r) * std::size_t(spec.q_heads), cnt,
+                                                  hidden, spec.q_heads, stream, tela::magi2::ops::CacheHint::stream,
+                                                  split_ws.data, split_ws.bytes);
+      }
     }
   };
-  if (m_attn == 1) {
-    run_strip(proj_w, 0, s);
+
+  const bool split_by_mod = (spec.m_attn > 1) || (spec.pre_norm != nullptr && spec.pre_norm_modalities > 1);
+  if (!split_by_mod) {
+    run_strip(spec.proj_w, spec.pre_norm, spec.linear_g, 0, s);
   } else {
     for_each_modality(sizes, [&](int m, int ro, int nm) {
-      run_strip(proj_w + std::size_t(m) * 24u * mhc_dim, ro, nm);
+      const float* pw = spec.proj_w + (spec.m_attn > 1 ? std::size_t(m) * 24u * mhc_dim : 0u);
+      const float* pn =
+          spec.pre_norm ? (spec.pre_norm + (spec.pre_norm_modalities > 1 ? std::size_t(m) * hidden : 0u)) : nullptr;
+      const float* lg =
+          spec.linear_g ? (spec.linear_g + (spec.m_attn > 1 ? std::size_t(m) * spec.q_heads * hidden : 0u)) : nullptr;
+      run_strip(pw, pn, lg, ro, nm);
     });
   }
 }
@@ -1203,42 +1262,35 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
     PiecePin attn_lease = acquire_piece(weights_, ring, lp.attn_piece, measuring);
     const LayerAttnWeights aw =
         weights_.bind_layer_attn(l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : attn_lease.ptr);
+    tela::magi2::ops::CacheHint mhc_cache_hint = tela::magi2::ops::CacheHint::stream;
+    const int mhc_chunk = pick_mhc_l2_chunk(eff_s, mhc_dim, profile_.facts.l2, token_chunk, mhc_cache_hint);
 
     {
-      const auto attn_scope = c.scope();
+      const auto layer_scope = c.scope();
       auto h_post = c.alloc<__nv_bfloat16>(eff_s, 4);
       auto h_res = c.alloc<__nv_bfloat16>(eff_s, 16);
       auto x_buf = c.alloc<__nv_bfloat16>(eff_s, hidden);
-      auto g_logits = c.alloc<float>(eff_s, cfg.q_heads);
 
-      run_mhc_pre_chunked(c, s_cur, aw.mhc_attn_proj, aw.mhc_attn_bias, m_attn, eff_sizes, eff_s, hidden, mhc_dim,
-                          h_post.data, h_res.data, x_buf.data, token_chunk, stream);
+      {
+        const auto attn_scope = c.scope();
+        auto g_logits = c.alloc<float>(eff_s, cfg.q_heads);
 
-      if (!measuring) {
-        if (m_attn == 1) {
-          norm::rms_norm(x_buf.data, aw.pre_norm, eff_s, hidden, k_rms_eps, x_buf.data, stream);
-        } else {
-          for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
-            norm::rms_norm(x_buf.data + std::size_t(ro) * hidden, aw.pre_norm + std::size_t(m) * hidden, nm, hidden,
-                           k_rms_eps, x_buf.data + std::size_t(ro) * hidden, stream);
-          });
-        }
-        if (cap_active) hessian_capture_->record_qkv(l, x_buf.data, eff_s, 0, eff_sizes, stream);
-      }
-
-      if (!measuring) {
-        if (m_attn == 1) {
-          tela::magi2::ops::bf16_skinny_proj_to_f32(x_buf.data, aw.linear_g, nullptr, g_logits.data, eff_s, hidden,
-                                                    cfg.q_heads, stream);
-        } else {
-          for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
-            tela::magi2::ops::bf16_skinny_proj_to_f32(x_buf.data + std::size_t(ro) * hidden,
-                                                      aw.linear_g + std::size_t(m) * cfg.q_heads * hidden, nullptr,
-                                                      g_logits.data + std::size_t(ro) * cfg.q_heads, nm, hidden,
-                                                      cfg.q_heads, stream);
-          });
-        }
-      }
+        run_mhc_pre_chunked(c, s_cur, eff_sizes, eff_s, hidden, mhc_dim, h_post.data, h_res.data, x_buf.data,
+                            MhcPreSpec{
+                                .proj_w = aw.mhc_attn_proj,
+                                .bias = aw.mhc_attn_bias,
+                                .pre_norm = aw.pre_norm,
+                                .linear_g = aw.linear_g,
+                                .g_logits = g_logits.data,
+                                .m_attn = m_attn,
+                                .pre_norm_modalities = m_attn,
+                                .q_heads = cfg.q_heads,
+                                .mhc_chunk = mhc_chunk,
+                                .sms = profile_.facts.sms,
+                                .cache_x = mhc_cache_hint,
+                            },
+                            stream);
+        if (!measuring && cap_active) hessian_capture_->record_qkv(l, x_buf.data, eff_s, 0, eff_sizes, stream);
 
       {
         const auto qkv_scope = c.scope();
@@ -1367,44 +1419,49 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         run_grouped_linear(c, seppia_facts_, aw.linear_proj, &ll.proj, m_attn, q_seq.data, eff_sizes, eff_s, hidden,
                            x_buf.data, sigma_dev, stream, token_chunk);
       }
-
-      if (!measuring) {
-        tela::magi2::ops::mhc_post(s_cur, x_buf.data, h_post.data, h_res.data, s_cur, eff_s, hidden, stream);
       }
-    }
 
-    {
-      const auto mlp_scope = c.scope();
-      auto h_post = c.alloc<__nv_bfloat16>(eff_s, 4);
-      auto h_res = c.alloc<__nv_bfloat16>(eff_s, 16);
-      auto branch_out = c.alloc<__nv_bfloat16>(eff_s, hidden);
+      PiecePin mlp_lease;
+      LayerDenseMlpWeights mw{};
+      if (!split_mlp) {
+        mw = weights_.bind_layer_mlp(
+            l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : attn_lease.ptr,
+            measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : attn_lease.ptr);
+      }
+      run_mhc_pre_chunked(c, s_cur, eff_sizes, eff_s, hidden, mhc_dim, h_post.data, h_res.data, x_buf.data,
+                          MhcPreSpec{
+                              .proj_w = aw.mhc_mlp_proj,
+                              .bias = aw.mhc_mlp_bias,
+                              .pre_norm = split_mlp ? nullptr : mw.pre_norm,
+                              .post_branch_in = x_buf.data,
+                              .m_attn = m_attn,
+                              .pre_norm_modalities = 3,
+                              .mhc_chunk = mhc_chunk,
+                              .sms = profile_.facts.sms,
+                              .cache_x = mhc_cache_hint,
+                          },
+                          stream);
+
+      if (split_mlp) {
+        attn_lease.release();
+        mlp_lease = acquire_piece(weights_, ring, lp.mlp_piece, measuring);
+        mw = weights_.bind_layer_mlp(
+            l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_lease.ptr,
+            measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_lease.ptr);
+        if (!measuring) {
+          for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
+            norm::rms_norm(x_buf.data + std::size_t(ro) * hidden, mw.pre_norm + std::size_t(m) * hidden, nm, hidden,
+                           k_rms_eps, x_buf.data + std::size_t(ro) * hidden, stream);
+          });
+        }
+      }
 
       if (!cfg.is_moe_layer(l)) {
-        auto prep_dense_x = [&](PiecePin& mlp_lease, __nv_bfloat16* x_norm_ptr) -> LayerDenseMlpWeights {
-          run_mhc_pre_chunked(c, s_cur, aw.mhc_mlp_proj, aw.mhc_mlp_bias, m_attn, eff_sizes, eff_s, hidden, mhc_dim,
-                              h_post.data, h_res.data, x_norm_ptr, token_chunk, stream);
-
-          if (split_mlp) attn_lease.release();
-          if (split_mlp) mlp_lease = acquire_piece(weights_, ring, lp.mlp_piece, measuring);
-          const std::byte* mlp_ptr = split_mlp ? mlp_lease.ptr : attn_lease.ptr;
-
-          const LayerDenseMlpWeights mw_gu = weights_.bind_layer_mlp(
-              l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr,
-              measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr);
-          if (!measuring) {
-            for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
-              norm::rms_norm(x_norm_ptr + std::size_t(ro) * hidden, mw_gu.pre_norm + std::size_t(m) * hidden, nm,
-                             hidden, k_rms_eps, x_norm_ptr + std::size_t(ro) * hidden, stream);
-            });
-            if (cap_active) hessian_capture_->record_mm_gate_up(l, x_norm_ptr, eff_s, 0, eff_sizes, stream);
-          }
-          return mw_gu;
-        };
+        if (!measuring && cap_active) hessian_capture_->record_mm_gate_up(l, x_buf.data, eff_s, 0, eff_sizes, stream);
+        const LayerDenseMlpWeights& mw_gu = mw;
 
         if (!split_down) {
-          auto x_norm = c.alloc<__nv_bfloat16>(eff_s, hidden);
-          PiecePin mlp_lease;
-          const LayerDenseMlpWeights mw_gu = prep_dense_x(mlp_lease, x_norm.data);
+          auto branch_out = c.alloc<__nv_bfloat16>(eff_s, hidden);
           for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
             const auto dense_hoist_scope = c.scope();
             const linear::ext::Weight gu_w = prepare_dense_weight(
@@ -1423,7 +1480,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               const auto chunk_scope = c.scope();
               auto gu_c = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.intermediate_size);
               auto act_c = c.alloc<__nv_bfloat16>(cnt, cfg.intermediate_size);
-              const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
+              const __nv_bfloat16* xc = x_buf.data ? (x_buf.data + std::size_t(r) * hidden) : nullptr;
               __nv_bfloat16* yc = branch_out.data ? (branch_out.data + std::size_t(r) * hidden) : nullptr;
               run_linear_chunked(c, seppia_facts_, gu_w, &gu_lf, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
                                  sigma_dev, stream, token_chunk);
@@ -1436,45 +1493,45 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             }
           });
           if (split_mlp) mlp_lease.release();
+          if (!measuring) {
+            tela::magi2::ops::mhc_post(s_cur, branch_out.data, h_post.data, h_res.data, s_cur, eff_s, hidden, stream);
+          }
         } else {
           auto act = c.alloc<__nv_bfloat16>(eff_s, cfg.intermediate_size);
-          {
-            const auto prep_dense_scope = c.scope();
-            auto x_norm = c.alloc<__nv_bfloat16>(eff_s, hidden);
-            PiecePin mlp_lease;
-            const LayerDenseMlpWeights mw_gu = prep_dense_x(mlp_lease, x_norm.data);
-            for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
-              const auto dense_hoist_scope = c.scope();
-              const linear::ext::Weight gu_w = prepare_dense_weight(
-                  c,
-                  slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size,
-                                   measuring),
-                  nm, token_chunk, false, stream);
-              const std::vector<lora::Factors>& gu_lf = ll.mm_gu[static_cast<std::size_t>(m)];
-              for (int r0 = 0; r0 < nm; r0 += token_chunk) {
-                const int cnt = std::min(token_chunk, nm - r0);
-                const int r = ro + r0;
-                const auto chunk_scope = c.scope();
-                auto gu_c = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.intermediate_size);
-                const __nv_bfloat16* xc = x_norm.data ? (x_norm.data + std::size_t(r) * hidden) : nullptr;
-                run_linear_chunked(c, seppia_facts_, gu_w, &gu_lf, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
-                                   sigma_dev, stream, token_chunk);
-                if (!measuring) {
-                  tela::magi2::ops::swiglu7_bf16(gu_c.data, act.data + std::size_t(r) * cfg.intermediate_size, cnt,
-                                                 cfg.intermediate_size, stream);
-                }
+          for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
+            const auto dense_hoist_scope = c.scope();
+            const linear::ext::Weight gu_w = prepare_dense_weight(
+                c,
+                slice_ext_weight(mw_gu.gate_up_proj, m * 2 * cfg.intermediate_size, 2 * cfg.intermediate_size,
+                                 measuring),
+                nm, token_chunk, false, stream);
+            const std::vector<lora::Factors>& gu_lf = ll.mm_gu[static_cast<std::size_t>(m)];
+            for (int r0 = 0; r0 < nm; r0 += token_chunk) {
+              const int cnt = std::min(token_chunk, nm - r0);
+              const int r = ro + r0;
+              const auto chunk_scope = c.scope();
+              auto gu_c = c.alloc<__nv_bfloat16>(cnt, 2 * cfg.intermediate_size);
+              const __nv_bfloat16* xc = x_buf.data ? (x_buf.data + std::size_t(r) * hidden) : nullptr;
+              run_linear_chunked(c, seppia_facts_, gu_w, &gu_lf, xc, cnt, 2 * cfg.intermediate_size, gu_c.data,
+                                 sigma_dev, stream, token_chunk);
+              if (!measuring) {
+                tela::magi2::ops::swiglu7_bf16(gu_c.data, act.data + std::size_t(r) * cfg.intermediate_size, cnt,
+                                               cfg.intermediate_size, stream);
               }
-            });
-            if (split_mlp) mlp_lease.release();
-          }
+            }
+          });
+          if (split_mlp) mlp_lease.release();
           if (cap_active) hessian_capture_->record_mm_down(l, act.data, eff_s, 0, eff_sizes, stream);
           PiecePin dn_lease = acquire_piece(weights_, ring, lp.mlp_down_piece, measuring);
           const LayerDenseMlpWeights mw_dn = weights_.bind_layer_mlp(
               l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : dn_lease.ptr,
               measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : dn_lease.ptr);
           run_grouped_linear(c, seppia_facts_, mw_dn.down_proj, &ll.mm_dn, 3, act.data, eff_sizes, eff_s, hidden,
-                             branch_out.data, sigma_dev, stream, token_chunk);
+                             x_buf.data, sigma_dev, stream, token_chunk);
           dn_lease.release();
+          if (!measuring) {
+            tela::magi2::ops::mhc_post(s_cur, x_buf.data, h_post.data, h_res.data, s_cur, eff_s, hidden, stream);
+          }
         }
       } else {
         const int mid = cfg.split_merge_intermediate;
@@ -1483,33 +1540,16 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
         const int top_k = cfg.moe_top_k;
         const int e_inter = cfg.expert_intermediate;
 
+        auto branch_out = c.alloc<__nv_bfloat16>(eff_s, hidden);
         auto split_out = c.alloc<__nv_bfloat16>(eff_s, mid);
-        PiecePin mlp_lease;
-        LayerDenseMlpWeights mw{};
+        const nn::Tensor<__nv_bfloat16> x_norm{x_buf.data, eff_s, hidden};
 
         {
           const auto prep_mlp_scope = c.scope();
-          auto x_norm = c.alloc<__nv_bfloat16>(eff_s, hidden);
-          run_mhc_pre_chunked(c, s_cur, aw.mhc_mlp_proj, aw.mhc_mlp_bias, m_attn, eff_sizes, eff_s, hidden, mhc_dim,
-                              h_post.data, h_res.data, x_norm.data, token_chunk, stream);
-
-          if (split_mlp) attn_lease.release();
-          if (split_mlp) mlp_lease = acquire_piece(weights_, ring, lp.mlp_piece, measuring);
-          const std::byte* mlp_ptr = split_mlp ? mlp_lease.ptr : attn_lease.ptr;
-          mw = weights_.bind_layer_mlp(
-              l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr,
-              measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : mlp_ptr);
-
-          if (!measuring) {
-            for_each_modality(eff_sizes, [&](int m, int ro, int nm) {
-              norm::rms_norm(x_norm.data + std::size_t(ro) * hidden, mw.pre_norm + std::size_t(m) * hidden, nm, hidden,
-                             k_rms_eps, x_norm.data + std::size_t(ro) * hidden, stream);
-            });
-            if (cap_active) {
-              hessian_capture_->record_split(l, x_norm.data, eff_s, 0, eff_sizes, stream);
-              hessian_capture_->record_shared_gate_up(l, x_norm.data, eff_s, 0, eff_sizes, stream);
-              hessian_capture_->record_modality_gate_up(l, x_norm.data, eff_s, 0, eff_sizes, stream);
-            }
+          if (!measuring && cap_active) {
+            hessian_capture_->record_split(l, x_norm.data, eff_s, 0, eff_sizes, stream);
+            hessian_capture_->record_shared_gate_up(l, x_norm.data, eff_s, 0, eff_sizes, stream);
+            hessian_capture_->record_modality_gate_up(l, x_norm.data, eff_s, 0, eff_sizes, stream);
           }
 
           const int active_modalities =
@@ -1599,7 +1639,8 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           });
         }
 
-        auto routed_heads = c.alloc<__nv_bfloat16>(eff_s, mid);
+        nn::Tensor<__nv_bfloat16> routed_heads =
+            (mid <= hidden) ? nn::Tensor<__nv_bfloat16>{x_buf.data, eff_s, mid} : c.alloc<__nv_bfloat16>(eff_s, mid);
         if (!measuring) {
           tela::magi2::ops::heads_to_hsd_bf16(split_out.data, routed_heads.data, eff_s, cfg.moe_heads,
                                                             d_head, stream);
@@ -1877,16 +1918,14 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             run_linear_chunked(c, seppia_facts_, merge_w, &ll.merge, rc, cnt, hidden, merge_c.data, sigma_dev, stream,
                                token_chunk);
             if (!measuring) {
-              norm::add_inplace(branch_out.data + std::size_t(r0) * hidden, merge_c.data,
-                                static_cast<std::size_t>(cnt) * hidden, stream);
+              tela::magi2::ops::mhc_post_add(s_cur + std::size_t(r0) * mhc_dim,
+                                             branch_out.data + std::size_t(r0) * hidden, merge_c.data,
+                                             h_post.data + std::size_t(r0) * 4u, h_res.data + std::size_t(r0) * 16u,
+                                             s_cur + std::size_t(r0) * mhc_dim, cnt, hidden, stream);
             }
           }
         }
         if (split_mlp) mlp_lease.release();
-      }
-
-      if (!measuring) {
-        tela::magi2::ops::mhc_post(s_cur, branch_out.data, h_post.data, h_res.data, s_cur, eff_s, hidden, stream);
       }
     }
 

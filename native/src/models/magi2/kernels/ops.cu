@@ -11,6 +11,8 @@
 
 #include <cuda_fp16.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +34,70 @@ constexpr float k_neg_ln_10000 = -9.210340371976184f;
 using kernels::is_aligned16;
 
 __device__ __forceinline__ float bf16_roundtrip_f32(float v) { return to_f32(from_f32<__nv_bfloat16>(v)); }
+
+__device__ __forceinline__ std::uint32_t bf16_add_pair(std::uint32_t a_pair, std::uint32_t b_pair) {
+  return kernels::pack_bf16x2(kernels::bf16_lo_to_f32(a_pair) + kernels::bf16_lo_to_f32(b_pair),
+                              kernels::bf16_hi_to_f32(a_pair) + kernels::bf16_hi_to_f32(b_pair));
+}
+
+__device__ __forceinline__ float bf16x8_sum_sq(uint4 v) {
+  const float x0 = kernels::bf16_lo_to_f32(v.x);
+  const float x1 = kernels::bf16_hi_to_f32(v.x);
+  const float x2 = kernels::bf16_lo_to_f32(v.y);
+  const float x3 = kernels::bf16_hi_to_f32(v.y);
+  const float x4 = kernels::bf16_lo_to_f32(v.z);
+  const float x5 = kernels::bf16_hi_to_f32(v.z);
+  const float x6 = kernels::bf16_lo_to_f32(v.w);
+  const float x7 = kernels::bf16_hi_to_f32(v.w);
+  return fmaf(x0, x0,
+              fmaf(x1, x1, fmaf(x2, x2, fmaf(x3, x3, fmaf(x4, x4, fmaf(x5, x5, fmaf(x6, x6, x7 * x7)))))));
+}
+
+__device__ __forceinline__ void mhc_sinkhorn_warp4(const float* __restrict__ row, __nv_bfloat16* __restrict__ post_out,
+                                                   __nv_bfloat16* __restrict__ res_out, int lane) {
+  if (lane >= 4) return;
+  const int i = lane;
+  post_out[i] = from_f32<__nv_bfloat16>(2.0f * kernels::sigmoid_f32(row[4 + i]));
+
+  const float r0 = row[8 + i * 4 + 0];
+  const float r1 = row[8 + i * 4 + 1];
+  const float r2 = row[8 + i * 4 + 2];
+  const float r3 = row[8 + i * 4 + 3];
+  const float mx = fmaxf(fmaxf(r0, r1), fmaxf(r2, r3));
+  const float e0 = expf(r0 - mx);
+  const float e1 = expf(r1 - mx);
+  const float e2 = expf(r2 - mx);
+  const float e3 = expf(r3 - mx);
+  const float inv = 1.0f / (e0 + e1 + e2 + e3);
+  float m0 = e0 * inv + k_sinkhorn_eps;
+  float m1 = e1 * inv + k_sinkhorn_eps;
+  float m2 = e2 * inv + k_sinkhorn_eps;
+  float m3 = e3 * inv + k_sinkhorn_eps;
+
+  for (int it = 0; it < k_sinkhorn_iters; ++it) {
+    auto norm_col = [](float& v) {
+      const float c0 = __shfl_sync(0x0Fu, v, 0);
+      const float c1 = __shfl_sync(0x0Fu, v, 1);
+      const float c2 = __shfl_sync(0x0Fu, v, 2);
+      const float c3 = __shfl_sync(0x0Fu, v, 3);
+      v *= 1.0f / (c0 + c1 + c2 + c3 + k_sinkhorn_eps);
+    };
+    norm_col(m0);
+    norm_col(m1);
+    norm_col(m2);
+    norm_col(m3);
+    const float inv_r = 1.0f / (m0 + m1 + m2 + m3 + k_sinkhorn_eps);
+    m0 *= inv_r;
+    m1 *= inv_r;
+    m2 *= inv_r;
+    m3 *= inv_r;
+  }
+
+  res_out[i * 4 + 0] = from_f32<__nv_bfloat16>(m0);
+  res_out[i * 4 + 1] = from_f32<__nv_bfloat16>(m1);
+  res_out[i * 4 + 2] = from_f32<__nv_bfloat16>(m2);
+  res_out[i * 4 + 3] = from_f32<__nv_bfloat16>(m3);
+}
 
 __global__ void __launch_bounds__(k_block)
 mhc_sinkhorn_kernel(const float* __restrict__ h_logits, __nv_bfloat16* __restrict__ h_post,
@@ -153,6 +219,122 @@ mhc_mix_pre_scalar_kernel(const __nv_bfloat16* __restrict__ s, const float* __re
   inp[idx] = from_f32<__nv_bfloat16>(acc);
 }
 
+template <int Threads, int VecsPerThread>
+__global__ void __launch_bounds__(Threads)
+mhc_pre_rms_norm_vec8_kernel(const uint4* __restrict__ s, const float* __restrict__ h_logits,
+                             const float* __restrict__ pre_norm, float eps, __nv_bfloat16* __restrict__ h_post,
+                             __nv_bfloat16* __restrict__ h_res, uint4* __restrict__ inp, int tokens, int vec_cols) {
+  const int t = static_cast<int>(blockIdx.x);
+  if (t >= tokens) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  __shared__ float shared[Threads / 32];
+  __shared__ float s_w[4];
+
+  const float* row_logits = h_logits + std::size_t(t) * 24u;
+  if (tid < 4) s_w[tid] = bf16_roundtrip_f32(kernels::sigmoid_f32(row_logits[tid]));
+  __syncthreads();
+
+  const float w0 = s_w[0];
+  const float w1 = s_w[1];
+  const float w2 = s_w[2];
+  const float w3 = s_w[3];
+
+  const std::size_t vc_stride = static_cast<std::size_t>(vec_cols);
+  const uint4* s_tok = s + std::size_t(t) * 4u * vc_stride;
+  uint4* dst = inp + std::size_t(t) * vc_stride;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+
+  uint4 held[VecsPerThread];
+  float ss = 0.0f;
+#pragma unroll
+  for (int i = 0; i < VecsPerThread; ++i) {
+    const int vc = tid + i * Threads;
+    if (vc < vec_cols) {
+      const uint4 v0 = l2::ld_kv<l2::Evict::first>(s_tok + vc, pol);
+      const uint4 v1 = l2::ld_kv<l2::Evict::first>(s_tok + vc_stride + vc, pol);
+      const uint4 v2 = l2::ld_kv<l2::Evict::first>(s_tok + 2u * vc_stride + vc, pol);
+      const uint4 v3 = l2::ld_kv<l2::Evict::first>(s_tok + 3u * vc_stride + vc, pol);
+      const uint4 y = make_uint4(mhc_pre_pair(v0.x, v1.x, v2.x, v3.x, w0, w1, w2, w3),
+                                 mhc_pre_pair(v0.y, v1.y, v2.y, v3.y, w0, w1, w2, w3),
+                                 mhc_pre_pair(v0.z, v1.z, v2.z, v3.z, w0, w1, w2, w3),
+                                 mhc_pre_pair(v0.w, v1.w, v2.w, v3.w, w0, w1, w2, w3));
+      held[i] = y;
+      ss += bf16x8_sum_sq(y);
+    }
+  }
+
+  const float inv = rsqrtf(kernels::block_reduce_sum<Threads>(ss, shared) / static_cast<float>(vec_cols * 8) + eps);
+  const float4* pn4 = reinterpret_cast<const float4*>(pre_norm);
+
+#pragma unroll
+  for (int i = 0; i < VecsPerThread; ++i) {
+    const int vc = tid + i * Threads;
+    if (vc < vec_cols) {
+      const uint4 y = held[i];
+      const float4 p0 = __ldg(pn4 + vc * 2);
+      const float4 p1 = __ldg(pn4 + vc * 2 + 1);
+      dst[vc] = make_uint4(kernels::pack_bf16x2(kernels::bf16_lo_to_f32(y.x) * inv * p0.x,
+                                                kernels::bf16_hi_to_f32(y.x) * inv * p0.y),
+                           kernels::pack_bf16x2(kernels::bf16_lo_to_f32(y.y) * inv * p0.z,
+                                                kernels::bf16_hi_to_f32(y.y) * inv * p0.w),
+                           kernels::pack_bf16x2(kernels::bf16_lo_to_f32(y.z) * inv * p1.x,
+                                                kernels::bf16_hi_to_f32(y.z) * inv * p1.y),
+                           kernels::pack_bf16x2(kernels::bf16_lo_to_f32(y.w) * inv * p1.z,
+                                                kernels::bf16_hi_to_f32(y.w) * inv * p1.w));
+    }
+  }
+
+  if (tid < 4) {
+    mhc_sinkhorn_warp4(row_logits, h_post + std::size_t(t) * 4u, h_res + std::size_t(t) * 16u, tid);
+  }
+}
+
+__global__ void __launch_bounds__(k_block)
+mhc_pre_rms_norm_scalar_kernel(const __nv_bfloat16* __restrict__ s, const float* __restrict__ h_logits,
+                               const float* __restrict__ pre_norm, float eps, __nv_bfloat16* __restrict__ h_post,
+                               __nv_bfloat16* __restrict__ h_res, __nv_bfloat16* __restrict__ inp, int tokens,
+                               int width) {
+  const int t = static_cast<int>(blockIdx.x);
+  if (t >= tokens) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  __shared__ float shared[k_block / 32];
+  __shared__ float s_w[4];
+
+  const float* row_logits = h_logits + std::size_t(t) * 24u;
+  if (tid < 4) s_w[tid] = bf16_roundtrip_f32(kernels::sigmoid_f32(row_logits[tid]));
+  __syncthreads();
+
+  const float w0 = s_w[0];
+  const float w1 = s_w[1];
+  const float w2 = s_w[2];
+  const float w3 = s_w[3];
+
+  const std::size_t w_stride = static_cast<std::size_t>(width);
+  const __nv_bfloat16* s_tok = s + std::size_t(t) * 4u * w_stride;
+  __nv_bfloat16* dst = inp + std::size_t(t) * w_stride;
+
+  float ss = 0.0f;
+  for (int c = tid; c < width; c += k_block) {
+    const float y = bf16_roundtrip_f32(
+        fmaf(w3, to_f32(s_tok[3u * w_stride + c]),
+             fmaf(w2, to_f32(s_tok[2u * w_stride + c]),
+                  fmaf(w1, to_f32(s_tok[w_stride + c]), w0 * to_f32(s_tok[c])))));
+    ss = fmaf(y, y, ss);
+  }
+  const float inv = rsqrtf(kernels::block_reduce_sum<k_block>(ss, shared) / static_cast<float>(width) + eps);
+  for (int c = tid; c < width; c += k_block) {
+    const float y = bf16_roundtrip_f32(
+        fmaf(w3, to_f32(s_tok[3u * w_stride + c]),
+             fmaf(w2, to_f32(s_tok[2u * w_stride + c]),
+                  fmaf(w1, to_f32(s_tok[w_stride + c]), w0 * to_f32(s_tok[c])))));
+    dst[c] = from_f32<__nv_bfloat16>(y * inv * __ldg(pre_norm + c));
+  }
+
+  if (tid < 4) {
+    mhc_sinkhorn_warp4(row_logits, h_post + std::size_t(t) * 4u, h_res + std::size_t(t) * 16u, tid);
+  }
+}
+
 __device__ __forceinline__ std::uint32_t mhc_post_pair(std::uint32_t b_pair, std::uint32_t r0_pair,
                                                        std::uint32_t r1_pair, std::uint32_t r2_pair,
                                                        std::uint32_t r3_pair, float p, float m0, float m1, float m2,
@@ -166,9 +348,11 @@ __device__ __forceinline__ std::uint32_t mhc_post_pair(std::uint32_t b_pair, std
   return kernels::pack_bf16x2(y0, y1);
 }
 
+template <bool HasAdd>
 __global__ void __launch_bounds__(k_block)
-mhc_post_vec8_kernel(const uint4* s_in, const uint4* __restrict__ branch_out, const __nv_bfloat16* __restrict__ h_post,
-                     const __nv_bfloat16* __restrict__ h_res, uint4* s_out, int tokens, int vec_cols) {
+mhc_post_vec8_kernel(const uint4* s_in, const uint4* __restrict__ branch_out, const uint4* __restrict__ branch_add,
+                     const __nv_bfloat16* __restrict__ h_post, const __nv_bfloat16* __restrict__ h_res, uint4* s_out,
+                     int tokens, int vec_cols) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   const std::size_t total = std::size_t(tokens) * std::size_t(vec_cols);
   if (idx >= total) return;
@@ -177,7 +361,12 @@ mhc_post_vec8_kernel(const uint4* s_in, const uint4* __restrict__ branch_out, co
   const std::size_t vc = idx - t * std::size_t(vec_cols);
   const std::size_t s_base = t * 4u * std::size_t(vec_cols) + vc;
 
-  const uint4 b_raw = branch_out[idx];
+  uint4 b_raw = branch_out[idx];
+  if constexpr (HasAdd) {
+    const uint4 a_raw = branch_add[idx];
+    b_raw = make_uint4(bf16_add_pair(b_raw.x, a_raw.x), bf16_add_pair(b_raw.y, a_raw.y),
+                       bf16_add_pair(b_raw.z, a_raw.z), bf16_add_pair(b_raw.w, a_raw.w));
+  }
   const uint4 r0 = s_in[s_base];
   const uint4 r1 = s_in[s_base + std::size_t(vec_cols)];
   const uint4 r2 = s_in[s_base + 2u * std::size_t(vec_cols)];
@@ -185,6 +374,7 @@ mhc_post_vec8_kernel(const uint4* s_in, const uint4* __restrict__ branch_out, co
 
   const __nv_bfloat16* hp = h_post + t * 4u;
   const __nv_bfloat16* hr = h_res + t * 16u;
+  const std::uint64_t pol = HasAdd ? l2::policy<l2::Evict::first>() : 0ull;
 
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -193,18 +383,24 @@ mhc_post_vec8_kernel(const uint4* s_in, const uint4* __restrict__ branch_out, co
     const float m1 = to_f32(hr[i * 4 + 1]);
     const float m2 = to_f32(hr[i * 4 + 2]);
     const float m3 = to_f32(hr[i * 4 + 3]);
-    s_out[s_base + std::size_t(i) * std::size_t(vec_cols)] = make_uint4(
+    const uint4 out_v = make_uint4(
         mhc_post_pair(b_raw.x, r0.x, r1.x, r2.x, r3.x, p, m0, m1, m2, m3),
         mhc_post_pair(b_raw.y, r0.y, r1.y, r2.y, r3.y, p, m0, m1, m2, m3),
         mhc_post_pair(b_raw.z, r0.z, r1.z, r2.z, r3.z, p, m0, m1, m2, m3),
         mhc_post_pair(b_raw.w, r0.w, r1.w, r2.w, r3.w, p, m0, m1, m2, m3));
+    if constexpr (HasAdd) {
+      l2::st16<l2::Evict::first>(s_out + s_base + std::size_t(i) * std::size_t(vec_cols), out_v, pol);
+    } else {
+      s_out[s_base + std::size_t(i) * std::size_t(vec_cols)] = out_v;
+    }
   }
 }
 
+template <bool HasAdd>
 __global__ void __launch_bounds__(k_block)
 mhc_post_scalar_kernel(const __nv_bfloat16* s_in, const __nv_bfloat16* __restrict__ branch_out,
-                       const __nv_bfloat16* __restrict__ h_post, const __nv_bfloat16* __restrict__ h_res,
-                       __nv_bfloat16* s_out, int tokens, int width) {
+                       const __nv_bfloat16* __restrict__ branch_add, const __nv_bfloat16* __restrict__ h_post,
+                       const __nv_bfloat16* __restrict__ h_res, __nv_bfloat16* s_out, int tokens, int width) {
   const std::size_t idx = std::size_t(blockIdx.x) * k_block + threadIdx.x;
   const std::size_t total = std::size_t(tokens) * std::size_t(width);
   if (idx >= total) return;
@@ -213,7 +409,8 @@ mhc_post_scalar_kernel(const __nv_bfloat16* s_in, const __nv_bfloat16* __restric
   const std::size_t c = idx - t * std::size_t(width);
   const std::size_t s_base = t * 4u * std::size_t(width) + c;
 
-  const float b = to_f32(branch_out[idx]);
+  float b = to_f32(branch_out[idx]);
+  if constexpr (HasAdd) b = bf16_roundtrip_f32(b + to_f32(branch_add[idx]));
   const float s0 = to_f32(s_in[s_base]);
   const float s1 = to_f32(s_in[s_base + std::size_t(width)]);
   const float s2 = to_f32(s_in[s_base + 2u * std::size_t(width)]);
@@ -305,20 +502,7 @@ __device__ __forceinline__ void split_f32x4_to_bf16(float4 w, uint2& hi_out, uin
   lo_out = make_uint2(*reinterpret_cast<const std::uint32_t*>(&q0), *reinterpret_cast<const std::uint32_t*>(&q1));
 }
 
-__device__ __forceinline__ float bf16x8_sum_sq(uint4 v) {
-  const float x0 = kernels::bf16_lo_to_f32(v.x);
-  const float x1 = kernels::bf16_hi_to_f32(v.x);
-  const float x2 = kernels::bf16_lo_to_f32(v.y);
-  const float x3 = kernels::bf16_hi_to_f32(v.y);
-  const float x4 = kernels::bf16_lo_to_f32(v.z);
-  const float x5 = kernels::bf16_hi_to_f32(v.z);
-  const float x6 = kernels::bf16_lo_to_f32(v.w);
-  const float x7 = kernels::bf16_hi_to_f32(v.w);
-  return fmaf(x0, x0,
-              fmaf(x1, x1, fmaf(x2, x2, fmaf(x3, x3, fmaf(x4, x4, fmaf(x5, x5, fmaf(x6, x6, x7 * x7)))))));
-}
-
-template <bool kRmsNorm, int kBN, bool kFastVec>
+template <bool kRmsNorm, int kBN, bool kFastVec, bool kCacheX, bool kSplitK = false>
 __global__ void __launch_bounds__(k_block, 2)
 skinny_proj_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ weight,
                                const float* __restrict__ bias, float* __restrict__ out, int rows, int cols,
@@ -359,6 +543,12 @@ skinny_proj_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, const float*
   const int t4 = lane & 3;
   const int m0 = static_cast<int>(blockIdx.x) * k_bm;
   const int n0 = static_cast<int>(blockIdx.y) * kBN;
+  const int sk = kSplitK ? static_cast<int>(blockIdx.z) : 0;
+  const int split_k = kSplitK ? static_cast<int>(gridDim.z) : 1;
+  const int total_kt = (cols + k_bk - 1) / k_bk;
+  const int kt_per_split = kSplitK ? ((total_kt + split_k - 1) / split_k) : total_kt;
+  const int k_begin = kSplitK ? (sk * kt_per_split * k_bk) : 0;
+  const int k_end = kSplitK ? min(cols, (sk + 1) * kt_per_split * k_bk) : cols;
 
   float sq_load[k_x_regs];
   if constexpr (kRmsNorm) {
@@ -376,8 +566,13 @@ skinny_proj_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, const float*
         const int xc = (c - xr * k_x_per_row) * 8;
         const int gr = m0 + xr;
         const int gk = k0 + xc;
-        if (gr < rows && gk < cols) {
-          x_reg[i] = load_u32x4_cs(x + std::size_t(gr) * std::size_t(cols) + gk);
+        if (gr < rows && gk < k_end) {
+          const auto* xp = x + std::size_t(gr) * std::size_t(cols) + gk;
+          if constexpr (kCacheX) {
+            x_reg[i] = *reinterpret_cast<const uint4*>(xp);
+          } else {
+            x_reg[i] = load_u32x4_cs(xp);
+          }
         }
       }
     }
@@ -393,7 +588,7 @@ skinny_proj_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, const float*
         const int wc = (c - wr * k_w_per_row) * 4;
         const int gn = n0 + wr;
         const int gk = k0 + wc;
-        if (gn < out_cols && gk < cols) {
+        if (gn < out_cols && gk < k_end) {
           w_reg[i] = __ldg(reinterpret_cast<const float4*>(weight + std::size_t(gn) * std::size_t(cols) + gk));
         }
       }
@@ -528,20 +723,20 @@ skinny_proj_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, const float*
   if constexpr (kFastVec && k_stages == 2) {
     uint4 x_reg[k_x_regs];
     float4 w_reg[k_w_regs];
-    prefetch_x(0, x_reg);
-    prefetch_w(0, w_reg);
+    prefetch_x(k_begin, x_reg);
+    prefetch_w(k_begin, w_reg);
     store_xw(0, x_reg, w_reg);
     __syncthreads();
     int stage = 0;
 #pragma unroll 1
-    for (int k0 = 0; k0 < cols; k0 += k_bk) {
+    for (int k0 = k_begin; k0 < k_end; k0 += k_bk) {
       const int next_k = k0 + k_bk;
-      if (next_k < cols) {
+      if (next_k < k_end) {
         prefetch_x(next_k, x_reg);
         prefetch_w(next_k, w_reg);
       }
       compute_stage(stage);
-      if (next_k < cols) {
+      if (next_k < k_end) {
         store_xw(stage ^ 1, x_reg, w_reg);
         __syncthreads();
       }
@@ -550,30 +745,30 @@ skinny_proj_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, const float*
   } else if constexpr (kFastVec) {
     uint4 x_reg[k_x_regs];
     float4 w_reg[k_w_regs];
-    prefetch_x(0, x_reg);
-    prefetch_w(0, w_reg);
+    prefetch_x(k_begin, x_reg);
+    prefetch_w(k_begin, w_reg);
     store_xw(0, x_reg, w_reg);
 #pragma unroll 1
-    for (int k0 = 0; k0 < cols; k0 += k_bk) {
+    for (int k0 = k_begin; k0 < k_end; k0 += k_bk) {
       __syncthreads();
       const int next_k = k0 + k_bk;
-      if (next_k < cols) {
+      if (next_k < k_end) {
         prefetch_x(next_k, x_reg);
         prefetch_w(next_k, w_reg);
       }
       compute_stage(0);
-      if (next_k < cols) {
+      if (next_k < k_end) {
         __syncthreads();
         store_xw(0, x_reg, w_reg);
       }
     }
   } else {
 #pragma unroll 1
-    for (int k0 = 0; k0 < cols; k0 += k_bk) {
+    for (int k0 = k_begin; k0 < k_end; k0 += k_bk) {
       load_xw_scalar(k0);
       __syncthreads();
       compute_stage(0);
-      if (k0 + k_bk < cols) __syncthreads();
+      if (k0 + k_bk < k_end) __syncthreads();
     }
   }
 
@@ -586,11 +781,14 @@ skinny_proj_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, const float*
       s += __shfl_xor_sync(0xffffffffu, s, 2);
       s += __shfl_xor_sync(0xffffffffu, s, 1);
       if (c < k_x_chunks && (c & 7) == 0) {
-        s_inv_rms[c >> 3] = rsqrtf(s / static_cast<float>(cols) + eps);
+        s_inv_rms[c >> 3] = kSplitK ? s : rsqrtf(s / static_cast<float>(cols) + eps);
       }
     }
     __syncthreads();
   }
+
+  const std::size_t out_stride = static_cast<std::size_t>(out_cols) + ((kSplitK && kRmsNorm) ? 1u : 0u);
+  float* dst_out = kSplitK ? (out + std::size_t(sk) * std::size_t(rows) * out_stride) : out;
 
   if constexpr (kBN == 24) {
     __syncthreads();
@@ -605,7 +803,7 @@ skinny_proj_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, const float*
 
     if (lane < 24) {
       const int gn = n0 + lane;
-      const float b = (bias != nullptr && gn < out_cols) ? __ldg(bias + gn) : 0.0f;
+      const float b = (!kSplitK && bias != nullptr && gn < out_cols) ? __ldg(bias + gn) : 0.0f;
 #pragma unroll
       for (int r_loc = 0; r_loc < 4; ++r_loc) {
         const int r16 = wk * 4 + r_loc;
@@ -614,44 +812,96 @@ skinny_proj_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ x, const float*
         if (gm < rows && gn < out_cols) {
           float v = smem.red.acc[wm][0][r16][lane] + smem.red.acc[wm][1][r16][lane] + smem.red.acc[wm][2][r16][lane] +
                     smem.red.acc[wm][3][r16][lane];
-          if constexpr (kRmsNorm) v *= s_inv_rms[r_cta];
-          out[std::size_t(gm) * std::size_t(out_cols) + std::size_t(gn)] = v + b;
+          if constexpr (kRmsNorm && !kSplitK) v *= s_inv_rms[r_cta];
+          dst_out[std::size_t(gm) * out_stride + std::size_t(gn)] = kSplitK ? v : (v + b);
+        }
+      }
+    } else if constexpr (kSplitK && kRmsNorm) {
+      if (lane == 24 && blockIdx.y == 0) {
+#pragma unroll
+        for (int r_loc = 0; r_loc < 4; ++r_loc) {
+          const int r_cta = m_warp + wk * 4 + r_loc;
+          const int gm = m0 + r_cta;
+          if (gm < rows) dst_out[std::size_t(gm) * out_stride + std::size_t(out_cols)] = s_inv_rms[r_cta];
         }
       }
     }
   } else {
+    if constexpr (kSplitK && kRmsNorm) {
+      if (blockIdx.y == 0 && tid < k_bm && m0 + tid < rows) {
+        dst_out[std::size_t(m0 + tid) * out_stride + std::size_t(out_cols)] = s_inv_rms[tid];
+      }
+    }
 #pragma unroll
     for (int mr = 0; mr < k_m_rep; ++mr) {
       const int r_cta0 = mr * k_bm_sub + m_warp + grp;
       const int r_cta1 = r_cta0 + 8;
-      const float inv0 = kRmsNorm ? s_inv_rms[r_cta0] : 1.0f;
-      const float inv1 = kRmsNorm ? s_inv_rms[r_cta1] : 1.0f;
+      const float inv0 = (kRmsNorm && !kSplitK) ? s_inv_rms[r_cta0] : 1.0f;
+      const float inv1 = (kRmsNorm && !kSplitK) ? s_inv_rms[r_cta1] : 1.0f;
       const int gm0 = m0 + r_cta0;
       const int gm1 = m0 + r_cta1;
 #pragma unroll
       for (int nt = 0; nt < 2; ++nt) {
         const int gn0 = n0 + n_warp + nt * 8 + t4 * 2;
         const int gn1 = gn0 + 1;
-        const float b0 = (bias != nullptr && gn0 < out_cols) ? __ldg(bias + gn0) : 0.0f;
-        const float b1 = (bias != nullptr && gn1 < out_cols) ? __ldg(bias + gn1) : 0.0f;
+        const float b0 = (!kSplitK && bias != nullptr && gn0 < out_cols) ? __ldg(bias + gn0) : 0.0f;
+        const float b1 = (!kSplitK && bias != nullptr && gn1 < out_cols) ? __ldg(bias + gn1) : 0.0f;
         if (gm0 < rows) {
           if (gn0 < out_cols) {
-            out[std::size_t(gm0) * std::size_t(out_cols) + std::size_t(gn0)] = acc[mr][nt][0] * inv0 + b0;
+            dst_out[std::size_t(gm0) * out_stride + std::size_t(gn0)] =
+                kSplitK ? acc[mr][nt][0] : (acc[mr][nt][0] * inv0 + b0);
           }
           if (gn1 < out_cols) {
-            out[std::size_t(gm0) * std::size_t(out_cols) + std::size_t(gn1)] = acc[mr][nt][1] * inv0 + b1;
+            dst_out[std::size_t(gm0) * out_stride + std::size_t(gn1)] =
+                kSplitK ? acc[mr][nt][1] : (acc[mr][nt][1] * inv0 + b1);
           }
         }
         if (gm1 < rows) {
           if (gn0 < out_cols) {
-            out[std::size_t(gm1) * std::size_t(out_cols) + std::size_t(gn0)] = acc[mr][nt][2] * inv1 + b0;
+            dst_out[std::size_t(gm1) * out_stride + std::size_t(gn0)] =
+                kSplitK ? acc[mr][nt][2] : (acc[mr][nt][2] * inv1 + b0);
           }
           if (gn1 < out_cols) {
-            out[std::size_t(gm1) * std::size_t(out_cols) + std::size_t(gn1)] = acc[mr][nt][3] * inv1 + b1;
+            dst_out[std::size_t(gm1) * out_stride + std::size_t(gn1)] =
+                kSplitK ? acc[mr][nt][3] : (acc[mr][nt][3] * inv1 + b1);
           }
         }
       }
     }
+  }
+}
+
+template <bool kRmsNorm>
+__global__ void __launch_bounds__(k_block)
+skinny_proj_splitk_reduce_kernel(const float* __restrict__ partial, const float* __restrict__ bias,
+                                 float* __restrict__ out, int rows, int cols, int out_cols, int split_k, float eps) {
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int row = static_cast<int>(blockIdx.x) * (k_block / 32) + warp;
+  if (row >= rows) return;
+
+  const std::size_t out_stride = static_cast<std::size_t>(out_cols) + (kRmsNorm ? 1u : 0u);
+  const std::size_t split_stride = std::size_t(rows) * out_stride;
+
+  float inv_rms = 1.0f;
+  if constexpr (kRmsNorm) {
+    float sq = 0.0f;
+    if (lane == 0) {
+      for (int sk = 0; sk < split_k; ++sk) {
+        sq += partial[std::size_t(sk) * split_stride + std::size_t(row) * out_stride + std::size_t(out_cols)];
+      }
+      inv_rms = rsqrtf(sq / static_cast<float>(cols) + eps);
+    }
+    inv_rms = __shfl_sync(0xffffffffu, inv_rms, 0);
+  }
+
+  for (int gn = lane; gn < out_cols; gn += 32) {
+    float sum = 0.0f;
+    for (int sk = 0; sk < split_k; ++sk) {
+      sum += partial[std::size_t(sk) * split_stride + std::size_t(row) * out_stride + std::size_t(gn)];
+    }
+    const float b = (bias != nullptr) ? __ldg(bias + gn) : 0.0f;
+    out[std::size_t(row) * std::size_t(out_cols) + std::size_t(gn)] = (kRmsNorm ? sum * inv_rms : sum) + b;
   }
 }
 
@@ -1278,9 +1528,40 @@ interleave_gate_up_rows_kernel(const VecT* __restrict__ src, VecT* __restrict__ 
   dst[idx] = src[plane * vecs_per_plane + std::size_t(src_row) * std::size_t(row_vecs) + vec_col];
 }
 
+int cached_device_sms() {
+  static std::atomic<int> sms_cache[16]{};
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  if (dev >= 0 && dev < 16) {
+    const int v = sms_cache[dev].load(std::memory_order_relaxed);
+    if (v > 0) return v;
+  }
+  int sms = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+  if (sms <= 0) sms = 1;
+  if (dev >= 0 && dev < 16) sms_cache[dev].store(sms, std::memory_order_relaxed);
+  return sms;
+}
+
+int pick_skinny_split_k(int rows, int cols, int out_cols, int sms) noexcept {
+  if (rows <= 0 || cols <= 0 || out_cols <= 0 || sms <= 0) return 1;
+  const int k_bm = (out_cols <= 24) ? 32 : 64;
+  const int m_tiles = (rows + k_bm - 1) / k_bm;
+  const int n_tiles = (out_cols <= 24) ? 1 : ((out_cols + 63) / 64);
+  const int base_ctas = m_tiles * n_tiles;
+  const int total_kt = (cols + 63) / 64;
+  if (base_ctas >= 2 * sms || total_kt < 16) return 1;
+  const int want = (2 * sms + base_ctas - 1) / base_ctas;
+  const int max_sk = std::min(16, total_kt / 8);
+  const int sk = std::clamp(want, 1, std::max(1, max_sk));
+  const int kt_per_split = (total_kt + sk - 1) / sk;
+  return (total_kt + kt_per_split - 1) / kt_per_split;
+}
+
 template <bool kRmsNorm>
 void launch_skinny_proj(const __nv_bfloat16* x, const float* weight, const float* bias, float* out, int rows, int cols,
-                        int out_cols, float eps, const char* name, cudaStream_t stream) {
+                        int out_cols, float eps, CacheHint cache_x, void* workspace, std::size_t workspace_bytes,
+                        const char* name, cudaStream_t stream) {
   if (rows == 0) return;
   TELA_CHECK(x != nullptr && weight != nullptr && out != nullptr, std::string(name) + ": null pointer");
   TELA_CHECK(rows > 0 && cols > 0 && out_cols > 0, std::string(name) + ": invalid dimensions");
@@ -1298,26 +1579,99 @@ void launch_skinny_proj(const __nv_bfloat16* x, const float* weight, const float
   }
 
   const bool fast_vec = is_aligned16(x) && ((cols & 7) == 0) && is_aligned16(weight) && ((cols & 3) == 0);
+  const bool use_l2 = (cache_x == CacheHint::l2);
+  int split_k = 1;
+  if (fast_vec && workspace != nullptr && workspace_bytes > 0) {
+    const int cand = pick_skinny_split_k(rows, cols, out_cols, cached_device_sms());
+    const std::size_t out_stride = std::size_t(out_cols) + (kRmsNorm ? 1u : 0u);
+    const std::size_t need = std::size_t(cand) * std::size_t(rows) * out_stride * sizeof(float);
+    if (cand > 1 && need <= workspace_bytes && !overlaps(workspace, need, out, out_bytes)) split_k = cand;
+  }
+
   if (out_cols <= 24) {
-    const dim3 grid(blocks_for(std::size_t(rows), 32), 1u, 1u);
-    if (fast_vec) {
-      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, true><<<grid, k_block, 0, stream>>>(
+    const dim3 grid(blocks_for(std::size_t(rows), 32), 1u, static_cast<unsigned>(split_k));
+    if (split_k > 1) {
+      auto* partial = static_cast<float*>(workspace);
+      if (use_l2) {
+        skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, true, true, true><<<grid, k_block, 0, stream>>>(
+            x, weight, nullptr, partial, rows, cols, out_cols, eps);
+      } else {
+        skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, true, false, true><<<grid, k_block, 0, stream>>>(
+            x, weight, nullptr, partial, rows, cols, out_cols, eps);
+      }
+      CUDA_CHECK(cudaGetLastError());
+      skinny_proj_splitk_reduce_kernel<kRmsNorm><<<blocks_for(std::size_t(rows), k_block / 32), k_block, 0, stream>>>(
+          partial, bias, out, rows, cols, out_cols, split_k, eps);
+    } else if (fast_vec && use_l2) {
+      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, true, true, false><<<grid, k_block, 0, stream>>>(
+          x, weight, bias, out, rows, cols, out_cols, eps);
+    } else if (fast_vec) {
+      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, true, false, false><<<grid, k_block, 0, stream>>>(
           x, weight, bias, out, rows, cols, out_cols, eps);
     } else {
-      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, false><<<grid, k_block, 0, stream>>>(
+      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, false, false, false><<<grid, k_block, 0, stream>>>(
           x, weight, bias, out, rows, cols, out_cols, eps);
     }
   } else {
     const unsigned gy = blocks_for(std::size_t(out_cols), 64);
     TELA_CHECK(gy <= 65535u, std::string(name) + ": out_cols grid overflow");
-    const dim3 grid(blocks_for(std::size_t(rows), 64), gy, 1u);
-    if (fast_vec) {
-      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, true><<<grid, k_block, 0, stream>>>(
+    const dim3 grid(blocks_for(std::size_t(rows), 64), gy, static_cast<unsigned>(split_k));
+    if (split_k > 1) {
+      auto* partial = static_cast<float*>(workspace);
+      if (use_l2) {
+        skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, true, true, true><<<grid, k_block, 0, stream>>>(
+            x, weight, nullptr, partial, rows, cols, out_cols, eps);
+      } else {
+        skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, true, false, true><<<grid, k_block, 0, stream>>>(
+            x, weight, nullptr, partial, rows, cols, out_cols, eps);
+      }
+      CUDA_CHECK(cudaGetLastError());
+      skinny_proj_splitk_reduce_kernel<kRmsNorm><<<blocks_for(std::size_t(rows), k_block / 32), k_block, 0, stream>>>(
+          partial, bias, out, rows, cols, out_cols, split_k, eps);
+    } else if (fast_vec && use_l2) {
+      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, true, true, false><<<grid, k_block, 0, stream>>>(
+          x, weight, bias, out, rows, cols, out_cols, eps);
+    } else if (fast_vec) {
+      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, true, false, false><<<grid, k_block, 0, stream>>>(
           x, weight, bias, out, rows, cols, out_cols, eps);
     } else {
-      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, false><<<grid, k_block, 0, stream>>>(
+      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, false, false, false><<<grid, k_block, 0, stream>>>(
           x, weight, bias, out, rows, cols, out_cols, eps);
     }
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool HasAdd>
+void launch_mhc_post(const __nv_bfloat16* s_in, const __nv_bfloat16* branch_out, const __nv_bfloat16* branch_add,
+                     const __nv_bfloat16* h_post, const __nv_bfloat16* h_res, __nv_bfloat16* s_out, int tokens,
+                     int width, const char* name, cudaStream_t stream) {
+  if (tokens == 0) return;
+  TELA_CHECK(s_in != nullptr && branch_out != nullptr && h_post != nullptr && h_res != nullptr && s_out != nullptr,
+             std::string(name) + ": null pointer");
+  if constexpr (HasAdd) TELA_CHECK(branch_add != nullptr, std::string(name) + ": null branch_add");
+  TELA_CHECK(tokens > 0 && width > 0, std::string(name) + ": invalid dimensions");
+  const std::size_t s_bytes = std::size_t(tokens) * std::size_t(k_streams) * std::size_t(width) * sizeof(__nv_bfloat16);
+  const std::size_t b_bytes = std::size_t(tokens) * std::size_t(width) * sizeof(__nv_bfloat16);
+  TELA_CHECK(s_out == s_in || !overlaps(s_out, s_bytes, s_in, s_bytes),
+             std::string(name) + ": partial overlap between s_in and s_out");
+  TELA_CHECK(!overlaps(s_out, s_bytes, branch_out, b_bytes), std::string(name) + ": s_out overlaps branch_out");
+  if constexpr (HasAdd) {
+    TELA_CHECK(!overlaps(s_out, s_bytes, branch_add, b_bytes), std::string(name) + ": s_out overlaps branch_add");
+  }
+
+  const bool aligned = (width & 7) == 0 && is_aligned16(s_in) && is_aligned16(branch_out) && is_aligned16(s_out) &&
+                       (!HasAdd || is_aligned16(branch_add));
+  if (aligned) {
+    const int vec_cols = width >> 3;
+    const std::size_t total = std::size_t(tokens) * std::size_t(vec_cols);
+    mhc_post_vec8_kernel<HasAdd><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        reinterpret_cast<const uint4*>(s_in), reinterpret_cast<const uint4*>(branch_out),
+        reinterpret_cast<const uint4*>(branch_add), h_post, h_res, reinterpret_cast<uint4*>(s_out), tokens, vec_cols);
+  } else {
+    const std::size_t total = std::size_t(tokens) * std::size_t(width);
+    mhc_post_scalar_kernel<HasAdd><<<blocks_for(total, k_block), k_block, 0, stream>>>(
+        s_in, branch_out, branch_add, h_post, h_res, s_out, tokens, width);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1375,16 +1729,25 @@ check_all_finite_f32_kernel(const float* __restrict__ x, std::size_t elems, std:
 
 }  // namespace
 
+std::size_t skinny_proj_workspace_bytes(int rows, int cols, int out_cols, int sms, bool rms_norm) noexcept {
+  const int sk = pick_skinny_split_k(rows, cols, out_cols, sms);
+  if (sk <= 1) return 0u;
+  const std::size_t out_stride = static_cast<std::size_t>(out_cols) + (rms_norm ? 1u : 0u);
+  return static_cast<std::size_t>(sk) * static_cast<std::size_t>(rows) * out_stride * sizeof(float);
+}
+
 void rms_norm_skinny_proj_bf16_to_f32(const __nv_bfloat16* x, const float* weight, const float* bias, float* out,
-                                      int rows, int cols, int out_cols, float eps, cudaStream_t stream) {
-  launch_skinny_proj<true>(x, weight, bias, out, rows, cols, out_cols, eps,
+                                      int rows, int cols, int out_cols, float eps, cudaStream_t stream,
+                                      CacheHint cache_x, void* workspace, std::size_t workspace_bytes) {
+  launch_skinny_proj<true>(x, weight, bias, out, rows, cols, out_cols, eps, cache_x, workspace, workspace_bytes,
                            "magi2::ops::rms_norm_skinny_proj_bf16_to_f32", stream);
 }
 
 void bf16_skinny_proj_to_f32(const __nv_bfloat16* x, const float* weight, const float* bias, float* out, int rows,
-                             int cols, int out_cols, cudaStream_t stream) {
-  launch_skinny_proj<false>(x, weight, bias, out, rows, cols, out_cols, 0.0f, "magi2::ops::bf16_skinny_proj_to_f32",
-                            stream);
+                             int cols, int out_cols, cudaStream_t stream, CacheHint cache_x, void* workspace,
+                             std::size_t workspace_bytes) {
+  launch_skinny_proj<false>(x, weight, bias, out, rows, cols, out_cols, 0.0f, cache_x, workspace, workspace_bytes,
+                            "magi2::ops::bf16_skinny_proj_to_f32", stream);
 }
 
 void mhc_pre(const __nv_bfloat16* s, const float* h_logits, __nv_bfloat16* h_post, __nv_bfloat16* h_res,
@@ -1412,30 +1775,59 @@ void mhc_pre(const __nv_bfloat16* s, const float* h_logits, __nv_bfloat16* h_pos
   CUDA_CHECK(cudaGetLastError());
 }
 
-void mhc_post(const __nv_bfloat16* s_in, const __nv_bfloat16* branch_out, const __nv_bfloat16* h_post,
-              const __nv_bfloat16* h_res, __nv_bfloat16* s_out, int tokens, int width, cudaStream_t stream) {
+void mhc_pre_rms_norm(const __nv_bfloat16* s, const float* h_logits, const float* pre_norm, float eps,
+                      __nv_bfloat16* h_post, __nv_bfloat16* h_res, __nv_bfloat16* inp, int tokens, int width,
+                      cudaStream_t stream) {
   if (tokens == 0) return;
-  TELA_CHECK(s_in != nullptr && branch_out != nullptr && h_post != nullptr && h_res != nullptr && s_out != nullptr,
-             "magi2::ops::mhc_post: null pointer");
-  TELA_CHECK(tokens > 0 && width > 0, "magi2::ops::mhc_post: invalid dimensions");
+  TELA_CHECK(s != nullptr && h_logits != nullptr && pre_norm != nullptr && h_post != nullptr && h_res != nullptr &&
+                 inp != nullptr,
+             "magi2::ops::mhc_pre_rms_norm: null pointer");
+  TELA_CHECK(tokens > 0 && width > 0, "magi2::ops::mhc_pre_rms_norm: invalid dimensions");
+  TELA_CHECK(std::isfinite(eps) && eps > 0.0f, "magi2::ops::mhc_pre_rms_norm: invalid eps");
   const std::size_t s_bytes = std::size_t(tokens) * std::size_t(k_streams) * std::size_t(width) * sizeof(__nv_bfloat16);
-  const std::size_t b_bytes = std::size_t(tokens) * std::size_t(width) * sizeof(__nv_bfloat16);
-  TELA_CHECK(s_out == s_in || !overlaps(s_out, s_bytes, s_in, s_bytes),
-             "magi2::ops::mhc_post: partial overlap between s_in and s_out");
-  TELA_CHECK(!overlaps(s_out, s_bytes, branch_out, b_bytes), "magi2::ops::mhc_post: s_out overlaps branch_out");
+  const std::size_t inp_bytes = std::size_t(tokens) * std::size_t(width) * sizeof(__nv_bfloat16);
+  TELA_CHECK(!overlaps(inp, inp_bytes, s, s_bytes), "magi2::ops::mhc_pre_rms_norm: inp overlaps s");
 
-  if ((width & 7) == 0 && is_aligned16(s_in) && is_aligned16(branch_out) && is_aligned16(s_out)) {
+  const bool fast_vec = (width & 7) == 0 && width <= 8192 && is_aligned16(s) && is_aligned16(inp) &&
+                        is_aligned16(pre_norm);
+  if (fast_vec) {
     const int vec_cols = width >> 3;
-    const std::size_t total = std::size_t(tokens) * std::size_t(vec_cols);
-    mhc_post_vec8_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(
-        reinterpret_cast<const uint4*>(s_in), reinterpret_cast<const uint4*>(branch_out), h_post, h_res,
-        reinterpret_cast<uint4*>(s_out), tokens, vec_cols);
+    const auto* sv = reinterpret_cast<const uint4*>(s);
+    auto* iv = reinterpret_cast<uint4*>(inp);
+    if (vec_cols <= 128) {
+      mhc_pre_rms_norm_vec8_kernel<128, 1><<<tokens, 128, 0, stream>>>(sv, h_logits, pre_norm, eps, h_post, h_res, iv,
+                                                                       tokens, vec_cols);
+    } else if (vec_cols <= 256) {
+      mhc_pre_rms_norm_vec8_kernel<256, 1><<<tokens, 256, 0, stream>>>(sv, h_logits, pre_norm, eps, h_post, h_res, iv,
+                                                                       tokens, vec_cols);
+    } else if (vec_cols <= 512) {
+      mhc_pre_rms_norm_vec8_kernel<256, 2><<<tokens, 256, 0, stream>>>(sv, h_logits, pre_norm, eps, h_post, h_res, iv,
+                                                                       tokens, vec_cols);
+    } else if (vec_cols <= 768) {
+      mhc_pre_rms_norm_vec8_kernel<256, 3><<<tokens, 256, 0, stream>>>(sv, h_logits, pre_norm, eps, h_post, h_res, iv,
+                                                                       tokens, vec_cols);
+    } else {
+      mhc_pre_rms_norm_vec8_kernel<256, 4><<<tokens, 256, 0, stream>>>(sv, h_logits, pre_norm, eps, h_post, h_res, iv,
+                                                                       tokens, vec_cols);
+    }
   } else {
-    const std::size_t total = std::size_t(tokens) * std::size_t(width);
-    mhc_post_scalar_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(s_in, branch_out, h_post, h_res, s_out,
-                                                                               tokens, width);
+    mhc_pre_rms_norm_scalar_kernel<<<tokens, k_block, 0, stream>>>(s, h_logits, pre_norm, eps, h_post, h_res, inp,
+                                                                   tokens, width);
   }
   CUDA_CHECK(cudaGetLastError());
+}
+
+void mhc_post(const __nv_bfloat16* s_in, const __nv_bfloat16* branch_out, const __nv_bfloat16* h_post,
+              const __nv_bfloat16* h_res, __nv_bfloat16* s_out, int tokens, int width, cudaStream_t stream) {
+  launch_mhc_post<false>(s_in, branch_out, nullptr, h_post, h_res, s_out, tokens, width, "magi2::ops::mhc_post",
+                         stream);
+}
+
+void mhc_post_add(const __nv_bfloat16* s_in, const __nv_bfloat16* branch_out, const __nv_bfloat16* branch_add,
+                  const __nv_bfloat16* h_post, const __nv_bfloat16* h_res, __nv_bfloat16* s_out, int tokens,
+                  int width, cudaStream_t stream) {
+  launch_mhc_post<true>(s_in, branch_out, branch_add, h_post, h_res, s_out, tokens, width, "magi2::ops::mhc_post_add",
+                        stream);
 }
 
 void compute_fourier_rope96(const float* coords, float* rope, int rows, bool multimodal, cudaStream_t stream) {

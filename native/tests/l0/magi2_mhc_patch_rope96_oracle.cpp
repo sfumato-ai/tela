@@ -3,6 +3,8 @@
 #include "core/admission.h"
 #include "core/bf16.h"
 #include "core/check.h"
+#include "gpu/profile.h"
+#include "kernels/norm/norm.h"
 #include "models/magi2/kernels/ops.h"
 
 #include <cuda_bf16.h>
@@ -12,7 +14,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -763,6 +767,487 @@ void test_vec8_bf16_ops_parity(const GpuContext& ctx) {
   std::printf("vec8 bf16 ops (swiglu7, transpose_moe_heads): PASS (bit-exact vec8==scalar)\n");
 }
 
+int max_bf16_ulp_diff(const std::vector<__nv_bfloat16>& a, const std::vector<__nv_bfloat16>& b) {
+  TELA_TEST_EQ(a.size(), b.size());
+  int max_ulp = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    std::uint16_t ua = 0, ub = 0;
+    std::memcpy(&ua, &a[i], sizeof(ua));
+    std::memcpy(&ub, &b[i], sizeof(ub));
+    if (ua == ub) continue;
+    const bool a_nan = ((ua & 0x7FFFu) > 0x7F80u);
+    const bool b_nan = ((ub & 0x7FFFu) > 0x7F80u);
+    if (a_nan && b_nan) continue;
+    const auto to_ord = [](std::uint16_t u) -> std::int32_t {
+      return (u & 0x8000u) ? -static_cast<std::int32_t>(u & 0x7FFFu) : static_cast<std::int32_t>(u & 0x7FFFu);
+    };
+    const int d = std::abs(to_ord(ua) - to_ord(ub));
+    if (d > max_ulp) max_ulp = d;
+  }
+  return max_ulp;
+}
+
+void test_mhc_fusion_oracle(const GpuContext& ctx) {
+  TestRng rng(0x4D484346ULL);
+  constexpr float k_eps = 1e-6f;
+  cudaStream_t stream = ctx.stream.get();
+
+  // Empty-launch safety.
+  tela::magi2::ops::mhc_pre_rms_norm(nullptr, nullptr, nullptr, k_eps, nullptr, nullptr, nullptr, 0, 5120, stream);
+  tela::magi2::ops::mhc_post_add(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 5120, stream);
+  ctx.sync();
+
+  // 1. mhc_pre_rms_norm across all vec8 regimes (128/1, 256/1, 256/2, 256/3=5120, 256/4=8192) + scalar fallbacks
+  //    (odd width=37, wide width=8200, unaligned pre_norm).
+  struct Case {
+    int tokens;
+    int width;
+    bool unaligned_pn;
+    double scale;
+  };
+  const std::array<Case, 9> cases{{
+      {1, 1024, false, 1.0},
+      {7, 2048, false, 1.0},
+      {17, 4096, false, 1.0},
+      {129, 5120, false, 1.0},
+      {31, 5120, false, 1e-3},
+      {31, 5120, false, 1e2},
+      {5, 8192, false, 1.0},
+      {9, 8200, false, 1.0},
+      {13, 37, false, 1.0},
+  }};
+
+  for (const Case& tc : cases) {
+    const std::size_t s_elems = std::size_t(tc.tokens) * 4u * std::size_t(tc.width);
+    const std::size_t x_elems = std::size_t(tc.tokens) * std::size_t(tc.width);
+    std::vector<__nv_bfloat16> h_s(s_elems);
+    std::vector<float> h_logits(std::size_t(tc.tokens) * 24u);
+    std::vector<float> h_pn(std::size_t(tc.width) + (tc.unaligned_pn ? 1u : 0u), 0.0f);
+    for (auto& v : h_s) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal() * tc.scale));
+    for (auto& v : h_logits) v = static_cast<float>(rng.uniform(-3.0, 3.0));
+    const std::size_t pn_off = tc.unaligned_pn ? 1u : 0u;
+    for (int c = 0; c < tc.width; ++c) h_pn[pn_off + std::size_t(c)] = static_cast<float>(rng.uniform(0.5, 1.5));
+
+    auto d_s = DeviceArray<__nv_bfloat16>::guarded(s_elems, 4096);
+    auto d_logits = DeviceArray<float>::guarded(h_logits.size(), 4096);
+    auto d_pn = DeviceArray<float>::guarded(h_pn.size(), 4096);
+    auto d_hp_ref = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tc.tokens) * 4u, 4096);
+    auto d_hr_ref = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tc.tokens) * 16u, 4096);
+    auto d_x_ref = DeviceArray<__nv_bfloat16>::guarded(x_elems, 4096);
+    auto d_hp_fus = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tc.tokens) * 4u, 4096);
+    auto d_hr_fus = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tc.tokens) * 16u, 4096);
+    auto d_x_fus = DeviceArray<__nv_bfloat16>::guarded(x_elems, 4096);
+
+    d_s.upload(h_s);
+    d_logits.upload(h_logits);
+    d_pn.upload(h_pn);
+    d_hp_ref.poison_nan(stream);
+    d_hr_ref.poison_nan(stream);
+    d_x_ref.poison_nan(stream);
+    d_hp_fus.poison_nan(stream);
+    d_hr_fus.poison_nan(stream);
+    d_x_fus.poison_nan(stream);
+
+    const float* pn_ptr = d_pn.get() + pn_off;
+    tela::magi2::ops::mhc_pre(d_s.get(), d_logits.get(), d_hp_ref.get(), d_hr_ref.get(), d_x_ref.get(), tc.tokens,
+                              tc.width, stream);
+    tela::norm::rms_norm(d_x_ref.get(), pn_ptr, tc.tokens, tc.width, k_eps, d_x_ref.get(), stream);
+    tela::magi2::ops::mhc_pre_rms_norm(d_s.get(), d_logits.get(), pn_ptr, k_eps, d_hp_fus.get(), d_hr_fus.get(),
+                                       d_x_fus.get(), tc.tokens, tc.width, stream);
+    ctx.sync();
+
+    d_hp_fus.check_guards("mhc_pre_rms_hp");
+    d_hr_fus.check_guards("mhc_pre_rms_hr");
+    d_x_fus.check_guards("mhc_pre_rms_x");
+
+    const auto hp_ref = d_hp_ref.download();
+    const auto hr_ref = d_hr_ref.download();
+    const auto x_ref = d_x_ref.download();
+    const auto hp_fus = d_hp_fus.download();
+    const auto hr_fus = d_hr_fus.download();
+    const auto x_fus = d_x_fus.download();
+
+    // Fused warp4 Sinkhorn must be 100% bit-exact with standalone mhc_sinkhorn_kernel.
+    TELA_TEST_CHECK(std::memcmp(hp_ref.data(), hp_fus.data(), hp_ref.size() * sizeof(__nv_bfloat16)) == 0);
+    TELA_TEST_CHECK(std::memcmp(hr_ref.data(), hr_fus.data(), hr_ref.size() * sizeof(__nv_bfloat16)) == 0);
+
+    const int max_ulp = max_bf16_ulp_diff(x_ref, x_fus);
+    TELA_TEST_CHECK(max_ulp <= 1);
+
+    // Also verify against FP64 oracle directly.
+    std::vector<double> x_f64(x_elems, 0.0);
+    for (int t = 0; t < tc.tokens; ++t) {
+      const float* row = h_logits.data() + std::size_t(t) * 24u;
+      double w[4];
+      for (int k = 0; k < 4; ++k) {
+        w[k] = to_f64(tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(sigmoid_f64(row[k]))));
+      }
+      double ss = 0.0;
+      std::vector<double> y(std::size_t(tc.width));
+      for (int c = 0; c < tc.width; ++c) {
+        double acc = 0.0;
+        for (int k = 0; k < 4; ++k) {
+          acc += w[k] * to_f64(h_s[(std::size_t(t) * 4u + std::size_t(k)) * std::size_t(tc.width) + std::size_t(c)]);
+        }
+        const double y_bf = to_f64(tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(acc)));
+        y[std::size_t(c)] = y_bf;
+        ss += y_bf * y_bf;
+      }
+      const double inv = 1.0 / std::sqrt(ss / static_cast<double>(tc.width) + static_cast<double>(k_eps));
+      for (int c = 0; c < tc.width; ++c) {
+        x_f64[std::size_t(t) * std::size_t(tc.width) + std::size_t(c)] =
+            y[std::size_t(c)] * inv * static_cast<double>(h_pn[pn_off + std::size_t(c)]);
+      }
+    }
+    const double rl2 = rel_l2_bf16(x_fus, x_f64);
+    TELA_TEST_CHECK(rl2 < 5e-3);
+
+    if (tc.tokens == 129 && tc.width == 5120 && tc.scale == 1.0) {
+      verify_graph_capture_parity(
+          stream,
+          [&] {
+            tela::magi2::ops::mhc_pre_rms_norm(d_s.get(), d_logits.get(), pn_ptr, k_eps, d_hp_fus.get(), d_hr_fus.get(),
+                                               d_x_fus.get(), tc.tokens, tc.width, stream);
+          },
+          d_x_fus, [] {});
+    }
+  }
+
+  // Unaligned pre_norm fallback check (offset +1 float).
+  {
+    const int tokens = 11, width = 5120;
+    std::vector<__nv_bfloat16> h_s(std::size_t(tokens) * 4u * width);
+    std::vector<float> h_logits(std::size_t(tokens) * 24u);
+    std::vector<float> h_pn(std::size_t(width) + 1u, 1.0f);
+    for (auto& v : h_s) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal()));
+    for (auto& v : h_logits) v = static_cast<float>(rng.uniform(-2.0, 2.0));
+    for (int c = 0; c < width; ++c) h_pn[1u + std::size_t(c)] = static_cast<float>(rng.uniform(0.5, 1.5));
+    auto d_s = DeviceArray<__nv_bfloat16>::guarded(h_s.size(), 4096);
+    auto d_logits = DeviceArray<float>::guarded(h_logits.size(), 4096);
+    auto d_pn = DeviceArray<float>::guarded(h_pn.size(), 4096);
+    auto d_hp1 = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tokens) * 4u, 4096);
+    auto d_hr1 = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tokens) * 16u, 4096);
+    auto d_x1 = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tokens) * width, 4096);
+    auto d_hp2 = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tokens) * 4u, 4096);
+    auto d_hr2 = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tokens) * 16u, 4096);
+    auto d_x2 = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tokens) * width, 4096);
+    d_s.upload(h_s);
+    d_logits.upload(h_logits);
+    d_pn.upload(h_pn);
+    tela::magi2::ops::mhc_pre(d_s.get(), d_logits.get(), d_hp1.get(), d_hr1.get(), d_x1.get(), tokens, width, stream);
+    tela::norm::rms_norm(d_x1.get(), d_pn.get() + 1, tokens, width, k_eps, d_x1.get(), stream);
+    tela::magi2::ops::mhc_pre_rms_norm(d_s.get(), d_logits.get(), d_pn.get() + 1, k_eps, d_hp2.get(), d_hr2.get(),
+                                       d_x2.get(), tokens, width, stream);
+    ctx.sync();
+    TELA_TEST_CHECK(max_bf16_ulp_diff(d_x1.download(), d_x2.download()) <= 1);
+  }
+
+  // NaN/Inf propagation edge case: NaN in one row must not poison other rows.
+  {
+    const int tokens = 4, width = 5120;
+    std::vector<__nv_bfloat16> h_s(std::size_t(tokens) * 4u * width, tela::bf16::from_f32<__nv_bfloat16>(1.0f));
+    h_s[std::size_t(1) * 4u * width + 17u] = tela::bf16::from_f32<__nv_bfloat16>(std::numeric_limits<float>::quiet_NaN());
+    std::vector<float> h_logits(std::size_t(tokens) * 24u, 0.25f);
+    std::vector<float> h_pn(width, 1.0f);
+    auto d_s = DeviceArray<__nv_bfloat16>::guarded(h_s.size(), 4096);
+    auto d_logits = DeviceArray<float>::guarded(h_logits.size(), 4096);
+    auto d_pn = DeviceArray<float>::guarded(width, 4096);
+    auto d_hp = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tokens) * 4u, 4096);
+    auto d_hr = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tokens) * 16u, 4096);
+    auto d_x = DeviceArray<__nv_bfloat16>::guarded(std::size_t(tokens) * width, 4096);
+    d_s.upload(h_s);
+    d_logits.upload(h_logits);
+    d_pn.upload(h_pn);
+    tela::magi2::ops::mhc_pre_rms_norm(d_s.get(), d_logits.get(), d_pn.get(), k_eps, d_hp.get(), d_hr.get(), d_x.get(),
+                                       tokens, width, stream);
+    ctx.sync();
+    const auto got = d_x.download();
+    for (int t : {0, 2, 3}) {
+      for (int c = 0; c < width; ++c) {
+        TELA_TEST_CHECK(std::isfinite(tela::bf16::to_f32(got[std::size_t(t) * width + std::size_t(c)])));
+      }
+    }
+    TELA_TEST_CHECK(std::isnan(tela::bf16::to_f32(got[std::size_t(1) * width])));
+  }
+
+  // 2. mhc_post_add bit-exact vs norm::add_inplace + mhc_post (both vec8 width=5120 and scalar odd width=37,
+  //    in-place and out-of-place, plus CUDA Graph parity).
+  for (int width : {5120, 37}) {
+    const int tokens = (width == 5120) ? 129 : 19;
+    const std::size_t s_elems = std::size_t(tokens) * 4u * std::size_t(width);
+    const std::size_t b_elems = std::size_t(tokens) * std::size_t(width);
+    std::vector<__nv_bfloat16> h_s(s_elems), h_b(b_elems), h_a(b_elems);
+    std::vector<__nv_bfloat16> h_hp(std::size_t(tokens) * 4u), h_hr(std::size_t(tokens) * 16u);
+    for (auto& v : h_s) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal()));
+    for (auto& v : h_b) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal() * 1.5));
+    for (auto& v : h_a) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal() * 0.7));
+    for (auto& v : h_hp) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.uniform(0.0, 2.0)));
+    for (auto& v : h_hr) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.uniform(0.0, 1.0)));
+
+    auto d_s_ref = DeviceArray<__nv_bfloat16>::guarded(s_elems, 4096);
+    auto d_s_fus = DeviceArray<__nv_bfloat16>::guarded(s_elems, 4096);
+    auto d_b_ref = DeviceArray<__nv_bfloat16>::guarded(b_elems, 4096);
+    auto d_b_fus = DeviceArray<__nv_bfloat16>::guarded(b_elems, 4096);
+    auto d_a = DeviceArray<__nv_bfloat16>::guarded(b_elems, 4096);
+    auto d_hp = DeviceArray<__nv_bfloat16>::guarded(h_hp.size(), 4096);
+    auto d_hr = DeviceArray<__nv_bfloat16>::guarded(h_hr.size(), 4096);
+    d_s_ref.upload(h_s);
+    d_s_fus.upload(h_s);
+    d_b_ref.upload(h_b);
+    d_b_fus.upload(h_b);
+    d_a.upload(h_a);
+    d_hp.upload(h_hp);
+    d_hr.upload(h_hr);
+
+    tela::norm::add_inplace(d_b_ref.get(), d_a.get(), b_elems, stream);
+    tela::magi2::ops::mhc_post(d_s_ref.get(), d_b_ref.get(), d_hp.get(), d_hr.get(), d_s_ref.get(), tokens, width,
+                               stream);
+    tela::magi2::ops::mhc_post_add(d_s_fus.get(), d_b_fus.get(), d_a.get(), d_hp.get(), d_hr.get(), d_s_fus.get(),
+                                   tokens, width, stream);
+    ctx.sync();
+
+    d_s_fus.check_guards("mhc_post_add_s");
+    const auto s_ref = d_s_ref.download();
+    const auto s_fus = d_s_fus.download();
+    TELA_TEST_CHECK(std::memcmp(s_ref.data(), s_fus.data(), s_elems * sizeof(__nv_bfloat16)) == 0);
+
+    if (width == 5120) {
+      verify_graph_capture_parity(
+          stream,
+          [&] {
+            tela::magi2::ops::mhc_post_add(d_s_fus.get(), d_b_fus.get(), d_a.get(), d_hp.get(), d_hr.get(),
+                                           d_s_fus.get(), tokens, width, stream);
+          },
+          d_s_fus, [&] { d_s_fus.upload(h_s); });
+    }
+  }
+
+  // 3. CacheHint::l2 and split-K parity in skinny_proj (both out_cols=24 rms_norm and out_cols=40 linear_g).
+  {
+    const tela::gpu::Facts facts = tela::gpu::read(0);
+    for (int mode = 0; mode < 2; ++mode) {
+      const bool rms = (mode == 0);
+      const int rows = 129;
+      const int cols = rms ? 20480 : 5120;
+      const int out_cols = rms ? 24 : 40;
+      std::vector<__nv_bfloat16> h_x(std::size_t(rows) * cols);
+      std::vector<float> h_w(std::size_t(out_cols) * cols);
+      std::vector<float> h_b(out_cols);
+      for (auto& v : h_x) v = tela::bf16::from_f32<__nv_bfloat16>(static_cast<float>(rng.normal()));
+      for (auto& v : h_w) v = static_cast<float>(rng.normal() * 0.02);
+      for (auto& v : h_b) v = static_cast<float>(rng.uniform(-0.5, 0.5));
+      auto d_x = DeviceArray<__nv_bfloat16>::guarded(h_x.size(), 4096);
+      auto d_w = DeviceArray<float>::guarded(h_w.size(), 4096);
+      auto d_b = DeviceArray<float>::guarded(h_b.size(), 4096);
+      auto d_o1 = DeviceArray<float>::guarded(std::size_t(rows) * out_cols, 4096);
+      auto d_o2 = DeviceArray<float>::guarded(std::size_t(rows) * out_cols, 4096);
+      auto d_o3 = DeviceArray<float>::guarded(std::size_t(rows) * out_cols, 4096);
+      const std::size_t ws_b =
+          std::max<std::size_t>(tela::magi2::ops::skinny_proj_workspace_bytes(rows, cols, out_cols, facts.sms, rms), 256u);
+      auto d_ws = DeviceArray<std::byte>::guarded(ws_b, 4096);
+      d_x.upload(h_x);
+      d_w.upload(h_w);
+      d_b.upload(h_b);
+      if (rms) {
+        tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_x.get(), d_w.get(), d_b.get(), d_o1.get(), rows, cols,
+                                                           out_cols, k_eps, stream, tela::magi2::ops::CacheHint::stream);
+        tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_x.get(), d_w.get(), d_b.get(), d_o2.get(), rows, cols,
+                                                           out_cols, k_eps, stream, tela::magi2::ops::CacheHint::l2);
+        tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_x.get(), d_w.get(), d_b.get(), d_o3.get(), rows, cols,
+                                                           out_cols, k_eps, stream, tela::magi2::ops::CacheHint::l2,
+                                                           d_ws.get(), ws_b);
+      } else {
+        tela::magi2::ops::bf16_skinny_proj_to_f32(d_x.get(), d_w.get(), nullptr, d_o1.get(), rows, cols, out_cols,
+                                                  stream, tela::magi2::ops::CacheHint::stream);
+        tela::magi2::ops::bf16_skinny_proj_to_f32(d_x.get(), d_w.get(), nullptr, d_o2.get(), rows, cols, out_cols,
+                                                  stream, tela::magi2::ops::CacheHint::l2);
+        tela::magi2::ops::bf16_skinny_proj_to_f32(d_x.get(), d_w.get(), nullptr, d_o3.get(), rows, cols, out_cols,
+                                                  stream, tela::magi2::ops::CacheHint::l2, d_ws.get(), ws_b);
+      }
+      ctx.sync();
+      d_ws.check_guards("skinny_splitk_ws");
+      d_o3.check_guards("skinny_splitk_out");
+      const auto g1 = d_o1.download();
+      const auto g2 = d_o2.download();
+      const auto g3 = d_o3.download();
+      TELA_TEST_CHECK(std::memcmp(g1.data(), g2.data(), g1.size() * sizeof(float)) == 0);
+      std::vector<double> ref1(g1.size());
+      for (std::size_t i = 0; i < g1.size(); ++i) ref1[i] = static_cast<double>(g1[i]);
+      const double rl2_sk = rel_l2_f32(g3, ref1);
+      TELA_TEST_CHECK(rl2_sk < 5e-5);
+
+      verify_graph_capture_parity(
+          stream,
+          [&] {
+            if (rms) {
+              tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_x.get(), d_w.get(), d_b.get(), d_o3.get(), rows, cols,
+                                                                 out_cols, k_eps, stream,
+                                                                 tela::magi2::ops::CacheHint::l2, d_ws.get(), ws_b);
+            } else {
+              tela::magi2::ops::bf16_skinny_proj_to_f32(d_x.get(), d_w.get(), nullptr, d_o3.get(), rows, cols, out_cols,
+                                                        stream, tela::magi2::ops::CacheHint::l2, d_ws.get(), ws_b);
+            }
+          },
+          d_o3, [] {});
+    }
+  }
+
+  std::printf("mhc_fusion_oracle (mhc_pre_rms_norm, mhc_post_add, CacheHint::l2): PASS (bit-exact sinkhorn/post_add, <=1 ULP pre_rms_norm)\n");
+}
+
+void bench_mhc_scene10(const GpuContext& ctx) {
+  if (!std::getenv("TELA_BENCH_MHC")) return;
+  const tela::gpu::Facts facts = tela::gpu::read(0);
+  constexpr int s = 61990;
+  constexpr int hidden = 5120;
+  constexpr int mhc_dim = 20480;
+  constexpr int q_heads = 40;
+  constexpr int k_layers = 40;
+  constexpr int k_moe_layers = 38;
+  constexpr int k_merge_chunk = 2048;
+  constexpr float k_eps = 1e-6f;
+  cudaStream_t stream = ctx.stream.get();
+
+  auto d_s = DeviceArray<__nv_bfloat16>::zeroed(std::size_t(s) * mhc_dim);
+  auto d_x = DeviceArray<__nv_bfloat16>::zeroed(std::size_t(s) * hidden);
+  auto d_branch = DeviceArray<__nv_bfloat16>::zeroed(std::size_t(s) * hidden);
+  auto d_merge = DeviceArray<__nv_bfloat16>::zeroed(std::size_t(k_merge_chunk) * hidden);
+  auto d_hp = DeviceArray<__nv_bfloat16>::zeroed(std::size_t(s) * 4u);
+  auto d_hr = DeviceArray<__nv_bfloat16>::zeroed(std::size_t(s) * 16u);
+  auto d_hlog = DeviceArray<float>::zeroed(std::size_t(s) * 24u);
+  auto d_glog = DeviceArray<float>::zeroed(std::size_t(s) * q_heads);
+  auto d_pw = DeviceArray<float>::zeroed(std::size_t(24) * mhc_dim);
+  auto d_bias = DeviceArray<float>::zeroed(24);
+  auto d_pn = DeviceArray<float>::zeroed(hidden);
+  auto d_lg = DeviceArray<float>::zeroed(std::size_t(q_heads) * hidden);
+  const std::size_t max_ws_b = std::max<std::size_t>({
+      tela::magi2::ops::skinny_proj_workspace_bytes(4096, mhc_dim, 24, facts.sms, true),
+      tela::magi2::ops::skinny_proj_workspace_bytes(4096, hidden, q_heads, facts.sms, false),
+      std::size_t{4} << 20,
+  });
+  auto d_ws = DeviceArray<std::byte>::zeroed(max_ws_b);
+  const std::size_t flush_bytes = std::max<std::size_t>(facts.l2 * 2u, std::size_t{128} << 20);
+  auto d_flush = DeviceArray<std::uint8_t>::zeroed(flush_bytes);
+
+  auto flush_l2 = [&] {
+    CUDA_CHECK(cudaMemsetAsync(d_flush.get(), 1, flush_bytes, stream));
+    ctx.sync();
+  };
+
+  auto time_ms = [&](auto&& fn, int reps = 5) -> double {
+    fn();
+    ctx.sync();
+    std::vector<float> times;
+    times.reserve(static_cast<std::size_t>(reps));
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    CUDA_CHECK(cudaEventCreate(&e0));
+    CUDA_CHECK(cudaEventCreate(&e1));
+    for (int r = 0; r < reps; ++r) {
+      flush_l2();
+      CUDA_CHECK(cudaEventRecord(e0, stream));
+      fn();
+      CUDA_CHECK(cudaEventRecord(e1, stream));
+      CUDA_CHECK(cudaEventSynchronize(e1));
+      float ms = 0.0f;
+      CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+      times.push_back(ms);
+    }
+    CUDA_CHECK(cudaEventDestroy(e0));
+    CUDA_CHECK(cudaEventDestroy(e1));
+    std::sort(times.begin(), times.end());
+    return static_cast<double>(times[times.size() / 2]);
+  };
+
+  // BEFORE: Exact unfused Scene 10 layer mHC cost.
+  const double before_attn_pre = time_ms([&] {
+    tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_s.get(), d_pw.get(), d_bias.get(), d_hlog.get(), s, mhc_dim,
+                                                       24, k_eps, stream, tela::magi2::ops::CacheHint::stream);
+    tela::magi2::ops::mhc_pre(d_s.get(), d_hlog.get(), d_hp.get(), d_hr.get(), d_x.get(), s, hidden, stream);
+    tela::norm::rms_norm(d_x.get(), d_pn.get(), s, hidden, k_eps, d_x.get(), stream);
+    tela::magi2::ops::bf16_skinny_proj_to_f32(d_x.get(), d_lg.get(), nullptr, d_glog.get(), s, hidden, q_heads, stream,
+                                              tela::magi2::ops::CacheHint::stream);
+  });
+  const double before_post_mlp_pre = time_ms([&] {
+    tela::magi2::ops::mhc_post(d_s.get(), d_x.get(), d_hp.get(), d_hr.get(), d_s.get(), s, hidden, stream);
+    tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(d_s.get(), d_pw.get(), d_bias.get(), d_hlog.get(), s, mhc_dim,
+                                                       24, k_eps, stream, tela::magi2::ops::CacheHint::stream);
+    tela::magi2::ops::mhc_pre(d_s.get(), d_hlog.get(), d_hp.get(), d_hr.get(), d_x.get(), s, hidden, stream);
+    tela::norm::rms_norm(d_x.get(), d_pn.get(), s, hidden, k_eps, d_x.get(), stream);
+  });
+  const double before_moe_post = time_ms([&] {
+    for (int r0 = 0; r0 < s; r0 += k_merge_chunk) {
+      const int cnt = std::min(k_merge_chunk, s - r0);
+      tela::norm::add_inplace(d_branch.get() + std::size_t(r0) * hidden, d_merge.get(),
+                              std::size_t(cnt) * hidden, stream);
+    }
+    tela::magi2::ops::mhc_post(d_s.get(), d_branch.get(), d_hp.get(), d_hr.get(), d_s.get(), s, hidden, stream);
+  });
+  const double before_dense_post = time_ms([&] {
+    tela::magi2::ops::mhc_post(d_s.get(), d_branch.get(), d_hp.get(), d_hr.get(), d_s.get(), s, hidden, stream);
+  });
+  const double before_step = k_layers * (before_attn_pre + before_post_mlp_pre) +
+                             k_moe_layers * before_moe_post + (k_layers - k_moe_layers) * before_dense_post;
+
+  const double after_moe_post = time_ms([&] {
+    for (int r0 = 0; r0 < s; r0 += k_merge_chunk) {
+      const int cnt = std::min(k_merge_chunk, s - r0);
+      tela::magi2::ops::mhc_post_add(d_s.get() + std::size_t(r0) * mhc_dim,
+                                     d_branch.get() + std::size_t(r0) * hidden, d_merge.get(),
+                                     d_hp.get() + std::size_t(r0) * 4u, d_hr.get() + std::size_t(r0) * 16u,
+                                     d_s.get() + std::size_t(r0) * mhc_dim, cnt, hidden, stream);
+    }
+  });
+
+  std::printf("\n=== Scene 10 mHC Microbenchmark (s=%d, hidden=%d, mhc_dim=%d, L2=%.1f MiB, SMs=%d) ===\n", s, hidden,
+              mhc_dim, double(facts.l2) / double(1 << 20), facts.sms);
+  std::printf("BEFORE (chunk=65536, .cs, unfused):\n"
+              "  attn_pre=%.3f ms | attn_post+mlp_pre=%.3f ms | moe_post=%.3f ms (after_post_add=%.3f ms) | "
+              "40-layer step=%.1f ms\n",
+              before_attn_pre, before_post_mlp_pre, before_moe_post, after_moe_post, before_step);
+
+  for (tela::magi2::ops::CacheHint hint : {tela::magi2::ops::CacheHint::l2, tela::magi2::ops::CacheHint::stream}) {
+    const char* hname = (hint == tela::magi2::ops::CacheHint::l2) ? "ca(l2)" : "cs(stream)";
+    const std::array<int, 10> chunks = (hint == tela::magi2::ops::CacheHint::l2)
+                                           ? std::array<int, 10>{512, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 2048, 65536}
+                                           : std::array<int, 10>{512, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 2048, 65536};
+    for (int chunk : chunks) {
+      const double a_pre = time_ms([&] {
+        for (int r0 = 0; r0 < s; r0 += chunk) {
+          const int cnt = std::min(chunk, s - r0);
+          const auto* sc = d_s.get() + std::size_t(r0) * mhc_dim;
+          auto* xc = d_x.get() + std::size_t(r0) * hidden;
+          tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(sc, d_pw.get(), d_bias.get(), d_hlog.get(), cnt, mhc_dim,
+                                                             24, k_eps, stream, hint, d_ws.get(), max_ws_b);
+          tela::magi2::ops::mhc_pre_rms_norm(sc, d_hlog.get(), d_pn.get(), k_eps, d_hp.get() + std::size_t(r0) * 4u,
+                                             d_hr.get() + std::size_t(r0) * 16u, xc, cnt, hidden, stream);
+          tela::magi2::ops::bf16_skinny_proj_to_f32(xc, d_lg.get(), nullptr,
+                                                    d_glog.get() + std::size_t(r0) * q_heads, cnt, hidden, q_heads,
+                                                    stream, tela::magi2::ops::CacheHint::stream, d_ws.get(), max_ws_b);
+        }
+      });
+      const double p_mpre = time_ms([&] {
+        for (int r0 = 0; r0 < s; r0 += chunk) {
+          const int cnt = std::min(chunk, s - r0);
+          auto* sc = d_s.get() + std::size_t(r0) * mhc_dim;
+          auto* xc = d_x.get() + std::size_t(r0) * hidden;
+          auto* hp = d_hp.get() + std::size_t(r0) * 4u;
+          auto* hr = d_hr.get() + std::size_t(r0) * 16u;
+          tela::magi2::ops::mhc_post(sc, xc, hp, hr, sc, cnt, hidden, stream);
+          tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(sc, d_pw.get(), d_bias.get(), d_hlog.get(), cnt, mhc_dim,
+                                                             24, k_eps, stream, hint, d_ws.get(), max_ws_b);
+          tela::magi2::ops::mhc_pre_rms_norm(sc, d_hlog.get(), d_pn.get(), k_eps, hp, hr, xc, cnt, hidden, stream);
+        }
+      });
+      const double step_ms = k_layers * (a_pre + p_mpre) + k_moe_layers * after_moe_post +
+                             (k_layers - k_moe_layers) * before_dense_post;
+      const double pct = 100.0 * (before_step - step_ms) / before_step;
+      std::printf("AFTER %-10s chunk=%5d (s=%.1f MiB): attn_pre=%.3f | post+mpre=%.3f | step=%.1f ms (%+.1f%%, %.2fx)\n",
+                  hname, chunk, double(std::size_t(chunk) * mhc_dim * 2u) / double(1 << 20), a_pre, p_mpre, step_ms,
+                  -pct, before_step / step_ms);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -771,9 +1256,11 @@ int main() {
     const std::size_t owned0 = ledger_device_owned_bytes();
     VramScope vram;
     test_mhc_oracle(ctx);
+    test_mhc_fusion_oracle(ctx);
     test_rope96_oracle(ctx);
     test_time_patch_gate_permute_oracle(ctx);
     test_vec8_bf16_ops_parity(ctx);
+    bench_mhc_scene10(ctx);
     vram.check_clean("magi2_mhc_patch_rope96_oracle");
     TELA_TEST_EQ(ledger_device_owned_bytes(), owned0);
     tela::cuda::memory_ledger().verify();

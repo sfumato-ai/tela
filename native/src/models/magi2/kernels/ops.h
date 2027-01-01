@@ -8,17 +8,32 @@
 
 namespace tela::magi2::ops {
 
+enum class CacheHint : std::uint8_t { stream, l2 };
+
+std::size_t skinny_proj_workspace_bytes(int rows, int cols, int out_cols, int sms, bool rms_norm) noexcept;
+
 void rms_norm_skinny_proj_bf16_to_f32(const __nv_bfloat16* x, const float* weight, const float* bias, float* out,
-                                      int rows, int cols, int out_cols, float eps, cudaStream_t stream);
+                                      int rows, int cols, int out_cols, float eps, cudaStream_t stream,
+                                      CacheHint cache_x = CacheHint::stream, void* workspace = nullptr,
+                                      std::size_t workspace_bytes = 0);
 
 void bf16_skinny_proj_to_f32(const __nv_bfloat16* x, const float* weight, const float* bias, float* out, int rows,
-                             int cols, int out_cols, cudaStream_t stream);
+                             int cols, int out_cols, cudaStream_t stream, CacheHint cache_x = CacheHint::stream,
+                             void* workspace = nullptr, std::size_t workspace_bytes = 0);
 
 void mhc_pre(const __nv_bfloat16* s, const float* h_logits, __nv_bfloat16* h_post, __nv_bfloat16* h_res,
              __nv_bfloat16* inp, int tokens, int width, cudaStream_t stream);
 
+void mhc_pre_rms_norm(const __nv_bfloat16* s, const float* h_logits, const float* pre_norm, float eps,
+                      __nv_bfloat16* h_post, __nv_bfloat16* h_res, __nv_bfloat16* inp, int tokens, int width,
+                      cudaStream_t stream);
+
 void mhc_post(const __nv_bfloat16* s_in, const __nv_bfloat16* branch_out, const __nv_bfloat16* h_post,
               const __nv_bfloat16* h_res, __nv_bfloat16* s_out, int tokens, int width, cudaStream_t stream);
+
+void mhc_post_add(const __nv_bfloat16* s_in, const __nv_bfloat16* branch_out, const __nv_bfloat16* branch_add,
+                  const __nv_bfloat16* h_post, const __nv_bfloat16* h_res, __nv_bfloat16* s_out, int tokens,
+                  int width, cudaStream_t stream);
 
 void compute_fourier_rope96(const float* coords, float* rope, int rows, bool multimodal, cudaStream_t stream);
 
