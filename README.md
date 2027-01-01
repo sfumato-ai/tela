@@ -91,7 +91,7 @@ The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mod
 
 #### Verified 3-GPU Benchmark Table
 
-All runs use canonical `Scene 10`: `512×896`, `25.0 fps`, `5.0 s` for 126 frames, 16 untouched base steps, `--shift 7 --audio-shift 3 --spark on`, seed `42`, and default `attn=fp8` on `tela@3852dc3a`, and `tela@6c876e69` for RTX 4090 `UD-EXL3-2.5`.
+All runs use canonical `Scene 10`: `512×896`, `25.0 fps`, `5.0 s` for 126 frames, 16 untouched base steps, `--shift 7 --audio-shift 3 --spark on`, seed `42`, and default `attn=fp8` on `tela@3852dc3a`, and `tela@6c876e69` for RTX 4090 and RTX 3090 `UD-EXL3-2.5`.
 
 | GPU | Checkpoint | Load | DiT 16-Step | s/step | vs BF16 | Decode | Peak VRAM | Tiers: VRAM / RAM / NVMe |
 |---|---|---:|---:|---:|---:|---:|---:|---|
@@ -100,9 +100,9 @@ All runs use canonical `Scene 10`: `512×896`, `25.0 fps`, `5.0 s` for 126 frame
 | **RTX PRO 6000 `sm_120a`** | **`sfumato-ai/MAGI-2-UD-EXL3-2.5`** | `73.2 s` warm · `122.4 s` cold | **`337.88 s`** | **`21.12 s`** | **`2.04×`** | **`1.98 s`** | `92.80 GiB` | `326 / 291 / 0` |
 | **RTX 4090 `sm_89`** | **`sfumato-ai/MAGI-2-UD-EXL3-2.5`** | **`18.18 s`** | **`545.31 s`** | **`34.08 s`** | — | **`5.30 s`** | `22.33 GiB` | `51 / 105 / 461` |
 | **RTX 4090 `sm_89`** | `W4A8-ConvRot` | `14.38 s` | `613.48 s` | `38.34 s` | — | `5.70 s` | `22.25 GiB` | `33 / 76 / 508` |
-| **RTX 3090 `sm_86`** | **`sfumato-ai/MAGI-2-UD-EXL3-2.5`** | `[PENDING_3090_EXL3]` | `[PENDING_3090_EXL3]` | `[PENDING_3090_EXL3]` | — | `[PENDING_3090_EXL3]` | `[PENDING_3090_EXL3]` | `[PENDING_3090_EXL3]` |
+| **RTX 3090 `sm_86`** | **`sfumato-ai/MAGI-2-UD-EXL3-2.5`** | **`28.86 s`** | **`1,585.21 s`** | **`99.08 s`** | — | **`7.29 s`** | `22.43 GiB` | `51 / 174 / 392` |
 
-On a single consumer 24 GB RTX 4090, `UD-EXL3-2.5` completes the full `5.04 s` 482B render in **`9m 34s` cold E2E**, `62.3 s` faster than `W4A8-ConvRot` with `43.4%` less NVMe read, **`25.07 dB` RGB PSNR** and **`0.7889` SSIM** against the official BF16 oracle, `30.23 GiB` max RSS, and at least `11.73 GiB` free host RAM throughout. In persistent `tela serve` mode on RTX PRO 6000 with `Dynamic-NVFP4`, adding `--ref` on a second request incrementally demotes 2 VRAM blocks from `205` to `203` in **`0.03 s`** with zero full reload, `0 B` host-pin leak, and full weight VRAM release after `POST /free`.
+On a single consumer 24 GB RTX 4090, `UD-EXL3-2.5` completes the full `5.04 s` 482B render in **`9m 34s` cold E2E**, `62.3 s` faster than `W4A8-ConvRot` with `43.4%` less NVMe read, **`25.07 dB` RGB PSNR** and **`0.7889` SSIM** against the official BF16 oracle, `30.23 GiB` max RSS, and at least `11.73 GiB` free host RAM throughout. On a single consumer 24 GB RTX 3090 with `62 GiB` host RAM, `UD-EXL3-2.5` finishes the same `5.04 s` 482B clip in **`27m 09s` cold E2E** at `22.43 GiB` peak VRAM, `47.96 GiB` max RSS, `11.45 GiB` steady-state free RAM, `0` swaps, `0` OOM, and `0.00 MiB` VRAM leak. In persistent `tela serve` mode on RTX PRO 6000 with `Dynamic-NVFP4`, adding `--ref` on a second request incrementally demotes 2 VRAM blocks from `205` to `203` in **`0.03 s`** with zero full reload, `0 B` host-pin leak, and full weight VRAM release after `POST /free`.
 
 #### Example Renders Showcase
 
