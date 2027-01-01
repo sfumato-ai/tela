@@ -12,6 +12,7 @@
 #include "core/perf.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
+#include "core/scope_guard.h"
 #include "gpu/memory_plan.h"
 #include "gpu/profile.h"
 #include "gpu/seppia.h"
@@ -250,7 +251,11 @@ struct Encoder::Impl {
     if (const auto* gm = std::get_if<checkpoint::GgufMeta>(&meta); gm != nullptr && gm->file.mapped_file() != nullptr) {
       try {
         gguf_file = std::make_unique<os::MappedFile>(gm->file.path());
+      } catch (const std::exception& e) {
+        perf::state().note("qwen35_gguf_odirect_fallback", e.what());
+        gguf_file.reset();
       } catch (...) {
+        perf::state().note("qwen35_gguf_odirect_fallback", "unknown");
         gguf_file.reset();
       }
     }
@@ -260,8 +265,7 @@ struct Encoder::Impl {
 
   void evict() noexcept {
     gpu::NothrowDeviceGuard dg(device);
-    uploader.drain();
-    uploader.release_gpu();
+    uploader.release_staging();
     weight_heap.release();
     scratch.release();
     stage_host[0].reset();
@@ -333,7 +337,7 @@ struct Encoder::Impl {
         std::vector<std::pair<std::byte*, detail::ConvCopy>> conv_items;
         std::vector<std::byte> conv_data;
         detail::StagedCopies part_copies{};
-        PinnedUploader::DrainGuard drain_guard(uploader);
+        ScopeGuard release_up([&] { uploader.release_staging(); });
 
         auto append_part = [&](std::byte* dst_base) {
           for (const detail::RawCopy& rc : part_copies.raw) {
@@ -351,7 +355,7 @@ struct Encoder::Impl {
           part_copies.raw.clear();
           part_copies.conv.clear();
           part_copies.conv_data.clear();
-          if (conv_data.size() >= (std::size_t(32) << 20)) {
+          if (conv_data.size() >= PinnedUploader::k_default_slot_bytes) {
             flush_conv_copies(uploader, conv_items, conv_data, stream);
           }
         };
@@ -374,8 +378,6 @@ struct Encoder::Impl {
         if (!raw_copies.empty()) uploader.upload_batch(raw_copies, stream, true);
         flush_conv_copies(uploader, conv_items, conv_data, stream);
         gpu::sync_setup(stream);
-        uploader.drain();
-        uploader.release_staging();
       } else {
         if (slots >= 2) {
           const os::HostBudget host_budget = cuda::probe_host_budget(device);
@@ -914,7 +916,7 @@ struct Encoder::Impl {
         conv_copies.push_back(DevCopy{
             v_dev + cc.dst_offset, ByteSource{v_copies.conv_data.data() + cc.host_offset, cc.bytes, nullptr, 0}});
       }
-      PinnedUploader::DrainGuard drain_guard(uploader);
+      ScopeGuard release_up([&] { uploader.release_staging(); });
       if (!raw_copies.empty()) uploader.upload_batch(raw_copies, stream, true);
       if (!conv_copies.empty()) uploader.upload_batch(conv_copies, stream, false);
       gpu::sync_setup(stream);

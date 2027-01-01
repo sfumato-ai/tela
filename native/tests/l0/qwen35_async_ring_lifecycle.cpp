@@ -1,8 +1,10 @@
 #include "common/l0_harness.h"
 
 #include "core/admission.h"
+#include "core/bf16.h"
 #include "core/capacity.h"
 #include "core/os.h"
+#include "core/pinned_uploader.h"
 #include "core/safetensors.h"
 #include "models/qwen35/qwen35.h"
 #include "models/qwen35/weights.h"
@@ -39,9 +41,16 @@ std::size_t ledger_device_owned_bytes() {
   return total;
 }
 
-fs::path build_mini_8layer_multimodal_checkpoint(const fs::path& dir) {
+std::size_t ledger_pin_owned_bytes() {
+  std::size_t total = 0;
+  for (const auto& lim : tela::cuda::memory_ledger().snapshot().limits) {
+    if (lim.resource.kind == tela::admission::ResourceKind::pin) total += lim.account.owned_bytes;
+  }
+  return total;
+}
+
+fs::path build_mini_multimodal_checkpoint(const fs::path& dir, const char* filename, int num_layers, bool f32_weights) {
   Rng rng(0x35A57C01ULL);
-  constexpr int num_layers = 8;
   constexpr int hidden = 256;
   constexpr int inter = 512;
   constexpr int vocab = 128;
@@ -81,6 +90,13 @@ fs::path build_mini_8layer_multimodal_checkpoint(const fs::path& dir) {
     std::size_t n = 1;
     for (auto d : shape) n *= static_cast<std::size_t>(d);
     const auto vals = randn_bf16(rng, n, scale);
+    if (f32_weights) {
+      std::vector<std::byte> raw(n * sizeof(float));
+      auto* dst = reinterpret_cast<float*>(raw.data());
+      for (std::size_t i = 0; i < n; ++i) dst[i] = tela::bf16::to_f32(vals[i]);
+      store.push_back({std::move(name), tela::Dtype::f32, std::move(shape), std::move(raw)});
+      return;
+    }
     std::vector<std::byte> raw(n * sizeof(__nv_bfloat16));
     std::memcpy(raw.data(), vals.data(), raw.size());
     store.push_back({std::move(name), tela::Dtype::bf16, std::move(shape), std::move(raw)});
@@ -159,7 +175,7 @@ fs::path build_mini_8layer_multimodal_checkpoint(const fs::path& dir) {
   for (const T& t : store) {
     views.push_back({t.name, tela::TensorView{t.dtype, t.shape, t.bytes.data(), t.bytes.size(), 0}});
   }
-  const fs::path ckpt_path = dir / "mini_8l.safetensors";
+  const fs::path ckpt_path = dir / filename;
   tela::write_safetensors(ckpt_path, views);
 
   nlohmann::json cfg_json = {
@@ -222,7 +238,7 @@ void assert_bit_exact(const tela::qwen35::EncodeResult& a, const tela::qwen35::E
 
 void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
   const ::check::ScratchDir tmp("tela_qwen35_async_ring");
-  const fs::path ckpt_path = build_mini_8layer_multimodal_checkpoint(tmp.dir);
+  const fs::path ckpt_path = build_mini_multimodal_checkpoint(tmp.dir, "mini_8l.safetensors", 8, false);
 
   const tela::checkpoint::Meta meta = tela::checkpoint::probe(ckpt_path);
   const tela::qwen35::Config cfg = tela::qwen35::Config::probe(meta);
@@ -241,9 +257,19 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
   auto enc = tela::qwen35::Encoder::open(ckpt_path);
   TELA_TEST_CHECK(enc != nullptr && enc->has_vision());
 
+  const std::size_t pin_before = ledger_pin_owned_bytes();
+  const auto vis_only = enc->encode_vision(imgs, ctx.stream.get());
+  TELA_TEST_CHECK(vis_only.rows > 0 && vis_only.dim == cfg.hidden);
+  TELA_TEST_CHECK(ledger_pin_owned_bytes() - pin_before < tela::PinnedUploader::k_min_slot_bytes);
+  enc->evict();
+  TELA_TEST_EQ(ledger_pin_owned_bytes(), pin_before);
+
   const auto out_resident = enc->encode(req, ctx.stream.get());
   TELA_TEST_CHECK(!enc->is_streamed() && !enc->is_double_buffered());
+  TELA_TEST_CHECK(ledger_pin_owned_bytes() - pin_before < tela::PinnedUploader::k_min_slot_bytes);
   enc->evict();
+  TELA_TEST_EQ(ledger_pin_owned_bytes(), pin_before);
+  std::printf("PASS qwen35 uploader staging pin hygiene after encode_vision & resident encode\n");
 
   {
     tela::qwen35::OpenOptions trim_opts{};
@@ -420,6 +446,7 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
 
   enc->evict();
   TELA_TEST_EQ(enc->vram_bytes(), 0u);
+  TELA_TEST_EQ(ledger_pin_owned_bytes(), pin_before);
   std::size_t free_after = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_after, &total_vram));
   vram.check_clean("qwen35_async_ring_lifecycle");
@@ -431,11 +458,134 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
               static_cast<long long>(free_after) - static_cast<long long>(free_before));
 }
 
+void test_gguf_mtp_layer_guard() {
+  const ::check::ScratchDir tmp("tela_qwen35_gguf_mtp");
+  auto append_u32 = [](std::vector<std::uint8_t>& b, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) b.push_back(static_cast<std::uint8_t>((v >> (i * 8)) & 0xFFu));
+  };
+  auto append_u64 = [](std::vector<std::uint8_t>& b, std::uint64_t v) {
+    for (int i = 0; i < 8; ++i) b.push_back(static_cast<std::uint8_t>((v >> (i * 8)) & 0xFFu));
+  };
+  auto append_str = [&](std::vector<std::uint8_t>& b, std::string_view s) {
+    append_u64(b, static_cast<std::uint64_t>(s.size()));
+    b.insert(b.end(), s.begin(), s.end());
+  };
+  auto append_kv_str = [&](std::vector<std::uint8_t>& b, std::string_view k, std::string_view v) {
+    append_str(b, k);
+    append_u32(b, 8u);
+    append_str(b, v);
+  };
+  auto append_kv_u64 = [&](std::vector<std::uint8_t>& b, std::string_view k, std::uint64_t v) {
+    append_str(b, k);
+    append_u32(b, 10u);
+    append_u64(b, v);
+  };
+
+  auto write_mtp_gguf = [&](const char* fname, std::uint64_t block_count, std::uint64_t nextn) -> fs::path {
+    struct Spec {
+      std::string name;
+      std::vector<std::uint64_t> ne;
+    };
+    const std::vector<Spec> specs = {
+        {"token_embd.weight", {256, 32}},
+        {"blk.0.attn_norm.weight", {256}},
+        {"blk.0.ssm_a", {4}},
+        {"blk.1.attn_norm.weight", {256}},
+        {"blk.1.attn_q.weight", {256, 2048}},
+        {"blk.2.nextn.eh_proj.weight", {256, 256}},
+    };
+    std::vector<std::uint8_t> buf = {'G', 'G', 'U', 'F'};
+    append_u32(buf, 3u);
+    append_u64(buf, static_cast<std::uint64_t>(specs.size()));
+    append_u64(buf, 13u);
+    append_kv_str(buf, "general.architecture", "qwen35");
+    append_kv_u64(buf, "qwen35.block_count", block_count);
+    append_kv_u64(buf, "qwen35.nextn_predict_layers", nextn);
+    append_kv_u64(buf, "qwen35.embedding_length", 256);
+    append_kv_u64(buf, "qwen35.feed_forward_length", 512);
+    append_kv_u64(buf, "qwen35.attention.head_count", 4);
+    append_kv_u64(buf, "qwen35.attention.head_count_kv", 2);
+    append_kv_u64(buf, "qwen35.attention.key_length", 256);
+    append_kv_u64(buf, "qwen35.rope.dimension_count", 64);
+    append_kv_u64(buf, "qwen35.ssm.group_count", 2);
+    append_kv_u64(buf, "qwen35.ssm.time_step_rank", 4);
+    append_kv_u64(buf, "qwen35.ssm.state_size", 128);
+    append_kv_u64(buf, "qwen35.ssm.conv_kernel", 4);
+
+    std::uint64_t rel_off = 0;
+    for (const Spec& s : specs) {
+      append_str(buf, s.name);
+      append_u32(buf, static_cast<std::uint32_t>(s.ne.size()));
+      std::uint64_t n = 1;
+      for (std::uint64_t d : s.ne) {
+        append_u64(buf, d);
+        n *= d;
+      }
+      append_u32(buf, 0u);  // F32
+      append_u64(buf, rel_off);
+      rel_off = (rel_off + n * 4u + 31u) & ~std::uint64_t{31};
+    }
+    while ((buf.size() & 31u) != 0u) buf.push_back(0u);
+    buf.resize(buf.size() + static_cast<std::size_t>(rel_off), 0u);
+    const fs::path p = tmp.dir / fname;
+    std::ofstream ofs(p, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    ofs.flush();
+    TELA_TEST_CHECK(ofs.good());
+    return p;
+  };
+
+  // Positive: block_count=3 includes 1 trailing MTP block (blk.2.nextn.*) -> num_layers == 2.
+  const fs::path p_inc = write_mtp_gguf("mtp_included.gguf", 3, 1);
+  const tela::qwen35::Config cfg_inc = tela::qwen35::Config::probe(tela::checkpoint::probe(p_inc));
+  TELA_TEST_EQ(cfg_inc.num_layers, 2);
+
+  // Negative: block_count=2 already excludes MTP (blk.0 & blk.1 both real) -> must not over-subtract.
+  const fs::path p_exc = write_mtp_gguf("mtp_excluded.gguf", 2, 1);
+  const tela::qwen35::Config cfg_exc = tela::qwen35::Config::probe(tela::checkpoint::probe(p_exc));
+  TELA_TEST_EQ(cfg_exc.num_layers, 2);
+  std::printf("PASS qwen35 probe_gguf_config MTP layer guard (positive & negative)\n");
+}
+
+void test_staged_copies_conv_f32_to_bf16_parity(GpuContext& ctx) {
+  const ::check::ScratchDir tmp("tela_qwen35_conv_f32");
+  const fs::path p_bf16 = build_mini_multimodal_checkpoint(tmp.dir, "mini_2l_bf16.safetensors", 2, false);
+  const fs::path p_f32 = build_mini_multimodal_checkpoint(tmp.dir, "mini_2l_f32.safetensors", 2, true);
+
+  const std::vector<std::int32_t> ids = {1, 2, 3, 3, 3, 3, 4, 5, 9, 17};
+  const std::vector<std::int32_t> pos_t = {0, 1, 2, 2, 2, 2, 4, 5, 6, 7};
+  const std::vector<std::int32_t> pos_h = {0, 1, 2, 2, 3, 3, 4, 5, 6, 7};
+  const std::vector<std::int32_t> pos_w = {0, 1, 2, 3, 2, 3, 4, 5, 6, 7};
+  const std::array<int, 2> taps = {0, 1};
+  std::vector<std::uint8_t> img(64u * 64u * 3u, 91u);
+  const std::array<tela::qwen35::ImageRef, 1> imgs = {{{img.data(), 64, 64, 2, 4, 4}}};
+  const tela::qwen35::EncodeRequest req{ids, taps, false, imgs, pos_t, pos_h, pos_w, nullptr};
+
+  auto enc_bf16 = tela::qwen35::Encoder::open(p_bf16);
+  auto enc_f32 = tela::qwen35::Encoder::open(p_f32);
+  const auto out_bf16 = enc_bf16->encode(req, ctx.stream.get());
+  const auto out_f32_res = enc_f32->encode(req, ctx.stream.get());
+  assert_bit_exact(out_bf16, out_f32_res);
+
+  const tela::qwen35::EncodeRequest text_req{ids, taps, false, {}, {}, {}, {}, nullptr};
+  const auto out_bf16_text = enc_bf16->encode(text_req, ctx.stream.get());
+  enc_f32->set_vram_budget(1u);
+  const auto out_f32_stream = enc_f32->encode(text_req, ctx.stream.get());
+  TELA_TEST_CHECK(enc_f32->is_streamed());
+  assert_bit_exact(out_bf16_text, out_f32_stream);
+
+  enc_bf16->evict();
+  enc_f32->evict();
+  std::printf("PASS qwen35 StagedCopies conv_data F32->BF16 bit-exact parity (resident & streamed)\n");
+}
+
 }  // namespace
 
 int main() {
   return run_gpu("qwen35_async_ring_lifecycle", [] {
     GpuContext ctx;
     test_async_double_buffer_parity_fallback_and_unwind(ctx);
+    test_gguf_mtp_layer_guard();
+    test_staged_copies_conv_f32_to_bf16_parity(ctx);
   });
 }
