@@ -176,6 +176,41 @@ class PremergeGateTests(unittest.TestCase):
             self.assertEqual(l0_calls[0][1], "l0")
             self.assertEqual(l0_calls[0][2]["filt"], "bar")
 
+    def test_premerge_gate_wires_docs_cli_and_tests(self) -> None:
+        # step_lint() must run both check_docs_cli.py --static-only and test_check_docs_cli.py.
+        seen_parallel: list[list[str]] = []
+        with mock.patch.object(pg, "_detect_dead_wiring_base", return_value=None), mock.patch.object(
+            pg, "_run_parallel", side_effect=lambda cmds: seen_parallel.extend(cmds)
+        ), mock.patch.object(pg, "_run"):
+            pg.step_lint()
+        self.assertIn([pg.sys.executable, "scripts/check_docs_cli.py", "--static-only"], seen_parallel)
+        self.assertIn([pg.sys.executable, "scripts/test_check_docs_cli.py"], seen_parallel)
+
+        # --step docs-cli must fail closed when binary is missing, and handle Windows Release/tela.exe.
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            with mock.patch.object(pg, "_is_windows", return_value=False):
+                with self.assertRaises(SystemExit) as ctx:
+                    pg.main(["--step", "docs-cli", "--build", str(bdir)])
+                self.assertEqual(ctx.exception.code, 1)
+
+            (bdir / "Release").mkdir()
+            win_bin = bdir / "Release" / "tela.exe"
+            win_bin.write_bytes(b"fake")
+            ran: list[list[str]] = []
+            with mock.patch.object(pg, "_is_windows", return_value=True), mock.patch.object(
+                pg, "_run", side_effect=lambda cmd, env=None: ran.append(cmd)
+            ):
+                rc = pg.main(["--step", "docs-cli", "--build", str(bdir)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                ran,
+                [
+                    [pg.sys.executable, "scripts/check_docs_cli.py", "--tela-bin", str(win_bin)],
+                    [pg.sys.executable, "scripts/test_check_docs_cli.py", "--tela-bin", str(win_bin)],
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1593,8 +1593,8 @@ bool resolve_latent_upscaler_checkpoint(model::Options& parsed) {
 
 void validate_options(const engine::Options& common) {
   model::Options parsed = model::parse(common, false);
-  (void)resolve_latent_upscaler_checkpoint(parsed);
-  models::h3::check_latent_upscaler_guards(parsed, common);
+  const bool probed_lu = resolve_latent_upscaler_checkpoint(parsed);
+  models::h3::check_latent_upscaler_guards(parsed, common, probed_lu);
   if (parsed.checkpoint.empty()) {
     models::h3::check_canvas_options(parsed);
     check_control_compat(parsed);

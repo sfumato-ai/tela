@@ -79,7 +79,7 @@ Only escalate to maintainers when **human judgment, a product/roadmap call, or a
 
 Keep public comments concise, respectful, and readable by a first-year CS student:
 
-```markdown
+````markdown
 ### `THE_ISSUE_SURGEON` Triage — **`<STATUS>`**
 
 *(I am `THE_ISSUE_SURGEON`, Tela's automated issue triager.)*
@@ -95,6 +95,6 @@ Observed: `<exact error / exit code / measured metric>`.
 
 **Root Cause & Plan** <!-- Class A / B / C / D in plain English -->
 <1–3 clear sentences explaining why this happens and the exact fix (or why it is closed / what info is needed).>
-```
+````
 
 Allowed `<STATUS>` tokens: `REPRODUCED`, `NEEDS INFO`, `FIX IN PROGRESS`, `ALREADY FIXED`, `DUPLICATE`, `OUT OF SCOPE / CLOSED`.

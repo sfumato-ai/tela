@@ -3,6 +3,8 @@
 #include "core/parse.h"
 #include "engine/options.h"
 
+#include <nlohmann/json.hpp>
+
 #include <cstdio>
 #include <optional>
 #include <stdexcept>
@@ -56,6 +58,7 @@ int run(const std::vector<std::string>& args) {
     }
   }
   engine::RefModBuild req;
+  bool dry_run = false;
   std::size_t i = 0;
   auto need = [&](std::string_view flag, const std::optional<std::string>& eq) -> std::string {
     if (eq) return *eq;
@@ -106,6 +109,8 @@ int run(const std::vector<std::string>& args) {
       req.options.push_back("megapixels=" + std::to_string(parse_size_mp("--size", val)));
     } else if (key == "offline") {
       fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
+    } else if (key == "dry-run") {
+      dry_run = eq ? parse::toggle(key, *eq) : true;
     } else {
       const std::string val = eq ? *eq : (i < args.size() && !args[i].starts_with("-") ? args[i++] : "");
       req.options.push_back(val.empty() ? key : (key + "=" + val));
@@ -113,6 +118,45 @@ int run(const std::vector<std::string>& args) {
   }
   if (req.sources.empty()) throw std::runtime_error("refmod: at least one --ref <path> is required");
   if (req.output.empty()) throw std::runtime_error("refmod: -o <name|path> is missing");
+  if (dry_run) {
+    std::string family_name;
+    std::vector<std::string> check_opts;
+    check_opts.reserve(req.options.size());
+    for (const std::string& entry : req.options) {
+      const auto [k, raw_val, has_eq] = parse::split_pair(entry, true);
+      if (k == "family") {
+        const std::string_view val = parse::trim(raw_val);
+        if (!has_eq || val.empty())
+          throw parse::ValidationError("refmod: --family requires a non-empty model family name", "family");
+        family_name = parse::ascii_lower(val);
+        continue;
+      }
+      if (k == "checkpoint") continue;
+      check_opts.push_back(entry);
+    }
+    const engine::Family* target = nullptr;
+    if (!family_name.empty()) {
+      target = find_family(family_name);
+      if (!target) throw parse::ValidationError("refmod: unknown model family '" + family_name + "'", "family");
+      if (!target->build_refmod)
+        throw parse::ValidationError("refmod: model family '" + family_name + "' does not support tela refmod", "family");
+    }
+    std::vector<std::string_view> views(check_opts.begin(), check_opts.end());
+    engine::Options parsed = engine::parse(views);
+    clear_checkpoint_for_dry_run(parsed);
+    preflight_validate_parsed(parsed, target, nullptr);
+    const nlohmann::json out = {
+        {"dry_run", true},
+        {"command", "refmod"},
+        {"family", target && target->name ? std::string(target->name) : std::string{}},
+        {"sources", req.sources.size()},
+        {"output", req.output},
+        {"retention", req.retention},
+    };
+    const std::string text = out.dump(2) + "\n";
+    std::fwrite(text.data(), 1, text.size(), stdout);
+    return 0;
+  }
 
   const engine::RefModSummary s = engine::build_refmod(req);
   std::printf("saved %s (v%d, %d item%s, %d tokens, %.1f ms)\n", parse::utf8_from_path(s.path).c_str(),

@@ -140,6 +140,34 @@ def _find_shared_lib(build_dir: Path, stem: str) -> Path | None:
     return next((p for p in cands if p.is_file()), None)
 
 
+def _find_tela_bin(build_dir: Path) -> Path | None:
+    if _is_windows():
+        cands = (
+            build_dir / "Release" / "tela.exe",
+            build_dir / "RelWithDebInfo" / "tela.exe",
+            build_dir / "tela.exe",
+        )
+    else:
+        cands = (build_dir / "tela",)
+    return next((p for p in cands if p.is_file()), None)
+
+
+def step_docs_cli(build_dir: Path, tela_bin_override: str | None = None, fail_if_missing: bool = True) -> None:
+    py = sys.executable
+    bin_path = Path(tela_bin_override) if tela_bin_override else _find_tela_bin(build_dir)
+    if bin_path is None or not bin_path.is_file():
+        if fail_if_missing:
+            print(
+                f"\nPREMERGE GATE FAILED: missing tela binary for docs-cli check in {build_dir}",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        print(f"SKIP docs-cli live check ({build_dir / 'tela'} not built)", flush=True)
+        return
+    _run([py, "scripts/check_docs_cli.py", "--tela-bin", str(bin_path)])
+    _run([py, "scripts/test_check_docs_cli.py", "--tela-bin", str(bin_path)])
+
+
 def step_abi(build_dir: Path) -> None:
     py = sys.executable
     cmd = [py, "scripts/check_abi.py"]
@@ -195,6 +223,8 @@ def step_lint(base: str | None = None) -> None:
         style_cmd,
         [py, "scripts/perf_lint.py", "--strict"],
         [py, "scripts/verify_seppia_sync.py"],
+        [py, "scripts/check_docs_cli.py", "--static-only"],
+        [py, "scripts/test_check_docs_cli.py"],
         [py, "scripts/test_gate_contract.py"],
         [py, "scripts/test_check_sdk_install.py"],
         [py, "scripts/test_verify_seppia_sync.py"],
@@ -253,7 +283,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=("lint", "cpu", "gpu", "auto"), default="auto")
     ap.add_argument(
         "--step",
-        choices=("lint", "ctest-cpu", "ctest-mt", "abi", "spills", "dead-kernels", "ctest-l0", "gpu", "release-gpu"),
+        choices=(
+            "lint",
+            "docs-cli",
+            "ctest-cpu",
+            "ctest-mt",
+            "abi",
+            "spills",
+            "dead-kernels",
+            "ctest-l0",
+            "gpu",
+            "release-gpu",
+        ),
         default=None,
     )
     ap.add_argument("--build", default="build", help="CMake build directory (default: build)")
@@ -262,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", default=None, help="Optional git base ref for diff-scoped dead-wiring lint check")
     ap.add_argument("--repeat", type=int, default=5, help="Repeat count for ctest-mt (default: 5)")
     ap.add_argument("-j", "--jobs", type=int, default=None, help="Parallel ctest jobs for CPU/MT suites (default: min(nproc, 4))")
-    ap.add_argument("--bin", dest="tela_bin", default=None, help="tela binary for --step release-gpu")
+    ap.add_argument("--bin", dest="tela_bin", default=None, help="tela binary for --step release-gpu or --step docs-cli")
     ap.add_argument("--manifest", default=None, help="Asset manifest JSON for --step release-gpu")
     ap.add_argument("--work-dir", default=None, help="Persistent artifact work dir for --step release-gpu")
     ap.add_argument("--tier", choices=("quick", "release"), default="release", help="Tier for --step release-gpu")
@@ -280,11 +321,9 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--manifest is required with --step release-gpu")
         if args.tela_bin:
             bin_path = args.tela_bin
-        elif _is_windows():
-            rel_exe = build_dir / "Release" / "tela.exe"
-            bin_path = str(rel_exe if rel_exe.is_file() else (build_dir / "tela.exe"))
         else:
-            bin_path = str(build_dir / "tela")
+            found = _find_tela_bin(build_dir)
+            bin_path = str(found) if found is not None else str(build_dir / ("tela.exe" if _is_windows() else "tela"))
         cmd = [
             sys.executable,
             "scripts/release_gate_gpu.py",
@@ -314,6 +353,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.step == "lint":
         step_lint(args.base)
+        return 0
+    if args.step == "docs-cli":
+        step_docs_cli(build_dir, args.tela_bin, fail_if_missing=True)
         return 0
     if args.step == "ctest-cpu":
         _ctest_zero_skip(build_dir, "cpu", args.filter, repeat=1, hide_gpu=True, jobs=args.jobs)
@@ -347,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
 
     _ctest_zero_skip(build_dir, "cpu", args.filter, repeat=1, hide_gpu=True, jobs=args.jobs)
     _ctest_zero_skip(build_dir, "mt", args.filter, repeat=args.repeat, hide_gpu=True, jobs=args.jobs)
+    step_docs_cli(build_dir, args.tela_bin, fail_if_missing=gate_contract.is_ci_env())
     if args.mode == "cpu":
         print("\nPREMERGE GATE OK (mode=cpu)")
         return 0

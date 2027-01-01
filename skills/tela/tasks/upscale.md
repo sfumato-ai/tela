@@ -76,13 +76,19 @@ tela render \
   --prompt @prompt.txt -o out_1920x1088.mp4
 
 # Refine mode with explicit step count & stage-2 sampler override (works with windowing)
-tela render ... --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:denoise=0.5:steps=4:sampler=euler:size=1920x1088
+tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:denoise=0.5:steps=4:sampler=euler:size=1920x1088 \
+  --prompt @prompt.txt -o out_1920x1088.mp4
 
 # Same-size in-place refine (no upscaler checkpoint loaded)
-tela render ... --latent-upscaler none:denoise=0.3:steps=4:sampler=euler
+tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --latent-upscaler none:denoise=0.3:steps=4:sampler=euler \
+  --prompt @prompt.txt -o out_refined.mp4
 
 # Upscale-only: lift the latents, no second denoise pass
-tela render ... --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:size=1920x1088
+tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:size=1920x1088 \
+  --prompt @prompt.txt -o out_lifted.mp4
 ```
 
 Modifiers are shared with `docs/cli.md` (`--latent-upscaler`): `:<S1>+<S2>`, `:split=<sigma>`,

@@ -51,6 +51,7 @@ struct ServeConfig {
   bool allow_local_paths = false;
   bool allow_legacy_render = false;
   bool start_free = false;
+  bool dry_run = false;
   int idle_unload_seconds = 0;
   std::vector<std::string> engine_options;
   engine::VideoEncodeOptions video_encode{};

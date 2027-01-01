@@ -133,6 +133,21 @@ inline void push_engine_opt(std::vector<std::string>& opts, std::string key, con
   opts.push_back(key + "=" + value);
 }
 
+inline void clear_checkpoint_for_dry_run(engine::Options& opts) {
+  opts.checkpoint.clear();
+  std::erase_if(opts.history, [](const engine::OptionEvent& ev) {
+    return ev.kind == engine::OptionEvent::Kind::pair && parse::split_pair(ev.text, true).key == "checkpoint";
+  });
+}
+
+inline const engine::Family* find_family(std::string_view name) noexcept {
+  if (name.empty()) return nullptr;
+  for (const engine::Family& fam : engine::families()) {
+    if (fam.name && ascii_lower(fam.name) == name) return &fam;
+  }
+  return nullptr;
+}
+
 inline bool parse_video_encode_flag(std::string_view key, const std::optional<std::string>& eq, FlagCursor& cur,
                                     engine::VideoEncodeOptions& opt, VideoEncodeFlags& flags) {
   if (key == "crf") { opt.crf = parse_flag_int<int>(key, cur.need(key, eq)); flags.has_crf = true; return true; }
@@ -156,6 +171,7 @@ namespace decode {
 struct ParsedArgs {
   engine::DecodeBuild build;
   std::optional<bool> offline;
+  bool dry_run = false;
 };
 ParsedArgs parse_args(const std::vector<std::string>& args);
 int run(const std::vector<std::string>& args);

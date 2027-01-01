@@ -229,6 +229,8 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args) {
       cfg.engine_options.emplace_back("preload-codecs=off");
     } else if (key == "offline") {
       fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
+    } else if (key == "dry-run") {
+      cfg.dry_run = eq ? parse::toggle(key, *eq) : true;
     } else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, video_flags)) {
       push_engine_opt(cfg.engine_options, key, cur.opt(eq));
     }
@@ -348,7 +350,26 @@ int run(const std::vector<std::string>& args) {
     print_serve_help();
     return 0;
   }
-  return serve(parse_serve_args(args));
+  const ServeConfig cfg = parse_serve_args(args);
+  if (cfg.dry_run) {
+    std::vector<std::string_view> views(cfg.engine_options.begin(), cfg.engine_options.end());
+    engine::Options parsed = engine::parse(views);
+    clear_checkpoint_for_dry_run(parsed);
+    preflight_validate_parsed(parsed, nullptr, nullptr);
+    const nlohmann::json out = {
+        {"dry_run", true},
+        {"command", "serve"},
+        {"host", cfg.host},
+        {"port", cfg.port},
+        {"device", cfg.device},
+        {"start_free", cfg.start_free},
+        {"options", cfg.engine_options},
+    };
+    const std::string text = out.dump(2) + "\n";
+    std::fwrite(text.data(), 1, text.size(), stdout);
+    return 0;
+  }
+  return serve(cfg);
 }
 
 }  // namespace http

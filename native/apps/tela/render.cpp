@@ -39,7 +39,7 @@ struct RenderCli {
   fs::path output;
   fs::path stop_preview;
   fs::path preview_out;
-  std::string request, name, shots, from;
+  std::string request, name, shots, from, family;
   bool has_prompt = false;
   bool has_name = false;
   bool dry_run = false;
@@ -223,6 +223,8 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       catch (const std::exception& e) { usage(e.what()); }
     } else if (norm == "dry-run" || norm == "explain") {
       cli.dry_run = eq ? parse::toggle(key, *eq) : true;
+    } else if (norm == "family") {
+      cli.family = ascii_lower(cur.need(key, eq));
     } else if (norm == "offline") {
       fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     } else if (norm == "cfg" || norm == "size" || norm == "seed" || norm == "width" || norm == "height" ||
@@ -285,6 +287,8 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   if (!cli.from.empty() && !cli.request.empty()) usage("--from cannot be combined with --request");
   if (!cli.from.empty() && !cli.shots.empty()) usage("--from cannot be combined with --shots");
   if (cli.spec.frames > 0 && cli.spec.seconds) usage("--frames and --seconds cannot both be set");
+  if (!cli.family.empty() && !cli.dry_run)
+    throw parse::ValidationError("--family is only supported with --dry-run", "family");
   if (cli.spec.seed == 0) cli.spec.seed = random_seed();
   return cli;
 }
@@ -296,14 +300,14 @@ struct ProbedCliTarget {
   bool standalone_upscaler = false;
 };
 
-ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
+ProbedCliTarget probe_cli_target(const std::vector<std::string>& options, bool allow_auto_preset = true) {
   const fetch::ScopedOffline no_fetch;
   ProbedCliTarget out;
   std::vector<std::string_view> views;
   views.reserve(options.size());
   for (const std::string& o : options) views.emplace_back(o);
   try {
-    out.parsed = engine::parse_with_auto_preset(views);
+    out.parsed = engine::parse_with_auto_preset(views, {}, allow_auto_preset);
   } catch (...) {
     return out;
   }
@@ -359,8 +363,21 @@ void validate_stop_preview_cli(const RenderCli& cli) {
 
 void run_dry_run(const RenderCli& cli) {
   const fetch::ScopedOffline no_fetch;
+  const engine::Family* explicit_family = nullptr;
+  if (!cli.family.empty()) {
+    explicit_family = find_family(cli.family);
+    if (!explicit_family)
+      throw parse::ValidationError("render: unknown model family '" + cli.family + "'", "family");
+  }
+  const bool allow_auto_preset = (explicit_family == nullptr);
   validate_stop_preview_cli(cli);
-  const ProbedCliTarget target = probe_cli_target(cli.spec.options);
+  const ProbedCliTarget target = probe_cli_target(cli.spec.options, allow_auto_preset);
+  if (target.probed && target.probed->family && explicit_family && target.probed->family != explicit_family) {
+    throw parse::ValidationError("render: --checkpoint belongs to model family '" +
+                                     std::string(target.probed->family->name) + "', which conflicts with --family '" +
+                                     cli.family + "'",
+                                 "family");
+  }
   const bool need_prompt = target.probed ? target.probed->spec.requires_prompt : !target.standalone_upscaler;
 
   std::vector<ShotEntry> shots;
@@ -385,10 +402,16 @@ void run_dry_run(const RenderCli& cli) {
   std::vector<std::string_view> views;
   views.reserve(dry_opts.size());
   for (const std::string& o : dry_opts) views.emplace_back(o);
-  engine::Options parsed = engine::parse_with_auto_preset(views);
+  engine::Options parsed = engine::parse_with_auto_preset(views, {}, allow_auto_preset);
+  if (cli.spec.cfg > 0.f) {
+    parsed.cfg_scale = cli.spec.cfg;
+    parsed.has_explicit_cfg = true;
+  }
+  if (!cli.spec.prompt_neg.empty()) parsed.prompt_neg = cli.spec.prompt_neg;
 
   const fs::path& resolved_ckpt = target.checkpoint;
   const auto& probed = target.probed;
+  const engine::Family* resolved_family = (probed && probed->family) ? probed->family : explicit_family;
   if (probed) {
     engine::validate_prompt_refs(parsed, probed->spec);
     for (const ShotEntry& shot : shots) {
@@ -403,6 +426,10 @@ void run_dry_run(const RenderCli& cli) {
       check_opts.checkpoint = resolved_ckpt;
       probed->family->validate(check_opts);
     }
+  } else {
+    engine::Options check_opts = parsed;
+    clear_checkpoint_for_dry_run(check_opts);
+    preflight_validate_parsed(check_opts, explicit_family, nullptr);
   }
 
   const double dry_default_fps =
@@ -414,7 +441,7 @@ void run_dry_run(const RenderCli& cli) {
       {"preset", parse::utf8_from_path(parsed.preset)},
       {"preset_auto", parsed.is_auto_preset},
       {"checkpoint", parse::utf8_from_path(resolved_ckpt)},
-      {"family", probed && probed->family ? std::string(probed->family->name) : std::string{}},
+      {"family", resolved_family && resolved_family->name ? std::string(resolved_family->name) : std::string{}},
       {"format", checkpoint_format_label(parse::utf8_from_path(resolved_ckpt.filename()))},
       {"device", parsed.device},
       {"vram_budget_bytes", parsed.vram_budget_bytes},

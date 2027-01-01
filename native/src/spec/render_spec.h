@@ -292,6 +292,8 @@ nlohmann::json to_json(const RenderSpec& spec);
 RenderSpec load_spec_file(const std::filesystem::path& path);
 void validate_spec_geometry(const RenderSpec& spec);
 void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* family = nullptr);
+void preflight_validate_parsed(const engine::Options& parsed, const engine::Family* family = nullptr,
+                               const engine::ModelSpec* spec = nullptr);
 void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family = nullptr,
                                 const engine::ModelSpec* spec = nullptr);
 

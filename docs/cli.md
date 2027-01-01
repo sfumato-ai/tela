@@ -445,7 +445,7 @@ tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
 tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --spark on --lora none \
   --canvas pass1.safetensors --denoise 0.35 --sampler euler --steps 4 --seed 43 \
-  --audio generate -o pass2.mp4
+  --audio generate --prompt @swap_prompt.txt -o pass2.mp4
 
 # 14. Composable Guidance (--guidance) & Skip-Layer Guidance (--slg) on Base H3 (--cfg > 1.0 requires --prompt-neg)
 tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \

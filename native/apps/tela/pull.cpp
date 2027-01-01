@@ -229,6 +229,7 @@ struct PullCli {
   bool list = false;
   bool yes = false;
   bool offline = false;
+  bool dry_run = false;
 };
 
 GpuSpec parse_gpu(std::string_view raw) {
@@ -271,6 +272,8 @@ PullCli parse_args(const std::vector<std::string>& args) {
     } else if (key == "offline") {
       require_no_value(key, eq);
       cli.offline = true;
+    } else if (key == "dry-run") {
+      cli.dry_run = eq ? parse::toggle(key, *eq) : true;
     } else if (key == "models") {
       const std::string value = cur.need(key, eq);
       if (parse::trim(value).empty()) bad("pull: --models needs a directory, got an empty value");
@@ -534,6 +537,14 @@ int run(const std::vector<std::string>& args) {
   const std::vector<Recipe> recipes = parse_recipes(read_text(recipes_path()));
   if (cli.list) {
     if (!cli.recipe.empty()) bad("pull: --list takes no recipe");
+    if (cli.dry_run) {
+      json names = json::array();
+      for (const Recipe& r : recipes) names.push_back(r.name);
+      const json out = {{"dry_run", true}, {"command", "pull"}, {"list", true}, {"recipes", std::move(names)}};
+      const std::string text = out.dump(2) + "\n";
+      std::fwrite(text.data(), 1, text.size(), stdout);
+      return 0;
+    }
     print_list(recipes);
     return 0;
   }
@@ -545,6 +556,27 @@ int run(const std::vector<std::string>& args) {
     if (!known)
       throw std::runtime_error("pull: recipe " + recipe.name + " has no component '" + quant.first + "' (--quant " +
                                quant.first + "=" + quant.second + ")");
+  }
+  if (cli.dry_run) {
+    const std::string arch = (cli.gpu.mode == GpuMode::pinned) ? arch_name(cli.gpu.cc) : std::string{};
+    json items = json::array();
+    for (const Component& c : recipe.components) {
+      std::string format;
+      for (const auto& [name, fmt] : cli.quant)
+        if (name == c.name) format = fmt;
+      const Item picked = select(recipe, c, resolve_format(c, format, arch));
+      items.push_back({{"component", c.name}, {"format", picked.variant->format}, {"dest", picked.variant->dest}});
+    }
+    const json out = {
+        {"dry_run", true},
+        {"command", "pull"},
+        {"recipe", recipe.name},
+        {"arch", arch},
+        {"components", std::move(items)},
+    };
+    const std::string text = out.dump(2) + "\n";
+    std::fwrite(text.data(), 1, text.size(), stdout);
+    return 0;
   }
   const fs::path root = parse::writable_models_dir(cli.models);
   if (root.empty()) throw std::runtime_error("pull: cannot resolve a models root; pass --models <dir>");

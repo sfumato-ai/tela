@@ -4,6 +4,8 @@
 #include "engine/options.h"
 #include "spec/render_spec.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cstdio>
 #include <optional>
@@ -74,6 +76,8 @@ ParsedArgs parse_args(const std::vector<std::string>& args) {
       if (eq) out.offline = parse::toggle(key, *eq);
       else if (cur.peek() && is_toggle_word(args[cur.i])) out.offline = parse::toggle(key, args[cur.i++]);
       else out.offline = true;
+    } else if (key == "dry-run") {
+      out.dry_run = eq ? parse::toggle(key, *eq) : true;
     } else if (is_allowed_decode_option(key)) {
       req.options.push_back(key + "=" + cur.need(key, eq));
     } else {
@@ -100,6 +104,24 @@ int run(const std::vector<std::string>& args) {
     }
   }
   const ParsedArgs parsed = parse_args(args);
+  if (parsed.dry_run) {
+    std::vector<std::string_view> views(parsed.build.options.begin(), parsed.build.options.end());
+    (void)engine::parse(views);
+    nlohmann::json inputs = nlohmann::json::array();
+    for (const engine::DecodeLatentInput& item : parsed.build.inputs) {
+      inputs.push_back({{"path", parse::utf8_from_path(item.path)}, {"overlap_frames", item.overlap_frames}});
+    }
+    const nlohmann::json out = {
+        {"dry_run", true},
+        {"command", "decode"},
+        {"inputs", std::move(inputs)},
+        {"output", parse::utf8_from_path(parsed.build.output)},
+        {"options", parsed.build.options},
+    };
+    const std::string text = out.dump(2) + "\n";
+    std::fwrite(text.data(), 1, text.size(), stdout);
+    return 0;
+  }
   if (parsed.offline) fetch::set_offline(*parsed.offline);
   const engine::DecodeSummary s = engine::decode_latents(parsed.build);
   std::string ov_text;

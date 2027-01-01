@@ -1340,11 +1340,9 @@ void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* f
   }
 }
 
-void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family,
-                                const engine::ModelSpec* spec) {
-  std::vector<std::string_view> views(opts.begin(), opts.end());
+void preflight_validate_parsed(const engine::Options& parsed, const engine::Family* family,
+                               const engine::ModelSpec* spec) {
   try {
-    const engine::Options parsed = engine::parse(views);
     const engine::Family* target = family;
     std::optional<engine::ModelSpec> probed_spec;
     if (!target && !parsed.checkpoint.empty()) {
@@ -1374,6 +1372,16 @@ void preflight_validate_options(std::span<const std::string> opts, const engine:
       }
     }
     if (ran_any && first_err) std::rethrow_exception(first_err);
+  } catch (const engine::ValidationError& e) {
+    throw BadRequest(e.what(), e.param.empty() ? std::nullopt : std::optional<std::string>(e.param), 400, "invalid_value");
+  }
+}
+
+void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family,
+                                const engine::ModelSpec* spec) {
+  std::vector<std::string_view> views(opts.begin(), opts.end());
+  try {
+    preflight_validate_parsed(engine::parse(views), family, spec);
   } catch (const engine::ValidationError& e) {
     throw BadRequest(e.what(), e.param.empty() ? std::nullopt : std::optional<std::string>(e.param), 400, "invalid_value");
   }

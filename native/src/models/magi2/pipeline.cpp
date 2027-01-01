@@ -170,7 +170,7 @@ std::optional<engine::ModelSpec> probe_any_meta(const checkpoint::Meta& meta) {
 }
 
 void validate_options(const engine::Options& opts) {
-  (void)parse_extras(opts);
+  (void)parse_extras(opts, 0, !opts.checkpoint.empty());
   if (opts.steps < 0) throw parse::ValidationError("magi2: steps must be >= 0", "steps");
   if (!opts.quantize_profile.empty() && !parse_quant_profile(opts.quantize_profile).has_value()) {
     throw parse::ValidationError("magi2: unknown quantize_profile '" + opts.quantize_profile + "'", "quantize_profile");

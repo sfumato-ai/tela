@@ -281,7 +281,7 @@ void resolve_latent_upscaler_mode(model::LatentUpscalerSpec& spec, bool has_spat
   }
 }
 
-void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common) {
+void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common, bool probed_lu) {
   const auto& lu = parsed.latent_upscaler;
   if (lu.active() && common.upscaler.has_value())
     throw engine::ValidationError("latent-upscaler: cannot be combined with pixel --upscaler", "latent-upscaler");
@@ -301,8 +301,13 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
   const bool stage2_mask_lock =
       (lu.mode == model::LatentUpscaleMode::split || lu.mode == model::LatentUpscaleMode::refine) &&
       !parsed.canvas.empty() && !parsed.mask.empty() && !av_latent::is_path(parsed.canvas);
-  const bool refvsr_canvas = lu.mode == model::LatentUpscaleMode::refvsr && !parsed.canvas.empty() &&
-                             parsed.mask.empty() && !av_latent::is_path(parsed.canvas);
+  const bool unprobed_refvsr_canvas = !probed_lu && parsed.checkpoint.empty() &&
+                                      lu.mode == model::LatentUpscaleMode::upscale_only && lu.has_checkpoint() &&
+                                      !parsed.canvas.empty() && parsed.mask.empty() &&
+                                      !av_latent::is_path(parsed.canvas);
+  const bool refvsr_canvas = (lu.mode == model::LatentUpscaleMode::refvsr && !parsed.canvas.empty() &&
+                              parsed.mask.empty() && !av_latent::is_path(parsed.canvas)) ||
+                             unprobed_refvsr_canvas;
   if (lu.active() && (!parsed.canvas.empty() || !parsed.mask.empty()) && !stage2_mask_lock && !refvsr_canvas)
     throw engine::ValidationError(
         "latent-upscaler: --canvas/--mask needs a two-stage mode (:<S1>+<S2> or :denoise=<d>), a media --canvas and "

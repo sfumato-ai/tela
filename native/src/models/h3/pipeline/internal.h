@@ -270,7 +270,7 @@ void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode au
                              model::Request& stage2_req, engine::AudioWindow audio_window = {}) noexcept;
 void resolve_latent_upscaler_mode(model::LatentUpscalerSpec& spec, bool has_spatial_residual,
                                   bool emit_log = false);
-void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common);
+void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common, bool probed_lu = true);
 TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head);
 std::vector<engine::ProgressBand> planned_two_stage_bands(const TwoStagePlan& plan, int stage1_windows = 1);
 void apply_stage2_canvas_lock(std::span<const float> lifted, engine::Canvas& canvas);

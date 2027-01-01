@@ -587,10 +587,15 @@ namespace doctor {
 
 inline int run(const std::vector<std::string>& args) {
   bool as_json = false;
+  bool dry_run = false;
   int device = 0;
   std::filesystem::path models_dir;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string_view arg = args[i];
+    if (arg == "--help" || arg == "-h") {
+      std::fputs("usage: tela doctor [--json] [--device <n>] [--models <dir>] [--dry-run]\n", stdout);
+      return 0;
+    }
     const std::size_t eq = arg.find('=');
     const std::string_view flag = (eq == std::string_view::npos) ? arg : arg.substr(0, eq);
     auto need_val = [&]() -> std::string {
@@ -600,14 +605,28 @@ inline int run(const std::vector<std::string>& args) {
       return args[++i];
     };
     if (flag == "--json" && eq == std::string_view::npos) as_json = true;
-    else if (flag == "--device") {
+    else if (flag == "--dry-run") {
+      dry_run = (eq != std::string_view::npos) ? parse::toggle("dry-run", arg.substr(eq + 1)) : true;
+    } else if (flag == "--device") {
       if (!read_integer(need_val(), device) || device < 0) throw std::runtime_error("doctor: --device must be a non-negative integer");
     } else if (flag == "--models") {
       models_dir = need_val();
       if (models_dir.empty()) throw std::runtime_error("doctor: missing value for --models");
     } else {
-      throw std::runtime_error("doctor: unknown flag '" + std::string(arg) + "' (supported: --json, --device <n>, --models <dir>)");
+      throw std::runtime_error("doctor: unknown flag '" + std::string(arg) + "' (supported: --json, --device <n>, --models <dir>, --dry-run)");
     }
+  }
+  if (dry_run) {
+    const nlohmann::json out = {
+        {"dry_run", true},
+        {"command", "doctor"},
+        {"json", as_json},
+        {"device", device},
+        {"models", models_dir.string()},
+    };
+    const std::string text = out.dump(2) + "\n";
+    std::fwrite(text.data(), 1, text.size(), stdout);
+    return 0;
   }
   const DoctorReport report = collect_doctor_report(device, models_dir);
   const std::string out = as_json ? (to_json(report).dump(2) + "\n") : format_doctor_text(report, engine::has_colour(1));
