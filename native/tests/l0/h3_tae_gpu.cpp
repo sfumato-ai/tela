@@ -323,10 +323,17 @@ int main() {
 
       const std::size_t min_vram = tela::tae::Decoder::min_vram_bytes(vt, h, w, 24.f, true);
       check::require(min_vram > 0, "min_vram_bytes is positive");
+      dec->release_gpu();
       const tela::tae::DecodeOptions exact_min{.allow_cuda_graph = false, .max_vram_bytes = min_vram};
       const tela::tae::VideoResult min_res = dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), exact_min);
       check::require(min_res.rgb != nullptr && min_res.frame_count == 22,
-                     "decode_video succeeds at exact Decoder::min_vram_bytes() floor");
+                     "cold decode_video succeeds at exact Decoder::min_vram_bytes() floor");
+      dec->release_gpu();
+      const tela::tae::DecodeOptions mid_budget{
+          .allow_cuda_graph = false, .max_vram_bytes = min_vram + (std::size_t(512) << 10)};
+      const tela::tae::VideoResult mid_res = dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), mid_budget);
+      check::require(mid_res.rgb != nullptr && mid_res.frame_count == 22,
+                     "cold decode_video steps tail_b down cleanly under tight mid-budget");
       const tela::tae::DecodeOptions below_min{.allow_cuda_graph = false, .max_vram_bytes = min_vram - 1};
       check::require(!check::error_of([&] {
                        (void)dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), below_min);

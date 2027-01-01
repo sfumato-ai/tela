@@ -356,6 +356,7 @@ void clear_model_state(model::Model& model, bool release_va) noexcept {
   else model.branch_heap.reset_nothrow(), model.heap.reset_nothrow();
   model.ref_lora.reset(), model.refiner_pinned.reset(), model.controlnet.reset();
   model.stream_pieces = {}, model.weights.reset(), model.buffers = {}, model.resident_blocks = 0;
+  model.planned_extra_vram = 0;
 }
 
 std::size_t decode_host_need_bytes(int frames, int video_t, int h, int w, int audio_t, bool streamed) {
@@ -1334,9 +1335,10 @@ class H3Pipeline final : public engine::Pipeline {
             ? model::make_window_request(s.wpacked.base_request, s.ctx_windows, s.window_schedule.seq_steps)
             : model::Request{};
     const model::Request& prep_req = s.wplan.is_windowed() ? win_req : s.request;
+    const model::Request& preview_req = s.wplan.is_windowed() ? s.wpacked.base_request : s.request;
     const std::size_t tae_reserve =
-        expect_tae ? tae::Decoder::min_vram_bytes(prep_req.video_t, prep_req.video_h, prep_req.video_w,
-                                                  options_.preview_vae.fps, true)
+        expect_tae ? tae::Decoder::min_vram_bytes(preview_req.video_t, preview_req.video_h, preview_req.video_w,
+                                                  options_.preview_vae.fps, !s.wplan.is_windowed())
                    : 0;
     mark = Clock::now();
     model::prepare(model_, prep_req, s.wplan.is_windowed() ? win_attn : s.eff_attn,
@@ -1348,10 +1350,12 @@ class H3Pipeline final : public engine::Pipeline {
     s.relay.upgrade_ctx = nullptr;
     clear_preview_view();
     if (expect_tae) {
-      const std::size_t usable =
-          vram::usable_bytes(options_.device, mapped_vram_bytes(model_), options_.vram_budget_bytes);
-      const std::size_t tae_headroom = vram::sat_sub(usable, mapped_vram_bytes(model_));
-      if (tae_headroom > 0) {
+      const std::size_t mapped = mapped_vram_bytes(model_);
+      const std::size_t usable = vram::usable_bytes(options_.device, mapped, options_.vram_budget_bytes);
+      const std::size_t lc_mapped = model_.liteca_cache ? model_.liteca_cache->vram_bytes() : 0;
+      const std::size_t unallocated_extra = vram::sat_sub(model_.planned_extra_vram, lc_mapped);
+      const std::size_t tae_headroom = vram::sat_sub(usable, vram::sat_add(mapped, unallocated_extra));
+      if (tae_headroom >= tae_reserve && tae_headroom > 0) {
         s.relay.tae_view = &preview_tae_view_;
         s.relay.tae_view_mu = &preview_mu_;
         s.relay.tae_fps = options_.preview_vae.fps;

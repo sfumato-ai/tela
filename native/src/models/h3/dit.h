@@ -307,6 +307,7 @@ struct Model {
   plan::Resources plan;
   Weights weights;
   std::size_t vram_budget = 0;
+  std::size_t planned_extra_vram = 0;
   bool is_oneshot = false;
   int resident_blocks = block_count;
   int branch_resident_blocks = block_count;

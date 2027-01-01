@@ -1052,7 +1052,7 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
     if (evals.empty()) dit_min = 0;
     const std::size_t max_cn_block =
         net.block_bytes.empty() ? 0u : *std::max_element(net.block_bytes.begin(), net.block_bytes.end());
-    const std::size_t cn_min = vram::sat_add(net.non_block_bytes, 2u * max_cn_block);
+    const std::size_t cn_min = vram::sat_add(net.non_block_bytes, 2u * round_up(max_cn_block, std::size_t(256)));
     const bool apply_cn_reserve =
         reserve_bytes > 0 && total_budget >= vram::sat_add(vram::sat_add(dit_min, cn_min), reserve_bytes);
     const std::size_t joint_budget = apply_cn_reserve ? (total_budget - reserve_bytes) : total_budget;
@@ -1237,6 +1237,7 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
 
   model.resident_blocks = resident;
   model.branch_resident_blocks = (streaming && chosen.stream_branch && plan.has_block_branch) ? resident : block_count;
+  model.planned_extra_vram = plan.extra_vram[std::size_t(chosen_idx)];
   model.stream_pieces = {};
   if (streaming) {
     model.stream_pieces.slot_bytes = slot_bytes;

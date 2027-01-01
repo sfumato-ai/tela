@@ -8,6 +8,7 @@
 #include "core/os.h"
 #include "core/ring.h"
 #include "core/safetensors_cuda.h"
+#include "gpu/memory_plan.h"
 #include "kernels/conv/conv.h"
 #include "models/common/graph.h"
 #include "models/h3/kernels/tae.cuh"
@@ -672,12 +673,12 @@ struct Decoder::Impl {
     int tail_b = pick_tail_b(h_lat, w_lat, max_chunk_keep, scratch_budget, opts.max_tail_b);
     std::size_t need = measure_scratch_bytes(h_lat, w_lat, chunk_b, plan.s1_stride, plan.s2_stride, tail_b,
                                              chunk_b < plan.total_in_t, need_host_slice);
-    while (has_budget && tail_b > 1 && w_bytes + need > opts.max_vram_bytes) {
+    while (has_budget && tail_b > 1 && vram::sat_add(w_bytes, need) > opts.max_vram_bytes) {
       tail_b = std::max(1, tail_b / 2);
       need = measure_scratch_bytes(h_lat, w_lat, chunk_b, plan.s1_stride, plan.s2_stride, tail_b,
                                    chunk_b < plan.total_in_t, need_host_slice);
     }
-    if (has_budget && w_bytes + need > opts.max_vram_bytes) {
+    if (has_budget && vram::sat_add(w_bytes, need) > opts.max_vram_bytes) {
       throw std::runtime_error("tae: required VRAM exceeds budget");
     }
 
@@ -754,7 +755,7 @@ std::size_t Decoder::min_vram_bytes(int video_t, int h_lat, int w_lat, float tar
   const TemporalPlan plan = plan_temporal(video_t, target_fps);
   const std::size_t min_scratch = measure_scratch_bytes(
       h_lat, w_lat, 1, plan.s1_stride, plan.s2_stride, 1, 1 < plan.total_in_t, !is_device);
-  return tae_weight_bytes() + min_scratch;
+  return vram::sat_add(tae_weight_bytes(), min_scratch);
 }
 
 std::unique_ptr<Decoder> Decoder::load(const std::filesystem::path& checkpoint, int device) {
