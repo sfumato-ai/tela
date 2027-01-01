@@ -966,10 +966,16 @@ void test_tier2_zero_ram_nvfp4_streaming(const fs::path& comfy_ckpt, const fs::p
         auto guard = ring.lease(sidx);
         const std::size_t n = t2.piece_bytes(p);
         std::vector<std::byte> got(n), ref(n);
-        CUDA_CHECK(cudaMemcpyAsync(got.data(), guard.ptr, n, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(ref.data(), res.resident_ptr(p), n, cudaMemcpyDeviceToHost, stream));
+        const auto& copies = sp.copies[static_cast<std::size_t>(sidx)];
+        for (const Copy& cp : copies) {
+          if (cp.bytes == 0) continue;
+          CUDA_CHECK(cudaMemcpyAsync(got.data() + cp.offset, guard.ptr + cp.offset, cp.bytes,
+                                     cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaMemcpyAsync(ref.data() + cp.offset, res.resident_ptr(p) + cp.offset, cp.bytes,
+                                     cudaMemcpyDeviceToHost, stream));
+        }
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        for (const Copy& cp : sp.copies[static_cast<std::size_t>(sidx)]) {
+        for (const Copy& cp : copies) {
           if (cp.bytes == 0) continue;
           require(std::memcmp(got.data() + cp.offset, ref.data() + cp.offset, cp.bytes) == 0,
                   std::string(label) + ": Tier-2 streamed piece " + std::to_string(p) + " slice@" +

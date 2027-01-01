@@ -1802,7 +1802,7 @@ void test_scenario13_to_16_ssot_vram_lifecycle(const fs::path& base_ckpt, const 
     popts.is_oneshot = false;
     popts.has_explicit_vram_budget = true;
     popts.vram_budget_mode = parse::BudgetMode::capped;
-    popts.vram_budget_bytes = checked::add(cuda::process_usage_bytes(0).value_or(0u), std::size_t(320) << 20);
+    popts.vram_budget_bytes = checked::add(cuda::self_used_bytes(0), std::size_t(320) << 20);
     popts.extra = {
         "fps=12.5",
         "seconds=0.5",

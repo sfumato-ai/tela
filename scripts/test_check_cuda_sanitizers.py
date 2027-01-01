@@ -143,7 +143,12 @@ class CheckCudaSanitizersTest(unittest.TestCase):
         self.assertEqual(ic_cutlass[ic_cutlass.index("--initcheck-address-space") + 1], "global")
         ic_override = mod.build_sanitizer_cmd("/fake/compute-sanitizer", cutlass_test, "initcheck", False, "all")
         self.assertEqual(ic_override[ic_override.index("--initcheck-address-space") + 1], "all")
-        for cutlass_name in ("seedvr2_dit_and_graph", "relayvsr_dit_and_flash_vae"):
+        for cutlass_name in (
+            "ideogram4_ops_and_vae",
+            "seedvr2_dit_and_graph",
+            "relayvsr_dit_and_flash_vae",
+            "vae_dec_fp16",
+        ):
             t = mod.DiscoveredTest(name=cutlass_name, command=(f"/build/test_{cutlass_name}",), tier="kernel")
             ic = mod.build_sanitizer_cmd("/fake/compute-sanitizer", t, "initcheck", False)
             self.assertEqual(ic[ic.index("--initcheck-address-space") + 1], "global")

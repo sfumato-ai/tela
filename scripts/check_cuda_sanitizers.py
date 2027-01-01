@@ -34,6 +34,7 @@ LIFECYCLE_LABEL = gc.SANITIZER_LIFECYCLE_LABEL
 # predicated off in the epilogue. Scope initcheck to global memory only on
 # L0 targets that invoke it; all other kernels run full global+shared ("all").
 CUTLASS_SM80_INITCHECK_GLOBAL_TESTS: frozenset[str] = frozenset({
+    "ideogram4_ops_and_vae",
     "kernels_epilogue_matrix",
     "kernels_fuzz",
     "kernels_int8_rope",
@@ -44,6 +45,7 @@ CUTLASS_SM80_INITCHECK_GLOBAL_TESTS: frozenset[str] = frozenset({
     "relayvsr_dit_and_flash_vae",
     "seedvr2_dit_and_graph",
     "text_encoder_kernels",
+    "vae_dec_fp16",
 })
 
 # Negative CUDA API tests that intentionally pass invalid device indices

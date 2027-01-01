@@ -426,8 +426,26 @@ def main(argv: list[str] | None = None) -> int:
         raise AssertionError("expected ValueError on conflicting --vram-balloon and --vram-leave-mib")
     except ValueError:
         pass
-    wrapped, _ = pm.wrap_ram_cap(["/bin/true"], "16G", "user", "test.scope", Path("/tmp/snap"))
-    assert "OOMPolicy=continue" in wrapped, wrapped
+    wrapped_on, _ = pm.wrap_ram_cap(["/bin/true"], "16G", "user", "test.scope", Path("/tmp/snap"), oom_policy_continue=True)
+    assert "OOMPolicy=continue" in wrapped_on, wrapped_on
+    wrapped_off, _ = pm.wrap_ram_cap(["/bin/true"], "16G", "user", "test.scope", Path("/tmp/snap"), oom_policy_continue=False)
+    assert "OOMPolicy=continue" not in wrapped_off, wrapped_off
+    from unittest import mock as _mock
+    pm._OOM_POLICY_SUPPORT.clear()
+    with _mock.patch.object(pm.shutil, "which", return_value="/usr/bin/systemd-run"), _mock.patch.object(
+        pm.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)
+    ) as m_run:
+        w249, _ = pm.wrap_ram_cap(["/bin/true"], "16G", "user", "test.scope", Path("/tmp/snap"))
+        w249_2, _ = pm.wrap_ram_cap(["/bin/true"], "16G", "user", "test.scope", Path("/tmp/snap"))
+        assert "OOMPolicy=continue" not in w249 and "OOMPolicy=continue" not in w249_2
+        assert m_run.call_count == 1, f"expected cached probe, got {m_run.call_count}"
+    pm._OOM_POLICY_SUPPORT.clear()
+    with _mock.patch.object(pm.shutil, "which", return_value="/usr/bin/systemd-run"), _mock.patch.object(
+        pm.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)
+    ) as m_run:
+        w255, _ = pm.wrap_ram_cap(["/bin/true"], "16G", "user", "test.scope", Path("/tmp/snap"))
+        assert "OOMPolicy=continue" in w255 and m_run.call_count == 1
+    pm._OOM_POLICY_SUPPORT.clear()
 
     print(f"\nSummary: {bugs_ok}/{bugs} real bugs detected, {ctrls_ok}/{ctrls} clean controls passed ({fp} false positives) in {time.monotonic() - t_all:.2f}s")
     return 0 if (bugs_ok == bugs and fp == 0) else 1

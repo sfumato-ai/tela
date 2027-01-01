@@ -164,9 +164,35 @@ def detect_systemd_mode() -> str | None:
         return "user"
     return "sudo-system" if shutil.which("sudo") and subprocess.run(["sudo", "-n", "systemd-run", f"--uid={os.getuid()}", f"--gid={os.getgid()}", *base], capture_output=True, timeout=10.0).returncode == 0 else None
 
-def wrap_ram_cap(cmd: list[str], ram_cap: str, mode: str, unit: str, snap_path: Path) -> tuple[list[str], Path]:
+_OOM_POLICY_SUPPORT: dict[str, bool] = {}
+
+def systemd_supports_oom_policy(mode: str) -> bool:
+    if mode in _OOM_POLICY_SUPPORT:
+        return _OOM_POLICY_SUPPORT[mode]
+    if not shutil.which("systemd-run"):
+        _OOM_POLICY_SUPPORT[mode] = False
+        return False
+    probe = ["--scope", "--quiet", "-p", "OOMPolicy=continue", "--", "/bin/true"]
+    cmd = ["systemd-run", "--user", *probe] if mode == "user" else ["sudo", "-n", "systemd-run", f"--uid={os.getuid()}", f"--gid={os.getgid()}", *probe]
+    try:
+        ok = subprocess.run(cmd, capture_output=True, timeout=10.0).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _OOM_POLICY_SUPPORT[mode] = ok
+    return ok
+
+def wrap_ram_cap(
+    cmd: list[str],
+    ram_cap: str,
+    mode: str,
+    unit: str,
+    snap_path: Path,
+    oom_policy_continue: bool | None = None,
+) -> tuple[list[str], Path]:
     uid = os.getuid()
-    props = ["-p", "MemoryAccounting=yes", "-p", "IOAccounting=yes", "-p", f"MemoryMax={ram_cap}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue"]
+    props = ["-p", "MemoryAccounting=yes", "-p", "IOAccounting=yes", "-p", f"MemoryMax={ram_cap}", "-p", "MemorySwapMax=0"]
+    if systemd_supports_oom_policy(mode) if oom_policy_continue is None else oom_policy_continue:
+        props += ["-p", "OOMPolicy=continue"]
     cg_hint = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}" if mode == "user" else f"/sys/fs/cgroup/system.slice/{unit}")
     prefix = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}"] if mode == "user" else ["sudo", "-n", "systemd-run", "--scope", "--quiet", f"--unit={unit}", f"--uid={uid}", f"--gid={os.getgid()}"]
     return [*prefix, *props, "--", "/bin/sh", "-c", CG_SNAP_SH, "profmem_cg", str(snap_path), str(cg_hint), *cmd], cg_hint

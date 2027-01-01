@@ -342,6 +342,9 @@ def main() -> int:
         # silently accepted as one.
         run_base("baseline-fail-closed-bare-list", None, ("--strict-hot",), 1,
                  ("cannot use --baseline",), text='[{"arch": "sm_89"}]')
+        # An empty `{"entries": []}` baseline locks in zero hot spills: clean passes, any spill fails.
+        run_base("baseline-empty-clean", [], ("--strict-hot",), 0, ("**0** hot spill(s)",), dumper="clean")
+        run_base("baseline-empty-rejects-spill", [], ("--strict-hot",), 1, ("FAIL(hot)",), dumper="spill")
         # An entry for an arch this run never scanned must not be reported as resolved.
         run_base("baseline-stale-arch-scoped",
                  [baseline_entry(), baseline_entry(arch="sm_120", mangled_stem="_Zfar")],

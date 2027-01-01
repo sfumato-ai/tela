@@ -249,7 +249,7 @@ def load_baseline(path: str) -> list[dict]:
     """
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     entries = data.get("entries") if isinstance(data, dict) else None
-    if not isinstance(entries, list) or not entries:
+    if not isinstance(entries, list):
         raise ValueError("no 'entries' list")
     for i, entry in enumerate(entries):
         if not isinstance(entry, dict) or "arch" not in entry or "source" not in entry:
