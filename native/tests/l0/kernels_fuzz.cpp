@@ -273,7 +273,7 @@ bool expect_supported(const gpu::Facts& facts, FuzzKind kind) {
     case FuzzKind::w4a8:
       return true;
     case FuzzKind::int4:
-      return facts.cc < 90;
+      return true;
     case FuzzKind::fp8:
       return facts.has_fp8;
     case FuzzKind::nvfp4:
@@ -558,7 +558,6 @@ struct MatrixCaps {
   bool hadamard16 = false;
   bool quantize_norm = false;
   bool requires_sm120_gemm = false;
-  bool requires_pre_sm90 = false;
 };
 
 constexpr MatrixCaps caps_for(linear::Format fmt, linear::Path path) {
@@ -578,7 +577,6 @@ constexpr MatrixCaps caps_for(linear::Format fmt, linear::Path path) {
     case linear::Format::int4:
       switch (path) {
         case linear::Path::base:
-          return {.plain = true, .swiglu = true, .gelu_tanh = true, .quantize_norm = true, .requires_pre_sm90 = true};
         case linear::Path::w4a8:
           return {.plain = true, .swiglu = true, .gelu_tanh = true, .quantize_norm = true};
       }
@@ -660,7 +658,7 @@ std::vector<__nv_bfloat16> norm_mod_ref_bf16(const std::vector<__nv_bfloat16>& x
 
 bool expect_supported(const gpu::Facts& facts, linear::Format fmt, linear::Path path) {
   const MatrixCaps caps = caps_for(fmt, path);
-  return (!caps.requires_sm120_gemm || facts.has_fp4) && (!caps.requires_pre_sm90 || facts.cc < 90);
+  return !caps.requires_sm120_gemm || facts.has_fp4;
 }
 
 void run_cartesian_matrix(const gpu::Facts& facts, cudaStream_t stream, Rng& rng) {

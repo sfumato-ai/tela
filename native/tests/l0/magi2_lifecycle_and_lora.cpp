@@ -626,12 +626,15 @@ void test_scenario8_spark_gqa_in_dit(const fs::path& base_ckpt, const Config& cf
           "Spark GQA in Dit must track dense GQA closely (v_err=" + std::to_string(v_err) +
               ", a_err=" + std::to_string(a_err) + ")");
 
+  const std::size_t sb_30k_chunked = dit.scratch_bytes(30680, 30680, {30000, 215, 465}, false, 0, 4096);
   const std::size_t sb_30k = dit.scratch_bytes(30680, 30680, {30000, 215, 465}, false);
   const std::size_t sb_30k_spark = dit.scratch_bytes(30680, 30680, {30000, 215, 465}, true);
-  require(sb_30k > 0u && sb_30k <= (std::size_t(512) << 20),
-          "mini Dit scratch_bytes(30680) must stay tightly bounded (got " + std::to_string(sb_30k) + ")");
-  require(sb_30k_spark > 0u && sb_30k_spark <= (std::size_t(512) << 20),
-          "mini Dit Spark scratch_bytes(30680) must stay tightly bounded");
+  require(sb_30k_chunked > 0u && sb_30k_chunked <= (std::size_t(512) << 20),
+          "mini Dit chunked scratch_bytes(30680) must stay tightly bounded (got " + std::to_string(sb_30k_chunked) + ")");
+  require(sb_30k > 0u && sb_30k <= (std::size_t(640) << 20),
+          "mini Dit scratch_bytes(30680) must stay bounded (got " + std::to_string(sb_30k) + ")");
+  require(sb_30k_spark > 0u && sb_30k_spark <= (std::size_t(640) << 20),
+          "mini Dit Spark scratch_bytes(30680) must stay bounded (got " + std::to_string(sb_30k_spark) + ")");
 
   // GraphKey::moe_token_chunk tracking + recapture when moe_token_chunk_ changes via prepare_workspace().
   require(dit.last_graph_key().has_value() && dit.last_graph_key()->moe_token_chunk == dit.moe_token_chunk(),

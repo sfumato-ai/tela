@@ -80,10 +80,9 @@ bool expect_supported(const gpu::Facts& facts, FmtKind kind) {
   switch (kind) {
     case FmtKind::bf16:
     case FmtKind::int8:
+    case FmtKind::int4_base:
     case FmtKind::int4_w4a8:
       return true;
-    case FmtKind::int4_base:
-      return facts.cc < 90;
     case FmtKind::fp8:
       return facts.has_fp8;
     case FmtKind::nvfp4_base:

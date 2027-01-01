@@ -134,7 +134,7 @@ struct SyntheticDit {
   void build(const gpu::Facts& facts, linear::Format fmt, cudaStream_t stream) {
     gpu::Overrides ov;
     ov.weights = fmt;
-    ov.linear = linear::Path::base;
+    if (fmt != linear::Format::int4) ov.linear = linear::Path::base;
     model.profile = gpu::pick(facts, ov);
     model.resident_blocks = block_count;
 

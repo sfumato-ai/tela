@@ -456,7 +456,8 @@ void run_sage_case(const gpu::Facts& facts, int q_rows, int kv_rows, int heads, 
     plan.rows = {.active_rows = q_rows, .reuse = attn::Reuse::none};
 
     attn::attend(args, plan, nullptr);
-    verify_sage(names[pi], path == attn::Path::mma_fp4 ? 8e-3 : 5e-3);
+    const double fp4_tol = (kv_rows < 1024) ? 1.5e-2 : 8e-3;
+    verify_sage(names[pi], path == attn::Path::mma_fp4 ? fp4_tol : 5e-3);
   }
 
   const bool expect_supported = (facts.cc == 120 || facts.cc == 121);

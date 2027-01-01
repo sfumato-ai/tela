@@ -279,8 +279,14 @@ void check_linear_slice_parity(Rng& rng, const gpu::Facts& facts, cudaStream_t s
         run_groups(c, true);
         const double err = test_gpu::rel_l2(h_got, h_ref);
         std::printf("  [PASS] linear_slice %s+%s G=%d -> rel_l2=%.9f\n", cb.name, bname, g_cnt, err);
-        require(std::memcmp(h_got.data(), h_ref.data(), h_ref.size() * sizeof(__nv_bfloat16)) == 0,
-                std::string("linear slice mismatch for ") + cb.name + "+" + bname);
+        const bool uses_cublas = cb.fmt == linear::Format::bf16 || bspan[0].kind == lora::AdapterKind::kron;
+        if (uses_cublas) {
+          require(err <= 1e-3, std::string("linear slice mismatch for ") + cb.name + "+" + bname +
+                                   " rel_l2=" + std::to_string(err));
+        } else {
+          require(std::memcmp(h_got.data(), h_ref.data(), h_ref.size() * sizeof(__nv_bfloat16)) == 0,
+                  std::string("linear slice mismatch for ") + cb.name + "+" + bname);
+        }
       }
     }
   }
