@@ -1130,7 +1130,8 @@ struct DualSwiGLU {
       std::int8_t, cutlass::layout::ColumnMajor, 16,
       std::int32_t, cutlass::layout::RowMajor,
       cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
-      Tile, WarpTile, Instruction, 3, cutlass::arch::OpMultiplyAddSaturate>;
+      Tile, WarpTile, Instruction, 3, cutlass::arch::OpMultiplyAddSaturate,
+      false, cutlass::gemm::SharedMemoryClearOption::kZfill>;
   using IteratorA = typename DefaultMma::IteratorA;
   using IteratorB = typename DefaultMma::IteratorB;
   using Mma = typename DefaultMma::ThreadblockMma;
@@ -1258,7 +1259,8 @@ struct DirectGemm {
       std::int8_t, cutlass::layout::ColumnMajor, 16,
       std::int32_t, cutlass::layout::RowMajor,
       cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
-      Tile, WarpTile, Instruction, 3, cutlass::arch::OpMultiplyAddSaturate>;
+      Tile, WarpTile, Instruction, 3, cutlass::arch::OpMultiplyAddSaturate,
+      false, cutlass::gemm::SharedMemoryClearOption::kZfill>;
   using IteratorA = typename DefaultMma::IteratorA;
   using IteratorB = typename DefaultMma::IteratorB;
   using Mma = typename DefaultMma::ThreadblockMma;
@@ -1544,7 +1546,8 @@ struct DualSwiGLUQuant {
       std::int8_t, cutlass::layout::ColumnMajor, 16,
       std::int32_t, cutlass::layout::RowMajor,
       cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
-      Tile, WarpTile, Instruction, 3, cutlass::arch::OpMultiplyAddSaturate>;
+      Tile, WarpTile, Instruction, 3, cutlass::arch::OpMultiplyAddSaturate,
+      false, cutlass::gemm::SharedMemoryClearOption::kZfill>;
   using IteratorA = typename DefaultMma::IteratorA;
   using IteratorB = typename DefaultMma::IteratorB;
   using Mma = typename DefaultMma::ThreadblockMma;

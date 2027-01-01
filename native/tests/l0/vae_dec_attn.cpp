@@ -252,6 +252,39 @@ void verify_dec_attn_coherent_v(cudaStream_t stream, int S = 4096, float v_amp =
                  "VAE decoder INT4 quant coherent-V drifted vs FP64 oracle");
 }
 
+void verify_dec_attn_suffix_sink(cudaStream_t stream, int S) {
+  constexpr int B = 1;
+  oracle::Random rng(20261231ULL ^ std::uint64_t(S));
+  std::vector<__nv_bfloat16> qkv(sz(B * S, k_dec_qkv_dim));
+  for (int s = 0; s < S; ++s) {
+    const bool is_sink = (s == S - 1);
+    for (int h = 0; h < k_dec_heads; ++h) {
+      __nv_bfloat16* base = qkv.data() + sz(s, k_dec_qkv_dim) + sz(h, 3 * k_dec_head_dim);
+      for (int d = 0; d < k_dec_head_dim; ++d) {
+        const float qv = 1.0f + 0.02f * float(rng.gaussian());
+        const float kv = is_sink ? 1.0f : ((d & 1) ? 1.0f : -0.60f);
+        const float vv = (is_sink ? ((d & 1) ? 0.0f : 1.0f) : ((d & 1) ? 1.0f : 0.0f)) +
+                         0.03f * float(rng.gaussian());
+        base[d] = __float2bfloat16(qv);
+        base[k_dec_head_dim + d] = __float2bfloat16(kv);
+        base[2 * k_dec_head_dim + d] = __float2bfloat16(vv);
+      }
+    }
+  }
+  const std::vector<float2> rope_one(sz(S, k_dec_rope_pairs), make_float2(1.0f, 0.0f));
+  const DeviceBuf<float2> d_rope(rope_one);
+  std::vector<int> q_rows;
+  for (int i = 0; i < 16; ++i) q_rows.push_back((i * S) / 16);
+  const auto ref = oracle_dec_attn_f64(qkv, rope_one, B, S, q_rows);
+  const DecOutputs got = run_dec_both(qkv, d_rope.ptr, B, S, stream);
+  const auto bf16_sub = gather_rows(got.bf16, B, S, q_rows);
+  const auto st = test_gpu::compare_parity(bf16_sub.data(), ref.data(), ref.size(), true);
+  std::printf("vae_dec_attn_suffix_sink (S=%d): rel_l2=%.4e max_abs=%.4e rms_ratio=%.4f\n",
+              S, st.rel_l2, st.max_abs, st.rms_ratio);
+  check::require(st.rel_l2 <= 5.0e-2 && st.max_abs <= 6.0e-2 && st.rms_ratio >= 0.95 && st.rms_ratio <= 1.05,
+                 "VAE decoder BF16 suffix-sink drifted vs FP64 oracle");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -267,5 +300,6 @@ int main(int argc, char** argv) {
     verify_dec_attn_coherent_v(stream, fast ? 512 : 1024, 20.0f, "coherent_v_hi20");
     verify_dec_attn_coherent_v(stream, fast ? 512 : 1024, 0.02f, "coherent_v_lo002");
     verify_dec_attn_coherent_v(stream, 547, 6.0f, "coherent_v_tail_hi6");
+    verify_dec_attn_suffix_sink(stream, fast ? 512 : 1024);
   });
 }

@@ -41,7 +41,17 @@ CUTLASS_SM80_INITCHECK_GLOBAL_TESTS: frozenset[str] = frozenset({
     "kernels_linear_matrix",
     "kernels_linear_norm",
     "lora_sigma_gate",
+    "relayvsr_dit_and_flash_vae",
+    "seedvr2_dit_and_graph",
     "text_encoder_kernels",
+})
+
+# Negative CUDA API tests that intentionally pass invalid device indices
+# (e.g. cudaGetDeviceProperties(-1)) and clear cudaGetLastError(). Suppress
+# API-error reporting on memcheck only for these targets while keeping full
+# memory-access and leak checking active.
+MEMCHECK_NEGATIVE_API_TESTS: frozenset[str] = frozenset({
+    "gpu_read",
 })
 
 
@@ -201,6 +211,8 @@ def build_sanitizer_cmd(
     ]
     if tool == "memcheck":
         cmd += ["--leak-check", "full" if full else "no"]
+        if test.name in MEMCHECK_NEGATIVE_API_TESTS:
+            cmd += ["--report-api-errors", "no"]
     elif tool == "initcheck":
         cmd += ["--initcheck-address-space", resolve_initcheck_space(test, initcheck_space)]
     cmd.extend(test.command)

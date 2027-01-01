@@ -143,6 +143,24 @@ class CheckCudaSanitizersTest(unittest.TestCase):
         self.assertEqual(ic_cutlass[ic_cutlass.index("--initcheck-address-space") + 1], "global")
         ic_override = mod.build_sanitizer_cmd("/fake/compute-sanitizer", cutlass_test, "initcheck", False, "all")
         self.assertEqual(ic_override[ic_override.index("--initcheck-address-space") + 1], "all")
+        for cutlass_name in ("seedvr2_dit_and_graph", "relayvsr_dit_and_flash_vae"):
+            t = mod.DiscoveredTest(name=cutlass_name, command=(f"/build/test_{cutlass_name}",), tier="kernel")
+            ic = mod.build_sanitizer_cmd("/fake/compute-sanitizer", t, "initcheck", False)
+            self.assertEqual(ic[ic.index("--initcheck-address-space") + 1], "global")
+
+        # Negative CUDA API test allowlist disables API-error reporting on memcheck without disabling leak-check.
+        gpu_read_test = mod.DiscoveredTest(
+            name="gpu_read",
+            command=("/build/test_gpu_read",),
+            tier="lifecycle",
+            is_fast=False,
+        )
+        mc_neg = mod.build_sanitizer_cmd("/fake/compute-sanitizer", gpu_read_test, "memcheck", True)
+        self.assertEqual(mc_neg[mc_neg.index("--leak-check") + 1], "full")
+        self.assertEqual(mc_neg[mc_neg.index("--report-api-errors") + 1], "no")
+        self.assertNotIn("--report-api-errors", cmd_fast)
+        ic_neg = mod.build_sanitizer_cmd("/fake/compute-sanitizer", gpu_read_test, "initcheck", True)
+        self.assertNotIn("--report-api-errors", ic_neg)
 
     def test_tiered_tools_fast_propagation_and_zero_skip_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:

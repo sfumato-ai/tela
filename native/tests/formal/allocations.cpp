@@ -35,7 +35,7 @@ void exercise_cold_heap_and_arena(cudaStream_t stream) {
   const std::size_t keep_bytes = heap.used();
   void* blk0 = heap.alloc(granule, 256);
   void* blk1 = heap.alloc(granule, 256);
-  CUDA_CHECK(cudaMemsetAsync(head, 0x11, granule / 2, stream));
+  CUDA_CHECK(cudaMemsetAsync(head, 0x11, keep_bytes, stream));
   CUDA_CHECK(cudaMemsetAsync(blk0, 0x22, granule, stream));
   CUDA_CHECK(cudaMemsetAsync(blk1, 0x33, granule, stream));
   gpu::sync_setup(stream);

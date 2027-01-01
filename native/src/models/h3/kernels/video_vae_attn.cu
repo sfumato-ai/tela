@@ -546,7 +546,9 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
           o_f[nt][3] *= alpha1;
         }
       }
-      const float ref0 = kU8Shift - m[0], ref1 = kU8Shift - m[1];
+      const float tile_w0 = up0 ? 1.f : ptx::ex2(top[0] - m[0]);
+      const float tile_w1 = up1 ? 1.f : ptx::ex2(top[1] - m[1]);
+      const float ref0 = kU8Shift - top[0], ref1 = kU8Shift - top[1];
       std::uint32_t a[2][4];
       unsigned sum0 = 0u, sum1 = 0u;
 #pragma unroll
@@ -563,8 +565,8 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
         sum0 = __dp4a(a[kk][0], 0x01010101u, __dp4a(a[kk][2], 0x01010101u, sum0));
         sum1 = __dp4a(a[kk][1], 0x01010101u, __dp4a(a[kk][3], 0x01010101u, sum1));
       }
-      l[0] += float(sum0);
-      l[1] += float(sum1);
+      l[0] = fmaf(float(sum0), tile_w0, l[0]);
+      l[1] = fmaf(float(sum1), tile_w1, l[1]);
 
       const std::uint32_t v0 = v_smem + ptx::swizzle64(lane & 7, lane >> 3);
       const int col_pair = (lane & 3) * 2;
@@ -581,10 +583,10 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
           if (np + 1 < 4) ptx::ldsm4(vb0, v0 + std::uint32_t((nt0 + 2) * 8 * k_attn_tile));
           const float2 vs = *reinterpret_cast<const float2*>(&vs_smem[cur_stage * k_dec_head_dim + nt0 * 8 + col_pair]);
           const float bx = -k_i2f_bias * vs.x, by = -k_i2f_bias * vs.y;
-          o_f[nt0][0] += fmaf(s32_to_f32_biased(io[0]), vs.x, bx);
-          o_f[nt0][1] += fmaf(s32_to_f32_biased(io[1]), vs.y, by);
-          o_f[nt0][2] += fmaf(s32_to_f32_biased(io[2]), vs.x, bx);
-          o_f[nt0][3] += fmaf(s32_to_f32_biased(io[3]), vs.y, by);
+          o_f[nt0][0] = fmaf(fmaf(s32_to_f32_biased(io[0]), vs.x, bx), tile_w0, o_f[nt0][0]);
+          o_f[nt0][1] = fmaf(fmaf(s32_to_f32_biased(io[1]), vs.y, by), tile_w0, o_f[nt0][1]);
+          o_f[nt0][2] = fmaf(fmaf(s32_to_f32_biased(io[2]), vs.x, bx), tile_w1, o_f[nt0][2]);
+          o_f[nt0][3] = fmaf(fmaf(s32_to_f32_biased(io[3]), vs.y, by), tile_w1, o_f[nt0][3]);
         }
         {
           int io[4] = {0, 0, 0, 0};
@@ -592,10 +594,10 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
           ptx::mma_u8s8(io, a[1], vb1[2], vb1[3]);
           const float2 vs = *reinterpret_cast<const float2*>(&vs_smem[cur_stage * k_dec_head_dim + nt1 * 8 + col_pair]);
           const float bx = -k_i2f_bias * vs.x, by = -k_i2f_bias * vs.y;
-          o_f[nt1][0] += fmaf(s32_to_f32_biased(io[0]), vs.x, bx);
-          o_f[nt1][1] += fmaf(s32_to_f32_biased(io[1]), vs.y, by);
-          o_f[nt1][2] += fmaf(s32_to_f32_biased(io[2]), vs.x, bx);
-          o_f[nt1][3] += fmaf(s32_to_f32_biased(io[3]), vs.y, by);
+          o_f[nt1][0] = fmaf(fmaf(s32_to_f32_biased(io[0]), vs.x, bx), tile_w0, o_f[nt1][0]);
+          o_f[nt1][1] = fmaf(fmaf(s32_to_f32_biased(io[1]), vs.y, by), tile_w0, o_f[nt1][1]);
+          o_f[nt1][2] = fmaf(fmaf(s32_to_f32_biased(io[2]), vs.x, bx), tile_w1, o_f[nt1][2]);
+          o_f[nt1][3] = fmaf(fmaf(s32_to_f32_biased(io[3]), vs.y, by), tile_w1, o_f[nt1][3]);
         }
       }
     }
