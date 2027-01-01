@@ -34,7 +34,7 @@ c4c76bbabcaa77dddd13c6a0702ab0fa595f897440ea59b1ac698438a2c5e1aa  native/third_p
 ae0a8aeb5174473e074b10c709e9fc27ef4ea1893988b4b47b7ec455126773eb  native/third_party/seppia/weights/repack.h  src/weights/repack.h
 3e0f11b081948aa0ddb2c598ce2502daf9547c10ac8827dda54fa5a74a3d20ce  native/third_party/seppia/weights/repack_moe.cpp  src/weights/repack_moe.cpp
 e1d5d36d5842e2b4d7057b7e6c3b424aeb5628b626a506037ea43368edbc8447  native/third_party/seppia/weights/repack_mxfp4.cpp  src/weights/repack_mxfp4.cpp
-469482b7df3dd5203f6cfe0eb51f58b294de48d08b34adb35635e3c206000b89  native/third_party/seppia/weights/tile_layout.h  src/weights/tile_layout.h
+76d733719fc1954ebf8214b1f57d338ecf5e5d8b02a2ed51af45aecb0a74ef68  native/third_party/seppia/weights/tile_layout.h  src/weights/tile_layout.h
 beac91b757501ebfab264ad36c92fc8596de40093e1704d285b77ac21a07ba9b  native/third_party/seppia/weights/io/wire_type.h  src/weights/io/wire_type.h
 253eea609e0f6cb6a343249c80da1c8fb7553bf56d454362203751764f5f3ac2  native/third_party/seppia/weights/io/gguf.h  src/weights/io/gguf.h
 5c85fbf859e7d2e1a107e3db5f8f7e60edd45f03fe4337b3fbc976566f00d10a  native/third_party/seppia/weights/io/gguf.cpp  src/weights/io/gguf.cpp
@@ -63,14 +63,14 @@ d34c5a2bb02bc2d601c4582286f85ecd3c90eaa4f2a348c279752a75456d4996  native/third_p
 ec002c7ab0f27db710b7ff3f49e74425f2e288b1291a5216dc61a150e506444f  native/third_party/seppia/kernels/common/tree_spec.h  src/kernels/common/tree_spec.h
 c80fd8651298461b2ec203321ab8c56cb02143a6e850ab5b0d14822cbdb150a5  native/third_party/seppia/kernels/moe/common.cuh  src/kernels/moe/common.cuh
 d859d2f0748bc01e6aaf301124c874282fbe57dc5ed0b4b8d41715004d9f35ae  native/third_party/seppia/kernels/moe/decode_formats.cuh  src/kernels/moe/decode_formats.cuh
-5295ce13acce62bca06debc65fbecc73e1e30bf2f6545edcbf697fc67c9395fb  native/third_party/seppia/kernels/moe/exl3_prefill.cu  src/kernels/moe/exl3_prefill.cu
-94aaa3de74c6d4ce608b87765f7dbd465329d79e4cd2fea9beda6009ad2aa965  native/third_party/seppia/kernels/moe/moe.h  src/kernels/moe/moe.h
+b2b0305dd40bd2d59441001d9fdac7cc8bc04eaaab3def72b11b7c3c0a0530d7  native/third_party/seppia/kernels/moe/exl3_prefill.cu  src/kernels/moe/exl3_prefill.cu
+6285cc4d6a998ca97c61eaf9e83c348a19eec9487d30fb699953151a96fcd933  native/third_party/seppia/kernels/moe/moe.h  src/kernels/moe/moe.h
 82e4b35b734c67ca060ea12d7d076480b9c26e656182870dd45d53b95847570e  native/third_party/seppia/kernels/moe/nvfp4_decode.h  src/kernels/moe/nvfp4_decode.h
 7ec7bd0df795dd758d1651cccc90f2e16ade28bfefa32731487191b7083f375d  native/third_party/seppia/kernels/moe/repack.cu  src/kernels/moe/repack.cu
 7b0120f2aa76188318e6484fe5b183fc0b2edbe2e477a79115cfd3d9424a0ab1  native/third_party/seppia/kernels/moe/route.cu  src/kernels/moe/route.cu
 7a351927ad3a1055941a0a6aa70ca40c73851bf6b5e8702db02738926335ddeb  native/third_party/seppia/kernels/moe/wgemm.cu  src/kernels/moe/wgemm.cu
 a4d1834388cef02b533656b39f0f412d3fe31d3ef9cb423fcefb3ff42bb22d31  native/third_party/seppia/kernels/moe/wgemm_120a.cu  src/kernels/moe/wgemm_120a.cu
-4b9f81648145ed5f694dc0b8bf8ce15b165313b492935431fdaf05d3175217bc  native/third_party/seppia/kernels/moe/wgemm_common.cuh  src/kernels/moe/wgemm_common.cuh
+d5e2e5ac7d7e7f7a9e0884ea2dea730fc2e07ae6a82d775359f7602f92e1ea75  native/third_party/seppia/kernels/moe/wgemm_common.cuh  src/kernels/moe/wgemm_common.cuh
 33dd13f2832a5dc9845dd522f6d55908890f648772bfd33a31c150100dca51ae  native/third_party/seppia/kernels/moe/wgemm_fp8.cu  src/kernels/moe/wgemm_fp8.cu
 af15c9cef18229455b4791e35368a9272fa48ddd6f2dd3088784232e5dc71a83  native/third_party/seppia/kernels/moe/wgemm_int8.cu  src/kernels/moe/wgemm_int8.cu
 9055cf6e58c1845feebdf4a5b2f8fe9c653db6dd92ac8fa8fb8d48240f82533d  native/third_party/seppia/kernels/moe/wgemm_mx_common.cuh  src/kernels/moe/wgemm_mx_common.cuh

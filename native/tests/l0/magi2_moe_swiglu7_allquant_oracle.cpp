@@ -132,6 +132,7 @@ struct MoeCell {
   int s_tier = 0;  // 0: {33} all256, 1: {1, 17, 33}, 2: {1, 17, 31, 65, 129}
   bool test_graph = false;
   bool test_mutations = false;
+  bool exl3_shared_gu_suh = false;
 };
 
 // Explicit hardware/format capability predicate (Zero-Skip Test Loop Law).
@@ -151,7 +152,7 @@ struct ExpertMatrixBuf {
 };
 
 ExpertMatrixBuf build_expert_matrix(MoeFmt fmt, int rows, int cols, bool is_up, sw::GateUpLayout layout,
-                                    Rng& rng, cudaStream_t stream) {
+                                    Rng& rng, cudaStream_t stream, bool exl3_shared_gu_suh = false) {
   ExpertMatrixBuf b;
   b.dequant_templates.resize(k_unique_templates);
 
@@ -184,11 +185,12 @@ ExpertMatrixBuf build_expert_matrix(MoeFmt fmt, int rows, int cols, bool is_up, 
   if (is_exl3_fmt(fmt)) {
     const int bits = exl3_bits_of(fmt);
     const int sub_mats = is_up ? 2 : 1;
+    const int suh_mats = (is_up && !exl3_shared_gu_suh) ? 2 : 1;
     const int sub_rows = is_up ? (rows / 2) : rows;
     const std::size_t mat_words = (sz(sub_rows, cols) / 32u) * static_cast<std::size_t>(bits);
     const std::size_t e_words = static_cast<std::size_t>(sub_mats) * mat_words;
     std::vector<std::uint32_t> raw_tmpl(static_cast<std::size_t>(k_unique_templates) * e_words);
-    std::vector<__half> suh_all(static_cast<std::size_t>(k_experts) * static_cast<std::size_t>(sub_mats) *
+    std::vector<__half> suh_all(static_cast<std::size_t>(k_experts) * static_cast<std::size_t>(suh_mats) *
                                 static_cast<std::size_t>(cols));
     std::vector<__half> svh_all(static_cast<std::size_t>(k_experts) * static_cast<std::size_t>(sub_mats) *
                                 static_cast<std::size_t>(sub_rows));
@@ -198,7 +200,7 @@ ExpertMatrixBuf build_expert_matrix(MoeFmt fmt, int rows, int cols, bool is_up, 
       for (std::size_t i = 0; i < e_words; ++i) {
         raw_tmpl[static_cast<std::size_t>(t) * e_words + i] = static_cast<std::uint32_t>(rng.next());
       }
-      std::vector<__half> suh_t(static_cast<std::size_t>(sub_mats) * static_cast<std::size_t>(cols));
+      std::vector<__half> suh_t(static_cast<std::size_t>(suh_mats) * static_cast<std::size_t>(cols));
       std::vector<__half> svh_t(static_cast<std::size_t>(sub_mats) * static_cast<std::size_t>(sub_rows));
       for (__half& v : suh_t) v = __float2half_rn(static_cast<float>((rng.next() & 1u) ? 1.0 : -1.0));
       for (int m = 0; m < sub_mats; ++m) {
@@ -244,8 +246,9 @@ ExpertMatrixBuf build_expert_matrix(MoeFmt fmt, int rows, int cols, bool is_up, 
       for (int m = 0; m < sub_mats; ++m) {
         sw::Dense d{};
         d.data = repacked_tmpl_d.get() + (static_cast<std::size_t>(t) * sub_mats + m) * mat_words;
+        const int suh_m = (suh_mats == 1) ? 0 : m;
         d.scales = reinterpret_cast<const __half*>(b.scales.get()) +
-                   (static_cast<std::size_t>(t) * sub_mats + m) * static_cast<std::size_t>(cols);
+                   (static_cast<std::size_t>(t) * suh_mats + suh_m) * static_cast<std::size_t>(cols);
         d.zeros = reinterpret_cast<const __half*>(b.svh.get()) +
                   (static_cast<std::size_t>(t) * sub_mats + m) * static_cast<std::size_t>(sub_rows);
         d.rows = sub_rows;
@@ -501,7 +504,8 @@ kmoe::AllQuantExpert make_expert_view(const MoeCell& cell, const ExpertMatrixBuf
     if (is_exl3_fmt(cell.w13)) {
       ex.seppia.exl3_w13_bits = exl3_bits_of(cell.w13);
       ex.seppia.exl3_codebook = static_cast<std::uint8_t>(sw::Exl3Codebook::mcg);
-      ex.seppia.exl3_flags = sw::k_exl3_flag_moe_strips;
+      ex.seppia.exl3_flags =
+          sw::k_exl3_flag_moe_strips | (cell.exl3_shared_gu_suh ? sw::k_exl3_flag_shared_gu_suh : 0u);
     }
   }
 
@@ -522,7 +526,7 @@ kmoe::AllQuantExpert make_expert_view(const MoeCell& cell, const ExpertMatrixBuf
     if (is_exl3_fmt(cell.w2)) {
       ex.seppia.exl3_w2_bits = exl3_bits_of(cell.w2);
       ex.seppia.exl3_codebook = static_cast<std::uint8_t>(sw::Exl3Codebook::mcg);
-      ex.seppia.exl3_flags = sw::k_exl3_flag_moe_strips;
+      ex.seppia.exl3_flags |= sw::k_exl3_flag_moe_strips;
     }
   }
   return ex;
@@ -698,7 +702,7 @@ void run_moe_cell(const tela::gpu::Facts& facts, const smoe::LaunchConfig& cfg, 
   const bool expected = expect_supported(facts, cell);
 
   const ExpertMatrixBuf w13 =
-      build_expert_matrix(cell.w13, 2 * k_inter, k_hidden, true, cell.layout, rng, stream);
+      build_expert_matrix(cell.w13, 2 * k_inter, k_hidden, true, cell.layout, rng, stream, cell.exl3_shared_gu_suh);
   const ExpertMatrixBuf w2 =
       build_expert_matrix(cell.w2, k_hidden, k_inter, false, sw::GateUpLayout::split, rng, stream);
   const kmoe::AllQuantExpert expert = make_expert_view(cell, w13, w2);
@@ -961,9 +965,10 @@ void test_all_quant_moe_matrix(const tela::gpu::Facts& facts, const smoe::Launch
       {MoeFmt::iq2_s, MoeFmt::iq2_s, sw::GateUpLayout::split, 0, false, false},
       {MoeFmt::w4a8_convrot, MoeFmt::w4a8_convrot, sw::GateUpLayout::split, 4, true, true},
       // Asymmetric (w13_format, w2_format) cells
-      {MoeFmt::exl3_2b, MoeFmt::exl3_3b, sw::GateUpLayout::split, 1, true, false},
-      {MoeFmt::exl3_2b, MoeFmt::exl3_4b, sw::GateUpLayout::split, 0, false, false},
-      {MoeFmt::exl3_3b, MoeFmt::exl3_4b, sw::GateUpLayout::split, 0, false, false},
+      {MoeFmt::exl3_2b, MoeFmt::exl3_3b, sw::GateUpLayout::split, 4, true, false, true},
+      {MoeFmt::exl3_2b, MoeFmt::exl3_3b, sw::GateUpLayout::split, 1, true, false, false},
+      {MoeFmt::exl3_2b, MoeFmt::exl3_4b, sw::GateUpLayout::split, 0, false, false, true},
+      {MoeFmt::exl3_3b, MoeFmt::exl3_4b, sw::GateUpLayout::split, 0, false, false, false},
       {MoeFmt::nvfp4, MoeFmt::int8, sw::GateUpLayout::split, 0, false, false},
       {MoeFmt::q4_k, MoeFmt::bf16, sw::GateUpLayout::split, 0, false, false},
       {MoeFmt::mxfp4, MoeFmt::fp8, sw::GateUpLayout::split, 0, false, false},

@@ -1396,6 +1396,8 @@ void test_exl3_moe_all_tiers_parity_and_mcg_gate(const fs::path& exl3_ckpt, cons
                 "EXL3 MoE bitwidth binding mismatch");
         require((mh.expert.seppia.exl3_flags & seppia::weights::k_exl3_flag_moe_strips) != 0u,
                 "EXL3 MoE missing k_exl3_flag_moe_strips");
+        require((mh.expert.seppia.exl3_flags & seppia::weights::k_exl3_flag_shared_gu_suh) != 0u,
+                "EXL3 MoE missing k_exl3_flag_shared_gu_suh");
         require(kernels::moe::pick_up_path(lcfg, mh.expert, shape) == kernels::moe::MoePath::exl3_v2 &&
                     kernels::moe::pick_down_path(lcfg, mh.expert, shape) == kernels::moe::MoePath::exl3_v2,
                 "EXL3 MoE must route to exl3_v2");

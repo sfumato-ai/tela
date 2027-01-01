@@ -57,7 +57,6 @@ enum class CopyOp : std::uint8_t {
   nvfp4_comfy_codes,
   nvfp4_comfy_scales,
   exl3_moe_strips,
-  exl3_dup_gate_up_suh,
   exl3_broadcast_suh,
 };
 
@@ -409,22 +408,6 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst, PinnedUploade
       break;
     }
 
-    case CopyOp::exl3_dup_gate_up_suh: {
-      std::byte* tmp = acquire_tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp, sc.src_bytes, io);
-      const std::size_t row_bytes = checked::mul(static_cast<std::size_t>(sc.cols), sizeof(std::uint16_t));
-      TELA_CHECK(checked::mul(static_cast<std::size_t>(sc.planes), row_bytes) == sc.src_bytes &&
-                     checked::mul(sc.src_bytes, std::size_t(2)) == sc.dst_bytes,
-                 "magi2 weights: EXL3 gate_up suh size mismatch");
-      for (int e = 0; e < sc.planes; ++e) {
-        const std::byte* src_row = tmp + static_cast<std::size_t>(e) * row_bytes;
-        std::byte* dst_pair = dst + static_cast<std::size_t>(e) * 2u * row_bytes;
-        std::memcpy(dst_pair, src_row, row_bytes);
-        std::memcpy(dst_pair + row_bytes, src_row, row_bytes);
-      }
-      break;
-    }
-
     case CopyOp::exl3_broadcast_suh: {
       std::byte* tmp = acquire_tmp(sc.src_bytes);
       read_slice_bytes(sc, tmp, sc.src_bytes, io);
@@ -742,13 +725,9 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
       } else {
         const std::size_t suh_head_bytes = suh.bytes / static_cast<std::size_t>(total_heads);
         const std::size_t suh_head_off = static_cast<std::size_t>(head_idx) * suh_head_bytes;
-        const std::size_t suh_dst_bytes = checked::mul(suh_head_bytes, std::size_t(2));
-        slot.scale_offset = bump_align(piece.bytes, suh_dst_bytes);
-        SliceCopy suh_sc = make_st_slice(st, suh, suh_head_off, suh_head_bytes, CopyOp::exl3_dup_gate_up_suh,
-                                         slot.scale_offset, suh_dst_bytes);
-        suh_sc.planes = experts_per_head;
-        suh_sc.cols = cols;
-        piece.slices.push_back(suh_sc);
+        slot.scale_offset = bump_align(piece.bytes, suh_head_bytes);
+        piece.slices.push_back(
+            make_st_slice(st, suh, suh_head_off, suh_head_bytes, CopyOp::raw, slot.scale_offset, suh_head_bytes));
       }
     } else if (suh.shape.size() == 1) {
       const std::size_t suh_dst_bytes = checked::mul(suh.bytes, static_cast<std::size_t>(experts_per_head));
@@ -1234,7 +1213,7 @@ MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2,
     if (w13.format == sw::QuantFormat::exl3) {
       aq.seppia.exl3_codebook = static_cast<std::uint8_t>(sw::Exl3Codebook::mcg);
       aq.seppia.exl3_flags |= sw::k_exl3_flag_moe_strips;
-      if (w13.exl3_shared_suh) aq.seppia.exl3_flags |= sw::k_exl3_flag_shared_w13_suh;
+      aq.seppia.exl3_flags |= w13.exl3_shared_suh ? sw::k_exl3_flag_shared_w13_suh : sw::k_exl3_flag_shared_gu_suh;
     }
   }
 

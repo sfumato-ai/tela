@@ -200,8 +200,15 @@ std::size_t all_quant_up_workspace_bytes(const smoe::LaunchConfig& config, const
   if (path == MoePath::asym_w4a8) {
     return (tokens > 0) ? (asym_w4a8_up_act_workspace_bytes(shape, tokens) + asym_w4a8_up_unpacked_bytes(shape)) : 0u;
   }
-  const bool shared_suh = (expert.seppia.exl3_flags & sw::k_exl3_flag_shared_w13_suh) != 0u;
-  return quant_act_bytes(path, tokens, shape.hidden, shared_suh);
+  if (path == MoePath::exl3_v2) {
+    if (tokens <= 0) return 0u;
+    const bool shared_suh = (expert.seppia.exl3_flags & sw::k_exl3_flag_shared_w13_suh) != 0u;
+    if (shared_suh) return quant_act_bytes(path, tokens, shape.hidden, true);
+    const bool nongated = (expert.seppia.gate_up == sw::GateUpLayout::nongated);
+    const bool split_gu_suh = !nongated && ((expert.seppia.exl3_flags & sw::k_exl3_flag_shared_gu_suh) == 0u);
+    return smoe::exl3_prefill_rot_pairs_bytes(tokens, shape, split_gu_suh);
+  }
+  return quant_act_bytes(path, tokens, shape.hidden, false);
 }
 
 std::size_t all_quant_down_workspace_bytes(const smoe::LaunchConfig& config, const AllQuantExpert& expert,
@@ -241,13 +248,16 @@ void wgemm_up_all_quant(const smoe::LaunchConfig& config, const AllQuantExpert& 
       throw std::runtime_error("moe::wgemm_up_all_quant: unreachable none path");
     case MoePath::exl3_v2: {
       const bool shared_suh = (expert.seppia.exl3_flags & sw::k_exl3_flag_shared_w13_suh) != 0u;
-      const std::uint16_t* x_in = x_u16;
+      auto* xh = reinterpret_cast<std::uint16_t*>(ws_u8);
       if (shared_suh) {
-        auto* xh = reinterpret_cast<std::uint16_t*>(ws_u8);
         smoe::exl3_prefill_rot_x(x_u16, tokens, expert.seppia.w13_scale, xh, cols, stream);
-        x_in = xh;
+        smoe::exl3_wgemm_gate_up_v2(expert.seppia, xh, tokens, work, act_u16, stream);
+      } else {
+        const bool nongated = (expert.seppia.gate_up == sw::GateUpLayout::nongated);
+        const bool split_gu_suh = !nongated && ((expert.seppia.exl3_flags & sw::k_exl3_flag_shared_gu_suh) == 0u);
+        smoe::exl3_prefill_rot_pairs(x_u16, tokens, expert.seppia.w13_scale, work, xh, split_gu_suh, stream);
+        smoe::exl3_wgemm_gate_up_v2_pairs(expert.seppia, xh, tokens, work, act_u16, stream);
       }
-      smoe::exl3_wgemm_gate_up_v2(expert.seppia, x_in, tokens, work, act_u16, stream);
       return;
     }
     case MoePath::nvfp4_120a:
