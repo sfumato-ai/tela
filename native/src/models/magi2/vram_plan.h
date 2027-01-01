@@ -304,7 +304,7 @@ inline VramPlan plan_vram(const VramPlanInput& in) {
     const std::size_t headroom_above_base = vram::sat_sub(
         vram::sat_sub(in.total_usable_bytes, vram::sat_add(in.fixed_work_bytes, ring_plus_est)),
         dit_scratch(k_stream_moe_chunk));
-    stream_chunk = pick_stream_moe_chunk(in.total_rows, in.moe_bytes_per_token, in.total_usable_bytes,
+    stream_chunk = pick_stream_moe_chunk(in.total_rows, in.moe_bytes_per_token,
                                          vram::sat_sub(avail_for_stream, in.base_dit_scratch_bytes),
                                          headroom_above_base);
     while (stream_chunk > k_min_moe_token_chunk && dit_scratch(stream_chunk) > avail_for_stream) {

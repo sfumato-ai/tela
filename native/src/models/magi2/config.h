@@ -104,9 +104,7 @@ inline constexpr int k_stream_moe_chunk = 4096;
 inline constexpr int k_max_moe_token_chunk = 32768;
 inline constexpr int k_max_router_token_chunk = 16384;
 inline constexpr std::size_t k_moe_tile_args_bytes = 16u;
-inline constexpr std::size_t k_stream_moe_expand_min_vram = std::size_t(20) << 30;
-inline constexpr std::size_t k_stream_moe_max_extra_bytes = std::size_t(2) << 30;
-inline constexpr std::size_t k_stream_moe_extra_vram_divisor = 40u;
+inline constexpr std::size_t k_stream_moe_headroom_divisor = 54u;
 
 constexpr std::size_t moe_scratch_bytes_per_token(const Config& cfg, bool has_non_asym_convrot) noexcept {
   const std::size_t d_head = static_cast<std::size_t>(cfg.moe_d_head());
@@ -138,22 +136,17 @@ constexpr int pick_moe_token_chunk(int total_rows, const Config& cfg, std::size_
   return pick_moe_token_chunk(total_rows, moe_scratch_bytes_per_token(cfg, has_non_asym_convrot), scratch_budget_bytes);
 }
 
-constexpr int pick_stream_moe_chunk(int total_rows, std::size_t bytes_per_token, std::size_t total_usable_bytes,
-                                    std::size_t avail_for_moe_scratch,
+constexpr int pick_stream_moe_chunk(int total_rows, std::size_t bytes_per_token, std::size_t avail_for_moe_scratch,
                                     std::size_t headroom_above_base_chunk) noexcept {
   const int fit = pick_moe_token_chunk(total_rows, bytes_per_token, avail_for_moe_scratch);
-  const int base_pref = std::clamp(total_rows, k_min_moe_token_chunk, k_stream_moe_chunk);
-  const int base_aligned =
-      std::max(k_min_moe_token_chunk, (base_pref / k_moe_token_chunk_align) * k_moe_token_chunk_align);
-  if (total_usable_bytes < k_stream_moe_expand_min_vram || bytes_per_token == 0u ||
-      total_rows <= k_stream_moe_chunk) {
-    return std::min(base_aligned, fit);
+  if (bytes_per_token == 0u || total_rows <= k_stream_moe_chunk) {
+    return std::min(k_stream_moe_chunk, fit);
   }
-  const std::size_t extra_cap = std::min(
-      std::min(k_stream_moe_max_extra_bytes, total_usable_bytes / k_stream_moe_extra_vram_divisor),
-      headroom_above_base_chunk / 4u);
+  const std::size_t extra_cap = headroom_above_base_chunk / k_stream_moe_headroom_divisor;
   const std::size_t max_sz = std::numeric_limits<std::size_t>::max();
-  if (static_cast<std::size_t>(k_stream_moe_chunk) > max_sz / bytes_per_token) return std::min(base_aligned, fit);
+  if (static_cast<std::size_t>(k_stream_moe_chunk) > max_sz / bytes_per_token) {
+    return std::min(k_stream_moe_chunk, fit);
+  }
   const std::size_t base_bytes = bytes_per_token * static_cast<std::size_t>(k_stream_moe_chunk);
   int best_cap = k_stream_moe_chunk;
   for (int cand = k_stream_moe_chunk * 2; cand <= k_max_moe_token_chunk; cand *= 2) {
@@ -179,13 +172,14 @@ constexpr int pick_router_token_chunk(int eff_s, int moe_chunk, int moe_heads, i
   const std::size_t rt_per_tok =
       static_cast<std::size_t>(moe_heads) * (static_cast<std::size_t>(d_head) + static_cast<std::size_t>(n_exp)) *
       sizeof(float);
+  constexpr std::size_t k_max_sz = std::numeric_limits<std::size_t>::max();
   std::size_t cap_rows = static_cast<std::size_t>(base_cap);
-  if (moe_bytes_per_tok > 0u && rt_per_tok > 0u) {
+  if (moe_bytes_per_tok > 0u && rt_per_tok > 0u && static_cast<std::size_t>(eff_moe) <= k_max_sz / moe_bytes_per_tok) {
     const std::size_t moe_budget = static_cast<std::size_t>(eff_moe) * moe_bytes_per_tok;
     cap_rows = std::min(cap_rows, std::max<std::size_t>(1u, moe_budget / rt_per_tok));
   }
   if (l2_bytes > 0u && rt_per_tok > 0u) {
-    const std::size_t l2_rows = ((l2_bytes * 3u) / 4u) / rt_per_tok;
+    const std::size_t l2_rows = ((l2_bytes / 4u) * 3u) / rt_per_tok;
     const std::size_t l2_aligned = std::max<std::size_t>(
         static_cast<std::size_t>(k_min_moe_token_chunk),
         (l2_rows / static_cast<std::size_t>(k_moe_token_chunk_align)) *

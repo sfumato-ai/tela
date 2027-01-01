@@ -3016,8 +3016,22 @@ void test_dynamic_stream_moe_and_router_chunk() {
     }
   }
 
-  // Roomy VRAM (24G / 48G / 96G): dynamically expands streaming moe_token_chunk up to 32768 with bounded scratch delta.
+  // Non-multiple sequence length in (1024, 4096) must stay 1 chunk (3500, not floored to 3072).
+  {
+    const m2::VramPlan vp_3500 = plan_for(12u * k_gib, 3500, per_tok_nvfp4, true);
+    check::require(vp_3500.fits && vp_3500.moe_token_chunk == 3500,
+                   "total_rows=3500 in (1024, 4096) must keep full 3500 single chunk without splitting");
+  }
+
+  // Smooth headroom scaling (zero 20 GiB cliff): 19.5 GiB WDDM 4090 smoothly selects 8192.
   const std::size_t base_moe = per_tok_nvfp4 * static_cast<std::size_t>(m2::k_stream_moe_chunk);
+  {
+    const std::size_t wddm_4090_b = (std::size_t{39} * k_gib) / 2u;  // 19.5 GiB
+    const m2::VramPlan vp195 = plan_for(wddm_4090_b, k_rows_62k, per_tok_nvfp4, true);
+    check::require(vp195.fits && !vp195.all_resident && vp195.moe_token_chunk == 8192,
+                   "19.5 GiB WDDM 4090 must smoothly expand streaming moe_token_chunk to 8192 (no 20 GiB cliff)");
+    check::require(vp195.peak_bytes <= wddm_4090_b, "19.5 GiB plan must stay <= cap");
+  }
   {
     const m2::VramPlan vp24 = plan_for(22u * k_gib, k_rows_62k, per_tok_nvfp4, true);
     check::require(vp24.fits && !vp24.all_resident && vp24.moe_token_chunk == 8192,
