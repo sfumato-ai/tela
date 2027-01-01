@@ -1,6 +1,6 @@
 # `tela` CLI, Server & Context-Window Reference
 
-This document covers one-line installation, model layout, CLI recipes across every modality, all 10 flow-matching samplers, multi-window long-video scripting, upfront incompatible-flag guards, persistent HTTP server usage, every CLI flag and environment variable, and the `scripts/plots/` benchmark suite.
+This document covers one-line installation, model layout, CLI recipes across every modality, all 11 flow-matching samplers, multi-window long-video scripting, upfront incompatible-flag guards, persistent HTTP server usage, every CLI flag and environment variable, and the `scripts/plots/` benchmark suite.
 
 ---
 
@@ -447,7 +447,7 @@ tela render --from hero.png --prompt "Same framing at golden hour" --size 1024x1
 - **Overlap blend modes (`--window-blend`):**
   - `auto` *(default)*: `pin` for unguided T2V/I2V, `average` for guided `--ref <video>` swaps.
   - `warmup[:steps[:carry]]`: runs `steps` sequential warm-up steps carrying `carry` frames on GPU, then finishes with MultiDiffusion averaging (`−52%` lower seam jumps vs `average`, 0 extra DiT passes, supports multi-speaker audio refs). The sequential count clamps to `--steps` (with `--steps 4`, use `warmup:2:5` or bare `warmup` to keep a blended tail).
-  - `pin[:carry]`: freezes carried overlap frames (`mask = 0`) sequentially with a 75 ms linear audio seam crossfade. Supports all 10 samplers, including multistep history solvers. Pair with `--prefix-noise-aug <0..0.5>` (e.g. `0.05`–`0.10`) to apply asymmetric flow-matching noise augmentation to pinned video prefix frames (clamped to `min(aug, sigma)` and matching DiT AdaLN timesteps while leaving `--ref` images and output clean-pinning untouched).
+  - `pin[:carry]`: freezes carried overlap frames (`mask = 0`) sequentially with a 75 ms linear audio seam crossfade. Supports all 11 samplers, including multistep history solvers. Pair with `--prefix-noise-aug <0..0.5>` (e.g. `0.05`–`0.10`) to apply asymmetric flow-matching noise augmentation to pinned video prefix frames (clamped to `min(aug, sigma)` and matching DiT AdaLN timesteps while leaving `--ref` images and output clean-pinning untouched).
   - `average`: joint MultiDiffusion pyramid averaging across overlaps (0-history samplers only).
 - **Few-step windowed runs (`--steps <= 4`):** Pass `--spark-reblock-reuse off` (~`+1%` DiT time) so sparse block ordering recomputes cleanly across windows without losing subject continuity.
 - **Per-window prompts & `:w<spec>` scoping:** Split beats with ` || ` (multi-line safe) or ` | ` (single-paragraph); extra windows repeat the last beat. Append `:w0`, `:w0-2`, or `:w0,2` (combinable with `:size`/`:match`/`:max` in either order) to scope image/video refs (and embedded audio) to listed 0-based windows while keeping `<Picture K>`/`<Video K>`/`<Audio K>` indices stable.
@@ -465,7 +465,7 @@ tela render \
 
 ## Flow-Matching Samplers (`--sampler`)
 
-`tela` ships 10 Flow-Matching samplers unified in one CUDA step kernel with 1-slot noise staging (`0` extra VRAM for stochastic solvers):
+`tela` ships 11 Flow-Matching samplers unified in one CUDA step kernel with 1-slot noise staging (`0` extra VRAM for stochastic solvers):
 
 | Sampler | History Slots | NFE / Step | Stochastic | Single-Pass & `pin` | Blended Windowing (`average` / `warmup`) | Typical Use |
 |---|---:|---:|:---:|:---:|:---:|---|
@@ -479,6 +479,7 @@ tela render \
 | `dpmpp_2m_sde` | `1` | `1` | yes | yes | no | Second-order multistep SDE solver |
 | `er_sde` | `2` | `1` | yes | yes | no | Extended Reverse-Time SDE solver |
 | `dpmpp_3m_sde` | `2` | `1` | yes | yes | no | Third-order multistep SDE solver |
+| `unipc` | `2` | `1` | no | yes | no | Predictor-corrector multistep ODE solver for MAGI-2 |
 
 ### Official Turbo / Distiller Knots
 
@@ -695,9 +696,9 @@ python3 tools/calibrate_plato_key.py \
 |---|---|---|
 | `--models <dir>` | `$TELA_MODELS` → `$COMFYUI_MODELS` → HF Hub cache | Strict single-root model directory override (disables fallback); expects `diffusion_models/`, `text_encoders/`, `vae/`, `vae_approx/`, `upscale_models/`, `latent_upscale_models/`, `model_patches/`, `dials/`, `loras/`, `refmods/`, `plato_keys/` |
 | `--preset <name\|path>` | `default` | Named preset in `presets/` (`anyflow2-ref2va`, `anyflow2-t2va`, `viggle-remake`, `ideogram4.6`) or path to a `key=value` preset file; omitting both `--checkpoint` and `--preset` auto-loads `presets/default.txt` |
-| `--checkpoint <file>`, `--model <file>` | preset default | DiT `.safetensors` checkpoint (`MiniMax-H3`, `Viggle Remake`, or `Ideogram 4.6 dev` — auto-probed by tensor layout); `--model` aliases `--checkpoint` |
-| `--text-encoder <path>` | auto in `text_encoders/` | Qwen3-VL encoder override (`.safetensors` or sharded HF dir); auto-sizes `2B/4B/8B/32B` (on H3, `hidden != 5120` requires `--plato-key`; Ideogram 4.6 uses `qwen3vl_8b_*`) |
-| `--tokenizer <dir>` | auto (bundled `qwen2-tokenizer`) | Explicit Qwen2 tokenizer directory (`tokenizer.json` or `vocab.json` + `merges.txt`) |
+| `--checkpoint <file>`, `--model <file>` | preset default | DiT `.safetensors` checkpoint or sharded directory for `MAGI-2` 482B, `MiniMax-H3`, `Viggle Remake`, or `Ideogram 4.6 dev`, auto-probed by tensor layout; `--model` aliases `--checkpoint` |
+| `--text-encoder <path>` | auto in `text_encoders/` | Text/vision encoder override (`.safetensors`, `.gguf`, or sharded HF dir): `Qwen3.5-27B` for MAGI-2, `Qwen3-VL` `2B/4B/8B/32B` for MiniMax-H3 (`hidden != 5120` requires `--plato-key`), or `qwen3vl_8b_*` for Ideogram 4.6 |
+| `--tokenizer <dir\|file>` | auto (bundled `qwen2-tokenizer`) | Explicit tokenizer directory or `tokenizer.json` file (`Qwen/Qwen3.5-27B` for MAGI-2, Qwen2 for H3 / Ideogram 4.6) |
 | `--plato-key <path>` | off | Linear Plato Key `.safetensors` projecting a `2B/4B/8B` Qwen3-VL encoder into H3's `5120`-d space (bare names resolve in `plato_keys/`) |
 | `-i`, `--input`, `--ref <path[:size\|:match\|:max][:w<spec>][:prompt]>` | none, repeatable | Reference image `<Picture 1..N>`, video `<Video 1..K>` (`:Xmp`, up to 16), or standalone audio `<Audio 1..N>` (up to 16; `N >= 2` auto-switches to `--audio generate`). `-i`/`--input` alias `--ref`. Image-only `:match` (default) scales down to render pixel area; `:max` caps short edge at `2048` without upscaling. `:w0`, `:w0-2`, `:w0,2` scope image/video refs to 0-based windows. `:prompt` sends image/video refs to Qwen3-VL only (skipping VAE + DiT rows; rejected on audio, `refmod`, `--remake`, pinned `--pins`) |
 | `--guides <list.txt>` | off | Batch render one output per guide clip listed in `<list.txt>` (`#` comments ignored; rejects `--ref <video>`, `--shots`, `--save-request`, `--stop-preview`) |
@@ -734,19 +735,23 @@ python3 tools/calibrate_plato_key.py \
 | `--dry-run`, `--explain` | off | Validate options, print resolved plan/spec, and exit without loading weights or rendering |
 | `--offline` | off (`TELA_OFFLINE`) | Forbid outbound HuggingFace/Civitai/TAEH3 downloads while still resolving local caches |
 | `--crf <0..51>`, `--pix-fmt <yuv420p\|yuv444p>`, `--video-codec <libx264\|h264_nvenc\|auto>`, `--video-preset <preset>` | `16` (`$TELA_CRF`), `yuv420p`, `libx264` (`$TELA_VIDEO_CODEC`), unset (`$TELA_VIDEO_PRESET`) | `.mp4` H.264 quality (`0` = lossless), chroma format, encoder, and speed preset (`ultrafast..placebo` or `p1..p7`) |
-| `--size <WxH\|Xmp>`, `--width <px>`, `--height <px>` | `0.92mp` (`16mp` for H3-Image, `1024x1024` or `ref[0]` for Ideogram 4.6) | Output resolution (multiples of 32 on H3, multiples of 16 on Ideogram 4.6) |
-| `--frames <N>`, `--seconds <float>` | auto (`1` for stills, guide length for guided video, `73` otherwise) | Frame count (`1` or `17k+5`, rounded up) or duration in seconds (at 24 fps, mutually exclusive with `--frames`) |
+| `--size <WxH\|Xmp>`, `--width <px>`, `--height <px>` | `0.92mp` (`16mp` for H3-Image, `1024x1024` or `ref[0]` for Ideogram 4.6) | Output resolution (multiples of 32 on H3, multiples of 16 on Ideogram 4.6 and MAGI-2) |
+| `--resolution <540p\|720p>`, `--aspect-ratio <ratio>` | `540p`, `16:9` (MAGI-2) | MAGI-2 official resolution and aspect presets (`16:9`, `9:16`, `4:3`, `3:4`, `1:1`, `21:9`; see [`docs/MAGI2_PROMPT_GUIDE.md`](MAGI2_PROMPT_GUIDE.md)) |
+| `--fps <float>` | `25.0` (MAGI-2) | MAGI-2 frame rate: `25.0` or `12.5` |
+| `--frames <N>`, `--seconds <float>` | auto (`1` for stills, guide length for guided video, `73` on H3, `5.0 s` on MAGI-2) | Frame count (`1` or `17k+5`, rounded up) or duration in seconds (mutually exclusive with `--frames`) |
 | `--seed <N\|-1\|random>` | random (`0`, `-1`, `random`) | RNG seed; `0`, `-1`, and `random` pick a fresh 32-bit random seed — pass a positive integer (`>= 1`) for deterministic renders |
-| `--sampler <name>` | `lcm` (`euler` on Ideogram 4.6 / H3-Image) | 10 Flow-Matching samplers: 0-history `lcm`, `euler`, `piflow`, `res_2s`, `euler_ancestral`; multistep `res_multistep`, `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde`, `dpmpp_3m_sde` |
-| `--steps <N>`, `--knots <csv>` | schedule length / Pika 6-step ladder | Step count (auto-shifted from `--shift`) or explicit comma-separated video sigma schedule ending in `0.0` (mutually exclusive) |
-| `--cfg <float>`, `--shift <V/A>` | `1.0`, `12/3` | Classifier-free guidance scale (`> 1.0` requires non-empty `--prompt-neg`) and dual-clock video/audio shift |
+| `--sampler <name>` | `lcm` (`euler` on MAGI-2 / Ideogram 4.6 / H3-Image) | Flow-Matching samplers: `lcm`, `euler`, `piflow`, `res_2s`, `euler_ancestral`, `res_multistep`, `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde`, `dpmpp_3m_sde`, and `unipc` (MAGI-2 supports `euler`, `res_2s`, `dpmpp_2m`, `unipc`) |
+| `--steps <N>`, `--knots <csv>` | schedule length (`16` on MAGI-2, Pika 6-step on H3) | Step count (auto-shifted from `--shift`) or explicit comma-separated video sigma schedule ending in `0.0` (mutually exclusive) |
+| `--cfg <float>`, `--shift <V/A>`, `--audio-shift <float>` | `1.0`, `12/3` (`7/3` on MAGI-2) | Classifier-free guidance scale (`> 1.0` requires non-empty `--prompt-neg`) and dual-clock video/audio shift (`--shift 7 --audio-shift 3` or `--shift 7/3`) |
 | `--dwd-adapter <path>` | off | Stanford `pi-H3 1.5` DWD `.safetensors` (bare names search `diffusion_models/` then `loras/`); bypasses the 2.4B Video VAE |
 | `--upscaler <name\|path\|off>[:modifiers]` | off | Native 2D/3D pixel upscaler (`relayvsr`, `relayvsr-x2`, `relayvsr-x4`, `seedvr2`, `seedvr2-7b`, or checkpoint path; standalone with `-i` or chained with hard VRAM deload). Modifiers: `:x<scale>` (default `x2`), `:vae=<path>`, `:quant=auto\|int8\|bf16\|fp16` (default `auto` = INT8-ConvRot), `:seed=<n>`; RelayVSR `:detail=<0..1>`, `:interval=<n>`; SeedVR2 `:color-fix=lab\|wavelet\|adain\|off`, `:batch=<4n+1>`, `:overlap=<n>`, `:tile=<px>`, `:tile-overlap=<px>`, `:noise=<f>` |
 | `--latent-upscaler <spec>` | off | H3 latent upscaler `<name\|path\|none>` (bare names resolve in `latent_upscale_models/`). Modifiers: `:<S1>+<S2>` split (`--steps` must match `S1+S2`), `:split=<sigma>`, `:denoise=<d>` refine, `:steps=<n>` (`1\|2` for RefVSR or resampled refine steps), `:sampler=<name>` stage-2 solver, `:size=<WxH>` / `:x<scale>`, `:spark-warmup=<0..1>` stage-2 Spark dense warmup override (rejected in `upscale_only` mode), or `none:denoise=<d>[:steps=<n>][:sampler=<name>][:spark-warmup=<0..1>]` for same-size in-place refine. Spatial-residual TaoMate-RefVSR checkpoints auto-activate RefVSR (`:denoise=0.5`, `:steps=2`, locked audio, stage-2 `:spark-warmup=0`) |
 | `--image-vae <mode\|path>` | `auto` | 2D FP16 Image VAE for `--frames 1` stills (`auto` prefers `ostris_h3_image_vae_fp16`, falls back to `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE) |
 | `--video-vae <path>` | `minimax_h3_video_vae_fp16.safetensors` (falling back to `--video-vae-decode` if missing) | Explicit 3D Video VAE **encoder** `.safetensors` (bare filenames resolve in `vae/`; controls the encoder only, not the decoder). Does **not** switch encoder precision to FP16 (`is_vae_encode_int8` stays `true` unless `--quant vae-video-enc=fp16` is also passed) |
 | `--video-vae-decode <path>` | `minimax_h3_video_vae_int8_convrot.safetensors` (`minimax_h3_video_vae_fp16.safetensors` for `--quant vae-video-dec=fp16`) | Decoder-only Video VAE used by the decode stage (bare filenames resolve in `vae/`). Pinning a checkpoint clears any earlier `--quant vae-video-dec=int4`/`=fp16` and auto-detects `fp16` vs `int8` from the checkpoint via `is_float_checkpoint()` (a later `--quant vae-video-dec=...` still overrides) |
-| `--audio-vae <path>` | `minimax_h3_audio_vae_fp32.safetensors` | Explicit BigVGAN Audio VAE `.safetensors` (bare filenames resolve in `vae/`) |
+| `--audio-vae <path>` | `minimax_h3_audio_vae_fp32.safetensors` | Explicit Audio VAE `.safetensors`: BigVGAN on H3, or 44.1 kHz EAR-VAE (`ear_vae_44k.safetensors`) on MAGI-2 (bare filenames resolve in `vae/`) |
+| `--turbo-vae <path>`, `--audio-latent-stats <path>`, `--dit-config <path>` | off | MAGI-2 companion assets: Turbo-VAED video decoder (`model.safetensors`), `audio_latent_stats.safetensors` paired with `--audio-vae`, and optional explicit DiT `config.json` |
+| `--resume <path>`, `--resume-dir <dir>`, `--tier1 <on\|off>` | off, off, `on` | MAGI-2 step checkpoint resume path/directory and Tier-1 pinned host-RAM streaming toggle |
 | `--vae <path>` | auto (`flux2-vae.safetensors` for Ideogram 4.6) | Explicit VAE `.safetensors` in `vae/` for model families using `--vae` |
 | `--snapback [on\|off]` | `on` (Ideogram 4.6) | Pixel-exact background preservation when editing a `--ref` image (`out.size == ref[0].size`; pass `off` for global restyles or multi-ref fusions) |
 | `--quant <part>=<type>` | `dit=int8` (`w4a8` on INT4, `nvfp4` on NVFP4), `vae-video-dec=int8`, `vae-video-enc=int8`, `text=auto` | Repeatable: `dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`, `attn=fp4\|fp8\|int8`, `attn-dense=f16\|fp4\|fp8\|int8`, `attn-sparse=fp4\|fp8\|int8`, `vae-video-enc=int8\|fp16`, `vae-video-dec=int8\|int8:bf16\|int4\|fp16`, `text=auto\|int8\|int4\|w4a8\|w4a16\|nvfp4\|nvfp4a8\|bf16` |

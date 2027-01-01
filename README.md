@@ -2,16 +2,16 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tela-banner-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/tela-banner-light.png">
-    <img alt="sfumato tela: bare-metal C++20 and CUDA inference engine for MiniMax-H3 and Ideogram 4.6" src="docs/assets/tela-banner-dark.png" width="100%">
+    <img alt="sfumato tela: bare-metal C++20 and CUDA inference engine for MAGI-2, MiniMax-H3, and Ideogram 4.6" src="docs/assets/tela-banner-dark.png" width="100%">
   </picture>
 </p>
 
 <h3 align="center">
-Bare-metal C++20 and CUDA inference for MiniMax-H3 video &amp; audio, Ideogram 4.6 image editing, and 2D/3D upscaling
+Bare-metal C++20 and CUDA inference for MAGI-2 482B, MiniMax-H3 video &amp; audio, Ideogram 4.6 image editing, and 2D/3D upscaling
 </h3>
 
 <p align="center">
-| <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#spectral-tracing---spectral"><b>Spectral Tracing</b></a> | <a href="#ideogram-46-dev-t2i--multi-ref-image-editing"><b>Ideogram 4.6</b></a> | <a href="#native-2d3d-upscaling---upscaler--relayvsr--seedvr2"><b>Upscalers</b></a> | <a href="#plato-keys---plato-key--small-qwen3-vl-2b--4b--8b-encoders"><b>Plato Keys</b></a> | <a href="#controlnet---controlnet--control"><b>ControlNet</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
+| <a href="#about"><b>Why tela</b></a> | <a href="#magi-2-482b-audio-video-moe"><b>MAGI-2 482B</b></a> | <a href="https://huggingface.co/sfumato-ai/MAGI-2-Dynamic-NVFP4"><b>MAGI-2 NVFP4</b></a> | <a href="https://huggingface.co/sfumato-ai/MAGI-2-UD-EXL3-2.5"><b>MAGI-2 EXL3</b></a> | <a href="docs/MAGI2_PROMPT_GUIDE.md"><b>MAGI-2 Prompt Guide</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#ideogram-46-dev-t2i--multi-ref-image-editing"><b>Ideogram 4.6</b></a> | <a href="#native-2d3d-upscaling---upscaler--relayvsr--seedvr2"><b>Upscalers</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
 </p>
 
 > **Supported GPUs:** **NVIDIA RTX 20 / 30 / 40 / 50 series** (`sm_75` Turing / Tesla T4, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` / `sm_121` Blackwell, RTX PRO 6000, and DGX Spark). Release installers ship `sm_86`/`sm_89`/`sm_120` fatbins — build from source with `-DCMAKE_CUDA_ARCHITECTURES=75` (or `native`) for Turing / T4. `sm_80` (A100) is not supported.
@@ -42,7 +42,7 @@ Installs the portable `sm_86`/`sm_89`/`sm_120` release fatbin and runs `tela doc
 
 **Agents do not connect nodes with wires. They run code.**
 
-Most open-source video and image generation still lives inside Python node graphs built for dragging wires by hand. `tela` is a zero-Python, single-binary C++20 and CUDA engine for [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) (`Ref2VA`, `FL2VA`, [MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image), [FastH3 Omni](https://huggingface.co/FastVideo/FastH3-Omni-Comfy), [pi-H3](https://arxiv.org/abs/2611.22287), [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake)), [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) (text-to-image, typography, and multi-reference image editing), and native 2D/3D upscaling (`RelayVSR`, `SeedVR2`). It ships with predictable CLI flags, an OpenAI-compatible HTTP server, thin ComfyUI nodes, and a task-based [agent skill](skills/tela/SKILL.md).
+Most open-source video and image generation still lives inside Python node graphs built for dragging wires by hand. `tela` is a zero-Python, single-binary C++20 and CUDA engine for [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) 482B audio-video MoE, [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) video and audio, [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) image generation and multi-reference editing, and native 2D/3D upscaling via `RelayVSR` and `SeedVR2`. It ships with predictable CLI flags, an OpenAI-compatible HTTP server, thin ComfyUI nodes, and a task-based [agent skill](skills/tela/SKILL.md).
 
 | Live RTX 4090 CLI HUD · Still | Live RTX 4090 CLI HUD · Video |
 |:---:|:---:|
@@ -55,6 +55,7 @@ Most open-source video and image generation still lives inside Python node graph
 
 What ships in the binary:
 
+- **Native MAGI-2 482B audio-video MoE:** Full 40-layer, 16-head, 256-expert top-8 MoE backbone with Qwen3.5-27B text/vision encoding, Turbo-VAED video decoding, and 44.1 kHz stereo EAR-VAE audio in zero-Python C++20 and CUDA. Runs at **`13.52 s/step`** with [`sfumato-ai/MAGI-2-Dynamic-NVFP4`](https://huggingface.co/sfumato-ai/MAGI-2-Dynamic-NVFP4) and **`21.12 s/step`** with [`sfumato-ai/MAGI-2-UD-EXL3-2.5`](https://huggingface.co/sfumato-ai/MAGI-2-UD-EXL3-2.5) on RTX PRO 6000, streams cleanly on 24 GB RTX 4090 and RTX 3090 GPUs, and reloads incrementally in **`0.03 s`** inside `tela serve`.
 - **Faster than ComfyUI 0.45 across every modality:** 2.7×–4.0× faster cold boot and 1.38×–1.60× faster dense **INT8** inference on RTX 4090 with default `--quant dit=int8 --quant text=int8`. Built-in speedups include [Spark](https://arxiv.org/abs/2611.24256) sparse attention, [TeaCache](https://arxiv.org/abs/2411.19108), model-agnostic **LiteCa** step caching (`--step-cache liteca`, **`1.70×–1.88×` DiT** at **`32.6 dB`** parity on multi-step ODE schedules like `--sampler euler`), and [Spectral Tracing](https://arxiv.org/abs/2612.12113) coarse-to-fine DCT diffusion via `--spectral on|speed`.
 - **Zero-spill CUDA and PTX kernels:** [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip, `W4A8` Tensor Core GEMMs, and native Blackwell `NVFP4`/`NVFP4A8` GEMMs + [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention.
 - **Native Ideogram 4.6 dev (T2I, multi-ref editing & masked inpainting):** Text-to-image, crisp typography, zero-mask editing with `--snapback`, and native pixel-masked inpainting / img2img (`--canvas`, `--mask`, `--denoise`, `--diff-diffusion`, `--facefix`, plus OpenAI `/v1/images/edits`). Runs on RTX 4090 in **`1.02 s`** DiT for masked inpainting, **`2.20 s`** at 1K T2I (`2.33 s` warm `tela serve`), **`4.05 s`** per `--ref` edit, and **`11.98 s`** at native 2K — streaming down to **`3 GB` VRAM**.
@@ -68,7 +69,126 @@ What ships in the binary:
 
 ## Benchmarks
 
-The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mode with `--spark off` on an idle RTX 4090 at 400 W. Below are apples-to-apples benchmarks for **Ideogram 4.6 dev**, Native 2D/3D Upscaling (`RelayVSR` & `SeedVR2`), Blackwell `NVFP4`, 4-bit Qwen3-VL, Plato Keys, Sub-3 GB VRAM and 8 GiB Host RAM scaling, and RTX 4090 duration scaling.
+The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mode with `--spark off` on an idle RTX 4090 at 400 W. Below are measured benchmarks for **MAGI-2 482B**, **Ideogram 4.6 dev**, Native 2D/3D Upscaling, Blackwell `NVFP4`, 4-bit Qwen3-VL, Plato Keys, Sub-3 GB VRAM and 8 GiB Host RAM scaling, and RTX 4090 duration scaling.
+
+### MAGI-2 482B Audio-Video MoE
+
+`tela` runs the full 482B [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) audio-video MoE diffusion transformer natively in C++20 and CUDA with zero Python. The 40-layer, 16-head, 256-expert top-8 MoE backbone renders 540p and 720p video at 25 fps or 12.5 fps with synchronized 44.1 kHz stereo audio through EAR-VAE and Turbo-VAED, scaling from 96 GB Blackwell workstations down to consumer 24 GB RTX 4090 and RTX 3090 GPUs via automatic 3-tier VRAM, host RAM, and NVMe streaming.
+
+#### Which Quant to Pick
+
+| Checkpoint | Disk Size | Supported GPUs | 540p Speed on RTX PRO 6000 | vs BF16 | Notes |
+|---|---:|---|---:|---:|---|
+| [`sfumato-ai/MAGI-2-Dynamic-NVFP4`](https://huggingface.co/sfumato-ai/MAGI-2-Dynamic-NVFP4) | `280 GB` | Blackwell `sm_120` / `sm_121`: RTX 5090, RTX PRO 6000, DGX Spark | **`13.52 s/step`** | **`3.18×`** | Fastest native FP4 Tensor Core path and highest BF16 video parity at `29.10 dB` video and `30.37 dB` audio latent PSNR |
+| [`sfumato-ai/MAGI-2-UD-EXL3-2.5`](https://huggingface.co/sfumato-ai/MAGI-2-UD-EXL3-2.5) | **`170 GB`** | **All GPUs**: RTX 3090 `sm_86`, RTX 4090 `sm_89`, RTX 5090 `sm_120`, RTX PRO 6000 `sm_120a` | **`21.12 s/step`** | **`2.04×`** | Smallest download at `5.69×` below BF16, `2×` less SSD streaming on 24 GB GPUs, `33.03 dB` audio latent PSNR |
+| [`mesmertech/MAGI-2-W4A8-ConvRot`](https://huggingface.co/mesmertech/MAGI-2-W4A8-ConvRot) | `275 GB` | All GPUs: `sm_86`, `sm_89`, `sm_120`, `sm_121` | `15.96 s/step` | `2.70×` | Universal 4-bit alternative; `14.38 s` cold load and `22.25 GiB` peak VRAM on RTX 4090 |
+| [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2) BF16 | `965 GB` | Reference workstations | `43.05 s/step` | `1.00×` | Official untouched 41-shard BF16 reference oracle |
+
+**Qwen3.5-27B text encoder:**
+
+- `qwen3.5_27b_w4a8_int.safetensors` is `18.6 GB` and includes the Qwen3.5 vision tower required for `--ref` visual conditioning.
+- [`unsloth/Qwen3.5-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.5-27B-GGUF) `Qwen3.5-27B-Q4_K_M.gguf` is `15.6 GB` and supports text-to-video directly. Pair it with `mmproj-BF16.gguf` at `0.87 GB` once GGUF vision-projector support lands for `--ref`.
+
+#### Verified 3-GPU Benchmark Table
+
+All runs use canonical `Scene 10`: `512×896`, `25.0 fps`, `5.0 s` for 126 frames, 16 untouched base steps, `--shift 7 --audio-shift 3 --spark on`, seed `42`, and default `attn=fp8` on `tela@3852dc3a`.
+
+| GPU | Checkpoint | Load | DiT 16-Step | s/step | vs BF16 | Decode | Peak VRAM | Tiers: VRAM / RAM / NVMe |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **RTX PRO 6000 `sm_120a`** | `sand-ai/MAGI-2` BF16 | `137.0 s` | `688.72 s` | `43.05 s` | `1.00×` | `4.73 s` | `93.36 GiB` | `59 / 256 / 306` |
+| **RTX PRO 6000 `sm_120a`** | **`sfumato-ai/MAGI-2-Dynamic-NVFP4`** | `56.3 s` warm · `115.0 s` cold | **`216.34 s`** | **`13.52 s`** | **`3.18×`** | **`2.02 s`** | `93.05 GiB` | `198 / 419 / 0` |
+| **RTX PRO 6000 `sm_120a`** | **`sfumato-ai/MAGI-2-UD-EXL3-2.5`** | `73.2 s` warm · `122.4 s` cold | **`337.88 s`** | **`21.12 s`** | **`2.04×`** | **`1.98 s`** | `92.80 GiB` | `326 / 291 / 0` |
+| **RTX 4090 `sm_89`** | `W4A8-ConvRot` | **`14.38 s`** | `613.48 s` | `38.34 s` | — | `5.70 s` | `22.25 GiB` | `33 / 76 / 508` |
+| **RTX 4090 `sm_89`** | **`sfumato-ai/MAGI-2-UD-EXL3-2.5`** | `[PENDING_4090_3090_EXL3]` | `[PENDING_4090_3090_EXL3]` | `[PENDING_4090_3090_EXL3]` | — | `[PENDING_4090_3090_EXL3]` | `[PENDING_4090_3090_EXL3]` | `[PENDING_4090_3090_EXL3]` |
+| **RTX 3090 `sm_86`** | **`sfumato-ai/MAGI-2-UD-EXL3-2.5`** | `[PENDING_4090_3090_EXL3]` | `[PENDING_4090_3090_EXL3]` | `[PENDING_4090_3090_EXL3]` | — | `[PENDING_4090_3090_EXL3]` | `[PENDING_4090_3090_EXL3]` | `[PENDING_4090_3090_EXL3]` |
+
+In persistent `tela serve` mode on RTX PRO 6000 with `Dynamic-NVFP4`, adding `--ref` on a second request incrementally demotes 2 VRAM blocks from `205` to `203` in **`0.03 s`** with zero full reload, `0 B` host-pin leak, and full weight VRAM release after `POST /free`. On RTX 4090, `W4A8-ConvRot` cold load dropped **`2.04×`** from `29.27 s` to **`14.38 s`**.
+
+#### Example Renders Showcase
+
+| Showcase | Variant A | Variant B | Variant C |
+|---|:---:|:---:|:---:|
+| **Canonical Scene 10 · `512×896` · 25 fps**<br>BF16 Oracle vs Sfumato Quants | `[PENDING_MAGI2_SHOWCASE_URL]`<br>**BF16 Oracle** · `43.05 s/step` | `[PENDING_MAGI2_SHOWCASE_URL]`<br>**Dynamic-NVFP4** · **`13.52 s/step`** | `[PENDING_MAGI2_SHOWCASE_URL]`<br>**UD-EXL3-2.5** · **`21.12 s/step`** |
+| **720p Cara Ref2V UGC · `720×1280`**<br>`--ref` character sheet · SandAI JSON | `[PENDING_MAGI2_SHOWCASE_URL]`<br>Character sheet ref | `[PENDING_MAGI2_SHOWCASE_URL]`<br>**Dynamic-NVFP4** · 720p | `[PENDING_MAGI2_SHOWCASE_URL]`<br>**UD-EXL3-2.5** · 720p |
+| **720p Pure T2V · Multi-Accent Speech**<br>Native 44.1 kHz stereo audio | `[PENDING_MAGI2_SHOWCASE_URL]`<br>British English | `[PENDING_MAGI2_SHOWCASE_URL]`<br>Australian English | `[PENDING_MAGI2_SHOWCASE_URL]`<br>Italian-English |
+
+#### MAGI-2 Quickstart Commands
+
+See [`docs/MAGI2_PROMPT_GUIDE.md`](docs/MAGI2_PROMPT_GUIDE.md) for the exact SandAI structured JSON prompt format, reference slot names such as `figure_1`, `video_1`, and `audio_1`, and all 540p and 720p presets.
+
+```bash
+# 1. Download weights: pick Dynamic-NVFP4 for Blackwell or UD-EXL3-2.5 for all GPUs
+export MAGI2_DIR="${TELA_MODELS:-$HOME/.tela/models}/magi2"
+mkdir -p "$MAGI2_DIR"
+
+# Option A: Blackwell sm_120 / sm_121 (280 GB, fastest native FP4)
+huggingface-cli download sfumato-ai/MAGI-2-Dynamic-NVFP4 --local-dir "$MAGI2_DIR/ckpt"
+
+# Option B: All GPUs — RTX 3090 / 4090 / 5090 / PRO 6000 (170 GB, smallest download)
+huggingface-cli download sfumato-ai/MAGI-2-UD-EXL3-2.5 --local-dir "$MAGI2_DIR/ckpt"
+
+# Companion encoders and decoders: Qwen3.5-27B tokenizer, Turbo-VAED, Wan2.2 VAE, EAR-VAE
+huggingface-cli download Qwen/Qwen3.5-27B tokenizer.json config.json --local-dir "$MAGI2_DIR/qwen35-meta"
+huggingface-cli download sand-ai/MAGI-2-TurboVAED model.safetensors config.json --local-dir "$MAGI2_DIR/turbo-vaed"
+huggingface-cli download Comfy-Org/Wan_2.2_ComfyUI_Repackaged split_files/vae/wan2.2_vae.safetensors --local-dir "$MAGI2_DIR/wan22-vae"
+# Also place qwen3.5_27b_w4a8_int.safetensors (or unsloth/Qwen3.5-27B-GGUF Q4_K_M for T2V)
+# and ear_vae_44k.safetensors under "$MAGI2_DIR/".
+
+export MAGI2_COMMON=(
+  --checkpoint "$MAGI2_DIR/ckpt"
+  --text-encoder "$MAGI2_DIR/qwen3.5_27b_w4a8_int.safetensors"
+  --tokenizer "$MAGI2_DIR/qwen35-meta/tokenizer.json"
+  --video-vae "$MAGI2_DIR/wan22-vae/split_files/vae/wan2.2_vae.safetensors"
+  --turbo-vae "$MAGI2_DIR/turbo-vaed/model.safetensors"
+  --audio-vae "$MAGI2_DIR/ear_vae_44k.safetensors"
+  --audio-latent-stats "$MAGI2_DIR/ckpt/audio_latent_stats.safetensors"
+)
+
+# 2. Text-to-Video with official SandAI JSON prompt (540p or 720p, 9:16 or 16:9)
+tela render "${MAGI2_COMMON[@]}" \
+  --prompt @scene.json \
+  --resolution 720p --aspect-ratio 16:9 --fps 25.0 --seconds 5.0 \
+  --steps 16 --shift 7 --audio-shift 3 --spark on --seed 42 \
+  -o magi2_t2v_720p.mp4
+
+# 3. Reference-to-Video with character sheet (reference as figure_1 in scene.json)
+tela render "${MAGI2_COMMON[@]}" \
+  --ref character_sheet.png --prompt @scene_ref2v.json \
+  --resolution 720p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --steps 16 --shift 7 --audio-shift 3 --spark on --seed 42 \
+  -o magi2_ref2v_720p.mp4
+
+# 4. Image-to-Video pinning frame 0
+tela render "${MAGI2_COMMON[@]}" \
+  --first-frame start.png --prompt @scene_i2v.json \
+  --resolution 540p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --steps 16 --shift 7 --audio-shift 3 --spark on --seed 42 \
+  -o magi2_i2v.mp4
+
+# 5. Fast 6-step preview with DMD2 LoRA
+tela render "${MAGI2_COMMON[@]}" \
+  --lora magi2_dmd2_v4_4-6step_WIP_g0120.safetensors:1.0 \
+  --ref character_sheet.png --prompt @scene_ref2v.json \
+  --resolution 540p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --steps 6 --shift 7 --audio-shift 3 --spark on --seed 42 \
+  -o magi2_dmd2_6step.mp4
+
+# 6. Consumer 24 GB GPU (RTX 4090 / RTX 3090) with UD-EXL3-2.5 and automatic 3-tier streaming
+tela render "${MAGI2_COMMON[@]}" \
+  --ram-budget 48gb --prompt @scene.json \
+  --resolution 540p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --steps 16 --shift 7 --audio-shift 3 --spark on --seed 42 \
+  -o magi2_24gb.mp4
+
+# 7. Persistent HTTP server with 0.03 s warm incremental reload and zero-leak /free
+tela serve "${MAGI2_COMMON[@]}" \
+  --resolution 540p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --steps 16 --shift 7 --audio-shift 3 --spark on \
+  --listen 127.0.0.1:8765
+
+# Reclaim all VRAM and host pins cleanly when idle
+curl -s -X POST http://127.0.0.1:8765/free
+```
 
 ### Ideogram 4.6 dev (T2I & Multi-Ref Image Editing)
 
@@ -651,14 +771,14 @@ tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
 
 ### 11 · Flow-Matching Samplers (`--sampler`)
 
-`tela` ships 10 Flow-Matching samplers unified in [`models/common/sampler.cu`](native/src/models/common/sampler.cu): `lcm`, `euler`, `piflow`, `res_multistep`, `res_2s`, `er_sde`, `euler_ancestral`, `dpmpp_2m`, `dpmpp_2m_sde`, and `dpmpp_3m_sde`. All 6 Cara UGC clips below ran on RTX 4090 at `736×1312` and 22 frames with `dit=int8`, Pika 6-step `:fold`, and `seed 42`, finishing at the same `5.1 s` DiT time.
+`tela` ships 11 Flow-Matching samplers unified in [`models/common/sampler.cu`](native/src/models/common/sampler.cu): `lcm`, `euler`, `piflow`, `res_multistep`, `res_2s`, `er_sde`, `euler_ancestral`, `dpmpp_2m`, `dpmpp_2m_sde`, `dpmpp_3m_sde`, and `unipc`. All 6 Cara UGC clips below ran on RTX 4090 at `736×1312` and 22 frames with `dit=int8`, Pika 6-step `:fold`, and `seed 42`, finishing at the same `5.1 s` DiT time.
 
 | `euler` | `er_sde` | `euler_ancestral` | `dpmpp_2m` | `dpmpp_2m_sde` | `dpmpp_3m_sde` |
 |:---:|:---:|:---:|:---:|:---:|:---:|
 | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_euler.gif" width="125" alt="euler sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_euler.mp4)<br>DiT 5.1 s · Total 8.0 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_er_sde.gif" width="125" alt="er_sde sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_er_sde.mp4)<br>DiT 5.1 s · Total 8.8 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_euler_ancestral.gif" width="125" alt="euler_ancestral sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_euler_ancestral.mp4)<br>DiT 5.1 s · Total 8.9 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_dpmpp_2m.gif" width="125" alt="dpmpp_2m sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_dpmpp_2m.mp4)<br>DiT 5.1 s · Total 10.1 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_dpmpp_2m_sde.gif" width="125" alt="dpmpp_2m_sde sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_dpmpp_2m_sde.mp4)<br>DiT 5.1 s · Total 9.1 s | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/prs/pr141/pr141_cara22f_dpmpp_3m_sde.gif" width="125" alt="dpmpp_3m_sde sampler">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/prs/pr141/pr141_cara22f_dpmpp_3m_sde.mp4)<br>DiT 5.1 s · Total 8.9 s |
 
 ```bash
-# Any of the 10 samplers (e.g. er_sde, res_2s, dpmpp_2m, dpmpp_3m_sde)
+# Any of the 11 samplers (e.g. er_sde, res_2s, dpmpp_2m, dpmpp_3m_sde, unipc)
 tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold --spark on \
@@ -838,6 +958,7 @@ curl -s http://127.0.0.1:8765/v1/models -H "Authorization: Bearer s3cret"   # or
 
 ### Documentation
 
+- [MAGI-2 482B Prompting Guide](docs/MAGI2_PROMPT_GUIDE.md)
 - [CLI Recipes, Context Windows, Server API, Flags & Env Vars](docs/cli.md)
 - [Native RefMods & Storyboards Guide](docs/refmod.md)
 - [Thin ComfyUI Custom Nodes (`comfyui/`)](comfyui/README.md)
@@ -894,6 +1015,9 @@ tela render \
 
 | Checkpoint | Size | Precision | Arch | Calibration & Role |
 |---|---:|---|---|---|
+| [`sfumato-ai/MAGI-2-Dynamic-NVFP4`](https://huggingface.co/sfumato-ai/MAGI-2-Dynamic-NVFP4) | `280.2 GB` | `dit=nvfp4` | `sm_120`/`121` | Full-Hessian dynamic NVFP4 of 482B MAGI-2 · `13.52 s/step` on RTX PRO 6000 · `29.10 dB` video / `30.37 dB` audio |
+| [`sfumato-ai/MAGI-2-UD-EXL3-2.5`](https://huggingface.co/sfumato-ai/MAGI-2-UD-EXL3-2.5) | `169.6 GB` | `exl3` `2.56 bpw` | All | Mixed-precision EXL3 MCG of 482B MAGI-2 · `5.69×` smaller than BF16 · `21.12 s/step` on RTX PRO 6000 |
+| [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2) | `965.1 GB` | `dit=bf16` | All | Official untouched 482B MAGI-2 41-shard BF16 reference oracle |
 | [`minimax_h3_ref2va_pruned_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3) | `21.0 GB` | `dit=int8` *(default)* | All | Official Ref2VA INT8 oracle for swaps, multi-ref, and I2V |
 | [`minimax_h3_fl2va_pruned_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3) | `21.0 GB` | `dit=int8` *(default)* | All | Official FL2VA INT8 oracle for T2V, LightX2V 8-step turbo, and [`pi-H3 1.5`](https://huggingface.co/Lakonik/pi-H3) |
 | [`minimax_h3_image_pruned_int8_convrot.safetensors`](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) | `21.0 GB` | `dit=int8` *(default)* | All | Official native 8–16 MP H3-Image INT8 oracle |
@@ -975,6 +1099,7 @@ Everything in `tela` is written from scratch in C++20 and CUDA with zero registe
 
 | Paper / Project | Reference | Usage in `tela` |
 |---|---|---|
+| **MAGI-2 482B & Turbo-VAED** | [sand-ai/MAGI-2](https://huggingface.co/sand-ai/MAGI-2) · [sand-ai/MAGI-2-TurboVAED](https://huggingface.co/sand-ai/MAGI-2-TurboVAED) · [`sfumato-ai/MAGI-2-Dynamic-NVFP4`](https://huggingface.co/sfumato-ai/MAGI-2-Dynamic-NVFP4) · [`sfumato-ai/MAGI-2-UD-EXL3-2.5`](https://huggingface.co/sfumato-ai/MAGI-2-UD-EXL3-2.5) | 40-layer 482B 16-head, 256-expert top-8 audio-video MoE DiT, Qwen3.5-27B encoder, Wan2.2 VAE, Turbo-VAED, 44.1 kHz EAR-VAE |
 | **MiniMax-H3 & H3-Image** | [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) · [Comfy-Org/MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) | 50-block 20B Ref2VA/FL2VA/Image DiT, 2.4B ViT3D Video VAE, 2D Image VAE, BigVGAN Audio VAE |
 | **Ideogram 4.6 dev & Flux.2 VAE** | [ideogram-ai/Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) | 34-layer 9.3B single-stream DiT (`D=256`, 12-step CFG-free Euler), Qwen3-VL-8B 13-layer taps, Flux.2 32-ch VAE, `--snapback` |
 | **Ostris 2D Image VAE** | [ostris/ostris_h3_image_vae](https://huggingface.co/ostris/ostris_h3_image_vae) | Default `--image-vae auto` 2D FP16 decoder eliminating 16 px ViT patch seams at zero extra decode cost |

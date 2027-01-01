@@ -1,12 +1,12 @@
 ---
 name: tela
-version: 0.6.0
-description: Run bare-metal multi-model video, audio, high-resolution image generation, multi-ref image editing, and 2D/3D upscaling with sfumato-ai/tela. Pick a model under models/ and tasks/<model>/, or an engine-wide playbook in tasks/ (image-edit, upscale, low-vram-ram, serve, quantize).
+version: 0.6.4
+description: Run bare-metal multi-model video, audio, high-resolution image generation, multi-ref image editing, and 2D/3D upscaling with sfumato-ai/tela. Supports MAGI-2 482B, MiniMax-H3, Ideogram 4.6, RelayVSR, and SeedVR2. Pick a model under models/ and tasks/<model>/, or an engine-wide playbook in tasks/ (image-edit, upscale, low-vram-ram, serve, quantize).
 ---
 
 # `tela` — Bare-Metal Multi-Model Inference Engine
 
-Zero-Python C++20/CUDA inference engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)) for MiniMax-H3 video/audio/16 MP stills, Ideogram 4.6 text-to-image & multi-ref image editing, and RelayVSR/SeedVR2 2D/3D upscaling.
+Zero-Python C++20/CUDA inference engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)) for MAGI-2 482B audio-video MoE, MiniMax-H3 video/audio/16 MP stills, Ideogram 4.6 text-to-image & multi-ref image editing, and RelayVSR/SeedVR2 2D/3D upscaling.
 Runs on NVIDIA RTX 30 / 40 / 50 series GPUs — Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120`, `sm_121` DGX Spark) on Linux and Windows (`3–96 GB` VRAM, CUDA 12.8+, `ffmpeg` + `ffprobe`).
 
 Always read **both** your model's prompting guide (`models/<model>.md`) and its task playbook (`tasks/<model>/<task>.md`) before composing a command or prompt.
@@ -15,6 +15,7 @@ Always read **both** your model's prompting guide (`models/<model>.md`) and its 
 
 | Model family | Prompting & model guide | Tasks folder |
 |---|---|---|
+| **MAGI-2 482B** | [`docs/MAGI2_PROMPT_GUIDE.md`](../../docs/MAGI2_PROMPT_GUIDE.md) | Official SandAI structured JSON prompts, T2V, `--ref` R2V, `--first-frame` I2V, 6-step DMD2 LoRA, `Dynamic-NVFP4` & `UD-EXL3-2.5` |
 | **MiniMax-H3** | [`models/minimax-h3.md`](models/minimax-h3.md) | [`tasks/minimax-h3/`](tasks/minimax-h3/) (`t2i`, `i2i`, `t2v`, `i2v`, `ref2v`, `v2v-edit` incl. `--dub`, `long-video` incl. `--extend`, `refmod`) |
 | **Ideogram 4.6 dev** (T2I & Multi-Ref Image Edit) | [`models/ideogram-4.6.md`](models/ideogram-4.6.md) | [`tasks/image-edit.md`](tasks/image-edit.md) (single-ref `--snapback`, multi-ref outfit/sheet swap, chained edits, relights, native 1K–2K) |
 | **RelayVSR** (2D/3D Upscaler) | Unified `--upscaler relayvsr[:x2][:detail=<0..1>][:interval=<n>]` | [`tasks/upscale.md`](tasks/upscale.md) (standalone `-i` or chained) |
