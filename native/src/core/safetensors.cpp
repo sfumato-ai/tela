@@ -353,8 +353,12 @@ void Safetensors::load_index(const std::filesystem::path& index_path, std::strin
 
   const fs::path dir = index_path.parent_path();
   maps_.reserve(shard_files.size());
-  for (const std::string& name : shard_files)
+  std::size_t group_bytes = 0;
+  for (const std::string& name : shard_files) {
     maps_.push_back(std::make_unique<os::MappedFile>(dir / parse::path_from_utf8(name)));
+    group_bytes = vram::sat_add(group_bytes, maps_.back()->size());
+  }
+  for (const auto& m : maps_) m->set_group_bytes(group_bytes);
   for (std::size_t i = 0; i < shard_files.size(); ++i)
     load_shard(dir / parse::path_from_utf8(shard_files[i]), static_cast<std::uint16_t>(i), key_prefix);
 

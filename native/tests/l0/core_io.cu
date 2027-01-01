@@ -194,6 +194,83 @@ void run_edge_cases(const fs::path& path, const std::vector<std::uint8_t>& ref) 
   require(std::memcmp(back.data(), ref.data() + 157, back.size()) == 0, "pageable streamed fallback mismatch");
 }
 
+void run_bypass_page_cache_parity(const fs::path& path, const std::vector<std::uint8_t>& ref) {
+  constexpr std::size_t k_off_a = 4096 + 137;
+  constexpr std::size_t k_len_a = (std::size_t(2) << 20) + 511;
+  constexpr std::size_t k_off_b = (std::size_t(9) << 20) + 73;
+  constexpr std::size_t k_len_b = (std::size_t(1) << 20) + 999;
+
+  tela::Arena dev_a, dev_b;
+  dev_a.resize(k_len_a);
+  dev_b.resize(k_len_b);
+  tela::gpu::Stream stream = tela::gpu::Stream::create();
+  std::vector<std::byte> host_a(k_len_a), host_b(k_len_b), back_a(k_len_a), back_b(k_len_b);
+
+  auto verify_all = [&](tela::PinnedUploader& up, const os::MappedFile& mf, const char* label) {
+    const tela::ByteSource src_a{mf.data() + k_off_a, k_len_a, &mf, k_off_a};
+    const tela::ByteSource src_b{mf.data() + k_off_b, k_len_b, &mf, k_off_b};
+
+    std::fill(host_a.begin(), host_a.end(), std::byte{0});
+    up.read_host(host_a.data(), src_a, true);
+    require(std::memcmp(host_a.data(), ref.data() + k_off_a, k_len_a) == 0,
+            std::string(label) + ": read_host(bypass=true) mismatch");
+
+    std::fill(host_a.begin(), host_a.end(), std::byte{0});
+    std::fill(host_b.begin(), host_b.end(), std::byte{0});
+    const tela::HostCopy hbatch[2] = {{host_a.data(), src_a}, {host_b.data(), src_b}};
+    up.read_host_batch(hbatch, true);
+    require(std::memcmp(host_a.data(), ref.data() + k_off_a, k_len_a) == 0 &&
+                std::memcmp(host_b.data(), ref.data() + k_off_b, k_len_b) == 0,
+            std::string(label) + ": read_host_batch(bypass=true) mismatch");
+
+    CUDA_CHECK(cudaMemsetAsync(dev_a.at(0), 0, k_len_a, stream.get()));
+    up.upload(dev_a.at(0), src_a, stream.get(), true);
+    CUDA_CHECK(cudaMemcpyAsync(back_a.data(), dev_a.at(0), k_len_a, cudaMemcpyDeviceToHost, stream.get()));
+    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    require(std::memcmp(back_a.data(), ref.data() + k_off_a, k_len_a) == 0,
+            std::string(label) + ": upload(bypass=true) mismatch");
+
+    CUDA_CHECK(cudaMemsetAsync(dev_a.at(0), 0, k_len_a, stream.get()));
+    CUDA_CHECK(cudaMemsetAsync(dev_b.at(0), 0, k_len_b, stream.get()));
+    const tela::DevCopy dbatch[2] = {{dev_a.at(0), src_a}, {dev_b.at(0), src_b}};
+    up.upload_batch(dbatch, stream.get(), true);
+    CUDA_CHECK(cudaMemcpyAsync(back_a.data(), dev_a.at(0), k_len_a, cudaMemcpyDeviceToHost, stream.get()));
+    CUDA_CHECK(cudaMemcpyAsync(back_b.data(), dev_b.at(0), k_len_b, cudaMemcpyDeviceToHost, stream.get()));
+    CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    require(std::memcmp(back_a.data(), ref.data() + k_off_a, k_len_a) == 0 &&
+                std::memcmp(back_b.data(), ref.data() + k_off_b, k_len_b) == 0,
+            std::string(label) + ": upload_batch(bypass=true) mismatch");
+    up.drain();
+  };
+
+  {
+    os::MappedFile warm_mf(path);
+    std::uint8_t acc = 0;
+    for (std::size_t i = 0; i < warm_mf.size(); i += 4096) acc ^= static_cast<std::uint8_t>(warm_mf.data()[i]);
+    volatile std::uint8_t sink = acc;
+    (void)sink;
+    tela::PinnedUploader up("test_core_io_bypass_warm");
+    verify_all(up, warm_mf, "warm");
+  }
+
+  {
+    evict_cache(path);
+    os::MappedFile cold_mf(path);
+    tela::PinnedUploader up("test_core_io_bypass_cold");
+    verify_all(up, cold_mf, "cold_fit");
+  }
+
+  {
+    evict_cache(path);
+    os::MappedFile bounce_mf(path);
+    EnvRestore guard("TELA_RAM_BUDGET");
+    os::set_env("TELA_RAM_BUDGET", "1mb");
+    tela::PinnedUploader low_up("test_core_io_bypass_bounce");
+    verify_all(low_up, bounce_mf, "bounce_fallback");
+    require(!low_up.ready(), "bypass bounce fallback must keep ready() == false under 1mb RAM budget");
+  }
+}
+
 #ifdef _WIN32
 void run_partial_upload_retry(const fs::path& path, const std::vector<std::uint8_t>& ref) {
   constexpr std::size_t off = 137;
@@ -622,6 +699,7 @@ int main() {
       run_parity_case(path, ref, false);
       run_parity_case(path, ref, true);
       run_edge_cases(path, ref);
+      run_bypass_page_cache_parity(path, ref);
       run_download_roundtrip(ref);
       run_readahead_ring_roundtrip(path, ref);
 #ifdef _WIN32

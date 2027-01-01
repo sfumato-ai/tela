@@ -283,14 +283,11 @@ void PinnedUploader::run_cached(std::byte* dst, const os::MappedFile* file, std:
 PinnedUploader::FilePlan PinnedUploader::plan_read(const os::MappedFile* file, std::size_t file_off,
                                                    std::size_t bytes, bool bypass_page_cache) noexcept {
   if (!file || bytes == 0) return {};
-  if (!bypass_page_cache && file->prefers_cached_read() && file->prefers_cached_read_cold()) {
-    return {JobKind::read_cached, 0};
-  }
-  if (!bypass_page_cache && file->is_cached(file_off, bytes)) {
-    return {file->prefers_cached_read() ? JobKind::read_cached : JobKind::copy_warm, 0};
-  }
-  if (!bypass_page_cache && file->prefers_cached_read_cold()) {
-    return {JobKind::read_cached, 0};
+  if (!bypass_page_cache) {
+    if (file->prefers_cached_read_cold()) return {JobKind::read_cached, 0};
+    if (file->is_cached(file_off, bytes)) {
+      return {file->prefers_cached_read() ? JobKind::read_cached : JobKind::copy_warm, 0};
+    }
   }
   const std::size_t align = file->direct_align_bytes();
   if (align > 0 && align <= k_direct_align_bytes && is_pow2(align)) {
@@ -329,10 +326,10 @@ void PinnedUploader::read_host_chunk(std::byte* dst, const os::MappedFile* file,
   }
 }
 
-void PinnedUploader::upload(void* dst_dev, const ByteSource& src, cudaStream_t stream) {
+void PinnedUploader::upload(void* dst_dev, const ByteSource& src, cudaStream_t stream, bool bypass_page_cache) {
   if (src.bytes == 0) return;
   const DevCopy item{dst_dev, src};
-  upload_batch(std::span<const DevCopy>(&item, 1), stream);
+  upload_batch(std::span<const DevCopy>(&item, 1), stream, bypass_page_cache);
 }
 
 void PinnedUploader::upload_streamed(void* dst_dev, const Copy& copy, cudaStream_t stream) {

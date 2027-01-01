@@ -19,6 +19,9 @@ std::size_t self_used_bytes(int device = -1) noexcept;
 bool is_unified_memory(int device = -1) noexcept;
 bool is_wddm_device(int device = -1) noexcept;
 os::HostBudget probe_host_budget(int device = -1) noexcept;
+inline bool should_bypass_page_cache(std::size_t bytes, int device = -1) noexcept {
+  return bytes > 0 && os::plan_host_tier(bytes, 0, probe_host_budget(device)) == os::HostTier::disk;
+}
 
 std::optional<admission::Reading> observe_memory(const admission::Limit& limit);
 admission::Ledger::Grant reserve_device_vram(int device, std::size_t bytes);

@@ -418,19 +418,20 @@ void OnTheFlyInt8Stage::init(std::size_t max_raw_bytes, std::size_t blk_bytes) {
   next_slot_ = 0;
 }
 
-void OnTheFlyInt8Stage::upload_batch(std::span<const DevCopy> copies, cudaStream_t stream) {
-  uploader_.upload_batch(copies, stream);
+void OnTheFlyInt8Stage::upload_batch(std::span<const DevCopy> copies, cudaStream_t stream, bool bypass_page_cache) {
+  uploader_.upload_batch(copies, stream, bypass_page_cache);
 }
 
 void OnTheFlyInt8Stage::quantize_matrix(const Safetensors& st, const std::string& w_key, int rows, int cols,
-                                        std::byte* dst_codes, float* dst_scale, cudaStream_t compute_stream) {
+                                        std::byte* dst_codes, float* dst_scale, cudaStream_t compute_stream,
+                                        bool bypass_page_cache) {
   const TensorView& tv = st.at(w_key);
   const int s = next_slot_;
   next_slot_ ^= 1;
   if (slot_busy_[s]) {
     CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, compute_done_[s], 0));
   }
-  uploader_.upload(raw_dev_[s], st.slice(tv), copy_stream_);
+  uploader_.upload(raw_dev_[s], st.slice(tv), copy_stream_, bypass_page_cache);
   h2d_done_[s].record(copy_stream_);
   CUDA_CHECK(cudaStreamWaitEvent(compute_stream, h2d_done_[s], 0));
 

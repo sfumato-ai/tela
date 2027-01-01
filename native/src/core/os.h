@@ -92,6 +92,7 @@ class MappedFile {
   static bool prefers_file_backed_tail(std::size_t need_bytes) noexcept;
   bool prefers_cached_read() const noexcept;
   bool prefers_cached_read_cold() const noexcept;
+  void set_group_bytes(std::size_t total_bytes) noexcept;
   std::size_t direct_align_bytes() const noexcept;
   void read_direct(std::size_t aligned_offset_bytes, void* aligned_dst, std::size_t aligned_bytes) const;
   void read_cached(std::size_t offset_bytes, void* dst, std::size_t bytes) const;

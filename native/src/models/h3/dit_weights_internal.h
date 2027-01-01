@@ -37,6 +37,7 @@ struct Load {
   Heap& heap;
   cudaStream_t stream;
   ::tela::PinnedUploader* uploader = nullptr;
+  bool bypass_page_cache = false;
   std::shared_ptr<const Safetensors> checkpoint_owner{};
   std::shared_ptr<const UnprunedAdaln> unpruned_adaln{};
   int curve_dim = model::curve_dim;

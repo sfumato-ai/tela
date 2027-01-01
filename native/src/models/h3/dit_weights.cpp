@@ -87,7 +87,7 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
   } else if (!res.swap_row_halves && direct_row_f32_scale && !l.block_host_direct && !l.block_dev_copies &&
              l.uploader) {
     const DevCopy pair[2] = {{dst.codes, res.file->slice(codes)}, {dst.scale, res.file->slice(*sc_view)}};
-    l.uploader->upload_batch(pair, l.stream);
+    l.uploader->upload_batch(pair, l.stream, l.bypass_page_cache);
     return;
   } else {
     upload_raw(dst.codes, codes);
@@ -335,14 +335,14 @@ void upload(const Load& l, void* to, const ByteSource& src) {
     l.block_dev_copies->push_back({to, src});
     return;
   }
-  if (l.uploader) l.uploader->upload(to, src, l.stream);
+  if (l.uploader) l.uploader->upload(to, src, l.stream, l.bypass_page_cache);
   else CUDA_CHECK(cudaMemcpyAsync(to, src.ptr(), src.bytes, cudaMemcpyHostToDevice, l.stream));
 }
 
 void read_host_batch(const Load& l, std::span<const HostCopy> copies) {
   if (copies.empty()) return;
   if (l.uploader) {
-    l.uploader->read_host_batch(copies);
+    l.uploader->read_host_batch(copies, l.bypass_page_cache);
     return;
   }
   for (const HostCopy& c : copies) {
@@ -357,7 +357,7 @@ void upload(const Load& l, void* to, const void* from, std::size_t bytes) {
 void upload_batch(const Load& l, std::span<const DevCopy> copies) {
   if (copies.empty()) return;
   if (l.uploader) {
-    l.uploader->upload_batch(copies, l.stream);
+    l.uploader->upload_batch(copies, l.stream, l.bypass_page_cache);
     return;
   }
   for (const DevCopy& c : copies) {
@@ -962,9 +962,14 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
     }
     if (!ranges.empty()) lora_prefaulter.start(std::move(ranges));
   }
+  Heap scratch;
   PinnedUploader uploader("dit_uploader_unpinned");
+  gpu::StreamSyncGuard stream_guard{stream};
+  PinnedUploader::DrainGuard drain_uploader(uploader);
+  const bool evict_pages = cuda::should_bypass_page_cache(file.total_bytes(), model.heap.device());
   detail::Load l =
       detail::make_load(checkpoint, file, stack, model.heap, stream, w4a4.adapter_overlay, overlay_owner, &uploader);
+  l.bypass_page_cache = evict_pages;
   if (model.graph_cache) model.graph_cache->clear();
   l.checkpoint_owner = std::move(owner);
   l.spill_dir = w4a4.spill_dir;
@@ -981,7 +986,6 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   const ResidencyPlan plan =
       plan_dit_residency(model, l, h3_lin, stack, w4a4, self_contained_w4a4 || self_contained_nvfp4);
 
-  Heap scratch;
   void* ref_out_stage = nullptr;
   if (plan.ref_value_bytes > 0) {
     l.values = static_cast<float*>(scratch.alloc(plan.ref_value_bytes));
@@ -1058,10 +1062,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   }
   uploader.drain();
   gpu::sync_setup(stream);
-  if (os::plan_host_tier(file.total_bytes(), 0, cuda::probe_host_budget(model.heap.device())) == os::HostTier::disk) {
-    file.advise_dontneed();
-    os::trim_working_set(std::size_t(256) << 20);
-  }
+  stream_guard.dismiss();
+  if (evict_pages) file.drop_pages();
 }
 
 }

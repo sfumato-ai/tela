@@ -749,7 +749,7 @@ struct PackedLayerCache {
     const ByteSource src{mapped.data() + sizeof(PackedCacheHeader), total, &mapped, sizeof(PackedCacheHeader)};
     const bool was_warm = detail::source_uses_mmap(src);
     PinnedUploader loader(spec.tag);
-    loader.read_host(dst, src);
+    loader.read_host(dst, src, !was_warm);
     if (was_warm) detail::release_mapped_pages(mapped);
     return true;
   }
@@ -1131,6 +1131,10 @@ void log_export_progress(const char* tag, int layer, int total_layers, std::chro
   }
 }
 
+bool copies_are_warm(std::span<const HostCopy> copies) noexcept {
+  return std::any_of(copies.begin(), copies.end(), [](const HostCopy& c) { return detail::source_uses_mmap(c.src); });
+}
+
 template <class WalkSize, class WalkLoad, class PostPack>
 AllocatedHost load_host_layers(const Safetensors& checkpoint, const Config& cfg, WeightPrecision precision,
                                int v_pieces, const char* tag, bool allow_pin, WalkSize&& walk_size,
@@ -1153,12 +1157,13 @@ AllocatedHost load_host_layers(const Safetensors& checkpoint, const Config& cfg,
   for (int layer = 0; layer < cfg.layers; ++layer)
     walk_load(loading, v_pieces + layer, lm + "layers." + std::to_string(layer) + ".", true);
   const std::vector<HostCopy> copies = to_host_copies(checkpoint, loading.jobs());
-  const bool used_mmap = std::any_of(copies.begin(), copies.end(),
-                                     [](const HostCopy& c) { return detail::source_uses_mmap(c.src); });
+  const bool used_mmap = copies_are_warm(copies);
+  const bool bypass = force_release_pages ||
+                      cuda::should_bypass_page_cache(vram::sat_add(checkpoint.total_bytes(), peer_host_need_bytes));
   PinnedUploader loader(tag);
-  loader.read_host_batch(copies);
+  loader.read_host_batch(copies, bypass && !used_mmap);
   post_pack();
-  if (used_mmap || force_release_pages) release_checkpoint_pages(checkpoint);
+  if (used_mmap || bypass) release_checkpoint_pages(checkpoint);
   return alloc;
 }
 
@@ -1177,7 +1182,8 @@ void load_vision_pieces(const Safetensors& checkpoint, const Config& cfg, int v_
   }
   Placer vp(bases, &checkpoint);
   walk_vision(vp, cfg, v_pieces);
-  loader.read_host_batch(to_host_copies(checkpoint, vp.jobs()));
+  const std::vector<HostCopy> copies = to_host_copies(checkpoint, vp.jobs());
+  loader.read_host_batch(copies, !copies_are_warm(copies));
   for (int p = 0; p < v_pieces; ++p) store.commit(p, bases[std::size_t(p)]);
 }
 
@@ -1211,7 +1217,8 @@ bool load_packed_layers(const Safetensors& checkpoint, const Config& cfg, int v_
         for (int p = 0; p < v_pieces; ++p) bases[std::size_t(p)] = vis_buf.data() + lay.starts[std::size_t(p)];
         Placer vp(bases, &checkpoint);
         walk_vision(vp, cfg, v_pieces);
-        loader.read_host_batch(to_host_copies(checkpoint, vp.jobs()));
+        const std::vector<HostCopy> vis_copies = to_host_copies(checkpoint, vp.jobs());
+        loader.read_host_batch(vis_copies, !copies_are_warm(vis_copies));
         for (int p = 0; p < v_pieces && ok; ++p)
           ok = writer->write_piece(bases[std::size_t(p)], lay.ends[std::size_t(p)]);
       }
@@ -1322,7 +1329,7 @@ void run_comfy_nvfp4_jobs(PinnedUploader& loader, const std::vector<HostCopy>& c
                           const std::vector<ComfyCodeSlice>& code_slices,
                           const std::vector<ComfyScaleJob>& scale_jobs,
                           const std::vector<PreScaleJob>& pre_scale_jobs) {
-  loader.read_host_batch(copies);
+  loader.read_host_batch(copies, !copies_are_warm(copies));
   run_parallel(k_pack_threads, code_slices.size(), [&](std::size_t i) {
     detail::swap_fp4_nibbles(code_slices[i].src, code_slices[i].dst, code_slices[i].bytes);
   });
@@ -1344,7 +1351,8 @@ void run_w4_pack_jobs(const Safetensors& checkpoint, PinnedUploader& loader, con
   std::vector<Slice> slices;
   for (const W4Job& j : w4_jobs)
     for (int r = 0; r < j.rows; r += 1024) slices.push_back({&j, r, std::min(j.rows, r + 1024)});
-  loader.read_host_batch(to_host_copies(checkpoint, jobs));
+  const std::vector<HostCopy> copies = to_host_copies(checkpoint, jobs);
+  loader.read_host_batch(copies, !copies_are_warm(copies));
   run_parallel(k_pack_threads, slices.size(),
                [&](std::size_t i) { pack_w4_rows(*slices[i].job, slices[i].row_begin, slices[i].row_end); });
 }

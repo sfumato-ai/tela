@@ -259,9 +259,9 @@ class OnTheFlyInt8Stage {
   OnTheFlyInt8Stage& operator=(const OnTheFlyInt8Stage&) = delete;
 
   void init(std::size_t max_raw_bytes, std::size_t blk_bytes);
-  void upload_batch(std::span<const DevCopy> copies, cudaStream_t stream);
+  void upload_batch(std::span<const DevCopy> copies, cudaStream_t stream, bool bypass_page_cache = false);
   void quantize_matrix(const Safetensors& st, const std::string& w_key, int rows, int cols, std::byte* dst_codes,
-                       float* dst_scale, cudaStream_t compute_stream);
+                       float* dst_scale, cudaStream_t compute_stream, bool bypass_page_cache = false);
   void finish(cudaStream_t compute_stream);
 
   std::byte* blk_dev() const noexcept { return blk_dev_; }

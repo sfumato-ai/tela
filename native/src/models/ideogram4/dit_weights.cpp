@@ -138,7 +138,7 @@ void load_tensor_to_f32_dev(const Safetensors& st, const std::string& stem, int 
 void write_folded_matrix_dev(const Safetensors& st, std::span<const std::string> part_stems,
                              std::span<const int> part_rows, int total_rows, int cols, linear::Format dst_fmt,
                              const lora::Stack* stack, const std::string& lora_key, std::byte* dst_codes_dev,
-                             float* dst_scale_dev, FoldScratch& fs, cudaStream_t stream) {
+                             float* dst_scale_dev, FoldScratch& fs, PinnedUploader& uploader, cudaStream_t stream) {
   const std::size_t total_elems = std::size_t(total_rows) * std::size_t(cols);
   const bool has_fold = stack && lora::has_entries(*stack, lora::Apply::fold, lora_key);
   const std::size_t fbytes = has_fold ? lora::factor_bytes(*stack, lora::Apply::fold, lora_key) : 0;
@@ -152,7 +152,8 @@ void write_folded_matrix_dev(const Safetensors& st, std::span<const std::string>
   if (has_fold) {
     Arena fac_arena;
     fac_arena.resize(fbytes);
-    const std::vector<lora::Factors> factors = lora::read_factors(*stack, lora::Apply::fold, lora_key, fac_arena.at(0), stream);
+    const std::vector<lora::Factors> factors =
+        lora::read_factors(*stack, lora::Apply::fold, lora_key, fac_arena.at(0), stream, &uploader);
     gpu::StreamSyncGuard sg(stream);
     lora::fold(fs.w_f32, total_rows, cols, factors, stream, fs.fold_ws, fs.fold_ws_bytes);
   }
@@ -383,7 +384,10 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
   release_vram();
   bool committed = false;
   ScopeGuard rollback([&] {
-    if (!committed) release_vram();
+    if (!committed) {
+      gpu::drain_teardown(stream);
+      release_vram();
+    }
   });
 
   const Safetensors& st = *st_owner;
@@ -391,6 +395,11 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
   format_ = target_format;
   vram_budget_bytes_ = vram_budget_bytes;
   const std::string& pfx = arch_.prefix;
+  const bool evict_pages = cuda::should_bypass_page_cache(st.total_bytes(), device_);
+  FoldScratch fold_scratch;
+  PinnedUploader uploader("ideogram4_upload");
+  gpu::StreamSyncGuard stream_guard{stream};
+  PinnedUploader::DrainGuard drain_uploader(uploader);
 
   std::optional<lora::Stack> lora_stack;
   if (!lora_files.empty()) {
@@ -418,7 +427,8 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
       for (const std::string& key : branch_keys) {
         off = round_up(off, k_align);
         const std::size_t bytes = lora::factor_bytes(*stack_ptr, lora::Apply::branch, key);
-        branch_tables_.push_back(lora::read_factors(*stack_ptr, lora::Apply::branch, key, branch_arena_.at(off), stream));
+        branch_tables_.push_back(
+            lora::read_factors(*stack_ptr, lora::Apply::branch, key, branch_arena_.at(off), stream, &uploader));
         off += bytes;
       }
     }
@@ -480,7 +490,6 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
   quant::StagedSmall fixed_small;
   std::vector<DevCopy> fixed_copies;
   std::vector<quant::F16Range> fixed_f16;
-  FoldScratch fold_scratch;
 
   read_into(st, pfx + "embed_image_indicator.weight",
             reinterpret_cast<__nv_bfloat16*>(fixed_small.alloc_patch(fbase + off_img_ind, std::size_t(2) * arch_.emb_dim * sizeof(__nv_bfloat16))),
@@ -529,8 +538,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
   fixed_small.append_copies(fixed_copies);
   {
     gpu::StreamSyncGuard sg(stream);
-    PinnedUploader uploader("ideogram4_fixed_upload");
-    uploader.upload_batch(fixed_copies, stream);
+    uploader.upload_batch(fixed_copies, stream, evict_pages);
     if (!fixed_f16.empty()) quant::cast_f16_ranges(fixed_f16, fbase, stream);
   }
   if (!folded_fixed.empty()) {
@@ -541,7 +549,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
       write_folded_matrix_dev(st, stems, rows, fl->rows, fl->cols, fl->slot.format, stack_ptr, fl->lora_key,
                               fbase + fl->slot.codes_off,
                               (fl->slot.format == linear::Format::int8) ? reinterpret_cast<float*>(fbase + fl->slot.scale_off) : nullptr,
-                              fold_scratch, stream);
+                              fold_scratch, uploader, stream);
     }
   }
 
@@ -594,6 +602,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
   }
 
   quant::OnTheFlyInt8Stage otf_stage("ideogram4_otf_int8");
+  gpu::StreamSyncGuard otf_stream_guard{stream};
   if (any_otf_no_fold) {
     otf_stage.init(max_raw_bytes, resident_blocks_ < arch_.num_layers ? max_blk_bytes : 0);
   }
@@ -601,8 +610,6 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
   std::size_t unmapped_total = 0;
   for (int i = resident_blocks_; i < arch_.num_layers; ++i) unmapped_total += blk_bytes_list[static_cast<std::size_t>(i)];
   const bool spill_tail = (unmapped_total > 0) && os::prefers_nvme_spill(unmapped_total);
-
-  PinnedUploader resident_uploader("ideogram4_resident_upload");
 
   for (int i = 0; i < arch_.num_layers; ++i) {
     throw_if_cancelled(cancel_flag_);
@@ -633,7 +640,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
           });
       std::vector<DevCopy> sc;
       small.append_copies(sc);
-      if (!sc.empty()) otf_stage.upload_batch(sc, stream);
+      if (!sc.empty()) otf_stage.upload_batch(sc, stream, evict_pages);
 
       for (int m = 0; m < 5; ++m) {
         block_matrix_parts(arch_, bp, m, stems, part_rows, lkey);
@@ -643,7 +650,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
           write_folded_matrix_dev(st, stems, part_rows, slot.rows, slot.cols, slot.format, stack_ptr, lkey,
                                   dst_dev + slot.codes_off,
                                   (slot.format == linear::Format::int8) ? reinterpret_cast<float*>(dst_dev + slot.scale_off) : nullptr,
-                                  fold_scratch, stream);
+                                  fold_scratch, uploader, stream);
         } else if (slot.format == linear::Format::int8) {
           std::size_t r_off = 0;
           for (std::size_t p = 0; p < stems.size(); ++p) {
@@ -655,11 +662,12 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
                                            slot.codes_off + r_off * std::size_t(slot.cols),
                                            slot.scale_off + r_off * sizeof(float), ms, mc, blk.f16_ranges, "ideogram4 dit");
               ms.append_copies(mc);
-              otf_stage.upload_batch(mc, stream);
+              otf_stage.upload_batch(mc, stream, evict_pages);
             } else {
               otf_stage.quantize_matrix(st, stems[p] + ".weight", pr, slot.cols,
                                         dst_dev + slot.codes_off + r_off * std::size_t(slot.cols),
-                                        reinterpret_cast<float*>(dst_dev + slot.scale_off) + r_off, stream);
+                                        reinterpret_cast<float*>(dst_dev + slot.scale_off) + r_off, stream,
+                                        evict_pages);
             }
             r_off += static_cast<std::size_t>(pr);
           }
@@ -674,7 +682,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
             r_off += static_cast<std::size_t>(part_rows[p]);
           }
           ms.append_copies(mc);
-          otf_stage.upload_batch(mc, stream);
+          otf_stage.upload_batch(mc, stream, evict_pages);
           if (!blk.f16_ranges.empty()) {
             quant::cast_f16_ranges(blk.f16_ranges, dst_dev, stream);
             blk.f16_ranges.clear();
@@ -716,7 +724,7 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
         }
       }
       small.append_copies(copies);
-      resident_uploader.upload_batch(copies, stream);
+      uploader.upload_batch(copies, stream, evict_pages);
       if (!blk.f16_ranges.empty()) {
         quant::cast_f16_ranges(blk.f16_ranges, dst_dev, stream);
         blk.f16_ranges.clear();
@@ -748,10 +756,12 @@ void Ideogram4Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchC
     }
   }
 
-  {
-    gpu::StreamSyncGuard sg(stream);
-    if (any_otf_no_fold) otf_stage.finish(stream);
-  }
+  if (any_otf_no_fold) otf_stage.finish(stream);
+  uploader.drain();
+  gpu::sync_setup(stream);
+  otf_stream_guard.dismiss();
+  stream_guard.dismiss();
+  if (evict_pages) st.drop_pages();
 
   (void)quant::finalize_block_ring(heap_, ring_arena_, std::span<const BlockLayout>(blocks_), resident_blocks_,
                                    ring_slots_, ring_pieces_);

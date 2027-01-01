@@ -144,8 +144,8 @@ struct MappedFile::DirectState {
 #  ifdef __linux__
   std::once_flag cached_open_once;
   std::atomic<int> cached_fd{-1};
-  std::once_flag cache_fit_once;
-  bool cold_use_cached = false;
+  std::atomic<std::size_t> group_bytes{0};
+  std::atomic<std::uint64_t> cold_fit{0};
 #  endif
 #endif
   ~DirectState() noexcept {
@@ -617,14 +617,32 @@ bool MappedFile::prefers_cached_read() const noexcept {
 #endif
 }
 
+void MappedFile::set_group_bytes(std::size_t total_bytes) noexcept {
+#ifdef __linux__
+  if (!direct_) return;
+  direct_->group_bytes.store(total_bytes, std::memory_order_release);
+  std::uint64_t cur = direct_->cold_fit.load(std::memory_order_relaxed);
+  while (!direct_->cold_fit.compare_exchange_weak(
+      cur, ((cur >> 2) + 1u) << 2, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+#else
+  (void)total_bytes;
+#endif
+}
+
 bool MappedFile::prefers_cached_read_cold() const noexcept {
 #ifdef __linux__
   if (is_wddm_host()) return false;
   if (!direct_ || size_ == 0 || path_.empty()) return false;
-  std::call_once(direct_->cache_fit_once, [&] {
-    direct_->cold_use_cached = plan_host_tier(size_, 0, probe_host_budget(false)) != HostTier::disk;
-  });
-  return direct_->cold_use_cached;
+  const std::uint64_t snap = direct_->cold_fit.load(std::memory_order_acquire);
+  const unsigned state = static_cast<unsigned>(snap & 3u);
+  if (state != 0u) return state == 2u;
+  const std::size_t effective = std::max(size_, direct_->group_bytes.load(std::memory_order_acquire));
+  const bool use_cached = plan_host_tier(effective, 0, probe_host_budget(false)) != HostTier::disk;
+  std::uint64_t expected = snap;
+  const std::uint64_t desired = (snap & ~std::uint64_t(3u)) | (use_cached ? 2u : 1u);
+  (void)direct_->cold_fit.compare_exchange_strong(expected, desired, std::memory_order_release,
+                                                  std::memory_order_relaxed);
+  return use_cached;
 #else
   return false;
 #endif

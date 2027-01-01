@@ -1,7 +1,9 @@
 #include "models/h3/image_vae.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/cuda_raii.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -359,6 +361,8 @@ struct ImageDecoder::Impl {
     layer_bytes = info.layer_bytes;
     static_buf = Pinned::unpinned(static_bytes);
     table = LayerTable::open(layer_bytes, layers, spill_dir);
+    const bool evict_pages =
+        table.spilled() || cuda::should_bypass_page_cache(vram::sat_add(st.total_bytes(), st.total_bytes()));
 
     std::vector<HostCopy> batch;
     batch.reserve(64);
@@ -400,13 +404,12 @@ struct ImageDecoder::Impl {
       queue_or_convert(st, p + "ff.w2.bias", {k_img_dim}, lw.w2_b, batch);
 
       if (!batch.empty() && (table.spilled() || (l + 1) % 4 == 0 || l + 1 == layers)) {
-        uploader.read_host_batch(batch);
+        uploader.read_host_batch(batch, evict_pages);
         batch.clear();
       }
       table.commit(l);
     }
-    st.advise_dontneed();
-    os::trim_working_set(std::size_t(256) << 20);
+    if (evict_pages) st.drop_pages();
     return !cancelled();
   }
 };

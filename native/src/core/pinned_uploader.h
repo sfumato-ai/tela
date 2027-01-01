@@ -113,7 +113,7 @@ class PinnedUploader {
   void start_readahead(const Pieces& pieces);
   void stop_readahead() noexcept;
   void clear_ra_slots() noexcept;
-  void upload(void* dst_dev, const ByteSource& src, cudaStream_t stream);
+  void upload(void* dst_dev, const ByteSource& src, cudaStream_t stream, bool bypass_page_cache = false);
   void upload(void* dst_dev, const void* src_host, std::size_t bytes, cudaStream_t stream) {
     upload(dst_dev, ByteSource{static_cast<const std::byte*>(src_host), bytes, nullptr, 0}, stream);
   }

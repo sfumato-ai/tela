@@ -857,6 +857,10 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
       adaln_factor_bytes > 0 ? (adaln_value_bytes + adaln_stage_bytes + adaln_factor_bytes + k_fold_gemm_scratch_bytes) : 0;
   const std::size_t tmp_bytes = stage.total_bytes() + adaln_fold_bytes + (cfg.is_nvfp4() ? 0 : (std::size_t(8) << 20));
   const std::string progress_label = "load:" + src_path.filename().string();
+  const bool evict_pages = cuda::should_bypass_page_cache(src_owner->total_bytes(), model.heap.device());
+  const bool prev_bypass = l.bypass_page_cache;
+  l.bypass_page_cache = evict_pages;
+  ScopeGuard restore_bypass([&] { l.bypass_page_cache = prev_bypass; });
   std::vector<HostCopy> host_copies;
   std::vector<std::pair<std::size_t, std::size_t>> d2h_ranges;
   const int resident = detail::load_dit_blocks(
@@ -913,11 +917,7 @@ int load_from_views(const QuantConfig& cfg, Model& model, detail::Load& l,
       false, false, expected_branch_bytes, branch_non_block_bytes);
   detail::drain_uploader(l);
   gpu::sync_setup(l.stream);
-  if (os::plan_host_tier(src_owner->total_bytes(), 0, cuda::probe_host_budget(model.heap.device())) ==
-      os::HostTier::disk) {
-    src_owner->advise_dontneed();
-    os::trim_working_set(std::size_t(256) << 20);
-  }
+  if (evict_pages) src_owner->drop_pages();
   const double secs = std::chrono::duration<double>(Clock::now() - t_load_start).count();
   const double gib = double(std::filesystem::file_size(src_path)) / double(std::size_t(1) << 30);
   log_load_summary(cfg, label, src_path, cache_key, views, gib, secs, resident);
@@ -945,7 +945,13 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
 
   std::optional<Safetensors> overlay_owner;
   Heap dummy_heap;
-  detail::Load l = detail::make_load(checkpoint, file, stack, dummy_heap, stream, opts.adapter_overlay, overlay_owner);
+  Heap scratch;
+  PinnedUploader uploader("dit_export_uploader");
+  gpu::StreamSyncGuard stream_guard{stream};
+  PinnedUploader::DrainGuard drain_uploader(uploader);
+  detail::Load l =
+      detail::make_load(checkpoint, file, stack, dummy_heap, stream, opts.adapter_overlay, overlay_owner, &uploader);
+  l.bypass_page_cache = true;
   const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   const PddConfig pdd = detail::detect_pdd_config(file, l);
   const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1, l.curve_dim);
@@ -995,7 +1001,6 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
       max_out_bytes = std::max(max_out_bytes, layer_weight_bytes(sp, cfg.block_format(sp.block_idx), sp.rank,
                                                                  cfg.group_size, true));
   }
-  Heap scratch;
   session.bind_scratch(l, scratch, prefix.max_value_bytes, prefix.max_stage_bytes, prefix.max_factor_bytes);
   void* d_out = max_out_bytes > 0 ? scratch.alloc(max_out_bytes, 256) : nullptr;
   detail::write_export_prefix(l, prefix, d_out, writer);
@@ -1013,8 +1018,11 @@ void export_self_contained(quant::Format format, const std::filesystem::path& ch
     report_progress(opts.on_calibrate, cfg.tag, verb, i + 1, block_count, t0, label, true);
   }
 
+  uploader.drain();
   gpu::sync_setup(stream);
+  stream_guard.dismiss();
   writer.finish();
+  file.drop_pages();
   const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
   const double gib = double(std::filesystem::file_size(out_path)) / double(std::size_t(1) << 30);
   log_export_summary(cfg, out_path, act_scales_path, stack, gib, secs);

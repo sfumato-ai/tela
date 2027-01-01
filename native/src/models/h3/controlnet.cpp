@@ -1,11 +1,14 @@
 #include "models/h3/controlnet.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/checked.h"
 #include "core/log.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "core/pinned_uploader.h"
 #include "gpu/memory_plan.h"
 #include "models/common/sampler.h"
 #include "models/h3/dit_weights_internal.h"
@@ -207,10 +210,15 @@ std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Form
 
   const lora::Stack stack;
   std::optional<Safetensors> overlay;
-  detail::Load l = detail::make_load(path, file, stack, net->heap, stream, {}, overlay);
+  Heap scratch;
+  PinnedUploader uploader("controlnet_uploader");
+  gpu::StreamSyncGuard stream_guard{stream};
+  PinnedUploader::DrainGuard drain_uploader(uploader);
+  const bool evict_pages = cuda::should_bypass_page_cache(file.total_bytes(), net->heap.device());
+  detail::Load l = detail::make_load(path, file, stack, net->heap, stream, {}, overlay, &uploader);
+  l.bypass_page_cache = evict_pages;
   l.curve_dim = net->header.curve_dim;
   l.root = k_root;
-  Heap scratch;
   if (const ConversionBytes bytes = conversion_bytes(l, format, net->header.blocks); bytes.values > 0) {
     l.stage = scratch.alloc(bytes.stage);
     l.values = static_cast<float*>(scratch.alloc(bytes.values));
@@ -239,7 +247,10 @@ std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Form
   net->heap.align_granularity();
   net->resident_blocks = net->header.blocks;
   net->ring_slots = 0;
+  uploader.drain();
   gpu::sync_setup(stream);
+  stream_guard.dismiss();
+  if (evict_pages) file.drop_pages();
   log("controlnet", std::format("loaded {} blocks={} in_channels={} post_norm={} format={} vram_mib={:.0f}",
                                 parse::utf8_from_path(path.filename()), net->header.blocks, net->header.in_channels,
                                 net->header.inpaint_post_norm ? "on" : "off",

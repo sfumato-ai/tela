@@ -263,6 +263,39 @@ void test_safetensors_unicode_path_matrix() {
   }
 }
 
+void test_sharded_group_bytes_cold_policy() {
+#if defined(__linux__)
+  if (os::is_wddm_host() || os::host_mem_info().available_bytes < (std::size_t(1) << 30)) return;
+  TempDir root("safetensors_group_bytes");
+  constexpr std::size_t k_floats_per_shard = (std::size_t(3) << 20) / sizeof(float);
+  const std::vector<float> payload(k_floats_per_shard, 1.0f);
+  std::string wmap = "{";
+  for (int i = 0; i < 4; ++i) {
+    const std::string fname = "s" + std::to_string(i) + ".safetensors";
+    write_f32_shard(root.dir / fname, {{"w" + std::to_string(i), payload}});
+    if (i > 0) wmap += ",";
+    wmap += "\"w" + std::to_string(i) + "\":\"" + fname + "\"";
+  }
+  wmap += "}";
+  check::write_text(root.dir / "model.safetensors.index.json", "{\"weight_map\":" + wmap + "}");
+
+  const std::size_t rss = os::process_private_rss_bytes();
+  const std::size_t target_headroom = std::size_t(6) << 20;
+  const std::size_t budget_bytes = ((rss + target_headroom) * 4u + 2u) / 3u;
+  const std::size_t budget_mb = std::max<std::size_t>(1, (budget_bytes + (std::size_t(1) << 20) - 1) >> 20);
+  check::EnvGuard guard("TELA_RAM_BUDGET", std::to_string(budget_mb) + "mb");
+
+  os::MappedFile single(root.dir / "s0.safetensors");
+  Safetensors sharded(root.dir);
+  check::require(single.prefers_cached_read_cold(),
+                 "single 3 MiB shard must fit inside 6 MiB headroom and prefer cached cold read");
+  for (std::size_t i = 0; i < sharded.shard_count(); ++i) {
+    check::require(!sharded.shard(i).prefers_cached_read_cold(),
+                   "multi-shard Safetensors must evaluate prefers_cached_read_cold against total group_bytes");
+  }
+#endif
+}
+
 }
 
 int main() {
@@ -270,5 +303,6 @@ int main() {
     test_safetensors_sharded();
     test_safetensors_errors();
     test_safetensors_unicode_path_matrix();
+    test_sharded_group_bytes_cold_policy();
   });
 }

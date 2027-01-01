@@ -1000,6 +1000,19 @@ struct PassOut {
   std::vector<float> attn_l24, attn_l40;
 };
 
+std::size_t encoder_file_bytes(const Encoder& e) noexcept {
+  std::size_t bytes = e.file ? e.file->total_bytes() : 0;
+  for (const auto& mf : e.host.mapped_files)
+    if (mf) bytes = vram::sat_add(bytes, mf->size());
+  return bytes;
+}
+
+void release_encoder_pages(const Encoder& e) noexcept {
+  if (e.file) detail::release_checkpoint_pages(*e.file);
+  for (const auto& mf : e.host.mapped_files)
+    if (mf) detail::release_mapped_pages(*mf);
+}
+
 template <class RunLayerFn>
 void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_slots, int layer_limit,
                             cudaStream_t compute, RunLayerFn&& run_layer_fn) {
@@ -1036,6 +1049,9 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
     try {
       CUDA_CHECK(cudaSetDevice(cuda_dev));
       const bool from_mmap = e.file.has_value();
+      const std::size_t file_bytes = encoder_file_bytes(e);
+      const bool evict_pages =
+          file_bytes > 0 && cuda::should_bypass_page_cache(vram::sat_add(file_bytes, e.peer_host_need_bytes));
       bool used_mmap = false;
       std::vector<DevCopy> batch;
       for (int layer = 0; layer < num_layers; ++layer) {
@@ -1065,7 +1081,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
             batch.push_back({dev[s] + c.offset, {c.host, c.bytes, nullptr, 0}});
           }
         }
-        e.uploader->upload_batch(batch, copy);
+        e.uploader->upload_batch(batch, copy, evict_pages);
         copied[s].record(copy);
         {
           std::lock_guard<std::mutex> lk(mu);
@@ -1073,11 +1089,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
         }
         cv.notify_all();
       }
-      if (used_mmap && e.file &&
-          os::plan_host_tier(vram::sat_add(e.file->total_bytes(), e.peer_host_need_bytes), 0,
-                             cuda::probe_host_budget()) == os::HostTier::disk) {
-        detail::release_checkpoint_pages(*e.file);
-      }
+      if (used_mmap && evict_pages) release_encoder_pages(e);
     } catch (...) {
       {
         std::lock_guard<std::mutex> lk(mu);
@@ -1733,14 +1745,11 @@ os::HostTier host_tier(const Encoder& encoder) noexcept {
   if (encoder.host.region || (encoder.host.store && !encoder.host.store.spilled()))
     return os::HostTier::host_pageable;
   if (encoder.host.store && encoder.host.store.spilled()) return os::HostTier::disk;
-  std::size_t file_bytes = encoder.file ? encoder.file->total_bytes() : 0;
-  for (const auto& mf : encoder.host.mapped_files)
-    if (mf) file_bytes = vram::sat_add(file_bytes, mf->size());
+  const std::size_t file_bytes = encoder_file_bytes(encoder);
   if (file_bytes == 0) return os::HostTier::disk;
-  return os::plan_host_tier(vram::sat_add(file_bytes, encoder.peer_host_need_bytes), 0,
-                            cuda::probe_host_budget()) != os::HostTier::disk
-             ? os::HostTier::host_pageable
-             : os::HostTier::disk;
+  return cuda::should_bypass_page_cache(vram::sat_add(file_bytes, encoder.peer_host_need_bytes))
+             ? os::HostTier::disk
+             : os::HostTier::host_pageable;
 }
 
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,
@@ -1911,6 +1920,9 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
       release_vram(e);
       e.lm_vram.resize(total_lm);
       const bool from_mmap = e.file.has_value();
+      const std::size_t file_bytes = encoder_file_bytes(e);
+      const bool evict_pages =
+          file_bytes > 0 && cuda::should_bypass_page_cache(vram::sat_add(file_bytes, e.peer_host_need_bytes));
       if (!e.host.is_pinned() && !e.uploader) e.uploader = std::make_unique<PinnedUploader>();
       std::vector<DevCopy> dev_batch;
       for (int layer = 0; layer < layer_limit; ++layer) {
@@ -1934,10 +1946,11 @@ std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaSt
               dev_batch.push_back({dst + c.offset, {c.host, c.bytes, nullptr, 0}});
             }
           }
-          e.uploader->upload_batch(dev_batch, stream);
+          e.uploader->upload_batch(dev_batch, stream, evict_pages);
         }
       }
       if (!e.host.is_pinned() && e.uploader) e.uploader->drain();
+      if (evict_pages) release_encoder_pages(e);
       e.lm_vram_offsets = std::move(offsets);
       e.lm_vram_layers = layer_limit;
       log("text_weights",

@@ -144,13 +144,13 @@ struct W4WeightConverter {
     carve(c);
   }
 
-  void load(const Safetensors& st, const std::string& key_prefix, const linear::Weight& w,
-            PinnedUploader& uploader) {
+  void load(const Safetensors& st, const std::string& key_prefix, const linear::Weight& w, PinnedUploader& uploader,
+            bool bypass_page_cache) {
     const std::size_t elems = std::size_t(w.rows) * w.cols;
     const TensorView& wv = expect_tensor(st, key_prefix + ".weight", Dtype::i8, {w.rows, w.cols});
     expect_scale_float(st, key_prefix + ".weight_scale", w.rows);
     read_into(st, key_prefix + ".weight_scale", host_s8.data(), w.rows);
-    uploader.upload(dev_i8, st.slice(wv), stream);
+    uploader.upload(dev_i8, st.slice(wv), stream, bypass_page_cache);
     CUDA_CHECK(cudaMemcpyAsync(dev_s8, host_s8.data(), std::size_t(w.rows) * sizeof(float),
                                cudaMemcpyHostToDevice, stream));
     linear::int8::dequantize_weight({.codes = dev_i8, .scale = dev_s8, .rows = w.rows, .cols = w.cols},
@@ -1012,6 +1012,8 @@ struct Decoder::Impl {
     slot_bytes = layer_slot_bytes(precision);
     static_buf = Pinned::unpinned(static_bytes);
     layers = LayerTable::open(slot_bytes, k_dec_layers, spill_dir);
+    const bool evict_pages =
+        layers.spilled() || cuda::should_bypass_page_cache(vram::sat_add(st.total_bytes(), st.total_bytes()));
 
     std::vector<HostCopy> batch;
     batch.reserve(96);
@@ -1031,7 +1033,7 @@ struct Decoder::Impl {
     queue_or_convert(st, "decoder.proj_out.weight", {k_dec_proj_out_dim, k_dec_dim}, sw.proj_out_w, batch);
     queue_or_convert(st, "decoder.proj_out.bias", {k_dec_proj_out_dim}, sw.proj_out_b, batch);
     if (!batch.empty()) {
-      uploader.read_host_batch(batch);
+      uploader.read_host_batch(batch, evict_pages);
       batch.clear();
     }
     for (int ch = 0; ch < k_dec_dim; ++ch)
@@ -1067,7 +1069,7 @@ struct Decoder::Impl {
           const std::string key = p + sub;
           queue_or_convert(st, key + ".bias", {w.rows}, const_cast<__nv_bfloat16*>(w.bias), batch);
           if (w4_conv) {
-            w4_conv->load(st, key, w, uploader);
+            w4_conv->load(st, key, w, uploader, evict_pages);
           } else {
             const TensorView& wv = expect_tensor(st, key + ".weight", Dtype::i8, {w.rows, w.cols});
             const TensorView& sv = expect_scale_float(st, key + ".weight_scale", w.rows);
@@ -1082,13 +1084,12 @@ struct Decoder::Impl {
         load_lin(".ff.w2", lw.w2);
       }
       if (!batch.empty() && (layers.spilled() || (l + 1) % 4 == 0 || l + 1 == k_dec_layers)) {
-        uploader.read_host_batch(batch);
+        uploader.read_host_batch(batch, evict_pages);
         batch.clear();
       }
       layers.commit(l);
     }
-    st.advise_dontneed();
-    os::trim_working_set(std::size_t(256) << 20);
+    if (evict_pages) st.drop_pages();
     return !cancelled();
   }
   void decode_impl(const float* latent, int t, int h_lat, int w_lat, void* scratch, std::size_t scratch_bytes,
