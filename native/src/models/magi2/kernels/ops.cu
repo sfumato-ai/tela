@@ -12,7 +12,6 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -388,6 +387,7 @@ mhc_post_vec8_kernel(const uint4* s_in, const uint4* __restrict__ branch_out, co
         mhc_post_pair(b_raw.y, r0.y, r1.y, r2.y, r3.y, p, m0, m1, m2, m3),
         mhc_post_pair(b_raw.z, r0.z, r1.z, r2.z, r3.z, p, m0, m1, m2, m3),
         mhc_post_pair(b_raw.w, r0.w, r1.w, r2.w, r3.w, p, m0, m1, m2, m3));
+    // evict_first on HasAdd (MoE exit: cold until next layer); write-allocate on !HasAdd (Attn exit -> L2 MLP pre).
     if constexpr (HasAdd) {
       l2::st16<l2::Evict::first>(s_out + s_base + std::size_t(i) * std::size_t(vec_cols), out_v, pol);
     } else {
@@ -1528,21 +1528,6 @@ interleave_gate_up_rows_kernel(const VecT* __restrict__ src, VecT* __restrict__ 
   dst[idx] = src[plane * vecs_per_plane + std::size_t(src_row) * std::size_t(row_vecs) + vec_col];
 }
 
-int cached_device_sms() {
-  static std::atomic<int> sms_cache[16]{};
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  if (dev >= 0 && dev < 16) {
-    const int v = sms_cache[dev].load(std::memory_order_relaxed);
-    if (v > 0) return v;
-  }
-  int sms = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-  if (sms <= 0) sms = 1;
-  if (dev >= 0 && dev < 16) sms_cache[dev].store(sms, std::memory_order_relaxed);
-  return sms;
-}
-
 int pick_skinny_split_k(int rows, int cols, int out_cols, int sms) noexcept {
   if (rows <= 0 || cols <= 0 || out_cols <= 0 || sms <= 0) return 1;
   const int k_bm = (out_cols <= 24) ? 32 : 64;
@@ -1558,6 +1543,33 @@ int pick_skinny_split_k(int rows, int cols, int out_cols, int sms) noexcept {
   return (total_kt + kt_per_split - 1) / kt_per_split;
 }
 
+template <bool kRmsNorm, int kBN>
+void launch_skinny_bn(const __nv_bfloat16* x, const float* weight, const float* bias, float* out, int rows, int cols,
+                      int out_cols, float eps, bool fast_vec, bool use_l2, int split_k, void* workspace,
+                      const char* name, cudaStream_t stream) {
+  constexpr int k_bm = (kBN == 24) ? 32 : 64;
+  const unsigned gy = (kBN == 24) ? 1u : blocks_for(std::size_t(out_cols), 64);
+  TELA_CHECK(gy <= 65535u, std::string(name) + ": out_cols grid overflow");
+  const dim3 grid(blocks_for(std::size_t(rows), k_bm), gy, static_cast<unsigned>(split_k));
+  if (split_k > 1) {
+    auto* partial = static_cast<float*>(workspace);
+    kernels::dispatch_bool(use_l2, [&]<bool kCacheX>() {
+      skinny_proj_bf16_to_f32_kernel<kRmsNorm, kBN, true, kCacheX, true><<<grid, k_block, 0, stream>>>(
+          x, weight, nullptr, partial, rows, cols, out_cols, eps);
+    });
+    CUDA_CHECK(cudaGetLastError());
+    skinny_proj_splitk_reduce_kernel<kRmsNorm><<<blocks_for(std::size_t(rows), k_block / 32), k_block, 0, stream>>>(
+        partial, bias, out, rows, cols, out_cols, split_k, eps);
+  } else {
+    kernels::dispatch_bool(fast_vec, fast_vec && use_l2, [&]<bool kFast, bool kCacheX>() {
+      if constexpr (kFast || !kCacheX) {
+        skinny_proj_bf16_to_f32_kernel<kRmsNorm, kBN, kFast, kCacheX, false><<<grid, k_block, 0, stream>>>(
+            x, weight, bias, out, rows, cols, out_cols, eps);
+      }
+    });
+  }
+}
+
 template <bool kRmsNorm>
 void launch_skinny_proj(const __nv_bfloat16* x, const float* weight, const float* bias, float* out, int rows, int cols,
                         int out_cols, float eps, CacheHint cache_x, void* workspace, std::size_t workspace_bytes,
@@ -1571,73 +1583,33 @@ void launch_skinny_proj(const __nv_bfloat16* x, const float* weight, const float
   const std::size_t x_bytes = std::size_t(rows) * std::size_t(cols) * sizeof(__nv_bfloat16);
   const std::size_t w_bytes = std::size_t(out_cols) * std::size_t(cols) * sizeof(float);
   const std::size_t out_bytes = std::size_t(rows) * std::size_t(out_cols) * sizeof(float);
+  const std::size_t bias_bytes = std::size_t(out_cols) * sizeof(float);
   TELA_CHECK(!overlaps(out, out_bytes, x, x_bytes) && !overlaps(out, out_bytes, weight, w_bytes),
              std::string(name) + ": buffer overlap");
   if (bias != nullptr) {
-    TELA_CHECK(!overlaps(out, out_bytes, bias, std::size_t(out_cols) * sizeof(float)),
-               std::string(name) + ": out overlaps bias");
+    TELA_CHECK(!overlaps(out, out_bytes, bias, bias_bytes), std::string(name) + ": out overlaps bias");
   }
 
   const bool fast_vec = is_aligned16(x) && ((cols & 7) == 0) && is_aligned16(weight) && ((cols & 3) == 0);
   const bool use_l2 = (cache_x == CacheHint::l2);
   int split_k = 1;
   if (fast_vec && workspace != nullptr && workspace_bytes > 0) {
-    const int cand = pick_skinny_split_k(rows, cols, out_cols, cached_device_sms());
+    const int cand = pick_skinny_split_k(rows, cols, out_cols, kernels::device_sm_count());
     const std::size_t out_stride = std::size_t(out_cols) + (kRmsNorm ? 1u : 0u);
     const std::size_t need = std::size_t(cand) * std::size_t(rows) * out_stride * sizeof(float);
-    if (cand > 1 && need <= workspace_bytes && !overlaps(workspace, need, out, out_bytes)) split_k = cand;
+    const bool ws_ok = ((reinterpret_cast<std::uintptr_t>(workspace) & 3u) == 0u) && need <= workspace_bytes &&
+                       !overlaps(workspace, need, out, out_bytes) && !overlaps(workspace, need, x, x_bytes) &&
+                       !overlaps(workspace, need, weight, w_bytes) &&
+                       (bias == nullptr || !overlaps(workspace, need, bias, bias_bytes));
+    if (cand > 1 && ws_ok) split_k = cand;
   }
 
   if (out_cols <= 24) {
-    const dim3 grid(blocks_for(std::size_t(rows), 32), 1u, static_cast<unsigned>(split_k));
-    if (split_k > 1) {
-      auto* partial = static_cast<float*>(workspace);
-      if (use_l2) {
-        skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, true, true, true><<<grid, k_block, 0, stream>>>(
-            x, weight, nullptr, partial, rows, cols, out_cols, eps);
-      } else {
-        skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, true, false, true><<<grid, k_block, 0, stream>>>(
-            x, weight, nullptr, partial, rows, cols, out_cols, eps);
-      }
-      CUDA_CHECK(cudaGetLastError());
-      skinny_proj_splitk_reduce_kernel<kRmsNorm><<<blocks_for(std::size_t(rows), k_block / 32), k_block, 0, stream>>>(
-          partial, bias, out, rows, cols, out_cols, split_k, eps);
-    } else if (fast_vec && use_l2) {
-      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, true, true, false><<<grid, k_block, 0, stream>>>(
-          x, weight, bias, out, rows, cols, out_cols, eps);
-    } else if (fast_vec) {
-      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, true, false, false><<<grid, k_block, 0, stream>>>(
-          x, weight, bias, out, rows, cols, out_cols, eps);
-    } else {
-      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 24, false, false, false><<<grid, k_block, 0, stream>>>(
-          x, weight, bias, out, rows, cols, out_cols, eps);
-    }
+    launch_skinny_bn<kRmsNorm, 24>(x, weight, bias, out, rows, cols, out_cols, eps, fast_vec, use_l2, split_k,
+                                   workspace, name, stream);
   } else {
-    const unsigned gy = blocks_for(std::size_t(out_cols), 64);
-    TELA_CHECK(gy <= 65535u, std::string(name) + ": out_cols grid overflow");
-    const dim3 grid(blocks_for(std::size_t(rows), 64), gy, static_cast<unsigned>(split_k));
-    if (split_k > 1) {
-      auto* partial = static_cast<float*>(workspace);
-      if (use_l2) {
-        skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, true, true, true><<<grid, k_block, 0, stream>>>(
-            x, weight, nullptr, partial, rows, cols, out_cols, eps);
-      } else {
-        skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, true, false, true><<<grid, k_block, 0, stream>>>(
-            x, weight, nullptr, partial, rows, cols, out_cols, eps);
-      }
-      CUDA_CHECK(cudaGetLastError());
-      skinny_proj_splitk_reduce_kernel<kRmsNorm><<<blocks_for(std::size_t(rows), k_block / 32), k_block, 0, stream>>>(
-          partial, bias, out, rows, cols, out_cols, split_k, eps);
-    } else if (fast_vec && use_l2) {
-      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, true, true, false><<<grid, k_block, 0, stream>>>(
-          x, weight, bias, out, rows, cols, out_cols, eps);
-    } else if (fast_vec) {
-      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, true, false, false><<<grid, k_block, 0, stream>>>(
-          x, weight, bias, out, rows, cols, out_cols, eps);
-    } else {
-      skinny_proj_bf16_to_f32_kernel<kRmsNorm, 64, false, false, false><<<grid, k_block, 0, stream>>>(
-          x, weight, bias, out, rows, cols, out_cols, eps);
-    }
+    launch_skinny_bn<kRmsNorm, 64>(x, weight, bias, out, rows, cols, out_cols, eps, fast_vec, use_l2, split_k,
+                                   workspace, name, stream);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1729,11 +1701,29 @@ check_all_finite_f32_kernel(const float* __restrict__ x, std::size_t elems, std:
 
 }  // namespace
 
-std::size_t skinny_proj_workspace_bytes(int rows, int cols, int out_cols, int sms, bool rms_norm) noexcept {
-  const int sk = pick_skinny_split_k(rows, cols, out_cols, sms);
-  if (sk <= 1) return 0u;
+std::size_t skinny_proj_workspace_bytes(int max_rows, int cols, int out_cols, int sms, bool rms_norm) noexcept {
+  if (max_rows <= 0 || cols <= 0 || out_cols <= 0 || sms <= 0) return 0u;
+  const int k_bm = (out_cols <= 24) ? 32 : 64;
+  const int n_tiles = (out_cols <= 24) ? 1 : ((out_cols + 63) / 64);
+  const int total_kt = (cols + 63) / 64;
+  const int max_sk = std::min(16, total_kt / 8);
+  if (total_kt < 16 || max_sk < 2) return 0u;
+
   const std::size_t out_stride = static_cast<std::size_t>(out_cols) + (rms_norm ? 1u : 0u);
-  return static_cast<std::size_t>(sk) * static_cast<std::size_t>(rows) * out_stride * sizeof(float);
+  const std::size_t two_sms_m1 = static_cast<std::size_t>(sms) * 2u - 1u;
+  std::size_t max_elems = 0u;
+  for (int w = 2; w <= max_sk; ++w) {
+    const std::size_t max_b = two_sms_m1 / static_cast<std::size_t>(w - 1);
+    const std::size_t max_m = max_b / static_cast<std::size_t>(n_tiles);
+    if (max_m == 0u) continue;
+    const int r_cand = static_cast<int>(
+        std::min<std::size_t>(static_cast<std::size_t>(max_rows), max_m * static_cast<std::size_t>(k_bm)));
+    const int sk = pick_skinny_split_k(r_cand, cols, out_cols, sms);
+    if (sk > 1) {
+      max_elems = std::max(max_elems, static_cast<std::size_t>(sk) * static_cast<std::size_t>(r_cand));
+    }
+  }
+  return max_elems * out_stride * sizeof(float);
 }
 
 void rms_norm_skinny_proj_bf16_to_f32(const __nv_bfloat16* x, const float* weight, const float* bias, float* out,
@@ -1786,7 +1776,15 @@ void mhc_pre_rms_norm(const __nv_bfloat16* s, const float* h_logits, const float
   TELA_CHECK(std::isfinite(eps) && eps > 0.0f, "magi2::ops::mhc_pre_rms_norm: invalid eps");
   const std::size_t s_bytes = std::size_t(tokens) * std::size_t(k_streams) * std::size_t(width) * sizeof(__nv_bfloat16);
   const std::size_t inp_bytes = std::size_t(tokens) * std::size_t(width) * sizeof(__nv_bfloat16);
-  TELA_CHECK(!overlaps(inp, inp_bytes, s, s_bytes), "magi2::ops::mhc_pre_rms_norm: inp overlaps s");
+  const std::size_t logits_bytes = std::size_t(tokens) * 24u * sizeof(float);
+  const std::size_t hp_bytes = std::size_t(tokens) * 4u * sizeof(__nv_bfloat16);
+  const std::size_t hr_bytes = std::size_t(tokens) * 16u * sizeof(__nv_bfloat16);
+  const std::size_t pn_bytes = std::size_t(width) * sizeof(float);
+  TELA_CHECK(!overlaps(inp, inp_bytes, s, s_bytes) && !overlaps(inp, inp_bytes, h_logits, logits_bytes) &&
+                 !overlaps(inp, inp_bytes, pre_norm, pn_bytes) &&
+                 !overlaps(h_post, hp_bytes, h_logits, logits_bytes) &&
+                 !overlaps(h_res, hr_bytes, h_logits, logits_bytes),
+             "magi2::ops::mhc_pre_rms_norm: buffer overlap");
 
   const bool fast_vec = (width & 7) == 0 && width <= 8192 && is_aligned16(s) && is_aligned16(inp) &&
                         is_aligned16(pre_norm);

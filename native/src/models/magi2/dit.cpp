@@ -214,6 +214,7 @@ struct MhcPreSpec {
   const float* pre_norm = nullptr;
   const float* linear_g = nullptr;
   float* g_logits = nullptr;
+  // Safe aliasing with inp: each chunk runs mhc_post (reads) before mhc_pre (writes inp).
   const __nv_bfloat16* post_branch_in = nullptr;
   int m_attn = 1;
   int pre_norm_modalities = 1;
@@ -223,21 +224,24 @@ struct MhcPreSpec {
   tela::magi2::ops::CacheHint cache_x = tela::magi2::ops::CacheHint::stream;
 };
 
-int pick_mhc_l2_chunk(int total_rows, int mhc_dim, std::size_t l2_bytes, int fallback_chunk,
-                      tela::magi2::ops::CacheHint& out_hint) noexcept {
-  out_hint = tela::magi2::ops::CacheHint::stream;
-  if (total_rows <= 0) return 0;
+struct MhcChunk {
+  int rows = 0;
+  tela::magi2::ops::CacheHint cache_x = tela::magi2::ops::CacheHint::stream;
+};
+
+MhcChunk pick_mhc_l2_chunk(int total_rows, int mhc_dim, std::size_t l2_bytes) noexcept {
+  if (total_rows <= 0) return {};
   constexpr int k_mhc_max_chunk = 65536;
   const std::size_t row_bytes = static_cast<std::size_t>(mhc_dim) * sizeof(__nv_bfloat16);
-  if (l2_bytes >= (std::size_t{16} << 20) && row_bytes > 0) {
+  if (row_bytes > 0u) {
     const std::size_t budget = (l2_bytes * 5u) / 6u;
-    const int aligned = static_cast<int>((budget / row_bytes) & ~std::size_t{63});
-    if (aligned >= 256) {
-      out_hint = tela::magi2::ops::CacheHint::l2;
-      return std::min(total_rows, std::min(aligned, 4096));
+    const std::size_t aligned_u = (budget / row_bytes) & ~std::size_t{63};
+    if (aligned_u >= 256u) {
+      const int clamped = static_cast<int>(std::min<std::size_t>(aligned_u, 4096u));
+      return {std::min(total_rows, clamped), tela::magi2::ops::CacheHint::l2};
     }
   }
-  return std::min(total_rows, std::max(fallback_chunk, k_mhc_max_chunk));
+  return {std::min(total_rows, k_mhc_max_chunk), tela::magi2::ops::CacheHint::stream};
 }
 
 void run_mhc_pre_chunked(nn::Ctx& c, __nv_bfloat16* s_cur, std::array<int, 3> sizes, int s, int hidden, int mhc_dim,
@@ -1262,8 +1266,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
     PiecePin attn_lease = acquire_piece(weights_, ring, lp.attn_piece, measuring);
     const LayerAttnWeights aw =
         weights_.bind_layer_attn(l, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : attn_lease.ptr);
-    tela::magi2::ops::CacheHint mhc_cache_hint = tela::magi2::ops::CacheHint::stream;
-    const int mhc_chunk = pick_mhc_l2_chunk(eff_s, mhc_dim, profile_.facts.l2, token_chunk, mhc_cache_hint);
+    const MhcChunk mhc_chunk = pick_mhc_l2_chunk(eff_s, mhc_dim, profile_.facts.l2);
 
     {
       const auto layer_scope = c.scope();
@@ -1285,9 +1288,9 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                                 .m_attn = m_attn,
                                 .pre_norm_modalities = m_attn,
                                 .q_heads = cfg.q_heads,
-                                .mhc_chunk = mhc_chunk,
+                                .mhc_chunk = mhc_chunk.rows,
                                 .sms = profile_.facts.sms,
-                                .cache_x = mhc_cache_hint,
+                                .cache_x = mhc_chunk.cache_x,
                             },
                             stream);
         if (!measuring && cap_active) hessian_capture_->record_qkv(l, x_buf.data, eff_s, 0, eff_sizes, stream);
@@ -1436,9 +1439,9 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                               .post_branch_in = x_buf.data,
                               .m_attn = m_attn,
                               .pre_norm_modalities = 3,
-                              .mhc_chunk = mhc_chunk,
+                              .mhc_chunk = mhc_chunk.rows,
                               .sms = profile_.facts.sms,
-                              .cache_x = mhc_cache_hint,
+                              .cache_x = mhc_chunk.cache_x,
                           },
                           stream);
 

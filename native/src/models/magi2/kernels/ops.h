@@ -10,7 +10,7 @@ namespace tela::magi2::ops {
 
 enum class CacheHint : std::uint8_t { stream, l2 };
 
-std::size_t skinny_proj_workspace_bytes(int rows, int cols, int out_cols, int sms, bool rms_norm) noexcept;
+std::size_t skinny_proj_workspace_bytes(int max_rows, int cols, int out_cols, int sms, bool rms_norm) noexcept;
 
 void rms_norm_skinny_proj_bf16_to_f32(const __nv_bfloat16* x, const float* weight, const float* bias, float* out,
                                       int rows, int cols, int out_cols, float eps, cudaStream_t stream,
