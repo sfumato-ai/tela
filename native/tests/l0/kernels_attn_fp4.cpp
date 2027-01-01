@@ -35,34 +35,6 @@ struct Rng {
   }
 };
 
-void make_realistic_qkv(int heads, int rows, std::vector<__nv_bfloat16>& q, std::vector<__nv_bfloat16>& k,
-                        std::vector<__nv_bfloat16>& v, Rng& rng) {
-  const std::size_t n = std::size_t(heads) * rows * attn::head_dim;
-  q.resize(n);
-  k.resize(n);
-  v.resize(n);
-  for (int h = 0; h < heads; ++h) {
-    float k_bias[attn::head_dim], v_bias[attn::head_dim], ch_gain[attn::head_dim];
-    for (int d = 0; d < attn::head_dim; ++d) {
-      k_bias[d] = (d % 17 == 0) ? (3.5f * rng.gauss()) : (0.6f * rng.gauss());
-      v_bias[d] = (d % 13 == 0) ? (2.5f * rng.gauss()) : (0.4f * rng.gauss());
-      ch_gain[d] = (d % 29 == 0) ? 3.0f : 1.0f;
-    }
-    for (int r = 0; r < rows; ++r) {
-      const float cluster = float((r / 32) % 8) * 0.25f;
-      for (int d = 0; d < attn::head_dim; ++d) {
-        const std::size_t idx = (std::size_t(h) * rows + r) * attn::head_dim + d;
-        const float qv = (rng.gauss() + ((d < 16) ? cluster : 0.f)) * ch_gain[d] * 1.1f;
-        const float kv = (rng.gauss() + ((d < 16) ? cluster : 0.f)) * ch_gain[d] * 1.1f + k_bias[d];
-        const float vv = rng.gauss() * (d % 19 == 0 ? 2.2f : 0.8f) + v_bias[d];
-        q[idx] = __float2bfloat16(qv);
-        k[idx] = __float2bfloat16(kv);
-        v[idx] = __float2bfloat16(vv);
-      }
-    }
-  }
-}
-
 void make_realistic_qkv_gqa(int heads, int kv_heads, int rows, std::vector<__nv_bfloat16>& q,
                             std::vector<__nv_bfloat16>& k, std::vector<__nv_bfloat16>& v, Rng& rng) {
   q.resize(std::size_t(heads) * rows * attn::head_dim);
@@ -98,6 +70,30 @@ void make_realistic_qkv_gqa(int heads, int kv_heads, int rows, std::vector<__nv_
       }
     }
   }
+}
+
+void make_realistic_qkv(int heads, int rows, std::vector<__nv_bfloat16>& q, std::vector<__nv_bfloat16>& k,
+                        std::vector<__nv_bfloat16>& v, Rng& rng) {
+  make_realistic_qkv_gqa(heads, heads, rows, q, k, v, rng);
+}
+
+std::vector<__nv_bfloat16> to_row_major(const std::vector<__nv_bfloat16>& hmaj, int heads, int rows) {
+  std::vector<__nv_bfloat16> rmaj(hmaj.size());
+  for (int h = 0; h < heads; ++h)
+    for (int r = 0; r < rows; ++r)
+      std::memcpy(&rmaj[(std::size_t(r) * heads + h) * attn::head_dim],
+                  &hmaj[(std::size_t(h) * rows + r) * attn::head_dim], attn::head_dim * sizeof(__nv_bfloat16));
+  return rmaj;
+}
+
+std::vector<float> make_test_sinks(int heads, int rows) {
+  std::vector<float> sinks(heads);
+  const float lse_est = std::log(float(rows));
+  for (int h = 0; h < heads; ++h) {
+    // Span weak, active-near-LSE, and dominant sinks across the heads.
+    sinks[h] = (h % 8 == 0) ? -12.0f : (lse_est - 2.0f + 0.12f * float(h % 24));
+  }
+  return sinks;
 }
 
 using test_gpu::DeviceBuf;
@@ -247,16 +243,9 @@ void test_spark_accuracy(int heads, int rows, int video_tokens) {
   Rng rng;
   std::vector<__nv_bfloat16> hq, hk, hv;
   make_realistic_qkv(heads, rows, hq, hk, hv, rng);
-  std::vector<__nv_bfloat16> rq(hq.size()), rk(hk.size()), rv(hv.size());
-  for (int h = 0; h < heads; ++h)
-    for (int r = 0; r < rows; ++r) {
-      std::memcpy(&rq[(std::size_t(r) * heads + h) * attn::head_dim],
-                  &hq[(std::size_t(h) * rows + r) * attn::head_dim], attn::head_dim * 2);
-      std::memcpy(&rk[(std::size_t(r) * heads + h) * attn::head_dim],
-                  &hk[(std::size_t(h) * rows + r) * attn::head_dim], attn::head_dim * 2);
-      std::memcpy(&rv[(std::size_t(r) * heads + h) * attn::head_dim],
-                  &hv[(std::size_t(h) * rows + r) * attn::head_dim], attn::head_dim * 2);
-    }
+  const auto rq = to_row_major(hq, heads, rows);
+  const auto rk = to_row_major(hk, heads, rows);
+  const auto rv = to_row_major(hv, heads, rows);
 
   const DeviceBuf<__nv_bfloat16> dq(rq), dk(rk), dv(rv);
   std::vector<std::int32_t> hperm(std::size_t(heads) * video_tokens);
@@ -319,30 +308,15 @@ void test_dense_gqa_sinks_accuracy(const gpu::Facts& facts, int heads, int kv_he
   Rng rng;
   std::vector<__nv_bfloat16> hq, hk, hv;
   make_realistic_qkv_gqa(heads, kv_heads, rows, hq, hk, hv, rng);
-  std::vector<float> hsinks(heads);
-  const float lse_est = std::log(float(rows));
-  for (int h = 0; h < heads; ++h) {
-    // Span weak, active-near-LSE, and dominant sinks across the 64 heads.
-    hsinks[h] = (h % 8 == 0) ? -12.0f : (lse_est - 2.0f + 0.12f * float(h % 24));
-  }
+  const std::vector<float> hsinks = make_test_sinks(heads, rows);
   const int check_rows = std::min(rows, 64);
   std::vector<int> q_rows(check_rows);
   for (int qi = 0; qi < check_rows; ++qi) q_rows[qi] = (qi * rows) / check_rows;
   const std::vector<double> oracle = cpu_oracle_rows(heads, kv_heads, rows, hq, hk, hv, q_rows, &hsinks);
 
-  // Row-major [rows, heads, 128] / [rows, kv_heads, 128] matching MAGI-2 attn::attend layout.
-  std::vector<__nv_bfloat16> rq(hq.size()), rk(hk.size()), rv(hv.size());
-  for (int h = 0; h < heads; ++h)
-    for (int r = 0; r < rows; ++r)
-      std::memcpy(&rq[(std::size_t(r) * heads + h) * attn::head_dim],
-                  &hq[(std::size_t(h) * rows + r) * attn::head_dim], attn::head_dim * 2);
-  for (int kh = 0; kh < kv_heads; ++kh)
-    for (int r = 0; r < rows; ++r) {
-      std::memcpy(&rk[(std::size_t(r) * kv_heads + kh) * attn::head_dim],
-                  &hk[(std::size_t(kh) * rows + r) * attn::head_dim], attn::head_dim * 2);
-      std::memcpy(&rv[(std::size_t(r) * kv_heads + kh) * attn::head_dim],
-                  &hv[(std::size_t(kh) * rows + r) * attn::head_dim], attn::head_dim * 2);
-    }
+  const auto rq = to_row_major(hq, heads, rows);
+  const auto rk = to_row_major(hk, kv_heads, rows);
+  const auto rv = to_row_major(hv, kv_heads, rows);
 
   const DeviceBuf<__nv_bfloat16> dq(rq), dk(rk), dv(rv);
   const DeviceBuf<float> dsinks(hsinks);
@@ -392,6 +366,12 @@ void test_dense_gqa_sinks_accuracy(const gpu::Facts& facts, int heads, int kv_he
       require(test_gpu::count_diff_bytes(out_alt.data(), out_full.data(), out_full.size() * 2) == 0,
               "fp4 dense GQA+sinks shape determinism mismatch");
     }
+    const std::string err_cv = check::error_of([&] {
+      attn::run_dense_fp4_120a(src, nullptr, rows, heads, ops, attn::Shape{12, 3}, attn::Fp4PvMode::fp4, dout.ptr,
+                               nullptr, 0, rows, true, kv_heads, dsinks.ptr);
+    });
+    require(err_cv.find("center_v") != std::string::npos,
+            "run_dense_fp4_120a must reject center_v=true with sinks != nullptr fail-closed");
   }
   {
     attn::Args args{};
@@ -436,23 +416,10 @@ void test_spark_gqa_sinks_accuracy(int heads, int kv_heads, int rows, int video_
   Rng rng;
   std::vector<__nv_bfloat16> hq, hk, hv;
   make_realistic_qkv_gqa(heads, kv_heads, rows, hq, hk, hv, rng);
-  std::vector<float> hsinks(heads);
-  const float lse_est = std::log(float(rows));
-  for (int h = 0; h < heads; ++h) {
-    hsinks[h] = (h % 8 == 0) ? -12.0f : (lse_est - 2.0f + 0.12f * float(h % 24));
-  }
-  std::vector<__nv_bfloat16> rq(hq.size()), rk(hk.size()), rv(hv.size());
-  for (int h = 0; h < heads; ++h)
-    for (int r = 0; r < rows; ++r)
-      std::memcpy(&rq[(std::size_t(r) * heads + h) * attn::head_dim],
-                  &hq[(std::size_t(h) * rows + r) * attn::head_dim], attn::head_dim * 2);
-  for (int kh = 0; kh < kv_heads; ++kh)
-    for (int r = 0; r < rows; ++r) {
-      std::memcpy(&rk[(std::size_t(r) * kv_heads + kh) * attn::head_dim],
-                  &hk[(std::size_t(kh) * rows + r) * attn::head_dim], attn::head_dim * 2);
-      std::memcpy(&rv[(std::size_t(r) * kv_heads + kh) * attn::head_dim],
-                  &hv[(std::size_t(kh) * rows + r) * attn::head_dim], attn::head_dim * 2);
-    }
+  const std::vector<float> hsinks = make_test_sinks(heads, rows);
+  const auto rq = to_row_major(hq, heads, rows);
+  const auto rk = to_row_major(hk, kv_heads, rows);
+  const auto rv = to_row_major(hv, kv_heads, rows);
 
   const DeviceBuf<__nv_bfloat16> dq(rq), dk(rk), dv(rv);
   const DeviceBuf<float> dsinks(hsinks);

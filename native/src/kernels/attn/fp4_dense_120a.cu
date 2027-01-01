@@ -892,7 +892,9 @@ template <Fp4PvMode PvMode, int Warps, int Stages>
 void launch_fp4(Fp4Params p, cudaStream_t stream) {
   constexpr int bytes = fp4_smem_bytes<PvMode, Warps, Stages>;
   configure_smem<attend_dense_fp4_kernel<PvMode, Warps, Stages>, true>(bytes);
-  p.q_blocks = div_up(p.rows, Warps * 16);
+  const int active_rows =
+      (p.order == nullptr && p.ops.q == nullptr && p.src.queries > 0 && p.src.queries < p.rows) ? p.src.queries : p.rows;
+  p.q_blocks = div_up(active_rows, Warps * 16);
   p.total_tiles = p.q_blocks * p.heads;
   p.q_blocks_div = tela::kernels::FastDiv::make(std::uint32_t(p.q_blocks));
   if (p.total_tiles <= 0) return;
@@ -1059,6 +1061,8 @@ void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, 
   const int eff_kv_heads = kv_heads > 0 ? kv_heads : heads;
   if (eff_kv_heads <= 0 || (heads % eff_kv_heads) != 0)
     throw std::runtime_error("fp4 dense attention: heads must be divisible by kv_heads");
+  if (center_v && sinks != nullptr)
+    throw std::runtime_error("fp4 dense attention: center_v must be false when sinks != nullptr");
   const Fp4Params params{src,
                          order,
                          ops,
@@ -1071,7 +1075,7 @@ void run_dense_fp4_120a(const Source& src, const std::int32_t* order, int rows, 
                          out,
                          sinks,
                          k_pv_tau,
-                         center_v && (sinks == nullptr),
+                         center_v,
                          nullptr,
                          0,
                          0,

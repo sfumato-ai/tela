@@ -850,7 +850,7 @@ void run_dense_kernel(DenseKernel kernel, const Source& src, const std::int32_t*
       return dispatch<PvInt8>(make_params(PvInt8::pv_tau), shape, false, stream);
     case DenseKernel::fp4_120a:
       return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream, eff_out_heads,
-                                eff_kv, center_v && (sinks == nullptr), eff_kv_heads, sinks);
+                                eff_kv, center_v, eff_kv_heads, sinks);
   }
 }
 
