@@ -682,7 +682,15 @@ inline std::filesystem::path default_spill_dir() {
   return default_cache_dir() / "spill";
 }
 
-inline std::size_t default_vram_budget_bytes() { return byte_env("TELA_VRAM_BUDGET"); }
+inline BudgetSpec default_vram_budget_spec() {
+  const std::string low = ascii_lower(trim(os::env_var("TELA_VRAM_BUDGET")));
+  if (low.empty() || low == "auto" || low == "off" || low == "none") return {BudgetMode::auto_, 0};
+  if (low == "0") return {BudgetMode::zero, 0};
+  const std::size_t bytes = byte_env("TELA_VRAM_BUDGET");
+  return bytes > 0 ? BudgetSpec{BudgetMode::capped, bytes} : BudgetSpec{BudgetMode::auto_, 0};
+}
+
+inline std::size_t default_vram_budget_bytes() { return default_vram_budget_spec().bytes; }
 
 inline std::size_t default_ram_budget_bytes() { return os::host_ram_env_bytes(); }
 

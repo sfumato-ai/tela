@@ -2635,8 +2635,20 @@ int main(int argc, char** argv) {
         engine::apply_env_defaults(cli_override);
         require(cli_override.vram_budget_bytes == 0 && cli_override.ram_budget_bytes == 0 &&
                     cli_override.has_explicit_ram_budget && cli_override.gpu_limit == 100 &&
+                    cli_override.vram_budget_mode == tela::parse::BudgetMode::auto_ &&
                     !cli_override.is_preload_codecs,
                 "explicit auto/off CLI options beat env vars");
+
+        tela::os::set_env("TELA_VRAM_BUDGET", "0");
+        engine::Options env_zero = parse_eng({});
+        engine::apply_env_defaults(env_zero);
+        const model::Options h3_env_zero = model::parse(env_zero);
+        const model::Options h3_auto = model::parse(cli_override);
+        require(h3_env_zero.vram_budget_mode == tela::parse::BudgetMode::zero &&
+                    h3_auto.vram_budget_mode == tela::parse::BudgetMode::auto_ &&
+                    model::needs_weight_reload(true, h3_env_zero, h3_auto, {}, {}, {}, {}),
+                "H3 handoff preserves BudgetMode::zero from TELA_VRAM_BUDGET=0 and triggers reload on mode change");
+        tela::os::unset_env("TELA_VRAM_BUDGET");
         tela::os::unset_env("TELA_RAM_BUDGET");
         tela::os::unset_env("TELA_SPILL_DIR");
 

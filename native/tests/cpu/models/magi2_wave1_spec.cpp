@@ -417,6 +417,47 @@ void test_magi2_vram_and_ram_budget_resolution() {
                        opts_zov.vram_budget_bytes == 0u,
                    "CLI --vram-budget 0 must override TELA_VRAM_BUDGET to stream-only");
   }
+  {
+    const test::ScopedEnv env_zero("TELA_VRAM_BUDGET", "0");
+    const std::array<std::string_view, 0> empty{};
+    const engine::Options opts_ez = engine::parse_with_auto_preset(empty, {}, false);
+    check::require(!opts_ez.has_explicit_vram_budget && opts_ez.vram_budget_bytes == 0u &&
+                       opts_ez.vram_budget_mode == parse::BudgetMode::zero && !opts_ez.allow_resident_weights(),
+                   "TELA_VRAM_BUDGET=0 must select stream-only mode (BudgetMode::zero)");
+
+    const std::array<std::string_view, 1> cli_auto = {"vram-budget=auto"};
+    const engine::Options opts_ca = engine::parse_with_auto_preset(cli_auto, {}, false);
+    check::require(opts_ca.has_explicit_vram_budget && opts_ca.vram_budget_mode == parse::BudgetMode::auto_ &&
+                       opts_ca.allow_resident_weights(),
+                   "CLI --vram-budget auto must override TELA_VRAM_BUDGET=0 back to auto");
+
+    for (const char* env_tok : {"auto", "off", "none"}) {
+      const test::ScopedEnv env_a("TELA_VRAM_BUDGET", env_tok);
+      const engine::Options opts_ea = engine::parse_with_auto_preset(empty, {}, false);
+      check::require(opts_ea.vram_budget_mode == parse::BudgetMode::auto_ && opts_ea.allow_resident_weights() &&
+                         opts_ea.vram_budget_bytes == 0u,
+                     "TELA_VRAM_BUDGET=auto/off/none must stay auto (allow_resident_weights=true)");
+    }
+  }
+  {
+    const test::ScopedEnv clr_v("TELA_VRAM_BUDGET", nullptr);
+    const std::array<std::string_view, 1> s_zero = {"vram-budget=0"};
+    const std::array<std::string_view, 1> s_auto = {"vram-budget=auto"};
+    const std::array<std::string_view, 1> s_reset = {"reset=on"};
+    engine::Options cur = engine::parse_with_auto_preset(s_zero, {}, false);
+    check::require(cur.vram_budget_mode == parse::BudgetMode::zero && !cur.allow_resident_weights(),
+                   "incremental step 1: vram-budget=0");
+    cur = engine::parse_with_auto_preset(s_auto, cur, false);
+    check::require(cur.vram_budget_mode == parse::BudgetMode::auto_ && cur.allow_resident_weights(),
+                   "incremental step 2: vram-budget=auto");
+    cur = engine::parse_with_auto_preset(s_zero, cur, false);
+    check::require(cur.vram_budget_mode == parse::BudgetMode::zero && !cur.allow_resident_weights(),
+                   "incremental step 3: vram-budget=0");
+    cur = engine::parse_with_auto_preset(s_reset, cur, false);
+    check::require(!cur.has_explicit_vram_budget && cur.vram_budget_mode == parse::BudgetMode::auto_ &&
+                       cur.allow_resident_weights(),
+                   "incremental step 4: reset=on clears vram_budget_mode to auto");
+  }
   std::printf("PASS magi2_wave1_spec: VRAM/RAM budget auto + explicit + env defaults ok\n");
 }
 

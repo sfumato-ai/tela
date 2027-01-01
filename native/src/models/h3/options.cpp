@@ -938,7 +938,10 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   opts.has_reset = common.has_reset;
   if (!common.checkpoint.empty()) opts.checkpoint = common.checkpoint;
   if (!common.has_explicit_models && !common.models.empty()) opts.models = common.models;
-  if (!common.has_explicit_vram_budget && common.vram_budget_bytes != 0) opts.vram_budget_bytes = common.vram_budget_bytes;
+  if (!common.has_explicit_vram_budget) {
+    opts.vram_budget_bytes = common.vram_budget_bytes;
+    opts.vram_budget_mode = common.vram_budget_mode;
+  }
   if (!common.has_explicit_ram_budget && common.ram_budget_bytes != 0) opts.ram_budget_bytes = common.ram_budget_bytes;
   if (!common.has_explicit_spill_dir && !common.spill_dir.empty()) opts.spill_dir = common.spill_dir;
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;

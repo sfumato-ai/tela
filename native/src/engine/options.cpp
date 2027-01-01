@@ -664,8 +664,9 @@ std::string preset_label(const Options& opts) {
 void apply_env_defaults(Options& opts) {
   if (!opts.has_explicit_models) opts.models = parse::resolve_models_dir();
   if (!opts.has_explicit_vram_budget) {
-    opts.vram_budget_bytes = parse::default_vram_budget_bytes();
-    opts.vram_budget_mode = opts.vram_budget_bytes > 0 ? parse::BudgetMode::capped : parse::BudgetMode::auto_;
+    const parse::BudgetSpec spec = parse::default_vram_budget_spec();
+    opts.vram_budget_bytes = spec.bytes;
+    opts.vram_budget_mode = spec.mode;
   }
   if (!opts.has_explicit_ram_budget) opts.ram_budget_bytes = parse::default_ram_budget_bytes();
   if (!opts.has_explicit_spill_dir) opts.spill_dir = parse::default_spill_dir();
