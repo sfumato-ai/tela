@@ -31,6 +31,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -100,6 +101,31 @@ std::array<int, 3> resolve_spark_grid(std::array<int, 3> video_grid, int sparse_
     return video_grid;
   }
   return {1, 1, sparse_rows};
+}
+
+struct SparkPermLayout {
+  std::size_t q_bytes = 0;
+  std::size_t k_bytes = 0;
+  std::size_t k_off = 0;
+  std::size_t s_off = 0;
+  std::size_t s_bytes = 0;
+  std::size_t total_bytes = 0;
+  bool has_samples = false;
+};
+
+SparkPermLayout spark_perm_layout(int q_heads, int kv_heads, int rows) {
+  SparkPermLayout out{};
+  if (rows <= 0) return out;
+  const std::size_t q_elems = checked::mul(static_cast<std::size_t>(q_heads), static_cast<std::size_t>(rows));
+  const std::size_t k_elems = checked::mul(static_cast<std::size_t>(kv_heads), static_cast<std::size_t>(rows));
+  out.q_bytes = checked::mul(q_elems, sizeof(std::int32_t));
+  out.k_bytes = checked::mul(k_elems, sizeof(std::int32_t));
+  out.k_off = checked::round_up(out.q_bytes, k_align);
+  out.s_off = checked::add(out.k_off, checked::round_up(out.k_bytes, k_align));
+  out.has_samples = (rows >= attn::k_spark_min_sparse_rows);
+  out.s_bytes = out.has_samples ? checked::mul(static_cast<std::size_t>(rows / attn::tile), sizeof(std::int32_t)) : 0u;
+  out.total_bytes = out.has_samples ? checked::add(out.s_off, checked::round_up(out.s_bytes, k_align)) : out.s_off;
+  return out;
 }
 
 std::optional<attn::Path> resolve_spark_path(const attn::Device& dev, attn::Path preferred, int valid, int q_heads,
@@ -420,42 +446,33 @@ void Dit::ensure_spark_perm(int sparse_rows, std::array<int, 3> video_grid, cuda
   if (spark_perm_rows_ == sparse_rows && spark_perm_grid_ == eff_grid && spark_perm_arena_.capacity() > 0) return;
   clear_graph();
   const int q_heads = weights_.config().q_heads;
-  const int kv_heads = weights_.config().kv_heads;
-  const std::size_t q_elems = checked::mul(static_cast<std::size_t>(q_heads), static_cast<std::size_t>(sparse_rows));
-  const std::size_t k_elems = checked::mul(static_cast<std::size_t>(kv_heads), static_cast<std::size_t>(sparse_rows));
-  const std::size_t q_bytes = checked::mul(q_elems, sizeof(std::int32_t));
-  const std::size_t k_bytes = checked::mul(k_elems, sizeof(std::int32_t));
-  const bool need_samples = (sparse_rows >= attn::k_spark_min_sparse_rows);
-  const std::size_t k_off = checked::round_up(q_bytes, k_align);
-  const std::size_t s_off = checked::add(k_off, checked::round_up(k_bytes, k_align));
-  std::size_t total = s_off;
-  std::vector<std::int32_t> samples;
-  if (need_samples) {
-    samples = attn::hilbert_samples(eff_grid);
-    const std::size_t s_bytes = checked::mul(samples.size(), sizeof(std::int32_t));
-    total = checked::add(s_off, checked::round_up(s_bytes, k_align));
-  }
+  const SparkPermLayout layout = spark_perm_layout(q_heads, weights_.config().kv_heads, sparse_rows);
   const gpu::DeviceGuard dg(device_);
-  if (spark_perm_arena_.capacity() < total) {
-    spark_perm_arena_.resize(total);
+  if (spark_perm_arena_.capacity() < layout.total_bytes) {
+    spark_perm_arena_.resize(layout.total_bytes);
   }
-  if (need_samples) {
-    const std::size_t s_bytes = samples.size() * sizeof(std::int32_t);
-    CUDA_CHECK(cudaMemcpyAsync(spark_perm_arena_.at(s_off), samples.data(), s_bytes, cudaMemcpyHostToDevice, stream));
+  if (layout.has_samples) {
+    const std::vector<std::int32_t> samples = attn::hilbert_samples(eff_grid);
+    TELA_CHECK(samples.size() * sizeof(std::int32_t) == layout.s_bytes, "magi2 dit: spark sample count mismatch");
+    CUDA_CHECK(cudaMemcpyAsync(spark_perm_arena_.at(layout.s_off), samples.data(), layout.s_bytes,
+                               cudaMemcpyHostToDevice, stream));
   } else {
+    const std::size_t q_elems = layout.q_bytes / sizeof(std::int32_t);
     std::vector<std::int32_t> host_perm(q_elems);
     for (int h = 0; h < q_heads; ++h) {
       std::int32_t* dst = host_perm.data() + static_cast<std::size_t>(h) * static_cast<std::size_t>(sparse_rows);
       for (int t = 0; t < sparse_rows; ++t) dst[t] = t;
     }
-    CUDA_CHECK(cudaMemcpyAsync(spark_perm_arena_.at(0), host_perm.data(), q_bytes, cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(spark_perm_arena_.at(k_off), host_perm.data(), k_bytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(
+        cudaMemcpyAsync(spark_perm_arena_.at(0), host_perm.data(), layout.q_bytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(spark_perm_arena_.at(layout.k_off), host_perm.data(), layout.k_bytes,
+                               cudaMemcpyHostToDevice, stream));
   }
   gpu::sync_setup(stream);
   spark_perm_rows_ = sparse_rows;
   spark_perm_grid_ = eff_grid;
-  spark_key_perm_off_ = k_off;
-  spark_samples_off_ = need_samples ? s_off : 0u;
+  spark_key_perm_off_ = layout.k_off;
+  spark_samples_off_ = layout.has_samples ? layout.s_off : 0u;
 }
 
 void Dit::ensure_active_perm(int active_rows, cudaStream_t stream) {
@@ -760,19 +777,8 @@ std::size_t Dit::planned_perm_bytes(int total_rows, bool spark_enabled, bool reu
   if ((!loaded_ && !has_layout_) || total_rows <= 0) return 0u;
   std::size_t total = 0u;
   if (spark_enabled) {
-    const std::size_t q_b =
-        checked::mul(checked::mul(static_cast<std::size_t>(weights_.config().q_heads),
-                                  static_cast<std::size_t>(total_rows)),
-                     sizeof(std::int32_t));
-    const std::size_t k_b =
-        checked::mul(checked::mul(static_cast<std::size_t>(weights_.config().kv_heads),
-                                  static_cast<std::size_t>(total_rows)),
-                     sizeof(std::int32_t));
-    const std::size_t s_b =
-        checked::mul(static_cast<std::size_t>(total_rows / attn::tile), sizeof(std::int32_t));
-    total = checked::add(total, checked::round_up(q_b, k_align));
-    total = checked::add(total, checked::round_up(k_b, k_align));
-    if (s_b > 0u) total = checked::add(total, checked::round_up(s_b, k_align));
+    total = checked::add(
+        total, spark_perm_layout(weights_.config().q_heads, weights_.config().kv_heads, total_rows).total_bytes);
   }
   if (reuse_active) {
     const std::size_t active_b = checked::mul(static_cast<std::size_t>(total_rows), sizeof(std::int32_t));
@@ -1283,13 +1289,16 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                   ? resolve_spark_path(attn_dev_, spark_path_, valid, cfg.q_heads, cfg.kv_heads, true)
                   : std::nullopt;
           const int sparse = active_spark.has_value() ? spark_sparse_rows(valid, in.sizes, in.main_video_rows) : 0;
+          const int rb_rows = measuring ? valid : sparse;
           const bool run_reblock = active_spark.has_value() && sparse >= attn::k_spark_min_sparse_rows;
           const std::size_t aws_b =
               (valid <= 0)
                   ? 0u
                   : (active_spark.has_value()
                          ? std::max(attn::spark_bytes(valid, cfg.q_heads, cfg.kv_heads),
-                                    run_reblock ? attn::reblock_bytes(sparse, cfg.kv_heads) : std::size_t{0})
+                                    rb_rows >= attn::k_spark_min_sparse_rows
+                                        ? attn::reblock_bytes(rb_rows, cfg.kv_heads)
+                                        : std::size_t{0})
                          : attn::workspace_bytes(attn_path_, valid, cfg.q_heads, valid, cfg.kv_heads));
           const nn::Workspace aws = c.alloc_ws(aws_b);
           if (!measuring) {

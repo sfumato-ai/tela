@@ -1110,6 +1110,13 @@ void test_gqa_spark_reblock(Rng& rng, cudaStream_t stream) {
                attn::reblock(dummy_src, ok_gqa, nullptr, dummy_ws.get(), dummy_qp.get(), dummy_qp.get(), stream);
              }).empty(),
             "reblock must reject aliased query_perm and key_perm in GQA mode");
+    auto dummy_k8 = DeviceArray<std::int8_t>::zeroed(256);
+    auto dummy_ks = DeviceArray<float>::zeroed(64);
+    require(!error_of([&] {
+               attn::reblock_chunked(dummy_qkv.get(), dummy_k8.get(), dummy_ks.get(), ok_gqa, dummy_ws.get(),
+                                     dummy_kp.get(), stream);
+             }).empty(),
+            "reblock_chunked must reject q_heads != heads");
   }
 
   // Build shuffled 16-cluster video keys/values + aligned queries so identity tiles mix all 16 clusters
@@ -1254,6 +1261,18 @@ void test_gqa_spark_reblock(Rng& rng, cudaStream_t stream) {
   // 4. Bit-exact CUDA Graph capture parity for reblock + attend combined.
   verify_graph_capture_parity(stream, run_reblocked_spark, out_d, [&] { out_d.poison_nan(stream); });
   std::printf("graph capture parity (GQA reblock + Spark attend): bit-exact PASS\n");
+
+  // 4b. Non-null permuted domain.rows in GQA mode produces valid bijection + GQA expansion.
+  {
+    const std::vector<std::int32_t> perm_rows_h = make_permuted_rows(rng, 1, k_sparse);
+    const DeviceArray<std::int32_t> perm_rows_d(perm_rows_h);
+    attn::Domain dom_rows = domain;
+    dom_rows.rows = perm_rows_d.get();
+    attn::reblock(rb_src, dom_rows, nullptr, ws_d.get(), reblock_q_d.get(), reblock_k_d.get(), stream);
+    gpu::sync_download(stream);
+    verify_gqa_perm_bijection(reblock_k_d.download(), reblock_q_d.download(), k_heads, k_kv_heads, k_sparse, true,
+                              "gqa_reblock_nonnull_rows");
+  }
 
   // 5. Non-multiple-of-64 sparse_rows (rest > 0 aside path) + NaN-input safety (split_record OOB guard).
   {
