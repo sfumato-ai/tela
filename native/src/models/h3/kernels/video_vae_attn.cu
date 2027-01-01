@@ -546,8 +546,6 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
           o_f[nt][3] *= alpha1;
         }
       }
-      const float tile_w0 = up0 ? 1.f : ptx::ex2(top[0] - m[0]);
-      const float tile_w1 = up1 ? 1.f : ptx::ex2(top[1] - m[1]);
       const float ref0 = kU8Shift - top[0], ref1 = kU8Shift - top[1];
       std::uint32_t a[2][4];
       unsigned sum0 = 0u, sum1 = 0u;
@@ -565,6 +563,8 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
         sum0 = __dp4a(a[kk][0], 0x01010101u, __dp4a(a[kk][2], 0x01010101u, sum0));
         sum1 = __dp4a(a[kk][1], 0x01010101u, __dp4a(a[kk][3], 0x01010101u, sum1));
       }
+      const float tile_w0 = ptx::ex2((kU8Shift - m[0]) - ref0);
+      const float tile_w1 = ptx::ex2((kU8Shift - m[1]) - ref1);
       l[0] = fmaf(float(sum0), tile_w0, l[0]);
       l[1] = fmaf(float(sum1), tile_w1, l[1]);
 
@@ -614,9 +614,10 @@ attend_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2* __r
   const float inv_l1 = l[1] > 0.f ? (1.f / l[1]) : 0.f;
   tela::kernels::pdl_launch_dependents();
 
-  const int epi_bh = int(gridDim.y) - 1 - int(blockIdx.y);
+  int epi_bh = int(gridDim.y) - 1 - int(blockIdx.y);
+  int epi_q_row0 = int(blockIdx.x) * kBr + warp * 16;
+  asm volatile("" : "+r"(epi_bh), "+r"(epi_q_row0));
   const int epi_b = epi_bh / k_dec_heads, epi_h = epi_bh % k_dec_heads;
-  const int epi_q_row0 = int(blockIdx.x) * kBr + warp * 16;
   const int col_pair = (lane & 3) * 2;
   if constexpr (OutputBf16) {
     const int r_segs[2] = {epi_q_row0 + (lane >> 2), epi_q_row0 + (lane >> 2) + 8};
