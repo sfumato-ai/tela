@@ -992,7 +992,7 @@ struct DitPlanPick {
 template <class ExtraVramFn>
 DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Request* request,
                            const plan::Settings& attention, bool has_control, bool record_notes,
-                           ExtraVramFn&& extra_vram_fn) {
+                           std::size_t reserve_bytes, ExtraVramFn&& extra_vram_fn) {
   const Weights& w = model.weights;
   DitPlanPick out;
   out.has_block_branch = model_has_block_branch(w);
@@ -1050,12 +1050,19 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
     for (const ModeEval& e : evals)
       dit_min = std::min(dit_min, vram::sat_add(vram::sat_add(e.fixed, e.ws), e.ring));
     if (evals.empty()) dit_min = 0;
+    const std::size_t max_cn_block =
+        net.block_bytes.empty() ? 0u : *std::max_element(net.block_bytes.begin(), net.block_bytes.end());
+    const std::size_t cn_min = vram::sat_add(net.non_block_bytes, 2u * max_cn_block);
+    const bool apply_cn_reserve =
+        reserve_bytes > 0 && total_budget >= vram::sat_add(vram::sat_add(dit_min, cn_min), reserve_bytes);
+    const std::size_t joint_budget = apply_cn_reserve ? (total_budget - reserve_bytes) : total_budget;
     const JointControlPlan jp = controlnet::plan_joint_budget(
-        total_budget, dit_full_need, dit_min, dit_blocks_total, net.non_block_bytes, cn_vmm, net.block_bytes,
+        joint_budget, dit_full_need, dit_min, dit_blocks_total, net.non_block_bytes, cn_vmm, net.block_bytes,
         k_pcie_gbps, blk_ms);
     out.control_plan = jp.control;
     out.has_control_stream = jp.control.ring_bytes > 0;
     out.budget = jp.dit_budget_bytes;
+    if (apply_cn_reserve) reserve_bytes = 0;
   } else {
     const std::size_t control_fixed = has_control ? controlnet::used_bytes(model) : control_mapped;
     out.budget = vram::sat_sub(total_budget, control_fixed);
@@ -1085,7 +1092,10 @@ DitPlanPick eval_dit_modes(const Model& model, const DitShape& shape, const Requ
   }
   const std::span<const std::size_t> block_span =
       out.has_blocks ? std::span<const std::size_t>(block_vmm) : std::span<const std::size_t>{};
-  out.picked = vram::pick(out.budget, block_span, out.opts, k_pcie_gbps, blk_ms);
+  const detail::SideReservePick sr =
+      detail::pick_with_reserve(out.budget, reserve_bytes, block_span, out.opts, k_pcie_gbps, blk_ms);
+  out.picked = sr.picked;
+  out.budget = sr.budget;
   return out;
 }
 
@@ -1097,15 +1107,18 @@ struct DitPlanChoice {
 template <class BaseExtraFn>
 DitPlanChoice pick_dit_plan(const Model& model, const DitShape& shape, const Request* request,
                             const plan::Settings& attention, int m_va, bool has_cfg, bool has_control,
-                            bool record_notes, BaseExtraFn&& base_extra_fn) {
+                            bool record_notes, std::size_t reserve_bytes, BaseExtraFn&& base_extra_fn) {
   const bool use_liteca = attention.step_cache == plan::StepCache::liteca;
   const int lc_rank = liteca::default_schedule(shape.steps).k_rank;
   auto eval_for = [&](bool host_history, bool notes) {
-    return eval_dit_modes(model, shape, request, attention, has_control, notes, [&](const plan::Settings& ma) {
-      const std::size_t lc_b =
-          ma.step_cache == plan::StepCache::liteca ? liteca_vram_bytes(m_va, lc_rank, has_cfg, host_history) : 0;
-      return base_extra_fn(ma) + lc_b;
-    });
+    return eval_dit_modes(model, shape, request, attention, has_control, notes, reserve_bytes,
+                          [&](const plan::Settings& ma) {
+                            const std::size_t lc_b =
+                                ma.step_cache == plan::StepCache::liteca
+                                    ? liteca_vram_bytes(m_va, lc_rank, has_cfg, host_history)
+                                    : 0;
+                            return base_extra_fn(ma) + lc_b;
+                          });
   };
   DitPlanChoice out{eval_for(false, record_notes), false};
   if (use_liteca) {
@@ -1130,7 +1143,7 @@ DitPlanChoice pick_dit_plan(const Model& model, const DitShape& shape, const Req
 }
 
 void prepare_dit_plan(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
-                      cudaStream_t stream) {
+                      std::size_t reserve_bytes, cudaStream_t stream) {
   const Weights& w = model.weights;
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
   const DitShape shape = make_dit_shape(request, evals);
@@ -1138,7 +1151,8 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
   const bool has_control = !request.control_latent.empty() && model.controlnet != nullptr;
   const int m_va = use_liteca ? (audio_segment_rows(request.layout) + video_segment_rows(request.layout)) : 0;
   auto [plan, liteca_host_history] = pick_dit_plan(
-      model, shape, &request, attention, m_va, shape.has_cfg, has_control, true, [&](const plan::Settings& ma) {
+      model, shape, &request, attention, m_va, shape.has_cfg, has_control, true, reserve_bytes,
+      [&](const plan::Settings& ma) {
         return cfg_vram_bytes(request, ma, evals, shape.floats) +
                dwd_capture_bytes(request.layout, !request.dwd_adapter.empty()) +
                guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg);
@@ -1667,7 +1681,7 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
                        .timesteps = 4, .hist = 1, .floats = floats, .video_floats = floats, .has_mask = true};
   const int m_va = std::max(0, rows - shape.text - std::max(0, ref_rows));
   const DitPlanChoice c = pick_dit_plan(
-      model, shape, nullptr, attention, m_va, has_cfg, has_control, false, [&](const plan::Settings& ma) {
+      model, shape, nullptr, attention, m_va, has_cfg, has_control, false, 0, [&](const plan::Settings& ma) {
         std::size_t extra = has_dwd ? std::size_t(rows) * hidden * sizeof(__nv_bfloat16) : 0;
         if (has_cfg)
           extra += floats * sizeof(float) + std::size_t(shape.text) * hidden * sizeof(__nv_bfloat16) +
@@ -1693,11 +1707,11 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
 }
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
-             cudaStream_t stream) {
+             cudaStream_t stream, std::size_t reserve_bytes) {
   const plan::Settings eff_attn =
       effective_step_attention(request, attention, false, lora::has_sigma_gate(model.weights.branch_factors));
   controlnet::prepare(model, request, eff_attn, stream);
-  prepare_dit_plan(model, request, eff_attn, stage_bytes, stream);
+  prepare_dit_plan(model, request, eff_attn, stage_bytes, reserve_bytes, stream);
 }
 
 Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {

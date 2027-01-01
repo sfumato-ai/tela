@@ -308,7 +308,7 @@ int main() {
                      "chunked+double-buffered --cuda-graph off matches graph output");
     }
 
-    // VRAM budget guard: 0 and tight budgets must reject cleanly without crashing.
+    // VRAM budget guard: 0 and tight budgets reject cleanly; exact min_vram_bytes() succeeds and min-1 rejects.
     {
       const tela::tae::DecodeOptions zero_budget{.allow_cuda_graph = false, .max_vram_bytes = 0};
       check::require(!check::error_of([&] {
@@ -320,6 +320,18 @@ int main() {
                        (void)dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), tight);
                      }).empty(),
                      "tight max_vram_bytes budget rejects cleanly");
+
+      const std::size_t min_vram = tela::tae::Decoder::min_vram_bytes(vt, h, w, 24.f, true);
+      check::require(min_vram > 0, "min_vram_bytes is positive");
+      const tela::tae::DecodeOptions exact_min{.allow_cuda_graph = false, .max_vram_bytes = min_vram};
+      const tela::tae::VideoResult min_res = dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), exact_min);
+      check::require(min_res.rgb != nullptr && min_res.frame_count == 22,
+                     "decode_video succeeds at exact Decoder::min_vram_bytes() floor");
+      const tela::tae::DecodeOptions below_min{.allow_cuda_graph = false, .max_vram_bytes = min_vram - 1};
+      check::require(!check::error_of([&] {
+                       (void)dec->decode_video(d_lat, true, vt, h, w, 24.f, stream.get(), below_min);
+                     }).empty(),
+                     "decode_video rejects at min_vram_bytes() - 1");
     }
 
     dec->release_gpu();

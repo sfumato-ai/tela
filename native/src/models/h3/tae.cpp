@@ -234,16 +234,22 @@ HostWeights read_host_weights(const std::filesystem::path& checkpoint) {
   return hw;
 }
 
-std::size_t conv_weight_slot(const HostConv& hc) {
-  return hc.k > 0 ? round_up(conv::weight_bytes(conv::Format::fp16, hc.k, 1, hc.r, hc.s, hc.c), 256) : 0;
+std::size_t conv_slot_bytes(int k, int c, int r, int s) {
+  return k > 0 ? round_up(conv::weight_bytes(conv::Format::fp16, k, 1, r, s, c), 256) : 0;
 }
 
-std::size_t total_weight_bytes(const HostWeights& hw) {
-  std::size_t bytes = conv_weight_slot(hw.stem) + conv_weight_slot(hw.head);
+std::size_t conv_weight_slot(const HostConv& hc) { return conv_slot_bytes(hc.k, hc.c, hc.r, hc.s); }
+
+std::size_t tae_weight_bytes() {
+  std::size_t bytes = conv_slot_bytes(k_stage_c[0], k_latent_c, 3, 3) +
+                      conv_slot_bytes(k_head_pad_c, k_stage_out_c[k_stages - 1], 3, 3);
   for (int s = 0; s < k_stages; ++s) {
-    for (int b = 0; b < k_blocks_per_stage; ++b)
-      for (int i = 0; i < 3; ++i) bytes += conv_weight_slot(hw.blocks[s][b][i]);
-    bytes += conv_weight_slot(hw.tgrow_1x[s]) + conv_weight_slot(hw.tgrow_2x[s]) + conv_weight_slot(hw.down[s]);
+    const int c = k_stage_c[s];
+    const std::size_t blk = conv_slot_bytes(c, c * 2, 3, 3) + 2u * conv_slot_bytes(c, c, 3, 3);
+    bytes += std::size_t(k_blocks_per_stage) * blk;
+    bytes += conv_slot_bytes(c, c, 1, 1);
+    if (k_tgrow_stride[s] > 1) bytes += conv_slot_bytes(c * k_tgrow_stride[s], c, 1, 1);
+    bytes += conv_slot_bytes(k_stage_out_c[s], c, 3, 3);
   }
   return bytes;
 }
@@ -372,7 +378,7 @@ struct Decoder::Impl {
 
   void ensure_weights(cudaStream_t stream) {
     if (is_gpu_loaded) return;
-    const std::size_t w_bytes = total_weight_bytes(host_weights);
+    const std::size_t w_bytes = tae_weight_bytes();
     std::size_t max_raw_w = 0, max_raw_b = 0;
     auto track = [&](const HostConv& hc) {
       max_raw_w = std::max(max_raw_w, hc.weight.size() * sizeof(__half));
@@ -633,7 +639,7 @@ struct Decoder::Impl {
 
   const std::uint8_t* run_plan(const float* denoised, bool is_device, int video_t, int h_lat, int w_lat,
                                const TemporalPlan& plan, const DecodeOptions& opts, cudaStream_t stream) {
-    const std::size_t w_bytes = total_weight_bytes(host_weights);
+    const std::size_t w_bytes = tae_weight_bytes();
     const bool has_budget = opts.max_vram_bytes != std::numeric_limits<std::size_t>::max();
     const std::size_t scratch_budget =
         has_budget ? std::min(k_batch_scratch_budget_bytes,
@@ -663,9 +669,14 @@ struct Decoder::Impl {
       max_chunk_keep = std::max(max_chunk_keep, cnt);
     }
 
-    const int tail_b = pick_tail_b(h_lat, w_lat, max_chunk_keep, scratch_budget, opts.max_tail_b);
-    const std::size_t need = measure_scratch_bytes(h_lat, w_lat, chunk_b, plan.s1_stride, plan.s2_stride, tail_b,
-                                                   chunk_b < plan.total_in_t, need_host_slice);
+    int tail_b = pick_tail_b(h_lat, w_lat, max_chunk_keep, scratch_budget, opts.max_tail_b);
+    std::size_t need = measure_scratch_bytes(h_lat, w_lat, chunk_b, plan.s1_stride, plan.s2_stride, tail_b,
+                                             chunk_b < plan.total_in_t, need_host_slice);
+    while (has_budget && tail_b > 1 && w_bytes + need > opts.max_vram_bytes) {
+      tail_b = std::max(1, tail_b / 2);
+      need = measure_scratch_bytes(h_lat, w_lat, chunk_b, plan.s1_stride, plan.s2_stride, tail_b,
+                                   chunk_b < plan.total_in_t, need_host_slice);
+    }
     if (has_budget && w_bytes + need > opts.max_vram_bytes) {
       throw std::runtime_error("tae: required VRAM exceeds budget");
     }
@@ -736,6 +747,14 @@ bool Decoder::is_taeh3_file(const std::filesystem::path& path) {
   } catch (const std::exception&) {
     return false;
   }
+}
+
+std::size_t Decoder::min_vram_bytes(int video_t, int h_lat, int w_lat, float target_fps, bool is_device) {
+  if (video_t <= 0 || h_lat <= 0 || w_lat <= 0) return 0;
+  const TemporalPlan plan = plan_temporal(video_t, target_fps);
+  const std::size_t min_scratch = measure_scratch_bytes(
+      h_lat, w_lat, 1, plan.s1_stride, plan.s2_stride, 1, 1 < plan.total_in_t, !is_device);
+  return tae_weight_bytes() + min_scratch;
 }
 
 std::unique_ptr<Decoder> Decoder::load(const std::filesystem::path& checkpoint, int device) {

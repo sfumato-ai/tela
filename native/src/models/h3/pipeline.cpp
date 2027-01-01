@@ -543,7 +543,7 @@ class PipelineObserver final : public model::StepObserver {
           }
         }
       } catch (const std::exception& err) {
-        log("preview", std::format("disabling TAE preview for this render: {}", err.what()));
+        warn("preview", std::format("disabling TAE preview for this render: {}", err.what()));
         if (stream) gpu::drain_teardown(stream);
         if (relay_.tae_view) {
           if (relay_.tae_view_mu) {
@@ -1325,19 +1325,29 @@ class H3Pipeline final : public engine::Pipeline {
             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                    s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window,
                                                    s.eff_pack.is_lock_video, model_.arena.capacity());
-    if (!s.wplan.is_windowed())
-      model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
-    else
-      model::prepare(model_, model::make_window_request(s.wpacked.base_request, s.ctx_windows, s.window_schedule.seq_steps),
-                     win_attn, 0, stream);
+    const bool want_tae = s.relay.fn && options_.preview != engine::PreviewMode::off &&
+                          options_.preview_vae.mode != engine::PreviewVaeMode::off && !s.eff_pack.is_lock_video;
+    tae::Decoder* tae_dec = want_tae ? ensure_preview_tae() : nullptr;
+    const bool expect_tae = want_tae && (tae_dec != nullptr || preview_fetch_.is_active());
+    const model::Request win_req =
+        s.wplan.is_windowed()
+            ? model::make_window_request(s.wpacked.base_request, s.ctx_windows, s.window_schedule.seq_steps)
+            : model::Request{};
+    const model::Request& prep_req = s.wplan.is_windowed() ? win_req : s.request;
+    const std::size_t tae_reserve =
+        expect_tae ? tae::Decoder::min_vram_bytes(prep_req.video_t, prep_req.video_h, prep_req.video_w,
+                                                  options_.preview_vae.fps, true)
+                   : 0;
+    mark = Clock::now();
+    model::prepare(model_, prep_req, s.wplan.is_windowed() ? win_attn : s.eff_attn,
+                   s.wplan.is_windowed() ? 0 : stage_bytes, stream, tae_reserve);
     gpu::sync_setup(stream);
     out.restore_ms = since_ms(mark);
     s.relay.tae = nullptr;
     s.relay.try_upgrade_tae = nullptr;
     s.relay.upgrade_ctx = nullptr;
     clear_preview_view();
-    if (s.relay.fn && options_.preview != engine::PreviewMode::off &&
-        options_.preview_vae.mode != engine::PreviewVaeMode::off && !s.eff_pack.is_lock_video) {
+    if (expect_tae) {
       const std::size_t usable =
           vram::usable_bytes(options_.device, mapped_vram_bytes(model_), options_.vram_budget_bytes);
       const std::size_t tae_headroom = vram::sat_sub(usable, mapped_vram_bytes(model_));
@@ -1347,12 +1357,14 @@ class H3Pipeline final : public engine::Pipeline {
         s.relay.tae_fps = options_.preview_vae.fps;
         s.relay.tae_allow_graph = options_.cuda_graph != plan::CudaGraph::off;
         s.relay.tae_vram_budget = tae_headroom;
-        if (tae::Decoder* tae = ensure_preview_tae()) {
-          s.relay.tae = tae;
+        if (tae_dec != nullptr) {
+          s.relay.tae = tae_dec;
         } else if (preview_fetch_.is_active()) {
           s.relay.try_upgrade_tae = [](void* p) { return static_cast<H3Pipeline*>(p)->ensure_preview_tae(); };
           s.relay.upgrade_ctx = this;
         }
+      } else {
+        warn("preview", "disabling TAE preview for this render: insufficient VRAM headroom");
       }
     }
     ScopeGuard release_tae{[&] {

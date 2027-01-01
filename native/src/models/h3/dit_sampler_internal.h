@@ -65,6 +65,24 @@ bool prefer_liteca_host_history(const vram::Pick& vram_pick, const H3Mode* vram_
                                 const vram::Pick& host_pick, const H3Mode* host_mode,
                                 bool has_blocks, os::HostTier host_tier) noexcept;
 
+struct SideReservePick {
+  vram::Pick picked{};
+  std::size_t budget = 0;
+  bool reserved = false;
+};
+
+inline SideReservePick pick_with_reserve(std::size_t budget, std::size_t reserve_bytes,
+                                         std::span<const std::size_t> blocks,
+                                         std::span<const vram::Option> options,
+                                         double pcie_gbps, double block_ms) noexcept {
+  if (reserve_bytes > 0) {
+    const std::size_t reserved_budget = vram::sat_sub(budget, reserve_bytes);
+    const vram::Pick p = vram::pick(reserved_budget, blocks, options, pcie_gbps, block_ms);
+    if (p.index >= 0) return {p, reserved_budget, true};
+  }
+  return {vram::pick(budget, blocks, options, pcie_gbps, block_ms), budget, false};
+}
+
 int text_rows(const Request& request);
 bool is_all(const std::vector<float>& values, float value);
 

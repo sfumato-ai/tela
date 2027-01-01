@@ -28,6 +28,8 @@ struct DecodeOptions {
 class Decoder {
  public:
   static bool is_taeh3_file(const std::filesystem::path& path);
+  static std::size_t min_vram_bytes(int video_t, int h_lat, int w_lat, float target_fps = 0.f,
+                                    bool is_device = true);
   static std::unique_ptr<Decoder> load(const std::filesystem::path& checkpoint, int device = 0);
 
   ~Decoder();

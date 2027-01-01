@@ -2,6 +2,7 @@
 #include "cli.h"
 #include "core/fetch.h"
 #include "core/os.h"
+#include "models/h3/dit_sampler_internal.h"
 #include "models/h3/options.h"
 #include "models/h3/tae.h"
 #include "spec/render_spec.h"
@@ -459,6 +460,59 @@ int main() {
         require(elapsed_ms < 2000, "cancelled subprocess killed & reaped promptly");
 #endif
       }
+    }
+
+    // 5. Issue #713: TAEH3 minimum VRAM reservation and DiT side-reserve planning.
+    {
+      constexpr std::size_t k_mib = std::size_t(1) << 20;
+      require(tae::Decoder::min_vram_bytes(0, 48, 80) == 0 && tae::Decoder::min_vram_bytes(10, 0, 80) == 0 &&
+                  tae::Decoder::min_vram_bytes(10, 48, 0) == 0,
+              "min_vram_bytes returns 0 for non-positive dims");
+
+      const std::size_t img_need = tae::Decoder::min_vram_bytes(1, 48, 80, 0.f, true);
+      const std::size_t vid_need = tae::Decoder::min_vram_bytes(31, 48, 80, 0.f, true);
+      const std::size_t host_need = tae::Decoder::min_vram_bytes(31, 48, 80, 0.f, false);
+      require(img_need > 10 * k_mib && vid_need > img_need && host_need > vid_need,
+              "min_vram_bytes scales monotonically across image < device-video < host-video");
+      require((vid_need % 256u) == 0u, "min_vram_bytes is 256-byte aligned");
+
+      // 8 GiB card (~6144 MiB usable): without reserve DiT packs 8 blocks leaving only 44 MiB (< vid_need).
+      // With side reserve, DiT yields 1 block so mapped + vid_need <= budget.
+      std::array<std::size_t, 40> blocks{};
+      blocks.fill(420 * k_mib);
+      const std::array<vram::Option, 1> opts{{vram::Option{
+          .fixed_bytes = 1100 * k_mib,
+          .workspace_bytes = 800 * k_mib,
+          .ring_bytes = 840 * k_mib,
+      }}};
+      const std::size_t budget_8g = 6144 * k_mib;
+      const vram::Pick no_res = vram::pick(budget_8g, blocks, opts, vram::k_default_pcie_gbps, 4.0);
+      require(no_res.index == 0 && no_res.resident_blocks == 8 &&
+                  vram::sat_sub(budget_8g, no_res.peak_bytes) < vid_need,
+              "unreserved 8 GiB plan leaves insufficient headroom for TAEH3");
+
+      const model::detail::SideReservePick with_res =
+          model::detail::pick_with_reserve(budget_8g, vid_need, blocks, opts, vram::k_default_pcie_gbps, 4.0);
+      require(with_res.reserved && with_res.picked.index == 0 && with_res.picked.resident_blocks == 7 &&
+                  with_res.picked.peak_bytes + vid_need <= budget_8g,
+              "reserved 8 GiB plan yields 1 block so TAEH3 fits inside usable budget");
+
+      // Roomy 24 GiB card: reservation costs 0 blocks when all 40 blocks + TAEH3 fit.
+      const std::size_t budget_24g = 22000 * k_mib;
+      const model::detail::SideReservePick roomy =
+          model::detail::pick_with_reserve(budget_24g, vid_need, blocks, opts, vram::k_default_pcie_gbps, 4.0);
+      require(roomy.reserved && roomy.picked.index == 0 && roomy.picked.resident_blocks == 40 &&
+                  roomy.picked.peak_bytes + vid_need <= budget_24g,
+              "roomy 24 GiB plan keeps all 40 blocks resident with TAEH3 reserved");
+
+      // Ultra-tight floor: reserving vid_need would break streaming DiT (0 resident), so fallback keeps DiT alive.
+      const std::size_t min_dit = opts[0].fixed_bytes + opts[0].workspace_bytes + opts[0].ring_bytes;
+      const std::size_t tight_floor = min_dit + 32 * k_mib;
+      const model::detail::SideReservePick floor_pick =
+          model::detail::pick_with_reserve(tight_floor, vid_need, blocks, opts, vram::k_default_pcie_gbps, 4.0);
+      require(!floor_pick.reserved && floor_pick.picked.index == 0 && floor_pick.picked.resident_blocks == 0 &&
+                  floor_pick.budget == tight_floor,
+              "ultra-tight VRAM drops TAE reservation cleanly rather than failing streaming DiT");
     }
   });
 }
