@@ -108,6 +108,12 @@ On a single consumer 24 GB RTX 4090, `UD-EXL3-2.5` completes the full `5.04 s` 4
 
 Click any preview for the full-resolution MP4 with synchronized 44.1 kHz stereo audio from [`sfumato-ai/tela-showcase/magi2-launch`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/magi2-launch).
 
+**Launch Hero · 720p Pure Ref2V · 720×1280 · 25 fps · 5.04 s**
+
+| Input Character Sheet | 720p Pure Ref2V Output · Dynamic-NVFP4 |
+|:---:|:---:|
+| <img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/cara_camel_coat_sheet.jpg" width="340" alt="Cara camel-coat character sheet input reference"><br>Single character sheet passed via `--ref` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/magi2_cara_nightcar_selfie_720p_nvfp4.gif" width="220" alt="MAGI-2 720p Pure Ref2V night-car selfie showcase">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/magi2_cara_nightcar_selfie_720p_nvfp4.mp4)<br>*"Now we can run MAGI-2 directly on one GPU, faster than anyone else. And look how realistic I am."*<br>Zero `--first-frame` · `32.71 s/step` on PRO 6000 · [720p MP4 with audio](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/magi2_cara_nightcar_selfie_720p_nvfp4.mp4) |
+
 **Canonical Scene 10 · `512×896` · 25 fps · 4 GPUs & Quants**
 
 | BF16 Oracle · PRO 6000 | Dynamic-NVFP4 · PRO 6000 | UD-EXL3-2.5 · PRO 6000 | UD-EXL3-2.5 · Single RTX 4090 |
