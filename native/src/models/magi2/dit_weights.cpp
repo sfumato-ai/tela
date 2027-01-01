@@ -1685,6 +1685,48 @@ std::vector<Copy> build_tier2_piece_copies(const PiecePlan& pp, std::vector<Tier
   return copies;
 }
 
+struct Tier1PinPlan {
+  std::size_t host_pin_budget = 0;
+  std::size_t runtime_reserve = 0;
+  std::size_t unused_host_pin = 0;
+};
+
+Tier1PinPlan compute_tier1_pin_budget(int device, const WeightBudgetConfig& budget, std::size_t base_headroom,
+                                      std::size_t owned_pin_bytes = 0u) noexcept {
+  if (!budget.enable_tier1) return {};
+  os::HostBudget host_budget = cuda::probe_host_budget(device);
+  if (owned_pin_bytes > 0u) {
+    const os::HostCapacity host_cap = os::host_capacity();
+    host_budget.pin_free_bytes = vram::sat_add(host_budget.pin_free_bytes, owned_pin_bytes);
+    if (host_cap.pin_limit_bytes > 0u) {
+      host_budget.pin_free_bytes = std::min(host_budget.pin_free_bytes, host_cap.pin_limit_bytes);
+    }
+    host_budget.avail_bytes = vram::sat_add(host_budget.avail_bytes, owned_pin_bytes);
+    if (host_budget.total_bytes > 0u) {
+      host_budget.avail_bytes = std::min(host_budget.avail_bytes, host_budget.total_bytes);
+    }
+  }
+  const core::Tier1Budget t1 = core::plan_tier1_budget(host_budget, budget.host_pin_reserve_bytes, base_headroom);
+  const std::size_t host_pin_budget = budget.host_pin_budget_bytes.has_value()
+                                          ? std::min(*budget.host_pin_budget_bytes, t1.host_pin_budget_bytes)
+                                          : t1.host_pin_budget_bytes;
+  return Tier1PinPlan{
+      .host_pin_budget = host_pin_budget,
+      .runtime_reserve = t1.runtime_reserve_bytes,
+      .unused_host_pin = vram::sat_sub(t1.host_pin_budget_bytes, host_pin_budget),
+  };
+}
+
+std::unique_ptr<Pinned> try_pin_slab(std::size_t slab_bytes, std::size_t slab_headroom) {
+  TELA_CHECK(slab_bytes > 0, "magi2 weights: zero-byte Tier-1 slab in plan");
+  try {
+    std::unique_ptr<Pinned> slab = Pinned::reserved(slab_bytes);
+    if (slab->pin(0, slab_bytes, slab_headroom, nullptr)) return slab;
+  } catch (...) {
+  }
+  return nullptr;
+}
+
 std::size_t max_tier2_piece_bytes(const core::TierPlan& plan, const std::vector<PiecePlan>& pieces) noexcept {
   std::size_t max_bytes = 0u;
   for (std::size_t i = 0; i < pieces.size(); ++i) {
@@ -1699,10 +1741,10 @@ std::size_t tier2_stream_pin_reserve(const core::TierPlan& plan, const std::vect
                                      std::size_t staging_reserve) {
   if (plan.disk_count <= 0) return 0u;
   if (plan.disk_count < 2) return staging_reserve;
-  const std::size_t max_t2 = max_tier2_piece_bytes(plan, pieces);
-  if (max_t2 == 0u) return staging_reserve;
-  const std::size_t ra_min = checked::mul(std::size_t{2}, PinnedUploader::slot_alloc_bytes(max_t2));
-  return checked::add(staging_reserve, ra_min);
+  const std::size_t max_tier2_bytes = max_tier2_piece_bytes(plan, pieces);
+  if (max_tier2_bytes == 0u) return staging_reserve;
+  const std::size_t readahead_min = checked::mul(std::size_t{2}, PinnedUploader::slot_alloc_bytes(max_tier2_bytes));
+  return checked::add(staging_reserve, readahead_min);
 }
 
 void fill_tier1_slab_pieces(std::span<const int> slab_piece_ids, const core::TierPlan& plan,
@@ -1741,9 +1783,9 @@ void DitWeights::ensure_uploader_pinned_or_spill_tier1(bool already_pinned) {
   if (already_pinned && uploader_->ready()) return;
   if (tier1_slabs_.size() > 1u) {
     const std::size_t min_ring = PinnedUploader::staging_pin_bytes(PinnedUploader::k_min_slot_bytes, 2);
-    const os::HostBudget hb_now = cuda::probe_host_budget(opts_.device);
-    const std::size_t ram_pin_head = vram::sat_sub(hb_now.avail_bytes, os::host_pin_headroom_bytes());
-    std::size_t free_pin = hb_now.allow_pin ? std::min(hb_now.pin_free_bytes, ram_pin_head) : 0u;
+    const os::HostBudget host_budget = cuda::probe_host_budget(opts_.device);
+    const std::size_t ram_pin_head = vram::sat_sub(host_budget.avail_bytes, os::host_pin_headroom_bytes());
+    std::size_t free_pin = host_budget.allow_pin ? std::min(host_budget.pin_free_bytes, ram_pin_head) : 0u;
     if (const auto pin_lim = cuda::memory_ledger().inspect({admission::ResourceKind::pin, 0})) {
       const auto& acc = pin_lim->account;
       const std::size_t phys_free = vram::sat_sub(
@@ -1855,40 +1897,22 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
 
   const std::size_t staging_reserve = PinnedUploader::staging_pin_bytes();
   const std::size_t base_headroom = std::max(opts_.pin_headroom_bytes, os::host_pin_headroom_bytes());
-
-  std::size_t host_pin_budget = 0;
-  std::size_t runtime_reserve = 0;
-  std::size_t unused_host_pin = 0;
-  std::size_t eff_staging_reserve = staging_reserve;
-  if (budget.enable_tier1) {
-    const os::HostBudget hb = cuda::probe_host_budget(opts_.device);
-    const core::Tier1Budget t1 = core::plan_tier1_budget(hb, budget.host_pin_reserve_bytes, base_headroom);
-    runtime_reserve = t1.runtime_reserve_bytes;
-    host_pin_budget = budget.host_pin_budget_bytes.has_value()
-                          ? std::min(*budget.host_pin_budget_bytes, t1.host_pin_budget_bytes)
-                          : t1.host_pin_budget_bytes;
-    unused_host_pin = vram::sat_sub(t1.host_pin_budget_bytes, host_pin_budget);
-    eff_staging_reserve = vram::sat_sub(staging_reserve, unused_host_pin);
-  }
+  const Tier1PinPlan pin_plan = compute_tier1_pin_budget(opts_.device, budget, base_headroom);
 
   core::TierPlanInput tin{};
   tin.vram_budget_bytes = vram_budget;
-  tin.host_pin_budget_bytes = host_pin_budget;
-  tin.staging_pin_reserve_bytes = eff_staging_reserve;
+  tin.host_pin_budget_bytes = pin_plan.host_pin_budget;
+  tin.staging_pin_reserve_bytes = vram::sat_sub(staging_reserve, pin_plan.unused_host_pin);
   tin.slab_max_bytes = opts_.slab_max_bytes;
   tin.max_slabs = opts_.max_slabs;
   tin.piece_align_bytes = k_align;
   tin.order = opts_.placement_order;
   core::TierPlan next_plan = core::plan_tiers(specs, tin);
-  std::size_t ra_min_reserve = 0u;
-  if (next_plan.disk_count >= 2 && host_pin_budget > 0u) {
-    const std::size_t max_t2_bytes = max_tier2_piece_bytes(next_plan, pieces);
-    if (max_t2_bytes > 0u) {
-      ra_min_reserve = checked::mul(std::size_t{2}, PinnedUploader::slot_alloc_bytes(max_t2_bytes));
-      const std::size_t stream_reserve = checked::add(staging_reserve, ra_min_reserve);
-      tin.staging_pin_reserve_bytes = vram::sat_sub(stream_reserve, unused_host_pin);
-      next_plan = core::plan_tiers(specs, tin);
-    }
+  std::size_t stream_reserve = tier2_stream_pin_reserve(next_plan, pieces, staging_reserve);
+  if (next_plan.disk_count >= 2 && pin_plan.host_pin_budget > 0u && stream_reserve > staging_reserve) {
+    tin.staging_pin_reserve_bytes = vram::sat_sub(stream_reserve, pin_plan.unused_host_pin);
+    next_plan = core::plan_tiers(specs, tin);
+    stream_reserve = tier2_stream_pin_reserve(next_plan, pieces, staging_reserve);
   }
   plan_ = std::move(next_plan);
 
@@ -1946,11 +1970,10 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
     if (!keep_uploader && temp_load_up) temp_load_up->release_gpu();
   }
 
-  const std::size_t slab_staging_headroom =
-      (plan_.disk_count > 0 && !uploader_pinned_first) ? staging_reserve : 0u;
-  const std::size_t slab_ra_headroom = (plan_.disk_count >= 2) ? ra_min_reserve : 0u;
-  const std::size_t slab_headroom = checked::add(
-      base_headroom, checked::add(runtime_reserve, checked::add(slab_staging_headroom, slab_ra_headroom)));
+  const std::size_t slab_stream_headroom =
+      uploader_pinned_first ? vram::sat_sub(stream_reserve, staging_reserve) : stream_reserve;
+  const std::size_t slab_headroom =
+      checked::add(base_headroom, checked::add(pin_plan.runtime_reserve, slab_stream_headroom));
 
   if (!plan_.slabs.empty()) {
     std::vector<std::vector<int>> slab_pieces(plan_.slabs.size());
@@ -1964,18 +1987,8 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
 
     tier1_slabs_.reserve(plan_.slabs.size());
     if (plan_.slabs.size() == 1u) {
-      const std::size_t slab_bytes = plan_.slabs[0].bytes;
-      TELA_CHECK(slab_bytes > 0, "magi2 weights: zero-byte Tier-1 slab in plan");
-      std::unique_ptr<Pinned> slab;
-      bool ok = false;
-      try {
-        slab = Pinned::reserved(slab_bytes);
-        ok = slab->pin(0, slab_bytes, slab_headroom, nullptr);
-      } catch (...) {
-        ok = false;
-      }
-      if (!ok) {
-        slab.reset();
+      std::unique_ptr<Pinned> slab = try_pin_slab(plan_.slabs[0].bytes, slab_headroom);
+      if (!slab) {
         if (core::spill_tier1_from_slab(plan_, 0)) {
           tier1_partial_pin_ = true;
           perf::state().note("magi2_tier1_partial_pin", "tier1_slab_pin_exhausted");
@@ -2031,18 +2044,8 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
       std::size_t failed_slab = plan_.slabs.size();
       for (std::size_t s = 0; s < plan_.slabs.size(); ++s) {
         if (worker_failed.load(std::memory_order_acquire)) break;
-        const std::size_t slab_bytes = plan_.slabs[s].bytes;
-        TELA_CHECK(slab_bytes > 0, "magi2 weights: zero-byte Tier-1 slab in plan");
-        std::unique_ptr<Pinned> slab;
-        bool ok = false;
-        try {
-          slab = Pinned::reserved(slab_bytes);
-          ok = slab->pin(0, slab_bytes, slab_headroom, nullptr);
-        } catch (...) {
-          ok = false;
-        }
-        if (!ok) {
-          slab.reset();
+        std::unique_ptr<Pinned> slab = try_pin_slab(plan_.slabs[s].bytes, slab_headroom);
+        if (!slab) {
           failed_slab = s;
           break;
         }
@@ -2070,6 +2073,7 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
   rebuild_stream_metadata();
 
   compute_tier_layout_hash();
+  last_vram_budget_ = vram_budget;
   ++realize_count_;
   rollback.dismiss();
 }
@@ -2090,16 +2094,37 @@ bool DitWeights::try_incremental_demote(std::size_t weight_vram_target, const We
         budget.vram_cap_bytes > 0u ? std::min(weight_vram_target, budget.vram_cap_bytes) : weight_vram_target;
   }
   const bool has_offloaded = (plan_.host_pinned_count > 0 || plan_.disk_count > 0);
-  if (new_vram_budget > plan_.vram_bytes && has_offloaded) return false;
+  if (new_vram_budget > std::max(last_vram_budget_, plan_.vram_bytes) && has_offloaded) return false;
+  if (budget.enable_tier1 && plan_.disk_count > 0 && budget.host_pin_reserve_bytes < cur.host_pin_reserve_bytes) {
+    return false;
+  }
+
+  const auto& pieces = impl_->pieces;
+  const std::size_t staging_reserve = PinnedUploader::staging_pin_bytes();
+  const std::size_t base_headroom = std::max(opts_.pin_headroom_bytes, os::host_pin_headroom_bytes());
+  const auto allowed_tier1_pin_bytes = [&]() -> std::size_t {
+    const std::size_t owned_pin = vram::sat_add(tier1_pinned_bytes(), uploader_ ? uploader_->pinned_bytes() : 0u);
+    const Tier1PinPlan pin = compute_tier1_pin_budget(opts_.device, budget, base_headroom, owned_pin);
+    const std::size_t stream_reserve = tier2_stream_pin_reserve(plan_, pieces, staging_reserve);
+    return vram::sat_sub(pin.host_pin_budget, vram::sat_sub(stream_reserve, pin.unused_host_pin));
+  };
+
+  const bool need_vram_shrink = (plan_.vram_bytes > new_vram_budget || vram_heap_.mapped_bytes() > new_vram_budget);
+  const bool need_tier1_trim = (!tier1_slabs_.empty() && tier1_pinned_bytes() > allowed_tier1_pin_bytes());
+  const bool uploader_ready = (plan_.disk_count == 0 || (uploader_ != nullptr && uploader_->ready()));
+  if (!need_vram_shrink && !need_tier1_trim && uploader_ready) {
+    opts_.budget = budget;
+    last_vram_budget_ = new_vram_budget;
+    return true;
+  }
 
   const gpu::DeviceGuard dg(opts_.device);
   if (stream) gpu::drain_teardown(stream);
   if (uploader_) uploader_->clear_ra_slots();
 
   ScopeGuard rollback([&] { release_vram(); });
-  const auto& pieces = impl_->pieces;
 
-  if (plan_.vram_bytes > new_vram_budget) {
+  if (need_vram_shrink) {
     std::vector<std::pair<std::size_t, std::size_t>> vram_tail;
     vram_tail.reserve(static_cast<std::size_t>(std::max(0, plan_.vram_count)));
     for (std::size_t i = 0; i < pieces.size(); ++i) {
@@ -2128,40 +2153,17 @@ bool DitWeights::try_incremental_demote(std::size_t weight_vram_target, const We
     }
   }
 
-  if (!tier1_slabs_.empty()) {
-    const std::size_t staging_reserve = PinnedUploader::staging_pin_bytes();
-    const std::size_t base_headroom = std::max(opts_.pin_headroom_bytes, os::host_pin_headroom_bytes());
-    const os::HostCapacity hcap = os::host_capacity();
-    const auto allowed_tier1_pin_bytes = [&]() -> std::size_t {
-      os::HostBudget hb = cuda::probe_host_budget(opts_.device);
-      const std::size_t owned_pin =
-          vram::sat_add(tier1_pinned_bytes(), uploader_ ? uploader_->pinned_bytes() : 0u);
-      hb.pin_free_bytes = vram::sat_add(hb.pin_free_bytes, owned_pin);
-      if (hcap.pin_limit_bytes > 0u) hb.pin_free_bytes = std::min(hb.pin_free_bytes, hcap.pin_limit_bytes);
-      hb.avail_bytes = vram::sat_add(hb.avail_bytes, owned_pin);
-      if (hb.total_bytes > 0u) hb.avail_bytes = std::min(hb.avail_bytes, hb.total_bytes);
-
-      const core::Tier1Budget t1 = core::plan_tier1_budget(hb, budget.host_pin_reserve_bytes, base_headroom);
-      const std::size_t host_pin_budget = budget.host_pin_budget_bytes.has_value()
-                                              ? std::min(*budget.host_pin_budget_bytes, t1.host_pin_budget_bytes)
-                                              : t1.host_pin_budget_bytes;
-      const std::size_t unused_host_pin = vram::sat_sub(t1.host_pin_budget_bytes, host_pin_budget);
-      const std::size_t stream_reserve = tier2_stream_pin_reserve(plan_, pieces, staging_reserve);
-      const std::size_t eff_stream_reserve = vram::sat_sub(stream_reserve, unused_host_pin);
-      return vram::sat_sub(host_pin_budget, eff_stream_reserve);
-    };
-
-    while (!tier1_slabs_.empty() && tier1_pinned_bytes() > allowed_tier1_pin_bytes()) {
-      const std::size_t keep = tier1_slabs_.size() - 1u;
-      tier1_slabs_.resize(keep);
-      (void)core::spill_tier1_from_slab(plan_, keep);
-    }
+  while (!tier1_slabs_.empty() && tier1_pinned_bytes() > allowed_tier1_pin_bytes()) {
+    const std::size_t keep = tier1_slabs_.size() - 1u;
+    tier1_slabs_.resize(keep);
+    (void)core::spill_tier1_from_slab(plan_, keep);
   }
 
   ensure_uploader_pinned_or_spill_tier1(uploader_ != nullptr && uploader_->ready());
   rebuild_stream_metadata();
 
   opts_.budget = budget;
+  last_vram_budget_ = new_vram_budget;
   compute_tier_layout_hash();
   rollback.dismiss();
   return true;
@@ -2192,6 +2194,12 @@ bool DitWeights::rebudget(std::size_t weight_vram_target, const WeightBudgetConf
 }
 
 void DitWeights::release_vram() noexcept {
+  if (uploader_) {
+    uploader_->drain();
+    uploader_->release_gpu();
+    uploader_->release_staging();
+    uploader_.reset();
+  }
   vram_heap_.release();
   tier1_slabs_.clear();
   tier2_converted_.clear();
@@ -2201,12 +2209,7 @@ void DitWeights::release_vram() noexcept {
     impl_->post_upload.min_scratch_bytes = 0;
   }
   post_upload_scratch_bytes_ = 0;
-  if (uploader_) {
-    uploader_->drain();
-    uploader_->release_gpu();
-    uploader_->release_staging();
-    uploader_.reset();
-  }
+  last_vram_budget_ = 0;
   vram_offsets_.clear();
   stream_indices_.clear();
   plan_ = {};

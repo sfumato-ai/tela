@@ -15,6 +15,17 @@
 namespace tela {
 namespace {
 
+struct DirectSpan {
+  std::size_t aligned_off = 0;
+  std::size_t read_len = 0;
+};
+
+DirectSpan direct_span(std::size_t span_start, std::size_t span_bytes, std::size_t align) {
+  const std::size_t aligned_off = span_start & ~(align - 1);
+  const std::size_t read_len = checked::round_up(checked::add(span_start - aligned_off, span_bytes), align);
+  return {aligned_off, read_len};
+}
+
 bool can_direct_into(const void* dst, std::size_t off, std::size_t bytes, std::size_t align) noexcept {
   const std::size_t mask = align - 1;
   return ((reinterpret_cast<std::uintptr_t>(dst) | off | bytes) & mask) == 0;
@@ -291,10 +302,9 @@ PinnedUploader::FilePlan PinnedUploader::plan_read(const os::MappedFile* file, s
 std::size_t PinnedUploader::fill_from_file(std::byte* dst, const os::MappedFile* file, std::size_t span_start,
                                            std::size_t span_bytes, FilePlan plan) {
   if (plan.kind == JobKind::read_direct) {
-    const std::size_t aligned_off = span_start & ~(plan.align - 1);
-    const std::size_t read_len = round_up((span_start - aligned_off) + span_bytes, plan.align);
-    run_direct(dst, file, aligned_off, read_len, plan.align);
-    return aligned_off;
+    const DirectSpan ds = direct_span(span_start, span_bytes, plan.align);
+    run_direct(dst, file, ds.aligned_off, ds.read_len, plan.align);
+    return ds.aligned_off;
   }
   if (plan.kind == JobKind::read_cached) {
     run_cached(dst, file, span_start, span_bytes);
@@ -512,9 +522,7 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
         const std::size_t align = (plan.kind == JobKind::read_direct) ? plan.align : std::size_t(16);
         const std::size_t aligned_used = round_up(used, align);
         const std::size_t read_len =
-            (plan.kind == JobKind::read_direct)
-                ? round_up((span_start - (span_start & ~(plan.align - 1))) + span_bytes, plan.align)
-                : span_bytes;
+            (plan.kind == JobKind::read_direct) ? direct_span(span_start, span_bytes, plan.align).read_len : span_bytes;
         if (queued && aligned_used + read_len > cap) break;
         const std::size_t base_off = fill_from_file(slot_buf + aligned_used, cur.src.file, span_start, span_bytes, plan);
         for (std::size_t k = i; k < j; ++k) {
@@ -903,15 +911,11 @@ void PinnedUploader::start_readahead(const Pieces& pieces) {
       const std::size_t span_bytes = span_end - span_start;
       const FilePlan fp = plan_read(file, span_start, span_bytes, bypass_page_cache);
       const std::size_t align = (fp.kind == JobKind::read_direct) ? fp.align : std::size_t(16);
-      const std::size_t aligned_off =
-          (fp.kind == JobKind::read_direct) ? (span_start & ~(align - 1)) : span_start;
-      const std::size_t read_len =
-          (fp.kind == JobKind::read_direct)
-              ? checked::round_up(checked::add(span_start - aligned_off, span_bytes), align)
-              : span_bytes;
+      const DirectSpan ds =
+          (fp.kind == JobKind::read_direct) ? direct_span(span_start, span_bytes, align) : DirectSpan{span_start, span_bytes};
       const std::size_t buf_off = checked::round_up(cursor, align);
-      cursor = checked::add(buf_off, read_len);
-      rp.spans.push_back(ReadaheadSpan{file, span_start, span_end, aligned_off, read_len, buf_off, align, fp.kind});
+      cursor = checked::add(buf_off, ds.read_len);
+      rp.spans.push_back(ReadaheadSpan{file, span_start, span_end, ds.aligned_off, ds.read_len, buf_off, align, fp.kind});
       i = next_i;
     }
     rp.buf_bytes = cursor;

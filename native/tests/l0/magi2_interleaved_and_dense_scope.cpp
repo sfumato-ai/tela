@@ -597,17 +597,23 @@ void run_tests() {
       require_bit_exact(d1_v, ref_v, "incremental VRAM demote video");
       require_bit_exact(d1_a, ref_a, "incremental VRAM demote audio");
 
+      // No-op rebudget with identical target & budget must return false without mutating realize_count or layout hash.
+      const std::uint64_t h1 = inc_dit.weights().tier_layout_hash();
+      require(!inc_dit.rebudget(shrink_vram, b_shrink, stream), "no-op rebudget must return false");
+      require(inc_dit.weights().realize_count() == r0 && inc_dit.weights().tier_layout_hash() == h1,
+              "no-op rebudget must keep realize_count and tier_layout_hash unchanged");
+
       // Step B: grow host_pin_reserve_bytes -> incremental Tier-1 tail slab trim without re-realize.
       const std::size_t pin_before_trim = inc_dit.weights().tier1_pinned_bytes();
-      const os::HostBudget hb_cur = cuda::probe_host_budget(0);
+      const os::HostBudget host_budget = cuda::probe_host_budget(0);
       const std::size_t base_head = os::host_pin_headroom_bytes();
       const std::size_t owned_cur =
           pin_before_trim + (inc_dit.weights().uploader() ? inc_dit.weights().uploader()->pinned_bytes() : 0u);
-      const std::size_t raw_pin_cap = std::min(hb_cur.pin_free_bytes + owned_cur,
-                                               vram::sat_sub(hb_cur.avail_bytes + owned_cur, base_head));
+      const std::size_t raw_pin_cap = std::min(host_budget.pin_free_bytes + owned_cur,
+                                               vram::sat_sub(host_budget.avail_bytes + owned_cur, base_head));
       WeightBudgetConfig b_trim = inc_dit.weights().options().budget;
       b_trim.host_pin_reserve_bytes = vram::sat_sub(raw_pin_cap, pin_before_trim / 2u);
-      require(inc_dit.rebudget(s1.vram_bytes, b_trim, stream), "incremental Tier-1 trim must mutate tier layout");
+      require(inc_dit.rebudget(shrink_vram, b_trim, stream), "incremental Tier-1 trim must mutate tier layout");
       const PieceSummary s2 = inc_dit.weights().summary();
       require(inc_dit.weights().realize_count() == r0, "incremental Tier-1 trim must not increment realize_count");
       require(inc_dit.weights().tier1_pinned_bytes() < pin_before_trim && s2.tier1_slabs < s1.tier1_slabs &&
@@ -619,7 +625,78 @@ void run_tests() {
       require_bit_exact(d2_v, ref_v, "incremental Tier-1 trim video");
       require_bit_exact(d2_a, ref_a, "incremental Tier-1 trim audio");
 
+      // Step C: bidirectional convergence — lowering host_pin_reserve_bytes recovers Tier-1 slabs from Tier-2.
+      WeightBudgetConfig b_recover = b_trim;
+      b_recover.host_pin_reserve_bytes = 0u;
+      require(inc_dit.rebudget(shrink_vram, b_recover, stream),
+              "lowering pin reserve must recover spilled Tier-1 slabs");
+      const PieceSummary s3 = inc_dit.weights().summary();
+      require(inc_dit.weights().realize_count() == r0 + 1u && s3.tier1_slabs > s2.tier1_slabs &&
+                  s3.tier2_pieces < s2.tier2_pieces,
+              "bidirectional convergence must re-realize and restore Tier-1 slabs");
+      inc_dit.forward(in.view(0.6f), stream);
+      const auto [d3_v, d3_a] = download_outputs(in, cfg, stream);
+      require_bit_exact(d3_v, ref_v, "bidirectional Tier-1 recovery video");
+      require_bit_exact(d3_a, ref_a, "bidirectional Tier-1 recovery audio");
+
+      // VMM granule boundary shrink: plan_.vram_bytes <= target < vram_mapped_bytes must still shrink mapped <= target.
+      if (s3.vram_bytes > 0u && s3.vram_bytes < inc_dit.weights().vram_mapped_bytes()) {
+        const std::uint64_t r3 = inc_dit.weights().realize_count();
+        const std::size_t gran_target = s3.vram_bytes;
+        require(inc_dit.rebudget(gran_target, b_recover, stream),
+                "VMM granule boundary target must demote tail piece so mapped_bytes <= target");
+        require(inc_dit.weights().realize_count() == r3, "VMM granule shrink must stay incremental");
+        require(inc_dit.weights().vram_mapped_bytes() <= gran_target,
+                "VMM granule shrink must satisfy vram_mapped_bytes <= target");
+      }
+
       inc_dit.release_all();
+    }
+
+    // PinnedUploader bypass_page_cache=true parity (read_host, read_host_batch, upload_batch including unaligned offset).
+    {
+      const os::MappedFile mf(ckpt);
+      require(mf.size() > 8192u, "checkpoint must be > 8 KiB for unaligned O_DIRECT test");
+      PinnedUploader direct_up("magi2_odirect_test");
+      const std::size_t unaligned_off = 192u;
+      const std::size_t span_a = 4096u + 320u;
+      const std::size_t span_b = 1280u;
+      const std::size_t off_b = 4096u + 64u;
+
+      std::vector<std::byte> got_single(span_a, std::byte{0xAA});
+      direct_up.read_host(got_single.data(), ByteSource{nullptr, span_a, &mf, unaligned_off}, true);
+      require(std::memcmp(got_single.data(), mf.data() + unaligned_off, span_a) == 0,
+              "read_host(bypass_page_cache=true) must match file bytes at unaligned offset");
+
+      std::vector<std::byte> got_a(span_a, std::byte{0x55});
+      std::vector<std::byte> got_b(span_b, std::byte{0x55});
+      const std::array<HostCopy, 2> hbatch{{
+          HostCopy{got_a.data(), ByteSource{nullptr, span_a, &mf, unaligned_off}},
+          HostCopy{got_b.data(), ByteSource{nullptr, span_b, &mf, off_b}},
+      }};
+      direct_up.read_host_batch(hbatch, true);
+      require(std::memcmp(got_a.data(), mf.data() + unaligned_off, span_a) == 0 &&
+                  std::memcmp(got_b.data(), mf.data() + off_b, span_b) == 0,
+              "read_host_batch(bypass_page_cache=true) must match file bytes across coalesced unaligned spans");
+
+      Arena dev_buf;
+      dev_buf.ensure(checked::round_up(span_a, 256u) + checked::round_up(span_b, 256u));
+      const std::size_t dev_off_b = checked::round_up(span_a, 256u);
+      const std::array<DevCopy, 2> dbatch{{
+          DevCopy{dev_buf.at(0), ByteSource{nullptr, span_a, &mf, unaligned_off}},
+          DevCopy{dev_buf.at(dev_off_b), ByteSource{nullptr, span_b, &mf, off_b}},
+      }};
+      direct_up.upload_batch(dbatch, stream, true);
+      direct_up.drain();
+      std::vector<std::byte> dl_a(span_a);
+      std::vector<std::byte> dl_b(span_b);
+      direct_up.download(dl_a.data(), dev_buf.at(0), span_a, stream);
+      direct_up.download(dl_b.data(), dev_buf.at(dev_off_b), span_b, stream);
+      require(std::memcmp(dl_a.data(), mf.data() + unaligned_off, span_a) == 0 &&
+                  std::memcmp(dl_b.data(), mf.data() + off_b, span_b) == 0,
+              "upload_batch(bypass_page_cache=true) must match file bytes bit-exact");
+      direct_up.release_gpu();
+      direct_up.release_staging();
     }
   }
 

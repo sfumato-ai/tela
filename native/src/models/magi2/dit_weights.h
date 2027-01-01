@@ -181,6 +181,7 @@ class DitWeights {
   std::vector<std::vector<std::byte>> tier2_converted_;
   Pieces stream_pieces_;
   std::size_t post_upload_scratch_bytes_ = 0;
+  std::size_t last_vram_budget_ = 0;
   std::unique_ptr<PinnedUploader> uploader_;
   std::uint64_t weights_hash_ = 0;
   std::uint64_t tier_layout_hash_ = 0;
