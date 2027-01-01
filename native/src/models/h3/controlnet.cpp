@@ -203,8 +203,6 @@ std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format for
   return fp.blocks * fp.per_block + fp.shared;
 }
 
-// Pre-load planner estimate: only the non-block tensors + a couple of streamed ring slots.
-// See controlnet.h::deferred_bytes for why the full heap must not be charged up front.
 std::size_t deferred_estimate_bytes(const std::filesystem::path& path, linear::Format format, int ring_slots) {
   const Safetensors file(path);
   const ControlFootprint fp = footprint_of(file, path, format);

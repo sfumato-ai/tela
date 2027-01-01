@@ -706,10 +706,6 @@ WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model&
     const std::size_t non_block = (k_refiner_elems + k_cond_elems) * sizeof(__nv_bfloat16);
     deferred_dit_bytes = vram::sat_add(non_block, vram::sat_add(one_block, one_block));
     if (!opts.controlnet.path.empty()) {
-      // The ControlNet heap is streamed through the shared ring at runtime (Wave G), exactly like the
-      // DiT blocks above, so the probe reserves only the non-block tensors + a couple of ring slots.
-      // Charging the full heap here made 8 GB cards fall into a windowed plan, which --controlnet
-      // refuses upfront, even though the same render fits in one pass with ring streaming (#674).
       deferred_dit_bytes = vram::sat_add(
           deferred_dit_bytes,
           model::controlnet::deferred_estimate_bytes(opts.controlnet.path, model.profile.precision.weights));

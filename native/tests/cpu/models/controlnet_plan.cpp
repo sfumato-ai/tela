@@ -204,8 +204,6 @@ void test_plan_ring_edges_and_rebase() {
 }
 
 void test_deferred_planner_bytes() {
-  // #674: the pre-load window planner must charge the streamed footprint (non-block tensors + ring
-  // slots), never the whole heap, or 8 GB cards plan a windowed render that --controlnet rejects.
   const std::size_t per_block = 430 * k_mib;
   const std::size_t shared = 38 * k_mib;
   const std::size_t blocks = k_control_blocks;
@@ -215,11 +213,17 @@ void test_deferred_planner_bytes() {
           "deferred_bytes honours an explicit ring slot count");
   require(model::controlnet::deferred_bytes(blocks, per_block, shared, 0) == shared + per_block,
           "deferred_bytes clamps ring slots to at least one");
+  require(model::controlnet::deferred_bytes(blocks, per_block, shared, -1) == shared + per_block,
+          "deferred_bytes clamps negative ring slots to one");
   require(model::controlnet::deferred_bytes(0, per_block, shared) == shared, "deferred_bytes: no blocks -> shared only");
   require(model::controlnet::deferred_bytes(1, per_block, shared) == shared + per_block,
           "deferred_bytes clamps ring slots to the block count");
   require(model::controlnet::deferred_bytes(blocks, per_block, shared) < blocks * per_block + shared,
           "deferred_bytes stays below the full heap estimate");
+  require(model::controlnet::deferred_bytes(2, vram::k_size_max, shared) == vram::k_size_max,
+          "deferred_bytes saturates on overflow");
+  require(model::controlnet::deferred_bytes(2, per_block, vram::k_size_max) == vram::k_size_max,
+          "deferred_bytes saturates shared overflow");
 }
 
 }  // namespace

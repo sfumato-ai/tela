@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/checked.h"
 #include "core/heap.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
@@ -73,15 +74,11 @@ namespace controlnet {
 ControlHeader probe(const Safetensors& file, const std::filesystem::path& path);
 std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format format);
 
-// Bytes the pre-load window planner has to reserve for a ControlNet heap. Non-resident control
-// blocks stream through the shared ring at runtime (Wave G), like DiT blocks, so the planner
-// should charge the non-block tensors plus `ring_slots` blocks instead of the whole heap.
-// Charging the whole heap made 8 GB cards plan a windowed render, which --controlnet rejects.
-inline std::size_t deferred_bytes(std::size_t blocks, std::size_t per_block, std::size_t shared,
-                                  int ring_slots = 2) noexcept {
+inline constexpr std::size_t deferred_bytes(std::size_t blocks, std::size_t per_block, std::size_t shared,
+                                            int ring_slots = 2) noexcept {
   if (blocks == 0) return shared;
   const std::size_t slots = std::min<std::size_t>(std::size_t(ring_slots < 1 ? 1 : ring_slots), blocks);
-  return shared + slots * per_block;
+  return vram::sat_add(shared, vram::sat_mul(slots, per_block));
 }
 std::size_t deferred_estimate_bytes(const std::filesystem::path& path, linear::Format format, int ring_slots = 2);
 bool needs_conversion(const std::filesystem::path& path, linear::Format format);

@@ -51,6 +51,9 @@ namespace vram {
 
 constexpr std::size_t k_size_max = std::numeric_limits<std::size_t>::max();
 constexpr std::size_t sat_add(std::size_t a, std::size_t b) noexcept { return a > k_size_max - b ? k_size_max : a + b; }
+constexpr std::size_t sat_mul(std::size_t a, std::size_t b) noexcept {
+  return a == 0 || b == 0 ? 0 : (a > k_size_max / b ? k_size_max : a * b);
+}
 constexpr std::size_t sat_sub(std::size_t a, std::size_t b) noexcept { return a > b ? a - b : std::size_t{0}; }
 constexpr std::size_t usable_with_floor(std::size_t free_bytes, std::size_t floor_bytes, std::size_t cap_bytes,
                                         std::size_t fixed_bytes = 0, std::size_t owned_bytes = 0) noexcept {
