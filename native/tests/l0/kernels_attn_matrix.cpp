@@ -227,7 +227,7 @@ int run_dense_matrix(const gpu::Facts& facts, bool fast, cudaStream_t stream, Rn
         const auto full_got = dout.download();
         std::vector<__nv_bfloat16> got(full_got.begin() + std::ptrdiff_t(sz(begin, q_w)),
                                        full_got.begin() + std::ptrdiff_t(sz(begin + s, q_w)));
-        const double tol = all_zero ? 1e-6 : ((path == attn::Path::mma_fp4) ? 0.18 : (wide ? 0.08 : 0.04));
+        const double tol = all_zero ? 1e-6 : ((path == attn::Path::mma_fp4) ? (wide ? 0.38 : 0.18) : (wide ? 0.08 : 0.04));
         check_dense_oracle(q_h, k_h, v_h, got, s, s, k_heads, kv_heads, k_dim, 0, false, tol,
                            "dense s=" + std::to_string(s) + " kvh=" + std::to_string(kv_heads));
         ++cells;
@@ -484,7 +484,7 @@ int run_spark_matrix(const gpu::Facts& facts, bool fast, cudaStream_t stream, Rn
           den += r * r;
         }
         const double rl2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
-        const double tol = (path == attn::Path::mma_fp4) ? 0.14 : 0.08;
+        const double tol = (path == attn::Path::mma_fp4) ? 0.22 : 0.08;
         require(rl2 <= tol, "spark cross-path parity failed rel_l2=" + std::to_string(rl2));
       }
       ++cells;

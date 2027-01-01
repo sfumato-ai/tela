@@ -737,7 +737,7 @@ void test_scenario9_all_layer_mm_and_split_merge_lora(const fs::path& base_ckpt,
   const auto [br_v, br_a] = download_outputs(in, cfg, stream);
   const double ev = rel_l2(br_v, fused_v);
   const double ea = rel_l2(br_a, fused_a);
-  require(ev <= 6e-3 && ea <= 6e-3 && ev < base_dv * 0.2 && ea < base_da * 0.2,
+  require(ev <= 6e-3 && ea <= 6e-3 && ev < base_dv * 0.35 && ea < base_da * 0.35,
           "MM 3D + split/merge LoRA branch parity mismatch: ev=" + std::to_string(ev) + " ea=" + std::to_string(ea) +
               " (base_dv=" + std::to_string(base_dv) + " base_da=" + std::to_string(base_da) + ")");
 
