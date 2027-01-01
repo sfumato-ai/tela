@@ -4,6 +4,7 @@
 
 #include "core/bump.h"
 #include "core/heap.h"
+#include "core/os.h"
 #include "kernels/linear/ext.h"
 #include "seppia_shim/dense.h"
 #include "seppia_shim/gdn.h"
@@ -203,15 +204,39 @@ struct ModelPlan {
   VisionPlan vision;
 };
 
+struct RawCopy {
+  std::size_t dst_offset = 0;
+  ByteSource src;
+};
+
+struct ConvCopy {
+  std::size_t dst_offset = 0;
+  std::size_t host_offset = 0;
+  std::size_t bytes = 0;
+};
+
+struct StagedCopies {
+  std::vector<RawCopy> raw;
+  std::vector<ConvCopy> conv;
+  std::vector<std::byte> conv_data;
+};
+
 ModelPlan build_model_plan(const checkpoint::Meta& meta, const Config& cfg, int loaded_layers);
+
+void collect_vec_copies(const checkpoint::Meta& meta, const os::MappedFile* gguf_file, const VecPlan& plan,
+                        std::size_t base_offset, StagedCopies& out);
+
+void collect_layer_copies(const checkpoint::Meta& meta, const os::MappedFile* gguf_file, const LayerPlan& plan,
+                          std::size_t base_offset, StagedCopies& out);
+
+void collect_vision_copies(const checkpoint::Meta& meta, const VisionPlan& plan, std::size_t base_offset,
+                           StagedCopies& out);
 
 void stage_layer_host(const checkpoint::Meta& meta, const LayerPlan& plan, std::byte* host_dst);
 
 void stage_vec_host(const checkpoint::Meta& meta, const VecPlan& plan, float* dst);
 
 LayerDevice bind_layer_device(const LayerPlan& plan, const std::byte* dev_base) noexcept;
-
-void stage_vision_host(const checkpoint::Meta& meta, const VisionPlan& plan, std::byte* host_dst);
 
 VisionDevice bind_vision_device(const VisionPlan& plan, const std::byte* dev_base);
 

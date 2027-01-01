@@ -245,6 +245,23 @@ void test_async_double_buffer_parity_fallback_and_unwind(GpuContext& ctx) {
   TELA_TEST_CHECK(!enc->is_streamed() && !enc->is_double_buffered());
   enc->evict();
 
+  {
+    tela::qwen35::OpenOptions trim_opts{};
+    trim_opts.max_layers = 3;
+    auto enc_trim = tela::qwen35::Encoder::open(ckpt_path, {}, trim_opts);
+    TELA_TEST_EQ(enc_trim->loaded_layers(), 3);
+    const std::array<int, 2> trim_taps = {0, 2};
+    tela::qwen35::EncodeRequest trim_req = req;
+    trim_req.tap_layers = trim_taps;
+    const auto out_trim = enc_trim->encode(trim_req, ctx.stream.get());
+    TELA_TEST_EQ(out_trim.taps.size(), 2u);
+    for (std::size_t ti = 0; ti < 2u; ++ti) {
+      TELA_TEST_CHECK(std::memcmp(out_resident.taps[ti].data(), out_trim.taps[ti].data(),
+                                  out_trim.taps[ti].size() * sizeof(__nv_bfloat16)) == 0);
+    }
+    enc_trim->evict();
+  }
+
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
   const std::size_t double_floor = 2 * plan.max_layer_bytes + 4 * MiB;

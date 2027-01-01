@@ -2317,6 +2317,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       qwen35::OpenOptions qopts{};
       qopts.device = device_;
       qopts.vram_budget_bytes = budget_cfg_.vram_cap_bytes;
+      qopts.max_layers = k_qwen35_feature_layer + 1;
       text_enc_ = qwen35::Encoder::open(text_encoder_path_, tokenizer_path_, qopts);
     }
     TELA_CHECK(text_enc_->tokenizer() != nullptr, "magi2: Qwen3.5 encoder has no tokenizer");

@@ -147,6 +147,18 @@ Config probe_gguf_config(const sw::gguf::File& gguf) {
   };
 
   cfg.num_layers = kv_int("block_count", 0);
+  const int nextn = kv_int("nextn_predict_layers", 0);
+  if (nextn > 0 && cfg.num_layers > nextn) {
+    const std::string p = "blk." + std::to_string(cfg.num_layers - nextn) + ".";
+    if (gguf.contains(p + "nextn.eh_proj.weight") || !gguf.contains(p + "attn_norm.weight")) {
+      cfg.num_layers -= nextn;
+    }
+  }
+  int detected_layers = 0;
+  while (gguf.contains("blk." + std::to_string(detected_layers) + ".attn_norm.weight")) ++detected_layers;
+  if (detected_layers > 0 && (cfg.num_layers <= 0 || detected_layers < cfg.num_layers)) {
+    cfg.num_layers = detected_layers;
+  }
   cfg.hidden = kv_int("embedding_length", 0);
   cfg.inter = kv_int("feed_forward_length", 0);
   cfg.q_heads = kv_int("attention.head_count", 0);
@@ -676,16 +688,31 @@ detail::VisionLinearPlan plan_vision_linear(const Safetensors& st, const std::st
   return vl;
 }
 
-void stage_bf16_vec_st(const Safetensors& st, const detail::Bf16VecPlan& v, std::byte* host_dst) {
+std::size_t alloc_conv(detail::StagedCopies& out, std::size_t bytes) {
+  const std::size_t off = round_up(out.conv_data.size(), std::size_t(16));
+  out.conv_data.resize(checked::add(off, bytes));
+  return off;
+}
+
+ByteSource gguf_source(const sw::gguf::TensorInfo& t, const os::MappedFile* gguf_file) noexcept {
+  if (gguf_file != nullptr && t.file_offset <= gguf_file->size() && t.bytes <= gguf_file->size() - t.file_offset) {
+    return ByteSource{t.data, t.bytes, gguf_file, static_cast<std::size_t>(t.file_offset)};
+  }
+  return ByteSource{t.data, t.bytes, nullptr, 0};
+}
+
+void collect_bf16_vec_st(const Safetensors& st, const detail::Bf16VecPlan& v, std::size_t base_offset,
+                         detail::StagedCopies& out) {
   if (v.count == 0) return;
   const TensorView& tv = st.at(v.name);
-  auto* dst = reinterpret_cast<std::uint16_t*>(host_dst + v.offset);
+  const std::size_t bytes = checked::mul(v.count, sizeof(std::uint16_t));
   if (tv.dtype == Dtype::bf16) {
-    TELA_CHECK(tv.bytes == checked::mul(v.count, sizeof(std::uint16_t)),
-               "qwen35: BF16 vector byte mismatch for " + v.name);
-    std::memcpy(dst, tv.data, tv.bytes);
+    TELA_CHECK(tv.bytes == bytes, "qwen35: BF16 vector byte mismatch for " + v.name);
+    out.raw.push_back(detail::RawCopy{checked::add(base_offset, v.offset), st.slice(tv)});
   } else {
-    read_bf16_bits_into(st, v.name, dst, v.count);
+    const std::size_t hoff = alloc_conv(out, bytes);
+    read_bf16_bits_into(st, v.name, reinterpret_cast<std::uint16_t*>(out.conv_data.data() + hoff), v.count);
+    out.conv.push_back(detail::ConvCopy{checked::add(base_offset, v.offset), hoff, bytes});
   }
 }
 
@@ -724,66 +751,92 @@ detail::VisionPlan build_vision_plan(const Safetensors& st, const VisionConfig& 
   return vp;
 }
 
-void stage_matrix_gguf(const sw::gguf::File& gguf, const detail::MatrixPlan& p, std::byte* host_dst) {
+void collect_matrix_gguf(const sw::gguf::File& gguf, const os::MappedFile* gguf_file, const detail::MatrixPlan& p,
+                         std::size_t base_offset, detail::StagedCopies& out) {
   if (p.data_bytes == 0) return;
   const auto& t = gguf.require(p.name);
-  std::byte* dst = host_dst + p.data_offset;
+  const std::size_t dst_off = checked::add(base_offset, p.data_offset);
   if (!p.convert_to_bf16) {
     TELA_CHECK(t.bytes == p.data_bytes, "qwen35: GGUF byte size mismatch for " + p.name);
-    std::memcpy(dst, t.data, p.data_bytes);
+    out.raw.push_back(detail::RawCopy{dst_off, gguf_source(t, gguf_file)});
     return;
   }
   const std::size_t elems = static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(p.cols);
-  auto* out16 = reinterpret_cast<std::uint16_t*>(dst);
+  const std::size_t hoff = alloc_conv(out, p.data_bytes);
+  auto* out16 = reinterpret_cast<std::uint16_t*>(out.conv_data.data() + hoff);
   if (p.src_storage == sw::Storage::f32) {
     convert_f32_bytes_to_bf16(t.data, out16, elems);
   } else {
     convert_f16_bytes_to_bf16(t.data, out16, elems);
   }
+  out.conv.push_back(detail::ConvCopy{dst_off, hoff, p.data_bytes});
 }
 
-void stage_matrix_st(const Safetensors& st, const detail::MatrixPlan& p, std::byte* host_dst) {
+void collect_matrix_st(const Safetensors& st, const detail::MatrixPlan& p, std::size_t base_offset,
+                       detail::StagedCopies& out) {
   if (p.data_bytes == 0) return;
   const TensorView& tv = st.at(p.name);
-  std::byte* dst = host_dst + p.data_offset;
+  const std::size_t data_dst = checked::add(base_offset, p.data_offset);
   if (p.convert_to_bf16) {
     const std::size_t elems = static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(p.cols);
-    read_bf16_bits_into(st, p.name, reinterpret_cast<std::uint16_t*>(dst), elems);
+    const std::size_t hoff = alloc_conv(out, p.data_bytes);
+    read_bf16_bits_into(st, p.name, reinterpret_cast<std::uint16_t*>(out.conv_data.data() + hoff), elems);
+    out.conv.push_back(detail::ConvCopy{data_dst, hoff, p.data_bytes});
   } else {
     TELA_CHECK(tv.bytes == p.data_bytes, "qwen35: Safetensors byte size mismatch for " + p.name);
-    std::memcpy(dst, tv.data, p.data_bytes);
+    out.raw.push_back(detail::RawCopy{data_dst, st.slice(tv)});
   }
 
+  auto push_f32_tensor = [&](const std::string& tname, std::size_t off, std::size_t expected_bytes) {
+    const TensorView& fv = st.at(tname);
+    const std::size_t dst_off = checked::add(base_offset, off);
+    if (fv.dtype == Dtype::f32 && fv.bytes == expected_bytes) {
+      out.raw.push_back(detail::RawCopy{dst_off, st.slice(fv)});
+    } else {
+      const std::size_t hoff = alloc_conv(out, expected_bytes);
+      read_into(st, tname, reinterpret_cast<float*>(out.conv_data.data() + hoff), expected_bytes / sizeof(float));
+      out.conv.push_back(detail::ConvCopy{dst_off, hoff, expected_bytes});
+    }
+  };
+
   if (p.is_asym_w4a8) {
-    read_into(st, p.codebook_name, reinterpret_cast<float*>(host_dst + p.codebook_offset),
-              static_cast<std::size_t>(linear::asym_w4a8::k_codebook_size));
-    read_into(st, p.s_channel_name, reinterpret_cast<float*>(host_dst + p.s_channel_offset),
-              static_cast<std::size_t>(p.rows));
+    push_f32_tensor(p.codebook_name, p.codebook_offset, p.codebook_bytes);
+    push_f32_tensor(p.s_channel_name, p.s_channel_offset, p.s_channel_bytes);
     const TensorView& rv = st.at(p.s_rel_name);
     TELA_CHECK(rv.bytes == p.s_rel_bytes, "qwen35: asym_w4a8 s_rel byte mismatch for " + p.s_rel_name);
-    std::memcpy(host_dst + p.s_rel_offset, rv.data, p.s_rel_bytes);
+    out.raw.push_back(detail::RawCopy{checked::add(base_offset, p.s_rel_offset), st.slice(rv)});
     return;
   }
 
   if (p.scale_bytes > 0) {
-    std::byte* sdst = host_dst + p.scale_offset;
     if (p.format == sw::QuantFormat::nvfp4 || p.format == sw::QuantFormat::exl3) {
       const TensorView& sv = st.at(p.scale_name);
       TELA_CHECK(sv.bytes == p.scale_bytes, "qwen35: scale byte mismatch for " + p.scale_name);
-      std::memcpy(sdst, sv.data, p.scale_bytes);
+      out.raw.push_back(detail::RawCopy{checked::add(base_offset, p.scale_offset), st.slice(sv)});
     } else if (p.broadcast_scalar_scale) {
       const float val = static_cast<float>(read_scalar_f64(st, p.scale_name));
-      auto* fdst = reinterpret_cast<float*>(sdst);
+      const std::size_t hoff = alloc_conv(out, p.scale_bytes);
+      auto* fdst = reinterpret_cast<float*>(out.conv_data.data() + hoff);
       std::fill(fdst, fdst + (p.scale_bytes / sizeof(float)), val);
+      out.conv.push_back(detail::ConvCopy{checked::add(base_offset, p.scale_offset), hoff, p.scale_bytes});
     } else {
-      read_into(st, p.scale_name, reinterpret_cast<float*>(sdst), p.scale_bytes / sizeof(float));
+      push_f32_tensor(p.scale_name, p.scale_offset, p.scale_bytes);
     }
   }
 
   if (p.zero_bytes > 0) {
     const TensorView& zv = st.at(p.zero_name);
     TELA_CHECK(zv.bytes == p.zero_bytes, "qwen35: zero/svh byte mismatch for " + p.zero_name);
-    std::memcpy(host_dst + p.zero_offset, zv.data, p.zero_bytes);
+    out.raw.push_back(detail::RawCopy{checked::add(base_offset, p.zero_offset), st.slice(zv)});
+  }
+}
+
+void apply_copies_host(const detail::StagedCopies& copies, std::byte* host_dst) {
+  for (const detail::RawCopy& rc : copies.raw) {
+    std::memcpy(host_dst + rc.dst_offset, rc.src.ptr(), rc.src.bytes);
+  }
+  for (const detail::ConvCopy& cc : copies.conv) {
+    std::memcpy(host_dst + cc.dst_offset, copies.conv_data.data() + cc.host_offset, cc.bytes);
   }
 }
 
@@ -1027,43 +1080,75 @@ void stage_vec_host(const checkpoint::Meta& meta, const VecPlan& plan, float* ds
   }
 }
 
-void stage_layer_host(const checkpoint::Meta& meta, const LayerPlan& plan, std::byte* host_dst) {
-  const auto stage_vec = [&](const VecPlan& vp) {
-    if (vp.count > 0) stage_vec_host(meta, vp, reinterpret_cast<float*>(host_dst + vp.offset));
-  };
-  const auto stage_mat = [&](const MatrixPlan& mp) {
+void collect_vec_copies(const checkpoint::Meta& meta, const os::MappedFile* gguf_file, const VecPlan& plan,
+                        std::size_t base_offset, StagedCopies& out) {
+  if (plan.count == 0) return;
+  const std::size_t bytes = checked::mul(plan.count, sizeof(float));
+  const std::size_t dst_off = checked::add(base_offset, plan.offset);
+  if (!plan.add_one) {
+    if (const auto* gm = std::get_if<checkpoint::GgufMeta>(&meta)) {
+      const auto& t = gm->file.require(plan.name);
+      if (t.storage == sw::Storage::f32 && t.bytes == bytes) {
+        out.raw.push_back(RawCopy{dst_off, gguf_source(t, gguf_file)});
+        return;
+      }
+    } else {
+      const Safetensors* st = checkpoint::as_safetensors(meta);
+      TELA_CHECK(st != nullptr, "qwen35: expected Safetensors");
+      const TensorView& tv = st->at(plan.name);
+      if (tv.dtype == Dtype::f32 && tv.bytes == bytes) {
+        out.raw.push_back(RawCopy{dst_off, st->slice(tv)});
+        return;
+      }
+    }
+  }
+  const std::size_t hoff = alloc_conv(out, bytes);
+  stage_vec_host(meta, plan, reinterpret_cast<float*>(out.conv_data.data() + hoff));
+  out.conv.push_back(ConvCopy{dst_off, hoff, bytes});
+}
+
+void collect_layer_copies(const checkpoint::Meta& meta, const os::MappedFile* gguf_file, const LayerPlan& plan,
+                          std::size_t base_offset, StagedCopies& out) {
+  const auto push_vec = [&](const VecPlan& vp) { collect_vec_copies(meta, gguf_file, vp, base_offset, out); };
+  const auto push_mat = [&](const MatrixPlan& mp) {
     if (mp.data_bytes == 0) return;
     if (const auto* gm = std::get_if<checkpoint::GgufMeta>(&meta)) {
-      stage_matrix_gguf(gm->file, mp, host_dst);
+      collect_matrix_gguf(gm->file, gguf_file, mp, base_offset, out);
     } else {
-      stage_matrix_st(*checkpoint::as_safetensors(meta), mp, host_dst);
+      collect_matrix_st(*checkpoint::as_safetensors(meta), mp, base_offset, out);
     }
   };
 
-  stage_vec(plan.input_norm);
-  stage_vec(plan.post_norm);
+  push_vec(plan.input_norm);
+  push_vec(plan.post_norm);
   if (plan.kind == LayerKind::gdn) {
-    stage_mat(plan.qkv);
-    stage_mat(plan.z);
-    stage_mat(plan.a);
-    stage_mat(plan.b);
-    stage_mat(plan.ba);
-    stage_mat(plan.gdn_out);
-    stage_vec(plan.conv_w);
-    stage_vec(plan.a_log);
-    stage_vec(plan.dt_bias);
-    stage_vec(plan.gdn_norm);
+    push_mat(plan.qkv);
+    push_mat(plan.z);
+    push_mat(plan.a);
+    push_mat(plan.b);
+    push_mat(plan.ba);
+    push_mat(plan.gdn_out);
+    push_vec(plan.conv_w);
+    push_vec(plan.a_log);
+    push_vec(plan.dt_bias);
+    push_vec(plan.gdn_norm);
   } else {
-    stage_mat(plan.q_proj);
-    stage_mat(plan.k_proj);
-    stage_mat(plan.v_proj);
-    stage_mat(plan.o_proj);
-    stage_vec(plan.q_norm);
-    stage_vec(plan.k_norm);
+    push_mat(plan.q_proj);
+    push_mat(plan.k_proj);
+    push_mat(plan.v_proj);
+    push_mat(plan.o_proj);
+    push_vec(plan.q_norm);
+    push_vec(plan.k_norm);
   }
-  stage_mat(plan.mlp_gate);
-  stage_mat(plan.mlp_up);
-  stage_mat(plan.mlp_down);
+  push_mat(plan.mlp_gate);
+  push_mat(plan.mlp_up);
+  push_mat(plan.mlp_down);
+}
+
+void stage_layer_host(const checkpoint::Meta& meta, const LayerPlan& plan, std::byte* host_dst) {
+  StagedCopies copies{};
+  collect_layer_copies(meta, nullptr, plan, 0u, copies);
+  apply_copies_host(copies, host_dst);
 }
 
 LayerDevice bind_layer_device(const LayerPlan& plan, const std::byte* dev_base) noexcept {
@@ -1101,31 +1186,32 @@ LayerDevice bind_layer_device(const LayerPlan& plan, const std::byte* dev_base) 
   return d;
 }
 
-void stage_vision_host(const checkpoint::Meta& meta, const VisionPlan& plan, std::byte* host_dst) {
+void collect_vision_copies(const checkpoint::Meta& meta, const VisionPlan& plan, std::size_t base_offset,
+                           StagedCopies& out) {
   TELA_CHECK(plan.present, "qwen35: vision plan is not present");
   const Safetensors* st_ptr = checkpoint::as_safetensors(meta);
   TELA_CHECK(st_ptr != nullptr, "qwen35: vision staging requires Safetensors checkpoint");
   const Safetensors& st = *st_ptr;
-  auto stage_lin = [&](const VisionLinearPlan& vl) {
-    stage_matrix_st(st, vl.weight, host_dst);
-    stage_bf16_vec_st(st, vl.bias, host_dst);
+  auto push_lin = [&](const VisionLinearPlan& vl) {
+    collect_matrix_st(st, vl.weight, base_offset, out);
+    collect_bf16_vec_st(st, vl.bias, base_offset, out);
   };
-  stage_lin(plan.patch_proj);
-  stage_bf16_vec_st(st, plan.pos_embed, host_dst);
+  push_lin(plan.patch_proj);
+  collect_bf16_vec_st(st, plan.pos_embed, base_offset, out);
   for (const VisionBlockPlan& blk : plan.blocks) {
-    stage_bf16_vec_st(st, blk.norm1_w, host_dst);
-    stage_bf16_vec_st(st, blk.norm1_b, host_dst);
-    stage_bf16_vec_st(st, blk.norm2_w, host_dst);
-    stage_bf16_vec_st(st, blk.norm2_b, host_dst);
-    stage_lin(blk.qkv);
-    stage_lin(blk.proj);
-    stage_lin(blk.fc1);
-    stage_lin(blk.fc2);
+    collect_bf16_vec_st(st, blk.norm1_w, base_offset, out);
+    collect_bf16_vec_st(st, blk.norm1_b, base_offset, out);
+    collect_bf16_vec_st(st, blk.norm2_w, base_offset, out);
+    collect_bf16_vec_st(st, blk.norm2_b, base_offset, out);
+    push_lin(blk.qkv);
+    push_lin(blk.proj);
+    push_lin(blk.fc1);
+    push_lin(blk.fc2);
   }
-  stage_bf16_vec_st(st, plan.merger_norm_w, host_dst);
-  stage_bf16_vec_st(st, plan.merger_norm_b, host_dst);
-  stage_lin(plan.merger_fc1);
-  stage_lin(plan.merger_fc2);
+  collect_bf16_vec_st(st, plan.merger_norm_w, base_offset, out);
+  collect_bf16_vec_st(st, plan.merger_norm_b, base_offset, out);
+  push_lin(plan.merger_fc1);
+  push_lin(plan.merger_fc2);
 }
 
 VisionDevice bind_vision_device(const VisionPlan& plan, const std::byte* dev_base) {
