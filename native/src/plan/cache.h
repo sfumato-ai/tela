@@ -111,4 +111,17 @@ class ReblockCache {
   bool d2h_pending_ = false;
 };
 
+struct TableStage {
+  std::unique_ptr<Pinned> buf;
+  gpu::Event done;
+  int device = -1;
+  mutable bool in_flight = false;
+
+  ~TableStage() noexcept;
+  std::size_t host_bytes() const noexcept;
+  void wait() const noexcept;
+  void release() noexcept;
+  void upload(void* dst, const void* src, std::size_t bytes, cudaStream_t stream);
+};
+
 }  // namespace tela::plan

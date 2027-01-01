@@ -76,63 +76,56 @@ struct AdaptiveBoundary {
   }
 };
 
-struct TableStage {
-  std::unique_ptr<Pinned> buf;
-  gpu::Event done;
-  int device = -1;
-  mutable bool in_flight = false;
+TableStage::~TableStage() noexcept { release(); }
 
-  ~TableStage() noexcept { release(); }
+std::size_t TableStage::host_bytes() const noexcept { return (buf && buf->is_pinned()) ? buf->size() : 0u; }
 
-  std::size_t host_bytes() const noexcept { return (buf && buf->is_pinned()) ? buf->size() : 0u; }
+void TableStage::wait() const noexcept {
+  if (!in_flight || !done) return;
+  const gpu::NothrowDeviceGuard dg(device);
+  gpu::drain_teardown(done);
+  in_flight = false;
+}
 
-  void wait() const noexcept {
-    if (!in_flight || !done) return;
-    const gpu::NothrowDeviceGuard dg(device);
-    gpu::drain_teardown(done);
+void TableStage::release() noexcept {
+  wait();
+  const gpu::NothrowDeviceGuard dg(device);
+  done.reset();
+  buf.reset();
+  device = -1;
+}
+
+void TableStage::upload(void* dst, const void* src, std::size_t bytes, cudaStream_t stream) {
+  if (bytes == 0) return;
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  if (in_flight && done) {
+    const gpu::DeviceGuard dg(device);
+    gpu::sync_stage(done);
     in_flight = false;
   }
-
-  void release() noexcept {
-    wait();
-    const gpu::NothrowDeviceGuard dg(device);
-    done.reset();
+  if (device != dev) {
+    release();
+    device = dev;
+  }
+  if (!buf || buf->size() < bytes) {
     buf.reset();
-    device = -1;
+    buf = try_pin(bytes, os::host_pin_headroom_bytes());
+    if (buf && !buf->is_pinned()) buf.reset();
   }
-
-  void upload(void* dst, const void* src, std::size_t bytes, cudaStream_t stream) {
-    if (bytes == 0) return;
-    int dev = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    if (in_flight && done) {
-      const gpu::DeviceGuard dg(device);
-      gpu::sync_stage(done);
-      in_flight = false;
-    }
-    if (device != dev) {
-      release();
-      device = dev;
-    }
-    if (!buf || buf->size() < bytes) {
-      buf.reset();
-      buf = try_pin(bytes, os::host_pin_headroom_bytes());
-      if (buf && !buf->is_pinned()) buf.reset();
-    }
-    if (buf && buf->is_pinned()) {
-      std::memcpy(buf->data(), src, bytes);
-      if (!done) done = gpu::Event::create();
-      CUDA_CHECK(cudaMemcpyAsync(dst, buf->data(), bytes, cudaMemcpyHostToDevice, stream));
-      ScopeGuard drain_on_err([stream] { gpu::drain_teardown(stream); });
-      done.record(stream);
-      in_flight = true;
-      drain_on_err.dismiss();
-      return;
-    }
-    CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream));
-    gpu::sync_setup(stream);
+  if (buf && buf->is_pinned()) {
+    std::memcpy(buf->data(), src, bytes);
+    if (!done) done = gpu::Event::create();
+    CUDA_CHECK(cudaMemcpyAsync(dst, buf->data(), bytes, cudaMemcpyHostToDevice, stream));
+    ScopeGuard drain_on_err([stream] { gpu::drain_teardown(stream); });
+    done.record(stream);
+    in_flight = true;
+    drain_on_err.dismiss();
+    return;
   }
-};
+  CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);
+}
 
 namespace {
 
@@ -422,7 +415,9 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
   const bool ref_active = ref_cache_active(settings, layout);
   const bool active_samples_only = use_active_spark_samples(settings, layout, dims.blocks);
   if (check_spark_eligible(settings, layout)) {
-    spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, active_samples_only);
+    if (!resources.table_stage) resources.table_stage = std::make_unique<TableStage>();
+    spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, active_samples_only,
+                 resources.table_stage.get());
     if (prepare_reblock && settings.reblock_reuse) {
       if (!resources.reblock_cache) resources.reblock_cache = std::make_unique<ReblockCache>();
       resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads);

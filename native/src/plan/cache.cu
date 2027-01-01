@@ -27,11 +27,6 @@ int active_cuda_device() noexcept {
   return dev;
 }
 
-std::size_t raw_kv_bytes(int reusable_rows, int heads, int head_dim) {
-  return std::size_t(reusable_rows) * std::size_t(heads) *
-         (2 * std::size_t(head_dim) * sizeof(std::int8_t) + 2 * sizeof(float));
-}
-
 __global__ void rel_l1_accum_kernel(const float* curr, const float* prev, std::size_t count, double* out_pair) {
   __shared__ double s_diff[256], s_ref[256];
   double d = 0.0, r = 0.0;
@@ -114,9 +109,7 @@ void ReuseCache::release() noexcept {
 }
 
 std::size_t ReuseCache::slot_bytes(int reusable_rows, int heads, int head_dim) {
-  return (reusable_rows > 0 && heads > 0 && head_dim > 0)
-             ? round_up(raw_kv_bytes(reusable_rows, heads, head_dim), 256)
-             : 0;
+  return reuse_slot_bytes(reusable_rows, heads, head_dim);
 }
 
 std::size_t ReuseCache::boundary_bytes(int reusable_rows, int hidden) {
@@ -147,8 +140,8 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, int head_dim,
     return;
   }
   if (!ring_device) throw std::runtime_error("reuse cache: null device staging buffer");
-  const std::size_t next_copy_bytes = raw_kv_bytes(reusable_rows, heads, head_dim);
-  const std::size_t next_slot_bytes = slot_bytes(reusable_rows, heads, head_dim);
+  const std::size_t next_copy_bytes = reuse_raw_kv_bytes(reusable_rows, heads, head_dim);
+  const std::size_t next_slot_bytes = reuse_slot_bytes(reusable_rows, heads, head_dim);
   const std::size_t next_h_bytes = std::size_t(reusable_rows) * std::size_t(hidden) * sizeof(__nv_bfloat16);
   const std::size_t b_bytes = boundary_bytes(reusable_rows, hidden);
   std::size_t need = std::size_t(blocks) * next_slot_bytes + b_bytes;

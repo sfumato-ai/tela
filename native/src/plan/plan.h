@@ -116,7 +116,7 @@ std::vector<std::int32_t> samples(const plan::Layout& layout, bool active_only);
 std::size_t state_bytes(const plan::Layout& layout, int heads);
 std::size_t scratch_bytes(const plan::Layout& layout, int heads);
 void begin(const plan::Layout& layout, int heads, void* state, cudaStream_t stream,
-           bool active_samples_only = false);
+           bool active_samples_only = false, TableStage* stage = nullptr);
 SparkTables tables(const plan::Layout& layout, int heads, const void* spark_state);
 bool reuse_permutation(const Settings& settings, const Position& at, int warmup, bool cache_can_reuse);
 attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,

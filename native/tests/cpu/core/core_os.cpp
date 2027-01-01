@@ -768,13 +768,16 @@ void test_windows_pin_guardrails() {
   require(os::detail::windows_commit_available_bytes(k_max - 10, 100) == k_max,
           "windows_commit_available_bytes saturates cleanly at SIZE_MAX");
 
-  require(os::host_pin_free_bytes(win16_tight_commit, 0, std::nullopt, false) == 12 * k_g,
-          "Linux 16 GiB keeps (total/4)*3 = 12 GiB unchanged");
-  require(os::host_pin_free_bytes(win32_tight_commit, 0, std::nullopt, false) == 24 * k_g,
-          "Linux 32 GiB keeps (total/4)*3 = 24 GiB unchanged");
-  require(os::host_pin_free_bytes(win64_roomy, 10 * k_g, std::nullopt, false) == 38 * k_g,
-          "Linux 64 GiB keeps (total/4)*3 - pinned = 38 GiB unchanged");
-  require(os::host_pin_free_bytes(win_max, 0, std::nullopt, false) == (k_max / 4) * 3,
+  require(os::host_pin_free_bytes(win16_tight_commit, 0, std::nullopt, false) == 14 * k_g,
+          "Linux 16 GiB grants min((total/8)*7, total-reserve) = 14 GiB");
+  require(os::host_pin_free_bytes(win32_tight_commit, 0, std::nullopt, false) == 28 * k_g,
+          "Linux 32 GiB grants min((total/8)*7, total-reserve) = 28 GiB");
+  require(os::host_pin_free_bytes(win64_roomy, 10 * k_g, std::nullopt, false) == 46 * k_g,
+          "Linux 64 GiB grants 56 GiB - 10 GiB pinned = 46 GiB");
+  const os::HostMemInfo linux128{128 * k_g, 120 * k_g, 120 * k_g, 0};
+  require(os::host_pin_free_bytes(linux128, 0, std::nullopt, false) == 112 * k_g,
+          "Linux 128 GiB grants (total/8)*7 = 112 GiB");
+  require(os::host_pin_free_bytes(win_max, 0, std::nullopt, false) == (k_max / 8) * 7,
           "Linux SIZE_MAX is overflow-safe");
 
   check::EnvGuard pin_guard("TELA_HOST_PIN_LIMIT_MB");

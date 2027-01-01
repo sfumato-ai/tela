@@ -126,6 +126,21 @@ inline std::string ref_cache_mode_label(const Settings& settings) {
   return "dna:" + detail::format_step_mask(settings.ref_cache_mask, 64);
 }
 
+inline constexpr std::size_t k_reuse_align = 256u;
+
+inline constexpr std::size_t reuse_raw_kv_bytes(int reusable_rows, int heads, int head_dim) noexcept {
+  if (reusable_rows <= 0 || heads <= 0 || head_dim <= 0) return 0u;
+  const std::size_t row_head_bytes =
+      2u * static_cast<std::size_t>(head_dim) * sizeof(std::int8_t) + 2u * sizeof(float);
+  return static_cast<std::size_t>(reusable_rows) * static_cast<std::size_t>(heads) * row_head_bytes;
+}
+
+inline constexpr std::size_t reuse_slot_bytes(int reusable_rows, int heads, int head_dim) noexcept {
+  const std::size_t raw = reuse_raw_kv_bytes(reusable_rows, heads, head_dim);
+  if (raw == 0u) return 0u;
+  return (raw + k_reuse_align - 1u) & ~(k_reuse_align - 1u);
+}
+
 inline std::size_t reuse_pin_bytes(const Settings& settings, const Layout& layout, const ModelDims& dims) {
   if (dims.blocks <= 0 || dims.heads <= 0 || dims.head_dim <= 0 || layout.rows <= 0) return 0u;
   const int reusable = layout.rows - layout.reusable_begin;
@@ -151,13 +166,8 @@ inline std::size_t reuse_pin_bytes(const Settings& settings, const Layout& layou
   if (max_blocks <= 0) return 0u;
 
   constexpr std::size_t k_bf16_bytes = 2u;
-  constexpr std::size_t k_reuse_align = 256u;
-  const std::size_t eff_kv_heads = static_cast<std::size_t>(dims.effective_kv_heads());
   const std::size_t eff_boundary_dim = static_cast<std::size_t>(dims.effective_boundary_dim());
-  const std::size_t raw_kv = checked::mul(
-      checked::mul(std::size_t(2) * static_cast<std::size_t>(reusable), eff_kv_heads),
-      checked::mul(static_cast<std::size_t>(dims.head_dim), k_bf16_bytes));
-  const std::size_t slot_b = checked::round_up(raw_kv, k_reuse_align);
+  const std::size_t slot_b = reuse_slot_bytes(reusable, dims.effective_kv_heads(), dims.head_dim);
   const std::size_t bound_b =
       checked::round_up(checked::mul(checked::mul(static_cast<std::size_t>(reusable), eff_boundary_dim), k_bf16_bytes),
                         k_reuse_align);

@@ -2340,7 +2340,7 @@ void test_pick_moe_token_chunk() {
                    "infeasible budget must report fits=false and exact min_required_bytes");
   }
 
-  // Exact plan::reuse_pin_bytes() (zero k_default_ref_rows=4096, matches plan/make.cpp bit-exact).
+  // Exact plan::reuse_pin_bytes() (INT8 K/V + F32 scales via SSOT reuse_slot_bytes, matches ReuseCache::prepare).
   {
     plan::Settings rs{};
     rs.reuse_blocks = 10;
@@ -2348,11 +2348,15 @@ void test_pick_moe_token_chunk() {
     const plan::Layout lay = m2::make_plan_layout(1024, 768);
     const plan::ModelDims dims{40, 64, 128, 6144, 8, 24576};
     const int expected_blocks = plan::scaled_blocks(plan::k_adaptive_max_ratio, 40);
-    const std::size_t slot_b = checked::round_up(std::size_t(2) * 256u * 8u * 128u * 2u, 256u);
+    const std::size_t expected_slot = checked::round_up(std::size_t(256u) * 8u * (2u * 128u + 8u), 256u);
+    check::require(plan::reuse_slot_bytes(256, 8, 128) == expected_slot,
+                   "plan::reuse_slot_bytes must match INT8 K/V + F32 scale layout (264 B/row-head)");
+    check::require(plan::reuse_slot_bytes(0, 8, 128) == 0u && plan::reuse_slot_bytes(256, 0, 128) == 0u,
+                   "plan::reuse_slot_bytes must return 0 on non-positive dims");
     const std::size_t bound_b = checked::round_up(std::size_t(256u) * 24576u * 2u, 256u);
-    const std::size_t expected_pin = static_cast<std::size_t>(expected_blocks) * slot_b + 3u * bound_b;
+    const std::size_t expected_pin = static_cast<std::size_t>(expected_blocks) * expected_slot + 3u * bound_b;
     check::require(plan::reuse_pin_bytes(rs, lay, dims) == expected_pin,
-                   "plan::reuse_pin_bytes must include exact KV slots + boundary + 2x adaptive boundaries");
+                   "plan::reuse_pin_bytes must include exact INT8 KV slots + boundary + 2x adaptive boundaries");
     rs.reuse_blocks = 0;
     check::require(plan::reuse_pin_bytes(rs, lay, dims) == 0u, "reuse disabled must reserve 0 pin bytes");
   }

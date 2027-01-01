@@ -37,15 +37,19 @@ void test_host_budget_matrix_8_to_128_gib() {
     const std::size_t wsl_pin = os::host_pin_free_bytes(mem, 0, std::nullopt, false, true);
     const std::size_t win_pin = os::host_pin_free_bytes(mem, 0, std::nullopt, true, false);
     const std::size_t wddm_reserve = std::clamp(total / 16, std::size_t(1) * GiB, std::size_t(2) * GiB);
-    require(linux_pin == (total / 4) * 3, "Linux pin limit = 75% total");
+    require(linux_pin == std::min((total / 8) * 7, total - reserve), "Linux pin limit = min(87.5%, total - reserve)");
     require(wsl_pin == total / 2 - wddm_reserve, "WSL2 pin limit = 50% total - OS pool reserve");
     require(win_pin <= wsl_pin && win_pin > 0, "Windows pin limit <= WSL2 pool-reserved limit with commit guard");
   }
   std::size_t prev_wddm = 0;
+  std::size_t prev_linux = 0;
   for (std::size_t mb = 512; mb <= 16384; mb += 256) {
     const std::size_t lim = os::host_pin_limit_for_total(mb * MiB, true);
     require(lim >= prev_wddm, "WDDM host_pin_limit_for_total is monotonic non-decreasing across 512 MiB..16 GiB");
     prev_wddm = lim;
+    const std::size_t llim = os::host_pin_limit_for_total(mb * MiB, false);
+    require(llim >= prev_linux, "Linux host_pin_limit_for_total is monotonic non-decreasing across 512 MiB..16 GiB");
+    prev_linux = llim;
   }
 }
 

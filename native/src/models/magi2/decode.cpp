@@ -444,7 +444,7 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
     std::unique_ptr<tela::magi2::AudioVae> avae;
     VaeCleanup cleanup{stream, &tvae, &avae, &codec_arena, &lat_arena};
 
-    PinnedUploader stage("magi2_decode_stage");
+    PinnedUploader stage("magi2_decode_stage", PinnedUploader::k_min_slot_bytes);
     const std::size_t o_aud = checked::round_up(vid_bytes, 256u);
     lat_arena.ensure(checked::add(o_aud, checked::round_up(aud_bytes, 256u)));
     auto* d_vid_lat = reinterpret_cast<float*>(lat_arena.at(0));

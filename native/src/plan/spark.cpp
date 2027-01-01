@@ -2,11 +2,14 @@
 #include "plan/plan.h"
 
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/math.h"
 #include "kernels/attn/reuse.h"
 #include "kernels/attn/spark/reblock.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 
 namespace tela::plan::spark {
@@ -67,7 +70,8 @@ std::size_t scratch_bytes(const plan::Layout& layout, int heads) {
   return 2 * round_up(std::size_t(heads) * sparse * sizeof(std::int32_t), 256);
 }
 
-void begin(const plan::Layout& layout, int heads, void* state, cudaStream_t stream, bool active_samples_only) {
+void begin(const plan::Layout& layout, int heads, void* state, cudaStream_t stream, bool active_samples_only,
+           TableStage* stage) {
   const SparkOrder ord = order(layout);
   std::vector<std::int32_t> table(std::size_t(heads) * layout.rows);
   for (int h = 0; h < heads; ++h)
@@ -78,14 +82,27 @@ void begin(const plan::Layout& layout, int heads, void* state, cudaStream_t stre
     const int e = layout.engine_row[ord.rows[q_samples[i]]];
     if (e >= 0 && e < layout.rows) sample_slot[e] = i;
   }
-  auto* at = static_cast<char*>(state);
   const std::size_t t_bytes = round_up(table.size() * sizeof(std::int32_t), 256);
-  const std::size_t s_bytes = round_up(q_samples.size() * sizeof(std::int32_t), 256);
-  CUDA_CHECK(cudaMemcpyAsync(at, table.data(), table.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(at + t_bytes, q_samples.data(), q_samples.size() * sizeof(std::int32_t),
-                             cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(at + t_bytes + s_bytes, sample_slot.data(), sample_slot.size() * sizeof(std::int32_t),
-                             cudaMemcpyHostToDevice, stream));
+  const std::size_t s_bytes = round_up(std::size_t(ord.sparse_rows / attn::tile) * sizeof(std::int32_t), 256);
+  const std::size_t total_bytes = state_bytes(layout, heads);
+  std::vector<std::byte> packed(total_bytes, std::byte{0});
+  if (!table.empty()) std::memcpy(packed.data(), table.data(), table.size() * sizeof(std::int32_t));
+  if (!q_samples.empty()) {
+    const std::size_t q_bytes = q_samples.size() * sizeof(std::int32_t);
+    TELA_CHECK(q_bytes <= s_bytes, "spark::begin: q_samples exceeds state layout");
+    std::memcpy(packed.data() + t_bytes, q_samples.data(), q_bytes);
+  }
+  if (!sample_slot.empty()) {
+    const std::size_t sl_bytes = sample_slot.size() * sizeof(std::int32_t);
+    TELA_CHECK(t_bytes + s_bytes + sl_bytes <= total_bytes, "spark::begin: sample_slot exceeds state layout");
+    std::memcpy(packed.data() + t_bytes + s_bytes, sample_slot.data(), sl_bytes);
+  }
+  if (stage != nullptr) {
+    stage->upload(state, packed.data(), packed.size(), stream);
+  } else if (!packed.empty()) {
+    CUDA_CHECK(cudaMemcpyAsync(state, packed.data(), packed.size(), cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
+  }
 }
 
 SparkTables tables(const plan::Layout& layout, int heads, const void* spark_state) {

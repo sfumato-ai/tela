@@ -285,7 +285,7 @@ constexpr std::size_t host_pin_limit_for_total(std::size_t total_bytes, bool is_
     if (total_bytes > k_wddm_pool_ramp_start) return k_wddm_pool_ramp_start / 2;
     return std::min(total_bytes / 2, total_bytes - reserve);
   }
-  return std::min((total_bytes / 4) * 3, total_bytes - reserve);
+  return std::min((total_bytes / 8u) * 7u, total_bytes > reserve ? total_bytes - reserve : std::size_t{0});
 }
 
 constexpr std::size_t host_pin_free_bytes(

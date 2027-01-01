@@ -49,13 +49,13 @@ os::HostBudget make_budget(std::size_t total, std::size_t avail, PlatformMode mo
   bool allow_pin = true;
   switch (mode) {
     case PlatformMode::linux_discrete:
-      pin_lim = std::min((total / 4) * 3, total - reserve);
+      pin_lim = os::host_pin_limit_for_total(total, false);
       break;
     case PlatformMode::win_wddm:
       pin_lim = std::min(total / 2, total - reserve);
       break;
     case PlatformMode::uma_igpu:
-      pin_lim = std::min((total / 4) * 3, total - reserve);
+      pin_lim = os::host_pin_limit_for_total(total, false);
       allow_pin = false;
       break;
     case PlatformMode::pin_limit_zero:
