@@ -173,7 +173,9 @@ inline void scan_models(DoctorReport& r, std::span<const parse::ModelRoot> activ
         const fs::path p = entry.path();
         const std::string fn = parse::utf8_from_path(p.filename());
         if (fs::is_regular_file(p, f_ec) && !f_ec) {
-          if (ascii_lower(p.extension().string()) == ".safetensors" && seen.insert(fn).second) out.push_back(fn);
+          const std::string ext = ascii_lower(p.extension().string());
+          if ((ext == ".safetensors" || (allow_sharded && ext == ".gguf")) && seen.insert(fn).second)
+            out.push_back(fn);
           continue;
         }
         if (allow_sharded) {

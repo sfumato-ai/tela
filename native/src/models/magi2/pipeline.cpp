@@ -235,6 +235,20 @@ std::size_t checkpoint_file_bytes(const fs::path& p) noexcept {
   return total;
 }
 
+const char* hud_quant_label(WeightFormat fmt) noexcept {
+  switch (fmt) {
+    case WeightFormat::bf16: return "BF16";
+    case WeightFormat::int8_convrot: return "INT8";
+    case WeightFormat::asym_w4a8_int8: return "W4A8";
+    case WeightFormat::w3a8_int8: return "W3A8";
+    case WeightFormat::convrot_w4a4: return "W4A4";
+    case WeightFormat::nvfp4: return "NVFP4";
+    case WeightFormat::fp8_e4m3: return "FP8";
+    case WeightFormat::exl3: return "EXL3";
+  }
+  return "BF16";
+}
+
 enum class WeightAction : std::uint8_t { keep, rebudget, reload };
 
 struct ConfigurePlan {
@@ -279,6 +293,7 @@ class Magi2StepObserver final : public model::StepObserver {
     int num_layers = 0;
     int stop_after_step = 0;
     engine::PreviewMode preview_mode = engine::PreviewMode::auto_;
+    tela_progress_event base_progress{};
   };
 
   explicit Magi2StepObserver(Params p) : p_(std::move(p)) {}
@@ -290,7 +305,7 @@ class Magi2StepObserver final : public model::StepObserver {
   void on_block(const model::BlockEvent& ev) override {
     if (should_cancel()) throw model::CancelledError("render cancelled");
     if (!p_.fn) return;
-    tela_progress_event progress{};
+    tela_progress_event progress = p_.base_progress;
     progress.stage = TELA_STAGE_BLOCK;
     progress.step = ev.step;
     progress.steps = ev.total_steps;
@@ -298,6 +313,7 @@ class Magi2StepObserver final : public model::StepObserver {
     progress.blocks = ev.total_blocks;
     progress.width = p_.width;
     progress.height = p_.height;
+    progress.dit_ms = dit_ms_;
     progress.cuda_stream = ev.cuda_stream;
     p_.fn(p_.ctx, &progress);
   }
@@ -305,6 +321,7 @@ class Magi2StepObserver final : public model::StepObserver {
   model::StepAction on_step_x0(const model::StepEvent& ev) override {
     if (should_cancel()) return model::StepAction::abort;
     if (p_.step_ms != nullptr) p_.step_ms->push_back(ev.step_ms);
+    dit_ms_ = (dit_ms_ < 0.0 ? 0.0 : dit_ms_) + ev.step_ms;
 
     auto* stream = static_cast<cudaStream_t>(ev.cuda_stream);
     if (!p_.resume_dir.empty() && ev.step < ev.total_steps && p_.stage != nullptr && ev.video_xt != nullptr) {
@@ -335,9 +352,9 @@ class Magi2StepObserver final : public model::StepObserver {
     }
 
     if (p_.fn) {
-      tela_progress_event progress{};
+      tela_progress_event progress = p_.base_progress;
       progress.stage = TELA_STAGE_STEP_X0;
-      progress.step = ev.step;
+      progress.step = std::max(0, ev.step - 1);
       progress.steps = ev.total_steps;
       progress.block = p_.num_layers;
       progress.blocks = p_.num_layers;
@@ -350,6 +367,7 @@ class Magi2StepObserver final : public model::StepObserver {
       progress.denoised = (p_.preview_mode != engine::PreviewMode::off) ? ev.video_x0 : nullptr;
       progress.is_device = ev.is_device ? 1 : 0;
       progress.stage_ms = ev.step_ms;
+      progress.dit_ms = dit_ms_;
       progress.cuda_stream = ev.cuda_stream;
       p_.fn(p_.ctx, &progress);
     }
@@ -362,6 +380,7 @@ class Magi2StepObserver final : public model::StepObserver {
 
  private:
   Params p_;
+  double dit_ms_ = -1.0;
 };
 
 struct ExtractedRefs {
@@ -937,8 +956,54 @@ class Magi2Pipeline final : public engine::Pipeline {
       }
     }
 
+    const int out_frames = std::max(1, (lat_t - 1) * k_vae_temporal_stride + 1 + len.tail);
+    const std::string gpu_name = gpu::device_name(device_);
+    tela_progress_event hud_base{};
+    hud_base.gpu_name = gpu_name.empty() ? nullptr : gpu_name.c_str();
+    hud_base.quant = hud_quant_label(
+        dit_.is_loaded() ? dit_.weights().quant_summary().moe_w13_format : probed_quant_.moe_w13_format);
+    hud_base.cc = profile_.facts.cc;
+    hud_base.frames = out_frames;
+    hud_base.width = req.width;
+    hud_base.height = req.height;
+    hud_base.steps = req.steps;
+    hud_base.blocks = cfg_.num_layers;
+    hud_base.total_blocks = cfg_.num_layers;
+    hud_base.video_t = lat_t;
+    hud_base.video_h = lat_h;
+    hud_base.video_w = lat_w;
+    hud_base.latent_channels = cfg_.video_in_channels;
+    hud_base.vram_budget = budget_cfg_.vram_cap_bytes;
+    hud_base.cuda_stream = stream;
+    hud_base.encode_ms = -1.0;
+    hud_base.dit_ms = -1.0;
+    hud_base.decode_ms = -1.0;
+    auto sync_dit_hud = [&] {
+      if (!dit_.is_loaded()) return;
+      const PieceSummary ps = dit_.weights().summary();
+      hud_base.quant = hud_quant_label(dit_.weights().quant_summary().moe_w13_format);
+      hud_base.resident_blocks = ps.vram_pieces;
+      hud_base.total_blocks = ps.vram_pieces + ps.tier1_pieces + ps.tier2_pieces;
+      hud_base.stream_bytes = ps.tier1_bytes + ps.tier2_bytes;
+    };
+    auto attach_res_mid_frame = [](tela_progress_event& ev, const engine::RenderResult& r) {
+      if (r.frames.empty() || r.frame_count <= 0 || r.width <= 0 || r.height <= 0) return;
+      const std::size_t fbytes = std::size_t(r.width) * std::size_t(r.height) * 3u;
+      if (r.frames.size() < std::size_t(r.frame_count) * fbytes) return;
+      ev.decoded_rgb = r.frames.data() + std::size_t(r.frame_count / 2) * fbytes;
+      ev.decoded_w = r.width;
+      ev.decoded_h = r.height;
+    };
+    auto emit_hud = [&](tela_stage stage, double stage_ms = -1.0) {
+      if (!fn) return;
+      tela_progress_event ev = hud_base;
+      ev.stage = stage;
+      ev.stage_ms = stage_ms;
+      fn(ctx, &ev);
+    };
+
     const auto t_enc0 = Clock::now();
-    emit_progress(fn, ctx, TELA_STAGE_ENCODE_START, 0, 1);
+    emit_hud(TELA_STAGE_ENCODE_START);
 
     const std::size_t vid_elems = static_cast<std::size_t>(cfg_.video_in_channels) * static_cast<std::size_t>(n_video);
     const std::size_t aud_elems = static_cast<std::size_t>(n_audio) * static_cast<std::size_t>(cfg_.audio_in_channels);
@@ -1437,7 +1502,11 @@ class Magi2Pipeline final : public engine::Pipeline {
       }
 
       const double encode_ms = elapsed_ms(t_enc0);
-      emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 1, 1);
+      hud_base.encode_ms = encode_ms;
+      hud_base.steps = eff_steps;
+      hud_base.is_spark = want_spark_any ? 1 : 0;
+      hud_base.spark_topk = eff_attention.topk;
+      emit_hud(TELA_STAGE_ENCODE_DONE, encode_ms);
 
       const int win_t = win_plan.windows[0].video_len;
       const int win_a = win_plan.windows[0].audio_len;
@@ -1554,14 +1623,26 @@ class Magi2Pipeline final : public engine::Pipeline {
       wreq.planned_ring_slots = win_vp.ring_slots;
       wreq.cancel_flag = cancel_flag_;
 
-      auto on_wstep = [&](int step, int total_steps, double) {
-        emit_progress(fn, ctx, TELA_STAGE_STEP_X0, step + 1, total_steps, cfg_.num_layers, cfg_.num_layers, req.width,
-                      req.height, lat_t);
+      auto on_wstep = [&](int step, int total_steps, double step_ms_val) {
+        if (!fn) return;
+        hud_base.dit_ms = (hud_base.dit_ms < 0.0 ? 0.0 : hud_base.dit_ms) + step_ms_val;
+        tela_progress_event ev = hud_base;
+        ev.stage = TELA_STAGE_STEP_X0;
+        ev.step = step;
+        ev.steps = total_steps;
+        ev.block = cfg_.num_layers;
+        ev.blocks = cfg_.num_layers;
+        ev.stage_ms = step_ms_val;
+        fn(ctx, &ev);
       };
+      sync_dit_hud();
+      hud_base.packed_rows = win_wl.total_rows;
+      emit_hud(TELA_STAGE_SAMPLE_START);
       if (plan_resources_.cache) plan::sync(plan_resources_);
       WindowedSamplingResult wres =
           run_windowed_sampling(wreq, step_arena_, sampler_arena_, io_stage(), on_wstep, stream);
       const double sample_ms = elapsed_ms(t_sample0);
+      hud_base.dit_ms = sample_ms;
       const PieceSummary dit_ps = dit_.is_loaded() ? dit_.weights().summary() : PieceSummary{};
       std::size_t peak_vram = vram_mapped_bytes();
 
@@ -1583,11 +1664,13 @@ class Magi2Pipeline final : public engine::Pipeline {
       const auto t_dec0 = Clock::now();
       if (is_decode_) {
         release_scratch(stream);
-        emit_progress(fn, ctx, TELA_STAGE_DECODE_START, 0, 1);
+        emit_hud(TELA_STAGE_DECODE_START);
         decode_outputs(req, len, n_audio, has_dub, audio_disabled, has_forced_audio, passthrough_audio_pcm,
                        passthrough_audio_rate, res, stream);
         peak_vram = std::max(peak_vram, vram_mapped_bytes());
-        emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, 1, 1);
+        hud_base.decode_ms = elapsed_ms(t_dec0);
+        attach_res_mid_frame(hud_base, res);
+        emit_hud(TELA_STAGE_DECODE_DONE, hud_base.decode_ms);
       }
       res.encode_ms = encode_ms;
       res.sample_ms = sample_ms;
@@ -1596,7 +1679,9 @@ class Magi2Pipeline final : public engine::Pipeline {
       res.peak_bytes = peak_vram;
       res.is_cache_hit = prompt_cache_hit ? 1 : 0;
       res.step_ms = std::move(wres.step_ms);
-      emit_render_perf(dit_ps, res, elapsed_ms(t_total0));
+      const double total_ms = elapsed_ms(t_total0);
+      emit_hud(TELA_STAGE_DONE, total_ms);
+      emit_render_perf(dit_ps, res, total_ms);
       return res;
     }
 
@@ -1659,7 +1744,9 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
 
     const double encode_ms = elapsed_ms(t_enc0);
-    emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 1, 1);
+    hud_base.encode_ms = encode_ms;
+    hud_base.steps = eff_steps;
+    emit_hud(TELA_STAGE_ENCODE_DONE, encode_ms);
 
     const ModalityPerm& mperm = cached_mperm_;
     const int total_rows = mperm.total_rows;
@@ -1946,17 +2033,23 @@ class Magi2Pipeline final : public engine::Pipeline {
     obs_params.aud_elems = aud_elems;
     obs_params.width = req.width;
     obs_params.height = req.height;
+    sync_dit_hud();
+    hud_base.packed_rows = total_rows;
+    hud_base.is_spark = want_spark ? 1 : 0;
+    hud_base.spark_topk = eff_attention.topk;
     obs_params.num_layers = cfg_.num_layers;
     obs_params.stop_after_step = extras_.stop_after_step;
     obs_params.preview_mode = preview_mode_;
+    obs_params.base_progress = hud_base;
     Magi2StepObserver step_observer(std::move(obs_params));
     dit_.set_observer(&step_observer);
     ScopeGuard detach_observer{[&] { dit_.set_observer(nullptr); }};
 
+    emit_hud(TELA_STAGE_SAMPLE_START);
     const auto t_loop0 = Clock::now();
 
     auto eval_velocity = [&](const VelocityEval& ev) {
-      dit_.set_step_context(ev.step + 1, ev.steps);
+      dit_.set_step_context(ev.step, ev.steps);
       if (hessian_cap) {
         hessian_cap->begin_step((ev.branch == EvalBranch::cond && !ev.is_substep) ? ev.step : -1);
       }
@@ -2087,13 +2180,16 @@ class Magi2Pipeline final : public engine::Pipeline {
     stage.release_staging();
 
     const auto t_dec0 = Clock::now();
+    hud_base.dit_ms = sample_ms;
     if (is_decode_ || extras_.stop_preview) {
       release_scratch(stream);
-      emit_progress(fn, ctx, TELA_STAGE_DECODE_START, 0, 1);
+      emit_hud(TELA_STAGE_DECODE_START);
       decode_outputs(req, len, n_audio, has_dub, audio_disabled, has_forced_audio, passthrough_audio_pcm,
                      passthrough_audio_rate, res, stream);
       peak_vram = std::max(peak_vram, vram_mapped_bytes());
-      emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, 1, 1);
+      hud_base.decode_ms = elapsed_ms(t_dec0);
+      attach_res_mid_frame(hud_base, res);
+      emit_hud(TELA_STAGE_DECODE_DONE, hud_base.decode_ms);
     }
 
     res.encode_ms = encode_ms;
@@ -2103,7 +2199,9 @@ class Magi2Pipeline final : public engine::Pipeline {
     res.peak_bytes = peak_vram;
     res.is_cache_hit = prompt_cache_hit ? 1 : 0;
     res.step_ms = std::move(step_ms);
-    emit_render_perf(dit_ps, res, elapsed_ms(t_total0));
+    const double total_ms = elapsed_ms(t_total0);
+    emit_hud(TELA_STAGE_DONE, total_ms);
+    emit_render_perf(dit_ps, res, total_ms);
     return res;
   }
 

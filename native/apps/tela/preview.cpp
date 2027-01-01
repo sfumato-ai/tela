@@ -190,12 +190,19 @@ std::pair<int, int> fit_preview_pixels(int src_w, int src_h, int max_edge) {
 }
 
 bool project_latent_rgb(const float* z0, int channels, int video_h, int video_w, std::uint8_t* rgb_out) {
-  if (!z0 || !rgb_out || video_h <= 0 || video_w <= 0 || channels != k_latent_rgb_channels) return false;
+  if (!z0 || !rgb_out || video_h <= 0 || video_w <= 0 || !is_supported_latent_preview_channels(channels)) return false;
   const std::size_t hw = std::size_t(video_h) * std::size_t(video_w);
+  const float* mat[3] = {
+      channels == k_latent_rgb_channels_48 ? k_latent_to_rgb_48[0] : k_latent_to_rgb[0],
+      channels == k_latent_rgb_channels_48 ? k_latent_to_rgb_48[1] : k_latent_to_rgb[1],
+      channels == k_latent_rgb_channels_48 ? k_latent_to_rgb_48[2] : k_latent_to_rgb[2],
+  };
+  const float* bias = channels == k_latent_rgb_channels_48 ? k_latent_to_rgb_48_bias : k_latent_to_rgb_bias;
   for (std::size_t idx = 0; idx < hw; ++idx) {
     for (int rgb = 0; rgb < 3; ++rgb) {
-      float v = k_latent_to_rgb_bias[rgb];
-      for (int c = 0; c < k_latent_rgb_channels; ++c) v += k_latent_to_rgb[rgb][c] * z0[std::size_t(c) * hw + idx];
+      float v = bias[rgb];
+      const float* row = mat[rgb];
+      for (int c = 0; c < channels; ++c) v += row[c] * z0[std::size_t(c) * hw + idx];
       rgb_out[idx * 3 + rgb] = static_cast<std::uint8_t>(std::clamp(v, 0.0f, 255.0f) + 0.5f);
     }
   }
@@ -304,7 +311,8 @@ bool capture_preview_clip(PreviewClip& clip, const tela_engine* engine, const te
   if (ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0) {
     return make_clip_from_rgb(clip, ev.decoded_rgb, 1, ev.decoded_w, ev.decoded_h, 0.f);
   }
-  if (!(ev.denoised && ev.video_t > 0 && ev.video_h > 0 && ev.video_w > 0 && channels == k_latent_rgb_channels))
+  if (!(ev.denoised && ev.video_t > 0 && ev.video_h > 0 && ev.video_w > 0 &&
+        is_supported_latent_preview_channels(channels)))
     return false;
   const int t = ev.video_t, lh = ev.video_h, lw = ev.video_w;
   const std::size_t hw = std::size_t(lh) * std::size_t(lw);
@@ -808,9 +816,10 @@ void PreviewHud::reset_grid_locked(int video_w, int video_h) {
   preview_rgb_ = make_placeholder_rgb(grid_.px_w(), grid_.px_h());
 }
 
-void PreviewHud::ensure_buffers(int video_h, int video_w, int num_frames) {
-  if (video_h <= 0 || video_w <= 0 || num_frames <= 0) return;
-  const std::size_t floats = std::size_t(num_frames) * 24u * std::size_t(video_h) * std::size_t(video_w);
+void PreviewHud::ensure_buffers(int video_h, int video_w, int num_frames, int channels) {
+  if (video_h <= 0 || video_w <= 0 || num_frames <= 0 || !is_supported_latent_preview_channels(channels)) return;
+  const std::size_t floats =
+      std::size_t(num_frames) * std::size_t(channels) * std::size_t(video_h) * std::size_t(video_w);
   if (floats <= pinned_floats_) return;
   const std::size_t need_bytes = floats * sizeof(float);
   const std::size_t avail_bytes = os::host_mem_info().effective_available_bytes();
@@ -905,6 +914,7 @@ void PreviewHud::on_step_ready_host(const StepReady& r) {
       active_buf_ = r.buf_idx;
       has_latent_ = latent_dirty_ = true;
       has_decoded_rgb_ = false;
+      latent_channels_ = r.channels;
       latent_h_ = r.video_h;
       latent_w_ = r.video_w;
       latent_frames_ = r.num_frames;
@@ -961,7 +971,9 @@ void PreviewHud::on_calibrate(const tela_progress_event& ev) {
 
 void PreviewHud::on_stage_start(const tela_progress_event& ev, bool is_encode) {
   clear_cal_line();
-  if (!is_encode && (ev.latent_channels == 0 || ev.latent_channels == 24)) ensure_buffers(ev.video_h, ev.video_w);
+  const int init_channels = ev.latent_channels > 0 ? ev.latent_channels : k_latent_rgb_channels;
+  if (!is_encode && is_supported_latent_preview_channels(init_channels))
+    ensure_buffers(ev.video_h, ev.video_w, k_max_preview_frames, init_channels);
   refresh_vram();
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1053,12 +1065,14 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
     return;
   }
 
-  const bool is_24ch = (ev.latent_channels == 0 || ev.latent_channels == 24);
-  if (is_24ch && ev.denoised && ev.video_h > 0 && ev.video_w > 0 && ev.video_t > 0) {
+  const int channels = ev.latent_channels > 0 ? ev.latent_channels : k_latent_rgb_channels;
+  if (is_supported_latent_preview_channels(channels) && ev.denoised && ev.video_h > 0 && ev.video_w > 0 &&
+      ev.video_t > 0) {
     const std::vector<int> kfs = select_keyframe_indices(ev.video_t);
     const int nframes = int(kfs.size());
-    ensure_buffers(ev.video_h, ev.video_w, nframes);
-    const std::size_t hw = std::size_t(ev.video_h) * std::size_t(ev.video_w), frame_floats = 24u * hw;
+    ensure_buffers(ev.video_h, ev.video_w, nframes, channels);
+    const std::size_t hw = std::size_t(ev.video_h) * std::size_t(ev.video_w);
+    const std::size_t frame_floats = std::size_t(channels) * hw;
     const int wi = next_write_buf_;
     if (slot_dma_pending_[std::size_t(wi)]) {
       slot_dma_done_[std::size_t(wi)].sync();
@@ -1087,7 +1101,7 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
         if (slot_seq_[std::size_t(wi)] == seq) slot_busy_[std::size_t(wi)] = false;
       });
       next_write_buf_ = 1 - wi;
-      const StepReady ready{this, wi, ev.step, ev.steps, nframes, ev.video_h, ev.video_w,
+      const StepReady ready{this, wi, ev.step, ev.steps, nframes, channels, ev.video_h, ev.video_w,
                             ev.stage_ms, ev.dit_ms, ev.step_tflops, seq};
       if (ev.is_device) {
         if (stream_device_ < 0 && cudaGetDevice(&stream_device_) != cudaSuccess) {
@@ -1100,7 +1114,7 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
         for (int fi = 0; fi < nframes; ++fi) {
           CUDA_CHECK(cudaMemcpy2DAsync(dst + std::size_t(fi) * frame_floats, hw_bytes,
                                        ev.denoised + std::size_t(kfs[std::size_t(fi)]) * hw,
-                                       std::size_t(ev.video_t) * hw_bytes, hw_bytes, 24,
+                                       std::size_t(ev.video_t) * hw_bytes, hw_bytes, static_cast<std::size_t>(channels),
                                        cudaMemcpyDeviceToHost, stream));
         }
         last_stream_ = ev.cuda_stream, has_stream_work_ = true;
@@ -1111,7 +1125,7 @@ void PreviewHud::on_step_x0(const tela_progress_event& ev) {
       } else {
         const std::size_t stride = std::size_t(ev.video_t) * hw;
         for (int fi = 0; fi < nframes; ++fi)
-          for (int c = 0; c < 24; ++c)
+          for (int c = 0; c < channels; ++c)
             std::memcpy(dst + std::size_t(fi) * frame_floats + std::size_t(c) * hw,
                         ev.denoised + std::size_t(c) * stride + std::size_t(kfs[std::size_t(fi)]) * hw,
                         hw * sizeof(float));
@@ -1173,12 +1187,23 @@ void PreviewHud::on_done(const tela_progress_event& ev) {
     } else if (has_latent_ && latent_dirty_ && active_buf_ >= 0 && !slot_busy_[std::size_t(active_buf_)] &&
                pinned_ptr(active_buf_)) {
       std::vector<std::uint8_t> done_rgb(std::size_t(latent_h_) * std::size_t(latent_w_) * 3);
-      project_latent_rgb(pinned_ptr(active_buf_), latent_h_, latent_w_, done_rgb.data());
-      preview_rgb_.resize(exp);
-      resize_rgb(done_rgb.data(), latent_w_, latent_h_, preview_rgb_.data(), grid_.px_w(), grid_.px_h());
+      if (project_latent_rgb(pinned_ptr(active_buf_), latent_channels_, latent_h_, latent_w_, done_rgb.data())) {
+        preview_rgb_.resize(exp);
+        resize_rgb(done_rgb.data(), latent_w_, latent_h_, preview_rgb_.data(), grid_.px_w(), grid_.px_h());
+        if (kitty_enabled_ && kitty_apc_.empty()) {
+          const auto [kw, kh] = fit_preview_pixels(latent_w_ * 4, latent_h_ * 4, int(std::lround(256 * scale_)));
+          if (kw > 0 && kh > 0) {
+            std::vector<std::uint8_t> kitty_rgb(std::size_t(kw) * std::size_t(kh) * 3);
+            resize_rgb(done_rgb.data(), latent_w_, latent_h_, kitty_rgb.data(), kw, kh);
+            kitty_apc_ = render_kitty_image(kitty_rgb.data(), kw, kh, grid_.cols, grid_.rows, k_hud_kitty_image_id);
+          }
+        }
+      }
       latent_dirty_ = false;
     } else if (!preview_frames_.empty()) {
       preview_rgb_ = preview_frames_[0];
+      if (kitty_enabled_ && kitty_apc_.empty() && !preview_kitty_frames_.empty())
+        kitty_apc_ = preview_kitty_frames_[0];
     }
     if (kitty_enabled_ && kitty_apc_.empty() && ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0)
       kitty_apc_ = build_kitty_preview_apc(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, grid_, scale_, k_hud_kitty_image_id);
@@ -1248,8 +1273,8 @@ void PreviewHud::worker_loop() {
     HudSnapshot snap;
     PreviewGrid g;
     std::uint64_t ggen = 0;
-    bool need_project = false, need_raw_encode = false, is_redraw = false, clear_kitty = false;
-    int lh = 0, lw = 0, lframes = 0, raw_count = 0, raw_w = 0, raw_h = 0, raw_period = 220;
+    bool need_project = false, need_raw_encode = false, is_redraw = false;
+    int lch = k_latent_rgb_channels, lh = 0, lw = 0, lframes = 0, raw_count = 0, raw_w = 0, raw_h = 0, raw_period = 220;
     std::vector<std::uint8_t> local_raw;
     std::string kitty_frame;
     {
@@ -1273,11 +1298,14 @@ void PreviewHud::worker_loop() {
         raw_period = pending_raw_period_ms_, pending_raw_count_ = 0, raw_frames_dirty_ = false;
         need_raw_encode = true;
       } else if (has_latent_ && latent_dirty_ && active_buf_ >= 0 && !slot_busy_[std::size_t(active_buf_)] &&
-                 pinned_ptr(active_buf_) && latent_frames_ > 0) {
-        const std::size_t floats = std::size_t(latent_frames_) * 24u * std::size_t(latent_h_) * std::size_t(latent_w_);
+                 pinned_ptr(active_buf_) && latent_frames_ > 0 &&
+                 is_supported_latent_preview_channels(latent_channels_)) {
+        const std::size_t floats =
+            std::size_t(latent_frames_) * std::size_t(latent_channels_) * std::size_t(latent_h_) * std::size_t(latent_w_);
         local_z0.resize(floats);
         std::memcpy(local_z0.data(), pinned_ptr(active_buf_), floats * sizeof(float));
-        lh = latent_h_, lw = latent_w_, lframes = latent_frames_, latent_dirty_ = false, need_project = true;
+        lch = latent_channels_, lh = latent_h_, lw = latent_w_, lframes = latent_frames_, latent_dirty_ = false,
+        need_project = true;
       } else if (!preview_frames_.empty()) {
         if (anim_tick && preview_frames_.size() > 1) {
           anim_idx_ = (anim_idx_ + 1) % preview_frames_.size();
@@ -1320,36 +1348,42 @@ void PreviewHud::worker_loop() {
         frame_rgb = preview_rgb_;
       }
     } else if (need_project) {
-      const std::size_t ffloats = 24u * std::size_t(lh) * std::size_t(lw);
+      const std::size_t ffloats = std::size_t(lch) * std::size_t(lh) * std::size_t(lw);
       const std::size_t px_bytes = std::size_t(g.px_w()) * std::size_t(g.px_h()) * 3;
       full_rgb.resize(std::size_t(lh) * std::size_t(lw) * 3);
       std::vector<std::vector<std::uint8_t>> projected(static_cast<std::size_t>(lframes));
+      std::vector<std::string> kitty_frames;
+      if (kitty_enabled_) kitty_frames.resize(static_cast<std::size_t>(lframes));
+      const auto [kw, kh] = kitty_enabled_ ? fit_preview_pixels(lw * 4, lh * 4, int(std::lround(256 * scale_)))
+                                           : std::pair<int, int>{0, 0};
+      std::vector<std::uint8_t> kitty_rgb(kitty_enabled_ ? std::size_t(kw) * std::size_t(kh) * 3 : 0);
       for (int fi = 0; fi < lframes; ++fi) {
-        project_latent_rgb(local_z0.data() + std::size_t(fi) * ffloats, lh, lw, full_rgb.data());
+        project_latent_rgb(local_z0.data() + std::size_t(fi) * ffloats, lch, lh, lw, full_rgb.data());
         projected[std::size_t(fi)].resize(px_bytes);
         resize_rgb(full_rgb.data(), lw, lh, projected[std::size_t(fi)].data(), g.px_w(), g.px_h());
+        if (kitty_enabled_ && kw > 0 && kh > 0) {
+          resize_rgb(full_rgb.data(), lw, lh, kitty_rgb.data(), kw, kh);
+          kitty_frames[std::size_t(fi)] = render_kitty_image(kitty_rgb.data(), kw, kh, g.cols, g.rows, k_hud_kitty_image_id);
+        }
       }
       std::lock_guard<std::mutex> lock(mu_);
       if (grid_gen_ == ggen) {
         preview_frames_ = std::move(projected);
-        preview_kitty_frames_.clear();
+        preview_kitty_frames_ = std::move(kitty_frames);
         anim_period_ms_ = 220;
-        clear_kitty = kitty_drawn_;
-        kitty_drawn_ = false;
         if (anim_idx_ >= preview_frames_.size()) anim_idx_ = 0;
         last_anim_t_ = Clock::now();
         frame_rgb = preview_frames_[anim_idx_];
+        if (kitty_enabled_ && anim_idx_ < preview_kitty_frames_.size())
+          kitty_frame = preview_kitty_frames_[anim_idx_];
       } else {
         g = grid_;
         frame_rgb = preview_rgb_;
       }
     }
-    if (clear_kitty) write_tty(std::format("\x1b_Ga=d,d=I,i={},q=2;\x1b\\", k_hud_kitty_image_id));
     write_tty(format_hud(snap, frame_rgb.data(), g.rows, g.cols, term_cols_, is_redraw));
     if (!kitty_frame.empty()) {
       write_tty(std::format("\x1b[{}A\r{}\x1b[{}B\r", g.rows, kitty_frame, g.rows));
-      std::lock_guard<std::mutex> lock(mu_);
-      kitty_drawn_ = true;
     }
     {
       std::lock_guard<std::mutex> lock(mu_);

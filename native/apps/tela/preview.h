@@ -38,6 +38,37 @@ inline constexpr float k_latent_to_rgb[3][24] = {
 };
 inline constexpr float k_latent_to_rgb_bias[3] = {+145.880188f, +138.969955f, +130.376190f};
 inline constexpr int k_latent_rgb_channels = static_cast<int>(std::size(k_latent_to_rgb[0]));
+inline constexpr float k_latent_to_rgb_48[3][48] = {
+    {
+        +0.722970f, -14.033374f, +0.805749f, -12.104086f, +4.443793f, +1.679634f, +1.812170f, -1.559544f,
+        +4.607842f, -6.132699f, +2.697831f, -10.785449f, +4.951004f, +0.047162f, -3.438453f, -1.700983f,
+        +3.957729f, -1.612565f, -2.592681f, +9.030779f, -0.639588f, +7.034098f, +0.790543f, +0.043291f,
+        +2.821061f, -9.895851f, +4.450701f, -1.905829f, +2.080378f, -4.831284f, +4.972357f, -0.287022f,
+        +1.739675f, -5.126896f, -3.402516f, +1.046398f, -1.540437f, +28.143057f, -2.560894f, -74.087913f,
+        -2.425189f, -8.919900f, -0.507760f, -4.871176f, -1.006460f, +2.194873f, +4.798937f, -8.264203f,
+    },
+    {
+        +0.625764f, -6.659906f, +2.353938f, -10.079294f, +5.764738f, +2.945722f, +2.002602f, -1.725725f,
+        -1.060948f, -1.186974f, +1.773505f, +11.869554f, +2.317491f, +4.669063f, -5.842137f, +0.152327f,
+        +1.945822f, -1.401449f, -9.388233f, +4.658529f, -2.781466f, +12.084221f, +1.649830f, -1.204943f,
+        -5.173448f, -6.138967f, +5.155084f, -3.598506f, +1.992182f, -1.892996f, +11.441674f, -1.617758f,
+        -2.220087f, -5.204225f, -0.384419f, +0.706003f, +0.080307f, +22.508304f, +2.574811f, -76.284067f,
+        -2.475819f, -2.067795f, +0.341858f, -3.190973f, +0.284585f, +2.351277f, -4.598981f, +1.658765f,
+    },
+    {
+        +0.279467f, +2.180327f, +2.825877f, +9.037122f, +5.473453f, +5.802372f, +3.624340f, +0.159789f,
+        +2.995618f, -2.703663f, +0.616218f, +14.565916f, +4.924668f, +3.285637f, -6.866127f, +1.650207f,
+        +2.628696f, -1.289154f, -11.253144f, +5.395912f, -0.379291f, +51.637497f, +0.939486f, +0.570003f,
+        -2.091010f, -3.273662f, +2.786363f, -1.228758f, +1.058347f, -0.089232f, +12.010694f, -1.983059f,
+        +2.365667f, -1.082603f, -0.188120f, -0.586235f, +2.416515f, +34.545488f, +2.052890f, -43.234097f,
+        -2.126470f, +10.812000f, +0.784263f, -6.544319f, +0.104117f, +1.944626f, -3.389725f, +0.543048f,
+    },
+};
+inline constexpr float k_latent_to_rgb_48_bias[3] = {+114.238650f, +96.524702f, +89.348036f};
+inline constexpr int k_latent_rgb_channels_48 = static_cast<int>(std::size(k_latent_to_rgb_48[0]));
+inline constexpr bool is_supported_latent_preview_channels(int channels) noexcept {
+  return channels == k_latent_rgb_channels || channels == k_latent_rgb_channels_48;
+}
 inline constexpr int k_max_preview_frames = 8;
 inline constexpr int k_clip_preview_max_side = 512;
 inline constexpr int k_clip_preview_max_frames = 48;
@@ -149,7 +180,7 @@ class PreviewHud {
   struct BlockTick { PreviewHud* hud; int step, steps, block, blocks; };
   struct StepReady {
     PreviewHud* hud;
-    int buf_idx, step, steps, num_frames, video_h, video_w;
+    int buf_idx, step, steps, num_frames, channels, video_h, video_w;
     double step_ms, dit_ms, step_tflops;
     std::uint64_t seq;
   };
@@ -166,7 +197,8 @@ class PreviewHud {
   void sync_stream();
   void clear_cal_line();
   void reset_grid_locked(int video_w, int video_h);
-  void ensure_buffers(int video_h, int video_w, int num_frames = k_max_preview_frames);
+  void ensure_buffers(int video_h, int video_w, int num_frames = k_max_preview_frames,
+                      int channels = k_latent_rgb_channels);
   float* pinned_ptr(int idx) const {
     if (idx < 0 || idx >= 2) return nullptr;
     const auto& buf = pinned_z0_[std::size_t(idx)];
@@ -204,7 +236,8 @@ class PreviewHud {
   std::array<std::uint64_t, 2> slot_seq_{0, 0};
   std::uint64_t next_slot_seq_ = 0;
   std::size_t pinned_floats_ = 0;
-  int active_buf_ = -1, next_write_buf_ = 0, latent_h_ = 0, latent_w_ = 0, latent_frames_ = 0;
+  int active_buf_ = -1, next_write_buf_ = 0, latent_channels_ = k_latent_rgb_channels, latent_h_ = 0, latent_w_ = 0,
+      latent_frames_ = 0;
   bool has_latent_ = false, latent_dirty_ = false, has_decoded_rgb_ = false, kitty_enabled_ = false;
 
   std::vector<std::uint8_t> preview_rgb_, decoded_preview_rgb_;
@@ -213,7 +246,7 @@ class PreviewHud {
   std::vector<std::string> preview_kitty_frames_;
   std::vector<std::uint8_t> pending_raw_rgb_;
   int pending_raw_count_ = 0, pending_raw_w_ = 0, pending_raw_h_ = 0, pending_raw_period_ms_ = 220;
-  bool raw_frames_dirty_ = false, kitty_drawn_ = false;
+  bool raw_frames_dirty_ = false;
   int anim_period_ms_ = 220;
   std::size_t anim_idx_ = 0;
   tela_engine* engine_ = nullptr;

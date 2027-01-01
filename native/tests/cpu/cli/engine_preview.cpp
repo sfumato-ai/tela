@@ -5,6 +5,7 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "preview.h"
+#include "serve_cuda.h"
 
 #ifdef _WIN32
 #include <io.h>
@@ -129,6 +130,107 @@ void test_latent_to_rgb_matrix() {
   }
   require(rgb[0] == 255 && rgb[1] == 255 && rgb[2] == 255, "upper saturation clamp");
   require(rgb[3] == 0 && rgb[4] == 0 && rgb[5] == 0, "lower zero clamp");
+
+  std::vector<float> z48(std::size_t(48) * HW, 0.0f);
+  require(cli::project_latent_rgb(z48.data(), 48, H, W, rgb.data()), "48ch projection succeeds");
+  for (int i = 0; i < HW; ++i) {
+    require(rgb[i * 3 + 0] == 114 && rgb[i * 3 + 1] == 97 && rgb[i * 3 + 2] == 89,
+            "zero 48ch latent must match rounded k_latent_to_rgb_48_bias");
+  }
+  for (int c = 0; c < 48; ++c) {
+    for (int y = 0; y < H; ++y) {
+      for (int x = 0; x < W; ++x) {
+        const int idx = y * W + x;
+        float val = std::cos(float(c * 11 + idx * 5)) * 1.8f;
+        if (idx == 0) val = (c == 39) ? -6.0f : 0.0f;
+        if (idx == 1) val = (c == 39) ? +6.0f : 0.0f;
+        z48[std::size_t(c) * HW + idx] = val;
+      }
+    }
+  }
+  require(cli::project_latent_rgb(z48.data(), 48, H, W, rgb.data()), "48ch non-zero projection succeeds");
+  for (int idx = 0; idx < HW; ++idx) {
+    for (int ch = 0; ch < 3; ++ch) {
+      double acc = double(cli::k_latent_to_rgb_48_bias[ch]);
+      for (int c = 0; c < 48; ++c)
+        acc += double(cli::k_latent_to_rgb_48[ch][c]) * double(z48[std::size_t(c) * HW + idx]);
+      const auto expected = static_cast<std::uint8_t>(std::clamp(acc, 0.0, 255.0) + 0.5);
+      require(rgb[idx * 3 + ch] == expected, "3x48 projection mismatch at idx=" + std::to_string(idx));
+    }
+  }
+  require(rgb[0] == 255 && rgb[1] == 255 && rgb[2] == 255, "48ch upper saturation clamp");
+  require(rgb[3] == 0 && rgb[4] == 0 && rgb[5] == 0, "48ch lower zero clamp");
+  require(!cli::project_latent_rgb(z48.data(), 16, H, W, rgb.data()), "unsupported channel count returns false");
+
+  std::vector<float> z48_clip(std::size_t(48) * 6u * HW, 0.25f);
+  tela_progress_event ev48{};
+  ev48.stage = TELA_STAGE_STEP_X0;
+  ev48.step = 3;
+  ev48.steps = 16;
+  ev48.width = 512;
+  ev48.height = 896;
+  ev48.frames = 126;
+  ev48.video_t = 6;
+  ev48.video_h = H;
+  ev48.video_w = W;
+  ev48.latent_channels = 48;
+  ev48.denoised = z48_clip.data();
+  cli::PreviewClip clip48;
+  require(cli::capture_preview_clip(clip48, nullptr, ev48), "capture_preview_clip accepts 48ch latents");
+  require(clip48.frames == 6 && clip48.width > 0 && clip48.height > 0 &&
+              clip48.rgb.size() == std::size_t(clip48.frames) * std::size_t(clip48.width) *
+                                       std::size_t(clip48.height) * 3u,
+          "48ch preview clip dimensions match");
+
+  {
+    cli::PreviewHud hud("magi2_test.mp4");
+    tela_progress_event start{};
+    start.stage = TELA_STAGE_SAMPLE_START;
+    start.width = 512;
+    start.height = 896;
+    start.frames = 126;
+    start.steps = 16;
+    start.blocks = 40;
+    start.video_t = 6;
+    start.video_h = H;
+    start.video_w = W;
+    start.latent_channels = 48;
+    cli::PreviewHud::callback(&hud, &start);
+    cli::PreviewHud::callback(&hud, &ev48);
+    tela_progress_event done = start;
+    done.stage = TELA_STAGE_DONE;
+    done.stage_ms = 1234.0;
+    cli::PreviewHud::callback(&hud, &done);
+    const cli::HudSnapshot snap = hud.snapshot();
+    require(snap.step == 3 && snap.steps == 16 && snap.blocks == 40 && snap.width == 512 && snap.height == 896,
+            "PreviewHud processes 48ch STEP_X0 and preserves step/block/geom metadata");
+  }
+
+  {
+    std::atomic<int> published{0};
+    int pub_step = -1;
+    std::size_t pub_bytes = 0;
+    cli::ServePreviewCapture cap([&](serve::PreviewFrame f) {
+      pub_step = f.step;
+      pub_bytes = f.png ? f.png->size() : 0u;
+      published.fetch_add(1, std::memory_order_release);
+    });
+    tela_progress_event start{};
+    start.stage = TELA_STAGE_SAMPLE_START;
+    start.width = 512;
+    start.height = 896;
+    start.steps = 16;
+    start.video_t = 6;
+    start.video_h = H;
+    start.video_w = W;
+    start.latent_channels = 48;
+    cap.on_event(start);
+    cap.on_event(ev48);
+    cap.finish();
+    require(cap.dropped_count() == 0, "ServePreviewCapture drops 0 frames on 48ch latents");
+    require(published.load(std::memory_order_acquire) == 1 && pub_step == 3 && pub_bytes > 0u,
+            "ServePreviewCapture publishes 48ch preview frame");
+  }
 }
 
 void test_grid_and_resize() {
