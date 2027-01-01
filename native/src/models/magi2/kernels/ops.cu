@@ -882,23 +882,29 @@ skinny_proj_splitk_reduce_kernel(const float* __restrict__ partial, const float*
 
   const std::size_t out_stride = static_cast<std::size_t>(out_cols) + (kRmsNorm ? 1u : 0u);
   const std::size_t split_stride = std::size_t(rows) * out_stride;
+  const float* row_partial = partial + std::size_t(row) * out_stride;
 
   float inv_rms = 1.0f;
   if constexpr (kRmsNorm) {
     float sq = 0.0f;
     if (lane == 0) {
-      for (int sk = 0; sk < split_k; ++sk) {
-        sq += partial[std::size_t(sk) * split_stride + std::size_t(row) * out_stride + std::size_t(out_cols)];
+      const float* p = row_partial + std::size_t(out_cols);
+#pragma unroll 1
+      for (int sk = 0; sk < split_k; ++sk, p += split_stride) {
+        sq += *p;
       }
       inv_rms = rsqrtf(sq / static_cast<float>(cols) + eps);
     }
     inv_rms = __shfl_sync(0xffffffffu, inv_rms, 0);
   }
 
+#pragma unroll 1
   for (int gn = lane; gn < out_cols; gn += 32) {
     float sum = 0.0f;
-    for (int sk = 0; sk < split_k; ++sk) {
-      sum += partial[std::size_t(sk) * split_stride + std::size_t(row) * out_stride + std::size_t(gn)];
+    const float* p = row_partial + std::size_t(gn);
+#pragma unroll 1
+    for (int sk = 0; sk < split_k; ++sk, p += split_stride) {
+      sum += *p;
     }
     const float b = (bias != nullptr) ? __ldg(bias + gn) : 0.0f;
     out[std::size_t(row) * std::size_t(out_cols) + std::size_t(gn)] = (kRmsNorm ? sum * inv_rms : sum) + b;
