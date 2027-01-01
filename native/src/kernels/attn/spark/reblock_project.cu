@@ -74,25 +74,33 @@ __global__ void __launch_bounds__(k_gram_threads)
   __shared__ float ridge, diagonal;
   const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int count = domain.video_tokens / k_leaf;
+  const int q_heads = (!from_samples && domain.q_heads > 0) ? domain.q_heads : domain.heads;
+  const int q_group = q_heads / domain.heads;
+  const int total_samples = count * q_group;
   const int i = threadIdx.x >> 3, group = threadIdx.x & 7;
   float* gram = m + gram_offset(i);
   float sum_col = 0.f;
   for (int col = group * 4; col <= i; col += 32)
     *reinterpret_cast<float4*>(gram + col) = make_float4(0.f, 0.f, 0.f, 0.f);
-  for (int first = 0; first < count; first += 32) {
-    if (first + warp < count) {
+  for (int first = 0; first < total_samples; first += 32) {
+    const int sample_idx = first + warp;
+    if (sample_idx < total_samples) {
       float x[4];
       if constexpr (from_samples) {
         unpack_bf16x4(
-            *reinterpret_cast<const uint2*>(q_samples + (std::size_t(first + warp) * domain.heads + h) * head_dim + 4 * lane),
+            *reinterpret_cast<const uint2*>(q_samples + (std::size_t(sample_idx) * domain.heads + h) * head_dim + 4 * lane),
             x);
       } else {
-        load_head_row(src.q, src.q_norm, src, domain.rows[domain.samples[first + warp]], h, lane, x);
+        const int s = (q_group == 1) ? sample_idx : (sample_idx / q_group);
+        const int qh = (q_group == 1) ? h : (h * q_group + (sample_idx % q_group));
+        const int sample_pos = domain.samples[s];
+        const int row_idx = domain.rows ? domain.rows[sample_pos] : sample_pos;
+        load_head_row(src.q, src.q_norm, src, row_idx, qh, lane, x);
       }
       for (int k = 0; k < 4; ++k) batch[warp * head_dim + 4 * lane + k] = round_bf16(x[k]);
     }
     __syncthreads();
-    const int n_rows = min(32, count - first);
+    const int n_rows = min(32, total_samples - first);
     if (threadIdx.x < head_dim) {
       for (int r = 0; r < n_rows; ++r) sum_col += batch[r * head_dim + threadIdx.x];
     }
@@ -114,7 +122,7 @@ __global__ void __launch_bounds__(k_gram_threads)
     }
     __syncthreads();
   }
-  const float inv_count = 1.f / float(count);
+  const float inv_count = 1.f / float(total_samples);
   if (threadIdx.x < head_dim) mean[threadIdx.x] = sum_col * inv_count;
   __syncthreads();
   const float mi = mean[i];
@@ -190,7 +198,7 @@ __global__ void __launch_bounds__(k_project_threads, 2)
     for (int r = 0; r < 16; ++r) {
       float x[4] = {0.f, 0.f, 0.f, 0.f};
       if (first + r < n) {
-        const int e = domain.rows[first + r];
+        const int e = domain.rows ? domain.rows[first + r] : (first + r);
         if constexpr (from_int8) {
           const uint32_t w = *reinterpret_cast<const uint32_t*>(k_int8 + (std::size_t(e) * domain.heads + h) * head_dim + 4 * lane);
           const float sc = k_scale[std::size_t(e) * domain.heads + h];
@@ -283,8 +291,13 @@ void fit_factor(const Source& src, const Domain& domain, __nv_bfloat16* factor, 
   if (domain.video_tokens < k_spark_min_sparse_rows)
     throw std::runtime_error("fit_factor: " + std::to_string(domain.video_tokens) +
                              " video rows are fewer than the minimum " + std::to_string(k_spark_min_sparse_rows));
-  if (domain.heads < 1 || domain.heads > 65535 || !domain.rows || !domain.samples || !factor)
+  const int eff_q_heads = domain.q_heads > 0 ? domain.q_heads : domain.heads;
+  if (domain.heads < 1 || domain.heads > 65535 || eff_q_heads < domain.heads || eff_q_heads > 65535 ||
+      eff_q_heads % domain.heads != 0 || !domain.samples || !factor)
     throw std::runtime_error("fit_factor: invalid heads or null tables/output");
+  const std::int64_t total_samples = std::int64_t(domain.video_tokens / k_leaf) * (eff_q_heads / domain.heads);
+  if (total_samples > std::numeric_limits<int>::max())
+    throw std::runtime_error("fit_factor: pooled sample count exceeds int32 range");
   if (src.input == Input::centred)
     throw std::runtime_error("fit_factor: Input::centred is not supported");
   const std::size_t bytes = detail::factor_smem_bytes();

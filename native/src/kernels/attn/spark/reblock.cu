@@ -290,7 +290,13 @@ __device__ void split_record(Proxy& p, WarpScratch& w, int record, int lc, int r
     if (other_best > best || (other_best == best && other_pair < pair)) best = other_best, pair = other_pair;
   }
   int first = pair / k_landmarks, second = pair % k_landmarks;
-  if (__popc(valid) < 2) first = second = valid ? __ffs(valid) - 1 : 0;
+  if (__popc(valid) < 2) {
+    first = second = valid ? __ffs(valid) - 1 : 0;
+  } else if (pair == INT_MAX) {
+    first = __ffs(valid) - 1;
+    const unsigned rest_valid = valid & ~(1u << first);
+    second = rest_valid ? (__ffs(rest_valid) - 1) : first;
+  }
   float4 left = centre_of(p, first, lane), right = centre_of(p, second, lane);
   int left_weight = 0, right_weight = weight;
   for (int round = 0; round < 2; ++round) {
@@ -304,6 +310,9 @@ __device__ void split_record(Proxy& p, WarpScratch& w, int record, int lc, int r
       const float4 u = u_row[c], d = d_row[c];
       delta = fmaf(u.w, d.w, fmaf(u.z, d.z, fmaf(u.y, d.y, fmaf(u.x, d.x, delta))));
     }
+    if (!isfinite(delta)) delta = 0.f;
+    w.rank[lane] = lane;
+    __syncwarp();
     int rank = 0, before = 0;
     for (int i = 0; i < k_landmarks; ++i) {
       const float other = __shfl_sync(0xffffffffu, delta, i);
@@ -831,13 +840,25 @@ struct Scratch {
   unsigned char* tags;
 };
 
+__global__ void __launch_bounds__(256)
+    expand_gqa_perm_kernel(const std::int32_t* __restrict__ key_perm, std::int32_t* __restrict__ query_perm,
+                           int tokens, int group) {
+  const int qh = int(blockIdx.y);
+  const int t = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+  if (t >= tokens) return;
+  query_perm[std::size_t(qh) * tokens + t] = key_perm[std::size_t(qh / group) * tokens + t];
+}
+
 LaunchPlan validate_inputs(const Call& call) {
   auto ensure = [](bool ok, const char* msg) { if (!ok) throw std::runtime_error(std::string("reblock: ") + msg); };
   const int tokens = call.domain.video_tokens, heads = call.domain.heads, cap = call.cap_override;
+  const int q_heads = call.domain.q_heads > 0 ? call.domain.q_heads : heads;
   ensure(heads >= 1 && heads <= 65535, "heads must be in [1, 65535]");
+  ensure(q_heads >= heads && q_heads <= 65535 && q_heads % heads == 0, "q_heads must be a positive multiple of heads");
   ensure(tokens >= k_spark_min_sparse_rows, "video rows below minimum 1088");
   const Quant quant = quant_of(tokens);
-  ensure(call.domain.rows && call.scratch && call.query_perm && call.key_perm, "null rows, scratch, or permutation");
+  ensure(call.scratch && call.query_perm && call.key_perm, "null scratch or permutation");
+  ensure(!call.chunked || q_heads == heads, "chunked reblock requires q_heads == heads");
   if (call.chunked) ensure(call.q_samples && call.k_int8 && call.k_scale, "null chunked inputs");
   else {
     ensure(call.factor || call.domain.samples, "missing sample table for factor fitting");
@@ -845,11 +866,15 @@ LaunchPlan validate_inputs(const Call& call) {
   }
   ensure(cap == 0 || (cap > k_approx_min_rows && cap % k_leaf == 0), "max_node_rows_override must be 0 or >1024 multiple of 64");
   const Carve c = carve(tokens, heads, cap);
-  const std::size_t perm_bytes = std::size_t(heads) * tokens * sizeof(std::int32_t);
-  ensure(!overlaps(call.scratch, c.total, call.key_perm, perm_bytes) && !overlaps(call.scratch, c.total, call.query_perm, perm_bytes),
+  const std::size_t key_perm_bytes = std::size_t(heads) * tokens * sizeof(std::int32_t);
+  const std::size_t query_perm_bytes = std::size_t(q_heads) * tokens * sizeof(std::int32_t);
+  ensure(!overlaps(call.scratch, c.total, call.key_perm, key_perm_bytes) &&
+             !overlaps(call.scratch, c.total, call.query_perm, query_perm_bytes),
          "scratch overlaps permutation buffer");
-  ensure(!call.teacher || !overlaps(call.scratch, c.total, call.teacher, perm_bytes), "scratch overlaps teacher buffer");
-  ensure(!call.margin || !overlaps(call.scratch, c.total, call.margin, 2 * perm_bytes), "scratch overlaps margin buffer");
+  ensure(q_heads == heads || !overlaps(call.key_perm, key_perm_bytes, call.query_perm, query_perm_bytes),
+         "GQA query_perm and key_perm must not overlap");
+  ensure(!call.teacher || !overlaps(call.scratch, c.total, call.teacher, key_perm_bytes), "scratch overlaps teacher buffer");
+  ensure(!call.margin || !overlaps(call.scratch, c.total, call.margin, 2 * key_perm_bytes), "scratch overlaps margin buffer");
   const std::size_t smem_optin = std::size_t(ptx::device_smem_per_block_optin());
   ensure(smem_optin >= k_carve_smem_floor_bytes && smem_optin >= detail::project_smem_bytes() &&
              smem_optin >= k_root_smem_bytes && smem_optin >= k_score_smem_bytes &&
@@ -962,9 +987,18 @@ void execute(const Call& call, cudaStream_t stream) {
       launch_level(sc, perm_cur, call.teacher, call.margin, tokens, leaves, heads, level, plan.levels[level], plan.quant, stream);
     }
   }
+  const int q_heads = call.domain.q_heads > 0 ? call.domain.q_heads : heads;
   const std::size_t perm_bytes = std::size_t(heads) * tokens * sizeof(std::int32_t);
   if (perm_cur != call.key_perm) CUDA_CHECK(cudaMemcpyAsync(call.key_perm, perm_cur, perm_bytes, cudaMemcpyDeviceToDevice, stream));
-  if (call.query_perm != call.key_perm) CUDA_CHECK(cudaMemcpyAsync(call.query_perm, call.key_perm, perm_bytes, cudaMemcpyDeviceToDevice, stream));
+  if (q_heads > heads) {
+    constexpr int k_expand_threads = 256;
+    const dim3 expand_grid(div_up(tokens, k_expand_threads), q_heads);
+    expand_gqa_perm_kernel<<<expand_grid, k_expand_threads, 0, stream>>>(call.key_perm, call.query_perm, tokens,
+                                                                         q_heads / heads);
+    CUDA_CHECK(cudaGetLastError());
+  } else if (call.query_perm != call.key_perm) {
+    CUDA_CHECK(cudaMemcpyAsync(call.query_perm, call.key_perm, perm_bytes, cudaMemcpyDeviceToDevice, stream));
+  }
 }
 
 int device_node_rows(int device, bool has_teacher) {

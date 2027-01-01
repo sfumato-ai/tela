@@ -15,7 +15,7 @@ namespace tela::attn {
 struct Domain {
   const std::int32_t* rows = nullptr;
   const std::int32_t* samples = nullptr;
-  int video_tokens = 0, heads = 0;
+  int video_tokens = 0, heads = 0, q_heads = 0;
 };
 
 std::vector<std::int32_t> hilbert_samples(std::array<int, 3> grid);

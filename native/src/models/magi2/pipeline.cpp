@@ -1994,6 +1994,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       fwd.main_video_rows = n_video;
       fwd.main_audio_rows = n_audio;
       fwd.sizes = cur_sizes;
+      fwd.video_grid = {lat_t, lat_h, lat_w};
       fwd.fps_mode = (req.fps == 25.0f) ? 25 : 12;
       fwd.sigma = ev.sigma_v;
       fwd.step = ev.step;

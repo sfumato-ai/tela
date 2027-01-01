@@ -47,6 +47,7 @@ struct ForwardInput {
   int main_video_rows = 0;
   int main_audio_rows = 0;
   std::array<int, 3> sizes{};
+  std::array<int, 3> video_grid{};
   int fps_mode = 0;
   float sigma = 1.0f;
   bool spark_enabled = false;
@@ -86,6 +87,7 @@ struct GraphKey {
   bool spark_enabled = false;
   float spark_topk = 0.0f;
   std::uintptr_t spark_perm_ptr = 0;
+  std::array<int, 3> spark_video_grid{};
   int qkv_chunk = 0;
   int active_rows = 0;
   attn::Reuse reuse_mode = attn::Reuse::none;
@@ -225,7 +227,7 @@ class Dit {
   void clear_ring() noexcept;
   void release_arenas() noexcept;
   void ensure_sigma_slot();
-  void ensure_spark_perm(int sparse_rows, cudaStream_t stream);
+  void ensure_spark_perm(int sparse_rows, std::array<int, 3> video_grid, cudaStream_t stream);
   void ensure_active_perm(int active_rows, cudaStream_t stream);
   std::size_t scratch_bytes_for_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
                                       int moe_chunk, int reuse_tail_rows = 0, int qkv_chunk = 0) const;
@@ -252,6 +254,9 @@ class Dit {
   Arena spark_perm_arena_;
   Arena active_perm_arena_;
   int spark_perm_rows_ = 0;
+  std::array<int, 3> spark_perm_grid_{};
+  std::size_t spark_key_perm_off_ = 0;
+  std::size_t spark_samples_off_ = 0;
   int active_perm_rows_ = 0;
   int ring_slots_ = 0;
   int moe_token_chunk_ = k_min_moe_token_chunk;

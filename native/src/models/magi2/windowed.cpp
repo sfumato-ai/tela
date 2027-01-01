@@ -403,6 +403,7 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
     fwd.main_video_rows = win_n_video;
     fwd.main_audio_rows = win_a;
     fwd.sizes = cur_sizes;
+    fwd.video_grid = {win_t, req.lat_h, req.lat_w};
     fwd.fps_mode = (req.fps == 25.0f) ? 25 : 12;
     fwd.sigma = sigma_v;
     fwd.step = step_idx;
