@@ -9,6 +9,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -71,6 +72,18 @@ namespace controlnet {
 
 ControlHeader probe(const Safetensors& file, const std::filesystem::path& path);
 std::size_t estimate_bytes(const std::filesystem::path& path, linear::Format format);
+
+// Bytes the pre-load window planner has to reserve for a ControlNet heap. Non-resident control
+// blocks stream through the shared ring at runtime (Wave G), like DiT blocks, so the planner
+// should charge the non-block tensors plus `ring_slots` blocks instead of the whole heap.
+// Charging the whole heap made 8 GB cards plan a windowed render, which --controlnet rejects.
+inline std::size_t deferred_bytes(std::size_t blocks, std::size_t per_block, std::size_t shared,
+                                  int ring_slots = 2) noexcept {
+  if (blocks == 0) return shared;
+  const std::size_t slots = std::min<std::size_t>(std::size_t(ring_slots < 1 ? 1 : ring_slots), blocks);
+  return shared + slots * per_block;
+}
+std::size_t deferred_estimate_bytes(const std::filesystem::path& path, linear::Format format, int ring_slots = 2);
 bool needs_conversion(const std::filesystem::path& path, linear::Format format);
 std::unique_ptr<ControlNet> load(const std::filesystem::path& path, linear::Format format, cudaStream_t stream,
                                  const std::filesystem::path& spill_dir = {});

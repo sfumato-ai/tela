@@ -203,11 +203,31 @@ void test_plan_ring_edges_and_rebase() {
           "null pointers and metadata preserved across rebase");
 }
 
+void test_deferred_planner_bytes() {
+  // #674: the pre-load window planner must charge the streamed footprint (non-block tensors + ring
+  // slots), never the whole heap, or 8 GB cards plan a windowed render that --controlnet rejects.
+  const std::size_t per_block = 430 * k_mib;
+  const std::size_t shared = 38 * k_mib;
+  const std::size_t blocks = k_control_blocks;
+  require(model::controlnet::deferred_bytes(blocks, per_block, shared) == shared + 2 * per_block,
+          "deferred_bytes reserves shared + 2 ring slots");
+  require(model::controlnet::deferred_bytes(blocks, per_block, shared, 1) == shared + per_block,
+          "deferred_bytes honours an explicit ring slot count");
+  require(model::controlnet::deferred_bytes(blocks, per_block, shared, 0) == shared + per_block,
+          "deferred_bytes clamps ring slots to at least one");
+  require(model::controlnet::deferred_bytes(0, per_block, shared) == shared, "deferred_bytes: no blocks -> shared only");
+  require(model::controlnet::deferred_bytes(1, per_block, shared) == shared + per_block,
+          "deferred_bytes clamps ring slots to the block count");
+  require(model::controlnet::deferred_bytes(blocks, per_block, shared) < blocks * per_block + shared,
+          "deferred_bytes stays below the full heap estimate");
+}
+
 }  // namespace
 
 int main() {
   test_matrix_vram_frames_formats();
   test_plan_ring_edges_and_rebase();
+  test_deferred_planner_bytes();
   std::printf("controlnet_plan: PASS\n");
   return 0;
 }
