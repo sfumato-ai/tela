@@ -176,6 +176,104 @@ A component may carry an optional `auto` map from architecture class (`turing`, 
 
 ---
 
+## MAGI-2 482B Setup & Recipes
+
+`tela` runs the full 482B `sand-ai/MAGI-2` audio-video MoE natively in C++20 and CUDA at `540p` and `~1 MP` `720p` with 44.1 kHz stereo audio. Always pick one of the two official `sfumato-ai` checkpoints below and never substitute third-party quants.
+
+| Hardware | Checkpoint | Disk Size | Notes |
+|---|---|---:|---|
+| **Blackwell GPUs**: RTX 5090, RTX PRO 6000, DGX Spark, `sm_120` / `sm_121` | [`sfumato-ai/MAGI-2-Dynamic-NVFP4`](https://huggingface.co/sfumato-ai/MAGI-2-Dynamic-NVFP4) | `280 GB` | Fastest native FP4 Tensor Core path at `13.52 s/step` on RTX PRO 6000, `3.18×` faster than BF16 |
+| **All other GPUs**: RTX 3090, RTX 4090, 24 GB cards, `sm_86` / `sm_89` | [`sfumato-ai/MAGI-2-UD-EXL3-2.5`](https://huggingface.co/sfumato-ai/MAGI-2-UD-EXL3-2.5) | `170 GB` | `1.32×` faster than W4A8 on RTX 4090, `5.7×` smaller than 965 GB BF16, automatic 3-tier VRAM / RAM / NVMe streaming |
+
+For Qwen3.5-27B text and vision encoding, use either `qwen3.5_27b_w4a8_int.safetensors` at `18.6 GB` with bundled vision weights, or `Qwen3.5-27B-Q4_K_M.gguf` at `15.6 GB` from `unsloth/Qwen3.5-27B-GGUF` with sidecar `mmproj-BF16.gguf` at `0.87 GB` in the same directory for automatic `--ref` vision conditioning.
+
+Compiled C++ defaults are `540p 16:9`, `--sampler euler --steps 16 --spark off`; always pass `--resolution 720p --sampler unipc --steps 8 --spark on` explicitly. That primary zero-LoRA recipe matches ComfyUI, runs `2.0×` faster than 16-step Euler, and delivers virtually indistinguishable quality. `--spark on` keeps the first 20% of steps dense via `--spark-warmup 0.2` and delivers `1.4×–2.2×` faster DiT. Optional full-base mode uses `--sampler euler --steps 16 --spark on`, and ultra-fast `2.59×` previews use `--lora magi2_dmd2_v3_4-6step_WIP_g0042.safetensors:1.0 --sampler euler --steps 6 --spark on`. Use `--preview on` for live 48-channel Kitty/HUD video previews or `--preview off` for headless batch runs. See [`docs/MAGI2_PROMPT_GUIDE.md`](MAGI2_PROMPT_GUIDE.md) for Official Structured JSON, Format A, special-character rules, and all 9 MAGI-2 CLI tasks.
+
+```bash
+export MAGI2_DIR="${TELA_MODELS:-$HOME/.tela/models}/magi2"
+mkdir -p "$MAGI2_DIR"
+
+# Download ONE checkpoint matching your GPU:
+# Blackwell (RTX 5090 / RTX PRO 6000 / DGX Spark):
+huggingface-cli download sfumato-ai/MAGI-2-Dynamic-NVFP4 --local-dir "$MAGI2_DIR/ckpt"
+# All other GPUs (RTX 3090 / RTX 4090 / 24 GB cards):
+# huggingface-cli download sfumato-ai/MAGI-2-UD-EXL3-2.5 --local-dir "$MAGI2_DIR/ckpt"
+
+# Companion tokenizer and VAEs
+huggingface-cli download Qwen/Qwen3.5-27B tokenizer.json config.json --local-dir "$MAGI2_DIR/qwen35-meta"
+huggingface-cli download sand-ai/MAGI-2-TurboVAED model.safetensors config.json --local-dir "$MAGI2_DIR/turbo-vaed"
+huggingface-cli download Comfy-Org/Wan_2.2_ComfyUI_Repackaged split_files/vae/wan2.2_vae.safetensors --local-dir "$MAGI2_DIR/wan22-vae"
+# Place qwen3.5_27b_w4a8_int.safetensors (or Qwen3.5-27B-Q4_K_M.gguf + mmproj-BF16.gguf)
+# and ear_vae_44k.safetensors under "$MAGI2_DIR/".
+
+export MAGI2_COMMON=(
+  --checkpoint "$MAGI2_DIR/ckpt"
+  --text-encoder "$MAGI2_DIR/qwen3.5_27b_w4a8_int.safetensors"
+  --tokenizer "$MAGI2_DIR/qwen35-meta/tokenizer.json"
+  --video-vae "$MAGI2_DIR/wan22-vae/split_files/vae/wan2.2_vae.safetensors"
+  --turbo-vae "$MAGI2_DIR/turbo-vaed/model.safetensors"
+  --audio-vae "$MAGI2_DIR/ear_vae_44k.safetensors"
+  --audio-latent-stats "$MAGI2_DIR/ckpt/audio_latent_stats.safetensors"
+)
+
+# 1. Motion-guided Video-Ref2V: subject sheet + guide video + locked guide audio (720x1280)
+tela render "${MAGI2_COMMON[@]}" \
+  --ref sheet.png --ref guide.mp4 --audio guide.mp4 \
+  --prompt @video_ref2v_prompt.txt \
+  --resolution 720p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --sampler unipc --steps 8 --shift 7 --audio-shift 3 --spark on \
+  --vram-budget auto --ram-budget 48gb --preview on --seed 42 \
+  -o magi2_video_ref2v.mp4
+
+# 2. First-Frame I2V: pin start.png as frame 0 (832x1120 at 3:4, or 720x1280 at 9:16)
+tela render "${MAGI2_COMMON[@]}" \
+  --first-frame start.png --prompt @i2v_prompt.json \
+  --resolution 720p --aspect-ratio 3:4 --fps 25.0 --seconds 5.0 \
+  --sampler unipc --steps 8 --shift 7 --audio-shift 3 --spark on \
+  --vram-budget auto --ram-budget 48gb --preview on --seed 42 \
+  -o magi2_i2v.mp4
+
+# 3. Character Ref2V: identity from sheet.png with zero --first-frame (720x1280)
+tela render "${MAGI2_COMMON[@]}" \
+  --ref sheet.png --prompt @char_ref2v_prompt.txt \
+  --resolution 720p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --sampler unipc --steps 8 --shift 7 --audio-shift 3 --spark on \
+  --vram-budget auto --ram-budget 48gb --preview on --seed 42 \
+  -o magi2_char_ref2v.mp4
+
+# 4. Pure T2V: prompt only (1280x720)
+tela render "${MAGI2_COMMON[@]}" \
+  --prompt @t2v_prompt.json \
+  --resolution 720p --aspect-ratio 16:9 --fps 25.0 --seconds 5.0 \
+  --sampler unipc --steps 8 --shift 7 --audio-shift 3 --spark on \
+  --vram-budget auto --ram-budget 48gb --preview off --seed 42 \
+  -o magi2_t2v.mp4
+
+# Optional: full 16-step Euler base mode
+tela render "${MAGI2_COMMON[@]}" \
+  --ref sheet.png --prompt @char_ref2v_prompt.txt \
+  --resolution 720p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --sampler euler --steps 16 --shift 7 --audio-shift 3 --spark on --seed 42 \
+  -o magi2_base_16step.mp4
+
+# Optional: ultra-fast 6-step DMD2 v3 LoRA preview (2.59x vs 16-step Euler)
+tela render "${MAGI2_COMMON[@]}" \
+  --lora magi2_dmd2_v3_4-6step_WIP_g0042.safetensors:1.0 \
+  --ref sheet.png --prompt @char_ref2v_prompt.txt \
+  --resolution 720p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --sampler euler --steps 6 --shift 7 --audio-shift 3 --spark on --seed 42 \
+  -o magi2_preview_6step.mp4
+
+# Persistent server with 0.03 s warm incremental reload and clean VRAM release via POST /free
+tela serve "${MAGI2_COMMON[@]}" \
+  --resolution 720p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --sampler unipc --steps 8 --shift 7 --audio-shift 3 --spark on \
+  --listen 127.0.0.1:8765
+curl -s -X POST http://127.0.0.1:8765/free
+```
+
+---
+
 ## Prompting MiniMax-H3
 
 Short one-sentence prompts on `Ref2VA` frequently collapse into copying `<Video 1>` unchanged, especially at `cfg=1.0` with distilled 6-step LoRAs or multi-reference swaps. `Ref2VA` expects the six-section structured format (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`) with spoken/sung lines wrapped in `<d>[Language] ...</d>` paired with `(S1)`.
@@ -479,12 +577,15 @@ tela render \
 | `dpmpp_2m_sde` | `1` | `1` | yes | yes | no | Second-order multistep SDE solver |
 | `er_sde` | `2` | `1` | yes | yes | no | Extended Reverse-Time SDE solver |
 | `dpmpp_3m_sde` | `2` | `1` | yes | yes | no | Third-order multistep SDE solver |
-| `unipc` | `2` | `1` | no | yes | no | Predictor-corrector multistep ODE solver for MAGI-2 |
+| `unipc` | `2` | `1` | no | yes | no | Primary 8-step zero-LoRA default for MAGI-2 via `--sampler unipc --steps 8 --spark on` |
 
 ### Official Turbo / Distiller Knots
 
 | Model / Distiller | Steps | Sampler | CFG | `--knots` / Schedule |
 |---|---:|---|---:|---|
+| **MAGI-2 482B UniPC** — primary recommended | `8` | `unipc` | `1.0` | `--shift 7 --audio-shift 3 --spark on`; `2.0×` faster than 16-step Euler with zero LoRA |
+| **MAGI-2 482B Base** — optional full base | `16` | `euler` | `1.0` | `--shift 7 --audio-shift 3 --spark on` |
+| **MAGI-2 482B DMD2 v3** — ultra-fast preview | `6` | `euler` | `1.0` | `--lora magi2_dmd2_v3_4-6step_WIP_g0042.safetensors:1.0 --sampler euler --shift 7 --audio-shift 3 --spark on`; `2.59×` vs 16-step Euler |
 | **AnyFlow 2.0 Ref2VA** (`--preset anyflow2-ref2va`) | `4` | `euler` | `1.0` | `1.0,0.968944,0.905660,0.705882,0.0` (auto; `--steps 6`/`8` supported) |
 | **AnyFlow 2.0 T2VA** (`--preset anyflow2-t2va`) | `4` | `euler` | `1.0` | `1.0,0.967742,0.900000,0.666667,0.0` (auto; `--steps 6`/`8` supported) |
 | **Pika H3 Flex** (`Ref2VA` default) | `6` | `lcm` | `1.0` | `1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0` |
@@ -652,7 +753,7 @@ Render flags (`--checkpoint`, `--preset`, `--quant`, `--crf`, `--pix-fmt`, `--vi
 | `.safetensors` `--canvas` + `--mask`, `--facefix`, or `--megapixels` | Latent canvas has no pixel frame to mask and its geometry/frames are authoritative | Use a pixel `--canvas` for masked edits, and omit `--megapixels`/`--size`/`--frames` (or match exactly) |
 | `--remake` + `!= 1` guide video, `0` ref images/RefMods, or `--frames 1` | Viggle Remake expects `[1 guide, >= 1 sheet/RefMod]`, video output, and explicit `--checkpoint` | Pass one guide video and at least one `--ref` image or `--refmod` |
 | `--dwd-adapter` + `--cfg > 1.0` or windowed render | `pi-H3` DWD decodes single-pass `cfg=1.0` hidden states directly to pixels | Use `--cfg 1.0` single-pass, or pass the adapter via `--lora` for Video VAE decode |
-| Blended windowing (`average` / `warmup`) + multistep samplers (`res_multistep`, `er_sde`, `dpmpp_*`) | Cross-window overlap averaging invalidates per-window solver history | Use `--window-blend pin` or a 0-history sampler (`lcm`, `euler`, `piflow`, `res_2s`, `euler_ancestral`) |
+| Blended windowing `average` / `warmup` + stateful or multistage samplers `res_multistep`, `er_sde`, `dpmpp_*`, `unipc`, plus `res_2s` on MAGI-2 | Cross-window overlap averaging invalidates per-window solver history or multistage state | Use `--window-blend pin`, or `--sampler euler` on MAGI-2 and a 0-history sampler `lcm`, `euler`, `piflow`, `res_2s`, or `euler_ancestral` on H3 |
 
 ### 2. Current `tela` Limits
 
@@ -736,18 +837,18 @@ python3 tools/calibrate_plato_key.py \
 | `--offline` | off (`TELA_OFFLINE`) | Forbid outbound HuggingFace/Civitai/TAEH3 downloads while still resolving local caches |
 | `--crf <0..51>`, `--pix-fmt <yuv420p\|yuv444p>`, `--video-codec <libx264\|h264_nvenc\|auto>`, `--video-preset <preset>` | `16` (`$TELA_CRF`), `yuv420p`, `libx264` (`$TELA_VIDEO_CODEC`), unset (`$TELA_VIDEO_PRESET`) | `.mp4` H.264 quality (`0` = lossless), chroma format, encoder, and speed preset (`ultrafast..placebo` or `p1..p7`) |
 | `--size <WxH\|Xmp>`, `--width <px>`, `--height <px>` | `0.92mp` (`16mp` for H3-Image, `1024x1024` or `ref[0]` for Ideogram 4.6) | Output resolution (multiples of 32 on H3, multiples of 16 on Ideogram 4.6 and MAGI-2) |
-| `--resolution <540p\|720p>`, `--aspect-ratio <ratio>` | `540p`, `16:9` (MAGI-2) | MAGI-2 official resolution and aspect presets (`16:9`, `9:16`, `4:3`, `3:4`, `1:1`, `21:9`; see [`docs/MAGI2_PROMPT_GUIDE.md`](MAGI2_PROMPT_GUIDE.md)) |
-| `--fps <float>` | `25.0` (MAGI-2) | MAGI-2 frame rate: `25.0` or `12.5` |
-| `--frames <N>`, `--seconds <float>` | auto (`1` for stills, guide length for guided video, `73` on H3, `5.0 s` on MAGI-2) | Frame count (`1` or `17k+5`, rounded up) or duration in seconds (mutually exclusive with `--frames`) |
-| `--seed <N\|-1\|random>` | random (`0`, `-1`, `random`) | RNG seed; `0`, `-1`, and `random` pick a fresh 32-bit random seed — pass a positive integer (`>= 1`) for deterministic renders |
-| `--sampler <name>` | `lcm` (`euler` on MAGI-2 / Ideogram 4.6 / H3-Image) | Flow-Matching samplers: `lcm`, `euler`, `piflow`, `res_2s`, `euler_ancestral`, `res_multistep`, `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde`, `dpmpp_3m_sde`, and `unipc` (MAGI-2 supports `euler`, `res_2s`, `dpmpp_2m`, `unipc`) |
-| `--steps <N>`, `--knots <csv>` | schedule length (`16` on MAGI-2, Pika 6-step on H3) | Step count (auto-shifted from `--shift`) or explicit comma-separated video sigma schedule ending in `0.0` (mutually exclusive) |
-| `--cfg <float>`, `--shift <V/A>`, `--audio-shift <float>` | `1.0`, `12/3` (`7/3` on MAGI-2) | Classifier-free guidance scale (`> 1.0` requires non-empty `--prompt-neg`) and dual-clock video/audio shift (`--shift 7 --audio-shift 3` or `--shift 7/3`) |
+| `--resolution <540p\|720p>`, `--aspect-ratio <ratio>` | `540p`, `16:9` on MAGI-2 | MAGI-2 resolution and aspect presets: `16:9`, `9:16`, `4:3`, `3:4`, `1:1`, `21:9`. Recommended `~1 MP` `720p` sizes are `720×1280` for `9:16`, `832×1120` for `3:4`, and `1280×720` for `16:9`. See [`docs/MAGI2_PROMPT_GUIDE.md`](MAGI2_PROMPT_GUIDE.md) |
+| `--fps <float>` | `25.0` on MAGI-2 | MAGI-2 frame rate: `25.0` or `12.5` |
+| `--frames <N>`, `--seconds <float>` | `1` stills, guide length, `73` H3, `5.0 s` MAGI-2 | Frame count or duration in seconds; mutually exclusive |
+| `--seed <N\|-1\|random>` | random | RNG seed; `0`, `-1`, and `random` pick a fresh 32-bit random seed — pass `>= 1` for deterministic renders |
+| `--sampler <name>` | `lcm` on H3, `euler` on MAGI-2 / Ideogram 4.6 / H3-Image | Flow-Matching samplers: `lcm`, `euler`, `piflow`, `res_2s`, `euler_ancestral`, `res_multistep`, `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde`, `dpmpp_3m_sde`, and `unipc`. MAGI-2 supports `euler`, `res_2s`, `dpmpp_2m`, and `unipc`; pass `--sampler unipc --steps 8 --spark on` for the primary 2× zero-LoRA default |
+| `--steps <N>`, `--knots <csv>` | `16` on MAGI-2, Pika 6-step on H3 | Step count auto-shifted from `--shift` or explicit comma-separated video sigma schedule ending in `0.0`; mutually exclusive |
+| `--cfg <float>`, `--shift <V/A>`, `--audio-shift <float>` | `1.0`, `12/3` on H3, `7/3` on MAGI-2 | Classifier-free guidance scale requiring non-empty `--prompt-neg` when `> 1.0`, plus dual-clock video and audio shift via `--shift 7 --audio-shift 3` or `--shift 7/3` |
 | `--dwd-adapter <path>` | off | Stanford `pi-H3 1.5` DWD `.safetensors` (bare names search `diffusion_models/` then `loras/`); bypasses the 2.4B Video VAE |
 | `--upscaler <name\|path\|off>[:modifiers]` | off | Native 2D/3D pixel upscaler (`relayvsr`, `relayvsr-x2`, `relayvsr-x4`, `seedvr2`, `seedvr2-7b`, or checkpoint path; standalone with `-i` or chained with hard VRAM deload). Modifiers: `:x<scale>` (default `x2`), `:vae=<path>`, `:quant=auto\|int8\|bf16\|fp16` (default `auto` = INT8-ConvRot), `:seed=<n>`; RelayVSR `:detail=<0..1>`, `:interval=<n>`; SeedVR2 `:color-fix=lab\|wavelet\|adain\|off`, `:batch=<4n+1>`, `:overlap=<n>`, `:tile=<px>`, `:tile-overlap=<px>`, `:noise=<f>` |
 | `--latent-upscaler <spec>` | off | H3 latent upscaler `<name\|path\|none>` (bare names resolve in `latent_upscale_models/`). Modifiers: `:<S1>+<S2>` split (`--steps` must match `S1+S2`), `:split=<sigma>`, `:denoise=<d>` refine, `:steps=<n>` (`1\|2` for RefVSR or resampled refine steps), `:sampler=<name>` stage-2 solver, `:size=<WxH>` / `:x<scale>`, `:spark-warmup=<0..1>` stage-2 Spark dense warmup override (rejected in `upscale_only` mode), or `none:denoise=<d>[:steps=<n>][:sampler=<name>][:spark-warmup=<0..1>]` for same-size in-place refine. Spatial-residual TaoMate-RefVSR checkpoints auto-activate RefVSR (`:denoise=0.5`, `:steps=2`, locked audio, stage-2 `:spark-warmup=0`) |
 | `--image-vae <mode\|path>` | `auto` | 2D FP16 Image VAE for `--frames 1` stills (`auto` prefers `ostris_h3_image_vae_fp16`, falls back to `minimax_h3_image_vae_fp16`; `off` forces 3D Video VAE) |
-| `--video-vae <path>` | `minimax_h3_video_vae_fp16.safetensors` (falling back to `--video-vae-decode` if missing) | Explicit 3D Video VAE **encoder** `.safetensors` (bare filenames resolve in `vae/`; controls the encoder only, not the decoder). Does **not** switch encoder precision to FP16 (`is_vae_encode_int8` stays `true` unless `--quant vae-video-enc=fp16` is also passed) |
+| `--video-vae <path>` | `minimax_h3_video_vae_fp16.safetensors` on H3, or explicit `wan2.2_vae.safetensors` on MAGI-2 | Explicit 3D Video VAE **encoder** `.safetensors` in `vae/`: controls the Wan2.2 encoder on MAGI-2 and the H3 Video VAE encoder on MiniMax-H3, without switching H3 encoder precision to FP16 unless `--quant vae-video-enc=fp16` is also passed |
 | `--video-vae-decode <path>` | `minimax_h3_video_vae_int8_convrot.safetensors` (`minimax_h3_video_vae_fp16.safetensors` for `--quant vae-video-dec=fp16`) | Decoder-only Video VAE used by the decode stage (bare filenames resolve in `vae/`). Pinning a checkpoint clears any earlier `--quant vae-video-dec=int4`/`=fp16` and auto-detects `fp16` vs `int8` from the checkpoint via `is_float_checkpoint()` (a later `--quant vae-video-dec=...` still overrides) |
 | `--audio-vae <path>` | `minimax_h3_audio_vae_fp32.safetensors` | Explicit Audio VAE `.safetensors`: BigVGAN on H3, or 44.1 kHz EAR-VAE (`ear_vae_44k.safetensors`) on MAGI-2 (bare filenames resolve in `vae/`) |
 | `--turbo-vae <path>`, `--audio-latent-stats <path>`, `--dit-config <path>` | off | MAGI-2 companion assets: Turbo-VAED video decoder (`model.safetensors`), `audio_latent_stats.safetensors` paired with `--audio-vae`, and optional explicit DiT `config.json` |
@@ -789,7 +890,7 @@ python3 tools/calibrate_plato_key.py \
 | `--qkv-chunk <auto\|off\|N>` | `auto` | Chunked QKV (`auto` starts at 4096 rows above 32,768 tokens; explicit `N` multiple of 64) |
 | `--window-frames <N>`, `--window-overlap <N>`, `--window-blend <mode>`, `--window-rope <local\|global>` | `0`, `0`, `auto`, `local` | Context window length (snapped to `5k+2` latent span), overlap, blend mode (`auto`, `warmup[:steps[:carry]]`, `pin[:carry]`, `average`), and RoPE clock |
 | `--prefix-noise-aug <0..0.5>` | `0.0` | Asymmetric prefix noise augmentation for pinned video frames (`--extend` and `--window-blend pin`/`warmup`): injects `t_pin = max(1 - sigma, min(0.999, 1 - min(aug, sigma)))` into `mask_video == 0` inputs and video AdaLN modulation while keeping `--ref` images clean and `mask_output` pinned to clean latents; rejected with `--dub`, `--canvas`, `--mask`, `--facefix` |
-| `--preview <mode\|path>[:fps=<N>]`, `--preview-scale <0.5..4>`, `--preview-out <path.mp4>` | `auto`, `1`, unset | Live CLI HUD & TAEH3 neural preview (`auto`, `on`, `vae`, `linear`, `off`, or `<path>`) with optional `:fps=<N\|full>` and terminal scale factor. `--preview-out` writes the animated sampling preview to an mp4 file after each step, independent of the HUD; it also works with `--preview off` by enabling preview decode implicitly |
+| `--preview <mode\|path>[:fps=<N>]`, `--preview-scale <0.5..4>`, `--preview-out <path.mp4>` | `auto`, `1`, unset | Live CLI Kitty/HUD preview supporting MAGI-2 48-channel live video previews and H3 TAEH3 neural previews. Accepts `auto`, `on`, `vae`, `linear`, `off`, or `<path>` with optional `:fps=<N\|full>` and terminal scale factor. Pass `--preview on` to force the live HUD or `--preview off` for headless batch jobs. `--preview-out` writes the animated sampling preview to an mp4 file after each step even when `--preview off` is set |
 | `--device <idx>` | `0` | CUDA GPU index |
 
 Example: `tela render --prompt "a cat" --preview off --preview-out preview.mp4 -o out.mp4` writes the animated preview without opening the terminal HUD. If a preset file sets `preview=off`, pass `--preview off` on the command line as well so the HUD decision matches the engine option.
