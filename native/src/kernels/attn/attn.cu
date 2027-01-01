@@ -5,21 +5,14 @@
 #include "kernels/common/launch.cuh"
 
 #include "core/math.h"
-#include "core/perf.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 
 namespace tela::attn {
 namespace {
-
-void note_attn_sinks_fp8_fallback(const char* reason) {
-  static std::atomic<std::uint64_t> seen_epoch{0};
-  perf::state().note_once(seen_epoch, "attn_sinks_fp8_fallback", reason);
-}
 
 void attend_routed(const Args& args, const Plan& plan, const Source& src, cudaStream_t stream) {
   Device dev = args.device;
@@ -89,7 +82,7 @@ std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows, int kv_
   if (kv_rows > 0 && kv_rows != rows) return dense;
   if (eff_kv_heads != heads) {
     if (rows > k_spark_max_rows) return dense;
-    if (path != Path::mma_int8 && path != Path::mma_fp8) return dense;
+    if (path != Path::mma_int8 && path != Path::mma_fp8 && path != Path::mma_fp4) return dense;
     return std::max(dense, spark_bytes(rows, heads, eff_kv_heads));
   }
   if (path != Path::mma_int8 && path != Path::mma_fp8 && path != Path::mma_fp4) return dense;
@@ -167,13 +160,6 @@ void attend(const Args& args, const Plan& plan, cudaStream_t stream) {
     case DenseKernel::fp4_120a:
       effective_path = Path::mma_fp4;
       break;
-  }
-
-  if (dev.has_fp4 && args.path == Path::mma_fp4 && kernel != DenseKernel::fp4_120a) {
-    const char* reason = (args.sinks != nullptr && is_gqa) ? "sinks_and_gqa_require_dense_fp8"
-                         : (args.sinks != nullptr)         ? "sinks_require_dense_fp8"
-                                                           : "gqa_requires_dense_fp8";
-    note_attn_sinks_fp8_fallback(reason);
   }
 
   const std::size_t need = dense_bytes(effective_path, eff_kv, eff_kv_heads);

@@ -1365,9 +1365,14 @@ void measure_magi2_gqa_attn(BenchCtx& ctx) {
   const std::string spark_act_shape = "magi2:61773,q=45000,H64:8,D128";
 
   const bool want_dense = ctx.want(dense_name, shape);
+  const bool want_dense_fp4 = ctx.has_nvfp4 && ctx.want("attn::dense_gqa<PvFp4>", shape);
   const bool want_spark_full = ctx.want("spark::gqa_full", spark_full_shape);
   const bool want_spark_act = ctx.want("spark::gqa_active_q", spark_act_shape);
-  if (!want_dense && !want_spark_full && !want_spark_act) return;
+  const bool want_spark_fp4_full = ctx.has_nvfp4 && ctx.want("spark::gqa_fp4_full", spark_full_shape);
+  const bool want_spark_fp4_act = ctx.has_nvfp4 && ctx.want("spark::gqa_fp4_active_q", spark_act_shape);
+  if (!want_dense && !want_dense_fp4 && !want_spark_full && !want_spark_act && !want_spark_fp4_full &&
+      !want_spark_fp4_act)
+    return;
 
   const std::size_t q_b = align256(std::size_t(k_rows) * k_heads * k_hd * sizeof(__nv_bfloat16));
   const std::size_t kv_b = align256(std::size_t(k_rows) * k_kv_heads * k_hd * sizeof(__nv_bfloat16));
@@ -1405,7 +1410,23 @@ void measure_magi2_gqa_attn(BenchCtx& ctx) {
                   ctx.attn_tc_lbl, ctx.attn_tc_ref);
   }
 
-  if (want_spark_full || want_spark_act) {
+  if (want_dense_fp4) {
+    const std::size_t ws_b = align256(attn::dense_bytes(attn::Path::mma_fp4, k_rows, k_kv_heads));
+    DevMem d_ws(ws_b);
+    const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp4, d_ws.ptr, k_rows, k_kv_heads);
+    attn::prepare_dense_fp4_120a(src, nullptr, k_rows, k_kv_heads, ops, attn::k_default_fp4_pv_mode, ctx.stream, false);
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+    const attn::Shape sh = attn::pick_fp4_shape_120a(dev_info, attn::k_default_fp4_pv_mode);
+    auto t = measure_kernel_3way(1, ctx.stream, [&](int, cudaStream_t s) {
+      attn::run_dense_fp4_120a(src, nullptr, k_rows, k_heads, ops, sh, attn::k_default_fp4_pv_mode,
+                               d_out.as<__nv_bfloat16>(), s, 0, k_rows, false, k_kv_heads, d_sinks.as<float>());
+    });
+    ctx.record_tc("ATTN", "attn::dense_gqa<PvFp4>", shape,
+                  4.0 * double(k_heads) * double(k_rows) * double(k_rows) * double(k_hd), t, ctx.fp4_tc_lbl,
+                  ctx.fp4_tc_ref);
+  }
+
+  if (want_spark_full || want_spark_act || want_spark_fp4_full || want_spark_fp4_act) {
     const std::size_t ws_b = align256(attn::spark_bytes(k_rows, k_heads, k_kv_heads));
     const std::size_t perm_b = align256(std::size_t(k_heads) * k_video_tokens * sizeof(std::int32_t));
     DevMem d_ws(ws_b), d_perm(perm_b);
@@ -1448,6 +1469,26 @@ void measure_magi2_gqa_attn(BenchCtx& ctx) {
       });
       ctx.record_tc("ATTN", "spark::gqa_active_q", spark_act_shape, spark_approx_ops(k_active_queries), t,
                     ctx.attn_tc_lbl, ctx.attn_tc_ref);
+    }
+    if (want_spark_fp4_full) {
+      attn::Source src_full = src;
+      src_full.queries = k_rows;
+      auto t = measure_kernel_3way(1, ctx.stream, [&](int, cudaStream_t s) {
+        attn::spark::run_spark_ordered(src_full, sa, nullptr, d_ws.ptr, d_out.as<__nv_bfloat16>(), attn::Path::mma_fp4,
+                                       s);
+      });
+      ctx.record_tc("ATTN", "spark::gqa_fp4_full", spark_full_shape, spark_approx_ops(k_rows), t, ctx.fp4_tc_lbl,
+                    ctx.fp4_tc_ref);
+    }
+    if (want_spark_fp4_act) {
+      attn::Source src_act = src;
+      src_act.queries = k_active_queries;
+      auto t = measure_kernel_3way(1, ctx.stream, [&](int, cudaStream_t s) {
+        attn::spark::run_spark_ordered(src_act, sa, nullptr, d_ws.ptr, d_out.as<__nv_bfloat16>(), attn::Path::mma_fp4,
+                                       s);
+      });
+      ctx.record_tc("ATTN", "spark::gqa_fp4_active_q", spark_act_shape, spark_approx_ops(k_active_queries), t,
+                    ctx.fp4_tc_lbl, ctx.fp4_tc_ref);
     }
   }
 }

@@ -62,12 +62,7 @@ inline constexpr DenseKernel pick_dense_kernel(const Device& device, const Args&
       }
       return DenseKernel::none;
     case Path::mma_fp4:
-      if (device.has_fp4) {
-        if (!needs_general_dense) return DenseKernel::fp4_120a;
-        if (device.has_fp8) return DenseKernel::fp8;
-        return DenseKernel::int8;
-      }
-      return DenseKernel::none;
+      return device.has_fp4 ? DenseKernel::fp4_120a : DenseKernel::none;
   }
   return DenseKernel::none;
 }
@@ -78,14 +73,13 @@ inline constexpr SparkKernel pick_spark_kernel(const Device& device, const Args&
   if (eff_kv_rows != args.rows) return SparkKernel::none;
   const int eff_kv_heads = args.kv_heads > 0 ? args.kv_heads : args.heads;
   if (args.heads % eff_kv_heads != 0) return SparkKernel::none;
-  const bool needs_general = (eff_kv_heads != args.heads) || (args.sinks != nullptr);
   switch (args.path) {
     case Path::mma_int8:
       return SparkKernel::int8;
     case Path::mma_fp8:
       return device.has_fp8 ? SparkKernel::fp8 : SparkKernel::none;
     case Path::mma_fp4:
-      return (device.has_fp4 && !needs_general) ? SparkKernel::fp4_120a : SparkKernel::none;
+      return device.has_fp4 ? SparkKernel::fp4_120a : SparkKernel::none;
     case Path::mma_int8_f16:
       return SparkKernel::none;
   }

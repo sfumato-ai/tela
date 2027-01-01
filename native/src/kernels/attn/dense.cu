@@ -773,7 +773,7 @@ void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const 
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
 void run_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Shape, Fp4PvMode,
-                        __nv_bfloat16*, cudaStream_t, int, int, bool) {
+                        __nv_bfloat16*, cudaStream_t, int, int, bool, int, const float*) {
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
 void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t) {
@@ -850,7 +850,7 @@ void run_dense_kernel(DenseKernel kernel, const Source& src, const std::int32_t*
       return dispatch<PvInt8>(make_params(PvInt8::pv_tau), shape, false, stream);
     case DenseKernel::fp4_120a:
       return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream, eff_out_heads,
-                                eff_kv, center_v && (sinks == nullptr));
+                                eff_kv, center_v && (sinks == nullptr), eff_kv_heads, sinks);
   }
 }
 

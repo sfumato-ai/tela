@@ -244,7 +244,8 @@ __device__ __forceinline__ void rescale_o16(bool up0, bool up1, float top0, floa
 template <bool ClampDen, bool AddMean, bool CsStore = false, class ScaleFn>
 __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], float (&l)[2], int row0, int gid, int t4,
                                                    int h, int rows, int queries, int out_heads, const std::int32_t* order,
-                                                   __nv_bfloat16* out, ScaleFn v_scale2, const float* v_mean = nullptr) {
+                                                   __nv_bfloat16* out, ScaleFn v_scale2,
+                                                   const float* v_mean_head = nullptr) {
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
@@ -263,8 +264,8 @@ __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], floa
       float y0 = o[nt][2 * rr] * inv * vs.x;
       float y1 = o[nt][2 * rr + 1] * inv * vs.y;
       if constexpr (AddMean) {
-        if (v_mean != nullptr) {
-          const float2 vm = *reinterpret_cast<const float2*>(v_mean + h * 128 + d);
+        if (v_mean_head != nullptr) {
+          const float2 vm = *reinterpret_cast<const float2*>(v_mean_head + d);
           y0 += vm.x;
           y1 += vm.y;
         }

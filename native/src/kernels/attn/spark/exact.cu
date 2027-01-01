@@ -452,13 +452,6 @@ __device__ __forceinline__ void load_q_frags(const ExactParams& pm, int h, int q
   qsc[1] = fmaxf(pm.q_scale[std::size_t(h) * pm.rows + r1] * k_scale_log2, 1e-30f);
 }
 
-__device__ __forceinline__ float sink_sigmoid_log2(float lse_log2, float eff_sink_log2) {
-  const float diff = lse_log2 - eff_sink_log2;
-  if (diff >= 0.f) return 1.0f / (1.0f + exp2f(-diff));
-  const float e = exp2f(diff);
-  return e / (1.0f + e);
-}
-
 template <bool use_fp8>
 __device__ __forceinline__ void store_epilogue(const ExactParams& pm, int h, int kv_h, int q_row0, int lane,
                                                const float (&ref_m)[2], float (&l_r)[2],
@@ -1151,7 +1144,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
 
 #if !defined(TELA_HAVE_SM120_ARCH)
 void run_spark_fp4_120a(const Source&, const Dims&, const std::int32_t*, const std::int32_t*, const std::int32_t*,
-                        const Buffers&, __nv_bfloat16*, Fp4PvMode, cudaStream_t, int) {
+                        const Buffers&, __nv_bfloat16*, Fp4PvMode, cudaStream_t, int, const float*) {
   throw std::runtime_error("mma_fp4 Spark requires a build with Blackwell sm_120/sm_121 support");
 }
 void run_exact_fp4_from_int8_120a(const Dims&, const std::int32_t*, const std::int32_t*, const Buffers&, __nv_bfloat16*,

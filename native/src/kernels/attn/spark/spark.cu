@@ -128,7 +128,8 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
     case SparkKernel::none:
       throw std::runtime_error("run_spark: unsupported path/GQA/sinks combination on this device");
     case SparkKernel::fp4_120a:
-      run_spark_fp4_120a(src, dims, a.query_permutation, a.key_permutation, order, b, out, k_default_fp4_pv_mode, stream);
+      run_spark_fp4_120a(src, dims, a.query_permutation, a.key_permutation, order, b, out, k_default_fp4_pv_mode,
+                         stream, 0, a.sinks);
       return;
     case SparkKernel::fp8:
       is_fp8_v = true;

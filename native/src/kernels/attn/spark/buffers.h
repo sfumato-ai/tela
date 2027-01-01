@@ -75,7 +75,8 @@ void run_exact(const Dims& dims, const std::int32_t* query_permutation, const st
 
 void run_spark_fp4_120a(const Source& src, const Dims& dims, const std::int32_t* query_permutation,
                         const std::int32_t* key_permutation, const std::int32_t* order, const Buffers& buffers,
-                        __nv_bfloat16* out, Fp4PvMode pv_mode, cudaStream_t stream, int out_heads = 0);
+                        __nv_bfloat16* out, Fp4PvMode pv_mode, cudaStream_t stream, int out_heads = 0,
+                        const float* sinks = nullptr);
 void run_exact_fp4_from_int8_120a(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order,
                                   const Buffers& buffers, __nv_bfloat16* out, Fp4PvMode pv_mode, cudaStream_t stream,
                                   bool v_already_fp8, int out_heads = 0);

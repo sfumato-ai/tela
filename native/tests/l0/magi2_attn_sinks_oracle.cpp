@@ -91,8 +91,10 @@ void test_pick_dense_kernel_router_and_guards(cudaStream_t stream) {
           "Blackwell fp8 standard MHA uses TMA");
   attn::Args fp4_sinks = base;
   fp4_sinks.path = attn::Path::mma_fp4;
-  require(attn::pick_dense_kernel(blackwell, fp4_sinks) == attn::DenseKernel::fp8,
-          "Blackwell fp4 with sinks routes to dense fp8");
+  require(attn::pick_dense_kernel(blackwell, fp4_sinks) == attn::DenseKernel::fp4_120a,
+          "Blackwell fp4 with GQA+sinks routes natively to fp4_120a");
+  require(attn::pick_dense_kernel(ada, fp4_sinks) == attn::DenseKernel::none,
+          "Ada fp4 with GQA+sinks fails closed");
   require(attn::pick_dense_kernel(blackwell, attn::Args{.rows = 64, .heads = 64, .path = attn::Path::mma_fp4}) ==
               attn::DenseKernel::fp4_120a,
           "Blackwell fp4 without sinks uses fp4_120a");
@@ -115,12 +117,19 @@ void test_pick_dense_kernel_router_and_guards(cudaStream_t stream) {
                                .head_stride = 128, .input = attn::Input::normed, .queries = 64,
                                .kv_row_stride = 8 * 128};
   const attn::DenseOperands empty_ops{};
-  const std::string fp4_sinks_err = error_of([&] {
+  const std::string bad_gqa_err = error_of([&] {
     attn::run_dense(attn::Path::mma_fp4, probe_src, nullptr, 64, 64, empty_ops, attn::Shape{8, 3}, dummy.get(), stream,
-                    0, 64, 8, &dummy_sink, false);
+                    0, 64, 7, &dummy_sink, false);
   });
-  require(fp4_sinks_err.find("mma_fp4") != std::string::npos,
-          "run_dense rejects mma_fp4 with sinks/GQA fail-closed");
+  require(!bad_gqa_err.empty(), "run_dense rejects non-divisible kv_heads on mma_fp4 fail-closed");
+  if (!gpu::read(0).has_fp4) {
+    const std::string fp4_unsup_err = error_of([&] {
+      attn::run_dense(attn::Path::mma_fp4, probe_src, nullptr, 64, 64, empty_ops, attn::Shape{8, 3}, dummy.get(),
+                      stream, 0, 64, 8, &dummy_sink, false);
+    });
+    require(fp4_unsup_err.find("mma_fp4") != std::string::npos,
+            "run_dense rejects mma_fp4 fail-closed on non-Blackwell GPU");
+  }
 }
 
 void test_gqa_zero_q_and_no_sinks(Rng& rng, cudaStream_t stream) {
@@ -133,6 +142,7 @@ void test_gqa_zero_q_and_no_sinks(Rng& rng, cudaStream_t stream) {
   const attn::Device dev = gpu::device(facts);
   std::vector<attn::Path> paths = {attn::Path::mma_int8_f16, attn::Path::mma_int8};
   if (facts.has_fp8) paths.push_back(attn::Path::mma_fp8);
+  if (facts.has_fp4) paths.push_back(attn::Path::mma_fp4);
 
   std::vector<__nv_bfloat16> q_h = randn_bf16(rng, sz(k_rows, k_heads * D), 0.7);
   for (int h = 0; h < k_heads; ++h) {
@@ -159,9 +169,9 @@ void test_gqa_zero_q_and_no_sinks(Rng& rng, cudaStream_t stream) {
   for (attn::Path path : paths) {
     const std::size_t ws_bytes = attn::workspace_bytes(path, k_rows, k_heads, k_rows, k_kv_heads);
     auto ws_d = DeviceArray<std::byte>::uninit(ws_bytes);
-    const double rel_bar = (path == attn::Path::mma_fp8) ? 2.5e-2 : 5e-3;
-    const double abs_bar = (path == attn::Path::mma_fp8) ? 8e-2 : 3e-2;
-    const double cos_bar = (path == attn::Path::mma_fp8) ? 0.9995 : 0.9999;
+    const double rel_bar = (path == attn::Path::mma_fp4) ? 0.09 : ((path == attn::Path::mma_fp8) ? 2.5e-2 : 5e-3);
+    const double abs_bar = (path == attn::Path::mma_fp4) ? 0.35 : ((path == attn::Path::mma_fp8) ? 8e-2 : 3e-2);
+    const double cos_bar = (path == attn::Path::mma_fp4) ? 0.994 : ((path == attn::Path::mma_fp8) ? 0.9995 : 0.9999);
 
     auto run_case = [&](const float* sinks_ptr, bool center_v, const std::vector<double>& ref, const char* label) {
       attn::Args args{};
@@ -210,6 +220,7 @@ void test_gqa_sinks_oracles(Rng& rng, cudaStream_t stream) {
 
   std::vector<attn::Path> paths = {attn::Path::mma_int8_f16, attn::Path::mma_int8};
   if (facts.has_fp8) paths.push_back(attn::Path::mma_fp8);
+  if (facts.has_fp4) paths.push_back(attn::Path::mma_fp4);
 
   const int seq_lens[] = {1, 7, 17, 31, 33, 63, 65, 129, 257};
   const float sink_modes[] = {-20.0f, 0.0f, 20.0f};
@@ -269,10 +280,10 @@ void test_gqa_sinks_oracles(Rng& rng, cudaStream_t stream) {
         if (sink_val >= 19.0f) {
           require(mabs <= 3e-2, "sink=+20 max_abs near zero");
         } else {
-          // FP8 E4M3 has 3 mantissa bits on Q/K/P/V (matching ideogram4_attn_d256.cpp: max_abs < 0.08, cos >= 0.999).
-          const double rel_bar = (path == attn::Path::mma_fp8) ? 2.5e-2 : 5e-3;
-          const double abs_bar = (path == attn::Path::mma_fp8) ? 8e-2 : 3e-2;
-          const double cos_bar = (path == attn::Path::mma_fp8) ? 0.9995 : 0.9999;
+          // FP8 E4M3 has 3 mantissa bits on Q/K/P/V; NVFP4 E2M1 has 1 mantissa bit on Q/K/P/V.
+          const double rel_bar = (path == attn::Path::mma_fp4) ? 0.09 : ((path == attn::Path::mma_fp8) ? 2.5e-2 : 5e-3);
+          const double abs_bar = (path == attn::Path::mma_fp4) ? 0.35 : ((path == attn::Path::mma_fp8) ? 8e-2 : 3e-2);
+          const double cos_bar = (path == attn::Path::mma_fp4) ? 0.994 : ((path == attn::Path::mma_fp8) ? 0.9995 : 0.9999);
           require(rl2 <= rel_bar && mabs <= abs_bar && cos_sim >= cos_bar,
                   "GQA+sinks oracle failed at rows=" + std::to_string(rows) + " path=" + std::to_string(int(path)) +
                       " rel_l2=" + std::to_string(rl2) + " max_abs=" + std::to_string(mabs) +
@@ -330,7 +341,7 @@ void test_blackwell_fallback_note_if_supported(Rng& rng, cudaStream_t stream) {
   attn::attend(args, plan, stream);
   gpu::sync_download(stream);
   const std::size_t count = perf::state().snapshot().note_count("attn_sinks_fp8_fallback");
-  require(count == 1u, "Blackwell fp4+sinks fallback note latched exactly once");
+  require(count == 0u, "Blackwell fp4+sinks runs natively without fp8 fallback");
 }
 
 }  // namespace
