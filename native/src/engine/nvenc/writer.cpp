@@ -548,12 +548,19 @@ Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
 
   const int cap_w = query_cap(abi::k_caps_width_max, 4096);
   const int cap_h = query_cap(abi::k_caps_height_max, 4096);
+  const int min_w = query_cap(abi::k_caps_width_min, 0);
+  const int min_h = query_cap(abi::k_caps_height_min, 0);
   max_width_ = cap_w > 0 ? cap_w : 4096;
   max_height_ = cap_h > 0 ? cap_h : 4096;
   if (cfg.width > max_width_ || cfg.height > max_height_) {
     return fail_open("dim_gt_max",
                      "dimensions " + std::to_string(cfg.width) + "x" + std::to_string(cfg.height) +
                          " exceed NVENC max " + std::to_string(max_width_) + "x" + std::to_string(max_height_));
+  }
+  if ((min_w > 0 && cfg.width < min_w) || (min_h > 0 && cfg.height < min_h)) {
+    return fail_open("dim_lt_min",
+                     "dimensions " + std::to_string(cfg.width) + "x" + std::to_string(cfg.height) +
+                         " below NVENC min " + std::to_string(min_w) + "x" + std::to_string(min_h));
   }
 
   const bool lossless = (cfg.encode.crf == 0);
@@ -584,8 +591,8 @@ Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
   enc_cfg->rc_params.lookahead_depth = 0;
   enc_cfg->rc_params.average_bit_rate = 0;
   enc_cfg->rc_params.max_bit_rate = 0;
-  enc_cfg->rc_params.multi_pass = abi::k_multi_pass_disabled;
   if (lossless) {
+    enc_cfg->rc_params.multi_pass = abi::k_multi_pass_disabled;
     enc_cfg->rc_params.rate_control_mode = abi::k_rc_constqp;
     enc_cfg->rc_params.const_qp = {0u, 0u, 0u};
     enc_cfg->encode_codec_config.h264.flags |= abi::k_h264_qp_prime_y_zero_transform_bypass;
@@ -595,6 +602,7 @@ Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
     enc_cfg->rc_params.target_quality_lsb = 0;
   }
 
+  const auto [fps_num_u, fps_den_u] = resolve_fps_rational(cfg.fps, cfg.fps_num, cfg.fps_den);
   abi::ConfigH264& h264 = enc_cfg->encode_codec_config.h264;
   h264.idr_period = k_default_gop_length;
   h264.chroma_format_idc = 1u;
@@ -606,9 +614,10 @@ Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
   h264.vui.colour_primaries = abi::k_vui_bt709;
   h264.vui.transfer_characteristics = abi::k_vui_bt709;
   h264.vui.colour_matrix = abi::k_vui_bt709;
-  h264.vui.timing_flags |= abi::k_vui_timing_info_present;
+  h264.vui.timing_info_present_flag = abi::k_vui_timing_info_present;
+  h264.vui.num_unit_in_ticks = fps_den_u;
+  h264.vui.time_scale = fps_num_u * 2u;
 
-  const auto [fps_num_u, fps_den_u] = resolve_fps_rational(cfg.fps, cfg.fps_num, cfg.fps_den);
   auto init_params = std::make_unique<abi::InitializeParams>();
   init_params->version = abi::k_initialize_params_ver;
   init_params->encode_guid = abi::k_codec_h264_guid;

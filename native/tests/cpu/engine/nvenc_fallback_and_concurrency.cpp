@@ -36,6 +36,8 @@ struct MockDriverState {
 
   int max_width = 4096;
   int max_height = 4096;
+  int min_width = 0;
+  int min_height = 0;
   int support_lossless = 1;
   bool enforce_session_cap = false;
   nvenc::abi::Status open_status = nvenc::abi::k_success;
@@ -105,6 +107,8 @@ nvenc::abi::Status TELA_NVENC_API mock_get_caps(void*, nvenc::abi::Guid, nvenc::
   switch (param->caps_to_query) {
     case nvenc::abi::k_caps_width_max: *val = st->max_width; return nvenc::abi::k_success;
     case nvenc::abi::k_caps_height_max: *val = st->max_height; return nvenc::abi::k_success;
+    case nvenc::abi::k_caps_width_min: *val = st->min_width; return nvenc::abi::k_success;
+    case nvenc::abi::k_caps_height_min: *val = st->min_height; return nvenc::abi::k_success;
     case nvenc::abi::k_caps_support_lossless_encode: *val = st->support_lossless; return nvenc::abi::k_success;
     default: *val = 0; return nvenc::abi::k_success;
   }
@@ -409,6 +413,24 @@ void test_fault_injection_and_fallback_contracts(const fs::path& dir) {
 
   // 5. Happy path lossless crf=0 and VBR crf=16 with mock API.
   {
+    mock.open_status = nvenc::abi::k_success;
+    mock.min_width = 146;
+    mock.min_height = 64;
+    {
+      perf::RunScope perf_scope;
+      perf::StrictFastpathScope non_strict(false, true);
+      nvenc::Api api = make_mock_api();
+      engine::VideoWriterOptions opts{};
+      opts.encode = {16, "yuv420p", "auto", ""};
+      auto sink = nvenc::make_video_sink(dir / "below_min.mp4", opts, 0, &api);
+      sink->open(128, 96, 2, 24.0);
+      check::require(!sink->supports_gpu_frame(), "dim_lt_min fallback must report supports_gpu_frame()=false");
+      check::require(perf::state().snapshot().note_reason("nvenc_fallback") == "dim_lt_min",
+                     "dim_lt_min fallback must record dim_lt_min reason");
+    }
+    mock.min_width = 0;
+    mock.min_height = 0;
+
     mock.open_status = nvenc::abi::k_success;
     mock.support_lossless = 1;
     nvenc::Api api = make_mock_api();

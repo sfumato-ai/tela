@@ -197,9 +197,9 @@ int main() {
 
     for (int rep = 0; rep < 5; ++rep) {
       run_session_encode(1920, 1080, 4, 16, rep == 4);
-      run_session_encode(130, 98, 4, 16, false);
+      run_session_encode(162, 98, 4, 16, false);
     }
-    run_session_encode(130, 98, 3, 0, false);
+    run_session_encode(162, 98, 3, 0, false);
     test_16_abort_cycles_no_leaks();
   });
 }

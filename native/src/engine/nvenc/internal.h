@@ -76,6 +76,8 @@ inline constexpr std::uint32_t k_tuning_lossless = 4u;
 inline constexpr std::uint32_t k_caps_width_max = 16u;
 inline constexpr std::uint32_t k_caps_height_max = 17u;
 inline constexpr std::uint32_t k_caps_support_lossless_encode = 34u;
+inline constexpr std::uint32_t k_caps_width_min = 45u;
+inline constexpr std::uint32_t k_caps_height_min = 46u;
 
 inline constexpr std::uint32_t k_rc_enable_lookahead = 1u << 5;
 inline constexpr std::uint32_t k_h264_repeat_sps_pps = 1u << 12;
@@ -153,8 +155,10 @@ struct ConfigH264Vui {
   std::uint32_t transfer_characteristics = 0;
   std::uint32_t colour_matrix = 0;
   std::uint32_t reserved1[4]{};
-  std::uint32_t timing_flags = 0;
-  std::uint32_t reserved2[14]{};
+  std::uint32_t timing_info_present_flag = 0;
+  std::uint32_t num_unit_in_ticks = 0;
+  std::uint32_t time_scale = 0;
+  std::uint32_t reserved2[12]{};
 };
 
 struct ConfigH264 {
@@ -343,7 +347,9 @@ static_assert(offsetof(RcParams, multi_pass) == 100);
 static_assert(sizeof(ConfigH264Vui) == 112);
 static_assert(offsetof(ConfigH264Vui, video_signal_type_present_flag) == 8);
 static_assert(offsetof(ConfigH264Vui, colour_matrix) == 32);
-static_assert(offsetof(ConfigH264Vui, timing_flags) == 52);
+static_assert(offsetof(ConfigH264Vui, timing_info_present_flag) == 52);
+static_assert(offsetof(ConfigH264Vui, num_unit_in_ticks) == 56);
+static_assert(offsetof(ConfigH264Vui, time_scale) == 60);
 static_assert(sizeof(ConfigH264) == 1792);
 static_assert(offsetof(ConfigH264, idr_period) == 8);
 static_assert(offsetof(ConfigH264, vui) == 72);

@@ -121,27 +121,44 @@ double compute_psnr(const std::uint8_t* a, const std::uint8_t* b, std::size_t n)
 std::vector<std::uint8_t> make_test_clip(int frames, int width, int height) {
   std::vector<std::uint8_t> rgb(os::checked_rgb_bytes(frames, height, width));
   for (int f = 0; f < frames; ++f) {
+    const double phase = 0.25 * static_cast<double>(f);
+    for (int y = 0; y < height; ++y) {
+      const double fy = static_cast<double>(y) / std::max(1, height - 1);
+      for (int x = 0; x < width; ++x) {
+        const double fx = static_cast<double>(x) / std::max(1, width - 1);
+        const std::size_t off = ((static_cast<std::size_t>(f) * height + y) * width + x) * 3u;
+        const double r = 128.0 + 95.0 * std::sin(3.14159265 * fx + phase);
+        const double g = 128.0 + 95.0 * std::cos(3.14159265 * fy + 0.5 * phase);
+        const double b = 128.0 + 85.0 * std::sin(3.14159265 * (fx + fy) - 0.3 * phase);
+        rgb[off + 0] = static_cast<std::uint8_t>(std::clamp(std::nearbyint(r), 0.0, 255.0));
+        rgb[off + 1] = static_cast<std::uint8_t>(std::clamp(std::nearbyint(g), 0.0, 255.0));
+        rgb[off + 2] = static_cast<std::uint8_t>(std::clamp(std::nearbyint(b), 0.0, 255.0));
+      }
+    }
+  }
+  return rgb;
+}
+
+std::vector<std::uint8_t> make_rgb_patch_clip(int frames, int width, int height) {
+  std::vector<std::uint8_t> rgb(os::checked_rgb_bytes(frames, height, width));
+  const int b1 = (width / 3) & ~15;
+  const int b2 = ((2 * width) / 3) & ~15;
+  for (int f = 0; f < frames; ++f) {
     for (int y = 0; y < height; ++y) {
       for (int x = 0; x < width; ++x) {
         const std::size_t off = ((static_cast<std::size_t>(f) * height + y) * width + x) * 3u;
-        if (y < height / 2) {
-          if (x < width / 3) {
-            rgb[off + 0] = 255;
-            rgb[off + 1] = 0;
-            rgb[off + 2] = 0;
-          } else if (x < (2 * width) / 3) {
-            rgb[off + 0] = 0;
-            rgb[off + 1] = 255;
-            rgb[off + 2] = 0;
-          } else {
-            rgb[off + 0] = 0;
-            rgb[off + 1] = 0;
-            rgb[off + 2] = 255;
-          }
+        if (x < b1) {
+          rgb[off + 0] = 255;
+          rgb[off + 1] = 0;
+          rgb[off + 2] = 0;
+        } else if (x < b2) {
+          rgb[off + 0] = 0;
+          rgb[off + 1] = 255;
+          rgb[off + 2] = 0;
         } else {
-          rgb[off + 0] = static_cast<std::uint8_t>((x * 255) / std::max(1, width - 1));
-          rgb[off + 1] = static_cast<std::uint8_t>(((y - height / 2) * 255) / std::max(1, height / 2 - 1));
-          rgb[off + 2] = static_cast<std::uint8_t>(std::clamp(32 + f * 16 + ((x + y) / 4) % 64, 0, 255));
+          rgb[off + 0] = 0;
+          rgb[off + 1] = 0;
+          rgb[off + 2] = 255;
         }
       }
     }
@@ -218,23 +235,44 @@ void test_quality_bt709_vui_and_ntsc(const fs::path& dir) {
   const double psnr_vs_x264 = compute_psnr(dec_nvenc.data(), dec_x264.data(), dec_nvenc.size());
   const double psnr_vs_src = compute_psnr(dec_nvenc.data(), clip.data(), dec_nvenc.size());
 
-  // Measure interior pure R/G/B patch bias on frame 0 (away from 2x2 chroma edges).
+  // Separate pure R/G/B solid-patch clip to verify BT.709 matrix accuracy (bias <= 1.5).
+  const fs::path patch_mp4 = dir / "nvenc_rgb_patches.mp4";
+  const std::vector<std::uint8_t> patches = make_rgb_patch_clip(4, k_w, k_h);
+  {
+    engine::VideoWriterOptions opts{};
+    opts.encode = {16, "yuv420p", "h264_nvenc", "p4"};
+    auto sink = nvenc::make_video_sink(patch_mp4, opts, 0);
+    sink->open(k_w, k_h, 4, 24.0);
+    Arena dev_buf;
+    dev_buf.resize(frame_bytes);
+    gpu::Stream stream = gpu::Stream::create(true);
+    for (int f = 0; f < 4; ++f) {
+      CUDA_CHECK(cudaMemcpyAsync(dev_buf.at(0), patches.data() + static_cast<std::size_t>(f) * frame_bytes, frame_bytes,
+                                 cudaMemcpyHostToDevice, stream));
+      sink->write_frame_gpu({reinterpret_cast<std::uintptr_t>(dev_buf.at(0)), k_w, k_h, k_w * 3, 0, stream.get()});
+    }
+    sink->finish();
+  }
+  const std::vector<std::uint8_t> dec_patches = decode_bt709_tv_rgb(patch_mp4, k_w, k_h, 4);
+
+  const int b1 = (k_w / 3) & ~15;
+  const int b2 = ((2 * k_w) / 3) & ~15;
   auto patch_bias = [&](int x0, int x1, int y0, int y1, std::uint8_t tr, std::uint8_t tg, std::uint8_t tb) -> double {
     double sum = 0.0;
     int n = 0;
     for (int y = y0; y < y1; ++y) {
       for (int x = x0; x < x1; ++x) {
         const std::size_t off = (static_cast<std::size_t>(y) * k_w + x) * 3u;
-        sum += std::abs(double(dec_nvenc[off + 0]) - tr) + std::abs(double(dec_nvenc[off + 1]) - tg) +
-               std::abs(double(dec_nvenc[off + 2]) - tb);
+        sum += std::abs(double(dec_patches[off + 0]) - tr) + std::abs(double(dec_patches[off + 1]) - tg) +
+               std::abs(double(dec_patches[off + 2]) - tb);
         n += 3;
       }
     }
     return sum / std::max(1, n);
   };
-  const double red_bias = patch_bias(8, k_w / 3 - 8, 8, k_h / 2 - 8, 255, 0, 0);
-  const double green_bias = patch_bias(k_w / 3 + 8, (2 * k_w) / 3 - 8, 8, k_h / 2 - 8, 0, 255, 0);
-  const double blue_bias = patch_bias((2 * k_w) / 3 + 8, k_w - 8, 8, k_h / 2 - 8, 0, 0, 255);
+  const double red_bias = patch_bias(8, b1 - 8, 8, k_h - 8, 255, 0, 0);
+  const double green_bias = patch_bias(b1 + 8, b2 - 8, 8, k_h - 8, 0, 255, 0);
+  const double blue_bias = patch_bias(b2 + 8, k_w - 8, 8, k_h - 8, 0, 0, 255);
 
   std::printf("nvenc_mux quality: psnr_vs_x264=%.2f dB psnr_vs_src=%.2f dB patch_bias=(R:%.2f G:%.2f B:%.2f)\n",
               psnr_vs_x264, psnr_vs_src, red_bias, green_bias, blue_bias);
@@ -244,8 +282,8 @@ void test_quality_bt709_vui_and_ntsc(const fs::path& dir) {
 }
 
 void test_audio_mux_and_trim(const fs::path& dir) {
-  constexpr int k_w = 128;
-  constexpr int k_h = 96;
+  constexpr int k_w = 192;
+  constexpr int k_h = 128;
   constexpr int k_frames = 12;
   constexpr int k_rate = 48000;
   constexpr int k_pcm_samples = k_rate * 3;  // 3s PCM on 0.5s video must trim cleanly.
@@ -312,8 +350,8 @@ void test_audio_mux_and_trim(const fs::path& dir) {
 }
 
 void test_save_last_frame_png_and_dangling_caller_buf(const fs::path& dir) {
-  constexpr int k_w = 128;
-  constexpr int k_h = 96;
+  constexpr int k_w = 192;
+  constexpr int k_h = 128;
   constexpr int k_frames = 4;
   const std::size_t frame_bytes = os::checked_rgb_bytes(1, k_h, k_w);
   const std::vector<std::uint8_t> clip = make_test_clip(k_frames, k_w, k_h);
@@ -358,8 +396,8 @@ void test_abort_preserves_target_and_device_guard(const fs::path& dir) {
   const std::string sentinel = "KEEP_EXISTING_TARGET_CONTENT";
   check::write_text(target_mp4, sentinel);
 
-  constexpr int k_w = 128;
-  constexpr int k_h = 96;
+  constexpr int k_w = 192;
+  constexpr int k_h = 128;
   const std::size_t frame_bytes = os::checked_rgb_bytes(1, k_h, k_w);
   Arena dev_buf;
   dev_buf.resize(frame_bytes);
