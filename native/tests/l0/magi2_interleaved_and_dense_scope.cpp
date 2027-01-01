@@ -559,6 +559,68 @@ void run_tests() {
       require_bit_exact(sp_a, ref_a, "interleaved partial-pin spill audio");
       spill_dit.release_all();
     }
+
+    // Incremental VMM + Tier-1 tail demote in DitWeights::rebudget() must avoid full re-realize (realize_count == 1)
+    // while keeping VRAM mapped <= target, trimming trailing Tier-1 slabs on pin-reserve growth, and staying bit-exact.
+    {
+      const std::size_t slab_cap = std::max(adapter_bytes, max_non_adapter_bytes);
+      Dit inc_dit;
+      WeightLoadOptions lo{};
+      lo.budget.host_pin_budget_bytes = std::size_t(512) << 20;
+      lo.slab_max_bytes = slab_cap;
+      lo.piece_soft_cap_bytes = split_cap;
+      lo.placement_order = core::PlacementOrder::interleaved;
+      inc_dit.prepare_layout(ckpt, lo, prof);
+
+      const std::size_t init_vram = std::min(total_split_bytes / 2u, total_split_bytes - max_non_adapter_bytes);
+      VramPlan vp{};
+      vp.fits = true;
+      vp.weight_vram_target = init_vram;
+      inc_dit.realize_plan(vp, lo.budget, stream);
+      const std::uint64_t r0 = inc_dit.weights().realize_count();
+      const PieceSummary s0 = inc_dit.weights().summary();
+      require(r0 == 1u && s0.vram_pieces >= 2 && s0.tier1_slabs >= 2,
+              "incremental demote fixture needs >=2 VRAM pieces and >=2 Tier-1 slabs");
+
+      // Step A: shrink VRAM target -> incremental VMM tail demote without re-realize.
+      const std::size_t shrink_vram = s0.vram_bytes / 2u;
+      WeightBudgetConfig b_shrink = inc_dit.weights().options().budget;
+      require(inc_dit.rebudget(shrink_vram, b_shrink, stream), "incremental VRAM demote must mutate tier layout");
+      const PieceSummary s1 = inc_dit.weights().summary();
+      require(inc_dit.weights().realize_count() == r0, "incremental VRAM demote must not increment realize_count");
+      require(inc_dit.weights().vram_mapped_bytes() <= shrink_vram && s1.vram_bytes <= shrink_vram,
+              "incremental VRAM demote must shrink mapped VRAM <= target");
+      require(s1.vram_pieces < s0.vram_pieces && s1.tier2_pieces > s0.tier2_pieces,
+              "incremental VRAM demote must move tail VRAM pieces to Tier-2");
+      inc_dit.forward(in.view(0.6f), stream);
+      const auto [d1_v, d1_a] = download_outputs(in, cfg, stream);
+      require_bit_exact(d1_v, ref_v, "incremental VRAM demote video");
+      require_bit_exact(d1_a, ref_a, "incremental VRAM demote audio");
+
+      // Step B: grow host_pin_reserve_bytes -> incremental Tier-1 tail slab trim without re-realize.
+      const std::size_t pin_before_trim = inc_dit.weights().tier1_pinned_bytes();
+      const os::HostBudget hb_cur = cuda::probe_host_budget(0);
+      const std::size_t base_head = os::host_pin_headroom_bytes();
+      const std::size_t owned_cur =
+          pin_before_trim + (inc_dit.weights().uploader() ? inc_dit.weights().uploader()->pinned_bytes() : 0u);
+      const std::size_t raw_pin_cap = std::min(hb_cur.pin_free_bytes + owned_cur,
+                                               vram::sat_sub(hb_cur.avail_bytes + owned_cur, base_head));
+      WeightBudgetConfig b_trim = inc_dit.weights().options().budget;
+      b_trim.host_pin_reserve_bytes = vram::sat_sub(raw_pin_cap, pin_before_trim / 2u);
+      require(inc_dit.rebudget(s1.vram_bytes, b_trim, stream), "incremental Tier-1 trim must mutate tier layout");
+      const PieceSummary s2 = inc_dit.weights().summary();
+      require(inc_dit.weights().realize_count() == r0, "incremental Tier-1 trim must not increment realize_count");
+      require(inc_dit.weights().tier1_pinned_bytes() < pin_before_trim && s2.tier1_slabs < s1.tier1_slabs &&
+                  s2.tier2_pieces > s1.tier2_pieces,
+              "incremental Tier-1 trim must pop trailing Tier-1 slabs to Tier-2");
+      require(s2.vram_pieces == s1.vram_pieces, "incremental Tier-1 trim must keep VRAM pieces untouched");
+      inc_dit.forward(in.view(0.6f), stream);
+      const auto [d2_v, d2_a] = download_outputs(in, cfg, stream);
+      require_bit_exact(d2_v, ref_v, "incremental Tier-1 trim video");
+      require_bit_exact(d2_a, ref_a, "incremental Tier-1 trim audio");
+
+      inc_dit.release_all();
+    }
   }
 
   CUDA_CHECK(cudaDeviceSynchronize());

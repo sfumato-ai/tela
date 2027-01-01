@@ -21,17 +21,23 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -184,10 +190,20 @@ std::uint64_t fnv1a_str(std::uint64_t h, std::string_view s) noexcept {
   return fnv1a_mix(h, 0xffu);
 }
 
-void read_slice_bytes(const SliceCopy& sc, void* dst, std::size_t n) {
+ByteSource slice_byte_source(const SliceCopy& sc, std::size_t n) {
+  if (sc.file) return ByteSource{nullptr, n, sc.file, sc.file_offset};
+  TELA_CHECK(sc.host_src != nullptr, "magi2 weights: null host source in SliceCopy");
+  return ByteSource{sc.host_src, n, nullptr, 0u};
+}
+
+void read_slice_bytes(const SliceCopy& sc, void* dst, std::size_t n, PinnedUploader* io = nullptr) {
   if (n == 0) return;
   if (sc.file) {
-    sc.file->read_cached(sc.file_offset, dst, n);
+    if (io != nullptr && n >= PinnedUploader::k_min_chunk_bytes) {
+      io->read_host(dst, ByteSource{nullptr, n, sc.file, sc.file_offset}, true);
+    } else {
+      sc.file->read_cached(sc.file_offset, dst, n);
+    }
   } else {
     TELA_CHECK(sc.host_src != nullptr, "magi2 weights: null host source in SliceCopy");
     std::memcpy(dst, sc.host_src, n);
@@ -303,11 +319,11 @@ void validate_exl3_mcg(const Safetensors& st, std::string_view stem) {
                  "3INST checkpoints are unsupported by seppia");
 }
 
-void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst) {
+void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst, PinnedUploader* io = nullptr) {
   std::byte* dst = piece_dst + sc.dst_offset;
   switch (sc.op) {
     case CopyOp::raw:
-      read_slice_bytes(sc, dst, sc.dst_bytes);
+      read_slice_bytes(sc, dst, sc.dst_bytes, io);
       break;
 
     case CopyOp::broadcast_f32: {
@@ -319,7 +335,7 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst) {
 
     case CopyOp::cast_to_f32: {
       std::vector<std::byte> tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp.data(), tmp.size());
+      read_slice_bytes(sc, tmp.data(), tmp.size(), io);
       auto* out = reinterpret_cast<float*>(dst);
       const std::size_t n = sc.dst_bytes / sizeof(float);
       if (sc.src_dtype == Dtype::bf16) {
@@ -338,7 +354,7 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst) {
 
     case CopyOp::cast_to_bf16: {
       std::vector<std::byte> tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp.data(), tmp.size());
+      read_slice_bytes(sc, tmp.data(), tmp.size(), io);
       auto* out = reinterpret_cast<std::uint16_t*>(dst);
       const std::size_t n = sc.dst_bytes / sizeof(std::uint16_t);
       if (sc.src_dtype == Dtype::f32) {
@@ -356,7 +372,7 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst) {
     }
 
     case CopyOp::nvfp4_comfy_codes: {
-      read_slice_bytes(sc, dst, sc.dst_bytes);
+      read_slice_bytes(sc, dst, sc.dst_bytes, io);
       auto* bytes = reinterpret_cast<std::uint8_t*>(dst);
       for (std::size_t i = 0; i < sc.dst_bytes; ++i) {
         const std::uint8_t b = bytes[i];
@@ -367,7 +383,7 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst) {
 
     case CopyOp::nvfp4_comfy_scales: {
       std::vector<std::uint8_t> tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp.data(), tmp.size());
+      read_slice_bytes(sc, tmp.data(), tmp.size(), io);
       auto* out = reinterpret_cast<std::uint8_t*>(dst);
       const int scale_cols = sc.cols / 16;
       const std::size_t plane_bytes = static_cast<std::size_t>(sc.rows) * static_cast<std::size_t>(scale_cols);
@@ -381,14 +397,14 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst) {
 
     case CopyOp::exl3_moe_strips: {
       std::vector<std::byte> tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp.data(), tmp.size());
+      read_slice_bytes(sc, tmp.data(), tmp.size(), io);
       repack_exl3_moe_strips_host(tmp.data(), dst, sc.planes, sc.rows, sc.cols, sc.exl3_bits);
       break;
     }
 
     case CopyOp::exl3_dup_gate_up_suh: {
       std::vector<std::byte> tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp.data(), tmp.size());
+      read_slice_bytes(sc, tmp.data(), tmp.size(), io);
       const std::size_t row_bytes = checked::mul(static_cast<std::size_t>(sc.cols), sizeof(std::uint16_t));
       TELA_CHECK(checked::mul(static_cast<std::size_t>(sc.planes), row_bytes) == sc.src_bytes &&
                      checked::mul(sc.src_bytes, std::size_t(2)) == sc.dst_bytes,
@@ -404,7 +420,7 @@ void execute_slice_copy(const SliceCopy& sc, std::byte* piece_dst) {
 
     case CopyOp::exl3_broadcast_suh: {
       std::vector<std::byte> tmp(sc.src_bytes);
-      read_slice_bytes(sc, tmp.data(), tmp.size());
+      read_slice_bytes(sc, tmp.data(), tmp.size(), io);
       const std::size_t row_bytes = checked::mul(static_cast<std::size_t>(sc.cols), sizeof(std::uint16_t));
       TELA_CHECK(row_bytes == sc.src_bytes &&
                      checked::mul(static_cast<std::size_t>(sc.planes), row_bytes) == sc.dst_bytes,
@@ -1601,19 +1617,14 @@ void DitWeights::build_layout() {
   }
 }
 
-void DitWeights::stage_piece_into_host(int piece_idx, std::byte* dst) const {
-  const PiecePlan& pp = impl_->pieces[static_cast<std::size_t>(piece_idx)];
-  std::memset(dst, 0, pp.bytes);
-  for (const SliceCopy& sc : pp.slices) {
-    execute_slice_copy(sc, dst);
-  }
-}
+namespace {
 
-std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx, int stream_idx) {
-  const PiecePlan& pp = impl_->pieces[static_cast<std::size_t>(piece_idx)];
+std::vector<Copy> build_tier2_piece_copies(const PiecePlan& pp, std::vector<Tier2PostOp>& post_ops,
+                                           std::vector<std::vector<std::byte>>& converted,
+                                           std::size_t& post_scratch_bytes) {
   std::vector<Copy> copies;
   copies.reserve(pp.slices.size());
-  std::vector<Tier2PostOp> post_ops;
+  post_ops.clear();
 
   auto emit_raw_copy = [&](const SliceCopy& sc) {
     if (sc.file != nullptr) {
@@ -1634,7 +1645,7 @@ std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx, int stream_idx) 
     const int planes = static_cast<int>(sc.dst_bytes / plane_bytes);
     post_ops.push_back(Tier2PostOp{Tier2PostOp::Kind::interleave_gate_up, sc.dst_offset, sc.dst_bytes, planes,
                                    sc.interleave_inter, sc.interleave_row_bytes, 0});
-    post_upload_scratch_bytes_ = std::max(post_upload_scratch_bytes_, sc.dst_bytes);
+    post_scratch_bytes = std::max(post_scratch_bytes, sc.dst_bytes);
   };
 
   for (const SliceCopy& sc : pp.slices) {
@@ -1655,25 +1666,165 @@ std::vector<Copy> DitWeights::build_tier2_copies(int piece_idx, int stream_idx) 
       const int planes = static_cast<int>(sc.dst_bytes / plane_bytes);
       post_ops.push_back(
           Tier2PostOp{Tier2PostOp::Kind::unswizzle_128x4, sc.dst_offset, sc.dst_bytes, planes, sc.rows, scale_cols, 0});
-      post_upload_scratch_bytes_ = std::max(post_upload_scratch_bytes_, sc.dst_bytes);
+      post_scratch_bytes = std::max(post_scratch_bytes, sc.dst_bytes);
       emit_interleave_if_needed(sc);
     } else if (sc.op == CopyOp::exl3_moe_strips) {
       emit_raw_copy(sc);
       post_ops.push_back(Tier2PostOp{Tier2PostOp::Kind::exl3_moe_strips, sc.dst_offset, sc.dst_bytes, sc.planes,
                                      sc.rows, sc.cols, sc.exl3_bits});
-      post_upload_scratch_bytes_ = std::max(post_upload_scratch_bytes_, sc.dst_bytes);
+      post_scratch_bytes = std::max(post_scratch_bytes, sc.dst_bytes);
     } else {
-      std::vector<std::byte> converted(sc.dst_bytes);
+      std::vector<std::byte> buf(sc.dst_bytes);
       SliceCopy local = sc;
       local.dst_offset = 0;
-      execute_slice_copy(local, converted.data());
-      tier2_converted_.push_back(std::move(converted));
-      copies.push_back(Copy{tier2_converted_.back().data(), sc.dst_offset, sc.dst_bytes, nullptr});
+      execute_slice_copy(local, buf.data());
+      converted.push_back(std::move(buf));
+      copies.push_back(Copy{converted.back().data(), sc.dst_offset, sc.dst_bytes, nullptr});
     }
   }
-
-  impl_->stream_post_ops[static_cast<std::size_t>(stream_idx)] = std::move(post_ops);
   return copies;
+}
+
+std::size_t max_tier2_piece_bytes(const core::TierPlan& plan, const std::vector<PiecePlan>& pieces) noexcept {
+  std::size_t max_bytes = 0u;
+  for (std::size_t i = 0; i < pieces.size(); ++i) {
+    if (plan.pieces[i].tier == core::ResidencyTier::disk) {
+      max_bytes = std::max(max_bytes, pieces[i].bytes);
+    }
+  }
+  return max_bytes;
+}
+
+std::size_t tier2_stream_pin_reserve(const core::TierPlan& plan, const std::vector<PiecePlan>& pieces,
+                                     std::size_t staging_reserve) {
+  if (plan.disk_count <= 0) return 0u;
+  if (plan.disk_count < 2) return staging_reserve;
+  const std::size_t max_t2 = max_tier2_piece_bytes(plan, pieces);
+  if (max_t2 == 0u) return staging_reserve;
+  const std::size_t ra_min = checked::mul(std::size_t{2}, PinnedUploader::slot_alloc_bytes(max_t2));
+  return checked::add(staging_reserve, ra_min);
+}
+
+void fill_tier1_slab_pieces(std::span<const int> slab_piece_ids, const core::TierPlan& plan,
+                            const std::vector<PiecePlan>& pieces, std::byte* slab_base, PinnedUploader& io) {
+  std::vector<HostCopy> raw_copies;
+  for (int pid : slab_piece_ids) {
+    const PiecePlan& pp = pieces[static_cast<std::size_t>(pid)];
+    const core::PiecePlacement& pl = plan.pieces[static_cast<std::size_t>(pid)];
+    std::byte* piece_dst = slab_base + pl.slab_offset_bytes;
+    for (const SliceCopy& sc : pp.slices) {
+      if (sc.dst_bytes == 0) continue;
+      if (sc.op == CopyOp::raw && sc.interleave_inter == 0) {
+        raw_copies.push_back(HostCopy{piece_dst + sc.dst_offset, slice_byte_source(sc, sc.dst_bytes)});
+      }
+    }
+  }
+  if (!raw_copies.empty()) io.read_host_batch(raw_copies, true);
+
+  for (int pid : slab_piece_ids) {
+    const PiecePlan& pp = pieces[static_cast<std::size_t>(pid)];
+    const core::PiecePlacement& pl = plan.pieces[static_cast<std::size_t>(pid)];
+    std::byte* piece_dst = slab_base + pl.slab_offset_bytes;
+    for (const SliceCopy& sc : pp.slices) {
+      if (sc.dst_bytes == 0) continue;
+      if (sc.op == CopyOp::raw && sc.interleave_inter == 0) continue;
+      execute_slice_copy(sc, piece_dst, &io);
+    }
+  }
+}
+
+}  // namespace
+
+void DitWeights::ensure_uploader_pinned_or_spill_tier1(bool already_pinned) {
+  if (plan_.disk_count <= 0) return;
+  if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("magi2_tier2_stream");
+  if (already_pinned && uploader_->ready()) return;
+  if (tier1_slabs_.size() > 1u) {
+    const std::size_t min_ring = PinnedUploader::staging_pin_bytes(PinnedUploader::k_min_slot_bytes, 2);
+    const os::HostBudget hb_now = cuda::probe_host_budget(opts_.device);
+    const std::size_t ram_pin_head = vram::sat_sub(hb_now.avail_bytes, os::host_pin_headroom_bytes());
+    std::size_t free_pin = hb_now.allow_pin ? std::min(hb_now.pin_free_bytes, ram_pin_head) : 0u;
+    if (const auto pin_lim = cuda::memory_ledger().inspect({admission::ResourceKind::pin, 0})) {
+      const auto& acc = pin_lim->account;
+      const std::size_t phys_free = vram::sat_sub(
+          vram::sat_sub(vram::sat_add(acc.free_bytes, acc.returned_bytes),
+                        vram::sat_add(acc.charged_bytes, acc.pending_bytes)),
+          acc.floor_bytes);
+      free_pin = std::min(free_pin, phys_free);
+      if (acc.cap_bytes.has_value()) {
+        free_pin =
+            std::min(free_pin, vram::sat_sub(*acc.cap_bytes, vram::sat_add(acc.owned_bytes, acc.pending_owned_bytes)));
+      }
+    }
+    if (free_pin < min_ring) {
+      const std::size_t need = min_ring - free_pin;
+      std::size_t reclaim = 0u;
+      std::size_t pop_count = 0u;
+      while (reclaim < need && pop_count + 1u < tier1_slabs_.size()) {
+        reclaim = vram::sat_add(reclaim, tier1_slabs_[tier1_slabs_.size() - 1u - pop_count]->pinned_bytes());
+        ++pop_count;
+      }
+      if (reclaim >= need && pop_count > 0u) {
+        const std::size_t keep = tier1_slabs_.size() - pop_count;
+        tier1_slabs_.resize(keep);
+        if (core::spill_tier1_from_slab(plan_, keep) && !tier1_partial_pin_) {
+          tier1_partial_pin_ = true;
+          perf::state().note("magi2_tier1_partial_pin", "tier1_slab_pin_exhausted");
+        }
+      }
+    }
+  }
+  (void)uploader_->prepare_gpu();
+}
+
+void DitWeights::rebuild_stream_metadata() {
+  const auto& pieces = impl_->pieces;
+  std::vector<int> next_stream_indices(pieces.size(), -1);
+  Pieces next_stream_pieces{};
+  std::vector<std::vector<Tier2PostOp>> next_post_ops;
+  std::vector<std::vector<std::byte>> next_converted;
+  std::size_t next_post_scratch = 0u;
+  bool next_has_post_upload = false;
+  bool needs_uploader = false;
+  std::size_t max_stream_bytes = 0u;
+
+  for (std::size_t i = 0; i < pieces.size(); ++i) {
+    const core::PiecePlacement& pl = plan_.pieces[i];
+    if (pl.tier == core::ResidencyTier::vram) continue;
+    const int sidx = static_cast<int>(next_stream_pieces.copies.size());
+    next_stream_indices[i] = sidx;
+    next_post_ops.emplace_back();
+    max_stream_bytes = std::max(max_stream_bytes, pieces[i].bytes);
+    if (pl.tier == core::ResidencyTier::host_pinned) {
+      TELA_CHECK(pl.slab_index >= 0 && static_cast<std::size_t>(pl.slab_index) < tier1_slabs_.size(),
+                 "magi2 weights: invalid Tier-1 slab index");
+      const std::byte* src = tier1_slabs_[static_cast<std::size_t>(pl.slab_index)]->data() + pl.slab_offset_bytes;
+      next_stream_pieces.copies.push_back({Copy{src, 0, pieces[i].bytes, nullptr}});
+    } else {
+      needs_uploader = true;
+      next_stream_pieces.copies.push_back(
+          build_tier2_piece_copies(pieces[i], next_post_ops.back(), next_converted, next_post_scratch));
+      if (!next_post_ops.back().empty()) next_has_post_upload = true;
+    }
+  }
+  next_stream_pieces.slot_bytes = max_stream_bytes;
+
+  stream_indices_ = std::move(next_stream_indices);
+  stream_pieces_ = std::move(next_stream_pieces);
+  tier2_converted_ = std::move(next_converted);
+  impl_->stream_post_ops = std::move(next_post_ops);
+  post_upload_scratch_bytes_ = next_post_scratch;
+  impl_->post_upload.ops = &impl_->stream_post_ops;
+  impl_->post_upload.min_scratch_bytes = post_upload_scratch_bytes_;
+  has_post_upload_ = next_has_post_upload;
+
+  if (needs_uploader) {
+    if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("magi2_tier2_stream");
+  } else if (uploader_) {
+    uploader_->release_gpu();
+    uploader_->release_staging();
+    uploader_.reset();
+  }
 }
 
 void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudgetConfig& budget,
@@ -1731,12 +1882,7 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
   core::TierPlan next_plan = core::plan_tiers(specs, tin);
   std::size_t ra_min_reserve = 0u;
   if (next_plan.disk_count >= 2 && host_pin_budget > 0u) {
-    std::size_t max_t2_bytes = 0u;
-    for (std::size_t i = 0; i < pieces.size(); ++i) {
-      if (next_plan.pieces[i].tier == core::ResidencyTier::disk) {
-        max_t2_bytes = std::max(max_t2_bytes, pieces[i].bytes);
-      }
-    }
+    const std::size_t max_t2_bytes = max_tier2_piece_bytes(next_plan, pieces);
     if (max_t2_bytes > 0u) {
       ra_min_reserve = checked::mul(std::size_t{2}, PinnedUploader::slot_alloc_bytes(max_t2_bytes));
       const std::size_t stream_reserve = checked::add(staging_reserve, ra_min_reserve);
@@ -1749,27 +1895,55 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
   vram_offsets_.assign(pieces.size(), std::numeric_limits<std::size_t>::max());
   stream_indices_.assign(pieces.size(), -1);
 
+  const bool keep_uploader = (plan_.disk_count > 0);
+  bool uploader_pinned_first = false;
+  std::optional<PinnedUploader> temp_load_up;
+  PinnedUploader* load_up = nullptr;
+  if (keep_uploader) {
+    if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("magi2_tier2_stream");
+    uploader_pinned_first = uploader_->prepare_gpu();
+    load_up = uploader_.get();
+  } else if (plan_.vram_bytes > 0 || !plan_.slabs.empty()) {
+    temp_load_up.emplace("magi2_cold_load");
+    load_up = &*temp_load_up;
+  }
+
   if (plan_.vram_bytes > 0) {
     vram_heap_.reserve(plan_.vram_bytes);
     vram_heap_.grow(plan_.vram_bytes, 0, false);
-    std::vector<std::byte> stage_buf;
+    auto* vram_base = reinterpret_cast<std::byte*>(vram_heap_.base());
     std::size_t cursor = 0;
+    std::vector<DevCopy> raw_vram_copies;
+    std::vector<std::pair<int, std::size_t>> vram_piece_ids;
     for (std::size_t i = 0; i < pieces.size(); ++i) {
       if (plan_.pieces[i].tier != core::ResidencyTier::vram) continue;
       const std::size_t off = bump_align(cursor, pieces[i].bytes);
       vram_offsets_[i] = off;
-      if (stage_buf.size() < pieces[i].bytes) stage_buf.resize(pieces[i].bytes);
-      stage_piece_into_host(static_cast<int>(i), stage_buf.data());
-      CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<std::byte*>(vram_heap_.base()) + off, stage_buf.data(),
-                                 pieces[i].bytes, cudaMemcpyHostToDevice, stream));
-      gpu::sync_setup(stream);
+      vram_piece_ids.emplace_back(static_cast<int>(i), off);
+      for (const SliceCopy& sc : pieces[i].slices) {
+        if (sc.dst_bytes == 0) continue;
+        if (sc.op == CopyOp::raw && sc.interleave_inter == 0) {
+          raw_vram_copies.push_back(DevCopy{vram_base + off + sc.dst_offset, slice_byte_source(sc, sc.dst_bytes)});
+        }
+      }
     }
-  }
+    if (cursor > 0) CUDA_CHECK(cudaMemsetAsync(vram_base, 0, cursor, stream));
+    if (!raw_vram_copies.empty()) load_up->upload_batch(raw_vram_copies, stream, true);
 
-  bool uploader_pinned_first = false;
-  if (plan_.disk_count > 0) {
-    if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("magi2_tier2_stream");
-    uploader_pinned_first = uploader_->prepare_gpu();
+    std::vector<std::byte> conv_buf;
+    for (const auto& [pid, off] : vram_piece_ids) {
+      for (const SliceCopy& sc : pieces[static_cast<std::size_t>(pid)].slices) {
+        if (sc.dst_bytes == 0) continue;
+        if (sc.op == CopyOp::raw && sc.interleave_inter == 0) continue;
+        if (conv_buf.size() < sc.dst_bytes) conv_buf.resize(sc.dst_bytes);
+        SliceCopy local = sc;
+        local.dst_offset = 0;
+        execute_slice_copy(local, conv_buf.data(), load_up);
+        load_up->upload(vram_base + off + sc.dst_offset, conv_buf.data(), sc.dst_bytes, stream);
+      }
+    }
+    load_up->drain();
+    if (!keep_uploader && temp_load_up) temp_load_up->release_gpu();
   }
 
   const std::size_t slab_staging_headroom =
@@ -1777,112 +1951,220 @@ void DitWeights::realize_tiers(std::size_t weight_vram_target, const WeightBudge
   const std::size_t slab_ra_headroom = (plan_.disk_count >= 2) ? ra_min_reserve : 0u;
   const std::size_t slab_headroom = checked::add(
       base_headroom, checked::add(runtime_reserve, checked::add(slab_staging_headroom, slab_ra_headroom)));
-  tier1_slabs_.reserve(plan_.slabs.size());
-  for (std::size_t s = 0; s < plan_.slabs.size(); ++s) {
-    const std::size_t slab_bytes = plan_.slabs[s].bytes;
-    TELA_CHECK(slab_bytes > 0, "magi2 weights: zero-byte Tier-1 slab in plan");
-    std::unique_ptr<Pinned> slab;
-    bool ok = false;
-    try {
-      slab = Pinned::reserved(slab_bytes);
-      ok = slab->pin(0, slab_bytes, slab_headroom, nullptr);
-    } catch (...) {
-      ok = false;
+
+  if (!plan_.slabs.empty()) {
+    std::vector<std::vector<int>> slab_pieces(plan_.slabs.size());
+    for (std::size_t i = 0; i < pieces.size(); ++i) {
+      const core::PiecePlacement& pl = plan_.pieces[i];
+      if (pl.tier != core::ResidencyTier::host_pinned) continue;
+      TELA_CHECK(pl.slab_index >= 0 && static_cast<std::size_t>(pl.slab_index) < plan_.slabs.size(),
+                 "magi2 weights: invalid Tier-1 slab index");
+      slab_pieces[static_cast<std::size_t>(pl.slab_index)].push_back(static_cast<int>(i));
     }
-    if (!ok) {
-      slab.reset();
-      if (core::spill_tier1_from_slab(plan_, s)) {
+
+    tier1_slabs_.reserve(plan_.slabs.size());
+    if (plan_.slabs.size() == 1u) {
+      const std::size_t slab_bytes = plan_.slabs[0].bytes;
+      TELA_CHECK(slab_bytes > 0, "magi2 weights: zero-byte Tier-1 slab in plan");
+      std::unique_ptr<Pinned> slab;
+      bool ok = false;
+      try {
+        slab = Pinned::reserved(slab_bytes);
+        ok = slab->pin(0, slab_bytes, slab_headroom, nullptr);
+      } catch (...) {
+        ok = false;
+      }
+      if (!ok) {
+        slab.reset();
+        if (core::spill_tier1_from_slab(plan_, 0)) {
+          tier1_partial_pin_ = true;
+          perf::state().note("magi2_tier1_partial_pin", "tier1_slab_pin_exhausted");
+        }
+      } else {
+        std::byte* base = slab->data();
+        tier1_slabs_.push_back(std::move(slab));
+        fill_tier1_slab_pieces(slab_pieces[0], plan_, pieces, base, *load_up);
+      }
+    } else {
+      struct FillJob {
+        std::size_t slab_idx = 0;
+        std::byte* base = nullptr;
+      };
+      std::mutex q_mu;
+      std::condition_variable q_cv;
+      std::deque<FillJob> queue;
+      bool producer_done = false;
+      std::atomic<bool> worker_failed{false};
+      std::exception_ptr worker_err;
+
+      std::thread fill_worker([&] {
+        for (;;) {
+          FillJob job{};
+          {
+            std::unique_lock<std::mutex> lock(q_mu);
+            q_cv.wait(lock, [&] { return !queue.empty() || producer_done; });
+            if (queue.empty()) return;
+            job = queue.front();
+            queue.pop_front();
+          }
+          if (worker_failed.load(std::memory_order_acquire)) continue;
+          try {
+            fill_tier1_slab_pieces(slab_pieces[job.slab_idx], plan_, pieces, job.base, *load_up);
+          } catch (...) {
+            std::lock_guard<std::mutex> lock(q_mu);
+            if (!worker_err) worker_err = std::current_exception();
+            worker_failed.store(true, std::memory_order_release);
+          }
+        }
+      });
+
+      auto finish_worker = [&]() noexcept {
+        {
+          std::lock_guard<std::mutex> lock(q_mu);
+          producer_done = true;
+        }
+        q_cv.notify_one();
+        if (fill_worker.joinable()) fill_worker.join();
+      };
+      ScopeGuard join_guard(finish_worker);
+
+      std::size_t failed_slab = plan_.slabs.size();
+      for (std::size_t s = 0; s < plan_.slabs.size(); ++s) {
+        if (worker_failed.load(std::memory_order_acquire)) break;
+        const std::size_t slab_bytes = plan_.slabs[s].bytes;
+        TELA_CHECK(slab_bytes > 0, "magi2 weights: zero-byte Tier-1 slab in plan");
+        std::unique_ptr<Pinned> slab;
+        bool ok = false;
+        try {
+          slab = Pinned::reserved(slab_bytes);
+          ok = slab->pin(0, slab_bytes, slab_headroom, nullptr);
+        } catch (...) {
+          ok = false;
+        }
+        if (!ok) {
+          slab.reset();
+          failed_slab = s;
+          break;
+        }
+        std::byte* base = slab->data();
+        tier1_slabs_.push_back(std::move(slab));
+        {
+          std::lock_guard<std::mutex> lock(q_mu);
+          queue.push_back(FillJob{s, base});
+        }
+        q_cv.notify_one();
+      }
+
+      finish_worker();
+      join_guard.dismiss();
+      if (worker_err) std::rethrow_exception(worker_err);
+      if (failed_slab < plan_.slabs.size() && core::spill_tier1_from_slab(plan_, failed_slab)) {
         tier1_partial_pin_ = true;
         perf::state().note("magi2_tier1_partial_pin", "tier1_slab_pin_exhausted");
       }
-      break;
-    }
-    tier1_slabs_.push_back(std::move(slab));
-  }
-
-  if (plan_.disk_count > 0 && !uploader_pinned_first) {
-    if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("magi2_tier2_stream");
-    if (tier1_slabs_.size() > 1u) {
-      const std::size_t min_ring = PinnedUploader::staging_pin_bytes(PinnedUploader::k_min_slot_bytes, 2);
-      const os::HostBudget hb_now = cuda::probe_host_budget(opts_.device);
-      const std::size_t ram_pin_head = vram::sat_sub(hb_now.avail_bytes, os::host_pin_headroom_bytes());
-      std::size_t free_pin = hb_now.allow_pin ? std::min(hb_now.pin_free_bytes, ram_pin_head) : 0u;
-      if (const auto pin_lim = cuda::memory_ledger().inspect({admission::ResourceKind::pin, 0})) {
-        const auto& acc = pin_lim->account;
-        const std::size_t phys_free = vram::sat_sub(
-            vram::sat_sub(vram::sat_add(acc.free_bytes, acc.returned_bytes),
-                          vram::sat_add(acc.charged_bytes, acc.pending_bytes)),
-            acc.floor_bytes);
-        free_pin = std::min(free_pin, phys_free);
-        if (acc.cap_bytes.has_value()) {
-          free_pin =
-              std::min(free_pin, vram::sat_sub(*acc.cap_bytes, vram::sat_add(acc.owned_bytes, acc.pending_owned_bytes)));
-        }
-      }
-      if (free_pin < min_ring) {
-        const std::size_t need = min_ring - free_pin;
-        std::size_t reclaim = 0u;
-        std::size_t pop_count = 0u;
-        while (reclaim < need && pop_count + 1u < tier1_slabs_.size()) {
-          reclaim = vram::sat_add(reclaim, tier1_slabs_[tier1_slabs_.size() - 1u - pop_count]->pinned_bytes());
-          ++pop_count;
-        }
-        if (reclaim >= need && pop_count > 0u) {
-          const std::size_t keep = tier1_slabs_.size() - pop_count;
-          tier1_slabs_.resize(keep);
-          if (core::spill_tier1_from_slab(plan_, keep) && !tier1_partial_pin_) {
-            tier1_partial_pin_ = true;
-            perf::state().note("magi2_tier1_partial_pin", "tier1_slab_pin_exhausted");
-          }
-        }
-      }
-    }
-    (void)uploader_->prepare_gpu();
-  }
-
-  for (std::size_t i = 0; i < pieces.size(); ++i) {
-    const core::PiecePlacement& pl = plan_.pieces[i];
-    if (pl.tier != core::ResidencyTier::host_pinned) continue;
-    TELA_CHECK(pl.slab_index >= 0 && static_cast<std::size_t>(pl.slab_index) < tier1_slabs_.size(),
-               "magi2 weights: invalid Tier-1 slab index");
-    std::byte* dst = tier1_slabs_[static_cast<std::size_t>(pl.slab_index)]->data() + pl.slab_offset_bytes;
-    stage_piece_into_host(static_cast<int>(i), dst);
-  }
-
-  bool needs_uploader = false;
-  has_post_upload_ = false;
-  std::size_t max_stream_bytes = 0;
-  for (std::size_t i = 0; i < pieces.size(); ++i) {
-    const core::PiecePlacement& pl = plan_.pieces[i];
-    if (pl.tier == core::ResidencyTier::vram) continue;
-    const int sidx = static_cast<int>(stream_pieces_.copies.size());
-    stream_indices_[i] = sidx;
-    impl_->stream_post_ops.emplace_back();
-    max_stream_bytes = std::max(max_stream_bytes, pieces[i].bytes);
-    if (pl.tier == core::ResidencyTier::host_pinned) {
-      const std::byte* src = tier1_slabs_[static_cast<std::size_t>(pl.slab_index)]->data() + pl.slab_offset_bytes;
-      stream_pieces_.copies.push_back({Copy{src, 0, pieces[i].bytes, nullptr}});
-    } else {
-      needs_uploader = true;
-      stream_pieces_.copies.push_back(build_tier2_copies(static_cast<int>(i), sidx));
-      if (!impl_->stream_post_ops[static_cast<std::size_t>(sidx)].empty()) has_post_upload_ = true;
     }
   }
-  stream_pieces_.slot_bytes = max_stream_bytes;
-  impl_->post_upload.ops = &impl_->stream_post_ops;
-  impl_->post_upload.min_scratch_bytes = post_upload_scratch_bytes_;
 
-  if (needs_uploader) {
-    if (!uploader_) uploader_ = std::make_unique<PinnedUploader>("magi2_tier2_stream");
-  } else if (uploader_) {
-    uploader_->release_gpu();
-    uploader_->release_staging();
-    uploader_.reset();
-  }
+  temp_load_up.reset();
+  ensure_uploader_pinned_or_spill_tier1(uploader_pinned_first);
+  rebuild_stream_metadata();
 
   compute_tier_layout_hash();
   ++realize_count_;
   rollback.dismiss();
+}
+
+bool DitWeights::try_incremental_demote(std::size_t weight_vram_target, const WeightBudgetConfig& budget,
+                                        cudaStream_t stream) {
+  if (realize_count_ == 0u || vram_heap_.is_fallback() || vram_heap_.is_parked()) return false;
+  const WeightBudgetConfig& cur = opts_.budget;
+  const bool structural_changed = cur.vram_cap_bytes != budget.vram_cap_bytes ||
+                                  cur.allow_resident_weights != budget.allow_resident_weights ||
+                                  cur.host_pin_budget_bytes != budget.host_pin_budget_bytes ||
+                                  cur.enable_tier1 != budget.enable_tier1;
+  if (structural_changed) return false;
+
+  std::size_t new_vram_budget = 0u;
+  if (budget.allow_resident_weights) {
+    new_vram_budget =
+        budget.vram_cap_bytes > 0u ? std::min(weight_vram_target, budget.vram_cap_bytes) : weight_vram_target;
+  }
+  const bool has_offloaded = (plan_.host_pinned_count > 0 || plan_.disk_count > 0);
+  if (new_vram_budget > plan_.vram_bytes && has_offloaded) return false;
+
+  const gpu::DeviceGuard dg(opts_.device);
+  if (stream) gpu::drain_teardown(stream);
+  if (uploader_) uploader_->clear_ra_slots();
+
+  ScopeGuard rollback([&] { release_vram(); });
+  const auto& pieces = impl_->pieces;
+
+  if (plan_.vram_bytes > new_vram_budget) {
+    std::vector<std::pair<std::size_t, std::size_t>> vram_tail;
+    vram_tail.reserve(static_cast<std::size_t>(std::max(0, plan_.vram_count)));
+    for (std::size_t i = 0; i < pieces.size(); ++i) {
+      if (plan_.pieces[i].tier == core::ResidencyTier::vram && pieces[i].bytes > 0u) {
+        vram_tail.emplace_back(vram_offsets_[i], i);
+      }
+    }
+    std::sort(vram_tail.begin(), vram_tail.end());
+
+    while (!vram_tail.empty() && (plan_.vram_bytes > new_vram_budget || vram_heap_.mapped_bytes() > new_vram_budget)) {
+      const std::size_t pid = vram_tail.back().second;
+      vram_tail.pop_back();
+      const std::size_t aligned = checked::round_up(pieces[pid].bytes, k_align);
+      vram_offsets_[pid] = std::numeric_limits<std::size_t>::max();
+      plan_.pieces[pid] = core::PiecePlacement{core::ResidencyTier::disk, -1, 0, opts_.device};
+      plan_.vram_bytes = vram::sat_sub(plan_.vram_bytes, aligned);
+      --plan_.vram_count;
+      plan_.disk_bytes = checked::add(plan_.disk_bytes, aligned);
+      ++plan_.disk_count;
+
+      const std::size_t new_vram_end =
+          vram_tail.empty()
+              ? 0u
+              : checked::add(vram_tail.back().first, checked::round_up(pieces[vram_tail.back().second].bytes, k_align));
+      vram_heap_.shrink(new_vram_end);
+    }
+  }
+
+  if (!tier1_slabs_.empty()) {
+    const std::size_t staging_reserve = PinnedUploader::staging_pin_bytes();
+    const std::size_t base_headroom = std::max(opts_.pin_headroom_bytes, os::host_pin_headroom_bytes());
+    const os::HostCapacity hcap = os::host_capacity();
+    const auto allowed_tier1_pin_bytes = [&]() -> std::size_t {
+      os::HostBudget hb = cuda::probe_host_budget(opts_.device);
+      const std::size_t owned_pin =
+          vram::sat_add(tier1_pinned_bytes(), uploader_ ? uploader_->pinned_bytes() : 0u);
+      hb.pin_free_bytes = vram::sat_add(hb.pin_free_bytes, owned_pin);
+      if (hcap.pin_limit_bytes > 0u) hb.pin_free_bytes = std::min(hb.pin_free_bytes, hcap.pin_limit_bytes);
+      hb.avail_bytes = vram::sat_add(hb.avail_bytes, owned_pin);
+      if (hb.total_bytes > 0u) hb.avail_bytes = std::min(hb.avail_bytes, hb.total_bytes);
+
+      const core::Tier1Budget t1 = core::plan_tier1_budget(hb, budget.host_pin_reserve_bytes, base_headroom);
+      const std::size_t host_pin_budget = budget.host_pin_budget_bytes.has_value()
+                                              ? std::min(*budget.host_pin_budget_bytes, t1.host_pin_budget_bytes)
+                                              : t1.host_pin_budget_bytes;
+      const std::size_t unused_host_pin = vram::sat_sub(t1.host_pin_budget_bytes, host_pin_budget);
+      const std::size_t stream_reserve = tier2_stream_pin_reserve(plan_, pieces, staging_reserve);
+      const std::size_t eff_stream_reserve = vram::sat_sub(stream_reserve, unused_host_pin);
+      return vram::sat_sub(host_pin_budget, eff_stream_reserve);
+    };
+
+    while (!tier1_slabs_.empty() && tier1_pinned_bytes() > allowed_tier1_pin_bytes()) {
+      const std::size_t keep = tier1_slabs_.size() - 1u;
+      tier1_slabs_.resize(keep);
+      (void)core::spill_tier1_from_slab(plan_, keep);
+    }
+  }
+
+  ensure_uploader_pinned_or_spill_tier1(uploader_ != nullptr && uploader_->ready());
+  rebuild_stream_metadata();
+
+  opts_.budget = budget;
+  compute_tier_layout_hash();
+  rollback.dismiss();
+  return true;
 }
 
 void DitWeights::compute_tier_layout_hash() noexcept {
@@ -1903,7 +2185,9 @@ void DitWeights::compute_tier_layout_hash() noexcept {
 bool DitWeights::rebudget(std::size_t weight_vram_target, const WeightBudgetConfig& budget, cudaStream_t stream) {
   TELA_CHECK(impl_ != nullptr, "magi2 weights: rebudget called on empty DitWeights");
   const std::uint64_t prev_hash = tier_layout_hash_;
-  realize_tiers(weight_vram_target, budget, stream);
+  if (!try_incremental_demote(weight_vram_target, budget, stream)) {
+    realize_tiers(weight_vram_target, budget, stream);
+  }
   return tier_layout_hash_ != prev_hash;
 }
 

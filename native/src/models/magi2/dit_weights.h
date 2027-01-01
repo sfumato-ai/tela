@@ -190,8 +190,9 @@ class DitWeights {
 
   void build_layout();
   void realize_tiers(std::size_t weight_vram_target, const WeightBudgetConfig& budget, cudaStream_t stream);
-  void stage_piece_into_host(int piece_idx, std::byte* dst) const;
-  std::vector<Copy> build_tier2_copies(int piece_idx, int stream_idx);
+  bool try_incremental_demote(std::size_t weight_vram_target, const WeightBudgetConfig& budget, cudaStream_t stream);
+  void ensure_uploader_pinned_or_spill_tier1(bool already_pinned);
+  void rebuild_stream_metadata();
   void compute_tier_layout_hash() noexcept;
 };
 

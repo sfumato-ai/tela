@@ -348,13 +348,13 @@ void PinnedUploader::upload_streamed(void* dst_dev, const Copy& copy, cudaStream
 }
 
 void PinnedUploader::upload_bounce(void* dst_dev, const os::MappedFile* file, std::size_t file_offset,
-                                   std::size_t bytes, cudaStream_t stream) {
+                                   std::size_t bytes, cudaStream_t stream, bool bypass_page_cache) {
   auto* dst = static_cast<std::byte*>(dst_dev);
   std::byte* bounce = ensure_host_bounce();
   for (std::size_t off = 0; off < bytes;) {
     const std::size_t chunk = std::min(host_bounce_payload_bytes_, bytes - off);
     const std::size_t file_off = file_offset + off;
-    const FilePlan plan = plan_read(file, file_off, chunk);
+    const FilePlan plan = plan_read(file, file_off, chunk, bypass_page_cache);
     const std::size_t base_off = fill_from_file(bounce, file, file_off, chunk, plan);
     CUDA_CHECK(cudaMemcpyAsync(dst + off, bounce + (file_off - base_off), chunk, cudaMemcpyHostToDevice, stream));
     gpu::sync_setup(stream);
@@ -362,7 +362,7 @@ void PinnedUploader::upload_bounce(void* dst_dev, const os::MappedFile* file, st
   }
 }
 
-void PinnedUploader::upload_staged(void* dst_dev, const ByteSource& src, cudaStream_t stream) {
+void PinnedUploader::upload_staged(void* dst_dev, const ByteSource& src, cudaStream_t stream, bool bypass_page_cache) {
   if (!dst_dev && src.bytes > 0) throw std::invalid_argument("PinnedUploader::upload_staged: null device pointer");
   if (!src.file && src.bytes > 0 && !src.data)
     throw std::invalid_argument("PinnedUploader::upload_staged: null host pointer");
@@ -374,7 +374,7 @@ void PinnedUploader::upload_staged(void* dst_dev, const ByteSource& src, cudaStr
     std::size_t delta = 0;
     if (src.file) {
       const std::size_t file_off = src.offset_bytes + off;
-      const FilePlan plan = plan_read(src.file, file_off, chunk);
+      const FilePlan plan = plan_read(src.file, file_off, chunk, bypass_page_cache);
       const std::size_t base_off = fill_from_file(slot_buf, src.file, file_off, chunk, plan);
       delta = file_off - base_off;
     } else {
@@ -386,7 +386,7 @@ void PinnedUploader::upload_staged(void* dst_dev, const ByteSource& src, cudaStr
   }
 }
 
-void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t stream) {
+void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t stream, bool bypass_page_cache) {
   std::lock_guard<std::mutex> op_lock(op_mu_);
   const std::vector<std::size_t> order = sort_indices(copies);
   if (order.empty()) return;
@@ -399,8 +399,8 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
     bool needs_sync = false;
     for (std::size_t idx : order) {
       const DevCopy& c = copies[idx];
-      if (c.src.file && c.src.file->prefers_cached_read()) {
-        upload_bounce(c.dst_dev, c.src.file, c.src.offset_bytes, c.src.bytes, stream);
+      if (c.src.file && (bypass_page_cache || c.src.file->prefers_cached_read())) {
+        upload_bounce(c.dst_dev, c.src.file, c.src.offset_bytes, c.src.bytes, stream, bypass_page_cache);
         continue;
       }
       needs_sync = true;
@@ -493,7 +493,7 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
     }
 
     if (first.src.bytes > cap) {
-      upload_staged(first.dst_dev, first.src, stream);
+      upload_staged(first.dst_dev, first.src, stream, bypass_page_cache);
       ++i;
       continue;
     }
@@ -508,7 +508,7 @@ void PinnedUploader::upload_batch(std::span<const DevCopy> copies, cudaStream_t 
         std::size_t span_start = 0, span_end = 0;
         const std::size_t j = coalesce_span(copies, order, i, cap, span_start, span_end);
         const std::size_t span_bytes = span_end - span_start;
-        const FilePlan plan = plan_read(cur.src.file, span_start, span_bytes);
+        const FilePlan plan = plan_read(cur.src.file, span_start, span_bytes, bypass_page_cache);
         const std::size_t align = (plan.kind == JobKind::read_direct) ? plan.align : std::size_t(16);
         const std::size_t aligned_used = round_up(used, align);
         const std::size_t read_len =
@@ -601,13 +601,13 @@ void PinnedUploader::download(void* dst_host, const void* src_dev, std::size_t b
       &ctx);
 }
 
-void PinnedUploader::read_host(void* dst_host, const ByteSource& src) {
+void PinnedUploader::read_host(void* dst_host, const ByteSource& src, bool bypass_page_cache) {
   if (src.bytes == 0) return;
   const HostCopy item{dst_host, src};
-  read_host_batch(std::span<const HostCopy>(&item, 1));
+  read_host_batch(std::span<const HostCopy>(&item, 1), bypass_page_cache);
 }
 
-void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
+void PinnedUploader::read_host_batch(std::span<const HostCopy> copies, bool bypass_page_cache) {
   std::lock_guard<std::mutex> op_lock(op_mu_);
   const std::vector<std::size_t> order = sort_indices(copies);
   if (order.empty()) return;
@@ -628,11 +628,17 @@ void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
     if (first.src.bytes > bounce_cap) {
       auto* dst = static_cast<std::byte*>(first.dst_host);
       const os::MappedFile* file = first.src.file;
-      for (std::size_t off = 0; off < first.src.bytes;) {
-        const std::size_t chunk = std::min(bounce_cap, first.src.bytes - off);
-        const std::size_t file_off = first.src.offset_bytes + off;
-        read_host_chunk(dst + off, file, file_off, chunk, plan_read(file, file_off, chunk));
-        off += chunk;
+      const FilePlan full_plan = plan_read(file, first.src.offset_bytes, first.src.bytes, bypass_page_cache);
+      if (full_plan.kind == JobKind::read_direct &&
+          can_direct_into(dst, first.src.offset_bytes, first.src.bytes, full_plan.align)) {
+        run_direct(dst, file, first.src.offset_bytes, first.src.bytes, full_plan.align);
+      } else {
+        for (std::size_t off = 0; off < first.src.bytes;) {
+          const std::size_t chunk = std::min(bounce_cap, first.src.bytes - off);
+          const std::size_t file_off = first.src.offset_bytes + off;
+          read_host_chunk(dst + off, file, file_off, chunk, plan_read(file, file_off, chunk, bypass_page_cache));
+          off += chunk;
+        }
       }
       ++i;
       continue;
@@ -642,7 +648,7 @@ void PinnedUploader::read_host_batch(std::span<const HostCopy> copies) {
     const std::size_t j = coalesce_span(copies, order, i, bounce_cap, span_start, span_end);
     const std::size_t span_bytes = span_end - span_start;
     const os::MappedFile* file = first.src.file;
-    const FilePlan plan = plan_read(file, span_start, span_bytes);
+    const FilePlan plan = plan_read(file, span_start, span_bytes, bypass_page_cache);
     if (j == i + 1) {
       read_host_chunk(static_cast<std::byte*>(first.dst_host), file, first.src.offset_bytes, first.src.bytes, plan);
     } else if (plan.kind == JobKind::copy_warm) {
