@@ -444,7 +444,8 @@ void test_int8_and_step_head_mutations(const gpu::Facts& facts, cudaStream_t str
     rb.record_col_to_rec = reinterpret_cast<const std::int32_t*>(base_ptr + 1280);
     rb.num_records = 1;
     const GraphGate rec_gate = check_graph_gate(dit.model, req, 0, 2, 1.0f, attn_on, stream);
-    require(!rec_gate.eligible && rec_gate.reason == k_off_region_bias,
+    require(!rec_gate.eligible && rec_gate.reason.label != nullptr &&
+                std::string(rec_gate.reason.label) == k_off_region_bias.label,
             "rb_plan.has_record() gates CUDA graphs off cleanly");
     rb = {};
     dit.model.buffers.rb_layer_mask = 0;
