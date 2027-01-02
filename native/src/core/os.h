@@ -21,10 +21,10 @@ namespace tela::os {
 
 #ifdef _WIN32
 inline constexpr bool k_is_windows = true;
-#define TELA_NVENC_API __stdcall
+#define TELA_STDCALL __stdcall
 #else
 inline constexpr bool k_is_windows = false;
-#define TELA_NVENC_API
+#define TELA_STDCALL
 #endif
 
 #if defined(__linux__)

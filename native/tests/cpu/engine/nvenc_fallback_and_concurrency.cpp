@@ -10,6 +10,7 @@
 #include <barrier>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -110,7 +111,7 @@ int mock_cu_ctx_release(int) {
   return 0;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_open_session_ex(nvenc::abi::OpenEncodeSessionExParams* params, void** encoder) {
+nvenc::abi::Status TELA_STDCALL mock_open_session_ex(nvenc::abi::OpenEncodeSessionExParams* params, void** encoder) {
   auto* st = active_mock();
   if (!st || !params || !encoder) return nvenc::abi::k_err_invalid_ptr;
   if (st->open_status != nvenc::abi::k_success) return st->open_status;
@@ -136,7 +137,7 @@ nvenc::abi::Status TELA_NVENC_API mock_open_session_ex(nvenc::abi::OpenEncodeSes
   return nvenc::abi::k_success;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_get_caps(void*, nvenc::abi::Guid, nvenc::abi::CapsParam* param, int* val) {
+nvenc::abi::Status TELA_STDCALL mock_get_caps(void*, nvenc::abi::Guid, nvenc::abi::CapsParam* param, int* val) {
   auto* st = active_mock();
   if (!st || !param || !val) return nvenc::abi::k_err_invalid_ptr;
   switch (param->caps_to_query) {
@@ -149,19 +150,19 @@ nvenc::abi::Status TELA_NVENC_API mock_get_caps(void*, nvenc::abi::Guid, nvenc::
   }
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_get_preset_cfg_ex(void*, nvenc::abi::Guid, nvenc::abi::Guid, std::uint32_t,
+nvenc::abi::Status TELA_STDCALL mock_get_preset_cfg_ex(void*, nvenc::abi::Guid, nvenc::abi::Guid, std::uint32_t,
                                                          nvenc::abi::PresetConfig* cfg) {
   if (!cfg) return nvenc::abi::k_err_invalid_ptr;
   cfg->preset_cfg.version = nvenc::abi::k_config_ver;
   return nvenc::abi::k_success;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_init_encoder(void*, nvenc::abi::InitializeParams*) {
+nvenc::abi::Status TELA_STDCALL mock_init_encoder(void*, nvenc::abi::InitializeParams*) {
   auto* st = active_mock();
   return st ? st->init_status : nvenc::abi::k_err_generic;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_create_bs(void*, nvenc::abi::CreateBitstreamBuffer* params) {
+nvenc::abi::Status TELA_STDCALL mock_create_bs(void*, nvenc::abi::CreateBitstreamBuffer* params) {
   auto* st = active_mock();
   if (!st || !params) return nvenc::abi::k_err_invalid_ptr;
   if (st->create_bs_status != nvenc::abi::k_success) {
@@ -175,7 +176,7 @@ nvenc::abi::Status TELA_NVENC_API mock_create_bs(void*, nvenc::abi::CreateBitstr
   return nvenc::abi::k_success;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_destroy_bs(void*, void* bs) {
+nvenc::abi::Status TELA_STDCALL mock_destroy_bs(void*, void* bs) {
   auto* st = active_mock();
   if (!st || !bs) return nvenc::abi::k_err_invalid_ptr;
   st->active_bitstreams.fetch_sub(1, std::memory_order_acq_rel);
@@ -183,7 +184,7 @@ nvenc::abi::Status TELA_NVENC_API mock_destroy_bs(void*, void* bs) {
   return nvenc::abi::k_success;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_register_res(void*, nvenc::abi::RegisterResource* params) {
+nvenc::abi::Status TELA_STDCALL mock_register_res(void*, nvenc::abi::RegisterResource* params) {
   auto* st = active_mock();
   if (!st || !params) return nvenc::abi::k_err_invalid_ptr;
   if (st->register_status != nvenc::abi::k_success) return st->register_status;
@@ -192,7 +193,7 @@ nvenc::abi::Status TELA_NVENC_API mock_register_res(void*, nvenc::abi::RegisterR
   return nvenc::abi::k_success;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_unregister_res(void*, void* reg) {
+nvenc::abi::Status TELA_STDCALL mock_unregister_res(void*, void* reg) {
   auto* st = active_mock();
   if (!st || !reg) return nvenc::abi::k_err_invalid_ptr;
   st->active_registered.fetch_sub(1, std::memory_order_acq_rel);
@@ -200,7 +201,7 @@ nvenc::abi::Status TELA_NVENC_API mock_unregister_res(void*, void* reg) {
   return nvenc::abi::k_success;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_map_res(void*, nvenc::abi::MapInputResource* params) {
+nvenc::abi::Status TELA_STDCALL mock_map_res(void*, nvenc::abi::MapInputResource* params) {
   auto* st = active_mock();
   if (!st || !params) return nvenc::abi::k_err_invalid_ptr;
   if (st->map_status != nvenc::abi::k_success) {
@@ -215,14 +216,14 @@ nvenc::abi::Status TELA_NVENC_API mock_map_res(void*, nvenc::abi::MapInputResour
   return nvenc::abi::k_success;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_unmap_res(void*, void*) {
+nvenc::abi::Status TELA_STDCALL mock_unmap_res(void*, void*) {
   auto* st = active_mock();
   if (!st) return nvenc::abi::k_err_invalid_ptr;
   st->active_mapped.fetch_sub(1, std::memory_order_acq_rel);
   return nvenc::abi::k_success;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_encode_pic(void*, nvenc::abi::PicParams* pic) {
+nvenc::abi::Status TELA_STDCALL mock_encode_pic(void*, nvenc::abi::PicParams* pic) {
   auto* st = active_mock();
   if (st && st->encode_status != nvenc::abi::k_success && pic && (pic->encode_pic_flags & nvenc::abi::k_pic_flag_eos) == 0u) {
     ++st->encode_calls;
@@ -233,7 +234,7 @@ nvenc::abi::Status TELA_NVENC_API mock_encode_pic(void*, nvenc::abi::PicParams* 
   return nvenc::abi::k_success;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_lock_bs(void*, nvenc::abi::LockBitstream* lock) {
+nvenc::abi::Status TELA_STDCALL mock_lock_bs(void*, nvenc::abi::LockBitstream* lock) {
   auto* st = active_mock();
   if (!st || !lock) return nvenc::abi::k_err_invalid_ptr;
   if (st->lock_status != nvenc::abi::k_success) {
@@ -255,14 +256,14 @@ nvenc::abi::Status TELA_NVENC_API mock_lock_bs(void*, nvenc::abi::LockBitstream*
   return nvenc::abi::k_success;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_unlock_bs(void*, void*) {
+nvenc::abi::Status TELA_STDCALL mock_unlock_bs(void*, void*) {
   auto* st = active_mock();
   if (!st) return nvenc::abi::k_err_invalid_ptr;
   st->active_locked.fetch_sub(1, std::memory_order_acq_rel);
   return nvenc::abi::k_success;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_destroy_encoder(void* encoder) {
+nvenc::abi::Status TELA_STDCALL mock_destroy_encoder(void* encoder) {
   auto* st = active_mock();
   if (!st || !encoder) return nvenc::abi::k_err_invalid_ptr;
   st->active_sessions.fetch_sub(1, std::memory_order_acq_rel);
@@ -270,14 +271,13 @@ nvenc::abi::Status TELA_NVENC_API mock_destroy_encoder(void* encoder) {
   return nvenc::abi::k_success;
 }
 
-const char* TELA_NVENC_API mock_last_err(void*) { return "mock_nvenc_error"; }
+const char* TELA_STDCALL mock_last_err(void*) { return "mock_nvenc_error"; }
 
-nvenc::abi::Status TELA_NVENC_API mock_set_io_streams(void*, void*, void*) { return nvenc::abi::k_success; }
+nvenc::abi::Status TELA_STDCALL mock_set_io_streams(void*, void*, void*) { return nvenc::abi::k_success; }
 
 nvenc::Api make_mock_api() {
   nvenc::Api api{};
   api.loaded = true;
-  api.max_supported_version = nvenc::abi::k_min_driver_version;
   api.cu_device_get = &mock_cu_device_get;
   api.cu_ctx_retain = &mock_cu_ctx_retain;
   api.cu_ctx_release = &mock_cu_ctx_release;
@@ -303,48 +303,45 @@ nvenc::Api make_mock_api() {
 }
 
 void test_dispatch_router_exhaustive() {
-  std::array<int, 3> hits{};
+  std::array<int, 4> hits{};
   auto record = [&](const engine::VideoEncodePlanInput& in, engine::VideoEncodePath expect_path,
-                    bool expect_fail_closed, const char* expect_reason, const char* label) {
+                    const char* expect_reason, const char* label) {
     const engine::VideoEncodeDecision dec = engine::plan_video_encode(in);
-    const engine::VideoEncodePath picked = engine::pick_video_encode_path(in);
-    check::require(picked == dec.path, std::string(label) + ": pick_video_encode_path diverged from plan_video_encode");
     check::require(dec.path == expect_path, std::string(label) + ": unexpected VideoEncodePath");
-    check::require(dec.fail_closed == expect_fail_closed, std::string(label) + ": unexpected fail_closed");
     if (expect_reason != nullptr) {
       check::require(dec.fallback_reason != nullptr && std::string(dec.fallback_reason) == expect_reason,
                      std::string(label) + ": expected reason '" + expect_reason + "'");
     }
-    ++hits[static_cast<std::size_t>(picked)];
+    ++hits[static_cast<std::size_t>(dec.path)];
   };
 
   record({"libx264", "yuv420p", ".mp4", 1920, 1080, 16, 4096, 4096, true, true},
-         engine::VideoEncodePath::ffmpeg_libx264, false, nullptr, "explicit_libx264");
+         engine::VideoEncodePath::ffmpeg_libx264, nullptr, "explicit_libx264");
   record({"h264_nvenc", "yuv420p", ".mp4", 1920, 1080, 16, 4096, 4096, true, true},
-         engine::VideoEncodePath::native_nvenc_h264, false, nullptr, "explicit_nvenc_native");
+         engine::VideoEncodePath::native_nvenc_h264, nullptr, "explicit_nvenc_native");
   record({"h264_nvenc", "yuv444p", ".mp4", 1920, 1080, 0, 4096, 4096, true, true},
-         engine::VideoEncodePath::ffmpeg_nvenc_h264, false, nullptr, "explicit_nvenc_444_ffmpeg");
+         engine::VideoEncodePath::ffmpeg_nvenc_h264, nullptr, "explicit_nvenc_444_ffmpeg");
   record({"h264_nvenc", "yuv420p", ".webm", 1920, 1080, 16, 4096, 4096, true, true},
-         engine::VideoEncodePath::ffmpeg_nvenc_h264, true, "webm_container", "explicit_nvenc_webm_fail");
+         engine::VideoEncodePath::reject, "webm_container", "explicit_nvenc_webm_fail");
   record({"h264_nvenc", "yuv420p", ".mp4", 4160, 2160, 16, 4096, 4096, true, true},
-         engine::VideoEncodePath::ffmpeg_nvenc_h264, true, "dim_gt_max", "explicit_nvenc_wide_fail");
+         engine::VideoEncodePath::reject, "dim_gt_max", "explicit_nvenc_wide_fail");
   record({"h264_nvenc", "yuv420p", ".mp4", 1920, 4160, 16, 4096, 4096, true, true},
-         engine::VideoEncodePath::ffmpeg_nvenc_h264, true, "dim_gt_max", "explicit_nvenc_tall_fail");
+         engine::VideoEncodePath::reject, "dim_gt_max", "explicit_nvenc_tall_fail");
   record({"h264_nvenc", "yuv420p", ".mp4", 1920, 1080, 16, 4096, 4096, false, false},
-         engine::VideoEncodePath::ffmpeg_nvenc_h264, true, "no_nvenc", "explicit_nvenc_missing_fail");
+         engine::VideoEncodePath::reject, "no_nvenc", "explicit_nvenc_missing_fail");
 
   record({"auto", "yuv420p", ".mp4", 1920, 1080, 16, 4096, 4096, true, false},
-         engine::VideoEncodePath::native_nvenc_h264, false, nullptr, "auto_native");
+         engine::VideoEncodePath::native_nvenc_h264, nullptr, "auto_native");
   record({"auto", "yuv444p", ".mp4", 1920, 1080, 0, 4096, 4096, true, true},
-         engine::VideoEncodePath::ffmpeg_nvenc_h264, false, nullptr, "auto_444_ffmpeg_nvenc");
+         engine::VideoEncodePath::ffmpeg_nvenc_h264, nullptr, "auto_444_ffmpeg_nvenc");
   record({"auto", "yuv444p", ".mp4", 1920, 1080, 0, 4096, 4096, true, false},
-         engine::VideoEncodePath::ffmpeg_libx264, false, "pix_fmt_yuv444p", "auto_444_fallback");
+         engine::VideoEncodePath::ffmpeg_libx264, "pix_fmt_yuv444p", "auto_444_fallback");
   record({"auto", "yuv420p", ".webm", 1920, 1080, 16, 4096, 4096, true, true},
-         engine::VideoEncodePath::ffmpeg_libx264, false, "webm_container", "auto_webm_fallback");
+         engine::VideoEncodePath::ffmpeg_libx264, "webm_container", "auto_webm_fallback");
   record({"auto", "yuv420p", ".mp4", 4160, 2160, 16, 4096, 4096, true, true},
-         engine::VideoEncodePath::ffmpeg_libx264, false, "dim_gt_max", "auto_wide_fallback");
+         engine::VideoEncodePath::ffmpeg_libx264, "dim_gt_max", "auto_wide_fallback");
   record({"auto", "yuv420p", ".mp4", 1920, 1080, 16, 4096, 4096, false, false},
-         engine::VideoEncodePath::ffmpeg_libx264, false, "no_nvenc", "auto_no_nvenc_fallback");
+         engine::VideoEncodePath::ffmpeg_libx264, "no_nvenc", "auto_no_nvenc_fallback");
 
   for (std::size_t i = 0; i < hits.size(); ++i) {
     check::require(hits[i] > 0, "VideoEncodePath enumerator " + std::to_string(i) + " had 0 hits");
@@ -374,21 +371,40 @@ std::string read_file_bytes(const fs::path& p) {
   return std::string((std::istreambuf_iterator<char>(in)), {});
 }
 
-fs::path write_stub_script(const fs::path& path, const char* body) {
-  check::write_text(path, body);
-  if constexpr (!os::k_is_windows) {
-    std::error_code ec;
-    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec,
-                    fs::perm_options::replace, ec);
+int maybe_run_ffmpeg_stub(int argc, char** argv) {
+  const std::string mode = os::env_var("TELA_NVENC_TEST_STUB");
+  if (mode.empty()) return -1;
+
+  for (int i = 1; i < argc; ++i) {
+    if (std::string_view(argv[i]) == "-encoders") {
+      std::fputs(" V....D libx264\n", stdout);
+      std::fflush(stdout);
+      return 0;
+    }
   }
-  return path;
+  if (mode == "fail_imm") return 1;
+  if (mode == "fail_mid") {
+    std::array<char, 32> buf{};
+    return std::fread(buf.data(), 1, buf.size(), stdin) > 0 ? 1 : 2;
+  }
+  std::array<char, 4096> buf{};
+  while (std::fread(buf.data(), 1, buf.size(), stdin) > 0) {
+  }
+  if (argc > 1) {
+    const std::string_view last(argv[argc - 1]);
+    if (!last.empty() && last != "-") {
+      if (std::FILE* fp = os::open_file_write(parse::path_from_utf8(last))) {
+        std::fclose(fp);
+      }
+    }
+  }
+  return 0;
 }
 
-void test_fault_injection_and_fallback_contracts(const fs::path& dir) {
+void test_fault_injection_and_fallback_contracts(const fs::path& dir, const std::string& self_exe) {
   MockDriverState mock;
   active_mock() = &mock;
 
-  // Missing library / missing symbol / invalid version / no encode device / OOM / client key / dims / lossless
   struct FaultCase {
     const char* name;
     bool loaded;
@@ -416,24 +432,8 @@ void test_fault_injection_and_fallback_contracts(const fs::path& dir) {
       {"lossless_unsup", true, nullptr, nvenc::abi::k_success, 128, 96, 0, 0, "yuv420p", ".mp4", "lossless_unsupported"},
   };
 
-  // Use a lightweight shell stub for ffmpeg so tests run without spawning real libx264 on 4160px frames.
-  const fs::path stub_ff = dir / "stub_ffmpeg.sh";
-  check::write_text(stub_ff,
-                    "#!/bin/sh\n"
-                    "for a in \"$@\"; do\n"
-                    "  if [ \"$a\" = \"-encoders\" ]; then printf ' V....D libx264\\n'; exit 0; fi\n"
-                    "done\n"
-                    "cat > /dev/null\n"
-                    "last=\"\"\n"
-                    "for a in \"$@\"; do last=\"$a\"; done\n"
-                    "if [ -n \"$last\" ] && [ \"$last\" != \"-\" ]; then : > \"$last\"; fi\n"
-                    "exit 0\n");
-  if constexpr (!os::k_is_windows) {
-    std::error_code ec;
-    fs::permissions(stub_ff, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec,
-                    fs::perm_options::replace, ec);
-  }
-  check::EnvGuard ff_guard("TELA_FFMPEG", parse::utf8_from_path(stub_ff));
+  check::EnvGuard ff_guard("TELA_FFMPEG", self_exe);
+  check::EnvGuard stub_guard("TELA_NVENC_TEST_STUB", "ok");
 
   for (const auto& c : cases) {
     mock.open_status = c.open_st;
@@ -442,7 +442,6 @@ void test_fault_injection_and_fallback_contracts(const fs::path& dir) {
     api.loaded = c.loaded;
     api.load_error = c.load_err;
 
-    // 1. Explicit h264_nvenc MUST fail closed (throw), never silently fall back to libx264.
     {
       perf::RunScope perf_scope;
       engine::VideoWriterOptions opts{};
@@ -453,7 +452,6 @@ void test_fault_injection_and_fallback_contracts(const fs::path& dir) {
       assert_zero_leaks(mock, c.name);
     }
 
-    // 2. Auto falls back cleanly to libx264 with exactly 1 nvenc_fallback note and supports_gpu_frame() == false.
     {
       perf::RunScope perf_scope;
       perf::StrictFastpathScope non_strict(false, true);
@@ -472,7 +470,6 @@ void test_fault_injection_and_fallback_contracts(const fs::path& dir) {
       assert_zero_leaks(mock, c.name);
     }
 
-    // 3. --strict-fastpath rejects auto fallback.
     {
       perf::RunScope perf_scope;
       perf::StrictFastpathScope strict_on(true, true);
@@ -486,7 +483,6 @@ void test_fault_injection_and_fallback_contracts(const fs::path& dir) {
     }
   }
 
-  // 4. User cancellation must NEVER emit nvenc_fallback note.
   {
     perf::RunScope perf_scope;
     mock.open_status = nvenc::abi::k_err_out_of_memory;
@@ -503,7 +499,6 @@ void test_fault_injection_and_fallback_contracts(const fs::path& dir) {
     assert_zero_leaks(mock, "cancelled");
   }
 
-  // 5. Happy path lossless crf=0 and VBR crf=16 with mock API.
   {
     mock.open_status = nvenc::abi::k_success;
     mock.min_width = 146;
@@ -543,7 +538,7 @@ void test_fault_injection_and_fallback_contracts(const fs::path& dir) {
   active_mock() = nullptr;
 }
 
-void test_unhappy_paths_and_raii_unwind(const fs::path& dir) {
+void test_unhappy_paths_and_raii_unwind(const fs::path& dir, const std::string& self_exe) {
   const fs::path sub = dir / "unhappy";
   fs::create_directories(sub);
 
@@ -552,40 +547,13 @@ void test_unhappy_paths_and_raii_unwind(const fs::path& dir) {
   active_mock() = &mock;
   const nvenc::Api api = make_mock_api();
 
-  const fs::path stub_ok = write_stub_script(
-      sub / "stub_ok.sh",
-      "#!/bin/sh\n"
-      "for a in \"$@\"; do\n"
-      "  if [ \"$a\" = \"-encoders\" ]; then printf ' V....D libx264\\n'; exit 0; fi\n"
-      "done\n"
-      "cat > /dev/null\n"
-      "last=\"\"\n"
-      "for a in \"$@\"; do last=\"$a\"; done\n"
-      "if [ -n \"$last\" ] && [ \"$last\" != \"-\" ]; then : > \"$last\"; fi\n"
-      "exit 0\n");
-  const fs::path stub_fail_mid = write_stub_script(
-      sub / "stub_fail_mid.sh",
-      "#!/bin/sh\n"
-      "for a in \"$@\"; do\n"
-      "  if [ \"$a\" = \"-encoders\" ]; then printf ' V....D libx264\\n'; exit 0; fi\n"
-      "done\n"
-      "dd bs=32 count=1 >/dev/null 2>&1\n"
-      "exit 1\n");
-  const fs::path stub_fail_imm = write_stub_script(
-      sub / "stub_fail_imm.sh",
-      "#!/bin/sh\n"
-      "for a in \"$@\"; do\n"
-      "  if [ \"$a\" = \"-encoders\" ]; then printf ' V....D libx264\\n'; exit 0; fi\n"
-      "done\n"
-      "exit 1\n");
-
   const std::string sentinel = "PRIOR-VALID-MP4-BYTES";
   const engine::GpuFrameView good_view{0x3000u, 128, 96, 128 * 3, 0, nullptr};
+  check::EnvGuard ff_guard("TELA_FFMPEG", self_exe);
 
   {
-    check::EnvGuard ff_guard("TELA_FFMPEG", parse::utf8_from_path(stub_ok));
+    check::EnvGuard stub_guard("TELA_NVENC_TEST_STUB", "ok");
 
-    // 1a. Mid-open failures: nvEncInitializeEncoder, partial nvEncCreateBitstreamBuffer, nvEncRegisterResource.
     struct OpenFault {
       const char* name;
       void (*arm)(MockDriverState&);
@@ -629,7 +597,6 @@ void test_unhappy_paths_and_raii_unwind(const fs::path& dir) {
       assert_no_tmp_files(sub, f.name);
     }
 
-    // 1b. Mid-frame failures on frame 2: map, encode, lock -> MapGuard/LockGuard unwind + target preserved.
     struct FrameFault {
       const char* name;
       void (*arm)(MockDriverState&);
@@ -671,7 +638,29 @@ void test_unhappy_paths_and_raii_unwind(const fs::path& dir) {
       check::require(read_file_bytes(out) == sentinel, std::string(f.name) + ": prior output must stay intact");
     }
 
-    // 2. Mid-stream cancel flip (false -> true after frame 1).
+    {
+      mock.reset_faults();
+      mock.encode_status = nvenc::abi::k_err_need_more_input;
+      const fs::path out = sub / "slot_depth_exceeded.mp4";
+      check::write_text(out, sentinel);
+      {
+        engine::VideoWriterOptions opts{};
+        opts.encode = {16, "yuv420p", "auto", "p4"};
+        auto sink = nvenc::make_video_sink(out, opts, 0, &api);
+        sink->open(128, 96, 6, 24.0);
+        const std::string err = check::error_of([&] {
+          for (std::size_t i = 0; i < nvenc::Session::k_bitstream_slots; ++i) {
+            sink->write_frame_gpu(good_view);
+          }
+        });
+        check::require(err.find("exceeded bitstream slot depth") != std::string::npos,
+                       "slot_depth_exceeded: unexpected error: " + err);
+      }
+      assert_zero_leaks(mock, "slot_depth_exceeded");
+      assert_no_tmp_files(sub, "slot_depth_exceeded");
+      check::require(read_file_bytes(out) == sentinel, "slot_depth_exceeded: prior output must stay intact");
+    }
+
     {
       mock.reset_faults();
       perf::RunScope perf_scope;
@@ -697,7 +686,6 @@ void test_unhappy_paths_and_raii_unwind(const fs::path& dir) {
       check::require(read_file_bytes(out) == sentinel, "mid_cancel: prior output must stay intact");
     }
 
-    // 4. Invalid GpuFrameView & lifecycle misuse.
     {
       mock.reset_faults();
       for (const char* codec : {"auto", "h264_nvenc"}) {
@@ -758,7 +746,6 @@ void test_unhappy_paths_and_raii_unwind(const fs::path& dir) {
       assert_no_tmp_files(sub, "zero_frames");
     }
 
-    // 5. CPU write_frame(rgb) on a native NVENC sink (happy path + PNG + null + lifecycle + mid-stream cancel).
     {
       mock.reset_faults();
       std::vector<std::uint8_t> rgb(128u * 96u * 3u, 0x55u);
@@ -805,13 +792,11 @@ void test_unhappy_paths_and_raii_unwind(const fs::path& dir) {
     }
   }
 
-  // 3. Broken/exiting ffmpeg muxer pipe mid-stream (both short-read exit and immediate EPIPE on large packet).
   for (bool immediate_epipe : {false, true}) {
     mock.reset_faults();
     mock.use_large_annexb = immediate_epipe;
     const char* label = immediate_epipe ? "ffmpeg_pipe_epipe" : "ffmpeg_pipe_mid_exit";
-    check::EnvGuard ff_guard("TELA_FFMPEG",
-                             parse::utf8_from_path(immediate_epipe ? stub_fail_imm : stub_fail_mid));
+    check::EnvGuard stub_guard("TELA_NVENC_TEST_STUB", immediate_epipe ? "fail_imm" : "fail_mid");
     const fs::path out = sub / (std::string(label) + ".mp4");
     check::write_text(out, sentinel);
     {
@@ -912,12 +897,14 @@ void test_16_thread_session_cap_barrier() {
 
 }  // namespace
 
-int main() {
-  return check::run("nvenc_fallback_and_concurrency", [] {
+int main(int argc, char** argv) {
+  if (const int stub_rc = maybe_run_ffmpeg_stub(argc, argv); stub_rc >= 0) return stub_rc;
+  const std::string self_exe = parse::utf8_from_path(fs::absolute(parse::path_from_utf8(argv[0])));
+  return check::run("nvenc_fallback_and_concurrency", [&] {
     check::ScratchDir scratch("nvenc_cpu");
     test_dispatch_router_exhaustive();
-    test_fault_injection_and_fallback_contracts(scratch.dir);
-    test_unhappy_paths_and_raii_unwind(scratch.dir);
+    test_fault_injection_and_fallback_contracts(scratch.dir, self_exe);
+    test_unhappy_paths_and_raii_unwind(scratch.dir, self_exe);
     test_16_thread_session_cap_barrier();
   });
 }

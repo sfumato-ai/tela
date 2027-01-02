@@ -948,7 +948,7 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
         wopts.default_audio = {engine::AudioSourceKind::copy_from_file, refs.guides[0].path,
                                stream_reader->probe().audio_codec, {}};
       }
-      stream_writer = nvenc::make_video_sink(out_path, std::move(wopts), cfg_.device);
+      stream_writer = nvenc::make_video_sink(out_path, std::move(wopts), engine::active_device(eng_));
     }
 
     LoadedRefs& loaded = media.value();

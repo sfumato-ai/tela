@@ -8,6 +8,7 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
+#include "engine/nvenc.h"
 #include "engine/options.h"
 #include "gpu/memory_plan.h"
 #include "gpu/profile.h"
@@ -20,6 +21,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -175,13 +177,15 @@ engine::DecodeSummary decode_latents(const engine::DecodeBuild& req) {
     codecs.check_required(false, need_video_dec, need_image_dec, has_audio);
     ScopeGuard finish_decode{[&] { codecs.finish_decode(); }};
     Arena arena;
-    std::optional<engine::VideoWriter> writer;
-    if (out_kind == OutputKind::video)
-      writer.emplace(req.output, engine::VideoWriterOptions{.encode = req.video_encode, .cancel = req.cancel});
+    std::unique_ptr<engine::FrameSink> writer;
+    if (out_kind == OutputKind::video) {
+      writer = nvenc::make_video_sink(req.output,
+                                      engine::VideoWriterOptions{.encode = req.video_encode, .cancel = req.cancel},
+                                      opts.device);
+    }
     const auto d0 = Clock::now();
     decoded = codecs.decode_latent(stitched.data.video, out_info.t, out_info.h, out_info.w, stitched.data.audio,
-                                   has_audio ? out_info.audio_t : 0, 1.0f, arena, stream,
-                                   writer ? &*writer : nullptr, req.cancel);
+                                   has_audio ? out_info.audio_t : 0, 1.0f, arena, stream, writer.get(), req.cancel);
     gpu::sync_download(stream);
     decode_ms = engine::elapsed_ms(d0);
   }

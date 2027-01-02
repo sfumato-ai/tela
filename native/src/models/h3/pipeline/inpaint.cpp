@@ -316,6 +316,10 @@ void CanvasCompositeSink::write_frame(const std::uint8_t* rgb) {
 
 void CanvasCompositeSink::write_frame_gpu(const engine::GpuFrameView& frame) {
   if (canvas_.active) throw std::logic_error("CanvasCompositeSink: GPU pass-through disabled when canvas is active");
+  TELA_CHECK(frame.device_ptr != 0, "CanvasCompositeSink::write_frame_gpu: null device_ptr");
+  TELA_CHECK(frame.width == out_w_ && frame.height == out_h_,
+             "CanvasCompositeSink::write_frame_gpu: frame dimension mismatch");
+  TELA_CHECK(frame.pitch_bytes >= out_w_ * 3, "CanvasCompositeSink::write_frame_gpu: pitch_bytes < width * 3");
   const int fi = frame_idx_++;
   if (mid_frame_rgb_ && fi == mid_idx_) {
     const std::size_t row_bytes = std::size_t(out_w_) * 3u;

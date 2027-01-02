@@ -5,8 +5,8 @@
 namespace tela::nvenc {
 namespace {
 
-using GetMaxSupportedVersionFn = abi::Status(TELA_NVENC_API*)(std::uint32_t*);
-using CreateInstanceFn = abi::Status(TELA_NVENC_API*)(abi::EncodeApiFunctionList*);
+using GetMaxSupportedVersionFn = abi::Status(TELA_STDCALL*)(std::uint32_t*);
+using CreateInstanceFn = abi::Status(TELA_STDCALL*)(abi::EncodeApiFunctionList*);
 
 Api probe_system_api() noexcept {
   Api api{};
@@ -47,11 +47,9 @@ Api probe_system_api() noexcept {
 
   std::uint32_t max_ver = 0;
   if (get_max_ver(&max_ver) != abi::k_success || max_ver < abi::k_min_driver_version) {
-    api.max_supported_version = max_ver;
     api.load_error = "api_version";
     return api;
   }
-  api.max_supported_version = max_ver;
 
   api.fn.version = abi::k_function_list_ver;
   const abi::Status st = create_instance(&api.fn);

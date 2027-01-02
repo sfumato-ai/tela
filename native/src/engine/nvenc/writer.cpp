@@ -31,26 +31,28 @@ namespace {
 constexpr std::uint32_t k_default_gop_length = 250u;
 constexpr std::size_t k_nv12_pitch_align_bytes = 256u;
 
-abi::Guid resolve_preset_guid(std::string_view preset) noexcept {
-  if (preset == "p1" || preset == "ultrafast" || preset == "superfast") return abi::k_preset_p1_guid;
-  if (preset == "p2" || preset == "veryfast") return abi::k_preset_p2_guid;
-  if (preset == "p3" || preset == "faster" || preset == "fast") return abi::k_preset_p3_guid;
-  if (preset == "p5" || preset == "slow") return abi::k_preset_p5_guid;
-  if (preset == "p6" || preset == "slower") return abi::k_preset_p6_guid;
-  if (preset == "p7" || preset == "veryslow" || preset == "placebo") return abi::k_preset_p7_guid;
+abi::Guid resolve_preset_guid(std::string_view preset) {
+  const std::string mapped = engine::media_detail::map_preset_for_codec(preset, "h264_nvenc");
+  if (mapped == "p1") return abi::k_preset_p1_guid;
+  if (mapped == "p2") return abi::k_preset_p2_guid;
+  if (mapped == "p3") return abi::k_preset_p3_guid;
+  if (mapped == "p5") return abi::k_preset_p5_guid;
+  if (mapped == "p6") return abi::k_preset_p6_guid;
+  if (mapped == "p7") return abi::k_preset_p7_guid;
   return abi::k_preset_p4_guid;
 }
 
 std::pair<std::uint32_t, std::uint32_t> resolve_fps_rational(double fps, int fps_num, int fps_den) noexcept {
+  constexpr double k_max_fps_part = static_cast<double>(1u << 30);
   if (fps_num > 0 && fps_den > 0) {
     return {static_cast<std::uint32_t>(fps_num), static_cast<std::uint32_t>(fps_den)};
   }
   const double rounded = std::round(fps);
   if (std::isfinite(fps) && fps > 0.0 && std::abs(fps - rounded) < 1e-4) {
-    return {static_cast<std::uint32_t>(std::max(1.0, rounded)), 1u};
+    return {static_cast<std::uint32_t>(std::clamp(rounded, 1.0, k_max_fps_part)), 1u};
   }
   const double scaled = std::isfinite(fps) && fps > 0.0 ? std::round(fps * 1000.0) : 24000.0;
-  return {static_cast<std::uint32_t>(std::max(1.0, scaled)), 1000u};
+  return {static_cast<std::uint32_t>(std::clamp(scaled, 1.0, k_max_fps_part)), 1000u};
 }
 
 std::string format_status(const Api& api, void* encoder, const char* call_name, abi::Status status) {
@@ -69,15 +71,16 @@ struct MapGuard {
   void* encoder = nullptr;
   void* mapped = nullptr;
 
-  MapGuard(const Api& a, void* enc, void* registered) : api(&a), encoder(enc) {
-    auto params = std::make_unique<abi::MapInputResource>();
-    params->version = abi::k_map_input_resource_ver;
-    params->registered_resource = registered;
-    const abi::Status st = api->fn.nv_enc_map_input_resource(encoder, params.get());
+  MapGuard(const Api& api_ref, void* enc, void* registered, abi::MapInputResource& params)
+      : api(&api_ref), encoder(enc) {
+    params = {};
+    params.version = abi::k_map_input_resource_ver;
+    params.registered_resource = registered;
+    const abi::Status st = api->fn.nv_enc_map_input_resource(encoder, &params);
     if (st != abi::k_success) {
       throw std::runtime_error(format_status(*api, encoder, "nvEncMapInputResource", st));
     }
-    mapped = params->mapped_resource;
+    mapped = params.mapped_resource;
   }
   ~MapGuard() noexcept {
     if (api && encoder && mapped && api->fn.nv_enc_unmap_input_resource) {
@@ -92,13 +95,14 @@ struct LockGuard {
   const Api* api = nullptr;
   void* encoder = nullptr;
   void* bitstream = nullptr;
-  std::unique_ptr<abi::LockBitstream> info;
+  abi::LockBitstream* info = nullptr;
 
-  LockGuard(const Api& a, void* enc, void* bs)
-      : api(&a), encoder(enc), bitstream(bs), info(std::make_unique<abi::LockBitstream>()) {
+  LockGuard(const Api& api_ref, void* enc, void* bitstream_handle, abi::LockBitstream& lock_info)
+      : api(&api_ref), encoder(enc), bitstream(bitstream_handle), info(&lock_info) {
+    *info = {};
     info->version = abi::k_lock_bitstream_ver;
-    info->output_bitstream = bs;
-    const abi::Status st = api->fn.nv_enc_lock_bitstream(encoder, info.get());
+    info->output_bitstream = bitstream_handle;
+    const abi::Status st = api->fn.nv_enc_lock_bitstream(encoder, info);
     if (st != abi::k_success) {
       bitstream = nullptr;
       throw std::runtime_error(format_status(*api, encoder, "nvEncLockBitstream", st));
@@ -160,58 +164,54 @@ class NvencVideoWriter final : public engine::FrameSink {
     const char* fail_reason = decision.fallback_reason;
     std::string fail_detail;
 
-    switch (engine::pick_video_encode_path(plan_in)) {
+    switch (decision.path) {
       case engine::VideoEncodePath::native_nvenc_h264: {
-        if (!decision.fail_closed) {
-          SessionConfig scfg{};
-          scfg.device = device_;
-          scfg.width = width;
-          scfg.height = height;
-          scfg.fps = fps;
-          scfg.fps_num = fps_num;
-          scfg.fps_den = fps_den;
-          scfg.encode = opts_.encode;
-          const Session::OpenError open_err = session_.try_open(scfg, &resolved_api);
-          if (!open_err) {
-            try {
-              frame_bytes_ = os::checked_rgb_bytes(1, height, width);
-              if (!opts_.save_last_frame_png.empty() && !resolved_api.skip_cuda_ops) {
-                gpu::DeviceGuard dg(device_);
-                last_frame_dev_.resize(frame_bytes_);
-                last_frame_copied_ = gpu::Event::create(cudaEventDisableTiming);
-              }
-              mux_.emplace(output_path_, opts_);
-              mux_->open_h264_mux(width, height, expected_frames, fps, audio, fps_num, fps_den);
-              width_ = width;
-              height_ = height;
-              using_native_nvenc_ = true;
-              has_last_frame_dev_ = false;
-              open_ = true;
-              return;
-            } catch (...) {
-              abort();
-              throw;
+        SessionConfig session_config{};
+        session_config.device = device_;
+        session_config.width = width;
+        session_config.height = height;
+        session_config.fps = fps;
+        session_config.fps_num = fps_num;
+        session_config.fps_den = fps_den;
+        session_config.encode = opts_.encode;
+        const Session::OpenError open_err = session_.try_open(session_config, &resolved_api);
+        if (!open_err) {
+          try {
+            frame_bytes_ = os::checked_rgb_bytes(1, height, width);
+            if (!opts_.save_last_frame_png.empty() && !resolved_api.skip_cuda_ops) {
+              gpu::DeviceGuard dg(device_);
+              last_frame_dev_.resize(frame_bytes_);
+              last_frame_copied_ = gpu::Event::create(cudaEventDisableTiming);
             }
+            mux_.emplace(output_path_, opts_);
+            mux_->open_h264_mux(width, height, expected_frames, fps, audio, fps_num, fps_den);
+            width_ = width;
+            height_ = height;
+            using_native_nvenc_ = true;
+            has_last_frame_dev_ = false;
+            open_ = true;
+            return;
+          } catch (...) {
+            abort();
+            throw;
           }
-          fail_reason = open_err.reason;
-          fail_detail = open_err.detail;
         }
+        fail_reason = open_err.reason;
+        fail_detail = open_err.detail;
         break;
       }
       case engine::VideoEncodePath::ffmpeg_nvenc_h264: {
-        if (!decision.fail_closed) {
-          mux_.emplace(output_path_, opts_);
-          mux_->open(width, height, expected_frames, fps, audio, fps_num, fps_den);
-          width_ = width;
-          height_ = height;
-          frame_bytes_ = os::checked_rgb_bytes(1, height, width);
-          using_native_nvenc_ = false;
-          open_ = true;
-          return;
-        }
-        break;
+        mux_.emplace(output_path_, opts_);
+        mux_->open(width, height, expected_frames, fps, audio, fps_num, fps_den);
+        width_ = width;
+        height_ = height;
+        frame_bytes_ = os::checked_rgb_bytes(1, height, width);
+        using_native_nvenc_ = false;
+        open_ = true;
+        return;
       }
-      case engine::VideoEncodePath::ffmpeg_libx264: break;
+      case engine::VideoEncodePath::ffmpeg_libx264:
+      case engine::VideoEncodePath::reject: break;
     }
 
     if (opts_.cancel && opts_.cancel->load(std::memory_order_acquire)) throw std::runtime_error("cancelled");
@@ -388,8 +388,6 @@ Session::Session(Session&& other) noexcept
       width_(std::exchange(other.width_, 0)),
       height_(std::exchange(other.height_, 0)),
       nv12_pitch_bytes_(std::exchange(other.nv12_pitch_bytes_, 0)),
-      max_width_(std::exchange(other.max_width_, 4096)),
-      max_height_(std::exchange(other.max_height_, 4096)),
       frame_index_(std::exchange(other.frame_index_, 0)),
       io_streams_supported_(std::exchange(other.io_streams_supported_, true)),
       stream_bound_(std::exchange(other.stream_bound_, false)),
@@ -404,7 +402,8 @@ Session::Session(Session&& other) noexcept
       bitstreams_(std::exchange(other.bitstreams_, std::array<void*, k_bitstream_slots>{})),
       registered_(std::exchange(other.registered_, nullptr)),
       next_bs_slot_(std::exchange(other.next_bs_slot_, 0)),
-      pending_bs_slots_(std::move(other.pending_bs_slots_)) {}
+      pending_bs_slots_(std::move(other.pending_bs_slots_)),
+      scratch_(std::move(other.scratch_)) {}
 
 Session& Session::operator=(Session&& other) noexcept {
   if (this != &other) {
@@ -414,8 +413,6 @@ Session& Session::operator=(Session&& other) noexcept {
     width_ = std::exchange(other.width_, 0);
     height_ = std::exchange(other.height_, 0);
     nv12_pitch_bytes_ = std::exchange(other.nv12_pitch_bytes_, 0);
-    max_width_ = std::exchange(other.max_width_, 4096);
-    max_height_ = std::exchange(other.max_height_, 4096);
     frame_index_ = std::exchange(other.frame_index_, 0);
     io_streams_supported_ = std::exchange(other.io_streams_supported_, true);
     stream_bound_ = std::exchange(other.stream_bound_, false);
@@ -431,6 +428,7 @@ Session& Session::operator=(Session&& other) noexcept {
     registered_ = std::exchange(other.registered_, nullptr);
     next_bs_slot_ = std::exchange(other.next_bs_slot_, 0);
     pending_bs_slots_ = std::move(other.pending_bs_slots_);
+    scratch_ = std::move(other.scratch_);
   }
   return *this;
 }
@@ -463,6 +461,7 @@ void Session::close() noexcept {
   encoder_ = nullptr;
   pending_bs_slots_.clear();
   next_bs_slot_ = 0;
+  scratch_.reset();
   stream_bound_ = false;
   bound_stream_ = nullptr;
   has_nv12_written_ = false;
@@ -476,12 +475,12 @@ void Session::close() noexcept {
   cu_dev_ = -1;
 }
 
-Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
+Session::OpenError Session::try_open(const SessionConfig& config, const Api* api) {
   close();
   api_ = api ? api : &system_api();
-  device_ = cfg.device;
-  width_ = cfg.width;
-  height_ = cfg.height;
+  device_ = config.device;
+  width_ = config.width;
+  height_ = config.height;
   frame_index_ = 0;
   io_streams_supported_ = (api_->fn.nv_enc_set_io_cuda_streams != nullptr);
   stream_bound_ = false;
@@ -491,10 +490,10 @@ Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
   if (!api_->loaded) {
     return {api_->load_error ? api_->load_error : "no_driver", "NVENC runtime library unavailable"};
   }
-  if (cfg.width <= 0 || cfg.height <= 0 || (cfg.width & 1) != 0 || (cfg.height & 1) != 0) {
+  if (config.width <= 0 || config.height <= 0 || (config.width & 1) != 0 || (config.height & 1) != 0) {
     return {"invalid_dims", "NVENC requires positive even frame dimensions"};
   }
-  if (cfg.encode.pix_fmt != "yuv420p") {
+  if (config.encode.pix_fmt != "yuv420p") {
     return {"pix_fmt_yuv444p", "native NVENC Wave N1 expects yuv420p"};
   }
   if (!api_->cu_device_get || !api_->cu_ctx_retain || !api_->cu_ctx_release) {
@@ -504,14 +503,14 @@ Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
   std::optional<gpu::DeviceGuard> dg;
   if (!api_->skip_cuda_ops) {
     try {
-      dg.emplace(cfg.device);
+      dg.emplace(config.device);
     } catch (const std::exception& e) {
       return {"no_nvenc_silicon", e.what()};
     }
   }
 
   int cu_dev = -1;
-  if (api_->cu_device_get(&cu_dev, cfg.device) != 0) {
+  if (api_->cu_device_get(&cu_dev, config.device) != 0) {
     return {"no_nvenc_silicon", "cuDeviceGet failed"};
   }
   void* cu_ctx = nullptr;
@@ -551,63 +550,63 @@ Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
   const int cap_h = query_cap(abi::k_caps_height_max, 4096);
   const int min_w = query_cap(abi::k_caps_width_min, 0);
   const int min_h = query_cap(abi::k_caps_height_min, 0);
-  max_width_ = cap_w > 0 ? cap_w : 4096;
-  max_height_ = cap_h > 0 ? cap_h : 4096;
-  if (cfg.width > max_width_ || cfg.height > max_height_) {
+  const int max_width = cap_w > 0 ? cap_w : 4096;
+  const int max_height = cap_h > 0 ? cap_h : 4096;
+  if (config.width > max_width || config.height > max_height) {
     return fail_open("dim_gt_max",
-                     "dimensions " + std::to_string(cfg.width) + "x" + std::to_string(cfg.height) +
-                         " exceed NVENC max " + std::to_string(max_width_) + "x" + std::to_string(max_height_));
+                     "dimensions " + std::to_string(config.width) + "x" + std::to_string(config.height) +
+                         " exceed NVENC max " + std::to_string(max_width) + "x" + std::to_string(max_height));
   }
-  if ((min_w > 0 && cfg.width < min_w) || (min_h > 0 && cfg.height < min_h)) {
+  if ((min_w > 0 && config.width < min_w) || (min_h > 0 && config.height < min_h)) {
     return fail_open("dim_lt_min",
-                     "dimensions " + std::to_string(cfg.width) + "x" + std::to_string(cfg.height) +
+                     "dimensions " + std::to_string(config.width) + "x" + std::to_string(config.height) +
                          " below NVENC min " + std::to_string(min_w) + "x" + std::to_string(min_h));
   }
 
-  const bool lossless = (cfg.encode.crf == 0);
+  const bool lossless = (config.encode.crf == 0);
   if (lossless && query_cap(abi::k_caps_support_lossless_encode, 1) == 0) {
     return fail_open("lossless_unsupported", "GPU does not support NVENC H.264 lossless encode");
   }
 
-  const abi::Guid preset_guid = resolve_preset_guid(cfg.encode.preset);
+  const abi::Guid preset_guid = resolve_preset_guid(config.encode.preset);
   const std::uint32_t tuning_info = lossless ? abi::k_tuning_lossless : abi::k_tuning_high_quality;
 
-  auto preset_cfg = std::make_unique<abi::PresetConfig>();
-  preset_cfg->version = abi::k_preset_config_ver;
-  preset_cfg->preset_cfg.version = abi::k_config_ver;
+  auto preset_config = std::make_unique<abi::PresetConfig>();
+  preset_config->version = abi::k_preset_config_ver;
+  preset_config->preset_cfg.version = abi::k_config_ver;
   st = api_->fn.nv_enc_get_encode_preset_config_ex(encoder_, abi::k_codec_h264_guid, preset_guid, tuning_info,
-                                                   preset_cfg.get());
+                                                   preset_config.get());
   if (st != abi::k_success) {
     return fail_open(status_fallback_reason(st), format_status(*api_, encoder_, "nvEncGetEncodePresetConfigEx", st));
   }
 
-  auto enc_cfg = std::make_unique<abi::Config>(preset_cfg->preset_cfg);
-  enc_cfg->version = abi::k_config_ver;
-  enc_cfg->profile_guid = lossless ? abi::k_h264_profile_high_444_guid : abi::k_h264_profile_high_guid;
-  enc_cfg->gop_length = k_default_gop_length;
-  enc_cfg->frame_interval_p = 1;
+  auto encode_config = std::make_unique<abi::Config>(preset_config->preset_cfg);
+  encode_config->version = abi::k_config_ver;
+  encode_config->profile_guid = lossless ? abi::k_h264_profile_high_444_guid : abi::k_h264_profile_high_guid;
+  encode_config->gop_length = k_default_gop_length;
+  encode_config->frame_interval_p = 1;
 
-  enc_cfg->rc_params.version = abi::k_rc_params_ver;
-  enc_cfg->rc_params.flags &=
+  encode_config->rc_params.version = abi::k_rc_params_ver;
+  encode_config->rc_params.flags &=
       ~(abi::k_rc_enable_min_qp | abi::k_rc_enable_max_qp | abi::k_rc_enable_initial_rc_qp | abi::k_rc_enable_lookahead);
-  enc_cfg->rc_params.lookahead_depth = 0;
-  enc_cfg->rc_params.average_bit_rate = 0;
-  enc_cfg->rc_params.max_bit_rate = 0;
-  enc_cfg->rc_params.vbv_buffer_size = 0;
-  enc_cfg->rc_params.vbv_initial_delay = 0;
+  encode_config->rc_params.lookahead_depth = 0;
+  encode_config->rc_params.average_bit_rate = 0;
+  encode_config->rc_params.max_bit_rate = 0;
+  encode_config->rc_params.vbv_buffer_size = 0;
+  encode_config->rc_params.vbv_initial_delay = 0;
   if (lossless) {
-    enc_cfg->rc_params.multi_pass = abi::k_multi_pass_disabled;
-    enc_cfg->rc_params.rate_control_mode = abi::k_rc_constqp;
-    enc_cfg->rc_params.const_qp = {0u, 0u, 0u};
-    enc_cfg->encode_codec_config.h264.flags |= abi::k_h264_qp_prime_y_zero_transform_bypass;
+    encode_config->rc_params.multi_pass = abi::k_multi_pass_disabled;
+    encode_config->rc_params.rate_control_mode = abi::k_rc_constqp;
+    encode_config->rc_params.const_qp = {0u, 0u, 0u};
+    encode_config->encode_codec_config.h264.flags |= abi::k_h264_qp_prime_y_zero_transform_bypass;
   } else {
-    enc_cfg->rc_params.rate_control_mode = abi::k_rc_vbr;
-    enc_cfg->rc_params.target_quality = static_cast<std::uint8_t>(cfg.encode.crf);
-    enc_cfg->rc_params.target_quality_lsb = 0;
+    encode_config->rc_params.rate_control_mode = abi::k_rc_vbr;
+    encode_config->rc_params.target_quality = static_cast<std::uint8_t>(config.encode.crf);
+    encode_config->rc_params.target_quality_lsb = 0;
   }
 
-  const auto [fps_num_u, fps_den_u] = resolve_fps_rational(cfg.fps, cfg.fps_num, cfg.fps_den);
-  abi::ConfigH264& h264 = enc_cfg->encode_codec_config.h264;
+  const auto [fps_num_u, fps_den_u] = resolve_fps_rational(config.fps, config.fps_num, config.fps_den);
+  abi::ConfigH264& h264 = encode_config->encode_codec_config.h264;
   h264.idr_period = k_default_gop_length;
   h264.chroma_format_idc = 1u;
   h264.flags |= abi::k_h264_repeat_sps_pps;
@@ -626,17 +625,17 @@ Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
   init_params->version = abi::k_initialize_params_ver;
   init_params->encode_guid = abi::k_codec_h264_guid;
   init_params->preset_guid = preset_guid;
-  init_params->encode_width = static_cast<std::uint32_t>(cfg.width);
-  init_params->encode_height = static_cast<std::uint32_t>(cfg.height);
-  init_params->dar_width = static_cast<std::uint32_t>(cfg.width);
-  init_params->dar_height = static_cast<std::uint32_t>(cfg.height);
+  init_params->encode_width = static_cast<std::uint32_t>(config.width);
+  init_params->encode_height = static_cast<std::uint32_t>(config.height);
+  init_params->dar_width = static_cast<std::uint32_t>(config.width);
+  init_params->dar_height = static_cast<std::uint32_t>(config.height);
   init_params->frame_rate_num = fps_num_u;
   init_params->frame_rate_den = fps_den_u;
   init_params->enable_encode_async = 0u;
   init_params->enable_ptd = 1u;
-  init_params->encode_config = enc_cfg.get();
-  init_params->max_encode_width = static_cast<std::uint32_t>(cfg.width);
-  init_params->max_encode_height = static_cast<std::uint32_t>(cfg.height);
+  init_params->encode_config = encode_config.get();
+  init_params->max_encode_width = static_cast<std::uint32_t>(config.width);
+  init_params->max_encode_height = static_cast<std::uint32_t>(config.height);
   init_params->tuning_info = tuning_info;
 
   st = api_->fn.nv_enc_initialize_encoder(encoder_, init_params.get());
@@ -645,18 +644,18 @@ Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
   }
 
   for (std::size_t i = 0; i < k_bitstream_slots; ++i) {
-    auto bs_params = std::make_unique<abi::CreateBitstreamBuffer>();
-    bs_params->version = abi::k_create_bitstream_buffer_ver;
-    st = api_->fn.nv_enc_create_bitstream_buffer(encoder_, bs_params.get());
-    if (st != abi::k_success || !bs_params->bitstream_buffer) {
+    auto bitstream_params = std::make_unique<abi::CreateBitstreamBuffer>();
+    bitstream_params->version = abi::k_create_bitstream_buffer_ver;
+    st = api_->fn.nv_enc_create_bitstream_buffer(encoder_, bitstream_params.get());
+    if (st != abi::k_success || !bitstream_params->bitstream_buffer) {
       return fail_open(status_fallback_reason(st), format_status(*api_, encoder_, "nvEncCreateBitstreamBuffer", st));
     }
-    bitstreams_[i] = bs_params->bitstream_buffer;
+    bitstreams_[i] = bitstream_params->bitstream_buffer;
   }
 
-  nv12_pitch_bytes_ = static_cast<int>(round_up(static_cast<std::size_t>(cfg.width), k_nv12_pitch_align_bytes));
+  nv12_pitch_bytes_ = static_cast<int>(round_up(static_cast<std::size_t>(config.width), k_nv12_pitch_align_bytes));
   const std::size_t nv12_bytes =
-      static_cast<std::size_t>(nv12_pitch_bytes_) * static_cast<std::size_t>(cfg.height + cfg.height / 2);
+      static_cast<std::size_t>(nv12_pitch_bytes_) * static_cast<std::size_t>(config.height + config.height / 2);
   void* nv12_ptr = nullptr;
   if (api_->skip_cuda_ops) {
     nv12_ptr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1000u));
@@ -673,8 +672,8 @@ Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
   auto reg_params = std::make_unique<abi::RegisterResource>();
   reg_params->version = abi::k_register_resource_ver;
   reg_params->resource_type = abi::k_input_resource_cuda_device_ptr;
-  reg_params->width = static_cast<std::uint32_t>(cfg.width);
-  reg_params->height = static_cast<std::uint32_t>(cfg.height);
+  reg_params->width = static_cast<std::uint32_t>(config.width);
+  reg_params->height = static_cast<std::uint32_t>(config.height);
   reg_params->pitch = static_cast<std::uint32_t>(nv12_pitch_bytes_);
   reg_params->sub_resource_index = 0u;
   reg_params->resource_to_register = nv12_ptr;
@@ -685,6 +684,7 @@ Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
     return fail_open(status_fallback_reason(st), format_status(*api_, encoder_, "nvEncRegisterResource", st));
   }
   registered_ = reg_params->registered_resource;
+  scratch_ = std::make_unique<FrameScratch>();
   return {};
 }
 
@@ -709,49 +709,48 @@ void Session::bind_stream(engine::StreamHandle stream) {
 }
 
 void Session::drain_bitstream(std::size_t slot, PacketFn on_packet, void* on_packet_ctx) {
-  LockGuard lock(*api_, encoder_, bitstreams_[slot]);
+  LockGuard lock(*api_, encoder_, bitstreams_[slot], scratch_->lock);
   if (!on_packet || lock.info->bitstream_size_in_bytes == 0 || !lock.info->bitstream_buffer_ptr) return;
-  engine::EncodedPacket pkt{};
-  pkt.data = std::span<const std::byte>(reinterpret_cast<const std::byte*>(lock.info->bitstream_buffer_ptr),
-                                        lock.info->bitstream_size_in_bytes);
-  pkt.pts = static_cast<std::int64_t>(lock.info->output_time_stamp);
-  pkt.dts = pkt.pts;
-  pkt.is_keyframe =
+  engine::EncodedPacket packet{};
+  packet.data = std::span<const std::byte>(reinterpret_cast<const std::byte*>(lock.info->bitstream_buffer_ptr),
+                                           lock.info->bitstream_size_in_bytes);
+  packet.pts = static_cast<std::int64_t>(lock.info->output_time_stamp);
+  packet.dts = packet.pts;
+  packet.is_keyframe =
       (lock.info->picture_type == abi::k_pic_type_idr || lock.info->picture_type == abi::k_pic_type_i);
-  on_packet(on_packet_ctx, pkt);
+  on_packet(on_packet_ctx, packet);
 }
 
 void Session::encode_nv12_surface(engine::StreamHandle stream, PacketFn on_packet, void* on_packet_ctx) {
   bind_stream(stream);
-  MapGuard mapped(*api_, encoder_, registered_);
+  MapGuard mapped(*api_, encoder_, registered_, scratch_->map);
 
   const std::size_t slot = next_bs_slot_;
   next_bs_slot_ = (next_bs_slot_ + 1u) % k_bitstream_slots;
 
-  auto pic = std::make_unique<abi::PicParams>();
-  pic->version = abi::k_pic_params_ver;
-  pic->input_width = static_cast<std::uint32_t>(width_);
-  pic->input_height = static_cast<std::uint32_t>(height_);
-  pic->input_pitch = static_cast<std::uint32_t>(nv12_pitch_bytes_);
-  pic->encode_pic_flags = 0u;
-  pic->frame_idx = static_cast<std::uint32_t>(frame_index_);
-  pic->input_time_stamp = frame_index_;
-  pic->input_duration = 1u;
-  pic->input_buffer = mapped.mapped;
-  pic->output_bitstream = bitstreams_[slot];
-  pic->completion_event = nullptr;
-  pic->buffer_fmt = abi::k_buffer_format_nv12;
-  pic->picture_struct = abi::k_pic_struct_frame;
-  pic->picture_type = abi::k_pic_type_unknown;
+  abi::PicParams& pic = scratch_->pic;
+  pic = {};
+  pic.version = abi::k_pic_params_ver;
+  pic.input_width = static_cast<std::uint32_t>(width_);
+  pic.input_height = static_cast<std::uint32_t>(height_);
+  pic.input_pitch = static_cast<std::uint32_t>(nv12_pitch_bytes_);
+  pic.encode_pic_flags = 0u;
+  pic.frame_idx = static_cast<std::uint32_t>(frame_index_);
+  pic.input_time_stamp = frame_index_;
+  pic.input_duration = 1u;
+  pic.input_buffer = mapped.mapped;
+  pic.output_bitstream = bitstreams_[slot];
+  pic.completion_event = nullptr;
+  pic.buffer_fmt = abi::k_buffer_format_nv12;
+  pic.picture_struct = abi::k_pic_struct_frame;
+  pic.picture_type = abi::k_pic_type_unknown;
   ++frame_index_;
 
-  const abi::Status st = api_->fn.nv_enc_encode_picture(encoder_, pic.get());
+  const abi::Status st = api_->fn.nv_enc_encode_picture(encoder_, &pic);
   if (st == abi::k_err_need_more_input) {
     pending_bs_slots_.push_back(slot);
     if (pending_bs_slots_.size() >= k_bitstream_slots) {
-      const std::size_t oldest = pending_bs_slots_.front();
-      pending_bs_slots_.pop_front();
-      drain_bitstream(oldest, on_packet, on_packet_ctx);
+      throw std::runtime_error("nvEncEncodePicture: exceeded bitstream slot depth");
     }
     return;
   }
@@ -777,6 +776,9 @@ void Session::encode_gpu_rgb(const engine::GpuFrameView& frame, PacketFn on_pack
   if (!api_->skip_cuda_ops) {
     gpu::DeviceGuard dg(device_);
     auto stream = static_cast<cudaStream_t>(frame.stream);
+    if (has_nv12_written_ && stream_bound_ && bound_stream_ != frame.stream) {
+      nv12_written_.wait_on(stream);
+    }
     kernels::media::rgb_u8_to_nv12_bt709(reinterpret_cast<const std::uint8_t*>(frame.device_ptr), frame.pitch_bytes,
                                           reinterpret_cast<std::uint8_t*>(nv12_arena_.at(0)), nv12_pitch_bytes_,
                                           width_, height_, stream);
@@ -792,6 +794,9 @@ void Session::encode_host_rgb(const std::uint8_t* rgb, PacketFn on_packet, void*
 
   if (!api_->skip_cuda_ops) {
     gpu::DeviceGuard dg(device_);
+    if (has_nv12_written_ && stream_bound_ && bound_stream_ != nullptr) {
+      nv12_written_.wait_on(nullptr);
+    }
     const std::size_t rgb_bytes = os::checked_rgb_bytes(1, height_, width_);
     host_rgb_arena_.ensure(rgb_bytes);
     CUDA_CHECK(cudaMemcpyAsync(host_rgb_arena_.at(0), rgb, rgb_bytes, cudaMemcpyHostToDevice, nullptr));
@@ -805,14 +810,15 @@ void Session::encode_host_rgb(const std::uint8_t* rgb, PacketFn on_packet, void*
 }
 
 void Session::flush(PacketFn on_packet, void* on_packet_ctx) {
-  if (!is_open()) return;
+  if (!is_open() || frame_index_ == 0) return;
   std::optional<gpu::DeviceGuard> dg;
   if (!api_->skip_cuda_ops) dg.emplace(device_);
 
-  auto pic = std::make_unique<abi::PicParams>();
-  pic->version = abi::k_pic_params_ver;
-  pic->encode_pic_flags = abi::k_pic_flag_eos;
-  const abi::Status st = api_->fn.nv_enc_encode_picture(encoder_, pic.get());
+  abi::PicParams& pic = scratch_->pic;
+  pic = {};
+  pic.version = abi::k_pic_params_ver;
+  pic.encode_pic_flags = abi::k_pic_flag_eos;
+  const abi::Status st = api_->fn.nv_enc_encode_picture(encoder_, &pic);
   if (st != abi::k_success) {
     throw std::runtime_error(format_status(*api_, encoder_, "nvEncEncodePicture(EOS)", st));
   }

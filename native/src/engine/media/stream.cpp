@@ -248,7 +248,7 @@ std::string map_preset_for_codec(std::string_view preset, std::string_view resol
 }
 
 VideoEncodeDecision plan_video_encode(const VideoEncodePlanInput& in) noexcept {
-  if (in.requested_codec == "libx264") return {VideoEncodePath::ffmpeg_libx264, nullptr, false};
+  if (in.requested_codec == "libx264") return {VideoEncodePath::ffmpeg_libx264, nullptr};
 
   const bool is_webm = (in.container_ext == ".webm" || in.container_ext == ".WEBM");
   const bool is_yuv420 = (in.pix_fmt == "yuv420p");
@@ -257,26 +257,22 @@ VideoEncodeDecision plan_video_encode(const VideoEncodePlanInput& in) noexcept {
   const bool dims_ok = (in.width <= max_w && in.height <= max_h);
 
   if (in.requested_codec == "h264_nvenc") {
-    if (is_webm) return {VideoEncodePath::ffmpeg_nvenc_h264, "webm_container", true};
-    if (!dims_ok) return {VideoEncodePath::ffmpeg_nvenc_h264, "dim_gt_max", true};
-    if (is_yuv420 && in.has_native_nvenc) return {VideoEncodePath::native_nvenc_h264, nullptr, false};
-    if (in.has_ffmpeg_nvenc) return {VideoEncodePath::ffmpeg_nvenc_h264, nullptr, false};
-    return {VideoEncodePath::ffmpeg_nvenc_h264, is_yuv420 ? "no_nvenc" : "pix_fmt_yuv444p", true};
+    if (is_webm) return {VideoEncodePath::reject, "webm_container"};
+    if (!dims_ok) return {VideoEncodePath::reject, "dim_gt_max"};
+    if (is_yuv420 && in.has_native_nvenc) return {VideoEncodePath::native_nvenc_h264, nullptr};
+    if (in.has_ffmpeg_nvenc) return {VideoEncodePath::ffmpeg_nvenc_h264, nullptr};
+    return {VideoEncodePath::reject, is_yuv420 ? "no_nvenc" : "pix_fmt_yuv444p"};
   }
 
-  if (is_webm) return {VideoEncodePath::ffmpeg_libx264, "webm_container", false};
-  if (!dims_ok) return {VideoEncodePath::ffmpeg_libx264, "dim_gt_max", false};
+  if (is_webm) return {VideoEncodePath::ffmpeg_libx264, "webm_container"};
+  if (!dims_ok) return {VideoEncodePath::ffmpeg_libx264, "dim_gt_max"};
   if (!is_yuv420) {
-    if (in.has_ffmpeg_nvenc) return {VideoEncodePath::ffmpeg_nvenc_h264, nullptr, false};
-    return {VideoEncodePath::ffmpeg_libx264, "pix_fmt_yuv444p", false};
+    if (in.has_ffmpeg_nvenc) return {VideoEncodePath::ffmpeg_nvenc_h264, nullptr};
+    return {VideoEncodePath::ffmpeg_libx264, "pix_fmt_yuv444p"};
   }
-  if (in.has_native_nvenc) return {VideoEncodePath::native_nvenc_h264, nullptr, false};
-  if (in.has_ffmpeg_nvenc) return {VideoEncodePath::ffmpeg_nvenc_h264, nullptr, false};
-  return {VideoEncodePath::ffmpeg_libx264, "no_nvenc", false};
-}
-
-VideoEncodePath pick_video_encode_path(const VideoEncodePlanInput& in) noexcept {
-  return plan_video_encode(in).path;
+  if (in.has_native_nvenc) return {VideoEncodePath::native_nvenc_h264, nullptr};
+  if (in.has_ffmpeg_nvenc) return {VideoEncodePath::ffmpeg_nvenc_h264, nullptr};
+  return {VideoEncodePath::ffmpeg_libx264, "no_nvenc"};
 }
 
 void FrameSink::write_frame_gpu(const GpuFrameView&) {

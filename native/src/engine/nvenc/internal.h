@@ -292,22 +292,22 @@ struct LockBitstream {
   void* reserved4[64]{};
 };
 
-using OpenEncodeSessionExFn = Status(TELA_NVENC_API*)(OpenEncodeSessionExParams*, void**);
-using GetEncodeCapsFn = Status(TELA_NVENC_API*)(void*, Guid, CapsParam*, int*);
-using GetEncodePresetConfigExFn = Status(TELA_NVENC_API*)(void*, Guid, Guid, std::uint32_t, PresetConfig*);
-using InitializeEncoderFn = Status(TELA_NVENC_API*)(void*, InitializeParams*);
-using CreateBitstreamBufferFn = Status(TELA_NVENC_API*)(void*, CreateBitstreamBuffer*);
-using DestroyBitstreamBufferFn = Status(TELA_NVENC_API*)(void*, void*);
-using EncodePictureFn = Status(TELA_NVENC_API*)(void*, PicParams*);
-using LockBitstreamFn = Status(TELA_NVENC_API*)(void*, LockBitstream*);
-using UnlockBitstreamFn = Status(TELA_NVENC_API*)(void*, void*);
-using RegisterResourceFn = Status(TELA_NVENC_API*)(void*, RegisterResource*);
-using UnregisterResourceFn = Status(TELA_NVENC_API*)(void*, void*);
-using MapInputResourceFn = Status(TELA_NVENC_API*)(void*, MapInputResource*);
-using UnmapInputResourceFn = Status(TELA_NVENC_API*)(void*, void*);
-using DestroyEncoderFn = Status(TELA_NVENC_API*)(void*);
-using GetLastErrorStringFn = const char*(TELA_NVENC_API*)(void*);
-using SetIOCudaStreamsFn = Status(TELA_NVENC_API*)(void*, void*, void*);
+using OpenEncodeSessionExFn = Status(TELA_STDCALL*)(OpenEncodeSessionExParams*, void**);
+using GetEncodeCapsFn = Status(TELA_STDCALL*)(void*, Guid, CapsParam*, int*);
+using GetEncodePresetConfigExFn = Status(TELA_STDCALL*)(void*, Guid, Guid, std::uint32_t, PresetConfig*);
+using InitializeEncoderFn = Status(TELA_STDCALL*)(void*, InitializeParams*);
+using CreateBitstreamBufferFn = Status(TELA_STDCALL*)(void*, CreateBitstreamBuffer*);
+using DestroyBitstreamBufferFn = Status(TELA_STDCALL*)(void*, void*);
+using EncodePictureFn = Status(TELA_STDCALL*)(void*, PicParams*);
+using LockBitstreamFn = Status(TELA_STDCALL*)(void*, LockBitstream*);
+using UnlockBitstreamFn = Status(TELA_STDCALL*)(void*, void*);
+using RegisterResourceFn = Status(TELA_STDCALL*)(void*, RegisterResource*);
+using UnregisterResourceFn = Status(TELA_STDCALL*)(void*, void*);
+using MapInputResourceFn = Status(TELA_STDCALL*)(void*, MapInputResource*);
+using UnmapInputResourceFn = Status(TELA_STDCALL*)(void*, void*);
+using DestroyEncoderFn = Status(TELA_STDCALL*)(void*);
+using GetLastErrorStringFn = const char*(TELA_STDCALL*)(void*);
+using SetIOCudaStreamsFn = Status(TELA_STDCALL*)(void*, void*, void*);
 
 struct EncodeApiFunctionList {
   std::uint32_t version = 0;
@@ -414,7 +414,6 @@ struct Api {
 
   bool loaded = false;
   const char* load_error = nullptr;
-  std::uint32_t max_supported_version = 0;
   CuDeviceGetFn cu_device_get = nullptr;
   CuDevicePrimaryCtxRetainFn cu_ctx_retain = nullptr;
   CuDevicePrimaryCtxReleaseFn cu_ctx_release = nullptr;
@@ -464,6 +463,12 @@ class Session {
   void flush(PacketFn on_packet, void* on_packet_ctx);
 
  private:
+  struct FrameScratch {
+    abi::MapInputResource map{};
+    abi::PicParams pic{};
+    abi::LockBitstream lock{};
+  };
+
   void bind_stream(engine::StreamHandle stream);
   void encode_nv12_surface(engine::StreamHandle stream, PacketFn on_packet, void* on_packet_ctx);
   void drain_bitstream(std::size_t slot, PacketFn on_packet, void* on_packet_ctx);
@@ -473,8 +478,6 @@ class Session {
   int width_ = 0;
   int height_ = 0;
   int nv12_pitch_bytes_ = 0;
-  int max_width_ = 4096;
-  int max_height_ = 4096;
   std::uint64_t frame_index_ = 0;
   bool io_streams_supported_ = true;
   bool stream_bound_ = false;
@@ -491,6 +494,7 @@ class Session {
   void* registered_ = nullptr;
   std::size_t next_bs_slot_ = 0;
   std::deque<std::size_t> pending_bs_slots_;
+  std::unique_ptr<FrameScratch> scratch_;
 };
 
 }  // namespace tela::nvenc

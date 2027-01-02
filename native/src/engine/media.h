@@ -30,6 +30,7 @@ enum class VideoEncodePath : std::uint8_t {
   native_nvenc_h264,
   ffmpeg_nvenc_h264,
   ffmpeg_libx264,
+  reject,
 };
 
 struct VideoEncodePlanInput {
@@ -48,11 +49,9 @@ struct VideoEncodePlanInput {
 struct VideoEncodeDecision {
   VideoEncodePath path = VideoEncodePath::ffmpeg_libx264;
   const char* fallback_reason = nullptr;
-  bool fail_closed = false;
 };
 
 VideoEncodeDecision plan_video_encode(const VideoEncodePlanInput& in) noexcept;
-VideoEncodePath pick_video_encode_path(const VideoEncodePlanInput& in) noexcept;
 
 enum class MediaKind : std::uint8_t { unknown, image, video, latent };
 
